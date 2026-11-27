@@ -1,0 +1,68 @@
+// 评测台在 Windows 上要做的杂事：查进程、关进程、开浏览器、关资源管理器窗口、读计算器的显示。都经 PowerShell。
+
+import { execFile, spawn } from "node:child_process";
+import { findBrowser } from "../../plugins/screenshot/tool.ts";
+
+export function ps(script: string, timeoutMs = 30_000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", timeout: timeoutMs, windowsHide: true }, (err, out) =>
+      err ? reject(err) : resolve(out.trim()),
+    );
+  });
+}
+
+const quote = (s: string) => `'${s.replace(/'/g, "''")}'`;
+
+/** 这些映像名的进程 ID */
+export async function pids(images: string[]): Promise<number[]> {
+  if (!images.length) return [];
+  const names = images.map((i) => quote(i.replace(/\.exe$/i, ""))).join(",");
+  const out = await ps(`Get-Process -Name ${names} -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }; exit 0`);
+  return out ? out.split(/\s+/).map(Number) : [];
+}
+
+export async function kill(ids: number[]): Promise<void> {
+  if (ids.length) await ps(`Stop-Process -Id ${ids.join(",")} -Force -ErrorAction SilentlyContinue`).catch(() => {});
+}
+
+/** 结束一个进程和它的子进程（jade 的 PowerShell 驱动） */
+export function killTree(pid: number): Promise<void> {
+  return new Promise((resolve) => execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => resolve()));
+}
+
+/** 用单独的配置目录开一个最大化的浏览器窗口；清理时按命令行里的配置目录找到它的全部进程 */
+export async function openBrowser(url: string, profile: string, cleanup: (fn: () => Promise<void>) => void): Promise<void> {
+  const exe = findBrowser();
+  if (!exe) throw new Error("no Chrome or Edge found (set JADE_BROWSER)");
+  const child = spawn(
+    exe,
+    [`--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-features=Translate", "--start-maximized", "--new-window", url],
+    { detached: true, stdio: "ignore" },
+  );
+  child.unref();
+  cleanup(async () => {
+    await ps(
+      `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like ${quote(`*--user-data-dir=${profile}*`)} } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+    ).catch(() => {});
+  });
+  // 等窗口出来、页面画好
+  await new Promise((r) => setTimeout(r, 3000));
+}
+
+/** 关掉显示 dir 或它下面目录的资源管理器窗口 */
+export async function closeExplorerUnder(dir: string): Promise<void> {
+  await ps(
+    `(New-Object -ComObject Shell.Application).Windows() | Where-Object { $_.Document -and $_.Document.Folder -and $_.Document.Folder.Self.Path -like ${quote(`${dir}*`)} } | ForEach-Object { $_.Quit() }`,
+  ).catch(() => {});
+}
+
+/** 计算器显示的内容（例如 "Display is 7,006,652"，按控件 ID 找，不管系统语言）；没开着时 undefined */
+export async function readCalculator(): Promise<string | undefined> {
+  const out = await ps(
+    `Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$a=[Windows.Automation.AutomationElement]
+$r=$a::RootElement.FindFirst([Windows.Automation.TreeScope]::Descendants,(New-Object Windows.Automation.PropertyCondition($a::AutomationIdProperty,'CalculatorResults')))
+if($r){$r.Current.Name}`,
+  ).catch(() => "");
+  return out || undefined;
+}

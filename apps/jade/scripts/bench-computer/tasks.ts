@@ -1,0 +1,129 @@
+// 评测台的固定任务。每个任务能重复跑，结果由程序判断（文件内容、本地网页报回来的状态、计算器的显示），不靠模型自己说做完了。
+//
+// 网页任务由 site.ts 的本地 HTTP 服务提供页面，用单独的浏览器配置目录打开，跑完按配置目录找到进程关掉。
+// 桌面程序的任务开始前要求那个程序没在运行：Windows 11 的记事本、计算器会把新窗口开进已有的进程，那样就分不清哪个是评测开的。
+
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import type { Metrics } from "./metrics.ts";
+import type { Site } from "./site.ts";
+import { closeExplorerUnder, openBrowser, readCalculator } from "./win.ts";
+
+export interface Ctx {
+  /** 这一次运行专用的空目录，也是 jade 的工作目录 */
+  dir: string;
+  /** 这一次运行的随机串，写进任务里，避免上一次的结果被当成这一次的 */
+  token: string;
+  site: Site;
+  /** 运行结束时要做的清理，按登记的相反顺序执行 */
+  cleanup: (fn: () => void | Promise<void>) => void;
+}
+
+export interface Verdict {
+  ok: boolean;
+  detail: string;
+}
+
+export interface Task {
+  id: string;
+  /** 运行前这些进程不能在跑（见文件开头）；运行后新出现的这些进程会被关掉 */
+  owns?: string[];
+  prompt(ctx: Ctx): string;
+  setup?(ctx: Ctx): Promise<void>;
+  verify(ctx: Ctx, m: Metrics): Promise<Verdict> | Verdict;
+}
+
+const pass = (detail = "ok"): Verdict => ({ ok: true, detail });
+const fail = (detail: string): Verdict => ({ ok: false, detail });
+
+const browserTask = (page: string) => async (ctx: Ctx) => {
+  ctx.site.reset(ctx.token);
+  await openBrowser(ctx.site.url(`/${page}`), path.join(ctx.dir, ".browser"), ctx.cleanup);
+};
+
+export const TASKS: Task[] = [
+  {
+    id: "notepad",
+    owns: ["notepad.exe"],
+    prompt: (c) =>
+      `Open Notepad, type exactly this line: jade bench ${c.token}\nThen save it as ${path.join(c.dir, "note.txt")} . Leave Notepad open when you are done.`,
+    verify(c) {
+      const file = path.join(c.dir, "note.txt");
+      if (!existsSync(file)) return fail("note.txt was not saved");
+      const text = readFileSync(file, "utf8").replace(/^﻿/, "").trim();
+      return text === `jade bench ${c.token}` ? pass() : fail(`note.txt contains ${JSON.stringify(text.slice(0, 80))}`);
+    },
+  },
+  {
+    id: "calculator",
+    owns: ["CalculatorApp.exe"],
+    prompt: () => "Open the Windows Calculator app, compute 1234 × 5678 with it, and reply with just the result. Leave Calculator open showing the result.",
+    async verify(_, m) {
+      const shown = await readCalculator();
+      if (shown === undefined) return fail("Calculator is not open");
+      const digits = (s: string) => s.replace(/[^\d]/g, "");
+      if (digits(shown) !== "7006652") return fail(`Calculator shows ${JSON.stringify(shown)}`);
+      return digits(m.reply).includes("7006652") ? pass() : fail(`reply was ${JSON.stringify(m.reply.slice(0, 80))}`);
+    },
+  },
+  {
+    id: "explorer",
+    prompt: (c) => `Using File Explorer, create a new folder named bench-${c.token} inside the folder ${c.dir}`,
+    async setup(c) {
+      c.cleanup(() => closeExplorerUnder(c.dir));
+    },
+    verify(c) {
+      return existsSync(path.join(c.dir, `bench-${c.token}`)) ? pass() : fail("the folder does not exist");
+    },
+  },
+  {
+    id: "form",
+    prompt: (c) =>
+      `In the browser window that is open, fill in the sign-up form: name Ada Lovelace, email ada.${c.token}@example.com, plan Team, ` +
+      `tick "I agree to the terms", then submit it.`,
+    setup: browserTask("form"),
+    verify(c) {
+      const r = c.site.last("form") as { name?: string; email?: string; plan?: string; agree?: boolean } | undefined;
+      if (!r) return fail("the form was not submitted");
+      const want = { name: "Ada Lovelace", email: `ada.${c.token}@example.com`, plan: "team", agree: true };
+      const wrong = (Object.keys(want) as (keyof typeof want)[]).filter((k) => (k === "name" ? r[k]?.trim() : r[k]) !== want[k]);
+      return wrong.length ? fail(`wrong fields: ${wrong.map((k) => `${k}=${JSON.stringify(r[k])}`).join(", ")}`) : pass();
+    },
+  },
+  {
+    id: "numbers",
+    prompt: () => "In the browser window that is open, click the numbered circles in order, from 1 to 9.",
+    setup: browserTask("numbers"),
+    verify(c) {
+      const r = c.site.last("numbers") as { next: number; misses: number } | undefined;
+      if (!r) return fail("no circle was clicked");
+      const misses = `${r.misses} wrong click${r.misses === 1 ? "" : "s"}`;
+      return r.next > 9 ? pass(misses) : fail(`reached ${r.next - 1} of 9, ${misses}`);
+    },
+  },
+  {
+    id: "scroll",
+    prompt: () =>
+      "In the browser window that is open, find the secret word written near the bottom of the page, " +
+      "then type it into the box at the top of the page and press Check.",
+    setup: browserTask("scroll"),
+    verify(c) {
+      const r = c.site.last("scroll") as { word: string } | undefined;
+      if (!r) return fail("nothing was checked");
+      return r.word.trim().toLowerCase() === c.site.secret() ? pass() : fail(`checked ${JSON.stringify(r.word)}`);
+    },
+  },
+  {
+    id: "tictactoe",
+    prompt: () =>
+      "In the browser window that is open, play tic-tac-toe as X against the computer and win. " +
+      "If the game ends without your win, press New game and play again, at most 3 games.",
+    setup: browserTask("tictactoe"),
+    verify(c) {
+      const games = c.site.all("tictactoe") as { result: string }[];
+      if (!games.length) return fail("no game was finished");
+      const won = games.findIndex((g) => g.result === "x");
+      return won >= 0 ? pass(`won game ${won + 1}`) : fail(`results: ${games.map((g) => g.result).join(", ")}`);
+    },
+  },
+];

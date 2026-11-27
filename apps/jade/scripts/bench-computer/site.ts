@@ -1,0 +1,151 @@
+// 网页任务用的本地 HTTP 服务：页面里的脚本把状态 POST 到 /report/<任务>，评测按这些报告判断成没成功。
+// 页面上的随机内容（圆圈的位置、秘密单词、对手的走法）都由这一次运行的 token 决定，同一个 token 每次一样。
+
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+
+export interface Site {
+  url(p: string): string;
+  /** 换一次运行：清空报告，页面内容改由这个 token 决定 */
+  reset(token: string): void;
+  last(task: string): unknown;
+  all(task: string): unknown[];
+  /** scroll 任务的秘密单词 */
+  secret(): string;
+  close(): Promise<void>;
+}
+
+/** 由字符串得到的伪随机数，[0, 1) */
+export function rng(seed: string): () => number {
+  let h = 2166136261;
+  for (const c of seed) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
+  return () => {
+    h = (h + 0x6d2b79f5) | 0;
+    let t = Math.imul(h ^ (h >>> 15), 1 | h);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const WORDS = ["harbor", "violet", "copper", "lantern", "meadow", "falcon", "pepper", "glacier", "orchid", "saddle"];
+
+/** numbers 任务：9 个圆圈的位置（页面坐标），互相至少隔 90 像素 */
+export function circles(token: string): [number, number][] {
+  const r = rng(`numbers:${token}`);
+  const out: [number, number][] = [];
+  while (out.length < 9) {
+    const p: [number, number] = [40 + Math.floor(r() * 1000), 120 + Math.floor(r() * 480)];
+    if (out.every(([x, y]) => Math.hypot(x - p[0], y - p[1]) >= 90)) out.push(p);
+  }
+  return out;
+}
+
+const STYLE = `body{font:18px system-ui,sans-serif;margin:24px;color:#222;background:#fff}h1{font-size:26px}
+input,select,button{font:inherit;padding:6px 10px}label{display:block;margin:14px 0}`;
+
+const REPORT = (task: string) => `function report(data){fetch("/report/${task}",{method:"POST",body:JSON.stringify(data)})}`;
+
+function page(title: string, body: string, script = ""): string {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><style>${STYLE}</style></head><body>${body}<script>${script}</script></body></html>`;
+}
+
+function pages(token: string): Record<string, string> {
+  const word = WORDS[Math.floor(rng(`scroll:${token}`)() * WORDS.length)]!;
+  const filler = Array.from(
+    { length: 60 },
+    (_, i) => `<p>Paragraph ${i + 1}. This text is here only to make the page long. Nothing in it matters for the task; keep scrolling.</p>`,
+  ).join("");
+  return {
+    "/form": page(
+      "Sign up",
+      `<h1>Sign up</h1><form id="f">
+<label>Full name<br><input name="name" size="30"></label>
+<label>Email<br><input name="email" size="30"></label>
+<label>Plan<br><select name="plan"><option value="">Choose…</option><option value="free">Free</option><option value="pro">Pro</option><option value="team">Team</option></select></label>
+<label><input type="checkbox" name="agree"> I agree to the terms</label>
+<button>Submit</button></form><p id="done"></p>`,
+      `${REPORT("form")}
+document.getElementById("f").onsubmit=(e)=>{e.preventDefault();const f=e.target;
+report({name:f.name.value,email:f.email.value,plan:f.plan.value,agree:f.agree.checked});
+document.getElementById("done").textContent="Thanks, the form was submitted."}`,
+    ),
+    "/numbers": page(
+      "Numbers",
+      `<h1>Click the circles in order: 1, 2, 3 … 9</h1><p id="s">Next: 1</p><div id="a" style="position:relative;height:640px"></div>`,
+      `${REPORT("numbers")}
+const pos=${JSON.stringify(circles(token))};let next=1,misses=0;const a=document.getElementById("a");
+pos.forEach(([x,y],i)=>{const b=document.createElement("button");b.textContent=i+1;
+b.style.cssText="position:absolute;left:"+x+"px;top:"+(y-120)+"px;width:44px;height:44px;border-radius:50%;padding:0;border:2px solid #345;background:#def";
+b.onclick=(e)=>{e.stopPropagation();if(i+1===next){next++;b.style.background="#9d9";b.disabled=true}else misses++;
+document.getElementById("s").textContent=next>9?"All done!":"Next: "+next;report({next,misses})};a.appendChild(b)});
+a.onclick=()=>{misses++;report({next,misses})};`,
+    ),
+    "/scroll": page(
+      "Secret word",
+      `<h1>Find the secret word</h1><p><input id="w" placeholder="secret word"> <button id="c">Check</button> <span id="r"></span></p>${filler}
+<p><b>The secret word is ${word}.</b></p>${filler.slice(0, 600)}`,
+      `${REPORT("scroll")}
+document.getElementById("c").onclick=()=>{const w=document.getElementById("w").value;report({word:w});document.getElementById("r").textContent="Checked."};`,
+    ),
+    "/tictactoe": page(
+      "Tic-tac-toe",
+      `<h1>Tic-tac-toe: you are X</h1><p id="s">Your move.</p><div id="g" style="display:grid;grid-template-columns:repeat(3,120px);gap:6px"></div>
+<p><button id="n">New game</button></p>`,
+      `${REPORT("tictactoe")}
+let seed=${JSON.stringify(token)},game=0,board,over;
+function rnd(){let h=2166136261;for(const c of seed+":"+game+":"+board.join(""))h=Math.imul(h^c.charCodeAt(0),16777619);return (h>>>0)/4294967296}
+const L=[[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
+const win=(p)=>L.some(l=>l.every(i=>board[i]===p));
+const g=document.getElementById("g"),s=document.getElementById("s");
+function draw(){g.innerHTML="";board.forEach((v,i)=>{const b=document.createElement("button");b.textContent=v||"";
+b.style.cssText="width:120px;height:120px;font-size:56px;padding:0";b.onclick=()=>move(i);g.appendChild(b)})}
+function end(result,text){over=true;s.textContent=text+" Press New game to play again.";report({result})}
+function move(i){if(over||board[i])return;board[i]="X";draw();
+if(win("X"))return end("x","You win!");if(board.every(Boolean))return end("draw","Draw.");
+s.textContent="Computer is thinking…";over=true;
+setTimeout(()=>{over=false;const free=board.flatMap((v,j)=>v?[]:[j]);board[free[Math.floor(rnd()*free.length)]]="O";draw();
+if(win("O"))return end("o","The computer wins.");if(board.every(Boolean))return end("draw","Draw.");s.textContent="Your move."},400)}
+function start(){game++;board=Array(9).fill("");over=false;s.textContent="Your move.";draw()}
+document.getElementById("n").onclick=start;start();`,
+    ),
+  };
+}
+
+export async function startSite(): Promise<Site> {
+  let token = "";
+  let html: Record<string, string> = {};
+  let reports: Record<string, unknown[]> = {};
+  const server: Server = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://x");
+    if (req.method === "POST" && url.pathname.startsWith("/report/")) {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        try {
+          (reports[url.pathname.slice(8)] ??= []).push(JSON.parse(body));
+        } catch {
+          // 不是 JSON 的报告不算
+        }
+        res.end();
+      });
+      return;
+    }
+    const doc = html[url.pathname];
+    res.writeHead(doc ? 200 : 404, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    res.end(doc ?? "not found");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    url: (p) => `http://127.0.0.1:${port}${p}`,
+    reset(t) {
+      token = t;
+      html = pages(t);
+      reports = {};
+    },
+    last: (task) => reports[task]?.at(-1),
+    all: (task) => reports[task] ?? [],
+    secret: () => WORDS[Math.floor(rng(`scroll:${token}`)() * WORDS.length)]!,
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
+}

@@ -1,0 +1,193 @@
+// 评测台的指标：全部从会话日志（$JADE_HOME/sessions/<id>.jsonl）算出来，不另外埋点（I-5：日志能重建整个过程）。
+
+import type { Block, LogEvent, Usage } from "uncarved";
+
+export interface Tokens {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+export interface Metrics {
+  /** 主模型的回复次数 */
+  rounds: number;
+  /** 主模型的用量 */
+  model: Tokens;
+  /** 插件自己调用模型的用量（auto 模式的审批审查） */
+  plugins: Tokens;
+  /** computer 工具的调用次数、其中的动作数、返回的截图数 */
+  computerCalls: number;
+  steps: number;
+  screenshots: number;
+  /** 截图的 base64 合计（字节），日志大小的主要来源 */
+  imageBytes: number;
+  /** 出错的工具调用 */
+  toolErrors: number;
+  /** computer 之外用过的工具：评测只看 computer，用了别的（bash、write）算没通过 */
+  otherTools: string[];
+  /** 最后一次回复的文字 */
+  reply: string;
+  /** 这一轮怎么结束的（turn.ended 的 reason） */
+  ended?: string;
+}
+
+const zero = (): Tokens => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+
+function add(t: Tokens, u: Usage | undefined): void {
+  if (!u) return;
+  t.input += u.inputTokens ?? 0;
+  t.output += u.outputTokens ?? 0;
+  t.cacheRead += u.cacheReadTokens ?? 0;
+  t.cacheWrite += u.cacheWriteTokens ?? 0;
+}
+
+export function parseLog(jsonl: string): LogEvent[] {
+  const out: LogEvent[] = [];
+  for (const line of jsonl.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      out.push(JSON.parse(line) as LogEvent);
+    } catch {
+      // 进程被杀时最后一行可能只写了一半
+    }
+  }
+  return out;
+}
+
+export function metrics(events: LogEvent[]): Metrics {
+  const m: Metrics = {
+    rounds: 0,
+    model: zero(),
+    plugins: zero(),
+    computerCalls: 0,
+    steps: 0,
+    screenshots: 0,
+    imageBytes: 0,
+    toolErrors: 0,
+    otherTools: [],
+    reply: "",
+  };
+  const other = new Set<string>();
+  for (const e of events) {
+    const data = e.data as Record<string, unknown> | null;
+    if (e.type === "model.responded") {
+      m.rounds++;
+      const { content, usage } = data as { content: Block[]; usage?: Usage };
+      add(m.model, usage);
+      const text = content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("\n");
+      if (text) m.reply = text;
+      for (const b of content) {
+        if (b.kind !== "tool_use") continue;
+        if (b.name !== "computer") {
+          other.add(b.name);
+          continue;
+        }
+        m.computerCalls++;
+        const input = (b.input ?? {}) as { action?: string; actions?: unknown[] };
+        m.steps += Array.isArray(input.actions) ? input.actions.length : input.action === "screenshot" ? 0 : 1;
+      }
+    } else if (e.type === "tool.completed") {
+      const d = data as { isError?: boolean; content?: Block[] | string };
+      if (d.isError) m.toolErrors++;
+      if (Array.isArray(d.content)) {
+        for (const b of d.content) {
+          if (b.kind !== "image") continue;
+          m.screenshots++;
+          const src = b.source as { type: string; data?: string };
+          if (src.type === "base64" && typeof src.data === "string") m.imageBytes += src.data.length;
+        }
+      }
+    } else if (e.type === "turn.ended") {
+      m.ended = (data as { reason?: string }).reason;
+    } else if (e.origin.by === "plugin" && data && typeof data === "object" && "usage" in data) {
+      add(m.plugins, data.usage as Usage);
+    }
+  }
+  m.otherTools = [...other].sort();
+  return m;
+}
+
+// ---- 汇总和比较 ----
+
+export interface RunResult {
+  task: string;
+  run: number;
+  ok: boolean;
+  /** 没通过的原因，或通过时的说明 */
+  detail: string;
+  seconds: number;
+  logBytes: number;
+  session?: string;
+  metrics?: Metrics;
+}
+
+export interface Report {
+  label: string;
+  startedAt: string;
+  mode: string;
+  model?: string;
+  runs: RunResult[];
+}
+
+export interface Summary {
+  task: string;
+  runs: number;
+  passed: number;
+  rounds: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  plugins: number;
+  seconds: number;
+  logKB: number;
+}
+
+const avg = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
+
+/** 每个任务一行，数字是平均值；最后一行是全部任务合在一起 */
+export function summarize(runs: RunResult[]): Summary[] {
+  const tasks = [...new Set(runs.map((r) => r.task))];
+  const row = (task: string, rs: RunResult[]): Summary => {
+    const ms = rs.flatMap((r) => (r.metrics ? [r.metrics] : []));
+    return {
+      task,
+      runs: rs.length,
+      passed: rs.filter((r) => r.ok).length,
+      rounds: avg(ms.map((m) => m.rounds)),
+      input: avg(ms.map((m) => m.model.input)),
+      output: avg(ms.map((m) => m.model.output)),
+      cacheRead: avg(ms.map((m) => m.model.cacheRead)),
+      plugins: avg(ms.map((m) => m.plugins.input + m.plugins.output)),
+      seconds: avg(rs.map((r) => r.seconds)),
+      logKB: avg(rs.map((r) => r.logBytes / 1024)),
+    };
+  };
+  const rows = tasks.map((t) => row(t, runs.filter((r) => r.task === t)));
+  if (tasks.length > 1) rows.push(row("(all)", runs));
+  return rows;
+}
+
+const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : n.toFixed(0));
+
+function delta(now: number, before: number | undefined, fmt: (n: number) => string): string {
+  if (before === undefined) return fmt(now);
+  if (before === 0) return now === 0 ? fmt(now) : `${fmt(now)} (new)`;
+  const pct = ((now - before) / before) * 100;
+  return `${fmt(now)} (${pct >= 0 ? "+" : ""}${pct.toFixed(0)}%)`;
+}
+
+/** Markdown 表格；给了 baseline 时每个数字后面带上相对它的变化 */
+export function table(rows: Summary[], baseline?: Summary[]): string {
+  const head = "| task | passed | rounds | input | output | cache read | review | seconds | log |";
+  const lines = [head, "|---|---|---|---|---|---|---|---|---|"];
+  for (const r of rows) {
+    const b = baseline?.find((x) => x.task === r.task);
+    lines.push(
+      `| ${r.task} | ${r.passed}/${r.runs}${b ? ` (was ${b.passed}/${b.runs})` : ""} | ${delta(r.rounds, b?.rounds, (n) => n.toFixed(1))} | ` +
+        `${delta(r.input, b?.input, k)} | ${delta(r.output, b?.output, k)} | ${delta(r.cacheRead, b?.cacheRead, k)} | ` +
+        `${delta(r.plugins, b?.plugins, k)} | ${delta(r.seconds, b?.seconds, (n) => n.toFixed(0))} | ${delta(r.logKB, b?.logKB, (n) => `${n.toFixed(0)}KB`)} |`,
+    );
+  }
+  return lines.join("\n");
+}
