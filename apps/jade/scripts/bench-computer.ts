@@ -151,6 +151,8 @@ async function main() {
     return;
   }
   if (process.platform !== "win32") throw new Error("the computer plugin only runs on Windows");
+  // 先读 baseline：路径写错了（例如 shell 吃掉了反斜杠）要在开始操作屏幕之前就报错，不是跑完一小时才报
+  const baseline = o.baseline ? summarize((JSON.parse(readFileSync(o.baseline, "utf8")) as Report).runs) : undefined;
 
   const realHome = process.env.JADE_HOME || path.join(os.homedir(), ".jade");
   const home = mkdtempSync(path.join(os.tmpdir(), "jade-bench-home-"));
@@ -190,7 +192,6 @@ async function main() {
     if (!o.keep) await remove(home);
   }
 
-  const baseline = o.baseline ? summarize((JSON.parse(readFileSync(o.baseline, "utf8")) as Report).runs) : undefined;
   console.log(`\nmodel ${report.model ?? "?"} · mode ${o.mode}${o.baseline ? ` · compared with ${o.baseline}` : ""}\n`);
   console.log(table(summarize(report.runs), baseline));
   console.log(`\nreport: ${path.join(out, "report.json")}${o.keep ? `\nJADE_HOME kept at ${home}` : ""}`);

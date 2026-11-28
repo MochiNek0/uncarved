@@ -2,11 +2,13 @@
 
 import { describe, expect, test } from "bun:test";
 import type { ToolResult } from "uncarved";
-import { computerTool, parseKeys } from "../plugins/computer/tool.ts";
-import { StoppedError, type Driver } from "../plugins/computer/windows.ts";
+import { computerTool, describeElement, parseKeys } from "../plugins/computer/tool.ts";
+import { StoppedError, parseElements, type Driver, type Element } from "../plugins/computer/windows.ts";
 
 /** 屏幕 2560x1440，截图缩成 1280x720：坐标乘 2 */
-function fakeDriver(opts: { stop?: boolean; stopOnType?: boolean } = {}) {
+type Opts = { stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail" };
+
+function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
   const driver: Driver = {
     async screenshot(maxSide) {
@@ -27,12 +29,16 @@ function fakeDriver(opts: { stop?: boolean; stopOnType?: boolean } = {}) {
     async scroll(x, y, n) {
       calls.push(`scroll ${x} ${y} ${n}`);
     },
+    async elements() {
+      if (opts.elements === "fail") throw new Error("UI Automation timed out");
+      return opts.elements ?? [];
+    },
     close() {},
   };
   return { calls, driver };
 }
 
-function setup(opts: { stop?: boolean; stopOnType?: boolean; available?: boolean } = {}) {
+function setup(opts: Opts & { available?: boolean } = {}) {
   const { calls, driver } = fakeDriver(opts);
   const tool = computerTool({ driver: () => driver, available: () => opts.available ?? true, settleMs: 0 });
   const run = (input: unknown): Promise<ToolResult> => tool.execute(input, { signal: new AbortController().signal } as never);
@@ -40,6 +46,16 @@ function setup(opts: { stop?: boolean; stopOnType?: boolean; available?: boolean
 }
 
 const firstText = (r: ToolResult) => (typeof r.content === "string" ? r.content : (r.content[0] as { text: string }).text);
+const allText = (r: ToolResult) =>
+  typeof r.content === "string" ? r.content : r.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("\n");
+
+/** 屏幕坐标：Submit 的中心在 (100, 600)，截图里是 (50, 300) */
+const FORM: Element[] = [
+  { role: "edit", name: "Email", value: "ada@example.com", x: 40, y: 360, width: 600, height: 80 },
+  { role: "checkbox", name: "I agree", value: "", checked: false, x: 50, y: 520, width: 26, height: 28 },
+  { role: "button", name: "Submit", x: 40, y: 560, width: 120, height: 80 },
+  { role: "button", name: "1", disabled: true, x: 1000, y: 1000, width: 88, height: 88 },
+];
 
 describe("computer tool", () => {
   test("is an exclusive external tool", () => {
@@ -80,6 +96,48 @@ describe("computer tool", () => {
     const r = await run({ action: "click", x: 1280, y: 10 });
     expect(r.isError).toBe(true);
     expect(calls).toEqual(["shot 1280"]);
+  });
+
+  test("every screenshot lists the controls of the active window with their state", async () => {
+    const { run } = setup({ elements: FORM });
+    const r = await run({ action: "screenshot" });
+    expect((r.content as { kind: string }[]).map((b) => b.kind)).toEqual(["text", "image", "text"]);
+    expect(allText(r)).toContain(
+      [
+        "Elements in the active window (click one with element: <number>):",
+        '[1] edit "Email" = "ada@example.com" at (170, 200)',
+        '[2] checkbox "I agree" (unchecked) at (32, 267)',
+        '[3] button "Submit" at (50, 300)',
+        '[4] button "1" (disabled) at (522, 522)',
+      ].join("\n"),
+    );
+  });
+
+  test("click and scroll can name an element instead of coordinates", async () => {
+    const { calls, run } = setup({ elements: FORM });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "click", element: 2 }, { action: "scroll", element: 1, amount: 3 }, { action: "click", element: 3 }] });
+    expect(r.isError).toBeFalsy();
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["click 63 534 left 1", "scroll 340 400 3", "click 100 600 left 1"]);
+    expect(firstText(r)).toBe('Done: clicked left on [2] checkbox "I agree", scrolled down 3 on [1] edit "Email", clicked left on [3] button "Submit". Screen now (1280x720):');
+  });
+
+  test("element numbers must come from the latest list, and not together with coordinates", async () => {
+    const { calls, run } = setup({ elements: FORM });
+    await run({ action: "screenshot" });
+    expect(firstText(await run({ action: "click", element: 5 }))).toBe("element must be a number from the latest list (1..4)");
+    expect(firstText(await run({ action: "click", element: 0 }))).toContain("1..4");
+    expect(firstText(await run({ action: "click", element: 1, x: 3, y: 4 }))).toBe("give either element or x and y, not both");
+    expect(firstText(await run({ actions: [{ action: "key", keys: "a" }, { action: "click", element: 9 }] }))).toStartWith("step 2: ");
+    expect(calls).toEqual(["shot 1280"]);
+  });
+
+  test("when the controls can not be read the screenshot still comes back, without a list", async () => {
+    const { run } = setup({ elements: "fail" });
+    const r = await run({ action: "screenshot" });
+    expect(r.isError).toBeFalsy();
+    expect((r.content as { kind: string }[]).map((b) => b.kind)).toEqual(["text", "image"]);
+    expect(firstText(await run({ action: "click", element: 1 }))).toContain("(1..0)");
   });
 
   test("type, key and scroll", async () => {
@@ -158,5 +216,25 @@ describe("parseKeys", () => {
     expect(parseKeys("win+1")).toEqual([0x5b, 0x31]);
     expect(parseKeys("ctrl+")).toBeUndefined();
     expect(parseKeys("f25")).toBeUndefined();
+  });
+});
+
+describe("elements", () => {
+  test("parse the helper's reply", () => {
+    const b64 = (t: string) => Buffer.from(t, "utf8").toString("base64");
+    const reply = `OK edit|10|20|300|40|v|${b64("名字")}|${b64("Ada")} checkbox|5|6|13|14|c|${b64("I agree")}| button|1|2|3|4|d|| listitem|0|0|9|9|s|${b64("a|b c")}|`;
+    expect(parseElements(reply)).toEqual([
+      { role: "edit", name: "名字", value: "Ada", x: 10, y: 20, width: 300, height: 40 },
+      { role: "checkbox", name: "I agree", checked: true, x: 5, y: 6, width: 13, height: 14 },
+      { role: "button", name: "", disabled: true, x: 1, y: 2, width: 3, height: 4 },
+      { role: "listitem", name: "a|b c", selected: true, x: 0, y: 0, width: 9, height: 9 },
+    ]);
+    expect(parseElements("OK")).toEqual([]);
+  });
+
+  test("long names and values are cut, and a value equal to the name is not repeated", () => {
+    const shot = { png: Buffer.from(""), width: 100, height: 100, shotWidth: 100, shotHeight: 100 };
+    const line = describeElement({ role: "combobox", name: "x".repeat(70), value: "x".repeat(70), x: 0, y: 0, width: 10, height: 10 }, 7, shot);
+    expect(line).toBe(`[7] combobox "${"x".repeat(60)}…" at (5, 5)`);
   });
 });

@@ -7,10 +7,14 @@
 // 坐标按交给模型的截图算（长边缩到 MAX_SIDE），执行时按最近一次截图的比例换回屏幕的物理像素。
 // 还没截过图就要点击时先截一张，比例才确定。
 //
+// 每张截图都附一份前台窗口里能操作的控件（UI Automation），编了号，click 和 scroll 可以给 element 代替 x、y。
+// 评测台里模型从截图估的坐标常常偏几十到几百像素，连图上两样东西的左右都比不准（在截图上画出点击位置也没用）；
+// 按编号点不靠看图。列表只有文字，不画在图上。编号只对最近一次截图有效。
+//
 // effect "external"：每次都由 jade/approval 决定要不要问用户；截图也是，它会把屏幕上的东西发给模型提供方。
 
 import type { Block, Tool } from "uncarved";
-import { StoppedError, type Button, type Driver, type Screen } from "./windows.ts";
+import { StoppedError, type Button, type Driver, type Element, type Screen } from "./windows.ts";
 
 /** 截图的长边。越大越费 token，模型也不会因此点得更准 */
 const MAX_SIDE = 1280;
@@ -18,6 +22,8 @@ const MAX_SIDE = 1280;
 const SETTLE_MS = 500;
 const MAX_WAIT_MS = 10_000;
 const MAX_STEPS = 20;
+/** 列表最多列这么多个控件：资源管理器这类窗口能有上百个，每个约十几个 token */
+const MAX_ELEMENTS = 80;
 
 const STEPS = ["click", "type", "key", "scroll", "wait"] as const;
 type StepAction = (typeof STEPS)[number];
@@ -57,6 +63,7 @@ interface Step {
   action?: string;
   x?: number;
   y?: number;
+  element?: number;
   button?: Button;
   clicks?: number;
   text?: string;
@@ -72,13 +79,24 @@ interface Input extends Step {
 /** 检查过的一步：run 执行它，返回一句做了什么 */
 interface Op {
   needsPoint: boolean;
-  run: (d: Driver, toScreen: (x: number, y: number) => [number, number], signal: AbortSignal) => Promise<string>;
+  run: (d: Driver, at: (s: Step) => Point, signal: AbortSignal) => Promise<string>;
 }
+
+/** 一步要点的位置：屏幕的物理像素，以及告诉模型的说法 */
+interface Point {
+  x: number;
+  y: number;
+  label: string;
+}
+
+/** 最近一次截图，连同那时前台窗口的控件 */
+type Look = Screen & { elements: Element[] };
 
 const STEP_PROPERTIES = {
   action: { type: "string", enum: [...STEPS] },
   x: { type: "integer", description: "click and scroll: x in the latest screenshot" },
   y: { type: "integer", description: "click and scroll: y in the latest screenshot" },
+  element: { type: "integer", description: "click and scroll: the number of an element in the latest list, instead of x and y" },
   button: { type: "string", enum: ["left", "right", "middle"], description: "click: default left" },
   clicks: { type: "integer", description: "click: 1 to 3, default 1 (2 = double-click)" },
   text: { type: "string", description: "type: the text to type; \\n presses enter" },
@@ -98,9 +116,9 @@ function check(s: Step): Op | string {
       return {
         needsPoint: true,
         run: async (d, at, signal) => {
-          const [x, y] = at(s.x!, s.y!);
-          await d.click(x, y, button, clicks, signal);
-          return `clicked ${button}${clicks > 1 ? ` x${clicks}` : ""} at (${s.x}, ${s.y})`;
+          const p = at(s);
+          await d.click(p.x, p.y, button, clicks, signal);
+          return `clicked ${button}${clicks > 1 ? ` x${clicks}` : ""} ${p.label}`;
         },
       };
     }
@@ -110,9 +128,9 @@ function check(s: Step): Op | string {
       return {
         needsPoint: true,
         run: async (d, at, signal) => {
-          const [x, y] = at(s.x!, s.y!);
-          await d.scroll(x, y, n!, signal);
-          return `scrolled ${n! > 0 ? "down" : "up"} ${Math.abs(n!)} at (${s.x}, ${s.y})`;
+          const p = at(s);
+          await d.scroll(p.x, p.y, n!, signal);
+          return `scrolled ${n! > 0 ? "down" : "up"} ${Math.abs(n!)} ${p.label}`;
         },
       };
     }
@@ -153,14 +171,55 @@ function check(s: Step): Op | string {
   return `action must be screenshot, ${STEPS.join(", ")}`;
 }
 
+/** 列表里的一行：[3] checkbox "I agree" (unchecked) at (30, 267)；at 是截图坐标 */
+export function describeElement(e: Element, n: number, shot: Screen): string {
+  const cx = Math.round(((e.x + e.width / 2) * shot.shotWidth) / shot.width);
+  const cy = Math.round(((e.y + e.height / 2) * shot.shotHeight) / shot.height);
+  const states = [
+    e.checked === true ? "checked" : e.checked === false ? "unchecked" : "",
+    e.selected ? "selected" : "",
+    e.disabled ? "disabled" : "",
+  ].filter(Boolean);
+  const clip = (t: string) => JSON.stringify(t.length > 60 ? `${t.slice(0, 60)}…` : t);
+  return (
+    `[${n}] ${e.role}${e.name ? ` ${clip(e.name)}` : ""}` +
+    // 空的内容只对输入框有用（看得出还没填）；和名字一样的不重复
+    `${e.value !== undefined && e.value !== e.name && (e.value !== "" || e.role === "edit") ? ` = ${clip(e.value)}` : ""}` +
+    `${states.length ? ` (${states.join(", ")})` : ""} at (${cx}, ${cy})`
+  );
+}
+
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, ms)).then(() => signal.throwIfAborted());
 }
 
 export function computerTool(opts: ComputerOptions): Tool {
   const settle = opts.settleMs ?? SETTLE_MS;
-  /** 最近一次截图，用来把模型给的坐标换成屏幕坐标 */
-  let last: Screen | undefined;
+  /** 最近一次截图，用来把模型给的坐标换成屏幕坐标、把编号换成控件 */
+  let last: Look | undefined;
+
+  /** 截图，再读前台窗口的控件；读不到控件不影响截图，只是这次没有列表 */
+  async function look(d: Driver, signal: AbortSignal): Promise<Look> {
+    const screen = await d.screenshot(MAX_SIDE, signal);
+    let elements: Element[] = [];
+    try {
+      elements = await d.elements(MAX_ELEMENTS, signal);
+    } catch (err) {
+      if (err instanceof StoppedError) throw err;
+      signal.throwIfAborted();
+    }
+    return { ...screen, elements };
+  }
+
+  /** 交给模型的截图和控件列表 */
+  const shown = (intro: string, l: Look): Block[] => {
+    const list = l.elements.map((e, i) => describeElement(e, i + 1, l)).join("\n");
+    return [
+      text(`${intro} Screen now (${l.shotWidth}x${l.shotHeight}):`),
+      image(l),
+      ...(list ? [text(`Elements in the active window (click one with element: <number>):\n${list}`)] : []),
+    ];
+  };
 
   const text = (t: string): Block => ({ kind: "text", text: t, origin: { by: "tool", name: "computer" }, trust: "untrusted" });
   const image = (s: Screen): Block => ({
@@ -174,7 +233,10 @@ export function computerTool(opts: ComputerOptions): Tool {
     name: "computer",
     description:
       "Look at and operate the user's screen (the primary display): take a screenshot, click, type text, press keys, scroll, wait. " +
-      "Coordinates are pixels in the most recent screenshot, (0,0) at its top-left. Every call returns one fresh screenshot at the end. " +
+      "Coordinates are pixels in the most recent screenshot, (0,0) at its top-left. Every call returns one fresh screenshot at the end, " +
+      "with a numbered list of the buttons, fields, checkboxes and other controls in the active window. " +
+      "To click or scroll one of those, give element (its number in the latest list) instead of x and y: that is exact, while coordinates read off the image are often off. " +
+      "Use x and y only for things not in the list. " +
       "Give either action (one step) or actions (a list of steps run in order, then one screenshot). " +
       "Each round trip is expensive, so put steps whose outcome you can predict into one actions list, " +
       "e.g. [{action:key, keys:win}, {action:type, text:notepad}, {action:key, keys:enter}, {action:wait, ms:1500}, {action:type, text:hello}]; " +
@@ -224,27 +286,37 @@ export function computerTool(opts: ComputerOptions): Tool {
       try {
         if (ops.some((o) => o.needsPoint)) {
           if (!last) {
-            last = await d.screenshot(MAX_SIDE, signal);
-            return {
-              content: [text(`Nothing was done yet: take this screenshot first and give coordinates in it. Screen (${last.shotWidth}x${last.shotHeight}):`), image(last)],
-              isError: true,
-            };
+            last = await look(d, signal);
+            return { content: shown("Nothing was done yet: look at this first and give elements or coordinates in it.", last), isError: true };
           }
-          const { shotWidth: w, shotHeight: h } = last;
-          const bad = steps.findIndex((s, i) => ops[i]!.needsPoint && !(Number.isInteger(s.x) && Number.isInteger(s.y) && s.x! >= 0 && s.y! >= 0 && s.x! < w && s.y! < h));
-          if (bad >= 0) {
-            return { content: `${steps.length > 1 ? `step ${bad + 1}: ` : ""}x and y must be integers inside the latest screenshot (0..${w - 1}, 0..${h - 1})`, isError: true };
+          const { shotWidth: w, shotHeight: h, elements } = last;
+          for (const [i, s] of steps.entries()) {
+            if (!ops[i]!.needsPoint) continue;
+            const where = steps.length > 1 ? `step ${i + 1}: ` : "";
+            if (s.element !== undefined) {
+              if (s.x !== undefined || s.y !== undefined) return { content: `${where}give either element or x and y, not both`, isError: true };
+              if (!(Number.isInteger(s.element) && s.element >= 1 && s.element <= elements.length)) {
+                return { content: `${where}element must be a number from the latest list (1..${elements.length})`, isError: true };
+              }
+            } else if (!(Number.isInteger(s.x) && Number.isInteger(s.y) && s.x! >= 0 && s.y! >= 0 && s.x! < w && s.y! < h)) {
+              return { content: `${where}give element, or x and y as integers inside the latest screenshot (0..${w - 1}, 0..${h - 1})`, isError: true };
+            }
           }
         }
         const screen = last;
-        const toScreen = (x: number, y: number): [number, number] => [Math.round((x * screen!.width) / screen!.shotWidth), Math.round((y * screen!.height) / screen!.shotHeight)];
+        const at = (s: Step): Point => {
+          if (s.element !== undefined) {
+            const e = screen!.elements[s.element - 1]!;
+            return { x: Math.round(e.x + e.width / 2), y: Math.round(e.y + e.height / 2), label: `on [${s.element}] ${e.role}${e.name ? ` ${JSON.stringify(e.name.slice(0, 60))}` : ""}` };
+          }
+          return { x: Math.round((s.x! * screen!.width) / screen!.shotWidth), y: Math.round((s.y! * screen!.height) / screen!.shotHeight), label: `at (${s.x}, ${s.y})` };
+        };
         for (const op of ops) {
-          done.push(await op.run(d, toScreen, signal));
+          done.push(await op.run(d, at, signal));
           await sleep(settle, signal);
         }
-        last = await d.screenshot(MAX_SIDE, signal);
-        const summary = done.length ? `Done: ${done.join(", ")}.` : "Screenshot.";
-        return { content: [text(`${summary} Screen now (${last.shotWidth}x${last.shotHeight}):`), image(last)] };
+        last = await look(d, signal);
+        return { content: shown(done.length ? `Done: ${done.join(", ")}.` : "Screenshot.", last) };
       } catch (err) {
         signal.throwIfAborted();
         const so = done.length ? ` Done before that: ${done.join(", ")}.` : "";

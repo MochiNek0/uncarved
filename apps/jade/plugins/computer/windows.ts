@@ -6,6 +6,9 @@
 // 截到的图和点击的位置对不上。只截主屏。
 //
 // 急停：每个键鼠动作之前看鼠标是不是在屏幕左上角，是的话不执行，回 STOP（用户把鼠标甩到角上就能让它停）。
+//
+// 元素：用 UI Automation 读前台窗口里能操作的控件（按钮、输入框、勾选框……）的名字、状态和位置，模型可以按编号点，
+// 不用从截图里估坐标。Chrome 和 Edge 的网页内容也在里面；它们第一次被问时才打开网页的无障碍树，所以每个窗口第一次读两遍。
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -22,6 +25,22 @@ export interface Screen {
 
 export type Button = "left" | "right" | "middle";
 
+/** 前台窗口里的一个控件；位置是屏幕的物理像素 */
+export interface Element {
+  /** UI Automation 的控件类型，小写：button、edit、checkbox、combobox…… */
+  role: string;
+  name: string;
+  /** 输入框、下拉框的内容（密码框没有） */
+  value?: string;
+  checked?: boolean;
+  selected?: boolean;
+  disabled?: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface Driver {
   screenshot(maxSide: number, signal: AbortSignal): Promise<Screen>;
   /** 坐标是屏幕的物理像素 */
@@ -31,6 +50,8 @@ export interface Driver {
   key(vks: number[], signal: AbortSignal): Promise<void>;
   /** notches > 0 往下滚 */
   scroll(x: number, y: number, notches: number, signal: AbortSignal): Promise<void>;
+  /** 前台窗口里能操作的控件，按界面上的顺序，最多 max 个 */
+  elements(max: number, signal: AbortSignal): Promise<Element[]>;
   close(): void;
 }
 
@@ -49,6 +70,8 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Collections.Generic;
+using System.Windows.Automation;
 
 public static class JadeComputer {
   [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr v);
@@ -57,6 +80,7 @@ public static class JadeComputer {
   [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
   [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
   [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
 
   struct POINT { public int X, Y; }
   [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo; }
@@ -105,9 +129,77 @@ public static class JadeComputer {
     }
   }
 
+  static readonly ControlType[] Operable = {
+    ControlType.Button, ControlType.SplitButton, ControlType.Edit, ControlType.CheckBox, ControlType.RadioButton, ControlType.ComboBox,
+    ControlType.ListItem, ControlType.MenuItem, ControlType.Hyperlink, ControlType.TabItem, ControlType.TreeItem, ControlType.DataItem,
+    ControlType.Slider, ControlType.Spinner
+  };
+  static Condition operable;
+  static CacheRequest cache;
+  static readonly HashSet<long> seen = new HashSet<long>();
+
+  static AutomationElementCollection Find(AutomationElement root) {
+    if (operable == null) {
+      var types = new List<Condition>();
+      foreach (var t in Operable) types.Add(new PropertyCondition(AutomationElement.ControlTypeProperty, t));
+      operable = new AndCondition(new OrCondition(types.ToArray()), new PropertyCondition(AutomationElement.IsOffscreenProperty, false));
+      cache = new CacheRequest();
+      foreach (var p in new AutomationProperty[] {
+        AutomationElement.NameProperty, AutomationElement.ControlTypeProperty, AutomationElement.BoundingRectangleProperty,
+        AutomationElement.IsEnabledProperty, AutomationElement.IsPasswordProperty, ValuePattern.ValueProperty,
+        TogglePattern.ToggleStateProperty, SelectionItemPattern.IsSelectedProperty }) cache.Add(p);
+    }
+    using (cache.Activate()) return root.FindAll(TreeScope.Descendants, operable);
+  }
+
+  static string B64(string s) {
+    if (s == null) s = "";
+    if (s.Length > 100) s = s.Substring(0, 100);
+    return Convert.ToBase64String(Encoding.UTF8.GetBytes(s));
+  }
+
+  // 每个控件一段：role|x|y|w|h|flags|名字|内容，名字和内容是 base64 的 UTF-8。flags：c 勾上、u 没勾、s 选中、d 不可用、v 有内容
+  static string Elements(int max) {
+    IntPtr h = GetForegroundWindow();
+    if (h == IntPtr.Zero) return "OK";
+    var root = AutomationElement.FromHandle(h);
+    var found = Find(root);
+    if (seen.Add(h.ToInt64())) { Thread.Sleep(300); found = Find(root); }
+    int sw = GetSystemMetrics(0), sh = GetSystemMetrics(1), n = 0;
+    var sb = new StringBuilder("OK");
+    // 列表的一行（资源管理器的文件）里还有每一列的单元格：行本身就代表这一项，里面的不再单列，免得名额被单元格占满
+    var rows = new List<System.Windows.Rect>();
+    foreach (AutomationElement e in found) {
+      if (n >= max) break;
+      var r = (System.Windows.Rect)e.GetCachedPropertyValue(AutomationElement.BoundingRectangleProperty);
+      if (r.IsEmpty || r.Width < 2 || r.Height < 2) continue;
+      double cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
+      if (cx < 0 || cy < 0 || cx >= sw || cy >= sh) continue;
+      bool inRow = false;
+      foreach (var row in rows) if (row.Contains(cx, cy)) { inRow = true; break; }
+      if (inRow) continue;
+      var type = (ControlType)e.GetCachedPropertyValue(AutomationElement.ControlTypeProperty);
+      if (type == ControlType.ListItem || type == ControlType.DataItem) rows.Add(r);
+      string flags = "", value = "";
+      var v = e.GetCachedPropertyValue(ValuePattern.ValueProperty, true) as string;
+      if (v != null && !(bool)e.GetCachedPropertyValue(AutomationElement.IsPasswordProperty)) { value = v; flags += "v"; }
+      var t = e.GetCachedPropertyValue(TogglePattern.ToggleStateProperty, true);
+      if (t is ToggleState) flags += (ToggleState)t == ToggleState.On ? "c" : "u";
+      var sel = e.GetCachedPropertyValue(SelectionItemPattern.IsSelectedProperty, true);
+      if (sel is bool && (bool)sel) flags += "s";
+      if (!(bool)e.GetCachedPropertyValue(AutomationElement.IsEnabledProperty)) flags += "d";
+      string role = type.ProgrammaticName.Substring(12).ToLowerInvariant();
+      sb.Append(' ').Append(role).Append('|').Append((int)r.X).Append('|').Append((int)r.Y).Append('|').Append((int)r.Width).Append('|').Append((int)r.Height)
+        .Append('|').Append(flags).Append('|').Append(B64((string)e.GetCachedPropertyValue(AutomationElement.NameProperty))).Append('|').Append(B64(value));
+      n++;
+    }
+    return sb.ToString();
+  }
+
   public static string Run(string line) {
     var a = line.Split(' ');
     if (a[0] == "shot") return Shot(int.Parse(a[1]));
+    if (a[0] == "elements") return Elements(int.Parse(a[1]));
     POINT p;
     if (GetCursorPos(out p) && p.X <= 2 && p.Y <= 2) return "STOP";
     switch (a[0]) {
@@ -150,7 +242,7 @@ public static class JadeComputer {
 
 const SCRIPT = `
 $ErrorActionPreference = 'Stop'
-Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+Add-Type -ReferencedAssemblies System.Drawing,UIAutomationClient,UIAutomationTypes,WindowsBase -TypeDefinition @'
 ${CSHARP}
 '@
 [JadeComputer]::Init()
@@ -160,6 +252,29 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
   [Console]::Out.WriteLine($r)
 }
 `;
+
+/** 解析 elements 命令的回复（格式见 C# 的 Elements），导出给测试 */
+export function parseElements(reply: string): Element[] {
+  const text = (b64: string) => Buffer.from(b64, "base64").toString("utf8");
+  return reply
+    .split(" ")
+    .slice(1)
+    .map((part) => {
+      const [role, x, y, w, h, flags = "", name = "", value = ""] = part.split("|");
+      return {
+        role: role!,
+        name: text(name),
+        ...(flags.includes("v") ? { value: text(value) } : {}),
+        ...(flags.includes("c") ? { checked: true } : flags.includes("u") ? { checked: false } : {}),
+        ...(flags.includes("s") ? { selected: true } : {}),
+        ...(flags.includes("d") ? { disabled: true } : {}),
+        x: +x!,
+        y: +y!,
+        width: +w!,
+        height: +h!,
+      };
+    });
+}
 
 export function windowsDriver(): Driver {
   let proc: { child: ChildProcess; lines: AsyncIterator<string> } | undefined;
@@ -238,6 +353,9 @@ export function windowsDriver(): Driver {
     },
     async scroll(x, y, notches, signal) {
       await run(`scroll ${x} ${y} ${notches}`, signal);
+    },
+    async elements(max, signal) {
+      return parseElements(await run(`elements ${max}`, signal));
     },
     close: kill,
   };

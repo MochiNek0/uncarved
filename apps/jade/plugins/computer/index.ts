@@ -12,9 +12,9 @@ export default definePlugin({
     ctx.service<Renderers>("renderers@1")?.tool({
       tool: "computer",
       summary: (input) => {
-        type Step = { action?: string; x?: number; y?: number; text?: string; keys?: string; amount?: number; ms?: number };
+        type Step = { action?: string; x?: number; y?: number; element?: number; text?: string; keys?: string; amount?: number; ms?: number };
         const one = (i: Step) => {
-          if (i.action === "click" || i.action === "scroll") return `${i.action} ${i.x}, ${i.y}${i.amount ? ` ${i.amount}` : ""}`;
+          if (i.action === "click" || i.action === "scroll") return `${i.action} ${i.element !== undefined ? `[${i.element}]` : `${i.x}, ${i.y}`}${i.amount ? ` ${i.amount}` : ""}`;
           if (i.action === "type") return `type ${JSON.stringify(i.text ?? "")}`;
           if (i.action === "key") return `key ${i.keys ?? ""}`;
           if (i.action === "wait") return `wait ${i.ms}ms`;
