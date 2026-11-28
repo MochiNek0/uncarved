@@ -16,7 +16,8 @@
 |---|---|
 | `windows.ts` | 常驻的 PowerShell 进程，用 `Add-Type` 编译一段 C#，按行收命令、按行回结果，不需要装任何依赖。进程先声明 per-monitor DPI aware，截屏和点击都按物理像素算。只截主屏。等待中被取消或超时就结束进程，下次再启动。还用 UI Automation 读前台窗口里能操作的控件（见 5.4 第 9 项） |
 | `tool.ts` | `computer` 工具：`screenshot / click / type / key / scroll / wait`。`action` 是一个动作，`actions` 是一串（最多 20 个），整串做完才截一张图。截图长边缩到 1280，坐标按最近一次截图的比例换回屏幕坐标。每张截图附一份前台窗口的控件列表，`click`、`scroll` 可以给 `element`（列表里的编号）代替 `x`、`y`。参数全部检查完才碰屏幕 |
-| `index.ts` | 设 `JADE_COMPUTER=1` 且在 Windows 上才注册；模型不能看图片时（`models@1` 的 `vision`）请求里不给这个工具 |
+| `delegate.ts` | `use_computer` 工具（computer 模式，见 5.2 第 3 项）：主会话把任务交给一个子会话，收回它的报告 |
+| `index.ts` | 设 `JADE_COMPUTER=1` 且在 Windows 上才注册。主会话只有 `use_computer`，它开的子会话只有 `computer`；模型不能看图片时（`models@1` 的 `vision`）请求里不给 `use_computer` |
 
 - `effect: "external"`：每次调用都经过 jade/approval。截图也是，它会把屏幕内容发给模型提供方。
 - 急停：每个键鼠动作之前看鼠标是不是在屏幕左上角，是就不执行，告诉模型停下。
@@ -80,6 +81,12 @@ bun scripts/bench-computer.ts [--tasks notepad,form] [--runs 3] [--mode yolo|aut
 ### 5.2 降每轮的固定成本
 
 3. **computer 模式**：操作电脑时不带写代码的工具，系统提示词也换成短的，把每轮的 7k 降下来。不依赖缓存，任何 provider 都有效。要想好怎么切换（命令、模式、还是子会话）。
+   - 2026-11-28 做成子会话：主会话的模型调用 `use_computer`（一段完整的任务说明），插件用 `ctx.session.spawn` 开一个子会话，工具只留 `computer`，系统提示词只有核心的委派说明和 `delegate.ts` 的 `SYSTEM`（其他插件的段落由子会话里的一个 `context.build` hook 全部去掉：写代码的提示词本来就不给子会话，去掉的是环境、指令文件、skill 列表这些）。子会话做完回一段报告，截图不带回主会话。
+   - 主会话不再直接有 `computer`：要看屏幕就得交给子会话。好处是主会话的上下文里没有截图；代价是每次交出去都从头开始（子会话看不到前一次），主会话在交出任务和收报告时各花一轮。
+   - 只有 `use_computer` 开的子会话有 `computer`：开之前记下那次调用的 `parent.eventId`，子会话的 `session()` 对上了才注册。`jade/task` 配置了 `write` 的子 Agent 也拿不到。
+   - 子会话里的每个 `computer` 调用照常经过审批，`use_computer` 本身是 `effect: "read"`（同 `task`）。子会话的用量记成 `jade/computer/subagent` 事件，界面计入会话用量。常驻的 PowerShell 驱动整个进程共用，不用每个子会话重新编译 C#。
+   - 评测（egg-alpha-004，和按编号点击的那次比）：第一版全部 7 个任务各 3 次，更差了：轮数 5.8 → 10.1，输入 57k → 82k。子会话每轮的固定部分确实从约 5.4k 降到约 1.5k，但轮数多了，每轮又重发之前全部的截图和控件列表（每轮约 +1.2k）。原因有两个：主模型转交任务时加了"一次点一个、每点一次观察一下""确认文件已经存好"这类要求，子会话照做（numbers 11 轮，notepad 22 轮）；子会话也不爱合并动作（form 每步一次调用，9 轮）。改了提示词：`use_computer` 的描述要求只说要达到什么、转交全部细节，不规定步骤、不要求每步观察或验证；`SYSTEM` 举例说一张表单、几个看得见的控件是一次调用。再跑 notepad、explorer、form、numbers 各 3 次：12/12，输入 62k → 49k（-22%），轮数 6.1 → 8.0（主会话固定多 2 轮，子会话的轮便宜）。notepad -44%、form -26%、numbers -24%，explorer +10%。
+   - 没做：子会话没有步数上限和"写报告"的收尾（`jade/task` 有）；子会话用的模型和主会话相同（以后可以像 `jade/task` 那样配置成别的模型）。子会话每轮重发之前全部的截图和控件列表，轮数多的任务（explorer）这部分成了大头，见 5.3 第 5 项。
 4. **审批**：给 `computer` 一条"总是允许"的规则，或者让审查只看批量动作的摘要。省掉每次约 1k tokens 和一次等待，代价是没人把关。
 
 ### 5.3 截图

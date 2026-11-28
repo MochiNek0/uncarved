@@ -1,4 +1,5 @@
 // 评测台的指标：全部从会话日志（$JADE_HOME/sessions/<id>.jsonl）算出来，不另外埋点（I-5：日志能重建整个过程）。
+// computer 模式下真正操作屏幕的是 use_computer 开的子会话：子会话的日志和主会话的合在一起算（子会话的在前，回复取主会话的）。
 
 import type { Block, LogEvent, Usage } from "uncarved";
 
@@ -24,7 +25,7 @@ export interface Metrics {
   imageBytes: number;
   /** 出错的工具调用 */
   toolErrors: number;
-  /** computer 之外用过的工具：评测只看 computer，用了别的（bash、write）算没通过 */
+  /** computer、use_computer 之外用过的工具：评测只看操作屏幕，用了别的（bash、write）算没通过 */
   otherTools: string[];
   /** 最后一次回复的文字 */
   reply: string;
@@ -79,6 +80,7 @@ export function metrics(events: LogEvent[]): Metrics {
       if (text) m.reply = text;
       for (const b of content) {
         if (b.kind !== "tool_use") continue;
+        if (b.name === "use_computer") continue;
         if (b.name !== "computer") {
           other.add(b.name);
           continue;
@@ -100,12 +102,21 @@ export function metrics(events: LogEvent[]): Metrics {
       }
     } else if (e.type === "turn.ended") {
       m.ended = (data as { reason?: string }).reason;
-    } else if (e.origin.by === "plugin" && data && typeof data === "object" && "usage" in data) {
+    } else if (e.origin.by === "plugin" && !e.type.endsWith("/subagent") && data && typeof data === "object" && "usage" in data) {
+      // 子会话的用量事件不算：子会话的日志已经合进来了
       add(m.plugins, data.usage as Usage);
     }
   }
   m.otherTools = [...other].sort();
   return m;
+}
+
+/** 主会话日志里引用的子会话（工具结果的 child） */
+export function childSessions(events: LogEvent[]): string[] {
+  return events.flatMap((e) => {
+    const id = e.type === "tool.completed" ? (e.data as { child?: { sessionId?: string } }).child?.sessionId : undefined;
+    return id ? [id] : [];
+  });
 }
 
 // ---- 汇总和比较 ----

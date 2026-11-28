@@ -1,45 +1,99 @@
-// jade/computer：让模型看屏幕、操作键鼠（见 tool.ts）。目前只支持 Windows（windows.ts）。
-// 默认不开：设 JADE_COMPUTER=1 才注册这个工具。它能操作整台电脑，写代码时不该出现在模型面前。
-// 模型不能看图片时（models@1 的 vision）请求里不给这个工具。
+// jade/computer：让模型看屏幕、操作键鼠。目前只支持 Windows（windows.ts）。
+// 默认不开：设 JADE_COMPUTER=1 才注册。它能操作整台电脑，写代码时不该出现在模型面前。
+//
+// computer 模式（delegate.ts）：主会话只有 use_computer，把任务交给一个子会话；子会话只有 computer 工具（tool.ts），
+// 系统提示词只剩核心的委派说明和 delegate.ts 的 SYSTEM，每轮重发的固定部分从约 7k token 降到约 1k。
+// 只有 use_computer 开的子会话有 computer：别的插件开的子会话（例如 jade/task 配置了 write 的）没有。
+// 模型不能看图片时（models@1 的 vision）请求里不给 use_computer。
 
+import type { Usage } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
 import type { Models, Renderers } from "@uncarved/jade-api/services";
+import { describeSteps, SYSTEM, USE_COMPUTER, useComputerTool, type ComputerProgress } from "./delegate.ts";
 import { computerTool } from "./tool.ts";
 import { windowsDriver, type Driver } from "./windows.ts";
 
+/** use_computer 正在开的子会话：那次调用的 parent.eventId。子会话的 session() 据此知道自己是 computer 模式 */
+const opening = new Set<string>();
+
+/** 驱动（常驻的 PowerShell）整个进程共用：每个子会话各起一个要多等一两秒编译 C#。use_computer 是 exclusive 的，同一时间只有一个子会话在用 */
+let driver: Driver | undefined;
+
+const enabled = () => process.env.JADE_COMPUTER === "1" && process.platform === "win32";
+
 export default definePlugin({
   process(ctx) {
-    ctx.service<Renderers>("renderers@1")?.tool({
-      tool: "computer",
+    ctx.effect(() => () => {
+      driver?.close();
+      driver = undefined;
+    });
+    const renderers = ctx.service<Renderers>("renderers@1");
+    renderers?.tool({ tool: "computer", summary: describeSteps });
+    // 主会话里 use_computer 运行中显示子会话正在做什么
+    renderers?.tool({
+      tool: USE_COMPUTER,
       summary: (input) => {
-        type Step = { action?: string; x?: number; y?: number; element?: number; text?: string; keys?: string; amount?: number; ms?: number };
-        const one = (i: Step) => {
-          if (i.action === "click" || i.action === "scroll") return `${i.action} ${i.element !== undefined ? `[${i.element}]` : `${i.x}, ${i.y}`}${i.amount ? ` ${i.amount}` : ""}`;
-          if (i.action === "type") return `type ${JSON.stringify(i.text ?? "")}`;
-          if (i.action === "key") return `key ${i.keys ?? ""}`;
-          if (i.action === "wait") return `wait ${i.ms}ms`;
-          return String(i.action ?? "");
-        };
-        const i = (input ?? {}) as Step & { actions?: Step[] };
-        return Array.isArray(i.actions) ? i.actions.map(one).join(" → ") : one(i);
+        const task = String((input as { task?: unknown } | null)?.task ?? "");
+        return task.length > 80 ? `${task.slice(0, 80)}…` : task;
+      },
+      progress(update) {
+        const p = update as ComputerProgress;
+        if (p?.kind === "computer-start") return "  ↳ starting";
+        if (p?.kind === "computer-model") return "  ↳ thinking";
+        if (p?.kind === "computer-step") return `  ↳ ${p.decision === "deny" ? "✗ " : ""}${describeSteps(p.input)}`;
+        return undefined;
       },
     });
   },
 
   session(ctx) {
-    if (process.env.JADE_COMPUTER !== "1" || process.platform !== "win32") return;
+    if (!enabled()) return;
     const models = ctx.service<Models>("models@1");
     const available = () => models?.current()?.vision !== false;
+    const parent = ctx.session.parent;
 
-    let driver: Driver | undefined;
-    ctx.effect(() => () => driver?.close());
-    const tool = computerTool({ driver: () => (driver ??= windowsDriver()), available });
-    ctx.kernel.tool(tool);
+    if (parent) {
+      if (!opening.has(parent.eventId)) return;
+      // computer 模式的子会话：computer 工具，系统提示词里别的插件的段落全部去掉（核心的委派说明和 SYSTEM 在这之后才加，见 spawn 的 system）
+      ctx.kernel.tool(computerTool({ driver: () => (driver ??= windowsDriver()), available }));
+      ctx.kernel.hook({ kind: "transform", point: "context.build", order: 100, fn: (req) => ({ ...req, system: [] }) });
+      return;
+    }
 
+    if (!ctx.session.canSpawn) return;
+    /** 跑完、还没记进日志的子会话用量，按 use_computer 调用的 toolUseId */
+    const usage = new Map<string, Usage>();
+    ctx.kernel.tool(
+      useComputerTool({
+        available,
+        spawn: async (ref, signal) => {
+          opening.add(ref.eventId);
+          try {
+            return await ctx.session.spawn({ parent: ref, signal, label: "computer", system: SYSTEM, tools: (t) => t.name === "computer" });
+          } finally {
+            opening.delete(ref.eventId);
+          }
+        },
+        usage: (id, u) => void usage.set(id, u),
+      }),
+    );
+    // 子会话的用量记成本插件的事件（和 jade/task 的子 Agent 一样），界面据此计入会话用量；只能在 hook 里记
+    ctx.kernel.hook({
+      kind: "transform",
+      point: "tool.after",
+      fn: async (outcome, hook) => {
+        const u = usage.get(outcome.call.toolUseId);
+        if (!u) return undefined;
+        usage.delete(outcome.call.toolUseId);
+        await hook.emit("subagent", { toolUseId: outcome.call.toolUseId, usage: u });
+        return undefined;
+      },
+    });
+    ctx.kernel.hook({ kind: "observe", point: "event", fn: (e) => void (e.type === "turn.ended" && usage.clear()) });
     ctx.kernel.hook({
       kind: "transform",
       point: "context.build",
-      fn: (req) => (available() ? req : { ...req, tools: req.tools.filter((t) => t.name !== tool.name) }),
+      fn: (req) => (available() ? req : { ...req, tools: req.tools.filter((t) => t.name !== USE_COMPUTER) }),
     });
   },
 });

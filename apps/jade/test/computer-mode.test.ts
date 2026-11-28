@@ -1,0 +1,102 @@
+// jade/computer 的 computer 模式：主会话只有 use_computer，它开的子会话只有 computer 工具和很短的系统提示词。
+// 子会话里不真的操作屏幕：给 computer 一个超出范围的等待，它在碰驱动之前就报错。插件只在 Windows 上注册，别的系统上跳过。
+
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import type { RuntimeNotice } from "uncarved";
+import { describeSteps, SYSTEM, useComputerTool } from "../plugins/computer/delegate.ts";
+import { DELEGATION } from "../src/session.ts";
+import { cleanup, say, scriptedHost, textOf, use } from "./scripted-ui.ts";
+
+afterEach(cleanup);
+setDefaultTimeout(30_000);
+
+const names = (req: { tools: { name: string }[] }) => req.tools.map((t) => t.name);
+
+describe.skipIf(process.platform !== "win32")("computer mode", () => {
+  let before: string | undefined;
+  beforeEach(() => {
+    before = process.env.JADE_COMPUTER;
+    process.env.JADE_COMPUTER = "1";
+  });
+  afterEach(() => {
+    if (before === undefined) delete process.env.JADE_COMPUTER;
+    else process.env.JADE_COMPUTER = before;
+  });
+
+  test("the main session hands the task to a child that has only the computer tool and a short system prompt", async () => {
+    const { host, shared, send } = await scriptedHost();
+    shared.script.push(
+      use("u1", "use_computer", { task: "open notepad" }),
+      // 子会话
+      { ...use("c1", "computer", { action: "wait", ms: 20_000 }), usage: { inputTokens: 1000, outputTokens: 10 } },
+      say("Notepad is open.", { inputTokens: 1200, outputTokens: 20 }),
+      // 主会话
+      say("done"),
+    );
+    const s = await host.sessions.open();
+    const progress: unknown[] = [];
+    s.subscribe((n: RuntimeNotice) => void (n.type === "tool-progress" && progress.push(n.update)));
+    await send(s, "open notepad for me");
+
+    const [main, child, child2, after] = shared.requests;
+    expect(names(main!)).toContain("use_computer");
+    expect(names(main!)).not.toContain("computer");
+    expect(names(child!)).toEqual(["computer"]);
+    // 系统提示词只有核心的委派说明和 SYSTEM：写代码的提示词、环境、别的插件的段落都没有
+    expect(child!.system.map((seg) => seg.text)).toEqual([DELEGATION, SYSTEM]);
+    expect(textOf(child!.messages[0]!.content)).toBe("open notepad");
+    expect(child2!.messages).toHaveLength(3);
+    expect(textOf(after!.messages.at(-1)!.content)).toBe("Notepad is open.");
+    expect(progress).toEqual([
+      { kind: "computer-start" },
+      { kind: "computer-model" },
+      { kind: "computer-step", input: { action: "wait", ms: 20_000 }, decision: "allow" },
+      { kind: "computer-model" },
+    ]);
+    const logged = (await s.history()).filter((e) => e.type === "jade/computer/subagent").map((e) => e.data);
+    expect(logged).toEqual([{ toolUseId: "u1", usage: { inputTokens: 2200, outputTokens: 30, cacheReadTokens: 0, cacheWriteTokens: 0 } }]);
+  });
+
+  test("other plugins' sub-agents do not get the computer tool, even ones that may write", async () => {
+    const { host, shared, send } = await scriptedHost({ config: { "jade/task": { write: true } } });
+    shared.script.push(use("u1", "task", { description: "look", prompt: "anything" }), say("report"), say("done"));
+    const s = await host.sessions.open();
+    await send(s, "go");
+    expect(names(shared.requests[1]!)).not.toContain("computer");
+    expect(names(shared.requests[1]!)).not.toContain("use_computer");
+  });
+
+  test("without JADE_COMPUTER=1 there is neither tool", async () => {
+    delete process.env.JADE_COMPUTER;
+    const { host, shared, send } = await scriptedHost();
+    shared.script.push(say("hi"));
+    const s = await host.sessions.open();
+    await send(s, "go");
+    expect(names(shared.requests[0]!)).not.toContain("use_computer");
+    expect(names(shared.requests[0]!)).not.toContain("computer");
+  });
+});
+
+describe("use_computer", () => {
+  const run = (tool: ReturnType<typeof useComputerTool>, input: unknown) =>
+    tool.execute(input, { signal: new AbortController().signal, toolUseId: "t", parent: { sessionId: "s", eventId: "e" }, progress() {} } as never);
+
+  test("needs a task, and a model that can see images", async () => {
+    let spawned = 0;
+    const spawn = async () => {
+      spawned++;
+      throw new Error("no");
+    };
+    expect(await run(useComputerTool({ spawn }), { task: " " })).toMatchObject({ isError: true, content: "task must be a non-empty string" });
+    expect(await run(useComputerTool({ spawn, available: () => false }), { task: "x" })).toMatchObject({ isError: true });
+    expect(spawned).toBe(0);
+    expect(await run(useComputerTool({ spawn }), { task: "x" })).toMatchObject({ isError: true, content: "Could not start the computer sub-agent: no" });
+  });
+
+  test("describes a call in one line", () => {
+    expect(describeSteps({ actions: [{ action: "click", element: 3 }, { action: "type", text: "hi" }, { action: "key", keys: "enter" }, { action: "scroll", x: 1, y: 2, amount: -3 }] })).toBe(
+      'click [3] → type "hi" → key enter → scroll 1, 2 -3',
+    );
+    expect(describeSteps({ action: "screenshot" })).toBe("screenshot");
+  });
+});

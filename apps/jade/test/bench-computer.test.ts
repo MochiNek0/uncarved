@@ -1,7 +1,7 @@
 // computer-use 评测台里不碰屏幕的部分：从会话日志算指标、汇总比较、本地网页服务。
 
 import { describe, expect, test } from "bun:test";
-import { metrics, parseLog, summarize, table, type RunResult } from "../scripts/bench-computer/metrics.ts";
+import { childSessions, metrics, parseLog, summarize, table, type RunResult } from "../scripts/bench-computer/metrics.ts";
 import { circles, startSite } from "../scripts/bench-computer/site.ts";
 
 const line = (type: string, data: unknown, origin: unknown = { by: "runtime" }) => JSON.stringify({ v: 1, id: "x", seq: 1, at: "", type, data, origin });
@@ -49,6 +49,31 @@ describe("metrics", () => {
     expect(m.otherTools).toEqual(["bash"]);
     expect(m.reply).toBe("Done: 42");
     expect(m.ended).toBe("end");
+  });
+
+  test("in computer mode the child's log is counted, use_computer is allowed, and the child's usage event is not counted twice", () => {
+    const main = parseLog(
+      [
+        line("model.responded", { content: [{ kind: "tool_use", id: "u", name: "use_computer", input: { task: "x" } }], usage: { inputTokens: 7000, outputTokens: 30 } }, model),
+        line("jade/computer/subagent", { toolUseId: "u", usage: { inputTokens: 2000, outputTokens: 40 } }, { by: "plugin", id: "jade/computer" }),
+        line("tool.completed", { isError: false, content: [{ kind: "text", text: "report" }], child: { sessionId: "kid", seq: 9 } }),
+        line("model.responded", { content: [{ kind: "text", text: "all done" }], usage: { inputTokens: 7100, outputTokens: 5 } }, model),
+        line("turn.ended", { reason: "end" }),
+      ].join("\n"),
+    );
+    expect(childSessions(main)).toEqual(["kid"]);
+    const child = parseLog(
+      [
+        line("model.responded", { content: [{ kind: "tool_use", id: "c", name: "computer", input: { actions: [{ action: "click", element: 1 }] } }], usage: { inputTokens: 1000, outputTokens: 20 } }, model),
+        line("tool.completed", { isError: false, content: [img("aa")] }),
+        line("model.responded", { content: [{ kind: "text", text: "report" }], usage: { inputTokens: 1000, outputTokens: 20 } }, model),
+        line("turn.ended", { reason: "end" }),
+      ].join("\n"),
+    );
+    const m = metrics([...child, ...main]);
+    expect(m).toMatchObject({ rounds: 4, computerCalls: 1, steps: 1, screenshots: 1, otherTools: [], reply: "all done", ended: "end" });
+    expect(m.model).toEqual({ input: 16100, output: 75, cacheRead: 0, cacheWrite: 0 });
+    expect(m.plugins.input).toBe(0);
   });
 
   test("summarizes per task and compares with a baseline", () => {

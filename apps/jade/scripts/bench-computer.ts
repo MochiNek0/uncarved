@@ -14,12 +14,12 @@ import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { metrics, parseLog, summarize, table, type Report, type RunResult } from "./bench-computer/metrics.ts";
+import { childSessions, metrics, parseLog, summarize, table, type Report, type RunResult } from "./bench-computer/metrics.ts";
 import { startSite } from "./bench-computer/site.ts";
 import { TASKS, type Ctx, type Task } from "./bench-computer/tasks.ts";
 import { kill, killTree, pids } from "./bench-computer/win.ts";
 
-const SUFFIX = "\n\nUse only the computer tool for this task.";
+const SUFFIX = "\n\nUse the use_computer tool for this task, and no other tool.";
 
 function args() {
   const a = process.argv.slice(2);
@@ -124,10 +124,21 @@ async function runOnce(task: Task, run: number, o: ReturnType<typeof args>, home
     if (!log) return { ...base, seconds, ok: false, detail: res.timedOut ? "timed out before the session started" : `no session log; ${res.stderr.trim().split("\n").at(-1)}` };
     const text = readFileSync(log, "utf8");
     copyFileSync(log, path.join(out, `${task.id}-${run}.jsonl`));
-    const events = parseLog(text);
+    const main = parseLog(text);
+    // use_computer 开的子会话：日志一起拷走、一起算（子会话的在前，回复取主会话的）
+    let logBytes = Buffer.byteLength(text);
+    const children = childSessions(main).flatMap((id, i) => {
+      const file = path.join(home, "sessions", `${id}.jsonl`);
+      if (!existsSync(file)) return [];
+      const t = readFileSync(file, "utf8");
+      logBytes += Buffer.byteLength(t);
+      copyFileSync(file, path.join(out, `${task.id}-${run}.child${i + 1}.jsonl`));
+      return parseLog(t);
+    });
+    const events = [...children, ...main];
     const m = metrics(events);
     const model = events.flatMap((e) => (e.type === "model.responded" && e.origin.by === "model" ? [e.origin.model] : []))[0];
-    const result = { ...base, seconds, logBytes: Buffer.byteLength(text), session: path.basename(log, ".jsonl"), metrics: m, ...(model ? { model } : {}) };
+    const result = { ...base, seconds, logBytes, session: path.basename(log, ".jsonl"), metrics: m, ...(model ? { model } : {}) };
     // 先判断再清理：计算器的显示要在关掉之前读
     const v = await task.verify(ctx, m);
     if (res.timedOut) return { ...result, ok: false, detail: `timed out after ${o.timeoutMs / 60_000} min; ${v.detail}` };
@@ -152,7 +163,10 @@ async function main() {
   }
   if (process.platform !== "win32") throw new Error("the computer plugin only runs on Windows");
   // 先读 baseline：路径写错了（例如 shell 吃掉了反斜杠）要在开始操作屏幕之前就报错，不是跑完一小时才报
-  const baseline = o.baseline ? summarize((JSON.parse(readFileSync(o.baseline, "utf8")) as Report).runs) : undefined;
+  // 只取这次跑的任务：只跑几个任务时，合计一行要和基线里同样几个任务的合计比
+  const baseline = o.baseline
+    ? summarize((JSON.parse(readFileSync(o.baseline, "utf8")) as Report).runs.filter((r) => o.tasks.some((t) => t.id === r.task)))
+    : undefined;
 
   const realHome = process.env.JADE_HOME || path.join(os.homedir(), ".jade");
   const home = mkdtempSync(path.join(os.tmpdir(), "jade-bench-home-"));
