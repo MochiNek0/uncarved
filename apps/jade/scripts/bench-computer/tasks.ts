@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { Metrics } from "./metrics.ts";
 import type { Site } from "./site.ts";
-import { closeExplorerUnder, openBrowser, readCalculator } from "./win.ts";
+import { closeExplorerExcept, explorerWindows, openBrowser, readCalculator } from "./win.ts";
 
 export interface Ctx {
   /** 这一次运行专用的空目录，也是 jade 的工作目录 */
@@ -70,7 +70,8 @@ export const TASKS: Task[] = [
     id: "explorer",
     prompt: (c) => `Using File Explorer, create a new folder named bench-${c.token} inside the folder ${c.dir}`,
     async setup(c) {
-      c.cleanup(() => closeExplorerUnder(c.dir));
+      const before = await explorerWindows();
+      c.cleanup(() => closeExplorerExcept(before));
     },
     verify(c) {
       return existsSync(path.join(c.dir, `bench-${c.token}`)) ? pass() : fail("the folder does not exist");

@@ -25,7 +25,11 @@ function args() {
   const a = process.argv.slice(2);
   const get = (name: string) => {
     const i = a.indexOf(name);
-    return i >= 0 ? a[i + 1] : undefined;
+    if (i < 0) return undefined;
+    const v = a[i + 1];
+    // 漏写了值（例如 --baseline 后面没给文件）时报错，不悄悄当作没给
+    if (v === undefined || v.startsWith("--")) throw new Error(`${name} needs a value`);
+    return v;
   };
   const mode = get("--mode") ?? "yolo";
   if (mode !== "yolo" && mode !== "auto") throw new Error("--mode must be yolo or auto");

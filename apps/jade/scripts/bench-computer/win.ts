@@ -49,11 +49,18 @@ export async function openBrowser(url: string, profile: string, cleanup: (fn: ()
   await new Promise((r) => setTimeout(r, 3000));
 }
 
-/** 关掉显示 dir 或它下面目录的资源管理器窗口 */
-export async function closeExplorerUnder(dir: string): Promise<void> {
-  await ps(
-    `(New-Object -ComObject Shell.Application).Windows() | Where-Object { $_.Document -and $_.Document.Folder -and $_.Document.Folder.Self.Path -like ${quote(`${dir}*`)} } | ForEach-Object { $_.Quit() }`,
-  ).catch(() => {});
+const EXPLORER_WINDOWS = `(New-Object -ComObject Shell.Application).Windows() | Where-Object { $_.Document -and $_.Document.Folder }`;
+
+/** 现在开着的资源管理器窗口（窗口句柄） */
+export async function explorerWindows(): Promise<number[]> {
+  const out = await ps(`${EXPLORER_WINDOWS} | ForEach-Object { $_.HWND }`).catch(() => "");
+  return out ? out.split(/\s+/).map(Number) : [];
+}
+
+/** 关掉 before 里没有的资源管理器窗口：模型可能从工作目录走到别处，按路径找会漏掉 */
+export async function closeExplorerExcept(before: number[]): Promise<void> {
+  const keep = before.length ? before.join(",") : "0";
+  await ps(`${EXPLORER_WINDOWS} | Where-Object { @(${keep}) -notcontains $_.HWND } | ForEach-Object { $_.Quit() }`).catch(() => {});
 }
 
 /** 计算器显示的内容（例如 "Display is 7,006,652"，按控件 ID 找，不管系统语言）；没开着时 undefined */
