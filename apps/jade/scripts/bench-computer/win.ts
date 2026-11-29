@@ -30,13 +30,16 @@ export function killTree(pid: number): Promise<void> {
   return new Promise((resolve) => execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => resolve()));
 }
 
-/** 用单独的配置目录开一个最大化的浏览器窗口；清理时按命令行里的配置目录找到它的全部进程 */
+/**
+ * 用单独的配置目录开一个最大化的浏览器窗口；清理时按命令行里的配置目录找到它的全部进程。
+ * 关掉遮挡检测：窗口开在别的窗口后面时 Chrome 不画网页，放到前台以后也还是白的（11-29 两次评测里子会话看到空白页，等、刷新，多花好几轮）
+ */
 export async function openBrowser(url: string, profile: string, cleanup: (fn: () => Promise<void>) => void): Promise<void> {
   const exe = findBrowser();
   if (!exe) throw new Error("no Chrome or Edge found (set JADE_BROWSER)");
   const child = spawn(
     exe,
-    [`--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-features=Translate", "--start-maximized", "--new-window", url],
+    [`--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-features=Translate,CalculateNativeWinOcclusion", "--disable-backgrounding-occluded-windows", "--start-maximized", "--new-window", url],
     { detached: true, stdio: "ignore" },
   );
   child.unref();
@@ -47,6 +50,22 @@ export async function openBrowser(url: string, profile: string, cleanup: (fn: ()
   });
   // 等窗口出来、页面画好
   await new Promise((r) => setTimeout(r, 3000));
+  // 新进程不一定能抢到前台（用户刚在别的窗口里操作过时 Windows 不让）。没抢到时子会话先看到别的窗口，
+  // 会去任务栏上找浏览器，点开用户自己的 Chrome（个人资料选择窗口），后面几次运行都被它挡着：这一次不算，报出来
+  if (!(await focusProfile(profile))) throw new Error("the bench browser could not be brought to the front; another window kept focus");
+}
+
+/** 把这个配置目录的浏览器窗口放到前台；返回它是不是前台窗口 */
+async function focusProfile(profile: string): Promise<boolean> {
+  const out = await ps(
+    `Add-Type -Namespace Jade -Name W -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);'
+$ids = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like ${quote(`*--user-data-dir=${profile}*`)} } | ForEach-Object { [uint32]$_.ProcessId })
+$w = Get-Process -Id $ids -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if ($w) { [Jade.W]::keybd_event(0x12, 0, 0, [IntPtr]::Zero); [Jade.W]::keybd_event(0x12, 0, 2, [IntPtr]::Zero); [void][Jade.W]::SetForegroundWindow($w.MainWindowHandle); Start-Sleep -Milliseconds 300 }
+$p = [uint32]0; [void][Jade.W]::GetWindowThreadProcessId([Jade.W]::GetForegroundWindow(), [ref]$p)
+if ($ids -contains $p) { 'front' } else { 'other' }`,
+  ).catch(() => "");
+  return out === "front";
 }
 
 const EXPLORER_WINDOWS = `(New-Object -ComObject Shell.Application).Windows() | Where-Object { $_.Document -and $_.Document.Folder }`;
