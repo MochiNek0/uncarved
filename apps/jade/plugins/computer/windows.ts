@@ -62,9 +62,12 @@ export interface Driver {
   scroll(x: number, y: number, notches: number, signal: AbortSignal): Promise<void>;
   /**
    * 等前台窗口不再变化：至少 minMs，之后每 100 ms 看一次，连续两次一样就返回，最多 maxMs。
-   * change：要先变过再停下来才算（等一个还没出现的窗口）。返回用了多少毫秒、停下来没有、变过没有
+   * change：要等到一个新窗口（前台不是 avoid 的窗口）出来、画面变过、连续约 0.5 s 不变才算（等一个还没出现的窗口）。
+   * 返回用了多少毫秒、停下来没有、变过没有
    */
-  settle(minMs: number, maxMs: number, change: boolean, signal: AbortSignal): Promise<Settled>;
+  settle(minMs: number, maxMs: number, change: boolean, signal: AbortSignal, avoid?: number): Promise<Settled>;
+  /** 前台窗口的句柄（0：没有） */
+  foreground(signal: AbortSignal): Promise<number>;
   /** 前台窗口里能操作的控件，按界面上的顺序，最多 max 个 */
   elements(max: number, signal: AbortSignal): Promise<Element[]>;
   close(): void;
@@ -192,18 +195,27 @@ public static class JadeComputer {
   // change 为 1 时要先看到和开始时不一样，再停下来才算：等的东西（新窗口、网页）还没出现时屏幕也是静止的。
   // 回复 "OK 用了多少毫秒 停下来了(1|0) 变过(1|0)"
   const int STEP = 100;
-  static string Settle(int min, int max, bool change) {
+  // change 时只认新出现的窗口：前台换成 avoid（这次调用开始时的前台窗口）以外的窗口、画面和开始时不一样，
+  // 而且连续 CHANGE_STABLE 次一样才算。原来只看画面：按 enter 打开应用时，开始菜单一关、回到原来的窗口，
+  // 画面就"变过又停下"，应用还没出来就往下走，后面打的字进了原来的窗口（VS Code）；资源管理器画出来以后还要一会儿才接得住键盘
+  const int CHANGE_STABLE = 5;
+  static string Settle(int min, int max, bool change, long avoid) {
     var t = System.Diagnostics.Stopwatch.StartNew();
     byte[] first = Fingerprint(), prev = first;
     bool changed = false;
+    int same = 0;
     while (true) {
       Thread.Sleep(STEP);
       byte[] cur = Fingerprint();
-      bool same = Same(prev, cur);
-      if (!changed && !Same(first, cur)) changed = true;
+      same = Same(prev, cur) ? same + 1 : 0;
+      if (!changed && !Same(first, cur)) {
+        long fg = GetForegroundWindow().ToInt64();
+        if (!change || (fg != 0 && fg != avoid)) changed = true;
+        else same = 0;
+      }
       prev = cur;
       long ms = t.ElapsedMilliseconds;
-      if (same && ms >= min && (changed || !change)) return "OK " + ms + " 1 " + (changed ? 1 : 0);
+      if (ms >= min && (change ? changed && same >= CHANGE_STABLE : same >= 1)) return "OK " + ms + " 1 " + (changed ? 1 : 0);
       if (ms >= max) return "OK " + ms + " 0 " + (changed ? 1 : 0);
     }
   }
@@ -279,7 +291,8 @@ public static class JadeComputer {
     var a = line.Split(' ');
     if (a[0] == "shot") return Shot(int.Parse(a[1]), a.Length > 2 ? int.Parse(a[2]) : 0);
     if (a[0] == "elements") return Elements(int.Parse(a[1]));
-    if (a[0] == "settle") return Settle(int.Parse(a[1]), int.Parse(a[2]), a.Length > 3 && a[3] == "1");
+    if (a[0] == "settle") return Settle(int.Parse(a[1]), int.Parse(a[2]), a.Length > 3 && a[3] == "1", a.Length > 4 ? long.Parse(a[4]) : 0);
+    if (a[0] == "fg") return "OK " + GetForegroundWindow().ToInt64();
     POINT p;
     if (GetCursorPos(out p) && p.X <= 2 && p.Y <= 2) return "STOP";
     switch (a[0]) {
@@ -435,8 +448,11 @@ export function windowsDriver(): Driver {
     async scroll(x, y, notches, signal) {
       await run(`scroll ${x} ${y} ${notches}`, signal);
     },
-    async settle(minMs, maxMs, change, signal) {
-      const [, ms, stable, changed] = (await run(`settle ${Math.round(minMs)} ${Math.round(maxMs)} ${change ? 1 : 0}`, signal)).split(" ");
+    async foreground(signal) {
+      return Number((await run("fg", signal)).split(" ")[1]);
+    },
+    async settle(minMs, maxMs, change, signal, avoid) {
+      const [, ms, stable, changed] = (await run(`settle ${Math.round(minMs)} ${Math.round(maxMs)} ${change ? 1 : 0} ${avoid ?? 0}`, signal)).split(" ");
       return { ms: +ms!, stable: stable === "1", changed: changed === "1" };
     },
     async elements(max, signal) {

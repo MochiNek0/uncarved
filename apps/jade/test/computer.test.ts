@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { computerTool, describeElement, elideOldLooks, findOption, parseKeys } from "../plugins/computer/tool.ts";
+import { computerTool, describeElement, elideOldLooks, findOption, parseKeys, relocate } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, type Driver, type Element, type Settled } from "../plugins/computer/windows.ts";
 
 /** 屏幕 2560x1440，截图缩成 1280x720：坐标乘 2 */
@@ -37,8 +37,11 @@ function fakeDriver(opts: Opts = {}) {
     async scroll(x, y, n) {
       calls.push(`scroll ${x} ${y} ${n}`);
     },
-    async settle(min, max, change) {
-      settles.push(`${min} ${max} ${change}`);
+    async foreground() {
+      return 42;
+    },
+    async settle(min, max, change, _signal, avoid) {
+      settles.push(`${min} ${max} ${change}${avoid !== undefined ? ` avoid ${avoid}` : ""}`);
       if (opts.settleFails) throw new Error("the handle is invalid");
       return change ? (opts.waited ?? { ms: max, stable: false, changed: false }) : { ms: min, stable: true, changed: false };
     },
@@ -133,6 +136,29 @@ describe("computer tool", () => {
     expect(r.isError).toBeFalsy();
     expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["click 63 534 left 1", "scroll 340 400 3", "click 100 600 left 1"]);
     expect(firstText(r)).toBe('Done: clicked left on [2] checkbox "I agree", scrolled down 3 on [1] edit "Email", clicked left on [3] button "Submit". Screen now (1280x720):');
+  });
+
+  test("after an earlier step changed the page, a click by element number finds the element where it is now", async () => {
+    // 点了勾选框之后页面往下挪了 100 像素
+    const shifted = FORM.map((e) => ({ ...e, y: e.y + 100 }));
+    const { calls, run } = setup({ elements: FORM, opened: shifted });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "click", element: 2 }, { action: "click", element: 3 }] });
+    expect(r.isError).toBeFalsy();
+    // 第一个点击按截图里的位置，第二个按重读的位置
+    expect(calls.filter((c) => c.startsWith("click"))).toEqual(["click 63 534 left 1", "click 100 700 left 1"]);
+    expect(firstText(r)).toBe('Done: clicked left on [2] checkbox "I agree", clicked left on [3] button "Submit". Screen now (1280x720):');
+  });
+
+  test("an element that is gone after the earlier steps is not clicked, and the list stops there", async () => {
+    const { calls, run } = setup({ elements: FORM, opened: [FORM[0]!, FORM[1]!] });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "click", element: 2 }, { action: "click", element: 3 }, { action: "type", text: "x" }] });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toBe(
+      'Done: clicked left on [2] checkbox "I agree". Step 2 failed: [3] button "Submit" is no longer in the active window after the earlier steps, so it was not clicked. The steps after it were not run. Screen now (1280x720):',
+    );
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["click 63 534 left 1"]);
   });
 
   test("select opens a dropdown and clicks the choice in the same call", async () => {
@@ -252,12 +278,21 @@ describe("computer tool", () => {
     expect(calls).toEqual(["key 91", "type notepad", "key 13", "type hello", "shot 1280 q80"]);
   });
 
-  test("every step waits for the window to settle; a wait ends once the screen has changed and settled", async () => {
+  test("action \"actions\" next to the list is taken as the list; without a list it is an error", async () => {
+    const { calls, run } = setup();
+    const r = await run({ action: "actions", actions: [{ action: "type", text: "hi" }, { action: "key", keys: "enter" }] });
+    expect(r.isError).toBeFalsy();
+    expect(calls).toEqual(["type hi", "key 13", "shot 1280 q80"]);
+    expect((await run({ action: "actions" })).isError).toBe(true);
+  });
+
+  test("every step waits for the window to settle; a wait ends once a new window has appeared and settled", async () => {
     const { settles, run } = setup({ waited: { ms: 700, stable: true, changed: true } });
     const r = await run({ actions: [{ action: "key", keys: "win" }, { action: "wait", ms: 2000 }, { action: "type", text: "x" }] });
     expect(r.isError).toBeFalsy();
-    expect(settles).toEqual(["300 1500 false", "0 2000 true", "300 1500 false"]);
-    expect(firstText(r)).toBe("Done: pressed win, waited 700 ms (until the screen changed and settled), typed 1 characters. Screen now (1280x720):");
+    // wait 只认这次调用开始时的前台窗口（42）以外的新窗口
+    expect(settles).toEqual(["300 1500 false", "0 2000 true avoid 42", "300 1500 false"]);
+    expect(firstText(r)).toBe("Done: pressed win, waited 700 ms (until a new window appeared and settled), typed 1 characters. Screen now (1280x720):");
   });
 
   test("when the screen can not be watched it falls back to fixed waits", async () => {
@@ -380,6 +415,19 @@ describe("findOption", () => {
   });
 });
 
+describe("relocate", () => {
+  const cell = (x: number, y: number): Element => ({ role: "button", name: "", x, y, width: 100, height: 100 });
+  test("the same role and name nearest to where it was; unnamed ones must cover the old centre", () => {
+    const old: Element = { role: "button", name: "3", x: 100, y: 100, width: 40, height: 40 };
+    const near = { ...old, x: 130 };
+    expect(relocate(old, [{ ...old, x: 900 }, near, { ...old, role: "link", x: 100 }])).toBe(near);
+    expect(relocate(old, [{ ...old, name: "4" }])).toBeUndefined();
+    const grid = [cell(0, 0), cell(100, 0), cell(200, 0)];
+    expect(relocate(cell(100, 0), grid)).toBe(grid[1]);
+    expect(relocate(cell(100, 300), grid)).toBeUndefined();
+  });
+});
+
 describe("parseKeys", () => {
   test("names, letters, digits and function keys", () => {
     expect(parseKeys("enter")).toEqual([0x0d]);
@@ -389,6 +437,17 @@ describe("parseKeys", () => {
     expect(parseKeys("win+1")).toEqual([0x5b, 0x31]);
     expect(parseKeys("ctrl+")).toBeUndefined();
     expect(parseKeys("f25")).toBeUndefined();
+  });
+
+  test("plus, minus and other punctuation keys", () => {
+    expect(parseKeys("ctrl+plus")).toEqual([0x11, 0xbb]);
+    expect(parseKeys("ctrl++")).toEqual([0x11, 0xbb]);
+    expect(parseKeys("ctrl+=")).toEqual([0x11, 0xbb]);
+    expect(parseKeys("ctrl+-")).toEqual([0x11, 0xbd]);
+    expect(parseKeys("ctrl+minus")).toEqual([0x11, 0xbd]);
+    expect(parseKeys("ctrl+0")).toEqual([0x11, 0x30]);
+    expect(parseKeys("*")).toEqual([0x6a]);
+    expect(parseKeys("ctrl+/")).toEqual([0x11, 0xbf]);
   });
 });
 

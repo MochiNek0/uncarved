@@ -26,6 +26,19 @@ export const WRAP_UP =
 /** 轮数用完才写的报告，前面加这句给主会话 */
 export const LIMIT_NOTE = `(The computer sub-agent stopped after ${MAX_ROUNDS} turns. If the report shows something left to do, call use_computer again with only what remains.)`;
 
+/**
+ * 接在任务和第一张截图后面，是交任务那条消息的最后一块。主会话的模型不听 use_computer 描述里的话，
+ * 照样写"每点一下页面可能会变，先找到下一个再点""报告每点一下之后页面的样子"；deepseek 听任务原文胜过系统提示词，
+ * 9 个圆圈点 9 次（评测台 numbers 3 次里 2 次）。放在离第一次回复最近的地方
+ */
+export const HOW_TO_WORK =
+  "How to work, whatever the task above says about it: plan the steps, then put all of them up to the first one that needs something " +
+  "not on this screen into one actions list: every click on things you can see here, a whole form, keyboard steps into a window you open. " +
+  "A window or dialog opening is not a reason to end the list: one you open with the keyboard has the focus, so go on typing into it " +
+  "(an app opened from the Start menu: type the text; Save As opened with ctrl+shift+s: type the full path and press enter). " +
+  "Do not click one first to test: if a click moves the others, the tool finds each element again by its number, and stops the list if one is gone. " +
+  "If the task asks what happened after each step, the screenshot after the list shows it: report from that, do not look after every step.";
+
 /** 子会话的状态：index.ts 的 turn.continue 关卡读它 */
 export interface Control {
   /** 已经在要报告了：只再给一次回复 */
@@ -51,9 +64,16 @@ export const SYSTEM =
   `You have about ${MAX_ROUNDS} turns. Each call costs a round trip, so before every call plan the steps ahead and put all of them, up to the first one that needs something you have not seen yet, into one actions list. ` +
   "A window, dialog or page you open with the keyboard gets the keyboard focus, so typing and shortcuts can go on in the same list without a look: " +
   "win, the app's name, enter, then the text to type; win+e, ctrl+l, the path, enter, ctrl+shift+n, the folder name, enter; ctrl+shift+s, the full file path, enter. Each of these is one call. " +
+  "(A Save As dialog opens with the file name box focused and its text selected: typing the full path, extension included, replaces it, and the name is kept as typed.) " +
   "Element numbers stay valid for the whole list, so clicking several elements you can see one after another, or filling a whole form " +
   "(click a field, type, click the next field, type, select a dropdown choice, tick the box, click submit), is one call, not one call per step. " +
-  "Stop a list only before a click on something not in the current screenshot, or a choice that depends on what happens (an opponent's move). " +
+  "Stop a list only before a click on something not in the current screenshot, or a choice that depends on what happens (an opponent's move); " +
+  "a window or dialog opening is not such a point. " +
+  "Do not click one item first to test, put all the clicks you can see in the list: a click by element number finds that element again if an earlier step moved it, " +
+  "and the list stops if it is gone. " +
+  "Batching is never riskier than stepping: either way you get a screenshot right after, and if something went wrong you continue from there. " +
+  "The task was written by someone who has not seen the screen. Take from it what to achieve and every detail (names, text, paths, what to report); " +
+  "where it tells you how to work (take a screenshot first, one click at a time, look or wait after each step, things may move), work by these rules instead. " +
   "The tool already waits after every step until the window stops changing; add a wait only after starting an app or loading a page. " +
   "The task comes with a screenshot and the element list of the screen as it is now: act on it right away instead of taking another screenshot first. " +
   "Prefer element numbers from the list over coordinates. " +
@@ -110,7 +130,11 @@ export function useComputerTool(opts: UseComputerOptions): Tool {
       "It has no other tools: do file and command work yourself. Give one whole task per call rather than single clicks; " +
       "say what to achieve and pass on every detail the user gave, but do not prescribe how to do it step by step, " +
       "and do not ask it to observe, wait or verify after each action: it decides that itself, and every extra look costs a round trip. " +
-      "If the report shows something left to do, call again with what remains.",
+      "Leave out phrases like \"take a screenshot first\", \"one at a time\", \"look at the screen after each click\" or \"things may move\"; " +
+      "it already starts from a screenshot. " +
+      "If the report shows something left to do, call again with what remains. " +
+      "If it says the steps are done and the screen shows no error, take it as done: many apps and pages give no clear success message, " +
+      "so do not call again just to double-check.",
     inputSchema: {
       type: "object",
       properties: { task: { type: "string", description: "complete instructions, including what to report back" } },
@@ -166,7 +190,7 @@ export function useComputerTool(opts: UseComputerOptions): Tool {
         } catch (e) {
           if (ctx.signal.aborted) throw e;
         }
-        await turn(task, look);
+        await turn(task, [...look, { kind: "text", text: HOW_TO_WORK, origin: { by: "runtime" }, trust: "trusted" }]);
         // 轮数用完时最后一条回复通常只有工具调用：再要一次报告，否则主会话什么也拿不到
         if (!ctx.signal.aborted && !lastText(child)) {
           control.wrapUp = true;

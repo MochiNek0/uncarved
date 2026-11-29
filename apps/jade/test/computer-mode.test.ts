@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { RuntimeNotice } from "uncarved";
-import { describeSteps, LIMIT_NOTE, MAX_ROUNDS, SYSTEM, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
+import { describeSteps, HOW_TO_WORK, LIMIT_NOTE, MAX_ROUNDS, SYSTEM, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
 import { DELEGATION } from "../src/session.ts";
 import { cleanup, say, scriptedHost, textOf, use } from "./scripted-ui.ts";
 
@@ -44,9 +44,11 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     expect(names(child!)).toEqual(["computer"]);
     // 系统提示词只有核心的委派说明和 SYSTEM：写代码的提示词、环境、别的插件的段落都没有
     expect(child!.system.map((seg) => seg.text)).toEqual([DELEGATION, SYSTEM]);
-    // 任务后面附着交任务时的截图和控件列表；没有桌面（截不到图）时只有任务
-    const [task, ...look] = child!.messages[0]!.content;
+    // 任务后面附着交任务时的截图和控件列表（没有桌面、截不到图时没有），最后是怎么做的提醒
+    const [task, ...rest] = child!.messages[0]!.content;
+    const look = rest.slice(0, -1);
     expect(textOf([task!])).toBe("open notepad");
+    expect(textOf([rest.at(-1)!])).toBe(HOW_TO_WORK);
     if (look.length) expect(look.map((b) => b.kind).slice(0, 2)).toEqual(["text", "image"]);
     expect(child2!.messages).toHaveLength(3);
     expect(textOf(after!.messages.at(-1)!.content)).toBe("Notepad is open.");
