@@ -18,6 +18,11 @@ import { StoppedError, type Button, type Driver, type Element, type Screen } fro
 
 /** 截图的长边。越大越费 token，模型也不会因此点得更准 */
 const MAX_SIDE = 1280;
+/**
+ * 截图用这个质量的 JPEG：token 只看尺寸，格式只影响字节。PNG 一张 300 KB 到 1.5 MB（桌面上有照片时），每次请求都要上传、日志里都要存；
+ * JPEG 80 小 60% 以上，终端里的小字照样清楚
+ */
+const JPEG_QUALITY = 80;
 /** 每个动作之后等界面反应，再做下一个或截图 */
 const SETTLE_MS = 500;
 const MAX_WAIT_MS = 10_000;
@@ -228,7 +233,7 @@ export function computerTool(opts: ComputerOptions): Tool {
 
   /** 截图，再读前台窗口的控件；读不到控件不影响截图，只是这次没有列表 */
   async function look(d: Driver, signal: AbortSignal): Promise<Look> {
-    const screen = await d.screenshot(MAX_SIDE, signal);
+    const screen = await d.screenshot(MAX_SIDE, signal, JPEG_QUALITY);
     let elements: Element[] = [];
     try {
       elements = await d.elements(MAX_ELEMENTS, signal);
@@ -252,7 +257,7 @@ export function computerTool(opts: ComputerOptions): Tool {
   const text = (t: string): Block => ({ kind: "text", text: t, origin: { by: "tool", name: "computer" }, trust: "untrusted" });
   const image = (s: Screen): Block => ({
     kind: "image",
-    source: { type: "base64", media_type: "image/png", data: s.png.toString("base64") },
+    source: { type: "base64", media_type: s.mediaType, data: s.data.toString("base64") },
     origin: { by: "tool", name: "computer" },
     trust: "untrusted",
   });

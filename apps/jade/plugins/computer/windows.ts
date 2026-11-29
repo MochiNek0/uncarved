@@ -14,7 +14,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 
 export interface Screen {
-  png: Buffer;
+  /** 图片的字节，格式见 mediaType */
+  data: Buffer;
+  mediaType: "image/png" | "image/jpeg";
   /** 屏幕的物理像素 */
   width: number;
   height: number;
@@ -42,7 +44,8 @@ export interface Element {
 }
 
 export interface Driver {
-  screenshot(maxSide: number, signal: AbortSignal): Promise<Screen>;
+  /** quality 给了就是这个质量（1–100）的 JPEG，没给是 PNG */
+  screenshot(maxSide: number, signal: AbortSignal, quality?: number): Promise<Screen>;
   /** 坐标是屏幕的物理像素 */
   click(x: number, y: number, button: Button, count: number, signal: AbortSignal): Promise<void>;
   type(text: string, signal: AbortSignal): Promise<void>;
@@ -111,7 +114,8 @@ public static class JadeComputer {
     return (vk >= 0x21 && vk <= 0x2E) || vk == 0x5B || vk == 0x5C;
   }
 
-  static string Shot(int maxSide) {
+  static ImageCodecInfo jpeg;
+  static string Shot(int maxSide, int quality) {
     int w = GetSystemMetrics(0), h = GetSystemMetrics(1);
     using (var full = new Bitmap(w, h, PixelFormat.Format24bppRgb)) {
       using (var g = Graphics.FromImage(full)) g.CopyFromScreen(0, 0, 0, 0, new Size(w, h));
@@ -123,7 +127,13 @@ public static class JadeComputer {
           g.InterpolationMode = InterpolationMode.HighQualityBicubic;
           g.DrawImage(full, 0, 0, sw, sh);
         }
-        small.Save(ms, ImageFormat.Png);
+        if (quality <= 0) small.Save(ms, ImageFormat.Png);
+        else {
+          if (jpeg == null) foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.FormatID == ImageFormat.Jpeg.Guid) jpeg = c;
+          var ps = new EncoderParameters(1);
+          ps.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+          small.Save(ms, jpeg, ps);
+        }
         return "OK " + w + " " + h + " " + sw + " " + sh + " " + Convert.ToBase64String(ms.ToArray());
       }
     }
@@ -198,7 +208,7 @@ public static class JadeComputer {
 
   public static string Run(string line) {
     var a = line.Split(' ');
-    if (a[0] == "shot") return Shot(int.Parse(a[1]));
+    if (a[0] == "shot") return Shot(int.Parse(a[1]), a.Length > 2 ? int.Parse(a[2]) : 0);
     if (a[0] == "elements") return Elements(int.Parse(a[1]));
     POINT p;
     if (GetCursorPos(out p) && p.X <= 2 && p.Y <= 2) return "STOP";
@@ -338,9 +348,10 @@ export function windowsDriver(): Driver {
   }
 
   return {
-    async screenshot(maxSide, signal) {
-      const [, w, h, sw, sh, data] = (await run(`shot ${maxSide}`, signal)).split(" ");
-      return { png: Buffer.from(data!, "base64"), width: +w!, height: +h!, shotWidth: +sw!, shotHeight: +sh! };
+    async screenshot(maxSide, signal, quality) {
+      const q = quality ? Math.min(100, Math.max(1, Math.round(quality))) : 0;
+      const [, w, h, sw, sh, data] = (await run(`shot ${maxSide} ${q}`, signal)).split(" ");
+      return { data: Buffer.from(data!, "base64"), mediaType: q ? "image/jpeg" : "image/png", width: +w!, height: +h!, shotWidth: +sw!, shotHeight: +sh! };
     },
     async click(x, y, button, count, signal) {
       await run(`click ${x} ${y} ${button} ${count}`, signal);

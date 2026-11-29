@@ -11,9 +11,9 @@ type Opts = { stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
   const driver: Driver = {
-    async screenshot(maxSide) {
-      calls.push(`shot ${maxSide}`);
-      return { png: Buffer.from("png"), width: 2560, height: 1440, shotWidth: 1280, shotHeight: 720 };
+    async screenshot(maxSide, _signal, quality) {
+      calls.push(`shot ${maxSide}${quality ? ` q${quality}` : ""}`);
+      return { data: Buffer.from("jpg"), mediaType: quality ? "image/jpeg" : "image/png", width: 2560, height: 1440, shotWidth: 1280, shotHeight: 720 };
     },
     async click(x, y, button, count) {
       if (opts.stop) throw new StoppedError("stopped");
@@ -64,13 +64,13 @@ describe("computer tool", () => {
     expect(tool.concurrency).toBe("exclusive");
   });
 
-  test("screenshot returns the downscaled image", async () => {
+  test("screenshot returns the downscaled image as a JPEG", async () => {
     const { calls, run } = setup();
     const r = await run({ action: "screenshot" });
     expect(r.isError).toBeFalsy();
     expect(firstText(r)).toBe("Screenshot. Screen now (1280x720):");
-    expect((r.content as { kind: string }[])[1]!.kind).toBe("image");
-    expect(calls).toEqual(["shot 1280"]);
+    expect((r.content as { kind: string; source?: unknown }[])[1]).toMatchObject({ kind: "image", source: { type: "base64", media_type: "image/jpeg" } });
+    expect(calls).toEqual(["shot 1280 q80"]);
   });
 
   test("clicks map screenshot coordinates to the screen and return a new screenshot", async () => {
@@ -79,7 +79,7 @@ describe("computer tool", () => {
     const r = await run({ action: "click", x: 100, y: 50, clicks: 2 });
     expect(r.isError).toBeFalsy();
     expect(firstText(r)).toBe("Done: clicked left x2 at (100, 50). Screen now (1280x720):");
-    expect(calls).toEqual(["shot 1280", "click 200 100 left 2", "shot 1280"]);
+    expect(calls).toEqual(["shot 1280 q80", "click 200 100 left 2", "shot 1280 q80"]);
   });
 
   test("a click before any screenshot does nothing and hands over a screenshot", async () => {
@@ -87,7 +87,7 @@ describe("computer tool", () => {
     const r = await run({ action: "click", x: 10, y: 10 });
     expect(r.isError).toBe(true);
     expect(firstText(r)).toContain("Nothing was done yet");
-    expect(calls).toEqual(["shot 1280"]);
+    expect(calls).toEqual(["shot 1280 q80"]);
   });
 
   test("coordinates outside the screenshot are rejected", async () => {
@@ -95,7 +95,7 @@ describe("computer tool", () => {
     await run({ action: "screenshot" });
     const r = await run({ action: "click", x: 1280, y: 10 });
     expect(r.isError).toBe(true);
-    expect(calls).toEqual(["shot 1280"]);
+    expect(calls).toEqual(["shot 1280 q80"]);
   });
 
   test("every screenshot lists the controls of the active window with their state", async () => {
@@ -129,7 +129,7 @@ describe("computer tool", () => {
     expect(firstText(await run({ action: "click", element: 0 }))).toContain("1..4");
     expect(firstText(await run({ action: "click", element: 1, x: 3, y: 4 }))).toBe("give either element or x and y, not both");
     expect(firstText(await run({ actions: [{ action: "key", keys: "a" }, { action: "click", element: 9 }] }))).toStartWith("step 2: ");
-    expect(calls).toEqual(["shot 1280"]);
+    expect(calls).toEqual(["shot 1280 q80"]);
   });
 
   test("when the controls can not be read the screenshot still comes back, without a list", async () => {
@@ -170,7 +170,7 @@ describe("computer tool", () => {
     });
     expect(r.isError).toBeFalsy();
     expect(firstText(r)).toBe("Done: pressed win, typed 7 characters, pressed enter, waited 1 ms, typed 5 characters. Screen now (1280x720):");
-    expect(calls).toEqual(["key 91", "type notepad", "key 13", "type hello", "shot 1280"]);
+    expect(calls).toEqual(["key 91", "type notepad", "key 13", "type hello", "shot 1280 q80"]);
   });
 
   test("a bad step rejects the whole list before anything runs", async () => {
@@ -181,7 +181,7 @@ describe("computer tool", () => {
     expect(firstText(r)).toContain("step 2:");
     const r2 = await run({ actions: [{ action: "type", text: "a" }, { action: "key", keys: "nope" }] });
     expect(firstText(r2)).toBe("step 2: unknown keys: nope");
-    expect(calls).toEqual(["shot 1280"]);
+    expect(calls).toEqual(["shot 1280 q80"]);
   });
 
   test("stopping in the middle of a list says what was done", async () => {
@@ -270,7 +270,7 @@ describe("elements", () => {
   });
 
   test("long names and values are cut, and a value equal to the name is not repeated", () => {
-    const shot = { png: Buffer.from(""), width: 100, height: 100, shotWidth: 100, shotHeight: 100 };
+    const shot = { data: Buffer.from(""), mediaType: "image/png" as const, width: 100, height: 100, shotWidth: 100, shotHeight: 100 };
     const line = describeElement({ role: "combobox", name: "x".repeat(70), value: "x".repeat(70), x: 0, y: 0, width: 10, height: 10 }, 7, shot);
     expect(line).toBe(`[7] combobox "${"x".repeat(60)}…" at (5, 5)`);
   });
