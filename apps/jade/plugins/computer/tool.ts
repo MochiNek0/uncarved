@@ -13,7 +13,7 @@
 //
 // effect "external"：每次都由 jade/approval 决定要不要问用户；截图也是，它会把屏幕上的东西发给模型提供方。
 
-import type { Block, Tool } from "uncarved";
+import type { Block, Message, Tool } from "uncarved";
 import { StoppedError, type Button, type Driver, type Element, type Screen } from "./windows.ts";
 
 /** 截图的长边。越大越费 token，模型也不会因此点得更准 */
@@ -24,6 +24,8 @@ const MAX_WAIT_MS = 10_000;
 const MAX_STEPS = 20;
 /** 列表最多列这么多个控件：资源管理器这类窗口能有上百个，每个约十几个 token */
 const MAX_ELEMENTS = 80;
+/** 控件列表那段文字的开头，elideOldLooks 据此认出它 */
+const LIST_HEAD = "Elements in the active window";
 
 const STEPS = ["click", "type", "key", "scroll", "wait"] as const;
 type StepAction = (typeof STEPS)[number];
@@ -189,6 +191,32 @@ export function describeElement(e: Element, n: number, shot: Screen): string {
   );
 }
 
+const OMITTED = "(older screenshot and element list omitted)";
+
+/**
+ * 投影（I-4）：只有最近 keep 次 computer 结果带截图和控件列表，更早的换成一句话，"Done: …" 这类文字留着。
+ * 旧截图上的东西已经变了，旧列表的编号也已经作废，每轮重发它们只是花钱：子会话轮数多的任务（资源管理器）这部分是输入的大头。
+ * 只动工具结果里本工具产生的块，模型的输出不碰（I-6）。没有要省的时原样返回同一个数组。
+ */
+export function elideOldLooks(messages: readonly Message[], keep: number): Message[] {
+  const isLook = (b: Block) =>
+    b.origin.by === "tool" && b.origin.name === "computer" && (b.kind === "image" || (b.kind === "text" && b.text.startsWith(LIST_HEAD)));
+  // 每个带截图的工具结果的位置，按时间顺序
+  const at: [number, number][] = [];
+  messages.forEach((m, i) => {
+    if (m.role === "user") m.content.forEach((b, j) => void (b.kind === "tool_result" && b.content.some(isLook) && at.push([i, j])));
+  });
+  if (at.length <= keep) return messages as Message[];
+  const out = [...messages];
+  for (const [i, j] of at.slice(0, at.length - keep)) {
+    const content = [...out[i]!.content];
+    const b = content[j] as Extract<Block, { kind: "tool_result" }>;
+    content[j] = { ...b, content: [...b.content.filter((c) => !isLook(c)), { kind: "text", text: OMITTED, origin: { by: "tool", name: "computer" }, trust: "trusted" }] };
+    out[i] = { ...out[i]!, content };
+  }
+  return out;
+}
+
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, ms)).then(() => signal.throwIfAborted());
 }
@@ -217,7 +245,7 @@ export function computerTool(opts: ComputerOptions): Tool {
     return [
       text(`${intro} Screen now (${l.shotWidth}x${l.shotHeight}):`),
       image(l),
-      ...(list ? [text(`Elements in the active window (click one with element: <number>):\n${list}`)] : []),
+      ...(list ? [text(`${LIST_HEAD} (click one with element: <number>):\n${list}`)] : []),
     ];
   };
 

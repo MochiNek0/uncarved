@@ -10,11 +10,14 @@ import type { Usage } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
 import type { Models, Renderers } from "@uncarved/jade-api/services";
 import { describeSteps, SYSTEM, USE_COMPUTER, useComputerTool, type ComputerProgress } from "./delegate.ts";
-import { computerTool } from "./tool.ts";
+import { computerTool, elideOldLooks } from "./tool.ts";
 import { windowsDriver, type Driver } from "./windows.ts";
 
 /** use_computer 正在开的子会话：那次调用的 parent.eventId。子会话的 session() 据此知道自己是 computer 模式 */
 const opening = new Set<string>();
+
+/** 子会话里带截图和控件列表的 computer 结果只留最近这么多个，更早的省略（tool.ts 的 elideOldLooks） */
+const KEEP_LOOKS = 2;
 
 /** 驱动（常驻的 PowerShell）整个进程共用：每个子会话各起一个要多等一两秒编译 C#。use_computer 是 exclusive 的，同一时间只有一个子会话在用 */
 let driver: Driver | undefined;
@@ -57,6 +60,7 @@ export default definePlugin({
       // computer 模式的子会话：computer 工具，系统提示词里别的插件的段落全部去掉（核心的委派说明和 SYSTEM 在这之后才加，见 spawn 的 system）
       ctx.kernel.tool(computerTool({ driver: () => (driver ??= windowsDriver()), available }));
       ctx.kernel.hook({ kind: "transform", point: "context.build", order: 100, fn: (req) => ({ ...req, system: [] }) });
+      ctx.kernel.hook({ kind: "transform", point: "context.project", fn: (messages) => elideOldLooks(messages, KEEP_LOOKS) });
       return;
     }
 

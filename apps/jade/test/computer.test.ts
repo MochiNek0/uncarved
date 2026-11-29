@@ -1,8 +1,8 @@
 // jade/computer：驱动换成假的，记下每个动作；真的 Windows 驱动要桌面会话，不在这里测。
 
 import { describe, expect, test } from "bun:test";
-import type { ToolResult } from "uncarved";
-import { computerTool, describeElement, parseKeys } from "../plugins/computer/tool.ts";
+import type { Block, Message, ToolResult } from "uncarved";
+import { computerTool, describeElement, elideOldLooks, parseKeys } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, type Driver, type Element } from "../plugins/computer/windows.ts";
 
 /** 屏幕 2560x1440，截图缩成 1280x720：坐标乘 2 */
@@ -204,6 +204,43 @@ describe("computer tool", () => {
     const { calls, run } = setup({ available: false });
     expect((await run({ action: "screenshot" })).isError).toBe(true);
     expect(calls).toEqual([]);
+  });
+});
+
+describe("elideOldLooks", () => {
+  // 真的工具结果：每次调用一个 tool_result，内容是 computer 交回的块
+  async function history(n: number): Promise<Message[]> {
+    const { run } = setup({ elements: FORM });
+    const out: Message[] = [];
+    for (let i = 0; i < n; i++) {
+      const r = await run({ action: "wait", ms: 1 });
+      const id = `t${i}`;
+      out.push(
+        { role: "assistant", content: [{ kind: "tool_use", id, name: "computer", input: { action: "wait", ms: 1 }, origin: { by: "model" }, trust: "trusted" }] },
+        { role: "user", content: [{ kind: "tool_result", toolUseId: id, content: r.content as Block[], isError: false, origin: { by: "tool", name: "computer" }, trust: "untrusted" }] },
+      );
+    }
+    return out;
+  }
+  const kinds = (m: Message) => (m.content[0] as { content: Block[] }).content.map((b) => (b.kind === "text" ? b.text.split(/[\s:]/)[0] : b.kind));
+
+  test("only the latest results keep their screenshot and element list; older ones keep what was done", async () => {
+    const before = await history(4);
+    const after = elideOldLooks(before, 2);
+    expect(after.filter((m) => m.role === "user").map(kinds)).toEqual([
+      ["Done", "(older"],
+      ["Done", "(older"],
+      ["Done", "image", "Elements"],
+      ["Done", "image", "Elements"],
+    ]);
+    // 模型的块原样留着，日志里的消息没有被改
+    expect(after.filter((m) => m.role === "assistant")).toEqual(before.filter((m) => m.role === "assistant"));
+    expect(kinds(before[1]!)).toEqual(["Done", "image", "Elements"]);
+  });
+
+  test("returns the same messages when there is nothing to omit", async () => {
+    const before = await history(2);
+    expect(elideOldLooks(before, 2)).toBe(before);
   });
 });
 
