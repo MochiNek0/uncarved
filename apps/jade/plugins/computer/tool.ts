@@ -14,7 +14,7 @@
 // effect "external"：每次都由 jade/approval 决定要不要问用户；截图也是，它会把屏幕上的东西发给模型提供方。
 
 import type { Block, Message, Tool } from "uncarved";
-import { StoppedError, type Button, type Driver, type Element, type Screen } from "./windows.ts";
+import { StoppedError, type Button, type Driver, type Element, type Screen, type Settled } from "./windows.ts";
 
 /** 截图的长边。越大越费 token，模型也不会因此点得更准 */
 const MAX_SIDE = 1280;
@@ -23,8 +23,13 @@ const MAX_SIDE = 1280;
  * JPEG 80 小 60% 以上，终端里的小字照样清楚
  */
 const JPEG_QUALITY = 80;
-/** 每个动作之后等界面反应，再做下一个或截图 */
-const SETTLE_MS = 500;
+/**
+ * 每个动作之后等前台窗口不再变化，再做下一个或截图：至少 SETTLE_MIN_MS（有的界面过一会儿才开始变），最多 SETTLE_MAX_MS。
+ * 原来固定等 500 ms：一串九次点击光等就是 4.5 s，网页加载超过 500 ms 时截到的又是旧的。
+ * 上限不放太大：一直在动的窗口（视频、动画多的游戏）每一步都要等满
+ */
+const SETTLE_MIN_MS = 300;
+const SETTLE_MAX_MS = 1500;
 const MAX_WAIT_MS = 10_000;
 const MAX_STEPS = 20;
 /** 列表最多列这么多个控件：资源管理器这类窗口能有上百个，每个约十几个 token */
@@ -62,8 +67,6 @@ export interface ComputerOptions {
   driver: () => Driver;
   /** 当前的模型能不能看图片 */
   available?: () => boolean;
-  /** 测试用 */
-  settleMs?: number;
 }
 
 interface Step {
@@ -87,6 +90,8 @@ interface Input extends Step {
 /** 检查过的一步：run 执行它，返回一句做了什么 */
 interface Op {
   needsPoint: boolean;
+  /** wait 自己就是在等界面，之后不用再等 */
+  settles?: boolean;
   run: (d: Driver, at: (s: Step) => Point, signal: AbortSignal) => Promise<string>;
 }
 
@@ -139,7 +144,7 @@ const STEP_PROPERTIES = {
 };
 
 /** 检查一步的参数；不对时返回错误说明 */
-function check(s: Step, settle: number): Op | string {
+function check(s: Step): Op | string {
   switch (s.action) {
     case "click": {
       const clicks = s.clicks ?? 1;
@@ -163,7 +168,7 @@ function check(s: Step, settle: number): Op | string {
         run: async (d, at, signal) => {
           const p = at(s);
           await d.click(p.x, p.y, "left", 1, signal);
-          await sleep(settle, signal);
+          await settle(d, SETTLE_MIN_MS, SETTLE_MAX_MS, false, signal);
           const found = findOption(await d.elements(MAX_ELEMENTS, signal), option);
           if (typeof found === "string") throw new StepFailed(found);
           await d.click(Math.round(found.x + found.width / 2), Math.round(found.y + found.height / 2), "left", 1, signal);
@@ -210,9 +215,11 @@ function check(s: Step, settle: number): Op | string {
       if (!(Number.isInteger(ms) && ms! > 0 && ms! <= MAX_WAIT_MS)) return `wait needs ms between 1 and ${MAX_WAIT_MS}`;
       return {
         needsPoint: false,
-        run: async (_, __, signal) => {
-          await sleep(ms!, signal);
-          return `waited ${ms} ms`;
+        settles: true,
+        // 最多等 ms：屏幕变过、又停下来就提前结束（等的窗口出来了）；一直没变就等满，等的东西可能还没开始出现
+        run: async (d, __, signal) => {
+          const r = await settle(d, 0, ms!, true, signal);
+          return r.changed && r.stable ? `waited ${r.ms} ms (until the screen changed and settled)` : `waited ${r.ms} ms`;
         },
       };
     }
@@ -281,6 +288,19 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, ms)).then(() => signal.throwIfAborted());
 }
 
+/** 等界面停下来；看不了屏幕（锁屏、UAC 的安全桌面）时退回固定等 min（change 时等满 max） */
+async function settle(d: Driver, min: number, max: number, change: boolean, signal: AbortSignal): Promise<Settled> {
+  try {
+    return await d.settle(min, max, change, signal);
+  } catch (err) {
+    signal.throwIfAborted();
+    if (err instanceof StoppedError) throw err;
+    const ms = change ? max : min;
+    await sleep(ms, signal);
+    return { ms, stable: false, changed: false };
+  }
+}
+
 /**
  * viewed：每次请求模型之前调用（index.ts 的 context.build hook），记下这次请求里最新的截图。
  * firstLook：截图并读控件，返回交给模型的块；use_computer 把它和任务放在一起，子会话不用先花一轮截图
@@ -288,7 +308,6 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 export type ComputerTool = Tool & { viewed(): void; firstLook(signal: AbortSignal): Promise<Block[]> };
 
 export function computerTool(opts: ComputerOptions): ComputerTool {
-  const settle = opts.settleMs ?? SETTLE_MS;
   /** 最近一次截图 */
   let last: Look | undefined;
   /**
@@ -349,7 +368,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       "Give either action (one step) or actions (a list of steps run in order, then one screenshot). " +
       "Each round trip is expensive, so put steps whose outcome you can predict into one actions list, " +
       "e.g. [{action:key, keys:win}, {action:type, text:notepad}, {action:key, keys:enter}, {action:wait, ms:1500}, {action:type, text:hello}]; " +
-      "add a wait after steps that open windows or load something. Take a separate screenshot when you need to see the screen before deciding, " +
+      "After every step the tool waits until the active window stops changing. After steps that open a window or load a page, " +
+      "add a wait with the longest it may take: it ends as soon as the screen has changed and settled. Take a separate screenshot when you need to see the screen before deciding, " +
       "and only click coordinates you have seen in a screenshot (a list can not see what earlier steps changed). " +
       "Several computer calls in one reply run in order like one actions list: their element numbers and coordinates all refer to the screenshot you are looking at, " +
       "and only the last one's screenshot is kept. " +
@@ -389,7 +409,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       // 先把每一步的参数检查完，再碰屏幕
       const ops: Op[] = [];
       for (const [i, s] of steps.entries()) {
-        const op = check(s, settle);
+        const op = check(s);
         if (typeof op === "string") return { content: steps.length > 1 ? `step ${i + 1}: ${op}` : op, isError: true };
         ops.push(op);
       }
@@ -427,7 +447,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         };
         for (const op of ops) {
           done.push(await op.run(d, at, signal));
-          await sleep(settle, signal);
+          if (!op.settles) await settle(d, SETTLE_MIN_MS, SETTLE_MAX_MS, false, signal);
         }
         last = await look(d, signal);
         return { content: shown(done.length ? `Done: ${done.join(", ")}.` : "Screenshot.", last) };

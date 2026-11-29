@@ -3,14 +3,19 @@
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
 import { computerTool, describeElement, elideOldLooks, findOption, parseKeys } from "../plugins/computer/tool.ts";
-import { StoppedError, parseElements, type Driver, type Element } from "../plugins/computer/windows.ts";
+import { StoppedError, parseElements, type Driver, type Element, type Settled } from "../plugins/computer/windows.ts";
 
 /** 屏幕 2560x1440，截图缩成 1280x720：坐标乘 2 */
-/** opened：点过一次之后 elements 返回这些（下拉框打开了） */
-type Opts = { stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[] };
+/**
+ * opened：点过一次之后 elements 返回这些（下拉框打开了）。
+ * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
+ */
+type Opts = { stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
+  /** 每次等界面：min max change */
+  const settles: string[] = [];
   let clicked = false;
   const driver: Driver = {
     async screenshot(maxSide, _signal, quality) {
@@ -32,20 +37,25 @@ function fakeDriver(opts: Opts = {}) {
     async scroll(x, y, n) {
       calls.push(`scroll ${x} ${y} ${n}`);
     },
+    async settle(min, max, change) {
+      settles.push(`${min} ${max} ${change}`);
+      if (opts.settleFails) throw new Error("the handle is invalid");
+      return change ? (opts.waited ?? { ms: max, stable: false, changed: false }) : { ms: min, stable: true, changed: false };
+    },
     async elements() {
       if (opts.elements === "fail") throw new Error("UI Automation timed out");
       return (clicked && opts.opened) || (opts.elements ?? []);
     },
     close() {},
   };
-  return { calls, driver };
+  return { calls, settles, driver };
 }
 
 function setup(opts: Opts & { available?: boolean } = {}) {
-  const { calls, driver } = fakeDriver(opts);
-  const tool = computerTool({ driver: () => driver, available: () => opts.available ?? true, settleMs: 0 });
+  const { calls, settles, driver } = fakeDriver(opts);
+  const tool = computerTool({ driver: () => driver, available: () => opts.available ?? true });
   const run = (input: unknown): Promise<ToolResult> => tool.execute(input, { signal: new AbortController().signal } as never);
-  return { calls, run, tool };
+  return { calls, settles, run, tool };
 }
 
 const firstText = (r: ToolResult) => (typeof r.content === "string" ? r.content : (r.content[0] as { text: string }).text);
@@ -165,7 +175,7 @@ describe("computer tool", () => {
 
   test("several calls in one reply all name elements in the screenshot the model saw", async () => {
     const { calls, driver } = fakeDriver({ elements: FORM });
-    const tool = computerTool({ driver: () => driver, settleMs: 0 });
+    const tool = computerTool({ driver: () => driver });
     const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never);
     await run({ action: "screenshot" });
     tool.viewed();
@@ -182,7 +192,7 @@ describe("computer tool", () => {
 
   test("the first look handed over with the task makes its element numbers usable right away", async () => {
     const { calls, driver } = fakeDriver({ elements: FORM });
-    const tool = computerTool({ driver: () => driver, settleMs: 0 });
+    const tool = computerTool({ driver: () => driver });
     const blocks = await tool.firstLook(new AbortController().signal);
     expect(blocks.map((b) => b.kind)).toEqual(["text", "image", "text"]);
     tool.viewed();
@@ -240,6 +250,24 @@ describe("computer tool", () => {
     expect(r.isError).toBeFalsy();
     expect(firstText(r)).toBe("Done: pressed win, typed 7 characters, pressed enter, waited 1 ms, typed 5 characters. Screen now (1280x720):");
     expect(calls).toEqual(["key 91", "type notepad", "key 13", "type hello", "shot 1280 q80"]);
+  });
+
+  test("every step waits for the window to settle; a wait ends once the screen has changed and settled", async () => {
+    const { settles, run } = setup({ waited: { ms: 700, stable: true, changed: true } });
+    const r = await run({ actions: [{ action: "key", keys: "win" }, { action: "wait", ms: 2000 }, { action: "type", text: "x" }] });
+    expect(r.isError).toBeFalsy();
+    expect(settles).toEqual(["300 1500 false", "0 2000 true", "300 1500 false"]);
+    expect(firstText(r)).toBe("Done: pressed win, waited 700 ms (until the screen changed and settled), typed 1 characters. Screen now (1280x720):");
+  });
+
+  test("when the screen can not be watched it falls back to fixed waits", async () => {
+    const { calls, run } = setup({ settleFails: true });
+    const t = performance.now();
+    const r = await run({ actions: [{ action: "key", keys: "enter" }, { action: "wait", ms: 50 }] });
+    expect(r.isError).toBeFalsy();
+    expect(performance.now() - t).toBeGreaterThanOrEqual(340);
+    expect(firstText(r)).toBe("Done: pressed enter, waited 50 ms. Screen now (1280x720):");
+    expect(calls).toEqual(["key 13", "shot 1280 q80"]);
   });
 
   test("a bad step rejects the whole list before anything runs", async () => {
@@ -323,7 +351,7 @@ describe("elideOldLooks", () => {
 
   test("the look handed over with the task is omitted like the others", async () => {
     const { driver } = fakeDriver({ elements: FORM });
-    const look = await computerTool({ driver: () => driver, settleMs: 0 }).firstLook(new AbortController().signal);
+    const look = await computerTool({ driver: () => driver }).firstLook(new AbortController().signal);
     const task: Message = { role: "user", content: [{ kind: "text", text: "do it", origin: { by: "runtime" }, trust: "trusted" }, ...look] };
     const after = elideOldLooks([task, ...(await history(2))], 2);
     expect(after[0]!.content.map((b) => (b.kind === "text" ? b.text.split(/[\s:]/)[0] : b.kind))).toEqual(["do", "The", "(older"]);

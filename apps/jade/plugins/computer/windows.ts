@@ -27,6 +27,13 @@ export interface Screen {
 
 export type Button = "left" | "right" | "middle";
 
+export interface Settled {
+  ms: number;
+  /** false：等满了还在变 */
+  stable: boolean;
+  changed: boolean;
+}
+
 /** 前台窗口里的一个控件；位置是屏幕的物理像素 */
 export interface Element {
   /** UI Automation 的控件类型，小写：button、edit、checkbox、combobox…… */
@@ -53,6 +60,11 @@ export interface Driver {
   key(vks: number[], signal: AbortSignal): Promise<void>;
   /** notches > 0 往下滚 */
   scroll(x: number, y: number, notches: number, signal: AbortSignal): Promise<void>;
+  /**
+   * 等前台窗口不再变化：至少 minMs，之后每 100 ms 看一次，连续两次一样就返回，最多 maxMs。
+   * change：要先变过再停下来才算（等一个还没出现的窗口）。返回用了多少毫秒、停下来没有、变过没有
+   */
+  settle(minMs: number, maxMs: number, change: boolean, signal: AbortSignal): Promise<Settled>;
   /** 前台窗口里能操作的控件，按界面上的顺序，最多 max 个 */
   elements(max: number, signal: AbortSignal): Promise<Element[]>;
   close(): void;
@@ -84,6 +96,9 @@ public static class JadeComputer {
   [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
   [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+
+  struct RECT { public int Left, Top, Right, Bottom; }
 
   struct POINT { public int X, Y; }
   [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo; }
@@ -136,6 +151,60 @@ public static class JadeComputer {
         }
         return "OK " + w + " " + h + " " + sw + " " + sh + " " + Convert.ToBase64String(ms.ToArray());
       }
+    }
+  }
+
+  // 前台窗口（裁到屏幕内）缩成 FP_W x FP_H 的灰度，再加上窗口的位置：比较两次就知道界面还在不在变。
+  // 只看前台窗口：别处一直在动的东西（jade 自己终端里的转圈、视频）不该让它等满
+  const int FP_W = 96, FP_H = 54;
+  static byte[] Fingerprint() {
+    int sw = GetSystemMetrics(0), sh = GetSystemMetrics(1);
+    RECT r;
+    IntPtr h = GetForegroundWindow();
+    if (h == IntPtr.Zero || !GetWindowRect(h, out r)) { r.Left = 0; r.Top = 0; r.Right = sw; r.Bottom = sh; }
+    int x = Math.Max(0, r.Left), y = Math.Max(0, r.Top), w = Math.Min(sw, r.Right) - x, hh = Math.Min(sh, r.Bottom) - y;
+    if (w < 2 || hh < 2) { x = 0; y = 0; w = sw; hh = sh; }
+    var fp = new byte[FP_W * FP_H + 16];
+    using (var full = new Bitmap(w, hh, PixelFormat.Format24bppRgb))
+    using (var small = new Bitmap(FP_W, FP_H, PixelFormat.Format24bppRgb)) {
+      using (var g = Graphics.FromImage(full)) g.CopyFromScreen(x, y, 0, 0, new Size(w, hh));
+      using (var g = Graphics.FromImage(small)) { g.InterpolationMode = InterpolationMode.Bilinear; g.DrawImage(full, 0, 0, FP_W, FP_H); }
+      var d = small.LockBits(new Rectangle(0, 0, FP_W, FP_H), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+      var row = new byte[d.Stride];
+      for (int j = 0; j < FP_H; j++) {
+        Marshal.Copy(d.Scan0 + j * d.Stride, row, 0, d.Stride);
+        for (int i = 0; i < FP_W; i++) fp[j * FP_W + i] = (byte)((row[i * 3] + 2 * row[i * 3 + 1] + row[i * 3 + 2]) / 4);
+      }
+      small.UnlockBits(d);
+    }
+    BitConverter.GetBytes(x).CopyTo(fp, FP_W * FP_H); BitConverter.GetBytes(y).CopyTo(fp, FP_W * FP_H + 4);
+    BitConverter.GetBytes(w).CopyTo(fp, FP_W * FP_H + 8); BitConverter.GetBytes(hh).CopyTo(fp, FP_W * FP_H + 12);
+    return fp;
+  }
+  /** 两次一样：窗口没动，缩小后最多 2 个点变了（闪烁的光标） */
+  static bool Same(byte[] a, byte[] b) {
+    for (int k = FP_W * FP_H; k < a.Length; k++) if (a[k] != b[k]) return false;
+    int changed = 0;
+    for (int k = 0; k < FP_W * FP_H; k++) if (Math.Abs(a[k] - b[k]) > 12 && ++changed > 2) return false;
+    return true;
+  }
+  // 至少等 min 毫秒，之后每 STEP 毫秒看一次前台窗口，连续两次一样就返回；最多等 max。
+  // change 为 1 时要先看到和开始时不一样，再停下来才算：等的东西（新窗口、网页）还没出现时屏幕也是静止的。
+  // 回复 "OK 用了多少毫秒 停下来了(1|0) 变过(1|0)"
+  const int STEP = 100;
+  static string Settle(int min, int max, bool change) {
+    var t = System.Diagnostics.Stopwatch.StartNew();
+    byte[] first = Fingerprint(), prev = first;
+    bool changed = false;
+    while (true) {
+      Thread.Sleep(STEP);
+      byte[] cur = Fingerprint();
+      bool same = Same(prev, cur);
+      if (!changed && !Same(first, cur)) changed = true;
+      prev = cur;
+      long ms = t.ElapsedMilliseconds;
+      if (same && ms >= min && (changed || !change)) return "OK " + ms + " 1 " + (changed ? 1 : 0);
+      if (ms >= max) return "OK " + ms + " 0 " + (changed ? 1 : 0);
     }
   }
 
@@ -210,6 +279,7 @@ public static class JadeComputer {
     var a = line.Split(' ');
     if (a[0] == "shot") return Shot(int.Parse(a[1]), a.Length > 2 ? int.Parse(a[2]) : 0);
     if (a[0] == "elements") return Elements(int.Parse(a[1]));
+    if (a[0] == "settle") return Settle(int.Parse(a[1]), int.Parse(a[2]), a.Length > 3 && a[3] == "1");
     POINT p;
     if (GetCursorPos(out p) && p.X <= 2 && p.Y <= 2) return "STOP";
     switch (a[0]) {
@@ -250,11 +320,10 @@ public static class JadeComputer {
 }
 `;
 
+// C# 源码经环境变量交给 PowerShell：放进 -EncodedCommand 会超过 Windows 命令行 32767 个字符的上限
 const SCRIPT = `
 $ErrorActionPreference = 'Stop'
-Add-Type -ReferencedAssemblies System.Drawing,UIAutomationClient,UIAutomationTypes,WindowsBase -TypeDefinition @'
-${CSHARP}
-'@
+Add-Type -ReferencedAssemblies System.Drawing,UIAutomationClient,UIAutomationTypes,WindowsBase -TypeDefinition $env:JADE_COMPUTER_CS
 [JadeComputer]::Init()
 [Console]::Out.WriteLine('READY')
 while ($null -ne ($line = [Console]::In.ReadLine())) {
@@ -319,6 +388,7 @@ export function windowsDriver(): Driver {
     const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      env: { ...process.env, JADE_COMPUTER_CS: CSHARP },
     });
     let stderr = "";
     child.stderr!.on("data", (d) => (stderr += d));
@@ -364,6 +434,10 @@ export function windowsDriver(): Driver {
     },
     async scroll(x, y, notches, signal) {
       await run(`scroll ${x} ${y} ${notches}`, signal);
+    },
+    async settle(minMs, maxMs, change, signal) {
+      const [, ms, stable, changed] = (await run(`settle ${Math.round(minMs)} ${Math.round(maxMs)} ${change ? 1 : 0}`, signal)).split(" ");
+      return { ms: +ms!, stable: stable === "1", changed: changed === "1" };
     },
     async elements(max, signal) {
       return parseElements(await run(`elements ${max}`, signal));
