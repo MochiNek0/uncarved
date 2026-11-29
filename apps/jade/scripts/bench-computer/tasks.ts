@@ -3,11 +3,31 @@
 // 网页任务由 site.ts 的本地 HTTP 服务提供页面，用单独的浏览器配置目录打开，跑完按配置目录找到进程关掉。
 // 桌面程序的任务开始前要求那个程序没在运行：Windows 11 的记事本、计算器会把新窗口开进已有的进程，那样就分不清哪个是评测开的。
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { Metrics } from "./metrics.ts";
 import type { Site } from "./site.ts";
-import { closeExplorerExcept, explorerWindows, openBrowser, readCalculator } from "./win.ts";
+import { closeExplorerExcept, explorerWindows, kill, openBrowser, pids, readCalculator } from "./win.ts";
+
+/** 删掉记事本存下的、路径里含有 marker 的标签页（TabState 里的 .bin，路径按 UTF-16 存） */
+function forgetNotepadTabs(marker: string): void {
+  const packages = path.join(process.env.LOCALAPPDATA ?? "", "Packages");
+  if (!existsSync(packages)) return;
+  const needle = Buffer.from(marker, "utf16le");
+  for (const pkg of readdirSync(packages).filter((n) => n.startsWith("Microsoft.WindowsNotepad_"))) {
+    const dir = path.join(packages, pkg, "LocalState", "TabState");
+    if (!existsSync(dir)) continue;
+    // 一个标签页是 <guid>.bin 加上 <guid>.0.bin、<guid>.1.bin（窗口状态），一起删
+    const files = readdirSync(dir).filter((n) => n.endsWith(".bin"));
+    for (const name of files) {
+      try {
+        if (!readFileSync(path.join(dir, name)).includes(needle)) continue;
+        const guid = name.split(".")[0]!;
+        for (const f of files.filter((n) => n.split(".")[0] === guid)) rmSync(path.join(dir, f), { force: true });
+      } catch {}
+    }
+  }
+}
 
 export interface Ctx {
   /** 这一次运行专用的空目录，也是 jade 的工作目录 */
@@ -47,6 +67,15 @@ export const TASKS: Task[] = [
     owns: ["notepad.exe"],
     prompt: (c) =>
       `Open Notepad, type exactly this line: jade bench ${c.token}\nThen save it as ${path.join(c.dir, "note.txt")} . Leave Notepad open when you are done.`,
+    async setup(c) {
+      // 记事本关掉时会把标签页存下来，下次打开时恢复：上一次运行的标签页指向已经删掉的临时文件，打开就弹路径错误。
+      // 关掉记事本之后只删指向评测目录的标签页，用户自己的草稿不动
+      c.cleanup(async () => {
+        await kill(await pids(["notepad.exe"]));
+        await new Promise((r) => setTimeout(r, 500));
+        forgetNotepadTabs("jade-bench-notepad-");
+      });
+    },
     verify(c) {
       const file = path.join(c.dir, "note.txt");
       if (!existsSync(file)) return fail("note.txt was not saved");
