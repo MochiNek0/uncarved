@@ -122,6 +122,23 @@ describe("computer tool", () => {
     expect(firstText(r)).toBe('Done: clicked left on [2] checkbox "I agree", scrolled down 3 on [1] edit "Email", clicked left on [3] button "Submit". Screen now (1280x720):');
   });
 
+  test("several calls in one reply all name elements in the screenshot the model saw", async () => {
+    const { calls, driver } = fakeDriver({ elements: FORM });
+    const tool = computerTool({ driver: () => driver, settleMs: 0 });
+    const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never);
+    await run({ action: "screenshot" });
+    tool.viewed();
+    // 第一次点击之后控件的顺序变了（例如下拉框收起），第二个调用的 [3] 还是模型看到的 Submit
+    driver.elements = async () => [FORM[2]!, FORM[1]!, FORM[0]!];
+    await run({ action: "click", element: 2 });
+    await run({ action: "click", element: 3 });
+    expect(calls.filter((c) => c.startsWith("click"))).toEqual(["click 63 534 left 1", "click 100 600 left 1"]);
+    // 下一次请求之后按新的列表算
+    tool.viewed();
+    await run({ action: "click", element: 3 });
+    expect(calls.filter((c) => c.startsWith("click")).at(-1)).toBe("click 340 400 left 1");
+  });
+
   test("element numbers must come from the latest list, and not together with coordinates", async () => {
     const { calls, run } = setup({ elements: FORM });
     await run({ action: "screenshot" });
@@ -236,6 +253,20 @@ describe("elideOldLooks", () => {
     // 模型的块原样留着，日志里的消息没有被改
     expect(after.filter((m) => m.role === "assistant")).toEqual(before.filter((m) => m.role === "assistant"));
     expect(kinds(before[1]!)).toEqual(["Done", "image", "Elements"]);
+  });
+
+  test("of several calls in one reply only the last keeps its screenshot", async () => {
+    const h = await history(3);
+    // 后两次调用放进同一次回复
+    const merged: Message[] = [
+      ...h.slice(0, 2),
+      { role: "assistant", content: [...h[2]!.content, ...h[4]!.content] },
+      { role: "user", content: [...h[3]!.content, ...h[5]!.content] },
+    ];
+    const after = elideOldLooks(merged, 2);
+    const results = (m: Message) => m.content.map((b) => (b as { content: Block[] }).content.map((c) => (c.kind === "text" ? c.text.split(/[\s:]/)[0] : c.kind)));
+    expect(results(after[1]!)).toEqual([["Done", "image", "Elements"]]);
+    expect(results(after[3]!)).toEqual([["Done", "(older"], ["Done", "image", "Elements"]]);
   });
 
   test("returns the same messages when there is nothing to omit", async () => {

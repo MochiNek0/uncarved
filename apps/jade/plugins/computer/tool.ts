@@ -199,8 +199,9 @@ export function describeElement(e: Element, n: number, shot: Screen): string {
 const OMITTED = "(older screenshot and element list omitted)";
 
 /**
- * 投影（I-4）：只有最近 keep 次 computer 结果带截图和控件列表，更早的换成一句话，"Done: …" 这类文字留着。
+ * 投影（I-4）：只有最近 keep 次回复的 computer 结果带截图和控件列表，更早的换成一句话，"Done: …" 这类文字留着。
  * 旧截图上的东西已经变了，旧列表的编号也已经作废，每轮重发它们只是花钱：子会话轮数多的任务（资源管理器）这部分是输入的大头。
+ * 一次回复里调用了几次 computer 时（模型常把填一张表单拆成几次调用），只有最后一次的截图留着：前面几次的截图模型本来就没看过。
  * 只动工具结果里本工具产生的块，模型的输出不碰（I-6）。没有要省的时原样返回同一个数组。
  */
 export function elideOldLooks(messages: readonly Message[], keep: number): Message[] {
@@ -211,9 +212,13 @@ export function elideOldLooks(messages: readonly Message[], keep: number): Messa
   messages.forEach((m, i) => {
     if (m.role === "user") m.content.forEach((b, j) => void (b.kind === "tool_result" && b.content.some(isLook) && at.push([i, j])));
   });
-  if (at.length <= keep) return messages as Message[];
+  // 每条消息（一次回复的全部结果）只有最后一个算数；这些里面再留最近 keep 个
+  const lastOf = at.filter(([i], n) => at[n + 1]?.[0] !== i);
+  const kept = new Set(lastOf.slice(Math.max(0, lastOf.length - keep)));
+  const drop = at.filter((p) => !kept.has(p));
+  if (!drop.length) return messages as Message[];
   const out = [...messages];
-  for (const [i, j] of at.slice(0, at.length - keep)) {
+  for (const [i, j] of drop) {
     const content = [...out[i]!.content];
     const b = content[j] as Extract<Block, { kind: "tool_result" }>;
     content[j] = { ...b, content: [...b.content.filter((c) => !isLook(c)), { kind: "text", text: OMITTED, origin: { by: "tool", name: "computer" }, trust: "trusted" }] };
@@ -226,10 +231,20 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, ms)).then(() => signal.throwIfAborted());
 }
 
-export function computerTool(opts: ComputerOptions): Tool {
+/** viewed：每次请求模型之前调用（index.ts 的 context.build hook），记下这次请求里最新的截图 */
+export type ComputerTool = Tool & { viewed(): void };
+
+export function computerTool(opts: ComputerOptions): ComputerTool {
   const settle = opts.settleMs ?? SETTLE_MS;
-  /** 最近一次截图，用来把模型给的坐标换成屏幕坐标、把编号换成控件 */
+  /** 最近一次截图 */
   let last: Look | undefined;
+  /**
+   * 模型这次回复时看到的截图。一次回复里的几个 computer 调用像一个 actions 列表：编号和坐标都按这张算，
+   * 不按前一个调用刚截的（模型没看过，列表的编号可能已经变了，例如点完下拉框的选项列表就收起来了）。
+   * 没接 viewed 时（测试）按最近一次截图算
+   */
+  let seen: Look | undefined;
+  let tracking = false;
 
   /** 截图，再读前台窗口的控件；读不到控件不影响截图，只是这次没有列表 */
   async function look(d: Driver, signal: AbortSignal): Promise<Look> {
@@ -263,6 +278,10 @@ export function computerTool(opts: ComputerOptions): Tool {
   });
 
   return {
+    viewed() {
+      tracking = true;
+      seen = last;
+    },
     name: "computer",
     description:
       "Look at and operate the user's screen (the primary display): take a screenshot, click, type text, press keys, scroll, wait. " +
@@ -275,6 +294,8 @@ export function computerTool(opts: ComputerOptions): Tool {
       "e.g. [{action:key, keys:win}, {action:type, text:notepad}, {action:key, keys:enter}, {action:wait, ms:1500}, {action:type, text:hello}]; " +
       "add a wait after steps that open windows or load something. Take a separate screenshot when you need to see the screen before deciding, " +
       "and only click coordinates you have seen in a screenshot (a list can not see what earlier steps changed). " +
+      "Several computer calls in one reply run in order like one actions list: their element numbers and coordinates all refer to the screenshot you are looking at, " +
+      "and only the last one's screenshot is kept. " +
       "Click a text field before typing into it. keys is a combination like enter, ctrl+c, alt+tab, ctrl+shift+t, f5. " +
       "amount for scroll is in wheel notches; positive scrolls down. " +
       "If an action fails because the user stopped it, stop using this tool and tell the user where you got to. " +
@@ -317,12 +338,13 @@ export function computerTool(opts: ComputerOptions): Tool {
       const d = opts.driver();
       const done: string[] = [];
       try {
+        const view = tracking ? seen : last;
         if (ops.some((o) => o.needsPoint)) {
-          if (!last) {
+          if (!view) {
             last = await look(d, signal);
             return { content: shown("Nothing was done yet: look at this first and give elements or coordinates in it.", last), isError: true };
           }
-          const { shotWidth: w, shotHeight: h, elements } = last;
+          const { shotWidth: w, shotHeight: h, elements } = view;
           for (const [i, s] of steps.entries()) {
             if (!ops[i]!.needsPoint) continue;
             const where = steps.length > 1 ? `step ${i + 1}: ` : "";
@@ -336,7 +358,7 @@ export function computerTool(opts: ComputerOptions): Tool {
             }
           }
         }
-        const screen = last;
+        const screen = view;
         const at = (s: Step): Point => {
           if (s.element !== undefined) {
             const e = screen!.elements[s.element - 1]!;

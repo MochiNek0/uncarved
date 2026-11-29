@@ -58,8 +58,18 @@ export default definePlugin({
     if (parent) {
       if (!opening.has(parent.eventId)) return;
       // computer 模式的子会话：computer 工具，系统提示词里别的插件的段落全部去掉（核心的委派说明和 SYSTEM 在这之后才加，见 spawn 的 system）
-      ctx.kernel.tool(computerTool({ driver: () => (driver ??= windowsDriver()), available }));
-      ctx.kernel.hook({ kind: "transform", point: "context.build", order: 100, fn: (req) => ({ ...req, system: [] }) });
+      const tool = computerTool({ driver: () => (driver ??= windowsDriver()), available });
+      ctx.kernel.tool(tool);
+      // context.build 在每次请求模型之前、等它跑完才请求：这时最新的截图就是模型这次回复时看到的（见 tool.ts 的 seen）
+      ctx.kernel.hook({
+        kind: "transform",
+        point: "context.build",
+        order: 100,
+        fn: (req) => {
+          tool.viewed();
+          return { ...req, system: [] };
+        },
+      });
       ctx.kernel.hook({ kind: "transform", point: "context.project", fn: (messages) => elideOldLooks(messages, KEEP_LOOKS) });
       return;
     }
