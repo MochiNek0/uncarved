@@ -103,8 +103,30 @@ function findLog(home: string, stdout: string, since: number): string | undefine
   return readdirSync(dir)
     .filter((f) => f.endsWith(".jsonl"))
     .map((f) => path.join(dir, f))
-    .filter((f) => statSync(f).mtimeMs >= since)
+    .filter((f) => statSync(f).mtimeMs >= since && parentOf(f) === undefined)
     .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+}
+
+/** 会话日志第一行 session.started 里的父会话 id；超时被杀时最新的日志常常是子会话的，不能当成主会话 */
+function parentOf(file: string): string | undefined {
+  const first = readFileSync(file, "utf8").split("\n", 1)[0] ?? "";
+  try {
+    return (JSON.parse(first) as { data?: { parent?: { sessionId?: string } } }).data?.parent?.sessionId;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 主会话开的子会话：跑完的从 tool.completed 里找，超时没跑完的按日志里记的父会话找 */
+function childLogs(home: string, mainId: string, main: ReturnType<typeof parseLog>): string[] {
+  const dir = path.join(home, "sessions");
+  const done = childSessions(main).map((id) => path.join(dir, `${id}.jsonl`)).filter((f) => existsSync(f));
+  const orphans = readdirSync(dir)
+    .filter((f) => f.endsWith(".jsonl"))
+    .map((f) => path.join(dir, f))
+    .filter((f) => !done.includes(f) && parentOf(f) === mainId)
+    .sort((a, b) => statSync(a).mtimeMs - statSync(b).mtimeMs);
+  return [...done, ...orphans];
 }
 
 async function runOnce(task: Task, run: number, o: ReturnType<typeof args>, home: string, out: string, site: Awaited<ReturnType<typeof startSite>>): Promise<RunResult & { model?: string }> {
@@ -127,9 +149,7 @@ async function runOnce(task: Task, run: number, o: ReturnType<typeof args>, home
     const main = parseLog(text);
     // use_computer 开的子会话：日志一起拷走、一起算（子会话的在前，回复取主会话的）
     let logBytes = Buffer.byteLength(text);
-    const children = childSessions(main).flatMap((id, i) => {
-      const file = path.join(home, "sessions", `${id}.jsonl`);
-      if (!existsSync(file)) return [];
+    const children = childLogs(home, path.basename(log, ".jsonl"), main).flatMap((file, i) => {
       const t = readFileSync(file, "utf8");
       logBytes += Buffer.byteLength(t);
       copyFileSync(file, path.join(out, `${task.id}-${run}.child${i + 1}.jsonl`));
