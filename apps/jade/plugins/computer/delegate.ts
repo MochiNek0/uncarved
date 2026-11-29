@@ -5,15 +5,47 @@
 // 子会话看不到主会话的对话，任务要写全；它做完回一段报告，主会话照报告接着做（截图不带回主会话）。
 // 子会话里的每个 computer 调用照常经过审批（use_computer 本身不碰屏幕）。
 
-import type { ChildRef, EventDataMap, SessionRef, Tool, ToolResult, Usage } from "uncarved";
+import type { ChildRef, EventDataMap, Message, SessionRef, Tool, ToolResult, Usage } from "uncarved";
 import type { ChildSession } from "@uncarved/jade-api";
 
 export const USE_COMPUTER = "use_computer";
 
+/**
+ * 子会话最多回复这么多次（一次回复可以是一串动作）。是防止打转的保险，不是用来压轮数的：
+ * 评测台 64 次通过的运行里子会话最多回复 23 次（改提示词之前），之后最多 17 次；
+ * 走偏的（记事本里一次一个动作、反复确认）一直跑到超时，什么报告都没有
+ */
+export const MAX_ROUNDS = 30;
+
+/** 用完轮数还没写报告时追加的消息 */
+export const WRAP_UP =
+  "You have used all your turns. Do not call the computer tool again: write your report now, " +
+  "saying what you did, what the screen shows, and what is left undone.";
+
+/** 轮数用完才写的报告，前面加这句给主会话 */
+export const LIMIT_NOTE = `(The computer sub-agent stopped after ${MAX_ROUNDS} turns. If the report shows something left to do, call use_computer again with only what remains.)`;
+
+/** 子会话的状态：index.ts 的 turn.continue 关卡读它 */
+export interface Control {
+  /** 已经在要报告了：只再给一次回复 */
+  wrapUp: boolean;
+}
+
+/** 本轮（最近一条用户输入之后）模型已经回复了几次 */
+export function repliesThisTurn(messages: readonly Message[]): number {
+  let n = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.role === "assistant") n++;
+    else if (m.content.some((b) => b.kind !== "tool_result")) break;
+  }
+  return n;
+}
+
 /** 子会话的系统提示词，接在核心的委派说明之后；其他插件的段落在子会话里都去掉（见 index.ts） */
 export const SYSTEM =
   "You carry out the task by operating the user's Windows computer with the computer tool: look at the screen, click, type, press keys. " +
-  "Each call costs a round trip, so put every step whose outcome you can predict into one actions list: clicking several elements you can already see, " +
+  `You have about ${MAX_ROUNDS} turns. Each call costs a round trip, so put every step whose outcome you can predict into one actions list: clicking several elements you can already see, ` +
   "or filling a whole form (click a field, type, click the next field, type, tick the box, click submit) is one call, not one call per step. " +
   "Look again only when you need to see a result to decide what to do next. Prefer element numbers from the list over coordinates. " +
   "Keyboard shortcuts are often the quickest way (win to search for and open an app, ctrl+l for a browser's address bar, ctrl+s to save). " +
@@ -40,7 +72,7 @@ export function describeSteps(input: unknown): string {
 
 export interface UseComputerOptions {
   /** 开子会话（ctx.session.spawn）；index.ts 在开之前记下 parent，子会话据此知道自己是 computer 模式 */
-  spawn(parent: SessionRef, signal: AbortSignal): Promise<ChildSession>;
+  spawn(parent: SessionRef, signal: AbortSignal, control: Control): Promise<ChildSession>;
   /** 当前的模型能不能看图片 */
   available?: () => boolean;
   /** 跑完时子会话的用量，记进父会话（index.ts 在 tool.after 里记成事件） */
@@ -86,9 +118,10 @@ export function useComputerTool(opts: UseComputerOptions): Tool {
         return { content: "use_computer is not available: the current model cannot see images (JADE_VISION is off).", isError: true };
       }
       const used: Required<Usage> = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+      const control: Control = { wrapUp: false };
       let child: ChildSession;
       try {
-        child = await opts.spawn(ctx.parent, ctx.signal);
+        child = await opts.spawn(ctx.parent, ctx.signal, control);
       } catch (e) {
         if (ctx.signal.aborted) throw e;
         return { content: `Could not start the computer sub-agent: ${e instanceof Error ? e.message : String(e)}`, isError: true };
@@ -112,8 +145,14 @@ export function useComputerTool(opts: UseComputerOptions): Tool {
       let failure: unknown;
       let report = "";
       let ref: ChildRef | undefined;
+      const turn = (text: string) => child.send({ kind: "message", content: [{ kind: "text", text, origin: { by: "runtime" }, trust: "trusted" }] });
       try {
-        await child.send({ kind: "message", content: [{ kind: "text", text: task, origin: { by: "runtime" }, trust: "trusted" }] });
+        await turn(task);
+        // 轮数用完时最后一条回复通常只有工具调用：再要一次报告，否则主会话什么也拿不到
+        if (!ctx.signal.aborted && !lastText(child)) {
+          control.wrapUp = true;
+          await turn(WRAP_UP);
+        }
       } catch (e) {
         failure = e;
       } finally {
@@ -129,6 +168,7 @@ export function useComputerTool(opts: UseComputerOptions): Tool {
         const msg = failure instanceof Error ? failure.message : String(failure);
         return { content: `The computer sub-agent failed: ${msg}${report ? `\nIts last report:\n${report}` : ""}`, isError: true, ...linked };
       }
+      if (report && control.wrapUp) return { content: `${LIMIT_NOTE}\n\n${report}`, ...linked };
       return report ? { content: report, ...linked } : { content: "(the computer sub-agent returned no report)", isError: true, ...linked };
     },
   };

@@ -9,12 +9,12 @@
 import type { Usage } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
 import type { Models, Renderers } from "@uncarved/jade-api/services";
-import { describeSteps, SYSTEM, USE_COMPUTER, useComputerTool, type ComputerProgress } from "./delegate.ts";
+import { describeSteps, MAX_ROUNDS, repliesThisTurn, SYSTEM, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
 import { computerTool, elideOldLooks } from "./tool.ts";
 import { windowsDriver, type Driver } from "./windows.ts";
 
-/** use_computer 正在开的子会话：那次调用的 parent.eventId。子会话的 session() 据此知道自己是 computer 模式 */
-const opening = new Set<string>();
+/** use_computer 正在开的子会话：那次调用的 parent.eventId 和子会话的状态。子会话的 session() 据此知道自己是 computer 模式 */
+const opening = new Map<string, Control>();
 
 /** 子会话里带截图和控件列表的 computer 结果只留最近这么多个，更早的省略（tool.ts 的 elideOldLooks） */
 const KEEP_LOOKS = 2;
@@ -56,7 +56,14 @@ export default definePlugin({
     const parent = ctx.session.parent;
 
     if (parent) {
-      if (!opening.has(parent.eventId)) return;
+      const control = opening.get(parent.eventId);
+      if (!control) return;
+      // 轮数上限；要报告时只再给一次回复
+      ctx.kernel.hook({
+        kind: "gate",
+        point: "turn.continue",
+        fn: (s) => (repliesThisTurn(s.messages) >= (control.wrapUp ? 1 : MAX_ROUNDS) ? { decision: "deny" } : { decision: "abstain" }),
+      });
       // computer 模式的子会话：computer 工具，系统提示词里别的插件的段落全部去掉（核心的委派说明和 SYSTEM 在这之后才加，见 spawn 的 system）
       const tool = computerTool({ driver: () => (driver ??= windowsDriver()), available });
       ctx.kernel.tool(tool);
@@ -80,8 +87,8 @@ export default definePlugin({
     ctx.kernel.tool(
       useComputerTool({
         available,
-        spawn: async (ref, signal) => {
-          opening.add(ref.eventId);
+        spawn: async (ref, signal, control) => {
+          opening.set(ref.eventId, control);
           try {
             return await ctx.session.spawn({ parent: ref, signal, label: "computer", system: SYSTEM, tools: (t) => t.name === "computer" });
           } finally {

@@ -233,7 +233,7 @@ describe("elideOldLooks", () => {
       const r = await run({ action: "wait", ms: 1 });
       const id = `t${i}`;
       out.push(
-        { role: "assistant", content: [{ kind: "tool_use", id, name: "computer", input: { action: "wait", ms: 1 }, origin: { by: "model" }, trust: "trusted" }] },
+        { role: "assistant", content: [{ kind: "tool_use", id, name: "computer", input: { action: "wait", ms: 1 }, origin: { by: "model", provider: "test", model: "test" }, trust: "trusted" }] },
         { role: "user", content: [{ kind: "tool_result", toolUseId: id, content: r.content as Block[], isError: false, origin: { by: "tool", name: "computer" }, trust: "untrusted" }] },
       );
     }

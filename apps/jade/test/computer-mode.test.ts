@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { RuntimeNotice } from "uncarved";
-import { describeSteps, SYSTEM, useComputerTool } from "../plugins/computer/delegate.ts";
+import { describeSteps, LIMIT_NOTE, MAX_ROUNDS, SYSTEM, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
 import { DELEGATION } from "../src/session.ts";
 import { cleanup, say, scriptedHost, textOf, use } from "./scripted-ui.ts";
 
@@ -55,6 +55,26 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     ]);
     const logged = (await s.history()).filter((e) => e.type === "jade/computer/subagent").map((e) => e.data);
     expect(logged).toEqual([{ toolUseId: "u1", usage: { inputTokens: 2200, outputTokens: 30, cacheReadTokens: 0, cacheWriteTokens: 0 } }]);
+  });
+
+  test("a child that runs out of turns is asked for a report, and the main session is told it stopped early", async () => {
+    const { host, shared, send } = await scriptedHost();
+    shared.script.push(
+      use("u1", "use_computer", { task: "do a long thing" }),
+      // 子会话：一直调用工具，不写报告
+      ...Array.from({ length: MAX_ROUNDS }, (_, i) => use(`c${i}`, "computer", { action: "wait", ms: 20_000 })),
+      say("Did half of it."),
+      // 主会话
+      say("done"),
+    );
+    const s = await host.sessions.open();
+    await send(s, "go");
+
+    const reqs = shared.requests;
+    expect(reqs).toHaveLength(MAX_ROUNDS + 3);
+    // 第 MAX_ROUNDS 次回复之后不再请求子会话的下一轮，而是追加 WRAP_UP 要报告
+    expect(textOf(reqs[MAX_ROUNDS + 1]!.messages.at(-1)!.content)).toBe(WRAP_UP);
+    expect(textOf(reqs.at(-1)!.messages.at(-1)!.content)).toBe(`${LIMIT_NOTE}\n\nDid half of it.`);
   });
 
   test("other plugins' sub-agents do not get the computer tool, even ones that may write", async () => {
