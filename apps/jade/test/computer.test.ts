@@ -139,6 +139,17 @@ describe("computer tool", () => {
     expect(calls.filter((c) => c.startsWith("click")).at(-1)).toBe("click 340 400 left 1");
   });
 
+  test("the first look handed over with the task makes its element numbers usable right away", async () => {
+    const { calls, driver } = fakeDriver({ elements: FORM });
+    const tool = computerTool({ driver: () => driver, settleMs: 0 });
+    const blocks = await tool.firstLook(new AbortController().signal);
+    expect(blocks.map((b) => b.kind)).toEqual(["text", "image", "text"]);
+    tool.viewed();
+    const r = await tool.execute({ action: "click", element: 3 }, { signal: new AbortController().signal } as never);
+    expect(r.isError).toBeFalsy();
+    expect(calls.filter((c) => c.startsWith("click"))).toEqual(["click 100 600 left 1"]);
+  });
+
   test("element numbers must come from the latest list, and not together with coordinates", async () => {
     const { calls, run } = setup({ elements: FORM });
     await run({ action: "screenshot" });
@@ -267,6 +278,15 @@ describe("elideOldLooks", () => {
     const results = (m: Message) => m.content.map((b) => (b as { content: Block[] }).content.map((c) => (c.kind === "text" ? c.text.split(/[\s:]/)[0] : c.kind)));
     expect(results(after[1]!)).toEqual([["Done", "image", "Elements"]]);
     expect(results(after[3]!)).toEqual([["Done", "(older"], ["Done", "image", "Elements"]]);
+  });
+
+  test("the look handed over with the task is omitted like the others", async () => {
+    const { driver } = fakeDriver({ elements: FORM });
+    const look = await computerTool({ driver: () => driver, settleMs: 0 }).firstLook(new AbortController().signal);
+    const task: Message = { role: "user", content: [{ kind: "text", text: "do it", origin: { by: "runtime" }, trust: "trusted" }, ...look] };
+    const after = elideOldLooks([task, ...(await history(2))], 2);
+    expect(after[0]!.content.map((b) => (b.kind === "text" ? b.text.split(/[\s:]/)[0] : b.kind))).toEqual(["do", "The", "(older"]);
+    expect(elideOldLooks([task, ...(await history(1))], 2)[0]).toBe(task);
   });
 
   test("returns the same messages when there is nothing to omit", async () => {

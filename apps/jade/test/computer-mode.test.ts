@@ -44,7 +44,10 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     expect(names(child!)).toEqual(["computer"]);
     // 系统提示词只有核心的委派说明和 SYSTEM：写代码的提示词、环境、别的插件的段落都没有
     expect(child!.system.map((seg) => seg.text)).toEqual([DELEGATION, SYSTEM]);
-    expect(textOf(child!.messages[0]!.content)).toBe("open notepad");
+    // 任务后面附着交任务时的截图和控件列表；没有桌面（截不到图）时只有任务
+    const [task, ...look] = child!.messages[0]!.content;
+    expect(textOf([task!])).toBe("open notepad");
+    if (look.length) expect(look.map((b) => b.kind).slice(0, 2)).toEqual(["text", "image"]);
     expect(child2!.messages).toHaveLength(3);
     expect(textOf(after!.messages.at(-1)!.content)).toBe("Notepad is open.");
     expect(progress).toEqual([

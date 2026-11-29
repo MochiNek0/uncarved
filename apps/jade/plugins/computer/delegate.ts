@@ -3,9 +3,10 @@
 // 为什么：评测台里每轮重发的固定部分（jade 全部工具的定义和写代码的系统提示词）约 7k token，按编号点击之后平均 6 轮，
 // 固定部分占输入的七成。子会话里只剩委派说明、下面的 SYSTEM 和 computer 一个工具，主会话只在交出任务和收报告时各花一轮。
 // 子会话看不到主会话的对话，任务要写全；它做完回一段报告，主会话照报告接着做（截图不带回主会话）。
-// 子会话里的每个 computer 调用照常经过审批（use_computer 本身不碰屏幕）。
+// 交出任务时先截一张图、读一份控件列表，和任务一起交给子会话：评测台里 18 个子会话有 15 个第一步就是截图，白花一轮。
+// 所以 use_computer 是 external 的（经过审批）：它一开始就把屏幕发给模型提供方。之后子会话里的每个 computer 调用照常各自经过审批。
 
-import type { ChildRef, EventDataMap, Message, SessionRef, Tool, ToolResult, Usage } from "uncarved";
+import type { Block, ChildRef, EventDataMap, Message, SessionRef, Tool, ToolResult, Usage } from "uncarved";
 import type { ChildSession } from "@uncarved/jade-api";
 
 export const USE_COMPUTER = "use_computer";
@@ -29,6 +30,8 @@ export const LIMIT_NOTE = `(The computer sub-agent stopped after ${MAX_ROUNDS} t
 export interface Control {
   /** 已经在要报告了：只再给一次回复 */
   wrapUp: boolean;
+  /** 截图并读控件，作为任务的一部分交给子会话（index.ts 在子会话的 session() 里接上 computer 工具的 firstLook） */
+  firstLook?: (signal: AbortSignal) => Promise<Block[]>;
 }
 
 /** 本轮（最近一条用户输入之后）模型已经回复了几次 */
@@ -47,6 +50,7 @@ export const SYSTEM =
   "You carry out the task by operating the user's Windows computer with the computer tool: look at the screen, click, type, press keys. " +
   `You have about ${MAX_ROUNDS} turns. Each call costs a round trip, so put every step whose outcome you can predict into one actions list: clicking several elements you can already see, ` +
   "or filling a whole form (click a field, type, click the next field, type, tick the box, click submit) is one call, not one call per step. " +
+  "The task comes with a screenshot and the element list of the screen as it is now: act on it right away instead of taking another screenshot first. " +
   "Look again only when you need to see a result to decide what to do next. Prefer element numbers from the list over coordinates. " +
   "Keyboard shortcuts are often the quickest way (win to search for and open an app, ctrl+l for a browser's address bar, ctrl+s to save). " +
   "Check the final screenshot before you report. When you are done, or cannot go on, reply with a short report: what you did, " +
@@ -93,7 +97,8 @@ export function useComputerTool(opts: UseComputerOptions): Tool {
   return {
     name: USE_COMPUTER,
     description:
-      "Hand a task on the user's screen (the primary display) to a sub-agent that sees the screen and uses the mouse and keyboard: " +
+      "Hand a task on the user's screen (the primary display) to a sub-agent that sees the screen and uses the mouse and keyboard " +
+      "(it starts from a screenshot, which is sent to the model provider): " +
       "open apps, click through windows and web pages, fill in forms, read what is shown. It replies with a report of what it did and what the screen shows. " +
       "It sees nothing of this conversation, so the task must say everything it needs (names, text to type, where to save, what to report back). " +
       "It has no other tools: do file and command work yourself. Give one whole task per call rather than single clicks; " +
@@ -106,8 +111,8 @@ export function useComputerTool(opts: UseComputerOptions): Tool {
       required: ["task"],
       additionalProperties: false,
     },
-    // 调用本身不碰屏幕：子会话里每个 computer 调用各自经过审批
-    effect: "read",
+    // 一开始就截图交给子会话（发给模型提供方），所以要经过审批；子会话里每个 computer 调用再各自经过审批
+    effect: "external",
     // 只有一块屏幕
     concurrency: "exclusive",
     idempotent: false,
@@ -145,9 +150,17 @@ export function useComputerTool(opts: UseComputerOptions): Tool {
       let failure: unknown;
       let report = "";
       let ref: ChildRef | undefined;
-      const turn = (text: string) => child.send({ kind: "message", content: [{ kind: "text", text, origin: { by: "runtime" }, trust: "trusted" }] });
+      const turn = (text: string, more: Block[] = []) =>
+        child.send({ kind: "message", content: [{ kind: "text", text, origin: { by: "runtime" }, trust: "trusted" }, ...more] });
       try {
-        await turn(task);
+        // 截不到图（例如驱动起不来）就不带，子会话自己再截
+        let look: Block[] = [];
+        try {
+          look = (await control.firstLook?.(ctx.signal)) ?? [];
+        } catch (e) {
+          if (ctx.signal.aborted) throw e;
+        }
+        await turn(task, look);
         // 轮数用完时最后一条回复通常只有工具调用：再要一次报告，否则主会话什么也拿不到
         if (!ctx.signal.aborted && !lastText(child)) {
           control.wrapUp = true;

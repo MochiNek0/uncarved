@@ -207,10 +207,13 @@ const OMITTED = "(older screenshot and element list omitted)";
 export function elideOldLooks(messages: readonly Message[], keep: number): Message[] {
   const isLook = (b: Block) =>
     b.origin.by === "tool" && b.origin.name === "computer" && (b.kind === "image" || (b.kind === "text" && b.text.startsWith(LIST_HEAD)));
-  // 每个带截图的工具结果的位置，按时间顺序
+  const note: Block = { kind: "text", text: OMITTED, origin: { by: "tool", name: "computer" }, trust: "trusted" };
+  // 每处截图的位置，按时间顺序：[消息, 工具结果的下标]；下标 -1 是直接放在消息里的（use_computer 交任务时附的第一张）
   const at: [number, number][] = [];
   messages.forEach((m, i) => {
-    if (m.role === "user") m.content.forEach((b, j) => void (b.kind === "tool_result" && b.content.some(isLook) && at.push([i, j])));
+    if (m.role !== "user") return;
+    if (m.content.some(isLook)) at.push([i, -1]);
+    m.content.forEach((b, j) => void (b.kind === "tool_result" && b.content.some(isLook) && at.push([i, j])));
   });
   // 每条消息（一次回复的全部结果）只有最后一个算数；这些里面再留最近 keep 个
   const lastOf = at.filter(([i], n) => at[n + 1]?.[0] !== i);
@@ -219,9 +222,14 @@ export function elideOldLooks(messages: readonly Message[], keep: number): Messa
   if (!drop.length) return messages as Message[];
   const out = [...messages];
   for (const [i, j] of drop) {
+    if (j < 0) {
+      const content = out[i]!.content.filter((c) => !isLook(c));
+      out[i] = { ...out[i]!, content: [...content, note] };
+      continue;
+    }
     const content = [...out[i]!.content];
     const b = content[j] as Extract<Block, { kind: "tool_result" }>;
-    content[j] = { ...b, content: [...b.content.filter((c) => !isLook(c)), { kind: "text", text: OMITTED, origin: { by: "tool", name: "computer" }, trust: "trusted" }] };
+    content[j] = { ...b, content: [...b.content.filter((c) => !isLook(c)), note] };
     out[i] = { ...out[i]!, content };
   }
   return out;
@@ -231,8 +239,11 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, ms)).then(() => signal.throwIfAborted());
 }
 
-/** viewed：每次请求模型之前调用（index.ts 的 context.build hook），记下这次请求里最新的截图 */
-export type ComputerTool = Tool & { viewed(): void };
+/**
+ * viewed：每次请求模型之前调用（index.ts 的 context.build hook），记下这次请求里最新的截图。
+ * firstLook：截图并读控件，返回交给模型的块；use_computer 把它和任务放在一起，子会话不用先花一轮截图
+ */
+export type ComputerTool = Tool & { viewed(): void; firstLook(signal: AbortSignal): Promise<Block[]> };
 
 export function computerTool(opts: ComputerOptions): ComputerTool {
   const settle = opts.settleMs ?? SETTLE_MS;
@@ -281,6 +292,10 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     viewed() {
       tracking = true;
       seen = last;
+    },
+    async firstLook(signal) {
+      last = await look(opts.driver(), signal);
+      return shown("The screen when the task was handed over.", last);
     },
     name: "computer",
     description:
