@@ -2,14 +2,16 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { computerTool, describeElement, elideOldLooks, parseKeys } from "../plugins/computer/tool.ts";
+import { computerTool, describeElement, elideOldLooks, findOption, parseKeys } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, type Driver, type Element } from "../plugins/computer/windows.ts";
 
 /** 屏幕 2560x1440，截图缩成 1280x720：坐标乘 2 */
-type Opts = { stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail" };
+/** opened：点过一次之后 elements 返回这些（下拉框打开了） */
+type Opts = { stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[] };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
+  let clicked = false;
   const driver: Driver = {
     async screenshot(maxSide, _signal, quality) {
       calls.push(`shot ${maxSide}${quality ? ` q${quality}` : ""}`);
@@ -18,6 +20,7 @@ function fakeDriver(opts: Opts = {}) {
     async click(x, y, button, count) {
       if (opts.stop) throw new StoppedError("stopped");
       calls.push(`click ${x} ${y} ${button} ${count}`);
+      clicked = true;
     },
     async type(text) {
       if (opts.stopOnType) throw new StoppedError("stopped");
@@ -31,7 +34,7 @@ function fakeDriver(opts: Opts = {}) {
     },
     async elements() {
       if (opts.elements === "fail") throw new Error("UI Automation timed out");
-      return opts.elements ?? [];
+      return (clicked && opts.opened) || (opts.elements ?? []);
     },
     close() {},
   };
@@ -120,6 +123,44 @@ describe("computer tool", () => {
     expect(r.isError).toBeFalsy();
     expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["click 63 534 left 1", "scroll 340 400 3", "click 100 600 left 1"]);
     expect(firstText(r)).toBe('Done: clicked left on [2] checkbox "I agree", scrolled down 3 on [1] edit "Email", clicked left on [3] button "Submit". Screen now (1280x720):');
+  });
+
+  test("select opens a dropdown and clicks the choice in the same call", async () => {
+    const plan: Element = { role: "combobox", name: "Plan", value: "Free", x: 40, y: 200, width: 200, height: 40 };
+    const opened: Element[] = [
+      plan,
+      { role: "listitem", name: "Free", x: 40, y: 240, width: 200, height: 40 },
+      { role: "listitem", name: "Team", x: 40, y: 280, width: 200, height: 40 },
+      ...FORM,
+    ];
+    const { calls, run } = setup({ elements: [plan, ...FORM], opened });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "select", element: 1, option: "team" }, { action: "click", element: 4 }] });
+    expect(r.isError).toBeFalsy();
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["click 140 220 left 1", "click 140 300 left 1", "click 100 600 left 1"]);
+    expect(firstText(r)).toBe('Done: selected "Team" on [1] combobox "Plan", clicked left on [4] button "Submit". Screen now (1280x720):');
+  });
+
+  test("a choice that does not appear stops the list and hands back the open dropdown", async () => {
+    const plan: Element = { role: "combobox", name: "Plan", x: 40, y: 200, width: 200, height: 40 };
+    const opened: Element[] = [plan, { role: "listitem", name: "Free", x: 40, y: 240, width: 200, height: 40 }];
+    const { calls, run } = setup({ elements: [plan], opened });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "key", keys: "tab" }, { action: "select", element: 1, option: "Enterprise" }, { action: "key", keys: "enter" }] });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toBe(
+      'Done: pressed tab. Step 2 failed: no option "Enterprise" appeared after opening it; options visible: "Free". The steps after it were not run. Screen now (1280x720):',
+    );
+    expect(allText(r)).toContain('[2] listitem "Free"');
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["key 9", "click 140 220 left 1"]);
+  });
+
+  test("select needs an option", async () => {
+    const { calls, run } = setup({ elements: FORM });
+    await run({ action: "screenshot" });
+    const r = await run({ action: "select", element: 1 });
+    expect(firstText(r)).toBe("select needs option (the text of the choice)");
+    expect(calls).toEqual(["shot 1280 q80"]);
   });
 
   test("several calls in one reply all name elements in the screenshot the model saw", async () => {
@@ -292,6 +333,22 @@ describe("elideOldLooks", () => {
   test("returns the same messages when there is nothing to omit", async () => {
     const before = await history(2);
     expect(elideOldLooks(before, 2)).toBe(before);
+  });
+});
+
+describe("findOption", () => {
+  const at = { x: 0, y: 0, width: 10, height: 10 };
+  test("an exact name first, then the only name containing it; list items before other roles", () => {
+    const els: Element[] = [
+      { role: "combobox", name: "Team", ...at },
+      { role: "text", name: "Team", ...at },
+      { role: "listitem", name: "Team", ...at, y: 5 },
+      { role: "listitem", name: "Team plus", ...at },
+      { role: "listitem", name: "Enterprise (annual)", ...at },
+    ];
+    expect(findOption(els, " team ")).toMatchObject({ role: "listitem", y: 5 });
+    expect(findOption(els, "enterprise")).toMatchObject({ name: "Enterprise (annual)" });
+    expect(findOption(els, "e")).toBe('no option "e" appeared after opening it; options visible: "Team", "Team plus", "Enterprise (annual)"');
   });
 });
 

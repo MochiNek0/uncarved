@@ -32,7 +32,7 @@ const MAX_ELEMENTS = 80;
 /** 控件列表那段文字的开头，elideOldLooks 据此认出它 */
 const LIST_HEAD = "Elements in the active window";
 
-const STEPS = ["click", "type", "key", "scroll", "wait"] as const;
+const STEPS = ["click", "select", "type", "key", "scroll", "wait"] as const;
 type StepAction = (typeof STEPS)[number];
 
 /** 按键名到虚拟键码 */
@@ -77,6 +77,7 @@ interface Step {
   keys?: string;
   amount?: number;
   ms?: number;
+  option?: string;
 }
 
 interface Input extends Step {
@@ -87,6 +88,30 @@ interface Input extends Step {
 interface Op {
   needsPoint: boolean;
   run: (d: Driver, at: (s: Step) => Point, signal: AbortSignal) => Promise<string>;
+}
+
+/** 一步没做成，但屏幕可能已经变了（下拉框开着）：后面的步骤不做，照样截图交回 */
+class StepFailed extends Error {}
+
+/** 打开的下拉列表里能选的控件 */
+const OPTION_ROLES = new Set(["listitem", "menuitem", "dataitem", "treeitem", "radiobutton", "button", "hyperlink", "text"]);
+
+/**
+ * 在刚打开的下拉列表里找选项：名字一样的（不分大小写），没有就找名字里含有它的、只有一个的。
+ * 先看列表项、菜单项这类，再看其他角色（有的网页下拉是按钮或文字）
+ */
+export function findOption(elements: readonly Element[], option: string): Element | string {
+  const want = option.trim().toLowerCase();
+  const named = (e: Element) => e.name.trim().toLowerCase();
+  const pools = [elements.filter((e) => OPTION_ROLES.has(e.role) && !e.disabled), elements.filter((e) => e.role !== "combobox" && !e.disabled)];
+  for (const pool of pools) {
+    const exact = pool.filter((e) => named(e) === want);
+    if (exact.length) return exact[exact.length - 1]!;
+    const part = pool.filter((e) => named(e).includes(want));
+    if (part.length === 1) return part[0]!;
+  }
+  const seen = elements.filter((e) => ["listitem", "menuitem"].includes(e.role) && e.name.trim()).map((e) => JSON.stringify(e.name.trim().slice(0, 40)));
+  return `no option ${JSON.stringify(option)} appeared after opening it${seen.length ? `; options visible: ${seen.slice(0, 30).join(", ")}` : ""}`;
 }
 
 /** 一步要点的位置：屏幕的物理像素，以及告诉模型的说法 */
@@ -101,9 +126,10 @@ type Look = Screen & { elements: Element[] };
 
 const STEP_PROPERTIES = {
   action: { type: "string", enum: [...STEPS] },
-  x: { type: "integer", description: "click and scroll: x in the latest screenshot" },
-  y: { type: "integer", description: "click and scroll: y in the latest screenshot" },
-  element: { type: "integer", description: "click and scroll: the number of an element in the latest list, instead of x and y" },
+  x: { type: "integer", description: "click, select and scroll: x in the latest screenshot" },
+  y: { type: "integer", description: "click, select and scroll: y in the latest screenshot" },
+  element: { type: "integer", description: "click, select and scroll: the number of an element in the latest list, instead of x and y" },
+  option: { type: "string", description: "select: the text of the choice to pick once the dropdown is open" },
   button: { type: "string", enum: ["left", "right", "middle"], description: "click: default left" },
   clicks: { type: "integer", description: "click: 1 to 3, default 1 (2 = double-click)" },
   text: { type: "string", description: "type: the text to type; \\n presses enter" },
@@ -113,7 +139,7 @@ const STEP_PROPERTIES = {
 };
 
 /** 检查一步的参数；不对时返回错误说明 */
-function check(s: Step): Op | string {
+function check(s: Step, settle: number): Op | string {
   switch (s.action) {
     case "click": {
       const clicks = s.clicks ?? 1;
@@ -126,6 +152,22 @@ function check(s: Step): Op | string {
           const p = at(s);
           await d.click(p.x, p.y, button, clicks, signal);
           return `clicked ${button}${clicks > 1 ? ` x${clicks}` : ""} ${p.label}`;
+        },
+      };
+    }
+    case "select": {
+      const option = s.option;
+      if (typeof option !== "string" || option.trim() === "") return "select needs option (the text of the choice)";
+      return {
+        needsPoint: true,
+        run: async (d, at, signal) => {
+          const p = at(s);
+          await d.click(p.x, p.y, "left", 1, signal);
+          await sleep(settle, signal);
+          const found = findOption(await d.elements(MAX_ELEMENTS, signal), option);
+          if (typeof found === "string") throw new StepFailed(found);
+          await d.click(Math.round(found.x + found.width / 2), Math.round(found.y + found.height / 2), "left", 1, signal);
+          return `selected ${JSON.stringify(found.name.trim().slice(0, 60))} ${p.label}`;
         },
       };
     }
@@ -311,6 +353,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       "and only click coordinates you have seen in a screenshot (a list can not see what earlier steps changed). " +
       "Several computer calls in one reply run in order like one actions list: their element numbers and coordinates all refer to the screenshot you are looking at, " +
       "and only the last one's screenshot is kept. " +
+      "To pick a choice in a dropdown, use select with the dropdown's element and option (the choice's text): it opens the dropdown and clicks that choice in one step, " +
+      "so a whole form with dropdowns still fits in one actions list. " +
       "Click a text field before typing into it. keys is a combination like enter, ctrl+c, alt+tab, ctrl+shift+t, f5. " +
       "amount for scroll is in wheel notches; positive scrolls down. " +
       "If an action fails because the user stopped it, stop using this tool and tell the user where you got to. " +
@@ -345,7 +389,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       // 先把每一步的参数检查完，再碰屏幕
       const ops: Op[] = [];
       for (const [i, s] of steps.entries()) {
-        const op = check(s);
+        const op = check(s, settle);
         if (typeof op === "string") return { content: steps.length > 1 ? `step ${i + 1}: ${op}` : op, isError: true };
         ops.push(op);
       }
@@ -390,6 +434,12 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       } catch (err) {
         signal.throwIfAborted();
         const so = done.length ? ` Done before that: ${done.join(", ")}.` : "";
+        if (err instanceof StepFailed) {
+          last = await look(d, signal);
+          const before = done.length ? `Done: ${done.join(", ")}. ` : "";
+          const rest = done.length + 1 < ops.length ? " The steps after it were not run." : "";
+          return { content: shown(`${before}Step ${done.length + 1} failed: ${err.message}.${rest}`, last), isError: true };
+        }
         if (err instanceof StoppedError) {
           return {
             content: `The user stopped computer use (moved the mouse to the top-left corner of the screen).${so} Do not use this tool again unless the user asks; tell them what you did so far.`,

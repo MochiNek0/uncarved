@@ -49,7 +49,7 @@ export function repliesThisTurn(messages: readonly Message[]): number {
 export const SYSTEM =
   "You carry out the task by operating the user's Windows computer with the computer tool: look at the screen, click, type, press keys. " +
   `You have about ${MAX_ROUNDS} turns. Each call costs a round trip, so put every step whose outcome you can predict into one actions list: clicking several elements you can already see, ` +
-  "or filling a whole form (click a field, type, click the next field, type, tick the box, click submit) is one call, not one call per step. " +
+  "or filling a whole form (click a field, type, click the next field, type, select a dropdown choice, tick the box, click submit) is one call, not one call per step. " +
   "The task comes with a screenshot and the element list of the screen as it is now: act on it right away instead of taking another screenshot first. " +
   "Look again only when you need to see a result to decide what to do next. Prefer element numbers from the list over coordinates. " +
   "Keyboard shortcuts are often the quickest way (win to search for and open an app, ctrl+l for a browser's address bar, ctrl+s to save). " +
