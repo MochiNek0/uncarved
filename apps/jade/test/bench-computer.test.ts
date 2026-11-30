@@ -36,6 +36,26 @@ const LOG = [
 ].join("\n");
 
 describe("metrics", () => {
+  test("screenshots stored as separate files (blobs) count like inline ones when the blob directory is given", async () => {
+    const { JsonlLogStore } = await import("@uncarved/store-jsonl");
+    const { mkdtemp, readFile, rm } = await import("node:fs/promises");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const dir = await mkdtemp(path.join(os.tmpdir(), "jade-bench-blobs-"));
+    try {
+      const store = new JsonlLogStore(dir, { blobMinChars: 4 });
+      const events = parseLog(LOG).map((e, i) => ({ ...e, seq: i + 1 }));
+      await store.append("s1", events);
+      const text = await readFile(path.join(dir, "s1.jsonl"), "utf8");
+      expect(text).toContain("$blob");
+      // "bbbbbb" 不是规范的 base64，留在行里；"aaaa" 存成了文件
+      expect(metrics(parseLog(text)).imageBytes).toBe(6);
+      expect(metrics(parseLog(text, path.join(dir, "blobs"))).imageBytes).toBe(10);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("counts rounds, tokens, steps and screenshots from the log", () => {
     const m = metrics(parseLog(LOG));
     expect(m.rounds).toBe(3);

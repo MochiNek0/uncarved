@@ -1,7 +1,11 @@
 // 评测台的指标：全部从会话日志（$JADE_HOME/sessions/<id>.jsonl）算出来，不另外埋点（I-5：日志能重建整个过程）。
 // computer 模式下真正操作屏幕的是 use_computer 开的子会话：子会话的日志和主会话的合在一起算（子会话的在前，回复取主会话的）。
 
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import type { Block, LogEvent, Usage } from "uncarved";
+
+const BLOB_NAME = /^[0-9a-f]{64}\.[a-z0-9]+$/;
 
 export interface Tokens {
   input: number;
@@ -43,12 +47,24 @@ function add(t: Tokens, u: Usage | undefined): void {
   t.cacheWrite += u.cacheWriteTokens ?? 0;
 }
 
-export function parseLog(jsonl: string): LogEvent[] {
+/**
+ * blobDir：日志里单独存放的截图（行里是 "$blob": 文件名，见 @uncarved/store-jsonl 的 blobMinChars）所在的目录，
+ * 给了就把内容放回 data，截图的字节数照旧能算；找不到的文件留着引用
+ */
+export function parseLog(jsonl: string, blobDir?: string): LogEvent[] {
   const out: LogEvent[] = [];
+  const revive = (_k: string, v: unknown): unknown => {
+    const o = v as { type?: unknown; $blob?: unknown } | null;
+    if (!blobDir || o === null || typeof o !== "object" || o.type !== "base64" || typeof o.$blob !== "string" || !BLOB_NAME.test(o.$blob)) return v;
+    const file = path.join(blobDir, o.$blob);
+    if (!existsSync(file)) return v;
+    const { $blob: _, ...rest } = o;
+    return { ...rest, data: readFileSync(file).toString("base64") };
+  };
   for (const line of jsonl.split("\n")) {
     if (!line.trim()) continue;
     try {
-      out.push(JSON.parse(line) as LogEvent);
+      out.push(JSON.parse(line, revive) as LogEvent);
     } catch {
       // 进程被杀时最后一行可能只写了一半
     }

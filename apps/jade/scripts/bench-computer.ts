@@ -129,6 +129,25 @@ function childLogs(home: string, mainId: string, main: ReturnType<typeof parseLo
   return [...done, ...orphans];
 }
 
+/**
+ * 日志引用的单独存放的内容（截图）拷到 out/blobs，返回这些文件的字节数。拷过去的目录和日志放在一起，
+ * 用 JsonlLogStore(out) 读得出完整的事件
+ */
+function copyBlobs(home: string, text: string, out: string): number {
+  const names = new Set([...text.matchAll(/"\$blob":"([0-9a-f]{64}\.[a-z0-9]+)"/g)].map((m) => m[1]!));
+  if (!names.size) return 0;
+  mkdirSync(path.join(out, "blobs"), { recursive: true });
+  let bytes = 0;
+  for (const name of names) {
+    const from = path.join(home, "sessions", "blobs", name);
+    if (!existsSync(from)) continue;
+    bytes += statSync(from).size;
+    const to = path.join(out, "blobs", name);
+    if (!existsSync(to)) copyFileSync(from, to);
+  }
+  return bytes;
+}
+
 async function runOnce(task: Task, run: number, o: ReturnType<typeof args>, home: string, out: string, site: Awaited<ReturnType<typeof startSite>>): Promise<RunResult & { model?: string }> {
   const base = { task: task.id, run, seconds: 0, logBytes: 0 };
   const owned = task.owns ?? [];
@@ -146,14 +165,16 @@ async function runOnce(task: Task, run: number, o: ReturnType<typeof args>, home
     if (!log) return { ...base, seconds, ok: false, detail: res.timedOut ? "timed out before the session started" : `no session log; ${res.stderr.trim().split("\n").at(-1)}` };
     const text = readFileSync(log, "utf8");
     copyFileSync(log, path.join(out, `${task.id}-${run}.jsonl`));
-    const main = parseLog(text);
-    // use_computer 开的子会话：日志一起拷走、一起算（子会话的在前，回复取主会话的）
-    let logBytes = Buffer.byteLength(text);
+    const blobDir = path.join(home, "sessions", "blobs");
+    const main = parseLog(text, blobDir);
+    // use_computer 开的子会话：日志一起拷走、一起算（子会话的在前，回复取主会话的）。
+    // 截图存在 sessions/blobs 下（行里只有文件名），也拷走、算进日志大小
+    let logBytes = Buffer.byteLength(text) + copyBlobs(home, text, out);
     const children = childLogs(home, path.basename(log, ".jsonl"), main).flatMap((file, i) => {
       const t = readFileSync(file, "utf8");
-      logBytes += Buffer.byteLength(t);
+      logBytes += Buffer.byteLength(t) + copyBlobs(home, t, out);
       copyFileSync(file, path.join(out, `${task.id}-${run}.child${i + 1}.jsonl`));
-      return parseLog(t);
+      return parseLog(t, blobDir);
     });
     const events = [...children, ...main];
     const m = metrics(events);
