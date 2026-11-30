@@ -1,12 +1,16 @@
 // 在真的桌面上试一遍这台机器的 computer 驱动（Windows、macOS、Linux 的 X11）：起辅助进程、截图、读控件。
 // 给 --gtk 时（Linux 的 CI 用）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果。
+// 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字、cmd+s 存盘，从控件列表和文件内容核对。
 // 给 --no-screen 时（macOS 的 CI 用，没有屏幕录制和辅助功能的权限）只查辅助进程编得出、起得来、答得上 fg 和 title。
 //
-//   bun apps/jade/scripts/computer-driver-smoke.ts [--gtk] [--no-screen]
+//   bun apps/jade/scripts/computer-driver-smoke.ts [--gtk] [--textedit] [--no-screen]
 //
-// 会操作键鼠：--gtk 以外别在自己用着的桌面上跑。
+// 会操作键鼠：别在自己用着的桌面上跑。
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
 import { linuxDriver } from "../plugins/computer/linux.ts";
 import { macosDriver } from "../plugins/computer/macos.ts";
@@ -93,7 +97,35 @@ try {
       }
       app.kill();
     }
+    if (args.has("--textedit")) await textEdit(fg);
   }
 } finally {
   driver.close();
+}
+
+/** TextEdit：点正文、打字（含换行和不在键盘上的字）、cmd+s 存盘 */
+async function textEdit(before: number) {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), "jade-smoke-")), "note.txt");
+  writeFileSync(file, "");
+  spawnSync("open", ["-e", file]);
+  console.log("TextEdit settle", await driver.settle(1500, 8000, true, signal(), before));
+  const title = await driver.title(signal());
+  check(title.includes("note"), `TextEdit is in front (${JSON.stringify(title)})`);
+  const els = await driver.elements(80, signal());
+  console.log(`elements (${els.length}):\n  ${show(els)}`);
+  const doc = els.find((e) => e.role === "document");
+  check(!!doc, "the text area is in the element list as a document");
+  if (!doc) return;
+  const want = "Ada é\nline 2";
+  const lines = (t: string) => t.replace(/\r\n?/g, "\n");
+  await driver.click(...centre(doc), "left", 1, signal());
+  await driver.type(want, signal());
+  await driver.key(["meta", "s"], signal());
+  await driver.settle(500, 3000, false, signal());
+  const text = (await driver.elements(80, signal())).find((e) => e.role === "document")?.value ?? "";
+  console.log(`document after: ${JSON.stringify(text)}`);
+  check(lines(text) === want, "typing reached the text area, with the line break");
+  const saved = readFileSync(file, "utf8");
+  check(lines(saved) === want, `cmd+s saved the file (${JSON.stringify(saved)})`);
+  spawnSync("osascript", ["-e", 'tell application "TextEdit" to quit saving no']);
 }
