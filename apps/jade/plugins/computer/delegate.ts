@@ -65,11 +65,12 @@ export const SYSTEM =
   "A window, dialog or page you open with the keyboard gets the keyboard focus, so typing and shortcuts can go on in the same list without a look: " +
   "win, the app's name, enter, then the text to type; win+e, ctrl+l, the path, enter, ctrl+shift+n, the folder name, enter; ctrl+shift+s, the full file path, enter. Each of these is one call. " +
   "(A Save As dialog opens with the file name box focused and its text selected: typing the full path, extension included, replaces it, and the name is kept as typed.) " +
-  "Element numbers stay valid for the whole list, so clicking several elements you can see one after another, or filling a whole form " +
-  "(click a field, type, click the next field, type, select a dropdown choice, tick the box, click submit), is one call, not one call per step. " +
+  "Element numbers stay valid for the whole list, so clicking several elements you can see one after another, filling a whole form " +
+  "(click a field, type, click the next field, type, select a dropdown choice, tick the box, click submit), or dragging every item you can see to where it goes, " +
+  "is one call, not one call per step. " +
   "Stop a list only before a click on something not in the current screenshot, or a choice that depends on what happens (an opponent's move); " +
   "a window or dialog opening is not such a point. " +
-  "Do not click one item first to test, put all the clicks you can see in the list: a click by element number finds that element again if an earlier step moved it, " +
+  "Do not click or drag one item first to test, put all the clicks and drags you can see in the list: a click or drag by element number finds those elements again if an earlier step moved them, " +
   "and the list stops if it is gone. " +
   "Batching is never riskier than stepping: either way you get a screenshot right after, and if something went wrong you continue from there. " +
   "The task was written by someone who has not seen the screen. Take from it what to achieve and every detail (names, text, paths, what to report); " +
@@ -85,12 +86,30 @@ export const SYSTEM =
 /** ctx.progress 推送的内容 */
 export type ComputerProgress = { kind: "computer-start" } | { kind: "computer-model" } | { kind: "computer-step"; input: unknown; decision: string };
 
-type Step = { action?: string; x?: number; y?: number; element?: number; text?: string; keys?: string; amount?: number; to?: string; ms?: number };
+type Step = {
+  action?: string;
+  x?: number;
+  y?: number;
+  element?: number;
+  to_x?: number;
+  to_y?: number;
+  to_element?: number;
+  text?: string;
+  keys?: string;
+  amount?: number;
+  to?: string;
+  ms?: number;
+  option?: string;
+};
 
 /** 一次 computer 调用的一行描述：click [3] → type "hi" → key enter */
 export function describeSteps(input: unknown): string {
   const one = (i: Step) => {
-    if (i.action === "click" || i.action === "scroll") return `${i.action} ${i.element !== undefined ? `[${i.element}]` : `${i.x}, ${i.y}`}${i.amount ? ` ${i.amount}` : ""}${i.to ? ` to ${i.to}` : ""}`;
+    const at = (element?: number, x?: number, y?: number) => (element !== undefined ? `[${element}]` : `${x}, ${y}`);
+    if (i.action === "drag") return `drag ${at(i.element, i.x, i.y)} to ${at(i.to_element, i.to_x, i.to_y)}`;
+    if (i.action === "select") return `select ${at(i.element, i.x, i.y)} ${JSON.stringify(i.option ?? "")}`;
+    if (i.action === "click" && i.ms) return `hold ${at(i.element, i.x, i.y)} ${i.ms}ms`;
+    if (i.action === "click" || i.action === "scroll" || i.action === "move") return `${i.action} ${at(i.element, i.x, i.y)}${i.amount ? ` ${i.amount}` : ""}${i.to ? ` to ${i.to}` : ""}`;
     if (i.action === "type") return `type ${JSON.stringify(i.text ?? "")}`;
     if (i.action === "key") return `key ${i.keys ?? ""}`;
     if (i.action === "wait") return `wait ${i.ms}ms`;

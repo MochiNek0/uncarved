@@ -22,10 +22,16 @@ function fakeDriver(opts: Opts = {}) {
       calls.push(`shot ${maxSide}${quality ? ` q${quality}` : ""}`);
       return { data: Buffer.from("jpg"), mediaType: quality ? "image/jpeg" : "image/png", width: 2560, height: 1440, shotWidth: 1280, shotHeight: 720 };
     },
-    async click(x, y, button, count) {
+    async click(x, y, button, count, _signal, hold) {
       if (opts.stop) throw new StoppedError("stopped");
-      calls.push(`click ${x} ${y} ${button} ${count}`);
+      calls.push(`click ${x} ${y} ${button} ${count}${hold ? ` hold ${hold}` : ""}`);
       clicked = true;
+    },
+    async move(x, y) {
+      calls.push(`move ${x} ${y}`);
+    },
+    async drag(x1, y1, x2, y2, button) {
+      calls.push(`drag ${x1} ${y1} ${x2} ${y2} ${button}`);
     },
     async type(text) {
       if (opts.stopOnType) throw new StoppedError("stopped");
@@ -248,6 +254,40 @@ describe("computer tool", () => {
     expect(r.isError).toBeFalsy();
     expect((r.content as { kind: string }[]).map((b) => b.kind)).toEqual(["text", "image"]);
     expect(firstText(await run({ action: "click", element: 1 }))).toContain("(1..0)");
+  });
+
+  test("drag from an element or point to another, move without clicking, and a long press", async () => {
+    const { calls, run } = setup({ elements: FORM });
+    await run({ action: "screenshot" });
+    const r = await run({
+      actions: [
+        { action: "drag", element: 2, to_element: 3 },
+        { action: "drag", x: 10, y: 20, to_x: 30, to_y: 40, button: "right" },
+        { action: "move", element: 3 },
+        { action: "click", x: 5, y: 5, ms: 800 },
+      ],
+    });
+    expect(r.isError).toBeFalsy();
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual([
+      "drag 63 534 100 600 left",
+      "drag 20 40 60 80 right",
+      "move 100 600",
+      "click 10 10 left 1 hold 800",
+    ]);
+    expect(firstText(r)).toBe(
+      'Done: dragged from [2] checkbox "I agree" to [3] button "Submit", dragged from (10, 20) to (30, 40), moved the mouse on [3] button "Submit", held left for 800 ms at (5, 5). Screen now (1280x720):',
+    );
+  });
+
+  test("drag needs a valid place to release, and a long press is one click within the limit", async () => {
+    const { calls, run } = setup({ elements: FORM });
+    await run({ action: "screenshot" });
+    expect(firstText(await run({ action: "drag", element: 1 }))).toBe("drag needs where to release: to_element, or to_x and to_y");
+    expect(firstText(await run({ action: "drag", element: 1, to_element: 9 }))).toBe("to_element must be a number from the latest list (1..4)");
+    expect(firstText(await run({ action: "drag", element: 1, to_x: 5000, to_y: 1 }))).toContain("give to_element, or to_x and to_y");
+    expect(firstText(await run({ action: "click", x: 1, y: 1, ms: 9000 }))).toContain("between 1 and 5000");
+    expect(firstText(await run({ action: "click", x: 1, y: 1, ms: 500, clicks: 2 }))).toBe("a long press (ms) is one click");
+    expect(calls).toEqual(["shot 1280 q80"]);
   });
 
   test("type, key and scroll", async () => {

@@ -7,7 +7,7 @@
 // 坐标按交给模型的截图算（长边缩到 MAX_SIDE），执行时按最近一次截图的比例换回屏幕的物理像素。
 // 还没截过图就要点击时先截一张，比例才确定。
 //
-// 每张截图都附一份前台窗口里能操作的控件（UI Automation），编了号，click 和 scroll 可以给 element 代替 x、y。
+// 每张截图都附一份前台窗口里能操作的控件（UI Automation），编了号，click、scroll、move、drag 可以给 element 代替 x、y。
 // 评测台里模型从截图估的坐标常常偏几十到几百像素，连图上两样东西的左右都比不准（在截图上画出点击位置也没用）；
 // 按编号点不靠看图。列表只有文字，不画在图上。编号只对最近一次截图有效。
 //
@@ -32,12 +32,14 @@ const SETTLE_MIN_MS = 300;
 const SETTLE_MAX_MS = 1500;
 const MAX_WAIT_MS = 10_000;
 const MAX_STEPS = 20;
+/** 长按最多按住这么久 */
+const MAX_HOLD_MS = 5000;
 /** 列表最多列这么多个控件：资源管理器这类窗口能有上百个，每个约十几个 token */
 const MAX_ELEMENTS = 80;
 /** 控件列表那段文字的开头，elideOldLooks 据此认出它 */
 const LIST_HEAD = "Elements in the active window";
 
-const STEPS = ["click", "select", "type", "key", "scroll", "wait"] as const;
+const STEPS = ["click", "select", "type", "key", "scroll", "move", "drag", "wait"] as const;
 type StepAction = (typeof STEPS)[number];
 
 /** 按键名到虚拟键码 */
@@ -80,6 +82,10 @@ interface Step {
   x?: number;
   y?: number;
   element?: number;
+  /** drag：松开的位置 */
+  to_x?: number;
+  to_y?: number;
+  to_element?: number;
   button?: Button;
   clicks?: number;
   text?: string;
@@ -153,17 +159,20 @@ type Look = Screen & { elements: Element[] };
 
 const STEP_PROPERTIES = {
   action: { type: "string", enum: [...STEPS] },
-  x: { type: "integer", description: "click, select and scroll: x in the latest screenshot" },
-  y: { type: "integer", description: "click, select and scroll: y in the latest screenshot" },
-  element: { type: "integer", description: "click, select and scroll: the number of an element in the latest list, instead of x and y" },
+  x: { type: "integer", description: "click, select, scroll, move and drag (where it starts): x in the latest screenshot" },
+  y: { type: "integer", description: "click, select, scroll, move and drag (where it starts): y in the latest screenshot" },
+  element: { type: "integer", description: "click, select, scroll, move and drag (where it starts): the number of an element in the latest list, instead of x and y" },
+  to_x: { type: "integer", description: "drag: x where the button is released" },
+  to_y: { type: "integer", description: "drag: y where the button is released" },
+  to_element: { type: "integer", description: "drag: the element to release on, instead of to_x and to_y" },
   option: { type: "string", description: "select: the text of the choice to pick once the dropdown is open" },
-  button: { type: "string", enum: ["left", "right", "middle"], description: "click: default left" },
+  button: { type: "string", enum: ["left", "right", "middle"], description: "click and drag: default left" },
   clicks: { type: "integer", description: "click: 1 to 3, default 1 (2 = double-click)" },
   text: { type: "string", description: "type: the text to type; \\n presses enter" },
   keys: { type: "string", description: "key: e.g. enter, ctrl+c, alt+f4" },
   amount: { type: "integer", description: "scroll: wheel notches, positive = down" },
   to: { type: "string", enum: ["top", "bottom"], description: "scroll: instead of amount, go straight to the top or bottom of the page or list at element (or x, y)" },
-  ms: { type: "integer", description: `wait: milliseconds, up to ${MAX_WAIT_MS}` },
+  ms: { type: "integer", description: `wait: milliseconds, up to ${MAX_WAIT_MS}; click: hold the button down this long (long press), up to ${MAX_HOLD_MS}` },
 };
 
 /** 检查一步的参数；不对时返回错误说明 */
@@ -174,12 +183,40 @@ function check(s: Step): Op | string {
       const button = s.button ?? "left";
       if (!(Number.isInteger(clicks) && clicks >= 1 && clicks <= 3)) return "clicks must be 1, 2 or 3";
       if (!["left", "right", "middle"].includes(button)) return "button must be left, right or middle";
+      const hold = s.ms;
+      if (hold !== undefined) {
+        if (!(Number.isInteger(hold) && hold > 0 && hold <= MAX_HOLD_MS)) return `click ms (how long to hold) must be between 1 and ${MAX_HOLD_MS}`;
+        if (clicks !== 1) return "a long press (ms) is one click";
+      }
       return {
         needsPoint: true,
         run: async (d, at, signal) => {
           const p = await at(s);
-          await d.click(p.x, p.y, button, clicks, signal);
-          return `clicked ${button}${clicks > 1 ? ` x${clicks}` : ""} ${p.label}`;
+          await d.click(p.x, p.y, button, clicks, signal, hold);
+          return hold ? `held ${button} for ${hold} ms ${p.label}` : `clicked ${button}${clicks > 1 ? ` x${clicks}` : ""} ${p.label}`;
+        },
+      };
+    }
+    case "move":
+      return {
+        needsPoint: true,
+        run: async (d, at, signal) => {
+          const p = await at(s);
+          await d.move(p.x, p.y, signal);
+          return `moved the mouse ${p.label}`;
+        },
+      };
+    case "drag": {
+      const button = s.button ?? "left";
+      if (!["left", "right", "middle"].includes(button)) return "button must be left, right or middle";
+      if (s.to_element === undefined && (s.to_x === undefined || s.to_y === undefined)) return "drag needs where to release: to_element, or to_x and to_y";
+      return {
+        needsPoint: true,
+        run: async (d, at, signal) => {
+          const from = await at(s);
+          const to = await at(dragEnd(s));
+          await d.drag(from.x, from.y, to.x, to.y, button, signal);
+          return `dragged ${from.label.replace(/^(on|at) /, "from ")} ${to.label.replace(/^(on|at) /, "to ")}`;
         },
       };
     }
@@ -269,6 +306,9 @@ function check(s: Step): Op | string {
   }
   return `action must be screenshot, ${STEPS.join(", ")}`;
 }
+
+/** drag 松开的位置，当成一步来找（编号、换算坐标、滚动后不按编号都一样） */
+const dragEnd = (s: Step): Step => ({ action: "drag", element: s.to_element, x: s.to_x, y: s.to_y });
 
 /**
  * 能上下滚的区域滚到了哪里：模型从截图上看不出来（滚动条它读不准），滚到底了还在往下滚、按 ctrl+end。
@@ -413,22 +453,25 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     },
     name: "computer",
     description:
-      "Look at and operate the user's screen (the primary display): take a screenshot, click, type text, press keys, scroll, wait. " +
+      "Look at and operate the user's screen (the primary display): take a screenshot, click, type text, press keys, scroll, move the mouse, drag, wait. " +
       "Coordinates are pixels in the most recent screenshot, (0,0) at its top-left. Every call returns one fresh screenshot at the end, " +
       "with a numbered list of the buttons, fields, checkboxes and other controls in the active window. " +
-      "To click or scroll one of those, give element (its number in the latest list) instead of x and y: that is exact, while coordinates read off the image are often off. " +
+      "To click, scroll, hover over or drag one of those, give element (its number in the latest list) instead of x and y: that is exact, while coordinates read off the image are often off. " +
       "Use x and y only for things not in the list. " +
       "Give either action (one step) or actions (a list of steps run in order, then one screenshot). " +
       "Each round trip is expensive, so put steps whose outcome you can predict into one actions list, " +
       "e.g. [{action:key, keys:win}, {action:type, text:notepad}, {action:key, keys:enter}, {action:wait, ms:1500}, {action:type, text:hello}]; " +
       "After every step the tool waits until the active window stops changing. After steps that open a window or load a page, " +
       "add a wait with the longest it may take: it ends as soon as a new window has appeared and settled (a page loading in the same window waits the full time). Take a separate screenshot when you need to see the screen before deciding. " +
-      "Clicks in a list use the screenshot you are looking at. A click by element number finds that same element again if earlier steps in the list moved it, " +
-      "and the list stops before clicking it if it is gone, so several element clicks in one list are safe even when each click changes the page; " +
+      "Clicks in a list use the screenshot you are looking at. A click or drag by element number finds that same element again if earlier steps in the list moved it, " +
+      "and the list stops before it if it is gone, so several element clicks or drags in one list are safe even when each one changes the page; " +
       "end the list before clicking something not on the screenshot yet; " +
       "typing and keys can go on into a window the list opened, since it gets the keyboard focus. " +
       "Several computer calls in one reply run in order like one actions list: their element numbers and coordinates all refer to the screenshot you are looking at, " +
       "and only the last one's screenshot is kept. " +
+      "drag presses at element (or x, y), moves to to_element (or to_x, to_y) and releases there: drag and drop, sliders, moving a window by its title bar. " +
+      "move only puts the mouse over something (menus or buttons that appear on hover, tooltips); click what appeared in a later call, once you have seen it. " +
+      "click with ms holds the button down that long (long press). " +
       "To pick a choice in a dropdown, use select with the dropdown's element and option (the choice's text): it opens the dropdown and clicks that choice in one step, " +
       "so a whole form with dropdowns still fits in one actions list. " +
       "Click a text field before typing into it, unless it already has the focus (a window or dialog just opened usually focuses its main field: " +
@@ -496,13 +539,16 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           for (const [i, s] of steps.entries()) {
             if (!ops[i]!.needsPoint) continue;
             const where = steps.length > 1 ? `step ${i + 1}: ` : "";
-            if (s.element !== undefined) {
-              if (s.x !== undefined || s.y !== undefined) return { content: `${where}give either element or x and y, not both`, isError: true };
-              if (!(Number.isInteger(s.element) && s.element >= 1 && s.element <= elements.length)) {
-                return { content: `${where}element must be a number from the latest list (1..${elements.length})`, isError: true };
+            const points: [Step, string][] = [[s, ""], ...(s.action === "drag" ? [[dragEnd(s), "to_"] as [Step, string]] : [])];
+            for (const [p, pre] of points) {
+              if (p.element !== undefined) {
+                if (p.x !== undefined || p.y !== undefined) return { content: `${where}give either ${pre}element or ${pre}x and ${pre}y, not both`, isError: true };
+                if (!(Number.isInteger(p.element) && p.element >= 1 && p.element <= elements.length)) {
+                  return { content: `${where}${pre}element must be a number from the latest list (1..${elements.length})`, isError: true };
+                }
+              } else if (!(Number.isInteger(p.x) && Number.isInteger(p.y) && p.x! >= 0 && p.y! >= 0 && p.x! < w && p.y! < h)) {
+                return { content: `${where}give ${pre}element, or ${pre}x and ${pre}y as integers inside the latest screenshot (0..${w - 1}, 0..${h - 1})`, isError: true };
               }
-            } else if (!(Number.isInteger(s.x) && Number.isInteger(s.y) && s.x! >= 0 && s.y! >= 0 && s.x! < w && s.y! < h)) {
-              return { content: `${where}give element, or x and y as integers inside the latest screenshot (0..${w - 1}, 0..${h - 1})`, isError: true };
             }
           }
         }

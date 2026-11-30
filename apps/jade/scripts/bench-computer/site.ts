@@ -87,6 +87,26 @@ a.onclick=()=>{misses++;report({next,misses})};`,
       `${REPORT("scroll")}
 document.getElementById("c").onclick=()=>{const w=document.getElementById("w").value;report({word:w});document.getElementById("r").textContent="Checked."};`,
     ),
+    "/drag": page(
+      "Sort",
+      `<h1>Sort the words</h1><p>Drag each word into the right box.</p>
+<ul id="items" aria-label="Words" style="display:flex;gap:12px;list-style:none;padding:0;min-height:60px">${drag(token)
+        .map((w) => `<li draggable="true" id="${w}" style="padding:10px 16px;border:2px solid #345;border-radius:8px;background:#def;cursor:grab">${w}</li>`)
+        .join("")}</ul>
+<div style="display:flex;gap:40px;margin-top:40px">${["Fruit", "Vegetables"]
+        .map(
+          (b) =>
+            `<section><h2>${b}</h2><ul class="box" data-box="${b.toLowerCase()}" aria-label="${b}" style="width:320px;min-height:240px;border:3px dashed #888;list-style:none;padding:10px">` +
+            `<li class="hint" style="color:#888">Drop ${b.toLowerCase()} here</li></ul></section>`,
+        )
+        .join("")}</div>`,
+      `${REPORT("drag")}
+document.querySelectorAll("[draggable]").forEach(li=>li.ondragstart=(e)=>e.dataTransfer.setData("text/plain",li.id));
+document.querySelectorAll("ul").forEach(ul=>{ul.ondragover=(e)=>e.preventDefault();
+ul.ondrop=(e)=>{e.preventDefault();const li=document.getElementById(e.dataTransfer.getData("text/plain"));if(!li)return;ul.appendChild(li);
+const box=(b)=>[...document.querySelectorAll('[data-box="'+b+'"] [draggable]')].map(x=>x.id);
+report({fruit:box("fruit"),vegetables:box("vegetables")})}});`,
+    ),
     "/tictactoe": page(
       "Tic-tac-toe",
       `<h1>Tic-tac-toe: you are X</h1><p id="s">Your move.</p><div id="g" style="display:grid;grid-template-columns:repeat(3,120px);gap:6px"></div>
@@ -109,6 +129,14 @@ function start(){game++;board=Array(9).fill("");over=false;s.textContent="Your m
 document.getElementById("n").onclick=start;start();`,
     ),
   };
+}
+
+/** drag 任务的词，按 token 打乱 */
+export const FRUIT = ["apple", "banana", "cherry"];
+export const VEGETABLES = ["carrot", "potato", "onion"];
+function drag(token: string): string[] {
+  const r = rng(`drag:${token}`);
+  return [...FRUIT, ...VEGETABLES].map((w) => [r(), w] as const).sort((a, b) => a[0] - b[0]).map(([, w]) => w);
 }
 
 export async function startSite(): Promise<Site> {

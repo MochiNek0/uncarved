@@ -6,7 +6,7 @@
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { Metrics } from "./metrics.ts";
-import type { Site } from "./site.ts";
+import { FRUIT, VEGETABLES, type Site } from "./site.ts";
 import { closeExplorerExcept, explorerWindows, kill, openBrowser, pids, readCalculator } from "./win.ts";
 
 /** 删掉记事本存下的、路径里含有 marker 的标签页（TabState 里的 .bin，路径按 UTF-16 存） */
@@ -141,6 +141,17 @@ export const TASKS: Task[] = [
       const r = c.site.last("scroll") as { word: string } | undefined;
       if (!r) return fail("nothing was checked");
       return r.word.trim().toLowerCase() === c.site.secret() ? pass() : fail(`checked ${JSON.stringify(r.word)}`);
+    },
+  },
+  {
+    id: "drag",
+    prompt: () => "In the browser window that is open, sort the six words by dragging each one into the box it belongs in: the names of fruits into the Fruit box, the names of vegetables into the Vegetables box.",
+    setup: browserTask("drag"),
+    verify(c) {
+      const r = c.site.last("drag") as { fruit: string[]; vegetables: string[] } | undefined;
+      if (!r) return fail("nothing was dropped into a box");
+      const same = (a: string[], b: string[]) => a.length === b.length && b.every((w) => a.includes(w));
+      return same(r.fruit, FRUIT) && same(r.vegetables, VEGETABLES) ? pass() : fail(`fruit ${r.fruit.join(",")}; vegetables ${r.vegetables.join(",")}`);
     },
   },
   {

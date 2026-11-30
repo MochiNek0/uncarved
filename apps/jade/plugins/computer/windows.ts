@@ -55,8 +55,12 @@ export interface Element {
 export interface Driver {
   /** quality 给了就是这个质量（1–100）的 JPEG，没给是 PNG */
   screenshot(maxSide: number, signal: AbortSignal, quality?: number): Promise<Screen>;
-  /** 坐标是屏幕的物理像素 */
-  click(x: number, y: number, button: Button, count: number, signal: AbortSignal): Promise<void>;
+  /** 坐标是屏幕的物理像素。holdMs 给了就是按住这么久再松开（长按），count 不看 */
+  click(x: number, y: number, button: Button, count: number, signal: AbortSignal, holdMs?: number): Promise<void>;
+  /** 把鼠标移到这里，不点（悬停） */
+  move(x: number, y: number, signal: AbortSignal): Promise<void>;
+  /** 在 (x1, y1) 按下，分几步移到 (x2, y2) 再松开 */
+  drag(x1: number, y1: number, x2: number, y2: number, button: Button, signal: AbortSignal): Promise<void>;
   type(text: string, signal: AbortSignal): Promise<void>;
   /** 虚拟键码，按顺序按下、倒序松开 */
   key(vks: number[], signal: AbortSignal): Promise<void>;
@@ -136,6 +140,20 @@ public static class JadeComputer {
     if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT))) != inputs.Length)
       throw new Exception("SendInput was blocked (error " + Marshal.GetLastWin32Error() + "); a window running as administrator may have focus");
   }
+  static uint Down(string button) {
+    return button == "right" ? 0x8u : button == "middle" ? 0x20u : 0x2u;
+  }
+  // 用 SendInput 的绝对移动，不只是 SetCursorPos：程序收到的是一次真的鼠标移动（悬停菜单、拖动都靠它）。
+  // 绝对坐标是主屏上 0–65535 的比例
+  static void MoveTo(int x, int y) {
+    int w = GetSystemMetrics(0), h = GetSystemMetrics(1);
+    var i = Mouse(0x8001, 0);
+    i.u.mi.dx = (int)Math.Round(x * 65535.0 / Math.Max(1, w - 1));
+    i.u.mi.dy = (int)Math.Round(y * 65535.0 / Math.Max(1, h - 1));
+    Send(i);
+  }
+  // 拖动分这么多步移过去：网页的 HTML5 拖放要先看到按住后移动了几个像素才开始拖，放下前还要在目标上收到移动
+  const int DRAG_STEPS = 20;
   static bool Extended(int vk) {
     return (vk >= 0x21 && vk <= 0x2E) || vk == 0x5B || vk == 0x5C;
   }
@@ -338,9 +356,38 @@ public static class JadeComputer {
       case "click": {
         SetCursorPos(int.Parse(a[1]), int.Parse(a[2]));
         Thread.Sleep(30);
-        uint down = a[3] == "right" ? 0x8u : a[3] == "middle" ? 0x20u : 0x2u;
-        int n = int.Parse(a[4]);
+        uint down = Down(a[3]);
+        int n = int.Parse(a[4]), hold = a.Length > 5 ? int.Parse(a[5]) : 0;
+        if (hold > 0) {
+          Send(Mouse(down, 0));
+          try { Thread.Sleep(hold); } finally { Send(Mouse(down << 1, 0)); }
+          return "OK";
+        }
         for (int k = 0; k < n; k++) Send(Mouse(down, 0), Mouse(down << 1, 0));
+        return "OK";
+      }
+      case "move": {
+        int x = int.Parse(a[1]), y = int.Parse(a[2]);
+        SetCursorPos(x, y);
+        MoveTo(x, y);
+        return "OK";
+      }
+      case "drag": {
+        int x1 = int.Parse(a[1]), y1 = int.Parse(a[2]), x2 = int.Parse(a[3]), y2 = int.Parse(a[4]);
+        uint down = Down(a[5]);
+        SetCursorPos(x1, y1);
+        MoveTo(x1, y1);
+        Thread.Sleep(50);
+        Send(Mouse(down, 0));
+        try {
+          Thread.Sleep(100);
+          for (int k = 1; k <= DRAG_STEPS; k++) {
+            MoveTo(x1 + (x2 - x1) * k / DRAG_STEPS, y1 + (y2 - y1) * k / DRAG_STEPS);
+            Thread.Sleep(15);
+          }
+          Thread.Sleep(150);
+          MoveTo(x2, y2);
+        } finally { Send(Mouse(down << 1, 0)); }
         return "OK";
       }
       case "scroll": {
@@ -481,8 +528,14 @@ export function windowsDriver(): Driver {
       const [, w, h, sw, sh, data] = (await run(`shot ${maxSide} ${q}`, signal)).split(" ");
       return { data: Buffer.from(data!, "base64"), mediaType: q ? "image/jpeg" : "image/png", width: +w!, height: +h!, shotWidth: +sw!, shotHeight: +sh! };
     },
-    async click(x, y, button, count, signal) {
-      await run(`click ${x} ${y} ${button} ${count}`, signal);
+    async click(x, y, button, count, signal, holdMs) {
+      await run(`click ${x} ${y} ${button} ${count}${holdMs ? ` ${Math.round(holdMs)}` : ""}`, signal);
+    },
+    async move(x, y, signal) {
+      await run(`move ${x} ${y}`, signal);
+    },
+    async drag(x1, y1, x2, y2, button, signal) {
+      await run(`drag ${x1} ${y1} ${x2} ${y2} ${button}`, signal);
     },
     async type(text, signal) {
       await run(`type ${Buffer.from(text, "utf8").toString("base64")}`, signal);

@@ -123,5 +123,15 @@ describe("use_computer", () => {
       'click [3] → type "hi" → key enter → scroll 1, 2 -3',
     );
     expect(describeSteps({ action: "screenshot" })).toBe("screenshot");
+    expect(
+      describeSteps({
+        actions: [
+          { action: "drag", element: 2, to_x: 5, to_y: 6 },
+          { action: "move", element: 4 },
+          { action: "click", x: 1, y: 1, ms: 800 },
+          { action: "select", element: 7, option: "Team" },
+        ],
+      }),
+    ).toBe('drag [2] to 5, 6 → move [4] → hold 1, 1 800ms → select [7] "Team"');
   });
 });
