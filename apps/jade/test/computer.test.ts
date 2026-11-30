@@ -858,3 +858,107 @@ describe("elements", () => {
     expect(describeElement({ role: "list", name: "", scroll: { percent: 50 }, x: 0, y: 0, width: 100, height: 100 }, 2, shot)).toBe(`[2] list (scrolled 50% down) at (50, 50)`);
   });
 });
+
+describe("code", () => {
+  test("a script looks, loops and acts in one call, and its log and value come back with one screenshot", async () => {
+    const { calls, run } = setup({ elements: FORM, texts: ["Welcome", "The word is: plum"] });
+    const r = await run({
+      code: `const l = await look();
+log("elements", l.elements.length);
+const box = l.elements.find((e) => e.name === "I agree");
+await act([{ action: "click", element: box.n }, { action: "type", text: "hi" }]);
+return l.text.find((t) => t.startsWith("The word"));`,
+    });
+    expect(r.isError).toBeFalsy();
+    const t = allText(r);
+    expect(t).toContain("The script finished.");
+    expect(t).toContain("Its log:\nelements 4");
+    expect(t).toContain("It returned: The word is: plum");
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["click 63 534 left 1", "type hi"]);
+    // look() 不发图，最后截一张
+    expect((r.content as Block[]).filter((b) => b.kind === "image")).toHaveLength(1);
+  });
+
+  test("look() gives screenshot coordinates of element centers", async () => {
+    const { run } = setup({ elements: FORM });
+    const r = await run({ code: "const l = await look(); return l.elements[2];" });
+    expect(allText(r)).toContain('It returned: {"n":3,"role":"button","name":"Submit","x":50,"y":300}');
+  });
+
+  test("a failed step throws into the script, which can catch it", async () => {
+    const { run } = setup({ elements: FORM });
+    const r = await run({ code: `await look(); try { await act({ action: "click", element: 99 }); } catch (e) { return "caught: " + e.message; }` });
+    expect(r.isError).toBeFalsy();
+    expect(allText(r)).toContain("caught: element must be a number from the latest look() (1..4)");
+  });
+
+  test("after a scroll, clicking by number needs a new look()", async () => {
+    const scrolling: Element[] = [{ role: "document", name: "Page", scroll: { percent: 0 }, x: 0, y: 0, width: 2000, height: 1200 }, ...FORM];
+    const { calls, run } = setup({ elements: scrolling });
+    const r = await run({
+      code: `await look();
+await act({ action: "scroll", element: 1, amount: 5 });
+try { await act({ action: "click", element: 4 }); } catch (e) { log(e.message); }
+await look();
+await act({ action: "click", element: 4 });`,
+    });
+    expect(allText(r)).toContain("Call look() for the current numbers");
+    expect(calls.filter((c) => c.startsWith("click"))).toEqual(["click 100 600 left 1"]);
+  });
+
+  test("an uncaught error, a syntax error and a timeout-free script report a failure", async () => {
+    const { run } = setup({ elements: FORM });
+    const a = await run({ code: `throw new Error("nope")` });
+    expect(a.isError).toBe(true);
+    expect(firstText(a)).toContain("The script failed: nope.");
+    const b = await run({ code: `this is not js` });
+    expect(b.isError).toBe(true);
+    expect(firstText(b)).toContain("SyntaxError");
+  });
+
+  test("the script cannot reach the host: no process, require, fetch or eval", async () => {
+    const { run } = setup();
+    const r = await run({
+      code: `const out = [typeof process, typeof require, typeof fetch, typeof Bun, typeof setTimeout];
+try { (() => {}).constructor("return process")(); out.push("eval ok"); } catch (e) { out.push(e.name); }
+try { look.constructor("return 1")(); out.push("eval ok"); } catch (e) { out.push(e.name); }
+return out.join(",");`,
+    });
+    expect(allText(r)).toContain("It returned: undefined,undefined,undefined,undefined,undefined,EvalError,EvalError");
+  });
+
+  test("the emergency stop ends the script", async () => {
+    const { calls, run } = setup({ stopOnType: true, elements: FORM });
+    const r = await run({ code: `await act({ action: "type", text: "a" }); await act({ action: "type", text: "b" });` });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toContain("The user stopped computer use");
+    expect(calls.filter((c) => c.startsWith("type"))).toEqual([]);
+  });
+
+  test("a script that never ends is stopped when the call is cancelled", async () => {
+    const { driver } = fakeDriver();
+    const tool = computerTool({ driver: () => driver });
+    const ac = new AbortController();
+    const p = tool.execute({ code: "while (true) {}" }, { signal: ac.signal } as never);
+    setTimeout(() => ac.abort(new Error("cancelled")), 200);
+    await expect(p).rejects.toThrow("cancelled");
+  });
+
+  test("code goes alone, and is explained with its source", () => {
+    expect(explainSteps({ code: "await act({action: 'key', keys: 'enter'})", title: "press enter" }, undefined)).toContain("Run this script (\"press enter\")");
+    expect(describeSteps({ code: "x", title: "find the word" })).toBe('script "find the word"');
+  });
+
+  test("a script that gives nothing back is told to return or log", async () => {
+    const { run } = setup({ elements: FORM });
+    const r = await run({ code: `const l = await look(); l.title;` });
+    expect(firstText(r)).toContain("Nothing came back from it: the value of the last line is not returned; use return or log().");
+  });
+
+  test("code with action is refused", async () => {
+    const { run } = setup();
+    const r = await run({ code: "return 1", action: "screenshot" });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toBe("give exactly one of action, actions or code");
+  });
+});

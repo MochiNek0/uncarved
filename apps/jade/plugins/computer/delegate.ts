@@ -90,6 +90,11 @@ export const systemPrompt = (p: Platform = "windows") =>
   "is one call, not one call per step. " +
   "Stop a list only before a click on something not in the current screenshot, or a choice that depends on what happens (an opponent's move); " +
   "a window or dialog opening is not such a point. " +
+  "When the steps after that depend on what appears and you can say in code how to decide (scroll until some text shows up, open items one by one and collect what each says, " +
+  "keep trying until something changes), give the computer tool code instead of stopping: one script looks at the controls and text, decides and acts in a loop. " +
+  "Use a script for what code can decide from the element list and text; look at the screenshot yourself for what only the image shows. " +
+  "A turn-based game whose board is in the element list (tic-tac-toe, a puzzle) is the clearest case: write its rules and a strategy into one script " +
+  "that reads the board with look(), plays a move with act(), and loops until the game is over, instead of one call per move. " +
   "Do not click or drag one item first to test, put all the clicks and drags you can see in the list: a click or drag by element number finds those elements again if an earlier step moved them, " +
   "and the list stops if it is gone. " +
   "Batching is never riskier than stepping: either way you get a screenshot right after, and if something went wrong you continue from there. " +
@@ -144,7 +149,8 @@ export function describeSteps(input: unknown): string {
     if (i.action === "wait") return `wait ${i.ms}ms`;
     return String(i.action ?? "");
   };
-  const i = (input ?? {}) as Step & { actions?: Step[]; steps?: Step[] };
+  const i = (input ?? {}) as Step & { actions?: Step[]; steps?: Step[]; code?: unknown; title?: unknown };
+  if (typeof i.code === "string") return `script${typeof i.title === "string" && i.title ? ` ${JSON.stringify(i.title.slice(0, 60))}` : ""}`;
   const list = Array.isArray(i.actions) ? i.actions : Array.isArray(i.steps) ? i.steps : undefined;
   return list ? list.map(one).join(" → ") : one(i);
 }

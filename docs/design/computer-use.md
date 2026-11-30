@@ -1,6 +1,6 @@
 # 设计：computer-use 插件（jade/computer）
 
-> 状态：最小版本已实现 · 2026-11-27；评测台 · 2026-11-28；省略旧截图、JPEG、下拉框 select、等界面停下来、少拆调用 · 2026-11-29；滚动位置、scroll 的 to、drag / move / 长按、文档控件、多显示器、子会话的模型、子会话里的"总是允许"、截图单独存放、审查看得懂点的是什么、主会话不先侦察、macOS 和 Linux 的驱动（没在真机上跑过） · 2026-11-30。第 4 节是实测数据，第 5 节是接下来可能要做的事（评测台在 5.1）
+> 状态：最小版本已实现 · 2026-11-27；评测台 · 2026-11-28；省略旧截图、JPEG、下拉框 select、等界面停下来、少拆调用 · 2026-11-29；滚动位置、scroll 的 to、drag / move / 长按、文档控件、多显示器、子会话的模型、子会话里的"总是允许"、截图单独存放、审查看得懂点的是什么、主会话不先侦察、macOS 和 Linux 的驱动（没在真机上跑过） · 2026-11-30；代码模式 · 2026-12-01。第 4 节是实测数据，第 5 节是接下来可能要做的事（评测台在 5.1）
 >
 > 相关：[jade.md](./jade.md)；宪法 I-4（投影）、I-5（日志可重建）、I-6、I-9（可中断）
 
@@ -16,7 +16,8 @@
 |---|---|
 | `driver.ts` | 驱动的接口（`Driver`、`Element`……）和三个平台共用的按行协议客户端 `helperDriver`：辅助进程先回 `READY`，之后一行命令一行回复（`OK …` / `ERR …` / `STOP`），等待中被取消或超时就结束进程，下次再启动 |
 | `windows.ts` | 常驻的 PowerShell 进程，用 `Add-Type` 编译一段 C#（源码经环境变量传进去，放进 `-EncodedCommand` 会超过命令行 32767 字符的上限），按行收命令、按行回结果，不需要装任何依赖。进程先声明 per-monitor DPI aware，截屏和点击都按物理像素算。只截主屏。等待中被取消或超时就结束进程，下次再启动。还用 UI Automation 读前台窗口里能操作的控件（见 5.4 第 9 项） |
-| `tool.ts` | `computer` 工具：`screenshot / click / select / type / key / scroll / move / drag / wait`。`action` 是一个动作，`actions` 是一串（最多 20 个），整串做完才截一张图。截图长边缩到 1280，坐标按最近一次截图的比例换回屏幕坐标。每张截图附一份前台窗口的控件列表，`click`、`select`、`scroll`、`move`、`drag` 可以给 `element`（列表里的编号）代替 `x`、`y`。参数全部检查完才碰屏幕 |
+| `tool.ts` | `computer` 工具：`screenshot / click / select / type / key / scroll / move / drag / wait`，或者一段代码（`code`，见 5.5 第 13a 项）。`action` 是一个动作，`actions` 是一串（最多 20 个），整串做完才截一张图。截图长边缩到 1280，坐标按最近一次截图的比例换回屏幕坐标。每张截图附一份前台窗口的控件列表，`click`、`select`、`scroll`、`move`、`drag` 可以给 `element`（列表里的编号）代替 `x`、`y`。参数全部检查完才碰屏幕 |
+| `script.ts` | 在 worker 线程的 vm 上下文里跑 `code` 的脚本，只和外面交换字符串 |
 | `delegate.ts` | `use_computer` 工具（computer 模式，见 5.2 第 3 项）：主会话把任务交给一个子会话，收回它的报告 |
 | `macos.ts` | 一段 Swift，第一次用时 `swiftc` 编译，按源码哈希存在 `~/Library/Caches/jade/computer/`。见 5.6 第 15 项 |
 | `linux.ts` | 常驻的 Python 进程（X11）：GDK 截图、libXtst 发键鼠、AT-SPI 读控件。见 5.6 第 15 项 |
@@ -232,6 +233,11 @@ bun scripts/bench-computer.ts [--tasks notepad,form] [--runs 3] [--mode yolo|aut
    - 评测（sensenova，scroll 3 次，和干净基线比）：3/3，14.3 → 8.0 轮（-44%），输入 -51%，耗时 -32%。子会话 4、2+6、4 轮：滚到底读到单词、滚回顶部、一个列表点输入框打字点 Check。三种写法都没再被拒。剩下的：一次子会话第一轮只写了 thinking 没调用工具就结束，主会话再交一次；一次主会话给 `use_computer` 多传了 `description`，被拒一次。
    - 别的任务（sensenova）：chat 3 次 3/3，12.7 轮（和干净基线比 -30%，里面也有前情那一项），子会话照样读到群里的消息；form 1 次 4 轮不变，notepad 1 次 6 轮（基线 5.5），在波动之内。
 13. 游戏：模型每走一步要好几秒，只适合回合制或节奏很慢的游戏（扫雷、2048、纸牌）。快的游戏要另想办法（例如模型只定策略，本地程序执行）。
+13a. **代码模式**（2026-12-01，参考 Codex）：`computer` 多一个 `code`（代替 `action` / `actions`），模型写一段 async 函数体，里面只有 `look()`（控件列表和文字，没有图，坐标是截图坐标）、`act(一步或一串)`（写法同 `actions`，编号按最近一次 `look()`，之前按模型看的截图；失败时抛错，脚本能 catch）、`sleep(ms)`、`log(...)` 和 `return`。最多 120 s、200 步、60 次 `look()`，做完截一张图交回，前面是做了的步骤、log 和返回值。要看界面再决定的事（滚到出现某个词、逐个打开读、回合制游戏）一次调用做完，不用每看一次回一轮。
+   - Codex（openai/codex 2026-11-30 的 6c7f538）：TUI 的测试里调用是 `cua_repl.js({"title": "...", "code": "await cua.getState()"})`：一个常驻的 JS REPL（MCP 服务 `cua_repl`，还有通用的 `node_repl`），模型写代码通过 `cua` 对象操作电脑，每次带一个 `title`，界面把相邻的调用折成"Used computer · 5 actions"。`cua` 的实现（`computer-use@openai-bundled`）不在仓库里。浏览器另有一路（`connector_openai_browser`）。审查（guardian）收下 REPL 每次返回的截图当证据（每个对话最多 8 MB，结果最多 6000 token），策略要求按真实界面和点击的实际效果判断、不按 agent 说的意图，被拒过的操作换个办法做也拒。模型是专门训练过的。
+   - 隔离（`script.ts`）：代码在 worker 线程里的 vm 上下文里跑，上下文里的函数都在上下文里面定义，宿主的对象一个也不放进去（放进去的函数顺着 `.constructor` 就能拿到宿主的 `Function`、`process`）；请求排进上下文里的队列，worker 每 5 ms 取一次，和外面只交换字符串；不许从字符串生成代码。死循环靠结束 worker：取消调用、超时都能停，急停照样有效。vm 不算安全边界，防的是模型写的代码顺手碰到文件、网络、子进程。审批时显示整段源码（`explain`）。
+   - 评测（sensenova，和 `sn-carryover` 比，每个 3 次）：只在描述和 `SYSTEM` 里说什么时候用（scroll、drag、chat、tictactoe 各 2 次），14 个子会话没有一个用。交接说明里临时要求"整个任务写成一段脚本"：tictactoe 3 次都写出了 minimax，从控件列表读棋盘、下一步、再读，一段脚本下完整局，13.3 → 9.7 轮（-22%）；chat 的脚本也能点开会话、读文字、回复，但主会话照样拆开交，15.0 轮（+10%），脚本长、耗时 +40%。有一个子会话把读到的东西放在最后一个表达式里（REPL 的习惯），又自己定义了 `const log = []`，什么也没交回来，只好一个个重读：现在什么也没交回来时结果里提醒用 `return` 或 `log()`。
+   - 最后留下的（不强制，`SYSTEM` 点名回合制游戏：规则和策略写进一段脚本，读棋盘、下、循环到结束）：tictactoe 3 次 13、14、10 → 5、9、13 轮（平均 -27%）。5 轮那次子会话只调用一次，一段脚本赢下整局；9 轮那次没用脚本；13 轮那次主会话一步棋交一次，子会话拿不到整局。chat 11.3 轮（-17%），13 个子会话只有 1 个用了脚本，是波动。sensenova 自己选脚本大约三次里一次，主会话拆开交也压不住它；专门练过的模型应该稳得多。
 
 ### 5.6 范围
 
