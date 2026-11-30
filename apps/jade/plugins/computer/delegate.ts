@@ -85,12 +85,12 @@ export const SYSTEM =
 /** ctx.progress 推送的内容 */
 export type ComputerProgress = { kind: "computer-start" } | { kind: "computer-model" } | { kind: "computer-step"; input: unknown; decision: string };
 
-type Step = { action?: string; x?: number; y?: number; element?: number; text?: string; keys?: string; amount?: number; ms?: number };
+type Step = { action?: string; x?: number; y?: number; element?: number; text?: string; keys?: string; amount?: number; to?: string; ms?: number };
 
 /** 一次 computer 调用的一行描述：click [3] → type "hi" → key enter */
 export function describeSteps(input: unknown): string {
   const one = (i: Step) => {
-    if (i.action === "click" || i.action === "scroll") return `${i.action} ${i.element !== undefined ? `[${i.element}]` : `${i.x}, ${i.y}`}${i.amount ? ` ${i.amount}` : ""}`;
+    if (i.action === "click" || i.action === "scroll") return `${i.action} ${i.element !== undefined ? `[${i.element}]` : `${i.x}, ${i.y}`}${i.amount ? ` ${i.amount}` : ""}${i.to ? ` to ${i.to}` : ""}`;
     if (i.action === "type") return `type ${JSON.stringify(i.text ?? "")}`;
     if (i.action === "key") return `key ${i.keys ?? ""}`;
     if (i.action === "wait") return `wait ${i.ms}ms`;

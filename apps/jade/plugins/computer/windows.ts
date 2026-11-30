@@ -44,6 +44,8 @@ export interface Element {
   checked?: boolean;
   selected?: boolean;
   disabled?: boolean;
+  /** 能上下滚的区域（网页、列表）：滚到了哪里、一屏是全部内容的多少，都是 0–100 */
+  scroll?: { percent: number; view: number };
   x: number;
   y: number;
   width: number;
@@ -60,6 +62,12 @@ export interface Driver {
   key(vks: number[], signal: AbortSignal): Promise<void>;
   /** notches > 0 往下滚 */
   scroll(x: number, y: number, notches: number, signal: AbortSignal): Promise<void>;
+  /**
+   * 把这个点所在的能上下滚的区域（往外找第一个）直接滚到最上面或最下面（UI Automation 的 ScrollPattern），返回马上读回来的百分比
+   * （Chrome 过一会儿才更新，可能还是滚之前的）。
+   * 不用键盘焦点，也不用猜要滚几格。这里没有能滚的区域时报错
+   */
+  scrollTo(x: number, y: number, to: "top" | "bottom", signal: AbortSignal): Promise<number>;
   /**
    * 等前台窗口不再变化：至少 minMs，之后每 100 ms 看一次，连续两次一样就返回，最多 maxMs。
    * change：要等到一个新窗口（前台不是 avoid 的窗口）出来、画面变过、连续约 0.5 s 不变才算（等一个还没出现的窗口）。
@@ -233,12 +241,15 @@ public static class JadeComputer {
     if (operable == null) {
       var types = new List<Condition>();
       foreach (var t in Operable) types.Add(new PropertyCondition(AutomationElement.ControlTypeProperty, t));
+      // 能上下滚的区域也列出来（网页、列表）：模型从截图上看不出滚到了哪里，滚到底了还在往下滚
+      types.Add(new PropertyCondition(ScrollPattern.VerticallyScrollableProperty, true));
       operable = new AndCondition(new OrCondition(types.ToArray()), new PropertyCondition(AutomationElement.IsOffscreenProperty, false));
       cache = new CacheRequest();
       foreach (var p in new AutomationProperty[] {
         AutomationElement.NameProperty, AutomationElement.ControlTypeProperty, AutomationElement.BoundingRectangleProperty,
         AutomationElement.IsEnabledProperty, AutomationElement.IsPasswordProperty, ValuePattern.ValueProperty,
-        TogglePattern.ToggleStateProperty, SelectionItemPattern.IsSelectedProperty }) cache.Add(p);
+        TogglePattern.ToggleStateProperty, SelectionItemPattern.IsSelectedProperty,
+        ScrollPattern.VerticallyScrollableProperty, ScrollPattern.VerticalScrollPercentProperty, ScrollPattern.VerticalViewSizeProperty }) cache.Add(p);
     }
     using (cache.Activate()) return root.FindAll(TreeScope.Descendants, operable);
   }
@@ -249,7 +260,8 @@ public static class JadeComputer {
     return Convert.ToBase64String(Encoding.UTF8.GetBytes(s));
   }
 
-  // 每个控件一段：role|x|y|w|h|flags|名字|内容，名字和内容是 base64 的 UTF-8。flags：c 勾上、u 没勾、s 选中、d 不可用、v 有内容
+  // 每个控件一段：role|x|y|w|h|flags|名字|内容|滚动，名字和内容是 base64 的 UTF-8。flags：c 勾上、u 没勾、s 选中、d 不可用、v 有内容。
+  // 滚动是能上下滚的区域的 "滚到的百分比,一屏占的百分比"，别的是空的
   static string Elements(int max) {
     IntPtr h = GetForegroundWindow();
     if (h == IntPtr.Zero) return "OK";
@@ -279,12 +291,39 @@ public static class JadeComputer {
       var sel = e.GetCachedPropertyValue(SelectionItemPattern.IsSelectedProperty, true);
       if (sel is bool && (bool)sel) flags += "s";
       if (!(bool)e.GetCachedPropertyValue(AutomationElement.IsEnabledProperty)) flags += "d";
+      string scroll = "";
+      var vs = e.GetCachedPropertyValue(ScrollPattern.VerticallyScrollableProperty, true);
+      if (vs is bool && (bool)vs) {
+        var pct = e.GetCachedPropertyValue(ScrollPattern.VerticalScrollPercentProperty, true);
+        var view = e.GetCachedPropertyValue(ScrollPattern.VerticalViewSizeProperty, true);
+        if (pct is double && view is double && (double)pct >= 0)
+          scroll = ((double)pct).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + "," + ((double)view).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+      }
       string role = type.ProgrammaticName.Substring(12).ToLowerInvariant();
       sb.Append(' ').Append(role).Append('|').Append((int)r.X).Append('|').Append((int)r.Y).Append('|').Append((int)r.Width).Append('|').Append((int)r.Height)
-        .Append('|').Append(flags).Append('|').Append(B64((string)e.GetCachedPropertyValue(AutomationElement.NameProperty))).Append('|').Append(B64(value));
+        .Append('|').Append(flags).Append('|').Append(B64((string)e.GetCachedPropertyValue(AutomationElement.NameProperty))).Append('|').Append(B64(value)).Append('|').Append(scroll);
       n++;
     }
     return sb.ToString();
+  }
+
+  // 从这个点上的控件往外找第一个能上下滚的区域，滚到 pct（0 或 100）。回复 "OK 滚到的百分比"
+  static string ScrollTo(int x, int y, double pct) {
+    var e = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+    var walker = TreeWalker.ControlViewWalker;
+    while (e != null) {
+      object p;
+      if (e.TryGetCurrentPattern(ScrollPattern.Pattern, out p)) {
+        var sp = (ScrollPattern)p;
+        if (sp.Current.VerticallyScrollable) {
+          sp.SetScrollPercent(ScrollPattern.NoScroll, pct);
+          return "OK " + sp.Current.VerticalScrollPercent.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+        }
+      }
+      if (e == AutomationElement.RootElement) break;
+      e = walker.GetParent(e);
+    }
+    return "ERR there is nothing that scrolls up and down at that point";
   }
 
   public static string Run(string line) {
@@ -309,6 +348,10 @@ public static class JadeComputer {
         Thread.Sleep(30);
         Send(Mouse(0x800, unchecked((uint)(-120 * int.Parse(a[3])))));
         return "OK";
+      }
+      case "scrollto": {
+        SetCursorPos(int.Parse(a[1]), int.Parse(a[2]));
+        return ScrollTo(int.Parse(a[1]), int.Parse(a[2]), a[3] == "bottom" ? 100 : 0);
       }
       case "type": {
         string text = Encoding.UTF8.GetString(Convert.FromBase64String(a[1]));
@@ -352,7 +395,8 @@ export function parseElements(reply: string): Element[] {
     .split(" ")
     .slice(1)
     .map((part) => {
-      const [role, x, y, w, h, flags = "", name = "", value = ""] = part.split("|");
+      const [role, x, y, w, h, flags = "", name = "", value = "", scroll = ""] = part.split("|");
+      const [percent, view] = scroll.split(",").map(Number);
       return {
         role: role!,
         name: text(name),
@@ -360,6 +404,7 @@ export function parseElements(reply: string): Element[] {
         ...(flags.includes("c") ? { checked: true } : flags.includes("u") ? { checked: false } : {}),
         ...(flags.includes("s") ? { selected: true } : {}),
         ...(flags.includes("d") ? { disabled: true } : {}),
+        ...(scroll ? { scroll: { percent: percent!, view: view! } } : {}),
         x: +x!,
         y: +y!,
         width: +w!,
@@ -447,6 +492,9 @@ export function windowsDriver(): Driver {
     },
     async scroll(x, y, notches, signal) {
       await run(`scroll ${x} ${y} ${notches}`, signal);
+    },
+    async scrollTo(x, y, to, signal) {
+      return Number((await run(`scrollto ${x} ${y} ${to}`, signal)).split(" ")[1]);
     },
     async foreground(signal) {
       return Number((await run("fg", signal)).split(" ")[1]);

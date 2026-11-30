@@ -10,7 +10,7 @@ import { StoppedError, parseElements, type Driver, type Element, type Settled } 
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean };
+type Opts = { stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -36,6 +36,11 @@ function fakeDriver(opts: Opts = {}) {
     },
     async scroll(x, y, n) {
       calls.push(`scroll ${x} ${y} ${n}`);
+    },
+    async scrollTo(x, y, to) {
+      if (opts.scrollToFails) throw new Error("there is nothing that scrolls up and down at that point");
+      calls.push(`scrollto ${x} ${y} ${to}`);
+      return to === "bottom" ? 100 : 0;
     },
     async foreground() {
       return 42;
@@ -132,10 +137,10 @@ describe("computer tool", () => {
   test("click and scroll can name an element instead of coordinates", async () => {
     const { calls, run } = setup({ elements: FORM });
     await run({ action: "screenshot" });
-    const r = await run({ actions: [{ action: "click", element: 2 }, { action: "scroll", element: 1, amount: 3 }, { action: "click", element: 3 }] });
+    const r = await run({ actions: [{ action: "click", element: 2 }, { action: "click", element: 3 }, { action: "scroll", element: 1, amount: 3 }] });
     expect(r.isError).toBeFalsy();
-    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["click 63 534 left 1", "scroll 340 400 3", "click 100 600 left 1"]);
-    expect(firstText(r)).toBe('Done: clicked left on [2] checkbox "I agree", scrolled down 3 on [1] edit "Email", clicked left on [3] button "Submit". Screen now (1280x720):');
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["click 63 534 left 1", "click 100 600 left 1", "scroll 340 400 3"]);
+    expect(firstText(r)).toBe('Done: clicked left on [2] checkbox "I agree", clicked left on [3] button "Submit", scrolled down 3 on [1] edit "Email". Screen now (1280x720):');
   });
 
   test("after an earlier step changed the page, a click by element number finds the element where it is now", async () => {
@@ -254,9 +259,34 @@ describe("computer tool", () => {
     expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["type hi\n", "key 17,16,84", "scroll 20 40 -3"]);
   });
 
+  test("scroll to the top or bottom", async () => {
+    const { calls, run } = setup();
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "scroll", x: 10, y: 20, to: "bottom" }, { action: "scroll", x: 10, y: 20, to: "top" }] });
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["scrollto 20 40 bottom", "scrollto 20 40 top"]);
+    expect(firstText(r)).toContain("scrolled to the bottom at (10, 20), scrolled to the top at (10, 20)");
+  });
+
+  test("after a scroll in a list, a click by number is not done", async () => {
+    const elements: Element[] = [{ role: "edit", name: "word", x: 0, y: 0, width: 20, height: 20 }];
+    const { calls, run } = setup({ elements });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "scroll", element: 1, to: "top" }, { action: "click", element: 1 }, { action: "type", text: "x" }] });
+    expect(firstText(r)).toContain("was not clicked");
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["scrollto 10 10 top"]);
+  });
+
+  test("scroll to with nothing scrollable there fails and stops the list", async () => {
+    const { calls, run } = setup({ scrollToFails: true });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "scroll", x: 10, y: 20, to: "bottom" }, { action: "key", keys: "enter" }] });
+    expect(firstText(r)).toContain("scroll by amount instead");
+    expect(calls.some((c) => c.startsWith("key"))).toBe(false);
+  });
+
   test("bad arguments are rejected before touching the screen", async () => {
     const { calls, run } = setup();
-    for (const input of [{}, { action: "drag" }, { action: "type" }, { action: "key", keys: "ctrl+nope" }, { action: "click", x: 1, y: 1, clicks: 4 }, { action: "scroll", x: 1, y: 1 }, { action: "wait", ms: 20_000 }, { actions: [] }, { action: "key", keys: "a", actions: [{ action: "key", keys: "b" }] }, { actions: [{ action: "screenshot" }] }]) {
+    for (const input of [{}, { action: "drag" }, { action: "type" }, { action: "key", keys: "ctrl+nope" }, { action: "click", x: 1, y: 1, clicks: 4 }, { action: "scroll", x: 1, y: 1 }, { action: "scroll", x: 1, y: 1, to: "middle" }, { action: "scroll", x: 1, y: 1, to: "top", amount: 3 }, { action: "wait", ms: 20_000 }, { actions: [] }, { action: "key", keys: "a", actions: [{ action: "key", keys: "b" }] }, { actions: [{ action: "screenshot" }] }]) {
       expect((await run(input)).isError).toBe(true);
     }
     expect(calls).toEqual([]);
@@ -454,12 +484,13 @@ describe("parseKeys", () => {
 describe("elements", () => {
   test("parse the helper's reply", () => {
     const b64 = (t: string) => Buffer.from(t, "utf8").toString("base64");
-    const reply = `OK edit|10|20|300|40|v|${b64("名字")}|${b64("Ada")} checkbox|5|6|13|14|c|${b64("I agree")}| button|1|2|3|4|d|| listitem|0|0|9|9|s|${b64("a|b c")}|`;
+    const reply = `OK edit|10|20|300|40|v|${b64("名字")}|${b64("Ada")} checkbox|5|6|13|14|c|${b64("I agree")}| button|1|2|3|4|d|| listitem|0|0|9|9|s|${b64("a|b c")}| document|0|0|800|600||${b64("Page")}||37.5,20`;
     expect(parseElements(reply)).toEqual([
       { role: "edit", name: "名字", value: "Ada", x: 10, y: 20, width: 300, height: 40 },
       { role: "checkbox", name: "I agree", checked: true, x: 5, y: 6, width: 13, height: 14 },
       { role: "button", name: "", disabled: true, x: 1, y: 2, width: 3, height: 4 },
       { role: "listitem", name: "a|b c", selected: true, x: 0, y: 0, width: 9, height: 9 },
+      { role: "document", name: "Page", scroll: { percent: 37.5, view: 20 }, x: 0, y: 0, width: 800, height: 600 },
     ]);
     expect(parseElements("OK")).toEqual([]);
   });
@@ -468,5 +499,14 @@ describe("elements", () => {
     const shot = { data: Buffer.from(""), mediaType: "image/png" as const, width: 100, height: 100, shotWidth: 100, shotHeight: 100 };
     const line = describeElement({ role: "combobox", name: "x".repeat(70), value: "x".repeat(70), x: 0, y: 0, width: 10, height: 10 }, 7, shot);
     expect(line).toBe(`[7] combobox "${"x".repeat(60)}…" at (5, 5)`);
+  });
+
+  test("a scrollable area says how far it is scrolled", () => {
+    const shot = { data: Buffer.from(""), mediaType: "image/png" as const, width: 100, height: 100, shotWidth: 100, shotHeight: 100 };
+    const at = (percent: number, view: number) =>
+      describeElement({ role: "document", name: "Page", scroll: { percent, view }, x: 0, y: 0, width: 100, height: 100 }, 1, shot);
+    expect(at(0, 12.3)).toBe(`[1] document "Page" (scrolled to the top, 12% of the content fits on screen) at (50, 50)`);
+    expect(at(37.5, 20)).toBe(`[1] document "Page" (scrolled 38% down, 20% of the content fits on screen) at (50, 50)`);
+    expect(at(100, 0.2)).toBe(`[1] document "Page" (scrolled to the bottom, 1% of the content fits on screen) at (50, 50)`);
   });
 });
