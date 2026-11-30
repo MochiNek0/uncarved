@@ -167,8 +167,8 @@ interface Point {
   label: string;
 }
 
-/** 最近一次截图，连同那时前台窗口的控件 */
-type Look = Screen & { elements: Element[] };
+/** 最近一次截图，连同那时前台窗口的标题和控件 */
+export type Look = Screen & { elements: Element[]; title?: string };
 
 const STEP_PROPERTIES = {
   action: { type: "string", enum: [...STEPS] },
@@ -357,6 +357,63 @@ export function describeElement(e: Element, n: number, shot: Screen): string {
   );
 }
 
+/** 一个控件的说法：button "Save"、没有名字的 cell */
+const named = (e: Element) => `${e.role}${e.name.trim() ? ` ${JSON.stringify(e.name.trim().slice(0, 60))}` : ""}`;
+
+/**
+ * 给人（问用户批准时）和 auto 模式的审查看的说明：编号换成控件，坐标换成那里的控件，加上前台窗口的标题。
+ * 只有编号的调用（click element 5）看不出点的是"保存"还是"删除"，审查等于盲审。
+ * 按模型这次回复时看的截图解释（view），没有截图时照原样说编号和坐标
+ */
+export function explainSteps(input: unknown, view: Look | undefined): string {
+  const i = (input ?? {}) as Input;
+  const steps = Array.isArray(i.actions) ? i.actions : i.action === "screenshot" || i.action === undefined || i.action === "actions" ? [] : [i];
+  const target = (element?: number, x?: number, y?: number): string => {
+    if (element !== undefined) {
+      const e = view?.elements[element - 1];
+      return e ? `[${element}] ${named(e)}` : `element [${element}]`;
+    }
+    if (x === undefined || y === undefined) return "?";
+    if (!view) return `(${x}, ${y})`;
+    // 截图坐标换成屏幕坐标，找盖住这一点的最小的控件
+    const sx = (view.left ?? 0) + (x * view.width) / view.shotWidth;
+    const sy = (view.top ?? 0) + (y * view.height) / view.shotHeight;
+    const under = view.elements
+      .filter((e) => e.x <= sx && sx < e.x + e.width && e.y <= sy && sy < e.y + e.height)
+      .sort((a, b) => a.width * a.height - b.width * b.height)[0];
+    return `(${x}, ${y})${under ? ` on ${named(under)}` : ""}`;
+  };
+  const clip = (t: string, max = 200) => JSON.stringify(t.length > max ? `${t.slice(0, max)}…` : t);
+  const one = (s: Step): string => {
+    const at = target(s.element, s.x, s.y);
+    switch (s.action) {
+      case "click": {
+        if (s.ms) return `hold the ${s.button ?? "left"} button ${s.ms} ms on ${at}`;
+        const times = s.clicks === 2 ? "double-" : s.clicks === 3 ? "triple-" : "";
+        return `${s.button && s.button !== "left" ? `${s.button} ` : ""}${times}click ${at}`;
+      }
+      case "select":
+        return `select ${clip(s.option ?? "", 60)} in ${at}`;
+      case "drag":
+        return `drag ${at} to ${target(s.to_element, s.to_x, s.to_y)}`;
+      case "move":
+        return `move the mouse over ${at}`;
+      case "scroll":
+        return s.to ? `scroll ${at} to the ${s.to}` : `scroll ${at} ${(s.amount ?? 0) > 0 ? "down" : "up"} ${Math.abs(s.amount ?? 0)}`;
+      case "type":
+        return `type ${clip(s.text ?? "")}`;
+      case "key":
+        return `press ${s.keys ?? "?"}`;
+      case "wait":
+        return `wait up to ${s.ms} ms`;
+    }
+    return String(s.action);
+  };
+  if (!steps.length) return "Take a screenshot (it is sent to the model provider).";
+  const where = view?.title ? `In the window ${JSON.stringify(view.title.slice(0, 80))}:` : "In the active window:";
+  return [where, ...steps.map((s, n) => (steps.length > 1 ? `${n + 1}. ${one(s)}` : one(s))), "Then take a screenshot."].join("\n");
+}
+
 const OMITTED = "(older screenshot and element list omitted)";
 
 /**
@@ -419,7 +476,7 @@ async function settle(d: Driver, min: number, max: number, change: boolean, sign
  * viewed：每次请求模型之前调用（index.ts 的 context.build hook），记下这次请求里最新的截图。
  * firstLook：截图并读控件，返回交给模型的块；use_computer 把它和任务放在一起，子会话不用先花一轮截图
  */
-export type ComputerTool = Tool & { viewed(): void; firstLook(signal: AbortSignal): Promise<Block[]> };
+export type ComputerTool = Tool & { viewed(): void; firstLook(signal: AbortSignal): Promise<Block[]>; explain(input: unknown): string };
 
 export function computerTool(opts: ComputerOptions): ComputerTool {
   /** 最近一次截图 */
@@ -436,13 +493,15 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
   async function look(d: Driver, signal: AbortSignal): Promise<Look> {
     const screen = await d.screenshot(MAX_SIDE, signal, JPEG_QUALITY);
     let elements: Element[] = [];
+    let title: string | undefined;
     try {
+      title = (await d.title(signal)).trim() || undefined;
       elements = await d.elements(MAX_ELEMENTS, signal);
     } catch (err) {
       if (err instanceof StoppedError) throw err;
       signal.throwIfAborted();
     }
-    return { ...screen, elements };
+    return { ...screen, elements, ...(title ? { title } : {}) };
   }
 
   /** 交给模型的截图和控件列表 */
@@ -451,7 +510,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     return [
       text(`${intro} Screen now (${l.shotWidth}x${l.shotHeight}):`),
       image(l),
-      ...(list ? [text(`${LIST_HEAD} (click one with element: <number>):\n${list}`)] : []),
+      ...(list ? [text(`${LIST_HEAD}${l.title ? ` ${JSON.stringify(l.title.slice(0, 80))}` : ""} (click one with element: <number>):\n${list}`)] : []),
     ];
   };
 
@@ -467,6 +526,9 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     viewed() {
       tracking = true;
       seen = last;
+    },
+    explain(input) {
+      return explainSteps(input, tracking ? seen : last);
     },
     async firstLook(signal) {
       last = await look(opts.driver(), signal);

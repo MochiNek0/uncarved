@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { computerTool, describeElement, elideOldLooks, findOption, ONE_STEP_NOTE, parseKeys, relocate } from "../plugins/computer/tool.ts";
+import { computerTool, describeElement, elideOldLooks, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, type Driver, type Element, type Settled } from "../plugins/computer/windows.ts";
 
 /** 屏幕 2560x1440，截图缩成 1280x720：坐标乘 2 */
@@ -10,7 +10,7 @@ import { StoppedError, parseElements, type Driver, type Element, type Settled } 
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean };
+type Opts = { title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -51,6 +51,9 @@ function fakeDriver(opts: Opts = {}) {
     },
     async foreground() {
       return 42;
+    },
+    async title() {
+      return opts.title ?? "";
     },
     async settle(min, max, change, _signal, avoid) {
       settles.push(`${min} ${max} ${change}${avoid !== undefined ? ` avoid ${avoid}` : ""}`);
@@ -150,6 +153,46 @@ describe("computer tool", () => {
         '[4] button "1" (disabled) at (522, 522)',
       ].join("\n"),
     );
+  });
+
+  test("the element list names the active window when it has a title", async () => {
+    const { run } = setup({ elements: FORM, title: "Sign up - Chrome" });
+    const r = await run({ action: "screenshot" });
+    expect(allText(r)).toContain('Elements in the active window "Sign up - Chrome" (click one with element: <number>):\n[1] edit "Email"');
+  });
+
+  test("explain turns element numbers and coordinates into the controls the model saw, for approval", async () => {
+    const { driver } = fakeDriver({ elements: FORM, title: "Sign up - Chrome" });
+    const tool = computerTool({ driver: () => driver });
+    await tool.firstLook(new AbortController().signal);
+    tool.viewed();
+    expect(tool.explain({ action: "click", element: 3 })).toBe('In the window "Sign up - Chrome":\nclick [3] button "Submit"\nThen take a screenshot.');
+    expect(
+      tool.explain({
+        actions: [
+          { action: "click", x: 50, y: 300 },
+          { action: "type", text: "hi" },
+          { action: "key", keys: "ctrl+s" },
+          { action: "drag", element: 1, to_x: 600, to_y: 10 },
+          { action: "click", element: 9, clicks: 2 },
+        ],
+      }),
+    ).toBe(
+      [
+        'In the window "Sign up - Chrome":',
+        '1. click (50, 300) on button "Submit"',
+        '2. type "hi"',
+        "3. press ctrl+s",
+        '4. drag [1] edit "Email" to (600, 10)',
+        "5. double-click element [9]",
+        "Then take a screenshot.",
+      ].join("\n"),
+    );
+    expect(tool.explain({ action: "screenshot" })).toBe("Take a screenshot (it is sent to the model provider).");
+    // 还没截过图：照原样说
+    expect(explainSteps({ action: "click", x: 5, y: 6 }, undefined)).toBe("In the active window:\nclick (5, 6)\nThen take a screenshot.");
+    const look: Look = { data: Buffer.from(""), mediaType: "image/jpeg", width: 2560, height: 1440, shotWidth: 1280, shotHeight: 720, elements: FORM };
+    expect(explainSteps({ action: "select", element: 1, option: "Red" }, look)).toBe('In the active window:\nselect "Red" in [1] edit "Email"\nThen take a screenshot.');
   });
 
   test("click and scroll can name an element instead of coordinates", async () => {

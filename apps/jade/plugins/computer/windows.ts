@@ -83,6 +83,8 @@ export interface Driver {
   settle(minMs: number, maxMs: number, change: boolean, signal: AbortSignal, avoid?: number): Promise<Settled>;
   /** 前台窗口的句柄（0：没有） */
   foreground(signal: AbortSignal): Promise<number>;
+  /** 前台窗口的标题（没有前台窗口时是空的） */
+  title(signal: AbortSignal): Promise<string>;
   /** 前台窗口里能操作的控件，按界面上的顺序，最多 max 个 */
   elements(max: number, signal: AbortSignal): Promise<Element[]>;
   close(): void;
@@ -114,6 +116,7 @@ public static class JadeComputer {
   [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
   [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int max);
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
   [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT p, uint flags);
@@ -391,6 +394,11 @@ public static class JadeComputer {
     if (a[0] == "elements") return Elements(int.Parse(a[1]));
     if (a[0] == "settle") return Settle(int.Parse(a[1]), int.Parse(a[2]), a.Length > 3 && a[3] == "1", a.Length > 4 ? long.Parse(a[4]) : 0);
     if (a[0] == "fg") return "OK " + GetForegroundWindow().ToInt64();
+    if (a[0] == "title") {
+      var t = new StringBuilder(512);
+      GetWindowText(GetForegroundWindow(), t, t.Capacity);
+      return "OK " + B64(t.ToString());
+    }
     POINT p;
     // 急停：鼠标在它所在显示器的左上角
     if (GetCursorPos(out p)) {
@@ -600,6 +608,9 @@ export function windowsDriver(): Driver {
     async settle(minMs, maxMs, change, signal, avoid) {
       const [, ms, stable, changed] = (await run(`settle ${Math.round(minMs)} ${Math.round(maxMs)} ${change ? 1 : 0} ${avoid ?? 0}`, signal)).split(" ");
       return { ms: +ms!, stable: stable === "1", changed: changed === "1" };
+    },
+    async title(signal) {
+      return Buffer.from((await run("title", signal)).split(" ")[1] ?? "", "base64").toString("utf8");
     },
     async elements(max, signal) {
       return parseElements(await run(`elements ${max}`, signal));

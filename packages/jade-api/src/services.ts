@@ -128,6 +128,11 @@ export interface ToolRenderer {
   progress?(update: unknown, call: { toolUseId: string; summary(tool: string, input: unknown): string }): Text | undefined;
   /** 请用户批准时显示的预览，可以多行；默认是参数的 JSON */
   preview?(input: unknown): Text | undefined | Promise<Text | undefined>;
+  /**
+   * auto 模式的审查（jade/approval）除了参数之外还要看的说明，例如参数里只有编号、坐标的工具（computer 的 element: 5）
+   * 说明它指的是哪个控件、在哪个窗口。参数本身说得清的工具（命令、路径）不要登记，免得每次审查白花 token
+   */
+  review?(input: unknown): Text | undefined | Promise<Text | undefined>;
   /** 工具执行之前同步调用（例如记下修改前的文件，好在结果里显示 diff），返回值交给 result 的 before */
   before?(input: unknown): unknown;
   /**

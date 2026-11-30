@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { EventDataMap, GatedToolCall, Message } from "uncarved";
-import { definePlugin, type Caller, type SelectRequest, type Text, type UI } from "@uncarved/jade-api";
+import { definePlugin, plainText, type Caller, type SelectRequest, type Text, type UI } from "@uncarved/jade-api";
 import type { Answer, Approval, Approver, Models, Renderers } from "@uncarved/jade-api/services";
 import { describeRule, MODES, policy, type AllowRule, type Mode } from "./policy.ts";
 import { ASK_USER, commandFiles, commandOf, reviewer, type Review } from "./review.ts";
@@ -181,6 +181,13 @@ export default definePlugin({
       const digest = createHash("sha256").update(files.join("\0")).digest("hex");
       return { key: `${call.name} ${JSON.stringify(call.input)} ${digest}`, files };
     };
+    /** 工具给审查的说明（渲染器的 review，转成纯文字）：computer 的编号据此换成控件和窗口 */
+    const described = async (call: GatedToolCall): Promise<string | undefined> => {
+      const fn = renderers?.forTool(call.name)?.renderer.review;
+      if (!fn) return undefined;
+      const text = plainText(await preview(renderers, call, fn)).trim();
+      return text || undefined;
+    };
     /** auto 模式里审查连续拦下、累计拦下的次数（审查失败不算）；到了上限这一次转回问用户，免得模型不问、一直被拦在原地 */
     let blocksInARow = 0;
     let blocksTotal = 0;
@@ -247,7 +254,8 @@ export default definePlugin({
           if (!review || mode !== "auto") return { decision: "deny", reason: READ_ONLY(call.name) };
           const { key, files } = await reviewKey(call);
           if (key !== undefined && reviewedCalls.has(key)) return { decision: "allow", reason: "This exact call was already approved in this session." };
-          const verdict: Review = await review(call, hook.signal, { readOnly: true, ...(files ? { files } : {}) });
+          const shown = await described(call);
+          const verdict: Review = await review(call, hook.signal, { readOnly: true, ...(files ? { files } : {}), ...(shown ? { described: shown } : {}) });
           if (verdict.usage) await hook.emit("reviewed", { toolUseId: call.toolUseId, usage: verdict.usage });
           if (verdict.decision === "allow") {
             if (key !== undefined) reviewedCalls.add(key);
@@ -264,7 +272,8 @@ export default definePlugin({
         if (review && mode === "auto") {
           const { key, files } = await reviewKey(call);
           if (key !== undefined && reviewedCalls.has(key)) return { decision: "allow", reason: "This exact call was already approved in this session." };
-          const verdict: Review = await review(call, hook.signal, files ? { files } : undefined);
+          const shown = await described(call);
+          const verdict: Review = await review(call, hook.signal, { ...(files ? { files } : {}), ...(shown ? { described: shown } : {}) });
           // 审查调用不经过 model.responded，用量只能记在这里，界面据此计入会话用量
           if (verdict.usage) await hook.emit("reviewed", { toolUseId: call.toolUseId, usage: verdict.usage });
           if (verdict.decision === "allow") {
@@ -583,17 +592,21 @@ async function addForever(file: string, cwd: string, add: AllowRule[]): Promise<
 }
 
 /**
- * 工具自己登记的审批预览（例如文件修改的 diff）。没有登记、返回的不是文字、或者出错时返回 undefined，
+ * 工具自己登记的审批预览（例如文件修改的 diff；fn 给了就用它，例如给审查的 review）。没有登记、返回的不是文字、或者出错时返回 undefined，
  * 用下面的 detail：预览是别的插件的代码，它坏了不能让审批卡住或失败
  */
-async function preview(renderers: Renderers | undefined, call: AskedCall): Promise<Text | undefined> {
+async function preview(
+  renderers: Renderers | undefined,
+  call: AskedCall,
+  fn: ((input: unknown) => Text | undefined | Promise<Text | undefined>) | undefined = renderers?.forTool(call.name)?.renderer.preview,
+): Promise<Text | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     // 预览可能读文件、算 diff；一直不返回时也要能问用户
     const late = new Promise<undefined>((resolve) => {
       timer = setTimeout(() => resolve(undefined), PREVIEW_TIMEOUT_MS);
     });
-    const text = await Promise.race([Promise.resolve(renderers?.forTool(call.name)?.renderer.preview?.(call.input)), late]);
+    const text = await Promise.race([Promise.resolve(fn?.(call.input)), late]);
     return typeof text === "string" || (typeof text === "object" && text !== null) ? text : undefined;
   } catch {
     return undefined;

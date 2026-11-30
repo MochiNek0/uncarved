@@ -77,6 +77,22 @@ describe("review timing", () => {
     expect(verdict.reason).toContain("mostly for the model service's rate limit");
   });
 
+  test("the tool's own description of the call (renderers@1 review) goes into the action", async () => {
+    let prompt = "";
+    const models = {
+      complete: async (req: { messages: { content: { text: string }[] }[] }) => {
+        prompt = req.messages[0]!.content[0]!.text;
+        return allow;
+      },
+    } as unknown as Models;
+    const computer = { toolUseId: "c", name: "computer", input: { action: "click", element: 3 }, tool: { effect: "external" } } as unknown as GatedToolCall;
+    const verdict = await reviewer({ models, cwd: process.cwd(), messages: () => [], meta: () => undefined })(computer, new AbortController().signal, {
+      described: 'In the window "Inbox":\nclick [3] button "Delete"',
+    });
+    expect(verdict.decision).toBe("allow");
+    expect(prompt).toContain('"element": 3\n}\ndescribed by the tool (what the input refers to on screen):\nIn the window "Inbox":\nclick [3] button "Delete"\n</action>');
+  });
+
   test("reviewModel picks the model the review uses", async () => {
     let used: string | undefined;
     await review(

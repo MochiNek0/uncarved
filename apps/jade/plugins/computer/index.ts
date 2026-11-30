@@ -10,7 +10,7 @@ import type { Usage } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
 import type { Models, Renderers } from "@uncarved/jade-api/services";
 import { describeSteps, MAX_ROUNDS, repliesThisTurn, SYSTEM, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
-import { computerTool, elideOldLooks } from "./tool.ts";
+import { computerTool, elideOldLooks, type ComputerTool } from "./tool.ts";
 import { windowsDriver, type Driver } from "./windows.ts";
 
 /** use_computer 正在开的子会话：那次调用的 parent.eventId 和子会话的状态。子会话的 session() 据此知道自己是 computer 模式 */
@@ -22,6 +22,12 @@ const KEEP_LOOKS = 2;
 /** 驱动（常驻的 PowerShell）整个进程共用：每个子会话各起一个要多等一两秒编译 C#。use_computer 是 exclusive 的，同一时间只有一个子会话在用 */
 let driver: Driver | undefined;
 
+/**
+ * 正在用的 computer 工具（最近打开的 computer 子会话的）。审批的预览是进程级的渲染器，要靠它把编号解释成控件；
+ * use_computer 是 exclusive 的，同一时间只有一个子会话在操作
+ */
+let active: ComputerTool | undefined;
+
 const enabled = () => process.env.JADE_COMPUTER === "1" && process.platform === "win32";
 
 export default definePlugin({
@@ -31,7 +37,9 @@ export default definePlugin({
       driver = undefined;
     });
     const renderers = ctx.service<Renderers>("renderers@1");
-    renderers?.tool({ tool: "computer", summary: describeSteps });
+    // preview（问用户批准时显示）和 review（auto 模式的审查看的）：点的是哪个控件、在哪个窗口
+    const explain = (input: unknown) => active?.explain(input);
+    renderers?.tool({ tool: "computer", summary: describeSteps, preview: explain, review: explain });
     // 主会话里 use_computer 运行中显示子会话正在做什么
     renderers?.tool({
       tool: USE_COMPUTER,
@@ -49,7 +57,7 @@ export default definePlugin({
     });
   },
 
-  session(ctx) {
+  async session(ctx) {
     if (!enabled()) return;
     const models = ctx.service<Models>("models@1");
     // 子会话用的模型（配置 model）：/model 保存过的名字，或当前服务上的另一个模型；不设时用会话的模型。
@@ -74,6 +82,10 @@ export default definePlugin({
       // computer 模式的子会话：computer 工具，系统提示词里别的插件的段落全部去掉（核心的委派说明和 SYSTEM 在这之后才加，见 spawn 的 system）
       const tool = computerTool({ driver: () => (driver ??= windowsDriver()), available });
       ctx.kernel.tool(tool);
+      active = tool;
+      await ctx.effect(() => () => {
+        if (active === tool) active = undefined;
+      });
       control.firstLook = (signal) => tool.firstLook(signal);
       // context.build 在每次请求模型之前、等它跑完才请求：这时最新的截图就是模型这次回复时看到的（见 tool.ts 的 seen）
       ctx.kernel.hook({
