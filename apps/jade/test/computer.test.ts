@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { computerTool, describeElement, elideOldLooks, findOption, parseKeys, relocate } from "../plugins/computer/tool.ts";
+import { computerTool, describeElement, elideOldLooks, findOption, ONE_STEP_NOTE, parseKeys, relocate } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, type Driver, type Element, type Settled } from "../plugins/computer/windows.ts";
 
 /** 屏幕 2560x1440，截图缩成 1280x720：坐标乘 2 */
@@ -279,6 +279,28 @@ describe("computer tool", () => {
     );
   });
 
+  test("a call that did a single click, key or drag ends with a note to batch the next steps", async () => {
+    const { driver } = fakeDriver({ elements: FORM });
+    const tool = computerTool({ driver: () => driver });
+    const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never);
+    const last = (r: ToolResult) => { const b = (r.content as Block[]).at(-1)!; return b.kind === "text" ? b.text : b.kind; };
+    await run({ action: "screenshot" });
+    tool.viewed();
+    const one = await run({ action: "click", element: 3 });
+    expect(last(one)).toBe(ONE_STEP_NOTE);
+    expect((one.content as Block[]).at(-1)!.trust).toBe("trusted");
+    // 同一次回复里的下一个调用：合起来不是单步
+    expect(last(await run({ action: "key", keys: "tab" }))).not.toBe(ONE_STEP_NOTE);
+    tool.viewed();
+    expect(last(await run({ actions: [{ action: "click", element: 1 }, { action: "click", element: 2 }] }))).not.toBe(ONE_STEP_NOTE);
+    tool.viewed();
+    expect(last(await run({ action: "scroll", element: 1, amount: 3 }))).not.toBe(ONE_STEP_NOTE);
+    tool.viewed();
+    expect(last(await run({ action: "wait", ms: 10 }))).not.toBe(ONE_STEP_NOTE);
+    tool.viewed();
+    expect(last(await run({ action: "drag", element: 1, to_element: 2 }))).toBe(ONE_STEP_NOTE);
+  });
+
   test("drag needs a valid place to release, and a long press is one click within the limit", async () => {
     const { calls, run } = setup({ elements: FORM });
     await run({ action: "screenshot" });
@@ -411,11 +433,12 @@ describe("computer tool", () => {
 
 describe("elideOldLooks", () => {
   // 真的工具结果：每次调用一个 tool_result，内容是 computer 交回的块
-  async function history(n: number): Promise<Message[]> {
+  async function history(n: number, input: Record<string, unknown> = { action: "wait", ms: 1 }): Promise<Message[]> {
     const { run } = setup({ elements: FORM });
     const out: Message[] = [];
+    await run({ action: "screenshot" });
     for (let i = 0; i < n; i++) {
-      const r = await run({ action: "wait", ms: 1 });
+      const r = await run(input);
       const id = `t${i}`;
       out.push(
         { role: "assistant", content: [{ kind: "tool_use", id, name: "computer", input: { action: "wait", ms: 1 }, origin: { by: "model", provider: "test", model: "test" }, trust: "trusted" }] },
@@ -461,6 +484,15 @@ describe("elideOldLooks", () => {
     const after = elideOldLooks([task, ...(await history(2))], 2);
     expect(after[0]!.content.map((b) => (b.kind === "text" ? b.text.split(/[\s:]/)[0] : b.kind))).toEqual(["do", "The", "(older"]);
     expect(elideOldLooks([task, ...(await history(1))], 2)[0]).toBe(task);
+  });
+
+  test("the note after a single step goes with the older screenshots", async () => {
+    const after = elideOldLooks(await history(3, { action: "key", keys: "tab" }), 2);
+    expect(after.filter((m) => m.role === "user").map(kinds)).toEqual([
+      ["Done", "(older"],
+      ["Done", "image", "Elements", "That"],
+      ["Done", "image", "Elements", "That"],
+    ]);
   });
 
   test("returns the same messages when there is nothing to omit", async () => {

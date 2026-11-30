@@ -36,6 +36,17 @@ const MAX_STEPS = 20;
 const MAX_HOLD_MS = 5000;
 /** 列表最多列这么多个控件：资源管理器这类窗口能有上百个，每个约十几个 token */
 const MAX_ELEMENTS = 80;
+/**
+ * 只做了一步的调用之后，附在结果里的提醒。主会话交任务时常写"一次点一个""每点一下页面可能会变""报告每一步之后的样子"，
+ * deepseek 照任务原文做，压过系统提示词和任务末尾的 HOW_TO_WORK（评测台 numbers 6 次里 2 次一次点一个圆圈，12 轮）。
+ * 放在工具结果里，是离它下一次决定最近的地方。scroll、move、wait 之后本来就要看，不提醒
+ */
+export const ONE_STEP_NOTE =
+  "That call did a single step. If your next steps act on things already in this screenshot or element list, " +
+  "put all of them into one actions list in your next call, even if the task said to go one at a time, that things may move, or to look after each step: " +
+  "element numbers are found again if things move, the list stops if one is gone, and the screenshot after the list shows the result. " +
+  "Stop a list only where the next step depends on how the screen responds (an opponent's move, something not shown yet).";
+const NOTE_AFTER = new Set(["click", "select", "drag", "type", "key"]);
 /** 控件列表那段文字的开头，elideOldLooks 据此认出它 */
 const LIST_HEAD = "Elements in the active window";
 
@@ -341,14 +352,16 @@ export function describeElement(e: Element, n: number, shot: Screen): string {
 const OMITTED = "(older screenshot and element list omitted)";
 
 /**
- * 投影（I-4）：只有最近 keep 次回复的 computer 结果带截图和控件列表，更早的换成一句话，"Done: …" 这类文字留着。
+ * 投影（I-4）：只有最近 keep 次回复的 computer 结果带截图和控件列表（还有单步之后的提醒），更早的换成一句话，"Done: …" 这类文字留着。
  * 旧截图上的东西已经变了，旧列表的编号也已经作废，每轮重发它们只是花钱：子会话轮数多的任务（资源管理器）这部分是输入的大头。
  * 一次回复里调用了几次 computer 时（模型常把填一张表单拆成几次调用），只有最后一次的截图留着：前面几次的截图模型本来就没看过。
  * 只动工具结果里本工具产生的块，模型的输出不碰（I-6）。没有要省的时原样返回同一个数组。
  */
 export function elideOldLooks(messages: readonly Message[], keep: number): Message[] {
   const isLook = (b: Block) =>
-    b.origin.by === "tool" && b.origin.name === "computer" && (b.kind === "image" || (b.kind === "text" && b.text.startsWith(LIST_HEAD)));
+    b.origin.by === "tool" &&
+    b.origin.name === "computer" &&
+    (b.kind === "image" || (b.kind === "text" && (b.text.startsWith(LIST_HEAD) || b.text === ONE_STEP_NOTE)));
   const note: Block = { kind: "text", text: OMITTED, origin: { by: "tool", name: "computer" }, trust: "trusted" };
   // 每处截图的位置，按时间顺序：[消息, 工具结果的下标]；下标 -1 是直接放在消息里的（use_computer 交任务时附的第一张）
   const at: [number, number][] = [];
@@ -557,6 +570,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         // 变过时按编号点击先重读控件、找回同一个控件点它现在的位置，不在了就停下：
         // 模型不敢把看得见的几次点击放进一个列表，怕点了一个之后别的挪了位置（numbers 一个圆圈一次调用）
         let moved = screen !== last;
+        // 同一次回复里前面的调用已经跑过时（moved），这几个调用合起来不是单步，不提醒
+        const oneStep = !moved && steps.length === 1 && NOTE_AFTER.has(steps[0]!.action ?? "");
         // 列表里滚过页面以后不按编号点：控件列表只有屏幕上的东西，模型看的那份是滚之前的，
         // 它常按滚之前另一份列表（已省略）里的编号点（滚回顶部再点输入框，[13] 在页面底部时是 Chrome 的标签页搜索按钮），
         // 而那个编号在它看的列表里是别的控件，重读也找得到，点下去就错了。停下来交回新的列表，多一轮比点错便宜
@@ -589,7 +604,10 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           if (!op.settles) await settle(d, SETTLE_MIN_MS, SETTLE_MAX_MS, false, signal);
         }
         last = await look(d, signal);
-        return { content: shown(done.length ? `Done: ${done.join(", ")}.` : "Screenshot.", last) };
+        const result = shown(done.length ? `Done: ${done.join(", ")}.` : "Screenshot.", last);
+        // 提醒是这里写的，不是屏幕上的内容
+        const note: Block = { kind: "text", text: ONE_STEP_NOTE, origin: { by: "tool", name: "computer" }, trust: "trusted" };
+        return { content: oneStep ? [...result, note] : result };
       } catch (err) {
         signal.throwIfAborted();
         const so = done.length ? ` Done before that: ${done.join(", ")}.` : "";
