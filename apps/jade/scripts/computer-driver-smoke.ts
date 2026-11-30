@@ -119,7 +119,8 @@ async function textEdit(before: number) {
   const doc = els.find((e) => e.role === "document");
   check(!!doc, "the text area is in the element list as a document");
   if (!doc) return;
-  const want = "Ada é\nline 2";
+  // 第二行用数字开头：TextEdit 会把行首的小写字母自动改成大写（line 2 -> Line 2）
+  const want = "Ada é\n2 lines";
   const lines = (t: string) => t.replace(/\r\n?/g, "\n");
   await driver.click(...centre(doc), "left", 1, signal());
   await driver.type(want, signal());
