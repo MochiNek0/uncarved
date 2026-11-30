@@ -1,5 +1,5 @@
 // jade/computer 的 computer 模式：主会话只有 use_computer，它开的子会话只有 computer 工具和很短的系统提示词。
-// 子会话里不真的操作屏幕：给 computer 一个超出范围的等待，它在碰驱动之前就报错。插件只在 Windows 上注册，别的系统上跳过。
+// 子会话里不真的操作屏幕：给 computer 一个超出范围的等待，它在碰驱动之前就报错。插件在 macOS、Linux 上也注册，但那里的驱动没法在测试里起（没有桌面、要编译 Swift），只在 Windows 上跑。
 
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { RuntimeNotice } from "uncarved";

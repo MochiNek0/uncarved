@@ -1,0 +1,557 @@
+// macOS 上的截屏和键鼠：一段 Swift，第一次用时用 swiftc 编译（几秒到十几秒），按源码的哈希存在 ~/Library/Caches/jade/computer/，
+// 之后直接起这个程序。协议见 driver.ts 的 helperDriver。要装 Xcode 的命令行工具（xcode-select --install）。
+//
+// 权限：发键鼠事件、读控件要"辅助功能"，截屏要"屏幕录制"，都是给运行 jade 的终端（或 IDE）的，在系统设置 › 隐私与安全性里打开。
+// 没给时命令回 ERR，说要去哪里打开；截屏没权限时系统只给桌面和菜单栏，所以先查 CGPreflightScreenCaptureAccess。
+//
+// 坐标是点（CGEvent、辅助功能 AX 都按点算，原点在主屏左上角），截图从像素缩到 maxSide。
+// 截屏用 CGWindowListCreateImage：macOS 15 的 SDK 把它标成不可用（要用 ScreenCaptureKit，异步、要 14 以上），
+// 运行时还在，用 dlsym 取，编译不受 SDK 影响；取不到或返回空时退回 /usr/sbin/screencapture。
+//
+// 控件：读前台应用的焦点窗口的辅助功能树，AXRole 换成 driver.ts 里 UI Automation 的叫法。Chrome、Electron 的网页内容要先给应用设
+// AXManualAccessibility 才有，所以每个应用第一次读两遍（和 Windows 一样）。
+//
+// 只在单元测试里验证过解析，辅助进程本身没在真机上跑过（开发机是 Windows）。
+
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
+import { helperDriver, type Driver } from "./driver.ts";
+
+const SWIFT = String.raw`
+import Foundation
+import CoreGraphics
+import ApplicationServices
+import AppKit
+import ImageIO
+import UniformTypeIdentifiers
+
+setvbuf(stdout, nil, _IOLBF, 0)
+
+// ---------- 截屏 ----------
+typealias WindowListCreateImage = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+let rtld = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
+let windowListCreateImage: WindowListCreateImage? = dlsym(rtld, "CGWindowListCreateImage").map { unsafeBitCast($0, to: WindowListCreateImage.self) }
+let kOnScreenOnly: UInt32 = 1
+let kNullWindow: UInt32 = 0
+let kBestResolution: UInt32 = 1 << 3
+let kNominalResolution: UInt32 = 1 << 4
+
+func screencaptureFallback(_ r: CGRect) -> CGImage? {
+  let file = NSTemporaryDirectory() + "jade-shot-\(getpid()).png"
+  let p = Process()
+  p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+  p.arguments = ["-x", "-t", "png", "-R", "\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height))", file]
+  do { try p.run() } catch { return nil }
+  p.waitUntilExit()
+  defer { try? FileManager.default.removeItem(atPath: file) }
+  guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: file) as CFURL, nil) else { return nil }
+  return CGImageSourceCreateImageAtIndex(src, 0, nil)
+}
+
+func capture(_ r: CGRect, best: Bool) -> CGImage? {
+  if let f = windowListCreateImage, let img = f(r, kOnScreenOnly, kNullWindow, best ? kBestResolution : kNominalResolution)?.takeRetainedValue(), img.width > 1 {
+    return img
+  }
+  return screencaptureFallback(r)
+}
+
+func scaled(_ img: CGImage, _ w: Int, _ h: Int, gray: Bool) -> CGImage? {
+  let space = gray ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateDeviceRGB()
+  let info = gray ? CGImageAlphaInfo.none.rawValue : CGImageAlphaInfo.noneSkipLast.rawValue
+  guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: info) else { return nil }
+  ctx.interpolationQuality = .high
+  ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+  return ctx.makeImage()
+}
+
+func encode(_ img: CGImage, quality: Int) -> Data? {
+  let data = NSMutableData()
+  let type = (quality > 0 ? UTType.jpeg : UTType.png).identifier as CFString
+  guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, type, 1, nil) else { return nil }
+  let props: [String: Any] = quality > 0 ? [kCGImageDestinationLossyCompressionQuality as String: Double(quality) / 100.0] : [:]
+  CGImageDestinationAddImage(dest, img, props as CFDictionary)
+  guard CGImageDestinationFinalize(dest) else { return nil }
+  return data as Data
+}
+
+// ---------- 窗口和显示器 ----------
+func frontPid() -> pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+
+// 前台应用最上面的普通窗口（layer 0）：编号和位置（点，原点在主屏左上角）
+func frontWindow() -> (id: UInt32, rect: CGRect)? {
+  guard let pid = frontPid(),
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
+  for w in list {
+    guard (w[kCGWindowOwnerPID as String] as? Int).map({ pid_t($0) }) == pid,
+          (w[kCGWindowLayer as String] as? Int) == 0,
+          let b = w[kCGWindowBounds as String] as? NSDictionary,
+          let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.width > 1, r.height > 1 else { continue }
+    return (UInt32((w[kCGWindowNumber as String] as? Int) ?? 0), r)
+  }
+  return nil
+}
+
+func displayAt(_ p: CGPoint) -> CGRect {
+  var id: CGDirectDisplayID = 0
+  var n: UInt32 = 0
+  if CGGetDisplaysWithPoint(p, 1, &id, &n) == .success, n > 0 { return CGDisplayBounds(id) }
+  return CGDisplayBounds(CGMainDisplayID())
+}
+
+// 前台窗口所在的显示器（没有前台窗口时是主屏）
+func activeDisplay() -> CGRect {
+  if let w = frontWindow() { return displayAt(CGPoint(x: w.rect.midX, y: w.rect.midY)) }
+  return CGDisplayBounds(CGMainDisplayID())
+}
+
+// 所有显示器合起来
+func desktop() -> CGRect {
+  var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+  var n: UInt32 = 0
+  guard CGGetActiveDisplayList(16, &ids, &n) == .success, n > 0 else { return CGDisplayBounds(CGMainDisplayID()) }
+  return ids[0..<Int(n)].map { CGDisplayBounds($0) }.reduce(CGRect.null) { $0.union($1) }
+}
+
+func b64(_ s: String, _ max: Int = 200) -> String {
+  Data(String(s.prefix(max)).utf8).base64EncodedString()
+}
+
+func needScreen() throws {
+  if !CGPreflightScreenCaptureAccess() {
+    _ = CGRequestScreenCaptureAccess()
+    throw Fail("screen recording is not allowed: in System Settings > Privacy & Security > Screen Recording, allow the terminal app that runs jade, then restart it")
+  }
+}
+
+func needAccess() throws {
+  if !AXIsProcessTrusted() {
+    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    _ = AXIsProcessTrustedWithOptions(opts)
+    throw Fail("accessibility is not allowed: in System Settings > Privacy & Security > Accessibility, allow the terminal app that runs jade, then restart it")
+  }
+}
+
+struct Fail: Error { let message: String; init(_ m: String) { message = m } }
+
+// 截前台窗口所在的显示器。回复 "OK 宽 高 缩小后的宽 高 左 上 base64"（宽高、左上是点）
+func shot(_ maxSide: Int, _ quality: Int) throws -> String {
+  try needScreen()
+  let m = activeDisplay()
+  guard let img = capture(m, best: true) else { throw Fail("could not capture the screen") }
+  let w = Int(m.width), h = Int(m.height)
+  // 从像素缩：Retina 屏上截到的是两倍大小
+  let s = min(1.0, Double(maxSide) / Double(max(w, h)))
+  let sw = max(1, Int((Double(w) * s).rounded())), sh = max(1, Int((Double(h) * s).rounded()))
+  guard let small = scaled(img, sw, sh, gray: false), let data = encode(small, quality: quality) else { throw Fail("could not encode the screenshot") }
+  return "OK \(w) \(h) \(sw) \(sh) \(Int(m.minX)) \(Int(m.minY)) \(data.base64EncodedString())"
+}
+
+// ---------- 等界面停下来 ----------
+let FP_W = 96, FP_H = 54
+func fingerprint() -> [UInt8] {
+  let v = desktop()
+  var r = frontWindow()?.rect ?? activeDisplay()
+  r = r.intersection(v)
+  if r.isNull || r.width < 2 || r.height < 2 { r = activeDisplay() }
+  var fp = [UInt8](repeating: 0, count: FP_W * FP_H)
+  if let img = capture(r, best: false), let small = scaled(img, FP_W, FP_H, gray: true),
+     let data = small.dataProvider?.data, let p = CFDataGetBytePtr(data) {
+    let stride = small.bytesPerRow
+    for j in 0..<FP_H { for i in 0..<FP_W { fp[j * FP_W + i] = p[j * stride + i] } }
+  }
+  for edge in [r.minX, r.minY, r.width, r.height] {
+    withUnsafeBytes(of: Int32(edge)) { fp.append(contentsOf: $0) }
+  }
+  return fp
+}
+func same(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+  if a.count != b.count { return false }
+  for k in (FP_W * FP_H)..<a.count where a[k] != b[k] { return false }
+  var changed = 0
+  for k in 0..<(FP_W * FP_H) where abs(Int(a[k]) - Int(b[k])) > 12 {
+    changed += 1
+    if changed > 2 { return false }
+  }
+  return true
+}
+func settle(_ min: Int, _ max: Int, _ change: Bool, _ avoid: Int64) -> String {
+  let t0 = Date()
+  let first = fingerprint()
+  var prev = first
+  var changed = false
+  var stable = 0
+  while true {
+    usleep(100_000)
+    let cur = fingerprint()
+    stable = same(prev, cur) ? stable + 1 : 0
+    if !changed && !same(first, cur) {
+      let fg = Int64(frontWindow()?.id ?? 0)
+      if !change || (fg != 0 && fg != avoid) { changed = true } else { stable = 0 }
+    }
+    prev = cur
+    let ms = Int(Date().timeIntervalSince(t0) * 1000)
+    if ms >= min && (change ? changed && stable >= 5 : stable >= 1) { return "OK \(ms) 1 \(changed ? 1 : 0)" }
+    if ms >= max { return "OK \(ms) 0 \(changed ? 1 : 0)" }
+  }
+}
+
+// ---------- 辅助功能 ----------
+func attr(_ e: AXUIElement, _ name: String) -> AnyObject? {
+  var v: AnyObject?
+  return AXUIElementCopyAttributeValue(e, name as CFString, &v) == .success ? v : nil
+}
+func str(_ e: AXUIElement, _ name: String) -> String? { attr(e, name) as? String }
+func children(_ e: AXUIElement) -> [AXUIElement] { (attr(e, kAXChildrenAttribute) as? [AXUIElement]) ?? [] }
+func frame(_ e: AXUIElement) -> CGRect? {
+  guard let pv = attr(e, kAXPositionAttribute), let sv = attr(e, kAXSizeAttribute) else { return nil }
+  var p = CGPoint.zero, s = CGSize.zero
+  guard AXValueGetValue(pv as! AXValue, .cgPoint, &p), AXValueGetValue(sv as! AXValue, .cgSize, &s) else { return nil }
+  return CGRect(origin: p, size: s)
+}
+
+func focusedWindow() -> AXUIElement? {
+  guard let pid = frontPid() else { return nil }
+  let app = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(app, 1.0)
+  if let w = attr(app, kAXFocusedWindowAttribute) { return (w as! AXUIElement) }
+  if let w = attr(app, kAXMainWindowAttribute) { return (w as! AXUIElement) }
+  return nil
+}
+
+// AXRole -> UI Automation 的叫法（driver.ts）。nil：不是能操作的控件
+func role(_ r: String, _ sub: String?) -> String? {
+  switch r {
+  case "AXButton", "AXMenuButton", "AXDisclosureTriangle": return "button"
+  case "AXPopUpButton", "AXComboBox": return "combobox"
+  case "AXTextField", "AXSearchField", "AXSecureTextField": return "edit"
+  case "AXTextArea": return "document"
+  case "AXWebArea": return "document"
+  case "AXCheckBox": return "checkbox"
+  case "AXRadioButton": return sub == "AXTabButton" ? "tabitem" : "radiobutton"
+  case "AXLink": return "hyperlink"
+  case "AXMenuItem", "AXMenuBarItem": return "menuitem"
+  case "AXRow": return sub == "AXOutlineRow" ? "treeitem" : "listitem"
+  case "AXCell": return "dataitem"
+  case "AXSlider": return "slider"
+  case "AXIncrementor": return "spinner"
+  default: return nil
+  }
+}
+
+// 没有标题的行、按钮：拿里面文字的值当名字（Finder 的文件行、网页里包着文字的按钮）
+func innerText(_ e: AXUIElement, _ depth: Int) -> String {
+  if depth > 3 { return "" }
+  var out: [String] = []
+  for c in children(e) {
+    let r = str(c, kAXRoleAttribute) ?? ""
+    if r == "AXStaticText" || r == "AXTextField", let v = str(c, kAXValueAttribute), !v.isEmpty { out.append(v) }
+    else { let t = innerText(c, depth + 1); if !t.isEmpty { out.append(t) } }
+    if out.joined(separator: " ").count > 100 { break }
+  }
+  return out.joined(separator: " ")
+}
+
+func name(_ e: AXUIElement, _ r: String) -> String {
+  for a in [kAXTitleAttribute, kAXDescriptionAttribute] { if let s = str(e, a), !s.isEmpty { return s } }
+  if let t = attr(e, kAXTitleUIElementAttribute), let s = str(t as! AXUIElement, kAXValueAttribute), !s.isEmpty { return s }
+  if let s = str(e, "AXPlaceholderValue"), !s.isEmpty { return s }
+  if r == "AXRow" || r == "AXCell" || r == "AXButton" || r == "AXLink" || r == "AXMenuItem" { return innerText(e, 0) }
+  return ""
+}
+
+// 能上下滚的区域：滚到的百分比、一屏占全部内容的百分比（读不到是 -1）
+func scrollInfo(_ area: AXUIElement, _ r: CGRect) -> String? {
+  guard let bar = attr(area, kAXVerticalScrollBarAttribute) else { return nil }
+  let b = bar as! AXUIElement
+  guard let v = attr(b, kAXValueAttribute) as? NSNumber else { return nil }
+  var view = -1.0
+  if let content = children(area).first(where: { (str($0, kAXRoleAttribute) ?? "") != "AXScrollBar" }), let cr = frame(content), cr.height > 0 {
+    view = min(100, r.height / cr.height * 100)
+  }
+  return String(format: "%.1f,%.1f", v.doubleValue * 100, view)
+}
+
+var seenApps = Set<pid_t>()
+let operableLimit = 4000
+
+// 每个控件一段：role|x|y|w|h|flags|名字|内容|滚动（同 Windows）
+func elements(_ max: Int) throws -> String {
+  try needAccess()
+  guard let pid = frontPid() else { return "OK" }
+  let app = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(app, 1.0)
+  if !seenApps.contains(pid) {
+    // Chrome、Electron：设了这个才有网页的辅助功能树，第一次要等一会儿
+    _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    seenApps.insert(pid)
+    usleep(300_000)
+  }
+  guard let win = focusedWindow(), let wr = frame(win) else { return "OK" }
+  let mon = displayAt(CGPoint(x: wr.midX, y: wr.midY))
+  var out = "OK"
+  var n = 0, visited = 0
+  var rows: [CGRect] = []
+  let deadline = Date().addingTimeInterval(3)
+
+  func emit(_ e: AXUIElement, _ r: String, _ ro: String, _ f: CGRect, scroll: String?) {
+    let cx = f.midX, cy = f.midY
+    if !mon.contains(CGPoint(x: cx, y: cy)) { return }
+    if rows.contains(where: { $0.contains(CGPoint(x: cx, y: cy)) }) { return }
+    if ro == "listitem" || ro == "treeitem" || ro == "dataitem" { rows.append(f) }
+    var flags = "", value = ""
+    let nm = name(e, r)
+    if r == "AXCheckBox" || r == "AXRadioButton" && ro == "radiobutton" {
+      if let v = attr(e, kAXValueAttribute) as? NSNumber { flags += v.intValue == 1 ? "c" : "u" }
+    } else if r != "AXSecureTextField" && r != "AXWebArea", let v = attr(e, kAXValueAttribute) {
+      if let s = v as? String { value = s; flags += "v" }
+      else if let num = v as? NSNumber, ro == "slider" || ro == "spinner" { value = num.stringValue; flags += "v" }
+    }
+    if (attr(e, kAXSelectedAttribute) as? Bool) == true || (ro == "tabitem" && (attr(e, kAXValueAttribute) as? NSNumber)?.intValue == 1) { flags += "s" }
+    if (attr(e, kAXEnabledAttribute) as? Bool) == false { flags += "d" }
+    out += " \(ro)|\(Int(f.minX))|\(Int(f.minY))|\(Int(f.width))|\(Int(f.height))|\(flags)|\(b64(nm))|\(b64(value))|\(scroll ?? "")"
+    n += 1
+  }
+
+  // 按界面上的顺序（树的先序）走；clip 是外面的滚动区域看得见的部分，滚出去的不列
+  func walk(_ e: AXUIElement, _ clip: CGRect, _ depth: Int) {
+    if n >= max || visited >= operableLimit || depth > 60 || Date() > deadline { return }
+    visited += 1
+    let r = str(e, kAXRoleAttribute) ?? ""
+    let f = frame(e)
+    var inner = clip
+    if let f = f { inner = clip.intersection(f) }
+    if let f = f, f.width >= 2, f.height >= 2, !clip.intersection(f).isNull {
+      if r == "AXScrollArea", let s = scrollInfo(e, f) {
+        // 滚动区域里是网页、文本区、列表：当成一个带滚动位置的控件；里面的网页、文本区不再单列
+        let content = children(e).first(where: { (str($0, kAXRoleAttribute) ?? "") != "AXScrollBar" })
+        let cr = content.flatMap { str($0, kAXRoleAttribute) } ?? ""
+        if let c = content, cr == "AXWebArea" || cr == "AXTextArea" {
+          emit(c, cr, "document", f, scroll: s)
+          for k in children(c) { walk(k, inner, depth + 2) }
+          for k in children(e) where !CFEqual(k, c) && (str(k, kAXRoleAttribute) ?? "") != "AXScrollBar" { walk(k, inner, depth + 1) }
+          return
+        }
+        emit(e, r, "list", f, scroll: s)
+      } else if let ro = role(r, str(e, kAXSubroleAttribute)) {
+        emit(e, r, ro, f, scroll: nil)
+        // 下拉框、按钮、文本框里面的东西不再找
+        if ro != "listitem" && ro != "treeitem" && ro != "dataitem" && ro != "document" { return }
+      }
+    }
+    for c in children(e) { walk(c, inner, depth + 1) }
+  }
+  walk(win, wr, 0)
+  return out
+}
+
+func title() -> String {
+  if let w = focusedWindow(), let t = str(w, kAXTitleAttribute), !t.isEmpty { return t }
+  return NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+}
+
+// 从这一点的控件往外找第一个能上下滚的区域，把竖滚动条设到 0 或 1。回复 "OK 滚到的百分比"
+func scrollTo(_ x: Int, _ y: Int, _ bottom: Bool) throws -> String {
+  try needAccess()
+  let sys = AXUIElementCreateSystemWide()
+  var hit: AXUIElement?
+  guard AXUIElementCopyElementAtPosition(sys, Float(x), Float(y), &hit) == .success, var e = hit else { throw Fail("there is nothing that scrolls up and down at that point") }
+  for _ in 0..<40 {
+    if let bar = attr(e, kAXVerticalScrollBarAttribute) {
+      let b = bar as! AXUIElement
+      if AXUIElementSetAttributeValue(b, kAXValueAttribute as CFString, NSNumber(value: bottom ? 1.0 : 0.0)) == .success {
+        let v = (attr(b, kAXValueAttribute) as? NSNumber)?.doubleValue ?? (bottom ? 1 : 0)
+        return String(format: "OK %.1f", v * 100)
+      }
+    }
+    guard let p = attr(e, kAXParentAttribute) else { break }
+    e = p as! AXUIElement
+  }
+  throw Fail("there is nothing that scrolls up and down at that point")
+}
+
+// ---------- 键鼠 ----------
+func post(_ e: CGEvent?) { e?.post(tap: .cghidEventTap) }
+func mouseLoc() -> CGPoint { CGEvent(source: nil)?.location ?? .zero }
+func buttons(_ b: String) -> (CGMouseButton, CGEventType, CGEventType, CGEventType) {
+  switch b {
+  case "right": return (.right, .rightMouseDown, .rightMouseUp, .rightMouseDragged)
+  case "middle": return (.center, .otherMouseDown, .otherMouseUp, .otherMouseDragged)
+  default: return (.left, .leftMouseDown, .leftMouseUp, .leftMouseDragged)
+  }
+}
+func mouse(_ type: CGEventType, _ p: CGPoint, _ b: CGMouseButton, clicks: Int = 1) {
+  let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: b)
+  e?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+  post(e)
+}
+
+// 键名（driver.ts）-> 虚拟键码（美式键盘的位置）
+let KEYS: [String: CGKeyCode] = [
+  "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14, "r": 15,
+  "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "plus": 24, "9": 25, "7": 26, "minus": 27, "8": 28, "0": 29,
+  "o": 31, "u": 32, "i": 34, "p": 35, "enter": 36, "l": 37, "j": 38, "k": 40, "comma": 43, "slash": 44, "n": 45, "m": 46,
+  "period": 47, "tab": 48, "space": 49, "backspace": 51, "esc": 53, "meta": 55, "shift": 56, "alt": 58, "ctrl": 59,
+  "multiply": 67, "f17": 64, "f18": 79, "f19": 80, "f20": 90,
+  "f5": 96, "f6": 97, "f7": 98, "f3": 99, "f8": 100, "f9": 101, "f11": 103, "f13": 105, "f16": 106, "f14": 107, "f10": 109,
+  "f12": 111, "f15": 113, "insert": 114, "home": 115, "pageup": 116, "delete": 117, "f4": 118, "end": 119, "f2": 120,
+  "pagedown": 121, "f1": 122, "left": 123, "right": 124, "down": 125, "up": 126,
+]
+let MODS: [String: CGEventFlags] = ["meta": .maskCommand, "shift": .maskShift, "alt": .maskAlternate, "ctrl": .maskControl]
+
+func key(_ names: [String]) throws {
+  var codes: [(CGKeyCode, String)] = []
+  for n in names {
+    guard let c = KEYS[n] else { throw Fail("unknown key on macOS: \(n)") }
+    codes.append((c, n))
+  }
+  // 修饰键要写进之后每个事件的 flags，光发修饰键本身的事件，有的应用看不到
+  var flags: CGEventFlags = []
+  for (c, n) in codes {
+    if let m = MODS[n] { flags.insert(m) }
+    let e = CGEvent(keyboardEventSource: nil, virtualKey: c, keyDown: true)
+    e?.flags = flags
+    post(e)
+  }
+  for (c, n) in codes.reversed() {
+    let e = CGEvent(keyboardEventSource: nil, virtualKey: c, keyDown: false)
+    if let m = MODS[n] { flags.remove(m) }
+    e?.flags = flags
+    post(e)
+  }
+}
+
+func typeText(_ text: String) {
+  for ch in text {
+    if ch == "\r" { continue }
+    if ch == "\n" || ch == "\r\n" { try? key(["enter"]); usleep(5000); continue }
+    let u = Array(String(ch).utf16)
+    for down in [true, false] {
+      let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
+      e?.flags = []
+      u.withUnsafeBufferPointer { e?.keyboardSetUnicodeString(stringLength: u.count, unicodeString: $0.baseAddress) }
+      post(e)
+    }
+    usleep(5000)
+  }
+}
+
+func run(_ line: String) throws -> String {
+  let a = line.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+  func i(_ k: Int) -> Int { k < a.count ? Int(a[k]) ?? 0 : 0 }
+  switch a[0] {
+  case "shot": return try shot(i(1), i(2))
+  case "elements": return try elements(i(1))
+  case "settle": return settle(i(1), i(2), a.count > 3 && a[3] == "1", a.count > 4 ? Int64(a[4]) ?? 0 : 0)
+  case "fg": return "OK \(frontWindow()?.id ?? 0)"
+  case "title": return "OK \(b64(title(), 512))"
+  default: break
+  }
+  try needAccess()
+  // 急停：鼠标在它所在显示器的左上角
+  let cur = mouseLoc()
+  let cm = displayAt(cur)
+  if cur.x <= cm.minX + 2 && cur.y <= cm.minY + 2 { return "STOP" }
+  switch a[0] {
+  case "click":
+    let p = CGPoint(x: i(1), y: i(2))
+    let (b, down, up, _) = buttons(a[3])
+    mouse(.mouseMoved, p, b)
+    usleep(30_000)
+    let hold = i(5)
+    if hold > 0 {
+      mouse(down, p, b)
+      usleep(useconds_t(hold * 1000))
+      mouse(up, p, b)
+      return "OK"
+    }
+    for k in 1...max(1, i(4)) { mouse(down, p, b, clicks: k); mouse(up, p, b, clicks: k) }
+    return "OK"
+  case "move":
+    mouse(.mouseMoved, CGPoint(x: i(1), y: i(2)), .left)
+    return "OK"
+  case "drag":
+    let p1 = CGPoint(x: i(1), y: i(2)), p2 = CGPoint(x: i(3), y: i(4))
+    let (b, down, up, dragged) = buttons(a[5])
+    mouse(.mouseMoved, p1, b)
+    usleep(50_000)
+    mouse(down, p1, b)
+    usleep(100_000)
+    let steps = 20
+    for k in 1...steps {
+      let t = Double(k) / Double(steps)
+      mouse(dragged, CGPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t), b)
+      usleep(15_000)
+    }
+    usleep(150_000)
+    mouse(up, p2, b)
+    return "OK"
+  case "scroll":
+    mouse(.mouseMoved, CGPoint(x: i(1), y: i(2)), .left)
+    usleep(30_000)
+    // 一格按 3 行算（Windows 的默认）；正数往下
+    post(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(-3 * i(3)), wheel2: 0, wheel3: 0))
+    return "OK"
+  case "scrollto":
+    return try scrollTo(i(1), i(2), a[3] == "bottom")
+  case "type":
+    guard let d = Data(base64Encoded: a.count > 1 ? a[1] : ""), let s = String(data: d, encoding: .utf8) else { throw Fail("bad text") }
+    typeText(s)
+    return "OK"
+  case "key":
+    try key(Array(a.dropFirst()))
+    return "OK"
+  default:
+    return "ERR unknown command"
+  }
+}
+
+print("READY")
+while let line = readLine() {
+  var r: String
+  do { r = try run(line) } catch let f as Fail { r = "ERR " + f.message } catch { r = "ERR \(error)" }
+  print(r.replacingOccurrences(of: "\n", with: " "))
+}
+`;
+
+/** 编译要的时间：第一次几秒到十几秒，慢的机器更久 */
+const COMPILE_MS = 120_000;
+
+/** 编译好的程序：按源码的哈希放在缓存目录里，源码改了就重新编译 */
+async function compiled(signal: AbortSignal): Promise<string> {
+  const hash = createHash("sha256").update(SWIFT).digest("hex").slice(0, 16);
+  const dir = path.join(homedir(), "Library", "Caches", "jade", "computer");
+  const bin = path.join(dir, `helper-${hash}`);
+  if (existsSync(bin)) return bin;
+  await mkdir(dir, { recursive: true });
+  const src = path.join(dir, `helper-${hash}.swift`);
+  await writeFile(src, SWIFT);
+  const tmp = `${bin}.${process.pid}.tmp`;
+  const out = await new Promise<{ code: number | null; err: string }>((resolve, reject) => {
+    const p = spawn("swiftc", ["-O", "-o", tmp, src], { stdio: ["ignore", "ignore", "pipe"], signal: AbortSignal.any([signal, AbortSignal.timeout(COMPILE_MS)]) });
+    let err = "";
+    p.stderr!.on("data", (d) => (err += d));
+    p.on("error", (e) => reject((e as NodeJS.ErrnoException).code === "ENOENT" ? new Error("swiftc was not found: install the Xcode command line tools (xcode-select --install)") : e));
+    p.on("close", (code) => resolve({ code, err }));
+  });
+  if (out.code !== 0) throw new Error(`could not compile the macOS helper: ${out.err.trim().slice(-1500)}`);
+  await rename(tmp, bin);
+  return bin;
+}
+
+export function macosDriver(): Driver {
+  return helperDriver({
+    name: "macOS helper",
+    readyMs: 30_000,
+    async start(signal) {
+      const bin = await compiled(signal);
+      return spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"] });
+    },
+  });
+}
+
+/** 给测试：源码里有这些命令 */
+export const MACOS_SOURCE = SWIFT;

@@ -1,0 +1,39 @@
+name: computer drivers
+
+# jade/computer 的 macOS、Linux 驱动：开发机是 Windows，这两个辅助进程只能在这里跑。需要时在 Actions 页面手动触发
+on:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - run: bun install --frozen-lockfile
+      - run: sudo apt-get update && sudo apt-get install -y xvfb openbox dbus-x11 at-spi2-core python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 libxtst6
+      # Xvfb 上开一个窗口管理器（有 _NET_ACTIVE_WINDOW）、一条会话总线和 AT-SPI，再开 GTK 窗口试驱动
+      - name: smoke test on Xvfb with a GTK window
+        run: |
+          export DISPLAY=:99 XDG_SESSION_TYPE=x11
+          Xvfb :99 -screen 0 1280x800x24 &
+          sleep 1
+          dbus-run-session -- bash -c '
+            openbox & sleep 1
+            /usr/libexec/at-spi-bus-launcher --launch-immediately & sleep 1
+            export GTK_MODULES=gail:atk-bridge
+            bun apps/jade/scripts/computer-driver-smoke.ts --gtk
+          '
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - run: bun install --frozen-lockfile
+      # 编译 Swift、起辅助进程；CI 的机器没给终端辅助功能和屏幕录制的权限，截图、读控件只看报错说得清不清楚
+      - run: bun apps/jade/scripts/computer-driver-smoke.ts --no-screen

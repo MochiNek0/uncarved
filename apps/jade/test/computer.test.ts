@@ -3,7 +3,11 @@
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
 import { computerTool, describeElement, elideOldLooks, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
-import { StoppedError, parseElements, type Driver, type Element, type Settled } from "../plugins/computer/windows.ts";
+import { StoppedError, parseElements, type Driver, type Element, type Settled } from "../plugins/computer/driver.ts";
+import { virtualKey } from "../plugins/computer/windows.ts";
+import { HINTS } from "../plugins/computer/platform.ts";
+import { LINUX_SOURCE } from "../plugins/computer/linux.ts";
+import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
 
 /** 屏幕 2560x1440，截图缩成 1280x720：坐标乘 2 */
 /**
@@ -254,7 +258,7 @@ describe("computer tool", () => {
       'Done: pressed tab. Step 2 failed: no option "Enterprise" appeared after opening it; options visible: "Free". The steps after it were not run. Screen now (1280x720):',
     );
     expect(allText(r)).toContain('[2] listitem "Free"');
-    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["key 9", "click 140 220 left 1"]);
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["key tab", "click 140 220 left 1"]);
   });
 
   test("select needs an option", async () => {
@@ -373,7 +377,7 @@ describe("computer tool", () => {
     await run({ action: "type", text: "hi\n" });
     await run({ action: "key", keys: "ctrl+shift+t" });
     await run({ action: "scroll", x: 10, y: 20, amount: -3 });
-    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["type hi\n", "key 17,16,84", "scroll 20 40 -3"]);
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["type hi\n", "key ctrl,shift,t", "scroll 20 40 -3"]);
   });
 
   test("scroll to the top or bottom", async () => {
@@ -422,14 +426,14 @@ describe("computer tool", () => {
     });
     expect(r.isError).toBeFalsy();
     expect(firstText(r)).toBe("Done: pressed win, typed 7 characters, pressed enter, waited 1 ms, typed 5 characters. Screen now (1280x720):");
-    expect(calls).toEqual(["key 91", "type notepad", "key 13", "type hello", "shot 1280 q80"]);
+    expect(calls).toEqual(["key meta", "type notepad", "key enter", "type hello", "shot 1280 q80"]);
   });
 
   test("action \"actions\" next to the list is taken as the list; without a list it is an error", async () => {
     const { calls, run } = setup();
     const r = await run({ action: "actions", actions: [{ action: "type", text: "hi" }, { action: "key", keys: "enter" }] });
     expect(r.isError).toBeFalsy();
-    expect(calls).toEqual(["type hi", "key 13", "shot 1280 q80"]);
+    expect(calls).toEqual(["type hi", "key enter", "shot 1280 q80"]);
     expect((await run({ action: "actions" })).isError).toBe(true);
   });
 
@@ -449,7 +453,7 @@ describe("computer tool", () => {
     expect(r.isError).toBeFalsy();
     expect(performance.now() - t).toBeGreaterThanOrEqual(340);
     expect(firstText(r)).toBe("Done: pressed enter, waited 50 ms. Screen now (1280x720):");
-    expect(calls).toEqual(["key 13", "shot 1280 q80"]);
+    expect(calls).toEqual(["key enter", "shot 1280 q80"]);
   });
 
   test("a bad step rejects the whole list before anything runs", async () => {
@@ -468,7 +472,7 @@ describe("computer tool", () => {
     const r = await run({ actions: [{ action: "key", keys: "win" }, { action: "type", text: "x" }, { action: "key", keys: "enter" }] });
     expect(r.isError).toBe(true);
     expect(firstText(r)).toContain("Done before that: pressed win.");
-    expect(calls).toEqual(["key 91"]);
+    expect(calls).toEqual(["key meta"]);
   });
 
   test("the user moving the mouse to the corner stops it", async () => {
@@ -587,24 +591,78 @@ describe("relocate", () => {
 
 describe("parseKeys", () => {
   test("names, letters, digits and function keys", () => {
-    expect(parseKeys("enter")).toEqual([0x0d]);
-    expect(parseKeys("Ctrl+C")).toEqual([0x11, 0x43]);
-    expect(parseKeys("alt+f4")).toEqual([0x12, 0x73]);
-    expect(parseKeys("f24")).toEqual([0x87]);
-    expect(parseKeys("win+1")).toEqual([0x5b, 0x31]);
+    expect(parseKeys("enter")).toEqual(["enter"]);
+    expect(parseKeys("Ctrl+C")).toEqual(["ctrl", "c"]);
+    expect(parseKeys("alt+f4")).toEqual(["alt", "f4"]);
+    expect(parseKeys("f24")).toEqual(["f24"]);
     expect(parseKeys("ctrl+")).toBeUndefined();
     expect(parseKeys("f25")).toBeUndefined();
   });
 
+  test("win, cmd and super are the same meta key; option is alt", () => {
+    for (const k of ["win+1", "cmd+1", "super+1", "command+1"]) expect(parseKeys(k)).toEqual(["meta", "1"]);
+    expect(parseKeys("option+return")).toEqual(["alt", "enter"]);
+  });
+
   test("plus, minus and other punctuation keys", () => {
-    expect(parseKeys("ctrl+plus")).toEqual([0x11, 0xbb]);
-    expect(parseKeys("ctrl++")).toEqual([0x11, 0xbb]);
-    expect(parseKeys("ctrl+=")).toEqual([0x11, 0xbb]);
-    expect(parseKeys("ctrl+-")).toEqual([0x11, 0xbd]);
-    expect(parseKeys("ctrl+minus")).toEqual([0x11, 0xbd]);
-    expect(parseKeys("ctrl+0")).toEqual([0x11, 0x30]);
-    expect(parseKeys("*")).toEqual([0x6a]);
-    expect(parseKeys("ctrl+/")).toEqual([0x11, 0xbf]);
+    expect(parseKeys("ctrl+plus")).toEqual(["ctrl", "plus"]);
+    expect(parseKeys("ctrl++")).toEqual(["ctrl", "plus"]);
+    expect(parseKeys("ctrl+=")).toEqual(["ctrl", "plus"]);
+    expect(parseKeys("ctrl+-")).toEqual(["ctrl", "minus"]);
+    expect(parseKeys("ctrl+minus")).toEqual(["ctrl", "minus"]);
+    expect(parseKeys("ctrl+0")).toEqual(["ctrl", "0"]);
+    expect(parseKeys("*")).toEqual(["multiply"]);
+    expect(parseKeys("ctrl+/")).toEqual(["ctrl", "slash"]);
+  });
+
+  test("Windows virtual key codes", () => {
+    const vks = (combo: string) => parseKeys(combo)!.map(virtualKey);
+    expect(vks("enter")).toEqual([0x0d]);
+    expect(vks("Ctrl+C")).toEqual([0x11, 0x43]);
+    expect(vks("alt+f4")).toEqual([0x12, 0x73]);
+    expect(vks("f24")).toEqual([0x87]);
+    expect(vks("win+1")).toEqual([0x5b, 0x31]);
+    expect(vks("ctrl++")).toEqual([0x11, 0xbb]);
+    expect(vks("ctrl+-")).toEqual([0x11, 0xbd]);
+    expect(vks("*")).toEqual([0x6a]);
+    expect(vks("ctrl+/")).toEqual([0x11, 0xbf]);
+  });
+
+  test("every key name has a key on macOS and Linux", () => {
+    // 字母、数字、f1–f24 之外的名字（driver.ts 的键名）都要在两个辅助进程的表里
+    const names = ["ctrl", "shift", "alt", "meta", "enter", "tab", "esc", "backspace", "delete", "space", "up", "down", "left", "right",
+      "home", "end", "pageup", "pagedown", "insert", "plus", "minus", "comma", "period", "slash", "multiply"];
+    for (const n of names) {
+      expect(parseKeys(n)).toEqual([n]);
+      expect(MACOS_SOURCE).toContain(`"${n}": `);
+      expect(LINUX_SOURCE).toContain(`"${n}": `);
+    }
+    for (const c of "abcdefghijklmnopqrstuvwxyz0123456789") expect(MACOS_SOURCE).toContain(`"${c}": `);
+    for (let f = 1; f <= 20; f++) expect(MACOS_SOURCE).toContain(`"f${f}": `);
+  });
+});
+
+describe("platforms", () => {
+  test("the Windows hints are the text the bench was run with", () => {
+    expect(HINTS.windows.example).toBe("[{action:key, keys:win}, {action:type, text:notepad}, {action:key, keys:enter}, {action:wait, ms:1500}, {action:type, text:hello}]");
+  });
+
+  test("the tool description follows the platform", () => {
+    const d = (platform?: "windows" | "macos" | "linux") => computerTool({ driver: () => ({}) as Driver, platform }).description;
+    expect(d()).toBe(d("windows"));
+    expect(d("windows")).toContain("keys:win}");
+    expect(d("macos")).toContain("keys:cmd+space}");
+    expect(d("macos")).toContain("cmd+up and cmd+down move the caret");
+    expect(d("linux")).toContain("keys:super}");
+  });
+
+  test("the Linux helper is valid Python", () => {
+    // Windows 上的 python3 可能是应用商店的占位程序，跑不起来：挑一个能跑的，都没有就跳过
+    const py = ["python3", "python"].find((p) => Bun.which(p) && Bun.spawnSync([p, "--version"]).exitCode === 0);
+    if (!py) return;
+    const r = Bun.spawnSync([py, "-c", "import ast, sys; ast.parse(sys.stdin.read())"], { stdin: Buffer.from(LINUX_SOURCE) });
+    expect(r.stderr.toString()).toBe("");
+    expect(r.exitCode).toBe(0);
   });
 });
 
@@ -620,6 +678,8 @@ describe("elements", () => {
       { role: "document", name: "Page", scroll: { percent: 37.5, view: 20 }, x: 0, y: 0, width: 800, height: 600 },
     ]);
     expect(parseElements("OK")).toEqual([]);
+    // 读不到一屏占多少时是 -1
+    expect(parseElements(`OK list|0|0|9|9||||40,-1`)[0]!.scroll).toEqual({ percent: 40 });
   });
 
   test("long names and values are cut, and a value equal to the name is not repeated", () => {
@@ -647,5 +707,7 @@ describe("elements", () => {
     expect(at(0, 12.3)).toBe(`[1] document "Page" (scrolled to the top, 12% of the content fits on screen) at (50, 50)`);
     expect(at(37.5, 20)).toBe(`[1] document "Page" (scrolled 38% down, 20% of the content fits on screen) at (50, 50)`);
     expect(at(100, 0.2)).toBe(`[1] document "Page" (scrolled to the bottom, 1% of the content fits on screen) at (50, 50)`);
+    // macOS、Linux 有时读不到一屏占多少
+    expect(describeElement({ role: "list", name: "", scroll: { percent: 50 }, x: 0, y: 0, width: 100, height: 100 }, 2, shot)).toBe(`[2] list (scrolled 50% down) at (50, 50)`);
   });
 });

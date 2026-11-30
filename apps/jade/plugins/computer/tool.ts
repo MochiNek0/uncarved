@@ -14,7 +14,8 @@
 // effect "external"：每次都由 jade/approval 决定要不要问用户；截图也是，它会把屏幕上的东西发给模型提供方。
 
 import type { Block, Message, Tool } from "uncarved";
-import { StoppedError, type Button, type Driver, type Element, type Screen, type Settled } from "./windows.ts";
+import { StoppedError, type Button, type Driver, type Element, type Screen, type Settled } from "./driver.ts";
+import { HINTS, type Platform } from "./platform.ts";
 
 /** 截图的长边。越大越费 token，模型也不会因此点得更准 */
 const MAX_SIDE = 1280;
@@ -55,30 +56,29 @@ const LIST_HEAD = "Elements in the active window";
 const STEPS = ["click", "select", "type", "key", "scroll", "move", "drag", "wait"] as const;
 type StepAction = (typeof STEPS)[number];
 
-/** 按键名到虚拟键码 */
-const NAMED: Record<string, number> = {
-  ctrl: 0x11, control: 0x11, shift: 0x10, alt: 0x12, win: 0x5b, meta: 0x5b, super: 0x5b, cmd: 0x5b,
-  enter: 0x0d, return: 0x0d, tab: 0x09, esc: 0x1b, escape: 0x1b, backspace: 0x08, delete: 0x2e, del: 0x2e,
-  space: 0x20, up: 0x26, down: 0x28, left: 0x25, right: 0x27, home: 0x24, end: 0x23,
-  pageup: 0x21, pagedown: 0x22, insert: 0x2d,
+/** 按键的别名 -> driver.ts 的键名。win、cmd、super 都是 meta：Windows 键、Command 键、徽标键 */
+const ALIASES: Record<string, string> = {
+  control: "ctrl", win: "meta", super: "meta", cmd: "meta", command: "meta", option: "alt", opt: "alt",
+  return: "enter", escape: "esc", del: "delete",
   // 主键盘上的 =/+、-、逗号、句号（浏览器缩放 ctrl+plus、ctrl+minus）
-  plus: 0xbb, equal: 0xbb, equals: 0xbb, "=": 0xbb, minus: 0xbd, "-": 0xbd, comma: 0xbc, ",": 0xbc, period: 0xbe, ".": 0xbe,
-  "/": 0xbf, slash: 0xbf,
+  equal: "plus", equals: "plus", "=": "plus", "-": "minus", ",": "comma", ".": "period", "/": "slash",
   // * 在主键盘上要按 shift，用小键盘的乘号（计算器里按 * 算乘法）
-  "*": 0x6a, multiply: 0x6a, asterisk: 0x6a,
+  "*": "multiply", asterisk: "multiply",
 };
+const KEY_NAMES = new Set([
+  "ctrl", "shift", "alt", "meta", "enter", "tab", "esc", "backspace", "delete", "space", "up", "down", "left", "right",
+  "home", "end", "pageup", "pagedown", "insert", "plus", "minus", "comma", "period", "slash", "multiply",
+]);
 
-/** "ctrl+shift+t" -> 虚拟键码；有不认识的键返回 undefined。"ctrl++" 的最后一个 + 是加号键 */
-export function parseKeys(combo: string): number[] | undefined {
+/** "ctrl+shift+t" -> ["ctrl", "shift", "t"]（driver.ts 的键名）；有不认识的键返回 undefined。"ctrl++" 的最后一个 + 是加号键 */
+export function parseKeys(combo: string): string[] | undefined {
   const c = combo.toLowerCase().trim();
   const parts = (c.endsWith("++") ? `${c.slice(0, -2)}+plus` : c === "+" ? "plus" : c).split("+").map((s) => s.trim());
-  const out: number[] = [];
+  const out: string[] = [];
   for (const k of parts) {
-    let vk = NAMED[k];
-    if (vk === undefined && /^[a-z0-9]$/.test(k)) vk = k.toUpperCase().charCodeAt(0);
-    if (vk === undefined && /^f([1-9]|1[0-9]|2[0-4])$/.test(k)) vk = 0x6f + Number(k.slice(1));
-    if (vk === undefined) return undefined;
-    out.push(vk);
+    const name = ALIASES[k] ?? k;
+    if (!(KEY_NAMES.has(name) || /^[a-z0-9]$/.test(name) || /^f([1-9]|1[0-9]|2[0-4])$/.test(name))) return undefined;
+    out.push(name);
   }
   return out.length ? out : undefined;
 }
@@ -88,6 +88,8 @@ export interface ComputerOptions {
   driver: () => Driver;
   /** 当前的模型能不能看图片 */
   available?: () => boolean;
+  /** 提示词里的例子按哪个系统写（默认 Windows） */
+  platform?: Platform;
 }
 
 interface Step {
@@ -293,12 +295,12 @@ function check(s: Step): Op | string {
       };
     }
     case "key": {
-      const vks = typeof s.keys === "string" ? parseKeys(s.keys) : undefined;
-      if (!vks) return `unknown keys: ${String(s.keys)}`;
+      const keys = typeof s.keys === "string" ? parseKeys(s.keys) : undefined;
+      if (!keys) return `unknown keys: ${String(s.keys)}`;
       return {
         needsPoint: false,
         run: async (d, _, signal) => {
-          await d.key(vks, signal);
+          await d.key(keys, signal);
           return `pressed ${s.keys}`;
         },
       };
@@ -327,9 +329,9 @@ const dragEnd = (s: Step): Step => ({ action: "drag", element: s.to_element, x: 
  * 能上下滚的区域滚到了哪里：模型从截图上看不出来（滚动条它读不准），滚到底了还在往下滚、按 ctrl+end。
  * 一屏占多少让它估计还要滚几下
  */
-function scrollState(s: { percent: number; view: number }): string {
+function scrollState(s: { percent: number; view?: number }): string {
   const where = s.percent <= 0.5 ? "scrolled to the top" : s.percent >= 99.5 ? "scrolled to the bottom" : `scrolled ${Math.round(s.percent)}% down`;
-  return `${where}, ${Math.max(1, Math.round(s.view))}% of the content fits on screen`;
+  return s.view === undefined ? where : `${where}, ${Math.max(1, Math.round(s.view))}% of the content fits on screen`;
 }
 
 /** 列表里的一行：[3] checkbox "I agree" (unchecked) at (30, 267)；at 是截图坐标 */
@@ -479,6 +481,7 @@ async function settle(d: Driver, min: number, max: number, change: boolean, sign
 export type ComputerTool = Tool & { viewed(): void; firstLook(signal: AbortSignal): Promise<Block[]>; explain(input: unknown): string };
 
 export function computerTool(opts: ComputerOptions): ComputerTool {
+  const hints = HINTS[opts.platform ?? "windows"];
   /** 最近一次截图 */
   let last: Look | undefined;
   /**
@@ -543,7 +546,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       "Use x and y only for things not in the list. " +
       "Give either action (one step) or actions (a list of steps run in order, then one screenshot). " +
       "Each round trip is expensive, so put steps whose outcome you can predict into one actions list, " +
-      "e.g. [{action:key, keys:win}, {action:type, text:notepad}, {action:key, keys:enter}, {action:wait, ms:1500}, {action:type, text:hello}]; " +
+      `e.g. ${hints.example}; ` +
       "After every step the tool waits until the active window stops changing. After steps that open a window or load a page, " +
       "add a wait with the longest it may take: it ends as soon as a new window has appeared and settled (a page loading in the same window waits the full time). Take a separate screenshot when you need to see the screen before deciding. " +
       "Clicks in a list use the screenshot you are looking at. A click or drag by element number finds that same element again if earlier steps in the list moved it, " +
@@ -558,12 +561,12 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       "To pick a choice in a dropdown, use select with the dropdown's element and option (the choice's text): it opens the dropdown and clicks that choice in one step, " +
       "so a whole form with dropdowns still fits in one actions list. " +
       "Click a text field before typing into it, unless it already has the focus (a window or dialog just opened usually focuses its main field: " +
-      "in a Save As or Open dialog the file name box has the focus with its text selected, so typing a full path replaces it). keys is a combination like enter, ctrl+c, alt+tab, ctrl+shift+t, f5. " +
+      `${hints.saveDialog}). keys is a combination like ${hints.keys}. ` +
       "amount for scroll is in wheel notches; positive scrolls down. " +
       "A page or list that scrolls is in the element list with how far it is scrolled (scrolled to the top, 40% down, scrolled to the bottom) " +
       "and how much of it fits on screen: trust that over the scrollbar in the image, and once it says scrolled to the bottom, scrolling down more does nothing. " +
       "To get to the very top or bottom, scroll with that element and to: top or to: bottom, one step that does not depend on the keyboard focus " +
-      "(ctrl+home and ctrl+end move the caret instead when a text field has the focus). " +
+      `(${hints.caretKeys} move the caret instead when a text field has the focus). ` +
       "The element list only has what is on screen, so its numbers change when the page scrolls: " +
       "a click or select by number after a scroll in the same list is not done; end the list after the scroll and click in the next call (coordinates still work). " +
       "If an action fails because the user stopped it, stop using this tool and tell the user where you got to. " +

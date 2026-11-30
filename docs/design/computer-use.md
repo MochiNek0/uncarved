@@ -1,6 +1,6 @@
 # 设计：computer-use 插件（jade/computer）
 
-> 状态：最小版本已实现 · 2026-11-27；评测台 · 2026-11-28；省略旧截图、JPEG、下拉框 select、等界面停下来、少拆调用 · 2026-11-29；滚动位置、scroll 的 to、drag / move / 长按、文档控件、多显示器、子会话的模型、子会话里的"总是允许"、截图单独存放、审查看得懂点的是什么、主会话不先侦察 · 2026-11-30。第 4 节是实测数据，第 5 节是接下来可能要做的事（评测台在 5.1）
+> 状态：最小版本已实现 · 2026-11-27；评测台 · 2026-11-28；省略旧截图、JPEG、下拉框 select、等界面停下来、少拆调用 · 2026-11-29；滚动位置、scroll 的 to、drag / move / 长按、文档控件、多显示器、子会话的模型、子会话里的"总是允许"、截图单独存放、审查看得懂点的是什么、主会话不先侦察、macOS 和 Linux 的驱动（没在真机上跑过） · 2026-11-30。第 4 节是实测数据，第 5 节是接下来可能要做的事（评测台在 5.1）
 >
 > 相关：[jade.md](./jade.md)；宪法 I-4（投影）、I-5（日志可重建）、I-6、I-9（可中断）
 
@@ -14,10 +14,14 @@
 
 | 文件 | 内容 |
 |---|---|
+| `driver.ts` | 驱动的接口（`Driver`、`Element`……）和三个平台共用的按行协议客户端 `helperDriver`：辅助进程先回 `READY`，之后一行命令一行回复（`OK …` / `ERR …` / `STOP`），等待中被取消或超时就结束进程，下次再启动 |
 | `windows.ts` | 常驻的 PowerShell 进程，用 `Add-Type` 编译一段 C#（源码经环境变量传进去，放进 `-EncodedCommand` 会超过命令行 32767 字符的上限），按行收命令、按行回结果，不需要装任何依赖。进程先声明 per-monitor DPI aware，截屏和点击都按物理像素算。只截主屏。等待中被取消或超时就结束进程，下次再启动。还用 UI Automation 读前台窗口里能操作的控件（见 5.4 第 9 项） |
 | `tool.ts` | `computer` 工具：`screenshot / click / select / type / key / scroll / move / drag / wait`。`action` 是一个动作，`actions` 是一串（最多 20 个），整串做完才截一张图。截图长边缩到 1280，坐标按最近一次截图的比例换回屏幕坐标。每张截图附一份前台窗口的控件列表，`click`、`select`、`scroll`、`move`、`drag` 可以给 `element`（列表里的编号）代替 `x`、`y`。参数全部检查完才碰屏幕 |
 | `delegate.ts` | `use_computer` 工具（computer 模式，见 5.2 第 3 项）：主会话把任务交给一个子会话，收回它的报告 |
-| `index.ts` | 设 `JADE_COMPUTER=1` 且在 Windows 上才注册。主会话只有 `use_computer`，它开的子会话只有 `computer`；模型不能看图片时（`models@1` 的 `vision`）请求里不给 `use_computer` |
+| `macos.ts` | 一段 Swift，第一次用时 `swiftc` 编译，按源码哈希存在 `~/Library/Caches/jade/computer/`。见 5.6 第 15 项 |
+| `linux.ts` | 常驻的 Python 进程（X11）：GDK 截图、libXtst 发键鼠、AT-SPI 读控件。见 5.6 第 15 项 |
+| `platform.ts` | 提示词里和系统有关的例子（开应用、存文件、快捷键用 ctrl 还是 cmd） |
+| `index.ts` | 设 `JADE_COMPUTER=1` 且在 Windows、macOS、Linux 上才注册，按系统选驱动和提示词。主会话只有 `use_computer`，它开的子会话只有 `computer`；模型不能看图片时（`models@1` 的 `vision`）请求里不给 `use_computer` |
 
 - `effect: "external"`：每次调用都经过 jade/approval。截图也是，它会把屏幕内容发给模型提供方。
 - 急停：每个键鼠动作之前看鼠标是不是在它所在显示器的左上角，是就不执行，告诉模型停下。
@@ -83,6 +87,7 @@ bun scripts/bench-computer.ts [--tasks notepad,form] [--runs 3] [--mode yolo|aut
 - 浏览器任务开窗口之后把它放到前台，放不上去（用户刚在别的窗口操作过，Windows 不让新进程抢前台）这次运行就报错不算：11-29 一次评测里子会话先看到的是 IDE，去任务栏点开了用户自己的 Chrome（个人资料选择窗口），后面几次运行都被它挡着。浏览器还关了遮挡检测（`CalculateNativeWinOcclusion`）：窗口开在别的窗口后面时 Chrome 不画网页，放到前台以后也还是空白，子会话等、刷新，多花好几轮。评测时别去点别的窗口。
 - 2026-11-30 hy4 基线（deepseek 额度用完，之后的评测用 hy4；yolo，8 个任务各 1 次，12e 之后）：8/8，平均 6.5 轮、34.6k 输入、72 s，约 ¥1。form、numbers、calculator 4 轮，notepad、explorer 5 轮；scroll 10、drag 8、tictactoe 12 轮多出来的是主会话先交一个"看看屏幕、报告你看到什么"的侦察任务，再交真正的任务（scroll 做完还交一次去核对），不是子会话看不清网页。跑 hy4 要显式给 `JADE_PROVIDER=anthropic`、tokenrhythm 的地址和密钥、`ANTHROPIC_MODEL=hy4`：命令行的环境变量优先于 `.env`，只给 `ANTHROPIC_MODEL` 时用的是 `.env` 里的 provider（这次先白跑了一次 xing4.1-preview）。
 - 2026-11-30 主会话不先侦察、不逐步下棋、不再核对：`use_computer` 的描述加了三句：交任务之前不用知道屏幕上有什么，不要先交一个"只看、报告布局、先别点"的任务；游戏这类来回的事整个目标交出去（"作为 X 赢一局井字棋"），不要一步一次调用；报告说做完了、屏幕没有错误时，再交一次只是重读同一屏，不要为了确认再交。评测（hy4，scroll、drag、tictactoe 各 2 次，和上面的 hy4 基线比，基线每个任务只有 1 次）：6/6，6 次运行都只调用一次 `use_computer`；scroll 10 → 7.0 轮（-30%），drag 8 → 4.5 轮（-44%），tictactoe 12 → 6.0 轮（-50%，子会话自己下完一局，两次都第一局就赢）；合计输入 -40%，耗时 -45%。
+- 2026-11-30 改完上面这项之后的 hy4 全量（8 个任务各 1 次，和 hy4 基线比）：8/8，平均 5.1 轮（-21%）、28.0k 输入（-19%）、76 s（+5%），约 ¥1。scroll 6 轮（-40%）、drag 4 轮（-50%）、tictactoe 7 轮（-42%，第一局就赢；输出 16k、267 s，hy4 下棋时想得久）都只调用一次 `use_computer`；notepad、calculator 各多 1 轮（6、5 轮），别的不变。每个任务只跑 1 次，±1 轮在波动之内。
 - 2026-11-29 第二次全量基线（所有优化之后，egg-alpha-004，yolo，每个任务 3 次，和 11-28 computer 模式那次比）：21/21，平均 6.2 轮（-39%）、28.9k 输入（-65%）、47 s（-57%），日志 -79%。form 4.0 轮、explorer 4.7 轮、numbers 6.7 轮；剩下的浪费主要是子会话把结果能预料的几步拆成几次调用（打开应用 win、输入、回车各一次）。
 - 结果在 `$JADE_HOME/bench/computer/<时间>-<label>/`：`report.json` 和每次运行的会话日志。`--baseline` 给上一次的 `report.json`，表格里每个数字后面带变化百分比。
 
@@ -203,5 +208,11 @@ bun scripts/bench-computer.ts [--tasks notepad,form] [--runs 3] [--mode yolo|aut
 ### 5.6 范围
 
 14. ~~多显示器~~（2026-11-30 做了，只在单屏上验证过）：截图截前台窗口所在的那块显示器（`MonitorFromWindow`），`Screen` 带这块显示器在虚拟桌面里的位置（`left`、`top`，主屏左边、上边的是负数）；控件和点击的坐标都按虚拟桌面算，截图坐标换算时加上偏移，控件列表只列这块显示器上的。`SendInput` 的绝对移动改成按整个虚拟桌面（`MOUSEEVENTF_VIRTUALDESK`），等界面稳定时裁到虚拟桌面。急停按鼠标所在显示器的左上角。开始菜单开在主屏上，前台窗口在副屏时子会话看不到它，要等它变成前台窗口。这台机器只有一块屏幕：单屏上截图、坐标、移动鼠标和以前一样（真机试过），多屏的换算只有单元测试。
-15. macOS / Linux 的驱动（`Driver` 接口已经和平台无关）。
+15. ~~macOS / Linux 的驱动~~（2026-11-30 写了，**没在真机上跑过**：开发机是 Windows，没有 Mac，也没有 WSL）。
+   - 结构：三个平台的辅助进程说同一套按行协议（`driver.ts` 的 `helperDriver`），TS 这边只有启动方式不同。控件的 role 都换成 UI Automation 的叫法（button、edit、listitem……），`tool.ts`、提示词只认一套。按键改成平台无关的键名（`ctrl`、`meta`、`enter`、`plus`……，`win`、`cmd`、`super` 都是 `meta`），Windows 驱动自己换成虚拟键码。
+   - **macOS**（`macos.ts`）：Swift，第一次用时 `swiftc -O` 编译（要 Xcode 命令行工具，没有时报 `xcode-select --install`）。坐标是点（CGEvent、AX 都按点），截图从 Retina 的像素缩到 1280。截屏用 `CGWindowListCreateImage`：macOS 15 的 SDK 把它标成不可用，运行时还在，用 `dlsym` 取，取不到时退回 `/usr/sbin/screencapture`。键鼠用 CGEvent（拖动发 `leftMouseDragged`，修饰键写进每个事件的 flags），打字用 `keyboardSetUnicodeString`（不受键盘布局影响）。控件读前台应用焦点窗口的 AX 树，Chrome、Electron 先设 `AXManualAccessibility`；能上下滚的 `AXScrollArea` 读竖滚动条的值，里面是网页、文本区时合成一个带滚动位置的 document；`scroll` 的 `to` 设滚动条的值。要终端有"辅助功能"和"屏幕录制"权限，没有时报出去哪里打开（并弹系统的请求）。
+   - **Linux**（`linux.ts`）：Python，只用发行版自带的 PyGObject（GDK 截图、AT-SPI 读控件）和 ctypes 调 libX11、libXtst（键鼠），不用 pip。只支持 X11：Wayland 会话里启动时报错（截别的窗口、发键鼠要走 portal，每次弹窗）。`GDK_SCALE=1` 让 GDK 按物理像素算，和 XTest 一致。打字时键盘布局里没有的字临时映射到空着的键码（同 xdotool）。控件找前台窗口 `_NET_WM_PID` 对应的 AT-SPI 应用；Chrome 要 `--force-renderer-accessibility` 才有网页内容。AT-SPI 读不到一屏占多少，滚动只报百分比（`Element.scroll.view` 因此变成可选）。
+   - 提示词（`platform.ts`）：系统名、开应用和存文件的例子、快捷键说明按系统换。macOS：Spotlight（cmd+space）开应用，存文件 cmd+s、换文件夹先 cmd+shift+g，快捷键用 cmd；Linux：super 开启动器，别的同 Windows。Windows 的文字一字不差。改完重跑 hy4 的 notepad、form 各 1 次（和上面的全量比）：2/2，form 4 轮不变，notepad 7 轮（+1，子会话这次用 ctrl+s 存，多看了一次对话框），按键都没报错。
+   - 验证：单元测试查键名在两个辅助进程的表里都有、Python 语法、工具描述按系统换；`scripts/computer-driver-smoke.ts` 在真的桌面上起驱动、截图、读控件，`--gtk` 时开一个 GTK 窗口点输入框、打字、点按钮再从控件列表核对。`.github/workflows/computer-drivers.yml`（手动触发）在 ubuntu 上用 Xvfb + openbox + AT-SPI 跑 `--gtk`，在 macOS 上编译 Swift、起辅助进程（CI 的机器没有屏幕录制和辅助功能权限，只看报错）。还没跑过。
+   - 没做：评测台的任务都是 Windows 的（记事本、计算器、资源管理器、UI Automation 读计算器的显示），网页任务可以照搬，要换成 TextEdit / gedit 这类再写判断。
 16. 抢键鼠的问题：模型操作时用户没法同时用电脑，焦点可能切到 jade 的终端上。可以考虑在虚拟桌面或单独的会话里跑。

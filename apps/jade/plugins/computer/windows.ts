@@ -1,6 +1,5 @@
-// Windows 上的截屏和键鼠：一个常驻的 PowerShell 进程，用 Add-Type 编译一段 C#，按行收命令、按行回结果。
-// 不需要装任何东西。命令一次一条（工具是 exclusive 的）；等待中被取消或超时就结束进程，下次再启动，
-// 免得迟到的回复和下一条命令对不上。
+// Windows 上的截屏和键鼠：一个常驻的 PowerShell 进程，用 Add-Type 编译一段 C#，协议见 driver.ts 的 helperDriver。
+// 不需要装任何东西。
 //
 // DPI：进程先声明 per-monitor DPI aware，截屏和 SetCursorPos 都按物理像素算；不声明的话在缩放 125%/150% 的屏幕上
 // 截到的图和点击的位置对不上。多显示器时截前台窗口所在的那块（C# 的 ActiveMonitor），坐标按整个虚拟桌面算。
@@ -10,91 +9,8 @@
 // 元素：用 UI Automation 读前台窗口里能操作的控件（按钮、输入框、勾选框……）的名字、状态和位置，模型可以按编号点，
 // 不用从截图里估坐标。Chrome 和 Edge 的网页内容也在里面；它们第一次被问时才打开网页的无障碍树，所以每个窗口第一次读两遍。
 
-import { spawn, type ChildProcess } from "node:child_process";
-import { createInterface } from "node:readline";
-
-export interface Screen {
-  /** 图片的字节，格式见 mediaType */
-  data: Buffer;
-  mediaType: "image/png" | "image/jpeg";
-  /** 截的那块显示器（前台窗口所在的）的物理像素 */
-  width: number;
-  height: number;
-  /** 这块显示器左上角在虚拟桌面里的位置（主屏是 0, 0；主屏左边、上边的显示器是负数）。控件和点击的坐标都按虚拟桌面算；没有时当 0 */
-  left?: number;
-  top?: number;
-  /** 交给模型的图的大小（按 maxSide 缩小后） */
-  shotWidth: number;
-  shotHeight: number;
-}
-
-export type Button = "left" | "right" | "middle";
-
-export interface Settled {
-  ms: number;
-  /** false：等满了还在变 */
-  stable: boolean;
-  changed: boolean;
-}
-
-/** 前台窗口里的一个控件；位置是屏幕的物理像素 */
-export interface Element {
-  /** UI Automation 的控件类型，小写：button、edit、checkbox、combobox…… */
-  role: string;
-  name: string;
-  /** 输入框、下拉框的内容（密码框没有） */
-  value?: string;
-  checked?: boolean;
-  selected?: boolean;
-  disabled?: boolean;
-  /** 能上下滚的区域（网页、列表）：滚到了哪里、一屏是全部内容的多少，都是 0–100 */
-  scroll?: { percent: number; view: number };
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-export interface Driver {
-  /** quality 给了就是这个质量（1–100）的 JPEG，没给是 PNG */
-  screenshot(maxSide: number, signal: AbortSignal, quality?: number): Promise<Screen>;
-  /** 坐标是屏幕的物理像素。holdMs 给了就是按住这么久再松开（长按），count 不看 */
-  click(x: number, y: number, button: Button, count: number, signal: AbortSignal, holdMs?: number): Promise<void>;
-  /** 把鼠标移到这里，不点（悬停） */
-  move(x: number, y: number, signal: AbortSignal): Promise<void>;
-  /** 在 (x1, y1) 按下，分几步移到 (x2, y2) 再松开 */
-  drag(x1: number, y1: number, x2: number, y2: number, button: Button, signal: AbortSignal): Promise<void>;
-  type(text: string, signal: AbortSignal): Promise<void>;
-  /** 虚拟键码，按顺序按下、倒序松开 */
-  key(vks: number[], signal: AbortSignal): Promise<void>;
-  /** notches > 0 往下滚 */
-  scroll(x: number, y: number, notches: number, signal: AbortSignal): Promise<void>;
-  /**
-   * 把这个点所在的能上下滚的区域（往外找第一个）直接滚到最上面或最下面（UI Automation 的 ScrollPattern），返回马上读回来的百分比
-   * （Chrome 过一会儿才更新，可能还是滚之前的）。
-   * 不用键盘焦点，也不用猜要滚几格。这里没有能滚的区域时报错
-   */
-  scrollTo(x: number, y: number, to: "top" | "bottom", signal: AbortSignal): Promise<number>;
-  /**
-   * 等前台窗口不再变化：至少 minMs，之后每 100 ms 看一次，连续两次一样就返回，最多 maxMs。
-   * change：要等到一个新窗口（前台不是 avoid 的窗口）出来、画面变过、连续约 0.5 s 不变才算（等一个还没出现的窗口）。
-   * 返回用了多少毫秒、停下来没有、变过没有
-   */
-  settle(minMs: number, maxMs: number, change: boolean, signal: AbortSignal, avoid?: number): Promise<Settled>;
-  /** 前台窗口的句柄（0：没有） */
-  foreground(signal: AbortSignal): Promise<number>;
-  /** 前台窗口的标题（没有前台窗口时是空的） */
-  title(signal: AbortSignal): Promise<string>;
-  /** 前台窗口里能操作的控件，按界面上的顺序，最多 max 个 */
-  elements(max: number, signal: AbortSignal): Promise<Element[]>;
-  close(): void;
-}
-
-/** 用户把鼠标移到了左上角 */
-export class StoppedError extends Error {}
-
-const READY_MS = 30_000;
-const COMMAND_MS = 15_000;
+import { spawn } from "node:child_process";
+import { helperDriver, type Driver } from "./driver.ts";
 
 const CSHARP = String.raw`
 using System;
@@ -488,133 +404,39 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 }
 `;
 
-/** 解析 elements 命令的回复（格式见 C# 的 Elements），导出给测试 */
-export function parseElements(reply: string): Element[] {
-  const text = (b64: string) => Buffer.from(b64, "base64").toString("utf8");
-  return reply
-    .split(" ")
-    .slice(1)
-    .map((part) => {
-      const [role, x, y, w, h, flags = "", name = "", value = "", scroll = ""] = part.split("|");
-      const [percent, view] = scroll.split(",").map(Number);
-      return {
-        role: role!,
-        name: text(name),
-        ...(flags.includes("v") ? { value: text(value) } : {}),
-        ...(flags.includes("c") ? { checked: true } : flags.includes("u") ? { checked: false } : {}),
-        ...(flags.includes("s") ? { selected: true } : {}),
-        ...(flags.includes("d") ? { disabled: true } : {}),
-        ...(scroll ? { scroll: { percent: percent!, view: view! } } : {}),
-        x: +x!,
-        y: +y!,
-        width: +w!,
-        height: +h!,
-      };
-    });
+/** 按键名（driver.ts）到虚拟键码 */
+const VK: Record<string, number> = {
+  ctrl: 0x11, shift: 0x10, alt: 0x12, meta: 0x5b,
+  enter: 0x0d, tab: 0x09, esc: 0x1b, backspace: 0x08, delete: 0x2e,
+  space: 0x20, up: 0x26, down: 0x28, left: 0x25, right: 0x27, home: 0x24, end: 0x23,
+  pageup: 0x21, pagedown: 0x22, insert: 0x2d,
+  // 主键盘上的 =/+、-、逗号、句号、斜杠
+  plus: 0xbb, minus: 0xbd, comma: 0xbc, period: 0xbe, slash: 0xbf,
+  // 小键盘的乘号（主键盘上的 * 要按 shift，计算器里按 * 算乘法）
+  multiply: 0x6a,
+};
+
+/** 键名 -> 虚拟键码：字母、数字是它的大写 ASCII，f1–f24 从 0x70 起 */
+export function virtualKey(name: string): number {
+  const vk = VK[name];
+  if (vk !== undefined) return vk;
+  if (/^[a-z0-9]$/.test(name)) return name.toUpperCase().charCodeAt(0);
+  if (/^f([1-9]|1[0-9]|2[0-4])$/.test(name)) return 0x6f + Number(name.slice(1));
+  throw new Error(`unknown key: ${name}`);
 }
 
 export function windowsDriver(): Driver {
-  let proc: { child: ChildProcess; lines: AsyncIterator<string> } | undefined;
-
-  const kill = () => {
-    proc?.child.kill();
-    proc = undefined;
-  };
-
-  /** 等一行输出；取消或超时就结束进程 */
-  async function next(p: NonNullable<typeof proc>, ms: number, signal: AbortSignal): Promise<string> {
-    const stop = AbortSignal.any([signal, AbortSignal.timeout(ms)]);
-    let onAbort!: () => void;
-    const aborted = new Promise<never>((_, reject) => {
-      onAbort = () => reject(signal.aborted ? signal.reason : new Error(`the PowerShell helper did not answer within ${ms / 1000}s`));
-      stop.addEventListener("abort", onAbort, { once: true });
-    });
-    try {
-      const r = await Promise.race([p.lines.next(), aborted]);
-      if (r.done) throw new Error("the PowerShell helper exited");
-      return r.value;
-    } catch (err) {
-      kill();
-      throw err;
-    } finally {
-      stop.removeEventListener("abort", onAbort);
-    }
-  }
-
-  async function start(signal: AbortSignal) {
-    const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64");
-    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-      env: { ...process.env, JADE_COMPUTER_CS: CSHARP },
-    });
-    let stderr = "";
-    child.stderr!.on("data", (d) => (stderr += d));
-    child.on("error", () => {});
-    const p = { child, lines: createInterface({ input: child.stdout! })[Symbol.asyncIterator]() };
-    proc = p;
-    let first: string;
-    try {
-      first = await next(p, READY_MS, signal);
-    } catch (err) {
-      throw stderr ? new Error(`could not start the PowerShell helper: ${stderr.trim()}`) : err;
-    }
-    if (first !== "READY") {
-      kill();
-      throw new Error(`could not start the PowerShell helper: ${first} ${stderr.trim()}`);
-    }
-    return p;
-  }
-
-  async function run(cmd: string, signal: AbortSignal): Promise<string> {
-    const p = proc ?? (await start(signal));
-    p.child.stdin!.write(cmd + "\n");
-    const r = await next(p, COMMAND_MS, signal);
-    if (r === "STOP") throw new StoppedError("stopped by the user");
-    if (r.startsWith("ERR ")) throw new Error(r.slice(4));
-    return r;
-  }
-
-  return {
-    async screenshot(maxSide, signal, quality) {
-      const q = quality ? Math.min(100, Math.max(1, Math.round(quality))) : 0;
-      const [, w, h, sw, sh, left, top, data] = (await run(`shot ${maxSide} ${q}`, signal)).split(" ");
-      return { data: Buffer.from(data!, "base64"), mediaType: q ? "image/jpeg" : "image/png", width: +w!, height: +h!, left: +left!, top: +top!, shotWidth: +sw!, shotHeight: +sh! };
+  return helperDriver({
+    name: "PowerShell helper",
+    readyMs: 30_000,
+    async start() {
+      const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64");
+      return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+        env: { ...process.env, JADE_COMPUTER_CS: CSHARP },
+      });
     },
-    async click(x, y, button, count, signal, holdMs) {
-      await run(`click ${x} ${y} ${button} ${count}${holdMs ? ` ${Math.round(holdMs)}` : ""}`, signal);
-    },
-    async move(x, y, signal) {
-      await run(`move ${x} ${y}`, signal);
-    },
-    async drag(x1, y1, x2, y2, button, signal) {
-      await run(`drag ${x1} ${y1} ${x2} ${y2} ${button}`, signal);
-    },
-    async type(text, signal) {
-      await run(`type ${Buffer.from(text, "utf8").toString("base64")}`, signal);
-    },
-    async key(vks, signal) {
-      await run(`key ${vks.join(" ")}`, signal);
-    },
-    async scroll(x, y, notches, signal) {
-      await run(`scroll ${x} ${y} ${notches}`, signal);
-    },
-    async scrollTo(x, y, to, signal) {
-      return Number((await run(`scrollto ${x} ${y} ${to}`, signal)).split(" ")[1]);
-    },
-    async foreground(signal) {
-      return Number((await run("fg", signal)).split(" ")[1]);
-    },
-    async settle(minMs, maxMs, change, signal, avoid) {
-      const [, ms, stable, changed] = (await run(`settle ${Math.round(minMs)} ${Math.round(maxMs)} ${change ? 1 : 0} ${avoid ?? 0}`, signal)).split(" ");
-      return { ms: +ms!, stable: stable === "1", changed: changed === "1" };
-    },
-    async title(signal) {
-      return Buffer.from((await run("title", signal)).split(" ")[1] ?? "", "base64").toString("utf8");
-    },
-    async elements(max, signal) {
-      return parseElements(await run(`elements ${max}`, signal));
-    },
-    close: kill,
-  };
+    keyArgs: (keys) => keys.map((k) => String(virtualKey(k))),
+  });
 }

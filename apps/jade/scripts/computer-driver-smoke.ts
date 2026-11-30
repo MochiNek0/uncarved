@@ -1,0 +1,99 @@
+// 在真的桌面上试一遍这台机器的 computer 驱动（Windows、macOS、Linux 的 X11）：起辅助进程、截图、读控件。
+// 给 --gtk 时（Linux 的 CI 用）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果。
+// 给 --no-screen 时（macOS 的 CI 用，没有屏幕录制和辅助功能的权限）只查辅助进程编得出、起得来、答得上 fg 和 title。
+//
+//   bun apps/jade/scripts/computer-driver-smoke.ts [--gtk] [--no-screen]
+//
+// 会操作键鼠：--gtk 以外别在自己用着的桌面上跑。
+
+import { spawn } from "node:child_process";
+import type { Driver, Element } from "../plugins/computer/driver.ts";
+import { linuxDriver } from "../plugins/computer/linux.ts";
+import { macosDriver } from "../plugins/computer/macos.ts";
+import { currentPlatform } from "../plugins/computer/platform.ts";
+import { windowsDriver } from "../plugins/computer/windows.ts";
+
+const args = new Set(process.argv.slice(2));
+const platform = currentPlatform();
+if (!platform) throw new Error(`no computer driver for ${process.platform}`);
+const driver: Driver = { windows: windowsDriver, macos: macosDriver, linux: linuxDriver }[platform]();
+const signal = () => AbortSignal.timeout(180_000);
+
+const GTK_APP = String.raw`
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+w = Gtk.Window(title="jade smoke")
+w.set_default_size(400, 200)
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+entry = Gtk.Entry()
+entry.set_placeholder_text("Name")
+button = Gtk.Button(label="Greet")
+button.connect("clicked", lambda b: b.set_label("Hi " + entry.get_text()))
+box.pack_start(entry, False, False, 0)
+box.pack_start(button, False, False, 0)
+w.add(box)
+w.connect("destroy", Gtk.main_quit)
+w.show_all()
+w.present()
+Gtk.main()
+`;
+
+const show = (els: Element[]) => els.map((e) => `${e.role} ${JSON.stringify(e.name)}${e.value !== undefined ? ` = ${JSON.stringify(e.value)}` : ""} at ${e.x},${e.y} ${e.width}x${e.height}`).join("\n  ");
+const centre = (e: Element) => [Math.round(e.x + e.width / 2), Math.round(e.y + e.height / 2)] as const;
+function check(ok: boolean, what: string) {
+  console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
+  if (!ok) process.exitCode = 1;
+}
+
+try {
+  const t0 = Date.now();
+  const fg = await driver.foreground(signal());
+  console.log(`helper started in ${Date.now() - t0} ms; foreground window ${fg}, title ${JSON.stringify(await driver.title(signal()))}`);
+  if (args.has("--no-screen")) {
+    // 没有权限时截图、读控件要报出去哪里打开
+    for (const [what, run] of [["screenshot", () => driver.screenshot(1280, signal(), 80)], ["elements", () => driver.elements(80, signal())]] as const) {
+      try {
+        await run();
+        console.log(`${what}: worked`);
+      } catch (err) {
+        console.log(`${what}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  } else {
+    let app: ReturnType<typeof spawn> | undefined;
+    if (args.has("--gtk")) {
+      app = spawn("python3", ["-c", GTK_APP], { stdio: "inherit" });
+      await driver.settle(1500, 5000, true, signal(), fg);
+    }
+    const shot = await driver.screenshot(1280, signal(), 80);
+    check(shot.data.length > 1000 && shot.shotWidth > 0, `screenshot ${shot.width}x${shot.height} -> ${shot.shotWidth}x${shot.shotHeight}, ${shot.data.length} bytes`);
+    const els = await driver.elements(80, signal());
+    console.log(`elements (${els.length}):\n  ${show(els)}`);
+    console.log("settle", await driver.settle(300, 1500, false, signal()));
+    if (app) {
+      check((await driver.title(signal())) === "jade smoke", "the GTK window is in front");
+      const edit = els.find((e) => e.role === "edit");
+      const button = els.find((e) => e.role === "button" && e.name === "Greet");
+      check(!!edit && !!button, "the entry and the Greet button are in the element list");
+      if (edit && button) {
+        await driver.click(...centre(edit), "left", 1, signal());
+        await driver.type("Ada é", signal());
+        await driver.key(["ctrl", "a"], signal());
+        await driver.key(["ctrl", "c"], signal());
+        await driver.key(["end"], signal());
+        await driver.click(...centre(button), "left", 1, signal());
+        await driver.settle(300, 1500, false, signal());
+        const after = await driver.elements(80, signal());
+        console.log(`elements after:\n  ${show(after)}`);
+        check(after.some((e) => e.role === "edit" && e.value === "Ada é"), "typing reached the entry");
+        check(after.some((e) => e.role === "button" && e.name === "Hi Ada é"), "the click reached the button");
+        const s2 = await driver.screenshot(1280, signal(), 0);
+        check(s2.mediaType === "image/png" && s2.data.subarray(1, 4).toString() === "PNG", "a PNG screenshot");
+      }
+      app.kill();
+    }
+  }
+} finally {
+  driver.close();
+}

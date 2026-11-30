@@ -1,4 +1,5 @@
-// jade/computer：让模型看屏幕、操作键鼠。目前只支持 Windows（windows.ts）。
+// jade/computer：让模型看屏幕、操作键鼠。Windows（windows.ts）、macOS（macos.ts）、Linux 的 X11 会话（linux.ts），
+// 后两个没在真机上跑过；驱动的接口和协议见 driver.ts，提示词里和系统有关的例子见 platform.ts。
 // 默认不开：设 JADE_COMPUTER=1 才注册。它能操作整台电脑，写代码时不该出现在模型面前。
 //
 // computer 模式（delegate.ts）：主会话只有 use_computer，把任务交给一个子会话；子会话只有 computer 工具（tool.ts），
@@ -9,9 +10,13 @@
 import type { Usage } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
 import type { Models, Renderers } from "@uncarved/jade-api/services";
-import { describeSteps, MAX_ROUNDS, repliesThisTurn, SYSTEM, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
+import { describeSteps, MAX_ROUNDS, repliesThisTurn, systemPrompt, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
+import type { Driver } from "./driver.ts";
+import { linuxDriver } from "./linux.ts";
+import { macosDriver } from "./macos.ts";
+import { currentPlatform, type Platform } from "./platform.ts";
 import { computerTool, elideOldLooks, type ComputerTool } from "./tool.ts";
-import { windowsDriver, type Driver } from "./windows.ts";
+import { windowsDriver } from "./windows.ts";
 
 /** use_computer 正在开的子会话：那次调用的 parent.eventId 和子会话的状态。子会话的 session() 据此知道自己是 computer 模式 */
 const opening = new Map<string, Control>();
@@ -19,7 +24,7 @@ const opening = new Map<string, Control>();
 /** 子会话里带截图和控件列表的 computer 结果只留最近这么多个，更早的省略（tool.ts 的 elideOldLooks） */
 const KEEP_LOOKS = 2;
 
-/** 驱动（常驻的 PowerShell）整个进程共用：每个子会话各起一个要多等一两秒编译 C#。use_computer 是 exclusive 的，同一时间只有一个子会话在用 */
+/** 驱动（常驻的辅助进程）整个进程共用：每个子会话各起一个要多等一两秒（Windows 编译 C#）。use_computer 是 exclusive 的，同一时间只有一个子会话在用 */
 let driver: Driver | undefined;
 
 /**
@@ -28,7 +33,9 @@ let driver: Driver | undefined;
  */
 let active: ComputerTool | undefined;
 
-const enabled = () => process.env.JADE_COMPUTER === "1" && process.platform === "win32";
+const platform = currentPlatform();
+const enabled = () => process.env.JADE_COMPUTER === "1" && platform !== undefined;
+const DRIVERS: Record<Platform, () => Driver> = { windows: windowsDriver, macos: macosDriver, linux: linuxDriver };
 
 export default definePlugin({
   process(ctx) {
@@ -80,7 +87,7 @@ export default definePlugin({
         fn: (s) => (repliesThisTurn(s.messages) >= (control.wrapUp ? 1 : MAX_ROUNDS) ? { decision: "deny" } : { decision: "abstain" }),
       });
       // computer 模式的子会话：computer 工具，系统提示词里别的插件的段落全部去掉（核心的委派说明和 SYSTEM 在这之后才加，见 spawn 的 system）
-      const tool = computerTool({ driver: () => (driver ??= windowsDriver()), available });
+      const tool = computerTool({ driver: () => (driver ??= DRIVERS[platform!]()), available, platform });
       ctx.kernel.tool(tool);
       active = tool;
       await ctx.effect(() => () => {
@@ -107,10 +114,11 @@ export default definePlugin({
     ctx.kernel.tool(
       useComputerTool({
         available,
+        platform,
         spawn: async (ref, signal, control) => {
           opening.set(ref.eventId, control);
           try {
-            return await ctx.session.spawn({ parent: ref, signal, label: "computer", system: SYSTEM, tools: (t) => t.name === "computer", ...(provider ? { provider } : {}) });
+            return await ctx.session.spawn({ parent: ref, signal, label: "computer", system: systemPrompt(platform), tools: (t) => t.name === "computer", ...(provider ? { provider } : {}) });
           } finally {
             opening.delete(ref.eventId);
           }
