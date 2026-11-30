@@ -443,6 +443,13 @@ export function explainSteps(input: unknown, view: Look | undefined): string {
  * 截图一省略它就以为自己没看过，把六个会话来回看了五遍，五分钟里一条消息也没发。所以这里提醒它：记下的东西在回复的正文里
  */
 const OMITTED = "(older screenshot and element list removed; only what you wrote in your replies is left of it)";
+/**
+ * 换掉旧截图时，最近这么多屏读到的文字留着（每屏最多 MAX_TEXT_CHARS，约 400 token）。只靠子会话自己记笔记不够：
+ * chat 评测里它记下了答案，但没记"这个会话没用"，截图一省略就忘了看过哪些，在 4 个无关会话之间来回点了 26 次。
+ * 截图和带编号的列表过时了、也贵，照样省；文字是那一屏上写着什么，不会因为过时而误导，前面的 "Done: …" 说了是哪一步之后的
+ */
+export const KEEP_TEXTS = 8;
+const OMITTED_KEEP_TEXT = "(older screenshot and element list removed; the text that screen showed:)";
 
 /**
  * 投影（I-4）：只有最近 keep 次回复的 computer 结果带截图和控件列表（还有单步之后的提醒），更早的换成一句话，"Done: …" 这类文字留着。
@@ -450,12 +457,23 @@ const OMITTED = "(older screenshot and element list removed; only what you wrote
  * 一次回复里调用了几次 computer 时（模型常把填一张表单拆成几次调用），只有最后一次的截图留着：前面几次的截图模型本来就没看过。
  * 只动工具结果里本工具产生的块，模型的输出不碰（I-6）。没有要省的时原样返回同一个数组。
  */
-export function elideOldLooks(messages: readonly Message[], keep: number): Message[] {
+export function elideOldLooks(messages: readonly Message[], keep: number, keepTexts = 0): Message[] {
   const isLook = (b: Block) =>
     b.origin.by === "tool" &&
     b.origin.name === "computer" &&
     (b.kind === "image" || (b.kind === "text" && (b.text.startsWith(LIST_HEAD) || b.text === ONE_STEP_NOTE)));
-  const note: Block = { kind: "text", text: OMITTED, origin: { by: "tool", name: "computer" }, trust: "trusted" };
+  const plain: Block = { kind: "text", text: OMITTED, origin: { by: "tool", name: "computer" }, trust: "trusted" };
+  /** 省略这些块时换上的：留文字的话是那一屏的文字（和原来的列表一样是 untrusted），没有文字就是那句话 */
+  const replace = (blocks: readonly Block[], withText: boolean): Block[] => {
+    if (withText) {
+      for (const b of blocks) {
+        if (b.kind !== "text" || !isLook(b)) continue;
+        const at = b.text.indexOf(`${TEXT_HEAD}\n`);
+        if (at >= 0) return [{ kind: "text", text: `${OMITTED_KEEP_TEXT}\n${b.text.slice(at + TEXT_HEAD.length + 1)}`, origin: b.origin, trust: b.trust }];
+      }
+    }
+    return [plain];
+  };
   // 每处截图的位置，按时间顺序：[消息, 工具结果的下标]；下标 -1 是直接放在消息里的（use_computer 交任务时附的第一张）
   const at: [number, number][] = [];
   messages.forEach((m, i) => {
@@ -469,17 +487,18 @@ export function elideOldLooks(messages: readonly Message[], keep: number): Messa
   const drop = at.filter((p) => !kept.has(p));
   if (!drop.length) return messages as Message[];
   const out = [...messages];
-  for (const [i, j] of drop) {
+  drop.forEach(([i, j], n) => {
+    const withText = n >= drop.length - keepTexts;
     if (j < 0) {
-      const content = out[i]!.content.filter((c) => !isLook(c));
-      out[i] = { ...out[i]!, content: [...content, note] };
-      continue;
+      const all = out[i]!.content;
+      out[i] = { ...out[i]!, content: [...all.filter((c) => !isLook(c)), ...replace(all, withText)] };
+      return;
     }
     const content = [...out[i]!.content];
     const b = content[j] as Extract<Block, { kind: "tool_result" }>;
-    content[j] = { ...b, content: [...b.content.filter((c) => !isLook(c)), note] };
+    content[j] = { ...b, content: [...b.content.filter((c) => !isLook(c)), ...replace(b.content, withText)] };
     out[i] = { ...out[i]!, content };
-  }
+  });
   return out;
 }
 

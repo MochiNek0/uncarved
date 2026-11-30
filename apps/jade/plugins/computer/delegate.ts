@@ -86,6 +86,7 @@ export const systemPrompt = (p: Platform = "windows") =>
   "To read text, use the screenshot, the element list and the text after it; never copy and paste to read or check text: " +
   "the clipboard is the user's, and pasting it can put their private text into a message box. " +
   `Only your latest ${KEEP_LOOKS === 2 ? "two" : KEEP_LOOKS} screenshots and element lists stay in view; older ones are removed, and your thinking from earlier turns is not kept. ` +
+  "For your recent screens the text they showed stays, after \"the text that screen showed\": read it there instead of going back to that screen. " +
   "So when a screen shows something you will need later (an answer, a time, a name, what a message says, that a place has nothing useful), " +
   "write it in the text of your reply, as a line starting with \"Noted:\", before the tool call. These notes stay; do not go back to a screen you have noted. " +
   "Do what the task asks and no more. Once its steps are done and the screenshot shows no error, report: many apps and pages give no clear success message, and that is fine. " +

@@ -500,8 +500,8 @@ describe("computer tool", () => {
 
 describe("elideOldLooks", () => {
   // 真的工具结果：每次调用一个 tool_result，内容是 computer 交回的块
-  async function history(n: number, input: Record<string, unknown> = { action: "wait", ms: 1 }): Promise<Message[]> {
-    const { run } = setup({ elements: FORM });
+  async function history(n: number, input: Record<string, unknown> = { action: "wait", ms: 1 }, texts?: string[]): Promise<Message[]> {
+    const { run } = setup({ elements: FORM, ...(texts ? { texts } : {}) });
     const out: Message[] = [];
     await run({ action: "screenshot" });
     for (let i = 0; i < n; i++) {
@@ -515,6 +515,23 @@ describe("elideOldLooks", () => {
     return out;
   }
   const kinds = (m: Message) => (m.content[0] as { content: Block[] }).content.map((b) => (b.kind === "text" ? b.text.split(/[\s:]/)[0] : b.kind));
+
+  test("the text of the most recent removed screens stays, without the screenshot and the numbered list", async () => {
+    const after = elideOldLooks(await history(4, undefined, ["Tom: Lunch on Friday?", "You: Sounds good."]), 2, 1);
+    const results = after.filter((m) => m.role === "user").map((m) => (m.content[0] as { content: Block[] }).content);
+    expect(results.map((c) => c.map((b) => (b.kind === "text" ? b.text.split(/[\s:]/)[0] : b.kind)))).toEqual([
+      ["Done", "(older"],
+      ["Done", "(older"],
+      ["Done", "image", "Elements"],
+      ["Done", "image", "Elements"],
+    ]);
+    expect((results[0]!.at(-1) as { text: string }).text).toBe("(older screenshot and element list removed; only what you wrote in your replies is left of it)");
+    expect((results[1]!.at(-1) as { text: string }).text).toBe(
+      "(older screenshot and element list removed; the text that screen showed:)\nTom: Lunch on Friday?\nYou: Sounds good.",
+    );
+    // 留下的文字和原来的列表一样是屏幕上的内容，不可信
+    expect(results[1]!.at(-1)!.trust).toBe("untrusted");
+  });
 
   test("only the latest results keep their screenshot and element list; older ones keep what was done", async () => {
     const before = await history(4);
