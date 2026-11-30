@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { computerTool, describeElement, elideOldLooks, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
+import { computerTool, describeElement, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, type Driver, type Element, type Settled } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
@@ -14,7 +14,7 @@ import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean };
+type Opts = { title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail" };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -68,6 +68,14 @@ function fakeDriver(opts: Opts = {}) {
       if (opts.elements === "fail") throw new Error("UI Automation timed out");
       return (clicked && opts.opened) || (opts.elements ?? []);
     },
+    ...(opts.texts
+      ? {
+          async texts() {
+            if (opts.texts === "fail") throw new Error("UI Automation timed out");
+            return opts.texts ?? [];
+          },
+        }
+      : {}),
     close() {},
   };
   return { calls, settles, driver };
@@ -557,6 +565,38 @@ describe("elideOldLooks", () => {
   test("returns the same messages when there is nothing to omit", async () => {
     const before = await history(2);
     expect(elideOldLooks(before, 2)).toBe(before);
+  });
+});
+
+describe("visible text", () => {
+  const at = { x: 0, y: 0, width: 10, height: 10 };
+  test("drops text that is an element's name or value, and repeats; keeps text that is only part of one; squashes white space", () => {
+    const els: Element[] = [
+      { role: "button", name: "Send", ...at },
+      { role: "listitem", name: "Project Falcon\nRavi: I'll share the agenda", ...at },
+      { role: "edit", name: "Message", value: "draft text", ...at },
+    ];
+    const texts = ["Project Falcon", "Send", "draft  text", "Ravi: moved to\n 2:10 PM", "Ravi: moved to 2:10 PM", "  ", "Sara: Got it"];
+    expect(visibleText(texts, els)).toEqual(["Project Falcon", "Ravi: moved to 2:10 PM", "Sara: Got it"]);
+  });
+
+  test("goes after the element list in the same block, so it is omitted with it", async () => {
+    const { driver } = fakeDriver({ elements: [{ role: "button", name: "Send", ...at }], texts: ["Ravi: moved to 2:10 PM", "Send"] });
+    const look = await computerTool({ driver: () => driver }).firstLook(new AbortController().signal);
+    const list = look.filter((b) => b.kind === "text" && b.text.startsWith("Elements"));
+    expect(list).toHaveLength(1);
+    const t = (list[0] as Extract<Block, { kind: "text" }>).text;
+    expect(t).toContain('[1] button "Send"');
+    expect(t.split("\n").slice(-2)).toEqual(["Text in the window, top to bottom (to read; not clickable by number):", "Ravi: moved to 2:10 PM"]);
+  });
+
+  test("a driver that cannot read text still gives the element list; text alone still gets the block", async () => {
+    const failing = fakeDriver({ elements: [{ role: "button", name: "Send", ...at }], texts: "fail" }).driver;
+    const a = await computerTool({ driver: () => failing }).firstLook(new AbortController().signal);
+    expect(a.some((b) => b.kind === "text" && b.text.startsWith("Elements") && !b.text.includes("Text in the window"))).toBe(true);
+    const only = fakeDriver({ texts: ["Hello"] }).driver;
+    const b = await computerTool({ driver: () => only }).firstLook(new AbortController().signal);
+    expect(b.some((x) => x.kind === "text" && x.text.startsWith("Elements") && x.text.endsWith("not clickable by number):\nHello"))).toBe(true);
   });
 });
 

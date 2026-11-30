@@ -40,6 +40,12 @@ const MAX_ELEMENTS = 80;
 /** 文档区域的内容最多给这么多个字符（驱动读开头 200 个） */
 const DOC_CHARS = 200;
 /**
+ * 控件列表后面附上窗口里看得见的文字，最多这么多个字符（约 400 token）。chat 评测里消息正文只在截图上，
+ * 控件列表只有会话列表的一行预览（设计文档 5.4 第 10a 项）
+ */
+const MAX_TEXT_CHARS = 1500;
+const TEXT_HEAD = "Text in the window, top to bottom (to read; not clickable by number):";
+/**
  * 只做了一步的调用之后，附在结果里的提醒。主会话交任务时常写"一次点一个""每点一下页面可能会变""报告每一步之后的样子"，
  * deepseek 照任务原文做，压过系统提示词和任务末尾的 HOW_TO_WORK（评测台 numbers 6 次里 2 次一次点一个圆圈，12 轮）。
  * 放在工具结果里，是离它下一次决定最近的地方。scroll、move、wait 之后本来就要看，不提醒
@@ -170,7 +176,23 @@ interface Point {
 }
 
 /** 最近一次截图，连同那时前台窗口的标题和控件 */
-export type Look = Screen & { elements: Element[]; title?: string };
+export type Look = Screen & { elements: Element[]; title?: string; texts?: string[] };
+
+/**
+ * 驱动读到的文字里去掉和控件的名字、内容一样的（网页里链接、按钮上的字常常还是一个单独的 Text 控件）和紧挨着重复的，导出给测试。
+ * 只去掉一样的，不去掉包含在里面的：聊天页右边的标题 "Project Falcon" 也在左边列表项的名字里，去掉了就看不出开着的是哪个会话
+ */
+export function visibleText(texts: readonly string[], elements: readonly Element[]): string[] {
+  const squash = (s: string) => s.replace(/\s+/g, " ").trim();
+  const shown = new Set(elements.flatMap((e) => [e.name, e.value ?? ""]).map(squash));
+  const out: string[] = [];
+  for (const raw of texts) {
+    const t = squash(raw);
+    if (!t || t === out.at(-1) || shown.has(t)) continue;
+    out.push(t);
+  }
+  return out;
+}
 
 const STEP_PROPERTIES = {
   action: { type: "string", enum: [...STEPS] },
@@ -508,16 +530,25 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       if (err instanceof StoppedError) throw err;
       signal.throwIfAborted();
     }
-    return { ...screen, elements, ...(title ? { title } : {}) };
+    let texts: string[] = [];
+    try {
+      if (d.texts) texts = visibleText(await d.texts(MAX_TEXT_CHARS, signal), elements);
+    } catch (err) {
+      if (err instanceof StoppedError) throw err;
+      signal.throwIfAborted();
+    }
+    return { ...screen, elements, ...(title ? { title } : {}), ...(texts.length ? { texts } : {}) };
   }
 
   /** 交给模型的截图和控件列表 */
   const shown = (intro: string, l: Look): Block[] => {
     const list = l.elements.map((e, i) => describeElement(e, i + 1, l)).join("\n");
+    // 文字和列表放在同一块里：旧的随列表一起省略
+    const texts = l.texts?.length ? `${list ? "\n\n" : ""}${TEXT_HEAD}\n${l.texts.join("\n")}` : "";
     return [
       text(`${intro} Screen now (${l.shotWidth}x${l.shotHeight}):`),
       image(l),
-      ...(list ? [text(`${LIST_HEAD}${l.title ? ` ${JSON.stringify(l.title.slice(0, 80))}` : ""} (click one with element: <number>):\n${list}`)] : []),
+      ...(list || texts ? [text(`${LIST_HEAD}${l.title ? ` ${JSON.stringify(l.title.slice(0, 80))}` : ""} (click one with element: <number>):\n${list}${texts}`)] : []),
     ];
   };
 

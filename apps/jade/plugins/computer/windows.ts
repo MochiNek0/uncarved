@@ -285,6 +285,40 @@ public static class JadeComputer {
     return sb.ToString();
   }
 
+  // 前台窗口里看得见的文字（Text 控件：网页的段落、聊天记录、标签），按控件树的顺序，合计最多 maxChars 个字符。
+  // 回复 "OK 文字 文字 ..."，每段是 base64 的 UTF-8（截到 DOC_CHARS）。和控件名重复的由 TS 那边去掉
+  static Condition textCond;
+  static CacheRequest textCache;
+  static string Texts(int maxChars) {
+    IntPtr h = GetForegroundWindow();
+    if (h == IntPtr.Zero) return "OK";
+    if (textCond == null) {
+      textCond = new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text), new PropertyCondition(AutomationElement.IsOffscreenProperty, false));
+      textCache = new CacheRequest();
+      textCache.Add(AutomationElement.NameProperty);
+      textCache.Add(AutomationElement.BoundingRectangleProperty);
+    }
+    var root = AutomationElement.FromHandle(h);
+    if (seen.Add(h.ToInt64())) Thread.Sleep(300);
+    AutomationElementCollection found;
+    using (textCache.Activate()) found = root.FindAll(TreeScope.Descendants, textCond);
+    var mon = MonitorRect(MonitorFromWindow(h, 1));
+    var sb = new StringBuilder("OK");
+    int total = 0;
+    foreach (AutomationElement e in found) {
+      var r = (System.Windows.Rect)e.GetCachedPropertyValue(AutomationElement.BoundingRectangleProperty);
+      if (r.IsEmpty || r.Width < 2 || r.Height < 2) continue;
+      double cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
+      if (cx < mon.Left || cy < mon.Top || cx >= mon.Right || cy >= mon.Bottom) continue;
+      var name = ((string)e.GetCachedPropertyValue(AutomationElement.NameProperty) ?? "").Trim();
+      if (name.Length == 0) continue;
+      total += Math.Min(name.Length, DOC_CHARS);
+      if (total > maxChars) break;
+      sb.Append(' ').Append(B64(name));
+    }
+    return sb.ToString();
+  }
+
   // 从这个点上的控件往外找第一个能上下滚的区域，滚到 pct（0 或 100）。回复 "OK 滚到的百分比"
   static string ScrollTo(int x, int y, double pct) {
     var e = AutomationElement.FromPoint(new System.Windows.Point(x, y));
@@ -308,6 +342,7 @@ public static class JadeComputer {
     var a = line.Split(' ');
     if (a[0] == "shot") return Shot(int.Parse(a[1]), a.Length > 2 ? int.Parse(a[2]) : 0);
     if (a[0] == "elements") return Elements(int.Parse(a[1]));
+    if (a[0] == "texts") return Texts(int.Parse(a[1]));
     if (a[0] == "settle") return Settle(int.Parse(a[1]), int.Parse(a[2]), a.Length > 3 && a[3] == "1", a.Length > 4 ? long.Parse(a[4]) : 0);
     if (a[0] == "fg") return "OK " + GetForegroundWindow().ToInt64();
     if (a[0] == "title") {
@@ -429,6 +464,7 @@ export function windowsDriver(): Driver {
   return helperDriver({
     name: "PowerShell helper",
     readyMs: 30_000,
+    texts: true,
     async start() {
       const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64");
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {

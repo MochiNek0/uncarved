@@ -86,6 +86,11 @@ export interface Driver {
   title(signal: AbortSignal): Promise<string>;
   /** 前台窗口里能操作的控件，按界面上的顺序，最多 max 个 */
   elements(max: number, signal: AbortSignal): Promise<Element[]>;
+  /**
+   * 前台窗口里看得见的文字（网页段落、聊天记录、标签），按界面上的顺序，合计最多 maxChars 个字符。
+   * 截图会被省略、控件列表只有能操作的东西，读消息这类任务要靠它（见设计文档 5.4 第 10a 项）。只有 Windows 的驱动有
+   */
+  texts?(maxChars: number, signal: AbortSignal): Promise<string[]>;
   close(): void;
 }
 
@@ -126,6 +131,8 @@ export interface HelperOptions {
   readyMs: number;
   /** key 命令的参数：Windows 换成虚拟键码，别的平台直接给键名 */
   keyArgs?(keys: string[]): string[];
+  /** 辅助进程认得 texts 命令 */
+  texts?: boolean;
 }
 
 const COMMAND_MS = 15_000;
@@ -135,6 +142,7 @@ const COMMAND_MS = 15_000;
  * OK ...、ERR 原因，或者 STOP（急停：鼠标在左上角，没执行）。命令：
  *   shot 长边 质量           → OK 宽 高 缩小后的宽 高 左 上 base64
  *   elements 最多几个        → OK 控件 控件 ...（见 parseElements）
+ *   texts 最多几个字符       → OK base64 base64 ...（只有 HelperOptions.texts 时才发）
  *   settle 最少 最多 0|1 避开的窗口 → OK 毫秒 停下来(1|0) 变过(1|0)
  *   fg                       → OK 前台窗口的编号
  *   title                    → OK base64
@@ -243,6 +251,16 @@ export function helperDriver(opts: HelperOptions): Driver {
     async elements(max, signal) {
       return parseElements(await run(`elements ${max}`, signal));
     },
+    ...(opts.texts
+      ? {
+          async texts(maxChars: number, signal: AbortSignal) {
+            return (await run(`texts ${maxChars}`, signal))
+              .split(" ")
+              .slice(1)
+              .map((b) => Buffer.from(b, "base64").toString("utf8"));
+          },
+        }
+      : {}),
     close: kill,
   };
 }
