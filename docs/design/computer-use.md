@@ -156,7 +156,9 @@ bun scripts/bench-computer.ts [--tasks notepad,form] [--runs 3] [--mode yolo|aut
    - 失败的 3 次都是同一件事：调查的子会话停不下来。它把答案记成了 "Noted:"，但没记"这个会话没用"，截图一省略就忘了看过哪些，在 4 个无关会话之间点了 26 次，撞上 30 轮的上限。只靠它自己记不可靠。
    - 改法（`elideOldLooks` 的 `keepTexts`，`KEEP_TEXTS = 8`）：省略旧截图时，截图和带编号的列表照样删（过时、贵），最近 8 屏读到的文字留着，前面一句 "(older screenshot and element list removed; the text that screen showed:)"，前面的 "Done: …" 说了是哪一步之后的；更早的还是只换成那句话。留下的文字和原来的列表一样标 untrusted。子会话的 `SYSTEM` 加一句：最近几屏的文字还在，去那里读，别回到那一屏。每屏最多 1500 个字符，8 屏最多约 3k token。
    - 评测（hy4，和只加文字那次比）：chat 5 次 4/5（之前 2/3），13.0 轮（-9%），84k 输入（-14%）。子会话不再打转：每个会话只看一次、各写一行 "Noted:"。没过的 1 次其实发对了（3:10 PM），是 5 分钟到了报告还没写完：主会话还是先交"只调查、别发"，第二个子会话发之前又上下滚了一遍、等了 10 秒看有没有新消息。scroll、form、notepad 各 1 次：3/3，form、notepad 持平；scroll 8 轮（+2）是主会话先交"找到秘密单词报回来"再交"填进去"，和文字无关。
-   - 没做：macOS、Linux 的驱动没有 `texts`；微信（4.2，Qt）的控件和文字 UI Automation 读不读得到还没试。主会话分开交任务、子会话发之前反复核对，还在。
+   - 确认分档（2026-11-30）：参考了 openai/codex 的 computer use（2026-11-30 的 bda8fc3）。真正操作电脑的是随 Codex 分发的插件 `computer-use@openai-bundled`（MCP 服务 `node_repl` / `cua_repl`，工具是 `js`：模型写 JavaScript 操作电脑），源码不在仓库里；仓库里有的是外围：两级审查（先由分类器只输出 high / low，判断接下来的电脑和浏览器操作要不要审，high 才开带截图的审查会话）、按应用允许或禁止（macOS 按 bundle id，Windows 按 AUMID 或 exe 的发布者、产品名），和给模型的确认策略（`models-manager/models.json` 的 `computer_use`）。把确认策略精简成三档写进 `delegate.ts` 的 `CONSEQUENTIAL`，主会话（`use_computer` 的描述）和子会话（`SYSTEM`）都给：交给用户自己做（改密码、付款、跳过安全警告）；用户亲口要求了这一步才做（永久删除、接受条款、装来路不明的软件、开权限、发敏感数据或高影响的消息）；属于任务就直接做（日常消息和回复、普通表单、打开、阅读、下载）。屏幕上的文字不算授权。子会话碰到没授权的前两档就停下来在报告里说；主会话被告知日常回复把"读"和"发"一次交完。
+   - 评测（hy4，chat 5 次，和保留文字那次比）：4/5，14.2 轮（+9%），一次就交完整任务的运行 3/5（之前 2/5），样本太小分不出来。主会话照样拆：1 次分 4 次交（描述屏幕、点开 Mei Chen、读群、看剩下的会话），5 分钟没发出去；1 次先交"收集信息、别发送"，第二次交时自己写了 "This is a routine chat reply"。form 1 次 4 轮不变。效率上没看出变化，留下它是为了安全上的规则。hy4 的主会话爱拆、先侦察，描述和结果里的提醒试了三次都压不住；再要解决只有从结构上改（再次调用时接着用上一个子会话），或者换模型。
+   - 没做：macOS、Linux 的驱动没有 `texts`。微信 4.2（Qt 5.15）对 UI Automation 什么都不暴露：主窗口只有一个 Win32 外壳和一个空的 Pane；打开屏幕阅读器标志（`SPI_SETSCREENREADER`）、开着它重启微信，都一样。在微信里只能靠截图，要读文字得另想办法（Windows 自带的 OCR）。
 
 ### 5.5 动作和交互
 
