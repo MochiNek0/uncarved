@@ -19,6 +19,9 @@ export const USE_COMPUTER = "use_computer";
  */
 export const MAX_ROUNDS = 30;
 
+/** 子会话里带截图和控件列表的 computer 结果只留最近这么多个，更早的省略（tool.ts 的 elideOldLooks）；系统提示词里也这么告诉它 */
+export const KEEP_LOOKS = 2;
+
 /** 用完轮数还没写报告时追加的消息 */
 export const WRAP_UP =
   "You have used all your turns. Do not call the computer tool again: write your report now, " +
@@ -80,6 +83,9 @@ export const systemPrompt = (p: Platform = "windows") =>
   "The tool already waits after every step until the window stops changing; add a wait only after starting an app or loading a page. " +
   "The task comes with a screenshot and the element list of the screen as it is now: act on it right away instead of taking another screenshot first. " +
   "Prefer element numbers from the list over coordinates. " +
+  `Only your latest ${KEEP_LOOKS === 2 ? "two" : KEEP_LOOKS} screenshots and element lists stay in view; older ones are removed, and your thinking from earlier turns is not kept. ` +
+  "So when a screen shows something you will need later (an answer, a time, a name, what a message says, that a place has nothing useful), " +
+  "write it in the text of your reply, as a line starting with \"Noted:\", before the tool call. These notes stay; do not go back to a screen you have noted. " +
   "Do what the task asks and no more. Once its steps are done and the screenshot shows no error, report: many apps and pages give no clear success message, and that is fine. " +
   "Do not double-check in other ways (opening other programs, a terminal, a page's source, a search bar, refreshing), and do not tidy up windows afterwards. " +
   "When you are done, or cannot go on, reply with a short report: what you did, " +

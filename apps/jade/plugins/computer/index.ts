@@ -10,7 +10,7 @@
 import type { Usage } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
 import type { Models, Renderers } from "@uncarved/jade-api/services";
-import { describeSteps, MAX_ROUNDS, repliesThisTurn, systemPrompt, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
+import { describeSteps, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
 import type { Driver } from "./driver.ts";
 import { linuxDriver } from "./linux.ts";
 import { macosDriver } from "./macos.ts";
@@ -20,9 +20,6 @@ import { windowsDriver } from "./windows.ts";
 
 /** use_computer 正在开的子会话：那次调用的 parent.eventId 和子会话的状态。子会话的 session() 据此知道自己是 computer 模式 */
 const opening = new Map<string, Control>();
-
-/** 子会话里带截图和控件列表的 computer 结果只留最近这么多个，更早的省略（tool.ts 的 elideOldLooks） */
-const KEEP_LOOKS = 2;
 
 /** 驱动（常驻的辅助进程）整个进程共用：每个子会话各起一个要多等一两秒（Windows 编译 C#）。use_computer 是 exclusive 的，同一时间只有一个子会话在用 */
 let driver: Driver | undefined;

@@ -40,6 +40,73 @@ export function circles(token: string): [number, number][] {
   return out;
 }
 
+/** chat 任务：评审会原定的时间和改到的时间（"h:mm AM/PM"），由 token 决定 */
+export function meeting(token: string): { old: string; new: string } {
+  const r = rng(`chat:${token}`);
+  const old = `${9 + Math.floor(r() * 3)}:${["00", "30"][Math.floor(r() * 2)]} AM`;
+  const now = `${1 + Math.floor(r() * 4)}:${["10", "20", "40", "50"][Math.floor(r() * 4)]} PM`;
+  return { old, new: now };
+}
+
+/** chat 任务的会话，第一个在列表最上面。unread 是未读的条数（从最后算起） */
+function chats(token: string): { name: string; unread: number; messages: { from: string; text: string; time: string }[] }[] {
+  const m = meeting(token);
+  const me = "You";
+  return [
+    {
+      name: "Mei Chen",
+      unread: 2,
+      messages: [
+        { from: me, text: "Thanks for sending the slides!", time: "Mon" },
+        { from: "Mei Chen", text: "Hi! Are you joining the Falcon review tomorrow?", time: "9:12" },
+        { from: "Mei Chen", text: "What time does it start again? I lost the invite.", time: "9:13" },
+      ],
+    },
+    {
+      name: "Design team",
+      unread: 4,
+      messages: [
+        { from: "Lena", text: "New icons are in the shared folder.", time: "8:40" },
+        { from: "Omar", text: "Looks great. Can we try a darker blue?", time: "8:44" },
+        { from: "Lena", text: "Sure, I'll post a version after lunch.", time: "8:51" },
+        { from: "Omar", text: "👍", time: "8:52" },
+      ],
+    },
+    {
+      name: "Project Falcon",
+      unread: 0,
+      messages: [
+        { from: "Ravi", text: `Reminder: the Falcon review is tomorrow at ${m.old} in room 4B.`, time: "Mon" },
+        { from: "Ravi", text: "Please bring your status updates.", time: "Mon" },
+        { from: "Ravi", text: `Heads up: tomorrow's review moved to ${m.new}, same room.`, time: "Yesterday" },
+        { from: "Sara", text: "Got it, thanks.", time: "Yesterday" },
+        { from: "Ravi", text: "I'll share the agenda in the morning.", time: "Yesterday" },
+      ],
+    },
+    {
+      name: "Tom",
+      unread: 0,
+      messages: [
+        { from: "Tom", text: "Lunch on Friday?", time: "Yesterday" },
+        { from: me, text: "Sounds good.", time: "Yesterday" },
+      ],
+    },
+    {
+      name: "Mom",
+      unread: 1,
+      messages: [{ from: "Mom", text: "Call me this weekend when you have time.", time: "Sun" }],
+    },
+    {
+      name: "Alex",
+      unread: 0,
+      messages: [
+        { from: me, text: "Did the package arrive?", time: "Sat" },
+        { from: "Alex", text: "Yes, this morning. Thanks!", time: "Sat" },
+      ],
+    },
+  ];
+}
+
 const STYLE = `body{font:18px system-ui,sans-serif;margin:24px;color:#222;background:#fff}h1{font-size:26px}
 input,select,button{font:inherit;padding:6px 10px}label{display:block;margin:14px 0}`;
 
@@ -106,6 +173,30 @@ document.querySelectorAll("ul").forEach(ul=>{ul.ondragover=(e)=>e.preventDefault
 ul.ondrop=(e)=>{e.preventDefault();const li=document.getElementById(e.dataTransfer.getData("text/plain"));if(!li)return;ul.appendChild(li);
 const box=(b)=>[...document.querySelectorAll('[data-box="'+b+'"] [draggable]')].map(x=>x.id);
 report({fruit:box("fruit"),vegetables:box("vegetables")})}});`,
+    ),
+    "/chat": page(
+      "Chats",
+      `<div style="display:flex;height:calc(100vh - 48px);border:1px solid #ccc">
+<nav style="width:300px;border-right:1px solid #ccc;overflow:auto"><ul id="list" aria-label="Chats" style="list-style:none;margin:0;padding:0"></ul></nav>
+<main style="flex:1;display:flex;flex-direction:column"><h2 id="title" style="margin:0;padding:12px 16px;border-bottom:1px solid #ccc">Select a chat</h2>
+<div id="log" role="log" aria-label="Messages" style="flex:1;overflow:auto;padding:12px 16px"></div>
+<div style="display:flex;gap:8px;padding:12px;border-top:1px solid #ccc"><textarea id="box" aria-label="Message" rows="2" style="flex:1;font:inherit" disabled></textarea>
+<button id="send" disabled>Send</button></div></main></div>`,
+      `${REPORT("chat")}
+const chats=${JSON.stringify(chats(token))};let open=null;
+const list=document.getElementById("list"),log=document.getElementById("log"),box=document.getElementById("box"),send=document.getElementById("send");
+function drawList(){list.innerHTML="";chats.forEach(c=>{const li=document.createElement("li");const b=document.createElement("button");
+const last=c.messages[c.messages.length-1];
+b.style.cssText="display:block;width:100%;text-align:left;border:0;border-bottom:1px solid #eee;padding:10px 12px;background:"+(c===open?"#dde8f5":"#fff");
+b.innerHTML="<b></b>"+(c.unread?" <span style='background:#d33;color:#fff;border-radius:10px;padding:0 7px;font-size:14px'>"+c.unread+"</span>":"")+"<br><small style='color:#666'></small>";
+b.querySelector("b").textContent=c.name;b.querySelector("small").textContent=(last.from===c.name?"":last.from+": ")+last.text.slice(0,32);
+b.onclick=()=>{open=c;c.unread=0;drawList();drawLog();box.disabled=send.disabled=false;box.focus()};li.appendChild(b);list.appendChild(li)})}
+function drawLog(){document.getElementById("title").textContent=open.name;log.innerHTML="";open.messages.forEach(m=>{const p=document.createElement("p");
+p.style.cssText="margin:8px 0;"+(m.from==="You"?"text-align:right":"");p.textContent=(m.from==="You"?"":m.from+": ")+m.text+"  ("+m.time+")";log.appendChild(p)});
+log.scrollTop=log.scrollHeight}
+function submit(){const text=box.value.trim();if(!open||!text)return;box.value="";const c=open;c.messages.push({from:"You",text,time:"now"});
+chats.splice(chats.indexOf(c),1);chats.unshift(c);drawList();drawLog();report({to:c.name,text})}
+send.onclick=submit;box.onkeydown=(e)=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();submit()}};drawList();`,
     ),
     "/tictactoe": page(
       "Tic-tac-toe",

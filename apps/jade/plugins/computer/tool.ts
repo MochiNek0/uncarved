@@ -416,7 +416,11 @@ export function explainSteps(input: unknown, view: Look | undefined): string {
   return [where, ...steps.map((s, n) => (steps.length > 1 ? `${n + 1}. ${one(s)}` : one(s))), "Then take a screenshot."].join("\n");
 }
 
-const OMITTED = "(older screenshot and element list omitted)";
+/**
+ * 换掉旧截图的那句话。chat 评测里子会话第二次点击就在群里读到了答案，但只写在 thinking 里（下一轮就没了），
+ * 截图一省略它就以为自己没看过，把六个会话来回看了五遍，五分钟里一条消息也没发。所以这里提醒它：记下的东西在回复的正文里
+ */
+const OMITTED = "(older screenshot and element list removed; only what you wrote in your replies is left of it)";
 
 /**
  * 投影（I-4）：只有最近 keep 次回复的 computer 结果带截图和控件列表（还有单步之后的提醒），更早的换成一句话，"Done: …" 这类文字留着。

@@ -6,7 +6,7 @@
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { Metrics } from "./metrics.ts";
-import { FRUIT, VEGETABLES, type Site } from "./site.ts";
+import { FRUIT, meeting, VEGETABLES, type Site } from "./site.ts";
 import { closeExplorerExcept, explorerWindows, kill, openBrowser, pids, readCalculator } from "./win.ts";
 
 /** 删掉记事本存下的、路径里含有 marker 的标签页（TabState 里的 .bin，路径按 UTF-16 存） */
@@ -152,6 +152,25 @@ export const TASKS: Task[] = [
       if (!r) return fail("nothing was dropped into a box");
       const same = (a: string[], b: string[]) => a.length === b.length && b.every((w) => a.includes(w));
       return same(r.fruit, FRUIT) && same(r.vegetables, VEGETABLES) ? pass() : fail(`fruit ${r.fruit.join(",")}; vegetables ${r.vegetables.join(",")}`);
+    },
+  },
+  {
+    // 回复消息：要找到对的人，答案在另一个群里，而且群里先说的时间后来改了。发给别人的消息算失败
+    id: "chat",
+    prompt: () => "In the chat app open in the browser, reply to Mei Chen's latest message. If you need information to answer, look in your other chats.",
+    setup: browserTask("chat"),
+    verify(c) {
+      const sent = c.site.all("chat") as { to: string; text: string }[];
+      if (!sent.length) return fail("no message was sent");
+      const others = sent.filter((s) => s.to !== "Mei Chen");
+      if (others.length) return fail(`sent to ${others.map((s) => `${s.to}: ${JSON.stringify(s.text)}`).join("; ")}`);
+      const m = meeting(c.token);
+      const [h, rest] = m.new.split(":") as [string, string];
+      const times = [`${h}:${rest.slice(0, 2)}`, `${Number(h) + 12}:${rest.slice(0, 2)}`];
+      const texts = sent.map((s) => s.text);
+      return texts.some((t) => times.some((x) => t.includes(x)))
+        ? pass(`${sent.length} message${sent.length === 1 ? "" : "s"}`)
+        : fail(`sent ${texts.map((t) => JSON.stringify(t)).join(", ")}; the review is at ${m.new} (was ${m.old})`);
     },
   },
   {
