@@ -159,6 +159,47 @@ export interface UseComputerOptions {
   usage?(toolUseId: string, usage: Usage): void;
 }
 
+/** 带给下一个子会话的前情最多这么多个字符（约 1k token），超出时去掉最早的 */
+export const MAX_EARLIER_CHARS = 4000;
+
+/** 一个跑完的子会话留下的：交给它的任务、它记的 "Noted:"、它的报告 */
+export interface Earlier {
+  task: string;
+  notes: string[];
+  report: string;
+}
+
+/**
+ * 同一轮里再次调用 use_computer 时，接在任务前面交给新子会话的前情。主会话常把一件事拆开交（先"只调查、别发送"，再"发"；
+ * 先"描述屏幕"，再做），描述和结果里的提醒试了三次都压不住（设计文档 5.4 第 10a 项）。拆开交本身只多主会话一轮；
+ * 贵的是新子会话什么都不知道，把前一个看过的屏幕再看一遍。带上前一个记下的和报告，它就接着做。导出给测试
+ */
+export function earlierText(earlier: readonly Earlier[]): string {
+  const clip = (t: string, n: number) => (t.length > n ? `${t.slice(0, n)}…` : t);
+  const parts = earlier.map(
+    (e, i) =>
+      `Sub-agent ${i + 1} was asked: ${clip(e.task.replace(/\s+/g, " ").trim(), 300)}\n` +
+      (e.notes.length ? `${e.notes.join("\n")}\n` : "") +
+      `Its report: ${clip(e.report.trim(), 1500)}`,
+  );
+  while (parts.length > 1 && parts.join("\n\n").length > MAX_EARLIER_CHARS) parts.shift();
+  return (
+    "Earlier in this same request, other sub-agents already worked on this screen. What they noted and reported is still true " +
+    "unless the screenshot shows otherwise: build on it, and do not go back to read again what they already read.\n\n" +
+    parts.join("\n\n")
+  );
+}
+
+/** 子会话这一次写下的 "Noted:" 行（start 之后的回复里） */
+export function notedLines(messages: readonly Message[], start = 0): string[] {
+  return messages
+    .slice(start)
+    .flatMap((m) => (m.role === "assistant" ? m.content : []))
+    .flatMap((b) => (b.kind === "text" ? b.text.split("\n") : []))
+    .map((l) => l.trim())
+    .filter((l) => /^noted:/i.test(l));
+}
+
 const lastText = (s: ChildSession) => {
   for (let i = s.state.messages.length - 1; i >= 0; i--) {
     const m = s.state.messages[i]!;
@@ -169,8 +210,16 @@ const lastText = (s: ChildSession) => {
   return "";
 };
 
-export function useComputerTool(opts: UseComputerOptions): Tool {
+/** newTurn：主会话这一轮结束时调用（index.ts），之前子会话的前情不再带给下一轮的子会话 */
+export type UseComputerTool = Tool & { newTurn(): void };
+
+export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
+  /** 这一轮里跑完的子会话 */
+  let earlier: Earlier[] = [];
   return {
+    newTurn() {
+      earlier = [];
+    },
     name: USE_COMPUTER,
     description:
       "Hand a task on the user's screen (the display with the active window) to a sub-agent that sees the screen and uses the mouse and keyboard " +
@@ -247,7 +296,17 @@ export function useComputerTool(opts: UseComputerOptions): Tool {
         } catch (e) {
           if (ctx.signal.aborted) throw e;
         }
-        await turn(task, [...look, { kind: "text", text: howToWork(opts.platform), origin: { by: "runtime" }, trust: "trusted" }]);
+        // 前情放在任务前面；里面是前一个子会话从屏幕上读到、写下的，和屏幕上的文字一样算 untrusted
+        const before: Block[] = earlier.length ? [{ kind: "text", text: earlierText(earlier), origin: { by: "runtime" }, trust: "untrusted" }] : [];
+        await child.send({
+          kind: "message",
+          content: [
+            ...before,
+            { kind: "text", text: task, origin: { by: "runtime" }, trust: "trusted" },
+            ...look,
+            { kind: "text", text: howToWork(opts.platform), origin: { by: "runtime" }, trust: "trusted" },
+          ],
+        });
         // 轮数用完时最后一条回复通常只有工具调用：再要一次报告，否则主会话什么也拿不到
         if (!ctx.signal.aborted && !lastText(child)) {
           control.wrapUp = true;
@@ -259,6 +318,8 @@ export function useComputerTool(opts: UseComputerOptions): Tool {
         ctx.signal.removeEventListener("abort", forward);
         unsubscribe();
         report = lastText(child);
+        const notes = notedLines(child.state.messages);
+        if (report || notes.length) earlier.push({ task, notes, report });
         ref = await child.close().catch(() => undefined);
         opts.usage?.(ctx.toolUseId, used);
       }

@@ -108,8 +108,7 @@ export default definePlugin({
     if (!ctx.session.canSpawn) return;
     /** 跑完、还没记进日志的子会话用量，按 use_computer 调用的 toolUseId */
     const usage = new Map<string, Usage>();
-    ctx.kernel.tool(
-      useComputerTool({
+    const useComputer = useComputerTool({
         available,
         platform,
         spawn: async (ref, signal, control) => {
@@ -121,8 +120,8 @@ export default definePlugin({
           }
         },
         usage: (id, u) => void usage.set(id, u),
-      }),
-    );
+    });
+    ctx.kernel.tool(useComputer);
     // 子会话的用量记成本插件的事件（和 jade/task 的子 Agent 一样），界面据此计入会话用量；只能在 hook 里记
     ctx.kernel.hook({
       kind: "transform",
@@ -135,7 +134,13 @@ export default definePlugin({
         return undefined;
       },
     });
-    ctx.kernel.hook({ kind: "observe", point: "event", fn: (e) => void (e.type === "turn.ended" && usage.clear()) });
+    ctx.kernel.hook({ kind: "observe", point: "event", fn: (e) => {
+        if (e.type !== "turn.ended") return;
+        usage.clear();
+        // 前面子会话的前情只带给同一轮里的下一个：下一轮是用户的新请求，屏幕也可能变了
+        useComputer.newTurn();
+      },
+    });
     ctx.kernel.hook({
       kind: "transform",
       point: "context.build",

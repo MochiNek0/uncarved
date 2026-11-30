@@ -319,6 +319,25 @@ public static class JadeComputer {
     return sb.ToString();
   }
 
+  // OCR 用的图：前台窗口（裁到它所在的显示器）放大 scale 倍（Windows 的 OCR 认小字不准，界面上 12–14 px 的字放大以后好得多）。
+  // OCR 本身是 WinRT，Add-Type 编的 C# 引用不到，在 PowerShell 那边做（见 SCRIPT 的 ocr）
+  public static Bitmap OcrImage(double scale, out int left, out int top) {
+    IntPtr h = GetForegroundWindow();
+    var m = ActiveMonitor();
+    RECT r;
+    if (h == IntPtr.Zero || !GetWindowRect(h, out r)) r = m;
+    int x = Math.Max(m.Left, r.Left), y = Math.Max(m.Top, r.Top), w = Math.Min(m.Right, r.Right) - x, hh = Math.Min(m.Bottom, r.Bottom) - y;
+    if (w < 8 || hh < 8) { x = m.Left; y = m.Top; w = m.Right - m.Left; hh = m.Bottom - m.Top; }
+    left = x; top = y;
+    int sw = (int)Math.Round(w * scale), sh = (int)Math.Round(hh * scale);
+    using (var full = new Bitmap(w, hh, PixelFormat.Format24bppRgb)) {
+      using (var g = Graphics.FromImage(full)) g.CopyFromScreen(x, y, 0, 0, new Size(w, hh));
+      var big = new Bitmap(sw, sh, PixelFormat.Format24bppRgb);
+      using (var g = Graphics.FromImage(big)) { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(full, 0, 0, sw, sh); }
+      return big;
+    }
+  }
+
   // 从这个点上的控件往外找第一个能上下滚的区域，滚到 pct（0 或 100）。回复 "OK 滚到的百分比"
   static string ScrollTo(int x, int y, double pct) {
     var e = AutomationElement.FromPoint(new System.Windows.Point(x, y));
@@ -432,9 +451,61 @@ const SCRIPT = `
 $ErrorActionPreference = 'Stop'
 Add-Type -ReferencedAssemblies System.Drawing,UIAutomationClient,UIAutomationTypes,WindowsBase -TypeDefinition $env:JADE_COMPUTER_CS
 [JadeComputer]::Init()
+# OCR（Windows.Media.Ocr，Windows 10 起自带）：第一次用时才加载。按用户的语言建引擎（中文系统认中英文），装了的语言里没有时用第一个
+$ocrEngine = $null
+function Invoke-JadeAwait($op, [Type]$t) {
+  $task = $script:asTask.MakeGenericMethod($t).Invoke($null, @($op))
+  $task.Wait(-1) | Out-Null
+  $task.Result
+}
+function Invoke-JadeOcr([int]$maxChars) {
+  if ($null -eq $script:ocrEngine) {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+    $script:asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1' })[0]
+    $e = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    if ($null -eq $e) {
+      $lang = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Select-Object -First 1
+      if ($null -ne $lang) { $e = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang) }
+    }
+    if ($null -eq $e) { return 'ERR no OCR language is installed (Settings > Time & language > Language)' }
+    $script:ocrEngine = $e
+  }
+  $scale = 2.0
+  $left = 0; $top = 0
+  $bmp = [JadeComputer]::OcrImage($scale, [ref]$left, [ref]$top)
+  try {
+    $ms = New-Object System.IO.MemoryStream
+    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
+    $ms.Position = 0
+    $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
+    $dec = Invoke-JadeAwait ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $sb = Invoke-JadeAwait ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $res = Invoke-JadeAwait ($script:ocrEngine.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
+  } finally { $bmp.Dispose() }
+  $out = New-Object System.Text.StringBuilder 'OK'
+  $total = 0
+  foreach ($l in $res.Lines) {
+    $x1 = [double]::MaxValue; $y1 = [double]::MaxValue; $x2 = 0.0; $y2 = 0.0
+    foreach ($w in $l.Words) {
+      $b = $w.BoundingRect
+      $x1 = [Math]::Min($x1, $b.X); $y1 = [Math]::Min($y1, $b.Y); $x2 = [Math]::Max($x2, $b.X + $b.Width); $y2 = [Math]::Max($y2, $b.Y + $b.Height)
+    }
+    $t = $l.Text.Trim()
+    if ($t.Length -eq 0) { continue }
+    $total += $t.Length
+    if ($total -gt $maxChars) { break }
+    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($t))
+    [void]$out.Append(' ').Append([int]($left + $x1 / $scale)).Append('|').Append([int]($top + $y1 / $scale)).Append('|').Append([int](($x2 - $x1) / $scale)).Append('|').Append([int](($y2 - $y1) / $scale)).Append('|').Append($b64)
+  }
+  $out.ToString()
+}
 [Console]::Out.WriteLine('READY')
 while ($null -ne ($line = [Console]::In.ReadLine())) {
-  try { $r = [JadeComputer]::Run($line) } catch { $r = 'ERR ' + ($_.Exception.GetBaseException().Message -replace '\\s+', ' ') }
+  try {
+    if ($line.StartsWith('ocr ')) { $r = Invoke-JadeOcr ([int]$line.Substring(4)) } else { $r = [JadeComputer]::Run($line) }
+  } catch { $r = 'ERR ' + ($_.Exception.GetBaseException().Message -replace '\\s+', ' ') }
   [Console]::Out.WriteLine($r)
 }
 `;
@@ -465,6 +536,7 @@ export function windowsDriver(): Driver {
     name: "PowerShell helper",
     readyMs: 30_000,
     texts: true,
+    ocr: true,
     async start() {
       const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64");
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {

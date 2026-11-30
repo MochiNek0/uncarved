@@ -91,7 +91,33 @@ export interface Driver {
    * 截图会被省略、控件列表只有能操作的东西，读消息这类任务要靠它（见设计文档 5.4 第 10a 项）。只有 Windows 的驱动有
    */
   texts?(maxChars: number, signal: AbortSignal): Promise<string[]>;
+  /**
+   * 用系统的 OCR 读前台窗口（裁到它所在的显示器）里的文字，一行一个，带位置（和控件一样按虚拟桌面的物理像素），合计最多 maxChars 个字符。
+   * UI Automation 什么都读不到的窗口（微信 4.x 这类 Qt 程序、游戏）靠它读字。只有 Windows 的驱动有
+   */
+  ocr?(maxChars: number, signal: AbortSignal): Promise<OcrLine[]>;
   close(): void;
+}
+
+/** OCR 读到的一行 */
+export interface OcrLine {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** 解析 ocr 命令的回复：每行一段 x|y|w|h|文字（base64 的 UTF-8），导出给测试 */
+export function parseOcr(reply: string): OcrLine[] {
+  return reply
+    .split(" ")
+    .slice(1)
+    .filter(Boolean)
+    .map((part) => {
+      const [x, y, w, h, b64 = ""] = part.split("|");
+      return { text: Buffer.from(b64, "base64").toString("utf8"), x: +x!, y: +y!, width: +w!, height: +h! };
+    });
 }
 
 /** 用户把鼠标移到了左上角 */
@@ -133,6 +159,8 @@ export interface HelperOptions {
   keyArgs?(keys: string[]): string[];
   /** 辅助进程认得 texts 命令 */
   texts?: boolean;
+  /** 辅助进程认得 ocr 命令 */
+  ocr?: boolean;
 }
 
 const COMMAND_MS = 15_000;
@@ -143,6 +171,7 @@ const COMMAND_MS = 15_000;
  *   shot 长边 质量           → OK 宽 高 缩小后的宽 高 左 上 base64
  *   elements 最多几个        → OK 控件 控件 ...（见 parseElements）
  *   texts 最多几个字符       → OK base64 base64 ...（只有 HelperOptions.texts 时才发）
+ *   ocr 最多几个字符         → OK x|y|w|h|base64 ...（只有 HelperOptions.ocr 时才发，见 parseOcr）
  *   settle 最少 最多 0|1 避开的窗口 → OK 毫秒 停下来(1|0) 变过(1|0)
  *   fg                       → OK 前台窗口的编号
  *   title                    → OK base64
@@ -258,6 +287,13 @@ export function helperDriver(opts: HelperOptions): Driver {
               .split(" ")
               .slice(1)
               .map((b) => Buffer.from(b, "base64").toString("utf8"));
+          },
+        }
+      : {}),
+    ...(opts.ocr
+      ? {
+          async ocr(maxChars: number, signal: AbortSignal) {
+            return parseOcr(await run(`ocr ${maxChars}`, signal));
           },
         }
       : {}),

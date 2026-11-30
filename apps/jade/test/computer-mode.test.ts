@@ -2,8 +2,8 @@
 // 子会话里不真的操作屏幕：给 computer 一个超出范围的等待，它在碰驱动之前就报错。插件在 macOS、Linux 上也注册，但那里的驱动没法在测试里起（没有桌面、要编译 Swift），只在 Windows 上跑。
 
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import type { RuntimeNotice } from "uncarved";
-import { describeSteps, HOW_TO_WORK, LIMIT_NOTE, MAX_ROUNDS, SYSTEM, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
+import type { Block, Message, RuntimeNotice } from "uncarved";
+import { describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
 import { DELEGATION } from "../src/session.ts";
 import { cleanup, say, scriptedHost, textOf, use } from "./scripted-ui.ts";
 
@@ -125,6 +125,57 @@ describe("use_computer", () => {
     expect(await run(useComputerTool({ spawn, available: () => false }), { task: "x" })).toMatchObject({ isError: true });
     expect(spawned).toBe(0);
     expect(await run(useComputerTool({ spawn }), { task: "x" })).toMatchObject({ isError: true, content: "Could not start the computer sub-agent: no" });
+  });
+
+  /** 假的子会话：收到的消息记下来，每次回一段 reply 的文字 */
+  function fakeSpawn(replies: string[]) {
+    const sent: Block[][] = [];
+    const spawn = async () => {
+      const messages: Message[] = [];
+      const reply = replies.shift() ?? "done";
+      return {
+        id: "c",
+        state: { messages } as never,
+        async send(input: { kind: string; content?: Block[] }) {
+          sent.push(input.content ?? []);
+          messages.push({ role: "user", content: input.content ?? [] } as Message);
+          messages.push({ role: "assistant", content: [{ kind: "text", text: reply, origin: { by: "model" }, trust: "untrusted" }] } as Message);
+        },
+        subscribe: () => () => {},
+        abort() {},
+        close: async () => ({ sessionId: "c", seq: 1 }),
+      } as never;
+    };
+    return { sent, spawn };
+  }
+  const texts = (blocks: Block[]) => blocks.flatMap((b) => (b.kind === "text" ? [b.text] : []));
+
+  test("a second call in the same turn gets what the first sub-agent noted and reported, before the task; a new turn starts clean", async () => {
+    const { sent, spawn } = fakeSpawn(["Noted: Falcon group moved the review to 3:10 PM.\nNoted: Ops chat has nothing.\nI found the time; nothing sent.", "Sent.", "ok"]);
+    const tool = useComputerTool({ spawn });
+    await run(tool, { task: "Find the review time, do not send anything" });
+    expect(sent[0]!.some((b) => b.kind === "text" && b.text.startsWith("Earlier in this same request"))).toBe(false);
+    await run(tool, { task: "Reply to Mei Chen with the review time" });
+    const second = sent[1]!;
+    expect(second[0]).toMatchObject({ kind: "text", trust: "untrusted" });
+    const earlier = texts(second)[0]!;
+    expect(earlier).toContain("Sub-agent 1 was asked: Find the review time, do not send anything");
+    expect(earlier).toContain("Noted: Falcon group moved the review to 3:10 PM.\nNoted: Ops chat has nothing.");
+    expect(earlier).toContain("Its report: Noted: Falcon");
+    expect(texts(second)[1]).toBe("Reply to Mei Chen with the review time");
+    tool.newTurn();
+    await run(tool, { task: "Something else" });
+    expect(texts(sent[2]!)[0]).toBe("Something else");
+  });
+
+  test("notes are the Noted: lines of the replies; the earlier text drops the oldest sub-agents past the limit", () => {
+    const m = (role: "user" | "assistant", text: string) => ({ role, content: [{ kind: "text", text, origin: { by: "model" }, trust: "untrusted" }] }) as Message;
+    expect(notedLines([m("user", "Noted: not mine"), m("assistant", "Looking.\n  noted: a\nNoted: b"), m("assistant", "done")])).toEqual(["noted: a", "Noted: b"]);
+    const big = Array.from({ length: 5 }, (_, i) => ({ task: `task ${i}`, notes: [], report: "x".repeat(1400) }));
+    const t = earlierText(big);
+    expect(t.length).toBeLessThan(MAX_EARLIER_CHARS + 400);
+    expect(t).not.toContain("was asked: task 0");
+    expect(t).toContain("was asked: task 4");
   });
 
   test("describes a call in one line", () => {
