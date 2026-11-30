@@ -151,9 +151,13 @@ export function useComputerTool(opts: UseComputerOptions): Tool {
       "and do not ask it to observe, wait or verify after each action: it decides that itself, and every extra look costs a round trip. " +
       "Leave out phrases like \"take a screenshot first\", \"one at a time\", \"look at the screen after each click\" or \"things may move\"; " +
       "it already starts from a screenshot. " +
+      "You do not need to know what is on the screen before handing over a task: do not send a task that only looks and reports the layout " +
+      "(\"report what you see, do not click anything yet\") before the real one; hand over the goal right away and let the sub-agent look. " +
+      "For a game or anything that goes back and forth on screen, hand over the whole goal (\"win a game of tic-tac-toe as X\"), " +
+      "not one move per call: the sub-agent sees each response and plays on. " +
       "If the report shows something left to do, call again with what remains. " +
       "If it says the steps are done and the screen shows no error, take it as done: many apps and pages give no clear success message, " +
-      "so do not call again just to double-check.",
+      "and a second call only reads the same screen again, so do not call again to re-read, confirm or double-check what the report already says.",
     inputSchema: {
       type: "object",
       properties: { task: { type: "string", description: "complete instructions, including what to report back" } },
