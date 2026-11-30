@@ -65,6 +65,12 @@ const approvers = new Map<Approver, string>();
 const sessionChecks = new Map<string, (call: GatedToolCall) => boolean>();
 /** 打开着的会话：会话 id → 它现在的"总是允许"规则。子会话（子 Agent）照父会话的规则办：主会话里选过"总是允许"的，子 Agent 不再问 */
 const sessionRules = new Map<string, () => AllowRule[]>();
+/**
+ * 打开着的会话：会话 id → 把子会话里选的"在本会话里总是允许"加给它（再往上一直加到主会话）。
+ * 子会话一次任务开一个（use_computer、task）：只记在子会话里，下一个子会话又要问同样的调用。
+ * 只在这个进程里有效：父会话的日志要等它自己下次选"总是允许"时才一起记下
+ */
+const sessionAdders = new Map<string, (rules: readonly AllowRule[]) => void>();
 /** 会话 id → 用户的请求在哪些消息里：主会话是它自己的，子会话沿用父会话的（一直到主会话），auto 模式的审查用 */
 const sessionUserMessages = new Map<string, () => readonly Message[]>();
 /** 会话 id → jade/ask 记下的用户回答（ask_user 的 toolUseId → 回答）：子会话沿用父会话的，同 sessionUserMessages */
@@ -209,9 +215,15 @@ export default definePlugin({
       rules.decide(call, { mode: mode === "yolo" && call.tool.effect === "read" ? "yolo" : "readonly", rules: [...forever, ...logged, ...added, ...inherited()] }).decision === "allow";
     sessionChecks.set(id, check);
     sessionRules.set(id, saved);
+    const adopt = (rules: readonly AllowRule[]) => {
+      for (const r of rules) if (!added.some((a) => JSON.stringify(a) === JSON.stringify(r))) added.push(r);
+      if (parent) sessionAdders.get(parent)?.(rules);
+    };
+    sessionAdders.set(id, adopt);
     await ctx.effect(() => () => {
       if (sessionChecks.get(id) === check) sessionChecks.delete(id);
       if (sessionRules.get(id) === saved) sessionRules.delete(id);
+      if (sessionAdders.get(id) === adopt) sessionAdders.delete(id);
     });
 
     ctx.kernel.hook({
@@ -338,6 +350,8 @@ export default definePlugin({
       if (got?.cancelled) return { approved: false, answer: "deny", by: "terminal", stop: true };
       if (got?.answer === "always" && asked.mine) {
         added.push(...allow);
+        // 子会话里选的：父会话（一直到主会话）也照这条办，之后开的子会话不再问
+        if (parent) sessionAdders.get(parent)?.(allow);
         return { approved: true, answer: "always", by: got.by };
       }
       if (got?.answer === "forever" && asked.mine) {
