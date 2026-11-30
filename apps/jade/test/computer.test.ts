@@ -2,10 +2,11 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, computerTool, describeElement, ocrText, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
+import { blind, computerTool, describeElement, fitText, ocrText, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type Element, type Settled } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
+import { describeSteps } from "../plugins/computer/delegate.ts";
 import { LINUX_SOURCE } from "../plugins/computer/linux.ts";
 import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
 
@@ -402,6 +403,10 @@ describe("computer tool", () => {
     const r = await run({ actions: [{ action: "scroll", x: 10, y: 20, to: "bottom" }, { action: "scroll", x: 10, y: 20, to: "top" }] });
     expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["scrollto 20 40 bottom", "scrollto 20 40 top"]);
     expect(firstText(r)).toContain("scrolled to the bottom at (10, 20), scrolled to the top at (10, 20)");
+    // amount 和 to 一起给时按 to
+    calls.length = 0;
+    expect((await run({ action: "scroll", x: 10, y: 20, amount: 40, to: "bottom" })).isError).toBeFalsy();
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["scrollto 20 40 bottom"]);
   });
 
   test("after a scroll in a list, a click by number is not done", async () => {
@@ -423,7 +428,7 @@ describe("computer tool", () => {
 
   test("bad arguments are rejected before touching the screen", async () => {
     const { calls, run } = setup();
-    for (const input of [{}, { action: "drag" }, { action: "type" }, { action: "key", keys: "ctrl+nope" }, { action: "click", x: 1, y: 1, clicks: 4 }, { action: "scroll", x: 1, y: 1 }, { action: "scroll", x: 1, y: 1, to: "middle" }, { action: "scroll", x: 1, y: 1, to: "top", amount: 3 }, { action: "wait", ms: 20_000 }, { actions: [] }, { action: "key", keys: "a", actions: [{ action: "key", keys: "b" }] }, { actions: [{ action: "screenshot" }] }]) {
+    for (const input of [{}, { action: "drag" }, { action: "type" }, { action: "key", keys: "ctrl+nope" }, { action: "click", x: 1, y: 1, clicks: 4 }, { action: "scroll", x: 1, y: 1 }, { action: "scroll", x: 1, y: 1, to: "middle" }, { action: "wait", ms: 20_000 }, { actions: [] }, { action: "key", keys: "a", actions: [{ action: "key", keys: "b" }] }, { actions: [{ action: "screenshot" }] }]) {
       expect((await run(input)).isError).toBe(true);
     }
     expect(calls).toEqual([]);
@@ -451,6 +456,15 @@ describe("computer tool", () => {
     expect(r.isError).toBeFalsy();
     expect(calls).toEqual(["type hi", "key enter", "shot 1280 q80"]);
     expect((await run({ action: "actions" })).isError).toBe(true);
+  });
+
+  test("the list given as steps (sensenova) is taken as actions; both at once is an error", async () => {
+    const { calls, run } = setup();
+    const r = await run({ action: "actions", steps: [{ action: "type", text: "hi" }, { action: "key", keys: "enter" }] });
+    expect(r.isError).toBeFalsy();
+    expect(calls).toEqual(["type hi", "key enter", "shot 1280 q80"]);
+    expect((await run({ steps: [{ action: "type", text: "a" }], actions: [{ action: "type", text: "b" }] })).isError).toBe(true);
+    expect(describeSteps({ action: "actions", steps: [{ action: "click", element: 3 }, { action: "type", text: "x" }] })).toBe('click [3] → type "x"');
   });
 
   test("every step waits for the window to settle; a wait ends once a new window has appeared and settled", async () => {
@@ -622,6 +636,27 @@ describe("visible text", () => {
     const only = fakeDriver({ texts: ["Hello"] }).driver;
     const b = await computerTool({ driver: () => only }).firstLook(new AbortController().signal);
     expect(b.some((x) => x.kind === "text" && x.text.startsWith("Elements") && x.text.endsWith("not clickable by number):\nHello"))).toBe(true);
+  });
+});
+
+describe("fitText", () => {
+  const filler = (i: number) => `Paragraph ${i}. This text is here only to make the page long. Nothing in it matters for the task; keep scrolling.`;
+  test("text that fits is left alone", () => {
+    expect(fitText(["a", "b"], 100)).toEqual(["a", "b"]);
+  });
+  test("past the limit every line is clipped to the same length, so a short line after many long ones is still there", () => {
+    const texts = [...Array.from({ length: 16 }, (_, i) => filler(45 + i)), "The secret word is saddle.", ...Array.from({ length: 6 }, (_, i) => filler(i + 1))];
+    const out = fitText(texts, 1500);
+    expect(out).toHaveLength(texts.length);
+    expect(out).toContain("The secret word is saddle.");
+    expect(out.join("\n").length).toBeLessThanOrEqual(1500);
+    expect(out[0]!.endsWith("…")).toBe(true);
+    expect(out[0]!.startsWith("Paragraph 45. This text is here")).toBe(true);
+  });
+  test("when even short lines do not fit, the rest is dropped with a note", () => {
+    const out = fitText(Array.from({ length: 100 }, (_, i) => filler(i)), 1500);
+    expect(out.at(-1)).toMatch(/^\(\d+ more lines below, not shown\)$/);
+    expect(out.slice(0, -1).every((l) => l.length <= 40)).toBe(true);
   });
 });
 

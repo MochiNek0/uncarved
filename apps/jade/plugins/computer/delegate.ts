@@ -144,8 +144,9 @@ export function describeSteps(input: unknown): string {
     if (i.action === "wait") return `wait ${i.ms}ms`;
     return String(i.action ?? "");
   };
-  const i = (input ?? {}) as Step & { actions?: Step[] };
-  return Array.isArray(i.actions) ? i.actions.map(one).join(" → ") : one(i);
+  const i = (input ?? {}) as Step & { actions?: Step[]; steps?: Step[] };
+  const list = Array.isArray(i.actions) ? i.actions : Array.isArray(i.steps) ? i.steps : undefined;
+  return list ? list.map(one).join(" → ") : one(i);
 }
 
 export interface UseComputerOptions {

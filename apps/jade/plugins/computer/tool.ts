@@ -119,6 +119,8 @@ interface Step {
 
 interface Input extends Step {
   actions?: Step[];
+  /** 同 actions（sensenova 这么写） */
+  steps?: Step[];
 }
 
 /** 检查过的一步：run 执行它，返回一句做了什么 */
@@ -190,6 +192,40 @@ export function visibleText(texts: readonly string[], elements: readonly Element
     const t = squash(raw);
     if (!t || t === out.at(-1) || shown.has(t)) continue;
     out.push(t);
+  }
+  return out;
+}
+
+/** 截短时每行至少留这么多个字符 */
+const MIN_LINE_CHARS = 40;
+
+/**
+ * 文字合计超过 max 时，把长的行截短（每行同样的上限，末尾 "…"），让看得见的每一行都在；每行留到 MIN_LINE_CHARS 还放不下，才去掉后面的行，
+ * 并说一句后面还有。原来驱动读到 max 个字符就停：scroll 评测的页面滚到底时，前 13 段填充文字就占满了，截图上看得见的秘密单词
+ * 不在文字里，sensenova 以为还没到底，又滚了 10 轮（设计文档 5.5 第 12f 项）。导出给测试
+ */
+export function fitText(texts: readonly string[], max: number): string[] {
+  const total = (cap: number) => texts.reduce((n, t) => n + Math.min(t.length, cap) + 1, 0);
+  if (total(Infinity) <= max) return [...texts];
+  // 找最大的每行上限
+  let lo = MIN_LINE_CHARS;
+  let hi = Math.max(...texts.map((t) => t.length));
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (total(mid) <= max) lo = mid;
+    else hi = mid - 1;
+  }
+  const clip = (t: string) => (t.length > lo ? `${t.slice(0, lo - 1)}…` : t);
+  const out: string[] = [];
+  let n = 0;
+  for (const t of texts) {
+    const c = clip(t);
+    if (n + c.length + 1 > max) {
+      out.push(`(${texts.length - out.length} more lines below, not shown)`);
+      break;
+    }
+    out.push(c);
+    n += c.length + 1;
   }
   return out;
 }
@@ -322,7 +358,7 @@ function check(s: Step): Op | string {
       const to = s.to;
       if (to !== undefined) {
         if (to !== "top" && to !== "bottom") return "scroll to must be top or bottom";
-        if (n !== undefined) return "scroll takes amount or to, not both";
+        // amount 和 to 一起给时按 to：sensenova 常写 {amount: 40, to: "bottom"}，原来拒掉，scroll 评测 3 次里白花了 3 轮
         return {
           needsPoint: true,
           run: async (d, at, signal) => {
@@ -435,7 +471,8 @@ const named = (e: Element) => `${e.role}${e.name.trim() ? ` ${JSON.stringify(e.n
  */
 export function explainSteps(input: unknown, view: Look | undefined): string {
   const i = (input ?? {}) as Input;
-  const steps = Array.isArray(i.actions) ? i.actions : i.action === "screenshot" || i.action === undefined || i.action === "actions" ? [] : [i];
+  const list = Array.isArray(i.actions) ? i.actions : Array.isArray(i.steps) ? i.steps : undefined;
+  const steps = list ? list : i.action === "screenshot" || i.action === undefined || i.action === "actions" ? [] : [i];
   const target = (element?: number, x?: number, y?: number): string => {
     if (element !== undefined) {
       const e = view?.elements[element - 1];
@@ -595,7 +632,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     }
     let texts: string[] = [];
     try {
-      if (d.texts) texts = visibleText(await d.texts(MAX_TEXT_CHARS, signal), elements);
+      // 驱动多读一些，fitText 再把每行截短放进 MAX_TEXT_CHARS
+      if (d.texts) texts = fitText(visibleText(await d.texts(MAX_TEXT_CHARS * 4, signal), elements), MAX_TEXT_CHARS);
       // UI Automation 在这个窗口里读不到东西（微信 4.x、游戏）：用 OCR 从屏幕上读字，每行带截图坐标，好按坐标点
       if (d.ocr && blind(elements, texts)) {
         const lines = await d.ocr(MAX_TEXT_CHARS, signal);
@@ -687,6 +725,12 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           description: `steps run in order (at most ${MAX_STEPS}); give this instead of action`,
           items: { type: "object", properties: STEP_PROPERTIES, required: ["action"], additionalProperties: false },
         },
+        // sensenova 把列表写成 {action: "actions", steps: [...]}：校验拒掉以后它一步一次调用（scroll 评测，设计文档 5.5 第 12f 项）。当成 actions
+        steps: {
+          type: "array",
+          description: "same as actions",
+          items: { type: "object", properties: STEP_PROPERTIES, required: ["action"], additionalProperties: false },
+        },
       },
       additionalProperties: false,
     },
@@ -695,6 +739,11 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     idempotent: false,
     async execute(raw, { signal }) {
       const input = { ...((raw ?? {}) as Input) };
+      if (input.steps !== undefined) {
+        if (input.actions !== undefined) return { content: "give the list once, in actions", isError: true };
+        input.actions = input.steps;
+        delete input.steps;
+      }
       if (input.action === "actions") {
         if (input.actions === undefined) return { content: "action \"actions\" needs the steps in actions: [...]", isError: true };
         delete input.action;
