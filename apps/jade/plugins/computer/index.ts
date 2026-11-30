@@ -4,7 +4,7 @@
 // computer 模式（delegate.ts）：主会话只有 use_computer，把任务交给一个子会话；子会话只有 computer 工具（tool.ts），
 // 系统提示词只剩核心的委派说明和 delegate.ts 的 SYSTEM，每轮重发的固定部分从约 7k token 降到约 1k。
 // 只有 use_computer 开的子会话有 computer：别的插件开的子会话（例如 jade/task 配置了 write 的）没有。
-// 模型不能看图片时（models@1 的 vision）请求里不给 use_computer。
+// 模型不能看图片时（models@1 的 vision）请求里不给 use_computer；配置了子会话的模型（model）时不看这个。
 
 import type { Usage } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
@@ -52,7 +52,14 @@ export default definePlugin({
   session(ctx) {
     if (!enabled()) return;
     const models = ctx.service<Models>("models@1");
-    const available = () => models?.current()?.vision !== false;
+    // 子会话用的模型（配置 model）：/model 保存过的名字，或当前服务上的另一个模型；不设时用会话的模型。
+    // 配了就当它能看图片：models@1 只知道会话模型的 vision，配置的模型是用户特意为看屏幕选的
+    const model = typeof ctx.config.model === "string" && ctx.config.model.trim() ? ctx.config.model.trim() : undefined;
+    const available = () => model !== undefined || models?.current()?.vision !== false;
+    const provider =
+      model && models
+        ? { id: ctx.plugin, complete: (req: Parameters<Models["complete"]>[0], o: Parameters<Models["complete"]>[1]) => models.complete(req, { ...o, model }) }
+        : undefined;
     const parent = ctx.session.parent;
 
     if (parent) {
@@ -91,7 +98,7 @@ export default definePlugin({
         spawn: async (ref, signal, control) => {
           opening.set(ref.eventId, control);
           try {
-            return await ctx.session.spawn({ parent: ref, signal, label: "computer", system: SYSTEM, tools: (t) => t.name === "computer" });
+            return await ctx.session.spawn({ parent: ref, signal, label: "computer", system: SYSTEM, tools: (t) => t.name === "computer", ...(provider ? { provider } : {}) });
           } finally {
             opening.delete(ref.eventId);
           }

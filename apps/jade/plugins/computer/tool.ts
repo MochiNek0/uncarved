@@ -36,6 +36,8 @@ const MAX_STEPS = 20;
 const MAX_HOLD_MS = 5000;
 /** 列表最多列这么多个控件：资源管理器这类窗口能有上百个，每个约十几个 token */
 const MAX_ELEMENTS = 80;
+/** 文档区域的内容最多给这么多个字符（驱动读开头 200 个） */
+const DOC_CHARS = 200;
 /**
  * 只做了一步的调用之后，附在结果里的提醒。主会话交任务时常写"一次点一个""每点一下页面可能会变""报告每一步之后的样子"，
  * deepseek 照任务原文做，压过系统提示词和任务末尾的 HOW_TO_WORK（评测台 numbers 6 次里 2 次一次点一个圆圈，12 轮）。
@@ -332,19 +334,25 @@ function scrollState(s: { percent: number; view: number }): string {
 
 /** 列表里的一行：[3] checkbox "I agree" (unchecked) at (30, 267)；at 是截图坐标 */
 export function describeElement(e: Element, n: number, shot: Screen): string {
-  const cx = Math.round(((e.x + e.width / 2) * shot.shotWidth) / shot.width);
-  const cy = Math.round(((e.y + e.height / 2) * shot.shotHeight) / shot.height);
+  const cx = Math.round(((e.x + e.width / 2 - (shot.left ?? 0)) * shot.shotWidth) / shot.width);
+  const cy = Math.round(((e.y + e.height / 2 - (shot.top ?? 0)) * shot.shotHeight) / shot.height);
   const states = [
     e.checked === true ? "checked" : e.checked === false ? "unchecked" : "",
     e.selected ? "selected" : "",
     e.disabled ? "disabled" : "",
     e.scroll ? scrollState(e.scroll) : "",
   ].filter(Boolean);
-  const clip = (t: string) => JSON.stringify(t.length > 60 ? `${t.slice(0, 60)}…` : t);
+  const clip = (t: string, max = 60) => JSON.stringify(t.length > max ? `${t.slice(0, max)}…` : t);
+  // 文档（记事本的正文）的内容多给一些：模型据此知道打进去的字对不对，不用开别的程序核对
+  const typed = e.role === "edit" || e.role === "document";
+  // 文本框的换行有 \r\n、\r 两种（名字和内容各用一种），比较和显示前统一成 \n
+  const lines = (t: string) => t.replace(/\r\n?/g, "\n").trimEnd();
+  const name = lines(e.name);
+  const value = e.value === undefined ? undefined : lines(e.value);
   return (
-    `[${n}] ${e.role}${e.name ? ` ${clip(e.name)}` : ""}` +
-    // 空的内容只对输入框有用（看得出还没填）；和名字一样的不重复
-    `${e.value !== undefined && e.value !== e.name && (e.value !== "" || e.role === "edit") ? ` = ${clip(e.value)}` : ""}` +
+    `[${n}] ${e.role}${name ? ` ${clip(name)}` : ""}` +
+    // 空的内容只对输入框、文档有用（看得出还没填）；和名字一样的不重复
+    `${value !== undefined && value !== name && (value !== "" || typed) ? ` = ${clip(value, e.role === "document" ? DOC_CHARS : 60)}` : ""}` +
     `${states.length ? ` (${states.join(", ")})` : ""} at (${cx}, ${cy})`
   );
 }
@@ -466,7 +474,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     },
     name: "computer",
     description:
-      "Look at and operate the user's screen (the primary display): take a screenshot, click, type text, press keys, scroll, move the mouse, drag, wait. " +
+      "Look at and operate the user's screen (the display with the active window): take a screenshot, click, type text, press keys, scroll, move the mouse, drag, wait. " +
       "Coordinates are pixels in the most recent screenshot, (0,0) at its top-left. Every call returns one fresh screenshot at the end, " +
       "with a numbered list of the buttons, fields, checkboxes and other controls in the active window. " +
       "To click, scroll, hover over or drag one of those, give element (its number in the latest list) instead of x and y: that is exact, while coordinates read off the image are often off. " +
@@ -594,7 +602,11 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
             }
             return { x: Math.round(e.x + e.width / 2), y: Math.round(e.y + e.height / 2), label };
           }
-          return { x: Math.round((s.x! * screen!.width) / screen!.shotWidth), y: Math.round((s.y! * screen!.height) / screen!.shotHeight), label: `at (${s.x}, ${s.y})` };
+          return {
+            x: (screen!.left ?? 0) + Math.round((s.x! * screen!.width) / screen!.shotWidth),
+            y: (screen!.top ?? 0) + Math.round((s.y! * screen!.height) / screen!.shotHeight),
+            label: `at (${s.x}, ${s.y})`,
+          };
         };
         const start = ops.some((o) => o.settles) ? await d.foreground(signal).catch(() => undefined) : undefined;
         for (const [i, op] of ops.entries()) {
@@ -619,7 +631,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         }
         if (err instanceof StoppedError) {
           return {
-            content: `The user stopped computer use (moved the mouse to the top-left corner of the screen).${so} Do not use this tool again unless the user asks; tell them what you did so far.`,
+            content: `The user stopped computer use (moved the mouse to the top-left corner of a screen).${so} Do not use this tool again unless the user asks; tell them what you did so far.`,
             isError: true,
           };
         }

@@ -10,7 +10,7 @@ import { StoppedError, parseElements, type Driver, type Element, type Settled } 
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean };
+type Opts = { left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -20,7 +20,8 @@ function fakeDriver(opts: Opts = {}) {
   const driver: Driver = {
     async screenshot(maxSide, _signal, quality) {
       calls.push(`shot ${maxSide}${quality ? ` q${quality}` : ""}`);
-      return { data: Buffer.from("jpg"), mediaType: quality ? "image/jpeg" : "image/png", width: 2560, height: 1440, shotWidth: 1280, shotHeight: 720 };
+      const at = opts.left !== undefined || opts.top !== undefined ? { left: opts.left ?? 0, top: opts.top ?? 0 } : {};
+      return { data: Buffer.from("jpg"), mediaType: quality ? "image/jpeg" : "image/png", width: 2560, height: 1440, ...at, shotWidth: 1280, shotHeight: 720 };
     },
     async click(x, y, button, count, _signal, hold) {
       if (opts.stop) throw new StoppedError("stopped");
@@ -107,6 +108,17 @@ describe("computer tool", () => {
     expect(r.isError).toBeFalsy();
     expect(firstText(r)).toBe("Done: clicked left x2 at (100, 50). Screen now (1280x720):");
     expect(calls).toEqual(["shot 1280 q80", "click 200 100 left 2", "shot 1280 q80"]);
+  });
+
+  test("on a display left of the primary one, screenshot coordinates and element positions are offset by where it is", async () => {
+    // 这块显示器在虚拟桌面里从 (-2560, 0) 开始：控件和点击都是虚拟桌面的坐标，截图里的是这块显示器上的
+    const elements: Element[] = [{ role: "button", name: "OK", x: -2560 + 40, y: 560, width: 120, height: 80 }];
+    const { calls, run } = setup({ left: -2560, top: 0, elements });
+    const r = await run({ action: "screenshot" });
+    expect(allText(r)).toContain('[1] button "OK" at (50, 300)');
+    await run({ action: "click", x: 100, y: 50 });
+    await run({ action: "click", element: 1 });
+    expect(calls.filter((c) => c.startsWith("click"))).toEqual(["click -2360 100 left 1", "click -2460 600 left 1"]);
   });
 
   test("a click before any screenshot does nothing and hands over a screenshot", async () => {
@@ -571,6 +583,18 @@ describe("elements", () => {
     const shot = { data: Buffer.from(""), mediaType: "image/png" as const, width: 100, height: 100, shotWidth: 100, shotHeight: 100 };
     const line = describeElement({ role: "combobox", name: "x".repeat(70), value: "x".repeat(70), x: 0, y: 0, width: 10, height: 10 }, 7, shot);
     expect(line).toBe(`[7] combobox "${"x".repeat(60)}…" at (5, 5)`);
+  });
+
+  test("a document shows the start of its text, with line endings made the same as the name's", () => {
+    const shot = { data: Buffer.from(""), mediaType: "image/png" as const, width: 100, height: 100, shotWidth: 100, shotHeight: 100 };
+    const doc = (name: string, value: string) => describeElement({ role: "document", name, value, x: 0, y: 0, width: 100, height: 100 }, 1, shot);
+    expect(doc("Text editor", "hello\r\nworld\r")).toBe(`[1] document "Text editor" = "hello\\nworld" at (50, 50)`);
+    // 富文本框的名字就是内容，换行写法不同也不重复
+    expect(doc("hello\r\nworld", "hello\rworld\r")).toBe(`[1] document "hello\\nworld" at (50, 50)`);
+    // 空的文档也写出来：看得出还没打字
+    expect(doc("Text editor", "")).toBe(`[1] document "Text editor" = "" at (50, 50)`);
+    // 比别的控件的内容长（200 个字符）
+    expect(doc("Text editor", "y".repeat(250))).toBe(`[1] document "Text editor" = "${"y".repeat(200)}…" at (50, 50)`);
   });
 
   test("a scrollable area says how far it is scrolled", () => {

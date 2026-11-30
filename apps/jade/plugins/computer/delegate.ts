@@ -142,7 +142,7 @@ export function useComputerTool(opts: UseComputerOptions): Tool {
   return {
     name: USE_COMPUTER,
     description:
-      "Hand a task on the user's screen (the primary display) to a sub-agent that sees the screen and uses the mouse and keyboard " +
+      "Hand a task on the user's screen (the display with the active window) to a sub-agent that sees the screen and uses the mouse and keyboard " +
       "(it starts from a screenshot, which is sent to the model provider): " +
       "open apps, click through windows and web pages, fill in forms, read what is shown. It replies with a report of what it did and what the screen shows. " +
       "It sees nothing of this conversation, so the task must say everything it needs (names, text to type, where to save, what to report back). " +

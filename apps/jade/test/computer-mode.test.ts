@@ -82,6 +82,15 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     expect(textOf(reqs.at(-1)!.messages.at(-1)!.content)).toBe(`${LIMIT_NOTE}\n\nDid half of it.`);
   });
 
+  test("the model configured for the computer sub-agent is the one it calls; the main session keeps its own", async () => {
+    const { host, shared, send } = await scriptedHost({ config: { "jade/computer": { model: "seeing" } } });
+    shared.script.push(use("u1", "use_computer", { task: "open notepad" }), say("Notepad is open."), say("done"));
+    const s = await host.sessions.open();
+    await send(s, "go");
+    expect(shared.modelOptions).toEqual(["seeing"]);
+    expect(shared.requests).toHaveLength(3);
+  });
+
   test("other plugins' sub-agents do not get the computer tool, even ones that may write", async () => {
     const { host, shared, send } = await scriptedHost({ config: { "jade/task": { write: true } } });
     shared.script.push(use("u1", "task", { description: "look", prompt: "anything" }), say("report"), say("done"));

@@ -3,5 +3,10 @@
   "version": "0.1.0",
   "api": "^1",
   "entry": "./index.ts",
-  "optional": ["renderers@1", "models@1"]
+  "optional": ["renderers@1", "models@1"],
+  "config": {
+    "model": {
+      "description": "the model the computer sub-agent uses: a model saved by /model, or another model of the current service (it must see images); default: the session's model"
+    }
+  }
 }

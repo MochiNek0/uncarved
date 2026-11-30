@@ -3,9 +3,9 @@
 // 免得迟到的回复和下一条命令对不上。
 //
 // DPI：进程先声明 per-monitor DPI aware，截屏和 SetCursorPos 都按物理像素算；不声明的话在缩放 125%/150% 的屏幕上
-// 截到的图和点击的位置对不上。只截主屏。
+// 截到的图和点击的位置对不上。多显示器时截前台窗口所在的那块（C# 的 ActiveMonitor），坐标按整个虚拟桌面算。
 //
-// 急停：每个键鼠动作之前看鼠标是不是在屏幕左上角，是的话不执行，回 STOP（用户把鼠标甩到角上就能让它停）。
+// 急停：每个键鼠动作之前看鼠标是不是在（它所在显示器的）左上角，是的话不执行，回 STOP（用户把鼠标甩到角上就能让它停）。
 //
 // 元素：用 UI Automation 读前台窗口里能操作的控件（按钮、输入框、勾选框……）的名字、状态和位置，模型可以按编号点，
 // 不用从截图里估坐标。Chrome 和 Edge 的网页内容也在里面；它们第一次被问时才打开网页的无障碍树，所以每个窗口第一次读两遍。
@@ -17,9 +17,12 @@ export interface Screen {
   /** 图片的字节，格式见 mediaType */
   data: Buffer;
   mediaType: "image/png" | "image/jpeg";
-  /** 屏幕的物理像素 */
+  /** 截的那块显示器（前台窗口所在的）的物理像素 */
   width: number;
   height: number;
+  /** 这块显示器左上角在虚拟桌面里的位置（主屏是 0, 0；主屏左边、上边的显示器是负数）。控件和点击的坐标都按虚拟桌面算；没有时当 0 */
+  left?: number;
+  top?: number;
   /** 交给模型的图的大小（按 maxSide 缩小后） */
   shotWidth: number;
   shotHeight: number;
@@ -112,8 +115,30 @@ public static class JadeComputer {
   [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+  [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT p, uint flags);
+  [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO info);
 
   struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
+
+  // 多显示器：截图、控件列表都按前台窗口所在的显示器（没有前台窗口时是主屏）。坐标仍是整个虚拟桌面的物理像素，
+  // 主屏左边、上边的显示器是负数
+  static RECT MonitorRect(IntPtr m) {
+    var info = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+    if (m == IntPtr.Zero || !GetMonitorInfo(m, ref info)) {
+      info.rcMonitor.Left = 0; info.rcMonitor.Top = 0; info.rcMonitor.Right = GetSystemMetrics(0); info.rcMonitor.Bottom = GetSystemMetrics(1);
+    }
+    return info.rcMonitor;
+  }
+  static RECT ActiveMonitor() { return MonitorRect(MonitorFromWindow(GetForegroundWindow(), 1)); }
+  // 虚拟桌面（所有显示器合起来）
+  static RECT Desktop() {
+    RECT r; r.Left = GetSystemMetrics(76); r.Top = GetSystemMetrics(77);
+    r.Right = r.Left + GetSystemMetrics(78); r.Bottom = r.Top + GetSystemMetrics(79);
+    if (r.Right <= r.Left || r.Bottom <= r.Top) { r.Left = 0; r.Top = 0; r.Right = GetSystemMetrics(0); r.Bottom = GetSystemMetrics(1); }
+    return r;
+  }
 
   struct POINT { public int X, Y; }
   [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo; }
@@ -144,12 +169,13 @@ public static class JadeComputer {
     return button == "right" ? 0x8u : button == "middle" ? 0x20u : 0x2u;
   }
   // 用 SendInput 的绝对移动，不只是 SetCursorPos：程序收到的是一次真的鼠标移动（悬停菜单、拖动都靠它）。
-  // 绝对坐标是主屏上 0–65535 的比例
+  // 绝对坐标是整个虚拟桌面上 0–65535 的比例（MOUSEEVENTF_VIRTUALDESK），别的显示器上也对
   static void MoveTo(int x, int y) {
-    int w = GetSystemMetrics(0), h = GetSystemMetrics(1);
-    var i = Mouse(0x8001, 0);
-    i.u.mi.dx = (int)Math.Round(x * 65535.0 / Math.Max(1, w - 1));
-    i.u.mi.dy = (int)Math.Round(y * 65535.0 / Math.Max(1, h - 1));
+    var v = Desktop();
+    int w = v.Right - v.Left, h = v.Bottom - v.Top;
+    var i = Mouse(0xC001, 0);
+    i.u.mi.dx = (int)Math.Round((x - v.Left) * 65535.0 / Math.Max(1, w - 1));
+    i.u.mi.dy = (int)Math.Round((y - v.Top) * 65535.0 / Math.Max(1, h - 1));
     Send(i);
   }
   // 拖动分这么多步移过去：网页的 HTML5 拖放要先看到按住后移动了几个像素才开始拖，放下前还要在目标上收到移动
@@ -159,10 +185,12 @@ public static class JadeComputer {
   }
 
   static ImageCodecInfo jpeg;
+  // 截前台窗口所在的显示器。回复 "OK 宽 高 缩小后的宽 高 左 上 base64"，左、上是这块显示器在虚拟桌面里的位置
   static string Shot(int maxSide, int quality) {
-    int w = GetSystemMetrics(0), h = GetSystemMetrics(1);
+    var m = ActiveMonitor();
+    int w = m.Right - m.Left, h = m.Bottom - m.Top;
     using (var full = new Bitmap(w, h, PixelFormat.Format24bppRgb)) {
-      using (var g = Graphics.FromImage(full)) g.CopyFromScreen(0, 0, 0, 0, new Size(w, h));
+      using (var g = Graphics.FromImage(full)) g.CopyFromScreen(m.Left, m.Top, 0, 0, new Size(w, h));
       double s = Math.Min(1.0, (double)maxSide / Math.Max(w, h));
       int sw = Math.Max(1, (int)Math.Round(w * s)), sh = Math.Max(1, (int)Math.Round(h * s));
       using (var small = new Bitmap(sw, sh, PixelFormat.Format24bppRgb))
@@ -178,7 +206,7 @@ public static class JadeComputer {
           ps.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
           small.Save(ms, jpeg, ps);
         }
-        return "OK " + w + " " + h + " " + sw + " " + sh + " " + Convert.ToBase64String(ms.ToArray());
+        return "OK " + w + " " + h + " " + sw + " " + sh + " " + m.Left + " " + m.Top + " " + Convert.ToBase64String(ms.ToArray());
       }
     }
   }
@@ -187,12 +215,12 @@ public static class JadeComputer {
   // 只看前台窗口：别处一直在动的东西（jade 自己终端里的转圈、视频）不该让它等满
   const int FP_W = 96, FP_H = 54;
   static byte[] Fingerprint() {
-    int sw = GetSystemMetrics(0), sh = GetSystemMetrics(1);
+    var v = Desktop();
     RECT r;
     IntPtr h = GetForegroundWindow();
-    if (h == IntPtr.Zero || !GetWindowRect(h, out r)) { r.Left = 0; r.Top = 0; r.Right = sw; r.Bottom = sh; }
-    int x = Math.Max(0, r.Left), y = Math.Max(0, r.Top), w = Math.Min(sw, r.Right) - x, hh = Math.Min(sh, r.Bottom) - y;
-    if (w < 2 || hh < 2) { x = 0; y = 0; w = sw; hh = sh; }
+    if (h == IntPtr.Zero || !GetWindowRect(h, out r)) r = ActiveMonitor();
+    int x = Math.Max(v.Left, r.Left), y = Math.Max(v.Top, r.Top), w = Math.Min(v.Right, r.Right) - x, hh = Math.Min(v.Bottom, r.Bottom) - y;
+    if (w < 2 || hh < 2) { var m = ActiveMonitor(); x = m.Left; y = m.Top; w = m.Right - m.Left; hh = m.Bottom - m.Top; }
     var fp = new byte[FP_W * FP_H + 16];
     using (var full = new Bitmap(w, hh, PixelFormat.Format24bppRgb))
     using (var small = new Bitmap(FP_W, FP_H, PixelFormat.Format24bppRgb)) {
@@ -249,7 +277,9 @@ public static class JadeComputer {
   static readonly ControlType[] Operable = {
     ControlType.Button, ControlType.SplitButton, ControlType.Edit, ControlType.CheckBox, ControlType.RadioButton, ControlType.ComboBox,
     ControlType.ListItem, ControlType.MenuItem, ControlType.Hyperlink, ControlType.TabItem, ControlType.TreeItem, ControlType.DataItem,
-    ControlType.Slider, ControlType.Spinner
+    ControlType.Slider, ControlType.Spinner,
+    // 文档区域（记事本的正文、富文本框）：带上开头的文字，模型看得到打进去的字，不用另想办法核对
+    ControlType.Document
   };
   static Condition operable;
   static CacheRequest cache;
@@ -272,9 +302,11 @@ public static class JadeComputer {
     using (cache.Activate()) return root.FindAll(TreeScope.Descendants, operable);
   }
 
+  // 文档读开头这么多个字符；名字、内容交给 TS 时也截到这么长（TS 那边再截到 60）
+  const int DOC_CHARS = 200;
   static string B64(string s) {
     if (s == null) s = "";
-    if (s.Length > 100) s = s.Substring(0, 100);
+    if (s.Length > DOC_CHARS) s = s.Substring(0, DOC_CHARS);
     return Convert.ToBase64String(Encoding.UTF8.GetBytes(s));
   }
 
@@ -286,7 +318,8 @@ public static class JadeComputer {
     var root = AutomationElement.FromHandle(h);
     var found = Find(root);
     if (seen.Add(h.ToInt64())) { Thread.Sleep(300); found = Find(root); }
-    int sw = GetSystemMetrics(0), sh = GetSystemMetrics(1), n = 0;
+    var mon = MonitorRect(MonitorFromWindow(h, 1));
+    int n = 0;
     var sb = new StringBuilder("OK");
     // 列表的一行（资源管理器的文件）里还有每一列的单元格：行本身就代表这一项，里面的不再单列，免得名额被单元格占满
     var rows = new List<System.Windows.Rect>();
@@ -295,7 +328,8 @@ public static class JadeComputer {
       var r = (System.Windows.Rect)e.GetCachedPropertyValue(AutomationElement.BoundingRectangleProperty);
       if (r.IsEmpty || r.Width < 2 || r.Height < 2) continue;
       double cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
-      if (cx < 0 || cy < 0 || cx >= sw || cy >= sh) continue;
+      // 只列截图里的（前台窗口所在的显示器）
+      if (cx < mon.Left || cy < mon.Top || cx >= mon.Right || cy >= mon.Bottom) continue;
       bool inRow = false;
       foreach (var row in rows) if (row.Contains(cx, cy)) { inRow = true; break; }
       if (inRow) continue;
@@ -304,6 +338,13 @@ public static class JadeComputer {
       string flags = "", value = "";
       var v = e.GetCachedPropertyValue(ValuePattern.ValueProperty, true) as string;
       if (v != null && !(bool)e.GetCachedPropertyValue(AutomationElement.IsPasswordProperty)) { value = v; flags += "v"; }
+      // 文档没有 ValuePattern 时（记事本、Word）从 TextPattern 读开头；网页的 document 有 ValuePattern（网址），不读整页文字
+      if (v == null && type == ControlType.Document) {
+        object tp;
+        try {
+          if (e.TryGetCurrentPattern(TextPattern.Pattern, out tp)) { value = ((TextPattern)tp).DocumentRange.GetText(DOC_CHARS); flags += "v"; }
+        } catch (Exception) {}
+      }
       var t = e.GetCachedPropertyValue(TogglePattern.ToggleStateProperty, true);
       if (t is ToggleState) flags += (ToggleState)t == ToggleState.On ? "c" : "u";
       var sel = e.GetCachedPropertyValue(SelectionItemPattern.IsSelectedProperty, true);
@@ -351,7 +392,11 @@ public static class JadeComputer {
     if (a[0] == "settle") return Settle(int.Parse(a[1]), int.Parse(a[2]), a.Length > 3 && a[3] == "1", a.Length > 4 ? long.Parse(a[4]) : 0);
     if (a[0] == "fg") return "OK " + GetForegroundWindow().ToInt64();
     POINT p;
-    if (GetCursorPos(out p) && p.X <= 2 && p.Y <= 2) return "STOP";
+    // 急停：鼠标在它所在显示器的左上角
+    if (GetCursorPos(out p)) {
+      var cm = MonitorRect(MonitorFromPoint(p, 1));
+      if (p.X <= cm.Left + 2 && p.Y <= cm.Top + 2) return "STOP";
+    }
     switch (a[0]) {
       case "click": {
         SetCursorPos(int.Parse(a[1]), int.Parse(a[2]));
@@ -525,8 +570,8 @@ export function windowsDriver(): Driver {
   return {
     async screenshot(maxSide, signal, quality) {
       const q = quality ? Math.min(100, Math.max(1, Math.round(quality))) : 0;
-      const [, w, h, sw, sh, data] = (await run(`shot ${maxSide} ${q}`, signal)).split(" ");
-      return { data: Buffer.from(data!, "base64"), mediaType: q ? "image/jpeg" : "image/png", width: +w!, height: +h!, shotWidth: +sw!, shotHeight: +sh! };
+      const [, w, h, sw, sh, left, top, data] = (await run(`shot ${maxSide} ${q}`, signal)).split(" ");
+      return { data: Buffer.from(data!, "base64"), mediaType: q ? "image/jpeg" : "image/png", width: +w!, height: +h!, left: +left!, top: +top!, shotWidth: +sw!, shotHeight: +sh! };
     },
     async click(x, y, button, count, signal, holdMs) {
       await run(`click ${x} ${y} ${button} ${count}${holdMs ? ` ${Math.round(holdMs)}` : ""}`, signal);
