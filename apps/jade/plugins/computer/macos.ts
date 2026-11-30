@@ -79,7 +79,20 @@ func encode(_ img: CGImage, quality: Int) -> Data? {
 }
 
 // ---------- 窗口和显示器 ----------
-func frontPid() -> pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+// 前台应用。不用 NSWorkspace.frontmostApplication：它靠主线程的 run loop 收通知更新，这个命令行程序没有 run loop，
+// 一直是启动时的那个（CI 里 open 了 TextEdit，它还说是 Finder）。先问辅助功能哪个应用有焦点，再看窗口列表（从前往后）最前面的普通窗口
+func frontPid() -> pid_t? {
+  if let app = attr(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute) {
+    var pid: pid_t = 0
+    if AXUIElementGetPid(app as! AXUIElement, &pid) == .success, pid > 0 { return pid }
+  }
+  if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+    for w in list where (w[kCGWindowLayer as String] as? Int) == 0 {
+      if let p = w[kCGWindowOwnerPID as String] as? Int { return pid_t(p) }
+    }
+  }
+  return nil
+}
 
 // 前台应用最上面的普通窗口（layer 0）：编号和位置（点，原点在主屏左上角）
 func frontWindow() -> (id: UInt32, rect: CGRect)? {
@@ -350,7 +363,7 @@ func elements(_ max: Int) throws -> String {
 
 func title() -> String {
   if let w = focusedWindow(), let t = str(w, kAXTitleAttribute), !t.isEmpty { return t }
-  return NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+  return frontPid().flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName } ?? ""
 }
 
 // 从这一点的控件往外找第一个能上下滚的区域，把竖滚动条设到 0 或 1。回复 "OK 滚到的百分比"

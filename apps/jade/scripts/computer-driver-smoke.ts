@@ -109,6 +109,9 @@ async function textEdit(before: number) {
   writeFileSync(file, "");
   spawnSync("open", ["-e", file]);
   console.log("TextEdit settle", await driver.settle(1500, 8000, true, signal(), before));
+  // 系统自己说的前台应用，对不上时分得清是 TextEdit 没出来还是驱动看错了
+  const front = spawnSync("lsappinfo", ["front"], { encoding: "utf8" }).stdout.trim();
+  console.log("lsappinfo front:", spawnSync("lsappinfo", ["info", "-only", "name", front], { encoding: "utf8" }).stdout.trim());
   const title = await driver.title(signal());
   check(title.includes("note"), `TextEdit is in front (${JSON.stringify(title)})`);
   const els = await driver.elements(80, signal());
