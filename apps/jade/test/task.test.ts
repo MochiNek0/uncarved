@@ -389,6 +389,13 @@ report: a.txt is x`);
     expect(shared.asked).toEqual(["[read] Allow read_file?"]);
     expect(textOf(shared.requests[5]!.messages.at(-1)!.content)).toContain("the notes");
     expect(textOf(shared.requests[7]!.messages.at(-1)!.content)).toContain("the notes");
+    // 主会话自己的日志里也记下了这条规则：恢复会话后不再问
+    expect(s.state.derived["jade/approval/rules"]).toEqual([expect.objectContaining({ tool: "read_file" })]);
+    await host.sessions.close();
+    const r = await host.sessions.open({ resume: s.id });
+    shared.script.push(use("r2", "read_file", { path: outside }), say("done again"));
+    await send(r, "read it once more");
+    expect(shared.asked).toEqual(["[read] Allow read_file?"]);
   });
 
   test("in yolo mode the sub-agent does not ask either", async () => {

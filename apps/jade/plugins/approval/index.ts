@@ -68,7 +68,7 @@ const sessionRules = new Map<string, () => AllowRule[]>();
 /**
  * 打开着的会话：会话 id → 把子会话里选的"在本会话里总是允许"加给它（再往上一直加到主会话）。
  * 子会话一次任务开一个（use_computer、task）：只记在子会话里，下一个子会话又要问同样的调用。
- * 只在这个进程里有效：父会话的日志要等它自己下次选"总是允许"时才一起记下
+ * 加上的规则在父会话的下一个 tool.completed（开子会话的那次调用结束）时记进父会话自己的日志，恢复会话后仍有效
  */
 const sessionAdders = new Map<string, (rules: readonly AllowRule[]) => void>();
 /** 会话 id → 用户的请求在哪些消息里：主会话是它自己的，子会话沿用父会话的（一直到主会话），auto 模式的审查用 */
@@ -222,8 +222,11 @@ export default definePlugin({
       rules.decide(call, { mode: mode === "yolo" && call.tool.effect === "read" ? "yolo" : "readonly", rules: [...forever, ...logged, ...added, ...inherited()] }).decision === "allow";
     sessionChecks.set(id, check);
     sessionRules.set(id, saved);
+    /** 子会话加来、还没记进本会话日志的规则：本会话的下一个 tool.completed 时记 */
+    let adoptedUnlogged = false;
     const adopt = (rules: readonly AllowRule[]) => {
       for (const r of rules) if (!added.some((a) => JSON.stringify(a) === JSON.stringify(r))) added.push(r);
+      adoptedUnlogged = true;
       if (parent) sessionAdders.get(parent)?.(rules);
     };
     sessionAdders.set(id, adopt);
@@ -424,6 +427,11 @@ export default definePlugin({
           // 内核只记同意或拒绝：选了什么、谁回答的（终端、哪个渠道、规则、超时）记在这里
           await hook.emit("answered", { toolUseId: d.toolUseId, ...a });
           if (a.answer === "always") await hook.record(RULES_KEY, merged((hook.derived[RULES_KEY] as AllowRule[] | undefined) ?? []));
+        } else if (e.type === "tool.completed") {
+          // 子会话里选的"总是允许"：开它的那次调用结束了，记进本会话的日志
+          if (!adoptedUnlogged) return;
+          adoptedUnlogged = false;
+          await hook.record(RULES_KEY, merged((hook.derived[RULES_KEY] as AllowRule[] | undefined) ?? []));
         } else if (e.type === "turn.ended") {
           turn.abort(new Error("the turn ended"));
           turn = new AbortController();

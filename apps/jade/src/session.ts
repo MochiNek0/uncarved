@@ -84,7 +84,7 @@ const KERNEL_LAYER: Record<PluginSource["layer"], Layer> = { bundled: "distro", 
 
 /**
  * 日志里至少这么长的 base64（截图、粘贴的图片、PDF）存成 sessions/blobs 下的文件，行里只留文件名。
- * computer-use 的子会话一次运行几十张截图，原来全以 base64 写在 jsonl 里，日志大部分是图片；读出的事件不变（I-5）
+ * 截图多的会话原来全以 base64 写在 jsonl 里，日志大部分是图片；读出的事件不变（I-5）
  */
 const BLOB_MIN_CHARS = 4096;
 
