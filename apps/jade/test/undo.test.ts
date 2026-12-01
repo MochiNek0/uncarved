@@ -3,7 +3,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Block, Message } from "uncarved";
 import type { UI } from "../src/index.ts";
@@ -349,4 +349,47 @@ describe("jade/undo with shell commands from the turn's end, sub-agents and /sh"
     expect(await readFile(file("kept.txt"), "utf8")).toBe("original\n");
     expect(plain(await undo())).toBe("Nothing to undo.");
   }, 60_000);
+});
+
+describe("jade/undo keeps its checkpoints small", () => {
+  test("a shadow repository with many loose objects is packed after the turn, and /undo still works", async () => {
+    const w = await scriptedHost();
+    const git = (...args: string[]) => Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.autocrlf=false", ...args], { cwd: w.cwd }).stdout.toString();
+    git("init", "-q");
+    await writeFile(path.join(w.cwd, "kept.txt"), "original\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "init");
+    // 没提交的文件：快照要自己存一份，一个文件一个松散对象
+    await mkdir(path.join(w.cwd, "many"));
+    for (let i = 0; i < 600; i++) await writeFile(path.join(w.cwd, "many", `${i}.txt`), `file ${i}\n`);
+    w.shared.script.push(use("u1", "bash", { command: "printf agent > kept.txt" }), say("done"));
+    const s = await w.host.sessions.open();
+    await w.send(s, "do it");
+    const undo = w.host.service<Commands>("commands@1")!.get("undo")!.command;
+    const c: CommandContext = { signal: new AbortController().signal, ui: w.host.service<UI>("ui@1")!, sessions: w.host.sessions, print: () => {} };
+    // /undo 排在打包后面
+    w.shared.answers.push("yes");
+    expect(plain(await undo.run("", c))).toContain("Undid the last turn (1 file):");
+    expect(await readFile(path.join(w.cwd, "kept.txt"), "utf8")).toBe("original\n");
+    const shadow = path.join(w.home, "checkpoints", s.id, "shadow", ".git");
+    const count = Bun.spawnSync(["git", "count-objects", "-v"], { env: { ...process.env, GIT_DIR: shadow } }).stdout.toString();
+    expect(Number(/^count: (\d+)$/m.exec(count)![1])).toBeLessThan(100);
+    expect(Number(/^packs: (\d+)$/m.exec(count)![1])).toBe(1);
+  }, 60_000);
+
+  test("checkpoints of sessions whose log is gone are removed at startup, at most once a day", async () => {
+    const w = await scriptedHost({ files: { "checkpoints/gone/a.json": "{}", "checkpoints/kept/a.json": "{}", "sessions/kept.jsonl": "" } });
+    await w.host.close();
+    // 刚动过的不删：会话可能刚开、还没写日志
+    expect(existsSync(path.join(w.home, "checkpoints", "gone"))).toBe(true);
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    for (const id of ["gone", "kept"]) await utimes(path.join(w.home, "checkpoints", id), old, old);
+    // 一天之内不再整理
+    await (await w.restart()).close();
+    expect(existsSync(path.join(w.home, "checkpoints", "gone"))).toBe(true);
+    await rm(path.join(w.home, "state", "checkpoints-pruned"));
+    await (await w.restart()).close();
+    expect(existsSync(path.join(w.home, "checkpoints", "gone"))).toBe(false);
+    expect(existsSync(path.join(w.home, "checkpoints", "kept"))).toBe(true);
+  });
 });

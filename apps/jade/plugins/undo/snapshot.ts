@@ -6,9 +6,11 @@
 // 快照是 tree 对象，不建提交；哪一轮对应哪个 tree 记在 snapshots.json。
 // 一轮结束时再拍一张（after）：撤销时只动这一轮之内变了的文件，之后别人（用户的 /sh、手改）动过的不会被一起冲掉，而是先问。
 // 同一个影子仓库的操作在进程内排队：并行的子 Agent、/undo 都会用它，git 的 index.lock 不能并发。
+// 原样存的内容和项目仓库里的常常对不上（Windows 上 autocrlf 检出的 CRLF 文件），alternates 借不到，第一张快照会把整个工作区存一遍，
+// 一个文件一个松散对象；多了就打成一个包（pack）。
 
 import { execFile } from "node:child_process";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export interface Snapshot {
@@ -34,6 +36,8 @@ export interface Change {
 }
 
 const FILE = "snapshots.json";
+/** 影子仓库里松散的对象（一个对象一个文件）到这么多个时打包 */
+const PACK_AT = 500;
 /** 一次 git 命令最多带这么多路径：Windows 的命令行长度有限 */
 const CHUNK = 100;
 
@@ -189,14 +193,45 @@ export class Snapshots {
     });
   }
 
+  /** 松散的对象多了就打包（见 packShadow） */
+  pack(): Promise<void> {
+    return this.#serial(() => packShadow(this.#dir));
+  }
+
   async #write(all: Snapshot[]): Promise<void> {
     await mkdir(this.#dir, { recursive: true });
     await writeFile(path.join(this.#dir, FILE), JSON.stringify(all));
   }
 }
 
-function git(args: string[], opts: { cwd: string; env?: NodeJS.ProcessEnv }): Promise<string> {
+/** 和 Snapshots 的操作排在同一个队里给 dir 的影子仓库打包：dir 不是本进程开着的会话时（启动时整理旧目录）用 */
+export function packAt(dir: string): Promise<void> {
+  return serial(dir, () => packShadow(dir));
+}
+
+/**
+ * 影子仓库的松散对象到了 PACK_AT 个就把它们打成一个包，再删掉已经进了包的松散对象。
+ * 直接按对象名打包，不从 ref 往下找：快照不建 ref，项目仓库搬走了（alternates 指向的目录不在了）也照样能打
+ */
+async function packShadow(dir: string): Promise<void> {
+  const gitDir = path.join(dir, "shadow", ".git");
+  const objects = path.join(gitDir, "objects");
+  const names: string[] = [];
+  for (const sub of await readdir(objects).catch(() => [] as string[])) {
+    if (!/^[0-9a-f]{2}$/.test(sub)) continue;
+    for (const rest of await readdir(path.join(objects, sub)).catch(() => [] as string[])) if (/^[0-9a-f]{38,62}$/.test(rest)) names.push(sub + rest);
+  }
+  if (names.length < PACK_AT) return;
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_DIR: gitDir };
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  await git(["pack-objects", "-q", path.join(objects, "pack", "pack")], { cwd: dir, env, input: `${names.join("\n")}\n` });
+  await git(["prune-packed", "-q"], { cwd: dir, env });
+}
+
+function git(args: string[], opts: { cwd: string; env?: NodeJS.ProcessEnv; input?: string }): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd: opts.cwd, env: opts.env, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
+    const child = execFile("git", args, { cwd: opts.cwd, env: opts.env, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
+    if (opts.input !== undefined) child.stdin?.end(opts.input);
   });
 }

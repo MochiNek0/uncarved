@@ -7,15 +7,17 @@
 // 撤销时把这两张之间变了的文件恢复回去。子 Agent 的命令算在根会话的这一轮里：整棵会话树一轮只在第一次跑命令之前拍一张。
 // undo@1：用户自己执行的命令（/sh）前后各拍一张，单独算一步撤销。
 // 认工具靠它注册时给的 meta，不认工具名：换掉提供文件工具的插件照样能撤销。
+// 快照目录按会话分（checkpoints/<会话 id>）：会话日志被核心清理掉之后（jade/core 的 keepSessionDays），它的快照也没用了，
+// 启动时（一天最多一次）在后台删掉，顺便把还留着的影子仓库里攒下的松散对象打包。
 
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { definePlugin, type UI } from "@uncarved/jade-api";
 import type { Commands, Prompts, Undo } from "@uncarved/jade-api/services";
 import { Checkpoints, lastTurnChanges, safe, sha256, turnToolNames, type Checkpoint } from "./checkpoint.ts";
-import { snapshotsAt, type Change, type Snapshot, type Snapshots } from "./snapshot.ts";
+import { packAt, snapshotsAt, type Change, type Snapshot, type Snapshots } from "./snapshot.ts";
 import { dim, ok } from "./style.ts";
 
 /** 没有工作区快照（不在 git 仓库里、配置关掉了）时，shell 命令改了什么无从得知，撤销不了；这一轮跑过时提醒一句 */
@@ -24,6 +26,10 @@ const SHELL_NOTE = "This turn also ran shell commands; what they changed is not 
 const SNAPSHOT_TIMEOUT_MS = 60_000;
 /** 对话框和结果里最多列出这么多个文件 */
 const MAX_LISTED = 30;
+/** 两次整理快照目录之间至少隔多久，记在 state/checkpoints-pruned 的修改时间上 */
+const TIDY_EVERY_MS = 24 * 60 * 60 * 1000;
+/** 会话日志不在了、而目录这么久没动过，才算会话已经被清理（刚开的会话可能还没写日志） */
+const ORPHAN_AFTER_MS = 60 * 60 * 1000;
 
 /** 比较两个路径是不是同一个文件用的写法：git 给的和工具参数里的大小写、斜杠、短文件名可能不同 */
 function same(p: string): string {
@@ -70,7 +76,31 @@ function closeTurn(root: string): Promise<void> | undefined {
       // 补拍不了：撤销时退回到和工作区现在的样子比
     });
   closing.set(root, done);
+  // 打包不用等：和其他操作排在同一个队里，/undo 自然排在它后面
+  void p.then((r) => r?.snapshots.pack()).catch(() => {});
   return done;
+}
+
+/**
+ * 整理快照目录：会话日志已经不在的目录删掉，其余的影子仓库打包。一天最多一次；作用域关闭时停下
+ */
+async function tidy(home: string, signal: AbortSignal): Promise<void> {
+  const mark = path.join(home, "state", "checkpoints-pruned");
+  const last = await stat(mark).then((s) => s.mtimeMs, () => 0);
+  if (Date.now() - last < TIDY_EVERY_MS) return;
+  await mkdir(path.dirname(mark), { recursive: true });
+  await writeFile(mark, "");
+  const root = path.join(home, "checkpoints");
+  const names = await readdir(root).catch(() => [] as string[]);
+  for (const name of names) {
+    if (signal.aborted) return;
+    const dir = path.join(root, name);
+    const info = await stat(dir).catch(() => undefined);
+    if (!info?.isDirectory()) continue;
+    const log = await stat(path.join(home, "sessions", `${name.toLowerCase()}.jsonl`)).catch(() => undefined);
+    if (!log && Date.now() - info.mtimeMs > ORPHAN_AFTER_MS) await rm(dir, { recursive: true, force: true });
+    else await packAt(dir).catch(() => {});
+  }
 }
 
 /** 文件现在的内容；不存在时 null */
@@ -87,6 +117,8 @@ export default definePlugin({
   process(ctx) {
     const checkpoints = new Checkpoints(path.join(ctx.home, "checkpoints"));
     const cwd = realPath(ctx.cwd);
+    const tidying = tidy(ctx.home, ctx.signal).catch(() => {});
+    void ctx.effect(() => () => tidying);
     ctx.provide("undo@1", {
       async track(session, label, fn) {
         if (ctx.config.shell === false) return fn();
@@ -105,7 +137,10 @@ export default definePlugin({
         try {
           return await fn();
         } finally {
-          if (id) await snapshots.close(id).catch(() => {});
+          if (id) {
+            await snapshots.close(id).catch(() => {});
+            void snapshots.pack().catch(() => {});
+          }
         }
       },
     } satisfies Undo);

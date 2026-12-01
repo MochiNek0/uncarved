@@ -77,13 +77,14 @@
   projects/<key>/MEMORY.md     # 各项目的记忆
   plugins/                     # 用户层插件
   commands/                    # 自定义斜杠命令（<名字>.md）
-  checkpoints/                 # /undo 的文件快照和工作区快照（按会话）
+  checkpoints/                 # /undo 的文件快照和工作区快照（按会话；会话日志清理掉之后一起删，影子仓库定期打包）
   sessions/<id>.jsonl          # 会话日志（过期的自动清理，见上面的 keepSessionDays）
   sessions/blobs/              # 日志里的截图、PDF（按内容命名，没有日志引用时一起清理）
   state/
     approvals.json             # "在这个目录里总是允许"的规则（按工作目录）
     sessions.jsonl             # 会话索引
     sessions-pruned            # 上次清理会话日志的时间（修改时间）
+    checkpoints-pruned         # 上次整理 checkpoints/ 的时间（修改时间）
     trust.json                 # 项目层插件的确认记录（按内容哈希）
     secrets/<id>.json          # 各插件的密钥，0600
     faults.json                # 连续崩溃记录
