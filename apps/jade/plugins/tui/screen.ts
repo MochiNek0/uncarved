@@ -137,8 +137,6 @@ export const red = paint("31", "39");
 export const green = paint("32", "39");
 export const yellow = paint("33", "39");
 export const cyan = paint("36", "39");
-/** 亮黑：终端配色里的灰色，深色、浅色主题下都看得清 */
-export const gray = paint("90", "39");
 export const bold = paint("1", "22");
 export const italic = paint("3", "23");
 export const underline = paint("4", "24");

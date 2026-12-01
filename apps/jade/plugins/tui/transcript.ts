@@ -6,7 +6,7 @@
 import type { Block, EventDataMap, LogEvent, PendingCall, Runtime, TurnEndReason, Usage } from "uncarved";
 import type { EventRenderer, ToolRenderer } from "@uncarved/jade-api/services";
 import { clip, clipStyled, detailsOf, preview, summarize } from "./render.ts";
-import { bold, cyan, dim, gray, green, red, yellow, type Screen } from "./screen.ts";
+import { bold, cyan, dim, green, red, yellow, type Screen } from "./screen.ts";
 
 export type Notice = Parameters<Parameters<Runtime["subscribe"]>[0]>[0];
 
@@ -219,8 +219,8 @@ export function transcript(opts: TranscriptOptions): Transcript {
       return typeof p === "string" ? p : preview(c.input);
     },
     echo: (text) => {
-      // 用户说的话：› 和输入框的提示符一样是青色，正文灰色，和默认颜色的回复区分开
-      const shown = (t: string) => (t.startsWith("/") ? cyan(`› ${t}`) : `\n${cyan("›")} ${gray(t.replace(/\n/g, "\n  "))}`);
+      // 用户说的话：› 和输入框的提示符一样是青色，正文粗体，和不加粗的回复区分开
+      const shown = (t: string) => (t.startsWith("/") ? cyan(`› ${t}`) : `\n${cyan("›")} ${bold(t.replace(/\n/g, "\n  "))}`);
       // 很长的输入（粘贴的日志）只显示开头几行，其余折叠起来，点击或 ctrl+o 展开
       const lines = text.split("\n");
       if (lines.length <= MAX_ECHO_LINES) screen.log(shown(text));
