@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, computerTool, describeElement, fitText, ocrText, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
+import { blind, computerTool, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type Element, type Settled } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
@@ -679,7 +679,7 @@ describe("OCR", () => {
     expect(blind([], ["Hello"])).toBe(false);
   });
 
-  test("lines go top to bottom and left to right within a row, in screenshot coordinates, with no spaces between Chinese characters", () => {
+  test("OCR lines become text elements, top to bottom and left to right within a row, in screen coordinates, with no spaces between Chinese characters", () => {
     const lines: OcrLine[] = [
       { text: "群 聊 消 息", x: 1000, y: 400, width: 200, height: 20 },
       { text: "Mei Chen", x: 100, y: 200, width: 120, height: 20 },
@@ -688,22 +688,62 @@ describe("OCR", () => {
       { text: "0", x: 50, y: 300, width: 20, height: 20 },
       { text: "O", x: 50, y: 500, width: 20, height: 20 },
     ];
-    expect(ocrText(lines, shot)).toEqual(["Mei Chen @ (80, 105)", "10:21 @ (315, 107)", "评审会改到 3:10 PM，好吗 @ (600, 155)", "群聊消息 @ (550, 205)"]);
+    const els = ocrElements(lines);
+    expect(els.map((e) => e.name)).toEqual(["Mei Chen", "10:21", "评审会改到 3:10 PM，好吗", "群聊消息"]);
+    expect(els[0]).toEqual({ role: "text", name: "Mei Chen", x: 100, y: 200, width: 120, height: 20, ocr: true });
     // 一个汉字是一条消息，留着；一个字母、数字是图标被认成了字，去掉
-    expect(ocrText([{ text: "好", x: 0, y: 0, width: 20, height: 20 }, { text: "0", x: 0, y: 40, width: 20, height: 20 }], shot)).toEqual(["好 @ (5, 5)"]);
+    expect(ocrElements([{ text: "好", x: 0, y: 0, width: 20, height: 20 }, { text: "0", x: 0, y: 40, width: 20, height: 20 }]).map((e) => e.name)).toEqual(["好"]);
   });
 
-  test("a blind window gets the OCR text after the element list; a window UI Automation can read is not OCR'd", async () => {
+  test("a blind window gets the OCR lines as numbered text elements after the controls; a window UI Automation can read is not OCR'd", async () => {
     const ocr: OcrLine[] = [{ text: "Mei Chen", x: 100, y: 200, width: 120, height: 20 }];
     const wx = fakeDriver({ elements: [{ role: "pane", name: "", ...at }], texts: [], ocr });
     const look = await computerTool({ driver: () => wx.driver }).firstLook(new AbortController().signal);
     const t = look.flatMap((b) => (b.kind === "text" && b.text.startsWith("Elements") ? [b.text] : [])).join("");
-    expect(t.endsWith(`not clickable by number):
+    expect(t.endsWith(`(click one with element: <number>):
 ${OCR_NOTE}
-Mei Chen @ (80, 105)`)).toBe(true);
+[1] pane at (3, 3)
+[2] text "Mei Chen" at (80, 105)`)).toBe(true);
     const web = fakeDriver({ elements: [{ role: "button", name: "Send", ...at }], texts: ["Ravi: moved to 2:10 PM"], ocr });
     await computerTool({ driver: () => web.driver }).firstLook(new AbortController().signal);
     expect(web.calls).not.toContain("ocr");
+  });
+});
+
+describe("OCR lines by number", () => {
+  // 微信那样的窗口：UI Automation 什么也没有，OCR 读到会话列表
+  const ocr: OcrLine[] = [
+    { text: "寇 依 小 猪 包", x: 300, y: 340, width: 180, height: 30 },
+    { text: "蔻 依 小 猪 包", x: 300, y: 700, width: 180, height: 30 },
+  ];
+
+  test("a click on an OCR line by number clicks the centre of that line, and the review sees its text", async () => {
+    const { calls, driver } = fakeDriver({ elements: [], ocr });
+    const tool = computerTool({ driver: () => driver });
+    await tool.firstLook(new AbortController().signal);
+    tool.viewed();
+    const r = await tool.execute({ action: "click", element: 2 }, { signal: new AbortController().signal } as never);
+    expect(r.isError).toBeFalsy();
+    expect(calls.filter((c) => c.startsWith("click"))).toEqual(["click 390 715 left 1"]);
+    expect(firstText(r)).toContain('[2] text "蔻依小猪包"');
+  });
+
+  test("after earlier steps an OCR line is found again by reading the screen again, and not clicked when it is gone", async () => {
+    const { calls, driver } = fakeDriver({ elements: [], ocr });
+    const tool = computerTool({ driver: () => driver });
+    await tool.firstLook(new AbortController().signal);
+    tool.viewed();
+    // 第一步之后列表往下挪了 40
+    driver.ocr = async () => (calls.push("ocr"), ocr.map((l) => ({ ...l, y: l.y + 40 })));
+    await tool.execute({ actions: [{ action: "key", keys: "esc" }, { action: "click", element: 2 }] }, { signal: new AbortController().signal } as never);
+    expect(calls.filter((c) => c.startsWith("click"))).toEqual(["click 390 755 left 1"]);
+    tool.viewed();
+    await tool.execute({ action: "screenshot" }, { signal: new AbortController().signal } as never);
+    tool.viewed();
+    driver.ocr = async () => [ocr[0]!];
+    const r = await tool.execute({ actions: [{ action: "key", keys: "esc" }, { action: "click", element: 2 }] }, { signal: new AbortController().signal } as never);
+    expect(firstText(r)).toContain('[2] text "蔻依小猪包" is no longer in the active window');
+    expect(calls.filter((c) => c.startsWith("click"))).toHaveLength(1);
   });
 });
 

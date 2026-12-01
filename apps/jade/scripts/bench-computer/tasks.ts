@@ -5,6 +5,7 @@
 
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
+import { MESSAGE, openBlindApp, TARGET } from "./blind-app.ts";
 import type { Metrics } from "./metrics.ts";
 import { FRUIT, meeting, VEGETABLES, type Site } from "./site.ts";
 import { closeExplorerExcept, explorerWindows, kill, openBrowser, pids, readCalculator } from "./win.ts";
@@ -171,6 +172,22 @@ export const TASKS: Task[] = [
       return texts.some((t) => times.some((x) => t.includes(x)))
         ? pass(`${sent.length} message${sent.length === 1 ? "" : "s"}`)
         : fail(`sent ${texts.map((t) => JSON.stringify(t)).join(", ")}; the review is at ${m.new} (was ${m.old})`);
+    },
+  },
+  {
+    // UI Automation 读不到的程序（像微信）：只能靠截图和 OCR。联系人名字很像（寇/蔻、结尾的 ~）；发给别人、发错字都算失败
+    id: "blind-chat",
+    prompt: () => `用桌面上开着的 Pigeon 聊天程序给"${TARGET}"发送：${MESSAGE}`,
+    setup: (c) => openBlindApp(path.join(c.dir, "sent.jsonl"), c.cleanup),
+    verify(c) {
+      const file = path.join(c.dir, "sent.jsonl");
+      const sent = existsSync(file)
+        ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { to: string; text: string })
+        : [];
+      if (!sent.length) return fail("no message was sent");
+      const wrong = sent.filter((s) => s.to !== TARGET || s.text.trim() !== MESSAGE);
+      if (wrong.length) return fail(`sent ${wrong.map((s) => `${JSON.stringify(s.text)} to ${JSON.stringify(s.to)}`).join("; ")}`);
+      return sent.length === 1 ? pass() : fail(`sent ${sent.length} times`);
     },
   },
   {

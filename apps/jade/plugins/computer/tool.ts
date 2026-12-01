@@ -183,7 +183,7 @@ interface Point {
 }
 
 /** 最近一次截图，连同那时前台窗口的标题和控件 */
-export type Look = Screen & { elements: Element[]; title?: string; texts?: string[] };
+export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: true };
 
 /**
  * 驱动读到的文字里去掉和控件的名字、内容一样的（网页里链接、按钮上的字常常还是一个单独的 Text 控件）和紧挨着重复的，导出给测试。
@@ -243,10 +243,10 @@ export function blind(elements: readonly Element[], texts: readonly string[]): b
   return texts.length === 0 && elements.filter((e) => e.name.trim() || e.value?.trim()).length < 3;
 }
 
-/** OCR 读到的文字前面的说明：哪来的、可能有错字、按坐标点 */
+/** OCR 读到的行在列表里的说明：哪来的、可能有错字（形近的字、~ 这类符号），按编号点，名字相近时看截图核对 */
 export const OCR_NOTE =
-  "(UI Automation sees nothing in this window, so this text was read from the screen by OCR: it may have recognition errors, " +
-  "and each line ends with its position in the screenshot, to click with x and y)";
+  "(UI Automation sees nothing in this window, so the text lines below were read from the screen by OCR. Click one with element: <number> like any element. " +
+  "OCR makes mistakes: similar-looking characters get swapped and symbols such as ~ get dropped or changed, so when names are alike, check the one you pick against the screenshot.)";
 
 /** 汉字和全角标点 */
 const CJK = "\\p{Script=Han}\\u3000-\\u303f\\uff00-\\uffef";
@@ -255,28 +255,25 @@ const CJK_GAP = new RegExp(`(?<=[${CJK}])\\s+(?=[${CJK}])`, "gu");
 const PUNCT_GAP = /\s+(?=[　-〿＀-￯])|(?<=[　-〿＀-￯])\s+/gu;
 
 /**
- * OCR 读到的行，按截图上从上到下、同一行从左到右排好，每行写成"文字 @ (截图里的中心坐标)"，导出给测试。
+ * OCR 读到的行变成列表里的 text（屏幕坐标，和控件一样），按从上到下、同一行从左到右排好，导出给测试。
  * Windows 的 OCR 按区域给行，顺序跳来跳去；中文按字分词，Text 里每个字之间有空格（"文 件 夹"），去掉
  */
-export function ocrText(lines: readonly OcrLine[], shot: Pick<Screen, "width" | "height" | "shotWidth" | "shotHeight" | "left" | "top">): string[] {
+export function ocrElements(lines: readonly OcrLine[]): Element[] {
   const at = lines
-    .map((l) => ({
-      text: l.text.replace(CJK_GAP, "").replace(PUNCT_GAP, "").trim(),
-      x: Math.round(((l.x + l.width / 2 - (shot.left ?? 0)) * shot.shotWidth) / shot.width),
-      y: Math.round(((l.y + l.height / 2 - (shot.top ?? 0)) * shot.shotHeight) / shot.height),
-      h: (l.height * shot.shotHeight) / shot.height,
-    }))
+    .map((l) => ({ ...l, text: l.text.replace(CJK_GAP, "").replace(PUNCT_GAP, "").trim(), cy: l.y + l.height / 2 }))
     // 只有一个字母、数字或符号的多半是图标、头像、角标被认成了字（微信的会话列表里一屏好几个 "0"、"O"）；一个汉字留着（"好"）
     .filter((l) => l.text && !/^[\p{L}\p{N}\p{P}\p{S}]$/u.test(l.text) || /^\p{Script=Han}$/u.test(l.text))
-    .sort((a, b) => a.y - b.y);
+    .sort((a, b) => a.cy - b.cy);
   // 中心高低差不到半个字高的算同一行，行内按 x
   const rows: (typeof at)[] = [];
   for (const l of at) {
     const row = rows.at(-1);
-    if (row && Math.abs(l.y - row[0]!.y) < Math.max(2, Math.min(l.h, row[0]!.h) / 2)) row.push(l);
+    if (row && Math.abs(l.cy - row[0]!.cy) < Math.max(2, Math.min(l.height, row[0]!.height) / 2)) row.push(l);
     else rows.push([l]);
   }
-  return rows.flatMap((r) => r.sort((a, b) => a.x - b.x)).map((l) => `${l.text} @ (${l.x}, ${l.y})`);
+  return rows
+    .flatMap((r) => r.sort((a, b) => a.x - b.x))
+    .map((l) => ({ role: "text", name: l.text, x: l.x, y: l.y, width: l.width, height: l.height, ocr: true as const }));
 }
 
 const STEP_PROPERTIES = {
@@ -658,7 +655,10 @@ async function perform(d: Driver, steps: readonly Step[], ops: readonly Op[], sc
       let e = was;
       const label = `on [${s.element}] ${was.role}${was.name ? ` ${JSON.stringify(was.name.slice(0, 60))}` : ""}`;
       if (state.moved) {
-        const now = await d.elements(MAX_ELEMENTS, signal).catch(() => undefined);
+        // OCR 读到的行不在 elements() 里：再读一次屏幕找它
+        const now = was.ocr
+          ? d.ocr && (await d.ocr(MAX_TEXT_CHARS, signal).then(ocrElements).catch(() => undefined))
+          : await d.elements(MAX_ELEMENTS, signal).catch(() => undefined);
         if (now) {
           const found = relocate(was, now);
           if (!found) throw new StepFailed(`[${s.element}] ${was.role}${was.name ? ` ${JSON.stringify(was.name.slice(0, 60))}` : ""} is no longer in the active window after the earlier steps, so it was not clicked`);
@@ -751,20 +751,23 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       signal.throwIfAborted();
     }
     let texts: string[] = [];
+    let ocr = false;
     try {
       // 驱动多读一些，fitText 再把每行截短放进 MAX_TEXT_CHARS
       if (d.texts) texts = fitText(visibleText(await d.texts(MAX_TEXT_CHARS * 4, signal), elements), MAX_TEXT_CHARS);
-      // UI Automation 在这个窗口里读不到东西（微信 4.x、游戏）：用 OCR 从屏幕上读字，每行带截图坐标，好按坐标点
+      // UI Automation 在这个窗口里读不到东西（微信 4.x、游戏）：用 OCR 从屏幕上读字，每行作为 text 加进列表，按编号点
       if (d.ocr && blind(elements, texts)) {
-        const lines = await d.ocr(MAX_TEXT_CHARS, signal);
-        const read = ocrText(lines, screen);
-        if (read.length) texts = [OCR_NOTE, ...read];
+        const read = ocrElements(await d.ocr(MAX_TEXT_CHARS, signal));
+        if (read.length) {
+          elements = [...elements, ...read];
+          ocr = true;
+        }
       }
     } catch (err) {
       if (err instanceof StoppedError) throw err;
       signal.throwIfAborted();
     }
-    return { ...screen, elements, ...(title ? { title } : {}), ...(texts.length ? { texts } : {}) };
+    return { ...screen, elements, ...(title ? { title } : {}), ...(texts.length ? { texts } : {}), ...(ocr ? { ocr: true as const } : {}) };
   }
 
   /** 交给模型的截图和控件列表 */
@@ -775,7 +778,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     return [
       text(`${intro} Screen now (${l.shotWidth}x${l.shotHeight}):`),
       image(l),
-      ...(list || texts ? [text(`${LIST_HEAD}${l.title ? ` ${JSON.stringify(l.title.slice(0, 80))}` : ""} (click one with element: <number>):\n${list}${texts}`)] : []),
+      ...(list || texts ? [text(`${LIST_HEAD}${l.title ? ` ${JSON.stringify(l.title.slice(0, 80))}` : ""} (click one with element: <number>):\n${l.ocr ? `${OCR_NOTE}\n` : ""}${list}${texts}`)] : []),
     ];
   };
 

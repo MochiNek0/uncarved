@@ -53,6 +53,11 @@ export interface Element {
   y: number;
   width: number;
   height: number;
+  /**
+   * 不是控件，是 OCR 从屏幕上读到的一行字（role 是 text）：UI Automation 读不到东西的窗口里由 tool.ts 加进列表，
+   * 好按编号点。驱动的 elements() 不给它
+   */
+  ocr?: true;
 }
 
 export interface Driver {
