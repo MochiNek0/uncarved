@@ -117,7 +117,8 @@ export default definePlugin({
       point: "context.build",
       fn: (req) => {
         const main = child ? [] : [segment(mainPrompt(new Set(req.tools.map((t) => t.name))))];
-        const model = models?.current();
+        // 子会话可能用的是另一个模型（task、computer 的 model 配置）：按它自己的说，查不到时不说，免得说错
+        const model = ctx.session.model ? models?.describe?.(ctx.session.model) : models?.current();
         // 说成"配置的模型"：服务商的别名、路由背后实际回复的可能是别的模型
         const modelLine = model?.model
           ? [segment(`Jade is configured to use the model "${model.model}" via ${model.via}. If the user asks which model you are, answer with this rather than guessing from your training.`)]

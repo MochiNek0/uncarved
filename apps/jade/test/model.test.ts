@@ -261,6 +261,22 @@ describe("/model", () => {
     }
   });
 
+  test("describe tells what complete would use for a model name, without switching", async () => {
+    const { host, models } = await setup();
+    try {
+      // 保存过的：它自己的服务和设置
+      expect(models.describe!("m2")).toMatchObject({ model: "m2", via: "an OpenAI-compatible API at b.example", maxTokens: 64000 });
+      // 没保存过的名字：当前服务上的，不带 m2 的设置
+      const m3 = models.describe!("m3")!;
+      expect(m3).toMatchObject({ model: "m3", via: "an OpenAI-compatible API at a.example" });
+      expect(m3.maxTokens).toBeUndefined();
+      expect(models.describe!("m1")).toEqual(models.current());
+      expect(models.current()!.model).toBe("m1");
+    } finally {
+      await host.close();
+    }
+  });
+
   test("saved lists the model names complete accepts", async () => {
     const { host, models } = await setup();
     try {

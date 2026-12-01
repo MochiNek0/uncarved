@@ -108,22 +108,33 @@ export default definePlugin({
       p.catch(() => savedProviders.delete(key));
       return p;
     };
-    const saved = async (name: string): Promise<RetryingProvider> => {
-      for (const s of await readSavedServices(modelsFile)) {
+    /**
+     * 名字是 name 的模型用哪份配置：保存过的优先；"current" 是 .env 里的当前模型本身；
+     * 都不是时为 undefined（没配模型，或当前服务不是内置的那几种）
+     */
+    const resolve = (name: string, services: SavedService[]): Env | "current" | undefined => {
+      for (const s of services) {
         const m = s.models.find((x) => x.name === name);
         const kind = providerKind(s.env);
         if (!m || !isBuiltinKind(kind)) continue;
-        return cachedBuild({ ...s.env, ...m.settings, JADE_PROVIDER: kind, [MODEL_KEY[kind]]: m.name });
+        return { ...s.env, ...m.settings, JADE_PROVIDER: kind, [MODEL_KEY[kind]]: m.name };
       }
-      if (!hasProvider(env)) throw notConfigured();
+      if (!hasProvider(env)) return undefined;
       // 只写在 .env 里、没保存过的当前模型
-      if (providerInfo(env).model === name) return provider();
+      if (providerInfo(env).model === name) return "current";
       // 当前服务上的另一个模型（没保存过）：用这个服务的地址和密钥，不带当前模型自己的设置，用服务的默认值
       const kind = providerKind(env);
-      if (!isBuiltinKind(kind)) throw new Error(`model ${JSON.stringify(name)} is not one of the models saved by /model (${modelsFile})`);
+      if (!isBuiltinKind(kind)) return undefined;
       const snapshot: Env = { ...env, JADE_PROVIDER: kind, [MODEL_KEY[kind]]: name };
       for (const k of MODEL_SETTINGS) delete snapshot[k];
-      return cachedBuild(snapshot);
+      return snapshot;
+    };
+    const saved = async (name: string): Promise<RetryingProvider> => {
+      const found = resolve(name, await readSavedServices(modelsFile));
+      if (found === "current") return provider();
+      if (found) return cachedBuild(found);
+      if (!hasProvider(env)) throw notConfigured();
+      throw new Error(`model ${JSON.stringify(name)} is not one of the models saved by /model (${modelsFile})`);
     };
 
     // models.json 里填的单价：jade/cost 每个回复都要查，是同步的，按文件的修改时间缓存（别的会话、手改文件也看得到）
@@ -152,31 +163,41 @@ export default definePlugin({
     // 转发的 provider：会话创建时固定的是这个壳，/model 之后下一次请求就用新的配置
     ctx.provide("provider@1", { id: "jade/models", complete: current } satisfies Provider);
 
+    /** 一份配置的模型是什么样的（models@1 的 current、describe） */
+    const describe = (snapshot: Env): NonNullable<ReturnType<Models["current"]>> => {
+      const info = providerInfo(snapshot);
+      let vision = true;
+      try {
+        vision = visionFromEnv(snapshot);
+      } catch {
+        // 写错的 JADE_VISION 在创建 provider 时报错，这里当作不能看
+        vision = false;
+      }
+      let maxTokens: number | undefined;
+      try {
+        maxTokens = snapshot.JADE_MAX_TOKENS ? parseTokens("JADE_MAX_TOKENS", snapshot.JADE_MAX_TOKENS) : undefined;
+      } catch {
+        // 写错的在创建 provider 时报错
+      }
+      return {
+        kind: info.kind,
+        model: info.model,
+        via: via(info.kind, info.baseURL),
+        contextWindow: contextWindow(info.model, snapshot),
+        vision,
+        ...(maxTokens === undefined ? {} : { maxTokens }),
+      };
+    };
+
     ctx.provide("models@1", {
       current() {
-        if (!hasProvider(env)) return undefined;
-        const info = providerInfo(env);
-        let vision = true;
-        try {
-          vision = visionFromEnv(env);
-        } catch {
-          // 写错的 JADE_VISION 在创建 provider 时报错，这里当作不能看
-          vision = false;
-        }
-        let maxTokens: number | undefined;
-        try {
-          maxTokens = env.JADE_MAX_TOKENS ? parseTokens("JADE_MAX_TOKENS", env.JADE_MAX_TOKENS) : undefined;
-        } catch {
-          // 写错的在创建 provider 时报错
-        }
-        return {
-          kind: info.kind,
-          model: info.model,
-          via: via(info.kind, info.baseURL),
-          contextWindow: contextWindow(info.model, env),
-          vision,
-          ...(maxTokens === undefined ? {} : { maxTokens }),
-        };
+        return hasProvider(env) ? describe(env) : undefined;
+      },
+      describe(name) {
+        // 同步的：models.json 读按修改时间缓存的那份（同 price）
+        const found = resolve(name, savedNow());
+        if (found === "current") return describe(env);
+        return found ? describe(found) : undefined;
       },
       complete,
       price,

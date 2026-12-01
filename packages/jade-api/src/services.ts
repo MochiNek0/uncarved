@@ -193,6 +193,11 @@ export interface Models {
       onSend?: () => void;
     },
   ): Promise<ModelResponse>;
+  /**
+   * complete 的 model 用这个名字时实际是什么样的模型（和 current() 同样的信息）；找不到时 undefined。
+   * 按 complete 选模型的规则：/model 保存过的优先，其次是当前服务上的这个名字
+   */
+  describe?(model: string): ReturnType<Models["current"]>;
   /** 服务提供的模型列表；不支持或出错时为空 */
   list(): Promise<string[]>;
   /** 给这个名字的模型填过的单价在 at 这一刻是多少（当前服务上的优先）；没填时 undefined */

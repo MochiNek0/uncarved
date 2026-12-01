@@ -201,6 +201,11 @@ export interface SessionControl {
   readonly parent?: SessionRef;
   /** 第几层子会话：顶层会话是 0 */
   readonly depth: number;
+  /**
+   * 本会话用的模型名（SpawnOptions.model，没给时沿用父会话的）；没有时用 models@1 的当前模型。
+   * 插件要知道子会话真正在用哪个模型（告诉模型它是谁、按它的上下文窗口算）时看这个，再用 models@1 的 describe 查
+   */
+  readonly model?: string;
   /** 本会话还能不能开子会话（层数上限，见 spawn）。不能时开子会话的工具就不必注册了 */
   readonly canSpawn: boolean;
   /**
@@ -223,6 +228,11 @@ export interface SpawnOptions {
   tools?: (tool: SessionTool) => boolean;
   /** 子会话用的模型；不给时和本会话相同 */
   provider?: Provider;
+  /**
+   * provider 用的模型名（models@1 的 complete 能用的那种），记在子会话的 SessionControl.model 上，让子会话里的插件知道它用的是哪个模型。
+   * 不给时：没给 provider 就沿用本会话的，给了 provider 就当作不知道（插件按 models@1 的当前模型算）
+   */
+  model?: string;
   /** 给子会话的系统提示词（它的角色和任务的做法），放在核心的委派说明之后、其他插件给的之前 */
   system?: string;
   /** 中止时不再等同时数量的名额（例如这次工具调用的 ToolContext.signal） */

@@ -494,6 +494,26 @@ report: a.txt is x`);
     expect(shared.modelOptions).toEqual(["cheap"]);
   });
 
+  test("a sub-agent on another model is told that model, and the main session keeps its own", async () => {
+    const { host, shared, send } = await scriptedHost({ config: { "jade/task": { model: "cheap" } } });
+    shared.described = { cheap: { kind: "scripted", model: "cheap", via: "another script", contextWindow: 100_000 } };
+    shared.script.push(use("u1", "task", { description: "look", prompt: "look" }), say("report"), say("done"));
+    const s = await host.sessions.open();
+    await send(s, "go");
+    const [main, child] = shared.requests.map((r) => r.system.map((x) => x.text).join("\n"));
+    expect(main).toContain(`configured to use the model "s1" via a script`);
+    expect(child).toContain(`configured to use the model "cheap" via another script`);
+    expect(child).not.toContain(`"s1"`);
+  });
+
+  test("a sub-agent whose model cannot be looked up is not told the session's model instead", async () => {
+    const { host, shared, send } = await scriptedHost({ config: { "jade/task": { model: "cheap" } } });
+    shared.script.push(use("u1", "task", { description: "look", prompt: "look" }), say("report"), say("done"));
+    const s = await host.sessions.open();
+    await send(s, "go");
+    expect(shared.requests[1]!.system.map((x) => x.text).join("\n")).not.toContain("configured to use the model");
+  });
+
   test("a symlink inside the working directory that points outside is put to the user", async () => {
     const { home, cwd, host, shared, send } = await scriptedHost({ config: ASK });
     await writeFile(path.join(home, "creds"), "secret");

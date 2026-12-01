@@ -68,7 +68,8 @@ export default definePlugin({
     // 不配置时不限步数：子 Agent 做完就报告，接近上下文窗口时也会被要求报告
     const maxSteps = typeof configured === "number" && Number.isInteger(configured) && configured > 0 ? configured : Infinity;
     const write = ctx.config.write === true;
-    const window = () => models.current()?.contextWindow ?? FALLBACK_WINDOW;
+    // 子会话按它自己用的模型（spawn 时给的 model）算
+    const window = () => (ctx.session.model ? models.describe?.(ctx.session.model) : models.current())?.contextWindow ?? FALLBACK_WINDOW;
     const wrapUpConfig = ctx.config.wrapUpTokens;
     const wrapUpTokens = typeof wrapUpConfig === "number" && Number.isInteger(wrapUpConfig) && wrapUpConfig > 0 ? wrapUpConfig : DEFAULT_WRAP_UP_TOKENS;
     /** 历史到了这么多 token 就停下来写报告 */
@@ -95,7 +96,7 @@ export default definePlugin({
             signal,
             label: description,
             system,
-            ...(provider ? { provider } : {}),
+            ...(provider ? { provider, model } : {}),
             // 只读时：只读的工具，加上 bash 这类按命令判断的（只放行只读的调用，由谁判断见 register、childHooks）。
             // 子 Agent 不能问用户问题（ask_user）：它的过程用户看不到，问了也没有上下文
             tools: (t) => t.name !== "ask_user" && (write || t.effect === "read" || t.meta?.shell !== undefined),

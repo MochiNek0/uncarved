@@ -58,6 +58,8 @@ export interface Shared {
   saved: string[];
   /** models@1.list 返回的模型名 */
   listed: string[];
+  /** models@1.describe 按模型名返回的；没有的返回 undefined */
+  described?: Record<string, NonNullable<Shared["current"]>>;
   /** 插件经 ctx.input.set 放进输入框的文字，按先后 */
   drafts: string[];
   /** 插件经 ctx.status 设置过的状态栏段落，按先后 */
@@ -87,7 +89,7 @@ const FAKE_MODEL = `export default { process(ctx) {
     for (const b of res.content) if (b.kind === "text") opts.onDelta?.({ kind: "text", text: b.text });
     if (opts.signal?.aborted) throw new Error("aborted");
     return res;
-  }, list: async () => g().listed, saved: async () => g().saved, price: (model, at) => g().price?.(model, at) });
+  }, list: async () => g().listed, describe: (name) => g().described?.[name], saved: async () => g().saved, price: (model, at) => g().price?.(model, at) });
 } };`;
 
 const FAKE_FRONTEND = `const plain = (t) => (typeof t === "string" ? t : Array.isArray(t) ? t.map(plain).join("") : (t?.text ?? ""));

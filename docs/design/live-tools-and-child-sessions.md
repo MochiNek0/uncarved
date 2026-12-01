@@ -79,6 +79,8 @@ interface SessionHandle {          // ctx.session 上新增
   spawn(opts: SpawnOptions): Promise<ChildSession>
   /** 本会话的父会话；顶层会话没有 */
   readonly parent?: SessionRef
+  /** 本会话用的模型名（SpawnOptions.model）；没有时是 models@1 的当前模型 */
+  readonly model?: string
 }
 
 interface SpawnOptions {
@@ -88,6 +90,8 @@ interface SpawnOptions {
   tools?: (t: ToolInfo) => boolean
   /** 子会话用的模型；不给时用会话的 provider@1 */
   provider?: Provider
+  /** provider 用的模型名，子会话的 SessionControl.model 就是它；不给 provider 时沿用本会话的 */
+  model?: string
   /** 打开子会话的插件给它的系统提示词，放在其他插件给的之前 */
   system?: string
   /** 中止时不再等同时数量的名额（工具调用的 ToolContext.signal） */

@@ -107,6 +107,8 @@ interface Child {
   label?: string;
   tools?: (t: SessionTool) => boolean;
   system?: string;
+  /** 子会话用的模型名（SpawnOptions.model） */
+  model?: string;
 }
 
 /** 核心放在子会话系统提示词最前面的委派说明（设计稿 live-tools-and-child-sessions 7.3） */
@@ -706,6 +708,8 @@ export class Sessions implements SessionManager {
     }
     const host = this.#host;
     const provider = opts.provider ?? parent.provider;
+    // 换了 provider 却没说模型名时不知道它是哪个模型，不沿用父会话的
+    const model = typeof opts.model === "string" && opts.model ? opts.model : opts.provider ? undefined : parent.child?.model;
     const child: Child = {
       session: parent,
       ref: { sessionId: opts.parent.sessionId, eventId: opts.parent.eventId },
@@ -713,6 +717,7 @@ export class Sessions implements SessionManager {
       ...(typeof opts.label === "string" && opts.label ? { label: opts.label } : {}),
       ...(typeof opts.tools === "function" ? { tools: opts.tools } : {}),
       ...(typeof opts.system === "string" && opts.system ? { system: opts.system } : {}),
+      ...(model ? { model } : {}),
     };
     const s: LiveSession = new LiveSession(crypto.randomUUID(), parent.store, host.report, () => this.#guarded(s), child);
     const core = this.#corePlugin(s);
@@ -919,6 +924,7 @@ export class Sessions implements SessionManager {
         },
         ...(s.child ? { parent: { ...s.child.ref } } : {}),
         depth: s.depth,
+        ...(s.child?.model ? { model: s.child.model } : {}),
         canSpawn: layer !== "project" && s.depth < this.#limits().maxDepth,
         spawn: (opts) => {
           if (scope.closed) return Promise.reject(new StaleContext(id));

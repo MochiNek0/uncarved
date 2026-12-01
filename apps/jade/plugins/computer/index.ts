@@ -147,7 +147,7 @@ export default definePlugin({
         spawn: async (ref, signal, control) => {
           opening.set(ref.eventId, control);
           try {
-            return await ctx.session.spawn({ parent: ref, signal, label: "computer", system: systemPrompt(platform), tools: (t) => t.name === "computer", ...(provider ? { provider } : {}) });
+            return await ctx.session.spawn({ parent: ref, signal, label: "computer", system: systemPrompt(platform), tools: (t) => t.name === "computer", ...(provider ? { provider, model } : {}) });
           } finally {
             opening.delete(ref.eventId);
           }
