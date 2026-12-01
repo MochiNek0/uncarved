@@ -6,6 +6,8 @@
 //
 // 急停：每个键鼠动作之前看鼠标是不是在（它所在显示器的）左上角，是的话不执行，回 STOP（用户把鼠标甩到角上就能让它停）。
 //
+// 不碰 jade 自己的窗口（终端、编辑器，见 C# 的 FindOwn）：打进去的字会变成用户的消息。type 每个字之前看前台窗口还是不是开始时那个。
+//
 // 元素：用 UI Automation 读前台窗口里能操作的控件（按钮、输入框、勾选框……）的名字、状态和位置，模型可以按编号点，
 // 不用从截图里估坐标。Chrome 和 Edge 的网页内容也在里面；它们第一次被问时才打开网页的无障碍树，所以每个窗口第一次读两遍。
 
@@ -37,8 +39,19 @@ public static class JadeComputer {
   [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
   [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT p, uint flags);
   [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO info);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("kernel32.dll")] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+  [DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode)] static extern bool Process32First(IntPtr s, ref PROCESSENTRY32 e);
+  [DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode)] static extern bool Process32Next(IntPtr s, ref PROCESSENTRY32 e);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
 
   struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct PROCESSENTRY32 {
+    public uint dwSize, cntUsage, th32ProcessID; public IntPtr th32DefaultHeapID; public uint th32ModuleID, cntThreads, th32ParentProcessID;
+    public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile;
+  }
   [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
 
   // 多显示器：截图、控件列表都按前台窗口所在的显示器（没有前台窗口时是主屏）。坐标仍是整个虚拟桌面的物理像素，
@@ -65,10 +78,43 @@ public static class JadeComputer {
   [StructLayout(LayoutKind.Explicit)] struct UNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
   [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public UNION u; }
 
-  public static void Init() {
+  public static void Init(uint jade) {
+    FindOwn(jade);
     try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch (EntryPointNotFoundException) {}
     SetProcessDPIAware();
   }
+
+  // jade 自己的窗口：jade 和它的上级进程（shell、终端、编辑器）的窗口，到 explorer 为止（任务栏、桌面是它的），
+  // 再加上它们开的 conhost（老式控制台的窗口归它）。打进这些窗口的字会变成 jade 收到的用户消息，回车就发出去，
+  // 所以 type、key 在它们在前台时不做，click、drag 不落在它们上面（右键点控制台是粘贴）
+  static readonly HashSet<uint> own = new HashSet<uint>();
+  static void FindOwn(uint jade) {
+    var parent = new Dictionary<uint, uint>();
+    var name = new Dictionary<uint, string>();
+    IntPtr snap = CreateToolhelp32Snapshot(2, 0);
+    if (snap == new IntPtr(-1)) return;
+    try {
+      var e = new PROCESSENTRY32 { dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32)) };
+      for (bool ok = Process32First(snap, ref e); ok; ok = Process32Next(snap, ref e)) {
+        parent[e.th32ProcessID] = e.th32ParentProcessID;
+        name[e.th32ProcessID] = e.szExeFile.ToLowerInvariant();
+      }
+    } finally { CloseHandle(snap); }
+    for (uint p = jade; p != 0 && name.ContainsKey(p) && name[p] != "explorer.exe" && own.Add(p); p = parent[p]) {}
+    foreach (var kv in name)
+      if ((kv.Value == "conhost.exe" || kv.Value == "openconsole.exe") && own.Contains(parent[kv.Key])) own.Add(kv.Key);
+  }
+  static uint PidOf(IntPtr h) { uint pid; GetWindowThreadProcessId(h, out pid); return pid; }
+  static IntPtr RootAt(int x, int y) { return GetAncestor(WindowFromPoint(new POINT { X = x, Y = y }), 2); }
+  static bool Own(IntPtr h) { return h != IntPtr.Zero && own.Contains(PidOf(GetAncestor(h, 2))); }
+  // 前台是 jade 的窗口时只让切走：带 win 键的组合由系统处理（开始菜单、win+r），alt+tab、alt+esc 切窗口
+  static bool SwitchesAway(ushort[] vks) {
+    if (Array.IndexOf(vks, (ushort)0x5B) >= 0) return true;
+    foreach (var vk in vks) if (vk != 0x12 && vk != 0x10 && vk != 0x09 && vk != 0x1B) return false;
+    return Array.IndexOf(vks, (ushort)0x12) >= 0 && vks.Length > 1;
+  }
+  const string OWN_FOCUS = "ERR the active window is the one jade runs in, so nothing was typed or pressed there: click the window you mean to type into (or switch to it with alt+tab) first";
+  const string OWN_POINT = "ERR that point is on the window jade runs in, so it was not clicked: the window you mean may be smaller than the screen or behind it";
 
   static INPUT Mouse(uint flags, uint data) {
     var i = new INPUT { type = 0 };
@@ -238,6 +284,11 @@ public static class JadeComputer {
     var found = Find(root);
     if (seen.Add(h.ToInt64())) { Thread.Sleep(300); found = Find(root); }
     var mon = MonitorRect(MonitorFromWindow(h, 1));
+    // 控件的范围裁到窗口和它所在的显示器以内：窗口没最大化时，网页里露了一半的输入框的中心可能在窗口外面，
+    // 按中心点下去点到的是后面的窗口（jade 的终端），接着打的字就进了那里
+    RECT win;
+    if (!GetWindowRect(h, out win)) win = mon;
+    uint pid = PidOf(h);
     int n = 0;
     var sb = new StringBuilder("OK");
     // 列表的一行（资源管理器的文件）里还有每一列的单元格：行本身就代表这一项，里面的不再单列，免得名额被单元格占满
@@ -245,10 +296,14 @@ public static class JadeComputer {
     foreach (AutomationElement e in found) {
       if (n >= max) break;
       var r = (System.Windows.Rect)e.GetCachedPropertyValue(AutomationElement.BoundingRectangleProperty);
+      if (r.IsEmpty) continue;
+      r.Intersect(new System.Windows.Rect(Math.Max(mon.Left, win.Left), Math.Max(mon.Top, win.Top),
+        Math.Max(0, Math.Min(mon.Right, win.Right) - Math.Max(mon.Left, win.Left)), Math.Max(0, Math.Min(mon.Bottom, win.Bottom) - Math.Max(mon.Top, win.Top))));
       if (r.IsEmpty || r.Width < 2 || r.Height < 2) continue;
       double cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
-      // 只列截图里的（前台窗口所在的显示器）
-      if (cx < mon.Left || cy < mon.Top || cx >= mon.Right || cy >= mon.Bottom) continue;
+      // 中心被别的窗口（置顶的窗口）挡住的不列：点下去点到的是挡住它的。同一个进程的弹出窗口（下拉列表）不算挡住
+      IntPtr top = RootAt((int)cx, (int)cy);
+      if (top != h && PidOf(top) != pid) continue;
       bool inRow = false;
       foreach (var row in rows) if (row.Contains(cx, cy)) { inRow = true; break; }
       if (inRow) continue;
@@ -377,6 +432,7 @@ public static class JadeComputer {
     }
     switch (a[0]) {
       case "click": {
+        if (Own(RootAt(int.Parse(a[1]), int.Parse(a[2])))) return OWN_POINT;
         SetCursorPos(int.Parse(a[1]), int.Parse(a[2]));
         Thread.Sleep(30);
         uint down = Down(a[3]);
@@ -397,6 +453,7 @@ public static class JadeComputer {
       }
       case "drag": {
         int x1 = int.Parse(a[1]), y1 = int.Parse(a[2]), x2 = int.Parse(a[3]), y2 = int.Parse(a[4]);
+        if (Own(RootAt(x1, y1)) || Own(RootAt(x2, y2))) return OWN_POINT;
         uint down = Down(a[5]);
         SetCursorPos(x1, y1);
         MoveTo(x1, y1);
@@ -424,9 +481,14 @@ public static class JadeComputer {
         return ScrollTo(int.Parse(a[1]), int.Parse(a[2]), a[3] == "bottom" ? 100 : 0);
       }
       case "type": {
-        string text = Encoding.UTF8.GetString(Convert.FromBase64String(a[1]));
-        foreach (char c in text) {
-          if (c == '\r') continue;
+        string text = Encoding.UTF8.GetString(Convert.FromBase64String(a[1])).Replace("\r", "");
+        // 键盘输入进的是当时的前台窗口：每个字之前看前台还是开始时那个，换了就停（别的窗口弹出来、点击点到了后面的窗口）
+        IntPtr fg = GetForegroundWindow();
+        if (Own(fg)) return OWN_FOCUS;
+        for (int k = 0; k < text.Length; k++) {
+          if (GetForegroundWindow() != fg)
+            return "ERR the active window changed after " + k + " of " + text.Length + " characters, so the rest was not typed: look at the screen, click the field again and type what is missing";
+          char c = text[k];
           if (c == '\n') Send(Key(0x0D, 0, 0), Key(0x0D, 0, 2));
           else Send(Key(0, c, 4), Key(0, c, 4 | 2));
           Thread.Sleep(5);
@@ -436,6 +498,7 @@ public static class JadeComputer {
       case "key": {
         var vks = new ushort[a.Length - 1];
         for (int k = 1; k < a.Length; k++) vks[k - 1] = ushort.Parse(a[k]);
+        if (Own(GetForegroundWindow()) && !SwitchesAway(vks)) return OWN_FOCUS;
         foreach (var vk in vks) Send(Key(vk, 0, Extended(vk) ? 1u : 0u));
         for (int k = vks.Length - 1; k >= 0; k--) Send(Key(vks[k], 0, (Extended(vks[k]) ? 1u : 0u) | 2));
         return "OK";
@@ -450,7 +513,7 @@ public static class JadeComputer {
 const SCRIPT = `
 $ErrorActionPreference = 'Stop'
 Add-Type -ReferencedAssemblies System.Drawing,UIAutomationClient,UIAutomationTypes,WindowsBase -TypeDefinition $env:JADE_COMPUTER_CS
-[JadeComputer]::Init()
+[JadeComputer]::Init([uint32]$env:JADE_COMPUTER_PID)
 # OCR（Windows.Media.Ocr，Windows 10 起自带）：第一次用时才加载。按用户的语言建引擎（中文系统认中英文），装了的语言里没有时用第一个
 $ocrEngine = $null
 function Invoke-JadeAwait($op, [Type]$t) {
@@ -542,7 +605,7 @@ export function windowsDriver(): Driver {
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
-        env: { ...process.env, JADE_COMPUTER_CS: CSHARP },
+        env: { ...process.env, JADE_COMPUTER_CS: CSHARP, JADE_COMPUTER_PID: String(process.pid) },
       });
     },
     keyArgs: (keys) => keys.map((k) => String(virtualKey(k))),

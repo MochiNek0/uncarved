@@ -164,6 +164,11 @@ export interface HelperOptions {
 }
 
 const COMMAND_MS = 15_000;
+/**
+ * type 每个字再多等这么久：Windows 一个字一个字地发，一千多字的正文要十几秒，原来 15 s 一到就结束进程，
+ * 打到一半停下（还以为失败了重来）
+ */
+const TYPE_MS_PER_CHAR = 30;
 
 /**
  * 按行协议的驱动。辅助进程先回一行 READY，之后每收一行命令回一行：
@@ -231,10 +236,10 @@ export function helperDriver(opts: HelperOptions): Driver {
     return p;
   }
 
-  async function run(cmd: string, signal: AbortSignal): Promise<string> {
+  async function run(cmd: string, signal: AbortSignal, ms = COMMAND_MS): Promise<string> {
     const p = proc ?? (await start(signal));
     p.child.stdin!.write(cmd + "\n");
-    const r = await next(p, COMMAND_MS, signal);
+    const r = await next(p, ms, signal);
     if (r === "STOP") throw new StoppedError("stopped by the user");
     if (r.startsWith("ERR ")) throw new Error(r.slice(4));
     return r;
@@ -256,7 +261,7 @@ export function helperDriver(opts: HelperOptions): Driver {
       await run(`drag ${x1} ${y1} ${x2} ${y2} ${button}`, signal);
     },
     async type(text, signal) {
-      await run(`type ${Buffer.from(text, "utf8").toString("base64")}`, signal);
+      await run(`type ${Buffer.from(text, "utf8").toString("base64")}`, signal, COMMAND_MS + text.length * TYPE_MS_PER_CHAR);
     },
     async key(keys, signal) {
       await run(`key ${(opts.keyArgs ? opts.keyArgs(keys) : keys).join(" ")}`, signal);

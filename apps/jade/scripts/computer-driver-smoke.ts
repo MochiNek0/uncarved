@@ -2,8 +2,10 @@
 // 给 --gtk 时（Linux 的 CI 用）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果。
 // 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字、cmd+s 存盘，从控件列表和文件内容核对。
 // 给 --no-screen 时（macOS 的 CI 用，没有屏幕录制和辅助功能的权限）只查辅助进程编得出、起得来、答得上 fg 和 title。
+// 给 --winforms 时（Windows，在终端里跑，终端在前台）先查不往这个终端打字、点击，再开一个 WinForms 窗口和一个挡住它一个按钮的置顶窗口，
+// 查被挡住的按钮不在控件列表里、长文本打得完、打字中途前台窗口换了就停。
 //
-//   bun apps/jade/scripts/computer-driver-smoke.ts [--gtk] [--textedit] [--no-screen]
+//   bun apps/jade/scripts/computer-driver-smoke.ts [--gtk] [--textedit] [--no-screen] [--winforms]
 //
 // 会操作键鼠：别在自己用着的桌面上跑。
 
@@ -41,6 +43,37 @@ w.connect("destroy", Gtk.main_quit)
 w.show_all()
 w.present()
 Gtk.main()
+`;
+
+/** 一个 WinForms 窗口：多行输入框（标题跟着字数变）、两个按钮；打进 # 时弹出另一个窗口抢走前台 */
+const FORM = String.raw`
+Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object Windows.Forms.Form
+$f.Text = 'jade smoke'; $f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(100, 100); $f.Size = New-Object Drawing.Size(600, 420)
+$t = New-Object Windows.Forms.TextBox; $t.Multiline = $true; $t.AccessibleName = 'Notes'; $t.Location = New-Object Drawing.Point(10, 10); $t.Size = New-Object Drawing.Size(560, 250)
+$v = New-Object Windows.Forms.Button; $v.Text = 'Visible'; $v.Location = New-Object Drawing.Point(10, 280); $v.Size = New-Object Drawing.Size(120, 40)
+$c = New-Object Windows.Forms.Button; $c.Text = 'Covered'; $c.Location = New-Object Drawing.Point(300, 280); $c.Size = New-Object Drawing.Size(120, 40)
+$script:popped = $false
+$t.Add_TextChanged({
+  $f.Text = 'jade smoke ' + $t.TextLength
+  if (-not $script:popped -and $t.Text.Contains('#')) {
+    $script:popped = $true
+    $p = New-Object Windows.Forms.Form; $p.Text = 'jade popup'; $p.StartPosition = 'Manual'; $p.Location = New-Object Drawing.Point(720, 100); $p.Size = New-Object Drawing.Size(300, 200)
+    $p.Show(); $p.Activate()
+  }
+})
+$f.Controls.AddRange(@($t, $v, $c))
+$f.Add_Shown({ $f.Activate() })
+[Windows.Forms.Application]::Run($f)
+`;
+
+/** 另一个进程里的置顶窗口，盖住 FORM 的 Covered 按钮 */
+const COVER = String.raw`
+Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object Windows.Forms.Form
+$f.Text = 'jade cover'; $f.FormBorderStyle = 'None'; $f.TopMost = $true; $f.ShowInTaskbar = $false; $f.BackColor = 'DarkRed'
+$f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(380, 390); $f.Size = New-Object Drawing.Size(200, 80)
+[Windows.Forms.Application]::Run($f)
 `;
 
 const show = (els: Element[]) => els.map((e) => `${e.role} ${JSON.stringify(e.name)}${e.value !== undefined ? ` = ${JSON.stringify(e.value)}` : ""} at ${e.x},${e.y} ${e.width}x${e.height}`).join("\n  ");
@@ -98,6 +131,7 @@ try {
       app.kill();
     }
     if (args.has("--textedit")) await textEdit(fg);
+    if (args.has("--winforms")) await winForms(fg, els);
   }
 } finally {
   driver.close();
@@ -132,4 +166,56 @@ async function textEdit(before: number) {
   const saved = readFileSync(file, "utf8");
   check(lines(saved) === want, `cmd+s saved the file (${JSON.stringify(saved)})`);
   spawnSync("osascript", ["-e", 'tell application "TextEdit" to quit saving no']);
+}
+
+/** Windows：不碰跑这个脚本的终端；被挡住的控件不列；长文本打得完；前台换了就停 */
+async function winForms(before: number, terminal: Element[]) {
+  const refused = async (what: string, run: () => Promise<unknown>) => {
+    try {
+      await run();
+      check(false, `${what} is refused in the terminal running this script`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      check(msg.includes("jade runs in"), `${what} is refused in the terminal running this script (${msg.slice(0, 80)}…)`);
+    }
+  };
+  // 只在终端还在前台时查：换到了别的窗口的话，这几下就打进那个窗口了
+  if ((await driver.foreground(signal())) === before) {
+    await refused("type", () => driver.type(" ", signal()));
+    await refused("key", () => driver.key(["shift"], signal()));
+    if (terminal[0]) await refused("a click on the terminal", () => driver.click(...centre(terminal[0]!), "left", 1, signal()));
+  } else console.log("skip: the terminal running this script is no longer in front");
+
+  const ps = (script: string) => spawn("powershell.exe", ["-NoProfile", "-Command", script], { stdio: "ignore", windowsHide: true });
+  const cover = ps(COVER);
+  await driver.settle(1500, 8000, true, signal(), before);
+  const form = ps(FORM);
+  try {
+    await driver.settle(1500, 8000, true, signal(), await driver.foreground(signal()));
+    check((await driver.title(signal())) === "jade smoke", "the form is in front");
+    const els = await driver.elements(80, signal());
+    console.log(`form elements (${els.length}):\n  ${show(els)}`);
+    const edit = els.find((e) => e.role === "edit");
+    check(!!edit && els.some((e) => e.name === "Visible"), "the text box and the Visible button are listed");
+    check(!els.some((e) => e.name === "Covered"), "the button under the topmost window is not listed");
+    if (!edit) return;
+    await driver.click(...centre(edit), "left", 1, signal());
+    const long = Array.from({ length: 24 }, (_, i) => `line ${i + 1}: the quick brown fox jumps over the lazy dog`).join("\n");
+    const t0 = Date.now();
+    await driver.type(long, signal());
+    await driver.settle(300, 1500, false, signal());
+    // 多行输入框里回车是 \r\n
+    const want = long.length + (long.match(/\n/g)?.length ?? 0);
+    check((await driver.title(signal())) === `jade smoke ${want}`, `typed ${long.length} characters in ${Date.now() - t0} ms without timing out`);
+    try {
+      await driver.type("#" + "x".repeat(200), signal());
+      check(false, "typing stops when another window takes the focus");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      check(/active window changed after \d+ of 201/.test(msg), `typing stops when another window takes the focus (${msg.slice(0, 80)}…)`);
+    }
+  } finally {
+    form.kill();
+    cover.kill();
+  }
 }

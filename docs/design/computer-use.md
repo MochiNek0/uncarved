@@ -232,6 +232,12 @@ bun scripts/bench-computer.ts [--tasks notepad,form] [--runs 3] [--mode yolo|aut
    - **`amount` 和 `to` 一起给**：`{action: "scroll", amount: 40, to: "bottom"}` 原来拒掉（"scroll takes amount or to, not both"），3 次里白花 3 轮。现在按 `to`。
    - 评测（sensenova，scroll 3 次，和干净基线比）：3/3，14.3 → 8.0 轮（-44%），输入 -51%，耗时 -32%。子会话 4、2+6、4 轮：滚到底读到单词、滚回顶部、一个列表点输入框打字点 Check。三种写法都没再被拒。剩下的：一次子会话第一轮只写了 thinking 没调用工具就结束，主会话再交一次；一次主会话给 `use_computer` 多传了 `description`，被拒一次。
    - 别的任务（sensenova）：chat 3 次 3/3，12.7 轮（和干净基线比 -30%，里面也有前情那一项），子会话照样读到群里的消息；form 1 次 4 轮不变，notepad 1 次 6 轮（基线 5.5），在波动之内。
+12g. **键盘输入不漏进 jade 自己的窗口**（2026-12-01，只有 Windows 的驱动）：用户的浏览器没最大化，子会话填 GitHub Support 的表单，正文打进了 jade 所在的终端（Zed），每个换行是一次回车，13 行一行一行作为 steer 消息发给了主会话（来源是用户、可信）。网页上的字就这样变成了"用户说的话"。日志里是三件事叠在一起：
+   - **点到了窗口外面**：描述框露了一半，UI Automation 给的范围超出 Chrome 窗口，按中心点下去点到了后面的终端；之前按坐标点 Continue 也点到了终端。驱动的 `Elements` 现在把控件的范围裁到窗口和显示器以内，中心被别的进程的窗口挡住的不列（同一个进程的弹出窗口不算挡住；UWP 的外壳和内容是两个进程，按 `GetAncestor(GA_ROOT)` 认是同一个窗口）。
+   - **打字不看前台窗口**：`SendInput` 发到当时的前台窗口。`type` 现在开始时记下前台窗口，每个字之前看一次，换了就停，报"打了几个字之后前台换了，剩下的没打"。这也会拦下 `type` 里回车开了新窗口之后的字，那种情况本来就该先 `wait`。
+   - **长文本超时**：一个字一个字地发，约 1300 字要十几秒，超过命令的 15 s，辅助进程被结束，打到一半。`type` 的超时按字数加（每字 30 ms）。没改用剪贴板粘贴：会改掉用户的剪贴板，有的程序也不接粘贴。
+   - **不碰 jade 自己的窗口**：辅助进程启动时按 jade 的进程号（`JADE_COMPUTER_PID`）用 Toolhelp 找出它的上级进程（shell、终端、编辑器），到 explorer 为止（任务栏、桌面归它），再加上它们开的 conhost、OpenConsole（老式控制台的窗口归它们）。这些进程的窗口在前台时 `type`、`key` 不做（只让 win 组合键、alt+tab、alt+esc 切走），`click`、`drag` 落在它们上面也不做（右键点控制台是粘贴）。代价：jade 跑在 VS Code、Zed 的终端里时，子会话也不能在那个编辑器里打字。
+   - 验证（写好了，还没在没人用的桌面上跑完）：`computer-driver-smoke.ts --winforms`（在终端里跑，终端在前台）：查终端里的 type、key、点击被拒；开一个 WinForms 窗口和另一个进程的置顶窗口挡住它的一个按钮，查被挡住的按钮不在列表里、24 行约 1400 字打得完、打进 # 弹出别的窗口后停下。
 13. 游戏：模型每走一步要好几秒，只适合回合制或节奏很慢的游戏（扫雷、2048、纸牌）。快的游戏要另想办法（例如模型只定策略，本地程序执行）。
 13a. **代码模式**（2026-12-01，参考 Codex）：`computer` 多一个 `code`（代替 `action` / `actions`），模型写一段 async 函数体，里面只有 `look()`（控件列表和文字，没有图，坐标是截图坐标）、`act(一步或一串)`（写法同 `actions`，编号按最近一次 `look()`，之前按模型看的截图；失败时抛错，脚本能 catch）、`sleep(ms)`、`log(...)` 和 `return`。最多 120 s、200 步、60 次 `look()`，做完截一张图交回，前面是做了的步骤、log 和返回值。要看界面再决定的事（滚到出现某个词、逐个打开读、回合制游戏）一次调用做完，不用每看一次回一轮。
    - Codex（openai/codex 2026-11-30 的 6c7f538）：TUI 的测试里调用是 `cua_repl.js({"title": "...", "code": "await cua.getState()"})`：一个常驻的 JS REPL（MCP 服务 `cua_repl`，还有通用的 `node_repl`），模型写代码通过 `cua` 对象操作电脑，每次带一个 `title`，界面把相邻的调用折成"Used computer · 5 actions"。`cua` 的实现（`computer-use@openai-bundled`）不在仓库里。浏览器另有一路（`connector_openai_browser`）。审查（guardian）收下 REPL 每次返回的截图当证据（每个对话最多 8 MB，结果最多 6000 token），策略要求按真实界面和点击的实际效果判断、不按 agent 说的意图，被拒过的操作换个办法做也拒。模型是专门训练过的。

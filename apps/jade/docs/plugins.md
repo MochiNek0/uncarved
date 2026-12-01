@@ -27,7 +27,7 @@ jade 自带的功能全是 `apps/jade/plugins/` 下的普通插件，和第三�
 | `jade/steer` | agent 工作时说的话在下一次请求模型时就交给它 |
 | `jade/withdraw` | 按 esc 时模型还没回复的消息撤回、放回输入框，会话不换 |
 | `jade/editor` | Ctrl+G 用 `$EDITOR` 编辑输入 |
-| `jade/computer`（Beta） | 模型看屏幕、用键鼠操作电脑：主会话通过 `use_computer` 把屏幕上的事交给只带 `computer` 工具的子会话。默认关闭，`/computer on` 打开（下一个会话生效）；每个动作照常审批。主要在 Windows 上测过，macOS、Linux 的驱动只在 CI 上跑过 |
+| `jade/computer`（Beta） | 模型看屏幕、用键鼠操作电脑：主会话通过 `use_computer` 把屏幕上的事交给只带 `computer` 工具的子会话。默认关闭，`/computer on` 打开（下一个会话生效）；每个动作照常审批。Windows 上它不往 jade 所在的窗口（终端、编辑器）打字、按键或点击。主要在 Windows 上测过，macOS、Linux 的驱动只在 CI 上跑过 |
 
 完整清单见 [docs/design/jade.md](../../../docs/design/jade.md) 第 9 节。
 
