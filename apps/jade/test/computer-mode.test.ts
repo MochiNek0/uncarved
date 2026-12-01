@@ -2,6 +2,10 @@
 // 子会话里不真的操作屏幕：给 computer 一个超出范围的等待，它在碰驱动之前就报错。插件在 macOS、Linux 上也注册，但那里的驱动没法在测试里起（没有桌面、要编译 Swift），只在 Windows 上跑。
 
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import type { CommandContext, Commands } from "@uncarved/jade-api/services";
+import type { UI } from "../src/index.ts";
 import type { Block, Message, RuntimeNotice } from "uncarved";
 import { describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
 import { DELEGATION } from "../src/session.ts";
@@ -108,6 +112,36 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     await send(s, "go");
     expect(names(shared.requests[0]!)).not.toContain("use_computer");
     expect(names(shared.requests[0]!)).not.toContain("computer");
+  });
+
+  test('{"jade/computer": {"enabled": true}} turns it on without JADE_COMPUTER', async () => {
+    delete process.env.JADE_COMPUTER;
+    const { host, shared, send } = await scriptedHost({ config: { "jade/computer": { enabled: true } } });
+    shared.script.push(say("hi"));
+    await send(await host.sessions.open(), "go");
+    expect(names(shared.requests[0]!)).toContain("use_computer");
+  });
+
+  test("/computer on|off writes config.json and applies from the next session", async () => {
+    delete process.env.JADE_COMPUTER;
+    const { host, home, shared, send } = await scriptedHost({ config: { "jade/computer": { model: "seeing" } } });
+    const c: CommandContext = { signal: new AbortController().signal, ui: host.service<UI>("ui@1")!, sessions: host.sessions, print: () => {} };
+    const computer = (args: string) => host.service<Commands>("commands@1")!.get("computer")!.command.run(args, c);
+    const config = async () => JSON.parse(await readFile(path.join(home, "config.json"), "utf8"));
+
+    expect(String(await computer(""))).toContain("Computer use (beta) is off.");
+    expect(String(await computer("maybe"))).toBe("usage: /computer [on|off]");
+    expect(await computer("on")).toBe("Computer use (beta) is on from the next session (/clear or restart).");
+    // 别的配置原样留下
+    expect(await config()).toMatchObject({ "jade/approval": { mode: "yolo" }, "jade/computer": { model: "seeing", enabled: true } });
+    shared.script.push(say("hi"), say("hi"));
+    await send(await host.sessions.open(), "go");
+    expect(names(shared.requests[0]!)).toContain("use_computer");
+
+    await computer("off");
+    expect((await config())["jade/computer"]).toEqual({ model: "seeing", enabled: false });
+    await send(await host.sessions.open(), "go");
+    expect(names(shared.requests[1]!)).not.toContain("use_computer");
   });
 });
 

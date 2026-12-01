@@ -1,15 +1,18 @@
 // jade/computer：让模型看屏幕、操作键鼠。Windows（windows.ts）、macOS（macos.ts）、Linux 的 X11 会话（linux.ts），
 // 后两个没在真机上跑过；驱动的接口和协议见 driver.ts，提示词里和系统有关的例子见 platform.ts。
-// 默认不开：设 JADE_COMPUTER=1 才注册。它能操作整台电脑，写代码时不该出现在模型面前。
+// Beta，默认不开：/computer on（写进 config.json 的 "jade/computer": {"enabled": true}）或设 JADE_COMPUTER=1 才注册。
+// 它能操作整台电脑，写代码时不该出现在模型面前。
 //
 // computer 模式（delegate.ts）：主会话只有 use_computer，把任务交给一个子会话；子会话只有 computer 工具（tool.ts），
 // 系统提示词只剩核心的委派说明和 delegate.ts 的 SYSTEM，每轮重发的固定部分从约 7k token 降到约 1k。
 // 只有 use_computer 开的子会话有 computer：别的插件开的子会话（例如 jade/task 配置了 write 的）没有。
 // 模型不能看图片时（models@1 的 vision）请求里不给 use_computer；配置了子会话的模型（model）时不看这个。
 
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { Usage } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
-import type { Models, Renderers } from "@uncarved/jade-api/services";
+import type { Commands, Models, Renderers } from "@uncarved/jade-api/services";
 import { describeSteps, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
 import type { Driver } from "./driver.ts";
 import { linuxDriver } from "./linux.ts";
@@ -31,11 +34,41 @@ let driver: Driver | undefined;
 let active: ComputerTool | undefined;
 
 const platform = currentPlatform();
-const enabled = () => process.env.JADE_COMPUTER === "1" && platform !== undefined;
+/** 配置的 enabled 或 JADE_COMPUTER=1；/computer on|off 改它，之后开的会话照它办 */
+let on = false;
+const enabled = () => on && platform !== undefined;
 const DRIVERS: Record<Platform, () => Driver> = { windows: windowsDriver, macos: macosDriver, linux: linuxDriver };
 
 export default definePlugin({
   process(ctx) {
+    on = ctx.config.enabled === true || process.env.JADE_COMPUTER === "1";
+    const configFile = path.join(ctx.home, "config.json");
+    ctx.service<Commands>("commands@1")?.register({
+      name: "computer",
+      args: "[on|off]",
+      description: "computer use (beta): the model sees the screen and uses the mouse and keyboard",
+      instant: true,
+      async run(args) {
+        const arg = args.trim();
+        if (arg !== "" && arg !== "on" && arg !== "off") return "usage: /computer [on|off]";
+        if (platform === undefined) return `Computer use (beta) is not available on ${process.platform}.`;
+        const env = process.env.JADE_COMPUTER === "1" ? " JADE_COMPUTER=1 keeps it on whatever config.json says." : "";
+        if (!arg) {
+          return (
+            `Computer use (beta) is ${on ? "on" : "off"}.${env}\n` +
+            "When on, the model hands screen work to a sub-agent (use_computer) that sees screenshots and clicks and types; each action goes through approval like other tools.\n" +
+            `${platform === "windows" ? "" : `The ${platform === "macos" ? "macOS" : "Linux"} driver has only run in CI so far. `}/computer on|off turns it on or off from the next session.`
+          );
+        }
+        try {
+          await setEnabled(configFile, arg === "on");
+        } catch (e) {
+          return `Could not update ${configFile}: ${e instanceof Error ? e.message : String(e)}`;
+        }
+        on = arg === "on" || env !== "";
+        return `Computer use (beta) is ${arg} from the next session (/clear or restart).${env}`;
+      },
+    });
     ctx.effect(() => () => {
       driver?.close();
       driver = undefined;
@@ -148,3 +181,20 @@ export default definePlugin({
     });
   },
 });
+
+/** 改 config.json 里的 "jade/computer".enabled，别的配置原样留下；先写临时文件再改名 */
+async function setEnabled(file: string, value: boolean): Promise<void> {
+  let raw: Record<string, unknown> = {};
+  try {
+    raw = JSON.parse(await readFile(file, "utf8"));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("expected an object of plugin ids");
+  const section = raw["jade/computer"];
+  raw["jade/computer"] = { ...(typeof section === "object" && section !== null && !Array.isArray(section) ? section : {}), enabled: value };
+  await mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  await writeFile(tmp, JSON.stringify(raw, null, 2) + "\n");
+  await rename(tmp, file);
+}

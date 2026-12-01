@@ -3,8 +3,12 @@
   "version": "0.1.0",
   "api": "^1",
   "entry": "./index.ts",
-  "optional": ["renderers@1", "models@1"],
+  "optional": ["renderers@1", "models@1", "commands@1"],
   "config": {
+    "enabled": {
+      "default": false,
+      "description": "(beta) let the model see the screen and use the mouse and keyboard through use_computer; /computer on|off sets it, JADE_COMPUTER=1 turns it on too"
+    },
     "model": {
       "description": "the model the computer sub-agent uses: a model saved by /model, or another model of the current service (it must see images); default: the session's model"
     }

@@ -22,7 +22,7 @@
 | `macos.ts` | 一段 Swift，第一次用时 `swiftc` 编译，按源码哈希存在 `~/Library/Caches/jade/computer/`。见 5.6 第 15 项 |
 | `linux.ts` | 常驻的 Python 进程（X11）：GDK 截图、libXtst 发键鼠、AT-SPI 读控件。见 5.6 第 15 项 |
 | `platform.ts` | 提示词里和系统有关的例子（开应用、存文件、快捷键用 ctrl 还是 cmd） |
-| `index.ts` | 设 `JADE_COMPUTER=1` 且在 Windows、macOS、Linux 上才注册，按系统选驱动和提示词。主会话只有 `use_computer`，它开的子会话只有 `computer`；模型不能看图片时（`models@1` 的 `vision`）请求里不给 `use_computer` |
+| `index.ts` | Beta，默认关闭：配置 `"jade/computer": {"enabled": true}`（`/computer on|off` 改它，下一个会话生效）或设 `JADE_COMPUTER=1`，且在 Windows、macOS、Linux 上才注册，按系统选驱动和提示词。主会话只有 `use_computer`，它开的子会话只有 `computer`；模型不能看图片时（`models@1` 的 `vision`）请求里不给 `use_computer` |
 
 - `effect: "external"`：每次调用都经过 jade/approval。截图也是，它会把屏幕内容发给模型提供方。
 - 急停：每个键鼠动作之前看鼠标是不是在它所在显示器的左上角，是就不执行，告诉模型停下。
