@@ -14,7 +14,7 @@
 // effect "external"：每次都由 jade/approval 决定要不要问用户；截图也是，它会把屏幕上的东西发给模型提供方。
 
 import type { Block, Message, Tool, ToolResult } from "uncarved";
-import { StoppedError, type Button, type Driver, type Element, type OcrLine, type Screen, type Settled } from "./driver.ts";
+import { StoppedError, type Button, type Driver, type Element, type OcrLine, type Rect, type Screen, type Settled } from "./driver.ts";
 import { HINTS, type Platform } from "./platform.ts";
 import { MAX_LOG_CHARS, runScript, type ScriptHost, type ScriptResult } from "./script.ts";
 
@@ -183,7 +183,27 @@ interface Point {
 }
 
 /** 最近一次截图，连同那时前台窗口的标题和控件 */
-export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: true };
+export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: true; window?: Rect };
+
+/**
+ * 前台窗口在截图里的范围（截图坐标，裁到截图以内）；窗口差不多铺满截图（最大化，只空出任务栏）或者不知道时 undefined。
+ * 没最大化的窗口，模型按截图估坐标时常估到窗口外面（输入框这种上面没字、列表里没有的地方），点到后面的窗口
+ */
+export function windowInShot(l: Pick<Look, "window" | "width" | "height" | "shotWidth" | "shotHeight" | "left" | "top">): { x1: number; y1: number; x2: number; y2: number } | undefined {
+  const w = l.window;
+  if (!w) return undefined;
+  const sx = (x: number) => Math.min(l.shotWidth, Math.max(0, Math.round(((x - (l.left ?? 0)) * l.shotWidth) / l.width)));
+  const sy = (y: number) => Math.min(l.shotHeight, Math.max(0, Math.round(((y - (l.top ?? 0)) * l.shotHeight) / l.height)));
+  const r = { x1: sx(w.x), y1: sy(w.y), x2: sx(w.x + w.width), y2: sy(w.y + w.height) };
+  if (r.x2 <= r.x1 || r.y2 <= r.y1) return undefined;
+  return (r.x2 - r.x1) * (r.y2 - r.y1) >= 0.9 * l.shotWidth * l.shotHeight ? undefined : r;
+}
+
+/** 列表开头一句：窗口只占截图的这一块 */
+export function windowNote(l: Look): string | undefined {
+  const r = windowInShot(l);
+  return r && `The active window covers only (${r.x1}, ${r.y1})–(${r.x2}, ${r.y2}) of the screenshot; points outside that are on other windows.`;
+}
 
 /**
  * 驱动读到的文字里去掉和控件的名字、内容一样的（网页里链接、按钮上的字常常还是一个单独的 Text 控件）和紧挨着重复的，导出给测试。
@@ -675,11 +695,26 @@ async function perform(d: Driver, steps: readonly Step[], ops: readonly Op[], sc
   };
   const start = ops.some((o) => o.settles) ? await d.foreground(signal).catch(() => undefined) : undefined;
   for (const [i, op] of ops.entries()) {
-    done.push(await op.run(d, at, signal, start));
+    try {
+      done.push(await op.run(d, at, signal, start));
+    } catch (err) {
+      // 驱动拒绝点到 jade 自己的窗口上：多半是按截图估的坐标在没最大化的窗口外面，说出窗口的范围，并交回一张新截图
+      const outside = screen && err instanceof Error && !(err instanceof StoppedError) && err.message.includes("jade runs in") && outsideWindow(steps[i]!, screen);
+      if (outside) throw new StepFailed(`${err.message}. ${outside}`);
+      throw err;
+    }
     state.moved = true;
     if (steps[i]!.action === "scroll") state.scrolled = true;
     if (!op.settles) await settle(d, SETTLE_MIN_MS, SETTLE_MAX_MS, false, signal);
   }
+}
+
+/** 按坐标的一步落在前台窗口外面时的说法（截图坐标）；在里面、按编号、不知道窗口范围时 undefined */
+function outsideWindow(s: Step, view: Look): string | undefined {
+  const r = windowInShot(view);
+  if (!r || s.x === undefined || s.y === undefined) return undefined;
+  if (s.x >= r.x1 && s.x < r.x2 && s.y >= r.y1 && s.y < r.y2) return undefined;
+  return `(${s.x}, ${s.y}) is outside the active window, which covers only (${r.x1}, ${r.y1})–(${r.x2}, ${r.y2}) of the screenshot: aim inside it`;
 }
 
 /** 截图坐标里控件的中心 */
@@ -752,6 +787,13 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     }
     let texts: string[] = [];
     let ocr = false;
+    let window: Rect | undefined;
+    try {
+      window = d.window ? await d.window(signal) : undefined;
+    } catch (err) {
+      if (err instanceof StoppedError) throw err;
+      signal.throwIfAborted();
+    }
     try {
       // 驱动多读一些，fitText 再把每行截短放进 MAX_TEXT_CHARS
       if (d.texts) texts = fitText(visibleText(await d.texts(MAX_TEXT_CHARS * 4, signal), elements), MAX_TEXT_CHARS);
@@ -767,7 +809,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       if (err instanceof StoppedError) throw err;
       signal.throwIfAborted();
     }
-    return { ...screen, elements, ...(title ? { title } : {}), ...(texts.length ? { texts } : {}), ...(ocr ? { ocr: true as const } : {}) };
+    return { ...screen, elements, ...(title ? { title } : {}), ...(texts.length ? { texts } : {}), ...(ocr ? { ocr: true as const } : {}), ...(window ? { window } : {}) };
   }
 
   /** 交给模型的截图和控件列表 */
@@ -775,10 +817,13 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     const list = l.elements.map((e, i) => describeElement(e, i + 1, l)).join("\n");
     // 文字和列表放在同一块里：旧的随列表一起省略
     const texts = l.texts?.length ? `${list ? "\n\n" : ""}${TEXT_HEAD}\n${l.texts.join("\n")}` : "";
+    const win = windowNote(l);
     return [
       text(`${intro} Screen now (${l.shotWidth}x${l.shotHeight}):`),
       image(l),
-      ...(list || texts ? [text(`${LIST_HEAD}${l.title ? ` ${JSON.stringify(l.title.slice(0, 80))}` : ""} (click one with element: <number>):\n${l.ocr ? `${OCR_NOTE}\n` : ""}${list}${texts}`)] : []),
+      ...(list || texts || win
+        ? [text(`${LIST_HEAD}${l.title ? ` ${JSON.stringify(l.title.slice(0, 80))}` : ""} (click one with element: <number>):\n${win ? `${win}\n` : ""}${l.ocr ? `${OCR_NOTE}\n` : ""}${list}${texts}`)]
+        : []),
     ];
   };
 

@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
 import { blind, computerTool, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
-import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type Element, type Settled } from "../plugins/computer/driver.ts";
+import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type Element, type Rect, type Settled } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
 import { describeSteps } from "../plugins/computer/delegate.ts";
@@ -15,7 +15,7 @@ import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; ocr?: OcrLine[] };
+type Opts = { title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; ocr?: OcrLine[]; window?: Rect; refuseClick?: string };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -30,6 +30,7 @@ function fakeDriver(opts: Opts = {}) {
     },
     async click(x, y, button, count, _signal, hold) {
       if (opts.stop) throw new StoppedError("stopped");
+      if (opts.refuseClick) throw new Error(opts.refuseClick);
       calls.push(`click ${x} ${y} ${button} ${count}${hold ? ` hold ${hold}` : ""}`);
       clicked = true;
     },
@@ -74,6 +75,13 @@ function fakeDriver(opts: Opts = {}) {
           async texts() {
             if (opts.texts === "fail") throw new Error("UI Automation timed out");
             return opts.texts ?? [];
+          },
+        }
+      : {}),
+    ...(opts.window
+      ? {
+          async window() {
+            return opts.window;
           },
         }
       : {}),
@@ -744,6 +752,35 @@ describe("OCR lines by number", () => {
     const r = await tool.execute({ actions: [{ action: "key", keys: "esc" }, { action: "click", element: 2 }] }, { signal: new AbortController().signal } as never);
     expect(firstText(r)).toContain('[2] text "蔻依小猪包" is no longer in the active window');
     expect(calls.filter((c) => c.startsWith("click"))).toHaveLength(1);
+  });
+});
+
+describe("the active window's bounds", () => {
+  // 截图 1280x720 是屏幕 2560x1440 缩一半：窗口 (426, 294) 起 1280x852，在截图里是 (213, 147)–(853, 573)
+  const window = { x: 426, y: 294, width: 1280, height: 852 };
+  const REFUSED = "that point is on the window jade runs in, so it was not clicked: the window you mean may be smaller than the screen or behind it";
+  const listOf = (blocks: Block[]) => blocks.flatMap((b) => (b.kind === "text" && b.text.startsWith("Elements") ? [b.text] : [])).join("");
+
+  test("a window smaller than the screen is located in the screenshot at the top of the list, even with no elements; a maximized one is not", async () => {
+    const small = fakeDriver({ elements: [], window });
+    const look = await computerTool({ driver: () => small.driver }).firstLook(new AbortController().signal);
+    expect(listOf(look)).toContain("The active window covers only (213, 147)–(853, 573) of the screenshot; points outside that are on other windows.");
+    // 最大化：只空出任务栏
+    const big = fakeDriver({ elements: FORM, window: { x: 0, y: 0, width: 2560, height: 1376 } });
+    expect(listOf(await computerTool({ driver: () => big.driver }).firstLook(new AbortController().signal))).not.toContain("covers only");
+  });
+
+  test("a click refused for landing on jade's window outside the active window says where the window is and shows the screen again", async () => {
+    const { driver } = fakeDriver({ elements: [], window, refuseClick: REFUSED });
+    const tool = computerTool({ driver: () => driver });
+    await tool.firstLook(new AbortController().signal);
+    tool.viewed();
+    const r = await tool.execute({ actions: [{ action: "click", x: 800, y: 650 }, { action: "type", text: "hi" }] }, { signal: new AbortController().signal } as never);
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toBe(
+      `Step 1 failed: ${REFUSED}. (800, 650) is outside the active window, which covers only (213, 147)–(853, 573) of the screenshot: aim inside it. The steps after it were not run. Screen now (1280x720):`,
+    );
+    expect((r.content as Block[]).some((b) => b.kind === "image")).toBe(true);
   });
 });
 

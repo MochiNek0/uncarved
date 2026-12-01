@@ -40,6 +40,7 @@ public static class JadeComputer {
   [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT p, uint flags);
   [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO info);
   [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
   [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("kernel32.dll")] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
@@ -406,12 +407,168 @@ public static class JadeComputer {
     if (w < 8 || hh < 8) { x = m.Left; y = m.Top; w = m.Right - m.Left; hh = m.Bottom - m.Top; }
     left = x; top = y;
     int sw = (int)Math.Round(w * scale), sh = (int)Math.Round(hh * scale);
-    using (var full = new Bitmap(w, hh, PixelFormat.Format24bppRgb)) {
-      using (var g = Graphics.FromImage(full)) g.CopyFromScreen(x, y, 0, 0, new Size(w, hh));
-      var big = new Bitmap(sw, sh, PixelFormat.Format24bppRgb);
-      using (var g = Graphics.FromImage(big)) { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(full, 0, 0, sw, sh); }
-      return big;
+    var full = new Bitmap(w, hh, PixelFormat.Format24bppRgb);
+    using (var g = Graphics.FromImage(full)) g.CopyFromScreen(x, y, 0, 0, new Size(w, hh));
+    var big = new Bitmap(sw, sh, PixelFormat.Format24bppRgb);
+    using (var g = Graphics.FromImage(big)) { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(full, 0, 0, sw, sh); }
+    // 留着给第二遍（OcrPatches）用
+    if (ocrFull != null) ocrFull.Dispose();
+    ocrFull = full; ocrLeft = x; ocrTop = y;
+    return big;
+  }
+
+  // 第二遍 OCR：Windows 的 OCR 认不出单独的两三个字（"发送""确定""搜索""设置""登录""打开"，黑底白字、白底黑字都一样），
+  // 前面接上一段字（"按钮："）就认得出。所以找出第一遍没读到、看着像字的块，每块一行"按钮：" + 这块（灰度；字比底亮时反过来，
+  // 彩色按钮上的白字也成了白底黑字；拉满对比度），拼成一张图认一次。PatchRows 每行 7 个数：
+  // 这一行在拼图里的上、下边，这块从哪个 x 开始（之前是"按钮："），这块在屏幕上的 x、y、宽、高
+  static Bitmap ocrFull;
+  static int ocrLeft, ocrTop;
+  public static int[] PatchRows = new int[0];
+  const int INK = 48, LINE_RUN = 40, MAX_PATCHES = 40;
+
+  public static Bitmap OcrPatches(string known, double scale) {
+    PatchRows = new int[0];
+    var src = ocrFull;
+    if (src == null) return null;
+    int w = src.Width, h = src.Height;
+    var L = new int[w * h];
+    var bd = src.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+    var buf = new byte[bd.Stride * h];
+    Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+    src.UnlockBits(bd);
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+      int i = y * bd.Stride + x * 3;
+      L[y * w + x] = (buf[i] * 29 + buf[i + 1] * 150 + buf[i + 2] * 77) >> 8;
     }
+    // 亮度跳变大的地方是字的笔画边（也有边框、分隔线、图标）
+    var edge = new bool[w * h];
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+      int i = y * w + x;
+      if (x + 1 < w && Math.Abs(L[i] - L[i + 1]) >= INK) { edge[i] = true; edge[i + 1] = true; }
+      if (y + 1 < h && Math.Abs(L[i] - L[i + w]) >= INK) { edge[i] = true; edge[i + w] = true; }
+    }
+    // 长的横线、竖线（边框、分隔线、按钮的轮廓）不是字
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; ) {
+      if (!edge[y * w + x]) { x++; continue; }
+      int e = x; while (e < w && edge[y * w + e]) e++;
+      if (e - x > LINE_RUN) for (int k = x; k < e; k++) edge[y * w + k] = false;
+      x = e;
+    }
+    for (int x = 0; x < w; x++) for (int y = 0; y < h; ) {
+      if (!edge[y * w + x]) { y++; continue; }
+      int e = y; while (e < h && edge[e * w + x]) e++;
+      if (e - y > LINE_RUN) for (int k = y; k < e; k++) edge[k * w + x] = false;
+      y = e;
+    }
+    // 第一遍读到的行不再读
+    var read = new List<Rectangle>();
+    foreach (var part in known.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries)) {
+      var n = part.Split(',');
+      var k = new Rectangle(int.Parse(n[0]) - ocrLeft, int.Parse(n[1]) - ocrTop, int.Parse(n[2]), int.Parse(n[3]));
+      read.Add(k);
+      for (int y = Math.Max(0, k.Y - 3); y < Math.Min(h, k.Bottom + 3); y++) for (int x = Math.Max(0, k.X - 3); x < Math.Min(w, k.Right + 3); x++) edge[y * w + x] = false;
+    }
+    // 横向连 4 px、纵向连 1 px：一个词的字连成一块，上下两行分开
+    var mask = new bool[w * h];
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+      if (!edge[y * w + x]) continue;
+      for (int dy = -1; dy <= 1; dy++) for (int dx = -4; dx <= 4; dx++) {
+        int yy = y + dy, xx = x + dx;
+        if (yy >= 0 && yy < h && xx >= 0 && xx < w) mask[yy * w + xx] = true;
+      }
+    }
+    var boxes = new List<Rectangle>();
+    var seen = new bool[w * h];
+    var queue = new Queue<int>();
+    for (int s0 = 0; s0 < w * h && boxes.Count < MAX_PATCHES * 4; s0++) {
+      if (!mask[s0] || seen[s0]) continue;
+      int x1 = w, y1 = h, x2 = 0, y2 = 0, ink = 0;
+      seen[s0] = true; queue.Enqueue(s0);
+      while (queue.Count > 0) {
+        int i = queue.Dequeue(), x = i % w, y = i / w;
+        if (edge[i]) ink++;
+        x1 = Math.Min(x1, x); y1 = Math.Min(y1, y); x2 = Math.Max(x2, x); y2 = Math.Max(y2, y);
+        if (x > 0 && mask[i - 1] && !seen[i - 1]) { seen[i - 1] = true; queue.Enqueue(i - 1); }
+        if (x + 1 < w && mask[i + 1] && !seen[i + 1]) { seen[i + 1] = true; queue.Enqueue(i + 1); }
+        if (y > 0 && mask[i - w] && !seen[i - w]) { seen[i - w] = true; queue.Enqueue(i - w); }
+        if (y + 1 < h && mask[i + w] && !seen[i + w]) { seen[i + w] = true; queue.Enqueue(i + w); }
+      }
+      int bw = x2 - x1 + 1, bh = y2 - y1 + 1;
+      // 像一行字：高 8–60 px，不比高窄太多，笔画边够密
+      if (bh < 8 || bh > 60 || bw < 8 || bw > 800 || bw < bh * 0.6 || ink < 0.06 * bw * bh) continue;
+      var box = new Rectangle(x1, y1, bw, bh);
+      // 和第一遍读到的一行在同一行、隔不到一个字：多半是那一行没认全的后半截（"蔻依小猪"认成"蔻依刂"，框也短），单独认出来是乱的
+      bool tail = false;
+      foreach (var k in read) {
+        int overlap = Math.Min(box.Bottom, k.Bottom) - Math.Max(box.Y, k.Y);
+        int gap = Math.Max(k.X - box.Right, box.X - k.Right);
+        if (overlap > Math.Min(box.Height, k.Height) / 2 && gap < Math.Max(12, k.Height)) { tail = true; break; }
+      }
+      if (!tail) boxes.Add(box);
+    }
+    if (boxes.Count == 0) return null;
+    boxes.Sort((a, b) => a.Y != b.Y ? a.Y.CompareTo(b.Y) : a.X.CompareTo(b.X));
+    if (boxes.Count > MAX_PATCHES) boxes.RemoveRange(MAX_PATCHES, boxes.Count - MAX_PATCHES);
+
+    // 每块一行：白底，"按钮："，再接这块
+    const int GAP = 10, MARGIN = 6;
+    var rows = new List<int>();
+    var pieces = new List<Bitmap>();
+    int cw = 0, ch = GAP;
+    foreach (var b in boxes) {
+      int textH = Math.Max(8, b.Height - 2);
+      var font = new Font("Microsoft YaHei UI", Math.Min(48f, textH * 1.05f), GraphicsUnit.Pixel);
+      int pw;
+      using (var tmp = new Bitmap(1, 1)) using (var tg = Graphics.FromImage(tmp)) pw = (int)Math.Ceiling(tg.MeasureString("按钮：", font).Width);
+      int rh = Math.Max(b.Height, font.Height) + 8;
+      var row = new Bitmap(MARGIN + pw + b.Width + MARGIN, rh, PixelFormat.Format24bppRgb);
+      using (var g = Graphics.FromImage(row)) {
+        g.Clear(Color.White);
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        g.DrawString("按钮：", font, Brushes.Black, MARGIN, (rh - font.Height) / 2f);
+      }
+      // 这块的亮度：四周一圈是底；字比底亮时反过来；再拉满
+      long edgeSum = 0, edgeN = 0, all = 0;
+      for (int y = 0; y < b.Height; y++) for (int x = 0; x < b.Width; x++) {
+        int l = L[(b.Y + y) * w + b.X + x];
+        all += l;
+        if (x == 0 || y == 0 || x == b.Width - 1 || y == b.Height - 1) { edgeSum += l; edgeN++; }
+      }
+      bool light = edgeSum / Math.Max(1, edgeN) < all / (b.Width * b.Height);
+      int lo = 255, hi = 0;
+      for (int y = 0; y < b.Height; y++) for (int x = 0; x < b.Width; x++) {
+        int l = L[(b.Y + y) * w + b.X + x]; if (light) l = 255 - l;
+        lo = Math.Min(lo, l); hi = Math.Max(hi, l);
+      }
+      int span = Math.Max(1, hi - lo), oy = (rh - b.Height) / 2;
+      // 画好"按钮："的这一行拷出来，写进这块的像素，再拷回去
+      var rr = row.LockBits(new Rectangle(0, 0, row.Width, rh), ImageLockMode.ReadWrite, PixelFormat.Format24bppRgb);
+      var pd = new byte[rr.Stride * rh];
+      Marshal.Copy(rr.Scan0, pd, 0, pd.Length);
+      for (int y = 0; y < b.Height; y++) for (int x = 0; x < b.Width; x++) {
+        int l = L[(b.Y + y) * w + b.X + x]; if (light) l = 255 - l;
+        byte v = (byte)((l - lo) * 255 / span);
+        int i = (oy + y) * rr.Stride + (MARGIN + pw + x) * 3;
+        pd[i] = pd[i + 1] = pd[i + 2] = v;
+      }
+      Marshal.Copy(pd, 0, rr.Scan0, pd.Length);
+      row.UnlockBits(rr);
+      pieces.Add(row);
+      rows.AddRange(new[] { ch, ch + rh, MARGIN + pw, ocrLeft + b.X, ocrTop + b.Y, b.Width, b.Height });
+      cw = Math.Max(cw, row.Width);
+      ch += rh + GAP;
+    }
+    var sheet = new Bitmap((int)Math.Round(cw * scale), (int)Math.Round(ch * scale), PixelFormat.Format24bppRgb);
+    using (var g = Graphics.FromImage(sheet)) {
+      g.Clear(Color.White);
+      g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+      for (int k = 0; k < pieces.Count; k++) {
+        g.DrawImage(pieces[k], 0f, (float)(rows[k * 7] * scale), (float)(pieces[k].Width * scale), (float)(pieces[k].Height * scale));
+        pieces[k].Dispose();
+      }
+    }
+    PatchRows = rows.ToArray();
+    return sheet;
   }
 
   // 从这个点上的控件往外找第一个能上下滚的区域，滚到 pct（0 或 100）。回复 "OK 滚到的百分比"
@@ -440,6 +597,14 @@ public static class JadeComputer {
     if (a[0] == "texts") return Texts(int.Parse(a[1]));
     if (a[0] == "settle") return Settle(int.Parse(a[1]), int.Parse(a[2]), a.Length > 3 && a[3] == "1", a.Length > 4 ? long.Parse(a[4]) : 0);
     if (a[0] == "fg") return "OK " + GetForegroundWindow().ToInt64();
+    // 前台窗口看得见的范围：DWMWA_EXTENDED_FRAME_BOUNDS（9）不含四周看不见的拖动边框，取不到时用 GetWindowRect
+    if (a[0] == "window") {
+      IntPtr h = GetForegroundWindow();
+      RECT r;
+      if (h == IntPtr.Zero) return "OK";
+      if (DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RECT))) != 0 && !GetWindowRect(h, out r)) return "OK";
+      return "OK " + r.Left + " " + r.Top + " " + r.Right + " " + r.Bottom;
+    }
     if (a[0] == "title") {
       var t = new StringBuilder(512);
       GetWindowText(GetForegroundWindow(), t, t.Capacity);
@@ -558,7 +723,44 @@ function Invoke-JadeOcr([int]$maxChars) {
   }
   $scale = 2.0
   $left = 0; $top = 0
-  $bmp = [JadeComputer]::OcrImage($scale, [ref]$left, [ref]$top)
+  $res = Invoke-JadeRecognize ([JadeComputer]::OcrImage($scale, [ref]$left, [ref]$top))
+  $out = New-Object System.Text.StringBuilder 'OK'
+  $script:ocrTotal = 0
+  $known = New-Object System.Text.StringBuilder
+  foreach ($l in $res.Lines) {
+    $x1 = [double]::MaxValue; $y1 = [double]::MaxValue; $x2 = 0.0; $y2 = 0.0
+    foreach ($w in $l.Words) {
+      $b = $w.BoundingRect
+      $x1 = [Math]::Min($x1, $b.X); $y1 = [Math]::Min($y1, $b.Y); $x2 = [Math]::Max($x2, $b.X + $b.Width); $y2 = [Math]::Max($y2, $b.Y + $b.Height)
+    }
+    $x = [int]($left + $x1 / $scale); $y = [int]($top + $y1 / $scale); $wd = [int](($x2 - $x1) / $scale); $ht = [int](($y2 - $y1) / $scale)
+    [void]$known.Append($x).Append(',').Append($y).Append(',').Append($wd).Append(',').Append($ht).Append(';')
+    if (-not (Add-JadeOcrLine $out $l.Text $x $y $wd $ht $maxChars)) { return $out.ToString() }
+  }
+  # 第二遍：第一遍没读到的短词（见 C# 的 OcrPatches），按词的 x 去掉前面画的"按钮："
+  $sheet = [JadeComputer]::OcrPatches($known.ToString(), $scale)
+  if ($null -eq $sheet) { return $out.ToString() }
+  $res2 = Invoke-JadeRecognize $sheet
+  $rows = [JadeComputer]::PatchRows
+  $texts = @{}
+  foreach ($l in $res2.Lines) {
+    foreach ($w in $l.Words) {
+      $b = $w.BoundingRect
+      $cy = ($b.Y + $b.Height / 2) / $scale
+      for ($k = 0; $k -lt $rows.Length; $k += 7) {
+        if ($cy -ge $rows[$k] -and $cy -lt $rows[$k + 1]) {
+          if ($b.X / $scale -ge $rows[$k + 2] - 2) { $texts[$k] = ([string]$texts[$k]) + ' ' + $w.Text }
+          break
+        }
+      }
+    }
+  }
+  foreach ($k in ($texts.Keys | Sort-Object)) {
+    if (-not (Add-JadeOcrLine $out $texts[$k] $rows[$k + 3] $rows[$k + 4] $rows[$k + 5] $rows[$k + 6] $maxChars)) { break }
+  }
+  $out.ToString()
+}
+function Invoke-JadeRecognize($bmp) {
   try {
     $ms = New-Object System.IO.MemoryStream
     $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
@@ -566,24 +768,18 @@ function Invoke-JadeOcr([int]$maxChars) {
     $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
     $dec = Invoke-JadeAwait ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
     $sb = Invoke-JadeAwait ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-    $res = Invoke-JadeAwait ($script:ocrEngine.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
+    Invoke-JadeAwait ($script:ocrEngine.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
   } finally { $bmp.Dispose() }
-  $out = New-Object System.Text.StringBuilder 'OK'
-  $total = 0
-  foreach ($l in $res.Lines) {
-    $x1 = [double]::MaxValue; $y1 = [double]::MaxValue; $x2 = 0.0; $y2 = 0.0
-    foreach ($w in $l.Words) {
-      $b = $w.BoundingRect
-      $x1 = [Math]::Min($x1, $b.X); $y1 = [Math]::Min($y1, $b.Y); $x2 = [Math]::Max($x2, $b.X + $b.Width); $y2 = [Math]::Max($y2, $b.Y + $b.Height)
-    }
-    $t = $l.Text.Trim()
-    if ($t.Length -eq 0) { continue }
-    $total += $t.Length
-    if ($total -gt $maxChars) { break }
-    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($t))
-    [void]$out.Append(' ').Append([int]($left + $x1 / $scale)).Append('|').Append([int]($top + $y1 / $scale)).Append('|').Append([int](($x2 - $x1) / $scale)).Append('|').Append([int](($y2 - $y1) / $scale)).Append('|').Append($b64)
-  }
-  $out.ToString()
+}
+# 一行写进回复（x|y|宽|高|base64 的文字）；合计超过 maxChars 时不写，返回 false
+function Add-JadeOcrLine($out, [string]$text, [int]$x, [int]$y, [int]$w, [int]$h, [int]$maxChars) {
+  $t = $text.Trim()
+  if ($t.Length -eq 0) { return $true }
+  $script:ocrTotal += $t.Length
+  if ($script:ocrTotal -gt $maxChars) { return $false }
+  $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($t))
+  [void]$out.Append(' ').Append($x).Append('|').Append($y).Append('|').Append($w).Append('|').Append($h).Append('|').Append($b64)
+  return $true
 }
 [Console]::Out.WriteLine('READY')
 while ($null -ne ($line = [Console]::In.ReadLine())) {
@@ -621,6 +817,7 @@ export function windowsDriver(): Driver {
     readyMs: 30_000,
     texts: true,
     ocr: true,
+    window: true,
     async start() {
       const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64");
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {

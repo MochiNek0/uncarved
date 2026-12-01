@@ -101,7 +101,20 @@ export interface Driver {
    * UI Automation 什么都读不到的窗口（微信 4.x 这类 Qt 程序、游戏）靠它读字。只有 Windows 的驱动有
    */
   ocr?(maxChars: number, signal: AbortSignal): Promise<OcrLine[]>;
+  /**
+   * 前台窗口看得见的范围（不含 Windows 10 起窗口四周看不见的拖动边框），按虚拟桌面的物理像素；没有前台窗口时 undefined。
+   * 窗口没铺满屏幕时告诉模型它在截图里的哪一块，免得按截图估的坐标点到窗口外面。只有 Windows 的驱动有
+   */
+  window?(signal: AbortSignal): Promise<Rect | undefined>;
   close(): void;
+}
+
+/** 屏幕上的一块：虚拟桌面的物理像素 */
+export interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 /** OCR 读到的一行 */
@@ -166,6 +179,8 @@ export interface HelperOptions {
   texts?: boolean;
   /** 辅助进程认得 ocr 命令 */
   ocr?: boolean;
+  /** 辅助进程认得 window 命令 */
+  window?: boolean;
 }
 
 const COMMAND_MS = 15_000;
@@ -304,6 +319,15 @@ export function helperDriver(opts: HelperOptions): Driver {
       ? {
           async ocr(maxChars: number, signal: AbortSignal) {
             return parseOcr(await run(`ocr ${maxChars}`, signal));
+          },
+        }
+      : {}),
+    ...(opts.window
+      ? {
+          async window(signal: AbortSignal) {
+            // OK 左 上 右 下；没有前台窗口时只有 OK
+            const [l, t, r, b] = (await run("window", signal)).split(" ").slice(1).map(Number);
+            return l === undefined || t === undefined || r === undefined || b === undefined || r <= l || b <= t ? undefined : { x: l, y: t, width: r - l, height: b - t };
           },
         }
       : {}),
