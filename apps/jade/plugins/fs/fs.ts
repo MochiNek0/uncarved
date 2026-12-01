@@ -532,14 +532,23 @@ async function* filterAsync<T>(items: Iterable<T>, keep: (item: T) => Promise<bo
   for (const item of items) if (await keep(item)) yield item;
 }
 
-async function* walk(dir: string, signal: AbortSignal): AsyncIterable<string> {
+async function* walk(dir: string, signal: AbortSignal, top = true): AsyncIterable<string> {
   signal.throwIfAborted();
+  let found;
+  try {
+    found = await readdir(dir, { withFileTypes: true });
+  } catch (err) {
+    // 没有权限读的子目录（Windows 上的系统目录）跳过，不让整个搜索失败；要找的目录本身读不了照样报错
+    const code = (err as NodeJS.ErrnoException).code;
+    if (top || (code !== "EPERM" && code !== "EACCES")) throw err;
+    return;
+  }
   // readdir 的顺序随文件系统而定（APFS 不排序），按名字排好，结果在各平台一致
-  const entries = (await readdir(dir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const entries = found.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const e of entries) {
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
-      if (!SKIP_DIRS.has(e.name)) yield* walk(full, signal);
+      if (!SKIP_DIRS.has(e.name)) yield* walk(full, signal, false);
     } else if (e.isFile()) {
       yield full;
     }

@@ -6,7 +6,7 @@
 // 排在这里之后的（prompts@1 的 note、jade/steer、压缩）按去掉之后的下标记，附在撤回的消息上的说明落到下一条消息上，不会丢。
 //
 // 要不要撤回由前端决定（arm，在中止之前调用）：插件、退出中止的一轮不撤回。
-// 最后一条消息撤回了却还要请求模型（/retry）时这一轮出错：没有用户的消息可以交给模型。
+// 最后一条消息撤回了却还要请求模型时这一轮出错：没有用户的消息可以交给模型。/retry 先看撤回记录，不发这样的请求。
 
 import type { Message } from "uncarved";
 import { definePlugin, type Span } from "@uncarved/jade-api";

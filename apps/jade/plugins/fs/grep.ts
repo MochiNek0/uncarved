@@ -88,7 +88,7 @@ export function grepTool(cwd: string, opts: GrepOptions = {}): Tool {
     concurrency: "safe",
     idempotent: true,
     async execute(input, { signal }) {
-      const { pattern, path: p = ".", glob, include = glob, ignore_case = false, output_mode = "content", context = 0, head_limit } = input as {
+      const { pattern: written, path: p = ".", glob, include = glob, ignore_case: caseless = false, output_mode = "content", context = 0, head_limit } = input as {
         pattern: string;
         path?: string;
         include?: string;
@@ -99,6 +99,10 @@ export function grepTool(cwd: string, opts: GrepOptions = {}): Tool {
         context?: number;
       };
       const mode: Mode = output_mode === "files_with_matches" ? "files" : output_mode;
+      // 模型常按 ripgrep 的习惯在开头写 (?i)，JavaScript 的正则不认：当作 ignore_case
+      const inline = written.startsWith("(?i)");
+      const pattern = inline ? written.slice(4) : written;
+      const ignore_case = caseless || inline;
       let re: RegExp;
       try {
         re = new RegExp(pattern, ignore_case ? "i" : "");

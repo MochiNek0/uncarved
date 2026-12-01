@@ -62,13 +62,14 @@ describe("jade/withdraw", () => {
     await sendAndInterrupt(s, "oops, wrong message");
     expect(shared.drafts.at(-1)).toBe("oops, wrong message");
     expect((await s.history()).filter((e) => e.type === "jade/withdraw/withdrawn").map((e) => e.data)).toEqual([{ text: "oops, wrong message" }]);
-    // /retry 没有可以重新请求的消息：这一轮出错，不请求模型
+    // /retry 没有可以重新请求的消息：直接说明，不开始一轮，也不请求模型
     const requests = shared.requests.length;
+    const ends = (await s.history()).filter((e) => e.type === "turn.ended").length;
     const c: CommandContext = { signal: new AbortController().signal, ui: host.service<UI>("ui@1")!, sessions: host.sessions, print: () => {} };
-    await Promise.resolve(host.service<Commands>("commands@1")!.get("retry")!.command.run("", c)).catch(() => {});
+    expect(await host.service<Commands>("commands@1")!.get("retry")!.command.run("", c)).toContain("withdrawn");
     await s.idle();
     expect(shared.requests.length).toBe(requests);
-    expect((await s.history()).filter((e) => e.type === "turn.ended").at(-1)!.data).toMatchObject({ reason: "error", error: expect.stringContaining("withdrawn") });
+    expect((await s.history()).filter((e) => e.type === "turn.ended").length).toBe(ends);
 
     await send(s, "the right message");
     expect(userTexts(shared.requests.at(-1)!.messages)).toEqual(["hi", "the right message"]);

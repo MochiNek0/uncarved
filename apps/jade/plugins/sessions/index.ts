@@ -151,6 +151,11 @@ export default definePlugin({
       async run(_args, c) {
         const s = c.sessions.current;
         if (!s || s.state.messages.at(-1)?.role !== "user") return "Nothing to retry: the last request did not fail before the model answered.";
+        // jade/withdraw 撤回了最后一条消息（esc 中断时模型还没回复）：重试会没有消息可发，这一轮只会出错
+        const withdrawn = s.state.derived["jade/withdraw/withdrawn"];
+        if (Array.isArray(withdrawn) && withdrawn.includes(s.state.messages.length - 1)) {
+          return "Nothing to retry: your last message was withdrawn when you interrupted; send it again from the input.";
+        }
         await s.send({ kind: "retry" });
       },
     });

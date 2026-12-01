@@ -59,6 +59,8 @@ describe("fs tools", () => {
     expect((await run(tools, "glob", { pattern: "*.ts" })).text).toBe(`No files matched. "*.ts" only matches directly under the working directory; use "**/*.ts" to search at any depth.`);
     expect((await run(tools, "glob", { pattern: "src/*.js" })).text).toBe("No files matched");
     expect((await run(tools, "grep", { pattern: "let \\w", include: "**/*.ts" })).text).toBe("src/a.ts:2:let b = 2;");
+    // ripgrep 习惯的开头 (?i)：JavaScript 的正则不认，当作 ignore_case
+    expect((await run(tools, "grep", { pattern: "(?i)LET B", include: "**/*.ts" })).text).toBe("src/a.ts:2:let b = 2;");
   });
 
   test("edit_file matches LF text in a CRLF file", async () => {
