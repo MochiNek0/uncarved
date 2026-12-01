@@ -98,9 +98,15 @@ export interface Driver {
   texts?(maxChars: number, signal: AbortSignal): Promise<string[]>;
   /**
    * 用系统的 OCR 读前台窗口（裁到它所在的显示器）里的文字，一行一个，带位置（和控件一样按虚拟桌面的物理像素），合计最多 maxChars 个字符。
-   * UI Automation 什么都读不到的窗口（微信 4.x 这类 Qt 程序、游戏）靠它读字。只有 Windows 的驱动有
+   * UI Automation 什么都读不到的窗口（微信 4.x 这类 Qt 程序、游戏）靠它读字。只有 Windows 的驱动有。
+   * 也给出看着像字、系统的 OCR 却认不出的块（text 是空的）：crops 把它们交给模型读
    */
   ocr?(maxChars: number, signal: AbortSignal): Promise<OcrLine[]>;
+  /**
+   * 上一次 ocr 截的图里的这些块拼成的图（PNG，一张放不下就几张），每块一条，左边写着 label。
+   * 系统的 OCR 认错、认不出的字交给模型看图读（tool.ts 的 read）。有 ocr 的驱动才有
+   */
+  crops?(regions: readonly (Rect & { label: number })[], signal: AbortSignal): Promise<Buffer[]>;
   /**
    * 前台窗口看得见的范围（不含 Windows 10 起窗口四周看不见的拖动边框），按虚拟桌面的物理像素；没有前台窗口时 undefined。
    * 窗口没铺满屏幕时告诉模型它在截图里的哪一块，免得按截图估的坐标点到窗口外面。只有 Windows 的驱动有
@@ -117,24 +123,26 @@ export interface Rect {
   height: number;
 }
 
-/** OCR 读到的一行 */
+/** OCR 读到的一行，或者像字、没认出来的一块（text 是空的） */
 export interface OcrLine {
   text: string;
   x: number;
   y: number;
   width: number;
   height: number;
+  /** 这块像素的指纹：一样的块不用再请模型读 */
+  hash?: string;
 }
 
-/** 解析 ocr 命令的回复：每行一段 x|y|w|h|文字（base64 的 UTF-8），导出给测试 */
+/** 解析 ocr 命令的回复：每行一段 x|y|w|h|文字（base64 的 UTF-8）|指纹，导出给测试 */
 export function parseOcr(reply: string): OcrLine[] {
   return reply
     .split(" ")
     .slice(1)
     .filter(Boolean)
     .map((part) => {
-      const [x, y, w, h, b64 = ""] = part.split("|");
-      return { text: Buffer.from(b64, "base64").toString("utf8"), x: +x!, y: +y!, width: +w!, height: +h! };
+      const [x, y, w, h, b64 = "", hash] = part.split("|");
+      return { text: Buffer.from(b64, "base64").toString("utf8"), x: +x!, y: +y!, width: +w!, height: +h!, ...(hash ? { hash } : {}) };
     });
 }
 
@@ -196,7 +204,8 @@ const TYPE_MS_PER_CHAR = 30;
  *   shot 长边 质量           → OK 宽 高 缩小后的宽 高 左 上 base64
  *   elements 最多几个        → OK 控件 控件 ...（见 parseElements）
  *   texts 最多几个字符       → OK base64 base64 ...（只有 HelperOptions.texts 时才发）
- *   ocr 最多几个字符         → OK x|y|w|h|base64 ...（只有 HelperOptions.ocr 时才发，见 parseOcr）
+ *   ocr 最多几个字符         → OK x|y|w|h|base64|指纹 ...（只有 HelperOptions.ocr 时才发，见 parseOcr）
+ *   crops x,y,w,h,编号;...   → OK base64(PNG) ...（同上）
  *   settle 最少 最多 0|1 避开的窗口 → OK 毫秒 停下来(1|0) 变过(1|0)
  *   fg                       → OK 前台窗口的编号
  *   title                    → OK base64
@@ -319,6 +328,15 @@ export function helperDriver(opts: HelperOptions): Driver {
       ? {
           async ocr(maxChars: number, signal: AbortSignal) {
             return parseOcr(await run(`ocr ${maxChars}`, signal));
+          },
+          async crops(regions: readonly (Rect & { label: number })[], signal: AbortSignal) {
+            if (!regions.length) return [];
+            const spec = regions.map((r) => [r.x, r.y, r.width, r.height, r.label].map(Math.round).join(",")).join(";");
+            return (await run(`crops ${spec}`, signal))
+              .split(" ")
+              .slice(1)
+              .filter(Boolean)
+              .map((b) => Buffer.from(b, "base64"));
           },
         }
       : {}),

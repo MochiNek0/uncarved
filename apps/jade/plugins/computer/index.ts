@@ -7,10 +7,11 @@
 // 系统提示词只剩核心的委派说明和 delegate.ts 的 SYSTEM，每轮重发的固定部分从约 7k token 降到约 1k。
 // 只有 use_computer 开的子会话有 computer：别的插件开的子会话（例如 jade/task 配置了 write 的）没有。
 // 模型不能看图片时（models@1 的 vision）请求里不给 use_computer；配置了子会话的模型（model）时不看这个。
+// 读不到控件的窗口（微信 4.x）里，系统 OCR 找到的字块拼成图交给模型读（tool.ts 的 readText）：readModel 选读字的模型（默认同子会话），read: false 只用系统 OCR。
 
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { Usage } from "uncarved";
+import type { Block, Usage } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
 import type { Commands, Models, Renderers } from "@uncarved/jade-api/services";
 import { describeSteps, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
@@ -117,7 +118,20 @@ export default definePlugin({
         fn: (s) => (repliesThisTurn(s.messages) >= (control.wrapUp ? 1 : MAX_ROUNDS) ? { decision: "deny" } : { decision: "abstain" }),
       });
       // computer 模式的子会话：computer 工具，系统提示词里别的插件的段落全部去掉（核心的委派说明和 SYSTEM 在这之后才加，见 spawn 的 system）
-      const tool = computerTool({ driver: () => (driver ??= DRIVERS[platform!]()), available, platform });
+      // 读不到控件的窗口里，OCR 找到的块交给子会话的模型（或配置的 readModel）看图读字；用量算进子会话。配置 "read": false 时只用系统的 OCR（快、不花钱，认字差）
+      const readModel = typeof ctx.config.readModel === "string" && ctx.config.readModel.trim() ? ctx.config.readModel.trim() : model;
+      const read = models && ctx.config.read !== false
+        ? async (content: Block[], signal: AbortSignal) => {
+            const origin = { by: "plugin" as const, id: ctx.plugin };
+            const res = await models.complete(
+              { system: [{ text: "You read text from screenshot pieces.", stability: "stable", origin, trust: "trusted" }], messages: [{ role: "user", content }], tools: [] },
+              { signal, ...(readModel ? { model: readModel } : {}) },
+            );
+            if (res.usage) control.addUsage?.(res.usage);
+            return res.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("");
+          }
+        : undefined;
+      const tool = computerTool({ driver: () => (driver ??= DRIVERS[platform!]()), available, platform, ...(read ? { read } : {}) });
       ctx.kernel.tool(tool);
       active = tool;
       await ctx.effect(() => () => {

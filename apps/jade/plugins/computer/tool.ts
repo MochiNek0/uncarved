@@ -97,6 +97,10 @@ export interface ComputerOptions {
   available?: () => boolean;
   /** 提示词里的例子按哪个系统写（默认 Windows） */
   platform?: Platform;
+  /**
+   * 请模型看图回答（index.ts 用子会话的模型）：OCR 找到的块拼成图交给它读，见 readRegions。没有时只用系统的 OCR
+   */
+  read?: (content: Block[], signal: AbortSignal) => Promise<string>;
 }
 
 interface Step {
@@ -183,7 +187,8 @@ interface Point {
 }
 
 /** 最近一次截图，连同那时前台窗口的标题和控件 */
-export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: true; window?: Rect };
+/** ocr：列表里有从屏幕上读的字，system 是系统的 OCR 读的，model 是模型看图读的 */
+export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect };
 
 /**
  * 前台窗口在截图里的范围（截图坐标，裁到截图以内）；窗口差不多铺满截图（最大化，只空出任务栏）或者不知道时 undefined。
@@ -267,6 +272,43 @@ export function blind(elements: readonly Element[], texts: readonly string[]): b
 export const OCR_NOTE =
   "(UI Automation sees nothing in this window, so the text lines below were read from the screen by OCR. Click one with element: <number> like any element. " +
   "OCR makes mistakes: similar-looking characters get swapped and symbols such as ~ get dropped or changed, so when names are alike, check the one you pick against the screenshot.)";
+
+/** 模型看图读的 */
+export const READ_NOTE =
+  "(UI Automation sees nothing in this window, so the text lines below were read from close-ups of the screen. Click one with element: <number> like any element. " +
+  "[icon: …] marks a piece with no text. When names are alike, check the one you pick against the screenshot.)";
+
+/**
+ * 交给读字的模型的说明。块拼成的图上每条左边是红底白字的编号。不附系统 OCR 的猜测：试过附上，egg-alpha-004 会照抄猜测里认错的字
+ */
+export const READ_PROMPT =
+  "Each numbered strip in the image(s) is a piece cut from a screenshot of an app; the number is on the red label at its left. " +
+  "For every number, write what the strip says, exactly as shown, one line each as \"<number>: <text>\". " +
+  "Copy every character exactly: tell apart look-alike characters (similar Chinese characters, 0/O, l/1, rn/m) and keep symbols such as ~ … · and emoji. " +
+  "If a strip has no text but a whole icon (a cross, a magnifier, a gear, an arrow), write \"<number>: [icon: <two or three words saying what it shows>]\". " +
+  "If it is blank, only part of a shape or picture, or unclear, write \"<number>:\" with nothing after it. Write nothing else.";
+
+/** 读字的模型的回复：编号 -> 字（"[icon: …]"，或者空的：没有字）。没提到的编号不在里面，导出给测试 */
+export function parseRead(reply: string): Map<number, string> {
+  const out = new Map<number, string>();
+  for (const line of reply.split("\n")) {
+    // "1: 字"、"1. 字"、"[1] 字"、"[1]: 字"
+    const m = /^\s*(?:\[(\d+)\]\s*[:：]?|(\d+)\s*[:：.、)])\s*(.*)$/.exec(line.trimEnd());
+    if (!m) continue;
+    let t = m[3]!.trim();
+    // 有的模型照抄成 "1: \"发送\""
+    if (/^["“「].*["”」]$/u.test(t)) t = t.slice(1, -1).trim();
+    out.set(Number(m[1] ?? m[2]), t);
+  }
+  return out;
+}
+
+/** 一次最多请模型读这么多块；其余的用系统 OCR 的字 */
+const MAX_READ = 80;
+/** 读字连同排队、重试最多等这么久：服务出错时会一直重试 */
+const READ_MS = 45_000;
+/** 记住读过的块（按像素的指纹）最多这么多个 */
+const MAX_CACHE = 2000;
 
 /** 汉字和全角标点 */
 const CJK = "\\p{Script=Han}\\u3000-\\u303f\\uff00-\\uffef";
@@ -665,7 +707,17 @@ function checkPoints(steps: readonly Step[], ops: readonly Op[], view: Look, lis
 }
 
 /** 跑检查过的步骤，每做完一步把说法放进 done；编号和坐标按 screen 算（有要点的步骤时一定有） */
-async function perform(d: Driver, steps: readonly Step[], ops: readonly Op[], screen: Look | undefined, state: RunState, done: string[], signal: AbortSignal): Promise<void> {
+/** reread：再读一次屏幕上的字（OCR、模型看图），找列表里从屏幕上读的行 */
+async function perform(
+  d: Driver,
+  steps: readonly Step[],
+  ops: readonly Op[],
+  screen: Look | undefined,
+  state: RunState,
+  done: string[],
+  signal: AbortSignal,
+  reread: (signal: AbortSignal) => Promise<Element[] | undefined>,
+): Promise<void> {
   const at = async (s: Step): Promise<Point> => {
     if (s.element !== undefined && state.scrolled && s.action !== "scroll") {
       throw new StepFailed(`the page was scrolled after the element list you used, so element [${s.element}] may be something else now; it was not clicked. ${state.relook}`);
@@ -675,10 +727,8 @@ async function perform(d: Driver, steps: readonly Step[], ops: readonly Op[], sc
       let e = was;
       const label = `on [${s.element}] ${was.role}${was.name ? ` ${JSON.stringify(was.name.slice(0, 60))}` : ""}`;
       if (state.moved) {
-        // OCR 读到的行不在 elements() 里：再读一次屏幕找它
-        const now = was.ocr
-          ? d.ocr && (await d.ocr(MAX_TEXT_CHARS, signal).then(ocrElements).catch(() => undefined))
-          : await d.elements(MAX_ELEMENTS, signal).catch(() => undefined);
+        // OCR 读到的行不在 elements() 里：再读一次屏幕找它（读过的块模型不用再读）
+        const now = was.ocr ? await reread(signal).catch(() => undefined) : await d.elements(MAX_ELEMENTS, signal).catch(() => undefined);
         if (now) {
           const found = relocate(was, now);
           if (!found) throw new StepFailed(`[${s.element}] ${was.role}${was.name ? ` ${JSON.stringify(was.name.slice(0, 60))}` : ""} is no longer in the active window after the earlier steps, so it was not clicked`);
@@ -773,6 +823,59 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
   let seen: Look | undefined;
   let tracking = false;
 
+  /** 模型读过的块：像素的指纹 -> 读出的字（空的：没有字） */
+  const readCache = new Map<string, string>();
+  /** 请模型读字失败过（服务出错、超时）：这个子会话里不再请，免得每张截图都多等 */
+  let readFailed = false;
+
+  /**
+   * 用 OCR 读屏幕上的字，变成列表里的 text。有 read 时，系统 OCR 找到的块（认出来的行和认不出的块）拼成图交给模型读，
+   * 用模型读的字：Windows 的 OCR 把"蔻依小猪"认成"蔻依刂"、读不出单独的"发送"，模型看图读得出。
+   * 读过的块按像素的指纹记住，下一张截图里没变的不再请模型读。模型读不了（没有 read、出错、超时）时用系统 OCR 的字
+   */
+  async function readText(d: Driver, signal: AbortSignal): Promise<{ elements: Element[]; by: "system" | "model" }> {
+    const lines = await d.ocr!(MAX_TEXT_CHARS, signal);
+    const system = () => ({ elements: ocrElements(lines), by: "system" as const });
+    if (!opts.read || !d.crops || readFailed || !lines.length) return system();
+    const pending = lines.filter((l) => !l.hash || !readCache.has(l.hash)).slice(0, MAX_READ);
+    const fresh = new Map<OcrLine, string>();
+    if (pending.length) {
+      let reply: string;
+      try {
+        const sheets = await d.crops(pending.map((l, i) => ({ x: l.x, y: l.y, width: l.width, height: l.height, label: i + 1 })), signal);
+        if (!sheets.length) return system();
+        const origin = { by: "tool" as const, name: "computer" };
+        const blocks: Block[] = [
+          { kind: "text", text: READ_PROMPT, origin, trust: "trusted" },
+          ...sheets.map((data): Block => ({ kind: "image", source: { type: "base64", media_type: "image/png", data: data.toString("base64") }, origin, trust: "untrusted" })),
+        ];
+        reply = await opts.read(blocks, AbortSignal.any([signal, AbortSignal.timeout(READ_MS)]));
+      } catch (err) {
+        if (err instanceof StoppedError) throw err;
+        signal.throwIfAborted();
+        readFailed = true;
+        return system();
+      }
+      const got = parseRead(reply);
+      // 一个编号都没对上：回复不是这个格式，当作读不了
+      if (!pending.some((_, i) => got.has(i + 1))) return system();
+      pending.forEach((l, i) => {
+        const t = got.get(i + 1);
+        if (t === undefined) return;
+        fresh.set(l, t);
+        if (l.hash) readCache.set(l.hash, t);
+      });
+      while (readCache.size > MAX_CACHE) readCache.delete(readCache.keys().next().value!);
+    }
+    // 模型读过的用它读的（读出来没有字的，ocrElements 去掉），没读到的用系统 OCR 的
+    const merged = lines.map((l) => ({ ...l, text: fresh.get(l) ?? (l.hash ? readCache.get(l.hash) : undefined) ?? l.text }));
+    return { elements: ocrElements(merged), by: "model" };
+  }
+  const reread = async (signal: AbortSignal) => {
+    const d = opts.driver();
+    return d.ocr ? (await readText(d, signal)).elements : undefined;
+  };
+
   /** 截图，再读前台窗口的控件；读不到控件不影响截图，只是这次没有列表 */
   async function look(d: Driver, signal: AbortSignal): Promise<Look> {
     const screen = await d.screenshot(MAX_SIDE, signal, JPEG_QUALITY);
@@ -786,7 +889,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       signal.throwIfAborted();
     }
     let texts: string[] = [];
-    let ocr = false;
+    let ocr: Look["ocr"];
     let window: Rect | undefined;
     try {
       window = d.window ? await d.window(signal) : undefined;
@@ -799,17 +902,17 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       if (d.texts) texts = fitText(visibleText(await d.texts(MAX_TEXT_CHARS * 4, signal), elements), MAX_TEXT_CHARS);
       // UI Automation 在这个窗口里读不到东西（微信 4.x、游戏）：用 OCR 从屏幕上读字，每行作为 text 加进列表，按编号点
       if (d.ocr && blind(elements, texts)) {
-        const read = ocrElements(await d.ocr(MAX_TEXT_CHARS, signal));
-        if (read.length) {
-          elements = [...elements, ...read];
-          ocr = true;
+        const read = await readText(d, signal);
+        if (read.elements.length) {
+          elements = [...elements, ...read.elements];
+          ocr = read.by;
         }
       }
     } catch (err) {
       if (err instanceof StoppedError) throw err;
       signal.throwIfAborted();
     }
-    return { ...screen, elements, ...(title ? { title } : {}), ...(texts.length ? { texts } : {}), ...(ocr ? { ocr: true as const } : {}), ...(window ? { window } : {}) };
+    return { ...screen, elements, ...(title ? { title } : {}), ...(texts.length ? { texts } : {}), ...(ocr ? { ocr } : {}), ...(window ? { window } : {}) };
   }
 
   /** 交给模型的截图和控件列表 */
@@ -822,7 +925,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       text(`${intro} Screen now (${l.shotWidth}x${l.shotHeight}):`),
       image(l),
       ...(list || texts || win
-        ? [text(`${LIST_HEAD}${l.title ? ` ${JSON.stringify(l.title.slice(0, 80))}` : ""} (click one with element: <number>):\n${win ? `${win}\n` : ""}${l.ocr ? `${OCR_NOTE}\n` : ""}${list}${texts}`)]
+        ? [text(`${LIST_HEAD}${l.title ? ` ${JSON.stringify(l.title.slice(0, 80))}` : ""} (click one with element: <number>):\n${win ? `${win}\n` : ""}${l.ocr ? `${l.ocr === "model" ? READ_NOTE : OCR_NOTE}\n` : ""}${list}${texts}`)]
         : []),
     ];
   };
@@ -868,7 +971,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         }
         const before = done.length;
         try {
-          await perform(d, steps, ops, view, state, done, signal);
+          await perform(d, steps, ops, view, state, done, signal, reread);
         } catch (err) {
           if (!(err instanceof StepFailed)) throw err;
           const so = done.length > before ? ` (done before it: ${done.slice(before).join(", ")})` : "";
@@ -1041,7 +1144,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below" };
         // 同一次回复里前面的调用已经跑过时（moved），这几个调用合起来不是单步，不提醒
         const oneStep = !state.moved && steps.length === 1 && NOTE_AFTER.has(steps[0]!.action ?? "");
-        await perform(d, steps, ops, view, state, done, signal);
+        await perform(d, steps, ops, view, state, done, signal, reread);
         last = await look(d, signal);
         const result = shown(done.length ? `Done: ${done.join(", ")}.` : "Screenshot.", last);
         // 提醒是这里写的，不是屏幕上的内容

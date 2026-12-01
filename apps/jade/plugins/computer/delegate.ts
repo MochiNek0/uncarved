@@ -51,6 +51,8 @@ export interface Control {
   wrapUp: boolean;
   /** 截图并读控件，作为任务的一部分交给子会话（index.ts 在子会话的 session() 里接上 computer 工具的 firstLook） */
   firstLook?: (signal: AbortSignal) => Promise<Block[]>;
+  /** 子会话的日志之外用掉的（computer 工具请模型看图读字），算进子会话的用量 */
+  addUsage?: (usage: Usage) => void;
 }
 
 /** 本轮（最近一条用户输入之后）模型已经回复了几次 */
@@ -269,7 +271,12 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
         return { content: "use_computer is not available: the current model cannot see images (JADE_VISION is off).", isError: true };
       }
       const used: Required<Usage> = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
-      const control: Control = { wrapUp: false };
+      const control: Control = {
+        wrapUp: false,
+        addUsage: (u) => {
+          for (const k of Object.keys(used) as (keyof Usage)[]) used[k] += u[k] ?? 0;
+        },
+      };
       let child: ChildSession;
       try {
         child = await opts.spawn(ctx.parent, ctx.signal, control);

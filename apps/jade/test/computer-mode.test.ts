@@ -14,6 +14,9 @@ import { cleanup, say, scriptedHost, textOf, use } from "./scripted-ui.ts";
 afterEach(cleanup);
 setDefaultTimeout(30_000);
 
+/** 子会话的截图是真的屏幕：前台窗口读不到控件时会请模型读字，用掉给子会话准备的回复 */
+const NO_READ = { config: { "jade/computer": { read: false } } };
+
 const names = (req: { tools: { name: string }[] }) => req.tools.map((t) => t.name);
 
 describe.skipIf(process.platform !== "win32")("computer mode", () => {
@@ -28,7 +31,7 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
   });
 
   test("the main session hands the task to a child that has only the computer tool and a short system prompt", async () => {
-    const { host, shared, send } = await scriptedHost();
+    const { host, shared, send } = await scriptedHost(NO_READ);
     shared.script.push(
       use("u1", "use_computer", { task: "open notepad" }),
       // 子会话
@@ -67,7 +70,7 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
   });
 
   test("a child that runs out of turns is asked for a report, and the main session is told it stopped early", async () => {
-    const { host, shared, send } = await scriptedHost();
+    const { host, shared, send } = await scriptedHost(NO_READ);
     shared.script.push(
       use("u1", "use_computer", { task: "do a long thing" }),
       // 子会话：一直调用工具，不写报告
@@ -87,7 +90,7 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
   });
 
   test("the model configured for the computer sub-agent is the one it calls; the main session keeps its own", async () => {
-    const { host, shared, send } = await scriptedHost({ config: { "jade/computer": { model: "seeing" } } });
+    const { host, shared, send } = await scriptedHost({ config: { "jade/computer": { model: "seeing", read: false } } });
     shared.script.push(use("u1", "use_computer", { task: "open notepad" }), say("Notepad is open."), say("done"));
     const s = await host.sessions.open();
     await send(s, "go");
@@ -96,7 +99,7 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
   });
 
   test("other plugins' sub-agents do not get the computer tool, even ones that may write", async () => {
-    const { host, shared, send } = await scriptedHost({ config: { "jade/task": { write: true } } });
+    const { host, shared, send } = await scriptedHost({ config: { "jade/task": { write: true }, "jade/computer": { read: false } } });
     shared.script.push(use("u1", "task", { description: "look", prompt: "anything" }), say("report"), say("done"));
     const s = await host.sessions.open();
     await send(s, "go");
@@ -106,7 +109,7 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
 
   test("without JADE_COMPUTER=1 there is neither tool", async () => {
     delete process.env.JADE_COMPUTER;
-    const { host, shared, send } = await scriptedHost();
+    const { host, shared, send } = await scriptedHost(NO_READ);
     shared.script.push(say("hi"));
     const s = await host.sessions.open();
     await send(s, "go");

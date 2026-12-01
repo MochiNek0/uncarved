@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, computerTool, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
+import { blind, computerTool, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type Element, type Rect, type Settled } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
@@ -15,7 +15,7 @@ import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; ocr?: OcrLine[]; window?: Rect; refuseClick?: string };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; ocr?: OcrLine[]; window?: Rect; refuseClick?: string };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -90,6 +90,14 @@ function fakeDriver(opts: Opts = {}) {
           async ocr() {
             calls.push("ocr");
             return opts.ocr ?? [];
+          },
+        }
+      : {}),
+    ...(opts.crops
+      ? {
+          async crops(regions: readonly (Rect & { label: number })[]) {
+            calls.push(`crops ${regions.map((r) => r.label).join(",")}`);
+            return [Buffer.from("png")];
           },
         }
       : {}),
@@ -678,6 +686,11 @@ describe("OCR", () => {
       { text: "Mei", x: 5, y: 50, width: 40, height: 16 },
     ]);
     expect(parseOcr("OK")).toEqual([]);
+    // 认不出的块：字是空的，带指纹
+    expect(parseOcr(`OK 1|2|30|12||9f3a 5|6|7|8|${b("发送")}|01ab`)).toEqual([
+      { text: "", x: 1, y: 2, width: 30, height: 12, hash: "9f3a" },
+      { text: "发送", x: 5, y: 6, width: 7, height: 8, hash: "01ab" },
+    ]);
   });
 
   test("a window is blind when UI Automation gives no text and fewer than 3 named elements", () => {
@@ -752,6 +765,65 @@ describe("OCR lines by number", () => {
     const r = await tool.execute({ actions: [{ action: "key", keys: "esc" }, { action: "click", element: 2 }] }, { signal: new AbortController().signal } as never);
     expect(firstText(r)).toContain('[2] text "蔻依小猪包" is no longer in the active window');
     expect(calls.filter((c) => c.startsWith("click"))).toHaveLength(1);
+  });
+});
+
+describe("OCR regions read by the model", () => {
+  // 系统 OCR 把蔻认成寇、认不出"发送"（字是空的）；模型看图读对了
+  const ocr: OcrLine[] = [
+    { text: "寇 依 小 猪 包", x: 300, y: 340, width: 180, height: 30, hash: "a" },
+    { text: "", x: 900, y: 900, width: 60, height: 30, hash: "b" },
+    { text: "", x: 100, y: 100, width: 20, height: 20, hash: "c" },
+  ];
+  const listOf = (blocks: Block[]) => blocks.flatMap((b) => (b.kind === "text" && b.text.startsWith("Elements") ? [b.text] : [])).join("");
+
+  test("replies are parsed by number; quotes are dropped and blank answers kept as no text", () => {
+    expect([...parseRead('1: 蔻依小猪包\r\n2：“发送”\n3:\nnoise\n[4] [icon: cross]')]).toEqual([
+      [1, "蔻依小猪包"],
+      [2, "发送"],
+      [3, ""],
+      [4, "[icon: cross]"],
+    ]);
+  });
+
+  test("the model's reading replaces the OCR text, blank pieces are left out, and unchanged pieces are not sent again", async () => {
+    const { calls, driver } = fakeDriver({ elements: [], ocr, crops: true });
+    const asked: Block[][] = [];
+    const read = async (content: Block[]) => (asked.push(content), "1: 蔻依小猪包\n2: 发送\n3:");
+    const tool = computerTool({ driver: () => driver, read });
+    const list = listOf(await tool.firstLook(new AbortController().signal));
+    expect(list).toContain(READ_NOTE);
+    expect(list).toContain('[1] text "蔻依小猪包"');
+    expect(list).toContain('[2] text "发送"');
+    expect(list).not.toContain("[3]");
+    expect(calls).toContain("crops 1,2,3");
+    expect(asked[0]!.filter((b) => b.kind === "image")).toHaveLength(1);
+    // 下一张截图：前三块没变，只有新的一块交给模型
+    driver.ocr = async () => [...ocr, { text: "这 是 一 个 测 试", x: 700, y: 500, width: 200, height: 30, hash: "d" }];
+    tool.viewed();
+    const r = await tool.execute({ action: "screenshot" }, { signal: new AbortController().signal } as never);
+    expect(calls.filter((c) => c.startsWith("crops"))).toEqual(["crops 1,2,3", "crops 1"]);
+    expect(listOf(r.content as Block[])).toContain('text "蔻依小猪包"');
+  });
+
+  test("when the model cannot read, the OCR text is used and the model is not asked again", async () => {
+    const { calls, driver } = fakeDriver({ elements: [], ocr, crops: true });
+    let asked = 0;
+    const tool = computerTool({
+      driver: () => driver,
+      read: async () => {
+        asked++;
+        throw new Error("500 QuotaExceeded");
+      },
+    });
+    const list = listOf(await tool.firstLook(new AbortController().signal));
+    expect(list).toContain(OCR_NOTE);
+    expect(list).toContain('[1] text "寇依小猪包"');
+    expect(list).not.toContain("[2]");
+    tool.viewed();
+    await tool.execute({ action: "screenshot" }, { signal: new AbortController().signal } as never);
+    expect(asked).toBe(1);
+    expect(calls.filter((c) => c.startsWith("crops"))).toHaveLength(1);
   });
 });
 
