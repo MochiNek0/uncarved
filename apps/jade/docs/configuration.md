@@ -1,0 +1,88 @@
+# 配置
+
+[← 回到 README](../README.md)
+
+## 环境变量
+
+"写在哪"一栏：`.env` 表示既可以写进 `$JADE_HOME/.env`，也可以设在 shell 里（shell 里的优先）；"shell" 表示只能设在 shell 里，写进 `.env` 无效。
+
+| 变量 | 写在哪 | 说明 |
+|---|---|---|
+| `JADE_HOME` | shell | 配置与状态目录，默认 `~/.jade` |
+| `JADE_PROVIDER` | `.env` | `anthropic` / `openai` / `openai-compat`，不设时自动选 |
+| `JADE_MAX_TOKENS` | `.env` | 每次回复的输出上限，可写 `32000` / `64K` / `1M` |
+| `JADE_EFFORT` | `.env` | 思考力度（Claude：`low`–`max`；OpenAI：`minimal`–`high`） |
+| `JADE_CONTEXT_WINDOW` | `.env` | 模型上下文窗口，不设时按模型名推断 |
+| `JADE_RPM` | `.env` | 每分钟最多发几个模型请求；被限流时先降下来，再随着请求慢慢回升到它。不设时不主动限速，被限流后自己推一个上限 |
+| `JADE_FALLBACKS` | `.env` | Claude 因安全策略拒绝时由服务端换模型重试；不设时只对官方地址开启，其他 Anthropic 格式的服务默认关闭。可在 `/model` 的模型设置里按模型改 |
+| `JADE_THINKING` | `.env` | Anthropic 格式的请求里带不带 `thinking`（adaptive）和默认的 effort；设成 `off` 给见到这个字段就拒绝请求的服务用（例如基元律动的 egg-alpha-004），模型自己决定思不思考。可在 `/model` 的模型设置里按模型改 |
+| `JADE_SEARCH` | `.env` | 搜索服务顺序，逗号分隔 |
+| `JADE_SEARCH_RESULTS` | `.env` | 每次搜索返回条数，默认 10 |
+| `JADE_SHELL` | shell | shell 工具用的 shell，默认 bash（Windows 上是 Git Bash） |
+| `JADE_BROWSER` | shell | screenshot 工具用的浏览器（Chrome / Edge / Chromium） |
+| `JADE_AUTO_UPDATE` | shell | 设为 `off` 关闭后台自动升级 |
+| `JADE_UPDATE_CHECK` | shell | 设为 `off` 不检查更新 |
+| `JADE_COMPUTER` | shell | 设为 `1` 打开 computer use（Beta），不管配置里怎么写；平时用 `/computer on` 就行 |
+| `HTTPS_PROXY` / `HTTP_PROXY` | shell | 模型和 web 请求走代理（Node.js 版本太旧、不支持时启动时会提示；Bun 都支持） |
+
+网络搜索可选配置多家服务的 key（`TAVILY_API_KEY`、`JINA_API_KEY`、`EXA_API_KEY` 等），配了 key 的服务按顺序试；一个 key 都不设时只有 `web_fetch`，没有 `web_search`。完整列表见 [.env.example](../../../.env.example)。
+
+## 插件配置
+
+权限模式和压缩阈值是插件配置，写在 `$JADE_HOME/config.json`，例如 `{"jade/approval": {"mode": "auto"}, "jade/compact": {"thresholdTokens": "120k"}}`。会话里用 Shift+Tab 或 `/mode` 选的模式记在 `mode.json`，比配置优先。
+
+历史超过 100k token 时（远在压缩阈值之前）会先清理较早的大段工具输出，只留最近的一段；清理会让提示缓存失效，所以只在大约 10 次请求内能回本时清理：缓存价按 `jade/cost` 的单价（`/model` 里填的或配置里的）算，没有时按原价的 1/20。100k 这个起点可用 `{"jade/compact": {"trimTokens": "200k"}}` 调整，`false` 关掉。
+
+等审批回答的时限默认 24 小时，过了按拒绝处理，可用 `{"jade/approval": {"askTimeoutMinutes": 30}}` 改短（最长一周）。auto 模式的审查默认用当前的模型，可用 `{"jade/approval": {"reviewModel": "<模型名>"}}` 换成 `/model` 保存过的另一个模型（更快更便宜的更好，它的限速也和会话分开）；审查的 60 秒时限从请求发出时算起，排队等限流的时间不算，连等待在内最多 4 分钟。
+
+其他插件配置（都写在 `$JADE_HOME/config.json`）：
+
+```jsonc
+{
+  // 子 Agent 用另一个（更便宜、更快的）模型：/model 保存过的名字，或当前服务上的模型名
+  // 子 Agent 历史到了多少 token 就写报告（默认 150000，窗口的 70% 更小时按窗口算）
+  "jade/task": { "model": "claude-haiku-5-5", "wrapUpTokens": 150000 },
+  // 单价，每百万 token（这里的数字只是示例，按你用的服务填）；键是模型名或它的前缀，currency 不写时是 USD。
+  // 配了之后状态栏显示会话花了多少钱，不同货币分开合计。更方便的是在 /model 里给模型填（Manage models → 模型 → Settings → Price），
+  // 那里还能加按时间的价格（峰谷价、周末价、限时折扣），并且优先于这里的
+  "jade/cost": { "prices": { "claude-opus": { "input": 15, "output": 75, "cacheRead": 1.5, "cacheWrite": 18.75, "currency": "USD" } } },
+  // hook：before 的命令退出码不是 0 时拒绝这次调用；after 失败时告诉 agent；turn 在一轮结束时运行。
+  // 命令里可以用 $JADE_TOOL、$JADE_TOOL_INPUT（参数的 JSON 文件）、$JADE_TOOL_PATH
+  "jade/hooks": { "hooks": [
+    { "on": "after", "tool": "edit_file", "command": "bunx prettier --write \"$JADE_TOOL_PATH\"" },
+    { "on": "turn", "command": "echo done" }
+  ] },
+  // 不读 ~/.claude/CLAUDE.md（默认在 $JADE_HOME 里没有 AGENTS.md / CLAUDE.md 时用它作用户指令）
+  "jade/prompts": { "claudeInstructions": false },
+  // computer use（Beta）：/computer on|off 改的就是 enabled；model 是子会话用的模型（要能看图片），不写时用会话的模型
+  "jade/computer": { "enabled": true, "model": "claude-sonnet-5-5" },
+  // 不在 shell 命令之前给工作区拍快照（/undo 就撤销不了命令的改动）
+  "jade/undo": { "shell": false },
+  // 每多少条你的消息在后台回顾一次记忆（这期间模型自己用过 memory 工具就不回顾），0 关掉
+  "jade/memory": { "reviewEvery": 10 }
+}
+```
+
+## 目录布局
+
+```
+~/.jade/                       # $JADE_HOME：用户层
+  .env                         # 模型配置（/model 也写这里）
+  config.json                  # 用户层插件配置
+  mode.json                    # 当前权限模式
+  MEMORY.md                    # 用户层记忆（MEMORY.archive.md 是归档）
+  projects/<key>/MEMORY.md     # 各项目的记忆
+  plugins/                     # 用户层插件
+  commands/                    # 自定义斜杠命令（<名字>.md）
+  checkpoints/                 # /undo 的文件快照和工作区快照（按会话）
+  state/
+    approvals.json             # "在这个目录里总是允许"的规则（按工作目录）
+    sessions.jsonl             # 会话索引
+    trust.json                 # 项目层插件的确认记录（按内容哈希）
+    secrets/<id>.json          # 各插件的密钥，0600
+    faults.json                # 连续崩溃记录
+    schedules.json             # 定时任务
+./.jade/                       # 项目层（随代码仓库分发）
+  config.json                  # 项目层插件配置（只能设标了 project 的键）
+  plugins/                     # 项目层插件（首次加载需确认）
+```

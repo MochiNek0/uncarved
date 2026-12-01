@@ -28,6 +28,7 @@
   },
   "files": [
     "assets",
+    "docs",
     "bin",
     "dist",
     "src",
