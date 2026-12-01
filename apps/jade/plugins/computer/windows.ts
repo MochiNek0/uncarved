@@ -267,6 +267,18 @@ public static class JadeComputer {
     using (cache.Activate()) return root.FindAll(TreeScope.Descendants, operable);
   }
 
+  // 网页里的控件还要裁到它所在的网页（document，iframe 的也算，一层一层裁）：浏览器窗口上面是标签栏和地址栏，
+  // 被滚上去一半的输入框只裁到窗口的话，剩下的一截盖着工具栏，中心点下去点到的是工具栏。
+  // 只有跨在网页边上的控件才往上找：盖到网页边上的工具栏按钮（收藏夹栏）不在网页里，不裁
+  static System.Windows.Rect ClipToDocuments(AutomationElement e, AutomationElement root, System.Windows.Rect r) {
+    try {
+      int depth = 0;
+      for (var p = TreeWalker.ControlViewWalker.GetParent(e); p != null && depth < 60 && !Automation.Compare(p, root); p = TreeWalker.ControlViewWalker.GetParent(p), depth++)
+        if (p.Current.ControlType == ControlType.Document) r.Intersect(p.Current.BoundingRectangle);
+    } catch (ElementNotAvailableException) {}
+    return r;
+  }
+
   // 文档读开头这么多个字符；名字、内容交给 TS 时也截到这么长（TS 那边再截到 60）
   const int DOC_CHARS = 200;
   static string B64(string s) {
@@ -293,12 +305,21 @@ public static class JadeComputer {
     var sb = new StringBuilder("OK");
     // 列表的一行（资源管理器的文件）里还有每一列的单元格：行本身就代表这一项，里面的不再单列，免得名额被单元格占满
     var rows = new List<System.Windows.Rect>();
+    var docs = new List<System.Windows.Rect>();
+    foreach (AutomationElement e in found)
+      if ((ControlType)e.GetCachedPropertyValue(AutomationElement.ControlTypeProperty) == ControlType.Document) {
+        var d = (System.Windows.Rect)e.GetCachedPropertyValue(AutomationElement.BoundingRectangleProperty);
+        if (!d.IsEmpty) docs.Add(d);
+      }
     foreach (AutomationElement e in found) {
       if (n >= max) break;
       var r = (System.Windows.Rect)e.GetCachedPropertyValue(AutomationElement.BoundingRectangleProperty);
       if (r.IsEmpty) continue;
       r.Intersect(new System.Windows.Rect(Math.Max(mon.Left, win.Left), Math.Max(mon.Top, win.Top),
         Math.Max(0, Math.Min(mon.Right, win.Right) - Math.Max(mon.Left, win.Left)), Math.Max(0, Math.Min(mon.Bottom, win.Bottom) - Math.Max(mon.Top, win.Top))));
+      if (!r.IsEmpty && (ControlType)e.GetCachedPropertyValue(AutomationElement.ControlTypeProperty) != ControlType.Document)
+        foreach (var d in docs)
+          if (d.IntersectsWith(r) && !d.Contains(r)) { r = ClipToDocuments(e, root, r); break; }
       if (r.IsEmpty || r.Width < 2 || r.Height < 2) continue;
       double cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
       // 中心被别的窗口（置顶的窗口）挡住的不列：点下去点到的是挡住它的。同一个进程的弹出窗口（下拉列表）不算挡住

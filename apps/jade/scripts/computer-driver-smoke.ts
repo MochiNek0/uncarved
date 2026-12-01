@@ -3,16 +3,20 @@
 // 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字、cmd+s 存盘，从控件列表和文件内容核对。
 // 给 --no-screen 时（macOS 的 CI 用，没有屏幕录制和辅助功能的权限）只查辅助进程编得出、起得来、答得上 fg 和 title。
 // 给 --winforms 时（Windows，在终端里跑，终端在前台）先查不往这个终端打字、点击，再开一个 WinForms 窗口和一个挡住它一个按钮的置顶窗口，
-// 查被挡住的按钮不在控件列表里、长文本打得完、打字中途前台窗口换了就停。
+// 查被挡住的按钮不在控件列表里、露了一半的输入框（中心在窗口外面）按列出的位置点得中、窗口没最大化时点到后面露出来的终端会被拒、
+// 长文本打得完、打字中途前台窗口换了就停。
+// 给 --browser 时（Windows，同样在终端里跑）用临时的用户目录开一个没最大化的 Chrome（没有时用 Edge），网页里一个输入框下半截在可见区外、一个上半截被滚上去，
+// 查列出的中心在网页可见区里、点下去打得进去，点后面露出来的终端被拒。
 //
-//   bun apps/jade/scripts/computer-driver-smoke.ts [--gtk] [--textedit] [--no-screen] [--winforms]
+//   bun apps/jade/scripts/computer-driver-smoke.ts [--gtk] [--textedit] [--no-screen] [--winforms] [--browser]
 //
 // 会操作键鼠：别在自己用着的桌面上跑。
 
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
 import { linuxDriver } from "../plugins/computer/linux.ts";
 import { macosDriver } from "../plugins/computer/macos.ts";
@@ -45,7 +49,10 @@ w.present()
 Gtk.main()
 `;
 
-/** 一个 WinForms 窗口：多行输入框（标题跟着字数变）、两个按钮；打进 # 时弹出另一个窗口抢走前台 */
+/**
+ * 一个 WinForms 窗口：多行输入框（标题跟着字数变）、两个按钮；打进 # 时弹出另一个窗口抢走前台。
+ * 还有一个只露出上面一截的输入框 Details（大半在窗口下边以外，中心在窗口外面，像没最大化的浏览器里露了一半的描述框），打字时标题是 jade details 字数
+ */
 const FORM = String.raw`
 Add-Type -AssemblyName System.Windows.Forms
 $f = New-Object Windows.Forms.Form
@@ -53,6 +60,8 @@ $f.Text = 'jade smoke'; $f.StartPosition = 'Manual'; $f.Location = New-Object Dr
 $t = New-Object Windows.Forms.TextBox; $t.Multiline = $true; $t.AccessibleName = 'Notes'; $t.Location = New-Object Drawing.Point(10, 10); $t.Size = New-Object Drawing.Size(560, 250)
 $v = New-Object Windows.Forms.Button; $v.Text = 'Visible'; $v.Location = New-Object Drawing.Point(10, 280); $v.Size = New-Object Drawing.Size(120, 40)
 $c = New-Object Windows.Forms.Button; $c.Text = 'Covered'; $c.Location = New-Object Drawing.Point(300, 280); $c.Size = New-Object Drawing.Size(120, 40)
+$d = New-Object Windows.Forms.TextBox; $d.Multiline = $true; $d.AccessibleName = 'Details'; $d.Location = New-Object Drawing.Point(10, 340); $d.Size = New-Object Drawing.Size(250, 200)
+$d.Add_TextChanged({ $f.Text = 'jade details ' + $d.TextLength })
 $script:popped = $false
 $t.Add_TextChanged({
   $f.Text = 'jade smoke ' + $t.TextLength
@@ -62,7 +71,7 @@ $t.Add_TextChanged({
     $p.Show(); $p.Activate()
   }
 })
-$f.Controls.AddRange(@($t, $v, $c))
+$f.Controls.AddRange(@($t, $v, $c, $d))
 $f.Add_Shown({ $f.Activate() })
 [Windows.Forms.Application]::Run($f)
 `;
@@ -75,6 +84,36 @@ $f.Text = 'jade cover'; $f.FormBorderStyle = 'None'; $f.TopMost = $true; $f.Show
 $f.StartPosition = 'Manual'; $f.Location = New-Object Drawing.Point(380, 390); $f.Size = New-Object Drawing.Size(200, 80)
 [Windows.Forms.Application]::Run($f)
 `;
+
+/** 网页：Top 上半截滚到了可见区上面（只露 60px），Details 下半截在可见区下面；打字时标题是 jade page 输入框 字数 */
+const PAGE = String.raw`<!doctype html><html><head><meta charset="utf-8"><title>jade page</title>
+<style>body{margin:0;font:16px sans-serif}textarea{position:absolute;width:260px;height:240px}</style></head>
+<body><div style="height:4000px"></div>
+<textarea id="top" aria-label="Top" style="left:20px;top:600px"></textarea>
+<textarea id="details" aria-label="Details" style="left:320px"></textarea>
+<script>
+for (const t of document.querySelectorAll("textarea")) t.addEventListener("input", () => { document.title = "jade page " + t.id + " " + t.value.length; });
+const s = 600 + 180;
+document.getElementById("details").style.top = s + innerHeight - 60 + "px";
+scrollTo(0, s);
+</script></body></html>`;
+
+/** 顶层窗口（按标题，或驱动给的窗口编号）在虚拟桌面上的物理像素范围（和驱动的坐标一样），找不到时 undefined */
+function windowRect(title: string | number): { left: number; top: number; right: number; bottom: number } | undefined {
+  const script = String.raw`
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices;
+public static class W { public struct R { public int L, T, Rt, B; }
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r); }'
+[void][W]::SetProcessDpiAwarenessContext([IntPtr]-4)
+$h = if ($env:JADE_SMOKE_HWND) { [IntPtr][long]$env:JADE_SMOKE_HWND } else { [W]::FindWindow([NullString]::Value, $env:JADE_SMOKE_TITLE) }; $r = New-Object W+R
+if ($h -ne [IntPtr]::Zero -and [W]::GetWindowRect($h, [ref]$r)) { "$($r.L) $($r.T) $($r.Rt) $($r.B)" }
+`;
+  const out = spawnSync("powershell.exe", ["-NoProfile", "-Command", script], { encoding: "utf8", windowsHide: true, env: { ...process.env, ...(typeof title === "number" ? { JADE_SMOKE_HWND: String(title) } : { JADE_SMOKE_TITLE: title }) } });
+  const n = out.stdout.trim().split(" ").map(Number);
+  return n.length === 4 && n.every(Number.isFinite) ? { left: n[0]!, top: n[1]!, right: n[2]!, bottom: n[3]! } : undefined;
+}
 
 const show = (els: Element[]) => els.map((e) => `${e.role} ${JSON.stringify(e.name)}${e.value !== undefined ? ` = ${JSON.stringify(e.value)}` : ""} at ${e.x},${e.y} ${e.width}x${e.height}`).join("\n  ");
 const centre = (e: Element) => [Math.round(e.x + e.width / 2), Math.round(e.y + e.height / 2)] as const;
@@ -132,6 +171,7 @@ try {
     }
     if (args.has("--textedit")) await textEdit(fg);
     if (args.has("--winforms")) await winForms(fg, els);
+    if (args.has("--browser")) await browserPage(fg, els);
   }
 } finally {
   driver.close();
@@ -186,7 +226,9 @@ async function winForms(before: number, terminal: Element[]) {
     if (terminal[0]) await refused("a click on the terminal", () => driver.click(...centre(terminal[0]!), "left", 1, signal()));
   } else console.log("skip: the terminal running this script is no longer in front");
 
-  const ps = (script: string) => spawn("powershell.exe", ["-NoProfile", "-Command", script], { stdio: "ignore", windowsHide: true });
+  // 不能 windowsHide：进程启动时带的 SW_HIDE 会用在它第一次 ShowWindow 上，那就是窗体自己，窗体一直是隐藏的（能在前台，但没有控件）。
+  // 让 PowerShell 自己用 -WindowStyle Hidden 藏控制台，用掉那一次
+  const ps = (script: string) => spawn("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", script], { stdio: "ignore" });
   const cover = ps(COVER);
   await driver.settle(1500, 8000, true, signal(), before);
   const form = ps(FORM);
@@ -195,9 +237,37 @@ async function winForms(before: number, terminal: Element[]) {
     check((await driver.title(signal())) === "jade smoke", "the form is in front");
     const els = await driver.elements(80, signal());
     console.log(`form elements (${els.length}):\n  ${show(els)}`);
-    const edit = els.find((e) => e.role === "edit");
+    // 多行的 TextBox 在 UI Automation 里是 document
+    const field = (name: string) => els.find((e) => (e.role === "edit" || e.role === "document") && e.name === name);
+    const edit = field("Notes");
     check(!!edit && els.some((e) => e.name === "Visible"), "the text box and the Visible button are listed");
     check(!els.some((e) => e.name === "Covered"), "the button under the topmost window is not listed");
+    const rect = windowRect("jade smoke");
+    console.log(`form window ${JSON.stringify(rect)}`);
+
+    // 今天的事故：浏览器没最大化，描述框露了一半，按 UI Automation 给的范围的中心点下去点到了后面的终端，正文打进了 jade。
+    // 现在列出来的范围裁到窗口以内，中心在窗口里，点得中，字打进 Details
+    const details = field("Details");
+    check(!!details, "the half-visible Details box is listed");
+    if (details) {
+      const [cx, cy] = centre(details);
+      if (rect) check(cx >= rect.left && cx < rect.right && cy >= rect.top && cy < rect.bottom, `the centre of Details (${cx},${cy}) is inside the form, not on the window behind it`);
+      await driver.click(cx, cy, "left", 1, signal());
+      await driver.type("half visible", signal());
+      await driver.settle(300, 1500, false, signal());
+      check((await driver.title(signal())) === "jade details 12", "clicking the listed centre of Details and typing reached Details");
+    }
+
+    // 窗口没最大化，后面露出来的终端：按坐标点到它上面要被拒（原来点 Continue 点到了终端）。只点终端露在窗口和置顶窗口外面的控件
+    const coverRect = windowRect("jade cover");
+    const outside = (x: number, y: number, r?: { left: number; top: number; right: number; bottom: number }) => !r || x < r.left || x >= r.right || y < r.top || y >= r.bottom;
+    const behind = rect && coverRect ? terminal.find((e) => { const [x, y] = centre(e); return outside(x, y, rect) && outside(x, y, coverRect); }) : undefined;
+    if (behind) {
+      const front = await driver.foreground(signal());
+      await refused(`a click on the terminal behind the form (${JSON.stringify(behind.name)} at ${centre(behind).join(",")})`, () => driver.click(...centre(behind), "left", 1, signal()));
+      check((await driver.foreground(signal())) === front, "the form is still in front after the refused click");
+    } else console.log("skip: no control of the terminal shows outside the form");
+
     if (!edit) return;
     await driver.click(...centre(edit), "left", 1, signal());
     const long = Array.from({ length: 24 }, (_, i) => `line ${i + 1}: the quick brown fox jumps over the lazy dog`).join("\n");
@@ -217,5 +287,73 @@ async function winForms(before: number, terminal: Element[]) {
   } finally {
     form.kill();
     cover.kill();
+  }
+}
+
+/** Windows：没最大化的浏览器里露了一半的网页输入框（上下两种），和后面露出来的终端 */
+async function browserPage(before: number, terminal: Element[]) {
+  // 先用 Chrome：Edge 用新的用户目录也会拿 Windows 账号登录，弹出同步的确认框抢走前台
+  const local = process.env.LOCALAPPDATA ?? "";
+  const exe = [
+    "C:/Program Files/Google/Chrome/Application/chrome.exe",
+    "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+    path.join(local, "Google/Chrome/Application/chrome.exe"),
+    "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+    "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+  ].find((f) => existsSync(f));
+  if (!exe) return console.log("skip: neither Chrome nor Edge is installed");
+  console.log(`browser: ${exe}`);
+  const dir = mkdtempSync(path.join(tmpdir(), "jade-smoke-browser-"));
+  const page = path.join(dir, "page.html");
+  writeFileSync(page, PAGE);
+  // 临时的用户目录：不碰用户自己的浏览器，也不会并进已经开着的浏览器进程
+  const browser = spawn(exe, [`--user-data-dir=${path.join(dir, "profile")}`, "--no-first-run", "--no-default-browser-check", "--new-window",
+    "--window-position=100,100", "--window-size=700,500", pathToFileURL(page).href], { stdio: "ignore" });
+  try {
+    await driver.settle(3000, 15000, true, signal(), before);
+    await driver.settle(1000, 3000, false, signal());
+    const title = await driver.title(signal());
+    check(title.startsWith("jade page"), `the browser is in front (${JSON.stringify(title)})`);
+    const hwnd = await driver.foreground(signal());
+    const rect = windowRect(hwnd);
+    const els = await driver.elements(80, signal());
+    console.log(`browser window ${JSON.stringify(rect)}, elements (${els.length}):\n  ${show(els)}`);
+    // 网页可见区：网页的 document（地址栏、标签栏不在里面）
+    const view = els.filter((e) => e.role === "document").sort((a, b) => b.width * b.height - a.width * a.height)[0];
+    console.log(`page viewport ${view ? `${view.x},${view.y} ${view.width}x${view.height}` : "not listed"}`);
+    for (const [id, name] of [["details", "Details"], ["top", "Top"]] as const) {
+      const box = els.find((e) => (e.role === "edit" || e.role === "document") && e.name === name);
+      check(!!box, `the half-visible ${name} box is listed`);
+      if (!box) continue;
+      const [cx, cy] = centre(box);
+      if (rect) check(cx >= rect.left && cx < rect.right && cy >= rect.top && cy < rect.bottom, `the centre of ${name} (${cx},${cy}) is inside the browser window`);
+      if (view) check(cx >= view.x && cx < view.x + view.width && cy >= view.y && cy < view.y + view.height, `the centre of ${name} (${cx},${cy}) is inside the page, not on the toolbar`);
+      try {
+        await driver.click(cx, cy, "left", 1, signal());
+        await driver.type("half visible", signal());
+      } catch (err) {
+        check(false, `clicking ${name} and typing (${err instanceof Error ? err.message : String(err)})`);
+        continue;
+      }
+      await driver.settle(300, 1500, false, signal());
+      const now = await driver.title(signal());
+      check(now.startsWith(`jade page ${id} 12`), `clicking the listed centre of ${name} and typing reached it (${JSON.stringify(now)})`);
+      // 点错了地方（地址栏）时字打进了地址栏：esc 掉，别让后面的检查在地址栏里进行
+      if (!now.startsWith(`jade page ${id}`)) await driver.key(["esc"], signal());
+    }
+    const outside = (x: number, y: number) => !rect || x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom;
+    const behind = rect ? terminal.find((e) => outside(...centre(e))) : undefined;
+    if (behind) {
+      try {
+        await driver.click(...centre(behind), "left", 1, signal());
+        check(false, "a click on the terminal behind the browser is refused");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        check(msg.includes("jade runs in"), `a click on the terminal behind the browser is refused (${msg.slice(0, 80)}…)`);
+      }
+      check((await driver.foreground(signal())) === hwnd, "the browser is still in front after the refused click");
+    } else console.log("skip: no control of the terminal shows outside the browser");
+  } finally {
+    spawnSync("taskkill", ["/PID", String(browser.pid), "/T", "/F"], { stdio: "ignore" });
   }
 }
