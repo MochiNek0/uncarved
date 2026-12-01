@@ -303,8 +303,12 @@ export function parseRead(reply: string): Map<number, string> {
   return out;
 }
 
-/** 一次最多请模型读这么多块；其余的用系统 OCR 的字 */
+/** 一张截图最多请模型读这么多块；其余的用系统 OCR 的字 */
 const MAX_READ = 80;
+/** 每次请求最多这么多块，多了分几次同时请 */
+const READ_BATCH = 16;
+/** 连着这么多张截图读字都有失败的，就不再请 */
+const MAX_READ_FAILURES = 2;
 /** 读字连同排队、重试最多等这么久：服务出错时会一直重试 */
 const READ_MS = 45_000;
 /** 记住读过的块（按像素的指纹）最多这么多个 */
@@ -825,51 +829,58 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
 
   /** 模型读过的块：像素的指纹 -> 读出的字（空的：没有字） */
   const readCache = new Map<string, string>();
-  /** 请模型读字失败过（服务出错、超时）：这个子会话里不再请，免得每张截图都多等 */
-  let readFailed = false;
+  /** 连着几张截图请模型读字都有失败的（服务出错、超时）；到 MAX_READ_FAILURES 就这个子会话里不再请，免得每张截图都多等 */
+  let readFailures = 0;
+
+  /** 请模型读一批块（编号从 1 起）；读不了时 undefined */
+  async function readBatch(d: Driver, batch: readonly OcrLine[], signal: AbortSignal): Promise<Map<number, string> | undefined> {
+    try {
+      const sheets = await d.crops!(batch.map((l, i) => ({ x: l.x, y: l.y, width: l.width, height: l.height, label: i + 1 })), signal);
+      if (!sheets.length) return undefined;
+      const origin = { by: "tool" as const, name: "computer" };
+      const blocks: Block[] = [
+        { kind: "text", text: READ_PROMPT, origin, trust: "trusted" },
+        ...sheets.map((data): Block => ({ kind: "image", source: { type: "base64", media_type: "image/png", data: data.toString("base64") }, origin, trust: "untrusted" })),
+      ];
+      const got = parseRead(await opts.read!(blocks, AbortSignal.any([signal, AbortSignal.timeout(READ_MS)])));
+      // 一个编号都没对上：回复不是这个格式，当作读不了
+      return batch.some((_, i) => got.has(i + 1)) ? got : undefined;
+    } catch (err) {
+      if (err instanceof StoppedError) throw err;
+      signal.throwIfAborted();
+      return undefined;
+    }
+  }
 
   /**
    * 用 OCR 读屏幕上的字，变成列表里的 text。有 read 时，系统 OCR 找到的块（认出来的行和认不出的块）拼成图交给模型读，
    * 用模型读的字：Windows 的 OCR 把"蔻依小猪"认成"蔻依刂"、读不出单独的"发送"，模型看图读得出。
-   * 读过的块按像素的指纹记住，下一张截图里没变的不再请模型读。模型读不了（没有 read、出错、超时）时用系统 OCR 的字
+   * 读过的块按像素的指纹记住，下一张截图里没变的不再请模型读。块多时分成每批 READ_BATCH 块同时请：
+   * 一次交 54 块（jade 自己的终端），egg-alpha-004 想了 45 s 还没回。读不了（没有 read、出错、超时）的块用系统 OCR 的字
    */
   async function readText(d: Driver, signal: AbortSignal): Promise<{ elements: Element[]; by: "system" | "model" }> {
     const lines = await d.ocr!(MAX_TEXT_CHARS, signal);
-    const system = () => ({ elements: ocrElements(lines), by: "system" as const });
-    if (!opts.read || !d.crops || readFailed || !lines.length) return system();
+    if (!opts.read || !d.crops || readFailures >= MAX_READ_FAILURES || !lines.length) return { elements: ocrElements(lines), by: "system" };
     const pending = lines.filter((l) => !l.hash || !readCache.has(l.hash)).slice(0, MAX_READ);
+    const batches: OcrLine[][] = [];
+    for (let k = 0; k < pending.length; k += READ_BATCH) batches.push(pending.slice(k, k + READ_BATCH));
+    // 拼图要一张一张截（驱动一次一条命令），请模型同时请
+    const results = await Promise.all(batches.map((b) => readBatch(d, b, signal)));
     const fresh = new Map<OcrLine, string>();
-    if (pending.length) {
-      let reply: string;
-      try {
-        const sheets = await d.crops(pending.map((l, i) => ({ x: l.x, y: l.y, width: l.width, height: l.height, label: i + 1 })), signal);
-        if (!sheets.length) return system();
-        const origin = { by: "tool" as const, name: "computer" };
-        const blocks: Block[] = [
-          { kind: "text", text: READ_PROMPT, origin, trust: "trusted" },
-          ...sheets.map((data): Block => ({ kind: "image", source: { type: "base64", media_type: "image/png", data: data.toString("base64") }, origin, trust: "untrusted" })),
-        ];
-        reply = await opts.read(blocks, AbortSignal.any([signal, AbortSignal.timeout(READ_MS)]));
-      } catch (err) {
-        if (err instanceof StoppedError) throw err;
-        signal.throwIfAborted();
-        readFailed = true;
-        return system();
-      }
-      const got = parseRead(reply);
-      // 一个编号都没对上：回复不是这个格式，当作读不了
-      if (!pending.some((_, i) => got.has(i + 1))) return system();
-      pending.forEach((l, i) => {
-        const t = got.get(i + 1);
+    batches.forEach((b, k) =>
+      b.forEach((l, i) => {
+        const t = results[k]?.get(i + 1);
         if (t === undefined) return;
         fresh.set(l, t);
         if (l.hash) readCache.set(l.hash, t);
-      });
-      while (readCache.size > MAX_CACHE) readCache.delete(readCache.keys().next().value!);
-    }
+      }),
+    );
+    while (readCache.size > MAX_CACHE) readCache.delete(readCache.keys().next().value!);
+    readFailures = results.includes(undefined) ? readFailures + 1 : 0;
     // 模型读过的用它读的（读出来没有字的，ocrElements 去掉），没读到的用系统 OCR 的
-    const merged = lines.map((l) => ({ ...l, text: fresh.get(l) ?? (l.hash ? readCache.get(l.hash) : undefined) ?? l.text }));
-    return { elements: ocrElements(merged), by: "model" };
+    const cached = (l: OcrLine) => fresh.get(l) ?? (l.hash ? readCache.get(l.hash) : undefined);
+    if (!lines.some((l) => cached(l) !== undefined)) return { elements: ocrElements(lines), by: "system" };
+    return { elements: ocrElements(lines.map((l) => ({ ...l, text: cached(l) ?? l.text }))), by: "model" };
   }
   const reread = async (signal: AbortSignal) => {
     const d = opts.driver();

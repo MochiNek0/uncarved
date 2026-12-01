@@ -806,7 +806,7 @@ describe("OCR regions read by the model", () => {
     expect(listOf(r.content as Block[])).toContain('text "蔻依小猪包"');
   });
 
-  test("when the model cannot read, the OCR text is used and the model is not asked again", async () => {
+  test("when the model cannot read, the OCR text is used; after two screenshots in a row it fails on, the model is not asked again", async () => {
     const { calls, driver } = fakeDriver({ elements: [], ocr, crops: true });
     let asked = 0;
     const tool = computerTool({
@@ -820,10 +820,30 @@ describe("OCR regions read by the model", () => {
     expect(list).toContain(OCR_NOTE);
     expect(list).toContain('[1] text "寇依小猪包"');
     expect(list).not.toContain("[2]");
-    tool.viewed();
-    await tool.execute({ action: "screenshot" }, { signal: new AbortController().signal } as never);
-    expect(asked).toBe(1);
-    expect(calls.filter((c) => c.startsWith("crops"))).toHaveLength(1);
+    for (let i = 0; i < 2; i++) {
+      tool.viewed();
+      await tool.execute({ action: "screenshot" }, { signal: new AbortController().signal } as never);
+    }
+    expect(asked).toBe(2);
+    expect(calls.filter((c) => c.startsWith("crops"))).toHaveLength(2);
+  });
+
+  test("many pieces are read in batches at the same time; a batch that fails falls back to the OCR text alone", async () => {
+    const many: OcrLine[] = Array.from({ length: 20 }, (_, i) => ({ text: `行 ${i + 1}`, x: 10, y: 40 * i, width: 100, height: 20, hash: `h${i}` }));
+    const { calls, driver } = fakeDriver({ elements: [], ocr: many, crops: true });
+    let n = 0;
+    const tool = computerTool({
+      driver: () => driver,
+      // 第一批读成"第 i 行"，第二批失败
+      read: async () => {
+        if (n++ === 1) throw new Error("timeout");
+        return Array.from({ length: 16 }, (_, i) => `${i + 1}: 第${i + 1}行`).join("\n");
+      },
+    });
+    const list = listOf(await tool.firstLook(new AbortController().signal));
+    expect(calls.filter((c) => c.startsWith("crops"))).toEqual([`crops ${Array.from({ length: 16 }, (_, i) => i + 1).join(",")}`, "crops 1,2,3,4"]);
+    expect(list).toContain('[16] text "第16行"');
+    expect(list).toContain('[17] text "行 17"');
   });
 });
 
