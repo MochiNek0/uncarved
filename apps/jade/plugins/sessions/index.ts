@@ -2,7 +2,7 @@
 // 索引是 $JADE_HOME/state/sessions.jsonl，每行 { id, cwd, title, at }：会话在本进程里第一次收到消息时追加一行。
 // 读的时候按 id 合并：标题取最早的一行，时间取最晚的一行；目录按 cwdKey 比较。
 
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { access, appendFile, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import type { UserInput } from "uncarved";
 import { definePlugin, type Draft } from "@uncarved/jade-api";
@@ -86,7 +86,14 @@ let input: Draft | undefined;
 export default definePlugin({
   process(ctx) {
     const file = path.join(ctx.home, "state", "sessions.jsonl");
-    ctx.provide("sessions@1", { list: (cwd: string) => listSessions(file, cwd) } satisfies SessionIndex);
+    // 核心清理掉的会话（jade/core 的 keepSessionDays）还留在索引里：日志不在了就不列
+    const logOf = (id: string) => path.join(ctx.home, "sessions", `${id.toLowerCase()}.jsonl`);
+    const list = async (cwd: string) => {
+      const all = await listSessions(file, cwd);
+      const kept = await Promise.all(all.map((s) => access(logOf(s.id)).then(() => true, () => false)));
+      return all.filter((_, i) => kept[i]);
+    };
+    ctx.provide("sessions@1", { list } satisfies SessionIndex);
     const commands = ctx.require<Commands>("commands@1");
 
     commands.register({
@@ -106,7 +113,7 @@ export default definePlugin({
       async run(args, c) {
         let id: string | undefined = args.trim() || undefined;
         if (!id) {
-          const all = (await listSessions(file, ctx.cwd)).filter((s) => s.id !== c.sessions.current?.id).slice(0, 50);
+          const all = (await list(ctx.cwd)).filter((s) => s.id !== c.sessions.current?.id).slice(0, 50);
           if (all.length === 0) return "No other sessions in this directory.";
           id = await c.ui.select({ title: "Resume which session?", options: all.map((s) => ({ label: s.title || "(untitled)", value: s.id, hint: `${ago(s.at)} · ${s.id}` })) }, c.signal);
           if (!id) return;

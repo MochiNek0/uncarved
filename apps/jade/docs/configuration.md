@@ -59,7 +59,10 @@
   // 不在 shell 命令之前给工作区拍快照（/undo 就撤销不了命令的改动）
   "jade/undo": { "shell": false },
   // 每多少条你的消息在后台回顾一次记忆（这期间模型自己用过 memory 工具就不回顾），0 关掉
-  "jade/memory": { "reviewEvery": 10 }
+  "jade/memory": { "reviewEvery": 10 },
+  // 会话日志保留多少天（默认 30，0 不清理）：启动后在后台删掉这么久没用过的会话和没发过消息的空会话，一天最多一次；
+  // 有父子关系的会话（子 Agent）整组都过期才删，正开着的不删。只读用户层的 config.json
+  "jade/core": { "keepSessionDays": 30 }
 }
 ```
 
@@ -75,9 +78,12 @@
   plugins/                     # 用户层插件
   commands/                    # 自定义斜杠命令（<名字>.md）
   checkpoints/                 # /undo 的文件快照和工作区快照（按会话）
+  sessions/<id>.jsonl          # 会话日志（过期的自动清理，见上面的 keepSessionDays）
+  sessions/blobs/              # 日志里的截图、PDF（按内容命名，没有日志引用时一起清理）
   state/
     approvals.json             # "在这个目录里总是允许"的规则（按工作目录）
     sessions.jsonl             # 会话索引
+    sessions-pruned            # 上次清理会话日志的时间（修改时间）
     trust.json                 # 项目层插件的确认记录（按内容哈希）
     secrets/<id>.json          # 各插件的密钥，0600
     faults.json                # 连续崩溃记录

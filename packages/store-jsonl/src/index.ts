@@ -4,14 +4,14 @@
 // - append 写入后 fsync，resolve 即代表已持久化
 // - 崩溃可能在文件末尾留下不完整的一行。这次写入从未 resolve，所以读取时忽略它，
 //   下次 append 之前截掉。中间某行损坏则直接报错，不做任何修复（I-3）
-// - 只追加，不提供删除（3.4：被引用的日志不得删除）
+// - 只追加。唯一的删除是 prune：整组删掉过期的日志，有引用关系的会话（3.4）要么一起删、要么都留着
 // - 每个会话只能有一个写入者（4.3）。每次 append 持有 <id>.jsonl.lock（独占创建），检查和写入之间不会插进别的写入；
 //   另一个进程（或另一个实例）也在写同一个会话时，本实例的下一次 append 会发现文件和自己最后写入时不一致，
 //   拒绝写入（ConcurrentWrite）。持锁进程已经不在、或者锁存在时间过长时锁视为失效，可以接管
 // - 大块的 base64（截图、PDF）可以存成单独的文件（构造时给 blobMinChars）：见 externalize
 
 import { createHash, randomUUID } from "node:crypto";
-import { link, mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
+import { link, mkdir, open, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import type { LogEvent, LogStore, TrustRecord, TrustStore } from "uncarved";
 
@@ -40,10 +40,25 @@ export interface JsonlLogStoreOptions {
   /**
    * 事件里 { type: "base64", data } 形式的内容（图片块、文档块的 source），data 至少这么多个字符时，
    * 解码后存成 <dir>/blobs/<sha256>.<扩展名>，日志的那一行里只留 "$blob": 文件名。不给时全部写在行里。
-   * 读出的事件和写入的一模一样（data 放回原来的位置），内核和插件看不出区别；文件按内容命名，同一张图只存一份，和日志一样只增不删
+   * 读出的事件和写入的一模一样（data 放回原来的位置），内核和插件看不出区别；文件按内容命名，同一张图只存一份；没有日志再引用时由 prune 删掉
    */
   blobMinChars?: number;
 }
+
+export interface PruneOptions {
+  /** 最后一次写入早于这个时间（毫秒时间戳）的日志过期 */
+  before: number;
+  /** 现在（测试用），默认 Date.now() */
+  now?: number;
+  /** 正在用的会话（例如刚恢复、还没写过的旧会话）：它那一组不删。在删之前才问 */
+  keep?: (sessionId: string) => boolean;
+}
+
+/**
+ * 刚写的东西不碰：空会话要离开超过这么久才删，没人引用的内容文件要放了这么久才删
+ * （另一个进程先写内容文件、再写引用它的行，中间不能被删掉）
+ */
+const PRUNE_GRACE_MS = 60 * 60 * 1000;
 
 /** 文件名里的扩展名：直接能用看图的程序打开 */
 const BLOB_EXT: Record<string, string> = {
@@ -223,6 +238,82 @@ export class JsonlLogStore implements LogStore {
     } finally {
       await fh.close();
     }
+  }
+
+  /**
+   * 删掉过期的日志，返回删掉的会话 ID。过期的是：最后写入早于 before 的，以及没收到过输入、已经离开的空会话。
+   * 互相引用的会话（session.started 的 parent、tool.completed 的 child，3.4）算一组，整组都过期才删，引用总能解析到。
+   * 正在写（有锁文件）的会话那一组不删。删完再删掉不再被任何日志引用的内容文件（blobs/）。
+   * 要读一遍全部日志，调用方自己控制频率
+   */
+  async prune(opts: PruneOptions): Promise<string[]> {
+    const now = opts.now ?? Date.now();
+    let names: string[];
+    try {
+      names = await readdir(this.dir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
+    const locked = new Set(names.filter((n) => n.endsWith(".jsonl.lock")).map((n) => n.slice(0, -".jsonl.lock".length)));
+    const logs = new Map<string, { expired: boolean; refs: string[]; blobs: string[] }>();
+    for (const name of names) {
+      if (!name.endsWith(".jsonl")) continue;
+      const id = name.slice(0, -".jsonl".length);
+      let text: string, mtime: number;
+      try {
+        mtime = (await stat(path.join(this.dir, name))).mtimeMs;
+        text = await readFile(path.join(this.dir, name), "utf8");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw err;
+      }
+      const lastType = /"type":"([^"]*)"/.exec(text.trimEnd().slice(text.trimEnd().lastIndexOf("\n") + 1))?.[1];
+      const empty = !text.includes('"type":"input.received"') && (lastType === "session.detached" || lastType === "session.ended") && mtime < now - PRUNE_GRACE_MS;
+      logs.set(id, {
+        expired: !locked.has(id) && (mtime < opts.before || empty),
+        // parent 和 child 都是 { sessionId, ... }；多认出几个只会少删
+        refs: [...text.matchAll(/"sessionId":"([^"\\]+)"/g)].map((m) => m[1]!.toLowerCase()),
+        blobs: [...text.matchAll(/"\$blob":"([^"\\]+)"/g)].map((m) => m[1]!),
+      });
+    }
+    // 按引用连成组（并查集）
+    const up = new Map<string, string>();
+    const root = (id: string): string => {
+      let r = id;
+      while (up.has(r)) r = up.get(r)!;
+      if (r !== id) up.set(id, r);
+      return r;
+    };
+    for (const [id, log] of logs) {
+      for (const ref of log.refs) {
+        const a = root(id), b = root(ref);
+        if (a !== b) up.set(a, b);
+      }
+    }
+    const kept = new Set<string>();
+    for (const [id, log] of logs) if (!log.expired || opts.keep?.(id)) kept.add(root(id));
+    const removed: string[] = [];
+    for (const id of logs.keys()) {
+      if (kept.has(root(id))) continue;
+      await rm(path.join(this.dir, `${id}.jsonl`), { force: true });
+      removed.push(id);
+    }
+    const gone = new Set(removed);
+    const used = new Set([...logs].filter(([id]) => !gone.has(id)).flatMap(([, log]) => log.blobs));
+    let blobs: string[] = [];
+    try {
+      blobs = await readdir(this.blobDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    for (const name of blobs) {
+      if (!BLOB_NAME.test(name) || used.has(name)) continue;
+      const file = path.join(this.blobDir, name);
+      const info = await stat(file).catch(() => undefined);
+      if (info && info.mtimeMs < now - PRUNE_GRACE_MS) await rm(file, { force: true });
+    }
+    return removed;
   }
 
   #file(sessionId: string): string {

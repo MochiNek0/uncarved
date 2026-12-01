@@ -317,3 +317,57 @@ test("引用的文件不见了算日志损坏，报出行号", async () => {
   expect((err as CorruptLog).line).toBe(2);
   expect(String((err as Error).cause)).toContain("is missing");
 });
+
+const DAY = 86_400_000;
+/** 一行事件，type 和 data 自己定 */
+const line = (seq: number, type: string, data: unknown = {}): LogEvent => ({ ...ev(seq), type, data });
+/** 把会话日志的修改时间改到 daysAgo 天前 */
+const age = (id: string, daysAgo: number) => utimes(path.join(dir, `${id}.jsonl`), new Date(Date.now() - daysAgo * DAY), new Date(Date.now() - daysAgo * DAY));
+const left = async () => (await readdir(dir)).filter((n) => n.endsWith(".jsonl")).sort();
+
+test("prune 删掉过期的日志和离开了的空会话，留下新的、没离开的空会话", async () => {
+  const store = new JsonlLogStore(dir);
+  await store.append("old", [line(1, "session.started"), line(2, "input.received")]);
+  await store.append("new", [line(1, "session.started"), line(2, "input.received")]);
+  await store.append("empty", [line(1, "session.started"), line(2, "session.detached")]);
+  await store.append("open", [line(1, "session.started")]);
+  await store.append("justleft", [line(1, "session.started"), line(2, "session.detached")]);
+  await age("old", 31);
+  await age("new", 29);
+  await age("empty", 1);
+  await age("open", 1);
+
+  const removed = await store.prune({ before: Date.now() - 30 * DAY });
+  expect(removed.sort()).toEqual(["empty", "old"]);
+  expect(await left()).toEqual(["justleft.jsonl", "new.jsonl", "open.jsonl"]);
+});
+
+test("prune 只整组删除互相引用的会话；有锁的那组不删", async () => {
+  const store = new JsonlLogStore(dir);
+  const input = line(2, "input.received");
+  // p 引用 c（child），c 引用 p（parent）；q 是旧的父会话，但它的子会话 d 还新
+  await store.append("p", [line(1, "session.started"), input, line(3, "tool.completed", { child: { sessionId: "c", seq: 1 } })]);
+  await store.append("c", [line(1, "session.started", { parent: { sessionId: "p", eventId: "e2" } }), input]);
+  await store.append("q", [line(1, "session.started"), input]);
+  await store.append("d", [line(1, "session.started", { parent: { sessionId: "q", eventId: "e2" } }), input]);
+  await store.append("l", [line(1, "session.started"), input]);
+  for (const id of ["p", "c", "q", "l"]) await age(id, 40);
+  await writeFile(path.join(dir, "l.jsonl.lock"), "1:x");
+
+  expect((await store.prune({ before: Date.now() - 30 * DAY })).sort()).toEqual(["c", "p"]);
+  expect(await left()).toEqual(["d.jsonl", "l.jsonl", "q.jsonl"]);
+});
+
+test("prune 删掉不再被引用、放了一段时间的内容文件", async () => {
+  const store = new JsonlLogStore(dir, { blobMinChars: 100 });
+  const img = (b: Buffer): LogEvent => line(2, "input.received", { source: { type: "base64", media_type: "image/png", data: b.toString("base64") } });
+  await store.append("old", [line(1, "session.started"), img(Buffer.alloc(200, 1))]);
+  await store.append("new", [line(1, "session.started"), img(Buffer.alloc(200, 2))]);
+  await age("old", 40);
+  const blobs = path.join(dir, "blobs");
+  for (const n of await readdir(blobs)) await utimes(path.join(blobs, n), new Date(Date.now() - 2 * DAY), new Date(Date.now() - 2 * DAY));
+
+  expect(await store.prune({ before: Date.now() - 30 * DAY })).toEqual(["old"]);
+  expect(await readdir(blobs)).toHaveLength(1);
+  expect((await readAll(store, "new")).length).toBe(2);
+});

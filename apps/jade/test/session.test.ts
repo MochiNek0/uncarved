@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { cp, readFile, rename, rm } from "node:fs/promises";
+import { cp, mkdir, readdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Block, ModelResponse, State } from "uncarved";
 import { NO_APPROVAL_REASON, NO_APPROVER_ERROR, ServiceUnavailable, StaleContext } from "../src/index.ts";
@@ -1009,5 +1009,56 @@ describe("child sessions (ctx.session.spawn)", () => {
     expect(g.__log).toContain(`tools closed ${kid.id}`);
     expect(w.reports.join("\n")).not.toContain("could not end it");
     await host.close();
+  });
+});
+
+describe("session log retention", () => {
+  const DAY = 86_400_000;
+  /** sessions 目录里放一份日志，修改时间在 daysAgo 天前 */
+  async function log(home: string, id: string, types: string[], daysAgo: number) {
+    const file = path.join(home, "sessions", `${id}.jsonl`);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, types.map((type, i) => JSON.stringify({ v: 1, id: `e${i + 1}`, seq: i + 1, at: "2026-01-01T00:00:00.000Z", type, data: { plugins: [] }, origin: { by: "runtime" } }) + "\n").join(""));
+    const t = new Date(Date.now() - daysAgo * DAY);
+    await utimes(file, t, t);
+  }
+  const ids = async (home: string) => (await readdir(path.join(home, "sessions"))).filter((n) => n.endsWith(".jsonl")).map((n) => n.slice(0, -6));
+
+  test("opening a session cleans up logs unused for 30 days and empty sessions, at most once a day, never the one being resumed", async () => {
+    const { w, host } = await setup();
+    g.__script!.push(say("hi"));
+    const first = await host.sessions.open();
+    await first.send(msg("hello"));
+    await host.close();
+    // 它 40 天没用过了，这次正要恢复它
+    const t = new Date(Date.now() - 40 * DAY);
+    await utimes(path.join(w.home, "sessions", `${first.id}.jsonl`), t, t);
+    await rm(path.join(w.home, "state", "sessions-pruned"));
+    await log(w.home, "old", ["session.started", "input.received", "session.detached"], 31);
+    await log(w.home, "recent", ["session.started", "input.received", "session.detached"], 29);
+    await log(w.home, "empty", ["session.started", "session.detached"], 1);
+
+    const second = await w.start();
+    await second.sessions.open({ resume: first.id });
+    await second.close();
+    expect((await ids(w.home)).sort()).toEqual([first.id, "recent"].sort());
+    expect(w.reports).toEqual([]);
+
+    // 一天之内不再清理
+    await log(w.home, "old2", ["session.started", "input.received", "session.detached"], 31);
+    const third = await w.start();
+    await third.sessions.open();
+    await third.close();
+    expect(await ids(w.home)).toContain("old2");
+  });
+
+  test("keepSessionDays 0 keeps everything", async () => {
+    const { w, host } = await setup(async (w) => {
+      await log(w.home, "old", ["session.started", "input.received", "session.detached"], 400);
+      await Bun.write(path.join(w.home, "config.json"), JSON.stringify({ "jade/core": { keepSessionDays: 0 } }));
+    });
+    await host.sessions.open();
+    await host.close();
+    expect(await ids(w.home)).toContain("old");
   });
 });

@@ -1,5 +1,6 @@
 // 会话：uncarved Runtime 的创建、恢复、切换（4.2），会话级作用域，afterTurn / send（4.3），兜底关卡（第 7 节）。
 
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { JsonlLogStore } from "@uncarved/store-jsonl";
 import {
@@ -87,6 +88,11 @@ const KERNEL_LAYER: Record<PluginSource["layer"], Layer> = { bundled: "distro", 
  * 截图多的会话原来全以 base64 写在 jsonl 里，日志大部分是图片；读出的事件不变（I-5）
  */
 const BLOB_MIN_CHARS = 4096;
+
+/** 会话日志默认保留多少天：用户 config.json 的 "jade/core".keepSessionDays，0 不清理 */
+export const DEFAULT_KEEP_SESSION_DAYS = 30;
+/** 两次清理之间至少隔多久（清理要读一遍全部日志），记在 state/sessions-pruned 的修改时间上 */
+const PRUNE_EVERY_MS = 24 * 60 * 60 * 1000;
 
 interface Part {
   source: PluginSource;
@@ -494,6 +500,10 @@ export class Sessions implements SessionManager {
   /** start 开的会话和交出去的句柄 */
   #started = new Map<LiveSession, StartedSession>();
   #store: LogStore | undefined;
+  /** 这个进程开着的会话（包括正在打开的）：清理时不删 */
+  #live = new Set<string>();
+  /** 后台在清理过期的日志：离开时等它结束 */
+  #pruning: Promise<void> | undefined;
   /** 换会话串行进行 */
   #switching: Promise<unknown> = Promise.resolve();
   /** 正在运行的子会话数，和等着开的 */
@@ -524,6 +534,7 @@ export class Sessions implements SessionManager {
   /** 当前会话离开（detach，仍可恢复）；start 开的会话一并离开 */
   async close(): Promise<void> {
     await this.#switching;
+    await this.#pruning;
     const old = this.#current;
     this.#current = undefined;
     if (old) await this.#leave(old);
@@ -586,10 +597,11 @@ export class Sessions implements SessionManager {
     const host = this.#host;
     const provider = host.service<Provider>("provider@1", host.core);
     if (!provider) throw new ServiceUnavailable("provider@1", "(none): no active plugin provides a model");
-    const store = host.service<HostStore>("store@1", host.core) ?? (this.#store ??= new JsonlLogStore(path.join(host.home, "sessions"), { blobMinChars: BLOB_MIN_CHARS }));
+    const store = host.service<HostStore>("store@1", host.core) ?? (this.#store ??= this.#defaultStore());
 
     if (opts.fork && opts.resume !== undefined) throw new Error("sessions.open: resume and fork cannot be used together");
     const s: LiveSession = new LiveSession(opts.resume ?? crypto.randomUUID(), store, host.report, () => this.#guarded(s));
+    this.#live.add(s.id.toLowerCase());
     // 复制出的会话：先写好日志，再和恢复一样打开。打开失败时留下的日志没人引用，不影响原会话
     if (opts.fork) await copyLog(store, opts.fork.session, opts.fork.before, s.id);
     // 直接恢复一个子会话（例如按 id）：层数从日志里的 parent 往上数
@@ -614,6 +626,27 @@ export class Sessions implements SessionManager {
       if (n.type === "hook-error") host.report(`plugin ${n.info.plugin} failed at ${n.info.point}: ${n.info.error instanceof Error ? n.info.error.message : String(n.info.error)}`);
     });
     return s;
+  }
+
+  /** 核心自己的日志存储（$JADE_HOME/sessions）；第一次用时在后台清理过期的日志 */
+  #defaultStore(): JsonlLogStore {
+    const store = new JsonlLogStore(path.join(this.#host.home, "sessions"), { blobMinChars: BLOB_MIN_CHARS });
+    this.#pruning = this.#prune(store).catch((e) => this.#host.report(`cleaning up old sessions failed: ${e instanceof Error ? e.message : String(e)}`));
+    return store;
+  }
+
+  /** 删掉 keepSessionDays 天没用过的会话和离开了的空会话，一天最多一次 */
+  async #prune(store: JsonlLogStore): Promise<void> {
+    const v = this.#host.coreConfig().keepSessionDays;
+    const days = typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : DEFAULT_KEEP_SESSION_DAYS;
+    if (days === 0) return;
+    const mark = path.join(this.#host.home, "state", "sessions-pruned");
+    const last = await stat(mark).then((s) => s.mtimeMs, () => 0);
+    if (Date.now() - last < PRUNE_EVERY_MS) return;
+    // 先记下时间：同时启动的另一个进程不再重复清理
+    await mkdir(path.dirname(mark), { recursive: true });
+    await writeFile(mark, "");
+    await store.prune({ before: Date.now() - days * 24 * 60 * 60 * 1000, keep: (id) => this.#live.has(id) });
   }
 
   /** 子会话的上限（7.2）和离开会话时最多等多久：用户 config.json 的 "jade/core" */
@@ -1072,6 +1105,7 @@ export class Sessions implements SessionManager {
       this.#host.report(`session ${s.id}: detach failed: ${e instanceof Error ? e.message : String(e)}`);
     }
     s.store.release?.(s.id);
+    this.#live.delete(s.id.toLowerCase());
     await this.#closeParts(s);
   }
 
