@@ -490,10 +490,15 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
 
   let current: Session | undefined;
   let unsubscribe: (() => void) | undefined;
+  /** esc 时交给 jade/withdraw 的那一轮：会话和当时的消息数。jade/withdraw 在这一轮结束、显示过 turn.ended 之后才记下撤回 */
+  let withdrawing: { session: string; messages: number } | undefined;
   const canRetry = () => {
     // state 每次都拷贝整段历史，只取一次
     const state = current?.state;
-    return state?.phase === "idle" && state.messages.at(-1)?.role === "user";
+    const last = state?.messages.at(-1);
+    if (state?.phase !== "idle" || last?.role !== "user") return false;
+    // 模型还没回复就按了 esc：这条消息会被撤回，/retry 没有可以重新请求的
+    return !(withdrawing?.session === current!.id && withdrawing.messages === state.messages.length && !last.content.some((b) => b.kind === "tool_result"));
   };
 
   const view: Transcript = transcript({
@@ -649,7 +654,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     interruptPending = true;
     for (const ac of commandAborts) ac.abort(new Error("interrupted by user"));
     try {
-      if (current) withdraw?.arm(current.id);
+      if (current && withdraw?.arm(current.id)) withdrawing = { session: current.id, messages: current.state.messages.length };
     } catch {
       // 撤回不了就只是中断
     }

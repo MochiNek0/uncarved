@@ -99,6 +99,20 @@ describe("jade/withdraw", () => {
     expect(userTexts(shared.requests.at(-1)!.messages)).toEqual(["kept", "also kept", "waited", "next"]);
   });
 
+  test("/rewind does not list a withdrawn message", async () => {
+    const { host, shared, send } = await scriptedHost({ files: HELPER });
+    shared.script.push(say("hello"));
+    const s = await host.sessions.open();
+    await send(s, "hi");
+    g.__hang = true;
+    await sendAndInterrupt(s, "oops");
+    // 不回答时选第一项（最新的）：是 "hi"，不是撤回的 "oops"
+    const c: CommandContext = { signal: new AbortController().signal, ui: host.service<UI>("ui@1")!, sessions: host.sessions, print: () => {} };
+    await host.service<Commands>("commands@1")!.get("rewind")!.command.run("", c);
+    expect(shared.drafts.at(-1)).toBe("hi");
+    expect(host.sessions.current!.state.messages).toEqual([]);
+  });
+
   test("what was said mid-turn with a withdrawn message goes with the next message instead", async () => {
     const { host, shared, send } = await scriptedHost({ files: HELPER });
     shared.script.push(say("ok"));

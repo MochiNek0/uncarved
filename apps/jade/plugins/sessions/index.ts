@@ -122,10 +122,13 @@ export default definePlugin({
       async run(_args, c) {
         const s = c.sessions.current;
         if (!s) return "There is no open session.";
-        const sent = (await s.history()).flatMap((e) => {
+        const sent: { seq: number; text: string }[] = [];
+        for (const e of await s.history()) {
+          // jade/withdraw 撤回的消息（这一轮结束时、下一条消息之前记下）模型没看到过，文字也已经放回了输入框：不列出来
+          if (e.type === "jade/withdraw/withdrawn") sent.pop();
           const text = e.type === "input.received" ? userText(e.data as UserInput) : "";
-          return text ? [{ seq: e.seq, text }] : [];
-        });
+          if (text) sent.push({ seq: e.seq, text });
+        }
         if (sent.length === 0) return "Nothing to rewind to: you have not sent a message in this session.";
         const recent = sent.slice(-50).reverse();
         const picked = await c.ui.select(

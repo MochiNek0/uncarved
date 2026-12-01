@@ -510,3 +510,41 @@ test("/copy puts the last reply, or its last code block, on the clipboard as wri
     await host.close();
   }
 });
+
+test("esc before the model answers withdraws the message without suggesting /retry; an interrupt after a tool result still suggests it", async () => {
+  const { start } = await setup();
+  g.__hold = new Promise(() => {});
+  g.__script = [
+    { hold: true, content: [{ kind: "text", text: "never", origin: MODEL, trust: "trusted" }], stopReason: "end" },
+    { content: [{ kind: "tool_use", id: "t1", name: "list_dir", input: { path: "." }, origin: MODEL, trust: "trusted" }], stopReason: "tool_use" },
+    { hold: true, content: [{ kind: "text", text: "never either", origin: MODEL, trust: "trusted" }], stopReason: "end" },
+  ];
+  g.__requests = [];
+  const t = fakeTerminal();
+  const host = await start();
+  const ac = new AbortController();
+  try {
+    const frontend = host.service<Frontend>("frontend@1")!;
+    const done = frontend.run({ argv: [], sessions: host.sessions, signal: ac.signal });
+    await until(() => t.output().includes("Type / for commands"));
+
+    await t.type("oops\r");
+    await until(() => g.__requests!.length === 1);
+    await t.type("\x1b");
+    await until(() => t.output().includes("[withdrawn"));
+    await sleep(200);
+    expect(t.output()).not.toContain("/retry");
+
+    // 模型调过工具、工具有了结果之后再中断：消息不撤回，可以 /retry
+    await t.type("\x15list it\r");
+    await until(() => g.__requests!.length === 3);
+    await t.type("\x1b");
+    await until(() => t.output().includes("/retry"));
+    expect(t.output().match(/\[withdrawn/g)?.length).toBe(1);
+
+    ac.abort();
+    await done;
+  } finally {
+    await host.close();
+  }
+});
