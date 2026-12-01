@@ -48,10 +48,12 @@ jade --safe                # 只加载自带的插件（排查故障用）
 jade -v                    # 打印版本
 ```
 
-会话里的斜杠命令（由对应插件提供）：`/clear` `/resume` `/retry` `/mode` `/model` `/plugins` `/mcp` `/skills` `/memory` `/undo` `/search` `/compact` `/schedule` `/suggest` `/checks` `/copy` `/shells` `/cost` `/help` `/exit`。
+会话里的斜杠命令（由对应插件提供）：`/clear` `/resume` `/rewind` `/retry` `/mode` `/model` `/plugins` `/mcp` `/skills` `/memory` `/undo` `/search` `/compact` `/schedule` `/suggest` `/checks` `/copy` `/sh` `/shells` `/computer` `/cost` `/help` `/exit`。
 
 - `/copy` 把最后一条回复的原文放进剪贴板（`/copy code` 只要其中最后一个代码块），没有折行和排版符号。
 - `/undo` 撤销上一轮改过的文件；在 git 仓库里，这一轮 shell 命令改动、新建、删除的文件也一起恢复（被 `.gitignore` 忽略的除外）。
+- `/rewind` 回到你某条消息之前，在会话的副本里接着来；文件不跟着变，要恢复文件先在原会话里 `/undo`。
+- `/sh <命令>`（简写 `!<命令>`）自己跑一条 shell 命令，agent 接着拿它的输出干活。
 - `/compact 要留意的事`：压缩历史时让总结特别留意后面写的内容。
 - `/shells` 列出 agent 启动的后台命令，`/shells kill <编号>` 停掉一个；后台命令自己结束时会提示。
 - 自定义命令：把提示词写进 `$JADE_HOME/commands/<名字>.md`（或仓库里的 `.jade/commands/`），之后用 `/<名字> [参数]` 发送；正文里的 `$ARGUMENTS` 换成参数。
@@ -133,7 +135,8 @@ jade 自带的功能全是 `apps/jade/plugins/` 下的普通插件，和第三�
 | `jade/compact` | 上下文压缩（总结沿用主对话的提示缓存）、溢出后自动重试 |
 | `jade/task` | 子 Agent（核心开的子会话） |
 | `jade/mcp` | MCP 服务工具 |
-| `jade/skills`、`jade/memory` | 技能目录、长期记忆 |
+| `jade/skills` | 技能目录 |
+| `jade/memory` | 长期记忆（用户层、项目层两份）；顶层会话每 10 条消息在后台回顾一次：记下值得记的、确认还在用的、把不再出现的归档（不进系统提示词，仍能搜到，`/memory` 里可以恢复） |
 | `jade/schedule` | 定时任务（cron，重启后仍生效） |
 | `jade/screenshot` | 无头浏览器截图交给模型看 |
 | `jade/custom-commands` | 把 Markdown 文件变成斜杠命令 |
@@ -276,7 +279,9 @@ plugin.run()
   // computer use（Beta）：/computer on|off 改的就是 enabled；model 是子会话用的模型（要能看图片），不写时用会话的模型
   "jade/computer": { "enabled": true, "model": "claude-sonnet-5-5" },
   // 不在 shell 命令之前给工作区拍快照（/undo 就撤销不了命令的改动）
-  "jade/undo": { "shell": false }
+  "jade/undo": { "shell": false },
+  // 每多少条你的消息在后台回顾一次记忆（这期间模型自己用过 memory 工具就不回顾），0 关掉
+  "jade/memory": { "reviewEvery": 10 }
 }
 ```
 
@@ -289,6 +294,8 @@ plugin.run()
   .env                         # 模型配置（/model 也写这里）
   config.json                  # 用户层插件配置
   mode.json                    # 当前权限模式
+  MEMORY.md                    # 用户层记忆（MEMORY.archive.md 是归档）
+  projects/<key>/MEMORY.md     # 各项目的记忆
   plugins/                     # 用户层插件
   commands/                    # 自定义斜杠命令（<名字>.md）
   checkpoints/                 # /undo 的文件快照和工作区快照（按会话）
