@@ -1,10 +1,12 @@
 name: computer drivers
 
 # jade/computer 的 macOS、Linux 驱动：开发机是 Windows，这两个辅助进程只能在这里跑。
-# 改了驱动时推送就跑（只有这几个文件），也可以在 Actions 页面手动触发（流程文件要先在默认分支上）
+# 分支上改了驱动时推送就跑（只有这几个文件，tag 推送不触发），也可以在 Actions 页面手动触发（流程文件要先在默认分支上）
 on:
   workflow_dispatch:
   push:
+    branches:
+      - "**"
     paths:
       - apps/jade/plugins/computer/driver.ts
       - apps/jade/plugins/computer/macos.ts
