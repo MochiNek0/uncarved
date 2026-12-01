@@ -8,7 +8,7 @@ import path from "node:path";
 import type { UI } from "../src/index.ts";
 import type { CommandContext, Commands } from "@uncarved/jade-api/services";
 import { Memory, memoryTool, projectRoot } from "../plugins/memory/memory.ts";
-import { say, cleanup, scriptedHost, textOf, use } from "./scripted-ui.ts";
+import { MODEL, say, cleanup, scriptedHost, textOf, use } from "./scripted-ui.ts";
 import { plain as plainText } from "../plugins/tui/screen.ts";
 import type { Text } from "@uncarved/jade-api";
 /** 插件给的是带样式的文字（Text）：只比文字 */
@@ -107,6 +107,60 @@ describe("jade/memory", () => {
     expect((await run({ action: "replace", scope: "project", old: "nothing", text: "x" })).isError).toBe(true);
   });
 
+  test("entries are archived out of the prompt, found by search, and brought back or refreshed by confirm", async () => {
+    const { home, cwd } = await dirs();
+    let day = "2026-11-01";
+    const m = new Memory(home, cwd, () => day);
+    await m.add("user", "Reply in Chinese");
+    await m.add("user", "Uses the fish shell");
+    await m.add("project", "Benchmarks live in scripts/bench");
+
+    day = "2026-12-01";
+    expect(await m.archive("user", "fish")).toBe("Uses the fish shell");
+    expect(await m.archive("user", "nothing")).toBeUndefined();
+    expect(await m.list("user")).toEqual(["Reply in Chinese"]);
+    // 归档的日期不变
+    expect(await readFile(m.archives.user, "utf8")).toBe("- [2026-11-01] Uses the fish shell\n");
+    const prompt = (await m.prompt())!;
+    expect(prompt).not.toContain("fish");
+    expect(prompt).toContain("1 older entry is archived");
+
+    expect(await m.search("FISH shell")).toEqual([{ scope: "user", text: "Uses the fish shell", date: "2026-11-01" }]);
+    expect(await m.search("bench")).toEqual([]);
+
+    // 还在记忆里的：日期改成今天，位置不变
+    expect(await m.confirm("project", "Benchmarks")).toEqual({ text: "Benchmarks live in scripts/bench", restored: false });
+    expect(await m.entries("project")).toEqual([{ text: "Benchmarks live in scripts/bench", date: "2026-12-01" }]);
+    // 归档里的：挪回记忆
+    expect(await m.confirm("user", "fish")).toEqual({ text: "Uses the fish shell", restored: true });
+    expect(await m.entries("user")).toEqual([
+      { text: "Reply in Chinese", date: "2026-11-01" },
+      { text: "Uses the fish shell", date: "2026-12-01" },
+    ]);
+    expect(await m.entries("user", true)).toEqual([]);
+    expect(await m.confirm("user", "nothing")).toBeUndefined();
+
+    // 超过 30 天没确认的
+    expect(await m.stale(30)).toEqual([]);
+    expect(await m.stale(20)).toEqual([{ scope: "user", text: "Reply in Chinese", date: "2026-11-01" }]);
+
+    // 归档里的也能删
+    await m.archive("user", "Chinese");
+    expect(await m.remove("user", "Chinese", true)).toBe("Reply in Chinese");
+    expect(await m.entries("user", true)).toEqual([]);
+  });
+
+  test("the memory tool archives, searches and confirms; search needs no scope", async () => {
+    const { home, cwd } = await dirs();
+    const tool = memoryTool(new Memory(home, cwd, () => "2026-11-25"));
+    const run = (input: unknown) => tool.execute(input, {} as never);
+    await run({ action: "add", scope: "user", text: "Likes tables" });
+    expect(await run({ action: "archive", scope: "user", text: "tables" })).toEqual({ content: "Archived from user memory: Likes tables" });
+    expect(await run({ action: "search", text: "tables" })).toEqual({ content: "user, 2026-11-25: Likes tables" });
+    expect(await run({ action: "confirm", scope: "user", text: "tables" })).toEqual({ content: "Restored from the archive to user memory: Likes tables" });
+    expect(await run({ action: "archive", text: "tables" })).toEqual({ content: "archive needs scope: user or project", isError: true });
+  });
+
   test("the project is the enclosing git repository", async () => {
     const { cwd } = await dirs();
     await mkdir(path.join(cwd, ".git"));
@@ -129,6 +183,81 @@ describe("jade/memory", () => {
     const memory = shared.requests[2]!.system.find((x) => x.text.startsWith("# Memory"));
     expect(memory?.text).toMatch(/- \[\d{4}-\d{2}-\d{2}\] The user likes short answers/);
     expect(memory?.trust).toBe("trusted");
+  });
+
+  test("every reviewEvery messages, a background review on the same request saves, confirms and archives memories", async () => {
+    const { home, cwd, host, shared, send } = await scriptedHost({ config: { "jade/memory": { reviewEvery: 2 } } });
+    const m = new Memory(home, cwd, () => "2000-01-01");
+    await m.add("user", "Uses the fish shell");
+    await m.add("project", "Benchmarks live in scripts/bench");
+    const s = await host.sessions.open();
+    const until = async (done: () => boolean) => {
+      for (let i = 0; i < 500 && !done(); i++) await new Promise((r) => setTimeout(r, 10));
+      expect(done()).toBe(true);
+    };
+
+    shared.script.push(say("hello"), say("ok, Chinese from now on"));
+    await send(s, "hi");
+    expect(shared.requests).toHaveLength(1);
+    // 回顾：一次回复里几个调用，删除不让用，然后结束
+    shared.script.push(
+      {
+        content: [
+          { kind: "tool_use", id: "r1", name: "memory", input: { action: "add", scope: "user", text: "Reply in Chinese" }, origin: MODEL, trust: "trusted" },
+          { kind: "tool_use", id: "r2", name: "memory", input: { action: "confirm", scope: "project", text: "Benchmarks" }, origin: MODEL, trust: "trusted" },
+          { kind: "tool_use", id: "r3", name: "memory", input: { action: "archive", scope: "user", text: "fish" }, origin: MODEL, trust: "trusted" },
+          { kind: "tool_use", id: "r4", name: "memory", input: { action: "remove", scope: "project", text: "Benchmarks" }, origin: MODEL, trust: "trusted" },
+          { kind: "tool_use", id: "r5", name: "bash", input: { command: "ls" }, origin: MODEL, trust: "trusted" },
+        ],
+        stopReason: "tool_use",
+        usage: { inputTokens: 100, outputTokens: 10 },
+      },
+      say("Done."),
+    );
+    await send(s, "always answer me in Chinese");
+    await until(() => shared.notes.some((n) => n.startsWith("jade updated its memory")));
+
+    // 沿用主对话最后一次请求：系统提示词、工具一样，消息是它的前缀，后面是回复和回顾要求
+    const [main, first, second] = shared.requests.slice(1);
+    expect(first!.system).toEqual(main!.system);
+    expect(first!.tools).toEqual(main!.tools);
+    expect(first!.messages.slice(0, main!.messages.length)).toEqual(main!.messages);
+    expect(textOf(first!.messages.at(-2)!.content)).toBe("ok, Chinese from now on");
+    const ask = textOf(first!.messages.at(-1)!.content);
+    expect(ask).toContain("Background memory review");
+    // 很久没确认的条目列出来
+    expect(ask).toMatch(/not been saved or confirmed for over 90 days[^]*- user, 2000-01-01: Uses the fish shell/);
+    const results = textOf(second!.messages.at(-1)!.content);
+    expect(results).toContain("remove is not available in this review");
+    expect(results).toContain("Only the memory tool is available");
+
+    expect(await m.list("user")).toEqual(["Reply in Chinese"]);
+    expect(await m.entries("user", true)).toEqual([{ text: "Uses the fish shell", date: "2000-01-01" }]);
+    expect((await m.entries("project"))[0]!.date).not.toBe("2000-01-01");
+    expect(shared.notes.find((n) => n.startsWith("jade updated its memory"))).toContain("saved to user memory: Reply in Chinese");
+
+    // 回顾的用量在下一次请求前记进日志；计数从零开始，下一条消息不回顾
+    shared.script.push(say("fine"));
+    await send(s, "thanks");
+    expect(shared.script).toHaveLength(0);
+    const reviewed = (await s.history()).find((e) => e.type === "jade/memory/reviewed");
+    expect(reviewed?.data).toEqual({ usage: { inputTokens: 100, outputTokens: 10 } });
+    expect(shared.notes.some((n) => n.startsWith("memory review failed"))).toBe(false);
+  });
+
+  test("/memory lists archived entries and restores one", async () => {
+    const { home, cwd, host, shared } = await scriptedHost();
+    const m = new Memory(home, cwd, () => "2026-11-25");
+    await m.add("user", "Uses the fish shell");
+    await m.archive("user", "fish");
+    await host.sessions.open();
+    const memory = host.service<Commands>("commands@1")!.get("memory")!.command;
+    const c: CommandContext = { signal: new AbortController().signal, ui: host.service<UI>("ui@1")!, sessions: host.sessions, print: () => {} };
+    expect(await memory.run("", { ...c, ui: { ...c.ui, interactive: false } })).toBe("user, archived, 2026-11-25: Uses the fish shell");
+    shared.answers.push("0", "restore");
+    expect(shown(await memory.run("", c))).toContain("Restored to user memory: Uses the fish shell");
+    expect(await m.list("user")).toEqual(["Uses the fish shell"]);
+    expect(await m.entries("user", true)).toEqual([]);
   });
 
   test("/memory removes an entry and tells the model with the next request", async () => {

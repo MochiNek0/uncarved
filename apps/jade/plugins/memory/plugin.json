@@ -1,7 +1,13 @@
 {
   "id": "jade/memory",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "api": "^1",
   "entry": "./index.ts",
-  "optional": ["prompts@1", "commands@1", "renderers@1"]
+  "optional": ["prompts@1", "commands@1", "renderers@1", "models@1", "ui@1"],
+  "config": {
+    "reviewEvery": {
+      "default": 10,
+      "description": "every this many of your messages (unless the model used its memory tool in between), look back over the conversation in the background with the session's model: save what is worth remembering, confirm the memories still in use, archive the ones that stopped coming up; 0 turns it off"
+    }
+  }
 }
