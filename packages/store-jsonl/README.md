@@ -20,6 +20,9 @@ const rt = await Runtime.create({ store, provider, plugins, sessionId: "demo" })
 // ……进程重启后：
 const resumed = await Runtime.resume({ store, provider, plugins, sessionId: "demo" });
 
+// 截图、PDF 这类大块 base64 存成单独的文件（见下面"大块内容"）
+const lean = new JsonlLogStore(".sessions", { blobMinChars: 4096 });
+
 // 项目层插件的信任确认记录
 const trust = new JsonlTrustStore(".uncarved/trust.jsonl");
 ```
@@ -32,6 +35,16 @@ const trust = new JsonlTrustStore(".uncarved/trust.jsonl");
 - **单写入者**：每次 `append` 持有 `<id>.jsonl.lock`（独占创建）。另一个进程或实例也在写同一个会话时抛出 `ConcurrentWrite`。持锁进程已经不在、或者锁超过 60 秒没有释放时，锁视为失效并被接管。
 - **内存占用与日志长度无关**：`read` 分块读取；`append` 前检查末尾残行时只从文件末尾往前读。
 
+## 大块内容
+
+构造时给 `blobMinChars`：事件里 `{ type: "base64", data }` 形式的内容（图片块、文档块的 `source`），`data` 至少这么多个字符时，解码后存成 `<目录>/blobs/<sha256>.<扩展名>`（`jpg`、`png`、`pdf`……，直接能打开），行里只留 `"$blob": "<文件名>"`，键的位置不变。
+
+- **读出的事件不变**：`read` 把内容放回 `data`，和写入的逐字节一样。读总是认引用，不管实例有没有开这个选项。
+- **先落盘内容，再写行**：内容文件先写临时文件、fsync、改名，之后才写引用它的行。文件按内容命名，同一张图只存一份；和日志一样只增不删，删会话日志时不会顺带删掉它们。
+- **只认规范的 base64**：有空白、填充不对的 `data` 解码再编码回不到原样，照旧写在行里。
+- **引用的文件不见了**：`read` 抛出 `CorruptLog`（带行号）。复制、备份日志时要连 `blobs` 目录一起。
+- **旧版本读不了**：不认 `$blob` 的旧版本读到的图片块没有 `data`。
+
 ## 限制
 
 - **只支持本机文件系统。** 锁是否失效靠锁文件里的 pid 判断（`process.kill(pid, 0)`），pid 只在同一台机器、同一个 pid 命名空间里有意义。不要把存储目录放在 NFS、SMB 等网络文件系统上，也不要让不同容器（各自的 pid 命名空间）共享同一个目录：别的机器或容器上的写入者会被误判为已退出，锁被接管，单写入者的保证就失效了。
@@ -42,7 +55,7 @@ const trust = new JsonlTrustStore(".uncarved/trust.jsonl");
 
 | 类 | 何时抛出 |
 |---|---|
-| `CorruptLog` | 日志中间某行无法解析。带 `sessionId`、`line` |
+| `CorruptLog` | 日志中间某行无法解析，或者它引用的内容文件不见了。带 `sessionId`、`line` |
 | `ConcurrentWrite` | 同一个会话有另一个写入者。带 `sessionId` |
 
 ## 许可证

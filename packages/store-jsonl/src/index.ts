@@ -8,8 +8,9 @@
 // - 每个会话只能有一个写入者（4.3）。每次 append 持有 <id>.jsonl.lock（独占创建），检查和写入之间不会插进别的写入；
 //   另一个进程（或另一个实例）也在写同一个会话时，本实例的下一次 append 会发现文件和自己最后写入时不一致，
 //   拒绝写入（ConcurrentWrite）。持锁进程已经不在、或者锁存在时间过长时锁视为失效，可以接管
+// - 大块的 base64（截图、PDF）可以存成单独的文件（构造时给 blobMinChars）：见 externalize
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { link, mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import type { LogEvent, LogStore, TrustRecord, TrustStore } from "uncarved";
@@ -35,13 +36,39 @@ export class ConcurrentWrite extends Error {
   }
 }
 
+export interface JsonlLogStoreOptions {
+  /**
+   * 事件里 { type: "base64", data } 形式的内容（图片块、文档块的 source），data 至少这么多个字符时，
+   * 解码后存成 <dir>/blobs/<sha256>.<扩展名>，日志的那一行里只留 "$blob": 文件名。不给时全部写在行里。
+   * 读出的事件和写入的一模一样（data 放回原来的位置），内核和插件看不出区别；文件按内容命名，同一张图只存一份，和日志一样只增不删
+   */
+  blobMinChars?: number;
+}
+
+/** 文件名里的扩展名：直接能用看图的程序打开 */
+const BLOB_EXT: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "application/pdf": "pdf",
+};
+const BLOB_NAME = /^[0-9a-f]{64}\.[a-z0-9]+$/;
+
 export class JsonlLogStore implements LogStore {
   readonly dir: string;
+  readonly #blobMinChars: number | undefined;
   /** 本实例写过的会话，以及最后一次写入后文件应有的大小和最后一个 seq */
   #tails = new Map<string, { size: number; seq: number }>();
 
-  constructor(dir: string) {
+  constructor(dir: string, opts: JsonlLogStoreOptions = {}) {
     this.dir = dir;
+    this.#blobMinChars = opts.blobMinChars;
+  }
+
+  /** 单独存放的大块内容所在的目录 */
+  get blobDir(): string {
+    return path.join(this.dir, "blobs");
   }
 
   async append(sessionId: string, events: LogEvent[]): Promise<void> {
@@ -77,12 +104,16 @@ export class JsonlLogStore implements LogStore {
     // 批内也要连续：留下缺口的日志再也无法重建
     const gap = events.findIndex((e, i) => i > 0 && e.seq !== events[i - 1]!.seq + 1);
     if (gap > 0) throw new Error(`session ${sessionId}: events in a batch must have consecutive seq, got ${events[gap - 1]!.seq} then ${events[gap]!.seq}`);
+    const blobs = new Map<string, Buffer>();
+    const lines = events.map((e) => JSON.stringify(e, this.#blobMinChars === undefined ? undefined : externalize(this.#blobMinChars, blobs)) + "\n");
+    // 先让单独存放的内容落盘，再写引用它们的行：行写好了，内容一定在
+    if (blobs.size) await this.#writeBlobs(blobs);
     const fh = await open(file, "a");
     try {
       // 文件大小和本实例最后一次写入后不同，说明别人写过
       const { size } = await fh.stat();
       if (size !== tail.size) throw new ConcurrentWrite(sessionId, `log is ${size} bytes, expected ${tail.size}`);
-      const data = Buffer.from(events.map((e) => JSON.stringify(e) + "\n").join(""));
+      const data = Buffer.from(lines.join(""));
       await fh.writeFile(data);
       await fh.sync();
       // 新建的文件还要同步目录，否则断电后目录里可能没有这个文件
@@ -90,6 +121,45 @@ export class JsonlLogStore implements LogStore {
       this.#tails.set(sessionId, { size: size + data.length, seq: events.at(-1)!.seq });
     } finally {
       await fh.close();
+    }
+  }
+
+  /** 写入还没有的内容文件：先写临时文件、fsync，再改名，读的人不会看到写了一半的文件 */
+  async #writeBlobs(blobs: Map<string, Buffer>): Promise<void> {
+    const dir = this.blobDir;
+    await mkdir(dir, { recursive: true });
+    let created = false;
+    for (const [name, bytes] of blobs) {
+      const target = path.join(dir, name);
+      const have = await stat(target).catch(() => undefined);
+      if (have?.size === bytes.length) continue;
+      const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+      const fh = await open(tmp, "w");
+      try {
+        await fh.writeFile(bytes);
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+      await rename(tmp, target);
+      created = true;
+    }
+    if (created) await syncDir(dir);
+  }
+
+  /** 把行里的 "$blob" 换回 data；文件不见了算日志损坏 */
+  async #internalize(sessionId: string, line: number, refs: Record<string, unknown>[]): Promise<void> {
+    for (const ref of refs) {
+      const name = ref.$blob as string;
+      let bytes: Buffer;
+      try {
+        bytes = await readFile(path.join(this.blobDir, name));
+      } catch (cause) {
+        throw new CorruptLog(sessionId, line, new Error(`blob ${name} is missing from ${this.blobDir}`, { cause }));
+      }
+      const entries = Object.entries(ref).map(([k, v]) => (k === "$blob" ? ["data", bytes.toString("base64")] : [k, v]));
+      for (const k of Object.keys(ref)) delete ref[k];
+      Object.assign(ref, Object.fromEntries(entries));
     }
   }
 
@@ -137,12 +207,16 @@ export class JsonlLogStore implements LogStore {
           start = nl + 1;
           line++;
           let e: LogEvent;
+          // 指向单独存放的内容的地方（只在行里出现过 "$blob" 时才找）
+          const refs: Record<string, unknown>[] = [];
           try {
-            e = JSON.parse(text) as LogEvent;
+            e = text.includes('"$blob"') ? (JSON.parse(text, (_k, v: unknown) => (isBlobRef(v) && refs.push(v), v)) as LogEvent) : (JSON.parse(text) as LogEvent);
           } catch (cause) {
             throw new CorruptLog(sessionId, line, cause);
           }
-          if (e.seq >= fromSeq) yield e;
+          if (e.seq < fromSeq) continue;
+          if (refs.length) await this.#internalize(sessionId, line, refs);
+          yield e;
         }
         if (start < data.length) pending.push(data.subarray(start));
       }
@@ -161,6 +235,30 @@ export class JsonlLogStore implements LogStore {
     // 统一成小写后在所有平台上都是同一个会话，不会出现有的平台分开、有的平台混写
     return path.join(this.dir, `${sessionId.toLowerCase()}.jsonl`);
   }
+}
+
+/**
+ * JSON.stringify 的 replacer：data 够长的 { type: "base64", data } 换成 { ..., "$blob": 文件名 }（键的位置不变），内容记进 blobs。
+ * data 不是规范的 base64（有空白、填充不对）时照原样写在行里：解码再编码回不到同一个字符串，读出的事件就和写入的不一样了
+ */
+function externalize(min: number, blobs: Map<string, Buffer>) {
+  return (_key: string, value: unknown): unknown => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+    const o = value as Record<string, unknown>;
+    if (o.type !== "base64" || typeof o.data !== "string" || o.data.length < min || "$blob" in o) return value;
+    const bytes = Buffer.from(o.data, "base64");
+    if (bytes.toString("base64") !== o.data) return value;
+    const media = typeof o.media_type === "string" ? o.media_type : "";
+    const name = `${createHash("sha256").update(bytes).digest("hex")}.${BLOB_EXT[media] ?? "bin"}`;
+    blobs.set(name, bytes);
+    return Object.fromEntries(Object.entries(o).map(([k, v]) => (k === "data" ? ["$blob", name] : [k, v])));
+  };
+}
+
+function isBlobRef(v: unknown): v is Record<string, unknown> {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  return o.type === "base64" && !("data" in o) && typeof o.$blob === "string" && BLOB_NAME.test(o.$blob);
 }
 
 /** 信任确认记录（7.1）：一个 .jsonl 文件，一行一条记录，只追加 */

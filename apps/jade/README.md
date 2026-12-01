@@ -142,6 +142,7 @@ jade 自带的功能全是 `apps/jade/plugins/` 下的普通插件，和第三�
 | `jade/steer` | agent 工作时说的话在下一次请求模型时就交给它 |
 | `jade/withdraw` | 按 esc 时模型还没回复的消息撤回、放回输入框，会话不换 |
 | `jade/editor` | Ctrl+G 用 `$EDITOR` 编辑输入 |
+| `jade/computer`（Beta） | 模型看屏幕、用键鼠操作电脑：主会话通过 `use_computer` 把屏幕上的事交给只带 `computer` 工具的子会话。默认关闭，`/computer on` 打开（下一个会话生效）；每个动作照常审批。主要在 Windows 上测过，macOS、Linux 的驱动只在 CI 上跑过 |
 
 完整清单见 [docs/design/jade.md](../../docs/design/jade.md) 第 9 节。
 
@@ -248,6 +249,7 @@ plugin.run()
 | `JADE_BROWSER` | shell | screenshot 工具用的浏览器（Chrome / Edge / Chromium） |
 | `JADE_AUTO_UPDATE` | shell | 设为 `off` 关闭后台自动升级 |
 | `JADE_UPDATE_CHECK` | shell | 设为 `off` 不检查更新 |
+| `JADE_COMPUTER` | shell | 设为 `1` 打开 computer use（Beta），不管配置里怎么写；平时用 `/computer on` 就行 |
 | `HTTPS_PROXY` / `HTTP_PROXY` | shell | 模型和 web 请求走代理（Node.js 版本太旧、不支持时启动时会提示；Bun 都支持） |
 
 权限模式和压缩阈值是插件配置，写在 `$JADE_HOME/config.json`，例如 `{"jade/approval": {"mode": "auto"}, "jade/compact": {"thresholdTokens": "120k"}}`。会话里用 Shift+Tab 或 `/mode` 选的模式记在 `mode.json`，比配置优先（见上文"权限"）。历史超过 100k token 时（远在压缩阈值之前）会先清理较早的大段工具输出，只留最近的一段；清理会让提示缓存失效，所以只在大约 10 次请求内能回本时清理：缓存价按 `jade/cost` 的单价（`/model` 里填的或配置里的）算，没有时按原价的 1/20。100k 这个起点可用 `{"jade/compact": {"trimTokens": "200k"}}` 调整，`false` 关掉。等审批回答的时限默认 24 小时，过了按拒绝处理，可用 `{"jade/approval": {"askTimeoutMinutes": 30}}` 改短（最长一周）。auto 模式的审查默认用当前的模型，可用 `{"jade/approval": {"reviewModel": "<模型名>"}}` 换成 `/model` 保存过的另一个模型（更快更便宜的更好，它的限速也和会话分开）；审查的 60 秒时限从请求发出时算起，排队等限流的时间不算，连等待在内最多 4 分钟。
@@ -271,6 +273,8 @@ plugin.run()
   ] },
   // 不读 ~/.claude/CLAUDE.md（默认在 $JADE_HOME 里没有 AGENTS.md / CLAUDE.md 时用它作用户指令）
   "jade/prompts": { "claudeInstructions": false },
+  // computer use（Beta）：/computer on|off 改的就是 enabled；model 是子会话用的模型（要能看图片），不写时用会话的模型
+  "jade/computer": { "enabled": true, "model": "claude-sonnet-5-5" },
   // 不在 shell 命令之前给工作区拍快照（/undo 就撤销不了命令的改动）
   "jade/undo": { "shell": false }
 }

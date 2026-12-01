@@ -1,0 +1,200 @@
+// jade/computer：让模型看屏幕、操作键鼠。Windows（windows.ts）、macOS（macos.ts）、Linux 的 X11 会话（linux.ts），
+// 后两个没在真机上跑过；驱动的接口和协议见 driver.ts，提示词里和系统有关的例子见 platform.ts。
+// Beta，默认不开：/computer on（写进 config.json 的 "jade/computer": {"enabled": true}）或设 JADE_COMPUTER=1 才注册。
+// 它能操作整台电脑，写代码时不该出现在模型面前。
+//
+// computer 模式（delegate.ts）：主会话只有 use_computer，把任务交给一个子会话；子会话只有 computer 工具（tool.ts），
+// 系统提示词只剩核心的委派说明和 delegate.ts 的 SYSTEM，每轮重发的固定部分从约 7k token 降到约 1k。
+// 只有 use_computer 开的子会话有 computer：别的插件开的子会话（例如 jade/task 配置了 write 的）没有。
+// 模型不能看图片时（models@1 的 vision）请求里不给 use_computer；配置了子会话的模型（model）时不看这个。
+
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
+import type { Usage } from "uncarved";
+import { definePlugin } from "@uncarved/jade-api";
+import type { Commands, Models, Renderers } from "@uncarved/jade-api/services";
+import { describeSteps, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
+import type { Driver } from "./driver.ts";
+import { linuxDriver } from "./linux.ts";
+import { macosDriver } from "./macos.ts";
+import { currentPlatform, type Platform } from "./platform.ts";
+import { computerTool, elideOldLooks, KEEP_TEXTS, type ComputerTool } from "./tool.ts";
+import { windowsDriver } from "./windows.ts";
+
+/** use_computer 正在开的子会话：那次调用的 parent.eventId 和子会话的状态。子会话的 session() 据此知道自己是 computer 模式 */
+const opening = new Map<string, Control>();
+
+/** 驱动（常驻的辅助进程）整个进程共用：每个子会话各起一个要多等一两秒（Windows 编译 C#）。use_computer 是 exclusive 的，同一时间只有一个子会话在用 */
+let driver: Driver | undefined;
+
+/**
+ * 正在用的 computer 工具（最近打开的 computer 子会话的）。审批的预览是进程级的渲染器，要靠它把编号解释成控件；
+ * use_computer 是 exclusive 的，同一时间只有一个子会话在操作
+ */
+let active: ComputerTool | undefined;
+
+const platform = currentPlatform();
+/** 配置的 enabled 或 JADE_COMPUTER=1；/computer on|off 改它，之后开的会话照它办 */
+let on = false;
+const enabled = () => on && platform !== undefined;
+const DRIVERS: Record<Platform, () => Driver> = { windows: windowsDriver, macos: macosDriver, linux: linuxDriver };
+
+export default definePlugin({
+  process(ctx) {
+    on = ctx.config.enabled === true || process.env.JADE_COMPUTER === "1";
+    const configFile = path.join(ctx.home, "config.json");
+    ctx.service<Commands>("commands@1")?.register({
+      name: "computer",
+      args: "[on|off]",
+      description: "computer use (beta): the model sees the screen and uses the mouse and keyboard",
+      instant: true,
+      async run(args) {
+        const arg = args.trim();
+        if (arg !== "" && arg !== "on" && arg !== "off") return "usage: /computer [on|off]";
+        if (platform === undefined) return `Computer use (beta) is not available on ${process.platform}.`;
+        const env = process.env.JADE_COMPUTER === "1" ? " JADE_COMPUTER=1 keeps it on whatever config.json says." : "";
+        if (!arg) {
+          return (
+            `Computer use (beta) is ${on ? "on" : "off"}.${env}\n` +
+            "When on, the model hands screen work to a sub-agent (use_computer) that sees screenshots and clicks and types; each action goes through approval like other tools.\n" +
+            `${platform === "windows" ? "" : `The ${platform === "macos" ? "macOS" : "Linux"} driver has only run in CI so far. `}/computer on|off turns it on or off from the next session.`
+          );
+        }
+        try {
+          await setEnabled(configFile, arg === "on");
+        } catch (e) {
+          return `Could not update ${configFile}: ${e instanceof Error ? e.message : String(e)}`;
+        }
+        on = arg === "on" || env !== "";
+        return `Computer use (beta) is ${arg} from the next session (/clear or restart).${env}`;
+      },
+    });
+    ctx.effect(() => () => {
+      driver?.close();
+      driver = undefined;
+    });
+    const renderers = ctx.service<Renderers>("renderers@1");
+    // preview（问用户批准时显示）和 review（auto 模式的审查看的）：点的是哪个控件、在哪个窗口
+    const explain = (input: unknown) => active?.explain(input);
+    renderers?.tool({ tool: "computer", summary: describeSteps, preview: explain, review: explain });
+    // 主会话里 use_computer 运行中显示子会话正在做什么
+    renderers?.tool({
+      tool: USE_COMPUTER,
+      summary: (input) => {
+        const task = String((input as { task?: unknown } | null)?.task ?? "");
+        return task.length > 80 ? `${task.slice(0, 80)}…` : task;
+      },
+      progress(update) {
+        const p = update as ComputerProgress;
+        if (p?.kind === "computer-start") return "  ↳ starting";
+        if (p?.kind === "computer-model") return "  ↳ thinking";
+        if (p?.kind === "computer-step") return `  ↳ ${p.decision === "deny" ? "✗ " : ""}${describeSteps(p.input)}`;
+        return undefined;
+      },
+    });
+  },
+
+  async session(ctx) {
+    if (!enabled()) return;
+    const models = ctx.service<Models>("models@1");
+    // 子会话用的模型（配置 model）：/model 保存过的名字，或当前服务上的另一个模型；不设时用会话的模型。
+    // 配了就当它能看图片：models@1 只知道会话模型的 vision，配置的模型是用户特意为看屏幕选的
+    const model = typeof ctx.config.model === "string" && ctx.config.model.trim() ? ctx.config.model.trim() : undefined;
+    const available = () => model !== undefined || models?.current()?.vision !== false;
+    const provider =
+      model && models
+        ? { id: ctx.plugin, complete: (req: Parameters<Models["complete"]>[0], o: Parameters<Models["complete"]>[1]) => models.complete(req, { ...o, model }) }
+        : undefined;
+    const parent = ctx.session.parent;
+
+    if (parent) {
+      const control = opening.get(parent.eventId);
+      if (!control) return;
+      // 轮数上限；要报告时只再给一次回复
+      ctx.kernel.hook({
+        kind: "gate",
+        point: "turn.continue",
+        fn: (s) => (repliesThisTurn(s.messages) >= (control.wrapUp ? 1 : MAX_ROUNDS) ? { decision: "deny" } : { decision: "abstain" }),
+      });
+      // computer 模式的子会话：computer 工具，系统提示词里别的插件的段落全部去掉（核心的委派说明和 SYSTEM 在这之后才加，见 spawn 的 system）
+      const tool = computerTool({ driver: () => (driver ??= DRIVERS[platform!]()), available, platform });
+      ctx.kernel.tool(tool);
+      active = tool;
+      await ctx.effect(() => () => {
+        if (active === tool) active = undefined;
+      });
+      control.firstLook = (signal) => tool.firstLook(signal);
+      // context.build 在每次请求模型之前、等它跑完才请求：这时最新的截图就是模型这次回复时看到的（见 tool.ts 的 seen）
+      ctx.kernel.hook({
+        kind: "transform",
+        point: "context.build",
+        order: 100,
+        fn: (req) => {
+          tool.viewed();
+          return { ...req, system: [] };
+        },
+      });
+      ctx.kernel.hook({ kind: "transform", point: "context.project", fn: (messages) => elideOldLooks(messages, KEEP_LOOKS, KEEP_TEXTS) });
+      return;
+    }
+
+    if (!ctx.session.canSpawn) return;
+    /** 跑完、还没记进日志的子会话用量，按 use_computer 调用的 toolUseId */
+    const usage = new Map<string, Usage>();
+    const useComputer = useComputerTool({
+        available,
+        platform,
+        spawn: async (ref, signal, control) => {
+          opening.set(ref.eventId, control);
+          try {
+            return await ctx.session.spawn({ parent: ref, signal, label: "computer", system: systemPrompt(platform), tools: (t) => t.name === "computer", ...(provider ? { provider } : {}) });
+          } finally {
+            opening.delete(ref.eventId);
+          }
+        },
+        usage: (id, u) => void usage.set(id, u),
+    });
+    ctx.kernel.tool(useComputer);
+    // 子会话的用量记成本插件的事件（和 jade/task 的子 Agent 一样），界面据此计入会话用量；只能在 hook 里记
+    ctx.kernel.hook({
+      kind: "transform",
+      point: "tool.after",
+      fn: async (outcome, hook) => {
+        const u = usage.get(outcome.call.toolUseId);
+        if (!u) return undefined;
+        usage.delete(outcome.call.toolUseId);
+        await hook.emit("subagent", { toolUseId: outcome.call.toolUseId, usage: u });
+        return undefined;
+      },
+    });
+    ctx.kernel.hook({ kind: "observe", point: "event", fn: (e) => {
+        if (e.type !== "turn.ended") return;
+        usage.clear();
+        // 前面子会话的前情只带给同一轮里的下一个：下一轮是用户的新请求，屏幕也可能变了
+        useComputer.newTurn();
+      },
+    });
+    ctx.kernel.hook({
+      kind: "transform",
+      point: "context.build",
+      fn: (req) => (available() ? req : { ...req, tools: req.tools.filter((t) => t.name !== USE_COMPUTER) }),
+    });
+  },
+});
+
+/** 改 config.json 里的 "jade/computer".enabled，别的配置原样留下；先写临时文件再改名 */
+async function setEnabled(file: string, value: boolean): Promise<void> {
+  let raw: Record<string, unknown> = {};
+  try {
+    raw = JSON.parse(await readFile(file, "utf8"));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("expected an object of plugin ids");
+  const section = raw["jade/computer"];
+  raw["jade/computer"] = { ...(typeof section === "object" && section !== null && !Array.isArray(section) ? section : {}), enabled: value };
+  await mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  await writeFile(tmp, JSON.stringify(raw, null, 2) + "\n");
+  await rename(tmp, file);
+}

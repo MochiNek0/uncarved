@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { EventDataMap, GatedToolCall, Message } from "uncarved";
-import { definePlugin, type Caller, type SelectRequest, type Text, type UI } from "@uncarved/jade-api";
+import { definePlugin, plainText, type Caller, type SelectRequest, type Text, type UI } from "@uncarved/jade-api";
 import type { Answer, Approval, Approver, Models, Renderers } from "@uncarved/jade-api/services";
 import { describeRule, MODES, policy, type AllowRule, type Mode } from "./policy.ts";
 import { ASK_USER, commandFiles, commandOf, reviewer, type Review } from "./review.ts";
@@ -65,6 +65,12 @@ const approvers = new Map<Approver, string>();
 const sessionChecks = new Map<string, (call: GatedToolCall) => boolean>();
 /** 打开着的会话：会话 id → 它现在的"总是允许"规则。子会话（子 Agent）照父会话的规则办：主会话里选过"总是允许"的，子 Agent 不再问 */
 const sessionRules = new Map<string, () => AllowRule[]>();
+/**
+ * 打开着的会话：会话 id → 把子会话里选的"在本会话里总是允许"加给它（再往上一直加到主会话）。
+ * 子会话一次任务开一个（use_computer、task）：只记在子会话里，下一个子会话又要问同样的调用。
+ * 加上的规则在父会话的下一个 tool.completed（开子会话的那次调用结束）时记进父会话自己的日志，恢复会话后仍有效
+ */
+const sessionAdders = new Map<string, (rules: readonly AllowRule[]) => void>();
 /** 会话 id → 用户的请求在哪些消息里：主会话是它自己的，子会话沿用父会话的（一直到主会话），auto 模式的审查用 */
 const sessionUserMessages = new Map<string, () => readonly Message[]>();
 /** 会话 id → jade/ask 记下的用户回答（ask_user 的 toolUseId → 回答）：子会话沿用父会话的，同 sessionUserMessages */
@@ -175,6 +181,13 @@ export default definePlugin({
       const digest = createHash("sha256").update(files.join("\0")).digest("hex");
       return { key: `${call.name} ${JSON.stringify(call.input)} ${digest}`, files };
     };
+    /** 工具给审查的说明（渲染器的 review，转成纯文字）：computer 的编号据此换成控件和窗口 */
+    const described = async (call: GatedToolCall): Promise<string | undefined> => {
+      const fn = renderers?.forTool(call.name)?.renderer.review;
+      if (!fn) return undefined;
+      const text = plainText(await preview(renderers, call, fn)).trim();
+      return text || undefined;
+    };
     /** auto 模式里审查连续拦下、累计拦下的次数（审查失败不算）；到了上限这一次转回问用户，免得模型不问、一直被拦在原地 */
     let blocksInARow = 0;
     let blocksTotal = 0;
@@ -209,9 +222,18 @@ export default definePlugin({
       rules.decide(call, { mode: mode === "yolo" && call.tool.effect === "read" ? "yolo" : "readonly", rules: [...forever, ...logged, ...added, ...inherited()] }).decision === "allow";
     sessionChecks.set(id, check);
     sessionRules.set(id, saved);
+    /** 子会话加来、还没记进本会话日志的规则：本会话的下一个 tool.completed 时记 */
+    let adoptedUnlogged = false;
+    const adopt = (rules: readonly AllowRule[]) => {
+      for (const r of rules) if (!added.some((a) => JSON.stringify(a) === JSON.stringify(r))) added.push(r);
+      adoptedUnlogged = true;
+      if (parent) sessionAdders.get(parent)?.(rules);
+    };
+    sessionAdders.set(id, adopt);
     await ctx.effect(() => () => {
       if (sessionChecks.get(id) === check) sessionChecks.delete(id);
       if (sessionRules.get(id) === saved) sessionRules.delete(id);
+      if (sessionAdders.get(id) === adopt) sessionAdders.delete(id);
     });
 
     ctx.kernel.hook({
@@ -235,7 +257,8 @@ export default definePlugin({
           if (!review || mode !== "auto") return { decision: "deny", reason: READ_ONLY(call.name) };
           const { key, files } = await reviewKey(call);
           if (key !== undefined && reviewedCalls.has(key)) return { decision: "allow", reason: "This exact call was already approved in this session." };
-          const verdict: Review = await review(call, hook.signal, { readOnly: true, ...(files ? { files } : {}) });
+          const shown = await described(call);
+          const verdict: Review = await review(call, hook.signal, { readOnly: true, ...(files ? { files } : {}), ...(shown ? { described: shown } : {}) });
           if (verdict.usage) await hook.emit("reviewed", { toolUseId: call.toolUseId, usage: verdict.usage });
           if (verdict.decision === "allow") {
             if (key !== undefined) reviewedCalls.add(key);
@@ -252,7 +275,8 @@ export default definePlugin({
         if (review && mode === "auto") {
           const { key, files } = await reviewKey(call);
           if (key !== undefined && reviewedCalls.has(key)) return { decision: "allow", reason: "This exact call was already approved in this session." };
-          const verdict: Review = await review(call, hook.signal, files ? { files } : undefined);
+          const shown = await described(call);
+          const verdict: Review = await review(call, hook.signal, { ...(files ? { files } : {}), ...(shown ? { described: shown } : {}) });
           // 审查调用不经过 model.responded，用量只能记在这里，界面据此计入会话用量
           if (verdict.usage) await hook.emit("reviewed", { toolUseId: call.toolUseId, usage: verdict.usage });
           if (verdict.decision === "allow") {
@@ -338,6 +362,8 @@ export default definePlugin({
       if (got?.cancelled) return { approved: false, answer: "deny", by: "terminal", stop: true };
       if (got?.answer === "always" && asked.mine) {
         added.push(...allow);
+        // 子会话里选的：父会话（一直到主会话）也照这条办，之后开的子会话不再问
+        if (parent) sessionAdders.get(parent)?.(allow);
         return { approved: true, answer: "always", by: got.by };
       }
       if (got?.answer === "forever" && asked.mine) {
@@ -401,6 +427,11 @@ export default definePlugin({
           // 内核只记同意或拒绝：选了什么、谁回答的（终端、哪个渠道、规则、超时）记在这里
           await hook.emit("answered", { toolUseId: d.toolUseId, ...a });
           if (a.answer === "always") await hook.record(RULES_KEY, merged((hook.derived[RULES_KEY] as AllowRule[] | undefined) ?? []));
+        } else if (e.type === "tool.completed") {
+          // 子会话里选的"总是允许"：开它的那次调用结束了，记进本会话的日志
+          if (!adoptedUnlogged) return;
+          adoptedUnlogged = false;
+          await hook.record(RULES_KEY, merged((hook.derived[RULES_KEY] as AllowRule[] | undefined) ?? []));
         } else if (e.type === "turn.ended") {
           turn.abort(new Error("the turn ended"));
           turn = new AbortController();
@@ -569,17 +600,21 @@ async function addForever(file: string, cwd: string, add: AllowRule[]): Promise<
 }
 
 /**
- * 工具自己登记的审批预览（例如文件修改的 diff）。没有登记、返回的不是文字、或者出错时返回 undefined，
+ * 工具自己登记的审批预览（例如文件修改的 diff；fn 给了就用它，例如给审查的 review）。没有登记、返回的不是文字、或者出错时返回 undefined，
  * 用下面的 detail：预览是别的插件的代码，它坏了不能让审批卡住或失败
  */
-async function preview(renderers: Renderers | undefined, call: AskedCall): Promise<Text | undefined> {
+async function preview(
+  renderers: Renderers | undefined,
+  call: AskedCall,
+  fn: ((input: unknown) => Text | undefined | Promise<Text | undefined>) | undefined = renderers?.forTool(call.name)?.renderer.preview,
+): Promise<Text | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     // 预览可能读文件、算 diff；一直不返回时也要能问用户
     const late = new Promise<undefined>((resolve) => {
       timer = setTimeout(() => resolve(undefined), PREVIEW_TIMEOUT_MS);
     });
-    const text = await Promise.race([Promise.resolve(renderers?.forTool(call.name)?.renderer.preview?.(call.input)), late]);
+    const text = await Promise.race([Promise.resolve(fn?.(call.input)), late]);
     return typeof text === "string" || (typeof text === "object" && text !== null) ? text : undefined;
   } catch {
     return undefined;

@@ -369,6 +369,35 @@ report: a.txt is x`);
     expect(textOf(shared.requests[3]!.messages.at(-1)!.content)).toContain("the notes");
   });
 
+  test("an \"always allow\" answer in a sub-agent covers the main session and the sub-agents it opens later", async () => {
+    const { home, host, shared, send } = await scriptedHost({ config: ASK });
+    const outside = path.join(home, "notes.txt");
+    await writeFile(outside, "the notes");
+    shared.script.push(
+      use("u1", "task", { description: "read", prompt: "read the notes" }),
+      use("c1", "read_file", { path: outside }),
+      say("report"),
+      use("u2", "task", { description: "read again", prompt: "read the notes" }),
+      use("c2", "read_file", { path: outside }),
+      say("report again"),
+      use("r1", "read_file", { path: outside }),
+      say("done"),
+    );
+    shared.answers.push("always");
+    const s = await host.sessions.open();
+    await send(s, "go");
+    expect(shared.asked).toEqual(["[read] Allow read_file?"]);
+    expect(textOf(shared.requests[5]!.messages.at(-1)!.content)).toContain("the notes");
+    expect(textOf(shared.requests[7]!.messages.at(-1)!.content)).toContain("the notes");
+    // 主会话自己的日志里也记下了这条规则：恢复会话后不再问
+    expect(s.state.derived["jade/approval/rules"]).toEqual([expect.objectContaining({ tool: "read_file" })]);
+    await host.sessions.close();
+    const r = await host.sessions.open({ resume: s.id });
+    shared.script.push(use("r2", "read_file", { path: outside }), say("done again"));
+    await send(r, "read it once more");
+    expect(shared.asked).toEqual(["[read] Allow read_file?"]);
+  });
+
   test("in yolo mode the sub-agent does not ask either", async () => {
     const { home, host, shared, send } = await scriptedHost();
     const outside = path.join(home, "notes.txt");

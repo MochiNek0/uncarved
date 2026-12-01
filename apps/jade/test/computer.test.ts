@@ -1,0 +1,964 @@
+// jade/computer：驱动换成假的，记下每个动作；真的 Windows 驱动要桌面会话，不在这里测。
+
+import { describe, expect, test } from "bun:test";
+import type { Block, Message, ToolResult } from "uncarved";
+import { blind, computerTool, describeElement, fitText, ocrText, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
+import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type Element, type Settled } from "../plugins/computer/driver.ts";
+import { virtualKey } from "../plugins/computer/windows.ts";
+import { HINTS } from "../plugins/computer/platform.ts";
+import { describeSteps } from "../plugins/computer/delegate.ts";
+import { LINUX_SOURCE } from "../plugins/computer/linux.ts";
+import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
+
+/** 屏幕 2560x1440，截图缩成 1280x720：坐标乘 2 */
+/**
+ * opened：点过一次之后 elements 返回这些（下拉框打开了）。
+ * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
+ */
+type Opts = { title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; ocr?: OcrLine[] };
+
+function fakeDriver(opts: Opts = {}) {
+  const calls: string[] = [];
+  /** 每次等界面：min max change */
+  const settles: string[] = [];
+  let clicked = false;
+  const driver: Driver = {
+    async screenshot(maxSide, _signal, quality) {
+      calls.push(`shot ${maxSide}${quality ? ` q${quality}` : ""}`);
+      const at = opts.left !== undefined || opts.top !== undefined ? { left: opts.left ?? 0, top: opts.top ?? 0 } : {};
+      return { data: Buffer.from("jpg"), mediaType: quality ? "image/jpeg" : "image/png", width: 2560, height: 1440, ...at, shotWidth: 1280, shotHeight: 720 };
+    },
+    async click(x, y, button, count, _signal, hold) {
+      if (opts.stop) throw new StoppedError("stopped");
+      calls.push(`click ${x} ${y} ${button} ${count}${hold ? ` hold ${hold}` : ""}`);
+      clicked = true;
+    },
+    async move(x, y) {
+      calls.push(`move ${x} ${y}`);
+    },
+    async drag(x1, y1, x2, y2, button) {
+      calls.push(`drag ${x1} ${y1} ${x2} ${y2} ${button}`);
+    },
+    async type(text) {
+      if (opts.stopOnType) throw new StoppedError("stopped");
+      calls.push(`type ${text}`);
+    },
+    async key(vks) {
+      calls.push(`key ${vks.join(",")}`);
+    },
+    async scroll(x, y, n) {
+      calls.push(`scroll ${x} ${y} ${n}`);
+    },
+    async scrollTo(x, y, to) {
+      if (opts.scrollToFails) throw new Error("there is nothing that scrolls up and down at that point");
+      calls.push(`scrollto ${x} ${y} ${to}`);
+      return to === "bottom" ? 100 : 0;
+    },
+    async foreground() {
+      return 42;
+    },
+    async title() {
+      return opts.title ?? "";
+    },
+    async settle(min, max, change, _signal, avoid) {
+      settles.push(`${min} ${max} ${change}${avoid !== undefined ? ` avoid ${avoid}` : ""}`);
+      if (opts.settleFails) throw new Error("the handle is invalid");
+      return change ? (opts.waited ?? { ms: max, stable: false, changed: false }) : { ms: min, stable: true, changed: false };
+    },
+    async elements() {
+      if (opts.elements === "fail") throw new Error("UI Automation timed out");
+      return (clicked && opts.opened) || (opts.elements ?? []);
+    },
+    ...(opts.texts
+      ? {
+          async texts() {
+            if (opts.texts === "fail") throw new Error("UI Automation timed out");
+            return opts.texts ?? [];
+          },
+        }
+      : {}),
+    ...(opts.ocr
+      ? {
+          async ocr() {
+            calls.push("ocr");
+            return opts.ocr ?? [];
+          },
+        }
+      : {}),
+    close() {},
+  };
+  return { calls, settles, driver };
+}
+
+function setup(opts: Opts & { available?: boolean } = {}) {
+  const { calls, settles, driver } = fakeDriver(opts);
+  const tool = computerTool({ driver: () => driver, available: () => opts.available ?? true });
+  const run = (input: unknown): Promise<ToolResult> => tool.execute(input, { signal: new AbortController().signal } as never);
+  return { calls, settles, run, tool };
+}
+
+const firstText = (r: ToolResult) => (typeof r.content === "string" ? r.content : (r.content[0] as { text: string }).text);
+const allText = (r: ToolResult) =>
+  typeof r.content === "string" ? r.content : r.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("\n");
+
+/** 屏幕坐标：Submit 的中心在 (100, 600)，截图里是 (50, 300) */
+const FORM: Element[] = [
+  { role: "edit", name: "Email", value: "ada@example.com", x: 40, y: 360, width: 600, height: 80 },
+  { role: "checkbox", name: "I agree", value: "", checked: false, x: 50, y: 520, width: 26, height: 28 },
+  { role: "button", name: "Submit", x: 40, y: 560, width: 120, height: 80 },
+  { role: "button", name: "1", disabled: true, x: 1000, y: 1000, width: 88, height: 88 },
+];
+
+describe("computer tool", () => {
+  test("is an exclusive external tool", () => {
+    const { tool } = setup();
+    expect(tool.effect).toBe("external");
+    expect(tool.concurrency).toBe("exclusive");
+  });
+
+  test("screenshot returns the downscaled image as a JPEG", async () => {
+    const { calls, run } = setup();
+    const r = await run({ action: "screenshot" });
+    expect(r.isError).toBeFalsy();
+    expect(firstText(r)).toBe("Screenshot. Screen now (1280x720):");
+    expect((r.content as { kind: string; source?: unknown }[])[1]).toMatchObject({ kind: "image", source: { type: "base64", media_type: "image/jpeg" } });
+    expect(calls).toEqual(["shot 1280 q80"]);
+  });
+
+  test("clicks map screenshot coordinates to the screen and return a new screenshot", async () => {
+    const { calls, run } = setup();
+    await run({ action: "screenshot" });
+    const r = await run({ action: "click", x: 100, y: 50, clicks: 2 });
+    expect(r.isError).toBeFalsy();
+    expect(firstText(r)).toBe("Done: clicked left x2 at (100, 50). Screen now (1280x720):");
+    expect(calls).toEqual(["shot 1280 q80", "click 200 100 left 2", "shot 1280 q80"]);
+  });
+
+  test("on a display left of the primary one, screenshot coordinates and element positions are offset by where it is", async () => {
+    // 这块显示器在虚拟桌面里从 (-2560, 0) 开始：控件和点击都是虚拟桌面的坐标，截图里的是这块显示器上的
+    const elements: Element[] = [{ role: "button", name: "OK", x: -2560 + 40, y: 560, width: 120, height: 80 }];
+    const { calls, run } = setup({ left: -2560, top: 0, elements });
+    const r = await run({ action: "screenshot" });
+    expect(allText(r)).toContain('[1] button "OK" at (50, 300)');
+    await run({ action: "click", x: 100, y: 50 });
+    await run({ action: "click", element: 1 });
+    expect(calls.filter((c) => c.startsWith("click"))).toEqual(["click -2360 100 left 1", "click -2460 600 left 1"]);
+  });
+
+  test("a click before any screenshot does nothing and hands over a screenshot", async () => {
+    const { calls, run } = setup();
+    const r = await run({ action: "click", x: 10, y: 10 });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toContain("Nothing was done yet");
+    expect(calls).toEqual(["shot 1280 q80"]);
+  });
+
+  test("coordinates outside the screenshot are rejected", async () => {
+    const { calls, run } = setup();
+    await run({ action: "screenshot" });
+    const r = await run({ action: "click", x: 1280, y: 10 });
+    expect(r.isError).toBe(true);
+    expect(calls).toEqual(["shot 1280 q80"]);
+  });
+
+  test("every screenshot lists the controls of the active window with their state", async () => {
+    const { run } = setup({ elements: FORM });
+    const r = await run({ action: "screenshot" });
+    expect((r.content as { kind: string }[]).map((b) => b.kind)).toEqual(["text", "image", "text"]);
+    expect(allText(r)).toContain(
+      [
+        "Elements in the active window (click one with element: <number>):",
+        '[1] edit "Email" = "ada@example.com" at (170, 200)',
+        '[2] checkbox "I agree" (unchecked) at (32, 267)',
+        '[3] button "Submit" at (50, 300)',
+        '[4] button "1" (disabled) at (522, 522)',
+      ].join("\n"),
+    );
+  });
+
+  test("the element list names the active window when it has a title", async () => {
+    const { run } = setup({ elements: FORM, title: "Sign up - Chrome" });
+    const r = await run({ action: "screenshot" });
+    expect(allText(r)).toContain('Elements in the active window "Sign up - Chrome" (click one with element: <number>):\n[1] edit "Email"');
+  });
+
+  test("explain turns element numbers and coordinates into the controls the model saw, for approval", async () => {
+    const { driver } = fakeDriver({ elements: FORM, title: "Sign up - Chrome" });
+    const tool = computerTool({ driver: () => driver });
+    await tool.firstLook(new AbortController().signal);
+    tool.viewed();
+    expect(tool.explain({ action: "click", element: 3 })).toBe('In the window "Sign up - Chrome":\nclick [3] button "Submit"\nThen take a screenshot.');
+    expect(
+      tool.explain({
+        actions: [
+          { action: "click", x: 50, y: 300 },
+          { action: "type", text: "hi" },
+          { action: "key", keys: "ctrl+s" },
+          { action: "drag", element: 1, to_x: 600, to_y: 10 },
+          { action: "click", element: 9, clicks: 2 },
+        ],
+      }),
+    ).toBe(
+      [
+        'In the window "Sign up - Chrome":',
+        '1. click (50, 300) on button "Submit"',
+        '2. type "hi"',
+        "3. press ctrl+s",
+        '4. drag [1] edit "Email" to (600, 10)',
+        "5. double-click element [9]",
+        "Then take a screenshot.",
+      ].join("\n"),
+    );
+    expect(tool.explain({ action: "screenshot" })).toBe("Take a screenshot (it is sent to the model provider).");
+    // 还没截过图：照原样说
+    expect(explainSteps({ action: "click", x: 5, y: 6 }, undefined)).toBe("In the active window:\nclick (5, 6)\nThen take a screenshot.");
+    const look: Look = { data: Buffer.from(""), mediaType: "image/jpeg", width: 2560, height: 1440, shotWidth: 1280, shotHeight: 720, elements: FORM };
+    expect(explainSteps({ action: "select", element: 1, option: "Red" }, look)).toBe('In the active window:\nselect "Red" in [1] edit "Email"\nThen take a screenshot.');
+  });
+
+  test("click and scroll can name an element instead of coordinates", async () => {
+    const { calls, run } = setup({ elements: FORM });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "click", element: 2 }, { action: "click", element: 3 }, { action: "scroll", element: 1, amount: 3 }] });
+    expect(r.isError).toBeFalsy();
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["click 63 534 left 1", "click 100 600 left 1", "scroll 340 400 3"]);
+    expect(firstText(r)).toBe('Done: clicked left on [2] checkbox "I agree", clicked left on [3] button "Submit", scrolled down 3 on [1] edit "Email". Screen now (1280x720):');
+  });
+
+  test("after an earlier step changed the page, a click by element number finds the element where it is now", async () => {
+    // 点了勾选框之后页面往下挪了 100 像素
+    const shifted = FORM.map((e) => ({ ...e, y: e.y + 100 }));
+    const { calls, run } = setup({ elements: FORM, opened: shifted });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "click", element: 2 }, { action: "click", element: 3 }] });
+    expect(r.isError).toBeFalsy();
+    // 第一个点击按截图里的位置，第二个按重读的位置
+    expect(calls.filter((c) => c.startsWith("click"))).toEqual(["click 63 534 left 1", "click 100 700 left 1"]);
+    expect(firstText(r)).toBe('Done: clicked left on [2] checkbox "I agree", clicked left on [3] button "Submit". Screen now (1280x720):');
+  });
+
+  test("an element that is gone after the earlier steps is not clicked, and the list stops there", async () => {
+    const { calls, run } = setup({ elements: FORM, opened: [FORM[0]!, FORM[1]!] });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "click", element: 2 }, { action: "click", element: 3 }, { action: "type", text: "x" }] });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toBe(
+      'Done: clicked left on [2] checkbox "I agree". Step 2 failed: [3] button "Submit" is no longer in the active window after the earlier steps, so it was not clicked. The steps after it were not run. Screen now (1280x720):',
+    );
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["click 63 534 left 1"]);
+  });
+
+  test("select opens a dropdown and clicks the choice in the same call", async () => {
+    const plan: Element = { role: "combobox", name: "Plan", value: "Free", x: 40, y: 200, width: 200, height: 40 };
+    const opened: Element[] = [
+      plan,
+      { role: "listitem", name: "Free", x: 40, y: 240, width: 200, height: 40 },
+      { role: "listitem", name: "Team", x: 40, y: 280, width: 200, height: 40 },
+      ...FORM,
+    ];
+    const { calls, run } = setup({ elements: [plan, ...FORM], opened });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "select", element: 1, option: "team" }, { action: "click", element: 4 }] });
+    expect(r.isError).toBeFalsy();
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["click 140 220 left 1", "click 140 300 left 1", "click 100 600 left 1"]);
+    expect(firstText(r)).toBe('Done: selected "Team" on [1] combobox "Plan", clicked left on [4] button "Submit". Screen now (1280x720):');
+  });
+
+  test("a choice that does not appear stops the list and hands back the open dropdown", async () => {
+    const plan: Element = { role: "combobox", name: "Plan", x: 40, y: 200, width: 200, height: 40 };
+    const opened: Element[] = [plan, { role: "listitem", name: "Free", x: 40, y: 240, width: 200, height: 40 }];
+    const { calls, run } = setup({ elements: [plan], opened });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "key", keys: "tab" }, { action: "select", element: 1, option: "Enterprise" }, { action: "key", keys: "enter" }] });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toBe(
+      'Done: pressed tab. Step 2 failed: no option "Enterprise" appeared after opening it; options visible: "Free". The steps after it were not run. Screen now (1280x720):',
+    );
+    expect(allText(r)).toContain('[2] listitem "Free"');
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["key tab", "click 140 220 left 1"]);
+  });
+
+  test("select needs an option", async () => {
+    const { calls, run } = setup({ elements: FORM });
+    await run({ action: "screenshot" });
+    const r = await run({ action: "select", element: 1 });
+    expect(firstText(r)).toBe("select needs option (the text of the choice)");
+    expect(calls).toEqual(["shot 1280 q80"]);
+  });
+
+  test("several calls in one reply all name elements in the screenshot the model saw", async () => {
+    const { calls, driver } = fakeDriver({ elements: FORM });
+    const tool = computerTool({ driver: () => driver });
+    const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never);
+    await run({ action: "screenshot" });
+    tool.viewed();
+    // 第一次点击之后控件的顺序变了（例如下拉框收起），第二个调用的 [3] 还是模型看到的 Submit
+    driver.elements = async () => [FORM[2]!, FORM[1]!, FORM[0]!];
+    await run({ action: "click", element: 2 });
+    await run({ action: "click", element: 3 });
+    expect(calls.filter((c) => c.startsWith("click"))).toEqual(["click 63 534 left 1", "click 100 600 left 1"]);
+    // 下一次请求之后按新的列表算
+    tool.viewed();
+    await run({ action: "click", element: 3 });
+    expect(calls.filter((c) => c.startsWith("click")).at(-1)).toBe("click 340 400 left 1");
+  });
+
+  test("the first look handed over with the task makes its element numbers usable right away", async () => {
+    const { calls, driver } = fakeDriver({ elements: FORM });
+    const tool = computerTool({ driver: () => driver });
+    const blocks = await tool.firstLook(new AbortController().signal);
+    expect(blocks.map((b) => b.kind)).toEqual(["text", "image", "text"]);
+    tool.viewed();
+    const r = await tool.execute({ action: "click", element: 3 }, { signal: new AbortController().signal } as never);
+    expect(r.isError).toBeFalsy();
+    expect(calls.filter((c) => c.startsWith("click"))).toEqual(["click 100 600 left 1"]);
+  });
+
+  test("element numbers must come from the latest list, and not together with coordinates", async () => {
+    const { calls, run } = setup({ elements: FORM });
+    await run({ action: "screenshot" });
+    expect(firstText(await run({ action: "click", element: 5 }))).toBe("element must be a number from the latest list (1..4)");
+    expect(firstText(await run({ action: "click", element: 0 }))).toContain("1..4");
+    expect(firstText(await run({ action: "click", element: 1, x: 3, y: 4 }))).toBe("give either element or x and y, not both");
+    expect(firstText(await run({ actions: [{ action: "key", keys: "a" }, { action: "click", element: 9 }] }))).toStartWith("step 2: ");
+    expect(calls).toEqual(["shot 1280 q80"]);
+  });
+
+  test("when the controls can not be read the screenshot still comes back, without a list", async () => {
+    const { run } = setup({ elements: "fail" });
+    const r = await run({ action: "screenshot" });
+    expect(r.isError).toBeFalsy();
+    expect((r.content as { kind: string }[]).map((b) => b.kind)).toEqual(["text", "image"]);
+    expect(firstText(await run({ action: "click", element: 1 }))).toContain("(1..0)");
+  });
+
+  test("drag from an element or point to another, move without clicking, and a long press", async () => {
+    const { calls, run } = setup({ elements: FORM });
+    await run({ action: "screenshot" });
+    const r = await run({
+      actions: [
+        { action: "drag", element: 2, to_element: 3 },
+        { action: "drag", x: 10, y: 20, to_x: 30, to_y: 40, button: "right" },
+        { action: "move", element: 3 },
+        { action: "click", x: 5, y: 5, ms: 800 },
+      ],
+    });
+    expect(r.isError).toBeFalsy();
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual([
+      "drag 63 534 100 600 left",
+      "drag 20 40 60 80 right",
+      "move 100 600",
+      "click 10 10 left 1 hold 800",
+    ]);
+    expect(firstText(r)).toBe(
+      'Done: dragged from [2] checkbox "I agree" to [3] button "Submit", dragged from (10, 20) to (30, 40), moved the mouse on [3] button "Submit", held left for 800 ms at (5, 5). Screen now (1280x720):',
+    );
+  });
+
+  test("a call that did a single click, key or drag ends with a note to batch the next steps", async () => {
+    const { driver } = fakeDriver({ elements: FORM });
+    const tool = computerTool({ driver: () => driver });
+    const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never);
+    const last = (r: ToolResult) => { const b = (r.content as Block[]).at(-1)!; return b.kind === "text" ? b.text : b.kind; };
+    await run({ action: "screenshot" });
+    tool.viewed();
+    const one = await run({ action: "click", element: 3 });
+    expect(last(one)).toBe(ONE_STEP_NOTE);
+    expect((one.content as Block[]).at(-1)!.trust).toBe("trusted");
+    // 同一次回复里的下一个调用：合起来不是单步
+    expect(last(await run({ action: "key", keys: "tab" }))).not.toBe(ONE_STEP_NOTE);
+    tool.viewed();
+    expect(last(await run({ actions: [{ action: "click", element: 1 }, { action: "click", element: 2 }] }))).not.toBe(ONE_STEP_NOTE);
+    tool.viewed();
+    expect(last(await run({ action: "scroll", element: 1, amount: 3 }))).not.toBe(ONE_STEP_NOTE);
+    tool.viewed();
+    expect(last(await run({ action: "wait", ms: 10 }))).not.toBe(ONE_STEP_NOTE);
+    tool.viewed();
+    expect(last(await run({ action: "drag", element: 1, to_element: 2 }))).toBe(ONE_STEP_NOTE);
+  });
+
+  test("drag needs a valid place to release, and a long press is one click within the limit", async () => {
+    const { calls, run } = setup({ elements: FORM });
+    await run({ action: "screenshot" });
+    expect(firstText(await run({ action: "drag", element: 1 }))).toBe("drag needs where to release: to_element, or to_x and to_y");
+    expect(firstText(await run({ action: "drag", element: 1, to_element: 9 }))).toBe("to_element must be a number from the latest list (1..4)");
+    expect(firstText(await run({ action: "drag", element: 1, to_x: 5000, to_y: 1 }))).toContain("give to_element, or to_x and to_y");
+    expect(firstText(await run({ action: "click", x: 1, y: 1, ms: 9000 }))).toContain("between 1 and 5000");
+    expect(firstText(await run({ action: "click", x: 1, y: 1, ms: 500, clicks: 2 }))).toBe("a long press (ms) is one click");
+    expect(calls).toEqual(["shot 1280 q80"]);
+  });
+
+  test("type, key and scroll", async () => {
+    const { calls, run } = setup();
+    await run({ action: "screenshot" });
+    await run({ action: "type", text: "hi\n" });
+    await run({ action: "key", keys: "ctrl+shift+t" });
+    await run({ action: "scroll", x: 10, y: 20, amount: -3 });
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["type hi\n", "key ctrl,shift,t", "scroll 20 40 -3"]);
+  });
+
+  test("scroll to the top or bottom", async () => {
+    const { calls, run } = setup();
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "scroll", x: 10, y: 20, to: "bottom" }, { action: "scroll", x: 10, y: 20, to: "top" }] });
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["scrollto 20 40 bottom", "scrollto 20 40 top"]);
+    expect(firstText(r)).toContain("scrolled to the bottom at (10, 20), scrolled to the top at (10, 20)");
+    // amount 和 to 一起给时按 to
+    calls.length = 0;
+    expect((await run({ action: "scroll", x: 10, y: 20, amount: 40, to: "bottom" })).isError).toBeFalsy();
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["scrollto 20 40 bottom"]);
+  });
+
+  test("after a scroll in a list, a click by number is not done", async () => {
+    const elements: Element[] = [{ role: "edit", name: "word", x: 0, y: 0, width: 20, height: 20 }];
+    const { calls, run } = setup({ elements });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "scroll", element: 1, to: "top" }, { action: "click", element: 1 }, { action: "type", text: "x" }] });
+    expect(firstText(r)).toContain("was not clicked");
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["scrollto 10 10 top"]);
+  });
+
+  test("scroll to with nothing scrollable there fails and stops the list", async () => {
+    const { calls, run } = setup({ scrollToFails: true });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "scroll", x: 10, y: 20, to: "bottom" }, { action: "key", keys: "enter" }] });
+    expect(firstText(r)).toContain("scroll by amount instead");
+    expect(calls.some((c) => c.startsWith("key"))).toBe(false);
+  });
+
+  test("bad arguments are rejected before touching the screen", async () => {
+    const { calls, run } = setup();
+    for (const input of [{}, { action: "drag" }, { action: "type" }, { action: "key", keys: "ctrl+nope" }, { action: "click", x: 1, y: 1, clicks: 4 }, { action: "scroll", x: 1, y: 1 }, { action: "scroll", x: 1, y: 1, to: "middle" }, { action: "wait", ms: 20_000 }, { actions: [] }, { action: "key", keys: "a", actions: [{ action: "key", keys: "b" }] }, { actions: [{ action: "screenshot" }] }]) {
+      expect((await run(input)).isError).toBe(true);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  test("a list of actions runs in order and returns one screenshot at the end", async () => {
+    const { calls, run } = setup();
+    const r = await run({
+      actions: [
+        { action: "key", keys: "win" },
+        { action: "type", text: "notepad" },
+        { action: "key", keys: "enter" },
+        { action: "wait", ms: 1 },
+        { action: "type", text: "hello" },
+      ],
+    });
+    expect(r.isError).toBeFalsy();
+    expect(firstText(r)).toBe("Done: pressed win, typed 7 characters, pressed enter, waited 1 ms, typed 5 characters. Screen now (1280x720):");
+    expect(calls).toEqual(["key meta", "type notepad", "key enter", "type hello", "shot 1280 q80"]);
+  });
+
+  test("action \"actions\" next to the list is taken as the list; without a list it is an error", async () => {
+    const { calls, run } = setup();
+    const r = await run({ action: "actions", actions: [{ action: "type", text: "hi" }, { action: "key", keys: "enter" }] });
+    expect(r.isError).toBeFalsy();
+    expect(calls).toEqual(["type hi", "key enter", "shot 1280 q80"]);
+    expect((await run({ action: "actions" })).isError).toBe(true);
+  });
+
+  test("the list given as steps (sensenova) is taken as actions; both at once is an error", async () => {
+    const { calls, run } = setup();
+    const r = await run({ action: "actions", steps: [{ action: "type", text: "hi" }, { action: "key", keys: "enter" }] });
+    expect(r.isError).toBeFalsy();
+    expect(calls).toEqual(["type hi", "key enter", "shot 1280 q80"]);
+    expect((await run({ steps: [{ action: "type", text: "a" }], actions: [{ action: "type", text: "b" }] })).isError).toBe(true);
+    expect(describeSteps({ action: "actions", steps: [{ action: "click", element: 3 }, { action: "type", text: "x" }] })).toBe('click [3] → type "x"');
+  });
+
+  test("every step waits for the window to settle; a wait ends once a new window has appeared and settled", async () => {
+    const { settles, run } = setup({ waited: { ms: 700, stable: true, changed: true } });
+    const r = await run({ actions: [{ action: "key", keys: "win" }, { action: "wait", ms: 2000 }, { action: "type", text: "x" }] });
+    expect(r.isError).toBeFalsy();
+    // wait 只认这次调用开始时的前台窗口（42）以外的新窗口
+    expect(settles).toEqual(["300 1500 false", "0 2000 true avoid 42", "300 1500 false"]);
+    expect(firstText(r)).toBe("Done: pressed win, waited 700 ms (until a new window appeared and settled), typed 1 characters. Screen now (1280x720):");
+  });
+
+  test("when the screen can not be watched it falls back to fixed waits", async () => {
+    const { calls, run } = setup({ settleFails: true });
+    const t = performance.now();
+    const r = await run({ actions: [{ action: "key", keys: "enter" }, { action: "wait", ms: 50 }] });
+    expect(r.isError).toBeFalsy();
+    expect(performance.now() - t).toBeGreaterThanOrEqual(340);
+    expect(firstText(r)).toBe("Done: pressed enter, waited 50 ms. Screen now (1280x720):");
+    expect(calls).toEqual(["key enter", "shot 1280 q80"]);
+  });
+
+  test("a bad step rejects the whole list before anything runs", async () => {
+    const { calls, run } = setup();
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "type", text: "a" }, { action: "click", x: 5000, y: 1 }] });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toContain("step 2:");
+    const r2 = await run({ actions: [{ action: "type", text: "a" }, { action: "key", keys: "nope" }] });
+    expect(firstText(r2)).toBe("step 2: unknown keys: nope");
+    expect(calls).toEqual(["shot 1280 q80"]);
+  });
+
+  test("stopping in the middle of a list says what was done", async () => {
+    const { calls, run } = setup({ stopOnType: true });
+    const r = await run({ actions: [{ action: "key", keys: "win" }, { action: "type", text: "x" }, { action: "key", keys: "enter" }] });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toContain("Done before that: pressed win.");
+    expect(calls).toEqual(["key meta"]);
+  });
+
+  test("the user moving the mouse to the corner stops it", async () => {
+    const { run } = setup({ stop: true });
+    await run({ action: "screenshot" });
+    const r = await run({ action: "click", x: 1, y: 1 });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toContain("The user stopped computer use");
+  });
+
+  test("does nothing when the model cannot see images", async () => {
+    const { calls, run } = setup({ available: false });
+    expect((await run({ action: "screenshot" })).isError).toBe(true);
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("elideOldLooks", () => {
+  // 真的工具结果：每次调用一个 tool_result，内容是 computer 交回的块
+  async function history(n: number, input: Record<string, unknown> = { action: "wait", ms: 1 }, texts?: string[]): Promise<Message[]> {
+    const { run } = setup({ elements: FORM, ...(texts ? { texts } : {}) });
+    const out: Message[] = [];
+    await run({ action: "screenshot" });
+    for (let i = 0; i < n; i++) {
+      const r = await run(input);
+      const id = `t${i}`;
+      out.push(
+        { role: "assistant", content: [{ kind: "tool_use", id, name: "computer", input: { action: "wait", ms: 1 }, origin: { by: "model", provider: "test", model: "test" }, trust: "trusted" }] },
+        { role: "user", content: [{ kind: "tool_result", toolUseId: id, content: r.content as Block[], isError: false, origin: { by: "tool", name: "computer" }, trust: "untrusted" }] },
+      );
+    }
+    return out;
+  }
+  const kinds = (m: Message) => (m.content[0] as { content: Block[] }).content.map((b) => (b.kind === "text" ? b.text.split(/[\s:]/)[0] : b.kind));
+
+  test("the text of the most recent removed screens stays, without the screenshot and the numbered list", async () => {
+    const after = elideOldLooks(await history(4, undefined, ["Tom: Lunch on Friday?", "You: Sounds good."]), 2, 1);
+    const results = after.filter((m) => m.role === "user").map((m) => (m.content[0] as { content: Block[] }).content);
+    expect(results.map((c) => c.map((b) => (b.kind === "text" ? b.text.split(/[\s:]/)[0] : b.kind)))).toEqual([
+      ["Done", "(older"],
+      ["Done", "(older"],
+      ["Done", "image", "Elements"],
+      ["Done", "image", "Elements"],
+    ]);
+    expect((results[0]!.at(-1) as { text: string }).text).toBe("(older screenshot and element list removed; only what you wrote in your replies is left of it)");
+    expect((results[1]!.at(-1) as { text: string }).text).toBe(
+      "(older screenshot and element list removed; the text that screen showed:)\nTom: Lunch on Friday?\nYou: Sounds good.",
+    );
+    // 留下的文字和原来的列表一样是屏幕上的内容，不可信
+    expect(results[1]!.at(-1)!.trust).toBe("untrusted");
+  });
+
+  test("only the latest results keep their screenshot and element list; older ones keep what was done", async () => {
+    const before = await history(4);
+    const after = elideOldLooks(before, 2);
+    expect(after.filter((m) => m.role === "user").map(kinds)).toEqual([
+      ["Done", "(older"],
+      ["Done", "(older"],
+      ["Done", "image", "Elements"],
+      ["Done", "image", "Elements"],
+    ]);
+    // 模型的块原样留着，日志里的消息没有被改
+    expect(after.filter((m) => m.role === "assistant")).toEqual(before.filter((m) => m.role === "assistant"));
+    expect(kinds(before[1]!)).toEqual(["Done", "image", "Elements"]);
+  });
+
+  test("of several calls in one reply only the last keeps its screenshot", async () => {
+    const h = await history(3);
+    // 后两次调用放进同一次回复
+    const merged: Message[] = [
+      ...h.slice(0, 2),
+      { role: "assistant", content: [...h[2]!.content, ...h[4]!.content] },
+      { role: "user", content: [...h[3]!.content, ...h[5]!.content] },
+    ];
+    const after = elideOldLooks(merged, 2);
+    const results = (m: Message) => m.content.map((b) => (b as { content: Block[] }).content.map((c) => (c.kind === "text" ? c.text.split(/[\s:]/)[0] : c.kind)));
+    expect(results(after[1]!)).toEqual([["Done", "image", "Elements"]]);
+    expect(results(after[3]!)).toEqual([["Done", "(older"], ["Done", "image", "Elements"]]);
+  });
+
+  test("the look handed over with the task is omitted like the others", async () => {
+    const { driver } = fakeDriver({ elements: FORM });
+    const look = await computerTool({ driver: () => driver }).firstLook(new AbortController().signal);
+    const task: Message = { role: "user", content: [{ kind: "text", text: "do it", origin: { by: "runtime" }, trust: "trusted" }, ...look] };
+    const after = elideOldLooks([task, ...(await history(2))], 2);
+    expect(after[0]!.content.map((b) => (b.kind === "text" ? b.text.split(/[\s:]/)[0] : b.kind))).toEqual(["do", "The", "(older"]);
+    expect(elideOldLooks([task, ...(await history(1))], 2)[0]).toBe(task);
+  });
+
+  test("the note after a single step goes with the older screenshots", async () => {
+    const after = elideOldLooks(await history(3, { action: "key", keys: "tab" }), 2);
+    expect(after.filter((m) => m.role === "user").map(kinds)).toEqual([
+      ["Done", "(older"],
+      ["Done", "image", "Elements", "That"],
+      ["Done", "image", "Elements", "That"],
+    ]);
+  });
+
+  test("returns the same messages when there is nothing to omit", async () => {
+    const before = await history(2);
+    expect(elideOldLooks(before, 2)).toBe(before);
+  });
+});
+
+describe("visible text", () => {
+  const at = { x: 0, y: 0, width: 10, height: 10 };
+  test("drops text that is an element's name or value, and repeats; keeps text that is only part of one; squashes white space", () => {
+    const els: Element[] = [
+      { role: "button", name: "Send", ...at },
+      { role: "listitem", name: "Project Falcon\nRavi: I'll share the agenda", ...at },
+      { role: "edit", name: "Message", value: "draft text", ...at },
+    ];
+    const texts = ["Project Falcon", "Send", "draft  text", "Ravi: moved to\n 2:10 PM", "Ravi: moved to 2:10 PM", "  ", "Sara: Got it"];
+    expect(visibleText(texts, els)).toEqual(["Project Falcon", "Ravi: moved to 2:10 PM", "Sara: Got it"]);
+  });
+
+  test("goes after the element list in the same block, so it is omitted with it", async () => {
+    const { driver } = fakeDriver({ elements: [{ role: "button", name: "Send", ...at }], texts: ["Ravi: moved to 2:10 PM", "Send"] });
+    const look = await computerTool({ driver: () => driver }).firstLook(new AbortController().signal);
+    const list = look.filter((b) => b.kind === "text" && b.text.startsWith("Elements"));
+    expect(list).toHaveLength(1);
+    const t = (list[0] as Extract<Block, { kind: "text" }>).text;
+    expect(t).toContain('[1] button "Send"');
+    expect(t.split("\n").slice(-2)).toEqual(["Text in the window, top to bottom (to read; not clickable by number):", "Ravi: moved to 2:10 PM"]);
+  });
+
+  test("a driver that cannot read text still gives the element list; text alone still gets the block", async () => {
+    const failing = fakeDriver({ elements: [{ role: "button", name: "Send", ...at }], texts: "fail" }).driver;
+    const a = await computerTool({ driver: () => failing }).firstLook(new AbortController().signal);
+    expect(a.some((b) => b.kind === "text" && b.text.startsWith("Elements") && !b.text.includes("Text in the window"))).toBe(true);
+    const only = fakeDriver({ texts: ["Hello"] }).driver;
+    const b = await computerTool({ driver: () => only }).firstLook(new AbortController().signal);
+    expect(b.some((x) => x.kind === "text" && x.text.startsWith("Elements") && x.text.endsWith("not clickable by number):\nHello"))).toBe(true);
+  });
+});
+
+describe("fitText", () => {
+  const filler = (i: number) => `Paragraph ${i}. This text is here only to make the page long. Nothing in it matters for the task; keep scrolling.`;
+  test("text that fits is left alone", () => {
+    expect(fitText(["a", "b"], 100)).toEqual(["a", "b"]);
+  });
+  test("past the limit every line is clipped to the same length, so a short line after many long ones is still there", () => {
+    const texts = [...Array.from({ length: 16 }, (_, i) => filler(45 + i)), "The secret word is saddle.", ...Array.from({ length: 6 }, (_, i) => filler(i + 1))];
+    const out = fitText(texts, 1500);
+    expect(out).toHaveLength(texts.length);
+    expect(out).toContain("The secret word is saddle.");
+    expect(out.join("\n").length).toBeLessThanOrEqual(1500);
+    expect(out[0]!.endsWith("…")).toBe(true);
+    expect(out[0]!.startsWith("Paragraph 45. This text is here")).toBe(true);
+  });
+  test("when even short lines do not fit, the rest is dropped with a note", () => {
+    const out = fitText(Array.from({ length: 100 }, (_, i) => filler(i)), 1500);
+    expect(out.at(-1)).toMatch(/^\(\d+ more lines below, not shown\)$/);
+    expect(out.slice(0, -1).every((l) => l.length <= 40)).toBe(true);
+  });
+});
+
+describe("OCR", () => {
+  const at = { x: 0, y: 0, width: 10, height: 10 };
+  const shot = { width: 2560, height: 1440, shotWidth: 1280, shotHeight: 720 };
+  test("parses lines with their position and UTF-8 text", () => {
+    const b = (t: string) => Buffer.from(t, "utf8").toString("base64");
+    expect(parseOcr(`OK 10|20|100|16|${b("评审会 3:10 PM")} 5|50|40|16|${b("Mei")}`)).toEqual([
+      { text: "评审会 3:10 PM", x: 10, y: 20, width: 100, height: 16 },
+      { text: "Mei", x: 5, y: 50, width: 40, height: 16 },
+    ]);
+    expect(parseOcr("OK")).toEqual([]);
+  });
+
+  test("a window is blind when UI Automation gives no text and fewer than 3 named elements", () => {
+    expect(blind([], [])).toBe(true);
+    expect(blind([{ role: "pane", name: "", ...at }, { role: "button", name: "Close", ...at }, { role: "button", name: "Minimize", ...at }], [])).toBe(true);
+    expect(blind([{ role: "button", name: "A", ...at }, { role: "button", name: "B", ...at }, { role: "edit", name: "", value: "x", ...at }], [])).toBe(false);
+    expect(blind([], ["Hello"])).toBe(false);
+  });
+
+  test("lines go top to bottom and left to right within a row, in screenshot coordinates, with no spaces between Chinese characters", () => {
+    const lines: OcrLine[] = [
+      { text: "群 聊 消 息", x: 1000, y: 400, width: 200, height: 20 },
+      { text: "Mei Chen", x: 100, y: 200, width: 120, height: 20 },
+      { text: "10:21", x: 600, y: 204, width: 60, height: 20 },
+      { text: "评 审 会 改 到 3:10 PM ， 好 吗", x: 1000, y: 300, width: 400, height: 20 },
+      { text: "0", x: 50, y: 300, width: 20, height: 20 },
+      { text: "O", x: 50, y: 500, width: 20, height: 20 },
+    ];
+    expect(ocrText(lines, shot)).toEqual(["Mei Chen @ (80, 105)", "10:21 @ (315, 107)", "评审会改到 3:10 PM，好吗 @ (600, 155)", "群聊消息 @ (550, 205)"]);
+    // 一个汉字是一条消息，留着；一个字母、数字是图标被认成了字，去掉
+    expect(ocrText([{ text: "好", x: 0, y: 0, width: 20, height: 20 }, { text: "0", x: 0, y: 40, width: 20, height: 20 }], shot)).toEqual(["好 @ (5, 5)"]);
+  });
+
+  test("a blind window gets the OCR text after the element list; a window UI Automation can read is not OCR'd", async () => {
+    const ocr: OcrLine[] = [{ text: "Mei Chen", x: 100, y: 200, width: 120, height: 20 }];
+    const wx = fakeDriver({ elements: [{ role: "pane", name: "", ...at }], texts: [], ocr });
+    const look = await computerTool({ driver: () => wx.driver }).firstLook(new AbortController().signal);
+    const t = look.flatMap((b) => (b.kind === "text" && b.text.startsWith("Elements") ? [b.text] : [])).join("");
+    expect(t.endsWith(`not clickable by number):
+${OCR_NOTE}
+Mei Chen @ (80, 105)`)).toBe(true);
+    const web = fakeDriver({ elements: [{ role: "button", name: "Send", ...at }], texts: ["Ravi: moved to 2:10 PM"], ocr });
+    await computerTool({ driver: () => web.driver }).firstLook(new AbortController().signal);
+    expect(web.calls).not.toContain("ocr");
+  });
+});
+
+describe("findOption", () => {
+  const at = { x: 0, y: 0, width: 10, height: 10 };
+  test("an exact name first, then the only name containing it; list items before other roles", () => {
+    const els: Element[] = [
+      { role: "combobox", name: "Team", ...at },
+      { role: "text", name: "Team", ...at },
+      { role: "listitem", name: "Team", ...at, y: 5 },
+      { role: "listitem", name: "Team plus", ...at },
+      { role: "listitem", name: "Enterprise (annual)", ...at },
+    ];
+    expect(findOption(els, " team ")).toMatchObject({ role: "listitem", y: 5 });
+    expect(findOption(els, "enterprise")).toMatchObject({ name: "Enterprise (annual)" });
+    expect(findOption(els, "e")).toBe('no option "e" appeared after opening it; options visible: "Team", "Team plus", "Enterprise (annual)"');
+  });
+});
+
+describe("relocate", () => {
+  const cell = (x: number, y: number): Element => ({ role: "button", name: "", x, y, width: 100, height: 100 });
+  test("the same role and name nearest to where it was; unnamed ones must cover the old centre", () => {
+    const old: Element = { role: "button", name: "3", x: 100, y: 100, width: 40, height: 40 };
+    const near = { ...old, x: 130 };
+    expect(relocate(old, [{ ...old, x: 900 }, near, { ...old, role: "link", x: 100 }])).toBe(near);
+    expect(relocate(old, [{ ...old, name: "4" }])).toBeUndefined();
+    const grid = [cell(0, 0), cell(100, 0), cell(200, 0)];
+    expect(relocate(cell(100, 0), grid)).toBe(grid[1]);
+    expect(relocate(cell(100, 300), grid)).toBeUndefined();
+  });
+});
+
+describe("parseKeys", () => {
+  test("names, letters, digits and function keys", () => {
+    expect(parseKeys("enter")).toEqual(["enter"]);
+    expect(parseKeys("Ctrl+C")).toEqual(["ctrl", "c"]);
+    expect(parseKeys("alt+f4")).toEqual(["alt", "f4"]);
+    expect(parseKeys("f24")).toEqual(["f24"]);
+    expect(parseKeys("ctrl+")).toBeUndefined();
+    expect(parseKeys("f25")).toBeUndefined();
+  });
+
+  test("win, cmd and super are the same meta key; option is alt", () => {
+    for (const k of ["win+1", "cmd+1", "super+1", "command+1"]) expect(parseKeys(k)).toEqual(["meta", "1"]);
+    expect(parseKeys("option+return")).toEqual(["alt", "enter"]);
+  });
+
+  test("plus, minus and other punctuation keys", () => {
+    expect(parseKeys("ctrl+plus")).toEqual(["ctrl", "plus"]);
+    expect(parseKeys("ctrl++")).toEqual(["ctrl", "plus"]);
+    expect(parseKeys("ctrl+=")).toEqual(["ctrl", "plus"]);
+    expect(parseKeys("ctrl+-")).toEqual(["ctrl", "minus"]);
+    expect(parseKeys("ctrl+minus")).toEqual(["ctrl", "minus"]);
+    expect(parseKeys("ctrl+0")).toEqual(["ctrl", "0"]);
+    expect(parseKeys("*")).toEqual(["multiply"]);
+    expect(parseKeys("ctrl+/")).toEqual(["ctrl", "slash"]);
+  });
+
+  test("Windows virtual key codes", () => {
+    const vks = (combo: string) => parseKeys(combo)!.map(virtualKey);
+    expect(vks("enter")).toEqual([0x0d]);
+    expect(vks("Ctrl+C")).toEqual([0x11, 0x43]);
+    expect(vks("alt+f4")).toEqual([0x12, 0x73]);
+    expect(vks("f24")).toEqual([0x87]);
+    expect(vks("win+1")).toEqual([0x5b, 0x31]);
+    expect(vks("ctrl++")).toEqual([0x11, 0xbb]);
+    expect(vks("ctrl+-")).toEqual([0x11, 0xbd]);
+    expect(vks("*")).toEqual([0x6a]);
+    expect(vks("ctrl+/")).toEqual([0x11, 0xbf]);
+  });
+
+  test("every key name has a key on macOS and Linux", () => {
+    // 字母、数字、f1–f24 之外的名字（driver.ts 的键名）都要在两个辅助进程的表里
+    const names = ["ctrl", "shift", "alt", "meta", "enter", "tab", "esc", "backspace", "delete", "space", "up", "down", "left", "right",
+      "home", "end", "pageup", "pagedown", "insert", "plus", "minus", "comma", "period", "slash", "multiply"];
+    for (const n of names) {
+      expect(parseKeys(n)).toEqual([n]);
+      expect(MACOS_SOURCE).toContain(`"${n}": `);
+      expect(LINUX_SOURCE).toContain(`"${n}": `);
+    }
+    for (const c of "abcdefghijklmnopqrstuvwxyz0123456789") expect(MACOS_SOURCE).toContain(`"${c}": `);
+    for (let f = 1; f <= 20; f++) expect(MACOS_SOURCE).toContain(`"f${f}": `);
+  });
+});
+
+describe("platforms", () => {
+  test("the Windows hints are the text the bench was run with", () => {
+    expect(HINTS.windows.example).toBe("[{action:key, keys:win}, {action:type, text:notepad}, {action:key, keys:enter}, {action:wait, ms:1500}, {action:type, text:hello}]");
+  });
+
+  test("the tool description follows the platform", () => {
+    const d = (platform?: "windows" | "macos" | "linux") => computerTool({ driver: () => ({}) as Driver, platform }).description;
+    expect(d()).toBe(d("windows"));
+    expect(d("windows")).toContain("keys:win}");
+    expect(d("macos")).toContain("keys:cmd+space}");
+    expect(d("macos")).toContain("cmd+up and cmd+down move the caret");
+    expect(d("linux")).toContain("keys:super}");
+  });
+
+  test("the Linux helper is valid Python", () => {
+    // Windows 上的 python3 可能是应用商店的占位程序，跑不起来：挑一个能跑的，都没有就跳过
+    const py = ["python3", "python"].find((p) => Bun.which(p) && Bun.spawnSync([p, "--version"]).exitCode === 0);
+    if (!py) return;
+    const r = Bun.spawnSync([py, "-c", "import ast, sys; ast.parse(sys.stdin.read())"], { stdin: Buffer.from(LINUX_SOURCE) });
+    expect(r.stderr.toString()).toBe("");
+    expect(r.exitCode).toBe(0);
+  });
+});
+
+describe("elements", () => {
+  test("parse the helper's reply", () => {
+    const b64 = (t: string) => Buffer.from(t, "utf8").toString("base64");
+    const reply = `OK edit|10|20|300|40|v|${b64("名字")}|${b64("Ada")} checkbox|5|6|13|14|c|${b64("I agree")}| button|1|2|3|4|d|| listitem|0|0|9|9|s|${b64("a|b c")}| document|0|0|800|600||${b64("Page")}||37.5,20`;
+    expect(parseElements(reply)).toEqual([
+      { role: "edit", name: "名字", value: "Ada", x: 10, y: 20, width: 300, height: 40 },
+      { role: "checkbox", name: "I agree", checked: true, x: 5, y: 6, width: 13, height: 14 },
+      { role: "button", name: "", disabled: true, x: 1, y: 2, width: 3, height: 4 },
+      { role: "listitem", name: "a|b c", selected: true, x: 0, y: 0, width: 9, height: 9 },
+      { role: "document", name: "Page", scroll: { percent: 37.5, view: 20 }, x: 0, y: 0, width: 800, height: 600 },
+    ]);
+    expect(parseElements("OK")).toEqual([]);
+    // 读不到一屏占多少时是 -1
+    expect(parseElements(`OK list|0|0|9|9||||40,-1`)[0]!.scroll).toEqual({ percent: 40 });
+  });
+
+  test("long names and values are cut, and a value equal to the name is not repeated", () => {
+    const shot = { data: Buffer.from(""), mediaType: "image/png" as const, width: 100, height: 100, shotWidth: 100, shotHeight: 100 };
+    const line = describeElement({ role: "combobox", name: "x".repeat(70), value: "x".repeat(70), x: 0, y: 0, width: 10, height: 10 }, 7, shot);
+    expect(line).toBe(`[7] combobox "${"x".repeat(60)}…" at (5, 5)`);
+  });
+
+  test("a document shows the start of its text, with line endings made the same as the name's", () => {
+    const shot = { data: Buffer.from(""), mediaType: "image/png" as const, width: 100, height: 100, shotWidth: 100, shotHeight: 100 };
+    const doc = (name: string, value: string) => describeElement({ role: "document", name, value, x: 0, y: 0, width: 100, height: 100 }, 1, shot);
+    expect(doc("Text editor", "hello\r\nworld\r")).toBe(`[1] document "Text editor" = "hello\\nworld" at (50, 50)`);
+    // 富文本框的名字就是内容，换行写法不同也不重复
+    expect(doc("hello\r\nworld", "hello\rworld\r")).toBe(`[1] document "hello\\nworld" at (50, 50)`);
+    // 空的文档也写出来：看得出还没打字
+    expect(doc("Text editor", "")).toBe(`[1] document "Text editor" = "" at (50, 50)`);
+    // 比别的控件的内容长（200 个字符）
+    expect(doc("Text editor", "y".repeat(250))).toBe(`[1] document "Text editor" = "${"y".repeat(200)}…" at (50, 50)`);
+  });
+
+  test("a scrollable area says how far it is scrolled", () => {
+    const shot = { data: Buffer.from(""), mediaType: "image/png" as const, width: 100, height: 100, shotWidth: 100, shotHeight: 100 };
+    const at = (percent: number, view: number) =>
+      describeElement({ role: "document", name: "Page", scroll: { percent, view }, x: 0, y: 0, width: 100, height: 100 }, 1, shot);
+    expect(at(0, 12.3)).toBe(`[1] document "Page" (scrolled to the top, 12% of the content fits on screen) at (50, 50)`);
+    expect(at(37.5, 20)).toBe(`[1] document "Page" (scrolled 38% down, 20% of the content fits on screen) at (50, 50)`);
+    expect(at(100, 0.2)).toBe(`[1] document "Page" (scrolled to the bottom, 1% of the content fits on screen) at (50, 50)`);
+    // macOS、Linux 有时读不到一屏占多少
+    expect(describeElement({ role: "list", name: "", scroll: { percent: 50 }, x: 0, y: 0, width: 100, height: 100 }, 2, shot)).toBe(`[2] list (scrolled 50% down) at (50, 50)`);
+  });
+});
+
+describe("code", () => {
+  test("a script looks, loops and acts in one call, and its log and value come back with one screenshot", async () => {
+    const { calls, run } = setup({ elements: FORM, texts: ["Welcome", "The word is: plum"] });
+    const r = await run({
+      code: `const l = await look();
+log("elements", l.elements.length);
+const box = l.elements.find((e) => e.name === "I agree");
+await act([{ action: "click", element: box.n }, { action: "type", text: "hi" }]);
+return l.text.find((t) => t.startsWith("The word"));`,
+    });
+    expect(r.isError).toBeFalsy();
+    const t = allText(r);
+    expect(t).toContain("The script finished.");
+    expect(t).toContain("Its log:\nelements 4");
+    expect(t).toContain("It returned: The word is: plum");
+    expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["click 63 534 left 1", "type hi"]);
+    // look() 不发图，最后截一张
+    expect((r.content as Block[]).filter((b) => b.kind === "image")).toHaveLength(1);
+  });
+
+  test("look() gives screenshot coordinates of element centers", async () => {
+    const { run } = setup({ elements: FORM });
+    const r = await run({ code: "const l = await look(); return l.elements[2];" });
+    expect(allText(r)).toContain('It returned: {"n":3,"role":"button","name":"Submit","x":50,"y":300}');
+  });
+
+  test("a failed step throws into the script, which can catch it", async () => {
+    const { run } = setup({ elements: FORM });
+    const r = await run({ code: `await look(); try { await act({ action: "click", element: 99 }); } catch (e) { return "caught: " + e.message; }` });
+    expect(r.isError).toBeFalsy();
+    expect(allText(r)).toContain("caught: element must be a number from the latest look() (1..4)");
+  });
+
+  test("after a scroll, clicking by number needs a new look()", async () => {
+    const scrolling: Element[] = [{ role: "document", name: "Page", scroll: { percent: 0 }, x: 0, y: 0, width: 2000, height: 1200 }, ...FORM];
+    const { calls, run } = setup({ elements: scrolling });
+    const r = await run({
+      code: `await look();
+await act({ action: "scroll", element: 1, amount: 5 });
+try { await act({ action: "click", element: 4 }); } catch (e) { log(e.message); }
+await look();
+await act({ action: "click", element: 4 });`,
+    });
+    expect(allText(r)).toContain("Call look() for the current numbers");
+    expect(calls.filter((c) => c.startsWith("click"))).toEqual(["click 100 600 left 1"]);
+  });
+
+  test("an uncaught error, a syntax error and a timeout-free script report a failure", async () => {
+    const { run } = setup({ elements: FORM });
+    const a = await run({ code: `throw new Error("nope")` });
+    expect(a.isError).toBe(true);
+    expect(firstText(a)).toContain("The script failed: nope.");
+    const b = await run({ code: `this is not js` });
+    expect(b.isError).toBe(true);
+    expect(firstText(b)).toContain("SyntaxError");
+  });
+
+  test("the script cannot reach the host: no process, require, fetch or eval", async () => {
+    const { run } = setup();
+    const r = await run({
+      code: `const out = [typeof process, typeof require, typeof fetch, typeof Bun, typeof setTimeout];
+try { (() => {}).constructor("return process")(); out.push("eval ok"); } catch (e) { out.push(e.name); }
+try { look.constructor("return 1")(); out.push("eval ok"); } catch (e) { out.push(e.name); }
+return out.join(",");`,
+    });
+    expect(allText(r)).toContain("It returned: undefined,undefined,undefined,undefined,undefined,EvalError,EvalError");
+  });
+
+  test("the emergency stop ends the script", async () => {
+    const { calls, run } = setup({ stopOnType: true, elements: FORM });
+    const r = await run({ code: `await act({ action: "type", text: "a" }); await act({ action: "type", text: "b" });` });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toContain("The user stopped computer use");
+    expect(calls.filter((c) => c.startsWith("type"))).toEqual([]);
+  });
+
+  test("a script that never ends is stopped when the call is cancelled", async () => {
+    const { driver } = fakeDriver();
+    const tool = computerTool({ driver: () => driver });
+    const ac = new AbortController();
+    const p = tool.execute({ code: "while (true) {}" }, { signal: ac.signal } as never);
+    setTimeout(() => ac.abort(new Error("cancelled")), 200);
+    await expect(p).rejects.toThrow("cancelled");
+  });
+
+  test("code goes alone, and is explained with its source", () => {
+    expect(explainSteps({ code: "await act({action: 'key', keys: 'enter'})", title: "press enter" }, undefined)).toContain("Run this script (\"press enter\")");
+    expect(describeSteps({ code: "x", title: "find the word" })).toBe('script "find the word"');
+  });
+
+  test("a script that gives nothing back is told to return or log", async () => {
+    const { run } = setup({ elements: FORM });
+    const r = await run({ code: `const l = await look(); l.title;` });
+    expect(firstText(r)).toContain("Nothing came back from it: the value of the last line is not returned; use return or log().");
+  });
+
+  test("code with action is refused", async () => {
+    const { run } = setup();
+    const r = await run({ code: "return 1", action: "screenshot" });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toBe("give exactly one of action, actions or code");
+  });
+});

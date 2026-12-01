@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { appendFile, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { readAll, Runtime, type Block, type LogEvent, type Provider, type Tool } from "uncarved";
@@ -263,4 +263,57 @@ test("一批里的 seq 不连续时整批拒绝，什么都不写", async () => 
   expect(await readAll(store, "s1")).toEqual([]);
   await store.append("s1", [ev(1), ev(2)]);
   expect((await readAll(store, "s1")).map((e) => e.seq)).toEqual([1, 2]);
+});
+
+/** 一个带图片块的事件：data 是规范的 base64 */
+const withImage = (seq: number, bytes: Buffer, media = "image/jpeg"): LogEvent => ({
+  ...ev(seq),
+  data: { content: [{ kind: "text", text: "shot" }, { kind: "image", source: { type: "base64", media_type: media, data: bytes.toString("base64") }, trust: "untrusted" }] },
+});
+
+test("大块的 base64 存成单独的文件，行里只留文件名；读出的事件和写入的逐字节一样", async () => {
+  const store = new JsonlLogStore(dir, { blobMinChars: 100 });
+  const big = Buffer.alloc(3000, 7);
+  const small = Buffer.from("tiny");
+  const events = [withImage(1, big), withImage(2, small), withImage(3, big, "image/png")];
+  await store.append("s1", events);
+
+  const text = await readFile(path.join(dir, "s1.jsonl"), "utf8");
+  expect(text).not.toContain(big.toString("base64"));
+  expect(text).toContain(small.toString("base64"));
+  // 键的位置不变：data 原来在 media_type 之后
+  expect(text).toMatch(/"media_type":"image\/jpeg","\$blob":"[0-9a-f]{64}\.jpg"/);
+  const files = await readdir(path.join(dir, "blobs"));
+  // 内容一样的只按扩展名分开（jpg、png 各一份），不写临时文件
+  expect(files.sort()).toEqual(expect.arrayContaining([expect.stringMatching(/\.jpg$/), expect.stringMatching(/\.png$/)]));
+  expect(files).toHaveLength(2);
+  expect(await readFile(path.join(dir, "blobs", files.find((f) => f.endsWith(".jpg"))!))).toEqual(big);
+
+  const back = await readAll(new JsonlLogStore(dir, { blobMinChars: 100 }), "s1");
+  expect(back.map((e) => JSON.stringify(e))).toEqual(events.map((e) => JSON.stringify(e)));
+  // 不开这个选项的实例也读得出（读总是认引用）
+  expect((await readAll(new JsonlLogStore(dir), "s1")).map((e) => JSON.stringify(e))).toEqual(events.map((e) => JSON.stringify(e)));
+  // 从中间读
+  const tail: LogEvent[] = [];
+  for await (const e of store.read("s1", 3)) tail.push(e);
+  expect(tail.map((e) => JSON.stringify(e))).toEqual([JSON.stringify(events[2])]);
+});
+
+test("不规范的 base64 照原样写在行里；不给 blobMinChars 时全部写在行里", async () => {
+  const odd = { ...ev(1), data: { source: { type: "base64", media_type: "image/png", data: `${"QUJD".repeat(50)}\n` } } };
+  await new JsonlLogStore(dir, { blobMinChars: 10 }).append("s1", [odd]);
+  await new JsonlLogStore(dir).append("s2", [withImage(1, Buffer.alloc(3000, 1))]);
+  expect(await readFile(path.join(dir, "s1.jsonl"), "utf8")).toContain("QUJD");
+  expect(await readFile(path.join(dir, "s2.jsonl"), "utf8")).not.toContain("$blob");
+  expect(await readAll(new JsonlLogStore(dir), "s1")).toEqual([odd]);
+});
+
+test("引用的文件不见了算日志损坏，报出行号", async () => {
+  const store = new JsonlLogStore(dir, { blobMinChars: 100 });
+  await store.append("s1", [ev(1), withImage(2, Buffer.alloc(3000, 3))]);
+  await rm(path.join(dir, "blobs"), { recursive: true });
+  const err = await readAll(store, "s1").catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(CorruptLog);
+  expect((err as CorruptLog).line).toBe(2);
+  expect(String((err as Error).cause)).toContain("is missing");
 });

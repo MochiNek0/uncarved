@@ -225,9 +225,24 @@ export function commandOf(call: Pick<GatedToolCall, "name" | "input">, meta: Rev
   return typeof command === "string" ? command : undefined;
 }
 
+export interface ReviewCallOptions {
+  /** 只读会话里的调用：按只读的标准判断 */
+  readOnly?: boolean;
+  /** 命令跑的脚本文件（commandFiles） */
+  files?: readonly string[];
+  /**
+   * 工具给审查的说明（renderers@1 的 review），转成纯文字。
+   * 输入里只有编号、坐标的工具（computer 的 element: 5）靠它说明点的是什么
+   */
+  described?: string;
+}
+
+/** 预览最多给审查这么多个字符 */
+const MAX_DESCRIBED = 3000;
+
 export function reviewer(
   opts: ReviewOptions,
-): (call: GatedToolCall, signal: AbortSignal, options?: { readOnly?: boolean; files?: readonly string[] }) => Promise<Review> {
+): (call: GatedToolCall, signal: AbortSignal, options?: ReviewCallOptions) => Promise<Review> {
   return async (call, signal, options) => {
     const messages = opts.messages();
     const { user, agent } = context(messages, opts.userMessages?.() ?? messages, opts.answers?.() ?? new Map());
@@ -256,6 +271,7 @@ export function reviewer(
       "<action>",
       `tool: ${call.name} (effect: ${call.tool.effect})`,
       `input: ${clip(JSON.stringify(call.input, null, 2), 6000)}`,
+      ...(options?.described ? ["described by the tool (what the input refers to on screen):", clip(options.described, MAX_DESCRIBED)] : []),
       "</action>",
     ].join("\n");
     const request: ModelRequest = {

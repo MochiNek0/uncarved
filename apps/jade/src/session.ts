@@ -82,6 +82,12 @@ export interface SessionHost {
 
 const KERNEL_LAYER: Record<PluginSource["layer"], Layer> = { bundled: "distro", user: "user", project: "project" };
 
+/**
+ * 日志里至少这么长的 base64（截图、粘贴的图片、PDF）存成 sessions/blobs 下的文件，行里只留文件名。
+ * 截图多的会话原来全以 base64 写在 jsonl 里，日志大部分是图片；读出的事件不变（I-5）
+ */
+const BLOB_MIN_CHARS = 4096;
+
 interface Part {
   source: PluginSource;
   owner: Owner;
@@ -578,7 +584,7 @@ export class Sessions implements SessionManager {
     const host = this.#host;
     const provider = host.service<Provider>("provider@1", host.core);
     if (!provider) throw new ServiceUnavailable("provider@1", "(none): no active plugin provides a model");
-    const store = host.service<HostStore>("store@1", host.core) ?? (this.#store ??= new JsonlLogStore(path.join(host.home, "sessions")));
+    const store = host.service<HostStore>("store@1", host.core) ?? (this.#store ??= new JsonlLogStore(path.join(host.home, "sessions"), { blobMinChars: BLOB_MIN_CHARS }));
 
     if (opts.fork && opts.resume !== undefined) throw new Error("sessions.open: resume and fork cannot be used together");
     const s: LiveSession = new LiveSession(opts.resume ?? crypto.randomUUID(), store, host.report, () => this.#guarded(s));
