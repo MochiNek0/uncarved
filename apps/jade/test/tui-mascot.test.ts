@@ -82,6 +82,9 @@ test("the terminal title shows the logo, a spinner while busy, and ! when asking
   expect(title("idle", "uncarved", 0)).toBe(`${LOGO} jade · uncarved`);
   expect(title("asking", "uncarved", 0)).toBe(`${LOGO}! jade · uncarved`);
   expect(title("thinking", "uncarved", 0)).not.toBe(title("thinking", "uncarved", 250));
+  // Windows 上不转圈：运行中的标题不随时间变，但和空闲时不同
+  expect(title("thinking", "uncarved", 0, false)).toBe(title("thinking", "uncarved", 250, false));
+  expect(title("thinking", "uncarved", 0, false)).not.toBe(title("idle", "uncarved", 0, false));
 });
 
 /** 从空闲进入 happy，按帧推进，返回进入后 at 毫秒那一帧（和停下时的 Mascot） */

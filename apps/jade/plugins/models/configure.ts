@@ -10,7 +10,7 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { hasProvider, parseTokens } from "./config.ts";
 import { contextWindow } from "./context.ts";
 import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, parseRulePrices, parseWhen, priceSummary, symbol, type Currency, type ModelPrice, type PriceRule } from "./price.ts";
-import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, jsonObject, KEY_KEY, listModels, MODEL_KEY, providerInfo, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
+import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, providerInfo, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
 import { MODEL_SETTINGS, readSavedServices, updateEnvFile, writeSavedServices, type Env, type SavedModel, type SavedService } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
 
@@ -252,7 +252,8 @@ export function configurator(opts: ConfigureOptions): Configure {
   /**
    * 换成服务 serviceEnv 上的 model。from 下保存过这个模型时带上它自己的设置；新的模型一律从默认设置开始
    * （思考力度、额外请求参数各服务写法不同，限速、上下文窗口跟着模型走，沿用别的模型的容易错），
-   * 只问输出上限：Claude 以外的服务常常默认只给 4096 个输出 token，带思考的模型很容易用完。
+   * 只有输出上限先填上 32K：Claude 以外的服务常常默认只给 4096 个输出 token，带思考的模型很容易用完。
+   * 能提问时，换上之后直接进这个模型的设置菜单（输出上限、上下文窗口、思考力度……），不用再从 Manage models 进去改。
    * replacing：换了密钥的那个服务原来的 id
    */
   async function useModel(serviceEnv: Env, kind: ProviderKind, model: string, from?: SavedService, replacing?: string): Promise<boolean> {
@@ -260,12 +261,11 @@ export function configurator(opts: ConfigureOptions): Configure {
     if (from && saved) return useSaved({ ...from, env: { ...from.env, ...pick(serviceEnv, serviceKeys(kind)) } }, saved, replacing);
     const updates: Env = { ...pick(serviceEnv, serviceKeys(kind)), JADE_PROVIDER: kind, [MODEL_KEY[kind]]: model };
     for (const k of MODEL_SETTINGS) updates[k] = undefined;
-    if (kind !== "anthropic" && ui.interactive) {
-      const max = await ui.input({ title: "Output limit per reply in tokens, e.g. 32000, 64K (empty for the service default)", initial: "32K" }, opts.signal);
-      if (max === undefined || !tokensInput("Output limit", max)) return false;
-      if (max) updates.JADE_MAX_TOKENS = max;
-    }
-    return applyConfig(updates, replacing);
+    if (kind !== "anthropic" && ui.interactive) updates.JADE_MAX_TOKENS = "32K";
+    if (!(await applyConfig(updates, replacing))) return false;
+    const added = ui.interactive ? (await entries()).find((e) => e.current) : undefined;
+    if (added) await configureSettings(settingsTarget(added));
+    return true;
   }
 
   /** 在当前的服务上换成 model（/model <name>，名字不是保存过的模型） */
@@ -282,7 +282,23 @@ export function configurator(opts: ConfigureOptions): Configure {
 
   /** 选模型：服务能列出模型时从列表里选，否则手动输入。选 Back 和取消一样返回 undefined */
   async function chooseModel(env: Env, current: string | undefined, saved: string[] = []): Promise<string | undefined> {
-    const models = await listModels(env, opts.fetch);
+    // 网络不好时要等好几秒：说一声在做什么，取不到时说清楚原因，不然看起来像 /model 直接退出了
+    const base = providerInfo(env).baseURL ?? "https://api.anthropic.com";
+    let host = base;
+    try {
+      host = new URL(base).host;
+    } catch {}
+    const fetching = `Fetching the model list from ${host}…`;
+    const notice = ui.notice?.(fetching);
+    if (!notice) report(fetching);
+    const { models, error } = await fetchModels(env, opts.fetch, opts.signal);
+    if (opts.signal.aborted) {
+      notice?.update(`Stopped fetching the model list from ${host}.`);
+      return undefined;
+    }
+    const outcome = error ? `Could not fetch the model list from ${host} (${error}); enter the model name yourself.` : `Found ${models.length} models at ${host}.`;
+    if (notice) notice.update(outcome, error ? "warning" : "info");
+    else if (error) report(outcome);
     const BACK = "\0back";
     if (models.length > 0) {
       const OTHER = "\0other";
@@ -735,15 +751,31 @@ export function configurator(opts: ConfigureOptions): Configure {
     }));
   }
 
+  /** 模型 e 的设置菜单读写哪里 */
+  function settingsTarget(e: Entry): SettingsTarget {
+    // 当前的模型改 .env 就好——applyConfig 里的 remember 会把改完的 .env 写回 models.json；
+    // 其他保存过的模型只改 models.json 里的那一个。单价都只在 models.json 里
+    const saved = serviceId(e.service.env) !== undefined && e.service.models.length > 0;
+    return {
+      title: e.model.name,
+      kind: providerKind(e.service.env),
+      model: e.model.name,
+      baseURL: providerInfo(e.service.env).baseURL,
+      read: e.current ? async () => pick(opts.env(), MODEL_SETTINGS) : async () => (await savedModel(e.service, e.model)).settings,
+      update: (updates) => (e.current ? applyConfig(updates) : writeSavedModel(e.service, e.model, updates)),
+      readPrice: async () => (saved ? (await savedModel(e.service, e.model)).price : undefined),
+      writePrice: (price) => (saved ? writePrice(e.service, e.model, price) : (report(`${e.model.name} is not saved in ${modelsFile}, so it cannot have a price.`), Promise.resolve(false))),
+    };
+  }
+
   /**
    * 管理菜单里选中一个模型后：设置（含单价）、服务的名字、删掉它。当前的模型不能删（删掉了下次进 /model 又会被记回来）。
    * 从设置里出来回到这个菜单；删除、Back 或 Esc 回到管理菜单
    */
   async function pickModelAction(e: Entry): Promise<void> {
     const kind = providerKind(e.service.env);
-    // 当前的模型改 .env 就好——applyConfig 里的 remember 会把改完的 .env 写回 models.json；
-    // 其他保存过的模型只改 models.json 里的那一个。单价都只在 models.json 里
-    const read = e.current ? async () => pick(opts.env(), MODEL_SETTINGS) : async () => (await savedModel(e.service, e.model)).settings;
+    const target = settingsTarget(e);
+    const read = target.read;
     const saved = serviceId(e.service.env) !== undefined && e.service.models.length > 0;
     while (true) {
       const settings = await read();
@@ -762,16 +794,7 @@ export function configurator(opts: ConfigureOptions): Configure {
         opts.signal,
       );
       if (action === "settings") {
-        await configureSettings({
-          title: e.model.name,
-          kind,
-          model: e.model.name,
-          baseURL: providerInfo(e.service.env).baseURL,
-          read,
-          update: (updates) => (e.current ? applyConfig(updates) : writeSavedModel(e.service, e.model, updates)),
-          readPrice: async () => (saved ? (await savedModel(e.service, e.model)).price : undefined),
-          writePrice: (price) => (saved ? writePrice(e.service, e.model, price) : (report(`${e.model.name} is not saved in ${modelsFile}, so it cannot have a price.`), Promise.resolve(false))),
-        });
+        await configureSettings(target);
         continue;
       }
       if (action === "rename") {

@@ -492,8 +492,16 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
 
 /** 服务提供的模型列表；不支持或出错时返回空数组 */
 export async function listModels(env: Env = process.env, fetchImpl: typeof fetch = fetch): Promise<string[]> {
+  return (await fetchModels(env, fetchImpl)).models;
+}
+
+/** 取模型列表最多等这么久 */
+const LIST_TIMEOUT_MS = 10_000;
+
+/** 服务提供的模型列表；取不到时 models 为空，error 说明原因（/model 要告诉用户）。signal 中止时也返回空列表 */
+export async function fetchModels(env: Env, fetchImpl: typeof fetch = fetch, signal?: AbortSignal): Promise<{ models: string[]; error?: string }> {
   const kind = providerKind(env);
-  if (!isBuiltinKind(kind)) return [];
+  if (!isBuiltinKind(kind)) return { models: [] };
   const info = providerInfo(env);
   const base = (info.baseURL ?? "https://api.anthropic.com").replace(/\/$/, "");
   const headers: Record<string, string> =
@@ -502,16 +510,22 @@ export async function listModels(env: Env = process.env, fetchImpl: typeof fetch
       : (kind === "openai" ? env.OPENAI_API_KEY : env.OPENAI_COMPAT_API_KEY)
         ? { authorization: `Bearer ${kind === "openai" ? env.OPENAI_API_KEY : env.OPENAI_COMPAT_API_KEY}` }
         : {};
+  const timeout = AbortSignal.timeout(LIST_TIMEOUT_MS);
   try {
     const res = await fetchImpl(kind === "anthropic" ? `${base}/v1/models?limit=100` : `${base}/models`, {
       headers,
-      signal: AbortSignal.timeout(10_000),
+      signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     });
-    if (!res.ok) return [];
+    if (!res.ok) return { models: [], error: `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}` };
     const body = (await res.json()) as { data?: Array<{ id?: unknown }> };
-    return (body.data ?? []).flatMap((m) => (typeof m.id === "string" ? [m.id] : []));
-  } catch {
-    return [];
+    const models = (body.data ?? []).flatMap((m) => (typeof m.id === "string" ? [m.id] : []));
+    return models.length > 0 ? { models } : { models, error: "the service returned no models" };
+  } catch (err) {
+    if (signal?.aborted) return { models: [] };
+    if (timeout.aborted) return { models: [], error: `no answer within ${LIST_TIMEOUT_MS / 1000}s` };
+    // fetch 的网络错误是 "fetch failed"，具体原因（DNS、连接被拒、证书）在 cause 里
+    const cause = err instanceof Error && err.cause instanceof Error ? err.cause.message : undefined;
+    return { models: [], error: cause ?? (err instanceof Error ? err.message : String(err)) };
   }
 }
 

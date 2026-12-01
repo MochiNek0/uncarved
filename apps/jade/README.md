@@ -127,7 +127,7 @@ jade 自带的功能全是 `apps/jade/plugins/` 下的普通插件，和第三�
 | `jade/tui`、`jade/print`、`jade/serve` | 终端界面、`-p` 非交互模式、`--serve` 无头多会话模式 |
 | `jade/fs`、`jade/shell` | 文件读写、运行命令（`shell@1` 供其他插件调用） |
 | `jade/web` | `web_fetch`、`web_search`、`/search` |
-| `jade/models` | 模型路由、`/model`（按服务分组列出模型，回车切换；设置、单价、服务名在 Manage models 里）、`provider@1` |
+| `jade/models` | 模型路由、`/model`（按服务分组列出模型，回车切换；新加的模型加好后直接进它的设置菜单；设置、单价、服务名在 Manage models 里）、`provider@1` |
 | `jade/approval` | 权限审批、模式、审查 |
 | `jade/modes` | 模式切换、计划模式 |
 | `jade/compact` | 上下文压缩（总结沿用主对话的提示缓存）、溢出后自动重试 |

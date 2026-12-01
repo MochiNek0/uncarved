@@ -567,17 +567,19 @@ const TITLE_POP = `${osc0("")}\x1b[23;0t`;
 
 /**
  * 让终端标签页标题跟着 jade 的状态走（见 mascot.ts 的 title）：空闲时显示标志，运行中转圈，等用户时加感叹号。
- * JADE_TITLE=off 关闭。返回关闭函数，会把标题还原
+ * JADE_TITLE=off 关闭。返回关闭函数，会把标题还原。
+ * Windows 上运行中不转圈：每改一次标题，窗口边框上的缩放箭头就被重置一次，一直在改时拖不动窗口
  */
 function titleBar(stdout: NodeJS.WriteStream, store: Store, env = process.env): () => void {
   if (env.JADE_TITLE === "off") return () => {};
+  const spin = process.platform !== "win32";
   let shown = "";
   const update = () => {
     const s = store.state;
     const now = Date.now();
     const mood = moodOf({ busy: s.busy?.label, asking: s.dialogs.length > 0, doneAt: s.doneAt }, now);
     const dir = s.status.cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? s.status.cwd;
-    const text = title(mood, dir, now);
+    const text = title(mood, dir, now, spin);
     if (text === shown) return;
     shown = text;
     stdout.write(osc0(text));
@@ -586,8 +588,8 @@ function titleBar(stdout: NodeJS.WriteStream, store: Store, env = process.env): 
   update();
   const off = store.subscribe(update);
   // 运行中转圈：状态不变时也要按时间换一帧
-  const timer = setInterval(() => store.state.busy && update(), 250);
-  timer.unref?.();
+  const timer = spin ? setInterval(() => store.state.busy && update(), 250) : undefined;
+  timer?.unref?.();
   return () => {
     off();
     clearInterval(timer);

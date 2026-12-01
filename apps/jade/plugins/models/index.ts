@@ -16,8 +16,10 @@ import { isBuiltinKind, KEY_KEY, listModels, MODEL_KEY, providerFromEnv, provide
 import { priceAt } from "./price.ts";
 import { MODEL_SETTINGS, parseSavedServices, readSavedServices, type Env, type SavedService } from "./saved.ts";
 
-/** 进程级的配置交给会话里的提示用：有没有配好模型、有没有 /model、.env 在哪 */
-let setup: { configured(): boolean; command: boolean; envFile: string } | undefined;
+/** 进程级的配置交给会话里的提示用：有没有配好模型、有没有 /model、.env 在哪；warm 提前建好 provider */
+let setup: { configured(): boolean; command: boolean; envFile: string; warm(): void } | undefined;
+/** 会话打开后过这么久提前建 provider：界面先画出来，用户还在打字时就加载完 */
+const WARM_AFTER_MS = 300;
 /** 没配模型的提示一个进程只说一次 */
 let hinted = false;
 /** 重试前、限速排队的等待在状态栏上倒计时：会话 id → 开始倒计时。等待发生在进程级的 provider 里，靠请求上 ext["jade/models"] 的会话 id 找到会话 */
@@ -37,7 +39,7 @@ export default definePlugin({
     // 当前的模型配置。改配置时整份换掉（updateEnvFile 改的是这一份，apply 再从文件读一遍）
     let env = await envWithFile(envFile);
     hinted = false;
-    setup = { configured: () => hasProvider(env), command: false, envFile };
+    setup = { configured: () => hasProvider(env), command: false, envFile, warm: () => void provider().catch(() => {}) };
     // 用的时候再取：jade/tui 也依赖这个插件（models@1），它在这之后才激活，这里取到的是 undefined，重试的提示就没人显示
     const ui = () => ctx.service<UI>("ui@1");
     /** 模型请求的 User-Agent：jade 和版本号，有的服务（例如基元律动的 clientApp）按它在用量里区分客户端 */
@@ -235,6 +237,13 @@ export default definePlugin({
       hinted = true;
       const file = `put ANTHROPIC_API_KEY=... (or OPENAI_API_KEY=...) in ${setup.envFile}, then restart jade`;
       ui.notify(setup.command ? `No model is configured yet. Type /model to set one up, or ${file}.` : `No model is configured yet. To set one up, ${file}.`, "warning");
+    }
+    // 提前建好 provider：Anthropic 的 SDK 加载要一百多毫秒，期间界面不动，放在第一次发消息时就是"卡一下"。
+    // 失败时不说：provider() 不缓存失败，第一次真正请求时照常在那一轮里报错
+    if (setup?.configured() && ui?.interactive && ctx.session.parent === undefined) {
+      const warm = setTimeout(() => setup?.warm(), WARM_AFTER_MS);
+      warm.unref?.();
+      ctx.signal.addEventListener("abort", () => clearTimeout(warm));
     }
     // 回复被输出上限截断：上限是这里的配置（JADE_MAX_TOKENS），只有这里知道怎么改
     ctx.kernel.hook({

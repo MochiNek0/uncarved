@@ -495,12 +495,12 @@ const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "�
 
 /**
  * 终端标签页标题：空闲时是标志，运行中换成转圈，等用户时加感叹号，在别的标签页里也能看出 jade 在做什么。
- * dir 是当前目录的名字
+ * dir 是当前目录的名字；spin 为 false 时运行中停在第一帧，不随时间变
  */
-export function title(mood: Mood, dir: string, now: number): string {
+export function title(mood: Mood, dir: string, now: number, spin = true): string {
   const mark =
     mood === "asking" ? `${LOGO}!`
     : mood === "idle" || mood === "happy" ? LOGO
-    : SPIN[Math.floor(now / 250) % SPIN.length]!;
+    : SPIN[spin ? Math.floor(now / 250) % SPIN.length : 0]!;
   return `${mark} jade · ${dir}`;
 }

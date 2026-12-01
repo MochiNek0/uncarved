@@ -635,31 +635,33 @@ describe("/model", () => {
       }
     });
 
-    test("on another openai-compat service the output limit is asked even if the current model has one", async () => {
+    test("on another openai-compat service it opens the new model's settings, where the output limit and context window can be set", async () => {
       const { home, shared, host, ctx, command } = await setup(ENV_A + SETTINGS);
       try {
-        shared.selects.push("add", "provider", "openai-compat");
-        shared.inputs.push("https://c.example/v1", "kc", "m9", "16K");
+        // 加好之后直接进设置菜单：改输出上限、上下文窗口，再 Esc 离开
+        shared.selects.push("add", "provider", "openai-compat", "max", "window", undefined);
+        shared.inputs.push("https://c.example/v1", "kc", "m9", "16K", "128K");
         await command.run("", ctx);
-        expect(shared.inputsAsked.at(-1)).toBe("Output limit per reply in tokens, e.g. 32000, 64K (empty for the service default)");
+        expect(shared.asked).toContain("Settings for m9");
         const env = parseEnv(await readEnvFile(home));
-        expect([env.OPENAI_COMPAT_MODEL, env.JADE_MAX_TOKENS, env.JADE_RPM, env.JADE_VISION]).toEqual(["m9", "16K", undefined, undefined]);
+        expect([env.OPENAI_COMPAT_MODEL, env.JADE_MAX_TOKENS, env.JADE_CONTEXT_WINDOW, env.JADE_RPM, env.JADE_VISION]).toEqual(["m9", "16K", "128K", undefined, undefined]);
       } finally {
         await host.close();
       }
     });
 
-    test("on the same service it starts from the defaults too, asking only for the output limit", async () => {
+    test("on the same service it starts from the defaults too, with a 32K output limit", async () => {
       const { home, shared, host, ctx, command } = await setup(ENV_A + SETTINGS);
       try {
-        // 主菜单 → 加一个模型 → 保存过的服务 a.example → 模型名 → 输出上限
+        // 主菜单 → 加一个模型 → 保存过的服务 a.example → 模型名 → 设置菜单里直接 Esc
         shared.selects.push("add", "service:0");
-        shared.inputs.push("m5", "");
+        shared.inputs.push("m5");
         await command.run("", ctx);
         expect(shared.offered[1]).toEqual(["service:0", "service:1", "provider", "back"]);
-        expect(shared.inputsAsked).toEqual(["Model name", "Output limit per reply in tokens, e.g. 32000, 64K (empty for the service default)"]);
+        expect(shared.inputsAsked).toEqual(["Model name"]);
+        expect(shared.asked.at(-1)).toBe("Settings for m5");
         const env = parseEnv(await readEnvFile(home));
-        expect([env.OPENAI_COMPAT_MODEL, env.OPENAI_COMPAT_BASE_URL, env.JADE_MAX_TOKENS, env.JADE_RPM, env.JADE_VISION]).toEqual(["m5", "https://a.example/v1", undefined, undefined, undefined]);
+        expect([env.OPENAI_COMPAT_MODEL, env.OPENAI_COMPAT_BASE_URL, env.JADE_MAX_TOKENS, env.JADE_RPM, env.JADE_VISION]).toEqual(["m5", "https://a.example/v1", "32K", undefined, undefined]);
       } finally {
         await host.close();
       }
@@ -668,7 +670,7 @@ describe("/model", () => {
     test("a new model on a saved service other than the current one uses that service", async () => {
       const { home, shared, host, ctx, command, models } = await setup(ENV_A + SETTINGS);
       try {
-        shared.selects.push("add", "service:1");
+        shared.selects.push("add", "service:1", "max", undefined);
         shared.inputs.push("m7", "16K");
         await command.run("", ctx);
         const env = parseEnv(await readEnvFile(home));
@@ -743,6 +745,33 @@ describe("/model", () => {
       expect(shared.inputsAsked.at(-1)).toBe("Model name");
       expect(models.current()!.model).toBe("m1");
       expect(await readEnvFile(home)).toBe(ENV_A);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("while fetching the model list it says so, and when that fails it says why before asking for the name", async () => {
+    const { shared, host, printed, ctx, command } = await setup();
+    try {
+      // 能原地改写的前端：同一条提示从"正在取"改成失败原因
+      shared.canNotice = true;
+      shared.selects.push("add", "service:0", undefined);
+      await command.run("", ctx);
+      expect(shared.notices[0]!.map((n) => n.message)).toEqual([
+        "Fetching the model list from a.example…",
+        "Could not fetch the model list from a.example (HTTP 404); enter the model name yourself.",
+      ]);
+      expect(shared.notices[0]!.at(-1)!.level).toBe("warning");
+
+      // 不能改写的前端：打在对话里；网络错误说出 fetch 背后的原因
+      shared.canNotice = false;
+      respond = () => {
+        throw new TypeError("fetch failed", { cause: new Error("getaddrinfo ENOTFOUND a.example") });
+      };
+      shared.selects.push("add", "service:0", undefined);
+      await command.run("", ctx);
+      expect(printed).toContain("Fetching the model list from a.example…");
+      expect(printed).toContain("Could not fetch the model list from a.example (getaddrinfo ENOTFOUND a.example); enter the model name yourself.");
     } finally {
       await host.close();
     }
