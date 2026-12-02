@@ -220,10 +220,19 @@ def grab(r):
 
 # 前台窗口在 AT-SPI 里的窗口；X11 上 AT-SPI 给屏幕坐标
 def front_accessible():
-    COORD[:] = [Atspi.CoordType.SCREEN, 0, 0, True]
+    COORD[:] = [Atspi.CoordType.SCREEN, 0, 0, True, 1]
     w = active()
     pid = pid_of(w)
-    return window_of(pid, title()) if pid else None
+    acc = window_of(pid, title()) if pid else None
+    # GDK_SCALE=2 的 GTK 程序在 AT-SPI 里按逻辑像素给坐标，XTest、截图按物理像素：AT-SPI 的窗口是 X 窗口的一半（三分之一）大时乘回去
+    if acc is not None:
+        r, e = rect(w), extents(acc)
+        if r and e and e[2] > 0 and e[3] > 0:
+            for k in (2, 3):
+                if abs(e[2] * k - r[2]) <= 0.1 * r[2] and abs(e[3] * k - r[3]) <= 0.1 * r[3]:
+                    COORD[4] = k
+                    break
+    return acc
 
 def stopped():
     px, py = pointer()
@@ -320,7 +329,12 @@ def type_text(text):
             press(kc, False)
             if level == 1:
                 press(shift, False)
-            time.sleep(0.005)
+            # 临时映射的键：程序收到按键、按当时的映射认出字之前不能改映射（改早了会认成下一个字，或者恢复后什么都不是，xdotool 的老问题）
+            if kc == scratch and used:
+                x11.XSync(dpy, 0)
+                time.sleep(0.05)
+            else:
+                time.sleep(0.005)
         return "OK"
     finally:
         if used:
@@ -404,7 +418,8 @@ def v(t, x):
     return GLib.Variant(t, x)
 
 closed = []
-clip = {"on": False, "data": b"", "transfers": []}
+# data：我们放进剪贴板的，按 MIME 类型；offered：剪贴板现在有的类型（别的程序放的，SelectionOwnerChanged 告诉的）
+clip = {"on": False, "data": {}, "transfers": [], "offered": None}
 MIMES = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"]
 streams = []
 
@@ -423,7 +438,8 @@ def mutter_session():
         subscribe(sp, MSC + ".Stream", "PipeWireStreamAdded", lambda node, st=st: st.__setitem__("node", node))
         streams.append(st)
     subscribe(rd, MRD + ".Session", "Closed", lambda: closed.append(1))
-    subscribe(rd, MRD + ".Session", "SelectionTransfer", lambda mime, serial: transfer(serial))
+    subscribe(rd, MRD + ".Session", "SelectionTransfer", lambda mime, serial: transfer(mime, serial))
+    subscribe(rd, MRD + ".Session", "SelectionOwnerChanged", lambda o: owner_changed(o, "mime-types", "session-is-owner"))
     call(MRD, rd, MRD + ".Session", "Start")
     if not wait_for(lambda: all(s["node"] is not None for s in streams), 5):
         raise Exception("mutter did not start the screen streams")
@@ -443,7 +459,7 @@ def mutter_session():
         "button": lambda code, down: call(MRD, rd, S, "NotifyPointerButton", v("(ib)", (code, down))),
         "axis": lambda steps: call(MRD, rd, S, "NotifyPointerAxisDiscrete", v("(ui)", (0, steps))),
         "keysym": lambda ks, down: call(MRD, rd, S, "NotifyKeyboardKeysym", v("(ub)", (ks, down))),
-        "set": lambda: call(MRD, rd, S, "SetSelection", v("(a{sv})", ({"mime-types": v("as", MIMES)},))),
+        "set": lambda mimes: call(MRD, rd, S, "SetSelection", v("(a{sv})", ({"mime-types": v("as", mimes)},))),
         "write": lambda serial: call(MRD, rd, S, "SelectionWrite", v("(u)", (serial,)), "(h)", fds=True),
         "done": lambda serial, ok: call(MRD, rd, S, "SelectionWriteDone", v("(ub)", (serial, ok))),
         "read": lambda mime: call(MRD, rd, S, "SelectionRead", v("(s)", (mime,)), "(h)", fds=True),
@@ -499,7 +515,8 @@ def portal_session():
     except Exception:
         can_clip = False
     subscribe(session, "org.freedesktop.portal.Session", "Closed", lambda *a: closed.append(1))
-    subscribe(PPATH, PCB, "SelectionTransfer", lambda s, mime, serial: transfer(serial) if s == session else None)
+    subscribe(PPATH, PCB, "SelectionTransfer", lambda s, mime, serial: transfer(mime, serial) if s == session else None)
+    subscribe(PPATH, PCB, "SelectionOwnerChanged", lambda s, o: owner_changed(o, "mime_types", "session_is_owner") if s == session else None)
     res = request(PRD, "Start", [("o", session), ("s", "")], {})
     if res.get("restore_token"):
         try:
@@ -511,10 +528,13 @@ def portal_session():
     clip["on"] = can_clip and bool(res.get("clipboard_enabled"))
     (idx,), fl = call(PORTAL, PPATH, PSC, "OpenPipeWireRemote", v("(oa{sv})", (session, {})), "(h)", fds=True)
     fd = fl.get(idx)
+    # 每个 pipewiresrc 拿走交给它的 fd：几个显示器各给一份
     for node, props in res.get("streams", []):
         x, y = props.get("position", (0, 0))
         w, h = props.get("size", (0, 0))
-        streams.append({"node": node, "rect": (x, y, w, h), "fd": fd})
+        streams.append({"node": node, "rect": (x, y, w, h), "fd": os.dup(fd) if fd is not None else None})
+    if fd is not None:
+        os.close(fd)
     if not streams:
         raise Exception("no screen was shared")
     api = {
@@ -522,7 +542,7 @@ def portal_session():
         "button": lambda code, down: call(PORTAL, PPATH, PRD, "NotifyPointerButton", GLib.Variant("(oa{sv}iu)", (session, {}, code, 1 if down else 0))),
         "axis": lambda steps: call(PORTAL, PPATH, PRD, "NotifyPointerAxisDiscrete", GLib.Variant("(oa{sv}ui)", (session, {}, 0, steps))),
         "keysym": lambda ks, down: call(PORTAL, PPATH, PRD, "NotifyKeyboardKeysym", GLib.Variant("(oa{sv}iu)", (session, {}, ks, 1 if down else 0))),
-        "set": lambda: call(PORTAL, PPATH, PCB, "SetSelection", GLib.Variant("(oa{sv})", (session, {"mime_types": v("as", MIMES)}))),
+        "set": lambda mimes: call(PORTAL, PPATH, PCB, "SetSelection", GLib.Variant("(oa{sv})", (session, {"mime_types": v("as", mimes)}))),
         "write": lambda serial: call(PORTAL, PPATH, PCB, "SelectionWrite", GLib.Variant("(ou)", (session, serial)), "(h)", fds=True),
         "done": lambda serial, ok: call(PORTAL, PPATH, PCB, "SelectionWriteDone", GLib.Variant("(oub)", (session, serial, ok))),
         "read": lambda mime: call(PORTAL, PPATH, PCB, "SelectionRead", GLib.Variant("(os)", (session, mime)), "(h)", fds=True),
@@ -531,13 +551,23 @@ def portal_session():
     return api, "pipewire-portal"
 
 # ---------- 剪贴板：别的程序来要我们放进去的字 ----------
-def transfer(serial):
+def owner_changed(opts, mimes_key, ours_key):
+    clip["ours"] = bool(opts.get(ours_key))
+    if not clip["ours"]:
+        clip["offered"] = list(opts.get(mimes_key) or [])
+
+def transfer(mime, serial):
     ok = False
     try:
         (idx,), fl = API["write"](serial)
         fd = fl.get(idx)
         try:
-            os.write(fd, clip["data"])
+            data = clip["data"].get(mime)
+            if data is None:
+                data = next(iter(clip["data"].values()), b"")
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
             ok = True
         finally:
             os.close(fd)
@@ -549,9 +579,28 @@ def transfer(serial):
         pass
     clip["transfers"].append(serial)
 
+# 剪贴板现在的内容，按 MIME 类型（图、文件列表也留着，粘完放回去）；读不到时 None
+CLIP_MAX = 64 << 20
+
 def clip_read():
+    # 剪贴板是我们自己放的（上次粘完放回去的）：不用经合成器绕回来问自己
+    if clip.get("ours") and clip["data"]:
+        return dict(clip["data"])
+    mimes = clip["offered"] if clip["offered"] is not None else [MIMES[0]]
+    got, total = {}, 0
+    for mime in mimes[:16]:
+        data = clip_read_one(mime)
+        if data is None:
+            continue
+        total += len(data)
+        if total > CLIP_MAX:
+            break
+        got[mime] = data
+    return got or None
+
+def clip_read_one(mime):
     try:
-        (idx,), fl = API["read"](MIMES[0])
+        (idx,), fl = API["read"](mime)
     except Exception:
         return None
     fd = fl.get(idx)
@@ -572,7 +621,7 @@ def clip_read():
 
 def clip_set(data):
     clip["data"] = data
-    API["set"]()
+    API["set"](list(data.keys()))
 
 # ---------- 会话 ----------
 GNOME = "GNOME" in DESKTOP
@@ -789,7 +838,7 @@ def front_accessible():
     acc = s.get("acc")
     if acc is None and s.get("pid"):
         acc = window_of(s["pid"], s.get("title") or "")
-    COORD[:] = [Atspi.CoordType.WINDOW, 0, 0, False]
+    COORD[:] = [Atspi.CoordType.WINDOW, 0, 0, False, 1]
     f = frame_rect()
     if acc is None or not f:
         return acc
@@ -805,7 +854,7 @@ def front_accessible():
             break
     if origin is None:
         origin = (f[0] + max(0, (f[2] - aw) // 2), f[1] + max(0, f[3] - ah))
-    COORD[:] = [Atspi.CoordType.WINDOW, origin[0] - ax, origin[1] - ay, True]
+    COORD[:] = [Atspi.CoordType.WINDOW, origin[0] - ax, origin[1] - ay, True, 1]
     return acc
 
 # ---------- 键鼠 ----------
@@ -855,7 +904,8 @@ def key(names):
 def paste(text):
     fg = active()
     old = clip_read()
-    clip_set(text.encode("utf-8"))
+    data = text.encode("utf-8")
+    clip_set({m: data for m in MIMES})
     clip["transfers"].clear()
     key(["ctrl", "v"])
     wait_for(lambda: clip["transfers"], 1)
@@ -869,23 +919,41 @@ def paste(text):
 
 def type_text(text):
     text = text.replace("\r", "")
-    if clip["on"] and any(ord(c) > 0x7e for c in text):
-        return paste(text)
+    wide = lambda s: any(ord(c) > 0x7e for c in s)
+    # 没有剪贴板时（GNOME 不给、Plasma 6.4 以前）中文按 keysym 发出去会被丢掉，却看不出来：一个字都不打，说清楚
+    if not clip["on"] and wide(text):
+        return "ERR this desktop did not share its clipboard with jade, and text outside the keyboard layout (such as Chinese) cannot be typed without it, so nothing was typed"
     fg, checked = active(), time.monotonic()
-    for k, ch in enumerate(text):
-        # 问前台窗口要一次 D-Bus（KDE 还要跑一次 KWin 脚本），不每个字都问
-        if time.monotonic() - checked > 0.2:
+    k = 0
+    # 有中文的行经剪贴板粘贴；\n 不粘进去，照样按回车（粘贴进去的换行在聊天程序里不发送）
+    for n, part in enumerate(text.split("\n")):
+        if n:
             new_command()
             if active() != fg:
                 return CHANGED % (k, len(text))
-            checked = time.monotonic()
-        if ch == "\n":
             key(["enter"])
-        else:
+            time.sleep(0.005)
+            k += 1
+            checked = time.monotonic()
+        if wide(part):
+            r = paste(part)
+            if r != "OK":
+                return r if k == 0 else CHANGED % (k, len(text))
+            k += len(part)
+            checked = time.monotonic()
+            continue
+        for ch in part:
+            # 问前台窗口要一次 D-Bus（KDE 还要跑一次 KWin 脚本），不每个字都问
+            if time.monotonic() - checked > 0.2:
+                new_command()
+                if active() != fg:
+                    return CHANGED % (k, len(text))
+                checked = time.monotonic()
             ks = keysym_of(ch)
             API["keysym"](ks, True)
             API["keysym"](ks, False)
-        time.sleep(0.005)
+            time.sleep(0.005)
+            k += 1
     return "OK"
 `;
 
@@ -1012,7 +1080,8 @@ ROWS = ("listitem", "treeitem", "dataitem")
 TEXTUAL = tuple(getattr(R, n) for n in ("LABEL", "STATIC", "TEXT") if hasattr(R, n))
 
 # extents 用的坐标：AT-SPI 的坐标类型、加上的偏移、知不知道窗口在屏幕上的哪里（front_accessible 设）
-COORD = [Atspi.CoordType.SCREEN, 0, 0, True]
+# 坐标类型、加上的偏移、知不知道窗口在哪、乘的倍数（X11 上 HiDPI 的 GTK 程序，见 front_accessible）
+COORD = [Atspi.CoordType.SCREEN, 0, 0, True, 1]
 
 def children(a):
     try:
@@ -1023,7 +1092,8 @@ def children(a):
 def extents(a):
     try:
         e = a.get_extents(COORD[0])
-        return (e.x + COORD[1], e.y + COORD[2], e.width, e.height)
+        k = COORD[4]
+        return (e.x * k + COORD[1], e.y * k + COORD[2], e.width * k, e.height * k)
     except Exception:
         return None
 
@@ -1257,7 +1327,7 @@ def scroll_to(x, y, bottom):
         raise Exception("the position of the active window is not known, so nothing can be found at that point")
     while a is not None:
         try:
-            c = Atspi.Component.get_accessible_at_point(a, x - COORD[1], y - COORD[2], COORD[0])
+            c = Atspi.Component.get_accessible_at_point(a, (x - COORD[1]) // COORD[4], (y - COORD[2]) // COORD[4], COORD[0])
         except Exception:
             c = None
         if c is None or c == a:
@@ -1378,8 +1448,8 @@ for line in sys.stdin:
     except Exception as e:
         r = "ERR " + (str(e) or type(e).__name__)
     out(r)
-    # Wayland：用户停止了共享，会话没了；退出，下次用时重新开
-    if r == "STOP" and VIA.startswith("pipewire"):
+    # Wayland：用户停止了共享，会话没了；退出，下次用时重新开。鼠标放到角落的急停不用：会话还在，重开要好几秒，门户还可能再弹窗
+    if r == "STOP" and VIA.startswith("pipewire") and closed:
         sys.exit(0)
 `;
 
@@ -1428,7 +1498,8 @@ export function gnomeExtension(major: number): Record<string, string> {
   return { "extension.js": js, "metadata.json": `${JSON.stringify(metadata, null, 2)}\n` };
 }
 
-const wayland = () => process.env.XDG_SESSION_TYPE === "wayland" || (!!process.env.WAYLAND_DISPLAY && !process.env.DISPLAY);
+// XDG_SESSION_TYPE 没有时（tmux、ssh、有的 IDE 开的 shell）有 WAYLAND_DISPLAY 就是 Wayland：DISPLAY 那时是 XWayland，XTest 只到得了 X 程序
+const wayland = () => process.env.XDG_SESSION_TYPE === "wayland" || (!!process.env.WAYLAND_DISPLAY && process.env.XDG_SESSION_TYPE !== "x11");
 const gnome = () => (process.env.XDG_CURRENT_DESKTOP ?? "").toUpperCase().split(":").includes("GNOME");
 
 /**
@@ -1458,7 +1529,8 @@ export function linuxNotes(): string {
   const enabled = spawnSync("gnome-extensions", ["info", GNOME_EXTENSION_UUID], { encoding: "utf8" }).stdout ?? "";
   if (/State:\s*(ENABLED|ACTIVE)/i.test(enabled)) return "";
   return (
-    `On GNOME (Wayland) the model can only click controls by position once jade's GNOME Shell extension is on: ` +
+    `On GNOME (Wayland) the model can only click controls by position once jade's GNOME Shell extension is on; ` +
+    `until then the pointer-in-the-corner emergency stop and the guard against clicks on jade's own window do not work (stop it with the screen-sharing Stop in the top bar): ` +
     `after jade has used the computer once (which installs it), log out and back in, then run: gnome-extensions enable ${GNOME_EXTENSION_UUID}\n`
   );
 }

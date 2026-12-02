@@ -53,7 +53,10 @@ func screencaptureFallback(_ r: CGRect) -> CGImage? {
   p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
   p.arguments = ["-x", "-t", "png", "-R", "\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height))", file]
   do { try p.run() } catch { return nil }
-  p.waitUntilExit()
+  // 最多等 5 s（命令的时限是 15 s）：卡住时结束它，不拖到整个辅助进程被杀
+  let deadline = Date().addingTimeInterval(5)
+  while p.isRunning && Date() < deadline { usleep(20_000) }
+  if p.isRunning { p.terminate(); return nil }
   defer { try? FileManager.default.removeItem(atPath: file) }
   guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: file) as CFURL, nil) else { return nil }
   return CGImageSourceCreateImageAtIndex(src, 0, nil)
@@ -552,6 +555,8 @@ func title() -> String {
 func scrollTo(_ x: Int, _ y: Int, _ bottom: Bool) throws -> String {
   try needAccess()
   let sys = AXUIElementCreateSystemWide()
+  // 卡住的程序不让每次问都等默认的 6 s
+  AXUIElementSetMessagingTimeout(sys, 1.0)
   var hit: AXUIElement?
   guard AXUIElementCopyElementAtPosition(sys, Float(x), Float(y), &hit) == .success, var e = hit else { throw Fail("there is nothing that scrolls up and down at that point") }
   for _ in 0..<40 {
@@ -645,23 +650,38 @@ func paste(_ text: String) -> String {
 }
 
 // 键盘输入进的是当时的前台应用：每个字之前看前台还是开始时那个，换了就停
+// 有中文的行经剪贴板粘贴；\n 不粘进去，照样按回车（粘贴进去的换行在聊天程序里不发送）
 func typeText(_ text: String) -> String {
-  if text.unicodeScalars.contains(where: { $0.value > 0x7E }) { return paste(text.replacingOccurrences(of: "\r\n", with: "\n")) }
   let fg = frontPid()
-  let chars = Array(text.replacingOccurrences(of: "\r\n", with: "\n").filter { $0 != "\r" })
-  for (k, ch) in chars.enumerated() {
-    if frontPid() != fg {
-      return "ERR the active window changed after \(k) of \(chars.count) characters, so the rest was not typed: look at the screen, click the field again and type what is missing"
+  let all = text.replacingOccurrences(of: "\r\n", with: "\n").filter { $0 != "\r" }
+  let total = all.count
+  var k = 0
+  let changed = { (k: Int) in "ERR the active window changed after \(k) of \(total) characters, so the rest was not typed: look at the screen, click the field again and type what is missing" }
+  for (n, part) in all.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+    if n > 0 {
+      if frontPid() != fg { return changed(k) }
+      try? key(["enter"])
+      usleep(5000)
+      k += 1
     }
-    if ch == "\n" { try? key(["enter"]); usleep(5000); continue }
-    let u = Array(String(ch).utf16)
-    for down in [true, false] {
-      let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
-      e?.flags = []
-      u.withUnsafeBufferPointer { e?.keyboardSetUnicodeString(stringLength: u.count, unicodeString: $0.baseAddress) }
-      post(e)
+    if part.unicodeScalars.contains(where: { $0.value > 0x7E }) {
+      let r = paste(String(part))
+      if r != "OK" { return k == 0 ? r : changed(k) }
+      k += part.count
+      continue
     }
-    usleep(5000)
+    for ch in part {
+      if frontPid() != fg { return changed(k) }
+      let u = Array(String(ch).utf16)
+      for down in [true, false] {
+        let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
+        e?.flags = []
+        u.withUnsafeBufferPointer { e?.keyboardSetUnicodeString(stringLength: u.count, unicodeString: $0.baseAddress) }
+        post(e)
+      }
+      usleep(5000)
+      k += 1
+    }
   }
   return "OK"
 }

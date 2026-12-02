@@ -240,9 +240,9 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
   /**
    * 这一轮里还开着的子会话：再次调用时接着用它，不开新的。主会话常把一件事拆开交（先侦察、再做；先调查、再发送），
    * 描述和结果里的提醒压不住（设计文档 5.4 第 10a 项）；接着用同一个子会话，拆开交只多主会话的一轮，子会话不用从头看。
-   * 主会话这一轮结束时关掉
+   * 主会话这一轮结束时关掉。done：它好好做完的几次调用，它后来出错关掉时一起放进 earlier，不然新开的子会话不知道
    */
-  let live: { child: ChildSession; control: Control } | undefined;
+  let live: { child: ChildSession; control: Control; done: Earlier[] } | undefined;
   return {
     newTurn() {
       earlier = [];
@@ -306,6 +306,7 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
       live = undefined;
       let child: ChildSession;
       let control: Control;
+      const done = reused?.done ?? [];
       if (reused) {
         ({ child, control } = reused);
         control.wrapUp = false;
@@ -377,12 +378,13 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
         unsubscribe();
         report = lastText(child, start);
         // 好好写了报告的留着，同一轮里再调用时接着用；出错、被中断、用完轮数的关掉，下一个新开的从前情接着做
+        const notes = notedLines(child.state.messages, start);
+        const now: Earlier[] = report || notes.length ? [{ task, notes, report }] : [];
         if (failure === undefined && !ctx.signal.aborted && !control.wrapUp && report) {
-          live = { child, control };
+          live = { child, control, done: [...done, ...now] };
           ref = { sessionId: child.id, seq: child.state.lastSeq };
         } else {
-          const notes = notedLines(child.state.messages, start);
-          if (report || notes.length) earlier.push({ task, notes, report });
+          earlier.push(...done, ...now);
           ref = await child.close().catch(() => undefined);
         }
         opts.usage?.(ctx.toolUseId, used);

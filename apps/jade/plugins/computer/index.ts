@@ -12,7 +12,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Block, Usage } from "uncarved";
-import { definePlugin } from "@uncarved/jade-api";
+import { definePlugin, type UI } from "@uncarved/jade-api";
 import type { Commands, Models, Renderers } from "@uncarved/jade-api/services";
 import { describeSteps, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
 import type { Driver } from "./driver.ts";
@@ -38,6 +38,8 @@ const platform = currentPlatform();
 /** 配置的 enabled 或 JADE_COMPUTER=1；/computer on|off 改它，之后开的会话照它办 */
 let on = false;
 const enabled = () => on && platform !== undefined;
+/** linuxNotes 的提醒这个进程里说过了 */
+let warnedLinux = false;
 const DRIVERS: Record<Platform, () => Driver> = { windows: windowsDriver, macos: macosDriver, linux: linuxDriver };
 
 export default definePlugin({
@@ -123,7 +125,7 @@ export default definePlugin({
       // computer 模式的子会话：computer 工具，系统提示词里别的插件的段落全部去掉（核心的委派说明和 SYSTEM 在这之后才加，见 spawn 的 system）
       // 读不到控件的窗口里，OCR 找到的块交给子会话的模型（或配置的 readModel）看图读字；用量算进子会话。配置 "read": false 时只用系统的 OCR（快、不花钱，认字差）
       const readModel = typeof ctx.config.readModel === "string" && ctx.config.readModel.trim() ? ctx.config.readModel.trim() : model;
-      const read = models && ctx.config.read !== false
+      const read = models && ctx.config.read !== false && ctx.config.read !== "false"
         ? async (content: Block[], signal: AbortSignal) => {
             const origin = { by: "plugin" as const, id: ctx.plugin };
             // 照抄字不用想：Anthropic 格式的请求要低 effort。2026-12-02 egg-alpha-004 的 blind-chat：低 effort 0/3、34 s，默认 0/3、149 s，
@@ -169,6 +171,12 @@ export default definePlugin({
         available,
         platform,
         spawn: async (ref, signal, control) => {
+          // GNOME 的 Wayland 上没启用扩展时急停的角落、不点 jade 自己的窗口都不起作用：开子会话时说一次
+          if (platform === "linux" && !warnedLinux) {
+            warnedLinux = true;
+            const note = linuxNotes();
+            if (note) ctx.service<UI>("ui@1")?.notify(note.trim(), "warning");
+          }
           opening.set(ref.eventId, control);
           try {
             return await ctx.session.spawn({ parent: ref, signal, label: "computer", system: systemPrompt(platform), tools: (t) => t.name === "computer", ...(provider ? { provider, model } : {}) });

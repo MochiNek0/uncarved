@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "api": "^1",
   "entry": "./index.ts",
-  "optional": ["renderers@1", "models@1", "commands@1"],
+  "optional": ["renderers@1", "models@1", "commands@1", "ui@1"],
   "config": {
     "enabled": {
       "default": false,

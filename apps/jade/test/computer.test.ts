@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, computerTool, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
+import { blind, computerTool, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type Element, type Rect, type Settled } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
@@ -948,6 +948,20 @@ describe("relocate", () => {
     const grid = [cell(0, 0), cell(100, 0), cell(200, 0)];
     expect(relocate(cell(100, 0), grid)).toBe(grid[1]);
     expect(relocate(cell(100, 300), grid)).toBeUndefined();
+  });
+
+  test("an OCR line read a little differently is the same line while it stays in place, not after it moved", () => {
+    const old: Element = { role: "text", name: "蔻依小猪包", x: 100, y: 200, width: 120, height: 24, ocr: true };
+    const here = { ...old, name: "寇依小猪包", x: 102 };
+    expect(relocate(old, [{ ...old, name: "文件传输助手", y: 160 }, here])).toBe(here);
+    // 挪了一行、差一个字：多半是另一个人
+    expect(relocate(old, [{ ...old, name: "寇依小猪包", y: 240 }])).toBeUndefined();
+    // 差得多的不算
+    expect(relocate(old, [{ ...old, name: "文件传输助手" }])).toBeUndefined();
+    // 不是从屏幕上读的控件仍要名字一样
+    expect(relocate({ ...old, ocr: undefined }, [{ ...here, ocr: undefined }])).toBeUndefined();
+    expect(closeText("发送", "发送(S)")).toBe(false);
+    expect(closeText("Hello there friend", "Hel1o there friend")).toBe(true);
   });
 });
 

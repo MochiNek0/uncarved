@@ -11,12 +11,18 @@ on:
       - apps/jade/plugins/computer/driver.ts
       - apps/jade/plugins/computer/macos.ts
       - apps/jade/plugins/computer/linux.ts
+      - apps/jade/plugins/computer/platform.ts
+      - apps/jade/plugins/computer/windows.ts
       - apps/jade/scripts/computer-driver-smoke.ts
+      - package.json
+      - bun.lock
       - .github/workflows/computer-drivers.yml
 
 jobs:
   linux:
     runs-on: ubuntu-latest
+    # 辅助进程、GTK 窗口卡住时别占满默认的 6 小时
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
@@ -40,6 +46,8 @@ jobs:
   # Wayland：无头的 gnome-shell（虚拟显示器）、PipeWire、jade 的 GNOME Shell 扩展（启动前写进去并启用），再开 GTK 窗口试驱动
   wayland-gnome:
     runs-on: ubuntu-24.04
+    # 辅助进程、GTK 窗口卡住时别占满默认的 6 小时
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
@@ -73,6 +81,8 @@ jobs:
 
   macos:
     runs-on: macos-latest
+    # 辅助进程、GTK 窗口卡住时别占满默认的 6 小时
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2

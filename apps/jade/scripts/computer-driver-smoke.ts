@@ -143,6 +143,9 @@ try {
       // GNOME 启动时在概览里：先退出来
       if (process.env.XDG_SESSION_TYPE === "wayland") await driver.key(["esc"], signal());
       app = spawn("python3", ["-c", GTK_APP], { stdio: "inherit" });
+      // 中途哪一步抛错也关掉 GTK 窗口，不然 CI 的这一步等它到超时
+      const gtk = app;
+      process.on("exit", () => gtk.kill());
       await driver.settle(1500, 5000, true, signal(), fg);
     }
     const shot = await driver.screenshot(1280, signal(), 80);

@@ -100,8 +100,8 @@ export interface Driver {
    */
   texts?(maxChars: number, signal: AbortSignal): Promise<string[]>;
   /**
-   * 用系统的 OCR 读前台窗口（裁到它所在的显示器）里的文字，一行一个，带位置（和控件一样按虚拟桌面的物理像素），合计最多 maxChars 个字符。
-   * UI Automation 什么都读不到的窗口（微信 4.x 这类 Qt 程序、游戏）靠它读字。只有 Windows 的驱动有。
+   * 用系统的 OCR 读前台窗口（裁到它所在的显示器）里的文字，一行一个，带位置（和控件一样：Windows 按虚拟桌面的物理像素，macOS 按点），合计最多 maxChars 个字符。
+   * UI Automation 什么都读不到的窗口（微信 4.x 这类 Qt 程序、游戏）靠它读字。Windows、macOS 的驱动有（Windows OCR、Vision），Linux 没有。
    * 也给出看着像字、系统的 OCR 却认不出的块（text 是空的）：crops 把它们交给模型读
    */
   ocr?(maxChars: number, signal: AbortSignal): Promise<OcrLine[]>;
@@ -200,6 +200,8 @@ const COMMAND_MS = 15_000;
  * 打到一半停下（还以为失败了重来）
  */
 const TYPE_MS_PER_CHAR = 30;
+/** 粘贴一行要的时间（放进剪贴板、ctrl+v、等程序读完再换回去） */
+const PASTE_MS = 1_500;
 
 /**
  * 按行协议的驱动。辅助进程先回一行 READY，之后每收一行命令回一行：
@@ -273,7 +275,21 @@ export function helperDriver(opts: HelperOptions): Driver {
     return p;
   }
 
-  async function run(cmd: string, signal: AbortSignal, ms = COMMAND_MS): Promise<string> {
+  /**
+   * 辅助进程一次做一条命令：同时来的（tool.ts 同时请几批 crops）排队，前一条答完才写下一条。
+   * 不排队时几条命令的超时都从写进去时算起，排在后面的还没轮到就超时，杀掉进程连累其他几条
+   */
+  let tail: Promise<unknown> = Promise.resolve();
+  function run(cmd: string, signal: AbortSignal, ms = COMMAND_MS): Promise<string> {
+    const go = tail.then(() => {
+      signal.throwIfAborted();
+      return exec(cmd, signal, ms);
+    });
+    tail = go.catch(() => undefined);
+    return go;
+  }
+
+  async function exec(cmd: string, signal: AbortSignal, ms: number): Promise<string> {
     const p = proc ?? (await start(signal));
     p.child.stdin!.write(cmd + "\n");
     const r = await next(p, ms, signal);
@@ -298,7 +314,9 @@ export function helperDriver(opts: HelperOptions): Driver {
       await run(`drag ${x1} ${y1} ${x2} ${y2} ${button}`, signal);
     },
     async type(text, signal) {
-      await run(`type ${Buffer.from(text, "utf8").toString("base64")}`, signal, COMMAND_MS + text.length * TYPE_MS_PER_CHAR);
+      // 有中文的文字一行粘贴一次，每次要等程序读完剪贴板（约 1 s）
+      const lines = text.split("\n").length;
+      await run(`type ${Buffer.from(text, "utf8").toString("base64")}`, signal, COMMAND_MS + text.length * TYPE_MS_PER_CHAR + lines * PASTE_MS);
     },
     async key(keys, signal) {
       await run(`key ${(opts.keyArgs ? opts.keyArgs(keys) : keys).join(" ")}`, signal);

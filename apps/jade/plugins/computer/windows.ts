@@ -50,6 +50,9 @@ public static class JadeComputer {
   [DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode)] static extern bool Process32First(IntPtr s, ref PROCESSENTRY32 e);
   [DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode)] static extern bool Process32Next(IntPtr s, ref PROCESSENTRY32 e);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32.dll")] static extern bool FreeConsole();
+  [DllImport("kernel32.dll")] static extern bool AttachConsole(uint pid);
+  [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateWindowEx(uint ex, string cls, string name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
   [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr owner);
   [DllImport("user32.dll")] static extern bool CloseClipboard();
@@ -104,7 +107,21 @@ public static class JadeComputer {
   // 再加上它们开的 conhost（老式控制台的窗口归它）。打进这些窗口的字会变成 jade 收到的用户消息，回车就发出去，
   // 所以 type、key 在它们在前台时不做，click、drag 不落在它们上面（右键点控制台是粘贴）
   static readonly HashSet<uint> own = new HashSet<uint>();
+  // 往上找到这些就停：它们是系统的（服务宿主、会话），不是开 jade 的程序。从开始菜单开的 Windows Terminal 上级是 svchost
+  static readonly HashSet<string> systemProcs = new HashSet<string> { "explorer.exe", "svchost.exe", "services.exe", "wininit.exe", "winlogon.exe", "sihost.exe", "runtimebroker.exe", "smss.exe", "system" };
+  // jade 所在控制台显示在的窗口：Windows Terminal 接管控制台时（默认终端设成 Windows Terminal，从开始菜单、Win+R 开的 cmd）
+  // 它不是 jade 的上级进程，按进程找不到，只能问控制台
+  static IntPtr ownConsole;
   static void FindOwn(uint jade) {
+    try {
+      FreeConsole();
+      if (AttachConsole(jade)) {
+        IntPtr c = GetConsoleWindow();
+        // 伪控制台窗口的所有者是 Windows Terminal 的窗口；老式控制台就是 conhost 的窗口自己
+        if (c != IntPtr.Zero) ownConsole = GetAncestor(c, 3);
+        FreeConsole();
+      }
+    } catch (EntryPointNotFoundException) {}
     var parent = new Dictionary<uint, uint>();
     var name = new Dictionary<uint, string>();
     IntPtr snap = CreateToolhelp32Snapshot(2, 0);
@@ -116,13 +133,17 @@ public static class JadeComputer {
         name[e.th32ProcessID] = e.szExeFile.ToLowerInvariant();
       }
     } finally { CloseHandle(snap); }
-    for (uint p = jade; p != 0 && name.ContainsKey(p) && name[p] != "explorer.exe" && own.Add(p); p = parent[p]) {}
+    for (uint p = jade; p != 0 && name.ContainsKey(p) && !systemProcs.Contains(name[p]) && own.Add(p); p = parent[p]) {}
     foreach (var kv in name)
       if ((kv.Value == "conhost.exe" || kv.Value == "openconsole.exe") && own.Contains(parent[kv.Key])) own.Add(kv.Key);
   }
   static uint PidOf(IntPtr h) { uint pid; GetWindowThreadProcessId(h, out pid); return pid; }
   static IntPtr RootAt(int x, int y) { return GetAncestor(WindowFromPoint(new POINT { X = x, Y = y }), 2); }
-  static bool Own(IntPtr h) { return h != IntPtr.Zero && own.Contains(PidOf(GetAncestor(h, 2))); }
+  static bool Own(IntPtr h) {
+    if (h == IntPtr.Zero) return false;
+    IntPtr root = GetAncestor(h, 2);
+    return own.Contains(PidOf(root)) || (ownConsole != IntPtr.Zero && (root == ownConsole || GetAncestor(h, 3) == ownConsole));
+  }
 
   // 剪贴板：拿着它的窗口（只收消息的隐藏窗口；没有窗口时 SetClipboardData 会失败），别的程序正占着时等一会儿
   static IntPtr clipOwner;
@@ -168,14 +189,17 @@ public static class JadeComputer {
     bool same = GetForegroundWindow() == fg;
     if (same) {
       Send(Key(0x11, 0, 0), Key(0x56, 0, 0), Key(0x56, 0, 2), Key(0x11, 0, 2));
-      // 程序收到 ctrl+v 以后才去读剪贴板：等它读完再换回去
-      Thread.Sleep(500);
+      // 程序收到 ctrl+v 以后才去读剪贴板，有的（Electron、远程桌面）还要过一会儿：等它读完再换回去
+      Thread.Sleep(1000);
     }
-    if (OpenClip()) {
+    // 别的程序（刚粘贴的那个）正占着剪贴板时多等几次，不然用户原来的剪贴板就丢了
+    for (int tries = 0; tries < 5; tries++) {
+      if (!OpenClip()) continue;
       try {
         EmptyClipboard();
         foreach (var kv in saved) SetClip(kv.Key, kv.Value);
       } finally { CloseClipboard(); }
+      break;
     }
     return same ? "OK" : "ERR the active window changed before typing, so nothing was typed: look at the screen, click the field again and type it";
   }
@@ -634,15 +658,17 @@ public static class JadeComputer {
     int cw = 0, ch = GAP;
     foreach (var b in boxes) {
       int textH = Math.Max(8, b.Height - 2);
-      var font = new Font("Microsoft YaHei UI", Math.Min(48f, textH * 1.05f), GraphicsUnit.Pixel);
-      int pw;
-      using (var tmp = new Bitmap(1, 1)) using (var tg = Graphics.FromImage(tmp)) pw = (int)Math.Ceiling(tg.MeasureString("按钮：", font).Width);
-      int rh = Math.Max(b.Height, font.Height) + 8;
-      var row = new Bitmap(MARGIN + pw + b.Width + MARGIN, rh, PixelFormat.Format24bppRgb);
-      using (var g = Graphics.FromImage(row)) {
-        g.Clear(Color.White);
-        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-        g.DrawString("按钮：", font, Brushes.Black, MARGIN, (rh - font.Height) / 2f);
+      int pw, rh;
+      Bitmap row;
+      using (var font = new Font("Microsoft YaHei UI", Math.Min(48f, textH * 1.05f), GraphicsUnit.Pixel)) {
+        using (var tmp = new Bitmap(1, 1)) using (var tg = Graphics.FromImage(tmp)) pw = (int)Math.Ceiling(tg.MeasureString("按钮：", font).Width);
+        rh = Math.Max(b.Height, font.Height) + 8;
+        row = new Bitmap(MARGIN + pw + b.Width + MARGIN, rh, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(row)) {
+          g.Clear(Color.White);
+          g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+          g.DrawString("按钮：", font, Brushes.Black, MARGIN, (rh - font.Height) / 2f);
+        }
       }
       // 这块的亮度：四周一圈是底；字比底亮时反过来；再拉满
       long edgeSum = 0, edgeN = 0, all = 0;
@@ -861,15 +887,35 @@ public static class JadeComputer {
         // 键盘输入进的是当时的前台窗口：每个字之前看前台还是开始时那个，换了就停（别的窗口弹出来、点击点到了后面的窗口）
         IntPtr fg = GetForegroundWindow();
         if (Own(fg)) return OWN_FOCUS;
-        foreach (char ch in text) if (ch > 0x7E) return Paste(text, fg);
-        for (int k = 0; k < text.Length; k++) {
-          if (GetForegroundWindow() != fg)
-            return "ERR the active window changed after " + k + " of " + text.Length + " characters, so the rest was not typed: look at the screen, click the field again and type what is missing";
-          char c = text[k];
-          if (c == '\n') Send(Key(0x0D, 0, 0), Key(0x0D, 0, 2));
-          else Send(Key(0, c, 4), Key(0, c, 4 | 2));
-          Thread.Sleep(5);
+        // 有 ASCII 以外的字（中文）的行经剪贴板粘贴；\n 不粘进去，照样按回车（粘贴进去的换行在聊天程序里不发送）
+        string changed = null;
+        int k = 0;
+        string[] parts = text.Split('\n');
+        for (int pi = 0; pi < parts.Length && changed == null; pi++) {
+          if (pi > 0) {
+            if (GetForegroundWindow() != fg) { changed = "x"; break; }
+            Send(Key(0x0D, 0, 0), Key(0x0D, 0, 2));
+            Thread.Sleep(5);
+            k++;
+          }
+          string part = parts[pi];
+          bool wide = false;
+          foreach (char ch in part) if (ch > 0x7E) { wide = true; break; }
+          if (wide) {
+            string r = Paste(part, fg);
+            if (r != "OK") { if (k == 0) return r; changed = "x"; break; }
+            k += part.Length;
+            continue;
+          }
+          foreach (char c in part) {
+            if (GetForegroundWindow() != fg) { changed = "x"; break; }
+            Send(Key(0, c, 4), Key(0, c, 4 | 2));
+            Thread.Sleep(5);
+            k++;
+          }
         }
+        if (changed != null)
+          return "ERR the active window changed after " + k + " of " + text.Length + " characters, so the rest was not typed: look at the screen, click the field again and type what is missing";
         return "OK";
       }
       case "key": {

@@ -265,6 +265,19 @@ describe("use_computer", () => {
     expect(texts(second)[1]).toBe("Reply to Mei Chen with the review time");
   });
 
+  test("when a continued sub-agent fails, what it noted in its earlier calls goes to the next one too", async () => {
+    const { sent, spawn, counts } = fakeSpawn(["Noted: the code is 4821.\nFound it.","!Noted: the form is open.", "ok"]);
+    const tool = useComputerTool({ spawn });
+    await run(tool, { goal: "Find the code" });
+    expect(await run(tool, { goal: "Open the form" })).toMatchObject({ isError: true });
+    expect(counts).toEqual({ spawned: 1, closed: 1 });
+    await run(tool, { goal: "Enter the code" });
+    const earlier = texts(sent[2]!)[0]!;
+    expect(earlier).toContain("Find the code");
+    expect(earlier).toContain("Noted: the code is 4821.");
+    expect(earlier).toContain("Noted: the form is open.");
+  });
+
   test("notes are the Noted: lines of the replies; the earlier text drops the oldest sub-agents past the limit", () => {
     const m = (role: "user" | "assistant", text: string) => ({ role, content: [{ kind: "text", text, origin: { by: "model" }, trust: "untrusted" }] }) as Message;
     expect(notedLines([m("user", "Noted: not mine"), m("assistant", "Looking.\n  noted: a\nNoted: b"), m("assistant", "done")])).toEqual(["noted: a", "Noted: b"]);
