@@ -127,12 +127,12 @@ export function metrics(events: LogEvent[]): Metrics {
   return m;
 }
 
-/** 主会话日志里引用的子会话（工具结果的 child） */
+/** 主会话日志里引用的子会话（工具结果的 child），不重复：同一轮里几次 use_computer 接着用同一个子会话 */
 export function childSessions(events: LogEvent[]): string[] {
-  return events.flatMap((e) => {
+  return [...new Set(events.flatMap((e) => {
     const id = e.type === "tool.completed" ? (e.data as { child?: { sessionId?: string } }).child?.sessionId : undefined;
     return id ? [id] : [];
-  });
+  }))];
 }
 
 // ---- 汇总和比较 ----
