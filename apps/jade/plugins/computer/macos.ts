@@ -137,10 +137,16 @@ func desktop() -> CGRect {
   return ids[0..<Int(n)].map { CGDisplayBounds($0) }.reduce(CGRect.null) { $0.union($1) }
 }
 
-// 这一点上最上面的窗口所属的进程（窗口列表从前往后，看不见的跳过）
+// 点这一点会点到哪个应用：先问辅助功能这里的控件是谁的（Dock、系统那些盖着全屏、透明的窗口没有控件，不算），
+// 问不到时看窗口列表（从前往后）里这一点上最上面的普通窗口
 func ownerAt(_ p: CGPoint) -> pid_t? {
+  var hit: AXUIElement?
+  var pid: pid_t = 0
+  if AXUIElementCopyElementAtPosition(systemWide, Float(p.x), Float(p.y), &hit) == .success, let h = hit, AXUIElementGetPid(h, &pid) == .success, pid > 0 {
+    return pid
+  }
   guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
-  for w in list {
+  for w in list where (w[kCGWindowLayer as String] as? Int) == 0 {
     if let a = w[kCGWindowAlpha as String] as? Double, a <= 0 { continue }
     guard let b = w[kCGWindowBounds as String] as? NSDictionary,
           let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.contains(p) else { continue }
