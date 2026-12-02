@@ -33,6 +33,8 @@ import AppKit
 import ImageIO
 import UniformTypeIdentifiers
 import ScreenCaptureKit
+import Vision
+import CoreText
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
@@ -664,11 +666,168 @@ func typeText(_ text: String) -> String {
   return "OK"
 }
 
+// ---------- OCR（Vision） ----------
+// 辅助功能读不到东西的窗口（自己画界面的程序、游戏）里从屏幕上认字。Vision 认得出 Windows 的 OCR 认不出的单独短词（"发送"），
+// 所以只认一遍，没有 Windows 驱动的第二遍。截的图留给 crops：认的字交给模型看图核对（tool.ts 的 readText）。
+// 坐标都是点；图是像素（Retina 上两倍）
+var ocrImage: CGImage?
+var ocrRect = CGRect.zero
+var ocrLum: [UInt8] = []
+
+// 前台窗口，裁到它所在的显示器
+func ocrArea() -> CGRect {
+  let m = activeDisplay()
+  var r = (frontWindow()?.rect ?? m).intersection(m)
+  if r.isNull || r.width < 8 || r.height < 8 { r = m }
+  return r
+}
+
+func ocrScale() -> CGFloat {
+  guard let img = ocrImage, ocrRect.width > 0 else { return 1 }
+  return CGFloat(img.width) / ocrRect.width
+}
+
+// 一块的指纹（FNV-1a，亮度去掉低 3 位，同 Windows）：画面没变的块不用再请模型读
+func regionHash(_ x: Int, _ y: Int, _ w: Int, _ h: Int) -> String {
+  guard let img = ocrImage, !ocrLum.isEmpty else { return "0" }
+  let s = ocrScale(), iw = img.width, ih = img.height
+  let x0 = max(0, Int((CGFloat(x) - ocrRect.minX) * s)), y0 = max(0, Int((CGFloat(y) - ocrRect.minY) * s))
+  let x1 = min(iw, Int((CGFloat(x + w) - ocrRect.minX) * s)), y1 = min(ih, Int((CGFloat(y + h) - ocrRect.minY) * s))
+  var f: UInt32 = 2166136261
+  f = (f ^ UInt32(truncatingIfNeeded: w)) &* 16777619
+  f = (f ^ UInt32(truncatingIfNeeded: h)) &* 16777619
+  if x0 < x1 && y0 < y1 {
+    for yy in y0..<y1 { for xx in x0..<x1 { f = (f ^ UInt32(ocrLum[yy * iw + xx] >> 3)) &* 16777619 } }
+  }
+  return String(format: "%08x", f)
+}
+
+// 回复 "OK x|y|w|h|base64(字)|指纹 ..."，按 Vision 给的顺序；字数到 maxChars 为止
+func ocr(_ maxChars: Int) throws -> String {
+  try needScreen()
+  let r = ocrArea()
+  guard let img = capture(r, best: true) else { throw Fail("could not capture the screen") }
+  ocrImage = img
+  ocrRect = r
+  ocrLum = []
+  if let g = scaled(img, img.width, img.height, gray: true), let data = g.dataProvider?.data, let p = CFDataGetBytePtr(data) {
+    ocrLum = [UInt8](repeating: 0, count: img.width * img.height)
+    for yy in 0..<img.height { for xx in 0..<img.width { ocrLum[yy * img.width + xx] = p[yy * g.bytesPerRow + xx] } }
+  }
+  let req = VNRecognizeTextRequest()
+  req.recognitionLevel = .accurate
+  // 不按词典改字：界面上的人名、群名不是词典里的词（"蔻依"会被改成常见的写法）
+  req.usesLanguageCorrection = false
+  let have = (try? req.supportedRecognitionLanguages()) ?? []
+  let langs = ["zh-Hans", "en-US"].filter { have.contains($0) }
+  if !langs.isEmpty { req.recognitionLanguages = langs }
+  try VNImageRequestHandler(cgImage: img, options: [:]).perform([req])
+  var out = "OK"
+  var n = 0
+  for o in req.results ?? [] {
+    guard let t = o.topCandidates(1).first?.string.trimmingCharacters(in: .whitespaces), !t.isEmpty else { continue }
+    // boundingBox 是 0–1、原点在左下
+    let b = o.boundingBox
+    let x = Int((r.minX + b.minX * r.width).rounded()), y = Int((r.minY + (1 - b.maxY) * r.height).rounded())
+    let w = max(1, Int((b.width * r.width).rounded())), h = max(1, Int((b.height * r.height).rounded()))
+    n += t.count
+    if n > maxChars { break }
+    out += " \(x)|\(y)|\(w)|\(h)|\(b64(t, 400))|\(regionHash(x, y, w, h))"
+  }
+  return out
+}
+
+// crops 的拼图，同 Windows（windows.ts 的 Sheets）：每块一条，左边红底白字写编号，放大到字高约 64 像素（最多 5 倍），
+// 一列 SHEET_H 高就换列，SHEET_W 宽就换一张
+let SHEET_W = 1400, SHEET_H = 1400, STRIP_W = 1000, LABEL_W = 46, PAD = 3, STRIP_GAP = 8
+
+func rgbContext(_ w: Int, _ h: Int) -> CGContext? {
+  CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+}
+
+func strip(_ img: CGImage, _ px: CGRect, _ label: String) -> CGImage? {
+  guard let part = img.cropping(to: px) else { return nil }
+  var s = max(1.0, min(5.0, 64.0 / px.height))
+  if px.width * s > CGFloat(STRIP_W) { s = CGFloat(STRIP_W) / px.width }
+  let cw = max(1, Int((px.width * s).rounded())), ch = max(1, Int((px.height * s).rounded()))
+  let sh = max(ch, 24) + 2, sw = LABEL_W + cw + 2
+  guard let ctx = rgbContext(sw, sh) else { return nil }
+  ctx.setFillColor(CGColor(red: 160 / 255, green: 160 / 255, blue: 160 / 255, alpha: 1))
+  ctx.fill(CGRect(x: 0, y: 0, width: sw, height: sh))
+  ctx.setFillColor(CGColor(red: 180 / 255, green: 20 / 255, blue: 20 / 255, alpha: 1))
+  ctx.fill(CGRect(x: 0, y: 0, width: LABEL_W, height: sh))
+  let text = NSAttributedString(string: label, attributes: [.font: NSFont.boldSystemFont(ofSize: 16), .foregroundColor: NSColor.white])
+  let line = CTLineCreateWithAttributedString(text)
+  let tb = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
+  ctx.textPosition = CGPoint(x: (CGFloat(LABEL_W) - tb.width) / 2 - tb.minX, y: (CGFloat(sh) - tb.height) / 2 - tb.minY)
+  CTLineDraw(line, ctx)
+  ctx.interpolationQuality = .high
+  ctx.draw(part, in: CGRect(x: LABEL_W + 1, y: 1 + (sh - 2 - ch) / 2, width: cw, height: ch))
+  return ctx.makeImage()
+}
+
+// spec："x,y,w,h,编号;..."（点，屏幕坐标）。回复 "OK base64(PNG) ..."
+func crops(_ spec: String) throws -> String {
+  guard let img = ocrImage else { throw Fail("nothing was read from the screen yet") }
+  let s = ocrScale()
+  let bounds = CGRect(x: 0, y: 0, width: img.width, height: img.height)
+  var strips: [CGImage] = []
+  for part in spec.split(separator: ";") {
+    let n = part.split(separator: ",").map(String.init)
+    guard n.count >= 5, let x = Double(n[0]), let y = Double(n[1]), let w = Double(n[2]), let h = Double(n[3]) else { continue }
+    let px = CGRect(x: (CGFloat(x) - ocrRect.minX - CGFloat(PAD)) * s, y: (CGFloat(y) - ocrRect.minY - CGFloat(PAD)) * s,
+                    width: (CGFloat(w) + CGFloat(2 * PAD)) * s, height: (CGFloat(h) + CGFloat(2 * PAD)) * s).integral.intersection(bounds)
+    if px.isNull || px.width < 2 || px.height < 2 { continue }
+    if let st = strip(img, px, n[4]) { strips.append(st) }
+  }
+  var out = "OK"
+  var at = 0
+  while at < strips.count {
+    // 先排好这一张放得下的列
+    var cols: [[CGImage]] = []
+    var width = 0
+    while at < strips.count {
+      var col: [CGImage] = []
+      var ch = 0, cw = 0, k = at
+      while k < strips.count && (col.isEmpty || ch + STRIP_GAP + strips[k].height <= SHEET_H) {
+        ch += (col.isEmpty ? 0 : STRIP_GAP) + strips[k].height
+        cw = max(cw, strips[k].width)
+        col.append(strips[k])
+        k += 1
+      }
+      if !cols.isEmpty && width + STRIP_GAP * 2 + cw > SHEET_W { break }
+      width += (cols.isEmpty ? 0 : STRIP_GAP * 2) + cw
+      cols.append(col)
+      at = k
+    }
+    let height = cols.map { c in c.reduce(0) { $0 + $1.height + STRIP_GAP } - STRIP_GAP }.max() ?? 1
+    guard let ctx = rgbContext(max(1, width), max(1, height)) else { throw Fail("could not draw the crops") }
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    var x = 0
+    for col in cols {
+      // 从上往下排；CGContext 的原点在左下
+      var y = 0, cw = 0
+      for b in col {
+        ctx.draw(b, in: CGRect(x: x, y: height - y - b.height, width: b.width, height: b.height))
+        y += b.height + STRIP_GAP
+        cw = max(cw, b.width)
+      }
+      x += cw + STRIP_GAP * 2
+    }
+    guard let sheet = ctx.makeImage(), let data = encode(sheet, quality: 0) else { throw Fail("could not encode the crops") }
+    out += " " + data.base64EncodedString()
+  }
+  return out
+}
+
 func run(_ line: String) throws -> String {
   let a = line.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
   func i(_ k: Int) -> Int { k < a.count ? Int(a[k]) ?? 0 : 0 }
   switch a[0] {
   case "shot": return try shot(i(1), i(2))
+  case "ocr": return try ocr(i(1))
+  case "crops": return try crops(a.count > 1 ? a[1] : "")
   case "elements": return try elements(i(1))
   case "texts": return try texts(i(1))
   case "window":
@@ -783,6 +942,7 @@ export function macosDriver(ownPid = process.pid): Driver {
     readyMs: 30_000,
     texts: true,
     window: true,
+    ocr: true,
     async start(signal) {
       const bin = await compiled(signal);
       return spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, JADE_COMPUTER_PID: String(ownPid) } });

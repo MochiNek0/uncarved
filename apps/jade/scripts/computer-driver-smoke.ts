@@ -1,6 +1,6 @@
 // 在真的桌面上试一遍这台机器的 computer 驱动（Windows、macOS、Linux 的 X11 和 Wayland）：起辅助进程、截图、读控件。
 // 给 --gtk 时（Linux 的 CI 用，Xvfb 上的 X11 和无头 gnome-shell 上的 Wayland）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果，查 window、texts，再查把它当成 jade 的窗口时不往里打字、点击。
-// 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字（中文经剪贴板粘贴，剪贴板换得回来）、cmd+s 存盘，查截图用的是 ScreenCaptureKit，从控件列表和文件内容核对，查 window、osascript 对话框里的 texts，再查把它当成 jade 的应用时不往里打字、点击。
+// 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字（中文经剪贴板粘贴，剪贴板换得回来）、cmd+s 存盘，查截图用的是 ScreenCaptureKit，从控件列表和文件内容核对，查 Vision 的 OCR 认得出打的字、拼图是 PNG，查 window、osascript 对话框里的 texts，再查把它当成 jade 的应用时不往里打字、点击。
 // 给 --no-screen 时（macOS 的 CI 用，没有屏幕录制和辅助功能的权限）只查辅助进程编得出、起得来、答得上 fg 和 title。
 // 给 --winforms 时（Windows，在终端里跑，终端在前台）先查不往这个终端打字、点击，再开一个 WinForms 窗口和一个挡住它一个按钮的置顶窗口，
 // 查被挡住的按钮不在控件列表里、露了一半的输入框（中心在窗口外面）按列出的位置点得中、窗口没最大化时点到后面露出来的终端会被拒、
@@ -276,6 +276,20 @@ async function textEdit(before: number) {
   check(lines(text) === want, "typing reached the text area, with the line break");
   const saved = readFileSync(file, "utf8");
   check(lines(saved) === want, `cmd+s saved the file (${JSON.stringify(saved)})`);
+  // OCR（Vision）：前台的 TextEdit 里认得出刚打的字，位置在窗口里；拼图是 PNG
+  if (driver.ocr && driver.crops) {
+    const t1 = Date.now();
+    const read = await driver.ocr(1500, signal());
+    console.log(`ocr in ${Date.now() - t1} ms: ${JSON.stringify(read.map((l) => `${l.text} @${l.x},${l.y} ${l.width}x${l.height} ${l.hash}`))}`);
+    const ada = read.find((l) => l.text.includes("Ada"));
+    check(!!ada && !!ada.hash, "OCR reads the typed text, with a fingerprint");
+    check(read.some((l) => l.text.includes("出来")), "OCR reads the Chinese text");
+    if (ada) {
+      const sheets = await driver.crops(read.slice(0, 3).map((l, i) => ({ x: l.x, y: l.y, width: l.width, height: l.height, label: i + 1 })), signal());
+      console.log(`crops: ${sheets.map((b) => b.length).join(", ")} bytes`);
+      check(sheets.length === 1 && sheets[0]!.subarray(1, 4).toString() === "PNG", "crops gives one PNG sheet");
+    }
+  }
   const win = await driver.window?.(signal());
   console.log(`window ${JSON.stringify(win)}`);
   const [dx, dy] = centre(doc);
