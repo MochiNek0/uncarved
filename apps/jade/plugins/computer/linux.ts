@@ -5,6 +5,8 @@
 // 控件用 AT-SPI（gir1.2-atspi-2.0）。GNOME、KDE 的桌面版一般都装好了；缺了的话启动时报出要装哪个包。
 // 坐标是屏幕的物理像素（GDK_SCALE=1，否则 HiDPI 下 GDK 按逻辑像素算，和 XTest 对不上）。
 //
+// 不碰 jade 自己的窗口（终端、编辑器，见 Python 的 ancestry）：打进去的字会变成用户的消息。type 每个字之前看前台窗口还是不是开始时那个。
+//
 // 控件：读前台窗口所属进程（_NET_WM_PID）在 AT-SPI 里的窗口，role 换成 driver.ts 里 UI Automation 的叫法。
 // GTK、Qt（开了辅助功能）的程序直接有；Chrome 要用 --force-renderer-accessibility 启动才有网页内容，Firefox 默认有。
 //
@@ -111,6 +113,66 @@ def rect(win):
     ax, ay, child = c_int(), c_int(), c_ulong()
     x11.XTranslateCoordinates(dpy, win, root, 0, 0, ctypes.byref(ax), ctypes.byref(ay), ctypes.byref(child))
     return (ax.value, ay.value, w.value, h.value)
+
+# 窗口加上窗口管理器画的边框（标题栏）
+def framed(win):
+    r = rect(win)
+    e = prop(win, "_NET_FRAME_EXTENTS") if r else None
+    if not e or len(e) < 4:
+        return r
+    return (r[0] - e[0], r[1] - e[2], r[2] + e[0] + e[1], r[3] + e[2] + e[3])
+
+# 这一点上最上面的顶层窗口（_NET_CLIENT_LIST_STACKING 从下往上排；别的工作区的、最小化的跳过）。0：没有
+def window_at(x, y):
+    hidden = atom("_NET_WM_STATE_HIDDEN")
+    cur = prop(root, "_NET_CURRENT_DESKTOP")
+    for w in reversed(prop(root, "_NET_CLIENT_LIST_STACKING", length=4096) or []):
+        d = prop(w, "_NET_WM_DESKTOP")
+        if cur and d and d[0] != cur[0] and d[0] != 0xFFFFFFFF:
+            continue
+        if hidden in (prop(w, "_NET_WM_STATE", length=64) or []):
+            continue
+        r = framed(w)
+        if r and r[0] <= x < r[0] + r[2] and r[1] <= y < r[1] + r[3]:
+            return w
+    return 0
+
+# ---------- jade 自己的窗口 ----------
+# jade 和它的上级进程（shell、终端、编辑器）：打进它们窗口的字会变成 jade 收到的用户消息，回车就发出去，
+# 所以 type、key 在它们在前台时不做，click、drag 不落在它们上面。往上找到会话、桌面的进程为止（面板、桌面是它们的，要能点）。
+# tmux、screen 里跑的 jade 找不到外面的终端（终端不是它的上级）
+STOP_AT = ("systemd", "init", "sshd", "login", "xinit", "lightdm", "gdm", "sddm", "gnome-shell", "plasmashell", "kwin_x11", "kwin_wayland",
+    "xfce4-panel", "xfdesktop", "xfwm4", "openbox", "dbus-run-sessio", "dbus-daemon")
+
+def ancestry(pid):
+    own = set()
+    while pid > 1 and pid not in own:
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                s = f.read()
+        except OSError:
+            break
+        comm = s[s.index("(") + 1:s.rindex(")")]
+        if comm in STOP_AT or comm.startswith("gdm-") or comm.endswith("session"):
+            break
+        own.add(pid)
+        pid = int(s[s.rindex(")") + 2:].split()[1])
+    return own
+
+OWN = ancestry(int(os.environ.get("JADE_COMPUTER_PID") or 0))
+
+def own(win):
+    p = prop(win, "_NET_WM_PID") if win else None
+    return bool(p) and p[0] in OWN
+
+# 前台是 jade 的窗口时只让切走：带 super 的组合由桌面处理，alt+tab、alt+esc 切窗口
+def switches_away(names):
+    if "meta" in names:
+        return True
+    return "alt" in names and len(names) > 1 and all(n in ("alt", "shift", "tab", "esc") for n in names)
+
+OWN_FOCUS = "ERR the active window is the one jade runs in, so nothing was typed or pressed there: click the window you mean to type into (or switch to it with alt+tab) first"
+OWN_POINT = "ERR that point is on the window jade runs in, so it was not clicked: the window you mean may be smaller than the screen or behind it"
 
 def title():
     w = active()
@@ -490,10 +552,13 @@ def type_text(text):
     shift = x11.XKeysymToKeycode(dpy, x11.XStringToKeysym(b"Shift_L"))
     scratch = keymap["free"][-1] if keymap["free"] else 0
     used = False
+    # 键盘输入进的是当时的前台窗口：每个字之前看前台还是开始时那个，换了就停（别的窗口弹出来、点击点到了后面的窗口）
+    fg = active()
+    text = text.replace("\r", "")
     try:
-        for ch in text:
-            if ch == "\r":
-                continue
+        for k, ch in enumerate(text):
+            if active() != fg:
+                return "ERR the active window changed after %d of %d characters, so the rest was not typed: look at the screen, click the field again and type what is missing" % (k, len(text))
             if ch == "\n":
                 key(["enter"])
                 time.sleep(0.005)
@@ -518,6 +583,7 @@ def type_text(text):
             if level == 1:
                 press(shift, False)
             time.sleep(0.005)
+        return "OK"
     finally:
         if used:
             arr = (c_ulong * keymap["per"])(*([0] * keymap["per"]))
@@ -548,6 +614,8 @@ def run(line):
     if px <= m[0] + 2 and py <= m[1] + 2:
         return "STOP"
     if a[0] == "click":
+        if own(window_at(i(1), i(2))):
+            return OWN_POINT
         b = BUTTONS.get(a[3], 1)
         move(i(1), i(2))
         time.sleep(0.03)
@@ -567,6 +635,8 @@ def run(line):
         return "OK"
     if a[0] == "drag":
         x1, y1, x2, y2, b = i(1), i(2), i(3), i(4), BUTTONS.get(a[5], 1)
+        if own(window_at(x1, y1)) or own(window_at(x2, y2)):
+            return OWN_POINT
         move(x1, y1)
         time.sleep(0.05)
         button(b, True)
@@ -590,9 +660,12 @@ def run(line):
     if a[0] == "scrollto":
         return scroll_to(i(1), i(2), a[3] == "bottom")
     if a[0] == "type":
-        type_text(base64.b64decode(a[1]).decode("utf-8"))
-        return "OK"
+        if own(active()):
+            return OWN_FOCUS
+        return type_text(base64.b64decode(a[1]).decode("utf-8"))
     if a[0] == "key":
+        if own(active()) and not switches_away(a[1:]):
+            return OWN_FOCUS
         key(a[1:])
         return "OK"
     return "ERR unknown command"
@@ -609,7 +682,8 @@ for line in sys.stdin:
     out(r)
 `;
 
-export function linuxDriver(): Driver {
+/** ownPid：从这个进程往上找 jade 自己的窗口（默认 jade 自己；冒烟测试拿一个窗口的进程来试） */
+export function linuxDriver(ownPid = process.pid): Driver {
   return helperDriver({
     name: "Linux helper",
     readyMs: 30_000,
@@ -617,7 +691,7 @@ export function linuxDriver(): Driver {
       return spawn("python3", ["-u", "-c", PYTHON], {
         stdio: ["pipe", "pipe", "pipe"],
         // GDK 按物理像素算，和 XTest、AT-SPI 的屏幕坐标一致
-        env: { ...process.env, GDK_SCALE: "1", GDK_DPI_SCALE: "1", NO_AT_BRIDGE: "1" },
+        env: { ...process.env, GDK_SCALE: "1", GDK_DPI_SCALE: "1", NO_AT_BRIDGE: "1", JADE_COMPUTER_PID: String(ownPid) },
       });
     },
   });

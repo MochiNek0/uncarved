@@ -8,6 +8,8 @@
 // 截屏用 CGWindowListCreateImage：macOS 15 的 SDK 把它标成不可用（要用 ScreenCaptureKit，异步、要 14 以上），
 // 运行时还在，用 dlsym 取，编译不受 SDK 影响；取不到或返回空时退回 /usr/sbin/screencapture。
 //
+// 不碰 jade 自己的窗口（终端、编辑器，见 Swift 的 own）：打进去的字会变成用户的消息。type 每个字之前看前台应用还是不是开始时那个。
+//
 // 控件：读前台应用的焦点窗口的辅助功能树，AXRole 换成 driver.ts 里 UI Automation 的叫法。Chrome、Electron 的网页内容要先给应用设
 // AXManualAccessibility 才有，所以每个应用第一次读两遍（和 Windows 一样）。
 //
@@ -81,8 +83,14 @@ func encode(_ img: CGImage, quality: Int) -> Data? {
 // ---------- 窗口和显示器 ----------
 // 前台应用。不用 NSWorkspace.frontmostApplication：它靠主线程的 run loop 收通知更新，这个命令行程序没有 run loop，
 // 一直是启动时的那个（CI 里 open 了 TextEdit，它还说是 Finder）。先问辅助功能哪个应用有焦点，再看窗口列表（从前往后）最前面的普通窗口
+// 问焦点在哪个应用：那个应用卡住时默认要等 6 s（type 每个字都问一次）
+let systemWide: AXUIElement = {
+  let e = AXUIElementCreateSystemWide()
+  AXUIElementSetMessagingTimeout(e, 1.0)
+  return e
+}()
 func frontPid() -> pid_t? {
-  if let app = attr(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute) {
+  if let app = attr(systemWide, kAXFocusedApplicationAttribute) {
     var pid: pid_t = 0
     if AXUIElementGetPid(app as! AXUIElement, &pid) == .success, pid > 0 { return pid }
   }
@@ -128,6 +136,49 @@ func desktop() -> CGRect {
   guard CGGetActiveDisplayList(16, &ids, &n) == .success, n > 0 else { return CGDisplayBounds(CGMainDisplayID()) }
   return ids[0..<Int(n)].map { CGDisplayBounds($0) }.reduce(CGRect.null) { $0.union($1) }
 }
+
+// 这一点上最上面的窗口所属的进程（窗口列表从前往后，看不见的跳过）
+func ownerAt(_ p: CGPoint) -> pid_t? {
+  guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
+  for w in list {
+    if let a = w[kCGWindowAlpha as String] as? Double, a <= 0 { continue }
+    guard let b = w[kCGWindowBounds as String] as? NSDictionary,
+          let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.contains(p) else { continue }
+    return (w[kCGWindowOwnerPID as String] as? Int).map { pid_t($0) }
+  }
+  return nil
+}
+
+// ---------- jade 自己的窗口 ----------
+// jade 和它的上级进程（shell、login、Terminal 或编辑器），再加上系统记的"负责"jade 的进程（隐私权限算在它头上的那个应用：
+// iTerm2 这类经自己的服务进程起 shell 的终端，不在上级里）。打进它们窗口的字会变成 jade 收到的用户消息，回车就发出去，
+// 所以 type、key 在它们在前台时不做，click、drag 不落在它们上面。tmux 里跑的 jade 找不到外面的终端
+func parentPid(_ pid: pid_t) -> pid_t {
+  var info = kinfo_proc()
+  var size = MemoryLayout<kinfo_proc>.stride
+  var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+  guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return 0 }
+  return info.kp_eproc.e_ppid
+}
+typealias ResponsibleFor = @convention(c) (pid_t) -> pid_t
+let responsibleFor: ResponsibleFor? = dlsym(rtld, "responsibility_get_pid_responsible_for_pid").map { unsafeBitCast($0, to: ResponsibleFor.self) }
+let own: Set<pid_t> = {
+  var s = Set<pid_t>()
+  guard let v = ProcessInfo.processInfo.environment["JADE_COMPUTER_PID"], let jade = pid_t(v), jade > 1 else { return s }
+  var p = jade
+  while p > 1 && s.insert(p).inserted { p = parentPid(p) }
+  if let f = responsibleFor { let r = f(jade); if r > 1 { s.insert(r) } }
+  return s
+}()
+func isOwn(_ pid: pid_t?) -> Bool { pid.map { own.contains($0) } ?? false }
+
+// 前台是 jade 的窗口时只让切走：cmd+tab 换应用，cmd+space 开 Spotlight（cmd 加别的键在终端里是它自己的快捷键，cmd+v 是粘贴）
+func switchesAway(_ names: [String]) -> Bool {
+  names.contains("meta") && (names.contains("tab") || names.contains("space")) && names.allSatisfy { ["meta", "shift", "tab", "space"].contains($0) }
+}
+
+let OWN_FOCUS = "ERR the active window is the one jade runs in, so nothing was typed or pressed there: click the window you mean to type into (or switch to it with cmd+tab) first"
+let OWN_POINT = "ERR that point is on the window jade runs in, so it was not clicked: the window you mean may be smaller than the screen or behind it"
 
 func b64(_ s: String, _ max: Int = 200) -> String {
   Data(String(s.prefix(max)).utf8).base64EncodedString()
@@ -437,10 +488,15 @@ func key(_ names: [String]) throws {
   }
 }
 
-func typeText(_ text: String) {
-  for ch in text {
-    if ch == "\r" { continue }
-    if ch == "\n" || ch == "\r\n" { try? key(["enter"]); usleep(5000); continue }
+// 键盘输入进的是当时的前台应用：每个字之前看前台还是开始时那个，换了就停
+func typeText(_ text: String) -> String {
+  let fg = frontPid()
+  let chars = Array(text.replacingOccurrences(of: "\r\n", with: "\n").filter { $0 != "\r" })
+  for (k, ch) in chars.enumerated() {
+    if frontPid() != fg {
+      return "ERR the active window changed after \(k) of \(chars.count) characters, so the rest was not typed: look at the screen, click the field again and type what is missing"
+    }
+    if ch == "\n" { try? key(["enter"]); usleep(5000); continue }
     let u = Array(String(ch).utf16)
     for down in [true, false] {
       let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
@@ -450,6 +506,7 @@ func typeText(_ text: String) {
     }
     usleep(5000)
   }
+  return "OK"
 }
 
 func run(_ line: String) throws -> String {
@@ -471,6 +528,7 @@ func run(_ line: String) throws -> String {
   switch a[0] {
   case "click":
     let p = CGPoint(x: i(1), y: i(2))
+    if isOwn(ownerAt(p)) { return OWN_POINT }
     let (b, down, up, _) = buttons(a[3])
     mouse(.mouseMoved, p, b)
     usleep(30_000)
@@ -488,6 +546,7 @@ func run(_ line: String) throws -> String {
     return "OK"
   case "drag":
     let p1 = CGPoint(x: i(1), y: i(2)), p2 = CGPoint(x: i(3), y: i(4))
+    if isOwn(ownerAt(p1)) || isOwn(ownerAt(p2)) { return OWN_POINT }
     let (b, down, up, dragged) = buttons(a[5])
     mouse(.mouseMoved, p1, b)
     usleep(50_000)
@@ -512,10 +571,12 @@ func run(_ line: String) throws -> String {
     return try scrollTo(i(1), i(2), a[3] == "bottom")
   case "type":
     guard let d = Data(base64Encoded: a.count > 1 ? a[1] : ""), let s = String(data: d, encoding: .utf8) else { throw Fail("bad text") }
-    typeText(s)
-    return "OK"
+    if isOwn(frontPid()) { return OWN_FOCUS }
+    return typeText(s)
   case "key":
-    try key(Array(a.dropFirst()))
+    let names = Array(a.dropFirst())
+    if isOwn(frontPid()) && !switchesAway(names) { return OWN_FOCUS }
+    try key(names)
     return "OK"
   default:
     return "ERR unknown command"
@@ -555,13 +616,14 @@ async function compiled(signal: AbortSignal): Promise<string> {
   return bin;
 }
 
-export function macosDriver(): Driver {
+/** ownPid：从这个进程往上找 jade 自己的窗口（默认 jade 自己；冒烟测试拿一个窗口的进程来试） */
+export function macosDriver(ownPid = process.pid): Driver {
   return helperDriver({
     name: "macOS helper",
     readyMs: 30_000,
     async start(signal) {
       const bin = await compiled(signal);
-      return spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"] });
+      return spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, JADE_COMPUTER_PID: String(ownPid) } });
     },
   });
 }

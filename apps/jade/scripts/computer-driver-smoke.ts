@@ -1,6 +1,6 @@
 // 在真的桌面上试一遍这台机器的 computer 驱动（Windows、macOS、Linux 的 X11）：起辅助进程、截图、读控件。
-// 给 --gtk 时（Linux 的 CI 用）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果。
-// 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字、cmd+s 存盘，从控件列表和文件内容核对。
+// 给 --gtk 时（Linux 的 CI 用）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果，再查把它当成 jade 的窗口时不往里打字、点击。
+// 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字、cmd+s 存盘，从控件列表和文件内容核对，再查把它当成 jade 的应用时不往里打字、点击。
 // 给 --no-screen 时（macOS 的 CI 用，没有屏幕录制和辅助功能的权限）只查辅助进程编得出、起得来、答得上 fg 和 title。
 // 给 --winforms 时（Windows，在终端里跑，终端在前台）先查不往这个终端打字、点击，再开一个 WinForms 窗口和一个挡住它一个按钮的置顶窗口，
 // 查被挡住的按钮不在控件列表里、露了一半的输入框（中心在窗口外面）按列出的位置点得中、窗口没最大化时点到后面露出来的终端会被拒、
@@ -166,6 +166,8 @@ try {
         check(after.some((e) => e.role === "button" && e.name === "Hi Ada é"), "the click reached the button");
         const s2 = await driver.screenshot(1280, signal(), 0);
         check(s2.mediaType === "image/png" && s2.data.subarray(1, 4).toString() === "PNG", "a PNG screenshot");
+        // 把 GTK 窗口的进程当成 jade：它的窗口在前台时不打字、不按键，点它被拒
+        await refusedIn(linuxDriver(app.pid), centre(edit), "Hi Ada é");
       }
       app.kill();
     }
@@ -175,6 +177,33 @@ try {
   }
 } finally {
   driver.close();
+}
+
+/**
+ * 另一个驱动把前台窗口的进程当成 jade：type、key、点它都被拒，前台窗口的控件没变（point 是窗口里的一点，button 是之后还在的按钮名字）
+ */
+async function refusedIn(own: Driver, point: readonly [number, number], button?: string) {
+  try {
+    const before = JSON.stringify(await own.elements(80, signal()));
+    for (const [what, run] of [
+      ["type", () => own.type("x", signal())],
+      ["key", () => own.key(["ctrl", "a"], signal())],
+      ["a click", () => own.click(point[0], point[1], "left", 1, signal())],
+    ] as const) {
+      try {
+        await run();
+        check(false, `${what} is refused in a window of jade's own process`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        check(msg.includes("jade runs in"), `${what} is refused in a window of jade's own process (${msg.slice(0, 80)}…)`);
+      }
+    }
+    const after = await own.elements(80, signal());
+    check(JSON.stringify(after) === before, "the window did not change");
+    if (button) check(after.some((e) => e.name === button), `${JSON.stringify(button)} is still there`);
+  } finally {
+    own.close();
+  }
 }
 
 /** TextEdit：点正文、打字（含换行和不在键盘上的字）、cmd+s 存盘 */
@@ -205,6 +234,10 @@ async function textEdit(before: number) {
   check(lines(text) === want, "typing reached the text area, with the line break");
   const saved = readFileSync(file, "utf8");
   check(lines(saved) === want, `cmd+s saved the file (${JSON.stringify(saved)})`);
+  // 把 TextEdit 当成 jade 所在的应用：不往里打字、按键，点正文被拒
+  const pid = Number(spawnSync("pgrep", ["-x", "TextEdit"], { encoding: "utf8" }).stdout.trim().split("\n")[0]);
+  check(pid > 0, `TextEdit's pid is ${pid}`);
+  if (pid > 0) await refusedIn(macosDriver(pid), centre(doc));
   spawnSync("osascript", ["-e", 'tell application "TextEdit" to quit saving no']);
 }
 
