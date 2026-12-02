@@ -1,10 +1,10 @@
-// 在真的桌面上试一遍这台机器的 computer 驱动（Windows、macOS、Linux 的 X11）：起辅助进程、截图、读控件。
-// 给 --gtk 时（Linux 的 CI 用）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果。
-// 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字、cmd+s 存盘，从控件列表和文件内容核对。
+// 在真的桌面上试一遍这台机器的 computer 驱动（Windows、macOS、Linux 的 X11 和 Wayland）：起辅助进程、截图、读控件。
+// 给 --gtk 时（Linux 的 CI 用，Xvfb 上的 X11 和无头 gnome-shell 上的 Wayland）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果，查 window、texts，再查把它当成 jade 的窗口时不往里打字、点击。
+// 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字（中文经剪贴板粘贴，剪贴板换得回来）、cmd+s 存盘，查截图用的是 ScreenCaptureKit，从控件列表和文件内容核对，查 Vision 的 OCR 认得出打的字、拼图是 PNG，查 window、osascript 对话框里的 texts，再查把它当成 jade 的应用时不往里打字、点击。
 // 给 --no-screen 时（macOS 的 CI 用，没有屏幕录制和辅助功能的权限）只查辅助进程编得出、起得来、答得上 fg 和 title。
 // 给 --winforms 时（Windows，在终端里跑，终端在前台）先查不往这个终端打字、点击，再开一个 WinForms 窗口和一个挡住它一个按钮的置顶窗口，
 // 查被挡住的按钮不在控件列表里、露了一半的输入框（中心在窗口外面）按列出的位置点得中、窗口没最大化时点到后面露出来的终端会被拒、
-// 长文本打得完、打字中途前台窗口换了就停。
+// 长文本打得完、中文经剪贴板粘得进去且剪贴板换得回来、打字中途前台窗口换了就停。
 // 给 --browser 时（Windows，同样在终端里跑）用临时的用户目录开一个没最大化的 Chrome（没有时用 Edge），网页里一个输入框下半截在可见区外、一个上半截被滚上去，
 // 查列出的中心在网页可见区里、点下去打得进去，点后面露出来的终端被拒。
 //
@@ -40,6 +40,7 @@ entry = Gtk.Entry()
 entry.set_placeholder_text("Name")
 button = Gtk.Button(label="Greet")
 button.connect("clicked", lambda b: b.set_label("Hi " + entry.get_text()))
+box.pack_start(Gtk.Label(label="Hello from jade"), False, False, 0)
 box.pack_start(entry, False, False, 0)
 box.pack_start(button, False, False, 0)
 w.add(box)
@@ -139,11 +140,14 @@ try {
   } else {
     let app: ReturnType<typeof spawn> | undefined;
     if (args.has("--gtk")) {
+      // GNOME 启动时在概览里：先退出来
+      if (process.env.XDG_SESSION_TYPE === "wayland") await driver.key(["esc"], signal());
       app = spawn("python3", ["-c", GTK_APP], { stdio: "inherit" });
       await driver.settle(1500, 5000, true, signal(), fg);
     }
     const shot = await driver.screenshot(1280, signal(), 80);
-    check(shot.data.length > 1000 && shot.shotWidth > 0, `screenshot ${shot.width}x${shot.height} -> ${shot.shotWidth}x${shot.shotHeight}, ${shot.data.length} bytes`);
+    check(shot.data.length > 1000 && shot.shotWidth > 0, `screenshot ${shot.width}x${shot.height} -> ${shot.shotWidth}x${shot.shotHeight}, ${shot.data.length} bytes${shot.via ? `, via ${shot.via}` : ""}`);
+    if (process.env.XDG_SESSION_TYPE === "wayland" && args.has("--gtk")) check(shot.via === "pipewire-mutter", "screenshots come from mutter's screen cast over PipeWire");
     const els = await driver.elements(80, signal());
     console.log(`elements (${els.length}):\n  ${show(els)}`);
     console.log("settle", await driver.settle(300, 1500, false, signal()));
@@ -166,6 +170,9 @@ try {
         check(after.some((e) => e.role === "button" && e.name === "Hi Ada é"), "the click reached the button");
         const s2 = await driver.screenshot(1280, signal(), 0);
         check(s2.mediaType === "image/png" && s2.data.subarray(1, 4).toString() === "PNG", "a PNG screenshot");
+        await windowAndTexts(edit, "Hello from jade");
+        // 把 GTK 窗口的进程当成 jade：它的窗口在前台时不打字、不按键，点它被拒
+        await refusedIn(linuxDriver(app.pid), centre(edit), "Hi Ada é");
       }
       app.kill();
     }
@@ -175,6 +182,63 @@ try {
   }
 } finally {
   driver.close();
+}
+
+/** window 是前台窗口（含 inside 的中心、比屏幕小），texts 里有 text */
+async function windowAndTexts(inside: Element | undefined, text: string) {
+  const win = await driver.window?.(signal());
+  const shot = await driver.screenshot(640, signal());
+  console.log(`window ${JSON.stringify(win)}`);
+  check(!!win && win.width < shot.width && win.height < shot.height, "the window is smaller than the screen");
+  if (win && inside) {
+    const [x, y] = centre(inside);
+    check(x >= win.x && x < win.x + win.width && y >= win.y && y < win.y + win.height, `the window contains ${inside.role} ${JSON.stringify(inside.name)}`);
+  }
+  const texts = (await driver.texts?.(2000, signal())) ?? [];
+  console.log(`texts: ${JSON.stringify(texts)}`);
+  check(texts.some((t) => t.includes(text)), `texts has ${JSON.stringify(text)}`);
+}
+
+/**
+ * 另一个驱动把前台窗口的进程当成 jade：type、key、点它都被拒，前台窗口的控件没变（point 是窗口里的一点，button 是之后还在的按钮名字）
+ */
+async function refusedIn(own: Driver, point: readonly [number, number], button?: string) {
+  try {
+    const before = JSON.stringify(await own.elements(80, signal()));
+    for (const [what, run] of [
+      ["type", () => own.type("x", signal())],
+      ["key", () => own.key(["ctrl", "a"], signal())],
+      ["a click", () => own.click(point[0], point[1], "left", 1, signal())],
+    ] as const) {
+      try {
+        await run();
+        check(false, `${what} is refused in a window of jade's own process`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        check(msg.includes("jade runs in"), `${what} is refused in a window of jade's own process (${msg.slice(0, 80)}…)`);
+      }
+    }
+    const after = await own.elements(80, signal());
+    check(JSON.stringify(after) === before, "the window did not change");
+    if (button) check(after.some((e) => e.name === button), `${JSON.stringify(button)} is still there`);
+  } finally {
+    own.close();
+  }
+}
+
+/** 截几张图，看每张多久、用的什么方法；macOS 14 起应该是 ScreenCaptureKit */
+async function capturer() {
+  const used: string[] = [];
+  for (let k = 0; k < 3; k++) {
+    const t0 = Date.now();
+    const shot = await driver.screenshot(1280, signal(), 80);
+    console.log(`  screenshot ${k + 1}: ${Date.now() - t0} ms, via ${shot.via}`);
+    used.push(shot.via ?? "");
+  }
+  const t0 = Date.now();
+  console.log(`  settle ${JSON.stringify(await driver.settle(300, 1500, false, signal()))} in ${Date.now() - t0} ms`);
+  const major = Number(spawnSync("sw_vers", ["-productVersion"], { encoding: "utf8" }).stdout.split(".")[0]);
+  if (major >= 14) check(used.every((u) => u === "sck"), `screenshots use ScreenCaptureKit on macOS ${major}`);
 }
 
 /** TextEdit：点正文、打字（含换行和不在键盘上的字）、cmd+s 存盘 */
@@ -188,16 +252,23 @@ async function textEdit(before: number) {
   console.log("lsappinfo front:", spawnSync("lsappinfo", ["info", "-only", "name", front], { encoding: "utf8" }).stdout.trim());
   const title = await driver.title(signal());
   check(title.includes("note"), `TextEdit is in front (${JSON.stringify(title)})`);
+  const t0 = Date.now();
   const els = await driver.elements(80, signal());
-  console.log(`elements (${els.length}):\n  ${show(els)}`);
+  console.log(`elements in ${Date.now() - t0} ms (${els.length}):\n  ${show(els)}`);
+  await capturer();
   const doc = els.find((e) => e.role === "document");
   check(!!doc, "the text area is in the element list as a document");
   if (!doc) return;
   // 第二行用数字开头：TextEdit 会把行首的小写字母自动改成大写（line 2 -> Line 2）
-  const want = "Ada é\n2 lines";
+  // "Ada " 一个键一个键地打；后面有 ASCII 以外的字，经剪贴板粘贴，粘完剪贴板换回原来的
+  const want = "Ada é 出来，临近了\n2 lines";
   const lines = (t: string) => t.replace(/\r\n?/g, "\n");
+  spawnSync("pbcopy", { input: "jade smoke clipboard" });
   await driver.click(...centre(doc), "left", 1, signal());
-  await driver.type(want, signal());
+  await driver.type("Ada ", signal());
+  await driver.type(want.slice(4), signal());
+  const clip = spawnSync("pbpaste", { encoding: "utf8" }).stdout;
+  check(clip === "jade smoke clipboard", `the clipboard is back to what it was after pasting (${JSON.stringify(clip)})`);
   await driver.key(["meta", "s"], signal());
   await driver.settle(500, 3000, false, signal());
   const text = (await driver.elements(80, signal())).find((e) => e.role === "document")?.value ?? "";
@@ -205,6 +276,43 @@ async function textEdit(before: number) {
   check(lines(text) === want, "typing reached the text area, with the line break");
   const saved = readFileSync(file, "utf8");
   check(lines(saved) === want, `cmd+s saved the file (${JSON.stringify(saved)})`);
+  // OCR（Vision）：前台的 TextEdit 里认得出刚打的字，位置在窗口里；拼图是 PNG
+  if (driver.ocr && driver.crops) {
+    const t1 = Date.now();
+    const read = await driver.ocr(1500, signal());
+    console.log(`ocr in ${Date.now() - t1} ms: ${JSON.stringify(read.map((l) => `${l.text} @${l.x},${l.y} ${l.width}x${l.height} ${l.hash}`))}`);
+    const ada = read.find((l) => l.text.includes("Ada"));
+    check(!!ada && !!ada.hash, "OCR reads the typed text, with a fingerprint");
+    check(read.some((l) => l.text.includes("出来")), "OCR reads the Chinese text");
+    if (ada) {
+      const sheets = await driver.crops(read.slice(0, 3).map((l, i) => ({ x: l.x, y: l.y, width: l.width, height: l.height, label: i + 1 })), signal());
+      console.log(`crops: ${sheets.map((b) => b.length).join(", ")} bytes`);
+      check(sheets.length === 1 && sheets[0]!.subarray(1, 4).toString() === "PNG", "crops gives one PNG sheet");
+    }
+  }
+  const win = await driver.window?.(signal());
+  console.log(`window ${JSON.stringify(win)}`);
+  const [dx, dy] = centre(doc);
+  check(!!win && dx >= win.x && dx < win.x + win.width && dy >= win.y && dy < win.y + win.height, "the window contains the text area");
+  // osascript 自己的对话框：它的字是 AXStaticText。不让 TextEdit 开（tell application 要"自动化"的权限，CI 上弹出权限框挡在前面）
+  const dialog = spawn("osascript", ["-e", "activate", "-e", 'display dialog "Hello from jade"'], { stdio: "ignore" });
+  try {
+    console.log("dialog settle", await driver.settle(500, 5000, true, signal(), await driver.foreground(signal())));
+    const texts = (await driver.texts?.(2000, signal())) ?? [];
+    console.log(`texts: ${JSON.stringify(texts)}`);
+    check(texts.some((t) => t.includes("Hello from jade")), "texts has the dialog's text");
+    await driver.key(["esc"], signal());
+    await driver.settle(300, 2000, false, signal());
+  } finally {
+    dialog.kill();
+  }
+  spawnSync("open", ["-a", "TextEdit"]);
+  await driver.settle(500, 3000, false, signal());
+  check((await driver.title(signal())).includes("note"), "TextEdit is in front again");
+  // 把 TextEdit 当成 jade 所在的应用：不往里打字、按键，点正文被拒
+  const pid = Number(spawnSync("pgrep", ["-x", "TextEdit"], { encoding: "utf8" }).stdout.trim().split("\n")[0]);
+  check(pid > 0, `TextEdit's pid is ${pid}`);
+  if (pid > 0) await refusedIn(macosDriver(pid), centre(doc));
   spawnSync("osascript", ["-e", 'tell application "TextEdit" to quit saving no']);
 }
 
@@ -277,6 +385,18 @@ async function winForms(before: number, terminal: Element[]) {
     // 多行输入框里回车是 \r\n
     const want = long.length + (long.match(/\n/g)?.length ?? 0);
     check((await driver.title(signal())) === `jade smoke ${want}`, `typed ${long.length} characters in ${Date.now() - t0} ms without timing out`);
+    // 有中文时经剪贴板粘贴，粘完换回原来的剪贴板
+    const clip = (set?: string) => spawnSync("powershell.exe", ["-NoProfile", "-Command", set === undefined ? "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw" : "Set-Clipboard -Value $env:JADE_SMOKE_CLIP"], { encoding: "utf8", windowsHide: true, env: { ...process.env, JADE_SMOKE_CLIP: set ?? "" } }).stdout.trimEnd();
+    const users = clip();
+    clip("jade smoke 剪贴板");
+    await driver.key(["ctrl", "a"], signal());
+    const cjk = "出来，临近了。跨年！好";
+    await driver.type(cjk, signal());
+    await driver.settle(300, 1500, false, signal());
+    const box = (await driver.elements(200, signal())).find((e) => e.role === "edit");
+    check(box?.value === cjk, `pasted ${JSON.stringify(cjk)} (the box has ${JSON.stringify(box?.value)})`);
+    check(clip() === "jade smoke 剪贴板", "the clipboard is back to what it was after pasting");
+    clip(users);
     try {
       await driver.type("#" + "x".repeat(200), signal());
       check(false, "typing stops when another window takes the focus");

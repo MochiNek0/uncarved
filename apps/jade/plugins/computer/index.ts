@@ -1,4 +1,4 @@
-// jade/computer：让模型看屏幕、操作键鼠。Windows（windows.ts）、macOS（macos.ts）、Linux 的 X11 会话（linux.ts），
+// jade/computer：让模型看屏幕、操作键鼠。Windows（windows.ts）、macOS（macos.ts）、Linux 的 X11 和 Wayland（GNOME、KDE）会话（linux.ts），
 // 后两个没在真机上跑过；驱动的接口和协议见 driver.ts，提示词里和系统有关的例子见 platform.ts。
 // Beta，默认不开：/computer on（写进 config.json 的 "jade/computer": {"enabled": true}）或设 JADE_COMPUTER=1 才注册。
 // 它能操作整台电脑，写代码时不该出现在模型面前。
@@ -16,7 +16,7 @@ import { definePlugin } from "@uncarved/jade-api";
 import type { Commands, Models, Renderers } from "@uncarved/jade-api/services";
 import { describeSteps, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
 import type { Driver } from "./driver.ts";
-import { linuxDriver } from "./linux.ts";
+import { linuxDriver, linuxNotes } from "./linux.ts";
 import { macosDriver } from "./macos.ts";
 import { currentPlatform, type Platform } from "./platform.ts";
 import { computerTool, elideOldLooks, KEEP_TEXTS, type ComputerTool } from "./tool.ts";
@@ -58,6 +58,7 @@ export default definePlugin({
           return (
             `Computer use (beta) is ${on ? "on" : "off"}.${env}\n` +
             "When on, the model hands screen work to a sub-agent (use_computer) that sees screenshots and clicks and types; each action goes through approval like other tools.\n" +
+            (platform === "linux" ? linuxNotes() : "") +
             `${platform === "windows" ? "" : `The ${platform === "macos" ? "macOS" : "Linux"} driver has only run in CI so far. `}/computer on|off turns it on or off from the next session.`
           );
         }
@@ -82,7 +83,9 @@ export default definePlugin({
     renderers?.tool({
       tool: USE_COMPUTER,
       summary: (input) => {
-        const task = String((input as { task?: unknown } | null)?.task ?? "");
+        // 旧日志里是 task
+        const i = (input ?? {}) as { goal?: unknown; task?: unknown };
+        const task = String(i.goal ?? i.task ?? "");
         return task.length > 80 ? `${task.slice(0, 80)}…` : task;
       },
       progress(update) {
@@ -123,8 +126,15 @@ export default definePlugin({
       const read = models && ctx.config.read !== false
         ? async (content: Block[], signal: AbortSignal) => {
             const origin = { by: "plugin" as const, id: ctx.plugin };
+            // 照抄字不用想：Anthropic 格式的请求要低 effort。2026-12-02 egg-alpha-004 的 blind-chat：低 effort 0/3、34 s，默认 0/3、149 s，
+            // 两边都把"寇/蔻"读乱（设计文档 5.4 第 10a 项）；准确率一样差，要快的
             const res = await models.complete(
-              { system: [{ text: "You read text from screenshot pieces.", stability: "stable", origin, trust: "trusted" }], messages: [{ role: "user", content }], tools: [] },
+              {
+                system: [{ text: "You read text from screenshot pieces.", stability: "stable", origin, trust: "trusted" }],
+                messages: [{ role: "user", content }],
+                tools: [],
+                ext: { anthropic: { body: { output_config: { effort: "low" } } } },
+              },
               { signal, ...(readModel ? { model: readModel } : {}) },
             );
             if (res.usage) control.addUsage?.(res.usage);

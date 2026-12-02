@@ -1,37 +1,60 @@
-// Linux 上的截屏和键鼠：一个常驻的 Python 进程，协议见 driver.ts 的 helperDriver。只支持 X11：
-// Wayland 不让普通程序截别的窗口、发键鼠（要走 xdg-desktop-portal，每次都弹窗问用户），在 Wayland 会话里启动时直接报错。
+// Linux 上的截屏和键鼠：一个常驻的 Python 进程，协议见 driver.ts 的 helperDriver。X11 和 Wayland（GNOME、KDE）各一段后端，
+// 共用的部分（jade 自己的窗口、AT-SPI 的控件和文字、截图缩小、等界面停下来、命令）在 COMMON 里；启动时按会话类型拼起来。
 //
-// 不用 pip 装东西，用桌面发行版自带的：截屏用 GDK（PyGObject，python3-gi、gir1.2-gtk-3.0），键鼠用 libXtst（ctypes），
-// 控件用 AT-SPI（gir1.2-atspi-2.0）。GNOME、KDE 的桌面版一般都装好了；缺了的话启动时报出要装哪个包。
-// 坐标是屏幕的物理像素（GDK_SCALE=1，否则 HiDPI 下 GDK 按逻辑像素算，和 XTest 对不上）。
+// 不用 pip 装东西，用桌面发行版自带的：控件用 AT-SPI（gir1.2-atspi-2.0），缩图用 GdkPixbuf。缺了的话启动时报出要装哪个包。
 //
-// 控件：读前台窗口所属进程（_NET_WM_PID）在 AT-SPI 里的窗口，role 换成 driver.ts 里 UI Automation 的叫法。
+// X11：截屏用 GDK（gir1.2-gtk-3.0），键鼠用 libXtst（ctypes）。坐标是屏幕的物理像素（GDK_SCALE=1，否则 HiDPI 下 GDK 按逻辑像素算，和 XTest 对不上）。
+//
+// Wayland：普通程序不能截别的窗口、发键鼠，要开一个远程桌面会话，画面从 PipeWire 来（GStreamer 的 pipewiresrc，gstreamer1.0-pipewire），
+// 键鼠、剪贴板经会话发。坐标是合成器的逻辑坐标（缩放 200% 的屏上一个单位两个像素），AT-SPI、KWin 也按它算。
+// - GNOME：直接用 mutter 的 org.gnome.Mutter.RemoteDesktop/ScreenCast（GNOME 自己的远程桌面也用它；不弹窗，顶栏有共享屏幕的图标，点停止就是急停）。
+//   不在键盘布局上的字（中文）mutter 会丢掉，经剪贴板粘贴。前台窗口在哪、哪个进程的、鼠标在哪：Wayland 不告诉普通程序，
+//   要装 jade 写的一个 GNOME Shell 扩展（GNOME_EXTENSION，启动时写进扩展目录，用户启用一次）；没启用时只有截图、键鼠和文字，没有控件的位置。
+// - KDE 和别的：xdg-desktop-portal 的 RemoteDesktop（第一次弹窗问用户，Plasma 6 起记住，令牌存在 ~/.local/state/jade）。
+//   前台窗口、鼠标位置用 KWin 脚本问（kdotool 的办法）。中文：Plasma 6.4 起经门户的剪贴板粘贴，6.6 起也能直接打。
+// - AT-SPI 在 Wayland 上只给窗口里的坐标：按前台窗口在屏幕上的位置换算（见 Python 的 front_accessible）。
+//
+// 不碰 jade 自己的窗口（终端、编辑器，见 Python 的 ancestry）：打进去的字会变成用户的消息。type 每个字之前看前台窗口还是不是开始时那个。
+//
+// 控件：读前台窗口所属进程在 AT-SPI 里的窗口，role 换成 driver.ts 里 UI Automation 的叫法。
 // GTK、Qt（开了辅助功能）的程序直接有；Chrome 要用 --force-renderer-accessibility 启动才有网页内容，Firefox 默认有。
 //
-// 只在单元测试里验证过解析和 Python 的语法，辅助进程本身没在真机上跑过（开发机是 Windows）。
+// X11 在 CI（Xvfb + openbox）上跑过；Wayland 的 GNOME 在 CI 的无头 gnome-shell 上跑过，KDE 只检查了 Python 的语法。
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
 import { helperDriver, type Driver } from "./driver.ts";
 
-const PYTHON = String.raw`
-import base64, ctypes, ctypes.util, os, sys, time
+const HEAD = String.raw`
+import base64, ctypes, ctypes.util, json, os, sys, threading, time, zlib
 
 def out(s):
     sys.stdout.write(s.replace("\n", " ") + "\n")
     sys.stdout.flush()
 
-if os.environ.get("XDG_SESSION_TYPE") == "wayland" or not os.environ.get("DISPLAY"):
-    out("ERR the computer tool needs an X11 session: Wayland does not let programs capture the screen or send input (log in with \"GNOME on Xorg\" or similar)")
+try:
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import GdkPixbuf, Atspi
+except Exception as e:
+    out("ERR missing Python packages (" + str(e) + "): install python3-gi, gir1.2-gtk-3.0 and gir1.2-atspi-2.0 (Debian/Ubuntu) or python3-gobject, gtk3 and at-spi2-core")
+    sys.exit(0)
+`;
+
+const X11 = String.raw`
+# ================= X11 =================
+if not os.environ.get("DISPLAY"):
+    out("ERR there is no X display (DISPLAY is not set)")
     sys.exit(0)
 
 try:
-    import gi
     gi.require_version("Gdk", "3.0")
-    gi.require_version("GdkPixbuf", "2.0")
-    gi.require_version("Atspi", "2.0")
-    from gi.repository import Gdk, GdkPixbuf, Atspi
+    from gi.repository import Gdk
 except Exception as e:
-    out("ERR missing Python packages (" + str(e) + "): install python3-gi, gir1.2-gtk-3.0 and gir1.2-atspi-2.0 (Debian/Ubuntu) or python3-gobject, gtk3 and at-spi2-core")
+    out("ERR missing Python packages (" + str(e) + "): install gir1.2-gtk-3.0 (Debian/Ubuntu) or gtk3")
     sys.exit(0)
 
 def lib(name, so):
@@ -85,6 +108,7 @@ if Gdk.Display.get_default() is None:
     Gdk.init([])
 gdisplay = Gdk.Display.get_default()
 groot = Gdk.get_default_root_window()
+VIA = "x11"
 
 def atom(name):
     return x11.XInternAtom(dpy, name.encode(), 0)
@@ -112,12 +136,61 @@ def rect(win):
     x11.XTranslateCoordinates(dpy, win, root, 0, 0, ctypes.byref(ax), ctypes.byref(ay), ctypes.byref(child))
     return (ax.value, ay.value, w.value, h.value)
 
+# 窗口加上窗口管理器画的边框（标题栏）
+def framed(win):
+    r = rect(win)
+    e = prop(win, "_NET_FRAME_EXTENTS") if r else None
+    if not e or len(e) < 4:
+        return r
+    return (r[0] - e[0], r[1] - e[2], r[2] + e[0] + e[1], r[3] + e[2] + e[3])
+
+# 窗口看得见的范围：GTK 自己画边框的窗口（GNOME 的大多数程序）四周有一圈透明的阴影（_GTK_FRAME_EXTENTS），去掉；
+# 窗口管理器画边框的加上边框
+def visible(win):
+    g = prop(win, "_GTK_FRAME_EXTENTS")
+    if g and len(g) >= 4:
+        r = rect(win)
+        return r and (r[0] + g[0], r[1] + g[2], r[2] - g[0] - g[1], r[3] - g[2] - g[3])
+    return framed(win)
+
+# 这一点上最上面的顶层窗口（_NET_CLIENT_LIST_STACKING 从下往上排；别的工作区的、最小化的跳过）。0：没有
+def window_at(x, y):
+    hidden = atom("_NET_WM_STATE_HIDDEN")
+    cur = prop(root, "_NET_CURRENT_DESKTOP")
+    for w in reversed(prop(root, "_NET_CLIENT_LIST_STACKING", length=4096) or []):
+        d = prop(w, "_NET_WM_DESKTOP")
+        if cur and d and d[0] != cur[0] and d[0] != 0xFFFFFFFF:
+            continue
+        if hidden in (prop(w, "_NET_WM_STATE", length=64) or []):
+            continue
+        r = framed(w)
+        if r and r[0] <= x < r[0] + r[2] and r[1] <= y < r[1] + r[3]:
+            return w
+    return 0
+
+def pid_of(win):
+    p = prop(win, "_NET_WM_PID") if win else None
+    return p[0] if p else 0
+
+def active_pid():
+    return pid_of(active())
+
+# 这一点上的窗口的进程（0：不知道）
+def owner_at(x, y):
+    return pid_of(window_at(x, y))
+
 def title():
     w = active()
     if not w:
         return ""
     v = prop(w, "_NET_WM_NAME", atom("UTF8_STRING")) or prop(w, "WM_NAME")
     return v.decode("utf-8", "replace") if v else ""
+
+def frame_rect():
+    return rect(active())
+
+def active_rect():
+    return visible(active()) if active() else None
 
 def monitor_at(x, y):
     g = gdisplay.get_monitor_at_point(int(x), int(y)).get_geometry()
@@ -145,10 +218,720 @@ def grab(r):
         raise Exception("could not capture the screen")
     return pb
 
+# 前台窗口在 AT-SPI 里的窗口；X11 上 AT-SPI 给屏幕坐标
+def front_accessible():
+    COORD[:] = [Atspi.CoordType.SCREEN, 0, 0, True]
+    w = active()
+    pid = pid_of(w)
+    return window_of(pid, title()) if pid else None
+
+def stopped():
+    px, py = pointer()
+    m = monitor_at(px, py)
+    return px <= m[0] + 2 and py <= m[1] + 2
+
+def flush():
+    x11.XFlush(dpy)
+
+def move(x, y):
+    xtst.XTestFakeMotionEvent(dpy, -1, x, y, 0)
+    flush()
+
+BUTTONS = {"left": 1, "middle": 2, "right": 3}
+
+def button(name, down):
+    xtst.XTestFakeButtonEvent(dpy, BUTTONS.get(name, 1), 1 if down else 0, 0)
+    flush()
+
+def wheel(n):
+    for _ in range(abs(n)):
+        xtst.XTestFakeButtonEvent(dpy, 5 if n > 0 else 4, 1, 0)
+        xtst.XTestFakeButtonEvent(dpy, 5 if n > 0 else 4, 0, 0)
+    flush()
+
+def keycode_of_name(n):
+    ks = x11.XStringToKeysym(keysym_name(n).encode())
+    kc = x11.XKeysymToKeycode(dpy, ks) if ks else 0
+    if not kc:
+        raise Exception("unknown key: " + n)
+    return kc
+
+def press(kc, down):
+    xtst.XTestFakeKeyEvent(dpy, kc, 1 if down else 0, 0)
+    flush()
+
+def key(names):
+    codes = [keycode_of_name(n) for n in names]
+    for kc in codes:
+        press(kc, True)
+    for kc in reversed(codes):
+        press(kc, False)
+
+keymap = None
+def load_keymap():
+    global keymap
+    lo, hi, per = c_int(), c_int(), c_int()
+    x11.XDisplayKeycodes(dpy, ctypes.byref(lo), ctypes.byref(hi))
+    n = hi.value - lo.value + 1
+    syms = x11.XGetKeyboardMapping(dpy, lo.value, n, ctypes.byref(per))
+    keymap = {"lo": lo.value, "per": per.value, "find": {}, "free": []}
+    for i in range(n):
+        row = [syms[i * per.value + j] for j in range(per.value)]
+        for level in (1, 0):
+            if level < len(row) and row[level]:
+                keymap["find"][row[level]] = (lo.value + i, level)
+        if not any(row):
+            keymap["free"].append(lo.value + i)
+    x11.XFree(syms)
+
+def type_text(text):
+    if keymap is None:
+        load_keymap()
+    shift = x11.XKeysymToKeycode(dpy, x11.XStringToKeysym(b"Shift_L"))
+    scratch = keymap["free"][-1] if keymap["free"] else 0
+    used = False
+    # 键盘输入进的是当时的前台窗口：每个字之前看前台还是开始时那个，换了就停（别的窗口弹出来、点击点到了后面的窗口）
+    fg = active()
+    text = text.replace("\r", "")
+    try:
+        for k, ch in enumerate(text):
+            if active() != fg:
+                return CHANGED % (k, len(text))
+            if ch == "\n":
+                key(["enter"])
+                time.sleep(0.005)
+                continue
+            ks = keysym_of(ch)
+            found = keymap["find"].get(ks)
+            if found:
+                kc, level = found
+            elif scratch:
+                # 键盘布局里没有这个字：临时映射到一个空着的键码（xdotool 也这样）
+                arr = (c_ulong * keymap["per"])(*([ks, ks] + [0] * (keymap["per"] - 2)))
+                x11.XChangeKeyboardMapping(dpy, scratch, keymap["per"], arr, 1)
+                x11.XSync(dpy, 0)
+                time.sleep(0.02)
+                kc, level, used = scratch, 0, True
+            else:
+                raise Exception("cannot type " + repr(ch) + ": no free key code")
+            if level == 1:
+                press(shift, True)
+            press(kc, True)
+            press(kc, False)
+            if level == 1:
+                press(shift, False)
+            time.sleep(0.005)
+        return "OK"
+    finally:
+        if used:
+            arr = (c_ulong * keymap["per"])(*([0] * keymap["per"]))
+            x11.XChangeKeyboardMapping(dpy, scratch, keymap["per"], arr, 1)
+            x11.XSync(dpy, 0)
+
+def pointer():
+    r, c, rx, ry, wx, wy, m = c_ulong(), c_ulong(), c_int(), c_int(), c_int(), c_int(), c_uint()
+    x11.XQueryPointer(dpy, root, ctypes.byref(r), ctypes.byref(c), ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(wx), ctypes.byref(wy), ctypes.byref(m))
+    return rx.value, ry.value
+
+def new_command():
+    pass
+`;
+
+const WAYLAND = String.raw`
+# ================= Wayland =================
+try:
+    gi.require_version("Gst", "1.0")
+    from gi.repository import Gio, GLib, Gst
+    Gst.init(None)
+except Exception as e:
+    out("ERR missing Python packages for Wayland (" + str(e) + "): install gir1.2-gstreamer-1.0 and gstreamer1.0-pipewire (Debian/Ubuntu) or gstreamer1 and pipewire-gstreamer (Fedora)")
+    sys.exit(0)
+if Gst.ElementFactory.find("pipewiresrc") is None:
+    out("ERR GStreamer has no pipewiresrc, which Wayland screenshots need: install gstreamer1.0-pipewire (Debian/Ubuntu) or pipewire-gstreamer (Fedora)")
+    sys.exit(0)
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+DESKTOP = os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":")
+# 信号、KWin 脚本的回话、剪贴板的请求在自己的线程里处理（别的程序随时会来要剪贴板里的字，不能等下一条命令）。
+# AT-SPI 用默认的 context，不在这个线程里
+def wait_for(done, secs):
+    end = time.monotonic() + secs
+    while not done() and time.monotonic() < end:
+        time.sleep(0.01)
+    return done()
+
+loop_ctx = GLib.MainContext.new()
+
+def loop_main():
+    loop_ctx.push_thread_default()
+    GLib.MainLoop.new(loop_ctx, False).run()
+
+threading.Thread(target=loop_main, daemon=True).start()
+
+# 在那个线程里做（订阅信号、登记对象：回调在订阅时线程的默认 context 里跑）
+def on_loop(fn):
+    box = []
+    def cb(*a):
+        try:
+            box.append((True, fn()))
+        except Exception as e:
+            box.append((False, e))
+        return False
+    src = GLib.idle_source_new()
+    src.set_callback(cb)
+    src.attach(loop_ctx)
+    if not wait_for(lambda: box, 5):
+        raise Exception("the D-Bus thread did not answer")
+    if not box[0][0]:
+        raise box[0][1]
+    return box[0][1]
+
+def call(name, path, iface, method, args=None, reply=None, timeout=5000, fds=False):
+    t = GLib.VariantType(reply) if reply else None
+    if fds:
+        r, fl = bus.call_with_unix_fd_list_sync(name, path, iface, method, args, t, Gio.DBusCallFlags.NONE, timeout, None, None)
+        return r.unpack(), fl
+    r = bus.call_sync(name, path, iface, method, args, t, Gio.DBusCallFlags.NONE, timeout, None)
+    return r.unpack() if r is not None else None
+
+def get_prop(name, path, iface, p):
+    return call(name, path, "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", (iface, p)), "(v)")[0]
+
+def subscribe(path, iface, signal, fn):
+    on_loop(lambda: bus.signal_subscribe(None, iface, signal, path, None, Gio.DBusSignalFlags.NONE, lambda c, s, p, i, n, params: fn(*params.unpack())))
+
+def v(t, x):
+    return GLib.Variant(t, x)
+
+closed = []
+clip = {"on": False, "data": b"", "transfers": []}
+MIMES = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"]
+streams = []
+
+# ---------- GNOME：mutter 自己的远程桌面接口 ----------
+MRD, MSC = "org.gnome.Mutter.RemoteDesktop", "org.gnome.Mutter.ScreenCast"
+
+def mutter_session():
+    rd = call(MRD, "/org/gnome/Mutter/RemoteDesktop", MRD, "CreateSession", None, "(o)")[0]
+    sid = get_prop(MRD, rd, MRD + ".Session", "SessionId")
+    sc = call(MSC, "/org/gnome/Mutter/ScreenCast", MSC, "CreateSession", v("(a{sv})", ({"remote-desktop-session-id": v("s", sid)},)), "(o)")[0]
+    state = call("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig", "GetCurrentState")
+    connectors = [m[0] for lm in state[2] for m in lm[5]]
+    for c in connectors:
+        sp = call(MSC, sc, MSC + ".Session", "RecordMonitor", v("(sa{sv})", (c, {"cursor-mode": v("u", 0)})), "(o)")[0]
+        st = {"path": sp, "node": None}
+        subscribe(sp, MSC + ".Stream", "PipeWireStreamAdded", lambda node, st=st: st.__setitem__("node", node))
+        streams.append(st)
+    subscribe(rd, MRD + ".Session", "Closed", lambda: closed.append(1))
+    subscribe(rd, MRD + ".Session", "SelectionTransfer", lambda mime, serial: transfer(serial))
+    call(MRD, rd, MRD + ".Session", "Start")
+    if not wait_for(lambda: all(s["node"] is not None for s in streams), 5):
+        raise Exception("mutter did not start the screen streams")
+    for st in streams:
+        p = get_prop(MSC, st["path"], MSC + ".Stream", "Parameters")
+        x, y = p.get("position", (0, 0))
+        st["rect"] = (x, y) + tuple(p["size"])
+        st["fd"] = None
+    try:
+        call(MRD, rd, MRD + ".Session", "EnableClipboard", v("(a{sv})", ({},)))
+        clip["on"] = True
+    except Exception:
+        pass
+    S = MRD + ".Session"
+    api = {
+        "motion": lambda st, x, y: call(MRD, rd, S, "NotifyPointerMotionAbsolute", v("(sdd)", (st["path"], x, y))),
+        "button": lambda code, down: call(MRD, rd, S, "NotifyPointerButton", v("(ib)", (code, down))),
+        "axis": lambda steps: call(MRD, rd, S, "NotifyPointerAxisDiscrete", v("(ui)", (0, steps))),
+        "keysym": lambda ks, down: call(MRD, rd, S, "NotifyKeyboardKeysym", v("(ub)", (ks, down))),
+        "set": lambda: call(MRD, rd, S, "SetSelection", v("(a{sv})", ({"mime-types": v("as", MIMES)},))),
+        "write": lambda serial: call(MRD, rd, S, "SelectionWrite", v("(u)", (serial,)), "(h)", fds=True),
+        "done": lambda serial, ok: call(MRD, rd, S, "SelectionWriteDone", v("(ub)", (serial, ok))),
+        "read": lambda mime: call(MRD, rd, S, "SelectionRead", v("(s)", (mime,)), "(h)", fds=True),
+        # mutter 的流按像素算：缩放 200% 的屏上逻辑坐标乘 2
+        "scale": True,
+    }
+    return api, "pipewire-mutter"
+
+# ---------- KDE 和别的：xdg-desktop-portal ----------
+PORTAL, PPATH = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
+PRD, PSC, PCB = "org.freedesktop.portal.RemoteDesktop", "org.freedesktop.portal.ScreenCast", "org.freedesktop.portal.Clipboard"
+TOKEN = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "jade", "computer-remote-desktop-token")
+counter = [0]
+
+# 门户的请求：先订阅 Response 再调用，等用户在对话框里选（最多两分钟）
+def request(iface, method, before, options, after=()):
+    counter[0] += 1
+    token = "jade%d_%d" % (os.getpid(), counter[0])
+    sender = bus.get_unique_name()[1:].replace(".", "_")
+    got = []
+    sid = on_loop(lambda: bus.signal_subscribe(PORTAL, "org.freedesktop.portal.Request", "Response", "/org/freedesktop/portal/desktop/request/%s/%s" % (sender, token), None,
+        Gio.DBusSignalFlags.NONE, lambda c, s, p, i, n, params: got.append(params.unpack())))
+    try:
+        opts = dict(options, handle_token=v("s", token))
+        sig = "(" + "".join(t for t, _ in before) + "a{sv}" + "".join(t for t, _ in after) + ")"
+        args = tuple(x for _, x in before) + (opts,) + tuple(x for _, x in after)
+        call(PORTAL, PPATH, iface, method, GLib.Variant(sig, args), "(o)")
+        if not wait_for(lambda: got, 120):
+            raise Exception("the screen sharing dialog was not answered")
+        code, results = got[0]
+        if code != 0:
+            raise Exception("screen sharing and remote control were not allowed (the dialog was cancelled)")
+        return results
+    finally:
+        bus.signal_unsubscribe(sid)
+
+def portal_session():
+    version = get_prop(PORTAL, PPATH, PRD, "version")
+    session = request(PRD, "CreateSession", [], {"session_handle_token": v("s", "jade%d" % os.getpid())})["session_handle"]
+    opts = {"types": v("u", 3)}
+    if version >= 2:
+        opts["persist_mode"] = v("u", 2)
+        try:
+            with open(TOKEN) as f:
+                opts["restore_token"] = v("s", f.read().strip())
+        except OSError:
+            pass
+    request(PRD, "SelectDevices", [("o", session)], opts)
+    request(PSC, "SelectSources", [("o", session)], {"types": v("u", 1), "multiple": v("b", True), "cursor_mode": v("u", 1)})
+    try:
+        call(PORTAL, PPATH, PCB, "RequestClipboard", v("(oa{sv})", (session, {})))
+        can_clip = True
+    except Exception:
+        can_clip = False
+    subscribe(session, "org.freedesktop.portal.Session", "Closed", lambda *a: closed.append(1))
+    subscribe(PPATH, PCB, "SelectionTransfer", lambda s, mime, serial: transfer(serial) if s == session else None)
+    res = request(PRD, "Start", [("o", session), ("s", "")], {})
+    if res.get("restore_token"):
+        try:
+            os.makedirs(os.path.dirname(TOKEN), exist_ok=True)
+            with open(TOKEN, "w") as f:
+                f.write(res["restore_token"])
+        except OSError:
+            pass
+    clip["on"] = can_clip and bool(res.get("clipboard_enabled"))
+    (idx,), fl = call(PORTAL, PPATH, PSC, "OpenPipeWireRemote", v("(oa{sv})", (session, {})), "(h)", fds=True)
+    fd = fl.get(idx)
+    for node, props in res.get("streams", []):
+        x, y = props.get("position", (0, 0))
+        w, h = props.get("size", (0, 0))
+        streams.append({"node": node, "rect": (x, y, w, h), "fd": fd})
+    if not streams:
+        raise Exception("no screen was shared")
+    api = {
+        "motion": lambda st, x, y: call(PORTAL, PPATH, PRD, "NotifyPointerMotionAbsolute", GLib.Variant("(oa{sv}udd)", (session, {}, st["node"], x, y))),
+        "button": lambda code, down: call(PORTAL, PPATH, PRD, "NotifyPointerButton", GLib.Variant("(oa{sv}iu)", (session, {}, code, 1 if down else 0))),
+        "axis": lambda steps: call(PORTAL, PPATH, PRD, "NotifyPointerAxisDiscrete", GLib.Variant("(oa{sv}ui)", (session, {}, 0, steps))),
+        "keysym": lambda ks, down: call(PORTAL, PPATH, PRD, "NotifyKeyboardKeysym", GLib.Variant("(oa{sv}iu)", (session, {}, ks, 1 if down else 0))),
+        "set": lambda: call(PORTAL, PPATH, PCB, "SetSelection", GLib.Variant("(oa{sv})", (session, {"mime_types": v("as", MIMES)}))),
+        "write": lambda serial: call(PORTAL, PPATH, PCB, "SelectionWrite", GLib.Variant("(ou)", (session, serial)), "(h)", fds=True),
+        "done": lambda serial, ok: call(PORTAL, PPATH, PCB, "SelectionWriteDone", GLib.Variant("(oub)", (session, serial, ok))),
+        "read": lambda mime: call(PORTAL, PPATH, PCB, "SelectionRead", GLib.Variant("(os)", (session, mime)), "(h)", fds=True),
+        "scale": False,
+    }
+    return api, "pipewire-portal"
+
+# ---------- 剪贴板：别的程序来要我们放进去的字 ----------
+def transfer(serial):
+    ok = False
+    try:
+        (idx,), fl = API["write"](serial)
+        fd = fl.get(idx)
+        try:
+            os.write(fd, clip["data"])
+            ok = True
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+    try:
+        API["done"](serial, ok)
+    except Exception:
+        pass
+    clip["transfers"].append(serial)
+
+def clip_read():
+    try:
+        (idx,), fl = API["read"](MIMES[0])
+    except Exception:
+        return None
+    fd = fl.get(idx)
+    import select
+    data, end = b"", time.monotonic() + 1
+    try:
+        while time.monotonic() < end:
+            r, _, _ = select.select([fd], [], [], max(0, end - time.monotonic()))
+            if not r:
+                return None
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return data
+            data += chunk
+        return None
+    finally:
+        os.close(fd)
+
+def clip_set(data):
+    clip["data"] = data
+    API["set"]()
+
+# ---------- 会话 ----------
+GNOME = "GNOME" in DESKTOP
+KDE = "KDE" in DESKTOP
+API, VIA, why = None, "", ""
+if GNOME:
+    try:
+        API, VIA = mutter_session()
+    except Exception as e:
+        streams.clear()
+        why = "mutter: " + (str(e) or type(e).__name__) + "; "
+if API is None:
+    try:
+        API, VIA = portal_session()
+    except Exception as e:
+        out("ERR could not start a remote desktop session on Wayland: " + why + "portal: " + (str(e) or type(e).__name__))
+        sys.exit(0)
+
+# ---------- 画面：每个显示器一条 PipeWire 流，留着最新的一帧 ----------
+def on_sample(sink, st):
+    st["sample"] = sink.emit("pull-sample")
+    return Gst.FlowReturn.OK
+
+for st in streams:
+    src = "pipewiresrc path=%d do-timestamp=true" % st["node"] + (" fd=%d" % st["fd"] if st["fd"] is not None else "")
+    p = Gst.parse_launch(src + " ! videoconvert ! video/x-raw,format=RGB ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false")
+    st["sample"] = None
+    p.get_by_name("sink").connect("new-sample", on_sample, st)
+    p.set_state(Gst.State.PLAYING)
+    st["pipe"] = p
+if not wait_for(lambda: all(s["sample"] is not None for s in streams), 8):
+    out("ERR no picture came from the screen stream (PipeWire)")
+    sys.exit(0)
+
+def monitors():
+    return [s["rect"] for s in streams]
+
+def stream_at(x, y):
+    for s in streams:
+        r = s["rect"]
+        if r[0] <= x < r[0] + r[2] and r[1] <= y < r[1] + r[3]:
+            return s
+    return None
+
+def monitor_at(x, y):
+    s = stream_at(x, y) or min(streams, key=lambda s: abs(s["rect"][0] + s["rect"][2] / 2 - x) + abs(s["rect"][1] + s["rect"][3] / 2 - y))
+    return s["rect"]
+
+def desktop():
+    xs = monitors()
+    l, t = min(a[0] for a in xs), min(a[1] for a in xs)
+    return (l, t, max(a[0] + a[2] for a in xs) - l, max(a[1] + a[3] for a in xs) - t)
+
+def frame_of(st):
+    s = st["sample"]
+    caps = s.get_caps().get_structure(0)
+    w, h = caps.get_value("width"), caps.get_value("height")
+    buf = s.get_buffer()
+    ok, mi = buf.map(Gst.MapFlags.READ)
+    if not ok:
+        raise Exception("could not read the screen frame")
+    try:
+        data = bytes(mi.data)
+    finally:
+        buf.unmap(mi)
+    return GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(data), GdkPixbuf.Colorspace.RGB, False, 8, w, h, len(data) // h)
+
+# 截一块（逻辑坐标，在一个显示器里）：帧是像素，按显示器的逻辑大小缩放
+def grab(r):
+    st = stream_at(r[0] + r[2] // 2, r[1] + r[3] // 2) or streams[0]
+    m = st["rect"]
+    pb = frame_of(st)
+    sx, sy = pb.get_width() / m[2], pb.get_height() / m[3]
+    x0, y0 = max(0, int((r[0] - m[0]) * sx)), max(0, int((r[1] - m[1]) * sy))
+    w, h = min(pb.get_width() - x0, int(r[2] * sx)), min(pb.get_height() - y0, int(r[3] * sy))
+    if w < 1 or h < 1:
+        raise Exception("could not capture the screen")
+    pb = pb.new_subpixbuf(x0, y0, w, h)
+    return pb if (w, h) == (r[2], r[3]) else pb.scale_simple(r[2], r[3], GdkPixbuf.InterpType.BILINEAR)
+
+# ---------- 前台窗口：KWin 脚本、jade 的 GNOME Shell 扩展，都没有时问 AT-SPI（没有位置） ----------
+KWIN_JS = """
+const X = %d, Y = %d;
+const w = workspace.activeWindow || workspace.activeClient;
+const g = function (r) { return r ? [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)] : null; };
+const list = workspace.stackingOrder || (workspace.clientList ? workspace.clientList() : []);
+const cur = workspace.currentDesktop;
+let at = 0;
+for (let i = list.length - 1; i >= 0; i--) {
+  const c = list[i];
+  if (c.minimized || c.dock || c.desktopWindow) continue;
+  const on = c.onAllDesktops || (c.desktops ? c.desktops.some(function (d) { return d.id === cur.id; }) : c.desktop === cur || c.desktop === -1);
+  if (!on) continue;
+  const f = c.frameGeometry;
+  if (X >= f.x && X < f.x + f.width && Y >= f.y && Y < f.y + f.height) { at = c.pid; break; }
+}
+const p = workspace.cursorPos;
+callDBus("%s", "/jade", "org.jade.Reply", "Reply", JSON.stringify({ id: w ? String(w.internalId) : "", pid: w ? w.pid : 0, title: w ? w.caption : "",
+  frame: g(w && w.frameGeometry), buffer: g(w && w.bufferGeometry), client: g(w && w.clientGeometry), at: at, pointer: [p.x, p.y] }));
+"""
+replies = []
+SCRIPT = os.path.join(GLib.get_user_runtime_dir() or "/tmp", "jade-kwin-%d.js" % os.getpid())
+
+def on_reply(conn, sender, path, iface, method, params, invocation):
+    replies.append(params.unpack()[0])
+    invocation.return_value(None)
+
+if KDE:
+    node = Gio.DBusNodeInfo.new_for_xml("<node><interface name='org.jade.Reply'><method name='Reply'><arg type='s' direction='in'/></method></interface></node>")
+    on_loop(lambda: bus.register_object("/jade", node.interfaces[0], on_reply, None, None))
+
+def kwin(x, y):
+    with open(SCRIPT, "w") as f:
+        f.write(KWIN_JS % (x, y, bus.get_unique_name()))
+    counter[0] += 1
+    name = "jade%d_%d" % (os.getpid(), counter[0])
+    replies.clear()
+    sid = call("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "loadScript", v("(ss)", (SCRIPT, name)), "(i)")[0]
+    try:
+        for p in ("/Scripting/Script%d" % sid, "/%d" % sid):
+            try:
+                call("org.kde.KWin", p, "org.kde.kwin.Script", "run")
+                break
+            except Exception:
+                continue
+        wait_for(lambda: replies, 2)
+    finally:
+        try:
+            call("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript", v("(s)", (name,)))
+        except Exception:
+            pass
+    return json.loads(replies[0]) if replies else None
+
+def gnome_ext(x, y):
+    return json.loads(call("org.gnome.Shell", "/org/jade/Computer", "org.jade.Computer", "State", v("(ii)", (x, y)), "(s)", timeout=2000)[0])
+
+# AT-SPI 里有 ACTIVE 状态的窗口：知道是哪个进程、标题，不知道在哪
+def atspi_state():
+    desk = Atspi.get_desktop(0)
+    for app in children(desk):
+        for k, w in enumerate(children(app)):
+            try:
+                if w.get_state_set().contains(S.ACTIVE):
+                    pid = app.get_process_id()
+                    return {"id": "%d:%d" % (pid, k), "pid": pid, "title": w.get_name() or "", "acc": w}
+            except Exception:
+                pass
+    return {"id": "", "pid": 0, "title": ""}
+
+cache = {}
+
+def new_command():
+    cache.clear()
+
+def state(x=0, y=0):
+    if (x, y) in cache:
+        return cache[(x, y)]
+    s = None
+    if KDE or GNOME:
+        try:
+            s = kwin(x, y) if KDE else gnome_ext(x, y)
+        except Exception:
+            s = None
+    if s is None:
+        s = atspi_state()
+    cache[(x, y)] = s
+    return s
+
+def active():
+    i = state().get("id") or ""
+    return zlib.crc32(i.encode()) & 0x7FFFFFFF if i else 0
+
+def title():
+    return state().get("title") or ""
+
+def active_pid():
+    return state().get("pid") or 0
+
+def frame_rect():
+    f = state().get("frame")
+    return tuple(f) if f and f[2] > 0 and f[3] > 0 else None
+
+def active_rect():
+    return frame_rect()
+
+def owner_at(x, y):
+    return state(x, y).get("at") or 0
+
+LAST = [None]
+
+def pointer():
+    return state().get("pointer") or LAST[0]
+
+def active_monitor():
+    r = frame_rect()
+    if r:
+        return monitor_at(r[0] + r[2] // 2, r[1] + r[3] // 2)
+    p = pointer()
+    return monitor_at(p[0], p[1]) if p else streams[0]["rect"]
+
+def stopped():
+    if closed:
+        return True
+    p = state().get("pointer")
+    if not p:
+        return False
+    m = monitor_at(p[0], p[1])
+    return p[0] <= m[0] + 2 and p[1] <= m[1] + 2
+
+# AT-SPI 在 Wayland 上给的是窗口里的坐标：窗口在屏幕上的位置取大小对得上的那个框（GTK 的含阴影、Qt 的不含标题栏），
+# 都对不上时当它贴着窗口框的底边、左右居中（标题栏在上面）。不知道窗口在哪（GNOME 没有扩展）时 COORD 的最后一项是 False
+def front_accessible():
+    s = state()
+    acc = s.get("acc")
+    if acc is None and s.get("pid"):
+        acc = window_of(s["pid"], s.get("title") or "")
+    COORD[:] = [Atspi.CoordType.WINDOW, 0, 0, False]
+    f = frame_rect()
+    if acc is None or not f:
+        return acc
+    try:
+        e = acc.get_extents(Atspi.CoordType.WINDOW)
+        ax, ay, aw, ah = e.x, e.y, e.width, e.height
+    except Exception:
+        return acc
+    origin = None
+    for r in (s.get("client"), s.get("buffer"), f):
+        if r and abs(r[2] - aw) <= 2 and abs(r[3] - ah) <= 2:
+            origin = (r[0], r[1])
+            break
+    if origin is None:
+        origin = (f[0] + max(0, (f[2] - aw) // 2), f[1] + max(0, f[3] - ah))
+    COORD[:] = [Atspi.CoordType.WINDOW, origin[0] - ax, origin[1] - ay, True]
+    return acc
+
+# ---------- 键鼠 ----------
+BUTTONS = {"left": 0x110, "right": 0x111, "middle": 0x112}
+
+def move(x, y):
+    st = stream_at(x, y) or min(streams, key=lambda s: abs(s["rect"][0] - x) + abs(s["rect"][1] - y))
+    r = st["rect"]
+    lx, ly = min(max(x - r[0], 0), r[2] - 1), min(max(y - r[1], 0), r[3] - 1)
+    if API["scale"]:
+        pb = st["sample"].get_caps().get_structure(0)
+        lx, ly = lx * pb.get_value("width") / r[2], ly * pb.get_value("height") / r[3]
+    API["motion"](st, float(lx), float(ly))
+    LAST[0] = (x, y)
+
+def button(name, down):
+    API["button"](BUTTONS.get(name, 0x110), down)
+
+def wheel(n):
+    if n:
+        API["axis"](n)
+
+# 键名对应的 X keysym（KEYSYMS 的名字）
+NAMED = {"Control_L": 0xffe3, "Shift_L": 0xffe1, "Alt_L": 0xffe9, "Super_L": 0xffeb, "Return": 0xff0d, "Tab": 0xff09, "Escape": 0xff1b,
+    "BackSpace": 0xff08, "Delete": 0xffff, "space": 0x20, "Up": 0xff52, "Down": 0xff54, "Left": 0xff51, "Right": 0xff53, "Home": 0xff50,
+    "End": 0xff57, "Prior": 0xff55, "Next": 0xff56, "Insert": 0xff63, "equal": 0x3d, "minus": 0x2d, "comma": 0x2c, "period": 0x2e,
+    "slash": 0x2f, "KP_Multiply": 0xffaa}
+
+def keysym_of_name(n):
+    name = keysym_name(n)
+    if name in NAMED:
+        return NAMED[name]
+    if name[0] == "F" and name[1:].isdigit() and 1 <= int(name[1:]) <= 35:
+        return 0xffbe + int(name[1:]) - 1
+    if len(name) == 1 and 0x20 < ord(name) < 0x7f:
+        return ord(name.lower())
+    raise Exception("unknown key: " + n)
+
+def key(names):
+    syms = [keysym_of_name(n) for n in names]
+    for ks in syms:
+        API["keysym"](ks, True)
+    for ks in reversed(syms):
+        API["keysym"](ks, False)
+
+# 键盘布局上没有的字（中文）mutter、Plasma 6.6 以前的 KWin 会丢掉：剪贴板能用时粘贴，粘完把原来的字放回去
+def paste(text):
+    fg = active()
+    old = clip_read()
+    clip_set(text.encode("utf-8"))
+    clip["transfers"].clear()
+    key(["ctrl", "v"])
+    wait_for(lambda: clip["transfers"], 1)
+    time.sleep(0.3)
+    if old:
+        clip_set(old)
+    new_command()
+    if active() != fg:
+        return "ERR the active window changed while pasting, so the text may not have arrived: look at the screen"
+    return "OK"
+
+def type_text(text):
+    text = text.replace("\r", "")
+    if clip["on"] and any(ord(c) > 0x7e for c in text):
+        return paste(text)
+    fg, checked = active(), time.monotonic()
+    for k, ch in enumerate(text):
+        # 问前台窗口要一次 D-Bus（KDE 还要跑一次 KWin 脚本），不每个字都问
+        if time.monotonic() - checked > 0.2:
+            new_command()
+            if active() != fg:
+                return CHANGED % (k, len(text))
+            checked = time.monotonic()
+        if ch == "\n":
+            key(["enter"])
+        else:
+            ks = keysym_of(ch)
+            API["keysym"](ks, True)
+            API["keysym"](ks, False)
+        time.sleep(0.005)
+    return "OK"
+`;
+
+const COMMON = String.raw`
+# ================= 共用 =================
+# ---------- jade 自己的窗口 ----------
+# jade 和它的上级进程（shell、终端、编辑器）：打进它们窗口的字会变成 jade 收到的用户消息，回车就发出去，
+# 所以 type、key 在它们在前台时不做，click、drag 不落在它们上面。往上找到会话、桌面的进程为止（面板、桌面是它们的，要能点）。
+# tmux、screen 里跑的 jade 找不到外面的终端（终端不是它的上级）
+STOP_AT = ("systemd", "init", "sshd", "login", "xinit", "lightdm", "gdm", "sddm", "gnome-shell", "plasmashell", "kwin_x11", "kwin_wayland",
+    "xfce4-panel", "xfdesktop", "xfwm4", "openbox", "dbus-run-sessio", "dbus-daemon")
+
+def ancestry(pid):
+    own = set()
+    while pid > 1 and pid not in own:
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                s = f.read()
+        except OSError:
+            break
+        comm = s[s.index("(") + 1:s.rindex(")")]
+        if comm in STOP_AT or comm.startswith("gdm-") or comm.endswith("session"):
+            break
+        own.add(pid)
+        pid = int(s[s.rindex(")") + 2:].split()[1])
+    return own
+
+OWN = ancestry(int(os.environ.get("JADE_COMPUTER_PID") or 0))
+
+def own(pid):
+    return bool(pid) and pid in OWN
+
+# 前台是 jade 的窗口时只让切走：带 super 的组合由桌面处理，alt+tab、alt+esc 切窗口
+def switches_away(names):
+    if "meta" in names:
+        return True
+    return "alt" in names and len(names) > 1 and all(n in ("alt", "shift", "tab", "esc") for n in names)
+
+OWN_FOCUS = "ERR the active window is the one jade runs in, so nothing was typed or pressed there: click the window you mean to type into (or switch to it with alt+tab) first"
+OWN_POINT = "ERR that point is on the window jade runs in, so it was not clicked: the window you mean may be smaller than the screen or behind it"
+CHANGED = "ERR the active window changed after %d of %d characters, so the rest was not typed: look at the screen, click the field again and type what is missing"
+
 def b64(s, n=200):
     return base64.b64encode((s or "")[:n].encode("utf-8")).decode()
 
-# 截前台窗口所在的显示器。回复 "OK 宽 高 缩小后的宽 高 左 上 base64"
+# 截前台窗口所在的显示器。回复 "OK 宽 高 缩小后的宽 高 左 上 base64 截图用的方法"
 def shot(max_side, quality):
     m = active_monitor()
     pb = grab(m)
@@ -160,13 +943,14 @@ def shot(max_side, quality):
         ok, data = small.save_to_bufferv("jpeg", ["quality"], [str(quality)])
     else:
         ok, data = small.save_to_bufferv("png", [], [])
-    return "OK %d %d %d %d %d %d %s" % (w, h, sw, sh, m[0], m[1], base64.b64encode(data).decode())
+    return "OK %d %d %d %d %d %d %s %s" % (w, h, sw, sh, m[0], m[1], base64.b64encode(data).decode(), VIA)
 
 # ---------- 等界面停下来 ----------
 FP_W, FP_H = 96, 54
 def fingerprint():
+    new_command()
     v = desktop()
-    r = rect(active()) or active_monitor()
+    r = frame_rect() or active_monitor()
     x, y = max(v[0], r[0]), max(v[1], r[1])
     w, h = min(v[0] + v[2], r[0] + r[2]) - x, min(v[1] + v[3], r[1] + r[3]) - y
     if w < 2 or h < 2:
@@ -227,6 +1011,9 @@ for extra in ("PUSH_BUTTON_MENU",):
 ROWS = ("listitem", "treeitem", "dataitem")
 TEXTUAL = tuple(getattr(R, n) for n in ("LABEL", "STATIC", "TEXT") if hasattr(R, n))
 
+# extents 用的坐标：AT-SPI 的坐标类型、加上的偏移、知不知道窗口在屏幕上的哪里（front_accessible 设）
+COORD = [Atspi.CoordType.SCREEN, 0, 0, True]
+
 def children(a):
     try:
         return [c for c in (a.get_child_at_index(i) for i in range(min(a.get_child_count(), 500))) if c is not None]
@@ -235,8 +1022,8 @@ def children(a):
 
 def extents(a):
     try:
-        e = a.get_extents(Atspi.CoordType.SCREEN)
-        return (e.x, e.y, e.width, e.height)
+        e = a.get_extents(COORD[0])
+        return (e.x + COORD[1], e.y + COORD[2], e.width, e.height)
     except Exception:
         return None
 
@@ -317,19 +1104,12 @@ def window_of(pid, name):
             return wins[0]
     return None
 
-def front_accessible():
-    w = active()
-    if not w:
-        return None
-    p = prop(w, "_NET_WM_PID")
-    return window_of(p[0], title()) if p else None
-
-# 每个控件一段：role|x|y|w|h|flags|名字|内容|滚动（同 Windows）
+# 每个控件一段：role|x|y|w|h|flags|名字|内容|滚动（同 Windows）。不知道窗口在屏幕上的哪里时没有控件（位置点不中）
 def elements(limit):
     win = front_accessible()
-    if win is None:
+    if win is None or not COORD[3]:
         return "OK"
-    wr = extents(win) or rect(active())
+    wr = extents(win) or frame_rect()
     if not wr:
         return "OK"
     mon = monitor_at(wr[0] + wr[2] // 2, wr[1] + wr[3] // 2)
@@ -397,12 +1177,87 @@ def elements(limit):
     walk(win, wr, 0)
     return " ".join(["OK"] + parts[:limit])
 
+# 前台窗口里看得见的文字，按界面上的顺序，一段一条（base64），合计最多 max_chars 个字符。
+# 有自己的字的节点（段落、标题、标签）整段取，里面的链接这类子节点在文字里是 U+FFFC，换回它们的字，不再往里找；
+# 输入框（内容在控件列表里）、滚出可见区的不要
+EMBED = "￼"
+
+def flat(a, depth=0):
+    t = text_of(a, 2000)
+    if t is None:
+        return a.get_name() or ""
+    if EMBED in t and depth < 4:
+        kids = iter(children(a))
+        out = []
+        for c in t:
+            if c == EMBED:
+                k = next(kids, None)
+                out.append(flat(k, depth + 1) if k is not None else "")
+            else:
+                out.append(c)
+        t = "".join(out)
+    return t.replace(EMBED, "")
+
+def texts(max_chars):
+    win = front_accessible()
+    if win is None:
+        return "OK"
+    wr = extents(win) or (frame_rect() if COORD[3] else None)
+    if not wr:
+        return "OK"
+    # 不知道窗口在哪时不按显示器筛（坐标是窗口里的）
+    mon = monitor_at(wr[0] + wr[2] // 2, wr[1] + wr[3] // 2) if COORD[3] else None
+    parts = []
+    st = {"chars": 0, "nodes": 0, "until": time.monotonic() + 3}
+
+    def walk(a, clip, depth):
+        if st["chars"] >= max_chars or depth > 60 or st["nodes"] > 4000 or time.monotonic() > st["until"]:
+            return
+        st["nodes"] += 1
+        try:
+            states = a.get_state_set()
+            if not states.contains(S.SHOWING):
+                return
+            r = a.get_role()
+        except Exception:
+            return
+        f = extents(a)
+        inner = clip
+        if f and f[2] >= 2 and f[3] >= 2:
+            seen = inter(clip, f)
+            if not seen:
+                return
+            inner = seen
+            if r in (R.PASSWORD_TEXT, R.ENTRY) or states.contains(S.EDITABLE):
+                return
+            if r == R.SCROLL_BAR:
+                return
+            own = text_of(a, 2000)
+            if own is None and r in TEXTUAL:
+                own = a.get_name() or ""
+            if own and own.replace(EMBED, "").strip():
+                cx, cy = seen[0] + seen[2] / 2, seen[1] + seen[3] / 2
+                if mon is None or inside(mon, cx, cy):
+                    t = flat(a).strip()
+                    if t:
+                        st["chars"] += min(len(t), 200)
+                        if st["chars"] <= max_chars:
+                            parts.append(b64(t))
+                return
+        for c in children(a):
+            walk(c, inner, depth + 1)
+
+    walk(win, wr, 0)
+    return " ".join(["OK"] + parts)
+
 # 从这一点上的控件往外找第一个带竖滚动条的区域，把滚动条设到最小或最大。回复 "OK 滚到的百分比"
 def scroll_to(x, y, bottom):
     a = front_accessible()
+    if a is not None and not COORD[3]:
+        raise Exception("the position of the active window is not known, so nothing can be found at that point")
     while a is not None:
         try:
-            c = Atspi.Component.get_accessible_at_point(a, x, y, Atspi.CoordType.SCREEN)
+            c = Atspi.Component.get_accessible_at_point(a, x - COORD[1], y - COORD[2], COORD[0])
         except Exception:
             c = None
         if c is None or c == a:
@@ -423,20 +1278,7 @@ def scroll_to(x, y, bottom):
             break
     raise Exception("there is nothing that scrolls up and down at that point")
 
-# ---------- 键鼠 ----------
-def flush():
-    x11.XFlush(dpy)
-
-def move(x, y):
-    xtst.XTestFakeMotionEvent(dpy, -1, x, y, 0)
-    flush()
-
-BUTTONS = {"left": 1, "middle": 2, "right": 3}
-
-def button(b, down):
-    xtst.XTestFakeButtonEvent(dpy, b, 1 if down else 0, 0)
-    flush()
-
+# ---------- 键名 ----------
 KEYSYMS = {
     "ctrl": "Control_L", "shift": "Shift_L", "alt": "Alt_L", "meta": "Super_L", "enter": "Return", "tab": "Tab", "esc": "Escape",
     "backspace": "BackSpace", "delete": "Delete", "space": "space", "up": "Up", "down": "Down", "left": "Left", "right": "Right",
@@ -444,132 +1286,61 @@ KEYSYMS = {
     "comma": "comma", "period": "period", "slash": "slash", "multiply": "KP_Multiply",
 }
 
-def keycode_of_name(n):
-    name = KEYSYMS.get(n) or (n.upper() if n.startswith("f") and n[1:].isdigit() else n)
-    ks = x11.XStringToKeysym(name.encode())
-    kc = x11.XKeysymToKeycode(dpy, ks) if ks else 0
-    if not kc:
-        raise Exception("unknown key: " + n)
-    return kc
-
-def press(kc, down):
-    xtst.XTestFakeKeyEvent(dpy, kc, 1 if down else 0, 0)
-    flush()
-
-def key(names):
-    codes = [keycode_of_name(n) for n in names]
-    for kc in codes:
-        press(kc, True)
-    for kc in reversed(codes):
-        press(kc, False)
-
-keymap = None
-def load_keymap():
-    global keymap
-    lo, hi, per = c_int(), c_int(), c_int()
-    x11.XDisplayKeycodes(dpy, ctypes.byref(lo), ctypes.byref(hi))
-    n = hi.value - lo.value + 1
-    syms = x11.XGetKeyboardMapping(dpy, lo.value, n, ctypes.byref(per))
-    keymap = {"lo": lo.value, "per": per.value, "find": {}, "free": []}
-    for i in range(n):
-        row = [syms[i * per.value + j] for j in range(per.value)]
-        for level in (1, 0):
-            if level < len(row) and row[level]:
-                keymap["find"][row[level]] = (lo.value + i, level)
-        if not any(row):
-            keymap["free"].append(lo.value + i)
-    x11.XFree(syms)
+def keysym_name(n):
+    return KEYSYMS.get(n) or (n.upper() if n.startswith("f") and n[1:].isdigit() else n)
 
 def keysym_of(ch):
     cp = ord(ch)
     return cp if 0x20 <= cp <= 0x7e or 0xa0 <= cp <= 0xff else 0x01000000 | cp
 
-def type_text(text):
-    if keymap is None:
-        load_keymap()
-    shift = x11.XKeysymToKeycode(dpy, x11.XStringToKeysym(b"Shift_L"))
-    scratch = keymap["free"][-1] if keymap["free"] else 0
-    used = False
-    try:
-        for ch in text:
-            if ch == "\r":
-                continue
-            if ch == "\n":
-                key(["enter"])
-                time.sleep(0.005)
-                continue
-            ks = keysym_of(ch)
-            found = keymap["find"].get(ks)
-            if found:
-                kc, level = found
-            elif scratch:
-                # 键盘布局里没有这个字：临时映射到一个空着的键码（xdotool 也这样）
-                arr = (c_ulong * keymap["per"])(*([ks, ks] + [0] * (keymap["per"] - 2)))
-                x11.XChangeKeyboardMapping(dpy, scratch, keymap["per"], arr, 1)
-                x11.XSync(dpy, 0)
-                time.sleep(0.02)
-                kc, level, used = scratch, 0, True
-            else:
-                raise Exception("cannot type " + repr(ch) + ": no free key code")
-            if level == 1:
-                press(shift, True)
-            press(kc, True)
-            press(kc, False)
-            if level == 1:
-                press(shift, False)
-            time.sleep(0.005)
-    finally:
-        if used:
-            arr = (c_ulong * keymap["per"])(*([0] * keymap["per"]))
-            x11.XChangeKeyboardMapping(dpy, scratch, keymap["per"], arr, 1)
-            x11.XSync(dpy, 0)
-
-def pointer():
-    r, c, rx, ry, wx, wy, m = c_ulong(), c_ulong(), c_int(), c_int(), c_int(), c_int(), c_uint()
-    x11.XQueryPointer(dpy, root, ctypes.byref(r), ctypes.byref(c), ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(wx), ctypes.byref(wy), ctypes.byref(m))
-    return rx.value, ry.value
-
 def run(line):
+    new_command()
     a = line.split(" ")
     i = lambda k: int(a[k]) if k < len(a) and a[k] else 0
     if a[0] == "shot":
         return shot(i(1), i(2))
     if a[0] == "elements":
         return elements(i(1))
+    if a[0] == "texts":
+        return texts(i(1))
+    if a[0] == "window":
+        r = active_rect()
+        return "OK %d %d %d %d" % (r[0], r[1], r[0] + r[2], r[1] + r[3]) if r else "OK"
     if a[0] == "settle":
         return settle(i(1), i(2), len(a) > 3 and a[3] == "1", i(4))
     if a[0] == "fg":
         return "OK %d" % active()
     if a[0] == "title":
         return "OK " + b64(title(), 512)
-    # 急停：鼠标在它所在显示器的左上角
-    px, py = pointer()
-    m = monitor_at(px, py)
-    if px <= m[0] + 2 and py <= m[1] + 2:
+    # 急停：鼠标在它所在显示器的左上角（Wayland 上还有：用户在桌面的共享屏幕图标里停止了共享）
+    if stopped():
         return "STOP"
     if a[0] == "click":
-        b = BUTTONS.get(a[3], 1)
+        if own(owner_at(i(1), i(2))):
+            return OWN_POINT
         move(i(1), i(2))
         time.sleep(0.03)
         if i(5) > 0:
-            button(b, True)
+            button(a[3], True)
             try:
                 time.sleep(i(5) / 1000)
             finally:
-                button(b, False)
+                button(a[3], False)
             return "OK"
         for _ in range(max(1, i(4))):
-            button(b, True)
-            button(b, False)
+            button(a[3], True)
+            button(a[3], False)
         return "OK"
     if a[0] == "move":
         move(i(1), i(2))
         return "OK"
     if a[0] == "drag":
-        x1, y1, x2, y2, b = i(1), i(2), i(3), i(4), BUTTONS.get(a[5], 1)
+        x1, y1, x2, y2 = i(1), i(2), i(3), i(4)
+        if own(owner_at(x1, y1)) or own(owner_at(x2, y2)):
+            return OWN_POINT
         move(x1, y1)
         time.sleep(0.05)
-        button(b, True)
+        button(a[5], True)
         try:
             time.sleep(0.1)
             for k in range(1, 21):
@@ -577,22 +1348,22 @@ def run(line):
                 time.sleep(0.015)
             time.sleep(0.15)
         finally:
-            button(b, False)
+            button(a[5], False)
         return "OK"
     if a[0] == "scroll":
         move(i(1), i(2))
         time.sleep(0.03)
-        n = i(3)
-        for _ in range(abs(n)):
-            button(5 if n > 0 else 4, True)
-            button(5 if n > 0 else 4, False)
+        wheel(i(3))
         return "OK"
     if a[0] == "scrollto":
         return scroll_to(i(1), i(2), a[3] == "bottom")
     if a[0] == "type":
-        type_text(base64.b64decode(a[1]).decode("utf-8"))
-        return "OK"
+        if own(active_pid()):
+            return OWN_FOCUS
+        return type_text(base64.b64decode(a[1]).decode("utf-8"))
     if a[0] == "key":
+        if own(active_pid()) and not switches_away(a[1:]):
+            return OWN_FOCUS
         key(a[1:])
         return "OK"
     return "ERR unknown command"
@@ -607,21 +1378,111 @@ for line in sys.stdin:
     except Exception as e:
         r = "ERR " + (str(e) or type(e).__name__)
     out(r)
+    # Wayland：用户停止了共享，会话没了；退出，下次用时重新开
+    if r == "STOP" and VIA.startswith("pipewire"):
+        sys.exit(0)
 `;
 
-export function linuxDriver(): Driver {
+/**
+ * GNOME Shell 扩展：在会话总线上的 org.gnome.Shell /org/jade/Computer 回答前台窗口（编号、进程、标题、框、含阴影的框）、
+ * 一点上最上面的窗口的进程、鼠标在哪（Wayland 不告诉普通程序）。BODY 是 GNOME 45 起的 ES 模块和以前的写法共用的部分
+ */
+const GNOME_EXTENSION_BODY = String.raw`
+const XML = '<node><interface name="org.jade.Computer"><method name="State"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="s" direction="out"/></method></interface></node>';
+function box(r) { return [r.x, r.y, r.width, r.height]; }
+function state(x, y) {
+  const w = global.display.focus_window;
+  const ws = global.workspace_manager.get_active_workspace();
+  const actors = global.get_window_actors();
+  let at = 0;
+  for (let i = actors.length - 1; i >= 0; i--) {
+    const m = actors[i].get_meta_window();
+    if (!m || m.minimized || !(m.is_on_all_workspaces() || m.get_workspace() === ws)) continue;
+    const f = m.get_frame_rect();
+    if (x >= f.x && x < f.x + f.width && y >= f.y && y < f.y + f.height) { at = m.get_pid(); break; }
+  }
+  const [px, py] = global.get_pointer();
+  return JSON.stringify({ id: w ? String(w.get_id()) : "", pid: w ? w.get_pid() : 0, title: w ? w.get_title() || "" : "",
+    frame: w ? box(w.get_frame_rect()) : null, buffer: w ? box(w.get_buffer_rect()) : null, at: at, pointer: [px, py] });
+}
+class Computer {
+  enable() { this._o = Gio.DBusExportedObject.wrapJSObject(XML, { State: state }); this._o.export(Gio.DBus.session, "/org/jade/Computer"); }
+  disable() { if (this._o) this._o.unexport(); this._o = null; }
+}
+`;
+
+export const GNOME_EXTENSION_UUID = "computer@jade";
+
+/** 这个 GNOME Shell 版本用的扩展文件（45 起是 ES 模块） */
+export function gnomeExtension(major: number): Record<string, string> {
+  const js =
+    major >= 45
+      ? `import Gio from "gi://Gio";\nimport { Extension } from "resource:///org/gnome/shell/extensions/extension.js";\n${GNOME_EXTENSION_BODY}\nexport default class JadeComputer extends Extension {\n  enable() { this._c = new Computer(); this._c.enable(); }\n  disable() { this._c.disable(); this._c = null; }\n}\n`
+      : `const { Gio } = imports.gi;\n${GNOME_EXTENSION_BODY}\nfunction init() { return new Computer(); }\n`;
+  const metadata = {
+    uuid: GNOME_EXTENSION_UUID,
+    name: "jade computer",
+    description: "Tells jade's computer tool which window is in front, where it is and where the pointer is (Wayland does not tell other programs).",
+    "shell-version": [String(major)],
+  };
+  return { "extension.js": js, "metadata.json": `${JSON.stringify(metadata, null, 2)}\n` };
+}
+
+const wayland = () => process.env.XDG_SESSION_TYPE === "wayland" || (!!process.env.WAYLAND_DISPLAY && !process.env.DISPLAY);
+const gnome = () => (process.env.XDG_CURRENT_DESKTOP ?? "").toUpperCase().split(":").includes("GNOME");
+
+/**
+ * GNOME 的 Wayland 会话：把扩展写进用户的扩展目录（内容变了才写），返回扩展目录；不是 GNOME 或问不到版本时 undefined。
+ * 写进去不会自己启用：用户启用一次（新装的扩展要重新登录后 GNOME 才认得），见 linuxNotes
+ */
+export function installGnomeExtension(): string | undefined {
+  if (!wayland() || !gnome()) return undefined;
+  const major = Number(/(\d+)/.exec(spawnSync("gnome-shell", ["--version"], { encoding: "utf8" }).stdout ?? "")?.[1]);
+  if (!major) return undefined;
+  const dir = path.join(process.env.XDG_DATA_HOME || path.join(homedir(), ".local", "share"), "gnome-shell", "extensions", GNOME_EXTENSION_UUID);
+  try {
+    mkdirSync(dir, { recursive: true });
+    for (const [name, text] of Object.entries(gnomeExtension(major))) {
+      const file = path.join(dir, name);
+      if (!existsSync(file) || readFileSync(file, "utf8") !== text) writeFileSync(file, text);
+    }
+  } catch {
+    return undefined;
+  }
+  return dir;
+}
+
+/** /computer 里给 Linux 用户看的说明：GNOME 的 Wayland 会话里扩展没启用时怎么启用 */
+export function linuxNotes(): string {
+  if (!wayland() || !gnome()) return "";
+  const enabled = spawnSync("gnome-extensions", ["info", GNOME_EXTENSION_UUID], { encoding: "utf8" }).stdout ?? "";
+  if (/State:\s*(ENABLED|ACTIVE)/i.test(enabled)) return "";
+  return (
+    `On GNOME (Wayland) the model can only click controls by position once jade's GNOME Shell extension is on: ` +
+    `after jade has used the computer once (which installs it), log out and back in, then run: gnome-extensions enable ${GNOME_EXTENSION_UUID}\n`
+  );
+}
+
+/** ownPid：从这个进程往上找 jade 自己的窗口（默认 jade 自己；冒烟测试拿一个窗口的进程来试） */
+export function linuxDriver(ownPid = process.pid): Driver {
+  const onWayland = wayland();
   return helperDriver({
     name: "Linux helper",
-    readyMs: 30_000,
+    // Wayland 的门户第一次要等用户在对话框里答应
+    readyMs: onWayland ? 150_000 : 30_000,
+    texts: true,
+    window: true,
     async start() {
-      return spawn("python3", ["-u", "-c", PYTHON], {
+      if (onWayland) installGnomeExtension();
+      return spawn("python3", ["-u", "-c", onWayland ? WAYLAND_SOURCE : LINUX_SOURCE], {
         stdio: ["pipe", "pipe", "pipe"],
         // GDK 按物理像素算，和 XTest、AT-SPI 的屏幕坐标一致
-        env: { ...process.env, GDK_SCALE: "1", GDK_DPI_SCALE: "1", NO_AT_BRIDGE: "1" },
+        env: { ...process.env, GDK_SCALE: "1", GDK_DPI_SCALE: "1", NO_AT_BRIDGE: "1", JADE_COMPUTER_PID: String(ownPid) },
       });
     },
   });
 }
 
-/** 给测试：Python 源码（检查语法） */
-export const LINUX_SOURCE = PYTHON;
+/** 给测试：X11 和 Wayland 的 Python 源码（检查语法） */
+export const LINUX_SOURCE = HEAD + X11 + COMMON;
+export const WAYLAND_SOURCE = HEAD + WAYLAND + COMMON;

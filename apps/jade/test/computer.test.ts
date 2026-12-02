@@ -2,12 +2,12 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, computerTool, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
+import { blind, computerTool, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type Element, type Rect, type Settled } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
 import { describeSteps } from "../plugins/computer/delegate.ts";
-import { LINUX_SOURCE } from "../plugins/computer/linux.ts";
+import { gnomeExtension, LINUX_SOURCE, WAYLAND_SOURCE } from "../plugins/computer/linux.ts";
 import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
 
 /** 屏幕 2560x1440，截图缩成 1280x720：坐标乘 2 */
@@ -786,6 +786,40 @@ describe("OCR regions read by the model", () => {
     ]);
   });
 
+  test("a reading whose numbers are shifted is caught by comparing it with the system OCR; look-alike mistakes are not", () => {
+    // 2026-12-02 Pigeon 点开"蔻依小猪包"之后，系统 OCR 读到的 18 块
+    const sys = ["蔻 侬 小 猪 包", "寇 依 小 猪 包", "怎 么 回 事 啊 你", "文 件 传 蝓 助 手", "筐 片 〕", "蔻 依 刂", "蔻 依 小 猪 包 、", "明 天 见", "蔻 依 小 猪 包", "怎 么 亘 爭 你", "项 目 群", "周 三 前 交 初 嗝", "蔻 依 小 猪 包 包", "盱 的", "搜 索", "晚 一 起 屹 饭 吗", "收 到 啦", "发 送"];
+    const lines = sys.map((text, i) => ({ text, x: 0, y: i * 30, width: 100, height: 20 }));
+    const right = ["蔻依小猪包", "寇依小猪包", "怎么回事啊你", "文件传输助手", "[图片]", "蔻依小猪", "蔻依小猪包~", "明天见", "蔻依小猪包", "怎么回事啊你", "项目群", "周五前交初稿", "蔻依小猪包包", "好的", "搜索", "晚上一起吃饭吗", "收到啦", "发送"];
+    const reading = (a: string[]) => new Map(a.map((t, i) => [i + 1, t]));
+    expect(misnumbered(lines, reading(right))).toBe(false);
+    expect(misnumbered(lines, reading(right.map((t) => t.replace("蔻", "寇"))))).toBe(false);
+    // agnes-3.0-flash 套上了前一屏 16 块的顺序
+    const shifted = ["寇依小猪包", "文件传输助手", "[图片]", "蔻依小猪", "蔻依小猪包~", "明天见", "选择一个聊天", "蔻依小猪包", "怎么回事啊你", "项目群", "周五前交初稿", "蔻依小猪包包", "好的", "搜索", "晚上一起吃饭吗", "收到啦", "收到啦", "发送"];
+    expect(misnumbered(lines, reading(shifted))).toBe(true);
+  });
+
+  test("names the model read the same are told apart by the system OCR, only where it confirms the reading on one of them", () => {
+    // 2026-12-02 Pigeon 的会话列表（第一屏，16 块）里系统 OCR 读到的
+    const sys = ["寇 依 小 猪 包", "文 件 传 蝓 助 手", "筐 片 〕", "蔻 依 刂", "蔻 依 小 猪 包 、", "明 天 见", "选 择 一 个 聊 天", "蔻 依 小 猪 包", "怎 么 回 爭 啊 你", "项 目 群", "周 三 前 交 初 嗝", "蔻 依 小 猪 包 包", "盱 的", "搜 索", "晚 一 起 屹 吗", "收 到 啦"];
+    const lines = sys.map((text, i) => ({ text, x: 0, y: i * 30, width: 100, height: 20 }));
+    const right = ["寇依小猪包", "文件传输助手", "[图片]", "蔻依小猪", "蔻依小猪包~", "明天见", "选择一个聊天", "蔻依小猪包", "怎么回事啊你", "项目群", "周五前交初稿", "蔻依小猪包包", "好的", "搜索", "晚上一起吃饭吗", "收到啦"];
+    // 读对了：不动（系统 OCR 认错的"传蝓""回爭""盱的"不会改回去）
+    expect(distinguish(lines, right)).toEqual(right);
+    // agnes 把第一行读成"蔻"：和第 8 行一样，第 8 行的系统 OCR 证实了"蔻依小猪包"，第一行改回系统 OCR 的"寇"
+    const agnes = ["蔻依小猪包", ...right.slice(1)];
+    expect(distinguish(lines, agnes)).toEqual(right);
+    // egg 全读成"寇"：第一行证实了"寇依小猪包"，第 8 行改回"蔻"；别的行没有一样的，不动
+    const egg = right.map((t) => t.replace("蔻", "寇"));
+    const fixed = distinguish(lines, egg);
+    expect(fixed[0]).toBe("寇依小猪包");
+    expect(fixed[7]).toBe("蔻依小猪包");
+    expect(fixed[3]).toBe("寇依小猪");
+    // 没有一块证实读法时不改：系统 OCR 也可能认错
+    const two = [{ text: "蔻 侬 小 猪 包", x: 0, y: 0, width: 100, height: 20 }, { text: "寇 侬 小 猪 包", x: 0, y: 30, width: 100, height: 20 }];
+    expect(distinguish(two, ["蔻依小猪包", "蔻依小猪包"])).toEqual(["蔻依小猪包", "蔻依小猪包"]);
+  });
+
   test("the model's reading replaces the OCR text, blank pieces are left out, and unchanged pieces are not sent again", async () => {
     const { calls, driver } = fakeDriver({ elements: [], ocr, crops: true });
     const asked: Block[][] = [];
@@ -862,6 +896,18 @@ describe("the active window's bounds", () => {
     expect(listOf(await computerTool({ driver: () => big.driver }).firstLook(new AbortController().signal))).not.toContain("covers only");
   });
 
+  test("OCR lines whose centre is outside the active window are not listed (text of the window behind it)", async () => {
+    const ocr: OcrLine[] = [
+      { text: "蔻依小猪包", x: 500, y: 400, width: 180, height: 30 },
+      // jade 的终端在微信下面露出来的一行，半截被窗口盖着
+      { text: "Tip: Press Shift+Enter to send a multi-line message", x: 300, y: 1140, width: 900, height: 24 },
+    ];
+    const { driver } = fakeDriver({ elements: [], texts: [], ocr, window });
+    const list = listOf(await computerTool({ driver: () => driver }).firstLook(new AbortController().signal));
+    expect(list).toContain('[1] text "蔻依小猪包"');
+    expect(list).not.toContain("multi-line message");
+  });
+
   test("a click refused for landing on jade's window outside the active window says where the window is and shows the screen again", async () => {
     const { driver } = fakeDriver({ elements: [], window, refuseClick: REFUSED });
     const tool = computerTool({ driver: () => driver });
@@ -920,6 +966,11 @@ describe("parseKeys", () => {
     expect(parseKeys("option+return")).toEqual(["alt", "enter"]);
   });
 
+  test("the browser's ArrowLeft-style names are the arrow keys", () => {
+    expect(parseKeys("ArrowLeft")).toEqual(["left"]);
+    expect(parseKeys("shift+ArrowDown")).toEqual(["shift", "down"]);
+  });
+
   test("plus, minus and other punctuation keys", () => {
     expect(parseKeys("ctrl+plus")).toEqual(["ctrl", "plus"]);
     expect(parseKeys("ctrl++")).toEqual(["ctrl", "plus"]);
@@ -976,9 +1027,23 @@ describe("platforms", () => {
     // Windows 上的 python3 可能是应用商店的占位程序，跑不起来：挑一个能跑的，都没有就跳过
     const py = ["python3", "python"].find((p) => Bun.which(p) && Bun.spawnSync([p, "--version"]).exitCode === 0);
     if (!py) return;
-    const r = Bun.spawnSync([py, "-c", "import ast, sys; ast.parse(sys.stdin.read())"], { stdin: Buffer.from(LINUX_SOURCE) });
-    expect(r.stderr.toString()).toBe("");
-    expect(r.exitCode).toBe(0);
+    for (const source of [LINUX_SOURCE, WAYLAND_SOURCE]) {
+      const r = Bun.spawnSync([py, "-c", "import ast, sys; ast.parse(sys.stdin.read())"], { stdin: Buffer.from(source) });
+      expect(r.stderr.toString()).toBe("");
+      expect(r.exitCode).toBe(0);
+    }
+  });
+
+  test("the GNOME Shell extension is an ES module from GNOME 45 and uses imports before", () => {
+    const esm = gnomeExtension(46);
+    expect(esm["extension.js"]).toContain('import Gio from "gi://Gio";');
+    expect(esm["extension.js"]).toContain("export default class");
+    expect(JSON.parse(esm["metadata.json"]!)["shell-version"]).toEqual(["46"]);
+    const legacy = gnomeExtension(42)["extension.js"]!;
+    expect(legacy).toContain("imports.gi");
+    expect(legacy).not.toContain("import ");
+    // 两种写法都要是能解析的 JS
+    expect(() => new Function(legacy)).not.toThrow();
   });
 });
 

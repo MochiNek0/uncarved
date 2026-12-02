@@ -4,7 +4,8 @@
 // 协议一样（见 helperDriver），所以 TS 这边只有启动方式和按键的写法不同。命令一次一条（工具是 exclusive 的）；
 // 等待中被取消或超时就结束进程，下次再启动，免得迟到的回复和下一条命令对不上。
 //
-// 坐标：Windows 和 Linux 是屏幕的物理像素，macOS 是点（CGEvent、辅助功能都按点算，Retina 屏上一个点是两个像素）。
+// 坐标：Windows 和 Linux 的 X11 是屏幕的物理像素，macOS 是点（CGEvent、辅助功能都按点算，Retina 屏上一个点是两个像素），
+// Linux 的 Wayland 是合成器的逻辑坐标（同 macOS 的点）。
 // 交给模型的截图按 maxSide 缩小，tool.ts 按 Screen 的宽高换算，所以单位是什么不影响别的代码，只要截图、控件、点击用同一种。
 
 import type { ChildProcess } from "node:child_process";
@@ -23,6 +24,8 @@ export interface Screen {
   /** 交给模型的图的大小（按 maxSide 缩小后） */
   shotWidth: number;
   shotHeight: number;
+  /** 截图用的方法，驱动说了才有（macOS：sck、cgwindow、screencapture；Linux：x11、pipewire-mutter、pipewire-portal），冒烟测试看 */
+  via?: string;
 }
 
 export type Button = "left" | "right" | "middle";
@@ -93,7 +96,7 @@ export interface Driver {
   elements(max: number, signal: AbortSignal): Promise<Element[]>;
   /**
    * 前台窗口里看得见的文字（网页段落、聊天记录、标签），按界面上的顺序，合计最多 maxChars 个字符。
-   * 截图会被省略、控件列表只有能操作的东西，读消息这类任务要靠它（见设计文档 5.4 第 10a 项）。只有 Windows 的驱动有
+   * 截图会被省略、控件列表只有能操作的东西，读消息这类任务要靠它（见设计文档 5.4 第 10a 项）。三个驱动都有（macOS 读 AXStaticText，Linux 读 AT-SPI 里有自己文字的节点）
    */
   texts?(maxChars: number, signal: AbortSignal): Promise<string[]>;
   /**
@@ -109,7 +112,7 @@ export interface Driver {
   crops?(regions: readonly (Rect & { label: number })[], signal: AbortSignal): Promise<Buffer[]>;
   /**
    * 前台窗口看得见的范围（不含 Windows 10 起窗口四周看不见的拖动边框），按虚拟桌面的物理像素；没有前台窗口时 undefined。
-   * 窗口没铺满屏幕时告诉模型它在截图里的哪一块，免得按截图估的坐标点到窗口外面。只有 Windows 的驱动有
+   * 窗口没铺满屏幕时告诉模型它在截图里的哪一块，免得按截图估的坐标点到窗口外面。三个驱动都有（macOS 按点，Linux 含窗口管理器的边框、不含 GTK 窗口的阴影）
    */
   window?(signal: AbortSignal): Promise<Rect | undefined>;
   close(): void;
@@ -201,7 +204,7 @@ const TYPE_MS_PER_CHAR = 30;
 /**
  * 按行协议的驱动。辅助进程先回一行 READY，之后每收一行命令回一行：
  * OK ...、ERR 原因，或者 STOP（急停：鼠标在左上角，没执行）。命令：
- *   shot 长边 质量           → OK 宽 高 缩小后的宽 高 左 上 base64
+ *   shot 长边 质量           → OK 宽 高 缩小后的宽 高 左 上 base64 [截图用的方法]
  *   elements 最多几个        → OK 控件 控件 ...（见 parseElements）
  *   texts 最多几个字符       → OK base64 base64 ...（只有 HelperOptions.texts 时才发）
  *   ocr 最多几个字符         → OK x|y|w|h|base64|指纹 ...（只有 HelperOptions.ocr 时才发，见 parseOcr）
@@ -250,6 +253,11 @@ export function helperDriver(opts: HelperOptions): Driver {
     let stderr = "";
     child.stderr?.on("data", (d) => (stderr += d));
     child.on("error", (err) => (stderr += `${err.message}\n`));
+    // 辅助进程自己退出了（Linux 的 Wayland：用户停止了共享屏幕）：下一条命令重新起，不往关掉的管道里写
+    child.stdin?.on("error", () => {});
+    child.on("exit", () => {
+      if (proc?.child === child) proc = undefined;
+    });
     const p = { child, lines: createInterface({ input: child.stdout! })[Symbol.asyncIterator](), stderr: () => stderr };
     proc = p;
     let first: string;
@@ -277,8 +285,8 @@ export function helperDriver(opts: HelperOptions): Driver {
   return {
     async screenshot(maxSide, signal, quality) {
       const q = quality ? Math.min(100, Math.max(1, Math.round(quality))) : 0;
-      const [, w, h, sw, sh, left, top, data] = (await run(`shot ${maxSide} ${q}`, signal)).split(" ");
-      return { data: Buffer.from(data!, "base64"), mediaType: q ? "image/jpeg" : "image/png", width: +w!, height: +h!, left: +left!, top: +top!, shotWidth: +sw!, shotHeight: +sh! };
+      const [, w, h, sw, sh, left, top, data, via] = (await run(`shot ${maxSide} ${q}`, signal)).split(" ");
+      return { data: Buffer.from(data!, "base64"), mediaType: q ? "image/jpeg" : "image/png", width: +w!, height: +h!, left: +left!, top: +top!, shotWidth: +sw!, shotHeight: +sh!, ...(via ? { via } : {}) };
     },
     async click(x, y, button, count, signal, holdMs) {
       await run(`click ${x} ${y} ${button} ${count}${holdMs ? ` ${Math.round(holdMs)}` : ""}`, signal);

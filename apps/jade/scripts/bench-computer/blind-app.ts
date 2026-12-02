@@ -112,6 +112,13 @@ public class Pigeon : Form {
       Invalidate();
     } else if (e.KeyCode == Keys.Escape) {
       search = ""; focus = ""; Invalidate();
+    } else if (e.Control && e.KeyCode == Keys.V) {
+      // 粘贴：真的聊天程序都接，computer 驱动打中文时就是粘贴的（windows.ts 的 Paste）
+      e.SuppressKeyPress = true;
+      string t = Clipboard.ContainsText() ? Clipboard.GetText().Replace("\r", "").Replace("\n", "") : "";
+      if (focus == "input") input += t;
+      else if (focus == "search") search += t;
+      Invalidate();
     }
   }
 

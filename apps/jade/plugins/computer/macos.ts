@@ -5,10 +5,14 @@
 // 没给时命令回 ERR，说要去哪里打开；截屏没权限时系统只给桌面和菜单栏，所以先查 CGPreflightScreenCaptureAccess。
 //
 // 坐标是点（CGEvent、辅助功能 AX 都按点算，原点在主屏左上角），截图从像素缩到 maxSide。
-// 截屏用 CGWindowListCreateImage：macOS 15 的 SDK 把它标成不可用（要用 ScreenCaptureKit，异步、要 14 以上），
-// 运行时还在，用 dlsym 取，编译不受 SDK 影响；取不到或返回空时退回 /usr/sbin/screencapture。
+// 截屏：macOS 14 起用 ScreenCaptureKit 的 SCScreenshotManager（异步，用信号量等；等不到就这次会话里不再用）；
+// 之前的系统、或者它不行时用 CGWindowListCreateImage（macOS 15 的 SDK 把它标成不可用，运行时还在，用 dlsym 取），
+// 再不行退回 /usr/sbin/screencapture。等界面停下来时每 100 ms 要的小图直接让 ScreenCaptureKit 按 96x54 截。
 //
-// 控件：读前台应用的焦点窗口的辅助功能树，AXRole 换成 driver.ts 里 UI Automation 的叫法。Chrome、Electron 的网页内容要先给应用设
+// 不碰 jade 自己的窗口（终端、编辑器，见 Swift 的 own）：打进去的字会变成用户的消息。type 每个字之前看前台应用还是不是开始时那个。
+// 有 ASCII 以外的字（中文）时经剪贴板粘贴，粘完换回用户原来的剪贴板：开着中文输入法时发出去的字会先进输入法。
+//
+// 控件：读前台应用的焦点窗口的辅助功能树（每个节点的 role、位置、大小、子节点一次问完），AXRole 换成 driver.ts 里 UI Automation 的叫法。Chrome、Electron 的网页内容要先给应用设
 // AXManualAccessibility 才有，所以每个应用第一次读两遍（和 Windows 一样）。
 //
 // 只在单元测试里验证过解析，辅助进程本身没在真机上跑过（开发机是 Windows）。
@@ -28,6 +32,9 @@ import ApplicationServices
 import AppKit
 import ImageIO
 import UniformTypeIdentifiers
+import ScreenCaptureKit
+import Vision
+import CoreText
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
@@ -52,10 +59,70 @@ func screencaptureFallback(_ r: CGRect) -> CGImage? {
   return CGImageSourceCreateImageAtIndex(src, 0, nil)
 }
 
-func capture(_ r: CGRect, best: Bool) -> CGImage? {
+// macOS 14 起用 ScreenCaptureKit 的 SCScreenshotManager。它是异步的：这个程序没有 run loop，回调在 SCK 自己的队列上，
+// 用信号量等，最多 SCK_MS；等不到（回调排到了主线程之类）就这次会话里不再用它，免得每次都白等
+let SCK_MS = 3000
+var sckBroken = false
+var sckDisplays: [CGDirectDisplayID: AnyObject] = [:]
+// 最近一次截图用的是哪种：sck、cgwindow、screencapture（shot 的回复最后带上，冒烟测试看）
+var lastCapturer = ""
+
+func waitSCK<T>(_ start: (@escaping (T?) -> Void) -> Void) -> T? {
+  let sem = DispatchSemaphore(value: 0)
+  var result: T?
+  start { v in result = v; sem.signal() }
+  if sem.wait(timeout: .now() + .milliseconds(SCK_MS)) == .timedOut { sckBroken = true; return nil }
+  return result
+}
+
+// r：点，全局坐标（原点在主屏左上角）；out：要的图的像素大小
+@available(macOS 14.0, *)
+func sckCapture(_ r: CGRect, _ out: CGSize) -> CGImage? {
+  var id: CGDirectDisplayID = 0
+  var n: UInt32 = 0
+  guard CGGetDisplaysWithPoint(CGPoint(x: r.midX, y: r.midY), 1, &id, &n) == .success, n > 0 else { return nil }
+  if sckDisplays[id] == nil {
+    let content: SCShareableContent? = waitSCK { done in
+      SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { c, _ in done(c) }
+    }
+    guard let c = content else { return nil }
+    sckDisplays = Dictionary(c.displays.map { ($0.displayID, $0 as AnyObject) }, uniquingKeysWith: { a, _ in a })
+  }
+  guard let display = sckDisplays[id] as? SCDisplay else { return nil }
+  let b = CGDisplayBounds(id)
+  let config = SCStreamConfiguration()
+  config.sourceRect = CGRect(x: r.minX - b.minX, y: r.minY - b.minY, width: r.width, height: r.height)
+  config.width = max(1, Int(out.width))
+  config.height = max(1, Int(out.height))
+  config.showsCursor = false
+  let filter = SCContentFilter(display: display, excludingWindows: [])
+  return waitSCK { done in
+    SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { img, _ in done(img) }
+  }
+}
+
+// 一个点是几个像素（Retina 是 2）
+func pixelsPerPoint(_ r: CGRect) -> CGFloat {
+  var id: CGDirectDisplayID = 0
+  var n: UInt32 = 0
+  guard CGGetDisplaysWithPoint(CGPoint(x: r.midX, y: r.midY), 1, &id, &n) == .success, n > 0, let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 else { return 1 }
+  return CGFloat(mode.pixelWidth) / CGFloat(mode.width)
+}
+
+// out：要的图的像素大小，nil 是原来的大小（best：Retina 上是点的两倍）
+func capture(_ r: CGRect, best: Bool, out: CGSize? = nil) -> CGImage? {
+  if #available(macOS 14.0, *), !sckBroken {
+    let scale = best ? pixelsPerPoint(r) : 1
+    if let img = sckCapture(r, out ?? CGSize(width: r.width * scale, height: r.height * scale)), img.width > 1 {
+      lastCapturer = "sck"
+      return img
+    }
+  }
   if let f = windowListCreateImage, let img = f(r, kOnScreenOnly, kNullWindow, best ? kBestResolution : kNominalResolution)?.takeRetainedValue(), img.width > 1 {
+    lastCapturer = "cgwindow"
     return img
   }
+  lastCapturer = "screencapture"
   return screencaptureFallback(r)
 }
 
@@ -81,8 +148,14 @@ func encode(_ img: CGImage, quality: Int) -> Data? {
 // ---------- 窗口和显示器 ----------
 // 前台应用。不用 NSWorkspace.frontmostApplication：它靠主线程的 run loop 收通知更新，这个命令行程序没有 run loop，
 // 一直是启动时的那个（CI 里 open 了 TextEdit，它还说是 Finder）。先问辅助功能哪个应用有焦点，再看窗口列表（从前往后）最前面的普通窗口
+// 问焦点在哪个应用：那个应用卡住时默认要等 6 s（type 每个字都问一次）
+let systemWide: AXUIElement = {
+  let e = AXUIElementCreateSystemWide()
+  AXUIElementSetMessagingTimeout(e, 1.0)
+  return e
+}()
 func frontPid() -> pid_t? {
-  if let app = attr(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute) {
+  if let app = attr(systemWide, kAXFocusedApplicationAttribute) {
     var pid: pid_t = 0
     if AXUIElementGetPid(app as! AXUIElement, &pid) == .success, pid > 0 { return pid }
   }
@@ -129,6 +202,55 @@ func desktop() -> CGRect {
   return ids[0..<Int(n)].map { CGDisplayBounds($0) }.reduce(CGRect.null) { $0.union($1) }
 }
 
+// 点这一点会点到哪个应用：先问辅助功能这里的控件是谁的（Dock、系统那些盖着全屏、透明的窗口没有控件，不算），
+// 问不到时看窗口列表（从前往后）里这一点上最上面的普通窗口
+func ownerAt(_ p: CGPoint) -> pid_t? {
+  var hit: AXUIElement?
+  var pid: pid_t = 0
+  if AXUIElementCopyElementAtPosition(systemWide, Float(p.x), Float(p.y), &hit) == .success, let h = hit, AXUIElementGetPid(h, &pid) == .success, pid > 0 {
+    return pid
+  }
+  guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
+  for w in list where (w[kCGWindowLayer as String] as? Int) == 0 {
+    if let a = w[kCGWindowAlpha as String] as? Double, a <= 0 { continue }
+    guard let b = w[kCGWindowBounds as String] as? NSDictionary,
+          let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.contains(p) else { continue }
+    return (w[kCGWindowOwnerPID as String] as? Int).map { pid_t($0) }
+  }
+  return nil
+}
+
+// ---------- jade 自己的窗口 ----------
+// jade 和它的上级进程（shell、login、Terminal 或编辑器），再加上系统记的"负责"jade 的进程（隐私权限算在它头上的那个应用：
+// iTerm2 这类经自己的服务进程起 shell 的终端，不在上级里）。打进它们窗口的字会变成 jade 收到的用户消息，回车就发出去，
+// 所以 type、key 在它们在前台时不做，click、drag 不落在它们上面。tmux 里跑的 jade 找不到外面的终端
+func parentPid(_ pid: pid_t) -> pid_t {
+  var info = kinfo_proc()
+  var size = MemoryLayout<kinfo_proc>.stride
+  var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+  guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return 0 }
+  return info.kp_eproc.e_ppid
+}
+typealias ResponsibleFor = @convention(c) (pid_t) -> pid_t
+let responsibleFor: ResponsibleFor? = dlsym(rtld, "responsibility_get_pid_responsible_for_pid").map { unsafeBitCast($0, to: ResponsibleFor.self) }
+let own: Set<pid_t> = {
+  var s = Set<pid_t>()
+  guard let v = ProcessInfo.processInfo.environment["JADE_COMPUTER_PID"], let jade = pid_t(v), jade > 1 else { return s }
+  var p = jade
+  while p > 1 && s.insert(p).inserted { p = parentPid(p) }
+  if let f = responsibleFor { let r = f(jade); if r > 1 { s.insert(r) } }
+  return s
+}()
+func isOwn(_ pid: pid_t?) -> Bool { pid.map { own.contains($0) } ?? false }
+
+// 前台是 jade 的窗口时只让切走：cmd+tab 换应用，cmd+space 开 Spotlight（cmd 加别的键在终端里是它自己的快捷键，cmd+v 是粘贴）
+func switchesAway(_ names: [String]) -> Bool {
+  names.contains("meta") && (names.contains("tab") || names.contains("space")) && names.allSatisfy { ["meta", "shift", "tab", "space"].contains($0) }
+}
+
+let OWN_FOCUS = "ERR the active window is the one jade runs in, so nothing was typed or pressed there: click the window you mean to type into (or switch to it with cmd+tab) first"
+let OWN_POINT = "ERR that point is on the window jade runs in, so it was not clicked: the window you mean may be smaller than the screen or behind it"
+
 func b64(_ s: String, _ max: Int = 200) -> String {
   Data(String(s.prefix(max)).utf8).base64EncodedString()
 }
@@ -160,7 +282,7 @@ func shot(_ maxSide: Int, _ quality: Int) throws -> String {
   let s = min(1.0, Double(maxSide) / Double(max(w, h)))
   let sw = max(1, Int((Double(w) * s).rounded())), sh = max(1, Int((Double(h) * s).rounded()))
   guard let small = scaled(img, sw, sh, gray: false), let data = encode(small, quality: quality) else { throw Fail("could not encode the screenshot") }
-  return "OK \(w) \(h) \(sw) \(sh) \(Int(m.minX)) \(Int(m.minY)) \(data.base64EncodedString())"
+  return "OK \(w) \(h) \(sw) \(sh) \(Int(m.minX)) \(Int(m.minY)) \(data.base64EncodedString()) \(lastCapturer)"
 }
 
 // ---------- 等界面停下来 ----------
@@ -171,7 +293,7 @@ func fingerprint() -> [UInt8] {
   r = r.intersection(v)
   if r.isNull || r.width < 2 || r.height < 2 { r = activeDisplay() }
   var fp = [UInt8](repeating: 0, count: FP_W * FP_H)
-  if let img = capture(r, best: false), let small = scaled(img, FP_W, FP_H, gray: true),
+  if let img = capture(r, best: false, out: CGSize(width: FP_W, height: FP_H)), let small = scaled(img, FP_W, FP_H, gray: true),
      let data = small.dataProvider?.data, let p = CFDataGetBytePtr(data) {
     let stride = small.bytesPerRow
     for j in 0..<FP_H { for i in 0..<FP_W { fp[j * FP_W + i] = p[j * stride + i] } }
@@ -224,6 +346,31 @@ func frame(_ e: AXUIElement) -> CGRect? {
   var p = CGPoint.zero, s = CGSize.zero
   guard AXValueGetValue(pv as! AXValue, .cgPoint, &p), AXValueGetValue(sv as! AXValue, .cgSize, &s) else { return nil }
   return CGRect(origin: p, size: s)
+}
+
+// 走树时每个节点要的几样一次问完（一个属性一次跨进程调用，Chrome 这类几千个节点的树上差得多）
+struct Node {
+  var role = ""
+  var sub: String?
+  var frame: CGRect?
+  var children: [AXUIElement] = []
+}
+let NODE_ATTRS = [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute] as CFArray
+func node(_ e: AXUIElement) -> Node {
+  var v: CFArray?
+  guard AXUIElementCopyMultipleAttributeValues(e, NODE_ATTRS, AXCopyMultipleAttributeOptions(rawValue: 0), &v) == .success,
+        let a = v as? [AnyObject], a.count == 5 else {
+    return Node(role: str(e, kAXRoleAttribute) ?? "", sub: str(e, kAXSubroleAttribute), frame: frame(e), children: children(e))
+  }
+  var nd = Node(role: a[0] as? String ?? "", sub: a[1] as? String)
+  // 没有的属性是 .axError 类型的 AXValue
+  func axValue(_ o: AnyObject) -> AXValue? { CFGetTypeID(o) == AXValueGetTypeID() ? (o as! AXValue) : nil }
+  var p = CGPoint.zero, sz = CGSize.zero
+  if let pv = axValue(a[2]), let sv = axValue(a[3]), AXValueGetValue(pv, .cgPoint, &p), AXValueGetValue(sv, .cgSize, &sz) {
+    nd.frame = CGRect(origin: p, size: sz)
+  }
+  nd.children = (a[4] as? [AXUIElement]) ?? []
+  return nd
 }
 
 func focusedWindow() -> AXUIElement? {
@@ -333,29 +480,64 @@ func elements(_ max: Int) throws -> String {
   func walk(_ e: AXUIElement, _ clip: CGRect, _ depth: Int) {
     if n >= max || visited >= operableLimit || depth > 60 || Date() > deadline { return }
     visited += 1
-    let r = str(e, kAXRoleAttribute) ?? ""
-    let f = frame(e)
+    let nd = node(e)
+    let r = nd.role
+    let f = nd.frame
     var inner = clip
     if let f = f { inner = clip.intersection(f) }
     if let f = f, f.width >= 2, f.height >= 2, !clip.intersection(f).isNull {
       if r == "AXScrollArea", let s = scrollInfo(e, f) {
         // 滚动区域里是网页、文本区、列表：当成一个带滚动位置的控件；里面的网页、文本区不再单列
-        let content = children(e).first(where: { (str($0, kAXRoleAttribute) ?? "") != "AXScrollBar" })
+        let content = nd.children.first(where: { (str($0, kAXRoleAttribute) ?? "") != "AXScrollBar" })
         let cr = content.flatMap { str($0, kAXRoleAttribute) } ?? ""
         if let c = content, cr == "AXWebArea" || cr == "AXTextArea" {
           emit(c, cr, "document", f, scroll: s)
           for k in children(c) { walk(k, inner, depth + 2) }
-          for k in children(e) where !CFEqual(k, c) && (str(k, kAXRoleAttribute) ?? "") != "AXScrollBar" { walk(k, inner, depth + 1) }
+          for k in nd.children where !CFEqual(k, c) && (str(k, kAXRoleAttribute) ?? "") != "AXScrollBar" { walk(k, inner, depth + 1) }
           return
         }
         emit(e, r, "list", f, scroll: s)
-      } else if let ro = role(r, str(e, kAXSubroleAttribute)) {
+      } else if let ro = role(r, nd.sub) {
         emit(e, r, ro, f, scroll: nil)
         // 下拉框、按钮、文本框里面的东西不再找
         if ro != "listitem" && ro != "treeitem" && ro != "dataitem" && ro != "document" { return }
       }
     }
-    for c in children(e) { walk(c, inner, depth + 1) }
+    for c in nd.children { walk(c, inner, depth + 1) }
+  }
+  walk(win, wr, 0)
+  return out
+}
+
+// 前台窗口里看得见的文字（AXStaticText 的值），按界面上的顺序（树的先序），一段一条（base64），合计最多 maxChars 个字符。
+// 滚出可见区的（clip 以外）、不在前台窗口所在显示器上的不要
+func texts(_ maxChars: Int) throws -> String {
+  try needAccess()
+  guard let win = focusedWindow(), let wr = frame(win) else { return "OK" }
+  let mon = displayAt(CGPoint(x: wr.midX, y: wr.midY))
+  var out = "OK"
+  var chars = 0, visited = 0
+  let deadline = Date().addingTimeInterval(3)
+  func walk(_ e: AXUIElement, _ clip: CGRect, _ depth: Int) {
+    if chars >= maxChars || visited >= operableLimit || depth > 60 || Date() > deadline { return }
+    visited += 1
+    let nd = node(e)
+    let r = nd.role
+    if r == "AXScrollBar" || r == "AXTextField" || r == "AXTextArea" || r == "AXSecureTextField" || r == "AXSearchField" { return }
+    var inner = clip
+    if let f = nd.frame, f.width >= 2, f.height >= 2 {
+      let seen = clip.intersection(f)
+      if seen.isNull || seen.width < 1 || seen.height < 1 { return }
+      inner = seen
+      if r == "AXStaticText" {
+        if mon.contains(CGPoint(x: seen.midX, y: seen.midY)), let v = str(e, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+          chars += min(v.count, 200)
+          if chars <= maxChars { out += " " + b64(v) }
+        }
+        return
+      }
+    }
+    for c in nd.children { walk(c, inner, depth + 1) }
   }
   walk(win, wr, 0)
   return out
@@ -437,10 +619,41 @@ func key(_ names: [String]) throws {
   }
 }
 
-func typeText(_ text: String) {
-  for ch in text {
-    if ch == "\r" { continue }
-    if ch == "\n" || ch == "\r\n" { try? key(["enter"]); usleep(5000); continue }
+// 有 ASCII 以外的字（中文）时经剪贴板粘贴：开着中文输入法时，发出去的字会先进输入法（变成拼音候选）。
+// 先存下剪贴板里每一项的每种数据，粘完（cmd+v 以后等程序读完）换回去
+func paste(_ text: String) -> String {
+  let fg = frontPid()
+  let pb = NSPasteboard.general
+  let saved: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).map { item in
+    item.types.compactMap { t in item.data(forType: t).map { (t, $0) } }
+  }
+  pb.clearContents()
+  pb.setString(text, forType: .string)
+  let same = frontPid() == fg
+  if same {
+    try? key(["meta", "v"])
+    usleep(500_000)
+  }
+  pb.clearContents()
+  let items: [NSPasteboardItem] = saved.map { kinds in
+    let item = NSPasteboardItem()
+    for (t, d) in kinds { item.setData(d, forType: t) }
+    return item
+  }
+  if !items.isEmpty { pb.writeObjects(items) }
+  return same ? "OK" : "ERR the active window changed before typing, so nothing was typed: look at the screen, click the field again and type it"
+}
+
+// 键盘输入进的是当时的前台应用：每个字之前看前台还是开始时那个，换了就停
+func typeText(_ text: String) -> String {
+  if text.unicodeScalars.contains(where: { $0.value > 0x7E }) { return paste(text.replacingOccurrences(of: "\r\n", with: "\n")) }
+  let fg = frontPid()
+  let chars = Array(text.replacingOccurrences(of: "\r\n", with: "\n").filter { $0 != "\r" })
+  for (k, ch) in chars.enumerated() {
+    if frontPid() != fg {
+      return "ERR the active window changed after \(k) of \(chars.count) characters, so the rest was not typed: look at the screen, click the field again and type what is missing"
+    }
+    if ch == "\n" { try? key(["enter"]); usleep(5000); continue }
     let u = Array(String(ch).utf16)
     for down in [true, false] {
       let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
@@ -450,6 +663,162 @@ func typeText(_ text: String) {
     }
     usleep(5000)
   }
+  return "OK"
+}
+
+// ---------- OCR（Vision） ----------
+// 辅助功能读不到东西的窗口（自己画界面的程序、游戏）里从屏幕上认字。Vision 认得出 Windows 的 OCR 认不出的单独短词（"发送"），
+// 所以只认一遍，没有 Windows 驱动的第二遍。截的图留给 crops：认的字交给模型看图核对（tool.ts 的 readText）。
+// 坐标都是点；图是像素（Retina 上两倍）
+var ocrImage: CGImage?
+var ocrRect = CGRect.zero
+var ocrLum: [UInt8] = []
+
+// 前台窗口，裁到它所在的显示器
+func ocrArea() -> CGRect {
+  let m = activeDisplay()
+  var r = (frontWindow()?.rect ?? m).intersection(m)
+  if r.isNull || r.width < 8 || r.height < 8 { r = m }
+  return r
+}
+
+func ocrScale() -> CGFloat {
+  guard let img = ocrImage, ocrRect.width > 0 else { return 1 }
+  return CGFloat(img.width) / ocrRect.width
+}
+
+// 一块的指纹（FNV-1a，亮度去掉低 3 位，同 Windows）：画面没变的块不用再请模型读
+func regionHash(_ x: Int, _ y: Int, _ w: Int, _ h: Int) -> String {
+  guard let img = ocrImage, !ocrLum.isEmpty else { return "0" }
+  let s = ocrScale(), iw = img.width, ih = img.height
+  let x0 = max(0, Int((CGFloat(x) - ocrRect.minX) * s)), y0 = max(0, Int((CGFloat(y) - ocrRect.minY) * s))
+  let x1 = min(iw, Int((CGFloat(x + w) - ocrRect.minX) * s)), y1 = min(ih, Int((CGFloat(y + h) - ocrRect.minY) * s))
+  var f: UInt32 = 2166136261
+  f = (f ^ UInt32(truncatingIfNeeded: w)) &* 16777619
+  f = (f ^ UInt32(truncatingIfNeeded: h)) &* 16777619
+  if x0 < x1 && y0 < y1 {
+    for yy in y0..<y1 { for xx in x0..<x1 { f = (f ^ UInt32(ocrLum[yy * iw + xx] >> 3)) &* 16777619 } }
+  }
+  return String(format: "%08x", f)
+}
+
+// 回复 "OK x|y|w|h|base64(字)|指纹 ..."，按 Vision 给的顺序；字数到 maxChars 为止
+func ocr(_ maxChars: Int) throws -> String {
+  try needScreen()
+  let r = ocrArea()
+  guard let img = capture(r, best: true) else { throw Fail("could not capture the screen") }
+  ocrImage = img
+  ocrRect = r
+  ocrLum = []
+  if let g = scaled(img, img.width, img.height, gray: true), let data = g.dataProvider?.data, let p = CFDataGetBytePtr(data) {
+    ocrLum = [UInt8](repeating: 0, count: img.width * img.height)
+    for yy in 0..<img.height { for xx in 0..<img.width { ocrLum[yy * img.width + xx] = p[yy * g.bytesPerRow + xx] } }
+  }
+  let req = VNRecognizeTextRequest()
+  req.recognitionLevel = .accurate
+  // 不按词典改字：界面上的人名、群名不是词典里的词（"蔻依"会被改成常见的写法）
+  req.usesLanguageCorrection = false
+  let have = (try? req.supportedRecognitionLanguages()) ?? []
+  let langs = ["zh-Hans", "en-US"].filter { have.contains($0) }
+  if !langs.isEmpty { req.recognitionLanguages = langs }
+  try VNImageRequestHandler(cgImage: img, options: [:]).perform([req])
+  var out = "OK"
+  var n = 0
+  for o in req.results ?? [] {
+    guard let t = o.topCandidates(1).first?.string.trimmingCharacters(in: .whitespaces), !t.isEmpty else { continue }
+    // boundingBox 是 0–1、原点在左下
+    let b = o.boundingBox
+    let x = Int((r.minX + b.minX * r.width).rounded()), y = Int((r.minY + (1 - b.maxY) * r.height).rounded())
+    let w = max(1, Int((b.width * r.width).rounded())), h = max(1, Int((b.height * r.height).rounded()))
+    n += t.count
+    if n > maxChars { break }
+    out += " \(x)|\(y)|\(w)|\(h)|\(b64(t, 400))|\(regionHash(x, y, w, h))"
+  }
+  return out
+}
+
+// crops 的拼图，同 Windows（windows.ts 的 Sheets）：每块一条，左边红底白字写编号，放大到字高约 64 像素（最多 5 倍），
+// 一列 SHEET_H 高就换列，SHEET_W 宽就换一张
+let SHEET_W = 1400, SHEET_H = 1400, STRIP_W = 1000, LABEL_W = 46, PAD = 3, STRIP_GAP = 8
+
+func rgbContext(_ w: Int, _ h: Int) -> CGContext? {
+  CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+}
+
+func strip(_ img: CGImage, _ px: CGRect, _ label: String) -> CGImage? {
+  guard let part = img.cropping(to: px) else { return nil }
+  var s = max(1.0, min(5.0, 64.0 / px.height))
+  if px.width * s > CGFloat(STRIP_W) { s = CGFloat(STRIP_W) / px.width }
+  let cw = max(1, Int((px.width * s).rounded())), ch = max(1, Int((px.height * s).rounded()))
+  let sh = max(ch, 24) + 2, sw = LABEL_W + cw + 2
+  guard let ctx = rgbContext(sw, sh) else { return nil }
+  ctx.setFillColor(CGColor(red: 160 / 255, green: 160 / 255, blue: 160 / 255, alpha: 1))
+  ctx.fill(CGRect(x: 0, y: 0, width: sw, height: sh))
+  ctx.setFillColor(CGColor(red: 180 / 255, green: 20 / 255, blue: 20 / 255, alpha: 1))
+  ctx.fill(CGRect(x: 0, y: 0, width: LABEL_W, height: sh))
+  let text = NSAttributedString(string: label, attributes: [.font: NSFont.boldSystemFont(ofSize: 16), .foregroundColor: NSColor.white])
+  let line = CTLineCreateWithAttributedString(text)
+  let tb = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
+  ctx.textPosition = CGPoint(x: (CGFloat(LABEL_W) - tb.width) / 2 - tb.minX, y: (CGFloat(sh) - tb.height) / 2 - tb.minY)
+  CTLineDraw(line, ctx)
+  ctx.interpolationQuality = .high
+  ctx.draw(part, in: CGRect(x: LABEL_W + 1, y: 1 + (sh - 2 - ch) / 2, width: cw, height: ch))
+  return ctx.makeImage()
+}
+
+// spec："x,y,w,h,编号;..."（点，屏幕坐标）。回复 "OK base64(PNG) ..."
+func crops(_ spec: String) throws -> String {
+  guard let img = ocrImage else { throw Fail("nothing was read from the screen yet") }
+  let s = ocrScale()
+  let bounds = CGRect(x: 0, y: 0, width: img.width, height: img.height)
+  var strips: [CGImage] = []
+  for part in spec.split(separator: ";") {
+    let n = part.split(separator: ",").map(String.init)
+    guard n.count >= 5, let x = Double(n[0]), let y = Double(n[1]), let w = Double(n[2]), let h = Double(n[3]) else { continue }
+    let px = CGRect(x: (CGFloat(x) - ocrRect.minX - CGFloat(PAD)) * s, y: (CGFloat(y) - ocrRect.minY - CGFloat(PAD)) * s,
+                    width: (CGFloat(w) + CGFloat(2 * PAD)) * s, height: (CGFloat(h) + CGFloat(2 * PAD)) * s).integral.intersection(bounds)
+    if px.isNull || px.width < 2 || px.height < 2 { continue }
+    if let st = strip(img, px, n[4]) { strips.append(st) }
+  }
+  var out = "OK"
+  var at = 0
+  while at < strips.count {
+    // 先排好这一张放得下的列
+    var cols: [[CGImage]] = []
+    var width = 0
+    while at < strips.count {
+      var col: [CGImage] = []
+      var ch = 0, cw = 0, k = at
+      while k < strips.count && (col.isEmpty || ch + STRIP_GAP + strips[k].height <= SHEET_H) {
+        ch += (col.isEmpty ? 0 : STRIP_GAP) + strips[k].height
+        cw = max(cw, strips[k].width)
+        col.append(strips[k])
+        k += 1
+      }
+      if !cols.isEmpty && width + STRIP_GAP * 2 + cw > SHEET_W { break }
+      width += (cols.isEmpty ? 0 : STRIP_GAP * 2) + cw
+      cols.append(col)
+      at = k
+    }
+    let height = cols.map { c in c.reduce(0) { $0 + $1.height + STRIP_GAP } - STRIP_GAP }.max() ?? 1
+    guard let ctx = rgbContext(max(1, width), max(1, height)) else { throw Fail("could not draw the crops") }
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    var x = 0
+    for col in cols {
+      // 从上往下排；CGContext 的原点在左下
+      var y = 0, cw = 0
+      for b in col {
+        ctx.draw(b, in: CGRect(x: x, y: height - y - b.height, width: b.width, height: b.height))
+        y += b.height + STRIP_GAP
+        cw = max(cw, b.width)
+      }
+      x += cw + STRIP_GAP * 2
+    }
+    guard let sheet = ctx.makeImage(), let data = encode(sheet, quality: 0) else { throw Fail("could not encode the crops") }
+    out += " " + data.base64EncodedString()
+  }
+  return out
 }
 
 func run(_ line: String) throws -> String {
@@ -457,7 +826,14 @@ func run(_ line: String) throws -> String {
   func i(_ k: Int) -> Int { k < a.count ? Int(a[k]) ?? 0 : 0 }
   switch a[0] {
   case "shot": return try shot(i(1), i(2))
+  case "ocr": return try ocr(i(1))
+  case "crops": return try crops(a.count > 1 ? a[1] : "")
   case "elements": return try elements(i(1))
+  case "texts": return try texts(i(1))
+  case "window":
+    // 前台窗口的范围（点）：OK 左 上 右 下，没有时只有 OK
+    guard let r = frontWindow()?.rect else { return "OK" }
+    return "OK \(Int(r.minX)) \(Int(r.minY)) \(Int(r.maxX)) \(Int(r.maxY))"
   case "settle": return settle(i(1), i(2), a.count > 3 && a[3] == "1", a.count > 4 ? Int64(a[4]) ?? 0 : 0)
   case "fg": return "OK \(frontWindow()?.id ?? 0)"
   case "title": return "OK \(b64(title(), 512))"
@@ -471,6 +847,7 @@ func run(_ line: String) throws -> String {
   switch a[0] {
   case "click":
     let p = CGPoint(x: i(1), y: i(2))
+    if isOwn(ownerAt(p)) { return OWN_POINT }
     let (b, down, up, _) = buttons(a[3])
     mouse(.mouseMoved, p, b)
     usleep(30_000)
@@ -488,6 +865,7 @@ func run(_ line: String) throws -> String {
     return "OK"
   case "drag":
     let p1 = CGPoint(x: i(1), y: i(2)), p2 = CGPoint(x: i(3), y: i(4))
+    if isOwn(ownerAt(p1)) || isOwn(ownerAt(p2)) { return OWN_POINT }
     let (b, down, up, dragged) = buttons(a[5])
     mouse(.mouseMoved, p1, b)
     usleep(50_000)
@@ -512,10 +890,12 @@ func run(_ line: String) throws -> String {
     return try scrollTo(i(1), i(2), a[3] == "bottom")
   case "type":
     guard let d = Data(base64Encoded: a.count > 1 ? a[1] : ""), let s = String(data: d, encoding: .utf8) else { throw Fail("bad text") }
-    typeText(s)
-    return "OK"
+    if isOwn(frontPid()) { return OWN_FOCUS }
+    return typeText(s)
   case "key":
-    try key(Array(a.dropFirst()))
+    let names = Array(a.dropFirst())
+    if isOwn(frontPid()) && !switchesAway(names) { return OWN_FOCUS }
+    try key(names)
     return "OK"
   default:
     return "ERR unknown command"
@@ -555,13 +935,17 @@ async function compiled(signal: AbortSignal): Promise<string> {
   return bin;
 }
 
-export function macosDriver(): Driver {
+/** ownPid：从这个进程往上找 jade 自己的窗口（默认 jade 自己；冒烟测试拿一个窗口的进程来试） */
+export function macosDriver(ownPid = process.pid): Driver {
   return helperDriver({
     name: "macOS helper",
     readyMs: 30_000,
+    texts: true,
+    window: true,
+    ocr: true,
     async start(signal) {
       const bin = await compiled(signal);
-      return spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"] });
+      return spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, JADE_COMPUTER_PID: String(ownPid) } });
     },
   });
 }

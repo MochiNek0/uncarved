@@ -212,8 +212,9 @@ export function notedLines(messages: readonly Message[], start = 0): string[] {
     .filter((l) => /^noted:/i.test(l));
 }
 
-const lastText = (s: ChildSession) => {
-  for (let i = s.state.messages.length - 1; i >= 0; i--) {
+/** start 之后（这次调用里）最后一条有文字的回复 */
+const lastText = (s: ChildSession, start = 0) => {
+  for (let i = s.state.messages.length - 1; i >= start; i--) {
     const m = s.state.messages[i]!;
     if (m.role !== "assistant") continue;
     const t = m.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("\n").trim();
@@ -222,15 +223,32 @@ const lastText = (s: ChildSession) => {
   return "";
 };
 
-/** newTurn：主会话这一轮结束时调用（index.ts），之前子会话的前情不再带给下一轮的子会话 */
+/**
+ * 同一轮里再次调用 use_computer、接着用上一个子会话时，接在任务前面的话。子会话的历史还在（旧截图照样省略，"Noted:" 和报告留着），
+ * 它知道自己看过什么、做过什么；告诉它这是同一个请求里的下一件事，屏幕可能变了
+ */
+export const CONTINUE_NOTE =
+  "Next task in the same request. Your earlier turns above are still true (what you noted and reported) unless the screenshot shows otherwise: " +
+  "build on them instead of reading again what you already read.";
+
+/** newTurn：主会话这一轮结束时调用（index.ts）：关掉还开着的子会话，之前子会话的前情不再带给下一轮的子会话 */
 export type UseComputerTool = Tool & { newTurn(): void };
 
 export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
-  /** 这一轮里跑完的子会话 */
+  /** 这一轮里结束了的子会话（出错、被中断、用完轮数）：下一个新开的子会话从它们的前情接着做 */
   let earlier: Earlier[] = [];
+  /**
+   * 这一轮里还开着的子会话：再次调用时接着用它，不开新的。主会话常把一件事拆开交（先侦察、再做；先调查、再发送），
+   * 描述和结果里的提醒压不住（设计文档 5.4 第 10a 项）；接着用同一个子会话，拆开交只多主会话的一轮，子会话不用从头看。
+   * 主会话这一轮结束时关掉
+   */
+  let live: { child: ChildSession; control: Control } | undefined;
   return {
     newTurn() {
       earlier = [];
+      const l = live;
+      live = undefined;
+      void l?.child.close().catch(() => undefined);
     },
     name: USE_COMPUTER,
     description:
@@ -243,11 +261,11 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
       "and do not ask it to observe, wait or verify after each action: it decides that itself, and every extra look costs a round trip. " +
       "Leave out phrases like \"take a screenshot first\", \"one at a time\", \"look at the screen after each click\" or \"things may move\"; " +
       "it already starts from a screenshot. " +
-      "You do not need to know what is on the screen before handing over a task: do not send a task that only looks and reports the layout " +
-      "(\"report what you see, do not click anything yet\") before the real one; hand over the goal right away and let the sub-agent look. " +
+      "You do not need to know what is on the screen before handing over a task: goal is the end result the user asked for, " +
+      "not a look around first (\"report what you see, do not click anything yet\"); hand over the goal right away and let the sub-agent look. " +
       "For a game or anything that goes back and forth on screen, hand over the whole goal (\"win a game of tic-tac-toe as X\"), " +
       "not one move per call: the sub-agent sees each response and plays on. " +
-      "If the report shows something left to do, call again with what remains. " +
+      "If the report shows something left to do, call again with what remains: within the same request the same sub-agent continues, remembering what it saw and did. " +
       "If it says the steps are done and the screen shows no error, take it as done: many apps and pages give no clear success message, " +
       "and a second call only reads the same screen again, so do not call again to re-read, confirm or double-check what the report already says. " +
       `${CONSEQUENTIAL} ` +
@@ -255,8 +273,16 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
       "For (1) and (2) without the user's explicit ask, ask the user before handing over the step.",
     inputSchema: {
       type: "object",
-      properties: { task: { type: "string", description: "complete instructions, including what to report back" } },
-      required: ["task"],
+      properties: {
+        goal: {
+          type: "string",
+          description:
+            "the end result the user asked for, in their words, with every detail they gave (names, text to type, where to save). " +
+            "The whole goal of the request, or what is left of it: not a first step such as looking at the screen and reporting what is there",
+        },
+        details: { type: "string", description: "optional: anything else the sub-agent needs (what you already know, what to report back)" },
+      },
+      required: ["goal"],
       additionalProperties: false,
     },
     // 一开始就截图交给子会话（发给模型提供方），所以要经过审批；子会话里每个 computer 调用再各自经过审批
@@ -265,25 +291,36 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
     concurrency: "exclusive",
     idempotent: false,
     async execute(input, ctx): Promise<ToolResult> {
-      const task = (input as { task?: unknown } | null)?.task;
-      if (typeof task !== "string" || !task.trim()) return { content: "task must be a non-empty string", isError: true };
+      const { goal, details } = (input ?? {}) as { goal?: unknown; details?: unknown };
+      if (typeof goal !== "string" || !goal.trim()) return { content: "goal must be a non-empty string", isError: true };
+      if (details !== undefined && typeof details !== "string") return { content: "details must be a string", isError: true };
+      const task = details?.trim() ? `${goal}\n\n${details}` : goal;
       if (opts.available && !opts.available()) {
         return { content: "use_computer is not available: the current model cannot see images (JADE_VISION is off).", isError: true };
       }
       const used: Required<Usage> = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
-      const control: Control = {
-        wrapUp: false,
-        addUsage: (u) => {
-          for (const k of Object.keys(used) as (keyof Usage)[]) used[k] += u[k] ?? 0;
-        },
+      const addUsage = (u: Usage) => {
+        for (const k of Object.keys(used) as (keyof Usage)[]) used[k] += u[k] ?? 0;
       };
+      const reused = live;
+      live = undefined;
       let child: ChildSession;
-      try {
-        child = await opts.spawn(ctx.parent, ctx.signal, control);
-      } catch (e) {
-        if (ctx.signal.aborted) throw e;
-        return { content: `Could not start the computer sub-agent: ${e instanceof Error ? e.message : String(e)}`, isError: true };
+      let control: Control;
+      if (reused) {
+        ({ child, control } = reused);
+        control.wrapUp = false;
+        control.addUsage = addUsage;
+      } else {
+        control = { wrapUp: false, addUsage };
+        try {
+          child = await opts.spawn(ctx.parent, ctx.signal, control);
+        } catch (e) {
+          if (ctx.signal.aborted) throw e;
+          return { content: `Could not start the computer sub-agent: ${e instanceof Error ? e.message : String(e)}`, isError: true };
+        }
       }
+      /** 这次调用之前子会话已有的消息：Noted 行只算这次的 */
+      const start = child.state.messages.length;
       ctx.progress({ kind: "computer-start" } satisfies ComputerProgress);
       const unsubscribe = child.subscribe((n) => {
         if (n.type !== "event") return;
@@ -313,8 +350,12 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
         } catch (e) {
           if (ctx.signal.aborted) throw e;
         }
-        // 前情放在任务前面；里面是前一个子会话从屏幕上读到、写下的，和屏幕上的文字一样算 untrusted
-        const before: Block[] = earlier.length ? [{ kind: "text", text: earlierText(earlier), origin: { by: "runtime" }, trust: "untrusted" }] : [];
+        // 接着用的子会话自己记得；新开的把前情放在任务前面，里面是前一个子会话从屏幕上读到、写下的，和屏幕上的文字一样算 untrusted
+        const before: Block[] = reused
+          ? [{ kind: "text", text: CONTINUE_NOTE, origin: { by: "runtime" }, trust: "trusted" }]
+          : earlier.length
+            ? [{ kind: "text", text: earlierText(earlier), origin: { by: "runtime" }, trust: "untrusted" }]
+            : [];
         await child.send({
           kind: "message",
           content: [
@@ -325,7 +366,7 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
           ],
         });
         // 轮数用完时最后一条回复通常只有工具调用：再要一次报告，否则主会话什么也拿不到
-        if (!ctx.signal.aborted && !lastText(child)) {
+        if (!ctx.signal.aborted && !lastText(child, start)) {
           control.wrapUp = true;
           await turn(WRAP_UP);
         }
@@ -334,10 +375,16 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
       } finally {
         ctx.signal.removeEventListener("abort", forward);
         unsubscribe();
-        report = lastText(child);
-        const notes = notedLines(child.state.messages);
-        if (report || notes.length) earlier.push({ task, notes, report });
-        ref = await child.close().catch(() => undefined);
+        report = lastText(child, start);
+        // 好好写了报告的留着，同一轮里再调用时接着用；出错、被中断、用完轮数的关掉，下一个新开的从前情接着做
+        if (failure === undefined && !ctx.signal.aborted && !control.wrapUp && report) {
+          live = { child, control };
+          ref = { sessionId: child.id, seq: child.state.lastSeq };
+        } else {
+          const notes = notedLines(child.state.messages, start);
+          if (report || notes.length) earlier.push({ task, notes, report });
+          ref = await child.close().catch(() => undefined);
+        }
         opts.usage?.(ctx.toolUseId, used);
       }
       if (ctx.signal.aborted) throw failure ?? ctx.signal.reason;

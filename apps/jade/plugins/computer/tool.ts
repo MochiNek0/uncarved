@@ -67,6 +67,8 @@ type StepAction = (typeof STEPS)[number];
 const ALIASES: Record<string, string> = {
   control: "ctrl", win: "meta", super: "meta", cmd: "meta", command: "meta", option: "alt", opt: "alt",
   return: "enter", escape: "esc", del: "delete",
+  // 浏览器 KeyboardEvent.key 的写法：代码模式里模型写 JS 时自然写成 ArrowLeft（egg 的 merge 评测第一段脚本就这样被拒）
+  arrowup: "up", arrowdown: "down", arrowleft: "left", arrowright: "right",
   // 主键盘上的 =/+、-、逗号、句号（浏览器缩放 ctrl+plus、ctrl+minus）
   equal: "plus", equals: "plus", "=": "plus", "-": "minus", ",": "comma", ".": "period", "/": "slash",
   // * 在主键盘上要按 shift，用小键盘的乘号（计算器里按 * 算乘法）
@@ -299,6 +301,55 @@ export function parseRead(reply: string): Map<number, string> {
     // 有的模型照抄成 "1: \"发送\""
     if (/^["“「].*["”」]$/u.test(t)) t = t.slice(1, -1).trim();
     out.set(Number(m[1] ?? m[2]), t);
+  }
+  return out;
+}
+
+/**
+ * 读字的模型把编号对错了：系统 OCR 认出了字的块里，过半和模型读的一个字都不同。导出给测试。
+ * 2026-12-02 agnes-3.0-flash 读 18 块的拼图，三次都把前一张 16 块的读法按顺序套上来（第 2 条写成"文件传输助手"，实际是"寇依小猪包"），
+ * 编号全错：照它的字点，点的是别的块。系统 OCR 会认错形近字，但同一块总有字对得上（"盱的"/"好的"、"筐片〕"/"[图片]"）
+ */
+export function misnumbered(batch: readonly OcrLine[], got: ReadonlyMap<number, string>): boolean {
+  let known = 0;
+  let apart = 0;
+  batch.forEach((l, i) => {
+    const sys = new Set(l.text.replace(/\s+/g, ""));
+    const read = got.get(i + 1);
+    if (sys.size < 2 || read === undefined || read.startsWith("[icon")) return;
+    known++;
+    if (![...read].some((c) => sys.has(c))) apart++;
+  });
+  return known >= 2 && apart * 2 > known;
+}
+
+const HAN = /\p{Script=Han}/u;
+
+/**
+ * 读字的模型把几块读成一模一样、系统 OCR 却分得开时，用系统 OCR 的字把它们分开。导出给测试。
+ * 2026-12-02 blind-chat：模型常把一张拼图里的"寇""蔻"读成同一个（egg 全读成"寇"，agnes 把第一行的"寇"读成"蔻"），
+ * 列表里两行同名，子会话点错了人；系统 OCR 在这几行反倒把"寇""蔻"认对了。可系统 OCR 自己也认错形近字（"传蝓""回爭""蔻侬"），
+ * 不能一律听它的。所以只在这时候改：几块的读法一样，其中有一块系统 OCR 和读法完全一样（读法在那块上得到了证实），
+ * 另一块的系统 OCR 和读法长度相同、只差一个汉字：那块那个位置换成系统 OCR 的字。
+ * readings[i] 是第 i 块模型的读法（没读的 undefined），返回改过的
+ */
+export function distinguish(lines: readonly OcrLine[], readings: readonly (string | undefined)[]): (string | undefined)[] {
+  const sys = lines.map((l) => l.text.replace(CJK_GAP, "").replace(PUNCT_GAP, "").trim());
+  const out = [...readings];
+  const groups = new Map<string, number[]>();
+  readings.forEach((r, i) => {
+    if (r) groups.set(r, [...(groups.get(r) ?? []), i]);
+  });
+  for (const [read, members] of groups) {
+    if (members.length < 2 || !members.some((i) => sys[i] === read)) continue;
+    const want = [...read];
+    for (const i of members) {
+      const got = [...sys[i]!];
+      if (got.length !== want.length) continue;
+      const diff = want.flatMap((c, k) => (c === got[k] ? [] : [k]));
+      if (diff.length !== 1 || !HAN.test(want[diff[0]!]!) || !HAN.test(got[diff[0]!]!)) continue;
+      out[i] = sys[i];
+    }
   }
   return out;
 }
@@ -804,10 +855,12 @@ function listDone(done: readonly string[]): string {
   return `${done.slice(0, 10).join(", ")}, … ${done.length - 20} more …, ${done.slice(-10).join(", ")}`;
 }
 
-/** 一段脚本最多跑多久、最多做多少步、看多少次 */
-export const SCRIPT_MS = 120_000;
-export const MAX_SCRIPT_STEPS = 200;
-export const MAX_SCRIPT_LOOKS = 60;
+/**
+ * 一段脚本最多跑多久、最多做多少步。look() 不另限次数，由时间管：
+ * merge 一步（按键 + look()）约 0.55 s，合出 256 约 210 步，300 s 够一局打完
+ */
+export const SCRIPT_MS = 300_000;
+export const MAX_SCRIPT_STEPS = 1000;
 
 /**
  * viewed：每次请求模型之前调用（index.ts 的 context.build hook），记下这次请求里最新的截图。
@@ -843,8 +896,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         ...sheets.map((data): Block => ({ kind: "image", source: { type: "base64", media_type: "image/png", data: data.toString("base64") }, origin, trust: "untrusted" })),
       ];
       const got = parseRead(await opts.read!(blocks, AbortSignal.any([signal, AbortSignal.timeout(READ_MS)])));
-      // 一个编号都没对上：回复不是这个格式，当作读不了
-      return batch.some((_, i) => got.has(i + 1)) ? got : undefined;
+      // 一个编号都没对上（回复不是这个格式）、编号错位：当作读不了
+      return batch.some((_, i) => got.has(i + 1)) && !misnumbered(batch, got) ? got : undefined;
     } catch (err) {
       if (err instanceof StoppedError) throw err;
       signal.throwIfAborted();
@@ -858,8 +911,14 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
    * 读过的块按像素的指纹记住，下一张截图里没变的不再请模型读。块多时分成每批 READ_BATCH 块同时请：
    * 一次交 54 块（jade 自己的终端），egg-alpha-004 想了 45 s 还没回。读不了（没有 read、出错、超时）的块用系统 OCR 的字
    */
-  async function readText(d: Driver, signal: AbortSignal): Promise<{ elements: Element[]; by: "system" | "model" }> {
-    const lines = await d.ocr!(MAX_TEXT_CHARS, signal);
+  async function readText(d: Driver, signal: AbortSignal, window?: Rect): Promise<{ elements: Element[]; by: "system" | "model" }> {
+    // 中心在前台窗口外面的行是别的窗口的字（后面露出来的 jade 终端），点不到也不该点：不列，也不请模型读
+    const inside = (l: OcrLine) => {
+      if (!window) return true;
+      const cx = l.x + l.width / 2, cy = l.y + l.height / 2;
+      return cx >= window.x && cx < window.x + window.width && cy >= window.y && cy < window.y + window.height;
+    };
+    const lines = (await d.ocr!(MAX_TEXT_CHARS, signal)).filter(inside);
     if (!opts.read || !d.crops || readFailures >= MAX_READ_FAILURES || !lines.length) return { elements: ocrElements(lines), by: "system" };
     const pending = lines.filter((l) => !l.hash || !readCache.has(l.hash)).slice(0, MAX_READ);
     const batches: OcrLine[][] = [];
@@ -880,11 +939,14 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     // 模型读过的用它读的（读出来没有字的，ocrElements 去掉），没读到的用系统 OCR 的
     const cached = (l: OcrLine) => fresh.get(l) ?? (l.hash ? readCache.get(l.hash) : undefined);
     if (!lines.some((l) => cached(l) !== undefined)) return { elements: ocrElements(lines), by: "system" };
-    return { elements: ocrElements(lines.map((l) => ({ ...l, text: cached(l) ?? l.text }))), by: "model" };
+    const read = distinguish(lines, lines.map((l) => cached(l)));
+    return { elements: ocrElements(lines.map((l, i) => ({ ...l, text: read[i] ?? l.text }))), by: "model" };
   }
   const reread = async (signal: AbortSignal) => {
     const d = opts.driver();
-    return d.ocr ? (await readText(d, signal)).elements : undefined;
+    if (!d.ocr) return undefined;
+    const window = d.window ? await d.window(signal).catch(() => undefined) : undefined;
+    return (await readText(d, signal, window)).elements;
   };
 
   /** 截图，再读前台窗口的控件；读不到控件不影响截图，只是这次没有列表 */
@@ -913,7 +975,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       if (d.texts) texts = fitText(visibleText(await d.texts(MAX_TEXT_CHARS * 4, signal), elements), MAX_TEXT_CHARS);
       // UI Automation 在这个窗口里读不到东西（微信 4.x、游戏）：用 OCR 从屏幕上读字，每行作为 text 加进列表，按编号点
       if (d.ocr && blind(elements, texts)) {
-        const read = await readText(d, signal);
+        const read = await readText(d, signal, window);
         if (read.elements.length) {
           elements = [...elements, ...read.elements];
           ocr = read.by;
@@ -956,10 +1018,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     let view = tracking ? seen : last;
     const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers" };
     const done: string[] = [];
-    let looks = 0;
     const host: ScriptHost = {
       async look() {
-        if (++looks > MAX_SCRIPT_LOOKS) throw new Error(`look() was called more than ${MAX_SCRIPT_LOOKS} times in one script`);
         view = last = await look(d, signal);
         state.moved = false;
         state.scrolled = false;

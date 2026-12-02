@@ -7,7 +7,7 @@ import path from "node:path";
 import type { CommandContext, Commands } from "@uncarved/jade-api/services";
 import type { UI } from "../src/index.ts";
 import type { Block, Message, RuntimeNotice } from "uncarved";
-import { describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
+import { CONTINUE_NOTE, describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
 import { DELEGATION } from "../src/session.ts";
 import { cleanup, say, scriptedHost, textOf, use } from "./scripted-ui.ts";
 
@@ -33,7 +33,7 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
   test("the main session hands the task to a child that has only the computer tool and a short system prompt", async () => {
     const { host, shared, send } = await scriptedHost(NO_READ);
     shared.script.push(
-      use("u1", "use_computer", { task: "open notepad" }),
+      use("u1", "use_computer", { goal: "open notepad", details: "report the window title" }),
       // 子会话
       { ...use("c1", "computer", { action: "wait", ms: 20_000 }), usage: { inputTokens: 1000, outputTokens: 10 } },
       say("Notepad is open.", { inputTokens: 1200, outputTokens: 20 }),
@@ -54,7 +54,7 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     // 任务后面附着交任务时的截图和控件列表（没有桌面、截不到图时没有），最后是怎么做的提醒
     const [task, ...rest] = child!.messages[0]!.content;
     const look = rest.slice(0, -1);
-    expect(textOf([task!])).toBe("open notepad");
+    expect(textOf([task!])).toBe("open notepad\n\nreport the window title");
     expect(textOf([rest.at(-1)!])).toBe(HOW_TO_WORK);
     if (look.length) expect(look.map((b) => b.kind).slice(0, 2)).toEqual(["text", "image"]);
     expect(child2!.messages).toHaveLength(3);
@@ -69,10 +69,39 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     expect(logged).toEqual([{ toolUseId: "u1", usage: { inputTokens: 2200, outputTokens: 30, cacheReadTokens: 0, cacheWriteTokens: 0 } }]);
   });
 
+  test("calling use_computer again in the same turn continues the same child; the next turn opens a new one", async () => {
+    const { host, shared, send } = await scriptedHost(NO_READ);
+    shared.script.push(
+      use("u1", "use_computer", { goal: "find the review time" }),
+      say("Noted: review at 3:10 PM."),
+      use("u2", "use_computer", { goal: "reply with the review time" }),
+      say("Sent."),
+      say("done"),
+      // 下一轮
+      use("u3", "use_computer", { goal: "something else" }),
+      say("Did it."),
+      say("done again"),
+    );
+    const s = await host.sessions.open();
+    await send(s, "reply to Mei");
+    const [, first, , second] = shared.requests;
+    // 第二次交的任务接在同一个子会话的对话后面
+    expect(second!.messages.length).toBe(first!.messages.length + 2);
+    expect(textOf(second!.messages.at(-1)!.content)).toContain(CONTINUE_NOTE);
+    expect(textOf(second!.messages.at(-1)!.content)).toContain("reply with the review time");
+    await send(s, "now something else");
+    expect(shared.requests[6]!.messages).toHaveLength(1);
+    // 两次调用的结果引用的是同一个子会话；内核检查过引用解析得到
+    const refs = (await s.history()).flatMap((e) => (e.type === "tool.completed" ? [(e.data as { child?: { sessionId: string } }).child?.sessionId] : []));
+    expect(refs).toHaveLength(3);
+    expect(refs[0]).toBe(refs[1]!);
+    expect(refs[2]).not.toBe(refs[0]!);
+  });
+
   test("a child that runs out of turns is asked for a report, and the main session is told it stopped early", async () => {
     const { host, shared, send } = await scriptedHost(NO_READ);
     shared.script.push(
-      use("u1", "use_computer", { task: "do a long thing" }),
+      use("u1", "use_computer", { goal: "do a long thing" }),
       // 子会话：一直调用工具，不写报告
       ...Array.from({ length: MAX_ROUNDS }, (_, i) => use(`c${i}`, "computer", { action: "wait", ms: 20_000 })),
       say("Did half of it."),
@@ -91,7 +120,7 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
 
   test("the model configured for the computer sub-agent is the one it calls; the main session keeps its own", async () => {
     const { host, shared, send } = await scriptedHost({ config: { "jade/computer": { model: "seeing", read: false } } });
-    shared.script.push(use("u1", "use_computer", { task: "open notepad" }), say("Notepad is open."), say("done"));
+    shared.script.push(use("u1", "use_computer", { goal: "open notepad" }), say("Notepad is open."), say("done"));
     const s = await host.sessions.open();
     await send(s, "go");
     expect(shared.modelOptions).toEqual(["seeing"]);
@@ -152,47 +181,81 @@ describe("use_computer", () => {
   const run = (tool: ReturnType<typeof useComputerTool>, input: unknown) =>
     tool.execute(input, { signal: new AbortController().signal, toolUseId: "t", parent: { sessionId: "s", eventId: "e" }, progress() {} } as never);
 
-  test("needs a task, and a model that can see images", async () => {
+  test("needs a goal, and a model that can see images", async () => {
     let spawned = 0;
     const spawn = async () => {
       spawned++;
       throw new Error("no");
     };
-    expect(await run(useComputerTool({ spawn }), { task: " " })).toMatchObject({ isError: true, content: "task must be a non-empty string" });
-    expect(await run(useComputerTool({ spawn, available: () => false }), { task: "x" })).toMatchObject({ isError: true });
+    expect(await run(useComputerTool({ spawn }), { goal: " " })).toMatchObject({ isError: true, content: "goal must be a non-empty string" });
+    expect(await run(useComputerTool({ spawn }), { goal: "x", details: 1 })).toMatchObject({ isError: true, content: "details must be a string" });
+    expect(await run(useComputerTool({ spawn, available: () => false }), { goal: "x" })).toMatchObject({ isError: true });
     expect(spawned).toBe(0);
-    expect(await run(useComputerTool({ spawn }), { task: "x" })).toMatchObject({ isError: true, content: "Could not start the computer sub-agent: no" });
+    expect(await run(useComputerTool({ spawn }), { goal: "x" })).toMatchObject({ isError: true, content: "Could not start the computer sub-agent: no" });
   });
 
-  /** 假的子会话：收到的消息记下来，每次回一段 reply 的文字 */
+  /** 假的子会话：收到的消息记下来，每次回一段 reply 的文字（"!" 开头的当作出错）；记下开了几个、关了几个 */
   function fakeSpawn(replies: string[]) {
     const sent: Block[][] = [];
+    const counts = { spawned: 0, closed: 0 };
     const spawn = async () => {
       const messages: Message[] = [];
-      const reply = replies.shift() ?? "done";
+      const id = `c${++counts.spawned}`;
       return {
-        id: "c",
-        state: { messages } as never,
+        id,
+        state: {
+          messages,
+          get lastSeq() {
+            return messages.length;
+          },
+        } as never,
         async send(input: { kind: string; content?: Block[] }) {
           sent.push(input.content ?? []);
           messages.push({ role: "user", content: input.content ?? [] } as Message);
-          messages.push({ role: "assistant", content: [{ kind: "text", text: reply, origin: { by: "model" }, trust: "untrusted" }] } as Message);
+          const reply = replies.shift() ?? "done";
+          const text = reply.replace(/^!/, "");
+          messages.push({ role: "assistant", content: [{ kind: "text", text, origin: { by: "model" }, trust: "untrusted" }] } as Message);
+          if (reply.startsWith("!")) throw new Error("boom");
         },
         subscribe: () => () => {},
         abort() {},
-        close: async () => ({ sessionId: "c", seq: 1 }),
+        close: async () => {
+          counts.closed++;
+          return { sessionId: id, seq: messages.length };
+        },
       } as never;
     };
-    return { sent, spawn };
+    return { sent, spawn, counts };
   }
   const texts = (blocks: Block[]) => blocks.flatMap((b) => (b.kind === "text" ? [b.text] : []));
 
-  test("a second call in the same turn gets what the first sub-agent noted and reported, before the task; a new turn starts clean", async () => {
-    const { sent, spawn } = fakeSpawn(["Noted: Falcon group moved the review to 3:10 PM.\nNoted: Ops chat has nothing.\nI found the time; nothing sent.", "Sent.", "ok"]);
+  test("a second call in the same turn continues the same sub-agent; a new turn closes it and starts clean", async () => {
+    const found = "Noted: Falcon group moved the review to 3:10 PM.\nI found the time; nothing sent.";
+    const { sent, spawn, counts } = fakeSpawn([found, "Sent.", "ok"]);
     const tool = useComputerTool({ spawn });
-    await run(tool, { task: "Find the review time, do not send anything" });
-    expect(sent[0]!.some((b) => b.kind === "text" && b.text.startsWith("Earlier in this same request"))).toBe(false);
-    await run(tool, { task: "Reply to Mei Chen with the review time" });
+    const first = await run(tool, { goal: "Find the review time, do not send anything" });
+    // 子会话还开着：引用指向它此刻的最后一条事件
+    expect(first).toMatchObject({ content: found, child: { sessionId: "c1", seq: 2 } });
+    expect(counts).toEqual({ spawned: 1, closed: 0 });
+    expect(await run(tool, { goal: "Reply to Mei Chen with the review time" })).toMatchObject({ content: "Sent.", child: { sessionId: "c1", seq: 4 } });
+    expect(counts).toEqual({ spawned: 1, closed: 0 });
+    expect(texts(sent[1]!).slice(0, 2)).toEqual([CONTINUE_NOTE, "Reply to Mei Chen with the review time"]);
+    tool.newTurn();
+    expect(counts.closed).toBe(1);
+    await run(tool, { goal: "Something else" });
+    expect(counts.spawned).toBe(2);
+    expect(texts(sent[2]!)[0]).toBe("Something else");
+  });
+
+  test("a sub-agent that failed is closed; the next one in the turn gets what it noted and reported, before the task", async () => {
+    // "!" 开头：子会话回了这段，然后出错
+    const { sent, spawn, counts } = fakeSpawn(["!Noted: Falcon group moved the review to 3:10 PM.\nNoted: Ops chat has nothing.", "Sent."]);
+    const tool = useComputerTool({ spawn });
+    const failing = await run(tool, { goal: "Find the review time, do not send anything" });
+    expect(failing).toMatchObject({ isError: true });
+    expect(counts).toEqual({ spawned: 1, closed: 1 });
+    await run(tool, { goal: "Reply to Mei Chen with the review time" });
+    expect(counts.spawned).toBe(2);
     const second = sent[1]!;
     expect(second[0]).toMatchObject({ kind: "text", trust: "untrusted" });
     const earlier = texts(second)[0]!;
@@ -200,9 +263,6 @@ describe("use_computer", () => {
     expect(earlier).toContain("Noted: Falcon group moved the review to 3:10 PM.\nNoted: Ops chat has nothing.");
     expect(earlier).toContain("Its report: Noted: Falcon");
     expect(texts(second)[1]).toBe("Reply to Mei Chen with the review time");
-    tool.newTurn();
-    await run(tool, { task: "Something else" });
-    expect(texts(sent[2]!)[0]).toBe("Something else");
   });
 
   test("notes are the Noted: lines of the replies; the earlier text drops the oldest sub-agents past the limit", () => {
