@@ -1,6 +1,6 @@
 // 在真的桌面上试一遍这台机器的 computer 驱动（Windows、macOS、Linux 的 X11）：起辅助进程、截图、读控件。
 // 给 --gtk 时（Linux 的 CI 用）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果，查 window、texts，再查把它当成 jade 的窗口时不往里打字、点击。
-// 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字、cmd+s 存盘，从控件列表和文件内容核对，查 window、osascript 对话框里的 texts，再查把它当成 jade 的应用时不往里打字、点击。
+// 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字（中文经剪贴板粘贴，剪贴板换得回来）、cmd+s 存盘，查截图用的是 ScreenCaptureKit，从控件列表和文件内容核对，查 window、osascript 对话框里的 texts，再查把它当成 jade 的应用时不往里打字、点击。
 // 给 --no-screen 时（macOS 的 CI 用，没有屏幕录制和辅助功能的权限）只查辅助进程编得出、起得来、答得上 fg 和 title。
 // 给 --winforms 时（Windows，在终端里跑，终端在前台）先查不往这个终端打字、点击，再开一个 WinForms 窗口和一个挡住它一个按钮的置顶窗口，
 // 查被挡住的按钮不在控件列表里、露了一半的输入框（中心在窗口外面）按列出的位置点得中、窗口没最大化时点到后面露出来的终端会被拒、
@@ -19,7 +19,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
 import { linuxDriver } from "../plugins/computer/linux.ts";
-import { macosDriver } from "../plugins/computer/macos.ts";
+import { macosDriver, macosHelper } from "../plugins/computer/macos.ts";
 import { currentPlatform } from "../plugins/computer/platform.ts";
 import { windowsDriver } from "../plugins/computer/windows.ts";
 
@@ -223,6 +223,17 @@ async function refusedIn(own: Driver, point: readonly [number, number], button?:
   }
 }
 
+/** macOS：截一张图，问辅助进程用的是哪种（sck、cgwindow、screencapture）；macOS 14 起应该是 ScreenCaptureKit */
+async function capturer() {
+  const bin = await macosHelper(signal());
+  const t0 = Date.now();
+  const out = spawnSync(bin, { input: "shot 1280 80\nshot 1280 80\ncapturer\n", encoding: "utf8", timeout: 60_000 }).stdout.split("\n");
+  const used = out.find((l) => l.startsWith("OK ") && !l.includes(" ", 3))?.slice(3) ?? "";
+  const major = Number(spawnSync("sw_vers", ["-productVersion"], { encoding: "utf8" }).stdout.split(".")[0]);
+  console.log(`two screenshots and capturer in ${Date.now() - t0} ms: ${JSON.stringify(used)} (macOS ${major})`);
+  if (major >= 14) check(used === "sck", "screenshots use ScreenCaptureKit");
+}
+
 /** TextEdit：点正文、打字（含换行和不在键盘上的字）、cmd+s 存盘 */
 async function textEdit(before: number) {
   const file = path.join(mkdtempSync(path.join(tmpdir(), "jade-smoke-")), "note.txt");
@@ -234,16 +245,23 @@ async function textEdit(before: number) {
   console.log("lsappinfo front:", spawnSync("lsappinfo", ["info", "-only", "name", front], { encoding: "utf8" }).stdout.trim());
   const title = await driver.title(signal());
   check(title.includes("note"), `TextEdit is in front (${JSON.stringify(title)})`);
+  const t0 = Date.now();
   const els = await driver.elements(80, signal());
-  console.log(`elements (${els.length}):\n  ${show(els)}`);
+  console.log(`elements in ${Date.now() - t0} ms (${els.length}):\n  ${show(els)}`);
+  await capturer();
   const doc = els.find((e) => e.role === "document");
   check(!!doc, "the text area is in the element list as a document");
   if (!doc) return;
   // 第二行用数字开头：TextEdit 会把行首的小写字母自动改成大写（line 2 -> Line 2）
-  const want = "Ada é\n2 lines";
+  // "Ada " 一个键一个键地打；后面有 ASCII 以外的字，经剪贴板粘贴，粘完剪贴板换回原来的
+  const want = "Ada é 出来，临近了\n2 lines";
   const lines = (t: string) => t.replace(/\r\n?/g, "\n");
+  spawnSync("pbcopy", { input: "jade smoke clipboard" });
   await driver.click(...centre(doc), "left", 1, signal());
-  await driver.type(want, signal());
+  await driver.type("Ada ", signal());
+  await driver.type(want.slice(4), signal());
+  const clip = spawnSync("pbpaste", { encoding: "utf8" }).stdout;
+  check(clip === "jade smoke clipboard", `the clipboard is back to what it was after pasting (${JSON.stringify(clip)})`);
   await driver.key(["meta", "s"], signal());
   await driver.settle(500, 3000, false, signal());
   const text = (await driver.elements(80, signal())).find((e) => e.role === "document")?.value ?? "";
