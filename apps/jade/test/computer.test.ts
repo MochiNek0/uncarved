@@ -7,7 +7,7 @@ import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type 
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
 import { describeSteps } from "../plugins/computer/delegate.ts";
-import { LINUX_SOURCE } from "../plugins/computer/linux.ts";
+import { gnomeExtension, LINUX_SOURCE, WAYLAND_SOURCE } from "../plugins/computer/linux.ts";
 import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
 
 /** 屏幕 2560x1440，截图缩成 1280x720：坐标乘 2 */
@@ -988,9 +988,23 @@ describe("platforms", () => {
     // Windows 上的 python3 可能是应用商店的占位程序，跑不起来：挑一个能跑的，都没有就跳过
     const py = ["python3", "python"].find((p) => Bun.which(p) && Bun.spawnSync([p, "--version"]).exitCode === 0);
     if (!py) return;
-    const r = Bun.spawnSync([py, "-c", "import ast, sys; ast.parse(sys.stdin.read())"], { stdin: Buffer.from(LINUX_SOURCE) });
-    expect(r.stderr.toString()).toBe("");
-    expect(r.exitCode).toBe(0);
+    for (const source of [LINUX_SOURCE, WAYLAND_SOURCE]) {
+      const r = Bun.spawnSync([py, "-c", "import ast, sys; ast.parse(sys.stdin.read())"], { stdin: Buffer.from(source) });
+      expect(r.stderr.toString()).toBe("");
+      expect(r.exitCode).toBe(0);
+    }
+  });
+
+  test("the GNOME Shell extension is an ES module from GNOME 45 and uses imports before", () => {
+    const esm = gnomeExtension(46);
+    expect(esm["extension.js"]).toContain('import Gio from "gi://Gio";');
+    expect(esm["extension.js"]).toContain("export default class");
+    expect(JSON.parse(esm["metadata.json"]!)["shell-version"]).toEqual(["46"]);
+    const legacy = gnomeExtension(42)["extension.js"]!;
+    expect(legacy).toContain("imports.gi");
+    expect(legacy).not.toContain("import ");
+    // 两种写法都要是能解析的 JS
+    expect(() => new Function(legacy)).not.toThrow();
   });
 });
 

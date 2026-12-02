@@ -1,5 +1,5 @@
-// 在真的桌面上试一遍这台机器的 computer 驱动（Windows、macOS、Linux 的 X11）：起辅助进程、截图、读控件。
-// 给 --gtk 时（Linux 的 CI 用）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果，查 window、texts，再查把它当成 jade 的窗口时不往里打字、点击。
+// 在真的桌面上试一遍这台机器的 computer 驱动（Windows、macOS、Linux 的 X11 和 Wayland）：起辅助进程、截图、读控件。
+// 给 --gtk 时（Linux 的 CI 用，Xvfb 上的 X11 和无头 gnome-shell 上的 Wayland）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果，查 window、texts，再查把它当成 jade 的窗口时不往里打字、点击。
 // 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字（中文经剪贴板粘贴，剪贴板换得回来）、cmd+s 存盘，查截图用的是 ScreenCaptureKit，从控件列表和文件内容核对，查 window、osascript 对话框里的 texts，再查把它当成 jade 的应用时不往里打字、点击。
 // 给 --no-screen 时（macOS 的 CI 用，没有屏幕录制和辅助功能的权限）只查辅助进程编得出、起得来、答得上 fg 和 title。
 // 给 --winforms 时（Windows，在终端里跑，终端在前台）先查不往这个终端打字、点击，再开一个 WinForms 窗口和一个挡住它一个按钮的置顶窗口，
@@ -140,11 +140,14 @@ try {
   } else {
     let app: ReturnType<typeof spawn> | undefined;
     if (args.has("--gtk")) {
+      // GNOME 启动时在概览里：先退出来
+      if (process.env.XDG_SESSION_TYPE === "wayland") await driver.key(["esc"], signal());
       app = spawn("python3", ["-c", GTK_APP], { stdio: "inherit" });
       await driver.settle(1500, 5000, true, signal(), fg);
     }
     const shot = await driver.screenshot(1280, signal(), 80);
-    check(shot.data.length > 1000 && shot.shotWidth > 0, `screenshot ${shot.width}x${shot.height} -> ${shot.shotWidth}x${shot.shotHeight}, ${shot.data.length} bytes`);
+    check(shot.data.length > 1000 && shot.shotWidth > 0, `screenshot ${shot.width}x${shot.height} -> ${shot.shotWidth}x${shot.shotHeight}, ${shot.data.length} bytes${shot.via ? `, via ${shot.via}` : ""}`);
+    if (process.env.XDG_SESSION_TYPE === "wayland" && args.has("--gtk")) check(shot.via === "pipewire-mutter", "screenshots come from mutter's screen cast over PipeWire");
     const els = await driver.elements(80, signal());
     console.log(`elements (${els.length}):\n  ${show(els)}`);
     console.log("settle", await driver.settle(300, 1500, false, signal()));

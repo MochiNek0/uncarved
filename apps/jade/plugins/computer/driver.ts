@@ -4,7 +4,8 @@
 // 协议一样（见 helperDriver），所以 TS 这边只有启动方式和按键的写法不同。命令一次一条（工具是 exclusive 的）；
 // 等待中被取消或超时就结束进程，下次再启动，免得迟到的回复和下一条命令对不上。
 //
-// 坐标：Windows 和 Linux 是屏幕的物理像素，macOS 是点（CGEvent、辅助功能都按点算，Retina 屏上一个点是两个像素）。
+// 坐标：Windows 和 Linux 的 X11 是屏幕的物理像素，macOS 是点（CGEvent、辅助功能都按点算，Retina 屏上一个点是两个像素），
+// Linux 的 Wayland 是合成器的逻辑坐标（同 macOS 的点）。
 // 交给模型的截图按 maxSide 缩小，tool.ts 按 Screen 的宽高换算，所以单位是什么不影响别的代码，只要截图、控件、点击用同一种。
 
 import type { ChildProcess } from "node:child_process";
@@ -23,7 +24,7 @@ export interface Screen {
   /** 交给模型的图的大小（按 maxSide 缩小后） */
   shotWidth: number;
   shotHeight: number;
-  /** 截图用的方法，驱动说了才有（macOS：sck、cgwindow、screencapture），冒烟测试看 */
+  /** 截图用的方法，驱动说了才有（macOS：sck、cgwindow、screencapture；Linux：x11、pipewire-mutter、pipewire-portal），冒烟测试看 */
   via?: string;
 }
 
@@ -252,6 +253,11 @@ export function helperDriver(opts: HelperOptions): Driver {
     let stderr = "";
     child.stderr?.on("data", (d) => (stderr += d));
     child.on("error", (err) => (stderr += `${err.message}\n`));
+    // 辅助进程自己退出了（Linux 的 Wayland：用户停止了共享屏幕）：下一条命令重新起，不往关掉的管道里写
+    child.stdin?.on("error", () => {});
+    child.on("exit", () => {
+      if (proc?.child === child) proc = undefined;
+    });
     const p = { child, lines: createInterface({ input: child.stdout! })[Symbol.asyncIterator](), stderr: () => stderr };
     proc = p;
     let first: string;

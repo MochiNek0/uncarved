@@ -1,4 +1,4 @@
-// jade/computer：让模型看屏幕、操作键鼠。Windows（windows.ts）、macOS（macos.ts）、Linux 的 X11 会话（linux.ts），
+// jade/computer：让模型看屏幕、操作键鼠。Windows（windows.ts）、macOS（macos.ts）、Linux 的 X11 和 Wayland（GNOME、KDE）会话（linux.ts），
 // 后两个没在真机上跑过；驱动的接口和协议见 driver.ts，提示词里和系统有关的例子见 platform.ts。
 // Beta，默认不开：/computer on（写进 config.json 的 "jade/computer": {"enabled": true}）或设 JADE_COMPUTER=1 才注册。
 // 它能操作整台电脑，写代码时不该出现在模型面前。
@@ -16,7 +16,7 @@ import { definePlugin } from "@uncarved/jade-api";
 import type { Commands, Models, Renderers } from "@uncarved/jade-api/services";
 import { describeSteps, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
 import type { Driver } from "./driver.ts";
-import { linuxDriver } from "./linux.ts";
+import { linuxDriver, linuxNotes } from "./linux.ts";
 import { macosDriver } from "./macos.ts";
 import { currentPlatform, type Platform } from "./platform.ts";
 import { computerTool, elideOldLooks, KEEP_TEXTS, type ComputerTool } from "./tool.ts";
@@ -58,6 +58,7 @@ export default definePlugin({
           return (
             `Computer use (beta) is ${on ? "on" : "off"}.${env}\n` +
             "When on, the model hands screen work to a sub-agent (use_computer) that sees screenshots and clicks and types; each action goes through approval like other tools.\n" +
+            (platform === "linux" ? linuxNotes() : "") +
             `${platform === "windows" ? "" : `The ${platform === "macos" ? "macOS" : "Linux"} driver has only run in CI so far. `}/computer on|off turns it on or off from the next session.`
           );
         }
