@@ -62,7 +62,7 @@ func screencaptureFallback(_ r: CGRect) -> CGImage? {
 let SCK_MS = 3000
 var sckBroken = false
 var sckDisplays: [CGDirectDisplayID: AnyObject] = [:]
-// 最近一次截图用的是哪种：sck、cgwindow、screencapture（冒烟测试看）
+// 最近一次截图用的是哪种：sck、cgwindow、screencapture（shot 的回复最后带上，冒烟测试看）
 var lastCapturer = ""
 
 func waitSCK<T>(_ start: (@escaping (T?) -> Void) -> Void) -> T? {
@@ -280,7 +280,7 @@ func shot(_ maxSide: Int, _ quality: Int) throws -> String {
   let s = min(1.0, Double(maxSide) / Double(max(w, h)))
   let sw = max(1, Int((Double(w) * s).rounded())), sh = max(1, Int((Double(h) * s).rounded()))
   guard let small = scaled(img, sw, sh, gray: false), let data = encode(small, quality: quality) else { throw Fail("could not encode the screenshot") }
-  return "OK \(w) \(h) \(sw) \(sh) \(Int(m.minX)) \(Int(m.minY)) \(data.base64EncodedString())"
+  return "OK \(w) \(h) \(sw) \(sh) \(Int(m.minX)) \(Int(m.minY)) \(data.base64EncodedString()) \(lastCapturer)"
 }
 
 // ---------- 等界面停下来 ----------
@@ -671,7 +671,6 @@ func run(_ line: String) throws -> String {
   case "shot": return try shot(i(1), i(2))
   case "elements": return try elements(i(1))
   case "texts": return try texts(i(1))
-  case "capturer": return "OK " + lastCapturer
   case "window":
     // 前台窗口的范围（点）：OK 左 上 右 下，没有时只有 OK
     guard let r = frontWindow()?.rect else { return "OK" }
@@ -755,8 +754,8 @@ while let line = readLine() {
 /** 编译要的时间：第一次几秒到十几秒，慢的机器更久 */
 const COMPILE_MS = 120_000;
 
-/** 编译好的程序：按源码的哈希放在缓存目录里，源码改了就重新编译（导出给冒烟测试直接发命令） */
-export async function macosHelper(signal: AbortSignal): Promise<string> {
+/** 编译好的程序：按源码的哈希放在缓存目录里，源码改了就重新编译 */
+async function compiled(signal: AbortSignal): Promise<string> {
   const hash = createHash("sha256").update(SWIFT).digest("hex").slice(0, 16);
   const dir = path.join(homedir(), "Library", "Caches", "jade", "computer");
   const bin = path.join(dir, `helper-${hash}`);
@@ -785,7 +784,7 @@ export function macosDriver(ownPid = process.pid): Driver {
     texts: true,
     window: true,
     async start(signal) {
-      const bin = await macosHelper(signal);
+      const bin = await compiled(signal);
       return spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, JADE_COMPUTER_PID: String(ownPid) } });
     },
   });

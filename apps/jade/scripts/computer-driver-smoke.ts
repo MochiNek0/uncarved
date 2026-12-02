@@ -16,11 +16,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
 import { linuxDriver } from "../plugins/computer/linux.ts";
-import { macosDriver, macosHelper } from "../plugins/computer/macos.ts";
+import { macosDriver } from "../plugins/computer/macos.ts";
 import { currentPlatform } from "../plugins/computer/platform.ts";
 import { windowsDriver } from "../plugins/computer/windows.ts";
 
@@ -224,39 +223,19 @@ async function refusedIn(own: Driver, point: readonly [number, number], button?:
   }
 }
 
-/** macOS：截一张图，问辅助进程用的是哪种（sck、cgwindow、screencapture）；macOS 14 起应该是 ScreenCaptureKit */
+/** 截几张图，看每张多久、用的什么方法；macOS 14 起应该是 ScreenCaptureKit */
 async function capturer() {
-  const bin = await macosHelper(signal());
-  const helper = spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"] });
-  let stderr = "";
-  helper.stderr!.on("data", (d) => (stderr += d));
-  const lines = createInterface({ input: helper.stdout! })[Symbol.asyncIterator]();
-  // 一条一条发，每条看多久回来；20 s 没回就不等了
-  const ask = async (cmd: string) => {
+  const used: string[] = [];
+  for (let k = 0; k < 3; k++) {
     const t0 = Date.now();
-    if (cmd) helper.stdin!.write(cmd + "\n");
-    const r = await Promise.race([lines.next(), new Promise<undefined>((ok) => setTimeout(ok, 20_000))]);
-    const reply = r && !r.done ? r.value : "(no reply)";
-    console.log(`  ${cmd || "start"}: ${Date.now() - t0} ms, ${JSON.stringify(reply.slice(0, 60))}`);
-    return reply;
-  };
-  let used = "";
-  try {
-    console.log("helper started directly:");
-    if ((await ask("")) === "READY") {
-      await ask("capturer");
-      await ask("shot 1280 80");
-      used = (await ask("capturer")).slice(3);
-      await ask("shot 1280 80");
-      await ask("settle 300 1500 0 0");
-    }
-  } finally {
-    helper.kill();
-    if (stderr.trim()) console.log(`  stderr: ${stderr.trim().slice(-1500)}`);
+    const shot = await driver.screenshot(1280, signal(), 80);
+    console.log(`  screenshot ${k + 1}: ${Date.now() - t0} ms, via ${shot.via}`);
+    used.push(shot.via ?? "");
   }
+  const t0 = Date.now();
+  console.log(`  settle ${JSON.stringify(await driver.settle(300, 1500, false, signal()))} in ${Date.now() - t0} ms`);
   const major = Number(spawnSync("sw_vers", ["-productVersion"], { encoding: "utf8" }).stdout.split(".")[0]);
-  console.log(`capturer ${JSON.stringify(used)} on macOS ${major}`);
-  if (major >= 14) check(used === "sck", "screenshots use ScreenCaptureKit");
+  if (major >= 14) check(used.every((u) => u === "sck"), `screenshots use ScreenCaptureKit on macOS ${major}`);
 }
 
 /** TextEdit：点正文、打字（含换行和不在键盘上的字）、cmd+s 存盘 */
