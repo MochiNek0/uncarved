@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, computerTool, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
+import { blind, computerTool, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type Element, type Rect, type Settled } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
@@ -784,6 +784,19 @@ describe("OCR regions read by the model", () => {
       [3, ""],
       [4, "[icon: cross]"],
     ]);
+  });
+
+  test("a reading whose numbers are shifted is caught by comparing it with the system OCR; look-alike mistakes are not", () => {
+    // 2026-12-02 Pigeon 点开"蔻依小猪包"之后，系统 OCR 读到的 18 块
+    const sys = ["蔻 侬 小 猪 包", "寇 依 小 猪 包", "怎 么 回 事 啊 你", "文 件 传 蝓 助 手", "筐 片 〕", "蔻 依 刂", "蔻 依 小 猪 包 、", "明 天 见", "蔻 依 小 猪 包", "怎 么 亘 爭 你", "项 目 群", "周 三 前 交 初 嗝", "蔻 依 小 猪 包 包", "盱 的", "搜 索", "晚 一 起 屹 饭 吗", "收 到 啦", "发 送"];
+    const lines = sys.map((text, i) => ({ text, x: 0, y: i * 30, width: 100, height: 20 }));
+    const right = ["蔻依小猪包", "寇依小猪包", "怎么回事啊你", "文件传输助手", "[图片]", "蔻依小猪", "蔻依小猪包~", "明天见", "蔻依小猪包", "怎么回事啊你", "项目群", "周五前交初稿", "蔻依小猪包包", "好的", "搜索", "晚上一起吃饭吗", "收到啦", "发送"];
+    const reading = (a: string[]) => new Map(a.map((t, i) => [i + 1, t]));
+    expect(misnumbered(lines, reading(right))).toBe(false);
+    expect(misnumbered(lines, reading(right.map((t) => t.replace("蔻", "寇"))))).toBe(false);
+    // agnes-3.0-flash 套上了前一屏 16 块的顺序
+    const shifted = ["寇依小猪包", "文件传输助手", "[图片]", "蔻依小猪", "蔻依小猪包~", "明天见", "选择一个聊天", "蔻依小猪包", "怎么回事啊你", "项目群", "周五前交初稿", "蔻依小猪包包", "好的", "搜索", "晚上一起吃饭吗", "收到啦", "收到啦", "发送"];
+    expect(misnumbered(lines, reading(shifted))).toBe(true);
   });
 
   test("the model's reading replaces the OCR text, blank pieces are left out, and unchanged pieces are not sent again", async () => {

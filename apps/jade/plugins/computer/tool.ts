@@ -303,6 +303,24 @@ export function parseRead(reply: string): Map<number, string> {
   return out;
 }
 
+/**
+ * 读字的模型把编号对错了：系统 OCR 认出了字的块里，过半和模型读的一个字都不同。导出给测试。
+ * 2026-12-02 agnes-3.0-flash 读 18 块的拼图，三次都把前一张 16 块的读法按顺序套上来（第 2 条写成"文件传输助手"，实际是"寇依小猪包"），
+ * 编号全错：照它的字点，点的是别的块。系统 OCR 会认错形近字，但同一块总有字对得上（"盱的"/"好的"、"筐片〕"/"[图片]"）
+ */
+export function misnumbered(batch: readonly OcrLine[], got: ReadonlyMap<number, string>): boolean {
+  let known = 0;
+  let apart = 0;
+  batch.forEach((l, i) => {
+    const sys = new Set(l.text.replace(/\s+/g, ""));
+    const read = got.get(i + 1);
+    if (sys.size < 2 || read === undefined || read.startsWith("[icon")) return;
+    known++;
+    if (![...read].some((c) => sys.has(c))) apart++;
+  });
+  return known >= 2 && apart * 2 > known;
+}
+
 /** 一张截图最多请模型读这么多块；其余的用系统 OCR 的字 */
 const MAX_READ = 80;
 /** 每次请求最多这么多块，多了分几次同时请 */
@@ -843,8 +861,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         ...sheets.map((data): Block => ({ kind: "image", source: { type: "base64", media_type: "image/png", data: data.toString("base64") }, origin, trust: "untrusted" })),
       ];
       const got = parseRead(await opts.read!(blocks, AbortSignal.any([signal, AbortSignal.timeout(READ_MS)])));
-      // 一个编号都没对上：回复不是这个格式，当作读不了
-      return batch.some((_, i) => got.has(i + 1)) ? got : undefined;
+      // 一个编号都没对上（回复不是这个格式）、编号错位：当作读不了
+      return batch.some((_, i) => got.has(i + 1)) && !misnumbered(batch, got) ? got : undefined;
     } catch (err) {
       if (err instanceof StoppedError) throw err;
       signal.throwIfAborted();

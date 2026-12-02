@@ -124,8 +124,15 @@ export default definePlugin({
       const read = models && ctx.config.read !== false
         ? async (content: Block[], signal: AbortSignal) => {
             const origin = { by: "plugin" as const, id: ctx.plugin };
+            // 照抄字不用想：Anthropic 格式的请求要低 effort。2026-12-02 egg-alpha-004 的 blind-chat：低 effort 0/3、34 s，默认 0/3、149 s，
+            // 两边都把"寇/蔻"读乱（设计文档 5.4 第 10a 项）；准确率一样差，要快的
             const res = await models.complete(
-              { system: [{ text: "You read text from screenshot pieces.", stability: "stable", origin, trust: "trusted" }], messages: [{ role: "user", content }], tools: [] },
+              {
+                system: [{ text: "You read text from screenshot pieces.", stability: "stable", origin, trust: "trusted" }],
+                messages: [{ role: "user", content }],
+                tools: [],
+                ext: { anthropic: { body: { output_config: { effort: "low" } } } },
+              },
               { signal, ...(readModel ? { model: readModel } : {}) },
             );
             if (res.usage) control.addUsage?.(res.usage);
