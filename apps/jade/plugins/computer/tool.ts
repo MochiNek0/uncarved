@@ -858,8 +858,14 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
    * 读过的块按像素的指纹记住，下一张截图里没变的不再请模型读。块多时分成每批 READ_BATCH 块同时请：
    * 一次交 54 块（jade 自己的终端），egg-alpha-004 想了 45 s 还没回。读不了（没有 read、出错、超时）的块用系统 OCR 的字
    */
-  async function readText(d: Driver, signal: AbortSignal): Promise<{ elements: Element[]; by: "system" | "model" }> {
-    const lines = await d.ocr!(MAX_TEXT_CHARS, signal);
+  async function readText(d: Driver, signal: AbortSignal, window?: Rect): Promise<{ elements: Element[]; by: "system" | "model" }> {
+    // 中心在前台窗口外面的行是别的窗口的字（后面露出来的 jade 终端），点不到也不该点：不列，也不请模型读
+    const inside = (l: OcrLine) => {
+      if (!window) return true;
+      const cx = l.x + l.width / 2, cy = l.y + l.height / 2;
+      return cx >= window.x && cx < window.x + window.width && cy >= window.y && cy < window.y + window.height;
+    };
+    const lines = (await d.ocr!(MAX_TEXT_CHARS, signal)).filter(inside);
     if (!opts.read || !d.crops || readFailures >= MAX_READ_FAILURES || !lines.length) return { elements: ocrElements(lines), by: "system" };
     const pending = lines.filter((l) => !l.hash || !readCache.has(l.hash)).slice(0, MAX_READ);
     const batches: OcrLine[][] = [];
@@ -884,7 +890,9 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
   }
   const reread = async (signal: AbortSignal) => {
     const d = opts.driver();
-    return d.ocr ? (await readText(d, signal)).elements : undefined;
+    if (!d.ocr) return undefined;
+    const window = d.window ? await d.window(signal).catch(() => undefined) : undefined;
+    return (await readText(d, signal, window)).elements;
   };
 
   /** 截图，再读前台窗口的控件；读不到控件不影响截图，只是这次没有列表 */
@@ -913,7 +921,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       if (d.texts) texts = fitText(visibleText(await d.texts(MAX_TEXT_CHARS * 4, signal), elements), MAX_TEXT_CHARS);
       // UI Automation 在这个窗口里读不到东西（微信 4.x、游戏）：用 OCR 从屏幕上读字，每行作为 text 加进列表，按编号点
       if (d.ocr && blind(elements, texts)) {
-        const read = await readText(d, signal);
+        const read = await readText(d, signal, window);
         if (read.elements.length) {
           elements = [...elements, ...read.elements];
           ocr = read.by;

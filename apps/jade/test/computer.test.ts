@@ -862,6 +862,18 @@ describe("the active window's bounds", () => {
     expect(listOf(await computerTool({ driver: () => big.driver }).firstLook(new AbortController().signal))).not.toContain("covers only");
   });
 
+  test("OCR lines whose centre is outside the active window are not listed (text of the window behind it)", async () => {
+    const ocr: OcrLine[] = [
+      { text: "蔻依小猪包", x: 500, y: 400, width: 180, height: 30 },
+      // jade 的终端在微信下面露出来的一行，半截被窗口盖着
+      { text: "Tip: Press Shift+Enter to send a multi-line message", x: 300, y: 1140, width: 900, height: 24 },
+    ];
+    const { driver } = fakeDriver({ elements: [], texts: [], ocr, window });
+    const list = listOf(await computerTool({ driver: () => driver }).firstLook(new AbortController().signal));
+    expect(list).toContain('[1] text "蔻依小猪包"');
+    expect(list).not.toContain("multi-line message");
+  });
+
   test("a click refused for landing on jade's window outside the active window says where the window is and shows the screen again", async () => {
     const { driver } = fakeDriver({ elements: [], window, refuseClick: REFUSED });
     const tool = computerTool({ driver: () => driver });
