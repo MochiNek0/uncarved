@@ -1,6 +1,6 @@
 // 在真的桌面上试一遍这台机器的 computer 驱动（Windows、macOS、Linux 的 X11）：起辅助进程、截图、读控件。
-// 给 --gtk 时（Linux 的 CI 用）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果，再查把它当成 jade 的窗口时不往里打字、点击。
-// 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字、cmd+s 存盘，从控件列表和文件内容核对，再查把它当成 jade 的应用时不往里打字、点击。
+// 给 --gtk 时（Linux 的 CI 用）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果，查 window、texts，再查把它当成 jade 的窗口时不往里打字、点击。
+// 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字、cmd+s 存盘，从控件列表和文件内容核对，查 window、TextEdit 对话框里的 texts，再查把它当成 jade 的应用时不往里打字、点击。
 // 给 --no-screen 时（macOS 的 CI 用，没有屏幕录制和辅助功能的权限）只查辅助进程编得出、起得来、答得上 fg 和 title。
 // 给 --winforms 时（Windows，在终端里跑，终端在前台）先查不往这个终端打字、点击，再开一个 WinForms 窗口和一个挡住它一个按钮的置顶窗口，
 // 查被挡住的按钮不在控件列表里、露了一半的输入框（中心在窗口外面）按列出的位置点得中、窗口没最大化时点到后面露出来的终端会被拒、
@@ -40,6 +40,7 @@ entry = Gtk.Entry()
 entry.set_placeholder_text("Name")
 button = Gtk.Button(label="Greet")
 button.connect("clicked", lambda b: b.set_label("Hi " + entry.get_text()))
+box.pack_start(Gtk.Label(label="Hello from jade"), False, False, 0)
 box.pack_start(entry, False, False, 0)
 box.pack_start(button, False, False, 0)
 w.add(box)
@@ -166,6 +167,7 @@ try {
         check(after.some((e) => e.role === "button" && e.name === "Hi Ada é"), "the click reached the button");
         const s2 = await driver.screenshot(1280, signal(), 0);
         check(s2.mediaType === "image/png" && s2.data.subarray(1, 4).toString() === "PNG", "a PNG screenshot");
+        await windowAndTexts(edit, "Hello from jade");
         // 把 GTK 窗口的进程当成 jade：它的窗口在前台时不打字、不按键，点它被拒
         await refusedIn(linuxDriver(app.pid), centre(edit), "Hi Ada é");
       }
@@ -177,6 +179,21 @@ try {
   }
 } finally {
   driver.close();
+}
+
+/** window 是前台窗口（含 inside 的中心、比屏幕小），texts 里有 text */
+async function windowAndTexts(inside: Element | undefined, text: string) {
+  const win = await driver.window?.(signal());
+  const shot = await driver.screenshot(640, signal());
+  console.log(`window ${JSON.stringify(win)}`);
+  check(!!win && win.width < shot.width && win.height < shot.height, "the window is smaller than the screen");
+  if (win && inside) {
+    const [x, y] = centre(inside);
+    check(x >= win.x && x < win.x + win.width && y >= win.y && y < win.y + win.height, `the window contains ${inside.role} ${JSON.stringify(inside.name)}`);
+  }
+  const texts = (await driver.texts?.(2000, signal())) ?? [];
+  console.log(`texts: ${JSON.stringify(texts)}`);
+  check(texts.some((t) => t.includes(text)), `texts has ${JSON.stringify(text)}`);
 }
 
 /**
@@ -234,6 +251,22 @@ async function textEdit(before: number) {
   check(lines(text) === want, "typing reached the text area, with the line break");
   const saved = readFileSync(file, "utf8");
   check(lines(saved) === want, `cmd+s saved the file (${JSON.stringify(saved)})`);
+  const win = await driver.window?.(signal());
+  console.log(`window ${JSON.stringify(win)}`);
+  const [dx, dy] = centre(doc);
+  check(!!win && dx >= win.x && dx < win.x + win.width && dy >= win.y && dy < win.y + win.height, "the window contains the text area");
+  // TextEdit 里的对话框：它的字是 AXStaticText
+  const dialog = spawn("osascript", ["-e", 'tell application "TextEdit" to display dialog "Hello from jade"'], { stdio: "ignore" });
+  try {
+    console.log("dialog settle", await driver.settle(500, 5000, true, signal(), await driver.foreground(signal())));
+    const texts = (await driver.texts?.(2000, signal())) ?? [];
+    console.log(`texts: ${JSON.stringify(texts)}`);
+    check(texts.some((t) => t.includes("Hello from jade")), "texts has the dialog's text");
+    await driver.key(["esc"], signal());
+    await driver.settle(300, 2000, false, signal());
+  } finally {
+    dialog.kill();
+  }
   // 把 TextEdit 当成 jade 所在的应用：不往里打字、按键，点正文被拒
   const pid = Number(spawnSync("pgrep", ["-x", "TextEdit"], { encoding: "utf8" }).stdout.trim().split("\n")[0]);
   check(pid > 0, `TextEdit's pid is ${pid}`);

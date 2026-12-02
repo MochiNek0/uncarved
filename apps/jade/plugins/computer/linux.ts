@@ -122,6 +122,15 @@ def framed(win):
         return r
     return (r[0] - e[0], r[1] - e[2], r[2] + e[0] + e[1], r[3] + e[2] + e[3])
 
+# 窗口看得见的范围：GTK 自己画边框的窗口（GNOME 的大多数程序）四周有一圈透明的阴影（_GTK_FRAME_EXTENTS），去掉；
+# 窗口管理器画边框的加上边框
+def visible(win):
+    g = prop(win, "_GTK_FRAME_EXTENTS")
+    if g and len(g) >= 4:
+        r = rect(win)
+        return r and (r[0] + g[0], r[1] + g[2], r[2] - g[0] - g[1], r[3] - g[2] - g[3])
+    return framed(win)
+
 # 这一点上最上面的顶层窗口（_NET_CLIENT_LIST_STACKING 从下往上排；别的工作区的、最小化的跳过）。0：没有
 def window_at(x, y):
     hidden = atom("_NET_WM_STATE_HIDDEN")
@@ -459,6 +468,78 @@ def elements(limit):
     walk(win, wr, 0)
     return " ".join(["OK"] + parts[:limit])
 
+# 前台窗口里看得见的文字，按界面上的顺序，一段一条（base64），合计最多 max_chars 个字符。
+# 有自己的字的节点（段落、标题、标签）整段取，里面的链接这类子节点在文字里是 U+FFFC，换回它们的字，不再往里找；
+# 输入框（内容在控件列表里）、滚出可见区的不要
+EMBED = "￼"
+
+def flat(a, depth=0):
+    t = text_of(a, 2000)
+    if t is None:
+        return a.get_name() or ""
+    if EMBED in t and depth < 4:
+        kids = iter(children(a))
+        out = []
+        for c in t:
+            if c == EMBED:
+                k = next(kids, None)
+                out.append(flat(k, depth + 1) if k is not None else "")
+            else:
+                out.append(c)
+        t = "".join(out)
+    return t.replace(EMBED, "")
+
+def texts(max_chars):
+    win = front_accessible()
+    if win is None:
+        return "OK"
+    wr = extents(win) or rect(active())
+    if not wr:
+        return "OK"
+    mon = monitor_at(wr[0] + wr[2] // 2, wr[1] + wr[3] // 2)
+    parts = []
+    st = {"chars": 0, "nodes": 0, "until": time.monotonic() + 3}
+
+    def walk(a, clip, depth):
+        if st["chars"] >= max_chars or depth > 60 or st["nodes"] > 4000 or time.monotonic() > st["until"]:
+            return
+        st["nodes"] += 1
+        try:
+            states = a.get_state_set()
+            if not states.contains(S.SHOWING):
+                return
+            r = a.get_role()
+        except Exception:
+            return
+        f = extents(a)
+        inner = clip
+        if f and f[2] >= 2 and f[3] >= 2:
+            seen = inter(clip, f)
+            if not seen:
+                return
+            inner = seen
+            if r in (R.PASSWORD_TEXT, R.ENTRY) or states.contains(S.EDITABLE):
+                return
+            if r == R.SCROLL_BAR:
+                return
+            own = text_of(a, 2000)
+            if own is None and r in TEXTUAL:
+                own = a.get_name() or ""
+            if own and own.replace(EMBED, "").strip():
+                cx, cy = seen[0] + seen[2] / 2, seen[1] + seen[3] / 2
+                if inside(mon, cx, cy):
+                    t = flat(a).strip()
+                    if t:
+                        st["chars"] += min(len(t), 200)
+                        if st["chars"] <= max_chars:
+                            parts.append(b64(t))
+                return
+        for c in children(a):
+            walk(c, inner, depth + 1)
+
+    walk(win, wr, 0)
+    return " ".join(["OK"] + parts)
+
 # 从这一点上的控件往外找第一个带竖滚动条的区域，把滚动条设到最小或最大。回复 "OK 滚到的百分比"
 def scroll_to(x, y, bottom):
     a = front_accessible()
@@ -602,6 +683,11 @@ def run(line):
         return shot(i(1), i(2))
     if a[0] == "elements":
         return elements(i(1))
+    if a[0] == "texts":
+        return texts(i(1))
+    if a[0] == "window":
+        r = visible(active()) if active() else None
+        return "OK %d %d %d %d" % (r[0], r[1], r[0] + r[2], r[1] + r[3]) if r else "OK"
     if a[0] == "settle":
         return settle(i(1), i(2), len(a) > 3 and a[3] == "1", i(4))
     if a[0] == "fg":
@@ -687,6 +773,8 @@ export function linuxDriver(ownPid = process.pid): Driver {
   return helperDriver({
     name: "Linux helper",
     readyMs: 30_000,
+    texts: true,
+    window: true,
     async start() {
       return spawn("python3", ["-u", "-c", PYTHON], {
         stdio: ["pipe", "pipe", "pipe"],

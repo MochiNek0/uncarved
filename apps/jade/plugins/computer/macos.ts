@@ -418,6 +418,39 @@ func elements(_ max: Int) throws -> String {
   return out
 }
 
+// 前台窗口里看得见的文字（AXStaticText 的值），按界面上的顺序（树的先序），一段一条（base64），合计最多 maxChars 个字符。
+// 滚出可见区的（clip 以外）、不在前台窗口所在显示器上的不要
+func texts(_ maxChars: Int) throws -> String {
+  try needAccess()
+  guard let win = focusedWindow(), let wr = frame(win) else { return "OK" }
+  let mon = displayAt(CGPoint(x: wr.midX, y: wr.midY))
+  var out = "OK"
+  var chars = 0, visited = 0
+  let deadline = Date().addingTimeInterval(3)
+  func walk(_ e: AXUIElement, _ clip: CGRect, _ depth: Int) {
+    if chars >= maxChars || visited >= operableLimit || depth > 60 || Date() > deadline { return }
+    visited += 1
+    let r = str(e, kAXRoleAttribute) ?? ""
+    if r == "AXScrollBar" || r == "AXTextField" || r == "AXTextArea" || r == "AXSecureTextField" || r == "AXSearchField" { return }
+    var inner = clip
+    if let f = frame(e), f.width >= 2, f.height >= 2 {
+      let seen = clip.intersection(f)
+      if seen.isNull || seen.width < 1 || seen.height < 1 { return }
+      inner = seen
+      if r == "AXStaticText" {
+        if mon.contains(CGPoint(x: seen.midX, y: seen.midY)), let v = str(e, kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+          chars += min(v.count, 200)
+          if chars <= maxChars { out += " " + b64(v) }
+        }
+        return
+      }
+    }
+    for c in children(e) { walk(c, inner, depth + 1) }
+  }
+  walk(win, wr, 0)
+  return out
+}
+
 func title() -> String {
   if let w = focusedWindow(), let t = str(w, kAXTitleAttribute), !t.isEmpty { return t }
   return frontPid().flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName } ?? ""
@@ -521,6 +554,11 @@ func run(_ line: String) throws -> String {
   switch a[0] {
   case "shot": return try shot(i(1), i(2))
   case "elements": return try elements(i(1))
+  case "texts": return try texts(i(1))
+  case "window":
+    // 前台窗口的范围（点）：OK 左 上 右 下，没有时只有 OK
+    guard let r = frontWindow()?.rect else { return "OK" }
+    return "OK \(Int(r.minX)) \(Int(r.minY)) \(Int(r.maxX)) \(Int(r.maxY))"
   case "settle": return settle(i(1), i(2), a.count > 3 && a[3] == "1", a.count > 4 ? Int64(a[4]) ?? 0 : 0)
   case "fg": return "OK \(frontWindow()?.id ?? 0)"
   case "title": return "OK \(b64(title(), 512))"
@@ -627,6 +665,8 @@ export function macosDriver(ownPid = process.pid): Driver {
   return helperDriver({
     name: "macOS helper",
     readyMs: 30_000,
+    texts: true,
+    window: true,
     async start(signal) {
       const bin = await compiled(signal);
       return spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, JADE_COMPUTER_PID: String(ownPid) } });

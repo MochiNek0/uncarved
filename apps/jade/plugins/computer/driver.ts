@@ -93,7 +93,7 @@ export interface Driver {
   elements(max: number, signal: AbortSignal): Promise<Element[]>;
   /**
    * 前台窗口里看得见的文字（网页段落、聊天记录、标签），按界面上的顺序，合计最多 maxChars 个字符。
-   * 截图会被省略、控件列表只有能操作的东西，读消息这类任务要靠它（见设计文档 5.4 第 10a 项）。只有 Windows 的驱动有
+   * 截图会被省略、控件列表只有能操作的东西，读消息这类任务要靠它（见设计文档 5.4 第 10a 项）。三个驱动都有（macOS 读 AXStaticText，Linux 读 AT-SPI 里有自己文字的节点）
    */
   texts?(maxChars: number, signal: AbortSignal): Promise<string[]>;
   /**
@@ -109,7 +109,7 @@ export interface Driver {
   crops?(regions: readonly (Rect & { label: number })[], signal: AbortSignal): Promise<Buffer[]>;
   /**
    * 前台窗口看得见的范围（不含 Windows 10 起窗口四周看不见的拖动边框），按虚拟桌面的物理像素；没有前台窗口时 undefined。
-   * 窗口没铺满屏幕时告诉模型它在截图里的哪一块，免得按截图估的坐标点到窗口外面。只有 Windows 的驱动有
+   * 窗口没铺满屏幕时告诉模型它在截图里的哪一块，免得按截图估的坐标点到窗口外面。三个驱动都有（macOS 按点，Linux 含窗口管理器的边框、不含 GTK 窗口的阴影）
    */
   window?(signal: AbortSignal): Promise<Rect | undefined>;
   close(): void;
