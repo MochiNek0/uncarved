@@ -354,14 +354,37 @@ bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
 DESKTOP = os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":")
 # 信号、KWin 脚本的回话、剪贴板的请求在自己的线程里处理（别的程序随时会来要剪贴板里的字，不能等下一条命令）。
 # AT-SPI 用默认的 context，不在这个线程里
+def wait_for(done, secs):
+    end = time.monotonic() + secs
+    while not done() and time.monotonic() < end:
+        time.sleep(0.01)
+    return done()
+
 loop_ctx = GLib.MainContext.new()
 
-def on_loop(fn):
+def loop_main():
     loop_ctx.push_thread_default()
-    try:
-        return fn()
-    finally:
-        loop_ctx.pop_thread_default()
+    GLib.MainLoop.new(loop_ctx, False).run()
+
+threading.Thread(target=loop_main, daemon=True).start()
+
+# 在那个线程里做（订阅信号、登记对象：回调在订阅时线程的默认 context 里跑）
+def on_loop(fn):
+    box = []
+    def cb(*a):
+        try:
+            box.append((True, fn()))
+        except Exception as e:
+            box.append((False, e))
+        return False
+    src = GLib.idle_source_new()
+    src.set_callback(cb)
+    src.attach(loop_ctx)
+    if not wait_for(lambda: box, 5):
+        raise Exception("the D-Bus thread did not answer")
+    if not box[0][0]:
+        raise box[0][1]
+    return box[0][1]
 
 def call(name, path, iface, method, args=None, reply=None, timeout=5000, fds=False):
     t = GLib.VariantType(reply) if reply else None
@@ -376,12 +399,6 @@ def get_prop(name, path, iface, p):
 
 def subscribe(path, iface, signal, fn):
     on_loop(lambda: bus.signal_subscribe(None, iface, signal, path, None, Gio.DBusSignalFlags.NONE, lambda c, s, p, i, n, params: fn(*params.unpack())))
-
-def wait_for(done, secs):
-    end = time.monotonic() + secs
-    while not done() and time.monotonic() < end:
-        time.sleep(0.01)
-    return done()
 
 def v(t, x):
     return GLib.Variant(t, x)
@@ -560,19 +577,19 @@ def clip_set(data):
 # ---------- 会话 ----------
 GNOME = "GNOME" in DESKTOP
 KDE = "KDE" in DESKTOP
-threading.Thread(target=GLib.MainLoop.new(loop_ctx, False).run, daemon=True).start()
-try:
-    API, VIA = None, ""
-    if GNOME:
-        try:
-            API, VIA = mutter_session()
-        except Exception:
-            streams.clear()
-    if API is None:
+API, VIA, why = None, "", ""
+if GNOME:
+    try:
+        API, VIA = mutter_session()
+    except Exception as e:
+        streams.clear()
+        why = "mutter: " + (str(e) or type(e).__name__) + "; "
+if API is None:
+    try:
         API, VIA = portal_session()
-except Exception as e:
-    out("ERR could not start a remote desktop session on Wayland: " + (str(e) or type(e).__name__))
-    sys.exit(0)
+    except Exception as e:
+        out("ERR could not start a remote desktop session on Wayland: " + why + "portal: " + (str(e) or type(e).__name__))
+        sys.exit(0)
 
 # ---------- 画面：每个显示器一条 PipeWire 流，留着最新的一帧 ----------
 def on_sample(sink, st):
