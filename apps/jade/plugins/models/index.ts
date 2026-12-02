@@ -12,7 +12,7 @@ import type { Commands, Models } from "@uncarved/jade-api/services";
 import { contextWindow } from "./context.ts";
 import { envWithFile, hasProvider, parseTokens } from "./config.ts";
 import { configurator } from "./configure.ts";
-import { isBuiltinKind, KEY_KEY, listModels, MODEL_KEY, providerFromEnv, providerInfo, providerKind, RateGate, rpmFromEnv, visionFromEnv, withRetry, type RetriedResponse, type RetryingProvider, type RetryOptions } from "./provider.ts";
+import { isBuiltinKind, KEY_KEY, listModels, MODEL_KEY, providerFromEnv, providerInfo, providerKind, RateGate, rpmFromEnv, visionFromEnv, withRetry, type RetriedResponse, type RetryingProvider, type RetryOptions, withSessionHeader } from "./provider.ts";
 import { priceAt } from "./price.ts";
 import { MODEL_SETTINGS, parseSavedServices, readSavedServices, type Env, type SavedService } from "./saved.ts";
 
@@ -301,6 +301,12 @@ export default definePlugin({
       clearInterval(r.timer);
       safe(() => r.notice.update(`model request failed (${r.info.error.message}); ${outcome}`, level));
     };
+    // 每段对话的每次请求都带上这段对话的 id（X-Session-Id）。子会话是另一段对话，带自己的 id
+    ctx.kernel.hook({
+      kind: "transform",
+      point: "model.before",
+      fn: (req) => withSessionHeader(req, ctx.session.id),
+    });
     if (ctx.status) {
       const id = ctx.session.id;
       const countdown = (ms: number, label: string) => {
