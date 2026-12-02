@@ -1,6 +1,6 @@
 // 在真的桌面上试一遍这台机器的 computer 驱动（Windows、macOS、Linux 的 X11）：起辅助进程、截图、读控件。
 // 给 --gtk 时（Linux 的 CI 用）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果，查 window、texts，再查把它当成 jade 的窗口时不往里打字、点击。
-// 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字、cmd+s 存盘，从控件列表和文件内容核对，查 window、TextEdit 对话框里的 texts，再查把它当成 jade 的应用时不往里打字、点击。
+// 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字、cmd+s 存盘，从控件列表和文件内容核对，查 window、osascript 对话框里的 texts，再查把它当成 jade 的应用时不往里打字、点击。
 // 给 --no-screen 时（macOS 的 CI 用，没有屏幕录制和辅助功能的权限）只查辅助进程编得出、起得来、答得上 fg 和 title。
 // 给 --winforms 时（Windows，在终端里跑，终端在前台）先查不往这个终端打字、点击，再开一个 WinForms 窗口和一个挡住它一个按钮的置顶窗口，
 // 查被挡住的按钮不在控件列表里、露了一半的输入框（中心在窗口外面）按列出的位置点得中、窗口没最大化时点到后面露出来的终端会被拒、
@@ -255,8 +255,8 @@ async function textEdit(before: number) {
   console.log(`window ${JSON.stringify(win)}`);
   const [dx, dy] = centre(doc);
   check(!!win && dx >= win.x && dx < win.x + win.width && dy >= win.y && dy < win.y + win.height, "the window contains the text area");
-  // TextEdit 里的对话框：它的字是 AXStaticText
-  const dialog = spawn("osascript", ["-e", 'tell application "TextEdit" to display dialog "Hello from jade"'], { stdio: "ignore" });
+  // osascript 自己的对话框：它的字是 AXStaticText。不让 TextEdit 开（tell application 要"自动化"的权限，CI 上弹出权限框挡在前面）
+  const dialog = spawn("osascript", ["-e", "activate", "-e", 'display dialog "Hello from jade"'], { stdio: "ignore" });
   try {
     console.log("dialog settle", await driver.settle(500, 5000, true, signal(), await driver.foreground(signal())));
     const texts = (await driver.texts?.(2000, signal())) ?? [];
@@ -267,6 +267,9 @@ async function textEdit(before: number) {
   } finally {
     dialog.kill();
   }
+  spawnSync("open", ["-a", "TextEdit"]);
+  await driver.settle(500, 3000, false, signal());
+  check((await driver.title(signal())).includes("note"), "TextEdit is in front again");
   // 把 TextEdit 当成 jade 所在的应用：不往里打字、按键，点正文被拒
   const pid = Number(spawnSync("pgrep", ["-x", "TextEdit"], { encoding: "utf8" }).stdout.trim().split("\n")[0]);
   check(pid > 0, `TextEdit's pid is ${pid}`);
