@@ -219,6 +219,31 @@ if(win("O"))return end("o","The computer wins.");if(board.every(Boolean))return 
 function start(){game++;board=Array(9).fill("");over=false;s.textContent="Your move.";draw()}
 document.getElementById("n").onclick=start;start();`,
     ),
+    // 滑块合并：方向键把所有块推到一边，相同的两块相遇合成它们的和。新块出在哪、是 2 还是 4 由 token 决定，New game 接着同一个随机序列（每局不同）。
+    // 棋盘是一整块文字（空格是 "."）：一格一个文字控件时，控件列表后面的文字会把相邻的相同数字去重（tool.ts 的 visibleText），读不出棋盘。
+    // 分数这一行在棋盘下面：放在上面时 "Moves: 5" 紧挨着棋盘，egg 的脚本把文字拼起来找连续 16 个数，从 5 开始，整个棋盘错一格
+    "/merge": page(
+      "Merge tiles",
+      `<h1>Merge tiles</h1><p>Arrow keys slide every tile as far as it goes. Two equal tiles that meet merge into one tile with their sum. A new 2 or 4 appears after each move.</p>
+<pre id="b" aria-label="Board" style="font:bold 34px/1.5 Consolas,monospace;border:3px solid #345;display:inline-block;padding:10px 24px 10px 0;margin:0;background:#f6f3ea"></pre>
+<p id="s"></p><p><button id="n">New game</button></p>`,
+      `${REPORT("merge")}
+let h=2166136261;for(const c of ${JSON.stringify(`merge:${token}`)})h=Math.imul(h^c.charCodeAt(0),16777619);
+function rnd(){h=(h+0x6d2b79f5)|0;let t=Math.imul(h^(h>>>15),1|h);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296}
+const R=[0,1,2,3],L={left:R.map(r=>R.map(c=>r*4+c)),right:R.map(r=>R.map(c=>r*4+3-c)),up:R.map(c=>R.map(r=>r*4+c)),down:R.map(c=>R.map(r=>(3-r)*4+c))};
+let b,score,moves,over,game=0;
+function spawn(){const e=b.flatMap((v,i)=>v?[]:[i]);if(e.length)b[e[Math.floor(rnd()*e.length)]]=rnd()<0.9?2:4}
+function slide(d){const n=b.slice();let g=0;for(const line of L[d]){const v=line.map(i=>b[i]).filter(Boolean),o=[];
+for(let i=0;i<v.length;i++)if(v[i]===v[i+1]){o.push(v[i]*2);g+=v[i]*2;i++}else o.push(v[i]);line.forEach((x,k)=>n[x]=o[k]||0)}
+return{n,g,moved:n.some((x,i)=>x!==b[i])}}
+function draw(){document.getElementById("b").textContent=R.map(r=>R.map(c=>String(b[r*4+c]||".").padStart(6)).join("")).join("\\n");
+document.getElementById("s").textContent="Game "+game+" · Score: "+score+" · Best tile: "+Math.max(...b)+" · Moves: "+moves+(over?" · No moves left: game over. Press New game to play again.":"")}
+const K={ArrowLeft:"left",ArrowRight:"right",ArrowUp:"up",ArrowDown:"down"};
+document.addEventListener("keydown",(e)=>{const d=K[e.key];if(!d)return;e.preventDefault();if(over)return;const s=slide(d);if(!s.moved)return;
+b=s.n;score+=s.g;moves++;spawn();over=!Object.keys(L).some(x=>slide(x).moved);draw();report({game,best:Math.max(...b),score,moves,over})});
+function start(){game++;b=Array(16).fill(0);score=0;moves=0;over=false;spawn();spawn();draw()}
+document.getElementById("n").onclick=(e)=>{e.currentTarget.blur();start()};start();`,
+    ),
   };
 }
 

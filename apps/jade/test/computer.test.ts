@@ -966,6 +966,11 @@ describe("parseKeys", () => {
     expect(parseKeys("option+return")).toEqual(["alt", "enter"]);
   });
 
+  test("the browser's ArrowLeft-style names are the arrow keys", () => {
+    expect(parseKeys("ArrowLeft")).toEqual(["left"]);
+    expect(parseKeys("shift+ArrowDown")).toEqual(["shift", "down"]);
+  });
+
   test("plus, minus and other punctuation keys", () => {
     expect(parseKeys("ctrl+plus")).toEqual(["ctrl", "plus"]);
     expect(parseKeys("ctrl++")).toEqual(["ctrl", "plus"]);

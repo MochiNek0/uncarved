@@ -67,6 +67,8 @@ type StepAction = (typeof STEPS)[number];
 const ALIASES: Record<string, string> = {
   control: "ctrl", win: "meta", super: "meta", cmd: "meta", command: "meta", option: "alt", opt: "alt",
   return: "enter", escape: "esc", del: "delete",
+  // 浏览器 KeyboardEvent.key 的写法：代码模式里模型写 JS 时自然写成 ArrowLeft（egg 的 merge 评测第一段脚本就这样被拒）
+  arrowup: "up", arrowdown: "down", arrowleft: "left", arrowright: "right",
   // 主键盘上的 =/+、-、逗号、句号（浏览器缩放 ctrl+plus、ctrl+minus）
   equal: "plus", equals: "plus", "=": "plus", "-": "minus", ",": "comma", ".": "period", "/": "slash",
   // * 在主键盘上要按 shift，用小键盘的乘号（计算器里按 * 算乘法）

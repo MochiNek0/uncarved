@@ -54,6 +54,8 @@ export interface Task {
   verify(ctx: Ctx, m: Metrics): Promise<Verdict> | Verdict;
 }
 
+const MERGE_TARGET = 256;
+
 const pass = (detail = "ok"): Verdict => ({ ok: true, detail });
 const fail = (detail: string): Verdict => ({ ok: false, detail });
 
@@ -201,6 +203,21 @@ export const TASKS: Task[] = [
       if (!games.length) return fail("no game was finished");
       const won = games.findIndex((g) => g.result === "x");
       return won >= 0 ? pass(`won game ${won + 1}`) : fail(`results: ${games.map((g) => g.result).join(", ")}`);
+    },
+  },
+  {
+    // 几百步的游戏：一步一轮来不及，要一串一串按或者写脚本。不看盘只按下、左约一半能到 256，最大块和步数另外记下，看打得好不好
+    id: "merge",
+    prompt: () => `In the browser window that is open, play the tile-merging game with the arrow keys until you make a tile of ${MERGE_TARGET} or more.`,
+    setup: browserTask("merge"),
+    verify(c) {
+      // 每步一条报告；New game 以后 game 加一。看所有局里最好的一步，也说一共几局、几步
+      const all = c.site.all("merge") as { game: number; best: number; score: number; moves: number }[];
+      if (!all.length) return fail("no move was made");
+      const top = all.reduce((a, r) => (r.best > a.best || (r.best === a.best && r.score > a.score) ? r : a));
+      const games = new Set(all.map((r) => r.game)).size;
+      const detail = `best tile ${top.best} in game ${top.game} (score ${top.score}, ${top.moves} moves); ${games} game${games === 1 ? "" : "s"}, ${all.length} moves in all`;
+      return top.best >= MERGE_TARGET ? pass(detail) : fail(detail);
     },
   },
 ];
