@@ -855,10 +855,12 @@ function listDone(done: readonly string[]): string {
   return `${done.slice(0, 10).join(", ")}, … ${done.length - 20} more …, ${done.slice(-10).join(", ")}`;
 }
 
-/** 一段脚本最多跑多久、最多做多少步、看多少次 */
-export const SCRIPT_MS = 120_000;
-export const MAX_SCRIPT_STEPS = 200;
-export const MAX_SCRIPT_LOOKS = 60;
+/**
+ * 一段脚本最多跑多久、最多做多少步。look() 不另限次数，由时间管：
+ * merge 一步（按键 + look()）约 0.55 s，合出 256 约 210 步，300 s 够一局打完
+ */
+export const SCRIPT_MS = 300_000;
+export const MAX_SCRIPT_STEPS = 1000;
 
 /**
  * viewed：每次请求模型之前调用（index.ts 的 context.build hook），记下这次请求里最新的截图。
@@ -1016,10 +1018,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     let view = tracking ? seen : last;
     const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers" };
     const done: string[] = [];
-    let looks = 0;
     const host: ScriptHost = {
       async look() {
-        if (++looks > MAX_SCRIPT_LOOKS) throw new Error(`look() was called more than ${MAX_SCRIPT_LOOKS} times in one script`);
         view = last = await look(d, signal);
         state.moved = false;
         state.scrolled = false;
