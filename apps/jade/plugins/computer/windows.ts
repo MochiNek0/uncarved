@@ -8,6 +8,9 @@
 //
 // 不碰 jade 自己的窗口（终端、编辑器，见 C# 的 FindOwn）：打进去的字会变成用户的消息。type 每个字之前看前台窗口还是不是开始时那个。
 //
+// 打字：只有 ASCII 时一个字一个 KEYEVENTF_UNICODE；有别的字（中文）时经剪贴板粘贴，粘完换回用户原来的剪贴板。
+// 微信 4.x 开着中文输入法时，全角标点后面那个字会被换成又一个那个标点（"出来，临近" 成了 "出来，，近"），慢打也一样，粘贴不会。
+//
 // 元素：用 UI Automation 读前台窗口里能操作的控件（按钮、输入框、勾选框……）的名字、状态和位置，模型可以按编号点，
 // 不用从截图里估坐标。Chrome 和 Edge 的网页内容也在里面；它们第一次被问时才打开网页的无障碍树，所以每个窗口第一次读两遍。
 
@@ -47,6 +50,18 @@ public static class JadeComputer {
   [DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode)] static extern bool Process32First(IntPtr s, ref PROCESSENTRY32 e);
   [DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode)] static extern bool Process32Next(IntPtr s, ref PROCESSENTRY32 e);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateWindowEx(uint ex, string cls, string name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+  [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr owner);
+  [DllImport("user32.dll")] static extern bool CloseClipboard();
+  [DllImport("user32.dll")] static extern bool EmptyClipboard();
+  [DllImport("user32.dll")] static extern uint EnumClipboardFormats(uint f);
+  [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint f);
+  [DllImport("user32.dll")] static extern IntPtr SetClipboardData(uint f, IntPtr h);
+  [DllImport("kernel32.dll")] static extern IntPtr GlobalAlloc(uint flags, UIntPtr size);
+  [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr h);
+  [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr h);
+  [DllImport("kernel32.dll")] static extern UIntPtr GlobalSize(IntPtr h);
+  [DllImport("kernel32.dll")] static extern IntPtr GlobalFree(IntPtr h);
 
   struct RECT { public int Left, Top, Right, Bottom; }
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct PROCESSENTRY32 {
@@ -108,6 +123,62 @@ public static class JadeComputer {
   static uint PidOf(IntPtr h) { uint pid; GetWindowThreadProcessId(h, out pid); return pid; }
   static IntPtr RootAt(int x, int y) { return GetAncestor(WindowFromPoint(new POINT { X = x, Y = y }), 2); }
   static bool Own(IntPtr h) { return h != IntPtr.Zero && own.Contains(PidOf(GetAncestor(h, 2))); }
+
+  // 剪贴板：拿着它的窗口（只收消息的隐藏窗口；没有窗口时 SetClipboardData 会失败），别的程序正占着时等一会儿
+  static IntPtr clipOwner;
+  static bool OpenClip() {
+    if (clipOwner == IntPtr.Zero) clipOwner = CreateWindowEx(0, "STATIC", "jade", 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+    for (int i = 0; i < 20; i++) { if (OpenClipboard(clipOwner)) return true; Thread.Sleep(25); }
+    return false;
+  }
+  static IntPtr ToGlobal(byte[] b) {
+    IntPtr h = GlobalAlloc(2, (UIntPtr)b.Length);
+    IntPtr p = GlobalLock(h);
+    Marshal.Copy(b, 0, p, b.Length);
+    GlobalUnlock(h);
+    return h;
+  }
+  static void SetClip(uint f, byte[] b) { IntPtr h = ToGlobal(b); if (SetClipboardData(f, h) == IntPtr.Zero) GlobalFree(h); }
+  // 剪贴板里内存块形式的内容（文字、CF_DIB 的图、文件列表……）。位图句柄、图元文件这些 GDI 对象读不出字节，不留（图有 CF_DIB 带回来）
+  static List<KeyValuePair<uint, byte[]>> SaveClip() {
+    var saved = new List<KeyValuePair<uint, byte[]>>();
+    for (uint f = EnumClipboardFormats(0); f != 0; f = EnumClipboardFormats(f)) {
+      if (f == 2 || f == 3 || f == 9 || f == 14 || (f >= 0x80 && f <= 0x8E) || (f >= 0x300 && f <= 0x3FF)) continue;
+      IntPtr h = GetClipboardData(f);
+      if (h == IntPtr.Zero) continue;
+      int n = (int)GlobalSize(h);
+      IntPtr p = n > 0 ? GlobalLock(h) : IntPtr.Zero;
+      if (p == IntPtr.Zero) continue;
+      var b = new byte[n];
+      Marshal.Copy(p, b, 0, n);
+      GlobalUnlock(h);
+      saved.Add(new KeyValuePair<uint, byte[]>(f, b));
+    }
+    return saved;
+  }
+  // 经剪贴板把 text 粘进 fg（前台换了就不粘），再放回原来的剪贴板
+  static string Paste(string text, IntPtr fg) {
+    if (!OpenClip()) return "ERR the clipboard is held by another program, so nothing was typed: try again";
+    List<KeyValuePair<uint, byte[]>> saved;
+    try {
+      saved = SaveClip();
+      EmptyClipboard();
+      SetClip(13, Encoding.Unicode.GetBytes(text.Replace("\n", "\r\n") + "\0"));
+    } finally { CloseClipboard(); }
+    bool same = GetForegroundWindow() == fg;
+    if (same) {
+      Send(Key(0x11, 0, 0), Key(0x56, 0, 0), Key(0x56, 0, 2), Key(0x11, 0, 2));
+      // 程序收到 ctrl+v 以后才去读剪贴板：等它读完再换回去
+      Thread.Sleep(500);
+    }
+    if (OpenClip()) {
+      try {
+        EmptyClipboard();
+        foreach (var kv in saved) SetClip(kv.Key, kv.Value);
+      } finally { CloseClipboard(); }
+    }
+    return same ? "OK" : "ERR the active window changed before typing, so nothing was typed: look at the screen, click the field again and type it";
+  }
   // 前台是 jade 的窗口时只让切走：带 win 键的组合由系统处理（开始菜单、win+r），alt+tab、alt+esc 切窗口
   static bool SwitchesAway(ushort[] vks) {
     if (Array.IndexOf(vks, (ushort)0x5B) >= 0) return true;
@@ -790,6 +861,7 @@ public static class JadeComputer {
         // 键盘输入进的是当时的前台窗口：每个字之前看前台还是开始时那个，换了就停（别的窗口弹出来、点击点到了后面的窗口）
         IntPtr fg = GetForegroundWindow();
         if (Own(fg)) return OWN_FOCUS;
+        foreach (char ch in text) if (ch > 0x7E) return Paste(text, fg);
         for (int k = 0; k < text.Length; k++) {
           if (GetForegroundWindow() != fg)
             return "ERR the active window changed after " + k + " of " + text.Length + " characters, so the rest was not typed: look at the screen, click the field again and type what is missing";

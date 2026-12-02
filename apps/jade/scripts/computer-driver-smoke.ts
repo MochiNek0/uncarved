@@ -4,7 +4,7 @@
 // 给 --no-screen 时（macOS 的 CI 用，没有屏幕录制和辅助功能的权限）只查辅助进程编得出、起得来、答得上 fg 和 title。
 // 给 --winforms 时（Windows，在终端里跑，终端在前台）先查不往这个终端打字、点击，再开一个 WinForms 窗口和一个挡住它一个按钮的置顶窗口，
 // 查被挡住的按钮不在控件列表里、露了一半的输入框（中心在窗口外面）按列出的位置点得中、窗口没最大化时点到后面露出来的终端会被拒、
-// 长文本打得完、打字中途前台窗口换了就停。
+// 长文本打得完、中文经剪贴板粘得进去且剪贴板换得回来、打字中途前台窗口换了就停。
 // 给 --browser 时（Windows，同样在终端里跑）用临时的用户目录开一个没最大化的 Chrome（没有时用 Edge），网页里一个输入框下半截在可见区外、一个上半截被滚上去，
 // 查列出的中心在网页可见区里、点下去打得进去，点后面露出来的终端被拒。
 //
@@ -277,6 +277,18 @@ async function winForms(before: number, terminal: Element[]) {
     // 多行输入框里回车是 \r\n
     const want = long.length + (long.match(/\n/g)?.length ?? 0);
     check((await driver.title(signal())) === `jade smoke ${want}`, `typed ${long.length} characters in ${Date.now() - t0} ms without timing out`);
+    // 有中文时经剪贴板粘贴，粘完换回原来的剪贴板
+    const clip = (set?: string) => spawnSync("powershell.exe", ["-NoProfile", "-Command", set === undefined ? "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw" : "Set-Clipboard -Value $env:JADE_SMOKE_CLIP"], { encoding: "utf8", windowsHide: true, env: { ...process.env, JADE_SMOKE_CLIP: set ?? "" } }).stdout.trimEnd();
+    const users = clip();
+    clip("jade smoke 剪贴板");
+    await driver.key(["ctrl", "a"], signal());
+    const cjk = "出来，临近了。跨年！好";
+    await driver.type(cjk, signal());
+    await driver.settle(300, 1500, false, signal());
+    const box = (await driver.elements(200, signal())).find((e) => e.role === "edit");
+    check(box?.value === cjk, `pasted ${JSON.stringify(cjk)} (the box has ${JSON.stringify(box?.value)})`);
+    check(clip() === "jade smoke 剪贴板", "the clipboard is back to what it was after pasting");
+    clip(users);
     try {
       await driver.type("#" + "x".repeat(200), signal());
       check(false, "typing stops when another window takes the focus");
