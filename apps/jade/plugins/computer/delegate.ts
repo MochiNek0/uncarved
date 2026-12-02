@@ -261,8 +261,8 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
       "and do not ask it to observe, wait or verify after each action: it decides that itself, and every extra look costs a round trip. " +
       "Leave out phrases like \"take a screenshot first\", \"one at a time\", \"look at the screen after each click\" or \"things may move\"; " +
       "it already starts from a screenshot. " +
-      "You do not need to know what is on the screen before handing over a task: do not send a task that only looks and reports the layout " +
-      "(\"report what you see, do not click anything yet\") before the real one; hand over the goal right away and let the sub-agent look. " +
+      "You do not need to know what is on the screen before handing over a task: goal is the end result the user asked for, " +
+      "not a look around first (\"report what you see, do not click anything yet\"); hand over the goal right away and let the sub-agent look. " +
       "For a game or anything that goes back and forth on screen, hand over the whole goal (\"win a game of tic-tac-toe as X\"), " +
       "not one move per call: the sub-agent sees each response and plays on. " +
       "If the report shows something left to do, call again with what remains: within the same request the same sub-agent continues, remembering what it saw and did. " +
@@ -273,8 +273,16 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
       "For (1) and (2) without the user's explicit ask, ask the user before handing over the step.",
     inputSchema: {
       type: "object",
-      properties: { task: { type: "string", description: "complete instructions, including what to report back" } },
-      required: ["task"],
+      properties: {
+        goal: {
+          type: "string",
+          description:
+            "the end result the user asked for, in their words, with every detail they gave (names, text to type, where to save). " +
+            "The whole goal of the request, or what is left of it: not a first step such as looking at the screen and reporting what is there",
+        },
+        details: { type: "string", description: "optional: anything else the sub-agent needs (what you already know, what to report back)" },
+      },
+      required: ["goal"],
       additionalProperties: false,
     },
     // 一开始就截图交给子会话（发给模型提供方），所以要经过审批；子会话里每个 computer 调用再各自经过审批
@@ -283,8 +291,10 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
     concurrency: "exclusive",
     idempotent: false,
     async execute(input, ctx): Promise<ToolResult> {
-      const task = (input as { task?: unknown } | null)?.task;
-      if (typeof task !== "string" || !task.trim()) return { content: "task must be a non-empty string", isError: true };
+      const { goal, details } = (input ?? {}) as { goal?: unknown; details?: unknown };
+      if (typeof goal !== "string" || !goal.trim()) return { content: "goal must be a non-empty string", isError: true };
+      if (details !== undefined && typeof details !== "string") return { content: "details must be a string", isError: true };
+      const task = details?.trim() ? `${goal}\n\n${details}` : goal;
       if (opts.available && !opts.available()) {
         return { content: "use_computer is not available: the current model cannot see images (JADE_VISION is off).", isError: true };
       }

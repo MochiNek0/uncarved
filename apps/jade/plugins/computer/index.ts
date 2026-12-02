@@ -83,7 +83,9 @@ export default definePlugin({
     renderers?.tool({
       tool: USE_COMPUTER,
       summary: (input) => {
-        const task = String((input as { task?: unknown } | null)?.task ?? "");
+        // 旧日志里是 task
+        const i = (input ?? {}) as { goal?: unknown; task?: unknown };
+        const task = String(i.goal ?? i.task ?? "");
         return task.length > 80 ? `${task.slice(0, 80)}…` : task;
       },
       progress(update) {
