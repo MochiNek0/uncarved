@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, computerTool, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
+import { blind, computerTool, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type Element, type Rect, type Settled } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
@@ -797,6 +797,27 @@ describe("OCR regions read by the model", () => {
     // agnes-3.0-flash 套上了前一屏 16 块的顺序
     const shifted = ["寇依小猪包", "文件传输助手", "[图片]", "蔻依小猪", "蔻依小猪包~", "明天见", "选择一个聊天", "蔻依小猪包", "怎么回事啊你", "项目群", "周五前交初稿", "蔻依小猪包包", "好的", "搜索", "晚上一起吃饭吗", "收到啦", "收到啦", "发送"];
     expect(misnumbered(lines, reading(shifted))).toBe(true);
+  });
+
+  test("names the model read the same are told apart by the system OCR, only where it confirms the reading on one of them", () => {
+    // 2026-12-02 Pigeon 的会话列表（第一屏，16 块）里系统 OCR 读到的
+    const sys = ["寇 依 小 猪 包", "文 件 传 蝓 助 手", "筐 片 〕", "蔻 依 刂", "蔻 依 小 猪 包 、", "明 天 见", "选 择 一 个 聊 天", "蔻 依 小 猪 包", "怎 么 回 爭 啊 你", "项 目 群", "周 三 前 交 初 嗝", "蔻 依 小 猪 包 包", "盱 的", "搜 索", "晚 一 起 屹 吗", "收 到 啦"];
+    const lines = sys.map((text, i) => ({ text, x: 0, y: i * 30, width: 100, height: 20 }));
+    const right = ["寇依小猪包", "文件传输助手", "[图片]", "蔻依小猪", "蔻依小猪包~", "明天见", "选择一个聊天", "蔻依小猪包", "怎么回事啊你", "项目群", "周五前交初稿", "蔻依小猪包包", "好的", "搜索", "晚上一起吃饭吗", "收到啦"];
+    // 读对了：不动（系统 OCR 认错的"传蝓""回爭""盱的"不会改回去）
+    expect(distinguish(lines, right)).toEqual(right);
+    // agnes 把第一行读成"蔻"：和第 8 行一样，第 8 行的系统 OCR 证实了"蔻依小猪包"，第一行改回系统 OCR 的"寇"
+    const agnes = ["蔻依小猪包", ...right.slice(1)];
+    expect(distinguish(lines, agnes)).toEqual(right);
+    // egg 全读成"寇"：第一行证实了"寇依小猪包"，第 8 行改回"蔻"；别的行没有一样的，不动
+    const egg = right.map((t) => t.replace("蔻", "寇"));
+    const fixed = distinguish(lines, egg);
+    expect(fixed[0]).toBe("寇依小猪包");
+    expect(fixed[7]).toBe("蔻依小猪包");
+    expect(fixed[3]).toBe("寇依小猪");
+    // 没有一块证实读法时不改：系统 OCR 也可能认错
+    const two = [{ text: "蔻 侬 小 猪 包", x: 0, y: 0, width: 100, height: 20 }, { text: "寇 侬 小 猪 包", x: 0, y: 30, width: 100, height: 20 }];
+    expect(distinguish(two, ["蔻依小猪包", "蔻依小猪包"])).toEqual(["蔻依小猪包", "蔻依小猪包"]);
   });
 
   test("the model's reading replaces the OCR text, blank pieces are left out, and unchanged pieces are not sent again", async () => {

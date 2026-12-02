@@ -321,6 +321,37 @@ export function misnumbered(batch: readonly OcrLine[], got: ReadonlyMap<number, 
   return known >= 2 && apart * 2 > known;
 }
 
+const HAN = /\p{Script=Han}/u;
+
+/**
+ * 读字的模型把几块读成一模一样、系统 OCR 却分得开时，用系统 OCR 的字把它们分开。导出给测试。
+ * 2026-12-02 blind-chat：模型常把一张拼图里的"寇""蔻"读成同一个（egg 全读成"寇"，agnes 把第一行的"寇"读成"蔻"），
+ * 列表里两行同名，子会话点错了人；系统 OCR 在这几行反倒把"寇""蔻"认对了。可系统 OCR 自己也认错形近字（"传蝓""回爭""蔻侬"），
+ * 不能一律听它的。所以只在这时候改：几块的读法一样，其中有一块系统 OCR 和读法完全一样（读法在那块上得到了证实），
+ * 另一块的系统 OCR 和读法长度相同、只差一个汉字：那块那个位置换成系统 OCR 的字。
+ * readings[i] 是第 i 块模型的读法（没读的 undefined），返回改过的
+ */
+export function distinguish(lines: readonly OcrLine[], readings: readonly (string | undefined)[]): (string | undefined)[] {
+  const sys = lines.map((l) => l.text.replace(CJK_GAP, "").replace(PUNCT_GAP, "").trim());
+  const out = [...readings];
+  const groups = new Map<string, number[]>();
+  readings.forEach((r, i) => {
+    if (r) groups.set(r, [...(groups.get(r) ?? []), i]);
+  });
+  for (const [read, members] of groups) {
+    if (members.length < 2 || !members.some((i) => sys[i] === read)) continue;
+    const want = [...read];
+    for (const i of members) {
+      const got = [...sys[i]!];
+      if (got.length !== want.length) continue;
+      const diff = want.flatMap((c, k) => (c === got[k] ? [] : [k]));
+      if (diff.length !== 1 || !HAN.test(want[diff[0]!]!) || !HAN.test(got[diff[0]!]!)) continue;
+      out[i] = sys[i];
+    }
+  }
+  return out;
+}
+
 /** 一张截图最多请模型读这么多块；其余的用系统 OCR 的字 */
 const MAX_READ = 80;
 /** 每次请求最多这么多块，多了分几次同时请 */
@@ -904,7 +935,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     // 模型读过的用它读的（读出来没有字的，ocrElements 去掉），没读到的用系统 OCR 的
     const cached = (l: OcrLine) => fresh.get(l) ?? (l.hash ? readCache.get(l.hash) : undefined);
     if (!lines.some((l) => cached(l) !== undefined)) return { elements: ocrElements(lines), by: "system" };
-    return { elements: ocrElements(lines.map((l) => ({ ...l, text: cached(l) ?? l.text }))), by: "model" };
+    const read = distinguish(lines, lines.map((l) => cached(l)));
+    return { elements: ocrElements(lines.map((l, i) => ({ ...l, text: read[i] ?? l.text }))), by: "model" };
   }
   const reread = async (signal: AbortSignal) => {
     const d = opts.driver();
