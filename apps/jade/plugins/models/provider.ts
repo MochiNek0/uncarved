@@ -490,6 +490,22 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
   });
 }
 
+/** 内置服务的 provider id（各包的 PROVIDER_ID；不从包里导入：Anthropic 的 SDK 加载要一百多毫秒） */
+const BUILTIN_PROVIDER_IDS = ["anthropic", "openai-compat", "openai-responses"];
+
+/**
+ * 请求带上会话 id 的请求头 X-Session-Id：有的服务（例如基元律动的会话亲和）按它把同一段对话交给同一个供应商，缓存一直命中。
+ * 写进每个内置 provider 自己的 ext 分组（4.7），用哪个服务都带上；包装的 provider 原样转发 ext，重试也带着
+ */
+export function withSessionHeader(request: ModelRequest, sessionId: string): ModelRequest {
+  const ext: Record<string, unknown> = { ...request.ext };
+  for (const id of BUILTIN_PROVIDER_IDS) {
+    const group = (ext[id] ?? {}) as { headers?: Record<string, string> };
+    ext[id] = { ...group, headers: { ...group.headers, "x-session-id": sessionId } };
+  }
+  return { ...request, ext };
+}
+
 /** 服务提供的模型列表；不支持或出错时返回空数组 */
 export async function listModels(env: Env = process.env, fetchImpl: typeof fetch = fetch): Promise<string[]> {
   return (await fetchModels(env, fetchImpl)).models;

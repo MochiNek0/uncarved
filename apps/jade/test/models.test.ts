@@ -21,6 +21,7 @@ import {
   fallbacksFromEnv,
   thinkingFromEnv,
   withRetry,
+  withSessionHeader,
   type RetriedResponse,
 } from "../plugins/models/provider.ts";
 
@@ -419,4 +420,42 @@ test("providerFromEnv sends the given User-Agent to every built-in service, repl
   } finally {
     server.stop(true);
   }
+});
+
+test("every request of a session, retries included, carries its X-Session-Id to every built-in service", async () => {
+  const seen: Record<string, Array<string | null>> = {};
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const list = (seen[new URL(req.url).pathname] ??= []);
+      list.push(req.headers.get("x-session-id"));
+      // 第一次失败可重试，第二次失败不可重试：一次请求加一次重试
+      return new Response("no", { status: list.length === 1 ? 503 : 400 });
+    },
+  });
+  try {
+    const base = `http://localhost:${server.port}`;
+    const req = { system: [], messages: [{ role: "user", content: [{ kind: "text", text: "hi", origin: { by: "user" }, trust: "trusted" }] }], tools: [] } as never;
+    for (const env of [
+      { ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: base, ANTHROPIC_MODEL: "m" },
+      { OPENAI_COMPAT_BASE_URL: `${base}/compat`, OPENAI_COMPAT_MODEL: "m", OPENAI_COMPAT_API_KEY: "x" },
+      { JADE_PROVIDER: "openai", OPENAI_API_KEY: "x", OPENAI_BASE_URL: `${base}/oai` },
+    ]) {
+      const p = withRetry(await providerFromEnv(env), { delaysMs: [0], random: () => 0 });
+      await p.complete(withSessionHeader(req, "s-1"), { signal: AbortSignal.timeout(5000), onDelta: () => {} }).catch(() => {});
+    }
+    expect(seen).toEqual({ "/v1/messages": ["s-1", "s-1"], "/compat/chat/completions": ["s-1", "s-1"], "/oai/responses": ["s-1", "s-1"] });
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("withSessionHeader keeps headers and other ext already on the request", () => {
+  const req = { system: [], messages: [], tools: [], ext: { "openai-compat": { body: { a: 1 }, headers: { "x-other": "o" } }, mine: 1 } };
+  expect(withSessionHeader(req, "s-2").ext).toEqual({
+    "openai-compat": { body: { a: 1 }, headers: { "x-other": "o", "x-session-id": "s-2" } },
+    anthropic: { headers: { "x-session-id": "s-2" } },
+    "openai-responses": { headers: { "x-session-id": "s-2" } },
+    mine: 1,
+  });
 });

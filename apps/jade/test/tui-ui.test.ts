@@ -421,6 +421,19 @@ describe("terminal UI", () => {
     expect(calls.submit).toEqual(["new", "old two"]);
   });
 
+  test("recalled text with tabs and control characters is drawn one column each, not raw", async () => {
+    // 粘贴的长文本在输入框里是占位符，历史里存的是原文；按 ↑ 翻出来时原样输出的制表符会让行撑出输入框，整个框画乱
+    const pasted = Array.from({ length: 30 }, (_, i) => `row\t${i}\t` + "x\t".repeat(30) + "\x1b[31m").join("\n");
+    const { calls, type, raw } = setup([pasted, "newest"]);
+    for (let i = 0; i < 40; i++) await type("\x1b[A");
+    expect(raw()).not.toContain("\t");
+    expect(raw()).not.toContain("\x1b[31m");
+    expect(raw()).toContain("row 29 x x");
+    // 发出去的还是原文
+    await type("\r");
+    expect(calls.submit).toEqual([pasted]);
+  });
+
   test("up and down move past /commands and @ mentions in the history instead of their menus", async () => {
     const { calls, type } = setup(["oldest", "/mo", "fix @src/u", "newest"]);
     for (let i = 0; i < 4; i++) await type("\x1b[A");

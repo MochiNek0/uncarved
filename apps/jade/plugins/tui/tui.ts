@@ -26,7 +26,7 @@ import {
 } from "./vendor.ts";
 import { visibleWidth } from "./width.ts";
 import { mentionAt, mentionDir, mentionText, rankPaths } from "./mentions.ts";
-import { charWidth, edit, empty, layout, moveRow, offsetAt, type EditState } from "./editor.ts";
+import { charWidth, edit, empty, layout, moveRow, offsetAt, printable, type EditState } from "./editor.ts";
 import { expandTabs, markdownStream, softInfo, visibleRow, wrapRows, type MdLine } from "./markdown.ts";
 import { cells, FRAME_MS, Mascot, moodOf, nextChange, title } from "./mascot.ts";
 import {
@@ -1738,7 +1738,7 @@ function EditableText({
   const ref = useRef<DOMElement>(null);
   // 只用来在布局变化后重画一次、重新计算光标位置；它给的是相对父元素的坐标，光标要的是相对整个输出
   const metrics = useBoxMetrics(ref);
-  const shown = mask ? "•".repeat([...state.value].length) : state.value;
+  const shown = mask ? "•".repeat([...state.value].length) : printable(state.value);
   const cursor = mask
     ? [...state.value.slice(0, state.cursor)].length
     : state.cursor;
@@ -2305,7 +2305,7 @@ function Prompt({
                   Text,
                   { key: first + i, wrap: "truncate-end", color: on ? "cyan" : undefined, bold: on },
                   on ? "❯ " : "  ",
-                  item.replace(/\s*\n\s*/g, " ⏎ "),
+                  printable(item.replace(/\s*\n\s*/g, " ⏎ ")),
                 );
               })
             : h(Text, { dimColor: true }, " no match"),
