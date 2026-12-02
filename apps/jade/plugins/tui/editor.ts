@@ -92,10 +92,19 @@ const widths = new Map<string, number>();
 export function charWidth(ch: string): number {
   const c = ch.charCodeAt(0);
   if (c >= 0x20 && c < 0x7f) return 1;
+  // 控制字符（制表符等）显示时换成一列宽的字符（见 printable），按一列算
+  if (c < 0x20 || c === 0x7f) return 1;
   let w = widths.get(ch);
   if (w === undefined) widths.set(ch, (w = stringWidth(ch)));
   return w;
 }
+
+/**
+ * 显示用：制表符换成空格，其余控制字符换成 �，都是一个 UTF-16 单元换一个，下标不变。
+ * 原样输出时终端把制表符画成好几列、把转义序列当命令，折行算的宽度和屏幕对不上，输入框会画乱
+ * （例如按 ↑ 翻出一段粘贴进来的带制表符的长文本）
+ */
+export const printable = (value: string) => value.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, (c) => (c === "\t" ? " " : "�"));
 
 /** 光标可以停的每个位置（码点边界）在折行后的行和列，和 layout 的折法一致 */
 function stops(value: string, width: number): { i: number; row: number; col: number }[] {
