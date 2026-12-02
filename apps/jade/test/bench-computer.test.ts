@@ -91,7 +91,7 @@ describe("metrics", () => {
       ].join("\n"),
     );
     const m = metrics([...child, ...main]);
-    expect(m).toMatchObject({ rounds: 4, computerCalls: 1, steps: 1, screenshots: 1, otherTools: [], reply: "all done", ended: "end" });
+    expect(m).toMatchObject({ rounds: 4, computerCalls: 1, steps: 1, screenshots: 1, useComputerCalls: 1, otherTools: [], reply: "all done", ended: "end" });
     expect(m.model).toEqual({ input: 16100, output: 75, cacheRead: 0, cacheWrite: 0 });
     expect(m.plugins.input).toBe(0);
   });

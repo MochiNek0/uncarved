@@ -29,6 +29,8 @@ export interface Metrics {
   imageBytes: number;
   /** 出错的工具调用 */
   toolErrors: number;
+  /** 主会话调用 use_computer 的次数：不止一次就是拆开交了 */
+  useComputerCalls: number;
   /** computer、use_computer 之外用过的工具：评测只看操作屏幕，用了别的（bash、write）算没通过 */
   otherTools: string[];
   /** 最后一次回复的文字 */
@@ -82,6 +84,7 @@ export function metrics(events: LogEvent[]): Metrics {
     screenshots: 0,
     imageBytes: 0,
     toolErrors: 0,
+    useComputerCalls: 0,
     otherTools: [],
     reply: "",
   };
@@ -96,7 +99,10 @@ export function metrics(events: LogEvent[]): Metrics {
       if (text) m.reply = text;
       for (const b of content) {
         if (b.kind !== "tool_use") continue;
-        if (b.name === "use_computer") continue;
+        if (b.name === "use_computer") {
+          m.useComputerCalls++;
+          continue;
+        }
         if (b.name !== "computer") {
           other.add(b.name);
           continue;
