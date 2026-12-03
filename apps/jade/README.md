@@ -146,11 +146,12 @@ jade skills add <来源>
 jade mcp add <名字> -- <命令> [参数…]
 ```
 
-完整的插件清单、安装选项和怎么写插件见 [docs/plugins.md](https://github.com/MochiNek0/uncarved/blob/main/apps/jade/docs/plugins.md)。
+完整的插件清单和安装选项见 [docs/plugins.md](https://github.com/MochiNek0/uncarved/blob/main/apps/jade/docs/plugins.md)，怎么写插件见 [docs/plugin-dev.md](https://github.com/MochiNek0/uncarved/blob/main/apps/jade/docs/plugin-dev.md)。
 
 ## 文档
 
-- [插件](https://github.com/MochiNek0/uncarved/blob/main/apps/jade/docs/plugins.md)：自带插件、管理插件、安装 skill 和 MCP、写一个插件
+- [插件](https://github.com/MochiNek0/uncarved/blob/main/apps/jade/docs/plugins.md)：自带插件、管理插件、安装 skill 和 MCP
+- [写插件](https://github.com/MochiNek0/uncarved/blob/main/apps/jade/docs/plugin-dev.md)：从零写一个 TypeScript 或 Python 插件，装上、试、发布
 - [配置](https://github.com/MochiNek0/uncarved/blob/main/apps/jade/docs/configuration.md)：环境变量、插件配置、目录布局
 - [内存占用与启动时间](https://github.com/MochiNek0/uncarved/blob/main/apps/jade/docs/benchmarks.md)：和其他 coding agent 的对比
 - [设计](https://github.com/MochiNek0/uncarved/blob/main/docs/design/jade.md)：设计原则与分层

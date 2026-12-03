@@ -6,6 +6,8 @@ jade 自带的功能全是 `apps/jade/plugins/` 下的普通插件，和第三�
 
 ## 自带插件
 
+下面是主要的几个：
+
 | 插件 | 提供的能力 |
 |---|---|
 | `jade/tui`、`jade/print`、`jade/serve` | 终端界面、`-p` 非交互模式、`--serve` 无头多会话模式 |
@@ -29,7 +31,7 @@ jade 自带的功能全是 `apps/jade/plugins/` 下的普通插件，和第三�
 | `jade/editor` | Ctrl+G 用 `$EDITOR` 编辑输入 |
 | `jade/computer`（Beta） | 模型看屏幕、用键鼠操作电脑：主会话通过 `use_computer` 把屏幕上的事交给只带 `computer` 工具的子会话。默认关闭，`/computer on` 打开（下一个会话生效）；每个动作照常审批。Windows 上它不往 jade 所在的窗口（终端、编辑器）打字、按键或点击。主要在 Windows 上测过，macOS、Linux 的驱动只在 CI 上跑过 |
 
-完整清单见 [docs/design/jade.md](../../../docs/design/jade.md) 第 9 节。
+完整清单见设计文档的[第 9 节](https://github.com/MochiNek0/uncarved/blob/main/docs/design/jade.md#9-现有功能的去向)。
 
 ## 管理插件
 
@@ -65,51 +67,4 @@ jade mcp remove <名字> [--project]
 
 ## 写一个插件
 
-进程内插件是一个声明 `provides` / `requires` 的模块：
-
-```jsonc
-// plugin.json
-{
-  "id": "my/notes",
-  "version": "0.1.0",
-  "api": "^1",
-  "entry": "./index.ts",
-  "provides": ["notes@1"],
-  "requires": ["ui@1"]
-}
-```
-
-```ts
-import { definePlugin } from "@uncarved/jade-api";
-
-export default definePlugin({
-  process(ctx) {
-    const ui = ctx.require("ui@1");
-    ctx.provide("notes@1", { list, add });          // 提供服务
-  },
-  session(ctx) {
-    ctx.kernel.tool({ name: "note_add", /* … */ }); // 注册工具、hook
-  },
-});
-```
-
-进程外插件用同一个 API，清单里把 `entry` 换成 `"runtime": { "command": "python", "args": ["main.py"] }`，走 JSON-RPC 2.0。Python SDK 在 [sdk/python/jade_plugin.py](../sdk/python/jade_plugin.py)，单文件、只用标准库：
-
-```python
-from jade_plugin import Plugin
-
-plugin = Plugin("my/greeter")
-
-@plugin.process
-def process(ctx):
-    ctx.provide("greeter@1", Greeter())
-
-@plugin.session
-def session(ctx):
-    ctx.tool("shout", "Upper-cases text", {"type": "object"},
-             effect="read", execute=shout)
-
-plugin.run()
-```
-
-插件之间只通过声明过的**服务**协作（`commands@1`、`ui@1`、`provider@1`……），核心不设专门的贡献点。一个服务名同一时间只有一个提供者；依赖在启动时静态算好，运行期间不变。每次跨插件调用都经过核心的"膜"：归属、超时、取消、错误隔离——插件代码出错只隔离它自己，不拖累依赖它的插件。
+见 [写插件](plugin-dev.md)：从零写一个 TypeScript 插件和一个 Python 插件，装上、试、发布。
