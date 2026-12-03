@@ -17,7 +17,7 @@
     },
     "apps/jade": {
       "name": "@uncarved/jade",
-      "version": "0.5.3",
+      "version": "0.5.4",
       "bin": {
         "jade": "./bin/jade.js",
       },
