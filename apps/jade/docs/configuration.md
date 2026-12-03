@@ -77,7 +77,8 @@
   projects/<key>/MEMORY.md     # 各项目的记忆
   plugins/                     # 用户层插件
   commands/                    # 自定义斜杠命令（<名字>.md）
-  checkpoints/                 # /undo 的文件快照和工作区快照（按会话；会话日志清理掉之后一起删，影子仓库定期打包）
+  checkpoints/                 # /undo 的文件快照和工作区快照记录（按会话；会话日志清理掉之后一起删）
+  shadows/                     # 工作区快照的影子 git 仓库（按项目共用，30 天换一代；没有会话再用时删掉，定期打包）
   sessions/<id>.jsonl          # 会话日志（过期的自动清理，见上面的 keepSessionDays）
   sessions/blobs/              # 日志里的截图、PDF（按内容命名，没有日志引用时一起清理）
   state/

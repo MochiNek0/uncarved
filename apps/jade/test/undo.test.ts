@@ -1,14 +1,15 @@
 // jade/undo：/undo 恢复模型上一轮改过的文件。从旧 jade 的 test/experience.test.ts（turn-level undo）、
 // test/jade.test.ts（writes save the previous content）移植；快照现在由 jade/undo 自己经 tool.before / tool.after 记下。
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Block, Message } from "uncarved";
 import type { UI } from "../src/index.ts";
 import type { CommandContext, Commands } from "@uncarved/jade-api/services";
 import { lastTurnChanges, turnToolNames, type Checkpoint } from "../plugins/undo/checkpoint.ts";
+import { ROTATE_MS } from "../plugins/undo/snapshot.ts";
 import { MODEL, say, cleanup, scriptedHost, textOf, use } from "./scripted-ui.ts";
 
 afterEach(cleanup);
@@ -371,7 +372,7 @@ describe("jade/undo keeps its checkpoints small", () => {
     w.shared.answers.push("yes");
     expect(plain(await undo.run("", c))).toContain("Undid the last turn (1 file):");
     expect(await readFile(path.join(w.cwd, "kept.txt"), "utf8")).toBe("original\n");
-    const shadow = path.join(w.home, "checkpoints", s.id, "shadow", ".git");
+    const shadow = path.join(w.home, "shadows", (await readFile(path.join(w.home, "checkpoints", s.id, "repo"), "utf8")).trim(), ".git");
     const count = Bun.spawnSync(["git", "count-objects", "-v"], { env: { ...process.env, GIT_DIR: shadow } }).stdout.toString();
     expect(Number(/^count: (\d+)$/m.exec(count)![1])).toBeLessThan(100);
     expect(Number(/^packs: (\d+)$/m.exec(count)![1])).toBe(1);
@@ -392,4 +393,81 @@ describe("jade/undo keeps its checkpoints small", () => {
     expect(existsSync(path.join(w.home, "checkpoints", "gone"))).toBe(false);
     expect(existsSync(path.join(w.home, "checkpoints", "kept"))).toBe(true);
   });
+
+  test("shadow repositories no kept session uses are removed at startup; used ones stay", async () => {
+    const w = await scriptedHost({
+      files: { "shadows/gone/.git/HEAD": "", "shadows/used/.git/HEAD": "", "checkpoints/kept/repo": "used", "sessions/kept.jsonl": "" },
+    });
+    await w.host.close();
+    // 刚建的不删：可能还没有会话记下它
+    expect(existsSync(path.join(w.home, "shadows", "gone"))).toBe(true);
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    for (const name of ["gone", "used"]) await utimes(path.join(w.home, "shadows", name), old, old);
+    await rm(path.join(w.home, "state", "checkpoints-pruned"));
+    // 整理在后台跑，关掉宿主就停下：等它做完再关
+    const h = await w.restart();
+    for (let i = 0; i < 200 && existsSync(path.join(w.home, "shadows", "gone")); i++) await Bun.sleep(10);
+    await h.close();
+    expect(existsSync(path.join(w.home, "shadows", "gone"))).toBe(false);
+    expect(existsSync(path.join(w.home, "shadows", "used"))).toBe(true);
+  });
+});
+
+describe("jade/undo shares one shadow repository per project", () => {
+  async function repo() {
+    const w = await scriptedHost();
+    const git = (...args: string[]) => Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.autocrlf=false", ...args], { cwd: w.cwd }).stdout.toString();
+    git("init", "-q");
+    await writeFile(path.join(w.cwd, "kept.txt"), "original\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "init");
+    const c: CommandContext = { signal: new AbortController().signal, ui: w.host.service<UI>("ui@1")!, sessions: w.host.sessions, print: () => {} };
+    const undo = () => w.host.service<Commands>("commands@1")!.get("undo")!.command.run("", c);
+    const shadows = async () => (await readdir(path.join(w.home, "shadows")).catch(() => [] as string[])).filter((n) => !n.includes(".tmp-"));
+    const repoOf = async (id: string) => (await readFile(path.join(w.home, "checkpoints", id, "repo"), "utf8")).trim();
+    return { ...w, git, undo, shadows, repoOf, file: (name: string) => path.join(w.cwd, name) };
+  }
+
+  test("a second session uses the same shadow repository, starting from the first one's index, and its /undo works", async () => {
+    const { host, home, shared, send, undo, shadows, repoOf, file } = await repo();
+    shared.script.push(use("u1", "bash", { command: "printf one > kept.txt" }), say("done"));
+    const a = await host.sessions.open();
+    await send(a, "do it");
+    shared.script.push(use("u2", "bash", { command: "printf two > other.txt" }), say("done"));
+    const b = await host.sessions.open();
+    await send(b, "do it");
+    expect(await shadows()).toHaveLength(1);
+    expect(await repoOf(b.id)).toBe(await repoOf(a.id));
+    // 每个会话自己的暂存区，共用的仓库里留着一份给之后的会话
+    for (const id of [a.id, b.id]) expect(existsSync(path.join(home, "checkpoints", id, "index"))).toBe(true);
+    expect(existsSync(path.join(home, "shadows", await repoOf(a.id), ".git", "index"))).toBe(true);
+    shared.answers.push("yes");
+    expect(plain(await undo())).toContain("Undid the last turn (1 file):");
+    expect(existsSync(file("other.txt"))).toBe(false);
+    expect(await readFile(file("kept.txt"), "utf8")).toBe("one");
+  }, 30_000);
+
+  test("after ROTATE_MS a new session starts a new shadow repository; sessions that used the old one keep it", async () => {
+    const { host, shared, send, undo, shadows, repoOf, file } = await repo();
+    shared.script.push(use("u1", "bash", { command: "printf one > kept.txt" }), say("done"));
+    const a = await host.sessions.open();
+    await send(a, "do it");
+    const old = await repoOf(a.id);
+    // 一代用满之后开的会话
+    setSystemTime(new Date(Date.now() + ROTATE_MS + 24 * 60 * 60 * 1000));
+    try {
+      shared.script.push(use("u2", "bash", { command: "printf two > other.txt" }), say("done"));
+      const b = await host.sessions.open();
+      await send(b, "do it");
+      expect(await repoOf(b.id)).not.toBe(old);
+      expect((await shadows()).sort()).toEqual([old, await repoOf(b.id)].sort());
+    } finally {
+      setSystemTime();
+    }
+    // 旧会话照旧撤销得了
+    await host.sessions.open({ resume: a.id });
+    shared.answers.push("yes");
+    expect(plain(await undo())).toContain("Undid the last turn (1 file):");
+    expect(await readFile(file("kept.txt"), "utf8")).toBe("original\n");
+  }, 30_000);
 });

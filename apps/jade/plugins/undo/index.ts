@@ -8,7 +8,8 @@
 // undo@1：用户自己执行的命令（/sh）前后各拍一张，单独算一步撤销。
 // 认工具靠它注册时给的 meta，不认工具名：换掉提供文件工具的插件照样能撤销。
 // 快照目录按会话分（checkpoints/<会话 id>）：会话日志被核心清理掉之后（jade/core 的 keepSessionDays），它的快照也没用了，
-// 启动时（一天最多一次）在后台删掉，顺便把还留着的影子仓库里攒下的松散对象打包。
+// 启动时（一天最多一次）在后台删掉；共用的影子仓库（shadows/，按项目分代，见 snapshot.ts）没有会话再用时也删掉，
+// 顺便把还留着的影子仓库里攒下的松散对象打包。
 
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -17,7 +18,7 @@ import path from "node:path";
 import { definePlugin, type UI } from "@uncarved/jade-api";
 import type { Commands, Prompts, Undo } from "@uncarved/jade-api/services";
 import { Checkpoints, lastTurnChanges, safe, sha256, turnToolNames, type Checkpoint } from "./checkpoint.ts";
-import { packAt, snapshotsAt, type Change, type Snapshot, type Snapshots } from "./snapshot.ts";
+import { packAt, REPO_FILE, snapshotsAt, type Change, type Snapshot, type Snapshots } from "./snapshot.ts";
 import { dim, ok } from "./style.ts";
 
 /** 没有工作区快照（不在 git 仓库里、配置关掉了）时，shell 命令改了什么无从得知，撤销不了；这一轮跑过时提醒一句 */
@@ -63,7 +64,7 @@ const closing = new Map<string, Promise<void>>();
 
 const now = () => performance.timeOrigin + performance.now();
 /** 会话的工作区快照（子 Agent 的记在根会话里） */
-const snapshotsOf = (home: string, sessionId: string, cwd: string) => snapshotsAt(path.join(home, "checkpoints", safe(sessionId)), cwd);
+const snapshotsOf = (home: string, sessionId: string, cwd: string) => snapshotsAt(path.join(home, "checkpoints", safe(sessionId)), cwd, path.join(home, "shadows"));
 
 /** 根会话这一轮结束：拍过快照的话补上结束时的 tree。返回补拍完成 */
 function closeTurn(root: string): Promise<void> | undefined {
@@ -82,7 +83,7 @@ function closeTurn(root: string): Promise<void> | undefined {
 }
 
 /**
- * 整理快照目录：会话日志已经不在的目录删掉，其余的影子仓库打包。一天最多一次；作用域关闭时停下
+ * 整理快照目录：会话日志已经不在的目录删掉，没有会话再用的共用影子仓库删掉，其余的影子仓库打包。一天最多一次；作用域关闭时停下
  */
 async function tidy(home: string, signal: AbortSignal): Promise<void> {
   const mark = path.join(home, "state", "checkpoints-pruned");
@@ -92,14 +93,34 @@ async function tidy(home: string, signal: AbortSignal): Promise<void> {
   await writeFile(mark, "");
   const root = path.join(home, "checkpoints");
   const names = await readdir(root).catch(() => [] as string[]);
+  /** 还留着的会话用的共用影子仓库 */
+  const used = new Set<string>();
   for (const name of names) {
     if (signal.aborted) return;
     const dir = path.join(root, name);
     const info = await stat(dir).catch(() => undefined);
     if (!info?.isDirectory()) continue;
     const log = await stat(path.join(home, "sessions", `${name.toLowerCase()}.jsonl`)).catch(() => undefined);
-    if (!log && Date.now() - info.mtimeMs > ORPHAN_AFTER_MS) await rm(dir, { recursive: true, force: true });
-    else await packAt(dir).catch(() => {});
+    if (!log && Date.now() - info.mtimeMs > ORPHAN_AFTER_MS) {
+      await rm(dir, { recursive: true, force: true });
+      continue;
+    }
+    const repo = (await readFile(path.join(dir, REPO_FILE), "utf8").catch(() => "")).trim();
+    if (repo) used.add(repo);
+    // 0.5.4 及以前的会话自己的影子仓库
+    else await packAt(path.join(dir, "shadow", ".git")).catch(() => {});
+  }
+  const shadows = path.join(home, "shadows");
+  for (const name of await readdir(shadows).catch(() => [] as string[])) {
+    if (signal.aborted) return;
+    const dir = path.join(shadows, name);
+    if (used.has(name)) {
+      await packAt(path.join(dir, ".git")).catch(() => {});
+      continue;
+    }
+    // 刚建的可能还没有会话记下它（也包括别的进程正在建的临时目录）
+    const info = await stat(dir).catch(() => undefined);
+    if (info && Date.now() - info.mtimeMs > ORPHAN_AFTER_MS) await rm(dir, { recursive: true, force: true });
   }
 }
 

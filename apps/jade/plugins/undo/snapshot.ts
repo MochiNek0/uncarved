@@ -1,16 +1,20 @@
 // 工作区快照：shell 命令改了什么无从得知，所以每轮第一次跑命令之前给整个工作区拍一张快照，/undo 时把之后变了的文件恢复回去。
 //
-// 快照存在 $JADE_HOME 里的一个影子 git 仓库（<dir>/shadow/.git），工作区指向项目的仓库根目录：
-// 项目自己的 .git（暂存区、提交、stash）一点不碰。只在 git 仓库里做：要靠 .gitignore 跳过 node_modules 这类目录，
+// 快照存在 $JADE_HOME/shadows 里的影子 git 仓库，工作区指向项目的仓库根目录：项目自己的 .git（暂存区、提交、stash）一点不碰。
+// 影子仓库按项目（仓库根目录）共用，暂存区（index）按会话分（<会话目录>/index）：几个进程、几个会话同时拍快照不抢同一个 index.lock。
+// 新会话的暂存区先复制一份这个项目最近用过的，git 认得出没变的文件，不用每个都重新算哈希。
+// 共用的仓库只增不减，所以按代分：一代用 ROTATE_MS 之后，新会话开新的一代；旧的一代等用它的会话都被清理之后删掉（index.ts 的 tidy）。
+// 会话目录里的 repo 文件记着它用哪一代。0.5.4 及以前每个会话一个影子仓库（<会话目录>/shadow/.git），这样的会话照旧用它。只在 git 仓库里做：要靠 .gitignore 跳过 node_modules 这类目录，
 // 对象库借用项目的（alternates），已经提交过的内容不再存一份。被忽略的文件不在快照里，撤销不了。
 // 快照是 tree 对象，不建提交；哪一轮对应哪个 tree 记在 snapshots.json。
 // 一轮结束时再拍一张（after）：撤销时只动这一轮之内变了的文件，之后别人（用户的 /sh、手改）动过的不会被一起冲掉，而是先问。
-// 同一个影子仓库的操作在进程内排队：并行的子 Agent、/undo 都会用它，git 的 index.lock 不能并发。
-// 原样存的内容和项目仓库里的常常对不上（Windows 上 autocrlf 检出的 CRLF 文件），alternates 借不到，第一张快照会把整个工作区存一遍，
-// 一个文件一个松散对象；多了就打成一个包（pack）。
+// 同一个会话的操作在进程内排队：并行的子 Agent、/undo 都会用它，git 的 index.lock 不能并发。
+// 原样存的内容和项目仓库里的常常对不上（Windows 上 autocrlf 检出的 CRLF 文件），alternates 借不到，一代的第一张快照会把整个工作区存一遍
+// （7 万个文件的仓库要一分钟），一个文件一个松散对象；多了就打成一个包（pack）。
 
 import { execFile } from "node:child_process";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { copyFile, mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export interface Snapshot {
@@ -40,6 +44,10 @@ const FILE = "snapshots.json";
 const PACK_AT = 500;
 /** 一次 git 命令最多带这么多路径：Windows 的命令行长度有限 */
 const CHUNK = 100;
+/** 一代共用的影子仓库用多久：之后新会话开新的一代，旧的才删得掉 */
+export const ROTATE_MS = 30 * 24 * 60 * 60 * 1000;
+/** 会话目录里记着它用哪一代影子仓库的文件 */
+export const REPO_FILE = "repo";
 
 /** 影子仓库目录 → 排在最后的操作 */
 const queues = new Map<string, Promise<unknown>>();
@@ -56,27 +64,40 @@ function serial<T>(key: string, fn: () => Promise<T>): Promise<T> {
 
 /** 同一个目录共用一个实例：影子仓库只准备一次 */
 const instances = new Map<string, Snapshots>();
-/** dir：会话的快照目录；cwd：会话的工作目录 */
-export function snapshotsAt(dir: string, cwd: string): Snapshots {
+/** dir：会话的快照目录；cwd：会话的工作目录；shadows：放共用影子仓库的目录 */
+export function snapshotsAt(dir: string, cwd: string, shadows: string): Snapshots {
   const key = `${dir}|${cwd}`;
   let s = instances.get(key);
-  if (!s) instances.set(key, (s = new Snapshots(dir, cwd)));
+  if (!s) instances.set(key, (s = new Snapshots(dir, cwd, shadows)));
   return s;
 }
+
+interface Ready {
+  env: NodeJS.ProcessEnv;
+  root: string;
+  /** 影子仓库的 .git */
+  gitDir: string;
+  /** 共用的影子仓库里留给新会话复制的暂存区；旧的按会话的影子仓库没有 */
+  seed?: string;
+}
+
+const exists = (p: string) => stat(p).then(() => true, () => false);
 
 export class Snapshots {
   readonly #dir: string;
   readonly #cwd: string;
+  readonly #shadows: string;
   /** 影子仓库准备好之后的 git 环境；不在 git 仓库里（或没有 git）时 undefined */
-  #ready: Promise<{ env: NodeJS.ProcessEnv; root: string } | undefined> | undefined;
+  #ready: Promise<Ready | undefined> | undefined;
 
-  /** dir：这个会话的快照目录；cwd：会话的工作目录 */
-  constructor(dir: string, cwd: string) {
+  /** dir：这个会话的快照目录；cwd：会话的工作目录；shadows：放共用影子仓库的目录 */
+  constructor(dir: string, cwd: string, shadows: string) {
     this.#dir = dir;
     this.#cwd = cwd;
+    this.#shadows = shadows;
   }
 
-  #prepare(): Promise<{ env: NodeJS.ProcessEnv; root: string } | undefined> {
+  #prepare(): Promise<Ready | undefined> {
     return (this.#ready ??= (async () => {
       let root: string;
       let objects: string;
@@ -86,25 +107,39 @@ export class Snapshots {
       } catch {
         return undefined;
       }
-      const shadow = path.join(this.#dir, "shadow");
-      const gitDir = path.join(shadow, ".git");
-      const env: NodeJS.ProcessEnv = { ...process.env, GIT_DIR: gitDir, GIT_WORK_TREE: root };
-      delete env.GIT_INDEX_FILE;
-      try {
-        await readFile(path.join(gitDir, "HEAD"));
-      } catch {
-        await mkdir(shadow, { recursive: true });
-        await git(["init", "--quiet", shadow], { cwd: shadow });
-        // 原样存、原样取：不做换行转换，不跑 LFS 之类的 filter。info/attributes 比工作区里的 .gitattributes 优先
-        await mkdir(path.join(gitDir, "info"), { recursive: true });
-        await writeFile(path.join(gitDir, "info", "attributes"), "* -text -eol -filter -ident -working-tree-encoding\n");
-        await writeFile(path.join(gitDir, "objects", "info", "alternates"), `${objects.split(path.sep).join("/")}\n`);
-        for (const [k, v] of [["core.autocrlf", "false"], ["core.safecrlf", "false"], ["core.longpaths", "true"], ["gc.auto", "0"]]) {
-          await git(["config", k!, v!], { cwd: root, env });
-        }
-      }
-      return { env, root };
+      // 0.5.4 及以前开的会话：快照在它自己的影子仓库里
+      const legacy = path.join(this.#dir, "shadow", ".git");
+      if (await exists(path.join(legacy, "HEAD"))) return { env: gitEnv(legacy, root), root, gitDir: legacy };
+      const gitDir = path.join(await this.#repo(root, objects), ".git");
+      const index = path.join(this.#dir, "index");
+      const seed = path.join(gitDir, "index");
+      if (!(await exists(index))) await copyIndex(seed, index).catch(() => {});
+      return { env: { ...gitEnv(gitDir, root), GIT_INDEX_FILE: index }, root, gitDir, seed };
     })());
+  }
+
+  /** 这个会话用的那一代共用影子仓库：记过的接着用；没记过的用这个项目最新的一代，太旧或没有就开新的一代 */
+  async #repo(root: string, objects: string): Promise<string> {
+    const file = path.join(this.#dir, REPO_FILE);
+    const named = (await readFile(file, "utf8").catch(() => "")).trim();
+    if (named && (await exists(path.join(this.#shadows, named, ".git", "HEAD")))) return path.join(this.#shadows, named);
+    const key = createHash("sha256")
+      .update(process.platform === "win32" ? root.toLowerCase() : root)
+      .digest("hex")
+      .slice(0, 16);
+    /** 一代的目录名：项目的 key、开这一代的时间（36 进制毫秒） */
+    const newest = (await readdir(this.#shadows).catch(() => [] as string[]))
+      .filter((name) => name.startsWith(`${key}-`) && /^[0-9a-z]+$/.test(name.slice(key.length + 1)))
+      .map((name) => ({ name, at: parseInt(name.slice(key.length + 1), 36) }))
+      .filter((g) => g.at > Date.now() - ROTATE_MS)
+      .sort((a, b) => b.at - a.at)[0];
+    const name = newest?.name ?? `${key}-${Date.now().toString(36)}`;
+    // 先记下再建：整理时看得到这一代有人用
+    await mkdir(this.#dir, { recursive: true });
+    await writeFile(file, name);
+    const repo = path.join(this.#shadows, name);
+    if (!newest) await createShadow(repo, objects);
+    return repo;
   }
 
   #serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -122,7 +157,10 @@ export class Snapshots {
     await git(["add", "-A", "--ignore-errors", "."], { cwd: r.root, env: r.env }).catch(() => {
       // 有的文件加不进去（被别的程序锁着、嵌套的仓库）：其余的照样拍
     });
-    return (await git(["write-tree"], { cwd: r.root, env: r.env })).trim();
+    const tree = (await git(["write-tree"], { cwd: r.root, env: r.env })).trim();
+    // 留一份给这个项目之后开的会话
+    if (r.seed) await copyIndex(r.env.GIT_INDEX_FILE!, r.seed).catch(() => {});
+    return tree;
   }
 
   /**
@@ -195,7 +233,10 @@ export class Snapshots {
 
   /** 松散的对象多了就打包（见 packShadow） */
   pack(): Promise<void> {
-    return this.#serial(() => packShadow(this.#dir));
+    return this.#serial(async () => {
+      const r = await this.#prepare();
+      if (r) await packShadow(r.gitDir);
+    });
   }
 
   async #write(all: Snapshot[]): Promise<void> {
@@ -204,17 +245,64 @@ export class Snapshots {
   }
 }
 
-/** 和 Snapshots 的操作排在同一个队里给 dir 的影子仓库打包：dir 不是本进程开着的会话时（启动时整理旧目录）用 */
-export function packAt(dir: string): Promise<void> {
-  return serial(dir, () => packShadow(dir));
+/**
+ * 给影子仓库打包（gitDir 是它的 .git）：启动时整理用。
+ * 和别的进程、别的会话同时往同一个仓库里写也没关系：写对象、prune-packed 都不会弄丢别人刚写的对象
+ */
+export function packAt(gitDir: string): Promise<void> {
+  return serial(gitDir, () => packShadow(gitDir));
+}
+
+/** 影子仓库的 git 环境。GIT_INDEX_FILE 由调用方决定：继承来的不能用 */
+function gitEnv(gitDir: string, root: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_DIR: gitDir, GIT_WORK_TREE: root };
+  delete env.GIT_INDEX_FILE;
+  return env;
+}
+
+/** 建一代共用的影子仓库：先建在临时目录里再改名，同时启动的别的进程看不到建了一半的 */
+async function createShadow(repo: string, objects: string): Promise<void> {
+  const tmp = `${repo}.tmp-${randomUUID()}`;
+  await mkdir(tmp, { recursive: true });
+  await git(["init", "--quiet", tmp], { cwd: tmp });
+  const gitDir = path.join(tmp, ".git");
+  // 原样存、原样取：不做换行转换，不跑 LFS 之类的 filter。info/attributes 比工作区里的 .gitattributes 优先
+  await mkdir(path.join(gitDir, "info"), { recursive: true });
+  await writeFile(path.join(gitDir, "info", "attributes"), "* -text -eol -filter -ident -working-tree-encoding\n");
+  await writeFile(path.join(gitDir, "objects", "info", "alternates"), `${objects.split(path.sep).join("/")}\n`);
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_DIR: gitDir };
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  for (const [k, v] of [["core.autocrlf", "false"], ["core.safecrlf", "false"], ["core.longpaths", "true"], ["gc.auto", "0"]]) {
+    await git(["config", k!, v!], { cwd: tmp, env });
+  }
+  try {
+    await rename(tmp, repo);
+  } catch (err) {
+    // 别的进程先建好了：用它的
+    await rm(tmp, { recursive: true, force: true });
+    if (!(await exists(path.join(repo, ".git", "HEAD")))) throw err;
+  }
+}
+
+/** 复制暂存区：先写临时文件再改名，读的一方不会读到一半。修改时间跟着复制：git 靠它判断哪些条目要重新看内容（racy git） */
+async function copyIndex(from: string, to: string): Promise<void> {
+  const info = await stat(from);
+  const tmp = `${to}.${randomUUID()}.tmp`;
+  try {
+    await copyFile(from, tmp);
+    await utimes(tmp, info.atime, info.mtime);
+    await rename(tmp, to);
+  } finally {
+    await rm(tmp, { force: true });
+  }
 }
 
 /**
- * 影子仓库的松散对象到了 PACK_AT 个就把它们打成一个包，再删掉已经进了包的松散对象。
+ * 影子仓库（gitDir 是它的 .git）的松散对象到了 PACK_AT 个就把它们打成一个包，再删掉已经进了包的松散对象。
  * 直接按对象名打包，不从 ref 往下找：快照不建 ref，项目仓库搬走了（alternates 指向的目录不在了）也照样能打
  */
-async function packShadow(dir: string): Promise<void> {
-  const gitDir = path.join(dir, "shadow", ".git");
+async function packShadow(gitDir: string): Promise<void> {
   const objects = path.join(gitDir, "objects");
   const names: string[] = [];
   for (const sub of await readdir(objects).catch(() => [] as string[])) {
@@ -225,8 +313,8 @@ async function packShadow(dir: string): Promise<void> {
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_DIR: gitDir };
   delete env.GIT_WORK_TREE;
   delete env.GIT_INDEX_FILE;
-  await git(["pack-objects", "-q", path.join(objects, "pack", "pack")], { cwd: dir, env, input: `${names.join("\n")}\n` });
-  await git(["prune-packed", "-q"], { cwd: dir, env });
+  await git(["pack-objects", "-q", path.join(objects, "pack", "pack")], { cwd: gitDir, env, input: `${names.join("\n")}\n` });
+  await git(["prune-packed", "-q"], { cwd: gitDir, env });
 }
 
 function git(args: string[], opts: { cwd: string; env?: NodeJS.ProcessEnv; input?: string }): Promise<string> {
