@@ -8,7 +8,7 @@
   "optional": ["commands@1", "renderers@1", "ui@1", "cost@1"],
   "config": {
     "thresholdTokens": {
-      "description": "compact when the history reaches this many tokens (a number or e.g. \"120k\"); default: 80% of the model's context window, leaving room for the reply"
+      "description": "compact when the history reaches this many tokens (a number, e.g. \"120k\", or a share of the model's context window, e.g. \"70%\"); default: 40% of the model's context window, at least \"120k\" (or 80% of a smaller window)"
     },
     "trimTokens": {
       "description": "when the history passes this many tokens (well before compacting), clear old large tool output and keep only the recent part; default \"100k\", false turns it off"

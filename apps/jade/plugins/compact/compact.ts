@@ -149,10 +149,10 @@ export function estimateTokens(messages: Message[]): number {
 }
 
 /**
- * 默认的压缩阈值：窗口的 80%，并给一次回复的输出留出位置（Claude 默认 64000），但不低于窗口的一半
+ * 默认的压缩阈值：窗口的 40%，但不低于 120k；窗口小时这个下限不超过窗口的 80%
  */
-export function compactThreshold(window: number, replyTokens: number): number {
-  return Math.max(Math.floor(window * 0.5), Math.min(Math.floor(window * 0.8), window - replyTokens));
+export function compactThreshold(window: number): number {
+  return Math.max(Math.floor(window * 0.4), Math.min(120_000, Math.floor(window * 0.8)));
 }
 
 /** 服务端因为请求超出上下文窗口而拒绝的错误。各家的说法不同，按常见的措辞匹配 */
@@ -171,6 +171,15 @@ export function parseTokens(value: unknown): number | undefined {
   if (!m) return undefined;
   const n = Math.round(Number(m[1]) * (m[2]!.toLowerCase() === "k" ? 1000 : m[2]!.toLowerCase() === "m" ? 1_000_000 : 1));
   return n > 0 ? n : undefined;
+}
+
+/** "70%" → 0.7（大于 0、不超过 100%）；不是百分比时 undefined */
+export function parsePercent(value: unknown): number | undefined {
+  if (typeof value !== "string") return undefined;
+  const m = /^\s*(\d+(?:\.\d+)?)\s*%\s*$/.exec(value);
+  if (!m) return undefined;
+  const p = Number(m[1]);
+  return p > 0 && p <= 100 ? p / 100 : undefined;
 }
 
 const total = (u: Usage | undefined) => (u?.inputTokens === undefined ? undefined : u.inputTokens + (u.outputTokens ?? 0));

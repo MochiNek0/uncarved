@@ -25,7 +25,8 @@ describe("jade/cost", () => {
   });
 
   test("/cost adds up the session's usage per model; the running total is kept in the log", async () => {
-    const { host, shared, send } = await scriptedHost({ config: { "jade/cost": { prices: { s1: { input: 10, output: 20 } } } } });
+    // 阈值调高，免得第二次请求前压缩，把用量算进插件请求里
+    const { host, shared, send } = await scriptedHost({ config: { "jade/cost": { prices: { s1: { input: 10, output: 20 } } }, "jade/compact": { thresholdTokens: "1m" } } });
     const c: CommandContext = { signal: new AbortController().signal, ui: host.service<UI>("ui@1")!, sessions: host.sessions, print: () => {} };
     const cost = () => host.service<Commands>("commands@1")!.get("cost")!.command.run("", c);
     const s = await host.sessions.open();

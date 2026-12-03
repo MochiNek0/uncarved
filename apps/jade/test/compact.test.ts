@@ -7,7 +7,7 @@ import path from "node:path";
 import type { Block, Message } from "uncarved";
 import type { UI } from "../src/index.ts";
 import type { CommandContext, Commands, Renderers } from "@uncarved/jade-api/services";
-import { compactor, compactThreshold, DEFAULT_CACHE, DERIVED_KEY, estimateTokens, isContextOverflow, parseTokens, TRIMMED, trimPaysOff, type CompactState } from "../plugins/compact/compact.ts";
+import { compactor, compactThreshold, DEFAULT_CACHE, DERIVED_KEY, estimateTokens, isContextOverflow, parsePercent, parseTokens, TRIMMED, trimPaysOff, type CompactState } from "../plugins/compact/compact.ts";
 import { say, cleanup, scriptedHost, textOf, use } from "./scripted-ui.ts";
 import { plain as plainText } from "../plugins/tui/screen.ts";
 import type { Text } from "@uncarved/jade-api";
@@ -63,15 +63,23 @@ describe("jade/compact helpers", () => {
     expect(isContextOverflow(undefined)).toBe(false);
   });
 
-  test("the threshold leaves room for the reply; token counts in config", () => {
-    expect(compactThreshold(200_000, 64_000)).toBe(136_000);
-    expect(compactThreshold(200_000, 8_000)).toBe(160_000);
-    expect(compactThreshold(32_768, 32_000)).toBe(16_384);
+  test("the default threshold is 40% of the window, at least 120k (80% of a smaller window); token counts in config", () => {
+    expect(compactThreshold(1_000_000)).toBe(400_000);
+    expect(compactThreshold(200_000)).toBe(120_000);
+    expect(compactThreshold(128_000)).toBe(102_400);
+    expect(compactThreshold(32_768)).toBe(26_214);
     expect(parseTokens("120k")).toBe(120_000);
     expect(parseTokens(5000)).toBe(5000);
     expect(parseTokens("1.5m")).toBe(1_500_000);
     expect(parseTokens("lots")).toBeUndefined();
     expect(parseTokens(-1)).toBeUndefined();
+    expect(parseTokens("70%")).toBeUndefined();
+    expect(parsePercent("70%")).toBe(0.7);
+    expect(parsePercent(" 62.5 % ")).toBe(0.625);
+    expect(parsePercent("100%")).toBe(1);
+    expect(parsePercent("0%")).toBeUndefined();
+    expect(parsePercent("150%")).toBeUndefined();
+    expect(parsePercent("120k")).toBeUndefined();
   });
 });
 

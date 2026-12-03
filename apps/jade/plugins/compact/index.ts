@@ -4,13 +4,11 @@
 import type { LogEvent } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
 import type { Commands, Compact, Cost, Models, Renderers } from "@uncarved/jade-api/services";
-import { compactor, compactThreshold, DEFAULT_CACHE, isContextOverflow, parseTokens, type CachePrice } from "./compact.ts";
+import { compactor, compactThreshold, DEFAULT_CACHE, isContextOverflow, parsePercent, parseTokens, type CachePrice } from "./compact.ts";
 import { dim } from "./style.ts";
 
 /** 认不出窗口时的阈值 */
 const FALLBACK_THRESHOLD = 120_000;
-/** Claude 默认的回复上限，阈值要给它留出位置 */
-const ANTHROPIC_REPLY_TOKENS = 64_000;
 /** 总结要调用模型，比 hook 默认的 30 秒长 */
 const SUMMARY_TIMEOUT_MS = 300_000;
 /** 提前清理旧工具输出的默认点，和窗口大小无关 */
@@ -22,15 +20,17 @@ function trimAtFor(config: Record<string, unknown>): () => number {
   return () => n;
 }
 
-/** 自动压缩的阈值：配置的 thresholdTokens，否则按当前模型的上下文窗口算 */
+/** 自动压缩的阈值：配置的 thresholdTokens（token 数，或 "70%" 这样按当前模型窗口的比例），否则按当前模型的上下文窗口算 */
 function thresholdFor(config: Record<string, unknown>, models: Models): () => number {
   const configured = parseTokens(config.thresholdTokens);
+  const percent = parsePercent(config.thresholdTokens);
   return () => {
     if (configured) return configured;
     const m = models.current();
     // 别的模型插件可能不给窗口（或给错）
     if (!m || !(typeof m.contextWindow === "number" && m.contextWindow > 0)) return FALLBACK_THRESHOLD;
-    return compactThreshold(m.contextWindow, m.kind === "anthropic" ? ANTHROPIC_REPLY_TOKENS : 0);
+    if (percent) return Math.floor(m.contextWindow * percent);
+    return compactThreshold(m.contextWindow);
   };
 }
 
