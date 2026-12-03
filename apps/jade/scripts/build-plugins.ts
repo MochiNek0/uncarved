@@ -49,12 +49,14 @@ await Promise.all(writes);
 // - 按生产环境打包（process.env.NODE_ENV 固定为 "production"）：react 等不带开发版检查
 // - ink 的 devtools（只在 DEV=true 且装了 react-devtools-core 时才连接）换成空模块，否则会把 ws 整个打进来
 // - node 内置模块不打包
+// - uncarved（内核）不打包：插件和宿主要用同一份，ProviderError 等类的 instanceof 才成立
 const STUBS = /^(react-devtools-core|\.\/devtools\.js)$/;
 for (const file of vendors) {
   const result = await Bun.build({
     entrypoints: [file],
     target: "node",
     format: "esm",
+    external: ["uncarved"],
     minify: { syntax: true, whitespace: false, identifiers: false },
     define: { "process.env.NODE_ENV": '"production"' },
     plugins: [

@@ -432,7 +432,7 @@ export function providerInfo(env: Env = process.env): ProviderInfo {
  * JADE_VISION 是模型能不能看图片，见 visionFromEnv
  * JADE_FALLBACKS 是 Claude 被安全策略拒绝时要不要服务端换模型重试，见 fallbacksFromEnv
  * JADE_THINKING 是 Anthropic 格式的请求里带不带 thinking，见 thinkingFromEnv
- * 只导入用到的那个服务的包：Anthropic 的 SDK 加载要一百多毫秒，拖慢启动。
+ * 用到时才导入 provider（经 ./vendor.ts，构建后连同 SDK 是一个文件）：不在启动时加载。
  * headers 合并进每次请求（User-Agent 标明是 jade：有的服务按它在用量里区分客户端）
  */
 export async function providerFromEnv(env: Env = process.env, headers?: Record<string, string>): Promise<Provider> {
@@ -446,7 +446,7 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
   const toolResultImages = visionFromEnv(env);
   if (kind === "openai") {
     if (!env.OPENAI_API_KEY) throw new Error("OPENAI_API_KEY is required for the openai provider");
-    const { openaiResponsesProvider } = await import("@uncarved/provider-openai-responses");
+    const { openaiResponsesProvider } = await import("./vendor.ts");
     return openaiResponsesProvider({
       baseURL: env.OPENAI_BASE_URL ?? "https://api.openai.com/v1",
       apiKey: env.OPENAI_API_KEY,
@@ -463,7 +463,7 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
   if (kind === "openai-compat") {
     if (!env.OPENAI_COMPAT_BASE_URL) throw new Error("OPENAI_COMPAT_BASE_URL is required for the openai-compat provider");
     if (!env.OPENAI_COMPAT_MODEL) throw new Error("OPENAI_COMPAT_MODEL is required when OPENAI_COMPAT_BASE_URL is set");
-    const { openaiCompatProvider } = await import("@uncarved/provider-openai-compat");
+    const { openaiCompatProvider } = await import("./vendor.ts");
     return openaiCompatProvider({
       baseURL: env.OPENAI_COMPAT_BASE_URL,
       apiKey: env.OPENAI_COMPAT_API_KEY,
@@ -475,7 +475,7 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
       headers,
     });
   }
-  const { anthropicProvider } = await import("@uncarved/provider-anthropic");
+  const { anthropicProvider } = await import("./vendor.ts");
   // 地址和密钥从 env 取，不让 SDK 自己读 process.env：ctx.complete 指定的保存过的模型，env 不是 process.env
   return anthropicProvider({
     apiKey: env.ANTHROPIC_API_KEY,
