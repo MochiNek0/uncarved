@@ -402,11 +402,16 @@ public static class JadeComputer {
     // 列表的一行（资源管理器的文件）里还有每一列的单元格：行本身就代表这一项，里面的不再单列，免得名额被单元格占满
     var rows = new List<System.Windows.Rect>();
     var docs = new List<System.Windows.Rect>();
-    foreach (AutomationElement e in found)
-      if ((ControlType)e.GetCachedPropertyValue(AutomationElement.ControlTypeProperty) == ControlType.Document) {
-        var d = (System.Windows.Rect)e.GetCachedPropertyValue(AutomationElement.BoundingRectangleProperty);
-        if (!d.IsEmpty) docs.Add(d);
-      }
+    // 网页的列表项（论坛的一行帖子）里有链接时，行本身不列，列里面的链接：行的中心常常在标题和作者那行之间的空白上，点下去什么都不打开
+    var links = new List<System.Windows.Point>();
+    foreach (AutomationElement e in found) {
+      var ct = (ControlType)e.GetCachedPropertyValue(AutomationElement.ControlTypeProperty);
+      if (ct != ControlType.Document && ct != ControlType.Hyperlink) continue;
+      var d = (System.Windows.Rect)e.GetCachedPropertyValue(AutomationElement.BoundingRectangleProperty);
+      if (d.IsEmpty) continue;
+      if (ct == ControlType.Document) docs.Add(d);
+      else links.Add(new System.Windows.Point(d.X + d.Width / 2, d.Y + d.Height / 2));
+    }
     foreach (AutomationElement e in found) {
       if (n >= max) break;
       var r = (System.Windows.Rect)e.GetCachedPropertyValue(AutomationElement.BoundingRectangleProperty);
@@ -425,7 +430,12 @@ public static class JadeComputer {
       foreach (var row in rows) if (row.Contains(cx, cy)) { inRow = true; break; }
       if (inRow) continue;
       var type = (ControlType)e.GetCachedPropertyValue(AutomationElement.ControlTypeProperty);
-      if (type == ControlType.ListItem || type == ControlType.DataItem) rows.Add(r);
+      if (type == ControlType.ListItem || type == ControlType.DataItem) {
+        bool hasLink = false;
+        foreach (var l in links) if (r.Contains(l)) { hasLink = true; break; }
+        if (hasLink) continue;
+        rows.Add(r);
+      }
       string flags = "", value = "";
       var v = e.GetCachedPropertyValue(ValuePattern.ValueProperty, true) as string;
       if (v != null && !(bool)e.GetCachedPropertyValue(AutomationElement.IsPasswordProperty)) { value = v; flags += "v"; }
