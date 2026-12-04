@@ -538,7 +538,11 @@ public static class JadeComputer {
     if (cut) text = text.Substring(0, maxChars);
     // 读不到的：图片里的字（截图、海报；头像、图标这种小图不算），点了才出来的折叠内容（"展开全文"这类按钮）
     int images = 0;
-    var expanders = new List<string>();
+    // 每个展开按钮和它前面最近的一段文字（"名字\t前面的文字"一行一个）：前面那段没断（linux.sb 的长帖），藏着的字其实已经在 text 里，
+    // 网页只是在屏幕上截短了；子会话照"点了再读"去点就白费一轮，不点又不知道漏没漏（2026-12-04）
+    var expanders = new StringBuilder();
+    int expanderCount = 0;
+    string lastExpander = null;
     var scope = best ?? root;
     // 每张大图的名字和它前面最近的一段文字（"名字\t前面的文字"一行一个）：只说"有几张图"时，模型不知道点开的"展开全文"里多出来的就是一张图，
     // linux.sb 上又是右键、开新标签页看图，最后开了开发者工具（2026-12-04）。和 scroll 的 after 一样按界面上的先后找前面的文字，不管页面怎么组织
@@ -550,12 +554,19 @@ public static class JadeComputer {
       picCache.Add(AutomationElement.BoundingRectangleProperty);
       AutomationElementCollection found;
       using (picCache.Activate())
-        found = scope.FindAll(TreeScope.Descendants, new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image), new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)));
+        found = scope.FindAll(TreeScope.Descendants, new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image), new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+          new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button), new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink)));
       string lastText = "";
       foreach (AutomationElement e in found) {
         var n = ((string)e.GetCachedPropertyValue(AutomationElement.NameProperty) ?? "").Trim().Replace('\t', ' ').Replace('\n', ' ');
-        if ((ControlType)e.GetCachedPropertyValue(AutomationElement.ControlTypeProperty) == ControlType.Text) {
-          if (n.Length > 0) lastText = n.Length > 40 ? "…" + n.Substring(n.Length - 40) : n;
+        var type = (ControlType)e.GetCachedPropertyValue(AutomationElement.ControlTypeProperty);
+        if (type != ControlType.Image) {
+          if (n.Length > 0 && n.Length <= 12 && Expander.IsMatch(n)) {
+            // 按钮和它里面同名的文字控件是一个：前面的文字一样就只算一次
+            var line = n + "\t" + lastText;
+            if (line != lastExpander && expanderCount < EXPANDERS_LISTED) { expanders.Append(line).Append('\n'); expanderCount++; }
+            lastExpander = line;
+          } else if (type == ControlType.Text && n.Length > 0) lastText = n.Length > 40 ? "…" + n.Substring(n.Length - 40) : n;
           continue;
         }
         var r = (System.Windows.Rect)e.GetCachedPropertyValue(AutomationElement.BoundingRectangleProperty);
@@ -563,10 +574,15 @@ public static class JadeComputer {
         images++;
         if (images <= PICTURES_LISTED) pictures.Append(n.Length > 60 ? n.Substring(0, 60) + "…" : n).Append('\t').Append(lastText).Append('\n');
       }
-      var clickable = new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button), new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink), new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
-      foreach (AutomationElement e in scope.FindAll(TreeScope.Descendants, clickable)) {
-        var n = (e.Current.Name ?? "").Trim();
-        if (n.Length > 0 && n.Length <= 12 && Expander.IsMatch(n) && !expanders.Contains(n)) expanders.Add(n);
+    } catch (Exception) {}
+    // 页面还没滚到底（1）、到底了或滚不动（0）、不知道（-）：往下滚才加载的回复、评论不在 text 里，linux.sb 一帖 246 条回复只读到 1 条，
+    // 子会话没去滚（2026-12-04）。Chrome 的网页 document 有 ScrollPattern
+    string below = "-";
+    try {
+      object sp;
+      if (best != null && best.TryGetCurrentPattern(ScrollPattern.Pattern, out sp)) {
+        var s = ((ScrollPattern)sp).Current;
+        below = s.VerticallyScrollable && s.VerticalScrollPercent >= 0 && s.VerticalScrollPercent < 99 ? "1" : "0";
       }
     } catch (Exception) {}
     // 标题够长的链接和它的网址（"标题\t网址"一行一个）：整页的文字里没有网址，linux.sb 上子会话照着标题猜帖子编号，打开了 404 和别的帖子
@@ -586,8 +602,10 @@ public static class JadeComputer {
         links.Append(n.Replace('\t', ' ').Replace('\n', ' ')).Append('\t').Append(u).Append('\n');
       }
     } catch (Exception) {}
-    return "OK " + (cut ? "1" : "0") + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(text)) + " " + images + " " + B64(string.Join("\n", expanders)) + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(links.ToString())) + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(pictures.ToString()));
+    return "OK " + (cut ? "1" : "0") + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(text)) + " " + images + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(expanders.ToString())) + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(links.ToString())) + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(pictures.ToString())) + " " + below;
   }
+  // read 列出的展开按钮最多这么多个（每条评论下面都有一个时）
+  const int EXPANDERS_LISTED = 10;
   // 链接的名字至少这么长才列（帖子、文章的标题；"首页""2""用户名"这种不列），网址加名字最多这么多个字符
   const int LINK_MIN = 8, LINK_CHARS = 6000;
   // read 列出的大图最多这么多张（名字和前面的文字），再多的只算个数

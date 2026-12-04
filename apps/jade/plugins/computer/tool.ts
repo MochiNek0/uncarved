@@ -126,6 +126,29 @@ function pictureList(pictures: readonly { name: string; before: string }[], tota
   );
 }
 
+/**
+ * read 的折叠提示：每个展开按钮在哪段文字后面，那段断没断。linux.sb 的长帖只是在屏幕上截短，"展开全文"前面就是正文最后一句，
+ * 藏着的字已经在整页的文字里；只说"点了再读"时，子会话要么白点一轮，要么不知道漏没漏（2026-12-04）
+ */
+function expanderNote(expanders: readonly { name: string; before: string }[]): string {
+  if (!expanders.length) return "";
+  const lines = expanders.map((x, i) => {
+    // 前面的文字太长时 windows.ts 只留结尾、前面加 "…"：去掉，模型照抄给 scroll 的 after 时才对得上
+    const before = x.before.replace(/^…/, "");
+    const cut = /(…|\.{2,}|⋯)\s*$/.test(before);
+    return (
+      `${i + 1}. ${JSON.stringify(x.name)}${before ? ` after ${JSON.stringify(before)}` : ""}: ` +
+      (cut || !before
+        ? "the text before it breaks off, so the rest is hidden: click it and read again if it matters"
+        : "the text before it ends whole, so the page most likely only shortens it on screen and it is already all in this text: no need to click")
+    );
+  });
+  return (
+    `The page has collapsed parts, in page order:\n${lines.join("\n")}\n` +
+    "To click one that is not in the element list, scroll with to: its name and after: the text before it first."
+  );
+}
+
 /** read 整页文字那段的开头，elideOldReads 据此认出它 */
 const PAGE_HEAD = "All the text of the page";
 /** read 结果里链接那段的开头 */
@@ -1241,21 +1264,24 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         // 网页里的图片、头像在文字里是 U+FFFC（一页几十个，各占一行）：去掉，连着的空行并成一个
         const text = page?.text.replace(/\uFFFC/g, "").replace(/\n[ \t]*(?:\n[ \t]*)+/g, "\n").trim();
         if (page && text) {
-          const ex = page.expanders ?? [];
           const notes = [
             // 微信公众号文章里 X 帖子的截图、产品图上的字只在图里（2026-12-04 对比 OCR 版本时只缺这些）
             page.images
               ? `The page has ${page.images} picture${page.images > 1 ? "s" : ""} (screenshots, posters): text inside pictures is not in this text; look at them on screen if they matter.` + pictureList(page.pictures ?? [], page.images)
               : "",
-            ex.length
-              ? `The page has collapsed parts (${ex.slice(0, 3).map((n) => JSON.stringify(n)).join(", ")}): click ${ex.length > 1 ? "them" : "it"} and read again if the hidden part matters ` +
-                `(if one is not in the element list, scroll with to: ${JSON.stringify(ex[0])} first).`
+            expanderNote(page.expanders ?? []),
+            // linux.sb 一帖 246 条回复，read 只拿到 1 条：其余往下滚才加载，子会话没去滚（2026-12-04）。给出一步就能做的办法
+            page.below
+              ? "The page is not scrolled to the bottom: replies, comments or items that load only when scrolled to are not in this text yet. " +
+                'If you need them, end an actions list with {"action": "key", "keys": "end"}, {"action": "wait", "ms": 2000}, {"action": "read"}. ' +
+                "Repeat while new text appears and you still need more."
               : "",
           ].filter(Boolean);
           const head =
             `${PAGE_HEAD}${title ? ` ${JSON.stringify(title.slice(0, 80))}` : ""}, top to bottom, including what is scrolled out of view` +
             (page.truncated ? ` (only the first ${MAX_READ_CHARS} characters: there is more after the end)` : "") +
-            ". Content that loads only when scrolled to is not in it. Nothing was clicked or scrolled; element numbers are those of the latest list." +
+            (page.below === undefined ? ". Content that loads only when scrolled to is not in it" : "") +
+            ". Nothing was clicked or scrolled; element numbers are those of the latest list." +
             (notes.length ? `\n${notes.join("\n")}` : "") +
             `\nOnly your latest ${KEEP_READS} page texts stay in view: before reading another page, write what you need from this one in "Noted:" lines.` +
             "\nThe text:";

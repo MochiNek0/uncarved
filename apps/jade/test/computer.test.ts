@@ -15,7 +15,7 @@ import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: string[]; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing" };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string }[]; below?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing" };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -1369,11 +1369,25 @@ describe("read picks the cheap way first", () => {
 
 describe("read says what the page text leaves out", () => {
   test("pictures and collapsed parts are pointed out before the text", async () => {
-    const { run } = setup({ page: { text: "body", truncated: false, images: 3, expanders: ["展开全文"] } });
+    const { run } = setup({ page: { text: "body", truncated: false, images: 3, expanders: [{ name: "展开全文", before: "说到一半…" }] } });
     const t = firstText(await run({ action: "read" }));
     expect(t).toContain("3 pictures");
-    expect(t).toContain('collapsed parts ("展开全文")');
+    expect(t).toContain('1. "展开全文" after "说到一半…": the text before it breaks off');
     expect(t.endsWith("The text:\nbody")).toBe(true);
+  });
+  test("a collapsed part after a finished sentence is said to be already in the text", async () => {
+    const expanders = [{ name: "展开全文", before: "…我们接下来到底该何去何从呢？" }];
+    const t = firstText(await setup({ page: { text: "body", truncated: false, expanders } }).run({ action: "read" }));
+    expect(t).toContain('1. "展开全文" after "我们接下来到底该何去何从呢？": the text before it ends whole');
+    expect(t).toContain("no need to click");
+  });
+  test("a page not scrolled to the bottom says how to load the rest", async () => {
+    const t = firstText(await setup({ page: { text: "body", truncated: false, below: true } }).run({ action: "read" }));
+    expect(t).toContain("not scrolled to the bottom");
+    expect(t).toContain('{"action": "key", "keys": "end"}');
+    expect(t).not.toContain("Content that loads only when scrolled to");
+    const end = firstText(await setup({ page: { text: "body", truncated: false, below: false } }).run({ action: "read" }));
+    expect(end).not.toContain("scrolled to");
   });
   test("pictures are listed with the text before each, and how to look at one", async () => {
     const pictures = [{ name: "paste-20261204-113410.webp", before: "看看这里呢" }, { name: "", before: "有没有人知道咋回事" }];
