@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, computerTool, pageLoading, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, type Look } from "../plugins/computer/tool.ts";
+import { blind, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type Element, type Rect, type Settled } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
@@ -15,13 +15,14 @@ import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; ocr?: OcrLine[]; window?: Rect; refuseClick?: string };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: string[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
   /** 每次等界面：min max change */
   const settles: string[] = [];
   let clicked = false;
+  let scrolled = 0;
   const driver: Driver = {
     async screenshot(maxSide, _signal, quality) {
       calls.push(`shot ${maxSide}${quality ? ` q${quality}` : ""}`);
@@ -49,6 +50,7 @@ function fakeDriver(opts: Opts = {}) {
     },
     async scroll(x, y, n) {
       calls.push(`scroll ${x} ${y} ${n}`);
+      scrolled++;
     },
     async scrollTo(x, y, to) {
       if (opts.scrollToFails) throw new Error("there is nothing that scrolls up and down at that point");
@@ -78,6 +80,14 @@ function fakeDriver(opts: Opts = {}) {
           },
         }
       : {}),
+    ...(opts.page !== undefined
+      ? {
+          async page(maxChars: number) {
+            calls.push(`page ${maxChars}`);
+            return opts.page ?? undefined;
+          },
+        }
+      : {}),
     ...(opts.window
       ? {
           async window() {
@@ -85,10 +95,11 @@ function fakeDriver(opts: Opts = {}) {
           },
         }
       : {}),
-    ...(opts.ocr
+    ...(opts.ocr || opts.ocrScreens
       ? {
           async ocr() {
             calls.push("ocr");
+            if (opts.ocrScreens) return opts.ocrScreens[Math.min(scrolled, opts.ocrScreens.length - 1)]!;
             return opts.ocr ?? [];
           },
         }
@@ -1211,6 +1222,42 @@ return out.join(",");`,
   });
 });
 
+describe("read", () => {
+  test("gives the whole page's text without a screenshot or any input", async () => {
+    const { calls, run } = setup({ title: "Post - Forum", page: { text: "Title\nFirst paragraph\nReply 1", truncated: false } });
+    const r = await run({ action: "read" });
+    expect(r.isError).toBeFalsy();
+    expect(calls).toEqual(["page 20000"]);
+    const t = allText(r);
+    expect(t).toContain('"Post - Forum"');
+    expect(t).toContain("including what is scrolled out of view");
+    expect(t).not.toContain("there is more");
+    expect(t.endsWith("Title\nFirst paragraph\nReply 1")).toBe(true);
+    expect(typeof r.content !== "string" && r.content.every((b) => b.kind === "text" && b.trust === "untrusted")).toBe(true);
+  });
+
+  test("drops the placeholders for images and the empty lines they leave", async () => {
+    const { run } = setup({ page: { text: "Title\n￼\n￼\nnaihe\n\n\nBody ￼ text", truncated: false } });
+    expect(allText(await run({ action: "read" })).endsWith("Title\nnaihe\nBody  text")).toBe(true);
+  });
+
+  test("says when the text was cut off", async () => {
+    const { run } = setup({ page: { text: "a".repeat(10), truncated: true } });
+    expect(allText(await run({ action: "read" }))).toContain("there is more after the end");
+  });
+
+  test("an empty window or a driver without it is an error that points back to the screenshot", async () => {
+    expect((await setup({ page: null }).run({ action: "read" })).isError).toBe(true);
+    const none = await setup().run({ action: "read" });
+    expect(none.isError).toBe(true);
+    expect(firstText(none)).toContain("not available");
+  });
+
+  test("is explained to the reviewer as reading, with nothing clicked", () => {
+    expect(explainSteps({ action: "read" }, undefined)).toContain("Read all the text of the page");
+  });
+});
+
 describe("pageLoading", () => {
   const doc: Element = { role: "document", name: "Page", x: 0, y: 200, width: 2560, height: 1200 };
   const stop: Element = { role: "button", name: "停止", x: 100, y: 100, width: 60, height: 60 };
@@ -1222,5 +1269,106 @@ describe("pageLoading", () => {
     expect(pageLoading([{ ...stop, name: "重新加载" }, doc])).toBe(false);
     expect(pageLoading([{ ...stop, name: "Stop", y: 1300 }, doc])).toBe(false);
     expect(pageLoading([stop])).toBe(false);
+  });
+});
+
+describe("reading by scrolling", () => {
+  test("stitch joins screens on their overlap, and marks where they do not overlap", () => {
+    expect(stitch(["a", "b", "c"], ["b", "c", "d", "e"], true)).toEqual(["a", "b", "c", "d", "e"]);
+    expect(stitch(["c", "d"], ["a", "b", "c"], false)).toEqual(["a", "b", "c", "d"]);
+    expect(stitch(["a"], ["x"], true)).toEqual(["a", READ_GAP, "x"]);
+    expect(stitch(["x"], ["a"], false)).toEqual(["a", READ_GAP, "x"]);
+    // OCR reads punctuation and spaces differently each time
+    expect(stitch(["好的，明天见"], ["好的,明天 见", "嗯"], true)).toEqual(["好的，明天见", "嗯"]);
+  });
+
+  test("movingRows drops what stayed in place (a side list) and keeps what moved", () => {
+    const prev = [{ text: "Chats", y: 10 }, { text: "hi", y: 300 }];
+    const cur = [{ text: "Chats", y: 10 }, { text: "hi", y: 400 }, { text: "older", y: 300 }];
+    expect(movingRows(prev, cur)).toEqual([[{ text: "hi", y: 300 }], [{ text: "hi", y: 400 }, { text: "older", y: 300 }]]);
+  });
+
+  const line = (text: string, y: number): OcrLine => ({ text, x: 600, y, width: 300, height: 30 });
+  const side = line("会话列表", 100);
+  test("scrolls up a screen at a time, joins what it read, and stops when nothing moves any more", async () => {
+    const screens = [
+      [side, line("消息三", 400), line("消息四", 500)],
+      [side, line("消息二", 400), line("消息三", 500)],
+      [side, line("消息一", 400), line("消息二", 500)],
+      [side, line("消息一", 400), line("消息二", 500)],
+    ];
+    const { calls, run } = setup({ ocrScreens: screens });
+    await run({ action: "screenshot" });
+    const r = await run({ action: "read", x: 400, y: 250, amount: -10 });
+    expect(r.isError).toBeFalsy();
+    const t = firstText(r);
+    expect(t).toContain("Read 3 screens by scrolling up");
+    expect(t).toContain("reached the top");
+    expect(t.endsWith("消息一\n消息二\n消息三\n消息四")).toBe(true);
+    expect(t).not.toContain("会话列表");
+    expect(calls.filter((c) => c.startsWith("scroll"))).toEqual(["scroll 800 500 -3", "scroll 800 500 -3", "scroll 800 500 -3"]);
+  });
+
+  test("reads downward without amount, and needs OCR", async () => {
+    const { run } = setup({ ocrScreens: [[line("a", 400)]] });
+    await run({ action: "screenshot" });
+    expect(firstText(await run({ action: "read", x: 1, y: 1 }))).toContain("by scrolling down");
+    expect((await run({ action: "read", x: 1, y: 1, amount: 1.5 })).isError).toBe(true);
+    const plain = setup();
+    await plain.run({ action: "screenshot" });
+    expect(firstText(await plain.run({ action: "read", x: 1, y: 1, amount: 3 }))).toContain("needs OCR");
+  });
+
+  test("is explained to the reviewer as scrolling and reading", () => {
+    expect(explainSteps({ action: "read", x: 5, y: 6, amount: -4 }, undefined)).toContain("Read 4 screens of (5, 6) in the active window by scrolling it up");
+  });
+});
+
+describe("read picks the cheap way first", () => {
+  const line = (text: string, y: number): OcrLine => ({ text, x: 600, y, width: 300, height: 30 });
+  test("with a place, a window whose text can be read whole is read whole, without scrolling", async () => {
+    const { calls, run } = setup({ page: { text: "whole page", truncated: false }, ocrScreens: [[line("a", 400)]] });
+    await run({ action: "screenshot" });
+    const r = await run({ action: "read", x: 400, y: 250, amount: 6 });
+    expect(firstText(r)).toContain("whole page");
+    expect(calls.some((c) => c.startsWith("scroll"))).toBe(false);
+  });
+
+  test("scrolls back and uses fewer notches when two screens do not overlap", async () => {
+    // screens by scroll count: 0 start, 1 too far (no overlap), 2 back at start, 3 one notch on, 4 end
+    const screens = [[line("一", 400), line("二", 500)], [line("五", 400), line("六", 500)], [line("一", 400), line("二", 500)], [line("二", 400), line("三", 500)], [line("二", 400), line("三", 500)]];
+    const { calls, run } = setup({ page: null, ocrScreens: screens });
+    await run({ action: "screenshot" });
+    const r = await run({ action: "read", x: 400, y: 250, amount: 5 });
+    expect(firstText(r).endsWith("一\n二\n三")).toBe(true);
+    expect(firstText(r)).not.toContain("五");
+    expect(calls.filter((c) => c.startsWith("scroll"))).toEqual(["scroll 800 500 3", "scroll 800 500 -3", "scroll 800 500 1", "scroll 800 500 1"]);
+  });
+
+  test("ends an actions list: the steps run, then the whole page is read", async () => {
+    const { calls, run } = setup({ elements: FORM, page: { text: "the post", truncated: false } });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "click", element: 3 }, { action: "read" }] });
+    expect(r.isError).toBeFalsy();
+    expect(allText(r)).toContain("Done: clicked");
+    expect(allText(r)).toContain("the post");
+    expect(calls.indexOf("page 20000")).toBeGreaterThan(calls.findIndex((c) => c.startsWith("click")));
+    expect((await run({ actions: [{ action: "read" }, { action: "click", element: 3 }] })).isError).toBe(true);
+    expect((await run({ actions: [{ action: "click", element: 3 }, { action: "read", x: 1, y: 1 }] })).isError).toBe(true);
+  });
+});
+
+describe("read says what the page text leaves out", () => {
+  test("pictures and collapsed parts are pointed out before the text", async () => {
+    const { run } = setup({ page: { text: "body", truncated: false, images: 3, expanders: ["展开全文"] } });
+    const t = firstText(await run({ action: "read" }));
+    expect(t).toContain("3 pictures");
+    expect(t).toContain('collapsed parts ("展开全文")');
+    expect(t.endsWith("The text:\nbody")).toBe(true);
+  });
+  test("a plain page gets no notes", async () => {
+    const t = firstText(await setup({ page: { text: "body", truncated: false } }).run({ action: "read" }));
+    expect(t).not.toContain("picture");
+    expect(t).not.toContain("collapsed");
   });
 });

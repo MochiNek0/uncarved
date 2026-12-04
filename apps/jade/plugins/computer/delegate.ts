@@ -105,7 +105,8 @@ export const systemPrompt = (p: Platform = "windows") =>
   "The tool already waits after every step until the window stops changing; add a wait only after starting an app or loading a page. " +
   "The task comes with a screenshot and the element list of the screen as it is now: act on it right away instead of taking another screenshot first. " +
   "Prefer element numbers from the list over coordinates. " +
-  "To read text, use the screenshot, the element list and the text after it; never copy and paste to read or check text: " +
+  "To read text, use the screenshot, the element list and the text after it; to read a whole page, article or post with its replies, use the computer action read, which gives all of its text at once (in a chat app, give it the message area and how many screens to read: negative for earlier messages); " +
+  "never copy and paste to read or check text: " +
   "the clipboard is the user's, and pasting it can put their private text into a message box. " +
   `Only your latest ${KEEP_LOOKS === 2 ? "two" : KEEP_LOOKS} screenshots and element lists stay in view; older ones are removed, and your thinking from earlier turns is not kept. ` +
   "For your recent screens the text they showed stays, after \"the text that screen showed\": read it there instead of going back to that screen. " +

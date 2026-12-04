@@ -46,6 +46,51 @@ const DOC_CHARS = 200;
  */
 const MAX_TEXT_CHARS = 1500;
 const TEXT_HEAD = "Text in the window, top to bottom (to read; not clickable by number):";
+/** read 滚着读（读不到文字的窗口）：最多读这么多屏，每次滚这么多格（比一屏少，前后两屏有重叠才拼得上） */
+const MAX_READ_SCREENS = 15;
+const READ_SCROLL_NOTCHES = 3;
+/** 滚着读没给 amount 时读几屏（往下） */
+const READ_DEFAULT_SCREENS = 10;
+/** 拼不上（两屏之间没有重叠，可能漏了一截）的地方放这一行 */
+export const READ_GAP = "[…]";
+
+/** OCR 读到的一行：字和它在屏幕上的高度（物理像素） */
+export interface ReadRow {
+  text: string;
+  y: number;
+}
+/** 比较两屏的行时不看空白和标点：同一行 OCR 两次，标点、空格常常不一样 */
+const rowKey = (t: string) => t.replace(/[\s\p{P}]/gu, "");
+
+/**
+ * 滚动前后两屏里会动的行：两屏都有、字一样、位置也没变（差不到 4 像素）的是不随滚动走的东西（微信左边的会话列表、标题栏），去掉
+ */
+export function movingRows(prev: readonly ReadRow[], cur: readonly ReadRow[]): [ReadRow[], ReadRow[]] {
+  const still = (r: ReadRow, other: readonly ReadRow[]) => other.some((o) => rowKey(o.text) === rowKey(r.text) && Math.abs(o.y - r.y) < 4);
+  return [prev.filter((r) => !still(r, cur)), cur.filter((r) => !still(r, prev))];
+}
+
+/** stitch 用的重叠有几行（0：拼不上） */
+export function overlap(acc: readonly string[], next: readonly string[], down: boolean): number {
+  const a = acc.map(rowKey), b = next.map(rowKey);
+  let k = Math.min(a.length, b.length);
+  for (; k > 0; k--) {
+    const ok = down ? a.slice(a.length - k).every((t, i) => t === b[i]) : b.slice(b.length - k).every((t, i) => t === a[i]);
+    if (ok) break;
+  }
+  return k;
+}
+
+/**
+ * 把新的一屏（next，从上到下）拼进已经读到的（acc，从上到下）。往下滚时新的在下面：acc 的末尾和 next 的开头重叠；
+ * 往上滚时新的在上面：next 的末尾和 acc 的开头重叠。取最长的重叠；没有重叠时中间放 READ_GAP
+ */
+export function stitch(acc: readonly string[], next: readonly string[], down: boolean): string[] {
+  const k = overlap(acc, next, down);
+  if (down) return k ? [...acc, ...next.slice(k)] : [...acc, READ_GAP, ...next];
+  return k ? [...next.slice(0, next.length - k), ...acc] : [...next, READ_GAP, ...acc];
+}
+
 /**
  * 截图前最多等浏览器加载这么久。linux.sb 上点"新帖子"后截到的还是旧页面（服务器慢，Chrome 一直显示旧页），
  * 子会话以为没点上，接着点"热议"，结果落在了"新帖子"
@@ -63,6 +108,11 @@ export function pageLoading(elements: readonly Element[]): boolean {
   if (!doc) return false;
   return elements.some((e) => e.role === "button" && STOP_NAMES.has(e.name.trim().toLowerCase()) && e.y + e.height <= doc.y + 1);
 }
+/**
+ * read 最多给这么多个字符（中文约 1 字 1 token）。linux.sb 的子会话一次滚 5×8 格只看到最后一屏，
+ * 两篇帖子用了 30 轮还没读全；read 一次拿到整页的字
+ */
+const MAX_READ_CHARS = 20_000;
 /**
  * 只做了一步的调用之后，附在结果里的提醒。主会话交任务时常写"一次点一个""每点一下页面可能会变""报告每一步之后的样子"，
  * deepseek 照任务原文做，压过系统提示词和任务末尾的 HOW_TO_WORK（评测台 numbers 6 次里 2 次一次点一个圆圈，12 轮）。
@@ -432,7 +482,7 @@ export function ocrElements(lines: readonly OcrLine[]): Element[] {
 }
 
 const STEP_PROPERTIES = {
-  action: { type: "string", enum: [...STEPS] },
+  action: { type: "string", enum: [...STEPS, "read"] },
   x: { type: "integer", description: "click, select, scroll, move and drag (where it starts): x in the latest screenshot" },
   y: { type: "integer", description: "click, select, scroll, move and drag (where it starts): y in the latest screenshot" },
   element: { type: "integer", description: "click, select, scroll, move and drag (where it starts): the number of an element in the latest list, instead of x and y" },
@@ -452,6 +502,9 @@ const STEP_PROPERTIES = {
 /** 检查一步的参数；不对时返回错误说明 */
 function check(s: Step): Op | string {
   switch (s.action) {
+    // 列表最后的 read 在 execute 里拿掉了，剩下的在中间
+    case "read":
+      return "read can only be the last step of an actions list";
     case "click": {
       const clicks = s.clicks ?? 1;
       const button = s.button ?? "left";
@@ -628,6 +681,15 @@ const named = (e: Element) => `${e.role}${e.name.trim() ? ` ${JSON.stringify(e.n
  */
 export function explainSteps(input: unknown, view: Look | undefined): string {
   const i = (input ?? {}) as Input;
+  if (i.action === "read") {
+    const where = view?.title ? ` in the window ${JSON.stringify(view.title.slice(0, 80))}` : " in the active window";
+    if (i.element !== undefined || i.x !== undefined || i.y !== undefined) {
+      const at = i.element !== undefined ? (view?.elements[i.element - 1] ? `[${i.element}] ${named(view.elements[i.element - 1]!)}` : `element [${i.element}]`) : `(${i.x}, ${i.y})`;
+      const n = Math.abs(i.amount ?? 0);
+      return `Read ${n} screen${n === 1 ? "" : "s"} of ${at}${where} by scrolling it ${(i.amount ?? 0) > 0 ? "down" : "up"} and reading each screen (OCR; the text is sent to the model provider). Nothing is clicked or typed.`;
+    }
+    return `Read all the text of the page or document${where}, including what is scrolled out of view (it is sent to the model provider). Nothing is clicked or typed.`;
+  }
   if (typeof i.code === "string") {
     const where = view?.title ? ` in the window ${JSON.stringify(view.title.slice(0, 80))}` : "";
     return [`Run this script${where}${i.title ? ` (${JSON.stringify(String(i.title).slice(0, 80))})` : ""}. It can read the screen's controls and text and click, type, press keys and scroll; it cannot reach files, the network or other programs:`, i.code, "Then take a screenshot."].join("\n");
@@ -672,6 +734,8 @@ export function explainSteps(input: unknown, view: Look | undefined): string {
         return `press ${s.keys ?? "?"}`;
       case "wait":
         return `wait up to ${s.ms} ms`;
+      case "read":
+        return "read all the text of the page (it is sent to the model provider)";
     }
     return String(s.action);
   };
@@ -1072,6 +1136,114 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
   });
 
   /** 跑一段脚本，做完截一张图交回，前面是脚本做了的步骤、log 和返回值 */
+  /**
+   * read：没给位置时读前台窗口整页的文字（d.page），不截图（屏幕没变，编号照旧用上一张的）。
+   * 给了位置（element 或 x、y）和 amount（几屏，正数往下）时滚着读：读不到文字的窗口（微信）每屏 OCR 一次，拼起来
+   */
+  async function readPage(input: Input, signal: AbortSignal): Promise<ToolResult> {
+    const d = opts.driver();
+    const stopped = { content: "The user stopped computer use (moved the mouse to the top-left corner of a screen). Do not use this tool again unless the user asks; tell them what you did so far.", isError: true };
+    const place = input.element !== undefined || input.x !== undefined || input.y !== undefined;
+    try {
+      // 先读整页：给了位置也先试（模型常顺手带上网页的 element；微信的文章窗口也是 document），读到了就不滚着 OCR
+      if (d.page) {
+        const title = (await d.title(signal)).trim();
+        const page = await d.page(MAX_READ_CHARS, signal);
+        // 网页里的图片、头像在文字里是 U+FFFC（一页几十个，各占一行）：去掉，连着的空行并成一个
+        const text = page?.text.replace(/\uFFFC/g, "").replace(/\n[ \t]*(?:\n[ \t]*)+/g, "\n").trim();
+        if (page && text) {
+          const ex = page.expanders ?? [];
+          const notes = [
+            // 微信公众号文章里 X 帖子的截图、产品图上的字只在图里（2026-12-04 对比 OCR 版本时只缺这些）
+            page.images ? `The page has ${page.images} picture${page.images > 1 ? "s" : ""} (screenshots, posters): text inside pictures is not in this text; look at them on screen if they matter.` : "",
+            ex.length ? `The page has collapsed parts (${ex.slice(0, 3).map((n) => JSON.stringify(n)).join(", ")}): click ${ex.length > 1 ? "them" : "it"} and read again if the hidden part matters.` : "",
+          ].filter(Boolean);
+          const head =
+            `All the text of the page${title ? ` ${JSON.stringify(title.slice(0, 80))}` : ""}, top to bottom, including what is scrolled out of view` +
+            (page.truncated ? ` (only the first ${MAX_READ_CHARS} characters: there is more after the end)` : "") +
+            ". Content that loads only when scrolled to is not in it. Nothing was clicked or scrolled; element numbers are those of the latest list." +
+            (notes.length ? `\n${notes.join("\n")}` : "") +
+            "\nThe text:";
+          return { content: [{ kind: "text", text: `${head}\n${text}`, origin: { by: "tool", name: "computer" }, trust: "untrusted" }] };
+        }
+      }
+      if (place) return await scrollRead(d, input, signal);
+      if (d.ocr) {
+        return { content: "There is no text to read in this window directly. For a window like this (a chat app), give read the element or x, y of the area to read and amount (screens to read; negative reads upward, e.g. -5 for earlier messages).", isError: true };
+      }
+      return { content: d.page ? "There is no text to read in the active window: read the screenshot instead." : "read is not available on this system: scroll and read the text that comes with each screenshot instead.", isError: true };
+    } catch (err) {
+      signal.throwIfAborted();
+      if (err instanceof StoppedError) return stopped;
+      return { content: `read failed: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+    }
+  }
+
+  /** 滚着读：每屏 OCR（readText），不随滚动走的行去掉，按重叠拼起来；滚不动了（这一屏和上一屏一样）就停 */
+  async function scrollRead(d: Driver, input: Input, signal: AbortSignal): Promise<ToolResult> {
+    if (!d.ocr) return { content: "read with a place needs OCR, which this system does not have: scroll and read the screenshots instead.", isError: true };
+    const amount = input.amount ?? READ_DEFAULT_SCREENS;
+    if (!Number.isInteger(amount) || amount === 0) {
+      return { content: "amount for read is how many screens to read: a whole number, positive downward, negative upward (e.g. -5 for earlier messages in a chat)", isError: true };
+    }
+    const view = tracking ? seen : last;
+    if (!view) {
+      last = await look(d, signal);
+      return { content: shown("Nothing was read yet: look at this first and give an element or coordinates in it.", last), isError: true };
+    }
+    let px: number, py: number;
+    if (input.element !== undefined) {
+      const e = view.elements[input.element - 1];
+      if (!e) return { content: `element must be a number from the latest list (1..${view.elements.length})`, isError: true };
+      px = Math.round(e.x + e.width / 2);
+      py = Math.round(e.y + e.height / 2);
+    } else {
+      if (typeof input.x !== "number" || typeof input.y !== "number") return { content: "give element, or both x and y", isError: true };
+      px = Math.round((view.left ?? 0) + (input.x * view.width) / view.shotWidth);
+      py = Math.round((view.top ?? 0) + (input.y * view.height) / view.shotHeight);
+    }
+    const down = amount > 0;
+    const screens = Math.min(MAX_READ_SCREENS, Math.abs(amount));
+    const window = d.window ? await d.window(signal).catch(() => undefined) : undefined;
+    const rows = async () => (await readText(d, signal, window, false)).elements.map((e) => ({ text: e.name, y: e.y + e.height / 2 }));
+    let prev = await rows();
+    let acc: string[] | undefined;
+    let read = 1;
+    let end = false;
+    // 一格滚多远各个程序不一样（微信的文章窗口滚 3 格就超过一屏）：拼不上就滚回去，格数减半再来
+    let notches = READ_SCROLL_NOTCHES;
+    while (read < screens) {
+      await d.scroll(px, py, down ? notches : -notches, signal);
+      await settle(d, SETTLE_MIN_MS, SETTLE_MAX_MS, false, signal);
+      const cur = await rows();
+      const [was, now] = movingRows(prev, cur);
+      if (now.map((r) => rowKey(r.text)).join("\n") === was.map((r) => rowKey(r.text)).join("\n")) {
+        end = true;
+        break;
+      }
+      const base = acc ?? was.map((r) => r.text);
+      const next = now.map((r) => r.text);
+      if (notches > 1 && overlap(base, next, down) === 0) {
+        await d.scroll(px, py, down ? -notches : notches, signal);
+        await settle(d, SETTLE_MIN_MS, SETTLE_MAX_MS, false, signal);
+        notches = Math.max(1, Math.floor(notches / 2));
+        continue;
+      }
+      acc = stitch(base, next, down);
+      prev = cur;
+      read++;
+    }
+    const lines = acc ?? prev.map((r) => r.text);
+    last = await look(d, signal);
+    const head =
+      `Read ${read} screen${read > 1 ? "s" : ""} by scrolling ${down ? "down" : "up"} and reading each with OCR` +
+      (end ? `; it stopped because the area no longer scrolls (reached the ${down ? "bottom" : "top"})` : "") +
+      `. The text, top to bottom, without what stayed in place while scrolling (side lists, title bars)${acc ? `; ${READ_GAP} marks where screens did not overlap and something may be missing` : ""}. ` +
+      "OCR makes mistakes with similar-looking characters:";
+    const text: Block = { kind: "text", text: `${head}\n${lines.join("\n")}`, origin: { by: "tool", name: "computer" }, trust: "untrusted" };
+    return { content: [text, ...shown("The area was scrolled while reading, so the element numbers changed.", last)] };
+  }
+
   async function runCode(code: string, signal: AbortSignal): Promise<ToolResult> {
     const d = opts.driver();
     // 脚本里的编号先按模型看的截图算，look() 以后按最新的
@@ -1180,6 +1352,12 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       "Click a text field before typing into it, unless it already has the focus (a window or dialog just opened usually focuses its main field: " +
       `${hints.saveDialog}). keys is a combination like ${hints.keys}. ` +
       "amount for scroll is in wheel notches; positive scrolls down. " +
+      "To read a whole page or document (an article, a post and its replies, a long message), give action read instead of scrolling through it: " +
+      "it returns all its text at once, including what is scrolled out of view, with no screenshot. Open collapsed parts (\"show more\") first. " +
+      "read can also end an actions list (click a link, wait, read): the page is read after the other steps. " +
+      "Only when a window has no text to read that way (a chat app read by OCR) does read with the element or x, y of an area and amount, the screens to read (negative reads upward, e.g. -5 for earlier messages), " +
+      "scroll that area a little at a time, read each screen and join the text into one. " +
+      "Several scrolls in one actions list show you only the screen after the last one: everything scrolled past in between is never seen. " +
       "A page or list that scrolls is in the element list with how far it is scrolled (scrolled to the top, 40% down, scrolled to the bottom) " +
       "and how much of it fits on screen: trust that over the scrollbar in the image, and once it says scrolled to the bottom, scrolling down more does nothing. " +
       "To get to the very top or bottom, scroll with that element and to: top or to: bottom, one step that does not depend on the keyboard focus " +
@@ -1203,7 +1381,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         ...STEP_PROPERTIES,
         // "actions"：有的模型（deepseek）把列表写成 {action: "actions", actions: [...]}，当成没给 action。
         // 原来校验时就拒掉，报错只说 action 不在枚举里，模型之后干脆不用列表、一步一次调用
-        action: { type: "string", enum: ["screenshot", ...STEPS, "actions"], description: "one step; leave it out (or give \"actions\") when giving the actions list" },
+        action: { type: "string", enum: ["screenshot", "read", ...STEPS, "actions"], description: "one step; leave it out (or give \"actions\") when giving the actions list" },
         actions: {
           type: "array",
           description: `steps run in order (at most ${MAX_STEPS}); give this instead of action`,
@@ -1246,6 +1424,17 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         return runCode(input.code, signal);
       }
       if ((input.action === undefined) === (input.actions === undefined)) return { content: "give exactly one of action, actions or code", isError: true };
+      if (input.action === "read") return readPage(input, signal);
+      // 一串最后的 read：做完前面的再读整页（点开帖子、等它加载、读，一次调用）。滚着读要按新截图给位置，不在列表里做
+      let readAfter: Step | undefined;
+      if (Array.isArray(input.actions) && input.actions.at(-1)?.action === "read") {
+        readAfter = input.actions.at(-1)!;
+        if (readAfter.element !== undefined || readAfter.x !== undefined || readAfter.y !== undefined) {
+          return { content: "read at the end of an actions list reads the whole page and takes no element or x, y; to read by scrolling an area, give read in a call of its own", isError: true };
+        }
+        input.actions = input.actions.slice(0, -1);
+        if (!input.actions.length) return readPage(readAfter as Input, signal);
+      }
       const steps = input.actions ?? (input.action === "screenshot" ? [] : [input]);
       if (!Array.isArray(steps) || (input.actions && (steps.length === 0 || steps.length > MAX_STEPS))) {
         return { content: `actions must be a list of 1 to ${MAX_STEPS} steps`, isError: true };
@@ -1280,6 +1469,11 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         const result = shown(done.length ? `Done: ${done.join(", ")}.` : "Screenshot.", last);
         // 提醒是这里写的，不是屏幕上的内容
         const note: Block = { kind: "text", text: ONE_STEP_NOTE, origin: { by: "tool", name: "computer" }, trust: "trusted" };
+        if (readAfter) {
+          const r = await readPage(readAfter as Input, signal);
+          const got: Block[] = typeof r.content === "string" ? [{ kind: "text", text: `The read at the end failed: ${r.content}`, origin: { by: "tool", name: "computer" }, trust: "trusted" }] : r.content;
+          return { content: [...result, ...got] };
+        }
         return { content: oneStep ? [...result, note] : result };
       } catch (err) {
         signal.throwIfAborted();

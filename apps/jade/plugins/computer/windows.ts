@@ -501,6 +501,61 @@ public static class JadeComputer {
     return sb.ToString();
   }
 
+  // 前台窗口里整篇的文字（网页、记事本），包括滚出屏幕的部分：最大的那个有 TextPattern 的 document 读全文；
+  // 没有的话把所有文字控件（不管在不在屏幕上）连起来。回复 "OK 截断了(1|0) base64"，没有能读的东西时只有 "OK"
+  static string Page(int maxChars) {
+    IntPtr h = GetForegroundWindow();
+    if (h == IntPtr.Zero) return "OK";
+    var root = AutomationElement.FromHandle(h);
+    if (seen.Add(h.ToInt64())) Thread.Sleep(300);
+    string text = null;
+    AutomationElement best = null;
+    double area = 0;
+    foreach (AutomationElement d in root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document))) {
+      try {
+        var r = d.Current.BoundingRectangle;
+        if (r.IsEmpty || r.Width * r.Height <= area || !(bool)d.GetCurrentPropertyValue(AutomationElement.IsTextPatternAvailableProperty)) continue;
+        best = d; area = r.Width * r.Height;
+      } catch (ElementNotAvailableException) {}
+    }
+    if (best != null) {
+      try { text = ((TextPattern)best.GetCurrentPattern(TextPattern.Pattern)).DocumentRange.GetText(maxChars + 1); } catch (Exception) {}
+    }
+    if (string.IsNullOrWhiteSpace(text)) {
+      var sb = new StringBuilder();
+      var cond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text);
+      foreach (AutomationElement e in root.FindAll(TreeScope.Descendants, cond)) {
+        string name;
+        try { name = (e.Current.Name ?? "").Trim(); } catch (ElementNotAvailableException) { continue; }
+        if (name.Length == 0) continue;
+        sb.Append(name).Append('\n');
+        if (sb.Length > maxChars) break;
+      }
+      text = sb.ToString();
+    }
+    if (string.IsNullOrWhiteSpace(text)) return "OK";
+    bool cut = text.Length > maxChars;
+    if (cut) text = text.Substring(0, maxChars);
+    // 读不到的：图片里的字（截图、海报；头像、图标这种小图不算），点了才出来的折叠内容（"展开全文"这类按钮）
+    int images = 0;
+    var expanders = new List<string>();
+    var scope = best ?? root;
+    try {
+      foreach (AutomationElement e in scope.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image))) {
+        var r = e.Current.BoundingRectangle;
+        if (!r.IsEmpty && r.Width >= 120 && r.Height >= 80) images++;
+      }
+      var clickable = new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button), new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink), new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
+      foreach (AutomationElement e in scope.FindAll(TreeScope.Descendants, clickable)) {
+        var n = (e.Current.Name ?? "").Trim();
+        if (n.Length > 0 && n.Length <= 12 && Expander.IsMatch(n) && !expanders.Contains(n)) expanders.Add(n);
+      }
+    } catch (Exception) {}
+    return "OK " + (cut ? "1" : "0") + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(text)) + " " + images + " " + B64(string.Join("\n", expanders));
+  }
+  static readonly System.Text.RegularExpressions.Regex Expander = new System.Text.RegularExpressions.Regex(
+    @"^(展开(全文|全部|更多|阅读)?|查看(全文|全部|更多)|阅读全文|显示(全部|更多)|全文|(show|read|see|view) (more|all)|expand|more)\W*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
   // OCR 用的图：前台窗口（裁到它所在的显示器）放大 scale 倍（Windows 的 OCR 认小字不准，界面上 12–14 px 的字放大以后好得多）。
   // OCR 本身是 WinRT，Add-Type 编的 C# 引用不到，在 PowerShell 那边做（见 SCRIPT 的 ocr）
   public static Bitmap OcrImage(double scale, out int left, out int top) {
@@ -820,6 +875,7 @@ public static class JadeComputer {
     if (a[0] == "shot") return Shot(int.Parse(a[1]), a.Length > 2 ? int.Parse(a[2]) : 0);
     if (a[0] == "elements") return Elements(int.Parse(a[1]));
     if (a[0] == "texts") return Texts(int.Parse(a[1]));
+    if (a[0] == "page") return Page(int.Parse(a[1]));
     if (a[0] == "settle") return Settle(int.Parse(a[1]), int.Parse(a[2]), a.Length > 3 && a[3] == "1", a.Length > 4 ? long.Parse(a[4]) : 0);
     if (a[0] == "fg") return "OK " + GetForegroundWindow().ToInt64();
     if (a[0] == "crops") return Sheets(a.Length > 1 ? a[1] : "");
@@ -1073,6 +1129,7 @@ export function windowsDriver(): Driver {
     name: "PowerShell helper",
     readyMs: 30_000,
     texts: true,
+    page: true,
     ocr: true,
     window: true,
     async start() {

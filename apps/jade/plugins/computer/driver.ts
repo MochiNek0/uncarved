@@ -100,6 +100,11 @@ export interface Driver {
    */
   texts?(maxChars: number, signal: AbortSignal): Promise<string[]>;
   /**
+   * 前台窗口里整篇的文字（网页、文档），包括滚出屏幕的部分，最多 maxChars 个字符；truncated：后面还有。没有能读的东西时 undefined。
+   * 读一篇帖子、文章不用一屏一屏地滚着截图（滚一次跳过一截、一串滚动只看到最后一屏）。目前只有 Windows 的驱动有
+   */
+  page?(maxChars: number, signal: AbortSignal): Promise<Page | undefined>;
+  /**
    * 用系统的 OCR 读前台窗口（裁到它所在的显示器）里的文字，一行一个，带位置（和控件一样：Windows 按虚拟桌面的物理像素，macOS 按点），合计最多 maxChars 个字符。
    * UI Automation 什么都读不到的窗口（微信 4.x 这类 Qt 程序、游戏）靠它读字。Windows、macOS 的驱动有（Windows OCR、Vision），Linux 没有。
    * 也给出看着像字、系统的 OCR 却认不出的块（text 是空的）：crops 把它们交给模型读
@@ -119,6 +124,17 @@ export interface Driver {
 }
 
 /** 屏幕上的一块：虚拟桌面的物理像素 */
+/** page() 读到的整页文字 */
+export interface Page {
+  text: string;
+  /** 后面还有，没读完 */
+  truncated: boolean;
+  /** 页面里的大图（截图、海报）有几张：图里的字不在 text 里 */
+  images?: number;
+  /** 点了才出来更多内容的按钮、链接的名字（"展开全文"）：折叠着的内容可能不在 text 里 */
+  expanders?: string[];
+}
+
 export interface Rect {
   x: number;
   y: number;
@@ -188,6 +204,8 @@ export interface HelperOptions {
   keyArgs?(keys: string[]): string[];
   /** 辅助进程认得 texts 命令 */
   texts?: boolean;
+  /** 辅助进程认得 page 命令 */
+  page?: boolean;
   /** 辅助进程认得 ocr 命令 */
   ocr?: boolean;
   /** 辅助进程认得 window 命令 */
@@ -209,6 +227,7 @@ const PASTE_MS = 1_500;
  *   shot 长边 质量           → OK 宽 高 缩小后的宽 高 左 上 base64 [截图用的方法]
  *   elements 最多几个        → OK 控件 控件 ...（见 parseElements）
  *   texts 最多几个字符       → OK base64 base64 ...（只有 HelperOptions.texts 时才发）
+ *   page 最多几个字符        → OK 截断了(1|0) base64 大图几张 base64(展开按钮的名字，一行一个)，没有能读的东西时 OK（只有 HelperOptions.page 时才发）
  *   ocr 最多几个字符         → OK x|y|w|h|base64|指纹 ...（只有 HelperOptions.ocr 时才发，见 parseOcr）
  *   crops x,y,w,h,编号;...   → OK base64(PNG) ...（同上）
  *   settle 最少 最多 0|1 避开的窗口 → OK 毫秒 停下来(1|0) 变过(1|0)
@@ -347,6 +366,16 @@ export function helperDriver(opts: HelperOptions): Driver {
               .split(" ")
               .slice(1)
               .map((b) => Buffer.from(b, "base64").toString("utf8"));
+          },
+        }
+      : {}),
+    ...(opts.page
+      ? {
+          async page(maxChars: number, signal: AbortSignal) {
+            const [, cut, b, images, ex] = (await run(`page ${maxChars}`, signal)).split(" ");
+            if (b === undefined) return undefined;
+            const expanders = ex ? Buffer.from(ex, "base64").toString("utf8").split("\n").filter(Boolean) : [];
+            return { text: Buffer.from(b, "base64").toString("utf8"), truncated: cut === "1", images: Number(images) || 0, expanders };
           },
         }
       : {}),
