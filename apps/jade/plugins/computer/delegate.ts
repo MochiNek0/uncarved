@@ -150,6 +150,7 @@ export function describeSteps(input: unknown): string {
     if (i.action === "drag") return `drag ${at(i.element, i.x, i.y)} to ${at(i.to_element, i.to_x, i.to_y)}`;
     if (i.action === "select") return `select ${at(i.element, i.x, i.y)} ${JSON.stringify(i.option ?? "")}`;
     if (i.action === "click" && i.ms) return `hold ${at(i.element, i.x, i.y)} ${i.ms}ms`;
+    if (i.action === "scroll" && i.to && i.element === undefined && i.x === undefined) return `scroll to ${JSON.stringify(i.to)}`;
     if (i.action === "click" || i.action === "scroll" || i.action === "move") return `${i.action} ${at(i.element, i.x, i.y)}${i.amount ? ` ${i.amount}` : ""}${i.to ? ` to ${i.to}` : ""}`;
     if (i.action === "type") return `type ${JSON.stringify(i.text ?? "")}`;
     if (i.action === "key") return `key ${i.keys ?? ""}`;

@@ -14,7 +14,7 @@
 // effect "external"：每次都由 jade/approval 决定要不要问用户；截图也是，它会把屏幕上的东西发给模型提供方。
 
 import type { Block, Message, Tool, ToolResult } from "uncarved";
-import { StoppedError, type Button, type Driver, type Element, type OcrLine, type Rect, type Screen, type Settled } from "./driver.ts";
+import { StoppedError, type Button, type Driver, type Element, type OcrLine, type Rect, type Revealed, type Screen, type Settled } from "./driver.ts";
 import { HINTS, type Platform } from "./platform.ts";
 import { MAX_LOG_CHARS, runScript, type ScriptHost, type ScriptResult } from "./script.ts";
 
@@ -196,6 +196,7 @@ interface Step {
   keys?: string;
   amount?: number;
   to?: string;
+  after?: string;
   ms?: number;
   option?: string;
 }
@@ -504,7 +505,16 @@ const STEP_PROPERTIES = {
   text: { type: "string", description: "type: the text to type; \\n presses enter" },
   keys: { type: "string", description: "key: e.g. enter, ctrl+c, alt+f4" },
   amount: { type: "integer", description: "scroll: wheel notches, positive = down" },
-  to: { type: "string", enum: ["top", "bottom"], description: "scroll: instead of amount, go straight to the top or bottom of the page or list at element (or x, y)" },
+  to: {
+    type: "string",
+    description:
+      "scroll: instead of amount, top or bottom goes straight to the top or bottom of the page or list at element (or x, y); " +
+      "any other text brings the button, link or text with that name in the active window on screen (no element or x, y needed)",
+  },
+  after: {
+    type: "string",
+    description: "scroll with to (a text): take the first one that comes after this text in the page (a line just before it), when several things have that name",
+  },
   ms: { type: "integer", description: `wait: milliseconds, up to ${MAX_WAIT_MS}; click: hold the button down this long (long press), up to ${MAX_HOLD_MS}` },
 };
 
@@ -575,8 +585,35 @@ function check(s: Step): Op | string {
     case "scroll": {
       const n = s.amount;
       const to = s.to;
+      if (typeof to === "string" && to !== "top" && to !== "bottom") {
+        // 滚到名字是这段文字的东西：read 读到、元素列表里没有（在屏幕外）的按钮、链接、回复。不用位置，在前台窗口里找
+        const text = to.trim();
+        if (!text) return "scroll to needs top, bottom or the text of what to bring on screen";
+        return {
+          needsPoint: false,
+          run: async (d, _, signal) => {
+            if (!d.reveal) throw new StepFailed("scrolling to a text is not available on this system: scroll by amount and look");
+            let got: Revealed;
+            try {
+              got = await d.reveal(text, s.after, signal);
+            } catch (err) {
+              if (err instanceof StoppedError) throw err;
+              throw new StepFailed(`could not scroll to ${JSON.stringify(text)}${s.after ? ` after ${JSON.stringify(s.after)}` : ""}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+            const what = `${got.role} ${JSON.stringify(got.name.slice(0, 60))}${s.after ? ` after ${JSON.stringify(s.after.slice(0, 60))}` : ""}`;
+            // 重名的（正文和每条评论都有的"展开全文"）：列出每个前面的文字，模型照着给 after
+            const more =
+              got.count > 1
+                ? ` (the first of ${got.count} with that name; the text just before each: ${got.before.map((b, i) => `${i + 1}. ${JSON.stringify(b)}`).join(", ")}${got.count > got.before.length ? ", …" : ""}. ` +
+                  "To reach another, scroll again with after: some text that comes before it, from that list or the page text)"
+                : "";
+            if (!got.visible) throw new StepFailed(`found ${what}${more} but could not scroll it into view`);
+            return `scrolled ${what} into view${more}`;
+          },
+        };
+      }
       if (to !== undefined) {
-        if (to !== "top" && to !== "bottom") return "scroll to must be top or bottom";
+        if (to !== "top" && to !== "bottom") return "scroll to must be top, bottom or a text";
         // amount 和 to 一起给时按 to：sensenova 常写 {amount: 40, to: "bottom"}，原来拒掉，scroll 评测 3 次里白花了 3 轮
         return {
           needsPoint: true,
@@ -736,6 +773,7 @@ export function explainSteps(input: unknown, view: Look | undefined): string {
       case "move":
         return `move the mouse over ${at}`;
       case "scroll":
+        if (s.to && s.to !== "top" && s.to !== "bottom") return `scroll the active window until ${clip(s.to, 60)}${s.after ? ` (the one after ${clip(s.after, 60)})` : ""} is on screen`;
         return s.to ? `scroll ${at} to the ${s.to}` : `scroll ${at} ${(s.amount ?? 0) > 0 ? "down" : "up"} ${Math.abs(s.amount ?? 0)}`;
       case "type":
         return `type ${clip(s.text ?? "")}`;
@@ -1194,7 +1232,10 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           const notes = [
             // 微信公众号文章里 X 帖子的截图、产品图上的字只在图里（2026-12-04 对比 OCR 版本时只缺这些）
             page.images ? `The page has ${page.images} picture${page.images > 1 ? "s" : ""} (screenshots, posters): text inside pictures is not in this text; look at them on screen if they matter.` : "",
-            ex.length ? `The page has collapsed parts (${ex.slice(0, 3).map((n) => JSON.stringify(n)).join(", ")}): click ${ex.length > 1 ? "them" : "it"} and read again if the hidden part matters.` : "",
+            ex.length
+              ? `The page has collapsed parts (${ex.slice(0, 3).map((n) => JSON.stringify(n)).join(", ")}): click ${ex.length > 1 ? "them" : "it"} and read again if the hidden part matters ` +
+                `(if one is not in the element list, scroll with to: ${JSON.stringify(ex[0])} first).`
+              : "",
           ].filter(Boolean);
           const head =
             `${PAGE_HEAD}${title ? ` ${JSON.stringify(title.slice(0, 80))}` : ""}, top to bottom, including what is scrolled out of view` +
@@ -1405,6 +1446,9 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       "and how much of it fits on screen: trust that over the scrollbar in the image, and once it says scrolled to the bottom, scrolling down more does nothing. " +
       "To get to the very top or bottom, scroll with that element and to: top or to: bottom, one step that does not depend on the keyboard focus " +
       `(${hints.caretKeys} move the caret instead when a text field has the focus). ` +
+      "To get to something the text mentions but the element list does not have (it is off screen: a \"show more\" button, a reply, a link further down), " +
+      "scroll with to: its text (a button's or link's name, or words from the line), not by guessing amounts; then click it in the next call. " +
+      "When several have that name (a \"show more\" under each comment), add after: a line of the page text just before the one you want. " +
       "The element list only has what is on screen, so its numbers change when the page scrolls: " +
       "a click or select by number after a scroll in the same list is not done; end the list after the scroll and click in the next call (coordinates still work). " +
       "When what to do next depends on what appears (scroll until some text shows up, go through items one by one and read each, retry until something changes), " +

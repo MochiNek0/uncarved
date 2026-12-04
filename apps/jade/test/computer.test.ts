@@ -15,7 +15,7 @@ import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: string[]; links?: { name: string; url: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: string[]; links?: { name: string; url: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing" };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -60,6 +60,15 @@ function fakeDriver(opts: Opts = {}) {
     async foreground() {
       return 42;
     },
+    ...(opts.reveal
+      ? {
+          async reveal(text: string, after: string | undefined) {
+            calls.push(`reveal ${text}${after ? ` after ${after}` : ""}`);
+            if (opts.reveal === "missing") throw new Error("nothing with that name is in the active window");
+            return opts.reveal!;
+          },
+        }
+      : {}),
     async title() {
       return opts.title ?? "";
     },
@@ -455,7 +464,7 @@ describe("computer tool", () => {
 
   test("bad arguments are rejected before touching the screen", async () => {
     const { calls, run } = setup();
-    for (const input of [{}, { action: "drag" }, { action: "type" }, { action: "key", keys: "ctrl+nope" }, { action: "click", x: 1, y: 1, clicks: 4 }, { action: "scroll", x: 1, y: 1 }, { action: "scroll", x: 1, y: 1, to: "middle" }, { action: "wait", ms: 20_000 }, { actions: [] }, { action: "key", keys: "a", actions: [{ action: "key", keys: "b" }] }, { actions: [{ action: "screenshot" }] }]) {
+    for (const input of [{}, { action: "drag" }, { action: "type" }, { action: "key", keys: "ctrl+nope" }, { action: "click", x: 1, y: 1, clicks: 4 }, { action: "scroll", x: 1, y: 1 }, { action: "scroll", x: 1, y: 1, to: " " }, { action: "wait", ms: 20_000 }, { actions: [] }, { action: "key", keys: "a", actions: [{ action: "key", keys: "b" }] }, { actions: [{ action: "screenshot" }] }]) {
       expect((await run(input)).isError).toBe(true);
     }
     expect(calls).toEqual([]);
@@ -1428,5 +1437,48 @@ describe("elideOldReads", () => {
   test("returns the same messages when there is nothing to omit", () => {
     const before = [...page("A"), ...page("B")];
     expect(elideOldReads(before, 2)).toBe(before);
+  });
+});
+
+describe("scroll to a text", () => {
+  const button = { name: "展开全文", role: "button", count: 1, visible: true, before: [] as string[] };
+  test("brings it on screen without a point, and the next call gets a new list", async () => {
+    const { calls, run } = setup({ elements: FORM, reveal: button });
+    await run({ action: "screenshot" });
+    const r = await run({ action: "scroll", to: "展开全文" });
+    expect(r.isError).toBeFalsy();
+    expect(calls).toContain("reveal 展开全文");
+    expect(firstText(r)).toStartWith('Done: scrolled button "展开全文" into view.');
+  });
+  test("says when several have the name, and when it could not be brought into view", async () => {
+    const many = await setup({ reveal: { ...button, count: 3, before: ["有没有人知道咋回事", "看看这里呢", "#4 妹妹说"] } }).run({ action: "scroll", to: "展开全文" });
+    expect(firstText(many)).toContain('the first of 3 with that name; the text just before each: 1. "有没有人知道咋回事", 2. "看看这里呢", 3. "#4 妹妹说"');
+    expect(firstText(many)).toContain("scroll again with after:");
+    const stuck = await setup({ reveal: { ...button, visible: false } }).run({ action: "scroll", to: "展开全文" });
+    expect(stuck.isError).toBe(true);
+    expect(firstText(stuck)).toContain("could not scroll it into view");
+  });
+  test("nothing with that name, or no support for it, is an error", async () => {
+    const none = await setup({ reveal: "missing" }).run({ action: "scroll", to: "加载更多" });
+    expect(none.isError).toBe(true);
+    expect(firstText(none)).toContain('could not scroll to "加载更多": nothing with that name');
+    const unsupported = await setup().run({ action: "scroll", to: "加载更多" });
+    expect(firstText(unsupported)).toContain("not available on this system");
+  });
+  test("after picks the one that comes after a text", async () => {
+    const { calls, run } = setup({ reveal: button });
+    const r = await run({ action: "scroll", to: "展开全文", after: "看看这里呢" });
+    expect(calls).toContain("reveal 展开全文 after 看看这里呢");
+    expect(firstText(r)).toContain('scrolled button "展开全文" after "看看这里呢" into view');
+  });
+  test("top and bottom still scroll the place given", async () => {
+    const { calls, run } = setup({ elements: FORM, reveal: button });
+    await run({ action: "screenshot" });
+    await run({ action: "scroll", element: 1, to: "bottom" });
+    expect(calls.some((c) => c.startsWith("scrollto"))).toBe(true);
+    expect(calls.some((c) => c.startsWith("reveal"))).toBe(false);
+  });
+  test("is explained to the reviewer", () => {
+    expect(explainSteps({ action: "scroll", to: "展开全文" }, undefined)).toContain("until");
   });
 });

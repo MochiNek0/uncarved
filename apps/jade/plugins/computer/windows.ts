@@ -889,6 +889,114 @@ public static class JadeComputer {
     return "ERR there is nothing that scrolls up and down at that point";
   }
 
+  // 前台窗口里名字是（或包含）text 的东西滚到看得见的地方。read 读到的文字里提到、元素列表里没有的（屏幕外的"展开全文"、某条回复、某个链接），
+  // 模型凭截图猜着滚：linux.sb 上滚两次、点开一张图片，按钮一直在屏幕下面（2026-12-04）。
+  // 名字一样的优先，其次包含；按钮、链接这类能操作的优先，其次文字；同一档里取界面上最前的。
+  // after：只要排在名字含这段文字的东西后面的。界面的树按先后排（网页就是正文的顺序，和 read 的文字一样），
+  // 正文、每条评论、每个商品下面都有的"展开全文""查看详情"，靠前面的一句话分得开，不用知道页面怎么组织的。
+  // 同名的有几个时，回复里带上每个前面最近的一段文字（最多 5 个），模型照着挑 after。
+  // 一个都没有时，再在长列表里按名字找（ItemContainerPattern）：资源管理器这类列表只有滚到附近的项才在树里，这样找得到还没生成的项。
+  // 先请它自己滚进来（ScrollItemPattern）；还看不见时用滚轮：先滚一格量出一格多少像素，再按距离一次滚过去，最多试三次。
+  // 回复 "OK base64(名字) 类型 同档的个数 看得见(1|0) base64(每个前面的文字，一行一个)"
+  static string Reveal(string text, string after) {
+    IntPtr h = GetForegroundWindow();
+    if (h == IntPtr.Zero) return "ERR there is no active window";
+    var root = AutomationElement.FromHandle(h);
+    var c = new CacheRequest();
+    c.Add(AutomationElement.NameProperty);
+    c.Add(AutomationElement.ControlTypeProperty);
+    AutomationElementCollection all;
+    using (c.Activate()) all = root.FindAll(TreeScope.Descendants, new NotCondition(new PropertyCondition(AutomationElement.NameProperty, "")));
+    string want = text.Trim();
+    after = (after ?? "").Trim();
+    bool passed = after.Length == 0;
+    AutomationElement best = null;
+    int bestRank = 9;
+    var prevs = new List<string>();
+    string last = "";
+    foreach (AutomationElement e in all) {
+      var n = ((string)e.GetCachedPropertyValue(AutomationElement.NameProperty) ?? "").Trim();
+      var ct = (ControlType)e.GetCachedPropertyValue(AutomationElement.ControlTypeProperty);
+      // 网页本身（document）、窗口的名字里也有标题，不算
+      bool frame = ct == ControlType.Document || ct == ControlType.Window || ct == ControlType.Pane;
+      bool same = string.Equals(n, want, StringComparison.OrdinalIgnoreCase);
+      bool match = !frame && passed && (same || n.IndexOf(want, StringComparison.OrdinalIgnoreCase) >= 0);
+      if (match) {
+        int rank = (same ? 0 : 2) + (Array.IndexOf(Operable, ct) >= 0 ? 0 : 1);
+        if (rank < bestRank) { best = e; bestRank = rank; prevs.Clear(); }
+        if (rank == bestRank) prevs.Add(last);
+        continue;
+      }
+      if (!frame) last = n.Length > 50 ? "…" + n.Substring(n.Length - 50) : n;
+      if (!passed && n.IndexOf(after, StringComparison.OrdinalIgnoreCase) >= 0) passed = true;
+    }
+    if (best == null && after.Length == 0) best = FindInLists(root, want);
+    if (best == null) {
+      // 错误信息只用 ASCII：辅助进程的输出不是 UTF-8，中文的名字回到 jade 是乱码（2026-12-04）；名字由 tool.ts 加上
+      if (!passed) return "ERR nothing in the active window contains the after text";
+      return "ERR nothing with that name is in the active window" + (after.Length > 0 ? " after that text" : "") +
+        ": if it loads only when scrolled to (more comments, an endless list), scroll to the bottom or click \"load more\" first and try again";
+    }
+    int count = Math.Max(1, prevs.Count);
+    string name = (best.Current.Name ?? "").Trim();
+    string role = best.Current.ControlType.ProgrammaticName.Replace("ControlType.", "").ToLowerInvariant();
+    // 能上下滚的最近一层外框：看得见是指在它（没有时是窗口）里面
+    AutomationElement scroller = null;
+    for (var p = TreeWalker.ControlViewWalker.GetParent(best); p != null && !Automation.Compare(p, root); p = TreeWalker.ControlViewWalker.GetParent(p)) {
+      try { if ((bool)p.GetCurrentPropertyValue(AutomationElement.IsScrollPatternAvailableProperty) && (bool)p.GetCurrentPropertyValue(ScrollPattern.VerticallyScrollableProperty)) { scroller = p; break; } } catch (Exception) {}
+    }
+    Func<System.Windows.Rect> area = () => {
+      var w = root.Current.BoundingRectangle;
+      if (scroller == null) return w;
+      var s = scroller.Current.BoundingRectangle;
+      s.Intersect(w);
+      return s;
+    };
+    // 中心在看得见的范围里时为 0，否则是要往下（正）或往上（负）挪的像素
+    Func<double> away = () => {
+      var r = best.Current.BoundingRectangle;
+      var v = area();
+      if (r.IsEmpty || v.IsEmpty) return 0;
+      double cy = r.Y + r.Height / 2;
+      if (cy >= v.Top + 8 && cy <= v.Bottom - 8) return 0;
+      return cy - (v.Top + v.Height / 2);
+    };
+    object sip;
+    try { if (away() != 0 && best.TryGetCurrentPattern(ScrollItemPattern.Pattern, out sip)) { ((ScrollItemPattern)sip).ScrollIntoView(); Thread.Sleep(300); } } catch (Exception) {}
+    var va = area();
+    int wx = (int)(va.X + va.Width / 2), wy = (int)(va.Y + va.Height / 2);
+    double perNotch = 0;
+    for (int tries = 0; tries < 3 && away() != 0 && !va.IsEmpty; tries++) {
+      if (Own(RootAt(wx, wy))) return OWN_POINT;
+      double before = away();
+      int notches = perNotch > 0 ? (int)Math.Max(1, Math.Min(60, Math.Round(Math.Abs(before) / perNotch))) : 1;
+      SetCursorPos(wx, wy);
+      Thread.Sleep(30);
+      Send(Mouse(0x800, unchecked((uint)(-120 * notches * Math.Sign(before)))));
+      Thread.Sleep(perNotch > 0 ? 500 : 250);
+      double moved = Math.Abs(before - away());
+      if (moved < 1 && away() != 0) break;
+      if (perNotch == 0) perNotch = moved / notches;
+    }
+    var listed = prevs.Count > 1 ? string.Join("\n", prevs.GetRange(0, Math.Min(5, prevs.Count))) : "";
+    return "OK " + B64(name) + " " + role + " " + count + " " + (away() == 0 ? "1" : "0") + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(listed));
+  }
+  // 长列表（ItemContainerPattern）里名字正好是 name 的项，还没生成的先生成（VirtualizedItemPattern）；没有时 null
+  static AutomationElement FindInLists(AutomationElement root, string name) {
+    try {
+      foreach (AutomationElement list in root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.IsItemContainerPatternAvailableProperty, true))) {
+        try {
+          var item = ((ItemContainerPattern)list.GetCurrentPattern(ItemContainerPattern.Pattern)).FindItemByProperty(null, AutomationElement.NameProperty, name);
+          if (item == null) continue;
+          object vp;
+          if (item.TryGetCurrentPattern(VirtualizedItemPattern.Pattern, out vp)) ((VirtualizedItemPattern)vp).Realize();
+          return item;
+        } catch (Exception) {}
+      }
+    } catch (Exception) {}
+    return null;
+  }
+
   public static string Run(string line) {
     var a = line.Split(' ');
     if (a[0] == "shot") return Shot(int.Parse(a[1]), a.Length > 2 ? int.Parse(a[2]) : 0);
@@ -963,6 +1071,8 @@ public static class JadeComputer {
         Send(Mouse(0x800, unchecked((uint)(-120 * int.Parse(a[3])))));
         return "OK";
       }
+      case "reveal":
+        return Reveal(Encoding.UTF8.GetString(Convert.FromBase64String(a[1])), a.Length > 2 ? Encoding.UTF8.GetString(Convert.FromBase64String(a[2])) : "");
       case "scrollto": {
         SetCursorPos(int.Parse(a[1]), int.Parse(a[2]));
         return ScrollTo(int.Parse(a[1]), int.Parse(a[2]), a[3] == "bottom" ? 100 : 0);
@@ -1149,6 +1259,7 @@ export function windowsDriver(): Driver {
     readyMs: 30_000,
     texts: true,
     page: true,
+    reveal: true,
     ocr: true,
     window: true,
     async start() {

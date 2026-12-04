@@ -105,6 +105,12 @@ export interface Driver {
    */
   page?(maxChars: number, signal: AbortSignal): Promise<Page | undefined>;
   /**
+   * 前台窗口里名字是（或包含）text 的控件、文字滚到看得见的地方：read 读到的、元素列表里没有的（屏幕外）东西靠它弄到屏幕上。
+   * after：只找界面上排在名字含这段文字的东西后面的（重名的按钮靠前面的一句话分开）。
+   * 返回找到的那个的名字、类型、同一档里有几个、滚完看不看得见、有几个时每个前面最近的文字；找不到时报错。目前只有 Windows 的驱动有
+   */
+  reveal?(text: string, after: string | undefined, signal: AbortSignal): Promise<Revealed>;
+  /**
    * 用系统的 OCR 读前台窗口（裁到它所在的显示器）里的文字，一行一个，带位置（和控件一样：Windows 按虚拟桌面的物理像素，macOS 按点），合计最多 maxChars 个字符。
    * UI Automation 什么都读不到的窗口（微信 4.x 这类 Qt 程序、游戏）靠它读字。Windows、macOS 的驱动有（Windows OCR、Vision），Linux 没有。
    * 也给出看着像字、系统的 OCR 却认不出的块（text 是空的）：crops 把它们交给模型读
@@ -124,6 +130,17 @@ export interface Driver {
 }
 
 /** 屏幕上的一块：虚拟桌面的物理像素 */
+/** reveal() 找到并滚过去的 */
+export interface Revealed {
+  name: string;
+  role: string;
+  /** 同一档（名字一样或都只是包含）的有几个，取的是界面上最前的 */
+  count: number;
+  visible: boolean;
+  /** count > 1 时每个前面最近的一段文字（最多 5 个），给模型挑 after */
+  before: string[];
+}
+
 /** page() 读到的整页文字 */
 export interface Page {
   text: string;
@@ -208,6 +225,8 @@ export interface HelperOptions {
   texts?: boolean;
   /** 辅助进程认得 page 命令 */
   page?: boolean;
+  /** 辅助进程认得 reveal 命令 */
+  reveal?: boolean;
   /** 辅助进程认得 ocr 命令 */
   ocr?: boolean;
   /** 辅助进程认得 window 命令 */
@@ -230,6 +249,7 @@ const PASTE_MS = 1_500;
  *   elements 最多几个        → OK 控件 控件 ...（见 parseElements）
  *   texts 最多几个字符       → OK base64 base64 ...（只有 HelperOptions.texts 时才发）
  *   page 最多几个字符        → OK 截断了(1|0) base64 大图几张 base64(展开按钮的名字，一行一个) base64(链接：名字\t网址，一行一个)，没有能读的东西时 OK（只有 HelperOptions.page 时才发）
+ *   reveal base64(文字) [base64(after)] → OK base64(找到的名字) 类型 同档的个数 看得见(1|0) base64(每个前面的文字，一行一个)，找不到时 ERR（只有 HelperOptions.reveal 时才发）
  *   ocr 最多几个字符         → OK x|y|w|h|base64|指纹 ...（只有 HelperOptions.ocr 时才发，见 parseOcr）
  *   crops x,y,w,h,编号;...   → OK base64(PNG) ...（同上）
  *   settle 最少 最多 0|1 避开的窗口 → OK 毫秒 停下来(1|0) 变过(1|0)
@@ -382,6 +402,16 @@ export function helperDriver(opts: HelperOptions): Driver {
               return name && url ? [{ name, url }] : [];
             });
             return { text: Buffer.from(b, "base64").toString("utf8"), truncated: cut === "1", images: Number(images) || 0, expanders, links };
+          },
+        }
+      : {}),
+    ...(opts.reveal
+      ? {
+          async reveal(text: string, after: string | undefined, signal: AbortSignal) {
+            const b64 = (t: string) => Buffer.from(t, "utf8").toString("base64");
+            const [, name, role, count, visible, listed] = (await run(`reveal ${b64(text)}${after?.trim() ? ` ${b64(after)}` : ""}`, signal)).split(" ");
+            const before = listed ? Buffer.from(listed, "base64").toString("utf8").split("\n") : [];
+            return { name: Buffer.from(name ?? "", "base64").toString("utf8"), role: role ?? "", count: Number(count) || 1, visible: visible === "1", before };
           },
         }
       : {}),
