@@ -945,7 +945,10 @@ public static class JadeComputer {
 // C# 源码经环境变量交给 PowerShell：放进 -EncodedCommand 会超过 Windows 命令行 32767 个字符的上限
 const SCRIPT = `
 $ErrorActionPreference = 'Stop'
-Add-Type -ReferencedAssemblies System.Drawing,UIAutomationClient,UIAutomationTypes,WindowsBase -TypeDefinition $env:JADE_COMPUTER_CS
+# 先拿出来再删掉：Add-Type 起编译器时把整个环境带过去，环境超过 65535 字节就报错（源码本身就有六万多字）
+$jadeCs = $env:JADE_COMPUTER_CS
+Remove-Item Env:JADE_COMPUTER_CS
+Add-Type -ReferencedAssemblies System.Drawing,UIAutomationClient,UIAutomationTypes,WindowsBase -TypeDefinition $jadeCs
 [JadeComputer]::Init([uint32]$env:JADE_COMPUTER_PID)
 # OCR（Windows.Media.Ocr，Windows 10 起自带）：第一次用时才加载。按用户的语言建引擎（中文系统认中英文），装了的语言里没有时用第一个
 $ocrEngine = $null
