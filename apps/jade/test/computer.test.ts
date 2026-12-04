@@ -15,7 +15,7 @@ import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: string[]; links?: { name: string; url: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing" };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: string[]; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing" };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -1373,6 +1373,13 @@ describe("read says what the page text leaves out", () => {
     const t = firstText(await run({ action: "read" }));
     expect(t).toContain("3 pictures");
     expect(t).toContain('collapsed parts ("展开全文")');
+    expect(t.endsWith("The text:\nbody")).toBe(true);
+  });
+  test("pictures are listed with the text before each, and how to look at one", async () => {
+    const pictures = [{ name: "paste-20261204-113410.webp", before: "看看这里呢" }, { name: "", before: "有没有人知道咋回事" }];
+    const t = firstText(await setup({ page: { text: "body", truncated: false, images: 3, pictures } }).run({ action: "read" }));
+    expect(t).toContain('1. "paste-20261204-113410.webp" after "看看这里呢"\n2. (no name) after "有没有人知道咋回事"\n… and 1 more');
+    expect(t).toContain("A part you expand may hold only a picture");
     expect(t.endsWith("The text:\nbody")).toBe(true);
   });
   test("a plain page gets no notes", async () => {

@@ -540,10 +540,28 @@ public static class JadeComputer {
     int images = 0;
     var expanders = new List<string>();
     var scope = best ?? root;
+    // 每张大图的名字和它前面最近的一段文字（"名字\t前面的文字"一行一个）：只说"有几张图"时，模型不知道点开的"展开全文"里多出来的就是一张图，
+    // linux.sb 上又是右键、开新标签页看图，最后开了开发者工具（2026-12-04）。和 scroll 的 after 一样按界面上的先后找前面的文字，不管页面怎么组织
+    var pictures = new StringBuilder();
     try {
-      foreach (AutomationElement e in scope.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image))) {
-        var r = e.Current.BoundingRectangle;
-        if (!r.IsEmpty && r.Width >= 120 && r.Height >= 80) images++;
+      var picCache = new CacheRequest();
+      picCache.Add(AutomationElement.NameProperty);
+      picCache.Add(AutomationElement.ControlTypeProperty);
+      picCache.Add(AutomationElement.BoundingRectangleProperty);
+      AutomationElementCollection found;
+      using (picCache.Activate())
+        found = scope.FindAll(TreeScope.Descendants, new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image), new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)));
+      string lastText = "";
+      foreach (AutomationElement e in found) {
+        var n = ((string)e.GetCachedPropertyValue(AutomationElement.NameProperty) ?? "").Trim().Replace('\t', ' ').Replace('\n', ' ');
+        if ((ControlType)e.GetCachedPropertyValue(AutomationElement.ControlTypeProperty) == ControlType.Text) {
+          if (n.Length > 0) lastText = n.Length > 40 ? "…" + n.Substring(n.Length - 40) : n;
+          continue;
+        }
+        var r = (System.Windows.Rect)e.GetCachedPropertyValue(AutomationElement.BoundingRectangleProperty);
+        if (r.IsEmpty || r.Width < 120 || r.Height < 80) continue;
+        images++;
+        if (images <= PICTURES_LISTED) pictures.Append(n.Length > 60 ? n.Substring(0, 60) + "…" : n).Append('\t').Append(lastText).Append('\n');
       }
       var clickable = new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button), new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink), new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
       foreach (AutomationElement e in scope.FindAll(TreeScope.Descendants, clickable)) {
@@ -568,10 +586,12 @@ public static class JadeComputer {
         links.Append(n.Replace('\t', ' ').Replace('\n', ' ')).Append('\t').Append(u).Append('\n');
       }
     } catch (Exception) {}
-    return "OK " + (cut ? "1" : "0") + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(text)) + " " + images + " " + B64(string.Join("\n", expanders)) + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(links.ToString()));
+    return "OK " + (cut ? "1" : "0") + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(text)) + " " + images + " " + B64(string.Join("\n", expanders)) + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(links.ToString())) + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(pictures.ToString()));
   }
   // 链接的名字至少这么长才列（帖子、文章的标题；"首页""2""用户名"这种不列），网址加名字最多这么多个字符
   const int LINK_MIN = 8, LINK_CHARS = 6000;
+  // read 列出的大图最多这么多张（名字和前面的文字），再多的只算个数
+  const int PICTURES_LISTED = 10;
   static readonly System.Text.RegularExpressions.Regex Expander = new System.Text.RegularExpressions.Regex(
     @"^(展开(全文|全部|更多|阅读)?|查看(全文|全部|更多)|阅读全文|显示(全部|更多)|全文|(show|read|see|view) (more|all)|expand|more)\W*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 

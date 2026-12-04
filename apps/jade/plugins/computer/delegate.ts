@@ -274,6 +274,9 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
       // 2026-12-04：同一句"给我全文"，一次给了全文，一次主模型自己以"版权"为由只让子会话写摘要（jade 里没有这样的规定）
       "What is on the user's screen is theirs to read: when they ask for the whole text of something open there (an article, a post, a chat, a document), " +
       "ask the sub-agent for it word for word and give it to them in full, not a summary of it. " +
+      // 2026-12-04：子会话报告"#1 折叠的部分没读到新文字"（其实是一张图），主模型又交一次，写明可以用开发者工具，子会话开了控制台往页面里跑脚本
+      "When the report says a part is a picture, could not be read or holds nothing more, tell the user that as it is: " +
+      "do not hand the same part over again to dig into it another way (developer tools, the page's source, scripts, other programs). " +
       `${CONSEQUENTIAL} ` +
       "So for a routine reply the user asked for, hand over reading what is needed and sending the reply as one task: there is no need to have it look things up first and send in a second call. " +
       "For (1) and (2) without the user's explicit ask, ask the user before handing over the step.",

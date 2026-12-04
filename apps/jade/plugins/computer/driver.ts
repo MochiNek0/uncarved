@@ -152,6 +152,8 @@ export interface Page {
   expanders?: string[];
   /** 标题够长的链接（帖子、文章）和它们的网址：text 里只有标题，没有网址 */
   links?: { name: string; url: string }[];
+  /** 前几张大图的名字（多是文件名或 alt，可能是空的）和它前面最近的一段文字：图在页面的哪里 */
+  pictures?: { name: string; before: string }[];
 }
 
 export interface Rect {
@@ -248,7 +250,7 @@ const PASTE_MS = 1_500;
  *   shot 长边 质量           → OK 宽 高 缩小后的宽 高 左 上 base64 [截图用的方法]
  *   elements 最多几个        → OK 控件 控件 ...（见 parseElements）
  *   texts 最多几个字符       → OK base64 base64 ...（只有 HelperOptions.texts 时才发）
- *   page 最多几个字符        → OK 截断了(1|0) base64 大图几张 base64(展开按钮的名字，一行一个) base64(链接：名字\t网址，一行一个)，没有能读的东西时 OK（只有 HelperOptions.page 时才发）
+ *   page 最多几个字符        → OK 截断了(1|0) base64 大图几张 base64(展开按钮的名字，一行一个) base64(链接：名字\t网址，一行一个) base64(大图：名字\t前面的文字，一行一个)，没有能读的东西时 OK（只有 HelperOptions.page 时才发）
  *   reveal base64(文字) [base64(after)] → OK base64(找到的名字) 类型 同档的个数 看得见(1|0) base64(每个前面的文字，一行一个)，找不到时 ERR（只有 HelperOptions.reveal 时才发）
  *   ocr 最多几个字符         → OK x|y|w|h|base64|指纹 ...（只有 HelperOptions.ocr 时才发，见 parseOcr）
  *   crops x,y,w,h,编号;...   → OK base64(PNG) ...（同上）
@@ -394,14 +396,19 @@ export function helperDriver(opts: HelperOptions): Driver {
     ...(opts.page
       ? {
           async page(maxChars: number, signal: AbortSignal) {
-            const [, cut, b, images, ex, ln] = (await run(`page ${maxChars}`, signal)).split(" ");
+            const [, cut, b, images, ex, ln, pics] = (await run(`page ${maxChars}`, signal)).split(" ");
             if (b === undefined) return undefined;
             const expanders = ex ? Buffer.from(ex, "base64").toString("utf8").split("\n").filter(Boolean) : [];
             const links = (ln ? Buffer.from(ln, "base64").toString("utf8").split("\n") : []).flatMap((l) => {
               const [name, url] = l.split("\t");
               return name && url ? [{ name, url }] : [];
             });
-            return { text: Buffer.from(b, "base64").toString("utf8"), truncated: cut === "1", images: Number(images) || 0, expanders, links };
+            const pictures = (pics ? Buffer.from(pics, "base64").toString("utf8").split("\n") : []).flatMap((l) => {
+              if (!l) return [];
+              const [name = "", before = ""] = l.split("\t");
+              return [{ name, before }];
+            });
+            return { text: Buffer.from(b, "base64").toString("utf8"), truncated: cut === "1", images: Number(images) || 0, expanders, links, pictures };
           },
         }
       : {}),

@@ -113,6 +113,19 @@ export function pageLoading(elements: readonly Element[]): boolean {
  * 两篇帖子用了 30 轮还没读全；read 一次拿到整页的字
  */
 const MAX_READ_CHARS = 20_000;
+/**
+ * read 的图片提示后面接的：每张图是什么、在哪段文字后面，怎么把它滚到屏幕上看。
+ * 只说"有几张图"时，点开的"展开全文"里只有一张图，模型以为什么都没多出来，又右键、开新标签页、开开发者工具（linux.sb，2026-12-04）
+ */
+function pictureList(pictures: readonly { name: string; before: string }[], total: number): string {
+  if (!pictures.length) return "";
+  const lines = pictures.map((p, i) => `${i + 1}. ${p.name ? JSON.stringify(p.name) : "(no name)"}${p.before ? ` after ${JSON.stringify(p.before)}` : ""}`);
+  return (
+    ` Where they are, in page order:\n${lines.join("\n")}${total > pictures.length ? `\n… and ${total - pictures.length} more` : ""}\n` +
+    "A part you expand may hold only a picture: that is what it hides. To look at one, scroll with to: its name (or, with no name, the text before it), then look at the screenshot."
+  );
+}
+
 /** read 整页文字那段的开头，elideOldReads 据此认出它 */
 const PAGE_HEAD = "All the text of the page";
 /** read 结果里链接那段的开头 */
@@ -1231,7 +1244,9 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           const ex = page.expanders ?? [];
           const notes = [
             // 微信公众号文章里 X 帖子的截图、产品图上的字只在图里（2026-12-04 对比 OCR 版本时只缺这些）
-            page.images ? `The page has ${page.images} picture${page.images > 1 ? "s" : ""} (screenshots, posters): text inside pictures is not in this text; look at them on screen if they matter.` : "",
+            page.images
+              ? `The page has ${page.images} picture${page.images > 1 ? "s" : ""} (screenshots, posters): text inside pictures is not in this text; look at them on screen if they matter.` + pictureList(page.pictures ?? [], page.images)
+              : "",
             ex.length
               ? `The page has collapsed parts (${ex.slice(0, 3).map((n) => JSON.stringify(n)).join(", ")}): click ${ex.length > 1 ? "them" : "it"} and read again if the hidden part matters ` +
                 `(if one is not in the element list, scroll with to: ${JSON.stringify(ex[0])} first).`
