@@ -47,6 +47,23 @@ const DOC_CHARS = 200;
 const MAX_TEXT_CHARS = 1500;
 const TEXT_HEAD = "Text in the window, top to bottom (to read; not clickable by number):";
 /**
+ * 截图前最多等浏览器加载这么久。linux.sb 上点"新帖子"后截到的还是旧页面（服务器慢，Chrome 一直显示旧页），
+ * 子会话以为没点上，接着点"热议"，结果落在了"新帖子"
+ */
+const PAGE_LOAD_MS = 10_000;
+/** 加载中浏览器工具栏上"重新加载"换成的按钮（Chrome、Edge 的名字） */
+const STOP_NAMES = new Set(["stop", "停止", "stop loading this page", "停止加载此网页"]);
+
+/**
+ * 浏览器在加载页面：网页上方（工具栏里）有"停止"按钮。网页里面叫 Stop 的按钮（别的应用的）不算：
+ * 它在网页（最大的 document）的范围里
+ */
+export function pageLoading(elements: readonly Element[]): boolean {
+  const doc = elements.filter((e) => e.role === "document").sort((a, b) => b.width * b.height - a.width * a.height)[0];
+  if (!doc) return false;
+  return elements.some((e) => e.role === "button" && STOP_NAMES.has(e.name.trim().toLowerCase()) && e.y + e.height <= doc.y + 1);
+}
+/**
  * 只做了一步的调用之后，附在结果里的提醒。主会话交任务时常写"一次点一个""每点一下页面可能会变""报告每一步之后的样子"，
  * deepseek 照任务原文做，压过系统提示词和任务末尾的 HOW_TO_WORK（评测台 numbers 6 次里 2 次一次点一个圆圈，12 轮）。
  * 放在工具结果里，是离它下一次决定最近的地方。scroll、move、wait 之后本来就要看，不提醒
@@ -985,14 +1002,23 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
 
   /** 截图，再读前台窗口的控件；读不到控件不影响截图，只是这次没有列表 */
   async function look(d: Driver, signal: AbortSignal): Promise<Look> {
-    const screen = await d.screenshot(MAX_SIDE, signal, JPEG_QUALITY);
+    let screen: Screen;
     let elements: Element[] = [];
     let title: string | undefined;
-    try {
-      title = (await d.title(signal)).trim() || undefined;
-      elements = await d.elements(MAX_ELEMENTS, signal);
-    } catch (err) {
-      if (err instanceof StoppedError) throw err;
+    const started = Date.now();
+    for (;;) {
+      screen = await d.screenshot(MAX_SIDE, signal, JPEG_QUALITY);
+      elements = [];
+      try {
+        title = (await d.title(signal)).trim() || undefined;
+        elements = await d.elements(MAX_ELEMENTS, signal);
+      } catch (err) {
+        if (err instanceof StoppedError) throw err;
+        signal.throwIfAborted();
+      }
+      // 浏览器还在加载（服务器慢时旧页面一直不变，等界面不变就以为好了）：等它加载完再截，最多 PAGE_LOAD_MS
+      if (!pageLoading(elements) || Date.now() - started >= PAGE_LOAD_MS) break;
+      await new Promise((r) => setTimeout(r, 300));
       signal.throwIfAborted();
     }
     let texts: string[] = [];

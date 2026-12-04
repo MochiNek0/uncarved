@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, computerTool, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, type Look } from "../plugins/computer/tool.ts";
+import { blind, computerTool, pageLoading, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type Element, type Rect, type Settled } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
@@ -1208,5 +1208,19 @@ return out.join(",");`,
     const r = await run({ code: "return 1", action: "screenshot" });
     expect(r.isError).toBe(true);
     expect(firstText(r)).toBe("give exactly one of action, actions or code");
+  });
+});
+
+describe("pageLoading", () => {
+  const doc: Element = { role: "document", name: "Page", x: 0, y: 200, width: 2560, height: 1200 };
+  const stop: Element = { role: "button", name: "停止", x: 100, y: 100, width: 60, height: 60 };
+  test("a browser's stop button above the page means it is still loading", () => {
+    expect(pageLoading([stop, doc])).toBe(true);
+    expect(pageLoading([{ ...stop, name: "Stop" }, doc])).toBe(true);
+  });
+  test("reload, a Stop button inside the page, or no page at all is not loading", () => {
+    expect(pageLoading([{ ...stop, name: "重新加载" }, doc])).toBe(false);
+    expect(pageLoading([{ ...stop, name: "Stop", y: 1300 }, doc])).toBe(false);
+    expect(pageLoading([stop])).toBe(false);
   });
 });
