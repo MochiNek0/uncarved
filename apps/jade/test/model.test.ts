@@ -130,7 +130,7 @@ afterEach(async () => {
   for (const d of tmp.splice(0)) await rm(d, { recursive: true, force: true });
 });
 
-async function setup(env: string = ENV_A) {
+async function setup(env: string = ENV_A, keep: string[] = []) {
   const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-model-")));
   const cwd = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-model-cwd-")));
   tmp.push(home, cwd);
@@ -145,7 +145,7 @@ async function setup(env: string = ENV_A) {
   await plugin("fake-ui", { id: "test/fake-ui", provides: ["ui@1"] }, FAKE_UI);
   const disabled: string[] = [];
   for (const name of await readdir(BUNDLED)) {
-    if (KEEP.has(name)) continue;
+    if (KEEP.has(name) || keep.includes(name)) continue;
     try {
       disabled.push((JSON.parse(await readFile(path.join(BUNDLED, name, "plugin.json"), "utf8")) as { id: string }).id);
     } catch {
@@ -927,6 +927,44 @@ describe("retries", () => {
       expect(shared.notices[0]!.at(-1)).toEqual({ message: expect.stringMatching(/; succeeded after 2 retries \(\d+s of waiting\)$/), level: "info" });
       expect(shared.notes.filter((n) => /retr/.test(n))).toEqual([]);
       expect(shared.statuses.filter((t) => t !== undefined)).toEqual([]);
+    } finally {
+      await host.close();
+    }
+  }, 20_000);
+
+  test("a sub-agent's retry counts down in its notice too, though it has no status bar", async () => {
+    const { host, shared } = await setup(ENV_A, ["task"]);
+    shared.canNotice = true;
+    const sse = (delta: object, finish: string) =>
+      new Response(
+        [
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: finish }] })}\n\n`,
+          "data: [DONE]\n\n",
+        ].join(""),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    let main = 0;
+    let child = 0;
+    respond = (url, init) => {
+      if (!url.endsWith("/chat/completions")) return new Response("not found", { status: 404 });
+      if (String(init.body).includes("sub-agent for a coding agent")) return ++child === 1 ? new Response("busy", { status: 503 }) : sse({ content: "report" }, "stop");
+      if (++main === 1) {
+        const call = { index: 0, id: "t1", type: "function", function: { name: "task", arguments: JSON.stringify({ description: "look", prompt: "look around" }) } };
+        return sse({ tool_calls: [call] }, "tool_calls");
+      }
+      return sse({ content: "done" }, "stop");
+    };
+    try {
+      const s = await host.sessions.open();
+      await s.send({ kind: "message", content: [{ kind: "text", text: "hi", origin: { by: "user" }, trust: "trusted" }] });
+      expect(child).toBe(2);
+      // 子会话的重试也是一条原地改写的提示：倒计时在走，成功了停在结果上；不再是一条停在"retrying in Ns"的 notify
+      expect(shared.notices).toHaveLength(1);
+      const shown = shared.notices[0]!.map((n) => n.message);
+      expect(new Set(shown.filter((m) => m.includes("(retry 1,"))).size).toBeGreaterThan(1);
+      expect(shown.at(-1)).toMatch(/; succeeded after 1 retry \(\d+s of waiting\)$/);
+      expect(shared.notes.filter((n) => /retrying in/.test(n))).toEqual([]);
     } finally {
       await host.close();
     }

@@ -43,7 +43,8 @@ export function todoTool(onChange?: (todos: Todo[]) => void): Tool {
     description:
       "Maintain a task list for multi-step work. Each call replaces the whole list. " +
       "Use it when a task has three or more steps: write the plan, mark one item in_progress while working on it, " +
-      "and mark items completed as soon as they are done, including the last one before you reply. Skip it for simple tasks.",
+      "and mark items completed as soon as they are done, including the last one before you reply. Skip it for simple tasks, " +
+      "and when the whole task goes to one sub-agent call (task, use_computer): you cannot update the list while that call runs, so it would only jump to all done at the end.",
     inputSchema: {
       type: "object",
       properties: {

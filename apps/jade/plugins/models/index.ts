@@ -307,9 +307,11 @@ export default definePlugin({
       point: "model.before",
       fn: (req) => withSessionHeader(req, ctx.session.id),
     });
-    if (ctx.status) {
+    // 子会话没有状态栏，但重试的提示一样要原地倒计时：不登记的话它的重试只能走进程级的 notify，一直停在"retrying in 60s"
+    {
       const id = ctx.session.id;
       const countdown = (ms: number, label: string) => {
+        if (!ctx.status) return;
         stopCountdown();
         const until = Date.now() + ms;
         const tick = () => {
@@ -320,7 +322,7 @@ export default definePlugin({
         timer = setInterval(tick, 1000);
         tick();
       };
-      countdowns.set(id, countdown);
+      if (ctx.status) countdowns.set(id, countdown);
       retryShows.set(id, (info) => {
         const until = Date.now() + info.delayMs;
         const text = () => {
