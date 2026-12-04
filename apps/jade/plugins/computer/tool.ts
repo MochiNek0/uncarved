@@ -113,6 +113,15 @@ export function pageLoading(elements: readonly Element[]): boolean {
  * 两篇帖子用了 30 轮还没读全；read 一次拿到整页的字
  */
 const MAX_READ_CHARS = 20_000;
+/** read 整页文字那段的开头，elideOldReads 据此认出它 */
+const PAGE_HEAD = "All the text of the page";
+/** read 结果里链接那段的开头 */
+const LINKS_HEAD = "Links on the page (title -> address): to open one, type its address into the address bar or click it; do not make up addresses:";
+/**
+ * 子会话里 read 的整页文字只留最近这么多份，更早的省略（elideOldReads）。一份常有一两万字，读完一篇还一直留着，
+ * 之后每轮重发：linux.sb 精选读了 7 页，子会话输入 73.6 万 token（2026-12-04）
+ */
+export const KEEP_READS = 2;
 /**
  * 只做了一步的调用之后，附在结果里的提醒。主会话交任务时常写"一次点一个""每点一下页面可能会变""报告每一步之后的样子"，
  * deepseek 照任务原文做，压过系统提示词和任务末尾的 HOW_TO_WORK（评测台 numbers 6 次里 2 次一次点一个圆圈，12 轮）。
@@ -808,6 +817,35 @@ export function elideOldLooks(messages: readonly Message[], keep: number, keepTe
   return out;
 }
 
+/**
+ * 投影：read 交回的整页文字只有最近 keep 份原样留着，更早的换成一句话（哪一页、被省略了），模型要的东西它在回复里用 "Noted:" 记下。
+ * 只动本工具产生的整页文字块；没有要省的时原样返回同一个数组
+ */
+export function elideOldReads(messages: readonly Message[], keep: number): Message[] {
+  const isPage = (b: Block) => b.kind === "text" && b.origin.by === "tool" && b.origin.name === "computer" && b.text.startsWith(PAGE_HEAD);
+  const at: [number, number, number][] = [];
+  messages.forEach((m, i) => {
+    if (m.role !== "user") return;
+    m.content.forEach((b, j) => {
+      if (b.kind === "tool_result") b.content.forEach((c, k) => void (isPage(c) && at.push([i, j, k])));
+    });
+  });
+  const drop = at.slice(0, Math.max(0, at.length - keep));
+  if (!drop.length) return messages as Message[];
+  const out = [...messages];
+  for (const [i, j, k] of drop) {
+    const content = [...out[i]!.content];
+    const r = content[j] as Extract<Block, { kind: "tool_result" }>;
+    const blocks = [...r.content];
+    const old = blocks[k] as Extract<Block, { kind: "text" }>;
+    const title = /^All the text of the page( "(?:[^"\\]|\\.)*")?/.exec(old.text)?.[1] ?? "";
+    blocks[k] = { kind: "text", text: `(older page text${title} removed; only what you wrote in your replies is left of it)`, origin: old.origin, trust: old.trust };
+    content[j] = { ...r, content: blocks };
+    out[i] = { ...out[i]!, content };
+  }
+  return out;
+}
+
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, ms)).then(() => signal.throwIfAborted());
 }
@@ -1159,12 +1197,17 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
             ex.length ? `The page has collapsed parts (${ex.slice(0, 3).map((n) => JSON.stringify(n)).join(", ")}): click ${ex.length > 1 ? "them" : "it"} and read again if the hidden part matters.` : "",
           ].filter(Boolean);
           const head =
-            `All the text of the page${title ? ` ${JSON.stringify(title.slice(0, 80))}` : ""}, top to bottom, including what is scrolled out of view` +
+            `${PAGE_HEAD}${title ? ` ${JSON.stringify(title.slice(0, 80))}` : ""}, top to bottom, including what is scrolled out of view` +
             (page.truncated ? ` (only the first ${MAX_READ_CHARS} characters: there is more after the end)` : "") +
             ". Content that loads only when scrolled to is not in it. Nothing was clicked or scrolled; element numbers are those of the latest list." +
             (notes.length ? `\n${notes.join("\n")}` : "") +
+            `\nOnly your latest ${KEEP_READS} page texts stay in view: before reading another page, write what you need from this one in "Noted:" lines.` +
             "\nThe text:";
-          return { content: [{ kind: "text", text: `${head}\n${text}`, origin: { by: "tool", name: "computer" }, trust: "untrusted" }] };
+          // 整页的文字里没有网址：列出标题够长的链接，模型照着打开，不用猜（linux.sb 上猜帖子编号打开了 404 和广告帖）
+          const links = page.links?.length
+            ? `\n\n${LINKS_HEAD}\n${page.links.map((l) => `${l.name} -> ${l.url}`).join("\n")}`
+            : "";
+          return { content: [{ kind: "text", text: `${head}\n${text}${links}`, origin: { by: "tool", name: "computer" }, trust: "untrusted" }] };
         }
       }
       if (place) return await scrollRead(d, input, signal);
@@ -1430,7 +1473,12 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       if (Array.isArray(input.actions) && input.actions.at(-1)?.action === "read") {
         readAfter = input.actions.at(-1)!;
         if (readAfter.element !== undefined || readAfter.x !== undefined || readAfter.y !== undefined) {
-          return { content: "read at the end of an actions list reads the whole page and takes no element or x, y; to read by scrolling an area, give read in a call of its own", isError: true };
+          return {
+            content:
+              "Nothing in this list was done: read at the end of an actions list reads the whole page and takes no element or x, y; " +
+              "give the list again with a plain read at the end, or, to read by scrolling an area, give read in a call of its own",
+            isError: true,
+          };
         }
         input.actions = input.actions.slice(0, -1);
         if (!input.actions.length) return readPage(readAfter as Input, signal);
@@ -1444,7 +1492,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       const ops: Op[] = [];
       for (const [i, s] of steps.entries()) {
         const op = check(s);
-        if (typeof op === "string") return { content: steps.length > 1 ? `step ${i + 1}: ${op}` : op, isError: true };
+        // 一串里有一步不对，整串都没做：说清楚，不然模型以为前面的（打开网址）做了，读到的还是原来的页面（linux.sb，2026-12-04）
+        if (typeof op === "string") return { content: steps.length > 1 ? `step ${i + 1}: ${op}. Nothing in this list was done.` : op, isError: true };
         ops.push(op);
       }
 

@@ -551,8 +551,27 @@ public static class JadeComputer {
         if (n.Length > 0 && n.Length <= 12 && Expander.IsMatch(n) && !expanders.Contains(n)) expanders.Add(n);
       }
     } catch (Exception) {}
-    return "OK " + (cut ? "1" : "0") + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(text)) + " " + images + " " + B64(string.Join("\n", expanders));
+    // 标题够长的链接和它的网址（"标题\t网址"一行一个）：整页的文字里没有网址，linux.sb 上子会话照着标题猜帖子编号，打开了 404 和别的帖子
+    var links = new StringBuilder();
+    var urls = new HashSet<string>();
+    try {
+      var linkCache = new CacheRequest();
+      linkCache.Add(AutomationElement.NameProperty);
+      linkCache.Add(ValuePattern.ValueProperty);
+      AutomationElementCollection found;
+      using (linkCache.Activate()) found = scope.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink));
+      foreach (AutomationElement e in found) {
+        var n = ((string)e.GetCachedPropertyValue(AutomationElement.NameProperty) ?? "").Trim();
+        var u = e.GetCachedPropertyValue(ValuePattern.ValueProperty, true) as string;
+        if (n.Length < LINK_MIN || u == null || !u.StartsWith("http") || !urls.Add(u)) continue;
+        if (links.Length + n.Length + u.Length > LINK_CHARS) break;
+        links.Append(n.Replace('\t', ' ').Replace('\n', ' ')).Append('\t').Append(u).Append('\n');
+      }
+    } catch (Exception) {}
+    return "OK " + (cut ? "1" : "0") + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(text)) + " " + images + " " + B64(string.Join("\n", expanders)) + " " + Convert.ToBase64String(Encoding.UTF8.GetBytes(links.ToString()));
   }
+  // 链接的名字至少这么长才列（帖子、文章的标题；"首页""2""用户名"这种不列），网址加名字最多这么多个字符
+  const int LINK_MIN = 8, LINK_CHARS = 6000;
   static readonly System.Text.RegularExpressions.Regex Expander = new System.Text.RegularExpressions.Regex(
     @"^(展开(全文|全部|更多|阅读)?|查看(全文|全部|更多)|阅读全文|显示(全部|更多)|全文|(show|read|see|view) (more|all)|expand|more)\W*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 

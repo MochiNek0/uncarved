@@ -133,6 +133,8 @@ export interface Page {
   images?: number;
   /** 点了才出来更多内容的按钮、链接的名字（"展开全文"）：折叠着的内容可能不在 text 里 */
   expanders?: string[];
+  /** 标题够长的链接（帖子、文章）和它们的网址：text 里只有标题，没有网址 */
+  links?: { name: string; url: string }[];
 }
 
 export interface Rect {
@@ -227,7 +229,7 @@ const PASTE_MS = 1_500;
  *   shot 长边 质量           → OK 宽 高 缩小后的宽 高 左 上 base64 [截图用的方法]
  *   elements 最多几个        → OK 控件 控件 ...（见 parseElements）
  *   texts 最多几个字符       → OK base64 base64 ...（只有 HelperOptions.texts 时才发）
- *   page 最多几个字符        → OK 截断了(1|0) base64 大图几张 base64(展开按钮的名字，一行一个)，没有能读的东西时 OK（只有 HelperOptions.page 时才发）
+ *   page 最多几个字符        → OK 截断了(1|0) base64 大图几张 base64(展开按钮的名字，一行一个) base64(链接：名字\t网址，一行一个)，没有能读的东西时 OK（只有 HelperOptions.page 时才发）
  *   ocr 最多几个字符         → OK x|y|w|h|base64|指纹 ...（只有 HelperOptions.ocr 时才发，见 parseOcr）
  *   crops x,y,w,h,编号;...   → OK base64(PNG) ...（同上）
  *   settle 最少 最多 0|1 避开的窗口 → OK 毫秒 停下来(1|0) 变过(1|0)
@@ -372,10 +374,14 @@ export function helperDriver(opts: HelperOptions): Driver {
     ...(opts.page
       ? {
           async page(maxChars: number, signal: AbortSignal) {
-            const [, cut, b, images, ex] = (await run(`page ${maxChars}`, signal)).split(" ");
+            const [, cut, b, images, ex, ln] = (await run(`page ${maxChars}`, signal)).split(" ");
             if (b === undefined) return undefined;
             const expanders = ex ? Buffer.from(ex, "base64").toString("utf8").split("\n").filter(Boolean) : [];
-            return { text: Buffer.from(b, "base64").toString("utf8"), truncated: cut === "1", images: Number(images) || 0, expanders };
+            const links = (ln ? Buffer.from(ln, "base64").toString("utf8").split("\n") : []).flatMap((l) => {
+              const [name, url] = l.split("\t");
+              return name && url ? [{ name, url }] : [];
+            });
+            return { text: Buffer.from(b, "base64").toString("utf8"), truncated: cut === "1", images: Number(images) || 0, expanders, links };
           },
         }
       : {}),

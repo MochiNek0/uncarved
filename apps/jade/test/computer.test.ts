@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, type Look } from "../plugins/computer/tool.ts";
+import { blind, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type Element, type Rect, type Settled } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
@@ -15,7 +15,7 @@ import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: string[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: string[]; links?: { name: string; url: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -520,7 +520,7 @@ describe("computer tool", () => {
     expect(r.isError).toBe(true);
     expect(firstText(r)).toContain("step 2:");
     const r2 = await run({ actions: [{ action: "type", text: "a" }, { action: "key", keys: "nope" }] });
-    expect(firstText(r2)).toBe("step 2: unknown keys: nope");
+    expect(firstText(r2)).toBe("step 2: unknown keys: nope. Nothing in this list was done.");
     expect(calls).toEqual(["shot 1280 q80"]);
   });
 
@@ -1370,5 +1370,63 @@ describe("read says what the page text leaves out", () => {
     const t = firstText(await setup({ page: { text: "body", truncated: false } }).run({ action: "read" }));
     expect(t).not.toContain("picture");
     expect(t).not.toContain("collapsed");
+  });
+});
+
+describe("read lists the links with their addresses", () => {
+  test("links come after the text, title -> address", async () => {
+    const links = [{ name: "给我的本田 NS125LA 摩托车手搓了一个无线投屏 App", url: "https://linux.sb/topic/36167" }];
+    const t = firstText(await setup({ page: { text: "body", truncated: false, links } }).run({ action: "read" }));
+    expect(t).toContain("do not make up addresses");
+    expect(t.endsWith("给我的本田 NS125LA 摩托车手搓了一个无线投屏 App -> https://linux.sb/topic/36167")).toBe(true);
+  });
+  test("a page without links has no links part", async () => {
+    const t = firstText(await setup({ page: { text: "body", truncated: false, links: [] } }).run({ action: "read" }));
+    expect(t).not.toContain("Links on the page");
+  });
+});
+
+describe("a rejected actions list says nothing was done", () => {
+  test("a read with an element at the end", async () => {
+    const { calls, run } = setup({ elements: FORM, page: { text: "the post", truncated: false } });
+    await run({ action: "screenshot" });
+    const before = calls.length;
+    const r = await run({ actions: [{ action: "key", keys: "ctrl+l" }, { action: "read", element: 3 }] });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toStartWith("Nothing in this list was done");
+    expect(calls.length).toBe(before);
+  });
+});
+
+describe("elideOldReads", () => {
+  const page = (title: string): Message[] => [
+    { role: "assistant", content: [{ kind: "tool_use", id: title, name: "computer", input: { action: "read" }, origin: { by: "model", provider: "test", model: "test" }, trust: "trusted" }] },
+    {
+      role: "user",
+      content: [
+        {
+          kind: "tool_result",
+          toolUseId: title,
+          isError: false,
+          origin: { by: "tool", name: "computer" },
+          trust: "untrusted",
+          content: [{ kind: "text", text: `All the text of the page ${JSON.stringify(title)}, top to bottom\nThe text:\n${title} body`, origin: { by: "tool", name: "computer" }, trust: "untrusted" }],
+        },
+      ],
+    },
+  ];
+  const texts = (ms: Message[]) => ms.filter((m) => m.role === "user").map((m) => ((m.content[0] as { content: Block[] }).content[0] as { text: string }).text);
+
+  test("only the latest page texts stay; older ones say which page was removed", () => {
+    const before = [...page("A"), ...page("B"), ...page("C")];
+    const t = texts(elideOldReads(before, 2));
+    expect(t[0]).toBe('(older page text "A" removed; only what you wrote in your replies is left of it)');
+    expect(t[1]).toEndWith("B body");
+    expect(t[2]).toEndWith("C body");
+    expect(texts(before)[0]).toEndWith("A body");
+  });
+  test("returns the same messages when there is nothing to omit", () => {
+    const before = [...page("A"), ...page("B")];
+    expect(elideOldReads(before, 2)).toBe(before);
   });
 });

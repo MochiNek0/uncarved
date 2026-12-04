@@ -9,6 +9,7 @@
 import type { Block, ChildRef, EventDataMap, Message, SessionRef, Tool, ToolResult, Usage } from "uncarved";
 import type { ChildSession } from "@uncarved/jade-api";
 import { HINTS, type Platform } from "./platform.ts";
+import { KEEP_READS } from "./tool.ts";
 
 export const USE_COMPUTER = "use_computer";
 
@@ -108,7 +109,7 @@ export const systemPrompt = (p: Platform = "windows") =>
   "To read text, use the screenshot, the element list and the text after it; to read a whole page, article or post with its replies, use the computer action read, which gives all of its text at once (in a chat app, give it the message area and how many screens to read: negative for earlier messages); " +
   "never copy and paste to read or check text: " +
   "the clipboard is the user's, and pasting it can put their private text into a message box. " +
-  `Only your latest ${KEEP_LOOKS === 2 ? "two" : KEEP_LOOKS} screenshots and element lists stay in view; older ones are removed, and your thinking from earlier turns is not kept. ` +
+  `Only your latest ${KEEP_LOOKS === 2 ? "two" : KEEP_LOOKS} screenshots and element lists, and your latest ${KEEP_READS === 2 ? "two" : KEEP_READS} page texts from read, stay in view; older ones are removed, and your thinking from earlier turns is not kept. ` +
   "For your recent screens the text they showed stays, after \"the text that screen showed\": read it there instead of going back to that screen. " +
   "So when a screen shows something you will need later (an answer, a time, a name, what a message says, that a place has nothing useful), " +
   "write it in the text of your reply, as a line starting with \"Noted:\", before the tool call. These notes stay; do not go back to a screen you have noted. " +
@@ -269,6 +270,9 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
       "If the report shows something left to do, call again with what remains: within the same request the same sub-agent continues, remembering what it saw and did. " +
       "If it says the steps are done and the screen shows no error, take it as done: many apps and pages give no clear success message, " +
       "and a second call only reads the same screen again, so do not call again to re-read, confirm or double-check what the report already says. " +
+      // 2026-12-04：同一句"给我全文"，一次给了全文，一次主模型自己以"版权"为由只让子会话写摘要（jade 里没有这样的规定）
+      "What is on the user's screen is theirs to read: when they ask for the whole text of something open there (an article, a post, a chat, a document), " +
+      "ask the sub-agent for it word for word and give it to them in full, not a summary of it. " +
       `${CONSEQUENTIAL} ` +
       "So for a routine reply the user asked for, hand over reading what is needed and sending the reply as one task: there is no need to have it look things up first and send in a second call. " +
       "For (1) and (2) without the user's explicit ask, ask the user before handing over the step.",

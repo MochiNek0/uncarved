@@ -19,7 +19,7 @@ import type { Driver } from "./driver.ts";
 import { linuxDriver, linuxNotes } from "./linux.ts";
 import { macosDriver } from "./macos.ts";
 import { currentPlatform, type Platform } from "./platform.ts";
-import { computerTool, elideOldLooks, KEEP_TEXTS, type ComputerTool } from "./tool.ts";
+import { computerTool, elideOldLooks, elideOldReads, KEEP_READS, KEEP_TEXTS, type ComputerTool } from "./tool.ts";
 import { windowsDriver } from "./windows.ts";
 
 /** use_computer 正在开的子会话：那次调用的 parent.eventId 和子会话的状态。子会话的 session() 据此知道自己是 computer 模式 */
@@ -160,7 +160,7 @@ export default definePlugin({
           return { ...req, system: [] };
         },
       });
-      ctx.kernel.hook({ kind: "transform", point: "context.project", fn: (messages) => elideOldLooks(messages, KEEP_LOOKS, KEEP_TEXTS) });
+      ctx.kernel.hook({ kind: "transform", point: "context.project", fn: (messages) => elideOldReads(elideOldLooks(messages, KEEP_LOOKS, KEEP_TEXTS), KEEP_READS) });
       return;
     }
 
