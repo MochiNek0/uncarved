@@ -2,8 +2,8 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, type Look } from "../plugins/computer/tool.ts";
-import { StoppedError, parseElements, parseOcr, type Driver, type OcrLine, type Element, type Rect, type Settled } from "../plugins/computer/driver.ts";
+import { blind, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type Look } from "../plugins/computer/tool.ts";
+import { StoppedError, parseElements, parseOcr, parseWindows, type Driver, type OcrLine, type Element, type Rect, type Settled, type WindowInfo } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
 import { describeSteps } from "../plugins/computer/delegate.ts";
@@ -15,7 +15,7 @@ import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string }[]; below?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing" };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing" };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -113,6 +113,18 @@ function fakeDriver(opts: Opts = {}) {
           },
         }
       : {}),
+    ...(opts.windows
+      ? {
+          async windows() {
+            calls.push("windows");
+            return opts.windows!;
+          },
+          async activate(id: number) {
+            if (opts.activateFails) throw new Error(opts.activateFails);
+            calls.push(`activate ${id}`);
+          },
+        }
+      : {}),
     ...(opts.crops
       ? {
           async crops(regions: readonly (Rect & { label: number })[]) {
@@ -168,6 +180,32 @@ describe("computer tool", () => {
     expect(r.isError).toBeFalsy();
     expect(firstText(r)).toBe("Done: clicked left x2 at (100, 50). Screen now (1280x720):");
     expect(calls).toEqual(["shot 1280 q80", "click 200 100 left 2", "shot 1280 q80"]);
+  });
+
+  test("a click by coordinates says which listed element it landed on", async () => {
+    const { run } = setup({ elements: FORM });
+    await run({ action: "screenshot" });
+    // Submit 在截图里是 (20, 280)–(80, 320)；Email 输入框是 (20, 180)–(320, 220)
+    expect(firstText(await run({ action: "click", x: 50, y: 300 }))).toBe('Done: clicked left at (50, 300) on button "Submit". Screen now (1280x720):');
+    expect(firstText(await run({ action: "click", x: 600, y: 600 }))).toBe("Done: clicked left at (600, 600). Screen now (1280x720):");
+  });
+
+  test("select on a page <select> the browser layer handles picks the option without opening the dropdown", async () => {
+    const { driver, calls } = fakeDriver({ elements: FORM });
+    const chosen: string[] = [];
+    driver.choose = async (x, y, option) => {
+      chosen.push(`${x},${y} ${option}`);
+      return option === "Nope" ? { handled: true, error: "no option \"Nope\" in that dropdown" } : { handled: true, name: "Blue" };
+    };
+    const tool = computerTool({ driver: () => driver });
+    const run = (input: unknown): Promise<ToolResult> => tool.execute(input, { signal: new AbortController().signal } as never);
+    await run({ action: "screenshot" });
+    expect(firstText(await run({ action: "select", element: 1, option: "blue" }))).toBe('Done: selected "Blue" on [1] edit "Email". Screen now (1280x720):');
+    expect(chosen).toEqual(["340,400 blue"]);
+    expect(calls.some((c) => c.startsWith("click"))).toBe(false);
+    const bad = await run({ action: "select", element: 1, option: "Nope" });
+    expect(bad.isError).toBe(true);
+    expect(firstText(bad)).toContain('Step 1 failed: no option "Nope" in that dropdown');
   });
 
   test("on a display left of the primary one, screenshot coordinates and element positions are offset by where it is", async () => {
@@ -1381,6 +1419,17 @@ describe("read says what the page text leaves out", () => {
     expect(t).toContain('1. "展开全文" after "我们接下来到底该何去何从呢？": the text before it ends whole');
     expect(t).toContain("no need to click");
   });
+  test("folded replies are always said to be missing from the text, whatever comes before them", async () => {
+    const expanders = [{ name: "展开剩余 5 条回复", before: "…感谢分享，已经用上了。", more: true }];
+    const t = firstText(await setup({ page: { text: "body", truncated: false, expanders } }).run({ action: "read" }));
+    expect(t).toContain('1. "展开剩余 5 条回复" after "感谢分享，已经用上了。": replies or comments folded away behind it are not in this text');
+    expect(t).not.toContain("no need to click");
+  });
+  test("a page that loaded more while being read says so, and nothing about scrolling to the bottom", async () => {
+    const t = firstText(await setup({ page: { text: "body", truncated: false, below: false, loaded: true } }).run({ action: "read" }));
+    expect(t).toContain("Scrolling to the bottom while reading loaded more");
+    expect(t).not.toContain("not scrolled to the bottom");
+  });
   test("a page not scrolled to the bottom says how to load the rest", async () => {
     const t = firstText(await setup({ page: { text: "body", truncated: false, below: true } }).run({ action: "read" }));
     expect(t).toContain("not scrolled to the bottom");
@@ -1501,5 +1550,82 @@ describe("scroll to a text", () => {
   });
   test("is explained to the reviewer", () => {
     expect(explainSteps({ action: "scroll", to: "展开全文" }, undefined)).toContain("until");
+  });
+});
+
+describe("windows", () => {
+  const wins: WindowInfo[] = [
+    { id: 101, title: "Pull requests · vibeus/vibe-portal - Google Chrome", app: "chrome.exe", minimized: false, active: true },
+    { id: 202, title: "烧饼社区 - Google Chrome", app: "chrome.exe", minimized: true, active: false },
+    { id: 303, title: "微信", app: "Weixin.exe", minimized: false, active: false },
+  ];
+  const buttons: Element[] = [{ role: "button", name: "Submit", x: 80, y: 580, width: 40, height: 40 }];
+
+  test("parseWindows reads the helper's reply", () => {
+    const b = (t: string) => Buffer.from(t, "utf8").toString("base64");
+    expect(parseWindows(`OK 101,a,${b("chrome.exe")},${b("a - Google Chrome")} 202,m,${b("Weixin.exe")},${b("微信")} 0,,,`)).toEqual([
+      { id: 101, title: "a - Google Chrome", app: "chrome.exe", minimized: false, active: true },
+      { id: 202, title: "微信", app: "Weixin.exe", minimized: true, active: false },
+    ]);
+    expect(parseWindows("OK")).toEqual([]);
+  });
+
+  test("the list numbers windows apart from elements and marks the active and minimized ones", () => {
+    const text = describeWindows(wins);
+    expect(text.startsWith(WINDOWS_HEAD)).toBe(true);
+    expect(text).toContain('window 1: chrome.exe "Pull requests · vibeus/vibe-portal - Google Chrome" (active)');
+    expect(text).toContain('window 2: chrome.exe "烧饼社区 - Google Chrome" (minimized)');
+    expect(text).toContain('window 3: Weixin.exe "微信"');
+  });
+
+  test("the window list comes with the task, as data", async () => {
+    const { driver } = fakeDriver({ windows: wins });
+    const blocks = await computerTool({ driver: () => driver }).firstLook(new AbortController().signal);
+    const list = blocks.find((b) => b.kind === "text" && b.text.startsWith(WINDOWS_HEAD));
+    expect(list).toBeDefined();
+    expect(list!.trust).toBe("untrusted");
+  });
+
+  test("a window step brings that window to the front; element numbers from before it are not used", async () => {
+    const { calls, run } = setup({ windows: wins, elements: buttons });
+    await run({ action: "screenshot" });
+    expect(allText(await run({ action: "windows" }))).toContain("window 2:");
+    const r = await run({ actions: [{ action: "window", window: 2 }, { action: "click", element: 1 }] });
+    expect(calls).toContain("activate 202");
+    expect(calls.some((c) => c.startsWith("click"))).toBe(false);
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toContain('brought window 2 "烧饼社区 - Google Chrome" to the front');
+    expect(firstText(r)).toContain("another window was brought to the front");
+  });
+
+  test("a window step needs the list, and a number in it", async () => {
+    const none = setup({ windows: wins });
+    expect(firstText(await none.run({ action: "window", window: 1 }))).toContain("give action windows first");
+    const { run, calls } = setup({ windows: wins });
+    await run({ action: "windows" });
+    const r = await run({ actions: [{ action: "key", keys: "ctrl+t" }, { action: "window", window: 4 }] });
+    expect(firstText(r)).toContain("step 2: window must be a number from the latest window list (1..3). Nothing in this list was done.");
+    expect(calls.some((c) => c.startsWith("key"))).toBe(false);
+  });
+
+  test("a window that cannot come to the front is a failed step, with a fresh screenshot", async () => {
+    const { run } = setup({ windows: wins, activateFails: "that window is no longer open: list the windows again" });
+    await run({ action: "windows" });
+    const r = await run({ action: "window", window: 3 });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toContain("Step 1 failed: that window is no longer open");
+    expect(typeof r.content !== "string" && r.content.some((b) => b.kind === "image")).toBe(true);
+  });
+
+  test("without the driver's window functions, windows says so", async () => {
+    const { run } = setup();
+    const r = await run({ action: "windows" });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toContain("not available");
+  });
+
+  test("the approval text names the window", () => {
+    expect(explainSteps({ action: "window", window: 3 }, undefined, wins)).toContain('bring the window "微信" (Weixin.exe) to the front');
+    expect(explainSteps({ action: "windows" }, undefined)).toContain("List the open windows");
   });
 });

@@ -11,10 +11,12 @@
 
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Block, Usage } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
 import type { Commands, Models, Renderers } from "@uncarved/jade-api/services";
 import { describeSteps, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
+import { browserDriver, startBridge, type Bridge } from "./browser.ts";
 import type { Driver } from "./driver.ts";
 import { linuxDriver, linuxNotes } from "./linux.ts";
 import { macosDriver } from "./macos.ts";
@@ -42,9 +44,42 @@ const enabled = () => on && platform !== undefined;
 let warnedLinux = false;
 const DRIVERS: Record<Platform, () => Driver> = { windows: windowsDriver, macos: macosDriver, linux: linuxDriver };
 
+/**
+ * 浏览器扩展连过来的服务（browser.ts）。只有 Windows：网页在屏幕上的位置靠 UI Automation 里的网页 document 和标出的网页控件。
+ * computer use 开着时才开，扩展连上之前（最多 30 s）照旧走 UI Automation
+ */
+let bridge: Bridge | undefined;
+const startBrowser = () => {
+  if (platform === "windows" && enabled()) bridge ??= startBridge();
+};
+/** 扩展的文件夹：在 chrome://extensions 里"加载已解压的扩展程序"选它 */
+const EXTENSION_DIR = fileURLToPath(new URL("./extension", import.meta.url));
+const newDriver = (): Driver => {
+  const d = DRIVERS[platform!]();
+  startBrowser();
+  return bridge ? browserDriver(d, bridge) : d;
+};
+
+/** /computer 里说浏览器扩展接上了没有 */
+function browserStatus(): string {
+  if (platform !== "windows") return "";
+  const conns = bridge?.conns() ?? [];
+  if (conns.length) {
+    const agents = conns.map((c) => /(Edg|Chrome)\/[\d.]+/.exec(c.hello?.agent ?? "")?.[0] ?? "a browser").join(", ");
+    return `Browser extension: connected (${agents}). In that browser, pages are read from the page itself.\n`;
+  }
+  const why = bridge?.error();
+  return (
+    `Browser extension: not connected${why ? ` (${why})` : ""}. To let computer use read pages in Chrome or Edge from the page itself, ` +
+    `open chrome://extensions in the browser profile it should use, turn on developer mode, click "Load unpacked" and pick ${EXTENSION_DIR}; ` +
+    "it connects within 30 s while computer use is on.\n"
+  );
+}
+
 export default definePlugin({
   process(ctx) {
     on = ctx.config.enabled === true || process.env.JADE_COMPUTER === "1";
+    startBrowser();
     const configFile = path.join(ctx.home, "config.json");
     ctx.service<Commands>("commands@1")?.register({
       name: "computer",
@@ -61,6 +96,7 @@ export default definePlugin({
             `Computer use (beta) is ${on ? "on" : "off"}.${env}\n` +
             "When on, the model hands screen work to a sub-agent (use_computer) that sees screenshots and clicks and types; each action goes through approval like other tools.\n" +
             (platform === "linux" ? linuxNotes() : "") +
+            (on ? browserStatus() : "") +
             `${platform === "windows" ? "" : `The ${platform === "macos" ? "macOS" : "Linux"} driver has only run in CI so far. `}/computer on|off turns it on or off from the next session.`
           );
         }
@@ -70,12 +106,15 @@ export default definePlugin({
           return `Could not update ${configFile}: ${e instanceof Error ? e.message : String(e)}`;
         }
         on = arg === "on" || env !== "";
+        startBrowser();
         return `Computer use (beta) is ${arg} from the next session (/clear or restart).${env}`;
       },
     });
     ctx.effect(() => () => {
       driver?.close();
       driver = undefined;
+      bridge?.close();
+      bridge = undefined;
     });
     const renderers = ctx.service<Renderers>("renderers@1");
     // preview（问用户批准时显示）和 review（auto 模式的审查看的）：点的是哪个控件、在哪个窗口
@@ -143,7 +182,7 @@ export default definePlugin({
             return res.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("");
           }
         : undefined;
-      const tool = computerTool({ driver: () => (driver ??= DRIVERS[platform!]()), available, platform, ...(read ? { read } : {}) });
+      const tool = computerTool({ driver: () => (driver ??= newDriver()), available, platform, ...(read ? { read } : {}) });
       ctx.kernel.tool(tool);
       active = tool;
       await ctx.effect(() => () => {

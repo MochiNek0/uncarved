@@ -61,6 +61,8 @@ export interface Element {
    * 好按编号点。驱动的 elements() 不给它
    */
   ocr?: true;
+  /** 在网页里（网页 document 的后代）：elements() 给了 web 时 Windows 的驱动才标。browser.ts 换成 DOM 读到的 */
+  web?: true;
 }
 
 export interface Driver {
@@ -92,8 +94,8 @@ export interface Driver {
   foreground(signal: AbortSignal): Promise<number>;
   /** 前台窗口的标题（没有前台窗口时是空的） */
   title(signal: AbortSignal): Promise<string>;
-  /** 前台窗口里能操作的控件，按界面上的顺序，最多 max 个 */
-  elements(max: number, signal: AbortSignal): Promise<Element[]>;
+  /** 前台窗口里能操作的控件，按界面上的顺序，最多 max 个。web：标出哪些在网页里（Element.web；只有 Windows 的驱动标） */
+  elements(max: number, signal: AbortSignal, web?: boolean): Promise<Element[]>;
   /**
    * 前台窗口里看得见的文字（网页段落、聊天记录、标签），按界面上的顺序，合计最多 maxChars 个字符。
    * 截图会被省略、控件列表只有能操作的东西，读消息这类任务要靠它（见设计文档 5.4 第 10a 项）。三个驱动都有（macOS 读 AXStaticText，Linux 读 AT-SPI 里有自己文字的节点）
@@ -126,7 +128,31 @@ export interface Driver {
    * 窗口没铺满屏幕时告诉模型它在截图里的哪一块，免得按截图估的坐标点到窗口外面。三个驱动都有（macOS 按点，Linux 含窗口管理器的边框、不含 GTK 窗口的阴影）
    */
   window?(signal: AbortSignal): Promise<Rect | undefined>;
+  /**
+   * 这一点上是网页的 <select> 时直接选上名字是 option 的那项（Chrome 的下拉弹出框不在网页里，点开了也读不到选项）：
+   * handled 为 false 时不是 <select>，照常点开再找；error 是找不到这一项。只有接上浏览器扩展时有（browser.ts）
+   */
+  choose?(x: number, y: number, option: string, signal: AbortSignal): Promise<{ handled: false } | { handled: true; name?: string; error?: string }>;
+  /**
+   * 打开着的顶层窗口（任务栏、alt+tab 里的那些，不含 jade 自己的），从上到下（最近用过的在前）。
+   * 子会话只看得见前台窗口，要去别的窗口时原来只能按 alt+tab、点任务栏去碰运气（两个 Chrome 时进了另一个，2026-12-04）。目前只有 Windows 的驱动有
+   */
+  windows?(signal: AbortSignal): Promise<WindowInfo[]>;
+  /** 把 windows() 里的一个窗口换到前台（最小化的先还原）；不在了、换不过去时报错 */
+  activate?(id: number, signal: AbortSignal): Promise<void>;
   close(): void;
+}
+
+/** windows() 里的一个窗口 */
+export interface WindowInfo {
+  /** 驱动里的编号（Windows 的窗口句柄），activate 用 */
+  id: number;
+  title: string;
+  /** 程序：chrome.exe、WeChat.exe */
+  app: string;
+  minimized: boolean;
+  /** 是前台窗口 */
+  active: boolean;
 }
 
 /** 屏幕上的一块：虚拟桌面的物理像素 */
@@ -149,9 +175,11 @@ export interface Page {
   /** 页面里的大图（截图、海报）有几张：图里的字不在 text 里 */
   images?: number;
   /** 点了才出来更多内容的按钮、链接（"展开全文"），按页面上的先后，和它前面最近的一段文字：前面那段断了，折叠着的内容不在 text 里 */
-  expanders?: { name: string; before: string }[];
+  expanders?: { name: string; before: string; more?: boolean }[];
   /** 页面还没滚到底：往下滚才加载的（更多回复、评论）不在 text 里。不知道时没有 */
   below?: boolean;
+  /** 读的时候滚到底加载出了更多（浏览器扩展），已经在 text 里；可能还有 */
+  loaded?: boolean;
   /** 标题够长的链接（帖子、文章）和它们的网址：text 里只有标题，没有网址 */
   links?: { name: string; url: string }[];
   /** 前几张大图的名字（多是文件名或 alt，可能是空的）和它前面最近的一段文字：图在页面的哪里 */
@@ -207,6 +235,7 @@ export function parseElements(reply: string): Element[] {
         ...(flags.includes("c") ? { checked: true } : flags.includes("u") ? { checked: false } : {}),
         ...(flags.includes("s") ? { selected: true } : {}),
         ...(flags.includes("d") ? { disabled: true } : {}),
+        ...(flags.includes("w") ? { web: true as const } : {}),
         ...(scroll ? { scroll: view !== undefined && view >= 0 ? { percent: percent!, view } : { percent: percent! } } : {}),
         x: +x!,
         y: +y!,
@@ -235,6 +264,8 @@ export interface HelperOptions {
   ocr?: boolean;
   /** 辅助进程认得 window 命令 */
   window?: boolean;
+  /** 辅助进程认得 windows、activate 命令 */
+  windows?: boolean;
 }
 
 const COMMAND_MS = 15_000;
@@ -250,7 +281,7 @@ const PASTE_MS = 1_500;
  * 按行协议的驱动。辅助进程先回一行 READY，之后每收一行命令回一行：
  * OK ...、ERR 原因，或者 STOP（急停：鼠标在左上角，没执行）。命令：
  *   shot 长边 质量           → OK 宽 高 缩小后的宽 高 左 上 base64 [截图用的方法]
- *   elements 最多几个        → OK 控件 控件 ...（见 parseElements）
+ *   elements 最多几个 [1]    → OK 控件 控件 ...（见 parseElements；1：标出网页里的，只有 Windows）
  *   texts 最多几个字符       → OK base64 base64 ...（只有 HelperOptions.texts 时才发）
  *   page 最多几个字符        → OK 截断了(1|0) base64 大图几张 base64(展开按钮：名字\t前面的文字，一行一个) base64(链接：名字\t网址，一行一个) base64(大图：名字\t前面的文字，一行一个) 没滚到底(1|0|-)，没有能读的东西时 OK（只有 HelperOptions.page 时才发）
  *   reveal base64(文字) [base64(after)] → OK base64(找到的名字) 类型 同档的个数 看得见(1|0) base64(每个前面的文字，一行一个)，找不到时 ERR（只有 HelperOptions.reveal 时才发）
@@ -259,6 +290,8 @@ const PASTE_MS = 1_500;
  *   settle 最少 最多 0|1 避开的窗口 → OK 毫秒 停下来(1|0) 变过(1|0)
  *   fg                       → OK 前台窗口的编号
  *   title                    → OK base64
+ *   windows                  → OK 窗口 窗口 ...，每个是 句柄,标记,base64(程序),base64(标题)；标记里 m 最小化、a 前台（只有 HelperOptions.windows 时才发）
+ *   activate 句柄            → OK，换不过去时 ERR（同上）
  *   click x y 按钮 次数 [按住毫秒] / move x y / drag x1 y1 x2 y2 按钮 / scroll x y 格数 → OK
  *   scrollto x y top|bottom  → OK 百分比
  *   type base64              → OK
@@ -382,8 +415,8 @@ export function helperDriver(opts: HelperOptions): Driver {
     async title(signal) {
       return Buffer.from((await run("title", signal)).split(" ")[1] ?? "", "base64").toString("utf8");
     },
-    async elements(max, signal) {
-      return parseElements(await run(`elements ${max}`, signal));
+    async elements(max, signal, web) {
+      return parseElements(await run(`elements ${max}${web ? " 1" : ""}`, signal));
     },
     ...(opts.texts
       ? {
@@ -403,8 +436,8 @@ export function helperDriver(opts: HelperOptions): Driver {
             const pairs = (s: string | undefined) =>
               (s ? Buffer.from(s, "base64").toString("utf8").split("\n") : []).flatMap((l) => {
                 if (!l) return [];
-                const [name = "", before = ""] = l.split("\t");
-                return [{ name, before }];
+                const [name = "", before = "", more] = l.split("\t");
+                return [{ name, before, ...(more === "1" ? { more: true } : {}) }];
               });
             const expanders = pairs(ex);
             const links = (ln ? Buffer.from(ln, "base64").toString("utf8").split("\n") : []).flatMap((l) => {
@@ -459,6 +492,29 @@ export function helperDriver(opts: HelperOptions): Driver {
           },
         }
       : {}),
+    ...(opts.windows
+      ? {
+          async windows(signal: AbortSignal) {
+            return parseWindows(await run("windows", signal));
+          },
+          async activate(id: number, signal: AbortSignal) {
+            await run(`activate ${id}`, signal);
+          },
+        }
+      : {}),
     close: kill,
   };
+}
+
+/** windows 命令的回复，导出给测试 */
+export function parseWindows(line: string): WindowInfo[] {
+  const b64 = (t: string | undefined) => Buffer.from(t ?? "", "base64").toString("utf8");
+  return line
+    .split(" ")
+    .slice(1)
+    .flatMap((w) => {
+      const [id, flags = "", app, title] = w.split(",");
+      const n = Number(id);
+      return Number.isFinite(n) && n !== 0 ? [{ id: n, title: b64(title), app: b64(app), minimized: flags.includes("m"), active: flags.includes("a") }] : [];
+    });
 }

@@ -113,6 +113,14 @@ export const systemPrompt = (p: Platform = "windows") =>
   "For your recent screens the text they showed stays, after \"the text that screen showed\": read it there instead of going back to that screen. " +
   "So when a screen shows something you will need later (an answer, a time, a name, what a message says, that a place has nothing useful), " +
   "write it in the text of your reply, as a line starting with \"Noted:\", before the tool call. These notes stay; do not go back to a screen you have noted. " +
+  // 2026-12-04 淘宝查价：Chrome 弹出选个人资料的窗口，子会话选了访客模式，没有登录状态，淘宝一直要登录，最后什么都没查到
+  "When the screen asks for a choice that is the user's and the task does not settle it (which browser profile or account to use, whether to sign in), " +
+  "stop and report the choices you see instead of picking one; do not switch to a guest or private window to get around a sign-in. " +
+  // 2026-12-04 linux.sb：要的 Chrome 不在前台，子会话按 alt+tab、点任务栏碰运气，进了另一个个人资料的 Chrome，在里面翻个人资料菜单
+  (p === "windows"
+    ? "The window list that comes with the task shows every open window: when the one you need is not in front, bring it to the front with a window step; " +
+      "do not use alt+tab or the taskbar, and do not work in another window of the same program to get there (switching profiles or accounts inside it). "
+    : "") +
   "Do what the task asks and no more. Once its steps are done and the screenshot shows no error, report: many apps and pages give no clear success message, and that is fine. " +
   // 2026-12-01 评测 blind-chat：点"发送"没点中，子会话看到输入框里的字就报告"消息气泡已显示"
   "Text still in an input box has not been sent: after sending a message, the box is empty and the message shows in the conversation; " +
@@ -155,6 +163,7 @@ export function describeSteps(input: unknown): string {
     if (i.action === "type") return `type ${JSON.stringify(i.text ?? "")}`;
     if (i.action === "key") return `key ${i.keys ?? ""}`;
     if (i.action === "wait") return `wait ${i.ms}ms`;
+    if (i.action === "window") return `window ${(i as { window?: number }).window ?? ""}`;
     return String(i.action ?? "");
   };
   const i = (input ?? {}) as Step & { actions?: Step[]; steps?: Step[]; code?: unknown; title?: unknown };
@@ -216,10 +225,12 @@ export function notedLines(messages: readonly Message[], start = 0): string[] {
 }
 
 /** start 之后（这次调用里）最后一条有文字的回复 */
+// 报告是最后一条不再调用工具的回复里的话：调用工具的回复里那句（多是 "Noted:"）不算，否则用完轮数时拿它当报告，主会话只看到最后一条笔记
 const lastText = (s: ChildSession, start = 0) => {
   for (let i = s.state.messages.length - 1; i >= start; i--) {
     const m = s.state.messages[i]!;
     if (m.role !== "assistant") continue;
+    if (m.content.some((b) => b.kind === "tool_use")) return "";
     const t = m.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("\n").trim();
     if (t) return t;
   }

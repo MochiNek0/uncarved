@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "jade computer use",
+  "version": "0.1.0",
+  "description": "Lets jade's computer use read pages in this browser and find what to click. jade still clicks and types with the mouse and keyboard.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtH2RKgAE8y3su/h5V+Haoi4rZLAZiPCTydXm1E4nC57McCUxMef2xPXIZMsmmWaLpB0ANOFb6t9o0HCSuk9IUorI88OveXCh6vNhtuuLGkmINW42b+e6Xf/2399i9JpElIawUkzTa1qf7bxQKJwaw2+QMqhUihnnGEOXtUB8ooSkce0ujIJFMG5dSng50VrMHNzLpy09l88pWaRl7Xv2YVsw00cKeYXl/aWeZtavncP7ejn5il2JhS7qnLgl8XkVap0aYd2RBMDWiJuANNZ/Z8bqtsv6PwuHpCj7pRd/34cZINf9O58LA91BwUW124h7iIuwx8tone1W9rCNtYqrWwIDAQAB",
+  "minimum_chrome_version": "116",
+  "icons": { "16": "icons/icon16.png", "32": "icons/icon32.png", "48": "icons/icon48.png", "128": "icons/icon128.png" },
+  "action": { "default_title": "jade computer use", "default_icon": { "16": "icons/icon16.png", "32": "icons/icon32.png" } },
+  "background": { "service_worker": "background.js" },
+  "permissions": ["scripting", "tabs", "webNavigation", "alarms"],
+  "host_permissions": ["<all_urls>"]
+}

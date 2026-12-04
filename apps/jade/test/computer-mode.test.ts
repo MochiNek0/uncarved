@@ -9,7 +9,7 @@ import type { UI } from "../src/index.ts";
 import type { Block, Message, RuntimeNotice } from "uncarved";
 import { CONTINUE_NOTE, describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
 import { DELEGATION } from "../src/session.ts";
-import { cleanup, say, scriptedHost, textOf, use } from "./scripted-ui.ts";
+import { cleanup, MODEL, say, scriptedHost, type Step, textOf, use } from "./scripted-ui.ts";
 
 afterEach(cleanup);
 setDefaultTimeout(30_000);
@@ -116,6 +116,24 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     // 第 MAX_ROUNDS 次回复之后不再请求子会话的下一轮，而是追加 WRAP_UP 要报告
     expect(textOf(reqs[MAX_ROUNDS + 1]!.messages.at(-1)!.content)).toBe(WRAP_UP);
     expect(textOf(reqs.at(-1)!.messages.at(-1)!.content)).toBe(`${LIMIT_NOTE}\n\nDid half of it.`);
+  });
+
+  test("a Noted: line written before a tool call is not taken for the report when the child runs out of turns", async () => {
+    const { host, shared, send } = await scriptedHost(NO_READ);
+    const noted: Step = { content: [{ kind: "text", text: "Noted: price 245.", origin: MODEL, trust: "trusted" }, ...(use("c0", "computer", { action: "wait", ms: 20_000 }) as { content: Block[] }).content], stopReason: "tool_use" };
+    shared.script.push(
+      use("u1", "use_computer", { goal: "do a long thing" }),
+      noted,
+      ...Array.from({ length: MAX_ROUNDS - 1 }, (_, i) => use(`c${i + 1}`, "computer", { action: "wait", ms: 20_000 })),
+      say("Found three prices."),
+      say("done"),
+    );
+    const s = await host.sessions.open();
+    await send(s, "go");
+
+    const reqs = shared.requests;
+    expect(textOf(reqs[MAX_ROUNDS + 1]!.messages.at(-1)!.content)).toBe(WRAP_UP);
+    expect(textOf(reqs.at(-1)!.messages.at(-1)!.content)).toBe(`${LIMIT_NOTE}\n\nFound three prices.`);
   });
 
   test("the model configured for the computer sub-agent is the one it calls; the main session keeps its own", async () => {

@@ -65,6 +65,20 @@ public static class JadeComputer {
   [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr h);
   [DllImport("kernel32.dll")] static extern UIntPtr GlobalSize(IntPtr h);
   [DllImport("kernel32.dll")] static extern IntPtr GlobalFree(IntPtr h);
+  delegate bool EnumProc(IntPtr h, IntPtr p);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr p);
+  [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+  [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] static extern int GetWindowLong(IntPtr h, int i);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int max);
+  [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] static extern int DwmGetCloaked(IntPtr h, int attr, out int v, int size);
+  [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool attach);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
 
   struct RECT { public int Left, Top, Right, Bottom; }
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct PROCESSENTRY32 {
@@ -358,7 +372,8 @@ public static class JadeComputer {
         AutomationElement.NameProperty, AutomationElement.ControlTypeProperty, AutomationElement.BoundingRectangleProperty,
         AutomationElement.IsEnabledProperty, AutomationElement.IsPasswordProperty, ValuePattern.ValueProperty,
         TogglePattern.ToggleStateProperty, SelectionItemPattern.IsSelectedProperty,
-        ScrollPattern.VerticallyScrollableProperty, ScrollPattern.VerticalScrollPercentProperty, ScrollPattern.VerticalViewSizeProperty }) cache.Add(p);
+        ScrollPattern.VerticallyScrollableProperty, ScrollPattern.VerticalScrollPercentProperty, ScrollPattern.VerticalViewSizeProperty,
+        AutomationElement.RuntimeIdProperty }) cache.Add(p);
     }
     using (cache.Activate()) return root.FindAll(TreeScope.Descendants, operable);
   }
@@ -383,9 +398,16 @@ public static class JadeComputer {
     return Convert.ToBase64String(Encoding.UTF8.GetBytes(s));
   }
 
-  // 每个控件一段：role|x|y|w|h|flags|名字|内容|滚动，名字和内容是 base64 的 UTF-8。flags：c 勾上、u 没勾、s 选中、d 不可用、v 有内容。
+  static string RuntimeKey(AutomationElement e) {
+    var id = e.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty, true) as int[];
+    return id == null ? "" : string.Join(".", id);
+  }
+
+  // 每个控件一段：role|x|y|w|h|flags|名字|内容|滚动，名字和内容是 base64 的 UTF-8。flags：c 勾上、u 没勾、s 选中、d 不可用、v 有内容，
+  // w 在网页里（web 时才标：网址是 http、file 的 document 的后代）。浏览器扩展接上时 browser.ts 把网页里的换成 DOM 读到的，
+  // 留下标签栏、地址栏和 Chrome 自己的气泡、菜单；按位置分不开（气泡盖在网页上），所以按控件树找。
   // 滚动是能上下滚的区域的 "滚到的百分比,一屏占的百分比"，别的是空的
-  static string Elements(int max) {
+  static string Elements(int max, bool web) {
     IntPtr h = GetForegroundWindow();
     if (h == IntPtr.Zero) return "OK";
     var root = AutomationElement.FromHandle(h);
@@ -411,6 +433,20 @@ public static class JadeComputer {
       if (d.IsEmpty) continue;
       if (ct == ControlType.Document) docs.Add(d);
       else links.Add(new System.Windows.Point(d.X + d.Width / 2, d.Y + d.Height / 2));
+    }
+    var inWeb = new HashSet<string>();
+    if (web) {
+      foreach (AutomationElement e in found) {
+        if ((ControlType)e.GetCachedPropertyValue(AutomationElement.ControlTypeProperty) != ControlType.Document) continue;
+        var u = e.GetCachedPropertyValue(ValuePattern.ValueProperty, true) as string;
+        if (u == null || !(u.StartsWith("http") || u.StartsWith("file:")) || inWeb.Contains(RuntimeKey(e))) continue;
+        try {
+          AutomationElementCollection inner;
+          using (cache.Activate()) inner = e.FindAll(TreeScope.Descendants, operable);
+          foreach (AutomationElement i in inner) inWeb.Add(RuntimeKey(i));
+        } catch (ElementNotAvailableException) {}
+      }
+      inWeb.Remove("");
     }
     foreach (AutomationElement e in found) {
       if (n >= max) break;
@@ -451,6 +487,7 @@ public static class JadeComputer {
       var sel = e.GetCachedPropertyValue(SelectionItemPattern.IsSelectedProperty, true);
       if (sel is bool && (bool)sel) flags += "s";
       if (!(bool)e.GetCachedPropertyValue(AutomationElement.IsEnabledProperty)) flags += "d";
+      if (web && inWeb.Contains(RuntimeKey(e))) flags += "w";
       string scroll = "";
       var vs = e.GetCachedPropertyValue(ScrollPattern.VerticallyScrollableProperty, true);
       if (vs is bool && (bool)vs) {
@@ -561,9 +598,10 @@ public static class JadeComputer {
         var n = ((string)e.GetCachedPropertyValue(AutomationElement.NameProperty) ?? "").Trim().Replace('\t', ' ').Replace('\n', ' ');
         var type = (ControlType)e.GetCachedPropertyValue(AutomationElement.ControlTypeProperty);
         if (type != ControlType.Image) {
-          if (n.Length > 0 && n.Length <= 12 && Expander.IsMatch(n)) {
+          bool more = n.Length > 0 && n.Length <= 30 && More.IsMatch(n);
+          if (more || (n.Length > 0 && n.Length <= 12 && Expander.IsMatch(n))) {
             // 按钮和它里面同名的文字控件是一个：前面的文字一样就只算一次
-            var line = n + "\t" + lastText;
+            var line = n + "\t" + lastText + (more ? "\t1" : "");
             if (line != lastExpander && expanderCount < EXPANDERS_LISTED) { expanders.Append(line).Append('\n'); expanderCount++; }
             lastExpander = line;
           } else if (type == ControlType.Text && n.Length > 0) lastText = n.Length > 40 ? "…" + n.Substring(n.Length - 40) : n;
@@ -612,6 +650,9 @@ public static class JadeComputer {
   const int PICTURES_LISTED = 10;
   static readonly System.Text.RegularExpressions.Regex Expander = new System.Text.RegularExpressions.Regex(
     @"^(展开(全文|全部|更多|阅读)?|查看(全文|全部|更多)|阅读全文|显示(全部|更多)|全文|(show|read|see|view) (more|all)|expand|more)\W*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+  // 折叠起来、点了才加载的回复、评论（"展开剩余 5 条回复"），同 dom.js 的 MORE：后面的内容一定不在页面里（行尾标 1）
+  static readonly System.Text.RegularExpressions.Regex More = new System.Text.RegularExpressions.Regex(
+    @"^((展开|查看|显示|加载)(剩余|全部|更多|其余|其他)?\s*\d*\s*条?(回复|评论|楼层?|讨论|答案)|(点击)?加载更多(回复|评论|内容)?|load more( \w+)?|(show|view|see|load) (\d+ )?(more |all |previous |earlier |older |remaining )?(\d+ )?(replies|comments|answers|messages)|\d+ more (replies|comments|answers))\W*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
   // OCR 用的图：前台窗口（裁到它所在的显示器）放大 scale 倍（Windows 的 OCR 认小字不准，界面上 12–14 px 的字放大以后好得多）。
   // OCR 本身是 WinRT，Add-Type 编的 C# 引用不到，在 PowerShell 那边做（见 SCRIPT 的 ocr）
@@ -1035,10 +1076,63 @@ public static class JadeComputer {
     return null;
   }
 
+  // 打开着的顶层窗口，同 alt+tab：看得见、没被 DWM 隐藏（别的虚拟桌面、挂起的 UWP）、有标题，
+  // 不是工具窗口、没有所有者（对话框跟着主窗口），除非标了 WS_EX_APPWINDOW；不含 jade 自己的窗口和桌面。EnumWindows 按 Z 序，最近用过的在前
+  static string Windows() {
+    var exe = new Dictionary<uint, string>();
+    IntPtr snap = CreateToolhelp32Snapshot(2, 0);
+    if (snap != new IntPtr(-1)) {
+      try {
+        var e = new PROCESSENTRY32 { dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32)) };
+        for (bool ok = Process32First(snap, ref e); ok; ok = Process32Next(snap, ref e)) exe[e.th32ProcessID] = e.szExeFile;
+      } finally { CloseHandle(snap); }
+    }
+    IntPtr fg = GetForegroundWindow();
+    var sb = new StringBuilder("OK");
+    EnumWindows((h, p) => {
+      if (!IsWindowVisible(h) || Own(h)) return true;
+      int cloaked;
+      if (DwmGetCloaked(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
+      int ex = GetWindowLong(h, -20);
+      bool app = (ex & 0x40000) != 0;
+      if (!app && ((ex & 0x80) != 0 || GetWindow(h, 4) != IntPtr.Zero)) return true;
+      var t = new StringBuilder(512);
+      GetWindowText(h, t, t.Capacity);
+      if (t.ToString().Trim().Length == 0) return true;
+      var c = new StringBuilder(64);
+      GetClassName(h, c, c.Capacity);
+      if (c.ToString() == "Progman" || c.ToString() == "WorkerW" || c.ToString() == "Shell_TrayWnd") return true;
+      string name;
+      if (!exe.TryGetValue(PidOf(h), out name)) name = "";
+      sb.Append(" ").Append(h.ToInt64()).Append(",").Append(IsIconic(h) ? "m" : "").Append(h == fg ? "a" : "")
+        .Append(",").Append(B64(name)).Append(",").Append(B64(t.ToString()));
+      return true;
+    }, IntPtr.Zero);
+    return sb.ToString();
+  }
+
+  // 换到前台：Windows 只让前台进程换前台窗口，先挂到前台窗口的线程上（AttachThreadInput）；还不行就按一下 alt（最近一次输入是本进程的）再试
+  static string Activate(long id) {
+    IntPtr h = new IntPtr(id);
+    if (!IsWindow(h)) return "ERR that window is no longer open: list the windows again";
+    if (Own(h)) return "ERR that is the window jade runs in";
+    if (IsIconic(h)) ShowWindow(h, 9);
+    for (int attempt = 0; attempt < 2 && GetForegroundWindow() != h; attempt++) {
+      if (attempt == 1) Send(Key(0x12, 0, 0), Key(0x12, 0, 2));
+      IntPtr fg = GetForegroundWindow();
+      uint pid;
+      uint other = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, out pid), me = GetCurrentThreadId();
+      bool attached = other != 0 && other != me && AttachThreadInput(me, other, true);
+      try { BringWindowToTop(h); SetForegroundWindow(h); } finally { if (attached) AttachThreadInput(me, other, false); }
+      for (int i = 0; i < 20 && GetForegroundWindow() != h; i++) Thread.Sleep(25);
+    }
+    return GetForegroundWindow() == h ? "OK" : "ERR Windows did not let that window come to the front";
+  }
+
   public static string Run(string line) {
     var a = line.Split(' ');
     if (a[0] == "shot") return Shot(int.Parse(a[1]), a.Length > 2 ? int.Parse(a[2]) : 0);
-    if (a[0] == "elements") return Elements(int.Parse(a[1]));
+    if (a[0] == "elements") return Elements(int.Parse(a[1]), a.Length > 2 && a[2] == "1");
     if (a[0] == "texts") return Texts(int.Parse(a[1]));
     if (a[0] == "page") return Page(int.Parse(a[1]));
     if (a[0] == "settle") return Settle(int.Parse(a[1]), int.Parse(a[2]), a.Length > 3 && a[3] == "1", a.Length > 4 ? long.Parse(a[4]) : 0);
@@ -1052,6 +1146,7 @@ public static class JadeComputer {
       if (DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RECT))) != 0 && !GetWindowRect(h, out r)) return "OK";
       return "OK " + r.Left + " " + r.Top + " " + r.Right + " " + r.Bottom;
     }
+    if (a[0] == "windows") return Windows();
     if (a[0] == "title") {
       var t = new StringBuilder(512);
       GetWindowText(GetForegroundWindow(), t, t.Capacity);
@@ -1064,6 +1159,7 @@ public static class JadeComputer {
       if (p.X <= cm.Left + 2 && p.Y <= cm.Top + 2) return "STOP";
     }
     switch (a[0]) {
+      case "activate": return Activate(long.Parse(a[1]));
       case "click": {
         if (Own(RootAt(int.Parse(a[1]), int.Parse(a[2])))) return OWN_POINT;
         SetCursorPos(int.Parse(a[1]), int.Parse(a[2]));
@@ -1300,6 +1396,7 @@ export function windowsDriver(): Driver {
     reveal: true,
     ocr: true,
     window: true,
+    windows: true,
     async start() {
       const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64");
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
