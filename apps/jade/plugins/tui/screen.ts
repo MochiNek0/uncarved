@@ -78,9 +78,11 @@ export interface Screen {
   /**
    * 追加已经完成的输出，可以带 ANSI 颜色。
    * details：折叠起来的完整内容，终端界面里点击 text 展开；纯文本输出不显示。
-   * id：之后用 amend 给这一项补充内容（工具调用的结果）；终端界面里这一项收起时只占一行
+   * id：之后用 amend 给这一项补充内容（工具调用的结果）；终端界面里这一项收起时只占一行。
+   * kind：决定和前面的内容之间空不空行（终端界面见 tui.ts 的 Block）。message 是用户发的消息，command 是用户输入的命令，
+   * more 是接着上一项的内容（例如工具调用行下面的几行）；不给时带 id 的是一步（工具调用），其余的是提示
    */
-  log(text: string, opts?: { details?: string; id?: string }): void;
+  log(text: string, opts?: { details?: string; id?: string; kind?: "message" | "command" | "more" }): void;
   /**
    * 给之前用 id 记下的一项补充内容：终端界面里接在那一项后面合成一项（details 替换原来的），
    * 纯文本输出另起一行缩进显示。找不到那一项时也是另起一行
@@ -296,9 +298,12 @@ export function plainScreen(opts: { interactive: boolean }): Screen {
 
   return {
     interactive: opts.interactive,
-    log: (text) => {
+    log: (text, o) => {
       streaming = undefined;
+      // 用户的消息前后各空一行，和回复分开
+      if (o?.kind === "message") line("");
       line(text);
+      if (o?.kind === "message") line("");
     },
     amend: (_id, text) => {
       streaming = undefined;

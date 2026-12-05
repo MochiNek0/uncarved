@@ -304,9 +304,8 @@ test("a long user message is echoed as its first lines, the rest folded under th
   const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, canRetry: () => false });
   t.echo("short\nmessage");
   t.echo(Array.from({ length: 30 }, (_, i) => `line-${i}`).join("\n"));
-  expect(logged[0]).toEqual({ text: "\n› short\n  message" });
-  // 消息后面空一行，和下面的回复分开
-  expect(logged[1]).toEqual({ text: "" });
-  expect(logged[2]!.text).toBe(`\n› ${Array.from({ length: 6 }, (_, i) => `line-${i}`).join("\n  ")}\n  … +24 lines`);
-  expect(logged[2]!.details).toBe(Array.from({ length: 24 }, (_, i) => `  line-${i + 6}`).join("\n"));
+  // 前后空不空行由界面按 kind 定
+  expect(logged[0]).toEqual({ text: "› short\n  message" });
+  expect(logged[1]!.text).toBe(`› ${Array.from({ length: 6 }, (_, i) => `line-${i}`).join("\n  ")}\n  … +24 lines`);
+  expect(logged[1]!.details).toBe(Array.from({ length: 24 }, (_, i) => `  line-${i + 6}`).join("\n"));
 });

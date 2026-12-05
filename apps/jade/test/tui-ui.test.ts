@@ -100,6 +100,58 @@ describe("editor", () => {
 });
 
 describe("transcript rows", () => {
+  test("blocks are one blank row apart; steps in a row, notes in a row and a command with its output stay together", () => {
+    const store = new Store({ cwd: "~", model: "m", session: "s" } as never, { columns: 80, rows: 24 });
+    const add = (kind: Parameters<Store["begin"]>[0], text: string) => {
+      store.begin(kind);
+      store.append([text]);
+    };
+    add("note", "Type / for commands");
+    add("command", "› /model");
+    add("note", "current model: m");
+    add("note", "switched");
+    add("message", "› hi");
+    add("step", "● Thought for 1s");
+    add("text", "Let me look.");
+    // 正文末尾已经有空行时不再空一行
+    store.append([""]);
+    add("step", "● bash(ls)");
+    add("step", "● read(a)");
+    add("text", "Done.");
+    add("note", "[interrupted]");
+    add("note", "[send /retry]");
+    add("message", "› thanks");
+    expect(store.lines(80).join("\n")).toBe(
+      [
+        "Type / for commands",
+        "",
+        "› /model",
+        "current model: m",
+        "switched",
+        "",
+        "› hi",
+        "",
+        "● Thought for 1s",
+        "",
+        "Let me look.",
+        "",
+        "● bash(ls)",
+        "● read(a)",
+        "",
+        "Done.",
+        "",
+        "[interrupted]",
+        "[send /retry]",
+        "",
+        "› thanks",
+      ].join("\n"),
+    );
+    // 清空之后从头开始，开头不空行
+    store.clear();
+    add("message", "› again");
+    expect(store.lines(80)).toEqual(["› again"]);
+  });
+
   test("rows wrapped later in front shift row numbers by Store.front, so a remembered row still finds its line; a trim starts a new generation", async () => {
     const store = new Store({ cwd: "~", model: "m", session: "s" } as never, { columns: 80, rows: 24 });
     store.append(Array.from({ length: 3000 }, (_, i) => `line-${i}`));
@@ -498,6 +550,26 @@ describe("terminal UI", () => {
     expect(output()).toContain("•••••••••");
   });
 
+  test("the status bar animates its dots by what is going on, the conversation marks thinking with a ●", async () => {
+    const { screen, output, clear } = setup();
+    screen.busy("Thinking");
+    screen.stream("thinking", "pondering");
+    await until(output, /● Thinking \ds/);
+    await until(output, /[⠀-⣿] Thinking… \(\ds · esc to interrupt\)/);
+    // 写：点按阅读顺序写满，写满之后有一步是空的（⠀）
+    clear();
+    screen.busy("Writing");
+    await until(output, /⠀ Writing…/, 3000);
+    // 运行工具：外圈上总是三个点亮着在转
+    clear();
+    screen.busy("Running bash");
+    await until(output, /[⠀-⣿] Running bash…/);
+    const frames = [...output().matchAll(/([⠀-⣿]) Running bash…/g)];
+    const dots = (ch: string) => [...(ch.codePointAt(0)! - 0x2800).toString(2)].filter((b) => b === "1").length;
+    expect(frames.length).toBeGreaterThan(0);
+    expect(frames.every(([, a]) => dots(a!) === 3)).toBe(true);
+  });
+
   test("ctrl+t lists background jobs: view one's output, stop it, esc goes back without interrupting", async () => {
     const { screen, calls, type, output, clear } = setup();
     const stopped: number[] = [];
@@ -764,7 +836,7 @@ describe("terminal UI", () => {
     screen.log("done");
     await sleep(80);
     const out = output();
-    expect(out).toContain("✻ Thought for 0s ▸");
+    expect(out).toContain("● Thought for 0s ▸");
     expect(out.indexOf("first line")).toBeLessThan(out.indexOf("second"));
     expect(out).toContain("done");
   });
@@ -772,7 +844,7 @@ describe("terminal UI", () => {
   test("thinking shows where the model is in one row and can be expanded while it is still thinking", async () => {
     const { screen, type, output, clear } = setup();
     screen.stream("thinking", "step one\nstep two\nstep th");
-    await until(output, /✻ Thinking \ds · step th ▸/);
+    await until(output, /● Thinking \ds · step th ▸/);
     expect(output()).not.toContain("step one");
     // 很长的一行只显示末尾，跟着模型往前走
     screen.stream("thinking", `ree ${"x".repeat(200)} latest words`);
@@ -781,18 +853,18 @@ describe("terminal UI", () => {
     clear();
     await type("\x1b[<0;5;6M");
     await type("\x1b[<0;5;6m");
-    await until(output, /✻ Thinking \ds ▾/);
+    await until(output, /● Thinking \ds ▾/);
     expect(output()).toContain("step one");
     // 展开着的时候新内容接着出现
     clear();
     screen.stream("thinking", "\nstep four");
     await until(output, "step four");
     screen.endStream();
-    await until(output, /✻ Thought for \ds ▾/);
+    await until(output, /● Thought for \ds ▾/);
     clear();
     await type("\x1b[<0;5;6M");
     await type("\x1b[<0;5;6m");
-    await until(output, /✻ Thought for \ds ▸/);
+    await until(output, /● Thought for \ds ▸/);
     expect(output()).not.toContain("step one");
   });
 

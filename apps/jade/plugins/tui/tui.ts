@@ -29,7 +29,9 @@ import { mentionAt, mentionDir, mentionText, rankPaths } from "./mentions.ts";
 import { charWidth, edit, empty, layout, moveRow, offsetAt, printable, type EditState } from "./editor.ts";
 import { expandTabs, markdownStream, softInfo, visibleRow, wrapRows, type MdLine } from "./markdown.ts";
 import { cells, FRAME_MS, Mascot, moodOf, nextChange, title } from "./mascot.ts";
+import { activityDots, breathe } from "./dots.ts";
 import {
+  cyan,
   dim,
   type Choice,
   type CommandInfo,
@@ -161,7 +163,28 @@ interface Line {
   id?: string;
   /** 按宽度现排的内容（Markdown 表格、分隔线），代替 text */
   render?(width: number): string[];
+  /** 还在运行的工具调用：开头的 ● 一明一暗地呼吸，结果接上来（amend）时停下 */
+  running?: boolean;
 }
+
+/** 工具调用那一行开头的记号（transcript.ts 写的） */
+const CALL = cyan("● ");
+
+/**
+ * 对话里一块内容的种类，决定它和上一块之间空不空行（tuiScreen 里的 begin）：
+ * - message：用户发的消息；command：用户输入的命令（› /help）
+ * - text：模型的一段正文（里面的空行由 Markdown 决定）
+ * - step：模型的一步，思考或者工具调用（● 开头的一行）
+ * - note：提示（[interrupted]、插件的通知、命令的输出）
+ *
+ * 规则只有一条：块和块之间空一行。例外是连着的同类小块挨在一起，读起来是一组：
+ * 连着的几步（思考、调用、思考、调用）是一组，连着的提示是一组，命令和它后面的输出是一组
+ */
+export type Block = "message" | "command" | "text" | "step" | "note";
+
+/** kind 接在 last 后面时不空行 */
+const together = (last: Block | undefined, kind: Block) =>
+  (last === "step" && kind === "step") || (kind === "note" && (last === "note" || last === "command"));
 
 /** Markdown 排好的一行折成屏幕上的行 */
 const mdRows = (l: MdLine, width: number) =>
@@ -205,30 +228,39 @@ export function tail(text: string, cols: number): string {
   return `…${out}`;
 }
 
+/** 思考的标题：思考中是呼吸的 ● 加"Thinking 12s"（和运行中的工具调用一样），结束后是灰色的 ● 加"Thought for 12s" */
+function thinkingTitle(t: Thinking): { mark: string; label: string } {
+  return t.end === undefined
+    ? { mark: breathe("●", Date.now()), label: `Thinking ${elapsed(t)}` }
+    : { mark: dim("●"), label: `Thought for ${elapsed(t)}` };
+}
+
 /**
- * 思考收起时的一行（不含展开标记）：思考中显示"✻ Thinking 12s · "加上最新一行的末尾，跟着模型实时往前走；
- * 结束后显示"✻ Thought for 12s"
+ * 思考收起时的一行（不含展开标记）：思考中显示"Thinking 12s · "加上最新一行的末尾，跟着模型实时往前走；
+ * 结束后显示"Thought for 12s"
  */
 function thinkingRow(t: Thinking, width: number): string {
-  if (t.end !== undefined) return dim(`✻ Thought for ${elapsed(t)}`);
-  const label = `✻ Thinking ${elapsed(t)}`;
+  const { mark, label } = thinkingTitle(t);
+  if (t.end !== undefined) return `${mark} ${dim(label)}`;
   const latest = t.text
     .split("\n")
     .findLast((l) => l.trim())
     ?.trim()
     .replace(/\s+/g, " ");
-  // 留出 " · "、" ▸" 和一列余量
-  const room = width - visibleWidth(label) - 6;
-  return dim(latest && room >= 8 ? `${label} · ${tail(latest, room)}` : `${label}…`);
+  // 留出 ●、" · "、" ▸" 和一列余量
+  const room = width - visibleWidth(label) - 8;
+  return `${mark} ${dim(latest && room >= 8 ? `${label} · ${tail(latest, room)}` : `${label}…`)}`;
 }
 
 function wrapLine(l: Line, width: number): string[] {
   if (l.render) return l.render(width);
+  if (l.running) l = { ...l, text: breathe("● ", Date.now()) + l.text.slice(CALL.length) };
   if (l.think) {
     if (!foldable(l, width)) return [thinkingRow(l.think, width)];
     if (!l.open) return [`${thinkingRow(l.think, width)}${dim(" ▸")}`];
     const t = l.think;
-    const title = dim(t.end === undefined ? `✻ Thinking ${elapsed(t)}` : `✻ Thought for ${elapsed(t)}`);
+    const { mark, label } = thinkingTitle(t);
+    const title = `${mark} ${dim(label)}`;
     const body = t.text
       .replace(/\s+$/, "")
       .split("\n")
@@ -358,6 +390,20 @@ export class Store {
     this.#repaintPending = false;
     this.update({ repaint: false });
   };
+
+  /** 对话里最后一块内容的种类（见 Block） */
+  #last: Block | undefined;
+
+  /**
+   * 开始一块 kind 的内容：和上一块之间空一行，together 的除外。
+   * 对话开头不空；已经空着一行时（例如上一块以空行结尾）不再空
+   */
+  begin(kind: Block) {
+    const l = this.#lines.at(-1);
+    const blank = !l || (l.text === "" && !l.render && !l.think);
+    if (!together(this.#last, kind) && !blank) this.append([""]);
+    this.#last = kind;
+  }
 
   /** 追加普通的行；带 item 时 texts 合成一项（可折叠、可以之后补充），texts 是收起时显示的部分 */
   append(texts: string[], item?: Omit<Line, "text">) {
@@ -494,6 +540,7 @@ export class Store {
 
   clear() {
     this.#generation++;
+    this.#last = undefined;
     this.#lines = [];
     this.#wrapped = [];
     this.#owners = [];
@@ -632,9 +679,26 @@ export function tuiScreen(opts: TuiOptions): Screen {
    * 收起时只占一行，显示模型最新想到了哪里；结束时换成用了多久
    */
   let thinking:
-    | { id: string; think: Thinking; timer?: ReturnType<typeof setTimeout> }
+    | {
+        id: string;
+        think: Thinking;
+        timer?: ReturnType<typeof setTimeout>;
+        /** 思考中每一帧改写一次那一项，推动点阵的动画和秒数 */
+        frames: ReturnType<typeof setInterval>;
+      }
     | undefined;
   let thinkingCount = 0;
+  /** 还在运行的工具调用（那一项的 id）：每一帧改写一次，推动开头 ● 的呼吸；都结束时停掉 callFrames */
+  const calls = new Set<string>();
+  let callFrames: ReturnType<typeof setInterval> | undefined;
+  const redrawCalls = () => {
+    if (store.paused) return;
+    for (const id of calls) if (!store.amend(id, () => {})) calls.delete(id);
+    if (calls.size === 0) {
+      clearInterval(callFrames);
+      callFrames = undefined;
+    }
+  };
   const redrawThinking = () => {
     if (!thinking) return;
     clearTimeout(thinking.timer);
@@ -643,6 +707,7 @@ export function tuiScreen(opts: TuiOptions): Screen {
   };
   const endThinking = () => {
     if (!thinking) return;
+    clearInterval(thinking.frames);
     thinking.think.end = Date.now();
     redrawThinking();
     thinking = undefined;
@@ -664,7 +729,8 @@ export function tuiScreen(opts: TuiOptions): Screen {
     if (!live) return;
     const lines = live.text.split("\n");
     const rest = all ? "" : lines.pop()!;
-    if (all && lines.at(-1) === "") lines.pop();
+    // 正文末尾的空行不要：和下一块之间空几行由 begin 定
+    if (all) while (lines.at(-1) === "") lines.pop();
     appendMd(lines.flatMap((l) => md.push(expandTabs(l))));
     if (all) {
       appendMd(md.flush());
@@ -745,17 +811,25 @@ export function tuiScreen(opts: TuiOptions): Screen {
     log(text, o) {
       flushLive(true);
       store.update({ live: undefined });
+      if (o?.kind !== "more") store.begin(o?.kind ?? (o?.id !== undefined ? "step" : "note"));
       // 带名字的项（工具调用）收起时只占一行，结果用 amend 接在后面
+      const running = o?.id !== undefined && text.startsWith(CALL);
       store.append(
         text.split("\n"),
         o?.details !== undefined || o?.id !== undefined
-          ? { details: o.details, id: o.id, oneRow: o.id !== undefined }
+          ? { details: o.details, id: o.id, oneRow: o.id !== undefined, ...(running ? { running } : {}) }
           : undefined,
       );
+      if (running) {
+        calls.add(o.id!);
+        callFrames ??= setInterval(redrawCalls, FRAME_MS);
+      }
     },
     amend(id, text, o) {
       flushLive(true);
+      calls.delete(id);
       const found = store.amend(id, (l) => {
+        l.running = false;
         l.text = `${l.text} ${text}`;
         if (o?.details !== undefined) l.details = o.details;
       });
@@ -769,6 +843,7 @@ export function tuiScreen(opts: TuiOptions): Screen {
       if (store.amend(id, (l) => void (l.text = text))) return;
       flushLive(true);
       store.update({ live: undefined });
+      store.begin("note");
       store.append([text], { id });
     },
     progress(id, line) {
@@ -786,7 +861,8 @@ export function tuiScreen(opts: TuiOptions): Screen {
         if (!thinking) {
           if (!text.trim()) return;
           const think: Thinking = { text: "", start: Date.now() };
-          thinking = { id: `\0thinking-${thinkingCount++}`, think };
+          thinking = { id: `\0thinking-${thinkingCount++}`, think, frames: setInterval(() => store.paused || redrawThinking(), FRAME_MS) };
+          store.begin("step");
           store.append([""], { id: thinking.id, think });
         }
         thinking.think.text += text;
@@ -797,6 +873,7 @@ export function tuiScreen(opts: TuiOptions): Screen {
       if (!store.state.live) {
         text = text.replace(/^\n+/, "");
         if (!text) return;
+        store.begin("text");
       }
       store.update({ live: { text: (store.state.live?.text ?? "") + text } });
       if (text.includes("\n")) flushLive();
@@ -887,12 +964,18 @@ export function tuiScreen(opts: TuiOptions): Screen {
       ),
     clear() {
       clearTimeout(thinking?.timer);
+      clearInterval(thinking?.frames);
       thinking = undefined;
+      calls.clear();
+      clearInterval(callFrames);
+      callFrames = undefined;
       md = markdownStream();
       store.clear();
     },
     async close() {
       clearTimeout(doneTimer);
+      clearInterval(callFrames);
+      calls.clear();
       flushLive(true);
       store.update({ live: undefined, busy: undefined, progress: [] }, true);
       // 等最后一帧画完再卸载；卸载时 Ink 退出备用屏幕
@@ -1462,9 +1545,10 @@ function dialogKey(d: Dialog): number {
   return dialogIds.get(d)!;
 }
 
-const FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-/** 转圈动画由 App 每 100ms 整体重画一次推动（见 App 里的 tick），这里只按当前时间画 */
+/**
+ * 运行中的状态：点阵按正在做的事换动画（思考、写、运行工具、等，见 dots.ts）。
+ * 动画由 App 每一帧整体重画一次推动（见 App 里的 tick），这里只按当前时间画
+ */
 function Spinner({ label, since }: { label: string; since: number }) {
   const now = Date.now();
   const seconds = Math.floor((now - since) / 1000);
@@ -1474,7 +1558,7 @@ function Spinner({ label, since }: { label: string; since: number }) {
     h(
       Text,
       { wrap: "truncate-end" },
-      h(Text, { color: "cyan" }, `${FRAMES[Math.floor(now / 100) % FRAMES.length]} `),
+      h(Text, null, `${activityDots(label, now)} `),
       h(Text, null, `${label}… `),
       h(Text, { dimColor: true }, `(${seconds}s · esc to interrupt)`),
     ),

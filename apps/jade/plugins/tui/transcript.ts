@@ -220,17 +220,18 @@ export function transcript(opts: TranscriptOptions): Transcript {
     },
     echo: (text) => {
       // 用户说的话：› 和输入框的提示符一样是青色，正文粗体，和不加粗的回复区分开
-      const shown = (t: string) => (t.startsWith("/") ? cyan(`› ${t}`) : `\n${cyan("›")} ${bold(t.replace(/\n/g, "\n  "))}`);
+      // 和前后的内容空不空行由界面按 kind 决定
+      const command = text.startsWith("/");
+      const kind = command ? "command" : "message";
+      const shown = (t: string) => (command ? cyan(`› ${t}`) : `${cyan("›")} ${bold(t.replace(/\n/g, "\n  "))}`);
       // 很长的输入（粘贴的日志）只显示开头几行，其余折叠起来，点击或 ctrl+o 展开
       const lines = text.split("\n");
-      if (lines.length <= MAX_ECHO_LINES) screen.log(shown(text));
+      if (lines.length <= MAX_ECHO_LINES) screen.log(shown(text), { kind });
       else {
         // 展开时接着显示其余的行
         const rest = lines.slice(ECHO_HEAD_LINES);
-        screen.log(`${shown(lines.slice(0, ECHO_HEAD_LINES).join("\n"))}\n  ${dim(`… +${rest.length} lines`)}`, { details: rest.map((l) => `  ${l}`).join("\n") });
+        screen.log(`${shown(lines.slice(0, ECHO_HEAD_LINES).join("\n"))}\n  ${dim(`… +${rest.length} lines`)}`, { details: rest.map((l) => `  ${l}`).join("\n"), kind });
       }
-      // 消息前后都空一行，和上一段、下一段回复分开（只空前面的话，消息看起来像是下面回复的标题）
-      if (!text.startsWith("/")) screen.log("");
     },
     reset() {
       for (const k of Object.keys(usage) as (keyof Usage)[]) usage[k] = 0;
@@ -356,7 +357,7 @@ export function transcript(opts: TranscriptOptions): Transcript {
               // renderer 给的内容：第一行是调用行（结果接在它后面），其余的行不折叠
               const [first, ...rest] = own.split("\n");
               screen.log(cyan("● ") + first, { id: d.toolUseId, details: full });
-              if (rest.length) screen.log(rest.join("\n"));
+              if (rest.length) screen.log(rest.join("\n"), { kind: "more" });
             } else {
               // auto 模式下审查放行的带着理由
               screen.log(cyan("● ") + head + (d.reason ? dim(` — ${clip(d.reason, 160)}`) : ""), { id: d.toolUseId, details: full });
