@@ -207,6 +207,8 @@ export interface WindowInfo {
    * 窗口还在、还是前台，画面上已经没有了）。只有 Windows 的驱动标
    */
   hidden?: boolean;
+  /** 程序把它藏起来了（不可见，常是缩到了托盘），之前显示过：window 那步会重新显示它。只有 Windows 的驱动标 */
+  concealed?: boolean;
 }
 
 /** 屏幕上的一块：虚拟桌面的物理像素 */
@@ -633,7 +635,7 @@ export function parseWindows(line: string): WindowInfo[] {
       const [id, flags = "", app, title] = w.split(",");
       const n = Number(id);
       return Number.isFinite(n) && n !== 0
-        ? [{ id: n, title: b64(title), app: b64(app), minimized: flags.includes("m"), active: flags.includes("a"), ...(flags.includes("h") ? { hidden: true } : {}) }]
+        ? [{ id: n, title: b64(title), app: b64(app), minimized: flags.includes("m"), active: flags.includes("a"), ...(flags.includes("h") ? { hidden: true } : {}), ...(flags.includes("x") ? { concealed: true } : {}) }]
         : [];
     });
 }

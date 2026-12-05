@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, hitNote, HIDDEN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type Look } from "../plugins/computer/tool.ts";
+import { blind, hitNote, HIDDEN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, parseHit, parseOcr, parseWindows, type Driver, type Hit, type OcrLine, type Element, type Rect, type Settled, type WindowInfo } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
@@ -1738,6 +1738,16 @@ describe("computer tool: what a click did", () => {
     expect(firstText(r)).toContain('window 1 "F-Box" is in front but does not show on screen');
     expect(allText(r)).toContain(HIDDEN_NOTE);
   });
+
+  test("a window the program hid is listed, and the window step says it showed it again", async () => {
+    const wins: WindowInfo[] = [{ id: 101, title: "F-Box", app: "F-Box.exe", minimized: false, active: false, concealed: true }];
+    expect(parseWindows(`OK 101,x,${b("F-Box.exe")},${b("F-Box")}`)[0]).toMatchObject({ concealed: true, minimized: false });
+    expect(describeWindows(wins)).toContain('window 1: F-Box.exe "F-Box" (hidden by the program, for example to the notification area: a window step shows it again)');
+    const { run } = setup({ windows: wins });
+    await run({ action: "windows" });
+    const r = await run({ action: "window", window: 1 });
+    expect(firstText(r)).toContain('Done: showed window 1 "F-Box" again (the program had hidden it) and brought it to the front');
+  });
 });
 
 describe("computer tool: numbers on the screenshot and zoom", () => {
@@ -1843,6 +1853,24 @@ describe("computer tool: holding keys and realtime", () => {
     const r = await run({ code: 'await act({action: "key_down", keys: "d"}); await sleep(10); await act({action: "key", keys: "j"}); return "ok";', realtime: true });
     expect(calls.filter((c) => c.startsWith("key"))).toEqual(["keydown d", "key j", "keyup d"]);
     expect(firstText(r)).toContain("released d (still held down at the end)");
+  });
+
+  test("a list that holds keys runs as realtime unless realtime is false", async () => {
+    expect(realtimeOf({ actions: [{ action: "key_down", keys: "d" }, { action: "key_up", keys: "d" }] })).toBe(true);
+    expect(realtimeOf({ actions: [{ action: "key", keys: "j", ms: 500 }] })).toBe(true);
+    expect(realtimeOf({ actions: [{ action: "key", keys: "j", ms: 500 }], realtime: false })).toBe(false);
+    expect(realtimeOf({ actions: [{ action: "key", keys: "ctrl+a" }, { action: "key", keys: "enter" }] })).toBe(false);
+    expect(realtimeOf({ code: 'await act({action: "key_down", keys: "d"})' })).toBe(false);
+    const { run, settles } = setup({ hold: true, probe: {} });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "key", keys: "j", ms: 10 }, { action: "wait", ms: 20 }, { action: "key", keys: "k" }] });
+    expect(firstText(r)).toContain("Done: held j for 10 ms, waited 20 ms, pressed k.");
+    expect(settles).toEqual([]);
+    expect(explainSteps({ actions: [{ action: "key_down", keys: "d" }, { action: "wait", ms: 20 }] }, undefined)).toContain("Right after one another");
+    const slow = setup({ hold: true, probe: {} });
+    await slow.run({ action: "screenshot" });
+    await slow.run({ realtime: false, actions: [{ action: "key", keys: "j", ms: 10 }, { action: "key", keys: "k" }] });
+    expect(slow.settles.length).toBeGreaterThan(0);
   });
 
   test("the approval text says the steps run without waiting, and what is held", () => {

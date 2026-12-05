@@ -9,7 +9,7 @@
 import type { Block, ChildRef, EventDataMap, Message, SessionRef, Tool, ToolResult, Usage } from "uncarved";
 import type { ChildSession } from "@uncarved/jade-api";
 import { HINTS, type Platform } from "./platform.ts";
-import { KEEP_READS } from "./tool.ts";
+import { KEEP_READS, realtimeOf } from "./tool.ts";
 
 export const USE_COMPUTER = "use_computer";
 
@@ -171,7 +171,7 @@ export function describeSteps(input: unknown): string {
   const i = (input ?? {}) as Step & { actions?: Step[]; steps?: Step[]; code?: unknown; title?: unknown };
   if (typeof i.code === "string") return `script${typeof i.title === "string" && i.title ? ` ${JSON.stringify(i.title.slice(0, 60))}` : ""}`;
   const list = Array.isArray(i.actions) ? i.actions : Array.isArray(i.steps) ? i.steps : undefined;
-  const realtime = (i as { realtime?: unknown }).realtime === true ? " (realtime)" : "";
+  const realtime = realtimeOf(i) ? " (realtime)" : "";
   return (list ? list.map(one).join(" → ") : one(i)) + realtime;
 }
 

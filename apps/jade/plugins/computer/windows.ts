@@ -1359,6 +1359,10 @@ public static class JadeComputer {
     return null;
   }
 
+  // 列出过、当过前台的窗口：程序后来把它藏起来（ShowWindow SW_HIDE，常是缩到托盘：F-Box 按 esc，2026-12-05）时，
+  // 窗口列表还列它，标 x，window 那步重新显示它。只记见过的：每个程序都有一堆从没显示过的隐藏顶层窗口，有标题、有边框，分不出来
+  static readonly HashSet<long> everShown = new HashSet<long>();
+
   // 打开着的顶层窗口，同 alt+tab：看得见、没被 DWM 隐藏（别的虚拟桌面、挂起的 UWP）、有标题，
   // 不是工具窗口、没有所有者（对话框跟着主窗口），除非标了 WS_EX_APPWINDOW；不含 jade 自己的窗口和桌面。EnumWindows 按 Z 序，最近用过的在前
   static string Windows() {
@@ -1373,7 +1377,8 @@ public static class JadeComputer {
     IntPtr fg = GetForegroundWindow();
     var sb = new StringBuilder("OK");
     EnumWindows((h, p) => {
-      if (!IsWindowVisible(h) || Own(h)) return true;
+      bool shown = IsWindowVisible(h);
+      if ((!shown && !everShown.Contains(h.ToInt64())) || Own(h)) return true;
       int cloaked;
       if (DwmGetCloaked(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
       int ex = GetWindowLong(h, -20);
@@ -1387,7 +1392,8 @@ public static class JadeComputer {
       if (c.ToString() == "Progman" || c.ToString() == "WorkerW" || c.ToString() == "Shell_TrayWnd") return true;
       string name;
       if (!exe.TryGetValue(PidOf(h), out name)) name = "";
-      sb.Append(" ").Append(h.ToInt64()).Append(",").Append(IsIconic(h) ? "m" : "").Append(h == fg ? "a" : "").Append(!IsIconic(h) && !Showing(h, h == fg) ? "h" : "")
+      if (shown) everShown.Add(h.ToInt64());
+      sb.Append(" ").Append(h.ToInt64()).Append(",").Append(IsIconic(h) ? "m" : "").Append(h == fg ? "a" : "").Append(!shown ? "x" : !IsIconic(h) && !Showing(h, h == fg) ? "h" : "")
         .Append(",").Append(B64(name)).Append(",").Append(B64(t.ToString()));
       return true;
     }, IntPtr.Zero);
@@ -1399,7 +1405,9 @@ public static class JadeComputer {
     IntPtr h = new IntPtr(id);
     if (!IsWindow(h)) return "ERR that window is no longer open: list the windows again";
     if (Own(h)) return "ERR that is the window jade runs in";
-    if (IsIconic(h)) ShowWindow(h, 9);
+    // 辅助进程是隐藏着启动的（STARTF_USESHOWWINDOW + SW_HIDE），进程里头一次 ShowWindow 的参数会被换成 SW_HIDE：没起作用就再来一次
+    if (!IsWindowVisible(h)) { ShowWindow(h, 5); if (!IsWindowVisible(h)) ShowWindow(h, 5); }
+    if (IsIconic(h)) { ShowWindow(h, 9); if (IsIconic(h)) ShowWindow(h, 9); }
     for (int attempt = 0; attempt < 2 && GetForegroundWindow() != h; attempt++) {
       if (attempt == 1) Send(Key(0x12, 0, 0), Key(0x12, 0, 2));
       IntPtr fg = GetForegroundWindow();
@@ -1434,6 +1442,7 @@ public static class JadeComputer {
       IntPtr h = GetForegroundWindow();
       RECT r;
       if (h == IntPtr.Zero) return "OK";
+      if (IsWindowVisible(h) && !Own(h)) everShown.Add(h.ToInt64());
       if (DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RECT))) != 0 && !GetWindowRect(h, out r)) return "OK";
       return "OK " + r.Left + " " + r.Top + " " + r.Right + " " + r.Bottom + (Showing(h, true) ? "" : " h");
     }
