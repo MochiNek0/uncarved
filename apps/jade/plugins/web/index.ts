@@ -6,7 +6,8 @@
 
 import path from "node:path";
 import { definePlugin, type ScopeContext, type Span, type UI } from "@uncarved/jade-api";
-import type { Commands, Prompts, Renderers } from "@uncarved/jade-api/services";
+import os from "node:os";
+import type { Commands, Pdf, Prompts, Renderers } from "@uncarved/jade-api/services";
 import { envWithFile, updateEnvFile, type Env } from "./env.ts";
 import { webRenderers } from "./renderers.ts";
 import { parseOrder, parseResults, SEARCH_PROVIDERS, webTools } from "./web.ts";
@@ -94,7 +95,12 @@ export default definePlugin({
       opts = { results: parseResults(undefined, "") };
     }
     // keys 换成新的对象（新会话、/search 之前）时也取当前的那个
-    const web = webTools({ ...opts, env: () => keys ?? env });
+    // 下载的 PDF 存进会话的临时目录：和 jade/scratch 的是同一个（它登记给了审批，read_file 读它不用问）。
+    // 内置插件之间不互相 import，路径的规则在这里照写一遍
+    const id = ctx.session.id;
+    const pdfDir = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(id) ? () => path.join(os.tmpdir(), "jade-scratch", id) : undefined;
+    const pdf = ctx.service<Pdf>("pdf@1");
+    const web = webTools({ ...opts, env: () => keys ?? env, ...(pdfDir ? { pdfDir } : {}), ...(pdf ? { pdf } : {}) });
     for (const tool of web.tools) ctx.kernel.tool(tool);
 
     // 子 Agent 是核心开的子会话，本插件在里面另有一份，web_fetch 经过和主会话同一套审批

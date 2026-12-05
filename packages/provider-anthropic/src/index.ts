@@ -43,6 +43,11 @@ export interface AnthropicProviderOptions {
   thinking?: boolean;
   /** 模型因安全策略拒绝时，由服务端自动换模型重试。默认开启 */
   fallbacks?: boolean;
+  /**
+   * 发不发 document 块（PDF）。默认发；false 时换成一行说明。
+   * 有的 Anthropic 格式的服务（例如基元律动的 egg-alpha-004）见到 document 块就拒绝整个请求，而它一直留在历史里，之后每次请求都失败
+   */
+  documents?: boolean;
   /** 每次请求都合并进请求参数，ext 中的 body 覆盖它 */
   extraBody?: Record<string, unknown>;
   /** 每次请求都合并进请求头，ext 中的 headers 覆盖它 */
@@ -86,7 +91,7 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
                 })),
               }
             : {}),
-          messages: req.messages.flatMap(toParam),
+          messages: req.messages.flatMap((m) => toParam(m, opts.documents !== false)),
         },
         { signal, headers: { ...opts.headers, ...ext.headers } },
       );
@@ -179,12 +184,12 @@ function fromBlock(b: ContentBlock, origin: Origin): Block {
 }
 
 /** 没有可发送内容的消息整条省略：API 拒绝空的 content，相邻的同角色消息会被合并成一轮 */
-function toParam(m: Message): MessageParam[] {
-  const content = m.content.flatMap(toBlockParam);
+function toParam(m: Message, documents: boolean): MessageParam[] {
+  const content = m.content.flatMap((b) => toBlockParam(b, documents));
   return content.length > 0 ? [{ role: m.role, content }] : [];
 }
 
-function toBlockParam(b: Block): ContentBlockParam[] {
+function toBlockParam(b: Block, documents: boolean): ContentBlockParam[] {
   const raw = b.ext?.[PROVIDER_ID] as ContentBlockParam | undefined;
   if (raw) {
     // 被输出上限截断的回复里可能有空的 text 块、还没收到签名的 thinking 块。原样回传会被拒绝，
@@ -201,14 +206,14 @@ function toBlockParam(b: Block): ContentBlockParam[] {
     case "image":
       return [{ type: "image", source: b.source } as ContentBlockParam];
     case "document":
-      return [{ type: "document", source: b.source } as ContentBlockParam];
+      return documents ? [{ type: "document", source: b.source } as ContentBlockParam] : [{ type: "text", text: "[document omitted: this model is set not to read PDF files]" }];
     case "tool_use": {
       // 其他 provider 解析参数失败时 input 是原始字符串，这个 API 只接受对象：包一层，否则整个请求被拒绝
       const plain = typeof b.input === "object" && b.input !== null && !Array.isArray(b.input);
       return [{ type: "tool_use", id: b.id, name: b.name, input: plain ? (b.input as Record<string, unknown>) : { raw_arguments: b.input } }];
     }
     case "tool_result": {
-      const inner = b.content.flatMap(toBlockParam) as ToolResultBlockParam["content"] & unknown[];
+      const inner = b.content.flatMap((c) => toBlockParam(c, documents)) as ToolResultBlockParam["content"] & unknown[];
       return [
         {
           type: "tool_result",

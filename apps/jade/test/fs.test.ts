@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Block, Tool, ToolContext } from "uncarved";
 import { applyEditsToText, fsTools, nearMiss, SeenFiles } from "../plugins/fs/fs.ts";
+import { makePdf } from "./pdf-fixture.ts";
 import { validate } from "../plugins/approval/schema.ts";
 
 // ---------- 辅助 ----------
@@ -232,11 +233,21 @@ describe("fs tools", () => {
     expect(await run(tools, "read_file", { path: "b.bin" })).toMatchObject({ isError: true, text: expect.stringContaining("binary file") });
   });
 
-  test("read_file returns a PDF as a document block", async () => {
+  test("read_file reads a PDF in pages: as a PDF file when the model reads PDFs, otherwise as text", async () => {
     const cwd = await workspace();
-    await writeFile(path.join(cwd, "doc.pdf"), "%PDF-1.4\n\0binary");
-    const r = await exec(fsTools(cwd), "read_file", { path: "doc.pdf" });
-    expect(r.blocks[0]).toMatchObject({ kind: "document", source: { type: "base64", media_type: "application/pdf" }, trust: "untrusted" });
+    await writeFile(path.join(cwd, "doc.pdf"), await makePdf(12));
+    let pdf = true;
+    const tools = fsTools(cwd, { pdf: () => pdf });
+    const r = await exec(tools, "read_file", { path: "doc.pdf", pages: "11-12" });
+    expect(r.blocks[0]).toMatchObject({ kind: "text", text: "PDF doc.pdf: pages 11-12 of 12" });
+    expect(r.blocks[1]).toMatchObject({ kind: "document", source: { type: "base64", media_type: "application/pdf" }, trust: "untrusted" });
+    pdf = false;
+    const text = await run(tools, "read_file", { path: "doc.pdf" });
+    expect(text.text).toStartWith('PDF doc.pdf: pages 1-10 of 12; read on with read_file and pages "11-12"');
+    expect(text.text).toContain("--- page 2 ---\nPage 2 says hello 2");
+    expect(await run(tools, "read_file", { path: "doc.pdf", pages: "13" })).toMatchObject({ isError: true, text: expect.stringContaining("past the end") });
+    await writeFile(path.join(cwd, "a.txt"), "x\n");
+    expect(await run(tools, "read_file", { path: "a.txt", pages: "1" })).toMatchObject({ isError: true, text: expect.stringContaining("only for PDF") });
   });
 
   test("glob and grep skip files ignored by git", async () => {

@@ -16,6 +16,7 @@
 | `JADE_RPM` | `.env` | 每分钟最多发几个模型请求；被限流时先降下来，再随着请求慢慢回升到它。不设时不主动限速，被限流后自己推一个上限 |
 | `JADE_FALLBACKS` | `.env` | Claude 因安全策略拒绝时由服务端换模型重试；不设时只对官方地址开启，其他 Anthropic 格式的服务默认关闭。可在 `/model` 的模型设置里按模型改 |
 | `JADE_THINKING` | `.env` | Anthropic 格式的请求里带不带 `thinking`（adaptive）和默认的 effort；设成 `off` 给见到这个字段就拒绝请求的服务用（例如基元律动的 egg-alpha-004），模型自己决定思不思考。可在 `/model` 的模型设置里按模型改 |
+| `JADE_PDF` | `.env` | 模型能不能直接读 PDF（只对 Claude 有效）。不设时只有 Anthropic 官方地址算能读：中转站多半不认 PDF，整个请求被拒绝。不能读时 `read_file`、`@` 引用在本地把 PDF 转成文字，历史里已有的 PDF 换成一行说明。可在 `/model` 的模型设置里按模型改 |
 | `JADE_SEARCH` | `.env` | 搜索服务顺序，逗号分隔 |
 | `JADE_SEARCH_RESULTS` | `.env` | 每次搜索返回条数，默认 10 |
 | `JADE_SHELL` | shell | shell 工具用的 shell，默认 bash（Windows 上是 Git Bash） |

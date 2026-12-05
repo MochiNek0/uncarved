@@ -12,6 +12,7 @@ import path from "node:path";
 import type { Block, Message, Tool } from "uncarved";
 import type { ToolMeta } from "@uncarved/jade-api";
 import { grepTool } from "./grep.ts";
+import { MAX_PDF_BYTES, PAGES_HELP, readPdf } from "./pdf.ts";
 import { globMatcher, run } from "./sys.ts";
 
 const MAX_LINES = 2000;
@@ -20,7 +21,6 @@ const MAX_LINE_CHARS = 2000;
 const MAX_READ_CHARS = 100_000;
 const MAX_GLOB = 500;
 const MAX_IMAGE_BYTES = 5_000_000;
-const MAX_PDF_BYTES = 10_000_000;
 const IMAGE_TYPES: Record<string, string> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -52,6 +52,8 @@ export interface FsOptions {
   rg?: string | null;
   /** 记录读过的文件；给了才能在压缩后让它们失效（见 SeenFiles.prune） */
   seen?: SeenFiles;
+  /** 模型能不能直接读 PDF（models@1 的 pdf），每次读时取。不能读时 read_file 在本地把 PDF 转成文字；不给时算能读 */
+  pdf?: () => boolean;
 }
 
 /** 读过或写过的文件当时的样子；只在本会话、本进程内有效，恢复的会话要重新读 */
@@ -132,10 +134,11 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
     description:
       "Read a UTF-8 text file, an image (png, jpg, gif, webp) or a PDF. Text is returned as lines prefixed with their 1-based line number and a tab. " +
       `At most ${MAX_LINES} lines (about ${MAX_READ_CHARS / 1000}k characters) are returned per call; use offset (1-based start line) and limit to page through larger files. ` +
-      `Lines longer than ${MAX_LINE_CHARS} characters are cut and marked "[line truncated]"; do not copy a cut line into edit_file.`,
+      `Lines longer than ${MAX_LINE_CHARS} characters are cut and marked "[line truncated]"; do not copy a cut line into edit_file. ` +
+      "A PDF is read in pages (see pages).",
     inputSchema: {
       type: "object",
-      properties: { path: str, offset: int, limit: int },
+      properties: { path: str, offset: int, limit: int, pages: { type: "string", description: PAGES_HELP } },
       required: ["path"],
       additionalProperties: false,
     },
@@ -143,7 +146,7 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
     concurrency: "safe",
     idempotent: true,
     async execute(input, ctx) {
-      const { path: p, offset = 1, limit = MAX_LINES } = input as { path: string; offset?: number; limit?: number };
+      const { path: p, offset = 1, limit = MAX_LINES, pages } = input as { path: string; offset?: number; limit?: number; pages?: string };
       if (limit < 1) return { content: "limit must be at least 1", isError: true };
       const full = at(p);
       const info = await stat(full);
@@ -161,14 +164,9 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
       }
       if (path.extname(full).toLowerCase() === ".pdf") {
         if (info.size > MAX_PDF_BYTES) return { content: `PDF is ${info.size} bytes; at most ${MAX_PDF_BYTES} can be read`, isError: true };
-        const pdf: Block = {
-          kind: "document",
-          source: { type: "base64", media_type: "application/pdf", data: (await readFile(full)).toString("base64") },
-          origin: { by: "tool", name: "read_file" },
-          trust: "untrusted",
-        };
-        return { content: [pdf] };
+        return readPdf(await readFile(full), { pages, documents: opts.pdf?.() ?? true, name: display(cwd, full), origin: { by: "tool", name: "read_file" } });
       }
+      if (pages !== undefined) return { content: "pages is only for PDF files; use offset and limit for text", isError: true };
       const buf = await readFile(full);
       if (buf.subarray(0, 8000).includes(0)) {
         return { content: `${display(cwd, full)} is a binary file (${buf.length} bytes) and cannot be shown as text`, isError: true };

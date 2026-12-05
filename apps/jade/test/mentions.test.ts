@@ -6,6 +6,7 @@ import path from "node:path";
 import type { Renderers } from "@uncarved/jade-api/services";
 import { parseMentions } from "../plugins/mentions/attach.ts";
 import { say, cleanup, scriptedHost, textOf } from "./scripted-ui.ts";
+import { makePdf } from "./pdf-fixture.ts";
 
 afterEach(cleanup);
 
@@ -123,5 +124,17 @@ describe("jade/mentions", () => {
     expect(textOf(shared.requests[0]!.messages[0]!.content)).toBe("what is @bin.dat?");
     const [attached] = (await s.history()).filter((e) => e.type === "jade/mentions/attached");
     expect(attached!.data).toEqual({ attached: [], failed: [{ path: "bin.dat", reason: expect.stringContaining("binary file") }] });
+  });
+
+  test("a PDF is read through pdf@1: as text when the model is not known to read PDFs", async () => {
+    const { cwd, host, shared, send } = await scriptedHost();
+    await writeFile(path.join(cwd, "doc.pdf"), await makePdf(2));
+    shared.script.push(say("ok"));
+    const s = await host.sessions.open();
+    await send(s, "summarize @doc.pdf");
+    const blocks = shared.requests[0]!.messages[0]!.content;
+    expect(blocks.some((b) => b.kind === "document")).toBe(false);
+    expect(textOf(blocks)).toContain("PDF doc.pdf: pages 1-2 of 2");
+    expect(textOf(blocks)).toContain("--- page 2 ---\nPage 2 says hello 2");
   });
 });

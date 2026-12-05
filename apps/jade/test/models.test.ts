@@ -11,6 +11,7 @@ import {
   effortFromEnv,
   isConcurrencyLimit,
   isRateLimit,
+  pdfFromEnv,
   providerFromEnv,
   providerInfo,
   providerKind,
@@ -319,6 +320,18 @@ describe("model configuration", () => {
     expect(visionFromEnv({ OPENAI_COMPAT_BASE_URL: "http://x", JADE_VISION: "on" })).toBe(true);
     expect(visionFromEnv({ JADE_VISION: "0" })).toBe(false);
     expect(() => visionFromEnv({ JADE_VISION: "maybe" })).toThrow("JADE_VISION");
+  });
+
+  test("JADE_PDF: on by default only for Claude at the official address, never for OpenAI", () => {
+    expect(pdfFromEnv({})).toBe(true);
+    expect(pdfFromEnv({ ANTHROPIC_BASE_URL: "https://api.anthropic.com" })).toBe(true);
+    expect(pdfFromEnv({ ANTHROPIC_BASE_URL: "https://tokenrhythm.studio" })).toBe(false);
+    expect(pdfFromEnv({ ANTHROPIC_BASE_URL: "https://tokenrhythm.studio", JADE_PDF: "on" })).toBe(true);
+    expect(pdfFromEnv({ JADE_PDF: "off" })).toBe(false);
+    expect(pdfFromEnv({ OPENAI_API_KEY: "k", JADE_PDF: "on" })).toBe(false);
+    expect(pdfFromEnv({ OPENAI_COMPAT_BASE_URL: "http://x" })).toBe(false);
+    expect(() => pdfFromEnv({ JADE_PDF: "maybe" })).toThrow("JADE_PDF");
+    expect(() => pdfFromEnv({ OPENAI_API_KEY: "k", JADE_PDF: "maybe" })).toThrow("JADE_PDF");
   });
 
   test("JADE_PROVIDER overrides the default order", async () => {

@@ -350,6 +350,23 @@ export function visionFromEnv(env: Env = process.env): boolean {
   throw new Error(`JADE_VISION must be on or off, got ${JSON.stringify(env.JADE_VISION)}`);
 }
 
+/**
+ * JADE_PDF：模型能不能直接读 PDF（工具和 @ 引用读到的 PDF 作为文件发给模型）。只对 Claude 有效：
+ * OpenAI 的两个 provider 不在工具结果里发 PDF，总是算不能读。不设时只有 Anthropic 官方地址算能读：
+ * 中转站多半不认 document 块，整个请求返回 400，而它一直留在历史里。不能读时工具在本地把 PDF 转成文字
+ */
+export function pdfFromEnv(env: Env = process.env): boolean {
+  const text = env.JADE_PDF?.trim().toLowerCase();
+  if (providerKind(env) !== "anthropic") {
+    if (text && !["1", "true", "on", "yes", "0", "false", "off", "no"].includes(text)) throw new Error(`JADE_PDF must be on or off, got ${JSON.stringify(env.JADE_PDF)}`);
+    return false;
+  }
+  if (!text) return isOfficialAnthropic(env.ANTHROPIC_BASE_URL);
+  if (["1", "true", "on", "yes"].includes(text)) return true;
+  if (["0", "false", "off", "no"].includes(text)) return false;
+  throw new Error(`JADE_PDF must be on or off, got ${JSON.stringify(env.JADE_PDF)}`);
+}
+
 /** 地址是不是 Anthropic 官方的（没设地址时用的也是官方的） */
 export function isOfficialAnthropic(baseURL: string | undefined): boolean {
   if (!baseURL?.trim()) return true;
@@ -430,6 +447,7 @@ export function providerInfo(env: Env = process.env): ProviderInfo {
  * JADE_RPM 是每分钟最多发几个请求，见 rpmFromEnv（限速在 withRetry 的 gate 里做）
  * JADE_IDLE_TIMEOUT 是等模型服务回数据的时限，见 idleTimeoutFromEnv
  * JADE_VISION 是模型能不能看图片，见 visionFromEnv
+ * JADE_PDF 是模型能不能直接读 PDF，见 pdfFromEnv；Claude 不能读时 document 块换成一行说明
  * JADE_FALLBACKS 是 Claude 被安全策略拒绝时要不要服务端换模型重试，见 fallbacksFromEnv
  * JADE_THINKING 是 Anthropic 格式的请求里带不带 thinking，见 thinkingFromEnv
  * 用到时才导入 provider（经 ./vendor.ts，构建后连同 SDK 是一个文件）：不在启动时加载。
@@ -444,6 +462,7 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
   rpmFromEnv(env);
   const idleTimeoutMs = idleTimeoutFromEnv(env);
   const toolResultImages = visionFromEnv(env);
+  const documents = pdfFromEnv(env);
   if (kind === "openai") {
     if (!env.OPENAI_API_KEY) throw new Error("OPENAI_API_KEY is required for the openai provider");
     const { openaiResponsesProvider } = await import("./vendor.ts");
@@ -486,6 +505,7 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
     maxTokens,
     fallbacks: fallbacksFromEnv(env),
     thinking: thinkingFromEnv(env),
+    documents,
     headers,
   });
 }

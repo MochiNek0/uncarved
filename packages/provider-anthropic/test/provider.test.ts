@@ -152,6 +152,31 @@ test("没有原始数据的思考块和空的错误结果", async () => {
   expect(sent[0]!.content).toEqual([{ type: "tool_result", tool_use_id: "t", is_error: true }]);
 });
 
+test("documents: false 时 PDF 换成一行说明，工具结果里的也是", async () => {
+  const pdf: Block = { kind: "document", source: { type: "base64", media_type: "application/pdf", data: "JVBERi0=" }, origin: { by: "tool", name: "web_fetch" }, trust: "untrusted" };
+  const request: ModelRequest = {
+    system: [],
+    tools: [],
+    messages: [
+      { role: "assistant", content: [{ kind: "tool_use", id: "t", name: "web_fetch", input: {}, origin: { by: "model", provider: "other", model: "x" }, trust: "trusted" }] },
+      { role: "user", content: [{ kind: "tool_result", toolUseId: "t", isError: false, content: [pdf], origin: { by: "runtime" }, trust: "trusted" }, { ...pdf, origin: user }] },
+    ],
+  };
+  const final = { model: "m", content: [], stop_reason: "end_turn", usage: { input_tokens: 0, output_tokens: 0 } };
+  const on = fakeClient(final);
+  await anthropicProvider({ client: on.client }).complete(request, { signal: new AbortController().signal });
+  const sentOn = (on.calls[0]!.messages as Array<{ content: Array<Record<string, unknown>> }>)[1]!.content;
+  expect(sentOn[1]).toEqual({ type: "document", source: pdf.source });
+  expect((sentOn[0]!.content as unknown[])[0]).toEqual({ type: "document", source: pdf.source });
+
+  const off = fakeClient(final);
+  await anthropicProvider({ client: off.client, documents: false }).complete(request, { signal: new AbortController().signal });
+  const sentOff = (off.calls[0]!.messages as Array<{ content: Array<Record<string, unknown>> }>)[1]!.content;
+  const note = { type: "text", text: "[document omitted: this model is set not to read PDF files]" };
+  expect(sentOff[1]).toEqual(note);
+  expect(sentOff[0]!.content).toEqual([note]);
+});
+
 const hi: ModelRequest = {
   system: [],
   tools: [],

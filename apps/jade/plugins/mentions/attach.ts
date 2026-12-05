@@ -6,6 +6,7 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { Pdf } from "@uncarved/jade-api/services";
 import type { Block } from "uncarved";
 
 /** @ 后面的路径：@"带 空格 的路径" 或者到空白为止 */
@@ -15,6 +16,7 @@ const MAX_LINES = 2000;
 const MAX_LINE_CHARS = 2000;
 const MAX_READ_CHARS = 100_000;
 const MAX_IMAGE_BYTES = 5_000_000;
+/** 没有 pdf@1 时整个 PDF 作为 document 块附上的上限 */
 const MAX_PDF_BYTES = 10_000_000;
 /** 一条消息最多附上几个引用 */
 const MAX_MENTIONS = 20;
@@ -53,7 +55,19 @@ export interface Attachments {
 }
 
 /** 读取消息里引用的文件和目录 */
-export async function attachMentions(text: string, opts: { cwd: string; plugin: string; signal?: AbortSignal }): Promise<Attachments> {
+export async function attachMentions(
+  text: string,
+  opts: {
+    cwd: string;
+    plugin: string;
+    signal?: AbortSignal;
+    /**
+     * pdf@1（jade/fs）：PDF 和 read_file 不给 pages 时读到的一样（前几页；模型能直接读 PDF 时是文件，否则是文字）。
+     * model 是会话自己配的模型。没有时整个 PDF 作为 document 块附上
+     */
+    pdf?: { service: Pdf; model?: string };
+  },
+): Promise<Attachments> {
   const out: Attachments = { blocks: [], attached: [], failed: [] };
   const origin = { by: "plugin" as const, id: opts.plugin };
   for (const p of parseMentions(text).slice(0, MAX_MENTIONS)) {
@@ -74,6 +88,7 @@ export async function attachMentions(text: string, opts: { cwd: string; plugin: 
         : `[Note from jade] The user referenced the file ${shown}. Its content, as read_file returns it (read it with read_file before editing it):`;
       out.blocks.push({ kind: "text", text: head, origin, trust: "trusted" });
       if (typeof content === "string") out.blocks.push({ kind: "text", text: content, origin, trust: "untrusted" });
+      else if ("blocks" in content) out.blocks.push(...content.blocks);
       else out.blocks.push(content.block);
       out.attached.push(shown);
     } catch (err) {
@@ -82,7 +97,7 @@ export async function attachMentions(text: string, opts: { cwd: string; plugin: 
   }
   return out;
 
-  async function readAny(full: string, shown: string, size: number): Promise<string | { block: Block } | { error: string }> {
+  async function readAny(full: string, shown: string, size: number): Promise<string | { block: Block } | { blocks: Block[] } | { error: string }> {
     const ext = path.extname(full).toLowerCase();
     const mediaType = IMAGE_TYPES[ext];
     if (mediaType) {
@@ -91,9 +106,16 @@ export async function attachMentions(text: string, opts: { cwd: string; plugin: 
       return { block: { kind: "image", source: { type: "base64", media_type: mediaType, data }, origin, trust: "untrusted" } };
     }
     if (ext === ".pdf") {
-      if (size > MAX_PDF_BYTES) return { error: `PDF is ${size} bytes; at most ${MAX_PDF_BYTES} can be attached` };
-      const data = (await readFile(full)).toString("base64");
-      return { block: { kind: "document", source: { type: "base64", media_type: "application/pdf", data }, origin, trust: "untrusted" } };
+      const pdf = opts.pdf;
+      const max = pdf?.service.maxBytes ?? MAX_PDF_BYTES;
+      if (size > max) return { error: `PDF is ${size} bytes; at most ${max} can be attached` };
+      if (!pdf) {
+        const data = (await readFile(full)).toString("base64");
+        return { block: { kind: "document", source: { type: "base64", media_type: "application/pdf", data }, origin, trust: "untrusted" } };
+      }
+      const read = await pdf.service.read(await readFile(full), { name: shown, origin, ...(pdf.model ? { model: pdf.model } : {}) });
+      if (read.isError) return { error: read.content as string };
+      return typeof read.content === "string" ? read.content : { blocks: read.content };
     }
     const buf = await readFile(full);
     if (buf.subarray(0, 8000).includes(0)) return { error: `${shown} is a binary file (${buf.length} bytes) and cannot be shown as text` };

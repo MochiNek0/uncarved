@@ -3,7 +3,7 @@
 // 内置插件自己也只从这里 import（test/boundaries.test.ts 守着），所以不会和实现走偏。
 // 核心不 import 这个文件：核心不认识任何功能（原则 1）。
 
-import type { ContentSource, GatedToolCall, ModelRequest, ModelResponse, Tool } from "uncarved";
+import type { Block, ContentSource, GatedToolCall, ModelRequest, ModelResponse, Tool } from "uncarved";
 import type { SelectRequest, SessionManager, Text, UI } from "./index.ts";
 
 // ---------- commands@1（jade/commands） ----------
@@ -173,6 +173,8 @@ export interface Models {
     contextWindow: number;
     /** 模型能不能看图片（JADE_VISION；不设时按服务推断） */
     vision: boolean;
+    /** 模型能不能直接读 PDF（JADE_PDF；不设时只有 Anthropic 官方地址算能读）。不能读时工具在本地把 PDF 转成文字 */
+    pdf?: boolean;
     /** 每次回复的输出上限（JADE_MAX_TOKENS，含 .env 里的）；不设或写错时没有，用服务的默认值 */
     maxTokens?: number;
   } | undefined;
@@ -367,6 +369,25 @@ export interface Shell {
   run: RunCommand;
   /** 在 PATH 里找可执行文件（Windows 上按 PATHEXT 补扩展名），找不到返回 undefined */
   which(bin: string): string | undefined;
+}
+
+// ---------- pdf@1（jade/fs） ----------
+
+/**
+ * pdf@1：按页读 PDF，和 read_file 读 PDF 是同一套。模型能直接读 PDF 时（models@1 的 pdf）把要读的页拆成一个小 PDF，
+ * 作为 document 块；不能读时在本地取出这些页的文字
+ */
+export interface Pdf {
+  /** 能读的文件大小上限（字节） */
+  readonly maxBytes: number;
+  /**
+   * 读 pages 页（"3"、"1-10"；不给时页数少就全读，否则读前几页）。name 是给模型看的文件名或路径。
+   * model 是会话自己配的模型（ctx.session.model）：按它判断能不能直接读 PDF，不给时看当前模型。
+   * 页码不对、有密码、文件坏了时 isError
+   */
+  read(data: Uint8Array, opts: { pages?: string; name: string; origin: Block["origin"]; model?: string }): Promise<{ content: Block[] | string; isError?: boolean }>;
+  /** 页数、标题、开头 previewChars 个字符的文字；读不了时返回原因 */
+  overview(data: Uint8Array, previewChars?: number): Promise<{ pages: number; title?: string; preview: string } | string>;
 }
 
 // ---------- undo@1（jade/undo） ----------

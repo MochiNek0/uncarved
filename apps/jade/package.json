@@ -54,10 +54,12 @@
     "@uncarved/store-jsonl": "workspace:*",
     "htmlparser2": "^10.0.0",
     "ink": "7.1.1",
+    "pdf-lib": "^1.17.1",
     "picomatch": "^4.0.3",
     "react": "^19.2.0",
     "string-width": "^8.2.0",
     "uncarved": "workspace:*",
+    "unpdf": "^2.2.3",
     "wrap-ansi": "^10.0.2"
   },
   "devDependencies": {

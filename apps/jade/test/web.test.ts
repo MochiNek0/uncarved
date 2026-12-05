@@ -1,13 +1,16 @@
 // jade/web：web_fetch、web_search、/search。工具部分从旧 jade 的 test/tools.test.ts 移植，网络换成假的 fetch。
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import type { Block, Tool, ToolContext } from "uncarved";
 import type { UI } from "../src/index.ts";
 import type { CommandContext, Commands } from "@uncarved/jade-api/services";
 import { htmlToMarkdown, isPrivateHost, parseOrder, parseResults, SEARCH_OFF, SEARCH_PROVIDERS, webTools } from "../plugins/web/web.ts";
 import { msg, say, scripted, turn } from "./scripted-host.ts";
+import { makePdf } from "./pdf-fixture.ts";
+import { MAX_PDF_BYTES, pdfOverview } from "../plugins/fs/pdf.ts";
 import { plain as plainText } from "../plugins/tui/screen.ts";
 import type { Text } from "@uncarved/jade-api";
 /** 插件给的是带样式的文字（Text）：只比文字 */
@@ -89,16 +92,29 @@ describe("web_fetch", () => {
     expect(seen).toEqual(["https://example.com/go"]);
   });
 
-  test("reports HTTP errors and returns PDFs as documents", async () => {
+  test("reports HTTP errors and saves PDFs to a file to read in pages", async () => {
+    const data = await makePdf(12);
     const { impl } = fakeFetch({
-      "https://example.com/paper.pdf": () => new Response("%PDF-1.4", { headers: { "content-type": "application/pdf" } }),
+      "https://example.com/files/%E6%8A%A5%E5%91%8A.pdf": () => new Response(Buffer.from(data), { headers: { "content-type": "application/pdf" } }),
     });
-    const { tools } = webTools({ env: {}, fetch: impl, lookup: publicLookup });
-    const missing = await exec(tools, "web_fetch", { url: "https://example.com/missing" });
-    expect(missing.isError).toBe(true);
-    expect(missing.text).toStartWith("HTTP 404");
-    const pdf = await exec(tools, "web_fetch", { url: "https://example.com/paper.pdf" });
-    expect(pdf.blocks[0]).toMatchObject({ kind: "document", source: { media_type: "application/pdf" } });
+    const dir = await mkdtemp(path.join(os.tmpdir(), "jade-web-test-"));
+    try {
+      const { tools } = webTools({ env: {}, fetch: impl, lookup: publicLookup, pdfDir: () => path.join(dir, "scratch"), pdf: { overview: pdfOverview, maxBytes: MAX_PDF_BYTES } });
+      const missing = await exec(tools, "web_fetch", { url: "https://example.com/missing" });
+      expect(missing.isError).toBe(true);
+      expect(missing.text).toStartWith("HTTP 404");
+      const pdf = await exec(tools, "web_fetch", { url: "https://example.com/files/%E6%8A%A5%E5%91%8A.pdf" });
+      expect(pdf.blocks).toEqual([]);
+      const saved = /saved to (.+\.pdf)\./.exec(pdf.text)?.[1];
+      expect(saved).toBeDefined();
+      expect(path.basename(saved!)).toMatch(/^web-[0-9a-f]{8}-报告\.pdf$/);
+      expect(new Uint8Array(await readFile(saved!))).toEqual(new Uint8Array(data));
+      expect(pdf.text).toContain("This is a PDF of 12 pages");
+      expect(pdf.text).toContain('Read it with read_file and pages, e.g. pages "1-10"');
+      expect(pdf.text).toContain("Opening text:\nPage 1 says hello 1");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("refuses host names that resolve to local addresses", async () => {

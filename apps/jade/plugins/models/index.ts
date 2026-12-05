@@ -12,7 +12,7 @@ import type { Commands, Models } from "@uncarved/jade-api/services";
 import { contextWindow } from "./context.ts";
 import { envWithFile, hasProvider, parseTokens } from "./config.ts";
 import { configurator } from "./configure.ts";
-import { isBuiltinKind, KEY_KEY, listModels, MODEL_KEY, providerFromEnv, providerInfo, providerKind, RateGate, rpmFromEnv, visionFromEnv, withRetry, type RetriedResponse, type RetryingProvider, type RetryOptions, withSessionHeader } from "./provider.ts";
+import { isBuiltinKind, KEY_KEY, listModels, MODEL_KEY, providerFromEnv, providerInfo, providerKind, RateGate, pdfFromEnv, rpmFromEnv, visionFromEnv, withRetry, type RetriedResponse, type RetryingProvider, type RetryOptions, withSessionHeader } from "./provider.ts";
 import { priceAt } from "./price.ts";
 import { MODEL_SETTINGS, parseSavedServices, readSavedServices, type Env, type SavedService } from "./saved.ts";
 
@@ -173,6 +173,12 @@ export default definePlugin({
         // 写错的 JADE_VISION 在创建 provider 时报错，这里当作不能看
         vision = false;
       }
+      let pdf = false;
+      try {
+        pdf = pdfFromEnv(snapshot);
+      } catch {
+        // 写错的 JADE_PDF 在创建 provider 时报错，这里当作不能读
+      }
       let maxTokens: number | undefined;
       try {
         maxTokens = snapshot.JADE_MAX_TOKENS ? parseTokens("JADE_MAX_TOKENS", snapshot.JADE_MAX_TOKENS) : undefined;
@@ -185,6 +191,7 @@ export default definePlugin({
         via: via(info.kind, info.baseURL),
         contextWindow: contextWindow(info.model, snapshot),
         vision,
+        pdf,
         ...(maxTokens === undefined ? {} : { maxTokens }),
       };
     };

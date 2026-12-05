@@ -10,7 +10,7 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { hasProvider, parseTokens } from "./config.ts";
 import { contextWindow } from "./context.ts";
 import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, parseRulePrices, parseWhen, priceSummary, symbol, type Currency, type ModelPrice, type PriceRule } from "./price.ts";
-import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, providerInfo, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
+import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
 import { MODEL_SETTINGS, readSavedServices, updateEnvFile, writeSavedServices, type Env, type SavedModel, type SavedService } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
 
@@ -56,6 +56,21 @@ function visionSetting(env: Env): boolean | undefined {
 function visionHint(env: Env, kind: string): string {
   const v = visionSetting(env);
   return v === undefined ? `${isBuiltinKind(kind) && kind !== "openai-compat" ? "yes" : "no"} (default)` : v ? "yes" : "no";
+}
+
+/** JADE_PDF 设成了什么；没设或写错时 undefined（只对 Claude 有效，见 pdfFromEnv） */
+function pdfSetting(env: Env): boolean | undefined {
+  if (!env.JADE_PDF?.trim()) return undefined;
+  try {
+    return pdfFromEnv({ JADE_PROVIDER: "anthropic", JADE_PDF: env.JADE_PDF });
+  } catch {
+    return undefined;
+  }
+}
+
+function pdfHint(env: Env, baseURL: string | undefined): string {
+  const v = pdfSetting(env);
+  return v === undefined ? (isOfficialAnthropic(baseURL) ? "yes (default, official API)" : "no (default, not the official API)") : v ? "yes" : "no";
 }
 
 /** JADE_FALLBACKS 设成了什么；没设或写错时 undefined */
@@ -426,6 +441,7 @@ export function configurator(opts: ConfigureOptions): Configure {
             { label: "Context window", value: "window", hint: `${contextWindow(model, env)} tokens${env.JADE_CONTEXT_WINDOW ? "" : " (default)"}` },
             { label: "Requests per minute", value: "rpm", hint: env.JADE_RPM ? `${env.JADE_RPM}/min` : "no limit (slows down after being rate limited)" },
             { label: "Can see images", value: "vision", hint: visionHint(env, kind) },
+            ...(kind === "anthropic" ? [{ label: "Can read PDF files", value: "pdf", hint: pdfHint(env, baseURL) }] : []),
             ...(kind === "anthropic" ? [{ label: "Server-side fallback", value: "fallbacks", hint: fallbacksHint(env, baseURL) }] : []),
             ...(kind === "anthropic" ? [{ label: "Send thinking settings", value: "thinking", hint: thinkingSetting(env) === false ? "off" : `on${env.JADE_THINKING ? "" : " (default)"}` }] : []),
             ...(kind === "openai-compat" ? [{ label: "Extra request body", value: "extra", hint: env.OPENAI_COMPAT_EXTRA_BODY ? shorten(env.OPENAI_COMPAT_EXTRA_BODY) : "none" }] : []),
@@ -482,6 +498,25 @@ export function configurator(opts: ConfigureOptions): Configure {
         if (await target.update({ JADE_VISION: choice === DEFAULT ? undefined : choice })) {
           const on = choice === DEFAULT ? isBuiltinKind(kind) && kind !== "openai-compat" : choice === "on";
           report(on ? "Images will be sent to the model." : "Images will be replaced with a note.");
+        }
+      } else if (action === "pdf" && kind === "anthropic") {
+        const DEFAULT = "\0default";
+        const current = pdfSetting(env);
+        const choice = await ui.select(
+          {
+            title: "Can this model read PDF files directly?",
+            options: [
+              { label: "Yes", value: "on", hint: current === true ? "current" : "PDF pages are sent as files; many relays reject them" },
+              { label: "No", value: "off", hint: current === false ? "current" : "PDF text is extracted on this computer" },
+              { label: "Default", value: DEFAULT, hint: isOfficialAnthropic(baseURL) ? "yes (official API)" : "no (not the official API)" },
+            ],
+          },
+          opts.signal,
+        );
+        if (choice === undefined) continue;
+        if (await target.update({ JADE_PDF: choice === DEFAULT ? undefined : choice })) {
+          const on = choice === DEFAULT ? isOfficialAnthropic(baseURL) : choice === "on";
+          report(on ? "PDF pages will be sent to the model as files." : "PDF files will be turned into text on this computer.");
         }
       } else if (action === "fallbacks" && kind === "anthropic") {
         const DEFAULT = "\0default";
