@@ -113,7 +113,9 @@ export interface Driver {
   ): Promise<{ data: Buffer; mediaType: "image/jpeg"; width: number; height: number; zoom: number }>;
   /**
    * 看一段（watch）：每隔 intervalMs 现截一次 region（单位同点击的坐标），一共 count 张，拼成一张故事板（长边不超过 maxSide），
-   * 每格写着第几张和离开始几秒。times 是每张截下来时离开始的毫秒数。目前只有 Windows 的驱动有
+   * 每格写着第几张和离开始几秒。times 是每张截下来时离开始的毫秒数。目前只有 Windows 的驱动有。
+   * wav 给了就同时录声音，存成这个 16 kHz 单声道 wav，时间零点和第一张相同：只录前台窗口那个程序（连同子进程）的，
+   * 系统不支持时录整台电脑的。sound 是录下的秒数、峰值（0..1，几乎为 0 就是没声音）和录的是谁，录不了时是 error
    */
   frames?(
     region: Rect,
@@ -122,7 +124,8 @@ export interface Driver {
     maxSide: number,
     quality: number,
     signal: AbortSignal,
-  ): Promise<{ data: Buffer; mediaType: "image/jpeg"; width: number; height: number; cols: number; rows: number; times: number[] }>;
+    wav?: string,
+  ): Promise<{ data: Buffer; mediaType: "image/jpeg"; width: number; height: number; cols: number; rows: number; times: number[]; sound?: Sound }>;
   /**
    * 前台的网页里正在放的视频（最大的那个看得见的 <video>）：屏幕上的位置、播到哪里、字幕。
    * 没有视频、前台不是接上了扩展的浏览器时 undefined。again：接着读上一次那个标签页，不再找前台窗口（辅助进程忙着时也读得到）。
@@ -211,6 +214,12 @@ export interface Driver {
 }
 
 /** media() 读到的视频；位置单位同点击的坐标 */
+/**
+ * frames 录下的声音：秒数、峰值，录的是哪个程序（program：进程号和程序名，连同子进程；没有时是整台电脑的声音，
+ * fallback 是按程序录不了的原因），或者录不了的原因
+ */
+export type Sound = { seconds: number; peak: number; program?: { pid: number; name: string }; fallback?: string } | { error: string };
+
 export interface Media extends Rect {
   /** 播到第几秒 */
   time: number;
@@ -390,7 +399,9 @@ const PASTE_MS = 1_500;
  *   baseline [off]           → OK（记下前台窗口的样子，之后 settle 的回复里多一项，off 时不再比；只有 HelperOptions.probe 时才发）
  *   labels 质量 [x,y,w,h,编号;...] → OK base64（在上一次 shot 的图上画编号；只有 HelperOptions.probe 时才发）
  *   zoom x y w h 长边 质量 k 左 上 [x,y,w,h,编号;...] → OK 宽 高 倍数 base64（现截一块放大，画截图坐标的网格；同上）
- *   frames x y w h 张数 间隔毫秒 长边 质量 → OK 宽 高 列 行 毫秒,毫秒,... base64（每隔一段现截一块，拼成故事板；同上）
+ *   frames x y w h 张数 间隔毫秒 长边 质量 [wav 路径（URL 编码）|- [fg|all]] → OK 宽 高 列 行 毫秒,毫秒,... 声音 base64
+ *     （每隔一段现截一块，拼成故事板；同上。fg：只录前台窗口那个程序的声音。声音是 -、"秒数,峰值,谁"
+ *     （谁是 p:进程号:程序名、all 或 all:按程序录不了的原因，都 URL 编码）或 "!原因"）
  *   at x y                   → OK 标记 base64(程序) base64(标题) 类型 base64(控件名)；标记里 a 是前台窗口，没有控件时类型是 -（同上）
  *   fg                       → OK 前台窗口的编号
  *   title                    → OK base64
@@ -643,11 +654,13 @@ export function helperDriver(opts: HelperOptions): Driver {
             const [, w, h, z, data] = (await run(`zoom ${r} ${Math.round(maxSide)} ${Math.round(quality)} ${map.k} ${map.left} ${map.top} ${boxSpec(boxes)}`.trimEnd(), signal)).split(" ");
             return { data: Buffer.from(data ?? "", "base64"), mediaType: "image/jpeg" as const, width: +w!, height: +h!, zoom: +z! };
           },
-          async frames(region: Rect, count: number, intervalMs: number, maxSide: number, quality: number, signal: AbortSignal) {
+          async frames(region: Rect, count: number, intervalMs: number, maxSide: number, quality: number, signal: AbortSignal, wav?: string) {
             const r = [region.x, region.y, region.width, region.height].map(Math.round).join(" ");
             const n = Math.max(1, Math.round(count)), every = Math.max(0, Math.round(intervalMs));
-            const [, w, h, cols, rows, times, data] = (await run(`frames ${r} ${n} ${every} ${Math.round(maxSide)} ${Math.round(quality)}`, signal, COMMAND_MS + n * every)).split(" ");
+            const cmd = `frames ${r} ${n} ${every} ${Math.round(maxSide)} ${Math.round(quality)} ${wav ? `${encodeURIComponent(wav)} fg` : "-"}`;
+            const [, w, h, cols, rows, times, audio, data] = (await run(cmd, signal, COMMAND_MS + n * every)).split(" ");
             return {
+              ...(wav ? { sound: parseSound(audio ?? "") } : {}),
               data: Buffer.from(data ?? "", "base64"),
               mediaType: "image/jpeg" as const,
               width: +w!,
@@ -664,6 +677,18 @@ export function helperDriver(opts: HelperOptions): Driver {
       : {}),
     close: kill,
   };
+}
+
+/** frames 回复里的声音："秒数,峰值" 或 "!原因"；导出给测试 */
+export function parseSound(s: string): Sound {
+  if (s.startsWith("!")) return { error: decodeURIComponent(s.slice(1)) || "the sound could not be recorded" };
+  const [a, b, who = "all"] = s.split(",");
+  const sec = Number(a), peak = Number(b);
+  if (!Number.isFinite(sec) || !Number.isFinite(peak)) return { error: "the sound could not be recorded" };
+  const p = /^p:(\d+):(.*)$/.exec(who);
+  if (p) return { seconds: sec, peak, program: { pid: +p[1]!, name: decodeURIComponent(p[2]!) } };
+  const why = who.startsWith("all:") ? decodeURIComponent(who.slice(4)) : "";
+  return { seconds: sec, peak, ...(why ? { fallback: why } : {}) };
 }
 
 /** labels、zoom 命令里的框："x,y,w,h,编号;..."（整数） */

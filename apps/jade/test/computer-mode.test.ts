@@ -180,7 +180,7 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     const config = async () => JSON.parse(await readFile(path.join(home, "config.json"), "utf8"));
 
     expect(String(await computer(""))).toContain("Computer use (beta) is off.");
-    expect(String(await computer("maybe"))).toBe("usage: /computer [on|off]");
+    expect(String(await computer("maybe"))).toBe("usage: /computer [on|off|speech]");
     expect(await computer("on")).toBe("Computer use (beta) is on from the next session (/clear or restart).");
     // 别的配置原样留下
     expect(await config()).toMatchObject({ "jade/approval": { mode: "yolo" }, "jade/computer": { model: "seeing", enabled: true } });

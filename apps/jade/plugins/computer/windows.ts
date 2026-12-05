@@ -423,9 +423,19 @@ public static class JadeComputer {
 
   // 看一段（watch）：每隔 interval 毫秒现截一次这一块（x y w h，物理像素），一共 n 张，按截的顺序从左到右、从上到下拼成一张故事板，
   // 每格左上角写着第几张和离开始几秒。行列数挑让每格最大的那种（竖屏视频排成一行多列，横屏的排成几行），整张的长边不超过 outMax。
-  // 时间按真正截下来的那一刻算（截一张要几十毫秒，晚了就晚了，不补）。回复 "OK 宽 高 列 行 毫秒,毫秒,... base64"
-  static string Frames(int x, int y, int w, int h, int n, int interval, int outMax, int quality) {
+  // 时间按真正截下来的那一刻算（截一张要几十毫秒，晚了就晚了，不补）。
+  // wav 不是 "-" 时（URL 编码的路径），同时录声音，存成 16 kHz 单声道的 wav（见 Loopback），时间零点和第一张图相同。
+  // who 是 "fg" 时只录前台窗口那个程序（连同它的子进程）的声音，"all" 时录整台电脑的。
+  // 回复 "OK 宽 高 列 行 毫秒,毫秒,... 声音 base64"；声音是 "-"（没录）、"秒数,峰值,录的是谁"（峰值 0..1，谁是 "all" 或
+  // "p:进程号:程序名"，程序名 URL 编码；按程序录不了退回录整台电脑时是 "all:原因"）或 "!原因"（URL 编码）
+  static string Frames(int x, int y, int w, int h, int n, int interval, int outMax, int quality, string wav, string who) {
     if (w < 8 || h < 8 || n < 1) return "ERR nothing to watch";
+    Loopback sound = null;
+    if (wav != null && wav != "-") {
+      uint pid = who == "all" ? 0 : PidOf(GetForegroundWindow());
+      sound = new Loopback(pid == (uint)System.Diagnostics.Process.GetCurrentProcess().Id ? 0 : pid);
+      sound.Start();
+    }
     const int GAP = 2;
     int cols = 1, rows = n; double best = 0;
     for (int c = 1; c <= n; c++) {
@@ -459,7 +469,224 @@ public static class JadeComputer {
         gs.DrawString(label, font, Brushes.White, cx + 3, cy + 2, StringFormat.GenericTypographic);
         times.Add(at.ToString());
       }
-      return "OK " + sw + " " + sh + " " + cols + " " + rows + " " + string.Join(",", times) + " " + Encode(sheet, quality);
+      string audio = sound == null ? "-" : sound.Finish(Uri.UnescapeDataString(wav));
+      return "OK " + sw + " " + sh + " " + cols + " " + rows + " " + string.Join(",", times) + " " + audio + " " + Encode(sheet, quality);
+    }
+  }
+
+  // ---------- 录电脑正在放的声音：WASAPI loopback（默认播放设备，所有程序混在一起的那一路） ----------
+  [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorCo {}
+  [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IMMDeviceEnumerator {
+    int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
+    int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+  }
+  [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IMMDevice {
+    int Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
+  }
+  [ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioClient {
+    int Initialize(int shareMode, int streamFlags, long bufferDuration, long periodicity, IntPtr format, IntPtr sessionGuid);
+    int GetBufferSize(out uint frames);
+    int GetStreamLatency(out long latency);
+    int GetCurrentPadding(out uint padding);
+    int IsFormatSupported(int shareMode, IntPtr format, out IntPtr closest);
+    int GetMixFormat(out IntPtr format);
+    int GetDevicePeriod(out long defaultPeriod, out long minimumPeriod);
+    int Start();
+    int Stop();
+    int Reset();
+    int SetEventHandle(IntPtr handle);
+    int GetService(ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object service);
+  }
+  [ComImport, Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioCaptureClient {
+    int GetBuffer(out IntPtr data, out uint frames, out uint flags, out ulong devicePosition, out ulong qpcPosition);
+    int ReleaseBuffer(uint frames);
+    int GetNextPacketSize(out uint frames);
+  }
+  // 只录一个程序（连同子进程）的声音：Windows 10 2004（build 19041）起的 process loopback
+  [DllImport("Mmdevapi.dll", ExactSpelling = true)]
+  static extern int ActivateAudioInterfaceAsync([MarshalAs(UnmanagedType.LPWStr)] string path, ref Guid riid, IntPtr activationParams,
+    IActivateAudioInterfaceCompletionHandler handler, out IActivateAudioInterfaceAsyncOperation op);
+  [ComImport, Guid("72A22D78-CDE4-431D-B8CC-843A71199B6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IActivateAudioInterfaceAsyncOperation {
+    int GetActivateResult(out int hr, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
+  }
+  [ComImport, Guid("41D949AB-9862-444A-80F6-C261334DA5EB"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IActivateAudioInterfaceCompletionHandler {
+    int ActivateCompleted(IActivateAudioInterfaceAsyncOperation op);
+  }
+  // 回调在系统的工作线程里来：标成 agile，免得 COM 要把它封送回创建它的线程
+  [ComImport, Guid("94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAgileObject {}
+  class Activated : IActivateAudioInterfaceCompletionHandler, IAgileObject {
+    public readonly ManualResetEvent Done = new ManualResetEvent(false);
+    public int ActivateCompleted(IActivateAudioInterfaceAsyncOperation op) { Done.Set(); return 0; }
+  }
+
+  // 在自己的（MTA）线程里录：混成单声道存在内存里，Finish 时停下、重采样到 16 kHz、写成 16 位 wav。
+  // 没有程序在放声音时系统不给数据，按经过的时间补静音，时间轴才和截图对得上
+  class Loopback {
+    const int OUT_RATE = 16000;
+    Thread thread;
+    volatile bool stop;
+    readonly ManualResetEvent ready = new ManualResetEvent(false);
+    readonly List<float> mono = new List<float>();
+    string error;
+    int rate;
+    // 要录的进程（0 时录整台电脑）和实际录的是谁（Finish 的回复里那一项）
+    readonly uint pid;
+    string scope = "all";
+
+    public Loopback(uint pid) { this.pid = pid; }
+
+    public void Start() {
+      thread = new Thread(Record);
+      thread.IsBackground = true;
+      thread.SetApartmentState(ApartmentState.MTA);
+      thread.Start();
+      ready.WaitOne(3000);
+    }
+
+    static void Check(int hr, string what) { if (hr != 0) throw new Exception(what + " failed (0x" + hr.ToString("X8") + ")"); }
+
+    // 按进程录：激活 "VAD\\Process_Loopback" 虚拟设备，参数是 AUDIOCLIENT_ACTIVATION_PARAMS（类型 1 = 进程，模式 0 = 连同子进程），
+    // 装在 VT_BLOB 的 PROPVARIANT 里。格式由我们定（48 kHz 立体声 16 位），系统负责转换
+    IAudioClient ProcessClient(out IntPtr fmt) {
+      fmt = IntPtr.Zero;
+      IntPtr blob = Marshal.AllocHGlobal(12), pv = Marshal.AllocHGlobal(24);
+      try {
+        Marshal.WriteInt32(blob, 0, 1); Marshal.WriteInt32(blob, 4, (int)pid); Marshal.WriteInt32(blob, 8, 0);
+        for (int i = 0; i < 24; i += 4) Marshal.WriteInt32(pv, i, 0);
+        Marshal.WriteInt16(pv, 0, 65); Marshal.WriteInt32(pv, 8, 12); Marshal.WriteIntPtr(pv, 16, blob);
+        Guid iid = typeof(IAudioClient).GUID;
+        var done = new Activated();
+        IActivateAudioInterfaceAsyncOperation op;
+        Check(ActivateAudioInterfaceAsync("VAD\\Process_Loopback", ref iid, pv, done, out op), "opening the program's sound");
+        if (!done.Done.WaitOne(3000)) throw new Exception("opening the program's sound timed out");
+        int hr; object o;
+        Check(op.GetActivateResult(out hr, out o), "opening the program's sound");
+        Check(hr, "opening the program's sound");
+        fmt = Marshal.AllocCoTaskMem(20);
+        Marshal.WriteInt16(fmt, 0, 1); Marshal.WriteInt16(fmt, 2, 2); Marshal.WriteInt32(fmt, 4, 48000); Marshal.WriteInt32(fmt, 8, 48000 * 4);
+        Marshal.WriteInt16(fmt, 12, 4); Marshal.WriteInt16(fmt, 14, 16); Marshal.WriteInt16(fmt, 16, 0);
+        return (IAudioClient)o;
+      } finally {
+        Marshal.FreeHGlobal(blob); Marshal.FreeHGlobal(pv);
+      }
+    }
+
+    static string ProcessName(uint id) {
+      try { return System.Diagnostics.Process.GetProcessById((int)id).ProcessName; } catch { return "?"; }
+    }
+
+    void Record() {
+      IntPtr fmt = IntPtr.Zero;
+      IAudioClient client = null;
+      try {
+        bool perProcess = false;
+        if (pid != 0) {
+          try {
+            client = ProcessClient(out fmt);
+            // AUTOCONVERTPCM | SRC_DEFAULT_QUALITY | LOOPBACK：缓冲 200 ms
+            Check(client.Initialize(0, unchecked((int)0x88020000), 2000000, 0, fmt, IntPtr.Zero), "starting the program's recording");
+            perProcess = true;
+            scope = "p:" + pid + ":" + Uri.EscapeDataString(ProcessName(pid));
+          } catch (Exception e) {
+            if (fmt != IntPtr.Zero) { Marshal.FreeCoTaskMem(fmt); fmt = IntPtr.Zero; }
+            client = null;
+            scope = "all:" + Uri.EscapeDataString(e.Message);
+          }
+        }
+        if (!perProcess) {
+          var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+          IMMDevice dev;
+          Check(en.GetDefaultAudioEndpoint(0, 0, out dev), "finding the speakers");
+          Guid did = typeof(IAudioClient).GUID;
+          object d;
+          Check(dev.Activate(ref did, 23, IntPtr.Zero, out d), "opening the speakers");
+          client = (IAudioClient)d;
+          Check(client.GetMixFormat(out fmt), "reading the sound format");
+          Check(client.Initialize(0, 0x00020000, 10000000, 0, fmt, IntPtr.Zero), "starting the recording");
+        }
+        int tag = Marshal.ReadInt16(fmt, 0) & 0xFFFF, channels = Marshal.ReadInt16(fmt, 2), align = Marshal.ReadInt16(fmt, 12), bits = Marshal.ReadInt16(fmt, 14);
+        rate = Marshal.ReadInt32(fmt, 4);
+        // WAVE_FORMAT_EXTENSIBLE：子格式 GUID 的第一个 DWORD 在 24（1 是 PCM，3 是 float）
+        bool isFloat = tag == 3 || (tag == 0xFFFE && Marshal.ReadInt32(fmt, 24) == 3);
+        Guid iid = typeof(IAudioCaptureClient).GUID;
+        object o;
+        Check(client.GetService(ref iid, out o), "starting the recording");
+        var cap = (IAudioCaptureClient)o;
+        Check(client.Start(), "starting the recording");
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        ready.Set();
+        byte[] buf = new byte[0];
+        int bytes = bits / 8;
+        while (!stop) {
+          Thread.Sleep(10);
+          uint packet;
+          while (cap.GetNextPacketSize(out packet) == 0 && packet > 0) {
+            IntPtr data; uint frames, flags; ulong p1, p2;
+            if (cap.GetBuffer(out data, out frames, out flags, out p1, out p2) != 0) break;
+            int len = (int)frames * align;
+            bool silent = (flags & 2) != 0;
+            if (!silent) { if (buf.Length < len) buf = new byte[len]; Marshal.Copy(data, buf, 0, len); }
+            for (int f = 0; f < frames; f++) {
+              float sum = 0;
+              if (!silent)
+                for (int c = 0; c < channels; c++) {
+                  int off = f * align + c * bytes;
+                  if (isFloat && bits == 32) sum += BitConverter.ToSingle(buf, off);
+                  else if (bits == 16) sum += BitConverter.ToInt16(buf, off) / 32768f;
+                  else if (bits == 24) sum += ((buf[off] | (buf[off + 1] << 8) | ((sbyte)buf[off + 2] << 16))) / 8388608f;
+                  else if (bits == 32) sum += BitConverter.ToInt32(buf, off) / 2147483648f;
+                }
+              mono.Add(channels > 0 ? sum / channels : 0);
+            }
+            cap.ReleaseBuffer(frames);
+          }
+          long want = (long)(clock.Elapsed.TotalSeconds * rate) - rate / 10;
+          while (mono.Count < want) mono.Add(0);
+        }
+        client.Stop();
+      } catch (Exception e) {
+        error = e.Message;
+      } finally {
+        if (fmt != IntPtr.Zero) Marshal.FreeCoTaskMem(fmt);
+        ready.Set();
+      }
+    }
+
+    // 停下并存成 wav：回 "秒数,峰值" 或 "!原因"
+    public string Finish(string path) {
+      stop = true;
+      if (thread != null) thread.Join(3000);
+      var ic = System.Globalization.CultureInfo.InvariantCulture;
+      if (error != null) return "!" + Uri.EscapeDataString(error);
+      if (rate <= 0 || mono.Count == 0) return "!" + Uri.EscapeDataString("no sound data came from the speakers");
+      int n = (int)((long)mono.Count * OUT_RATE / rate);
+      float peak = 0;
+      try {
+        using (var w = new BinaryWriter(File.Create(path))) {
+          w.Write(Encoding.ASCII.GetBytes("RIFF")); w.Write(36 + n * 2); w.Write(Encoding.ASCII.GetBytes("WAVEfmt "));
+          w.Write(16); w.Write((short)1); w.Write((short)1); w.Write(OUT_RATE); w.Write(OUT_RATE * 2); w.Write((short)2); w.Write((short)16);
+          w.Write(Encoding.ASCII.GetBytes("data")); w.Write(n * 2);
+          for (int i = 0; i < n; i++) {
+            double src = (double)i * rate / OUT_RATE;
+            int k = (int)src; double fr = src - k;
+            float a = mono[Math.Min(k, mono.Count - 1)], b = mono[Math.Min(k + 1, mono.Count - 1)];
+            float v = (float)(a + (b - a) * fr);
+            if (v > 1) v = 1; else if (v < -1) v = -1;
+            if (Math.Abs(v) > peak) peak = Math.Abs(v);
+            w.Write((short)(v * 32767));
+          }
+        }
+      } catch (Exception e) {
+        return "!" + Uri.EscapeDataString("could not save the sound: " + e.Message);
+      }
+      return ((double)n / OUT_RATE).ToString("0.00", ic) + "," + peak.ToString("0.000", ic) + "," + scope;
     }
   }
 
@@ -1471,7 +1698,7 @@ public static class JadeComputer {
       return Zoom(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), int.Parse(a[5]), int.Parse(a[6]),
         double.Parse(a[7], ic), double.Parse(a[8], ic), double.Parse(a[9], ic), a.Length > 10 ? a[10] : "");
     }
-    if (a[0] == "frames") return Frames(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), int.Parse(a[5]), int.Parse(a[6]), int.Parse(a[7]), int.Parse(a[8]));
+    if (a[0] == "frames") return Frames(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), int.Parse(a[5]), int.Parse(a[6]), int.Parse(a[7]), int.Parse(a[8]), a.Length > 9 ? a[9] : "-", a.Length > 10 ? a[10] : "fg");
     if (a[0] == "baseline") return Baseline(a.Length > 1 && a[1] == "off");
     if (a[0] == "at") return At(int.Parse(a[1]), int.Parse(a[2]));
     if (a[0] == "elements") return Elements(int.Parse(a[1]), a.Length > 2 && a[2] == "1");

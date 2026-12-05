@@ -16,6 +16,10 @@
       "default": true,
       "description": "in windows UI Automation cannot read (WeChat 4.x, games), have a model read the text pieces Windows OCR finds from close-ups; false: use Windows OCR alone (faster, free, misreads more)"
     },
+    "hear": {
+      "default": true,
+      "description": "(Windows) in watch, record the sound playing on the computer and turn what is said into text on this computer, once /computer speech has installed speech recognition; false: never record"
+    },
     "readModel": {
       "description": "the model that reads those close-ups (it must see images); default: the computer sub-agent's model"
     }

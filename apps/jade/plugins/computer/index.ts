@@ -21,6 +21,7 @@ import type { Driver } from "./driver.ts";
 import { linuxDriver, linuxNotes } from "./linux.ts";
 import { macosDriver } from "./macos.ts";
 import { currentPlatform, type Platform } from "./platform.ts";
+import { DOWNLOAD_MB, installSpeech, speechDir, speechInstalled, transcribe } from "./speech.ts";
 import { computerTool, elideOldLooks, elideOldReads, KEEP_READS, KEEP_TEXTS, type ComputerTool } from "./tool.ts";
 import { windowsDriver } from "./windows.ts";
 
@@ -83,13 +84,24 @@ export default definePlugin({
     const configFile = path.join(ctx.home, "config.json");
     ctx.service<Commands>("commands@1")?.register({
       name: "computer",
-      args: "[on|off]",
+      args: "[on|off|speech]",
       description: "computer use (beta): the model sees the screen and uses the mouse and keyboard",
       instant: true,
-      async run(args) {
+      async run(args, cmd) {
         const arg = args.trim();
-        if (arg !== "" && arg !== "on" && arg !== "off") return "usage: /computer [on|off]";
+        if (arg !== "" && arg !== "on" && arg !== "off" && arg !== "speech") return "usage: /computer [on|off|speech]";
         if (platform === undefined) return `Computer use (beta) is not available on ${process.platform}.`;
+        if (arg === "speech") {
+          // watch 听声音用的本地转写程序和模型：用户要了才下载
+          if (platform !== "windows") return "Hearing the sound in watch is only available on Windows.";
+          if (speechInstalled(ctx.home)) return `Speech recognition is installed in ${speechDir(ctx.home)}: watch turns what is said into text on this computer.`;
+          try {
+            await installSpeech(ctx.home, cmd.signal, (line) => (cmd.progress ? cmd.progress(line) : cmd.print(line)));
+          } catch (e) {
+            return `Could not install speech recognition: ${e instanceof Error ? e.message : String(e)}`;
+          }
+          return `Speech recognition is installed in ${speechDir(ctx.home)}. From the next session, watch also records the sound playing on the computer and turns what is said into text, on this computer.`;
+        }
         const env = process.env.JADE_COMPUTER === "1" ? " JADE_COMPUTER=1 keeps it on whatever config.json says." : "";
         if (!arg) {
           return (
@@ -97,6 +109,11 @@ export default definePlugin({
             "When on, the model hands screen work to a sub-agent (use_computer) that sees screenshots and clicks and types; each action goes through approval like other tools.\n" +
             (platform === "linux" ? linuxNotes() : "") +
             (on ? browserStatus() : "") +
+            (on && platform === "windows"
+              ? speechInstalled(ctx.home)
+                ? "Speech: installed; watch turns what is said into text on this computer.\n"
+                : `Speech: not installed, so watch does not hear the sound. /computer speech downloads local speech recognition (about ${DOWNLOAD_MB} MB).\n`
+              : "") +
             `${platform === "windows" ? "" : `The ${platform === "macos" ? "macOS" : "Linux"} driver has only run in CI so far. `}/computer on|off turns it on or off from the next session.`
           );
         }
@@ -182,7 +199,13 @@ export default definePlugin({
             return res.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("");
           }
         : undefined;
-      const tool = computerTool({ driver: () => (driver ??= newDriver()), available, platform, ...(read ? { read } : {}) });
+      // watch 听声音：Windows 才能录；配置 hear: false 时不录也不提
+      const home = ctx.home;
+      const speech =
+        platform === "windows" && ctx.config.hear !== false && ctx.config.hear !== "false"
+          ? { ready: () => speechInstalled(home), transcribe: (wav: string, signal: AbortSignal) => transcribe(home, wav, signal), install: `/computer speech (it downloads about ${DOWNLOAD_MB} MB)` }
+          : undefined;
+      const tool = computerTool({ driver: () => (driver ??= newDriver()), available, platform, ...(read ? { read } : {}), ...(speech ? { speech } : {}) });
       ctx.kernel.tool(tool);
       active = tool;
       await ctx.effect(() => () => {

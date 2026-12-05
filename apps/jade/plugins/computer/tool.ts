@@ -13,9 +13,13 @@
 //
 // effect "external"：每次都由 jade/approval 决定要不要问用户；截图也是，它会把屏幕上的东西发给模型提供方。
 
+import { rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { Block, Message, Tool, ToolResult } from "uncarved";
 import { StoppedError, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 import { HINTS, type Platform } from "./platform.ts";
+import type { Heard, Speech } from "./speech.ts";
 import { MAX_LOG_CHARS, runScript, type ScriptHost, type ScriptResult } from "./script.ts";
 
 /** 截图的长边。越大越费 token，模型也不会因此点得更准 */
@@ -43,6 +47,8 @@ const WATCH_QUALITY = 70;
 const WATCH_POLL_MS = 500;
 /** 交给模型的弹幕最多这么多条 */
 const WATCH_DANMAKU = 30;
+/** watch 录到的声音峰值低于这个（0..1）就当没有声音：约 -40 dBFS */
+const WATCH_SILENT = 0.01;
 /**
  * 每个动作之后等前台窗口不再变化，再做下一个或截图：至少 SETTLE_MIN_MS（有的界面过一会儿才开始变），最多 SETTLE_MAX_MS。
  * 原来固定等 500 ms：一串九次点击光等就是 4.5 s，网页加载超过 500 ms 时截到的又是旧的。
@@ -245,6 +251,11 @@ export interface ComputerOptions {
   read?: (content: Block[], signal: AbortSignal) => Promise<string>;
   /** 把控件编号画在截图上（驱动有 labels 时）；默认画 */
   labels?: boolean;
+  /**
+   * watch 时听声音（index.ts 用 speech.ts）：ready 为 true 时同时录电脑正在放的声音，录完交给 transcribe 转成文字；
+   * 为 false（还没下载转写程序）时不录，报告里告诉模型用户可以用 /computer speech 装上。没有时不提声音
+   */
+  speech?: { ready: () => boolean; transcribe: (wav: string, signal: AbortSignal) => Promise<Heard>; install: string };
 }
 
 interface Step {
@@ -975,13 +986,35 @@ export function watchReport(
   sheet: { cols: number; rows: number; times: readonly number[] },
   every: number,
   samples: readonly { at: number; m: Media }[],
+  sound?: { speech: readonly Speech[]; music?: boolean; source?: string } | { note: string },
 ): string {
   const n = sheet.times.length;
   const lines = [
     `Watched ${what} for ${secs} s: ${n} pictures, one every ${(every / 1000).toFixed(1)} s, in one image of ${sheet.cols} × ${sheet.rows}, ` +
       "in order left to right, then top to bottom; each is labelled with its number and the seconds since the start. Nothing was clicked or typed.",
   ];
-  if (!samples.length) return lines.join("\n");
+  // 一段话说在视频的第几秒（录音的零点就是第一张图）；没有视频时说离开始几秒
+  const heard = (): string | undefined => {
+    if (!sound) return undefined;
+    if ("note" in sound) return sound.note;
+    if (!sound.speech.length) return undefined;
+    const live = !samples.length || samples[0]!.m.live;
+    const at = (sec: number) => (live ? `+${sec.toFixed(1)}s` : clock(timeAt(sec * 1000)));
+    const from = sound.source ?? "the sound playing on this computer, so other programs' sound may be in it";
+    const music = sound.music ? "; background music was playing under it, and the voice was separated from it to find the sentences" : "";
+    return `Speech heard meanwhile (${from}, turned into text on this computer${music}; the text may have recognition errors):\n${sound.speech.map((x) => `[${at(x.start)}] ${x.text}`).join("\n")}`;
+  };
+  // 每张图对应视频的第几秒：取它之前最近的一次读数往后推（暂停时不推）
+  const timeAt = (ms: number): number => {
+    let s = samples[0]!;
+    for (const x of samples) if (x.at <= ms) s = x;
+    return s.m.paused || s.m.ended ? s.m.time : s.m.time + ((ms - s.at) / 1000) * s.m.rate;
+  };
+  if (!samples.length) {
+    const h = heard();
+    if (h) lines.push(h);
+    return lines.join("\n");
+  }
   const a = samples[0]!.m, z = samples.at(-1)!.m;
   const total = a.live ? "live" : a.duration !== undefined ? `of ${clock(a.duration)}` : "";
   const state = samples.every((x) => x.m.paused)
@@ -993,12 +1026,6 @@ export function watchReport(
         : "playing";
   const speed = a.rate !== 1 ? `, at ${a.rate}x` : "";
   lines.push(`Video: ${clock(a.time)} → ${clock(z.time)}${total ? ` ${total}` : ""}, ${state}${speed}${a.muted ? ", muted" : ""}.`);
-  // 每张图对应视频的第几秒：取它之前最近的一次读数往后推（暂停时不推）
-  const timeAt = (ms: number): number => {
-    let s = samples[0]!;
-    for (const x of samples) if (x.at <= ms) s = x;
-    return s.m.paused || s.m.ended ? s.m.time : s.m.time + ((ms - s.at) / 1000) * s.m.rate;
-  };
   if (!a.live) {
     const at = sheet.times.map((ms, i) => `${i + 1} ${clock(timeAt(ms), true)}`);
     lines.push(`Video time of each picture: ${at.join(", ")}.`);
@@ -1013,6 +1040,8 @@ export function watchReport(
     prev = k;
   }
   if (caps.length) lines.push(`Captions shown meanwhile:\n${caps.join("\n")}`);
+  const h = heard();
+  if (h) lines.push(h);
   const dm: string[] = [];
   for (const x of samples) for (const t of x.m.danmaku ?? []) if (dm.length < WATCH_DANMAKU && !dm.includes(t)) dm.push(t);
   if (dm.length) lines.push(`Comments flying over the video (danmaku) meanwhile: ${dm.map((t) => JSON.stringify(t)).join(", ")}.`);
@@ -1025,7 +1054,7 @@ export function watchReport(
  * 只有编号的调用（click element 5）看不出点的是"保存"还是"删除"，审查等于盲审。
  * 按模型这次回复时看的截图解释（view），没有截图时照原样说编号和坐标
  */
-export function explainSteps(input: unknown, view: Look | undefined, wins?: readonly WindowInfo[]): string {
+export function explainSteps(input: unknown, view: Look | undefined, wins?: readonly WindowInfo[], hearing?: boolean): string {
   const i = (input ?? {}) as Input;
   const realtime = realtimeOf(input);
   if (i.action === "windows") return "List the open windows: each one's program and title (sent to the model provider). Nothing is clicked or typed.";
@@ -1041,7 +1070,8 @@ export function explainSteps(input: unknown, view: Look | undefined, wins?: read
           ? `[${i.element}] ${named(view.elements[i.element - 1]!)}`
           : `element [${i.element}]`
         : `the video playing in the page${view?.title ? ` ${JSON.stringify(view.title.slice(0, 80))}` : ""} (or the active window if there is none)`;
-    return `Watch ${what} for ${secs} s: take a picture of it about every second and send them to the model provider, with the video's progress, captions and on-screen comments. Nothing is clicked or typed.`;
+    const ears = hearing ? " It also records the sound of the program in front meanwhile (all the computer's sound if that is not possible) and turns it into text on this computer; only the text is sent." : "";
+    return `Watch ${what} for ${secs} s: take a picture of it about every second and send them to the model provider, with the video's progress, captions and on-screen comments.${ears} Nothing is clicked or typed.`;
   }
   if (i.action === "read") {
     const where = view?.title ? ` in the window ${JSON.stringify(view.title.slice(0, 80))}` : " in the active window";
@@ -1730,21 +1760,53 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           if (m) samples.push({ at: Date.now() - started, m });
         }
       })();
+      // 声音：装了转写程序就同时录下来；没装时只在看的是没静音的视频时提一句
+      const hear = opts.speech?.ready() ? opts.speech : undefined;
+      const wav = hear ? path.join(os.tmpdir(), `jade-watch-${process.pid}-${Date.now()}.wav`) : undefined;
       let sheet: Awaited<ReturnType<NonNullable<Driver["frames"]>>>;
+      let sound: { speech: Speech[]; music?: boolean; source?: string } | { note: string } | undefined;
       try {
-        sheet = await d.frames(region, count, every, WATCH_SIDE, WATCH_QUALITY, signal);
+        try {
+          sheet = await d.frames(region, count, every, WATCH_SIDE, WATCH_QUALITY, signal, wav);
+        } finally {
+          polling = false;
+          await poll;
+        }
+        // 最后一张之后再读一次：进度说到最后一张为止
+        if (first && d.media) {
+          const m = await d.media(signal, true).catch(() => undefined);
+          if (m) samples.push({ at: Date.now() - started, m });
+        }
+        const muted = first?.muted === true;
+        if (hear && wav) {
+          const got = sheet.sound;
+          if (!got) sound = { note: "The sound was not recorded: this computer's driver cannot record it." };
+          else if ("error" in got) sound = { note: `The sound could not be recorded: ${got.error}.` };
+          else if (got.peak < WATCH_SILENT) sound = { note: muted ? "No sound: the video is muted." : "No sound was playing on the computer meanwhile (the video may be muted or silent, or the volume of its tab turned off)." };
+          else {
+            // 录的是谁：前台那个程序（连同它的子进程），或者按程序录不了时整台电脑的
+            const source = got.program
+              ? `the sound of ${got.program.name}, the program in front, and its child processes`
+              : `all the sound playing on this computer, so other programs' sound may be in it${got.fallback ? ` (recording only the program in front failed: ${got.fallback})` : ""}`;
+            try {
+              const heard = await hear.transcribe(wav, signal);
+              sound = heard.speech.length
+                ? { speech: heard.speech, music: heard.music, source }
+                : { note: `Sound was playing (${source}), but no speech was recognized in it (music or sound effects only).` };
+            } catch (err) {
+              signal.throwIfAborted();
+              sound = { note: `The sound was recorded but could not be turned into text: ${err instanceof Error ? err.message : String(err)}.` };
+            }
+          }
+        } else if (opts.speech && first && !muted) {
+          sound = { note: `The sound was not heard: speech recognition is not installed. If what is said matters, tell the user they can type ${opts.speech.install} to install it.` };
+        }
       } finally {
-        polling = false;
-        await poll;
-      }
-      // 最后一张之后再读一次：进度说到最后一张为止
-      if (first && d.media) {
-        const m = await d.media(signal, true).catch(() => undefined);
-        if (m) samples.push({ at: Date.now() - started, m });
+        if (wav) await rm(wav, { force: true }).catch(() => undefined);
       }
       return {
         content: [
-          text(watchReport(what, secs, sheet, every, samples)),
+          text(watchReport(what, secs, sheet, every, samples, sound)),
           { kind: "image", source: { type: "base64", media_type: sheet.mediaType, data: sheet.data.toString("base64") }, origin: { by: "tool", name: "computer" }, trust: "untrusted" },
         ],
       };
@@ -1982,7 +2044,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       seen = last;
     },
     explain(input) {
-      return explainSteps(input, tracking ? seen : last, wins);
+      return explainSteps(input, tracking ? seen : last, wins, opts.speech?.ready());
     },
     async firstLook(signal) {
       const d = opts.driver();
@@ -2011,7 +2073,9 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           "it returns that part of the screen enlarged, with grid lines labelled in coordinates of the latest screenshot, so you can read off exact x and y; it clicks nothing. " +
           "To see what a video shows (or anything that moves over time), start it playing and give action watch with seconds (how long, default " + WATCH_SECONDS + ", at most " + WATCH_MAX_SECONDS + "): " +
           "it takes a picture about every second of the video playing in the page (or of element, or of the active window when there is no video) and returns them in one picture, numbered in order, " +
-          "with the video's progress and the captions and on-screen comments shown meanwhile; it clicks nothing. A single screenshot shows only one moment of a video. ") +
+          "with the video's progress and the captions and on-screen comments shown meanwhile" +
+          (opts.speech?.ready() ? ", and what is said (the sound playing on the computer, turned into text)" : "") +
+          "; it clicks nothing. A single screenshot shows only one moment of a video. ") +
       "Give either action (one step) or actions (a list of steps run in order, then one screenshot). " +
       "Each round trip is expensive, so put steps whose outcome you can predict into one actions list, " +
       `e.g. ${hints.example}; ` +

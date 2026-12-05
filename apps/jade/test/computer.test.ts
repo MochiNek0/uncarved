@@ -1,9 +1,11 @@
 // jade/computer：驱动换成假的，记下每个动作；真的 Windows 驱动要桌面会话，不在这里测。
 
 import { describe, expect, test } from "bun:test";
+import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, hitNote, HIDDEN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, watchReport, clock, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type Look } from "../plugins/computer/tool.ts";
-import { StoppedError, parseElements, parseHit, parseOcr, parseWindows, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type WindowInfo } from "../plugins/computer/driver.ts";
+import { blind, hitNote, HIDDEN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, watchReport, clock, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
+import { StoppedError, parseElements, parseHit, parseOcr, parseSound, parseWindows, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
+import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
 import { describeSteps } from "../plugins/computer/delegate.ts";
@@ -15,7 +17,7 @@ import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; frames?: boolean; media?: Media[] };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; frames?: boolean; media?: Media[]; sound?: Sound };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -151,11 +153,13 @@ function fakeDriver(opts: Opts = {}) {
       : {}),
     ...(opts.frames
       ? {
-          async frames(region: Rect, count: number, every: number, side: number, quality: number) {
-            calls.push(`frames ${region.x},${region.y} ${region.width}x${region.height} n ${count} every ${every} side ${side} q${quality}`);
+          async frames(region: Rect, count: number, every: number, side: number, quality: number, _signal: AbortSignal, wav?: string) {
+            calls.push(`frames ${region.x},${region.y} ${region.width}x${region.height} n ${count} every ${every} side ${side} q${quality}${wav ? " wav" : ""}`);
             // 有视频时等一会儿：截图期间读几次进度
             if (opts.media) await new Promise((r) => setTimeout(r, 1300));
-            return { data: Buffer.from("sheet"), mediaType: "image/jpeg" as const, width: 1536, height: 400, cols: count, rows: 1, times: Array.from({ length: count }, (_, i) => i * every) };
+            if (wav) writeFileSync(wav, "RIFF");
+            const sound = wav ? { sound: opts.sound ?? { seconds: count * every / 1000, peak: 0.5 } } : {};
+            return { data: Buffer.from("sheet"), mediaType: "image/jpeg" as const, width: 1536, height: 400, cols: count, rows: 1, times: Array.from({ length: count }, (_, i) => i * every), ...sound };
           },
         }
       : {}),
@@ -193,9 +197,9 @@ function fakeDriver(opts: Opts = {}) {
   return { calls, settles, driver };
 }
 
-function setup(opts: Opts & { available?: boolean } = {}) {
+function setup(opts: Opts & { available?: boolean; speech?: ComputerOptions["speech"] } = {}) {
   const { calls, settles, driver } = fakeDriver(opts);
-  const tool = computerTool({ driver: () => driver, available: () => opts.available ?? true });
+  const tool = computerTool({ driver: () => driver, available: () => opts.available ?? true, ...(opts.speech ? { speech: opts.speech } : {}) });
   const run = (input: unknown): Promise<ToolResult> => tool.execute(input, { signal: new AbortController().signal } as never);
   return { calls, settles, run, tool };
 }
@@ -1955,5 +1959,96 @@ describe("computer tool: watch", () => {
   test("the approval text for watch says what it watches and for how long", () => {
     expect(explainSteps({ action: "watch", seconds: 20 }, undefined)).toContain("Watch the video playing in the page (or the active window if there is none) for 20 s");
     expect(explainSteps({ action: "watch" }, undefined)).toContain("for 10 s");
+    expect(explainSteps({ action: "watch" }, undefined)).not.toContain("sound");
+    expect(explainSteps({ action: "watch" }, undefined, undefined, true)).toContain("records the sound of the program in front meanwhile (all the computer's sound if that is not possible) and turns it into text on this computer; only the text is sent");
+  });
+
+  test("with speech recognition installed it records the sound and reports what is said at its video time", async () => {
+    let heard: string | undefined;
+    const speech = {
+      ready: () => true,
+      install: "/computer speech",
+      async transcribe(wav: string) {
+        heard = wav;
+        expect(existsSync(wav)).toBe(true);
+        return { speech: [{ start: 0.2, end: 1.5, text: "这个收纳盒我用了三个月" }, { start: 2, end: 3, text: "链接在左下角" }], music: true };
+      },
+    };
+    const { run, calls } = setup({ elements: FORM, frames: true, media: [video(12), video(12.5), video(13)], speech, sound: { seconds: 4, peak: 0.5, program: { pid: 42, name: "chrome" } } });
+    const r = await run({ action: "watch", seconds: 4 });
+    expect(calls).toContain("frames 600,100 540x960 n 4 every 1000 side 1536 q70 wav");
+    const t = firstText(r);
+    expect(t).toContain("Speech heard meanwhile (the sound of chrome, the program in front, and its child processes, turned into text on this computer; background music was playing under it");
+    expect(t).toContain("[0:12] 这个收纳盒我用了三个月");
+    expect(t).toContain("[0:13] 链接在左下角");
+    // 录音用完就删
+    expect(heard && existsSync(heard)).toBe(false);
+  });
+
+  test("speech notes: silent, not recordable, not installed, muted", async () => {
+    const speech = (ready: boolean) => ({ ready: () => ready, install: "/computer speech", transcribe: async () => ({ speech: [], music: false }) });
+    const silent = setup({ elements: FORM, frames: true, media: [video(1)], sound: { seconds: 4, peak: 0.001 }, speech: speech(true) });
+    expect(firstText(await silent.run({ action: "watch", seconds: 4 }))).toContain("No sound was playing on the computer meanwhile");
+    const broken = setup({ elements: FORM, frames: true, media: [video(1)], sound: { error: "finding the speakers failed (0x80070490)" }, speech: speech(true) });
+    expect(firstText(await broken.run({ action: "watch", seconds: 4 }))).toContain("The sound could not be recorded: finding the speakers failed (0x80070490).");
+    const music = setup({ elements: FORM, frames: true, media: [video(1)], sound: { seconds: 4, peak: 0.5, fallback: "opening the program's sound failed (0x80070057)" }, speech: speech(true) });
+    const mt = firstText(await music.run({ action: "watch", seconds: 4 }));
+    expect(mt).toContain("no speech was recognized");
+    expect(mt).toContain("all the sound playing on this computer, so other programs' sound may be in it (recording only the program in front failed: opening the program's sound failed (0x80070057))");
+    const missing = setup({ elements: FORM, frames: true, media: [video(1)], speech: speech(false) });
+    const m = await missing.run({ action: "watch", seconds: 4 });
+    expect(missing.calls).toContain("frames 600,100 540x960 n 4 every 1000 side 1536 q70");
+    expect(firstText(m)).toContain("speech recognition is not installed. If what is said matters, tell the user they can type /computer speech");
+    const muted = setup({ elements: FORM, frames: true, media: [video(1, { muted: true })], speech: speech(false) });
+    expect(firstText(await muted.run({ action: "watch", seconds: 4 }))).not.toContain("not installed");
+    // 没有视频（看前台窗口）时按离开始几秒说
+    const win = setup({ elements: FORM, frames: true, window: { x: 0, y: 0, width: 800, height: 600 }, speech: { ...speech(true), transcribe: async () => ({ speech: [{ start: 1.25, end: 2, text: "你好" }], music: false }) } });
+    expect(firstText(await win.run({ action: "watch", seconds: 4 }))).toContain("[+1.3s] 你好");
+  }, 20_000);
+});
+
+describe("computer: speech", () => {
+  test("parses the helper's sound field and the recognizer's output", () => {
+    expect(parseSound("8.94,0.884,p:24680:msedge")).toEqual({ seconds: 8.94, peak: 0.884, program: { pid: 24680, name: "msedge" } });
+    expect(parseSound("8.94,0.884,all")).toEqual({ seconds: 8.94, peak: 0.884 });
+    expect(parseSound("1.00,0.100,all:opening%20failed")).toEqual({ seconds: 1, peak: 0.1, fallback: "opening failed" });
+    expect(parseSound("!finding%20the%20speakers%20failed")).toEqual({ error: "finding the speakers failed" });
+    expect(parseSound("")).toEqual({ error: "the sound could not be recorded" });
+    const vad = ["Started", "1.126 -- 4.268", "4.998 -- 8.620", "Saved to vad-out.wav"].join(String.fromCharCode(13, 10));
+    expect(parseSegments(vad)).toEqual([{ start: 1.126, end: 4.268 }, { start: 4.998, end: 8.62 }]);
+    const asr = ['{"lang": "<|zh|>", "text": "家人们这款收纳盒真的太好用了", "tokens": []}', "not json", '{"text": "<|nospeech|>"}'].join(String.fromCharCode(10));
+    expect(parseTexts(asr)).toEqual(["家人们这款收纳盒真的太好用了", ""]);
+  });
+
+  test("joins pieces split at short pauses back into sentences, up to 6 s", () => {
+    // 分离后的人声按 0.3 s 的停顿切出来的（-12 dB 背景音乐那段实测的数）
+    const pieces = [
+      { start: 1.126, end: 1.748 }, { start: 2.022, end: 4.276 }, { start: 4.998, end: 8.66 },
+      { start: 9.382, end: 11.764 }, { start: 12.102, end: 13.492 }, { start: 14.214, end: 15.7 }, { start: 16.006, end: 17.172 },
+    ];
+    expect(mergeSegments(pieces)).toEqual([
+      { start: 1.126, end: 4.276 }, { start: 4.998, end: 8.66 }, { start: 9.382, end: 13.492 }, { start: 14.214, end: 17.172 },
+    ]);
+    // 合起来超过 6 s 的不拼
+    expect(mergeSegments([{ start: 0, end: 4 }, { start: 4.2, end: 7 }])).toHaveLength(2);
+  });
+
+  test("wav: decodes 16-bit and float, mixes to mono and resamples to 16 kHz", () => {
+    const tone = new Float32Array(1600).map((_, i) => Math.sin(i / 10) * 0.5);
+    const mono = decodeWav(encodeWav(tone));
+    expect(mono.length).toBe(1600);
+    expect(Math.abs(mono[100]! - tone[100]!)).toBeLessThan(0.001);
+    const stereo = decodeWav(encodeWav(tone, true));
+    expect(Math.abs(stereo[100]! - tone[100]!)).toBeLessThan(0.001);
+    // 44.1 kHz 立体声 float（spleeter 的输出那样）
+    const n = 4410, buf = Buffer.alloc(44 + n * 8);
+    buf.write("RIFF", 0, "ascii"); buf.writeUInt32LE(36 + n * 8, 4); buf.write("WAVEfmt ", 8, "ascii"); buf.writeUInt32LE(16, 16);
+    buf.writeUInt16LE(3, 20); buf.writeUInt16LE(2, 22); buf.writeUInt32LE(44100, 24); buf.writeUInt32LE(44100 * 8, 28); buf.writeUInt16LE(8, 32); buf.writeUInt16LE(32, 34);
+    buf.write("data", 36, "ascii"); buf.writeUInt32LE(n * 8, 40);
+    for (let k = 0; k < n; k++) { buf.writeFloatLE(0.25, 44 + k * 8); buf.writeFloatLE(0.75, 48 + k * 8); }
+    const down = decodeWav(buf);
+    expect(down.length).toBe(1600);
+    expect(down[800]!).toBeCloseTo(0.5, 5);
+    expect(() => decodeWav(Buffer.from("nope"))).toThrow("not a wav file");
   });
 });
