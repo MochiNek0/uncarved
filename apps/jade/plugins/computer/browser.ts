@@ -7,7 +7,7 @@
 
 import { createHash } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
-import { StoppedError, type Driver, type Element, type Page, type Revealed } from "./driver.ts";
+import { StoppedError, type Driver, type Element, type Media, type Page, type Revealed } from "./driver.ts";
 
 export const BRIDGE_PORT = 47615;
 /** extension/manifest.json 的 key 算出来的 ID（测试核对） */
@@ -287,6 +287,54 @@ export function startBridge(opts: BridgeOptions = {}): Bridge {
 
 // —— 页面里读到的东西（extension/dom.js 的返回值） ——
 
+/** dom.js 的 media：视口的 CSS 像素 */
+export interface DomMedia {
+  vw: number;
+  vh: number;
+  dpr: number;
+  video: {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    time: number;
+    duration: number | null;
+    live: boolean;
+    paused: boolean;
+    ended: boolean;
+    muted: boolean;
+    rate: number;
+    captions: string[];
+    danmaku: string[];
+    others: number;
+  } | null;
+}
+
+/** media 读到的视频换到屏幕坐标，裁到视口里露出来的部分；导出给测试 */
+export function mediaOnScreen(m: DomMedia, v: Viewport): Media | undefined {
+  const d = m.video;
+  if (!d) return undefined;
+  const x1 = Math.max(0, d.x), y1 = Math.max(0, d.y), x2 = Math.min(m.vw, d.x + d.w), y2 = Math.min(m.vh, d.y + d.h);
+  if (x2 - x1 < 2 || y2 - y1 < 2) return undefined;
+  const { x, y, width, height } = toScreen({ role: "video", name: "", x: x1, y: y1, w: x2 - x1, h: y2 - y1 }, v);
+  return {
+    x,
+    y,
+    width,
+    height,
+    time: d.time,
+    ...(d.duration !== null ? { duration: d.duration } : {}),
+    ...(d.live ? { live: true as const } : {}),
+    paused: d.paused,
+    ended: d.ended,
+    muted: d.muted,
+    rate: d.rate,
+    captions: d.captions,
+    danmaku: d.danmaku,
+    others: d.others,
+  };
+}
+
 /** 网页里的一个元素：本 frame 视口的 CSS 像素 */
 export interface DomElement {
   role: string;
@@ -498,6 +546,8 @@ export function browserDriver(base: Driver, bridge: Bridge): Driver {
   let recent: { at: number; texts?: string[]; conn: Conn; tab: Tab; view: Viewport; vw: number; vh: number } | undefined;
   /** 画着高亮框的标签页：截图前去掉 */
   let marked: { conn: Conn; tab: Tab } | undefined;
+  /** 最近一次 media() 读的标签页和网页在屏幕上的原点：media(signal, true) 接着读它 */
+  let watched: { conn: Conn; tab: Tab; origin: { x: number; y: number } } | undefined;
 
   /** 在要操作的地方（屏幕坐标；没有时是有焦点的输入框）画框、写上 label；不在接上的网页里时不画 */
   async function markAt(label: string, signal: AbortSignal, x?: number, y?: number): Promise<void> {
@@ -604,6 +654,19 @@ export function browserDriver(base: Driver, bridge: Bridge): Driver {
     async screenshot(maxSide, signal, quality, mark) {
       await unmark(signal);
       return base.screenshot(maxSide, signal, quality, mark);
+    },
+    async media(signal, again) {
+      // again：接着上一次读（watch 截图时每隔一会儿读一次进度和字幕）：不再找窗口、不读 UI Automation，
+      // 辅助进程这时正忙着截图，找窗口要排在它后面
+      let a = again ? watched : undefined;
+      if (!a) {
+        const got = await quiet(attach(signal), signal);
+        if (!got?.doc) return undefined;
+        a = watched = { conn: got.conn, tab: got.tab, origin: { x: got.doc.x, y: got.doc.y } };
+      }
+      const r = await quiet(a.conn.request<FrameResult<DomMedia>[]>("run", { tab: a.tab.id, fn: "media", args: {} }, signal), signal);
+      const m = r?.[0]?.result;
+      return m ? mediaOnScreen(m, { ...a.origin, scale: m.dpr || 1 }) : undefined;
     },
     async reveal(text, after, signal) {
       const a = await quiet(attach(signal), signal);

@@ -522,5 +522,67 @@ globalThis.__jade = (() => {
     });
   }
 
-  return { snapshot, page, reveal, choose, probe, mark, unmark };
+  /** 视频上面的字幕、弹幕元素：按类名认（各站自己画的，不在 <track> 里） */
+  const CAPTION_CLASS = /subtitle|caption|(^|[-_\s])cue([-_\s]|$)/i;
+  const DANMAKU_CLASS = /danmaku|danmu|barrage|bullet-?(item|chat|comment)|(^|[-_\s])dm([-_\s]|$)|dm-?item/i;
+  const MEDIA_TEXTS = 20;
+
+  /**
+   * 网页里正在放的视频：看得见的 <video> 里最大的那个（正在放的优先），它的位置（视口的 CSS 像素）、播到哪里，
+   * 此刻的字幕（<track> 里正在显示的、视频上面类名像字幕的元素）和弹幕。没有看得见的视频时 video 是 null
+   */
+  function media() {
+    const vw = innerWidth, vh = innerHeight;
+    const vids = [];
+    for (const v of document.querySelectorAll("video")) {
+      const r = v.getBoundingClientRect();
+      const x1 = Math.max(0, r.left), y1 = Math.max(0, r.top), x2 = Math.min(vw, r.right), y2 = Math.min(vh, r.bottom);
+      if (x2 - x1 < 40 || y2 - y1 < 40) continue;
+      const st = getComputedStyle(v);
+      if (st.visibility === "hidden" || st.display === "none" || Number(st.opacity) === 0) continue;
+      vids.push({ v, r, area: (x2 - x1) * (y2 - y1), playing: !v.paused && !v.ended && v.readyState > 2 });
+    }
+    if (!vids.length) return { vw, vh, dpr: devicePixelRatio || 1, video: null };
+    vids.sort((a, b) => Number(b.playing) - Number(a.playing) || b.area - a.area);
+    const { v, r } = vids[0];
+    const over = (el) => {
+      const q = el.getBoundingClientRect();
+      return q.width > 0 && q.height > 0 && q.right > r.left && q.left < r.right && q.bottom > r.top && q.top < r.bottom;
+    };
+    const texts = (re) => {
+      const out = [];
+      for (const el of document.querySelectorAll("[class]")) {
+        if (out.length >= MEDIA_TEXTS) break;
+        const cls = typeof el.className === "string" ? el.className : el.getAttribute("class") || "";
+        if (!re.test(cls) || !over(el)) continue;
+        // 只要最里面的那层：外面的容器里也是同一段字
+        if ([...el.querySelectorAll("[class]")].some((c) => re.test(typeof c.className === "string" ? c.className : ""))) continue;
+        const t = squash(el.innerText || el.textContent);
+        if (t && t.length <= MAX_NAME && !out.includes(t)) out.push(t);
+      }
+      return out;
+    };
+    const captions = [];
+    for (const track of v.textTracks || []) {
+      if (track.mode === "disabled" || !track.activeCues) continue;
+      for (const cue of track.activeCues) {
+        const t = squash(cue.text ? cue.text.replace(/<[^>]+>/g, " ") : "");
+        if (t && !captions.includes(t)) captions.push(t);
+      }
+    }
+    for (const t of texts(CAPTION_CLASS)) if (!captions.includes(t)) captions.push(t);
+    const d = v.duration;
+    return {
+      vw, vh, dpr: devicePixelRatio || 1,
+      video: {
+        x: r.left, y: r.top, w: r.width, h: r.height,
+        time: v.currentTime, duration: Number.isFinite(d) ? d : null, live: d === Infinity,
+        paused: v.paused, ended: v.ended, muted: v.muted || v.volume === 0, rate: v.playbackRate,
+        captions: captions.slice(0, MEDIA_TEXTS), danmaku: texts(DANMAKU_CLASS),
+        others: vids.length - 1,
+      },
+    };
+  }
+
+  return { snapshot, page, reveal, choose, probe, mark, unmark, media };
 })();

@@ -111,6 +111,24 @@ export interface Driver {
     boxes: readonly (Rect & { n: number })[],
     signal: AbortSignal,
   ): Promise<{ data: Buffer; mediaType: "image/jpeg"; width: number; height: number; zoom: number }>;
+  /**
+   * 看一段（watch）：每隔 intervalMs 现截一次 region（单位同点击的坐标），一共 count 张，拼成一张故事板（长边不超过 maxSide），
+   * 每格写着第几张和离开始几秒。times 是每张截下来时离开始的毫秒数。目前只有 Windows 的驱动有
+   */
+  frames?(
+    region: Rect,
+    count: number,
+    intervalMs: number,
+    maxSide: number,
+    quality: number,
+    signal: AbortSignal,
+  ): Promise<{ data: Buffer; mediaType: "image/jpeg"; width: number; height: number; cols: number; rows: number; times: number[] }>;
+  /**
+   * 前台的网页里正在放的视频（最大的那个看得见的 <video>）：屏幕上的位置、播到哪里、字幕。
+   * 没有视频、前台不是接上了扩展的浏览器时 undefined。again：接着读上一次那个标签页，不再找前台窗口（辅助进程忙着时也读得到）。
+   * 只有接上浏览器扩展时有（browser.ts）
+   */
+  media?(signal: AbortSignal, again?: boolean): Promise<Media | undefined>;
   /** 记下前台窗口现在的样子：之后的 settle 的 sinceBaseline 和它比，直到 off（不再比）或下一次 baseline。目前只有 Windows 的驱动有 */
   baseline?(signal: AbortSignal, off?: boolean): Promise<void>;
   /** holdMs 给了就是按住这么久再松开（长按），count 不看 */
@@ -190,6 +208,27 @@ export interface Driver {
   /** 把 windows() 里的一个窗口换到前台（最小化的先还原）；不在了、换不过去时报错 */
   activate?(id: number, signal: AbortSignal): Promise<void>;
   close(): void;
+}
+
+/** media() 读到的视频；位置单位同点击的坐标 */
+export interface Media extends Rect {
+  /** 播到第几秒 */
+  time: number;
+  /** 总长（秒）；直播、读不到时没有 */
+  duration?: number;
+  paused: boolean;
+  ended: boolean;
+  muted: boolean;
+  /** 播放速度 */
+  rate: number;
+  /** 直播（总长是无穷大） */
+  live?: true;
+  /** 此刻屏幕上的字幕：<track> 的当前字幕，和视频上面类名像字幕的元素里的字 */
+  captions: string[];
+  /** 此刻视频上飘过的弹幕（类名像弹幕的元素里的字） */
+  danmaku?: string[];
+  /** 网页里还有几个看得见的视频（不含这个） */
+  others: number;
 }
 
 /** windows() 里的一个窗口 */
@@ -351,6 +390,7 @@ const PASTE_MS = 1_500;
  *   baseline [off]           → OK（记下前台窗口的样子，之后 settle 的回复里多一项，off 时不再比；只有 HelperOptions.probe 时才发）
  *   labels 质量 [x,y,w,h,编号;...] → OK base64（在上一次 shot 的图上画编号；只有 HelperOptions.probe 时才发）
  *   zoom x y w h 长边 质量 k 左 上 [x,y,w,h,编号;...] → OK 宽 高 倍数 base64（现截一块放大，画截图坐标的网格；同上）
+ *   frames x y w h 张数 间隔毫秒 长边 质量 → OK 宽 高 列 行 毫秒,毫秒,... base64（每隔一段现截一块，拼成故事板；同上）
  *   at x y                   → OK 标记 base64(程序) base64(标题) 类型 base64(控件名)；标记里 a 是前台窗口，没有控件时类型是 -（同上）
  *   fg                       → OK 前台窗口的编号
  *   title                    → OK base64
@@ -602,6 +642,20 @@ export function helperDriver(opts: HelperOptions): Driver {
             const r = [region.x, region.y, region.width, region.height].map(Math.round).join(" ");
             const [, w, h, z, data] = (await run(`zoom ${r} ${Math.round(maxSide)} ${Math.round(quality)} ${map.k} ${map.left} ${map.top} ${boxSpec(boxes)}`.trimEnd(), signal)).split(" ");
             return { data: Buffer.from(data ?? "", "base64"), mediaType: "image/jpeg" as const, width: +w!, height: +h!, zoom: +z! };
+          },
+          async frames(region: Rect, count: number, intervalMs: number, maxSide: number, quality: number, signal: AbortSignal) {
+            const r = [region.x, region.y, region.width, region.height].map(Math.round).join(" ");
+            const n = Math.max(1, Math.round(count)), every = Math.max(0, Math.round(intervalMs));
+            const [, w, h, cols, rows, times, data] = (await run(`frames ${r} ${n} ${every} ${Math.round(maxSide)} ${Math.round(quality)}`, signal, COMMAND_MS + n * every)).split(" ");
+            return {
+              data: Buffer.from(data ?? "", "base64"),
+              mediaType: "image/jpeg" as const,
+              width: +w!,
+              height: +h!,
+              cols: +cols!,
+              rows: +rows!,
+              times: (times ?? "").split(",").filter(Boolean).map(Number),
+            };
           },
           async baseline(signal: AbortSignal, off?: boolean) {
             await run(off ? "baseline off" : "baseline", signal);

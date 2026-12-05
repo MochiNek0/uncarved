@@ -2,8 +2,8 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, hitNote, HIDDEN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type Look } from "../plugins/computer/tool.ts";
-import { StoppedError, parseElements, parseHit, parseOcr, parseWindows, type Driver, type Hit, type OcrLine, type Element, type Rect, type Settled, type WindowInfo } from "../plugins/computer/driver.ts";
+import { blind, hitNote, HIDDEN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, watchReport, clock, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type Look } from "../plugins/computer/tool.ts";
+import { StoppedError, parseElements, parseHit, parseOcr, parseWindows, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type WindowInfo } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
 import { describeSteps } from "../plugins/computer/delegate.ts";
@@ -15,7 +15,7 @@ import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; frames?: boolean; media?: Media[] };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -146,6 +146,24 @@ function fakeDriver(opts: Opts = {}) {
             calls.push("ocr");
             if (opts.ocrScreens) return opts.ocrScreens[Math.min(scrolled, opts.ocrScreens.length - 1)]!;
             return opts.ocr ?? [];
+          },
+        }
+      : {}),
+    ...(opts.frames
+      ? {
+          async frames(region: Rect, count: number, every: number, side: number, quality: number) {
+            calls.push(`frames ${region.x},${region.y} ${region.width}x${region.height} n ${count} every ${every} side ${side} q${quality}`);
+            // 有视频时等一会儿：截图期间读几次进度
+            if (opts.media) await new Promise((r) => setTimeout(r, 1300));
+            return { data: Buffer.from("sheet"), mediaType: "image/jpeg" as const, width: 1536, height: 400, cols: count, rows: 1, times: Array.from({ length: count }, (_, i) => i * every) };
+          },
+        }
+      : {}),
+    ...(opts.media
+      ? {
+          async media(_signal: AbortSignal, again?: boolean) {
+            calls.push(again ? "media again" : "media");
+            return opts.media!.length > 1 ? opts.media!.shift() : opts.media![0];
           },
         }
       : {}),
@@ -1879,5 +1897,63 @@ describe("computer tool: holding keys and realtime", () => {
     expect(text).toContain("1. hold down d (released by a key_up, or at the end of the list)");
     expect(text).toContain("2. wait 200 ms");
     expect(text).toContain("3. hold down j for 300 ms");
+  });
+});
+
+describe("computer tool: watch", () => {
+  const video = (time: number, more: Partial<Media> = {}): Media => ({ x: 600, y: 100, width: 540, height: 960, time, duration: 45, paused: false, ended: false, muted: false, rate: 1, captions: [], danmaku: [], others: 0, ...more });
+
+  test("watches the video playing in the page: one picture of frames, with its progress, captions and danmaku", async () => {
+    const { run, calls } = setup({ elements: FORM, frames: true, media: [video(12), video(12.5, { captions: ["你好"] }), video(13, { captions: ["你好"], danmaku: ["哈哈哈"] })] });
+    const r = await run({ action: "watch", seconds: 8 });
+    expect(r.isError).toBeFalsy();
+    expect(calls).toContain("frames 600,100 540x960 n 8 every 1000 side 1536 q70");
+    expect(calls[0]).toBe("media");
+    const t = firstText(r);
+    expect(t).toContain("Watched the video in the page for 8 s: 8 pictures, one every 1.0 s");
+    expect(t).toContain("Video: 0:12 →");
+    expect(t).toContain("of 0:45, playing");
+    expect(t).toContain("Video time of each picture: 1 0:12.0, 2 0:13.0");
+    expect(t).toContain("[0:12] 你好");
+    expect(t).toContain('"哈哈哈"');
+    expect((r.content as Block[])[1]!.kind).toBe("image");
+  });
+
+  test("without a video it watches the active window; an element can be given; errors", async () => {
+    const win = setup({ elements: FORM, frames: true, window: { x: 10, y: 20, width: 800, height: 600 } });
+    const r = await win.run({ action: "watch", seconds: 3 });
+    expect(win.calls).toContain("frames 10,20 800x600 n 4 every 750 side 1536 q70");
+    expect(firstText(r)).toContain("Watched the active window (no playing video was found in a page) for 3 s: 4 pictures");
+    expect(firstText(r)).not.toContain("Video:");
+
+    const el = setup({ elements: FORM, frames: true });
+    expect(firstText(await el.run({ action: "watch", element: 3 }))).toContain("Nothing was watched yet");
+    await el.run({ action: "watch", element: 3, seconds: 30 });
+    expect(el.calls.at(-1)).toBe("frames 40,560 120x80 n 16 every 1875 side 1536 q70");
+
+    expect(firstText(await el.run({ action: "watch", seconds: 0.5 }))).toContain("from 1 to 60");
+    expect(firstText(await el.run({ action: "watch", seconds: 61 }))).toContain("from 1 to 60");
+    expect(firstText(await el.run({ action: "watch", x: 3, y: 4 }))).toContain("not x and y");
+    expect(firstText(await setup({}).run({ action: "watch" }))).toBe("watch is not available here");
+  });
+
+  test("the report says when the video was paused, ended or started over", () => {
+    const sheet = { cols: 4, rows: 1, times: [0, 1000, 2000, 3000] };
+    const paused = watchReport("the video in the page", 4, sheet, 1000, [{ at: 0, m: video(5, { paused: true }) }, { at: 500, m: video(5, { paused: true }) }]);
+    expect(paused).toContain("paused the whole time");
+    expect(paused).toContain("1 0:05.0, 2 0:05.0");
+    const loop = watchReport("the video in the page", 4, sheet, 1000, [{ at: 0, m: video(44) }, { at: 1000, m: video(45) }, { at: 1500, m: video(0.2) }]);
+    expect(loop).toContain("started over (or jumped back) at about +1.5 s");
+    const live = watchReport("the video in the page", 4, sheet, 1000, [{ at: 0, m: video(100, { live: true, duration: undefined, others: 2, muted: true }) }]);
+    expect(live).toContain("live, playing, muted");
+    expect(live).not.toContain("Video time of each picture");
+    expect(live).toContain("2 other videos");
+    expect(clock(3725.25, true)).toBe("1:02:05.3");
+    expect(clock(65)).toBe("1:05");
+  });
+
+  test("the approval text for watch says what it watches and for how long", () => {
+    expect(explainSteps({ action: "watch", seconds: 20 }, undefined)).toContain("Watch the video playing in the page (or the active window if there is none) for 20 s");
+    expect(explainSteps({ action: "watch" }, undefined)).toContain("for 10 s");
   });
 });

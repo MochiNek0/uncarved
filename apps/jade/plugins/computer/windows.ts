@@ -421,6 +421,48 @@ public static class JadeComputer {
     }
   }
 
+  // 看一段（watch）：每隔 interval 毫秒现截一次这一块（x y w h，物理像素），一共 n 张，按截的顺序从左到右、从上到下拼成一张故事板，
+  // 每格左上角写着第几张和离开始几秒。行列数挑让每格最大的那种（竖屏视频排成一行多列，横屏的排成几行），整张的长边不超过 outMax。
+  // 时间按真正截下来的那一刻算（截一张要几十毫秒，晚了就晚了，不补）。回复 "OK 宽 高 列 行 毫秒,毫秒,... base64"
+  static string Frames(int x, int y, int w, int h, int n, int interval, int outMax, int quality) {
+    if (w < 8 || h < 8 || n < 1) return "ERR nothing to watch";
+    const int GAP = 2;
+    int cols = 1, rows = n; double best = 0;
+    for (int c = 1; c <= n; c++) {
+      int r = (n + c - 1) / c;
+      double s = Math.Min(1.0, Math.Min((double)(outMax - (c - 1) * GAP) / (c * w), (double)(outMax - (r - 1) * GAP) / (r * h)));
+      // 一样大时要空格少的
+      if (s > best * 1.0001 || (Math.Abs(s - best) <= best * 0.0001 && c * r < cols * rows)) { best = s; cols = c; rows = r; }
+    }
+    int cw = Math.Max(1, (int)Math.Floor(w * best)), ch = Math.Max(1, (int)Math.Floor(h * best));
+    int sw = cols * cw + (cols - 1) * GAP, sh = rows * ch + (rows - 1) * GAP;
+    var times = new List<string>();
+    var clock = System.Diagnostics.Stopwatch.StartNew();
+    using (var full = new Bitmap(w, h, PixelFormat.Format24bppRgb))
+    using (var sheet = new Bitmap(sw, sh, PixelFormat.Format24bppRgb))
+    using (var gs = Graphics.FromImage(sheet))
+    using (var font = new Font("Arial", 12f, FontStyle.Bold, GraphicsUnit.Pixel))
+    using (var bg = new SolidBrush(Color.FromArgb(200, 0, 0, 0))) {
+      gs.Clear(Color.FromArgb(40, 40, 40));
+      gs.InterpolationMode = InterpolationMode.HighQualityBicubic;
+      gs.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+      for (int i = 0; i < n; i++) {
+        long wait = (long)i * interval - clock.ElapsedMilliseconds;
+        if (wait > 0) Thread.Sleep((int)wait);
+        long at = clock.ElapsedMilliseconds;
+        using (var g = Graphics.FromImage(full)) g.CopyFromScreen(x, y, 0, 0, new Size(w, h));
+        int cx = (i % cols) * (cw + GAP), cy = (i / cols) * (ch + GAP);
+        gs.DrawImage(full, cx, cy, cw, ch);
+        var label = (i + 1) + "  +" + (at / 1000.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "s";
+        var size = gs.MeasureString(label, font, PointF.Empty, StringFormat.GenericTypographic);
+        gs.FillRectangle(bg, cx, cy, size.Width + 6, size.Height + 4);
+        gs.DrawString(label, font, Brushes.White, cx + 3, cy + 2, StringFormat.GenericTypographic);
+        times.Add(at.ToString());
+      }
+      return "OK " + sw + " " + sh + " " + cols + " " + rows + " " + string.Join(",", times) + " " + Encode(sheet, quality);
+    }
+  }
+
   // 前台窗口（裁到屏幕内）缩成 FP_W x FP_H 的灰度，再加上窗口的位置：比较两次就知道界面还在不在变。
   // 只看前台窗口：别处一直在动的东西（jade 自己终端里的转圈、视频）不该让它等满
   const int FP_W = 96, FP_H = 54;
@@ -1429,6 +1471,7 @@ public static class JadeComputer {
       return Zoom(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), int.Parse(a[5]), int.Parse(a[6]),
         double.Parse(a[7], ic), double.Parse(a[8], ic), double.Parse(a[9], ic), a.Length > 10 ? a[10] : "");
     }
+    if (a[0] == "frames") return Frames(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), int.Parse(a[5]), int.Parse(a[6]), int.Parse(a[7]), int.Parse(a[8]));
     if (a[0] == "baseline") return Baseline(a.Length > 1 && a[1] == "off");
     if (a[0] == "at") return At(int.Parse(a[1]), int.Parse(a[2]));
     if (a[0] == "elements") return Elements(int.Parse(a[1]), a.Length > 2 && a[2] == "1");

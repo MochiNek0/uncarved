@@ -14,7 +14,7 @@
 // effect "external"：每次都由 jade/approval 决定要不要问用户；截图也是，它会把屏幕上的东西发给模型提供方。
 
 import type { Block, Message, Tool, ToolResult } from "uncarved";
-import { StoppedError, type Button, type Driver, type Element, type Hit, type OcrLine, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
+import { StoppedError, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 import { HINTS, type Platform } from "./platform.ts";
 import { MAX_LOG_CHARS, runScript, type ScriptHost, type ScriptResult } from "./script.ts";
 
@@ -29,6 +29,20 @@ const JPEG_QUALITY = 80;
 const ZOOM_WIDTH = 320;
 const ZOOM_MIN = 40;
 const ZOOM_SIDE = 1280;
+/**
+ * watch：默认看几秒、最多几秒；张数是秒数（每秒一张），至少 WATCH_MIN_FRAMES 张、最多 WATCH_MAX_FRAMES 张，拼成一张长边 WATCH_SIDE 的图。
+ * 一张一张截图交回时模型只看到隔几秒的一个画面，视频里发生了什么看不出来（2026-12-05，想让 agent 刷视频）
+ */
+const WATCH_SECONDS = 10;
+const WATCH_MAX_SECONDS = 60;
+const WATCH_MIN_FRAMES = 4;
+const WATCH_MAX_FRAMES = 16;
+const WATCH_SIDE = 1536;
+const WATCH_QUALITY = 70;
+/** 截图期间每隔这么久读一次视频的进度、字幕和弹幕 */
+const WATCH_POLL_MS = 500;
+/** 交给模型的弹幕最多这么多条 */
+const WATCH_DANMAKU = 30;
 /**
  * 每个动作之后等前台窗口不再变化，再做下一个或截图：至少 SETTLE_MIN_MS（有的界面过一会儿才开始变），最多 SETTLE_MAX_MS。
  * 原来固定等 500 ms：一串九次点击光等就是 4.5 s，网页加载超过 500 ms 时截到的又是旧的。
@@ -268,6 +282,8 @@ interface Input extends Step {
   /** zoom：看多大一块（截图像素） */
   width?: number;
   height?: number;
+  /** watch：看几秒 */
+  seconds?: number;
 }
 
 /** 检查过的一步：run 执行它，返回一句做了什么 */
@@ -937,6 +953,73 @@ export function realtimeOf(input: unknown): boolean {
   return !!list?.some((s: Step | undefined) => s?.action === "key_down" || (s?.action === "key" && s.ms !== undefined));
 }
 
+/** 视频里的时间：m:ss（不到一小时）或 h:mm:ss；frac 时带一位小数 */
+export function clock(t: number, frac = false): string {
+  const neg = t < 0 ? "-" : "";
+  let x = Math.abs(t);
+  const h = Math.floor(x / 3600);
+  x -= h * 3600;
+  const m = Math.floor(x / 60);
+  const sec = x - m * 60;
+  const ss = frac ? sec.toFixed(1).padStart(4, "0") : String(Math.floor(sec)).padStart(2, "0");
+  return `${neg}${h ? `${h}:${String(m).padStart(2, "0")}` : m}:${ss}`;
+}
+
+/**
+ * watch 交给模型的说明：看的是什么、几张、视频从哪里播到哪里、每张是视频的第几秒、期间出现的字幕和弹幕。
+ * samples：截图期间读到的视频状态，at 是离开始的毫秒数（没有视频时是空的）。导出给测试
+ */
+export function watchReport(
+  what: string,
+  secs: number,
+  sheet: { cols: number; rows: number; times: readonly number[] },
+  every: number,
+  samples: readonly { at: number; m: Media }[],
+): string {
+  const n = sheet.times.length;
+  const lines = [
+    `Watched ${what} for ${secs} s: ${n} pictures, one every ${(every / 1000).toFixed(1)} s, in one image of ${sheet.cols} × ${sheet.rows}, ` +
+      "in order left to right, then top to bottom; each is labelled with its number and the seconds since the start. Nothing was clicked or typed.",
+  ];
+  if (!samples.length) return lines.join("\n");
+  const a = samples[0]!.m, z = samples.at(-1)!.m;
+  const total = a.live ? "live" : a.duration !== undefined ? `of ${clock(a.duration)}` : "";
+  const state = samples.every((x) => x.m.paused)
+    ? "paused the whole time, so the pictures show one still frame: start it playing and watch again"
+    : z.ended
+      ? "it reached the end"
+      : samples.some((x) => x.m.paused)
+        ? "it was paused part of the time"
+        : "playing";
+  const speed = a.rate !== 1 ? `, at ${a.rate}x` : "";
+  lines.push(`Video: ${clock(a.time)} → ${clock(z.time)}${total ? ` ${total}` : ""}, ${state}${speed}${a.muted ? ", muted" : ""}.`);
+  // 每张图对应视频的第几秒：取它之前最近的一次读数往后推（暂停时不推）
+  const timeAt = (ms: number): number => {
+    let s = samples[0]!;
+    for (const x of samples) if (x.at <= ms) s = x;
+    return s.m.paused || s.m.ended ? s.m.time : s.m.time + ((ms - s.at) / 1000) * s.m.rate;
+  };
+  if (!a.live) {
+    const at = sheet.times.map((ms, i) => `${i + 1} ${clock(timeAt(ms), true)}`);
+    lines.push(`Video time of each picture: ${at.join(", ")}.`);
+    const back = samples.findIndex((x, i) => i > 0 && x.m.time + 1 < samples[i - 1]!.m.time);
+    if (back > 0) lines.push(`The video started over (or jumped back) at about +${(samples[back]!.at / 1000).toFixed(1)} s.`);
+  }
+  const caps: string[] = [];
+  let prev = "";
+  for (const x of samples) {
+    const k = x.m.captions.join(" / ");
+    if (k && k !== prev) caps.push(`[${clock(x.m.time)}] ${k}`);
+    prev = k;
+  }
+  if (caps.length) lines.push(`Captions shown meanwhile:\n${caps.join("\n")}`);
+  const dm: string[] = [];
+  for (const x of samples) for (const t of x.m.danmaku ?? []) if (dm.length < WATCH_DANMAKU && !dm.includes(t)) dm.push(t);
+  if (dm.length) lines.push(`Comments flying over the video (danmaku) meanwhile: ${dm.map((t) => JSON.stringify(t)).join(", ")}.`);
+  if (a.others) lines.push(`The page shows ${a.others} other video${a.others === 1 ? "" : "s"} too; this was the ${a.paused ? "largest" : "playing"} one.`);
+  return lines.join("\n");
+}
+
 /**
  * 给人（问用户批准时）和 auto 模式的审查看的说明：编号换成控件，坐标换成那里的控件，加上前台窗口的标题。
  * 只有编号的调用（click element 5）看不出点的是"保存"还是"删除"，审查等于盲审。
@@ -949,6 +1032,16 @@ export function explainSteps(input: unknown, view: Look | undefined, wins?: read
   if (i.action === "zoom") {
     const at = i.element !== undefined ? (view?.elements[i.element - 1] ? `[${i.element}] ${named(view.elements[i.element - 1]!)}` : `element [${i.element}]`) : `(${i.x}, ${i.y})`;
     return `Take an enlarged picture of the screen around ${at} (sent to the model provider). Nothing is clicked or typed.`;
+  }
+  if (i.action === "watch") {
+    const secs = typeof i.seconds === "number" ? i.seconds : WATCH_SECONDS;
+    const what =
+      i.element !== undefined
+        ? view?.elements[i.element - 1]
+          ? `[${i.element}] ${named(view.elements[i.element - 1]!)}`
+          : `element [${i.element}]`
+        : `the video playing in the page${view?.title ? ` ${JSON.stringify(view.title.slice(0, 80))}` : ""} (or the active window if there is none)`;
+    return `Watch ${what} for ${secs} s: take a picture of it about every second and send them to the model provider, with the video's progress, captions and on-screen comments. Nothing is clicked or typed.`;
   }
   if (i.action === "read") {
     const where = view?.title ? ` in the window ${JSON.stringify(view.title.slice(0, 80))}` : " in the active window";
@@ -1583,6 +1676,85 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     }
   }
 
+  /**
+   * 看一段：每秒左右现截一次视频（网页里正在放的那个；给了 element 时是它；都没有时是前台窗口），拼成一张故事板交回，
+   * 同时每隔 WATCH_POLL_MS 读一次视频的进度、字幕和弹幕。不点、不按，不改 last
+   */
+  async function watchIt(input: Input, signal: AbortSignal): Promise<ToolResult> {
+    const d = opts.driver();
+    if (!d.frames) return { content: "watch is not available here", isError: true };
+    const secs = input.seconds ?? WATCH_SECONDS;
+    if (typeof secs !== "number" || !(secs >= 1 && secs <= WATCH_MAX_SECONDS)) return { content: `watch seconds must be a number from 1 to ${WATCH_MAX_SECONDS}`, isError: true };
+    if (input.x !== undefined || input.y !== undefined) return { content: "watch takes element (or nothing, for the video in the page), not x and y", isError: true };
+    const view = tracking ? seen : last;
+    let region: Rect | undefined;
+    let what = "the screen";
+    if (input.element !== undefined) {
+      if (!view) {
+        last = await look(d, signal);
+        return { content: shown("Nothing was watched yet: look at this first and give element from it, or leave element out to watch the video in the page.", last), isError: true };
+      }
+      const e = Number.isInteger(input.element) ? view.elements[input.element - 1] : undefined;
+      if (!e) return { content: `element must be a number from the latest list (1..${view.elements.length})`, isError: true };
+      region = { x: e.x, y: e.y, width: e.width, height: e.height };
+      what = `[${input.element}] ${named(e)}`;
+    }
+    try {
+      const first = d.media ? await d.media(signal) : undefined;
+      if (!region && first) {
+        region = { x: first.x, y: first.y, width: first.width, height: first.height };
+        what = "the video in the page";
+      }
+      if (!region) {
+        const w = d.window ? await d.window(signal) : undefined;
+        if (w && !w.hidden) {
+          region = { x: w.x, y: w.y, width: w.width, height: w.height };
+          what = "the active window (no playing video was found in a page)";
+        }
+      }
+      if (!region) {
+        const s = view ?? (last = await look(d, signal));
+        region = { x: s.left ?? 0, y: s.top ?? 0, width: s.width, height: s.height };
+      }
+      const count = Math.min(WATCH_MAX_FRAMES, Math.max(WATCH_MIN_FRAMES, Math.round(secs)));
+      const every = Math.round((secs * 1000) / count);
+      // 截图的同时读进度和字幕（浏览器扩展，不经过辅助进程）
+      const samples: { at: number; m: Media }[] = first ? [{ at: 0, m: first }] : [];
+      const started = Date.now();
+      let polling = !!first && !!d.media;
+      const poll = (async () => {
+        while (polling) {
+          await new Promise((r) => setTimeout(r, WATCH_POLL_MS));
+          if (!polling || signal.aborted) break;
+          const m = await d.media!(signal, true).catch(() => undefined);
+          if (m) samples.push({ at: Date.now() - started, m });
+        }
+      })();
+      let sheet: Awaited<ReturnType<NonNullable<Driver["frames"]>>>;
+      try {
+        sheet = await d.frames(region, count, every, WATCH_SIDE, WATCH_QUALITY, signal);
+      } finally {
+        polling = false;
+        await poll;
+      }
+      // 最后一张之后再读一次：进度说到最后一张为止
+      if (first && d.media) {
+        const m = await d.media(signal, true).catch(() => undefined);
+        if (m) samples.push({ at: Date.now() - started, m });
+      }
+      return {
+        content: [
+          text(watchReport(what, secs, sheet, every, samples)),
+          { kind: "image", source: { type: "base64", media_type: sheet.mediaType, data: sheet.data.toString("base64") }, origin: { by: "tool", name: "computer" }, trust: "untrusted" },
+        ],
+      };
+    } catch (err) {
+      if (err instanceof StoppedError) throw err;
+      signal.throwIfAborted();
+      return { content: `could not watch: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+    }
+  }
+
   /** 交给模型的截图和控件列表 */
   const shown = (intro: string, l: Look): Block[] => {
     const list = l.elements.map((e, i) => describeElement(e, i + 1, l)).join("\n");
@@ -1836,7 +2008,10 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         ? ""
         : (opts.labels !== false ? "Each element's number is also drawn on the screenshot, on a small colored tag at its top-left corner. " : "") +
           "Before clicking by coordinates something small, or something the list does not have (an icon in a game, a spot in a picture), give action zoom with x and y (or element) at it: " +
-          "it returns that part of the screen enlarged, with grid lines labelled in coordinates of the latest screenshot, so you can read off exact x and y; it clicks nothing. ") +
+          "it returns that part of the screen enlarged, with grid lines labelled in coordinates of the latest screenshot, so you can read off exact x and y; it clicks nothing. " +
+          "To see what a video shows (or anything that moves over time), start it playing and give action watch with seconds (how long, default " + WATCH_SECONDS + ", at most " + WATCH_MAX_SECONDS + "): " +
+          "it takes a picture about every second of the video playing in the page (or of element, or of the active window when there is no video) and returns them in one picture, numbered in order, " +
+          "with the video's progress and the captions and on-screen comments shown meanwhile; it clicks nothing. A single screenshot shows only one moment of a video. ") +
       "Give either action (one step) or actions (a list of steps run in order, then one screenshot). " +
       "Each round trip is expensive, so put steps whose outcome you can predict into one actions list, " +
       `e.g. ${hints.example}; ` +
@@ -1902,11 +2077,12 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         // 原来校验时就拒掉，报错只说 action 不在枚举里，模型之后干脆不用列表、一步一次调用
         action: {
           type: "string",
-          enum: ["screenshot", "read", "windows", "zoom", ...STEPS, "actions"],
+          enum: ["screenshot", "read", "windows", "zoom", "watch", ...STEPS, "actions"],
           description: "one step; leave it out (or give \"actions\") when giving the actions list",
         },
         width: { type: "integer", description: `zoom: how wide a part of the latest screenshot to look at, default ${ZOOM_WIDTH}` },
         height: { type: "integer", description: "zoom: how tall a part, default in the screenshot's proportions" },
+        seconds: { type: "number", description: `watch: how long to watch, default ${WATCH_SECONDS}, at most ${WATCH_MAX_SECONDS}` },
         actions: {
           type: "array",
           description: `steps run in order (at most ${MAX_STEPS}); give this instead of action`,
@@ -1957,6 +2133,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       if ((input.action === undefined) === (input.actions === undefined)) return { content: "give exactly one of action, actions or code", isError: true };
       if (input.action === "read") return readPage(input, signal);
       if (input.action === "zoom") return zoomIn(input, signal);
+      if (input.action === "watch") return watchIt(input, signal);
       if (input.action === "windows") {
         try {
           const list = await listWindows(opts.driver(), signal);

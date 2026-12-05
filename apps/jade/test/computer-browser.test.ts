@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { browserDriver, compose, EXTENSION_ID, frame, merge, sameUrl, sameWindow, startBridge, toScreen, type Bridge, type Conn, type FrameResult, type Snapshot } from "../plugins/computer/browser.ts";
+import { browserDriver, compose, mediaOnScreen, EXTENSION_ID, frame, merge, sameUrl, sameWindow, startBridge, toScreen, type Bridge, type Conn, type FrameResult, type Snapshot } from "../plugins/computer/browser.ts";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
 
 const EXT = path.join(import.meta.dir, "../plugins/computer/extension");
@@ -362,6 +362,29 @@ describe("browserDriver", () => {
   });
 });
 
+describe("browserDriver: media", () => {
+  const tab = { id: 7, url: "https://www.douyin.com/video/1", title: "抖音" };
+  const uia: Element[] = [{ role: "document", name: "", value: tab.url, x: 192, y: 180, width: 1500, height: 900 }];
+  const dom = { vw: 1000, vh: 600, dpr: 1.5, video: { x: 100, y: -20, w: 300, h: 700, time: 3, duration: 20, live: false, paused: false, ended: false, muted: true, rate: 1, captions: ["字幕"], danmaku: ["弹幕"], others: 1 } };
+
+  test("the video's rect goes on screen, clipped to the viewport; again reads the same tab without UI Automation", async () => {
+    const base = fakeBase("抖音 - Google Chrome", uia);
+    const bridge = fakeBridge((cmd, a) => (cmd === "tab" ? tab : a.fn === "media" ? [{ frameId: 0, parentFrameId: -1, url: tab.url, result: dom }] : undefined));
+    const d = browserDriver(base, bridge);
+    const m = await d.media!(AbortSignal.timeout(1000));
+    expect(m).toMatchObject({ x: 192 + 150, y: 180, width: 450, height: 900, time: 3, duration: 20, muted: true, captions: ["字幕"], danmaku: ["弹幕"], others: 1 });
+    const asked = base.asked.length;
+    expect((await d.media!(AbortSignal.timeout(1000), true))?.time).toBe(3);
+    expect(base.asked.length).toBe(asked);
+    expect(mediaOnScreen({ ...dom, video: null }, { x: 0, y: 0, scale: 1 })).toBeUndefined();
+  });
+
+  test("no browser in front: no video", async () => {
+    const d = browserDriver(fakeBase("jade · agent", uia), fakeBridge((cmd) => (cmd === "tab" ? tab : undefined)));
+    expect(await d.media!(AbortSignal.timeout(1000))).toBeUndefined();
+  });
+});
+
 // —— dom.js 在真的 Chrome 里 ——
 
 function findChrome(): string | undefined {
@@ -461,6 +484,23 @@ async function openPage(): Promise<{ evaluate<T>(expr: string): Promise<T>; clos
 }
 
 describe.skipIf(!CHROME)("dom.js in Chrome", () => {
+  test("media finds the visible video, its captions and danmaku over it", async () => {
+    const page = await openPage();
+    try {
+      expect(await page.evaluate("__jade.media().video")).toBeNull();
+      await page.evaluate(`document.body.insertAdjacentHTML("afterbegin",
+        '<div style="position:fixed;left:0;top:0;width:400px;height:300px;z-index:50">' +
+        '<video id="v" muted style="width:400px;height:300px;background:#000"></video>' +
+        '<div class="player-subtitle" style="position:absolute;left:10px;bottom:10px"><span class="subtitle-text">第一句字幕</span></div>' +
+        '<div class="danmaku-layer"><div class="danmaku-item" style="position:absolute;left:50px;top:20px">前方高能</div></div>' +
+        '</div><video style="position:fixed;left:500px;top:0;width:10px;height:10px"></video>')`);
+      const m = await page.evaluate<{ dpr: number; video: Record<string, unknown> }>("__jade.media()");
+      expect(m.video).toMatchObject({ x: 0, y: 0, w: 400, h: 300, time: 0, duration: null, paused: true, muted: true, captions: ["第一句字幕"], danmaku: ["前方高能"], others: 0 });
+    } finally {
+      page.close();
+    }
+  }, 60_000);
+
   test("snapshot, texts, page, reveal and choose", async () => {
     const page = await openPage();
     try {

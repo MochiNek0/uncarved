@@ -54,7 +54,7 @@ async function activeTab() {
   return tab;
 }
 
-const FNS = new Set(["snapshot", "page", "reveal", "choose", "probe", "mark", "unmark"]);
+const FNS = new Set(["snapshot", "page", "reveal", "choose", "probe", "mark", "unmark", "media"]);
 
 async function handle(cmd, args) {
   if (cmd === "tab") {
