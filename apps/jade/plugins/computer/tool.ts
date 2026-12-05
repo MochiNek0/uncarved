@@ -25,6 +25,10 @@ const MAX_SIDE = 1280;
  * JPEG 80 小 60% 以上，终端里的小字照样清楚
  */
 const JPEG_QUALITY = 80;
+/** zoom：默认看截图里多宽一块，最小、放大图的长边 */
+const ZOOM_WIDTH = 320;
+const ZOOM_MIN = 40;
+const ZOOM_SIDE = 1280;
 /**
  * 每个动作之后等前台窗口不再变化，再做下一个或截图：至少 SETTLE_MIN_MS（有的界面过一会儿才开始变），最多 SETTLE_MAX_MS。
  * 原来固定等 500 ms：一串九次点击光等就是 4.5 s，网页加载超过 500 ms 时截到的又是旧的。
@@ -225,6 +229,8 @@ export interface ComputerOptions {
    * 请模型看图回答（index.ts 用子会话的模型）：OCR 找到的块拼成图交给它读，见 readRegions。没有时只用系统的 OCR
    */
   read?: (content: Block[], signal: AbortSignal) => Promise<string>;
+  /** 把控件编号画在截图上（驱动有 labels 时）；默认画 */
+  labels?: boolean;
 }
 
 interface Step {
@@ -257,6 +263,9 @@ interface Input extends Step {
   title?: string;
   /** 同 actions（sensenova 这么写） */
   steps?: Step[];
+  /** zoom：看多大一块（截图像素） */
+  width?: number;
+  height?: number;
 }
 
 /** 检查过的一步：run 执行它，返回一句做了什么 */
@@ -341,7 +350,8 @@ interface Point {
 
 /** 最近一次截图，连同那时前台窗口的标题和控件 */
 /** ocr：列表里有从屏幕上读的字，system 是系统的 OCR 读的，model 是模型看图读的 */
-export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect & { hidden?: true } };
+/** labeled：编号画在了截图上 */
+export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect & { hidden?: true }; labeled?: true };
 
 /**
  * 前台窗口在截图里的范围（截图坐标，裁到截图以内）；窗口差不多铺满截图（最大化，只空出任务栏）或者不知道时 undefined。
@@ -858,6 +868,10 @@ const named = (e: Element) => `${e.role}${e.name.trim() ? ` ${JSON.stringify(e.n
 export function explainSteps(input: unknown, view: Look | undefined, wins?: readonly WindowInfo[]): string {
   const i = (input ?? {}) as Input;
   if (i.action === "windows") return "List the open windows: each one's program and title (sent to the model provider). Nothing is clicked or typed.";
+  if (i.action === "zoom") {
+    const at = i.element !== undefined ? (view?.elements[i.element - 1] ? `[${i.element}] ${named(view.elements[i.element - 1]!)}` : `element [${i.element}]`) : `(${i.x}, ${i.y})`;
+    return `Take an enlarged picture of the screen around ${at} (sent to the model provider). Nothing is clicked or typed.`;
+  }
   if (i.action === "read") {
     const where = view?.title ? ` in the window ${JSON.stringify(view.title.slice(0, 80))}` : " in the active window";
     if (i.element !== undefined || i.x !== undefined || i.y !== undefined) {
@@ -1355,8 +1369,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
   };
 
   /** 截图，再读前台窗口的控件；读不到控件不影响截图，只是这次没有列表 */
-  /** mark：在截图上标出上一次点在哪里（屏幕坐标） */
-  async function look(d: Driver, signal: AbortSignal, mark?: { x: number; y: number }): Promise<Look> {
+  /** mark：在截图上标出上一次点在哪里（屏幕坐标）；draw：编号画在截图上（脚本的 look() 不交图，不画） */
+  async function look(d: Driver, signal: AbortSignal, mark?: { x: number; y: number }, draw = true): Promise<Look> {
     let screen: Screen;
     let elements: Element[] = [];
     let title: string | undefined;
@@ -1400,7 +1414,80 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       if (err instanceof StoppedError) throw err;
       signal.throwIfAborted();
     }
-    return { ...screen, elements, ...(title ? { title } : {}), ...(texts.length ? { texts } : {}), ...(ocr ? { ocr } : {}), ...(window ? { window } : {}) };
+    // 编号画在截图上：模型看着图挑框，不用把列表的坐标和图上的东西对起来。画在同一张图上（驱动留着），不重新截
+    let labeled = false;
+    if (draw && opts.labels !== false && d.labels && elements.length) {
+      try {
+        const data = await d.labels(elements.map((e, i) => ({ x: e.x, y: e.y, width: e.width, height: e.height, n: i + 1 })), JPEG_QUALITY, signal);
+        if (data.length) {
+          screen = { ...screen, data };
+          labeled = true;
+        }
+      } catch (err) {
+        if (err instanceof StoppedError) throw err;
+        signal.throwIfAborted();
+      }
+    }
+    return { ...screen, elements, ...(title ? { title } : {}), ...(texts.length ? { texts } : {}), ...(ocr ? { ocr } : {}), ...(window ? { window } : {}), ...(labeled ? { labeled: true as const } : {}) };
+  }
+
+  /** 放大看截图里的一块：现截的，画上截图坐标的网格和这一块里的编号；不改 last，编号、坐标照旧按最新的截图 */
+  async function zoomIn(input: Input, signal: AbortSignal): Promise<ToolResult> {
+    const d = opts.driver();
+    if (!d.zoom) return { content: "zoom is not available here", isError: true };
+    const view = tracking ? seen : last;
+    if (!view) {
+      last = await look(d, signal);
+      return { content: shown("Nothing was zoomed yet: look at this first and give x and y (or element) in it.", last), isError: true };
+    }
+    const { shotWidth: sw, shotHeight: sh } = view;
+    let cx: number, cy: number;
+    if (input.element !== undefined) {
+      if (input.x !== undefined || input.y !== undefined) return { content: "give either element or x and y, not both", isError: true };
+      const e = Number.isInteger(input.element) ? view.elements[input.element - 1] : undefined;
+      if (!e) return { content: `element must be a number from the latest list (1..${view.elements.length})`, isError: true };
+      ({ x: cx, y: cy } = shotCenter(e, view));
+    } else if (Number.isInteger(input.x) && Number.isInteger(input.y) && input.x! >= 0 && input.y! >= 0 && input.x! < sw && input.y! < sh) {
+      cx = input.x!;
+      cy = input.y!;
+    } else {
+      return { content: `zoom needs element, or x and y as integers inside the latest screenshot (0..${sw - 1}, 0..${sh - 1}): the center of the part to look at`, isError: true };
+    }
+    for (const [k, v] of [["width", input.width], ["height", input.height]] as const) {
+      if (v !== undefined && !(Number.isInteger(v) && v >= ZOOM_MIN)) return { content: `zoom ${k} must be an integer of at least ${ZOOM_MIN} (pixels of the latest screenshot)`, isError: true };
+    }
+    const w = Math.min(sw, input.width ?? (input.height !== undefined ? Math.round((input.height * sw) / sh) : ZOOM_WIDTH));
+    const h = Math.min(sh, input.height ?? Math.round((w * sh) / sw));
+    const x1 = Math.max(0, Math.min(sw - w, Math.round(cx - w / 2)));
+    const y1 = Math.max(0, Math.min(sh - h, Math.round(cy - h / 2)));
+    // 截图坐标 -> 屏幕坐标
+    const kx = view.width / sw;
+    const ky = view.height / sh;
+    const left = view.left ?? 0;
+    const top = view.top ?? 0;
+    const region = { x: Math.round(left + x1 * kx), y: Math.round(top + y1 * ky), width: Math.round(w * kx), height: Math.round(h * ky) };
+    const boxes = view.elements.flatMap((e, i) =>
+      e.x < region.x + region.width && e.x + e.width > region.x && e.y < region.y + region.height && e.y + e.height > region.y
+        ? [{ x: e.x, y: e.y, width: e.width, height: e.height, n: i + 1 }]
+        : [],
+    );
+    try {
+      const z = await d.zoom(region, ZOOM_SIDE, JPEG_QUALITY, { left, top, k: sw / view.width }, boxes, signal);
+      return {
+        content: [
+          text(
+            `Zoomed in on (${x1}, ${y1})–(${x1 + w}, ${y1 + h}) of the latest screenshot, ${z.zoom}x, as the screen is now; nothing was clicked. ` +
+              "The red grid lines are labelled with x (top edge) and y (left edge) in the latest screenshot: to click something here, give x and y read off them" +
+              (boxes.length ? "; numbered boxes are elements of the latest list, which you can click by number." : "."),
+          ),
+          { kind: "image", source: { type: "base64", media_type: z.mediaType, data: z.data.toString("base64") }, origin: { by: "tool", name: "computer" }, trust: "untrusted" },
+        ],
+      };
+    } catch (err) {
+      if (err instanceof StoppedError) throw err;
+      signal.throwIfAborted();
+      return { content: `could not zoom: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+    }
   }
 
   /** 交给模型的截图和控件列表 */
@@ -1413,7 +1500,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       text(`${intro} Screen now (${l.shotWidth}x${l.shotHeight}):`),
       image(l),
       ...(list || texts || win
-        ? [text(`${LIST_HEAD}${l.title ? ` ${JSON.stringify(l.title.slice(0, 80))}` : ""} (click one with element: <number>):\n${win ? `${win}\n` : ""}${l.ocr ? `${l.ocr === "model" ? READ_NOTE : OCR_NOTE}\n` : ""}${list}${texts}`)]
+        ? [text(`${LIST_HEAD}${l.title ? ` ${JSON.stringify(l.title.slice(0, 80))}` : ""} (click one with element: <number>${l.labeled ? "; the numbers are drawn on the screenshot too" : ""}):\n${win ? `${win}\n` : ""}${l.ocr ? `${l.ocr === "model" ? READ_NOTE : OCR_NOTE}\n` : ""}${list}${texts}`)]
         : []),
     ];
   };
@@ -1559,7 +1646,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     const done: string[] = [];
     const host: ScriptHost = {
       async look() {
-        view = last = await look(d, signal);
+        view = last = await look(d, signal, undefined, false);
         state.moved = false;
         state.scrolled = false;
         return lookData(view);
@@ -1649,6 +1736,11 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       "with a numbered list of the buttons, fields, checkboxes and other controls in the active window. " +
       "To click, scroll, hover over or drag one of those, give element (its number in the latest list) instead of x and y: that is exact, while coordinates read off the image are often off. " +
       "Use x and y only for things not in the list. " +
+      ((opts.platform ?? "windows") !== "windows"
+        ? ""
+        : (opts.labels !== false ? "Each element's number is also drawn on the screenshot, on a small colored tag at its top-left corner. " : "") +
+          "Before clicking by coordinates something small, or something the list does not have (an icon in a game, a spot in a picture), give action zoom with x and y (or element) at it: " +
+          "it returns that part of the screen enlarged, with grid lines labelled in coordinates of the latest screenshot, so you can read off exact x and y; it clicks nothing. ") +
       "Give either action (one step) or actions (a list of steps run in order, then one screenshot). " +
       "Each round trip is expensive, so put steps whose outcome you can predict into one actions list, " +
       `e.g. ${hints.example}; ` +
@@ -1706,7 +1798,13 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         ...STEP_PROPERTIES,
         // "actions"：有的模型（deepseek）把列表写成 {action: "actions", actions: [...]}，当成没给 action。
         // 原来校验时就拒掉，报错只说 action 不在枚举里，模型之后干脆不用列表、一步一次调用
-        action: { type: "string", enum: ["screenshot", "read", "windows", ...STEPS, "actions"], description: "one step; leave it out (or give \"actions\") when giving the actions list" },
+        action: {
+          type: "string",
+          enum: ["screenshot", "read", "windows", "zoom", ...STEPS, "actions"],
+          description: "one step; leave it out (or give \"actions\") when giving the actions list",
+        },
+        width: { type: "integer", description: `zoom: how wide a part of the latest screenshot to look at, default ${ZOOM_WIDTH}` },
+        height: { type: "integer", description: "zoom: how tall a part, default in the screenshot's proportions" },
         actions: {
           type: "array",
           description: `steps run in order (at most ${MAX_STEPS}); give this instead of action`,
@@ -1750,6 +1848,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       }
       if ((input.action === undefined) === (input.actions === undefined)) return { content: "give exactly one of action, actions or code", isError: true };
       if (input.action === "read") return readPage(input, signal);
+      if (input.action === "zoom") return zoomIn(input, signal);
       if (input.action === "windows") {
         try {
           const list = await listWindows(opts.driver(), signal);

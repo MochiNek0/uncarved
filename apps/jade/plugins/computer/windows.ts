@@ -276,8 +276,7 @@ public static class JadeComputer {
       using (var g = Graphics.FromImage(full)) g.CopyFromScreen(m.Left, m.Top, 0, 0, new Size(w, h));
       double s = Math.Min(1.0, (double)maxSide / Math.Max(w, h));
       int sw = Math.Max(1, (int)Math.Round(w * s)), sh = Math.Max(1, (int)Math.Round(h * s));
-      using (var small = new Bitmap(sw, sh, PixelFormat.Format24bppRgb))
-      using (var ms = new MemoryStream()) {
+      using (var small = new Bitmap(sw, sh, PixelFormat.Format24bppRgb)) {
         using (var g = Graphics.FromImage(small)) {
           g.InterpolationMode = InterpolationMode.HighQualityBicubic;
           g.DrawImage(full, 0, 0, sw, sh);
@@ -294,15 +293,121 @@ public static class JadeComputer {
             }
           }
         }
-        if (quality <= 0) small.Save(ms, ImageFormat.Png);
-        else {
-          if (jpeg == null) foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.FormatID == ImageFormat.Jpeg.Guid) jpeg = c;
-          var ps = new EncoderParameters(1);
-          ps.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
-          small.Save(ms, jpeg, ps);
-        }
-        return "OK " + w + " " + h + " " + sw + " " + sh + " " + m.Left + " " + m.Top + " " + Convert.ToBase64String(ms.ToArray());
+        // 留一份给 labels：读完控件以后在同一张图上画编号，不用再截一次（再截时画面可能已经变了）
+        if (lastShot != null) lastShot.Dispose();
+        lastShot = (Bitmap)small.Clone();
+        lastScale = s; lastLeft = m.Left; lastTop = m.Top;
+        return "OK " + w + " " + h + " " + sw + " " + sh + " " + m.Left + " " + m.Top + " " + Encode(small, quality);
       }
+    }
+  }
+
+  static Bitmap lastShot;
+  static double lastScale;
+  static int lastLeft, lastTop;
+
+  static string Encode(Bitmap b, int quality) {
+    using (var ms = new MemoryStream()) {
+      if (quality <= 0) b.Save(ms, ImageFormat.Png);
+      else {
+        if (jpeg == null) foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.FormatID == ImageFormat.Jpeg.Guid) jpeg = c;
+        var ps = new EncoderParameters(1);
+        ps.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+        b.Save(ms, jpeg, ps);
+      }
+      return Convert.ToBase64String(ms.ToArray());
+    }
+  }
+
+  // 控件编号画在图上（Set-of-Mark）：模型看着图挑框，不用把列表里的坐标和图上的东西对起来（点 [12] "资讯" 点到了旁边的表情按钮，2026-12-05）。
+  // spec："x,y,w,h,编号;..."，虚拟桌面的物理像素；图上的位置 = (物理 - o) * k。每个框描一圈细边，编号写在左上角外面的小牌子上，
+  // 放不下、和已经放的牌子叠在一起时换个角。占了图四分之一以上的大框（网页、文档区）只写编号不描边，免得满图都是线
+  static readonly Color[] TAG = { Color.FromArgb(214, 0, 108), Color.FromArgb(0, 96, 214), Color.FromArgb(0, 138, 62), Color.FromArgb(196, 84, 0) };
+  static void DrawLabels(Graphics g, string spec, double k, double ox, double oy, int iw, int ih) {
+    if (string.IsNullOrEmpty(spec)) return;
+    g.SmoothingMode = SmoothingMode.AntiAlias;
+    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+    var placed = new List<RectangleF>();
+    using (var font = new Font("Arial", 11f, FontStyle.Bold, GraphicsUnit.Pixel)) {
+      foreach (var part in spec.Split(';')) {
+        var n = part.Split(',');
+        if (n.Length < 5) continue;
+        float x = (float)((int.Parse(n[0]) - ox) * k), y = (float)((int.Parse(n[1]) - oy) * k);
+        float w = (float)(int.Parse(n[2]) * k), h = (float)(int.Parse(n[3]) * k);
+        if (x + w < 0 || y + h < 0 || x >= iw || y >= ih) continue;
+        int num = int.Parse(n[4]);
+        var color = TAG[num % TAG.Length];
+        if (w * h < 0.25 * iw * ih)
+          using (var pen = new Pen(Color.FromArgb(200, color), 1.5f)) g.DrawRectangle(pen, x, y, Math.Max(1f, w), Math.Max(1f, h));
+        var text = num.ToString();
+        var size = g.MeasureString(text, font, PointF.Empty, StringFormat.GenericTypographic);
+        float tw = size.Width + 4, th = size.Height + 2;
+        var spots = new[] { new PointF(x, y - th), new PointF(x, y), new PointF(x + w - tw, y - th), new PointF(x, y + h), new PointF(x - tw, y) };
+        RectangleF tag = RectangleF.Empty;
+        foreach (var p in spots) {
+          var r = new RectangleF(Math.Max(0, Math.Min(iw - tw, p.X)), Math.Max(0, Math.Min(ih - th, p.Y)), tw, th);
+          bool clash = false;
+          foreach (var q in placed) if (q.IntersectsWith(r)) { clash = true; break; }
+          if (tag == RectangleF.Empty) tag = r;
+          if (!clash) { tag = r; break; }
+        }
+        placed.Add(tag);
+        using (var bg = new SolidBrush(color)) g.FillRectangle(bg, tag);
+        g.DrawString(text, font, Brushes.White, tag.X + 2, tag.Y + 1, StringFormat.GenericTypographic);
+      }
+    }
+  }
+
+  // 上一次 shot 的图上画编号。回复 "OK base64"
+  static string Labels(int quality, string spec) {
+    if (lastShot == null) return "ERR no screenshot to label";
+    using (var b = (Bitmap)lastShot.Clone()) {
+      using (var g = Graphics.FromImage(b)) DrawLabels(g, spec, lastScale, lastLeft, lastTop, b.Width, b.Height);
+      return "OK " + Encode(b, quality);
+    }
+  }
+
+  // 放大看一块（现截的）：x y w h 是物理像素，放大到长边 outMax（最多 ZOOM_MAX 倍）。网格线和边上的数字是截图坐标
+  // （截图坐标 = (物理 - o) * k），模型读出来就能按 x、y 点；spec 是要画的控件编号（同 DrawLabels）。回复 "OK 宽 高 倍数 base64"
+  const double ZOOM_MAX = 4.0;
+  static string Zoom(int x, int y, int w, int h, int outMax, int quality, double k, double ox, double oy, string spec) {
+    double z = Math.Min(ZOOM_MAX, (double)outMax / Math.Max(w, h));
+    int zw = Math.Max(1, (int)Math.Round(w * z)), zh = Math.Max(1, (int)Math.Round(h * z));
+    using (var full = new Bitmap(w, h, PixelFormat.Format24bppRgb))
+    using (var big = new Bitmap(zw, zh, PixelFormat.Format24bppRgb)) {
+      using (var g = Graphics.FromImage(full)) g.CopyFromScreen(x, y, 0, 0, new Size(w, h));
+      using (var g = Graphics.FromImage(big)) {
+        g.InterpolationMode = z >= 1 ? InterpolationMode.NearestNeighbor : InterpolationMode.HighQualityBicubic;
+        g.PixelOffsetMode = PixelOffsetMode.Half;
+        g.DrawImage(full, 0, 0, zw, zh);
+        g.PixelOffsetMode = PixelOffsetMode.Default;
+        // 物理 p 在放大图上的位置：(p - x) * z；截图坐标 v 的物理位置：v / k + o
+        double sx1 = (x - ox) * k, sx2 = (x + w - ox) * k, sy1 = (y - oy) * k, sy2 = (y + h - oy) * k;
+        double span = Math.Max(sx2 - sx1, sy2 - sy1);
+        int step = 200;
+        foreach (int c in new[] { 1, 2, 5, 10, 20, 25, 50, 100, 200 }) if (span / c <= 10) { step = c; break; }
+        g.SmoothingMode = SmoothingMode.None;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        using (var line = new Pen(Color.FromArgb(120, 255, 0, 64), 1f))
+        using (var font = new Font("Arial", 11f, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var bg = new SolidBrush(Color.FromArgb(230, 255, 255, 255)))
+        using (var ink = new SolidBrush(Color.FromArgb(255, 200, 0, 50))) {
+          for (int v = (int)Math.Ceiling(sx1 / step) * step; v < sx2; v += step) {
+            float px = (float)((v / k + ox - x) * z);
+            g.DrawLine(line, px, 0, px, zh);
+            var t = v.ToString(); var sz = g.MeasureString(t, font);
+            g.FillRectangle(bg, px + 1, 0, sz.Width, sz.Height); g.DrawString(t, font, ink, px + 1, 0);
+          }
+          for (int v = (int)Math.Ceiling(sy1 / step) * step; v < sy2; v += step) {
+            float py = (float)((v / k + oy - y) * z);
+            g.DrawLine(line, 0, py, zw, py);
+            var t = v.ToString(); var sz = g.MeasureString(t, font);
+            g.FillRectangle(bg, 0, py + 1, sz.Width, sz.Height); g.DrawString(t, font, ink, 0, py + 1);
+          }
+        }
+        DrawLabels(g, spec, z, x, y, zw, zh);
+      }
+      return "OK " + zw + " " + zh + " " + z.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + " " + Encode(big, quality);
     }
   }
 
@@ -1300,6 +1405,12 @@ public static class JadeComputer {
   public static string Run(string line) {
     var a = line.Split(' ');
     if (a[0] == "shot") return a.Length > 4 ? Shot(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4])) : Shot(int.Parse(a[1]), a.Length > 2 ? int.Parse(a[2]) : 0);
+    if (a[0] == "labels") return Labels(int.Parse(a[1]), a.Length > 2 ? a[2] : "");
+    if (a[0] == "zoom") {
+      var ic = System.Globalization.CultureInfo.InvariantCulture;
+      return Zoom(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), int.Parse(a[5]), int.Parse(a[6]),
+        double.Parse(a[7], ic), double.Parse(a[8], ic), double.Parse(a[9], ic), a.Length > 10 ? a[10] : "");
+    }
     if (a[0] == "baseline") return Baseline(a.Length > 1 && a[1] == "off");
     if (a[0] == "at") return At(int.Parse(a[1]), int.Parse(a[2]));
     if (a[0] == "elements") return Elements(int.Parse(a[1]), a.Length > 2 && a[2] == "1");

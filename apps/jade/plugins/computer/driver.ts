@@ -94,6 +94,23 @@ export interface Driver {
    * 目前只有 Windows 的驱动有
    */
   at?(x: number, y: number, signal: AbortSignal): Promise<Hit>;
+  /**
+   * 在上一次 screenshot 的图上画控件的编号（Set-of-Mark），返回新的图（格式同那次截图）；boxes 的位置单位同点击的坐标。
+   * 不重新截屏：编号和列表读的是同一个画面。目前只有 Windows 的驱动有
+   */
+  labels?(boxes: readonly (Rect & { n: number })[], quality: number | undefined, signal: AbortSignal): Promise<Buffer>;
+  /**
+   * 现截一块（region，单位同点击的坐标）放大到长边约 maxSide（最多 4 倍），画上截图坐标的网格（map：截图坐标 = (屏幕坐标 - left) * k）
+   * 和 boxes 的编号。zoom 是实际放大的倍数。目前只有 Windows 的驱动有
+   */
+  zoom?(
+    region: Rect,
+    maxSide: number,
+    quality: number,
+    map: { left: number; top: number; k: number },
+    boxes: readonly (Rect & { n: number })[],
+    signal: AbortSignal,
+  ): Promise<{ data: Buffer; mediaType: "image/jpeg"; width: number; height: number; zoom: number }>;
   /** 记下前台窗口现在的样子：之后的 settle 的 sinceBaseline 和它比，直到 off（不再比）或下一次 baseline。目前只有 Windows 的驱动有 */
   baseline?(signal: AbortSignal, off?: boolean): Promise<void>;
   /** holdMs 给了就是按住这么久再松开（长按），count 不看 */
@@ -324,6 +341,8 @@ const PASTE_MS = 1_500;
  *   crops x,y,w,h,编号;...   → OK base64(PNG) ...（同上）
  *   settle 最少 最多 0|1 避开的窗口 → OK 毫秒 停下来(1|0) 变过(1|0) [和 baseline 比变过(1|0)]
  *   baseline [off]           → OK（记下前台窗口的样子，之后 settle 的回复里多一项，off 时不再比；只有 HelperOptions.probe 时才发）
+ *   labels 质量 [x,y,w,h,编号;...] → OK base64（在上一次 shot 的图上画编号；只有 HelperOptions.probe 时才发）
+ *   zoom x y w h 长边 质量 k 左 上 [x,y,w,h,编号;...] → OK 宽 高 倍数 base64（现截一块放大，画截图坐标的网格；同上）
  *   at x y                   → OK 标记 base64(程序) base64(标题) 类型 base64(控件名)；标记里 a 是前台窗口，没有控件时类型是 -（同上）
  *   fg                       → OK 前台窗口的编号
  *   title                    → OK base64
@@ -549,6 +568,22 @@ export function helperDriver(opts: HelperOptions): Driver {
           async at(x: number, y: number, signal: AbortSignal) {
             return parseHit(await run(`at ${Math.round(x)} ${Math.round(y)}`, signal));
           },
+          async labels(boxes: readonly (Rect & { n: number })[], quality: number | undefined, signal: AbortSignal) {
+            const q = quality ? Math.min(100, Math.max(1, Math.round(quality))) : 0;
+            return Buffer.from((await run(`labels ${q} ${boxSpec(boxes)}`.trimEnd(), signal)).split(" ")[1] ?? "", "base64");
+          },
+          async zoom(
+            region: Rect,
+            maxSide: number,
+            quality: number,
+            map: { left: number; top: number; k: number },
+            boxes: readonly (Rect & { n: number })[],
+            signal: AbortSignal,
+          ) {
+            const r = [region.x, region.y, region.width, region.height].map(Math.round).join(" ");
+            const [, w, h, z, data] = (await run(`zoom ${r} ${Math.round(maxSide)} ${Math.round(quality)} ${map.k} ${map.left} ${map.top} ${boxSpec(boxes)}`.trimEnd(), signal)).split(" ");
+            return { data: Buffer.from(data ?? "", "base64"), mediaType: "image/jpeg" as const, width: +w!, height: +h!, zoom: +z! };
+          },
           async baseline(signal: AbortSignal, off?: boolean) {
             await run(off ? "baseline off" : "baseline", signal);
           },
@@ -556,6 +591,11 @@ export function helperDriver(opts: HelperOptions): Driver {
       : {}),
     close: kill,
   };
+}
+
+/** labels、zoom 命令里的框："x,y,w,h,编号;..."（整数） */
+function boxSpec(boxes: readonly (Rect & { n: number })[]): string {
+  return boxes.map((b) => [b.x, b.y, b.width, b.height, b.n].map(Math.round).join(",")).join(";");
 }
 
 /** at 命令的回复，导出给测试 */

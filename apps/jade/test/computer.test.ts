@@ -88,6 +88,14 @@ function fakeDriver(opts: Opts = {}) {
             calls.push(`at ${x} ${y}`);
             return opts.probe!.hit ?? { active: true, app: "", title: "" };
           },
+          async labels(boxes: readonly (Rect & { n: number })[]) {
+            calls.push(`labels ${boxes.map((b) => `${b.n}@${b.x},${b.y}`).join(" ")}`);
+            return Buffer.from("labeled");
+          },
+          async zoom(region: Rect, maxSide: number, _q: number, map: { left: number; top: number; k: number }, boxes: readonly (Rect & { n: number })[]) {
+            calls.push(`zoom ${region.x},${region.y} ${region.width}x${region.height} side ${maxSide} k ${map.k} boxes ${boxes.map((b) => b.n).join(",")}`);
+            return { data: Buffer.from("zoomed"), mediaType: "image/jpeg" as const, width: 1280, height: 720, zoom: 2 };
+          },
           async baseline(_signal: AbortSignal, off?: boolean) {
             calls.push(off ? "baseline off" : "baseline");
             watching = !off;
@@ -1719,5 +1727,57 @@ describe("computer tool: what a click did", () => {
     expect(r.isError).toBe(true);
     expect(firstText(r)).toContain('window 1 "F-Box" is in front but does not show on screen');
     expect(allText(r)).toContain(HIDDEN_NOTE);
+  });
+});
+
+describe("computer tool: numbers on the screenshot and zoom", () => {
+  test("element numbers are drawn on the same screenshot, and the list says so", async () => {
+    const { run, calls } = setup({ elements: FORM, probe: {} });
+    const r = await run({ action: "screenshot" });
+    expect(calls).toEqual(["shot 1280 q80", "labels 1@40,360 2@50,520 3@40,560 4@1000,1000"]);
+    expect((r.content as { kind: string; source?: { data: string } }[])[1]!.source!.data).toBe(Buffer.from("labeled").toString("base64"));
+    expect(allText(r)).toContain("(click one with element: <number>; the numbers are drawn on the screenshot too):");
+  });
+
+  test("with labels off, or nothing listed, nothing is drawn", async () => {
+    const { driver, calls } = fakeDriver({ elements: FORM, probe: {} });
+    const tool = computerTool({ driver: () => driver, labels: false });
+    const r = await tool.execute({ action: "screenshot" }, { signal: new AbortController().signal } as never);
+    expect(calls.some((c) => c.startsWith("labels"))).toBe(false);
+    expect(allText(r)).not.toContain("drawn on the screenshot");
+    const empty = setup({ probe: {} });
+    await empty.run({ action: "screenshot" });
+    expect(empty.calls.some((c) => c.startsWith("labels"))).toBe(false);
+  });
+
+  test("zoom enlarges a part around a point of the latest screenshot, with the elements in it, and clicks nothing", async () => {
+    const { run, calls } = setup({ elements: FORM, probe: {} });
+    await run({ action: "screenshot" });
+    const before = calls.length;
+    // 中心 (50, 300)，默认 320x180：截图里 (0, 210)–(320, 390)，屏幕上 (0, 420) 640x360，Email、勾选框、Submit 在里面
+    const r = await run({ action: "zoom", x: 50, y: 300 });
+    expect(r.isError).toBeFalsy();
+    expect(calls.slice(before)).toEqual(["zoom 0,420 640x360 side 1280 k 0.5 boxes 1,2,3"]);
+    expect(firstText(r)).toContain("Zoomed in on (0, 210)–(320, 390) of the latest screenshot, 2x");
+    expect(firstText(r)).toContain("numbered boxes are elements of the latest list");
+    // 不改最新的截图：之后按编号点的还是原来的列表
+    expect(firstText(await run({ action: "click", element: 3 }))).toContain('clicked left on [3] button "Submit"');
+  });
+
+  test("zoom on an element, with a size, and its errors", async () => {
+    const { run, calls } = setup({ elements: FORM, probe: {} });
+    expect(firstText(await run({ action: "zoom", x: 5, y: 5 }))).toContain("Nothing was zoomed yet");
+    await run({ action: "zoom", element: 4, width: 100 });
+    expect(calls.at(-1)).toBe("zoom 944,988 200x112 side 1280 k 0.5 boxes 4");
+    expect(firstText(await run({ action: "zoom", x: 5000, y: 5 }))).toContain("zoom needs element, or x and y");
+    expect(firstText(await run({ action: "zoom", x: 5, y: 5, width: 10 }))).toContain("at least 40");
+    expect(firstText(await run({ action: "zoom", element: 9 }))).toContain("element must be a number from the latest list");
+    const none = setup({ elements: FORM });
+    await none.run({ action: "screenshot" });
+    expect(firstText(await none.run({ action: "zoom", x: 5, y: 5 }))).toBe("zoom is not available here");
+  });
+
+  test("the approval text for zoom names what it looks at", () => {
+    expect(explainSteps({ action: "zoom", x: 10, y: 20 }, undefined)).toBe("Take an enlarged picture of the screen around (10, 20) (sent to the model provider). Nothing is clicked or typed.");
   });
 });
