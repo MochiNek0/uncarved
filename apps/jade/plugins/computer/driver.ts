@@ -122,6 +122,10 @@ export interface Driver {
   type(text: string, signal: AbortSignal): Promise<void>;
   /** 按键名（tool.ts 的 parseKeys 规范过的：ctrl、shift、alt、meta、enter、a、f5、plus……），按顺序按下、倒序松开 */
   key(keys: string[], signal: AbortSignal): Promise<void>;
+  /** 按下这些键不松开（keyUp 才松开）。目前只有 Windows 的驱动有 */
+  keyDown?(keys: string[], signal: AbortSignal): Promise<void>;
+  /** 倒序松开这些键；急停时也松开（辅助进程不拦） */
+  keyUp?(keys: string[], signal: AbortSignal): Promise<void>;
   /** notches > 0 往下滚 */
   scroll(x: number, y: number, notches: number, signal: AbortSignal): Promise<void>;
   /**
@@ -318,6 +322,8 @@ export interface HelperOptions {
   windows?: boolean;
   /** 辅助进程认得 at、baseline 命令，shot 认得标记的点 */
   probe?: boolean;
+  /** 辅助进程认得 keydown、keyup 命令 */
+  hold?: boolean;
 }
 
 const COMMAND_MS = 15_000;
@@ -353,6 +359,7 @@ const PASTE_MS = 1_500;
  *   scrollto x y top|bottom  → OK 百分比
  *   type base64              → OK
  *   key 键 键 ...            → OK
+ *   keydown 键 ... / keyup 键 ... → OK（按住、松开；keyup 急停时也做；只有 HelperOptions.hold 时才发）
  */
 export function helperDriver(opts: HelperOptions): Driver {
   let proc: { child: ChildProcess; lines: AsyncIterator<string>; stderr: () => string } | undefined;
@@ -461,6 +468,16 @@ export function helperDriver(opts: HelperOptions): Driver {
     async scroll(x, y, notches, signal) {
       await run(`scroll ${x} ${y} ${notches}`, signal);
     },
+    ...(opts.hold
+      ? {
+          async keyDown(keys: string[], signal: AbortSignal) {
+            await run(`keydown ${(opts.keyArgs ? opts.keyArgs(keys) : keys).join(" ")}`, signal);
+          },
+          async keyUp(keys: string[], signal: AbortSignal) {
+            await run(`keyup ${(opts.keyArgs ? opts.keyArgs(keys) : keys).join(" ")}`, signal);
+          },
+        }
+      : {}),
     async scrollTo(x, y, to, signal) {
       return Number((await run(`scrollto ${x} ${y} ${to}`, signal)).split(" ")[1]);
     },

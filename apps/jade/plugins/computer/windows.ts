@@ -71,6 +71,7 @@ public static class JadeComputer {
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+  [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
   [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
   [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
   [DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr h, out uint key, out byte alpha, out uint flags);
@@ -225,6 +226,15 @@ public static class JadeComputer {
     return same ? "OK" : "ERR the active window changed before typing, so nothing was typed: look at the screen, click the field again and type it";
   }
   // 前台是 jade 的窗口时只让切走：带 win 键的组合由系统处理（开始菜单、win+r），alt+tab、alt+esc 切窗口
+  static ushort[] Vks(string[] a) {
+    var vks = new ushort[a.Length - 1];
+    for (int k = 1; k < a.Length; k++) vks[k - 1] = ushort.Parse(a[k]);
+    return vks;
+  }
+  // 带上扫描码：有的游戏（DirectInput、按扫描码读键盘的）只认扫描码，只有虚拟键码时收不到
+  static INPUT KeyEvent(ushort vk, bool up) {
+    return Key(vk, (ushort)MapVirtualKey(vk, 0), (Extended(vk) ? 1u : 0u) | (up ? 2u : 0u));
+  }
   static bool SwitchesAway(ushort[] vks) {
     if (Array.IndexOf(vks, (ushort)0x5B) >= 0) return true;
     foreach (var vk in vks) if (vk != 0x12 && vk != 0x10 && vk != 0x09 && vk != 0x1B) return false;
@@ -1428,6 +1438,12 @@ public static class JadeComputer {
       return "OK " + r.Left + " " + r.Top + " " + r.Right + " " + r.Bottom + (Showing(h, true) ? "" : " h");
     }
     if (a[0] == "windows") return Windows();
+    // 松开按住的键：不看急停（急停时更要松开），也不看前台是谁（按住时换了前台窗口，也要松开）
+    if (a[0] == "keyup") {
+      var vks = Vks(a);
+      for (int k = vks.Length - 1; k >= 0; k--) Send(KeyEvent(vks[k], true));
+      return "OK";
+    }
     if (a[0] == "title") {
       var t = new StringBuilder(512);
       GetWindowText(GetForegroundWindow(), t, t.Capacity);
@@ -1529,11 +1545,17 @@ public static class JadeComputer {
         return "OK";
       }
       case "key": {
-        var vks = new ushort[a.Length - 1];
-        for (int k = 1; k < a.Length; k++) vks[k - 1] = ushort.Parse(a[k]);
+        var vks = Vks(a);
         if (Own(GetForegroundWindow()) && !SwitchesAway(vks)) return OWN_FOCUS;
-        foreach (var vk in vks) Send(Key(vk, 0, Extended(vk) ? 1u : 0u));
-        for (int k = vks.Length - 1; k >= 0; k--) Send(Key(vks[k], 0, (Extended(vks[k]) ? 1u : 0u) | 2));
+        foreach (var vk in vks) Send(KeyEvent(vk, false));
+        for (int k = vks.Length - 1; k >= 0; k--) Send(KeyEvent(vks[k], true));
+        return "OK";
+      }
+      // 按住不放（keyup 才松开）：横版游戏里一直往右走，边走边按攻击
+      case "keydown": {
+        var vks = Vks(a);
+        if (Own(GetForegroundWindow())) return OWN_FOCUS;
+        foreach (var vk in vks) Send(KeyEvent(vk, false));
         return "OK";
       }
     }
@@ -1679,6 +1701,7 @@ export function windowsDriver(): Driver {
     window: true,
     windows: true,
     probe: true,
+    hold: true,
     async start() {
       const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64");
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {

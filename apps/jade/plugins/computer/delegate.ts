@@ -161,7 +161,9 @@ export function describeSteps(input: unknown): string {
     if (i.action === "scroll" && i.to && i.element === undefined && i.x === undefined) return `scroll to ${JSON.stringify(i.to)}`;
     if (i.action === "click" || i.action === "scroll" || i.action === "move") return `${i.action} ${at(i.element, i.x, i.y)}${i.amount ? ` ${i.amount}` : ""}${i.to ? ` to ${i.to}` : ""}`;
     if (i.action === "type") return `type ${JSON.stringify(i.text ?? "")}`;
-    if (i.action === "key") return `key ${i.keys ?? ""}`;
+    if (i.action === "key") return `key ${i.keys ?? ""}${i.ms ? ` ${i.ms}ms` : ""}`;
+    if (i.action === "key_down") return `hold ${i.keys ?? ""}`;
+    if (i.action === "key_up") return `release ${i.keys ?? ""}`;
     if (i.action === "wait") return `wait ${i.ms}ms`;
     if (i.action === "window") return `window ${(i as { window?: number }).window ?? ""}`;
     return String(i.action ?? "");
@@ -169,7 +171,8 @@ export function describeSteps(input: unknown): string {
   const i = (input ?? {}) as Step & { actions?: Step[]; steps?: Step[]; code?: unknown; title?: unknown };
   if (typeof i.code === "string") return `script${typeof i.title === "string" && i.title ? ` ${JSON.stringify(i.title.slice(0, 60))}` : ""}`;
   const list = Array.isArray(i.actions) ? i.actions : Array.isArray(i.steps) ? i.steps : undefined;
-  return list ? list.map(one).join(" → ") : one(i);
+  const realtime = (i as { realtime?: unknown }).realtime === true ? " (realtime)" : "";
+  return (list ? list.map(one).join(" → ") : one(i)) + realtime;
 }
 
 export interface UseComputerOptions {

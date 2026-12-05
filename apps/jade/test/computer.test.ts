@@ -15,7 +15,7 @@ import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean } };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -51,6 +51,16 @@ function fakeDriver(opts: Opts = {}) {
     async key(vks) {
       calls.push(`key ${vks.join(",")}`);
     },
+    ...(opts.hold
+      ? {
+          async keyDown(keys: string[]) {
+            calls.push(`keydown ${keys.join(",")}`);
+          },
+          async keyUp(keys: string[], signal: AbortSignal) {
+            calls.push(`keyup ${keys.join(",")}${signal.aborted ? " (aborted signal)" : ""}`);
+          },
+        }
+      : {}),
     async scroll(x, y, n) {
       calls.push(`scroll ${x} ${y} ${n}`);
       scrolled++;
@@ -1779,5 +1789,67 @@ describe("computer tool: numbers on the screenshot and zoom", () => {
 
   test("the approval text for zoom names what it looks at", () => {
     expect(explainSteps({ action: "zoom", x: 10, y: 20 }, undefined)).toBe("Take an enlarged picture of the screen around (10, 20) (sent to the model provider). Nothing is clicked or typed.");
+  });
+});
+
+describe("computer tool: holding keys and realtime", () => {
+  test("key with ms holds the keys that long, then releases them", async () => {
+    const { run, calls } = setup({ hold: true });
+    const r = await run({ action: "key", keys: "d", ms: 30 });
+    expect(firstText(r)).toContain("Done: held d for 30 ms.");
+    expect(calls.filter((c) => c.startsWith("key"))).toEqual(["keydown d", "keyup d"]);
+    expect(firstText(await run({ action: "key", keys: "d", ms: 99999 }))).toContain("key ms (how long to hold the keys down) must be between 1 and 5000");
+  });
+
+  test("key_down keeps a key down while other steps run, and key_up releases it", async () => {
+    const { run, calls } = setup({ hold: true });
+    const r = await run({ actions: [{ action: "key_down", keys: "d" }, { action: "key", keys: "j" }, { action: "key", keys: "j" }, { action: "key_up", keys: "d" }] });
+    expect(firstText(r)).toContain("Done: holding d down, pressed j, pressed j, released d.");
+    expect(calls.filter((c) => c.startsWith("key"))).toEqual(["keydown d", "key j", "key j", "keyup d"]);
+  });
+
+  test("keys still held when the list ends are released, and the result says so", async () => {
+    const { run, calls } = setup({ hold: true });
+    const r = await run({ actions: [{ action: "key_down", keys: "shift+d" }, { action: "key", keys: "j" }] });
+    expect(firstText(r)).toContain("released shift+d (still held down at the end)");
+    expect(calls.filter((c) => c.startsWith("key")).at(-1)).toBe("keyup shift,d");
+  });
+
+  test("keys held when the user stops computer use are released anyway", async () => {
+    const { run, calls } = setup({ hold: true, stopOnType: true });
+    const r = await run({ actions: [{ action: "key_down", keys: "d" }, { action: "type", text: "x" }] });
+    expect(firstText(r)).toContain("The user stopped computer use");
+    expect(calls).toContain("keyup d");
+  });
+
+  test("without the driver's key holding, those steps fail", async () => {
+    const { run } = setup();
+    const r = await run({ action: "key_down", keys: "d" });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toContain("holding keys down is not available here");
+  });
+
+  test("realtime runs steps back to back: no settling, no change check, and wait sleeps exactly", async () => {
+    const { run, settles, calls } = setup({ hold: true, probe: {} });
+    await run({ action: "screenshot" });
+    const r = await run({ realtime: true, actions: [{ action: "key_down", keys: "d" }, { action: "wait", ms: 20 }, { action: "key", keys: "j" }, { action: "key_up", keys: "d" }] });
+    expect(firstText(r)).toContain("Done: holding d down, waited 20 ms, pressed j, released d.");
+    expect(settles).toEqual([]);
+    expect(calls.some((c) => c.startsWith("baseline"))).toBe(false);
+  });
+
+  test("in a script a held key stays down across act() calls and sleeps, and is released when the script ends", async () => {
+    const { run, calls } = setup({ hold: true });
+    const r = await run({ code: 'await act({action: "key_down", keys: "d"}); await sleep(10); await act({action: "key", keys: "j"}); return "ok";', realtime: true });
+    expect(calls.filter((c) => c.startsWith("key"))).toEqual(["keydown d", "key j", "keyup d"]);
+    expect(firstText(r)).toContain("released d (still held down at the end)");
+  });
+
+  test("the approval text says the steps run without waiting, and what is held", () => {
+    const text = explainSteps({ realtime: true, actions: [{ action: "key_down", keys: "d" }, { action: "wait", ms: 200 }, { action: "key", keys: "j", ms: 300 }] }, undefined);
+    expect(text).toContain("Right after one another, without waiting for the screen between steps:");
+    expect(text).toContain("1. hold down d (released by a key_up, or at the end of the list)");
+    expect(text).toContain("2. wait 200 ms");
+    expect(text).toContain("3. hold down j for 300 ms");
   });
 });
