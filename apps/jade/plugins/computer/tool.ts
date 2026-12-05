@@ -14,7 +14,7 @@
 // effect "external"：每次都由 jade/approval 决定要不要问用户；截图也是，它会把屏幕上的东西发给模型提供方。
 
 import type { Block, Message, Tool, ToolResult } from "uncarved";
-import { StoppedError, type Button, type Driver, type Element, type OcrLine, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
+import { StoppedError, type Button, type Driver, type Element, type Hit, type OcrLine, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 import { HINTS, type Platform } from "./platform.ts";
 import { MAX_LOG_CHARS, runScript, type ScriptHost, type ScriptResult } from "./script.ts";
 
@@ -32,6 +32,13 @@ const JPEG_QUALITY = 80;
  */
 const SETTLE_MIN_MS = 300;
 const SETTLE_MAX_MS = 1500;
+/**
+ * 点击、按键、打字之后画面一点没变时再多等这么久：网页、游戏的服务器慢，过一会儿才有反应。还是没变就告诉模型
+ * （点到了空白处、点偏了：F-Box 里点在游戏画面外的黑边上，子会话看不出点没点中，2026-12-05）
+ */
+const NO_CHANGE_MS = 1000;
+/** 做完以后要看画面变没变的动作 */
+const WATCHED = new Set(["click", "drag", "key", "type"]);
 const MAX_WAIT_MS = 10_000;
 const MAX_STEPS = 20;
 /** 长按最多按住这么久 */
@@ -260,7 +267,8 @@ interface Op {
   /** 换了前台窗口：之后不再按旧列表的编号点 */
   switches?: boolean;
   /** start：这次调用开始时的前台窗口（wait 只认它以外的新窗口） */
-  run: (d: Driver, at: (s: Step) => Promise<Point>, signal: AbortSignal, start?: number) => Promise<string>;
+  /** at 的 probe：查这一点上是什么（点击、拖动的起点），之后的截图上画红圈标出来 */
+  run: (d: Driver, at: (s: Step, probe?: boolean) => Promise<Point>, signal: AbortSignal, start?: number) => Promise<string>;
 }
 
 /** 一步没做成，但屏幕可能已经变了（下拉框开着）：后面的步骤不做，照样截图交回 */
@@ -327,11 +335,13 @@ interface Point {
   x: number;
   y: number;
   label: string;
+  /** 列表里这一点上的控件类型（按编号的那个，按坐标时落在的那个） */
+  role?: string;
 }
 
 /** 最近一次截图，连同那时前台窗口的标题和控件 */
 /** ocr：列表里有从屏幕上读的字，system 是系统的 OCR 读的，model 是模型看图读的 */
-export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect };
+export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect & { hidden?: true } };
 
 /**
  * 前台窗口在截图里的范围（截图坐标，裁到截图以内）；窗口差不多铺满截图（最大化，只空出任务栏）或者不知道时 undefined。
@@ -349,8 +359,33 @@ export function windowInShot(l: Pick<Look, "window" | "width" | "height" | "shot
 
 /** 列表开头一句：窗口只占截图的这一块 */
 export function windowNote(l: Look): string | undefined {
+  // 前台窗口画面上没有了（藏到了托盘、透明、被挡住）：截图上是别的窗口和桌面，列表里它的控件点下去点的是别的东西
+  if (l.window?.hidden) return HIDDEN_NOTE;
   const r = windowInShot(l);
   return r && `The active window covers only (${r.x1}, ${r.y1})–(${r.x2}, ${r.y2}) of the screenshot; points outside that are on other windows.`;
+}
+
+export const HIDDEN_NOTE =
+  "The active window does not show on screen (the program may have hidden itself, for example to the notification area, or something covers it): " +
+  "the screenshot shows other windows or the desktop, and clicking its elements below would click whatever is there instead. " +
+  "Bring it back first: switch to it with a window step, or find its icon in the taskbar or the notification area.";
+
+/**
+ * at() 查到的说给模型听：这一点上的控件（和说法里已有的一样时不重复），不在前台窗口上时是哪个窗口，导出给测试。
+ * 按编号点时编号的中心可能被弹出来的东西挡住，按坐标点时列表里可能根本没有那一块：点之前查一下，说出点到的到底是什么
+ */
+export function hitNote(hit: Hit, label: string): string {
+  const parts: string[] = [];
+  const e = hit.element;
+  if (e) {
+    const said = `${e.role}${e.name ? ` ${JSON.stringify(e.name.slice(0, 60))}` : ""}`;
+    if (!label.includes(said)) parts.push(`under it: ${said}`);
+  }
+  if (!hit.active) {
+    const t = hit.title.trim();
+    parts.push(hit.app || t ? `that point is on ${hit.app || "?"}${t ? ` ${JSON.stringify(t.slice(0, 60))}` : ""}, not the active window` : "that point is not on the active window");
+  }
+  return parts.length ? ` (${parts.join("; ")})` : "";
 }
 
 /** 窗口列表那段文字的开头 */
@@ -364,7 +399,7 @@ export function describeWindows(ws: readonly WindowInfo[]): string {
   if (!ws.length) return "No other windows are open.";
   const rows = ws.map((w, i) => {
     const t = w.title.length > 100 ? `${w.title.slice(0, 100)}…` : w.title;
-    const flags = [w.active ? "active" : "", w.minimized ? "minimized" : ""].filter(Boolean);
+    const flags = [w.active ? "active" : "", w.minimized ? "minimized" : "", w.hidden ? "not showing on screen" : ""].filter(Boolean);
     return `window ${i + 1}: ${w.app || "?"} ${JSON.stringify(t)}${flags.length ? ` (${flags.join(", ")})` : ""}`;
   });
   return `${WINDOWS_HEAD} (bring one to the front with {"action": "window", "window": <number>}):\n${rows.join("\n")}`;
@@ -598,6 +633,14 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
             if (err instanceof StoppedError || signal.aborted) throw err;
             throw new StepFailed(err instanceof Error ? err.message : String(err));
           }
+          // 换到前台了，画面上却没有（程序把自己藏到了托盘：F-Box 按 esc 以后还是前台窗口，屏幕上只剩桌面，2026-12-05）
+          const now = d.window ? await d.window(signal).catch((err) => (err instanceof StoppedError ? Promise.reject(err) : undefined)) : undefined;
+          if (now?.hidden) {
+            throw new StepFailed(
+              `window ${n} ${JSON.stringify(w.title.slice(0, 60))} is in front but does not show on screen: the program may have hidden itself (for example to the notification area). ` +
+                "Look for its icon in the taskbar or the notification area (the ^ next to the clock) and click it to bring the window back",
+            );
+          }
           return `brought window ${n} ${JSON.stringify(w.title.slice(0, 60))} to the front`;
         },
       };
@@ -618,7 +661,7 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
       return {
         needsPoint: true,
         run: async (d, at, signal) => {
-          const p = await at(s);
+          const p = await at(s, true);
           await d.click(p.x, p.y, button, clicks, signal, hold);
           return hold ? `held ${button} for ${hold} ms ${p.label}` : `clicked ${button}${clicks > 1 ? ` x${clicks}` : ""} ${p.label}`;
         },
@@ -640,7 +683,7 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
       return {
         needsPoint: true,
         run: async (d, at, signal) => {
-          const from = await at(s);
+          const from = await at(s, true);
           const to = await at(dragEnd(s));
           await d.drag(from.x, from.y, to.x, to.y, button, signal);
           return `dragged ${from.label.replace(/^(on|at) /, "from ")} ${to.label.replace(/^(on|at) /, "to ")}`;
@@ -1010,6 +1053,10 @@ interface RunState {
   relook: string;
   /** 那张截图之后换过前台窗口：旧列表的编号是另一个窗口的，不再按编号点 */
   switched?: boolean;
+  /** 最后一次点击（拖动的起点）点在哪里，屏幕坐标：之后的截图上画红圈 */
+  mark?: { x: number; y: number };
+  /** 那一点上的控件类型（at() 查到的）：点在输入框里画面没变，是光标本来就在那里，不是点空了 */
+  markRole?: string;
 }
 
 /** 按 view 检查每一步要点的地方（编号、坐标）；不对时返回错误 */
@@ -1045,7 +1092,24 @@ async function perform(
   signal: AbortSignal,
   reread: (signal: AbortSignal) => Promise<Element[] | undefined>,
 ): Promise<void> {
-  const at = async (s: Step): Promise<Point> => {
+  const at = async (s: Step, probe = false): Promise<Point> => {
+    const p = await locate(s);
+    if (!probe) return p;
+    state.mark = { x: p.x, y: p.y };
+    state.markRole = p.role;
+    if (!d.at) return p;
+    let hit: Hit;
+    try {
+      hit = await d.at(p.x, p.y, signal);
+    } catch (err) {
+      if (err instanceof StoppedError) throw err;
+      signal.throwIfAborted();
+      return p;
+    }
+    state.markRole = hit.element?.role ?? p.role;
+    return { ...p, label: p.label + hitNote(hit, p.label) };
+  };
+  const locate = async (s: Step): Promise<Point> => {
     if (s.element !== undefined && state.switched) {
       throw new StepFailed(`another window was brought to the front after the element list you used, so element [${s.element}] is not in it; it was not clicked. ${state.relook}`);
     }
@@ -1065,7 +1129,7 @@ async function perform(
           e = found;
         }
       }
-      return { x: Math.round(e.x + e.width / 2), y: Math.round(e.y + e.height / 2), label };
+      return { x: Math.round(e.x + e.width / 2), y: Math.round(e.y + e.height / 2), label, role: e.role };
     }
     const x = (screen!.left ?? 0) + Math.round((s.x! * screen!.width) / screen!.shotWidth);
     const y = (screen!.top ?? 0) + Math.round((s.y! * screen!.height) / screen!.shotHeight);
@@ -1073,13 +1137,17 @@ async function perform(
     const under = screen!.elements
       .filter((e) => !e.ocr && e.x <= x && x < e.x + e.width && e.y <= y && y < e.y + e.height)
       .sort((a, b) => a.width * a.height - b.width * b.height)[0];
-    return { x, y, label: `at (${s.x}, ${s.y})${under ? ` on ${named(under)}` : ""}` };
+    return { x, y, label: `at (${s.x}, ${s.y})${under ? ` on ${named(under)}` : ""}`, ...(under ? { role: under.role } : {}) };
   };
   const start = ops.some((o) => o.settles) ? await d.foreground(signal).catch(() => undefined) : undefined;
   for (const [i, op] of ops.entries()) {
+    // 做之前记下画面，做完看变没变（wait、换窗口这些自己等的不看）
+    const watch = !op.settles && !op.switches && WATCHED.has(steps[i]!.action ?? "") && d.baseline ? d.baseline : undefined;
+    if (watch) await quietly(watch(signal), signal);
     try {
       done.push(await op.run(d, at, signal, start));
     } catch (err) {
+      if (watch) await quietly(watch(signal, true), signal);
       // 驱动拒绝点到 jade 自己的窗口上：多半是按截图估的坐标在没最大化的窗口外面，说出窗口的范围，并交回一张新截图
       const outside = screen && err instanceof Error && !(err instanceof StoppedError) && err.message.includes("jade runs in") && outsideWindow(steps[i]!, screen);
       if (outside) throw new StepFailed(`${err.message}. ${outside}`);
@@ -1088,7 +1156,45 @@ async function perform(
     state.moved = true;
     if (steps[i]!.action === "scroll") state.scrolled = true;
     if (op.switches) state.switched = true;
-    if (!op.settles) await settle(d, SETTLE_MIN_MS, SETTLE_MAX_MS, false, signal);
+    if (op.settles) continue;
+    let r = await settle(d, SETTLE_MIN_MS, SETTLE_MAX_MS, false, signal);
+    if (!watch) continue;
+    let ms = r.ms;
+    // 一点没变：慢的界面过一会儿才有反应，再等一会儿（变了就停）
+    if (r.sinceBaseline === false) {
+      r = await settle(d, 0, NO_CHANGE_MS, true, signal, 0);
+      ms += r.ms;
+    }
+    await quietly(watch(signal, true), signal);
+    if (r.sinceBaseline === false) done[done.length - 1] += ` ${unchanged(steps[i]!.action!, ms, state.markRole)}`;
+  }
+}
+
+const TEXT_ROLES = new Set(["edit", "document", "combobox"]);
+
+/** 截图上画了红圈时的说明 */
+function ringNote(d: Driver, state: RunState): string {
+  return d.marks && state.mark ? " The red ring in the screenshot marks where the last click was." : "";
+}
+
+/** 画面一点没变时接在这一步的说法后面 */
+function unchanged(action: string, ms: number, role?: string): string {
+  const s = (ms / 1000).toFixed(1);
+  // 点进已经有光标的输入框：光标没挪，画面当然不变（没有焦点的输入框点了会出光标、边框变色，算变了）
+  if (action === "click" && role && TEXT_ROLES.has(role)) return `(the screen did not change within ${s} s: the text cursor was already in this field and stayed where it was)`;
+  if (action === "click" || action === "drag") {
+    return `(the screen did not change within ${s} s: it probably landed on nothing, or missed what you aimed at; the red ring in the screenshot marks where it was)`;
+  }
+  return `(the screen did not change within ${s} s: the window may not have taken the ${action === "type" ? "text" : "keys"})`;
+}
+
+/** 辅助的命令（记下画面）出错不影响这一步：急停、取消照常停 */
+async function quietly(p: Promise<unknown>, signal: AbortSignal): Promise<void> {
+  try {
+    await p;
+  } catch (err) {
+    if (err instanceof StoppedError) throw err;
+    signal.throwIfAborted();
   }
 }
 
@@ -1249,13 +1355,14 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
   };
 
   /** 截图，再读前台窗口的控件；读不到控件不影响截图，只是这次没有列表 */
-  async function look(d: Driver, signal: AbortSignal): Promise<Look> {
+  /** mark：在截图上标出上一次点在哪里（屏幕坐标） */
+  async function look(d: Driver, signal: AbortSignal, mark?: { x: number; y: number }): Promise<Look> {
     let screen: Screen;
     let elements: Element[] = [];
     let title: string | undefined;
     const started = Date.now();
     for (;;) {
-      screen = await d.screenshot(MAX_SIDE, signal, JPEG_QUALITY);
+      screen = await d.screenshot(MAX_SIDE, signal, JPEG_QUALITY, mark);
       elements = [];
       try {
         title = (await d.title(signal)).trim() || undefined;
@@ -1683,8 +1790,10 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
 
       const d = opts.driver();
       const done: string[] = [];
+      const view = tracking ? seen : last;
+      // 模型看的截图之后屏幕有没有可能变过：同一次回复里前面的调用已经跑过（last 换了）
+      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below" };
       try {
-        const view = tracking ? seen : last;
         if (ops.some((o) => o.needsPoint)) {
           if (!view) {
             last = await look(d, signal);
@@ -1693,13 +1802,11 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           const bad = checkPoints(steps, ops, view, "latest list", "latest screenshot");
           if (bad) return { content: bad, isError: true };
         }
-        // 模型看的截图之后屏幕有没有可能变过：同一次回复里前面的调用已经跑过（last 换了）
-        const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below" };
         // 同一次回复里前面的调用已经跑过时（moved），这几个调用合起来不是单步，不提醒
         const oneStep = !state.moved && steps.length === 1 && NOTE_AFTER.has(steps[0]!.action ?? "");
         await perform(d, steps, ops, view, state, done, signal, reread);
-        last = await look(d, signal);
-        const result = shown(done.length ? `Done: ${done.join(", ")}.` : "Screenshot.", last);
+        last = await look(d, signal, state.mark);
+        const result = shown(`${done.length ? `Done: ${done.join(", ")}.` : "Screenshot."}${ringNote(d, state)}`, last);
         // 提醒是这里写的，不是屏幕上的内容
         const note: Block = { kind: "text", text: ONE_STEP_NOTE, origin: { by: "tool", name: "computer" }, trust: "trusted" };
         if (readAfter) {
@@ -1712,10 +1819,10 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         signal.throwIfAborted();
         const so = done.length ? ` Done before that: ${done.join(", ")}.` : "";
         if (err instanceof StepFailed) {
-          last = await look(d, signal);
+          last = await look(d, signal, state.mark);
           const before = done.length ? `Done: ${done.join(", ")}. ` : "";
           const rest = done.length + 1 < ops.length ? " The steps after it were not run." : "";
-          return { content: shown(`${before}Step ${done.length + 1} failed: ${err.message}.${rest}`, last), isError: true };
+          return { content: shown(`${before}Step ${done.length + 1} failed: ${err.message}.${rest}${ringNote(d, state)}`, last), isError: true };
         }
         if (err instanceof StoppedError) {
           return {

@@ -35,6 +35,22 @@ export interface Settled {
   /** false：等满了还在变 */
   stable: boolean;
   changed: boolean;
+  /**
+   * 和 baseline() 记下的那一屏比，前台窗口有没有变（窗口换了、挪了，或有一点像素变了；比 changed 灵敏，闪烁的光标也算变）。
+   * 驱动有 baseline、调过而且没 off 时才有
+   */
+  sinceBaseline?: boolean;
+}
+
+/** at() 查到的：屏幕上这一点在谁上面 */
+export interface Hit {
+  /** 这一点所在的顶层窗口是前台窗口 */
+  active: boolean;
+  /** 那个顶层窗口的程序和标题（没有窗口时是空的） */
+  app: string;
+  title: string;
+  /** 这一点上最里面的控件（UI Automation 等读得到时；没名字的面板、窗口本身不算） */
+  element?: { role: string; name: string };
 }
 
 /** 前台窗口里的一个控件；位置的单位同点击的坐标 */
@@ -66,8 +82,20 @@ export interface Element {
 }
 
 export interface Driver {
-  /** quality 给了就是这个质量（1–100）的 JPEG，没给是 PNG */
-  screenshot(maxSide: number, signal: AbortSignal, quality?: number): Promise<Screen>;
+  /**
+   * quality 给了就是这个质量（1–100）的 JPEG，没给是 PNG。
+   * mark：在图上这一点（单位同点击的坐标）画一个红圈，标出上一次点在了哪里；驱动的 marks 为 true 时才画
+   */
+  screenshot(maxSide: number, signal: AbortSignal, quality?: number, mark?: { x: number; y: number }): Promise<Screen>;
+  /** screenshot 认得 mark */
+  readonly marks?: boolean;
+  /**
+   * 屏幕上这一点在哪个窗口、哪个控件上（点之前查：模型估的坐标、编号的中心被弹出的东西挡住时，当场说出点到的是什么）。
+   * 目前只有 Windows 的驱动有
+   */
+  at?(x: number, y: number, signal: AbortSignal): Promise<Hit>;
+  /** 记下前台窗口现在的样子：之后的 settle 的 sinceBaseline 和它比，直到 off（不再比）或下一次 baseline。目前只有 Windows 的驱动有 */
+  baseline?(signal: AbortSignal, off?: boolean): Promise<void>;
   /** holdMs 给了就是按住这么久再松开（长按），count 不看 */
   click(x: number, y: number, button: Button, count: number, signal: AbortSignal, holdMs?: number): Promise<void>;
   /** 把鼠标移到这里，不点（悬停） */
@@ -127,7 +155,7 @@ export interface Driver {
    * 前台窗口看得见的范围（不含 Windows 10 起窗口四周看不见的拖动边框），按虚拟桌面的物理像素；没有前台窗口时 undefined。
    * 窗口没铺满屏幕时告诉模型它在截图里的哪一块，免得按截图估的坐标点到窗口外面。三个驱动都有（macOS 按点，Linux 含窗口管理器的边框、不含 GTK 窗口的阴影）
    */
-  window?(signal: AbortSignal): Promise<Rect | undefined>;
+  window?(signal: AbortSignal): Promise<(Rect & { hidden?: true }) | undefined>;
   /**
    * 这一点上是网页的 <select> 时直接选上名字是 option 的那项（Chrome 的下拉弹出框不在网页里，点开了也读不到选项）：
    * handled 为 false 时不是 <select>，照常点开再找；error 是找不到这一项。只有接上浏览器扩展时有（browser.ts）
@@ -153,6 +181,11 @@ export interface WindowInfo {
   minimized: boolean;
   /** 是前台窗口 */
   active: boolean;
+  /**
+   * 没最小化，屏幕上却看不见：全透明、在所有显示器外面、大小是 0；前台窗口还包括被别的窗口整个挡住（程序把自己藏到托盘时常这样：
+   * 窗口还在、还是前台，画面上已经没有了）。只有 Windows 的驱动标
+   */
+  hidden?: boolean;
 }
 
 /** 屏幕上的一块：虚拟桌面的物理像素 */
@@ -266,6 +299,8 @@ export interface HelperOptions {
   window?: boolean;
   /** 辅助进程认得 windows、activate 命令 */
   windows?: boolean;
+  /** 辅助进程认得 at、baseline 命令，shot 认得标记的点 */
+  probe?: boolean;
 }
 
 const COMMAND_MS = 15_000;
@@ -280,17 +315,20 @@ const PASTE_MS = 1_500;
 /**
  * 按行协议的驱动。辅助进程先回一行 READY，之后每收一行命令回一行：
  * OK ...、ERR 原因，或者 STOP（急停：鼠标在左上角，没执行）。命令：
- *   shot 长边 质量           → OK 宽 高 缩小后的宽 高 左 上 base64 [截图用的方法]
+ *   shot 长边 质量 [x y]     → OK 宽 高 缩小后的宽 高 左 上 base64 [截图用的方法]（x y：在这一点画红圈，只有 HelperOptions.probe 时才发）
  *   elements 最多几个 [1]    → OK 控件 控件 ...（见 parseElements；1：标出网页里的，只有 Windows）
  *   texts 最多几个字符       → OK base64 base64 ...（只有 HelperOptions.texts 时才发）
  *   page 最多几个字符        → OK 截断了(1|0) base64 大图几张 base64(展开按钮：名字\t前面的文字，一行一个) base64(链接：名字\t网址，一行一个) base64(大图：名字\t前面的文字，一行一个) 没滚到底(1|0|-)，没有能读的东西时 OK（只有 HelperOptions.page 时才发）
  *   reveal base64(文字) [base64(after)] → OK base64(找到的名字) 类型 同档的个数 看得见(1|0) base64(每个前面的文字，一行一个)，找不到时 ERR（只有 HelperOptions.reveal 时才发）
  *   ocr 最多几个字符         → OK x|y|w|h|base64|指纹 ...（只有 HelperOptions.ocr 时才发，见 parseOcr）
  *   crops x,y,w,h,编号;...   → OK base64(PNG) ...（同上）
- *   settle 最少 最多 0|1 避开的窗口 → OK 毫秒 停下来(1|0) 变过(1|0)
+ *   settle 最少 最多 0|1 避开的窗口 → OK 毫秒 停下来(1|0) 变过(1|0) [和 baseline 比变过(1|0)]
+ *   baseline [off]           → OK（记下前台窗口的样子，之后 settle 的回复里多一项，off 时不再比；只有 HelperOptions.probe 时才发）
+ *   at x y                   → OK 标记 base64(程序) base64(标题) 类型 base64(控件名)；标记里 a 是前台窗口，没有控件时类型是 -（同上）
  *   fg                       → OK 前台窗口的编号
  *   title                    → OK base64
- *   windows                  → OK 窗口 窗口 ...，每个是 句柄,标记,base64(程序),base64(标题)；标记里 m 最小化、a 前台（只有 HelperOptions.windows 时才发）
+ *   windows                  → OK 窗口 窗口 ...，每个是 句柄,标记,base64(程序),base64(标题)；标记里 m 最小化、a 前台、h 看不见（只有 HelperOptions.windows 时才发）
+ *   window                   → OK 左 上 右 下 [h]（h：前台窗口在屏幕上看不见），没有前台窗口时 OK
  *   activate 句柄            → OK，换不过去时 ERR（同上）
  *   click x y 按钮 次数 [按住毫秒] / move x y / drag x1 y1 x2 y2 按钮 / scroll x y 格数 → OK
  *   scrollto x y top|bottom  → OK 百分比
@@ -377,9 +415,11 @@ export function helperDriver(opts: HelperOptions): Driver {
   }
 
   return {
-    async screenshot(maxSide, signal, quality) {
+    ...(opts.probe ? { marks: true } : {}),
+    async screenshot(maxSide, signal, quality, mark) {
       const q = quality ? Math.min(100, Math.max(1, Math.round(quality))) : 0;
-      const [, w, h, sw, sh, left, top, data, via] = (await run(`shot ${maxSide} ${q}`, signal)).split(" ");
+      const at = opts.probe && mark ? ` ${Math.round(mark.x)} ${Math.round(mark.y)}` : "";
+      const [, w, h, sw, sh, left, top, data, via] = (await run(`shot ${maxSide} ${q}${at}`, signal)).split(" ");
       return { data: Buffer.from(data!, "base64"), mediaType: q ? "image/jpeg" : "image/png", width: +w!, height: +h!, left: +left!, top: +top!, shotWidth: +sw!, shotHeight: +sh!, ...(via ? { via } : {}) };
     },
     async click(x, y, button, count, signal, holdMs) {
@@ -409,8 +449,8 @@ export function helperDriver(opts: HelperOptions): Driver {
       return Number((await run("fg", signal)).split(" ")[1]);
     },
     async settle(minMs, maxMs, change, signal, avoid) {
-      const [, ms, stable, changed] = (await run(`settle ${Math.round(minMs)} ${Math.round(maxMs)} ${change ? 1 : 0} ${avoid ?? 0}`, signal)).split(" ");
-      return { ms: +ms!, stable: stable === "1", changed: changed === "1" };
+      const [, ms, stable, changed, since] = (await run(`settle ${Math.round(minMs)} ${Math.round(maxMs)} ${change ? 1 : 0} ${avoid ?? 0}`, signal)).split(" ");
+      return { ms: +ms!, stable: stable === "1", changed: changed === "1", ...(since === "1" || since === "0" ? { sinceBaseline: since === "1" } : {}) };
     },
     async title(signal) {
       return Buffer.from((await run("title", signal)).split(" ")[1] ?? "", "base64").toString("utf8");
@@ -486,9 +526,11 @@ export function helperDriver(opts: HelperOptions): Driver {
     ...(opts.window
       ? {
           async window(signal: AbortSignal) {
-            // OK 左 上 右 下；没有前台窗口时只有 OK
-            const [l, t, r, b] = (await run("window", signal)).split(" ").slice(1).map(Number);
-            return l === undefined || t === undefined || r === undefined || b === undefined || r <= l || b <= t ? undefined : { x: l, y: t, width: r - l, height: b - t };
+            // OK 左 上 右 下 [h]；没有前台窗口时只有 OK
+            const parts = (await run("window", signal)).split(" ").slice(1);
+            const [l, t, r, b] = parts.slice(0, 4).map(Number);
+            if (l === undefined || t === undefined || r === undefined || b === undefined || r <= l || b <= t) return undefined;
+            return { x: l, y: t, width: r - l, height: b - t, ...(parts[4] === "h" ? { hidden: true as const } : {}) };
           },
         }
       : {}),
@@ -502,8 +544,26 @@ export function helperDriver(opts: HelperOptions): Driver {
           },
         }
       : {}),
+    ...(opts.probe
+      ? {
+          async at(x: number, y: number, signal: AbortSignal) {
+            return parseHit(await run(`at ${Math.round(x)} ${Math.round(y)}`, signal));
+          },
+          async baseline(signal: AbortSignal, off?: boolean) {
+            await run(off ? "baseline off" : "baseline", signal);
+          },
+        }
+      : {}),
     close: kill,
   };
+}
+
+/** at 命令的回复，导出给测试 */
+export function parseHit(line: string): Hit {
+  const b64 = (t: string | undefined) => Buffer.from(t ?? "", "base64").toString("utf8");
+  const [, flags = "", app, title, role, name] = line.split(" ");
+  const element = role && role !== "-" ? { role, name: b64(name).trim() } : undefined;
+  return { active: flags.includes("a"), app: b64(app), title: b64(title), ...(element ? { element } : {}) };
 }
 
 /** windows 命令的回复，导出给测试 */
@@ -515,6 +575,8 @@ export function parseWindows(line: string): WindowInfo[] {
     .flatMap((w) => {
       const [id, flags = "", app, title] = w.split(",");
       const n = Number(id);
-      return Number.isFinite(n) && n !== 0 ? [{ id: n, title: b64(title), app: b64(app), minimized: flags.includes("m"), active: flags.includes("a") }] : [];
+      return Number.isFinite(n) && n !== 0
+        ? [{ id: n, title: b64(title), app: b64(app), minimized: flags.includes("m"), active: flags.includes("a"), ...(flags.includes("h") ? { hidden: true } : {}) }]
+        : [];
     });
 }

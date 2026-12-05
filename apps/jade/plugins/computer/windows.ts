@@ -70,6 +70,10 @@ public static class JadeComputer {
   [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+  [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
+  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
+  [DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr h, out uint key, out byte alpha, out uint flags);
   [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
   [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] static extern int GetWindowLong(IntPtr h, int i);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int max);
@@ -81,6 +85,9 @@ public static class JadeComputer {
   [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
 
   struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)] struct GUITHREADINFO {
+    public int cbSize; public uint flags; public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; public RECT rcCaret;
+  }
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct PROCESSENTRY32 {
     public uint dwSize, cntUsage, th32ProcessID; public IntPtr th32DefaultHeapID; public uint th32ModuleID, cntThreads, th32ParentProcessID;
     public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile;
@@ -261,7 +268,8 @@ public static class JadeComputer {
 
   static ImageCodecInfo jpeg;
   // 截前台窗口所在的显示器。回复 "OK 宽 高 缩小后的宽 高 左 上 base64"，左、上是这块显示器在虚拟桌面里的位置
-  static string Shot(int maxSide, int quality) {
+  // mx、my（虚拟桌面的物理像素）给了时在缩小后的图上画一个红圈（外面一圈白边，深色、浅色的底上都看得见），圈里空着，不挡住点到的东西
+  static string Shot(int maxSide, int quality, int mx = int.MinValue, int my = int.MinValue) {
     var m = ActiveMonitor();
     int w = m.Right - m.Left, h = m.Bottom - m.Top;
     using (var full = new Bitmap(w, h, PixelFormat.Format24bppRgb)) {
@@ -273,6 +281,18 @@ public static class JadeComputer {
         using (var g = Graphics.FromImage(small)) {
           g.InterpolationMode = InterpolationMode.HighQualityBicubic;
           g.DrawImage(full, 0, 0, sw, sh);
+          if (mx != int.MinValue && mx >= m.Left && mx < m.Right && my >= m.Top && my < m.Bottom) {
+            float cx = (float)((mx - m.Left) * s), cy = (float)((my - m.Top) * s), r = 11f;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var white = new Pen(Color.White, 4f))
+            using (var red = new Pen(Color.FromArgb(255, 0, 48), 2f)) {
+              foreach (var pen in new[] { white, red }) {
+                g.DrawEllipse(pen, cx - r, cy - r, 2 * r, 2 * r);
+                g.DrawLine(pen, cx - r - 6, cy, cx - r - 1, cy); g.DrawLine(pen, cx + r + 1, cy, cx + r + 6, cy);
+                g.DrawLine(pen, cx, cy - r - 6, cx, cy - r - 1); g.DrawLine(pen, cx, cy + r + 1, cx, cy + r + 6);
+              }
+            }
+          }
         }
         if (quality <= 0) small.Save(ms, ImageFormat.Png);
         else {
@@ -320,6 +340,147 @@ public static class JadeComputer {
     for (int k = 0; k < FP_W * FP_H; k++) if (Math.Abs(a[k] - b[k]) > 12 && ++changed > 2) return false;
     return true;
   }
+
+  // 一步之后屏幕变没变（baseline 命令记下，settle 回复里比）：要灵敏，不能把变了的说成没变（模型会以为没点中，再点一次）。
+  // Fingerprint 是缩小的图，缩小只取几个像素，一个勾选框、一行字变了也可能看不出，所以这里前台窗口按 EX_W x EX_H 格
+  // 求每格所有像素的平均灰度，差 EX_DIFF 以上算变了。一直在动的地方（游戏里飘的气球、视频、转圈）不算：
+  // 记的时候隔 NOISE_MS 看两次，两次就不一样的格是 noise，之后不看；动的地方太多（全屏视频）时不比，settle 不回这一项
+  const int EX_W = 128, EX_H = 72, EX_DIFF = 6, NOISE_MS = 120;
+  const double NOISE_MAX = 0.3;
+  static byte[] Exact() {
+    var v = Desktop();
+    RECT r;
+    IntPtr h = GetForegroundWindow();
+    if (h == IntPtr.Zero || !GetWindowRect(h, out r)) r = ActiveMonitor();
+    int x = Math.Max(v.Left, r.Left), y = Math.Max(v.Top, r.Top), w = Math.Min(v.Right, r.Right) - x, hh = Math.Min(v.Bottom, r.Bottom) - y;
+    if (w < 2 || hh < 2) { var m = ActiveMonitor(); x = m.Left; y = m.Top; w = m.Right - m.Left; hh = m.Bottom - m.Top; }
+    var sum = new long[EX_W * EX_H];
+    var cnt = new int[EX_W * EX_H];
+    using (var full = new Bitmap(w, hh, PixelFormat.Format24bppRgb)) {
+      using (var g = Graphics.FromImage(full)) g.CopyFromScreen(x, y, 0, 0, new Size(w, hh));
+      var d = full.LockBits(new Rectangle(0, 0, w, hh), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+      var row = new byte[d.Stride];
+      var cx = new int[w];
+      for (int i = 0; i < w; i++) cx[i] = (int)((long)i * EX_W / w);
+      for (int j = 0; j < hh; j++) {
+        Marshal.Copy(d.Scan0 + j * d.Stride, row, 0, d.Stride);
+        int cy = (int)((long)j * EX_H / hh) * EX_W;
+        for (int i = 0; i < w; i++) { int k = cy + cx[i]; sum[k] += row[i * 3] + 2 * row[i * 3 + 1] + row[i * 3 + 2]; cnt[k]++; }
+      }
+      full.UnlockBits(d);
+    }
+    var fp = new byte[EX_W * EX_H + 16];
+    for (int k = 0; k < EX_W * EX_H; k++) fp[k] = cnt[k] == 0 ? (byte)0 : (byte)(sum[k] / (4L * cnt[k]));
+    BitConverter.GetBytes(x).CopyTo(fp, EX_W * EX_H); BitConverter.GetBytes(y).CopyTo(fp, EX_W * EX_H + 4);
+    BitConverter.GetBytes(w).CopyTo(fp, EX_W * EX_H + 8); BitConverter.GetBytes(hh).CopyTo(fp, EX_W * EX_H + 12);
+    return fp;
+  }
+  static bool Differs(byte[] a, byte[] b, bool[] noise) {
+    for (int k = EX_W * EX_H; k < a.Length; k++) if (a[k] != b[k]) return true;
+    for (int k = 0; k < EX_W * EX_H; k++) if (!noise[k] && Math.Abs(a[k] - b[k]) >= EX_DIFF) return true;
+    return false;
+  }
+  static byte[] baseFp;
+  static bool[] baseNoise;
+  static string baseCaret;
+  // 前台窗口的光标在哪（屏幕坐标）；没有时是空的。点进输入框、按方向键，画面上只是光标挪了（光标那几格算 noise），
+  // 不能说成"没变"：光标换了地方就算变了
+  static string Caret() {
+    uint pid;
+    var gi = new GUITHREADINFO { cbSize = Marshal.SizeOf(typeof(GUITHREADINFO)) };
+    if (!GetGUIThreadInfo(GetWindowThreadProcessId(GetForegroundWindow(), out pid), ref gi) || gi.hwndCaret == IntPtr.Zero) return "";
+    var p = new POINT { X = gi.rcCaret.Left, Y = gi.rcCaret.Top };
+    ClientToScreen(gi.hwndCaret, ref p);
+    return gi.hwndCaret.ToInt64() + "," + p.X + "," + p.Y + "," + (gi.rcCaret.Bottom - gi.rcCaret.Top);
+  }
+  // off：不再比（这一步看完了），settle 不用每次多截一张
+  static string Baseline(bool off) {
+    baseFp = null;
+    if (off) return "OK";
+    var a = Exact();
+    Thread.Sleep(NOISE_MS);
+    var b = Exact();
+    for (int k = EX_W * EX_H; k < a.Length; k++) if (a[k] != b[k]) return "OK";
+    var noise = new bool[EX_W * EX_H];
+    int n = 0;
+    for (int k = 0; k < EX_W * EX_H; k++) if (noise[k] = Math.Abs(a[k] - b[k]) >= EX_DIFF) n++;
+    // 闪烁的光标：两次看可能正好都亮着，不算 noise，之后一灭就成了"变了"（编辑器、输入框里永远说变了）。系统知道光标在哪就把那几格也算 noise
+    uint pid;
+    var gi = new GUITHREADINFO { cbSize = Marshal.SizeOf(typeof(GUITHREADINFO)) };
+    if (GetGUIThreadInfo(GetWindowThreadProcessId(GetForegroundWindow(), out pid), ref gi) && gi.hwndCaret != IntPtr.Zero) {
+      var p1 = new POINT { X = gi.rcCaret.Left, Y = gi.rcCaret.Top };
+      var p2 = new POINT { X = gi.rcCaret.Right, Y = gi.rcCaret.Bottom };
+      ClientToScreen(gi.hwndCaret, ref p1); ClientToScreen(gi.hwndCaret, ref p2);
+      int bx = BitConverter.ToInt32(b, EX_W * EX_H), by = BitConverter.ToInt32(b, EX_W * EX_H + 4), bw = BitConverter.ToInt32(b, EX_W * EX_H + 8), bh = BitConverter.ToInt32(b, EX_W * EX_H + 12);
+      if (bw > 0 && bh > 0) {
+        int i1 = Math.Max(0, (int)((long)(p1.X - bx) * EX_W / bw) - 1), i2 = Math.Min(EX_W - 1, (int)((long)(p2.X - bx) * EX_W / bw) + 1);
+        int j1 = Math.Max(0, (int)((long)(p1.Y - by) * EX_H / bh) - 1), j2 = Math.Min(EX_H - 1, (int)((long)(p2.Y - by) * EX_H / bh) + 1);
+        for (int j = j1; j <= j2; j++) for (int i = i1; i <= i2; i++) noise[j * EX_W + i] = true;
+      }
+    }
+    if (n > NOISE_MAX * EX_W * EX_H) return "OK";
+    baseFp = b; baseNoise = noise; baseCaret = Caret();
+    return "OK";
+  }
+
+  // 窗口在屏幕上看不看得见：可见、没最小化、没被 DWM 藏起来、不是全透明、有一块在显示器里。
+  // covered 时还要它身上的五个点里至少有一个点到的是它自己（或它的弹出窗口）：程序把自己藏到托盘时，有的窗口还在、还是前台，
+  // 只是画面上没有了（F-Box 按 esc 以后，2026-12-05）。点上是 jade 自己的终端时说不准，不算；五个点都说不准时当看得见
+  static bool Showing(IntPtr h, bool covered) {
+    if (h == IntPtr.Zero || !IsWindowVisible(h) || IsIconic(h)) return false;
+    int cloaked;
+    if (DwmGetCloaked(h, 14, out cloaked, 4) == 0 && cloaked != 0) return false;
+    int ex = GetWindowLong(h, -20);
+    if ((ex & 0x80000) != 0) {
+      uint key, flags; byte alpha;
+      if (GetLayeredWindowAttributes(h, out key, out alpha, out flags) && (flags & 2) != 0 && alpha == 0) return false;
+    }
+    RECT r;
+    if (DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RECT))) != 0 && !GetWindowRect(h, out r)) return true;
+    var v = Desktop();
+    int x1 = Math.Max(r.Left, v.Left), y1 = Math.Max(r.Top, v.Top), x2 = Math.Min(r.Right, v.Right), y2 = Math.Min(r.Bottom, v.Bottom);
+    if (x2 - x1 < 4 || y2 - y1 < 4) return false;
+    // 点不中的窗口（鼠标穿透的浮层、被模态对话框禁用的）WindowFromPoint 本来就找不到，不查
+    if (!covered || (ex & 0x20) != 0 || !IsWindowEnabled(h)) return true;
+    double[] fx = { 0.5, 0.25, 0.75, 0.25, 0.75 }, fy = { 0.5, 0.25, 0.25, 0.75, 0.75 };
+    bool unsure = true;
+    for (int i = 0; i < fx.Length; i++) {
+      IntPtr at = WindowFromPoint(new POINT { X = x1 + (int)((x2 - x1) * fx[i]), Y = y1 + (int)((y2 - y1) * fy[i]) });
+      if (at == IntPtr.Zero) continue;
+      IntPtr root = GetAncestor(at, 2);
+      if (Own(root)) continue;
+      unsure = false;
+      if (root == h || GetAncestor(at, 3) == h) return true;
+    }
+    return unsure;
+  }
+
+  // 这一点在哪个窗口、哪个控件上。回复 "OK 标记 base64(程序) base64(标题) 类型 base64(名字)"，标记 a：是前台窗口（不是时 -）；
+  // 没名字的面板、窗口本身不算控件，类型写 -
+  static string At(int x, int y) {
+    IntPtr w = WindowFromPoint(new POINT { X = x, Y = y });
+    IntPtr root = w == IntPtr.Zero ? IntPtr.Zero : GetAncestor(w, 2);
+    IntPtr fg = GetForegroundWindow();
+    bool active = root != IntPtr.Zero && fg != IntPtr.Zero && (root == fg || root == GetAncestor(fg, 2));
+    string app = "", title = "";
+    if (root != IntPtr.Zero) {
+      try { app = System.Diagnostics.Process.GetProcessById((int)PidOf(root)).ProcessName + ".exe"; } catch (Exception) {}
+      var t = new StringBuilder(512);
+      GetWindowText(root, t, t.Capacity);
+      title = t.ToString();
+    }
+    string role = "-", name = "";
+    try {
+      var e = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+      if (e != null) {
+        string r = e.Current.ControlType.ProgrammaticName.Replace("ControlType.", "").ToLowerInvariant();
+        string n = (e.Current.Name ?? "").Trim();
+        bool bare = r == "pane" || r == "window" || r == "titlebar" || (n.Length == 0 && (r == "group" || r == "custom" || r == "document" || r == "text" || r == "image"));
+        if (!bare) { role = r; name = n.Length > 200 ? n.Substring(0, 200) : n; }
+      }
+    } catch (Exception) {}
+    return "OK " + (active ? "a" : "-") + " " + B64(app) + " " + B64(title) + " " + role + " " + B64(name);
+  }
   // 至少等 min 毫秒，之后每 STEP 毫秒看一次前台窗口，连续两次一样就返回；最多等 max。
   // change 为 1 时要先看到和开始时不一样，再停下来才算：等的东西（新窗口、网页）还没出现时屏幕也是静止的。
   // 回复 "OK 用了多少毫秒 停下来了(1|0) 变过(1|0)"
@@ -330,11 +491,18 @@ public static class JadeComputer {
   const int CHANGE_STABLE = 5;
   static string Settle(int min, int max, bool change, long avoid) {
     var t = System.Diagnostics.Stopwatch.StartNew();
+    // baseline 留着，直到下一次 baseline 命令：一步之后可能等两回（第一回没变时再多等一会儿），两回都和它比
+    byte[] bse = baseFp;
+    bool[] bn = baseNoise;
+    string bc = baseCaret;
+    bool since = bse != null && (Differs(bse, Exact(), bn) || Caret() != bc);
     byte[] first = Fingerprint(), prev = first;
     bool changed = false;
     int same = 0;
     while (true) {
       Thread.Sleep(STEP);
+      if (bse != null && !since && (Differs(bse, Exact(), bn) || Caret() != bc)) since = true;
+      string tail = bse == null ? "" : since ? " 1" : " 0";
       byte[] cur = Fingerprint();
       same = Same(prev, cur) ? same + 1 : 0;
       if (!changed && !Same(first, cur)) {
@@ -344,8 +512,8 @@ public static class JadeComputer {
       }
       prev = cur;
       long ms = t.ElapsedMilliseconds;
-      if (ms >= min && (change ? changed && same >= CHANGE_STABLE : same >= 1)) return "OK " + ms + " 1 " + (changed ? 1 : 0);
-      if (ms >= max) return "OK " + ms + " 0 " + (changed ? 1 : 0);
+      if (ms >= min && (change ? changed && same >= CHANGE_STABLE : same >= 1)) return "OK " + ms + " 1 " + (changed ? 1 : 0) + tail;
+      if (ms >= max) return "OK " + ms + " 0 " + (changed ? 1 : 0) + tail;
     }
   }
 
@@ -1104,7 +1272,7 @@ public static class JadeComputer {
       if (c.ToString() == "Progman" || c.ToString() == "WorkerW" || c.ToString() == "Shell_TrayWnd") return true;
       string name;
       if (!exe.TryGetValue(PidOf(h), out name)) name = "";
-      sb.Append(" ").Append(h.ToInt64()).Append(",").Append(IsIconic(h) ? "m" : "").Append(h == fg ? "a" : "")
+      sb.Append(" ").Append(h.ToInt64()).Append(",").Append(IsIconic(h) ? "m" : "").Append(h == fg ? "a" : "").Append(!IsIconic(h) && !Showing(h, h == fg) ? "h" : "")
         .Append(",").Append(B64(name)).Append(",").Append(B64(t.ToString()));
       return true;
     }, IntPtr.Zero);
@@ -1131,7 +1299,9 @@ public static class JadeComputer {
 
   public static string Run(string line) {
     var a = line.Split(' ');
-    if (a[0] == "shot") return Shot(int.Parse(a[1]), a.Length > 2 ? int.Parse(a[2]) : 0);
+    if (a[0] == "shot") return a.Length > 4 ? Shot(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4])) : Shot(int.Parse(a[1]), a.Length > 2 ? int.Parse(a[2]) : 0);
+    if (a[0] == "baseline") return Baseline(a.Length > 1 && a[1] == "off");
+    if (a[0] == "at") return At(int.Parse(a[1]), int.Parse(a[2]));
     if (a[0] == "elements") return Elements(int.Parse(a[1]), a.Length > 2 && a[2] == "1");
     if (a[0] == "texts") return Texts(int.Parse(a[1]));
     if (a[0] == "page") return Page(int.Parse(a[1]));
@@ -1144,7 +1314,7 @@ public static class JadeComputer {
       RECT r;
       if (h == IntPtr.Zero) return "OK";
       if (DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RECT))) != 0 && !GetWindowRect(h, out r)) return "OK";
-      return "OK " + r.Left + " " + r.Top + " " + r.Right + " " + r.Bottom;
+      return "OK " + r.Left + " " + r.Top + " " + r.Right + " " + r.Bottom + (Showing(h, true) ? "" : " h");
     }
     if (a[0] == "windows") return Windows();
     if (a[0] == "title") {
@@ -1397,6 +1567,7 @@ export function windowsDriver(): Driver {
     ocr: true,
     window: true,
     windows: true,
+    probe: true,
     async start() {
       const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64");
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {

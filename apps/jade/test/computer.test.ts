@@ -2,8 +2,8 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type Look } from "../plugins/computer/tool.ts";
-import { StoppedError, parseElements, parseOcr, parseWindows, type Driver, type OcrLine, type Element, type Rect, type Settled, type WindowInfo } from "../plugins/computer/driver.ts";
+import { blind, hitNote, HIDDEN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type Look } from "../plugins/computer/tool.ts";
+import { StoppedError, parseElements, parseHit, parseOcr, parseWindows, type Driver, type Hit, type OcrLine, type Element, type Rect, type Settled, type WindowInfo } from "../plugins/computer/driver.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
 import { describeSteps } from "../plugins/computer/delegate.ts";
@@ -15,7 +15,7 @@ import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing" };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean } };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -23,9 +23,12 @@ function fakeDriver(opts: Opts = {}) {
   const settles: string[] = [];
   let clicked = false;
   let scrolled = 0;
+  /** probe：baseline 记着没 off */
+  let watching = false;
+  let activated = false;
   const driver: Driver = {
-    async screenshot(maxSide, _signal, quality) {
-      calls.push(`shot ${maxSide}${quality ? ` q${quality}` : ""}`);
+    async screenshot(maxSide, _signal, quality, mark) {
+      calls.push(`shot ${maxSide}${quality ? ` q${quality}` : ""}${opts.probe && mark ? ` mark ${mark.x},${mark.y}` : ""}`);
       const at = opts.left !== undefined || opts.top !== undefined ? { left: opts.left ?? 0, top: opts.top ?? 0 } : {};
       return { data: Buffer.from("jpg"), mediaType: quality ? "image/jpeg" : "image/png", width: 2560, height: 1440, ...at, shotWidth: 1280, shotHeight: 720 };
     },
@@ -75,8 +78,22 @@ function fakeDriver(opts: Opts = {}) {
     async settle(min, max, change, _signal, avoid) {
       settles.push(`${min} ${max} ${change}${avoid !== undefined ? ` avoid ${avoid}` : ""}`);
       if (opts.settleFails) throw new Error("the handle is invalid");
-      return change ? (opts.waited ?? { ms: max, stable: false, changed: false }) : { ms: min, stable: true, changed: false };
+      const since = watching ? { sinceBaseline: !opts.probe?.unchanged } : {};
+      return { ...(change ? (opts.waited ?? { ms: max, stable: false, changed: false }) : { ms: min, stable: true, changed: false }), ...since };
     },
+    ...(opts.probe
+      ? {
+          marks: true,
+          async at(x: number, y: number) {
+            calls.push(`at ${x} ${y}`);
+            return opts.probe!.hit ?? { active: true, app: "", title: "" };
+          },
+          async baseline(_signal: AbortSignal, off?: boolean) {
+            calls.push(off ? "baseline off" : "baseline");
+            watching = !off;
+          },
+        }
+      : {}),
     async elements() {
       if (opts.elements === "fail") throw new Error("UI Automation timed out");
       return (clicked && opts.opened) || (opts.elements ?? []);
@@ -97,10 +114,11 @@ function fakeDriver(opts: Opts = {}) {
           },
         }
       : {}),
-    ...(opts.window
+    ...(opts.window || opts.probe?.hiddenAfterActivate
       ? {
           async window() {
-            return opts.window;
+            const w = opts.window ?? { x: 0, y: 0, width: 2560, height: 1440 };
+            return activated && opts.probe?.hiddenAfterActivate ? { ...w, hidden: true as const } : w;
           },
         }
       : {}),
@@ -122,6 +140,7 @@ function fakeDriver(opts: Opts = {}) {
           async activate(id: number) {
             if (opts.activateFails) throw new Error(opts.activateFails);
             calls.push(`activate ${id}`);
+            activated = true;
           },
         }
       : {}),
@@ -1627,5 +1646,78 @@ describe("windows", () => {
   test("the approval text names the window", () => {
     expect(explainSteps({ action: "window", window: 3 }, undefined, wins)).toContain('bring the window "微信" (Weixin.exe) to the front');
     expect(explainSteps({ action: "windows" }, undefined)).toContain("List the open windows");
+  });
+});
+
+describe("computer tool: what a click did", () => {
+  const b = (t: string) => Buffer.from(t, "utf8").toString("base64");
+
+  test("parseHit reads the helper's reply", () => {
+    expect(parseHit(`OK a ${b("chrome.exe")} ${b("x - Chrome")} button ${b("Send")}`)).toEqual({ active: true, app: "chrome.exe", title: "x - Chrome", element: { role: "button", name: "Send" } });
+    expect(parseHit(`OK - ${b("explorer.exe")} ${b("Program Manager")} - `)).toEqual({ active: false, app: "explorer.exe", title: "Program Manager" });
+    expect(parseHit("OK -    - ")).toEqual({ active: false, app: "", title: "" });
+  });
+
+  test("a click says what is under the point and when it is not on the active window, without repeating the listed element", async () => {
+    expect(hitNote({ active: true, app: "a.exe", title: "A", element: { role: "button", name: "Submit" } }, 'on [3] button "Submit"')).toBe("");
+    expect(hitNote({ active: true, app: "a.exe", title: "A", element: { role: "button", name: "表情" } }, 'on [12] text "资讯"')).toBe(' (under it: button "表情")');
+    expect(hitNote({ active: false, app: "explorer.exe", title: "Program Manager" }, "at (5, 5)")).toBe(' (that point is on explorer.exe "Program Manager", not the active window)');
+    const { run, calls } = setup({ elements: FORM, probe: { hit: { active: true, app: "a.exe", title: "A", element: { role: "menuitem", name: "Copy" } } } });
+    await run({ action: "screenshot" });
+    const r = await run({ action: "click", element: 3 });
+    expect(firstText(r)).toContain('clicked left on [3] button "Submit" (under it: menuitem "Copy")');
+    expect(calls).toContain("at 100 600");
+  });
+
+  test("the screenshot after a click marks where it was, and says so", async () => {
+    const { run, calls } = setup({ probe: {} });
+    await run({ action: "screenshot" });
+    const r = await run({ action: "click", x: 100, y: 50 });
+    expect(calls.at(-1)).toBe("shot 1280 q80 mark 200,100");
+    expect(firstText(r)).toContain("The red ring in the screenshot marks where the last click was.");
+    // 只按键：不画
+    const k = await run({ action: "key", keys: "enter" });
+    expect(calls.at(-1)).toBe("shot 1280 q80");
+    expect(firstText(k)).not.toContain("red ring");
+  });
+
+  test("when the screen does not change after a click, it waits a little longer and then says so", async () => {
+    const { run, calls, settles } = setup({ probe: { unchanged: true } });
+    await run({ action: "screenshot" });
+    const r = await run({ action: "click", x: 100, y: 50 });
+    expect(firstText(r)).toContain("clicked left at (100, 50) (the screen did not change within 1.3 s: it probably landed on nothing");
+    expect(calls.filter((c) => c.startsWith("baseline"))).toEqual(["baseline", "baseline off"]);
+    expect(settles.slice(-2)).toEqual(["300 1500 false", "0 1000 true avoid 0"]);
+    const t = await run({ action: "type", text: "hi" });
+    expect(firstText(t)).toContain("the window may not have taken the text");
+  });
+
+  test("a click into a text field that changes nothing says the cursor was already there, not that it missed", async () => {
+    const { run } = setup({ elements: FORM, probe: { unchanged: true } });
+    await run({ action: "screenshot" });
+    expect(firstText(await run({ action: "click", element: 1 }))).toContain("the text cursor was already in this field");
+  });
+
+  test("a click that changed the screen gets no note and no extra wait", async () => {
+    const { run, settles } = setup({ probe: {} });
+    await run({ action: "screenshot" });
+    const r = await run({ action: "click", x: 100, y: 50 });
+    expect(firstText(r)).toBe("Done: clicked left at (100, 50). The red ring in the screenshot marks where the last click was. Screen now (1280x720):");
+    expect(settles.slice(-1)).toEqual(["300 1500 false"]);
+  });
+
+  test("a window brought to the front that does not show on screen is a failed step, and the list says so", async () => {
+    const wins: WindowInfo[] = [
+      { id: 101, title: "F-Box", app: "F-Box.exe", minimized: false, active: true, hidden: true },
+      { id: 202, title: "release - 文件资源管理器", app: "explorer.exe", minimized: true, active: false },
+    ];
+    expect(describeWindows(wins)).toContain('window 1: F-Box.exe "F-Box" (active, not showing on screen)');
+    expect(parseWindows(`OK 101,ah,${b("F-Box.exe")},${b("F-Box")}`)[0]).toMatchObject({ active: true, hidden: true });
+    const { run } = setup({ windows: wins, probe: { hiddenAfterActivate: true } });
+    await run({ action: "windows" });
+    const r = await run({ action: "window", window: 1 });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toContain('window 1 "F-Box" is in front but does not show on screen');
+    expect(allText(r)).toContain(HIDDEN_NOTE);
   });
 });

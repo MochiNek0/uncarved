@@ -601,9 +601,9 @@ export function browserDriver(base: Driver, bridge: Bridge): Driver {
       await markAt(keys.join("+"), signal);
       return base.key(keys, signal);
     },
-    async screenshot(maxSide, signal, quality) {
+    async screenshot(maxSide, signal, quality, mark) {
       await unmark(signal);
-      return base.screenshot(maxSide, signal, quality);
+      return base.screenshot(maxSide, signal, quality, mark);
     },
     async reveal(text, after, signal) {
       const a = await quiet(attach(signal), signal);
