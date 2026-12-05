@@ -445,6 +445,7 @@ export class PluginHost {
         layer: caller === this.#core ? "core" : (this.plan.entries.find((e) => e.source.manifest.id === caller.plugin)?.source.layer ?? "core"),
         signal: caller.scope.signal,
         onDispose: (d) => caller.scope.add(d, provider),
+        ...(caller.session !== undefined ? { session: caller.session } : {}),
       };
       try {
         instance = ambient.run(provider, () => impl(info));

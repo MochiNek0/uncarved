@@ -66,6 +66,8 @@ export class Scope {
 export interface Owner {
   plugin: string;
   scope: Scope;
+  /** 插件在某个会话里的作用域：那个会话的 id；进程作用域、核心没有 */
+  session?: string;
 }
 
 /** 当前正在执行的插件代码的归属；定时器、Promise 回调会继承它（node 下可靠，bun 下只有定时器可靠，见 5.3） */

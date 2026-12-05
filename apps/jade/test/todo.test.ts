@@ -5,6 +5,9 @@ import type { Message, ToolContext } from "uncarved";
 import { latestTodos, renderTodos, STALE_AFTER, todoPanel, todoRenderer, todoTool } from "../plugins/todo/index.ts";
 import { msg, resultText, say, scripted, turn, use } from "./scripted-host.ts";
 
+/** 只测别的行为时关掉一轮结束时的提醒（它会再发一轮） */
+const NO_FINISH = { "jade/todo": { finishReminder: false } };
+
 const ctx: ToolContext = { sessionId: "s", toolUseId: "t", signal: new AbortController().signal, parent: { sessionId: "s", eventId: "e" }, progress: () => {} };
 // 插件给的是带样式的文字（Text）：只比文字
 import { plain } from "../plugins/tui/screen.ts";
@@ -57,7 +60,7 @@ describe("todo_write", () => {
 
   test("runs in a session without asking, and the prompt mentions it", async () => {
     const todos = [{ content: "one", status: "pending" }];
-    const { host, requests } = await scripted([use(["u1", "todo_write", { todos }]), say("done")]);
+    const { host, requests } = await scripted([use(["u1", "todo_write", { todos }]), say("done")], { config: NO_FINISH });
     try {
       const s = await host.sessions.open();
       await turn(s, msg("plan it"));
@@ -113,12 +116,72 @@ describe("todo_write", () => {
 
     test("a list from an earlier turn does not count", async () => {
       const todos = [{ content: "one", status: "in_progress" }];
-      const { host, requests } = await scripted([use(["u1", "todo_write", { todos }]), say("stopping"), ...reads(2, STALE_AFTER + 1), say("done")]);
+      const { host, requests } = await scripted([use(["u1", "todo_write", { todos }]), say("stopping"), ...reads(2, STALE_AFTER + 1), say("done")], { config: NO_FINISH });
       try {
         const s = await host.sessions.open();
         await turn(s, msg("plan it"));
         await turn(s, msg("something else"));
         expect(requests.some((r) => noted(r.messages.at(-1)))).toBe(false);
+      } finally {
+        await host.close();
+      }
+    });
+  });
+
+  describe("asks once when a turn ends with the list not done", () => {
+    const left = [
+      { content: "write the parser", status: "completed" },
+      { content: "run the tests", status: "in_progress" },
+    ];
+    const done = left.map((t) => ({ ...t, status: "completed" }));
+    const isNote = (m: Message | undefined) => m?.role === "user" && m.content.some((b) => b.kind === "text" && b.text.startsWith("[Note from jade] Your turn ended"));
+
+    test("the model gets a note naming what is left, once per user message", async () => {
+      // 第二轮（说明）里模型还是不标完成：不再追问
+      const { host, requests } = await scripted([use(["u1", "todo_write", { todos: left }]), say("here you go"), say("all done"), say("ok")]);
+      try {
+        const s = await host.sessions.open();
+        await turn(s, msg("do it"));
+        expect(requests.length).toBe(3);
+        const note = requests[2]!.messages.at(-1)!;
+        expect(isNote(note)).toBe(true);
+        const text = note.content.map((b) => (b.kind === "text" ? b.text : "")).join("");
+        expect(text).toContain("[~] run the tests");
+        expect(text).not.toContain("write the parser");
+        // 下一条用户消息、没有写清单：不提醒
+        await turn(s, msg("thanks"));
+        expect(requests.length).toBe(4);
+        expect(isNote(requests[3]!.messages.at(-1))).toBe(false);
+      } finally {
+        await host.close();
+      }
+    });
+
+    test("no note when the list ends done, when it came from an earlier turn, or when turned off", async () => {
+      const a = await scripted([use(["u1", "todo_write", { todos: left }]), use(["u2", "todo_write", { todos: done }]), say("finished")]);
+      try {
+        const s = await a.host.sessions.open();
+        await turn(s, msg("do it"));
+        expect(a.requests.length).toBe(3);
+      } finally {
+        await a.host.close();
+      }
+      const b = await scripted([use(["u1", "todo_write", { todos: left }]), say("stop")], { config: NO_FINISH });
+      try {
+        const s = await b.host.sessions.open();
+        await turn(s, msg("do it"));
+        expect(b.requests.length).toBe(2);
+      } finally {
+        await b.host.close();
+      }
+    });
+
+    test("a failed todo_write does not count", async () => {
+      const { host, requests } = await scripted([use(["u1", "todo_write", { todos: "nope" }]), say("done")]);
+      try {
+        const s = await host.sessions.open();
+        await turn(s, msg("do it"));
+        expect(requests.length).toBe(2);
       } finally {
         await host.close();
       }

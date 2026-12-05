@@ -16,11 +16,17 @@ interface Section {
   text: string;
   stable: boolean;
   trusted: boolean;
+  /** 在会话里加的：只进这个会话的系统提示词。process() 里加的没有，进所有会话的 */
+  session?: string;
 }
 
 const ID = "jade/prompts";
 
-/** 其他插件加的段落。模块每个进程只加载一次，进程级和会话级共用 */
+/**
+ * 其他插件加的段落。模块每个进程只加载一次，进程级和会话级共用；会话里加的段落带着会话 id，只进那个会话的提示词。
+ * 不能全给：段落里可能有这个会话自己的东西（jade/scratch 的临时目录），子 Agent 的段落会出现在主会话和别的子 Agent 的
+ * 提示词里，它结束时又被去掉，正在跑的兄弟子 Agent 下一次请求的提示缓存从系统提示词起全部失效
+ */
 const sections: Section[] = [];
 /** 打开着的会话 → 它读到的指令文件（prompts@1.instructions） */
 const loaded = new Map<string, PromptInstructions[]>();
@@ -48,7 +54,13 @@ export default definePlugin({
     ctx.provide("prompts@1", (caller): Prompts => ({
       add({ text, stable = true, untrusted = false }) {
         if (typeof text !== "string" || !text) throw new Error("prompts.add: text must be a non-empty string");
-        const s: Section = { plugin: caller.plugin, text, stable, trusted: caller.layer !== "project" && untrusted !== true };
+        const s: Section = {
+          plugin: caller.plugin,
+          text,
+          stable,
+          trusted: caller.layer !== "project" && untrusted !== true,
+          ...(caller.session !== undefined ? { session: caller.session } : {}),
+        };
         sections.push(s);
         const remove = () => {
           const i = sections.indexOf(s);
@@ -123,9 +135,10 @@ export default definePlugin({
         const modelLine = model?.model
           ? [segment(`Jade is configured to use the model "${model.model}" via ${model.via}. If the user asks which model you are, answer with this rather than guessing from your training.`)]
           : [];
-        // 段落是进程级的：子会话里的插件（skill 列表、MCP 说明）会再加一份同样的，同一个插件的同一段只放一次
+        // 进程级的段落和这个会话自己加的；同一个插件的同一段只放一次
         const once = new Set<string>();
         const unique = sections.filter((s) => {
+          if (s.session !== undefined && s.session !== ctx.session.id) return false;
           const key = `${s.plugin}\u0000${s.trusted}\u0000${s.text}`;
           if (once.has(key)) return false;
           once.add(key);

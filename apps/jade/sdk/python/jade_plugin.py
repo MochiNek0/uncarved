@@ -28,7 +28,7 @@ import json
 import sys
 import threading
 import traceback
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 __all__ = ["Plugin", "Context", "Caller", "JadeError", "cancelled"]
 
@@ -69,10 +69,12 @@ class Plugin:
 class Caller:
     """按调用方创建的服务实例拿到的调用方信息"""
 
-    def __init__(self, id: str, plugin: str, layer: str):
+    def __init__(self, id: str, plugin: str, layer: str, session: Optional[str] = None):
         self.id = id
         self.plugin = plugin
         self.layer = layer
+        # 调用方是插件在某个会话里的作用域时，那个会话的 id；进程作用域里为 None
+        self.session = session
         self._disposers: list[Callable[[], Any]] = []
 
     def on_dispose(self, fn: Callable[[], Any]) -> None:
@@ -346,7 +348,7 @@ class _Connection:
             return None
         if method == "caller/open":
             c = p["caller"]
-            caller = Caller(c["id"], c["plugin"], c["layer"])
+            caller = Caller(c["id"], c["plugin"], c["layer"], c.get("session"))
             self.callers[caller.id] = (caller, self.factories[p["service"]](caller))
             return None
         if method == "caller/close":

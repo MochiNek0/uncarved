@@ -1,7 +1,13 @@
 {
   "id": "jade/todo",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "api": "^1",
   "entry": "./index.ts",
-  "optional": ["renderers@1"]
+  "optional": ["renderers@1", "ui@1"],
+  "config": {
+    "finishReminder": {
+      "default": true,
+      "description": "when a turn ends with items on the todo list not marked completed, ask the model once to mark them or say what is left"
+    }
+  }
 }

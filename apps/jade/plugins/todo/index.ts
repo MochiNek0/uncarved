@@ -6,9 +6,14 @@
 // 模型常常写好清单就不再更新，做完才一次全标完成，用户在中途看不到进度。清单还有没做完的项、
 // 连续 STALE_AFTER 次回复都没再调用 todo_write 时，在那次回复的一个工具结果后面提醒一句（todoReminder）。
 // 提醒在 tool.after 里加，随工具结果写进日志（I-5）；接在上下文最后，不破坏前缀缓存。
+//
+// 模型也常常做完了最后一项、直接写回复，不再把它标完成（工具描述里说了也一样），对话里的清单就停在"2/3 · now: …"。
+// 最终回复不调用工具，上面的提醒没有机会加。所以一轮正常结束、这次用户输入之后写的清单还有没做完的项时，
+// 和 jade/continue 一样在 afterTurn 里用 session.send 发一条 [Note from jade]（finishNote），让模型标完成或说明还剩什么；
+// 每次用户输入最多一次。子 Agent 不发：它的最后一条回复是交回去的报告，再说一轮会把报告换成"已标完成"。
 
-import type { Block, LocalHookSpec, LogEvent, Message, Tool } from "uncarved";
-import { definePlugin, type Span, type Text } from "@uncarved/jade-api";
+import type { Block, LocalHookSpec, LogEvent, Message, Tool, UserInput } from "uncarved";
+import { definePlugin, type SessionContext, type Span, type Text, type UI } from "@uncarved/jade-api";
 import type { Renderers, ToolRenderer } from "@uncarved/jade-api/services";
 
 export type TodoStatus = "pending" | "in_progress" | "completed";
@@ -144,6 +149,76 @@ export function todoReminder(id = "jade/todo", after = STALE_AFTER): LocalHookSp
   ];
 }
 
+/** 一轮结束时清单还没做完：让模型标完成或说明还剩什么 */
+export function finishNote(todos: Todo[]): string {
+  const left = todos.filter((t) => t?.status !== "completed");
+  return (
+    `Your turn ended with ${left.length === 1 ? "this item" : "these items"} on your todo list not marked completed:
+${renderTodos(left)}
+` +
+    "If you finished them, mark them completed with todo_write and do not repeat your answer. " +
+    "If some are not done, either finish them or tell the user briefly what is left and why."
+  );
+}
+
+/**
+ * 一轮正常结束、这次用户输入之后写的清单还有没做完的项时，本轮结束后让模型更新一次（每次用户输入最多一次）。
+ * 清单从日志里的事件看：todo_write 的参数（tool.decided）、执行成功（tool.completed）
+ */
+function finishReminder(ctx: SessionContext): void {
+  const ui = ctx.service<UI>("ui@1");
+  /** 这次用户输入之后最后一份清单 */
+  let todos: Todo[] | undefined;
+  /** 允许执行、还没有结果的 todo_write */
+  const calls = new Map<string, Todo[]>();
+  /** 这次用户输入之后提醒过没有 */
+  let asked = false;
+  /** 我们发出、还没收到的说明；收到它不算用户的新输入 */
+  let pending: Block | undefined;
+  ctx.kernel.hook({
+    kind: "observe",
+    point: "event",
+    fn: (e: LogEvent) => {
+      if (e.type === "input.received") {
+        const input = e.data as UserInput;
+        if (input.kind !== "message") return;
+        const first = input.content[0];
+        const ours = pending !== undefined && input.content.length === 1 && first?.origin.by === "plugin" && first.origin.id === ctx.plugin;
+        if (ours) pending = undefined;
+        else {
+          todos = undefined;
+          asked = false;
+        }
+        return;
+      }
+      if (e.type === "tool.decided") {
+        const d = e.data as LogEvent<"tool.decided">["data"];
+        const list = (d.input as { todos?: unknown } | null)?.todos;
+        if (d.decision === "allow" && Array.isArray(list)) calls.set(d.toolUseId, list as Todo[]);
+        return;
+      }
+      if (e.type === "tool.completed") {
+        const d = e.data as LogEvent<"tool.completed">["data"];
+        const list = calls.get(d.toolUseId);
+        calls.delete(d.toolUseId);
+        if (list && !d.isError) todos = list;
+        return;
+      }
+      if (e.type !== "turn.ended") return;
+      calls.clear();
+      if ((e.data as { reason?: unknown }).reason !== "end" || asked || !todos || todos.every((t) => t?.status === "completed")) return;
+      asked = true;
+      const text = finishNote(todos);
+      // 本轮完全结束之后再发；不能 await：afterTurn 跑完之后会话才处理排队的输入
+      ctx.session.afterTurn(() => {
+        ui?.notify("[asking the model to update its todo list]");
+        pending = { kind: "text", text: `[Note from jade] ${text}`, origin: { by: "plugin", id: ctx.plugin }, trust: "trusted" };
+        ctx.session.send({ kind: "message", content: [pending] }).catch(() => {});
+      });
+    },
+  });
+}
+
 // 带语义样式的文字（jade-api 的 Text）：怎么画由前端决定
 const bold = (text: string): Span => ({ text, style: "bold" });
 const args = (input: unknown) => (input !== null && typeof input === "object" ? input : {}) as Record<string, unknown>;
@@ -177,5 +252,6 @@ export default definePlugin({
     // 清单只在这一轮跑的时候显示：模型做完常常不再把最后一项标完成，留着就一直挡在输入框上方。
     // 一轮结束就收起，完整清单在对话里那一行展开看
     if (ctx.panel) ctx.session.afterTurn(() => ctx.panel?.(undefined));
+    if (ctx.session.parent === undefined && ctx.config.finishReminder !== false) finishReminder(ctx);
   },
 });

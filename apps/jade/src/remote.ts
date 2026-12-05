@@ -171,7 +171,7 @@ export async function startRemote(source: PluginSource, owner: Owner, opts: Remo
         // 按调用方创建实例：插件那边收到 caller/open 时用工厂创建，caller/close 时撤销这个调用方的注册
         const perCaller = (caller: Caller) => {
           const c = `c${next++}`;
-          rpc.notify("caller/open", { service, caller: { id: c, plugin: caller.plugin, layer: caller.layer } });
+          rpc.notify("caller/open", { service, caller: { id: c, plugin: caller.plugin, layer: caller.layer, ...(caller.session !== undefined ? { session: caller.session } : {}) } });
           caller.onDispose(() => rpc.notify("caller/close", { caller: c }));
           return build(c);
         };

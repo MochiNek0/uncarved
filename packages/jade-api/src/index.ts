@@ -147,6 +147,11 @@ export interface Caller {
   readonly plugin: string;
   /** 调用方插件的层级；核心自己调用时为 "core"。项目层插件给的东西（例如提示词）应当当作不可信 */
   readonly layer: PluginLayer | "core";
+  /**
+   * 调用方是插件在某个会话里的作用域（session() 里取的服务）时，那个会话的 id；process() 里取的、核心自己调用的没有。
+   * 进程级的注册表用它把调用方加的东西只给那个会话（例如 prompts@1.add 的段落只进那个会话的系统提示词）
+   */
+  readonly session?: string;
   /** 调用方的作用域关闭时中止 */
   readonly signal: AbortSignal;
   /** 调用方的作用域关闭时执行，以提供者的身份执行。注册表用它撤销调用方注册的东西 */

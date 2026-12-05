@@ -847,7 +847,7 @@ export class Sessions implements SessionManager {
     const { manifest, layer } = p.source;
     const id = manifest.id;
     const scope = new Scope(id);
-    const owner: Owner = { plugin: id, scope };
+    const owner: Owner = { plugin: id, scope, session: s.id };
     /** 这个插件的工具，已包装；加入成功后就是 part.tools */
     const tools: Tool[] = [];
     const hooks: (LocalHookSpec | RemoteHookSpec)[] = [];

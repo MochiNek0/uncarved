@@ -138,3 +138,45 @@ describe("explainEmptyResults", () => {
     expect(whyEmpty(ev("tool.interrupted", { toolUseId: "b" }, { by: "runtime" }))).toEqual({ toolUseId: "b", why: "interrupted" });
   });
 });
+
+test("a section added in a session goes only into that session's system prompt; one added in process() goes into every session's", async () => {
+  // 子 Agent 的 scratch 目录曾出现在主会话和别的子 Agent 的提示词里，它结束时被去掉，正在跑的兄弟会话的提示缓存从系统提示词起全部失效
+  const ADDER = {
+    manifest: { id: "test/adder", optional: ["prompts@1"] },
+    code: `export default {
+  process(ctx) { ctx.service("prompts@1")?.add({ text: "process-wide section" }); },
+  session(ctx) {
+    ctx.service("prompts@1")?.add({ text: "section of " + ctx.session.id });
+    ctx.kernel.tool({ name: "two", effect: "read", description: "two children", inputSchema: { type: "object" }, concurrency: "safe", idempotent: false,
+      execute: async (_input, t) => {
+        const kids = [await ctx.session.spawn({ parent: t.parent }), await ctx.session.spawn({ parent: t.parent })];
+        for (const k of kids) await k.send({ kind: "message", content: [{ kind: "text", text: "go", origin: { by: "user" }, trust: "trusted" }] });
+        globalThis.__promptsTestKids = kids.map((k) => k.id);
+        for (const k of kids) await k.close();
+        return { content: "ok" };
+      } });
+  },
+};`,
+  };
+  const { host, state } = await featureHost({ plugins: [ADDER] });
+  try {
+    const s = await host.sessions.open();
+    state.script.push({ content: [use("u1", "two", {})], stopReason: "tool_use" }, reply("one"), reply("two"), reply("done"));
+    await s.send(msg("hi"));
+    const g = globalThis as { __promptsTestKids?: string[] };
+    const kids = g.__promptsTestKids!;
+    delete g.__promptsTestKids;
+    const ids = [s.id, ...kids];
+    // 主会话、两个同时开着的子会话、主会话：每个只有自己的段落，进程级的各有一份
+    const systems = state.requests.map((r) => r.system.map((x) => x.text).join("\n"));
+    expect(systems.length).toBe(4);
+    [s.id, kids[0]!, kids[1]!, s.id].forEach((own, i) => {
+      expect(systems[i]).toContain(`section of ${own}`);
+      for (const other of ids.filter((x) => x !== own)) expect(systems[i]).not.toContain(other);
+      expect(systems[i]!.split("process-wide section").length).toBe(2);
+    });
+    expect(systems[3]).toBe(systems[0]);
+  } finally {
+    await host.close();
+  }
+}, 30_000);

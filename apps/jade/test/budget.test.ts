@@ -8,7 +8,8 @@ import * as ui from "./scripted-ui.ts";
 
 describe("jade/budget", () => {
   test("without maxSteps the interactive app has no step limit", async () => {
-    const { host, shared, send } = await ui.scriptedHost();
+    // todo_write 只是用来凑步数的工具：清单停在 pending，关掉 jade/todo 在一轮结束时的提醒（它会再发一轮）
+    const { host, shared, send } = await ui.scriptedHost({ config: { "jade/todo": { finishReminder: false } } });
     try {
       for (let n = 1; n <= 201; n++) shared.script.push(ui.use(`u${n}`, "todo_write", { todos: [{ content: `step ${n}`, status: "pending" }] }));
       shared.script.push(ui.say("done"));
