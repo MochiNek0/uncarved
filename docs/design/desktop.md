@@ -102,7 +102,7 @@ type Item =
 | `session/unqueue` | `{ session }` | `{}` | 排队的消息放回输入框（`draft/set`） |
 | `draft/changed` | `{ session, text }`（通知） | — | 输入框变了，节流 200 ms。`Draft.text()` 是同步的，jade 这一侧只能读这份副本 |
 
-"排队、steer、简写、命令"这段逻辑现在写在 `tui/frontend.ts` 的 `run` 里：做 `jade/desktop` 时先把它拆成 tui 和 desktop 共用的模块，不复制一份。
+"排队、steer、简写、命令、esc"这段逻辑在 `@uncarved/jade-api/frontend` 的 `InputController` 里（原来写在 `tui/frontend.ts` 的 `run` 里），tui 和 desktop 共用。放在 jade-api 而不是某个插件里，是因为内置插件之间不能互相 import（`test/boundaries.test.ts`），第三方前端也能用同一份。前端只实现 `InputView`（怎么显示忙、排队的消息、提示、命令的输出、输入框）。
 
 ### 5.3 命令、补全、键、模型
 
@@ -186,7 +186,7 @@ type Item =
 
 ## 11. 实现顺序
 
-1. 把 `tui/frontend.ts` 里的输入处理（排队、steer、简写、命令、esc）拆成共用模块，tui 改用它，跑 tui 的测试。
+1. ~~把 `tui/frontend.ts` 里的输入处理拆成共用模块~~：已做，`@uncarved/jade-api/frontend` 的 `InputController`，测试在 `apps/jade/test/input.test.ts`。jade-api 下次发布要升小版本（新的子路径导出）。
 2. `plugins/desktop`：握手、会话、`session/submit`、Item 和通知、`ui/select`/`ui/input`。测试照 `serve` 的方式，用管道直接写协议，不需要窗口：开会话、发消息、审批走通、`$/cancel` 收起对话框、子会话的问题带顶层会话。
 3. 补上命令面板、补全、键、job、`session/items` 分页、`item/details`。
 4. 外壳（Tauri）：单会话能对话、能审批 → 多会话侧栏 → 截图排除、打包。

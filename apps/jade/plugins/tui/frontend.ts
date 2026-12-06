@@ -9,9 +9,9 @@ import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { Block } from "uncarved";
 import type { Frontend, Job, JobRequest, OpenOptions, Session, SessionManager, SessionUI, StatusSegment, Text, UI } from "@uncarved/jade-api";
-import type { CommandContext, Commands, Completions, EventRenderer, Keys, Models, Renderers, SessionIndex, Steer, ToolRenderer, Withdraw } from "@uncarved/jade-api/services";
+import { errorText, InputController } from "@uncarved/jade-api/frontend";
+import type { Commands, Completions, EventRenderer, Keys, Models, Renderers, SessionIndex, Steer, ToolRenderer, Withdraw } from "@uncarved/jade-api/services";
 import { InputHistory } from "./history.ts";
 import { ansi, dim, red, safeScreen, yellow, type CommandInfo, type CompletionInfo, type JobInfo, type Screen } from "./screen.ts";
 import { transcript, type Transcript } from "./transcript.ts";
@@ -88,18 +88,8 @@ function ansiEvent(r: EventRenderer): EventRenderer {
   };
 }
 
-/** 命令返回的是"作为用户消息发给模型"（{ prompt }），不是要显示的文字 */
-const isPrompt = (r: unknown): r is { prompt: string } =>
-  typeof r === "object" && r !== null && !Array.isArray(r) && typeof (r as { prompt?: unknown }).prompt === "string";
-
-/** 退出时最多等正在做的事这么久 */
-const QUIT_WAIT_MS = 3000;
-
 /** 命令运行中的临时显示（CommandContext.progress）最多占几行 */
 const LIVE_ROWS = 8;
-
-/** 第二次 esc 算作"再按一次"的时间窗口 */
-const SECOND_ESC_MS = 3000;
 
 const VERSION = (() => {
   try {
@@ -108,12 +98,6 @@ const VERSION = (() => {
     return "";
   }
 })();
-
-const errorText = (e: unknown) => {
-  // 经过膜的错误包着插件的名字；用户要看的是原因
-  const cause = e instanceof Error && e.name === "PluginError" && e.cause instanceof Error ? e.cause : e;
-  return cause instanceof Error ? cause.message : String(cause);
-};
 
 /** 测试用：换掉终端（假的 stdin、stdout）。不设时用 process.stdin、process.stdout */
 export const terminal: { io?: { stdin: NodeJS.ReadStream; stdout: NodeJS.WriteStream } } = {};
@@ -454,14 +438,14 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
       handlers: {
         submit: (text) => {
           history.add(text).catch(() => {});
-          if (ready) onSubmit(text);
+          if (ready) input.submit(text);
           else early.push(text);
         },
         // 打了补全的触发字符（例如 @）时向登记它的插件要候选
         completions: completionList,
         complete: async (trigger, dir) => (await completions?.list().find((c) => c.completion.trigger === trigger)?.completion.candidates(dir)) ?? [],
-        interrupt: () => ready && interrupt(),
-        unqueue: () => takeBack(),
+        interrupt: () => ready && input.interrupt(),
+        unqueue: () => input.takeBack(),
         exit: () => void quit(0),
         key: (spec) => key(spec),
       },
@@ -490,14 +474,14 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
 
   let current: Session | undefined;
   let unsubscribe: (() => void) | undefined;
-  /** esc 时交给 jade/withdraw 的那一轮：会话和当时的消息数。jade/withdraw 在这一轮结束、显示过 turn.ended 之后才记下撤回 */
-  let withdrawing: { session: string; messages: number } | undefined;
   const canRetry = () => {
     // state 每次都拷贝整段历史，只取一次
     const state = current?.state;
     const last = state?.messages.at(-1);
     if (state?.phase !== "idle" || last?.role !== "user") return false;
-    // 模型还没回复就按了 esc：这条消息会被撤回，/retry 没有可以重新请求的
+    // 模型还没回复就按了 esc：这条消息会被撤回，/retry 没有可以重新请求的。
+    // jade/withdraw 在这一轮结束、显示过 turn.ended 之后才记下撤回，所以看的是 esc 时交给它的那一轮
+    const withdrawing = input.withdrawing;
     return !(withdrawing?.session === current!.id && withdrawing.messages === state.messages.length && !last.content.some((b) => b.kind === "tool_result"));
   };
 
@@ -542,10 +526,10 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
           { label: "Yes, continue", value: true },
           { label: "No", value: false },
         ])) ?? false;
-      await guarded(() => s.send({ kind: "plugins", approved: ok }));
+      await input.guard(() => s.send({ kind: "plugins", approved: ok }));
       if (!ok) return;
     }
-    await guarded(() => s.recover());
+    await input.guard(() => s.recover());
     screen.log(dim(`Resumed ${s.id} (${s.state.messages.length} messages)`));
   }
 
@@ -577,123 +561,55 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
 
   // ---------- 运行 ----------
 
-  /** 等待执行的输入：运行中提交的消息和需要独占会话的命令排在这里，按顺序执行 */
-  const queue: string[] = [];
-  /**
-   * 已经交给 jade/steer、还没交给模型的话：下一次请求模型时它们就到模型那里；这一轮先结束了的取回来，
-   * 排到队列最前面当普通消息发。steer@1 出错时当作没有它
-   */
-  const steered = {
-    pending(): string[] {
-      try {
-        return current && steer ? steer.pending(current.id) : [];
-      } catch {
-        return [];
-      }
-    },
-    take(): string[] {
-      try {
-        return current && steer ? steer.take(current.id) : [];
-      } catch {
-        return [];
-      }
-    },
-    push(text: string): boolean {
-      try {
-        return current !== undefined && steer !== undefined && steer.push(current.id, text);
-      } catch {
-        return false;
-      }
-    },
-  };
-  /** 输入框上方显示的等待中的消息：中途说的话在前（它们先到模型那里） */
-  const showQueued = () => screen.queued([...steered.pending(), ...queue]);
-  let offSteer: (() => void) | undefined;
-  try {
-    offSteer = steer?.subscribe(showQueued);
-  } catch {
-    // 没有订阅上：交给模型之后显示的列表要等下一次变化才更新
-  }
-  let running = false;
-  let work: Promise<void> | undefined;
-  let interruptedAt = 0;
-  let interruptPending = false;
-  const commandAborts = new Set<AbortController>();
+  // 输入怎么处理（简写、命令、jade/steer、排队、esc）在 jade-api 的 InputController 里，和桌面版共用；这里只管怎么显示
   let quitting = false;
 
-  async function occupy(fn: () => Promise<void>) {
-    running = true;
-    work = fn();
-    try {
-      await work;
-    } finally {
-      running = false;
-      work = undefined;
-      interruptPending = false;
-      screen.busy(undefined);
-    }
-  }
+  /** 命令的临时显示：末尾几行，每行占进度区的一行 */
+  const showLive = (live: Text | undefined) => {
+    const text = live === undefined ? undefined : ansi(live);
+    const lines = text?.replace(/\r\n?/g, "\n").trimEnd().split("\n").slice(-LIVE_ROWS) ?? [];
+    for (let i = 0; i < LIVE_ROWS; i++) screen.progress(`command:${i}`, text !== undefined && i < lines.length ? dim(`  │ ${lines[i]}`) : undefined);
+  };
 
-  /** guarded 里这一轮已经由 turn.ended 显示过原因的错误不再重复显示 */
-  async function guarded(fn: () => Promise<void>) {
-    view.turnFailed = false;
-    view.lastError = undefined;
-    try {
-      await fn();
-    } catch (e) {
-      if (!view.turnFailed) screen.log(red(`[error] ${errorText(e)}`));
-    } finally {
-      screen.endStream();
-    }
-  }
-
-  function interrupt() {
-    if (!running) return;
-    const again = interruptPending || Date.now() - interruptedAt < SECOND_ESC_MS;
-    interruptedAt = Date.now();
-    interruptPending = true;
-    for (const ac of commandAborts) ac.abort(new Error("interrupted by user"));
-    try {
-      if (current && withdraw?.arm(current.id)) withdrawing = { session: current.id, messages: current.state.messages.length };
-    } catch {
-      // 撤回不了就只是中断
-    }
-    current?.abort(new Error("interrupted by user"));
-    screen.busy("Interrupting");
-    const n = queue.length + steered.pending().length;
-    if (n === 0) return;
-    if (again) {
-      if (takeBack()) screen.log(dim(`[moved ${n} queued message${n > 1 ? "s" : ""} back to the input]`));
-      else {
-        steered.take();
-        queue.length = 0;
-        showQueued();
-        screen.log(dim(`[cleared ${n} queued message${n > 1 ? "s" : ""}]`));
-      }
-    } else {
-      screen.log(dim(`[${n} queued message${n > 1 ? "s" : ""} will still be sent; press esc again to edit ${n > 1 ? "them" : "it"}]`));
-    }
-  }
-
-  /** 排队的消息不再自动发送，放回输入框（在已经输入的内容前面，一条一行）；没有可放回的返回 false */
-  function takeBack(): boolean {
-    if (!screen.draft || queue.length + steered.pending().length === 0) return false;
-    const typed = screen.draft.text();
-    screen.draft.set([...steered.take(), ...queue.splice(0), ...(typed.trim() ? [typed] : [])].join("\n"));
-    showQueued();
-    return true;
-  }
+  const input = new InputController({
+    commands,
+    ...(steer ? { steer } : {}),
+    ...(withdraw ? { withdraw } : {}),
+    ui: bridge.ui,
+    sessions: manager,
+    session: () => current,
+    view: {
+      busy: (label) => screen.busy(label),
+      queued: (texts) => screen.queued([...texts]),
+      echo: (text) => view.echo(text),
+      log: (text) => screen.log(ansi(text)),
+      print: (text, o) => screen.log(ansi(text), o?.details ? { details: ansi(o.details) } : undefined),
+      progress: showLive,
+      get draft() {
+        return screen.draft;
+      },
+      // 这一轮已经由 turn.ended 显示过原因的错误不再重复显示
+      turn: {
+        start: () => {
+          view.turnFailed = false;
+          view.lastError = undefined;
+        },
+        end: (failed) => {
+          if (failed && !view.turnFailed) screen.log(red(`[error] ${errorText(failed.error)}`));
+          screen.endStream();
+        },
+      },
+    },
+    own: { names: OWN.map((o) => o.name).filter((n) => n !== "exit"), run: (name) => own(name) },
+    exit: () => void quit(0),
+  });
 
   async function quit(code: number) {
     if (quitting) return;
     quitting = true;
-    if (running) current?.abort(new Error("exiting"));
-    // 正在做的事停不下来时（例如命令杀不掉）不一直等：退出不能被它卡住
-    for (const ac of commandAborts) ac.abort(new Error("exiting"));
-    await Promise.race([work?.catch(() => {}), new Promise((r) => setTimeout(r, QUIT_WAIT_MS))]);
+    await input.stop();
     keyAbort.abort(new Error("exiting"));
     offModel?.();
-    offSteer?.();
     unsubscribe?.();
     await screen.close();
     bridge.detach();
@@ -703,32 +619,12 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   }
   opts.signal.addEventListener("abort", () => void quit(130), { once: true });
 
-  /** 发一条用户消息，跑到会话空闲（包括插件排在这一轮之后的工作） */
-  async function say(text: string) {
-    const s = current;
-    if (!s) return screen.log(red("[error] there is no open session. Use /clear or /resume to continue."));
-    screen.busy(undefined);
-    screen.busy("Working");
-    const content: Block[] = [{ kind: "text", text, origin: { by: "user" }, trust: "trusted" }];
-    await guarded(async () => {
-      await s.send({ kind: "message", content });
-      await s.idle();
-    });
-  }
-
-  /** 输入是命令时返回命令名。第一个词里还有 / 的是路径（/c/Users/…、/usr/bin/x），当普通消息发给模型 */
-  const commandName = (text: string) => /^\/([^\s/]+)(?=\s|$)/.exec(text)?.[1]!.toLowerCase();
-  const instant = (name: string) => OWN.some((o) => o.name === name) || name === "quit" || commands.get(name)?.command.instant === true;
-
-  /** 执行一条命令；返回 false 表示退出 */
-  async function command(input: string): Promise<boolean> {
-    const name = input.slice(1).split(/\s+/)[0]!.toLowerCase();
-    const rest = input.slice(1).replace(/^\S+\s*/, "");
-    if (name === "exit" || name === "quit") return false;
+  /** 前端自己的命令：/help 和 /tasks（/exit 由 InputController 处理） */
+  function own(name: string): void {
     if (name === "tasks") {
       if (screen.showJobs) screen.showJobs();
       else screen.log(dim("[background tasks are only listed in the terminal interface]"));
-      return true;
+      return;
     }
     if (name === "help") {
       // 快捷键在前、命令在后：屏幕放不下时，紧挨着输入框的命令列表还看得见
@@ -743,102 +639,14 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
       const all = commandList();
       const width = Math.max(...all.map((c) => `/${c.name}${c.args ? ` ${c.args}` : ""}`.length)) + 2;
       screen.log(all.map((c) => `${`/${c.name}${c.args ? ` ${c.args}` : ""}`.padEnd(width)}${dim(c.about)}`).join("\n"));
-      return true;
     }
-    const found = commands.get(name);
-    if (!found) {
-      screen.log(red(`unknown command /${name}; /help lists the commands`));
-      return true;
-    }
-    const ac = new AbortController();
-    commandAborts.add(ac);
-    // 命令的临时显示：末尾几行，每行占进度区的一行
-    const showLive = (live: Text | undefined) => {
-      const text = live === undefined ? undefined : ansi(live);
-      const lines = text?.replace(/\r\n?/g, "\n").trimEnd().split("\n").slice(-LIVE_ROWS) ?? [];
-      for (let i = 0; i < LIVE_ROWS; i++) screen.progress(`command:${i}`, text !== undefined && i < lines.length ? dim(`  │ ${lines[i]}`) : undefined);
-    };
-    const ctx: CommandContext = {
-      signal: ac.signal,
-      ui: bridge.ui,
-      sessions: manager,
-      print: (t, o) => screen.log(ansi(t), o?.details ? { details: ansi(o.details) } : undefined),
-      progress: showLive,
-    };
-    try {
-      const result = await found.command.run(rest, ctx);
-      if (isPrompt(result)) {
-        if (found.command.instant) screen.log(yellow(`[warning] /${name} is instant and cannot send a prompt`));
-        else await say(result.prompt);
-      } else if (result !== undefined && result !== null) screen.log(ansi(result));
-    } catch (e) {
-      if (!ac.signal.aborted) screen.log(red(`[error] /${name}: ${errorText(e)}`));
-    } finally {
-      showLive(undefined);
-      commandAborts.delete(ac);
-    }
-    return true;
-  }
-
-  function onSubmit(text: string) {
-    if (quitting) return;
-    // 命令的简写（例如 jade/shell 的 !<命令> 就是 /sh <命令>）
-    const short = [...text][0];
-    const byPrefix = short === undefined ? undefined : commands.byPrefix(short);
-    if (byPrefix && text.slice(short!.length).trim()) text = `/${byPrefix.command.name} ${text.slice(short!.length).trim()}`;
-    const name = commandName(text);
-    if (name !== undefined && instant(name)) {
-      // 不碰会话的命令运行中也直接执行
-      view.echo(text);
-      void command(text).then((go) => {
-        if (!go) void quit(0);
-      });
-      return;
-    }
-    // 模型正在工作、前面也没有别的在排队：这句话在下一次请求模型时就交给它（jade/steer），不等这一轮结束。
-    // 命令、已经有东西在排队时照旧排队，先后顺序不变
-    if (running && name === undefined && queue.length === 0 && steered.push(text)) {
-      showQueued();
-      // 没赶上这一轮的，等正在做的事做完再发（那时不一定是 pump 在跑，例如刚恢复会话）
-      void work?.catch(() => {}).then(() => pump());
-      return;
-    }
-    queue.push(text);
-    if (running) showQueued();
-    void pump();
-  }
-
-  async function pump() {
-    if (running) return;
-    let exit = false;
-    await occupy(async () => {
-      for (;;) {
-        // 中途说的话没赶上这一轮（模型没有再被请求就结束了）：当普通消息发，排在后来排队的前面
-        queue.unshift(...steered.take());
-        if (queue.length === 0 || quitting) break;
-        if (interruptPending) interruptedAt = Date.now();
-        interruptPending = false;
-        const text = queue.shift()!;
-        showQueued();
-        view.echo(text);
-        if (commandName(text) !== undefined) {
-          // 命令可能要跑一阵（/sh 跑测试）：让用户看到它在跑
-          screen.busy("Running");
-          if (!(await command(text))) {
-            exit = true;
-            return;
-          }
-        } else await say(text);
-      }
-    });
-    if (exit) await quit(0);
   }
 
   // ---------- 开始 ----------
 
   try {
     let opened = false;
-    await occupy(async () => {
+    await input.occupy(async () => {
       try {
         await manager.open(resumed ? { resume: resumed } : {});
         opened = true;
@@ -849,7 +657,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     if (!opened && resumed) {
       // 恢复不了：新开一个，免得界面里没有会话
       screen.log(dim("Starting a new session instead."));
-      await occupy(async () => {
+      await input.occupy(async () => {
         await manager.open().catch((e) => screen.log(red(`[error] could not start a session: ${errorText(e)}`)));
       });
     }
@@ -859,7 +667,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   // 没配模型时怎么配由模型插件自己说（jade/models 在会话打开时提示）
   if (models?.current() && !resumed) screen.log(dim("Type / for commands, esc to interrupt."));
   ready = true;
-  for (const text of [...(args.prompt ? [args.prompt] : []), ...early.splice(0)]) onSubmit(text);
+  for (const text of [...(args.prompt ? [args.prompt] : []), ...early.splice(0)]) input.submit(text);
 
   return finished;
 }
