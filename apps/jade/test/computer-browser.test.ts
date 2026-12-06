@@ -483,7 +483,12 @@ async function openPage(): Promise<{ evaluate<T>(expr: string): Promise<T>; clos
   const proc = spawn(CHROME!, ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--window-size=1000,700", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"], { stdio: "ignore", windowsHide: true });
   const kill = () => {
     proc.kill();
-    setTimeout(() => rmSync(profile, { recursive: true, force: true }), 1000);
+    // Chrome 退出前可能还占着 profile 里的文件（Windows 上 EBUSY）：删不掉就留在临时目录，不让它算到下一个测试头上
+    setTimeout(() => {
+      try {
+        rmSync(profile, { recursive: true, force: true });
+      } catch {}
+    }, 1000);
   };
   try {
     let url = "";
@@ -517,8 +522,10 @@ async function openPage(): Promise<{ evaluate<T>(expr: string): Promise<T>; clos
       if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? "evaluate failed");
       return r.result.value;
     };
-    // 等页面加载完
-    for (let i = 0; i < 100 && (await evaluate<string>("document.readyState")) !== "complete"; i++) await new Promise((r) => setTimeout(r, 50));
+    // 等页面加载完。新标签页先是 about:blank，它的 readyState 也是 complete：要等到换成了 fixture 页面
+    const ready = 'location.protocol === "file:" && document.readyState === "complete"';
+    for (let i = 0; i < 100 && !(await evaluate<boolean>(ready).catch(() => false)); i++) await new Promise((r) => setTimeout(r, 50));
+    if (!(await evaluate<boolean>(ready))) throw new Error("the fixture page did not load");
     await evaluate(readFileSync(path.join(EXT, "dom.js"), "utf8"));
     return {
       evaluate,
