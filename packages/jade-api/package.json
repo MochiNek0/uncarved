@@ -24,6 +24,11 @@
       "bun": "./src/frontend.ts",
       "types": "./dist/frontend.d.ts",
       "import": "./dist/frontend.js"
+    },
+    "./rpc": {
+      "bun": "./src/rpc.ts",
+      "types": "./dist/rpc.d.ts",
+      "import": "./dist/rpc.js"
     }
   },
   "files": [

@@ -1,0 +1,339 @@
+// 会话的日志事件换成桌面版显示的对话项（Item，见 docs/design/desktop.md 4.2）。工具和插件事件怎么显示来自 renderers@1，
+// 外壳不认识工具，也不看日志事件。和终端界面的 transcript.ts 是同一套规则，只是产出数据而不是画出来。
+//
+// 展开的内容（工具的 details、完整结果）不随对话项发出，记在这里，外壳点开时用 item/details 取。
+
+import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
+import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
+import type { Span, Text } from "@uncarved/jade-api";
+import type { Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+
+export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
+
+export type Item =
+  | { kind: "user"; id: string; seq: number; text: string }
+  | { kind: "assistant"; id: string; seq: number; text: string }
+  | { kind: "thinking"; id: string; seq: number; text: string }
+  | { kind: "tool"; id: string; seq: number; toolUseId: string; name: string; call: Text; state: ToolState; result?: Text; more?: boolean }
+  | { kind: "event"; id: string; seq: number; plugin: string; line: Text; more?: boolean }
+  | { kind: "print"; id: string; text: Text; more?: boolean }
+  | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage };
+
+type ToolItem = Extract<Item, { kind: "tool" }>;
+
+/** 工具结果展开后最多这么多行 */
+const MAX_DETAIL_LINES = 2000;
+/** 展开的内容最多这么多个字符（item/details 也按它截） */
+export const MAX_DETAILS = 200_000;
+/** 最多记着这么多项的展开内容，最早的先丢；丢了的从日志重新算（见 frontend.ts 的 item/details） */
+const MAX_KEPT_DETAILS = 300;
+
+/** 去掉字符串里旧写法的 ANSI 颜色：外壳只认 Span 的样式。片段和嵌套照留 */
+export function clean(t: Text | undefined | null): Text {
+  if (t === undefined || t === null) return "";
+  if (typeof t === "string") return stripVTControlCharacters(t);
+  if (Array.isArray(t)) return (t as readonly Text[]).map(clean);
+  const span = t as Span;
+  return { text: stripVTControlCharacters(String(span.text ?? "")), style: span.style };
+}
+
+/** Text 里有没有字 */
+export function hasText(t: Text | undefined | null): boolean {
+  if (t === undefined || t === null) return false;
+  if (typeof t === "string") return t.length > 0;
+  if (Array.isArray(t)) return (t as readonly Text[]).some(hasText);
+  return String((t as Span).text ?? "").length > 0;
+}
+
+const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
+const firstLine = (t: Text): Text => (typeof t === "string" ? t.split("\n")[0]! : t);
+const textOf = (blocks: Block[]) => blocks.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("\n");
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** 显示用的路径：工作目录里的用相对路径，其余用绝对路径；都用正斜杠（同 tui 的 render.ts） */
+function display(cwd: string, full: string): string {
+  const rel = path.relative(cwd, full);
+  const shown = rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel) ? rel : full;
+  return shown.split(path.sep).join("/");
+}
+
+/** 几段展开的内容接起来，中间空一行；都没有时 undefined */
+function joinDetails(parts: (Text | undefined)[]): Text | undefined {
+  const some = parts.filter((p): p is Text => hasText(p));
+  if (some.length === 0) return undefined;
+  return some.flatMap((p, i) => (i === 0 ? [p] : ["\n\n", p]));
+}
+
+export interface ItemsOptions {
+  cwd: string;
+  renderers: Renderers;
+  emit(op: "add" | "update", item: Item): void;
+  /** 插件的显示方式出错（每个插件的每个工具、事件只报一次） */
+  warn(message: string): void;
+  /** 跟着正在跑的会话（调用 renderer.before）；重新算日志里已有的内容时为 false：文件已经变了 */
+  live: boolean;
+}
+
+export class Items {
+  readonly #o: ItemsOptions;
+  readonly #names = new Map<string, string>();
+  readonly #tools = new Map<string, ToolItem>();
+  /** 工具调用的参数，结果出来时交给 renderer.result */
+  readonly #inputs = new Map<string, unknown>();
+  readonly #befores = new Map<string, unknown>();
+  /** 调用行省略了的参数（renderer.details），结果出来后放在展开内容的最前面 */
+  readonly #callDetails = new Map<string, Text>();
+  readonly #details = new Map<string, Text>();
+  readonly #failed = new Set<string>();
+  #turnUsage: Required<Usage> | undefined;
+  /** 最近一轮以 error、aborted 结束：随后抛出的同一个错误前端不必再显示 */
+  turnFailed = false;
+
+  constructor(options: ItemsOptions) {
+    this.#o = options;
+  }
+
+  /** 一项展开的内容；没有或已经丢了时 undefined */
+  details(id: string): Text | undefined {
+    return this.#details.get(id);
+  }
+
+  /** 调用的工具名（进度要按它找显示方式） */
+  toolName(toolUseId: string): string | undefined {
+    return this.#names.get(toolUseId);
+  }
+
+  /** 记下一项展开的内容，返回有没有 */
+  keep(id: string, details: Text | undefined): boolean {
+    if (!hasText(details)) return false;
+    this.#details.delete(id);
+    this.#details.set(id, clean(details));
+    while (this.#details.size > MAX_KEPT_DETAILS) this.#details.delete(this.#details.keys().next().value!);
+    return true;
+  }
+
+  #renderer(name: string): { plugin: string; renderer: ToolRenderer } | undefined {
+    try {
+      return this.#o.renderers.forTool(name);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 调用插件的显示方式；没有、出错时 undefined（用默认的显示） */
+  #custom<T>(name: string, use: (r: ToolRenderer) => T | undefined): T | undefined {
+    const found = this.#renderer(name);
+    if (!found) return undefined;
+    try {
+      return use(found.renderer);
+    } catch (e) {
+      this.#renderFailed(found.plugin, name, e);
+      return undefined;
+    }
+  }
+
+  #renderFailed(plugin: string, what: string, e: unknown): void {
+    if (this.#failed.has(`${plugin}:${what}`)) return;
+    this.#failed.add(`${plugin}:${what}`);
+    this.#o.warn(`plugin ${plugin}: showing ${what} failed, using the default display: ${errorText(e)}`);
+  }
+
+  /** 调用行：renderer.call 的第一行，否则 "名字(摘要)" */
+  #call(name: string, input: unknown): Text {
+    const own = this.#custom(name, (r) => r.call?.(input));
+    if (hasText(own)) return clean(firstLine(own!));
+    const s = this.#custom(name, (r) => r.summary?.(input));
+    const i = (input ?? {}) as Record<string, unknown>;
+    const summary = hasText(s) ? clean(firstLine(s!)) : typeof i.path === "string" ? display(this.#o.cwd, i.path) : clip(JSON.stringify(input) ?? "", 120);
+    return [{ text: name, style: "bold" }, "(", summary, ")"];
+  }
+
+  #tool(seq: number, toolUseId: string, input: unknown, state: ToolState): ToolItem {
+    const name = this.#names.get(toolUseId) ?? "?";
+    const existing = this.#tools.get(toolUseId);
+    const item: ToolItem = existing ? { ...existing, state } : { kind: "tool", id: toolUseId, seq, toolUseId, name, call: this.#call(name, input), state };
+    this.#tools.set(toolUseId, item);
+    this.#o.emit(existing ? "update" : "add", item);
+    return item;
+  }
+
+  #update(item: ToolItem, patch: Partial<ToolItem>): void {
+    const next = { ...item, ...patch };
+    this.#tools.set(item.toolUseId, next);
+    this.#o.emit("update", next);
+  }
+
+  /** 工具调用的决定：允许的开始执行，要问的等回答，拒绝的到此为止 */
+  #decided(seq: number, d: EventDataMap["tool.decided"]): void {
+    const name = this.#names.get(d.toolUseId) ?? "?";
+    this.#inputs.set(d.toolUseId, d.input);
+    const full = this.#custom(name, (r) => r.details?.(d.input));
+    if (hasText(full)) this.#callDetails.set(d.toolUseId, clean(full));
+    if (d.decision === "ask") {
+      this.#tool(seq, d.toolUseId, d.input, "awaiting");
+      return;
+    }
+    if (d.decision === "deny") {
+      const item = this.#tool(seq, d.toolUseId, d.input, "denied");
+      const more = this.keep(d.toolUseId, joinDetails([this.#callDetails.get(d.toolUseId), d.reason]));
+      this.#update(item, { ...(d.reason ? { result: clip(stripVTControlCharacters(d.reason), 200) } : {}), ...(more ? { more } : {}) });
+      this.#forget(d.toolUseId);
+      return;
+    }
+    // 执行前交给 renderer 的 before（例如按文件当时的内容算 diff）；重新算日志时文件已经变了，不调用
+    if (this.#o.live) {
+      const before = this.#custom(name, (r) => r.before?.(d.input));
+      if (before !== undefined) this.#befores.set(d.toolUseId, before);
+    }
+    // auto 模式下审查放行的带着理由，放进展开的内容
+    if (d.reason) this.#callDetails.set(d.toolUseId, joinDetails([this.#callDetails.get(d.toolUseId), d.reason])!);
+    this.#tool(seq, d.toolUseId, d.input, "running");
+  }
+
+  #completed(d: EventDataMap["tool.completed"]): void {
+    const item = this.#tools.get(d.toolUseId);
+    if (!item) return;
+    const name = item.name;
+    const text = textOf(d.content).trim();
+    const call = this.#callDetails.get(d.toolUseId);
+    const mine = this.#custom(name, (r) =>
+      r.result?.({ toolUseId: d.toolUseId, input: this.#inputs.get(d.toolUseId), text, isError: d.isError === true, before: this.#befores.get(d.toolUseId) }),
+    );
+    const state: ToolState = d.isError ? "error" : "done";
+    this.#forget(d.toolUseId);
+    // null：插件不要显示结果
+    if (mine === null) {
+      const more = this.keep(d.toolUseId, call);
+      this.#update(item, { state, ...(more ? { more } : {}) });
+      return;
+    }
+    if (mine && hasText(mine.line)) {
+      const more = this.keep(d.toolUseId, joinDetails([call, mine.details]));
+      this.#update(item, { state, result: clean(firstLine(mine.line)), ...(more ? { more } : {}) });
+      return;
+    }
+    const lines = text.split("\n");
+    const shown = d.isError ? 4 : 1;
+    const width = d.isError ? 200 : 160;
+    const hidden = lines.length > shown || lines.some((l) => l.length > width);
+    const full = lines.length > MAX_DETAIL_LINES ? `${lines.slice(0, MAX_DETAIL_LINES).join("\n")}\n… ${lines.length - MAX_DETAIL_LINES} more lines` : text;
+    const more = this.keep(d.toolUseId, joinDetails([call, hidden ? full : undefined]));
+    const result: Text = d.isError
+      ? { text: lines.slice(0, shown).map((l) => clip(l, width)).join("\n"), style: "error" }
+      : `${clip(lines[0] ?? "", width)}${lines.length > 1 ? ` (+${lines.length - 1} lines)` : ""}`;
+    this.#update(item, { state, result, ...(more ? { more } : {}) });
+  }
+
+  #forget(toolUseId: string): void {
+    this.#inputs.delete(toolUseId);
+    this.#befores.delete(toolUseId);
+    this.#callDetails.delete(toolUseId);
+    this.#tools.delete(toolUseId);
+  }
+
+  /** 一个日志事件 */
+  event(e: LogEvent): void {
+    switch (e.type) {
+      case "input.received": {
+        const d = e.data as EventDataMap["input.received"];
+        if (d.kind === "message") {
+          // 宿主附带的说明（例如自动续写）不是用户说的话
+          const text = d.content.flatMap((b) => (b.kind === "text" && b.origin.by === "user" ? [b.text] : [])).join("\n");
+          if (text) this.#o.emit("add", { kind: "user", id: `u${e.seq}`, seq: e.seq, text });
+        } else if (d.kind === "approval") {
+          // 对等待审批的调用的回答：和关卡直接决定的一样
+          const input = this.#inputs.get(d.toolUseId);
+          this.#decided(e.seq, { toolUseId: d.toolUseId, decision: d.approved ? "allow" : "deny", input, ...(d.approved || !d.reason ? {} : { reason: d.reason }) });
+        }
+        return;
+      }
+      case "model.requested":
+        this.#turnUsage ??= { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+        return;
+      case "model.responded": {
+        const d = e.data as EventDataMap["model.responded"];
+        this.#count(d.usage);
+        const thinking = d.content.flatMap((b) => (b.kind === "thinking" ? [b.text] : [])).join("\n").trim();
+        if (thinking) this.#o.emit("add", { kind: "thinking", id: `k${e.seq}`, seq: e.seq, text: thinking });
+        const text = textOf(d.content).trim();
+        if (text) this.#o.emit("add", { kind: "assistant", id: `a${e.seq}`, seq: e.seq, text });
+        for (const b of d.content) if (b.kind === "tool_use") this.#names.set(b.id, b.name);
+        return;
+      }
+      case "tool.decided":
+        return this.#decided(e.seq, e.data as EventDataMap["tool.decided"]);
+      case "tool.completed":
+        return this.#completed(e.data as EventDataMap["tool.completed"]);
+      case "tool.interrupted": {
+        const d = e.data as EventDataMap["tool.interrupted"];
+        const item = this.#tools.get(d.toolUseId);
+        this.#forget(d.toolUseId);
+        if (item) this.#update(item, { state: "interrupted", result: { text: "interrupted before finishing; not retried", style: "warn" } });
+        return;
+      }
+      case "turn.ended": {
+        const d = e.data as EventDataMap["turn.ended"];
+        this.turnFailed = d.reason === "error" || d.reason === "aborted";
+        const usage = this.#turnUsage;
+        this.#turnUsage = undefined;
+        this.#o.emit("add", { kind: "turn", id: `t${e.seq}`, seq: e.seq, reason: d.reason, ...(d.error ? { error: d.error } : {}), ...(usage ? { usage } : {}) });
+        return;
+      }
+      default:
+        return this.#plugin(e);
+    }
+  }
+
+  #count(u: Usage | undefined): void {
+    if (!u) return;
+    this.#turnUsage ??= { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    for (const k of Object.keys(this.#turnUsage) as (keyof Usage)[]) this.#turnUsage[k] += u[k] ?? 0;
+  }
+
+  /**
+   * 插件的事件：插件为它登记了显示方式时由它显示；否则只有 ctx.emit("notice", { text, level? }) 写入的提示显示成 [插件 id] 文本
+   */
+  #plugin(e: LogEvent): void {
+    if (e.origin.by !== "plugin") return;
+    const plugin = e.origin.id;
+    let found: ReturnType<Renderers["forEvent"]>;
+    try {
+      found = this.#o.renderers.forEvent(e.type);
+    } catch {
+      found = undefined;
+    }
+    const id = `e${e.seq}`;
+    if (found) {
+      let shown: ReturnType<typeof found.renderer.render>;
+      try {
+        shown = found.renderer.render(e.data);
+      } catch (err) {
+        return this.#renderFailed(found.plugin, e.type, err);
+      }
+      if (!shown || !hasText(shown.line)) return;
+      const more = this.keep(id, shown.details);
+      this.#o.emit("add", { kind: "event", id, seq: e.seq, plugin, line: clean(firstLine(shown.line)), ...(more ? { more } : {}) });
+      return;
+    }
+    if (!e.type.endsWith("/notice")) return;
+    const d = e.data as { text?: unknown; level?: unknown } | null;
+    if (typeof d?.text !== "string" || !d.text) return;
+    const line: Text = { text: `[${plugin}] ${clip(stripVTControlCharacters(d.text), 2000)}`, style: d.level === "warning" ? "warn" : "dim" };
+    this.#o.emit("add", { kind: "event", id, seq: e.seq, plugin, line });
+  }
+}
+
+/** 把一段日志整个算成对话项（恢复的会话、往回翻页、取丢了的展开内容）：后来的更新换掉同一项 */
+export function itemsOf(events: LogEvent[], opts: Omit<ItemsOptions, "emit" | "live">): { items: Item[]; details: Items } {
+  const byId = new Map<string, Item>();
+  const details = new Items({
+    ...opts,
+    live: false,
+    emit: (_op, item) => {
+      byId.set(item.id, item);
+    },
+  });
+  for (const e of events) details.event(e);
+  return { items: [...byId.values()], details };
+}

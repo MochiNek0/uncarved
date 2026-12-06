@@ -91,6 +91,7 @@ export async function startRemote(source: PluginSource, owner: Owner, opts: Remo
   const rpc = new Rpc(
     (line) => child.stdin.write(line),
     (method, params, signal) => ambient.run(owner, () => serve(method, (params ?? {}) as Record<string, unknown>, signal)),
+    { cancelled: "cancelled by the plugin" },
   );
   rpc.onGarbage = (line) => opts.report(`plugin ${id}: ignored a line on stdout that is not a protocol message (write logs to stderr): ${line.slice(0, 200)}`);
   child.stdout.setEncoding("utf8");

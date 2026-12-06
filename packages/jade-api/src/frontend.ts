@@ -158,8 +158,13 @@ export class InputController {
 
   // ---------- 执行 ----------
 
-  /** 独占输入执行 fn（例如打开会话）：期间提交的消息排队，fn 结束后由下一次 submit 或 pump 处理 */
+  /** 独占输入执行 fn（例如打开会话、继续日志里没做完的工作）：期间提交的消息排队，fn 结束后接着执行它们 */
   async occupy(fn: () => Promise<void>): Promise<void> {
+    await this.#occupy(fn);
+    if (this.#queue.length > 0 && !this.#stopping) void this.#pump();
+  }
+
+  async #occupy(fn: () => Promise<void>): Promise<void> {
     this.#running = true;
     this.#work = fn();
     try {
@@ -277,7 +282,7 @@ export class InputController {
   async #pump(): Promise<void> {
     if (this.#running) return;
     let exit = false;
-    await this.occupy(async () => {
+    await this.#occupy(async () => {
       for (;;) {
         // 中途说的话没赶上这一轮（模型没有再被请求就结束了）：当普通消息发，排在后来排队的前面
         this.#queue.unshift(...this.#take());

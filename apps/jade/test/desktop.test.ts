@@ -1,0 +1,244 @@
+// jade --desktop 的端到端测试：真的启动 jade，像桌面版的外壳那样经 stdin/stdout 说 JSON-RPC，模型换成按脚本回复的用户层插件。
+// 协议见 docs/design/desktop.md。
+
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
+import { existsSync, realpathSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+
+const BIN = path.resolve(import.meta.dir, "../bin/jade.js");
+
+let tmp: string[] = [];
+afterEach(async () => {
+  for (const d of tmp) await rm(d, { recursive: true, force: true });
+  tmp = [];
+});
+
+// 按这个会话里已有的回复数取脚本的下一条：{ say } 回一段话（带上收到的最后一句），{ tool } 调用一个工具
+const FAKE_MODEL = `import { readFileSync } from "node:fs";
+const script = JSON.parse(readFileSync(new URL("./script.json", import.meta.url), "utf8"));
+const origin = { by: "model", provider: "scripted", model: "s1" };
+const provider = {
+  id: "scripted",
+  async complete(req) {
+    const n = req.messages.filter((m) => m.role === "assistant").length;
+    const next = script[n];
+    if (!next) throw new Error("script exhausted");
+    await new Promise((r) => setTimeout(r, next.delay ?? 0));
+    if (next.tool) return { model: "s1", stopReason: "tool_use", content: [{ kind: "tool_use", id: "call" + n, name: next.tool.name, input: next.tool.input, origin, trust: "trusted" }] };
+    const heard = req.messages.at(-1).content.map((b) => b.text ?? "").join("");
+    return { model: "s1", stopReason: "end", content: [{ kind: "text", text: next.say + " <" + heard + ">", origin, trust: "trusted" }] };
+  },
+};
+export default { process(ctx) {
+  ctx.provide("provider@1", provider);
+  ctx.provide("models@1", { current: () => ({ kind: "scripted", model: "s1", via: "a script", contextWindow: 1000 }), complete: provider.complete, list: async () => [] });
+} };`;
+
+type Step = { say: string; delay?: number } | { tool: { name: string; input: unknown }; delay?: number };
+type Message = { jsonrpc: "2.0"; id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { code: number; message: string } };
+
+async function desktop(script: Step[]) {
+  const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-home-")));
+  const cwd = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-cwd-")));
+  tmp.push(home, cwd);
+  const dir = path.join(home, "plugins", "fake-model");
+  await mkdir(dir, { recursive: true });
+  await writeFile(
+    path.join(dir, "plugin.json"),
+    JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], replaces: ["jade/models"] }),
+  );
+  await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
+  await writeFile(path.join(dir, "script.json"), JSON.stringify(script));
+
+  const child = spawn(process.execPath, [BIN, "--desktop"], { cwd, env: { ...process.env, JADE_HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", (d) => (stderr += d));
+  /** jade 发来的全部消息：回复、通知、请求 */
+  const got: Message[] = [];
+  const lines: string[] = [];
+  const waiters: { match: (m: Message) => boolean; resolve: (m: Message) => void }[] = [];
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    lines.push(line);
+    const m = JSON.parse(line) as Message;
+    got.push(m);
+    for (const w of [...waiters]) {
+      if (!w.match(m)) continue;
+      waiters.splice(waiters.indexOf(w), 1);
+      w.resolve(m);
+    }
+  });
+  const exited = new Promise<number | null>((r) => child.on("exit", (code) => r(code)));
+  const write = (m: object) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`);
+  /** 等第一条符合的消息（已经到了的也算） */
+  const next = (match: (m: Message) => boolean) =>
+    new Promise<Message>((resolve) => {
+      const seen = got.find(match);
+      if (seen) return resolve(seen);
+      waiters.push({ match, resolve });
+    });
+  let nextId = 1;
+  /** 发请求，等回复：成功时返回 result，失败时返回 { error } */
+  const call = async (method: string, params: Record<string, unknown> = {}): Promise<any> => {
+    const id = nextId++;
+    write({ id, method, params });
+    const reply = await next((m) => m.id === id && m.method === undefined);
+    return reply.error ? { error: reply.error } : reply.result;
+  };
+  const notify = (method: string, params: Record<string, unknown>) => write({ method, params });
+  const notes = (method: string, session?: string) => got.filter((m) => m.method === method && m.id === undefined && (session === undefined || m.params?.session === session));
+  const items = (session: string) => {
+    const byId = new Map<string, any>();
+    for (const m of got) if ((m.method === "item/add" || m.method === "item/update") && m.params?.session === session) byId.set((m.params.item as { id: string }).id, m.params.item);
+    return [...byId.values()];
+  };
+  const turnEnded = (session: string, nth = 1) => next(() => items(session).filter((i) => i.kind === "turn").length >= nth);
+  return { home, cwd, call, notify, write, next, got, lines, notes, items, turnEnded, exited, end: () => child.stdin.end(), stderr: () => stderr };
+}
+
+/** 握手，开一个会话 */
+async function opened(d: Awaited<ReturnType<typeof desktop>>) {
+  await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
+  const { session } = await d.call("session/open");
+  return session as string;
+}
+
+describe("jade --desktop", () => {
+  test("requests before initialize are refused; initialize describes this jade", async () => {
+    const d = await desktop([]);
+    expect(await d.call("session/list")).toEqual({ error: { code: -32002, message: "send initialize first" } });
+    const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
+    expect(info).toMatchObject({ protocol: 1, cwd: d.cwd, home: d.home, model: { kind: "scripted", model: "s1", contextWindow: 1000 }, services: { sessions: true, steer: true, withdraw: true } });
+    expect(typeof info.jade).toBe("string");
+    expect(await d.call("nope")).toMatchObject({ error: { code: -32601 } });
+    expect(await d.call("session/submit", { session: "missing", text: "x" })).toMatchObject({ error: { code: 1001 } });
+    d.end();
+    expect(await d.exited).toBe(0);
+    // stdout 上只有协议
+    for (const l of d.lines) expect(() => JSON.parse(l)).not.toThrow();
+  }, 60_000);
+
+  test("a request sent just before stdin closes is still answered before jade exits", async () => {
+    const d = await desktop([]);
+    d.write({ id: 1, method: "initialize", params: { protocol: 1 } });
+    d.end();
+    expect(await d.exited).toBe(0);
+    expect(d.got.find((m) => m.id === 1)).toMatchObject({ result: { protocol: 1 } });
+  }, 60_000);
+
+  test("a message runs through: busy while it works, then the user's message, the reply and the end of the turn", async () => {
+    const d = await desktop([{ say: "one", delay: 200 }]);
+    const s = await opened(d);
+    expect(await d.call("session/submit", { session: s, text: "hello" })).toEqual({ as: "sent" });
+    await d.turnEnded(s);
+    const items = d.items(s);
+    expect(items.map((i) => i.kind)).toEqual(["user", "assistant", "turn"]);
+    expect(items[0]).toMatchObject({ text: "hello" });
+    expect(items[1]).toMatchObject({ text: "one <hello>" });
+    expect(items[2]).toMatchObject({ reason: "end" });
+    const phases = d.notes("session/phase", s).map((m) => m.params!.busy);
+    expect(phases).toContain("Working");
+    await d.next(() => d.notes("session/phase", s).at(-1)?.params?.busy === undefined);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("a file write that needs approval asks the desktop app, naming the session; allowing it runs the write", async () => {
+    const d = await desktop([{ tool: { name: "write_file", input: { path: "a.txt", content: "hi" } } }, { say: "written" }]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "write it" });
+    const ask = await d.next((m) => m.method === "ui/select");
+    expect(ask.params).toMatchObject({ session: s, title: "Allow write_file?" });
+    expect((ask.params!.options as { value: string }[]).map((o) => o.value)).toContain("once");
+    const awaiting = d.items(s).find((i) => i.kind === "tool");
+    expect(awaiting).toMatchObject({ name: "write_file", state: "awaiting" });
+    d.write({ id: ask.id, result: { value: "once" } });
+    await d.turnEnded(s);
+    expect(d.items(s).find((i) => i.kind === "tool")).toMatchObject({ state: "done" });
+    expect(await readFile(path.join(d.cwd, "a.txt"), "utf8")).toBe("hi");
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("interrupting while a question is open withdraws the question ($/cancel) and ends the turn as aborted", async () => {
+    const d = await desktop([{ tool: { name: "write_file", input: { path: "b.txt", content: "no" } } }]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "write it" });
+    const ask = await d.next((m) => m.method === "ui/select");
+    await d.call("session/abort", { session: s });
+    const cancel = await d.next((m) => m.method === "$/cancel");
+    expect(cancel.params).toEqual({ id: ask.id });
+    await d.turnEnded(s);
+    expect(d.items(s).find((i) => i.kind === "turn")).toMatchObject({ reason: "aborted" });
+    expect(existsSync(path.join(d.cwd, "b.txt"))).toBe(false);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("slash commands run and print into the conversation; commands/list lists them", async () => {
+    const d = await desktop([]);
+    const s = await opened(d);
+    const list = (await d.call("commands/list")) as { name: string }[];
+    expect(list.map((c) => c.name)).toContain("cost");
+    expect(await d.call("session/submit", { session: s, text: "/cost" })).toEqual({ as: "command" });
+    await d.next(() => d.items(s).filter((i) => i.kind === "print").length >= 2);
+    const printed = d.items(s).filter((i) => i.kind === "print");
+    expect(printed[0].text).toEqual({ text: "› /cost", style: "dim" });
+    await d.call("session/submit", { session: s, text: "/nope" });
+    await d.next(() => d.items(s).some((i) => i.kind === "print" && JSON.stringify(i.text).includes("unknown command /nope")));
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("a closed session resumes; session/items pages its conversation and item/details expands a tool result", async () => {
+    const d = await desktop([{ tool: { name: "read_file", input: { path: "notes.txt" } } }, { say: "read" }, { say: "more" }, { say: "again" }]);
+    await writeFile(path.join(d.cwd, "notes.txt"), "line one\nline two\nline three\n");
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "read notes" });
+    await d.turnEnded(s);
+    await d.call("session/submit", { session: s, text: "more" });
+    await d.turnEnded(s, 2);
+    expect(await d.call("session/close", { session: s })).toEqual({});
+    expect(await d.call("session/submit", { session: s, text: "x" })).toMatchObject({ error: { code: 1001 } });
+
+    const back = await d.call("session/open", { resume: s });
+    expect(back).toMatchObject({ session: s, messages: 6 });
+    const last = await d.call("session/items", { session: s, limit: 3 });
+    expect(last.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "assistant", "turn"]);
+    expect(last.more).toBe(true);
+    const older = await d.call("session/items", { session: s, before: last.items[0].seq, limit: 100 });
+    expect(older.more).toBe(false);
+    const tool = older.items.find((i: { kind: string }) => i.kind === "tool");
+    expect(tool).toMatchObject({ name: "read_file", state: "done", more: true });
+    const { details } = await d.call("item/details", { session: s, id: tool.id });
+    expect(JSON.stringify(details)).toContain("line three");
+    expect(await d.call("item/details", { session: s, id: "nothing" })).toMatchObject({ error: { code: 1003 } });
+
+    // 恢复的会话照样能接着说
+    await d.call("session/submit", { session: s, text: "go on" });
+    await d.next(() => d.items(s).some((i) => i.kind === "assistant" && i.text === "again <go on>"));
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("/clear replaces the tab's session and says so with session/replaced", async () => {
+    const d = await desktop([{ say: "one" }, { say: "two" }]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "hi" });
+    await d.turnEnded(s);
+    await d.call("session/submit", { session: s, text: "/clear" });
+    const replaced = await d.next((m) => m.method === "session/replaced");
+    const fresh = (replaced.params!.next as { session: string }).session;
+    expect(replaced.params!.session).toBe(s);
+    expect(fresh).not.toBe(s);
+    expect(await d.call("session/submit", { session: s, text: "x" })).toMatchObject({ error: { code: 1001 } });
+    await d.call("session/submit", { session: fresh, text: "new start" });
+    await d.turnEnded(fresh);
+    expect(d.items(fresh).find((i) => i.kind === "assistant")).toMatchObject({ text: "one <new start>" });
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+});

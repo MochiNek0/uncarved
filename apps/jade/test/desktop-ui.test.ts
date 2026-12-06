@@ -1,0 +1,93 @@
+// jade/desktop 的 ui@1：不启动 jade，直接接一个 Rpc，看它发给外壳的是什么。
+
+import { expect, test } from "bun:test";
+import { Rpc } from "@uncarved/jade-api/rpc";
+import { DesktopUI } from "../plugins/desktop/ui.ts";
+
+/** 一个外壳：收下 jade 发的每一行，请求按 answer 回答 */
+function shell(answer: (method: string, params: any) => unknown = () => null) {
+  const sent: any[] = [];
+  let rpc!: Rpc;
+  rpc = new Rpc(
+    (line) => {
+      const m = JSON.parse(line);
+      sent.push(m);
+      // 外壳的回答异步回来
+      if (m.method && m.id !== undefined && m.method !== "$/cancel") {
+        const result = answer(m.method, m.params);
+        if (result !== undefined) setTimeout(() => rpc.feed(`${JSON.stringify({ jsonrpc: "2.0", id: m.id, result })}\n`), 0);
+      }
+    },
+    () => undefined,
+  );
+  return { rpc, sent };
+}
+
+test("a sub-agent's question goes to its top-level session; one from outside any session has none", async () => {
+  const ui = new DesktopUI();
+  const { rpc, sent } = shell(() => ({ value: "b" }));
+  ui.attach(rpc);
+  ui.child("child", "middle");
+  ui.child("middle", "top");
+  const options = [
+    { label: "A", value: "a" },
+    { label: "B", value: "b" },
+  ];
+  expect(await ui.forCaller({ session: "child" }).select({ title: "Pick", options })).toBe("b");
+  expect(sent[0]).toMatchObject({ method: "ui/select", params: { session: "top", title: "Pick" } });
+  await ui.forCaller({}).select({ title: "Global", options });
+  expect(sent[1].params.session).toBeUndefined();
+});
+
+test("an answer that is not one of the options counts as cancelled; an aborted question sends $/cancel", async () => {
+  const ui = new DesktopUI();
+  const { rpc, sent } = shell((method) => (method === "ui/select" ? { value: "zzz" } : undefined));
+  ui.attach(rpc);
+  const u = ui.forCaller({ session: "s" });
+  expect(await u.select({ title: "Pick", options: [{ label: "A", value: "a" }] })).toBeUndefined();
+
+  const ac = new AbortController();
+  const pending = u.input({ title: "Name?" }, ac.signal);
+  ac.abort();
+  expect(await pending).toBeUndefined();
+  const asked = sent.find((m) => m.method === "ui/input");
+  expect(sent.at(-1)).toEqual({ jsonrpc: "2.0", method: "$/cancel", params: { id: asked.id } });
+});
+
+test("notices before the app connects are sent once it does; styles survive and ANSI colours are dropped", () => {
+  const ui = new DesktopUI();
+  const u = ui.forCaller({ session: "s" });
+  u.notify("\x1b[31mearly\x1b[39m", "warning");
+  const { rpc, sent } = shell();
+  ui.attach(rpc);
+  expect(sent[0]).toMatchObject({ method: "notify", params: { session: "s", message: "early", level: "warning" } });
+
+  const own = u.session!({ session: "s", plugin: "p" })!;
+  own.panel!([{ text: "todo", style: "bold" }, "\x1b[2m done\x1b[22m"]);
+  expect(sent.at(-1)).toMatchObject({ method: "panel", params: { session: "s", plugin: "p", text: [{ text: "todo", style: "bold" }, " done"] } });
+  own.draft!.set("typed");
+  expect(own.draft!.text()).toBe("typed");
+  ui.draft("s", "changed in the app");
+  expect(own.draft!.text()).toBe("changed in the app");
+  own.dispose();
+  expect(sent.slice(-2).map((m) => m.method)).toEqual(["status", "panel"]);
+});
+
+test("a background job sends its tail and keeps the full output for job/output; it can be stopped", async () => {
+  const ui = new DesktopUI();
+  const { rpc, sent } = shell();
+  ui.attach(rpc);
+  let stopped = 0;
+  const job = ui.forCaller({ session: "s" }).job!({ session: "s", kind: "shell", title: "npm test", stop: () => stopped++ });
+  expect(sent[0]).toMatchObject({ method: "job/add", params: { job: 1, session: "s", kind: "shell", title: "npm test", canStop: true } });
+  job.append("x".repeat(5000));
+  job.status("exit 0", true);
+  expect(sent.at(-1)).toMatchObject({ method: "job/update", params: { status: "exit 0", done: true } });
+  expect(sent.at(-1).params.tail).toHaveLength(4000);
+  expect(ui.jobOutput(1)).toHaveLength(5000);
+  expect(ui.stopJob(1)).toBe(true);
+  expect(stopped).toBe(1);
+  job.dispose();
+  expect(sent.at(-1)).toEqual({ jsonrpc: "2.0", method: "job/remove", params: { job: 1, session: "s" } });
+  expect(ui.jobOutput(1)).toBeUndefined();
+});

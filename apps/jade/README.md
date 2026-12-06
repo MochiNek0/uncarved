@@ -130,7 +130,7 @@ jade 默认在改动前问你。用 Shift+Tab 或 `/mode` 切换模式，`ask` /
 
 | 插件 | 能力 |
 |---|---|
-| `jade/tui`、`jade/print`、`jade/serve` | 终端界面、`-p`、`--serve` |
+| `jade/tui`、`jade/print`、`jade/serve`、`jade/desktop` | 终端界面、`-p`、`--serve`、桌面版的前端（`--desktop`，开发中） |
 | `jade/fs`、`jade/shell`、`jade/web` | 文件、命令、网页搜索 |
 | `jade/models` | 模型路由、`/model` |
 | `jade/approval` | 权限审批与审查 |

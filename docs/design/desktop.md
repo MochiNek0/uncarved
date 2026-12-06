@@ -1,6 +1,6 @@
 # 设计：桌面版的协议（jade --desktop）
 
-> 状态：草案 · 2026-12-06。只定协议和 jade 这一侧的插件，外壳（窗口）另写
+> 状态：jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），外壳（窗口）另写。第 13 节是实现时和草案不同的地方
 >
 > 相关：[jade.md](./jade.md) 3.4（前端是插件）、4.3（插件的界面）；`apps/jade/plugins/serve`（无头、多会话，协议的起点）、`apps/jade/plugins/tui/frontend.ts`（终端界面用到的全部服务，协议要覆盖的范围）、`apps/jade/src/rpc.ts`（复用的 JSON-RPC）
 
@@ -21,7 +21,7 @@
 ### 2.1 传输
 
 - `jade --desktop`：新的前端插件 `jade/desktop`，`plugin.json` 里 `"frontend": { "name": "desktop", "flag": "--desktop" }`，提供 `frontend@1` 和 `ui@1`。
-- stdin/stdout：JSON-RPC 2.0，一行一条，直接用 `src/rpc.ts` 的 `Rpc`（双向请求、`$/cancel`、按 LF 切分）。stderr：日志，外壳可以收进自己的日志文件，不显示。
+- stdin/stdout：JSON-RPC 2.0，一行一条，用 `@uncarved/jade-api/rpc` 的 `Rpc`（双向请求、`$/cancel`、按 LF 切分；核心和进程外插件之间用的也是它）。stderr：日志，外壳可以收进自己的日志文件，不显示。
 - stdout 只能有协议。插件不该往 stdout 写（现在只有 `tui`、`serve`、`print` 写，都是前端）；`jade/desktop` 启动时把 `console.log`、`console.info` 改到 stderr，防止第三方插件弄坏协议。外壳收到不是协议的行（`Rpc.onGarbage`）记进日志，不断开。
 - stdin 关闭 = 外壳没了：同 `--serve`，关掉全部会话（仍可恢复）后退出。
 
@@ -187,8 +187,8 @@ type Item =
 ## 11. 实现顺序
 
 1. ~~把 `tui/frontend.ts` 里的输入处理拆成共用模块~~：已做，`@uncarved/jade-api/frontend` 的 `InputController`，测试在 `apps/jade/test/input.test.ts`。jade-api 下次发布要升小版本（新的子路径导出）。
-2. `plugins/desktop`：握手、会话、`session/submit`、Item 和通知、`ui/select`/`ui/input`。测试照 `serve` 的方式，用管道直接写协议，不需要窗口：开会话、发消息、审批走通、`$/cancel` 收起对话框、子会话的问题带顶层会话。
-3. 补上命令面板、补全、键、job、`session/items` 分页、`item/details`。
+2. ~~`plugins/desktop`~~：已做，连同原来第 3 步的命令、补全、键、job、`session/items` 分页、`item/details`。端到端测试 `test/desktop.test.ts`（真的启动 `jade --desktop`），`ui@1` 的测试 `test/desktop-ui.test.ts`（子会话的问题带顶层会话、`$/cancel`、job）。
+3. （并进第 2 步）
 4. 外壳（Tauri）：单会话能对话、能审批 → 多会话侧栏 → 截图排除、打包。
 5. 内存基准：开一个会话跑 N 轮，采样外壳和 jade 两个进程的常驻内存，记进 `apps/jade/docs/benchmarks.md`。
 
@@ -198,3 +198,17 @@ type Item =
 - `session/items` 现算的速度：要拿一个几 MB 的真实会话量一下，决定要不要第 9 节的缓存。
 - 要不要给 `UI` 加 `edit`（第 7 节），让 `jade/editor` 在桌面版里也能用。
 - 外壳打开的文件夹不是 git 仓库、或者在 WSL 里时，`jade` 用哪一份（Windows 的还是 WSL 的）。
+
+## 13. 实现时和草案不同、或者草案没写到的
+
+- **`Rpc` 挪进了 jade-api**（`@uncarved/jade-api/rpc`）：插件不能 import 核心的模块（`test/boundaries.test.ts`）。`src/rpc.ts` 只是从那里转出。处理函数抛出带整数 `code` 的错误（`RpcFailure`）时对方收到这个错误码，第 8 节的错误码靠它。
+- **通知可能比 `session/open` 的回复先到：** 会话打开时插件就加入、设状态栏和面板（`status`、`panel`），这时外壳还不知道这个会话的 id。外壳按会话 id 先收着。恢复的会话要继续的工作在回复之后才开始，所以对话项不会先到。
+- **标签页里换会话：** `/clear`、`/resume`、`/rewind` 在同一个标签页里换掉会话。旧会话离开（仍可恢复），外壳收到 `session/replaced { session: 旧 id, next: { session, title?, messages, held? } }`，之后用新 id。命令弹的对话框属于标签页现在的会话。
+- **`/exit`、`/quit`** 关掉这个标签页的会话，外壳收到 `session/closed { session }`。
+- **命令的回显：** 用户的消息由日志里的 `input.received` 变成 `user` 项；命令不进日志，回显成一个 `print` 项（`› /cost`，dim）。
+- **`turn` 项每一轮都有**，`reason` 是 `end` 也发，外壳自己决定显不显示；`usage` 是这一轮里模型回复的用量之和。
+- **`progress`：** 工具项离开 `running`（变成 done、error、interrupted）时外壳自己去掉它的进度行，jade 不再发一条空的。`tool_input` 的增量不发。
+- **展开的内容：** jade 这一侧最多记 300 项的展开内容，最早的先丢；丢了的（和恢复之前的）`item/details` 从日志重新算，这时没有执行前的 `before`（例如 diff 只剩结果）。
+- **`session/submit`** 在会话停在插件清单变化上时回 1002。
+- **job：** `job/add`、`job/update` 带 `canStop` 和输出的末尾 `tail`（4 KB，100 ms 合一次）；`job/output` 取完整的（最多 100 KB）；`job/stop` 回 `{ stopped }`。
+- **`keys/run`** 在后台执行，出错时发 `notify`（warning）。

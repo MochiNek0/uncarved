@@ -104,7 +104,7 @@
 
 | 服务 | 核心用它做什么 | 默认提供者 |
 |---|---|---|
-| `frontend@1` | 启动后把控制权交给它：`run({ argv, sessions, signal })` | `jade/tui`（`-p` 时 `jade/print`，`--serve` 时 `jade/serve`） |
+| `frontend@1` | 启动后把控制权交给它：`run({ argv, sessions, signal })` | `jade/tui`（`-p` 时 `jade/print`，`--serve` 时 `jade/serve`，`--desktop` 时 `jade/desktop`） |
 | `provider@1` | 新建或恢复会话时取一个 uncarved `Provider` | `jade/models` |
 | `store@1`（可选） | 会话日志存储（内核的 `LogStore`，可以多一个可选的 `release(sessionId)`：会话离开时核心调用，存储可以丢掉为它缓存的状态，之后再写也必须照常工作）；没有提供者时用核心自带的 jsonl | — |
 | `jade@1` | 核心自己提供（不是插件）：每个插件的状态和原因、服务的提供者。`/plugins` 用它；插件可以在 `requires` 里写，但没有插件能提供它 | 核心 |
@@ -306,6 +306,7 @@ jade 对每一条的回答：5.2–5.4、3.3、3.5、第 6 节。
 | `jade/tui` | `frontend@1`（默认）、`ui@1`（含 `session`：状态栏段落、输入框）；启动参数 `--resume <id>`、`-c/--continue`；输入框里的补全（候选来自 `completions@1`）和命令简写（`Command.prefix`）。不认识具体功能：模式、压缩阈值是 jade/modes、jade/compact 自己的状态栏段落，没配模型的提示由 jade/models 给 | `commands@1`、`keys@1`、`renderers@1`；可选 `models@1`、`completions@1`、`sessions@1`、`steer@1`、`withdraw@1` | `ui/*`、`main.ts` 的界面部分（`frontend.ts`）。`tui@1`（local）等第一个要扩展界面的插件出现时再做 |
 | `jade/print` | `frontend@1`（`-p`）、`ui@1` | — | `-p` 模式 |
 | `jade/serve` | `frontend@1`（`--serve`）、`ui@1`：无头常驻，stdin/stdout 一行一个 JSON，用 `sessions.start` 同时跑多个会话 | — | 新增（2026-11-25） |
+| `jade/desktop` | `frontend@1`（`--desktop`）、`ui@1`（按调用方给，问题带着会话）：桌面版外壳的前端，stdin/stdout 上的 JSON-RPC，多会话、能交互，协议见 [desktop.md](./desktop.md) | `commands@1`、`renderers@1` | 新增（2026-12-07） |
 | `jade/commands` | `commands@1`：`register`、`get`、`list`、`byPrefix`。只登记不执行，前端带着 `{ signal, ui, sessions, print }` 调用 `run`。命令可以带一个字符的简写 `prefix`（jade/shell 的 `/sh` 是 `!`）和输入框里的说明 `prefixHint`；简写被占了时命令照常注册、没有简写 | — | 插件命令（`PluginCommand`）。自定义命令（Markdown 文件）以后由单独的插件注册进来 |
 | `jade/keys` | `keys@1`：`register`、`get`、`list`；`shift+tab` 也可以注册 | — | 快捷键 |
 | `jade/completions` | `completions@1`：`register`、`list`。输入框补全的注册表：触发字符、占位提示里的说明、候选菜单下的说明、候选（像路径一样用 / 分层）。前端只管列、排序、插入 | — | 原来写死在 jade/tui 里的 `@` 补全（2026-11-12 拆出） |
