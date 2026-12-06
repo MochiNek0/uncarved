@@ -15,6 +15,9 @@
 // 不用从截图里估坐标。Chrome 和 Edge 的网页内容也在里面；它们第一次被问时才打开网页的无障碍树，所以每个窗口第一次读两遍。
 
 import { spawn } from "node:child_process";
+import { rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { helperDriver, type Driver } from "./driver.ts";
 
 const CSHARP = String.raw`
@@ -1654,14 +1657,37 @@ public static class JadeComputer {
   // 列出过、当过前台的窗口：程序后来把它藏起来（ShowWindow SW_HIDE，常是缩到托盘：F-Box 按 esc，2026-12-05）时，
   // 窗口列表还列它，标 x，window 那步重新显示它。只记见过的：每个程序都有一堆从没显示过的隐藏顶层窗口，有标题、有边框，分不出来
   // 记下窗口所属的进程和类名：句柄号会被回收，换成别的程序从没显示过的隐藏窗口时对不上，不当作"程序藏起来的"
+  // 也记在文件里（JADE_COMPUTER_SEEN，每个 jade 进程一个）：取消、超时会杀掉辅助进程，新起的照样认得之前见过、后来被程序藏起来的窗口
   static readonly Dictionary<long, string> everShown = new Dictionary<long, string>();
+  static readonly string seenFile = Environment.GetEnvironmentVariable("JADE_COMPUTER_SEEN");
+  static bool seenLoaded;
+  static void LoadSeen() {
+    if (seenLoaded) return;
+    seenLoaded = true;
+    if (string.IsNullOrEmpty(seenFile) || !File.Exists(seenFile)) return;
+    try {
+      foreach (var line in File.ReadAllLines(seenFile)) {
+        int i = line.IndexOf(' ');
+        long id;
+        if (i > 0 && long.TryParse(line.Substring(0, i), out id) && IsWindow(new IntPtr(id))) everShown[id] = line.Substring(i + 1);
+      }
+    } catch { }
+  }
   static string Sig(IntPtr h) {
     var c = new StringBuilder(64);
     GetClassName(h, c, c.Capacity);
     return PidOf(h) + ":" + c.ToString();
   }
-  static void Seen(IntPtr h) { everShown[h.ToInt64()] = Sig(h); }
+  static void Seen(IntPtr h) {
+    LoadSeen();
+    long k = h.ToInt64();
+    string sig = Sig(h), old;
+    if (everShown.TryGetValue(k, out old) && old == sig) return;
+    everShown[k] = sig;
+    if (!string.IsNullOrEmpty(seenFile)) { try { File.AppendAllText(seenFile, k + " " + sig + "\n"); } catch { } }
+  }
   static bool SeenBefore(IntPtr h) {
+    LoadSeen();
     string sig;
     return everShown.TryGetValue(h.ToInt64(), out sig) && sig == Sig(h);
   }
@@ -1679,6 +1705,7 @@ public static class JadeComputer {
     }
     IntPtr fg = GetForegroundWindow();
     var sb = new StringBuilder("OK");
+    LoadSeen();
     foreach (var k in new List<long>(everShown.Keys)) if (!IsWindow(new IntPtr(k))) everShown.Remove(k);
     EnumWindows((h, p) => {
       bool shown = IsWindowVisible(h);
@@ -1770,6 +1797,8 @@ public static class JadeComputer {
       if (p.X <= cm.Left + 2 && p.Y <= cm.Top + 2) return "STOP";
     }
     switch (a[0]) {
+      // 只查急停（上面已经查过了）：tool.ts 在 wait、sleep、按住键的时候每隔一会儿发一次
+      case "check": return "OK";
       case "activate": return Activate(long.Parse(a[1]));
       case "click": {
         if (Own(RootAt(int.Parse(a[1]), int.Parse(a[2])))) return OWN_POINT;
@@ -2005,7 +2034,9 @@ export function virtualKey(name: string): number {
 }
 
 export function windowsDriver(): Driver {
-  return helperDriver({
+  // 见过的窗口记在这里（C# 的 everShown），辅助进程重启后读回来；驱动关掉时删掉
+  const seen = path.join(os.tmpdir(), `jade-computer-seen-${process.pid}-${Date.now().toString(36)}.txt`);
+  const d = helperDriver({
     name: "PowerShell helper",
     readyMs: 30_000,
     texts: true,
@@ -2016,14 +2047,22 @@ export function windowsDriver(): Driver {
     windows: true,
     probe: true,
     hold: true,
+    check: true,
     async start() {
       const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64");
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
-        env: { ...process.env, JADE_COMPUTER_CS: CSHARP, JADE_COMPUTER_PID: String(process.pid) },
+        env: { ...process.env, JADE_COMPUTER_CS: CSHARP, JADE_COMPUTER_PID: String(process.pid), JADE_COMPUTER_SEEN: seen },
       });
     },
     keyArgs: (keys) => keys.map((k) => String(virtualKey(k))),
   });
+  return {
+    ...d,
+    close() {
+      d.close();
+      rmSync(seen, { force: true });
+    },
+  };
 }

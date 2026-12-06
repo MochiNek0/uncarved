@@ -17,7 +17,7 @@ import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; frames?: boolean; media?: Media[]; sound?: Sound };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; stopAtCheck?: number; frames?: boolean; media?: Media[]; sound?: Sound };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -60,6 +60,15 @@ function fakeDriver(opts: Opts = {}) {
           },
           async keyUp(keys: string[], signal: AbortSignal) {
             calls.push(`keyup ${keys.join(",")}${signal.aborted ? " (aborted signal)" : ""}`);
+          },
+        }
+      : {}),
+    // 第 stopAtCheck 次查急停时用户已经把鼠标甩到了角落
+    ...(opts.stopAtCheck !== undefined
+      ? {
+          async check() {
+            calls.push("check");
+            if (calls.filter((c) => c === "check").length >= opts.stopAtCheck!) throw new StoppedError("stopped");
           },
         }
       : {}),
@@ -1868,6 +1877,27 @@ describe("computer tool: holding keys and realtime", () => {
     expect(firstText(r)).toContain("Done: holding d down, waited 20 ms, pressed j, released d.");
     expect(settles).toEqual([]);
     expect(calls.some((c) => c.startsWith("baseline"))).toBe(false);
+  });
+
+  test("the corner stop is checked during a wait, a key hold and a script's sleep, and held keys are released", async () => {
+    const list = setup({ hold: true, stopAtCheck: 2 });
+    let started = Date.now();
+    const r = await list.run({ realtime: true, actions: [{ action: "key_down", keys: "d" }, { action: "wait", ms: 10_000 }, { action: "key_up", keys: "d" }] });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(firstText(r)).toContain("The user stopped computer use");
+    expect(list.calls.filter((c) => c.startsWith("key") || c === "check")).toEqual(["keydown d", "check", "check", "keyup d"]);
+
+    const hold = setup({ hold: true, stopAtCheck: 1 });
+    started = Date.now();
+    expect(firstText(await hold.run({ action: "key", keys: "d", ms: 5000 }))).toContain("The user stopped computer use");
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(hold.calls).toContain("keyup d");
+
+    const script = setup({ hold: true, stopAtCheck: 1 });
+    started = Date.now();
+    await script.run({ code: 'await act({action: "key_down", keys: "d"}); await sleep(10000); return "ok";', realtime: true });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(script.calls.filter((c) => c.startsWith("key"))).toEqual(["keydown d", "keyup d"]);
   });
 
   test("in a script a held key stays down across act() calls and sleeps, and is released when the script ends", async () => {

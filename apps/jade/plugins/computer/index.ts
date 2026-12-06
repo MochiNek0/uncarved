@@ -56,14 +56,47 @@ let bridge: Bridge | undefined;
 let home: string | undefined;
 /** 没能准备好扩展的文件夹时的原因 */
 let extensionError: string | undefined;
+/** 端口被占（另一个 jade 先开了服务）、扩展文件夹没准备好时，每隔这么久再试 */
+const BRIDGE_RETRY_MS = 30_000;
+let retry: ReturnType<typeof setInterval> | undefined;
+/**
+ * computer use 开着时开服务，关着时关掉（/computer off）。开过但端口被另一个 jade 占着时重开：
+ * 那个 jade 退出以后这里要接得上，不能等到重启（以前开过一次就不再试）
+ */
 const startBrowser = () => {
-  if (platform !== "windows" || !enabled() || bridge || !home) return;
-  try {
-    bridge = startBridge({ key: prepareExtension(home) });
-    extensionError = undefined;
-  } catch (e) {
-    extensionError = `could not prepare ${extensionDir(home)}: ${e instanceof Error ? e.message : String(e)}`;
+  if (platform !== "windows" || !home) return;
+  if (!enabled()) return stopBrowser();
+  if (bridge?.error()) {
+    bridge.close();
+    bridge = undefined;
   }
+  if (!bridge) {
+    try {
+      bridge = startBridge({ key: prepareExtension(home) });
+      extensionError = undefined;
+    } catch (e) {
+      extensionError = `could not prepare ${extensionDir(home)}: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
+  if (!retry) {
+    retry = setInterval(startBrowser, BRIDGE_RETRY_MS);
+    retry.unref?.();
+  }
+};
+const stopBrowser = () => {
+  if (retry) clearInterval(retry);
+  retry = undefined;
+  bridge?.close();
+  bridge = undefined;
+};
+/**
+ * 驱动拿的是它，不是某一个服务：服务重开、关掉以后，已经建好的驱动跟着用现在的（关掉时没有连接，照旧走 UI Automation）
+ */
+const liveBridge: Bridge = {
+  conns: () => bridge?.conns() ?? [],
+  error: () => bridge?.error(),
+  rejected: () => bridge?.rejected(),
+  close: () => {},
 };
 /** 随 jade 发布的扩展文件 */
 const EXTENSION_SOURCE = fileURLToPath(new URL("./extension", import.meta.url));
@@ -110,7 +143,7 @@ function prepareExtension(h: string): string {
 const newDriver = (): Driver => {
   const d = DRIVERS[platform!]();
   startBrowser();
-  return bridge ? browserDriver(d, bridge) : d;
+  return platform === "windows" ? browserDriver(d, liveBridge) : d;
 };
 
 /** /computer 里说浏览器扩展接上了没有 */
@@ -185,8 +218,7 @@ export default definePlugin({
     ctx.effect(() => () => {
       driver?.close();
       driver = undefined;
-      bridge?.close();
-      bridge = undefined;
+      stopBrowser();
     });
     const renderers = ctx.service<Renderers>("renderers@1");
     // preview（问用户批准时显示）和 review（auto 模式的审查看的）：点的是哪个控件、在哪个窗口

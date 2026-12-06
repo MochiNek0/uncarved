@@ -147,6 +147,8 @@ export interface Driver {
   keyDown?(keys: string[], signal: AbortSignal): Promise<void>;
   /** 倒序松开这些键；急停时也松开（辅助进程不拦） */
   keyUp?(keys: string[], signal: AbortSignal): Promise<void>;
+  /** 只查急停：用户把鼠标甩到了角落时抛 StoppedError。等待（wait、sleep、按住键）期间用：那时没有别的命令替它查。目前只有 Windows 的驱动有 */
+  check?(signal: AbortSignal): Promise<void>;
   /** notches > 0 往下滚 */
   scroll(x: number, y: number, notches: number, signal: AbortSignal): Promise<void>;
   /**
@@ -374,6 +376,8 @@ export interface HelperOptions {
   probe?: boolean;
   /** 辅助进程认得 keydown、keyup 命令 */
   hold?: boolean;
+  /** 辅助进程认得 check 命令（只查急停） */
+  check?: boolean;
 }
 
 const COMMAND_MS = 15_000;
@@ -528,6 +532,13 @@ export function helperDriver(opts: HelperOptions): Driver {
           },
           async keyUp(keys: string[], signal: AbortSignal) {
             await run(`keyup ${(opts.keyArgs ? opts.keyArgs(keys) : keys).join(" ")}`, signal);
+          },
+        }
+      : {}),
+    ...(opts.check
+      ? {
+          async check(signal: AbortSignal) {
+            await run("check", signal);
           },
         }
       : {}),

@@ -846,7 +846,7 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
           let released = false;
           try {
             await d.keyDown(keys, signal);
-            await sleep(hold, signal);
+            await pause(d, hold, signal);
           } finally {
             released = await release(d, keys);
           }
@@ -1256,6 +1256,31 @@ export function elideOldReads(messages: readonly Message[], keep: number): Messa
   return out;
 }
 
+/** 等待期间多久查一次急停 */
+const STOP_POLL_MS = 250;
+
+/**
+ * 等 ms，期间每 STOP_POLL_MS 查一次急停（驱动有 check 时）：急停是辅助进程收到命令时查的，wait、sleep、按住键的时候没有命令，
+ * 鼠标甩到角落要等这段等完才停，而那时多半正按着键（游戏里人物一直跑）。查急停本身出了别的错就不再查，照样等完
+ */
+async function pause(d: Driver, ms: number, signal: AbortSignal): Promise<void> {
+  if (!d.check) return sleep(ms, signal);
+  const end = Date.now() + ms;
+  let checking = true;
+  for (;;) {
+    const left = end - Date.now();
+    if (left <= 0) return;
+    if (!checking) return sleep(left, signal);
+    await sleep(Math.min(STOP_POLL_MS, left), signal);
+    try {
+      await d.check(signal);
+    } catch (err) {
+      if (err instanceof StoppedError || signal.aborted) throw err;
+      checking = false;
+    }
+  }
+}
+
 /** 等 ms；取消时马上结束（按住键时等 5 s、realtime 的 wait 等 10 s，取消了不能等满才松开） */
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise<void>((resolve, reject) => {
@@ -1396,7 +1421,7 @@ async function perform(
   for (const [i, op] of ops.entries()) {
     // 实时：wait 就是等这么久（不等新窗口），之后也不等界面停下
     if (state.realtime && steps[i]!.action === "wait") {
-      await sleep(steps[i]!.ms!, signal);
+      await pause(d, steps[i]!.ms!, signal);
       done.push(`waited ${steps[i]!.ms} ms`);
       continue;
     }
@@ -2035,7 +2060,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       },
       async sleep(ms) {
         if (!(Number.isFinite(ms) && ms >= 0 && ms <= MAX_WAIT_MS)) throw new Error(`sleep takes 0 to ${MAX_WAIT_MS} ms`);
-        await sleep(ms, signal);
+        await pause(d, ms, signal);
       },
       fatal: (err) => err instanceof StoppedError || signal.aborted,
     };
