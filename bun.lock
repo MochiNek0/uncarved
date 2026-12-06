@@ -17,7 +17,7 @@
     },
     "apps/jade": {
       "name": "@uncarved/jade",
-      "version": "0.5.4",
+      "version": "0.6.0",
       "bin": {
         "jade": "./bin/jade.js",
       },
@@ -44,7 +44,7 @@
     },
     "packages/jade-api": {
       "name": "@uncarved/jade-api",
-      "version": "1.7.1",
+      "version": "1.8.0",
       "peerDependencies": {
         "uncarved": "workspace:^",
       },
@@ -62,7 +62,7 @@
     },
     "packages/provider-anthropic": {
       "name": "@uncarved/provider-anthropic",
-      "version": "0.1.5",
+      "version": "0.1.6",
       "dependencies": {
         "@anthropic-ai/sdk": "^1.3.0",
       },
