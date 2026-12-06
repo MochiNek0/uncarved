@@ -175,6 +175,8 @@ function finishReminder(ctx: SessionContext): void {
   let asked = false;
   /** 我们发出、还没收到的说明；收到它不算用户的新输入 */
   let pending: Block | undefined;
+  /** 用户的输入来了几次：排在本轮后面的用户消息先跑完时，afterTurn 里的提醒已经过时，不发 */
+  let inputs = 0;
   ctx.kernel.hook({
     kind: "observe",
     point: "event",
@@ -188,6 +190,7 @@ function finishReminder(ctx: SessionContext): void {
         else {
           todos = undefined;
           asked = false;
+          inputs++;
         }
         return;
       }
@@ -207,10 +210,14 @@ function finishReminder(ctx: SessionContext): void {
       if (e.type !== "turn.ended") return;
       calls.clear();
       if ((e.data as { reason?: unknown }).reason !== "end" || asked || !todos || todos.every((t) => t?.status === "completed")) return;
+      // 不能提问的前端（jade -p、--serve）把最后一条回复当结果：提醒引出的回复会盖掉真正的答案
+      if (!ui?.interactive) return;
       asked = true;
       const text = finishNote(todos);
+      const at = inputs;
       // 本轮完全结束之后再发；不能 await：afterTurn 跑完之后会话才处理排队的输入
       ctx.session.afterTurn(() => {
+        if (inputs !== at) return;
         ui?.notify("[asking the model to update its todo list]");
         pending = { kind: "text", text: `[Note from jade] ${text}`, origin: { by: "plugin", id: ctx.plugin }, trust: "trusted" };
         ctx.session.send({ kind: "message", content: [pending] }).catch(() => {});

@@ -436,6 +436,8 @@ public static class JadeComputer {
       sound = new Loopback(pid == (uint)System.Diagnostics.Process.GetCurrentProcess().Id ? 0 : pid);
       sound.Start();
     }
+    // 截图出错（UAC 的安全桌面、锁屏时 CopyFromScreen 抛"句柄无效"）也要停掉录音：辅助进程常驻，不停的话录音线程一直录下去
+    try {
     const int GAP = 2;
     int cols = 1, rows = n; double best = 0;
     for (int c = 1; c <= n; c++) {
@@ -471,6 +473,9 @@ public static class JadeComputer {
       }
       string audio = sound == null ? "-" : sound.Finish(Uri.UnescapeDataString(wav));
       return "OK " + sw + " " + sh + " " + cols + " " + rows + " " + string.Join(",", times) + " " + audio + " " + Encode(sheet, quality);
+    }
+    } finally {
+      if (sound != null) sound.Stop();
     }
   }
 
@@ -547,7 +552,14 @@ public static class JadeComputer {
       thread.IsBackground = true;
       thread.SetApartmentState(ApartmentState.MTA);
       thread.Start();
-      ready.WaitOne(3000);
+      // 按程序录的激活最多等 3 s，失败了再退回录整台电脑：等够这两步，录音的零点才和第一张图对得上
+      ready.WaitOne(8000);
+    }
+
+    // 停下录音线程（可以多次调用）；停不下来时返回 false
+    public bool Stop() {
+      stop = true;
+      return thread == null || thread.Join(3000);
     }
 
     static void Check(int hr, string what) { if (hr != 0) throw new Exception(what + " failed (0x" + hr.ToString("X8") + ")"); }
@@ -585,6 +597,8 @@ public static class JadeComputer {
     void Record() {
       IntPtr fmt = IntPtr.Zero;
       IAudioClient client = null;
+      // COM 对象用完马上放掉（辅助进程常驻，不等 GC）
+      var com = new List<object>();
       try {
         bool perProcess = false;
         if (pid != 0) {
@@ -596,14 +610,17 @@ public static class JadeComputer {
             scope = "p:" + pid + ":" + Uri.EscapeDataString(ProcessName(pid));
           } catch (Exception e) {
             if (fmt != IntPtr.Zero) { Marshal.FreeCoTaskMem(fmt); fmt = IntPtr.Zero; }
+            if (client != null) com.Add(client);
             client = null;
             scope = "all:" + Uri.EscapeDataString(e.Message);
           }
         }
         if (!perProcess) {
           var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+          com.Add(en);
           IMMDevice dev;
           Check(en.GetDefaultAudioEndpoint(0, 0, out dev), "finding the speakers");
+          com.Add(dev);
           Guid did = typeof(IAudioClient).GUID;
           object d;
           Check(dev.Activate(ref did, 23, IntPtr.Zero, out d), "opening the speakers");
@@ -619,6 +636,7 @@ public static class JadeComputer {
         object o;
         Check(client.GetService(ref iid, out o), "starting the recording");
         var cap = (IAudioCaptureClient)o;
+        com.Add(cap);
         Check(client.Start(), "starting the recording");
         var clock = System.Diagnostics.Stopwatch.StartNew();
         ready.Set();
@@ -655,14 +673,16 @@ public static class JadeComputer {
         error = e.Message;
       } finally {
         if (fmt != IntPtr.Zero) Marshal.FreeCoTaskMem(fmt);
+        if (client != null) com.Add(client);
+        foreach (var c in com) { try { Marshal.ReleaseComObject(c); } catch { } }
         ready.Set();
       }
     }
 
     // 停下并存成 wav：回 "秒数,峰值" 或 "!原因"
     public string Finish(string path) {
-      stop = true;
-      if (thread != null) thread.Join(3000);
+      // 线程没停下时不读 mono：它还在往里加（List 不是线程安全的）
+      if (!Stop()) return "!" + Uri.EscapeDataString("the recording did not stop");
       var ic = System.Globalization.CultureInfo.InvariantCulture;
       if (error != null) return "!" + Uri.EscapeDataString(error);
       if (rate <= 0 || mono.Count == 0) return "!" + Uri.EscapeDataString("no sound data came from the speakers");
@@ -673,11 +693,14 @@ public static class JadeComputer {
           w.Write(Encoding.ASCII.GetBytes("RIFF")); w.Write(36 + n * 2); w.Write(Encoding.ASCII.GetBytes("WAVEfmt "));
           w.Write(16); w.Write((short)1); w.Write((short)1); w.Write(OUT_RATE); w.Write(OUT_RATE * 2); w.Write((short)2); w.Write((short)16);
           w.Write(Encoding.ASCII.GetBytes("data")); w.Write(n * 2);
+          // 降到 16 kHz：每个输出点取它覆盖的那段输入的平均（盒式低通），不是只在两点间插值，
+          // 否则 8 kHz 以上的声音（镲、齿音）折回到语音的频段里
+          var sum = new double[mono.Count + 1];
+          for (int i = 0; i < mono.Count; i++) sum[i + 1] = sum[i] + mono[i];
+          double ratio = (double)rate / OUT_RATE;
           for (int i = 0; i < n; i++) {
-            double src = (double)i * rate / OUT_RATE;
-            int k = (int)src; double fr = src - k;
-            float a = mono[Math.Min(k, mono.Count - 1)], b = mono[Math.Min(k + 1, mono.Count - 1)];
-            float v = (float)(a + (b - a) * fr);
+            int lo = Math.Max(0, (int)Math.Floor((i - 0.5) * ratio + 0.5)), hi = Math.Min(mono.Count, Math.Max(lo + 1, (int)Math.Floor((i + 0.5) * ratio + 0.5)));
+            float v = hi > lo ? (float)((sum[hi] - sum[lo]) / (hi - lo)) : 0f;
             if (v > 1) v = 1; else if (v < -1) v = -1;
             if (Math.Abs(v) > peak) peak = Math.Abs(v);
             w.Write((short)(v * 32767));
@@ -1630,7 +1653,18 @@ public static class JadeComputer {
 
   // 列出过、当过前台的窗口：程序后来把它藏起来（ShowWindow SW_HIDE，常是缩到托盘：F-Box 按 esc，2026-12-05）时，
   // 窗口列表还列它，标 x，window 那步重新显示它。只记见过的：每个程序都有一堆从没显示过的隐藏顶层窗口，有标题、有边框，分不出来
-  static readonly HashSet<long> everShown = new HashSet<long>();
+  // 记下窗口所属的进程和类名：句柄号会被回收，换成别的程序从没显示过的隐藏窗口时对不上，不当作"程序藏起来的"
+  static readonly Dictionary<long, string> everShown = new Dictionary<long, string>();
+  static string Sig(IntPtr h) {
+    var c = new StringBuilder(64);
+    GetClassName(h, c, c.Capacity);
+    return PidOf(h) + ":" + c.ToString();
+  }
+  static void Seen(IntPtr h) { everShown[h.ToInt64()] = Sig(h); }
+  static bool SeenBefore(IntPtr h) {
+    string sig;
+    return everShown.TryGetValue(h.ToInt64(), out sig) && sig == Sig(h);
+  }
 
   // 打开着的顶层窗口，同 alt+tab：看得见、没被 DWM 隐藏（别的虚拟桌面、挂起的 UWP）、有标题，
   // 不是工具窗口、没有所有者（对话框跟着主窗口），除非标了 WS_EX_APPWINDOW；不含 jade 自己的窗口和桌面。EnumWindows 按 Z 序，最近用过的在前
@@ -1645,9 +1679,10 @@ public static class JadeComputer {
     }
     IntPtr fg = GetForegroundWindow();
     var sb = new StringBuilder("OK");
+    foreach (var k in new List<long>(everShown.Keys)) if (!IsWindow(new IntPtr(k))) everShown.Remove(k);
     EnumWindows((h, p) => {
       bool shown = IsWindowVisible(h);
-      if ((!shown && !everShown.Contains(h.ToInt64())) || Own(h)) return true;
+      if ((!shown && !SeenBefore(h)) || Own(h)) return true;
       int cloaked;
       if (DwmGetCloaked(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
       int ex = GetWindowLong(h, -20);
@@ -1661,7 +1696,7 @@ public static class JadeComputer {
       if (c.ToString() == "Progman" || c.ToString() == "WorkerW" || c.ToString() == "Shell_TrayWnd") return true;
       string name;
       if (!exe.TryGetValue(PidOf(h), out name)) name = "";
-      if (shown) everShown.Add(h.ToInt64());
+      if (shown) Seen(h);
       sb.Append(" ").Append(h.ToInt64()).Append(",").Append(IsIconic(h) ? "m" : "").Append(h == fg ? "a" : "").Append(!shown ? "x" : !IsIconic(h) && !Showing(h, h == fg) ? "h" : "")
         .Append(",").Append(B64(name)).Append(",").Append(B64(t.ToString()));
       return true;
@@ -1712,7 +1747,7 @@ public static class JadeComputer {
       IntPtr h = GetForegroundWindow();
       RECT r;
       if (h == IntPtr.Zero) return "OK";
-      if (IsWindowVisible(h) && !Own(h)) everShown.Add(h.ToInt64());
+      if (IsWindowVisible(h) && !Own(h)) Seen(h);
       if (DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RECT))) != 0 && !GetWindowRect(h, out r)) return "OK";
       return "OK " + r.Left + " " + r.Top + " " + r.Right + " " + r.Bottom + (Showing(h, true) ? "" : " h");
     }

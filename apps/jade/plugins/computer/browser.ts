@@ -4,8 +4,13 @@
 //
 // WebSocket 在 node:net 上手写（握手和帧），Node 和 Bun 走同一套，不加依赖。只听 127.0.0.1，只接受 Origin 是本扩展的连接：
 // 网页连不上来。同时开着几个 jade 时只有先占到端口的那个能用扩展。
+//
+// Origin 挡得住网页，挡不住本机别的程序（它可以随便写这个头，也可以在 jade 没开时先占住端口等扩展连过来）。
+// 所以两边还要证明自己知道同一个密钥（$JADE_HOME/browser-extension/key.txt，jade 写下、扩展从自己的文件夹里读）：
+// 连上后 jade 先发 challenge，扩展回 HMAC(key, "extension " + challenge) 和自己的 nonce，jade 核对后才把这条连接当作扩展，
+// 再回 HMAC(key, "jade " + nonce)，扩展核对后才执行命令。对不上就断开。
 
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
 import { StoppedError, type Driver, type Element, type Media, type Page, type Revealed } from "./driver.ts";
 
@@ -29,6 +34,10 @@ const PROBE_MS = 2000;
 const PROBE_POLL_MS = 250;
 /** 高度变了以后要稳住这么久才算加载完 */
 const PROBE_STABLE_MS = 500;
+/** 连上以后这么久内没证明自己知道密钥就断开 */
+const HANDSHAKE_MS = 5000;
+/** 同时最多这么多条还没证明自己的连接 */
+const MAX_PENDING = 8;
 
 /** 一条连接（一个装了扩展的浏览器个人资料） */
 export interface Conn {
@@ -41,13 +50,27 @@ export interface Bridge {
   conns(): Conn[];
   /** 没能开服务时的原因（端口被另一个 jade 占了） */
   error(): string | undefined;
+  /** 最近一次连上来却没通过密钥核对的原因（例如从旧文件夹加载的扩展没有密钥） */
+  rejected(): string | undefined;
   close(): void;
 }
 
 export interface BridgeOptions {
+  /** 和扩展共有的密钥（extension 文件夹里的 key.txt） */
+  key: string;
   port?: number;
   /** 接受哪些 Origin；默认只有本扩展 */
   allow?: (origin: string | undefined) => boolean;
+}
+
+/** 握手里的证明：HMAC-SHA256(key, who + " " + nonce) 的十六进制，扩展用 WebCrypto 算同一个 */
+export function proof(key: string, who: "extension" | "jade", nonce: string): string {
+  return createHmac("sha256", key).update(`${who} ${nonce}`).digest("hex");
+}
+
+function sameProof(a: unknown, b: string): boolean {
+  if (typeof a !== "string" || a.length !== b.length) return false;
+  return timingSafeEqual(Buffer.from(a), Buffer.from(b));
 }
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -197,11 +220,14 @@ function listenNode(port: number, allow: (origin: string | undefined) => boolean
   };
 }
 
-export function startBridge(opts: BridgeOptions = {}): Bridge {
+export function startBridge(opts: BridgeOptions): Bridge {
   const allow = opts.allow ?? ((o) => o === `chrome-extension://${EXTENSION_ID}`);
   const port = opts.port ?? BRIDGE_PORT;
+  const key = opts.key;
   const live = new Set<Conn & { wire: Wire }>();
   let failed: string | undefined;
+  let rejected: string | undefined;
+  let pending = 0;
 
   /** 一条连接上来：记下等回复的请求，收到的回复按 id 交回 */
   const opened = (wire: Wire): Opened => {
@@ -213,6 +239,8 @@ export function startBridge(opts: BridgeOptions = {}): Bridge {
       request<T>(cmd: string, args: object, signal: AbortSignal, ms = REQUEST_MS): Promise<T> {
         return new Promise<T>((resolve, reject) => {
           if (ended) return reject(new Error("the browser extension disconnected"));
+          // 已经停了：AbortSignal.any 返回的也已经停了，之后加的 abort 监听不会再触发，超时也就不管用，会一直等下去
+          if (signal.aborted) return reject(signal.reason);
           const id = ++next;
           const stop = AbortSignal.any([signal, AbortSignal.timeout(ms)]);
           // 等回复时让事件循环一直醒着：Bun（1.3.9，Windows）在没有别的定时器时不去读这条连接，回复到不了，超时也不触发，
@@ -242,16 +270,52 @@ export function startBridge(opts: BridgeOptions = {}): Bridge {
         });
       },
     };
-    live.add(conn);
+    // 先要它证明自己知道密钥，证明之前不发命令、不算连上
+    let authed = false;
+    const challenge = randomBytes(16).toString("hex");
+    /** 这条连接算在 pending 里没有：settle 只减一次 */
+    let counted = false;
+    const settle = () => {
+      if (counted) pending--;
+      counted = false;
+      clearTimeout(timer);
+    };
+    const timer = setTimeout(() => {
+      if (authed) return;
+      rejected = "the extension did not answer jade's key check";
+      wire.close();
+    }, HANDSHAKE_MS);
+    timer.unref?.();
+    if (pending >= MAX_PENDING) {
+      clearTimeout(timer);
+      wire.close();
+    } else {
+      pending++;
+      counted = true;
+      wire.send(JSON.stringify({ challenge }));
+    }
     return {
       message(text) {
-        let m: { id?: number; ok?: boolean; result?: unknown; error?: string; hello?: Conn["hello"] };
+        let m: { id?: number; ok?: boolean; result?: unknown; error?: string; hello?: Conn["hello"]; nonce?: unknown; proof?: unknown };
         try {
           m = JSON.parse(text);
         } catch {
           return;
         }
-        if (m.hello) conn.hello = m.hello;
+        if (!authed) {
+          if (!sameProof(m.proof, proof(key, "extension", challenge)) || typeof m.nonce !== "string" || !/^[0-9a-f]{32,128}$/.test(m.nonce)) {
+            rejected = m.proof === undefined ? "an extension without jade's key connected (an older copy, or loaded from another folder)" : "an extension with a different key connected";
+            settle();
+            wire.close();
+            return;
+          }
+          authed = true;
+          settle();
+          if (m.hello) conn.hello = m.hello;
+          live.add(conn);
+          wire.send(JSON.stringify({ welcome: proof(key, "jade", m.nonce) }));
+          return;
+        }
         if (m.id === undefined) return;
         const w = waiting.get(m.id);
         if (!w) return;
@@ -260,6 +324,7 @@ export function startBridge(opts: BridgeOptions = {}): Bridge {
       },
       closed() {
         ended = true;
+        settle();
         live.delete(conn);
         for (const w of [...waiting.values()]) w.reject(new Error("the browser extension disconnected"));
       },
@@ -276,6 +341,7 @@ export function startBridge(opts: BridgeOptions = {}): Bridge {
   return {
     conns: () => [...live],
     error: () => failed,
+    rejected: () => rejected,
     close() {
       clearInterval(ping);
       for (const c of [...live]) c.wire.close();
@@ -508,7 +574,7 @@ interface Attached {
  * 最后滚回原来的位置。原来只说"没滚到底，要的话自己滚了再读"：linux.sb 一次全给出来，子会话照做两次，读回来一字不差（2026-12-04）
  */
 async function loadMore(
-  run: <T>(fn: string, args: Record<string, unknown>) => Promise<T | undefined>,
+  run: <T>(fn: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<T | undefined>,
   p: Page,
   maxChars: number,
   signal: AbortSignal,
@@ -537,7 +603,8 @@ async function loadMore(
     }
     return { ...p, below: false };
   } finally {
-    await run("probe", { restore: start.top });
+    // 自己的时限：取消以后 signal 已经停了，照样要滚回去，也不能因为扩展不回就一直等
+    await run("probe", { restore: start.top }, AbortSignal.timeout(MARK_MS * 2));
   }
 }
 
@@ -613,14 +680,24 @@ export function browserDriver(base: Driver, bridge: Bridge): Driver {
       return merge(uia, compose(frames).map((e) => toScreen(e, view)), max);
     },
     async texts(maxChars, signal) {
-      if (recent?.texts && Date.now() - recent.at < TEXTS_FRESH_MS) return recent.texts;
+      if (recent?.texts && Date.now() - recent.at < TEXTS_FRESH_MS) {
+        // 缓存是按 6000 字读的：照调用方要的上限截
+        const out: string[] = [];
+        let n = 0;
+        for (const t of recent.texts) {
+          if (n + t.length > maxChars) break;
+          out.push(t);
+          n += t.length;
+        }
+        return out;
+      }
       return base.texts ? base.texts(maxChars, signal) : [];
     },
     async page(maxChars, signal) {
       const a = await quiet(attach(signal), signal);
       if (a) {
-        const run = async <T>(fn: string, args: Record<string, unknown>) =>
-          (await quiet(a.conn.request<FrameResult<T>[]>("run", { tab: a.tab.id, fn, args }, signal), signal))?.[0]?.result ?? undefined;
+        const run = async <T>(fn: string, args: Record<string, unknown>, s = signal) =>
+          (await quiet(a.conn.request<FrameResult<T>[]>("run", { tab: a.tab.id, fn, args }, s), s))?.[0]?.result ?? undefined;
         const p = await run<Page>("page", { maxChars });
         if (p) return p.below && !p.truncated ? await loadMore(run, p, maxChars, signal) : p;
       }
@@ -647,10 +724,8 @@ export function browserDriver(base: Driver, bridge: Bridge): Driver {
       await markAt("typing", signal);
       return base.type(text, signal);
     },
-    async key(keys, signal) {
-      await markAt(keys.join("+"), signal);
-      return base.key(keys, signal);
-    },
+    // 按键不画框：画框要等扩展两个来回（最多 MARK_MS），连着按的键（浏览器里的游戏）会被拖慢；按住、松开也不画
+
     async screenshot(maxSide, signal, quality, mark) {
       await unmark(signal);
       return base.screenshot(maxSide, signal, quality, mark);
@@ -685,7 +760,10 @@ export function browserDriver(base: Driver, bridge: Bridge): Driver {
       const r = recent;
       if (!r) return { handled: false };
       const cx = (x - r.view.x) / r.view.scale, cy = (y - r.view.y) / r.view.scale;
-      if (cx < 0 || cy < 0) return { handled: false };
+      if (cx < 0 || cy < 0 || cx >= r.vw || cy >= r.vh) return { handled: false };
+      // recent 可能是切到别的程序之前读的：前台的还得是那个浏览器窗口的那个标签页，否则会改掉后台网页里的下拉框
+      const now = await quiet(r.conn.request<Tab>("tab", {}, signal), signal);
+      if (!now || now.id !== r.tab.id || now.focused === false) return { handled: false };
       const got = await quiet(r.conn.request<FrameResult<{ handled: boolean; name?: string; error?: string }>[]>("run", { tab: r.tab.id, fn: "choose", args: { x: cx, y: cy, option } }, signal), signal);
       const res = got?.[0]?.result;
       if (!res?.handled) return { handled: false };

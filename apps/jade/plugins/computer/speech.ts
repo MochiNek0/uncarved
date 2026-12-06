@@ -98,6 +98,8 @@ export interface Speech {
 export interface Heard {
   speech: Speech[];
   music: boolean;
+  /** 段落超过 MAX_SEGMENTS 时没有转写的段数 */
+  dropped?: number;
 }
 
 /** VAD 输出里 "1.126 -- 4.268" 那样的行。导出给测试 */
@@ -312,6 +314,7 @@ export async function transcribe(home: string, wav: string, signal: AbortSignal)
         void err;
       }
     }
+    const dropped = Math.max(0, segs.length - MAX_SEGMENTS);
     segs = segs.slice(0, MAX_SEGMENTS);
     if (!segs.length) return { speech: [], music };
     // 按段落切开原始录音，一次交给识别程序
@@ -330,8 +333,10 @@ export async function transcribe(home: string, wav: string, signal: AbortSignal)
       120_000,
     );
     const texts = parseTexts(out);
+    // 结果按行序对应段落：条数对不上时不硬配（会把话安到别的时间点上）
+    if (texts.length !== segs.length) throw new Error(`speech recognition gave ${texts.length} results for ${segs.length} pieces of speech`);
     const speech = segs.flatMap((s, i) => (texts[i] ? [{ start: s.start, end: s.end, text: texts[i]! }] : []));
-    return { speech, music };
+    return { speech, music, ...(dropped ? { dropped } : {}) };
   } finally {
     await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -345,16 +350,19 @@ async function download(url: string, to: string, signal: AbortSignal, progress: 
   if (!res.ok || !res.body) throw new Error(`downloading ${url} failed: HTTP ${res.status}`);
   const hash = createHash("sha256");
   const file = createWriteStream(to);
+  // 写不进去（磁盘满、没有权限）时 error 事件要有人接：不接是未捕获的异常，等 drain、等 end 的也会一直等下去
+  const failed = new Promise<never>((_, reject) => file.once("error", reject));
+  failed.catch(() => undefined);
   let bytes = 0;
   try {
     for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
       hash.update(chunk);
       bytes += chunk.length;
       progress(bytes);
-      if (!file.write(chunk)) await new Promise((r) => file.once("drain", r));
+      if (!file.write(chunk)) await Promise.race([new Promise((r) => file.once("drain", r)), failed]);
     }
   } finally {
-    await new Promise<void>((r) => file.end(r));
+    await Promise.race([new Promise<void>((r) => file.end(r)), failed]).finally(() => file.destroy());
   }
   return hash.digest("hex");
 }

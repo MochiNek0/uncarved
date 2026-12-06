@@ -16,8 +16,13 @@ export const MAX_PDF_PAGES = 20;
 export const DEFAULT_PDF_PAGES = 10;
 /** 转成文字时一次返回的上限（和 read_file 读文本一样，约 25k token） */
 const MAX_TEXT_CHARS = 100_000;
-/** 拆出的 PDF 超过这么大就改成文字：Claude 的请求整个不能超过 32 MB */
-const MAX_DOCUMENT_BYTES = 20_000_000;
+/**
+ * 拆出的 PDF 超过这么大就改成文字。Claude 的请求整个不能超过 32 MB，document 一直留在历史里：
+ * 8 MB 的原文 base64 后约 10.7 MB，历史里有两三块还发得出去（20 MB 时两块就超，之后每次请求都失败）
+ */
+const MAX_DOCUMENT_BYTES = 8_000_000;
+/** web_fetch 的概况最多看这么多页找开头的文字：扫描件每页都没有字，不能把几千页都过一遍 */
+const OVERVIEW_PAGES = 20;
 /** 一页去掉空白后少于这么多字符，算没有文字（扫描件、图） */
 const BLANK_CHARS = 10;
 
@@ -115,6 +120,8 @@ export interface PdfReadOptions {
   /** 显示给模型的文件名或路径 */
   name: string;
   origin: Origin;
+  /** 取消时在页与页之间停下 */
+  signal?: AbortSignal;
 }
 
 /** 读 PDF 的指定页；出错（页码不对、有密码、文件坏了）时返回 isError 的说明 */
@@ -154,6 +161,7 @@ export async function readPdf(data: Uint8Array, opts: PdfReadOptions): Promise<{
     let size = 0;
     let shown = first - 1;
     for (let n = first; n <= last; n++) {
+      opts.signal?.throwIfAborted();
       const t = await pageText(doc, n);
       const part = `--- page ${n} ---\n${t || "(no text)"}`;
       if (parts.length > 0 && size + part.length > MAX_TEXT_CHARS) break;
@@ -174,14 +182,17 @@ export async function readPdf(data: Uint8Array, opts: PdfReadOptions): Promise<{
 }
 
 /** web_fetch 存下 PDF 后告诉模型的概况：页数、标题、开头的文字；读不了时返回原因 */
-export async function pdfOverview(data: Uint8Array, previewChars = 1500): Promise<{ pages: number; title?: string; preview: string } | string> {
+export async function pdfOverview(data: Uint8Array, previewChars = 1500, signal?: AbortSignal): Promise<{ pages: number; title?: string; preview: string } | string> {
   const doc = await open(data);
   if (typeof doc === "string") return doc;
   try {
     const info = (await doc.getMetadata().catch(() => ({ info: undefined }))).info as { Title?: unknown } | undefined;
     const title = typeof info?.Title === "string" && info.Title.trim() ? info.Title.trim() : undefined;
     let preview = "";
-    for (let n = 1; n <= doc.numPages && preview.length < previewChars; n++) preview += (preview ? "\n\n" : "") + (await pageText(doc, n));
+    for (let n = 1; n <= Math.min(doc.numPages, OVERVIEW_PAGES) && preview.length < previewChars; n++) {
+      signal?.throwIfAborted();
+      preview += (preview ? "\n\n" : "") + (await pageText(doc, n));
+    }
     return { pages: doc.numPages, ...(title ? { title } : {}), preview: preview.length > previewChars ? `${preview.slice(0, previewChars)}…` : preview };
   } finally {
     void doc.loadingTask.destroy();

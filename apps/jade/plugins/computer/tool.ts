@@ -842,12 +842,15 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
           }
           // 按住 ms 再松开：游戏里一直往右走 1.5 s。中途取消、急停也松开
           if (!d.keyDown || !d.keyUp) throw new StepFailed("holding keys down is not available here");
-          await d.keyDown(keys, signal);
+          // keyDown 也在 try 里：命令已经写给辅助进程、键已经按下时被取消，await 抛错，照样要松开
+          let released = false;
           try {
+            await d.keyDown(keys, signal);
             await sleep(hold, signal);
           } finally {
-            await release(d, keys);
+            released = await release(d, keys);
           }
+          if (!released) throw new StepFailed(`held ${s.keys} for ${hold} ms but could not release it: it may still be held down`);
           return `held ${s.keys} for ${hold} ms`;
         },
       };
@@ -863,8 +866,9 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
         run: async (d, _, signal, __, held) => {
           if (!d.keyDown || !d.keyUp) throw new StepFailed("holding keys down is not available here");
           if (down) {
-            await d.keyDown(keys, signal);
+            // 先记下再按：按下的命令发出去以后被取消（await 抛错），键可能已经按下了，结束时照样要松开
             for (const k of keys) held.add(k);
+            await d.keyDown(keys, signal);
             return `holding ${s.keys} down`;
           }
           await d.keyUp(keys, signal);
@@ -891,14 +895,22 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
 }
 
 /**
- * 松开按住的键。用自己的超时，不用这次调用的 signal：取消、急停以后 signal 已经停了，键却还按着（游戏里的人物一直往右跑）
+ * 松开按住的键的时限。取消、超时时辅助进程已被杀掉，keyup 要等新起一个（Windows 上 PowerShell 启动加编译 C#，冷启动要好几秒，
+ * 起辅助进程本身最多等 30 s）：时限太短就发不出去，键一直按着
  */
-async function release(d: Driver, keys: readonly string[]): Promise<void> {
-  if (!keys.length || !d.keyUp) return;
+const RELEASE_MS = 35_000;
+
+/**
+ * 松开按住的键，返回松开了没有。用自己的超时，不用这次调用的 signal：取消、急停以后 signal 已经停了，键却还按着（游戏里的人物一直往右跑）。
+ * 辅助进程退出不会让系统松开它用 SendInput 按下的键，所以松不开时要说出来
+ */
+async function release(d: Driver, keys: readonly string[]): Promise<boolean> {
+  if (!keys.length || !d.keyUp) return true;
   try {
-    await d.keyUp([...keys], AbortSignal.timeout(5000));
+    await d.keyUp([...keys], AbortSignal.timeout(RELEASE_MS));
+    return true;
   } catch {
-    // 辅助进程没了：它按着的键随进程结束由系统松开
+    return false;
   }
 }
 
@@ -907,8 +919,8 @@ async function releaseHeld(d: Driver, held: Set<string>, done: string[]): Promis
   if (!held.size) return;
   const keys = [...held];
   held.clear();
-  await release(d, keys);
-  done.push(`released ${keys.join("+")} (still held down at the end)`);
+  if (await release(d, keys)) done.push(`released ${keys.join("+")} (still held down at the end)`);
+  else done.push(`could not release ${keys.join("+")}: it may still be held down (press it on the keyboard to release it)`);
 }
 
 /** drag 松开的位置，当成一步来找（编号、换算坐标、滚动后不按编号都一样） */
@@ -986,7 +998,7 @@ export function watchReport(
   sheet: { cols: number; rows: number; times: readonly number[] },
   every: number,
   samples: readonly { at: number; m: Media }[],
-  sound?: { speech: readonly Speech[]; music?: boolean; source?: string } | { note: string },
+  sound?: { speech: readonly Speech[]; music?: boolean; source?: string; dropped?: number } | { note: string },
 ): string {
   const n = sheet.times.length;
   const lines = [
@@ -1002,7 +1014,8 @@ export function watchReport(
     const at = (sec: number) => (live ? `+${sec.toFixed(1)}s` : clock(timeAt(sec * 1000)));
     const from = sound.source ?? "the sound playing on this computer, so other programs' sound may be in it";
     const music = sound.music ? "; background music was playing under it, and the voice was separated from it to find the sentences" : "";
-    return `Speech heard meanwhile (${from}, turned into text on this computer${music}; the text may have recognition errors):\n${sound.speech.map((x) => `[${at(x.start)}] ${x.text}`).join("\n")}`;
+    const more = sound.dropped ? `\n(${sound.dropped} later pieces of speech were not turned into text: too many in one watch)` : "";
+    return `Speech heard meanwhile (${from}, turned into text on this computer${music}; the text may have recognition errors):\n${sound.speech.map((x) => `[${at(x.start)}] ${x.text}`).join("\n")}${more}`;
   };
   // 每张图对应视频的第几秒：取它之前最近的一次读数往后推（暂停时不推）
   const timeAt = (ms: number): number => {
@@ -1133,7 +1146,11 @@ export function explainSteps(input: unknown, view: Look | undefined, wins?: read
         return realtime ? `wait ${s.ms} ms` : `wait up to ${s.ms} ms`;
       case "window": {
         const w = s.window !== undefined ? wins?.[s.window - 1] : undefined;
-        return w ? `bring the window ${JSON.stringify(w.title.slice(0, 80))} (${w.app}) to the front` : `bring window ${s.window} to the front`;
+        if (!w) return `bring window ${s.window} to the front`;
+        // 程序藏起来的窗口（例如缩到托盘的）会先被重新显示出来：批准时要看得到
+        return w.concealed
+          ? `show the window ${JSON.stringify(w.title.slice(0, 80))} (${w.app}) again, which the program had hidden (for example to the notification area), and bring it to the front`
+          : `bring the window ${JSON.stringify(w.title.slice(0, 80))} (${w.app}) to the front`;
       }
       case "read":
         return "read all the text of the page (it is sent to the model provider)";
@@ -1239,8 +1256,20 @@ export function elideOldReads(messages: readonly Message[], keep: number): Messa
   return out;
 }
 
+/** 等 ms；取消时马上结束（按住键时等 5 s、realtime 的 wait 等 10 s，取消了不能等满才松开） */
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve) => setTimeout(resolve, ms)).then(() => signal.throwIfAborted());
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /** 等界面停下来；看不了屏幕（锁屏、UAC 的安全桌面）时退回固定等 min（change 时等满 max） */
@@ -1739,7 +1768,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         const w = d.window ? await d.window(signal) : undefined;
         if (w && !w.hidden) {
           region = { x: w.x, y: w.y, width: w.width, height: w.height };
-          what = "the active window (no playing video was found in a page)";
+          what = "the active window (no playing video was found in the page itself; a video inside an embedded frame is not read)";
         }
       }
       if (!region) {
@@ -1764,7 +1793,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       const hear = opts.speech?.ready() ? opts.speech : undefined;
       const wav = hear ? path.join(os.tmpdir(), `jade-watch-${process.pid}-${Date.now()}.wav`) : undefined;
       let sheet: Awaited<ReturnType<NonNullable<Driver["frames"]>>>;
-      let sound: { speech: Speech[]; music?: boolean; source?: string } | { note: string } | undefined;
+      let sound: { speech: Speech[]; music?: boolean; source?: string; dropped?: number } | { note: string } | undefined;
       try {
         try {
           sheet = await d.frames(region, count, every, WATCH_SIDE, WATCH_QUALITY, signal, wav);
@@ -1791,7 +1820,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
             try {
               const heard = await hear.transcribe(wav, signal);
               sound = heard.speech.length
-                ? { speech: heard.speech, music: heard.music, source }
+                ? { speech: heard.speech, music: heard.music, source, ...(heard.dropped ? { dropped: heard.dropped } : {}) }
                 : { note: `Sound was playing (${source}), but no speech was recognized in it (music or sound effects only).` };
             } catch (err) {
               signal.throwIfAborted();
@@ -1802,7 +1831,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           sound = { note: `The sound was not heard: speech recognition is not installed. If what is said matters, tell the user they can type ${opts.speech.install} to install it.` };
         }
       } finally {
-        if (wav) await rm(wav, { force: true }).catch(() => undefined);
+        // 取消时辅助进程刚被杀，Windows 上文件可能还占着（EBUSY）：重试几次
+        if (wav) await rm(wav, { force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined);
       }
       return {
         content: [
@@ -2263,7 +2293,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         const note: Block = { kind: "text", text: ONE_STEP_NOTE, origin: { by: "tool", name: "computer" }, trust: "trusted" };
         if (readAfter) {
           const r = await readPage(readAfter as Input, signal);
-          const got: Block[] = typeof r.content === "string" ? [{ kind: "text", text: `The read at the end failed: ${r.content}`, origin: { by: "tool", name: "computer" }, trust: "trusted" }] : r.content;
+          const got: Block[] = typeof r.content === "string" ? [{ kind: "text", text: `The read at the end failed: ${r.content}`, origin: { by: "tool", name: "computer" }, trust: "untrusted" }] : r.content;
           return { content: [...result, ...got] };
         }
         return { content: oneStep ? [...result, note] : result };

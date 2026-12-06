@@ -139,6 +139,11 @@ export class Snapshots {
     await writeFile(file, name);
     const repo = path.join(this.#shadows, name);
     if (!newest) await createShadow(repo, objects);
+    else {
+      // 接着用已有的一代：碰一下它的时间，另一个进程的整理（jade/undo 的 tidy）把它当作刚有人用，不删
+      const now = new Date();
+      await utimes(repo, now, now).catch(() => {});
+    }
     return repo;
   }
 
@@ -151,9 +156,14 @@ export class Snapshots {
     return this.#serial(() => this.#take());
   }
 
-  async #take(): Promise<string | undefined> {
+  async #take(retry = true): Promise<string | undefined> {
     const r = await this.#prepare();
     if (!r) return undefined;
+    // 选中的那一代刚被另一个进程整理掉了（它看的时候这个会话还没记下用它）：重新选一代，再拍
+    if (retry && r.seed && !(await exists(path.join(r.gitDir, "HEAD")))) {
+      this.#ready = undefined;
+      return this.#take(false);
+    }
     await git(["add", "-A", "--ignore-errors", "."], { cwd: r.root, env: r.env }).catch(() => {
       // 有的文件加不进去（被别的程序锁着、嵌套的仓库）：其余的照样拍
     });

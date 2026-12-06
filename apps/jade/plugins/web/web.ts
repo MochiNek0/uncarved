@@ -261,7 +261,7 @@ async function download(fetchImpl: typeof fetch, lookup: Lookup, target: URL, si
   const buf = await readLimited(res, max);
   if (!buf) return { content: `${url.href} is larger than ${max} bytes`, isError: true };
 
-  if (pdf) return savePdf(url, buf, saving);
+  if (pdf) return savePdf(url, buf, saving, signal);
   if (/^image\/(png|jpeg|gif|webp)$/.test(type)) {
     if (buf.length > MAX_IMAGE_BYTES) return { content: `image is ${buf.length} bytes; at most ${MAX_IMAGE_BYTES} can be read`, isError: true };
     return { content: [binaryBlock("image", type, buf)] };
@@ -284,7 +284,7 @@ async function download(fetchImpl: typeof fetch, lookup: Lookup, target: URL, si
  * 否则是文字，见 jade/fs 的 pdf@1）。整个 PDF 放进结果的话，不认 document 块的服务会拒绝之后的每一次请求，
  * 大文件也会一次占满上下文
  */
-async function savePdf(url: URL, buf: Uint8Array, saving: PdfSaving): Promise<Page | Failure> {
+async function savePdf(url: URL, buf: Uint8Array, saving: PdfSaving, signal: AbortSignal): Promise<Page | Failure> {
   const dir = saving.dir();
   const base = decodeURIComponentSafe(path.basename(url.pathname)).replace(/\.pdf$/i, "").replace(/[^\p{L}\p{N}._-]+/gu, "-").slice(0, 60) || "document";
   await mkdir(dir, { recursive: true });
@@ -292,7 +292,7 @@ async function savePdf(url: URL, buf: Uint8Array, saving: PdfSaving): Promise<Pa
   const file = path.join(await realpath(dir), `web-${createHash("sha256").update(url.href).digest("hex").slice(0, 8)}-${base}.pdf`);
   await writeFile(file, buf);
   const size = buf.length >= 1_000_000 ? `${(buf.length / 1_000_000).toFixed(1)} MB` : `${Math.max(1, Math.round(buf.length / 1000))} KB`;
-  const overview = saving.reader ? await saving.reader.overview(buf) : undefined;
+  const overview = saving.reader ? await saving.reader.overview(buf, undefined, signal) : undefined;
   if (overview === undefined) return { at: Date.now(), url: url.href, text: `This is a PDF (${size}), saved to ${file}. Read it with read_file.` };
   if (typeof overview === "string") return { at: Date.now(), url: url.href, text: `This is a PDF (${size}), saved to ${file}, but ${overview}.` };
   const { pages, title, preview } = overview;

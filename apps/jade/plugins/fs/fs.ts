@@ -164,7 +164,7 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
       }
       if (path.extname(full).toLowerCase() === ".pdf") {
         if (info.size > MAX_PDF_BYTES) return { content: `PDF is ${info.size} bytes; at most ${MAX_PDF_BYTES} can be read`, isError: true };
-        return readPdf(await readFile(full), { pages, documents: opts.pdf?.() ?? true, name: display(cwd, full), origin: { by: "tool", name: "read_file" } });
+        return readPdf(await readFile(full), { pages, documents: opts.pdf?.() ?? true, name: display(cwd, full), origin: { by: "tool", name: "read_file" }, signal: ctx.signal });
       }
       if (pages !== undefined) return { content: "pages is only for PDF files; use offset and limit for text", isError: true };
       const buf = await readFile(full);

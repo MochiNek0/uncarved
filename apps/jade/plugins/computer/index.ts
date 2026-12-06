@@ -9,6 +9,8 @@
 // 模型不能看图片时（models@1 的 vision）请求里不给 use_computer；配置了子会话的模型（model）时不看这个。
 // 读不到控件的窗口（微信 4.x）里，系统 OCR 找到的字块拼成图交给模型读（tool.ts 的 readText）：readModel 选读字的模型（默认同子会话），read: false 只用系统 OCR。
 
+import { randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,11 +52,61 @@ const DRIVERS: Record<Platform, () => Driver> = { windows: windowsDriver, macos:
  * computer use 开着时才开，扩展连上之前（最多 30 s）照旧走 UI Automation
  */
 let bridge: Bridge | undefined;
+/** $JADE_HOME：process() 里记下 */
+let home: string | undefined;
+/** 没能准备好扩展的文件夹时的原因 */
+let extensionError: string | undefined;
 const startBrowser = () => {
-  if (platform === "windows" && enabled()) bridge ??= startBridge();
+  if (platform !== "windows" || !enabled() || bridge || !home) return;
+  try {
+    bridge = startBridge({ key: prepareExtension(home) });
+    extensionError = undefined;
+  } catch (e) {
+    extensionError = `could not prepare ${extensionDir(home)}: ${e instanceof Error ? e.message : String(e)}`;
+  }
 };
-/** 扩展的文件夹：在 chrome://extensions 里"加载已解压的扩展程序"选它 */
-const EXTENSION_DIR = fileURLToPath(new URL("./extension", import.meta.url));
+/** 随 jade 发布的扩展文件 */
+const EXTENSION_SOURCE = fileURLToPath(new URL("./extension", import.meta.url));
+/**
+ * 用户加载的扩展文件夹：在 chrome://extensions 里"加载已解压的扩展程序"选它。
+ * 放在 $JADE_HOME 下：密钥只在这里，不写进 jade 的安装目录（不会跟着发布出去，升级也不会丢）
+ */
+const extensionDir = (h: string) => path.join(h, "browser-extension");
+
+/**
+ * 把扩展复制到 $JADE_HOME/browser-extension（内容变了才写，升级 jade 后跟着更新），没有密钥时生成一个（key.txt），返回密钥。
+ * 扩展从自己的文件夹读 key.txt，和 jade 互相证明（browser.ts 开头）
+ */
+function prepareExtension(h: string): string {
+  const dir = extensionDir(h);
+  const copy = (from: string, to: string) => {
+    mkdirSync(to, { recursive: true });
+    for (const e of readdirSync(from, { withFileTypes: true })) {
+      const a = path.join(from, e.name), b = path.join(to, e.name);
+      if (e.isDirectory()) copy(a, b);
+      else if (e.isFile()) {
+        const data = readFileSync(a);
+        let old: Buffer | undefined;
+        try {
+          old = readFileSync(b);
+        } catch {}
+        if (!old || !old.equals(data)) writeFileSync(b, data);
+      }
+    }
+  };
+  copy(EXTENSION_SOURCE, dir);
+  const file = path.join(dir, "key.txt");
+  try {
+    const k = readFileSync(file, "utf8").trim();
+    if (/^[0-9a-f]{64}$/.test(k)) return k;
+  } catch {}
+  const k = randomBytes(32).toString("hex");
+  writeFileSync(file, k + "\n", { mode: 0o600 });
+  try {
+    chmodSync(file, 0o600);
+  } catch {}
+  return k;
+}
 const newDriver = (): Driver => {
   const d = DRIVERS[platform!]();
   startBrowser();
@@ -69,10 +121,12 @@ function browserStatus(): string {
     const agents = conns.map((c) => /(Edg|Chrome)\/[\d.]+/.exec(c.hello?.agent ?? "")?.[0] ?? "a browser").join(", ");
     return `Browser extension: connected (${agents}). In that browser, pages are read from the page itself.\n`;
   }
-  const why = bridge?.error();
+  const why = extensionError ?? bridge?.error() ?? bridge?.rejected();
+  const dir = home ? extensionDir(home) : "the browser-extension folder in jade's home";
   return (
     `Browser extension: not connected${why ? ` (${why})` : ""}. To let computer use read pages in Chrome or Edge from the page itself, ` +
-    `open chrome://extensions in the browser profile it should use, turn on developer mode, click "Load unpacked" and pick ${EXTENSION_DIR}; ` +
+    `open chrome://extensions in the browser profile it should use, turn on developer mode, click "Load unpacked" and pick ${dir} ` +
+    "(remove a jade extension loaded from another folder first: it has no key and is refused); " +
     "it connects within 30 s while computer use is on.\n"
   );
 }
@@ -80,6 +134,7 @@ function browserStatus(): string {
 export default definePlugin({
   process(ctx) {
     on = ctx.config.enabled === true || process.env.JADE_COMPUTER === "1";
+    home = ctx.home;
     startBrowser();
     const configFile = path.join(ctx.home, "config.json");
     ctx.service<Commands>("commands@1")?.register({
@@ -100,7 +155,7 @@ export default definePlugin({
           } catch (e) {
             return `Could not install speech recognition: ${e instanceof Error ? e.message : String(e)}`;
           }
-          return `Speech recognition is installed in ${speechDir(ctx.home)}. From the next session, watch also records the sound playing on the computer and turns what is said into text, on this computer.`;
+          return `Speech recognition is installed in ${speechDir(ctx.home)}. From now on, watch also records the sound playing on the computer and turns what is said into text, on this computer.`;
         }
         const env = process.env.JADE_COMPUTER === "1" ? " JADE_COMPUTER=1 keeps it on whatever config.json says." : "";
         if (!arg) {

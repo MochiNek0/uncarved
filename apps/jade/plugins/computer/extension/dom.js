@@ -545,9 +545,14 @@ globalThis.__jade = (() => {
     if (!vids.length) return { vw, vh, dpr: devicePixelRatio || 1, video: null };
     vids.sort((a, b) => Number(b.playing) - Number(a.playing) || b.area - a.area);
     const { v, r } = vids[0];
+    // 压在视频上、此刻看得见的：弹幕播放器把放完的弹幕留在元素池里藏起来，不能当成正在显示的
     const over = (el) => {
       const q = el.getBoundingClientRect();
-      return q.width > 0 && q.height > 0 && q.right > r.left && q.left < r.right && q.bottom > r.top && q.top < r.bottom;
+      if (!(q.width > 0 && q.height > 0 && q.right > r.left && q.left < r.right && q.bottom > r.top && q.top < r.bottom)) return false;
+      // checkVisibility 连祖先的 opacity、display 一起看（Chrome 121 起）
+      if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+      const st = getComputedStyle(el);
+      return st.visibility !== "hidden" && st.display !== "none" && Number(st.opacity) > 0.05;
     };
     const texts = (re) => {
       const out = [];

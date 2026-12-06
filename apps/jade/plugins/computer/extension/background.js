@@ -5,6 +5,25 @@
 const SERVER = "ws://127.0.0.1:47615/jade";
 let ws;
 
+// 连过来的是不是 jade：本机别的程序也能在 jade 没开时占住这个端口。jade 把密钥写在这个文件夹的 key.txt 里
+// （jade 把扩展复制到 $JADE_HOME/browser-extension 并写下密钥，要从那里加载），两边各证明一次自己知道它（见 browser.ts 开头）
+async function readKey() {
+  try {
+    const r = await fetch(chrome.runtime.getURL("key.txt"));
+    if (!r.ok) return undefined;
+    const k = (await r.text()).trim();
+    return /^[0-9a-f]{64}$/.test(k) ? k : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function proof(key, who, nonce) {
+  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(`${who} ${nonce}`)));
+  return [...sig].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 function connect() {
   if (ws && ws.readyState <= WebSocket.OPEN) return;
   let sock;
@@ -14,15 +33,41 @@ function connect() {
     return;
   }
   ws = sock;
-  sock.onopen = () => {
-    sock.send(JSON.stringify({ hello: { version: chrome.runtime.getManifest().version, agent: navigator.userAgent } }));
-    showConnected(true);
-  };
+  // 对方证明了自己是 jade 之后才执行命令
+  let trusted = false;
+  let nonce;
+  /** jade 应当回的 welcome：发 hello 之前算好，收到时同步核对（之后紧跟着的命令不会赶在核对之前到） */
+  let expected;
   sock.onmessage = async (e) => {
     let m;
     try {
       m = JSON.parse(e.data);
     } catch {
+      return;
+    }
+    if (!trusted) {
+      if (typeof m.challenge === "string" && nonce === undefined) {
+        nonce = "";
+        const key = await readKey();
+        if (!key) {
+          showConnected(false, "no key: load this extension from the browser-extension folder in jade's home");
+          sock.close();
+          return;
+        }
+        const mine = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+        const answer = await proof(key, "extension", m.challenge);
+        expected = await proof(key, "jade", mine);
+        nonce = mine;
+        if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify({ hello: { version: chrome.runtime.getManifest().version, agent: navigator.userAgent }, nonce: mine, proof: answer }));
+        return;
+      }
+      if (typeof m.welcome === "string" && expected !== undefined && m.welcome === expected) {
+        trusted = true;
+        showConnected(true);
+        return;
+      }
+      // 不是 jade（或者密钥对不上）：什么都不做，断开
+      sock.close();
       return;
     }
     // jade 每 20 s 发一次：收到消息 service worker 就不会被停掉
@@ -38,14 +83,14 @@ function connect() {
   sock.onclose = () => {
     if (ws === sock) {
       ws = undefined;
-      showConnected(false);
+      if (trusted) showConnected(false);
     }
   };
 }
 
 // 工具栏图标的提示文字说接上 jade 没有（不加角标：会盖住吉祥物）
-function showConnected(on) {
-  chrome.action.setTitle({ title: on ? "jade computer use: connected to jade" : "jade computer use: jade is not running" }).catch(() => {});
+function showConnected(on, why) {
+  chrome.action.setTitle({ title: on ? "jade computer use: connected to jade" : `jade computer use: ${why || "jade is not running"}` }).catch(() => {});
 }
 
 async function activeTab() {

@@ -29,29 +29,47 @@ const port = () => 40000 + Math.floor(Math.random() * 20000);
 
 /**
  * 当扩展用的 WebSocket 客户端，在另一个 Node 进程里跑（Bun 的客户端和服务端在同一个进程里时，客户端关掉连接以后整个进程卡住）。
- * 回 tab 等命令原样返回；fail 回错误；big 回 7 万字；close 关掉连接。stdout 打 open 或 error
+ * 先和 background.js 一样过密钥核对（key 是 "-" 时像旧版扩展那样不带证明直接发 hello），jade 的 welcome 对不上就断开。
+ * 回 tab 等命令原样返回；fail 回错误；big 回 7 万字；close 关掉连接。stdout 打 open（核对通过）、closed 或 error
  */
 const CLIENT = `
+const { createHmac, randomBytes } = require("node:crypto");
+const key = process.argv[2];
+const proof = (who, nonce) => createHmac("sha256", key).update(who + " " + nonce).digest("hex");
 const ws = new WebSocket("ws://127.0.0.1:" + process.argv[1] + "/jade");
-ws.onopen = () => { ws.send(JSON.stringify({ hello: { version: "0.1.0", agent: "Mozilla/5.0 Chrome/158.0.1.2" } })); console.log("open"); };
-ws.onerror = () => { console.log("error"); process.exit(1); };
-ws.onclose = () => process.exit(0);
+const hello = { version: "0.2.0", agent: "Mozilla/5.0 Chrome/158.0.1.2" };
+let nonce, trusted = false, connected = false;
+ws.onopen = () => { connected = true; };
+// 连上以后被 jade 断开也可能报 error（直接关掉了 socket）
+ws.onerror = () => { console.log(connected ? (trusted ? "" : "closed") : "error"); process.exit(1); };
+ws.onclose = () => { if (!trusted) console.log("closed"); process.exit(0); };
 ws.onmessage = (e) => {
   const m = JSON.parse(String(e.data));
+  if (!trusted) {
+    if (m.challenge) {
+      if (key === "-") return ws.send(JSON.stringify({ hello }));
+      nonce = randomBytes(16).toString("hex");
+      return ws.send(JSON.stringify({ hello, nonce, proof: proof("extension", m.challenge) }));
+    }
+    if (m.welcome && m.welcome === proof("jade", nonce)) { trusted = true; console.log("open"); return; }
+    return ws.close();
+  }
   if (m.cmd === "ping") return;
   if (m.cmd === "close") return ws.close();
   if (m.cmd === "fail") return ws.send(JSON.stringify({ id: m.id, ok: false, error: "nope" }));
   ws.send(JSON.stringify({ id: m.id, ok: true, result: m.cmd === "big" ? "字".repeat(70000) : { cmd: m.cmd, args: m.args } }));
 };`;
 
-/** 起客户端，等它连上（open）或失败（error） */
-function fakeExtension(p: number): Promise<{ state: string; kill(): void }> {
-  const child = spawn("node", ["-e", CLIENT, String(p)], { stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
+const KEY = "ab".repeat(32);
+
+/** 起客户端，等它通过核对（open）、被断开（closed）或连不上（error） */
+function fakeExtension(p: number, key = KEY): Promise<{ state: string; kill(): void }> {
+  const child = spawn("node", ["-e", CLIENT, String(p), key], { stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
   return new Promise((resolve) => {
     let out = "";
     child.stdout!.on("data", (d) => {
       out += d;
-      if (/open|error/.test(out)) resolve({ state: out.trim(), kill: () => child.kill() });
+      if (/open|closed|error/.test(out)) resolve({ state: out.trim(), kill: () => child.kill() });
     });
     child.on("exit", () => resolve({ state: out.trim() || "exited", kill() {} }));
   });
@@ -74,7 +92,7 @@ async function until(f: () => boolean, ms = 5000) {
 describe("bridge", () => {
   test("answers requests from the extension, long messages included, and fails what is waiting when it goes away", async () => {
     const p = port();
-    const bridge = startBridge({ port: p, allow: () => true });
+    const bridge = startBridge({ port: p, key: KEY, allow: () => true });
     const ext = await fakeExtension(p);
     try {
       expect(ext.state).toBe("open");
@@ -94,7 +112,7 @@ describe("bridge", () => {
 
   test("only the extension's origin may connect", async () => {
     const p = port();
-    const bridge = startBridge({ port: p });
+    const bridge = startBridge({ port: p, key: KEY });
     try {
       expect((await fakeExtension(p)).state).toBe("error");
       expect(bridge.conns()).toHaveLength(0);
@@ -103,10 +121,42 @@ describe("bridge", () => {
     }
   });
 
+  test("a client that does not know the key is dropped and never listed", async () => {
+    const p = port();
+    const bridge = startBridge({ port: p, key: KEY, allow: () => true });
+    try {
+      expect((await fakeExtension(p, "cd".repeat(32))).state).toBe("closed");
+      expect(bridge.rejected()).toContain("different key");
+      // 旧版扩展：不带证明
+      expect((await fakeExtension(p, "-")).state).toBe("closed");
+      expect(bridge.rejected()).toContain("without jade's key");
+      expect(bridge.conns()).toHaveLength(0);
+    } finally {
+      bridge.close();
+    }
+  });
+
+  test("a request with a signal that has already stopped fails at once", async () => {
+    const p = port();
+    const bridge = startBridge({ port: p, key: KEY, allow: () => true });
+    const ext = await fakeExtension(p);
+    try {
+      await until(() => bridge.conns().length === 1);
+      const stopped = new AbortController();
+      stopped.abort(new Error("stopped"));
+      const started = Date.now();
+      expect(await failure(bridge.conns()[0]!.request("tab", {}, stopped.signal))).toBe("stopped");
+      expect(Date.now() - started).toBeLessThan(1000);
+    } finally {
+      ext.kill();
+      bridge.close();
+    }
+  });
+
   test("a second bridge on the same port says the port is taken", async () => {
     const p = port();
-    const a = startBridge({ port: p, allow: () => true });
-    const b = startBridge({ port: p, allow: () => true });
+    const a = startBridge({ port: p, key: KEY, allow: () => true });
+    const b = startBridge({ port: p, key: KEY, allow: () => true });
     try {
       await until(() => b.error() !== undefined);
       expect(b.error()).toContain("in use");
@@ -236,7 +286,7 @@ function fakeBridge(answer: (cmd: string, args: { fn?: string; args?: Record<str
       return answer(cmd, args) as T;
     },
   };
-  return { calls, conns: () => [conn], error: () => undefined, close() {} };
+  return { calls, conns: () => [conn], error: () => undefined, rejected: () => undefined, close() {} };
 }
 
 const UIA: Element[] = [

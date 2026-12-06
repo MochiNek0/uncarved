@@ -1927,7 +1927,7 @@ describe("computer tool: watch", () => {
     const win = setup({ elements: FORM, frames: true, window: { x: 10, y: 20, width: 800, height: 600 } });
     const r = await win.run({ action: "watch", seconds: 3 });
     expect(win.calls).toContain("frames 10,20 800x600 n 4 every 750 side 1536 q70");
-    expect(firstText(r)).toContain("Watched the active window (no playing video was found in a page) for 3 s: 4 pictures");
+    expect(firstText(r)).toContain("Watched the active window (no playing video was found in the page itself; a video inside an embedded frame is not read) for 3 s: 4 pictures");
     expect(firstText(r)).not.toContain("Video:");
 
     const el = setup({ elements: FORM, frames: true });

@@ -176,6 +176,17 @@ describe("todo_write", () => {
       }
     });
 
+    test("no note under a frontend that cannot ask (jade -p): the last reply is the result", async () => {
+      const { host, requests } = await scripted([use(["u1", "todo_write", { todos: left }]), say("the answer")], { flags: ["-p"] });
+      try {
+        const s = await host.sessions.open();
+        await turn(s, msg("do it"));
+        expect(requests.length).toBe(2);
+      } finally {
+        await host.close();
+      }
+    });
+
     test("a failed todo_write does not count", async () => {
       const { host, requests } = await scripted([use(["u1", "todo_write", { todos: "nope" }]), say("done")]);
       try {

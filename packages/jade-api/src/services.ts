@@ -385,9 +385,9 @@ export interface Pdf {
    * model 是会话自己配的模型（ctx.session.model）：按它判断能不能直接读 PDF，不给时看当前模型。
    * 页码不对、有密码、文件坏了时 isError
    */
-  read(data: Uint8Array, opts: { pages?: string; name: string; origin: Block["origin"]; model?: string }): Promise<{ content: Block[] | string; isError?: boolean }>;
-  /** 页数、标题、开头 previewChars 个字符的文字；读不了时返回原因 */
-  overview(data: Uint8Array, previewChars?: number): Promise<{ pages: number; title?: string; preview: string } | string>;
+  read(data: Uint8Array, opts: { pages?: string; name: string; origin: Block["origin"]; model?: string; signal?: AbortSignal }): Promise<{ content: Block[] | string; isError?: boolean }>;
+  /** 页数、标题、开头 previewChars 个字符的文字（最多看前 20 页）；读不了时返回原因。signal 停了时抛出 */
+  overview(data: Uint8Array, previewChars?: number, signal?: AbortSignal): Promise<{ pages: number; title?: string; preview: string } | string>;
 }
 
 // ---------- undo@1（jade/undo） ----------
