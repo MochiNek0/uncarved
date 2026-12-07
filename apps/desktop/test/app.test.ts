@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { createApp, type Storage } from "../src/app.ts";
 import type { Spawn } from "../src/jade.ts";
-import { keyOf } from "../src/store.ts";
+import { keyOf, shownWorkspaces } from "../src/store.ts";
 
 const BIN = path.resolve(import.meta.dir, "../../jade/bin/jade.js");
 
@@ -235,6 +235,21 @@ test("each folder has its own jade; the sidebar comes from the session index; an
   expect(again.running()).toEqual([wb]);
   await until(() => again.state.workspaces[wa]?.sessions.length, "the index in the sidebar");
   again.shutdown();
+
+  // 一个文件夹都没加过：在用户目录起 jade，侧栏照样列出索引；用户目录自己没有会话，不列、不选中
+  const home = await folder();
+  const blank = createApp(spawn, { storage: { folders: () => [], setFolders: () => {} }, idleMs });
+  await blank.boot(undefined, home);
+  expect(blank.running()).toEqual([keyOf(home)]);
+  expect(blank.state.selected).toBeUndefined();
+  await until(() => blank.state.workspaces[wa]?.sessions.length, "the index without a folder");
+  expect(shownWorkspaces(blank.state)).not.toContain(keyOf(home));
+  expect(shownWorkspaces(blank.state)).toContain(wa);
+  // 闲够了照常结束
+  blank.sweep(0);
+  blank.sweep(idleMs);
+  expect(blank.running()).toEqual([]);
+  blank.shutdown();
 }, 60_000);
 
 /** 1×1 的 PNG */

@@ -5,7 +5,7 @@ import { parsePatch, splitRows } from "../src/diff.ts";
 import { keySpec } from "../src/keys.ts";
 import type { Item, Step } from "../src/protocol.ts";
 import { ago, duration, rankModels, tokens } from "../src/format.ts";
-import { apply, emptyApp, emptySession, emptyWorkspace, keyOf, MAX_ITEMS, putItem, putPage } from "../src/store.ts";
+import { apply, emptyApp, emptySession, emptyWorkspace, keyOf, MAX_ITEMS, putItem, putPage, shownWorkspaces } from "../src/store.ts";
 
 const say = (seq: number, text = `a${seq}`): Item => ({ kind: "assistant", id: `a${seq}`, seq, text });
 const print = (id: string, after: number): Item => ({ kind: "print", id, after, text: id });
@@ -182,6 +182,23 @@ test("keys become keys@1's specs; the keys text editing needs are left alone", (
     undefined,
     undefined,
   ]);
+});
+
+test("the sidebar lists added folders first, then folders from the index by recency, and hides a folder with nothing in it", () => {
+  const a = emptyApp();
+  const at = (t: string) => [{ id: t, cwd: "x", title: t, at: t }];
+  a.workspaces = {
+    added: emptyWorkspace("added", true),
+    old: { ...emptyWorkspace("old", false), sessions: at("2026-01-01") },
+    recent: { ...emptyWorkspace("recent", false), sessions: at("2026-02-01") },
+    home: emptyWorkspace("home", false),
+    open: emptyWorkspace("open", false),
+  };
+  a.folders = ["added"];
+  a.sessions = { s: emptySession("s", "open") };
+  expect(shownWorkspaces(a)).toEqual(["added", "recent", "old", "open"]);
+  a.selected = "home";
+  expect(shownWorkspaces(a)).toContain("home");
 });
 
 describe("the trace", () => {

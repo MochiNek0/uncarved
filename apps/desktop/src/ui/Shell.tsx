@@ -6,7 +6,7 @@
 import { createEffect, createMemo, createSignal, For, type JSX, Match, on, onCleanup, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { ago } from "../format.ts";
-import type { SessionState, WorkspaceState } from "../store.ts";
+import { type SessionState, shownWorkspaces, type WorkspaceState } from "../store.ts";
 import { Composer, type Files } from "./Composer.tsx";
 import { Conversation } from "./Conversation.tsx";
 import { Dialogs } from "./Dialogs.tsx";
@@ -72,7 +72,7 @@ export function Shell(props: { app: App; host: Host }) {
 
   return (
     <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""}`} style={{ "--side-w": `${prefs.sidebarWidth()}px` }}>
-      <Show when={Object.keys(st.workspaces).length > 0} fallback={<Welcome choose={choose} />}>
+      <Show when={shownWorkspaces(st).length > 0} fallback={<Welcome choose={choose} />}>
         <Sidebar app={a} choose={choose} side={side} openSettings={() => {
             setDrawer(false);
             setSettings(true);
@@ -271,14 +271,7 @@ function displayName(st: App["state"], ws: string): { name: string; parent?: str
 
 function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings: () => void }) {
   const st = props.app.state;
-  /** 工作区的顺序：用户加的按加的顺序在前，只从索引来的按最近用过排在后面 */
-  const order = createMemo(() => {
-    const recent = (k: string) => st.workspaces[k]?.sessions[0]?.at ?? "";
-    const others = Object.keys(st.workspaces)
-      .filter((k) => !st.folders.includes(k))
-      .sort((x, y) => recent(y).localeCompare(recent(x)));
-    return [...st.folders.filter((k) => st.workspaces[k]), ...others];
-  });
+  const order = createMemo(() => shownWorkspaces(st));
   const more = () => Object.values(st.workspaces).some((w) => w.more);
   /** 新会话开在现在看的文件夹里；没有就是第一个 */
   const fresh = () => {

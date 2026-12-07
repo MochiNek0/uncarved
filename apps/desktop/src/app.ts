@@ -247,13 +247,18 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     await refreshList();
   }
 
-  /** 开始：用户加过的文件夹列出来，起最先要看的那个工作区的 jade（它顺便回答整个侧栏） */
-  async function boot(first?: string) {
+  /**
+   * 开始：用户加过的文件夹列出来，起最先要看的那个工作区的 jade（它顺便回答整个侧栏）。
+   * 一个都没有时在用户目录起一个（同 deepseek-harness 在用户目录起它的服务），侧栏照样列出索引里的会话；
+   * 它不选中、不算用户加的，闲够了照常结束
+   */
+  async function boot(first?: string, home?: string) {
     const folders = storage?.folders() ?? [];
     for (const f of folders) ensureWorkspace(f, true);
     setState("folders", folders.map(keyOf));
     const pick = first ?? folders[0];
     if (pick) await addFolder(pick);
+    else if (home) await connect(ensureWorkspace(home, false));
   }
 
   /** 加一个文件夹（已经有的就是选中它），起它的 jade */

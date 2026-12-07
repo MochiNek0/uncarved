@@ -173,6 +173,20 @@ export function keyOf(cwd: string): string {
 
 export const emptyWorkspace = (cwd: string, pinned: boolean): WorkspaceState => ({ cwd, process: "stopped", sessions: [], more: false, pinned });
 
+/**
+ * 侧栏列出的工作区：用户加的按加的顺序在前，只从索引来的按最近用过排在后面。
+ * 既不是用户加的、索引里也没有会话、也没开着会话、也没选中的不列（例如只为侧栏在用户目录起的 jade）
+ */
+export function shownWorkspaces(a: AppState): string[] {
+  const recent = (k: string) => a.workspaces[k]?.sessions[0]?.at ?? "";
+  const open = new Set(Object.values(a.sessions).map((s) => s.ws));
+  const others = Object.keys(a.workspaces)
+    .filter((k) => !a.folders.includes(k))
+    .filter((k) => a.workspaces[k]!.sessions.length > 0 || open.has(k) || a.selected === k)
+    .sort((x, y) => recent(y).localeCompare(recent(x)));
+  return [...a.folders.filter((k) => a.workspaces[k]), ...others];
+}
+
 export const emptySession = (id: string, ws: string, title?: string): SessionState => ({
   id,
   ws,

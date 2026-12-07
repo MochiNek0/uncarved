@@ -1,7 +1,9 @@
-// 窗口的入口：用 Tauri 起 jade。侧栏列出用户加过的文件夹；先看命令行上给的文件夹，没给就看上次加的第一个
+// 窗口的入口：用 Tauri 起 jade。侧栏列出用户加过的文件夹；先看命令行上给的文件夹，没给就看上次加的第一个；
+// 一个都没加过时在用户目录起 jade，只为列出索引里的会话
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { homeDir } from "@tauri-apps/api/path";
 import { open } from "@tauri-apps/plugin-dialog";
 import { render } from "solid-js/web";
 import { createApp, type Storage } from "./app.ts";
@@ -71,5 +73,6 @@ const host: Host = {
 render(() => <Shell app={app} host={host} />, document.getElementById("root")!);
 
 const first = (await invoke<string | null>("initial_folder").catch(() => null)) ?? undefined;
-void app.boot(first);
+const home = await homeDir().catch(() => undefined);
+void app.boot(first, home);
 window.addEventListener("beforeunload", () => app.shutdown());
