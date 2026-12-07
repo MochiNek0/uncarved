@@ -2,10 +2,11 @@
 // 名字、协议、地址、密钥、模型（上下文窗口、输出上限、能不能看图），"取可用的模型"问服务要列表勾选。
 // 服务和密钥记在 $JADE_HOME（models.json、.env），所有文件夹共用；经现在这个文件夹的 jade 改（desktop.md 5.3）
 
-import { createMemo, createSignal, For, onMount, Show } from "solid-js";
+import { createMemo, createSignal, For, Index, onMount, Show } from "solid-js";
 import type { App } from "../app.ts";
 import type { ModelService, ServiceEdit, ServiceKind } from "../protocol.ts";
 import { I } from "./icons.tsx";
+import { Menu } from "./Menu.tsx";
 import { ModelPicker } from "./Toolbar.tsx";
 
 const KINDS: { key: ServiceKind; label: string; url: string }[] = [
@@ -22,7 +23,17 @@ interface Row {
   contextWindow: string;
   maxTokens: string;
   vision: "" | "yes" | "no";
+  /** 上下文窗口这些展开着 */
+  more?: boolean;
 }
+
+const blankRow = (): Row => ({ name: "", contextWindow: "", maxTokens: "", vision: "" });
+
+/** 收起时模型右边的一句：改过的那几项 */
+const rowSummary = (r: Row) =>
+  [r.contextWindow.trim() && `${r.contextWindow.trim()} context`, r.maxTokens.trim() && `${r.maxTokens.trim()} output`, r.vision && (r.vision === "yes" ? "images" : "no images")]
+    .filter(Boolean)
+    .join(" · ");
 
 export function ModelsPage(props: { app: App; ws: string }) {
   const [services, setServices] = createSignal<ModelService[]>();
@@ -139,6 +150,56 @@ export function ModelsPage(props: { app: App; ws: string }) {
   );
 }
 
+const VISION: { key: Row["vision"]; label: string; hint: string }[] = [
+  { key: "", label: "Default", hint: "What jade knows about this model" },
+  { key: "yes", label: "Can see images", hint: "Images are sent to the model" },
+  { key: "no", label: "Text only", hint: "Messages with images are refused" },
+];
+
+/** 能不能看图：和别处一样的弹出菜单，不用系统的下拉框 */
+function VisionMenu(props: { value: Row["vision"]; set: (v: Row["vision"]) => void }) {
+  const current = () => VISION.find((v) => v.key === props.value)!;
+  return (
+    <Menu
+      class="select-menu"
+      align="right"
+      title="Can the model see images"
+      button={
+        <>
+          <span class="label">{current().label}</span>
+          <I.menu size={13} />
+        </>
+      }
+    >
+      {(close) => (
+        <div class="menu-list">
+          <For each={VISION}>
+            {(v) => (
+              <button
+                class={`menu-item ${v.key === props.value ? "on" : ""}`}
+                onClick={() => {
+                  close();
+                  props.set(v.key);
+                }}
+              >
+                <span class="check">
+                  <Show when={v.key === props.value}>
+                    <I.done />
+                  </Show>
+                </span>
+                <span class="menu-text">
+                  <span>{v.label}</span>
+                  <span class="hint">{v.hint}</span>
+                </span>
+              </button>
+            )}
+          </For>
+        </div>
+      )}
+    </Menu>
+  );
+}
+
 /** 地址的主机名；不是网址时原样 */
 const hostOf = (url: string | undefined) => {
   if (!url) return undefined;
@@ -158,9 +219,7 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
   /** undefined：密钥不变 */
   const [key, setKey] = createSignal<string>();
   const [rows, setRows] = createSignal<Row[]>(
-    s?.models.map((m) => ({ name: m.name, contextWindow: m.contextWindow ?? "", maxTokens: m.maxTokens ?? "", vision: m.vision === undefined ? "" : m.vision ? "yes" : "no" })) ?? [
-      { name: "", contextWindow: "", maxTokens: "", vision: "" },
-    ],
+    s?.models.map((m) => ({ name: m.name, contextWindow: m.contextWindow ?? "", maxTokens: m.maxTokens ?? "", vision: m.vision === undefined ? "" : m.vision ? "yes" : "no" })) ?? [blankRow()],
   );
   const [error, setError] = createSignal<string>();
   const [busy, setBusy] = createSignal<"save" | "fetch" | "delete">();
@@ -216,7 +275,7 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
     if (!f) return;
     const kept = rows().filter((r) => r.name.trim() && (!f.models.includes(r.name.trim()) || f.checked.has(r.name.trim())));
     const have = new Set(kept.map((r) => r.name.trim()));
-    const added = f.models.filter((m) => f.checked.has(m) && !have.has(m)).map((m) => ({ name: m, contextWindow: "", maxTokens: "", vision: "" as const }));
+    const added = f.models.filter((m) => f.checked.has(m) && !have.has(m)).map((m) => ({ ...blankRow(), name: m }));
     setRows([...kept, ...added]);
     setFetched(undefined);
   };
@@ -299,44 +358,53 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
         </div>
       </div>
 
-      <div class="form-field">
-        <div class="form-label row">
-          <span>Models</span>
-          <span class="spacer" />
+      <div class="model-section">
+        <span class="form-label">Models</span>
+        <div class="model-list">
+          <Index each={rows()} fallback={<div class="model-empty">No models yet. Add one by its ID, or fetch the provider's list.</div>}>
+            {(r, i) => (
+              <div class={`model-entry ${r().more ? "open" : ""}`}>
+                <div class="model-line">
+                  <input class="mono" value={r().name} placeholder="model id, e.g. deepseek-chat" spellcheck={false} onInput={(e) => setRow(i, { name: e.currentTarget.value })} />
+                  <Show when={!r().more && rowSummary(r())}>
+                    <span class="model-summary">{rowSummary(r())}</span>
+                  </Show>
+                  <button class={`icon-button ${r().more ? "on" : ""}`} title="Context window, output limit and images" onClick={() => setRow(i, { more: !r().more })}>
+                    <I.settings size={14} />
+                  </button>
+                  <button class="icon-button danger-hover" title="Remove this model" onClick={() => setRows(rows().filter((_, j) => j !== i))}>
+                    <I.remove size={14} />
+                  </button>
+                </div>
+                <Show when={r().more}>
+                  <div class="model-more">
+                    <label class="form-field">
+                      <span class="model-more-label">Context window</span>
+                      <input value={r().contextWindow} placeholder="default, e.g. 128K" onInput={(e) => setRow(i, { contextWindow: e.currentTarget.value })} />
+                    </label>
+                    <label class="form-field">
+                      <span class="model-more-label">Output limit</span>
+                      <input value={r().maxTokens} placeholder="default, e.g. 32K" onInput={(e) => setRow(i, { maxTokens: e.currentTarget.value })} />
+                    </label>
+                    <div class="form-field">
+                      <span class="model-more-label">Images</span>
+                      <VisionMenu value={r().vision} set={(vision) => setRow(i, { vision })} />
+                    </div>
+                  </div>
+                </Show>
+              </div>
+            )}
+          </Index>
+        </div>
+        <div class="model-actions">
+          <button class="small" onClick={() => setRows([...rows(), blankRow()])}>
+            <I.new size={13} /> Add a model
+          </button>
           <button class="small" disabled={!!busy()} onClick={() => void fetchList()}>
             <Show when={busy() === "fetch"} fallback={<I.download size={13} />}>
               <I.busy spin size={13} />
             </Show>
             Fetch available models
-          </button>
-        </div>
-        <div class="model-table">
-          <div class="model-row head">
-            <span>Model ID</span>
-            <span>Context</span>
-            <span>Output</span>
-            <span>Images</span>
-            <span />
-          </div>
-          <For each={rows()}>
-            {(r, i) => (
-              <div class="model-row">
-                <input class="mono" value={r.name} placeholder="model id" spellcheck={false} onInput={(e) => setRow(i(), { name: e.currentTarget.value })} />
-                <input value={r.contextWindow} placeholder="default" title="Context window in tokens, e.g. 128K or 1M" onInput={(e) => setRow(i(), { contextWindow: e.currentTarget.value })} />
-                <input value={r.maxTokens} placeholder="default" title="Output limit per reply in tokens, e.g. 32K" onInput={(e) => setRow(i(), { maxTokens: e.currentTarget.value })} />
-                <select value={r.vision} title="Can the model see images" onChange={(e) => setRow(i(), { vision: e.currentTarget.value as Row["vision"] })}>
-                  <option value="">Default</option>
-                  <option value="yes">Yes</option>
-                  <option value="no">No</option>
-                </select>
-                <button class="icon-button" title="Remove this model" onClick={() => setRows(rows().filter((_, j) => j !== i()))}>
-                  <I.remove size={14} />
-                </button>
-              </div>
-            )}
-          </For>
-          <button class="model-add" onClick={() => setRows([...rows(), { name: "", contextWindow: "", maxTokens: "", vision: "" }])}>
-            <I.new size={13} /> Add a model
           </button>
         </div>
         <Show when={fetched()}>

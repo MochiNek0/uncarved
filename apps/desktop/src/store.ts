@@ -67,8 +67,11 @@ export function putSteps(t: TraceState, steps: Step[]): void {
 }
 
 /** 等用户回答的对话框（ui/select、ui/input）。ws 是问的那个 jade 的工作区 */
-/** prose：窗口自己问的（例如删除前的确认），说明是普通文字，不是 jade 发来的终端文本 */
-export type Dialog = { key: number; ws?: string; session?: string; prose?: boolean } & ({ kind: "select"; params: SelectParams } | { kind: "input"; params: InputParams });
+/**
+ * confirm：窗口自己问的确认（例如删除前）：第一个选项是要做的事（危险的，红色），标着 current 的是取消（默认）；
+ * 说明是普通文字，不是 jade 发来的终端文本
+ */
+export type Dialog = { key: number; ws?: string; session?: string; confirm?: boolean } & ({ kind: "select"; params: SelectParams } | { kind: "input"; params: InputParams });
 
 export interface Toast {
   key: number;
@@ -237,7 +240,7 @@ export function putItem(s: SessionState, item: Item): void {
 export function putPage(s: SessionState, items: Item[], more: boolean, older: boolean): void {
   for (const item of items) putItem(s, item);
   // 往上翻的一页决定还有没有更早的；打开时的第一页也是（窗口自己加的说明行不算）
-  if (older || s.items.filter((i) => !isNote(i)).length === items.length) s.more = more;
+  if (older || s.items.filter((i) => !isNote(i)).length === items.filter((i) => !isNote(i)).length) s.more = more;
 }
 
 /** 落一条和会话有关的通知；不认识的忽略（desktop.md 3：双方都要忽略不认识的通知） */

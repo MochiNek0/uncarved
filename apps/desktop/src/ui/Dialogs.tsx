@@ -5,6 +5,7 @@ import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-j
 import type { App } from "../app.ts";
 import type { InputParams, SelectParams } from "../protocol.ts";
 import type { Dialog } from "../store.ts";
+import { I } from "./icons.tsx";
 import { Txt } from "./Txt.tsx";
 
 export function Dialogs(props: { app: App }) {
@@ -14,18 +15,68 @@ export function Dialogs(props: { app: App }) {
     <Show when={shown()} keyed>
       {(d: Dialog) => (
         <div class="overlay">
-          <div class="dialog">
-            <Show when={d.kind === "select"} fallback={<InputDialog app={props.app} key={d.key} p={d.params as InputParams} />}>
-              <SelectDialog app={props.app} key={d.key} p={d.params as SelectParams} prose={d.prose} />
-            </Show>
-          </div>
+          <Show
+            when={d.confirm}
+            fallback={
+              <div class="dialog">
+                <Show when={d.kind === "select"} fallback={<InputDialog app={props.app} key={d.key} p={d.params as InputParams} />}>
+                  <SelectDialog app={props.app} key={d.key} p={d.params as SelectParams} />
+                </Show>
+              </div>
+            }
+          >
+            <ConfirmDialog app={props.app} key={d.key} p={d.params as SelectParams} />
+          </Show>
         </div>
       )}
     </Show>
   );
 }
 
-function SelectDialog(props: { app: App; key: number; p: SelectParams; prose?: boolean }) {
+/** 窗口自己问的确认（删除前）：图标、标题、说明，右下角取消和红色的确认；默认是取消，Esc 也是取消 */
+function ConfirmDialog(props: { app: App; key: number; p: SelectParams }) {
+  const action = props.p.options.find((o) => !o.current) ?? props.p.options[0]!;
+  const cancel = props.p.options.find((o) => o.current);
+  const pick = (value?: string) => props.app.answer(props.key, value);
+  let no!: HTMLButtonElement;
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key !== "Escape") return;
+    e.preventDefault();
+    pick(cancel?.value);
+  };
+  onMount(() => {
+    no.focus();
+    window.addEventListener("keydown", onKey);
+  });
+  onCleanup(() => window.removeEventListener("keydown", onKey));
+  return (
+    <div class="dialog confirm" role="alertdialog" aria-labelledby="confirm-title">
+      <div class="confirm-icon">
+        <I.remove size={18} />
+      </div>
+      <div class="confirm-body">
+        <div class="dialog-title" id="confirm-title">
+          {props.p.title}
+        </div>
+        <Show when={props.p.detail !== undefined}>
+          <p class="dialog-text">
+            <Txt t={props.p.detail} />
+          </p>
+        </Show>
+      </div>
+      <div class="confirm-actions">
+        <button ref={no} onClick={() => pick(cancel?.value)}>
+          {cancel?.label ?? "Cancel"}
+        </button>
+        <button class="danger solid" onClick={() => pick(action.value)}>
+          {action.label}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SelectDialog(props: { app: App; key: number; p: SelectParams }) {
   const first = Math.max(0, props.p.options.findIndex((o) => o.current));
   const [at, setAt] = createSignal(first);
   const pick = (value?: string) => props.app.answer(props.key, value);
@@ -44,18 +95,9 @@ function SelectDialog(props: { app: App; key: number; p: SelectParams; prose?: b
     <>
       <div class="dialog-title">{props.p.title}</div>
       <Show when={props.p.detail !== undefined}>
-        <Show
-          when={props.prose}
-          fallback={
-            <pre class="dialog-detail">
-              <Txt t={props.p.detail} />
-            </pre>
-          }
-        >
-          <p class="dialog-text">
-            <Txt t={props.p.detail} />
-          </p>
-        </Show>
+        <pre class="dialog-detail">
+          <Txt t={props.p.detail} />
+        </pre>
       </Show>
       <div class="options">
         <For each={props.p.options}>

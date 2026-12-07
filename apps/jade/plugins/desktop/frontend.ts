@@ -14,9 +14,8 @@ import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
 import { diffLines, unifiedPatch } from "@uncarved/jade-api/diff";
 import type { CardBlock, Commands, Completions, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
 import { clean, hasText, type Item, Items, itemsOf, MAX_DETAILS } from "./items.ts";
-import { type SystemSnapshot, Trace, traceOf } from "./trace.ts";
+import { Trace, traceOf } from "./trace.ts";
 import type { Children } from "./children.ts";
-import type { SystemPrompts } from "./system.ts";
 import type { DesktopUI } from "./ui.ts";
 
 export const PROTOCOL = 1;
@@ -40,6 +39,8 @@ const MAX_TRACE = 5000;
 const DELTA_FLUSH_MS = 30;
 /** session/items 一页最多这么多项 */
 const MAX_PAGE = 500;
+/** 窗口里有对应按钮、菜单的命令：commands/list 不列 */
+const WINDOW_HAS = new Set(["resume", "clear", "model", "mode"]);
 /** workspaces/list 默认每个目录给这么多个会话 */
 const WORKSPACE_SESSIONS = 30;
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -77,8 +78,6 @@ export interface DesktopServices {
   home: string;
   ui: DesktopUI;
   children: Children;
-  /** 发出的系统提示词（见 index.ts 的 model.before）；没有时不发 system 对话项 */
-  system?: SystemPrompts;
   commands: Commands;
   renderers: Renderers;
   /** 取的时候再取：jade/models 可选地要 ui@1（desktop 提供），desktop 的 process() 里还拿不到 */
@@ -107,10 +106,6 @@ interface Feed {
   trace?: Trace;
   /** session/trace 正在读日志：这期间到的事件先放这里 */
   traceEarly?: LogEvent[];
-  /** 上次发给外壳的系统提示词（序列化的），变了才再发 */
-  system?: string;
-  /** 发过的系统提示词：请求的 seq → 那一份和前一份，轨迹里用（日志里没有） */
-  systems?: Map<number, SystemSnapshot>;
 }
 
 /** 外壳的一个标签页：里面的会话会因为 /clear、/resume 换掉 */
@@ -307,20 +302,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     return items;
   };
 
-  /** 一次模型请求的系统提示词和上次发的不一样（第一次请求、加了记忆、换了模式……）：发一个 system 项放在这次请求处 */
-  const systemItem = (feed: Feed, seq: number) => {
-    const sections = services.system?.take(feed.id);
-    if (!sections) return;
-    const key = JSON.stringify(sections);
-    if (key === feed.system) return;
-    const changed = feed.system !== undefined;
-    const previous = changed ? (JSON.parse(feed.system!) as SystemSnapshot["sections"]) : undefined;
-    feed.system = key;
-    (feed.systems ??= new Map()).set(seq, { sections, ...(previous ? { previous } : {}) });
-    const item: Item = { kind: "system", id: `sys${seq}`, after: seq, sections, ...(changed ? { changed: true as const } : {}) };
-    send(feed, "add", item);
-  };
-
   /** 会话的一条运行时通知：日志事件换成对话项，流式输出攒一下再发，工具进度换成一行；warn 显示 hook 的错误和警告 */
   const notice = (feed: Feed, n: RuntimeNotice, warn?: (text: Text) => void) => {
     switch (n.type) {
@@ -328,7 +309,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         // 别的事件到了时，攒着的增量先发出去，顺序不乱
         if (n.event.type !== "model.responded") flush(feed);
         feed.lastSeq = n.event.seq;
-        if (n.event.type === "model.requested") systemItem(feed, n.event.seq);
         feed.items.event(n.event as LogEvent);
         if (feed.traceEarly) feed.traceEarly.push(n.event as LogEvent);
         else if (feed.trace) {
@@ -467,9 +447,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       t.items = newItems(tab);
       t.trace = undefined;
       t.traceEarly = undefined;
-      // 换了会话：系统提示词从新会话的第一次请求重新算
-      t.system = undefined;
-      t.systems = undefined;
       t.lastSeq = next.state.lastSeq;
       t.off = listen(t);
       t.closed = false;
@@ -698,7 +675,8 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const limit = typeof p.limit === "number" && p.limit > 0 ? Math.min(Math.floor(p.limit), MAX_PAGE) : 100;
         const before = typeof p.before === "number" ? p.before : Infinity;
         const { items, details } = itemsOf(await src.history(), { cwd, renderers, child: src.child, warn: () => {} });
-        const older = items.filter((i) => "seq" in i && i.seq < before);
+        // system 项没有 seq，按它那次请求的 seq 算
+        const older = items.filter((i) => ("seq" in i ? i.seq : i.after) < before);
         const page = older.slice(-limit);
         // 子会话的改动算在父会话那一轮里，它自己的 turn 项不带
         const s = src.session;
@@ -712,7 +690,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           const early: LogEvent[] = (feed.traceEarly = []);
           try {
             const events = await src.history();
-            const t = traceOf(events, (feed.systems ??= new Map()));
+            const t = traceOf(events);
             const last = events.at(-1)?.seq ?? -1;
             for (const e of early) if (e.seq > last) t.add(e);
             feed.trace = t;
@@ -726,7 +704,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       case "trace/details": {
         const src = sourceOf(p);
         const id = str(p, "id");
-        const found = src.feed.trace?.details(id) ?? traceOf(await src.history(), src.feed.systems).details(id);
+        const found = src.feed.trace?.details(id) ?? traceOf(await src.history()).details(id);
         if (found === undefined) throw new RpcFailure(NO_DETAILS, `no step ${id}`);
         return found;
       }
@@ -794,7 +772,8 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       }
 
       case "commands/list":
-        return commands.list();
+        // 窗口自己有的不列（侧栏的会话、新会话按钮、模型选择、权限模式）；打出来照样能用
+        return commands.list().filter((c) => !WINDOW_HAS.has(c.name));
       case "completions/list":
         return (completions?.list() ?? []).map(({ completion: c }) => ({ trigger: c.trigger, label: c.label, ...(c.hint ? { hint: c.hint } : {}) }));
       case "completions/candidates": {

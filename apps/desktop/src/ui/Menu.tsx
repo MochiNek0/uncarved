@@ -2,6 +2,15 @@
 
 import { createSignal, type JSX, onCleanup, Show } from "solid-js";
 
+/** 弹出的面板会被裁掉的那一层：最近的不让内容溢出的祖先，没有就是窗口 */
+function clipOf(el: HTMLElement): DOMRect {
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    const o = getComputedStyle(p);
+    if (o.overflowX !== "visible" || o.overflowY !== "visible") return p.getBoundingClientRect();
+  }
+  return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+}
+
 export function Menu(props: {
   button: JSX.Element;
   title?: string;
@@ -14,7 +23,19 @@ export function Menu(props: {
   children: (close: () => void) => JSX.Element;
 }) {
   const [open, setOpen] = createSignal(false);
+  /** 打开后量一下：照 align 摆会被裁掉时换到另一边 */
+  const [flip, setFlip] = createSignal(false);
   let box!: HTMLDivElement;
+  let pop: HTMLDivElement | undefined;
+  const place = () => {
+    setFlip(false);
+    requestAnimationFrame(() => {
+      if (!pop) return;
+      const r = pop.getBoundingClientRect();
+      const clip = clipOf(box);
+      if (r.right > clip.right - 4 || r.left < clip.left + 4) setFlip(true);
+    });
+  };
   const close = () => setOpen(false);
   const outside = (e: MouseEvent) => {
     if (!box.contains(e.target as Node)) close();
@@ -37,14 +58,19 @@ export function Menu(props: {
         class="menu-button"
         title={props.title}
         onClick={() => {
-          if (!open()) props.onOpen?.();
+          if (!open()) {
+            props.onOpen?.();
+            place();
+          }
           setOpen(!open());
         }}
       >
         {props.button}
       </button>
       <Show when={open()}>
-        <div class={`menu-pop ${props.align === "right" ? "right" : ""} ${props.up ? "up" : ""}`}>{props.children(close)}</div>
+        <div ref={pop} class={`menu-pop ${(props.align === "right") !== flip() ? "right" : ""} ${props.up ? "up" : ""}`}>
+          {props.children(close)}
+        </div>
       </Show>
     </div>
   );

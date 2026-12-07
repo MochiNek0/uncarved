@@ -177,6 +177,16 @@ describe("jade --desktop", () => {
     expect(sys.map((x: { title: string }) => x.title)).toEqual(["System prompt", "System prompt changed"]);
     expect(sys[1].preview).toContain("+ jade/modes");
     expect(await d.call("trace/details", { session: s, id: sys[1].id })).toMatchObject({ output: expect.stringContaining("Added:") });
+    // 系统提示词记在日志里：关掉再恢复，对话的页和轨迹里都还在
+    await d.call("session/close", { session: s });
+    await d.call("session/open", { resume: s });
+    const page = await d.call("session/items", { session: s, limit: 100 });
+    const kept = page.items.filter((i: { kind: string }) => i.kind === "system");
+    expect(kept.map((i: { id: string; changed?: true }) => [i.id, i.changed])).toEqual(changed.map((i) => [i.id, i.changed]));
+    expect(page.items.map((i: { kind: string }) => i.kind).slice(0, 3)).toEqual(["user", "system", "assistant"]);
+    const again = (await d.call("session/trace", { session: s })).steps.filter((x: { kind: string }) => x.kind === "system");
+    expect(again.map((x: { title: string; preview: string }) => [x.title, x.preview])).toEqual(sys.map((x: { title: string; preview: string }) => [x.title, x.preview]));
+    expect(await d.call("trace/details", { session: s, id: again[0].id })).toMatchObject({ input: expect.stringContaining("jade/prompts") });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);
@@ -221,6 +231,8 @@ describe("jade --desktop", () => {
     const s = await opened(d);
     const list = (await d.call("commands/list")) as { name: string }[];
     expect(list.map((c) => c.name)).toContain("cost");
+    // 窗口里有按钮、菜单的不列
+    for (const name of ["resume", "clear", "model", "mode"]) expect(list.map((c) => c.name)).not.toContain(name);
     expect(await d.call("session/submit", { session: s, text: "/cost" })).toEqual({ as: "command" });
     await d.next(() => d.items(s).filter((i) => i.kind === "print").length >= 2);
     const printed = d.items(s).filter((i) => i.kind === "print");
@@ -385,12 +397,12 @@ describe("jade --desktop", () => {
     await d.turnEnded(s);
     expect(d.items(s).find((i) => i.kind === "tool")).toMatchObject({ state: "done", child });
     const page = await d.call("session/items", { session: child, limit: 10 });
-    expect(page.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "assistant", "turn"]);
+    expect(page.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "system", "assistant", "turn"]);
     expect(await d.call("session/unwatch", { session: child })).toEqual({});
     expect(await d.call("session/items", { session: child, limit: 10 })).toMatchObject({ error: { code: 1001 } });
     // 结束了的：从日志读
     const again = await d.call("session/watch", { session: child });
-    expect(again.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "assistant", "turn"]);
+    expect(again.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "system", "assistant", "turn"]);
     expect(await d.call("session/watch", { session: "no-such-session" })).toMatchObject({ error: { code: 1001 } });
     expect(await d.call("session/watch", { session: s })).toMatchObject({ error: { code: -32602 } });
     d.end();

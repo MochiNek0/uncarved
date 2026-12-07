@@ -5,12 +5,11 @@ import { definePlugin } from "@uncarved/jade-api";
 import type { Commands, Completions, Keys, Models, Modes, Renderers, SessionIndex, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
 import { Children } from "./children.ts";
 import { desktopFrontend } from "./frontend.ts";
-import { SystemPrompts } from "./system.ts";
+import { SYSTEM_KEY, toSections } from "./system.ts";
 import { DesktopUI } from "./ui.ts";
 
 const ui = new DesktopUI();
 const children = new Children();
-const system = new SystemPrompts();
 
 export default definePlugin({
   process(ctx) {
@@ -23,7 +22,6 @@ export default definePlugin({
         home: ctx.home,
         ui,
         children,
-        system,
         commands: ctx.require<Commands>("commands@1"),
         renderers: ctx.require<Renderers>("renderers@1"),
         models: () => ctx.service<Models>("models@1"),
@@ -41,18 +39,17 @@ export default definePlugin({
   // 子会话（子 Agent）里的问题要放进它的顶层会话的标签页：记下父会话。
   // 也记下怎么订阅它：父会话的工具项带上 child，外壳可以 session/watch 它的对话
   session(ctx) {
-    // 发出的系统提示词：排在最后，看到的是别的插件都加完了的
-    const id = ctx.session.id;
+    // 发出的系统提示词：排在最后，看到的是别的插件都加完了的；和日志里上次记的不一样时写进日志（system.ts）
     ctx.kernel.hook({
       kind: "transform",
       point: "model.before",
       order: Number.MAX_SAFE_INTEGER,
       optional: true,
-      fn: (req) => {
-        system.capture(id, req.system);
+      fn: async (req, hook) => {
+        const sections = toSections(req.system);
+        if (JSON.stringify(hook.derived[SYSTEM_KEY]) !== JSON.stringify(sections)) await hook.record(SYSTEM_KEY, sections);
       },
     });
-    ctx.signal.addEventListener("abort", () => system.forget(id), { once: true });
     const parent = ctx.session.parent;
     if (!parent) return;
     const forget = ui.child(ctx.session.id, parent.sessionId);

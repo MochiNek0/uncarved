@@ -82,7 +82,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     };
 
   /** 显示一个对话框，等用户回答（取消时 undefined）；signal 中止时收起 */
-  function ask(ws: string, kind: "select" | "input", p: SelectParams & InputParams, signal?: AbortSignal, prose = false): Promise<string | undefined> {
+  function ask(ws: string, kind: "select" | "input", p: SelectParams & InputParams, signal?: AbortSignal, confirm = false): Promise<string | undefined> {
     return new Promise((resolve) => {
       const key = ++dialogKey;
       const finish = (value?: string) => {
@@ -91,7 +91,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         resolve(value);
       };
       answers.set(key, finish);
-      const base = { key, ws, session: p.session, ...(prose ? { prose } : {}) };
+      const base = { key, ws, session: p.session, ...(confirm ? { confirm } : {}) };
       update((a) => void a.dialogs.push(kind === "select" ? { ...base, kind: "select", params: p } : { ...base, kind: "input", params: p }));
       // jade 撤回了（别处先回答了、这一轮被中止）：收起对话框
       signal?.addEventListener("abort", () => finish(), { once: true });

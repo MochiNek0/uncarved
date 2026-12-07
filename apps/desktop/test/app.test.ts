@@ -335,7 +335,7 @@ test("the toolbar's model and mode, commands and completions, a sub-agent's conv
 
   // 握手后取的：命令、补全、权限模式
   await until(() => w().commands && w().modes, "the commands and modes");
-  expect(w().commands!.map((c) => c.name)).toContain("clear");
+  expect(w().commands!.map((c) => c.name)).toContain("compact");
   expect(w().completions).toContainEqual(expect.objectContaining({ trigger: "@" }));
   expect(await app.candidates(ws, "@")).toContain("notes.md");
   expect(await app.modelOptions(ws)).toMatchObject({ current: "s1", saved: ["s1", "s3"], available: ["s1", "s2"], groups: [{ name: "A" }, { name: "B" }] });

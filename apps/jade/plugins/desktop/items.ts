@@ -8,7 +8,7 @@ import { stripVTControlCharacters } from "node:util";
 import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
 import type { Span, Text } from "@uncarved/jade-api";
 import type { CardBlock, FileChange, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
-import type { SystemSection } from "./system.ts";
+import { type SystemSection, SystemTracker } from "./system.ts";
 import { dataUrl, type Thumbnail, thumbnail } from "./thumb.ts";
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
@@ -166,6 +166,8 @@ export class Items {
   readonly #calls = new Map<string, { toolUseId: string; name: string }[]>();
   /** 最近一轮以 error、aborted 结束：随后抛出的同一个错误前端不必再显示 */
   turnFailed = false;
+  /** 日志里记的系统提示词：第一次和变了时在那次请求处放一个 system 项 */
+  readonly #system = new SystemTracker();
 
   constructor(options: ItemsOptions) {
     this.#o = options;
@@ -396,9 +398,17 @@ export class Items {
         }
         return;
       }
-      case "model.requested":
-        this.#turnUsage ??= { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+      case "derived.recorded": {
+        const d = e.data as EventDataMap["derived.recorded"];
+        this.#system.recorded(d.key, d.value);
         return;
+      }
+      case "model.requested": {
+        this.#turnUsage ??= { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+        const sys = this.#system.take();
+        if (sys) this.#o.emit("add", { kind: "system", id: `sys${e.seq}`, after: e.seq, sections: sys.sections, ...(sys.previous ? { changed: true as const } : {}) });
+        return;
+      }
       case "model.responded": {
         const d = e.data as EventDataMap["model.responded"];
         this.#count(d.usage);

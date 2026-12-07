@@ -98,7 +98,7 @@ type Item =
 - `id` 在一个会话里唯一，后来的更新（`item/update`）按 `id` 换掉整项。
 - 工具的 `details`、完整结果、大的 diff 这些不随 Item 发，只给 `more: true`（G4）。
 - `print` 不进日志（命令不进日志），只在这次打开的会话里有；`after` 让外壳把它插在对的位置，往上翻页时也不乱。重新打开会话后就没有了，这和终端一致。
-- `system` 也不在日志里（`model.requested` 只记 `requestHash`）：`jade/desktop` 在每个会话里挂一个排在最后的 `model.before` hook 记下发出的系统提示词，`model.requested` 到时和上次发给外壳的比，第一次和变了时各发一项。每段注明哪个插件加的（`origin.id`）、来自哪个文件（`source.path`），不可信的、不稳定的标出来。从日志读的对话（翻页、恢复、子 Agent 结束后）没有它，恢复的会话在下一次请求时才有。
+- `system`：`model.requested` 只记 `requestHash`，所以 `jade/desktop` 在每个会话里挂一个排在最后的 `model.before` hook，发出的系统提示词和日志里上次记的（`derived` 的 `jade/desktop/system`）不一样时用 `record` 写进日志（`derived.recorded`，整份段落；第一次、变了时才写，同一份不重复）。它排在那次的 `model.requested` 之前，对话项和轨迹都从日志算：`model.requested` 之前新记了系统提示词就在这里放一项，第一次之后的标 `changed`。所以翻页、恢复、重启、子 Agent 结束后读日志都有它；`session/items` 的页按 `after` 算它的位置。每段注明哪个插件加的（`origin.id`）、来自哪个文件（`source.path`），不可信的、不稳定的标出来。没有 jade/desktop 跑过的请求（例如终端界面里的）没有记，也就没有这一项。
 
 ### 4.3 卡片的块（Block）
 
@@ -157,7 +157,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 | 方法 | 参数 | 结果 |
 |---|---|---|
-| `commands/list` | `{}` | `commands.list()` 加上前端自己的 `help`；外壳显示成命令面板 |
+| `commands/list` | `{}` | `commands.list()` 加上前端自己的 `help`，去掉窗口里有自己的界面的 `resume`、`clear`、`model`、`mode`；外壳显示成命令面板 |
 | `completions/list` | `{}` | `[{ trigger, label, hint? }]` |
 | `completions/candidates` | `{ trigger, dir? }` | `string[]` |
 | `keys/list` | `{}` | `keys.list()`：外壳把能对上的组合键绑上 |
@@ -212,7 +212,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `session/trace` | `{ session }` | `{ steps: Step[], more: boolean }` | 整个会话的轨迹，最多最近的 5000 步（`more` 说前面还有）；之后的经 `trace` 通知来 |
 | `trace/details` | `{ session, id }` | `{ input?, output? }` | 一步完整的输入、输出（每段最多 200 KB）；没有这一步回 1003 |
 
-`Step` 是 `{ id, seq, turn, kind, at, end?, title, preview?, state?, parent?, model?, usage?, stopReason?, decidedBy?, child? }`（`apps/jade/plugins/desktop/trace.ts`）。`kind` 是 input、request、system、thinking、text、tool、event、turn、session；回复里的块、工具调用和 system 的 `parent` 是那次请求。工具的用时从放行（或用户批准）算起，等审批的时间不算。system 是这次请求发出的系统提示词，只在第一次和变了时有（同对话里的 `system` 项，4.2）：预览是段数和字数，或者加了、去掉了哪个插件的段落（"+ jade/modes"）；`trace/details` 的 `input` 是整份，`output` 是和上一次比加了、去掉了的段落。日志里没有它，`jade/desktop` 按请求的 seq 在内存里记着这个会话发过的，读日志算轨迹时放回去；这个 jade 没跟着跑过的请求（例如恢复之前的）没有。
+`Step` 是 `{ id, seq, turn, kind, at, end?, title, preview?, state?, parent?, model?, usage?, stopReason?, decidedBy?, child? }`（`apps/jade/plugins/desktop/trace.ts`）。`kind` 是 input、request、system、thinking、text、tool、event、turn、session；回复里的块、工具调用和 system 的 `parent` 是那次请求。工具的用时从放行（或用户批准）算起，等审批的时间不算。system 是这次请求发出的系统提示词，只在第一次和变了时有（同对话里的 `system` 项，4.2）：预览是段数和字数，或者加了、去掉了哪个插件的段落（"+ jade/modes"）；`trace/details` 的 `input` 是整份，`output` 是和上一次比加了、去掉了的段落。和对话项一样从日志里的 `derived.recorded`（4.2）算，重启、恢复后仍在。
 
 ## 6. jade → 外壳的通知
 
@@ -351,3 +351,4 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **界面的又一轮修整：** 窗口不用系统的标题栏（`decorations: false`），最小化、最大化、关闭是窗口自己画的（`ui/Window.tsx`，直接调 `plugin:window|…` 的命令，不带 `@tauri-apps/api/window`），标题栏和侧栏顶部是拖动区域（`data-tauri-drag-region`，双击最大化）。打开会话时先显示它的标题和"加载中"，`session/open` 和第一页回来再填上；启动时侧栏的列表回来之前不显示欢迎页。会话的 info 级 `notify`、`notice`（例如"loaded instructions"）放进对话成一行淡色的字（窗口自己加的 `print` 项，id 是 `note:…`，不算进分页），不再弹提示；warning、error 和不属于会话的照旧是提示。文件夹那一行点整行展开、收起，不再显示 jade 进程的状态点（只在起不来时显示错误标记）。侧栏收起、展开有滑动动画。思考默认收起，展开用和别处一样的箭头图标。
 - **又一轮修整（启动、侧栏、设置、模型、系统提示词）：** 没有欢迎页了：第一次用也不先要求选文件夹，侧栏的工作区那块空着，第一次的列表到之前是几行闪动的占位；中间没选文件夹时是用户目录的 jade 的空白页，直接打字就在用户目录开会话（同 deepseek-harness），选中的用户目录也不列进侧栏。侧栏收起后左上角是吉祥物，指上去才变成侧栏的图标。设置分成 General、Models、Permissions、Folders、About：模型和权限模式没开会话也能改，没选文件夹时经用户目录的 jade，它闲着结束了就再起来。模型的加、改、删在 Models 页（5.3），`models@1` 加了可选的 `services`、`saveService`、`deleteService`、`fetchModelList`（jade-api 升小版本）：服务的 `id` 是类型、地址、密钥的哈希的前 12 位，密钥不出 `jade/models`；错误经 `cause` 取原因，不带宿主包的"plugin … (models@1.…)"。模型选择器不再列"not saved"、不再有经对话框的"Add a model…"。系统提示词是对话里一个能展开的 `system` 项（4.2）。对话、侧栏、审阅、轨迹、设置的滚动区都留着滚动条的位置（`scrollbar-gutter: stable`，对话两边都留，和下面的输入框仍然对齐），出不出现滚动条内容都不挪。
 - **又一轮修整（滚动条、侧栏分页、重试、模型页、轨迹里的系统提示词）：** 滚动条改成细的圆角条，没有两头的箭头，轨道透明，亮色、暗色各一套颜色。侧栏先列 8 个工作区（现在看的那个排在后面也列），"Show more folders"再列 8 个；每个工作区先列 10 个会话，它下面的"Show more"只给它多列 10 个（`workspaces/list` 的 `limits`）。会话的 `notice` 不管什么级别都放进对话成一行，同一个 `id` 原地改写，warning、error 着色：模型请求失败后的重试（`jade/models` 的倒计时）只占一行，数字在原地变，不再弹提示；不带会话的、`notify` 的警告照旧是提示。模型页改成分组的样子：用着的模型一行，服务列成一组（名字、协议 · 主机 · 模型数），点开的卡片上字段名在上、两列排，模型是一张表（输入框平时没有框），出错是卡片上一条红底的说明；设置窗口放大到 880 × 640。轨迹里有了系统提示词（5.6）。
+- **又一轮修整（命令、菜单、删除确认、模型页、系统提示词记进日志、窗口居中、焦点）：** `commands/list` 不列 `resume`、`clear`、`model`、`mode`：窗口里有侧栏、新会话、模型选择器和权限模式菜单，这些命令在终端界面照旧有，在窗口里打出来也照旧能用，只是 "/" 的列表里不出现。弹出菜单打开时量一下，超出最近的有滚动或裁切的祖先（没有就是窗口）时换到另一边对齐，设置里的模型选择器不再被截断。删除会话、文件夹的确认是单独的对话框：左边红色的垃圾桶图标，标题、说明，右下角 Cancel（默认选中）和红色的删除按钮，Esc 取消。模型页的服务列表不变；点开的服务铺一层底色、不加框，字段名在上、一列排开，输入框和按钮加高、间距放宽（照 deepseek-harness 的编辑器）；模型一个一张小卡，平时只有模型 ID（改过的上下文窗口、输出上限、图片在右边淡色列一句），齿轮按钮展开这三项，能不能看图用和别处一样的弹出菜单，不用系统的下拉框；"Add a model"和"Fetch available models"在列表下面。系统提示词从内存改为记进日志（4.2、5.6），重启后对话和轨迹里都还在。窗口启动时在屏幕中间（`center`）。按钮、勾选框、输入框、下拉框获得焦点时都不画外圈（`outline`），输入框获得焦点只是边框变成强调色。

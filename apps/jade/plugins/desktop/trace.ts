@@ -3,14 +3,14 @@
 // 每一步只带一行预览，完整的输入、输出经 trace/details 取。
 
 import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
-import type { SystemSection } from "./system.ts";
+import { type SystemSection, SystemTracker } from "./system.ts";
 
 export type StepKind = "input" | "request" | "system" | "thinking" | "text" | "tool" | "event" | "turn" | "session";
 
-/** 一次请求发出的系统提示词（第一次和变了时才记，见 frontend.ts 的 systemItem）；日志里没有，前端在内存里记着，按请求的 seq 放进轨迹 */
+/** 一次请求发出的系统提示词（第一次和变了时才记进日志，见 system.ts），按请求的 seq 放进轨迹 */
 export interface SystemSnapshot {
   sections: SystemSection[];
-  /** 上一次发给外壳的；第一次没有 */
+  /** 上一次记的；第一次没有 */
   previous?: SystemSection[];
 }
 export type StepState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
@@ -99,12 +99,9 @@ export class Trace {
   #requests = 0;
   /** 发出去还没回来的请求 */
   #pending: Step | undefined;
-  /** 请求的 seq → 那次的系统提示词（前端记着的那份，之后加进来的也看得到） */
-  readonly #systems: ReadonlyMap<number, SystemSnapshot>;
-
-  constructor(systems: ReadonlyMap<number, SystemSnapshot> = new Map()) {
-    this.#systems = systems;
-  }
+  /** 请求的 seq → 那次新记的系统提示词（日志里的 derived.recorded，见 system.ts） */
+  readonly #systems = new Map<number, SystemSnapshot>();
+  readonly #system = new SystemTracker();
 
   add(e: LogEvent): Step[] {
     const changed: Step[] = [];
@@ -128,8 +125,11 @@ export class Trace {
       case "plugins.changed":
         put({ ...base("session", e.type), end: e.at }, e);
         break;
-      case "derived.recorded":
+      case "derived.recorded": {
+        const d = e.data as EventDataMap["derived.recorded"];
+        this.#system.recorded(d.key, d.value);
         break;
+      }
       case "input.received": {
         const d = e.data as EventDataMap["input.received"];
         if (d.kind === "message") {
@@ -155,7 +155,8 @@ export class Trace {
       case "model.requested": {
         const req = (this.#pending = put({ ...base("request", `Request ${++this.#requests}`), state: "running" }, e));
         // 这次请求的系统提示词是第一次发、或者变了：在请求下面一步，说清楚加了、去掉了哪几段
-        const sys = this.#systems.get(e.seq);
+        const sys = this.#system.take();
+        if (sys) this.#systems.set(e.seq, sys);
         if (sys) put({ ...base("system", sys.previous ? "System prompt changed" : "System prompt", `s${e.seq}`), end: e.at, parent: req.id, preview: systemPreview(sys) }, e);
         break;
       }
@@ -315,9 +316,9 @@ function systemPreview(sys: SystemSnapshot): string {
 const sectionsText = (list: readonly SystemSection[]) =>
   list.map((x) => `## ${[x.plugin, x.source, x.trusted ? "" : "untrusted", x.stable ? "" : "volatile"].filter(Boolean).join(" · ")}\n\n${x.text}`).join("\n\n");
 
-/** 整段日志的轨迹；systems 是前端记着的系统提示词 */
-export function traceOf(events: readonly LogEvent[], systems?: ReadonlyMap<number, SystemSnapshot>): Trace {
-  const t = new Trace(systems);
+/** 整段日志的轨迹 */
+export function traceOf(events: readonly LogEvent[]): Trace {
+  const t = new Trace();
   for (const e of events) t.add(e);
   return t;
 }

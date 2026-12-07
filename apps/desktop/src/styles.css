@@ -90,6 +90,13 @@ body,
   font: var(--font-size, 14px) / 1.55 var(--sans);
 }
 
+/* 获得焦点时不画外圈：按钮、勾选框、输入框、下拉框（输入框自己把边框变成强调色） */
+button:focus,
+input:focus,
+select:focus,
+textarea:focus {
+  outline: none;
+}
 button {
   font: inherit;
   color: inherit;
@@ -1969,7 +1976,8 @@ dl.meta dd {
   }
   .toast,
   .sidebar,
-  .skeleton-row {
+  .skeleton-row,
+  .dialog.confirm {
     animation: none;
     transition: none;
   }
@@ -2235,9 +2243,60 @@ header.title.bare {
 
 /* 窗口自己问的确认：说明是普通文字 */
 .dialog-text {
-  margin: 0 0 12px;
+  margin: 0;
   color: var(--fg-dim);
-  line-height: 1.5;
+  line-height: 1.55;
+}
+/* 删除前的确认：左边红色的图标，右下角取消、删除 */
+.dialog.confirm {
+  width: min(440px, 90vw);
+  padding: 20px 20px 16px;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 14px;
+  border-radius: 12px;
+  animation: pop-in 0.14s ease-out;
+}
+.confirm-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+}
+.confirm-body .dialog-title {
+  font-size: 15px;
+  margin: 6px 0 6px;
+  overflow-wrap: anywhere;
+}
+.confirm-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+.confirm-actions button {
+  min-width: 80px;
+  padding: 6px 14px;
+}
+button.danger.solid {
+  background: var(--error);
+  border-color: var(--error);
+  color: #fff;
+}
+button.danger.solid:hover:not(:disabled) {
+  background: var(--error);
+  filter: brightness(1.08);
+}
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
 }
 .system-body {
   display: flex;
@@ -2321,7 +2380,15 @@ button.small {
 .list-card {
   border: 1px solid var(--border);
   border-radius: 10px;
-  overflow: hidden;
+}
+/* 不裁内容（点开的服务里有弹出菜单）：圆角由第一行、最后一行自己带 */
+.list-card > :first-child {
+  border-top-left-radius: 9px;
+  border-top-right-radius: 9px;
+}
+.list-card > :last-child {
+  border-bottom-left-radius: 9px;
+  border-bottom-right-radius: 9px;
 }
 .list-card > * + * {
   border-top: 1px solid var(--border);
@@ -2380,26 +2447,26 @@ button.small {
   color: var(--accent);
   flex: none;
 }
+/* 点开的服务：铺底色，不加框；字段一列，标签在上，间距放宽（照 deepseek-harness 的 editor） */
 .provider-card {
-  padding: 14px 16px 12px;
+  padding: 18px 20px 16px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  background: var(--bg-card);
+  gap: 20px;
+  background: var(--bg-side);
 }
-/* 新加的那张不在列表里：自己带框 */
+/* 新加的那张不在列表里：自己带圆角 */
 .set-section > .provider-card {
-  border: 1px solid var(--accent);
   border-radius: 10px;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
 }
 .provider-card-head {
   display: flex;
   align-items: center;
   gap: 8px;
+  font-size: 14px;
 }
 .provider-card-head .spacer,
-.form-label .spacer,
 .fetched-foot .spacer,
 .provider-card-foot .spacer {
   flex: 1;
@@ -2407,12 +2474,12 @@ button.small {
 .form-grid {
   display: grid;
   grid-template-columns: 1fr;
-  gap: 12px;
+  gap: 16px;
 }
 .form-field {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
 }
 .form-field.wide {
@@ -2420,7 +2487,8 @@ button.small {
 }
 .form-label {
   font-size: 12px;
-  font-weight: 600;
+  line-height: 18px;
+  font-weight: 500;
   color: var(--fg-dim);
   display: flex;
   align-items: center;
@@ -2432,12 +2500,12 @@ button.small {
   gap: 4px;
   font-weight: 400;
 }
-.provider-card input,
+.provider-card input:not([type="checkbox"]):not([type="radio"]),
 .provider-card select {
-  height: 30px;
-  padding: 0 9px;
+  height: 34px;
+  padding: 0 10px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 8px;
   background: var(--bg);
   color: inherit;
   font: inherit;
@@ -2445,10 +2513,9 @@ button.small {
   min-width: 0;
   outline: none;
 }
-.provider-card input:focus,
+.provider-card input:not([type="checkbox"]):not([type="radio"]):focus,
 .provider-card select:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 .provider-card input.mono,
 .check-row.mono {
@@ -2461,71 +2528,128 @@ button.small {
 .segmented.fill button {
   white-space: nowrap;
   justify-content: center;
-  height: 30px;
+  height: 34px;
   padding: 0 14px;
   font-size: 12.5px;
+  background: var(--bg);
+}
+.segmented.fill button:first-child {
+  border-radius: 8px 0 0 8px;
+}
+.segmented.fill button:last-child {
+  border-radius: 0 8px 8px 0;
+}
+.segmented.fill button.on {
+  background: var(--accent-soft);
 }
 .key-field {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
 .key-field input {
   flex: 1;
 }
-/* 模型表：表头一行，每个模型一行，输入框平时没有框，指上去、正在改时才有 */
-.model-table {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  overflow: hidden;
-  background: var(--bg);
-}
-.model-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 88px 88px 92px 32px;
-  gap: 4px;
-  align-items: center;
-  padding: 3px 6px;
-}
-.model-row + .model-row {
+/* 模型：一个一张小卡，平时只有模型 ID；齿轮展开上下文窗口、输出上限、能不能看图 */
+.model-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 18px;
   border-top: 1px solid var(--border);
 }
-.model-row.head {
-  background: var(--bg-side);
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--fg-dim);
-  padding: 6px 6px 6px 15px;
+.model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
-.model-table .model-row input,
-.model-table .model-row select {
+.model-entry {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  padding: 4px;
+}
+.model-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.provider-card .model-line input.mono {
+  flex: 1;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  height: 30px;
   border-color: transparent;
   background: transparent;
 }
-.model-table .model-row input:hover,
-.model-table .model-row select:hover {
+.provider-card .model-line input.mono:hover {
   border-color: var(--border);
 }
-.model-table .model-row input:focus,
-.model-table .model-row select:focus {
+.provider-card .model-line input.mono:focus {
   border-color: var(--accent);
-  background: var(--bg);
 }
-.model-row .icon-button {
+.model-summary {
+  color: var(--fg-dim);
+  font-size: 12px;
+  white-space: nowrap;
+  padding: 0 4px;
+}
+.model-line .icon-button {
+  color: var(--fg-dim);
+  flex: none;
+}
+.model-line .icon-button.on {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.model-line .icon-button.danger-hover:hover {
+  color: var(--error);
+}
+.model-more {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 8px 6px 6px;
+}
+.model-more-label {
+  font-size: 12px;
   color: var(--fg-dim);
 }
-.model-add {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+/* 能不能看图的选择：按钮和旁边的输入框一样高、一样的框，弹出的是和别处一样的菜单 */
+.select-menu > .menu-button {
   width: 100%;
-  border: none;
-  border-top: 1px solid var(--border);
-  border-radius: 0;
-  background: none;
-  color: var(--accent);
-  padding: 7px 15px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 13px;
+  justify-content: space-between;
+}
+.select-menu > .menu-button .icon {
+  color: var(--fg-dim);
+}
+.select-menu .menu-pop {
+  min-width: 100%;
+  width: max-content;
+}
+.select-menu .menu-item.on .hint {
+  color: var(--fg-dim);
+}
+.model-empty {
+  padding: 14px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  text-align: center;
+  color: var(--fg-dim);
   font-size: 12.5px;
+}
+.model-actions {
+  display: flex;
+  gap: 8px;
+}
+.model-actions button.small {
+  height: 28px;
+  background: var(--bg);
 }
 .fetched {
   border: 1px solid var(--border);
@@ -2573,7 +2697,13 @@ button.small {
   align-items: center;
   gap: 8px;
   border-top: 1px solid var(--border);
-  padding-top: 12px;
+  padding-top: 16px;
+}
+.provider-card-foot > button:not(.link) {
+  height: 32px;
+  min-width: 76px;
+  padding: 0 14px;
+  justify-content: center;
 }
 .provider-card-foot button.link {
   display: inline-flex;
