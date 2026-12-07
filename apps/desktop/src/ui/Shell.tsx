@@ -5,8 +5,8 @@
 
 import { createEffect, createMemo, createSignal, For, type JSX, Match, on, onCleanup, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
-import { ago } from "../format.ts";
-import { type SessionState, shownWorkspaces, type WorkspaceState } from "../store.ts";
+import { ago, tokens } from "../format.ts";
+import { type SessionState, shownWorkspaces, type UsageInfo, type WorkspaceState } from "../store.ts";
 import { Composer, type Files } from "./Composer.tsx";
 import { Conversation } from "./Conversation.tsx";
 import { Dialogs } from "./Dialogs.tsx";
@@ -334,6 +334,24 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
   );
 }
 
+/** 开着的会话处在哪一步：侧栏标题左边的点按它上色 */
+type Phase = "attention" | "busy" | "failed" | "idle";
+function phaseOf(s: SessionState): Phase {
+  if (s.attention) return "attention";
+  if (s.busy) return "busy";
+  for (let i = s.items.length - 1; i >= 0; i--) {
+    const item = s.items[i]!;
+    if (item.kind === "turn") return item.reason === "error" ? "failed" : "idle";
+  }
+  return "idle";
+}
+const PHASE_TITLE: Record<Phase, string> = {
+  attention: "Open · waiting for your answer",
+  busy: "Open · working",
+  failed: "Open · the last turn failed",
+  idle: "Open · idle",
+};
+
 /** 会话的标记：在等回答、在跑 */
 function Marks(props: { attention?: boolean; busy?: boolean | string }) {
   return (
@@ -418,7 +436,11 @@ function Workspace(props: { app: App; ws: string }) {
             {(r) => {
               const s = () => st.sessions[r.id];
               return (
-                <div class={`session ${viewing() === r.id ? "current" : ""} ${s() ? "open" : ""}`} onClick={() => void props.app.openSession(props.ws, r.id)}>
+                <div
+                  class={`session ${viewing() === r.id ? "current" : ""} ${s() ? `open ${phaseOf(s()!)}` : ""}`}
+                  title={s() ? PHASE_TITLE[phaseOf(s()!)] : undefined}
+                  onClick={() => void props.app.openSession(props.ws, r.id)}
+                >
                   <span class="session-title">{s()?.title ?? r.title}</span>
                   <Show when={!s()?.attention && !s()?.busy}>
                     <span class="when t-dim">{ago(r.at)}</span>
@@ -483,8 +505,55 @@ function StatusBar(props: { app: App }) {
       </Show>
       <Jobs app={props.app} ws={ws()} />
       <span class="spacer" />
+      <Show when={s()}>{(x) => <UsageSegments u={x().usage} limit={w()?.model?.contextWindow} />}</Show>
       <For each={Object.values(s()?.status ?? {})}>{(seg) => <span class={seg.tone ? `t-${seg.tone}` : ""}>{seg.text}</span>}</For>
     </footer>
+  );
+}
+
+/** 0.952 → 95.2%（最多一位小数） */
+const percent = (r: number) => `${Math.round(r * 1000) / 10}%`;
+
+/** 状态栏的用量：上下文、输出速度、缓存命中率（同终端界面） */
+function UsageSegments(props: { u: UsageInfo; limit?: number }) {
+  /** 占上下文窗口的百分比；不知道窗口多大时 undefined */
+  const pct = () => (props.u.context !== undefined && props.limit ? Math.round((props.u.context / props.limit) * 100) : undefined);
+  const speed = () => props.u.speed;
+  const cache = () => props.u.cache;
+  // 这一次命中不到一半、又比平均低：缓存多半断了或过期了
+  const cacheLow = () => {
+    const c = cache();
+    return c !== undefined && c.last < 0.5 && c.last < c.avg;
+  };
+  return (
+    <>
+      <Show when={props.u.context !== undefined}>
+        <span
+          class={(pct() ?? 0) >= 80 ? "t-warn" : ""}
+          title="Context: the last reply's input plus output, roughly where the next request starts, out of the model's context window"
+        >
+          ctx {tokens(props.u.context)}
+          <Show when={pct() !== undefined}>
+            /{tokens(props.limit)} ({pct()}%)
+          </Show>
+        </span>
+      </Show>
+      <Show when={speed()}>
+        {(v) => (
+          <span class="usage-speed" title={v().live ? "Output speed, estimated while the reply streams" : "Output speed of the last reply"}>
+            {v().live ? "~" : ""}
+            {v().tps >= 100 ? Math.round(v().tps) : v().tps.toFixed(1)} tok/s
+          </span>
+        )}
+      </Show>
+      <Show when={cache()}>
+        {(c) => (
+          <span class={cacheLow() ? "t-warn" : ""} title="Prompt cache hit rate: the last request's, and the average for this model in this session">
+            cache {percent(c().last)} (avg {percent(c().avg)})
+          </span>
+        )}
+      </Show>
+    </>
   );
 }
 

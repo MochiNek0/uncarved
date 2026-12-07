@@ -15,6 +15,7 @@ import { diffLines, unifiedPatch } from "@uncarved/jade-api/diff";
 import type { CardBlock, Commands, Completions, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
 import { clean, hasText, type Item, Items, itemsOf, MAX_DETAILS } from "./items.ts";
 import { Trace, traceOf } from "./trace.ts";
+import { type UsageInfo, UsageMeter } from "./usage.ts";
 import type { Children } from "./children.ts";
 import type { DesktopUI } from "./ui.ts";
 
@@ -106,6 +107,8 @@ interface Feed {
   trace?: Trace;
   /** session/trace 正在读日志：这期间到的事件先放这里 */
   traceEarly?: LogEvent[];
+  /** 状态栏的用量：速度、缓存命中率、上下文（usage 通知） */
+  usage: UsageMeter;
 }
 
 /** 外壳的一个标签页：里面的会话会因为 /clear、/resume 换掉 */
@@ -228,6 +231,10 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     feed.delta = undefined;
   };
 
+  const usage = (feed: Feed, info: UsageInfo | undefined) => {
+    if (info) rpc.notify("usage", { session: feed.id, ...info });
+  };
+
   const phase = (tab: Tab) => rpc.notify("session/phase", { session: tab.s.id, ...(tab.busy ? { busy: tab.busy } : {}), queued: [...tab.queued] });
 
   const print = (tab: Tab, text: Text, details?: Text) => {
@@ -310,6 +317,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         if (n.event.type !== "model.responded") flush(feed);
         feed.lastSeq = n.event.seq;
         feed.items.event(n.event as LogEvent);
+        if (n.event.type === "model.responded") usage(feed, feed.usage.responded(n.event as LogEvent));
         if (feed.traceEarly) feed.traceEarly.push(n.event as LogEvent);
         else if (feed.trace) {
           const steps = feed.trace.add(n.event as LogEvent);
@@ -319,10 +327,12 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       case "delta": {
         const d = n.delta;
         if (d.kind === "reset") {
+          feed.usage.reset();
           flush(feed);
           rpc.notify("delta", { session: feed.id, kind: "reset" });
           return;
         }
+        usage(feed, feed.usage.delta(d.text));
         if (d.kind === "tool_input") return;
         if (feed.delta && feed.delta.kind !== d.kind) flush(feed);
         feed.delta = { kind: d.kind, text: (feed.delta?.text ?? "") + d.text };
@@ -389,6 +399,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       items: new Items({ ...options, emit: (op, item) => ready && send(w, op, item) }),
       delta: undefined,
       timer: undefined,
+      usage: new UsageMeter(),
       lastSeq: -1,
       off: () => {},
     };
@@ -447,6 +458,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       t.items = newItems(tab);
       t.trace = undefined;
       t.traceEarly = undefined;
+      t.usage = new UsageMeter();
       t.lastSeq = next.state.lastSeq;
       t.off = listen(t);
       t.closed = false;
@@ -515,6 +527,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       queued: [],
       delta: undefined,
       timer: undefined,
+      usage: new UsageMeter(),
       printed: 0,
       lastSeq: s.state.lastSeq,
       closed: false,

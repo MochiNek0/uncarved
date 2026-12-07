@@ -117,8 +117,11 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
       <Match when={kind(props.item, "user")}>
         {(i) => (
           <div class="msg user">
-            <div class="bubble">{i().text}</div>
+            {/* 附件在上、文字气泡在下，都靠右，各自按内容宽：气泡不再被图片撑宽 */}
             <Show when={i().card}>{(card) => <Blocks blocks={card()} onMore={() => props.app.details(props.s.id, i().id)} />}</Show>
+            <Show when={i().text}>
+              <div class="bubble">{i().text}</div>
+            </Show>
           </div>
         )}
       </Match>

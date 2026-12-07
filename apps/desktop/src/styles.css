@@ -88,6 +88,13 @@ body,
   background: var(--bg);
   color: var(--fg);
   font: var(--font-size, 14px) / 1.55 var(--sans);
+  /* 整个窗口不滚：只有里面的滚动区滚。不然哪里多出一点，触摸板一划整个应用跟着偏 */
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+#root {
+  /* clip 连 scrollIntoView、聚焦这类程序滚动也挡住 */
+  overflow: clip;
 }
 
 /* 获得焦点时不画外圈：按钮、勾选框、输入框、下拉框（输入框自己把边框变成强调色） */
@@ -170,6 +177,7 @@ code {
 .shell {
   display: flex;
   height: 100%;
+  overflow: clip;
 }
 
 .sidebar {
@@ -282,8 +290,48 @@ header.title .where {
   cursor: pointer;
   color: var(--fg-dim);
 }
+.session {
+  position: relative;
+}
 .session.open {
   color: var(--fg);
+}
+/* 开着的会话：标题左边一个点，放在列表的缩进里，标题不挪。颜色看状态：
+   在跑是强调色、一闪一闪，等你回答是黄，上一轮出错是红，闲着是灰 */
+.session.open::before {
+  content: "";
+  position: absolute;
+  left: -8px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 50%;
+  background: var(--fg-dim);
+}
+.session.open.busy::before {
+  background: var(--accent);
+  animation: live-pulse 1.4s ease-in-out infinite;
+}
+.session.open.attention::before {
+  background: var(--warn);
+}
+.session.open.failed::before {
+  background: var(--error);
+}
+@keyframes live-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 0%, transparent);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .session.open.busy::before {
+    animation: none;
+  }
 }
 .session:hover {
   background: var(--bg-hover);
@@ -361,6 +409,8 @@ header.title .back {
 .conversation {
   flex: 1;
   overflow-y: auto;
+  /* 只竖着滚：触摸板斜着划时整列不左右偏 */
+  overflow-x: hidden;
   /* 两边都留滚动条的位置：出现滚动条时对话不挪，仍和下面的输入框对齐 */
   scrollbar-gutter: stable both-edges;
 }
@@ -413,6 +463,10 @@ header.title .back {
 .msg.user {
   align-self: flex-end;
   max-width: 80%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
 }
 .msg.user .bubble {
   background: var(--bg-hover);
@@ -420,6 +474,21 @@ header.title .back {
   border-radius: 16px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  max-width: 100%;
+}
+/* 用户的附件：靠右排成一行，放不下换行；图片是同一高度的缩略图 */
+.msg.user .blocks {
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.msg.user .b-image {
+  height: 180px;
+  width: auto;
+  max-width: 320px;
+  object-fit: cover;
+  border-radius: 12px;
 }
 .md > :first-child {
   margin-top: 0;
@@ -669,9 +738,12 @@ header.title .back {
   color: #8fd8b5;
 }
 .b-image {
-  max-width: 256px;
-  border-radius: 6px;
+  display: block;
+  max-width: min(256px, 100%);
+  height: auto;
+  border-radius: 8px;
   border: 1px solid var(--border);
+  background: var(--bg-hover);
   cursor: zoom-in;
 }
 .b-files .file {
@@ -852,6 +924,10 @@ header.title .back {
 }
 .statusbar .spacer {
   flex: 1;
+}
+/* 速度的数字一直在变：等宽数字，旁边的段不跟着挪 */
+.usage-speed {
+  font-variant-numeric: tabular-nums;
 }
 .statusbar .busy {
   color: var(--accent);

@@ -10,7 +10,10 @@ import { createApp, type Storage } from "./app.ts";
 import { tauriSpawn } from "./tauri.ts";
 import { base64 } from "./ui/Composer.tsx";
 import { type Host, Shell } from "./ui/Shell.tsx";
+import { lockWheelAxis } from "./wheel.ts";
 import "./styles.css";
+
+lockWheelAxis();
 
 const FOLDERS = "jade.folders";
 /** 6a 只记一个文件夹：第一次启动时接过来 */

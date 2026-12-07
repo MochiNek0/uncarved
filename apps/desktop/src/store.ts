@@ -26,6 +26,8 @@ export interface SessionState {
   commandProgress?: Text;
   /** 状态栏：插件 → 它的一段 */
   status: Record<string, StatusSegment>;
+  /** 状态栏的用量（usage 通知）：上下文、输出速度、缓存命中率 */
+  usage: UsageInfo;
   /** 输入框上方：插件 → 它的一块 */
   panels: Record<string, Text>;
   /** 有对话框在等回答 */
@@ -41,6 +43,16 @@ export interface SessionState {
   view?: "chat" | "trace";
   /** 轨迹：第一次切过去时取（session/trace），之后跟着 trace 通知 */
   trace?: TraceState;
+}
+
+/** usage 通知（jade/desktop 的 usage.ts）：没带的部分不变 */
+export interface UsageInfo {
+  /** 最近一次回复的输入加输出 */
+  context?: number;
+  /** token/s；live 是还在输出、按字数估的 */
+  speed?: { tps: number; live?: true };
+  /** 缓存命中率 0–1：这一次的、本会话当前模型累计的 */
+  cache?: { last: number; avg: number };
 }
 
 export interface TraceState {
@@ -210,6 +222,7 @@ export const emptySession = (id: string, ws: string, title?: string): SessionSta
   queued: [],
   progress: {},
   status: {},
+  usage: {},
   panels: {},
   attention: false,
   draft: { text: "", version: 0 },
@@ -281,6 +294,11 @@ export function applySession(s: SessionState, method: string, p: Record<string, 
       const plugin = p.plugin as string;
       if (p.segment === undefined) delete s.status[plugin];
       else s.status[plugin] = p.segment as StatusSegment;
+      return;
+    }
+    case "usage": {
+      const { session: _, ...info } = p as unknown as UsageInfo & { session: string };
+      s.usage = { ...s.usage, ...info };
       return;
     }
     case "panel": {

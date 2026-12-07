@@ -35,7 +35,16 @@ function Block(props: { b: CardBlock; onMore?: () => void }) {
       <Match when={is(props.b, "diff")}>{(b) => <Diff path={b().path} added={b().added} removed={b().removed} patch={b().patch} />}</Match>
       <Match when={is(props.b, "terminal")}>{(b) => <Terminal command={b().command} output={b().output} exitCode={b().exitCode} />}</Match>
       <Match when={is(props.b, "image")}>
-        {(b) => <img class="b-image" src={b().ref} alt={b().alt ?? ""} width={b().width ? Math.min(b().width!, 256) : undefined} onClick={() => props.onMore?.()} />}
+        {(b) => (
+          <img
+            class="b-image"
+            src={b().ref}
+            alt={b().alt ?? ""}
+            // 知道宽高就先占好位置：图片载入后对话不再往下跳
+            style={b().width && b().height ? { "aspect-ratio": `${b().width} / ${b().height}` } : undefined}
+            onClick={() => props.onMore?.()}
+          />
+        )}
       </Match>
       <Match when={is(props.b, "files")}>{(b) => <Files files={b().files} />}</Match>
       <Match when={is(props.b, "table")}>{(b) => <Table columns={b().columns} rows={b().rows} />}</Match>
