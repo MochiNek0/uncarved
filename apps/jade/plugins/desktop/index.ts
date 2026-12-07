@@ -23,7 +23,7 @@ export default definePlugin({
         children,
         commands: ctx.require<Commands>("commands@1"),
         renderers: ctx.require<Renderers>("renderers@1"),
-        ...optional("models", ctx.service<Models>("models@1")),
+        models: () => ctx.service<Models>("models@1"),
         modes: () => ctx.service<Modes>("modes@1"),
         ...optional("completions", ctx.service<Completions>("completions@1")),
         ...optional("keys", ctx.service<Keys>("keys@1")),

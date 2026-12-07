@@ -82,7 +82,7 @@ async function setup(script: Step[], childScript: Step[] = []) {
   tmp.push(home, cwd);
   const dir = path.join(home, "plugins", "fake-model");
   await mkdir(dir, { recursive: true });
-  await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], replaces: ["jade/models"] }));
+  await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], optional: ["ui@1"], replaces: ["jade/models"] }));
   await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
   await writeFile(path.join(dir, "script.json"), JSON.stringify(script));
   await writeFile(path.join(dir, "child.json"), JSON.stringify(childScript));

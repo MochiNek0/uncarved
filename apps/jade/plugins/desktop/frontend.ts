@@ -78,7 +78,8 @@ export interface DesktopServices {
   children: Children;
   commands: Commands;
   renderers: Renderers;
-  models?: Models;
+  /** 取的时候再取：jade/models 可选地要 ui@1（desktop 提供），desktop 的 process() 里还拿不到 */
+  models?: () => Models | undefined;
   /** 取的时候再取：desktop、modes、approval 的可选依赖成环，desktop 的 process() 里还拿不到 */
   modes?: () => Modes | undefined;
   completions?: Completions;
@@ -153,7 +154,8 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     process.stderr.write("jade: this jade cannot run several sessions at once\n");
     return 1;
   }
-  const { cwd, home, ui, children, commands, renderers, models, completions, keys, index, steer, withdraw } = services;
+  const { cwd, home, ui, children, commands, renderers, completions, keys, index, steer, withdraw } = services;
+  const models = services.models?.();
   const modes = services.modes?.();
   const undo = services.undo?.();
   const stdin: NodeJS.ReadableStream = streams.io?.stdin ?? process.stdin;
