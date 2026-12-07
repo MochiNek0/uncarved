@@ -95,6 +95,12 @@ export function tidy(reply: string): string | undefined {
   return line.length > 300 ? `${line.slice(0, 299)}…` : line;
 }
 
+/** 模型被限流（HTTP 429）：错误本身或它的 cause（宿主把别的插件的错包成 PluginError）带着 status 429 */
+const rateLimited = (e: unknown): boolean => {
+  for (let x = e, i = 0; x instanceof Error && i < 5; x = x.cause, i++) if ((x as { status?: unknown }).status === 429) return true;
+  return false;
+};
+
 /** 生效的设置：model 为 undefined 时用会话的模型 */
 export interface Settings {
   enabled: boolean;
@@ -242,6 +248,8 @@ export default definePlugin({
         const res = await models.complete(request, {
           signal: AbortSignal.any([mine.signal, firstLine.signal, timeout]),
           onDelta,
+          // 预测可有可无：失败了就算了，不重试（免得免费模型被限流时连着弹九次重试的提示，重试也算进限额）
+          retries: 0,
           ...(model ? { model } : {}),
         });
         text = res.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("");
@@ -249,8 +257,9 @@ export default definePlugin({
         // 第一行完整后自己停下的，用已经收到的
         if (firstLine.signal.aborted && !mine.signal.aborted) text = streamed;
         else {
-          // 超时、被中止不打扰用户；模型出错（配置不对之类）说一次，否则开着却什么都不显示，看不出为什么
-          if (!mine.signal.aborted && !timeout.aborted && !ctx.signal.aborted) warn(e);
+          // 超时、被中止、被限流（429，每次的 request id 不同，去重挡不住）不打扰用户；
+          // 模型出错（配置不对之类）说一次，否则开着却什么都不显示，看不出为什么
+          if (!mine.signal.aborted && !timeout.aborted && !ctx.signal.aborted && !rateLimited(e)) warn(e);
           return;
         }
       }

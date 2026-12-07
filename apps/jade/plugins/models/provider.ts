@@ -53,9 +53,10 @@ export type RetriedResponse = ModelResponse & { retries?: RetryRecord[] };
 
 /**
  * withRetry 的 complete 比内核的 Provider 多收两个可选的回调，就是 models@1 的 complete 的 onWait、onSend
- * （见 jade-api 的 Models.complete）：请求开始等待（限速排队、重试前的等待）、真正发出时告诉调用方
+ * （见 jade-api 的 Models.complete）：请求开始等待（限速排队、重试前的等待）、真正发出时告诉调用方；
+ * 还有 retries：这一次最多重试几次，不设时用 RetryOptions 的
  */
-export type RetryCallOptions = Parameters<Provider["complete"]>[1] & { onWait?: () => void; onSend?: () => void };
+export type RetryCallOptions = Parameters<Provider["complete"]>[1] & { onWait?: () => void; onSend?: () => void; retries?: number };
 
 /** withRetry 包出来的 Provider：仍然是内核的 Provider（多出的参数都可选），models@1 经它把 onWait、onSend 传下来 */
 export interface RetryingProvider extends Provider {
@@ -64,13 +65,13 @@ export interface RetryingProvider extends Provider {
 
 export function withRetry(inner: Provider, opts: RetryOptions = {}): RetryingProvider {
   const delays = opts.delaysMs ?? RETRY_DELAYS_MS;
-  const retries = opts.retries ?? delays.length;
+  const defaultRetries = opts.retries ?? delays.length;
   const max = opts.maxDelayMs ?? MAX_RETRY_DELAY_MS;
   const random = opts.random ?? Math.random;
   return {
     id: `retry(${inner.id})`,
     async complete(request: ModelRequest, options: RetryCallOptions): Promise<RetriedResponse> {
-      const { onWait, onSend, ...forwarded } = options;
+      const { onWait, onSend, retries = defaultRetries, ...forwarded } = options;
       const failures: RetryRecord[] = [];
       for (let attempt = 1; ; attempt++) {
         let streamed = false;

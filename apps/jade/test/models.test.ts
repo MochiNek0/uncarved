@@ -51,6 +51,25 @@ describe("withRetry", () => {
     expect(res.provider).toBe("inner");
   });
 
+  test("retries: 0 on one call fails it at once without onRetry; other calls keep the default", async () => {
+    let calls = 0;
+    const inner: Provider = {
+      id: "inner",
+      async complete() {
+        if (++calls <= 2) throw new ProviderError("HTTP 429", { retryable: true, status: 429 });
+        return { model: "m", content: [], stopReason: "end" };
+      },
+    };
+    const retried: number[] = [];
+    const p = withRetry(inner, { delaysMs: [1], onRetry: (i) => retried.push(i.attempt) });
+    await expect(p.complete(request, { signal: new AbortController().signal, retries: 0 })).rejects.toThrow("HTTP 429");
+    expect(calls).toBe(1);
+    expect(retried).toEqual([]);
+    await p.complete(request, { signal: new AbortController().signal });
+    expect(calls).toBe(3);
+    expect(retried).toEqual([1]);
+  });
+
   test("tells the caller when the request waits (queue, retry) and when it is actually sent", async () => {
     let calls = 0;
     const seen: string[] = [];

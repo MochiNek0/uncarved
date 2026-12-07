@@ -270,6 +270,8 @@ export interface Models {
       onWait?: () => void;
       /** 请求真正发出时调用（每次重试都调一次）：调用方的超时可以从这里算起，不算排队和等重试的时间 */
       onSend?: () => void;
+      /** 失败后最多重试几次，不设时用默认的（9 次）；0 表示失败了直接报错，不重试也不提示重试 */
+      retries?: number;
     },
   ): Promise<ModelResponse>;
   /**
