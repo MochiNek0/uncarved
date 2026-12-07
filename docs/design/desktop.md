@@ -1,6 +1,6 @@
 # 设计：桌面版的协议（jade --desktop）
 
-> 状态：协议的第一版在 jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），卡片（4.3）做了写文件、shell、read/grep 的块，外壳（窗口）另写。第 13 节是实现时和草案不同的地方。
+> 状态：协议的第一版在 jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），卡片（4.3）也做了，外壳（窗口）另写。第 13 节是实现时和草案不同的地方。
 > 2026-12-07 修订（未实现）：界面以 deepseek-harness 的前端为参照——侧栏按"工作区 → 会话"、工具显示成卡片、每轮结束有"改了哪些文件"的卡片和 diff 审阅。为此加了多工作区（2.2）、卡片（4.3）、本轮改动（5.5）、附件、子 Agent 的对话、模型和模式的切换，改了 G4、G5
 >
 > 相关：[jade.md](./jade.md) 3.4（前端是插件）、4.3（插件的界面）；`apps/jade/plugins/serve`（无头、多会话，协议的起点）、`apps/jade/plugins/tui/frontend.ts`（终端界面用到的全部服务，协议要覆盖的范围）、`apps/jade/src/rpc.ts`（复用的 JSON-RPC）
@@ -262,7 +262,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 1. ~~把 `tui/frontend.ts` 里的输入处理拆成共用模块~~：已做，`@uncarved/jade-api/frontend` 的 `InputController`，测试在 `apps/jade/test/input.test.ts`。jade-api 下次发布要升小版本（新的子路径导出）。
 2. ~~`plugins/desktop`~~：已做，连同原来第 3 步的命令、补全、键、job、`session/items` 分页、`item/details`。端到端测试 `test/desktop.test.ts`（真的启动 `jade --desktop`），`ui@1` 的测试 `test/desktop-ui.test.ts`（子会话的问题带顶层会话、`$/cancel`、job）。
-3. 卡片（4.3）：jade-api 给 `ToolRenderer.result` 和 `EventRenderer.render` 的返回值加 `card`；`jade/desktop` 发 `card`、做 16 KB 的省略和 `item/details` 的完整块；内置插件的渲染器逐个加块（先 写文件 → shell → read/grep → 截图）。终端界面的测试不变。**已做到 read/grep**（写文件给 `diff`，`bash` 给 `terminal`，`read_file`、`grep`、`glob` 给 `code`；测试 `test/desktop-items.test.ts`、`renderers-fs`、`renderers-shell`、`desktop.test.ts`）。还没做：截图的 `image`（见第 13 节）、`web_fetch` 的 `markdown`、`todo`。
+3. 卡片（4.3）：jade-api 给 `ToolRenderer.result` 和 `EventRenderer.render` 的返回值加 `card`；`jade/desktop` 发 `card`、做 16 KB 的省略和 `item/details` 的完整块；内置插件的渲染器逐个加块（先 写文件 → shell → read/grep → 截图）。终端界面的测试不变。**已做**：写文件给 `diff`，`bash` 给 `terminal`，`read_file`、`grep`、`glob` 给 `code`，`web_fetch` 给 `markdown`，`todo_write` 给 `table`；结果里的图片由 `jade/desktop` 统一出 `image` 块（第 13 节）。测试 `test/desktop-items.test.ts`、`renderers-fs`、`renderers-shell`、`todo`、`web`、`desktop.test.ts`。
 4. 协议补齐：`workspaces/list`、`session/watch`、`images`（连同 `InputController.submit` 的图片参数）、`model/*`、`mode/*`、`session/attention`、`print` 的 `after`。
 5. 本轮改动（5.5）：`jade/undo` 存 after 的内容、`undo@1` 加 `changes`、`diff`；`turn` 项带 `changes`、`turn/diff`。
 6. 外壳（Tauri）：单会话能对话、能审批、卡片 → 多工作区侧栏和进程管理（2.2）→ 本轮改动和 diff 审阅 → 模型和模式切换、附件、子 Agent → 截图排除、打包。
@@ -293,4 +293,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **卡片（第 3 步）：** jade-api 里块的类型叫 `CardBlock`（`Block` 已经是消息内容块的名字），连同 `FileChange` 在 `@uncarved/jade-api/services`。`ToolRenderer.result` 的 `line` 改成可选：只给 `card` 时结果行照默认的显示，终端界面完全照旧（`bash`、`read_file`、`grep`、`glob` 就是这样，终端的显示不变）；桌面版这时用卡片代替默认的展开内容（完整的结果文字），所以这些工具的项没有 `more`，除非卡片被省略。
 - **省略的块**留下 `type`、`omitted: true` 和有的标题字段（`path`、`command`、`added`、`removed`、`exitCode`）。被省略或 `terminal` 被截到 200 行时，完整的卡片和 `details` 一起记着（同样最多 300 项），`item/details` 回 `{ details?, card? }`；`card` 里的长文字（`text`、`patch`、`output`）合起来超过 200 KB 时截断并注明，图片不截。
 - **`diff` 块的 `patch`** 是各段（`@@ -a,b +c,d @@` 开头），不带 `---`/`+++` 文件头（路径在 `path` 里）；最多 5000 行，多的最后一行写 `\ … N more lines`。写文件的工具结果有多的行（例如编辑后检查的输出）时，它们在 `diff` 前面成一个 `terminal` 块。
-- **截图的 `image` 还没做：** `ToolRenderer.result` 只拿到结果的文字，拿不到图片块；缩略图要缩放，现在只有 computer use 各平台的辅助程序会缩放。要么给 `result` 加上结果的内容块，要么由 `jade/desktop` 对所有带图片的结果统一出 `image` 块，缩放放在哪也要定。
+- **图片：** 渲染器不管图片（`result` 只拿到文字）。`jade/desktop` 把任何工具结果里的图片（computer use、截图、`read_file` 读的图片、`web_fetch` 取的图片）换成卡片最后的 `image` 块，`width`、`height` 是原图的大小。缩略图在 jade 这一侧做（`plugins/desktop/thumb.ts`，用纯 JavaScript 的 `jpeg-js`、`pngjs`，经 `vendor.ts` 打进一个文件，只在 `--desktop` 时加载）：PNG 缩成 PNG，JPEG 缩成 JPEG，按面积平均；GIF、WebP 解不了，不超过 48 KB 的原样用，否则是 `{ type: "image", omitted: true }`。缩略图按调用记着（最多 200 张），往回翻页不用再解码；第一次打开图片很多的会话时要都解一遍，慢了再说。
+- **缩略图不算在 16 KB 里**，省略块时也跳过 `image`：一张 256 px 的缩略图本身就可能接近 16 KB。
+- **原图不记在内存里：** 有图片的项总是 `more: true`，`item/details` 从日志重新算这一项，`card` 里的 `image` 块带原图的 data URL（不截）。
+- **`line: null`：** 渲染器返回 `{ line: null, card }` 时不显示结果行（同返回 `null`），只是桌面版有卡片。`todo_write` 就是这样：终端里结果照旧隐藏。

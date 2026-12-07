@@ -8,6 +8,7 @@ import { stripVTControlCharacters } from "node:util";
 import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
 import type { Span, Text } from "@uncarved/jade-api";
 import type { CardBlock, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+import { dataUrl, type Thumbnail, thumbnail } from "./thumb.ts";
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
 
@@ -39,6 +40,8 @@ const TITLE_FIELDS = ["path", "command", "added", "removed", "exitCode"] as cons
 export interface Expanded {
   details?: Text;
   card?: CardBlock[];
+  /** 卡片里有结果的图片：原图不记在这里，item/details 用 originals 重新算 */
+  images?: true;
 }
 
 /** 去掉字符串里旧写法的 ANSI 颜色：外壳只认 Span 的样式。片段和嵌套照留 */
@@ -95,9 +98,11 @@ export function fitCard(card: CardBlock[]): { shown: CardBlock[]; cut: boolean }
     cut = true;
     return { ...b, output: lines.slice(-MAX_TERMINAL_LINES).join("\n") };
   });
-  const size = () => Buffer.byteLength(JSON.stringify(shown));
+  // 缩略图的大小有上限（thumb.ts），不算在里面：省略的只是文字一类的块
+  const size = () => Buffer.byteLength(JSON.stringify(shown, (k, v) => (k === "ref" ? "" : v)));
   for (let i = shown.length - 1; i >= 0 && size() > MAX_CARD_BYTES; i--) {
     const b = shown[i] as Record<string, unknown>;
+    if (b.type === "image") continue;
     const stub: Record<string, unknown> = { type: b.type, omitted: true };
     for (const k of TITLE_FIELDS) if (b[k] !== undefined) stub[k] = b[k];
     shown[i] = stub as unknown as CardBlock;
@@ -128,7 +133,13 @@ export interface ItemsOptions {
   warn(message: string): void;
   /** 跟着正在跑的会话（调用 renderer.before）；重新算日志里已有的内容时为 false：文件已经变了 */
   live: boolean;
+  /** image 块放原图而不是缩略图（item/details 重新算一项时） */
+  originals?: boolean;
 }
+
+/** 缩略图按"调用:第几块:大小"记着，往回翻页、重新算日志时不用再解码；解不了的记 undefined */
+const thumbs = new Map<string, Thumbnail | undefined>();
+const MAX_THUMBS = 200;
 
 export class Items {
   readonly #o: ItemsOptions;
@@ -165,12 +176,13 @@ export class Items {
   }
 
   /** 记下一项展开的内容和放不下的完整卡片；返回对话项要加上的 card、more */
-  #expand(id: string, details: Text | undefined, card?: unknown): { card?: CardBlock[]; more?: true } {
+  #expand(id: string, details: Text | undefined, card?: unknown, images = false): { card?: CardBlock[]; more?: true } {
     const full = cleanCard(card);
     const fit = full.length ? fitCard(full) : undefined;
     const kept: Expanded = {
       ...(hasText(details) ? { details: clean(details) } : {}),
-      ...(fit?.cut ? { card: full } : {}),
+      ...(fit?.cut || images ? { card: full } : {}),
+      ...(images ? { images: true as const } : {}),
     };
     const shown = fit ? { card: fit.shown } : {};
     this.#details.delete(id);
@@ -269,14 +281,16 @@ export class Items {
     );
     const state: ToolState = d.isError ? "error" : "done";
     this.#forget(d.toolUseId);
-    // null：插件不要显示结果
-    if (mine === null) {
-      const more = this.keep(d.toolUseId, call);
-      this.#update(item, { state, ...(more ? { more } : {}) });
+    // 结果里的图片：卡片最后的 image 块
+    const pictures = this.#pictures(d.toolUseId, d.content);
+    const withPictures = (card: unknown) => [...cleanCard(card), ...pictures];
+    // null：插件不要显示结果；line 是 null：不显示结果行，只有卡片
+    if (mine === null || mine?.line === null) {
+      this.#update(item, { state, ...this.#expand(d.toolUseId, call, withPictures(mine?.card), pictures.length > 0) });
       return;
     }
     if (mine && hasText(mine.line)) {
-      this.#update(item, { state, result: clean(firstLine(mine.line!)), ...this.#expand(d.toolUseId, joinDetails([call, mine.details]), mine.card) });
+      this.#update(item, { state, result: clean(firstLine(mine.line!)), ...this.#expand(d.toolUseId, joinDetails([call, mine.details]), withPictures(mine.card), pictures.length > 0) });
       return;
     }
     const lines = text.split("\n");
@@ -287,10 +301,34 @@ export class Items {
     const result: Text = d.isError
       ? { text: lines.slice(0, shown).map((l) => clip(l, width)).join("\n"), style: "error" }
       : `${clip(lines[0] ?? "", width)}${lines.length > 1 ? ` (+${lines.length - 1} lines)` : ""}`;
-    // 只给了卡片：卡片代替完整的结果文字
-    const card = cleanCard(mine?.card);
-    const expanded = card.length ? this.#expand(d.toolUseId, call, card) : this.#expand(d.toolUseId, joinDetails([call, hidden ? full : undefined]));
+    // 只给了卡片（或者结果里有图片）：卡片代替完整的结果文字
+    const card = withPictures(mine?.card);
+    const expanded = card.length ? this.#expand(d.toolUseId, call, card, pictures.length > 0) : this.#expand(d.toolUseId, joinDetails([call, hidden ? full : undefined]));
     this.#update(item, { state, result, ...expanded });
+  }
+
+  /** 结果里的图片换成 image 块：平时是缩略图，originals 时是原图（item/details） */
+  #pictures(toolUseId: string, content: Block[]): CardBlock[] {
+    const out: CardBlock[] = [];
+    for (const [i, b] of content.entries()) {
+      if (b.kind !== "image") continue;
+      const source = b.source as { type?: unknown; media_type?: unknown; data?: unknown } | null;
+      if (source?.type !== "base64" || typeof source.media_type !== "string" || typeof source.data !== "string") continue;
+      if (this.#o.originals) {
+        out.push({ type: "image", ref: dataUrl(source.media_type, source.data) });
+        continue;
+      }
+      const key = `${toolUseId}:${i}:${source.data.length}`;
+      let thumb = thumbs.get(key);
+      if (!thumbs.has(key)) {
+        thumb = thumbnail(source.media_type, source.data);
+        thumbs.set(key, thumb);
+        while (thumbs.size > MAX_THUMBS) thumbs.delete(thumbs.keys().next().value!);
+      }
+      // 解不了又太大：只说有一张图，点开取原图
+      out.push(thumb ? { type: "image", ...thumb } : ({ type: "image", omitted: true } as unknown as CardBlock));
+    }
+    return out;
   }
 
   #forget(toolUseId: string): void {

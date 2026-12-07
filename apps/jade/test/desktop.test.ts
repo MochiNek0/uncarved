@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { PNG } from "pngjs";
 
 const BIN = path.resolve(import.meta.dir, "../bin/jade.js");
 
@@ -224,6 +225,25 @@ describe("jade --desktop", () => {
     // 恢复的会话照样能接着说
     await d.call("session/submit", { session: s, text: "go on" });
     await d.next(() => d.items(s).some((i) => i.kind === "assistant" && i.text === "again <go on>"));
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("an image in a tool result is a thumbnail on the item; item/details gives the original", async () => {
+    const d = await desktop([{ tool: { name: "read_file", input: { path: "shot.png" } } }, { say: "seen" }]);
+    const png = new PNG({ width: 600, height: 400 });
+    png.data.fill(200);
+    const original = PNG.sync.write(png);
+    await writeFile(path.join(d.cwd, "shot.png"), original);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "look" });
+    await d.turnEnded(s);
+    const tool = d.items(s).find((i) => i.kind === "tool");
+    expect(tool).toMatchObject({ name: "read_file", state: "done", more: true, card: [{ type: "image", width: 600, height: 400 }] });
+    const thumb = PNG.sync.read(Buffer.from(tool.card[0].ref.split(",")[1], "base64"));
+    expect([thumb.width, thumb.height]).toEqual([256, 171]);
+    const { card } = await d.call("item/details", { session: s, id: tool.id });
+    expect(card).toEqual([{ type: "image", ref: `data:image/png;base64,${original.toString("base64")}` }]);
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

@@ -427,7 +427,9 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const tab = tabOf(p);
         const id = str(p, "id");
         // 丢了（或者是恢复之前的）：从日志重新算
-        const found = tab.items.details(id) ?? itemsOf(await tab.s.history(), { cwd, renderers, warn: () => {} }).details.details(id);
+        let found = tab.items.details(id) ?? itemsOf(await tab.s.history(), { cwd, renderers, warn: () => {} }).details.details(id);
+        // 结果里的图片：原图不记着，从日志重新算这一项
+        if (found?.images) found = itemsOf(await tab.s.history(), { cwd, renderers, warn: () => {}, originals: true }).details.details(id) ?? found;
         if (found === undefined) throw new RpcFailure(NO_DETAILS, `no details for ${id}`);
         return { ...(found.details !== undefined ? { details: clip(found.details) } : {}), ...(found.card ? { card: clipCard(found.card) } : {}) };
       }

@@ -139,9 +139,11 @@ export interface ToolRenderer {
    * 结果：line 接在调用行的 "⎿ " 后面（一行），details 是展开后的内容（可以多行）；
    * 返回 null 时不显示结果；默认显示结果文字的第一行，多出的行折叠起来。
    * card 是桌面版卡片里的内容（见 CardBlock），终端界面不看。只给 card 不给 line 时结果行照默认的显示，
-   * 终端界面的展开内容也照默认的；桌面版用 card 代替默认的展开内容（完整的结果文字）
+   * 终端界面的展开内容也照默认的；桌面版用 card 代替默认的展开内容（完整的结果文字）。
+   * line 是 null 时和返回 null 一样不显示结果，只是桌面版还有 card。
+   * 结果里的图片由桌面版自己加在卡片最后（缩略图），渲染器不用管
    */
-  result?(r: { toolUseId: string; input: unknown; text: string; isError: boolean; before?: unknown }): { line?: Text; details?: Text; card?: CardBlock[] } | null | undefined;
+  result?(r: { toolUseId: string; input: unknown; text: string; isError: boolean; before?: unknown }): { line?: Text | null; details?: Text; card?: CardBlock[] } | null | undefined;
 }
 
 /** 插件自己的事件（hook 的 ctx.emit 写入的）怎么显示。只能为自己的事件注册：event 不带 "<插件 id>/" 前缀 */

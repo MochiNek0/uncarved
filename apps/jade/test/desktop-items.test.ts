@@ -5,6 +5,8 @@ import { describe, expect, test } from "bun:test";
 import type { LogEvent } from "uncarved";
 import type { CardBlock, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
 import { fitCard, type Item, Items, MAX_CARD_BYTES } from "../plugins/desktop/items.ts";
+import { thumbnail } from "../plugins/desktop/thumb.ts";
+import { jpeg, PNG } from "../plugins/desktop/vendor.ts";
 
 const origin = { by: "model", provider: "p", model: "m" } as const;
 
@@ -80,5 +82,91 @@ describe("cards on tool items", () => {
   test("a card that is not a list of blocks is ignored", () => {
     const { item } = run({ result: () => ({ line: "ok", card: [null, { no: "type" }, { type: "markdown", text: "*x*" }] as unknown as CardBlock[] }) });
     expect(item.card).toEqual([{ type: "markdown", text: "*x*" }]);
+  });
+});
+
+/** w×h 的一张图，左半红、右半蓝 */
+function picture(kind: "png" | "jpeg", w: number, h: number): string {
+  const data = Buffer.alloc(w * h * 4);
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      data[i] = x < w / 2 ? 255 : 0;
+      data[i + 2] = x < w / 2 ? 0 : 255;
+      data[i + 3] = 255;
+    }
+  if (kind === "jpeg") return Buffer.from(jpeg.encode({ width: w, height: h, data }, 90).data).toString("base64");
+  const png = new PNG({ width: w, height: h });
+  png.data = data;
+  return PNG.sync.write(png).toString("base64");
+}
+
+/** data URL 里的图片解出来 */
+function decoded(ref: string) {
+  const [, type, b64] = /^data:(image\/\w+);base64,(.*)$/.exec(ref)!;
+  const buf = Buffer.from(b64!, "base64");
+  return { type, ...(type === "image/png" ? PNG.sync.read(buf) : jpeg.decode(buf, { useTArray: true })) };
+}
+
+describe("thumbnail", () => {
+  test("PNG and JPEG are shrunk to 256 px on the longest side, in their own format, keeping the colours", () => {
+    for (const kind of ["png", "jpeg"] as const) {
+      const t = thumbnail(`image/${kind}`, picture(kind, 1000, 500))!;
+      expect(t).toMatchObject({ width: 1000, height: 500 });
+      const img = decoded(t.ref);
+      expect(img).toMatchObject({ type: `image/${kind}`, width: 256, height: 128 });
+      // 左上角还是红的，右下角还是蓝的
+      expect(img.data[0]).toBeGreaterThan(200);
+      expect(img.data[(img.width * img.height - 1) * 4 + 2]).toBeGreaterThan(200);
+    }
+  });
+
+  test("a small image is used as it is; one that cannot be decoded is used only when small", () => {
+    const small = picture("png", 40, 20);
+    expect(thumbnail("image/png", small)).toEqual({ ref: `data:image/png;base64,${small}`, width: 40, height: 20 });
+    expect(thumbnail("image/gif", "R0lGOD")).toEqual({ ref: "data:image/gif;base64,R0lGOD" });
+    expect(thumbnail("image/webp", "x".repeat(100_000))).toBeUndefined();
+    expect(thumbnail("image/png", "x".repeat(100_000))).toBeUndefined();
+  });
+});
+
+describe("images in tool results", () => {
+  const image = (data: string, media_type = "image/png") => ({ kind: "image", source: { type: "base64", media_type, data }, origin, trust: "untrusted" });
+  function shot(content: unknown[], originals = false) {
+    const renderers = { forTool: () => undefined, forEvent: () => undefined } as unknown as Renderers;
+    let last: Item | undefined;
+    const items = new Items({ cwd: process.cwd(), renderers, live: true, originals, warn: () => {}, emit: (_op, item) => (last = item) });
+    const events = [
+      { seq: 1, type: "model.responded", data: { content: [{ kind: "tool_use", id: "s1", name: "screenshot", input: {}, origin, trust: "trusted" }] } },
+      { seq: 2, type: "tool.decided", data: { toolUseId: "s1", decision: "allow", input: {} } },
+      { seq: 3, type: "tool.completed", data: { toolUseId: "s1", content } },
+    ];
+    for (const e of events) items.event({ origin: { by: "host" }, ...e } as unknown as LogEvent);
+    return { item: last as Extract<Item, { kind: "tool" }>, items };
+  }
+
+  test("each image becomes an image block with a thumbnail at the end of the card; the original comes with originals", () => {
+    const big = picture("jpeg", 800, 600);
+    const { item, items } = shot([{ kind: "text", text: "screen 800x600", origin, trust: "trusted" }, image(big, "image/jpeg")]);
+    expect(item.result).toBe("screen 800x600");
+    expect(item.card).toHaveLength(1);
+    expect(item.card![0]).toMatchObject({ type: "image", width: 800, height: 600 });
+    expect(decoded((item.card![0] as { ref: string }).ref)).toMatchObject({ width: 256, height: 192 });
+    expect(item.more).toBe(true);
+    expect(items.details(item.id)).toMatchObject({ images: true });
+    expect(shot([image(big, "image/jpeg")], true).item.card).toEqual([{ type: "image", ref: `data:image/jpeg;base64,${big}` }]);
+  });
+
+  test("an image that cannot be shown small is an omitted image block", () => {
+    const { item } = shot([image("x".repeat(100_000), "image/webp")]);
+    expect(item.card).toEqual([{ type: "image", omitted: true }] as unknown as CardBlock[]);
+  });
+
+  test("thumbnails do not count toward the 16 KB and are not the blocks left out", () => {
+    const card = [{ type: "code", text: "x".repeat(20_000) }, { type: "image", ref: `data:image/png;base64,${"A".repeat(30_000)}` }] as CardBlock[];
+    const { shown } = fitCard(card);
+    expect(shown[0]).toEqual({ type: "code", omitted: true } as unknown as CardBlock);
+    expect(shown[1]).toEqual(card[1]!);
+    expect(fitCard([card[1]!]).cut).toBe(false);
   });
 });
