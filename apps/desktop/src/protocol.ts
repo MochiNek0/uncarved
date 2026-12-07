@@ -33,6 +33,8 @@ export interface ModelInfo {
   kind: string;
   model: string;
   contextWindow?: number;
+  /** 设了的思考力度；没设时没有（用服务的默认值） */
+  effort?: string;
 }
 
 export interface Opened {
@@ -55,6 +57,44 @@ export interface InputParams {
   initial?: string;
   placeholder?: string;
   mask?: boolean;
+}
+
+/** 轨迹的一步（session/trace、trace 通知；jade/desktop 的 trace.ts） */
+export interface Step {
+  id: string;
+  seq: number;
+  turn: number;
+  kind: "input" | "request" | "thinking" | "text" | "tool" | "event" | "turn" | "session";
+  at: string;
+  end?: string;
+  title: string;
+  preview?: string;
+  state?: "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
+  parent?: string;
+  model?: string;
+  usage?: Usage;
+  stopReason?: string;
+  decidedBy?: string;
+  child?: string;
+}
+
+/** trace/details */
+export interface StepDetails {
+  input?: string;
+  output?: string;
+}
+
+/** model/options 的 groups：保存过的模型按服务分组（models@1 的 catalog） */
+export interface ModelGroup {
+  name: string;
+  models: { name: string; current?: true; efforts?: string[]; effort?: string; defaultEffort?: string }[];
+}
+
+export interface ModelOptions {
+  current?: string;
+  saved: string[];
+  available: string[];
+  groups?: ModelGroup[];
 }
 
 /** 外壳支持的协议版本 */

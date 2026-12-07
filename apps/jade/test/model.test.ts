@@ -286,6 +286,35 @@ describe("/model", () => {
     }
   });
 
+  test("catalog groups the saved models by service; choose and setEffort change them without asking", async () => {
+    const { home, host, shared, models } = await setup();
+    try {
+      const services = { services: [...SERVICES.services, { env: { JADE_PROVIDER: "anthropic", ANTHROPIC_BASE_URL: "https://c.example", ANTHROPIC_API_KEY: "kc" }, models: [{ name: "c1", settings: {} }] }] };
+      await writeFile(path.join(home, "models.json"), JSON.stringify(services));
+      const C = "anthropic · c.example";
+      expect(await models.catalog!()).toEqual([
+        { name: C, models: [{ name: "c1", efforts: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "high" }] },
+        { name: "openai-compat · a.example", models: [{ name: "m1", current: true }] },
+        { name: "openai-compat · b.example", models: [{ name: "m2" }] },
+      ]);
+      await models.choose!(C, "c1");
+      expect(models.current()!.model).toBe("c1");
+      await models.setEffort!(C, "c1", "max");
+      expect(await readEnvFile(home)).toContain("JADE_EFFORT=max");
+      expect((await models.catalog!())[0]!.models[0]).toMatchObject({ current: true, effort: "max" });
+      // 回到默认；不是当前的模型改在 models.json 里
+      await models.setEffort!(C, "c1", undefined);
+      expect(await readEnvFile(home)).not.toContain("JADE_EFFORT");
+      await expect(models.setEffort!(C, "c1", "huge")).rejects.toThrow("must be one of low, medium, high, xhigh, max");
+      await expect(models.setEffort!("openai-compat · b.example", "m2", "low")).rejects.toThrow("no reasoning effort setting");
+      await expect(models.choose!(C, "nope")).rejects.toThrow("no saved model nope");
+      // 不问人
+      expect(shared.asked).toEqual([]);
+    } finally {
+      await host.close();
+    }
+  });
+
   test("the menu changes the current model's settings", async () => {
     const { home, shared, host, ctx, command, models } = await setup();
     try {

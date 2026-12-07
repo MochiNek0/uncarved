@@ -538,6 +538,75 @@ describe("sessions started side by side", () => {
     expect(host.sessions.current).toBe(current);
     await host.close();
   });
+
+  test("a session open in another live jade cannot be opened; a lock left by a process that is gone is taken over", async () => {
+    const { w, host } = await setup();
+    const s = await host.sessions.open();
+    const id = s.id;
+    const lock = path.join(w.home, "state", "locks", id.toLowerCase());
+    expect(await readFile(lock, "utf8")).toBe(String(process.pid));
+    await host.sessions.close();
+    await expect(readFile(lock, "utf8")).rejects.toThrow();
+    // 另一个还活着的进程（这里借父进程的号）开着它
+    await writeFile(lock, String(process.ppid));
+    await expect(host.sessions.open({ resume: id })).rejects.toThrow(`open in another jade (process ${process.ppid})`);
+    await expect(host.sessions.start({ resume: id })).rejects.toThrow("open in another jade");
+    expect(await readFile(lock, "utf8")).toBe(String(process.ppid));
+    // 进程已经不在
+    const gone = Bun.spawn(["bun", "-e", "0"]);
+    await gone.exited;
+    await writeFile(lock, String(gone.pid));
+    const again = await host.sessions.open({ resume: id });
+    expect(await readFile(lock, "utf8")).toBe(String(process.pid));
+    // 恢复当前会话：新旧两个会话同时持有，旧的离开时锁还在
+    await host.sessions.open({ resume: again.id });
+    expect(await readFile(lock, "utf8")).toBe(String(process.pid));
+    await host.close();
+    await expect(readFile(lock, "utf8")).rejects.toThrow();
+  });
+});
+
+describe("switching frontends", () => {
+  // 前端插件：进程级提供 frontend@1，会话里什么也不交给内核（或者交工具：code 换成 TOOLS）
+  const FRONT = `export default { process(ctx) { ctx.provide("frontend@1", {}); }, session() {} };`;
+  const front = (w: Awaited<ReturnType<typeof world>>, id: string, frontend: { name: string; default?: boolean; flag?: string }, code = FRONT) =>
+    w.plugin("bundled", { id, provides: ["frontend@1"], frontend }, code.replace("export default { async session", `export default { process(ctx) { ctx.provide("frontend@1", {}); }, async session`));
+
+  test("a session resumed with another frontend continues without asking; the change is still in the log", async () => {
+    const w = await world();
+    await w.plugin("bundled", { id: "models", provides: ["provider@1"] }, PROVIDER);
+    await front(w, "term", { name: "term", default: true });
+    await front(w, "win", { name: "win", flag: "--win" });
+    const first = await w.start();
+    g.__script!.push(say("hi"));
+    const s = await first.sessions.open();
+    await s.send(msg("go"));
+    const id = s.id;
+    await first.close();
+
+    const second = await w.start({ flags: ["--win"] });
+    const r = await second.sessions.open({ resume: id });
+    expect(r.state.held).toBeUndefined();
+    expect(r.state.plugins.map((p) => p.id)).toContain("win");
+    const types = (await second.sessions.history(id)).map((e) => e.type);
+    expect(types.slice(-2)).toEqual(["plugins.changed", "input.received"]);
+    await second.close();
+  });
+
+  test("a frontend that gives the model tools is a real change and is asked about", async () => {
+    const w = await world();
+    await w.plugin("bundled", { id: "models", provides: ["provider@1"] }, PROVIDER);
+    await front(w, "term", { name: "term", default: true });
+    await front(w, "win", { name: "win", flag: "--win" }, TOOLS);
+    const first = await w.start();
+    const s = await first.sessions.open();
+    const id = s.id;
+    await first.close();
+    const second = await w.start({ flags: ["--win"] });
+    const r = await second.sessions.open({ resume: id });
+    expect(r.state.held?.resolution).toBe("ask");
+    await second.close();
+  });
 });
 
 describe("plugins that cannot join", () => {

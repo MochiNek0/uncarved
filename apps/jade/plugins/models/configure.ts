@@ -13,6 +13,7 @@ import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, pars
 import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
 import { MODEL_SETTINGS, readSavedServices, updateEnvFile, writeSavedServices, type Env, type SavedModel, type SavedService } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
+import type { ModelGroup } from "@uncarved/jade-api/services";
 
 export interface ConfigureOptions {
   envFile: string;
@@ -35,6 +36,10 @@ export interface Configure {
   provider(): Promise<boolean>;
   /** /model [name] */
   model(arg: string | undefined): Promise<void>;
+  /** models@1 的 catalog、choose、setEffort：不问人，出错时抛出 */
+  catalog(): Promise<ModelGroup[]>;
+  choose(group: string, name: string): Promise<void>;
+  setEffort(group: string, name: string, effort: string | undefined): Promise<void>;
 }
 
 const PROVIDERS: Array<{ kind: ProviderKind; label: string; hint: string }> = [
@@ -184,7 +189,12 @@ function settingsSummary(settings: Env, kind: string, window: number): string {
 
 export function configurator(opts: ConfigureOptions): Configure {
   const { ui, envFile, modelsFile } = opts;
-  const report = (text: string) => opts.report(text);
+  /** 最后说的一句：catalog 之外的几个方法失败时拿它当错误（useSaved、applyConfig 失败时都先说过原因） */
+  let lastReport: string | undefined;
+  const report = (text: string) => {
+    lastReport = text;
+    opts.report(text);
+  };
 
   /** 保存过的、有效的服务，最近用过的在前 */
   const savedServices = async () => (await readSavedServices(modelsFile)).filter((s) => serviceId(s.env) !== undefined);
@@ -895,5 +905,54 @@ export function configurator(opts: ConfigureOptions): Configure {
     }
   }
 
-  return { provider: configureProvider, model: configureModel };
+  /** 没设思考力度时实际用的：Claude 是 high，其他的是服务的默认值 */
+  const defaultEffort = (kind: string) => (kind === "anthropic" ? "high" : undefined);
+
+  async function catalog(): Promise<ModelGroup[]> {
+    const env = opts.env();
+    if (!hasProvider(env)) return [];
+    const groups: ModelGroup[] = [];
+    for (const e of await entries()) {
+      const name = groupOf(e.service);
+      let g = groups.find((x) => x.name === name);
+      if (!g) groups.push((g = { name, models: [] }));
+      const kind = providerKind(e.service.env);
+      const efforts = isBuiltinKind(kind) ? EFFORTS[kind] : undefined;
+      const settings = e.current ? pick(env, MODEL_SETTINGS) : e.model.settings;
+      const def = defaultEffort(kind);
+      g.models.push({
+        name: e.model.name,
+        ...(e.current ? { current: true as const } : {}),
+        ...(efforts ? { efforts: [...efforts], ...(settings.JADE_EFFORT ? { effort: settings.JADE_EFFORT } : {}), ...(def ? { defaultEffort: def } : {}) } : {}),
+      });
+    }
+    return groups;
+  }
+
+  async function entryOf(group: string, name: string): Promise<Entry> {
+    const e = (await entries()).find((x) => groupOf(x.service) === group && x.model.name === name);
+    if (!e) throw new Error(`no saved model ${name} in ${group}`);
+    return e;
+  }
+
+  const failing = (what: string) => new Error(lastReport ?? what);
+
+  async function choose(group: string, name: string): Promise<void> {
+    const e = await entryOf(group, name);
+    if (e.current) return;
+    lastReport = undefined;
+    if (!(await useSaved(e.service, e.model))) throw failing(`could not switch to ${name}`);
+  }
+
+  async function setEffort(group: string, name: string, effort: string | undefined): Promise<void> {
+    const e = await entryOf(group, name);
+    const kind = providerKind(e.service.env);
+    const efforts = isBuiltinKind(kind) ? EFFORTS[kind] : undefined;
+    if (!efforts) throw new Error(`${name} (${group}) has no reasoning effort setting`);
+    if (effort !== undefined && !efforts.includes(effort)) throw new Error(`reasoning effort must be one of ${efforts.join(", ")}, got ${JSON.stringify(effort)}`);
+    lastReport = undefined;
+    if (!(await settingsTarget(e).update({ JADE_EFFORT: effort }))) throw failing(`could not set the reasoning effort of ${name}`);
+  }
+
+  return { provider: configureProvider, model: configureModel, catalog, choose, setEffort };
 }

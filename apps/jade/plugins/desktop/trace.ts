@@ -1,0 +1,275 @@
+// 会话日志换成轨迹（docs/design/desktop.md 5.6）：每一步做了什么、什么时候、花了多久、用了多少 token。
+// 对话（items.ts）只给人看结果；轨迹照日志的顺序列出每次请求、请求回来的思考、文字和工具调用，以及插件记的事件。
+// 每一步只带一行预览，完整的输入、输出经 trace/details 取。
+
+import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
+
+export type StepKind = "input" | "request" | "thinking" | "text" | "tool" | "event" | "turn" | "session";
+export type StepState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
+
+export interface Step {
+  /** 请求、事件是 e<seq>；回复里的块是 e<seq>.<序号>；工具调用是 t<toolUseId> */
+  id: string;
+  /** 开始它的那个事件 */
+  seq: number;
+  /** 第几轮（从 1 开始）；第一条消息之前的是 0 */
+  turn: number;
+  kind: StepKind;
+  /** 开始、结束的时间（ISO）；还没结束的没有 end */
+  at: string;
+  end?: string;
+  /** 工具名、插件事件的类型、"Request 3" 这样的 */
+  title: string;
+  /** 一行，最多 PREVIEW 个字符 */
+  preview?: string;
+  state?: StepState;
+  /** 回复里的块、工具调用：是哪次请求（那一步的 id） */
+  parent?: string;
+  /** 请求：模型、用量、为什么停 */
+  model?: string;
+  usage?: Usage;
+  stopReason?: string;
+  /** 工具：谁决定的放行或拒绝，子 Agent 的会话 */
+  decidedBy?: string;
+  child?: string;
+}
+
+/** 一步展开后的内容（trace/details） */
+export interface StepDetails {
+  input?: string;
+  output?: string;
+}
+
+const PREVIEW = 200;
+/** trace/details 每一段最多这么多字符 */
+export const MAX_STEP_DETAILS = 200_000;
+
+const oneLine = (s: string) => {
+  const t = s.replace(/\s+/g, " ").trim();
+  return t.length > PREVIEW ? `${t.slice(0, PREVIEW)}…` : t;
+};
+const clip = (s: string) => (s.length > MAX_STEP_DETAILS ? `${s.slice(0, MAX_STEP_DETAILS)}\n… (${s.length - MAX_STEP_DETAILS} more characters)` : s);
+const json = (v: unknown) => {
+  try {
+    return JSON.stringify(v, null, 2) ?? "";
+  } catch {
+    return String(v);
+  }
+};
+
+/** 块的文字：图片、文档只写一个标记 */
+function blocksText(blocks: readonly Block[]): string {
+  return blocks
+    .map((b) => {
+      if (b.kind === "text" || b.kind === "thinking") return b.text;
+      if (b.kind === "image") return "[image]";
+      if (b.kind === "document") return "[document]";
+      if (b.kind === "tool_result") return blocksText(b.content);
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** 事件的 data 里去掉图片之类的大块（base64），换成标记 */
+function lighten(v: unknown, depth = 0): unknown {
+  if (typeof v === "string") return v.length > 4096 && /^[A-Za-z0-9+/=]+$/.test(v.slice(0, 200)) ? `[${v.length} characters of data]` : v;
+  if (Array.isArray(v)) return v.map((x) => lighten(x, depth + 1));
+  if (v && typeof v === "object" && depth < 20) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, lighten(x, depth + 1)]));
+  return v;
+}
+
+/**
+ * 按日志顺序一条条喂事件（add），记着每一步；add 返回这条事件新建或改动的步骤。
+ * 展开的内容不常用，只记着产生它的事件，details 时再算
+ */
+export class Trace {
+  readonly steps: Step[] = [];
+  #byId = new Map<string, Step>();
+  #sources = new Map<string, LogEvent[]>();
+  #turn = 0;
+  #requests = 0;
+  /** 发出去还没回来的请求 */
+  #pending: Step | undefined;
+
+  add(e: LogEvent): Step[] {
+    const changed: Step[] = [];
+    const put = (s: Step, source: LogEvent) => {
+      this.steps.push(s);
+      this.#byId.set(s.id, s);
+      this.#sources.set(s.id, [source]);
+      changed.push(s);
+      return s;
+    };
+    const touch = (s: Step, source: LogEvent) => {
+      this.#sources.get(s.id)?.push(source);
+      if (!changed.includes(s)) changed.push(s);
+    };
+    const base = (kind: StepKind, title: string, id = `e${e.seq}`): Step => ({ id, seq: e.seq, turn: this.#turn, kind, at: e.at, title });
+
+    switch (e.type) {
+      case "session.started":
+      case "session.detached":
+      case "session.ended":
+      case "plugins.changed":
+        put({ ...base("session", e.type), end: e.at }, e);
+        break;
+      case "derived.recorded":
+        break;
+      case "input.received": {
+        const d = e.data as EventDataMap["input.received"];
+        if (d.kind === "message") {
+          this.#turn++;
+          const text = blocksText(d.content);
+          const images = d.content.filter((b) => b.kind === "image").length;
+          put({ ...base("input", e.origin.by === "user" ? "User" : `Input (${e.origin.by})`), end: e.at, preview: oneLine(text || (images ? `${images} image${images > 1 ? "s" : ""}` : "")) }, e);
+        } else if (d.kind === "approval") {
+          const tool = this.#byId.get(`t${d.toolUseId}`);
+          if (tool) {
+            tool.decidedBy = "user";
+            tool.state = d.approved ? "running" : "denied";
+            // 从批准算起：等人回答的时间不算工具的
+            if (d.approved) tool.at = e.at;
+            else tool.end = e.at;
+            touch(tool, e);
+          }
+        } else {
+          put({ ...base("session", d.kind === "retry" ? "retry" : `plugins ${d.approved ? "approved" : "not approved"}`), end: e.at }, e);
+        }
+        break;
+      }
+      case "model.requested":
+        this.#pending = put({ ...base("request", `Request ${++this.#requests}`), state: "running" }, e);
+        break;
+      case "model.responded": {
+        const d = e.data as EventDataMap["model.responded"];
+        let req = this.#pending;
+        this.#pending = undefined;
+        if (!req) req = put({ ...base("request", `Request ${++this.#requests}`) }, e);
+        else touch(req, e);
+        req.end = e.at;
+        req.state = "done";
+        req.stopReason = d.stopReason;
+        if (d.usage) req.usage = d.usage;
+        const origin = d.content.find((b) => b.origin.by === "model")?.origin as { model?: string } | undefined;
+        if (origin?.model) req.model = origin.model;
+        req.preview = oneLine(d.content.map((b) => (b.kind === "text" ? b.text : b.kind === "tool_use" ? b.name : "")).filter(Boolean).join(" · "));
+        d.content.forEach((b, i) => {
+          if (b.kind === "thinking" || b.kind === "text") {
+            if (!b.text.trim()) return;
+            put({ ...base(b.kind, b.kind === "thinking" ? "Thinking" : "Reply", `e${e.seq}.${i}`), end: e.at, parent: req!.id, preview: oneLine(b.text) }, e);
+          } else if (b.kind === "tool_use") {
+            put({ ...base("tool", b.name, `t${b.id}`), parent: req!.id, state: "running", preview: oneLine(json(b.input)) }, e);
+          }
+        });
+        break;
+      }
+      case "tool.decided": {
+        const d = e.data as EventDataMap["tool.decided"];
+        const tool = this.#byId.get(`t${d.toolUseId}`);
+        if (!tool) break;
+        if (d.decidedBy) tool.decidedBy = d.decidedBy;
+        tool.preview = oneLine(json(d.input));
+        if (d.decision === "allow") {
+          // 从放行算起：等审批的时间不算工具的
+          tool.at = e.at;
+          tool.state = "running";
+        } else if (d.decision === "deny") {
+          tool.state = "denied";
+          tool.end = e.at;
+        } else tool.state = "awaiting";
+        touch(tool, e);
+        break;
+      }
+      case "tool.completed": {
+        const d = e.data as EventDataMap["tool.completed"];
+        const tool = this.#byId.get(`t${d.toolUseId}`);
+        if (!tool) break;
+        if (tool.state !== "denied") tool.state = d.isError ? "error" : "done";
+        tool.end = e.at;
+        if (d.child) tool.child = d.child.sessionId;
+        touch(tool, e);
+        break;
+      }
+      case "tool.interrupted": {
+        const d = e.data as EventDataMap["tool.interrupted"];
+        const tool = this.#byId.get(`t${d.toolUseId}`);
+        if (!tool) break;
+        tool.state = "interrupted";
+        tool.end = e.at;
+        touch(tool, e);
+        break;
+      }
+      case "turn.ended": {
+        const d = e.data as EventDataMap["turn.ended"];
+        if (this.#pending) {
+          this.#pending.state = "interrupted";
+          this.#pending.end = e.at;
+          touch(this.#pending, e);
+          this.#pending = undefined;
+        }
+        put({ ...base("turn", `Turn ended: ${d.reason}`), end: e.at, ...(d.error ? { preview: oneLine(d.error), state: "error" as const } : {}) }, e);
+        break;
+      }
+      default: {
+        // 插件记的事件：类型是 插件id/名字
+        const preview = oneLine(json(lighten(e.data)));
+        put({ ...base("event", e.type), end: e.at, ...(preview && preview !== "{}" ? { preview } : {}) }, e);
+      }
+    }
+    return changed;
+  }
+
+  /** 一步的完整输入、输出；没有这一步时 undefined */
+  details(id: string): StepDetails | undefined {
+    const step = this.#byId.get(id);
+    const sources = this.#sources.get(id);
+    if (!step || !sources) return undefined;
+    const out: StepDetails = {};
+    switch (step.kind) {
+      case "input":
+      case "session":
+      case "turn":
+      case "event":
+        out.input = clip(step.kind === "input" ? blocksText((sources[0]!.data as { content?: Block[] }).content ?? []) : json(lighten(sources[0]!.data)));
+        break;
+      case "thinking":
+      case "text": {
+        const i = Number(id.slice(id.indexOf(".") + 1));
+        const b = (sources[0]!.data as EventDataMap["model.responded"]).content[i];
+        if (b && (b.kind === "text" || b.kind === "thinking")) out.output = clip(b.text);
+        break;
+      }
+      case "request": {
+        const responded = sources.find((s) => s.type === "model.responded");
+        if (responded) {
+          const d = responded.data as EventDataMap["model.responded"];
+          out.output = clip(
+            d.content
+              .map((b) => (b.kind === "text" || b.kind === "thinking" ? `[${b.kind}]\n${b.text}` : b.kind === "tool_use" ? `[tool_use ${b.name}]\n${json(b.input)}` : `[${b.kind}]`))
+              .join("\n\n"),
+          );
+        }
+        break;
+      }
+      case "tool": {
+        const decided = [...sources].reverse().find((s) => s.type === "tool.decided");
+        const use = (sources[0]!.data as EventDataMap["model.responded"]).content.find((b) => b.kind === "tool_use" && `t${b.id}` === id) as Extract<Block, { kind: "tool_use" }> | undefined;
+        out.input = clip(json(lighten(decided ? (decided.data as EventDataMap["tool.decided"]).input : use?.input)));
+        const reason = decided ? (decided.data as EventDataMap["tool.decided"]).reason : undefined;
+        const done = sources.find((s) => s.type === "tool.completed");
+        if (done) out.output = clip(blocksText((done.data as EventDataMap["tool.completed"]).content));
+        else if (reason) out.output = reason;
+        break;
+      }
+    }
+    return out;
+  }
+}
+
+/** 整段日志的轨迹 */
+export function traceOf(events: readonly LogEvent[]): Trace {
+  const t = new Trace();
+  for (const e of events) t.add(e);
+  return t;
+}

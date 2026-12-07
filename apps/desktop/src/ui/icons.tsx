@@ -2,34 +2,51 @@
 // 一个图标一个模块地引入，打包时只带用到的
 
 import type { LucideProps } from "lucide-solid";
+import Activity from "lucide-solid/icons/activity";
 import ArrowLeft from "lucide-solid/icons/arrow-left";
 import ArrowUp from "lucide-solid/icons/arrow-up";
 import Ban from "lucide-solid/icons/ban";
 import Bot from "lucide-solid/icons/bot";
+import Brain from "lucide-solid/icons/brain";
 import BriefcaseBusiness from "lucide-solid/icons/briefcase-business";
 import Check from "lucide-solid/icons/check";
 import ChevronDown from "lucide-solid/icons/chevron-down";
+import ChevronLeft from "lucide-solid/icons/chevron-left";
 import ChevronRight from "lucide-solid/icons/chevron-right";
 import CircleAlert from "lucide-solid/icons/circle-exclamation-point";
 import CircleQuestionMark from "lucide-solid/icons/circle-question-mark";
 import CircleX from "lucide-solid/icons/circle-x";
 import Columns2 from "lucide-solid/icons/columns-2";
+import Copy from "lucide-solid/icons/copy";
 import Cpu from "lucide-solid/icons/cpu";
 import ExternalLink from "lucide-solid/icons/external-link";
 import FileText from "lucide-solid/icons/file-text";
+import Folder from "lucide-solid/icons/folder";
 import FolderPlus from "lucide-solid/icons/folder-plus";
+import Gauge from "lucide-solid/icons/gauge";
 import GitBranch from "lucide-solid/icons/git-branch";
 import Info from "lucide-solid/icons/info";
 import LoaderCircle from "lucide-solid/icons/loader-circle";
 import MessageCircleQuestion from "lucide-solid/icons/message-circle-question-mark";
+import MessageSquare from "lucide-solid/icons/message-square";
+import Monitor from "lucide-solid/icons/monitor";
+import Moon from "lucide-solid/icons/moon";
+import PanelLeft from "lucide-solid/icons/panel-left";
 import Paperclip from "lucide-solid/icons/paperclip";
 import Plus from "lucide-solid/icons/plus";
 import Puzzle from "lucide-solid/icons/puzzle";
 import Rows3 from "lucide-solid/icons/rows-3";
+import Search from "lucide-solid/icons/search";
+import Settings from "lucide-solid/icons/settings";
 import Shield from "lucide-solid/icons/shield";
 import Square from "lucide-solid/icons/square";
+import SquarePen from "lucide-solid/icons/square-pen";
+import Sun from "lucide-solid/icons/sun";
+import Trash2 from "lucide-solid/icons/trash";
 import TriangleAlert from "lucide-solid/icons/triangle-exclamation-point";
+import User from "lucide-solid/icons/user";
 import WrapText from "lucide-solid/icons/text-wrap";
+import Wrench from "lucide-solid/icons/wrench";
 import X from "lucide-solid/icons/x";
 import type { JSX } from "solid-js";
 
@@ -44,6 +61,23 @@ const make =
 
 export const I = {
   attach: make(Paperclip),
+  chat: make(MessageSquare),
+  copy: make(Copy),
+  folder: make(Folder),
+  effort: make(Gauge),
+  light: make(Sun),
+  dark: make(Moon),
+  system: make(Monitor),
+  newSession: make(SquarePen),
+  remove: make(Trash2),
+  search: make(Search),
+  settings: make(Settings),
+  sidebar: make(PanelLeft),
+  thinking: make(Brain),
+  tool: make(Wrench),
+  trace: make(Activity),
+  user: make(User),
+  left: make(ChevronLeft),
   attention: make(MessageCircleQuestion),
   awaiting: make(CircleQuestionMark),
   back: make(ArrowLeft),

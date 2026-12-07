@@ -3,7 +3,8 @@
 import { describe, expect, test } from "bun:test";
 import { parsePatch, splitRows } from "../src/diff.ts";
 import { keySpec } from "../src/keys.ts";
-import type { Item } from "../src/protocol.ts";
+import type { Item, Step } from "../src/protocol.ts";
+import { ago, duration, rankModels, tokens } from "../src/format.ts";
 import { apply, emptyApp, emptySession, emptyWorkspace, keyOf, MAX_ITEMS, putItem, putPage } from "../src/store.ts";
 
 const say = (seq: number, text = `a${seq}`): Item => ({ kind: "assistant", id: `a${seq}`, seq, text });
@@ -181,4 +182,39 @@ test("keys become keys@1's specs; the keys text editing needs are left alone", (
     undefined,
     undefined,
   ]);
+});
+
+describe("the trace", () => {
+  const step = (id: string, seq: number, extra: Partial<Step> = {}): Step => ({ id, seq, turn: 1, kind: "tool", at: "2026-12-07T10:00:00.000Z", title: id, ...extra });
+
+  test("steps from trace notifications replace the ones with the same id and go in seq order", () => {
+    const app = emptyApp();
+    app.workspaces.w = emptyWorkspace("C:\w", true);
+    app.sessions.s = emptySession("s", "w");
+    // 还没看过轨迹：通知不落
+    apply(app, "w", "trace", { session: "s", steps: [step("a", 1)] });
+    expect(app.sessions.s!.trace).toBeUndefined();
+    app.sessions.s!.trace = { steps: [], more: false, details: {} };
+    apply(app, "w", "trace", { session: "s", steps: [step("c", 5), step("a", 1, { state: "running" })] });
+    apply(app, "w", "trace", { session: "s", steps: [step("b", 3), step("a", 1, { state: "done" })] });
+    expect(app.sessions.s!.trace!.steps.map((x) => [x.id, x.state])).toEqual([
+      ["a", "done"],
+      ["b", undefined],
+      ["c", undefined],
+    ]);
+  });
+
+  test("durations, token counts and how long ago read short", () => {
+    expect([duration(320), duration(12_340), duration(100_000), duration(7_200_000)]).toEqual(["320 ms", "12.3 s", "1m 40s", "2h 0m"]);
+    expect([tokens(850), tokens(1234), tokens(56_789), tokens(2_500_000)]).toEqual(["850", "1.2K", "57K", "2.5M"]);
+    const now = Date.parse("2026-12-07T12:00:00Z");
+    expect([ago("2026-12-07T11:59:40Z", now), ago("2026-12-07T11:55:00Z", now), ago("2026-12-07T09:00:00Z", now), ago("2026-12-05T12:00:00Z", now)]).toEqual(["now", "5m", "3h", "2d"]);
+  });
+
+  test("the model search puts names starting with the query first, then containing it, then with its letters in order", () => {
+    const list = ["deepseek-chat", "gpt-5", "chat-gpt", "claude-haiku"].map((name) => ({ name }));
+    expect(rankModels(list, "chat").map((m) => m.name)).toEqual(["chat-gpt", "deepseek-chat"]);
+    expect(rankModels(list, "ch").map((m) => m.name)).toEqual(["chat-gpt", "deepseek-chat", "claude-haiku"]);
+    expect(rankModels(list, "").length).toBe(4);
+  });
 });

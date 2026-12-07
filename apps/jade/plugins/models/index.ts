@@ -193,6 +193,7 @@ export default definePlugin({
         vision,
         pdf,
         ...(maxTokens === undefined ? {} : { maxTokens }),
+        ...(snapshot.JADE_EFFORT ? { effort: snapshot.JADE_EFFORT } : {}),
       };
     };
 
@@ -213,6 +214,9 @@ export default definePlugin({
         const names = (await readSavedServices(modelsFile)).flatMap((s) => (isBuiltinKind(providerKind(s.env)) ? s.models.map((m) => m.name) : []));
         return [...new Set(names)];
       },
+      catalog: () => quiet().catalog(),
+      choose: (group, name) => quiet().choose(group, name),
+      setEffort: (group, name, effort) => quiet().setEffort(group, name, effort),
       subscribe(fn: () => void) {
         watchers.add(fn);
         return () => void watchers.delete(fn);
@@ -234,6 +238,18 @@ export default definePlugin({
       }
       notify();
     };
+
+    /** 不问人的配置（models@1 的 catalog、choose、setEffort）：这几个方法不用 ui，出错时抛出说过的原因 */
+    const quiet = () =>
+      configurator({
+        envFile,
+        modelsFile,
+        env: () => env,
+        apply,
+        report: () => {},
+        ui: { select: () => Promise.resolve(undefined), input: () => Promise.resolve(undefined) } as unknown as UI,
+        signal: new AbortController().signal,
+      });
 
     const commands = ctx.service<Commands>("commands@1");
     setup.command = commands !== undefined;

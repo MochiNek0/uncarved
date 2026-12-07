@@ -1,9 +1,11 @@
-// 窗口的布局（照 deepseek-harness）：左边侧栏是"工作区 → 会话"，中间是对话和输入框，底下是状态栏。
+// 窗口的布局（照 deepseek-harness）：左边侧栏是"工作区 → 会话"，底部是设置；中间是对话（或轨迹）和输入框，底下是状态栏。
+// 侧栏可以收起（Ctrl+B）、拖宽窄；窄窗口里它是盖在上面的抽屉。
 // 一个工作区都没有时是欢迎页；选中的工作区的 jade 起不来、退出了时说明原因，可以重试。
-// 标题栏上是模型和权限模式；子 Agent 的对话是只读的，标题栏上可以回到打开它的会话
+// 模型和权限模式在输入框下面；子 Agent 的对话是只读的，标题栏上可以回到打开它的会话
 
-import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, For, type JSX, Match, on, onCleanup, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
+import { ago } from "../format.ts";
 import type { SessionState, WorkspaceState } from "../store.ts";
 import { Composer, type Files } from "./Composer.tsx";
 import { Conversation } from "./Conversation.tsx";
@@ -11,7 +13,10 @@ import { Dialogs } from "./Dialogs.tsx";
 import { keySpec } from "../keys.ts";
 import { I } from "./icons.tsx";
 import { Review } from "./Review.tsx";
-import { Jobs, ModelPicker, ModeMenu } from "./Toolbar.tsx";
+import { narrow, prefs } from "../prefs.ts";
+import { Settings } from "./Settings.tsx";
+import { Jobs } from "./Toolbar.tsx";
+import { Trace } from "./Trace.tsx";
 import { Txt } from "./Txt.tsx";
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg），应用图标也是从它画的
 import mascot from "../../../jade/assets/logo.svg";
@@ -24,6 +29,12 @@ export interface Host {
 }
 
 
+/** 侧栏开着没有、开关它：宽窗口记在设置里，窄窗口是抽屉（不记） */
+interface Side {
+  shown: () => boolean;
+  toggle: () => void;
+}
+
 export function Shell(props: { app: App; host: Host }) {
   const a = props.app;
   const st = a.state;
@@ -33,48 +44,72 @@ export function Shell(props: { app: App; host: Host }) {
   };
   const session = () => (st.current ? st.sessions[st.current] : undefined);
   const selected = () => (st.selected ? st.workspaces[st.selected] : undefined);
+  const [drawer, setDrawer] = createSignal(false);
+  const [settings, setSettings] = createSignal(false);
+  const side: Side = {
+    shown: () => (narrow() ? drawer() : !prefs.sidebarCollapsed()),
+    toggle: () => (narrow() ? setDrawer(!drawer()) : prefs.setSidebarCollapsed(!prefs.sidebarCollapsed())),
+  };
+  // 窄窗口里选了会话、文件夹：抽屉收起来，让出地方
+  createEffect(on([() => st.current, () => st.selected], () => setDrawer(false), { defer: true }));
+  createEffect(on(narrow, () => setDrawer(false), { defer: true }));
 
-  // 插件的键（keys@1）：现在看的工作区的 jade 登记了的才接
+  // 插件的键（keys@1）：现在看的工作区的 jade 登记了的才接；没人登记的 Ctrl+B 开关侧栏
   const onKey = (e: KeyboardEvent) => {
     const spec = keySpec(e);
     const ws = a.currentWs();
-    if (!spec || !ws || st.dialogs.length) return;
-    if (!st.workspaces[ws]?.keys?.includes(spec)) return;
-    e.preventDefault();
-    void a.runKey(ws, spec);
+    if (!spec || st.dialogs.length) return;
+    if (ws && st.workspaces[ws]?.keys?.includes(spec)) {
+      e.preventDefault();
+      void a.runKey(ws, spec);
+    } else if (spec === "ctrl+b") {
+      e.preventDefault();
+      side.toggle();
+    }
   };
   window.addEventListener("keydown", onKey);
   onCleanup(() => window.removeEventListener("keydown", onKey));
 
   return (
-    <div class="shell">
+    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""}`} style={{ "--side-w": `${prefs.sidebarWidth()}px` }}>
       <Show when={Object.keys(st.workspaces).length > 0} fallback={<Welcome choose={choose} />}>
-        <Sidebar app={a} choose={choose} />
+        <Sidebar app={a} choose={choose} side={side} openSettings={() => {
+            setDrawer(false);
+            setSettings(true);
+          }} />
+        <Show when={narrow() && drawer()}>
+          <div class="drawer-mask" onClick={() => setDrawer(false)} />
+        </Show>
         <main>
           <Show
             when={session()}
             fallback={
-              <Show
-                when={selected()}
-                fallback={
-                  <div class="empty">
-                    <p class="t-dim">Choose a session or a folder on the left.</p>
-                  </div>
-                }
-              >
-                {(w) => (
-                  <Show when={w().process !== "failed"} fallback={<Failure app={a} ws={st.selected!} w={w()} />}>
-                    <Empty app={a} w={w()} files={props.host.files} />
-                  </Show>
-                )}
-              </Show>
+              <>
+                <TopBar side={side} />
+                <Show
+                  when={selected()}
+                  fallback={
+                    <div class="empty">
+                      <p class="t-dim">Choose a session or a folder on the left.</p>
+                    </div>
+                  }
+                >
+                  {(w) => (
+                    <Show when={w().process !== "failed"} fallback={<Failure app={a} ws={st.selected!} w={w()} />}>
+                      <Empty app={a} w={w()} files={props.host.files} />
+                    </Show>
+                  )}
+                </Show>
+              </>
             }
           >
             {(s) => (
               <>
-                <Header app={a} s={s()} />
-                <Conversation app={a} s={s()} />
-                <Show when={!s().watch}>
+                <Header app={a} s={s()} side={side} />
+                <Show when={s().view === "trace"} fallback={<Conversation app={a} s={s()} />}>
+                  <Trace app={a} s={s()} />
+                </Show>
+                <Show when={!s().watch && s().view !== "trace"}>
                   <Composer app={a} s={s()} files={props.host.files} />
                 </Show>
               </>
@@ -85,18 +120,59 @@ export function Shell(props: { app: App; host: Host }) {
         {/* 审阅跟着它的会话：看别的会话时收起来（还记着） */}
         <Show when={st.review && st.review.session === st.current ? st.review : undefined}>{(r) => <Review app={a} r={r()} openFile={props.host.openFile} />}</Show>
       </Show>
+      <Show when={settings()}>
+        <Settings app={a} close={() => setSettings(false)} addFolder={() => void choose()} />
+      </Show>
       <Dialogs app={a} />
       <Toasts app={a} />
     </div>
   );
 }
 
-/** 标题栏：会话的标题和文件夹，模型和权限模式；子 Agent 的对话是"回到…"和它的说明 */
-function Header(props: { app: App; s: SessionState }) {
+/** 侧栏收起时标题栏最左边的按钮 */
+function SideToggle(props: { side: Side }) {
+  return (
+    <Show when={!props.side.shown()}>
+      <button class="icon-button side-toggle" title="Show the sidebar (Ctrl+B)" onClick={props.side.toggle}>
+        <I.sidebar />
+      </button>
+    </Show>
+  );
+}
+
+/** 没有会话时的标题栏：只有开侧栏的按钮（侧栏开着时什么也没有） */
+function TopBar(props: { side: Side; children?: JSX.Element }) {
+  return (
+    <Show when={!props.side.shown()}>
+      <header class="title bare">
+        <SideToggle side={props.side} />
+      </header>
+    </Show>
+  );
+}
+
+/** 对话和轨迹的切换 */
+function Views(props: { app: App; s: SessionState }) {
+  const view = () => props.s.view ?? "chat";
+  return (
+    <div class="segmented views">
+      <button class={view() === "chat" ? "on" : ""} title="Conversation" onClick={() => void props.app.showView(props.s.id, "chat")}>
+        <I.chat /> <span class="label">Chat</span>
+      </button>
+      <button class={view() === "trace" ? "on" : ""} title="Every step jade took: requests, tool calls, timings and tokens" onClick={() => void props.app.showView(props.s.id, "trace")}>
+        <I.trace /> <span class="label">Trace</span>
+      </button>
+    </div>
+  );
+}
+
+/** 标题栏：会话的标题和文件夹，对话和轨迹的切换；子 Agent 的对话是"回到…"和它的说明 */
+function Header(props: { app: App; s: SessionState; side: Side }) {
   const st = props.app.state;
   const titleOf = (id: string) => st.sessions[id]?.title ?? st.workspaces[st.sessions[id]?.ws ?? ""]?.sessions.find((x) => x.id === id)?.title ?? "New session";
   return (
     <header class="title">
+      <SideToggle side={props.side} />
       <Show
         when={props.s.watch}
         fallback={
@@ -104,8 +180,7 @@ function Header(props: { app: App; s: SessionState }) {
             <span class="title-text">{titleOf(props.s.id)}</span>
             <span class="t-dim where">{baseName(st.workspaces[props.s.ws]?.cwd ?? "")}</span>
             <span class="spacer" />
-            <ModeMenu app={props.app} ws={props.s.ws} />
-            <ModelPicker app={props.app} s={props.s} />
+            <Views app={props.app} s={props.s} />
           </>
         }
       >
@@ -125,6 +200,8 @@ function Header(props: { app: App; s: SessionState }) {
                   <I.busy spin />
                 </span>
               </Show>
+              <span class="spacer" />
+              <Views app={props.app} s={props.s} />
             </>
           );
         }}
@@ -162,21 +239,22 @@ function Failure(props: { app: App; ws: string; w: WorkspaceState }) {
 
 /** 选中了工作区、没有打开的会话：直接打字就在这里开一个新的 */
 function Empty(props: { app: App; w: WorkspaceState; files?: Files }) {
+  // 照 deepseek-harness：标志、问句和输入框一起在中间
   return (
-    <>
-      <div class="empty">
-        <img class="logo" src={mascot} alt="" />
-        <p>What should jade do in {baseName(props.w.cwd)}?</p>
-        <Show when={props.w.process === "starting"}>
-          <p class="t-dim">
+    <div class="stage">
+      <img class="logo" src={mascot} alt="" />
+      <p class="stage-ask">What should jade do in {baseName(props.w.cwd)}?</p>
+      <Show
+        when={props.w.process === "ready"}
+        fallback={
+          <p class="t-dim stage-wait">
             <I.busy spin /> Starting jade…
           </p>
-        </Show>
-      </div>
-      <Show when={props.w.process === "ready"}>
+        }
+      >
         <Composer app={props.app} files={props.files} />
       </Show>
-    </>
+    </div>
   );
 }
 
@@ -191,7 +269,7 @@ function displayName(st: App["state"], ws: string): { name: string; parent?: str
   return { name, parent: cwd.replace(/[\\/]+$/, "").split(/[\\/]/).at(-2) };
 }
 
-function Sidebar(props: { app: App; choose: () => void }) {
+function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings: () => void }) {
   const st = props.app.state;
   /** 工作区的顺序：用户加的按加的顺序在前，只从索引来的按最近用过排在后面 */
   const order = createMemo(() => {
@@ -202,12 +280,44 @@ function Sidebar(props: { app: App; choose: () => void }) {
     return [...st.folders.filter((k) => st.workspaces[k]), ...others];
   });
   const more = () => Object.values(st.workspaces).some((w) => w.more);
+  /** 新会话开在现在看的文件夹里；没有就是第一个 */
+  const fresh = () => {
+    const ws = props.app.currentWs() ?? order()[0];
+    if (ws) void props.app.newSession(ws);
+    else props.choose();
+  };
+  // 拖右边缘改宽窄
+  const resize = (e: PointerEvent) => {
+    e.preventDefault();
+    const start = e.clientX;
+    const width = prefs.sidebarWidth();
+    const move = (m: PointerEvent) => prefs.setSidebarWidth(width + m.clientX - start);
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      document.body.classList.remove("resizing");
+    };
+    document.body.classList.add("resizing");
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
   return (
-    <aside class="sidebar">
+    <aside class="sidebar" aria-hidden={!props.side.shown()}>
+      <div class="brand">
+        <img class="brand-logo" src={mascot} alt="" />
+        <span class="brand-name">Jade</span>
+        <span class="spacer" />
+        <button class="icon-button" title="Hide the sidebar (Ctrl+B)" onClick={props.side.toggle}>
+          <I.sidebar />
+        </button>
+      </div>
+      <button class="new-session" onClick={fresh}>
+        <I.newSession /> New session
+      </button>
       <div class="sidebar-head">
         <span class="name">Workspaces</span>
-        <button class="link" onClick={props.choose} title="Add a folder">
-          <I.folderAdd /> Folder
+        <button class="icon-button" onClick={props.choose} title="Add a folder">
+          <I.folderAdd />
         </button>
       </div>
       <div class="workspaces">
@@ -218,6 +328,12 @@ function Sidebar(props: { app: App; choose: () => void }) {
           </button>
         </Show>
       </div>
+      <div class="sidebar-foot">
+        <button class="nav-item" onClick={props.openSettings}>
+          <I.settings /> <span>Settings</span>
+        </button>
+      </div>
+      <div class="resize-handle" onPointerDown={resize} title="Drag to resize" />
     </aside>
   );
 }
@@ -253,8 +369,8 @@ function Workspace(props: { app: App; ws: string }) {
     const listed = new Set(w().sessions.map((x) => x.id));
     const fresh = mine()
       .filter((s) => !listed.has(s.id))
-      .map((s) => ({ id: s.id, title: s.title ?? "New session" }));
-    return [...fresh, ...w().sessions.map((x) => ({ id: x.id, title: x.title }))];
+      .map((s) => ({ id: s.id, title: s.title ?? "New session", at: undefined as string | undefined }));
+    return [...fresh, ...w().sessions.map((x) => ({ id: x.id, title: x.title, at: x.at }))];
   });
   /** 正看着的会话：子 Agent 的对话算在打开它的会话上 */
   const viewing = () => {
@@ -314,6 +430,9 @@ function Workspace(props: { app: App; ws: string }) {
               return (
                 <div class={`session ${viewing() === r.id ? "current" : ""} ${s() ? "open" : ""}`} onClick={() => void props.app.openSession(props.ws, r.id)}>
                   <span class="session-title">{s()?.title ?? r.title}</span>
+                  <Show when={!s()?.attention && !s()?.busy}>
+                    <span class="when t-dim">{ago(r.at)}</span>
+                  </Show>
                   <Marks attention={s()?.attention} busy={s()?.busy} />
                   <Show when={s()}>
                     <button
@@ -364,32 +483,44 @@ function StatusBar(props: { app: App }) {
   );
 }
 
-const TOAST_ICON = { info: I.info, warning: I.warning, error: I.error } as const;
-
+/** 提示：输入框上方居中的一条小胶囊，最多三条，过一会儿自己消失；鼠标停在上面时不消失，点一下就关 */
 function Toasts(props: { app: App }) {
-  // 普通的提示过一会儿自己消失（原地改写的 notice 也是：从第一次出现算）；警告和错误要点掉
-  const timed = new Set<number>();
+  const timers = new Map<number, ReturnType<typeof setTimeout>>();
+  const [hover, setHover] = createSignal(false);
+  const life = (level: string) => (level === "info" ? 4000 : 8000);
   createEffect(() => {
-    for (const t of props.app.state.toasts) {
-      if (t.level !== "info" || timed.has(t.key)) continue;
-      timed.add(t.key);
-      setTimeout(() => props.app.dismiss(t.key), 6000);
+    const list = props.app.state.toasts;
+    const keep = new Set(list.map((t) => t.key));
+    for (const [k, timer] of timers) if (!keep.has(k)) (clearTimeout(timer), timers.delete(k));
+    if (hover()) return;
+    for (const t of list) {
+      if (timers.has(t.key)) continue;
+      timers.set(
+        t.key,
+        setTimeout(() => {
+          timers.delete(t.key);
+          props.app.dismiss(t.key);
+        }, life(t.level)),
+      );
     }
   });
+  // 停在上面：先不走，移开后重新计时
+  createEffect(
+    on(hover, (h) => {
+      if (!h) return;
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    }),
+  );
+  onCleanup(() => timers.forEach(clearTimeout));
   return (
-    <div class="toasts">
-      <For each={props.app.state.toasts}>
-        {(t) => {
-          const Icon = TOAST_ICON[t.level as keyof typeof TOAST_ICON] ?? I.info;
-          return (
-            <div class={`toast ${t.level}`} onClick={() => props.app.dismiss(t.key)}>
-              <Icon />
-              <span>
-                <Txt t={t.message} />
-              </span>
-            </div>
-          );
-        }}
+    <div class="toasts" onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
+      <For each={props.app.state.toasts.slice(-3)}>
+        {(t) => (
+          <div class={`toast ${t.level}`} role={t.level === "error" ? "alert" : "status"} onClick={() => props.app.dismiss(t.key)}>
+            <Txt t={t.message} />
+          </div>
+        )}
       </For>
     </div>
   );

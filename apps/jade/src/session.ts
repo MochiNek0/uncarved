@@ -1,6 +1,6 @@
 // 会话：uncarved Runtime 的创建、恢复、切换（4.2），会话级作用域，afterTurn / send（4.3），兜底关卡（第 7 节）。
 
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, open as openFile, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { JsonlLogStore } from "@uncarved/store-jsonl";
 import {
@@ -79,6 +79,8 @@ export interface SessionHost {
   untrack(plugin: string, scope: Scope): void;
   fault(plugin: string, reason: string): void;
   report(message: string): void;
+  /** 在 plugin.json 里声明了 frontend 的插件（包括没激活的）：它们换了不算会话的插件变化，恢复时核心自己批准 */
+  frontends?(): ReadonlySet<string>;
 }
 
 const KERNEL_LAYER: Record<PluginSource["layer"], Layer> = { bundled: "distro", user: "user", project: "project" };
@@ -511,6 +513,8 @@ export class Sessions implements SessionManager {
   #waiting: (() => void)[] = [];
   /** 子会话的对话框排成一队，一次一个（7.4） */
   #dialogs: Promise<unknown> = Promise.resolve();
+  /** 这个进程持有的会话锁（state/locks/<id>）和持有它的会话数：恢复当前会话时新旧两个同时持有 */
+  #locks = new Map<string, number>();
 
   constructor(host: SessionHost) {
     this.#host = host;
@@ -610,7 +614,10 @@ export class Sessions implements SessionManager {
     const store = host.service<HostStore>("store@1", host.core) ?? (this.#store ??= this.#defaultStore());
 
     if (opts.fork && opts.resume !== undefined) throw new Error("sessions.open: resume and fork cannot be used together");
-    const s: LiveSession = new LiveSession(opts.resume ?? crypto.randomUUID(), store, host.report, () => this.#guarded(s));
+    const id = opts.resume ?? crypto.randomUUID();
+    // 别的 jade 进程开着这个会话时不能再开：两个进程写同一份日志，后写的那个会被存储拒绝，它的会话就断了
+    await this.#lock(id);
+    const s: LiveSession = new LiveSession(id, store, host.report, () => this.#guarded(s));
     this.#live.add(s.id.toLowerCase());
     // 复制出的会话：先写好日志，再和恢复一样打开。打开失败时留下的日志没人引用，不影响原会话
     if (opts.fork) await copyLog(store, opts.fork.session, opts.fork.before, s.id);
@@ -625,10 +632,12 @@ export class Sessions implements SessionManager {
       rt = opts.resume !== undefined || opts.fork
         ? await Runtime.resume({ store: s.runtimeStore(), provider, plugins, sessionId: s.id })
         : await Runtime.create({ store: s.runtimeStore(), provider, plugins, sessionId: s.id });
+      if (frontendsOnly(rt.state, host.frontends?.(), plugins)) await rt.send({ kind: "plugins", approved: true });
     } catch (e) {
       // session() 里排进来的输入不会再执行了
       s.leave();
       await this.#closeParts(s);
+      await this.#unlock(id);
       throw e;
     }
     s.attach(rt, provider, kernelPlugins);
@@ -1117,6 +1126,54 @@ export class Sessions implements SessionManager {
     s.store.release?.(s.id);
     this.#live.delete(s.id.toLowerCase());
     await this.#closeParts(s);
+    await this.#unlock(s.id);
+  }
+
+  #lockFile(id: string): string {
+    return path.join(this.#host.home, "state", "locks", id.toLowerCase());
+  }
+
+  /**
+   * 拿会话锁：文件里是持有它的进程号。别的进程还活着就拒绝；进程已经不在（崩了、被杀）的锁直接接过来。
+   * 同一个进程里的重复打开由 #open、#start 自己挡
+   */
+  async #lock(id: string): Promise<void> {
+    const key = id.toLowerCase();
+    const held = this.#locks.get(key);
+    if (held !== undefined) {
+      this.#locks.set(key, held + 1);
+      return;
+    }
+    const file = this.#lockFile(id);
+    await mkdir(path.dirname(file), { recursive: true });
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const f = await openFile(file, "wx");
+        await f.writeFile(String(process.pid));
+        await f.close();
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST" || attempt > 0) throw e;
+      }
+      const pid = Number((await readFile(file, "utf8").catch(() => "")).trim());
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && alive(pid)) {
+        throw new Error(`session ${id} is open in another jade (process ${pid}); close it there first`);
+      }
+      await rm(file, { force: true });
+    }
+    this.#locks.set(key, 1);
+  }
+
+  async #unlock(id: string): Promise<void> {
+    const key = id.toLowerCase();
+    const held = this.#locks.get(key);
+    if (held === undefined) return;
+    if (held > 1) {
+      this.#locks.set(key, held - 1);
+      return;
+    }
+    this.#locks.delete(key);
+    await rm(this.#lockFile(id), { force: true }).catch(() => {});
   }
 
   /**
@@ -1131,6 +1188,31 @@ export class Sessions implements SessionManager {
       for (const e of await p.owner.scope.close(DISPOSE_TIMEOUT_MS, deadline)) this.#host.report(e instanceof Error ? e.message : String(e));
     }
   }
+}
+
+/** 进程还在不在（signal 0 只检查，不发信号；没有权限发信号也说明它在） */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * 恢复的会话等着批准插件变化，而变的只有前端插件（终端界面换成桌面版之类）：前端不进会话的状态，换了不用问人。
+ * 加进来的前端插件也不能交给内核工具或 hook，否则照常问
+ */
+function frontendsOnly(state: State, frontends: ReadonlySet<string> | undefined, plugins: Plugin[]): boolean {
+  if (!frontends || state.held?.resolution !== "ask") return false;
+  const was = new Map(state.plugins.map((p) => [p.id, p.version]));
+  const now = new Map(state.held.plugins.map((p) => [p.id, p.version]));
+  const changed = [...new Set([...was.keys(), ...now.keys()])].filter((id) => was.get(id) !== now.get(id));
+  return changed.every((id) => {
+    const p = plugins.find((x) => x.id === id);
+    return frontends.has(id) && !p?.tools?.length && !p?.hooks?.length;
+  });
 }
 
 function compatProblem(id: string, version: string, hooks: (LocalHookSpec | RemoteHookSpec)[]): string | undefined {

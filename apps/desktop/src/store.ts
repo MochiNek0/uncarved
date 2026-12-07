@@ -1,7 +1,7 @@
 // 外壳的状态：普通的对象，加上把 jade 的通知落进去的函数（desktop.md 第 6 节）。
 // 这些函数直接改传进来的对象，界面用 Solid 的 produce 调它们；测试直接拿普通对象测，不用窗口。
 
-import type { CardBlock, FileChange, InitializeResult, InputParams, Item, ModelInfo, SelectParams, SessionSummary, StatusSegment, Text } from "./protocol.ts";
+import type { CardBlock, FileChange, InitializeResult, InputParams, Item, ModelInfo, SelectParams, SessionSummary, StatusSegment, Step, StepDetails, Text } from "./protocol.ts";
 
 /** 一个会话最多留这么多项，更早的丢掉，往上翻时再用 session/items 取（desktop.md 第 9 节） */
 export const MAX_ITEMS = 500;
@@ -35,6 +35,33 @@ export interface SessionState {
   details: Record<string, { details?: Text; card?: CardBlock[] }>;
   /** 子 Agent 的对话（session/watch，只读）：从哪个会话打开的 */
   watch?: { parent: string };
+  /** 看的是对话还是轨迹 */
+  view?: "chat" | "trace";
+  /** 轨迹：第一次切过去时取（session/trace），之后跟着 trace 通知 */
+  trace?: TraceState;
+}
+
+export interface TraceState {
+  steps: Step[];
+  /** 更早的步骤没取（太长的会话只给最近的） */
+  more: boolean;
+  /** 选中的一步，和取来的展开内容 */
+  selected?: string;
+  details: Record<string, StepDetails | { error: string }>;
+}
+
+/** 轨迹的几步到了：已有的换掉，新的按 seq 放进去 */
+export function putSteps(t: TraceState, steps: Step[]): void {
+  for (const step of steps) {
+    const at = t.steps.findIndex((x) => x.id === step.id);
+    if (at !== -1) {
+      t.steps[at] = step;
+      continue;
+    }
+    let i = t.steps.length;
+    while (i > 0 && t.steps[i - 1]!.seq > step.seq) i--;
+    t.steps.splice(i, 0, step);
+  }
 }
 
 /** 等用户回答的对话框（ui/select、ui/input）。ws 是问的那个 jade 的工作区 */
@@ -245,6 +272,9 @@ export function applySession(s: SessionState, method: string, p: Record<string, 
       return;
     case "draft/hint":
       s.hint = p.text as string | undefined;
+      return;
+    case "trace":
+      if (s.trace) putSteps(s.trace, p.steps as Step[]);
       return;
     default:
       return;

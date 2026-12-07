@@ -2,7 +2,17 @@
 
 import { createSignal, type JSX, onCleanup, Show } from "solid-js";
 
-export function Menu(props: { button: JSX.Element; title?: string; class?: string; align?: "left" | "right"; up?: boolean; onOpen?: () => void; children: (close: () => void) => JSX.Element }) {
+export function Menu(props: {
+  button: JSX.Element;
+  title?: string;
+  class?: string;
+  align?: "left" | "right";
+  up?: boolean;
+  onOpen?: () => void;
+  /** Esc 先给它：返回 true 表示处理了（例如从下一层回到上一层），菜单不收起 */
+  onEscape?: () => boolean;
+  children: (close: () => void) => JSX.Element;
+}) {
   const [open, setOpen] = createSignal(false);
   let box!: HTMLDivElement;
   const close = () => setOpen(false);
@@ -12,7 +22,7 @@ export function Menu(props: { button: JSX.Element; title?: string; class?: strin
   const esc = (e: KeyboardEvent) => {
     if (e.key === "Escape" && open()) {
       e.stopPropagation();
-      close();
+      if (!props.onEscape?.()) close();
     }
   };
   document.addEventListener("mousedown", outside);

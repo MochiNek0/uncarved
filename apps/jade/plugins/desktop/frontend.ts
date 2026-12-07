@@ -14,6 +14,7 @@ import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
 import { diffLines, unifiedPatch } from "@uncarved/jade-api/diff";
 import type { CardBlock, Commands, Completions, FileChange, Keys, Models, Modes, Renderers, SessionIndex, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
 import { clean, hasText, type Item, Items, itemsOf, MAX_DETAILS } from "./items.ts";
+import { Trace, traceOf } from "./trace.ts";
 import type { Children } from "./children.ts";
 import type { DesktopUI } from "./ui.ts";
 
@@ -28,6 +29,11 @@ export const HELD = 1002;
 export const NO_DETAILS = 1003;
 export const NO_IMAGES = 1004;
 export const NO_CHANGES = 1005;
+/** model/choose 换不过去（配置用不了、思考力度不对）：message 是原因 */
+export const MODEL_FAILED = 1006;
+
+/** session/trace 最多回这么多步（最近的） */
+const MAX_TRACE = 5000;
 
 /** 流式输出攒这么久发一次 */
 const DELTA_FLUSH_MS = 30;
@@ -93,6 +99,10 @@ interface Feed {
   timer: ReturnType<typeof setTimeout> | undefined;
   /** 最后一个日志事件的 seq：命令的输出（print）记着它，外壳据此放在对的位置 */
   lastSeq: number;
+  /** 外壳要过轨迹（session/trace）之后才有，之后的事件改动了哪几步就发 trace 通知 */
+  trace?: Trace;
+  /** session/trace 正在读日志：这期间到的事件先放这里 */
+  traceEarly?: LogEvent[];
 }
 
 /** 外壳的一个标签页：里面的会话会因为 /clear、/resume 换掉 */
@@ -117,6 +127,9 @@ export const streams: { io?: { stdin: NodeJS.ReadableStream; stdout: NodeJS.Writ
 export function desktopFrontend(services: DesktopServices): Frontend {
   return { run: (opts) => run(services, opts) };
 }
+
+/** initialize 和 model 通知里的模型：models@1 的 current() 里外壳用得到的那几项 */
+const modelInfo = (c: NonNullable<ReturnType<Models["current"]>>) => ({ kind: c.kind, model: c.model, contextWindow: c.contextWindow, ...(c.effort ? { effort: c.effort } : {}) });
 
 const obj = (p: unknown): Record<string, unknown> => (typeof p === "object" && p !== null && !Array.isArray(p) ? (p as Record<string, unknown>) : {});
 const str = (p: Record<string, unknown>, key: string): string => {
@@ -266,6 +279,11 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         if (n.event.type !== "model.responded") flush(feed);
         feed.lastSeq = n.event.seq;
         feed.items.event(n.event as LogEvent);
+        if (feed.traceEarly) feed.traceEarly.push(n.event as LogEvent);
+        else if (feed.trace) {
+          const steps = feed.trace.add(n.event as LogEvent);
+          if (steps.length > 0) rpc.notify("trace", { session: feed.id, steps });
+        }
         return;
       case "delta": {
         const d = n.delta;
@@ -396,6 +414,8 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       ui.forget(prev.id);
       t.s = next;
       t.items = newItems(tab);
+      t.trace = undefined;
+      t.traceEarly = undefined;
       t.lastSeq = next.state.lastSeq;
       t.off = listen(t);
       t.closed = false;
@@ -538,7 +558,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           cwd,
           home,
           ...(branch ? { branch } : {}),
-          ...(current ? { model: { kind: current.kind, model: current.model, contextWindow: current.contextWindow } } : {}),
+          ...(current ? { model: modelInfo(current) } : {}),
           ...(modes ? { mode: modes.current() } : {}),
           services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined },
         };
@@ -614,6 +634,32 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         // 子会话的改动算在父会话那一轮里，它自己的 turn 项不带
         const s = src.session;
         return { items: s ? await Promise.all(page.map((i) => withChanges(s, details, i))) : page, more: older.length > limit };
+      }
+      case "session/trace": {
+        const src = sourceOf(p);
+        const feed = src.feed;
+        if (!feed.trace) {
+          if (feed.traceEarly) throw new RpcFailure(BAD_PARAMS, "session/trace is already being read for this session");
+          const early: LogEvent[] = (feed.traceEarly = []);
+          try {
+            const events = await src.history();
+            const t = traceOf(events);
+            const last = events.at(-1)?.seq ?? -1;
+            for (const e of early) if (e.seq > last) t.add(e);
+            feed.trace = t;
+          } finally {
+            feed.traceEarly = undefined;
+          }
+        }
+        const steps = feed.trace.steps;
+        return { steps: steps.slice(-MAX_TRACE), more: steps.length > MAX_TRACE };
+      }
+      case "trace/details": {
+        const src = sourceOf(p);
+        const id = str(p, "id");
+        const found = src.feed.trace?.details(id) ?? traceOf(await src.history()).details(id);
+        if (found === undefined) throw new RpcFailure(NO_DETAILS, `no step ${id}`);
+        return found;
       }
       case "item/details": {
         const src = sourceOf(p);
@@ -714,9 +760,23 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       case "model/options": {
         if (!models) throw new RpcFailure(NOT_FOUND, "model/options needs the jade/models plugin, which is not enabled");
         // list() 要联网：外壳打开选择器时才取
-        const [saved, available] = await Promise.all([models.saved?.().catch(() => []) ?? [], models.list().catch(() => [])]);
+        const [saved, available, groups] = await Promise.all([models.saved?.().catch(() => []) ?? [], models.list().catch(() => []), models.catalog?.().catch(() => undefined)]);
         const current = models.current();
-        return { ...(current ? { current: current.model } : {}), saved, available };
+        return { ...(current ? { current: current.model } : {}), saved, available, ...(groups ? { groups } : {}) };
+      }
+      // 换成保存过的模型、改它的思考力度：不问人，整个进程共用（和 mode/set 一样不用 session）
+      case "model/choose": {
+        if (!models?.choose || !models.setEffort) throw new RpcFailure(NOT_FOUND, "model/choose needs a jade/models that can choose models");
+        const group = str(p, "group");
+        const name = str(p, "name");
+        if (p.effort !== undefined && p.effort !== null && typeof p.effort !== "string") throw new RpcFailure(BAD_PARAMS, `"effort" must be a string or null`);
+        try {
+          await models.choose(group, name);
+          if (p.effort !== undefined) await models.setEffort(group, name, p.effort ?? undefined);
+        } catch (e) {
+          throw new RpcFailure(MODEL_FAILED, e instanceof Error ? e.message : String(e));
+        }
+        return {};
       }
       case "model/use": {
         const tab = tabOf(p);
@@ -745,7 +805,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
 
   const offModel = models?.subscribe?.(() => {
     const c = models.current();
-    rpc.notify("model", c ? { model: { kind: c.kind, model: c.model, contextWindow: c.contextWindow } } : {});
+    rpc.notify("model", c ? { model: modelInfo(c) } : {});
   });
   const offMode = modes?.subscribe((mode) => rpc.notify("mode", { mode }));
 

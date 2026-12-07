@@ -1,6 +1,6 @@
 # 设计：桌面版的协议（jade --desktop）
 
-> 状态：协议的第一版在 jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），卡片（4.3）、协议补齐、本轮改动（5.5）也做了。外壳（窗口）在 `apps/desktop`（Tauri 2 + SolidJS），做到第 6 步的 6d。第 13 节是实现时和草案不同的地方。
+> 状态：协议的第一版在 jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），卡片（4.3）、协议补齐、本轮改动（5.5）也做了。外壳（窗口）在 `apps/desktop`（Tauri 2 + SolidJS），做到第 6 步的 6d，加上一轮界面的修整（设置、轨迹、模型选择器，第 13 节）。第 13 节是实现时和草案不同的地方。
 > 2026-12-07 修订（未实现）：界面以 deepseek-harness 的前端为参照——侧栏按"工作区 → 会话"、工具显示成卡片、每轮结束有"改了哪些文件"的卡片和 diff 审阅。为此加了多工作区（2.2）、卡片（4.3）、本轮改动（5.5）、附件、子 Agent 的对话、模型和模式的切换，改了 G4、G5
 >
 > 相关：[jade.md](./jade.md) 3.4（前端是插件）、4.3（插件的界面）；`apps/jade/plugins/serve`（无头、多会话，协议的起点）、`apps/jade/plugins/tui/frontend.ts`（终端界面用到的全部服务，协议要覆盖的范围）、`apps/jade/src/rpc.ts`（复用的 JSON-RPC）
@@ -164,7 +164,8 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
-| `model/options` | `{}` | `{ current?, saved: string[], available: string[] }` | `models@1` 的 `current()`、`saved()`、`list()`；`list()` 要联网，外壳打开选择器时才取 |
+| `model/options` | `{}` | `{ current?, saved: string[], available: string[], groups?: ModelGroup[] }` | `models@1` 的 `current()`、`saved()`、`list()`；`list()` 要联网，外壳打开选择器时才取 |
+| `model/choose` | `{ group, name, effort?: string \| null }` | `{}` | 不经对话框换成已保存的模型（`models@1` 的 `choose`），给了 `effort` 再设思考强度（`setEffort`，`null` 是回到默认）。失败回 1006 |
 | `model/use` | `{ session, name? }` | `{}` | 在这个会话的标签页里执行 `/model <name>`：没配过的模型照样经 `ui/select`、`ui/input` 问服务和密钥。不给 `name` 就是 `/model`（添加模型）。换好后照常发 `model` 通知 |
 | `mode/list` | `{ session }` | `{ current, modes: [{ name, description }] }` | `modes@1`；没有这个服务时 `-32601` |
 | `mode/set` | `{ session, mode }` | `{}` | `modes.set`，从下一个工具调用起生效；变化经 `mode` 通知 |
@@ -191,6 +192,17 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - 子 Agent 改的算在根会话的这一轮里（`Checkpoint.via`，同 `/undo`）。
 - 没有 `undo@1`（插件停用）时 `turn` 项不带 `changes`，`turn/diff` 回 `-32601`；写文件工具自己卡片里的 `diff` 块照样有。
 
+### 5.6 轨迹
+
+对话只给人看结果；轨迹照日志的顺序列出 jade 每一步做了什么（同 deepseek-harness 的 Trajectory）：每次模型请求（模型、用量、为什么停）、请求回来的思考、文字和工具调用（谁放行的、用时、子 Agent），插件记的事件，每轮结束。会话标题栏上的 Chat / Trace 切换。
+
+| 方法 | 参数 | 结果 | 说明 |
+|---|---|---|---|
+| `session/trace` | `{ session }` | `{ steps: Step[], more: boolean }` | 整个会话的轨迹，最多最近的 5000 步（`more` 说前面还有）；之后的经 `trace` 通知来 |
+| `trace/details` | `{ session, id }` | `{ input?, output? }` | 一步完整的输入、输出（每段最多 200 KB）；没有这一步回 1003 |
+
+`Step` 是 `{ id, seq, turn, kind, at, end?, title, preview?, state?, parent?, model?, usage?, stopReason?, decidedBy?, child? }`（`apps/jade/plugins/desktop/trace.ts`）。`kind` 是 input、request、thinking、text、tool、event、turn、session；回复里的块和工具调用的 `parent` 是那次请求。工具的用时从放行（或用户批准）算起，等审批的时间不算。
+
 ## 6. jade → 外壳的通知
 
 所有和会话有关的都带 `session`。
@@ -209,7 +221,8 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `notify` | `{ session?, message, level }` | 没有 `session` 的显示在当前窗口 |
 | `notice` | `{ id, session?, message, level }` | `UI.notice`：同一个 `id` 原地改写 |
 | `job/add` · `job/update` · `job/remove` | `{ job, session, kind, title, status?, done?, tail?: Text }` | `UI.job`。只发输出的末尾（最多 4 KB），完整的用 `job/output` 取 |
-| `model` | `{ model? }` | `models.subscribe` 触发时发新的 `current()` |
+| `model` | `{ model? }` | `models.subscribe` 触发时发新的 `current()`（带 `effort`） |
+| `trace` | `{ session, steps: Step[] }` | 新的或变了的步骤（5.6），按 `id` 换掉或插入 |
 | `mode` | `{ session, mode }` | `modes.subscribe` 触发时发 |
 | `session/attention` | `{ session, waiting: boolean }` | 这个会话有对话框在等回答（`ui/select`、`ui/input` 发出、答完或撤回）。外壳据此在侧栏标"等你回答"，后台的标签页也能看到。子会话的问题算在顶层会话上 |
 | `copy` | `{ text }` | `UI.copy`：外壳写系统剪贴板。`copy` 立即返回 true |
@@ -241,6 +254,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | 1003 | 没有这一项的详情（`item/details` 的 id 不对或已经不在了） |
 | 1004 | 带不了图片：模型看不了图，或者这一行是命令 |
 | 1005 | 没有这一轮，或这一轮没有这个文件的改动（`turn/diff`） |
+| 1006 | 换模型失败（`model/choose`：没保存这个模型、思考强度不对） |
 
 `message` 是给人看的，外壳可以直接显示。经过膜的 `PluginError` 取 `cause` 的消息（同 `tui/frontend.ts` 的 `errorText`）。
 
@@ -317,3 +331,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **多工作区（6b）：** 工作区的键是路径去掉末尾的分隔符，Windows 的路径再统一成反斜杠、小写，所以用户选的写法和索引里记的写法算一个。用户加的文件夹记在窗口的 `localStorage`（在 Tauri 的 app data 目录里，jade 不知道），按加的顺序排在侧栏前面；只从索引来的目录排在后面，最近用过的在前。启动时起命令行给的文件夹的 jade，没给就起加过的第一个（不是"最近用的"：外壳不记每个文件夹的使用时间），侧栏的其余部分由它的 `workspaces/list` 回答；之后每有一个 jade 握手完、每一轮结束都重新取一次。闲着的判断是这个工作区没有会话开着、也没有对话框在等（会话在跑时一定开着），每分钟查一次，闲够 10 分钟结束它的 jade，侧栏点它或在它里面开会话时再起。jade 自己退出时它的会话从窗口里去掉，工作区显示原因和"重试"，不自动重启。拿掉一个文件夹会关掉它的会话、结束它的 jade；索引里还有它的会话时它仍在侧栏，只是不再是用户加的。模型、模式和 job 都按工作区记（模式本来就是进程的，job 的编号每个进程各自从 1 开始）。
 - **diff 审阅（6c）：** 打开时把那一轮的 `changes` 抄进审阅（那个 `turn` 项之后可能被挤出对话），选中的文件才经 `turn/diff { path }` 取，取过的记着，审阅关掉就丢。审阅属于一个会话：看别的会话时收起来，关掉、换掉（`session/replaced`）那个会话或它的 jade 退出时关掉。unified / 并排和换行在窗口开着时记着，不存。并排时连着的删除和添加一行对一行，多出来的那边空着。"打开"由 Tauri 一侧的 `open_file { cwd, path }` 用系统的默认程序打开（Windows 上是 `explorer.exe`）；用默认程序打开就会执行的文件（`.exe`、`.bat`、`.cmd`、`.ps1`、`.js`、`.vbs`、`.lnk` 等）只在文件夹里选中，不打开。删除了的文件不能打开。
 - **模型、模式、命令、键、job、附件、子 Agent（6d）：** 握手后每个工作区取一次 `commands/list`、`completions/list`、`keys/list`、`mode/list`（`initialize` 的 `services` 说没有的不取），之后插件变了不再取。模型选择器打开时才取 `model/options`；用着的模型不在 `saved`、`available` 里时单独列出来；"Add a model…" 是不带 `name` 的 `model/use`。**补全：** `mentionAt`、`mentionDir`、`mentionText` 和排序从 `tui/mentions.ts` 挪进 `@uncarved/jade-api/frontend`（jade-api 下次发布升小版本），终端界面和桌面版用同一份；排序原来带着模块级的缓存，这个包不带模块级的状态，所以改成 `createPathRanker()` 返回的函数，缓存在函数里，每个输入框一个。"/" 开头、还没有空格时列命令（名字开头的在前，包含的在后）：Tab 补上名字，回车对不带参数的命令直接发送。**键：** 只接 `keys/list` 里有的，窗口编辑文字要用的 ctrl+v、ctrl+x、ctrl+z、ctrl+y 登记了也不接；有对话框时不接。**附件：** 粘贴的图片在窗口里读；选的、拖进来的由 Tauri 一侧的 `read_image { path }` 读，只读 png、jpeg、gif、webp，最大 20 MB，字节不经 JSON（`ipc::Response`）。拖进来的不是图片的文件插入 `@路径`，在工作区里的写成相对路径。消息没发出去（例如 1004：模型看不了图）时文字和图片放回输入框。拖放用 `tauri://drag-drop` 事件，不用 `getCurrentWebview()`：后者要带上整个窗口模块（多 17 KB）。**子 Agent：** 工具项有 `child` 时卡片上有"Sub-agent"，打开后是只读的对话（没有输入框），标题栏上回到打开它的会话；它在不在跑看父会话里那次调用的状态（子会话的 `session/phase` 不发）。窗口先建好子会话的状态再发 `session/watch`，订阅之后、回复之前到的通知也落得进来。关掉父会话、它被换掉或关掉时，从它打开的子 Agent 的对话一起去掉（并 `session/unwatch`）。子 Agent 也是 `task` 登记的 job，状态栏的后台任务里也有它。**图标：** 窗口里的图标都是 Lucide（`lucide-solid`，ISC），经 `ui/icons.tsx` 统一成 15 px、线宽 1.75，在跑的转起来；窗口自己不用 emoji 和符号字符当图标。jade 发来的文字（工具的进度行、job 的输出里的 `↳`、`⎿`、`●`）是终端界面的写法，照原样显示。
+- **界面的修整（6d 之后，6e 之前）：** 侧栏底部的设置按钮打开设置（外观：主题、字号、侧栏；现在这个文件夹的 jade 用的模型和权限模式；文件夹列表；版本），外观记在窗口的 `localStorage`（`jade.prefs`）。侧栏能收起（Ctrl+B，插件登记了这个键时让给插件）、拖宽（200–420 px）；窗口窄于 720 px 时侧栏变成抽屉，diff 审阅和轨迹的详情占满。提示改成底部居中的一条深色条，最多 3 条，info 4 s、其余 8 s 后消失，鼠标停在上面时不走，点一下关掉。空页居中。轨迹见 5.6。**模型选择器**照 deepseek-harness：一层是"模型"和"思考强度"，模型那层按服务分组（`model/options` 的 `groups`），多于 4 个时能搜索；没保存的 `available` 列在"<服务> · not saved"组里，选了照旧走 `model/use`。
+- **`models@1` 加了可选方法**（jade-api 升小版本）：`catalog()` 按服务分组列出保存的模型（带可选的思考强度、现在的、默认的），`choose(group, name)` 不问用户直接换，`setEffort(group, name, effort?)` 写 `JADE_EFFORT`；`current()` 多了 `effort`。`model/options` 多了 `groups`（没有 `catalog` 时没有），`initialize` 的 `model` 和 `model` 通知带 `effort`。
+- **会话锁：** 同一个会话不能在两个 jade 里同时开着（以前桌面版恢复了终端里正在跑的会话，两边都往日志里写，终端那边的写入因 ConcurrentWrite 失败）。`Sessions` 打开、恢复会话前在 `$JADE_HOME/state/locks/<id>` 里写上自己的 pid（`wx` 新建）；文件已经在、pid 还活着时拒绝："session … is open in another jade (process …); close it there first"。pid 已经不在（进程崩了）或是自己时接过来。同一个进程里按次数记，离开时减，到 0 删掉。
+- **只换了前端时不问：** 终端界面和桌面版用的前端插件不同（`jade/tui`、`jade/desktop`），在另一边恢复会话时插件清单一定变。恢复时如果停在插件清单变化上（`resolution` 是 `ask`），而变了的都是前端插件、且它们的核心插件没有工具和钩子，`Sessions` 直接回答 approved。前端插件由 host 的 `frontends()` 给出（清单里有 `frontend` 的）。插件被拿掉时内核照旧要问。

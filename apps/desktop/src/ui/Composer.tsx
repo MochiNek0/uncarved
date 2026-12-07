@@ -8,6 +8,7 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from
 import type { App, Attachment } from "../app.ts";
 import type { SessionState } from "../store.ts";
 import { I } from "./icons.tsx";
+import { ModelPicker, ModeMenu } from "./Toolbar.tsx";
 import { Txt } from "./Txt.tsx";
 
 /** 列表最多显示这么多行 */
@@ -322,22 +323,17 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
               <I.attach />
             </button>
           </Show>
+          <Show when={ws()}>{(k) => <ModeMenu app={props.app} ws={k()} />}</Show>
           <span class="spacer" />
-          <Show
-            when={props.s?.busy}
-            fallback={
-              <button class="primary" disabled={!text().trim() && !images().length} onClick={send}>
-                <I.send /> Send
-              </button>
-            }
-          >
-            <button onClick={send} disabled={!text().trim() && !images().length} title="Sent to the agent while it works, or queued">
-              <I.send /> Send
-            </button>
-            <button class="danger" onClick={() => props.app.abort(props.s!.id)} title="Stop (Esc)">
-              <I.stop /> Stop
+          <Show when={ws()}>{(k) => <ModelPicker app={props.app} ws={k()} session={props.s?.id} />}</Show>
+          <Show when={props.s?.busy}>
+            <button class="round stop" onClick={() => props.app.abort(props.s!.id)} title="Stop (Esc)">
+              <I.stop size={13} />
             </button>
           </Show>
+          <button class="round send" disabled={!text().trim() && !images().length} onClick={send} title={props.s?.busy ? "Send (given to jade while it works, or queued)" : "Send (Enter)"}>
+            <I.send />
+          </button>
         </div>
       </div>
     </div>

@@ -193,6 +193,13 @@ export interface Renderers {
 
 // ---------- models@1（jade/models） ----------
 
+/** models@1 的 catalog() 里的一个服务 */
+export interface ModelGroup {
+  /** 服务的名字：用户起的，否则类型和主机名（/model 里分组的标题） */
+  name: string;
+  models: { name: string; current?: true; efforts?: string[]; effort?: string; defaultEffort?: string }[];
+}
+
 /** models@1 */
 export interface Models {
   /** 当前配置的服务和模型；没有配置时 undefined。via 是给人看的服务说明，例如 "the Anthropic API" */
@@ -208,6 +215,8 @@ export interface Models {
     pdf?: boolean;
     /** 每次回复的输出上限（JADE_MAX_TOKENS，含 .env 里的）；不设或写错时没有，用服务的默认值 */
     maxTokens?: number;
+    /** 设了的思考力度（JADE_EFFORT）；没设时没有 */
+    effort?: string;
   } | undefined;
   /**
    * 完成一次请求，带重试和限速。默认用当前配置的模型（限速和会话共用）；
@@ -237,6 +246,15 @@ export interface Models {
   price?(model: string, at: Date): Price | undefined;
   /** /model 保存过的模型名（complete 的 model 能用的那些），最近用过的在前 */
   saved?(): Promise<string[]>;
+  /**
+   * 保存过的模型按服务分组（和 /model 的主菜单一样），正在用的那个 current；当前的模型没保存过时也在它的服务里。
+   * efforts 是这个模型能设的思考力度（服务不支持时没有），effort 是设了的那个，没设时用 defaultEffort
+   */
+  catalog?(): Promise<ModelGroup[]>;
+  /** 换成 group 里叫 name 的保存过的模型；没有这个模型或配置用不了时抛出 */
+  choose?(group: string, name: string): Promise<void>;
+  /** 设 group 里 name 这个模型的思考力度，undefined 回到默认；不支持或者值不对时抛出 */
+  setEffort?(group: string, name: string, effort: string | undefined): Promise<void>;
   /** 配置换了（/model）时调用，返回取消订阅。前端用它更新状态栏 */
   subscribe?(fn: () => void): () => void;
 }

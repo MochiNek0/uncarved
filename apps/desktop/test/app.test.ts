@@ -29,9 +29,38 @@ const provider = {
     return { model: "s1", stopReason: "end", content: [{ kind: "text", text: next.say, origin, trust: "trusted" }] };
   },
 };
+// 保存过的模型：两个服务，s1 是当前的；s3 能设思考力度
+const now = { group: "A", name: "s1" };
+const efforts = {};
+const watchers = new Set();
+const catalog = async () => [
+  { name: "A", models: [{ name: "s1", ...(now.name === "s1" ? { current: true } : {}) }] },
+  { name: "B", models: [{ name: "s3", ...(now.name === "s3" ? { current: true } : {}), efforts: ["low", "high"], defaultEffort: "high", ...(efforts.s3 ? { effort: efforts.s3 } : {}) }] },
+];
 export default { process(ctx) {
   ctx.provide("provider@1", provider);
-  ctx.provide("models@1", { current: () => ({ kind: "scripted", model: "s1", via: "a script", contextWindow: 100000, vision: true }), complete: provider.complete, list: async () => ["s1", "s2"], saved: async () => ["s1"] });
+  ctx.provide("models@1", {
+    current: () => ({ kind: "scripted", model: now.name, via: "a script", contextWindow: 100000, vision: true, ...(efforts[now.name] ? { effort: efforts[now.name] } : {}) }),
+    complete: provider.complete,
+    list: async () => ["s1", "s2"],
+    saved: async () => ["s1", "s3"],
+    catalog,
+    async choose(group, name) {
+      if (!(await catalog()).some((g) => g.name === group && g.models.some((m) => m.name === name))) throw new Error("no saved model " + name + " in " + group);
+      Object.assign(now, { group, name });
+      for (const fn of watchers) fn();
+    },
+    async setEffort(group, name, effort) {
+      if (effort !== undefined && !["low", "high"].includes(effort)) throw new Error("reasoning effort must be one of low, high");
+      if (effort === undefined) delete efforts[name];
+      else efforts[name] = effort;
+      for (const fn of watchers) fn();
+    },
+    subscribe(fn) {
+      watchers.add(fn);
+      return () => watchers.delete(fn);
+    },
+  });
 } };`;
 
 let tmp: string[] = [];
@@ -227,7 +256,16 @@ test("the toolbar's model and mode, commands and completions, a sub-agent's conv
   expect(w().commands!.map((c) => c.name)).toContain("clear");
   expect(w().completions).toContainEqual(expect.objectContaining({ trigger: "@" }));
   expect(await app.candidates(ws, "@")).toContain("notes.md");
-  expect(await app.modelOptions(ws)).toEqual({ current: "s1", saved: ["s1"], available: ["s1", "s2"] });
+  expect(await app.modelOptions(ws)).toMatchObject({ current: "s1", saved: ["s1", "s3"], available: ["s1", "s2"], groups: [{ name: "A" }, { name: "B" }] });
+  // 保存过的模型直接换，思考力度一起改；不对的说原因
+  expect(await app.chooseModel(ws, "B", "s3", "low")).toBe(true);
+  await until(() => w().model?.model === "s3" && w().model?.effort === "low", "the model notification");
+  expect(await app.chooseModel(ws, "B", "s3", "huge")).toBe(false);
+  expect(app.state.toasts.at(-1)?.message).toContain("must be one of low, high");
+  expect(await app.chooseModel(ws, "B", "s3", null)).toBe(true);
+  await until(() => w().model?.effort === undefined, "the effort back to the default");
+  expect(await app.chooseModel(ws, "A", "s1")).toBe(true);
+  await until(() => w().model?.model === "s1", "back to s1");
   const other = w().modes!.find((m) => m.name !== w().mode)!.name;
   await app.setMode(ws, other);
   await until(() => w().mode === other, "the mode notification");
@@ -265,6 +303,57 @@ test("the toolbar's model and mode, commands and completions, a sub-agent's conv
   await app.watch(id, child);
   await app.closeSession(id);
   expect(app.state.sessions).toEqual({});
+  app.shutdown();
+}, 60_000);
+
+test("the trace lists every step with its times and tokens, follows the session as it runs, and gives a step's input and output", async () => {
+  const { cwd, spawn } = await setup([{ tool: { name: "read_file", input: { path: "a.txt" } } }, { say: "it says hi" }, { tool: { name: "read_file", input: { path: "a.txt" } }, delay: 300 }, { say: "still hi" }]);
+  await writeFile(path.join(cwd, "a.txt"), "hi\n");
+  const app = createApp(spawn);
+  await app.addFolder(cwd);
+  await app.submit("read a.txt");
+  const id = app.state.current!;
+  const s = () => app.state.sessions[id]!;
+  await until(() => s().items.some((i) => i.kind === "turn"), "the first turn");
+
+  await app.showView(id, "trace");
+  expect(s().view).toBe("trace");
+  const t = () => s().trace!;
+  expect(t().steps.map((x) => [x.kind, x.title, x.state])).toEqual([
+    ["session", "session.started", undefined],
+    ["input", "User", undefined],
+    ["request", "Request 1", "done"],
+    ["tool", "read_file", "done"],
+    ["request", "Request 2", "done"],
+    ["text", "Reply", undefined],
+    ["turn", "Turn ended: end", undefined],
+  ]);
+  const tool = t().steps[3]!;
+  // 预览是实际执行的参数（路径已经换成绝对的）
+  expect(tool).toMatchObject({ turn: 1, parent: t().steps[2]!.id, decidedBy: "jade/approval", preview: expect.stringContaining("a.txt") });
+  expect(Date.parse(tool.end!)).toBeGreaterThanOrEqual(Date.parse(tool.at));
+
+  // 完整的输入、输出
+  await app.selectStep(id, tool.id);
+  expect(t().selected).toBe(tool.id);
+  expect(t().details[tool.id]).toMatchObject({ input: expect.stringMatching(/^\{\n  "path": ".*a\.txt"\n\}$/), output: expect.stringContaining("hi") });
+  await app.selectStep(id, "nope");
+  expect(t().details.nope).toMatchObject({ error: expect.stringContaining("no step") });
+
+  // 之后的步骤经 trace 通知到：在跑的请求先是 running
+  await app.showView(id, "chat");
+  expect(await app.submit("again")).toBe(true);
+  await until(() => t().steps.some((x) => x.title === "Request 3"), "the next request");
+  await until(() => s().items.filter((i) => i.kind === "turn").length === 2, "the second turn");
+  await until(() => t().steps.at(-1)?.kind === "turn", "the second turn in the trace");
+  expect(t().steps.filter((x) => x.turn === 2).map((x) => [x.kind, x.state])).toEqual([
+    ["input", undefined],
+    ["request", "done"],
+    ["tool", "done"],
+    ["request", "done"],
+    ["text", undefined],
+    ["turn", undefined],
+  ]);
   app.shutdown();
 }, 60_000);
 

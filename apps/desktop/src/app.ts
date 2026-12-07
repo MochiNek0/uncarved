@@ -7,8 +7,8 @@ import type { RpcHandler } from "@uncarved/jade-api/rpc";
 import { batch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { Connection, type Spawn } from "./jade.ts";
-import { type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Text } from "./protocol.ts";
-import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage } from "./store.ts";
+import { type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type ModelOptions, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
+import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, putSteps } from "./store.ts";
 
 /** 打开会话、往上翻时一次取这么多项 */
 const PAGE = 60;
@@ -447,7 +447,65 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const currentWs = () => (state.current ? wsOf(state.current) : state.selected);
 
   /** 模型选择器打开时取（available 要联网） */
-  const modelOptions = (ws: string) => request<{ current?: string; saved: string[]; available: string[] }>(ws, "model/options");
+  const modelOptions = (ws: string) => request<ModelOptions>(ws, "model/options");
+
+  /** 换成保存过的模型、改它的思考力度（effort 是 null 时回到默认）：不经对话框，整个进程的 */
+  async function chooseModel(ws: string, group: string, name: string, effort?: string | null): Promise<boolean> {
+    try {
+      await request(ws, "model/choose", { group, name, ...(effort !== undefined ? { effort } : {}) });
+      return true;
+    } catch (e) {
+      failed(e);
+      return false;
+    }
+  }
+
+  /** 对话和轨迹之间切换；第一次看轨迹时取它，之后跟着 trace 通知 */
+  async function showView(session: string, view: "chat" | "trace") {
+    const s = state.sessions[session];
+    if (!s) return;
+    update((a) => void (a.sessions[session]!.view = view));
+    if (view !== "trace" || s.trace) return;
+    const ws = s.ws;
+    // 先建好：回复之前到的通知也落得进来
+    update((a) => void (a.sessions[session]!.trace = { steps: [], more: false, details: {} }));
+    try {
+      const r = await request<{ steps: Step[]; more: boolean }>(ws, "session/trace", { session });
+      update((a) => {
+        const t = a.sessions[session]?.trace;
+        if (!t) return;
+        const known = new Set(t.steps.map((x) => x.id));
+        putSteps(t, r.steps.filter((x) => !known.has(x.id)));
+        t.more = r.more;
+      });
+    } catch (e) {
+      update((a) => {
+        const x = a.sessions[session];
+        if (x) x.trace = undefined;
+      });
+      failed(e);
+    }
+  }
+
+  /** 选中轨迹的一步，取它完整的输入、输出（取过的不再取） */
+  async function selectStep(session: string, id: string | undefined) {
+    const s = state.sessions[session];
+    if (!s?.trace) return;
+    update((a) => void (a.sessions[session]!.trace!.selected = id));
+    if (id === undefined || s.trace.details[id]) return;
+    try {
+      const d = await request<StepDetails>(s.ws, "trace/details", { session, id });
+      update((a) => {
+        const t = a.sessions[session]?.trace;
+        if (t) t.details[id] = d;
+      });
+    } catch (e) {
+      update((a) => {
+        const t = a.sessions[session]?.trace;
+        if (t) t.details[id] = { error: e instanceof Error ? e.message : String(e) };
+      });
+    }
+  }
 
   /** 在这个会话里换模型：同 /model <name>；不给 name 是添加模型（经对话框问） */
   async function useModel(session: string, name?: string) {
@@ -595,7 +653,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     unwatch,
     currentWs,
     modelOptions,
+    chooseModel,
     useModel,
+    showView,
+    selectStep,
     setMode,
     candidates,
     runKey,
