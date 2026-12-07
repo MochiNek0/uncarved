@@ -217,6 +217,10 @@ export default definePlugin({
       catalog: () => quiet().catalog(),
       choose: (group, name) => quiet().choose(group, name),
       setEffort: (group, name, effort) => quiet().setEffort(group, name, effort),
+      services: () => quiet().services(),
+      saveService: (edit) => quiet().saveService(edit),
+      deleteService: (id) => quiet().deleteService(id),
+      fetchModelList: (service) => quiet().fetchModelList(service),
       subscribe(fn: () => void) {
         watchers.add(fn);
         return () => void watchers.delete(fn);

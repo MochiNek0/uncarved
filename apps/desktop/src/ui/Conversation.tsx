@@ -1,7 +1,7 @@
 // 一个会话的对话：Item 一项一项画出来（desktop.md 4.2），最后是正在流式输出的文字。
 // 工具和插件事件是卡片：标题行是调用和结果，下面是块；默认折叠，正在跑、等审批、出错的展开（4.3）。
 
-import { createEffect, createSignal, For, Match, on, onMount, Show, Switch } from "solid-js";
+import { createEffect, createSignal, For, type JSX, Match, on, onMount, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { renderMarkdown } from "../markdown.ts";
 import type { Item } from "../protocol.ts";
@@ -74,19 +74,40 @@ export function Conversation(props: { app: App; s: SessionState }) {
   );
 }
 
-/** 模型的思考：默认收起，点标题展开 */
-function Thinking(props: { text: string }) {
+/** 默认收起、点标题展开的一项：模型的思考、系统提示词 */
+function Fold(props: { title: string; children: JSX.Element }) {
   const [open, setOpen] = createSignal(false);
   return (
     <div class={`thinking ${open() ? "open" : ""}`}>
       <button class="thinking-head" aria-expanded={open()} onClick={() => setOpen(!open())}>
         <I.collapsed size={13} class="chev" />
-        <span>Thinking</span>
+        <span>{props.title}</span>
       </button>
-      <Show when={open()}>
-        <div class="thinking-body md" innerHTML={renderMarkdown(props.text)} />
-      </Show>
+      <Show when={open()}>{props.children}</Show>
     </div>
+  );
+}
+
+/** 发给模型的系统提示词：每段注明哪个插件加的、来自哪个文件 */
+function SystemPrompt(props: { item: Extract<Item, { kind: "system" }> }) {
+  const chars = () => props.item.sections.reduce((n, s) => n + s.text.length, 0);
+  const title = () =>
+    `${props.item.changed ? "System prompt changed" : "System prompt"} · ${props.item.sections.length} sections · ${chars().toLocaleString()} chars`;
+  return (
+    <Fold title={title()}>
+      <div class="thinking-body system-body">
+        <For each={props.item.sections}>
+          {(sec) => (
+            <div class="system-section">
+              <div class="system-meta">
+                {[sec.plugin, sec.source, sec.trusted ? undefined : "untrusted", sec.stable ? undefined : "volatile"].filter(Boolean).join(" · ")}
+              </div>
+              <pre>{sec.text}</pre>
+            </div>
+          )}
+        </For>
+      </div>
+    </Fold>
   );
 }
 
@@ -102,7 +123,14 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
         )}
       </Match>
       <Match when={kind(props.item, "assistant")}>{(i) => <div class="msg assistant md" innerHTML={renderMarkdown(i().text)} />}</Match>
-      <Match when={kind(props.item, "thinking")}>{(i) => <Thinking text={i().text} />}</Match>
+      <Match when={kind(props.item, "thinking")}>
+        {(i) => (
+          <Fold title="Thinking">
+            <div class="thinking-body md" innerHTML={renderMarkdown(i().text)} />
+          </Fold>
+        )}
+      </Match>
+      <Match when={kind(props.item, "system")}>{(i) => <SystemPrompt item={i()} />}</Match>
       <Match when={kind(props.item, "tool")}>{(i) => <ToolCard app={props.app} s={props.s} item={i()} />}</Match>
       <Match when={kind(props.item, "event")}>{(i) => <EventCard app={props.app} s={props.s} item={i()} />}</Match>
       <Match when={kind(props.item, "print")}>

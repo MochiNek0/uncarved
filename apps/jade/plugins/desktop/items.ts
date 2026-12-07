@@ -8,6 +8,7 @@ import { stripVTControlCharacters } from "node:util";
 import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
 import type { Span, Text } from "@uncarved/jade-api";
 import type { CardBlock, FileChange, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+import type { SystemSection } from "./system.ts";
 import { dataUrl, type Thumbnail, thumbnail } from "./thumb.ts";
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
@@ -19,6 +20,8 @@ export type Item =
   | { kind: "tool"; id: string; seq: number; toolUseId: string; name: string; call: Text; state: ToolState; result?: Text; card?: CardBlock[]; child?: string; more?: boolean }
   | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: CardBlock[]; more?: boolean }
   | { kind: "print"; id: string; after: number; text: Text; more?: boolean }
+  /** 发给模型的系统提示词，第一次请求和之后变了时各一项（changed）；不在日志里，从日志读的对话没有它 */
+  | { kind: "system"; id: string; after: number; sections: SystemSection[]; changed?: true }
   | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage; changes?: FileChange[]; untracked?: true };
 
 type ToolItem = Extract<Item, { kind: "tool" }>;

@@ -16,7 +16,17 @@ export type Item =
   | { kind: "tool"; id: string; seq: number; toolUseId: string; name: string; call: Text; state: ToolState; result?: Text; card?: CardBlock[]; child?: string; more?: boolean }
   | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: CardBlock[]; more?: boolean }
   | { kind: "print"; id: string; after: number; text: Text; more?: boolean }
+  | { kind: "system"; id: string; after: number; sections: SystemSection[]; changed?: true }
   | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage; changes?: FileChange[]; untracked?: true };
+
+/** 系统提示词的一段（system 项） */
+export interface SystemSection {
+  plugin: string;
+  source?: string;
+  text: string;
+  trusted: boolean;
+  stable: boolean;
+}
 
 export interface InitializeResult {
   protocol: number;
@@ -26,7 +36,39 @@ export interface InitializeResult {
   branch?: string;
   model?: ModelInfo;
   mode?: string;
-  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; modes: boolean; undo?: boolean; delete?: boolean };
+  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; modes: boolean; undo?: boolean; delete?: boolean; models?: boolean };
+}
+
+/** model/services 里一个保存过的服务（设置里的"模型"页）；密钥不给出，只有 hasKey */
+export interface ModelService {
+  id: string;
+  name?: string;
+  label: string;
+  kind: ServiceKind;
+  baseURL?: string;
+  hasKey: boolean;
+  current: boolean;
+  models: ServiceModel[];
+}
+
+export type ServiceKind = "openai-compat" | "openai" | "anthropic";
+
+export interface ServiceModel {
+  name: string;
+  current?: true;
+  contextWindow?: string;
+  maxTokens?: string;
+  vision?: boolean;
+}
+
+/** model/save 的 service：apiKey 不给时沿用保存过的，空字符串删掉 */
+export interface ServiceEdit {
+  id?: string;
+  name?: string;
+  kind: ServiceKind;
+  baseURL?: string;
+  apiKey?: string;
+  models: Omit<ServiceModel, "current">[];
 }
 
 export interface ModelInfo {

@@ -46,9 +46,10 @@ export function Shell(props: { app: App; host: Host }) {
   const session = () => (st.current ? st.sessions[st.current] : undefined);
   /** 右边的审阅开着：窗口按钮在它的标题栏上方，留出位置的是它 */
   const reviewing = () => !!st.review && st.review.session === st.current;
-  const selected = () => (st.selected ? st.workspaces[st.selected] : undefined);
+  /** 没有会话开着时中间显示的工作区：选中的，没选时是用户目录（第一次用也直接能打字，不先要求选文件夹） */
+  const stageWs = () => st.selected ?? st.home;
+  const stage = () => (stageWs() ? st.workspaces[stageWs()!] : undefined);
   const [drawer, setDrawer] = createSignal(false);
-  const [settings, setSettings] = createSignal(false);
   const side: Side = {
     shown: () => (narrow() ? drawer() : !prefs.sidebarCollapsed()),
     toggle: () => (narrow() ? setDrawer(!drawer()) : prefs.setSidebarCollapsed(!prefs.sidebarCollapsed())),
@@ -75,58 +76,47 @@ export function Shell(props: { app: App; host: Host }) {
 
   return (
     <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""} ${reviewing() ? "reviewing" : ""}`} style={{ "--side-w": `${prefs.sidebarWidth()}px` }}>
-      <Show when={shownWorkspaces(st).length > 0 || st.listing} fallback={<Welcome choose={choose} />}>
-        <Sidebar app={a} choose={choose} side={side} openSettings={() => {
-            setDrawer(false);
-            setSettings(true);
-          }} />
-        <Show when={narrow() && drawer()}>
-          <div class="drawer-mask" onClick={() => setDrawer(false)} />
-        </Show>
-        <main>
-          <Show
-            when={session()}
-            fallback={
-              <>
-                <TopBar side={side} />
-                <Show
-                  when={selected()}
-                  fallback={
-                    <div class="empty">
-                      <Show when={!st.listing}>
-                        <p class="t-dim">Choose a session or a folder on the left.</p>
-                      </Show>
-                    </div>
-                  }
-                >
-                  {(w) => (
-                    <Show when={w().process !== "failed"} fallback={<Failure app={a} ws={st.selected!} w={w()} />}>
-                      <Empty app={a} w={w()} files={props.host.files} />
-                    </Show>
-                  )}
-                </Show>
-              </>
-            }
-          >
-            {(s) => (
-              <>
-                <Header app={a} s={s()} side={side} />
-                <Show when={s().view === "trace"} fallback={<Conversation app={a} s={s()} />}>
-                  <Trace app={a} s={s()} />
-                </Show>
-                <Show when={!s().watch && s().view !== "trace"}>
-                  <Composer app={a} s={s()} files={props.host.files} />
-                </Show>
-              </>
-            )}
-          </Show>
-          <StatusBar app={a} />
-        </main>
-        {/* 审阅跟着它的会话：看别的会话时收起来（还记着） */}
-        <Show when={st.review && st.review.session === st.current ? st.review : undefined}>{(r) => <Review app={a} r={r()} openFile={props.host.openFile} />}</Show>
+      <Sidebar app={a} choose={choose} side={side} openSettings={() => {
+        setDrawer(false);
+        a.openSettings();
+      }} />
+      <Show when={narrow() && drawer()}>
+        <div class="drawer-mask" onClick={() => setDrawer(false)} />
       </Show>
-      <Show when={settings()}>
-        <Settings app={a} close={() => setSettings(false)} addFolder={() => void choose()} />
+      <main>
+        <Show
+          when={session()}
+          fallback={
+            <>
+              <TopBar side={side} />
+              <Show when={stage()} fallback={<div class="empty" />}>
+                {(w) => (
+                  <Show when={w().process !== "failed"} fallback={<Failure app={a} ws={stageWs()!} w={w()} />}>
+                    <Empty app={a} w={w()} files={props.host.files} />
+                  </Show>
+                )}
+              </Show>
+            </>
+          }
+        >
+          {(s) => (
+            <>
+              <Header app={a} s={s()} side={side} />
+              <Show when={s().view === "trace"} fallback={<Conversation app={a} s={s()} />}>
+                <Trace app={a} s={s()} />
+              </Show>
+              <Show when={!s().watch && s().view !== "trace"}>
+                <Composer app={a} s={s()} files={props.host.files} />
+              </Show>
+            </>
+          )}
+        </Show>
+        <StatusBar app={a} />
+      </main>
+      {/* 审阅跟着它的会话：看别的会话时收起来（还记着） */}
+      <Show when={st.review && st.review.session === st.current ? st.review : undefined}>{(r) => <Review app={a} r={r()} openFile={props.host.openFile} />}</Show>
+      <Show when={st.settings}>
+        <Settings app={a} addFolder={() => void choose()} />
       </Show>
       <Dialogs app={a} />
       <Toasts app={a} />
@@ -135,12 +125,13 @@ export function Shell(props: { app: App; host: Host }) {
   );
 }
 
-/** 侧栏收起时标题栏最左边的按钮 */
+/** 侧栏收起时标题栏最左边的按钮：平时是吉祥物，指上去变成侧栏的图标 */
 function SideToggle(props: { side: Side }) {
   return (
     <Show when={!props.side.shown()}>
       <button class="icon-button side-toggle" title="Show the sidebar (Ctrl+B)" onClick={props.side.toggle}>
-        <I.sidebar />
+        <img class="side-toggle-logo" src={mascot} alt="" />
+        <I.sidebar class="side-toggle-icon" />
       </button>
     </Show>
   );
@@ -218,19 +209,6 @@ function Header(props: { app: App; s: SessionState; side: Side }) {
   );
 }
 
-function Welcome(props: { choose: () => void }) {
-  return (
-    <div class="welcome" data-tauri-drag-region>
-      <img class="logo" src={mascot} alt="" />
-      <h1>Jade</h1>
-      <p>Open a folder to start working in it.</p>
-      <button class="primary" onClick={props.choose}>
-        <I.folderAdd /> Open folder…
-      </button>
-    </div>
-  );
-}
-
 function Failure(props: { app: App; ws: string; w: WorkspaceState }) {
   return (
     <div class="failure">
@@ -253,7 +231,7 @@ function Empty(props: { app: App; w: WorkspaceState; files?: Files }) {
       <img class="logo" src={mascot} alt="" />
       <p class="stage-ask">What should jade do in {baseName(props.w.cwd)}?</p>
       <Show
-        when={props.w.process === "ready"}
+        when={props.w.process !== "starting"}
         fallback={
           <p class="t-dim stage-wait">
             <I.busy spin /> Starting jade…
@@ -324,9 +302,10 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
         </button>
       </div>
       <div class="workspaces">
+        {/* 第一次的列表还没到：几行占位在闪，不写字 */}
         <Show when={st.listing && order().length === 0}>
-          <div class="sidebar-note t-dim">
-            <I.busy spin /> Loading sessions
+          <div class="skeleton" aria-label="Loading sessions">
+            <For each={[62, 80, 48, 70, 56]}>{(w) => <div class="skeleton-row" style={{ width: `${w}%` }} />}</For>
           </div>
         </Show>
         <For each={order()}>{(ws) => <Workspace app={props.app} ws={ws} />}</For>

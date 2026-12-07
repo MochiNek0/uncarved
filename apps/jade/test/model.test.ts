@@ -286,6 +286,70 @@ describe("/model", () => {
     }
   });
 
+  test("services lists the saved services without their keys; saveService, deleteService and fetchModelList manage them without asking", async () => {
+    const { home, host, shared, models } = await setup();
+    try {
+      const list = await models.services!();
+      expect(list.map((s) => [s.label, s.kind, s.baseURL, s.hasKey, s.current, s.models])).toEqual([
+        ["openai-compat · a.example", "openai-compat", "https://a.example/v1", true, true, [{ name: "m1", current: true }]],
+        ["openai-compat · b.example", "openai-compat", "https://b.example/v1", true, false, [{ name: "m2", maxTokens: "64000" }]],
+      ]);
+      expect(JSON.stringify(list)).not.toContain("ka");
+      const [a, b] = list;
+
+      // 新加一个：密钥、模型和它们的设置；不是正在用的，.env 不变
+      const id = await models.saveService!({ name: "Claude", kind: "anthropic", baseURL: "https://c.example", apiKey: "kc", models: [{ name: "c1", contextWindow: "200K", vision: false }, { name: "c2" }] });
+      const c = (await models.services!()).find((s) => s.id === id)!;
+      expect(c).toMatchObject({ label: "Claude", kind: "anthropic", hasKey: true, current: false, models: [{ name: "c1", contextWindow: "200K", vision: false }, { name: "c2" }] });
+      expect(models.current()!.model).toBe("m1");
+
+      // 改正在用的服务：不给密钥沿用原来的；正在用的模型删掉了，换成它的第一个
+      await models.saveService!({ id: a!.id, kind: "openai-compat", baseURL: "https://a.example/v1", models: [{ name: "m9", maxTokens: "32K" }] });
+      expect(models.current()!.model).toBe("m9");
+      const env = await readEnvFile(home);
+      expect(env).toContain("OPENAI_COMPAT_API_KEY=ka");
+      expect(env).toContain("JADE_MAX_TOKENS=32K");
+
+      // 内容不对时什么都不改
+      await expect(models.saveService!({ kind: "openai-compat", models: [{ name: "x" }] })).rejects.toThrow("a base URL is required");
+      await expect(models.saveService!({ kind: "openai-compat", baseURL: "ftp://x", models: [{ name: "x" }] })).rejects.toThrow("http:// or https://");
+      await expect(models.saveService!({ kind: "openai-compat", baseURL: "https://x.example", models: [] })).rejects.toThrow("at least one model");
+      await expect(models.saveService!({ kind: "openai-compat", baseURL: "https://x.example", models: [{ name: "x" }, { name: "x" }] })).rejects.toThrow("listed twice");
+      await expect(models.saveService!({ kind: "openai-compat", baseURL: "https://x.example", models: [{ name: "x", contextWindow: "lots" }] })).rejects.toThrow("number of tokens");
+      await expect(models.saveService!({ kind: "openai-compat", baseURL: "https://b.example/v1", apiKey: "kb", models: [{ name: "x" }] })).rejects.toThrow("already saved as openai-compat · b.example");
+      expect((await models.services!()).length).toBe(3);
+
+      // 列模型：密钥不给时用保存过的
+      respond = () => Response.json({ data: [{ id: "m2" }, { id: "m3" }] });
+      expect(await models.fetchModelList!({ id: b!.id, kind: "openai-compat", baseURL: "https://b.example/v1" })).toEqual(["m2", "m3"]);
+      respond = () => new Response("no", { status: 401 });
+      await expect(models.fetchModelList!({ kind: "openai-compat", baseURL: "https://b.example/v1" })).rejects.toThrow("HTTP 401");
+
+      // 正在用的不能删；别的删掉，连同密钥
+      const now = (await models.services!()).find((s) => s.current)!;
+      await expect(models.deleteService!(now.id)).rejects.toThrow("in use");
+      await models.deleteService!(b!.id);
+      const saved = await readFile(path.join(home, "models.json"), "utf8");
+      expect(saved).not.toContain("kb");
+      expect((await models.services!()).map((s) => s.label)).toEqual(["Claude", "openai-compat · a.example"]);
+      expect(shared.asked).toEqual([]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("with no model configured yet, the first saved service is used", async () => {
+    const { home, host, models } = await setup("");
+    try {
+      expect(models.current()).toBeUndefined();
+      await models.saveService!({ kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "kd", models: [{ name: "d1" }] });
+      expect(models.current()!.model).toBe("d1");
+      expect(await readEnvFile(home)).toContain("OPENAI_COMPAT_MODEL=d1");
+    } finally {
+      await host.close();
+    }
+  });
+
   test("catalog groups the saved models by service; choose and setEffort change them without asking", async () => {
     const { home, host, shared, models } = await setup();
     try {

@@ -200,6 +200,43 @@ export interface ModelGroup {
   models: { name: string; current?: true; efforts?: string[]; effort?: string; defaultEffort?: string }[];
 }
 
+/** models@1 的 services() 里一个保存过的服务（桌面版设置里的"模型"页）；密钥不给出，只说有没有 */
+export interface ModelService {
+  /** 服务的类型、地址、密钥没变时不变；改了之后是新的 id */
+  id: string;
+  /** 用户起的名字 */
+  name?: string;
+  /** 分组的标题：name，否则类型和主机名（同 ModelGroup.name） */
+  label: string;
+  kind: "openai-compat" | "openai" | "anthropic";
+  baseURL?: string;
+  hasKey: boolean;
+  /** 正在用的模型在这个服务上 */
+  current: boolean;
+  models: ModelServiceModel[];
+}
+
+/** 服务下的一个模型和它在设置页里能改的几项；token 数是写在配置里的样子（"128K"），没设时没有 */
+export interface ModelServiceModel {
+  name: string;
+  current?: true;
+  contextWindow?: string;
+  maxTokens?: string;
+  /** 能不能看图片；没设时没有（按服务的默认） */
+  vision?: boolean;
+}
+
+/** saveService 的参数：id 是要改的服务，没有时新加一个 */
+export interface ModelServiceEdit {
+  id?: string;
+  name?: string;
+  kind: ModelService["kind"];
+  baseURL?: string;
+  /** 不给时沿用保存过的密钥；空字符串删掉 */
+  apiKey?: string;
+  models: Omit<ModelServiceModel, "current">[];
+}
+
 /** models@1 */
 export interface Models {
   /** 当前配置的服务和模型；没有配置时 undefined。via 是给人看的服务说明，例如 "the Anthropic API" */
@@ -255,6 +292,17 @@ export interface Models {
   choose?(group: string, name: string): Promise<void>;
   /** 设 group 里 name 这个模型的思考力度，undefined 回到默认；不支持或者值不对时抛出 */
   setEffort?(group: string, name: string, effort: string | undefined): Promise<void>;
+  /** 保存过的服务，按名字排；正在用的模型还没保存时先记下它 */
+  services?(): Promise<ModelService[]>;
+  /**
+   * 保存一个服务（新加或者改），返回它的 id。改的是正在用的服务时 .env 跟着改（模型删掉了就换成它的第一个）；
+   * 还没配置任何模型时换成它的第一个模型。内容不对时抛出，什么都不改
+   */
+  saveService?(edit: ModelServiceEdit): Promise<string>;
+  /** 删掉一个保存过的服务和它的密钥；正在用的服务不能删 */
+  deleteService?(id: string): Promise<void>;
+  /** 问服务要它的模型列表（密钥不给时用 id 那个服务保存过的）；取不到时抛出原因 */
+  fetchModelList?(service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">): Promise<string[]>;
   /** 配置换了（/model）时调用，返回取消订阅。前端用它更新状态栏 */
   subscribe?(fn: () => void): () => void;
 }

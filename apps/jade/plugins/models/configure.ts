@@ -6,6 +6,7 @@
 //
 // 从旧 jade 的 ui/configure.ts 移植。省掉了旧 jade 的"插件提供的模型服务"（新的 jade 还没有这种服务）。
 
+import { createHash } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { hasProvider, parseTokens } from "./config.ts";
 import { contextWindow } from "./context.ts";
@@ -13,7 +14,7 @@ import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, pars
 import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
 import { MODEL_SETTINGS, readSavedServices, updateEnvFile, writeSavedServices, type Env, type SavedModel, type SavedService } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
-import type { ModelGroup } from "@uncarved/jade-api/services";
+import type { ModelGroup, ModelService, ModelServiceEdit } from "@uncarved/jade-api/services";
 
 export interface ConfigureOptions {
   envFile: string;
@@ -40,6 +41,11 @@ export interface Configure {
   catalog(): Promise<ModelGroup[]>;
   choose(group: string, name: string): Promise<void>;
   setEffort(group: string, name: string, effort: string | undefined): Promise<void>;
+  /** models@1 的 services、saveService、deleteService、fetchModelList（桌面版设置里的"模型"页）：不问人，出错时抛出 */
+  services(): Promise<ModelService[]>;
+  saveService(edit: ModelServiceEdit): Promise<string>;
+  deleteService(id: string): Promise<void>;
+  fetchModelList(service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">): Promise<string[]>;
 }
 
 const PROVIDERS: Array<{ kind: ProviderKind; label: string; hint: string }> = [
@@ -954,5 +960,128 @@ export function configurator(opts: ConfigureOptions): Configure {
     if (!(await settingsTarget(e).update({ JADE_EFFORT: effort }))) throw failing(`could not set the reasoning effort of ${name}`);
   }
 
-  return { provider: configureProvider, model: configureModel, catalog, choose, setEffort };
+  // ---------- 桌面版设置里的"模型"页（照 deepseek-harness：服务一行一个，点开改地址、密钥、模型） ----------
+
+  /** 给外面的服务 id：类型、地址、密钥的哈希，不让密钥出去 */
+  const publicId = (s: SavedService) => createHash("sha256").update(serviceId(s.env) ?? "").digest("hex").slice(0, 12);
+
+  async function services(): Promise<ModelService[]> {
+    // 正在用的模型还没记下（例如只写了 .env）：先记下，它的服务才在列表里
+    await remember().catch(() => {});
+    const env = opts.env();
+    const currentId = hasProvider(env) ? serviceId(env) : undefined;
+    const currentModel = currentId ? providerInfo(env).model : undefined;
+    return sortedServices(await savedServices()).map((s) => {
+      const kind = providerKind(s.env) as ProviderKind;
+      const current = currentId !== undefined && serviceId(s.env) === currentId;
+      return {
+        id: publicId(s),
+        ...(s.name ? { name: s.name } : {}),
+        label: groupOf(s),
+        kind,
+        ...(s.env[URL_KEY[kind]] ? { baseURL: s.env[URL_KEY[kind]] } : {}),
+        hasKey: Boolean(s.env[KEY_KEY[kind]]),
+        current,
+        models: [...s.models]
+          .sort((a, b) => byName(a.name, b.name))
+          .map((m) => {
+            const on = current && m.name === currentModel;
+            const settings = on ? pick(env, MODEL_SETTINGS) : m.settings;
+            const vision = visionSetting(settings);
+            return {
+              name: m.name,
+              ...(on ? { current: true as const } : {}),
+              ...(settings.JADE_CONTEXT_WINDOW ? { contextWindow: settings.JADE_CONTEXT_WINDOW } : {}),
+              ...(settings.JADE_MAX_TOKENS ? { maxTokens: settings.JADE_MAX_TOKENS } : {}),
+              ...(vision !== undefined ? { vision } : {}),
+            };
+          }),
+      };
+    });
+  }
+
+  /** id 对应的保存过的服务；没有时抛出（列表打开之后别处改过） */
+  const savedById = async (id: string) => {
+    const s = (await savedServices()).find((x) => publicId(x) === id);
+    if (!s) throw new Error("this service is no longer saved; open the list again");
+    return s;
+  };
+
+  /** 编辑的服务换成变量：密钥不给时沿用 old 的（类型改了也带过去） */
+  function editEnv(edit: Pick<ModelServiceEdit, "kind" | "baseURL" | "apiKey">, old: SavedService | undefined): Record<string, string> {
+    const kind = edit.kind;
+    if (!isBuiltinKind(kind)) throw new Error(`the protocol must be one of ${PROVIDERS.map((p) => p.kind).join(", ")}`);
+    const baseURL = edit.baseURL?.trim() || undefined;
+    if (kind === "openai-compat" && !baseURL) throw new Error("a base URL is required");
+    if (baseURL) {
+      let ok = false;
+      try {
+        ok = ["http:", "https:"].includes(new URL(baseURL).protocol);
+      } catch {}
+      if (!ok) throw new Error(`the base URL must start with http:// or https://, got ${JSON.stringify(baseURL)}`);
+    }
+    const oldKey = old ? old.env[KEY_KEY[providerKind(old.env) as ProviderKind]] : undefined;
+    const key = edit.apiKey === undefined ? oldKey : edit.apiKey.trim() || undefined;
+    if (key && !/^[\x21-\x7e]+$/.test(key)) throw new Error("the API key can only have printable ASCII characters, without spaces");
+    return { JADE_PROVIDER: kind, ...(baseURL ? { [URL_KEY[kind]]: baseURL } : {}), ...(key ? { [KEY_KEY[kind]]: key } : {}) };
+  }
+
+  async function saveService(edit: ModelServiceEdit): Promise<string> {
+    const all = await readSavedServices(modelsFile);
+    const old = edit.id === undefined ? undefined : all.find((s) => serviceId(s.env) !== undefined && publicId(s) === edit.id);
+    if (edit.id !== undefined && !old) throw new Error("this service is no longer saved; open the list again");
+    const env = editEnv(edit, old);
+    const names = edit.models.map((m) => m.name.trim());
+    if (names.length === 0 || names.some((n) => !n)) throw new Error("add at least one model, and give every model a name");
+    const twice = names.find((n, i) => names.indexOf(n) !== i);
+    if (twice) throw new Error(`the model ${twice} is listed twice`);
+    const models: SavedModel[] = edit.models.map((m, i) => {
+      const name = names[i]!;
+      const prev = old?.models.find((x) => x.name === name);
+      const settings: Record<string, string> = { ...prev?.settings };
+      const set = (k: string, v: string | undefined) => (v ? (settings[k] = v) : delete settings[k]);
+      if (m.contextWindow?.trim()) parseTokens(`${name}: context window`, m.contextWindow);
+      if (m.maxTokens?.trim()) parseTokens(`${name}: output limit`, m.maxTokens);
+      set("JADE_CONTEXT_WINDOW", m.contextWindow?.trim());
+      set("JADE_MAX_TOKENS", m.maxTokens?.trim());
+      set("JADE_VISION", m.vision === undefined ? undefined : m.vision ? "on" : "off");
+      return { name, settings, ...(prev?.price ? { price: prev.price } : {}) };
+    });
+    const name = edit.name?.trim();
+    const next: SavedService = { ...(name ? { name } : {}), env, models };
+    const clash = all.find((s) => s !== old && serviceId(s.env) === serviceId(env));
+    if (clash) throw new Error(`the same service (protocol, address and key) is already saved as ${groupOf(clash)}`);
+    const i = old ? all.indexOf(old) : -1;
+    await writeSavedServices(modelsFile, i === -1 ? [...all, next] : [...all.slice(0, i), next, ...all.slice(i + 1)]);
+    // 改的是正在用的服务：.env 跟着改，模型还在就接着用它；还没配置模型时用这个服务
+    const current = opts.env();
+    const wasCurrent = old !== undefined && hasProvider(current) && serviceId(old.env) === serviceId(current);
+    if (wasCurrent || !hasProvider(current)) {
+      const model = (wasCurrent ? models.find((m) => m.name === providerInfo(current).model) : undefined) ?? models[0]!;
+      lastReport = undefined;
+      if (!(await useSaved(next, model, wasCurrent ? serviceId(old.env) : undefined))) throw failing(`saved, but could not use ${model.name}`);
+    }
+    return publicId(next);
+  }
+
+  async function deleteService(id: string): Promise<void> {
+    const s = await savedById(id);
+    const env = opts.env();
+    if (hasProvider(env) && serviceId(s.env) === serviceId(env)) throw new Error(`${groupOf(s)} is in use; switch to a model of another service first`);
+    const sid = serviceId(s.env);
+    await writeSavedServices(
+      modelsFile,
+      (await readSavedServices(modelsFile)).filter((x) => serviceId(x.env) !== sid),
+    );
+  }
+
+  async function fetchModelList(service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">): Promise<string[]> {
+    const old = service.id === undefined ? undefined : await savedById(service.id);
+    const env = editEnv(service, old);
+    const { models, error } = await fetchModels(env, opts.fetch, opts.signal);
+    if (error) throw new Error(`could not fetch the model list: ${error}`);
+    return models;
+  }
+
+  return { provider: configureProvider, model: configureModel, catalog, choose, setEffort, services, saveService, deleteService, fetchModelList };
 }

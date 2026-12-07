@@ -60,8 +60,27 @@ export default { process(ctx) {
       watchers.add(fn);
       return () => watchers.delete(fn);
     },
+    // 设置里的"模型"页：服务记在内存里
+    async services() {
+      return services;
+    },
+    async saveService(edit) {
+      if (!edit.models.length) throw new Error("add at least one model");
+      const { apiKey, id, ...rest } = edit;
+      const next = { ...rest, id: id ?? "svc" + (services.length + 1), label: rest.name ?? rest.kind, hasKey: Boolean(apiKey), current: false };
+      services = [...services.filter((x) => x.id !== next.id), next];
+      return next.id;
+    },
+    async deleteService(id) {
+      services = services.filter((x) => x.id !== id);
+    },
+    async fetchModelList(service) {
+      if (!service.apiKey) throw new Error("could not fetch the model list: HTTP 401");
+      return ["m1", "m2"];
+    },
   });
-} };`;
+} };
+let services = [];`;
 
 let tmp: string[] = [];
 let stops: (() => void)[] = [];
@@ -146,16 +165,18 @@ test("a message runs through the window's state: the approval is a dialog, the w
   await until(() => s().items.some((i) => i.kind === "turn" && i.changes), "the turn's changes");
   expect(app.state.dialogs).toEqual([]);
   expect(s().attention).toBe(false);
-  expect(s().items.map((i) => i.kind)).toEqual(["user", "tool", "assistant", "turn"]);
-  expect(s().items[1]).toMatchObject({ name: "write_file", state: "done", card: [{ type: "diff", path: "a.txt", added: 2 }] });
-  expect(s().items[3]).toMatchObject({ changes: [{ path: "a.txt", status: "added", added: 2, removed: 0 }] });
+  // 系统提示词在第一次请求处，回复之前；第二次请求它没变，不再有
+  expect(s().items.map((i) => i.kind)).toEqual(["user", "system", "tool", "assistant", "turn"]);
+  const items = () => s().items.filter((i) => !isNote(i));
+  expect(items()[1]).toMatchObject({ name: "write_file", state: "done", card: [{ type: "diff", path: "a.txt", added: 2 }] });
+  expect(items()[3]).toMatchObject({ changes: [{ path: "a.txt", status: "added", added: 2, removed: 0 }] });
   expect(await readFile(path.join(cwd, "a.txt"), "utf8")).toBe("one\ntwo\n");
   // 一轮结束后侧栏的列表有了它
   await until(() => w().sessions.some((x) => x.id === id), "the session in the list");
   expect(w().sessions.find((x) => x.id === id)?.title).toBe("write it");
 
   // 点改了的文件：右侧审阅取它这一轮的 diff
-  const turn = s().items[3]!.id;
+  const turn = items()[3]!.id;
   await app.openReview(id, turn, "a.txt");
   expect(app.state.review).toMatchObject({ session: id, turn, path: "a.txt", changes: [{ path: "a.txt" }] });
   expect(app.state.review!.files["a.txt"]!.patch).toContain("+one\n+two");
@@ -164,9 +185,9 @@ test("a message runs through the window's state: the approval is a dialog, the w
   expect(app.state.review!.files["nope.txt"]!.error).toContain("did not change");
 
   // 展开工具卡片：取来没随项发的内容（卡片本身是完整的，不再发）
-  expect(s().items[1]).toMatchObject({ more: true });
-  await app.details(id, s().items[1]!.id);
-  expect(s().details[s().items[1]!.id]?.details).toBeDefined();
+  expect(items()[1]).toMatchObject({ more: true });
+  await app.details(id, items()[1]!.id);
+  expect(s().details[items()[1]!.id]?.details).toBeDefined();
 
   // 关掉再从侧栏打开：取回最近的一页
   await app.closeSession(id);
@@ -175,7 +196,6 @@ test("a message runs through the window's state: the approval is a dialog, the w
   await app.openSession(ws, id);
   expect(app.state.current).toBe(id);
   // 加载说明（loaded instructions）是一行说明，不是提示
-  const items = () => s().items.filter((i) => !isNote(i));
   expect(items().map((i) => i.kind)).toEqual(["user", "tool", "assistant", "turn"]);
   expect(items()[3]).toMatchObject({ changes: [{ path: "a.txt" }] });
   // 恢复的会话也能审阅（jade 从日志重新算这一轮）
@@ -328,6 +348,21 @@ test("the toolbar's model and mode, commands and completions, a sub-agent's conv
   await until(() => w().model?.effort === undefined, "the effort back to the default");
   expect(await app.chooseModel(ws, "A", "s1")).toBe(true);
   await until(() => w().model?.model === "s1", "back to s1");
+  // 设置里的"模型"页：加一个服务，取模型列表，删掉；出错时返回原因（留在编辑卡片上，不弹提示）
+  expect(w().info?.services.models).toBe(true);
+  const toasts = app.state.toasts.length;
+  expect(await app.modelServices(ws)).toEqual([]);
+  const saved = await app.saveService(ws, { name: "D", kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k", models: [{ name: "d1", contextWindow: "128K", vision: true }] });
+  expect(saved).toEqual({ id: "svc1" });
+  expect(await app.modelServices(ws)).toEqual([{ id: "svc1", name: "D", label: "D", kind: "openai-compat", baseURL: "https://d.example/v1", hasKey: true, current: false, models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
+  expect(await app.saveService(ws, { kind: "openai-compat", models: [] })).toEqual({ error: "add at least one model" });
+  expect(await app.saveService(ws, { kind: "nope" as never, models: [] })).toMatchObject({ error: expect.stringContaining("service.kind") });
+  expect(await app.fetchModelList(ws, { kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k" })).toEqual({ models: ["m1", "m2"] });
+  expect(await app.fetchModelList(ws, { id: "svc1", kind: "openai-compat" })).toEqual({ error: "could not fetch the model list: HTTP 401" });
+  expect(await app.forgetService(ws, "svc1")).toBeUndefined();
+  expect(await app.modelServices(ws)).toEqual([]);
+  expect(app.state.toasts.length).toBe(toasts);
+
   const other = w().modes!.find((m) => m.name !== w().mode)!.name;
   await app.setMode(ws, other);
   await until(() => w().mode === other, "the mode notification");

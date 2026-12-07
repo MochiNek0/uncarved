@@ -160,6 +160,8 @@ code {
   letter-spacing: 0;
 }
 .workspaces {
+  /* 出不出现滚动条，内容都不左右挪 */
+  scrollbar-gutter: stable;
   flex: 1;
   overflow-y: auto;
   display: flex;
@@ -311,6 +313,8 @@ header.title .back {
 .conversation {
   flex: 1;
   overflow-y: auto;
+  /* 两边都留滚动条的位置：出现滚动条时对话不挪，仍和下面的输入框对齐 */
+  scrollbar-gutter: stable both-edges;
 }
 .column {
   max-width: 860px;
@@ -324,7 +328,6 @@ header.title .back {
   align-self: center;
 }
 
-.welcome,
 .empty,
 .failure {
   margin: auto;
@@ -1285,6 +1288,7 @@ kbd {
 .review-body {
   flex: 1;
   overflow: auto;
+  scrollbar-gutter: stable;
 }
 .review-body > p {
   padding: 16px;
@@ -1334,7 +1338,6 @@ svg.icon {
 }
 button.link,
 button.primary,
-.welcome button,
 .review-head button,
 .segmented button,
 .toggle {
@@ -1569,6 +1572,7 @@ button.round.stop {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
+  scrollbar-gutter: stable;
 }
 /* 输入框下面那一行的按钮样式不带进弹出的菜单 */
 .menu-pop .menu-item {
@@ -1633,6 +1637,7 @@ button.round.stop {
   overflow-y: auto;
   outline: none;
   padding-bottom: 16px;
+  scrollbar-gutter: stable;
 }
 .trace-note {
   padding: 12px 16px;
@@ -1753,6 +1758,7 @@ button.round.stop {
   flex: 1;
   overflow: auto;
   padding: 12px 14px;
+  scrollbar-gutter: stable;
 }
 dl.meta {
   display: grid;
@@ -1829,6 +1835,7 @@ dl.meta dd {
   overflow-y: auto;
   padding: 16px 24px;
   position: relative;
+  scrollbar-gutter: stable;
 }
 .settings-page h2 {
   font-size: 16px;
@@ -1920,7 +1927,8 @@ dl.meta dd {
     animation-duration: 3s;
   }
   .toast,
-  .sidebar {
+  .sidebar,
+  .skeleton-row {
     animation: none;
     transition: none;
   }
@@ -2111,10 +2119,6 @@ dl.meta dd {
 header.title.bare {
   min-height: 46px;
 }
-.welcome {
-  position: relative;
-}
-
 /* ---------- 菜单里的一行：名字一行，说明在下面一行；权限模式的菜单窄一些 ---------- */
 
 .menu-pop .menu-text {
@@ -2131,12 +2135,56 @@ header.title.bare {
 
 /* ---------- 正在打开的会话、启动时的侧栏 ---------- */
 
-.conv-loading,
-.sidebar-note {
+.conv-loading {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 12px 8px;
+}
+
+/* 侧栏第一次列表还没到时的占位 */
+.skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 10px 10px;
+}
+.skeleton-row {
+  height: 10px;
+  border-radius: 5px;
+  background: linear-gradient(90deg, var(--bg-hover) 0%, var(--border) 50%, var(--bg-hover) 100%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s ease-in-out infinite;
+}
+@keyframes shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+
+/* 收起侧栏后的开关：吉祥物，指上去换成侧栏图标 */
+/* 宽度固定：换图标时后面的标题不挪 */
+.side-toggle {
+  width: 30px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+.side-toggle-logo {
+  width: 20px;
+  height: 20px;
+}
+.side-toggle .side-toggle-icon,
+.side-toggle:hover .side-toggle-logo {
+  display: none;
+}
+.side-toggle:hover .side-toggle-icon {
+  display: inline-block;
 }
 
 /* 提示条：在中间那一栏居中，不是整个窗口 */
@@ -2149,4 +2197,182 @@ header.title.bare {
   margin: 0 0 12px;
   color: var(--fg-dim);
   line-height: 1.5;
+}
+.system-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.system-meta {
+  font-size: 11.5px;
+  color: var(--fg-dim);
+  margin-bottom: 2px;
+}
+.system-section pre {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 320px;
+  overflow: auto;
+  color: var(--fg);
+}
+
+/* ---------- 设置里的"模型"页：服务一行一个，点开在原地改 ---------- */
+
+.field-hint {
+  margin: -2px 0 8px;
+  font-size: 12.5px;
+}
+.providers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.provider-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 8px;
+}
+.provider-name {
+  font-weight: 600;
+}
+.provider-meta {
+  flex: 1;
+  font-size: 12.5px;
+}
+.key-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.key-dot.ok {
+  background: var(--ok);
+}
+.key-dot.missing {
+  background: var(--error);
+}
+.tag {
+  font-size: 11.5px;
+  padding: 1px 7px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.add-provider {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+}
+.provider-card {
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--bg-card);
+}
+.provider-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.form-row {
+  display: grid;
+  grid-template-columns: 90px 1fr;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+/* 模型那几列要宽：标题在上面，列表占满卡片 */
+.form-row.top {
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+.provider-card input,
+.provider-card select {
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+  min-width: 0;
+}
+.provider-card .segmented button {
+  padding: 4px 10px;
+}
+.key-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.key-field input {
+  flex: 1;
+}
+.model-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.model-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 80px 80px 88px 28px;
+  gap: 6px;
+  align-items: center;
+}
+.model-row.head {
+  font-size: 11.5px;
+}
+.model-row input:first-child {
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+.model-actions,
+.provider-card-foot,
+.fetched-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.model-actions button.link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 0;
+}
+.fetched {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fetched-head input {
+  flex: 1;
+}
+.fetched-list {
+  max-height: 220px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.check-row.mono {
+  font: 12.5px var(--mono);
+}
+.form-error {
+  margin: 0;
+}
+.provider-card-foot .spacer {
+  flex: 1;
 }

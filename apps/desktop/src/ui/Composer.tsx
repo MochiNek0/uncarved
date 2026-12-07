@@ -56,7 +56,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   const [hidden, setHidden] = createSignal(false);
   let area!: HTMLTextAreaElement;
 
-  const ws = () => (props.s ? props.s.ws : props.app.state.selected);
+  const ws = () => (props.s ? props.s.ws : props.app.currentWs());
   const w = () => (ws() ? props.app.state.workspaces[ws()!] : undefined);
 
   const set = (value: string, caret = value.length) => {
@@ -325,7 +325,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
           </Show>
           <Show when={ws()}>{(k) => <ModeMenu app={props.app} ws={k()} />}</Show>
           <span class="spacer" />
-          <Show when={ws()}>{(k) => <ModelPicker app={props.app} ws={k()} session={props.s?.id} />}</Show>
+          <Show when={ws()}>{(k) => <ModelPicker app={props.app} ws={k()} />}</Show>
           <Show when={props.s?.busy}>
             <button class="round stop" onClick={() => props.app.abort(props.s!.id)} title="Stop (Esc)">
               <I.stop size={13} />

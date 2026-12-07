@@ -7,8 +7,8 @@ import type { RpcHandler } from "@uncarved/jade-api/rpc";
 import { batch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { Connection, type Spawn } from "./jade.ts";
-import { type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type ModelOptions, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
-import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, putSteps } from "./store.ts";
+import { type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type ModelOptions, type ModelService, type Opened, type ServiceEdit, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
+import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, putSteps, type SettingsPage } from "./store.ts";
 
 /** 打开会话、往上翻时一次取这么多项 */
 const PAGE = 60;
@@ -237,12 +237,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
             seen.add(key);
             Object.assign(a.workspaces[key]!, { sessions: w.sessions, more: w.more });
           }
-          // 索引里没有了的（会话都被清理了）：用户加的留着，其余的去掉
+          // 索引里没有了的（会话都被清理了）：用户加的和用户目录留着，其余的去掉
           for (const [key, w] of Object.entries(a.workspaces)) {
             if (seen.has(key)) continue;
             w.sessions = [];
             w.more = false;
-            if (!w.pinned && w.process === "stopped" && !Object.values(a.sessions).some((s) => s.ws === key)) delete a.workspaces[key];
+            if (!w.pinned && key !== a.home && w.process === "stopped" && !Object.values(a.sessions).some((s) => s.ws === key)) delete a.workspaces[key];
           }
         });
       });
@@ -267,10 +267,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     const folders = storage?.folders() ?? [];
     for (const f of folders) ensureWorkspace(f, true);
     setState("folders", folders.map(keyOf));
+    if (home) setState("home", ensureWorkspace(home, false));
     const pick = first ?? folders[0];
-    // 侧栏等第一次的列表：这之前不显示欢迎页（否则先闪一下"打开文件夹"）
+    // 侧栏等第一次的列表：这之前显示占位
     if (pick || home) setState("listing", true);
-    const c = pick ? await addFolder(pick) : home ? await connect(ensureWorkspace(home, false)) : undefined;
+    const c = pick ? await addFolder(pick) : state.home ? await connect(state.home) : undefined;
     if (!c) setState("listing", false);
   }
 
@@ -294,7 +295,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       a.folders = a.folders.filter((k) => k !== ws);
       const w = a.workspaces[ws];
       if (w) w.pinned = false;
-      if (w && w.sessions.length === 0) delete a.workspaces[ws];
+      if (w && w.sessions.length === 0 && ws !== a.home) delete a.workspaces[ws];
       if (a.selected === ws) a.selected = undefined;
     });
     storage?.setFolders(state.folders.map((k) => state.workspaces[k]!.cwd));
@@ -400,7 +401,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   }
 
   /** 在一个工作区里开新会话（不给就是选中的那个） */
-  async function newSession(ws = state.selected): Promise<string | undefined> {
+  async function newSession(ws = state.selected ?? state.home): Promise<string | undefined> {
     if (!ws) return undefined;
     try {
       const opened = await request<Opened>(ws, "session/open");
@@ -535,7 +536,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   }
 
   /** 现在看的会话所在的工作区（没有会话时是选中的） */
-  const currentWs = () => (state.current ? wsOf(state.current) : state.selected);
+  /** 现在看的工作区：看着的会话的，或者选中的；都没有时是用户目录的 */
+  const currentWs = () => (state.current ? wsOf(state.current) : (state.selected ?? state.home));
 
   /** 模型选择器打开时取（available 要联网） */
   const modelOptions = (ws: string) => request<ModelOptions>(ws, "model/options");
@@ -598,11 +600,28 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
   }
 
-  /** 在这个会话里换模型：同 /model <name>；不给 name 是添加模型（经对话框问） */
-  async function useModel(session: string, name?: string) {
-    const ws = wsOf(session);
-    if (ws) await request(ws, "model/use", { session, ...(name ? { name } : {}) }).catch(failed);
-  }
+  // 设置里的"模型"页：服务的加、改、删（desktop.md 5.3）。出错时返回原因，留在编辑的卡片上，不弹提示
+  const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+  const modelServices = (ws: string) => request<{ services: ModelService[] }>(ws, "model/services").then((r) => r.services);
+  const saveService = (ws: string, service: ServiceEdit) =>
+    request<{ id: string }>(ws, "model/save", { service }).then(
+      (r) => ({ id: r.id }),
+      (e: unknown) => ({ error: message(e) }),
+    );
+  const forgetService = (ws: string, id: string) =>
+    request(ws, "model/forget", { id }).then(
+      () => undefined,
+      (e: unknown) => message(e),
+    );
+  const fetchModelList = (ws: string, service: Omit<ServiceEdit, "models">) =>
+    request<{ models: string[] }>(ws, "model/fetch", { service }).then(
+      (r) => ({ models: r.models }),
+      (e: unknown) => ({ error: message(e) }),
+    );
+
+  /** 打开设置，page 是哪一页；不给时停在上次那页 */
+  const openSettings = (page?: SettingsPage) => setState("settings", page ?? state.settings ?? "general");
+  const closeSettings = () => setState("settings", undefined);
 
   /** 权限模式是整个进程的（desktop.md 第 13 节）：不带会话 */
   async function setMode(ws: string, mode: string) {
@@ -747,7 +766,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     currentWs,
     modelOptions,
     chooseModel,
-    useModel,
+    modelServices,
+    saveService,
+    forgetService,
+    fetchModelList,
+    openSettings,
+    closeSettings,
     showView,
     selectStep,
     setMode,

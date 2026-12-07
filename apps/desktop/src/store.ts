@@ -164,9 +164,15 @@ export interface AppState {
   /** 键是 "工作区键#job"：每个 jade 的 job 编号各自从 1 开始 */
   jobs: Record<string, Job>;
   review?: Review;
-  /** 侧栏的列表还没取到（启动时）：先不显示欢迎页 */
+  /** 侧栏的列表还没取到（启动时）：侧栏显示加载动画 */
   listing?: boolean;
+  /** 用户目录的工作区：没选文件夹时新会话开在这里（同 deepseek-harness 在用户目录起它的服务），它自己不列在侧栏 */
+  home?: string;
+  /** 开着的设置和它的哪一页 */
+  settings?: SettingsPage;
 }
+
+export type SettingsPage = "general" | "models" | "permissions" | "folders" | "about";
 
 export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, dialogs: [], toasts: [], jobs: {} });
 
@@ -180,14 +186,14 @@ export const emptyWorkspace = (cwd: string, pinned: boolean): WorkspaceState => 
 
 /**
  * 侧栏列出的工作区：用户加的按加的顺序在前，只从索引来的按最近用过排在后面。
- * 既不是用户加的、索引里也没有会话、也没开着会话、也没选中的不列（例如只为侧栏在用户目录起的 jade）
+ * 既不是用户加的、索引里也没有会话、也没开着会话、也没选中的不列；用户目录选中了也不列（它是没选文件夹时的默认）
  */
 export function shownWorkspaces(a: AppState): string[] {
   const recent = (k: string) => a.workspaces[k]?.sessions[0]?.at ?? "";
   const open = new Set(Object.values(a.sessions).map((s) => s.ws));
   const others = Object.keys(a.workspaces)
     .filter((k) => !a.folders.includes(k))
-    .filter((k) => a.workspaces[k]!.sessions.length > 0 || open.has(k) || a.selected === k)
+    .filter((k) => a.workspaces[k]!.sessions.length > 0 || open.has(k) || (a.selected === k && k !== a.home))
     .sort((x, y) => recent(y).localeCompare(recent(x)));
   return [...a.folders.filter((k) => a.workspaces[k]), ...others];
 }
@@ -310,8 +316,8 @@ export function dropSession(app: AppState, id: string): void {
 
 let toastKey = 0;
 
-/** 窗口自己加进对话的说明行（会话的 info 通知，例如"loaded instructions"）：不是 jade 的项 */
-export const isNote = (i: Item) => i.id.startsWith("note:");
+/** 不在日志里的项：窗口自己加的说明行（会话的 info 通知，例如"loaded instructions"）和系统提示词，翻页时不算 */
+export const isNote = (i: Item) => i.id.startsWith("note:") || i.kind === "system";
 
 /** 会话的 info 通知放进对话，成一行淡色的字（同终端界面），不弹提示；同一个 id 的 notice 原地改写 */
 function note(s: SessionState, id: string, message: string) {

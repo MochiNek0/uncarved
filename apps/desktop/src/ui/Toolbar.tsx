@@ -8,7 +8,7 @@ import { Menu } from "./Menu.tsx";
 import { Txt } from "./Txt.tsx";
 import type { ModelOptions, Text } from "../protocol.ts";
 
-/** 一行模型：分组（服务）、名字；unsaved 是当前服务上还没保存的（list()），要在会话里经 /model 换 */
+/** 一行模型：分组（服务）、名字 */
 interface ModelRow {
   group: string;
   name: string;
@@ -16,15 +16,14 @@ interface ModelRow {
   efforts?: string[];
   effort?: string;
   defaultEffort?: string;
-  unsaved?: boolean;
 }
 
 /**
  * 模型选择（照 deepseek-harness）：按钮上是模型和思考力度；打开后第一层是"模型""思考力度"两行，各自点进去选。
  * 模型按服务分组，多于 4 个时有搜索（上下键选、回车确定）。保存过的模型经 model/choose 直接换，不弹对话框；
- * 当前服务上还没保存的、"添加模型…"要在会话里走 /model（经对话框问），没有会话时不列
+ * 加服务、加模型在设置的"模型"页（"管理模型…"），down 是设置里的那个，没有这一项
  */
-export function ModelPicker(props: { app: App; ws: string; session?: string; down?: boolean }) {
+export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
   const w = () => props.app.state.workspaces[props.ws];
   const [options, setOptions] = createSignal<ModelOptions>();
   const [failed, setFailed] = createSignal<string>();
@@ -46,14 +45,7 @@ export function ModelPicker(props: { app: App; ws: string; session?: string; dow
   const rows = createMemo<ModelRow[]>(() => {
     const o = options();
     if (!o) return [];
-    const saved: ModelRow[] = o.groups
-      ? o.groups.flatMap((g) => g.models.map((m) => ({ group: g.name, ...m })))
-      : // 旧的 jade：只有名字，经 /model 换
-        o.saved.map((n) => ({ group: "Saved", name: n, ...(n === o.current ? { current: true } : {}), unsaved: true }));
-    if (!props.session) return saved.filter((r) => !r.unsaved);
-    const known = new Set(saved.map((r) => r.name));
-    const here = saved.find((r) => r.current)?.group ?? "This service";
-    return [...saved, ...o.available.filter((n) => !known.has(n)).map((n) => ({ group: `${here} · not saved`, name: n, unsaved: true }))];
+    return (o.groups ?? []).flatMap((g) => g.models.map((m) => ({ group: g.name, ...m })));
   });
   const current = () => rows().find((r) => r.current);
   const shown = createMemo(() => {
@@ -78,11 +70,6 @@ export function ModelPicker(props: { app: App; ws: string; session?: string; dow
   const choose = async (r: ModelRow) => {
     if (pending()) return;
     if (r.current) return close();
-    if (r.unsaved) {
-      close();
-      if (props.session) await props.app.useModel(props.session, r.name);
-      return;
-    }
     setPending(key(r));
     const ok = await props.app.chooseModel(props.ws, r.group, r.name);
     setPending(undefined);
@@ -187,19 +174,19 @@ export function ModelPicker(props: { app: App; ws: string; session?: string; dow
                     <I.busy spin /> Loading
                   </div>
                 </Show>
-                <Show when={props.session}>
+                <Show when={!props.down}>
                   <div class="menu-sep" />
                   <button
                     class="menu-item"
                     onClick={() => {
                       close();
-                      void props.app.useModel(props.session!);
+                      props.app.openSettings("models");
                     }}
                   >
                     <span class="check">
-                      <I.new />
+                      <I.settings />
                     </span>
-                    <span>Add a model…</span>
+                    <span>Manage models…</span>
                   </button>
                 </Show>
               </Match>
@@ -231,7 +218,24 @@ export function ModelPicker(props: { app: App; ws: string; session?: string; dow
                     </div>
                   </Show>
                   <Show when={options() && !flat().length}>
-                    <div class="menu-note t-dim">{query() ? "No match" : "No saved models"}</div>
+                    <div class="menu-note t-dim">
+                      {query() ? (
+                        "No match"
+                      ) : (
+                        <>
+                          No models yet.{" "}
+                          <button
+                            class="link"
+                            onClick={() => {
+                              close();
+                              props.app.openSettings("models");
+                            }}
+                          >
+                            Add a model provider
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </Show>
                   <For each={shown()}>
                     {(g) => (

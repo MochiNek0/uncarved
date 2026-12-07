@@ -19,6 +19,7 @@ import CircleX from "lucide-solid/icons/circle-x";
 import Columns2 from "lucide-solid/icons/columns-2";
 import Copy from "lucide-solid/icons/copy";
 import Cpu from "lucide-solid/icons/cpu";
+import Download from "lucide-solid/icons/download";
 import ExternalLink from "lucide-solid/icons/external-link";
 import FileText from "lucide-solid/icons/file-text";
 import Folder from "lucide-solid/icons/folder";
@@ -87,6 +88,7 @@ export const I = {
   close: make(X),
   collapsed: make(ChevronRight),
   denied: make(Ban),
+  download: make(Download),
   done: make(Check),
   error: make(CircleX),
   event: make(Puzzle),

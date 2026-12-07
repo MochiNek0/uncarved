@@ -12,10 +12,11 @@ import type { Frontend, OpenOptions, Session, SessionManager, StartedSession, Te
 import { errorText, type ImageInput, InputController } from "@uncarved/jade-api/frontend";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
 import { diffLines, unifiedPatch } from "@uncarved/jade-api/diff";
-import type { CardBlock, Commands, Completions, FileChange, Keys, Models, Modes, Renderers, SessionIndex, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
+import type { CardBlock, Commands, Completions, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
 import { clean, hasText, type Item, Items, itemsOf, MAX_DETAILS } from "./items.ts";
 import { Trace, traceOf } from "./trace.ts";
 import type { Children } from "./children.ts";
+import type { SystemPrompts } from "./system.ts";
 import type { DesktopUI } from "./ui.ts";
 
 export const PROTOCOL = 1;
@@ -76,6 +77,8 @@ export interface DesktopServices {
   home: string;
   ui: DesktopUI;
   children: Children;
+  /** 发出的系统提示词（见 index.ts 的 model.before）；没有时不发 system 对话项 */
+  system?: SystemPrompts;
   commands: Commands;
   renderers: Renderers;
   /** 取的时候再取：jade/models 可选地要 ui@1（desktop 提供），desktop 的 process() 里还拿不到 */
@@ -104,6 +107,8 @@ interface Feed {
   trace?: Trace;
   /** session/trace 正在读日志：这期间到的事件先放这里 */
   traceEarly?: LogEvent[];
+  /** 上次发给外壳的系统提示词（序列化的），变了才再发 */
+  system?: string;
 }
 
 /** 外壳的一个标签页：里面的会话会因为 /clear、/resume 换掉 */
@@ -124,6 +129,33 @@ interface Watch extends Feed {
 
 /** 测试用：换掉 stdin、stdout */
 export const streams: { io?: { stdin: NodeJS.ReadableStream; stdout: NodeJS.WritableStream } } = {};
+
+/** 插件服务抛出的错误的原因：宿主包了一层"plugin ... (models@1.saveService): "，显示在设置页上的只要原因 */
+const reason = (e: unknown) => (e instanceof Error && e.cause instanceof Error ? e.cause.message : e instanceof Error ? e.message : String(e));
+
+/** model/save、model/fetch 的 service：形状不对时 BAD_PARAMS */
+function serviceEdit(raw: unknown): ModelServiceEdit {
+  const o = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+  const opt = (k: string) => {
+    if (o[k] !== undefined && typeof o[k] !== "string") throw new RpcFailure(BAD_PARAMS, `"service.${k}" must be a string`);
+    return o[k] === undefined ? {} : { [k]: o[k] as string };
+  };
+  if (o.kind !== "openai-compat" && o.kind !== "openai" && o.kind !== "anthropic") throw new RpcFailure(BAD_PARAMS, `"service.kind" must be openai-compat, openai or anthropic`);
+  if (!Array.isArray(o.models)) throw new RpcFailure(BAD_PARAMS, `"service.models" must be an array`);
+  const models = o.models.map((m: unknown) => {
+    const x = (typeof m === "object" && m !== null ? m : {}) as Record<string, unknown>;
+    if (typeof x.name !== "string") throw new RpcFailure(BAD_PARAMS, `every model needs a "name"`);
+    if (x.vision !== undefined && typeof x.vision !== "boolean") throw new RpcFailure(BAD_PARAMS, `"vision" must be true or false`);
+    for (const k of ["contextWindow", "maxTokens"]) if (x[k] !== undefined && typeof x[k] !== "string") throw new RpcFailure(BAD_PARAMS, `"${k}" must be a string`);
+    return {
+      name: x.name,
+      ...(x.contextWindow !== undefined ? { contextWindow: x.contextWindow as string } : {}),
+      ...(x.maxTokens !== undefined ? { maxTokens: x.maxTokens as string } : {}),
+      ...(x.vision !== undefined ? { vision: x.vision as boolean } : {}),
+    };
+  });
+  return { ...opt("id"), ...opt("name"), kind: o.kind, ...opt("baseURL"), ...opt("apiKey"), models };
+}
 
 export function desktopFrontend(services: DesktopServices): Frontend {
   return { run: (opts) => run(services, opts) };
@@ -273,6 +305,18 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     return items;
   };
 
+  /** 一次模型请求的系统提示词和上次发的不一样（第一次请求、加了记忆、换了模式……）：发一个 system 项放在这次请求处 */
+  const systemItem = (feed: Feed, seq: number) => {
+    const sections = services.system?.take(feed.id);
+    if (!sections) return;
+    const key = JSON.stringify(sections);
+    if (key === feed.system) return;
+    const changed = feed.system !== undefined;
+    feed.system = key;
+    const item: Item = { kind: "system", id: `sys${seq}`, after: seq, sections, ...(changed ? { changed: true as const } : {}) };
+    send(feed, "add", item);
+  };
+
   /** 会话的一条运行时通知：日志事件换成对话项，流式输出攒一下再发，工具进度换成一行；warn 显示 hook 的错误和警告 */
   const notice = (feed: Feed, n: RuntimeNotice, warn?: (text: Text) => void) => {
     switch (n.type) {
@@ -280,6 +324,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         // 别的事件到了时，攒着的增量先发出去，顺序不乱
         if (n.event.type !== "model.responded") flush(feed);
         feed.lastSeq = n.event.seq;
+        if (n.event.type === "model.requested") systemItem(feed, n.event.seq);
         feed.items.event(n.event as LogEvent);
         if (feed.traceEarly) feed.traceEarly.push(n.event as LogEvent);
         else if (feed.trace) {
@@ -562,7 +607,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           ...(branch ? { branch } : {}),
           ...(current ? { model: modelInfo(current) } : {}),
           ...(modes ? { mode: modes.current() } : {}),
-          services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined },
+          services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined, models: models?.saveService !== undefined },
         };
       }
 
@@ -788,6 +833,38 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           throw new RpcFailure(MODEL_FAILED, e instanceof Error ? e.message : String(e));
         }
         return {};
+      }
+      // 设置里的"模型"页（desktop.md 5.3）：保存过的服务，加、改、删，问服务要模型列表；密钥只进不出
+      case "model/services": {
+        if (!models?.services) throw new RpcFailure(NOT_FOUND, "model/services needs a jade/models that can list its services");
+        return { services: await models.services() };
+      }
+      case "model/save": {
+        if (!models?.saveService) throw new RpcFailure(NOT_FOUND, "model/save needs a jade/models that can save services");
+        const edit = serviceEdit(p.service);
+        try {
+          return { id: await models.saveService(edit) };
+        } catch (e) {
+          throw new RpcFailure(MODEL_FAILED, reason(e));
+        }
+      }
+      case "model/forget": {
+        if (!models?.deleteService) throw new RpcFailure(NOT_FOUND, "model/forget needs a jade/models that can delete services");
+        try {
+          await models.deleteService(str(p, "id"));
+        } catch (e) {
+          throw new RpcFailure(MODEL_FAILED, reason(e));
+        }
+        return {};
+      }
+      case "model/fetch": {
+        if (!models?.fetchModelList) throw new RpcFailure(NOT_FOUND, "model/fetch needs a jade/models that can fetch model lists");
+        const { models: _none, ...service } = serviceEdit({ ...(p.service as object), models: [] });
+        try {
+          return { models: await models.fetchModelList(service) };
+        } catch (e) {
+          throw new RpcFailure(MODEL_FAILED, reason(e));
+        }
       }
       case "model/use": {
         const tab = tabOf(p);

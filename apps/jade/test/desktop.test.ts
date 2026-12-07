@@ -139,7 +139,7 @@ describe("jade --desktop", () => {
     const s = await opened(d);
     expect(await d.call("session/submit", { session: s, text: "hello" })).toEqual({ as: "sent" });
     await d.turnEnded(s);
-    const items = d.items(s);
+    const items = d.items(s).filter((i) => i.kind !== "system");
     expect(items.map((i) => i.kind)).toEqual(["user", "assistant", "turn"]);
     expect(items[0]).toMatchObject({ text: "hello" });
     expect(items[1]).toMatchObject({ text: "one <hello>" });
@@ -147,6 +147,24 @@ describe("jade --desktop", () => {
     const phases = d.notes("session/phase", s).map((m) => m.params!.busy);
     expect(phases).toContain("Working");
     await d.next(() => d.notes("session/phase", s).at(-1)?.params?.busy === undefined);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("the system prompt sent to the model is an item at its first request, and again only when it changes", async () => {
+    const d = await desktop([{ say: "one" }, { say: "two" }]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "hello" });
+    await d.turnEnded(s);
+    const first = d.items(s).filter((i) => i.kind === "system");
+    expect(first).toHaveLength(1);
+    expect(first[0].changed).toBeUndefined();
+    expect(first[0].sections.some((x: { plugin: string; text: string }) => x.plugin === "jade/prompts" && x.text.length > 0)).toBe(true);
+    // 用户的消息、系统提示词、回复：放在这次请求处，回复之前
+    expect(d.items(s).map((i) => i.kind)).toEqual(["user", "system", "assistant", "turn"]);
+    await d.call("session/submit", { session: s, text: "again" });
+    await d.turnEnded(s, 2);
+    expect(d.items(s).filter((i) => i.kind === "system")).toHaveLength(1);
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

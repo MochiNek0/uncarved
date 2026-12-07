@@ -87,6 +87,9 @@ type Item =
       more?: boolean }                // 有展开的内容（details、完整结果、省略掉的块）：点开时 item/details 去取
   | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: Block[]; more?: boolean }   // 插件事件（renderers.forEvent）
   | { kind: "print"; id: string; after: number; text: Text; more?: boolean }   // 命令的 ctx.print、命令返回的文字；after 是它之前最后一项的 seq
+  | { kind: "system"; id: string; after: number;                              // 发给模型的系统提示词，after 是那次 model.requested 的 seq
+      sections: { plugin: string; source?: string; text: string; trusted: boolean; stable: boolean }[];
+      changed?: true }                // 不是第一次：和上一次请求的不一样了（加了记忆、换了模式……）
   | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage;
       changes?: FileChange[];         // 这一轮改了的文件（5.5），没改就没有
       untracked?: true }              // 这一轮跑过命令、又没有工作区快照：命令改的文件不在 changes 里
@@ -95,6 +98,7 @@ type Item =
 - `id` 在一个会话里唯一，后来的更新（`item/update`）按 `id` 换掉整项。
 - 工具的 `details`、完整结果、大的 diff 这些不随 Item 发，只给 `more: true`（G4）。
 - `print` 不进日志（命令不进日志），只在这次打开的会话里有；`after` 让外壳把它插在对的位置，往上翻页时也不乱。重新打开会话后就没有了，这和终端一致。
+- `system` 也不在日志里（`model.requested` 只记 `requestHash`）：`jade/desktop` 在每个会话里挂一个排在最后的 `model.before` hook 记下发出的系统提示词，`model.requested` 到时和上次发给外壳的比，第一次和变了时各发一项。每段注明哪个插件加的（`origin.id`）、来自哪个文件（`source.path`），不可信的、不稳定的标出来。从日志读的对话（翻页、恢复、子 Agent 结束后）没有它，恢复的会话在下一次请求时才有。
 
 ### 4.3 卡片的块（Block）
 
@@ -167,11 +171,17 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 |---|---|---|---|
 | `model/options` | `{}` | `{ current?, saved: string[], available: string[], groups?: ModelGroup[] }` | `models@1` 的 `current()`、`saved()`、`list()`；`list()` 要联网，外壳打开选择器时才取 |
 | `model/choose` | `{ group, name, effort?: string \| null }` | `{}` | 不经对话框换成已保存的模型（`models@1` 的 `choose`），给了 `effort` 再设思考强度（`setEffort`，`null` 是回到默认）。失败回 1006 |
-| `model/use` | `{ session, name? }` | `{}` | 在这个会话的标签页里执行 `/model <name>`：没配过的模型照样经 `ui/select`、`ui/input` 问服务和密钥。不给 `name` 就是 `/model`（添加模型）。换好后照常发 `model` 通知 |
+| `model/use` | `{ session, name? }` | `{}` | 在这个会话的标签页里执行 `/model <name>`：没配过的模型照样经 `ui/select`、`ui/input` 问服务和密钥。不给 `name` 就是 `/model`（添加模型）。换好后照常发 `model` 通知。窗口现在不用它（见下面的设置页） |
+| `model/services` | `{}` | `{ services: ModelService[] }` | `models@1` 的 `services()`：保存过的服务（`id`、`name?`、`label`、`kind`、`baseURL?`、`hasKey`、`current`、`models: [{ name, current?, contextWindow?, maxTokens?, vision? }]`）。密钥不给出 |
+| `model/save` | `{ service: { id?, name?, kind, baseURL?, apiKey?, models } }` | `{ id }` | `saveService`：没有 `id` 是新加；`apiKey` 不给时沿用保存过的，空字符串删掉。改的是正在用的服务时跟着换（模型删掉了就用它的第一个），还没配置模型时用它。不对时回 1006，什么都不改 |
+| `model/forget` | `{ id }` | `{}` | `deleteService`：连同密钥删掉；正在用的不能删（1006） |
+| `model/fetch` | `{ service: { id?, kind, baseURL?, apiKey? } }` | `{ models: string[] }` | `fetchModelList`：问服务要模型列表，密钥不给时用 `id` 那个服务的。取不到回 1006 |
 | `mode/list` | `{ session }` | `{ current, modes: [{ name, description }] }` | `modes@1`；没有这个服务时 `-32601` |
 | `mode/set` | `{ session, mode }` | `{}` | `modes.set`，从下一个工具调用起生效；变化经 `mode` 通知 |
 
 模型是整个进程（工作区）共用的配置，模式按会话（`modes@1` 按调用方给实例）。
+
+设置里的"模型"页照 deepseek-harness 的 Settings → Models：服务一行一个（绿点是存了密钥，红点是没有），点开在原地改名字、协议（OpenAI-compatible、Anthropic、OpenAI）、地址、密钥、模型（上下文窗口、输出上限、能不能看图），"Fetch available models"取服务的列表勾选，Update list 才换进去；Apply 保存（出错时原因留在卡片上），Delete 在卡片上再确认一次。模型选择器只换保存过的模型，"Manage models…"打开这一页。`initialize` 的 `services.models` 说有没有这几个方法。
 
 ### 5.4 插件清单变化
 
@@ -255,7 +265,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | 1003 | 没有这一项的详情（`item/details` 的 id 不对或已经不在了） |
 | 1004 | 带不了图片：模型看不了图，或者这一行是命令 |
 | 1005 | 没有这一轮，或这一轮没有这个文件的改动（`turn/diff`） |
-| 1006 | 换模型失败（`model/choose`：没保存这个模型、思考强度不对） |
+| 1006 | 换模型、改服务失败（`model/choose`：没保存这个模型、思考强度不对；`model/save`、`model/forget`、`model/fetch`：内容不对、在用、取不到列表） |
 
 `message` 是给人看的，外壳可以直接显示。经过膜的 `PluginError` 取 `cause` 的消息（同 `tui/frontend.ts` 的 `errorText`）。
 
@@ -339,3 +349,4 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **删除会话（6d 之后的修整）：** 核心的会话管理器加了 `SessionManager.delete?(ids)`（jade-api 加可选方法，G1 的例外，同 `history`；用户 2026-12-07 选了"真删日志"而不是只从列表拿掉）。它用 `JsonlLogStore.delete`：和过期清理同一套分组，要删的会话和互相引用的子 Agent 的会话整组删掉，一组里有正在写（日志锁）、这个进程开着或别的 jade 拿着会话锁（`state/locks`）的就整组不删；删完清掉没人引用的内容文件。`jade/undo` 的快照照旧在它下次整理时跟着没了日志的会话删掉；`jade/sessions` 的索引本来就不列日志不在了的会话。只有核心自己的日志存储能删，`store@1` 换掉了时 `delete` 抛错。侧栏：会话那一行、文件夹那一行鼠标停上去有删除按钮，先问（默认选中 Cancel，说明文件夹和文件不动）；删文件夹是删掉它的全部会话（`workspaces/list` 取全部）再从侧栏拿掉。
 - **`models@1` 要在 `run()` 里取：** `jade/models` 可选地要 `ui@1`（`jade/desktop` 提供），环在 desktop 这里断开，它的 `process()` 里还没有 `models@1`；以前在 `process()` 里取，真的 `jade/models` 下每个文件夹都是 No model、图片一律被拒。现在和 `modes@1`、`undo@1` 一样取的时候再取。
 - **界面的又一轮修整：** 窗口不用系统的标题栏（`decorations: false`），最小化、最大化、关闭是窗口自己画的（`ui/Window.tsx`，直接调 `plugin:window|…` 的命令，不带 `@tauri-apps/api/window`），标题栏和侧栏顶部是拖动区域（`data-tauri-drag-region`，双击最大化）。打开会话时先显示它的标题和"加载中"，`session/open` 和第一页回来再填上；启动时侧栏的列表回来之前不显示欢迎页。会话的 info 级 `notify`、`notice`（例如"loaded instructions"）放进对话成一行淡色的字（窗口自己加的 `print` 项，id 是 `note:…`，不算进分页），不再弹提示；warning、error 和不属于会话的照旧是提示。文件夹那一行点整行展开、收起，不再显示 jade 进程的状态点（只在起不来时显示错误标记）。侧栏收起、展开有滑动动画。思考默认收起，展开用和别处一样的箭头图标。
+- **又一轮修整（启动、侧栏、设置、模型、系统提示词）：** 没有欢迎页了：第一次用也不先要求选文件夹，侧栏的工作区那块空着，第一次的列表到之前是几行闪动的占位；中间没选文件夹时是用户目录的 jade 的空白页，直接打字就在用户目录开会话（同 deepseek-harness），选中的用户目录也不列进侧栏。侧栏收起后左上角是吉祥物，指上去才变成侧栏的图标。设置分成 General、Models、Permissions、Folders、About：模型和权限模式没开会话也能改，没选文件夹时经用户目录的 jade，它闲着结束了就再起来。模型的加、改、删在 Models 页（5.3），`models@1` 加了可选的 `services`、`saveService`、`deleteService`、`fetchModelList`（jade-api 升小版本）：服务的 `id` 是类型、地址、密钥的哈希的前 12 位，密钥不出 `jade/models`；错误经 `cause` 取原因，不带宿主包的"plugin … (models@1.…)"。模型选择器不再列"not saved"、不再有经对话框的"Add a model…"。系统提示词是对话里一个能展开的 `system` 项（4.2）。对话、侧栏、审阅、轨迹、设置的滚动区都留着滚动条的位置（`scrollbar-gutter: stable`，对话两边都留，和下面的输入框仍然对齐），出不出现滚动条内容都不挪。
