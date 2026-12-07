@@ -237,6 +237,40 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
+  test("the turn item carries the files the turn changed and turn/diff gives their patch, also after resuming; untracked commands are noted", async () => {
+    const d = await desktop([
+      { tool: { name: "write_file", input: { path: "a.txt", content: "one\ntwo\n" } } },
+      { say: "written" },
+      { tool: { name: "bash", input: { command: "echo hi" } } },
+      { say: "ran" },
+    ]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "write it" });
+    const ask = await d.next((m) => m.method === "ui/select");
+    d.write({ id: ask.id, result: { value: "once" } });
+    await d.next(() => d.items(s).some((i) => i.kind === "turn" && i.changes));
+    const turn = d.items(s).find((i) => i.kind === "turn");
+    const a = { path: "a.txt", status: "added", added: 2, removed: 0 };
+    expect(turn).toMatchObject({ reason: "end", changes: [a] });
+    expect(turn.untracked).toBeUndefined();
+    expect(await d.call("turn/diff", { session: s, turn: turn.id })).toEqual({ files: [{ ...a, patch: "@@ -0,0 +1,2 @@\n+one\n+two" }] });
+    expect(await d.call("turn/diff", { session: s, turn: turn.id, path: "b.txt" })).toMatchObject({ error: { code: 1005 } });
+    expect(await d.call("turn/diff", { session: s, turn: "t9999" })).toMatchObject({ error: { code: 1005 } });
+    // 不在 git 仓库里：命令改了什么算不出来，turn 项注明（echo 不用审批）
+    await d.call("session/submit", { session: s, text: "run it" });
+    await d.next(() => d.items(s).some((i) => i.kind === "turn" && i.untracked));
+    expect(d.items(s).filter((i) => i.kind === "turn")[1].changes).toBeUndefined();
+
+    await d.call("session/close", { session: s });
+    await d.call("session/open", { resume: s });
+    const page = await d.call("session/items", { session: s, limit: 100 });
+    const turns = page.items.filter((i: { kind: string }) => i.kind === "turn");
+    expect(turns).toMatchObject([{ id: turn.id, changes: [a] }, { untracked: true }]);
+    expect(await d.call("turn/diff", { session: s, turn: turn.id, path: "a.txt" })).toEqual({ files: [{ ...a, patch: "@@ -0,0 +1,2 @@\n+one\n+two" }] });
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
   test("an image in a tool result is a thumbnail on the item; item/details gives the original", async () => {
     const d = await desktop([{ tool: { name: "read_file", input: { path: "shot.png" } } }, { say: "seen" }]);
     const png = new PNG({ width: 600, height: 400 });

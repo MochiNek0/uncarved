@@ -7,7 +7,7 @@ import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
 import type { Span, Text } from "@uncarved/jade-api";
-import type { CardBlock, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+import type { CardBlock, FileChange, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
 import { dataUrl, type Thumbnail, thumbnail } from "./thumb.ts";
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
@@ -19,7 +19,7 @@ export type Item =
   | { kind: "tool"; id: string; seq: number; toolUseId: string; name: string; call: Text; state: ToolState; result?: Text; card?: CardBlock[]; child?: string; more?: boolean }
   | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: CardBlock[]; more?: boolean }
   | { kind: "print"; id: string; after: number; text: Text; more?: boolean }
-  | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage };
+  | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage; changes?: FileChange[]; untracked?: true };
 
 type ToolItem = Extract<Item, { kind: "tool" }>;
 
@@ -157,6 +157,10 @@ export class Items {
   readonly #decidedIn = new Map<string, string[]>();
   readonly #failed = new Set<string>();
   #turnUsage: Required<Usage> | undefined;
+  /** 这一轮到目前的工具调用 */
+  #turnCalls: { toolUseId: string; name: string }[] = [];
+  /** turn 项的 id → 那一轮的工具调用：本轮改动（undo@1 的 changes）按它们找 */
+  readonly #calls = new Map<string, { toolUseId: string; name: string }[]>();
   /** 最近一轮以 error、aborted 结束：随后抛出的同一个错误前端不必再显示 */
   turnFailed = false;
 
@@ -172,6 +176,11 @@ export class Items {
   /** 调用的工具名（进度要按它找显示方式） */
   toolName(toolUseId: string): string | undefined {
     return this.#names.get(toolUseId);
+  }
+
+  /** 一轮（turn 项的 id）的工具调用；不认识这一轮时 undefined */
+  turnCalls(turnId: string): { toolUseId: string; name: string }[] | undefined {
+    return this.#calls.get(turnId);
   }
 
   /** 记下一项展开的内容，返回有没有 */
@@ -394,7 +403,11 @@ export class Items {
         if (thinking) this.#o.emit("add", { kind: "thinking", id: `k${e.seq}`, seq: e.seq, text: thinking });
         const text = textOf(d.content).trim();
         if (text) this.#o.emit("add", { kind: "assistant", id: `a${e.seq}`, seq: e.seq, text });
-        for (const b of d.content) if (b.kind === "tool_use") this.#names.set(b.id, b.name);
+        for (const b of d.content) {
+          if (b.kind !== "tool_use") continue;
+          this.#names.set(b.id, b.name);
+          this.#turnCalls.push({ toolUseId: b.id, name: b.name });
+        }
         return;
       }
       case "tool.decided":
@@ -414,6 +427,8 @@ export class Items {
         this.turnFailed = d.reason === "error" || d.reason === "aborted";
         const usage = this.#turnUsage;
         this.#turnUsage = undefined;
+        this.#calls.set(`t${e.seq}`, this.#turnCalls);
+        this.#turnCalls = [];
         this.#o.emit("add", { kind: "turn", id: `t${e.seq}`, seq: e.seq, reason: d.reason, ...(d.error ? { error: d.error } : {}), ...(usage ? { usage } : {}) });
         return;
       }

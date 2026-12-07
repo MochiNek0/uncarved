@@ -1,6 +1,6 @@
 # 设计：桌面版的协议（jade --desktop）
 
-> 状态：协议的第一版在 jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），卡片（4.3）也做了，外壳（窗口）另写。第 13 节是实现时和草案不同的地方。
+> 状态：协议的第一版在 jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），卡片（4.3）、协议补齐、本轮改动（5.5）也做了，外壳（窗口）另写。第 13 节是实现时和草案不同的地方。
 > 2026-12-07 修订（未实现）：界面以 deepseek-harness 的前端为参照——侧栏按"工作区 → 会话"、工具显示成卡片、每轮结束有"改了哪些文件"的卡片和 diff 审阅。为此加了多工作区（2.2）、卡片（4.3）、本轮改动（5.5）、附件、子 Agent 的对话、模型和模式的切换，改了 G4、G5
 >
 > 相关：[jade.md](./jade.md) 3.4（前端是插件）、4.3（插件的界面）；`apps/jade/plugins/serve`（无头、多会话，协议的起点）、`apps/jade/plugins/tui/frontend.ts`（终端界面用到的全部服务，协议要覆盖的范围）、`apps/jade/src/rpc.ts`（复用的 JSON-RPC）
@@ -88,7 +88,8 @@ type Item =
   | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: Block[]; more?: boolean }   // 插件事件（renderers.forEvent）
   | { kind: "print"; id: string; after: number; text: Text; more?: boolean }   // 命令的 ctx.print、命令返回的文字；after 是它之前最后一项的 seq
   | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage;
-      changes?: FileChange[] }        // 这一轮改了的文件（5.5），没改就没有
+      changes?: FileChange[];         // 这一轮改了的文件（5.5），没改就没有
+      untracked?: true }              // 这一轮跑过命令、又没有工作区快照：命令改的文件不在 changes 里
 ```
 
 - `id` 在一个会话里唯一，后来的更新（`item/update`）按 `id` 换掉整项。
@@ -264,7 +265,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 2. ~~`plugins/desktop`~~：已做，连同原来第 3 步的命令、补全、键、job、`session/items` 分页、`item/details`。端到端测试 `test/desktop.test.ts`（真的启动 `jade --desktop`），`ui@1` 的测试 `test/desktop-ui.test.ts`（子会话的问题带顶层会话、`$/cancel`、job）。
 3. 卡片（4.3）：jade-api 给 `ToolRenderer.result` 和 `EventRenderer.render` 的返回值加 `card`；`jade/desktop` 发 `card`、做 16 KB 的省略和 `item/details` 的完整块；内置插件的渲染器逐个加块（先 写文件 → shell → read/grep → 截图）。终端界面的测试不变。**已做**：写文件给 `diff`，`bash` 给 `terminal`，`read_file`、`grep`、`glob` 给 `code`，`web_fetch` 给 `markdown`，`todo_write` 给 `table`；结果里的图片由 `jade/desktop` 统一出 `image` 块（第 13 节）。测试 `test/desktop-items.test.ts`、`renderers-fs`、`renderers-shell`、`todo`、`web`、`desktop.test.ts`。
 4. 协议补齐：`workspaces/list`、`session/watch`、`images`（连同 `InputController.submit` 的图片参数）、`model/*`、`mode/*`、`session/attention`、`print` 的 `after`。**已做**（第 13 节）。
-5. 本轮改动（5.5）：`jade/undo` 存 after 的内容、`undo@1` 加 `changes`、`diff`；`turn` 项带 `changes`、`turn/diff`。
+5. 本轮改动（5.5）：`jade/undo` 存 after 的内容、`undo@1` 加 `changes`、`diff`；`turn` 项带 `changes`、`turn/diff`。**已做**（第 13 节）。测试 `test/undo.test.ts`、`desktop.test.ts`。
 6. 外壳（Tauri）：单会话能对话、能审批、卡片 → 多工作区侧栏和进程管理（2.2）→ 本轮改动和 diff 审阅 → 模型和模式切换、附件、子 Agent → 截图排除、打包。
 7. 内存基准：开一个工作区一个会话跑 N 轮，再开到三个工作区，采样外壳（含 WebView2 的全部进程）和每个 jade 进程的常驻内存，记进 `apps/jade/docs/benchmarks.md`，对照 G4。
 
@@ -307,3 +308,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **工具项的 `child`：** 子会话打开时 `jade/desktop` 的 `session()` 也在里面执行，记下它的父会话、`parent.eventId`（父会话里那次调用的决定所在的事件：`tool.decided` 或审批的回答）和订阅；前端据此给父会话里还在跑的那次调用加上 `child`（`item/update`）。结束了的调用从 `tool.completed` 的 `child` 来，恢复的会话、`session/items` 也有。
 - **`session/watch` 怎么跟：** 子会话还开着时先订阅，再读日志建好状态（这时不发通知），读日志期间到的通知按 `seq` 去重后接上。子会话的插件在它的 Runtime 建好之前就加入，所以刚开的子会话日志可能还是空的：开着的照样能 watch，之后的都经通知来；没开着、日志也是空的回 1001。子会话结束后订阅自动断开，watch 还在（`session/items`、`item/details` 仍可用），直到 `session/unwatch`。已经结束的子 Agent 也能 watch，只是没有通知。标签页里开着的会话不能 watch（`-32602`）。
 - **子会话里的 `user` 项：** 父会话交给子 Agent 的话（`task` 的 prompt）的 origin 是 `runtime`，在子会话的对话里也显示成 `user` 项；顶层会话里 `runtime` 的说明（例如自动续写）照旧不显示。
+- **本轮改动（5.5）：** `undo@1.changes(session, toolUseIds)` 回 `{ files, snapshot }`，不只是 `FileChange[]`：`snapshot` 说这一轮有没有工作区快照。`jade/desktop` 据此和这一轮调用过的工具（`meta.shell`）给 `turn` 项加 `untracked: true`（跑过命令、又没有快照），外壳在卡片上注明命令改的文件不在里面。路径是工作目录里的相对路径，`diff(session, toolUseIds, path)` 收同样的写法。
+- **改动怎么算：** 命令改的文件取这一轮的工作区快照（第一次跑命令之前）到结束时的快照之间变了的，行数由 `git diff-tree --numstat` 算，不读内容；结束时的快照没有（进程中途退出）时和工作区现在的样子比。只有文件工具改的按最早一次写入前、最后一次写入后的内容算（`Checkpoint.after`，新存的）。第一次跑命令之前文件工具就写过的文件，开始前的内容取那次写入之前的。这之前存的快照没有 `after`：文件之后没再变时用现在的内容，变了就不列。被 `.gitignore` 忽略、只被命令改过的文件不在里面（同 `/undo`）。
+- **`turn` 项的 `changes` 晚一步到：** `turn` 项照旧在 `turn.ended` 时发出，`jade/undo` 补拍结束时的快照在这之后（event 的 observe），所以 `changes` 算好后经 `item/update` 补上；`session/items` 的页里直接带着。算过的按会话和轮次记着。子会话（`session/watch`）的 `turn` 项不带：子 Agent 的改动算在父会话那一轮里。
+- **`turn/diff`** 只收标签页里开着的会话。`patch` 同 `diff` 块的写法（各段，不带文件头），但不限 5000 行，超过 1 MB 个字符时只给 `tooLarge`；内容里有 NUL 的算二进制（`binary`，行数是 0）。

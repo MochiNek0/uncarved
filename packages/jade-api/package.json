@@ -29,6 +29,11 @@
       "bun": "./src/rpc.ts",
       "types": "./dist/rpc.d.ts",
       "import": "./dist/rpc.js"
+    },
+    "./diff": {
+      "bun": "./src/diff.ts",
+      "types": "./dist/diff.d.ts",
+      "import": "./dist/diff.js"
     }
   },
   "files": [

@@ -7,7 +7,7 @@ import { mkdir, readdir, readFile, rm, utimes, writeFile } from "node:fs/promise
 import path from "node:path";
 import type { Block, Message } from "uncarved";
 import type { UI } from "../src/index.ts";
-import type { CommandContext, Commands } from "@uncarved/jade-api/services";
+import type { CommandContext, Commands, Undo } from "@uncarved/jade-api/services";
 import { lastTurnChanges, turnToolNames, type Checkpoint } from "../plugins/undo/checkpoint.ts";
 import { ROTATE_MS } from "../plugins/undo/snapshot.ts";
 import { MODEL, say, cleanup, scriptedHost, textOf, use } from "./scripted-ui.ts";
@@ -289,6 +289,40 @@ describe("jade/undo with shell commands from the turn's end, sub-agents and /sh"
     expect(await readFile(file("kept.txt"), "utf8")).toBe("original\n");
     expect(existsSync(file("other.txt"))).toBe(false);
     expect(await readFile(file("notes.txt"), "utf8")).toBe("mine");
+  }, 30_000);
+
+  test("undo@1 gives a turn's changed files and their content before and after it, even when they changed since", async () => {
+    const { host, shared, send, file } = await repo();
+    const undo = host.service<Undo>("undo@1")!;
+    shared.script.push(
+      // 第一轮：命令之前文件工具建的文件，命令又改了它
+      use("u1", "write_file", { path: "made.txt", content: "by tool\n" }),
+      use("u2", "bash", { command: "printf 'changed\\n' > kept.txt && printf 'x\\n' >> made.txt" }),
+      say("done"),
+      // 第二轮：只有文件工具，没有工作区快照
+      use("u3", "read_file", { path: "made.txt" }),
+      use("u4", "edit_file", { path: "made.txt", old_string: "x", new_string: "y" }),
+      say("edited"),
+    );
+    const s = await host.sessions.open();
+    await send(s, "do it");
+    await send(s, "change it");
+    // 之后用户又改了这两个文件
+    await writeFile(file("kept.txt"), "later\n");
+    await writeFile(file("made.txt"), "mine\n");
+    expect(await undo.changes!(s.id, ["u1", "u2"])).toEqual({
+      files: [
+        { path: "kept.txt", status: "modified", added: 1, removed: 1 },
+        { path: "made.txt", status: "added", added: 2, removed: 0 },
+      ],
+      snapshot: true,
+    });
+    expect(await undo.diff!(s.id, ["u1", "u2"], "kept.txt")).toEqual({ before: "original\n", after: "changed\n" });
+    expect(await undo.diff!(s.id, ["u1", "u2"], "made.txt")).toEqual({ before: null, after: "by tool\nx\n" });
+    expect(await undo.changes!(s.id, ["u3", "u4"])).toEqual({ files: [{ path: "made.txt", status: "modified", added: 1, removed: 1 }], snapshot: false });
+    expect(await undo.diff!(s.id, ["u3", "u4"], "made.txt")).toEqual({ before: "by tool\nx\n", after: "by tool\ny\n" });
+    expect(await undo.diff!(s.id, ["u3", "u4"], "kept.txt")).toBeUndefined();
+    expect(await undo.changes!(s.id, ["nothing"])).toEqual({ files: [], snapshot: false });
   }, 30_000);
 
   test("/sh is a step of its own, undone in time order with the agent's turns", async () => {

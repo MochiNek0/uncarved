@@ -11,7 +11,8 @@ import type { LogEvent, RuntimeNotice } from "uncarved";
 import type { Frontend, OpenOptions, Session, SessionManager, StartedSession, Text } from "@uncarved/jade-api";
 import { errorText, type ImageInput, InputController } from "@uncarved/jade-api/frontend";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
-import type { CardBlock, Commands, Completions, Keys, Models, Modes, Renderers, SessionIndex, Steer, Withdraw } from "@uncarved/jade-api/services";
+import { diffLines, unifiedPatch } from "@uncarved/jade-api/diff";
+import type { CardBlock, Commands, Completions, FileChange, Keys, Models, Modes, Renderers, SessionIndex, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
 import { clean, hasText, type Item, Items, itemsOf, MAX_DETAILS } from "./items.ts";
 import type { Children } from "./children.ts";
 import type { DesktopUI } from "./ui.ts";
@@ -26,6 +27,7 @@ export const NO_SESSION = 1001;
 export const HELD = 1002;
 export const NO_DETAILS = 1003;
 export const NO_IMAGES = 1004;
+export const NO_CHANGES = 1005;
 
 /** 流式输出攒这么久发一次 */
 const DELTA_FLUSH_MS = 30;
@@ -34,6 +36,8 @@ const MAX_PAGE = 500;
 /** workspaces/list 默认每个目录给这么多个会话 */
 const WORKSPACE_SESSIONS = 30;
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+/** turn/diff 里一个文件的 patch 超过这么多个字符时只给 tooLarge */
+const MAX_PATCH = 1024 * 1024;
 
 /** session/submit 的 images：[{ data, mediaType }]，base64 */
 function imagesOf(v: unknown): ImageInput[] {
@@ -76,6 +80,8 @@ export interface DesktopServices {
   index?: SessionIndex;
   steer?: Steer;
   withdraw?: Withdraw;
+  /** 同 modes：取的时候再取，desktop 的 process() 里还拿不到 */
+  undo?: () => Undo | undefined;
 }
 
 /** 一个会话发给外壳的对话：标签页里的会话，或者被 session/watch 的子会话 */
@@ -136,6 +142,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
   }
   const { cwd, home, ui, children, commands, renderers, models, completions, keys, index, steer, withdraw } = services;
   const modes = services.modes?.();
+  const undo = services.undo?.();
   const stdin: NodeJS.ReadableStream = streams.io?.stdin ?? process.stdin;
   const stdout = streams.io?.stdout ?? process.stdout;
 
@@ -196,14 +203,60 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     rpc.notify(op === "add" ? "item/add" : "item/update", { session: feed.id, item });
   };
 
-  const newItems = (tab: () => Tab) =>
-    new Items({
+  // ---------- 本轮改动（desktop.md 5.5） ----------
+
+  /** 算过的本轮改动：会话 id:turn 项的 id → 改了的文件，命令改的有没有算进去 */
+  const turnChanges = new Map<string, Promise<{ changes?: FileChange[]; untracked?: true } | undefined>>();
+
+  /** 一轮的改动（items 是认识这一轮的那份对话项）；没有 undo@1 或这一轮没有工具调用时 undefined */
+  const changesOf = (s: Session, items: Items, turnId: string) => {
+    const calls = items.turnCalls(turnId);
+    if (!undo?.changes || !calls?.length) return undefined;
+    const key = `${s.id}:${turnId}`;
+    let found = turnChanges.get(key);
+    if (!found) {
+      found = undo
+        .changes(s.id, calls.map((c) => c.toolUseId))
+        .then(({ files, snapshot }) => {
+          // 没有工作区快照时命令改的文件算不出来：卡片上注明（同 /undo）
+          const untracked = !snapshot && calls.some((c) => s.tool(c.name)?.meta?.shell !== undefined);
+          return { ...(files.length ? { changes: files } : {}), ...(untracked ? { untracked: true as const } : {}) };
+        })
+        .catch(() => undefined);
+      turnChanges.set(key, found);
+    }
+    return found;
+  };
+
+  /** turn 项带上这一轮的改动 */
+  const withChanges = async (s: Session, items: Items, item: Item): Promise<Item> => {
+    if (item.kind !== "turn") return item;
+    const found = await changesOf(s, items, item.id);
+    return found && (found.changes || found.untracked) ? { ...item, ...found } : item;
+  };
+
+  const newItems = (tab: () => Tab) => {
+    const items: Items = new Items({
       cwd,
       renderers,
       live: true,
-      emit: (op, item) => send(tab(), op, item),
+      emit: (op, item) => {
+        const t = tab();
+        send(t, op, item);
+        // 一轮结束：jade/undo 补拍结束时的快照是在这之后（event 的 observe），等它排上再算
+        if (op === "add" && item.kind === "turn" && undo?.changes) {
+          const s = t.s;
+          setTimeout(() => {
+            void withChanges(s, items, item).then((next) => {
+              if (next !== item && t.s === s && !t.closed) send(t, "update", next);
+            });
+          }, 0);
+        }
+      },
       warn: (message) => print(tab(), { text: `[warning] ${message}`, style: "warn" }),
     });
+    return items;
+  };
 
   /** 会话的一条运行时通知：日志事件换成对话项，流式输出攒一下再发，工具进度换成一行；warn 显示 hook 的错误和警告 */
   const notice = (feed: Feed, n: RuntimeNotice, warn?: (text: Text) => void) => {
@@ -319,10 +372,10 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
   };
 
   /** session/items、item/details 的会话：开着的标签页，或者被 watch 的子会话 */
-  const sourceOf = (p: Record<string, unknown>): { feed: Feed; history: () => Promise<LogEvent[]>; child: boolean } => {
+  const sourceOf = (p: Record<string, unknown>): { feed: Feed; history: () => Promise<LogEvent[]>; child: boolean; session?: Session } => {
     const id = str(p, "session");
     const tab = tabs.get(id);
-    if (tab) return { feed: tab, history: () => tab.s.history(), child: false };
+    if (tab) return { feed: tab, history: () => tab.s.history(), child: false, session: tab.s };
     const w = watches.get(id);
     if (w && readLog) return { feed: w, history: () => readLog(id), child: true };
     throw new RpcFailure(NO_SESSION, `no open or watched session ${id}`);
@@ -555,9 +608,12 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const src = sourceOf(p);
         const limit = typeof p.limit === "number" && p.limit > 0 ? Math.min(Math.floor(p.limit), MAX_PAGE) : 100;
         const before = typeof p.before === "number" ? p.before : Infinity;
-        const { items } = itemsOf(await src.history(), { cwd, renderers, child: src.child, warn: () => {} });
+        const { items, details } = itemsOf(await src.history(), { cwd, renderers, child: src.child, warn: () => {} });
         const older = items.filter((i) => "seq" in i && i.seq < before);
-        return { items: older.slice(-limit), more: older.length > limit };
+        const page = older.slice(-limit);
+        // 子会话的改动算在父会话那一轮里，它自己的 turn 项不带
+        const s = src.session;
+        return { items: s ? await Promise.all(page.map((i) => withChanges(s, details, i))) : page, more: older.length > limit };
       }
       case "item/details": {
         const src = sourceOf(p);
@@ -568,6 +624,32 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         if (found?.images) found = itemsOf(await src.history(), { cwd, renderers, child: src.child, warn: () => {}, originals: true }).details.details(id) ?? found;
         if (found === undefined) throw new RpcFailure(NO_DETAILS, `no details for ${id}`);
         return { ...(found.details !== undefined ? { details: clip(found.details) } : {}), ...(found.card ? { card: clipCard(found.card) } : {}) };
+      }
+
+      case "turn/diff": {
+        const tab = tabOf(p);
+        const turn = str(p, "turn");
+        if (!undo?.changes || !undo.diff) throw new RpcFailure(NOT_FOUND, "turn/diff needs the jade/undo plugin, which is not enabled");
+        const only = p.path === undefined ? undefined : str(p, "path");
+        // 标签页的对话项只认识打开之后的轮次：更早的从日志重新算
+        let items = tab.items;
+        if (!items.turnCalls(turn)) items = itemsOf(await tab.s.history(), { cwd, renderers, warn: () => {} }).details;
+        const calls = items.turnCalls(turn);
+        const changes = (await changesOf(tab.s, items, turn))?.changes?.filter((f) => only === undefined || f.path === only) ?? [];
+        if (!calls || changes.length === 0) throw new RpcFailure(NO_CHANGES, only === undefined ? `turn ${turn} changed no files` : `turn ${turn} did not change ${only}`);
+        const ids = calls.map((c) => c.toolUseId);
+        const files = [];
+        for (const f of changes) {
+          const d = await undo.diff(tab.s.id, ids, f.path);
+          if (!d) continue;
+          if (d.before?.includes("\0") || d.after?.includes("\0")) {
+            files.push({ ...f, binary: true });
+            continue;
+          }
+          const patch = unifiedPatch(diffLines(d.before ?? "", d.after ?? ""), Infinity);
+          files.push(patch.length > MAX_PATCH ? { ...f, tooLarge: true } : { ...f, patch });
+        }
+        return { files };
       }
 
       case "session/submit": {

@@ -16,9 +16,10 @@ import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { definePlugin, type UI } from "@uncarved/jade-api";
-import type { Commands, Prompts, Undo } from "@uncarved/jade-api/services";
+import { diffLines, diffStats } from "@uncarved/jade-api/diff";
+import type { Commands, FileChange, Prompts, Undo } from "@uncarved/jade-api/services";
 import { Checkpoints, lastTurnChanges, safe, sha256, turnToolNames, type Checkpoint } from "./checkpoint.ts";
-import { packAt, REPO_FILE, snapshotsAt, type Change, type Snapshot, type Snapshots } from "./snapshot.ts";
+import { packAt, REPO_FILE, snapshotsAt, type Change, type Changed, type Snapshot, type Snapshots } from "./snapshot.ts";
 import { dim, ok } from "./style.ts";
 
 /** 没有工作区快照（不在 git 仓库里、配置关掉了）时，shell 命令改了什么无从得知，撤销不了；这一轮跑过时提醒一句 */
@@ -124,6 +125,16 @@ async function tidy(home: string, signal: AbortSignal): Promise<void> {
   }
 }
 
+/** 一轮改了的一个文件（undo@1 的 changes、diff） */
+interface TurnFile {
+  /** 绝对路径 */
+  full: string;
+  before: () => Promise<string | null>;
+  after: () => Promise<string | null | undefined>;
+  /** 只是命令改的：git 算好了行数，不用读内容 */
+  counted?: Changed;
+}
+
 /** 文件现在的内容；不存在时 null */
 async function contentOf(file: string): Promise<string | null> {
   try {
@@ -140,7 +151,67 @@ export default definePlugin({
     const cwd = realPath(ctx.cwd);
     const tidying = tidy(ctx.home, ctx.signal).catch(() => {});
     void ctx.effect(() => () => tidying);
+    /**
+     * 一轮（这些调用）改了的文件：键是 same(路径)。命令改的（工作区快照之间变了的）行数由 git 算好；
+     * 写文件的工具改的按它最早一次写入前、最后一次写入后的内容算。after 是 undefined：旧的快照没存写入后的内容，文件之后又变了，算不出来
+     */
+    const turnFiles = async (session: string, toolUseIds: readonly string[]) => {
+      await closing.get(session);
+      const ids = new Set(toolUseIds);
+      const mine = (x: { toolUseId: string; via?: string }) => ids.has(x.via ?? x.toolUseId);
+      const snapshots = snapshotsOf(ctx.home, session, ctx.cwd);
+      const snap = (await snapshots.list()).find((s) => s.label === undefined && mine(s));
+      const range = snap ? await snapshots.between(snap).catch(() => undefined) : undefined;
+      const files = new Map<string, TurnFile>();
+      for (const c of range?.files ?? []) {
+        files.set(same(c.path), { full: c.path, before: () => snapshots.read(snap!.tree, c.path), after: () => snapshots.read(range!.end, c.path), counted: c });
+      }
+      /** 文件 → 这一轮第一次、最后一次写入 */
+      const first = new Map<string, Checkpoint>();
+      const last = new Map<string, Checkpoint>();
+      for (const cp of (await checkpoints.list(session)).filter(mine).reverse()) {
+        const k = same(cp.path);
+        if (!first.has(k)) first.set(k, cp);
+        last.set(k, cp);
+      }
+      for (const [k, cp] of first) {
+        const known = files.get(k);
+        if (known) {
+          // 第一次跑命令之前文件工具就写过：这一轮开始前的内容是那次写入之前的
+          if (snap && cp.at < snap.at) files.set(k, { full: known.full, before: async () => cp.before, after: known.after });
+          continue;
+        }
+        const end = last.get(k)!;
+        const after = async () => (end.after !== undefined ? end.after : (await checkpoints.unchangedSince(end)) ? contentOf(end.path) : undefined);
+        files.set(k, { full: cp.path, before: async () => cp.before, after });
+      }
+      return { files, snapshot: range !== undefined };
+    };
     ctx.provide("undo@1", {
+      async changes(session, toolUseIds) {
+        const { files, snapshot } = await turnFiles(session, toolUseIds);
+        const out: FileChange[] = [];
+        for (const f of files.values()) {
+          const shown = shownName(f.full);
+          if (f.counted) {
+            out.push({ path: shown, status: f.counted.status, added: f.counted.added, removed: f.counted.removed });
+            continue;
+          }
+          const [before, after] = [await f.before(), await f.after()];
+          if (after === undefined || before === after) continue;
+          const binary = before?.includes("\0") || after?.includes("\0");
+          const { added, removed } = binary ? { added: 0, removed: 0 } : diffStats(diffLines(before ?? "", after ?? ""));
+          out.push({ path: shown, status: before === null ? "added" : after === null ? "deleted" : "modified", added, removed });
+        }
+        return { files: out.sort((a, b) => a.path.localeCompare(b.path)), snapshot };
+      },
+      async diff(session, toolUseIds, file) {
+        const { files } = await turnFiles(session, toolUseIds);
+        const f = [...files.values()].find((x) => shownName(x.full) === file);
+        if (!f) return undefined;
+        const [before, after] = [await f.before(), await f.after()];
+        return after === undefined || before === after ? undefined : { before, after };
+      },
       async track(session, label, fn) {
         if (ctx.config.shell === false) return fn();
         const snapshots = snapshotsOf(ctx.home, session, ctx.cwd);
@@ -374,7 +445,7 @@ export default definePlugin({
         // 内容没变（例如同样的内容重复写入）不算修改
         if (after === snap.before) return;
         const { root, via } = link();
-        await checkpoints.save(root, { toolUseId: out.call.toolUseId, ...snap, afterHash: sha256(after ?? ""), ...(via ? { via } : {}) });
+        await checkpoints.save(root, { toolUseId: out.call.toolUseId, ...snap, afterHash: sha256(after ?? ""), after, ...(via ? { via } : {}) });
       },
     });
     // 被拒绝、被中断的调用不经过 tool.after：一轮结束时还留着的都不会再用到，不然整个文件的内容一直占着内存

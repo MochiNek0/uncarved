@@ -39,6 +39,16 @@ export interface Change {
   added: boolean;
 }
 
+/** 两张快照之间变了的一个文件，行数由 git 算（二进制文件是 0） */
+export interface Changed {
+  /** 绝对路径 */
+  path: string;
+  status: "added" | "modified" | "deleted";
+  added: number;
+  removed: number;
+  binary: boolean;
+}
+
 const FILE = "snapshots.json";
 /** 影子仓库里松散的对象（一个对象一个文件）到这么多个时打包 */
 const PACK_AT = 500;
@@ -212,6 +222,53 @@ export class Snapshots {
     for (let i = 0; i < back.length; i += CHUNK) {
       await git(["--literal-pathspecs", "checkout", tree, "--", ...back.slice(i, i + CHUNK)], { cwd: r.root, env: r.env });
     }
+  }
+
+  /**
+   * 这张快照到这一轮结束（after；没有时是工作区现在的样子，end 是它的 tree）之间变了的文件和行数：桌面版的本轮改动用。
+   * 和 changes 不同，有 after 时不用再拍一张
+   */
+  between(snap: Pick<Snapshot, "tree" | "after">): Promise<{ files: Changed[]; end: string } | undefined> {
+    return this.#serial(async () => {
+      const r = await this.#prepare();
+      const end = snap.after ?? (await this.#take());
+      if (!r || !end) return undefined;
+      if (end === snap.tree) return { files: [], end };
+      const diff = (how: string) => git(["diff-tree", "-r", "--no-renames", "-z", how, snap.tree, end], { cwd: r.root, env: r.env });
+      const status = (await diff("--name-status")).split("\0");
+      const kinds = new Map<string, string>();
+      for (let i = 0; i + 1 < status.length; i += 2) kinds.set(status[i + 1]!, status[i]!);
+      const files: Changed[] = [];
+      // --numstat -z：每个文件一段 "新增\t删除\t路径"，二进制文件的行数是 "-"
+      for (const row of (await diff("--numstat")).split("\0")) {
+        const m = /^(-|\d+)\t(-|\d+)\t(.*)$/s.exec(row);
+        if (!m) continue;
+        const kind = kinds.get(m[3]!);
+        const binary = m[1] === "-";
+        files.push({
+          path: path.join(r.root, m[3]!),
+          status: kind === "A" ? "added" : kind === "D" ? "deleted" : "modified",
+          added: binary ? 0 : Number(m[1]),
+          removed: binary ? 0 : Number(m[2]),
+          binary,
+        });
+      }
+      return { files, end };
+    });
+  }
+
+  /** 文件（绝对路径）在快照 tree 里的内容；不在里面时 null */
+  read(tree: string, file: string): Promise<string | null> {
+    return this.#serial(async () => {
+      const r = await this.#prepare();
+      if (!r) return null;
+      const rel = path.relative(r.root, file).split(path.sep).join("/");
+      try {
+        return await git(["cat-file", "blob", `${tree}:${rel}`], { cwd: r.root, env: r.env });
+      } catch {
+        return null;
+      }
+    });
   }
 
   /** 本会话记下的快照，最新的在前 */
