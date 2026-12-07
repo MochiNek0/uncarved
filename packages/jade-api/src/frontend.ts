@@ -57,6 +57,18 @@ export interface InputOptions {
 /** submit 怎么处理了这一行 */
 export type Submitted = "command" | "steer" | "queued" | "sent";
 
+/** 和消息一起发的图片（粘贴、拖进来的），base64 */
+export interface ImageInput {
+  data: string;
+  mediaType: string;
+}
+
+/** 排着队的一条输入 */
+interface Queued {
+  text: string;
+  images?: readonly ImageInput[];
+}
+
 /** 第二次中断算作"再按一次"的时间窗口 */
 const SECOND_INTERRUPT_MS = 3000;
 /** stop 最多等正在做的事这么久 */
@@ -83,7 +95,7 @@ const plural = (n: number, one: string, many: string) => (n > 1 ? many : one);
 export class InputController {
   readonly #o: InputOptions;
   /** 等待执行的输入：运行中提交的消息和需要独占会话的命令排在这里，按顺序执行 */
-  readonly #queue: string[] = [];
+  readonly #queue: Queued[] = [];
   #running = false;
   #work: Promise<void> | undefined;
   #interruptedAt = 0;
@@ -153,7 +165,7 @@ export class InputController {
   }
 
   #showQueued(): void {
-    this.#o.view.queued([...this.#pending(), ...this.#queue]);
+    this.#o.view.queued([...this.#pending(), ...this.#queue.map((q) => q.text)]);
   }
 
   // ---------- 执行 ----------
@@ -193,12 +205,15 @@ export class InputController {
   }
 
   /** 发一条用户消息，跑到会话空闲（包括插件排在这一轮之后的工作） */
-  async #say(text: string): Promise<void> {
+  async #say(text: string, images: readonly ImageInput[] = []): Promise<void> {
     const s = this.#o.session();
     if (!s) return this.#o.view.log(error("[error] there is no open session. Use /clear or /resume to continue."));
     this.#o.view.busy(undefined);
     this.#o.view.busy("Working");
-    const content: Block[] = [{ kind: "text", text, origin: { by: "user" }, trust: "trusted" }];
+    const content: Block[] = [
+      ...(text || images.length === 0 ? [{ kind: "text" as const, text, origin: { by: "user" as const }, trust: "trusted" as const }] : []),
+      ...images.map((i) => ({ kind: "image" as const, source: { type: "base64", media_type: i.mediaType, data: i.data }, origin: { by: "user" as const }, trust: "trusted" as const })),
+    ];
     await this.guard(async () => {
       await s.send({ kind: "message", content });
       await s.idle();
@@ -248,14 +263,18 @@ export class InputController {
     return true;
   }
 
-  /** 用户提交了一行（终端里按回车） */
-  submit(text: string): Submitted {
+  /**
+   * 用户提交了一行（终端里按回车）。images 是和这条消息一起发的图片：带图片的消息不交给 jade/steer（它只收文字），
+   * 运行中时排队；带图片的是命令时抛错
+   */
+  submit(text: string, images: readonly ImageInput[] = []): Submitted {
     if (this.#stopping) return "queued";
     // 命令的简写（例如 jade/shell 的 !<命令> 就是 /sh <命令>）
     const short = [...text][0];
     const byPrefix = short === undefined ? undefined : this.#o.commands.byPrefix(short);
     if (byPrefix && text.slice(short!.length).trim()) text = `/${byPrefix.command.name} ${text.slice(short!.length).trim()}`;
     const name = commandName(text);
+    if (name !== undefined && images.length > 0) throw new Error("images can only be sent with a message, not with a command");
     if (name !== undefined && this.#instant(name)) {
       // 不碰会话的命令运行中也直接执行
       this.#o.view.echo(text);
@@ -266,13 +285,13 @@ export class InputController {
     }
     // 模型正在工作、前面也没有别的在排队：这句话在下一次请求模型时就交给它（jade/steer），不等这一轮结束。
     // 命令、已经有东西在排队时照旧排队，先后顺序不变
-    if (this.#running && name === undefined && this.#queue.length === 0 && this.#push(text)) {
+    if (this.#running && name === undefined && images.length === 0 && this.#queue.length === 0 && this.#push(text)) {
       this.#showQueued();
       // 没赶上这一轮的，等正在做的事做完再发（那时不一定是 pump 在跑，例如刚恢复会话）
       void this.#work?.catch(() => {}).then(() => this.#pump());
       return "steer";
     }
-    this.#queue.push(text);
+    this.#queue.push(images.length > 0 ? { text, images } : { text });
     const running = this.#running;
     if (running) this.#showQueued();
     void this.#pump();
@@ -285,11 +304,11 @@ export class InputController {
     await this.#occupy(async () => {
       for (;;) {
         // 中途说的话没赶上这一轮（模型没有再被请求就结束了）：当普通消息发，排在后来排队的前面
-        this.#queue.unshift(...this.#take());
+        this.#queue.unshift(...this.#take().map((text) => ({ text })));
         if (this.#queue.length === 0 || this.#stopping) break;
         if (this.#interruptPending) this.#interruptedAt = Date.now();
         this.#interruptPending = false;
-        const text = this.#queue.shift()!;
+        const { text, images } = this.#queue.shift()!;
         this.#showQueued();
         this.#o.view.echo(text);
         if (commandName(text) !== undefined) {
@@ -299,7 +318,7 @@ export class InputController {
             exit = true;
             return;
           }
-        } else await this.#say(text);
+        } else await this.#say(text, images);
       }
     });
     if (exit) this.#o.exit();
@@ -339,12 +358,12 @@ export class InputController {
     }
   }
 
-  /** 排队的消息不再自动发送，放回输入框（在已经输入的内容前面，一条一行）；没有可放回的返回 false */
+  /** 排队的消息不再自动发送，放回输入框（在已经输入的内容前面，一条一行；图片放不回去，丢掉）；没有可放回的返回 false */
   takeBack(): boolean {
     const draft = this.#o.view.draft;
     if (!draft || this.#queue.length + this.#pending().length === 0) return false;
     const typed = draft.text();
-    draft.set([...this.#take(), ...this.#queue.splice(0), ...(typed.trim() ? [typed] : [])].join("\n"));
+    draft.set([...this.#take(), ...this.#queue.splice(0).map((q) => q.text), ...(typed.trim() ? [typed] : [])].join("\n"));
     this.#showQueued();
     return true;
   }

@@ -9,9 +9,9 @@ import { readFileSync } from "node:fs";
 import { format } from "node:util";
 import type { LogEvent, RuntimeNotice } from "uncarved";
 import type { Frontend, OpenOptions, Session, SessionManager, StartedSession, Text } from "@uncarved/jade-api";
-import { errorText, InputController } from "@uncarved/jade-api/frontend";
+import { errorText, type ImageInput, InputController } from "@uncarved/jade-api/frontend";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
-import type { CardBlock, Commands, Completions, Keys, Models, Renderers, SessionIndex, Steer, Withdraw } from "@uncarved/jade-api/services";
+import type { CardBlock, Commands, Completions, Keys, Models, Modes, Renderers, SessionIndex, Steer, Withdraw } from "@uncarved/jade-api/services";
 import { clean, hasText, type Item, Items, itemsOf, MAX_DETAILS } from "./items.ts";
 import type { DesktopUI } from "./ui.ts";
 
@@ -24,11 +24,27 @@ export const NOT_INITIALIZED = -32002;
 export const NO_SESSION = 1001;
 export const HELD = 1002;
 export const NO_DETAILS = 1003;
+export const NO_IMAGES = 1004;
 
 /** 流式输出攒这么久发一次 */
 const DELTA_FLUSH_MS = 30;
 /** session/items 一页最多这么多项 */
 const MAX_PAGE = 500;
+/** workspaces/list 默认每个目录给这么多个会话 */
+const WORKSPACE_SESSIONS = 30;
+const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+
+/** session/submit 的 images：[{ data, mediaType }]，base64 */
+function imagesOf(v: unknown): ImageInput[] {
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) throw new RpcFailure(BAD_PARAMS, `"images" must be a list`);
+  return v.map((i, n) => {
+    const { data, mediaType } = obj(i);
+    if (typeof data !== "string" || !data) throw new RpcFailure(BAD_PARAMS, `"images[${n}].data" must be base64`);
+    if (typeof mediaType !== "string" || !IMAGE_TYPES.has(mediaType)) throw new RpcFailure(BAD_PARAMS, `"images[${n}].mediaType" must be one of ${[...IMAGE_TYPES].join(", ")}`);
+    return { data, mediaType };
+  });
+}
 
 const USAGE = `usage: jade --desktop
 
@@ -51,6 +67,8 @@ export interface DesktopServices {
   commands: Commands;
   renderers: Renderers;
   models?: Models;
+  /** 取的时候再取：desktop、modes、approval 的可选依赖成环，desktop 的 process() 里还拿不到 */
+  modes?: () => Modes | undefined;
   completions?: Completions;
   keys?: Keys;
   index?: SessionIndex;
@@ -70,6 +88,8 @@ interface Tab {
   delta: { kind: "text" | "thinking"; text: string } | undefined;
   timer: ReturnType<typeof setTimeout> | undefined;
   printed: number;
+  /** 最后一个日志事件的 seq：命令的输出（print）记着它，外壳据此放在对的位置 */
+  lastSeq: number;
   closed: boolean;
 }
 
@@ -103,6 +123,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     return 1;
   }
   const { cwd, home, ui, commands, renderers, models, completions, keys, index, steer, withdraw } = services;
+  const modes = services.modes?.();
   const stdin: NodeJS.ReadableStream = streams.io?.stdin ?? process.stdin;
   const stdout = streams.io?.stdout ?? process.stdout;
 
@@ -148,7 +169,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
   const print = (tab: Tab, text: Text, details?: Text) => {
     const id = `p${++tab.printed}`;
     const more = tab.items.keep(id, details);
-    const item: Item = { kind: "print", id, text: clean(text), ...(more ? { more } : {}) };
+    const item: Item = { kind: "print", id, after: tab.lastSeq, text: clean(text), ...(more ? { more } : {}) };
     rpc.notify("item/add", { session: tab.s.id, item });
   };
 
@@ -176,6 +197,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       switch (n.type) {
         case "event":
           flushIfOther(tab, n.event);
+          tab.lastSeq = n.event.seq;
           tab.items.event(n.event as LogEvent);
           return;
         case "delta": {
@@ -239,6 +261,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       ui.forget(prev.id);
       t.s = next;
       t.items = newItems(tab);
+      t.lastSeq = next.state.lastSeq;
       t.off = listen(t);
       t.closed = false;
       tabs.set(next.id, t);
@@ -304,6 +327,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       delta: undefined,
       timer: undefined,
       printed: 0,
+      lastSeq: s.state.lastSeq,
       closed: false,
     };
     tab.input = new InputController({
@@ -377,10 +401,17 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           home,
           ...(branch ? { branch } : {}),
           ...(current ? { model: { kind: current.kind, model: current.model, contextWindow: current.contextWindow } } : {}),
-          services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined },
+          ...(modes ? { mode: modes.current() } : {}),
+          services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined },
         };
       }
 
+      case "workspaces/list": {
+        if (!index?.all) throw new RpcFailure(NOT_FOUND, "workspaces/list needs the jade/sessions plugin, which is not enabled");
+        const limit = typeof p.limit === "number" && p.limit > 0 ? Math.floor(p.limit) : WORKSPACE_SESSIONS;
+        const workspaces = (await index.all()).map((w) => ({ cwd: w.cwd, sessions: w.sessions.slice(0, limit), more: w.sessions.length > limit }));
+        return { workspaces };
+      }
       case "session/list": {
         if (!index) throw new RpcFailure(NOT_FOUND, "session/list needs the jade/sessions plugin, which is not enabled");
         const limit = typeof p.limit === "number" && p.limit > 0 ? Math.floor(p.limit) : undefined;
@@ -436,9 +467,15 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
 
       case "session/submit": {
         const tab = tabOf(p);
-        if (typeof p.text !== "string" || !p.text.trim()) throw new RpcFailure(BAD_PARAMS, `"text" must be a non-empty string`);
+        const images = imagesOf(p.images);
+        if (typeof p.text !== "string" || (!p.text.trim() && images.length === 0)) throw new RpcFailure(BAD_PARAMS, `"text" must be a non-empty string`);
+        if (images.length > 0 && models?.current()?.vision !== true) throw new RpcFailure(NO_IMAGES, "the current model cannot see images");
         if (tab.s.state.held) throw new RpcFailure(HELD, "the plugins changed since this session was last used; answer session/plugins first");
-        return { as: tab.input.submit(p.text) };
+        try {
+          return { as: tab.input.submit(p.text, images) };
+        } catch (e) {
+          throw new RpcFailure(NO_IMAGES, errorText(e));
+        }
       }
       case "session/abort": {
         tabOf(p).input.interrupt();
@@ -485,6 +522,35 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         if (output === undefined) throw new RpcFailure(NO_DETAILS, `no job ${p.job}`);
         return { output };
       }
+
+      // 模型是整个进程（工作区）共用的配置
+      case "model/options": {
+        if (!models) throw new RpcFailure(NOT_FOUND, "model/options needs the jade/models plugin, which is not enabled");
+        // list() 要联网：外壳打开选择器时才取
+        const [saved, available] = await Promise.all([models.saved?.().catch(() => []) ?? [], models.list().catch(() => [])]);
+        const current = models.current();
+        return { ...(current ? { current: current.model } : {}), saved, available };
+      }
+      case "model/use": {
+        const tab = tabOf(p);
+        if (!commands.get("model")) throw new RpcFailure(NOT_FOUND, "there is no /model command");
+        const name = p.name === undefined ? "" : str(p, "name").trim();
+        // 和在这个标签页里打 /model 一样：没配过的模型经 ui/select、ui/input 问服务和密钥
+        tab.input.submit(name ? `/model ${name}` : "/model");
+        return {};
+      }
+      // 权限模式也是整个进程共用的（jade/modes 记在 approval@1 上）
+      case "mode/list": {
+        if (!modes) throw new RpcFailure(NOT_FOUND, "mode/list needs the jade/modes plugin, which is not enabled");
+        return { current: modes.current(), modes: modes.list() };
+      }
+      case "mode/set": {
+        if (!modes) throw new RpcFailure(NOT_FOUND, "mode/set needs the jade/modes plugin, which is not enabled");
+        const mode = str(p, "mode");
+        if (!modes.list().some((m) => m.name === mode)) throw new RpcFailure(BAD_PARAMS, `unknown mode ${mode}`);
+        modes.set(mode);
+        return {};
+      }
       default:
         throw new RpcFailure(NOT_FOUND, `unknown method ${method}`);
     }
@@ -494,6 +560,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     const c = models.current();
     rpc.notify("model", c ? { model: { kind: c.kind, model: c.model, contextWindow: c.contextWindow } } : {});
   });
+  const offMode = modes?.subscribe((mode) => rpc.notify("mode", { mode }));
 
   let interrupted = false;
   const ended = new Promise<void>((resolve) => {
@@ -518,6 +585,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     rpc.close(new Error("the desktop app closed the connection"));
     ui.detach();
     offModel?.();
+    offMode?.();
     for (const tab of [...tabs.values()]) await closeTab(tab).catch(() => {});
   } finally {
     console.log = saved.log;

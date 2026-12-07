@@ -375,6 +375,8 @@ export interface SessionSummary {
 export interface SessionIndex {
   /** cwd 里的会话，最近用过的在前（jade --continue 取第一个） */
   list(cwd: string): Promise<SessionSummary[]>;
+  /** 全部目录的会话，按目录分组：最近用过的目录在前，每组里最近用过的会话在前（桌面版的侧栏） */
+  all?(): Promise<{ cwd: string; sessions: SessionSummary[] }[]>;
 }
 
 // ---------- shell@1（jade/shell） ----------

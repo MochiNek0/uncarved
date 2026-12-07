@@ -36,7 +36,7 @@ const provider = {
 };
 export default { process(ctx) {
   ctx.provide("provider@1", provider);
-  ctx.provide("models@1", { current: () => ({ kind: "scripted", model: "s1", via: "a script", contextWindow: 1000 }), complete: provider.complete, list: async () => [] });
+  ctx.provide("models@1", { current: () => ({ kind: "scripted", model: "s1", via: "a script", contextWindow: 1000, vision: true }), complete: provider.complete, list: async () => [] });
 } };`;
 
 type Step = { say: string; delay?: number } | { tool: { name: string; input: unknown }; delay?: number };
@@ -156,7 +156,9 @@ describe("jade --desktop", () => {
     expect((ask.params!.options as { value: string }[]).map((o) => o.value)).toContain("once");
     const awaiting = d.items(s).find((i) => i.kind === "tool");
     expect(awaiting).toMatchObject({ name: "write_file", state: "awaiting" });
+    expect(await d.next((m) => m.method === "session/attention")).toMatchObject({ params: { session: s, waiting: true } });
     d.write({ id: ask.id, result: { value: "once" } });
+    await d.next((m) => m.method === "session/attention" && m.params?.waiting === false);
     await d.turnEnded(s);
     // 卡片里是这次写入的 diff
     expect(d.items(s).find((i) => i.kind === "tool")).toMatchObject({ state: "done", card: [{ type: "diff", path: "a.txt", added: 1, removed: 0, patch: "@@ -0,0 +1,1 @@\n+hi" }] });
@@ -189,6 +191,8 @@ describe("jade --desktop", () => {
     await d.next(() => d.items(s).filter((i) => i.kind === "print").length >= 2);
     const printed = d.items(s).filter((i) => i.kind === "print");
     expect(printed[0].text).toEqual({ text: "› /cost", style: "dim" });
+    // after：它之前最后一个日志事件，外壳按它把命令的输出插在对的位置
+    expect(typeof printed[0].after).toBe("number");
     await d.call("session/submit", { session: s, text: "/nope" });
     await d.next(() => d.items(s).some((i) => i.kind === "print" && JSON.stringify(i.text).includes("unknown command /nope")));
     d.end();
@@ -244,6 +248,49 @@ describe("jade --desktop", () => {
     expect([thumb.width, thumb.height]).toEqual([256, 171]);
     const { card } = await d.call("item/details", { session: s, id: tool.id });
     expect(card).toEqual([{ type: "image", ref: `data:image/png;base64,${original.toString("base64")}` }]);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("workspaces/list gives the session index grouped by directory", async () => {
+    const d = await desktop([{ say: "hello" }]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "hi" });
+    await d.turnEnded(s);
+    const { workspaces } = await d.call("workspaces/list", { limit: 5 });
+    expect(workspaces).toHaveLength(1);
+    expect(workspaces[0]).toMatchObject({ cwd: d.cwd, more: false, sessions: [{ id: s, title: "hi" }] });
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("the permission mode and the model can be read and changed; changes are notified", async () => {
+    const d = await desktop([]);
+    const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
+    expect(info).toMatchObject({ mode: "ask", services: { modes: true } });
+    const { modes, current } = await d.call("mode/list", {});
+    expect(current).toBe("ask");
+    expect(modes.map((m: { name: string }) => m.name)).toContain("auto");
+    expect(await d.call("mode/set", { mode: "auto" })).toEqual({});
+    expect((await d.next((m) => m.method === "mode")).params).toEqual({ mode: "auto" });
+    expect(await d.call("mode/set", { mode: "nope" })).toMatchObject({ error: { code: -32602 } });
+    expect(await d.call("model/options")).toEqual({ current: "s1", saved: [], available: [] });
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("images are sent with a message and shown as thumbnails on the user's item; not with a command", async () => {
+    const d = await desktop([{ say: "nice" }]);
+    const s = await opened(d);
+    const png = new PNG({ width: 4, height: 4 });
+    png.data.fill(255);
+    const data = PNG.sync.write(png).toString("base64");
+    expect(await d.call("session/submit", { session: s, text: "see", images: [{ data, mediaType: "image/png" }] })).toEqual({ as: "sent" });
+    await d.turnEnded(s);
+    const user = d.items(s).find((i) => i.kind === "user");
+    expect(user).toMatchObject({ text: "see", more: true, card: [{ type: "image", ref: `data:image/png;base64,${data}`, width: 4, height: 4 }] });
+    expect(await d.call("session/submit", { session: s, text: "/cost", images: [{ data, mediaType: "image/png" }] })).toMatchObject({ error: { code: 1004 } });
+    expect(await d.call("session/submit", { session: s, text: "x", images: [{ data, mediaType: "text/plain" }] })).toMatchObject({ error: { code: -32602 } });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

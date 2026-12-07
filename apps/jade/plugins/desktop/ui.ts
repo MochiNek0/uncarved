@@ -45,6 +45,8 @@ export class DesktopUI {
   #notices = 0;
   #nextJob = 0;
   readonly #jobs = new Map<number, JobEntry>();
+  /** 每个会话还没回答的对话框有几个（session/attention） */
+  readonly #waiting = new Map<string, number>();
 
   /** 外壳握手之后开始发；之前的提示攒着，这时一起发 */
   attach(rpc: Rpc): void {
@@ -103,6 +105,23 @@ export class DesktopUI {
     return true;
   }
 
+  /** 会话 session 发出一个对话框，返回答完（或撤回）时调用的函数。从没有到有、从有到没有时发 session/attention */
+  #ask(session: string | undefined): () => void {
+    if (session === undefined) return () => {};
+    const n = (this.#waiting.get(session) ?? 0) + 1;
+    this.#waiting.set(session, n);
+    if (n === 1) this.#notify("session/attention", { session, waiting: true });
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const left = (this.#waiting.get(session) ?? 1) - 1;
+      if (left > 0) return void this.#waiting.set(session, left);
+      this.#waiting.delete(session);
+      this.#notify("session/attention", { session, waiting: false });
+    };
+  }
+
   /** 给一个调用方的 ui@1 */
   forCaller(caller: Pick<Caller, "session">): UI {
     const ui = this;
@@ -134,6 +153,7 @@ export class DesktopUI {
           ...(o.group ? { group: String(o.group) } : {}),
           ...(o.current ? { current: true } : {}),
         }));
+        const answered = this.#ask(session());
         try {
           const r = (await rpc.request("ui/select", { ...withSession(), title: String(req.title), ...(req.detail !== undefined ? { detail: clean(req.detail) } : {}), options }, signal)) as { value?: unknown } | null;
           const value = r?.value;
@@ -141,11 +161,14 @@ export class DesktopUI {
           return typeof value === "string" && options.some((o) => o.value === value) ? (value as (typeof req.options)[number]["value"]) : undefined;
         } catch {
           return undefined;
+        } finally {
+          answered();
         }
       },
       input: async (req, signal) => {
         const rpc = this.#rpc;
         if (!rpc || signal?.aborted) return undefined;
+        const answered = this.#ask(session());
         try {
           const r = (await rpc.request(
             "ui/input",
@@ -161,6 +184,8 @@ export class DesktopUI {
           return typeof r?.value === "string" ? r.value : undefined;
         } catch {
           return undefined;
+        } finally {
+          answered();
         }
       },
       copy: (text) => {

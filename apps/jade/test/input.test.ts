@@ -24,6 +24,8 @@ function commandsOf(list: Command[]): Commands {
 /** 一个会话：send 的消息要等 release 才算这一轮结束 */
 function fakeSession() {
   const sent: string[] = [];
+  /** 发出的消息的全部内容块 */
+  const contents: unknown[][] = [];
   let release: (() => void) | undefined;
   const aborted: unknown[] = [];
   const session = {
@@ -32,6 +34,7 @@ function fakeSession() {
       return { messages: sent.map(() => ({ role: "user", content: [] })) } as unknown as Session["state"];
     },
     send: async (input: UserInput) => {
+      if (input.kind === "message") contents.push(input.content);
       if (input.kind === "message") sent.push(input.content.map((b) => (b.kind === "text" ? b.text : "")).join(""));
       await new Promise<void>((r) => (release = r));
     },
@@ -41,7 +44,7 @@ function fakeSession() {
       release?.();
     },
   } as unknown as Session;
-  return { session, sent, aborted, release: () => release?.() };
+  return { session, sent, contents, aborted, release: () => release?.() };
 }
 
 function setup(opts: { commands?: Command[]; steer?: Steer; withdraw?: Withdraw; draft?: boolean; own?: string[] } = {}) {
@@ -101,6 +104,26 @@ test("a message is sent; one typed while it runs is queued and sent after it", a
   await tick();
   expect(t.input.running).toBe(false);
   expect(t.echoed).toEqual(["first", "second"]);
+});
+
+test("images go with their message as image blocks; while the model works such a message is queued, not steered", async () => {
+  const steered: string[] = [];
+  const steer: Steer = { push: (_s, text) => (steered.push(text), true), pending: () => [], take: () => [], subscribe: () => () => {} };
+  const t = setup({ steer });
+  const shot = { data: "AAAA", mediaType: "image/png" };
+  const image = { kind: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" }, origin: { by: "user" }, trust: "trusted" };
+  expect(t.input.submit("look", [shot])).toBe("sent");
+  await tick();
+  expect(t.contents[0]).toEqual([{ kind: "text", text: "look", origin: { by: "user" }, trust: "trusted" }, image]);
+  // 运行中：只收文字的 steer 不要它，排队
+  expect(t.input.submit("", [shot])).toBe("queued");
+  expect(steered).toEqual([]);
+  t.release();
+  await tick();
+  expect(t.contents[1]).toEqual([image]);
+  t.release();
+  await tick();
+  expect(() => t.input.submit("/cost", [shot])).toThrow("images can only be sent with a message");
 });
 
 test("while the model works a message goes to jade/steer instead of the queue", async () => {

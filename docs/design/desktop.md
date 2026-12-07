@@ -263,7 +263,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 1. ~~把 `tui/frontend.ts` 里的输入处理拆成共用模块~~：已做，`@uncarved/jade-api/frontend` 的 `InputController`，测试在 `apps/jade/test/input.test.ts`。jade-api 下次发布要升小版本（新的子路径导出）。
 2. ~~`plugins/desktop`~~：已做，连同原来第 3 步的命令、补全、键、job、`session/items` 分页、`item/details`。端到端测试 `test/desktop.test.ts`（真的启动 `jade --desktop`），`ui@1` 的测试 `test/desktop-ui.test.ts`（子会话的问题带顶层会话、`$/cancel`、job）。
 3. 卡片（4.3）：jade-api 给 `ToolRenderer.result` 和 `EventRenderer.render` 的返回值加 `card`；`jade/desktop` 发 `card`、做 16 KB 的省略和 `item/details` 的完整块；内置插件的渲染器逐个加块（先 写文件 → shell → read/grep → 截图）。终端界面的测试不变。**已做**：写文件给 `diff`，`bash` 给 `terminal`，`read_file`、`grep`、`glob` 给 `code`，`web_fetch` 给 `markdown`，`todo_write` 给 `table`；结果里的图片由 `jade/desktop` 统一出 `image` 块（第 13 节）。测试 `test/desktop-items.test.ts`、`renderers-fs`、`renderers-shell`、`todo`、`web`、`desktop.test.ts`。
-4. 协议补齐：`workspaces/list`、`session/watch`、`images`（连同 `InputController.submit` 的图片参数）、`model/*`、`mode/*`、`session/attention`、`print` 的 `after`。
+4. 协议补齐：`workspaces/list`、`session/watch`、`images`（连同 `InputController.submit` 的图片参数）、`model/*`、`mode/*`、`session/attention`、`print` 的 `after`。**除了 `session/watch` 都已做**（第 13 节）；`session/watch` 见第 12 节。
 5. 本轮改动（5.5）：`jade/undo` 存 after 的内容、`undo@1` 加 `changes`、`diff`；`turn` 项带 `changes`、`turn/diff`。
 6. 外壳（Tauri）：单会话能对话、能审批、卡片 → 多工作区侧栏和进程管理（2.2）→ 本轮改动和 diff 审阅 → 模型和模式切换、附件、子 Agent → 截图排除、打包。
 7. 内存基准：开一个工作区一个会话跑 N 轮，再开到三个工作区，采样外壳（含 WebView2 的全部进程）和每个 jade 进程的常驻内存，记进 `apps/jade/docs/benchmarks.md`，对照 G4。
@@ -275,6 +275,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - 要不要给 `UI` 加 `edit`（第 7 节），让 `jade/editor` 在桌面版里也能用。
 - 外壳打开的文件夹不是 git 仓库、或者在 WSL 里时，`jade` 用哪一份（Windows 的还是 WSL 的）。
 - 右侧面板除了 diff 审阅以外要不要文件树、终端、网页预览（deepseek-harness 都有）。文件树和预览外壳自己能做，不用协议；终端要 jade 这一侧给伪终端，量比较大，先不做。
+- **`session/watch`（子 Agent 的对话）怎么拿到对话：** 正在跑的子会话可以跟：`jade/desktop` 的 `session()` 也在子会话里执行，`ctx.session.subscribe` 收得到它的运行时通知，`ctx.session.parent.eventId` 是父会话里那次调用的 `tool.decided` 事件，所以运行中的工具项就能带上 `child`。但打开时要的"最近一屏"要它的日志：插件只能读自己会话的（`Session.history()` 只给前端拿着的会话），已经结束的子会话更是只剩日志。办法：(a) `jade/desktop` 在每个子会话打开期间把它的日志事件留在内存里，只能看正在跑的子 Agent，结束了就看不了；(b) 核心给前端加一个只读的"读某个会话的日志"（例如 `SessionManager.history?(id)`），结束了的也能看，但这是核心的改动（G1）。
 - 外壳记的工作区列表放哪：外壳自己的设置文件（Tauri 的 app data 目录），还是 `$JADE_HOME` 里。倾向前者，jade 不需要知道。
 
 ## 13. 实现时和草案不同、或者草案没写到的
@@ -297,3 +298,9 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **缩略图不算在 16 KB 里**，省略块时也跳过 `image`：一张 256 px 的缩略图本身就可能接近 16 KB。
 - **原图不记在内存里：** 有图片的项总是 `more: true`，`item/details` 从日志重新算这一项，`card` 里的 `image` 块带原图的 data URL（不截）。
 - **`line: null`：** 渲染器返回 `{ line: null, card }` 时不显示结果行（同返回 `null`），只是桌面版有卡片。`todo_write` 就是这样：终端里结果照旧隐藏。
+- **`workspaces/list`** 用 `sessions@1` 新加的可选方法 `all()`（按目录分组，最近用过的目录在前；日志已经被清理的会话不列），每组的 `cwd` 取最近那个会话记的写法。没有 `all()` 时回 `-32601`。
+- **图片（`session/submit` 的 `images`）：** `mediaType` 只收 png、jpeg、gif、webp；`text` 可以是空的。带图片的消息不交给 `steer@1`（它只收文字），运行中时排队，带着图片发；`takeBack`（esc 两次、`session/unqueue`）只能把文字放回输入框，图片丢掉。这一行是命令（包括简写）时 `InputController.submit` 抛错，回 1004；`models@1` 的 `vision` 不是 true 时也回 1004。`user` 项带上图片的缩略图（`card` 里的 `image` 块，同工具结果），原图经 `item/details`。
+- **模式是整个进程的，不是按会话：** `jade/modes` 把模式记在 `approval@1` 上，一个进程只有一个。所以 `mode/list`、`mode/set` 不用 `session`（给了也不看），`mode` 通知是 `{ mode }`，不带 `session`；`initialize` 的结果带 `mode`，`services.modes` 说有没有。`modes@1` 在 `run()` 开始时才取：`jade/desktop` → `jade/modes` → `approval@1` → `jade/desktop` 的 `ui@1` 经可选依赖成环，环在 desktop 这里断开，它的 `process()` 里还拿不到。
+- **`model/options`** 回 `{ current?, saved, available }`，`current` 是模型名；`saved()` 不支持时是空的，`list()` 出错时也是空的。**`model/use`** 就是在那个标签页里提交 `/model <name>`（会回显成一个 `print` 项），没有 `/model` 命令时回 `-32601`。
+- **`session/attention`** 按会话数着还没回答的 `ui/select`、`ui/input`：从 0 变 1 时发 `waiting: true`，回到 0 时发 `waiting: false`（答了、取消了、被撤回都算）。不属于任何会话的问题不发。
+- **`print` 的 `after`** 是它之前最后一个日志事件的 `seq`（标签页跟着会话的事件记，打开、换会话时取 `state.lastSeq`）。

@@ -13,12 +13,12 @@ import { dataUrl, type Thumbnail, thumbnail } from "./thumb.ts";
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
 
 export type Item =
-  | { kind: "user"; id: string; seq: number; text: string }
+  | { kind: "user"; id: string; seq: number; text: string; card?: CardBlock[]; more?: boolean }
   | { kind: "assistant"; id: string; seq: number; text: string }
   | { kind: "thinking"; id: string; seq: number; text: string }
   | { kind: "tool"; id: string; seq: number; toolUseId: string; name: string; call: Text; state: ToolState; result?: Text; card?: CardBlock[]; more?: boolean }
   | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: CardBlock[]; more?: boolean }
-  | { kind: "print"; id: string; text: Text; more?: boolean }
+  | { kind: "print"; id: string; after: number; text: Text; more?: boolean }
   | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage };
 
 type ToolItem = Extract<Item, { kind: "tool" }>;
@@ -346,7 +346,10 @@ export class Items {
         if (d.kind === "message") {
           // 宿主附带的说明（例如自动续写）不是用户说的话
           const text = d.content.flatMap((b) => (b.kind === "text" && b.origin.by === "user" ? [b.text] : [])).join("\n");
-          if (text) this.#o.emit("add", { kind: "user", id: `u${e.seq}`, seq: e.seq, text });
+          // 用户贴进来的图片：缩略图，原图经 item/details
+          const id = `u${e.seq}`;
+          const pictures = this.#pictures(id, d.content.filter((b) => b.origin.by === "user"));
+          if (text || pictures.length) this.#o.emit("add", { kind: "user", id, seq: e.seq, text, ...(pictures.length ? this.#expand(id, undefined, pictures, true) : {}) });
         } else if (d.kind === "approval") {
           // 对等待审批的调用的回答：和关卡直接决定的一样
           const input = this.#inputs.get(d.toolUseId);
