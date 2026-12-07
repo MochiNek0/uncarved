@@ -1,6 +1,7 @@
 # 设计：桌面版的协议（jade --desktop）
 
-> 状态：jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），外壳（窗口）另写。第 13 节是实现时和草案不同的地方
+> 状态：协议的第一版在 jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），外壳（窗口）另写。第 13 节是实现时和草案不同的地方。
+> 2026-12-07 修订（未实现）：界面以 deepseek-harness 的前端为参照——侧栏按"工作区 → 会话"、工具显示成卡片、每轮结束有"改了哪些文件"的卡片和 diff 审阅。为此加了多工作区（2.2）、卡片（4.3）、本轮改动（5.5）、附件、子 Agent 的对话、模型和模式的切换，改了 G4、G5
 >
 > 相关：[jade.md](./jade.md) 3.4（前端是插件）、4.3（插件的界面）；`apps/jade/plugins/serve`（无头、多会话，协议的起点）、`apps/jade/plugins/tui/frontend.ts`（终端界面用到的全部服务，协议要覆盖的范围）、`apps/jade/src/rpc.ts`（复用的 JSON-RPC）
 
@@ -11,10 +12,11 @@
 | G1 | 桌面版的外壳（窗口）不含 jade：启动一个 `jade --desktop` 子进程，全部经 stdio 上的协议说话。jade 的核心和现有插件不改 |
 | G2 | 能交互：审批、`ask` 的问题、`/model` 的选择都在窗口里回答。`--serve` 做不到（`ui.select` 总是 undefined） |
 | G3 | 一个进程同时开几个会话（侧栏），用核心的 `sessions.start`，和 `--serve` 一样没有"当前会话" |
-| G4 | 体量和内存：外壳 < 10 MB 安装包、空闲 < 80 MB；外壳不存对话全文，大块内容（工具输出、展开的详情、旧的历史）按需向 jade 取 |
-| G5 | 界面上的东西还是来自插件：命令来自 `commands@1`，显示方式来自 `renderers@1`，补全来自 `completions@1`，状态栏和面板来自 `ui.session`。外壳不认识任何具体功能 |
+| G4 | 体量和内存：外壳安装包 < 10 MB。内存分开量：外壳 = 主进程加 WebView2 的全部子进程之和，空闲（一个窗口、一个打开的会话）< 150 MB；jade 每个活跃的工作区一个进程（2.2），单独记。外壳不存对话全文，大块内容（工具输出、展开的详情、diff、旧的历史）按需向 jade 取 |
+| G5 | 界面上的东西还是来自插件：命令来自 `commands@1`，显示方式来自 `renderers@1`，补全来自 `completions@1`，状态栏和面板来自 `ui.session`。外壳认识一小组通用的卡片块（4.3：diff、代码、终端输出、图片……），不认识任何具体的工具或功能：哪个工具用哪种块由它的渲染器决定 |
+| G6 | 一个窗口管全部工作区：侧栏按"工作区 → 会话"列出，不用为每个文件夹开窗口；进程怎么分（2.2）用户看不到 |
 
-不做：远程连接（只走本机子进程的管道）、多个窗口共用一个进程（一个工作目录一个进程，见 2.2）。
+不做：远程连接（只走本机子进程的管道）。
 
 ## 2. 进程和传输
 
@@ -25,9 +27,17 @@
 - stdout 只能有协议。插件不该往 stdout 写（现在只有 `tui`、`serve`、`print` 写，都是前端）；`jade/desktop` 启动时把 `console.log`、`console.info` 改到 stderr，防止第三方插件弄坏协议。外壳收到不是协议的行（`Rpc.onGarbage`）记进日志，不断开。
 - stdin 关闭 = 外壳没了：同 `--serve`，关掉全部会话（仍可恢复）后退出。
 
-### 2.2 一个工作目录一个进程
+### 2.2 多个工作区：一个窗口，每个活跃的工作区一个进程
 
-jade 的 `cwd` 在进程启动时定死（`ctx.cwd`、项目层插件、`.jade/config.json` 都按它），所以外壳每打开一个文件夹起一个 `jade --desktop`（`cwd` 设成那个文件夹）。一个进程约 60 MB 起步，外壳应当在一个文件夹的窗口关掉、而且没有会话在跑一段时间（默认 10 分钟）后结束它的进程，下次打开再起。
+界面上是一个窗口（G6）：侧栏列出工作区，每个工作区下面是它的会话，"新会话"按钮在选中的工作区里开。工作区是外壳自己记的文件夹列表（用户"添加文件夹"加进来的），再加上会话索引里出现过的目录。
+
+**进程：** jade 的 `cwd` 在进程启动时定死（`ctx.cwd`、项目层插件、`.jade/config.json` 都按它），所以外壳给每个**有会话开着**的工作区起一个 `jade --desktop`（`cwd` 设成那个文件夹），由外壳统一启停，用户看不到。工作区里没有打开的会话、也没有会话在跑，过 10 分钟结束它的进程，下次点开再起。一个进程约 60 MB 起步，平时同时活跃的工作区一般只有一两个。
+
+**侧栏的列表不靠每个工作区都有进程：** 会话索引 `$JADE_HOME/state/sessions.jsonl` 是全局的，每行带 `cwd`（`jade/sessions` 的 `listAllSessions` 已经按目录分组）。新方法 `workspaces/list`（5.1）由任意一个 jade 进程回答，返回全部目录的会话。外壳启动时给最近用的工作区起进程，顺便拿到整个列表；一个工作区都没有时显示"选择文件夹"，不起进程。外壳不自己读 `sessions.jsonl`：格式属于 `jade/sessions`。
+
+**跨工作区的状态**（哪个会话在跑、哪个在等你回答、未读）由外壳汇总：它握着全部进程的管道，每个通知都带 `session`，外壳记着会话属于哪个进程。
+
+**为什么不做成一个进程服务全部工作区（deepseek-harness 是这样）：** `PluginHost` 本身能带 `cwd`（`HostOptions.cwd`），但项目层插件（`.jade/plugins`，要经过信任确认的代码）、项目配置、插件的模块级状态、`installProcessHandlers`、computer use 占的端口都是按进程的。要让它们按工作区隔开是核心改动（违反 G1），换来的只是省下第二个以后的工作区的内存。分进程还有一个好处：一个项目层插件崩了不影响别的工作区。以后内存真成了问题（第 11 节第 6 步的基准），再考虑一个进程里开多个 `PluginHost`。
 
 ### 2.3 找 jade
 
@@ -47,7 +57,7 @@ jade 的 `cwd` 在进程启动时定死（`ctx.cwd`、项目层插件、`.jade/c
   "cwd": "D:\\work\\proj", "home": "C:\\Users\\me\\.jade",
   "branch": "main",                    // 不在仓库里没有
   "model": { "kind": "anthropic", "model": "claude-...", "contextWindow": 200000 },  // models@1 的 current()，没配时没有
-  "services": { "sessions": true, "steer": true, "withdraw": true, "completions": true }  // 可选服务有没有，外壳据此显示功能
+  "services": { "sessions": true, "steer": true, "withdraw": true, "completions": true, "undo": true, "modes": true }  // 可选服务有没有，外壳据此显示功能
 }
 ```
 
@@ -71,15 +81,42 @@ type Item =
   | { kind: "tool"; id: string; seq: number; toolUseId: string; name: string;
       call: Text;                     // renderer.call，或 "名字(summary)"
       state: "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
-      result?: Text;                  // renderer.result 的 line（一行）
-      more?: boolean }                // 有展开的内容（details、完整结果）：点开时 item/details 去取
-  | { kind: "event"; id: string; seq: number; plugin: string; line: Text; more?: boolean }   // 插件事件（renderers.forEvent）
-  | { kind: "print"; id: string; text: Text; more?: boolean }             // 命令的 ctx.print、命令返回的文字
-  | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage }
+      result?: Text;                  // renderer.result 的 line（一行），卡片的标题行
+      card?: Block[];                 // 卡片的内容（4.3）：渲染器给了才有
+      child?: string;                 // 这次调用开的子会话（子 Agent），点开看它的对话（5.1）
+      more?: boolean }                // 有展开的内容（details、完整结果、省略掉的块）：点开时 item/details 去取
+  | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: Block[]; more?: boolean }   // 插件事件（renderers.forEvent）
+  | { kind: "print"; id: string; after: number; text: Text; more?: boolean }   // 命令的 ctx.print、命令返回的文字；after 是它之前最后一项的 seq
+  | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage;
+      changes?: FileChange[] }        // 这一轮改了的文件（5.5），没改就没有
 ```
 
 - `id` 在一个会话里唯一，后来的更新（`item/update`）按 `id` 换掉整项。
-- 工具的 `details`、完整结果、diff 这些可能很大的内容不随 Item 发，只给 `more: true`（G4）。
+- 工具的 `details`、完整结果、大的 diff 这些不随 Item 发，只给 `more: true`（G4）。
+- `print` 不进日志（命令不进日志），只在这次打开的会话里有；`after` 让外壳把它插在对的位置，往上翻页时也不乱。重新打开会话后就没有了，这和终端一致。
+
+### 4.3 卡片的块（Block）
+
+工具和插件事件在窗口里显示成卡片：标题行是 `call` 和 `result`，下面是 `card` 里的块。外壳只认识下面这几种块，每种有固定的画法；不认识的 `type` 当 `text` 画（有 `text` 字段就画它，没有就不画），所以以后加块不用升协议版本。
+
+```ts
+type Block =
+  | { type: "text"; text: Text }                                    // 带样式的文字，退路
+  | { type: "markdown"; text: string }
+  | { type: "code"; lang?: string; path?: string; text: string; startLine?: number }   // 高亮、行号
+  | { type: "diff"; path: string; added: number; removed: number; patch: string }    // unified diff；外壳可以切换并排显示
+  | { type: "terminal"; command?: string; output: string; exitCode?: number }        // shell 一类的输出，等宽；ANSI 颜色在 jade 这一侧去掉（同 4.1）
+  | { type: "image"; ref: string; width?: number; height?: number; alt?: string }    // ref 是缩略图的 data URL（最长边 256 px），原图经 item/details
+  | { type: "files"; files: FileChange[] }                          // 文件列表，点一行打开 diff 审阅（5.5）
+  | { type: "table"; columns: string[]; rows: Text[][] }
+  // 任何块都可以带 omitted: true：太大没发，只有 type 和标题字段（path、command、added/removed）；展开时 item/details 取完整的
+type FileChange = { path: string; status: "added" | "modified" | "deleted"; added: number; removed: number }
+```
+
+- **块从哪来：** `renderers@1` 的 `ToolRenderer.result` 和 `EventRenderer.render` 的返回值加一个可选的 `card?: Block[]`（jade-api 加可选字段，升小版本）。终端界面不看 `card`，照旧用 `line` 和 `details`；只给了 `details` 的渲染器在窗口里是一个 `text` 块，所以没改的插件照样能显示。
+- **内置插件给的块：** 写文件的工具（`write_file`、`edit` 一类）给 `diff`（`before` 已经有了）；`bash` 一类给 `terminal`；`read` 给 `code`；`grep`、`glob` 给 `files` 或 `code`；`web_fetch` 给 `markdown`；computer use 的截图给 `image`；`todo` 给 `table` 或 `markdown`。这些是改各插件的渲染器，不改工具。
+- **大小：** 一项的 `card` 序列化后超过 16 KB 时，jade 这一侧从后往前把块换成 `omitted: true`，并标 `more: true`。`terminal` 的输出只留最后 200 行，完整的经 `item/details`。
+- **卡片默认折叠**成标题行，正在运行、出错、等审批的展开；"详细"开关（外壳的设置）让所有卡片默认展开。
 
 ## 5. 外壳 → jade 的请求
 
@@ -87,20 +124,26 @@ type Item =
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
+| `workspaces/list` | `{ limit? }` | `{ workspaces: [{ cwd, sessions: SessionSummary[], more }] }` | 会话索引里全部目录的会话（2.2），每个目录最近的 `limit` 个（默认 30），目录按最近用过排。外壳把它和自己记的文件夹列表合起来画侧栏 |
 | `session/list` | `{ limit? }` | `SessionSummary[]` | `sessions@1` 的 `list(cwd)`；没有这个服务时 `-32601` |
 | `session/open` | `{ resume?: id } \| { fork: { session, before } } \| {}` | `{ session, title?, messages, held? }` | `sessions.start`。`held` 是插件清单变化（见 5.4） |
 | `session/close` | `{ session }` | `{}` | `StartedSession.close`，仍可恢复；超时规则同 `--serve` |
 | `session/items` | `{ session, before?: seq, limit }` | `{ items: Item[], more: boolean }` | 分页取已有的对话，从新往旧。外壳打开会话时只取最近一屏，往上滚再取（G4） |
-| `item/details` | `{ session, id }` | `{ details: Text }` | 展开一项。jade 这一侧超过 200 KB 的截断并说明 |
+| `item/details` | `{ session, id }` | `{ details?: Text, card?: Block[] }` | 展开一项：完整的块（没有 `omitted`）、原图。jade 这一侧超过 200 KB 的截断并说明 |
+| `session/watch` | `{ session: 子会话 id }` | `{ items: Item[], more }` | 打开子 Agent 的对话（只读，从工具项的 `child` 来）：先给最近一屏，之后这个子会话的 `item/*`、`delta`、`progress` 通知带 `session: 子会话 id` 发过来，直到 `session/unwatch`。没 watch 的子会话不发这些通知（G4）。往上翻页用 `session/items`，它也接受子会话的 id |
+| `session/unwatch` | `{ session: 子会话 id }` | `{}` | |
 
 ### 5.2 输入
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
-| `session/submit` | `{ session, text }` | `{ as: "command" \| "steer" \| "queued" \| "sent" }` | 和终端里按回车一样：简写（`!`）、斜杠命令、运行中交给 `steer@1`、否则排队。马上返回，过程看通知 |
+| `session/submit` | `{ session, text, images?: [{ data, mediaType }] }` | `{ as: "command" \| "steer" \| "queued" \| "sent" }` | 和终端里按回车一样：简写（`!`）、斜杠命令、运行中交给 `steer@1`、否则排队。马上返回，过程看通知。`images` 是粘贴或拖进来的图片（base64），作为消息里的图片块发给模型；模型看不了图（`models@1` 的 `vision` 是 false）或者这一行是命令时回 1004 |
 | `session/abort` | `{ session }` | `{}` | 同终端里的 esc：中止命令、交给 `withdraw@1`（被撤回的文字经 `draft/set` 放回输入框）、中止这一轮。第二次（3 s 内）把排队的消息放回输入框 |
 | `session/unqueue` | `{ session }` | `{}` | 排队的消息放回输入框（`draft/set`） |
 | `draft/changed` | `{ session, text }`（通知） | — | 输入框变了，节流 200 ms。`Draft.text()` 是同步的，jade 这一侧只能读这份副本 |
+
+- **附件：** 图片走 `images`；拖进来的文件（不是图片）外壳在输入框里插入 `@路径`，由 `jade/mentions` 照常处理，协议不另加。`InputController.submit` 要加一个可选的图片参数，排队和 steer 的消息也带着图片（jade-api 加可选参数）。
+- **@ 引用：** 输入框里打 `@` 用 `completions/candidates` 补全路径，和终端一样。
 
 "排队、steer、简写、命令、esc"这段逻辑在 `@uncarved/jade-api/frontend` 的 `InputController` 里（原来写在 `tui/frontend.ts` 的 `run` 里），tui 和 desktop 共用。放在 jade-api 而不是某个插件里，是因为内置插件之间不能互相 import（`test/boundaries.test.ts`），第三方前端也能用同一份。前端只实现 `InputView`（怎么显示忙、排队的消息、提示、命令的输出、输入框）。
 
@@ -116,11 +159,36 @@ type Item =
 | `job/stop` | `{ job }` | `{}` |
 | `job/output` | `{ job }` | `{ output: Text }`，后台任务的完整输出（只按需取） |
 
-模型的切换走 `/model` 命令（它会经 `ui/select` 问），外壳不另做。
+会话标题栏上有模型选择器和权限模式的切换（同 deepseek-harness），不用每次打命令：
+
+| 方法 | 参数 | 结果 | 说明 |
+|---|---|---|---|
+| `model/options` | `{}` | `{ current?, saved: string[], available: string[] }` | `models@1` 的 `current()`、`saved()`、`list()`；`list()` 要联网，外壳打开选择器时才取 |
+| `model/use` | `{ session, name? }` | `{}` | 在这个会话的标签页里执行 `/model <name>`：没配过的模型照样经 `ui/select`、`ui/input` 问服务和密钥。不给 `name` 就是 `/model`（添加模型）。换好后照常发 `model` 通知 |
+| `mode/list` | `{ session }` | `{ current, modes: [{ name, description }] }` | `modes@1`；没有这个服务时 `-32601` |
+| `mode/set` | `{ session, mode }` | `{}` | `modes.set`，从下一个工具调用起生效；变化经 `mode` 通知 |
+
+模型是整个进程（工作区）共用的配置，模式按会话（`modes@1` 按调用方给实例）。
 
 ### 5.4 插件清单变化
 
 `session/open` 返回 `held` 时，外壳问用户要不要接受，再发 `session/plugins { session, approved }`；`held.resolution` 是 `abort` 时只显示原因。这和终端界面的 `adopt` 相同。
+
+### 5.5 本轮改动和 diff 审阅
+
+每一轮结束，`turn` 项带上这一轮改了的文件（`changes`），外壳在这一轮最后画一张"改了 N 个文件"的卡片（前 4 行，多的折叠）。点一行，右侧打开 diff 审阅：文件选择、unified / 并排、换行开关、"用默认程序打开"（外壳的事）。
+
+| 方法 | 参数 | 结果 | 说明 |
+|---|---|---|---|
+| `turn/diff` | `{ session, turn: id, path? }` | `{ files: [{ ...FileChange, patch?: string, binary?: true, tooLarge?: true }] }` | 这一轮的 diff；给 `path` 只取一个文件。单个文件的 patch 超过 1 MB 时只给 `tooLarge` |
+
+**改动从哪来：** 不从工具结果里倒推（第 13 节说的 `before` 会丢），而是从 `jade/undo` 已经存着的东西来：它在写文件的工具执行前记下原来的内容（`Checkpoint.before`），shell 命令改的文件靠每轮前后的工作区快照。这些按会话存在磁盘上，恢复会话后还在。要补的：
+
+- `undo@1` 加两个可选方法（jade-api 升小版本）：`changes(session, toolUseIds)` 返回这些调用（`jade/desktop` 给出这一轮的全部工具调用 id）改了的文件 `FileChange[]`；`diff(session, toolUseIds, path)` 返回这个文件这一轮开始前和结束后的内容。
+- `Checkpoint` 现在只存 after 的哈希，要再存 after 的内容（和 before 同样的存法），否则文件之后又被改过时这一轮的 diff 就不对了。磁盘多一倍，跟着会话日志一起清理（已有的 `keepSessionDays`）。
+- shell 命令改的文件：在 git 仓库里从两张快照算；不在仓库里时这一轮的 `changes` 只有写文件工具改的，卡片上注明"命令改的文件不在里面"（和 `/undo` 的 `SHELL_NOTE` 一致）。
+- 子 Agent 改的算在根会话的这一轮里（`Checkpoint.via`，同 `/undo`）。
+- 没有 `undo@1`（插件停用）时 `turn` 项不带 `changes`，`turn/diff` 回 `-32601`；写文件工具自己卡片里的 `diff` 块照样有。
 
 ## 6. jade → 外壳的通知
 
@@ -141,6 +209,8 @@ type Item =
 | `notice` | `{ id, session?, message, level }` | `UI.notice`：同一个 `id` 原地改写 |
 | `job/add` · `job/update` · `job/remove` | `{ job, session, kind, title, status?, done?, tail?: Text }` | `UI.job`。只发输出的末尾（最多 4 KB），完整的用 `job/output` 取 |
 | `model` | `{ model? }` | `models.subscribe` 触发时发新的 `current()` |
+| `mode` | `{ session, mode }` | `modes.subscribe` 触发时发 |
+| `session/attention` | `{ session, waiting: boolean }` | 这个会话有对话框在等回答（`ui/select`、`ui/input` 发出、答完或撤回）。外壳据此在侧栏标"等你回答"，后台的标签页也能看到。子会话的问题算在顶层会话上 |
 | `copy` | `{ text }` | `UI.copy`：外壳写系统剪贴板。`copy` 立即返回 true |
 
 ## 7. jade → 外壳的请求（要等回答）
@@ -168,6 +238,8 @@ type Item =
 | 1001 | 没有这个会话（没开或已经关了） |
 | 1002 | 会话停在插件清单变化上，要先 `session/plugins` |
 | 1003 | 没有这一项的详情（`item/details` 的 id 不对或已经不在了） |
+| 1004 | 带不了图片：模型看不了图，或者这一行是命令 |
+| 1005 | 没有这一轮，或这一轮没有这个文件的改动（`turn/diff`） |
 
 `message` 是给人看的，外壳可以直接显示。经过膜的 `PluginError` 取 `cause` 的消息（同 `tui/frontend.ts` 的 `errorText`）。
 
@@ -176,7 +248,9 @@ type Item =
 - **外壳只保存看得见的内容：** 对话用虚拟列表，每个会话最多留约 500 项，滚出去的丢掉，往回滚再用 `session/items` 取。详情、完整的工具输出、后台任务的完整输出都只在展开时取。
 - **jade 这一侧不另存一份：** `session/items` 和 `item/details` 每次从 `Session.history()` 和 `renderers@1` 现算。如果太慢，再给每个会话加一份按 `seq` 的小缓存（只存 Item，不存详情），会话关掉时扔掉。
 - **流式输出合批：** `delta` 每 30 ms 一条，后台任务的输出每 100 ms 一条（同 `tui` 的 `JOB_REDRAW_MS`）。
-- **截图：** computer use 的截图结果在 Item 里只放缩略图（最长边 256 px 的 data URL），原图用 `item/details` 取。
+- **截图：** computer use 的截图结果在 Item 里是 `image` 块，只放缩略图（最长边 256 px 的 data URL），原图用 `item/details` 取。
+- **diff：** 卡片里的 `diff` 块受 4.3 的 16 KB 限制；"本轮改动"的完整 diff 只在打开审阅时经 `turn/diff` 一个文件一个文件地取。外壳超过 5000 行的 diff 不再高亮。
+- **子会话：** 只 `session/watch` 着的子会话才发通知。
 - **没在看的会话：** 外壳可以对一个很久没看、也不在跑的会话发 `session/close`；它在侧栏里留着，点开时再 `session/open { resume }`。
 
 ## 10. 和 computer use 的关系
@@ -188,9 +262,11 @@ type Item =
 
 1. ~~把 `tui/frontend.ts` 里的输入处理拆成共用模块~~：已做，`@uncarved/jade-api/frontend` 的 `InputController`，测试在 `apps/jade/test/input.test.ts`。jade-api 下次发布要升小版本（新的子路径导出）。
 2. ~~`plugins/desktop`~~：已做，连同原来第 3 步的命令、补全、键、job、`session/items` 分页、`item/details`。端到端测试 `test/desktop.test.ts`（真的启动 `jade --desktop`），`ui@1` 的测试 `test/desktop-ui.test.ts`（子会话的问题带顶层会话、`$/cancel`、job）。
-3. （并进第 2 步）
-4. 外壳（Tauri）：单会话能对话、能审批 → 多会话侧栏 → 截图排除、打包。
-5. 内存基准：开一个会话跑 N 轮，采样外壳和 jade 两个进程的常驻内存，记进 `apps/jade/docs/benchmarks.md`。
+3. 卡片（4.3）：jade-api 给 `ToolRenderer.result` 和 `EventRenderer.render` 的返回值加 `card`；`jade/desktop` 发 `card`、做 16 KB 的省略和 `item/details` 的完整块；内置插件的渲染器逐个加块（先 写文件 → shell → read/grep → 截图）。终端界面的测试不变。
+4. 协议补齐：`workspaces/list`、`session/watch`、`images`（连同 `InputController.submit` 的图片参数）、`model/*`、`mode/*`、`session/attention`、`print` 的 `after`。
+5. 本轮改动（5.5）：`jade/undo` 存 after 的内容、`undo@1` 加 `changes`、`diff`；`turn` 项带 `changes`、`turn/diff`。
+6. 外壳（Tauri）：单会话能对话、能审批、卡片 → 多工作区侧栏和进程管理（2.2）→ 本轮改动和 diff 审阅 → 模型和模式切换、附件、子 Agent → 截图排除、打包。
+7. 内存基准：开一个工作区一个会话跑 N 轮，再开到三个工作区，采样外壳（含 WebView2 的全部进程）和每个 jade 进程的常驻内存，记进 `apps/jade/docs/benchmarks.md`，对照 G4。
 
 ## 12. 待定
 
@@ -198,6 +274,8 @@ type Item =
 - `session/items` 现算的速度：要拿一个几 MB 的真实会话量一下，决定要不要第 9 节的缓存。
 - 要不要给 `UI` 加 `edit`（第 7 节），让 `jade/editor` 在桌面版里也能用。
 - 外壳打开的文件夹不是 git 仓库、或者在 WSL 里时，`jade` 用哪一份（Windows 的还是 WSL 的）。
+- 右侧面板除了 diff 审阅以外要不要文件树、终端、网页预览（deepseek-harness 都有）。文件树和预览外壳自己能做，不用协议；终端要 jade 这一侧给伪终端，量比较大，先不做。
+- 外壳记的工作区列表放哪：外壳自己的设置文件（Tauri 的 app data 目录），还是 `$JADE_HOME` 里。倾向前者，jade 不需要知道。
 
 ## 13. 实现时和草案不同、或者草案没写到的
 
@@ -208,7 +286,7 @@ type Item =
 - **命令的回显：** 用户的消息由日志里的 `input.received` 变成 `user` 项；命令不进日志，回显成一个 `print` 项（`› /cost`，dim）。
 - **`turn` 项每一轮都有**，`reason` 是 `end` 也发，外壳自己决定显不显示；`usage` 是这一轮里模型回复的用量之和。
 - **`progress`：** 工具项离开 `running`（变成 done、error、interrupted）时外壳自己去掉它的进度行，jade 不再发一条空的。`tool_input` 的增量不发。
-- **展开的内容：** jade 这一侧最多记 300 项的展开内容，最早的先丢；丢了的（和恢复之前的）`item/details` 从日志重新算，这时没有执行前的 `before`（例如 diff 只剩结果）。
+- **展开的内容：** jade 这一侧最多记 300 项的展开内容，最早的先丢；丢了的（和恢复之前的）`item/details` 从日志重新算，这时没有执行前的 `before`（例如 diff 只剩结果）。修订后，卡片里的 `diff` 块在这种情况下改从 `undo@1` 的 `diff` 取（5.5），只有 `jade/undo` 停用时才只剩结果。
 - **`session/submit`** 在会话停在插件清单变化上时回 1002。
 - **job：** `job/add`、`job/update` 带 `canStop` 和输出的末尾 `tail`（4 KB，100 ms 合一次）；`job/output` 取完整的（最多 100 KB）；`job/stop` 回 `{ stopped }`。
 - **`keys/run`** 在后台执行，出错时发 `notify`（warning）。
