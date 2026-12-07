@@ -3,14 +3,14 @@
 import { describe, expect, test } from "bun:test";
 import { parsePatch } from "../src/diff.ts";
 import type { Item } from "../src/protocol.ts";
-import { apply, emptyApp, emptySession, MAX_ITEMS, putItem, putPage } from "../src/store.ts";
+import { apply, emptyApp, emptySession, emptyWorkspace, keyOf, MAX_ITEMS, putItem, putPage } from "../src/store.ts";
 
 const say = (seq: number, text = `a${seq}`): Item => ({ kind: "assistant", id: `a${seq}`, seq, text });
 const print = (id: string, after: number): Item => ({ kind: "print", id, after, text: id });
 
 describe("items", () => {
   test("items are kept in log order; a command's print goes after the item it followed, after earlier prints there", () => {
-    const s = emptySession("s");
+    const s = emptySession("s", "w");
     putItem(s, say(5));
     putItem(s, say(1));
     putItem(s, print("p1", 1));
@@ -20,7 +20,7 @@ describe("items", () => {
   });
 
   test("an update replaces the item with the same id where it is", () => {
-    const s = emptySession("s");
+    const s = emptySession("s", "w");
     putItem(s, say(1));
     putItem(s, say(2));
     putItem(s, { ...say(1), text: "changed" } as Item);
@@ -28,7 +28,7 @@ describe("items", () => {
   });
 
   test("past MAX_ITEMS the oldest are dropped and more says there are earlier ones to fetch", () => {
-    const s = emptySession("s");
+    const s = emptySession("s", "w");
     for (let i = 1; i <= MAX_ITEMS + 3; i++) putItem(s, say(i));
     expect(s.items.length).toBe(MAX_ITEMS);
     expect(s.items[0]!.id).toBe("a4");
@@ -36,7 +36,7 @@ describe("items", () => {
   });
 
   test("a page merges with items that arrived meanwhile; the first page and older pages set more", () => {
-    const s = emptySession("s");
+    const s = emptySession("s", "w");
     putItem(s, say(9));
     putPage(s, [say(7), say(8)], true, false);
     expect(s.items.map((i) => i.id)).toEqual(["a7", "a8", "a9"]);
@@ -45,7 +45,7 @@ describe("items", () => {
     putPage(s, [say(5), say(6)], false, true);
     expect(s.items.map((i) => i.id)).toEqual(["a5", "a6", "a7", "a8", "a9"]);
     expect(s.more).toBe(false);
-    const fresh = emptySession("t");
+    const fresh = emptySession("t", "w");
     putPage(fresh, [say(1)], true, false);
     expect(fresh.more).toBe(true);
   });
@@ -54,71 +54,88 @@ describe("items", () => {
 describe("notifications", () => {
   const opened = () => {
     const app = emptyApp();
-    app.sessions.s = emptySession("s");
+    app.sessions.s = emptySession("s", "w");
     app.current = "s";
     return app;
   };
 
   test("deltas build up the streaming text and are dropped when the reply arrives or on reset", () => {
     const app = opened();
-    apply(app, "delta", { session: "s", kind: "text", text: "Hel" });
-    apply(app, "delta", { session: "s", kind: "text", text: "lo" });
+    apply(app, "w", "delta", { session: "s", kind: "text", text: "Hel" });
+    apply(app, "w", "delta", { session: "s", kind: "text", text: "lo" });
     expect(app.sessions.s!.delta).toEqual({ kind: "text", text: "Hello" });
-    apply(app, "delta", { session: "s", kind: "thinking", text: "hm" });
+    apply(app, "w", "delta", { session: "s", kind: "thinking", text: "hm" });
     expect(app.sessions.s!.delta).toEqual({ kind: "thinking", text: "hm" });
-    apply(app, "item/add", { session: "s", item: say(3, "Hello") });
+    apply(app, "w", "item/add", { session: "s", item: say(3, "Hello") });
     expect(app.sessions.s!.delta).toBeUndefined();
-    apply(app, "delta", { session: "s", kind: "text", text: "x" });
-    apply(app, "delta", { session: "s", kind: "reset" });
+    apply(app, "w", "delta", { session: "s", kind: "text", text: "x" });
+    apply(app, "w", "delta", { session: "s", kind: "reset" });
     expect(app.sessions.s!.delta).toBeUndefined();
   });
 
   test("a tool's progress line goes when it stops running", () => {
     const app = opened();
     const tool = { kind: "tool", id: "c1", seq: 2, toolUseId: "c1", name: "bash", call: "bash(ls)", state: "running" } as const;
-    apply(app, "item/add", { session: "s", item: tool });
-    apply(app, "progress", { session: "s", toolUseId: "c1", line: "50%" });
+    apply(app, "w", "item/add", { session: "s", item: tool });
+    apply(app, "w", "progress", { session: "s", toolUseId: "c1", line: "50%" });
     expect(app.sessions.s!.progress).toEqual({ c1: "50%" });
-    apply(app, "item/update", { session: "s", item: { ...tool, state: "done" } });
+    apply(app, "w", "item/update", { session: "s", item: { ...tool, state: "done" } });
     expect(app.sessions.s!.progress).toEqual({});
   });
 
   test("phase, status, panels, attention and the draft land on their session; unknown sessions and methods are ignored", () => {
     const app = opened();
-    apply(app, "session/phase", { session: "s", busy: "Working", queued: ["next"] });
-    apply(app, "status", { session: "s", plugin: "p", segment: { text: "ok" } });
-    apply(app, "panel", { session: "s", plugin: "p", text: "panel" });
-    apply(app, "session/attention", { session: "s", waiting: true });
-    apply(app, "draft/set", { session: "s", text: "taken back" });
-    apply(app, "item/add", { session: "other", item: say(1) });
-    apply(app, "something/new", { session: "s" });
+    apply(app, "w", "session/phase", { session: "s", busy: "Working", queued: ["next"] });
+    apply(app, "w", "status", { session: "s", plugin: "p", segment: { text: "ok" } });
+    apply(app, "w", "panel", { session: "s", plugin: "p", text: "panel" });
+    apply(app, "w", "session/attention", { session: "s", waiting: true });
+    apply(app, "w", "draft/set", { session: "s", text: "taken back" });
+    apply(app, "w", "item/add", { session: "other", item: say(1) });
+    apply(app, "w", "something/new", { session: "s" });
     const s = app.sessions.s!;
     expect([s.busy, s.queued, s.status, s.panels, s.attention, s.draft]).toEqual(["Working", ["next"], { p: { text: "ok" } }, { p: "panel" }, true, { text: "taken back", version: 1 }]);
-    apply(app, "status", { session: "s", plugin: "p" });
-    apply(app, "session/phase", { session: "s", queued: [] });
+    apply(app, "w", "status", { session: "s", plugin: "p" });
+    apply(app, "w", "session/phase", { session: "s", queued: [] });
     expect([s.busy, s.status]).toEqual([undefined, {}]);
   });
 
-  test("a notice is rewritten in place by its id; model and mode are the window's", () => {
+  test("a notice is rewritten in place by its id; model and mode are the workspace's; jobs are kept per workspace", () => {
     const app = opened();
-    apply(app, "notice", { id: "n", message: "one", level: "info" });
-    apply(app, "notify", { message: "other", level: "warning" });
-    apply(app, "notice", { id: "n", message: "two", level: "info" });
+    app.workspaces.w = emptyWorkspace("C:\\w", true);
+    app.workspaces.v = emptyWorkspace("C:\\v", true);
+    apply(app, "w", "notice", { id: "n", message: "one", level: "info" });
+    apply(app, "w", "notify", { message: "other", level: "warning" });
+    apply(app, "w", "notice", { id: "n", message: "two", level: "info" });
     expect(app.toasts.map((t) => t.message)).toEqual(["two", "other"]);
-    apply(app, "model", { model: { kind: "k", model: "m" } });
-    apply(app, "mode", { mode: "plan" });
-    expect([app.model, app.mode]).toEqual([{ kind: "k", model: "m" }, "plan"]);
+    apply(app, "w", "model", { model: { kind: "k", model: "m" } });
+    apply(app, "w", "mode", { mode: "plan" });
+    expect([app.workspaces.w!.model, app.workspaces.w!.mode]).toEqual([{ kind: "k", model: "m" }, "plan"]);
+    expect(app.workspaces.v!.model).toBeUndefined();
+    // 两个 jade 的 job 编号都从 1 开始
+    apply(app, "w", "job/add", { job: 1, title: "build" });
+    apply(app, "v", "job/add", { job: 1, title: "serve" });
+    apply(app, "w", "job/update", { job: 1, done: true });
+    expect(app.jobs).toEqual({ "w#1": { job: 1, title: "build", done: true, ws: "w" }, "v#1": { job: 1, title: "serve", ws: "v" } });
+    apply(app, "w", "job/remove", { job: 1 });
+    expect(Object.keys(app.jobs)).toEqual(["v#1"]);
   });
 
-  test("/clear replaces the tab's session; /exit closes it", () => {
+  test("/clear replaces the tab's session in the same workspace; /exit closes it", () => {
     const app = opened();
-    apply(app, "session/replaced", { session: "s", next: { session: "t", messages: 0 } });
+    apply(app, "w", "session/replaced", { session: "s", next: { session: "t", messages: 0 } });
     expect(Object.keys(app.sessions)).toEqual(["t"]);
+    expect(app.sessions.t!.ws).toBe("w");
     expect(app.current).toBe("t");
-    apply(app, "session/closed", { session: "t" });
+    apply(app, "w", "session/closed", { session: "t" });
     expect(app.sessions).toEqual({});
     expect(app.current).toBeUndefined();
   });
+});
+
+test("a folder's key ignores case, slashes and a trailing separator on Windows; other paths keep their case", () => {
+  expect(keyOf("C:/Users/Me/Proj/")).toBe("c:\\users\\me\\proj");
+  expect(keyOf("c:\\users\\me\\proj")).toBe("c:\\users\\me\\proj");
+  expect(keyOf("/home/Me/proj/")).toBe("/home/Me/proj");
 });
 
 test("a patch is split into rows with old and new line numbers", () => {

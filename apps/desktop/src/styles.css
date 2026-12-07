@@ -117,24 +117,89 @@ code {
   padding: 10px 8px;
   gap: 8px;
 }
-.workspace {
+.sidebar-head {
   display: flex;
   align-items: center;
-  padding: 4px 6px;
-  font-weight: 600;
+  padding: 0 6px;
+  color: var(--fg-dim);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
-.workspace .name {
+.sidebar-head .name {
+  flex: 1;
+}
+.sidebar-head button {
+  text-transform: none;
+  letter-spacing: 0;
+}
+.workspaces {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.workspace-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px 4px 2px;
+  border-radius: 6px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.workspace-row:hover {
+  background: var(--bg-hover);
+}
+.workspace-row.current {
+  background: var(--accent-soft);
+}
+.workspace-row .name {
   flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sidebar .new {
-  text-align: left;
+.twisty,
+.icon-button {
+  border: none;
+  background: none;
+  padding: 0 4px;
+  color: var(--fg-dim);
+  line-height: 1.2;
+}
+.workspace-row .icon-button {
+  visibility: hidden;
+}
+.workspace-row:hover .icon-button {
+  visibility: visible;
+}
+/* jade 进程的状态：起着是实心点，起着的路上是空心，失败是红的，停着不显示 */
+.proc {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+.proc.p-ready {
+  background: var(--ok);
+}
+.proc.p-starting {
+  border: 1px solid var(--fg-dim);
+}
+.proc.p-failed {
+  background: var(--error);
 }
 .sessions {
-  flex: 1;
-  overflow-y: auto;
+  padding-left: 16px;
+}
+.sidebar .more {
+  align-self: flex-start;
+}
+header.title .where {
+  margin-left: 10px;
+  font-weight: 400;
 }
 .session {
   display: flex;

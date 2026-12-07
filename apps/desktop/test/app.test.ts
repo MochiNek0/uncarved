@@ -6,8 +6,9 @@ import { realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createApp } from "../src/app.ts";
+import { createApp, type Storage } from "../src/app.ts";
 import type { Spawn } from "../src/jade.ts";
+import { keyOf } from "../src/store.ts";
 
 const BIN = path.resolve(import.meta.dir, "../../jade/bin/jade.js");
 
@@ -69,7 +70,13 @@ async function setup(script: Step[]) {
     stops.push(close);
     return { write: (line) => void child.stdin.write(line), close };
   };
-  return { cwd, spawn };
+  /** 同一个 JADE_HOME 下的另一个工作目录 */
+  const folder = async () => {
+    const d = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-cwd-")));
+    tmp.push(d);
+    return d;
+  };
+  return { cwd, spawn, folder };
 }
 
 /** 等到 check 成立 */
@@ -83,11 +90,13 @@ async function until(check: () => unknown, what: string, ms = 20_000) {
 
 test("a message runs through the window's state: the approval is a dialog, the write a card, the turn lists its changes; the session resumes", async () => {
   const { cwd, spawn } = await setup([{ tool: { name: "write_file", input: { path: "a.txt", content: "one\ntwo\n" } } }, { say: "**written**" }]);
-  const app = createApp(spawn, { name: "test", version: "0" });
-  await app.openFolder(cwd);
-  expect(app.state.failure).toBeUndefined();
-  expect(app.state.info).toMatchObject({ protocol: 1, cwd, services: { undo: true } });
-  expect(app.state.model?.model).toBe("s1");
+  const app = createApp(spawn, { client: { name: "test", version: "0" } });
+  await app.addFolder(cwd);
+  const ws = keyOf(cwd);
+  const w = () => app.state.workspaces[ws]!;
+  expect(w().process).toBe("ready");
+  expect(w().info).toMatchObject({ protocol: 1, cwd, services: { undo: true } });
+  expect(w().model?.model).toBe("s1");
 
   // 没有会话时发消息：先开一个
   await app.submit("write it");
@@ -108,8 +117,8 @@ test("a message runs through the window's state: the approval is a dialog, the w
   expect(s().items[3]).toMatchObject({ changes: [{ path: "a.txt", status: "added", added: 2, removed: 0 }] });
   expect(await readFile(path.join(cwd, "a.txt"), "utf8")).toBe("one\ntwo\n");
   // 一轮结束后侧栏的列表有了它
-  await until(() => app.state.list.some((x) => x.id === id), "the session in the list");
-  expect(app.state.list.find((x) => x.id === id)?.title).toBe("write it");
+  await until(() => w().sessions.some((x) => x.id === id), "the session in the list");
+  expect(w().sessions.find((x) => x.id === id)?.title).toBe("write it");
 
   // 展开工具卡片：取来没随项发的内容（卡片本身是完整的，不再发）
   expect(s().items[1]).toMatchObject({ more: true });
@@ -119,26 +128,82 @@ test("a message runs through the window's state: the approval is a dialog, the w
   // 关掉再从侧栏打开：取回最近的一页
   await app.closeSession(id);
   expect(app.state.sessions[id]).toBeUndefined();
-  await app.openSession(id);
+  await app.openSession(ws, id);
   expect(app.state.current).toBe(id);
   expect(s().items.map((i) => i.kind)).toEqual(["user", "tool", "assistant", "turn"]);
   expect(s().items[3]).toMatchObject({ changes: [{ path: "a.txt" }] });
   app.shutdown();
 }, 60_000);
 
+test("each folder has its own jade; the sidebar comes from the session index; an idle folder's jade stops; folders are remembered", async () => {
+  const { cwd: a, spawn, folder } = await setup([{ say: "hello" }]);
+  const b = await folder();
+  let saved: string[] = [];
+  const storage: Storage = { folders: () => saved, setFolders: (f) => void (saved = f) };
+  const idleMs = 10 * 60 * 1000;
+  const app = createApp(spawn, { storage, idleMs });
+  await app.boot();
+  expect(app.state.workspaces).toEqual({});
+
+  await app.addFolder(a);
+  await app.addFolder(b);
+  const [wa, wb] = [keyOf(a), keyOf(b)];
+  expect(app.running().sort()).toEqual([wa, wb].sort());
+  expect(saved).toEqual([a, b]);
+  expect(app.state.folders).toEqual([wa, wb]);
+  expect(app.state.selected).toBe(wb);
+
+  // 在 a 里说一句：它进了索引，侧栏在 a 下面列出来
+  const id = (await app.newSession(wa))!;
+  expect(app.state.sessions[id]?.ws).toBe(wa);
+  await app.submit("hi");
+  await until(() => app.state.workspaces[wa]!.sessions.some((x) => x.id === id), "the session under its folder");
+  expect(app.state.workspaces[wb]!.sessions).toEqual([]);
+
+  // b 没有会话开着：闲够了结束它的 jade；a 有会话开着，不结束
+  app.sweep(0);
+  app.sweep(idleMs);
+  expect(app.running()).toEqual([wa]);
+  expect(app.state.workspaces[wb]!.process).toBe("stopped");
+  // 要用时再起
+  const other = (await app.newSession(wb))!;
+  expect(app.running().sort()).toEqual([wa, wb].sort());
+  await app.closeSession(other);
+
+  // 拿掉 a：会话关掉、jade 结束，记的文件夹只剩 b；它在索引里有会话，仍列在侧栏（不再是用户加的）
+  await app.removeFolder(wa);
+  expect(app.state.sessions[id]).toBeUndefined();
+  expect(app.running()).toEqual([wb]);
+  expect(saved).toEqual([b]);
+  expect(app.state.workspaces[wa]).toMatchObject({ pinned: false, process: "stopped" });
+  await app.refreshList();
+  expect(app.state.workspaces[wa]!.sessions.map((x) => x.id)).toEqual([id]);
+  app.shutdown();
+  expect(app.running()).toEqual([]);
+
+  // 重开窗口：记着的文件夹列出来，起第一个
+  const again = createApp(spawn, { storage, idleMs });
+  await again.boot();
+  expect(again.state.folders).toEqual([wb]);
+  expect(again.running()).toEqual([wb]);
+  await until(() => again.state.workspaces[wa]?.sessions.length, "the index in the sidebar");
+  again.shutdown();
+}, 60_000);
+
 test("a jade that cannot start, or exits, is reported with its reason", async () => {
   const app = createApp(async () => {
     throw new Error("jade is not installed, or not on PATH");
   });
-  await app.openFolder("C:/nowhere");
-  expect(app.state.failure).toContain("not installed");
+  await app.addFolder("C:/nowhere");
+  expect(app.state.workspaces[keyOf("C:/nowhere")]).toMatchObject({ process: "failed", failure: expect.stringContaining("not installed") });
 
   const { cwd, spawn } = await setup([]);
   const dying = createApp(async (where, on) => {
     const pipe = await spawn(where, on);
     return { ...pipe, write: () => pipe.close() };
   });
-  await dying.openFolder(cwd);
-  await until(() => dying.state.failure, "the exit");
-  expect(dying.state.failure).toContain("jade exited");
+  await dying.addFolder(cwd);
+  const w = () => dying.state.workspaces[keyOf(cwd)]!;
+  await until(() => w().failure, "the exit");
+  expect(w()).toMatchObject({ process: "failed", failure: expect.stringContaining("jade exited") });
 }, 60_000);

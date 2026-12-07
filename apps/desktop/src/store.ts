@@ -8,6 +8,8 @@ export const MAX_ITEMS = 500;
 
 export interface SessionState {
   id: string;
+  /** 它在哪个工作区（workspaces 的键） */
+  ws: string;
   title?: string;
   /** 按日志顺序：有 seq 的按 seq，print 放在它的 after 之后 */
   items: Item[];
@@ -33,8 +35,8 @@ export interface SessionState {
   details: Record<string, { details?: Text; card?: CardBlock[] }>;
 }
 
-/** 等用户回答的对话框（ui/select、ui/input） */
-export type Dialog = { key: number; session?: string } & ({ kind: "select"; params: SelectParams } | { kind: "input"; params: InputParams });
+/** 等用户回答的对话框（ui/select、ui/input）。ws 是问的那个 jade 的工作区 */
+export type Dialog = { key: number; ws?: string; session?: string } & ({ kind: "select"; params: SelectParams } | { kind: "input"; params: InputParams });
 
 export interface Toast {
   key: number;
@@ -46,6 +48,7 @@ export interface Toast {
 
 export interface Job {
   job: number;
+  ws: string;
   session?: string;
   kind?: string;
   title: string;
@@ -54,29 +57,56 @@ export interface Job {
   tail?: Text;
 }
 
-export interface AppState {
-  /** 打开的工作区（文件夹） */
-  cwd?: string;
-  /** jade 起来了、握手完 */
+/**
+ * 一个工作区（文件夹，desktop.md 2.2）：用户加的，或者会话索引里出现过的。有会话开着时有它自己的 jade 进程；
+ * 模型和模式是进程的，所以记在这里
+ */
+export interface WorkspaceState {
+  /** 显示和起 jade 用的路径（用户选的、或者索引里记的写法） */
+  cwd: string;
+  process: "stopped" | "starting" | "ready" | "failed";
   info?: InitializeResult;
   /** 起不来、退出了：给用户看的原因 */
   failure?: string;
-  /** 侧栏：这个工作区的会话 */
-  list: SessionSummary[];
-  /** 打开着的会话 */
-  sessions: Record<string, SessionState>;
-  current?: string;
   model?: ModelInfo;
   mode?: string;
-  dialogs: Dialog[];
-  toasts: Toast[];
-  jobs: Record<number, Job>;
+  /** 会话索引里这个目录的会话，最近的在前 */
+  sessions: SessionSummary[];
+  /** 索引里还有更早的 */
+  more: boolean;
+  /** 用户加的文件夹（只从索引来的是 false） */
+  pinned: boolean;
 }
 
-export const emptyApp = (): AppState => ({ list: [], sessions: {}, dialogs: [], toasts: [], jobs: {} });
+export interface AppState {
+  /** 键是 keyOf(路径) */
+  workspaces: Record<string, WorkspaceState>;
+  /** 用户加的文件夹，按加的顺序 */
+  folders: string[];
+  /** 选中的工作区：没有会话开着时"新会话"开在这里 */
+  selected?: string;
+  /** 打开着的会话（全部工作区的） */
+  sessions: Record<string, SessionState>;
+  current?: string;
+  dialogs: Dialog[];
+  toasts: Toast[];
+  /** 键是 "工作区键#job"：每个 jade 的 job 编号各自从 1 开始 */
+  jobs: Record<string, Job>;
+}
 
-export const emptySession = (id: string, title?: string): SessionState => ({
+export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, dialogs: [], toasts: [], jobs: {} });
+
+/** 工作区的键：同一个目录的不同写法（大小写、斜杠、末尾的分隔符）算一个 */
+export function keyOf(cwd: string): string {
+  const p = cwd.replace(/[\\/]+$/, "");
+  return /^[A-Za-z]:/.test(p) || p.startsWith("\\\\") ? p.replace(/\//g, "\\").toLowerCase() : p;
+}
+
+export const emptyWorkspace = (cwd: string, pinned: boolean): WorkspaceState => ({ cwd, process: "stopped", sessions: [], more: false, pinned });
+
+export const emptySession = (id: string, ws: string, title?: string): SessionState => ({
   id,
+  ws,
   ...(title ? { title } : {}),
   items: [],
   more: false,
@@ -181,15 +211,16 @@ export function applySession(s: SessionState, method: string, p: Record<string, 
 
 let toastKey = 0;
 
-/** 落一条通知：带 session 的交给那个会话，其余是整个窗口的 */
-export function apply(app: AppState, method: string, params: unknown): void {
+/** 落一条通知（ws 是发来它的那个 jade 的工作区）：带 session 的交给那个会话，模型和模式是这个工作区的，其余是整个窗口的 */
+export function apply(app: AppState, ws: string, method: string, params: unknown): void {
   const p = (params ?? {}) as Record<string, unknown>;
+  const w = app.workspaces[ws];
   switch (method) {
     case "model":
-      app.model = p.model as ModelInfo | undefined;
+      if (w) w.model = p.model as ModelInfo | undefined;
       return;
     case "mode":
-      app.mode = p.mode as string;
+      if (w) w.mode = p.mode as string;
       return;
     case "notify":
       app.toasts.push({ key: ++toastKey, message: p.message as string, level: (p.level as string) ?? "info" });
@@ -203,25 +234,27 @@ export function apply(app: AppState, method: string, params: unknown): void {
       return;
     }
     case "job/add":
-    case "job/update":
-      app.jobs[p.job as number] = { ...app.jobs[p.job as number], ...(p as unknown as Job) };
+    case "job/update": {
+      const key = `${ws}#${p.job as number}`;
+      app.jobs[key] = { ...app.jobs[key], ...(p as unknown as Job), ws };
       return;
+    }
     case "job/remove":
-      delete app.jobs[p.job as number];
+      delete app.jobs[`${ws}#${p.job as number}`];
       return;
     case "session/replaced": {
       // /clear、/resume、/rewind：标签页里换了会话
       const old = p.session as string;
       const next = p.next as { session: string; title?: string };
       delete app.sessions[old];
-      app.sessions[next.session] = emptySession(next.session, next.title);
+      app.sessions[next.session] = emptySession(next.session, ws, next.title);
       if (app.current === old) app.current = next.session;
       return;
     }
     case "session/closed": {
       const id = p.session as string;
       delete app.sessions[id];
-      if (app.current === id) app.current = Object.keys(app.sessions)[0];
+      if (app.current === id) app.current = undefined;
       return;
     }
     default: {
