@@ -11,7 +11,7 @@ import type { LogEvent, RuntimeNotice } from "uncarved";
 import type { Frontend, OpenOptions, Session, SessionManager, StartedSession, Text } from "@uncarved/jade-api";
 import { errorText, InputController } from "@uncarved/jade-api/frontend";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
-import type { Commands, Completions, Keys, Models, Renderers, SessionIndex, Steer, Withdraw } from "@uncarved/jade-api/services";
+import type { CardBlock, Commands, Completions, Keys, Models, Renderers, SessionIndex, Steer, Withdraw } from "@uncarved/jade-api/services";
 import { clean, hasText, type Item, Items, itemsOf, MAX_DETAILS } from "./items.ts";
 import type { DesktopUI } from "./ui.ts";
 
@@ -426,11 +426,10 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       case "item/details": {
         const tab = tabOf(p);
         const id = str(p, "id");
-        let details = tab.items.details(id);
         // 丢了（或者是恢复之前的）：从日志重新算
-        if (details === undefined) details = itemsOf(await tab.s.history(), { cwd, renderers, warn: () => {} }).details.details(id);
-        if (details === undefined) throw new RpcFailure(NO_DETAILS, `no details for ${id}`);
-        return { details: clip(details) };
+        const found = tab.items.details(id) ?? itemsOf(await tab.s.history(), { cwd, renderers, warn: () => {} }).details.details(id);
+        if (found === undefined) throw new RpcFailure(NO_DETAILS, `no details for ${id}`);
+        return { ...(found.details !== undefined ? { details: clip(found.details) } : {}), ...(found.card ? { card: clipCard(found.card) } : {}) };
       }
 
       case "session/submit": {
@@ -546,6 +545,21 @@ function clip(t: Text): Text {
   };
   const out = walk(t);
   return cut ? [out, { text: `\n… cut at ${MAX_DETAILS} characters`, style: "dim" }] : out;
+}
+
+/** 完整的卡片里的长文字（代码、diff、命令输出、markdown）合起来最多 MAX_DETAILS 个字符；图片不截 */
+function clipCard(card: CardBlock[]): CardBlock[] {
+  let left = MAX_DETAILS;
+  const note = `\n… cut at ${MAX_DETAILS} characters`;
+  return card.map((b) => {
+    if (b.type === "text") return { ...b, text: clip(b.text) };
+    const field = b.type === "diff" ? "patch" : b.type === "terminal" ? "output" : b.type === "code" || b.type === "markdown" ? "text" : undefined;
+    if (!field) return b;
+    const s = String((b as Record<string, unknown>)[field] ?? "");
+    const kept = s.slice(0, Math.max(0, left));
+    left -= kept.length;
+    return { ...b, [field]: kept.length < s.length ? kept + note : kept };
+  });
 }
 
 /** 当前分支；不在仓库里或没有 git 时 undefined */

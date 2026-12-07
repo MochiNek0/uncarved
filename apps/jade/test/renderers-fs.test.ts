@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { diffLines, diffStats, hunks, renderDiff } from "../plugins/fs/diff.ts";
+import { diffLines, diffStats, hunks, renderDiff, unifiedPatch } from "../plugins/fs/diff.ts";
 import { fsRenderers } from "../plugins/fs/renderers.ts";
 import type { ToolRenderer } from "@uncarved/jade-api/services";
 
@@ -55,6 +55,15 @@ describe("diff", () => {
     expect(plain(renderDiff("x", "x"))).toContain("no changes");
     expect(diffStats(diffLines("", "a\nb\n"))).toEqual({ added: 2, removed: 0 });
     expect(diffStats(diffLines("a\r\nb\r\n", "a\nb\n"))).toEqual({ added: 0, removed: 0 });
+  });
+
+  test("unifiedPatch gives @@ headers per hunk and says how many lines it left out", () => {
+    const before = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
+    const after = before.replace("line 2\n", "two\n").replace("line 28\n", "twenty-eight\n");
+    const patch = unifiedPatch(diffLines(before, after));
+    expect(patch.split("\n").filter((l) => l.startsWith("@@"))).toEqual(["@@ -1,5 +1,5 @@", "@@ -25,6 +25,6 @@"]);
+    expect(unifiedPatch(diffLines(before, after), 3).split("\n").at(-1)).toBe("\\ … 10 more lines");
+    expect(unifiedPatch(diffLines("same", "same"))).toBe("");
   });
 
   test("long diffs are cut at maxLines", () => {
@@ -141,9 +150,19 @@ describe("result", () => {
     const input = { path: abs, old_string: "two", new_string: "TWO\nmore" };
     const before = r("edit_file").before!(input);
     const res = r("edit_file").result!({ toolUseId: "e1", input, text: "Edited a.ts (1 replacement)", isError: false, before })!;
-    expect(plain(res.line)).toBe("Edited a.ts (1 replacement) +2 -1");
+    expect(plain(res.line!)).toBe("Edited a.ts (1 replacement) +2 -1");
     expect(plain(res.details!)).toContain("2 + TWO");
     expect(plain(res.details!)).toContain("3 + more");
+    // 桌面版的卡片：相对路径的 unified diff
+    expect(res.card).toEqual([{ type: "diff", path: "a.ts", added: 2, removed: 1, patch: "@@ -1,3 +1,4 @@\n one\n-two\n+TWO\n+more\n three" }]);
+  });
+
+  test("lines after the result's first (a check's output) come before the diff in the card", async () => {
+    const { r, abs } = await workspace();
+    const input = { path: abs, old_string: "two", new_string: "2" };
+    const res = r("edit_file").result!({ toolUseId: "e4", input, text: "Edited a.ts\nlint: ok", isError: false, before: r("edit_file").before!(input) })!;
+    expect(res.card!.map((b) => b.type)).toEqual(["terminal", "diff"]);
+    expect(res.card![0]).toEqual({ type: "terminal", output: "lint: ok" });
   });
 
   test("write_file of a new file counts every line as added", async () => {
@@ -151,7 +170,22 @@ describe("result", () => {
     const input = { path: path.join(cwd, "b.txt"), content: "x\ny\n" };
     const before = r("write_file").before!(input);
     const res = r("write_file").result!({ toolUseId: "w1", input, text: "Wrote 2 lines to b.txt", isError: false, before })!;
-    expect(plain(res.line)).toBe("Wrote 2 lines to b.txt +2 -0");
+    expect(plain(res.line!)).toBe("Wrote 2 lines to b.txt +2 -0");
+    expect(res.card).toEqual([{ type: "diff", path: "b.txt", added: 2, removed: 0, patch: "@@ -0,0 +1,2 @@\n+x\n+y" }]);
+  });
+
+  test("read_file gives the desktop app numbered code and leaves the line to the default", async () => {
+    const { r, abs } = await workspace();
+    const res = r("read_file").result!({ toolUseId: "r1", input: { path: abs, offset: 2 }, text: "2\ttwo\n3\tthree\n(showing lines 2-3 of 9)", isError: false });
+    expect(res).toEqual({ card: [{ type: "code", path: "a.ts", text: "two\nthree", startLine: 2 }] });
+    expect(r("read_file").result!({ toolUseId: "r2", input: { path: abs }, text: "(empty file)", isError: false })).toBeUndefined();
+    expect(r("read_file").result!({ toolUseId: "r3", input: { path: abs }, text: "1\tx", isError: true })).toBeUndefined();
+  });
+
+  test("grep and glob results are monospace in the desktop app", async () => {
+    const { r } = await workspace();
+    expect(r("glob").result!({ toolUseId: "g1", input: { pattern: "*.ts" }, text: "a.ts\nb.ts", isError: false })).toEqual({ card: [{ type: "code", text: "a.ts\nb.ts" }] });
+    expect(r("grep").result!({ toolUseId: "g2", input: { pattern: "x" }, text: "bad regex", isError: true })).toBeUndefined();
   });
 
   test("errors and edits that will not apply use the default display", async () => {

@@ -7,7 +7,7 @@ import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
 import type { Span, Text } from "@uncarved/jade-api";
-import type { Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+import type { CardBlock, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
 
@@ -15,8 +15,8 @@ export type Item =
   | { kind: "user"; id: string; seq: number; text: string }
   | { kind: "assistant"; id: string; seq: number; text: string }
   | { kind: "thinking"; id: string; seq: number; text: string }
-  | { kind: "tool"; id: string; seq: number; toolUseId: string; name: string; call: Text; state: ToolState; result?: Text; more?: boolean }
-  | { kind: "event"; id: string; seq: number; plugin: string; line: Text; more?: boolean }
+  | { kind: "tool"; id: string; seq: number; toolUseId: string; name: string; call: Text; state: ToolState; result?: Text; card?: CardBlock[]; more?: boolean }
+  | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: CardBlock[]; more?: boolean }
   | { kind: "print"; id: string; text: Text; more?: boolean }
   | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage };
 
@@ -28,6 +28,18 @@ const MAX_DETAIL_LINES = 2000;
 export const MAX_DETAILS = 200_000;
 /** 最多记着这么多项的展开内容，最早的先丢；丢了的从日志重新算（见 frontend.ts 的 item/details） */
 const MAX_KEPT_DETAILS = 300;
+/** 对话项里的卡片序列化后最多这么多字节：多的块从后往前换成 omitted，完整的经 item/details 取 */
+export const MAX_CARD_BYTES = 16 * 1024;
+/** 对话项里 terminal 块的输出只留最后这么多行 */
+const MAX_TERMINAL_LINES = 200;
+/** 块被省略时留下的标题字段 */
+const TITLE_FIELDS = ["path", "command", "added", "removed", "exitCode"] as const;
+
+/** 一项展开的内容：插件给的 details，和对话项里放不下的完整卡片 */
+export interface Expanded {
+  details?: Text;
+  card?: CardBlock[];
+}
 
 /** 去掉字符串里旧写法的 ANSI 颜色：外壳只认 Span 的样式。片段和嵌套照留 */
 export function clean(t: Text | undefined | null): Text {
@@ -50,6 +62,49 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s
 const firstLine = (t: Text): Text => (typeof t === "string" ? t.split("\n")[0]! : t);
 const textOf = (blocks: Block[]) => blocks.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("\n");
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** 插件给的块去掉 ANSI 颜色；不是 { type: string } 的扔掉 */
+function cleanCard(card: unknown): CardBlock[] {
+  if (!Array.isArray(card)) return [];
+  return card.flatMap((b): CardBlock[] => {
+    if (b === null || typeof b !== "object" || typeof (b as { type?: unknown }).type !== "string") return [];
+    const block = b as CardBlock;
+    switch (block.type) {
+      case "text":
+        return [{ ...block, text: clean(block.text) }];
+      case "terminal":
+        return [{ ...block, output: stripVTControlCharacters(String(block.output ?? "")) }];
+      case "table":
+        return [{ ...block, rows: Array.isArray(block.rows) ? block.rows.map((r) => (Array.isArray(r) ? r.map(clean) : [])) : [] }];
+      default:
+        return [block];
+    }
+  });
+}
+
+/**
+ * 对话项里放得下的卡片：terminal 只留最后 MAX_TERMINAL_LINES 行，整张超过 MAX_CARD_BYTES 时从后往前把块换成
+ * 只有标题字段的 { omitted: true }。cut 说明有没有省略（这时完整的卡片要留着给 item/details）
+ */
+export function fitCard(card: CardBlock[]): { shown: CardBlock[]; cut: boolean } {
+  let cut = false;
+  const shown = card.map((b): CardBlock => {
+    if (b.type !== "terminal") return b;
+    const lines = b.output.split("\n");
+    if (lines.length <= MAX_TERMINAL_LINES) return b;
+    cut = true;
+    return { ...b, output: lines.slice(-MAX_TERMINAL_LINES).join("\n") };
+  });
+  const size = () => Buffer.byteLength(JSON.stringify(shown));
+  for (let i = shown.length - 1; i >= 0 && size() > MAX_CARD_BYTES; i--) {
+    const b = shown[i] as Record<string, unknown>;
+    const stub: Record<string, unknown> = { type: b.type, omitted: true };
+    for (const k of TITLE_FIELDS) if (b[k] !== undefined) stub[k] = b[k];
+    shown[i] = stub as unknown as CardBlock;
+    cut = true;
+  }
+  return { shown, cut };
+}
 
 /** 显示用的路径：工作目录里的用相对路径，其余用绝对路径；都用正斜杠（同 tui 的 render.ts） */
 function display(cwd: string, full: string): string {
@@ -84,7 +139,7 @@ export class Items {
   readonly #befores = new Map<string, unknown>();
   /** 调用行省略了的参数（renderer.details），结果出来后放在展开内容的最前面 */
   readonly #callDetails = new Map<string, Text>();
-  readonly #details = new Map<string, Text>();
+  readonly #details = new Map<string, Expanded>();
   readonly #failed = new Set<string>();
   #turnUsage: Required<Usage> | undefined;
   /** 最近一轮以 error、aborted 结束：随后抛出的同一个错误前端不必再显示 */
@@ -95,7 +150,7 @@ export class Items {
   }
 
   /** 一项展开的内容；没有或已经丢了时 undefined */
-  details(id: string): Text | undefined {
+  details(id: string): Expanded | undefined {
     return this.#details.get(id);
   }
 
@@ -106,11 +161,23 @@ export class Items {
 
   /** 记下一项展开的内容，返回有没有 */
   keep(id: string, details: Text | undefined): boolean {
-    if (!hasText(details)) return false;
+    return this.#expand(id, details).more === true;
+  }
+
+  /** 记下一项展开的内容和放不下的完整卡片；返回对话项要加上的 card、more */
+  #expand(id: string, details: Text | undefined, card?: unknown): { card?: CardBlock[]; more?: true } {
+    const full = cleanCard(card);
+    const fit = full.length ? fitCard(full) : undefined;
+    const kept: Expanded = {
+      ...(hasText(details) ? { details: clean(details) } : {}),
+      ...(fit?.cut ? { card: full } : {}),
+    };
+    const shown = fit ? { card: fit.shown } : {};
     this.#details.delete(id);
-    this.#details.set(id, clean(details));
+    if (kept.details === undefined && kept.card === undefined) return shown;
+    this.#details.set(id, kept);
     while (this.#details.size > MAX_KEPT_DETAILS) this.#details.delete(this.#details.keys().next().value!);
-    return true;
+    return { ...shown, more: true };
   }
 
   #renderer(name: string): { plugin: string; renderer: ToolRenderer } | undefined {
@@ -209,8 +276,7 @@ export class Items {
       return;
     }
     if (mine && hasText(mine.line)) {
-      const more = this.keep(d.toolUseId, joinDetails([call, mine.details]));
-      this.#update(item, { state, result: clean(firstLine(mine.line)), ...(more ? { more } : {}) });
+      this.#update(item, { state, result: clean(firstLine(mine.line!)), ...this.#expand(d.toolUseId, joinDetails([call, mine.details]), mine.card) });
       return;
     }
     const lines = text.split("\n");
@@ -218,11 +284,13 @@ export class Items {
     const width = d.isError ? 200 : 160;
     const hidden = lines.length > shown || lines.some((l) => l.length > width);
     const full = lines.length > MAX_DETAIL_LINES ? `${lines.slice(0, MAX_DETAIL_LINES).join("\n")}\n… ${lines.length - MAX_DETAIL_LINES} more lines` : text;
-    const more = this.keep(d.toolUseId, joinDetails([call, hidden ? full : undefined]));
     const result: Text = d.isError
       ? { text: lines.slice(0, shown).map((l) => clip(l, width)).join("\n"), style: "error" }
       : `${clip(lines[0] ?? "", width)}${lines.length > 1 ? ` (+${lines.length - 1} lines)` : ""}`;
-    this.#update(item, { state, result, ...(more ? { more } : {}) });
+    // 只给了卡片：卡片代替完整的结果文字
+    const card = cleanCard(mine?.card);
+    const expanded = card.length ? this.#expand(d.toolUseId, call, card) : this.#expand(d.toolUseId, joinDetails([call, hidden ? full : undefined]));
+    this.#update(item, { state, result, ...expanded });
   }
 
   #forget(toolUseId: string): void {
@@ -312,8 +380,7 @@ export class Items {
         return this.#renderFailed(found.plugin, e.type, err);
       }
       if (!shown || !hasText(shown.line)) return;
-      const more = this.keep(id, shown.details);
-      this.#o.emit("add", { kind: "event", id, seq: e.seq, plugin, line: clean(firstLine(shown.line)), ...(more ? { more } : {}) });
+      this.#o.emit("add", { kind: "event", id, seq: e.seq, plugin, line: clean(firstLine(shown.line)), ...this.#expand(id, shown.details, shown.card) });
       return;
     }
     if (!e.type.endsWith("/notice")) return;

@@ -107,6 +107,27 @@ export function diffStats(lines: DiffLine[]): DiffStats {
   return { added, removed };
 }
 
+/** unifiedPatch 最多这么多行（不算段头），多的说明省略了几行 */
+const MAX_PATCH_LINES = 5000;
+
+/** unified diff 的各段（"@@ -a,b +c,d @@" 开头，不带 ---/+++ 文件头）：桌面版卡片里的 diff 块 */
+export function unifiedPatch(lines: DiffLine[], maxLines = MAX_PATCH_LINES): string {
+  const out: string[] = [];
+  let shown = 0;
+  let total = 0;
+  for (const h of hunks(lines)) {
+    total += h.length;
+    if (shown >= maxLines) continue;
+    const old = h.filter((l) => l.kind !== "+");
+    const now = h.filter((l) => l.kind !== "-");
+    out.push(`@@ -${old[0]?.old ?? 0},${old.length} +${now[0]?.new ?? 0},${now.length} @@`);
+    for (const l of h.slice(0, maxLines - shown)) out.push(`${l.kind}${l.text}`);
+    shown += Math.min(h.length, maxLines - shown);
+  }
+  if (total > shown) out.push(`\\ … ${total - shown} more lines`);
+  return out.join("\n");
+}
+
 /**
  * 显示用：每行前面是行号（新增行用新文件的行号，其余用旧文件的），段与段之间用 ⋯ 分开。
  * 超过 maxLines 行时截断

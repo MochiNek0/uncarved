@@ -36,6 +36,17 @@ describe("bash", () => {
   test("odd input does not throw", () => {
     expect(r("bash").summary!(null)).toBe("");
   });
+
+  test("the desktop app gets the output as a terminal block; the terminal keeps the default line", () => {
+    const result = (text: string) => r("bash").result!({ toolUseId: "b1", input: { command: "make" }, text, isError: false });
+    expect(result("Exit code 2\n<stdout>\nbuilding\n</stdout>\n<stderr>\nfailed\n</stderr>")).toEqual({
+      card: [{ type: "terminal", command: "make", output: "building\nfailed", exitCode: 2 }],
+    });
+    expect(result("Exit code 0")).toEqual({ card: [{ type: "terminal", command: "make", output: "", exitCode: 0 }] });
+    expect(result("Timed out after 1000ms (killed).\n<stdout>\npartial\n</stdout>")).toEqual({ card: [{ type: "terminal", command: "make", output: "partial" }] });
+    // 放到后台的：只是一句说明
+    expect(result("Started background shell bg1. Read its output with bash_output, stop it with kill_shell.")).toBeUndefined();
+  });
 });
 
 test("bash_output and kill_shell show the shell id", () => {

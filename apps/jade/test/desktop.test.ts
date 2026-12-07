@@ -157,7 +157,8 @@ describe("jade --desktop", () => {
     expect(awaiting).toMatchObject({ name: "write_file", state: "awaiting" });
     d.write({ id: ask.id, result: { value: "once" } });
     await d.turnEnded(s);
-    expect(d.items(s).find((i) => i.kind === "tool")).toMatchObject({ state: "done" });
+    // 卡片里是这次写入的 diff
+    expect(d.items(s).find((i) => i.kind === "tool")).toMatchObject({ state: "done", card: [{ type: "diff", path: "a.txt", added: 1, removed: 0, patch: "@@ -0,0 +1,1 @@\n+hi" }] });
     expect(await readFile(path.join(d.cwd, "a.txt"), "utf8")).toBe("hi");
     d.end();
     expect(await d.exited).toBe(0);
@@ -193,9 +194,11 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
-  test("a closed session resumes; session/items pages its conversation and item/details expands a tool result", async () => {
+  test("a closed session resumes; session/items pages its conversation and item/details gives the card too big for the item", async () => {
     const d = await desktop([{ tool: { name: "read_file", input: { path: "notes.txt" } } }, { say: "read" }, { say: "more" }, { say: "again" }]);
-    await writeFile(path.join(d.cwd, "notes.txt"), "line one\nline two\nline three\n");
+    // 超过 16 KB：对话项里的 code 块省略，完整的经 item/details 取
+    const lines = ["line one", "line two", "line three", ...Array.from({ length: 1000 }, (_, i) => `filler line ${i} ${"-".repeat(20)}`)];
+    await writeFile(path.join(d.cwd, "notes.txt"), `${lines.join("\n")}\n`);
     const s = await opened(d);
     await d.call("session/submit", { session: s, text: "read notes" });
     await d.turnEnded(s);
@@ -206,15 +209,16 @@ describe("jade --desktop", () => {
 
     const back = await d.call("session/open", { resume: s });
     expect(back).toMatchObject({ session: s, messages: 6 });
-    const last = await d.call("session/items", { session: s, limit: 3 });
-    expect(last.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "assistant", "turn"]);
+    // 读进来的文件超过假模型的上下文（1000 token），jade/compact 在第二轮清掉了旧的工具输出
+    const last = await d.call("session/items", { session: s, limit: 4 });
+    expect(last.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "event", "assistant", "turn"]);
     expect(last.more).toBe(true);
     const older = await d.call("session/items", { session: s, before: last.items[0].seq, limit: 100 });
     expect(older.more).toBe(false);
     const tool = older.items.find((i: { kind: string }) => i.kind === "tool");
-    expect(tool).toMatchObject({ name: "read_file", state: "done", more: true });
-    const { details } = await d.call("item/details", { session: s, id: tool.id });
-    expect(JSON.stringify(details)).toContain("line three");
+    expect(tool).toMatchObject({ name: "read_file", state: "done", more: true, card: [{ type: "code", path: "notes.txt", omitted: true }] });
+    const { card } = await d.call("item/details", { session: s, id: tool.id });
+    expect(card).toEqual([{ type: "code", path: "notes.txt", text: lines.join("\n"), startLine: 1 }]);
     expect(await d.call("item/details", { session: s, id: "nothing" })).toMatchObject({ error: { code: 1003 } });
 
     // 恢复的会话照样能接着说
