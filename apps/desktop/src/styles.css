@@ -222,8 +222,10 @@ header.title {
   justify-content: center;
 }
 .logo {
-  font-size: 40px;
-  color: var(--accent);
+  width: 96px;
+  height: 96px;
+  image-rendering: pixelated;
+  align-self: center;
 }
 .failure pre {
   text-align: left;

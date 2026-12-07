@@ -7,6 +7,8 @@ import { Composer } from "./Composer.tsx";
 import { Conversation } from "./Conversation.tsx";
 import { Dialogs } from "./Dialogs.tsx";
 import { Txt } from "./Txt.tsx";
+// 吉祥物：jade 的 logo（apps/jade/assets/logo.svg），应用图标也是从它画的
+import mascot from "../../../jade/assets/logo.svg";
 
 export function Shell(props: { app: App; pickFolder: () => Promise<string | undefined> }) {
   const a = props.app;
@@ -43,7 +45,7 @@ export function Shell(props: { app: App; pickFolder: () => Promise<string | unde
 function Welcome(props: { choose: () => void }) {
   return (
     <div class="welcome">
-      <div class="logo">◆</div>
+      <img class="logo" src={mascot} alt="" />
       <h1>Jade</h1>
       <p>Open a folder to start working in it.</p>
       <button class="primary" onClick={props.choose}>
@@ -73,7 +75,7 @@ function Empty(props: { app: App }) {
   return (
     <>
       <div class="empty">
-        <div class="logo">◆</div>
+        <img class="logo" src={mascot} alt="" />
         <p>What should jade do in {baseName(props.app.state.cwd ?? "")}?</p>
       </div>
       <Show when={props.app.state.info}>
