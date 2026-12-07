@@ -46,15 +46,29 @@ export function ModelsPage(props: { app: App; ws: string }) {
 
   return (
     <>
-      <div class="field">
-        <div class="field-label">Model in use</div>
-        <div class="field-row">
+      <section class="set-section">
+        <div class="set-row">
+          <div class="set-row-text">
+            <div class="set-row-title">Model in use</div>
+            <div class="set-row-hint">New requests in every folder use this model.</div>
+          </div>
           <ModelPicker app={props.app} ws={props.ws} down />
         </div>
-      </div>
-      <div class="field">
-        <div class="field-label">Model providers</div>
-        <p class="t-dim field-hint">Saved in {w()?.info?.home ?? "the jade home folder"} and shared by every folder.</p>
+      </section>
+      <section class="set-section">
+        <div class="set-head">
+          <div>
+            <div class="set-title">Model providers</div>
+            <div class="set-row-hint" title={w()?.info?.home}>
+              Saved in the jade home folder (models.json and .env), shared by every folder.
+            </div>
+          </div>
+          <Show when={open() !== "new"}>
+            <button class="primary small" onClick={() => setOpen("new")}>
+              <I.new size={14} /> Add provider
+            </button>
+          </Show>
+        </div>
         <Show when={failed()}>
           <p class="t-error">
             {failed()}{" "}
@@ -63,51 +77,77 @@ export function ModelsPage(props: { app: App; ws: string }) {
             </button>
           </p>
         </Show>
-        <Show when={services()} fallback={<Show when={!failed()}><div class="t-dim"><I.busy spin /> Loading</div></Show>}>
+        <Show
+          when={services()}
+          fallback={
+            <Show when={!failed()}>
+              <div class="t-dim set-loading">
+                <I.busy spin /> Loading
+              </div>
+            </Show>
+          }
+        >
           {(list) => (
-            <div class="providers">
-              <For each={list()}>
-                {(s) => (
-                  <Show
-                    when={open() === s.id}
-                    fallback={
-                      <button class="provider-row" onClick={() => setOpen(s.id)}>
-                        <span class={`key-dot ${s.hasKey ? "ok" : "missing"}`} title={s.hasKey ? "API key saved" : "No API key"} />
-                        <span class="provider-name">{s.label}</span>
-                        <span class="t-dim provider-meta">
-                          {kindLabel(s.kind)} · {s.models.length} model{s.models.length === 1 ? "" : "s"}
-                        </span>
-                        <Show when={s.current}>
-                          <span class="tag">In use</span>
-                        </Show>
-                        <I.collapsed size={14} />
-                      </button>
-                    }
-                  >
-                    <ServiceEditor app={props.app} ws={props.ws} service={s} done={done} cancel={() => setOpen(undefined)} />
-                  </Show>
-                )}
-              </For>
-              <Show when={list().length === 0 && open() !== "new"}>
-                <p class="t-dim">No model providers yet. Add one to start using jade.</p>
-              </Show>
-              <Show
-                when={open() === "new"}
-                fallback={
-                  <button class="add-provider" onClick={() => setOpen("new")}>
-                    <I.new /> Add model provider
-                  </button>
-                }
-              >
+            <>
+              <Show when={open() === "new"}>
                 <ServiceEditor app={props.app} ws={props.ws} done={done} cancel={() => setOpen(undefined)} />
               </Show>
-            </div>
+              <Show
+                when={list().length > 0}
+                fallback={
+                  <Show when={open() !== "new"}>
+                    <div class="set-empty">
+                      <I.model size={20} />
+                      <div>No model providers yet</div>
+                      <div class="set-row-hint">Add one with its address and API key to start using jade.</div>
+                    </div>
+                  </Show>
+                }
+              >
+                <div class="list-card">
+                  <For each={list()}>
+                    {(s) => (
+                      <Show
+                        when={open() === s.id}
+                        fallback={
+                          <button class="provider-row" onClick={() => setOpen(s.id)}>
+                            <span class={`key-dot ${s.hasKey ? "ok" : "missing"}`} title={s.hasKey ? "API key saved" : "No API key"} />
+                            <span class="provider-text">
+                              <span class="provider-name">{s.label}</span>
+                              <span class="provider-meta">
+                                {[kindLabel(s.kind), hostOf(s.baseURL), `${s.models.length} model${s.models.length === 1 ? "" : "s"}`].filter(Boolean).join(" · ")}
+                              </span>
+                            </span>
+                            <Show when={s.current}>
+                              <span class="tag">In use</span>
+                            </Show>
+                            <I.collapsed size={14} class="chev" />
+                          </button>
+                        }
+                      >
+                        <ServiceEditor app={props.app} ws={props.ws} service={s} done={done} cancel={() => setOpen(undefined)} />
+                      </Show>
+                    )}
+                  </For>
+                </div>
+              </Show>
+            </>
           )}
         </Show>
-      </div>
+      </section>
     </>
   );
 }
+
+/** 地址的主机名；不是网址时原样 */
+const hostOf = (url: string | undefined) => {
+  if (!url) return undefined;
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+};
 
 /** 一个服务的编辑卡片：Apply 保存（出错时留在卡片上），Cancel 收起；保存过的、不在用的可以删 */
 function ServiceEditor(props: { app: App; ws: string; service?: ModelService; done: () => void; cancel: () => void }) {
@@ -201,51 +241,78 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
         <Show when={s?.current}>
           <span class="tag">In use</span>
         </Show>
+        <span class="spacer" />
+        <button class="icon-button" title="Close" onClick={props.cancel}>
+          <I.close />
+        </button>
       </div>
-      <label class="form-row">
-        <span>Name</span>
-        <input value={name()} placeholder="optional, e.g. DeepSeek" onInput={(e) => setName(e.currentTarget.value)} />
-      </label>
-      <div class="form-row">
-        <span>Protocol</span>
-        <div class="segmented">
-          <For each={KINDS}>
-            {(k) => (
-              <button class={kind() === k.key ? "on" : ""} onClick={() => setKind(k.key)}>
-                {k.label}
-              </button>
-            )}
-          </For>
+      <div class="form-grid">
+        <label class="form-field">
+          <span class="form-label">Name</span>
+          <input value={name()} placeholder="optional, e.g. DeepSeek" onInput={(e) => setName(e.currentTarget.value)} />
+        </label>
+        <div class="form-field">
+          <span class="form-label">Protocol</span>
+          <div class="segmented fill">
+            <For each={KINDS}>
+              {(k) => (
+                <button class={kind() === k.key ? "on" : ""} onClick={() => setKind(k.key)}>
+                  {k.label}
+                </button>
+              )}
+            </For>
+          </div>
         </div>
-      </div>
-      <label class="form-row">
-        <span>Base URL</span>
-        <input value={url()} placeholder={KINDS.find((k) => k.key === kind())!.url} spellcheck={false} onInput={(e) => setUrl(e.currentTarget.value)} />
-      </label>
-      <div class="form-row">
-        <span>API key</span>
-        <div class="key-field">
-          <input
-            type="password"
-            value={key() ?? ""}
-            placeholder={key() === "" ? "will be removed" : s?.hasKey ? "saved; type to replace" : kind() === "openai-compat" ? "leave empty if the service needs none" : ""}
-            autocomplete="off"
-            spellcheck={false}
-            onInput={(e) => setKey(e.currentTarget.value || undefined)}
-          />
-          <Show when={s?.hasKey && key() === undefined}>
-            <button class="link" onClick={() => setKey("")}>
-              Remove
-            </button>
-          </Show>
+        <label class="form-field wide">
+          <span class="form-label">Base URL</span>
+          <input value={url()} placeholder={KINDS.find((k) => k.key === kind())!.url} spellcheck={false} onInput={(e) => setUrl(e.currentTarget.value)} />
+        </label>
+        <div class="form-field wide">
+          <span class="form-label">
+            API key
+            <Show when={s?.hasKey && key() === undefined}>
+              <span class="key-saved">
+                <span class="key-dot ok" /> saved
+              </span>
+            </Show>
+          </span>
+          <div class="key-field">
+            <input
+              type="password"
+              value={key() ?? ""}
+              placeholder={key() === "" ? "will be removed when you apply" : s?.hasKey ? "type a new key to replace it" : kind() === "openai-compat" ? "leave empty if the service needs none" : ""}
+              autocomplete="off"
+              spellcheck={false}
+              onInput={(e) => setKey(e.currentTarget.value || undefined)}
+            />
+            <Show when={s?.hasKey && key() === undefined}>
+              <button class="link danger" onClick={() => setKey("")}>
+                Remove
+              </button>
+            </Show>
+            <Show when={key() === ""}>
+              <button class="link" onClick={() => setKey(undefined)}>
+                Keep
+              </button>
+            </Show>
+          </div>
         </div>
       </div>
 
-      <div class="form-row top">
-        <span>Models</span>
-        <div class="model-rows">
-          <div class="model-row head t-dim">
-            <span>Model</span>
+      <div class="form-field">
+        <div class="form-label row">
+          <span>Models</span>
+          <span class="spacer" />
+          <button class="small" disabled={!!busy()} onClick={() => void fetchList()}>
+            <Show when={busy() === "fetch"} fallback={<I.download size={13} />}>
+              <I.busy spin size={13} />
+            </Show>
+            Fetch available models
+          </button>
+        </div>
+        <div class="model-table">
+          <div class="model-row head">
+            <span>Model ID</span>
             <span>Context</span>
             <span>Output</span>
             <span>Images</span>
@@ -254,7 +321,7 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
           <For each={rows()}>
             {(r, i) => (
               <div class="model-row">
-                <input value={r.name} placeholder="model id" spellcheck={false} onInput={(e) => setRow(i(), { name: e.currentTarget.value })} />
+                <input class="mono" value={r.name} placeholder="model id" spellcheck={false} onInput={(e) => setRow(i(), { name: e.currentTarget.value })} />
                 <input value={r.contextWindow} placeholder="default" title="Context window in tokens, e.g. 128K or 1M" onInput={(e) => setRow(i(), { contextWindow: e.currentTarget.value })} />
                 <input value={r.maxTokens} placeholder="default" title="Output limit per reply in tokens, e.g. 32K" onInput={(e) => setRow(i(), { maxTokens: e.currentTarget.value })} />
                 <select value={r.vision} title="Can the model see images" onChange={(e) => setRow(i(), { vision: e.currentTarget.value as Row["vision"] })}>
@@ -263,58 +330,57 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
                   <option value="no">No</option>
                 </select>
                 <button class="icon-button" title="Remove this model" onClick={() => setRows(rows().filter((_, j) => j !== i()))}>
-                  <I.close />
+                  <I.remove size={14} />
                 </button>
               </div>
             )}
           </For>
-          <div class="model-actions">
-            <button class="link" onClick={() => setRows([...rows(), { name: "", contextWindow: "", maxTokens: "", vision: "" }])}>
-              <I.new size={13} /> Add a model
-            </button>
-            <button class="link" disabled={!!busy()} onClick={() => void fetchList()}>
-              <Show when={busy() === "fetch"} fallback={<I.download size={13} />}>
-                <I.busy spin size={13} />
-              </Show>{" "}
-              Fetch available models
-            </button>
-          </div>
-          <Show when={fetched()}>
-            {(f) => (
-              <div class="fetched">
-                <div class="fetched-head">
-                  <input value={f().query} placeholder={`Search ${f().models.length} models`} onInput={(e) => setFetched({ ...f(), query: e.currentTarget.value })} />
-                  <button class="link" onClick={() => setFetched({ ...f(), checked: new Set([...f().checked, ...shownFetched()]) })}>
-                    Select all
-                  </button>
-                  <button class="link" onClick={() => setFetched({ ...f(), checked: new Set([...f().checked].filter((m) => !shownFetched().includes(m))) })}>
-                    Deselect all
-                  </button>
-                </div>
-                <div class="fetched-list">
-                  <For each={shownFetched()} fallback={<div class="t-dim">No match</div>}>
-                    {(m) => (
-                      <label class="check-row mono">
-                        <input type="checkbox" checked={f().checked.has(m)} onChange={(e) => toggle(m, e.currentTarget.checked)} />
-                        {m}
-                      </label>
-                    )}
-                  </For>
-                </div>
-                <div class="row">
-                  <button class="primary" onClick={applyFetched}>
-                    Update list
-                  </button>
-                  <button onClick={() => setFetched(undefined)}>Cancel</button>
-                </div>
-              </div>
-            )}
-          </Show>
+          <button class="model-add" onClick={() => setRows([...rows(), { name: "", contextWindow: "", maxTokens: "", vision: "" }])}>
+            <I.new size={13} /> Add a model
+          </button>
         </div>
+        <Show when={fetched()}>
+          {(f) => (
+            <div class="fetched">
+              <div class="fetched-head">
+                <I.search size={14} />
+                <input value={f().query} placeholder={`Search ${f().models.length} models`} onInput={(e) => setFetched({ ...f(), query: e.currentTarget.value })} />
+                <button class="link" onClick={() => setFetched({ ...f(), checked: new Set([...f().checked, ...shownFetched()]) })}>
+                  Select all
+                </button>
+                <button class="link" onClick={() => setFetched({ ...f(), checked: new Set([...f().checked].filter((m) => !shownFetched().includes(m))) })}>
+                  Deselect all
+                </button>
+              </div>
+              <div class="fetched-list">
+                <For each={shownFetched()} fallback={<div class="t-dim">No match</div>}>
+                  {(m) => (
+                    <label class="check-row mono">
+                      <input type="checkbox" checked={f().checked.has(m)} onChange={(e) => toggle(m, e.currentTarget.checked)} />
+                      {m}
+                    </label>
+                  )}
+                </For>
+              </div>
+              <div class="fetched-foot">
+                <span class="t-dim">{f().checked.size} selected</span>
+                <span class="spacer" />
+                <button class="small" onClick={() => setFetched(undefined)}>
+                  Cancel
+                </button>
+                <button class="primary small" onClick={applyFetched}>
+                  Update list
+                </button>
+              </div>
+            </div>
+          )}
+        </Show>
       </div>
 
       <Show when={error()}>
-        <p class="t-error form-error">{error()}</p>
+        <div class="form-error">
+          <I.error size={14} /> <span>{error()}</span>
+        </div>
       </Show>
       <div class="provider-card-foot">
         <Show when={s && !s.current}>
@@ -322,15 +388,17 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
             when={confirmDelete()}
             fallback={
               <button class="link danger" disabled={!!busy()} onClick={() => setConfirmDelete(true)}>
-                Delete
+                <I.remove size={14} /> Delete provider
               </button>
             }
           >
             <span class="t-dim">Delete {s!.label} and its API key?</span>
-            <button class="danger" disabled={!!busy()} onClick={() => void remove()}>
+            <button class="danger small" disabled={!!busy()} onClick={() => void remove()}>
               Delete
             </button>
-            <button onClick={() => setConfirmDelete(false)}>Keep</button>
+            <button class="small" onClick={() => setConfirmDelete(false)}>
+              Keep
+            </button>
           </Show>
         </Show>
         <span class="spacer" />

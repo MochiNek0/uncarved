@@ -244,6 +244,9 @@ function Empty(props: { app: App; w: WorkspaceState; files?: Files }) {
   );
 }
 
+/** 侧栏先列这么多个工作区 */
+const FOLDERS = 8;
+
 const baseName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) ?? p;
 
 /** 侧栏上工作区的名字：文件夹名；同名的加上上一层（"project · demo2"） */
@@ -258,7 +261,13 @@ function displayName(st: App["state"], ws: string): { name: string; parent?: str
 function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings: () => void }) {
   const st = props.app.state;
   const order = createMemo(() => shownWorkspaces(st));
-  const more = () => Object.values(st.workspaces).some((w) => w.more);
+  /** 先列这么多个工作区，"更多"再多列；现在看的那个排在后面也列出来 */
+  const [folders, setFolders] = createSignal(FOLDERS);
+  const shown = createMemo(() => {
+    const first = order().slice(0, folders());
+    const here = props.app.currentWs();
+    return here && !first.includes(here) && order().includes(here) ? [...first, here] : first;
+  });
   /** 新会话开在现在看的文件夹里；没有就是第一个 */
   const fresh = () => {
     const ws = props.app.currentWs() ?? order()[0];
@@ -308,10 +317,10 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
             <For each={[62, 80, 48, 70, 56]}>{(w) => <div class="skeleton-row" style={{ width: `${w}%` }} />}</For>
           </div>
         </Show>
-        <For each={order()}>{(ws) => <Workspace app={props.app} ws={ws} />}</For>
-        <Show when={more()}>
-          <button class="link more" onClick={() => void props.app.showMore()}>
-            Show more sessions
+        <For each={shown()}>{(ws) => <Workspace app={props.app} ws={ws} />}</For>
+        <Show when={order().length > shown().length}>
+          <button class="link more" onClick={() => setFolders(folders() + FOLDERS)}>
+            Show more folders
           </button>
         </Show>
       </div>
@@ -443,6 +452,11 @@ function Workspace(props: { app: App; ws: string }) {
           </For>
           <Show when={rows().length === 0}>
             <div class="session t-dim">No sessions yet</div>
+          </Show>
+          <Show when={w().more}>
+            <button class="link more" onClick={() => void props.app.showMore(props.ws)}>
+              Show more
+            </button>
           </Show>
         </div>
       </Show>

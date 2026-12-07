@@ -101,6 +101,15 @@ describe("notifications", () => {
     expect([s.busy, s.status]).toEqual([undefined, {}]);
   });
 
+  test("a session's notice of any level is one line in its conversation, rewritten in place (a model retry's countdown), coloured by level", () => {
+    const app = opened();
+    const s = app.sessions.s!;
+    apply(app, "w", "notice", { id: "r", session: "s", message: "model request failed; retrying in 2s (retry 1, at most 9)", level: "warning" });
+    apply(app, "w", "notice", { id: "r", session: "s", message: "model request failed; retrying in 1s (retry 1, at most 9)", level: "warning" });
+    expect(s.items).toEqual([{ kind: "print", id: "note:r", after: 0, text: { text: "model request failed; retrying in 1s (retry 1, at most 9)", style: "warn" } }]);
+    expect(app.toasts).toEqual([]);
+  });
+
   test("a session's info notices go into its conversation as a line, not a toast; warnings still pop up", () => {
     const app = opened();
     const s = app.sessions.s!;

@@ -319,14 +319,22 @@ let toastKey = 0;
 /** 不在日志里的项：窗口自己加的说明行（会话的 info 通知，例如"loaded instructions"）和系统提示词，翻页时不算 */
 export const isNote = (i: Item) => i.id.startsWith("note:") || i.kind === "system";
 
-/** 会话的 info 通知放进对话，成一行淡色的字（同终端界面），不弹提示；同一个 id 的 notice 原地改写 */
-function note(s: SessionState, id: string, message: string) {
-  const last = s.items.filter((i) => !isNote(i)).at(-1);
+/**
+ * 会话的 info 通知、会话的 notice 放进对话，成一行字（同终端界面），不弹提示；同一个 id 的 notice 原地改写，
+ * 例如模型请求失败后重试的倒计时只占一行。警告、错误按 level 着色
+ */
+function note(s: SessionState, id: string, message: Text) {
+  // 放在最后一项之后，系统提示词也算（请求失败的重试说明在它下面）
+  const last = s.items.filter((i) => !i.id.startsWith("note:")).at(-1);
   const after = last ? ("seq" in last ? last.seq : last.after) : 0;
   const at = s.items.findIndex((i) => i.id === id);
   if (at !== -1) s.items[at] = { ...(s.items[at] as Extract<Item, { kind: "print" }>), text: message };
   else putItem(s, { kind: "print", id, after, text: message });
 }
+
+/** 通知的文字按 level 着色：info 照常（说明行本身是淡色的） */
+const leveled = (message: string, level: string | undefined): Text =>
+  level === "warning" ? { text: message, style: "warn" } : level === "error" ? { text: message, style: "error" } : message;
 
 /** 落一条通知（ws 是发来它的那个 jade 的工作区）：带 session 的交给那个会话，模型和模式是这个工作区的，其余是整个窗口的 */
 export function apply(app: AppState, ws: string, method: string, params: unknown): void {
@@ -348,7 +356,7 @@ export function apply(app: AppState, ws: string, method: string, params: unknown
     case "notice": {
       const id = p.id as string;
       const s = typeof p.session === "string" ? app.sessions[p.session] : undefined;
-      if (s && (p.level ?? "info") === "info") return note(s, `note:${id}`, p.message as string);
+      if (s) return note(s, `note:${id}`, leveled(p.message as string, p.level as string | undefined));
       const at = app.toasts.findIndex((t) => t.id === id);
       const toast = { key: at === -1 ? ++toastKey : app.toasts[at]!.key, id, message: p.message as string, level: (p.level as string) ?? "info" };
       if (at === -1) app.toasts.push(toast);

@@ -129,7 +129,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
-| `workspaces/list` | `{ limit? }` | `{ workspaces: [{ cwd, sessions: SessionSummary[], more }] }` | 会话索引里全部目录的会话（2.2），每个目录最近的 `limit` 个（默认 30），目录按最近用过排。外壳把它和自己记的文件夹列表合起来画侧栏 |
+| `workspaces/list` | `{ limit?, limits?: { [cwd]: number } }` | `{ workspaces: [{ cwd, sessions: SessionSummary[], more }] }` | 会话索引里全部目录的会话（2.2），每个目录最近的 `limit` 个（默认 30；`limits` 里有的目录按它的数目，键是这里返回过的 `cwd`），目录按最近用过排。外壳把它和自己记的文件夹列表合起来画侧栏 |
 | `session/list` | `{ limit? }` | `SessionSummary[]` | `sessions@1` 的 `list(cwd)`；没有这个服务时 `-32601` |
 | `session/open` | `{ resume?: id } \| { fork: { session, before } } \| {}` | `{ session, title?, messages, held? }` | `sessions.start`。`held` 是插件清单变化（见 5.4） |
 | `session/close` | `{ session }` | `{}` | `StartedSession.close`，仍可恢复；超时规则同 `--serve` |
@@ -212,7 +212,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `session/trace` | `{ session }` | `{ steps: Step[], more: boolean }` | 整个会话的轨迹，最多最近的 5000 步（`more` 说前面还有）；之后的经 `trace` 通知来 |
 | `trace/details` | `{ session, id }` | `{ input?, output? }` | 一步完整的输入、输出（每段最多 200 KB）；没有这一步回 1003 |
 
-`Step` 是 `{ id, seq, turn, kind, at, end?, title, preview?, state?, parent?, model?, usage?, stopReason?, decidedBy?, child? }`（`apps/jade/plugins/desktop/trace.ts`）。`kind` 是 input、request、thinking、text、tool、event、turn、session；回复里的块和工具调用的 `parent` 是那次请求。工具的用时从放行（或用户批准）算起，等审批的时间不算。
+`Step` 是 `{ id, seq, turn, kind, at, end?, title, preview?, state?, parent?, model?, usage?, stopReason?, decidedBy?, child? }`（`apps/jade/plugins/desktop/trace.ts`）。`kind` 是 input、request、system、thinking、text、tool、event、turn、session；回复里的块、工具调用和 system 的 `parent` 是那次请求。工具的用时从放行（或用户批准）算起，等审批的时间不算。system 是这次请求发出的系统提示词，只在第一次和变了时有（同对话里的 `system` 项，4.2）：预览是段数和字数，或者加了、去掉了哪个插件的段落（"+ jade/modes"）；`trace/details` 的 `input` 是整份，`output` 是和上一次比加了、去掉了的段落。日志里没有它，`jade/desktop` 按请求的 seq 在内存里记着这个会话发过的，读日志算轨迹时放回去；这个 jade 没跟着跑过的请求（例如恢复之前的）没有。
 
 ## 6. jade → 外壳的通知
 
@@ -350,3 +350,4 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **`models@1` 要在 `run()` 里取：** `jade/models` 可选地要 `ui@1`（`jade/desktop` 提供），环在 desktop 这里断开，它的 `process()` 里还没有 `models@1`；以前在 `process()` 里取，真的 `jade/models` 下每个文件夹都是 No model、图片一律被拒。现在和 `modes@1`、`undo@1` 一样取的时候再取。
 - **界面的又一轮修整：** 窗口不用系统的标题栏（`decorations: false`），最小化、最大化、关闭是窗口自己画的（`ui/Window.tsx`，直接调 `plugin:window|…` 的命令，不带 `@tauri-apps/api/window`），标题栏和侧栏顶部是拖动区域（`data-tauri-drag-region`，双击最大化）。打开会话时先显示它的标题和"加载中"，`session/open` 和第一页回来再填上；启动时侧栏的列表回来之前不显示欢迎页。会话的 info 级 `notify`、`notice`（例如"loaded instructions"）放进对话成一行淡色的字（窗口自己加的 `print` 项，id 是 `note:…`，不算进分页），不再弹提示；warning、error 和不属于会话的照旧是提示。文件夹那一行点整行展开、收起，不再显示 jade 进程的状态点（只在起不来时显示错误标记）。侧栏收起、展开有滑动动画。思考默认收起，展开用和别处一样的箭头图标。
 - **又一轮修整（启动、侧栏、设置、模型、系统提示词）：** 没有欢迎页了：第一次用也不先要求选文件夹，侧栏的工作区那块空着，第一次的列表到之前是几行闪动的占位；中间没选文件夹时是用户目录的 jade 的空白页，直接打字就在用户目录开会话（同 deepseek-harness），选中的用户目录也不列进侧栏。侧栏收起后左上角是吉祥物，指上去才变成侧栏的图标。设置分成 General、Models、Permissions、Folders、About：模型和权限模式没开会话也能改，没选文件夹时经用户目录的 jade，它闲着结束了就再起来。模型的加、改、删在 Models 页（5.3），`models@1` 加了可选的 `services`、`saveService`、`deleteService`、`fetchModelList`（jade-api 升小版本）：服务的 `id` 是类型、地址、密钥的哈希的前 12 位，密钥不出 `jade/models`；错误经 `cause` 取原因，不带宿主包的"plugin … (models@1.…)"。模型选择器不再列"not saved"、不再有经对话框的"Add a model…"。系统提示词是对话里一个能展开的 `system` 项（4.2）。对话、侧栏、审阅、轨迹、设置的滚动区都留着滚动条的位置（`scrollbar-gutter: stable`，对话两边都留，和下面的输入框仍然对齐），出不出现滚动条内容都不挪。
+- **又一轮修整（滚动条、侧栏分页、重试、模型页、轨迹里的系统提示词）：** 滚动条改成细的圆角条，没有两头的箭头，轨道透明，亮色、暗色各一套颜色。侧栏先列 8 个工作区（现在看的那个排在后面也列），"Show more folders"再列 8 个；每个工作区先列 10 个会话，它下面的"Show more"只给它多列 10 个（`workspaces/list` 的 `limits`）。会话的 `notice` 不管什么级别都放进对话成一行，同一个 `id` 原地改写，warning、error 着色：模型请求失败后的重试（`jade/models` 的倒计时）只占一行，数字在原地变，不再弹提示；不带会话的、`notify` 的警告照旧是提示。模型页改成分组的样子：用着的模型一行，服务列成一组（名字、协议 · 主机 · 模型数），点开的卡片上字段名在上、两列排，模型是一张表（输入框平时没有框），出错是卡片上一条红底的说明；设置窗口放大到 880 × 640。轨迹里有了系统提示词（5.6）。

@@ -106,7 +106,7 @@ export interface Step {
   id: string;
   seq: number;
   turn: number;
-  kind: "input" | "request" | "thinking" | "text" | "tool" | "event" | "turn" | "session";
+  kind: "input" | "request" | "system" | "thinking" | "text" | "tool" | "event" | "turn" | "session";
   at: string;
   end?: string;
   title: string;

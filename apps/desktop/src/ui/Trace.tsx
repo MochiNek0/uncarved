@@ -21,7 +21,7 @@ const FILTERS: { key: Filter; label: string }[] = [
 const PROBLEM = new Set(["error", "denied", "interrupted"]);
 
 export function matches(step: Step, filter: Filter, query: string): boolean {
-  if (filter === "model" && !["request", "thinking", "text"].includes(step.kind)) return false;
+  if (filter === "model" && !["request", "system", "thinking", "text"].includes(step.kind)) return false;
   if (filter === "tools" && step.kind !== "tool") return false;
   if (filter === "problems" && !PROBLEM.has(step.state ?? "") && !(step.kind === "event" && /retr|error|fail/i.test(step.title))) return false;
   const q = query.trim().toLowerCase();
@@ -43,6 +43,7 @@ function KindIcon(props: { step: Step }) {
   const icons: Record<Step["kind"], () => JSX.Element> = {
     input: () => <I.user />,
     request: () => <I.model />,
+    system: () => <I.prompt />,
     thinking: () => <I.thinking />,
     text: () => <I.chat />,
     tool: () => <I.tool />,
@@ -253,8 +254,9 @@ function Inspector(props: { app: App; s: SessionState; t: TraceState; step: Step
         <Show when={d()} fallback={<p class="t-dim">Loading</p>}>
           {(v) => (
             <Show when={!("error" in v())} fallback={<p class="t-error">{(v() as { error: string }).error}</p>}>
-              <Section label="Input" text={(v() as { input?: string }).input} />
-              <Section label="Output" text={(v() as { output?: string }).output} />
+              {/* 系统提示词：输入是整份，输出是和上一次比加了、去掉了的段落 */}
+              <Section label={x().kind === "system" ? "Prompt" : "Input"} text={(v() as { input?: string }).input} />
+              <Section label={x().kind === "system" ? "Changes" : "Output"} text={(v() as { output?: string }).output} />
             </Show>
           )}
         </Show>

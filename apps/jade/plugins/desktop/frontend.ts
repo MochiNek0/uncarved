@@ -14,7 +14,7 @@ import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
 import { diffLines, unifiedPatch } from "@uncarved/jade-api/diff";
 import type { CardBlock, Commands, Completions, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
 import { clean, hasText, type Item, Items, itemsOf, MAX_DETAILS } from "./items.ts";
-import { Trace, traceOf } from "./trace.ts";
+import { type SystemSnapshot, Trace, traceOf } from "./trace.ts";
 import type { Children } from "./children.ts";
 import type { SystemPrompts } from "./system.ts";
 import type { DesktopUI } from "./ui.ts";
@@ -109,6 +109,8 @@ interface Feed {
   traceEarly?: LogEvent[];
   /** 上次发给外壳的系统提示词（序列化的），变了才再发 */
   system?: string;
+  /** 发过的系统提示词：请求的 seq → 那一份和前一份，轨迹里用（日志里没有） */
+  systems?: Map<number, SystemSnapshot>;
 }
 
 /** 外壳的一个标签页：里面的会话会因为 /clear、/resume 换掉 */
@@ -312,7 +314,9 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     const key = JSON.stringify(sections);
     if (key === feed.system) return;
     const changed = feed.system !== undefined;
+    const previous = changed ? (JSON.parse(feed.system!) as SystemSnapshot["sections"]) : undefined;
     feed.system = key;
+    (feed.systems ??= new Map()).set(seq, { sections, ...(previous ? { previous } : {}) });
     const item: Item = { kind: "system", id: `sys${seq}`, after: seq, sections, ...(changed ? { changed: true as const } : {}) };
     send(feed, "add", item);
   };
@@ -463,6 +467,9 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       t.items = newItems(tab);
       t.trace = undefined;
       t.traceEarly = undefined;
+      // 换了会话：系统提示词从新会话的第一次请求重新算
+      t.system = undefined;
+      t.systems = undefined;
       t.lastSeq = next.state.lastSeq;
       t.off = listen(t);
       t.closed = false;
@@ -614,7 +621,13 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       case "workspaces/list": {
         if (!index?.all) throw new RpcFailure(NOT_FOUND, "workspaces/list needs the jade/sessions plugin, which is not enabled");
         const limit = typeof p.limit === "number" && p.limit > 0 ? Math.floor(p.limit) : WORKSPACE_SESSIONS;
-        const workspaces = (await index.all()).map((w) => ({ cwd: w.cwd, sessions: w.sessions.slice(0, limit), more: w.sessions.length > limit }));
+        // 侧栏点过某个目录的"更多"：那个目录按它自己的数目给（键是这里返回过的 cwd）
+        const limits = typeof p.limits === "object" && p.limits !== null ? (p.limits as Record<string, unknown>) : {};
+        const limitOf = (cwd: string) => {
+          const n = limits[cwd];
+          return typeof n === "number" && n > 0 ? Math.floor(n) : limit;
+        };
+        const workspaces = (await index.all()).map((w) => ({ cwd: w.cwd, sessions: w.sessions.slice(0, limitOf(w.cwd)), more: w.sessions.length > limitOf(w.cwd) }));
         return { workspaces };
       }
       // 删掉会话（侧栏）：日志连同子 Agent 的会话，删了恢复不了。开着的（这个 jade 的标签页里、别的 jade 里）不删，外壳先关掉自己开着的
@@ -699,7 +712,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           const early: LogEvent[] = (feed.traceEarly = []);
           try {
             const events = await src.history();
-            const t = traceOf(events);
+            const t = traceOf(events, (feed.systems ??= new Map()));
             const last = events.at(-1)?.seq ?? -1;
             for (const e of early) if (e.seq > last) t.add(e);
             feed.trace = t;
@@ -713,7 +726,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       case "trace/details": {
         const src = sourceOf(p);
         const id = str(p, "id");
-        const found = src.feed.trace?.details(id) ?? traceOf(await src.history()).details(id);
+        const found = src.feed.trace?.details(id) ?? traceOf(await src.history(), src.feed.systems).details(id);
         if (found === undefined) throw new RpcFailure(NO_DETAILS, `no step ${id}`);
         return found;
       }

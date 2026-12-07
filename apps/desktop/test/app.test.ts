@@ -420,12 +420,18 @@ test("the trace lists every step with its times and tokens, follows the session 
     ["session", "session.started", undefined],
     ["input", "User", undefined],
     ["request", "Request 1", "done"],
+    // 第一次请求发出的系统提示词（日志里没有，jade 记着）；第二次没变，没有
+    ["system", "System prompt", undefined],
     ["tool", "read_file", "done"],
     ["request", "Request 2", "done"],
     ["text", "Reply", undefined],
     ["turn", "Turn ended: end", undefined],
   ]);
-  const tool = t().steps[3]!;
+  const system = t().steps[3]!;
+  expect(system).toMatchObject({ parent: t().steps[2]!.id, preview: expect.stringMatching(/^\d+ sections · [\d,]+ characters$/) });
+  await app.selectStep(id, system.id);
+  expect(t().details[system.id]).toMatchObject({ input: expect.stringContaining("## jade/prompts") });
+  const tool = t().steps[4]!;
   // 预览是实际执行的参数（路径已经换成绝对的）
   expect(tool).toMatchObject({ turn: 1, parent: t().steps[2]!.id, decidedBy: "jade/approval", preview: expect.stringContaining("a.txt") });
   expect(Date.parse(tool.end!)).toBeGreaterThanOrEqual(Date.parse(tool.at));

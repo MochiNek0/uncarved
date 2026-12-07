@@ -152,7 +152,7 @@ describe("jade --desktop", () => {
   }, 60_000);
 
   test("the system prompt sent to the model is an item at its first request, and again only when it changes", async () => {
-    const d = await desktop([{ say: "one" }, { say: "two" }]);
+    const d = await desktop([{ say: "one" }, { say: "two" }, { say: "three" }]);
     const s = await opened(d);
     await d.call("session/submit", { session: s, text: "hello" });
     await d.turnEnded(s);
@@ -165,6 +165,18 @@ describe("jade --desktop", () => {
     await d.call("session/submit", { session: s, text: "again" });
     await d.turnEnded(s, 2);
     expect(d.items(s).filter((i) => i.kind === "system")).toHaveLength(1);
+    // 换到 plan 模式：它加了一段，下一次请求是"变了"的一项，轨迹里那一步说加了谁的
+    await d.call("mode/set", { mode: "plan" });
+    await d.call("session/submit", { session: s, text: "plan it" });
+    await d.turnEnded(s, 3);
+    const changed = d.items(s).filter((i) => i.kind === "system");
+    expect(changed).toHaveLength(2);
+    expect(changed[1].changed).toBe(true);
+    const { steps } = await d.call("session/trace", { session: s });
+    const sys = steps.filter((x: { kind: string }) => x.kind === "system");
+    expect(sys.map((x: { title: string }) => x.title)).toEqual(["System prompt", "System prompt changed"]);
+    expect(sys[1].preview).toContain("+ jade/modes");
+    expect(await d.call("trace/details", { session: s, id: sys[1].id })).toMatchObject({ output: expect.stringContaining("Added:") });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);
@@ -316,6 +328,12 @@ describe("jade --desktop", () => {
     const { workspaces } = await d.call("workspaces/list", { limit: 5 });
     expect(workspaces).toHaveLength(1);
     expect(workspaces[0]).toMatchObject({ cwd: d.cwd, more: false, sessions: [{ id: s, title: "hi" }] });
+    // 一个目录点过"更多"：按它自己的数目
+    const second = await opened(d);
+    await d.call("session/submit", { session: second, text: "again" });
+    await d.turnEnded(second);
+    expect((await d.call("workspaces/list", { limit: 1 })).workspaces[0]).toMatchObject({ more: true, sessions: [{}] });
+    expect((await d.call("workspaces/list", { limit: 1, limits: { [d.cwd]: 5 } })).workspaces[0]).toMatchObject({ more: false, sessions: [{}, {}] });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

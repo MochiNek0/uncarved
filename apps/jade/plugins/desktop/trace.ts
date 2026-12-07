@@ -3,8 +3,16 @@
 // 每一步只带一行预览，完整的输入、输出经 trace/details 取。
 
 import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
+import type { SystemSection } from "./system.ts";
 
-export type StepKind = "input" | "request" | "thinking" | "text" | "tool" | "event" | "turn" | "session";
+export type StepKind = "input" | "request" | "system" | "thinking" | "text" | "tool" | "event" | "turn" | "session";
+
+/** 一次请求发出的系统提示词（第一次和变了时才记，见 frontend.ts 的 systemItem）；日志里没有，前端在内存里记着，按请求的 seq 放进轨迹 */
+export interface SystemSnapshot {
+  sections: SystemSection[];
+  /** 上一次发给外壳的；第一次没有 */
+  previous?: SystemSection[];
+}
 export type StepState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
 
 export interface Step {
@@ -91,6 +99,12 @@ export class Trace {
   #requests = 0;
   /** 发出去还没回来的请求 */
   #pending: Step | undefined;
+  /** 请求的 seq → 那次的系统提示词（前端记着的那份，之后加进来的也看得到） */
+  readonly #systems: ReadonlyMap<number, SystemSnapshot>;
+
+  constructor(systems: ReadonlyMap<number, SystemSnapshot> = new Map()) {
+    this.#systems = systems;
+  }
 
   add(e: LogEvent): Step[] {
     const changed: Step[] = [];
@@ -138,9 +152,13 @@ export class Trace {
         }
         break;
       }
-      case "model.requested":
-        this.#pending = put({ ...base("request", `Request ${++this.#requests}`), state: "running" }, e);
+      case "model.requested": {
+        const req = (this.#pending = put({ ...base("request", `Request ${++this.#requests}`), state: "running" }, e));
+        // 这次请求的系统提示词是第一次发、或者变了：在请求下面一步，说清楚加了、去掉了哪几段
+        const sys = this.#systems.get(e.seq);
+        if (sys) put({ ...base("system", sys.previous ? "System prompt changed" : "System prompt", `s${e.seq}`), end: e.at, parent: req.id, preview: systemPreview(sys) }, e);
         break;
+      }
       case "model.responded": {
         const d = e.data as EventDataMap["model.responded"];
         let req = this.#pending;
@@ -233,6 +251,16 @@ export class Trace {
       case "event":
         out.input = clip(step.kind === "input" ? blocksText((sources[0]!.data as { content?: Block[] }).content ?? []) : json(lighten(sources[0]!.data)));
         break;
+      case "system": {
+        const sys = this.#systems.get(step.seq);
+        if (!sys) break;
+        out.input = clip(sectionsText(sys.sections));
+        if (sys.previous) {
+          const { added, removed } = systemDiff(sys);
+          out.output = clip([added.length ? `Added:\n\n${sectionsText(added)}` : "", removed.length ? `Removed:\n\n${sectionsText(removed)}` : ""].filter(Boolean).join("\n\n"));
+        }
+        break;
+      }
       case "thinking":
       case "text": {
         const i = Number(id.slice(id.indexOf(".") + 1));
@@ -267,9 +295,29 @@ export class Trace {
   }
 }
 
-/** 整段日志的轨迹 */
-export function traceOf(events: readonly LogEvent[]): Trace {
-  const t = new Trace();
+const sectionKey = (x: SystemSection) => `${x.plugin}\u0000${x.text}`;
+
+/** 和上一次比，加了、去掉了的段落（同一个插件改了内容算去掉一段、加了一段） */
+function systemDiff(sys: SystemSnapshot): { added: SystemSection[]; removed: SystemSection[] } {
+  const before = new Set((sys.previous ?? []).map(sectionKey));
+  const now = new Set(sys.sections.map(sectionKey));
+  return { added: sys.sections.filter((x) => !before.has(sectionKey(x))), removed: (sys.previous ?? []).filter((x) => !now.has(sectionKey(x))) };
+}
+
+/** 轨迹上一行：第一次是段数和字数，变了的是加了、去掉了哪个插件的段落 */
+function systemPreview(sys: SystemSnapshot): string {
+  if (!sys.previous) return `${sys.sections.length} sections · ${sys.sections.reduce((n, x) => n + x.text.length, 0).toLocaleString("en-US")} characters`;
+  const { added, removed } = systemDiff(sys);
+  return oneLine([...added.map((x) => `+ ${x.plugin}`), ...removed.map((x) => `− ${x.plugin}`)].join(" · "));
+}
+
+/** 段落的全文：每段前面一行是插件和文件 */
+const sectionsText = (list: readonly SystemSection[]) =>
+  list.map((x) => `## ${[x.plugin, x.source, x.trusted ? "" : "untrusted", x.stable ? "" : "volatile"].filter(Boolean).join(" · ")}\n\n${x.text}`).join("\n\n");
+
+/** 整段日志的轨迹；systems 是前端记着的系统提示词 */
+export function traceOf(events: readonly LogEvent[], systems?: ReadonlyMap<number, SystemSnapshot>): Trace {
+  const t = new Trace(systems);
   for (const e of events) t.add(e);
   return t;
 }

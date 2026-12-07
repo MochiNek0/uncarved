@@ -14,8 +14,8 @@ import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSessio
 const PAGE = 60;
 /** 输入框变了多久之后告诉 jade（desktop.md 5.2：节流 200 ms） */
 const DRAFT_MS = 200;
-/** 侧栏每个工作区先列这么多个会话 */
-const LISTED = 30;
+/** 侧栏每个工作区先列这么多个会话，点一次"更多"再多这么多 */
+const LISTED = 10;
 
 /** 外壳自己记的东西：用户加的文件夹 */
 export interface Storage {
@@ -56,8 +56,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const answers = new Map<number, (value?: string) => void>();
   let dialogKey = 0;
   let toastKey = 1_000_000;
-  /** 侧栏每个工作区要列多少个会话（点了"更多"会变多） */
-  let listed = LISTED;
+  /** 侧栏里点过"更多"的工作区要列多少个会话（工作区键 → 数目）；别的列 LISTED 个 */
+  const listed = new Map<string, number>();
 
   const toast = (message: string, level = "error") => update((a) => void a.toasts.push({ key: ++toastKey, message, level }));
   const failed = (e: unknown) => toast(e instanceof Error ? e.message : String(e));
@@ -227,7 +227,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     const [ws, c] = [...conns].find(([k]) => state.workspaces[k]?.info?.services.sessions) ?? [];
     if (!ws || !c) return setState("listing", false);
     try {
-      const { workspaces } = await c.request<{ workspaces: { cwd: string; sessions: SessionSummary[]; more: boolean }[] }>("workspaces/list", { limit: listed });
+      const { workspaces } = await c.request<{ workspaces: { cwd: string; sessions: SessionSummary[]; more: boolean }[] }>("workspaces/list", {
+        limit: LISTED,
+        limits: Object.fromEntries([...listed].flatMap(([k, n]) => (state.workspaces[k] ? [[state.workspaces[k]!.cwd, n]] : []))),
+      });
       batch(() => {
         for (const w of workspaces) ensureWorkspace(w.cwd, false);
         update((a) => {
@@ -252,9 +255,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     setState("listing", false);
   }
 
-  /** 侧栏的"更多"：每个工作区多列一些 */
-  async function showMore() {
-    listed += LISTED;
+  /** 侧栏一个工作区的"更多"：它多列一些 */
+  async function showMore(ws: string) {
+    listed.set(ws, (listed.get(ws) ?? LISTED) + LISTED);
     await refreshList();
   }
 

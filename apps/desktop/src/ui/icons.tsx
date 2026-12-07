@@ -38,6 +38,7 @@ import Paperclip from "lucide-solid/icons/paperclip";
 import Plus from "lucide-solid/icons/plus";
 import Puzzle from "lucide-solid/icons/puzzle";
 import Rows3 from "lucide-solid/icons/rows-3";
+import ScrollText from "lucide-solid/icons/scroll-text";
 import Search from "lucide-solid/icons/search";
 import Settings from "lucide-solid/icons/settings";
 import Shield from "lucide-solid/icons/shield";
@@ -73,6 +74,8 @@ export const I = {
   newSession: make(SquarePen),
   remove: make(Trash2),
   search: make(Search),
+  /** 系统提示词 */
+  prompt: make(ScrollText),
   settings: make(Settings),
   sidebar: make(PanelLeft),
   thinking: make(Brain),
