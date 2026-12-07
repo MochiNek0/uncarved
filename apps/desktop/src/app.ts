@@ -7,7 +7,7 @@ import type { RpcHandler } from "@uncarved/jade-api/rpc";
 import { batch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { Connection, type Spawn } from "./jade.ts";
-import { type CardBlock, type InitializeResult, type InputParams, type Item, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Text } from "./protocol.ts";
+import { type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Text } from "./protocol.ts";
 import { type AppState, apply, emptyApp, emptySession, emptyWorkspace, keyOf, putPage } from "./store.ts";
 
 /** 打开会话、往上翻时一次取这么多项 */
@@ -138,6 +138,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       update((a) => {
         for (const s of Object.values(a.sessions)) if (s.ws === ws) delete a.sessions[s.id];
         if (a.current && !a.sessions[a.current]) a.current = undefined;
+        if (a.review && !a.sessions[a.review.session]) a.review = undefined;
         a.dialogs = a.dialogs.filter((d) => d.ws !== ws);
         const w = a.workspaces[ws]!;
         w.process = "failed";
@@ -340,6 +341,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     update((a) => {
       delete a.sessions[id];
       if (a.current === id) a.current = undefined;
+      if (a.review?.session === id) a.review = undefined;
     });
     if (ws && conns.has(ws)) await request(ws, "session/close", { session: id }).catch(() => {});
   }
@@ -401,6 +403,42 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
   }
 
+  /** 打开一轮的 diff 审阅，看其中一个文件 */
+  async function openReview(session: string, turn: string, path: string) {
+    const item = state.sessions[session]?.items.find((i) => i.kind === "turn" && i.id === turn);
+    const changes = item?.kind === "turn" ? (item.changes ?? []) : [];
+    update((a) => void (a.review = { session, turn, changes, path, files: {} }));
+    await loadReviewFile(path);
+  }
+
+  /** 审阅里换一个文件 */
+  async function reviewFile(path: string) {
+    update((a) => void (a.review && (a.review.path = path)));
+    await loadReviewFile(path);
+  }
+
+  const closeReview = () => update((a) => void (a.review = undefined));
+
+  /** 取审阅里一个文件的 diff（一个一个地取，desktop.md 第 9 节）；取过的不再取 */
+  async function loadReviewFile(path: string) {
+    const r = state.review;
+    const ws = r && wsOf(r.session);
+    if (!r || !ws || r.files[path]) return;
+    const { session, turn } = r;
+    const put = (f: { loading?: true; patch?: string; binary?: true; tooLarge?: true; error?: string }) =>
+      update((a) => {
+        if (a.review?.session === session && a.review.turn === turn) a.review.files[path] = f;
+      });
+    put({ loading: true });
+    try {
+      const { files } = await request<{ files: (FileChange & { patch?: string; binary?: true; tooLarge?: true })[] }>(ws, "turn/diff", { session, turn, path });
+      const f = files[0];
+      put(f ? { ...(f.patch !== undefined ? { patch: f.patch } : {}), ...(f.binary ? { binary: true } : {}), ...(f.tooLarge ? { tooLarge: true } : {}) } : { error: "The earlier content of this file is not kept." });
+    } catch (e) {
+      put({ error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
   const answer = (key: number, value?: string) => answers.get(key)?.(value);
   const dismiss = (key: number) => update((a) => void (a.toasts = a.toasts.filter((t) => t.key !== key)));
 
@@ -444,6 +482,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     unqueue,
     draftChanged,
     details,
+    openReview,
+    reviewFile,
+    closeReview,
+    toast,
     answer,
     dismiss,
     showMore,

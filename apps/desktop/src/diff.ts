@@ -27,3 +27,31 @@ export function parsePatch(patch: string): DiffRow[] {
   }
   return rows;
 }
+
+/** 并排显示的一行：左边是旧的，右边是新的；段头和注明占整行 */
+export type SplitRow = { kind: "hunk" | "note"; text: string } | { kind: "pair"; left?: DiffRow; right?: DiffRow };
+
+/** 拆好的行排成并排的：连着的删除和添加一行对一行，多出来的那边空着；上下文两边都有 */
+export function splitRows(rows: readonly DiffRow[]): SplitRow[] {
+  const out: SplitRow[] = [];
+  let dels: DiffRow[] = [];
+  let adds: DiffRow[] = [];
+  const flush = () => {
+    for (let i = 0; i < Math.max(dels.length, adds.length); i++) out.push({ kind: "pair", left: dels[i], right: adds[i] });
+    dels = [];
+    adds = [];
+  };
+  for (const r of rows) {
+    if (r.kind === "del") {
+      // 添加之后又有删除：前面那一块先排好
+      if (adds.length) flush();
+      dels.push(r);
+    } else if (r.kind === "add") adds.push(r);
+    else {
+      flush();
+      out.push(r.kind === "ctx" ? { kind: "pair", left: r, right: r } : { kind: r.kind, text: r.text });
+    }
+  }
+  flush();
+  return out;
+}

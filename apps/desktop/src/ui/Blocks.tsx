@@ -1,8 +1,8 @@
 // 卡片的块（desktop.md 4.3）：外壳只认这几种，每种有固定的画法；不认识的有 text 就当 text 画。
 // omitted 的块太大没发：只有标题字段，点开时由卡片去取完整的（item/details）
 
-import { For, Match, Show, Switch } from "solid-js";
-import { parsePatch } from "../diff.ts";
+import { createMemo, For, Match, Show, Switch } from "solid-js";
+import { type DiffRow, parsePatch, splitRows } from "../diff.ts";
 import { highlight, langOf, renderMarkdown } from "../markdown.ts";
 import type { CardBlock, FileChange, Text } from "../protocol.ts";
 import { Txt } from "./Txt.tsx";
@@ -66,30 +66,69 @@ export function Code(props: { path?: string; lang?: string; text: string; startL
   );
 }
 
-export function Diff(props: { path: string; added: number; removed: number; patch: string }) {
-  const rows = () => parsePatch(props.patch);
+/** diff：卡片里是 unified；审阅里可以并排（split）、换行（wrap），标题由审阅自己画（head: false） */
+export function Diff(props: { path: string; added: number; removed: number; patch: string; split?: boolean; wrap?: boolean; head?: boolean }) {
+  const rows = createMemo(() => parsePatch(props.patch));
   const lang = () => (rows().length <= MAX_DIFF_HIGHLIGHT ? langOf(props.path) : undefined);
+  const src = (r: DiffRow) => <code innerHTML={highlight(r.text, lang())} />;
   return (
-    <div class="b-diff">
-      <div class="b-head">
-        <span>{props.path}</span>
-        <span class="t-added">+{props.added}</span>
-        <span class="t-removed">-{props.removed}</span>
-      </div>
-      <table class="diff">
-        <tbody>
-          <For each={rows()}>
-            {(r) => (
-              <tr class={`d-${r.kind}`}>
-                <td class="ln">{r.old ?? ""}</td>
-                <td class="ln">{r.new ?? ""}</td>
-                <td class="sign">{r.kind === "add" ? "+" : r.kind === "del" ? "-" : ""}</td>
-                <td class="src">{r.kind === "hunk" || r.kind === "note" ? r.text : <code innerHTML={highlight(r.text, lang())} />}</td>
-              </tr>
-            )}
-          </For>
-        </tbody>
-      </table>
+    <div class={`b-diff ${props.wrap ? "wrap" : ""}`}>
+      <Show when={props.head !== false}>
+        <div class="b-head">
+          <span>{props.path}</span>
+          <span class="t-added">+{props.added}</span>
+          <span class="t-removed">-{props.removed}</span>
+        </div>
+      </Show>
+      <Show
+        when={props.split}
+        fallback={
+          <table class="diff">
+            <tbody>
+              <For each={rows()}>
+                {(r) => (
+                  <tr class={`d-${r.kind}`}>
+                    <td class="ln">{r.old ?? ""}</td>
+                    <td class="ln">{r.new ?? ""}</td>
+                    <td class="sign">{r.kind === "add" ? "+" : r.kind === "del" ? "-" : ""}</td>
+                    <td class="src">{r.kind === "hunk" || r.kind === "note" ? r.text : src(r)}</td>
+                  </tr>
+                )}
+              </For>
+            </tbody>
+          </table>
+        }
+      >
+        <table class="diff split">
+          {/* table-layout: fixed 按第一行定列宽，第一行常是占整行的段头：列宽在这里给 */}
+          <colgroup>
+            <col class="ln-col" />
+            <col />
+            <col class="ln-col" />
+            <col />
+          </colgroup>
+          <tbody>
+            <For each={splitRows(rows())}>
+              {(r) =>
+                r.kind === "pair" ? (
+                  <tr>
+                    <td class={`ln ${r.left ? `d-${r.left.kind}` : "d-empty"}`}>{r.left?.old ?? ""}</td>
+                    <td class={`src ${r.left ? `d-${r.left.kind}` : "d-empty"}`}>{r.left && src(r.left)}</td>
+                    <td class={`ln ${r.right ? `d-${r.right.kind}` : "d-empty"}`}>{r.right?.new ?? ""}</td>
+                    <td class={`src ${r.right ? `d-${r.right.kind}` : "d-empty"}`}>{r.right && src(r.right)}</td>
+                  </tr>
+                ) : (
+                  <tr class={`d-${r.kind}`}>
+                    <td colSpan={4} class="src">
+                      {r.text}
+                    </td>
+                  </tr>
+                )
+              }
+            </For>
+          </tbody>
+        </table>
+      </Show>
     </div>
   );
 }
@@ -110,12 +149,12 @@ function Terminal(props: { command?: string; output: string; exitCode?: number }
   );
 }
 
-export function Files(props: { files: readonly FileChange[]; onOpen?: (f: FileChange) => void }) {
+export function Files(props: { files: readonly FileChange[]; onOpen?: (f: FileChange) => void; current?: string }) {
   return (
-    <div class="b-files">
+    <div class={`b-files ${props.onOpen ? "openable" : ""}`}>
       <For each={props.files}>
         {(f) => (
-          <div class="file" onClick={() => props.onOpen?.(f)}>
+          <div class={`file ${props.current === f.path ? "current" : ""}`} onClick={() => props.onOpen?.(f)}>
             <span class={`status s-${f.status}`}>{f.status === "added" ? "A" : f.status === "deleted" ? "D" : "M"}</span>
             <span class="path">{f.path}</span>
             <span class="t-added">+{f.added}</span>

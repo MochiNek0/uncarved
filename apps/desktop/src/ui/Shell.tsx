@@ -7,11 +7,12 @@ import type { WorkspaceState } from "../store.ts";
 import { Composer } from "./Composer.tsx";
 import { Conversation } from "./Conversation.tsx";
 import { Dialogs } from "./Dialogs.tsx";
+import { Review } from "./Review.tsx";
 import { Txt } from "./Txt.tsx";
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg），应用图标也是从它画的
 import mascot from "../../../jade/assets/logo.svg";
 
-export function Shell(props: { app: App; pickFolder: () => Promise<string | undefined> }) {
+export function Shell(props: { app: App; pickFolder: () => Promise<string | undefined>; openFile: (cwd: string, path: string) => Promise<void> }) {
   const a = props.app;
   const st = a.state;
   const choose = async () => {
@@ -50,6 +51,8 @@ export function Shell(props: { app: App; pickFolder: () => Promise<string | unde
           </Show>
           <StatusBar app={a} />
         </main>
+        {/* 审阅跟着它的会话：看别的会话时收起来（还记着） */}
+        <Show when={st.review && st.review.session === st.current ? st.review : undefined}>{(r) => <Review app={a} r={r()} openFile={props.openFile} />}</Show>
       </Show>
       <Dialogs app={a} />
       <Toasts app={a} />

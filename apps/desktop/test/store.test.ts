@@ -1,7 +1,7 @@
 // 外壳的状态：jade 的通知怎么落进去（desktop.md 第 6 节），diff 块的 patch 怎么拆
 
 import { describe, expect, test } from "bun:test";
-import { parsePatch } from "../src/diff.ts";
+import { parsePatch, splitRows } from "../src/diff.ts";
 import type { Item } from "../src/protocol.ts";
 import { apply, emptyApp, emptySession, emptyWorkspace, keyOf, MAX_ITEMS, putItem, putPage } from "../src/store.ts";
 
@@ -148,4 +148,11 @@ test("a patch is split into rows with old and new line numbers", () => {
     { kind: "note", text: "… 4 more lines" },
   ]);
   expect(parsePatch("@@ -0,0 +1,2 @@\n+one\n+two").filter((r) => r.kind === "add").map((r) => r.new)).toEqual([1, 2]);
+});
+
+test("side by side, removed and added lines pair up, the longer side leaves the other empty, context is on both sides", () => {
+  const rows = splitRows(parsePatch("@@ -1,4 +1,3 @@\n a\n-b\n-c\n+B\n d\n+e\n\\ … 1 more line"));
+  const show = rows.map((r) => (r.kind === "pair" ? `${r.left?.text ?? "_"}|${r.right?.text ?? "_"}` : r.kind));
+  expect(show).toEqual(["hunk", "a|a", "b|B", "c|_", "d|d", "_|e", "note"]);
+  expect(rows[2]).toMatchObject({ left: { old: 2 }, right: { new: 2 } });
 });

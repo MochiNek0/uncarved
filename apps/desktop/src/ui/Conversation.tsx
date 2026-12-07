@@ -97,7 +97,7 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
           </div>
         )}
       </Match>
-      <Match when={kind(props.item, "turn")}>{(i) => <TurnEnd item={i()} />}</Match>
+      <Match when={kind(props.item, "turn")}>{(i) => <TurnEnd app={props.app} s={props.s} item={i()} />}</Match>
     </Switch>
   );
 }
@@ -182,7 +182,17 @@ function EventCard(props: { app: App; s: SessionState; item: Of<"event"> }) {
 }
 
 /** 一轮结束：出错、被中断时说一句；改了文件时列出来（diff 审阅在 6c） */
-function TurnEnd(props: { item: Of<"turn"> }) {
+/** 改了的文件卡片先列这么多行，多的折叠（desktop.md 5.5） */
+const CHANGES_SHOWN = 4;
+
+function TurnEnd(props: { app: App; s: SessionState; item: Of<"turn"> }) {
+  const [all, setAll] = createSignal(false);
+  const changes = () => props.item.changes ?? [];
+  const shown = () => (all() ? changes() : changes().slice(0, CHANGES_SHOWN));
+  const reviewing = () => {
+    const r = props.app.state.review;
+    return r?.session === props.s.id && r.turn === props.item.id ? r.path : undefined;
+  };
   return (
     <>
       <Show when={props.item.reason === "error"}>
@@ -198,7 +208,14 @@ function TurnEnd(props: { item: Of<"turn"> }) {
               Changed {props.item.changes?.length ?? 0} file{props.item.changes?.length === 1 ? "" : "s"}
             </span>
           </div>
-          <Show when={props.item.changes}>{(c) => <Files files={c()} />}</Show>
+          <Show when={changes().length}>
+            <Files files={shown()} current={reviewing()} onOpen={(f) => void props.app.openReview(props.s.id, props.item.id, f.path)} />
+          </Show>
+          <Show when={!all() && changes().length > CHANGES_SHOWN}>
+            <button class="link more-files" onClick={() => setAll(true)}>
+              {changes().length - CHANGES_SHOWN} more
+            </button>
+          </Show>
           <Show when={props.item.untracked}>
             <div class="note t-dim">This turn also ran shell commands; what they changed is not listed.</div>
           </Show>

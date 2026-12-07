@@ -196,12 +196,58 @@ fn initial_folder() -> Option<String> {
     std::env::args().nth(1).filter(|a| !a.starts_with('-') && Path::new(a).is_dir())
 }
 
+/// 用"默认程序打开"会执行它的文件类型（Windows 上 .js、.vbs 也是脚本宿主执行的）：只在文件夹里选中它
+const RUNS_CODE: &[&str] = &[
+    "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "lnk", "scr", "hta", "cpl", "reg", "jar", "url", "pif",
+    "application", "appref-ms", "gadget", "msc", "app", "command", "tool", "workflow", "desktop", "sh",
+];
+
+fn runs_code(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| RUNS_CODE.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// diff 审阅的"用默认程序打开"（desktop.md 5.5）：path 是工作区里的相对路径（也可能是绝对的）。会执行代码的文件只在文件夹里选中
+#[tauri::command]
+fn open_file(cwd: String, path: String) -> Result<(), String> {
+    let full = Path::new(&cwd).join(&path);
+    if !full.exists() {
+        return Err(format!("{path} does not exist"));
+    }
+    let reveal = runs_code(&full);
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("explorer.exe");
+        // explorer 只认反斜杠
+        let p = full.to_string_lossy().replace('/', "\\");
+        if reveal {
+            c.arg(format!("/select,{p}"));
+        } else {
+            c.arg(p);
+        }
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        if reveal {
+            c.arg("-R");
+        }
+        c.arg(&full);
+        c
+    } else {
+        let mut c = Command::new("xdg-open");
+        c.arg(if reveal { full.parent().unwrap_or(&full) } else { &full });
+        c
+    };
+    // explorer 的退出码不可靠（成功也常是 1），不看
+    cmd.spawn().map(|_| ()).map_err(|e| format!("cannot open {path}: {e}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Procs::default())
-        .invoke_handler(tauri::generate_handler![jade_start, jade_send, jade_stop, initial_folder])
+        .invoke_handler(tauri::generate_handler![jade_start, jade_send, jade_stop, initial_folder, open_file])
         .build(tauri::generate_context!())
         .expect("error while building the jade desktop app");
     app.run(|app, event| {
@@ -236,5 +282,13 @@ mod tests {
         assert_eq!(find("surely-no-such-program-here"), None);
         // cargo 一定在 PATH 里
         assert!(find("cargo").is_some());
+    }
+
+    #[test]
+    fn files_that_would_run_are_only_shown_in_their_folder() {
+        assert!(runs_code(Path::new("build.BAT")));
+        assert!(runs_code(Path::new("src/tool.js")));
+        assert!(!runs_code(Path::new("src/tool.ts")));
+        assert!(!runs_code(Path::new("README")));
     }
 }

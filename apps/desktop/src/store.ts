@@ -1,7 +1,7 @@
 // 外壳的状态：普通的对象，加上把 jade 的通知落进去的函数（desktop.md 第 6 节）。
 // 这些函数直接改传进来的对象，界面用 Solid 的 produce 调它们；测试直接拿普通对象测，不用窗口。
 
-import type { CardBlock, InitializeResult, InputParams, Item, ModelInfo, SelectParams, SessionSummary, StatusSegment, Text } from "./protocol.ts";
+import type { CardBlock, FileChange, InitializeResult, InputParams, Item, ModelInfo, SelectParams, SessionSummary, StatusSegment, Text } from "./protocol.ts";
 
 /** 一个会话最多留这么多项，更早的丢掉，往上翻时再用 session/items 取（desktop.md 第 9 节） */
 export const MAX_ITEMS = 500;
@@ -78,6 +78,25 @@ export interface WorkspaceState {
   pinned: boolean;
 }
 
+/** diff 审阅里一个文件的 diff（turn/diff 取来的） */
+export interface ReviewFile {
+  loading?: true;
+  patch?: string;
+  binary?: true;
+  tooLarge?: true;
+  error?: string;
+}
+
+/** 右侧的 diff 审阅（desktop.md 5.5）：一个会话的一轮，选中的文件，取过的文件 */
+export interface Review {
+  session: string;
+  turn: string;
+  /** 这一轮改了的文件（打开时从 turn 项抄来：那一项之后可能被挤出对话） */
+  changes: FileChange[];
+  path: string;
+  files: Record<string, ReviewFile>;
+}
+
 export interface AppState {
   /** 键是 keyOf(路径) */
   workspaces: Record<string, WorkspaceState>;
@@ -92,6 +111,7 @@ export interface AppState {
   toasts: Toast[];
   /** 键是 "工作区键#job"：每个 jade 的 job 编号各自从 1 开始 */
   jobs: Record<string, Job>;
+  review?: Review;
 }
 
 export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, dialogs: [], toasts: [], jobs: {} });
@@ -249,12 +269,14 @@ export function apply(app: AppState, ws: string, method: string, params: unknown
       delete app.sessions[old];
       app.sessions[next.session] = emptySession(next.session, ws, next.title);
       if (app.current === old) app.current = next.session;
+      if (app.review?.session === old) app.review = undefined;
       return;
     }
     case "session/closed": {
       const id = p.session as string;
       delete app.sessions[id];
       if (app.current === id) app.current = undefined;
+      if (app.review?.session === id) app.review = undefined;
       return;
     }
     default: {

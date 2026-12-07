@@ -120,6 +120,15 @@ test("a message runs through the window's state: the approval is a dialog, the w
   await until(() => w().sessions.some((x) => x.id === id), "the session in the list");
   expect(w().sessions.find((x) => x.id === id)?.title).toBe("write it");
 
+  // 点改了的文件：右侧审阅取它这一轮的 diff
+  const turn = s().items[3]!.id;
+  await app.openReview(id, turn, "a.txt");
+  expect(app.state.review).toMatchObject({ session: id, turn, path: "a.txt", changes: [{ path: "a.txt" }] });
+  expect(app.state.review!.files["a.txt"]!.patch).toContain("+one\n+two");
+  // 这一轮没改的文件：说明原因
+  await app.reviewFile("nope.txt");
+  expect(app.state.review!.files["nope.txt"]!.error).toContain("did not change");
+
   // 展开工具卡片：取来没随项发的内容（卡片本身是完整的，不再发）
   expect(s().items[1]).toMatchObject({ more: true });
   await app.details(id, s().items[1]!.id);
@@ -128,10 +137,14 @@ test("a message runs through the window's state: the approval is a dialog, the w
   // 关掉再从侧栏打开：取回最近的一页
   await app.closeSession(id);
   expect(app.state.sessions[id]).toBeUndefined();
+  expect(app.state.review).toBeUndefined();
   await app.openSession(ws, id);
   expect(app.state.current).toBe(id);
   expect(s().items.map((i) => i.kind)).toEqual(["user", "tool", "assistant", "turn"]);
   expect(s().items[3]).toMatchObject({ changes: [{ path: "a.txt" }] });
+  // 恢复的会话也能审阅（jade 从日志重新算这一轮）
+  await app.openReview(id, s().items[3]!.id, "a.txt");
+  expect(app.state.review!.files["a.txt"]!.patch).toContain("+one\n+two");
   app.shutdown();
 }, 60_000);
 

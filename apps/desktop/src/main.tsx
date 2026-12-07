@@ -35,7 +35,9 @@ const pickFolder = async () => {
   return typeof dir === "string" ? dir : undefined;
 };
 
-render(() => <Shell app={app} pickFolder={pickFolder} />, document.getElementById("root")!);
+const openFile = (cwd: string, path: string) => invoke<void>("open_file", { cwd, path });
+
+render(() => <Shell app={app} pickFolder={pickFolder} openFile={openFile} />, document.getElementById("root")!);
 
 const first = (await invoke<string | null>("initial_folder").catch(() => null)) ?? undefined;
 void app.boot(first);
