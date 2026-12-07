@@ -1,0 +1,233 @@
+// 外壳的状态：普通的对象，加上把 jade 的通知落进去的函数（desktop.md 第 6 节）。
+// 这些函数直接改传进来的对象，界面用 Solid 的 produce 调它们；测试直接拿普通对象测，不用窗口。
+
+import type { CardBlock, InitializeResult, InputParams, Item, ModelInfo, SelectParams, SessionSummary, StatusSegment, Text } from "./protocol.ts";
+
+/** 一个会话最多留这么多项，更早的丢掉，往上翻时再用 session/items 取（desktop.md 第 9 节） */
+export const MAX_ITEMS = 500;
+
+export interface SessionState {
+  id: string;
+  title?: string;
+  /** 按日志顺序：有 seq 的按 seq，print 放在它的 after 之后 */
+  items: Item[];
+  /** 还有更早的项没取 */
+  more: boolean;
+  /** 正在流式输出的文字（模型的回复完整到了就丢掉） */
+  delta?: { kind: "text" | "thinking"; text: string };
+  busy?: string;
+  queued: string[];
+  /** 正在跑的工具的进度行：toolUseId → 一行 */
+  progress: Record<string, Text>;
+  commandProgress?: Text;
+  /** 状态栏：插件 → 它的一段 */
+  status: Record<string, StatusSegment>;
+  /** 输入框上方：插件 → 它的一块 */
+  panels: Record<string, Text>;
+  /** 有对话框在等回答 */
+  attention: boolean;
+  /** jade 要改输入框（draft/set、draft/insert）：每次改 version 加一，输入框据此照着改 */
+  draft: { text: string; version: number; insert?: boolean };
+  hint?: string;
+  /** 展开过的项：item/details 取来的完整内容 */
+  details: Record<string, { details?: Text; card?: CardBlock[] }>;
+}
+
+/** 等用户回答的对话框（ui/select、ui/input） */
+export type Dialog = { key: number; session?: string } & ({ kind: "select"; params: SelectParams } | { kind: "input"; params: InputParams });
+
+export interface Toast {
+  key: number;
+  message: string;
+  level: string;
+  /** UI.notice 的 id：同一个 id 原地改写 */
+  id?: string;
+}
+
+export interface Job {
+  job: number;
+  session?: string;
+  kind?: string;
+  title: string;
+  status?: string;
+  done?: boolean;
+  tail?: Text;
+}
+
+export interface AppState {
+  /** 打开的工作区（文件夹） */
+  cwd?: string;
+  /** jade 起来了、握手完 */
+  info?: InitializeResult;
+  /** 起不来、退出了：给用户看的原因 */
+  failure?: string;
+  /** 侧栏：这个工作区的会话 */
+  list: SessionSummary[];
+  /** 打开着的会话 */
+  sessions: Record<string, SessionState>;
+  current?: string;
+  model?: ModelInfo;
+  mode?: string;
+  dialogs: Dialog[];
+  toasts: Toast[];
+  jobs: Record<number, Job>;
+}
+
+export const emptyApp = (): AppState => ({ list: [], sessions: {}, dialogs: [], toasts: [], jobs: {} });
+
+export const emptySession = (id: string, title?: string): SessionState => ({
+  id,
+  ...(title ? { title } : {}),
+  items: [],
+  more: false,
+  queued: [],
+  progress: {},
+  status: {},
+  panels: {},
+  attention: false,
+  draft: { text: "", version: 0 },
+  details: {},
+});
+
+/** 一项在对话里的位置：有 seq 的就是 seq，print 排在它的 after 那一项之后 */
+const position = (i: Item) => ("seq" in i ? i.seq : i.after + 0.5);
+
+/** 放进一项：同 id 的换掉，否则按位置插进去（同位置的排在后面） */
+export function putItem(s: SessionState, item: Item): void {
+  const at = s.items.findIndex((i) => i.id === item.id);
+  if (at !== -1) {
+    s.items[at] = item;
+    return;
+  }
+  const p = position(item);
+  let i = s.items.length;
+  while (i > 0 && position(s.items[i - 1]!) > p) i--;
+  s.items.splice(i, 0, item);
+  if (s.items.length > MAX_ITEMS) {
+    s.items.splice(0, s.items.length - MAX_ITEMS);
+    s.more = true;
+  }
+}
+
+/** 一页取来的项（session/items 从新往旧）：和已经有的合在一起 */
+export function putPage(s: SessionState, items: Item[], more: boolean, older: boolean): void {
+  for (const item of items) putItem(s, item);
+  // 往上翻的一页决定还有没有更早的；打开时的第一页也是
+  if (older || s.items.length === items.length) s.more = more;
+}
+
+/** 落一条和会话有关的通知；不认识的忽略（desktop.md 3：双方都要忽略不认识的通知） */
+export function applySession(s: SessionState, method: string, p: Record<string, unknown>): void {
+  switch (method) {
+    case "item/add":
+    case "item/update": {
+      const item = p.item as Item;
+      putItem(s, item);
+      // 模型的回复完整到了：攒着的增量不要了
+      if (item.kind === "assistant" || item.kind === "thinking") s.delta = undefined;
+      // 工具不在跑了：去掉它的进度行
+      if (item.kind === "tool" && item.state !== "running") delete s.progress[item.toolUseId];
+      return;
+    }
+    case "delta": {
+      const kind = p.kind as "text" | "thinking" | "reset";
+      if (kind === "reset") s.delta = undefined;
+      else if (s.delta?.kind === kind) s.delta.text += p.text as string;
+      else s.delta = { kind, text: p.text as string };
+      return;
+    }
+    case "progress": {
+      const id = p.toolUseId as string;
+      if (p.line === undefined) delete s.progress[id];
+      else s.progress[id] = p.line as Text;
+      return;
+    }
+    case "command/progress":
+      s.commandProgress = p.text as Text | undefined;
+      return;
+    case "session/phase":
+      s.busy = p.busy as string | undefined;
+      s.queued = (p.queued as string[] | undefined) ?? [];
+      if (!s.busy) s.commandProgress = undefined;
+      return;
+    case "status": {
+      const plugin = p.plugin as string;
+      if (p.segment === undefined) delete s.status[plugin];
+      else s.status[plugin] = p.segment as StatusSegment;
+      return;
+    }
+    case "panel": {
+      const plugin = p.plugin as string;
+      if (p.text === undefined) delete s.panels[plugin];
+      else s.panels[plugin] = p.text as Text;
+      return;
+    }
+    case "session/attention":
+      s.attention = p.waiting === true;
+      return;
+    case "draft/set":
+      s.draft = { text: (p.text as string | undefined) ?? "", version: s.draft.version + 1 };
+      return;
+    case "draft/insert":
+      s.draft = { text: (p.text as string | undefined) ?? "", version: s.draft.version + 1, insert: true };
+      return;
+    case "draft/hint":
+      s.hint = p.text as string | undefined;
+      return;
+    default:
+      return;
+  }
+}
+
+let toastKey = 0;
+
+/** 落一条通知：带 session 的交给那个会话，其余是整个窗口的 */
+export function apply(app: AppState, method: string, params: unknown): void {
+  const p = (params ?? {}) as Record<string, unknown>;
+  switch (method) {
+    case "model":
+      app.model = p.model as ModelInfo | undefined;
+      return;
+    case "mode":
+      app.mode = p.mode as string;
+      return;
+    case "notify":
+      app.toasts.push({ key: ++toastKey, message: p.message as string, level: (p.level as string) ?? "info" });
+      return;
+    case "notice": {
+      const id = p.id as string;
+      const at = app.toasts.findIndex((t) => t.id === id);
+      const toast = { key: at === -1 ? ++toastKey : app.toasts[at]!.key, id, message: p.message as string, level: (p.level as string) ?? "info" };
+      if (at === -1) app.toasts.push(toast);
+      else app.toasts[at] = toast;
+      return;
+    }
+    case "job/add":
+    case "job/update":
+      app.jobs[p.job as number] = { ...app.jobs[p.job as number], ...(p as unknown as Job) };
+      return;
+    case "job/remove":
+      delete app.jobs[p.job as number];
+      return;
+    case "session/replaced": {
+      // /clear、/resume、/rewind：标签页里换了会话
+      const old = p.session as string;
+      const next = p.next as { session: string; title?: string };
+      delete app.sessions[old];
+      app.sessions[next.session] = emptySession(next.session, next.title);
+      if (app.current === old) app.current = next.session;
+      return;
+    }
+    case "session/closed": {
+      const id = p.session as string;
+      delete app.sessions[id];
+      if (app.current === id) app.current = Object.keys(app.sessions)[0];
+      return;
+    }
+    default: {
+      const id = p.session as string | undefined;
+      const s = id === undefined ? undefined : app.sessions[id];
+      if (s) applySession(s, method, p);
+    }
+  }
+}

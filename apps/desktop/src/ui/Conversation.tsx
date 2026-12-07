@@ -1,0 +1,209 @@
+// 一个会话的对话：Item 一项一项画出来（desktop.md 4.2），最后是正在流式输出的文字。
+// 工具和插件事件是卡片：标题行是调用和结果，下面是块；默认折叠，正在跑、等审批、出错的展开（4.3）。
+
+import { createEffect, createSignal, For, Match, on, onMount, Show, Switch } from "solid-js";
+import type { App } from "../app.ts";
+import { renderMarkdown } from "../markdown.ts";
+import type { Item } from "../protocol.ts";
+import type { SessionState } from "../store.ts";
+import { Blocks, Files } from "./Blocks.tsx";
+import { Txt } from "./Txt.tsx";
+
+type Of<K extends Item["kind"]> = Extract<Item, { kind: K }>;
+const kind = <K extends Item["kind"]>(i: Item, k: K): Of<K> | false => (i.kind === k ? (i as Of<K>) : false);
+
+/** 离底部这么近算"在看最新的"：新内容到了跟着滚 */
+const STICK_PX = 80;
+
+export function Conversation(props: { app: App; s: SessionState }) {
+  let box!: HTMLDivElement;
+  let stick = true;
+  const onScroll = () => {
+    stick = box.scrollHeight - box.scrollTop - box.clientHeight < STICK_PX;
+  };
+  const toBottom = () => {
+    if (stick) box.scrollTop = box.scrollHeight;
+  };
+  onMount(toBottom);
+  // 新的项、流式输出、进度：在底部时跟着滚
+  createEffect(on(() => [props.s.items.length, props.s.delta?.text, Object.keys(props.s.progress).length, props.s.id], () => queueMicrotask(toBottom)));
+  createEffect(on(() => props.s.id, () => (stick = true)));
+
+  const [loading, setLoading] = createSignal(false);
+  const earlier = async () => {
+    setLoading(true);
+    const height = box.scrollHeight;
+    try {
+      await props.app.loadItems(props.s.id, true);
+      // 留在原来看的位置
+      box.scrollTop += box.scrollHeight - height;
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div class="conversation" ref={box} onScroll={onScroll}>
+      <div class="column">
+        <Show when={props.s.more}>
+          <button class="earlier" disabled={loading()} onClick={earlier}>
+            {loading() ? "Loading…" : "Show earlier messages"}
+          </button>
+        </Show>
+        <For each={props.s.items}>{(item) => <ItemView app={props.app} s={props.s} item={item} />}</For>
+        <Show when={props.s.delta}>
+          {(d) => (
+            <Show when={d().kind === "text"} fallback={<div class="thinking live">{d().text}</div>}>
+              <div class="msg assistant md" innerHTML={renderMarkdown(d().text)} />
+            </Show>
+          )}
+        </Show>
+        <Show when={props.s.commandProgress !== undefined}>
+          <div class="print live">
+            <Txt t={props.s.commandProgress} />
+          </div>
+        </Show>
+      </div>
+    </div>
+  );
+}
+
+function ItemView(props: { app: App; s: SessionState; item: Item }) {
+  return (
+    <Switch>
+      <Match when={kind(props.item, "user")}>
+        {(i) => (
+          <div class="msg user">
+            <div class="bubble">{i().text}</div>
+            <Show when={i().card}>{(card) => <Blocks blocks={card()} onMore={() => props.app.details(props.s.id, i().id)} />}</Show>
+          </div>
+        )}
+      </Match>
+      <Match when={kind(props.item, "assistant")}>{(i) => <div class="msg assistant md" innerHTML={renderMarkdown(i().text)} />}</Match>
+      <Match when={kind(props.item, "thinking")}>
+        {(i) => (
+          <details class="thinking">
+            <summary>Thinking</summary>
+            <div class="md" innerHTML={renderMarkdown(i().text)} />
+          </details>
+        )}
+      </Match>
+      <Match when={kind(props.item, "tool")}>{(i) => <ToolCard app={props.app} s={props.s} item={i()} />}</Match>
+      <Match when={kind(props.item, "event")}>{(i) => <EventCard app={props.app} s={props.s} item={i()} />}</Match>
+      <Match when={kind(props.item, "print")}>
+        {(i) => (
+          <div class="print">
+            <Txt t={i().text} />
+          </div>
+        )}
+      </Match>
+      <Match when={kind(props.item, "turn")}>{(i) => <TurnEnd item={i()} />}</Match>
+    </Switch>
+  );
+}
+
+const STATE_ICON: Record<string, string> = { running: "◌", awaiting: "?", done: "✓", error: "✕", denied: "⊘", interrupted: "!" };
+
+function ToolCard(props: { app: App; s: SessionState; item: Of<"tool"> }) {
+  const opensItself = () => props.item.state === "running" || props.item.state === "awaiting" || props.item.state === "error";
+  /** 用户点过就照用户的，否则按状态 */
+  const [chosen, setChosen] = createSignal<boolean | undefined>(undefined);
+  const open = () => chosen() ?? opensItself();
+  const full = () => props.s.details[props.item.id];
+  const more = () => props.app.details(props.s.id, props.item.id);
+  // 展开了、还有没发的内容：取来
+  createEffect(() => {
+    if (open() && props.item.more && !full()) void more();
+  });
+  const card = () => full()?.card ?? props.item.card;
+  return (
+    <div class={`card tool st-${props.item.state}`}>
+      <div class="card-head" onClick={() => setChosen(!open())}>
+        <span class="icon">{STATE_ICON[props.item.state] ?? "·"}</span>
+        <span class="call">
+          <Txt t={props.item.call} />
+        </span>
+        <Show when={props.item.result !== undefined}>
+          <span class="result">
+            <Txt t={props.item.result} />
+          </span>
+        </Show>
+      </div>
+      <Show when={props.s.progress[props.item.toolUseId]}>
+        <div class="progress">
+          <Txt t={props.s.progress[props.item.toolUseId]} />
+        </div>
+      </Show>
+      <Show when={open() && (card()?.length || full()?.details !== undefined)}>
+        <div class="card-body">
+          {/* 有卡片时 details 是终端界面画的同一份内容（例如写文件的 diff），不再显示一遍 */}
+          <Show when={full()?.details !== undefined && !card()?.length}>
+            <pre class="details">
+              <Txt t={full()!.details} />
+            </pre>
+          </Show>
+          <Show when={card()}>{(c) => <Blocks blocks={c()} onMore={more} />}</Show>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+function EventCard(props: { app: App; s: SessionState; item: Of<"event"> }) {
+  const [open, setOpen] = createSignal(false);
+  const full = () => props.s.details[props.item.id];
+  const card = () => full()?.card ?? props.item.card;
+  const expandable = () => props.item.more || (props.item.card?.length ?? 0) > 0;
+  const toggle = () => {
+    if (!expandable()) return;
+    setOpen(!open());
+    if (open() && props.item.more) void props.app.details(props.s.id, props.item.id);
+  };
+  return (
+    <div class="card event">
+      <div class="card-head" onClick={toggle}>
+        <span class="icon">·</span>
+        <span class="call">
+          <Txt t={props.item.line} />
+        </span>
+      </div>
+      <Show when={open()}>
+        <div class="card-body">
+          <Show when={full()?.details !== undefined}>
+            <pre class="details">
+              <Txt t={full()!.details} />
+            </pre>
+          </Show>
+          <Show when={card()}>{(c) => <Blocks blocks={c()} onMore={() => props.app.details(props.s.id, props.item.id)} />}</Show>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+/** 一轮结束：出错、被中断时说一句；改了文件时列出来（diff 审阅在 6c） */
+function TurnEnd(props: { item: Of<"turn"> }) {
+  return (
+    <>
+      <Show when={props.item.reason === "error"}>
+        <div class="turn-end t-error">{props.item.error ?? "The turn failed."}</div>
+      </Show>
+      <Show when={props.item.reason === "aborted"}>
+        <div class="turn-end t-warn">Interrupted</div>
+      </Show>
+      <Show when={props.item.changes?.length || props.item.untracked}>
+        <div class="card changes">
+          <div class="card-head">
+            <span class="call">
+              Changed {props.item.changes?.length ?? 0} file{props.item.changes?.length === 1 ? "" : "s"}
+            </span>
+          </div>
+          <Show when={props.item.changes}>{(c) => <Files files={c()} />}</Show>
+          <Show when={props.item.untracked}>
+            <div class="note t-dim">This turn also ran shell commands; what they changed is not listed.</div>
+          </Show>
+        </div>
+      </Show>
+    </>
+  );
+}

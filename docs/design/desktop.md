@@ -1,6 +1,6 @@
 # 设计：桌面版的协议（jade --desktop）
 
-> 状态：协议的第一版在 jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），卡片（4.3）、协议补齐、本轮改动（5.5）也做了，外壳（窗口）另写。第 13 节是实现时和草案不同的地方。
+> 状态：协议的第一版在 jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），卡片（4.3）、协议补齐、本轮改动（5.5）也做了。外壳（窗口）在 `apps/desktop`（Tauri 2 + SolidJS），做到第 6 步的 6a。第 13 节是实现时和草案不同的地方。
 > 2026-12-07 修订（未实现）：界面以 deepseek-harness 的前端为参照——侧栏按"工作区 → 会话"、工具显示成卡片、每轮结束有"改了哪些文件"的卡片和 diff 审阅。为此加了多工作区（2.2）、卡片（4.3）、本轮改动（5.5）、附件、子 Agent 的对话、模型和模式的切换，改了 G4、G5
 >
 > 相关：[jade.md](./jade.md) 3.4（前端是插件）、4.3（插件的界面）；`apps/jade/plugins/serve`（无头、多会话，协议的起点）、`apps/jade/plugins/tui/frontend.ts`（终端界面用到的全部服务，协议要覆盖的范围）、`apps/jade/src/rpc.ts`（复用的 JSON-RPC）
@@ -266,7 +266,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 3. 卡片（4.3）：jade-api 给 `ToolRenderer.result` 和 `EventRenderer.render` 的返回值加 `card`；`jade/desktop` 发 `card`、做 16 KB 的省略和 `item/details` 的完整块；内置插件的渲染器逐个加块（先 写文件 → shell → read/grep → 截图）。终端界面的测试不变。**已做**：写文件给 `diff`，`bash` 给 `terminal`，`read_file`、`grep`、`glob` 给 `code`，`web_fetch` 给 `markdown`，`todo_write` 给 `table`；结果里的图片由 `jade/desktop` 统一出 `image` 块（第 13 节）。测试 `test/desktop-items.test.ts`、`renderers-fs`、`renderers-shell`、`todo`、`web`、`desktop.test.ts`。
 4. 协议补齐：`workspaces/list`、`session/watch`、`images`（连同 `InputController.submit` 的图片参数）、`model/*`、`mode/*`、`session/attention`、`print` 的 `after`。**已做**（第 13 节）。
 5. 本轮改动（5.5）：`jade/undo` 存 after 的内容、`undo@1` 加 `changes`、`diff`；`turn` 项带 `changes`、`turn/diff`。**已做**（第 13 节）。测试 `test/undo.test.ts`、`desktop.test.ts`。
-6. 外壳（Tauri）：单会话能对话、能审批、卡片 → 多工作区侧栏和进程管理（2.2）→ 本轮改动和 diff 审阅 → 模型和模式切换、附件、子 Agent → 截图排除、打包。
+6. 外壳（Tauri）：单会话能对话、能审批、卡片 → 多工作区侧栏和进程管理（2.2）→ 本轮改动和 diff 审阅 → 模型和模式切换、附件、子 Agent → 截图排除、打包。分成 6a–6e。**6a 已做**（`apps/desktop`，第 13 节）：一个文件夹一个 jade、对话和流式输出、审批和输入的对话框、全部卡片的块、展开取 `item/details`、会话列表、恢复和往上翻页、状态栏、提示；测试 `apps/desktop/test`。
 7. 内存基准：开一个工作区一个会话跑 N 轮，再开到三个工作区，采样外壳（含 WebView2 的全部进程）和每个 jade 进程的常驻内存，记进 `apps/jade/docs/benchmarks.md`，对照 G4。
 
 ## 12. 待定
@@ -312,3 +312,5 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **改动怎么算：** 命令改的文件取这一轮的工作区快照（第一次跑命令之前）到结束时的快照之间变了的，行数由 `git diff-tree --numstat` 算，不读内容；结束时的快照没有（进程中途退出）时和工作区现在的样子比。只有文件工具改的按最早一次写入前、最后一次写入后的内容算（`Checkpoint.after`，新存的）。第一次跑命令之前文件工具就写过的文件，开始前的内容取那次写入之前的。这之前存的快照没有 `after`：文件之后没再变时用现在的内容，变了就不列。被 `.gitignore` 忽略、只被命令改过的文件不在里面（同 `/undo`）。
 - **`turn` 项的 `changes` 晚一步到：** `turn` 项照旧在 `turn.ended` 时发出，`jade/undo` 补拍结束时的快照在这之后（event 的 observe），所以 `changes` 算好后经 `item/update` 补上；`session/items` 的页里直接带着。算过的按会话和轮次记着。子会话（`session/watch`）的 `turn` 项不带：子 Agent 的改动算在父会话那一轮里。
 - **`turn/diff`** 只收标签页里开着的会话。`patch` 同 `diff` 块的写法（各段，不带文件头），但不限 5000 行，超过 1 MB 个字符时只给 `tooLarge`；内容里有 NUL 的算二进制（`binary`，行数是 0）。
+- **外壳（6a）：** Rust 一侧只管进程（找 `jade`、按文件夹起 `jade --desktop`、逐行经 Tauri 的 `Channel` 交给窗口、stderr 写进日志），JSON-RPC 全在窗口的 TypeScript 里，用的就是 `@uncarved/jade-api/rpc` 的 `Rpc`。窗口的状态（`apps/desktop/src/store.ts`）是普通对象加上落通知的函数，不用窗口就能测；`app.test.ts` 让控制器对着真的 `jade --desktop` 跑一轮。开发时 `JADE_DESKTOP_JADE` 指向仓库里的 jade。Rust 依赖按 1.93 固定（`tauri` 2.12、`tauri-plugin-dialog` 2.8），npm 的 `@tauri-apps/*` 跟着它。
+- **卡片和 details：** 有卡片的工具项展开时只画卡片：`details` 里是终端界面画的同一份内容（写文件的 diff 文字），不再显示一遍。恢复的会话里写文件的卡片还没有 diff（上面"展开的内容"一条，改从 `undo@1` 的 `diff` 取的修订还没做）。

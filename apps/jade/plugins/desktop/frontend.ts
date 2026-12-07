@@ -540,7 +540,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           ...(branch ? { branch } : {}),
           ...(current ? { model: { kind: current.kind, model: current.model, contextWindow: current.contextWindow } } : {}),
           ...(modes ? { mode: modes.current() } : {}),
-          services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined },
+          services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined },
         };
       }
 

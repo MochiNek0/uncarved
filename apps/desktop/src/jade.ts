@@ -1,0 +1,68 @@
+// 到一个 jade --desktop 进程的连接：JSON-RPC（@uncarved/jade-api/rpc 的 Rpc）跑在一根按行收发的管道上。
+// 管道怎么来由 Spawn 决定：窗口里是 Tauri 起的子进程（tauri.ts），测试里是 Node 的子进程。
+
+import { Rpc, type RpcHandler } from "@uncarved/jade-api/rpc";
+
+/** 一根到 jade 的管道 */
+export interface Pipe {
+  /** 写一行（已经带着换行） */
+  write(line: string): void;
+  /** 让 jade 退出（关掉它的 stdin） */
+  close(): void;
+}
+
+export interface PipeEvents {
+  /** jade 的一行输出（不带换行） */
+  line(line: string): void;
+  /** jade 退出了；stderr 是它最后几行日志 */
+  exit(code: number | null, stderr: string): void;
+}
+
+/** 在 cwd 里起一个 jade --desktop */
+export type Spawn = (cwd: string, on: PipeEvents) => Promise<Pipe>;
+
+export class Connection {
+  readonly rpc: Rpc;
+  readonly #pipe: Pipe;
+  /** jade 退出了：退出码和它最后几行日志 */
+  readonly exited: Promise<{ code: number | null; stderr: string }>;
+
+  private constructor(pipe: Pipe, rpc: Rpc, exited: Connection["exited"]) {
+    this.#pipe = pipe;
+    this.rpc = rpc;
+    this.exited = exited;
+  }
+
+  /** 起 jade 并接上 RPC。handle 收 jade 发来的请求（ui/select、ui/input）和通知 */
+  static async start(spawn: Spawn, cwd: string, handle: RpcHandler): Promise<Connection> {
+    let rpc!: Rpc;
+    let pipe: Pipe | undefined;
+    /** 管道接好之前就到了的行 */
+    const early: string[] = [];
+    let onExit!: (v: { code: number | null; stderr: string }) => void;
+    const exited = new Promise<{ code: number | null; stderr: string }>((r) => (onExit = r));
+    pipe = await spawn(cwd, {
+      line: (line) => (rpc ? rpc.feed(`${line}\n`) : early.push(line)),
+      exit: (code, stderr) => {
+        rpc?.close(new Error(`jade exited${code === null ? "" : ` with code ${code}`}${stderr ? `: ${stderr.split("\n").at(-1)}` : ""}`));
+        onExit({ code, stderr });
+      },
+    });
+    const p = pipe;
+    rpc = new Rpc((line) => p.write(line), handle, { cancelled: "cancelled by jade" });
+    for (const line of early) rpc.feed(`${line}\n`);
+    return new Connection(p, rpc, exited);
+  }
+
+  request<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    return this.rpc.request(method, params) as Promise<T>;
+  }
+
+  notify(method: string, params: Record<string, unknown>): void {
+    this.rpc.notify(method, params);
+  }
+
+  close(): void {
+    this.#pipe.close();
+  }
+}

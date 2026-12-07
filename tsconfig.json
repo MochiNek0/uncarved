@@ -15,5 +15,6 @@
     "types": ["bun"],
     "customConditions": ["bun"]
   },
+  "exclude": ["apps/desktop"],
   "include": ["packages/*/src", "packages/*/test", "apps/*/src", "apps/*/test", "apps/*/plugins", "apps/*/examples", "examples"]
 }

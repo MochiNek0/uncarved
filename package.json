@@ -10,7 +10,7 @@
     "build": "bun run --filter uncarved build && bun run --filter '@uncarved/*' build",
     "test": "bun test",
     "smoke:node": "node scripts/smoke-node.mjs",
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json && tsc -p apps/desktop/tsconfig.json"
   },
   "devDependencies": {
     "@types/bun": "^1.4.4",
