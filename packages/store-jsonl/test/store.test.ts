@@ -358,6 +358,22 @@ test("prune 只整组删除互相引用的会话；有锁的那组不删", async
   expect(await left()).toEqual(["d.jsonl", "l.jsonl", "q.jsonl"]);
 });
 
+test("delete 删掉要删的会话和它那一组（子会话），不管新旧；有锁、keep 的那组不删；别的空会话不碰", async () => {
+  const store = new JsonlLogStore(dir);
+  const input = line(2, "input.received");
+  await store.append("p", [line(1, "session.started"), input, line(3, "tool.completed", { child: { sessionId: "c", seq: 1 } })]);
+  await store.append("c", [line(1, "session.started", { parent: { sessionId: "p", eventId: "e2" } }), input]);
+  await store.append("other", [line(1, "session.started"), input]);
+  await store.append("empty", [line(1, "session.started"), line(2, "session.detached")]);
+  await store.append("l", [line(1, "session.started"), input]);
+  await store.append("k", [line(1, "session.started"), input]);
+  await age("empty", 1);
+  await writeFile(path.join(dir, "l.jsonl.lock"), "1:x");
+
+  expect((await store.delete(["P", "l", "k", "nope"], { keep: (id) => id === "k" })).sort()).toEqual(["c", "p"]);
+  expect(await left()).toEqual(["empty.jsonl", "k.jsonl", "l.jsonl", "other.jsonl"]);
+});
+
 test("prune 删掉不再被引用、放了一段时间的内容文件", async () => {
   const store = new JsonlLogStore(dir, { blobMinChars: 100 });
   const img = (b: Buffer): LogEvent => line(2, "input.received", { source: { type: "base64", media_type: "image/png", data: b.toString("base64") } });

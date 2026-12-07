@@ -354,6 +354,11 @@ export interface SessionManager {
    * 只有核心交给前端的会话管理器有
    */
   history?(session: string): Promise<LogEvent[]>;
+  /**
+   * 删掉这些会话（日志，连同它们的子 Agent 的会话），删了就恢复不了；返回删掉的会话 ID。
+   * 开着的（这个进程里、别的 jade 里）不删，不在返回值里。只有核心交给前端的会话管理器有
+   */
+  delete?(sessions: readonly string[]): Promise<string[]>;
 }
 
 /** start 开的会话 */

@@ -16,7 +16,7 @@ export function Dialogs(props: { app: App }) {
         <div class="overlay">
           <div class="dialog">
             <Show when={d.kind === "select"} fallback={<InputDialog app={props.app} key={d.key} p={d.params as InputParams} />}>
-              <SelectDialog app={props.app} key={d.key} p={d.params as SelectParams} />
+              <SelectDialog app={props.app} key={d.key} p={d.params as SelectParams} prose={d.prose} />
             </Show>
           </div>
         </div>
@@ -25,7 +25,7 @@ export function Dialogs(props: { app: App }) {
   );
 }
 
-function SelectDialog(props: { app: App; key: number; p: SelectParams }) {
+function SelectDialog(props: { app: App; key: number; p: SelectParams; prose?: boolean }) {
   const first = Math.max(0, props.p.options.findIndex((o) => o.current));
   const [at, setAt] = createSignal(first);
   const pick = (value?: string) => props.app.answer(props.key, value);
@@ -44,9 +44,18 @@ function SelectDialog(props: { app: App; key: number; p: SelectParams }) {
     <>
       <div class="dialog-title">{props.p.title}</div>
       <Show when={props.p.detail !== undefined}>
-        <pre class="dialog-detail">
-          <Txt t={props.p.detail} />
-        </pre>
+        <Show
+          when={props.prose}
+          fallback={
+            <pre class="dialog-detail">
+              <Txt t={props.p.detail} />
+            </pre>
+          }
+        >
+          <p class="dialog-text">
+            <Txt t={props.p.detail} />
+          </p>
+        </Show>
       </Show>
       <div class="options">
         <For each={props.p.options}>

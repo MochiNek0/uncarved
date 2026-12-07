@@ -133,7 +133,7 @@ export function ModelPicker(props: { app: App; ws: string; session?: string; dow
     <Menu
       class="model-picker"
       title="Model"
-      align="right"
+      align={props.down ? "left" : "right"}
       up={!props.down}
       onOpen={() => {
         setPane(w()?.model ? "root" : "model");
@@ -295,7 +295,7 @@ export function ModeMenu(props: { app: App; ws: string }) {
         }
       >
         {(close) => (
-          <div class="menu-list">
+          <div class="menu-list modes">
             <For each={w()!.modes}>
               {(m) => (
                 <button

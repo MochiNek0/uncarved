@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { createApp, type Storage } from "../src/app.ts";
 import type { Spawn } from "../src/jade.ts";
-import { keyOf, shownWorkspaces } from "../src/store.ts";
+import { isNote, keyOf, shownWorkspaces } from "../src/store.ts";
 
 const BIN = path.resolve(import.meta.dir, "../../jade/bin/jade.js");
 
@@ -110,7 +110,7 @@ async function setup(script: Step[], childScript: Step[] = []) {
     tmp.push(d);
     return d;
   };
-  return { cwd, spawn, folder };
+  return { cwd, spawn, folder, home };
 }
 
 /** 等到 check 成立 */
@@ -174,10 +174,12 @@ test("a message runs through the window's state: the approval is a dialog, the w
   expect(app.state.review).toBeUndefined();
   await app.openSession(ws, id);
   expect(app.state.current).toBe(id);
-  expect(s().items.map((i) => i.kind)).toEqual(["user", "tool", "assistant", "turn"]);
-  expect(s().items[3]).toMatchObject({ changes: [{ path: "a.txt" }] });
+  // 加载说明（loaded instructions）是一行说明，不是提示
+  const items = () => s().items.filter((i) => !isNote(i));
+  expect(items().map((i) => i.kind)).toEqual(["user", "tool", "assistant", "turn"]);
+  expect(items()[3]).toMatchObject({ changes: [{ path: "a.txt" }] });
   // 恢复的会话也能审阅（jade 从日志重新算这一轮）
-  await app.openReview(id, s().items[3]!.id, "a.txt");
+  await app.openReview(id, items()[3]!.id, "a.txt");
   expect(app.state.review!.files["a.txt"]!.patch).toContain("+one\n+two");
   app.shutdown();
 }, 60_000);
@@ -250,6 +252,51 @@ test("each folder has its own jade; the sidebar comes from the session index; an
   blank.sweep(idleMs);
   expect(blank.running()).toEqual([]);
   blank.shutdown();
+}, 60_000);
+
+test("deleting a session or a folder asks first, closes what is open and removes the logs", async () => {
+  const { cwd, spawn, home } = await setup([{ say: "one" }, { say: "two" }]);
+  const app = createApp(spawn);
+  await app.addFolder(cwd);
+  const ws = keyOf(cwd);
+  const w = () => app.state.workspaces[ws]!;
+  const log = (id: string) => path.join(home, "sessions", `${id.toLowerCase()}.jsonl`);
+  const first = (await app.newSession(ws))!;
+  await app.submit("first");
+  const second = (await app.newSession(ws))!;
+  await app.submit("second");
+  await until(() => w().sessions.length === 2, "both sessions in the list");
+
+  // 取消：什么都不删
+  const cancelled = app.deleteSession(ws, first);
+  await until(() => app.state.dialogs.length, "the question");
+  expect(app.state.dialogs[0]!.params.title).toContain("first");
+  app.answer(app.state.dialogs[0]!.key, "cancel");
+  await cancelled;
+  expect(await readFile(log(first), "utf8")).toContain("session.started");
+
+  // 删掉开着的那个：先关掉，日志没了，侧栏里也没了
+  expect(app.state.sessions[second]).toBeDefined();
+  const deleting = app.deleteSession(ws, second);
+  await until(() => app.state.dialogs.length, "the question");
+  app.answer(app.state.dialogs[0]!.key, "delete");
+  await deleting;
+  expect(app.state.sessions[second]).toBeUndefined();
+  await expect(readFile(log(second), "utf8")).rejects.toThrow();
+  expect(w().sessions.map((x) => x.id)).toEqual([first]);
+
+  // 删掉文件夹：剩下的会话也删掉，文件夹从侧栏拿掉，里面的文件不动
+  await writeFile(path.join(cwd, "keep.txt"), "mine\n");
+  const removing = app.deleteFolder(ws);
+  await until(() => app.state.dialogs.length, "the question");
+  expect((app.state.dialogs[0]!.params as { detail?: string }).detail).toContain("not touched");
+  app.answer(app.state.dialogs[0]!.key, "delete");
+  await removing;
+  await expect(readFile(log(first), "utf8")).rejects.toThrow();
+  expect(app.state.workspaces[ws]).toBeUndefined();
+  expect(app.state.folders).toEqual([]);
+  expect(await readFile(path.join(cwd, "keep.txt"), "utf8")).toBe("mine\n");
+  app.shutdown();
 }, 60_000);
 
 /** 1×1 的 PNG */

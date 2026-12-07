@@ -562,7 +562,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           ...(branch ? { branch } : {}),
           ...(current ? { model: modelInfo(current) } : {}),
           ...(modes ? { mode: modes.current() } : {}),
-          services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined },
+          services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined },
         };
       }
 
@@ -571,6 +571,15 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const limit = typeof p.limit === "number" && p.limit > 0 ? Math.floor(p.limit) : WORKSPACE_SESSIONS;
         const workspaces = (await index.all()).map((w) => ({ cwd: w.cwd, sessions: w.sessions.slice(0, limit), more: w.sessions.length > limit }));
         return { workspaces };
+      }
+      // 删掉会话（侧栏）：日志连同子 Agent 的会话，删了恢复不了。开着的（这个 jade 的标签页里、别的 jade 里）不删，外壳先关掉自己开着的
+      case "session/delete": {
+        if (!opts.sessions.delete) throw new RpcFailure(NOT_FOUND, "this jade cannot delete sessions");
+        const ids = p.sessions;
+        if (!Array.isArray(ids) || !ids.every((x) => typeof x === "string" && x)) throw new RpcFailure(BAD_PARAMS, '"sessions" must be a list of session ids');
+        const deleted = new Set(await opts.sessions.delete(ids as string[]));
+        // 返回调用方给的写法；删不掉的（还开着）单列
+        return { deleted: (ids as string[]).filter((x) => deleted.has(x.toLowerCase())), kept: (ids as string[]).filter((x) => !deleted.has(x.toLowerCase())) };
       }
       case "session/list": {
         if (!index) throw new RpcFailure(NOT_FOUND, "session/list needs the jade/sessions plugin, which is not enabled");

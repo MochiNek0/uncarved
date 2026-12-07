@@ -18,6 +18,7 @@ import { Settings } from "./Settings.tsx";
 import { Jobs } from "./Toolbar.tsx";
 import { Trace } from "./Trace.tsx";
 import { Txt } from "./Txt.tsx";
+import { WindowControls } from "./Window.tsx";
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg），应用图标也是从它画的
 import mascot from "../../../jade/assets/logo.svg";
 
@@ -43,6 +44,8 @@ export function Shell(props: { app: App; host: Host }) {
     if (dir) await a.addFolder(dir);
   };
   const session = () => (st.current ? st.sessions[st.current] : undefined);
+  /** 右边的审阅开着：窗口按钮在它的标题栏上方，留出位置的是它 */
+  const reviewing = () => !!st.review && st.review.session === st.current;
   const selected = () => (st.selected ? st.workspaces[st.selected] : undefined);
   const [drawer, setDrawer] = createSignal(false);
   const [settings, setSettings] = createSignal(false);
@@ -71,8 +74,8 @@ export function Shell(props: { app: App; host: Host }) {
   onCleanup(() => window.removeEventListener("keydown", onKey));
 
   return (
-    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""}`} style={{ "--side-w": `${prefs.sidebarWidth()}px` }}>
-      <Show when={shownWorkspaces(st).length > 0} fallback={<Welcome choose={choose} />}>
+    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""} ${reviewing() ? "reviewing" : ""}`} style={{ "--side-w": `${prefs.sidebarWidth()}px` }}>
+      <Show when={shownWorkspaces(st).length > 0 || st.listing} fallback={<Welcome choose={choose} />}>
         <Sidebar app={a} choose={choose} side={side} openSettings={() => {
             setDrawer(false);
             setSettings(true);
@@ -90,7 +93,9 @@ export function Shell(props: { app: App; host: Host }) {
                   when={selected()}
                   fallback={
                     <div class="empty">
-                      <p class="t-dim">Choose a session or a folder on the left.</p>
+                      <Show when={!st.listing}>
+                        <p class="t-dim">Choose a session or a folder on the left.</p>
+                      </Show>
                     </div>
                   }
                 >
@@ -125,6 +130,7 @@ export function Shell(props: { app: App; host: Host }) {
       </Show>
       <Dialogs app={a} />
       <Toasts app={a} />
+      <WindowControls />
     </div>
   );
 }
@@ -140,14 +146,12 @@ function SideToggle(props: { side: Side }) {
   );
 }
 
-/** 没有会话时的标题栏：只有开侧栏的按钮（侧栏开着时什么也没有） */
+/** 没有会话时的标题栏：拖动窗口用，侧栏收起时有开侧栏的按钮 */
 function TopBar(props: { side: Side; children?: JSX.Element }) {
   return (
-    <Show when={!props.side.shown()}>
-      <header class="title bare">
-        <SideToggle side={props.side} />
-      </header>
-    </Show>
+    <header class="title bare" data-tauri-drag-region>
+      <SideToggle side={props.side} />
+    </header>
   );
 }
 
@@ -171,15 +175,19 @@ function Header(props: { app: App; s: SessionState; side: Side }) {
   const st = props.app.state;
   const titleOf = (id: string) => st.sessions[id]?.title ?? st.workspaces[st.sessions[id]?.ws ?? ""]?.sessions.find((x) => x.id === id)?.title ?? "New session";
   return (
-    <header class="title">
+    <header class="title" data-tauri-drag-region>
       <SideToggle side={props.side} />
       <Show
         when={props.s.watch}
         fallback={
           <>
-            <span class="title-text">{titleOf(props.s.id)}</span>
-            <span class="t-dim where">{baseName(st.workspaces[props.s.ws]?.cwd ?? "")}</span>
-            <span class="spacer" />
+            <span class="title-text" data-tauri-drag-region>
+              {titleOf(props.s.id)}
+            </span>
+            <span class="t-dim where" data-tauri-drag-region>
+              {baseName(st.workspaces[props.s.ws]?.cwd ?? "")}
+            </span>
+            <span class="spacer" data-tauri-drag-region />
             <Views app={props.app} s={props.s} />
           </>
         }
@@ -200,7 +208,7 @@ function Header(props: { app: App; s: SessionState; side: Side }) {
                   <I.busy spin />
                 </span>
               </Show>
-              <span class="spacer" />
+              <span class="spacer" data-tauri-drag-region />
               <Views app={props.app} s={props.s} />
             </>
           );
@@ -212,7 +220,7 @@ function Header(props: { app: App; s: SessionState; side: Side }) {
 
 function Welcome(props: { choose: () => void }) {
   return (
-    <div class="welcome">
+    <div class="welcome" data-tauri-drag-region>
       <img class="logo" src={mascot} alt="" />
       <h1>Jade</h1>
       <p>Open a folder to start working in it.</p>
@@ -296,10 +304,12 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
   };
   return (
     <aside class="sidebar" aria-hidden={!props.side.shown()}>
-      <div class="brand">
-        <img class="brand-logo" src={mascot} alt="" />
-        <span class="brand-name">Jade</span>
-        <span class="spacer" />
+      <div class="brand" data-tauri-drag-region>
+        <img class="brand-logo" src={mascot} alt="" data-tauri-drag-region />
+        <span class="brand-name" data-tauri-drag-region>
+          Jade
+        </span>
+        <span class="spacer" data-tauri-drag-region />
         <button class="icon-button" title="Hide the sidebar (Ctrl+B)" onClick={props.side.toggle}>
           <I.sidebar />
         </button>
@@ -314,6 +324,11 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
         </button>
       </div>
       <div class="workspaces">
+        <Show when={st.listing && order().length === 0}>
+          <div class="sidebar-note t-dim">
+            <I.busy spin /> Loading sessions
+          </div>
+        </Show>
         <For each={order()}>{(ws) => <Workspace app={props.app} ws={ws} />}</For>
         <Show when={more()}>
           <button class="link more" onClick={() => void props.app.showMore()}>
@@ -372,18 +387,10 @@ function Workspace(props: { app: App; ws: string }) {
   };
   return (
     <div class="workspace">
-      <div class={`workspace-row ${st.selected === props.ws && !st.current ? "current" : ""}`} title={w().cwd} onClick={() => props.app.select(props.ws)}>
-        <button
-          class="twisty"
-          onClick={(e) => {
-            e.stopPropagation();
-            setChosen(!open());
-          }}
-        >
-          <Show when={open()} fallback={<I.collapsed size={14} />}>
-            <I.expanded size={14} />
-          </Show>
-        </button>
+      <div class={`workspace-row ${st.selected === props.ws && !st.current ? "current" : ""}`} title={w().cwd} onClick={() => setChosen(!open())}>
+        <span class={`twisty ${open() ? "open" : ""}`}>
+          <I.collapsed size={14} />
+        </span>
         <span class="name">
           {displayName(st, props.ws).name}
           <Show when={displayName(st, props.ws).parent}>{(p) => <span class="t-dim parent"> · {p()}</span>}</Show>
@@ -391,7 +398,11 @@ function Workspace(props: { app: App; ws: string }) {
         <Show when={!open()}>
           <Marks attention={mine().some((s) => s.attention)} busy={mine().some((s) => s.busy)} />
         </Show>
-        <span class={`proc p-${w().process}`} title={`jade: ${w().process}`} />
+        <Show when={w().process === "failed"}>
+          <span class="badge failed" title={`jade is not running: ${w().failure ?? ""}`}>
+            <I.error size={13} />
+          </span>
+        </Show>
         <button
           class="icon-button"
           title="New session in this folder"
@@ -402,18 +413,16 @@ function Workspace(props: { app: App; ws: string }) {
         >
           <I.new />
         </button>
-        <Show when={w().pinned}>
-          <button
-            class="icon-button close"
-            title="Remove this folder from the list"
-            onClick={(e) => {
-              e.stopPropagation();
-              void props.app.removeFolder(props.ws);
-            }}
-          >
-            <I.close />
-          </button>
-        </Show>
+        <button
+          class="icon-button"
+          title="Delete this folder's sessions and remove it from the list"
+          onClick={(e) => {
+            e.stopPropagation();
+            void props.app.deleteFolder(props.ws);
+          }}
+        >
+          <I.remove />
+        </button>
       </div>
       <Show when={open()}>
         <div class="sessions">
@@ -427,6 +436,16 @@ function Workspace(props: { app: App; ws: string }) {
                     <span class="when t-dim">{ago(r.at)}</span>
                   </Show>
                   <Marks attention={s()?.attention} busy={s()?.busy} />
+                  <button
+                    class="icon-button"
+                    title="Delete this session"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void props.app.deleteSession(props.ws, r.id);
+                    }}
+                  >
+                    <I.remove />
+                  </button>
                   <Show when={s()}>
                     <button
                       class="icon-button close"

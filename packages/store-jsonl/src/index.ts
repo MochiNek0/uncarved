@@ -248,15 +248,43 @@ export class JsonlLogStore implements LogStore {
    */
   async prune(opts: PruneOptions): Promise<string[]> {
     const now = opts.now ?? Date.now();
+    const { logs, root } = await this.#scan(now, opts.before);
+    const kept = new Set<string>();
+    for (const [id, log] of logs) if (!log.expired || opts.keep?.(id)) kept.add(root(id));
+    return this.#remove([...logs.keys()].filter((id) => !kept.has(root(id))), logs, now);
+  }
+
+  /**
+   * 删掉这些会话（用户要删的），连同和它们互相引用的那一组（子 Agent 的会话）；返回删掉的会话 ID。
+   * 一组里有正在写（有锁文件）或 keep 的会话时整组不删。删完同样清理没人引用的内容文件
+   */
+  async delete(sessionIds: readonly string[], opts: { keep?: (sessionId: string) => boolean; now?: number } = {}): Promise<string[]> {
+    const now = opts.now ?? Date.now();
+    const { logs, root, locked } = await this.#scan(now, -Infinity);
+    const wanted = new Set(sessionIds.map((id) => root(id.toLowerCase())));
+    const held = new Set<string>();
+    for (const id of logs.keys()) if (locked.has(id) || opts.keep?.(id)) held.add(root(id));
+    return this.#remove([...logs.keys()].filter((id) => wanted.has(root(id)) && !held.has(root(id))), logs, now);
+  }
+
+  /** 读一遍全部日志：每个会话过没过期（最后写入早于 before、或离开了的空会话，有锁的不算）、引用了谁、用了哪些内容文件，按引用连成组 */
+  async #scan(now: number, before: number) {
+    const logs = new Map<string, { expired: boolean; refs: string[]; blobs: string[] }>();
+    const up = new Map<string, string>();
+    const root = (id: string): string => {
+      let r = id;
+      while (up.has(r)) r = up.get(r)!;
+      if (r !== id) up.set(id, r);
+      return r;
+    };
     let names: string[];
     try {
       names = await readdir(this.dir);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { logs, root, locked: new Set<string>() };
       throw err;
     }
     const locked = new Set(names.filter((n) => n.endsWith(".jsonl.lock")).map((n) => n.slice(0, -".jsonl.lock".length)));
-    const logs = new Map<string, { expired: boolean; refs: string[]; blobs: string[] }>();
     for (const name of names) {
       if (!name.endsWith(".jsonl")) continue;
       const id = name.slice(0, -".jsonl".length);
@@ -271,31 +299,26 @@ export class JsonlLogStore implements LogStore {
       const lastType = /"type":"([^"]*)"/.exec(text.trimEnd().slice(text.trimEnd().lastIndexOf("\n") + 1))?.[1];
       const empty = !text.includes('"type":"input.received"') && (lastType === "session.detached" || lastType === "session.ended") && mtime < now - PRUNE_GRACE_MS;
       logs.set(id, {
-        expired: !locked.has(id) && (mtime < opts.before || empty),
+        expired: !locked.has(id) && (mtime < before || empty),
         // parent 和 child 都是 { sessionId, ... }；多认出几个只会少删
         refs: [...text.matchAll(/"sessionId":"([^"\\]+)"/g)].map((m) => m[1]!.toLowerCase()),
         blobs: [...text.matchAll(/"\$blob":"([^"\\]+)"/g)].map((m) => m[1]!),
       });
     }
     // 按引用连成组（并查集）
-    const up = new Map<string, string>();
-    const root = (id: string): string => {
-      let r = id;
-      while (up.has(r)) r = up.get(r)!;
-      if (r !== id) up.set(id, r);
-      return r;
-    };
     for (const [id, log] of logs) {
       for (const ref of log.refs) {
         const a = root(id), b = root(ref);
         if (a !== b) up.set(a, b);
       }
     }
-    const kept = new Set<string>();
-    for (const [id, log] of logs) if (!log.expired || opts.keep?.(id)) kept.add(root(id));
+    return { logs, root, locked };
+  }
+
+  /** 删掉这些日志，再删掉不再被任何日志引用、放了一段时间的内容文件 */
+  async #remove(ids: string[], logs: Map<string, { blobs: string[] }>, now: number): Promise<string[]> {
     const removed: string[] = [];
-    for (const id of logs.keys()) {
-      if (kept.has(root(id))) continue;
+    for (const id of ids) {
       await rm(path.join(this.dir, `${id}.jsonl`), { force: true });
       removed.push(id);
     }

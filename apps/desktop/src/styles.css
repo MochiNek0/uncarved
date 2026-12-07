@@ -203,21 +203,15 @@ code {
 .workspace-row:hover .icon-button {
   visibility: visible;
 }
-/* jade 进程的状态：起着是实心点，起着的路上是空心，失败是红的，停着不显示 */
-.proc {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex: none;
+/* 文件夹那一行：点整行展开、收起，箭头转过去 */
+.twisty .icon {
+  transition: transform 0.15s ease;
 }
-.proc.p-ready {
-  background: var(--ok);
+.twisty.open .icon {
+  transform: rotate(90deg);
 }
-.proc.p-starting {
-  border: 1px solid var(--fg-dim);
-}
-.proc.p-failed {
-  background: var(--error);
+.badge.failed {
+  color: var(--error);
 }
 .sessions {
   padding-left: 16px;
@@ -271,6 +265,13 @@ header.title .where {
   visibility: hidden;
 }
 .session:hover .close {
+  visibility: visible;
+}
+.session .icon-button {
+  visibility: hidden;
+  padding: 0 2px;
+}
+.session:hover .icon-button {
   visibility: visible;
 }
 
@@ -363,9 +364,9 @@ header.title .back {
   max-width: 80%;
 }
 .msg.user .bubble {
-  background: var(--accent-soft);
-  padding: 8px 12px;
-  border-radius: 12px;
+  background: var(--bg-hover);
+  padding: 8px 14px;
+  border-radius: 16px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -402,8 +403,30 @@ header.title .back {
   color: var(--fg-dim);
   font-size: 13px;
 }
-.thinking summary {
-  cursor: pointer;
+.thinking-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: none;
+  padding: 2px 6px 2px 2px;
+  border-radius: 6px;
+  color: var(--fg-dim);
+  font-size: 13px;
+}
+.thinking-head:hover {
+  color: var(--fg);
+}
+.thinking-head .chev {
+  transition: transform 0.15s ease;
+}
+.thinking.open .thinking-head .chev {
+  transform: rotate(90deg);
+}
+.thinking-body {
+  margin: 4px 0 0 7px;
+  padding-left: 12px;
+  border-left: 2px solid var(--border);
 }
 .thinking.live {
   white-space: pre-wrap;
@@ -687,7 +710,7 @@ header.title .back {
 .input-actions .spacer {
   flex: 1;
 }
-.input-actions button:not(.icon-button) {
+.input-actions > button:not(.icon-button) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -771,7 +794,6 @@ header.title .back {
   align-items: center;
   gap: 14px;
   padding: 4px 14px;
-  border-top: 1px solid var(--border);
   font-size: 12px;
   color: var(--fg-dim);
   white-space: nowrap;
@@ -1405,8 +1427,16 @@ body.resizing {
   cursor: col-resize;
   user-select: none;
 }
+.shell:not(.narrow) .sidebar {
+  transition: margin-left 0.2s ease, visibility 0s;
+}
 .shell.side-hidden:not(.narrow) .sidebar {
-  display: none;
+  margin-left: calc(-1 * var(--side-w, 260px));
+  visibility: hidden;
+  transition: margin-left 0.2s ease, visibility 0s 0.2s;
+}
+body.resizing .sidebar {
+  transition: none;
 }
 header.title.bare {
   border-bottom: none;
@@ -2044,4 +2074,79 @@ dl.meta dd {
 }
 .stage .composer {
   max-width: 780px;
+}
+
+/* ---------- 窗口自己画的标题栏（decorations: false）：右上角的三个按钮，标题栏给它们留出位置 ---------- */
+
+.window-controls {
+  position: fixed;
+  top: 0;
+  right: 0;
+  display: flex;
+  z-index: 40;
+}
+.window-controls button {
+  width: 46px;
+  height: 36px;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: var(--fg-dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.window-controls button:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.window-controls button.close:hover {
+  background: #c42b1c;
+  color: #fff;
+}
+.shell:not(.reviewing) main > header.title,
+.shell.reviewing .review-head {
+  padding-right: 148px;
+}
+header.title.bare {
+  min-height: 46px;
+}
+.welcome {
+  position: relative;
+}
+
+/* ---------- 菜单里的一行：名字一行，说明在下面一行；权限模式的菜单窄一些 ---------- */
+
+.menu-pop .menu-text {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  white-space: normal;
+  text-align: left;
+}
+.menu-list.modes {
+  width: 260px;
+}
+
+/* ---------- 正在打开的会话、启动时的侧栏 ---------- */
+
+.conv-loading,
+.sidebar-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 8px;
+}
+
+/* 提示条：在中间那一栏居中，不是整个窗口 */
+.shell.side-shown:not(.narrow) .toasts {
+  left: calc(50% + var(--side-w, 260px) / 2);
+}
+
+/* 窗口自己问的确认：说明是普通文字 */
+.dialog-text {
+  margin: 0 0 12px;
+  color: var(--fg-dim);
+  line-height: 1.5;
 }

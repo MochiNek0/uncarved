@@ -101,6 +101,20 @@ describe("notifications", () => {
     expect([s.busy, s.status]).toEqual([undefined, {}]);
   });
 
+  test("a session's info notices go into its conversation as a line, not a toast; warnings still pop up", () => {
+    const app = opened();
+    const s = app.sessions.s!;
+    apply(app, "w", "notify", { session: "s", message: "loaded instructions: AGENTS.md", level: "info" });
+    putPage(s, [say(1), say(2)], true, false);
+    // 窗口自己加的行不影响"还有更早的"
+    expect(s.more).toBe(true);
+    apply(app, "w", "notice", { id: "n", session: "s", message: "indexing 1/2", level: "info" });
+    apply(app, "w", "notice", { id: "n", session: "s", message: "indexing 2/2", level: "info" });
+    apply(app, "w", "notify", { session: "s", message: "careful", level: "warning" });
+    expect(s.items.map((i) => (i.kind === "print" ? i.text : i.kind))).toEqual(["loaded instructions: AGENTS.md", "assistant", "assistant", "indexing 2/2"]);
+    expect(app.toasts.map((t) => t.message)).toEqual(["careful"]);
+  });
+
   test("a notice is rewritten in place by its id; model and mode are the workspace's; jobs are kept per workspace", () => {
     const app = opened();
     app.workspaces.w = emptyWorkspace("C:\\w", true);

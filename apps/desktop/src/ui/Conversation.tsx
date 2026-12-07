@@ -51,6 +51,11 @@ export function Conversation(props: { app: App; s: SessionState }) {
             {loading() ? "Loading…" : "Show earlier messages"}
           </button>
         </Show>
+        <Show when={props.s.loading && props.s.items.length === 0}>
+          <div class="conv-loading t-dim">
+            <I.busy spin /> Loading the conversation
+          </div>
+        </Show>
         <For each={props.s.items}>{(item) => <ItemView app={props.app} s={props.s} item={item} />}</For>
         <Show when={props.s.delta}>
           {(d) => (
@@ -69,6 +74,22 @@ export function Conversation(props: { app: App; s: SessionState }) {
   );
 }
 
+/** 模型的思考：默认收起，点标题展开 */
+function Thinking(props: { text: string }) {
+  const [open, setOpen] = createSignal(false);
+  return (
+    <div class={`thinking ${open() ? "open" : ""}`}>
+      <button class="thinking-head" aria-expanded={open()} onClick={() => setOpen(!open())}>
+        <I.collapsed size={13} class="chev" />
+        <span>Thinking</span>
+      </button>
+      <Show when={open()}>
+        <div class="thinking-body md" innerHTML={renderMarkdown(props.text)} />
+      </Show>
+    </div>
+  );
+}
+
 function ItemView(props: { app: App; s: SessionState; item: Item }) {
   return (
     <Switch>
@@ -81,14 +102,7 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
         )}
       </Match>
       <Match when={kind(props.item, "assistant")}>{(i) => <div class="msg assistant md" innerHTML={renderMarkdown(i().text)} />}</Match>
-      <Match when={kind(props.item, "thinking")}>
-        {(i) => (
-          <details class="thinking">
-            <summary>Thinking</summary>
-            <div class="md" innerHTML={renderMarkdown(i().text)} />
-          </details>
-        )}
-      </Match>
+      <Match when={kind(props.item, "thinking")}>{(i) => <Thinking text={i().text} />}</Match>
       <Match when={kind(props.item, "tool")}>{(i) => <ToolCard app={props.app} s={props.s} item={i()} />}</Match>
       <Match when={kind(props.item, "event")}>{(i) => <EventCard app={props.app} s={props.s} item={i()} />}</Match>
       <Match when={kind(props.item, "print")}>

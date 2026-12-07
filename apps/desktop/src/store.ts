@@ -15,6 +15,8 @@ export interface SessionState {
   items: Item[];
   /** 还有更早的项没取 */
   more: boolean;
+  /** 正在打开（session/open 和第一页还没回来）：先显示它的标题和"加载中"，不闪别的页面 */
+  loading?: boolean;
   /** 正在流式输出的文字（模型的回复完整到了就丢掉） */
   delta?: { kind: "text" | "thinking"; text: string };
   busy?: string;
@@ -65,7 +67,8 @@ export function putSteps(t: TraceState, steps: Step[]): void {
 }
 
 /** 等用户回答的对话框（ui/select、ui/input）。ws 是问的那个 jade 的工作区 */
-export type Dialog = { key: number; ws?: string; session?: string } & ({ kind: "select"; params: SelectParams } | { kind: "input"; params: InputParams });
+/** prose：窗口自己问的（例如删除前的确认），说明是普通文字，不是 jade 发来的终端文本 */
+export type Dialog = { key: number; ws?: string; session?: string; prose?: boolean } & ({ kind: "select"; params: SelectParams } | { kind: "input"; params: InputParams });
 
 export interface Toast {
   key: number;
@@ -161,6 +164,8 @@ export interface AppState {
   /** 键是 "工作区键#job"：每个 jade 的 job 编号各自从 1 开始 */
   jobs: Record<string, Job>;
   review?: Review;
+  /** 侧栏的列表还没取到（启动时）：先不显示欢迎页 */
+  listing?: boolean;
 }
 
 export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, dialogs: [], toasts: [], jobs: {} });
@@ -225,8 +230,8 @@ export function putItem(s: SessionState, item: Item): void {
 /** 一页取来的项（session/items 从新往旧）：和已经有的合在一起 */
 export function putPage(s: SessionState, items: Item[], more: boolean, older: boolean): void {
   for (const item of items) putItem(s, item);
-  // 往上翻的一页决定还有没有更早的；打开时的第一页也是
-  if (older || s.items.length === items.length) s.more = more;
+  // 往上翻的一页决定还有没有更早的；打开时的第一页也是（窗口自己加的说明行不算）
+  if (older || s.items.filter((i) => !isNote(i)).length === items.length) s.more = more;
 }
 
 /** 落一条和会话有关的通知；不认识的忽略（desktop.md 3：双方都要忽略不认识的通知） */
@@ -305,6 +310,18 @@ export function dropSession(app: AppState, id: string): void {
 
 let toastKey = 0;
 
+/** 窗口自己加进对话的说明行（会话的 info 通知，例如"loaded instructions"）：不是 jade 的项 */
+export const isNote = (i: Item) => i.id.startsWith("note:");
+
+/** 会话的 info 通知放进对话，成一行淡色的字（同终端界面），不弹提示；同一个 id 的 notice 原地改写 */
+function note(s: SessionState, id: string, message: string) {
+  const last = s.items.filter((i) => !isNote(i)).at(-1);
+  const after = last ? ("seq" in last ? last.seq : last.after) : 0;
+  const at = s.items.findIndex((i) => i.id === id);
+  if (at !== -1) s.items[at] = { ...(s.items[at] as Extract<Item, { kind: "print" }>), text: message };
+  else putItem(s, { kind: "print", id, after, text: message });
+}
+
 /** 落一条通知（ws 是发来它的那个 jade 的工作区）：带 session 的交给那个会话，模型和模式是这个工作区的，其余是整个窗口的 */
 export function apply(app: AppState, ws: string, method: string, params: unknown): void {
   const p = (params ?? {}) as Record<string, unknown>;
@@ -316,11 +333,16 @@ export function apply(app: AppState, ws: string, method: string, params: unknown
     case "mode":
       if (w) w.mode = p.mode as string;
       return;
-    case "notify":
+    case "notify": {
+      const s = typeof p.session === "string" ? app.sessions[p.session] : undefined;
+      if (s && (p.level ?? "info") === "info") return note(s, `note:${++toastKey}`, p.message as string);
       app.toasts.push({ key: ++toastKey, message: p.message as string, level: (p.level as string) ?? "info" });
       return;
+    }
     case "notice": {
       const id = p.id as string;
+      const s = typeof p.session === "string" ? app.sessions[p.session] : undefined;
+      if (s && (p.level ?? "info") === "info") return note(s, `note:${id}`, p.message as string);
       const at = app.toasts.findIndex((t) => t.id === id);
       const toast = { key: at === -1 ? ++toastKey : app.toasts[at]!.key, id, message: p.message as string, level: (p.level as string) ?? "info" };
       if (at === -1) app.toasts.push(toast);

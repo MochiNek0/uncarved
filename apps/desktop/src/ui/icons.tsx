@@ -29,6 +29,7 @@ import Info from "lucide-solid/icons/info";
 import LoaderCircle from "lucide-solid/icons/loader-circle";
 import MessageCircleQuestion from "lucide-solid/icons/message-circle-question-mark";
 import MessageSquare from "lucide-solid/icons/message-square";
+import Minus from "lucide-solid/icons/minus";
 import Monitor from "lucide-solid/icons/monitor";
 import Moon from "lucide-solid/icons/moon";
 import PanelLeft from "lucide-solid/icons/panel-left";
@@ -103,6 +104,10 @@ export const I = {
   send: make(ArrowUp),
   split: make(Columns2),
   stop: make(Square),
+  /** 自己画的标题栏：最小化、最大化、还原 */
+  minimize: make(Minus),
+  maximize: make(Square),
+  restore: make(Copy),
   subagent: make(Bot),
   unified: make(Rows3),
   warning: make(TriangleAlert),

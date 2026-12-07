@@ -1,6 +1,6 @@
 // 会话：uncarved Runtime 的创建、恢复、切换（4.2），会话级作用域，afterTurn / send（4.3），兜底关卡（第 7 节）。
 
-import { mkdir, open as openFile, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open as openFile, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { JsonlLogStore } from "@uncarved/store-jsonl";
 import {
@@ -589,6 +589,24 @@ export class Sessions implements SessionManager {
     } catch {
       return [];
     }
+  }
+
+  /**
+   * 删掉这些会话的日志，连同和它们互相引用的子 Agent 的会话（JsonlLogStore.delete）；返回删掉的会话 ID。
+   * 这个进程里开着的、别的 jade 拿着会话锁的那一组不删（不在返回值里）。只有核心自己的日志存储能删
+   */
+  async delete(sessions: readonly string[]): Promise<string[]> {
+    if (this.#host.service<HostStore>("store@1", this.#host.core)) throw new Error("the session store in use cannot delete sessions");
+    const store = (this.#store ??= this.#defaultStore()) as JsonlLogStore;
+    // 等后台的清理做完：两边同时删同一批文件没有意义
+    await this.#pruning;
+    const dir = path.dirname(this.#lockFile("x"));
+    const elsewhere = new Set<string>();
+    for (const name of await readdir(dir).catch(() => [] as string[])) {
+      const pid = Number((await readFile(path.join(dir, name), "utf8").catch(() => "")).trim());
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && alive(pid)) elsewhere.add(name);
+    }
+    return store.delete(sessions, { keep: (id) => this.#live.has(id) || this.#locks.has(id) || elsewhere.has(id) });
   }
 
   #isStarted(id: string): boolean {

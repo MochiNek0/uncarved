@@ -69,18 +69,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     (method, params, signal) => {
       if (method === "ui/select" || method === "ui/input") {
         const p = params as SelectParams & InputParams;
-        return new Promise((resolve) => {
-          const key = ++dialogKey;
-          const finish = (value?: string) => {
-            if (!answers.delete(key)) return;
-            update((a) => void (a.dialogs = a.dialogs.filter((d) => d.key !== key)));
-            resolve(value === undefined ? {} : { value });
-          };
-          answers.set(key, finish);
-          update((a) => void a.dialogs.push(method === "ui/select" ? { key, ws, session: p.session, kind: "select", params: p } : { key, ws, session: p.session, kind: "input", params: p }));
-          // jade 撤回了（别处先回答了、这一轮被中止）：收起对话框
-          signal.addEventListener("abort", () => finish(), { once: true });
-        });
+        return ask(ws, method === "ui/select" ? "select" : "input", p, signal).then((value) => (value === undefined ? {} : { value }));
       }
       if (method === "copy") {
         void navigator.clipboard?.writeText((params as { text: string }).text).catch(() => {});
@@ -91,6 +80,27 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       if (method === "item/add" && (params as { item: Item }).item.kind === "turn") void refreshList();
       return undefined;
     };
+
+  /** 显示一个对话框，等用户回答（取消时 undefined）；signal 中止时收起 */
+  function ask(ws: string, kind: "select" | "input", p: SelectParams & InputParams, signal?: AbortSignal, prose = false): Promise<string | undefined> {
+    return new Promise((resolve) => {
+      const key = ++dialogKey;
+      const finish = (value?: string) => {
+        if (!answers.delete(key)) return;
+        update((a) => void (a.dialogs = a.dialogs.filter((d) => d.key !== key)));
+        resolve(value);
+      };
+      answers.set(key, finish);
+      const base = { key, ws, session: p.session, ...(prose ? { prose } : {}) };
+      update((a) => void a.dialogs.push(kind === "select" ? { ...base, kind: "select", params: p } : { ...base, kind: "input", params: p }));
+      // jade 撤回了（别处先回答了、这一轮被中止）：收起对话框
+      signal?.addEventListener("abort", () => finish(), { once: true });
+    });
+  }
+
+  /** 删除之前问一下：选了 Delete 才是 true；默认选中的是 Cancel，直接回车不会删 */
+  const confirmDelete = async (ws: string, title: string, detail: string) =>
+    (await ask(ws, "select", { title, detail, options: [{ label: "Delete", value: "delete" }, { label: "Cancel", value: "cancel", current: true }] } as SelectParams & InputParams, undefined, true)) === "delete";
 
   /** 加一个工作区（还没有的话） */
   const ensureWorkspace = (cwd: string, pinned: boolean): string => {
@@ -215,7 +225,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /** 侧栏：问任意一个起着的 jade 要全局的会话索引 */
   async function refreshList() {
     const [ws, c] = [...conns].find(([k]) => state.workspaces[k]?.info?.services.sessions) ?? [];
-    if (!ws || !c) return;
+    if (!ws || !c) return setState("listing", false);
     try {
       const { workspaces } = await c.request<{ workspaces: { cwd: string; sessions: SessionSummary[]; more: boolean }[] }>("workspaces/list", { limit: listed });
       batch(() => {
@@ -239,6 +249,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     } catch {
       // 侧栏照旧
     }
+    setState("listing", false);
   }
 
   /** 侧栏的"更多"：每个工作区多列一些 */
@@ -257,8 +268,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     for (const f of folders) ensureWorkspace(f, true);
     setState("folders", folders.map(keyOf));
     const pick = first ?? folders[0];
-    if (pick) await addFolder(pick);
-    else if (home) await connect(ensureWorkspace(home, false));
+    // 侧栏等第一次的列表：这之前不显示欢迎页（否则先闪一下"打开文件夹"）
+    if (pick || home) setState("listing", true);
+    const c = pick ? await addFolder(pick) : home ? await connect(ensureWorkspace(home, false)) : undefined;
+    if (!c) setState("listing", false);
   }
 
   /** 加一个文件夹（已经有的就是选中它），起它的 jade */
@@ -270,7 +283,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       a.current = undefined;
     });
     storage?.setFolders(state.folders.map((k) => state.workspaces[k]!.cwd));
-    await connect(ws);
+    return connect(ws);
   }
 
   /** 从侧栏拿掉一个文件夹：它开着的会话关掉、jade 结束；索引里还有它的会话时仍会列出来 */
@@ -285,6 +298,62 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       if (a.selected === ws) a.selected = undefined;
     });
     storage?.setFolders(state.folders.map((k) => state.workspaces[k]!.cwd));
+  }
+
+  /** 用来删会话的 jade：已经起着、能删的任意一个（日志是全局的），没有就起这个工作区的 */
+  async function remover(ws: string): Promise<Connection> {
+    const running = [...conns].find(([k]) => state.workspaces[k]?.info?.services.delete);
+    const c = running?.[1] ?? (await connect(ws));
+    if (!c) throw new Error(state.workspaces[ws]?.failure ?? "jade is not running");
+    return c;
+  }
+
+  /** 删掉这些会话：窗口里开着的先关掉，再让 jade 删日志。别的 jade 开着的删不了，说一声 */
+  async function removeSessions(ws: string, ids: string[]) {
+    for (const id of ids) if (state.sessions[id]) await closeSession(id);
+    try {
+      const { kept } = await (await remover(ws)).request<{ deleted: string[]; kept: string[] }>("session/delete", { sessions: ids });
+      if (kept.length === 1) toast("This session is open in another jade, so it was not deleted. Close it there first.", "warning");
+      else if (kept.length > 1) toast(`${kept.length} sessions are open in another jade and were not deleted. Close them there first.`, "warning");
+    } catch (e) {
+      failed(e);
+    }
+    await refreshList();
+  }
+
+  /** 侧栏里删一个会话（先问） */
+  async function deleteSession(ws: string, id: string) {
+    const title = state.sessions[id]?.title ?? state.workspaces[ws]?.sessions.find((x) => x.id === id)?.title ?? "this session";
+    if (!(await confirmDelete(ws, `Delete "${title}"?`, "The conversation is deleted for good, with its sub-agents' conversations. Files it changed stay as they are."))) return;
+    await removeSessions(ws, [id]);
+  }
+
+  /** 侧栏里删一个文件夹（先问）：它的会话全部删掉，从侧栏拿掉。文件夹本身和里面的文件不动 */
+  async function deleteFolder(ws: string) {
+    const w = state.workspaces[ws];
+    if (!w) return;
+    let ids: string[];
+    try {
+      const { workspaces } = await (await remover(ws)).request<{ workspaces: { cwd: string; sessions: SessionSummary[] }[] }>("workspaces/list", { limit: 1_000_000 });
+      ids = workspaces.find((x) => keyOf(x.cwd) === ws)?.sessions.map((x) => x.id) ?? [];
+    } catch (e) {
+      return failed(e);
+    }
+    for (const s of Object.values(state.sessions)) if (s.ws === ws && !s.watch && !ids.includes(s.id)) ids.push(s.id);
+    const name = w.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) ?? w.cwd;
+    const detail = ids.length
+      ? `Its ${ids.length === 1 ? "session is" : `${ids.length} sessions are`} deleted for good. The folder and its files are not touched.`
+      : "It has no sessions; it is only removed from the sidebar. The folder and its files are not touched.";
+    if (!(await confirmDelete(ws, `Delete ${name} from Jade?`, detail))) return;
+    if (ids.length) await removeSessions(ws, ids);
+    if (w.pinned) await removeFolder(ws);
+    else {
+      stop(ws);
+      update((a) => {
+        if (a.workspaces[ws]?.sessions.length === 0) delete a.workspaces[ws];
+        if (a.selected === ws) a.selected = undefined;
+      });
+    }
   }
 
   /** 选中一个工作区（没有会话开着时显示它的空白页） */
@@ -356,16 +425,33 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       });
       return;
     }
+    // 先显示它（标题和"加载中"），jade 起来、打开、第一页回来之后再填上：不闪别的页面
+    update((a) => {
+      a.sessions[id] = { ...emptySession(id, ws, a.workspaces[ws]?.sessions.find((x) => x.id === id)?.title), loading: true };
+      a.current = id;
+      a.selected = ws;
+    });
     try {
       const opened = await request<Opened>(ws, "session/open", { resume: id });
       update((a) => {
-        a.sessions[opened.session] = emptySession(opened.session, ws, opened.title ?? a.workspaces[ws]?.sessions.find((x) => x.id === id)?.title);
-        a.current = opened.session;
-        a.selected = ws;
+        const s = a.sessions[id];
+        if (opened.session !== id) {
+          if (s) delete a.sessions[id];
+          a.sessions[opened.session] = { ...emptySession(opened.session, ws), loading: true };
+          if (a.current === id) a.current = opened.session;
+        }
+        if (opened.title) a.sessions[opened.session]!.title = opened.title;
       });
       await loadItems(opened.session, false);
+      update((a) => {
+        const s = a.sessions[opened.session];
+        if (s) s.loading = undefined;
+      });
       await adopt(ws, opened);
     } catch (e) {
+      update((a) => {
+        if (a.sessions[id]?.loading) dropSession(a, id);
+      });
       failed(e);
     }
   }
@@ -649,6 +735,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     boot,
     addFolder,
     removeFolder,
+    deleteSession,
+    deleteFolder,
     select,
     retry,
     newSession,

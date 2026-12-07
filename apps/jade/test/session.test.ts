@@ -564,6 +564,21 @@ describe("sessions started side by side", () => {
     await host.close();
     await expect(readFile(lock, "utf8")).rejects.toThrow();
   });
+
+  test("delete removes closed sessions' logs, and not those open here or in another live jade", async () => {
+    const { w, host } = await setup();
+    const log = (id: string) => path.join(w.home, "sessions", `${id.toLowerCase()}.jsonl`);
+    const closed = (await host.sessions.open()).id;
+    const elsewhere = (await host.sessions.open()).id;
+    const open = (await host.sessions.open()).id;
+    await writeFile(path.join(w.home, "state", "locks", elsewhere.toLowerCase()), String(process.ppid));
+    expect(await host.sessions.delete!([closed, elsewhere, open])).toEqual([closed.toLowerCase()]);
+    await expect(readFile(log(closed), "utf8")).rejects.toThrow();
+    expect(await readFile(log(elsewhere), "utf8")).toContain("session.started");
+    expect(await readFile(log(open), "utf8")).toContain("session.started");
+    await rm(path.join(w.home, "state", "locks", elsewhere.toLowerCase()));
+    await host.close();
+  });
 });
 
 describe("switching frontends", () => {
