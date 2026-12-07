@@ -8,7 +8,7 @@ import { batch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { Connection, type Spawn } from "./jade.ts";
 import { type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Text } from "./protocol.ts";
-import { type AppState, apply, emptyApp, emptySession, emptyWorkspace, keyOf, putPage } from "./store.ts";
+import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage } from "./store.ts";
 
 /** 打开会话、往上翻时一次取这么多项 */
 const PAGE = 60;
@@ -31,6 +31,14 @@ export interface AppOptions {
 }
 
 export type App = ReturnType<typeof createApp>;
+
+/** 输入框里的图片（session/submit 的 images）：data 是 base64，url 是给缩略图用的 */
+export interface Attachment {
+  data: string;
+  mediaType: string;
+  name: string;
+  url: string;
+}
 
 export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const client = options.client ?? { name: "jade-desktop", version: "0.1.0" };
@@ -145,8 +153,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         w.failure = `jade exited${code === null ? "" : ` with code ${code}`}.${stderr ? `\n\n${stderr}` : ""}`;
       });
     });
+    let info: InitializeResult;
     try {
-      const info = (await c.request("initialize", { protocol: PROTOCOL, client })) as InitializeResult;
+      info = (await c.request("initialize", { protocol: PROTOCOL, client })) as InitializeResult;
       if (info.protocol !== PROTOCOL) {
         c.close();
         return fail(`This jade (${info.jade}) speaks protocol ${info.protocol}; this app speaks ${PROTOCOL}. Update ${info.protocol > PROTOCOL ? "the app" : "jade"}.`);
@@ -161,7 +170,27 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       return fail(e);
     }
     void refreshList();
+    void extras(ws, c, info);
     return c;
+  }
+
+  /** 握手后：命令、补全的触发字符、插件的键、权限模式（取不到的就没有） */
+  async function extras(ws: string, c: Connection, info: InitializeResult) {
+    const get = <T>(method: string, ok: boolean) => (ok ? c.request<T>(method, {}).catch(() => undefined) : Promise.resolve(undefined));
+    const [commands, completions, keys, modes] = await Promise.all([
+      get<CommandInfo[]>("commands/list", true),
+      get<CompletionInfo[]>("completions/list", info.services.completions),
+      get<{ key: string }[]>("keys/list", info.services.keys),
+      get<{ modes: { name: string; description: string }[] }>("mode/list", info.services.modes),
+    ]);
+    update((a) => {
+      const w = a.workspaces[ws];
+      if (!w) return;
+      w.commands = commands;
+      w.completions = completions;
+      w.keys = keys?.map((k) => k.key.toLowerCase());
+      w.modes = modes?.modes;
+    });
   }
 
   /** 关掉一个工作区的 jade（它会关好会话，之后还能恢复） */
@@ -337,13 +366,54 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   }
 
   async function closeSession(id: string) {
-    const ws = wsOf(id);
+    const s = state.sessions[id];
+    if (!s) return;
+    if (s.watch) return unwatch(id);
+    const watched = Object.values(state.sessions).filter((x) => x.watch?.parent === id).map((x) => x.id);
+    update((a) => dropSession(a, id));
+    if (!conns.has(s.ws)) return;
+    for (const child of watched) await request(s.ws, "session/unwatch", { session: child }).catch(() => {});
+    await request(s.ws, "session/close", { session: id }).catch(() => {});
+  }
+
+  /** 打开子 Agent 的对话（工具项的 child；只读）：最近的一页，之后的经通知来 */
+  async function watch(parent: string, child: string) {
+    const p = state.sessions[parent];
+    if (!p) return;
+    if (state.sessions[child]) {
+      setState("current", child);
+      return;
+    }
+    // 先建好：比回复先到的通知（订阅之后的）落得进来，回复的一页再按 id 合进去
     update((a) => {
-      delete a.sessions[id];
-      if (a.current === id) a.current = undefined;
-      if (a.review?.session === id) a.review = undefined;
+      a.sessions[child] = { ...emptySession(child, p.ws, "Sub-agent"), watch: { parent } };
+      a.current = child;
     });
-    if (ws && conns.has(ws)) await request(ws, "session/close", { session: id }).catch(() => {});
+    try {
+      const page = await request<{ items: Item[]; more: boolean }>(p.ws, "session/watch", { session: child, limit: PAGE });
+      update((a) => {
+        const s = a.sessions[child];
+        if (s) putPage(s, page.items, page.more, false);
+      });
+    } catch (e) {
+      update((a) => {
+        dropSession(a, child);
+        if (a.sessions[parent]) a.current = parent;
+      });
+      failed(e);
+    }
+  }
+
+  /** 离开子 Agent 的对话：回到打开它的会话 */
+  async function unwatch(child: string) {
+    const s = state.sessions[child];
+    if (!s?.watch) return;
+    const parent = s.watch.parent;
+    update((a) => {
+      dropSession(a, child);
+      if (a.sessions[parent]) a.current = parent;
+    });
+    if (conns.has(s.ws)) await request(s.ws, "session/unwatch", { session: child }).catch(() => {});
   }
 
   /** 取一页对话：打开时最近的一页，older 时更早的一页 */
@@ -359,15 +429,60 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     });
   }
 
-  /** 发一条消息；还没有会话时在选中的工作区里先开一个 */
-  async function submit(text: string) {
+  /** 发一条消息（可以带图片）；还没有会话时在选中的工作区里先开一个。没发出去时返回 false（输入框留着内容） */
+  async function submit(text: string, images: Attachment[] = []): Promise<boolean> {
     const id = state.current ?? (await newSession());
     const ws = id && wsOf(id);
-    if (!id || !ws) return;
+    if (!id || !ws || state.sessions[id]?.watch) return false;
     try {
-      await request(ws, "session/submit", { session: id, text });
+      await request(ws, "session/submit", { session: id, text, ...(images.length ? { images: images.map(({ data, mediaType }) => ({ data, mediaType })) } : {}) });
+      return true;
     } catch (e) {
       failed(e);
+      return false;
+    }
+  }
+
+  /** 现在看的会话所在的工作区（没有会话时是选中的） */
+  const currentWs = () => (state.current ? wsOf(state.current) : state.selected);
+
+  /** 模型选择器打开时取（available 要联网） */
+  const modelOptions = (ws: string) => request<{ current?: string; saved: string[]; available: string[] }>(ws, "model/options");
+
+  /** 在这个会话里换模型：同 /model <name>；不给 name 是添加模型（经对话框问） */
+  async function useModel(session: string, name?: string) {
+    const ws = wsOf(session);
+    if (ws) await request(ws, "model/use", { session, ...(name ? { name } : {}) }).catch(failed);
+  }
+
+  /** 权限模式是整个进程的（desktop.md 第 13 节）：不带会话 */
+  async function setMode(ws: string, mode: string) {
+    await request(ws, "mode/set", { mode }).catch(failed);
+  }
+
+  /** 补全的候选（completions@1） */
+  const candidates = (ws: string, trigger: string, dir?: string) =>
+    request<string[]>(ws, "completions/candidates", { trigger, ...(dir !== undefined ? { dir } : {}) }).catch(() => [] as string[]);
+
+  /** 插件的键 */
+  async function runKey(ws: string, key: string) {
+    await request(ws, "keys/run", { key }).catch(failed);
+  }
+
+  /** job 的键是 "工作区键#job" */
+  async function stopJob(key: string) {
+    const j = state.jobs[key];
+    if (j) await request(j.ws, "job/stop", { job: j.job }).catch(failed);
+  }
+
+  async function jobOutput(key: string): Promise<Text | undefined> {
+    const j = state.jobs[key];
+    if (!j) return undefined;
+    try {
+      return (await request<{ output: Text }>(j.ws, "job/output", { job: j.job })).output;
+    } catch (e) {
+      failed(e);
+      return undefined;
     }
   }
 
@@ -476,6 +591,16 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     newSession,
     openSession,
     closeSession,
+    watch,
+    unwatch,
+    currentWs,
+    modelOptions,
+    useModel,
+    setMode,
+    candidates,
+    runKey,
+    stopJob,
+    jobOutput,
     loadItems,
     submit,
     abort,

@@ -383,3 +383,5 @@ export class InputController {
     this.#offSteer?.();
   }
 }
+
+export { createPathRanker, mentionAt, mentionDir, mentionText } from "./mentions.ts";

@@ -14,20 +14,24 @@ const BIN = path.resolve(import.meta.dir, "../../jade/bin/jade.js");
 
 const FAKE_MODEL = `import { readFileSync } from "node:fs";
 const script = JSON.parse(readFileSync(new URL("./script.json", import.meta.url), "utf8"));
+// 子 Agent（prompt 里有 [child] 的会话）按 child.json 回复
+const childScript = JSON.parse(readFileSync(new URL("./child.json", import.meta.url), "utf8"));
 const origin = { by: "model", provider: "scripted", model: "s1" };
 const provider = {
   id: "scripted",
   async complete(req) {
     const n = req.messages.filter((m) => m.role === "assistant").length;
-    const next = script[n];
+    const first = (req.messages[0]?.content ?? []).map((b) => b.text ?? "").join("");
+    const next = (first.includes("[child]") ? childScript : script)[n];
     if (!next) throw new Error("script exhausted");
+    await new Promise((r) => setTimeout(r, next.delay ?? 0));
     if (next.tool) return { model: "s1", stopReason: "tool_use", content: [{ kind: "tool_use", id: "call" + n, name: next.tool.name, input: next.tool.input, origin, trust: "trusted" }] };
     return { model: "s1", stopReason: "end", content: [{ kind: "text", text: next.say, origin, trust: "trusted" }] };
   },
 };
 export default { process(ctx) {
   ctx.provide("provider@1", provider);
-  ctx.provide("models@1", { current: () => ({ kind: "scripted", model: "s1", via: "a script", contextWindow: 100000 }), complete: provider.complete, list: async () => [] });
+  ctx.provide("models@1", { current: () => ({ kind: "scripted", model: "s1", via: "a script", contextWindow: 100000, vision: true }), complete: provider.complete, list: async () => ["s1", "s2"], saved: async () => ["s1"] });
 } };`;
 
 let tmp: string[] = [];
@@ -40,10 +44,10 @@ afterEach(async () => {
   tmp = [];
 });
 
-type Step = { say: string } | { tool: { name: string; input: unknown } };
+type Step = { say: string; delay?: number } | { tool: { name: string; input: unknown }; delay?: number };
 
 /** 一个 JADE_HOME（装着假模型）、一个工作目录，和在里面起 jade 的 Spawn */
-async function setup(script: Step[]) {
+async function setup(script: Step[], childScript: Step[] = []) {
   const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-home-")));
   const cwd = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-cwd-")));
   tmp.push(home, cwd);
@@ -52,6 +56,7 @@ async function setup(script: Step[]) {
   await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], replaces: ["jade/models"] }));
   await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
   await writeFile(path.join(dir, "script.json"), JSON.stringify(script));
+  await writeFile(path.join(dir, "child.json"), JSON.stringify(childScript));
   const spawn: Spawn = async (where, on) => {
     const child = spawnChild(process.execPath, [BIN, "--desktop"], { cwd: where, env: { ...process.env, JADE_HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
     let buf = "";
@@ -201,6 +206,66 @@ test("each folder has its own jade; the sidebar comes from the session index; an
   expect(again.running()).toEqual([wb]);
   await until(() => again.state.workspaces[wa]?.sessions.length, "the index in the sidebar");
   again.shutdown();
+}, 60_000);
+
+/** 1×1 的 PNG */
+const DOT = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+test("the toolbar's model and mode, commands and completions, a sub-agent's conversation read only, and a message with an image", async () => {
+  const { cwd, spawn } = await setup(
+    [{ tool: { name: "task", input: { description: "look around", prompt: "[child] look" } } }, { say: "done" }, { say: "a dot" }],
+    [{ say: "found", delay: 1500 }],
+  );
+  await writeFile(path.join(cwd, "notes.md"), "notes\n");
+  const app = createApp(spawn);
+  await app.addFolder(cwd);
+  const ws = keyOf(cwd);
+  const w = () => app.state.workspaces[ws]!;
+
+  // 握手后取的：命令、补全、权限模式
+  await until(() => w().commands && w().modes, "the commands and modes");
+  expect(w().commands!.map((c) => c.name)).toContain("clear");
+  expect(w().completions).toContainEqual(expect.objectContaining({ trigger: "@" }));
+  expect(await app.candidates(ws, "@")).toContain("notes.md");
+  expect(await app.modelOptions(ws)).toEqual({ current: "s1", saved: ["s1"], available: ["s1", "s2"] });
+  const other = w().modes!.find((m) => m.name !== w().mode)!.name;
+  await app.setMode(ws, other);
+  await until(() => w().mode === other, "the mode notification");
+
+  // 子 Agent 的对话：从工具项的 child 打开，只读，回到打开它的会话
+  await app.submit("go");
+  const id = app.state.current!;
+  const s = () => app.state.sessions[id]!;
+  await until(() => s().items.some((i) => i.kind === "tool" && i.child), "the call's child");
+  const child = (s().items.find((i) => i.kind === "tool") as { child: string }).child;
+  // 子 Agent 也是后台任务（task 登记的 job）：状态栏列出来，能取它的输出
+  await until(() => Object.values(app.state.jobs).some((j) => j.title === "look around"), "the sub-agent's job");
+  const job = Object.keys(app.state.jobs).find((k) => app.state.jobs[k]!.title === "look around")!;
+  expect(job.startsWith(`${ws}#`)).toBe(true);
+  expect(app.state.jobs[job]).toMatchObject({ ws, kind: "agent", session: id });
+  expect(await app.jobOutput(job)).toBeDefined();
+  await app.watch(id, child);
+  expect(app.state.current).toBe(child);
+  expect(app.state.sessions[child]).toMatchObject({ ws, watch: { parent: id } });
+  const c = () => app.state.sessions[child]!;
+  await until(() => c().items.some((i) => i.kind === "assistant"), "the sub-agent's reply");
+  expect(c().items.find((i) => i.kind === "user")).toMatchObject({ text: expect.stringContaining("[child] look") });
+  expect(await app.submit("not here")).toBe(false);
+  await app.unwatch(child);
+  expect(app.state.current).toBe(id);
+  expect(app.state.sessions[child]).toBeUndefined();
+
+  // 带图片的消息：user 项里有它的缩略图
+  await until(() => s().items.some((i) => i.kind === "turn"), "the turn's end");
+  expect(await app.submit("look at this", [{ data: DOT, mediaType: "image/png", name: "dot.png", url: "" }])).toBe(true);
+  await until(() => s().items.filter((i) => i.kind === "user").length === 2, "the message with its image");
+  expect(s().items.filter((i) => i.kind === "user")[1]).toMatchObject({ text: "look at this", card: [{ type: "image" }] });
+
+  // 关掉会话时，从它打开的子 Agent 的对话一起去掉
+  await app.watch(id, child);
+  await app.closeSession(id);
+  expect(app.state.sessions).toEqual({});
+  app.shutdown();
 }, 60_000);
 
 test("a jade that cannot start, or exits, is reported with its reason", async () => {

@@ -1,11 +1,13 @@
 // 窗口的入口：用 Tauri 起 jade。侧栏列出用户加过的文件夹；先看命令行上给的文件夹，没给就看上次加的第一个
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { render } from "solid-js/web";
 import { createApp, type Storage } from "./app.ts";
 import { tauriSpawn } from "./tauri.ts";
-import { Shell } from "./ui/Shell.tsx";
+import { base64 } from "./ui/Composer.tsx";
+import { type Host, Shell } from "./ui/Shell.tsx";
 import "./styles.css";
 
 const FOLDERS = "jade.folders";
@@ -30,14 +32,43 @@ const storage: Storage = {
 
 const app = createApp(tauriSpawn, { storage });
 
-const pickFolder = async () => {
-  const dir = await open({ directory: true, multiple: false, title: "Add a folder" });
-  return typeof dir === "string" ? dir : undefined;
+const MEDIA: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
+
+const host: Host = {
+  async pickFolder() {
+    const dir = await open({ directory: true, multiple: false, title: "Add a folder" });
+    return typeof dir === "string" ? dir : undefined;
+  },
+  openFile: (cwd, path) => invoke<void>("open_file", { cwd, path }),
+  files: {
+    async pickImages() {
+      const picked = await open({ multiple: true, title: "Attach images", filters: [{ name: "Images", extensions: Object.keys(MEDIA) }] });
+      return Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
+    },
+    async readImage(path) {
+      // Rust 一侧检查类型和大小，原样给字节
+      const bytes = new Uint8Array(await invoke<ArrayBuffer>("read_image", { path }));
+      const ext = path.split(".").at(-1)!.toLowerCase();
+      const mediaType = MEDIA[ext]!;
+      const name = path.split(/[\\/]/).at(-1)!;
+      return { data: base64(bytes), mediaType, name, url: URL.createObjectURL(new Blob([bytes], { type: mediaType })) };
+    },
+    onDrop(handler) {
+      let off: (() => void) | undefined;
+      let gone = false;
+      // 拖进窗口的文件：Tauri 的 drag-drop 事件（getCurrentWebview().onDragDropEvent 也是它，但要带上整个窗口模块）
+      void listen<{ paths: string[] }>("tauri://drag-drop", (e) => {
+        if (e.payload.paths.length) handler(e.payload.paths);
+      }).then((f) => (gone ? f() : (off = f)));
+      return () => {
+        gone = true;
+        off?.();
+      };
+    },
+  },
 };
 
-const openFile = (cwd: string, path: string) => invoke<void>("open_file", { cwd, path });
-
-render(() => <Shell app={app} pickFolder={pickFolder} openFile={openFile} />, document.getElementById("root")!);
+render(() => <Shell app={app} host={host} />, document.getElementById("root")!);
 
 const first = (await invoke<string | null>("initial_folder").catch(() => null)) ?? undefined;
 void app.boot(first);

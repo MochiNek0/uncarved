@@ -5,6 +5,7 @@ import { createSignal, For, Match, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import type { Review as ReviewState } from "../store.ts";
 import { Diff } from "./Blocks.tsx";
+import { I } from "./icons.tsx";
 
 const [split, setSplit] = createSignal(false);
 const [wrap, setWrap] = createSignal(false);
@@ -34,28 +35,30 @@ export function Review(props: { app: App; r: ReviewState; openFile: (cwd: string
           </For>
         </select>
         <div class="segmented">
-          <button class={split() ? "" : "on"} onClick={() => setSplit(false)}>
-            Unified
+          <button class={split() ? "" : "on"} onClick={() => setSplit(false)} title="Unified">
+            <I.unified /> Unified
           </button>
-          <button class={split() ? "on" : ""} onClick={() => setSplit(true)}>
-            Split
+          <button class={split() ? "on" : ""} onClick={() => setSplit(true)} title="Side by side">
+            <I.split /> Split
           </button>
         </div>
         <label class="toggle" title="Wrap long lines">
           <input type="checkbox" checked={wrap()} onChange={(e) => setWrap(e.currentTarget.checked)} />
-          Wrap
+          <I.wrap /> Wrap
         </label>
         <button onClick={open} disabled={change()?.status === "deleted"} title="Open with the default program">
-          Open
+          <I.open /> Open
         </button>
         <button class="icon-button" onClick={() => a.closeReview()} title="Close">
-          ×
+          <I.close />
         </button>
       </div>
       <div class="review-body">
         <Switch>
           <Match when={!file() || file()!.loading}>
-            <p class="t-dim">Loading…</p>
+            <p class="t-dim">
+              <I.busy spin /> Loading…
+            </p>
           </Match>
           <Match when={file()!.error}>
             <p class="t-error">{file()!.error}</p>

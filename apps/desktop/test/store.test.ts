@@ -2,6 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { parsePatch, splitRows } from "../src/diff.ts";
+import { keySpec } from "../src/keys.ts";
 import type { Item } from "../src/protocol.ts";
 import { apply, emptyApp, emptySession, emptyWorkspace, keyOf, MAX_ITEMS, putItem, putPage } from "../src/store.ts";
 
@@ -120,6 +121,17 @@ describe("notifications", () => {
     expect(Object.keys(app.jobs)).toEqual(["v#1"]);
   });
 
+  test("a session that closes takes the sub-agent conversations opened from it and its review along", () => {
+    const app = opened();
+    app.sessions.c = { ...emptySession("c", "w"), watch: { parent: "s" } };
+    app.current = "c";
+    app.review = { session: "s", turn: "t1", changes: [], path: "a.txt", files: {} };
+    apply(app, "w", "session/closed", { session: "s" });
+    expect(app.sessions).toEqual({});
+    expect(app.current).toBeUndefined();
+    expect(app.review).toBeUndefined();
+  });
+
   test("/clear replaces the tab's session in the same workspace; /exit closes it", () => {
     const app = opened();
     apply(app, "w", "session/replaced", { session: "s", next: { session: "t", messages: 0 } });
@@ -155,4 +167,18 @@ test("side by side, removed and added lines pair up, the longer side leaves the 
   const show = rows.map((r) => (r.kind === "pair" ? `${r.left?.text ?? "_"}|${r.right?.text ?? "_"}` : r.kind));
   expect(show).toEqual(["hunk", "a|a", "b|B", "c|_", "d|d", "_|e", "note"]);
   expect(rows[2]).toMatchObject({ left: { old: 2 }, right: { new: 2 } });
+});
+
+test("keys become keys@1's specs; the keys text editing needs are left alone", () => {
+  const k = (key: string, mods: { ctrl?: boolean; alt?: boolean; shift?: boolean; meta?: boolean } = {}) =>
+    keySpec({ key, ctrlKey: !!mods.ctrl, altKey: !!mods.alt, shiftKey: !!mods.shift, metaKey: !!mods.meta });
+  expect([k("g", { ctrl: true }), k("G", { ctrl: true }), k("3", { alt: true }), k("Tab", { shift: true })]).toEqual(["ctrl+g", "ctrl+g", "alt+3", "shift+tab"]);
+  expect([k("v", { ctrl: true }), k("z", { ctrl: true }), k("g"), k("g", { ctrl: true, shift: true }), k("g", { meta: true }), k("Enter", { ctrl: true })]).toEqual([
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+  ]);
 });

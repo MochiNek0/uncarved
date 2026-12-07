@@ -22,6 +22,7 @@
         "@tauri-apps/api": "~2.12.0",
         "@tauri-apps/plugin-dialog": "~2.8.0",
         "highlight.js": "^11.12.0",
+        "lucide-solid": "~1.88.0",
         "markdown-it": "^15.0.3",
         "solid-js": "^1.9.20",
       },
@@ -444,6 +445,8 @@
     "linkify-it": ["linkify-it@6.1.0", "", { "dependencies": { "uc.micro": "^3.0.0" } }, "sha512-wJ/TwpSDTLepCrQoYWYIExIKg5Zchex2Nn5yk2mFnB+6PtdkHtyLx742md9csRjjOnGkKIS/RrbY7l8D6gT9Vw=="],
 
     "lru-cache": ["lru-cache@5.1.1", "", { "dependencies": { "yallist": "^3.0.2" } }, "sha512-KpNARQA3Iwv+jTA0utUVVbrh+Jlrr1Fv0e56GGzAFOXN7dk/FviaDW8LHmK52DlcH4WP2n6gI8vN1aesBFgo9w=="],
+
+    "lucide-solid": ["lucide-solid@1.88.0", "", { "peerDependencies": { "solid-js": "^1.4.7" } }, "sha512-W7lGNXvCrEkd16C7VE6NjJYWm9XdQWxYL9ezHCCNEsO8l/JFgoYsQqp+mEf98TU2dPVnH/AypR49zUdlG+4nDQ=="],
 
     "markdown-it": ["markdown-it@15.0.3", "", { "dependencies": { "argparse": "^3.0.3", "entities": "^8.1.0", "linkify-it": "^6.1.0", "mdurl": "^2.1.0", "punycode.js": "^2.3.1", "uc.micro": "^3.0.0" }, "bin": { "markdown-it": "bin/markdown-it.mjs" } }, "sha512-+Az7Ojz3iRGu8KYMvJ6xVhvrxP3eE+vEtJX75Ow88XBpcQNV/0lGX5ZynIIBftREo4DC2jsveAMDaeltmm8QvQ=="],
 

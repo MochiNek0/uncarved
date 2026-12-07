@@ -242,12 +242,38 @@ fn open_file(cwd: String, path: String) -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| format!("cannot open {path}: {e}"))
 }
 
+/// 附件的图片最大这么大：再大的模型一般也不收，读进窗口还占内存
+const MAX_IMAGE: u64 = 20 * 1024 * 1024;
+
+/// 图片的 mediaType（session/submit 的 images 只收这几种，desktop.md 第 13 节）
+fn image_type(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// 读一张图片当附件（选的、拖进来的）：原样的字节，不经 JSON。只读这几种图片
+#[tauri::command]
+fn read_image(path: String) -> Result<tauri::ipc::Response, String> {
+    let p = Path::new(&path);
+    image_type(p).ok_or_else(|| format!("{path} is not a PNG, JPEG, GIF or WebP image"))?;
+    let size = fs::metadata(p).map_err(|e| format!("cannot read {path}: {e}"))?.len();
+    if size > MAX_IMAGE {
+        return Err(format!("{path} is larger than {} MB", MAX_IMAGE / 1024 / 1024));
+    }
+    fs::read(p).map(tauri::ipc::Response::new).map_err(|e| format!("cannot read {path}: {e}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Procs::default())
-        .invoke_handler(tauri::generate_handler![jade_start, jade_send, jade_stop, initial_folder, open_file])
+        .invoke_handler(tauri::generate_handler![jade_start, jade_send, jade_stop, initial_folder, open_file, read_image])
         .build(tauri::generate_context!())
         .expect("error while building the jade desktop app");
     app.run(|app, event| {
@@ -290,5 +316,13 @@ mod tests {
         assert!(runs_code(Path::new("src/tool.js")));
         assert!(!runs_code(Path::new("src/tool.ts")));
         assert!(!runs_code(Path::new("README")));
+    }
+
+    #[test]
+    fn only_the_four_image_types_are_read() {
+        assert_eq!(image_type(Path::new("a/shot.PNG")), Some("image/png"));
+        assert_eq!(image_type(Path::new("photo.jpeg")), Some("image/jpeg"));
+        assert_eq!(image_type(Path::new("icon.svg")), None);
+        assert!(read_image("notes.txt".into()).is_err());
     }
 }

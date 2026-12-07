@@ -65,7 +65,9 @@ function SelectDialog(props: { app: App; key: number; p: SelectParams }) {
           )}
         </For>
       </div>
-      <div class="dialog-foot t-dim">↑↓ to choose · Enter to confirm · Esc to cancel</div>
+      <div class="dialog-foot t-dim">
+        <kbd>Up</kbd> <kbd>Down</kbd> to choose · <kbd>Enter</kbd> to confirm · <kbd>Esc</kbd> to cancel
+      </div>
     </>
   );
 }

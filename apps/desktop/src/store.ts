@@ -33,6 +33,8 @@ export interface SessionState {
   hint?: string;
   /** 展开过的项：item/details 取来的完整内容 */
   details: Record<string, { details?: Text; card?: CardBlock[] }>;
+  /** 子 Agent 的对话（session/watch，只读）：从哪个会话打开的 */
+  watch?: { parent: string };
 }
 
 /** 等用户回答的对话框（ui/select、ui/input）。ws 是问的那个 jade 的工作区 */
@@ -49,6 +51,7 @@ export interface Toast {
 export interface Job {
   job: number;
   ws: string;
+  canStop?: boolean;
   session?: string;
   kind?: string;
   title: string;
@@ -76,6 +79,25 @@ export interface WorkspaceState {
   more: boolean;
   /** 用户加的文件夹（只从索引来的是 false） */
   pinned: boolean;
+  /** 握手后取的：命令（"/" 的列表）、补全的触发字符、插件的键、权限模式 */
+  commands?: CommandInfo[];
+  completions?: CompletionInfo[];
+  keys?: string[];
+  modes?: { name: string; description: string }[];
+}
+
+export interface CommandInfo {
+  name: string;
+  args?: string;
+  description?: string;
+  prefix?: string;
+  prefixHint?: string;
+}
+
+export interface CompletionInfo {
+  trigger: string;
+  label: string;
+  hint?: string;
 }
 
 /** diff 审阅里一个文件的 diff（turn/diff 取来的） */
@@ -229,6 +251,14 @@ export function applySession(s: SessionState, method: string, p: Record<string, 
   }
 }
 
+/** 一个会话从窗口里去掉：连同从它打开的子 Agent 的对话、它的审阅；正看着的换成"没有会话" */
+export function dropSession(app: AppState, id: string): void {
+  for (const s of Object.values(app.sessions)) if (s.watch?.parent === id) dropSession(app, s.id);
+  delete app.sessions[id];
+  if (app.current === id) app.current = undefined;
+  if (app.review?.session === id) app.review = undefined;
+}
+
 let toastKey = 0;
 
 /** 落一条通知（ws 是发来它的那个 jade 的工作区）：带 session 的交给那个会话，模型和模式是这个工作区的，其余是整个窗口的 */
@@ -266,17 +296,15 @@ export function apply(app: AppState, ws: string, method: string, params: unknown
       // /clear、/resume、/rewind：标签页里换了会话
       const old = p.session as string;
       const next = p.next as { session: string; title?: string };
-      delete app.sessions[old];
+      const current = app.current === old;
+      dropSession(app, old);
       app.sessions[next.session] = emptySession(next.session, ws, next.title);
-      if (app.current === old) app.current = next.session;
-      if (app.review?.session === old) app.review = undefined;
+      if (current) app.current = next.session;
       return;
     }
     case "session/closed": {
       const id = p.session as string;
-      delete app.sessions[id];
-      if (app.current === id) app.current = undefined;
-      if (app.review?.session === id) app.review = undefined;
+      dropSession(app, id);
       return;
     }
     default: {

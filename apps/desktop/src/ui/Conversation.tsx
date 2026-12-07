@@ -7,6 +7,7 @@ import { renderMarkdown } from "../markdown.ts";
 import type { Item } from "../protocol.ts";
 import type { SessionState } from "../store.ts";
 import { Blocks, Files } from "./Blocks.tsx";
+import { I } from "./icons.tsx";
 import { Txt } from "./Txt.tsx";
 
 type Of<K extends Item["kind"]> = Extract<Item, { kind: K }>;
@@ -102,7 +103,28 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
   );
 }
 
-const STATE_ICON: Record<string, string> = { running: "◌", awaiting: "?", done: "✓", error: "✕", denied: "⊘", interrupted: "!" };
+/** 工具项的状态图标 */
+function StateIcon(props: { state: string }) {
+  return (
+    <Switch fallback={<I.done />}>
+      <Match when={props.state === "running"}>
+        <I.busy spin />
+      </Match>
+      <Match when={props.state === "awaiting"}>
+        <I.awaiting />
+      </Match>
+      <Match when={props.state === "error"}>
+        <I.error />
+      </Match>
+      <Match when={props.state === "denied"}>
+        <I.denied />
+      </Match>
+      <Match when={props.state === "interrupted"}>
+        <I.interrupted />
+      </Match>
+    </Switch>
+  );
+}
 
 function ToolCard(props: { app: App; s: SessionState; item: Of<"tool"> }) {
   const opensItself = () => props.item.state === "running" || props.item.state === "awaiting" || props.item.state === "error";
@@ -119,10 +141,27 @@ function ToolCard(props: { app: App; s: SessionState; item: Of<"tool"> }) {
   return (
     <div class={`card tool st-${props.item.state}`}>
       <div class="card-head" onClick={() => setChosen(!open())}>
-        <span class="icon">{STATE_ICON[props.item.state] ?? "·"}</span>
+        <span class="icon">
+          <StateIcon state={props.item.state} />
+        </span>
         <span class="call">
           <Txt t={props.item.call} />
         </span>
+        {/* 子 Agent 的对话（session/watch）：只读地看它在做什么 */}
+        <Show when={props.item.child}>
+          {(child) => (
+            <button
+              class="link subagent"
+              title="Open the sub-agent's conversation"
+              onClick={(e) => {
+                e.stopPropagation();
+                void props.app.watch(props.s.id, child());
+              }}
+            >
+              <I.subagent /> Sub-agent
+            </button>
+          )}
+        </Show>
         <Show when={props.item.result !== undefined}>
           <span class="result">
             <Txt t={props.item.result} />
@@ -162,7 +201,9 @@ function EventCard(props: { app: App; s: SessionState; item: Of<"event"> }) {
   return (
     <div class="card event">
       <div class="card-head" onClick={toggle}>
-        <span class="icon">·</span>
+        <span class="icon">
+          <I.event />
+        </span>
         <span class="call">
           <Txt t={props.item.line} />
         </span>
