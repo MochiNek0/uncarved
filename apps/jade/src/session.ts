@@ -577,6 +577,16 @@ export class Sessions implements SessionManager {
     return handle;
   }
 
+  /** 一个会话的日志，只读，不打开它（前端显示子 Agent 的对话）；没有这个会话时是空的 */
+  async history(session: string): Promise<LogEvent[]> {
+    const store = this.#host.service<HostStore>("store@1", this.#host.core) ?? (this.#store ??= this.#defaultStore());
+    try {
+      return await readAll(store, session);
+    } catch {
+      return [];
+    }
+  }
+
   #isStarted(id: string): boolean {
     return [...this.#started.keys()].some((s) => s.id === id);
   }

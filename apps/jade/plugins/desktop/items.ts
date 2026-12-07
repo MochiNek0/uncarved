@@ -16,7 +16,7 @@ export type Item =
   | { kind: "user"; id: string; seq: number; text: string; card?: CardBlock[]; more?: boolean }
   | { kind: "assistant"; id: string; seq: number; text: string }
   | { kind: "thinking"; id: string; seq: number; text: string }
-  | { kind: "tool"; id: string; seq: number; toolUseId: string; name: string; call: Text; state: ToolState; result?: Text; card?: CardBlock[]; more?: boolean }
+  | { kind: "tool"; id: string; seq: number; toolUseId: string; name: string; call: Text; state: ToolState; result?: Text; card?: CardBlock[]; child?: string; more?: boolean }
   | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: CardBlock[]; more?: boolean }
   | { kind: "print"; id: string; after: number; text: Text; more?: boolean }
   | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage };
@@ -135,6 +135,8 @@ export interface ItemsOptions {
   live: boolean;
   /** image 块放原图而不是缩略图（item/details 重新算一项时） */
   originals?: boolean;
+  /** 子会话（子 Agent）的对话：父会话交给它的话（origin 是 runtime）也显示成 user 项 */
+  child?: boolean;
 }
 
 /** 缩略图按"调用:第几块:大小"记着，往回翻页、重新算日志时不用再解码；解不了的记 undefined */
@@ -151,6 +153,8 @@ export class Items {
   /** 调用行省略了的参数（renderer.details），结果出来后放在展开内容的最前面 */
   readonly #callDetails = new Map<string, Text>();
   readonly #details = new Map<string, Expanded>();
+  /** 正在跑的调用的决定在哪些事件里（linkChild 按它找） */
+  readonly #decidedIn = new Map<string, string[]>();
   readonly #failed = new Set<string>();
   #turnUsage: Required<Usage> | undefined;
   /** 最近一轮以 error、aborted 结束：随后抛出的同一个错误前端不必再显示 */
@@ -271,7 +275,7 @@ export class Items {
   }
 
   #completed(d: EventDataMap["tool.completed"]): void {
-    const item = this.#tools.get(d.toolUseId);
+    let item = this.#tools.get(d.toolUseId);
     if (!item) return;
     const name = item.name;
     const text = textOf(d.content).trim();
@@ -280,6 +284,8 @@ export class Items {
       r.result?.({ toolUseId: d.toolUseId, input: this.#inputs.get(d.toolUseId), text, isError: d.isError === true, before: this.#befores.get(d.toolUseId) }),
     );
     const state: ToolState = d.isError ? "error" : "done";
+    // 子 Agent 的对话：日志里的结果带着它（重新算的、恢复的会话也有）
+    if (d.child && item.child !== d.child.sessionId) this.#tools.set(d.toolUseId, (item = { ...item, child: d.child.sessionId }));
     this.#forget(d.toolUseId);
     // 结果里的图片：卡片最后的 image 块
     const pictures = this.#pictures(d.toolUseId, d.content);
@@ -331,7 +337,27 @@ export class Items {
     return out;
   }
 
+  /**
+   * 正在跑的一次调用开了子会话（子 Agent）：子会话的 parent.eventId 是这次调用的决定所在的事件（tool.decided，
+   * 或者审批的回答）。找到那次调用就给它的项加上 child，返回有没有找到
+   */
+  linkChild(eventId: string, child: string): boolean {
+    for (const [toolUseId, events] of this.#decidedIn) {
+      if (!events.includes(eventId)) continue;
+      const item = this.#tools.get(toolUseId);
+      if (!item) return false;
+      if (item.child !== child) this.#update(item, { child });
+      return true;
+    }
+    return false;
+  }
+
+  #decidedAt(eventId: string, toolUseId: string): void {
+    this.#decidedIn.set(toolUseId, [...(this.#decidedIn.get(toolUseId) ?? []), eventId]);
+  }
+
   #forget(toolUseId: string): void {
+    this.#decidedIn.delete(toolUseId);
     this.#inputs.delete(toolUseId);
     this.#befores.delete(toolUseId);
     this.#callDetails.delete(toolUseId);
@@ -345,7 +371,7 @@ export class Items {
         const d = e.data as EventDataMap["input.received"];
         if (d.kind === "message") {
           // 宿主附带的说明（例如自动续写）不是用户说的话
-          const text = d.content.flatMap((b) => (b.kind === "text" && b.origin.by === "user" ? [b.text] : [])).join("\n");
+          const text = d.content.flatMap((b) => (b.kind === "text" && (b.origin.by === "user" || (this.#o.child === true && b.origin.by === "runtime")) ? [b.text] : [])).join("\n");
           // 用户贴进来的图片：缩略图，原图经 item/details
           const id = `u${e.seq}`;
           const pictures = this.#pictures(id, d.content.filter((b) => b.origin.by === "user"));
@@ -353,6 +379,7 @@ export class Items {
         } else if (d.kind === "approval") {
           // 对等待审批的调用的回答：和关卡直接决定的一样
           const input = this.#inputs.get(d.toolUseId);
+          this.#decidedAt(e.id, d.toolUseId);
           this.#decided(e.seq, { toolUseId: d.toolUseId, decision: d.approved ? "allow" : "deny", input, ...(d.approved || !d.reason ? {} : { reason: d.reason }) });
         }
         return;
@@ -371,6 +398,7 @@ export class Items {
         return;
       }
       case "tool.decided":
+        this.#decidedAt(e.id, (e.data as EventDataMap["tool.decided"]).toolUseId);
         return this.#decided(e.seq, e.data as EventDataMap["tool.decided"]);
       case "tool.completed":
         return this.#completed(e.data as EventDataMap["tool.completed"]);

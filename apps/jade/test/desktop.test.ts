@@ -21,12 +21,15 @@ afterEach(async () => {
 // 按这个会话里已有的回复数取脚本的下一条：{ say } 回一段话（带上收到的最后一句），{ tool } 调用一个工具
 const FAKE_MODEL = `import { readFileSync } from "node:fs";
 const script = JSON.parse(readFileSync(new URL("./script.json", import.meta.url), "utf8"));
+// 子 Agent（prompt 里有 [child] 的会话）按 child.json 回复
+const childScript = JSON.parse(readFileSync(new URL("./child.json", import.meta.url), "utf8"));
 const origin = { by: "model", provider: "scripted", model: "s1" };
 const provider = {
   id: "scripted",
   async complete(req) {
     const n = req.messages.filter((m) => m.role === "assistant").length;
-    const next = script[n];
+    const first = (req.messages[0]?.content ?? []).map((b) => b.text ?? "").join("");
+    const next = (first.includes("[child]") ? childScript : script)[n];
     if (!next) throw new Error("script exhausted");
     await new Promise((r) => setTimeout(r, next.delay ?? 0));
     if (next.tool) return { model: "s1", stopReason: "tool_use", content: [{ kind: "tool_use", id: "call" + n, name: next.tool.name, input: next.tool.input, origin, trust: "trusted" }] };
@@ -42,7 +45,7 @@ export default { process(ctx) {
 type Step = { say: string; delay?: number } | { tool: { name: string; input: unknown }; delay?: number };
 type Message = { jsonrpc: "2.0"; id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { code: number; message: string } };
 
-async function desktop(script: Step[]) {
+async function desktop(script: Step[], childScript: Step[] = []) {
   const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-home-")));
   const cwd = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-cwd-")));
   tmp.push(home, cwd);
@@ -54,6 +57,7 @@ async function desktop(script: Step[]) {
   );
   await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
   await writeFile(path.join(dir, "script.json"), JSON.stringify(script));
+  await writeFile(path.join(dir, "child.json"), JSON.stringify(childScript));
 
   const child = spawn(process.execPath, [BIN, "--desktop"], { cwd, env: { ...process.env, JADE_HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "";
@@ -291,6 +295,34 @@ describe("jade --desktop", () => {
     expect(user).toMatchObject({ text: "see", more: true, card: [{ type: "image", ref: `data:image/png;base64,${data}`, width: 4, height: 4 }] });
     expect(await d.call("session/submit", { session: s, text: "/cost", images: [{ data, mediaType: "image/png" }] })).toMatchObject({ error: { code: 1004 } });
     expect(await d.call("session/submit", { session: s, text: "x", images: [{ data, mediaType: "text/plain" }] })).toMatchObject({ error: { code: -32602 } });
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("a sub-agent's call carries its session; session/watch follows it while it runs and reads it from the log once it ended", async () => {
+    const d = await desktop([{ tool: { name: "task", input: { description: "look around", prompt: "[child] look" } } }, { say: "done" }], [{ say: "found", delay: 800 }]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "delegate" });
+    // 子 Agent 还在跑：工具项已经带上 child
+    const running = await d.next(() => d.items(s).some((i) => i.kind === "tool" && i.child && i.state === "running"));
+    expect(running).toBeDefined();
+    const child = d.items(s).find((i) => i.kind === "tool").child as string;
+    // 子会话可能刚开、日志还是空的：第一页里没有的，经通知带着子会话的 id 发过来
+    const first = await d.call("session/watch", { session: child });
+    const seen = () => [...first.items, ...d.items(child)];
+    await d.next(() => seen().some((i) => i.kind === "assistant" && i.text.startsWith("found")));
+    expect(seen().filter((i) => i.kind === "user").map((i) => i.text)).toEqual([expect.stringContaining("[child] look")]);
+    await d.turnEnded(s);
+    expect(d.items(s).find((i) => i.kind === "tool")).toMatchObject({ state: "done", child });
+    const page = await d.call("session/items", { session: child, limit: 10 });
+    expect(page.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "assistant", "turn"]);
+    expect(await d.call("session/unwatch", { session: child })).toEqual({});
+    expect(await d.call("session/items", { session: child, limit: 10 })).toMatchObject({ error: { code: 1001 } });
+    // 结束了的：从日志读
+    const again = await d.call("session/watch", { session: child });
+    expect(again.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "assistant", "turn"]);
+    expect(await d.call("session/watch", { session: "no-such-session" })).toMatchObject({ error: { code: 1001 } });
+    expect(await d.call("session/watch", { session: s })).toMatchObject({ error: { code: -32602 } });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

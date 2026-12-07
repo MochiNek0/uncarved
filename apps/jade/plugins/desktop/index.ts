@@ -3,10 +3,12 @@
 
 import { definePlugin } from "@uncarved/jade-api";
 import type { Commands, Completions, Keys, Models, Modes, Renderers, SessionIndex, Steer, Withdraw } from "@uncarved/jade-api/services";
+import { Children } from "./children.ts";
 import { desktopFrontend } from "./frontend.ts";
 import { DesktopUI } from "./ui.ts";
 
 const ui = new DesktopUI();
+const children = new Children();
 
 export default definePlugin({
   process(ctx) {
@@ -18,6 +20,7 @@ export default definePlugin({
         cwd: ctx.cwd,
         home: ctx.home,
         ui,
+        children,
         commands: ctx.require<Commands>("commands@1"),
         renderers: ctx.require<Renderers>("renderers@1"),
         ...optional("models", ctx.service<Models>("models@1")),
@@ -31,12 +34,21 @@ export default definePlugin({
     );
   },
 
-  // 子会话（子 Agent）里的问题要放进它的顶层会话的标签页：记下父会话
+  // 子会话（子 Agent）里的问题要放进它的顶层会话的标签页：记下父会话。
+  // 也记下怎么订阅它：父会话的工具项带上 child，外壳可以 session/watch 它的对话
   session(ctx) {
-    const parent = ctx.session.parent?.sessionId;
+    const parent = ctx.session.parent;
     if (!parent) return;
-    const forget = ui.child(ctx.session.id, parent);
-    ctx.signal.addEventListener("abort", forget, { once: true });
+    const forget = ui.child(ctx.session.id, parent.sessionId);
+    const gone = children.open(ctx.session.id, { parent: parent.sessionId, eventId: parent.eventId, subscribe: (fn) => ctx.session.subscribe(fn) });
+    ctx.signal.addEventListener(
+      "abort",
+      () => {
+        forget();
+        gone();
+      },
+      { once: true },
+    );
   },
 });
 

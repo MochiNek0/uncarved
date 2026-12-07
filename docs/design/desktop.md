@@ -263,7 +263,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 1. ~~把 `tui/frontend.ts` 里的输入处理拆成共用模块~~：已做，`@uncarved/jade-api/frontend` 的 `InputController`，测试在 `apps/jade/test/input.test.ts`。jade-api 下次发布要升小版本（新的子路径导出）。
 2. ~~`plugins/desktop`~~：已做，连同原来第 3 步的命令、补全、键、job、`session/items` 分页、`item/details`。端到端测试 `test/desktop.test.ts`（真的启动 `jade --desktop`），`ui@1` 的测试 `test/desktop-ui.test.ts`（子会话的问题带顶层会话、`$/cancel`、job）。
 3. 卡片（4.3）：jade-api 给 `ToolRenderer.result` 和 `EventRenderer.render` 的返回值加 `card`；`jade/desktop` 发 `card`、做 16 KB 的省略和 `item/details` 的完整块；内置插件的渲染器逐个加块（先 写文件 → shell → read/grep → 截图）。终端界面的测试不变。**已做**：写文件给 `diff`，`bash` 给 `terminal`，`read_file`、`grep`、`glob` 给 `code`，`web_fetch` 给 `markdown`，`todo_write` 给 `table`；结果里的图片由 `jade/desktop` 统一出 `image` 块（第 13 节）。测试 `test/desktop-items.test.ts`、`renderers-fs`、`renderers-shell`、`todo`、`web`、`desktop.test.ts`。
-4. 协议补齐：`workspaces/list`、`session/watch`、`images`（连同 `InputController.submit` 的图片参数）、`model/*`、`mode/*`、`session/attention`、`print` 的 `after`。**除了 `session/watch` 都已做**（第 13 节）；`session/watch` 见第 12 节。
+4. 协议补齐：`workspaces/list`、`session/watch`、`images`（连同 `InputController.submit` 的图片参数）、`model/*`、`mode/*`、`session/attention`、`print` 的 `after`。**已做**（第 13 节）。
 5. 本轮改动（5.5）：`jade/undo` 存 after 的内容、`undo@1` 加 `changes`、`diff`；`turn` 项带 `changes`、`turn/diff`。
 6. 外壳（Tauri）：单会话能对话、能审批、卡片 → 多工作区侧栏和进程管理（2.2）→ 本轮改动和 diff 审阅 → 模型和模式切换、附件、子 Agent → 截图排除、打包。
 7. 内存基准：开一个工作区一个会话跑 N 轮，再开到三个工作区，采样外壳（含 WebView2 的全部进程）和每个 jade 进程的常驻内存，记进 `apps/jade/docs/benchmarks.md`，对照 G4。
@@ -275,7 +275,6 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - 要不要给 `UI` 加 `edit`（第 7 节），让 `jade/editor` 在桌面版里也能用。
 - 外壳打开的文件夹不是 git 仓库、或者在 WSL 里时，`jade` 用哪一份（Windows 的还是 WSL 的）。
 - 右侧面板除了 diff 审阅以外要不要文件树、终端、网页预览（deepseek-harness 都有）。文件树和预览外壳自己能做，不用协议；终端要 jade 这一侧给伪终端，量比较大，先不做。
-- **`session/watch`（子 Agent 的对话）怎么拿到对话：** 正在跑的子会话可以跟：`jade/desktop` 的 `session()` 也在子会话里执行，`ctx.session.subscribe` 收得到它的运行时通知，`ctx.session.parent.eventId` 是父会话里那次调用的 `tool.decided` 事件，所以运行中的工具项就能带上 `child`。但打开时要的"最近一屏"要它的日志：插件只能读自己会话的（`Session.history()` 只给前端拿着的会话），已经结束的子会话更是只剩日志。办法：(a) `jade/desktop` 在每个子会话打开期间把它的日志事件留在内存里，只能看正在跑的子 Agent，结束了就看不了；(b) 核心给前端加一个只读的"读某个会话的日志"（例如 `SessionManager.history?(id)`），结束了的也能看，但这是核心的改动（G1）。
 - 外壳记的工作区列表放哪：外壳自己的设置文件（Tauri 的 app data 目录），还是 `$JADE_HOME` 里。倾向前者，jade 不需要知道。
 
 ## 13. 实现时和草案不同、或者草案没写到的
@@ -304,3 +303,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **`model/options`** 回 `{ current?, saved, available }`，`current` 是模型名；`saved()` 不支持时是空的，`list()` 出错时也是空的。**`model/use`** 就是在那个标签页里提交 `/model <name>`（会回显成一个 `print` 项），没有 `/model` 命令时回 `-32601`。
 - **`session/attention`** 按会话数着还没回答的 `ui/select`、`ui/input`：从 0 变 1 时发 `waiting: true`，回到 0 时发 `waiting: false`（答了、取消了、被撤回都算）。不属于任何会话的问题不发。
 - **`print` 的 `after`** 是它之前最后一个日志事件的 `seq`（标签页跟着会话的事件记，打开、换会话时取 `state.lastSeq`）。
+- **`session/watch` 和核心的一处改动（G1 的例外）：** 子 Agent 的对话要读它的日志，结束了的子 Agent 只剩日志，插件读不到别的会话的日志。所以核心的会话管理器加了只读的 `SessionManager.history?(id)`（jade-api 加可选方法），不打开会话，没有这个会话时是空的。用户 2026-12-07 同意了这个例外。
+- **工具项的 `child`：** 子会话打开时 `jade/desktop` 的 `session()` 也在里面执行，记下它的父会话、`parent.eventId`（父会话里那次调用的决定所在的事件：`tool.decided` 或审批的回答）和订阅；前端据此给父会话里还在跑的那次调用加上 `child`（`item/update`）。结束了的调用从 `tool.completed` 的 `child` 来，恢复的会话、`session/items` 也有。
+- **`session/watch` 怎么跟：** 子会话还开着时先订阅，再读日志建好状态（这时不发通知），读日志期间到的通知按 `seq` 去重后接上。子会话的插件在它的 Runtime 建好之前就加入，所以刚开的子会话日志可能还是空的：开着的照样能 watch，之后的都经通知来；没开着、日志也是空的回 1001。子会话结束后订阅自动断开，watch 还在（`session/items`、`item/details` 仍可用），直到 `session/unwatch`。已经结束的子 Agent 也能 watch，只是没有通知。标签页里开着的会话不能 watch（`-32602`）。
+- **子会话里的 `user` 项：** 父会话交给子 Agent 的话（`task` 的 prompt）的 origin 是 `runtime`，在子会话的对话里也显示成 `user` 项；顶层会话里 `runtime` 的说明（例如自动续写）照旧不显示。

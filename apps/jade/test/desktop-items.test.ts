@@ -170,3 +170,41 @@ describe("images in tool results", () => {
     expect(fitCard([card[1]!]).cut).toBe(false);
   });
 });
+
+describe("sub-agents", () => {
+  test("a running call gets child when its sub-agent opens; a finished one gets it from tool.completed", () => {
+    const renderers = { forTool: () => undefined, forEvent: () => undefined } as unknown as Renderers;
+    let last: Item | undefined;
+    const items = new Items({ cwd: process.cwd(), renderers, live: true, warn: () => {}, emit: (_op, item) => (last = item) });
+    const feed = (e: object) => items.event({ origin: { by: "host" }, ...e } as unknown as LogEvent);
+    feed({ id: "e1", seq: 1, type: "model.responded", data: { content: [{ kind: "tool_use", id: "c1", name: "task", input: {}, origin, trust: "trusted" }] } });
+    feed({ id: "e2", seq: 2, type: "tool.decided", data: { toolUseId: "c1", decision: "allow", input: {} } });
+    expect(items.linkChild("nope", "kid")).toBe(false);
+    expect(items.linkChild("e2", "kid")).toBe(true);
+    expect(last).toMatchObject({ kind: "tool", state: "running", child: "kid" });
+    feed({ id: "e3", seq: 3, type: "tool.completed", data: { toolUseId: "c1", content: [], isError: false, child: { sessionId: "kid", seq: 9 } } });
+    expect(last).toMatchObject({ kind: "tool", state: "done", child: "kid" });
+    // 结束了的调用：不再找得到
+    expect(items.linkChild("e2", "kid")).toBe(false);
+    // 日志里重新算的：child 来自 tool.completed
+    let again: Item | undefined;
+    const fresh = new Items({ cwd: process.cwd(), renderers, live: false, warn: () => {}, emit: (_op, item) => (again = item) });
+    for (const [type, data] of [
+      ["model.responded", { content: [{ kind: "tool_use", id: "c2", name: "task", input: {}, origin, trust: "trusted" }] }],
+      ["tool.decided", { toolUseId: "c2", decision: "allow", input: {} }],
+      ["tool.completed", { toolUseId: "c2", content: [], isError: false, child: { sessionId: "kid2", seq: 3 } }],
+    ] as const)
+      fresh.event({ origin: { by: "host" }, id: type, seq: 1, type, data } as unknown as LogEvent);
+    expect(again).toMatchObject({ kind: "tool", child: "kid2" });
+  });
+
+  test("in a sub-agent's conversation the parent's instructions (origin runtime) are user items", () => {
+    const renderers = { forTool: () => undefined, forEvent: () => undefined } as unknown as Renderers;
+    const out: Item[] = [];
+    const input = { id: "i", seq: 1, type: "input.received", origin: { by: "host" }, data: { kind: "message", content: [{ kind: "text", text: "look", origin: { by: "runtime" }, trust: "trusted" }] } };
+    new Items({ cwd: process.cwd(), renderers, live: false, warn: () => {}, emit: (_op, item) => out.push(item) }).event(input as unknown as LogEvent);
+    expect(out).toEqual([]);
+    new Items({ cwd: process.cwd(), renderers, live: false, child: true, warn: () => {}, emit: (_op, item) => out.push(item) }).event(input as unknown as LogEvent);
+    expect(out).toEqual([{ kind: "user", id: "u1", seq: 1, text: "look" }]);
+  });
+});

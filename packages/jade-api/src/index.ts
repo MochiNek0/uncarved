@@ -349,6 +349,11 @@ export interface SessionManager {
    * 只有核心交给前端的会话管理器有；前端转交给命令等的包装可以没有
    */
   start?(opts?: OpenOptions): Promise<StartedSession>;
+  /**
+   * 读一个会话的日志，只读，不打开它（例如桌面版显示子 Agent 的对话，包括已经结束的）；没有这个会话时是空的。
+   * 只有核心交给前端的会话管理器有
+   */
+  history?(session: string): Promise<LogEvent[]>;
 }
 
 /** start 开的会话 */
