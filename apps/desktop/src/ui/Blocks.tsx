@@ -1,7 +1,7 @@
 // 卡片的块（desktop.md 4.3）：外壳只认这几种，每种有固定的画法；不认识的有 text 就当 text 画。
 // omitted 的块太大没发：只有标题字段，点开时由卡片去取完整的（item/details）
 
-import { createMemo, For, Match, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, For, type JSX, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
 import { type DiffRow, parsePatch, splitRows } from "../diff.ts";
 import { highlight, langOf, renderMarkdown } from "../markdown.ts";
 import type { CardBlock, FileChange, Text } from "../protocol.ts";
@@ -108,37 +108,88 @@ export function Diff(props: { path: string; added: number; removed: number; patc
           </table>
         }
       >
-        <table class="diff split">
-          {/* table-layout: fixed 按第一行定列宽，第一行常是占整行的段头：列宽在这里给 */}
-          <colgroup>
-            <col class="ln-col" />
-            <col />
-            <col class="ln-col" />
-            <col />
-          </colgroup>
-          <tbody>
-            <For each={splitRows(rows())}>
-              {(r) =>
-                r.kind === "pair" ? (
-                  <tr>
-                    <td class={`ln ${r.left ? `d-${r.left.kind}` : "d-empty"}`}>{r.left?.old ?? ""}</td>
-                    <td class={`src ${r.left ? `d-${r.left.kind}` : "d-empty"}`}>{r.left && src(r.left)}</td>
-                    <td class={`ln ${r.right ? `d-${r.right.kind}` : "d-empty"}`}>{r.right?.new ?? ""}</td>
-                    <td class={`src ${r.right ? `d-${r.right.kind}` : "d-empty"}`}>{r.right && src(r.right)}</td>
-                  </tr>
-                ) : (
-                  <tr class={`d-${r.kind}`}>
-                    <td colSpan={4} class="src">
-                      {r.text}
-                    </td>
-                  </tr>
-                )
-              }
-            </For>
-          </tbody>
-        </table>
+        <SplitDiff rows={rows()} src={src} wrap={props.wrap} />
       </Show>
     </div>
+  );
+}
+
+/**
+ * 并排的 diff：左右各占一半。不换行时长的行在自己那一栏里被遮住，横着滚时两栏移同样的距离
+ * （一个偏移量 --sx），下面贴着一条共用的滚动条
+ */
+function SplitDiff(props: { rows: DiffRow[]; src: (r: DiffRow) => JSX.Element; wrap?: boolean }) {
+  let table!: HTMLTableElement;
+  let bar: HTMLDivElement | undefined;
+  /** 最长的一行比一栏宽出多少（px）；0 时不用滚 */
+  const [over, setOver] = createSignal(0);
+  const measure = () => {
+    const cell = props.wrap ? null : table.querySelector<HTMLElement>("td.src.half");
+    if (!cell) return setOver(0);
+    const s = getComputedStyle(cell);
+    const room = cell.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight);
+    let widest = 0;
+    for (const c of table.querySelectorAll<HTMLElement>("td.src.half > code")) widest = Math.max(widest, c.offsetWidth);
+    setOver(Math.max(0, Math.ceil(widest - room)));
+  };
+  const shift = (x: number) => table.style.setProperty("--sx", `${x}px`);
+  createEffect(on([() => props.rows, () => props.wrap], () => requestAnimationFrame(measure)));
+  createEffect(() => over() === 0 && shift(0));
+  onMount(() => {
+    const ro = new ResizeObserver(measure);
+    ro.observe(table);
+    // 横着的滚轮（触控板左右划、Shift+滚轮）交给下面的滚动条，两栏一起移
+    const wheel = (e: WheelEvent) => {
+      if (!over() || !bar) return;
+      const dx = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.shiftKey ? e.deltaY : 0;
+      if (!dx) return;
+      e.preventDefault();
+      e.stopPropagation();
+      bar.scrollLeft += dx;
+    };
+    table.addEventListener("wheel", wheel, { passive: false });
+    onCleanup(() => {
+      ro.disconnect();
+      table.removeEventListener("wheel", wheel);
+    });
+  });
+  return (
+    <>
+      <table class="diff split" ref={table}>
+        {/* table-layout: fixed 按第一行定列宽，第一行常是占整行的段头：列宽在这里给 */}
+        <colgroup>
+          <col class="ln-col" />
+          <col />
+          <col class="ln-col" />
+          <col />
+        </colgroup>
+        <tbody>
+          <For each={splitRows(props.rows)}>
+            {(r) =>
+              r.kind === "pair" ? (
+                <tr>
+                  <td class={`ln ${r.left ? `d-${r.left.kind}` : "d-empty"}`}>{r.left?.old ?? ""}</td>
+                  <td class={`src half ${r.left ? `d-${r.left.kind}` : "d-empty"}`}>{r.left && props.src(r.left)}</td>
+                  <td class={`ln ${r.right ? `d-${r.right.kind}` : "d-empty"}`}>{r.right?.new ?? ""}</td>
+                  <td class={`src half ${r.right ? `d-${r.right.kind}` : "d-empty"}`}>{r.right && props.src(r.right)}</td>
+                </tr>
+              ) : (
+                <tr class={`d-${r.kind}`}>
+                  <td colSpan={4} class="src">
+                    {r.text}
+                  </td>
+                </tr>
+              )
+            }
+          </For>
+        </tbody>
+      </table>
+      <Show when={over() > 0}>
+        <div class="split-bar" ref={bar} onScroll={(e) => shift(e.currentTarget.scrollLeft)}>
+          <div style={{ width: `calc(100% + ${over()}px)` }} />
+        </div>
+      </Show>
+    </>
   );
 }
 

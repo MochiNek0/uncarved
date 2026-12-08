@@ -901,6 +901,17 @@ header.title .back {
   margin: 0 0 8px;
   color: var(--fg-dim);
 }
+/* 出错、被拒绝的完整原因：和正文一样的字，只是颜色不同 */
+.card-body .details.reason {
+  margin: 0;
+  font-family: var(--sans);
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
+}
+/* 一行的报错展开：紧贴在这一行下面，和工具名的字对齐（图标 15 + 间距 8） */
+.card.row .card-body:has(> .details.reason:only-child) {
+  padding: 0 8px 6px 31px;
+}
 .card.changes .card-head {
   cursor: default;
   font-family: var(--sans);
@@ -1953,14 +1964,24 @@ kbd {
 .diff.split .ln-col {
   width: 3.5em;
 }
-/* 换行时左右各占一半；不换行时按内容撑开，整张表左右滚（不然长的行被截掉、看不全） */
-.b-diff.wrap .diff.split td.src {
+/* 左右各占一半；不换行时长的行在自己那一栏里被遮住，横着滚时两栏按同一个偏移量（--sx）一起移 */
+.diff.split td.src.half {
   overflow: hidden;
 }
-.b-diff:not(.wrap) .diff.split {
-  table-layout: auto;
-  width: max-content;
-  min-width: 100%;
+.b-diff:not(.wrap) .diff.split td.src.half > code {
+  display: inline-block;
+  transform: translateX(calc(-1 * var(--sx, 0px)));
+}
+/* 两栏共用的横向滚动条：贴在审阅区的底边 */
+.split-bar {
+  position: sticky;
+  bottom: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  background: var(--bg);
+}
+.split-bar > div {
+  height: 1px;
 }
 .d-empty {
   background: var(--bg-side);

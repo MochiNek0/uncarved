@@ -11,18 +11,26 @@ import { jpeg, PNG } from "../plugins/desktop/vendor.ts";
 const origin = { by: "model", provider: "p", model: "m" } as const;
 
 /** 调用一次工具 t（结果文字是 text），renderer 是它的显示方式；返回最后的工具项和 Items */
-function run(renderer: Omit<ToolRenderer, "tool">, text = "done") {
+function run(renderer: Omit<ToolRenderer, "tool">, text = "done", isError = false) {
   const renderers = { forTool: (name: string) => (name === "t" ? { renderer: { tool: "t", ...renderer }, plugin: "test/p" } : undefined), forEvent: () => undefined } as unknown as Renderers;
   let last: Item | undefined;
   const items = new Items({ cwd: process.cwd(), renderers, live: true, warn: () => {}, emit: (_op, item) => (last = item) });
   const events = [
     { seq: 1, type: "model.responded", data: { content: [{ kind: "tool_use", id: "c1", name: "t", input: {}, origin, trust: "trusted" }] } },
     { seq: 2, type: "tool.decided", data: { toolUseId: "c1", decision: "allow", input: {} } },
-    { seq: 3, type: "tool.completed", data: { toolUseId: "c1", content: [{ kind: "text", text, origin, trust: "trusted" }] } },
+    { seq: 3, type: "tool.completed", data: { toolUseId: "c1", content: [{ kind: "text", text, origin, trust: "trusted" }], isError } },
   ];
   for (const e of events) items.event({ origin: { by: "host" }, ...e } as unknown as LogEvent);
   return { item: last as Extract<Item, { kind: "tool" }>, items };
 }
+
+describe("errors", () => {
+  test("a short error is still expandable: the full text is the expanded content, styled as an error", () => {
+    const { item, items } = run({}, "boom: bad path", true);
+    expect(item).toMatchObject({ state: "error", result: { text: "boom: bad path", style: "error" }, more: true });
+    expect(items.details(item.id)).toEqual({ details: [{ text: "boom: bad path", style: "error" }] });
+  });
+});
 
 describe("fitCard", () => {
   test("a small card is sent whole", () => {

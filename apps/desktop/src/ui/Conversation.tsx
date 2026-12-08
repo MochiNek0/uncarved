@@ -332,6 +332,8 @@ function ToolCard(props: { app: App; s: SessionState; item: Of<"tool">; row?: bo
     if (open() && props.item.more && !full()) void more();
   });
   const card = () => full()?.card ?? props.item.card;
+  // 出错、被拒绝时展开的是完整的原因：和正文一样的字，换行显示全
+  const failed = () => props.item.state === "error" || props.item.state === "denied";
   return (
     <div class={`card tool st-${props.item.state} ${props.row ? "row" : ""}`}>
       <div class="card-head" onClick={() => setChosen(!open())}>
@@ -372,7 +374,7 @@ function ToolCard(props: { app: App; s: SessionState; item: Of<"tool">; row?: bo
         <div class="card-body">
           {/* 有卡片时 details 是终端界面画的同一份内容（例如写文件的 diff），不再显示一遍 */}
           <Show when={full()?.details !== undefined && !card()?.length}>
-            <pre class="details">
+            <pre class={`details ${failed() ? "reason" : ""}`}>
               <Txt t={full()!.details} />
             </pre>
           </Show>

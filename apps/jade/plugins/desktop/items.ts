@@ -323,7 +323,9 @@ export class Items {
       : `${clip(lines[0] ?? "", width)}${lines.length > 1 ? ` (+${lines.length - 1} lines)` : ""}`;
     // 只给了卡片（或者结果里有图片）：卡片代替完整的结果文字
     const card = withPictures(mine?.card);
-    const expanded = card.length ? this.#expand(d.toolUseId, call, card, pictures.length > 0) : this.#expand(d.toolUseId, joinDetails([call, hidden ? full : undefined]));
+    // 出错时展开的总是完整的原因（卡片头里的一行会被截断）
+    const rest: Text | undefined = d.isError ? { text: full, style: "error" } : hidden ? full : undefined;
+    const expanded = card.length ? this.#expand(d.toolUseId, call, card, pictures.length > 0) : this.#expand(d.toolUseId, joinDetails([call, rest]));
     this.#update(item, { state, result, ...expanded });
   }
 
