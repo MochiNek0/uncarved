@@ -247,7 +247,9 @@ describe("fs tools", () => {
     expect(text.text).toContain("--- page 2 ---\nPage 2 says hello 2");
     expect(await run(tools, "read_file", { path: "doc.pdf", pages: "13" })).toMatchObject({ isError: true, text: expect.stringContaining("past the end") });
     await writeFile(path.join(cwd, "a.txt"), "x\n");
-    expect(await run(tools, "read_file", { path: "a.txt", pages: "1" })).toMatchObject({ isError: true, text: expect.stringContaining("only for PDF") });
+    // 有的模型把可选参数都填上：文本文件不管 pages，PDF 的 "" 当没给
+    expect(await run(tools, "read_file", { path: "a.txt", pages: "1" })).toMatchObject({ isError: false, text: "1\tx" });
+    expect(await run(tools, "read_file", { path: "doc.pdf", pages: "" })).toMatchObject({ isError: false, text: expect.stringContaining("--- page 2 ---") });
   });
 
   test("glob and grep skip files ignored by git", async () => {
