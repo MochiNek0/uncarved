@@ -250,11 +250,23 @@ test("each folder has its own jade; the sidebar comes from the session index; an
   app.shutdown();
   expect(app.running()).toEqual([]);
 
-  // 重开窗口：记着的文件夹列出来，起第一个
+  // 重开窗口：记着的文件夹列出来，起第一个回答侧栏，但不选中（中间是方块图）
   const again = createApp(spawn, { storage, idleMs });
   await again.boot();
   expect(again.state.folders).toEqual([wb]);
   expect(again.running()).toEqual([wb]);
+  expect(again.state.selected).toBeUndefined();
+  expect(again.currentWs()).toBeUndefined();
+  // 方块图：今天发的那一条
+  await until(() => again.state.activity, "the activity");
+  expect(Object.values(again.state.activity!)).toEqual([1]);
+  // 没选文件夹时设置问起着的那个
+  expect(again.settingsWs()).toBe(wb);
+  // 命令行给的文件夹选中它
+  const given = createApp(spawn, { storage, idleMs });
+  await given.boot(a);
+  expect(given.state.selected).toBe(wa);
+  given.shutdown();
   await until(() => again.state.workspaces[wa]?.sessions.length, "the index in the sidebar");
   again.shutdown();
 
@@ -457,6 +469,28 @@ test("the trace lists every step with its times and tokens, follows the session 
     ["text", undefined],
     ["turn", undefined],
   ]);
+  app.shutdown();
+}, 60_000);
+
+test("the Plugins page lists every plugin, changes a plugin's settings and keeps the reason when it refuses", async () => {
+  const { cwd, spawn, home } = await setup([]);
+  const app = createApp(spawn);
+  await app.addFolder(cwd);
+  const ws = keyOf(cwd);
+  expect(app.state.workspaces[ws]!.info?.services.plugins).toBe(true);
+  const plugins = await app.pluginList(ws);
+  const suggest = plugins.find((p) => p.id === "jade/suggest")!;
+  expect(suggest.settings?.fields[0]).toMatchObject({ kind: "toggle", key: "enabled", value: false });
+  expect(plugins.some((p) => p.id === "jade/commands" && !p.settings)).toBe(true);
+  const on = await app.setPlugin(ws, "jade/suggest", "enabled", true);
+  expect(on).toMatchObject({ message: expect.stringContaining("on"), fields: [{ key: "enabled", value: true }, {}] });
+  expect(JSON.parse(await readFile(path.join(home, "state", "suggest.json"), "utf8")).enabled).toBe(true);
+  expect(await app.setPlugin(ws, "jade/suggest", "nope", true)).toEqual({ error: "unknown setting nope" });
+  expect(await app.runPlugin(ws, "jade/suggest", "x")).toMatchObject({ error: expect.stringContaining("no actions") });
+  // "/" 的列表里没有设置页、按钮替代了的命令
+  await until(() => app.state.workspaces[ws]!.commands, "the commands");
+  const names = app.state.workspaces[ws]!.commands!.map((c) => c.name);
+  for (const n of ["suggest", "computer", "search", "plugins", "copy", "cost"]) expect(names).not.toContain(n);
   app.shutdown();
 }, 60_000);
 

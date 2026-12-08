@@ -16,7 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Block, Usage } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
-import type { Commands, Models, Renderers } from "@uncarved/jade-api/services";
+import type { Commands, Models, Renderers, SettingField, Settings } from "@uncarved/jade-api/services";
 import { describeSteps, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
 import { browserDriver, startBridge, type Bridge } from "./browser.ts";
 import type { Driver } from "./driver.ts";
@@ -170,6 +170,61 @@ export default definePlugin({
     home = ctx.home;
     startBrowser();
     const configFile = path.join(ctx.home, "config.json");
+    /** 开、关（/computer on|off 和设置页）：从下一个会话起 */
+    const turn = async (value: boolean) => {
+      await setEnabled(configFile, value);
+      on = value || process.env.JADE_COMPUTER === "1";
+      startBrowser();
+    };
+
+    // 桌面版设置里的"插件"页：和 /computer 改的是同一份
+    ctx.service<Settings>("settings@1")?.register({
+      title: "Computer use (beta)",
+      description: "The model hands screen work to a sub-agent that sees screenshots and uses the mouse and keyboard; each action goes through approval like other tools.",
+      fields() {
+        if (platform === undefined) return [{ kind: "note", text: `Computer use is not available on ${process.platform}.`, tone: "warn" }];
+        const fields: SettingField[] = [
+          {
+            kind: "toggle",
+            key: "enabled",
+            label: "Let the model use this computer",
+            hint: "From the next session.",
+            value: on,
+            ...(process.env.JADE_COMPUTER === "1" ? { disabled: "JADE_COMPUTER=1 in the environment keeps it on." } : {}),
+          },
+        ];
+        if (platform !== "windows") fields.push({ kind: "note", text: `The ${platform === "macos" ? "macOS" : "Linux"} driver has only run in CI so far.`, tone: "warn" });
+        if (platform === "windows") {
+          const status = browserStatus().trim();
+          if (on && status) fields.push({ kind: "note", text: status, tone: (bridge?.conns().length ?? 0) > 0 ? "ok" : "warn" });
+          const installed = speechInstalled(ctx.home);
+          fields.push({
+            kind: "action",
+            key: "speech",
+            label: "Speech recognition",
+            hint: installed
+              ? `Installed in ${speechDir(ctx.home)}: watch turns what is said into text on this computer.`
+              : `Lets watch hear the sound playing and turn speech into text, on this computer (downloads about ${DOWNLOAD_MB} MB).`,
+            button: installed ? "Installed" : "Install",
+            ...(installed ? { disabled: "Already installed." } : {}),
+          });
+        }
+        return fields;
+      },
+      async set(key, value) {
+        if (key !== "enabled" || typeof value !== "boolean") throw new Error(`unknown setting ${key}`);
+        if (platform === undefined) throw new Error(`computer use is not available on ${process.platform}`);
+        await turn(value);
+        return `Computer use is ${value ? "on" : "off"} from the next session.`;
+      },
+      async run(key, o) {
+        if (key !== "speech" || platform !== "windows") throw new Error(`unknown action ${key}`);
+        if (speechInstalled(ctx.home)) return "Speech recognition is already installed.";
+        await installSpeech(ctx.home, o.signal, o.progress);
+        return "Speech recognition is installed: watch now also turns what is said into text.";
+      },
+    });
+
     ctx.service<Commands>("commands@1")?.register({
       name: "computer",
       args: "[on|off|speech]",
@@ -206,12 +261,10 @@ export default definePlugin({
           );
         }
         try {
-          await setEnabled(configFile, arg === "on");
+          await turn(arg === "on");
         } catch (e) {
           return `Could not update ${configFile}: ${e instanceof Error ? e.message : String(e)}`;
         }
-        on = arg === "on" || env !== "";
-        startBrowser();
         return `Computer use (beta) is ${arg} from the next session (/clear or restart).${env}`;
       },
     });

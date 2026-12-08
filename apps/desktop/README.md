@@ -15,7 +15,7 @@ Needs Rust 1.93 or newer and Bun. From the repository root: `bun install`, then 
 JADE_DESKTOP_JADE="bun C:/path/to/uncarved/apps/jade/bin/jade.js" bunx tauri dev
 ```
 
-The sidebar lists the folders you added (kept in the window's `localStorage`) and every folder in jade's session index. Each folder with an open session has its own `jade --desktop`, started when needed and stopped after 10 minutes without open sessions. At start the app shows the folder given as its first argument, otherwise the first folder you added. `JADE_DESKTOP_JADE` is split on whitespace, so the paths cannot contain spaces.
+The sidebar lists the folders you added (kept in the window's `localStorage`) and every folder in jade's session index. Each folder with an open session has its own `jade --desktop`, started when needed and stopped after 10 minutes without open sessions. At start the app selects the folder given as its first argument; otherwise nothing is selected and the middle shows your activity heatmap and recent folders, while the first folder you added (or your home folder) runs a jade to answer the sidebar. `JADE_DESKTOP_JADE` is split on whitespace, so the paths cannot contain spaces.
 
 `bunx tauri build` makes the installer (NSIS). The Rust crates are pinned (`rust-version = "1.93"` with the MSRV-aware resolver) and the `@tauri-apps/*` npm packages follow them: the Tauri CLI refuses mismatched minor versions.
 

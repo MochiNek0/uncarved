@@ -4,7 +4,9 @@
 
 import { createMemo, createSignal, For, Index, onMount, Show } from "solid-js";
 import type { App } from "../app.ts";
-import type { ModelService, ServiceEdit, ServiceKind } from "../protocol.ts";
+import type { ModelPrice, ModelService, ServiceEdit, ServiceKind } from "../protocol.ts";
+import { type PriceDraft, priceDraft, priceFromDraft, priceSummary } from "../price.ts";
+import { PriceEditor } from "./Price.tsx";
 import { I } from "./icons.tsx";
 import { Menu } from "./Menu.tsx";
 import { ModelPicker } from "./Toolbar.tsx";
@@ -23,17 +25,27 @@ interface Row {
   contextWindow: string;
   maxTokens: string;
   vision: "" | "yes" | "no";
+  /** 单价（编辑中的写法）；saved 是打开时保存过的，用来分清"没填"和"删掉" */
+  price: PriceDraft;
+  saved?: ModelPrice;
   /** 上下文窗口这些展开着 */
   more?: boolean;
 }
 
-const blankRow = (): Row => ({ name: "", contextWindow: "", maxTokens: "", vision: "" });
+const blankRow = (): Row => ({ name: "", contextWindow: "", maxTokens: "", vision: "", price: priceDraft(undefined) });
 
-/** 收起时模型右边的一句：改过的那几项 */
-const rowSummary = (r: Row) =>
-  [r.contextWindow.trim() && `${r.contextWindow.trim()} context`, r.maxTokens.trim() && `${r.maxTokens.trim()} output`, r.vision && (r.vision === "yes" ? "images" : "no images")]
+/** 收起时模型右边的一句：改过的那几项和单价 */
+const rowSummary = (r: Row) => {
+  let price = "";
+  try {
+    price = priceSummary(priceFromDraft(r.price));
+  } catch {
+    price = "price not valid";
+  }
+  return [r.contextWindow.trim() && `${r.contextWindow.trim()} context`, r.maxTokens.trim() && `${r.maxTokens.trim()} output`, r.vision && (r.vision === "yes" ? "images" : "no images"), price]
     .filter(Boolean)
     .join(" · ");
+};
 
 export function ModelsPage(props: { app: App; ws: string }) {
   const [services, setServices] = createSignal<ModelService[]>();
@@ -219,7 +231,14 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
   /** undefined：密钥不变 */
   const [key, setKey] = createSignal<string>();
   const [rows, setRows] = createSignal<Row[]>(
-    s?.models.map((m) => ({ name: m.name, contextWindow: m.contextWindow ?? "", maxTokens: m.maxTokens ?? "", vision: m.vision === undefined ? "" : m.vision ? "yes" : "no" })) ?? [blankRow()],
+    s?.models.map((m) => ({
+      name: m.name,
+      contextWindow: m.contextWindow ?? "",
+      maxTokens: m.maxTokens ?? "",
+      vision: m.vision === undefined ? "" : m.vision ? "yes" : "no",
+      price: priceDraft(m.price),
+      ...(m.price ? { saved: m.price } : {}),
+    })) ?? [blankRow()],
   );
   const [error, setError] = createSignal<string>();
   const [busy, setBusy] = createSignal<"save" | "fetch" | "delete">();
@@ -239,14 +258,31 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
   const save = async () => {
     setBusy("save");
     setError(undefined);
-    const models = rows()
-      .filter((r) => r.name.trim())
-      .map((r) => ({
-        name: r.name.trim(),
-        ...(r.contextWindow.trim() ? { contextWindow: r.contextWindow.trim() } : {}),
-        ...(r.maxTokens.trim() ? { maxTokens: r.maxTokens.trim() } : {}),
-        ...(r.vision ? { vision: r.vision === "yes" } : {}),
-      }));
+    let models: ServiceEdit["models"];
+    try {
+      models = rows()
+        .filter((r) => r.name.trim())
+        .map((r) => {
+          // 单价：填了就给；没填、打开时有的给 null（删掉）
+          let price: ModelPrice | undefined;
+          try {
+            price = priceFromDraft(r.price);
+          } catch (e) {
+            throw new Error(`${r.name.trim()}: ${e instanceof Error ? e.message : String(e)}`);
+          }
+          return {
+            name: r.name.trim(),
+            ...(r.contextWindow.trim() ? { contextWindow: r.contextWindow.trim() } : {}),
+            ...(r.maxTokens.trim() ? { maxTokens: r.maxTokens.trim() } : {}),
+            ...(r.vision ? { vision: r.vision === "yes" } : {}),
+            ...(price ? { price } : r.saved ? { price: null } : {}),
+          };
+        });
+    } catch (e) {
+      setBusy(undefined);
+      setError(e instanceof Error ? e.message : String(e));
+      return;
+    }
     const r = await props.app.saveService(props.ws, { ...service(), models });
     setBusy(undefined);
     if ("error" in r) setError(r.error);
@@ -369,7 +405,7 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
                   <Show when={!r().more && rowSummary(r())}>
                     <span class="model-summary">{rowSummary(r())}</span>
                   </Show>
-                  <button class={`icon-button ${r().more ? "on" : ""}`} title="Context window, output limit and images" onClick={() => setRow(i, { more: !r().more })}>
+                  <button class={`icon-button ${r().more ? "on" : ""}`} title="Context window, output limit, images and price" onClick={() => setRow(i, { more: !r().more })}>
                     <I.settings size={14} />
                   </button>
                   <button class="icon-button danger-hover" title="Remove this model" onClick={() => setRows(rows().filter((_, j) => j !== i))}>
@@ -390,6 +426,7 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
                       <span class="model-more-label">Images</span>
                       <VisionMenu value={r().vision} set={(vision) => setRow(i, { vision })} />
                     </div>
+                    <PriceEditor draft={r().price} set={(price) => setRow(i, { price })} />
                   </div>
                 </Show>
               </div>

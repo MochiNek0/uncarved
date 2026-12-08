@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { hasProvider, parseTokens } from "./config.ts";
 import { contextWindow } from "./context.ts";
-import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, parseRulePrices, parseWhen, priceSummary, symbol, type Currency, type ModelPrice, type PriceRule } from "./price.ts";
+import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, parseRulePrices, parseWhen, priceSummary, readPrice, symbol, type Currency, type ModelPrice, type PriceRule } from "./price.ts";
 import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
 import { MODEL_SETTINGS, readSavedServices, updateEnvFile, writeSavedServices, type Env, type SavedModel, type SavedService } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
@@ -55,6 +55,27 @@ const PROVIDERS: Array<{ kind: ProviderKind; label: string; hint: string }> = [
 ];
 
 /** JADE_VISION 设成了什么；没设或写错时 undefined */
+/** 设置页给的单价：读得出来、规则一条没丢才算对（readPrice 会悄悄跳过写错的规则），否则抛出原因 */
+function checkedPrice(model: string, raw: unknown): ModelPrice {
+  const p = readPrice(raw);
+  if (!p) throw new Error(`${model}: the price needs an input and an output price, numbers of 0 or more`);
+  const o = raw as { currency?: unknown; rules?: unknown[] };
+  if (o.currency !== "USD" && o.currency !== "CNY") throw new Error(`${model}: the currency must be USD or CNY`);
+  const invalid = new Error(`${model}: a time-based price is not valid (days are 0-6 from Sunday, times HH:MM, dates YYYY-MM-DD, a time zone like Asia/Shanghai or UTC+8)`);
+  if (o.rules !== undefined && !Array.isArray(o.rules)) throw invalid;
+  if ((o.rules?.length ?? 0) !== (p.rules?.length ?? 0)) throw invalid;
+  for (const [i, r] of (p.rules ?? []).entries()) {
+    // readPrice 跳过写错的部分（一个写错的时段会让规则整天都算）：每一部分都要读得出来
+    const raw = (o.rules![i] ?? {}) as Record<string, unknown>;
+    const count = (v: unknown) => (Array.isArray(v) ? v.length : v === undefined ? 0 : -1);
+    if (count(raw.days) !== (r.days?.length ?? 0) || count(raw.times) !== (r.times?.length ?? 0)) throw invalid;
+    for (const k of ["since", "until", "tz", "scale"] as const) if ((raw[k] !== undefined) !== (r[k] !== undefined)) throw invalid;
+    const priced = r.scale !== undefined || r.input !== undefined || r.output !== undefined || r.cacheRead !== undefined || r.cacheWrite !== undefined;
+    if (!priced) throw new Error(`${model}: time-based price ${i + 1} needs a share of the base price or a price`);
+  }
+  return p;
+}
+
 function visionSetting(env: Env): boolean | undefined {
   if (!env.JADE_VISION?.trim()) return undefined;
   try {
@@ -994,6 +1015,7 @@ export function configurator(opts: ConfigureOptions): Configure {
               ...(settings.JADE_CONTEXT_WINDOW ? { contextWindow: settings.JADE_CONTEXT_WINDOW } : {}),
               ...(settings.JADE_MAX_TOKENS ? { maxTokens: settings.JADE_MAX_TOKENS } : {}),
               ...(vision !== undefined ? { vision } : {}),
+              ...(m.price ? { price: m.price } : {}),
             };
           }),
       };
@@ -1045,7 +1067,9 @@ export function configurator(opts: ConfigureOptions): Configure {
       set("JADE_CONTEXT_WINDOW", m.contextWindow?.trim());
       set("JADE_MAX_TOKENS", m.maxTokens?.trim());
       set("JADE_VISION", m.vision === undefined ? undefined : m.vision ? "on" : "off");
-      return { name, settings, ...(prev?.price ? { price: prev.price } : {}) };
+      // price：不给时沿用，null 删掉，给了的要整个写对（写错的规则不悄悄丢掉）
+      const price = m.price === undefined ? prev?.price : m.price === null ? undefined : checkedPrice(name, m.price);
+      return { name, settings, ...(price ? { price } : {}) };
     });
     const name = edit.name?.trim();
     const next: SavedService = { ...(name ? { name } : {}), env, models };

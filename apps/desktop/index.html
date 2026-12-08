@@ -4,8 +4,33 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Jade</title>
+    <script src="/theme.js"></script>
+    <style>
+      /* 启动画面：窗口一出现就有（窗口等这一页加载完才显示，见 lib.rs），jade 起来、侧栏的列表到了以后淡出（main.tsx） */
+      html, body { margin: 0; height: 100%; background: #ffffff; }
+      html[data-theme="dark"], html[data-theme="dark"] body { background: #17191b; }
+      @media (prefers-color-scheme: dark) {
+        html:not([data-theme="light"]), html:not([data-theme="light"]) body { background: #17191b; }
+      }
+      #splash { position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px; background: inherit; transition: opacity 0.24s ease; }
+      #splash.gone { opacity: 0; pointer-events: none; }
+      #splash img { width: 72px; height: 72px; image-rendering: pixelated; animation: splash-bob 1.6s ease-in-out infinite; }
+      #splash .dots { display: flex; gap: 6px; }
+      #splash .dots i { width: 6px; height: 6px; border-radius: 50%; background: #1f7a5c; opacity: 0.25; animation: splash-dot 1.2s ease-in-out infinite; }
+      #splash .dots i:nth-child(2) { animation-delay: 0.15s; }
+      #splash .dots i:nth-child(3) { animation-delay: 0.3s; }
+      html[data-theme="dark"] #splash .dots i { background: #4cc497; }
+      @media (prefers-color-scheme: dark) { html:not([data-theme="light"]) #splash .dots i { background: #4cc497; } }
+      @keyframes splash-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
+      @keyframes splash-dot { 0%, 100% { opacity: 0.25; transform: scale(0.85); } 40% { opacity: 1; transform: scale(1); } }
+      @media (prefers-reduced-motion: reduce) { #splash img, #splash .dots i { animation: none; opacity: 0.6; } }
+    </style>
   </head>
   <body>
+    <div id="splash" role="status" aria-label="Starting Jade">
+      <img src="../jade/assets/logo.svg" alt="" />
+      <div class="dots"><i></i><i></i><i></i></div>
+    </div>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

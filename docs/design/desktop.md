@@ -130,6 +130,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
 | `workspaces/list` | `{ limit?, limits?: { [cwd]: number } }` | `{ workspaces: [{ cwd, sessions: SessionSummary[], more }] }` | 会话索引里全部目录的会话（2.2），每个目录最近的 `limit` 个（默认 30；`limits` 里有的目录按它的数目，键是这里返回过的 `cwd`），目录按最近用过排。外壳把它和自己记的文件夹列表合起来画侧栏 |
+| `activity` | `{}` | `{ days: { "YYYY-MM-DD": number } }` | 空白页的方块图：每天发了多少条消息，全部目录的。从 `$JADE_HOME/sessions` 的日志里数顶层会话的 `input.received`（`message`），子 Agent 的会话不算；日期按本机时区。每个文件按大小和修改时间缓存在 `cache/desktop-activity.json`，没变的不再读。`initialize` 的 `services.activity` |
 | `session/list` | `{ limit? }` | `SessionSummary[]` | `sessions@1` 的 `list(cwd)`；没有这个服务时 `-32601` |
 | `session/open` | `{ resume?: id } \| { fork: { session, before } } \| {}` | `{ session, title?, messages, held? }` | `sessions.start`。`held` 是插件清单变化（见 5.4） |
 | `session/close` | `{ session }` | `{}` | `StartedSession.close`，仍可恢复；超时规则同 `--serve` |
@@ -173,7 +174,10 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `model/choose` | `{ group, name, effort?: string \| null }` | `{}` | 不经对话框换成已保存的模型（`models@1` 的 `choose`），给了 `effort` 再设思考强度（`setEffort`，`null` 是回到默认）。失败回 1006 |
 | `model/use` | `{ session, name? }` | `{}` | 在这个会话的标签页里执行 `/model <name>`：没配过的模型照样经 `ui/select`、`ui/input` 问服务和密钥。不给 `name` 就是 `/model`（添加模型）。换好后照常发 `model` 通知。窗口现在不用它（见下面的设置页） |
 | `model/services` | `{}` | `{ services: ModelService[] }` | `models@1` 的 `services()`：保存过的服务（`id`、`name?`、`label`、`kind`、`baseURL?`、`hasKey`、`current`、`models: [{ name, current?, contextWindow?, maxTokens?, vision? }]`）。密钥不给出 |
-| `model/save` | `{ service: { id?, name?, kind, baseURL?, apiKey?, models } }` | `{ id }` | `saveService`：没有 `id` 是新加；`apiKey` 不给时沿用保存过的，空字符串删掉。改的是正在用的服务时跟着换（模型删掉了就用它的第一个），还没配置模型时用它。不对时回 1006，什么都不改 |
+| `model/save` | `{ service: { id?, name?, kind, baseURL?, apiKey?, models } }` | `{ id }` | `saveService`：没有 `id` 是新加；`apiKey` 不给时沿用保存过的，空字符串删掉；模型的 `price`（`ModelPrice`：币种、四项单价、按时间的规则）不给时沿用，`null` 删掉，给了的要整个写对（写错的规则不悄悄丢掉）。改的是正在用的服务时跟着换（模型删掉了就用它的第一个），还没配置模型时用它。不对时回 1006，什么都不改 |
+| `plugins/list` | `{}` | `{ plugins: [{ id?, version?, layer, dir, state, reason?, settings?: { title, description?, fields, actions, error? } }] }` | 设置里的"插件"页：`jade@1` 的每个插件和状态；用 `settings@1` 登记了设置的带上它现在的字段（`SettingField`：toggle、choice、text（secret 的不给值，只说 saved）、action、note）。`initialize` 的 `services.plugins` |
+| `plugins/set` | `{ plugin, key, value: boolean \| string }` | `{ message?, fields }` | 改一项，回插件的新字段；插件拒绝时 1007 带原因，什么都不改 |
+| `plugins/run` | `{ plugin, key }` | `{ message?, fields }` | 按一个 action；进度经 `plugins/progress { plugin, key, line }` 通知。失败 1007 |
 | `model/forget` | `{ id }` | `{}` | `deleteService`：连同密钥删掉；正在用的不能删（1006） |
 | `model/fetch` | `{ service: { id?, kind, baseURL?, apiKey? } }` | `{ models: string[] }` | `fetchModelList`：问服务要模型列表，密钥不给时用 `id` 那个服务的。取不到回 1006 |
 | `mode/list` | `{ session }` | `{ current, modes: [{ name, description }] }` | `modes@1`；没有这个服务时 `-32601` |
@@ -266,6 +270,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | 1004 | 带不了图片：模型看不了图，或者这一行是命令 |
 | 1005 | 没有这一轮，或这一轮没有这个文件的改动（`turn/diff`） |
 | 1006 | 换模型、改服务失败（`model/choose`：没保存这个模型、思考强度不对；`model/save`、`model/forget`、`model/fetch`：内容不对、在用、取不到列表） |
+| 1007 | 插件的设置改不了（`plugins/set`、`plugins/run`：插件拒绝或失败） |
 
 `message` 是给人看的，外壳可以直接显示。经过膜的 `PluginError` 取 `cause` 的消息（同 `tui/frontend.ts` 的 `errorText`）。
 
@@ -352,3 +357,4 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **又一轮修整（启动、侧栏、设置、模型、系统提示词）：** 没有欢迎页了：第一次用也不先要求选文件夹，侧栏的工作区那块空着，第一次的列表到之前是几行闪动的占位；中间没选文件夹时是用户目录的 jade 的空白页，直接打字就在用户目录开会话（同 deepseek-harness），选中的用户目录也不列进侧栏。侧栏收起后左上角是吉祥物，指上去才变成侧栏的图标。设置分成 General、Models、Permissions、Folders、About：模型和权限模式没开会话也能改，没选文件夹时经用户目录的 jade，它闲着结束了就再起来。模型的加、改、删在 Models 页（5.3），`models@1` 加了可选的 `services`、`saveService`、`deleteService`、`fetchModelList`（jade-api 升小版本）：服务的 `id` 是类型、地址、密钥的哈希的前 12 位，密钥不出 `jade/models`；错误经 `cause` 取原因，不带宿主包的"plugin … (models@1.…)"。模型选择器不再列"not saved"、不再有经对话框的"Add a model…"。系统提示词是对话里一个能展开的 `system` 项（4.2）。对话、侧栏、审阅、轨迹、设置的滚动区都留着滚动条的位置（`scrollbar-gutter: stable`，对话两边都留，和下面的输入框仍然对齐），出不出现滚动条内容都不挪。
 - **又一轮修整（滚动条、侧栏分页、重试、模型页、轨迹里的系统提示词）：** 滚动条改成细的圆角条，没有两头的箭头，轨道透明，亮色、暗色各一套颜色。侧栏先列 8 个工作区（现在看的那个排在后面也列），"Show more folders"再列 8 个；每个工作区先列 10 个会话，它下面的"Show more"只给它多列 10 个（`workspaces/list` 的 `limits`）。会话的 `notice` 不管什么级别都放进对话成一行，同一个 `id` 原地改写，warning、error 着色：模型请求失败后的重试（`jade/models` 的倒计时）只占一行，数字在原地变，不再弹提示；不带会话的、`notify` 的警告照旧是提示。模型页改成分组的样子：用着的模型一行，服务列成一组（名字、协议 · 主机 · 模型数），点开的卡片上字段名在上、两列排，模型是一张表（输入框平时没有框），出错是卡片上一条红底的说明；设置窗口放大到 880 × 640。轨迹里有了系统提示词（5.6）。
 - **又一轮修整（命令、菜单、删除确认、模型页、系统提示词记进日志、窗口居中、焦点）：** `commands/list` 不列 `resume`、`clear`、`model`、`mode`：窗口里有侧栏、新会话、模型选择器和权限模式菜单，这些命令在终端界面照旧有，在窗口里打出来也照旧能用，只是 "/" 的列表里不出现。弹出菜单打开时量一下，超出最近的有滚动或裁切的祖先（没有就是窗口）时换到另一边对齐，设置里的模型选择器不再被截断。删除会话、文件夹的确认是单独的对话框：左边红色的垃圾桶图标，标题、说明，右下角 Cancel（默认选中）和红色的删除按钮，Esc 取消。模型页的服务列表不变；点开的服务铺一层底色、不加框，字段名在上、一列排开，输入框和按钮加高、间距放宽（照 deepseek-harness 的编辑器）；模型一个一张小卡，平时只有模型 ID（改过的上下文窗口、输出上限、图片在右边淡色列一句），齿轮按钮展开这三项，能不能看图用和别处一样的弹出菜单，不用系统的下拉框；"Add a model"和"Fetch available models"在列表下面。系统提示词从内存改为记进日志（4.2、5.6），重启后对话和轨迹里都还在。窗口启动时在屏幕中间（`center`）。按钮、勾选框、输入框、下拉框获得焦点时都不画外圈（`outline`），输入框获得焦点只是边框变成强调色。
+- **又一轮修整（启动画面、方块图、插件页、单价、命令、样式）：** 窗口先不显示（`visible: false`），页面加载完（`on_page_load` 的 `Finished`）才显示，不再先出现一块白的；`index.html` 里自带启动画面（吉祥物和三个点，主题由 `public/theme.js` 在第一帧前从 `jade.prefs` 定下，CSP 不许内联脚本），侧栏第一次的列表到了之后淡出，最多等 10 s。启动时不再选中任何文件夹（命令行给了的除外）：只起一个 jade 回答侧栏（加过的第一个文件夹的，没有时用户目录的），中间是 Overview——活跃度的方块图（同 GitHub：一列一周、颜色按有消息的天的四分位分四档，过去一年的消息数、活跃天数、连续天数、最多的一天，数据来自 `activity`）和最近的文件夹、"Choose a folder…"，选了文件夹才有输入框；侧栏左上的标志回到这一页，没选文件夹时"New session"先要选文件夹。设置里问的 jade：现在看的，没有时起着的任意一个，都没有时用户目录的。设置去掉 Folders，加 Plugins（照 dsh 的插件面板）：登记了设置的插件一个一张卡片，照字段画开关、选择、密钥、按钮、说明，改了马上存（和命令存的是同一份）；下面是全部插件和状态，可以搜。新的注册表插件 `jade/settings` 提供 `settings@1`（jade-api 1.9），`jade/suggest`（开关、预测的模型）、`jade/computer`（开关、浏览器扩展的状态、装语音识别）、`jade/web`（每个搜索服务的密钥）登记了设置。`commands/list` 又不列 `copy`、`cost`、`suggest`、`computer`、`search`、`plugins`（回复上有复制按钮，花费在状态栏，其余在插件页）。模型页的齿轮里能填单价：美元或人民币，每百万 token 的输入、输出、缓存读、缓存写，加上按时间的单价（星期几、时段、时区，基础价的百分比或者逐项写；"Add a time-based price"先填好 00:30–08:30 半价）；收起时那一行和模型选择器里显示单价，jade/cost 照旧按请求的时间算进状态栏。设置的每一页同一种样子：分节的标题、说明，一张圆角卡片里一行一项（名字和说明在左，开关、分段、菜单在右），权限模式是整行的单选，布尔值是开关。

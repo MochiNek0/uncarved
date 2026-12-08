@@ -2,10 +2,10 @@
 // Text、卡片的块、FileChange 直接用 jade-api 的类型；Item 照 jade/desktop 的 items.ts 写一份（它不在 jade-api 里）。
 
 import type { StatusSegment, Text } from "@uncarved/jade-api";
-import type { CardBlock, FileChange, SessionSummary } from "@uncarved/jade-api/services";
+import type { CardBlock, FileChange, ModelPrice, PriceRule, SessionSummary, SettingField } from "@uncarved/jade-api/services";
 import type { Usage } from "uncarved";
 
-export type { CardBlock, FileChange, SessionSummary, StatusSegment, Text, Usage };
+export type { CardBlock, FileChange, ModelPrice, PriceRule, SessionSummary, SettingField, StatusSegment, Text, Usage };
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
 
@@ -36,7 +36,18 @@ export interface InitializeResult {
   branch?: string;
   model?: ModelInfo;
   mode?: string;
-  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; modes: boolean; undo?: boolean; delete?: boolean; models?: boolean };
+  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; modes: boolean; undo?: boolean; delete?: boolean; models?: boolean; activity?: boolean; plugins?: boolean };
+}
+
+/** plugins/list 里的一个插件：登记了设置的带着 settings */
+export interface PluginInfo {
+  id?: string;
+  version?: string;
+  layer: "bundled" | "user" | "project";
+  dir: string;
+  state: string;
+  reason?: string;
+  settings?: { title: string; description?: string; fields: SettingField[]; actions: boolean; error?: string };
 }
 
 /** model/services 里一个保存过的服务（设置里的"模型"页）；密钥不给出，只有 hasKey */
@@ -59,6 +70,7 @@ export interface ServiceModel {
   contextWindow?: string;
   maxTokens?: string;
   vision?: boolean;
+  price?: ModelPrice;
 }
 
 /** model/save 的 service：apiKey 不给时沿用保存过的，空字符串删掉 */
@@ -68,7 +80,8 @@ export interface ServiceEdit {
   kind: ServiceKind;
   baseURL?: string;
   apiKey?: string;
-  models: Omit<ServiceModel, "current">[];
+  /** price 不给时沿用保存过的，null 删掉 */
+  models: (Omit<ServiceModel, "current" | "price"> & { price?: ModelPrice | null })[];
 }
 
 export interface ModelInfo {

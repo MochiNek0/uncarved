@@ -230,9 +230,9 @@ describe("jade --desktop", () => {
     const d = await desktop([]);
     const s = await opened(d);
     const list = (await d.call("commands/list")) as { name: string }[];
-    expect(list.map((c) => c.name)).toContain("cost");
-    // 窗口里有按钮、菜单的不列
-    for (const name of ["resume", "clear", "model", "mode"]) expect(list.map((c) => c.name)).not.toContain(name);
+    expect(list.map((c) => c.name)).toContain("compact");
+    // 窗口里有按钮、菜单、设置页的不列；打出来照样能用
+    for (const name of ["resume", "clear", "model", "mode", "copy", "cost", "suggest", "computer", "search", "plugins"]) expect(list.map((c) => c.name)).not.toContain(name);
     expect(await d.call("session/submit", { session: s, text: "/cost" })).toEqual({ as: "command" });
     await d.next(() => d.items(s).filter((i) => i.kind === "print").length >= 2);
     const printed = d.items(s).filter((i) => i.kind === "print");
@@ -405,6 +405,64 @@ describe("jade --desktop", () => {
     expect(again.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "system", "assistant", "turn"]);
     expect(await d.call("session/watch", { session: "no-such-session" })).toMatchObject({ error: { code: 1001 } });
     expect(await d.call("session/watch", { session: s })).toMatchObject({ error: { code: -32602 } });
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("activity counts the user's messages per day across sessions, not a sub-agent's, and picks up new ones", async () => {
+    const d = await desktop([{ say: "one" }, { say: "two" }]);
+    // 子 Agent 的会话（session.started 带 parent）和别的种类的输入不算
+    const sessions = path.join(d.home, "sessions");
+    await mkdir(sessions, { recursive: true });
+    const at = "2026-03-04T12:00:00.000Z";
+    const line = (type: string, data: unknown) => JSON.stringify({ v: 1, id: Math.random().toString(36), seq: 1, at, type, data, origin: { by: "runtime" } });
+    await writeFile(path.join(sessions, "old.jsonl"), [line("session.started", { plugins: [] }), line("input.received", { kind: "message", content: [] }), line("input.received", { kind: "approval" }), line("input.received", { kind: "message", content: [] })].join("\n") + "\n");
+    await writeFile(path.join(sessions, "child.jsonl"), [line("session.started", { plugins: [], parent: { sessionId: "old" } }), line("input.received", { kind: "message", content: [] })].join("\n") + "\n");
+    const s = await opened(d);
+    const day = (iso: string) => {
+      const t = new Date(iso);
+      return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
+    };
+    expect((await d.call("activity")).days).toEqual({ [day(at)]: 2 });
+    await d.call("session/submit", { session: s, text: "hi" });
+    await d.turnEnded(s);
+    await d.call("session/submit", { session: s, text: "again" });
+    await d.turnEnded(s, 2);
+    const today = day(new Date().toISOString());
+    expect((await d.call("activity")).days).toEqual({ [day(at)]: 2, [today]: 2 });
+    // 结果按文件记在缓存里
+    expect(existsSync(path.join(d.home, "cache", "desktop-activity.json"))).toBe(true);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("plugins/list gives every plugin's state and the settings plugins register; plugins/set changes them", async () => {
+    const d = await desktop([]);
+    const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
+    expect(info.services).toMatchObject({ activity: true, plugins: true });
+    const list = async () => (await d.call("plugins/list")).plugins as { id?: string; state: string; settings?: { title: string; fields: { key?: string; value?: unknown }[] } }[];
+    const suggest = (await list()).find((p) => p.id === "jade/suggest")!;
+    expect(suggest.state).toBe("active");
+    expect(suggest.settings).toMatchObject({ title: "Prompt suggestions", fields: [{ kind: "toggle", key: "enabled", value: false }, { kind: "choice", key: "model", value: "" }] });
+    expect((await list()).find((p) => p.id === "jade/web")?.settings?.title).toBe("Web search");
+    // 没有设置的插件也列出来，只是没有 settings
+    expect((await list()).find((p) => p.id === "jade/commands")).toMatchObject({ state: "active" });
+    expect((await list()).find((p) => p.id === "jade/commands")?.settings).toBeUndefined();
+
+    const set = await d.call("plugins/set", { plugin: "jade/suggest", key: "enabled", value: true });
+    expect(set.message).toContain("suggestions are on");
+    expect(set.fields[0]).toMatchObject({ key: "enabled", value: true });
+    // 和 /suggest 存在同一个文件
+    expect(JSON.parse(await readFile(path.join(d.home, "state", "suggest.json"), "utf8"))).toMatchObject({ enabled: true });
+    // 插件拒绝的值：1007 带原因，什么都不改
+    expect(await d.call("plugins/set", { plugin: "jade/suggest", key: "enabled", value: "yes" })).toMatchObject({ error: { code: 1007, message: "unknown setting enabled" } });
+    expect(JSON.parse(await readFile(path.join(d.home, "state", "suggest.json"), "utf8"))).toMatchObject({ enabled: true });
+    expect(await d.call("plugins/set", { plugin: "test/fake-model", key: "x", value: true })).toMatchObject({ error: { code: -32601 } });
+    // 搜索服务的密钥：不给出，只说存着；写进 .env
+    expect(await d.call("plugins/set", { plugin: "jade/web", key: "tavily", value: "tvly-123" })).toMatchObject({ message: "Web search is on with Tavily." });
+    const web = (await list()).find((p) => p.id === "jade/web")!.settings!.fields.find((f) => f.key === "tavily");
+    expect(web).toMatchObject({ kind: "text", value: "", secret: true, saved: true });
+    expect(await readFile(path.join(d.home, ".env"), "utf8")).toContain("TAVILY_API_KEY=tvly-123");
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

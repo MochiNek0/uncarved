@@ -1,7 +1,9 @@
 // 外壳的状态：jade 的通知怎么落进去（desktop.md 第 6 节），diff 块的 patch 怎么拆
 
 import { describe, expect, test } from "bun:test";
+import { dayKey, heatmap, stats } from "../src/activity.ts";
 import { parsePatch, splitRows } from "../src/diff.ts";
+import { priceDraft, priceFromDraft, priceShort, priceSummary } from "../src/price.ts";
 import { keySpec } from "../src/keys.ts";
 import type { Item, Step } from "../src/protocol.ts";
 import { ago, duration, rankModels, tokens } from "../src/format.ts";
@@ -256,5 +258,59 @@ describe("the trace", () => {
     expect(rankModels(list, "chat").map((m) => m.name)).toEqual(["chat-gpt", "deepseek-chat"]);
     expect(rankModels(list, "ch").map((m) => m.name)).toEqual(["chat-gpt", "deepseek-chat", "claude-haiku"]);
     expect(rankModels(list, "").length).toBe(4);
+  });
+});
+
+describe("the activity heatmap", () => {
+  // 2026-12-08 是星期二
+  const today = new Date(2026, 11, 8, 15);
+  test("53 columns of a week each, Sunday first, ending with this week; later days are marked", () => {
+    const { weeks } = heatmap({}, today);
+    expect(weeks).toHaveLength(53);
+    expect(weeks.every((w) => w.length === 7)).toBe(true);
+    expect(weeks[0]![0]!.date.getDay()).toBe(0);
+    const last = weeks.at(-1)!;
+    expect(last[2]!.key).toBe("2026-12-08");
+    expect(last[2]!.future).toBe(false);
+    expect(last[3]!.future).toBe(true);
+  });
+  test("four shades by quartiles of the days with messages, so one busy day does not wash out the rest", () => {
+    const days: Record<string, number> = { "2026-12-01": 1, "2026-12-02": 2, "2026-12-03": 3, "2026-12-04": 4, "2026-12-05": 200 };
+    const cells = new Map(heatmap(days, today).weeks.flat().map((c) => [c.key, c.level]));
+    expect([1, 2, 3, 4, 5].map((d) => cells.get(`2026-12-0${d}`))).toEqual([1, 1, 2, 3, 4]);
+    expect(cells.get("2026-12-06")).toBe(0);
+    // 方块图之外的天不算
+    expect(heatmap({ "2020-01-01": 9 }, today).max).toBe(0);
+  });
+  test("totals, active days, the current streak (today may still be empty) and the longest one", () => {
+    const days = { "2026-12-07": 2, "2026-12-06": 1, "2026-12-05": 4, "2026-12-01": 1, "2026-11-30": 1, "2026-11-29": 1, "2026-11-28": 1, "2025-01-01": 50 };
+    expect(stats(days, today)).toEqual({ total: 11, active: 7, current: 3, longest: 4, best: { key: "2026-12-05", count: 4 } });
+    expect(stats({ ...days, "2026-12-08": 1 }, today).current).toBe(4);
+    expect(stats({}, today)).toEqual({ total: 0, active: 0, current: 0, longest: 0, best: undefined });
+    expect(dayKey(new Date(2026, 0, 2))).toBe("2026-01-02");
+  });
+});
+
+describe("model prices in the Models page", () => {
+  test("a draft with nothing filled in is no price; a saved price comes back unchanged", () => {
+    expect(priceFromDraft(priceDraft(undefined))).toBeUndefined();
+    const price = { currency: "CNY" as const, input: 2, output: 8, cacheRead: 0.5, rules: [{ days: [0, 6], times: [{ from: "00:30", to: "08:30" }], tz: "UTC+8", scale: 0.5 }, { input: 1, since: "2026-12-01" }] };
+    expect(priceFromDraft(priceDraft(price))).toEqual(price);
+    expect(priceSummary(price)).toBe("¥2 in · ¥8 out · 2 time-based prices");
+    expect(priceShort(price)).toBe("¥2 / ¥8+");
+  });
+  test("an off-peak rule from the form: times, a time zone, a share of the base price; to midnight with 24:00", () => {
+    const d = { ...priceDraft(undefined), input: "0.27", output: "1.1" };
+    d.rules = [{ days: [], times: "00:30-08:30, 22:00-24:00", tz: "Asia/Shanghai", mode: "scale", scale: "50", input: "", output: "", cacheRead: "", cacheWrite: "" }];
+    expect(priceFromDraft(d)).toEqual({ currency: "USD", input: 0.27, output: 1.1, rules: [{ times: [{ from: "00:30", to: "08:30" }, { from: "22:00" }], tz: "Asia/Shanghai", scale: 0.5 }] });
+  });
+  test("mistakes are reported, not saved", () => {
+    const base = { ...priceDraft(undefined), input: "1", output: "2" };
+    expect(() => priceFromDraft({ ...base, output: "" })).toThrow("both the input and the output price");
+    expect(() => priceFromDraft({ ...base, input: "-1" })).toThrow("the input price must be a number");
+    const rule = { days: [], times: "", tz: "", mode: "scale" as const, scale: "", input: "", output: "", cacheRead: "", cacheWrite: "" };
+    expect(() => priceFromDraft({ ...base, rules: [rule] })).toThrow("time-based price 1: write the share");
+    expect(() => priceFromDraft({ ...base, rules: [{ ...rule, scale: "50", times: "8:30" }] })).toThrow("HH:MM-HH:MM");
+    expect(() => priceFromDraft({ ...base, rules: [{ ...rule, mode: "rates" }] })).toThrow("at least one price");
   });
 });

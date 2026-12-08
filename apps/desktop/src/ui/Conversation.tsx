@@ -125,7 +125,7 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
           </div>
         )}
       </Match>
-      <Match when={kind(props.item, "assistant")}>{(i) => <div class="msg assistant md" innerHTML={renderMarkdown(i().text)} />}</Match>
+      <Match when={kind(props.item, "assistant")}>{(i) => <Reply text={i().text} />}</Match>
       <Match when={kind(props.item, "thinking")}>
         {(i) => (
           <Fold title="Thinking">
@@ -308,5 +308,30 @@ function TurnEnd(props: { app: App; s: SessionState; item: Of<"turn"> }) {
         </div>
       </Show>
     </>
+  );
+}
+
+/** 模型的一段回复：指上去右下角有"复制"（复制写的原文，markdown 原样） */
+function Reply(props: { text: string }) {
+  const [copied, setCopied] = createSignal(false);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const copy = () => {
+    void navigator.clipboard?.writeText(props.text).then(() => {
+      setCopied(true);
+      clearTimeout(timer);
+      timer = setTimeout(() => setCopied(false), 1500);
+    });
+  };
+  return (
+    <div class="reply">
+      <div class="msg assistant md" innerHTML={renderMarkdown(props.text)} />
+      <div class="reply-actions">
+        <button class="icon-button" title={copied() ? "Copied" : "Copy"} onClick={copy}>
+          <Show when={copied()} fallback={<I.copy size={14} />}>
+            <I.done size={14} />
+          </Show>
+        </button>
+      </div>
+    </div>
   );
 }

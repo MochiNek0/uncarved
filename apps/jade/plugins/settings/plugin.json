@@ -1,0 +1,7 @@
+{
+  "id": "jade/settings",
+  "version": "0.1.0",
+  "api": "^1",
+  "entry": "./index.ts",
+  "provides": ["settings@1"]
+}

@@ -185,11 +185,15 @@ export interface AppState {
   home?: string;
   /** 开着的设置和它的哪一页 */
   settings?: SettingsPage;
+  /** 空白页的方块图：日期 YYYY-MM-DD → 那天发的消息数（activity）；还没取到时没有 */
+  activity?: Record<string, number>;
+  /** 插件的按钮正在做的：插件 → 最近一行进度（plugins/progress） */
+  pluginProgress: Record<string, Text>;
 }
 
-export type SettingsPage = "general" | "models" | "permissions" | "folders" | "about";
+export type SettingsPage = "general" | "models" | "plugins" | "permissions" | "about";
 
-export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, dialogs: [], toasts: [], jobs: {} });
+export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, dialogs: [], toasts: [], jobs: {}, pluginProgress: {} });
 
 /** 工作区的键：同一个目录的不同写法（大小写、斜杠、末尾的分隔符）算一个 */
 export function keyOf(cwd: string): string {
@@ -408,6 +412,9 @@ export function apply(app: AppState, ws: string, method: string, params: unknown
       dropSession(app, id);
       return;
     }
+    case "plugins/progress":
+      app.pluginProgress[p.plugin as string] = p.line as Text;
+      return;
     default: {
       const id = p.session as string | undefined;
       const s = id === undefined ? undefined : app.sessions[id];

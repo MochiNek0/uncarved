@@ -1,10 +1,12 @@
-// 窗口的入口：用 Tauri 起 jade。侧栏列出用户加过的文件夹；先看命令行上给的文件夹，没给就看上次加的第一个；
-// 一个都没加过时在用户目录起 jade，只为列出索引里的会话
+// 窗口的入口：用 Tauri 起 jade。侧栏列出用户加过的文件夹；命令行上给了文件夹时选中它，别的时候什么都不选（中间是方块图）。
+// 起一个 jade 回答侧栏和方块图：加过的第一个文件夹的，一个都没加过时用户目录的。
+// index.html 里的启动画面在第一次的列表到了之后淡出（最多等 SPLASH_MS）
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { homeDir } from "@tauri-apps/api/path";
 import { open } from "@tauri-apps/plugin-dialog";
+import { createEffect, createRoot } from "solid-js";
 import { render } from "solid-js/web";
 import { createApp, type Storage } from "./app.ts";
 import { tauriSpawn } from "./tauri.ts";
@@ -75,7 +77,28 @@ const host: Host = {
 
 render(() => <Shell app={app} host={host} />, document.getElementById("root")!);
 
+/** 启动画面最多等这么久：jade 起得慢、起不来时窗口照样能用（侧栏有自己的占位，失败页有原因） */
+const SPLASH_MS = 10_000;
+let splashGone = false;
+const hideSplash = () => {
+  if (splashGone) return;
+  splashGone = true;
+  const el = document.getElementById("splash");
+  if (!el) return;
+  el.classList.add("gone");
+  setTimeout(() => el.remove(), 300);
+};
+setTimeout(hideSplash, SPLASH_MS);
+
 const first = (await invoke<string | null>("initial_folder").catch(() => null)) ?? undefined;
 const home = await homeDir().catch(() => undefined);
-void app.boot(first, home);
+void app.boot(first, home).finally(() =>
+  createRoot((dispose) =>
+    createEffect(() => {
+      if (app.state.listing) return;
+      hideSplash();
+      dispose();
+    }),
+  ),
+);
 window.addEventListener("beforeunload", () => app.shutdown());

@@ -1,6 +1,7 @@
-// 设置（侧栏底部的齿轮打开）：窗口的外观、模型和服务、现在这个文件夹的 jade 的权限模式、文件夹列表、版本。
-// 外观记在窗口里（prefs.ts）；模型、权限模式是 jade 的，经协议改，和输入框下面的两个菜单是同一回事。
-// 没有选文件夹时经用户目录的 jade 改；它停了（闲着结束了）就再起来
+// 设置（侧栏底部的齿轮打开）：窗口的外观、模型和服务、插件、权限模式、版本。每一页同一种样子：
+// 分节的标题和说明，下面一张圆角的卡片，一行一项（名字和说明在左，控件在右）。
+// 外观记在窗口里（prefs.ts）；模型、插件、权限模式是 jade 的，经协议改，所有文件夹共用（都在 JADE_HOME 里）。
+// 问的是现在看的文件夹的 jade；没有时是起着的任意一个，都没起时是用户目录的（它停了就再起来）
 
 import { createEffect, For, type JSX, onCleanup, Show } from "solid-js";
 import type { App } from "../app.ts";
@@ -8,12 +9,13 @@ import { type FontSize, prefs, type Theme } from "../prefs.ts";
 import type { SettingsPage } from "../store.ts";
 import { I } from "./icons.tsx";
 import { ModelsPage } from "./Models.tsx";
+import { PluginsPage } from "./Plugins.tsx";
 
 const PAGES: { key: SettingsPage; label: string; icon: () => JSX.Element }[] = [
   { key: "general", label: "General", icon: () => <I.settings /> },
   { key: "models", label: "Models", icon: () => <I.model /> },
+  { key: "plugins", label: "Plugins", icon: () => <I.plugin /> },
   { key: "permissions", label: "Permissions", icon: () => <I.mode /> },
-  { key: "folders", label: "Folders", icon: () => <I.folder /> },
   { key: "about", label: "About", icon: () => <I.info /> },
 ];
 
@@ -29,18 +31,47 @@ const SIZES: { key: FontSize; label: string }[] = [
   { key: "large", label: "Large" },
 ];
 
-const baseName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) ?? p;
+/** 开关：设置里布尔值的样子（外观、插件的开关都用它） */
+export function Toggle(props: { checked: boolean; disabled?: boolean; label?: string; onChange: (v: boolean) => void }) {
+  return (
+    <button
+      class={`switch ${props.checked ? "on" : ""}`}
+      role="switch"
+      aria-checked={props.checked}
+      aria-label={props.label}
+      disabled={props.disabled}
+      onClick={() => props.onChange(!props.checked)}
+    >
+      <span class="switch-knob" />
+    </button>
+  );
+}
 
-export function Settings(props: { app: App; addFolder: () => void }) {
+/** 一行设置：名字、说明在左，控件在右 */
+function Row(props: { title: string; hint?: JSX.Element; children: JSX.Element }) {
+  return (
+    <div class="set-item">
+      <div class="set-row-text">
+        <div class="set-row-title">{props.title}</div>
+        <Show when={props.hint}>
+          <div class="set-row-hint">{props.hint}</div>
+        </Show>
+      </div>
+      {props.children}
+    </div>
+  );
+}
+
+export function Settings(props: { app: App }) {
   const st = props.app.state;
   const page = () => st.settings ?? "general";
   const setPage = (p: SettingsPage) => props.app.openSettings(p);
   const close = () => props.app.closeSettings();
-  const ws = () => props.app.currentWs();
+  const ws = () => props.app.settingsWs();
   const w = () => (ws() ? st.workspaces[ws()!] : undefined);
-  // 模型和权限模式要问 jade：停了的再起来（失败的不自动重试，页上有原因）
+  // 模型、插件和权限模式要问 jade：停了的再起来（失败的不自动重试，页上有原因）
   createEffect(() => {
-    if (w()?.process === "stopped") props.app.retry(ws()!);
+    if (page() !== "general" && page() !== "about" && w()?.process === "stopped") props.app.retry(ws()!);
   });
   /** jade 起好了才显示的部分；在起时转圈，失败时说原因 */
   const Ready = (p: { children: JSX.Element }) => (
@@ -49,8 +80,17 @@ export function Settings(props: { app: App; addFolder: () => void }) {
         <Show
           when={wk().process === "ready"}
           fallback={
-            <Show when={wk().process === "failed"} fallback={<p class="t-dim"><I.busy spin /> Starting jade…</p>}>
-              <p class="t-error">jade is not running: {wk().failure}</p>
+            <Show
+              when={wk().process === "failed"}
+              fallback={
+                <div class="t-dim set-loading">
+                  <I.busy spin /> Starting jade…
+                </div>
+              }
+            >
+              <div class="form-error">
+                <I.error size={14} /> <span>jade is not running: {wk().failure}</span>
+              </div>
             </Show>
           }
         >
@@ -87,37 +127,45 @@ export function Settings(props: { app: App; addFolder: () => void }) {
           </button>
           <Show when={page() === "general"}>
             <h2>General</h2>
-            <div class="field">
-              <div class="field-label">Theme</div>
-              <div class="segmented">
-                <For each={THEMES}>
-                  {(t) => (
-                    <button class={prefs.theme() === t.key ? "on" : ""} onClick={() => prefs.setTheme(t.key)}>
-                      {t.icon()} {t.label}
-                    </button>
-                  )}
-                </For>
+            <section class="set-section">
+              <div class="set-head">
+                <div class="set-title">Appearance</div>
               </div>
-            </div>
-            <div class="field">
-              <div class="field-label">Text size</div>
-              <div class="segmented">
-                <For each={SIZES}>
-                  {(t) => (
-                    <button class={prefs.fontSize() === t.key ? "on" : ""} onClick={() => prefs.setFontSize(t.key)}>
-                      {t.label}
-                    </button>
-                  )}
-                </For>
+              <div class="list-card">
+                <Row title="Theme">
+                  <div class="segmented">
+                    <For each={THEMES}>
+                      {(t) => (
+                        <button class={prefs.theme() === t.key ? "on" : ""} onClick={() => prefs.setTheme(t.key)}>
+                          {t.icon()} {t.label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Row>
+                <Row title="Text size">
+                  <div class="segmented">
+                    <For each={SIZES}>
+                      {(t) => (
+                        <button class={prefs.fontSize() === t.key ? "on" : ""} onClick={() => prefs.setFontSize(t.key)}>
+                          {t.label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Row>
+                <Row
+                  title="Show the sidebar"
+                  hint={
+                    <>
+                      <kbd>Ctrl</kbd>+<kbd>B</kbd> shows or hides it.
+                    </>
+                  }
+                >
+                  <Toggle checked={!prefs.sidebarCollapsed()} label="Show the sidebar" onChange={(v) => prefs.setSidebarCollapsed(!v)} />
+                </Row>
               </div>
-            </div>
-            <div class="field">
-              <div class="field-label">Sidebar</div>
-              <label class="check-row">
-                <input type="checkbox" checked={!prefs.sidebarCollapsed()} onChange={(e) => prefs.setSidebarCollapsed(!e.currentTarget.checked)} />
-                Show the sidebar <kbd>Ctrl</kbd>+<kbd>B</kbd>
-              </label>
-            </div>
+            </section>
           </Show>
           <Show when={page() === "models"}>
             <h2>Models</h2>
@@ -125,64 +173,55 @@ export function Settings(props: { app: App; addFolder: () => void }) {
               <ModelsPage app={props.app} ws={ws()!} />
             </Ready>
           </Show>
+          <Show when={page() === "plugins"}>
+            <h2>Plugins</h2>
+            <Ready>
+              <PluginsPage app={props.app} ws={ws()!} />
+            </Ready>
+          </Show>
           <Show when={page() === "permissions"}>
             <h2>Permissions</h2>
             <Ready>
-              <p class="t-dim">For jade in {baseName(w()!.cwd)}. The same choice is under the message box.</p>
-              <Show when={w()!.modes?.length} fallback={<p class="t-dim">This jade has no permission modes.</p>}>
-                <div class="field">
-                  <div class="field-label">Permission mode</div>
-                  <div class="choices">
+              <section class="set-section">
+                <div class="set-head">
+                  <div>
+                    <div class="set-title">Permission mode</div>
+                    <div class="set-row-hint">What jade may do without asking. The same choice is under the message box.</div>
+                  </div>
+                </div>
+                <Show when={w()!.modes?.length} fallback={<div class="set-empty">This jade has no permission modes.</div>}>
+                  <div class="list-card" role="radiogroup">
                     <For each={w()!.modes}>
                       {(m) => (
-                        <label class={`choice ${w()!.mode === m.name ? "on" : ""}`}>
-                          <input type="radio" name="mode" checked={w()!.mode === m.name} onChange={() => void props.app.setMode(ws()!, m.name)} />
-                          <span class="choice-text">
-                            <span>{m.name}</span>
-                            <span class="hint">{m.description}</span>
+                        <button class={`set-item option ${w()!.mode === m.name ? "on" : ""}`} role="radio" aria-checked={w()!.mode === m.name} onClick={() => void props.app.setMode(ws()!, m.name)}>
+                          <span class="radio" />
+                          <span class="set-row-text">
+                            <span class="set-row-title">{m.name}</span>
+                            <span class="set-row-hint">{m.description}</span>
                           </span>
-                        </label>
+                        </button>
                       )}
                     </For>
                   </div>
-                </div>
-              </Show>
+                </Show>
+              </section>
             </Ready>
-          </Show>
-          <Show when={page() === "folders"}>
-            <h2>Folders</h2>
-            <p class="t-dim">Folders you added stay in the sidebar. Folders that only have past sessions are listed after them.</p>
-            <div class="folder-list">
-              <For each={st.folders.filter((k) => st.workspaces[k])} fallback={<div class="t-dim">No folders added yet.</div>}>
-                {(k) => (
-                  <div class="folder-row">
-                    <I.folder />
-                    <span class="path" title={st.workspaces[k]!.cwd}>
-                      {st.workspaces[k]!.cwd}
-                    </span>
-                    <button class="icon-button" title="Remove from the list" onClick={() => void props.app.removeFolder(k)}>
-                      <I.remove />
-                    </button>
-                  </div>
-                )}
-              </For>
-            </div>
-            <button onClick={props.addFolder}>
-              <I.folderAdd /> Add folder…
-            </button>
           </Show>
           <Show when={page() === "about"}>
             <h2>About</h2>
-            <dl class="meta">
-              <dt>Jade</dt>
-              <dd>{w()?.info?.jade ?? "not running"}</dd>
-              <dt>Protocol</dt>
-              <dd>{w()?.info?.protocol ?? "—"}</dd>
-              <dt>Jade home</dt>
-              <dd>{w()?.info?.home ?? "—"}</dd>
-              <dt>Folder</dt>
-              <dd>{w()?.cwd ?? "—"}</dd>
-            </dl>
+            <section class="set-section">
+              <div class="list-card">
+                <Row title="Jade">
+                  <span class="set-value">{w()?.info?.jade ?? "not running"}</span>
+                </Row>
+                <Row title="Protocol">
+                  <span class="set-value">{w()?.info?.protocol ?? "—"}</span>
+                </Row>
+                <Row title="Jade home" hint="Sessions, models, keys and plugin settings live here.">
+                  <span class="set-value mono">{w()?.info?.home ?? "—"}</span>
+                </Row>
+              </div>
+            </section>
           </Show>
         </div>
       </div>

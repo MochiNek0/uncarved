@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tauri::ipc::Channel;
+use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, RunEvent, State};
 
 /// 关掉 stdin 之后等 jade 自己退出这么久，过了就结束它
@@ -274,6 +275,13 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Procs::default())
         .invoke_handler(tauri::generate_handler![jade_start, jade_send, jade_stop, initial_folder, open_file, read_image])
+        // 窗口先不显示（tauri.conf.json 的 visible: false），页面加载完再显示：WebView 准备好之前不出现一块白的，
+        // 一出现就是 index.html 里的启动画面
+        .on_page_load(|webview, payload| {
+            if payload.event() == PageLoadEvent::Finished {
+                let _ = webview.window().show();
+            }
+        })
         .build(tauri::generate_context!())
         .expect("error while building the jade desktop app");
     app.run(|app, event| {

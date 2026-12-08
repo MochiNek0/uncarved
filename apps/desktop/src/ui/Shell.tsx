@@ -1,6 +1,6 @@
 // 窗口的布局（照 deepseek-harness）：左边侧栏是"工作区 → 会话"，底部是设置；中间是对话（或轨迹）和输入框，底下是状态栏。
 // 侧栏可以收起（Ctrl+B）、拖宽窄；窄窗口里它是盖在上面的抽屉。
-// 一个工作区都没有时是欢迎页；选中的工作区的 jade 起不来、退出了时说明原因，可以重试。
+// 没选文件夹时中间是活跃度的方块图和最近的文件夹（Overview.tsx）；选中的工作区的 jade 起不来、退出了时说明原因，可以重试。
 // 模型和权限模式在输入框下面；子 Agent 的对话是只读的，标题栏上可以回到打开它的会话
 
 import { createEffect, createMemo, createSignal, For, type JSX, Match, on, onCleanup, Show, Switch } from "solid-js";
@@ -15,6 +15,7 @@ import { I } from "./icons.tsx";
 import { Review } from "./Review.tsx";
 import { narrow, prefs } from "../prefs.ts";
 import { Settings } from "./Settings.tsx";
+import { Overview } from "./Overview.tsx";
 import { Jobs } from "./Toolbar.tsx";
 import { Trace } from "./Trace.tsx";
 import { Txt } from "./Txt.tsx";
@@ -46,9 +47,8 @@ export function Shell(props: { app: App; host: Host }) {
   const session = () => (st.current ? st.sessions[st.current] : undefined);
   /** 右边的审阅开着：窗口按钮在它的标题栏上方，留出位置的是它 */
   const reviewing = () => !!st.review && st.review.session === st.current;
-  /** 没有会话开着时中间显示的工作区：选中的，没选时是用户目录（第一次用也直接能打字，不先要求选文件夹） */
-  const stageWs = () => st.selected ?? st.home;
-  const stage = () => (stageWs() ? st.workspaces[stageWs()!] : undefined);
+  /** 没有会话开着时中间显示的工作区：选中的；没选时是方块图 */
+  const stage = () => (st.selected ? st.workspaces[st.selected] : undefined);
   const [drawer, setDrawer] = createSignal(false);
   const side: Side = {
     shown: () => (narrow() ? drawer() : !prefs.sidebarCollapsed()),
@@ -89,9 +89,9 @@ export function Shell(props: { app: App; host: Host }) {
           fallback={
             <>
               <TopBar side={side} />
-              <Show when={stage()} fallback={<div class="empty" />}>
+              <Show when={stage()} fallback={<Overview app={a} choose={() => void choose()} />}>
                 {(w) => (
-                  <Show when={w().process !== "failed"} fallback={<Failure app={a} ws={stageWs()!} w={w()} />}>
+                  <Show when={w().process !== "failed"} fallback={<Failure app={a} ws={st.selected!} w={w()} />}>
                     <Empty app={a} w={w()} files={props.host.files} />
                   </Show>
                 )}
@@ -116,7 +116,7 @@ export function Shell(props: { app: App; host: Host }) {
       {/* 审阅跟着它的会话：看别的会话时收起来（还记着） */}
       <Show when={st.review && st.review.session === st.current ? st.review : undefined}>{(r) => <Review app={a} r={r()} openFile={props.host.openFile} />}</Show>
       <Show when={st.settings}>
-        <Settings app={a} addFolder={() => void choose()} />
+        <Settings app={a} />
       </Show>
       <Dialogs app={a} />
       <Toasts app={a} />
@@ -268,9 +268,9 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
     const here = props.app.currentWs();
     return here && !first.includes(here) && order().includes(here) ? [...first, here] : first;
   });
-  /** 新会话开在现在看的文件夹里；没有就是第一个 */
+  /** 新会话开在现在看的文件夹里；没选文件夹时先选一个 */
   const fresh = () => {
-    const ws = props.app.currentWs() ?? order()[0];
+    const ws = props.app.currentWs();
     if (ws) void props.app.newSession(ws);
     else props.choose();
   };
@@ -292,10 +292,11 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
   return (
     <aside class="sidebar" aria-hidden={!props.side.shown()}>
       <div class="brand" data-tauri-drag-region>
-        <img class="brand-logo" src={mascot} alt="" data-tauri-drag-region />
-        <span class="brand-name" data-tauri-drag-region>
-          Jade
-        </span>
+        {/* 点标志回到没选文件夹的页（方块图） */}
+        <button class="brand-home" title="Overview" onClick={() => props.app.showOverview()}>
+          <img class="brand-logo" src={mascot} alt="" />
+          <span class="brand-name">Jade</span>
+        </button>
         <span class="spacer" data-tauri-drag-region />
         <button class="icon-button" title="Hide the sidebar (Ctrl+B)" onClick={props.side.toggle}>
           <I.sidebar />

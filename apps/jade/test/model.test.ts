@@ -338,6 +338,35 @@ describe("/model", () => {
     }
   });
 
+  test("saveService keeps, sets or removes a model's price with its time-based rules; services gives it back; a bad price changes nothing", async () => {
+    const { host, models } = await setup();
+    try {
+      const b = (await models.services!()).find((s) => !s.current)!;
+      const save = (price?: unknown) => models.saveService!({ id: b.id, kind: "openai-compat", baseURL: "https://b.example/v1", models: [{ name: "m2", maxTokens: "64000", ...(price !== undefined ? { price: price as never } : {}) }] });
+      const priceOf = async () => (await models.services!()).find((s) => s.id === b.id)!.models[0]!.price;
+      // 峰谷价：夜里半价
+      const price = { currency: "CNY" as const, input: 2, output: 8, cacheRead: 0.5, rules: [{ times: [{ from: "00:30", to: "08:30" }], tz: "UTC+8", scale: 0.5 }] };
+      await save(price);
+      expect(await priceOf()).toEqual(price);
+      expect(models.price!("m2", new Date("2026-03-04T20:00:00Z"))).toMatchObject({ currency: "CNY", input: 1, output: 4, cacheRead: 0.25 });
+      expect(models.price!("m2", new Date("2026-03-04T04:00:00Z"))).toMatchObject({ currency: "CNY", input: 2, output: 8, cacheRead: 0.5 });
+      // 不给时沿用
+      await save();
+      expect(await priceOf()).toEqual(price);
+      // 写错的：什么都不改
+      await expect(save({ currency: "CNY", input: -1, output: 8 })).rejects.toThrow("m2: the price needs an input and an output price");
+      await expect(save({ currency: "EUR", input: 1, output: 8 })).rejects.toThrow("USD or CNY");
+      await expect(save({ ...price, rules: [{ times: [{ from: "25:00" }], scale: 0.5 }] })).rejects.toThrow("time-based price is not valid");
+      await expect(save({ ...price, rules: [{ days: [6] }] })).rejects.toThrow("needs a share of the base price or a price");
+      expect(await priceOf()).toEqual(price);
+      // null 删掉
+      await save(null);
+      expect(await priceOf()).toBeUndefined();
+    } finally {
+      await host.close();
+    }
+  });
+
   test("with no model configured yet, the first saved service is used", async () => {
     const { home, host, models } = await setup("");
     try {
@@ -1108,7 +1137,7 @@ describe("prices and service names in /model", () => {
       expect(m2.price).toEqual({ currency: "CNY", input: 2, output: 8, cacheRead: 0.5, rules: [{ times: [{ from: "00:30", to: "08:30" }], tz: "UTC+8", scale: 0.5 }] });
       // 设置没动
       expect(m2.settings).toEqual({ JADE_MAX_TOKENS: "64000" });
-      expect(models.price!("m2", new Date("2026-11-26T12:00:00+08:00"))).toEqual({ currency: "CNY", input: 2, output: 8, cacheRead: 0.5 });
+      expect(models.price!("m2", new Date("2026-11-26T12:00:00+08:00"))).toMatchObject({ currency: "CNY", input: 2, output: 8, cacheRead: 0.5 });
       expect(models.price!("m2", new Date("2026-11-26T01:00:00+08:00"))).toMatchObject({ currency: "CNY", input: 1, output: 4, cacheRead: 0.25 });
       expect(models.price!("m1", new Date())).toBeUndefined();
       // 主菜单里也看得到

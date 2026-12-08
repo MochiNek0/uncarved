@@ -39,6 +39,8 @@ import Plus from "lucide-solid/icons/plus";
 import Puzzle from "lucide-solid/icons/puzzle";
 import Rows3 from "lucide-solid/icons/rows-3";
 import ScrollText from "lucide-solid/icons/scroll-text";
+import Coins from "lucide-solid/icons/coins";
+import FolderOpen from "lucide-solid/icons/folder-open";
 import Search from "lucide-solid/icons/search";
 import Settings from "lucide-solid/icons/settings";
 import Shield from "lucide-solid/icons/shield";
@@ -117,4 +119,7 @@ export const I = {
   unified: make(Rows3),
   warning: make(TriangleAlert),
   wrap: make(WrapText),
+  plugin: make(Puzzle),
+  price: make(Coins),
+  folderOpen: make(FolderOpen),
 };

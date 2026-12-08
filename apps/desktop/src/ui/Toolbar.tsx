@@ -6,7 +6,8 @@ import { rankModels } from "../format.ts";
 import { I } from "./icons.tsx";
 import { Menu } from "./Menu.tsx";
 import { Txt } from "./Txt.tsx";
-import type { ModelOptions, Text } from "../protocol.ts";
+import type { ModelOptions, ModelPrice, Text } from "../protocol.ts";
+import { priceShort, priceSummary } from "../price.ts";
 
 /** 一行模型：分组（服务）、名字 */
 interface ModelRow {
@@ -35,12 +36,19 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
   let close = () => {};
   let search: HTMLInputElement | undefined;
 
+  /** 填了单价的模型（"服务\u0000模型" → 单价）：model/services 里的，和 catalog 的分组同名 */
+  const [prices, setPrices] = createSignal<Map<string, ModelPrice>>(new Map());
   const load = () => {
     setFailed(undefined);
     props.app
       .modelOptions(props.ws)
       .then(setOptions)
       .catch((e: unknown) => setFailed(e instanceof Error ? e.message : String(e)));
+    if (w()?.info?.services.models)
+      props.app
+        .modelServices(props.ws)
+        .then((list) => setPrices(new Map(list.flatMap((s) => s.models.flatMap((m) => (m.price ? [[`${s.label}\u0000${m.name}`, m.price] as const] : []))))))
+        .catch(() => {});
   };
   const rows = createMemo<ModelRow[]>(() => {
     const o = options();
@@ -248,6 +256,13 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
                               <span class="menu-text">{r.name}</span>
                               <Show when={effortOf(r) && r.effort}>
                                 <span class="hint">{r.effort}</span>
+                              </Show>
+                              <Show when={prices().get(key(r))}>
+                                {(p) => (
+                                  <span class="hint price-hint" title={`Per million tokens: ${priceSummary(p())}`}>
+                                    {priceShort(p())}
+                                  </span>
+                                )}
                               </Show>
                             </button>
                           )}

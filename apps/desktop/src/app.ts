@@ -7,7 +7,7 @@ import type { RpcHandler } from "@uncarved/jade-api/rpc";
 import { batch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { Connection, type Spawn } from "./jade.ts";
-import { type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type ModelOptions, type ModelService, type Opened, type ServiceEdit, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
+import { type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
 import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, putSteps, type SettingsPage } from "./store.ts";
 
 /** 打开会话、往上翻时一次取这么多项 */
@@ -262,20 +262,32 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   }
 
   /**
-   * 开始：用户加过的文件夹列出来，起最先要看的那个工作区的 jade（它顺便回答整个侧栏）。
-   * 一个都没有时在用户目录起一个（同 deepseek-harness 在用户目录起它的服务），侧栏照样列出索引里的会话；
-   * 它不选中、不算用户加的，闲够了照常结束
+   * 开始：用户加过的文件夹列出来。命令行给了文件夹时选中它；别的时候什么都不选（中间是活跃度的方块图），
+   * 只起一个 jade 回答侧栏和方块图：加过的第一个文件夹的，一个都没加过时用户目录的（不选中、不算用户加的），闲够了照常结束
    */
   async function boot(first?: string, home?: string) {
     const folders = storage?.folders() ?? [];
     for (const f of folders) ensureWorkspace(f, true);
     setState("folders", folders.map(keyOf));
     if (home) setState("home", ensureWorkspace(home, false));
-    const pick = first ?? folders[0];
+    const ws = first ? undefined : (state.folders[0] ?? state.home);
     // 侧栏等第一次的列表：这之前显示占位
-    if (pick || home) setState("listing", true);
-    const c = pick ? await addFolder(pick) : state.home ? await connect(state.home) : undefined;
+    if (first || ws) setState("listing", true);
+    const c = first ? await addFolder(first) : ws ? await connect(ws) : undefined;
     if (!c) setState("listing", false);
+    void loadActivity();
+  }
+
+  /** 空白页的方块图：每天发了多少条消息，问任意一个起着、能数的 jade（全部目录的） */
+  async function loadActivity() {
+    const found = [...conns].find(([k]) => state.workspaces[k]?.info?.services.activity);
+    if (!found) return;
+    try {
+      const { days } = await found[1].request<{ days: Record<string, number> }>("activity", {});
+      setState("activity", days);
+    } catch {
+      // 方块图照旧
+    }
   }
 
   /** 加一个文件夹（已经有的就是选中它），起它的 jade */
@@ -372,6 +384,13 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   const retry = (ws: string) => void connect(ws);
 
+  /** 回到没选文件夹的页（方块图）：开着的会话不关 */
+  const showOverview = () =>
+    update((a) => {
+      a.selected = undefined;
+      a.current = undefined;
+    });
+
   /** 插件清单变了（desktop.md 5.4）：问用户要不要接受 */
   async function adopt(ws: string, opened: Opened) {
     if (!opened.held) return;
@@ -404,7 +423,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   }
 
   /** 在一个工作区里开新会话（不给就是选中的那个） */
-  async function newSession(ws = state.selected ?? state.home): Promise<string | undefined> {
+  async function newSession(ws = state.selected): Promise<string | undefined> {
     if (!ws) return undefined;
     try {
       const opened = await request<Opened>(ws, "session/open");
@@ -538,9 +557,14 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
   }
 
-  /** 现在看的会话所在的工作区（没有会话时是选中的） */
-  /** 现在看的工作区：看着的会话的，或者选中的；都没有时是用户目录的 */
-  const currentWs = () => (state.current ? wsOf(state.current) : (state.selected ?? state.home));
+  /** 现在看的工作区：看着的会话的，或者选中的；都没有时 undefined（中间是方块图） */
+  const currentWs = () => (state.current ? wsOf(state.current) : state.selected);
+
+  /**
+   * 设置里问哪个 jade（模型、权限模式、插件是整个 JADE_HOME 的，哪个都一样）：现在看的；没有时用起着的任意一个，
+   * 都没起时用户目录的（设置页把它起起来）
+   */
+  const settingsWs = () => currentWs() ?? [...conns.keys()][0] ?? state.home;
 
   /** 模型选择器打开时取（available 要联网） */
   const modelOptions = (ws: string) => request<ModelOptions>(ws, "model/options");
@@ -621,6 +645,21 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       (r) => ({ models: r.models }),
       (e: unknown) => ({ error: message(e) }),
     );
+
+  // 设置里的"插件"页（desktop.md 5.3）：每个插件的状态，登记了设置的照着画；改不了时返回原因
+  const pluginList = (ws: string) => request<{ plugins: PluginInfo[] }>(ws, "plugins/list").then((r) => r.plugins);
+  const setPlugin = (ws: string, plugin: string, key: string, value: boolean | string) =>
+    request<{ message?: string; fields: SettingField[] }>(ws, "plugins/set", { plugin, key, value }).then(
+      (r) => r,
+      (e: unknown) => ({ error: message(e) }),
+    );
+  const runPlugin = (ws: string, plugin: string, key: string) => {
+    update((a) => void delete a.pluginProgress[plugin]);
+    return request<{ message?: string; fields: SettingField[] }>(ws, "plugins/run", { plugin, key }).then(
+      (r) => r,
+      (e: unknown) => ({ error: message(e) }),
+    ).finally(() => update((a) => void delete a.pluginProgress[plugin]));
+  };
 
   /** 打开设置，page 是哪一页；不给时停在上次那页 */
   const openSettings = (page?: SettingsPage) => setState("settings", page ?? state.settings ?? "general");
@@ -760,6 +799,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     deleteSession,
     deleteFolder,
     select,
+    showOverview,
     retry,
     newSession,
     openSession,
@@ -767,6 +807,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     watch,
     unwatch,
     currentWs,
+    settingsWs,
+    loadActivity,
+    pluginList,
+    setPlugin,
+    runPlugin,
     modelOptions,
     chooseModel,
     modelServices,

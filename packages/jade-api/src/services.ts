@@ -224,6 +224,8 @@ export interface ModelServiceModel {
   maxTokens?: string;
   /** 能不能看图片；没设时没有（按服务的默认） */
   vision?: boolean;
+  /** 用户填的单价；没填时没有 */
+  price?: ModelPrice;
 }
 
 /** saveService 的参数：id 是要改的服务，没有时新加一个 */
@@ -234,7 +236,46 @@ export interface ModelServiceEdit {
   baseURL?: string;
   /** 不给时沿用保存过的密钥；空字符串删掉 */
   apiKey?: string;
-  models: Omit<ModelServiceModel, "current">[];
+  /** price 不给时沿用保存过的单价，null 删掉 */
+  models: (Omit<ModelServiceModel, "current" | "price"> & { price?: ModelPrice | null })[];
+}
+
+/** 每百万 token 的单价的几项；规则里没写的项用基础价 */
+export interface PriceRates {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
+/** 一天里的一段 HH:MM：from 算在内、to 不算；from 比 to 晚时跨零点 */
+export interface PriceTimeRange {
+  from?: string;
+  to?: string;
+}
+
+/** 按时间的单价（峰谷价、周末价、限时折扣）：从上往下第一条符合的算数 */
+export interface PriceRule extends PriceRates {
+  /** 星期几，0 是周日 */
+  days?: number[];
+  times?: PriceTimeRange[];
+  /** 起止日期 YYYY-MM-DD，两头都算在内 */
+  since?: string;
+  until?: string;
+  /** IANA 时区或 UTC+8 这种写法；没有时用本机时区 */
+  tz?: string;
+  /** 基础价的倍数（50% 是 0.5）；有它时不看逐项的价格 */
+  scale?: number;
+}
+
+/** 模型的单价（存在 models.json 那个模型上）：每百万 token；cacheRead、cacheWrite 没有时按 input 算 */
+export interface ModelPrice {
+  currency: "USD" | "CNY";
+  input: number;
+  output: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  rules?: PriceRule[];
 }
 
 /** models@1 */
@@ -532,6 +573,43 @@ export interface Tools {
    * 其他工具（bash）只执行 approval@1 认定为只读的调用
    */
   list(): Tool[];
+}
+
+// ---------- settings@1（jade/settings） ----------
+
+/**
+ * 插件的设置在界面上的一项（桌面版设置里的"插件"页照着画，不认识具体插件）。key 在一个插件里唯一；
+ * disabled 是改不了的原因（例如这台机器不支持、被环境变量盖住）
+ */
+export type SettingField =
+  | { kind: "toggle"; key: string; label: string; hint?: string; value: boolean; disabled?: string }
+  | { kind: "choice"; key: string; label: string; hint?: string; value: string; options: { label: string; value: string; hint?: string }[]; disabled?: string }
+  /** secret：值不给出（value 是空的），saved 说有没有存着 */
+  | { kind: "text"; key: string; label: string; hint?: string; value: string; placeholder?: string; secret?: true; saved?: boolean; disabled?: string }
+  /** 一个按钮，按了调 run */
+  | { kind: "action"; key: string; label: string; hint?: string; button: string; disabled?: string }
+  /** 一段说明 */
+  | { kind: "note"; text: string; tone?: "ok" | "warn" | "error" };
+
+/** 一个插件的设置 */
+export interface SettingsPanel {
+  /** 标题，例如 "Prompt suggestions" */
+  title: string;
+  /** 一句话说它做什么 */
+  description?: string;
+  /** 现在的设置（每次打开设置页时取） */
+  fields(): SettingField[] | Promise<SettingField[]>;
+  /** 改一项（toggle 是 boolean，choice、text 是 string）：返回给人看的结果；值不对时抛出原因，什么都不改 */
+  set(key: string, value: boolean | string): Promise<string | void> | string | void;
+  /** 按了 action：progress 报进度；返回给人看的结果，失败时抛出原因 */
+  run?(key: string, opts: { signal: AbortSignal; progress(line: string): void }): Promise<string | void>;
+}
+
+/** settings@1：插件登记自己的设置，前端照着画。一个插件一份，再登记换掉旧的；调用方关闭时自动撤销 */
+export interface Settings {
+  register(panel: SettingsPanel): () => void;
+  /** 登记了的，按插件 id 排 */
+  list(): { plugin: string; panel: SettingsPanel }[];
 }
 
 // ---------- steer@1（jade/steer） ----------

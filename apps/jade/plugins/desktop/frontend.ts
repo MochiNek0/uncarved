@@ -12,7 +12,9 @@ import type { Frontend, OpenOptions, Session, SessionManager, StartedSession, Te
 import { errorText, type ImageInput, InputController } from "@uncarved/jade-api/frontend";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
 import { diffLines, unifiedPatch } from "@uncarved/jade-api/diff";
-import type { CardBlock, Commands, Completions, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
+import type { CardBlock, Commands, Completions, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Settings, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
+import type { Jade } from "@uncarved/jade-api";
+import { activity } from "./activity.ts";
 import { clean, hasText, type Item, Items, itemsOf, MAX_DETAILS } from "./items.ts";
 import { Trace, traceOf } from "./trace.ts";
 import { type UsageInfo, UsageMeter } from "./usage.ts";
@@ -32,6 +34,8 @@ export const NO_IMAGES = 1004;
 export const NO_CHANGES = 1005;
 /** model/choose 换不过去（配置用不了、思考力度不对）：message 是原因 */
 export const MODEL_FAILED = 1006;
+/** plugins/set、plugins/run 被插件拒绝或失败：message 是原因 */
+export const PLUGIN_FAILED = 1007;
 
 /** session/trace 最多回这么多步（最近的） */
 const MAX_TRACE = 5000;
@@ -40,8 +44,11 @@ const MAX_TRACE = 5000;
 const DELTA_FLUSH_MS = 30;
 /** session/items 一页最多这么多项 */
 const MAX_PAGE = 500;
-/** 窗口里有对应按钮、菜单的命令：commands/list 不列 */
-const WINDOW_HAS = new Set(["resume", "clear", "model", "mode"]);
+/**
+ * 窗口里有对应按钮、菜单、设置页的命令：commands/list 不列（打出来照样能用）。
+ * 侧栏和新会话、模型选择、权限模式、回复上的复制按钮、状态栏的花费、设置里的"插件"页
+ */
+const WINDOW_HAS = new Set(["resume", "clear", "model", "mode", "copy", "cost", "suggest", "computer", "search", "plugins"]);
 /** workspaces/list 默认每个目录给这么多个会话 */
 const WORKSPACE_SESSIONS = 30;
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -92,6 +99,10 @@ export interface DesktopServices {
   withdraw?: Withdraw;
   /** 同 modes：取的时候再取，desktop 的 process() 里还拿不到 */
   undo?: () => Undo | undefined;
+  /** 插件的设置（设置里的"插件"页）；取的时候再取 */
+  settings?: () => Settings | undefined;
+  /** 每个插件的状态（jade@1） */
+  jade?: Jade;
 }
 
 /** 一个会话发给外壳的对话：标签页里的会话，或者被 session/watch 的子会话 */
@@ -147,11 +158,14 @@ function serviceEdit(raw: unknown): ModelServiceEdit {
     if (typeof x.name !== "string") throw new RpcFailure(BAD_PARAMS, `every model needs a "name"`);
     if (x.vision !== undefined && typeof x.vision !== "boolean") throw new RpcFailure(BAD_PARAMS, `"vision" must be true or false`);
     for (const k of ["contextWindow", "maxTokens"]) if (x[k] !== undefined && typeof x[k] !== "string") throw new RpcFailure(BAD_PARAMS, `"${k}" must be a string`);
+    // price 的内容由 jade/models 检查
+    if (x.price !== undefined && x.price !== null && (typeof x.price !== "object" || Array.isArray(x.price))) throw new RpcFailure(BAD_PARAMS, `"price" must be an object or null`);
     return {
       name: x.name,
       ...(x.contextWindow !== undefined ? { contextWindow: x.contextWindow as string } : {}),
       ...(x.maxTokens !== undefined ? { maxTokens: x.maxTokens as string } : {}),
       ...(x.vision !== undefined ? { vision: x.vision as boolean } : {}),
+      ...(x.price !== undefined ? { price: x.price as NonNullable<ModelServiceEdit["models"][number]["price"]> } : {}),
     };
   });
   return { ...opt("id"), ...opt("name"), kind: o.kind, ...opt("baseURL"), ...opt("apiKey"), models };
@@ -190,6 +204,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
   const models = services.models?.();
   const modes = services.modes?.();
   const undo = services.undo?.();
+  const settings = services.settings?.();
   const stdin: NodeJS.ReadableStream = streams.io?.stdin ?? process.stdin;
   const stdout = streams.io?.stdout ?? process.stdout;
 
@@ -588,7 +603,43 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     return tab;
   };
 
-  async function handle(method: string, p: Record<string, unknown>, _signal: AbortSignal): Promise<unknown> {
+  /** 一个插件的设置：plugins/set、plugins/run 的 plugin 登记了的 */
+  const panelOf = (p: Record<string, unknown>) => {
+    const plugin = str(p, "plugin");
+    const found = settings?.list().find((x) => x.plugin === plugin);
+    if (!found) throw new RpcFailure(NOT_FOUND, `${plugin} has no settings`);
+    return found.panel;
+  };
+
+  /** plugins/list：每个插件（读不出清单的按目录名），有设置的带上标题、说明和现在的设置；一个插件的设置取不到时带上原因 */
+  async function pluginList() {
+    const panels = new Map((settings?.list() ?? []).map((x) => [x.plugin, x.panel]));
+    return Promise.all(
+      (services.jade?.plugins() ?? []).map(async (x) => {
+        const panel = x.id ? panels.get(x.id) : undefined;
+        let fields: Awaited<ReturnType<NonNullable<typeof panel>["fields"]>> | undefined;
+        let error: string | undefined;
+        if (panel) {
+          try {
+            fields = await panel.fields();
+          } catch (e) {
+            error = errorText(e);
+          }
+        }
+        return {
+          ...(x.id ? { id: x.id } : {}),
+          ...(x.version ? { version: x.version } : {}),
+          layer: x.layer,
+          dir: x.dir,
+          state: x.state,
+          ...(x.reason ? { reason: x.reason } : {}),
+          ...(panel ? { settings: { title: panel.title, ...(panel.description ? { description: panel.description } : {}), fields: fields ?? [], actions: panel.run !== undefined, ...(error ? { error } : {}) } } : {}),
+        };
+      }),
+    );
+  }
+
+  async function handle(method: string, p: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
     switch (method) {
       case "initialize": {
         if (initialized) throw new RpcFailure(BAD_PARAMS, "already initialized");
@@ -604,7 +655,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           ...(branch ? { branch } : {}),
           ...(current ? { model: modelInfo(current) } : {}),
           ...(modes ? { mode: modes.current() } : {}),
-          services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined, models: models?.saveService !== undefined },
+          services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined, models: models?.saveService !== undefined, activity: true, plugins: services.jade !== undefined },
         };
       }
 
@@ -619,6 +670,35 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         };
         const workspaces = (await index.all()).map((w) => ({ cwd: w.cwd, sessions: w.sessions.slice(0, limitOf(w.cwd)), more: w.sessions.length > limitOf(w.cwd) }));
         return { workspaces };
+      }
+      // 空白页的方块图：每天发了多少条消息（全部目录的）
+      case "activity":
+        return { days: await activity(home) };
+      // 设置里的"插件"页：每个插件的状态，登记了设置（settings@1）的带上它的设置
+      case "plugins/list":
+        return { plugins: await pluginList() };
+      case "plugins/set": {
+        const panel = panelOf(p);
+        const key = str(p, "key");
+        if (typeof p.value !== "boolean" && typeof p.value !== "string") throw new RpcFailure(BAD_PARAMS, `"value" must be a boolean or a string`);
+        try {
+          const message = await panel.set(key, p.value);
+          return { ...(message ? { message } : {}), fields: await panel.fields() };
+        } catch (e) {
+          throw new RpcFailure(PLUGIN_FAILED, errorText(e));
+        }
+      }
+      case "plugins/run": {
+        const panel = panelOf(p);
+        const plugin = str(p, "plugin");
+        const key = str(p, "key");
+        if (!panel.run) throw new RpcFailure(NOT_FOUND, `${plugin} has no actions`);
+        try {
+          const message = await panel.run(key, { signal, progress: (line) => rpc.notify("plugins/progress", { plugin, key, line: clean(line) }) });
+          return { ...(message ? { message } : {}), fields: await panel.fields() };
+        } catch (e) {
+          throw new RpcFailure(PLUGIN_FAILED, errorText(e));
+        }
       }
       // 删掉会话（侧栏）：日志连同子 Agent 的会话，删了恢复不了。开着的（这个 jade 的标签页里、别的 jade 里）不删，外壳先关掉自己开着的
       case "session/delete": {
