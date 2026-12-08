@@ -3831,6 +3831,24 @@ button.switch.on .switch-knob {
 .heatmap-cell.future {
   visibility: hidden;
 }
+/* 格子旁的气泡（位置由 Overview 算，贴着窗口边时往里挪）：fixed，不被横向滚动的容器裁掉；样子同 .picks */
+.heatmap-tip {
+  position: fixed;
+  padding: 6px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.15);
+  font-size: var(--text-xs);
+  color: var(--fg-dim);
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 100;
+}
+.heatmap-tip b {
+  color: var(--fg);
+  font-weight: 600;
+}
 .heatmap-foot {
   display: flex;
   align-items: center;

@@ -1,7 +1,7 @@
 // 没选文件夹时中间的页：活跃度的方块图（同 GitHub 的提交图：一列一周，一格一天，颜色越深那天发的消息越多），
 // 几个数字，和最近用过的文件夹；选一个文件夹（或加一个）之后才有输入框。数据来自 jade 的 activity（全部目录的会话日志）
 
-import { createMemo, For, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onMount, Show } from "solid-js";
 import type { App } from "../app.ts";
 import { ago } from "../format.ts";
 import { heatmap, stats } from "../activity.ts";
@@ -36,6 +36,17 @@ export function Overview(props: { app: App; choose: () => void }) {
       .map((k) => ({ key: k, w: st.workspaces[k]! }))
       .slice(0, RECENT),
   );
+  const [tip, setTip] = createSignal<{ count: string; date: string; x: number; y: number; bottom: number }>();
+  /** 气泡放在格子上方居中；碰到窗口左右边就往里挪，上面放不下就放到格子下面 */
+  const placeTip = (el: HTMLDivElement) => {
+    const t = tip();
+    if (!t) return;
+    const gap = 6;
+    const w = el.offsetWidth;
+    const h = el.offsetHeight;
+    el.style.left = `${Math.max(gap, Math.min(t.x - w / 2, window.innerWidth - w - gap))}px`;
+    el.style.top = `${t.y - h - gap >= gap ? t.y - h - gap : t.bottom + gap}px`;
+  };
   let scroller: HTMLDivElement | undefined;
   // 窄的时候方块图横着滚：先停在最右边（最近的几周）
   onMount(() => requestAnimationFrame(() => scroller && (scroller.scrollLeft = scroller.scrollWidth)));
@@ -79,7 +90,12 @@ export function Overview(props: { app: App; choose: () => void }) {
                       {(c) => (
                         <span
                           class={`heatmap-cell l${c.level} ${c.future ? "future" : ""}`}
-                          title={c.future ? undefined : `${c.count ? plural(c.count, "message") : "No messages"} on ${longDate(c.date)}`}
+                          onMouseEnter={(e) => {
+                            if (c.future) return;
+                            const r = e.currentTarget.getBoundingClientRect();
+                            setTip({ count: c.count ? plural(c.count, "message") : "No messages", date: longDate(c.date), x: r.left + r.width / 2, y: r.top, bottom: r.bottom });
+                          }}
+                          onMouseLeave={() => setTip()}
                         />
                       )}
                     </For>
@@ -88,6 +104,17 @@ export function Overview(props: { app: App; choose: () => void }) {
               </For>
             </div>
           </div>
+          {/* 原生 title 的提示框出在鼠标正下方，会被指针挡住：自己画一个，放在格子上方 */}
+          <Show when={tip()}>
+            {(t) => (
+              <div
+                class="heatmap-tip"
+                ref={(el) => createEffect(() => (t(), placeTip(el)))}
+              >
+                <b>{t().count}</b> on {t().date}
+              </div>
+            )}
+          </Show>
           <div class="heatmap-foot">
             <div class="overview-stats">
               <span>
