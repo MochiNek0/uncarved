@@ -429,7 +429,8 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     let ready = false;
     const w: Watch = {
       id,
-      items: new Items({ ...options, emit: (op, item) => ready && send(w, op, item) }),
+      // 读日志时的图片不解码（那时的项不发，session/items 另算）；之后发出去的项再解，也包括读日志时放进来、后来更新的
+      items: new Items({ ...options, lazy: true, emit: (op, item) => ready && send(w, op, withThumbs(item)) }),
       delta: undefined,
       timer: undefined,
       usage: new UsageMeter(),

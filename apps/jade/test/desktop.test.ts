@@ -415,6 +415,32 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
+  test("a watched sub-agent's images are thumbnails both on the page read from its log and on items that come later", async () => {
+    const d = await desktop(
+      [{ tool: { name: "task", input: { description: "look", prompt: "[child] look" } } }, { say: "done" }],
+      [{ tool: { name: "read_file", input: { path: "a.png" } } }, { tool: { name: "read_file", input: { path: "b.png" } }, delay: 1500 }, { say: "found" }],
+    );
+    for (const [name, width] of [["a.png", 300], ["b.png", 500]] as const) {
+      const png = new PNG({ width, height: 100 });
+      png.data.fill(120);
+      await writeFile(path.join(d.cwd, name), PNG.sync.write(png));
+    }
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "delegate" });
+    await d.next(() => d.items(s).some((i) => i.kind === "tool" && i.child));
+    const child = d.items(s).find((i) => i.kind === "tool").child as string;
+    // a.png 已经读了、b.png 还在等：a 在从日志读的那一页里，b 经通知来
+    await new Promise((r) => setTimeout(r, 700));
+    const first = await d.call("session/watch", { session: child });
+    expect(first.items.find((i: { kind: string }) => i.kind === "tool")).toMatchObject({ state: "done", card: [{ type: "image", width: 300, ref: expect.stringMatching(/^data:image\/png;base64,/) }] });
+    const b = () => d.items(child).find((i) => i.kind === "tool" && i.state === "done" && i.card?.[0]?.width === 500);
+    await d.next(() => !!b());
+    expect(b().card[0].ref).toMatch(/^data:image\/png;base64,/);
+    await d.turnEnded(s);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
   test("activity counts the user's messages per day across sessions, not a sub-agent's, and picks up new ones", async () => {
     const d = await desktop([{ say: "one" }, { say: "two" }]);
     // 子 Agent 的会话（session.started 带 parent）和别的种类的输入不算
