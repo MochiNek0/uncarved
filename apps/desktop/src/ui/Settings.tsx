@@ -164,6 +164,9 @@ export function Settings(props: { app: App }) {
                 >
                   <Toggle checked={!prefs.sidebarCollapsed()} label="Show the sidebar" onChange={(v) => prefs.setSidebarCollapsed(!v)} />
                 </Row>
+                <Row title="Hide from screen capture" hint="Computer use can't see or click this window. Screenshots and screen sharing don't show it either; turn it off to capture it.">
+                  <Toggle checked={prefs.hideFromCapture()} label="Hide from screen capture" onChange={(v) => prefs.setHideFromCapture(v)} />
+                </Row>
               </div>
             </section>
           </Show>

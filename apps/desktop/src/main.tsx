@@ -9,6 +9,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { createEffect, createRoot } from "solid-js";
 import { render } from "solid-js/web";
 import { createApp, type Storage } from "./app.ts";
+import { prefs } from "./prefs.ts";
 import { autoHideScrollbars } from "./scrollbars.ts";
 import { tauriSpawn } from "./tauri.ts";
 import { base64 } from "./ui/Composer.tsx";
@@ -91,6 +92,11 @@ const hideSplash = () => {
   setTimeout(() => el.remove(), 300);
 };
 setTimeout(hideSplash, SPLASH_MS);
+
+// 排除在截图之外：tauri.conf.json 里默认开着（窗口一出现就是），设置里关了时这里关掉
+createRoot(() =>
+  createEffect(() => void invoke("plugin:window|set_content_protected", { label: "main", value: prefs.hideFromCapture() }).catch(() => {})),
+);
 
 const first = (await invoke<string | null>("initial_folder").catch(() => null)) ?? undefined;
 const home = await homeDir().catch(() => undefined);

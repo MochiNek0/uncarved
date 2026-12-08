@@ -286,7 +286,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 ## 10. 和 computer use 的关系
 
-- 窗口要排除在截图之外（Windows：`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`；mac：`NSWindow.sharingType = .none`），否则模型会看见并去点 jade 自己。这是外壳的事，不在协议里。
+- 窗口要排除在截图之外（Windows：`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`；mac：`NSWindow.sharingType = .none`），否则模型会看见并去点 jade 自己。这是外壳的事，不在协议里。已做（6e，第 13 节）：Tauri 窗口的 `contentProtected`，设置里能关。
 - 命令行里的 jade 和桌面版同时运行时会争浏览器扩展的端口（47615）；现有的 30 s 重试已经能处理，不另加协议。
 
 ## 11. 实现顺序
@@ -296,7 +296,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 3. 卡片（4.3）：jade-api 给 `ToolRenderer.result` 和 `EventRenderer.render` 的返回值加 `card`；`jade/desktop` 发 `card`、做 16 KB 的省略和 `item/details` 的完整块；内置插件的渲染器逐个加块（先 写文件 → shell → read/grep → 截图）。终端界面的测试不变。**已做**：写文件给 `diff`，`bash` 给 `terminal`，`read_file`、`grep`、`glob` 给 `code`，`web_fetch` 给 `markdown`，`todo_write` 给 `table`；结果里的图片由 `jade/desktop` 统一出 `image` 块（第 13 节）。测试 `test/desktop-items.test.ts`、`renderers-fs`、`renderers-shell`、`todo`、`web`、`desktop.test.ts`。
 4. 协议补齐：`workspaces/list`、`session/watch`、`images`（连同 `InputController.submit` 的图片参数）、`model/*`、`mode/*`、`session/attention`、`print` 的 `after`。**已做**（第 13 节）。
 5. 本轮改动（5.5）：`jade/undo` 存 after 的内容、`undo@1` 加 `changes`、`diff`；`turn` 项带 `changes`、`turn/diff`。**已做**（第 13 节）。测试 `test/undo.test.ts`、`desktop.test.ts`。
-6. 外壳（Tauri）：单会话能对话、能审批、卡片 → 多工作区侧栏和进程管理（2.2）→ 本轮改动和 diff 审阅 → 模型和模式切换、附件、子 Agent → 截图排除、打包。分成 6a–6e。**6a 已做**（`apps/desktop`，第 13 节）：一个文件夹一个 jade、对话和流式输出、审批和输入的对话框、全部卡片的块、展开取 `item/details`、会话列表、恢复和往上翻页、状态栏、提示；测试 `apps/desktop/test`。**6b 已做**：侧栏按工作区列会话（用户加的文件夹加上索引里的目录），每个工作区按需起自己的 jade，闲了结束，加、拿掉文件夹，记住加过的文件夹。**6c 已做**："改了 N 个文件"的卡片点一行打开右侧的 diff 审阅（文件选择、unified / 并排、换行、用默认程序打开）。**6d 已做**：标题栏上的模型选择器和权限模式，图片附件（粘贴、选、拖进来）和拖进来的文件插入 `@路径`，"/" 的命令列表和补全（`completions@1`），插件的键，状态栏上的后台任务，子 Agent 的对话（只读）；窗口里的图标统一用 Lucide。
+6. 外壳（Tauri）：单会话能对话、能审批、卡片 → 多工作区侧栏和进程管理（2.2）→ 本轮改动和 diff 审阅 → 模型和模式切换、附件、子 Agent → 截图排除、打包。分成 6a–6e。**6a 已做**（`apps/desktop`，第 13 节）：一个文件夹一个 jade、对话和流式输出、审批和输入的对话框、全部卡片的块、展开取 `item/details`、会话列表、恢复和往上翻页、状态栏、提示；测试 `apps/desktop/test`。**6b 已做**：侧栏按工作区列会话（用户加的文件夹加上索引里的目录），每个工作区按需起自己的 jade，闲了结束，加、拿掉文件夹，记住加过的文件夹。**6c 已做**："改了 N 个文件"的卡片点一行打开右侧的 diff 审阅（文件选择、unified / 并排、换行、用默认程序打开）。**6d 已做**：标题栏上的模型选择器和权限模式，图片附件（粘贴、选、拖进来）和拖进来的文件插入 `@路径`，"/" 的命令列表和补全（`completions@1`），插件的键，状态栏上的后台任务，子 Agent 的对话（只读）；窗口里的图标统一用 Lucide。**6e 已做**：窗口排除在截图之外（设置里能关），NSIS 安装包 1.25 MB（第 13 节）。
 7. 内存基准：开一个工作区一个会话跑 N 轮，再开到三个工作区，采样外壳（含 WebView2 的全部进程）和每个 jade 进程的常驻内存，记进 `apps/jade/docs/benchmarks.md`，对照 G4。
 
 ## 12. 待定
@@ -361,3 +361,4 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **对话里的过程收成一组（`src/steps.ts`）：** 连着的工具调用、思考、插件事件是一组，平时只有一行：几次工具调用，后面按工具名、插件名计数（外壳不认识工具，只数名字）；点开是一行一步，不带框，用正文字体，成功的一步不写结果、对勾是灰的，点一行展开它的块。正在跑时摘要转圈，下面是当前那一步。要人看的工具项（等审批、出错、被拒、`card` 里有 `diff`）不收进组，照旧是卡片，把组断开；只有一步的不成组。4.3 的"正在运行的卡片展开"只对这些卡片：组里正在跑的那一步不自己展开。同时样式定了刻度：字号 12、13、正文、16 四档，圆角 6、10、14 三档，间距只用 2、4、6、8、12、16、20、24（`styles.css` 的 `:root`）。
 - **状态栏不重复权限模式，空会话不留白：** `jade/desktop` 不转发 `jade/modes` 的状态段（`ui.ts` 的 `WINDOW_SHOWS`）：输入框下面有权限模式的菜单，状态栏上再写一遍 `auto (shift+tab)`，还是警告的黄色，像出了问题。刚开的会话里还什么都没有时（没在加载、没在跑、没有项），中间和没开会话时一样是吉祥物、问句和输入框，不是一大片空白下面一个输入框。另外侧栏的文件夹名从 600 降到 500、会话标题不再是灰的；空白页的宽度和对话一栏一样（860），方块图放得下，不出横向滚动条；"Folders" 卡片里的列表不再套一层框。
 - **配色、滚动条、出错的一步、对话框、侧栏间距：** 颜色从吉祥物取：强调色亮色 `#009861`、暗色 `#34cf8e`（暗色里强调色和红色上面的字是深色，`--on-accent`、`--on-error`），中性色更干净，红和黄更亮；启动画面跟着换。滚动条平时不画：滚动的元素加 `.scrolling`（`src/scrollbars.ts`），停下 1 秒去掉；只去掉类时 WebView2 不重画，所以顺手把 overflow 换一下逼它重建。出错、被拒的工具项不收进组，也不是卡片，是一行红字，点开看问题。jade 问的选择、输入和删除确认是同一种对话框（大圆角、标题 16、选项是没框的行）。侧栏的文件夹和会话都是 32 高，会话标题和文件夹名左边对齐，开着的会话前面的点平时是强调色。概览的文件夹行指上去时是直角，只有卡片的底角是圆的。
+- **截图排除和打包（6e）：** 窗口排除在截图之外用 Tauri 窗口的 `contentProtected`（Windows 上 tao 调 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`），`tauri.conf.json` 里默认开着，窗口一出现就是排除的。它也让用户自己的截图、录屏、共享屏幕看不见这个窗口，所以设置的 General 里有一项 "Hide from screen capture"（默认开，记在 `jade.prefs` 的 `hideFromCapture`），关了马上调 window 插件的 `set_content_protected`（`main.tsx`，权限 `core:window:allow-set-content-protected`）。打包照第 2.3 节不带 Node：`bunx tauri build` 出 NSIS 安装包，`Jade_0.1.0_x64-setup.exe` 1.25 MB、`jade-desktop.exe` 3.5 MB（G4 要 < 10 MB），装好的程序照旧在 PATH 里找 `jade`，版本不对由握手的 `protocol` 提示。没做签名和自动更新。

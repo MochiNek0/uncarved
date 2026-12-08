@@ -1,4 +1,4 @@
-// 窗口自己的设置：主题、字号、侧栏收没收起和宽度。记在 localStorage，改了马上用到 <html> 上。
+// 窗口自己的设置：主题、字号、侧栏收没收起和宽度，窗口要不要排除在截图之外（main.tsx 交给 Tauri）。记在 localStorage，改了马上用到 <html> 上。
 // 这些只关窗口的样子，和 jade 无关（模型、权限模式是 jade 的，在设置里经协议改）
 
 import { createEffect, createRoot, createSignal } from "solid-js";
@@ -21,9 +21,11 @@ interface Saved {
   /** 右边的改动栏开着没有、多宽 */
   reviewOpen: boolean;
   reviewWidth: number;
+  /** 窗口不出现在截图、录屏、共享屏幕里（computer use 的截图看不见 jade 自己，desktop.md 10） */
+  hideFromCapture: boolean;
 }
 
-const DEFAULTS: Saved = { theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520 };
+const DEFAULTS: Saved = { theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520, hideFromCapture: true };
 
 function load(): Saved {
   try {
@@ -66,6 +68,8 @@ export const prefs = createRoot(() => {
     reviewWidth: () => Math.min(REVIEW_MAX, Math.max(REVIEW_MIN, saved().reviewWidth)),
     setReviewOpen: (reviewOpen: boolean) => set({ reviewOpen }),
     setReviewWidth: (w: number) => set({ reviewWidth: Math.round(Math.min(REVIEW_MAX, Math.max(REVIEW_MIN, w))) }),
+    hideFromCapture: () => saved().hideFromCapture,
+    setHideFromCapture: (hideFromCapture: boolean) => set({ hideFromCapture }),
   };
 });
 

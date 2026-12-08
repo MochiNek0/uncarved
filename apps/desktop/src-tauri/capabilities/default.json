@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window: the app's own commands, the folder picker, and its own title bar (minimize, maximize, close, dragging)",
+  "description": "The main window: the app's own commands, the folder picker, and its own title bar (minimize, maximize, close, dragging), and hiding the window from screen capture",
   "windows": ["main"],
   "permissions": [
     "core:default",
@@ -10,6 +10,7 @@
     "core:window:allow-toggle-maximize",
     "core:window:allow-internal-toggle-maximize",
     "core:window:allow-close",
-    "core:window:allow-start-dragging"
+    "core:window:allow-start-dragging",
+    "core:window:allow-set-content-protected"
   ]
 }
