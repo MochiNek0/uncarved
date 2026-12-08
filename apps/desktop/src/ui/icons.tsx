@@ -16,7 +16,6 @@ import ChevronRight from "lucide-solid/icons/chevron-right";
 import CircleAlert from "lucide-solid/icons/circle-exclamation-point";
 import CircleQuestionMark from "lucide-solid/icons/circle-question-mark";
 import CircleX from "lucide-solid/icons/circle-x";
-import Columns2 from "lucide-solid/icons/columns-2";
 import Copy from "lucide-solid/icons/copy";
 import Cpu from "lucide-solid/icons/cpu";
 import Download from "lucide-solid/icons/download";
@@ -33,11 +32,13 @@ import MessageSquare from "lucide-solid/icons/message-square";
 import Minus from "lucide-solid/icons/minus";
 import Monitor from "lucide-solid/icons/monitor";
 import Moon from "lucide-solid/icons/moon";
+import FileDiff from "lucide-solid/icons/file-diff";
 import PanelLeft from "lucide-solid/icons/panel-left";
+import PanelRight from "lucide-solid/icons/panel-right";
 import Paperclip from "lucide-solid/icons/paperclip";
 import Plus from "lucide-solid/icons/plus";
 import Puzzle from "lucide-solid/icons/puzzle";
-import Rows3 from "lucide-solid/icons/rows-3";
+import WrapText from "lucide-solid/icons/text-wrap";
 import ScrollText from "lucide-solid/icons/scroll-text";
 import Coins from "lucide-solid/icons/coins";
 import FolderOpen from "lucide-solid/icons/folder-open";
@@ -50,7 +51,6 @@ import Sun from "lucide-solid/icons/sun";
 import Trash2 from "lucide-solid/icons/trash";
 import TriangleAlert from "lucide-solid/icons/triangle-exclamation-point";
 import User from "lucide-solid/icons/user";
-import WrapText from "lucide-solid/icons/text-wrap";
 import Wrench from "lucide-solid/icons/wrench";
 import X from "lucide-solid/icons/x";
 import type { JSX } from "solid-js";
@@ -80,6 +80,9 @@ export const I = {
   prompt: make(ScrollText),
   settings: make(Settings),
   sidebar: make(PanelLeft),
+  /** 右边的改动（diff 审阅） */
+  changes: make(PanelRight),
+  diff: make(FileDiff),
   thinking: make(Brain),
   tool: make(Wrench),
   trace: make(Activity),
@@ -109,16 +112,14 @@ export const I = {
   new: make(Plus),
   open: make(ExternalLink),
   send: make(ArrowUp),
-  split: make(Columns2),
   stop: make(Square),
   /** 自己画的标题栏：最小化、最大化、还原 */
   minimize: make(Minus),
   maximize: make(Square),
   restore: make(Copy),
   subagent: make(Bot),
-  unified: make(Rows3),
-  warning: make(TriangleAlert),
   wrap: make(WrapText),
+  warning: make(TriangleAlert),
   plugin: make(Puzzle),
   price: make(Coins),
   folderOpen: make(FolderOpen),

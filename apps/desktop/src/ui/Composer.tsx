@@ -227,8 +227,16 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     });
   };
 
+  /** 插件给的建议（jade/suggest 的 draft/hint）：输入框空着、没在跑时显示，Tab 或 → 接受（和终端里一样） */
+  const hinting = () => !!props.s?.hint && !props.s.busy && text() === "" && !images().length;
+
   const onKey = (e: KeyboardEvent) => {
     if (e.isComposing) return;
+    if (((e.key === "Tab" && !e.shiftKey) || e.key === "ArrowRight") && hinting()) {
+      e.preventDefault();
+      set(props.s!.hint!);
+      return;
+    }
     const list = picks();
     if (list.length) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -258,7 +266,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   const track = (e: { currentTarget: HTMLTextAreaElement }) => setCursor(e.currentTarget.selectionStart ?? 0);
 
   const placeholder = () => {
-    if (props.s?.hint) return props.s.hint;
+    if (hinting()) return props.s!.hint!;
     const extra = (w()?.completions ?? []).map((c) => `${c.trigger} for ${c.label}`).join(", ");
     return `Ask jade to do something. / for commands${extra ? `, ${extra}` : ""}`;
   };
@@ -315,6 +323,11 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
               )}
             </For>
           </div>
+        </Show>
+        <Show when={hinting()}>
+          <span class="hint-keys t-dim">
+            <kbd>Tab</kbd> to accept
+          </span>
         </Show>
         <textarea ref={area} rows={3} value={text()} placeholder={placeholder()} onInput={(e) => (set(e.currentTarget.value, e.currentTarget.selectionStart ?? 0), track(e))} onKeyDown={onKey} onKeyUp={track} onClick={track} onPaste={onPaste} />
         <div class="input-actions">

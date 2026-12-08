@@ -1,8 +1,10 @@
-// 右侧的 diff 审阅（desktop.md 5.5）：一轮改了的文件，选一个看它这一轮的 diff（turn/diff，一个一个地取）。
+// 右边的改动栏（desktop.md 5.5）：和侧栏一样用标题栏的按钮开关、拖左边缘改宽窄。
+// 上面是一轮改了的文件，选一个，下面看它这一轮的 diff（turn/diff，一个一个地取）；没打开过改动时是空的。
 // unified / 并排、换行开关在窗口开着时一直记着；"打开"用系统的默认程序（外壳的事，Tauri 一侧做）
 
 import { createSignal, For, Match, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
+import { prefs } from "../prefs.ts";
 import type { Review as ReviewState } from "../store.ts";
 import { Diff } from "./Blocks.tsx";
 import { I } from "./icons.tsx";
@@ -10,7 +12,59 @@ import { I } from "./icons.tsx";
 const [split, setSplit] = createSignal(false);
 const [wrap, setWrap] = createSignal(false);
 
-export function Review(props: { app: App; r: ReviewState; openFile: (cwd: string, path: string) => Promise<void> }) {
+const STATUS = { added: "A", deleted: "D", modified: "M" } as const;
+
+/** 路径拆成目录和文件名：文件名是重点，目录淡一些 */
+const parts = (path: string) => {
+  const i = path.lastIndexOf("/");
+  return { dir: i >= 0 ? path.slice(0, i + 1) : "", name: path.slice(i + 1) };
+};
+
+export function Review(props: { app: App; r?: ReviewState; openFile: (cwd: string, path: string) => Promise<void>; onClose: () => void }) {
+  const a = props.app;
+  // 拖左边缘改宽窄
+  const resize = (e: PointerEvent) => {
+    e.preventDefault();
+    const start = e.clientX;
+    const width = prefs.reviewWidth();
+    const move = (m: PointerEvent) => prefs.setReviewWidth(width - (m.clientX - start));
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      document.body.classList.remove("resizing");
+    };
+    document.body.classList.add("resizing");
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+  return (
+    <aside class="review" style={{ width: `${prefs.reviewWidth()}px` }}>
+      <div class="resize-handle left" onPointerDown={resize} title="Drag to resize" />
+      <div class="review-top">
+        <span class="review-title">Changes</span>
+        <Show when={props.r}>{(r) => <span class="t-dim review-count">{r().changes.length} file{r().changes.length === 1 ? "" : "s"}</span>}</Show>
+        <span class="spacer" />
+        <button class="icon-button" onClick={props.onClose} title="Hide changes">
+          <I.close />
+        </button>
+      </div>
+      <Show
+        when={props.r}
+        fallback={
+          <div class="review-empty">
+            <I.diff size={28} />
+            <p>No changes open</p>
+            <p class="t-dim">Click a changed file under a turn in the conversation to see its diff here.</p>
+          </div>
+        }
+      >
+        {(r) => <Changes app={a} r={r()} openFile={props.openFile} />}
+      </Show>
+    </aside>
+  );
+}
+
+function Changes(props: { app: App; r: ReviewState; openFile: (cwd: string, path: string) => Promise<void> }) {
   const a = props.app;
   const change = () => props.r.changes.find((f) => f.path === props.r.path);
   const file = () => props.r.files[props.r.path];
@@ -23,34 +77,40 @@ export function Review(props: { app: App; r: ReviewState; openFile: (cwd: string
     if (dir) props.openFile(dir, props.r.path).catch((e: unknown) => a.toast(e instanceof Error ? e.message : String(e)));
   };
   return (
-    <aside class="review">
-      <div class="review-head">
-        <select value={props.r.path} onChange={(e) => void a.reviewFile(e.currentTarget.value)} title="Files this turn changed">
-          <For each={props.r.changes}>
-            {(f) => (
-              <option value={f.path}>
-                {f.status === "added" ? "A" : f.status === "deleted" ? "D" : "M"} {f.path} (+{f.added} -{f.removed})
-              </option>
-            )}
-          </For>
-        </select>
-        <div class="segmented">
+    <>
+      <div class="review-files">
+        <For each={props.r.changes}>
+          {(f) => (
+            <button class={`review-file ${f.path === props.r.path ? "on" : ""}`} title={f.path} onClick={() => void a.reviewFile(f.path)}>
+              <span class={`file-status st-${f.status}`}>{STATUS[f.status]}</span>
+              <span class="file-path">
+                <span class="file-name">{parts(f.path).name}</span>
+                <span class="file-dir">{parts(f.path).dir}</span>
+              </span>
+              <span class="file-num add">+{f.added}</span>
+              <span class="file-num del">-{f.removed}</span>
+            </button>
+          )}
+        </For>
+      </div>
+      <div class="review-bar">
+        <span class="review-path" title={props.r.path}>
+          {parts(props.r.path).name}
+        </span>
+        <span class="spacer" />
+        <div class="segmented small">
           <button class={split() ? "" : "on"} onClick={() => setSplit(false)} title="Unified">
-            <I.unified /> Unified
+            Unified
           </button>
           <button class={split() ? "on" : ""} onClick={() => setSplit(true)} title="Side by side">
-            <I.split /> Split
+            Split
           </button>
         </div>
-        <label class="toggle" title="Wrap long lines">
-          <input type="checkbox" checked={wrap()} onChange={(e) => setWrap(e.currentTarget.checked)} />
-          <I.wrap /> Wrap
-        </label>
-        <button onClick={open} disabled={change()?.status === "deleted"} title="Open with the default program">
-          <I.open /> Open
+        <button class={`icon-button ${wrap() ? "on" : ""}`} onClick={() => setWrap(!wrap())} title={wrap() ? "Don't wrap long lines" : "Wrap long lines"} aria-pressed={wrap()}>
+          <I.wrap size={14} />
         </button>
-        <button class="icon-button" onClick={() => a.closeReview()} title="Close">
-          <I.close />
+        <button class="icon-button" onClick={open} disabled={change()?.status === "deleted"} title="Open with the default program">
+          <I.open size={14} />
         </button>
       </div>
       <div class="review-body">
@@ -77,6 +137,6 @@ export function Review(props: { app: App; r: ReviewState; openFile: (cwd: string
           </Match>
         </Switch>
       </div>
-    </aside>
+    </>
   );
 }

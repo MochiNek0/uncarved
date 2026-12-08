@@ -10,15 +10,20 @@ const KEY = "jade.prefs";
 const FONT_PX: Record<FontSize, number> = { small: 13, default: 14, large: 15.5 };
 export const SIDEBAR_MIN = 200;
 export const SIDEBAR_MAX = 420;
+export const REVIEW_MIN = 320;
+export const REVIEW_MAX = 960;
 
 interface Saved {
   theme: Theme;
   fontSize: FontSize;
   sidebarCollapsed: boolean;
   sidebarWidth: number;
+  /** 右边的改动栏开着没有、多宽 */
+  reviewOpen: boolean;
+  reviewWidth: number;
 }
 
-const DEFAULTS: Saved = { theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260 };
+const DEFAULTS: Saved = { theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520 };
 
 function load(): Saved {
   try {
@@ -57,6 +62,10 @@ export const prefs = createRoot(() => {
     setFontSize: (fontSize: FontSize) => set({ fontSize }),
     setSidebarCollapsed: (sidebarCollapsed: boolean) => set({ sidebarCollapsed }),
     setSidebarWidth: (w: number) => set({ sidebarWidth: Math.round(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, w))) }),
+    reviewOpen: () => saved().reviewOpen,
+    reviewWidth: () => Math.min(REVIEW_MAX, Math.max(REVIEW_MIN, saved().reviewWidth)),
+    setReviewOpen: (reviewOpen: boolean) => set({ reviewOpen }),
+    setReviewWidth: (w: number) => set({ reviewWidth: Math.round(Math.min(REVIEW_MAX, Math.max(REVIEW_MIN, w))) }),
   };
 });
 

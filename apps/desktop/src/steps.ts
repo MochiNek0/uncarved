@@ -51,3 +51,17 @@ export function summary(steps: readonly Item[]): { label: string; detail: string
   const detail = [...counts].map(([name, n]) => (n > 1 ? `${name} ${n}` : name)).join(" · ");
   return { label, detail };
 }
+
+/** 会话正在做什么：每种的动画不一样（ui/Pulse.tsx）。不在跑时 undefined */
+export type Doing = "waiting" | "thinking" | "writing" | "tool" | "awaiting";
+
+export function doing(s: { busy?: string; attention: boolean; delta?: { kind: "text" | "thinking" }; items: readonly Item[] }): Doing | undefined {
+  if (!s.busy) return undefined;
+  if (s.attention) return "awaiting";
+  if (s.delta) return s.delta.kind === "thinking" ? "thinking" : "writing";
+  const last = s.items[s.items.length - 1];
+  if (last?.kind === "tool" && last.state === "awaiting") return "awaiting";
+  if (last?.kind === "tool" && last.state === "running") return "tool";
+  // 发出请求、回复还没开始，或者在跑命令、插件的事
+  return "waiting";
+}

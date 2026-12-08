@@ -742,8 +742,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     await loadReviewFile(path);
   }
 
-  const closeReview = () => update((a) => void (a.review = undefined));
-
   /** 取审阅里一个文件的 diff（一个一个地取，desktop.md 第 9 节）；取过的不再取 */
   async function loadReviewFile(path: string) {
     const r = state.review;
@@ -835,7 +833,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     details,
     openReview,
     reviewFile,
-    closeReview,
     toast,
     answer,
     dismiss,

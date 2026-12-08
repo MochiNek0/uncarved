@@ -1,15 +1,16 @@
 // 一个会话的对话：Item 一项一项画出来（desktop.md 4.2），最后是正在流式输出的文字。
 // 连着的工具调用、思考、插件事件收成一组（steps.ts）：一行摘要，点开一行一步，不带框；正在跑时摘要下面是当前那一步。
-// 要人看的工具项不收进组：出错、被拒的是一行红字（点开看问题），等审批、有 diff 的是卡片：标题行是调用和结果，下面是块（4.3）。
+// 要人看的工具项不收进组（出错、被拒、等审批、有 diff），但也不画框：和正文一样是一行，点开看块（4.3）。只有一轮改了的文件是卡片。
 
 import { createEffect, createMemo, createSignal, For, Index, type JSX, Match, on, onMount, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { renderMarkdown } from "../markdown.ts";
 import type { Item } from "../protocol.ts";
-import { type Segment, segments, summary } from "../steps.ts";
+import { doing, type Segment, segments, summary } from "../steps.ts";
 import type { SessionState } from "../store.ts";
 import { Blocks, Files } from "./Blocks.tsx";
 import { I } from "./icons.tsx";
+import { Pulse } from "./Pulse.tsx";
 import { Txt } from "./Txt.tsx";
 
 type Of<K extends Item["kind"]> = Extract<Item, { kind: K }>;
@@ -23,6 +24,7 @@ export function Conversation(props: { app: App; s: SessionState }) {
   let stick = true;
   const onScroll = () => {
     stick = box.scrollHeight - box.scrollTop - box.clientHeight < STICK_PX;
+    track();
   };
   const toBottom = () => {
     if (stick) box.scrollTop = box.scrollHeight;
@@ -35,6 +37,38 @@ export function Conversation(props: { app: App; s: SessionState }) {
   // 段按 key 画（字符串）：组往后加步、项更新时组件留着，展开的状态不丢
   const segs = createMemo(() => segments(props.s.items, !!props.s.busy));
   const byKey = createMemo(() => new Map(segs().map((g) => [g.key, g])));
+
+  // ---------- 右边的"我发过的"：一条一道横线，指上去展开成列表，点了滚回那条 ----------
+  const mine = createMemo(() => props.s.items.filter((i): i is Of<"user"> => i.kind === "user" && !!i.text?.trim()));
+  /** 现在看到的是哪一条之后的内容：顶上往下 1/3 处之前最后一条 */
+  const [at, setAt] = createSignal<string>();
+  const track = () => {
+    const line = box.getBoundingClientRect().top + box.clientHeight / 3;
+    let here: string | undefined;
+    for (const el of box.querySelectorAll<HTMLElement>(".msg.user[data-id]")) {
+      if (el.getBoundingClientRect().top > line) break;
+      here = el.dataset.id;
+    }
+    setAt(here);
+  };
+  createEffect(on(() => [mine().length, props.s.id], () => queueMicrotask(track)));
+  const jump = (id: string) => {
+    const el = box.querySelector<HTMLElement>(`.msg.user[data-id="${CSS.escape(id)}"]`);
+    if (!el) return;
+    stick = false;
+    box.scrollTo({ top: box.scrollTop + el.getBoundingClientRect().top - box.getBoundingClientRect().top - 16, behavior: "smooth" });
+  };
+
+  // 代码块的"复制"（markdown.ts 画的按钮）：复制代码原文，按钮变成对勾一会儿
+  const onCopyCode = (e: MouseEvent) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>(".code-copy");
+    const code = btn?.parentElement?.querySelector("pre code");
+    if (!btn || !code) return;
+    void navigator.clipboard?.writeText(code.textContent ?? "").then(() => {
+      btn.classList.add("copied");
+      setTimeout(() => btn.classList.remove("copied"), 1500);
+    });
+  };
 
   const [loading, setLoading] = createSignal(false);
   const earlier = async () => {
@@ -50,34 +84,59 @@ export function Conversation(props: { app: App; s: SessionState }) {
   };
 
   return (
-    <div class="conversation" ref={box} onScroll={onScroll}>
-      <div class="column">
-        <Show when={props.s.more}>
-          <button class="earlier" disabled={loading()} onClick={earlier}>
-            {loading() ? "Loading…" : "Show earlier messages"}
-          </button>
-        </Show>
-        <Show when={props.s.loading && props.s.items.length === 0}>
-          <div class="conv-loading t-dim">
-            <I.busy spin /> Loading the conversation
-          </div>
-        </Show>
-        <For each={segs().map((g) => g.key)}>
-          {(key) => <Show when={byKey().get(key)}>{(g) => <SegmentView app={props.app} s={props.s} seg={g()} />}</Show>}
-        </For>
-        <Show when={props.s.delta}>
-          {(d) => (
-            <Show when={d().kind === "text"} fallback={<div class="thinking live">{d().text}</div>}>
-              <div class="msg assistant md" innerHTML={renderMarkdown(d().text)} />
-            </Show>
-          )}
-        </Show>
-        <Show when={props.s.commandProgress !== undefined}>
-          <div class="print live">
-            <Txt t={props.s.commandProgress} />
-          </div>
-        </Show>
+    <div class="conv-wrap">
+      <div class="conversation" ref={box} onScroll={onScroll} onClick={onCopyCode}>
+        <div class="column">
+          <Show when={props.s.more}>
+            <button class="earlier" disabled={loading()} onClick={earlier}>
+              {loading() ? "Loading…" : "Show earlier messages"}
+            </button>
+          </Show>
+          <Show when={props.s.loading && props.s.items.length === 0}>
+            <div class="conv-loading t-dim">
+              <I.busy spin /> Loading the conversation
+            </div>
+          </Show>
+          <For each={segs().map((g) => g.key)}>
+            {(key) => <Show when={byKey().get(key)}>{(g) => <SegmentView app={props.app} s={props.s} seg={g()} />}</Show>}
+          </For>
+          <Show when={props.s.delta}>
+            {(d) => (
+              <Show when={d().kind === "text"} fallback={<LiveThinking text={d().text} />}>
+                <div class="msg assistant md streaming" innerHTML={renderMarkdown(d().text)} />
+              </Show>
+            )}
+          </Show>
+          {/* 发出请求、回复还没开始：三个跳的点（思考、写字、跑工具各有自己的动画） */}
+          <Show when={doing(props.s) === "waiting" && props.s.commandProgress === undefined}>
+            <div class="working">
+              <Pulse doing="waiting" />
+              <span class="shimmer">{props.s.busy}</span>
+            </div>
+          </Show>
+          <Show when={props.s.commandProgress !== undefined}>
+            <div class="print live">
+              <Txt t={props.s.commandProgress} />
+            </div>
+          </Show>
+        </div>
       </div>
+      <Show when={mine().length > 1}>
+        <nav class="my-messages" aria-label="Your messages">
+          <div class="ticks">
+            <For each={mine()}>{(m) => <span class={`tick ${at() === m.id ? "on" : ""}`} />}</For>
+          </div>
+          <div class="my-list">
+            <For each={mine()}>
+              {(m) => (
+                <button class={at() === m.id ? "on" : ""} title={m.text} onClick={() => jump(m.id)}>
+                  {m.text}
+                </button>
+              )}
+            </For>
+          </div>
+        </nav>
+      </Show>
     </div>
   );
 }
@@ -92,6 +151,31 @@ function Fold(props: { title: string; children: JSX.Element }) {
         <span>{props.title}</span>
       </button>
       <Show when={open()}>{props.children}</Show>
+    </div>
+  );
+}
+
+/** 正在流式输出的思考：一出来就有标题（文字闪着光），默认展开，只露最后几行；想完变成上面的 Fold（收起） */
+function LiveThinking(props: { text: string }) {
+  const [open, setOpen] = createSignal(true);
+  let body: HTMLDivElement | undefined;
+  createEffect(
+    on(
+      () => props.text,
+      () => {
+        if (body) body.scrollTop = body.scrollHeight;
+      },
+    ),
+  );
+  return (
+    <div class={`thinking live ${open() ? "open" : ""}`}>
+      <button class="thinking-head" aria-expanded={open()} onClick={() => setOpen(!open())}>
+        <Pulse doing="thinking" />
+        <span class="shimmer">Thinking</span>
+      </button>
+      <Show when={open()}>
+        <div class="thinking-body live-body md" ref={body} innerHTML={renderMarkdown(props.text)} />
+      </Show>
     </div>
   );
 }
@@ -121,27 +205,32 @@ function SystemPrompt(props: { item: Extract<Item, { kind: "system" }> }) {
 
 function SegmentView(props: { app: App; s: SessionState; seg: Segment }) {
   return (
-    <Show when={"steps" in props.seg && props.seg} fallback={<ItemView app={props.app} s={props.s} item={(props.seg as { item: Item }).item} row={failed((props.seg as { item: Item }).item)} />}>
+    <Show when={"steps" in props.seg && props.seg} fallback={<ItemView app={props.app} s={props.s} item={(props.seg as { item: Item }).item} />}>
       {(g) => <Steps app={props.app} s={props.s} steps={g().steps} live={g().live} />}
     </Show>
   );
 }
-
-/** 出错、被拒的一步不在组里，但也不是卡片：和正文一样的一行红字，点开看具体的问题 */
-const failed = (i: Item) => i.kind === "tool" && (i.state === "error" || i.state === "denied");
 
 /** 一组过程：平时一行摘要；正在跑时摘要转圈、下面是最后一步；点开是一行一步 */
 function Steps(props: { app: App; s: SessionState; steps: Item[]; live: boolean }) {
   const [open, setOpen] = createSignal(false);
   const sum = createMemo(() => summary(props.steps));
   const last = () => props.steps[props.steps.length - 1];
+  /** 组里正在跑的工具：转圈；在等审批：扩散的环。别的时候（等模型）动画在对话底部 */
+  const running = () => {
+    if (!props.live) return undefined;
+    const t = props.steps.filter((i) => i.kind === "tool");
+    if (t.some((i) => i.state === "awaiting")) return "awaiting" as const;
+    if (t.some((i) => i.state === "running")) return "tool" as const;
+    return undefined;
+  };
   return (
     <div class={`steps ${open() ? "open" : ""} ${props.live ? "live" : ""}`}>
       <button class="steps-head" aria-expanded={open()} onClick={() => setOpen(!open())}>
-        <Show when={props.live} fallback={<I.collapsed size={13} class="chev" />}>
-          <I.busy size={13} spin />
+        <Show when={running()} fallback={<I.collapsed size={13} class="chev" />}>
+          {(r) => <Pulse doing={r()} />}
         </Show>
-        <span class="steps-label">{sum().label}</span>
+        <span class={`steps-label ${running() ? "shimmer" : ""}`}>{sum().label}</span>
         <span class="steps-detail">{sum().detail}</span>
       </button>
       <Show
@@ -150,31 +239,34 @@ function Steps(props: { app: App; s: SessionState; steps: Item[]; live: boolean 
           <Show when={props.live && last()?.kind === "tool" && last()}>
             {(i) => (
               <div class="steps-body">
-                <ItemView app={props.app} s={props.s} item={i()} row />
+                <ItemView app={props.app} s={props.s} item={i()} />
               </div>
             )}
           </Show>
         }
       >
         <div class="steps-body">
-          <Index each={props.steps}>{(i) => <ItemView app={props.app} s={props.s} item={i()} row />}</Index>
+          <Index each={props.steps}>{(i) => <ItemView app={props.app} s={props.s} item={i()} />}</Index>
         </div>
       </Show>
     </div>
   );
 }
 
-/** row：在一组过程里，画成没有框的一行 */
-function ItemView(props: { app: App; s: SessionState; item: Item; row?: boolean }) {
+function ItemView(props: { app: App; s: SessionState; item: Item }) {
   return (
     <Switch>
       <Match when={kind(props.item, "user")}>
         {(i) => (
-          <div class="msg user">
+          <div class="msg user" data-id={i().id}>
             {/* 附件在上、文字气泡在下，都靠右，各自按内容宽：气泡不再被图片撑宽 */}
             <Show when={i().card}>{(card) => <Blocks blocks={card()} onMore={() => props.app.details(props.s.id, i().id)} />}</Show>
             <Show when={i().text}>
               <div class="bubble">{i().text}</div>
+              {/* 指上去气泡下面出现"复制"，复制发的原文 */}
+              <div class="msg-actions">
+                <CopyButton text={i().text} />
+              </div>
             </Show>
           </div>
         )}
@@ -188,8 +280,10 @@ function ItemView(props: { app: App; s: SessionState; item: Item; row?: boolean 
         )}
       </Match>
       <Match when={kind(props.item, "system")}>{(i) => <SystemPrompt item={i()} />}</Match>
-      <Match when={kind(props.item, "tool")}>{(i) => <ToolCard app={props.app} s={props.s} item={i()} row={props.row} />}</Match>
-      <Match when={kind(props.item, "event")}>{(i) => <EventCard app={props.app} s={props.s} item={i()} row={props.row} />}</Match>
+      {/* 工具调用一律不画框：和正文一样是一行，点开看（改了哪些文件在一轮结束的卡片里） */}
+      <Match when={kind(props.item, "tool")}>{(i) => <ToolCard app={props.app} s={props.s} item={i()} row />}</Match>
+      {/* 插件的事件（例如 "[attached @路径]"）不画框：和组里的一步一样是一行普通的字 */}
+      <Match when={kind(props.item, "event")}>{(i) => <EventCard app={props.app} s={props.s} item={i()} row />}</Match>
       <Match when={kind(props.item, "print")}>
         {(i) => (
           <div class="print">
@@ -207,10 +301,10 @@ function StateIcon(props: { state: string }) {
   return (
     <Switch fallback={<I.done />}>
       <Match when={props.state === "running"}>
-        <I.busy spin />
+        <Pulse doing="tool" />
       </Match>
       <Match when={props.state === "awaiting"}>
-        <I.awaiting />
+        <Pulse doing="awaiting" />
       </Match>
       <Match when={props.state === "error"}>
         <I.error />
@@ -244,7 +338,7 @@ function ToolCard(props: { app: App; s: SessionState; item: Of<"tool">; row?: bo
         <span class="icon">
           <StateIcon state={props.item.state} />
         </span>
-        <span class="call">
+        <span class={`call ${props.item.state === "running" ? "shimmer" : ""}`}>
           <Txt t={props.item.call} />
         </span>
         {/* 子 Agent 的对话（session/watch）：只读地看它在做什么 */}
@@ -369,6 +463,18 @@ function TurnEnd(props: { app: App; s: SessionState; item: Of<"turn"> }) {
 
 /** 模型的一段回复：指上去右下角有"复制"（复制写的原文，markdown 原样） */
 function Reply(props: { text: string }) {
+  return (
+    <div class="reply">
+      <div class="msg assistant md" innerHTML={renderMarkdown(props.text)} />
+      <div class="reply-actions">
+        <CopyButton text={props.text} />
+      </div>
+    </div>
+  );
+}
+
+/** "复制"：复制原文，按钮变成对勾一会儿 */
+function CopyButton(props: { text: string }) {
   const [copied, setCopied] = createSignal(false);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const copy = () => {
@@ -379,15 +485,10 @@ function Reply(props: { text: string }) {
     });
   };
   return (
-    <div class="reply">
-      <div class="msg assistant md" innerHTML={renderMarkdown(props.text)} />
-      <div class="reply-actions">
-        <button class="icon-button" title={copied() ? "Copied" : "Copy"} onClick={copy}>
-          <Show when={copied()} fallback={<I.copy size={14} />}>
-            <I.done size={14} />
-          </Show>
-        </button>
-      </div>
-    </div>
+    <button class="icon-button" title={copied() ? "Copied" : "Copy"} onClick={copy}>
+      <Show when={copied()} fallback={<I.copy size={14} />}>
+        <I.done size={14} />
+      </Show>
+    </button>
   );
 }

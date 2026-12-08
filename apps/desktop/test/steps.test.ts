@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Item, ToolState } from "../src/protocol.ts";
-import { segments, summary } from "../src/steps.ts";
+import { doing, segments, summary } from "../src/steps.ts";
 
 const tool = (seq: number, name = "read_file", state: ToolState = "done", extra: Partial<Item> = {}): Item =>
   ({ kind: "tool", id: `t${seq}`, seq, toolUseId: `u${seq}`, name, call: `${name}()`, state, ...extra }) as Item;
@@ -46,5 +46,20 @@ describe("steps", () => {
     const s = summary([think(0), tool(1), tool(2, "bash"), tool(3), tool(4)]);
     expect(s).toEqual({ label: "4 tool calls", detail: "read_file 3 · bash" });
     expect(summary([think(0), think(1)]).label).toBe("2 steps");
+  });
+});
+
+describe("doing", () => {
+  const s = (o: Partial<Parameters<typeof doing>[0]> = {}) => ({ busy: "Working", attention: false, items: [user(0)], ...o });
+  test("each kind of work is told apart, so each gets its own animation", () => {
+    expect(doing(s({ busy: undefined }))).toBeUndefined();
+    expect(doing(s())).toBe("waiting");
+    expect(doing(s({ delta: { kind: "thinking" } }))).toBe("thinking");
+    expect(doing(s({ delta: { kind: "text" } }))).toBe("writing");
+    expect(doing(s({ items: [user(0), tool(1, "bash", "running")] }))).toBe("tool");
+    expect(doing(s({ items: [user(0), tool(1, "bash", "awaiting")] }))).toBe("awaiting");
+    expect(doing(s({ items: [user(0), tool(1, "bash", "done")] }))).toBe("waiting");
+    // 有对话框在等回答：盖过别的
+    expect(doing(s({ attention: true, delta: { kind: "text" } }))).toBe("awaiting");
   });
 });

@@ -45,8 +45,12 @@ export function Shell(props: { app: App; host: Host }) {
     if (dir) await a.addFolder(dir);
   };
   const session = () => (st.current ? st.sessions[st.current] : undefined);
-  /** 右边的审阅开着：窗口按钮在它的标题栏上方，留出位置的是它 */
-  const reviewing = () => !!st.review && st.review.session === st.current;
+  /** 右边的改动栏：和侧栏一样用按钮开关，记着开没开；在对话里点了改了的文件时自己打开 */
+  const changes: Side = {
+    shown: () => prefs.reviewOpen(),
+    toggle: () => prefs.setReviewOpen(!prefs.reviewOpen()),
+  };
+  createEffect(on([() => st.review, () => st.review?.path], ([r]) => r && prefs.setReviewOpen(true), { defer: true }));
   /** 没有会话开着时中间显示的工作区：选中的；没选时是方块图 */
   const stage = () => (st.selected ? st.workspaces[st.selected] : undefined);
   const [drawer, setDrawer] = createSignal(false);
@@ -75,7 +79,7 @@ export function Shell(props: { app: App; host: Host }) {
   onCleanup(() => window.removeEventListener("keydown", onKey));
 
   return (
-    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""} ${reviewing() ? "reviewing" : ""}`} style={{ "--side-w": `${prefs.sidebarWidth()}px` }}>
+    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""}`} style={{ "--side-w": `${prefs.sidebarWidth()}px` }}>
       <Sidebar app={a} choose={choose} side={side} openSettings={() => {
         setDrawer(false);
         a.openSettings();
@@ -83,56 +87,65 @@ export function Shell(props: { app: App; host: Host }) {
       <Show when={narrow() && drawer()}>
         <div class="drawer-mask" onClick={() => setDrawer(false)} />
       </Show>
-      <main>
-        <Show
-          when={session()}
-          fallback={
-            <>
-              <TopBar side={side} />
-              <Show when={stage()} fallback={<Overview app={a} choose={() => void choose()} />}>
-                {(w) => (
-                  <Show when={w().process !== "failed"} fallback={<Failure app={a} ws={st.selected!} w={w()} />}>
-                    <Empty app={a} w={w()} files={props.host.files} />
+      {/* 右边一块：最上面一行只有窗口的按钮（拖动窗口用），下面是对话和改动栏 */}
+      <div class="work">
+        <div class="window-bar" data-tauri-drag-region>
+          <WindowControls />
+        </div>
+        <div class="work-body">
+          <main>
+            <Show
+              when={session()}
+              fallback={
+                <>
+                  <TopBar side={side} />
+                  <Show when={stage()} fallback={<Overview app={a} choose={() => void choose()} />}>
+                    {(w) => (
+                      <Show when={w().process !== "failed"} fallback={<Failure app={a} ws={st.selected!} w={w()} />}>
+                        <Empty app={a} w={w()} files={props.host.files} />
+                      </Show>
+                    )}
                   </Show>
-                )}
-              </Show>
-            </>
-          }
-        >
-          {(s) => (
-            <>
-              <Header app={a} s={s()} side={side} />
-              {/* 刚开的空会话：和没开会话时一样，问句和输入框在中间，不是一大片空白 */}
-              <Show
-                when={blank(s())}
-                fallback={
-                  <>
-                    <Show when={s().view === "trace"} fallback={<Conversation app={a} s={s()} />}>
-                      <Trace app={a} s={s()} />
-                    </Show>
-                    <Show when={!s().watch && s().view !== "trace"}>
+                </>
+              }
+            >
+              {(s) => (
+                <>
+                  <Header app={a} s={s()} side={side} changes={changes} />
+                  {/* 刚开的空会话：和没开会话时一样，问句和输入框在中间，不是一大片空白 */}
+                  <Show
+                    when={blank(s())}
+                    fallback={
+                      <>
+                        <Show when={s().view === "trace"} fallback={<Conversation app={a} s={s()} />}>
+                          <Trace app={a} s={s()} />
+                        </Show>
+                        <Show when={!s().watch && s().view !== "trace"}>
+                          <Composer app={a} s={s()} files={props.host.files} />
+                        </Show>
+                      </>
+                    }
+                  >
+                    <Stage cwd={st.workspaces[s().ws]?.cwd ?? ""}>
                       <Composer app={a} s={s()} files={props.host.files} />
-                    </Show>
-                  </>
-                }
-              >
-                <Stage cwd={st.workspaces[s().ws]?.cwd ?? ""}>
-                  <Composer app={a} s={s()} files={props.host.files} />
-                </Stage>
-              </Show>
-            </>
-          )}
-        </Show>
-        <StatusBar app={a} />
-      </main>
-      {/* 审阅跟着它的会话：看别的会话时收起来（还记着） */}
-      <Show when={st.review && st.review.session === st.current ? st.review : undefined}>{(r) => <Review app={a} r={r()} openFile={props.host.openFile} />}</Show>
+                    </Stage>
+                  </Show>
+                </>
+              )}
+            </Show>
+            <StatusBar app={a} />
+          </main>
+          {/* 改动跟着它的会话：看别的会话时栏是空的（还记着） */}
+          <Show when={changes.shown()}>
+            <Review app={a} r={st.review && st.review.session === st.current ? st.review : undefined} openFile={props.host.openFile} onClose={changes.toggle} />
+          </Show>
+        </div>
+      </div>
       <Show when={st.settings}>
         <Settings app={a} />
       </Show>
       <Dialogs app={a} />
       <Toasts app={a} />
-      <WindowControls />
     </div>
   );
 }
@@ -158,23 +171,39 @@ function TopBar(props: { side: Side; children?: JSX.Element }) {
   );
 }
 
-/** 对话和轨迹的切换 */
+/** 标题栏里的会话标题最多这么多字，完整的在提示里 */
+const TITLE_CHARS = 10;
+const short = (t: string) => {
+  const chars = [...t];
+  return chars.length > TITLE_CHARS ? `${chars.slice(0, TITLE_CHARS).join("")}…` : t;
+};
+
+/** 标题栏最右边：开关右边的改动栏 */
+function ChangesToggle(props: { changes: Side }) {
+  return (
+    <button class={`icon-button changes-toggle ${props.changes.shown() ? "on" : ""}`} title={props.changes.shown() ? "Hide changes" : "Show changes"} onClick={props.changes.toggle}>
+      <I.changes size={16} />
+    </button>
+  );
+}
+
+/** 对话和轨迹的切换：标题栏里的两个标签，选中的下面一道线 */
 function Views(props: { app: App; s: SessionState }) {
   const view = () => props.s.view ?? "chat";
   return (
-    <div class="segmented views">
-      <button class={view() === "chat" ? "on" : ""} title="Conversation" onClick={() => void props.app.showView(props.s.id, "chat")}>
-        <I.chat /> <span class="label">Chat</span>
+    <nav class="view-tabs" role="tablist">
+      <button role="tab" aria-selected={view() === "chat"} class={view() === "chat" ? "on" : ""} title="Conversation" onClick={() => void props.app.showView(props.s.id, "chat")}>
+        Chat
       </button>
-      <button class={view() === "trace" ? "on" : ""} title="Every step jade took: requests, tool calls, timings and tokens" onClick={() => void props.app.showView(props.s.id, "trace")}>
-        <I.trace /> <span class="label">Trace</span>
+      <button role="tab" aria-selected={view() === "trace"} class={view() === "trace" ? "on" : ""} title="Every step jade took: requests, tool calls, timings and tokens" onClick={() => void props.app.showView(props.s.id, "trace")}>
+        Trace
       </button>
-    </div>
+    </nav>
   );
 }
 
 /** 标题栏：会话的标题和文件夹，对话和轨迹的切换；子 Agent 的对话是"回到…"和它的说明 */
-function Header(props: { app: App; s: SessionState; side: Side }) {
+function Header(props: { app: App; s: SessionState; side: Side; changes: Side }) {
   const st = props.app.state;
   const titleOf = (id: string) => st.sessions[id]?.title ?? st.workspaces[st.sessions[id]?.ws ?? ""]?.sessions.find((x) => x.id === id)?.title ?? "New session";
   return (
@@ -184,14 +213,15 @@ function Header(props: { app: App; s: SessionState; side: Side }) {
         when={props.s.watch}
         fallback={
           <>
-            <span class="title-text" data-tauri-drag-region>
-              {titleOf(props.s.id)}
+            <span class="title-text" title={titleOf(props.s.id)} data-tauri-drag-region>
+              {short(titleOf(props.s.id))}
             </span>
             <span class="t-dim where" data-tauri-drag-region>
               {baseName(st.workspaces[props.s.ws]?.cwd ?? "")}
             </span>
-            <span class="spacer" data-tauri-drag-region />
             <Views app={props.app} s={props.s} />
+            <span class="spacer" data-tauri-drag-region />
+            <ChangesToggle changes={props.changes} />
           </>
         }
       >
@@ -205,14 +235,17 @@ function Header(props: { app: App; s: SessionState; side: Side }) {
               </button>
               <I.subagent />
               <span class="title-text">Sub-agent</span>
-              <span class="t-dim where">of {titleOf(w().parent)} · read only</span>
+              <span class="t-dim where" title={titleOf(w().parent)}>
+                of {short(titleOf(w().parent))} · read only
+              </span>
               <Show when={running()}>
                 <span class="badge busy" title="Working">
                   <I.busy spin />
                 </span>
               </Show>
-              <span class="spacer" data-tauri-drag-region />
               <Views app={props.app} s={props.s} />
+              <span class="spacer" data-tauri-drag-region />
+              <ChangesToggle changes={props.changes} />
             </>
           );
         }}
@@ -387,9 +420,7 @@ function Marks(props: { attention?: boolean; busy?: boolean | string }) {
         </span>
       </Match>
       <Match when={props.busy}>
-        <span class="badge busy" title={typeof props.busy === "string" ? props.busy : "Working"}>
-          <I.busy spin />
-        </span>
+        <span class="badge busy-dot" title={typeof props.busy === "string" ? props.busy : "Working"} />
       </Match>
     </Switch>
   );
@@ -419,8 +450,12 @@ function Workspace(props: { app: App; ws: string }) {
   return (
     <div class="workspace">
       <div class={`workspace-row ${st.selected === props.ws && !st.current ? "current" : ""}`} title={w().cwd} onClick={() => setChosen(!open())}>
+        {/* 平时是文件夹（展开时是打开的文件夹），指上去换成箭头 */}
         <span class={`twisty ${open() ? "open" : ""}`}>
-          <I.collapsed size={14} />
+          <Show when={open()} fallback={<I.folder size={14} class="folder" />}>
+            <I.folderOpen size={14} class="folder" />
+          </Show>
+          <I.collapsed size={14} class="chev" />
         </span>
         <span class="name">
           {displayName(st, props.ws).name}
@@ -470,7 +505,8 @@ function Workspace(props: { app: App; ws: string }) {
                   <Show when={!s()?.attention && !s()?.busy}>
                     <span class="when t-dim">{ago(r.at)}</span>
                   </Show>
-                  <Marks attention={s()?.attention} busy={s()?.busy} />
+                  {/* 在跑：左边的点在闪，不再加转圈 */}
+                  <Marks attention={s()?.attention} />
                   <button
                     class="icon-button"
                     title="Delete this session"
@@ -518,11 +554,6 @@ function StatusBar(props: { app: App }) {
   const w = () => (ws() ? st.workspaces[ws()!] : undefined);
   return (
     <footer class="statusbar">
-      <Show when={s()?.busy}>
-        <span class="busy">
-          <I.busy spin /> {s()!.busy}
-        </span>
-      </Show>
       <Show when={w()?.info?.branch}>
         <span title="Git branch">
           <I.branch /> {w()!.info!.branch}
