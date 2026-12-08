@@ -4,11 +4,12 @@
 // stderr 记进日志。JSON-RPC 全在前端（TypeScript，复用 @uncarved/jade-api/rpc 的 Rpc），这里不解析协议。
 
 use std::collections::{HashMap, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -42,8 +43,8 @@ struct Procs {
     map: Arc<Mutex<HashMap<u32, Proc>>>,
 }
 
-/// 在 PATH 里找一个程序。Windows 上 npm 装的是 jade.cmd，不带扩展名的那个是给 sh 用的，跳过
-fn find(name: &str) -> Option<PathBuf> {
+/// 在 path（PATH 的格式）里找一个程序。Windows 上 npm 装的是 jade.cmd，不带扩展名的那个是给 sh 用的，跳过
+fn find(name: &str, path: &OsStr) -> Option<PathBuf> {
     let p = Path::new(name);
     if p.components().count() > 1 || p.is_absolute() {
         return p.is_file().then(|| p.to_path_buf());
@@ -58,8 +59,7 @@ fn find(name: &str) -> Option<PathBuf> {
     } else {
         vec![String::new()]
     };
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
+    for dir in std::env::split_paths(path) {
         for ext in &exts {
             let candidate = dir.join(format!("{name}{ext}"));
             if candidate.is_file() {
@@ -70,16 +70,116 @@ fn find(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// 找 jade、起 jade 用的 PATH，第一次用时算好。Windows 上就是进程自己的。macOS、Linux 上从 Finder、Dock、桌面启动器打开的程序
+/// 只有系统默认的 PATH（/usr/bin:/bin:/usr/sbin:/sbin），npm 全局装的 jade（/opt/homebrew/bin、~/.nvm/...）和它第一行要的 node
+/// 都不在里面：先问用户的登录 shell 要它的 PATH，再接上进程自己的，最后补几个常见的安装位置
+fn search_path() -> &'static OsString {
+    static PATH: OnceLock<OsString> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let own = std::env::var_os("PATH").unwrap_or_default();
+        if cfg!(windows) {
+            return own;
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        merge_paths(login_shell_path(), &own, home.as_deref())
+    })
+}
+
+/// 常见的、登录 shell 可能没给的安装位置（只留存在的）
+const FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
+const FALLBACK_HOME_DIRS: &[&str] = &[".volta/bin", ".bun/bin", ".local/bin", ".npm-global/bin", "Library/pnpm", ".local/share/pnpm"];
+
+/// 登录 shell 的 PATH、进程自己的 PATH、存在的常见位置，按这个顺序去掉重复的
+fn merge_paths(shell: Option<OsString>, own: &OsStr, home: Option<&Path>) -> OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut add = |d: PathBuf| {
+        if !d.as_os_str().is_empty() && !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    };
+    if let Some(s) = &shell {
+        std::env::split_paths(s).for_each(&mut add);
+    }
+    std::env::split_paths(own).for_each(&mut add);
+    let fallbacks = FALLBACK_DIRS
+        .iter()
+        .map(PathBuf::from)
+        .chain(home.into_iter().flat_map(|h| FALLBACK_HOME_DIRS.iter().map(move |d| h.join(d))));
+    for d in fallbacks {
+        if d.is_dir() {
+            add(d);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| own.to_os_string())
+}
+
+/// 登录 shell 的输出里标记后面那一行就是 PATH：rc 文件自己也可能往 stdout 打东西
+#[cfg_attr(not(unix), allow(dead_code))]
+const PATH_MARK: &str = "__JADE_DESKTOP_PATH__";
+/// shell 的 rc 文件慢或者卡住时最多等这么久
+#[cfg_attr(not(unix), allow(dead_code))]
+const SHELL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 以交互的登录 shell（读 .zprofile、.zshrc、.bash_profile 这些，nvm、Homebrew 的设置在里面）跑一次 printenv PATH。
+/// 用 printenv 不用 $PATH：fish 的 "$PATH" 是空格分开的列表
+#[cfg(unix)]
+fn login_shell_path() -> Option<OsString> {
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" }.into());
+    let mut child = Command::new(&shell)
+        .args(["-ilc", &format!("echo {PATH_MARK}; printenv PATH")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
+        out
+    });
+    let deadline = std::time::Instant::now() + SHELL_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let out = reader.join().ok()?;
+    shell_path_from(&String::from_utf8_lossy(&out)).map(OsString::from)
+}
+
+#[cfg(not(unix))]
+fn login_shell_path() -> Option<OsString> {
+    None
+}
+
+/// shell 输出里标记之后的第一行
+#[cfg_attr(not(unix), allow(dead_code))]
+fn shell_path_from(out: &str) -> Option<&str> {
+    let mut lines = out.lines().skip_while(|l| l.trim() != PATH_MARK);
+    lines.next()?;
+    lines.next().map(str::trim).filter(|p| !p.is_empty())
+}
+
 /// 要执行的 jade：环境变量 JADE_DESKTOP_JADE 给的命令（开发时用仓库里的，例如 "bun C:/src/uncarved/apps/jade/bin/jade.js"，按空白分开），
 /// 否则是 PATH 里的 jade（desktop.md 2.3）
 fn jade_command() -> Result<(PathBuf, Vec<String>), String> {
     if let Ok(cmd) = std::env::var("JADE_DESKTOP_JADE") {
         let mut parts = cmd.split_whitespace().map(String::from);
         let program = parts.next().ok_or("JADE_DESKTOP_JADE is empty")?;
-        let found = find(&program).ok_or_else(|| format!("cannot find {program} (from JADE_DESKTOP_JADE)"))?;
+        let found = find(&program, search_path()).ok_or_else(|| format!("cannot find {program} (from JADE_DESKTOP_JADE)"))?;
         return Ok((found, parts.collect()));
     }
-    find("jade")
+    find("jade", search_path())
         .map(|p| (p, Vec::new()))
         .ok_or_else(|| "jade is not installed, or not on PATH. Install it with: npm install -g @uncarved/jade".into())
 }
@@ -98,6 +198,8 @@ fn jade_start(app: AppHandle, procs: State<'_, Procs>, cwd: String, on_event: Ch
     cmd.args(&args)
         .arg("--desktop")
         .current_dir(&cwd)
+        // jade 第一行是 #!/usr/bin/env node：node 也要从这个 PATH 里找
+        .env("PATH", search_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -243,6 +345,37 @@ fn open_file(cwd: String, path: String) -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| format!("cannot open {path}: {e}"))
 }
 
+/// 桌面版的发布页：更新提示的"下载"只打开这下面的网址（src/updates.ts 的 RELEASES_PAGE）
+const RELEASES_PAGE: &str = "https://github.com/MochiNek0/uncarved/releases/";
+
+fn is_release_url(url: &str) -> bool {
+    url.strip_prefix(RELEASES_PAGE)
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || "-._/".contains(c)) && !rest.contains(".."))
+}
+
+/// 用默认浏览器打开桌面版的下载页
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    if !is_release_url(&url) {
+        return Err(format!("not a release page: {url}"));
+    }
+    let mut cmd = if cfg!(windows) {
+        // explorer 收到网址就交给默认浏览器
+        let mut c = Command::new("explorer.exe");
+        c.arg(&url);
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        c.arg(&url);
+        c
+    } else {
+        let mut c = Command::new("xdg-open");
+        c.arg(&url);
+        c
+    };
+    cmd.spawn().map(|_| ()).map_err(|e| format!("cannot open {url}: {e}"))
+}
+
 /// 附件的图片最大这么大：再大的模型一般也不收，读进窗口还占内存
 const MAX_IMAGE: u64 = 20 * 1024 * 1024;
 
@@ -271,10 +404,14 @@ fn read_image(path: String) -> Result<tauri::ipc::Response, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 登录 shell 可能要一两秒：先在后台算好，第一个 jade 起的时候多半已经有了
+    thread::spawn(|| {
+        search_path();
+    });
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Procs::default())
-        .invoke_handler(tauri::generate_handler![jade_start, jade_send, jade_stop, initial_folder, open_file, read_image])
+        .invoke_handler(tauri::generate_handler![jade_start, jade_send, jade_stop, initial_folder, open_file, open_url, read_image])
         // 窗口先不显示（tauri.conf.json 的 visible: false），页面加载完再显示：WebView 准备好之前不出现一块白的，
         // 一出现就是 index.html 里的启动画面
         .on_page_load(|webview, payload| {
@@ -312,10 +449,34 @@ mod tests {
     #[test]
     fn finds_a_program_on_path_and_takes_paths_as_they_are() {
         let exe = std::env::current_exe().unwrap();
-        assert_eq!(find(exe.to_str().unwrap()), Some(exe.clone()));
-        assert_eq!(find("surely-no-such-program-here"), None);
-        // cargo 一定在 PATH 里
-        assert!(find("cargo").is_some());
+        let path = std::env::var_os("PATH").unwrap();
+        assert_eq!(find(exe.to_str().unwrap(), &path), Some(exe.clone()));
+        assert_eq!(find("surely-no-such-program-here", &path), None);
+        // cargo 一定在 PATH 里，也在算出来的 PATH 里
+        assert!(find("cargo", &path).is_some());
+        assert!(find("cargo", search_path()).is_some());
+    }
+
+    #[test]
+    fn the_path_comes_after_the_mark_in_the_shell_output() {
+        let out = format!("Welcome!\nnvm: using node 22\n{PATH_MARK}\n/home/a/.nvm/bin:/usr/bin\n");
+        assert_eq!(shell_path_from(&out), Some("/home/a/.nvm/bin:/usr/bin"));
+        assert_eq!(shell_path_from("/usr/bin\n"), None);
+        assert_eq!(shell_path_from(&format!("{PATH_MARK}\n\n")), None);
+    }
+
+    #[test]
+    fn the_shell_path_comes_first_without_duplicates() {
+        let a = std::env::temp_dir().join("jade-desktop-path-a");
+        let b = std::env::temp_dir().join("jade-desktop-path-b");
+        let shell = std::env::join_paths([&a, &b]).unwrap();
+        let own = std::env::join_paths([&b, &a]).unwrap();
+        let merged: Vec<PathBuf> = std::env::split_paths(&merge_paths(Some(shell), &own, None)).collect();
+        assert_eq!(&merged[..2], &[a.clone(), b.clone()]);
+        assert_eq!(merged.iter().filter(|d| **d == a).count(), 1);
+        // 没有登录 shell 的 PATH 时就是进程自己的
+        let merged: Vec<PathBuf> = std::env::split_paths(&merge_paths(None, &own, None)).collect();
+        assert_eq!(&merged[..2], &[b, a]);
     }
 
     #[test]
@@ -324,6 +485,16 @@ mod tests {
         assert!(runs_code(Path::new("src/tool.js")));
         assert!(!runs_code(Path::new("src/tool.ts")));
         assert!(!runs_code(Path::new("README")));
+    }
+
+    #[test]
+    fn only_release_pages_are_opened() {
+        assert!(is_release_url("https://github.com/MochiNek0/uncarved/releases/tag/desktop-v0.1.1"));
+        assert!(!is_release_url("https://github.com/MochiNek0/uncarved/releases/"));
+        assert!(!is_release_url("https://example.com/MochiNek0/uncarved/releases/tag/x"));
+        assert!(!is_release_url("https://github.com/MochiNek0/uncarved/releases/tag/x y"));
+        assert!(!is_release_url("https://github.com/MochiNek0/uncarved/releases/../../evil"));
+        assert!(open_url("file:///etc/passwd".into()).is_err());
     }
 
     #[test]

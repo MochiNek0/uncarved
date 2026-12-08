@@ -9,7 +9,7 @@ import { createStore, produce } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
 import { type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
-import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, putSteps, type SettingsPage } from "./store.ts";
+import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
 
 const m = messages(
   {
@@ -105,7 +105,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /** 侧栏里点过"更多"的工作区要列多少个会话（工作区键 → 数目）；别的列 LISTED 个 */
   const listed = new Map<string, number>();
 
-  const toast = (message: string, level = "error") => update((a) => void a.toasts.push({ key: ++toastKey, message, level }));
+  const toast = (message: string, level = "error", link?: Toast["link"]) => update((a) => void a.toasts.push({ key: ++toastKey, message, level, ...(link ? { link } : {}) }));
   const failed = (e: unknown) => toast(e instanceof Error ? e.message : String(e));
   const wsOf = (session: string) => state.sessions[session]?.ws;
 

@@ -1612,6 +1612,17 @@ kbd {
 .toast [class^="t-"] {
   color: inherit;
 }
+.toast-link {
+  margin-left: 12px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
 @keyframes toast-in {
   from {
     opacity: 0;

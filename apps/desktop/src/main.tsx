@@ -2,6 +2,7 @@
 // 起一个 jade 回答侧栏和方块图：加过的第一个文件夹的，一个都没加过时用户目录的。
 // index.html 里的启动画面在第一次的列表到了之后淡出（最多等 SPLASH_MS）
 
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { homeDir } from "@tauri-apps/api/path";
@@ -14,7 +15,8 @@ import { prefs } from "./prefs.ts";
 import { autoHideScrollbars } from "./scrollbars.ts";
 import { tauriSpawn } from "./tauri.ts";
 import { base64 } from "./ui/Composer.tsx";
-import { type Host, Shell } from "./ui/Shell.tsx";
+import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
+import { checkForUpdate } from "./updates.ts";
 import { lockWheelAxis } from "./wheel.ts";
 import "./styles.css";
 
@@ -43,11 +45,24 @@ const storage: Storage = {
 
 const app = createApp(tauriSpawn, { storage });
 
-const m = messages({ addFolder: "Add a folder", attachImages: "Attach images", images: "Images" }, { addFolder: "添加文件夹", attachImages: "附加图片", images: "图片" });
+const m = messages(
+  { addFolder: "Add a folder", attachImages: "Attach images", images: "Images", newDesktop: (v: string) => `Jade desktop ${v} is available.`, download: "Download" },
+  { addFolder: "添加文件夹", attachImages: "附加图片", images: "图片", newDesktop: (v) => `Jade 桌面版 ${v} 已发布。`, download: "下载" },
+);
+
+const version = await getVersion().catch(() => undefined);
+const updates: Updates | undefined = version
+  ? {
+      version,
+      check: (force) => checkForUpdate({ current: version, ...(force ? { force } : {}) }),
+      open: (url) => invoke<void>("open_url", { url }),
+    }
+  : undefined;
 
 const MEDIA: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
 
 const host: Host = {
+  ...(updates ? { updates } : {}),
   async pickFolder() {
     const dir = await open({ directory: true, multiple: false, title: m().addFolder });
     return typeof dir === "string" ? dir : undefined;
@@ -113,3 +128,14 @@ void app.boot(first, home).finally(() =>
   ),
 );
 window.addEventListener("beforeunload", () => app.shutdown());
+
+/** 启动后等这么久再查桌面版的更新：启动画面淡出之后，提示才看得见 */
+const UPDATE_DELAY_MS = 5_000;
+// 开发时（bunx tauri dev）不查
+if (updates && prefs.checkUpdates() && !import.meta.env.DEV)
+  setTimeout(() => {
+    void updates
+      .check()
+      .then((r) => r && app.toast(m().newDesktop(r.version), "info", { label: m().download, url: r.url }))
+      .catch(() => {});
+  }, UPDATE_DELAY_MS);

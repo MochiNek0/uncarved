@@ -3,14 +3,16 @@
 // 外观记在窗口里（prefs.ts）；模型、插件、权限模式是 jade 的，经协议改，所有文件夹共用（都在 JADE_HOME 里）。
 // 问的是现在看的文件夹的 jade；没有时是起着的任意一个，都没起时是用户目录的（它停了就再起来）
 
-import { createEffect, For, type JSX, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, For, type JSX, onCleanup, Show } from "solid-js";
 import type { App } from "../app.ts";
 import { messages } from "../i18n.ts";
 import { type FontSize, type Language, prefs, type Theme } from "../prefs.ts";
 import type { SettingsPage } from "../store.ts";
+import type { Release } from "../updates.ts";
 import { I } from "./icons.tsx";
 import { ModelsPage } from "./Models.tsx";
 import { PluginsPage } from "./Plugins.tsx";
+import type { Updates } from "./Shell.tsx";
 
 const m = messages(
   {
@@ -45,6 +47,15 @@ const m = messages(
     protocol: "Protocol",
     jadeHome: "Jade home",
     jadeHomeHint: "Sessions, models, keys and plugin settings live here.",
+    desktop: "Jade desktop",
+    checkNow: "Check for updates",
+    checking: "Checking…",
+    upToDate: "Up to date",
+    available: (v: string) => `${v} is available`,
+    download: "Download",
+    checkFailed: (why: string) => `Couldn't check: ${why}`,
+    autoCheck: "Check for updates automatically",
+    autoCheckHint: "Once a day at start. jade itself updates on its own (jade/update); its version is above.",
   },
   {
     settings: "设置",
@@ -78,6 +89,15 @@ const m = messages(
     protocol: "协议",
     jadeHome: "Jade 主目录",
     jadeHomeHint: "会话、模型、密钥和插件设置都在这里。",
+    desktop: "Jade 桌面版",
+    checkNow: "检查更新",
+    checking: "正在检查…",
+    upToDate: "已是最新版本",
+    available: (v) => `有新版本 ${v}`,
+    download: "下载",
+    checkFailed: (why) => `检查失败：${why}`,
+    autoCheck: "自动检查更新",
+    autoCheckHint: "启动时检查，每天最多一次。jade 本身会自己更新（jade/update 插件），版本见上面。",
   },
 );
 
@@ -139,7 +159,50 @@ function Row(props: { title: string; hint?: JSX.Element; children: JSX.Element }
   );
 }
 
-export function Settings(props: { app: App }) {
+/** 关于页里桌面版的版本和"检查更新" */
+function DesktopVersion(props: { updates: Updates }) {
+  type Status = { kind: "idle" } | { kind: "checking" } | { kind: "current" } | { kind: "newer"; release: Release } | { kind: "failed"; why: string };
+  const [status, setStatus] = createSignal<Status>({ kind: "idle" });
+  const check = async () => {
+    setStatus({ kind: "checking" });
+    try {
+      const release = await props.updates.check(true);
+      setStatus(release ? { kind: "newer", release } : { kind: "current" });
+    } catch (e) {
+      setStatus({ kind: "failed", why: e instanceof Error ? e.message : String(e) });
+    }
+  };
+  const hint = () => {
+    const s = status();
+    if (s.kind === "checking") return m().checking;
+    if (s.kind === "current") return m().upToDate;
+    if (s.kind === "failed") return m().checkFailed(s.why);
+    if (s.kind === "newer")
+      return (
+        <>
+          {m().available(s.release.version)} ·{" "}
+          <button class="link" onClick={() => void props.updates.open(s.release.url).catch(() => {})}>
+            {m().download}
+          </button>
+        </>
+      );
+    return undefined;
+  };
+  return (
+    <>
+      <Row title={`${m().desktop} ${props.updates.version}`} hint={hint()}>
+        <button class="small" disabled={status().kind === "checking"} onClick={() => void check()}>
+          {m().checkNow}
+        </button>
+      </Row>
+      <Row title={m().autoCheck} hint={m().autoCheckHint}>
+        <Toggle checked={prefs.checkUpdates()} label={m().autoCheck} onChange={(v) => prefs.setCheckUpdates(v)} />
+      </Row>
+    </>
+  );
+}
+
+export function Settings(props: { app: App; updates?: Updates | undefined }) {
   const st = props.app.state;
   const page = () => st.settings ?? "general";
   const setPage = (p: SettingsPage) => props.app.openSettings(p);
@@ -313,6 +376,15 @@ export function Settings(props: { app: App }) {
                 </Row>
               </div>
             </section>
+            <Show when={props.updates}>
+              {(u) => (
+                <section class="set-section">
+                  <div class="list-card">
+                    <DesktopVersion updates={u()} />
+                  </div>
+                </section>
+              )}
+            </Show>
           </Show>
         </div>
       </div>

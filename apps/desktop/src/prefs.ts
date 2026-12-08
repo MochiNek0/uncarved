@@ -26,9 +26,11 @@ interface Saved {
   reviewWidth: number;
   /** 窗口不出现在截图、录屏、共享屏幕里（computer use 的截图看不见 jade 自己，desktop.md 10） */
   hideFromCapture: boolean;
+  /** 启动时自动检查桌面版有没有新版本（updates.ts） */
+  checkUpdates: boolean;
 }
 
-const DEFAULTS: Saved = { language: "system", theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520, hideFromCapture: true };
+const DEFAULTS: Saved = { language: "system", theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520, hideFromCapture: true, checkUpdates: true };
 
 function load(): Saved {
   try {
@@ -75,6 +77,8 @@ export const prefs = createRoot(() => {
     setReviewWidth: (w: number) => set({ reviewWidth: Math.round(Math.min(REVIEW_MAX, Math.max(REVIEW_MIN, w))) }),
     hideFromCapture: () => saved().hideFromCapture,
     setHideFromCapture: (hideFromCapture: boolean) => set({ hideFromCapture }),
+    checkUpdates: () => saved().checkUpdates,
+    setCheckUpdates: (checkUpdates: boolean) => set({ checkUpdates }),
   };
 });
 

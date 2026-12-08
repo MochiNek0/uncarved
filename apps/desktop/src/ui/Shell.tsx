@@ -23,6 +23,7 @@ import { WindowControls } from "./Window.tsx";
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg），应用图标也是从它画的
 import mascot from "../../../jade/assets/logo.svg";
 import { messages } from "../i18n.ts";
+import type { Release } from "../updates.ts";
 
 const m = messages(
   {
@@ -122,6 +123,17 @@ export interface Host {
   pickFolder(): Promise<string | undefined>;
   openFile(cwd: string, path: string): Promise<void>;
   files?: Files;
+  /** 桌面版自己的版本和更新检查（updates.ts）；测试里没有 */
+  updates?: Updates;
+}
+
+export interface Updates {
+  /** 这个桌面版的版本 */
+  version: string;
+  /** force：不管一天一次的缓存马上查，查不到时 reject */
+  check(force?: boolean): Promise<Release | undefined>;
+  /** 用浏览器打开下载页（只认发布页下面的网址） */
+  open(url: string): Promise<void>;
 }
 
 
@@ -236,10 +248,10 @@ export function Shell(props: { app: App; host: Host }) {
         </div>
       </div>
       <Show when={st.settings}>
-        <Settings app={a} />
+        <Settings app={a} updates={props.host.updates} />
       </Show>
       <Dialogs app={a} />
-      <Toasts app={a} />
+      <Toasts app={a} updates={props.host.updates} />
     </div>
   );
 }
@@ -704,10 +716,10 @@ function UsageSegments(props: { u: UsageInfo; limit?: number }) {
 }
 
 /** 提示：输入框上方居中的一条小胶囊，最多三条，过一会儿自己消失；鼠标停在上面时不消失，点一下就关 */
-function Toasts(props: { app: App }) {
+function Toasts(props: { app: App; updates?: Updates | undefined }) {
   const timers = new Map<number, ReturnType<typeof setTimeout>>();
   const [hover, setHover] = createSignal(false);
-  const life = (level: string) => (level === "info" ? 4000 : 8000);
+  const life = (t: { level: string; link?: unknown }) => (t.link ? 20_000 : t.level === "info" ? 4000 : 8000);
   createEffect(() => {
     const list = props.app.state.toasts;
     const keep = new Set(list.map((t) => t.key));
@@ -720,7 +732,7 @@ function Toasts(props: { app: App }) {
         setTimeout(() => {
           timers.delete(t.key);
           props.app.dismiss(t.key);
-        }, life(t.level)),
+        }, life(t)),
       );
     }
   });
@@ -739,6 +751,20 @@ function Toasts(props: { app: App }) {
         {(t) => (
           <div class={`toast ${t.level}`} role={t.level === "error" ? "alert" : "status"} onClick={() => props.app.dismiss(t.key)}>
             <Txt t={t.message} />
+            <Show when={t.link && props.updates ? t.link : undefined}>
+              {(l) => (
+                <button
+                  class="toast-link"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void props.updates!.open(l().url).catch(() => {});
+                    props.app.dismiss(t.key);
+                  }}
+                >
+                  {l().label}
+                </button>
+              )}
+            </Show>
           </div>
         )}
       </For>

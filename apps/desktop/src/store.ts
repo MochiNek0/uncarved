@@ -99,6 +99,8 @@ export interface Toast {
   level: string;
   /** UI.notice 的 id：同一个 id 原地改写 */
   id?: string;
+  /** 带一个打开网页的按钮（桌面版有新版本时的下载页）；有它的提示留得久一些 */
+  link?: { label: string; url: string };
 }
 
 export interface Job {
