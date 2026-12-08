@@ -579,6 +579,42 @@ describe("sessions started side by side", () => {
     await rm(path.join(w.home, "state", "locks", elsewhere.toLowerCase()));
     await host.close();
   });
+
+  test("delete keeps a session open elsewhere whose log name has capitals, and one whose lock was just made and is still empty", async () => {
+    const { w, host } = await setup();
+    const locks = path.join(w.home, "state", "locks");
+    const capital = (await host.sessions.open()).id;
+    const opening = (await host.sessions.open()).id;
+    await host.sessions.open();
+    // 日志文件名带大写（存储按文件名原样给 ID），锁文件照常是小写的
+    const upper = capital.toUpperCase();
+    await rename(path.join(w.home, "sessions", `${capital.toLowerCase()}.jsonl`), path.join(w.home, "sessions", `${upper}.jsonl`));
+    await writeFile(path.join(locks, capital.toLowerCase()), String(process.ppid));
+    // 别的 jade 刚用 wx 建好锁、还没写进程号
+    await writeFile(path.join(locks, opening.toLowerCase()), "");
+    expect(await host.sessions.delete!([upper, opening])).toEqual([]);
+    expect(await readFile(path.join(w.home, "sessions", `${upper}.jsonl`), "utf8")).toContain("session.started");
+    expect(await readFile(path.join(w.home, "sessions", `${opening.toLowerCase()}.jsonl`), "utf8")).toContain("session.started");
+    await rm(path.join(locks, capital.toLowerCase()));
+    await rm(path.join(locks, opening.toLowerCase()));
+    await host.close();
+  });
+
+  test("a lock another jade has just made and not yet written is not taken; once written, its process is named", async () => {
+    const { w, host } = await setup();
+    const id = (await host.sessions.open()).id;
+    await host.sessions.close();
+    const lock = path.join(w.home, "state", "locks", id.toLowerCase());
+    await writeFile(lock, "");
+    const opening = host.sessions.open({ resume: id });
+    await new Promise((r) => setTimeout(r, 200));
+    // 还在等：锁没被删掉、换成这个进程的
+    expect(await readFile(lock, "utf8")).toBe("");
+    await writeFile(lock, String(process.ppid));
+    await expect(opening).rejects.toThrow(`open in another jade (process ${process.ppid})`);
+    await rm(lock);
+    await host.close();
+  });
 });
 
 describe("switching frontends", () => {

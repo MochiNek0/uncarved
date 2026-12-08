@@ -15,7 +15,7 @@ import { diffLines, diffStats, unifiedPatch } from "@uncarved/jade-api/diff";
 import type { CardBlock, Commands, Completions, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Settings, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
 import type { Jade } from "@uncarved/jade-api";
 import { activity } from "./activity.ts";
-import { clean, fitCard, hasText, type Item, Items, itemsOf, MAX_DETAILS, withThumbs } from "./items.ts";
+import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, withThumbs } from "./items.ts";
 import { Trace, traceOf } from "./trace.ts";
 import { type UsageInfo, UsageMeter } from "./usage.ts";
 import type { Children } from "./children.ts";
@@ -425,12 +425,21 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
   /** 开始跟一个子会话：先订阅（还在跑的话），读日志建好状态，再接上读日志期间到的通知 */
   const watch = async (id: string): Promise<Watch> => {
     const live = children.get(id);
-    const options = { cwd, renderers, live: false, child: true, warn: (m: string) => void process.stderr.write(`jade: ${m}\n`) };
     let ready = false;
+    // Items 留着这个对象本身：读完日志后在它上面把 live 改成 true
+    const options: ItemsOptions = {
+      cwd,
+      renderers,
+      live: false,
+      child: true,
+      warn: (m: string) => void process.stderr.write(`jade: ${m}\n`),
+      // 读日志时的图片不解码（那时的项不发，session/items 另算）；之后发出去的项再解，也包括读日志时放进来、后来更新的
+      lazy: true,
+      emit: (op, item) => ready && send(w, op, withThumbs(item)),
+    };
     const w: Watch = {
       id,
-      // 读日志时的图片不解码（那时的项不发，session/items 另算）；之后发出去的项再解，也包括读日志时放进来、后来更新的
-      items: new Items({ ...options, lazy: true, emit: (op, item) => ready && send(w, op, withThumbs(item)) }),
+      items: new Items(options),
       delta: undefined,
       timer: undefined,
       usage: new UsageMeter(),
@@ -451,7 +460,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       throw e;
     }
     // 之后的是正在发生的：调用 renderer.before（例如按执行前的文件算 diff）
-    (options as { live: boolean }).live = true;
+    options.live = true;
     ready = true;
     for (const n of early) if (n.type !== "event" || n.event.seq > w.lastSeq) notice(w, n);
     return w;
@@ -724,7 +733,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         if (!opts.sessions.delete) throw new RpcFailure(NOT_FOUND, "this jade cannot delete sessions");
         const ids = p.sessions;
         if (!Array.isArray(ids) || !ids.every((x) => typeof x === "string" && x)) throw new RpcFailure(BAD_PARAMS, '"sessions" must be a list of session ids');
-        const deleted = new Set(await opts.sessions.delete(ids as string[]));
+        const deleted = new Set((await opts.sessions.delete(ids as string[])).map((x) => x.toLowerCase()));
         // 返回调用方给的写法；删不掉的（还开着）单列
         return { deleted: (ids as string[]).filter((x) => deleted.has(x.toLowerCase())), kept: (ids as string[]).filter((x) => !deleted.has(x.toLowerCase())) };
       }

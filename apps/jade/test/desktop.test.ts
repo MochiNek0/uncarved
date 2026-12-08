@@ -45,8 +45,9 @@ export default { process(ctx) {
 type Step = { say: string; delay?: number } | { tool: { name: string; input: unknown }; delay?: number };
 type Message = { jsonrpc: "2.0"; id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { code: number; message: string } };
 
-async function desktop(script: Step[], childScript: Step[] = []) {
+async function desktop(script: Step[], childScript: Step[] = [], config?: Record<string, unknown>) {
   const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-home-")));
+  if (config) await writeFile(path.join(home, "config.json"), JSON.stringify(config));
   const cwd = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-cwd-")));
   tmp.push(home, cwd);
   const dir = path.join(home, "plugins", "fake-model");
@@ -436,6 +437,31 @@ describe("jade --desktop", () => {
     const b = () => d.items(child).find((i) => i.kind === "tool" && i.state === "done" && i.card?.[0]?.width === 500);
     await d.next(() => !!b());
     expect(b().card[0].ref).toMatch(/^data:image\/png;base64,/);
+    await d.turnEnded(s);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("a watched sub-agent's write after the watch carries the diff from the file as it was before", async () => {
+    // 能写文件的子 Agent：它的写文件照常问人
+    const d = await desktop(
+      [{ tool: { name: "task", input: { description: "edit", prompt: "[child] edit" } } }, { say: "done" }],
+      [{ tool: { name: "read_file", input: { path: "a.txt" } } }, { tool: { name: "write_file", input: { path: "a.txt", content: "new\n" } }, delay: 1500 }, { say: "edited" }],
+      { "jade/task": { write: true } },
+    );
+    await writeFile(path.join(d.cwd, "a.txt"), "old\n");
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "delegate" });
+    await d.next(() => d.items(s).some((i) => i.kind === "tool" && i.child));
+    const child = d.items(s).find((i) => i.kind === "tool" && i.child).child as string;
+    // 写文件（等 1.5 秒才来）在 watch 之后
+    await d.call("session/watch", { session: child });
+    const ask = await d.next((m) => m.method === "ui/select");
+    d.write({ id: ask.id, result: { value: "once" } });
+    const done = () => d.items(child).find((i) => i.kind === "tool" && i.name === "write_file" && !["running", "awaiting"].includes(i.state));
+    await d.next(() => !!done());
+    expect(done()).toMatchObject({ state: "done" });
+    expect(done().card).toContainEqual(expect.objectContaining({ type: "diff", path: "a.txt", added: 1, removed: 1 }));
     await d.turnEnded(s);
     d.end();
     expect(await d.exited).toBe(0);

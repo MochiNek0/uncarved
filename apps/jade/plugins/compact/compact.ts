@@ -160,7 +160,7 @@ export function compactThreshold(window: number): number {
  * 请求体超过服务端的字节上限（HTTP 413，多半是图片太多）也算：压缩后较早的图片随旧消息一起被总结掉
  */
 const OVERFLOW =
-  /context[_ ]length[_ ]exceeded|maximum context length|context window|prompt is too long|input is too long|exceeds? the (model'?s? )?(maximum|max|context)|request[_ ]too[_ ]large|input length .* exceed|reduce the length of the (messages|input|prompt)|HTTP 413|payload too large|request entity too large|body too large|请求体.{0,8}(超过|超出|过大|太大)|请求.{0,4}(过大|太大)/i;
+  /context[_ ]length[_ ]exceeded|maximum context length|context window|prompt is too long|input is too long|exceeds? the (model'?s? )?(maximum|max|context)|request[_ ]too[_ ]large|input length .* exceed|reduce the length of the (messages|input|prompt)|HTTP 413|payload too large|request entity too large|body too large|请求体.{0,8}(超过|超出|过大|太大)|请求(内容|数据|消息|报文)?(过大|太大)/i;
 
 export function isContextOverflow(message: string | undefined): boolean {
   return message !== undefined && OVERFLOW.test(message);

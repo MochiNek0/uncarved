@@ -136,33 +136,47 @@ fn login_shell_path() -> Option<OsString> {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" }.into());
-    let mut child = Command::new(&shell)
+    shell_path(&shell, SHELL_TIMEOUT).map(OsString::from)
+}
+
+/// 在 shell 里跑一次，最多等 timeout。读 stdout 的线程一行行交过来，看到标记后面那一行就停：
+/// rc 文件起的后台进程会一直拿着这根管道，等读到头（EOF）可能永远等不到，所以不 join 读线程，到时间就不等了
+#[cfg(unix)]
+fn shell_path(shell: &str, timeout: Duration) -> Option<String> {
+    let mut child = Command::new(shell)
         .args(["-ilc", &format!("echo {PATH_MARK}; printenv PATH")])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
-        out
-    });
-    let deadline = std::time::Instant::now() + SHELL_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        while reader.read_until(b'\n', &mut buf).map(|n| n > 0).unwrap_or(false) {
+            if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
                 break;
             }
+            buf.clear();
+        }
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let mut out = String::new();
+    let mut found = None;
+    // 超时、或者读到头（发送端没了）都停
+    while let Ok(line) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+        out.push_str(&line);
+        if let Some(p) = shell_path_from(&out) {
+            found = Some(p.to_string());
+            break;
         }
     }
-    let out = reader.join().ok()?;
-    shell_path_from(&String::from_utf8_lossy(&out)).map(OsString::from)
+    // 还在跑就结束它，已经退出的 kill 失败也没关系；wait 只收这个 shell，不等它起的后台进程
+    let _ = child.kill();
+    let _ = child.wait();
+    found
 }
 
 #[cfg(not(unix))]
@@ -256,11 +270,14 @@ fn jade_start(app: AppHandle, procs: State<'_, Procs>, cwd: String, on_event: Ch
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::new();
+        let mut open = true;
         while reader.read_until(b'\n', &mut buf).map(|n| n > 0).unwrap_or(false) {
             let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
             buf.clear();
-            if !line.is_empty() && on_event.send(JadeEvent::Line { line }).is_err() {
-                break;
+            // 前端的通道没了（页面重新加载之类）：让 jade 退出，同时照样读完它的输出，不然它写满管道就卡住、一直不退出
+            if open && !line.is_empty() && on_event.send(JadeEvent::Line { line }).is_err() {
+                open = false;
+                stop(&map, id);
             }
         }
         let _ = err_thread.join();
@@ -514,6 +531,31 @@ mod tests {
         assert_eq!(shell_path_from(&out), Some("/home/a/.nvm/bin:/usr/bin"));
         assert_eq!(shell_path_from("/usr/bin\n"), None);
         assert_eq!(shell_path_from(&format!("{PATH_MARK}\n\n")), None);
+    }
+
+    /// rc 文件起的后台进程拿着 stdout 不放：照样拿到 PATH，不等它；shell 一直不出声时到时间就放弃
+    #[cfg(unix)]
+    #[test]
+    fn a_background_process_holding_the_shells_stdout_does_not_hang_the_path_lookup() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("jade-desktop-shell-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let shell = |name: &str, body: &str| {
+            let f = dir.join(name);
+            fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+            f.to_string_lossy().into_owned()
+        };
+        let started = std::time::Instant::now();
+        let daemon = shell("daemon", &format!("sleep 30 &\necho {PATH_MARK}\necho /fake/bin"));
+        assert_eq!(shell_path(&daemon, Duration::from_secs(10)).as_deref(), Some("/fake/bin"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let started = std::time::Instant::now();
+        let silent = shell("silent", "sleep 30 &\nsleep 30");
+        assert_eq!(shell_path(&silent, Duration::from_millis(300)), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

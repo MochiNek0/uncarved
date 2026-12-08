@@ -1,8 +1,10 @@
 // 屏幕锁：只有一块屏幕，同一时间只让一个 use_computer 调用操作它，不管调用来自哪个会话、哪个 jade 进程。
 // 工具的 concurrency: "exclusive" 只管同一个会话里的调用；这里跨会话、跨进程。
-// 锁文件是 $JADE_HOME/state/locks/computer，里面是持有它的进程号（和会话锁一样用 wx 新建）。
+// 锁文件是 $JADE_HOME/state/locks/computer，里面是持有它的进程号和这次调用的随机标记（"pid token"，和会话锁一样用 wx 新建）。
+// 同一个进程里的几个会话靠标记分开：进程号一样，标记不一样。
 // 拿不到时每隔一会儿再试，等到超时报错；持有它的进程已经不在（崩了、被杀）时接过来。
 
+import { randomUUID } from "node:crypto";
 import { mkdir, open as openFile, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
@@ -13,8 +15,8 @@ const POLL_MS = 500;
 /** 刚用 wx 建好、还没写进程号的锁文件：超过这么久还是空的就当作没人持有 */
 const EMPTY_MS = 5_000;
 
-/** 这个进程现在持有锁 */
-let heldHere = false;
+/** 这个进程里正持有（或正在放掉）锁的调用的标记 */
+const heldHere = new Set<string>();
 
 export class ScreenBusy extends Error {}
 
@@ -29,9 +31,11 @@ export async function withScreen<T>(home: string, signal: AbortSignal, onWait: (
   await mkdir(path.dirname(file), { recursive: true });
   const deadline = Date.now() + waitMs;
   let waited = false;
+  const token = randomUUID();
+  const mine = `${process.pid} ${token}`;
   for (;;) {
     signal.throwIfAborted();
-    const holder = await take(file);
+    const holder = await take(file, mine, token);
     if (holder === "taken") break;
     if (!waited) {
       waited = true;
@@ -44,24 +48,36 @@ export async function withScreen<T>(home: string, signal: AbortSignal, onWait: (
     }
     await sleep(Math.min(POLL_MS, deadline - Date.now()), signal);
   }
-  heldHere = true;
   try {
     return await fn();
   } finally {
-    heldHere = false;
-    // 只删自己的：万一别人当它过期接了过去，不删别人的锁
-    const text = (await readFile(file, "utf8").catch(() => undefined))?.trim();
-    if (text === String(process.pid)) await rm(file, { force: true }).catch(() => {});
+    // 只删自己的：万一别人当它过期接了过去，不删别人的锁。删完才从 heldHere 拿掉标记，
+    // 不然同一个进程里等着的调用会在读文件和删文件之间把它当过期的接走，接着被这里删掉
+    try {
+      const text = (await readFile(file, "utf8").catch(() => undefined))?.trim();
+      if (text === mine) await rm(file, { force: true }).catch(() => {});
+    } finally {
+      heldHere.delete(token);
+    }
   }
 }
 
 /** 试着拿一次：拿到了回 "taken"，否则回持有它的进程号（文件刚建好、还没写进程号时没有） */
-async function take(file: string): Promise<"taken" | number | undefined> {
+async function take(file: string, mine: string, token: string): Promise<"taken" | number | undefined> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const f = await openFile(file, "wx");
-      await f.writeFile(String(process.pid));
-      await f.close();
+      // 先记下标记再写文件：写进去之后别的调用读到它时，它已经算持有
+      heldHere.add(token);
+      try {
+        await f.writeFile(mine);
+        await f.close();
+      } catch (e) {
+        await f.close().catch(() => {});
+        await rm(file, { force: true }).catch(() => {});
+        heldHere.delete(token);
+        throw e;
+      }
       return "taken";
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
@@ -77,10 +93,11 @@ async function take(file: string): Promise<"taken" | number | undefined> {
 async function holderOf(file: string): Promise<number | undefined | "stale"> {
   const text = (await readFile(file, "utf8").catch(() => undefined))?.trim();
   if (text === undefined) return undefined;
-  const pid = Number(text);
+  const [first = "", token] = text.split(/\s+/);
+  const pid = Number(first);
   if (Number.isInteger(pid) && pid > 0) {
-    // 自己的进程号但这个进程没持有：上一个用这个进程号的 jade 留下的
-    return (pid === process.pid ? heldHere : alive(pid)) ? pid : "stale";
+    // 自己的进程号：标记是这个进程里正持有的调用的才算持有；没有标记或标记不认识，是上一个用这个进程号的 jade 留下的
+    return (pid === process.pid ? token !== undefined && heldHere.has(token) : alive(pid)) ? pid : "stale";
   }
   const age = await stat(file).then((s) => Date.now() - s.mtimeMs, () => 0);
   return age < EMPTY_MS ? undefined : "stale";

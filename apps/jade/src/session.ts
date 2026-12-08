@@ -603,10 +603,15 @@ export class Sessions implements SessionManager {
     const dir = path.dirname(this.#lockFile("x"));
     const elsewhere = new Set<string>();
     for (const name of await readdir(dir).catch(() => [] as string[])) {
-      const pid = Number((await readFile(path.join(dir, name), "utf8").catch(() => "")).trim());
-      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && alive(pid)) elsewhere.add(name);
+      // 别的进程拿着的，和刚建好还没写进程号的（正在被打开）都算开着
+      if ((await lockHolder(path.join(dir, name))) !== "stale") elsewhere.add(name.toLowerCase());
     }
-    return store.delete(sessions, { keep: (id) => this.#live.has(id) || this.#locks.has(id) || elsewhere.has(id) });
+    // 这几个集合里都是小写的 ID，存储给的是日志文件名里的原样
+    const open = (id: string) => {
+      const key = id.toLowerCase();
+      return this.#live.has(key) || this.#locks.has(key) || elsewhere.has(key);
+    };
+    return store.delete(sessions, { keep: open });
   }
 
   #isStarted(id: string): boolean {
@@ -1165,23 +1170,30 @@ export class Sessions implements SessionManager {
     }
     const file = this.#lockFile(id);
     await mkdir(path.dirname(file), { recursive: true });
-    for (let attempt = 0; ; attempt++) {
+    // 锁文件刚被别的进程建好、还没写进程号时等它写完；等不到（或一直抢不到）就报错
+    const deadline = Date.now() + 2 * LOCK_EMPTY_MS;
+    for (;;) {
       try {
         const f = await openFile(file, "wx");
-        await f.writeFile(String(process.pid));
-        await f.close();
+        try {
+          await f.writeFile(String(process.pid));
+          await f.close();
+        } catch (e) {
+          await f.close().catch(() => {});
+          await rm(file, { force: true }).catch(() => {});
+          throw e;
+        }
         break;
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-        // 锁文件在：持有它的进程还在就说是哪个（第二次也一样：两个进程同时接手过期的锁，输的那个看到的是赢的那个）
-        const pid = Number((await readFile(file, "utf8").catch(() => "")).trim());
-        if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && alive(pid)) {
-          throw new Error(`session ${id} is open in another jade (process ${pid}); close it there first`);
-        }
-        if (attempt > 0) throw e;
       }
-      // 持有它的进程不在了：删掉过期的锁再试一次
-      await rm(file, { force: true });
+      // 锁文件在：持有它的进程还在就说是哪个（两个进程同时接手过期的锁，输的那个看到的是赢的那个）
+      const holder = await lockHolder(file);
+      if (typeof holder === "number") throw new Error(`session ${id} is open in another jade (process ${holder}); close it there first`);
+      if (Date.now() >= deadline) throw new Error(`session ${id} is being opened by another jade; try again`);
+      // 持有它的进程不在了：在 takeover 保护下再看一次还是过期的才删，删完马上再试；别的情况（文件刚建好、别人正在接手）等一会儿
+      if (holder === "stale" && (await removeStaleLock(file))) continue;
+      await new Promise((r) => setTimeout(r, LOCK_POLL_MS));
     }
     this.#locks.set(key, 1);
   }
@@ -1209,6 +1221,47 @@ export class Sessions implements SessionManager {
       this.#host.untrack(p.owner.plugin, p.owner.scope);
       for (const e of await p.owner.scope.close(DISPOSE_TIMEOUT_MS, deadline)) this.#host.report(e instanceof Error ? e.message : String(e));
     }
+  }
+}
+
+/** 会话锁文件刚用 wx 建好、还没写进程号：超过这么久还是空的就当作没人持有 */
+const LOCK_EMPTY_MS = 5_000;
+const LOCK_POLL_MS = 50;
+
+/**
+ * 会话锁现在的持有者：别的还活着的进程的进程号；文件不在了、刚建好还没写进程号时 undefined；
+ * 持有它的进程已经不在、或是上一个用这个进程号的 jade 留下的（同一个进程里的重复打开由 #locks 挡）时 "stale"
+ */
+async function lockHolder(file: string): Promise<number | undefined | "stale"> {
+  const text = (await readFile(file, "utf8").catch(() => undefined))?.trim();
+  if (text === undefined) return undefined;
+  const pid = Number(text);
+  if (text !== "" && Number.isInteger(pid) && pid > 0) return pid !== process.pid && alive(pid) ? pid : "stale";
+  const age = await stat(file).then((s) => Date.now() - s.mtimeMs, () => 0);
+  return age < LOCK_EMPTY_MS ? undefined : "stale";
+}
+
+/**
+ * 删掉过期的会话锁。几个进程可能同时看到它过期：先用 wx 建 <锁>.takeover，建到的那个在里面再看一次还是过期的才删，
+ * 别的这次不删。不然一个删了旧锁、建了自己的锁之后，另一个会把这把新锁也删掉，两个进程一起开着同一个会话。
+ * 返回 true 时可以马上再试着拿
+ */
+async function removeStaleLock(file: string): Promise<boolean> {
+  const guard = `${file}.takeover`;
+  try {
+    await (await openFile(guard, "wx")).close();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    // 接手的进程在中间崩了：留下的 takeover 放久了就删
+    const age = await stat(guard).then((s) => Date.now() - s.mtimeMs, () => 0);
+    if (age >= LOCK_EMPTY_MS) await rm(guard, { force: true }).catch(() => {});
+    return false;
+  }
+  try {
+    if ((await lockHolder(file)) === "stale") await rm(file, { force: true });
+    return true;
+  } finally {
+    await rm(guard, { force: true }).catch(() => {});
   }
 }
 

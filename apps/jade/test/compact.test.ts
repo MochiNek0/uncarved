@@ -65,6 +65,12 @@ describe("jade/compact helpers", () => {
     expect(isContextOverflow("Request Entity Too Large")).toBe(true);
     expect(isContextOverflow("anthropic HTTP 500: upstream took 4130ms")).toBe(false);
     expect(isContextOverflow("Rate limit reached: too many tokens per minute")).toBe(false);
+    expect(isContextOverflow("请求过大")).toBe(true);
+    expect(isContextOverflow("请求内容太大")).toBe(true);
+    // 限流、过载：请求太多，不是请求太大
+    expect(isContextOverflow("当前请求量过大，请稍后重试")).toBe(false);
+    expect(isContextOverflow("请求频率过大")).toBe(false);
+    expect(isContextOverflow("请求并发过大")).toBe(false);
     expect(isContextOverflow("invalid api key")).toBe(false);
     expect(isContextOverflow(undefined)).toBe(false);
   });

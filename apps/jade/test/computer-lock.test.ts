@@ -18,7 +18,7 @@ describe("screen lock", () => {
   test("holds the lock while running and removes it after", async () => {
     const h = home();
     const seen = await withScreen(h, never, () => {}, async () => readFileSync(lockFile(h), "utf8"));
-    expect(seen).toBe(String(process.pid));
+    expect(seen).toMatch(new RegExp(`^${process.pid} [0-9a-f-]{36}$`));
     expect(existsSync(lockFile(h))).toBe(false);
   });
 
@@ -116,6 +116,30 @@ describe("screen lock", () => {
     for (let i = 0; i < lines.length; i += 2) expect(lines.slice(i, i + 2)).toEqual(["enter", "leave"]);
     expect(existsSync(lockFile(h))).toBe(false);
   }, 60_000);
+
+  test("a lock left with this process's id and an unknown token is taken over", async () => {
+    const h = home();
+    plant(h, `${process.pid} 00000000-0000-0000-0000-000000000000`);
+    expect(await withScreen(h, never, () => {}, async () => true, 300)).toBe(true);
+  });
+
+  test("calls in one process never hold the screen together, nor let another process in while one holds it", async () => {
+    const h = home();
+    let inside = 0;
+    let overlap = false;
+    const run = () =>
+      withScreen(h, never, () => {}, async () => {
+        if (++inside > 1) overlap = true;
+        // 持有期间锁文件一直是这次调用的：没被同进程里等着的调用当过期删掉
+        const text = readFileSync(lockFile(h), "utf8");
+        await Bun.sleep(5);
+        expect(readFileSync(lockFile(h), "utf8")).toBe(text);
+        inside--;
+      }, 10_000);
+    await Promise.all(Array.from({ length: 8 }, run));
+    expect(overlap).toBe(false);
+    expect(existsSync(lockFile(h))).toBe(false);
+  });
 
   test("releases the lock when the work throws", async () => {
     const h = home();
