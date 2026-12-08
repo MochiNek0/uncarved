@@ -58,6 +58,12 @@ describe("jade/compact helpers", () => {
     expect(isContextOverflow("This model's maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens.")).toBe(true);
     expect(isContextOverflow("400 context_length_exceeded")).toBe(true);
     expect(isContextOverflow("Your input exceeds the context window of this model.")).toBe(true);
+    // 请求体超过服务端的字节上限（图片太多）
+    expect(isContextOverflow('anthropic HTTP 413: 413 {"type":"error","error":{"type":"invalid_request_error","message":"请求体超过允许上限"}}')).toBe(true);
+    expect(isContextOverflow('{"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum allowed number of bytes."}}')).toBe(true);
+    expect(isContextOverflow("413 Payload Too Large")).toBe(true);
+    expect(isContextOverflow("Request Entity Too Large")).toBe(true);
+    expect(isContextOverflow("anthropic HTTP 500: upstream took 4130ms")).toBe(false);
     expect(isContextOverflow("Rate limit reached: too many tokens per minute")).toBe(false);
     expect(isContextOverflow("invalid api key")).toBe(false);
     expect(isContextOverflow(undefined)).toBe(false);
@@ -276,7 +282,7 @@ describe("jade/compact in a session", () => {
     expect(shared.requests[3]!.tools).toEqual([]);
     expect(textOf(shared.requests[4]!.messages[0]!.content)).toContain("SUMMARY");
     expect(textOf(s.state.messages.at(-1)!.content)).toBe("C");
-    expect(shared.notes.some((n) => n.includes("exceeded the model's context window"))).toBe(true);
+    expect(shared.notes.some((n) => n.includes("too long or too large for the model"))).toBe(true);
     const ends = (await s.history()).filter((e) => e.type === "turn.ended").map((e) => (e.data as { reason: string }).reason);
     expect(ends).toEqual(["end", "end", "error", "end"]);
 

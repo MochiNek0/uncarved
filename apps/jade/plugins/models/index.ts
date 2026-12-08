@@ -12,6 +12,7 @@ import type { Commands, Models } from "@uncarved/jade-api/services";
 import { contextWindow } from "./context.ts";
 import { envWithFile, hasProvider, parseTokens } from "./config.ts";
 import { configurator } from "./configure.ts";
+import { type Codec, fitRequest, hasMediaIn } from "./images.ts";
 import { isBuiltinKind, KEY_KEY, listModels, MODEL_KEY, providerFromEnv, providerInfo, providerKind, RateGate, pdfFromEnv, rpmFromEnv, visionFromEnv, withRetry, type RetriedResponse, type RetryingProvider, type RetryOptions, withSessionHeader } from "./provider.ts";
 import { priceAt } from "./price.ts";
 import { MODEL_SETTINGS, parseSavedServices, readSavedServices, type Env, type SavedService } from "./saved.ts";
@@ -31,6 +32,13 @@ type RetryInfo = Parameters<NonNullable<RetryOptions["onRetry"]>>[0];
 const retryShows = new Map<string, (info: RetryInfo) => void>();
 /** 重试的提示；next 是接下来做什么（"retrying in 5s"） */
 const retryText = ({ attempt, retries, error }: RetryInfo, next: string) => `model request failed (${error.message}); ${next} (retry ${attempt}, at most ${retries})`;
+
+/** 请求里有图片时才加载解码的库（和 provider 在同一个 vendor 文件里，发请求前已经加载过） */
+async function fit(request: ModelRequest): Promise<ModelRequest> {
+  if (!hasMediaIn(request)) return request;
+  const { jpeg, PNG } = await import("./vendor.ts");
+  return fitRequest(request, { jpeg, PNG } as unknown as Codec);
+}
 
 export default definePlugin({
   async process(ctx) {
@@ -157,8 +165,10 @@ export default definePlugin({
       return m?.price ? priceAt(m.price, at) : undefined;
     };
 
-    const current: RetryingProvider["complete"] = (request, options) => provider().then((p) => p.complete(request, options));
-    const complete: Models["complete"] = (request, { model, ...options }) => (model ? saved(model).then((p) => p.complete(request, options)) : current(request, options));
+    // 发出前缩小图片、限制图片的总量（images.ts）：所有请求都经这两个函数
+    const current: RetryingProvider["complete"] = (request, options) => provider().then(async (p) => p.complete(await fit(request), options));
+    const complete: Models["complete"] = (request, { model, ...options }) =>
+      model ? saved(model).then(async (p) => p.complete(await fit(request), options)) : current(request, options);
 
     // 转发的 provider：会话创建时固定的是这个壳，/model 之后下一次请求就用新的配置
     ctx.provide("provider@1", { id: "jade/models", complete: current } satisfies Provider);

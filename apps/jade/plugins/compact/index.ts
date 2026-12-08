@@ -129,7 +129,7 @@ export default definePlugin({
       },
     });
 
-    // 上下文溢出后压缩重试，每次用户输入只重试一次
+    // 上下文溢出（或请求体太大）后压缩重试，每次用户输入只重试一次
     let retried = false;
     ctx.kernel.hook({
       kind: "observe",
@@ -145,7 +145,7 @@ export default definePlugin({
         const ui = ctx.service<UI>("ui@1");
         const window = models.current()?.contextWindow;
         ui?.notify(
-          "the request exceeded the model's context window; compacting the history and retrying" +
+          "the request was too long or too large for the model; compacting the history and retrying" +
             (configured || !window ? "" : ` (jade assumed a ${window}-token window; set the real one with JADE_CONTEXT_WINDOW)`),
           "warning",
         );

@@ -155,9 +155,12 @@ export function compactThreshold(window: number): number {
   return Math.max(Math.floor(window * 0.4), Math.min(120_000, Math.floor(window * 0.8)));
 }
 
-/** 服务端因为请求超出上下文窗口而拒绝的错误。各家的说法不同，按常见的措辞匹配 */
+/**
+ * 服务端因为请求太长或太大而拒绝的错误。各家的说法不同，按常见的措辞匹配。
+ * 请求体超过服务端的字节上限（HTTP 413，多半是图片太多）也算：压缩后较早的图片随旧消息一起被总结掉
+ */
 const OVERFLOW =
-  /context[_ ]length[_ ]exceeded|maximum context length|context window|prompt is too long|input is too long|exceeds? the (model'?s? )?(maximum|max|context)|request too large|input length .* exceed|reduce the length of the (messages|input|prompt)/i;
+  /context[_ ]length[_ ]exceeded|maximum context length|context window|prompt is too long|input is too long|exceeds? the (model'?s? )?(maximum|max|context)|request[_ ]too[_ ]large|input length .* exceed|reduce the length of the (messages|input|prompt)|HTTP 413|payload too large|request entity too large|body too large|请求体.{0,8}(超过|超出|过大|太大)|请求.{0,4}(过大|太大)/i;
 
 export function isContextOverflow(message: string | undefined): boolean {
   return message !== undefined && OVERFLOW.test(message);
