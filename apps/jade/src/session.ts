@@ -637,14 +637,14 @@ export class Sessions implements SessionManager {
     await this.#lock(id);
     const s: LiveSession = new LiveSession(id, store, host.report, () => this.#guarded(s));
     this.#live.add(s.id.toLowerCase());
-    // 复制出的会话：先写好日志，再和恢复一样打开。打开失败时留下的日志没人引用，不影响原会话
-    if (opts.fork) await copyLog(store, opts.fork.session, opts.fork.before, s.id);
-    // 直接恢复一个子会话（例如按 id）：层数从日志里的 parent 往上数
-    if (opts.resume !== undefined || opts.fork) s.depth = await depthOf(store, s.id);
     let rt: Runtime;
     const core = this.#corePlugin(s);
     const kernelPlugins = () => [core, ...s.parts.map((p) => p.kernel())];
     try {
+      // 复制出的会话：先写好日志，再和恢复一样打开。打开失败时留下的日志没人引用，不影响原会话
+      if (opts.fork) await copyLog(store, opts.fork.session, opts.fork.before, s.id);
+      // 直接恢复一个子会话（例如按 id）：层数从日志里的 parent 往上数
+      if (opts.resume !== undefined || opts.fork) s.depth = await depthOf(store, s.id);
       for (const p of host.active()) if (p.module.session) await this.#join(s, p);
       const plugins = kernelPlugins();
       rt = opts.resume !== undefined || opts.fork
@@ -655,6 +655,7 @@ export class Sessions implements SessionManager {
       // session() 里排进来的输入不会再执行了
       s.leave();
       await this.#closeParts(s);
+      this.#live.delete(s.id.toLowerCase());
       await this.#unlock(id);
       throw e;
     }
@@ -1171,12 +1172,15 @@ export class Sessions implements SessionManager {
         await f.close();
         break;
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "EEXIST" || attempt > 0) throw e;
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        // 锁文件在：持有它的进程还在就说是哪个（第二次也一样：两个进程同时接手过期的锁，输的那个看到的是赢的那个）
+        const pid = Number((await readFile(file, "utf8").catch(() => "")).trim());
+        if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && alive(pid)) {
+          throw new Error(`session ${id} is open in another jade (process ${pid}); close it there first`);
+        }
+        if (attempt > 0) throw e;
       }
-      const pid = Number((await readFile(file, "utf8").catch(() => "")).trim());
-      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && alive(pid)) {
-        throw new Error(`session ${id} is open in another jade (process ${pid}); close it there first`);
-      }
+      // 持有它的进程不在了：删掉过期的锁再试一次
       await rm(file, { force: true });
     }
     this.#locks.set(key, 1);

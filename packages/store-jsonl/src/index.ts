@@ -255,21 +255,60 @@ export class JsonlLogStore implements LogStore {
   }
 
   /**
-   * 删掉这些会话（用户要删的），连同和它们互相引用的那一组（子 Agent 的会话）；返回删掉的会话 ID。
-   * 一组里有正在写（有锁文件）或 keep 的会话时整组不删。删完同样清理没人引用的内容文件
+   * 删掉这些会话（用户要删的），连同它们的子会话（日志里 parent 是它的，一层层往下）；返回删掉的会话 ID。
+   * 只顺着 parent 往下找，不像 prune 那样按任意引用连成组：复制出的会话（分叉）带着原会话的 child 引用，按组删会把原会话也删掉。
+   * 子会话还被留下的日志引用（例如分叉里复制来的 child）时留着它，引用总能解析到。
+   * 一个会话连同子会话里有正在写（有锁文件）或 keep 的时，这个会话整个不删。删完同样清理没人引用的内容文件
    */
   async delete(sessionIds: readonly string[], opts: { keep?: (sessionId: string) => boolean; now?: number } = {}): Promise<string[]> {
     const now = opts.now ?? Date.now();
-    const { logs, root, locked } = await this.#scan(now, -Infinity);
-    const wanted = new Set(sessionIds.map((id) => root(id.toLowerCase())));
-    const held = new Set<string>();
-    for (const id of logs.keys()) if (locked.has(id) || opts.keep?.(id)) held.add(root(id));
-    return this.#remove([...logs.keys()].filter((id) => wanted.has(root(id)) && !held.has(root(id))), logs, now);
+    const { logs, locked } = await this.#scan(now, -Infinity);
+    const byLower = new Map([...logs.keys()].map((id) => [id.toLowerCase(), id]));
+    const children = new Map<string, string[]>();
+    for (const [id, log] of logs) {
+      if (log.parent === undefined) continue;
+      const list = children.get(log.parent) ?? [];
+      list.push(id);
+      children.set(log.parent, list);
+    }
+    /** 一个会话和它一层层的子会话 */
+    const family = (id: string): string[] => {
+      const out = new Set<string>();
+      const todo = [id];
+      while (todo.length) {
+        const x = todo.pop()!;
+        if (out.has(x)) continue;
+        out.add(x);
+        todo.push(...(children.get(x.toLowerCase()) ?? []));
+      }
+      return [...out];
+    };
+    const asked = new Set<string>();
+    const doomed = new Set<string>();
+    for (const wanted of sessionIds) {
+      const id = byLower.get(wanted.toLowerCase());
+      if (id === undefined) continue;
+      const members = family(id);
+      if (members.some((m) => locked.has(m) || opts.keep?.(m))) continue;
+      asked.add(id);
+      for (const m of members) doomed.add(m);
+    }
+    // 留下的日志还引用着的子会话也留下；留下的子会话又引用它的子会话，一轮轮直到不变
+    for (let changed = true; changed; ) {
+      changed = false;
+      const refsLeft = new Set([...logs].filter(([id]) => !doomed.has(id)).flatMap(([, log]) => log.refs));
+      for (const id of doomed) {
+        if (asked.has(id) || !refsLeft.has(id.toLowerCase())) continue;
+        doomed.delete(id);
+        changed = true;
+      }
+    }
+    return this.#remove([...doomed], logs, now);
   }
 
   /** 读一遍全部日志：每个会话过没过期（最后写入早于 before、或离开了的空会话，有锁的不算）、引用了谁、用了哪些内容文件，按引用连成组 */
   async #scan(now: number, before: number) {
-    const logs = new Map<string, { expired: boolean; refs: string[]; blobs: string[] }>();
+    const logs = new Map<string, { expired: boolean; refs: string[]; parent: string | undefined; blobs: string[] }>();
     const up = new Map<string, string>();
     const root = (id: string): string => {
       let r = id;
@@ -302,6 +341,8 @@ export class JsonlLogStore implements LogStore {
         expired: !locked.has(id) && (mtime < before || empty),
         // parent 和 child 都是 { sessionId, ... }；多认出几个只会少删
         refs: [...text.matchAll(/"sessionId":"([^"\\]+)"/g)].map((m) => m[1]!.toLowerCase()),
+        // 子会话的 session.started 里的 parent（第一条就是）：delete 只顺着它往下找
+        parent: /"parent":\{[^{}]*"sessionId":"([^"\\]+)"/.exec(text.slice(0, text.indexOf("\n") + 1 || undefined))?.[1]?.toLowerCase(),
         blobs: [...text.matchAll(/"\$blob":"([^"\\]+)"/g)].map((m) => m[1]!),
       });
     }

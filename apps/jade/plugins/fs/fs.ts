@@ -174,7 +174,9 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
       // 不是 UTF-8 的文件（多半是 GBK）照样给模型看，但不算读过：改它会把原来的字节写坏
       const strict = utf8(buf);
       const text = strict ?? legacyText(buf);
-      const note = strict === undefined ? `\n(${notUtf8(display(cwd, full))})` : "";
+      // 有的模型把可选参数都填上：文本文件不管 pages、不报错，但说一声，免得它以为读到的就是那几页
+      const pagesNote = pages ? "\n(pages is only for PDF files and was ignored; use offset and limit for text)" : "";
+      const note = (strict === undefined ? `\n(${notUtf8(display(cwd, full))})` : "") + pagesNote;
       if (strict !== undefined) remember(full, info, opts.responses?.calls ?? -1, ctx?.toolUseId);
       if (text.length === 0) return { content: "(empty file)" };
       const lines = text.split(/\r?\n/);

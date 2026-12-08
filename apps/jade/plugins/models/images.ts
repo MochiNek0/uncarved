@@ -78,7 +78,9 @@ function shrink(source: Base64Source, codec: Codec): Base64Source {
     const img = type === "image/png" ? codec.PNG.sync.read(buf) : codec.jpeg.decode(buf, { useTArray: true, formatAsRGBA: true, maxResolutionInMP: MAX_DECODE_PIXELS / 1e6 });
     const scale = Math.min(1, MAX_SIDE / Math.max(img.width, img.height));
     if (scale === 1 && source.data.length <= SMALL) return source;
-    const fitted = scale === 1 ? img : resample(img, Math.max(1, Math.round(img.width * scale)), Math.max(1, Math.round(img.height * scale)));
+    const sized = scale === 1 ? img : resample(img, Math.max(1, Math.round(img.width * scale)), Math.max(1, Math.round(img.height * scale)));
+    // jpeg-js 不管 EXIF 的方向，重新编码的 JPEG 也不带 EXIF：先把像素转正，不然竖拍的照片发出去是横的
+    const fitted = type === "image/jpeg" ? orient(sized, jpegOrientation(buf)) : sized;
     const jpeg = Buffer.from(codec.jpeg.encode({ ...fitted, data: onWhite(fitted.data) }, JPEG_QUALITY).data).toString("base64");
     // 尺寸没变时，省得不多就不换：换了格式，缓存的前缀也跟着变
     if (scale === 1 && jpeg.length > source.data.length * 0.75) return source;
@@ -86,6 +88,70 @@ function shrink(source: Base64Source, codec: Codec): Base64Source {
   } catch {
     return source;
   }
+}
+
+/** JPEG 里 EXIF 的 Orientation（1 到 8，1 是正的）；没有、读不懂时是 1 */
+export function jpegOrientation(buf: Uint8Array): number {
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (buf.length < 4 || view.getUint16(0) !== 0xffd8) return 1;
+  let at = 2;
+  while (at + 4 <= buf.length && buf[at] === 0xff) {
+    const marker = buf[at + 1]!;
+    // 图像数据开始了：后面没有 EXIF
+    if (marker === 0xda || marker === 0xd9) return 1;
+    const len = view.getUint16(at + 2);
+    if (len < 2) return 1;
+    const body = at + 4;
+    if (marker === 0xe1 && body + 14 <= buf.length && String.fromCharCode(...buf.subarray(body, body + 6)) === "Exif\0\0") {
+      const tiff = body + 6;
+      const le = view.getUint16(tiff) === 0x4949;
+      const u16 = (o: number) => (o + 2 <= buf.length ? view.getUint16(o, le) : 0);
+      const u32 = (o: number) => (o + 4 <= buf.length ? view.getUint32(o, le) : 0);
+      const ifd = tiff + u32(tiff + 4);
+      const n = u16(ifd);
+      for (let i = 0; i < n; i++) {
+        const entry = ifd + 2 + i * 12;
+        if (entry + 12 > buf.length) break;
+        if (u16(entry) === 0x0112) {
+          const o = u16(entry + 8);
+          return o >= 1 && o <= 8 ? o : 1;
+        }
+      }
+      return 1;
+    }
+    at = body + len - 2;
+  }
+  return 1;
+}
+
+/** 按 EXIF 的 Orientation 把像素转成正着看的样子（2 到 8：镜像、旋转、转置） */
+export function orient(src: Bitmap, o: number): Bitmap {
+  if (o < 2 || o > 8) return src;
+  const { width: w, height: h } = src;
+  const swap = o >= 5;
+  const W = swap ? h : w;
+  const H = swap ? w : h;
+  const out = new Uint8Array(src.data.length);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      // 目标 (x, y) 取原图的哪个像素
+      const [sx, sy] =
+        o === 2 ? [w - 1 - x, y]
+        : o === 3 ? [w - 1 - x, h - 1 - y]
+        : o === 4 ? [x, h - 1 - y]
+        : o === 5 ? [y, x]
+        : o === 6 ? [y, h - 1 - x]
+        : o === 7 ? [w - 1 - y, h - 1 - x]
+        : [w - 1 - y, x];
+      const i = (sy * w + sx) * 4;
+      const j = (y * W + x) * 4;
+      out[j] = src.data[i]!;
+      out[j + 1] = src.data[i + 1]!;
+      out[j + 2] = src.data[i + 2]!;
+      out[j + 3] = src.data[i + 3]!;
+    }
+  }
+  return { width: W, height: H, data: out };
 }
 
 /** PNG 的宽高（IHDR），解码前看一眼，太大的不解 */

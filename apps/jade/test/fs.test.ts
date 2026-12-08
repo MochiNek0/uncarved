@@ -247,8 +247,9 @@ describe("fs tools", () => {
     expect(text.text).toContain("--- page 2 ---\nPage 2 says hello 2");
     expect(await run(tools, "read_file", { path: "doc.pdf", pages: "13" })).toMatchObject({ isError: true, text: expect.stringContaining("past the end") });
     await writeFile(path.join(cwd, "a.txt"), "x\n");
-    // 有的模型把可选参数都填上：文本文件不管 pages，PDF 的 "" 当没给
-    expect(await run(tools, "read_file", { path: "a.txt", pages: "1" })).toMatchObject({ isError: false, text: "1\tx" });
+    // 有的模型把可选参数都填上：文本文件不管 pages（不报错，但说一声），PDF 的 "" 当没给
+    expect(await run(tools, "read_file", { path: "a.txt", pages: "3-5" })).toMatchObject({ isError: false, text: "1\tx\n(pages is only for PDF files and was ignored; use offset and limit for text)" });
+    expect(await run(tools, "read_file", { path: "a.txt", pages: "" })).toMatchObject({ isError: false, text: "1\tx" });
     expect(await run(tools, "read_file", { path: "doc.pdf", pages: "" })).toMatchObject({ isError: false, text: expect.stringContaining("--- page 2 ---") });
   });
 

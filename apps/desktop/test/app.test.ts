@@ -510,4 +510,14 @@ test("a jade that cannot start, or exits, is reported with its reason", async ()
   const w = () => dying.state.workspaces[keyOf(cwd)]!;
   await until(() => w().failure, "the exit");
   expect(w()).toMatchObject({ process: "failed", failure: expect.stringContaining("jade exited") });
+
+  // 退出比 jade_start 的回答先到（找不到 node 时就这样）：不能一直停在 starting
+  const instant = createApp(async (_where, on) => {
+    on.exit(127, "env: node: No such file or directory");
+    return { write: () => {}, close: () => {} };
+  });
+  await instant.addFolder("C:/instant");
+  const v = () => instant.state.workspaces[keyOf("C:/instant")]!;
+  await until(() => v().failure, "the early exit");
+  expect(v()).toMatchObject({ process: "failed", failure: expect.stringContaining("node: No such file") });
 }, 60_000);

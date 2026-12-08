@@ -49,33 +49,65 @@ export async function withScreen<T>(home: string, signal: AbortSignal, onWait: (
     return await fn();
   } finally {
     heldHere = false;
-    await rm(file, { force: true }).catch(() => {});
+    // 只删自己的：万一别人当它过期接了过去，不删别人的锁
+    const text = (await readFile(file, "utf8").catch(() => undefined))?.trim();
+    if (text === String(process.pid)) await rm(file, { force: true }).catch(() => {});
   }
 }
 
 /** 试着拿一次：拿到了回 "taken"，否则回持有它的进程号（文件刚建好、还没写进程号时没有） */
 async function take(file: string): Promise<"taken" | number | undefined> {
-  try {
-    const f = await openFile(file, "wx");
-    await f.writeFile(String(process.pid));
-    await f.close();
-    return "taken";
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const f = await openFile(file, "wx");
+      await f.writeFile(String(process.pid));
+      await f.close();
+      return "taken";
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    const holder = await holderOf(file);
+    if (holder !== "stale") return holder;
+    if (!(await removeStale(file))) return undefined;
   }
+  return undefined;
+}
+
+/** 锁文件现在的持有者：进程号；刚被放掉、刚建好还没写进程号时 undefined；持有它的进程已经不在时 "stale" */
+async function holderOf(file: string): Promise<number | undefined | "stale"> {
   const text = (await readFile(file, "utf8").catch(() => undefined))?.trim();
-  // 刚被放掉：下一次再试
   if (text === undefined) return undefined;
   const pid = Number(text);
   if (Number.isInteger(pid) && pid > 0) {
     // 自己的进程号但这个进程没持有：上一个用这个进程号的 jade 留下的
-    if (pid === process.pid ? heldHere : alive(pid)) return pid;
-  } else {
-    const age = await stat(file).then((s) => Date.now() - s.mtimeMs, () => 0);
-    if (age < EMPTY_MS) return undefined;
+    return (pid === process.pid ? heldHere : alive(pid)) ? pid : "stale";
   }
-  await rm(file, { force: true });
-  return take(file);
+  const age = await stat(file).then((s) => Date.now() - s.mtimeMs, () => 0);
+  return age < EMPTY_MS ? undefined : "stale";
+}
+
+/**
+ * 删掉过期的锁文件。几个进程可能同时看到它过期：先用 wx 建 computer.takeover，建到的那个在里面再看一次还是过期的才删，
+ * 别的这次不删（下一轮再试）。不然一个删了旧锁、建了自己的锁之后，另一个会把这把新锁也删掉，两个进程一起操作屏幕。
+ * 返回 true 时可以马上再试着拿
+ */
+async function removeStale(file: string): Promise<boolean> {
+  const guard = `${file}.takeover`;
+  try {
+    await (await openFile(guard, "wx")).close();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    // 接手的进程在中间崩了：留下的 takeover 放久了就删
+    const age = await stat(guard).then((s) => Date.now() - s.mtimeMs, () => 0);
+    if (age >= EMPTY_MS) await rm(guard, { force: true }).catch(() => {});
+    return false;
+  }
+  try {
+    if ((await holderOf(file)) === "stale") await rm(file, { force: true });
+    return true;
+  } finally {
+    await rm(guard, { force: true }).catch(() => {});
+  }
 }
 
 function alive(pid: number): boolean {

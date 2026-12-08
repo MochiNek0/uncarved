@@ -9,7 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -32,8 +32,9 @@ enum JadeEvent {
 }
 
 struct Proc {
-    /// 关掉（None）就是让 jade 退出：stdin 关闭 = 外壳没了（desktop.md 2.1）
-    stdin: Option<ChildStdin>,
+    /// 给 jade 的 stdin 的行，由它自己的写线程写（写满了管道会卡住，不能在锁里、主线程上写）。
+    /// 关掉（None）就是让 jade 退出：写线程写完排着的行后关掉 stdin，stdin 关闭 = 外壳没了（desktop.md 2.1）
+    stdin: Option<mpsc::Sender<String>>,
     child: Child,
 }
 
@@ -58,6 +59,13 @@ fn find(name: &str, path: &OsStr) -> Option<PathBuf> {
             .collect()
     } else {
         vec![String::new()]
+    };
+    // 已经带着扩展名（node.exe）：先找它本身
+    let lower = name.to_ascii_lowercase();
+    let exts: Vec<String> = if cfg!(windows) && exts.iter().any(|e| lower.ends_with(e.as_str())) {
+        std::iter::once(String::new()).chain(exts).collect()
+    } else {
+        exts
     };
     for dir in std::env::split_paths(path) {
         for ext in &exts {
@@ -213,7 +221,7 @@ fn jade_start(app: AppHandle, procs: State<'_, Procs>, cwd: String, on_event: Ch
     let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", program.display()))?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take().ok_or("no stderr")?;
-    let stdin = child.stdin.take();
+    let stdin = child.stdin.take().map(writer);
 
     let id = {
         let mut next = procs.next.lock().unwrap();
@@ -264,12 +272,25 @@ fn jade_start(app: AppHandle, procs: State<'_, Procs>, cwd: String, on_event: Ch
     Ok(id)
 }
 
-/// 写一行给 jade（line 已经带着换行）
+/// jade 的 stdin 的写线程：按顺序写收到的行；发送端都没了（jade_stop）就写完排着的行、关掉 stdin。写失败（jade 退出了）就不再写
+fn writer(mut stdin: ChildStdin) -> mpsc::Sender<String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        for line in rx {
+            if stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).is_err() {
+                break;
+            }
+        }
+    });
+    tx
+}
+
+/// 写一行给 jade（line 已经带着换行）：交给它的写线程，不等写完
 #[tauri::command]
 fn jade_send(procs: State<'_, Procs>, id: u32, line: String) -> Result<(), String> {
-    let mut map = procs.map.lock().unwrap();
-    let stdin = map.get_mut(&id).and_then(|p| p.stdin.as_mut()).ok_or("jade is not running")?;
-    stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).map_err(|e| e.to_string())
+    let map = procs.map.lock().unwrap();
+    let stdin = map.get(&id).and_then(|p| p.stdin.as_ref()).ok_or("jade is not running")?;
+    stdin.send(line).map_err(|_| "jade is not running".to_string())
 }
 
 /// 让 jade 退出：关掉它的 stdin（它会关好全部会话），过一会儿还在就结束它
@@ -299,10 +320,14 @@ fn initial_folder() -> Option<String> {
     std::env::args().nth(1).filter(|a| !a.starts_with('-') && Path::new(a).is_dir())
 }
 
-/// 用"默认程序打开"会执行它的文件类型（Windows 上 .js、.vbs 也是脚本宿主执行的）：只在文件夹里选中它
+/// 用"默认程序打开"会执行它的文件类型：只在文件夹里选中它。
+/// Windows：可执行文件、脚本宿主（.js、.vbs 等）、安装包（.msi、.msix、.appx）、快捷方式和会打开别的东西的文件（.lnk、.url、.scf、.library-ms），
+/// 装了 Python 时的 .py；macOS：.app、.command、.tool、.pkg、.terminal；Linux：.desktop；各处的 shell 和脚本语言
 const RUNS_CODE: &[&str] = &[
-    "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "lnk", "scr", "hta", "cpl", "reg", "jar", "url", "pif",
-    "application", "appref-ms", "gadget", "msc", "app", "command", "tool", "workflow", "desktop", "sh",
+    "exe", "com", "bat", "cmd", "ps1", "psm1", "psd1", "ps1xml", "psc1", "vbs", "vbe", "vb", "js", "jse", "ws", "wsc", "wsf", "wsh", "msi", "msp", "mst", "msix",
+    "msixbundle", "appx", "appxbundle", "appinstaller", "lnk", "scr", "hta", "cpl", "reg", "jar", "url", "website", "pif", "scf", "chm", "xbap", "diagcab",
+    "settingcontent-ms", "library-ms", "search-ms", "searchconnector-ms", "application", "appref-ms", "gadget", "msc", "inf", "py", "pyw", "pyc", "pyo", "pyz",
+    "pl", "rb", "app", "command", "tool", "workflow", "pkg", "mpkg", "terminal", "desktop", "sh", "bash", "zsh", "csh", "ksh", "fish",
 ];
 
 fn runs_code(path: &Path) -> bool {
@@ -311,14 +336,36 @@ fn runs_code(path: &Path) -> bool {
         .is_some_and(|e| RUNS_CODE.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// diff 审阅的"用默认程序打开"（desktop.md 5.5）：path 是工作区里的相对路径（也可能是绝对的）。会执行代码的文件只在文件夹里选中
+/// 带执行权限的文件（macOS 上没有扩展名的脚本用 open 打开会在终端里跑）
+#[cfg(unix)]
+fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn executable(_path: &Path) -> bool {
+    false
+}
+
+/// 只在文件夹里选中、不打开它：会执行代码的、带执行权限的，和不在工作区里的（path 是绝对路径或带 ..）
+fn reveal_only(cwd: &Path, full: &Path) -> bool {
+    let inside = match (fs::canonicalize(cwd), fs::canonicalize(full)) {
+        (Ok(root), Ok(file)) => file.starts_with(&root),
+        _ => false,
+    };
+    !inside || runs_code(full) || executable(full)
+}
+
+/// diff 审阅的"用默认程序打开"（desktop.md 5.5）：path 是工作区里的相对路径（也可能是绝对的）。
+/// 会执行代码的、带执行权限的、不在工作区里的只在文件夹里选中（reveal_only）
 #[tauri::command]
 fn open_file(cwd: String, path: String) -> Result<(), String> {
     let full = Path::new(&cwd).join(&path);
     if !full.exists() {
         return Err(format!("{path} does not exist"));
     }
-    let reveal = runs_code(&full);
+    let reveal = reveal_only(Path::new(&cwd), &full);
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("explorer.exe");
         // explorer 只认反斜杠
@@ -455,6 +502,10 @@ mod tests {
         // cargo 一定在 PATH 里，也在算出来的 PATH 里
         assert!(find("cargo", &path).is_some());
         assert!(find("cargo", search_path()).is_some());
+        // 带着扩展名的也找得到
+        if cfg!(windows) {
+            assert!(find("cargo.exe", &path).is_some_and(|p| p.ends_with("cargo.exe")));
+        }
     }
 
     #[test]
@@ -483,8 +534,53 @@ mod tests {
     fn files_that_would_run_are_only_shown_in_their_folder() {
         assert!(runs_code(Path::new("build.BAT")));
         assert!(runs_code(Path::new("src/tool.js")));
+        assert!(runs_code(Path::new("tool.py")));
+        assert!(runs_code(Path::new("pkg.msix")));
+        assert!(runs_code(Path::new("help.chm")));
         assert!(!runs_code(Path::new("src/tool.ts")));
         assert!(!runs_code(Path::new("README")));
+
+        let root = std::env::temp_dir().join(format!("jade-desktop-open-{}", std::process::id()));
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("notes.md"), "x").unwrap();
+        fs::write(ws.join("setup"), "#!/bin/sh\n").unwrap();
+        fs::write(root.join("outside.md"), "x").unwrap();
+        assert!(!reveal_only(&ws, &ws.join("notes.md")));
+        // 工作区外面的：绝对路径、带 ..
+        assert!(reveal_only(&ws, &root.join("outside.md")));
+        assert!(reveal_only(&ws, &ws.join("../outside.md")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(!reveal_only(&ws, &ws.join("setup")));
+            fs::set_permissions(ws.join("setup"), fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(reveal_only(&ws, &ws.join("setup")));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lines_reach_the_child_in_order_and_dropping_the_sender_closes_its_stdin() {
+        // 子进程把 stdin 原样抄到 stdout，stdin 关了才退出（findstr 一行最多 8 KB 左右）
+        let mut child = if cfg!(windows) {
+            Command::new("findstr").arg("^").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap()
+        } else {
+            Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap()
+        };
+        let tx = writer(child.stdin.take().unwrap());
+        let big = "x".repeat(4000);
+        let n = 2000;
+        // 一共 8 MB，远超管道的缓冲：子进程的输出还没人读，send 也不会卡住
+        for i in 0..n {
+            tx.send(format!("{i} {big}\n")).unwrap();
+        }
+        drop(tx);
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut out).unwrap();
+        assert!(child.wait().unwrap().success());
+        let firsts: Vec<&str> = out.lines().filter(|l| !l.is_empty()).map(|l| l.split(' ').next().unwrap()).collect();
+        assert_eq!(firsts, (0..n).map(|i| i.to_string()).collect::<Vec<_>>());
     }
 
     #[test]

@@ -41,16 +41,21 @@ export class Connection {
     const early: string[] = [];
     let onExit!: (v: { code: number | null; stderr: string }) => void;
     const exited = new Promise<{ code: number | null; stderr: string }>((r) => (onExit = r));
+    /** 管道接好之前 jade 就退出了（例如找不到 node）：Rpc 建好后马上关掉，不然 initialize 永远等不到回答 */
+    let gone: Error | undefined;
     pipe = await spawn(cwd, {
       line: (line) => (rpc ? rpc.feed(`${line}\n`) : early.push(line)),
       exit: (code, stderr) => {
-        rpc?.close(new Error(`jade exited${code === null ? "" : ` with code ${code}`}${stderr ? `: ${stderr.split("\n").at(-1)}` : ""}`));
+        const err = new Error(`jade exited${code === null ? "" : ` with code ${code}`}${stderr ? `: ${stderr.split("\n").at(-1)}` : ""}`);
+        if (rpc) rpc.close(err);
+        else gone = err;
         onExit({ code, stderr });
       },
     });
     const p = pipe;
     rpc = new Rpc((line) => p.write(line), handle, { cancelled: "cancelled by jade" });
     for (const line of early) rpc.feed(`${line}\n`);
+    if (gone) rpc.close(gone);
     return new Connection(p, rpc, exited);
   }
 

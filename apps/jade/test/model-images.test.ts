@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
 import type { Block, Message, ModelRequest } from "uncarved";
-import { type Codec, fitRequest, MAX_SIDE } from "../plugins/models/images.ts";
+import { type Codec, fitRequest, jpegOrientation, MAX_SIDE, orient } from "../plugins/models/images.ts";
 
 const codec = { jpeg, PNG } as unknown as Codec;
 
@@ -70,6 +70,50 @@ describe("images in requests", () => {
     expect(inner(out.messages[4]!)[0]!.kind).toBe("image");
     // 原来的请求没被改
     expect(inner(r.messages[0]!)[0]!.kind).toBe("image");
+  });
+
+  test("a JPEG is turned upright by its EXIF orientation before it is shrunk", async () => {
+    // 2000×1000，左半红、右半蓝；Orientation=6 是要顺时针转 90° 才正：转正后是竖的，红在上、蓝在下
+    const w = 2000;
+    const h = 1000;
+    const pixels = new Uint8Array(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      const left = i % w < w / 2;
+      pixels.set(left ? [255, 0, 0, 255] : [0, 0, 255, 255], i * 4);
+    }
+    const raw = Buffer.from(jpeg.encode({ width: w, height: h, data: pixels }, 90).data);
+    const exif = (o: number) => {
+      const tiff = Buffer.from([0x4d, 0x4d, 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, o, 0, 0, 0, 0, 0, 0, 0, 0]);
+      const body = Buffer.concat([Buffer.from("Exif\0\0", "binary"), tiff]);
+      const len = Buffer.alloc(2);
+      len.writeUInt16BE(body.length + 2);
+      return Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe1]), len, body, raw.subarray(2)]);
+    };
+    expect(jpegOrientation(exif(6))).toBe(6);
+    expect(jpegOrientation(raw)).toBe(1);
+
+    const out = await fitRequest(req(result("t1", image(exif(6).toString("base64"), "image/jpeg"))), codec);
+    const d = jpeg.decode(Buffer.from(sourceOf(inner(out.messages[0]!)[0]!).data, "base64"));
+    expect([d.width, d.height]).toEqual([784, MAX_SIDE]);
+    const at = (x: number, y: number) => [...d.data.subarray((y * d.width + x) * 4, (y * d.width + x) * 4 + 3)];
+    expect(at(392, 200)[0]).toBeGreaterThan(200); // 上面红
+    expect(at(392, 1368)[2]).toBeGreaterThan(200); // 下面蓝
+
+    // 其余几种方向：宽高对不对，一个角上的像素从哪来
+    const tiny = { width: 3, height: 2, data: new Uint8Array(24).map((_, i) => (i % 4 === 0 ? i / 4 : 255)) };
+    // 原图按行排是 0 1 2 / 3 4 5
+    const firsts = (o: number) => {
+      const r = orient(tiny, o);
+      return [r.width, r.height, ...Array.from({ length: r.width * r.height }, (_, k) => r.data[k * 4])];
+    };
+    expect(firsts(1)).toEqual([3, 2, 0, 1, 2, 3, 4, 5]);
+    expect(firsts(2)).toEqual([3, 2, 2, 1, 0, 5, 4, 3]);
+    expect(firsts(3)).toEqual([3, 2, 5, 4, 3, 2, 1, 0]);
+    expect(firsts(4)).toEqual([3, 2, 3, 4, 5, 0, 1, 2]);
+    expect(firsts(5)).toEqual([2, 3, 0, 3, 1, 4, 2, 5]);
+    expect(firsts(6)).toEqual([2, 3, 3, 0, 4, 1, 5, 2]);
+    expect(firsts(7)).toEqual([2, 3, 5, 2, 4, 1, 3, 0]);
+    expect(firsts(8)).toEqual([2, 3, 2, 5, 1, 4, 0, 3]);
   });
 
   test("past the image count, the oldest are replaced", async () => {

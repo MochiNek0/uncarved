@@ -86,6 +86,37 @@ describe("screen lock", () => {
     }
   });
 
+  test("processes taking over a stale lock at the same time never hold the screen together", async () => {
+    const h = home();
+    const gone = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    await new Promise((r) => gone.on("exit", r));
+    plant(h, String(gone.pid));
+    const log = path.join(h, "log");
+    writeFileSync(log, "");
+    const lock = path.join(import.meta.dir, "../plugins/computer/lock.ts").replace(/\\/g, "/");
+    // 每个进程拿到锁后记 enter，等一会儿再记 leave：有两个 enter 挨着就是同时持有了
+    const script = `
+      import { appendFileSync } from "node:fs";
+      import { withScreen } from "${lock}";
+      await withScreen(${JSON.stringify(h)}, new AbortController().signal, () => {}, async () => {
+        appendFileSync(${JSON.stringify(log)}, "enter\\n");
+        await Bun.sleep(150);
+        appendFileSync(${JSON.stringify(log)}, "leave\\n");
+      }, 20_000);
+    `;
+    const runs = Array.from({ length: 6 }, () => {
+      const p = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "ignore", "pipe"] });
+      let err = "";
+      p.stderr!.on("data", (d) => (err += d));
+      return new Promise<string>((r) => p.on("exit", (code) => r(code === 0 ? "" : `exit ${code}: ${err}`)));
+    });
+    expect((await Promise.all(runs)).filter(Boolean)).toEqual([]);
+    const lines = readFileSync(log, "utf8").trim().split("\n");
+    expect(lines.length).toBe(12);
+    for (let i = 0; i < lines.length; i += 2) expect(lines.slice(i, i + 2)).toEqual(["enter", "leave"]);
+    expect(existsSync(lockFile(h))).toBe(false);
+  }, 60_000);
+
   test("releases the lock when the work throws", async () => {
     const h = home();
     await withScreen(h, never, () => {}, async () => {
