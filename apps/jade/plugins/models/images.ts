@@ -205,18 +205,25 @@ function resample(src: Bitmap, w: number, h: number): Bitmap {
   return { width: w, height: h, data: out };
 }
 
-const hasMedia = (blocks: Block[]): boolean => blocks.some((b) => b.kind === "image" || b.kind === "document" || (b.kind === "tool_result" && hasMedia(b.content)));
+const isMedia = (b: Block): b is Extract<Block, { kind: "image" | "document" | "video" }> => b.kind === "image" || b.kind === "document" || b.kind === "video";
+const hasMedia = (blocks: Block[]): boolean => blocks.some((b) => isMedia(b) || (b.kind === "tool_result" && hasMedia(b.content)));
 
-/** 请求里有没有图片、PDF：没有时不用加载解码的库 */
+/** 请求里有没有图片、PDF、视频：没有时不用加载解码的库 */
 export const hasMediaIn = (request: ModelRequest): boolean => request.messages.some((m) => hasMedia(m.content));
 
 export interface FitOptions {
   maxChars?: number;
   maxImages?: number;
+  /** 发给的模型能不能看视频（JADE_VIDEO）；不能时（默认）视频换成一行说明 */
+  video?: boolean;
 }
 
+/** 模型不能看视频时视频块换成的说明：换了模型、或者是能看视频的模型那时读的 */
+const NO_VIDEO =
+  "[video omitted: the model in use cannot watch videos; read the file again with read_file, which then returns frames taken from it]";
+
 /**
- * 发出前的请求：图片缩小，较早的图片、PDF 超出总量时换成一行说明。没有图片、PDF 时原样返回同一个对象。
+ * 发出前的请求：图片缩小，较早的图片、PDF、视频超出总量时换成一行说明；模型不能看视频时视频都换成说明。没有这些时原样返回同一个对象。
  * 只换工具结果和用户消息里的块（图片、PDF 不会出现在模型的输出里，I-6）
  */
 export async function fitRequest(request: ModelRequest, codec: Codec, opts: FitOptions = {}): Promise<ModelRequest> {
@@ -224,7 +231,7 @@ export async function fitRequest(request: ModelRequest, codec: Codec, opts: FitO
   const maxChars = opts.maxChars ?? MAX_MEDIA_CHARS;
   const maxImages = opts.maxImages ?? MAX_IMAGES;
   const fitted: Message[] = [];
-  for (const m of request.messages) fitted.push(hasMedia(m.content) ? { ...m, content: await fitBlocks(m.content, codec) } : m);
+  for (const m of request.messages) fitted.push(hasMedia(m.content) ? { ...m, content: await fitBlocks(m.content, codec, opts.video ?? false) } : m);
   // 从最新的往前数，超出的标记下来
   const dropped = new Set<Block>();
   let chars = 0;
@@ -233,7 +240,7 @@ export async function fitRequest(request: ModelRequest, codec: Codec, opts: FitO
     for (let i = blocks.length - 1; i >= 0; i--) {
       const b = blocks[i]!;
       if (b.kind === "tool_result") visit(b.content);
-      if (b.kind !== "image" && b.kind !== "document") continue;
+      if (!isMedia(b)) continue;
       const size = isBase64(b.source) ? b.source.data.length : 0;
       const over = chars + size > maxChars || (b.kind === "image" && images + 1 > maxImages);
       if (over) dropped.add(b);
@@ -249,13 +256,14 @@ export async function fitRequest(request: ModelRequest, codec: Codec, opts: FitO
   return { ...request, messages };
 }
 
-async function fitBlocks(blocks: Block[], codec: Codec): Promise<Block[]> {
+async function fitBlocks(blocks: Block[], codec: Codec, video: boolean): Promise<Block[]> {
   const out: Block[] = [];
   for (const b of blocks) {
     if (b.kind === "image" && isBase64(b.source)) {
       const source = await fitImage(b.source, codec);
       out.push(source === b.source ? b : { ...b, source });
-    } else if (b.kind === "tool_result" && hasMedia(b.content)) out.push({ ...b, content: await fitBlocks(b.content, codec) });
+    } else if (b.kind === "video" && !video) out.push({ kind: "text", text: NO_VIDEO, origin: { by: "runtime" }, trust: "trusted" });
+    else if (b.kind === "tool_result" && hasMedia(b.content)) out.push({ ...b, content: await fitBlocks(b.content, codec, video) });
     else out.push(b);
   }
   return out;
@@ -263,7 +271,7 @@ async function fitBlocks(blocks: Block[], codec: Codec): Promise<Block[]> {
 
 function omit(b: Block, dropped: Set<Block>, maxChars: number, maxImages: number): Block {
   if (dropped.has(b)) {
-    const what = b.kind === "image" ? "image" : "document";
+    const what = b.kind === "image" ? "image" : b.kind === "video" ? "video" : "document";
     const limit = `${Math.round(maxChars / 1e6)} MB${b.kind === "image" ? ` or ${maxImages} images` : ""}`;
     return {
       kind: "text",

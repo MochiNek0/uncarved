@@ -396,7 +396,20 @@ export default definePlugin({
       ...useComputer,
       execute: async (input, tctx) => {
         try {
-          return await withScreen(home, tctx.signal, (pid) => tctx.progress({ kind: "computer-wait", ...(pid ? { pid } : {}) } satisfies ComputerProgress), () => useComputer.execute(input, tctx));
+          return await withScreen(
+            home,
+            tctx.signal,
+            (pid) => tctx.progress({ kind: "computer-wait", ...(pid ? { pid } : {}) } satisfies ComputerProgress),
+            async () => {
+              // 操作屏幕期间桌面版的窗口不出现在截图里（看不到、也点不到 jade 自己）；别的时候用户截图照常有它
+              const reveal = (await ctx.service<UI>("ui@1")?.conceal?.()) ?? (() => {});
+              try {
+                return await useComputer.execute(input, tctx);
+              } finally {
+                reveal();
+              }
+            },
+          );
         } catch (e) {
           if (e instanceof ScreenBusy) return { content: `${e.message}. Tell the user, or try again later.`, isError: true };
           throw e;

@@ -42,7 +42,7 @@ export interface OpenAICompatOptions {
   fetch?: typeof fetch;
 }
 
-type ContentPart = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
+type ContentPart = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } } | { type: "video_url"; video_url: { url: string } };
 
 interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
@@ -374,7 +374,14 @@ function fromUser(m: Message, toolImages: boolean): ChatMessage[] {
             images.push({ type: "text", text: `[image ${n}, returned by tool call ${b.toolUseId}]` }, { type: "image_url", image_url: { url } });
             return [`[image ${n}: attached in the next user message]`];
           }
-          return c.kind === "image" || c.kind === "document" ? [omitted(c.kind)] : [];
+          // 视频同样放进后面的 user 消息（video_url，DashScope、智谱、火山方舟、vLLM 等的写法）；jade/models 只在模型能看视频（JADE_VIDEO）时留着它
+          const video = c.kind === "video" ? sourceURL(c.source) : undefined;
+          if (video) {
+            n++;
+            images.push({ type: "text", text: `[video ${n}, returned by tool call ${b.toolUseId}]` }, { type: "video_url", video_url: { url: video } });
+            return [`[video ${n}: attached in the next user message]`];
+          }
+          return c.kind === "image" || c.kind === "document" || c.kind === "video" ? [omitted(c.kind)] : [];
         })
         .join("\n");
       // 这个格式没有 is_error 字段，错误结果加前缀，否则模型会把拒绝理由当成正常输出；
@@ -388,6 +395,9 @@ function fromUser(m: Message, toolImages: boolean): ChatMessage[] {
     } else if (b.kind === "document") {
       // 兼容服务端普遍不支持文件输入
       parts.push({ type: "text", text: omitted("document") });
+    } else if (b.kind === "video") {
+      const url = sourceURL(b.source);
+      parts.push(url ? { type: "video_url", video_url: { url } } : { type: "text", text: omitted("video") });
     }
   }
   parts.unshift(...images);
@@ -399,7 +409,7 @@ function fromUser(m: Message, toolImages: boolean): ChatMessage[] {
   return out;
 }
 
-/** image 块的 source 按 Anthropic Messages API 的格式解释：{ type: "base64", media_type, data } 或 { type: "url", url } */
+/** image、video 块的 source 按 Anthropic Messages API 的格式解释：{ type: "base64", media_type, data } 或 { type: "url", url } */
 function sourceURL(source: unknown): string | undefined {
   const s = source as { type?: unknown; media_type?: unknown; data?: unknown; url?: unknown } | null | undefined;
   if (s?.type === "base64" && typeof s.media_type === "string" && typeof s.data === "string") return `data:${s.media_type};base64,${s.data}`;
@@ -407,7 +417,7 @@ function sourceURL(source: unknown): string | undefined {
   return undefined;
 }
 
-function omitted(kind: "image" | "document"): string {
+function omitted(kind: "image" | "document" | "video"): string {
   return `[${kind} omitted: not supported by ${PROVIDER_ID}]`;
 }
 

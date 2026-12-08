@@ -11,7 +11,7 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { hasProvider, parseTokens } from "./config.ts";
 import { contextWindow } from "./context.ts";
 import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, parseRulePrices, parseWhen, priceSummary, readPrice, symbol, type Currency, type ModelPrice, type PriceRule } from "./price.ts";
-import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
+import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, videoFromEnv, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
 import { MODEL_SETTINGS, readSavedServices, updateEnvFile, writeSavedServices, type Env, type SavedModel, type SavedService } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
 import type { ModelGroup, ModelService, ModelServiceEdit } from "@uncarved/jade-api/services";
@@ -88,6 +88,16 @@ function visionSetting(env: Env): boolean | undefined {
 function visionHint(env: Env, kind: string): string {
   const v = visionSetting(env);
   return v === undefined ? `${isBuiltinKind(kind) && kind !== "openai-compat" ? "yes" : "no"} (default)` : v ? "yes" : "no";
+}
+
+/** JADE_VIDEO 设成了什么；没设或写错时 undefined（只对 OpenAI 兼容服务有效，见 videoFromEnv） */
+function videoSetting(env: Env): boolean | undefined {
+  if (!env.JADE_VIDEO?.trim()) return undefined;
+  try {
+    return videoFromEnv({ JADE_PROVIDER: "openai-compat", JADE_VIDEO: env.JADE_VIDEO });
+  } catch {
+    return undefined;
+  }
 }
 
 /** JADE_PDF 设成了什么；没设或写错时 undefined（只对 Claude 有效，见 pdfFromEnv） */
@@ -479,6 +489,7 @@ export function configurator(opts: ConfigureOptions): Configure {
             { label: "Requests per minute", value: "rpm", hint: env.JADE_RPM ? `${env.JADE_RPM}/min` : "no limit (slows down after being rate limited)" },
             { label: "Can see images", value: "vision", hint: visionHint(env, kind) },
             ...(kind === "anthropic" ? [{ label: "Can read PDF files", value: "pdf", hint: pdfHint(env, baseURL) }] : []),
+            ...(kind === "openai-compat" ? [{ label: "Can watch videos", value: "video", hint: videoSetting(env) ? "yes" : `no${videoSetting(env) === undefined ? " (default)" : ""}` }] : []),
             ...(kind === "anthropic" ? [{ label: "Server-side fallback", value: "fallbacks", hint: fallbacksHint(env, baseURL) }] : []),
             ...(kind === "anthropic" ? [{ label: "Send thinking settings", value: "thinking", hint: thinkingSetting(env) === false ? "off" : `on${env.JADE_THINKING ? "" : " (default)"}` }] : []),
             ...(kind === "openai-compat" ? [{ label: "Extra request body", value: "extra", hint: env.OPENAI_COMPAT_EXTRA_BODY ? shorten(env.OPENAI_COMPAT_EXTRA_BODY) : "none" }] : []),
@@ -535,6 +546,22 @@ export function configurator(opts: ConfigureOptions): Configure {
         if (await target.update({ JADE_VISION: choice === DEFAULT ? undefined : choice })) {
           const on = choice === DEFAULT ? isBuiltinKind(kind) && kind !== "openai-compat" : choice === "on";
           report(on ? "Images will be sent to the model." : "Images will be replaced with a note.");
+        }
+      } else if (action === "video" && kind === "openai-compat") {
+        const current = videoSetting(env);
+        const choice = await ui.select(
+          {
+            title: "Can this model watch videos directly (sent as video_url)?",
+            options: [
+              { label: "Yes", value: "on", hint: current === true ? "current" : "video files are sent to the model; services that cannot take them reject the request" },
+              { label: "No", value: "off", hint: current !== true ? "current" : "frames are taken on this computer with ffmpeg and sent as images" },
+            ],
+          },
+          opts.signal,
+        );
+        if (choice === undefined) continue;
+        if (await target.update({ JADE_VIDEO: choice === "on" ? "on" : undefined })) {
+          report(choice === "on" ? "Videos will be sent to the model." : "Videos will be read as frames taken on this computer.");
         }
       } else if (action === "pdf" && kind === "anthropic") {
         const DEFAULT = "\0default";
@@ -1009,12 +1036,14 @@ export function configurator(opts: ConfigureOptions): Configure {
             const on = current && m.name === currentModel;
             const settings = on ? pick(env, MODEL_SETTINGS) : m.settings;
             const vision = visionSetting(settings);
+            const video = videoSetting(settings);
             return {
               name: m.name,
               ...(on ? { current: true as const } : {}),
               ...(settings.JADE_CONTEXT_WINDOW ? { contextWindow: settings.JADE_CONTEXT_WINDOW } : {}),
               ...(settings.JADE_MAX_TOKENS ? { maxTokens: settings.JADE_MAX_TOKENS } : {}),
               ...(vision !== undefined ? { vision } : {}),
+              ...(video ? { video } : {}),
               ...(m.price ? { price: m.price } : {}),
             };
           }),
@@ -1067,6 +1096,8 @@ export function configurator(opts: ConfigureOptions): Configure {
       set("JADE_CONTEXT_WINDOW", m.contextWindow?.trim());
       set("JADE_MAX_TOKENS", m.maxTokens?.trim());
       set("JADE_VISION", m.vision === undefined ? undefined : m.vision ? "on" : "off");
+      // 旧版设置页不发 video：沿用原来的
+      if (m.video !== undefined) set("JADE_VIDEO", m.video ? "on" : undefined);
       // price：不给时沿用，null 删掉，给了的要整个写对（写错的规则不悄悄丢掉）
       const price = m.price === undefined ? prev?.price : m.price === null ? undefined : checkedPrice(name, m.price);
       return { name, settings, ...(price ? { price } : {}) };

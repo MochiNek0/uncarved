@@ -4,7 +4,7 @@
 import { definePlugin } from "@uncarved/jade-api";
 import type { Models, Pdf, Renderers } from "@uncarved/jade-api/services";
 import { fsTools, SeenFiles } from "./fs.ts";
-import { MAX_PDF_BYTES, pdfOverview, readPdf, readsPdf } from "./pdf.ts";
+import { MAX_PDF_BYTES, pdfOverview, readPdf, readsPdf, readsVideo } from "./pdf.ts";
 import { fsRenderers } from "./renderers.ts";
 
 export default definePlugin({
@@ -36,6 +36,7 @@ export default definePlugin({
     });
     // 子 Agent 是核心开的子会话，本插件在里面另有一份（读过的文件各算各的），不用再经 tools@1 另登记
     const pdf = readsPdf(ctx.service<Models>("models@1"), ctx.session.model);
-    for (const tool of fsTools(ctx.cwd, { responses, seen, pdf })) ctx.kernel.tool(tool);
+    const video = readsVideo(ctx.service<Models>("models@1"), ctx.session.model);
+    for (const tool of fsTools(ctx.cwd, { responses, seen, pdf, video })) ctx.kernel.tool(tool);
   },
 });

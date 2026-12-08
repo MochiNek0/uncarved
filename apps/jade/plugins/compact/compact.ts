@@ -118,12 +118,15 @@ const WIDE = /[　-鿿가-힯豈-﫿＀-￯]/g;
 const IMAGE_TOKENS = 1600;
 /** PDF 每页既有文字也有页面图像，按文件大小粗略折算：约 30 字节一个 token，至少按一张图片算 */
 const PDF_BYTES_PER_TOKEN = 30;
+/** 视频：服务端每秒取一两帧、按小图算，和码率关系不大；read_file 发的是压到 720p、2 帧每秒的，约 100 字节一个 token，至少按 4 张图片算 */
+const VIDEO_BYTES_PER_TOKEN = 100;
 
-/** 图片、PDF 块的 token 数；它们的 base64 数据不能按字符数估算，否则一张截图就会被估成十几万 token */
+/** 图片、PDF、视频块的 token 数；它们的 base64 数据不能按字符数估算，否则一张截图就会被估成十几万 token */
 function mediaTokens(b: { kind: string; source?: unknown }): number {
   if (b.kind === "image") return IMAGE_TOKENS;
   const data = (b.source as { data?: unknown } | undefined)?.data;
   const bytes = typeof data === "string" ? (data.length * 3) / 4 : 0;
+  if (b.kind === "video") return Math.max(4 * IMAGE_TOKENS, Math.ceil(bytes / VIDEO_BYTES_PER_TOKEN));
   return Math.max(IMAGE_TOKENS, Math.ceil(bytes / PDF_BYTES_PER_TOKEN));
 }
 
@@ -138,7 +141,7 @@ export function estimateTokens(messages: Message[]): number {
     const holder = this as { kind?: unknown } | null;
     if (UNSENT.has(key) && typeof holder?.kind === "string" && holder.kind !== "opaque") return undefined;
     const b = value as { kind?: unknown } | null;
-    if (typeof b === "object" && b !== null && (b.kind === "image" || b.kind === "document")) {
+    if (typeof b === "object" && b !== null && (b.kind === "image" || b.kind === "document" || b.kind === "video")) {
       media += mediaTokens(b as { kind: string; source?: unknown });
       return undefined;
     }

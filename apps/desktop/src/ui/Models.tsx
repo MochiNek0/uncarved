@@ -10,6 +10,7 @@ import { type PriceDraft, priceDraft, priceFromDraft, priceSummary } from "../pr
 import { PriceEditor } from "./Price.tsx";
 import { I } from "./icons.tsx";
 import { Menu } from "./Menu.tsx";
+import { Toggle } from "./Settings.tsx";
 import { ModelPicker } from "./Toolbar.tsx";
 
 const m = messages(
@@ -64,6 +65,9 @@ const m = messages(
     outputLimit: "Output limit",
     outputPlaceholder: "default, e.g. 32K",
     imagesLabel: "Images",
+    videoLabel: "Watches videos",
+    videoHint: "Send video files to the model as they are (video_url). Turn it on only if the service accepts videos; otherwise jade sends frames taken with ffmpeg.",
+    video: "videos",
     addModel: "Add a model",
     fetchModels: "Fetch available models",
     searchModels: (n: number) => `Search ${n} models`,
@@ -129,6 +133,9 @@ const m = messages(
     outputLimit: "输出上限",
     outputPlaceholder: "默认，例如 32K",
     imagesLabel: "图片",
+    videoLabel: "能看视频",
+    videoHint: "把视频文件直接发给模型（video_url）。只在服务支持视频时打开；不打开时 jade 用 ffmpeg 抽帧发图片。",
+    video: "能看视频",
     addModel: "添加模型",
     fetchModels: "获取可用的模型",
     searchModels: (n) => `搜索 ${n} 个模型`,
@@ -159,6 +166,8 @@ interface Row {
   contextWindow: string;
   maxTokens: string;
   vision: "" | "yes" | "no";
+  /** 直接发视频（只对 OpenAI 兼容服务） */
+  video: boolean;
   /** 单价（编辑中的写法）；saved 是打开时保存过的，用来分清"没填"和"删掉" */
   price: PriceDraft;
   saved?: ModelPrice;
@@ -166,7 +175,7 @@ interface Row {
   more?: boolean;
 }
 
-const blankRow = (): Row => ({ name: "", contextWindow: "", maxTokens: "", vision: "", price: priceDraft(undefined) });
+const blankRow = (): Row => ({ name: "", contextWindow: "", maxTokens: "", vision: "", video: false, price: priceDraft(undefined) });
 
 /** 收起时模型右边的一句：改过的那几项和单价 */
 const rowSummary = (r: Row) => {
@@ -176,7 +185,7 @@ const rowSummary = (r: Row) => {
   } catch {
     price = m().priceInvalid;
   }
-  return [r.contextWindow.trim() && m().context(r.contextWindow.trim()), r.maxTokens.trim() && m().output(r.maxTokens.trim()), r.vision && (r.vision === "yes" ? m().images : m().noImages), price]
+  return [r.contextWindow.trim() && m().context(r.contextWindow.trim()), r.maxTokens.trim() && m().output(r.maxTokens.trim()), r.vision && (r.vision === "yes" ? m().images : m().noImages), r.video && m().video, price]
     .filter(Boolean)
     .join(" · ");
 };
@@ -370,6 +379,7 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
       contextWindow: x.contextWindow ?? "",
       maxTokens: x.maxTokens ?? "",
       vision: x.vision === undefined ? "" : x.vision ? "yes" : "no",
+      video: x.video === true,
       price: priceDraft(x.price),
       ...(x.price ? { saved: x.price } : {}),
     })) ?? [blankRow()],
@@ -409,6 +419,8 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
             ...(r.contextWindow.trim() ? { contextWindow: r.contextWindow.trim() } : {}),
             ...(r.maxTokens.trim() ? { maxTokens: r.maxTokens.trim() } : {}),
             ...(r.vision ? { vision: r.vision === "yes" } : {}),
+            // 只有 OpenAI 兼容服务能直接发视频
+            video: kind() === "openai-compat" && r.video,
             ...(price ? { price } : r.saved ? { price: null } : {}),
           };
         });
@@ -560,6 +572,12 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
                       <span class="model-more-label">{m().imagesLabel}</span>
                       <VisionMenu value={r().vision} set={(vision) => setRow(i, { vision })} />
                     </div>
+                    <Show when={kind() === "openai-compat"}>
+                      <div class="form-field" title={m().videoHint}>
+                        <span class="model-more-label">{m().videoLabel}</span>
+                        <Toggle checked={r().video} label={m().videoLabel} onChange={(video) => setRow(i, { video })} />
+                      </div>
+                    </Show>
                     <PriceEditor draft={r().price} set={(price) => setRow(i, { price })} />
                   </div>
                 </Show>

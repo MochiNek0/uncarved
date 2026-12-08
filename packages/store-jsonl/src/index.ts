@@ -67,6 +67,9 @@ const BLOB_EXT: Record<string, string> = {
   "image/gif": "gif",
   "image/webp": "webp",
   "application/pdf": "pdf",
+  "video/mp4": "mp4",
+  "video/webm": "webm",
+  "video/quicktime": "mov",
 };
 const BLOB_NAME = /^[0-9a-f]{64}\.[a-z0-9]+$/;
 

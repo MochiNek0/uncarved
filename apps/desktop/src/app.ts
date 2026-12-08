@@ -74,6 +74,11 @@ export interface AppOptions {
   /** 工作区没有会话开着、也没在跑多久之后结束它的 jade（默认 10 分钟） */
   idleMs?: number;
   storage?: Storage;
+  /**
+   * 窗口不出现在截图里（true）或恢复（false）：有 jade 在操作电脑（window/conceal）时才藏。
+   * resolve 时已经生效；不给时（测试）什么也不做
+   */
+  conceal?: (on: boolean) => Promise<void>;
 }
 
 export type App = ReturnType<typeof createApp>;
@@ -96,6 +101,19 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const conns = new Map<string, Connection>();
   /** 正在起的：同一个工作区同时要用时等同一个 */
   const starting = new Map<string, Promise<Connection | undefined>>();
+  /** 每个 jade 进程（起它时的那个对象）现在有几个 use_computer 在操作屏幕：有一个以上时窗口不出现在截图里 */
+  const concealing = new Map<object, number>();
+  /** 改动 concealing 后：从没有变成有、从有变成没有时告诉窗口 */
+  let concealed = false;
+  /** 一次一个排着做：第二个要藏的请求也等到第一个真的藏好了才回答 */
+  let conceal = Promise.resolve();
+  const syncConceal = () =>
+    (conceal = conceal.then(async () => {
+      const want = [...concealing.values()].some((n) => n > 0);
+      if (want === concealed) return;
+      concealed = want;
+      await options.conceal?.(want).catch(() => {});
+    }));
   /** 工作区闲下来的时间：到 idleMs 就结束它的 jade */
   const idleSince = new Map<string, number>();
   /** 对话框的 key → 回答它 */
@@ -111,8 +129,16 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /** 一个工作区的 jade 发来的请求和通知 */
   const handler =
-    (ws: string): RpcHandler =>
+    (ws: string, proc: object = {}): RpcHandler =>
     (method, params, signal) => {
+      // jade 要操作电脑：等窗口不出现在截图里了再回答；on: false 是它用完了
+      if (method === "window/conceal") {
+        const on = (params as { on?: unknown }).on === true;
+        const n = Math.max(0, (concealing.get(proc) ?? 0) + (on ? 1 : -1));
+        if (n) concealing.set(proc, n);
+        else concealing.delete(proc);
+        return syncConceal().then(() => ({}));
+      }
       if (method === "ui/select" || method === "ui/input") {
         const p = params as SelectParams & InputParams;
         return ask(ws, method === "ui/select" ? "select" : "input", p, signal).then((value) => (value === undefined ? {} : { value }));
@@ -189,12 +215,15 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       return undefined;
     };
     let c: Connection;
+    const proc = {};
     try {
-      c = await Connection.start(spawn, cwd, handler(ws));
+      c = await Connection.start(spawn, cwd, handler(ws, proc));
     } catch (e) {
       return fail(e);
     }
     void c.exited.then(({ code, stderr }) => {
+      // 退出了的 jade 不再操作电脑：它没说用完的也算用完
+      if (concealing.delete(proc)) void syncConceal();
       if (conns.get(ws) !== c) return;
       conns.delete(ws);
       idleSince.delete(ws);

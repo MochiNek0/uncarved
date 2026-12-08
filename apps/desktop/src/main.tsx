@@ -7,7 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { homeDir } from "@tauri-apps/api/path";
 import { open } from "@tauri-apps/plugin-dialog";
-import { createEffect, createRoot } from "solid-js";
+import { createEffect, createRoot, on } from "solid-js";
 import { render } from "solid-js/web";
 import { createApp, type Storage } from "./app.ts";
 import { messages } from "./i18n.ts";
@@ -43,7 +43,20 @@ const storage: Storage = {
   },
 };
 
-const app = createApp(tauriSpawn, { storage });
+// 不出现在截图里：只在有 jade 操作电脑时（app.ts 的 window/conceal），且设置里开着。平时用户自己截图、录屏照常有这个窗口
+let computerInUse = false;
+const protect = () => invoke<void>("plugin:window|set_content_protected", { label: "main", value: computerInUse && prefs.hideFromCapture() });
+/** 藏起窗口后再等这么久才让 jade 截图 */
+const CONCEAL_SETTLE_MS = 80;
+const app = createApp(tauriSpawn, {
+  storage,
+  conceal: async (hide) => {
+    computerInUse = hide;
+    await protect();
+    // 系统合成下一帧之后才真的不出现在截图里
+    if (hide && prefs.hideFromCapture()) await new Promise((r) => setTimeout(r, CONCEAL_SETTLE_MS));
+  },
+});
 
 const m = messages(
   { addFolder: "Add a folder", attachImages: "Attach images", images: "Images", newDesktop: (v: string) => `Jade desktop ${v} is available.`, download: "Download" },
@@ -111,10 +124,8 @@ const hideSplash = () => {
 };
 setTimeout(hideSplash, SPLASH_MS);
 
-// 排除在截图之外：tauri.conf.json 里默认开着（窗口一出现就是），设置里关了时这里关掉
-createRoot(() =>
-  createEffect(() => void invoke("plugin:window|set_content_protected", { label: "main", value: prefs.hideFromCapture() }).catch(() => {})),
-);
+// 操作电脑的中途改了设置：马上照着改
+createRoot(() => createEffect(on(prefs.hideFromCapture, () => void protect().catch(() => {}), { defer: true })));
 
 const first = (await invoke<string | null>("initial_folder").catch(() => null)) ?? undefined;
 const home = await homeDir().catch(() => undefined);

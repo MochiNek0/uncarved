@@ -24,7 +24,7 @@ interface Saved {
   /** 右边的改动栏开着没有、多宽 */
   reviewOpen: boolean;
   reviewWidth: number;
-  /** 窗口不出现在截图、录屏、共享屏幕里（computer use 的截图看不见 jade 自己，desktop.md 10） */
+  /** 有 jade 在操作电脑时窗口不出现在截图、录屏、共享屏幕里（computer use 的截图看不见 jade 自己，desktop.md 10）；别的时候照常 */
   hideFromCapture: boolean;
   /** 启动时自动检查桌面版有没有新版本（updates.ts） */
   checkUpdates: boolean;

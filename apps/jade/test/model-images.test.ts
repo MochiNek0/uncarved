@@ -116,6 +116,21 @@ describe("images in requests", () => {
     expect(firsts(8)).toEqual([2, 3, 2, 5, 1, 4, 0, 3]);
   });
 
+  test("a video goes only to a model that can watch videos; otherwise it becomes a note saying to read the file again", async () => {
+    const video: Block = { kind: "video", source: { type: "base64", media_type: "video/mp4", data: "AAAA" }, origin: { by: "tool", name: "read_file" }, trust: "untrusted" };
+    const r = req(result("a", video));
+    const kept = await fitRequest(r, codec, { video: true });
+    expect(inner(kept.messages[0]!)).toEqual([video]);
+    const noted = await fitRequest(r, codec);
+    expect(inner(noted.messages[0]!)).toMatchObject([{ kind: "text", text: expect.stringContaining("read the file again with read_file") }]);
+    // 视频也算进总量
+    const long = (): Block => ({ ...video, source: { type: "base64", media_type: "video/mp4", data: "A".repeat(80) } }) as Block;
+    const newest = long();
+    const over = await fitRequest(req(result("a", long()), result("b", newest)), codec, { video: true, maxChars: 100 });
+    expect(inner(over.messages[0]!)).toMatchObject([{ kind: "text", text: expect.stringContaining("[video omitted from this request") }]);
+    expect(inner(over.messages[1]!)).toEqual([newest]);
+  });
+
   test("past the image count, the oldest are replaced", async () => {
     const blocks = [0, 1, 2].map((i) => image(png(10 + i, 10)));
     const out = await fitRequest(req(result("t1", ...blocks)), codec, { maxImages: 2 });

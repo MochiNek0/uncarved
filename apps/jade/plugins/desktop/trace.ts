@@ -72,6 +72,7 @@ function blocksText(blocks: readonly Block[]): string {
       if (b.kind === "text" || b.kind === "thinking") return b.text;
       if (b.kind === "image") return "[image]";
       if (b.kind === "document") return "[document]";
+      if (b.kind === "video") return "[video]";
       if (b.kind === "tool_result") return blocksText(b.content);
       return "";
     })

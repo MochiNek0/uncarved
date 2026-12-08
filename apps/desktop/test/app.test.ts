@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { createApp, type Storage } from "../src/app.ts";
 import type { Spawn } from "../src/jade.ts";
+import { PROTOCOL } from "../src/protocol.ts";
 import { isNote, keyOf, shownWorkspaces } from "../src/store.ts";
 
 const BIN = path.resolve(import.meta.dir, "../../jade/bin/jade.js");
@@ -521,3 +522,56 @@ test("a jade that cannot start, or exits, is reported with its reason", async ()
   await until(() => v().failure, "the early exit");
   expect(v()).toMatchObject({ process: "failed", failure: expect.stringContaining("node: No such file") });
 }, 60_000);
+
+test("the window is kept out of screen captures only while some jade is using the computer, and not after that jade exits", async () => {
+  /** 假的 jade：握手照答，别的请求都说没有这个方法；jade 发给外壳的请求由测试塞进来 */
+  const pipes: { send: (m: object) => void; replies: Map<unknown, unknown>; exit: () => void }[] = [];
+  const spawn: Spawn = async (cwd, on) => {
+    const replies = new Map<unknown, unknown>();
+    pipes.push({
+      send: (m) => on.line(JSON.stringify({ jsonrpc: "2.0", ...m })),
+      replies,
+      exit: () => on.exit(0, ""),
+    });
+    return {
+      write: (line) => {
+        const m = JSON.parse(line);
+        if (m.method === undefined) return void replies.set(m.id, m.result ?? m.error);
+        if (m.id === undefined) return;
+        const result = m.method === "initialize" ? { protocol: PROTOCOL, jade: "0", cwd, home: cwd, services: {} } : undefined;
+        queueMicrotask(() => on.line(JSON.stringify({ jsonrpc: "2.0", id: m.id, ...(result ? { result } : { error: { code: -32601, message: "no" } }) })));
+      },
+      close: () => {},
+    };
+  };
+  const calls: boolean[] = [];
+  let release!: () => void;
+  const app = createApp(spawn, {
+    conceal: (on) => {
+      calls.push(on);
+      // 藏起来要一会儿：没藏好之前不回答
+      return on ? new Promise<void>((r) => (release = r)) : Promise.resolve();
+    },
+  });
+  await app.addFolder("C:/one");
+  await app.addFolder("C:/two");
+  const [one, two] = pipes;
+  one!.send({ id: 1, method: "window/conceal", params: { on: true } });
+  await until(() => calls.length === 1, "the window to be asked to hide");
+  // 第二个 jade 也要：等第一个藏好了才一起回答
+  two!.send({ id: 1, method: "window/conceal", params: { on: true } });
+  await new Promise((r) => setTimeout(r, 50));
+  expect(one!.replies.has(1)).toBe(false);
+  expect(two!.replies.has(1)).toBe(false);
+  release();
+  await until(() => one!.replies.has(1) && two!.replies.has(1), "both answers");
+  expect(calls).toEqual([true]);
+  // 一个用完了：另一个还在用，照样藏着
+  one!.send({ method: "window/conceal", params: { on: false } });
+  await new Promise((r) => setTimeout(r, 50));
+  expect(calls).toEqual([true]);
+  // 另一个没说用完就退出了：恢复
+  two!.exit();
+  await until(() => calls.length === 2, "the window to show again");
+  expect(calls).toEqual([true, false]);
+}, 20_000);

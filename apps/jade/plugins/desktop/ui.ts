@@ -14,6 +14,8 @@ const JOB_TAIL = 4000;
 const MAX_JOB_OUTPUT = 100_000;
 /** 后台任务的输出攒这么久发一次 */
 const JOB_FLUSH_MS = 100;
+/** 请窗口不出现在截图里时最多等它这么久 */
+const CONCEAL_MS = 3000;
 /** 窗口里有自己控件的状态段：不发。权限模式在输入框下面有菜单，状态栏上再写一遍（还是警告的黄色）像出了问题 */
 const WINDOW_SHOWS = new Set(["jade/modes"]);
 
@@ -197,6 +199,7 @@ export class DesktopUI {
       },
       session: ({ session: s, plugin }) => ui.#sessionUI(String(s), String(plugin)),
       job: (req) => ui.#job(req),
+      conceal: () => ui.#conceal(),
     };
   }
 
@@ -229,6 +232,26 @@ export class DesktopUI {
         this.#notify("panel", { session, plugin });
         gone = true;
       },
+    };
+  }
+
+  /**
+   * 请窗口不出现在截图里（window/conceal on），等它回答；返回的函数请它恢复（on: false，外壳按次数算）。
+   * 外壳没连上、不认识这个请求（旧版）、CONCEAL_MS 内没回答时照常往下走：截图里可能有 jade 的窗口，但不卡住操作电脑
+   */
+  async #conceal(): Promise<() => void> {
+    const rpc = this.#rpc;
+    if (!rpc) return () => {};
+    try {
+      await rpc.request("window/conceal", { on: true }, AbortSignal.timeout(CONCEAL_MS));
+    } catch {
+      // 超时的那次外壳之后也许还是藏了：照样请它恢复
+    }
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      this.#rpc?.notify("window/conceal", { on: false });
     };
   }
 

@@ -378,3 +378,21 @@ test("thinking: false 时请求里不带 thinking 和默认的 effort（有的�
   expect(effort.calls[0]).toMatchObject({ output_config: { effort: "low" } });
   expect(on.calls[0]).toMatchObject({ output_config: { effort: "high" } });
 });
+
+test("视频换成一行说明：Messages API 不收视频", async () => {
+  const video: Block = { kind: "video", source: { type: "base64", media_type: "video/mp4", data: "AAAA" }, origin: { by: "tool", name: "read_file" }, trust: "untrusted" };
+  const request: ModelRequest = {
+    system: [],
+    tools: [],
+    messages: [
+      { role: "assistant", content: [{ kind: "tool_use", id: "t", name: "read_file", input: {}, origin: { by: "model", provider: "other", model: "x" }, trust: "trusted" }] },
+      { role: "user", content: [{ kind: "tool_result", toolUseId: "t", isError: false, content: [video], origin: { by: "runtime" }, trust: "trusted" }, { ...video, origin: user }] },
+    ],
+  };
+  const c = fakeClient({ model: "m", content: [], stop_reason: "end_turn", usage: { input_tokens: 0, output_tokens: 0 } });
+  await anthropicProvider({ client: c.client }).complete(request, { signal: new AbortController().signal });
+  const sent = (c.calls[0]!.messages as Array<{ content: Array<Record<string, unknown>> }>)[1]!.content;
+  const note = { type: "text", text: "[video omitted: not supported by anthropic]" };
+  expect(sent[1]).toEqual(note);
+  expect(sent[0]!.content).toEqual([note]);
+});

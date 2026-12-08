@@ -70,6 +70,8 @@ export interface ServiceModel {
   contextWindow?: string;
   maxTokens?: string;
   vision?: boolean;
+  /** 能直接看视频（JADE_VIDEO，只对 OpenAI 兼容服务有效） */
+  video?: boolean;
   price?: ModelPrice;
 }
 

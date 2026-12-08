@@ -248,6 +248,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 |---|---|---|
 | `ui/select` | `{ session?, title, detail?: Text, options: [{ label, value, hint?, group?, current? }] }` | `{ value?: string }`：取消时没有 `value` |
 | `ui/input` | `{ session?, title, initial?, placeholder?, mask? }` | `{ value?: string }` |
+| `window/conceal` | `{ on: boolean }` | `{}`：`on: true` 的等窗口真的不出现在截图里了才回答。`UI.conceal`（jade-api），`jade/computer` 拿到屏幕锁后、操作屏幕前发 `on: true`，用完发 `on: false`（不等回答）。外壳按每个 jade 进程数着，全都用完（或那个 jade 退出了）才恢复；设置里关了"操作电脑时不出现在截图里"时照样回答、不藏。jade 等它最多 3 s，旧外壳不认识也照常往下走 |
 
 - 调用方的 `signal` 中止（另一个渠道先回答了、这一轮被中止）时 `Rpc` 发 `$/cancel`，外壳收起对话框。
 - **`session` 从哪来：** `jade/desktop` 用 `ctx.provide("ui@1", (caller) => …)` 的函数形式，按调用方给 UI 实例；`caller.session` 就是发问的会话。审批插件在 `session()` 里取 `ui@1`（`approval/index.ts:117`），所以审批的问题都带会话。在 `process()` 里取的（少数）没有 `session`，显示在当前窗口。
@@ -286,7 +287,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 ## 10. 和 computer use 的关系
 
-- 窗口要排除在截图之外（Windows：`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`；mac：`NSWindow.sharingType = .none`），否则模型会看见并去点 jade 自己。这是外壳的事，不在协议里。已做（6e，第 13 节）：Tauri 窗口的 `contentProtected`，设置里能关。
+- 窗口要排除在截图之外（Windows：`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`；mac：`NSWindow.sharingType = .none`），否则模型会看见并去点 jade 自己。已做（6e，第 13 节）：Tauri 窗口的 `contentProtected`，只在有 jade 操作电脑时开（第 7 节的 `window/conceal`），设置里能关。
 - 命令行里的 jade 和桌面版同时运行时会争浏览器扩展的端口（47615）；现有的 30 s 重试已经能处理，不另加协议。
 - **屏幕锁：** 只有一块屏幕，工具的 `exclusive` 只管同一个会话。每个 `use_computer` 调用从开始到结束持有 `$JADE_HOME/state/locks/computer`（里面是进程号，`wx` 新建，同会话锁），跨会话、跨进程（多个工作区、命令行）都排队。拿不到时进度显示"waiting: another session is using the screen"，每 0.5 s 再试，等满 10 分钟给模型一个错误结果；持有它的进程已经不在时接过来。同一轮里接着用的子会话在两次调用之间放掉锁，别的会话可能插进来，它下一次从新的截图看起。（`plugins/computer/lock.ts`）
 
@@ -362,4 +363,5 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **对话里的过程收成一组（`src/steps.ts`）：** 连着的工具调用、思考、插件事件是一组，平时只有一行：几次工具调用，后面按工具名、插件名计数（外壳不认识工具，只数名字）；点开是一行一步，不带框，用正文字体，成功的一步不写结果、对勾是灰的，点一行展开它的块。正在跑时摘要转圈，下面是当前那一步。要人看的工具项（等审批、出错、被拒、`card` 里有 `diff`）不收进组，照旧是卡片，把组断开；只有一步的不成组。4.3 的"正在运行的卡片展开"只对这些卡片：组里正在跑的那一步不自己展开。同时样式定了刻度：字号 12、13、正文、16 四档，圆角 6、10、14 三档，间距只用 2、4、6、8、12、16、20、24（`styles.css` 的 `:root`）。
 - **状态栏不重复权限模式，空会话不留白：** `jade/desktop` 不转发 `jade/modes` 的状态段（`ui.ts` 的 `WINDOW_SHOWS`）：输入框下面有权限模式的菜单，状态栏上再写一遍 `auto (shift+tab)`，还是警告的黄色，像出了问题。刚开的会话里还什么都没有时（没在加载、没在跑、没有项），中间和没开会话时一样是吉祥物、问句和输入框，不是一大片空白下面一个输入框。另外侧栏的文件夹名从 600 降到 500、会话标题不再是灰的；空白页的宽度和对话一栏一样（860），方块图放得下，不出横向滚动条；"Folders" 卡片里的列表不再套一层框。
 - **配色、滚动条、出错的一步、对话框、侧栏间距：** 颜色从吉祥物取：强调色亮色 `#009861`、暗色 `#34cf8e`（暗色里强调色和红色上面的字是深色，`--on-accent`、`--on-error`），中性色更干净，红和黄更亮；启动画面跟着换。滚动条平时不画：滚动的元素加 `.scrolling`（`src/scrollbars.ts`），停下 1 秒去掉；只去掉类时 WebView2 不重画，所以顺手把 overflow 换一下逼它重建。出错、被拒的工具项不收进组，也不是卡片，是一行红字，点开看问题。jade 问的选择、输入和删除确认是同一种对话框（大圆角、标题 16、选项是没框的行）。侧栏的文件夹和会话都是 32 高，会话标题和文件夹名左边对齐，开着的会话前面的点平时是强调色。概览的文件夹行指上去时是直角，只有卡片的底角是圆的。
+- **截图排除只在操作电脑时（2026-12-09）：** 原来窗口一直排除在截图之外，用户自己截图、录屏也看不到它。现在 `tauri.conf.json` 不再开 `contentProtected`，jade 的 `use_computer` 拿到屏幕锁后经 `window/conceal` 请外壳藏起窗口、用完恢复；设置项改叫"操作电脑时不出现在截图里"（还是 `hideFromCapture`，默认开）。
 - **截图排除和打包（6e）：** 窗口排除在截图之外用 Tauri 窗口的 `contentProtected`（Windows 上 tao 调 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`），`tauri.conf.json` 里默认开着，窗口一出现就是排除的。它也让用户自己的截图、录屏、共享屏幕看不见这个窗口，所以设置的 General 里有一项 "Hide from screen capture"（默认开，记在 `jade.prefs` 的 `hideFromCapture`），关了马上调 window 插件的 `set_content_protected`（`main.tsx`，权限 `core:window:allow-set-content-protected`）。打包照第 2.3 节不带 Node：`bunx tauri build` 出 NSIS 安装包，`Jade_0.1.0_x64-setup.exe` 1.25 MB、`jade-desktop.exe` 3.5 MB（G4 要 < 10 MB），装好的程序照旧在 PATH 里找 `jade`，版本不对由握手的 `protocol` 提示。没做签名和自动更新。

@@ -60,6 +60,8 @@ const m = messages(
     newInFolder: "New session in this folder",
     deleteFolder: "Delete this folder's sessions and remove it from the list",
     deleteSession: "Delete this session",
+    copyId: (id: string) => `Copy the session ID (${id})`,
+    idCopied: "Session ID copied",
     closeSession: "Close (it can be resumed)",
     noSessions: "No sessions yet",
     showMore: "Show more",
@@ -105,6 +107,8 @@ const m = messages(
     newInFolder: "在这个文件夹里新建会话",
     deleteFolder: "删除这个文件夹的会话，并把它从列表中移除",
     deleteSession: "删除这个会话",
+    copyId: (id) => `复制会话 ID（${id}）`,
+    idCopied: "已复制会话 ID",
     closeSession: "关闭（之后可以恢复）",
     noSessions: "还没有会话",
     showMore: "显示更多",
@@ -293,6 +297,28 @@ function ChangesToggle(props: { changes: Side }) {
   );
 }
 
+/** 复制会话 ID（jade --resume <ID>、找日志时用）：按钮变成对勾一会儿 */
+function CopyId(props: { id: string }) {
+  const [copied, setCopied] = createSignal(false);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(timer));
+  const copy = (e: MouseEvent) => {
+    e.stopPropagation();
+    void navigator.clipboard?.writeText(props.id).then(() => {
+      setCopied(true);
+      clearTimeout(timer);
+      timer = setTimeout(() => setCopied(false), 1500);
+    });
+  };
+  return (
+    <button class="icon-button copy-id" title={copied() ? m().idCopied : m().copyId(props.id)} aria-label={m().copyId(props.id)} onClick={copy}>
+      <Show when={copied()} fallback={<I.copy size={13} />}>
+        <I.done size={13} />
+      </Show>
+    </button>
+  );
+}
+
 /** 对话和轨迹的切换：标题栏里的两个标签，选中的下面一道线 */
 function Views(props: { app: App; s: SessionState }) {
   const view = () => props.s.view ?? "chat";
@@ -325,6 +351,7 @@ function Header(props: { app: App; s: SessionState; side: Side; changes: Side })
             <span class="t-dim where" data-tauri-drag-region>
               {baseName(st.workspaces[props.s.ws]?.cwd ?? "")}
             </span>
+            <CopyId id={props.s.id} />
             <Views app={props.app} s={props.s} />
             <span class="spacer" data-tauri-drag-region />
             <ChangesToggle changes={props.changes} />
@@ -349,6 +376,7 @@ function Header(props: { app: App; s: SessionState; side: Side; changes: Side })
                   <I.busy spin />
                 </span>
               </Show>
+              <CopyId id={props.s.id} />
               <Views app={props.app} s={props.s} />
               <span class="spacer" data-tauri-drag-region />
               <ChangesToggle changes={props.changes} />
@@ -609,6 +637,7 @@ function Workspace(props: { app: App; ws: string }) {
                   </Show>
                   {/* 在跑：左边的点在闪，不再加转圈 */}
                   <Marks attention={s()?.attention} />
+                  <CopyId id={r.id} />
                   <button
                     class="icon-button"
                     title={m().deleteSession}

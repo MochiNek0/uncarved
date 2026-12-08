@@ -124,3 +124,23 @@ test("a background job sends its tail and keeps the full output for job/output; 
   expect(sent.at(-1)).toEqual({ jsonrpc: "2.0", method: "job/remove", params: { job: 1, session: "s" } });
   expect(ui.jobOutput(1)).toBeUndefined();
 });
+
+test("conceal waits for the window to hide, and its release says so once; with no shell it goes on at once", async () => {
+  const ui = new DesktopUI();
+  expect(typeof (await ui.forCaller({ session: "s" }).conceal!())).toBe("function");
+  let answer!: () => void;
+  const { rpc, sent } = shell((method) => (method === "window/conceal" ? undefined : null));
+  ui.attach(rpc);
+  let hidden = false;
+  const pending = ui.forCaller({ session: "s" }).conceal!().then((r) => ((hidden = true), r));
+  await new Promise((r) => setTimeout(r, 20));
+  // 窗口还没回答：不往下走
+  expect(hidden).toBe(false);
+  expect(sent).toMatchObject([{ method: "window/conceal", params: { on: true } }]);
+  answer = () => rpc.feed(`${JSON.stringify({ jsonrpc: "2.0", id: sent[0].id, result: {} })}\n`);
+  answer();
+  const reveal = await pending;
+  reveal();
+  reveal();
+  expect(sent.slice(1)).toEqual([{ jsonrpc: "2.0", method: "window/conceal", params: { on: false } }]);
+});

@@ -224,6 +224,8 @@ export interface ModelServiceModel {
   maxTokens?: string;
   /** 能不能看图片；没设时没有（按服务的默认） */
   vision?: boolean;
+  /** 能不能直接看视频（JADE_VIDEO）；没设时没有（不能） */
+  video?: boolean;
   /** 用户填的单价；没填时没有 */
   price?: ModelPrice;
 }
@@ -291,6 +293,8 @@ export interface Models {
     vision: boolean;
     /** 模型能不能直接读 PDF（JADE_PDF；不设时只有 Anthropic 官方地址算能读）。不能读时工具在本地把 PDF 转成文字 */
     pdf?: boolean;
+    /** 模型能不能直接看视频（JADE_VIDEO，只对 OpenAI 兼容服务有效；不设时不能）。不能看时工具在本地抽帧 */
+    video?: boolean;
     /** 每次回复的输出上限（JADE_MAX_TOKENS，含 .env 里的）；不设或写错时没有，用服务的默认值 */
     maxTokens?: number;
     /** 设了的思考力度（JADE_EFFORT）；没设时没有 */
