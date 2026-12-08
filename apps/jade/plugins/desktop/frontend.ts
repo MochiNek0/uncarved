@@ -15,7 +15,7 @@ import { diffLines, diffStats, unifiedPatch } from "@uncarved/jade-api/diff";
 import type { CardBlock, Commands, Completions, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Settings, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
 import type { Jade } from "@uncarved/jade-api";
 import { activity } from "./activity.ts";
-import { clean, fitCard, hasText, type Item, Items, itemsOf, MAX_DETAILS } from "./items.ts";
+import { clean, fitCard, hasText, type Item, Items, itemsOf, MAX_DETAILS, withThumbs } from "./items.ts";
 import { Trace, traceOf } from "./trace.ts";
 import { type UsageInfo, UsageMeter } from "./usage.ts";
 import type { Children } from "./children.ts";
@@ -775,7 +775,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         }
         const limit = typeof p.limit === "number" && p.limit > 0 ? Math.min(Math.floor(p.limit), MAX_PAGE) : 100;
         const { items } = itemsOf(await readLog(id), { cwd, renderers, child: true, warn: () => {} });
-        return { items: items.slice(-limit), more: items.length > limit };
+        return { items: items.slice(-limit).map(withThumbs), more: items.length > limit };
       }
       case "session/unwatch": {
         unwatch(str(p, "session"));
@@ -788,7 +788,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const { items, details } = itemsOf(await src.history(), { cwd, renderers, child: src.child, warn: () => {} });
         // system 项没有 seq，按它那次请求的 seq 算
         const older = items.filter((i) => ("seq" in i ? i.seq : i.after) < before);
-        const page = older.slice(-limit);
+        const page = older.slice(-limit).map(withThumbs);
         // 子会话的改动算在父会话那一轮里，它自己的 turn 项不带
         const s = src.session;
         return { items: s ? await Promise.all(page.map(async (i) => withWrittenItem(s, await withChanges(s, details, i)))) : page, more: older.length > limit };
@@ -827,6 +827,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         let found = live ?? itemsOf(await src.history(), { cwd, renderers, child: src.child, warn: () => {} }).details.details(id);
         // 结果里的图片：原图不记着，从日志重新算这一项
         if (found?.images) found = itemsOf(await src.history(), { cwd, renderers, child: src.child, warn: () => {}, originals: true }).details.details(id) ?? found;
+        if (found) found = withThumbs(found);
         // 从日志重新算的完整卡片代替对话项里的，也补上 diff（同 session/items）
         if (!live && found?.card && src.session) found = { ...found, card: await withWritten(src.session, id, found.card) };
         if (found === undefined) throw new RpcFailure(NO_DETAILS, `no details for ${id}`);

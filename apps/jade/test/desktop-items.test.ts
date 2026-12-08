@@ -4,7 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import type { LogEvent } from "uncarved";
 import type { CardBlock, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
-import { fitCard, type Item, Items, MAX_CARD_BYTES } from "../plugins/desktop/items.ts";
+import { fitCard, type Item, Items, itemsOf, MAX_CARD_BYTES, withThumbs } from "../plugins/desktop/items.ts";
 import { thumbnail } from "../plugins/desktop/thumb.ts";
 import { jpeg, PNG } from "../plugins/desktop/vendor.ts";
 
@@ -163,6 +163,28 @@ describe("images in tool results", () => {
     expect(item.more).toBe(true);
     expect(items.details(item.id)).toMatchObject({ images: true });
     expect(shot([image(big, "image/jpeg")], true).item.card).toEqual([{ type: "image", ref: `data:image/jpeg;base64,${big}` }]);
+  });
+
+  test("from the log (itemsOf) images are decoded only when withThumbs is given the items being sent", () => {
+    const pic = picture("png", 400, 300);
+    const events = [1, 2].flatMap((n) => [
+      { seq: n * 10, type: "model.responded", data: { content: [{ kind: "tool_use", id: `lazy${n}`, name: "screenshot", input: {}, origin, trust: "trusted" }] } },
+      { seq: n * 10 + 1, type: "tool.decided", data: { toolUseId: `lazy${n}`, decision: "allow", input: {} } },
+      { seq: n * 10 + 2, type: "tool.completed", data: { toolUseId: `lazy${n}`, content: [image(pic)] } },
+    ]);
+    const renderers = { forTool: () => undefined, forEvent: () => undefined } as unknown as Renderers;
+    const { items, details } = itemsOf(events.map((e) => ({ origin: { by: "host" }, ...e }) as unknown as LogEvent), { cwd: process.cwd(), renderers, warn: () => {} });
+    const tools = items.filter((i): i is Extract<Item, { kind: "tool" }> => i.kind === "tool");
+    // 还没解：发出去的 JSON 里没有图
+    expect(JSON.parse(JSON.stringify(tools[0]!.card))).toEqual([{ type: "image" }]);
+    const sent = withThumbs(tools[1]!);
+    expect(sent.card![0]).toMatchObject({ type: "image", width: 400, height: 300 });
+    expect(decoded((sent.card![0] as { ref: string }).ref)).toMatchObject({ width: 256, height: 192 });
+    // 展开内容同样
+    expect(withThumbs(details.details(tools[0]!.id)!).card![0]).toMatchObject({ type: "image", width: 400 });
+    // 解过的图片再从日志算时直接是缩略图
+    const again = itemsOf(events.map((e) => ({ origin: { by: "host" }, ...e }) as unknown as LogEvent), { cwd: process.cwd(), renderers, warn: () => {} });
+    expect(again.items.find((i) => i.id === tools[1]!.id)).toMatchObject({ card: [{ type: "image", width: 400 }] });
   });
 
   test("an image that cannot be shown small is an omitted image block", () => {

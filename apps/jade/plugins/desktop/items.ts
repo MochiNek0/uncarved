@@ -140,11 +140,39 @@ export interface ItemsOptions {
   originals?: boolean;
   /** 子会话（子 Agent）的对话：父会话交给它的话（origin 是 runtime）也显示成 user 项 */
   child?: boolean;
+  /** 缩略图先不解码（itemsOf）：image 块上挂着原图，要发出去的那些再经 withThumbs 解 */
+  lazy?: boolean;
 }
 
 /** 缩略图按"调用:第几块:大小"记着，往回翻页、重新算日志时不用再解码；解不了的记 undefined */
 const thumbs = new Map<string, Thumbnail | undefined>();
 const MAX_THUMBS = 200;
+
+/** 还没解码的 image 块上挂的原图：Symbol 的键 JSON 不带、fitCard 也不算大小 */
+const PENDING = Symbol("pending thumbnail");
+type Pending = { key: string; mediaType: string; data: string };
+
+/** 一张缩略图：记着的直接用，否则解码后记下 */
+function thumbOf({ key, mediaType, data }: Pending): Thumbnail | undefined {
+  if (thumbs.has(key)) return thumbs.get(key);
+  const thumb = thumbnail(mediaType, data);
+  thumbs.set(key, thumb);
+  while (thumbs.size > MAX_THUMBS) thumbs.delete(thumbs.keys().next().value!);
+  return thumb;
+}
+
+/** 缩略图的 image 块；解不了又太大：只说有一张图，点开取原图 */
+const imageBlock = (thumb: Thumbnail | undefined): CardBlock => (thumb ? { type: "image", ...thumb } : ({ type: "image", omitted: true } as unknown as CardBlock));
+
+/**
+ * lazy 算出的对话项、展开内容（有 card 的）：卡片里没解码的图片换成缩略图。一个日志重新算一遍时只解要发出去的那些，
+ * 不然图片多于 MAX_THUMBS 的会话每次翻页都要把全部图片解一遍（缓存按顺序被挤掉）
+ */
+export function withThumbs<T extends object>(x: T): T {
+  const card = (x as { card?: CardBlock[] }).card;
+  if (!card?.some((b) => PENDING in b)) return x;
+  return { ...x, card: card.map((b) => (PENDING in b ? imageBlock(thumbOf((b as { [PENDING]: Pending })[PENDING])) : b)) };
+}
 
 export class Items {
   readonly #o: ItemsOptions;
@@ -340,15 +368,9 @@ export class Items {
         out.push({ type: "image", ref: dataUrl(source.media_type, source.data) });
         continue;
       }
-      const key = `${toolUseId}:${i}:${source.data.length}`;
-      let thumb = thumbs.get(key);
-      if (!thumbs.has(key)) {
-        thumb = thumbnail(source.media_type, source.data);
-        thumbs.set(key, thumb);
-        while (thumbs.size > MAX_THUMBS) thumbs.delete(thumbs.keys().next().value!);
-      }
-      // 解不了又太大：只说有一张图，点开取原图
-      out.push(thumb ? { type: "image", ...thumb } : ({ type: "image", omitted: true } as unknown as CardBlock));
+      const pending: Pending = { key: `${toolUseId}:${i}:${source.data.length}`, mediaType: source.media_type, data: source.data };
+      if (this.#o.lazy && !thumbs.has(pending.key)) out.push({ type: "image", [PENDING]: pending } as unknown as CardBlock);
+      else out.push(imageBlock(thumbOf(pending)));
     }
     return out;
   }
@@ -490,12 +512,13 @@ export class Items {
   }
 }
 
-/** 把一段日志整个算成对话项（恢复的会话、往回翻页、取丢了的展开内容）：后来的更新换掉同一项 */
+/** 把一段日志整个算成对话项（恢复的会话、往回翻页、取丢了的展开内容）：后来的更新换掉同一项。卡片里的图片要发出去前经 withThumbs */
 export function itemsOf(events: LogEvent[], opts: Omit<ItemsOptions, "emit" | "live">): { items: Item[]; details: Items } {
   const byId = new Map<string, Item>();
   const details = new Items({
     ...opts,
     live: false,
+    lazy: true,
     emit: (_op, item) => {
       byId.set(item.id, item);
     },
