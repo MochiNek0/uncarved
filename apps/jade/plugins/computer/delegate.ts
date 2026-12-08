@@ -133,7 +133,7 @@ export const systemPrompt = (p: Platform = "windows") =>
 export const SYSTEM = systemPrompt("windows");
 
 /** ctx.progress 推送的内容 */
-export type ComputerProgress = { kind: "computer-start" } | { kind: "computer-model" } | { kind: "computer-step"; input: unknown; decision: string };
+export type ComputerProgress = { kind: "computer-wait"; pid?: number } | { kind: "computer-start" } | { kind: "computer-model" } | { kind: "computer-step"; input: unknown; decision: string };
 
 type Step = {
   action?: string;

@@ -288,6 +288,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 - 窗口要排除在截图之外（Windows：`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`；mac：`NSWindow.sharingType = .none`），否则模型会看见并去点 jade 自己。这是外壳的事，不在协议里。已做（6e，第 13 节）：Tauri 窗口的 `contentProtected`，设置里能关。
 - 命令行里的 jade 和桌面版同时运行时会争浏览器扩展的端口（47615）；现有的 30 s 重试已经能处理，不另加协议。
+- **屏幕锁：** 只有一块屏幕，工具的 `exclusive` 只管同一个会话。每个 `use_computer` 调用从开始到结束持有 `$JADE_HOME/state/locks/computer`（里面是进程号，`wx` 新建，同会话锁），跨会话、跨进程（多个工作区、命令行）都排队。拿不到时进度显示"waiting: another session is using the screen"，每 0.5 s 再试，等满 10 分钟给模型一个错误结果；持有它的进程已经不在时接过来。同一轮里接着用的子会话在两次调用之间放掉锁，别的会话可能插进来，它下一次从新的截图看起。（`plugins/computer/lock.ts`）
 
 ## 11. 实现顺序
 

@@ -2,12 +2,15 @@
 // 子会话里不真的操作屏幕：给 computer 一个超出范围的等待，它在碰驱动之前就报错。插件在 macOS、Linux 上也注册，但那里的驱动没法在测试里起（没有桌面、要编译 Swift），只在 Windows 上跑。
 
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { CommandContext, Commands } from "@uncarved/jade-api/services";
 import type { UI } from "../src/index.ts";
 import type { Block, Message, RuntimeNotice } from "uncarved";
 import { CONTINUE_NOTE, describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
+import { lockFile } from "../plugins/computer/lock.ts";
 import { DELEGATION } from "../src/session.ts";
 import { cleanup, MODEL, say, scriptedHost, type Step, textOf, use } from "./scripted-ui.ts";
 
@@ -67,6 +70,26 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     ]);
     const logged = (await s.history()).filter((e) => e.type === "jade/computer/subagent").map((e) => e.data);
     expect(logged).toEqual([{ toolUseId: "u1", usage: { inputTokens: 2200, outputTokens: 30, cacheReadTokens: 0, cacheWriteTokens: 0 } }]);
+  });
+
+  test("use_computer waits while another jade holds the screen and goes on once it lets go", async () => {
+    const { host, home, shared, send } = await scriptedHost(NO_READ);
+    const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+    try {
+      await mkdir(path.dirname(lockFile(home)), { recursive: true });
+      await writeFile(lockFile(home), String(other.pid));
+      shared.script.push(use("u1", "use_computer", { goal: "open notepad" }), say("Notepad is open."), say("done"));
+      const s = await host.sessions.open();
+      const progress: unknown[] = [];
+      s.subscribe((n: RuntimeNotice) => void (n.type === "tool-progress" && progress.push(n.update)));
+      setTimeout(() => void rm(lockFile(home), { force: true }), 700);
+      await send(s, "open notepad for me");
+      expect(progress.slice(0, 2)).toEqual([{ kind: "computer-wait", pid: other.pid }, { kind: "computer-start" }]);
+      expect(textOf(shared.requests.at(-1)!.messages.at(-1)!.content)).toBe("Notepad is open.");
+      expect(existsSync(lockFile(home))).toBe(false);
+    } finally {
+      other.kill();
+    }
   });
 
   test("calling use_computer again in the same turn continues the same child; the next turn opens a new one", async () => {

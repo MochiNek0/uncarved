@@ -21,6 +21,7 @@ import { describeSteps, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, U
 import { browserDriver, startBridge, type Bridge } from "./browser.ts";
 import type { Driver } from "./driver.ts";
 import { linuxDriver, linuxNotes } from "./linux.ts";
+import { ScreenBusy, withScreen } from "./lock.ts";
 import { macosDriver } from "./macos.ts";
 import { currentPlatform, type Platform } from "./platform.ts";
 import { DOWNLOAD_MB, installSpeech, speechDir, speechInstalled, transcribe } from "./speech.ts";
@@ -30,12 +31,12 @@ import { windowsDriver } from "./windows.ts";
 /** use_computer 正在开的子会话：那次调用的 parent.eventId 和子会话的状态。子会话的 session() 据此知道自己是 computer 模式 */
 const opening = new Map<string, Control>();
 
-/** 驱动（常驻的辅助进程）整个进程共用：每个子会话各起一个要多等一两秒（Windows 编译 C#）。use_computer 是 exclusive 的，同一时间只有一个子会话在用 */
+/** 驱动（常驻的辅助进程）整个进程共用：每个子会话各起一个要多等一两秒（Windows 编译 C#）。use_computer 持有屏幕锁（lock.ts），同一时间只有一个子会话在用 */
 let driver: Driver | undefined;
 
 /**
  * 正在用的 computer 工具（最近打开的 computer 子会话的）。审批的预览是进程级的渲染器，要靠它把编号解释成控件；
- * use_computer 是 exclusive 的，同一时间只有一个子会话在操作
+ * use_computer 持有屏幕锁（lock.ts），同一时间只有一个子会话在操作
  */
 let active: ComputerTool | undefined;
 
@@ -288,6 +289,7 @@ export default definePlugin({
       },
       progress(update) {
         const p = update as ComputerProgress;
+        if (p?.kind === "computer-wait") return `  ↳ waiting: another session${p.pid ? ` (process ${p.pid})` : ""} is using the screen`;
         if (p?.kind === "computer-start") return "  ↳ starting";
         if (p?.kind === "computer-model") return "  ↳ thinking";
         if (p?.kind === "computer-step") return `  ↳ ${p.decision === "deny" ? "✗ " : ""}${describeSteps(p.input)}`;
@@ -388,7 +390,19 @@ export default definePlugin({
         },
         usage: (id, u) => void usage.set(id, u),
     });
-    ctx.kernel.tool(useComputer);
+    // 只有一块屏幕：别的会话、别的 jade 在用时排队等（lock.ts），等太久报错给模型
+    const home = ctx.home;
+    ctx.kernel.tool({
+      ...useComputer,
+      execute: async (input, tctx) => {
+        try {
+          return await withScreen(home, tctx.signal, (pid) => tctx.progress({ kind: "computer-wait", ...(pid ? { pid } : {}) } satisfies ComputerProgress), () => useComputer.execute(input, tctx));
+        } catch (e) {
+          if (e instanceof ScreenBusy) return { content: `${e.message}. Tell the user, or try again later.`, isError: true };
+          throw e;
+        }
+      },
+    });
     // 子会话的用量记成本插件的事件（和 jade/task 的子 Agent 一样），界面据此计入会话用量；只能在 hook 里记
     ctx.kernel.hook({
       kind: "transform",

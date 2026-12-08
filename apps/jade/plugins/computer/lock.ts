@@ -1,0 +1,106 @@
+// 屏幕锁：只有一块屏幕，同一时间只让一个 use_computer 调用操作它，不管调用来自哪个会话、哪个 jade 进程。
+// 工具的 concurrency: "exclusive" 只管同一个会话里的调用；这里跨会话、跨进程。
+// 锁文件是 $JADE_HOME/state/locks/computer，里面是持有它的进程号（和会话锁一样用 wx 新建）。
+// 拿不到时每隔一会儿再试，等到超时报错；持有它的进程已经不在（崩了、被杀）时接过来。
+
+import { mkdir, open as openFile, readFile, rm, stat } from "node:fs/promises";
+import path from "node:path";
+
+/** 拿不到锁时等这么久，过了就报错 */
+export const WAIT_MS = 10 * 60_000;
+/** 每隔这么久再试一次 */
+const POLL_MS = 500;
+/** 刚用 wx 建好、还没写进程号的锁文件：超过这么久还是空的就当作没人持有 */
+const EMPTY_MS = 5_000;
+
+/** 这个进程现在持有锁 */
+let heldHere = false;
+
+export class ScreenBusy extends Error {}
+
+export const lockFile = (home: string) => path.join(home, "state", "locks", "computer");
+
+/**
+ * 拿到屏幕锁后执行 fn，结束时放掉。第一次拿不到时调用 onWait（pid 是持有它的进程）；
+ * 等满 waitMs 还拿不到抛 ScreenBusy；signal 中止时抛它的原因
+ */
+export async function withScreen<T>(home: string, signal: AbortSignal, onWait: (pid: number | undefined) => void, fn: () => Promise<T>, waitMs = WAIT_MS): Promise<T> {
+  const file = lockFile(home);
+  await mkdir(path.dirname(file), { recursive: true });
+  const deadline = Date.now() + waitMs;
+  let waited = false;
+  for (;;) {
+    signal.throwIfAborted();
+    const holder = await take(file);
+    if (holder === "taken") break;
+    if (!waited) {
+      waited = true;
+      onWait(holder);
+    }
+    if (Date.now() >= deadline) {
+      throw new ScreenBusy(
+        `another jade session${holder ? ` (process ${holder})` : ""} has been using the screen for the last ${Math.round(waitMs / 60_000)} minutes, so use_computer gave up waiting`,
+      );
+    }
+    await sleep(Math.min(POLL_MS, deadline - Date.now()), signal);
+  }
+  heldHere = true;
+  try {
+    return await fn();
+  } finally {
+    heldHere = false;
+    await rm(file, { force: true }).catch(() => {});
+  }
+}
+
+/** 试着拿一次：拿到了回 "taken"，否则回持有它的进程号（文件刚建好、还没写进程号时没有） */
+async function take(file: string): Promise<"taken" | number | undefined> {
+  try {
+    const f = await openFile(file, "wx");
+    await f.writeFile(String(process.pid));
+    await f.close();
+    return "taken";
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+  }
+  const text = (await readFile(file, "utf8").catch(() => undefined))?.trim();
+  // 刚被放掉：下一次再试
+  if (text === undefined) return undefined;
+  const pid = Number(text);
+  if (Number.isInteger(pid) && pid > 0) {
+    // 自己的进程号但这个进程没持有：上一个用这个进程号的 jade 留下的
+    if (pid === process.pid ? heldHere : alive(pid)) return pid;
+  } else {
+    const age = await stat(file).then((s) => Date.now() - s.mtimeMs, () => 0);
+    if (age < EMPTY_MS) return undefined;
+  }
+  await rm(file, { force: true });
+  return take(file);
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const done = () => {
+      clearTimeout(t);
+      signal.removeEventListener("abort", stop);
+    };
+    const stop = () => {
+      done();
+      reject(signal.reason);
+    };
+    const t = setTimeout(() => {
+      done();
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
