@@ -323,6 +323,11 @@ describe("jade/undo with shell commands from the turn's end, sub-agents and /sh"
     expect(await undo.diff!(s.id, ["u3", "u4"], "made.txt")).toEqual({ before: "by tool\nx\n", after: "by tool\ny\n" });
     expect(await undo.diff!(s.id, ["u3", "u4"], "kept.txt")).toBeUndefined();
     expect(await undo.changes!(s.id, ["nothing"])).toEqual({ files: [], snapshot: false });
+    // 一次写文件的调用：它自己写之前、之后的内容（之后命令、用户又改了也不算）；命令、读文件的调用没有
+    expect(await undo.written!(s.id, "u1")).toEqual({ path: "made.txt", before: null, after: "by tool\n" });
+    expect(await undo.written!(s.id, "u4")).toEqual({ path: "made.txt", before: "by tool\nx\n", after: "by tool\ny\n" });
+    expect(await undo.written!(s.id, "u2")).toBeUndefined();
+    expect(await undo.written!(s.id, "u3")).toBeUndefined();
   }, 30_000);
 
   test("/sh is a step of its own, undone in time order with the agent's turns", async () => {

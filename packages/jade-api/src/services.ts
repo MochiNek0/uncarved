@@ -549,6 +549,11 @@ export interface Undo {
   changes?(session: string, toolUseIds: readonly string[]): Promise<{ files: FileChange[]; snapshot: boolean }>;
   /** changes 给出的一个文件（file 是那里的 path）这一轮开始前和结束后的内容；null 是不存在。不是这一轮改的文件时 undefined */
   diff?(session: string, toolUseIds: readonly string[], file: string): Promise<{ before: string | null; after: string | null } | undefined>;
+  /**
+   * 一次写文件的工具调用（会话 session 里的 toolUseId）写的文件（工作目录里的相对路径，正斜杠）和它写之前、之后的内容；null 是不存在。
+   * 不是写文件的调用、没有快照、没改内容或算不出写之后的内容时 undefined。桌面版给恢复的会话里写文件的卡片补 diff
+   */
+  written?(session: string, toolUseId: string): Promise<{ path: string; before: string | null; after: string | null } | undefined>;
 }
 
 // ---------- tools@1（jade/tools） ----------

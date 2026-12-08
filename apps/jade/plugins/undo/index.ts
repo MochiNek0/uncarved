@@ -212,6 +212,13 @@ export default definePlugin({
         const [before, after] = [await f.before(), await f.after()];
         return after === undefined || before === after ? undefined : { before, after };
       },
+      async written(session, toolUseId) {
+        await closing.get(session);
+        const cp = (await checkpoints.list(session)).find((c) => c.toolUseId === toolUseId);
+        if (!cp) return undefined;
+        const after = cp.after !== undefined ? cp.after : (await checkpoints.unchangedSince(cp)) ? await contentOf(cp.path) : undefined;
+        return after === undefined || cp.before === after ? undefined : { path: shownName(cp.path), before: cp.before, after };
+      },
       async track(session, label, fn) {
         if (ctx.config.shell === false) return fn();
         const snapshots = snapshotsOf(ctx.home, session, ctx.cwd);

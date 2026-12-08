@@ -309,6 +309,12 @@ describe("jade --desktop", () => {
     const turns = page.items.filter((i: { kind: string }) => i.kind === "turn");
     expect(turns).toMatchObject([{ id: turn.id, changes: [a] }, { untracked: true }]);
     expect(await d.call("turn/diff", { session: s, turn: turn.id, path: "a.txt" })).toEqual({ files: [{ ...a, patch: "@@ -0,0 +1,2 @@\n+one\n+two" }] });
+    // 从日志重新算的写文件卡片没有执行前的内容：diff 从 undo@1 的 written 补上，和跑的时候的一样；命令的不补
+    const tools = page.items.filter((i: { kind: string }) => i.kind === "tool");
+    const live = d.items(s).find((i) => i.kind === "tool" && i.name === "write_file");
+    expect(tools.find((i: { name: string }) => i.name === "write_file").card).toEqual(live.card);
+    expect(live.card).toContainEqual({ type: "diff", path: "a.txt", added: 2, removed: 0, patch: "@@ -0,0 +1,2 @@\n+one\n+two" });
+    expect(tools.find((i: { name: string }) => i.name === "bash").card?.some((b: { type: string }) => b.type === "diff")).toBeFalsy();
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);
