@@ -4,6 +4,7 @@
 
 import { createMemo, createSignal, For, Index, onMount, Show } from "solid-js";
 import type { App } from "../app.ts";
+import { messages } from "../i18n.ts";
 import type { ModelPrice, ModelService, ServiceEdit, ServiceKind } from "../protocol.ts";
 import { type PriceDraft, priceDraft, priceFromDraft, priceSummary } from "../price.ts";
 import { PriceEditor } from "./Price.tsx";
@@ -11,13 +12,146 @@ import { I } from "./icons.tsx";
 import { Menu } from "./Menu.tsx";
 import { ModelPicker } from "./Toolbar.tsx";
 
-const KINDS: { key: ServiceKind; label: string; url: string }[] = [
-  { key: "openai-compat", label: "OpenAI-compatible", url: "https://example.com/v1" },
-  { key: "anthropic", label: "Anthropic", url: "empty for https://api.anthropic.com" },
-  { key: "openai", label: "OpenAI", url: "empty for https://api.openai.com/v1" },
+const m = messages(
+  {
+    openaiCompat: "OpenAI-compatible",
+    emptyFor: (url: string) => `empty for ${url}`,
+    priceInvalid: "price not valid",
+    context: (n: string) => `${n} context`,
+    output: (n: string) => `${n} output`,
+    images: "images",
+    noImages: "no images",
+    modelInUse: "Model in use",
+    modelInUseHint: "New requests in every folder use this model.",
+    providers: "Model providers",
+    providersHint: "Saved in the jade home folder (models.json and .env), shared by every folder.",
+    addProvider: "Add provider",
+    retry: "Retry",
+    loading: "Loading",
+    noProviders: "No model providers yet",
+    noProvidersHint: "Add one with its address and API key to start using jade.",
+    keySaved: "API key saved",
+    noKey: "No API key",
+    modelCount: (n: number) => `${n} model${n === 1 ? "" : "s"}`,
+    inUse: "In use",
+    visionDefault: "Default",
+    visionDefaultHint: "What jade knows about this model",
+    visionYes: "Can see images",
+    visionYesHint: "Images are sent to the model",
+    visionNo: "Text only",
+    visionNoHint: "Messages with images are refused",
+    visionTitle: "Can the model see images",
+    newProvider: "New model provider",
+    close: "Close",
+    name: "Name",
+    namePlaceholder: "optional, e.g. DeepSeek",
+    protocol: "Protocol",
+    baseURL: "Base URL",
+    apiKey: "API key",
+    saved: "saved",
+    keyRemoved: "will be removed when you apply",
+    keyReplace: "type a new key to replace it",
+    keyNone: "leave empty if the service needs none",
+    remove: "Remove",
+    keep: "Keep",
+    models: "Models",
+    noModels: "No models yet. Add one by its ID, or fetch the provider's list.",
+    modelId: "model id, e.g. deepseek-chat",
+    moreTitle: "Context window, output limit, images and price",
+    removeModel: "Remove this model",
+    contextWindow: "Context window",
+    contextPlaceholder: "default, e.g. 128K",
+    outputLimit: "Output limit",
+    outputPlaceholder: "default, e.g. 32K",
+    imagesLabel: "Images",
+    addModel: "Add a model",
+    fetchModels: "Fetch available models",
+    searchModels: (n: number) => `Search ${n} models`,
+    selectAll: "Select all",
+    deselectAll: "Deselect all",
+    noMatch: "No match",
+    selected: (n: number) => `${n} selected`,
+    cancel: "Cancel",
+    updateList: "Update list",
+    deleteProvider: "Delete provider",
+    deleteAsk: (label: string) => `Delete ${label} and its API key?`,
+    delete: "Delete",
+    apply: "Apply",
+  },
+  {
+    openaiCompat: "OpenAI 兼容",
+    emptyFor: (url) => `留空即 ${url}`,
+    priceInvalid: "价格有误",
+    context: (n) => `上下文 ${n}`,
+    output: (n) => `输出 ${n}`,
+    images: "能看图",
+    noImages: "不看图",
+    modelInUse: "在用的模型",
+    modelInUseHint: "所有文件夹的新请求都用这个模型。",
+    providers: "模型服务商",
+    providersHint: "保存在 jade 主目录（models.json 和 .env），所有文件夹共用。",
+    addProvider: "添加服务商",
+    retry: "重试",
+    loading: "加载中",
+    noProviders: "还没有模型服务商",
+    noProvidersHint: "填上地址和 API 密钥添加一个，就能开始用 jade。",
+    keySaved: "已保存 API 密钥",
+    noKey: "没有 API 密钥",
+    modelCount: (n) => `${n} 个模型`,
+    inUse: "在用",
+    visionDefault: "默认",
+    visionDefaultHint: "按 jade 对这个模型的了解",
+    visionYes: "能看图",
+    visionYesHint: "图片会发给模型",
+    visionNo: "只看文字",
+    visionNoHint: "带图片的消息会被拒绝",
+    visionTitle: "模型能不能看图",
+    newProvider: "新的模型服务商",
+    close: "关闭",
+    name: "名称",
+    namePlaceholder: "可选，例如 DeepSeek",
+    protocol: "协议",
+    baseURL: "Base URL",
+    apiKey: "API 密钥",
+    saved: "已保存",
+    keyRemoved: "应用后会删除",
+    keyReplace: "输入新密钥替换",
+    keyNone: "服务不需要密钥就留空",
+    remove: "删除",
+    keep: "保留",
+    models: "模型",
+    noModels: "还没有模型。按 ID 添加一个，或者取服务商的列表。",
+    modelId: "模型 ID，例如 deepseek-chat",
+    moreTitle: "上下文窗口、输出上限、图片和价格",
+    removeModel: "删除这个模型",
+    contextWindow: "上下文窗口",
+    contextPlaceholder: "默认，例如 128K",
+    outputLimit: "输出上限",
+    outputPlaceholder: "默认，例如 32K",
+    imagesLabel: "图片",
+    addModel: "添加模型",
+    fetchModels: "获取可用的模型",
+    searchModels: (n) => `搜索 ${n} 个模型`,
+    selectAll: "全选",
+    deselectAll: "全不选",
+    noMatch: "没有匹配的",
+    selected: (n) => `已选 ${n} 个`,
+    cancel: "取消",
+    updateList: "更新列表",
+    deleteProvider: "删除服务商",
+    deleteAsk: (label) => `删除 ${label} 和它的 API 密钥？`,
+    delete: "删除",
+    apply: "应用",
+  },
+);
+
+const KINDS: { key: ServiceKind; label: () => string; url: () => string }[] = [
+  { key: "openai-compat", label: () => m().openaiCompat, url: () => "https://example.com/v1" },
+  { key: "anthropic", label: () => "Anthropic", url: () => m().emptyFor("https://api.anthropic.com") },
+  { key: "openai", label: () => "OpenAI", url: () => m().emptyFor("https://api.openai.com/v1") },
 ];
 
-const kindLabel = (k: ServiceKind) => KINDS.find((x) => x.key === k)?.label ?? k;
+const kindLabel = (k: ServiceKind) => KINDS.find((x) => x.key === k)?.label() ?? k;
 
 /** 编辑中的一个模型；vision 用 "" 表示按服务的默认 */
 interface Row {
@@ -40,9 +174,9 @@ const rowSummary = (r: Row) => {
   try {
     price = priceSummary(priceFromDraft(r.price));
   } catch {
-    price = "price not valid";
+    price = m().priceInvalid;
   }
-  return [r.contextWindow.trim() && `${r.contextWindow.trim()} context`, r.maxTokens.trim() && `${r.maxTokens.trim()} output`, r.vision && (r.vision === "yes" ? "images" : "no images"), price]
+  return [r.contextWindow.trim() && m().context(r.contextWindow.trim()), r.maxTokens.trim() && m().output(r.maxTokens.trim()), r.vision && (r.vision === "yes" ? m().images : m().noImages), price]
     .filter(Boolean)
     .join(" · ");
 };
@@ -72,8 +206,8 @@ export function ModelsPage(props: { app: App; ws: string }) {
       <section class="set-section">
         <div class="set-row">
           <div class="set-row-text">
-            <div class="set-row-title">Model in use</div>
-            <div class="set-row-hint">New requests in every folder use this model.</div>
+            <div class="set-row-title">{m().modelInUse}</div>
+            <div class="set-row-hint">{m().modelInUseHint}</div>
           </div>
           <ModelPicker app={props.app} ws={props.ws} down />
         </div>
@@ -81,14 +215,14 @@ export function ModelsPage(props: { app: App; ws: string }) {
       <section class="set-section">
         <div class="set-head">
           <div>
-            <div class="set-title">Model providers</div>
+            <div class="set-title">{m().providers}</div>
             <div class="set-row-hint" title={w()?.info?.home}>
-              Saved in the jade home folder (models.json and .env), shared by every folder.
+              {m().providersHint}
             </div>
           </div>
           <Show when={open() !== "new"}>
             <button class="primary small" onClick={() => setOpen("new")}>
-              <I.new size={14} /> Add provider
+              <I.new size={14} /> {m().addProvider}
             </button>
           </Show>
         </div>
@@ -96,7 +230,7 @@ export function ModelsPage(props: { app: App; ws: string }) {
           <p class="t-error">
             {failed()}{" "}
             <button class="link" onClick={() => void load()}>
-              Retry
+              {m().retry}
             </button>
           </p>
         </Show>
@@ -105,7 +239,7 @@ export function ModelsPage(props: { app: App; ws: string }) {
           fallback={
             <Show when={!failed()}>
               <div class="t-dim set-loading">
-                <I.busy spin /> Loading
+                <I.busy spin /> {m().loading}
               </div>
             </Show>
           }
@@ -121,8 +255,8 @@ export function ModelsPage(props: { app: App; ws: string }) {
                   <Show when={open() !== "new"}>
                     <div class="set-empty">
                       <I.model size={20} />
-                      <div>No model providers yet</div>
-                      <div class="set-row-hint">Add one with its address and API key to start using jade.</div>
+                      <div>{m().noProviders}</div>
+                      <div class="set-row-hint">{m().noProvidersHint}</div>
                     </div>
                   </Show>
                 }
@@ -134,15 +268,15 @@ export function ModelsPage(props: { app: App; ws: string }) {
                         when={open() === s.id}
                         fallback={
                           <button class="provider-row" onClick={() => setOpen(s.id)}>
-                            <span class={`key-dot ${s.hasKey ? "ok" : "missing"}`} title={s.hasKey ? "API key saved" : "No API key"} />
+                            <span class={`key-dot ${s.hasKey ? "ok" : "missing"}`} title={s.hasKey ? m().keySaved : m().noKey} />
                             <span class="provider-text">
                               <span class="provider-name">{s.label}</span>
                               <span class="provider-meta">
-                                {[kindLabel(s.kind), hostOf(s.baseURL), `${s.models.length} model${s.models.length === 1 ? "" : "s"}`].filter(Boolean).join(" · ")}
+                                {[kindLabel(s.kind), hostOf(s.baseURL), m().modelCount(s.models.length)].filter(Boolean).join(" · ")}
                               </span>
                             </span>
                             <Show when={s.current}>
-                              <span class="tag">In use</span>
+                              <span class="tag">{m().inUse}</span>
                             </Show>
                             <I.collapsed size={14} class="chev" />
                           </button>
@@ -162,10 +296,10 @@ export function ModelsPage(props: { app: App; ws: string }) {
   );
 }
 
-const VISION: { key: Row["vision"]; label: string; hint: string }[] = [
-  { key: "", label: "Default", hint: "What jade knows about this model" },
-  { key: "yes", label: "Can see images", hint: "Images are sent to the model" },
-  { key: "no", label: "Text only", hint: "Messages with images are refused" },
+const VISION: { key: Row["vision"]; label: () => string; hint: () => string }[] = [
+  { key: "", label: () => m().visionDefault, hint: () => m().visionDefaultHint },
+  { key: "yes", label: () => m().visionYes, hint: () => m().visionYesHint },
+  { key: "no", label: () => m().visionNo, hint: () => m().visionNoHint },
 ];
 
 /** 能不能看图：和别处一样的弹出菜单，不用系统的下拉框 */
@@ -175,10 +309,10 @@ function VisionMenu(props: { value: Row["vision"]; set: (v: Row["vision"]) => vo
     <Menu
       class="select-menu"
       align="right"
-      title="Can the model see images"
+      title={m().visionTitle}
       button={
         <>
-          <span class="label">{current().label}</span>
+          <span class="label">{current().label()}</span>
           <I.menu size={13} />
         </>
       }
@@ -200,8 +334,8 @@ function VisionMenu(props: { value: Row["vision"]; set: (v: Row["vision"]) => vo
                   </Show>
                 </span>
                 <span class="menu-text">
-                  <span>{v.label}</span>
-                  <span class="hint">{v.hint}</span>
+                  <span>{v.label()}</span>
+                  <span class="hint">{v.hint()}</span>
                 </span>
               </button>
             )}
@@ -231,13 +365,13 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
   /** undefined：密钥不变 */
   const [key, setKey] = createSignal<string>();
   const [rows, setRows] = createSignal<Row[]>(
-    s?.models.map((m) => ({
-      name: m.name,
-      contextWindow: m.contextWindow ?? "",
-      maxTokens: m.maxTokens ?? "",
-      vision: m.vision === undefined ? "" : m.vision ? "yes" : "no",
-      price: priceDraft(m.price),
-      ...(m.price ? { saved: m.price } : {}),
+    s?.models.map((x) => ({
+      name: x.name,
+      contextWindow: x.contextWindow ?? "",
+      maxTokens: x.maxTokens ?? "",
+      vision: x.vision === undefined ? "" : x.vision ? "yes" : "no",
+      price: priceDraft(x.price),
+      ...(x.price ? { saved: x.price } : {}),
     })) ?? [blankRow()],
   );
   const [error, setError] = createSignal<string>();
@@ -311,7 +445,7 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
     if (!f) return;
     const kept = rows().filter((r) => r.name.trim() && (!f.models.includes(r.name.trim()) || f.checked.has(r.name.trim())));
     const have = new Set(kept.map((r) => r.name.trim()));
-    const added = f.models.filter((m) => f.checked.has(m) && !have.has(m)).map((m) => ({ ...blankRow(), name: m }));
+    const added = f.models.filter((x) => f.checked.has(x) && !have.has(x)).map((x) => ({ ...blankRow(), name: x }));
     setRows([...kept, ...added]);
     setFetched(undefined);
   };
@@ -319,55 +453,55 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
     const f = fetched();
     if (!f) return [];
     const q = f.query.trim().toLowerCase();
-    return q ? f.models.filter((m) => m.toLowerCase().includes(q)) : f.models;
+    return q ? f.models.filter((x) => x.toLowerCase().includes(q)) : f.models;
   });
-  const toggle = (m: string, on: boolean) => {
+  const toggle = (id: string, on: boolean) => {
     const f = fetched()!;
     const checked = new Set(f.checked);
-    if (on) checked.add(m);
-    else checked.delete(m);
+    if (on) checked.add(id);
+    else checked.delete(id);
     setFetched({ ...f, checked });
   };
 
   return (
     <div class="provider-card">
       <div class="provider-card-head">
-        <span class="provider-name">{s ? s.label : "New model provider"}</span>
+        <span class="provider-name">{s ? s.label : m().newProvider}</span>
         <Show when={s?.current}>
-          <span class="tag">In use</span>
+          <span class="tag">{m().inUse}</span>
         </Show>
         <span class="spacer" />
-        <button class="icon-button" title="Close" onClick={props.cancel}>
+        <button class="icon-button" title={m().close} onClick={props.cancel}>
           <I.close />
         </button>
       </div>
       <div class="form-grid">
         <label class="form-field">
-          <span class="form-label">Name</span>
-          <input value={name()} placeholder="optional, e.g. DeepSeek" onInput={(e) => setName(e.currentTarget.value)} />
+          <span class="form-label">{m().name}</span>
+          <input value={name()} placeholder={m().namePlaceholder} onInput={(e) => setName(e.currentTarget.value)} />
         </label>
         <div class="form-field">
-          <span class="form-label">Protocol</span>
+          <span class="form-label">{m().protocol}</span>
           <div class="segmented fill">
             <For each={KINDS}>
               {(k) => (
                 <button class={kind() === k.key ? "on" : ""} onClick={() => setKind(k.key)}>
-                  {k.label}
+                  {k.label()}
                 </button>
               )}
             </For>
           </div>
         </div>
         <label class="form-field wide">
-          <span class="form-label">Base URL</span>
-          <input value={url()} placeholder={KINDS.find((k) => k.key === kind())!.url} spellcheck={false} onInput={(e) => setUrl(e.currentTarget.value)} />
+          <span class="form-label">{m().baseURL}</span>
+          <input value={url()} placeholder={KINDS.find((k) => k.key === kind())!.url()} spellcheck={false} onInput={(e) => setUrl(e.currentTarget.value)} />
         </label>
         <div class="form-field wide">
           <span class="form-label">
-            API key
+            {m().apiKey}
             <Show when={s?.hasKey && key() === undefined}>
               <span class="key-saved">
-                <span class="key-dot ok" /> saved
+                <span class="key-dot ok" /> {m().saved}
               </span>
             </Show>
           </span>
@@ -375,19 +509,19 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
             <input
               type="password"
               value={key() ?? ""}
-              placeholder={key() === "" ? "will be removed when you apply" : s?.hasKey ? "type a new key to replace it" : kind() === "openai-compat" ? "leave empty if the service needs none" : ""}
+              placeholder={key() === "" ? m().keyRemoved : s?.hasKey ? m().keyReplace : kind() === "openai-compat" ? m().keyNone : ""}
               autocomplete="off"
               spellcheck={false}
               onInput={(e) => setKey(e.currentTarget.value || undefined)}
             />
             <Show when={s?.hasKey && key() === undefined}>
               <button class="link danger" onClick={() => setKey("")}>
-                Remove
+                {m().remove}
               </button>
             </Show>
             <Show when={key() === ""}>
               <button class="link" onClick={() => setKey(undefined)}>
-                Keep
+                {m().keep}
               </button>
             </Show>
           </div>
@@ -395,35 +529,35 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
       </div>
 
       <div class="model-section">
-        <span class="form-label">Models</span>
+        <span class="form-label">{m().models}</span>
         <div class="model-list">
-          <Index each={rows()} fallback={<div class="model-empty">No models yet. Add one by its ID, or fetch the provider's list.</div>}>
+          <Index each={rows()} fallback={<div class="model-empty">{m().noModels}</div>}>
             {(r, i) => (
               <div class={`model-entry ${r().more ? "open" : ""}`}>
                 <div class="model-line">
-                  <input class="mono" value={r().name} placeholder="model id, e.g. deepseek-chat" spellcheck={false} onInput={(e) => setRow(i, { name: e.currentTarget.value })} />
+                  <input class="mono" value={r().name} placeholder={m().modelId} spellcheck={false} onInput={(e) => setRow(i, { name: e.currentTarget.value })} />
                   <Show when={!r().more && rowSummary(r())}>
                     <span class="model-summary">{rowSummary(r())}</span>
                   </Show>
-                  <button class={`icon-button ${r().more ? "on" : ""}`} title="Context window, output limit, images and price" onClick={() => setRow(i, { more: !r().more })}>
+                  <button class={`icon-button ${r().more ? "on" : ""}`} title={m().moreTitle} onClick={() => setRow(i, { more: !r().more })}>
                     <I.settings size={14} />
                   </button>
-                  <button class="icon-button danger-hover" title="Remove this model" onClick={() => setRows(rows().filter((_, j) => j !== i))}>
+                  <button class="icon-button danger-hover" title={m().removeModel} onClick={() => setRows(rows().filter((_, j) => j !== i))}>
                     <I.remove size={14} />
                   </button>
                 </div>
                 <Show when={r().more}>
                   <div class="model-more">
                     <label class="form-field">
-                      <span class="model-more-label">Context window</span>
-                      <input value={r().contextWindow} placeholder="default, e.g. 128K" onInput={(e) => setRow(i, { contextWindow: e.currentTarget.value })} />
+                      <span class="model-more-label">{m().contextWindow}</span>
+                      <input value={r().contextWindow} placeholder={m().contextPlaceholder} onInput={(e) => setRow(i, { contextWindow: e.currentTarget.value })} />
                     </label>
                     <label class="form-field">
-                      <span class="model-more-label">Output limit</span>
-                      <input value={r().maxTokens} placeholder="default, e.g. 32K" onInput={(e) => setRow(i, { maxTokens: e.currentTarget.value })} />
+                      <span class="model-more-label">{m().outputLimit}</span>
+                      <input value={r().maxTokens} placeholder={m().outputPlaceholder} onInput={(e) => setRow(i, { maxTokens: e.currentTarget.value })} />
                     </label>
                     <div class="form-field">
-                      <span class="model-more-label">Images</span>
+                      <span class="model-more-label">{m().imagesLabel}</span>
                       <VisionMenu value={r().vision} set={(vision) => setRow(i, { vision })} />
                     </div>
                     <PriceEditor draft={r().price} set={(price) => setRow(i, { price })} />
@@ -435,13 +569,13 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
         </div>
         <div class="model-actions">
           <button class="small" onClick={() => setRows([...rows(), blankRow()])}>
-            <I.new size={13} /> Add a model
+            <I.new size={13} /> {m().addModel}
           </button>
           <button class="small" disabled={!!busy()} onClick={() => void fetchList()}>
             <Show when={busy() === "fetch"} fallback={<I.download size={13} />}>
               <I.busy spin size={13} />
             </Show>
-            Fetch available models
+            {m().fetchModels}
           </button>
         </div>
         <Show when={fetched()}>
@@ -449,32 +583,32 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
             <div class="fetched">
               <div class="fetched-head">
                 <I.search size={14} />
-                <input value={f().query} placeholder={`Search ${f().models.length} models`} onInput={(e) => setFetched({ ...f(), query: e.currentTarget.value })} />
+                <input value={f().query} placeholder={m().searchModels(f().models.length)} onInput={(e) => setFetched({ ...f(), query: e.currentTarget.value })} />
                 <button class="link" onClick={() => setFetched({ ...f(), checked: new Set([...f().checked, ...shownFetched()]) })}>
-                  Select all
+                  {m().selectAll}
                 </button>
-                <button class="link" onClick={() => setFetched({ ...f(), checked: new Set([...f().checked].filter((m) => !shownFetched().includes(m))) })}>
-                  Deselect all
+                <button class="link" onClick={() => setFetched({ ...f(), checked: new Set([...f().checked].filter((x) => !shownFetched().includes(x))) })}>
+                  {m().deselectAll}
                 </button>
               </div>
               <div class="fetched-list">
-                <For each={shownFetched()} fallback={<div class="t-dim">No match</div>}>
-                  {(m) => (
+                <For each={shownFetched()} fallback={<div class="t-dim">{m().noMatch}</div>}>
+                  {(id) => (
                     <label class="check-row mono">
-                      <input type="checkbox" checked={f().checked.has(m)} onChange={(e) => toggle(m, e.currentTarget.checked)} />
-                      {m}
+                      <input type="checkbox" checked={f().checked.has(id)} onChange={(e) => toggle(id, e.currentTarget.checked)} />
+                      {id}
                     </label>
                   )}
                 </For>
               </div>
               <div class="fetched-foot">
-                <span class="t-dim">{f().checked.size} selected</span>
+                <span class="t-dim">{m().selected(f().checked.size)}</span>
                 <span class="spacer" />
                 <button class="small" onClick={() => setFetched(undefined)}>
-                  Cancel
+                  {m().cancel}
                 </button>
                 <button class="primary small" onClick={applyFetched}>
-                  Update list
+                  {m().updateList}
                 </button>
               </div>
             </div>
@@ -493,26 +627,26 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
             when={confirmDelete()}
             fallback={
               <button class="link danger" disabled={!!busy()} onClick={() => setConfirmDelete(true)}>
-                <I.remove size={14} /> Delete provider
+                <I.remove size={14} /> {m().deleteProvider}
               </button>
             }
           >
-            <span class="t-dim">Delete {s!.label} and its API key?</span>
+            <span class="t-dim">{m().deleteAsk(s!.label)}</span>
             <button class="danger small" disabled={!!busy()} onClick={() => void remove()}>
-              Delete
+              {m().delete}
             </button>
             <button class="small" onClick={() => setConfirmDelete(false)}>
-              Keep
+              {m().keep}
             </button>
           </Show>
         </Show>
         <span class="spacer" />
-        <button onClick={props.cancel}>Cancel</button>
+        <button onClick={props.cancel}>{m().cancel}</button>
         <button class="primary" disabled={!!busy()} onClick={() => void save()}>
           <Show when={busy() === "save"}>
             <I.busy spin size={13} />{" "}
           </Show>
-          Apply
+          {m().apply}
         </button>
       </div>
     </div>

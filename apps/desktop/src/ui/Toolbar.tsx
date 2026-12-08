@@ -8,6 +8,60 @@ import { Menu } from "./Menu.tsx";
 import { Txt } from "./Txt.tsx";
 import type { ModelOptions, ModelPrice, Text } from "../protocol.ts";
 import { priceShort, priceSummary } from "../price.ts";
+import { messages } from "../i18n.ts";
+
+const m = messages(
+  {
+    model: "Model",
+    noModel: "No model",
+    default: "default",
+    retry: "Retry",
+    effort: "Reasoning effort",
+    none: "None",
+    loading: "Loading",
+    manageModels: "Manage models…",
+    searchModels: "Search models",
+    noMatch: "No match",
+    noModels: "No models yet.",
+    addProvider: "Add a model provider",
+    perMillion: (summary: string) => `Per million tokens: ${summary}`,
+    defaultEffort: "Default",
+    serviceDefault: "service default",
+    permissionMode: "Permission mode",
+    mode: "mode",
+    jobsTitle: "Background jobs",
+    jobs: (n: number) => `${n} job${n === 1 ? "" : "s"}`,
+    hideOutput: "Hide output",
+    output: "Output",
+    stop: "Stop",
+    loadingOutput: "Loading…",
+  },
+  {
+    model: "模型",
+    noModel: "没有模型",
+    default: "默认",
+    retry: "重试",
+    effort: "思考力度",
+    none: "无",
+    loading: "正在加载",
+    manageModels: "管理模型…",
+    searchModels: "搜索模型",
+    noMatch: "没有匹配的",
+    noModels: "还没有模型。",
+    addProvider: "添加模型服务商",
+    perMillion: (summary) => `每百万 token：${summary}`,
+    defaultEffort: "默认",
+    serviceDefault: "服务商默认",
+    permissionMode: "权限模式",
+    mode: "模式",
+    jobsTitle: "后台任务",
+    jobs: (n) => `${n} 个任务`,
+    hideOutput: "收起输出",
+    output: "输出",
+    stop: "停止",
+    loadingOutput: "正在加载…",
+  },
+);
 
 /** 一行模型：分组（服务）、名字 */
 interface ModelRow {
@@ -47,13 +101,13 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
     if (w()?.info?.services.models)
       props.app
         .modelServices(props.ws)
-        .then((list) => setPrices(new Map(list.flatMap((s) => s.models.flatMap((m) => (m.price ? [[`${s.label}\u0000${m.name}`, m.price] as const] : []))))))
+        .then((list) => setPrices(new Map(list.flatMap((s) => s.models.flatMap((x) => (x.price ? [[`${s.label}\u0000${x.name}`, x.price] as const] : []))))))
         .catch(() => {});
   };
   const rows = createMemo<ModelRow[]>(() => {
     const o = options();
     if (!o) return [];
-    return (o.groups ?? []).flatMap((g) => g.models.map((m) => ({ group: g.name, ...m })));
+    return (o.groups ?? []).flatMap((g) => g.models.map((x) => ({ group: g.name, ...x })));
   });
   const current = () => rows().find((r) => r.current);
   const shown = createMemo(() => {
@@ -65,13 +119,13 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
     return groups.filter((g) => g.rows.length > 0);
   });
   const flat = () => shown().flatMap((g) => g.rows);
-  const effortOf = (r: ModelRow | undefined) => (r?.efforts ? (r.effort ?? (r.defaultEffort ? `${r.defaultEffort}` : "default")) : undefined);
+  const effortOf = (r: ModelRow | undefined) => (r?.efforts ? (r.effort ?? (r.defaultEffort ? `${r.defaultEffort}` : m().default)) : undefined);
   /** 按钮上：模型名，有思考力度时加上 */
   const label = () => {
-    const m = w()?.model;
-    if (!m) return "No model";
-    const e = m.effort ?? effortOf(current());
-    return e ? `${m.model} · ${e}` : m.model;
+    const cur = w()?.model;
+    if (!cur) return m().noModel;
+    const e = cur.effort ?? effortOf(current());
+    return e ? `${cur.model} · ${e}` : cur.model;
   };
 
   const key = (r: ModelRow) => `${r.group}\u0000${r.name}`;
@@ -127,7 +181,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
   return (
     <Menu
       class="model-picker"
-      title="Model"
+      title={m().model}
       align={props.down ? "left" : "right"}
       up={!props.down}
       onOpen={() => {
@@ -159,27 +213,27 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
               <div class="menu-note t-error">
                 {failed()}{" "}
                 <button class="link" onClick={load}>
-                  Retry
+                  {m().retry}
                 </button>
               </div>
             </Show>
             <Switch>
               <Match when={pane() === "root"}>
                 <button class="menu-item drill" onClick={() => drill("model")}>
-                  <span class="menu-key">Model</span>
-                  <span class="menu-value">{w()?.model?.model ?? "None"}</span>
+                  <span class="menu-key">{m().model}</span>
+                  <span class="menu-value">{w()?.model?.model ?? m().none}</span>
                   <I.collapsed size={14} />
                 </button>
                 <Show when={current()?.efforts}>
                   <button class="menu-item drill" onClick={() => drill("effort")}>
-                    <span class="menu-key">Reasoning effort</span>
+                    <span class="menu-key">{m().effort}</span>
                     <span class="menu-value">{effortOf(current())}</span>
                     <I.collapsed size={14} />
                   </button>
                 </Show>
                 <Show when={!options() && !failed()}>
                   <div class="menu-note t-dim">
-                    <I.busy spin /> Loading
+                    <I.busy spin /> {m().loading}
                   </div>
                 </Show>
                 <Show when={!props.down}>
@@ -194,14 +248,14 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
                     <span class="check">
                       <I.settings />
                     </span>
-                    <span>Manage models…</span>
+                    <span>{m().manageModels}</span>
                   </button>
                 </Show>
               </Match>
               <Match when={pane() === "model"}>
                 <Show when={w()?.model}>
                   <button class="menu-item back" onClick={() => setPane("root")}>
-                    <I.left size={14} /> <span>Model</span>
+                    <I.left size={14} /> <span>{m().model}</span>
                   </button>
                 </Show>
                 <Show when={rows().length > 4}>
@@ -210,7 +264,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
                     <input
                       ref={search}
                       value={query()}
-                      placeholder="Search models"
+                      placeholder={m().searchModels}
                       onInput={(e) => {
                         setQuery(e.currentTarget.value);
                         setHi(0);
@@ -222,16 +276,16 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
                 <div class="menu-scroll">
                   <Show when={!options() && !failed()}>
                     <div class="menu-note t-dim">
-                      <I.busy spin /> Loading
+                      <I.busy spin /> {m().loading}
                     </div>
                   </Show>
                   <Show when={options() && !flat().length}>
                     <div class="menu-note t-dim">
                       {query() ? (
-                        "No match"
+                        m().noMatch
                       ) : (
                         <>
-                          No models yet.{" "}
+                          {m().noModels}{" "}
                           <button
                             class="link"
                             onClick={() => {
@@ -239,7 +293,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
                               props.app.openSettings("models");
                             }}
                           >
-                            Add a model provider
+                            {m().addProvider}
                           </button>
                         </>
                       )}
@@ -259,7 +313,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
                               </Show>
                               <Show when={prices().get(key(r))}>
                                 {(p) => (
-                                  <span class="hint price-hint" title={`Per million tokens: ${priceSummary(p())}`}>
+                                  <span class="hint price-hint" title={m().perMillion(priceSummary(p()))}>
                                     {priceShort(p())}
                                   </span>
                                 )}
@@ -274,7 +328,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
               </Match>
               <Match when={pane() === "effort"}>
                 <button class="menu-item back" onClick={() => setPane("root")}>
-                  <I.left size={14} /> <span>Reasoning effort</span>
+                  <I.left size={14} /> <span>{m().effort}</span>
                 </button>
                 <For each={current()?.efforts ?? []}>
                   {(e) => (
@@ -286,8 +340,8 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
                 </For>
                 <button class={`menu-item ${current()?.effort === undefined ? "on" : ""}`} disabled={!!pending()} onClick={() => void chooseEffort(undefined)}>
                   <Check on={current()?.effort === undefined} busy={pending() === "effort\u0000"} />
-                  <span class="menu-text">Default</span>
-                  <span class="hint">{current()?.defaultEffort ?? "service default"}</span>
+                  <span class="menu-text">{m().defaultEffort}</span>
+                  <span class="hint">{current()?.defaultEffort ?? m().serviceDefault}</span>
                 </button>
               </Match>
             </Switch>
@@ -305,33 +359,33 @@ export function ModeMenu(props: { app: App; ws: string }) {
     <Show when={w()?.modes?.length}>
       <Menu
         class="mode-menu"
-        title="Permission mode"
+        title={m().permissionMode}
         up
         button={
           <>
-            <I.mode /> <span class="label">{w()?.mode ?? "mode"}</span> <I.menu size={13} />
+            <I.mode /> <span class="label">{w()?.mode ?? m().mode}</span> <I.menu size={13} />
           </>
         }
       >
         {(close) => (
           <div class="menu-list modes">
             <For each={w()!.modes}>
-              {(m) => (
+              {(md) => (
                 <button
-                  class={`menu-item ${m.name === w()?.mode ? "on" : ""}`}
+                  class={`menu-item ${md.name === w()?.mode ? "on" : ""}`}
                   onClick={() => {
                     close();
-                    void props.app.setMode(props.ws, m.name);
+                    void props.app.setMode(props.ws, md.name);
                   }}
                 >
                   <span class="check">
-                    <Show when={m.name === w()?.mode}>
+                    <Show when={md.name === w()?.mode}>
                       <I.done />
                     </Show>
                   </span>
                   <span class="menu-text">
-                    <span>{m.name}</span>
-                    <span class="hint">{m.description}</span>
+                    <span>{md.name}</span>
+                    <span class="hint">{md.description}</span>
                   </span>
                 </button>
               )}
@@ -358,16 +412,14 @@ export function Jobs(props: { app: App; ws?: string }) {
     <Show when={jobs().length}>
       <Menu
         class="jobs"
-        title="Background jobs"
+        title={m().jobsTitle}
         up
         button={
           <>
             <Show when={running()} fallback={<I.jobs />}>
               <I.busy spin />
             </Show>
-            <span>
-              {jobs().length} job{jobs().length === 1 ? "" : "s"}
-            </span>
+            <span>{m().jobs(jobs().length)}</span>
           </>
         }
       >
@@ -385,11 +437,11 @@ export function Jobs(props: { app: App; ws?: string }) {
                       <span class="hint">{j.status}</span>
                     </Show>
                     <button class="link" onClick={() => void show(key)}>
-                      {output()?.key === key ? "Hide output" : "Output"}
+                      {output()?.key === key ? m().hideOutput : m().output}
                     </button>
                     <Show when={j.canStop && !j.done}>
                       <button class="link danger" onClick={() => void props.app.stopJob(key)}>
-                        Stop
+                        {m().stop}
                       </button>
                     </Show>
                   </div>
@@ -404,7 +456,7 @@ export function Jobs(props: { app: App; ws?: string }) {
                     }
                   >
                     <pre class="job-tail full">
-                      <Show when={output()?.text !== undefined} fallback={<span class="t-dim">Loading…</span>}>
+                      <Show when={output()?.text !== undefined} fallback={<span class="t-dim">{m().loadingOutput}</span>}>
                         <Txt t={output()!.text} />
                       </Show>
                     </pre>

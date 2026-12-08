@@ -7,6 +7,8 @@ import { priceDraft, priceFromDraft, priceShort, priceSummary } from "../src/pri
 import { keySpec } from "../src/keys.ts";
 import type { Item, Step } from "../src/protocol.ts";
 import { ago, duration, rankModels, tokens } from "../src/format.ts";
+import { locale } from "../src/i18n.ts";
+import { prefs } from "../src/prefs.ts";
 import { apply, emptyApp, emptySession, emptyWorkspace, keyOf, MAX_ITEMS, MAX_STEPS, putItem, putPage, putSteps, shownWorkspaces } from "../src/store.ts";
 
 const say = (seq: number, text = `a${seq}`): Item => ({ kind: "assistant", id: `a${seq}`, seq, text });
@@ -270,6 +272,22 @@ describe("the trace", () => {
     expect([tokens(850), tokens(1234), tokens(56_789), tokens(2_500_000)]).toEqual(["850", "1.2K", "57K", "2.5M"]);
     const now = Date.parse("2026-12-07T12:00:00Z");
     expect([ago("2026-12-07T11:59:40Z", now), ago("2026-12-07T11:55:00Z", now), ago("2026-12-07T09:00:00Z", now), ago("2026-12-05T12:00:00Z", now)]).toEqual(["now", "5m", "3h", "2d"]);
+  });
+
+  test("the app's own text follows the language setting; English when nothing says otherwise", () => {
+    const now = Date.parse("2026-12-07T12:00:00Z");
+    const ages = () => [ago("2026-12-07T11:59:40Z", now), ago("2026-12-07T11:55:00Z", now), ago("2026-12-07T09:00:00Z", now), ago("2026-12-05T12:00:00Z", now)];
+    expect(locale()).toBe("en");
+    try {
+      prefs.setLanguage("zh");
+      expect(locale()).toBe("zh");
+      expect(ages()).toEqual(["刚刚", "5 分钟", "3 小时", "2 天"]);
+      expect(priceSummary({ currency: "CNY", input: 2, output: 8 })).toBe("输入 ¥2 · 输出 ¥8");
+      prefs.setLanguage("en");
+      expect(ages()).toEqual(["now", "5m", "3h", "2d"]);
+    } finally {
+      prefs.setLanguage("system");
+    }
   });
 
   test("the model search puts names starting with the query first, then containing it, then with its letters in order", () => {

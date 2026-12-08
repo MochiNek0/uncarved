@@ -5,6 +5,7 @@ import { createEffect, createMemo, createSignal, For, onMount, Show } from "soli
 import type { App } from "../app.ts";
 import { ago } from "../format.ts";
 import { heatmap, stats } from "../activity.ts";
+import { intlLocale, messages } from "../i18n.ts";
 import { shownWorkspaces } from "../store.ts";
 import { I } from "./icons.tsx";
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg）
@@ -14,8 +15,68 @@ import mascot from "../../../jade/assets/logo.svg";
 const RECENT = 6;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-const plural = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
-const longDate = (d: Date) => d.toLocaleDateString(undefined, { weekday: "short", year: "numeric", month: "short", day: "numeric" });
+const num = (n: number) => n.toLocaleString(intlLocale());
+const messagesOf = (n: number) => `${num(n)} message${n === 1 ? "" : "s"}`;
+
+const m = messages(
+  {
+    welcome: "Welcome back",
+    pickFolder: "Pick a folder to start a session in it.",
+    activity: "Activity",
+    counting: "Counting your messages…",
+    lastYear: (n: number) => `${messagesOf(n)} in the last year`,
+    messages: (n: number) => messagesOf(n),
+    noMessages: "No messages",
+    onDate: (date: string) => ` on ${date}`,
+    month: (i: number) => MONTHS[i]!,
+    mon: "Mon",
+    wed: "Wed",
+    fri: "Fri",
+    activeDays: "active days",
+    streak: "day streak",
+    longest: "longest streak",
+    busiest: "on the busiest day",
+    less: "Less",
+    more: "More",
+    folders: "Folders",
+    choose: "Choose a folder…",
+    loading: "Loading",
+    noFolders: "No folders yet",
+    noFoldersHint: "Choose the folder of a project: jade works in it and keeps its sessions under it.",
+    sessions: (n: number, more: boolean) => `${more ? `${n}+` : n} session${n === 1 && !more ? "" : "s"}`,
+    noSessions: "no sessions yet",
+  },
+  {
+    welcome: "欢迎回来",
+    pickFolder: "选一个文件夹，在里面开始会话。",
+    activity: "活跃度",
+    counting: "正在统计你的消息…",
+    lastYear: (n) => `过去一年 ${num(n)} 条消息`,
+    messages: (n) => `${num(n)} 条消息`,
+    noMessages: "没有消息",
+    onDate: (date) => `，${date}`,
+    month: (i) => `${i + 1}月`,
+    mon: "周一",
+    wed: "周三",
+    fri: "周五",
+    activeDays: "天活跃",
+    streak: "天连续使用",
+    longest: "天最长连续",
+    busiest: "条，最多的一天",
+    less: "少",
+    more: "多",
+    folders: "文件夹",
+    choose: "选择文件夹…",
+    loading: "正在加载",
+    noFolders: "还没有文件夹",
+    noFoldersHint: "选一个项目的文件夹：jade 在里面工作，会话也存在它下面。",
+    sessions: (n, more) => `${more ? `${n}+` : n} 个会话`,
+    noSessions: "还没有会话",
+  },
+);
+
+/** 长日期：英文 "Tue, Dec 8, 2026"，中文 "2026年12月8日周二" */
+const longDate = (d: Date) => d.toLocaleDateString(intlLocale(), { weekday: "short", year: "numeric", month: "short", day: "numeric" });
 const baseName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) ?? p;
 const parentOf = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).slice(0, -1).join("\\") || p;
 
@@ -28,8 +89,8 @@ export function Overview(props: { app: App; choose: () => void }) {
   /** 列上的月份：这一列里有某月 1 号时写那个月 */
   const monthOf = (week: { date: Date }[], i: number) => {
     const first = week.find((c) => c.date.getDate() === 1);
-    if (first) return MONTHS[first.date.getMonth()];
-    return i === 0 ? MONTHS[week[0]!.date.getMonth()] : "";
+    if (first) return m().month(first.date.getMonth());
+    return i === 0 ? m().month(week[0]!.date.getMonth()) : "";
   };
   const recent = createMemo(() =>
     shownWorkspaces(st)
@@ -57,17 +118,17 @@ export function Overview(props: { app: App; choose: () => void }) {
         <div class="overview-hello">
           <img class="logo" src={mascot} alt="" />
           <div>
-            <h1>Welcome back</h1>
-            <p class="t-dim">Pick a folder to start a session in it.</p>
+            <h1>{m().welcome}</h1>
+            <p class="t-dim">{m().pickFolder}</p>
           </div>
         </div>
 
         <section class="overview-card">
           <div class="overview-card-head">
-            <span class="set-title">Activity</span>
+            <span class="set-title">{m().activity}</span>
             <span class="t-dim">
-              <Show when={st.activity} fallback={<><I.busy spin size={13} /> Counting your messages…</>}>
-                {plural(numbers().total, "message")} in the last year
+              <Show when={st.activity} fallback={<><I.busy spin size={13} /> {m().counting}</>}>
+                {m().lastYear(numbers().total)}
               </Show>
             </span>
           </div>
@@ -75,11 +136,11 @@ export function Overview(props: { app: App; choose: () => void }) {
             <div class="heatmap">
               <div class="heatmap-days">
                 <span />
-                <span>Mon</span>
+                <span>{m().mon}</span>
                 <span />
-                <span>Wed</span>
+                <span>{m().wed}</span>
                 <span />
-                <span>Fri</span>
+                <span>{m().fri}</span>
                 <span />
               </div>
               <For each={map().weeks}>
@@ -93,7 +154,7 @@ export function Overview(props: { app: App; choose: () => void }) {
                           onMouseEnter={(e) => {
                             if (c.future) return;
                             const r = e.currentTarget.getBoundingClientRect();
-                            setTip({ count: c.count ? plural(c.count, "message") : "No messages", date: longDate(c.date), x: r.left + r.width / 2, y: r.top, bottom: r.bottom });
+                            setTip({ count: c.count ? m().messages(c.count) : m().noMessages, date: longDate(c.date), x: r.left + r.width / 2, y: r.top, bottom: r.bottom });
                           }}
                           onMouseLeave={() => setTip()}
                         />
@@ -111,52 +172,53 @@ export function Overview(props: { app: App; choose: () => void }) {
                 class="heatmap-tip"
                 ref={(el) => createEffect(() => (t(), placeTip(el)))}
               >
-                <b>{t().count}</b> on {t().date}
+                <b>{t().count}</b>
+                {m().onDate(t().date)}
               </div>
             )}
           </Show>
           <div class="heatmap-foot">
             <div class="overview-stats">
               <span>
-                <b>{numbers().active}</b> active days
+                <b>{numbers().active}</b> {m().activeDays}
               </span>
               <span>
-                <b>{numbers().current}</b> day streak
+                <b>{numbers().current}</b> {m().streak}
               </span>
               <span>
-                <b>{numbers().longest}</b> longest streak
+                <b>{numbers().longest}</b> {m().longest}
               </span>
               <Show when={numbers().best}>
                 {(b) => (
                   <span title={longDate(new Date(`${b().key}T00:00`))}>
-                    <b>{b().count}</b> on the busiest day
+                    <b>{b().count}</b> {m().busiest}
                   </span>
                 )}
               </Show>
             </div>
             <div class="heatmap-legend">
-              Less
+              {m().less}
               <For each={[0, 1, 2, 3, 4]}>{(l) => <span class={`heatmap-cell l${l}`} />}</For>
-              More
+              {m().more}
             </div>
           </div>
         </section>
 
         <section class="overview-card">
           <div class="overview-card-head">
-            <span class="set-title">Folders</span>
+            <span class="set-title">{m().folders}</span>
             <button class="primary small" onClick={props.choose}>
-              <I.folderAdd size={14} /> Choose a folder…
+              <I.folderAdd size={14} /> {m().choose}
             </button>
           </div>
           <Show
             when={recent().length}
             fallback={
-              <Show when={!st.listing} fallback={<div class="t-dim set-loading"><I.busy spin /> Loading</div>}>
+              <Show when={!st.listing} fallback={<div class="t-dim set-loading"><I.busy spin /> {m().loading}</div>}>
                 <div class="set-empty">
                   <I.folderOpen size={20} />
-                  <div>No folders yet</div>
-                  <div class="set-row-hint">Choose the folder of a project: jade works in it and keeps its sessions under it.</div>
+                  <div>{m().noFolders}</div>
+                  <div class="set-row-hint">{m().noFoldersHint}</div>
                 </div>
               </Show>
             }
@@ -171,7 +233,7 @@ export function Overview(props: { app: App; choose: () => void }) {
                       <span class="set-row-hint">{parentOf(r.w.cwd)}</span>
                     </span>
                     <span class="t-dim folder-pick-meta">
-                      {r.w.sessions.length ? `${r.w.more ? `${r.w.sessions.length}+` : r.w.sessions.length} session${r.w.sessions.length === 1 && !r.w.more ? "" : "s"} · ${ago(r.w.sessions[0]!.at)}` : "no sessions yet"}
+                      {r.w.sessions.length ? `${m().sessions(r.w.sessions.length, !!r.w.more)} · ${ago(r.w.sessions[0]!.at)}` : m().noSessions}
                     </span>
                     <I.collapsed size={14} class="chev" />
                   </button>

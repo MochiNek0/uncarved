@@ -6,7 +6,13 @@ import type { App } from "../app.ts";
 import type { InputParams, SelectParams } from "../protocol.ts";
 import type { Dialog } from "../store.ts";
 import { I } from "./icons.tsx";
+import { messages } from "../i18n.ts";
 import { Txt } from "./Txt.tsx";
+
+const m = messages(
+  { cancel: "Cancel", ok: "OK", toChoose: "to choose", toConfirm: "to confirm", toCancel: "to cancel" },
+  { cancel: "取消", ok: "确定", toChoose: "选择", toConfirm: "确认", toCancel: "取消" },
+);
 
 export function Dialogs(props: { app: App }) {
   /** 现在该显示的：不属于任何会话的，或者属于正在看的会话的，最早的那个 */
@@ -66,7 +72,7 @@ function ConfirmDialog(props: { app: App; key: number; p: SelectParams }) {
       </div>
       <div class="confirm-actions">
         <button ref={no} onClick={() => pick(cancel?.value)}>
-          {cancel?.label ?? "Cancel"}
+          {cancel?.label ?? m().cancel}
         </button>
         <button class="danger solid" onClick={() => pick(action.value)}>
           {action.label}
@@ -117,7 +123,7 @@ function SelectDialog(props: { app: App; key: number; p: SelectParams }) {
         </For>
       </div>
       <div class="dialog-foot t-dim">
-        <kbd>Up</kbd> <kbd>Down</kbd> to choose · <kbd>Enter</kbd> to confirm · <kbd>Esc</kbd> to cancel
+        <kbd>Up</kbd> <kbd>Down</kbd> {m().toChoose} · <kbd>Enter</kbd> {m().toConfirm} · <kbd>Esc</kbd> {m().toCancel}
       </div>
     </>
   );
@@ -143,9 +149,9 @@ function InputDialog(props: { app: App; key: number; p: InputParams }) {
         }}
       />
       <div class="dialog-actions">
-        <button onClick={() => done()}>Cancel</button>
+        <button onClick={() => done()}>{m().cancel}</button>
         <button class="primary" onClick={() => done(value())}>
-          OK
+          {m().ok}
         </button>
       </div>
     </>

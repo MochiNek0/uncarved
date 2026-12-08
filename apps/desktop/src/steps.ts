@@ -1,7 +1,19 @@
 // 对话里的过程收成一组：连着的工具调用、思考、插件事件是一组，平时只有一行摘要，点开是一行一步。
 // 要人看的（等审批、出错、被拒、改了文件的 diff）不收进组：照旧是卡片，把组断开。只有一步的不成组。
 
+import { messages } from "./i18n.ts";
 import type { Item } from "./protocol.ts";
+
+const m = messages(
+  {
+    toolCalls: (n: number) => `${n} tool call${n === 1 ? "" : "s"}`,
+    steps: (n: number) => `${n} steps`,
+  },
+  {
+    toolCalls: (n) => `${n} 次工具调用`,
+    steps: (n) => `${n} 步`,
+  },
+);
 
 export type Segment = { key: string; item: Item } | { key: string; steps: Item[]; live: boolean };
 
@@ -47,7 +59,7 @@ export function summary(steps: readonly Item[]): { label: string; detail: string
       counts.set(i.name, (counts.get(i.name) ?? 0) + 1);
     } else if (i.kind === "event") counts.set(i.plugin, (counts.get(i.plugin) ?? 0) + 1);
   }
-  const label = tools > 0 ? `${tools} tool call${tools === 1 ? "" : "s"}` : `${steps.length} steps`;
+  const label = tools > 0 ? m().toolCalls(tools) : m().steps(steps.length);
   const detail = [...counts].map(([name, n]) => (n > 1 ? `${name} ${n}` : name)).join(" · ");
   return { label, detail };
 }

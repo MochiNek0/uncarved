@@ -3,15 +3,55 @@
 // 存在 models.json 那个模型上（jade/models 检查），jade/cost 按每次请求的时间取，状态栏上显示花了多少
 
 import { For, Index, Show } from "solid-js";
-import { type Currency, DAYS, offPeak, type PriceDraft, type RuleDraft, SYMBOL } from "../price.ts";
+import { messages } from "../i18n.ts";
+import { type Currency, days, offPeak, type PriceDraft, type RuleDraft, SYMBOL } from "../price.ts";
 import { I } from "./icons.tsx";
+
+const m = messages(
+  {
+    input: "Input",
+    output: "Output",
+    cacheRead: "Cache read",
+    cacheWrite: "Cache write",
+    perMillion: "Price per million tokens",
+    sameAsInput: "same as input",
+    rulesHint: "Time-based prices: the first that matches the time of a request applies, otherwise the price above.",
+    days: "Days (none: every day)",
+    removeRule: "Remove this time-based price",
+    times: "Times",
+    timesPlaceholder: "all day, or e.g. 00:30-08:30",
+    timeZone: "Time zone",
+    thisComputer: "this computer's",
+    share: "Share of the price",
+    ownPrices: "Own prices",
+    addRule: "Add a time-based price",
+  },
+  {
+    input: "输入",
+    output: "输出",
+    cacheRead: "缓存读取",
+    cacheWrite: "缓存写入",
+    perMillion: "每百万 token 的价格",
+    sameAsInput: "同输入",
+    rulesHint: "按时间的价格：按请求的时间用第一条符合的，都不符合时用上面的价格。",
+    days: "星期（不选：每天）",
+    removeRule: "删除这条按时间的价格",
+    times: "时段",
+    timesPlaceholder: "整天，或例如 00:30-08:30",
+    timeZone: "时区",
+    thisComputer: "本机时区",
+    share: "按价格的百分比",
+    ownPrices: "单独定价",
+    addRule: "添加按时间的价格",
+  },
+);
 
 /** 四个价格的输入框 */
 function Rates(props: { values: [string, string, string, string]; placeholders?: [string, string, string, string]; currency: Currency; set: (i: number, v: string) => void }) {
-  const LABELS = ["Input", "Output", "Cache read", "Cache write"];
+  const labels = () => [m().input, m().output, m().cacheRead, m().cacheWrite];
   return (
     <div class="price-rates">
-      <Index each={LABELS}>
+      <Index each={labels()}>
         {(label, i) => (
           <label class="form-field">
             <span class="model-more-label">{label()}</span>
@@ -37,7 +77,7 @@ export function PriceEditor(props: { draft: PriceDraft; set: (d: PriceDraft) => 
     <div class="price-editor">
       <div class="price-head">
         <span class="model-more-label">
-          <I.price size={13} /> Price per million tokens
+          <I.price size={13} /> {m().perMillion}
         </span>
         <div class="segmented small">
           <For each={["USD", "CNY"] as Currency[]}>
@@ -49,16 +89,16 @@ export function PriceEditor(props: { draft: PriceDraft; set: (d: PriceDraft) => 
           </For>
         </div>
       </div>
-      <Rates values={base()} placeholders={["", "", "same as input", "same as input"]} currency={d().currency} set={(i, v) => put({ [RATE_KEYS[i]!]: v })} />
+      <Rates values={base()} placeholders={["", "", m().sameAsInput, m().sameAsInput]} currency={d().currency} set={(i, v) => put({ [RATE_KEYS[i]!]: v })} />
       <Show when={d().rules.length}>
-        <div class="model-more-label">Time-based prices: the first that matches the time of a request applies, otherwise the price above.</div>
+        <div class="model-more-label">{m().rulesHint}</div>
       </Show>
       <Index each={d().rules}>
         {(r, i) => (
           <div class="price-rule">
             <div class="price-rule-line">
-              <div class="day-chips" title="Days (none: every day)">
-                <Index each={DAYS}>
+              <div class="day-chips" title={m().days}>
+                <Index each={days()}>
                   {(day, n) => (
                     <button
                       class={r().days.includes(n) ? "on" : ""}
@@ -69,27 +109,27 @@ export function PriceEditor(props: { draft: PriceDraft; set: (d: PriceDraft) => 
                   )}
                 </Index>
               </div>
-              <button class="icon-button danger-hover" title="Remove this time-based price" onClick={() => put({ rules: d().rules.filter((_, j) => j !== i) })}>
+              <button class="icon-button danger-hover" title={m().removeRule} onClick={() => put({ rules: d().rules.filter((_, j) => j !== i) })}>
                 <I.remove size={14} />
               </button>
             </div>
             <div class="price-rule-line">
               <label class="form-field grow">
-                <span class="model-more-label">Times</span>
-                <input value={r().times} placeholder="all day, or e.g. 00:30-08:30" spellcheck={false} onInput={(e) => putRule(i, { times: e.currentTarget.value })} />
+                <span class="model-more-label">{m().times}</span>
+                <input value={r().times} placeholder={m().timesPlaceholder} spellcheck={false} onInput={(e) => putRule(i, { times: e.currentTarget.value })} />
               </label>
               <label class="form-field">
-                <span class="model-more-label">Time zone</span>
-                <input value={r().tz} placeholder="this computer's" spellcheck={false} onInput={(e) => putRule(i, { tz: e.currentTarget.value })} />
+                <span class="model-more-label">{m().timeZone}</span>
+                <input value={r().tz} placeholder={m().thisComputer} spellcheck={false} onInput={(e) => putRule(i, { tz: e.currentTarget.value })} />
               </label>
             </div>
             <div class="price-rule-line">
               <div class="segmented small">
                 <button class={r().mode === "scale" ? "on" : ""} onClick={() => putRule(i, { mode: "scale" })}>
-                  Share of the price
+                  {m().share}
                 </button>
                 <button class={r().mode === "rates" ? "on" : ""} onClick={() => putRule(i, { mode: "rates" })}>
-                  Own prices
+                  {m().ownPrices}
                 </button>
               </div>
               <Show when={r().mode === "scale"}>
@@ -112,7 +152,7 @@ export function PriceEditor(props: { draft: PriceDraft; set: (d: PriceDraft) => 
       </Index>
       <div>
         <button class="small" onClick={() => put({ rules: [...d().rules, offPeak()] })}>
-          <I.new size={13} /> Add a time-based price
+          <I.new size={13} /> {m().addRule}
         </button>
       </div>
     </div>

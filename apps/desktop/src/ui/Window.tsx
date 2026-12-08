@@ -4,7 +4,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createSignal, onCleanup } from "solid-js";
+import { messages } from "../i18n.ts";
 import { I } from "./icons.tsx";
+
+const m = messages(
+  { minimize: "Minimize", restore: "Restore", maximize: "Maximize", close: "Close" },
+  { minimize: "最小化", restore: "还原", maximize: "最大化", close: "关闭" },
+);
 
 const win = <T,>(command: string) => invoke<T>(`plugin:window|${command}`, { label: "main" });
 
@@ -24,13 +30,13 @@ export function WindowControls() {
   });
   return (
     <div class="window-controls">
-      <button title="Minimize" onClick={() => void win("minimize").catch(() => {})}>
+      <button title={m().minimize} onClick={() => void win("minimize").catch(() => {})}>
         <I.minimize size={16} />
       </button>
-      <button title={maximized() ? "Restore" : "Maximize"} onClick={() => void win("toggle_maximize").then(check, () => {})}>
+      <button title={maximized() ? m().restore : m().maximize} onClick={() => void win("toggle_maximize").then(check, () => {})}>
         {maximized() ? <I.restore size={13} /> : <I.maximize size={13} />}
       </button>
-      <button class="close" title="Close" onClick={() => void win("close").catch(() => {})}>
+      <button class="close" title={m().close} onClick={() => void win("close").catch(() => {})}>
         <I.close size={16} />
       </button>
     </div>

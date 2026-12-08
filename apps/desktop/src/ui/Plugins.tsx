@@ -4,11 +4,43 @@
 
 import { createMemo, createSignal, For, Match, onMount, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
+import { messages } from "../i18n.ts";
 import type { PluginInfo, SettingField } from "../protocol.ts";
 import { I } from "./icons.tsx";
 import { Menu } from "./Menu.tsx";
 import { Toggle } from "./Settings.tsx";
 import { Txt } from "./Txt.tsx";
+
+const m = messages(
+  {
+    loading: "Loading",
+    retry: "Retry",
+    pluginSettings: "Plugin settings",
+    pluginSettingsHint: "Changes are saved at once, in the jade home folder, and apply in every folder.",
+    noSettings: "No plugin has settings.",
+    allPlugins: "All plugins",
+    loaded: (n: number, inactive: number) => `${n} loaded this time${inactive ? ` · ${inactive} not active` : ""}`,
+    search: "Search plugins",
+    noMatch: "No plugin matches.",
+    saved: "saved",
+    remove: "Remove",
+    save: "Save",
+  },
+  {
+    loading: "加载中",
+    retry: "重试",
+    pluginSettings: "插件设置",
+    pluginSettingsHint: "改动马上保存在 jade 主目录里，所有文件夹都生效。",
+    noSettings: "没有插件有设置项。",
+    allPlugins: "全部插件",
+    loaded: (n, inactive) => `这次加载了 ${n} 个${inactive ? ` · ${inactive} 个未启用` : ""}`,
+    search: "搜索插件",
+    noMatch: "没有匹配的插件。",
+    saved: "已保存",
+    remove: "删除",
+    save: "保存",
+  },
+);
 
 export function PluginsPage(props: { app: App; ws: string }) {
   const [plugins, setPlugins] = createSignal<PluginInfo[]>();
@@ -40,14 +72,14 @@ export function PluginsPage(props: { app: App; ws: string }) {
           when={failed()}
           fallback={
             <div class="t-dim set-loading">
-              <I.busy spin /> Loading
+              <I.busy spin /> {m().loading}
             </div>
           }
         >
           <p class="t-error">
             {failed()}{" "}
             <button class="link" onClick={() => void load()}>
-              Retry
+              {m().retry}
             </button>
           </p>
         </Show>
@@ -56,11 +88,11 @@ export function PluginsPage(props: { app: App; ws: string }) {
       <section class="set-section">
         <div class="set-head">
           <div>
-            <div class="set-title">Plugin settings</div>
-            <div class="set-row-hint">Changes are saved at once, in the jade home folder, and apply in every folder.</div>
+            <div class="set-title">{m().pluginSettings}</div>
+            <div class="set-row-hint">{m().pluginSettingsHint}</div>
           </div>
         </div>
-        <Show when={configurable().length} fallback={<div class="set-empty">No plugin has settings.</div>}>
+        <Show when={configurable().length} fallback={<div class="set-empty">{m().noSettings}</div>}>
           <div class="plugin-cards">
             <For each={configurable()}>{(p) => <PluginCard app={props.app} ws={props.ws} plugin={p} />}</For>
           </div>
@@ -69,18 +101,18 @@ export function PluginsPage(props: { app: App; ws: string }) {
       <section class="set-section">
         <div class="set-head">
           <div>
-            <div class="set-title">All plugins</div>
+            <div class="set-title">{m().allPlugins}</div>
             <div class="set-row-hint">
-              {plugins()!.length} loaded this time{inactive() ? ` · ${inactive()} not active` : ""}
+              {m().loaded(plugins()!.length, inactive())}
             </div>
           </div>
           <label class="search-field">
             <I.search size={14} />
-            <input value={query()} placeholder="Search plugins" spellcheck={false} onInput={(e) => setQuery(e.currentTarget.value)} />
+            <input value={query()} placeholder={m().search} spellcheck={false} onInput={(e) => setQuery(e.currentTarget.value)} />
           </label>
         </div>
         <div class="list-card">
-          <For each={shown()} fallback={<div class="plugin-row t-dim">No plugin matches.</div>}>
+          <For each={shown()} fallback={<div class="plugin-row t-dim">{m().noMatch}</div>}>
             {(p) => (
               <div class="plugin-row" title={p.dir}>
                 <span class={`state-dot ${p.state === "active" ? "ok" : "off"}`} />
@@ -268,7 +300,7 @@ function TextField(props: { field: Extract<SettingField, { kind: "text" }>; busy
     <div class="key-field">
       <Show when={props.field.saved && draft() === undefined}>
         <span class="key-saved">
-          <span class="key-dot ok" /> saved
+          <span class="key-dot ok" /> {m().saved}
         </span>
       </Show>
       <input
@@ -286,7 +318,7 @@ function TextField(props: { field: Extract<SettingField, { kind: "text" }>; busy
         fallback={
           <Show when={props.field.saved && !props.field.disabled}>
             <button class="link danger" disabled={props.busy} onClick={() => props.set("")}>
-              Remove
+              {m().remove}
             </button>
           </Show>
         }
@@ -295,7 +327,7 @@ function TextField(props: { field: Extract<SettingField, { kind: "text" }>; busy
           <Show when={props.busy}>
             <I.busy spin size={13} />
           </Show>
-          Save
+          {m().save}
         </button>
       </Show>
     </div>

@@ -9,6 +9,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { createEffect, createRoot } from "solid-js";
 import { render } from "solid-js/web";
 import { createApp, type Storage } from "./app.ts";
+import { messages } from "./i18n.ts";
 import { prefs } from "./prefs.ts";
 import { autoHideScrollbars } from "./scrollbars.ts";
 import { tauriSpawn } from "./tauri.ts";
@@ -42,17 +43,19 @@ const storage: Storage = {
 
 const app = createApp(tauriSpawn, { storage });
 
+const m = messages({ addFolder: "Add a folder", attachImages: "Attach images", images: "Images" }, { addFolder: "添加文件夹", attachImages: "附加图片", images: "图片" });
+
 const MEDIA: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
 
 const host: Host = {
   async pickFolder() {
-    const dir = await open({ directory: true, multiple: false, title: "Add a folder" });
+    const dir = await open({ directory: true, multiple: false, title: m().addFolder });
     return typeof dir === "string" ? dir : undefined;
   },
   openFile: (cwd, path) => invoke<void>("open_file", { cwd, path }),
   files: {
     async pickImages() {
-      const picked = await open({ multiple: true, title: "Attach images", filters: [{ name: "Images", extensions: Object.keys(MEDIA) }] });
+      const picked = await open({ multiple: true, title: m().attachImages, filters: [{ name: m().images, extensions: Object.keys(MEDIA) }] });
       return Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
     },
     async readImage(path) {

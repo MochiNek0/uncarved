@@ -3,9 +3,21 @@
 
 import { createEffect, createMemo, createSignal, For, type JSX, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
 import { type DiffRow, parsePatch, splitRows } from "../diff.ts";
+import { messages } from "../i18n.ts";
 import { highlight, langOf, renderMarkdown } from "../markdown.ts";
 import type { CardBlock, FileChange, Text } from "../protocol.ts";
 import { Txt } from "./Txt.tsx";
+
+const m = messages(
+  {
+    omitted: "too large to show here, click to load",
+    exitCode: (n: number) => `exit code ${n}`,
+  },
+  {
+    omitted: "太大，这里不显示，点击加载",
+    exitCode: (n) => `退出码 ${n}`,
+  },
+);
 
 /** 超过这么多行的 diff 不高亮（desktop.md 第 9 节） */
 const MAX_DIFF_HIGHLIGHT = 5000;
@@ -26,7 +38,7 @@ function Block(props: { b: CardBlock; onMore?: () => void }) {
     <Switch fallback={<Show when={(props.b as { text?: Text }).text !== undefined}><div class="b-text"><Txt t={(props.b as { text?: Text }).text} /></div></Show>}>
       <Match when={(props.b as { omitted?: boolean }).omitted}>
         <button class="b-omitted" onClick={() => props.onMore?.()}>
-          {omittedTitle(props.b)} · too large to show here, click to load
+          {omittedTitle(props.b)} · {m().omitted}
         </button>
       </Match>
       <Match when={is(props.b, "text")}>{(b) => <div class="b-text"><Txt t={b().text} /></div>}</Match>
@@ -203,7 +215,7 @@ function Terminal(props: { command?: string; output: string; exitCode?: number }
         <pre>{props.output}</pre>
       </Show>
       <Show when={props.exitCode !== undefined && props.exitCode !== 0}>
-        <div class="exit t-error">exit code {props.exitCode}</div>
+        <div class="exit t-error">{m().exitCode(props.exitCode!)}</div>
       </Show>
     </div>
   );

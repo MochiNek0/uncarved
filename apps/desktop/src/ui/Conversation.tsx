@@ -4,6 +4,7 @@
 
 import { createEffect, createMemo, createSignal, For, Index, type JSX, Match, on, onMount, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
+import { intlLocale, messages } from "../i18n.ts";
 import { renderMarkdown } from "../markdown.ts";
 import type { Item } from "../protocol.ts";
 import { doing, type Segment, segments, summary } from "../steps.ts";
@@ -15,6 +16,53 @@ import { Txt } from "./Txt.tsx";
 
 type Of<K extends Item["kind"]> = Extract<Item, { kind: K }>;
 const kind = <K extends Item["kind"]>(i: Item, k: K): Of<K> | false => (i.kind === k ? (i as Of<K>) : false);
+
+const m = messages(
+  {
+    loading: "Loading…",
+    showEarlier: "Show earlier messages",
+    loadingConversation: "Loading the conversation",
+    yourMessages: "Your messages",
+    thinking: "Thinking",
+    systemPrompt: "System prompt",
+    systemPromptChanged: "System prompt changed",
+    sections: (n: number) => `${n} sections`,
+    chars: (n: string) => `${n} chars`,
+    untrusted: "untrusted",
+    volatile: "volatile",
+    openSubagent: "Open the sub-agent's conversation",
+    subagent: "Sub-agent",
+    turnFailed: "The turn failed.",
+    interrupted: "Interrupted",
+    changedFiles: (n: number) => `Changed ${n} file${n === 1 ? "" : "s"}`,
+    more: (n: number) => `${n} more`,
+    untracked: "This turn also ran shell commands; what they changed is not listed.",
+    copied: "Copied",
+    copy: "Copy",
+  },
+  {
+    loading: "正在加载…",
+    showEarlier: "显示更早的消息",
+    loadingConversation: "正在加载对话",
+    yourMessages: "你发的消息",
+    thinking: "思考",
+    systemPrompt: "系统提示词",
+    systemPromptChanged: "系统提示词有变",
+    sections: (n) => `${n} 段`,
+    chars: (n) => `${n} 字符`,
+    untrusted: "不受信任",
+    volatile: "易变",
+    openSubagent: "打开子 Agent 的对话",
+    subagent: "子 Agent",
+    turnFailed: "这一轮失败了。",
+    interrupted: "已中断",
+    changedFiles: (n) => `改了 ${n} 个文件`,
+    more: (n) => `还有 ${n} 个`,
+    untracked: "这一轮还跑了 shell 命令，它们改的文件没有列出。",
+    copied: "已复制",
+    copy: "复制",
+  },
+);
 
 /** 离底部这么近算"在看最新的"：新内容到了跟着滚 */
 const STICK_PX = 80;
@@ -90,12 +138,12 @@ export function Conversation(props: { app: App; s: SessionState }) {
         <div class="column">
           <Show when={props.s.more}>
             <button class="earlier" disabled={loading()} onClick={earlier}>
-              {loading() ? "Loading…" : "Show earlier messages"}
+              {loading() ? m().loading : m().showEarlier}
             </button>
           </Show>
           <Show when={props.s.loading && props.s.items.length === 0}>
             <div class="conv-loading t-dim">
-              <I.busy spin /> Loading the conversation
+              <I.busy spin /> {m().loadingConversation}
             </div>
           </Show>
           <For each={segs().map((g) => g.key)}>
@@ -123,15 +171,15 @@ export function Conversation(props: { app: App; s: SessionState }) {
         </div>
       </div>
       <Show when={mine().length > 1}>
-        <nav class="my-messages" aria-label="Your messages">
+        <nav class="my-messages" aria-label={m().yourMessages}>
           <div class="ticks">
-            <For each={mine()}>{(m) => <span class={`tick ${at() === m.id ? "on" : ""}`} />}</For>
+            <For each={mine()}>{(msg) => <span class={`tick ${at() === msg.id ? "on" : ""}`} />}</For>
           </div>
           <div class="my-list">
             <For each={mine()}>
-              {(m) => (
-                <button class={at() === m.id ? "on" : ""} title={m.text} onClick={() => jump(m.id)}>
-                  {m.text}
+              {(msg) => (
+                <button class={at() === msg.id ? "on" : ""} title={msg.text} onClick={() => jump(msg.id)}>
+                  {msg.text}
                 </button>
               )}
             </For>
@@ -172,7 +220,7 @@ function LiveThinking(props: { text: string }) {
     <div class={`thinking live ${open() ? "open" : ""}`}>
       <button class="thinking-head" aria-expanded={open()} onClick={() => setOpen(!open())}>
         <Pulse doing="thinking" />
-        <span class="shimmer">Thinking</span>
+        <span class="shimmer">{m().thinking}</span>
       </button>
       <Show when={open()}>
         <div class="thinking-body live-body md" ref={body} innerHTML={renderMarkdown(props.text)} />
@@ -185,7 +233,7 @@ function LiveThinking(props: { text: string }) {
 function SystemPrompt(props: { item: Extract<Item, { kind: "system" }> }) {
   const chars = () => props.item.sections.reduce((n, s) => n + s.text.length, 0);
   const title = () =>
-    `${props.item.changed ? "System prompt changed" : "System prompt"} · ${props.item.sections.length} sections · ${chars().toLocaleString()} chars`;
+    `${props.item.changed ? m().systemPromptChanged : m().systemPrompt} · ${m().sections(props.item.sections.length)} · ${m().chars(chars().toLocaleString(intlLocale()))}`;
   return (
     <Fold title={title()}>
       <div class="thinking-body system-body">
@@ -193,7 +241,7 @@ function SystemPrompt(props: { item: Extract<Item, { kind: "system" }> }) {
           {(sec) => (
             <div class="system-section">
               <div class="system-meta">
-                {[sec.plugin, sec.source, sec.trusted ? undefined : "untrusted", sec.stable ? undefined : "volatile"].filter(Boolean).join(" · ")}
+                {[sec.plugin, sec.source, sec.trusted ? undefined : m().untrusted, sec.stable ? undefined : m().volatile].filter(Boolean).join(" · ")}
               </div>
               <pre>{sec.text}</pre>
             </div>
@@ -275,7 +323,7 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
       <Match when={kind(props.item, "assistant")}>{(i) => <Reply text={i().text} />}</Match>
       <Match when={kind(props.item, "thinking")}>
         {(i) => (
-          <Fold title="Thinking">
+          <Fold title={m().thinking}>
             <div class="thinking-body md" innerHTML={renderMarkdown(i().text)} />
           </Fold>
         )}
@@ -349,13 +397,13 @@ function ToolCard(props: { app: App; s: SessionState; item: Of<"tool">; row?: bo
           {(child) => (
             <button
               class="link subagent"
-              title="Open the sub-agent's conversation"
+              title={m().openSubagent}
               onClick={(e) => {
                 e.stopPropagation();
                 void props.app.watch(props.s.id, child());
               }}
             >
-              <I.subagent /> Sub-agent
+              <I.subagent /> {m().subagent}
             </button>
           )}
         </Show>
@@ -435,16 +483,16 @@ function TurnEnd(props: { app: App; s: SessionState; item: Of<"turn"> }) {
   return (
     <>
       <Show when={props.item.reason === "error"}>
-        <div class="turn-end t-error">{props.item.error ?? "The turn failed."}</div>
+        <div class="turn-end t-error">{props.item.error ?? m().turnFailed}</div>
       </Show>
       <Show when={props.item.reason === "aborted"}>
-        <div class="turn-end t-warn">Interrupted</div>
+        <div class="turn-end t-warn">{m().interrupted}</div>
       </Show>
       <Show when={props.item.changes?.length || props.item.untracked}>
         <div class="card changes">
           <div class="card-head">
             <span class="call">
-              Changed {props.item.changes?.length ?? 0} file{props.item.changes?.length === 1 ? "" : "s"}
+              {m().changedFiles(props.item.changes?.length ?? 0)}
             </span>
           </div>
           <Show when={changes().length}>
@@ -452,11 +500,11 @@ function TurnEnd(props: { app: App; s: SessionState; item: Of<"turn"> }) {
           </Show>
           <Show when={!all() && changes().length > CHANGES_SHOWN}>
             <button class="link more-files" onClick={() => setAll(true)}>
-              {changes().length - CHANGES_SHOWN} more
+              {m().more(changes().length - CHANGES_SHOWN)}
             </button>
           </Show>
           <Show when={props.item.untracked}>
-            <div class="note t-dim">This turn also ran shell commands; what they changed is not listed.</div>
+            <div class="note t-dim">{m().untracked}</div>
           </Show>
         </div>
       </Show>
@@ -488,7 +536,7 @@ function CopyButton(props: { text: string }) {
     });
   };
   return (
-    <button class="icon-button" title={copied() ? "Copied" : "Copy"} onClick={copy}>
+    <button class="icon-button" title={copied() ? m().copied : m().copy} onClick={copy}>
       <Show when={copied()} fallback={<I.copy size={14} />}>
         <I.done size={14} />
       </Show>

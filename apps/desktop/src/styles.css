@@ -24,7 +24,7 @@
   --scroll: rgba(0, 0, 0, 0.18);
   --scroll-hover: rgba(0, 0, 0, 0.34);
   --mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
-  --sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+  --sans: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
   /* 刻度：字号四档（md 是正文，跟着设置里的字号走）；等宽字一律 sm */
   --text-xs: 12px;
   --text-sm: 13px;

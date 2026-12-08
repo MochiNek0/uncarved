@@ -6,9 +6,55 @@
 import type { RpcHandler } from "@uncarved/jade-api/rpc";
 import { batch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
+import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
 import { type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
 import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, putSteps, type SettingsPage } from "./store.ts";
+
+const m = messages(
+  {
+    delete: "Delete",
+    cancel: "Cancel",
+    exited: (code: number | null) => `jade exited${code === null ? "" : ` with code ${code}`}.`,
+    protocolMismatch: (jade: string, theirs: number, ours: number) => `This jade (${jade}) speaks protocol ${theirs}; this app speaks ${ours}. Update ${theirs > ours ? "the app" : "jade"}.`,
+    notRunning: "jade is not running",
+    keptOne: "This session is open in another jade, so it was not deleted. Close it there first.",
+    keptMany: (n: number) => `${n} sessions are open in another jade and were not deleted. Close them there first.`,
+    thisSession: "this session",
+    deleteSession: (title: string) => `Delete "${title}"?`,
+    deleteSessionDetail: "The conversation is deleted for good, with its sub-agents' conversations. Files it changed stay as they are.",
+    deleteFolderSessions: (n: number) => `Its ${n === 1 ? "session is" : `${n} sessions are`} deleted for good. The folder and its files are not touched.`,
+    deleteFolderEmpty: "It has no sessions; it is only removed from the sidebar. The folder and its files are not touched.",
+    deleteFolder: (name: string) => `Delete ${name} from Jade?`,
+    pluginsAbort: "The plugins changed since this session was last used, and it cannot continue with them.",
+    pluginsAsk: "The plugins changed since this session was last used. Continue with the current plugins?",
+    continue: "Continue",
+    notNow: "Not now",
+    subAgent: "Sub-agent",
+    earlierGone: "The earlier content of this file is not kept.",
+  },
+  {
+    delete: "删除",
+    cancel: "取消",
+    exited: (code) => `jade 退出了${code === null ? "" : `，退出码 ${code}`}。`,
+    protocolMismatch: (jade, theirs, ours) => `这个 jade（${jade}）用的是第 ${theirs} 版协议，这个应用用的是第 ${ours} 版。请更新${theirs > ours ? "应用" : " jade"}。`,
+    notRunning: "jade 没有在运行",
+    keptOne: "这个会话在另一个 jade 里开着，没有删除。先在那边关掉它。",
+    keptMany: (n) => `${n} 个会话在另一个 jade 里开着，没有删除。先在那边关掉它们。`,
+    thisSession: "这个会话",
+    deleteSession: (title) => `删除「${title}」？`,
+    deleteSessionDetail: "这段对话会被永久删除，连同它的子 Agent 的对话。它改过的文件保持原样。",
+    deleteFolderSessions: (n) => `它的 ${n} 个会话会被永久删除。文件夹和里面的文件不会动。`,
+    deleteFolderEmpty: "它没有会话，只是从侧栏里拿掉。文件夹和里面的文件不会动。",
+    deleteFolder: (name) => `从 Jade 里删除 ${name}？`,
+    pluginsAbort: "上次用这个会话之后插件变了，它没法用现在的插件继续。",
+    pluginsAsk: "上次用这个会话之后插件变了。要用现在的插件继续吗？",
+    continue: "继续",
+    notNow: "先不",
+    subAgent: "子 Agent",
+    earlierGone: "这个文件之前的内容没有保存。",
+  },
+);
 
 /** 打开会话、往上翻时一次取这么多项 */
 const PAGE = 60;
@@ -100,7 +146,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /** 删除之前问一下：选了 Delete 才是 true；默认选中的是 Cancel，直接回车不会删 */
   const confirmDelete = async (ws: string, title: string, detail: string) =>
-    (await ask(ws, "select", { title, detail, options: [{ label: "Delete", value: "delete" }, { label: "Cancel", value: "cancel", current: true }] } as SelectParams & InputParams, undefined, true)) === "delete";
+    (await ask(ws, "select", { title, detail, options: [{ label: m().delete, value: "delete" }, { label: m().cancel, value: "cancel", current: true }] } as SelectParams & InputParams, undefined, true)) === "delete";
 
   /** 加一个工作区（还没有的话） */
   const ensureWorkspace = (cwd: string, pinned: boolean): string => {
@@ -160,7 +206,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         a.dialogs = a.dialogs.filter((d) => d.ws !== ws);
         const w = a.workspaces[ws]!;
         w.process = "failed";
-        w.failure = `jade exited${code === null ? "" : ` with code ${code}`}.${stderr ? `\n\n${stderr}` : ""}`;
+        w.failure = `${m().exited(code)}${stderr ? `\n\n${stderr}` : ""}`;
       });
     });
     let info: InitializeResult;
@@ -168,7 +214,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       info = (await c.request("initialize", { protocol: PROTOCOL, client })) as InitializeResult;
       if (info.protocol !== PROTOCOL) {
         c.close();
-        return fail(`This jade (${info.jade}) speaks protocol ${info.protocol}; this app speaks ${PROTOCOL}. Update ${info.protocol > PROTOCOL ? "the app" : "jade"}.`);
+        return fail(m().protocolMismatch(info.jade, info.protocol, PROTOCOL));
       }
       conns.set(ws, c);
       update((a) => {
@@ -217,7 +263,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   const request = async <T>(ws: string, method: string, params: Record<string, unknown> = {}): Promise<T> => {
     const c = await connect(ws);
-    if (!c) throw new Error(state.workspaces[ws]?.failure ?? "jade is not running");
+    if (!c) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
     idleSince.delete(ws);
     return c.request<T>(method, params);
   };
@@ -320,7 +366,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   async function remover(ws: string): Promise<Connection> {
     const running = [...conns].find(([k]) => state.workspaces[k]?.info?.services.delete);
     const c = running?.[1] ?? (await connect(ws));
-    if (!c) throw new Error(state.workspaces[ws]?.failure ?? "jade is not running");
+    if (!c) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
     return c;
   }
 
@@ -329,8 +375,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     for (const id of ids) if (state.sessions[id]) await closeSession(id);
     try {
       const { kept } = await (await remover(ws)).request<{ deleted: string[]; kept: string[] }>("session/delete", { sessions: ids });
-      if (kept.length === 1) toast("This session is open in another jade, so it was not deleted. Close it there first.", "warning");
-      else if (kept.length > 1) toast(`${kept.length} sessions are open in another jade and were not deleted. Close them there first.`, "warning");
+      if (kept.length === 1) toast(m().keptOne, "warning");
+      else if (kept.length > 1) toast(m().keptMany(kept.length), "warning");
     } catch (e) {
       failed(e);
     }
@@ -339,8 +385,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /** 侧栏里删一个会话（先问） */
   async function deleteSession(ws: string, id: string) {
-    const title = state.sessions[id]?.title ?? state.workspaces[ws]?.sessions.find((x) => x.id === id)?.title ?? "this session";
-    if (!(await confirmDelete(ws, `Delete "${title}"?`, "The conversation is deleted for good, with its sub-agents' conversations. Files it changed stay as they are."))) return;
+    const title = state.sessions[id]?.title ?? state.workspaces[ws]?.sessions.find((x) => x.id === id)?.title ?? m().thisSession;
+    if (!(await confirmDelete(ws, m().deleteSession(title), m().deleteSessionDetail))) return;
     await removeSessions(ws, [id]);
   }
 
@@ -357,10 +403,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
     for (const s of Object.values(state.sessions)) if (s.ws === ws && !s.watch && !ids.includes(s.id)) ids.push(s.id);
     const name = w.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) ?? w.cwd;
-    const detail = ids.length
-      ? `Its ${ids.length === 1 ? "session is" : `${ids.length} sessions are`} deleted for good. The folder and its files are not touched.`
-      : "It has no sessions; it is only removed from the sidebar. The folder and its files are not touched.";
-    if (!(await confirmDelete(ws, `Delete ${name} from Jade?`, detail))) return;
+    const detail = ids.length ? m().deleteFolderSessions(ids.length) : m().deleteFolderEmpty;
+    if (!(await confirmDelete(ws, m().deleteFolder(name), detail))) return;
     if (ids.length) await removeSessions(ws, ids);
     if (w.pinned) await removeFolder(ws);
     else {
@@ -395,15 +439,15 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   async function adopt(ws: string, opened: Opened) {
     if (!opened.held) return;
     if (opened.held.resolution === "abort") {
-      toast(`The plugins changed since this session was last used, and it cannot continue with them.`);
+      toast(m().pluginsAbort);
       return;
     }
     const value = await localSelect(ws, {
       session: opened.session,
-      title: "The plugins changed since this session was last used. Continue with the current plugins?",
+      title: m().pluginsAsk,
       options: [
-        { label: "Continue", value: "yes" },
-        { label: "Not now", value: "no" },
+        { label: m().continue, value: "yes" },
+        { label: m().notNow, value: "no" },
       ],
     });
     await request(ws, "session/plugins", { session: opened.session, approved: value === "yes" }).catch(failed);
@@ -500,7 +544,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
     // 先建好：比回复先到的通知（订阅之后的）落得进来，回复的一页再按 id 合进去
     update((a) => {
-      a.sessions[child] = { ...emptySession(child, p.ws, "Sub-agent"), watch: { parent } };
+      a.sessions[child] = { ...emptySession(child, p.ws, m().subAgent), watch: { parent } };
       a.current = child;
     });
     try {
@@ -756,7 +800,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     try {
       const { files } = await request<{ files: (FileChange & { patch?: string; binary?: true; tooLarge?: true })[] }>(ws, "turn/diff", { session, turn, path });
       const f = files[0];
-      put(f ? { ...(f.patch !== undefined ? { patch: f.patch } : {}), ...(f.binary ? { binary: true } : {}), ...(f.tooLarge ? { tooLarge: true } : {}) } : { error: "The earlier content of this file is not kept." });
+      put(f ? { ...(f.patch !== undefined ? { patch: f.patch } : {}), ...(f.binary ? { binary: true } : {}), ...(f.tooLarge ? { tooLarge: true } : {}) } : { error: m().earlierGone });
     } catch (e) {
       put({ error: e instanceof Error ? e.message : String(e) });
     }

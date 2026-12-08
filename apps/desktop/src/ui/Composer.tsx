@@ -6,10 +6,38 @@
 import { createPathRanker, mentionAt, mentionDir, mentionText } from "@uncarved/jade-api/frontend";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import type { App, Attachment } from "../app.ts";
+import { messages } from "../i18n.ts";
 import type { SessionState } from "../store.ts";
 import { I } from "./icons.tsx";
 import { ModelPicker, ModeMenu } from "./Toolbar.tsx";
 import { Txt } from "./Txt.tsx";
+
+const m = messages(
+  {
+    placeholder: (extra: string) => `Ask jade to do something. / for commands${extra ? `, ${extra}` : ""}`,
+    triggerFor: (trigger: string, label: string) => `${trigger} for ${label}`,
+    sep: ", ",
+    takeBack: "Take back",
+    remove: "Remove",
+    toAccept: "to accept",
+    attach: "Attach images",
+    stop: "Stop (Esc)",
+    sendBusy: "Send (given to jade while it works, or queued)",
+    send: "Send (Enter)",
+  },
+  {
+    placeholder: (extra) => `让 jade 做点什么。输入 / 列出命令${extra ? `，${extra}` : ""}`,
+    triggerFor: (trigger, label) => `${trigger} 选 ${label}`,
+    sep: "，",
+    takeBack: "撤回",
+    remove: "移除",
+    toAccept: "接受",
+    attach: "附加图片",
+    stop: "停止 (Esc)",
+    sendBusy: "发送（jade 正在工作时交给它，或排队）",
+    send: "发送 (Enter)",
+  },
+);
 
 /** 列表最多显示这么多行 */
 const SHOWN = 12;
@@ -267,8 +295,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
 
   const placeholder = () => {
     if (hinting()) return props.s!.hint!;
-    const extra = (w()?.completions ?? []).map((c) => `${c.trigger} for ${c.label}`).join(", ");
-    return `Ask jade to do something. / for commands${extra ? `, ${extra}` : ""}`;
+    const extra = (w()?.completions ?? []).map((c) => m().triggerFor(c.trigger, c.label)).join(m().sep);
+    return m().placeholder(extra);
   };
 
   return (
@@ -288,7 +316,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
         <div class="queued">
           <For each={props.s!.queued}>{(q) => <div class="queued-msg">{q}</div>}</For>
           <button class="link" onClick={() => props.app.unqueue(props.s!.id)}>
-            Take back
+            {m().takeBack}
           </button>
         </div>
       </Show>
@@ -316,7 +344,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
               {(img, i) => (
                 <div class="attachment" title={img.name}>
                   <img src={img.url} alt={img.name} />
-                  <button class="icon-button remove" title="Remove" onClick={() => removeImage(i())}>
+                  <button class="icon-button remove" title={m().remove} onClick={() => removeImage(i())}>
                     <I.close size={13} />
                   </button>
                 </div>
@@ -326,13 +354,13 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
         </Show>
         <Show when={hinting()}>
           <span class="hint-keys t-dim">
-            <kbd>Tab</kbd> to accept
+            <kbd>Tab</kbd> {m().toAccept}
           </span>
         </Show>
         <textarea ref={area} rows={3} value={text()} placeholder={placeholder()} onInput={(e) => (set(e.currentTarget.value, e.currentTarget.selectionStart ?? 0), track(e))} onKeyDown={onKey} onKeyUp={track} onClick={track} onPaste={onPaste} />
         <div class="input-actions">
           <Show when={props.files}>
-            <button class="icon-button" title="Attach images" onClick={() => void attach()}>
+            <button class="icon-button" title={m().attach} onClick={() => void attach()}>
               <I.attach />
             </button>
           </Show>
@@ -340,11 +368,11 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
           <span class="spacer" />
           <Show when={ws()}>{(k) => <ModelPicker app={props.app} ws={k()} />}</Show>
           <Show when={props.s?.busy}>
-            <button class="round stop" onClick={() => props.app.abort(props.s!.id)} title="Stop (Esc)">
+            <button class="round stop" onClick={() => props.app.abort(props.s!.id)} title={m().stop}>
               <I.stop size={13} />
             </button>
           </Show>
-          <button class="round send" disabled={!text().trim() && !images().length} onClick={send} title={props.s?.busy ? "Send (given to jade while it works, or queued)" : "Send (Enter)"}>
+          <button class="round send" disabled={!text().trim() && !images().length} onClick={send} title={props.s?.busy ? m().sendBusy : m().send}>
             <I.send />
           </button>
         </div>

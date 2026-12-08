@@ -1,10 +1,12 @@
-// 窗口自己的设置：主题、字号、侧栏收没收起和宽度，窗口要不要排除在截图之外（main.tsx 交给 Tauri）。记在 localStorage，改了马上用到 <html> 上。
+// 窗口自己的设置：界面语言、主题、字号、侧栏收没收起和宽度，窗口要不要排除在截图之外（main.tsx 交给 Tauri）。记在 localStorage，改了马上用到 <html> 上。
 // 这些只关窗口的样子，和 jade 无关（模型、权限模式是 jade 的，在设置里经协议改）
 
 import { createEffect, createRoot, createSignal } from "solid-js";
 
 export type Theme = "system" | "light" | "dark";
 export type FontSize = "small" | "default" | "large";
+/** 界面语言：跟系统，或者定死一种（i18n.ts） */
+export type Language = "system" | "en" | "zh";
 
 const KEY = "jade.prefs";
 const FONT_PX: Record<FontSize, number> = { small: 13, default: 14, large: 15.5 };
@@ -14,6 +16,7 @@ export const REVIEW_MIN = 320;
 export const REVIEW_MAX = 960;
 
 interface Saved {
+  language: Language;
   theme: Theme;
   fontSize: FontSize;
   sidebarCollapsed: boolean;
@@ -25,7 +28,7 @@ interface Saved {
   hideFromCapture: boolean;
 }
 
-const DEFAULTS: Saved = { theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520, hideFromCapture: true };
+const DEFAULTS: Saved = { language: "system", theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520, hideFromCapture: true };
 
 function load(): Saved {
   try {
@@ -56,6 +59,8 @@ export const prefs = createRoot(() => {
     root.style.setProperty("--font-size", `${FONT_PX[s.fontSize] ?? 14}px`);
   });
   return {
+    language: () => saved().language,
+    setLanguage: (language: Language) => set({ language }),
     theme: () => saved().theme,
     fontSize: () => saved().fontSize,
     sidebarCollapsed: () => saved().sidebarCollapsed,

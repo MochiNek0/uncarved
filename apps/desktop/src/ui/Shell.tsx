@@ -22,6 +22,100 @@ import { Txt } from "./Txt.tsx";
 import { WindowControls } from "./Window.tsx";
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg），应用图标也是从它画的
 import mascot from "../../../jade/assets/logo.svg";
+import { messages } from "../i18n.ts";
+
+const m = messages(
+  {
+    showSidebar: "Show the sidebar (Ctrl+B)",
+    hideSidebar: "Hide the sidebar (Ctrl+B)",
+    hideChanges: "Hide changes",
+    showChanges: "Show changes",
+    conversation: "Conversation",
+    chat: "Chat",
+    traceHint: "Every step jade took: requests, tool calls, timings and tokens",
+    trace: "Trace",
+    newSession: "New session",
+    back: "Back",
+    subagent: "Sub-agent",
+    subOf: (title: string) => `of ${title} · read only`,
+    working: "Working",
+    notRunningIn: (folder: string) => `jade is not running in ${folder}`,
+    tryAgain: "Try again",
+    ask: (folder: string) => `What should jade do in ${folder}?`,
+    starting: "Starting jade…",
+    overview: "Overview",
+    workspaces: "Workspaces",
+    addFolder: "Add a folder",
+    loadingSessions: "Loading sessions",
+    moreFolders: "Show more folders",
+    settings: "Settings",
+    dragResize: "Drag to resize",
+    phaseAttention: "Open · waiting for your answer",
+    phaseBusy: "Open · working",
+    phaseFailed: "Open · the last turn failed",
+    phaseIdle: "Open · idle",
+    waitingAnswer: "Waiting for your answer",
+    notRunning: (why: string) => `jade is not running: ${why}`,
+    newInFolder: "New session in this folder",
+    deleteFolder: "Delete this folder's sessions and remove it from the list",
+    deleteSession: "Delete this session",
+    closeSession: "Close (it can be resumed)",
+    noSessions: "No sessions yet",
+    showMore: "Show more",
+    gitBranch: "Git branch",
+    contextHint: "Context: the last reply's input plus output, roughly where the next request starts, out of the model's context window",
+    ctx: "ctx",
+    speedLive: "Output speed, estimated while the reply streams",
+    speedLast: "Output speed of the last reply",
+    cacheHint: "Prompt cache hit rate: the last request's, and the average for this model in this session",
+    cache: (last: string, avg: string) => `cache ${last} (avg ${avg})`,
+  },
+  {
+    showSidebar: "显示侧栏 (Ctrl+B)",
+    hideSidebar: "隐藏侧栏 (Ctrl+B)",
+    hideChanges: "隐藏改动",
+    showChanges: "显示改动",
+    conversation: "对话",
+    chat: "对话",
+    traceHint: "jade 走的每一步：请求、工具调用、耗时和 token",
+    trace: "轨迹",
+    newSession: "新会话",
+    back: "返回",
+    subagent: "子 Agent",
+    subOf: (title) => `来自「${title}」· 只读`,
+    working: "运行中",
+    notRunningIn: (folder) => `jade 没有在 ${folder} 中运行`,
+    tryAgain: "重试",
+    ask: (folder) => `要 jade 在 ${folder} 里做什么？`,
+    starting: "正在启动 jade…",
+    overview: "概览",
+    workspaces: "文件夹",
+    addFolder: "添加文件夹",
+    loadingSessions: "正在加载会话",
+    moreFolders: "显示更多文件夹",
+    settings: "设置",
+    dragResize: "拖动调整宽度",
+    phaseAttention: "已打开 · 等你回答",
+    phaseBusy: "已打开 · 运行中",
+    phaseFailed: "已打开 · 上一轮失败",
+    phaseIdle: "已打开 · 空闲",
+    waitingAnswer: "等你回答",
+    notRunning: (why) => `jade 没有在运行：${why}`,
+    newInFolder: "在这个文件夹里新建会话",
+    deleteFolder: "删除这个文件夹的会话，并把它从列表中移除",
+    deleteSession: "删除这个会话",
+    closeSession: "关闭（之后可以恢复）",
+    noSessions: "还没有会话",
+    showMore: "显示更多",
+    gitBranch: "Git 分支",
+    contextHint: "上下文：上一次回复的输入加输出，大致是下一次请求的起点，占模型上下文窗口的多少",
+    ctx: "上下文",
+    speedLive: "输出速度，回复生成时的估计值",
+    speedLast: "上一次回复的输出速度",
+    cacheHint: "提示词缓存命中率：上一次请求的，和这个会话里这个模型的平均值",
+    cache: (last, avg) => `缓存 ${last}（平均 ${avg}）`,
+  },
+);
 
 /** 外壳（Tauri 一侧）给窗口的：选文件夹、打开文件、图片附件 */
 export interface Host {
@@ -154,7 +248,7 @@ export function Shell(props: { app: App; host: Host }) {
 function SideToggle(props: { side: Side }) {
   return (
     <Show when={!props.side.shown()}>
-      <button class="icon-button side-toggle" title="Show the sidebar (Ctrl+B)" onClick={props.side.toggle}>
+      <button class="icon-button side-toggle" title={m().showSidebar} onClick={props.side.toggle}>
         <img class="side-toggle-logo" src={mascot} alt="" />
         <I.sidebar class="side-toggle-icon" />
       </button>
@@ -181,7 +275,7 @@ const short = (t: string) => {
 /** 标题栏最右边：开关右边的改动栏 */
 function ChangesToggle(props: { changes: Side }) {
   return (
-    <button class={`icon-button changes-toggle ${props.changes.shown() ? "on" : ""}`} title={props.changes.shown() ? "Hide changes" : "Show changes"} onClick={props.changes.toggle}>
+    <button class={`icon-button changes-toggle ${props.changes.shown() ? "on" : ""}`} title={props.changes.shown() ? m().hideChanges : m().showChanges} onClick={props.changes.toggle}>
       <I.changes size={16} />
     </button>
   );
@@ -192,11 +286,11 @@ function Views(props: { app: App; s: SessionState }) {
   const view = () => props.s.view ?? "chat";
   return (
     <nav class="view-tabs" role="tablist">
-      <button role="tab" aria-selected={view() === "chat"} class={view() === "chat" ? "on" : ""} title="Conversation" onClick={() => void props.app.showView(props.s.id, "chat")}>
-        Chat
+      <button role="tab" aria-selected={view() === "chat"} class={view() === "chat" ? "on" : ""} title={m().conversation} onClick={() => void props.app.showView(props.s.id, "chat")}>
+        {m().chat}
       </button>
-      <button role="tab" aria-selected={view() === "trace"} class={view() === "trace" ? "on" : ""} title="Every step jade took: requests, tool calls, timings and tokens" onClick={() => void props.app.showView(props.s.id, "trace")}>
-        Trace
+      <button role="tab" aria-selected={view() === "trace"} class={view() === "trace" ? "on" : ""} title={m().traceHint} onClick={() => void props.app.showView(props.s.id, "trace")}>
+        {m().trace}
       </button>
     </nav>
   );
@@ -205,7 +299,7 @@ function Views(props: { app: App; s: SessionState }) {
 /** 标题栏：会话的标题和文件夹，对话和轨迹的切换；子 Agent 的对话是"回到…"和它的说明 */
 function Header(props: { app: App; s: SessionState; side: Side; changes: Side }) {
   const st = props.app.state;
-  const titleOf = (id: string) => st.sessions[id]?.title ?? st.workspaces[st.sessions[id]?.ws ?? ""]?.sessions.find((x) => x.id === id)?.title ?? "New session";
+  const titleOf = (id: string) => st.sessions[id]?.title ?? st.workspaces[st.sessions[id]?.ws ?? ""]?.sessions.find((x) => x.id === id)?.title ?? m().newSession;
   return (
     <header class="title" data-tauri-drag-region>
       <SideToggle side={props.side} />
@@ -230,16 +324,16 @@ function Header(props: { app: App; s: SessionState; side: Side; changes: Side })
           const running = () => st.sessions[w().parent]?.items.some((i) => i.kind === "tool" && i.child === props.s.id && i.state === "running");
           return (
             <>
-              <button class="icon-button back" title="Back" onClick={() => void props.app.unwatch(props.s.id)}>
+              <button class="icon-button back" title={m().back} onClick={() => void props.app.unwatch(props.s.id)}>
                 <I.back />
               </button>
               <I.subagent />
-              <span class="title-text">Sub-agent</span>
+              <span class="title-text">{m().subagent}</span>
               <span class="t-dim where" title={titleOf(w().parent)}>
-                of {short(titleOf(w().parent))} · read only
+                {m().subOf(short(titleOf(w().parent)))}
               </span>
               <Show when={running()}>
-                <span class="badge busy" title="Working">
+                <span class="badge busy" title={m().working}>
                   <I.busy spin />
                 </span>
               </Show>
@@ -257,11 +351,11 @@ function Header(props: { app: App; s: SessionState; side: Side; changes: Side })
 function Failure(props: { app: App; ws: string; w: WorkspaceState }) {
   return (
     <div class="failure">
-      <h2>jade is not running in {baseName(props.w.cwd)}</h2>
+      <h2>{m().notRunningIn(baseName(props.w.cwd))}</h2>
       <pre>{props.w.failure}</pre>
       <div class="row">
         <button class="primary" onClick={() => props.app.retry(props.ws)}>
-          Try again
+          {m().tryAgain}
         </button>
       </div>
     </div>
@@ -277,7 +371,7 @@ function Stage(props: { cwd: string; children: JSX.Element }) {
   return (
     <div class="stage">
       <img class="logo" src={mascot} alt="" />
-      <p class="stage-ask">What should jade do in {baseName(props.cwd)}?</p>
+      <p class="stage-ask">{m().ask(baseName(props.cwd))}</p>
       {props.children}
     </div>
   );
@@ -291,7 +385,7 @@ function Empty(props: { app: App; w: WorkspaceState; files?: Files }) {
         when={props.w.process !== "starting"}
         fallback={
           <p class="t-dim stage-wait">
-            <I.busy spin /> Starting jade…
+            <I.busy spin /> {m().starting}
           </p>
         }
       >
@@ -350,44 +444,44 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
     <aside class="sidebar" aria-hidden={!props.side.shown()}>
       <div class="brand" data-tauri-drag-region>
         {/* 点标志回到没选文件夹的页（方块图） */}
-        <button class="brand-home" title="Overview" onClick={() => props.app.showOverview()}>
+        <button class="brand-home" title={m().overview} onClick={() => props.app.showOverview()}>
           <img class="brand-logo" src={mascot} alt="" />
           <span class="brand-name">Jade</span>
         </button>
         <span class="spacer" data-tauri-drag-region />
-        <button class="icon-button" title="Hide the sidebar (Ctrl+B)" onClick={props.side.toggle}>
+        <button class="icon-button" title={m().hideSidebar} onClick={props.side.toggle}>
           <I.sidebar />
         </button>
       </div>
       <button class="new-session" onClick={fresh}>
-        <I.newSession /> New session
+        <I.newSession /> {m().newSession}
       </button>
       <div class="sidebar-head">
-        <span class="name">Workspaces</span>
-        <button class="icon-button" onClick={props.choose} title="Add a folder">
+        <span class="name">{m().workspaces}</span>
+        <button class="icon-button" onClick={props.choose} title={m().addFolder}>
           <I.folderAdd />
         </button>
       </div>
       <div class="workspaces">
         {/* 第一次的列表还没到：几行占位在闪，不写字 */}
         <Show when={st.listing && order().length === 0}>
-          <div class="skeleton" aria-label="Loading sessions">
+          <div class="skeleton" aria-label={m().loadingSessions}>
             <For each={[62, 80, 48, 70, 56]}>{(w) => <div class="skeleton-row" style={{ width: `${w}%` }} />}</For>
           </div>
         </Show>
         <For each={shown()}>{(ws) => <Workspace app={props.app} ws={ws} />}</For>
         <Show when={order().length > shown().length}>
           <button class="link more" onClick={() => setFolders(folders() + FOLDERS)}>
-            Show more folders
+            {m().moreFolders}
           </button>
         </Show>
       </div>
       <div class="sidebar-foot">
         <button class="nav-item" onClick={props.openSettings}>
-          <I.settings /> <span>Settings</span>
+          <I.settings /> <span>{m().settings}</span>
         </button>
       </div>
-      <div class="resize-handle" onPointerDown={resize} title="Drag to resize" />
+      <div class="resize-handle" onPointerDown={resize} title={m().dragResize} />
     </aside>
   );
 }
@@ -403,24 +497,20 @@ function phaseOf(s: SessionState): Phase {
   }
   return "idle";
 }
-const PHASE_TITLE: Record<Phase, string> = {
-  attention: "Open · waiting for your answer",
-  busy: "Open · working",
-  failed: "Open · the last turn failed",
-  idle: "Open · idle",
-};
+const phaseTitle = (p: Phase): string =>
+  ({ attention: m().phaseAttention, busy: m().phaseBusy, failed: m().phaseFailed, idle: m().phaseIdle })[p];
 
 /** 会话的标记：在等回答、在跑 */
 function Marks(props: { attention?: boolean; busy?: boolean | string }) {
   return (
     <Switch>
       <Match when={props.attention}>
-        <span class="badge attention" title="Waiting for your answer">
+        <span class="badge attention" title={m().waitingAnswer}>
           <I.attention />
         </span>
       </Match>
       <Match when={props.busy}>
-        <span class="badge busy-dot" title={typeof props.busy === "string" ? props.busy : "Working"} />
+        <span class="badge busy-dot" title={typeof props.busy === "string" ? props.busy : m().working} />
       </Match>
     </Switch>
   );
@@ -439,7 +529,7 @@ function Workspace(props: { app: App; ws: string }) {
     const listed = new Set(w().sessions.map((x) => x.id));
     const fresh = mine()
       .filter((s) => !listed.has(s.id))
-      .map((s) => ({ id: s.id, title: s.title ?? "New session", at: undefined as string | undefined }));
+      .map((s) => ({ id: s.id, title: s.title ?? m().newSession, at: undefined as string | undefined }));
     return [...fresh, ...w().sessions.map((x) => ({ id: x.id, title: x.title, at: x.at }))];
   });
   /** 正看着的会话：子 Agent 的对话算在打开它的会话上 */
@@ -465,13 +555,13 @@ function Workspace(props: { app: App; ws: string }) {
           <Marks attention={mine().some((s) => s.attention)} busy={mine().some((s) => s.busy)} />
         </Show>
         <Show when={w().process === "failed"}>
-          <span class="badge failed" title={`jade is not running: ${w().failure ?? ""}`}>
+          <span class="badge failed" title={m().notRunning(w().failure ?? "")}>
             <I.error size={13} />
           </span>
         </Show>
         <button
           class="icon-button"
-          title="New session in this folder"
+          title={m().newInFolder}
           onClick={(e) => {
             e.stopPropagation();
             void props.app.newSession(props.ws);
@@ -481,7 +571,7 @@ function Workspace(props: { app: App; ws: string }) {
         </button>
         <button
           class="icon-button"
-          title="Delete this folder's sessions and remove it from the list"
+          title={m().deleteFolder}
           onClick={(e) => {
             e.stopPropagation();
             void props.app.deleteFolder(props.ws);
@@ -498,7 +588,7 @@ function Workspace(props: { app: App; ws: string }) {
               return (
                 <div
                   class={`session ${viewing() === r.id ? "current" : ""} ${s() ? `open ${phaseOf(s()!)}` : ""}`}
-                  title={s() ? PHASE_TITLE[phaseOf(s()!)] : undefined}
+                  title={s() ? phaseTitle(phaseOf(s()!)) : undefined}
                   onClick={() => void props.app.openSession(props.ws, r.id)}
                 >
                   <span class="session-title">{s()?.title ?? r.title}</span>
@@ -509,7 +599,7 @@ function Workspace(props: { app: App; ws: string }) {
                   <Marks attention={s()?.attention} />
                   <button
                     class="icon-button"
-                    title="Delete this session"
+                    title={m().deleteSession}
                     onClick={(e) => {
                       e.stopPropagation();
                       void props.app.deleteSession(props.ws, r.id);
@@ -520,7 +610,7 @@ function Workspace(props: { app: App; ws: string }) {
                   <Show when={s()}>
                     <button
                       class="icon-button close"
-                      title="Close (it can be resumed)"
+                      title={m().closeSession}
                       onClick={(e) => {
                         e.stopPropagation();
                         void props.app.closeSession(r.id);
@@ -534,11 +624,11 @@ function Workspace(props: { app: App; ws: string }) {
             }}
           </For>
           <Show when={rows().length === 0}>
-            <div class="session t-dim">No sessions yet</div>
+            <div class="session t-dim">{m().noSessions}</div>
           </Show>
           <Show when={w().more}>
             <button class="link more" onClick={() => void props.app.showMore(props.ws)}>
-              Show more
+              {m().showMore}
             </button>
           </Show>
         </div>
@@ -555,7 +645,7 @@ function StatusBar(props: { app: App }) {
   return (
     <footer class="statusbar">
       <Show when={w()?.info?.branch}>
-        <span title="Git branch">
+        <span title={m().gitBranch}>
           <I.branch /> {w()!.info!.branch}
         </span>
       </Show>
@@ -586,9 +676,9 @@ function UsageSegments(props: { u: UsageInfo; limit?: number }) {
       <Show when={props.u.context !== undefined}>
         <span
           class={(pct() ?? 0) >= 80 ? "t-warn" : ""}
-          title="Context: the last reply's input plus output, roughly where the next request starts, out of the model's context window"
+          title={m().contextHint}
         >
-          ctx {tokens(props.u.context)}
+          {m().ctx} {tokens(props.u.context)}
           <Show when={pct() !== undefined}>
             /{tokens(props.limit)} ({pct()}%)
           </Show>
@@ -596,7 +686,7 @@ function UsageSegments(props: { u: UsageInfo; limit?: number }) {
       </Show>
       <Show when={speed()}>
         {(v) => (
-          <span class="usage-speed" title={v().live ? "Output speed, estimated while the reply streams" : "Output speed of the last reply"}>
+          <span class="usage-speed" title={v().live ? m().speedLive : m().speedLast}>
             {v().live ? "~" : ""}
             {v().tps >= 100 ? Math.round(v().tps) : v().tps.toFixed(1)} tok/s
           </span>
@@ -604,8 +694,8 @@ function UsageSegments(props: { u: UsageInfo; limit?: number }) {
       </Show>
       <Show when={cache()}>
         {(c) => (
-          <span class={cacheLow() ? "t-warn" : ""} title="Prompt cache hit rate: the last request's, and the average for this model in this session">
-            cache {percent(c().last)} (avg {percent(c().avg)})
+          <span class={cacheLow() ? "t-warn" : ""} title={m().cacheHint}>
+            {m().cache(percent(c().last), percent(c().avg))}
           </span>
         )}
       </Show>

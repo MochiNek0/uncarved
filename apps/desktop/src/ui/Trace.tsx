@@ -5,17 +5,97 @@
 import { createEffect, createMemo, createSignal, For, type JSX, on, onCleanup, Show } from "solid-js";
 import type { App } from "../app.ts";
 import { duration, tokens } from "../format.ts";
+import { intlLocale, messages } from "../i18n.ts";
 import type { Step, Usage } from "../protocol.ts";
 import type { SessionState, TraceState } from "../store.ts";
 import { I } from "./icons.tsx";
 
+const m = messages(
+  {
+    all: "All",
+    model: "Model",
+    tools: "Tools",
+    problems: "Problems",
+    inOut: (i: string, o: string) => `${i} in · ${o} out`,
+    requests: (n: number) => `${n} request${n > 1 ? "s" : ""}`,
+    totals: (req: number, tools: number, i: string, o: string) => `${req} requests · ${tools} tool calls · ${i} in · ${o} out`,
+    searchSteps: "Search steps",
+    onlyRecent: "Only the most recent steps are shown.",
+    loading: "Loading",
+    noMatch: "No steps match.",
+    beforeFirst: "Before the first message",
+    turn: (n: number) => `Turn ${n}`,
+    started: "Started",
+    duration: "Duration",
+    inputTokens: "Input tokens",
+    outputTokens: "Output tokens",
+    cacheRead: "Cache read",
+    cacheWrite: "Cache write",
+    stopReason: "Stop reason",
+    decidedBy: "Decided by",
+    state: "State",
+    running: "running",
+    awaiting: "awaiting",
+    done: "done",
+    error: "error",
+    denied: "denied",
+    interrupted: "interrupted",
+    subagent: "Sub-agent",
+    close: "Close (Esc)",
+    prompt: "Prompt",
+    input: "Input",
+    changes: "Changes",
+    output: "Output",
+    copied: "Copied",
+    copy: "Copy",
+  },
+  {
+    all: "全部",
+    model: "模型",
+    tools: "工具",
+    problems: "问题",
+    inOut: (i, o) => `输入 ${i} · 输出 ${o}`,
+    requests: (n) => `${n} 次请求`,
+    totals: (req, tools, i, o) => `${req} 次请求 · ${tools} 次工具调用 · 输入 ${i} · 输出 ${o}`,
+    searchSteps: "搜索步骤",
+    onlyRecent: "只显示最近的步骤。",
+    loading: "正在加载",
+    noMatch: "没有匹配的步骤。",
+    beforeFirst: "第一条消息之前",
+    turn: (n) => `第 ${n} 轮`,
+    started: "开始",
+    duration: "用时",
+    inputTokens: "输入 token",
+    outputTokens: "输出 token",
+    cacheRead: "缓存读取",
+    cacheWrite: "缓存写入",
+    stopReason: "停止原因",
+    decidedBy: "决定者",
+    state: "状态",
+    running: "运行中",
+    awaiting: "等待审批",
+    done: "完成",
+    error: "失败",
+    denied: "被拒绝",
+    interrupted: "已中断",
+    subagent: "子 Agent",
+    close: "关闭 (Esc)",
+    prompt: "提示词",
+    input: "输入",
+    changes: "改动",
+    output: "输出",
+    copied: "已复制",
+    copy: "复制",
+  },
+);
+
 type Filter = "all" | "model" | "tools" | "problems";
 
-const FILTERS: { key: Filter; label: string }[] = [
-  { key: "all", label: "All" },
-  { key: "model", label: "Model" },
-  { key: "tools", label: "Tools" },
-  { key: "problems", label: "Problems" },
+const FILTERS: { key: Filter; label: () => string }[] = [
+  { key: "all", label: () => m().all },
+  { key: "model", label: () => m().model },
+  { key: "tools", label: () => m().tools },
+  { key: "problems", label: () => m().problems },
 ];
 
 const PROBLEM = new Set(["error", "denied", "interrupted"]);
@@ -28,7 +108,7 @@ export function matches(step: Step, filter: Filter, query: string): boolean {
   return !q || step.title.toLowerCase().includes(q) || (step.preview ?? "").toLowerCase().includes(q);
 }
 
-const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+const clock = (iso: string) => new Date(iso).toLocaleTimeString(intlLocale(), { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 
 /** 每秒走一下：在跑的步骤的用时跟着变 */
 const [now, setNow] = createSignal(Date.now());
@@ -77,7 +157,7 @@ function StateIcon(props: { step: Step }) {
   );
 }
 
-const usageText = (u: Usage | undefined) => (u ? `${tokens(u.inputTokens)} in · ${tokens(u.outputTokens)} out` : "");
+const usageText = (u: Usage | undefined) => (u ? m().inOut(tokens(u.inputTokens), tokens(u.outputTokens)) : "");
 
 export function Trace(props: { app: App; s: SessionState }) {
   const t = () => props.s.trace;
@@ -113,7 +193,7 @@ export function Trace(props: { app: App; s: SessionState }) {
     const first = steps[0];
     const last = steps.at(-1);
     const ms = first && last ? Date.parse(last.end ?? last.at) - Date.parse(first.at) : 0;
-    return [req ? `${req} request${req > 1 ? "s" : ""}` : "", ms > 0 ? duration(ms) : ""].filter(Boolean).join(" · ");
+    return [req ? m().requests(req) : "", ms > 0 ? duration(ms) : ""].filter(Boolean).join(" · ");
   };
 
   // 停在底部时跟着新的步骤
@@ -149,37 +229,37 @@ export function Trace(props: { app: App; s: SessionState }) {
             <For each={FILTERS}>
               {(f) => (
                 <button class={filter() === f.key ? "on" : ""} onClick={() => setFilter(f.key)}>
-                  {f.label}
+                  {f.label()}
                 </button>
               )}
             </For>
           </div>
           <label class="trace-search">
             <I.search size={14} />
-            <input value={query()} placeholder="Search steps" onInput={(e) => setQuery(e.currentTarget.value)} />
+            <input value={query()} placeholder={m().searchSteps} onInput={(e) => setQuery(e.currentTarget.value)} />
           </label>
           <span class="spacer" />
           <span class="t-dim trace-totals">
-            {totals().requests} requests · {totals().tools} tool calls · {tokens(totals().input)} in · {tokens(totals().output)} out
+            {m().totals(totals().requests, totals().tools, tokens(totals().input), tokens(totals().output))}
           </span>
         </div>
         <div class="trace-list" ref={list} onScroll={onScroll} tabIndex={0} onKeyDown={onKey}>
           <Show when={t()?.more}>
-            <div class="trace-note t-dim">Only the most recent steps are shown.</div>
+            <div class="trace-note t-dim">{m().onlyRecent}</div>
           </Show>
           <Show when={t() && !t()!.steps.length}>
             <div class="trace-note t-dim">
-              <I.busy spin /> Loading
+              <I.busy spin /> {m().loading}
             </div>
           </Show>
           <Show when={t()?.steps.length && !visible().length}>
-            <div class="trace-note t-dim">No steps match.</div>
+            <div class="trace-note t-dim">{m().noMatch}</div>
           </Show>
           <For each={turns()}>
             {(turn) => (
               <section class="trace-turn">
                 <div class="trace-turn-head">
-                  <span>{turn === 0 ? "Before the first message" : `Turn ${turn}`}</span>
+                  <span>{turn === 0 ? m().beforeFirst : m().turn(turn)}</span>
                   <span class="t-dim">{turnSummary(byTurn().get(turn) ?? [])}</span>
                 </div>
                 <For each={byTurn().get(turn) ?? []}>
@@ -216,16 +296,16 @@ function Inspector(props: { app: App; s: SessionState; t: TraceState; step: Step
   const x = () => props.step;
   const rows = () =>
     [
-      ["Started", new Date(x().at).toLocaleString()],
-      ["Duration", elapsed(x()) !== undefined ? duration(elapsed(x())!) : ""],
-      ["Model", x().model],
-      ["Input tokens", tokens(x().usage?.inputTokens)],
-      ["Output tokens", tokens(x().usage?.outputTokens)],
-      ["Cache read", x().usage?.cacheReadTokens ? tokens(x().usage!.cacheReadTokens) : ""],
-      ["Cache write", x().usage?.cacheWriteTokens ? tokens(x().usage!.cacheWriteTokens) : ""],
-      ["Stop reason", x().stopReason],
-      ["Decided by", x().decidedBy],
-      ["State", x().state],
+      [m().started, new Date(x().at).toLocaleString(intlLocale())],
+      [m().duration, elapsed(x()) !== undefined ? duration(elapsed(x())!) : ""],
+      [m().model, x().model],
+      [m().inputTokens, tokens(x().usage?.inputTokens)],
+      [m().outputTokens, tokens(x().usage?.outputTokens)],
+      [m().cacheRead, x().usage?.cacheReadTokens ? tokens(x().usage!.cacheReadTokens) : ""],
+      [m().cacheWrite, x().usage?.cacheWriteTokens ? tokens(x().usage!.cacheWriteTokens) : ""],
+      [m().stopReason, x().stopReason],
+      [m().decidedBy, x().decidedBy],
+      [m().state, x().state && m()[x().state!]],
     ].filter((r): r is [string, string] => !!r[1]);
   return (
     <aside class="inspector">
@@ -235,10 +315,10 @@ function Inspector(props: { app: App; s: SessionState; t: TraceState; step: Step
         <span class="spacer" />
         <Show when={x().child}>
           <button class="link" onClick={() => void props.app.watch(props.s.id, x().child!)}>
-            <I.subagent /> Sub-agent
+            <I.subagent /> {m().subagent}
           </button>
         </Show>
-        <button class="icon-button" title="Close (Esc)" onClick={close}>
+        <button class="icon-button" title={m().close} onClick={close}>
           <I.close />
         </button>
       </div>
@@ -253,12 +333,12 @@ function Inspector(props: { app: App; s: SessionState; t: TraceState; step: Step
             )}
           </For>
         </dl>
-        <Show when={d()} fallback={<p class="t-dim">Loading</p>}>
+        <Show when={d()} fallback={<p class="t-dim">{m().loading}</p>}>
           {(v) => (
             <Show when={!("error" in v())} fallback={<p class="t-error">{(v() as { error: string }).error}</p>}>
               {/* 系统提示词：输入是整份，输出是和上一次比加了、去掉了的段落 */}
-              <Section label={x().kind === "system" ? "Prompt" : "Input"} text={(v() as { input?: string }).input} />
-              <Section label={x().kind === "system" ? "Changes" : "Output"} text={(v() as { output?: string }).output} />
+              <Section label={x().kind === "system" ? m().prompt : m().input} text={(v() as { input?: string }).input} />
+              <Section label={x().kind === "system" ? m().changes : m().output} text={(v() as { output?: string }).output} />
             </Show>
           )}
         </Show>
@@ -284,7 +364,7 @@ function Section(props: { label: string; text?: string }) {
             <Show when={copied()} fallback={<I.copy size={13} />}>
               <I.done size={13} />
             </Show>{" "}
-            {copied() ? "Copied" : "Copy"}
+            {copied() ? m().copied : m().copy}
           </button>
         </div>
         <pre>{props.text}</pre>
