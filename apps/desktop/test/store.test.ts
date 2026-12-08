@@ -7,7 +7,7 @@ import { priceDraft, priceFromDraft, priceShort, priceSummary } from "../src/pri
 import { keySpec } from "../src/keys.ts";
 import type { Item, Step } from "../src/protocol.ts";
 import { ago, duration, rankModels, tokens } from "../src/format.ts";
-import { apply, emptyApp, emptySession, emptyWorkspace, keyOf, MAX_ITEMS, putItem, putPage, shownWorkspaces } from "../src/store.ts";
+import { apply, emptyApp, emptySession, emptyWorkspace, keyOf, MAX_ITEMS, MAX_STEPS, putItem, putPage, putSteps, shownWorkspaces } from "../src/store.ts";
 
 const say = (seq: number, text = `a${seq}`): Item => ({ kind: "assistant", id: `a${seq}`, seq, text });
 const print = (id: string, after: number): Item => ({ kind: "print", id, after, text: id });
@@ -37,6 +37,17 @@ describe("items", () => {
     expect(s.items.length).toBe(MAX_ITEMS);
     expect(s.items[0]!.id).toBe("a4");
     expect(s.more).toBe(true);
+  });
+
+  test("past MAX_ITEMS an older page is kept, and items arriving afterwards do not push it out", () => {
+    const s = emptySession("s", "w");
+    for (let i = 101; i <= 100 + MAX_ITEMS; i++) putItem(s, say(i));
+    putPage(s, [say(98), say(99), say(100)], true, true);
+    expect(s.items.length).toBe(MAX_ITEMS + 3);
+    expect(s.items[0]!.id).toBe("a98");
+    putItem(s, say(101 + MAX_ITEMS));
+    expect(s.items[0]!.id).toBe("a99");
+    expect(s.items.at(-1)!.id).toBe(`a${101 + MAX_ITEMS}`);
   });
 
   test("a page merges with items that arrived meanwhile; the first page and older pages set more", () => {
@@ -244,6 +255,14 @@ describe("the trace", () => {
       ["b", undefined],
       ["c", undefined],
     ]);
+  });
+
+  test("past MAX_STEPS the oldest steps are dropped and more says the trace is not whole", () => {
+    const t = { steps: [] as Step[], more: false, details: {} };
+    putSteps(t, Array.from({ length: MAX_STEPS + 2 }, (_, i) => step(`s${i}`, i)));
+    expect(t.steps.length).toBe(MAX_STEPS);
+    expect(t.steps[0]!.id).toBe("s2");
+    expect(t.more).toBe(true);
   });
 
   test("durations, token counts and how long ago read short", () => {

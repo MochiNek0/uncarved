@@ -5,6 +5,8 @@ import type { CardBlock, FileChange, InitializeResult, InputParams, Item, ModelI
 
 /** 一个会话最多留这么多项，更早的丢掉，往上翻时再用 session/items 取（desktop.md 第 9 节） */
 export const MAX_ITEMS = 500;
+/** 轨迹最多留这么多步（同 jade 的 session/trace 一次给的），更早的丢掉 */
+export const MAX_STEPS = 5000;
 
 export interface SessionState {
   id: string;
@@ -15,6 +17,8 @@ export interface SessionState {
   items: Item[];
   /** 还有更早的项没取 */
   more: boolean;
+  /** 最多留几项：平时 MAX_ITEMS；往上翻过时加上翻来的，新项到了不把它们挤掉 */
+  cap?: number;
   /** 正在打开（session/open 和第一页还没回来）：先显示它的标题和"加载中"，不闪别的页面 */
   loading?: boolean;
   /** 正在流式输出的文字（模型的回复完整到了就丢掉） */
@@ -75,6 +79,10 @@ export function putSteps(t: TraceState, steps: Step[]): void {
     let i = t.steps.length;
     while (i > 0 && t.steps[i - 1]!.seq > step.seq) i--;
     t.steps.splice(i, 0, step);
+  }
+  if (t.steps.length > MAX_STEPS) {
+    t.steps.splice(0, t.steps.length - MAX_STEPS);
+    t.more = true;
   }
 }
 
@@ -247,14 +255,17 @@ export function putItem(s: SessionState, item: Item): void {
   let i = s.items.length;
   while (i > 0 && position(s.items[i - 1]!) > p) i--;
   s.items.splice(i, 0, item);
-  if (s.items.length > MAX_ITEMS) {
-    s.items.splice(0, s.items.length - MAX_ITEMS);
+  const cap = s.cap ?? MAX_ITEMS;
+  if (s.items.length > cap) {
+    s.items.splice(0, s.items.length - cap);
     s.more = true;
   }
 }
 
 /** 一页取来的项（session/items 从新往旧）：和已经有的合在一起 */
 export function putPage(s: SessionState, items: Item[], more: boolean, older: boolean): void {
+  // 往上翻来的一页放在最前面：上限加上它，不然一放进去就被当成最旧的丢掉
+  if (older) s.cap = Math.max(s.cap ?? MAX_ITEMS, s.items.length + items.length);
   for (const item of items) putItem(s, item);
   // 往上翻的一页决定还有没有更早的；打开时的第一页也是（窗口自己加的说明行不算）
   if (older || s.items.filter((i) => !isNote(i)).length === items.filter((i) => !isNote(i)).length) s.more = more;

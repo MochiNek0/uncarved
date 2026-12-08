@@ -31,7 +31,8 @@ export function Conversation(props: { app: App; s: SessionState }) {
   };
   onMount(toBottom);
   // 新的项、流式输出、进度：在底部时跟着滚
-  createEffect(on(() => [props.s.items.length, props.s.delta?.text, Object.keys(props.s.progress).length, props.s.id], () => queueMicrotask(toBottom)));
+  // 看最后一项的 id 而不是项数：到了 MAX_ITEMS 之后来一项丢一项，项数不变
+  createEffect(on(() => [props.s.items.at(-1)?.id, props.s.delta?.text, Object.keys(props.s.progress).length, props.s.id], () => queueMicrotask(toBottom)));
   createEffect(on(() => props.s.id, () => (stick = true)));
 
   // 段按 key 画（字符串）：组往后加步、项更新时组件留着，展开的状态不丢

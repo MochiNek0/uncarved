@@ -87,15 +87,17 @@ export function Trace(props: { app: App; s: SessionState }) {
   let follow = true;
 
   const visible = createMemo(() => (t()?.steps ?? []).filter((x) => matches(x, filter(), query())));
-  const turns = createMemo(() => {
-    const out: { turn: number; steps: Step[] }[] = [];
+  // 按轮次号画（数字作 key）：来一步时已有的轮次留着，不整个列表重建
+  const byTurn = createMemo(() => {
+    const out = new Map<number, Step[]>();
     for (const x of visible()) {
-      const last = out.at(-1);
-      if (last && last.turn === x.turn) last.steps.push(x);
-      else out.push({ turn: x.turn, steps: [x] });
+      const list = out.get(x.turn);
+      if (list) list.push(x);
+      else out.set(x.turn, [x]);
     }
     return out;
   });
+  const turns = createMemo(() => [...byTurn().keys()]);
   const totals = createMemo(() => {
     const steps = t()?.steps ?? [];
     const req = steps.filter((x) => x.kind === "request");
@@ -174,13 +176,13 @@ export function Trace(props: { app: App; s: SessionState }) {
             <div class="trace-note t-dim">No steps match.</div>
           </Show>
           <For each={turns()}>
-            {(g) => (
+            {(turn) => (
               <section class="trace-turn">
                 <div class="trace-turn-head">
-                  <span>{g.turn === 0 ? "Before the first message" : `Turn ${g.turn}`}</span>
-                  <span class="t-dim">{turnSummary(g.steps)}</span>
+                  <span>{turn === 0 ? "Before the first message" : `Turn ${turn}`}</span>
+                  <span class="t-dim">{turnSummary(byTurn().get(turn) ?? [])}</span>
                 </div>
-                <For each={g.steps}>
+                <For each={byTurn().get(turn) ?? []}>
                   {(x) => (
                     <div class={`trace-row ${x.parent ? "child" : ""} ${t()?.selected === x.id ? "selected" : ""} ${PROBLEM.has(x.state ?? "") ? "problem" : ""}`} data-step={x.id} onClick={() => select(x.id)}>
                       <span class="time t-dim">{clock(x.at)}</span>
