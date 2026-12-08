@@ -1,10 +1,12 @@
 // 一个会话的对话：Item 一项一项画出来（desktop.md 4.2），最后是正在流式输出的文字。
-// 工具和插件事件是卡片：标题行是调用和结果，下面是块；默认折叠，正在跑、等审批、出错的展开（4.3）。
+// 连着的工具调用、思考、插件事件收成一组（steps.ts）：一行摘要，点开一行一步，不带框；正在跑时摘要下面是当前那一步。
+// 要人看的工具项不收进组：出错、被拒的是一行红字（点开看问题），等审批、有 diff 的是卡片：标题行是调用和结果，下面是块（4.3）。
 
-import { createEffect, createSignal, For, type JSX, Match, on, onMount, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, type JSX, Match, on, onMount, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { renderMarkdown } from "../markdown.ts";
 import type { Item } from "../protocol.ts";
+import { type Segment, segments, summary } from "../steps.ts";
 import type { SessionState } from "../store.ts";
 import { Blocks, Files } from "./Blocks.tsx";
 import { I } from "./icons.tsx";
@@ -29,6 +31,10 @@ export function Conversation(props: { app: App; s: SessionState }) {
   // 新的项、流式输出、进度：在底部时跟着滚
   createEffect(on(() => [props.s.items.length, props.s.delta?.text, Object.keys(props.s.progress).length, props.s.id], () => queueMicrotask(toBottom)));
   createEffect(on(() => props.s.id, () => (stick = true)));
+
+  // 段按 key 画（字符串）：组往后加步、项更新时组件留着，展开的状态不丢
+  const segs = createMemo(() => segments(props.s.items, !!props.s.busy));
+  const byKey = createMemo(() => new Map(segs().map((g) => [g.key, g])));
 
   const [loading, setLoading] = createSignal(false);
   const earlier = async () => {
@@ -56,7 +62,9 @@ export function Conversation(props: { app: App; s: SessionState }) {
             <I.busy spin /> Loading the conversation
           </div>
         </Show>
-        <For each={props.s.items}>{(item) => <ItemView app={props.app} s={props.s} item={item} />}</For>
+        <For each={segs().map((g) => g.key)}>
+          {(key) => <Show when={byKey().get(key)}>{(g) => <SegmentView app={props.app} s={props.s} seg={g()} />}</Show>}
+        </For>
         <Show when={props.s.delta}>
           {(d) => (
             <Show when={d().kind === "text"} fallback={<div class="thinking live">{d().text}</div>}>
@@ -111,7 +119,53 @@ function SystemPrompt(props: { item: Extract<Item, { kind: "system" }> }) {
   );
 }
 
-function ItemView(props: { app: App; s: SessionState; item: Item }) {
+function SegmentView(props: { app: App; s: SessionState; seg: Segment }) {
+  return (
+    <Show when={"steps" in props.seg && props.seg} fallback={<ItemView app={props.app} s={props.s} item={(props.seg as { item: Item }).item} row={failed((props.seg as { item: Item }).item)} />}>
+      {(g) => <Steps app={props.app} s={props.s} steps={g().steps} live={g().live} />}
+    </Show>
+  );
+}
+
+/** 出错、被拒的一步不在组里，但也不是卡片：和正文一样的一行红字，点开看具体的问题 */
+const failed = (i: Item) => i.kind === "tool" && (i.state === "error" || i.state === "denied");
+
+/** 一组过程：平时一行摘要；正在跑时摘要转圈、下面是最后一步；点开是一行一步 */
+function Steps(props: { app: App; s: SessionState; steps: Item[]; live: boolean }) {
+  const [open, setOpen] = createSignal(false);
+  const sum = createMemo(() => summary(props.steps));
+  const last = () => props.steps[props.steps.length - 1];
+  return (
+    <div class={`steps ${open() ? "open" : ""} ${props.live ? "live" : ""}`}>
+      <button class="steps-head" aria-expanded={open()} onClick={() => setOpen(!open())}>
+        <Show when={props.live} fallback={<I.collapsed size={13} class="chev" />}>
+          <I.busy size={13} spin />
+        </Show>
+        <span class="steps-label">{sum().label}</span>
+        <span class="steps-detail">{sum().detail}</span>
+      </button>
+      <Show
+        when={open()}
+        fallback={
+          <Show when={props.live && last()?.kind === "tool" && last()}>
+            {(i) => (
+              <div class="steps-body">
+                <ItemView app={props.app} s={props.s} item={i()} row />
+              </div>
+            )}
+          </Show>
+        }
+      >
+        <div class="steps-body">
+          <Index each={props.steps}>{(i) => <ItemView app={props.app} s={props.s} item={i()} row />}</Index>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+/** row：在一组过程里，画成没有框的一行 */
+function ItemView(props: { app: App; s: SessionState; item: Item; row?: boolean }) {
   return (
     <Switch>
       <Match when={kind(props.item, "user")}>
@@ -134,8 +188,8 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
         )}
       </Match>
       <Match when={kind(props.item, "system")}>{(i) => <SystemPrompt item={i()} />}</Match>
-      <Match when={kind(props.item, "tool")}>{(i) => <ToolCard app={props.app} s={props.s} item={i()} />}</Match>
-      <Match when={kind(props.item, "event")}>{(i) => <EventCard app={props.app} s={props.s} item={i()} />}</Match>
+      <Match when={kind(props.item, "tool")}>{(i) => <ToolCard app={props.app} s={props.s} item={i()} row={props.row} />}</Match>
+      <Match when={kind(props.item, "event")}>{(i) => <EventCard app={props.app} s={props.s} item={i()} row={props.row} />}</Match>
       <Match when={kind(props.item, "print")}>
         {(i) => (
           <div class="print">
@@ -171,8 +225,9 @@ function StateIcon(props: { state: string }) {
   );
 }
 
-function ToolCard(props: { app: App; s: SessionState; item: Of<"tool"> }) {
-  const opensItself = () => props.item.state === "running" || props.item.state === "awaiting" || props.item.state === "error";
+function ToolCard(props: { app: App; s: SessionState; item: Of<"tool">; row?: boolean }) {
+  // 一组里的一行只在点了时展开：正在跑的那一步不把输出摊开
+  const opensItself = () => !props.row && (props.item.state === "running" || props.item.state === "awaiting" || props.item.state === "error");
   /** 用户点过就照用户的，否则按状态 */
   const [chosen, setChosen] = createSignal<boolean | undefined>(undefined);
   const open = () => chosen() ?? opensItself();
@@ -184,7 +239,7 @@ function ToolCard(props: { app: App; s: SessionState; item: Of<"tool"> }) {
   });
   const card = () => full()?.card ?? props.item.card;
   return (
-    <div class={`card tool st-${props.item.state}`}>
+    <div class={`card tool st-${props.item.state} ${props.row ? "row" : ""}`}>
       <div class="card-head" onClick={() => setChosen(!open())}>
         <span class="icon">
           <StateIcon state={props.item.state} />
@@ -207,7 +262,8 @@ function ToolCard(props: { app: App; s: SessionState; item: Of<"tool"> }) {
             </button>
           )}
         </Show>
-        <Show when={props.item.result !== undefined}>
+        {/* 一行里成功了就不写结果（"Exit code 0"、文件第一行）：没出事不用看 */}
+        <Show when={props.item.result !== undefined && !(props.row && props.item.state === "done")}>
           <span class="result">
             <Txt t={props.item.result} />
           </span>
@@ -233,7 +289,7 @@ function ToolCard(props: { app: App; s: SessionState; item: Of<"tool"> }) {
   );
 }
 
-function EventCard(props: { app: App; s: SessionState; item: Of<"event"> }) {
+function EventCard(props: { app: App; s: SessionState; item: Of<"event">; row?: boolean }) {
   const [open, setOpen] = createSignal(false);
   const full = () => props.s.details[props.item.id];
   const card = () => full()?.card ?? props.item.card;
@@ -244,7 +300,7 @@ function EventCard(props: { app: App; s: SessionState; item: Of<"event"> }) {
     if (open() && props.item.more) void props.app.details(props.s.id, props.item.id);
   };
   return (
-    <div class="card event">
+    <div class={`card event ${props.row ? "row" : ""}`}>
       <div class="card-head" onClick={toggle}>
         <span class="icon">
           <I.event />

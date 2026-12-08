@@ -102,11 +102,23 @@ export function Shell(props: { app: App; host: Host }) {
           {(s) => (
             <>
               <Header app={a} s={s()} side={side} />
-              <Show when={s().view === "trace"} fallback={<Conversation app={a} s={s()} />}>
-                <Trace app={a} s={s()} />
-              </Show>
-              <Show when={!s().watch && s().view !== "trace"}>
-                <Composer app={a} s={s()} files={props.host.files} />
+              {/* 刚开的空会话：和没开会话时一样，问句和输入框在中间，不是一大片空白 */}
+              <Show
+                when={blank(s())}
+                fallback={
+                  <>
+                    <Show when={s().view === "trace"} fallback={<Conversation app={a} s={s()} />}>
+                      <Trace app={a} s={s()} />
+                    </Show>
+                    <Show when={!s().watch && s().view !== "trace"}>
+                      <Composer app={a} s={s()} files={props.host.files} />
+                    </Show>
+                  </>
+                }
+              >
+                <Stage cwd={st.workspaces[s().ws]?.cwd ?? ""}>
+                  <Composer app={a} s={s()} files={props.host.files} />
+                </Stage>
               </Show>
             </>
           )}
@@ -223,13 +235,25 @@ function Failure(props: { app: App; ws: string; w: WorkspaceState }) {
   );
 }
 
-/** 选中了工作区、没有打开的会话：直接打字就在这里开一个新的 */
-function Empty(props: { app: App; w: WorkspaceState; files?: Files }) {
-  // 照 deepseek-harness：标志、问句和输入框一起在中间
+/** 会话里还什么都没有：没在加载、没在跑、没有更早的项，看的是对话 */
+const blank = (s: SessionState) =>
+  !s.loading && !s.watch && !s.more && !s.busy && !s.delta && s.view !== "trace" && s.items.length === 0 && s.queued.length === 0;
+
+/** 照 deepseek-harness：标志、问句和输入框一起在中间 */
+function Stage(props: { cwd: string; children: JSX.Element }) {
   return (
     <div class="stage">
       <img class="logo" src={mascot} alt="" />
-      <p class="stage-ask">What should jade do in {baseName(props.w.cwd)}?</p>
+      <p class="stage-ask">What should jade do in {baseName(props.cwd)}?</p>
+      {props.children}
+    </div>
+  );
+}
+
+/** 选中了工作区、没有打开的会话：直接打字就在这里开一个新的 */
+function Empty(props: { app: App; w: WorkspaceState; files?: Files }) {
+  return (
+    <Stage cwd={props.w.cwd}>
       <Show
         when={props.w.process !== "starting"}
         fallback={
@@ -240,7 +264,7 @@ function Empty(props: { app: App; w: WorkspaceState; files?: Files }) {
       >
         <Composer app={props.app} files={props.files} />
       </Show>
-    </div>
+    </Stage>
   );
 }
 

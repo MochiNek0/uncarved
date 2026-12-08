@@ -14,6 +14,8 @@ const JOB_TAIL = 4000;
 const MAX_JOB_OUTPUT = 100_000;
 /** 后台任务的输出攒这么久发一次 */
 const JOB_FLUSH_MS = 100;
+/** 窗口里有自己控件的状态段：不发。权限模式在输入框下面有菜单，状态栏上再写一遍（还是警告的黄色）像出了问题 */
+const WINDOW_SHOWS = new Set(["jade/modes"]);
 
 type Level = "info" | "warning" | "error";
 
@@ -204,7 +206,9 @@ export class DesktopUI {
       if (!gone) this.#notify(method, { session, ...params });
     };
     return {
-      status: (text) => send("status", { plugin, ...(text !== undefined ? { segment: segment(text) } : {}) }),
+      status: (text) => {
+        if (!WINDOW_SHOWS.has(plugin)) send("status", { plugin, ...(text !== undefined ? { segment: segment(text) } : {}) });
+      },
       panel: (text) => send("panel", { plugin, ...(text !== undefined ? { text: clean(text) } : {}) }),
       draft: {
         text: () => this.draftText(session),

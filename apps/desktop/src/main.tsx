@@ -9,6 +9,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { createEffect, createRoot } from "solid-js";
 import { render } from "solid-js/web";
 import { createApp, type Storage } from "./app.ts";
+import { autoHideScrollbars } from "./scrollbars.ts";
 import { tauriSpawn } from "./tauri.ts";
 import { base64 } from "./ui/Composer.tsx";
 import { type Host, Shell } from "./ui/Shell.tsx";
@@ -16,6 +17,7 @@ import { lockWheelAxis } from "./wheel.ts";
 import "./styles.css";
 
 lockWheelAxis();
+autoHideScrollbars();
 
 const FOLDERS = "jade.folders";
 /** 6a 只记一个文件夹：第一次启动时接过来 */

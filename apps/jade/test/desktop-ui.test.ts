@@ -98,6 +98,12 @@ test("notices before the app connects are sent once it does; styles survive and 
   expect(own.draft!.text()).toBe("changed in the app");
   own.dispose();
   expect(sent.slice(-2).map((m) => m.method)).toEqual(["status", "panel"]);
+
+  // 权限模式在窗口里有自己的菜单：它的状态段不发
+  const modes = u.session!({ session: "s", plugin: "jade/modes" })!;
+  const before = sent.length;
+  modes.status!("auto (shift+tab)");
+  expect(sent.length).toBe(before);
 });
 
 test("a background job sends its tail and keeps the full output for job/output; it can be stopped", async () => {
