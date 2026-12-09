@@ -315,7 +315,7 @@ function TopBar(props: { side: Side; children?: JSX.Element }) {
   );
 }
 
-/** 标题栏里的会话标题最多这么多字，完整的在提示里 */
+/** 子 Agent 的标题栏里父会话的标题最多这么多字，完整的在提示里 */
 const TITLE_CHARS = 10;
 const short = (t: string) => {
   const chars = [...t];
@@ -380,7 +380,7 @@ function Header(props: { app: App; s: SessionState; side: Side; changes: Side })
         fallback={
           <>
             <span class="title-text" title={titleOf(props.s.id)} data-tauri-drag-region>
-              {short(titleOf(props.s.id))}
+              {titleOf(props.s.id)}
             </span>
             <span class="t-dim where" data-tauri-drag-region>
               {baseName(st.workspaces[props.s.ws]?.cwd ?? "")}

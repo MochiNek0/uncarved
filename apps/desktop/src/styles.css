@@ -397,17 +397,14 @@ code {
   border: none;
   background: none;
   padding: 0 4px;
-  visibility: hidden;
 }
-.session:hover .close {
-  visibility: visible;
-}
+/* 会话一行右边的按钮（复制 id、删除、关闭）平时不占地方：指上去时代替时间出现，标题能用满一行 */
 .session .icon-button {
-  visibility: hidden;
+  display: none;
   padding: 0 2px;
 }
 .session:hover .icon-button {
-  visibility: visible;
+  display: inline-flex;
 }
 
 main {
@@ -426,12 +423,13 @@ header.title {
   font-weight: 500;
   white-space: nowrap;
 }
+/* 标题放得下就全写，放不下省略（完整的在提示里）；后面是文件夹名 */
 header.title .title-text {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+  max-width: 50%;
 }
-/* 标题最多 10 个字（Shell.tsx 的 TITLE_CHARS），后面是文件夹名 */
 header.title .where {
   margin-left: 4px;
   padding-left: 12px;
@@ -846,10 +844,13 @@ header.title .back {
   font-family: var(--mono);
   font-size: var(--text-sm);
 }
+/* 调用行和结果挤不下时先省略结果（出错的原因很长，展开看完整的），调用至少留一大半 */
 .card-head .call {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 65%;
 }
 .card-head .result {
   margin-left: auto;
@@ -1001,6 +1002,10 @@ header.title .back {
 }
 .column > .card.row {
   margin-left: -8px;
+}
+/* 连着的几行工具调用（改了文件、出错的，不收进组）：挨近一点，像一组 */
+.column > .card.row + .card.row {
+  margin-top: -8px;
 }
 .card.row .progress {
   /* 对齐这一行的文字：左边距 8 + 图标 15 + 间距 8 */
@@ -4235,30 +4240,46 @@ button.brand-home {
 .reply {
   position: relative;
 }
+/* "复制"浮在回复下面，不占地方：平时看不见的按钮不该在每条回复后面留一块空白 */
 .reply-actions {
+  position: absolute;
+  top: 100%;
+  left: -6px;
+  z-index: 1;
   display: flex;
   justify-content: flex-start;
   height: 26px;
-  margin-top: -4px;
+  margin-top: -2px;
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.12s;
 }
 .reply:hover .reply-actions,
 .reply-actions:focus-within {
   opacity: 1;
+  pointer-events: auto;
 }
-/* 用户的消息：气泡下面靠右，指上去才出现 */
+/* 用户的消息：气泡下面靠右，指上去才出现；同样浮着，不占地方 */
+.msg.user {
+  position: relative;
+}
 .msg-actions {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  z-index: 1;
   display: flex;
   justify-content: flex-end;
   height: 26px;
   margin-top: -2px;
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.12s;
 }
 .msg.user:hover .msg-actions,
 .msg-actions:focus-within {
   opacity: 1;
+  pointer-events: auto;
 }
 .msg-actions .icon-button,
 .reply-actions .icon-button {
