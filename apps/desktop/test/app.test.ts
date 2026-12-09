@@ -523,6 +523,67 @@ test("a jade that cannot start, or exits, is reported with its reason", async ()
   expect(v()).toMatchObject({ process: "failed", failure: expect.stringContaining("node: No such file") });
 }, 60_000);
 
+test("without jade the window offers to install it, and starts jade once it is installed or found", async () => {
+  const { cwd, spawn } = await setup([]);
+  let installed = false;
+  const asked: boolean[] = [];
+  let failing = true;
+  const app = createApp(
+    async (where, on) => {
+      if (!installed) throw new Error("jade is not installed, or not on PATH");
+      return spawn(where, on);
+    },
+    {
+      setup: {
+        async status(refresh) {
+          asked.push(refresh);
+          return { jade: installed ? "/bin/jade" : null, node: "v22.18.0", npm: "/bin/npm" };
+        },
+        async install(line) {
+          line("npm error EACCES");
+          if (failing) return 1;
+          line("added 1 package");
+          installed = true;
+          return 0;
+        },
+      },
+    },
+  );
+  await app.boot(undefined, cwd);
+  // 没起 jade，中间是装 jade 的页
+  expect(app.state.setup).toMatchObject({ phase: "missing", node: "v22.18.0", npm: true });
+  expect(app.running()).toEqual([]);
+  expect(app.state.listing).toBeFalsy();
+
+  // npm 失败：留着它的输出，可以再试
+  await app.installJade();
+  expect(app.state.setup).toMatchObject({ phase: "failed", log: ["npm error EACCES"] });
+
+  failing = false;
+  await app.installJade();
+  expect(app.state.setup).toBeUndefined();
+  expect(asked.at(-1)).toBe(true);
+  await until(() => app.running().includes(keyOf(cwd)), "the home jade");
+  expect(app.state.toasts.at(-1)).toMatchObject({ level: "info" });
+  app.shutdown();
+
+  // 在别处装好了：重新检查就起；命令行给的文件夹仍然选中、起它的 jade
+  installed = false;
+  const other = createApp(async (where, on) => (installed ? spawn(where, on) : Promise.reject(new Error("not installed"))), {
+    setup: { status: async () => ({ jade: installed ? "/bin/jade" : null, node: null, npm: null }), install: async () => 1 },
+  });
+  await other.boot(cwd, undefined);
+  expect(other.state.setup).toMatchObject({ phase: "missing", npm: false });
+  expect(other.state.selected).toBe(keyOf(cwd));
+  await other.recheck();
+  expect(other.state.setup).toMatchObject({ phase: "missing" });
+  installed = true;
+  await other.recheck();
+  expect(other.state.setup).toBeUndefined();
+  await until(() => other.state.workspaces[keyOf(cwd)]?.process === "ready", "the folder's jade");
+  other.shutdown();
+}, 60_000);
+
 test("the window is kept out of screen captures only while some jade is using the computer, and not after that jade exits", async () => {
   /** 假的 jade：握手照答，别的请求都说没有这个方法；jade 发给外壳的请求由测试塞进来 */
   const pipes: { send: (m: object) => void; replies: Map<unknown, unknown>; exit: () => void }[] = [];

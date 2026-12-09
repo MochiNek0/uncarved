@@ -13,7 +13,7 @@ import { createApp, type Storage } from "./app.ts";
 import { messages } from "./i18n.ts";
 import { prefs } from "./prefs.ts";
 import { autoHideScrollbars } from "./scrollbars.ts";
-import { tauriSpawn } from "./tauri.ts";
+import { tauriSetup, tauriSpawn } from "./tauri.ts";
 import { base64 } from "./ui/Composer.tsx";
 import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
 import { checkForUpdate } from "./updates.ts";
@@ -49,6 +49,7 @@ const protect = () => invoke<void>("plugin:window|set_content_protected", { labe
 /** 藏起窗口后再等这么久才让 jade 截图 */
 const CONCEAL_SETTLE_MS = 80;
 const app = createApp(tauriSpawn, {
+  setup: tauriSetup,
   storage,
   conceal: async (hide) => {
     computerInUse = hide;
@@ -76,6 +77,7 @@ const MEDIA: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpe
 
 const host: Host = {
   ...(updates ? { updates } : {}),
+  openUrl: (url) => invoke<void>("open_url", { url }),
   async pickFolder() {
     const dir = await open({ directory: true, multiple: false, title: m().addFolder });
     return typeof dir === "string" ? dir : undefined;

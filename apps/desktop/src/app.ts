@@ -26,6 +26,8 @@ const m = messages(
     deleteFolderSessions: (n: number) => `Its ${n === 1 ? "session is" : `${n} sessions are`} deleted for good. The folder and its files are not touched.`,
     deleteFolderEmpty: "It has no sessions; it is only removed from the sidebar. The folder and its files are not touched.",
     deleteFolder: (name: string) => `Delete ${name} from Jade?`,
+    installed: "jade is installed.",
+    installedNotFound: "npm says jade is installed, but it is still not found. Check that npm's global folder is on PATH, then Check again.",
     pluginsAbort: "The plugins changed since this session was last used, and it cannot continue with them.",
     pluginsAsk: "The plugins changed since this session was last used. Continue with the current plugins?",
     continue: "Continue",
@@ -47,6 +49,8 @@ const m = messages(
     deleteFolderSessions: (n) => `它的 ${n} 个会话会被永久删除。文件夹和里面的文件不会动。`,
     deleteFolderEmpty: "它没有会话，只是从侧栏里拿掉。文件夹和里面的文件不会动。",
     deleteFolder: (name) => `从 Jade 里删除 ${name}？`,
+    installed: "jade 装好了。",
+    installedNotFound: "npm 说装好了，但还是找不到 jade。看看 npm 的全局目录在不在 PATH 里，然后点“重新检查”。",
     pluginsAbort: "上次用这个会话之后插件变了，它没法用现在的插件继续。",
     pluginsAsk: "上次用这个会话之后插件变了。要用现在的插件继续吗？",
     continue: "继续",
@@ -79,7 +83,26 @@ export interface AppOptions {
    * resolve 时已经生效；不给时（测试）什么也不做
    */
   conceal?: (on: boolean) => Promise<void>;
+  /** 找 jade、装 jade（窗口里是 Rust 那边的 jade_status、jade_install）。不给时（测试）不查，当 jade 在 */
+  setup?: JadeSetup;
 }
+
+/** 找到的 jade、node（node --version）、npm 的路径；没有的是 null */
+export interface JadeStatus {
+  jade: string | null;
+  node: string | null;
+  npm: string | null;
+}
+
+export interface JadeSetup {
+  /** refresh：先重新算 PATH（用户刚在别处装了 Node、jade） */
+  status(refresh: boolean): Promise<JadeStatus>;
+  /** npm install -g @uncarved/jade：每行输出交给 line，resolve 它的退出码 */
+  install(line: (line: string) => void): Promise<number | null>;
+}
+
+/** 装 jade 的页留着 npm 输出的这么多行 */
+const SETUP_LOG = 200;
 
 export type App = ReturnType<typeof createApp>;
 
@@ -219,6 +242,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     try {
       c = await Connection.start(spawn, cwd, handler(ws, proc));
     } catch (e) {
+      // 多半是找不到 jade（被卸载了之类）：是的话中间换成装 jade 的页
+      if (options.setup && !state.setup) void findJade(false);
       return fail(e);
     }
     void c.exited.then(({ code, stderr }) => {
@@ -345,12 +370,87 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     for (const f of folders) ensureWorkspace(f, true);
     setState("folders", folders.map(keyOf));
     if (home) setState("home", ensureWorkspace(home, false));
+    // 没装 jade：中间是装 jade 的页，装好了再起（findJade）
+    if (options.setup && !(await findJade(false))) {
+      if (first) pin(first);
+      return;
+    }
+    await begin(first);
+  }
+
+  /** 起第一个 jade：命令行给的文件夹，否则加过的第一个文件夹的、用户目录的 */
+  async function begin(first?: string) {
     const ws = first ? undefined : (state.folders[0] ?? state.home);
     // 侧栏等第一次的列表：这之前显示占位
     if (first || ws) setState("listing", true);
     const c = first ? await addFolder(first) : ws ? await connect(ws) : undefined;
     if (!c) setState("listing", false);
     void loadActivity();
+  }
+
+  /**
+   * 找 jade。找不到时 state.setup 是装 jade 的页；之前找不到、这次找到了：收起那一页，起不来过的工作区重新起。
+   * 返回找没找到（问不了时当找到了，照常起，起不来的原因照旧显示在失败页上）
+   */
+  async function findJade(refresh: boolean): Promise<boolean> {
+    let found: JadeStatus;
+    try {
+      found = await options.setup!.status(refresh);
+    } catch {
+      return true;
+    }
+    if (found.jade) {
+      if (!state.setup) return true;
+      // 选中的、用户加的里起不来过的：再起一次
+      const again = Object.keys(state.workspaces).filter((k) => k === state.selected || (state.workspaces[k]!.pinned && state.workspaces[k]!.process === "failed"));
+      setState("setup", undefined);
+      await begin();
+      for (const ws of again) void connect(ws);
+      return true;
+    }
+    setState("setup", { phase: "missing", ...(found.node ? { node: found.node } : {}), npm: !!found.npm, log: state.setup?.log ?? [] });
+    return false;
+  }
+
+  /** 装 jade 的页的"重新检查"：用户在别处装了 Node 或 jade */
+  async function recheck() {
+    if (!state.setup || state.setup.phase === "installing") return;
+    setState("setup", "phase", "checking");
+    await findJade(true);
+  }
+
+  /** 装 jade 的页的"安装"：npm install -g，装好了就起 */
+  async function installJade() {
+    if (!options.setup || !state.setup || state.setup.phase === "installing") return;
+    setState("setup", { ...state.setup, phase: "installing", log: [] });
+    let code: number | null;
+    try {
+      code = await options.setup.install((line) =>
+        update((a) => {
+          if (!a.setup) return;
+          a.setup.log.push(line);
+          if (a.setup.log.length > SETUP_LOG) a.setup.log.splice(0, a.setup.log.length - SETUP_LOG);
+        }),
+      );
+    } catch (e) {
+      update((a) => {
+        if (!a.setup) return;
+        a.setup.log.push(e instanceof Error ? e.message : String(e));
+        a.setup.phase = "failed";
+      });
+      return;
+    }
+    if (code !== 0) {
+      update((a) => void (a.setup && (a.setup.phase = "failed")));
+      return;
+    }
+    if (await findJade(true)) toast(m().installed, "info");
+    else
+      update((a) => {
+        if (!a.setup) return;
+        a.setup.log.push(m().installedNotFound);
+        a.setup.phase = "failed";
+      });
   }
 
   /** 空白页的方块图：每天发了多少条消息，问任意一个起着、能数的 jade（全部目录的） */
@@ -367,6 +467,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /** 加一个文件夹（已经有的就是选中它），起它的 jade */
   async function addFolder(cwd: string) {
+    return connect(pin(cwd));
+  }
+
+  /** 加一个文件夹、选中它，不起 jade */
+  function pin(cwd: string): string {
     const ws = ensureWorkspace(cwd, true);
     update((a) => {
       if (!a.folders.includes(ws)) a.folders.push(ws);
@@ -374,7 +479,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       a.current = undefined;
     });
     storage?.setFolders(state.folders.map((k) => state.workspaces[k]!.cwd));
-    return connect(ws);
+    return ws;
   }
 
   /** 从侧栏拿掉一个文件夹：它开着的会话关掉、jade 结束；索引里还有它的会话时仍会列出来 */
@@ -872,6 +977,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     select,
     showOverview,
     retry,
+    recheck,
+    installJade,
     newSession,
     openSession,
     closeSession,

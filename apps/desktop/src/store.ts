@@ -199,6 +199,20 @@ export interface AppState {
   activity?: Record<string, number>;
   /** 插件的按钮正在做的：插件 → 最近一行进度（plugins/progress） */
   pluginProgress: Record<string, Text>;
+  /** 找不到 jade：中间是装 jade 的页（ui/Setup.tsx），装好、找到了就没有 */
+  setup?: SetupState;
+}
+
+/** 装 jade 的页 */
+export interface SetupState {
+  /** missing：等用户选；checking：在重新找；installing：npm 在装；failed：npm 装失败了 */
+  phase: "missing" | "checking" | "installing" | "failed";
+  /** node --version（v22.18.0），没有 Node 时没有 */
+  node?: string;
+  /** 有没有 npm：有才能在窗口里装 */
+  npm: boolean;
+  /** npm 输出的最后几行 */
+  log: string[];
 }
 
 export type SettingsPage = "general" | "models" | "plugins" | "permissions" | "about";

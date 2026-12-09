@@ -41,7 +41,7 @@
 
 ### 2.3 找 jade
 
-第一版不内置 Node：外壳在 PATH 里找 `jade`（全局 npm 装的那份），用 `jade --version` 检查版本。找不到或太旧时提示怎么装、怎么升级。jade 的升级仍由 `jade/update` 负责，外壳不管。
+第一版不内置 Node：外壳在 PATH 里找 `jade`（全局 npm 装的那份），版本不对由握手的 `protocol` 提示。找不到时窗口中间是装 jade 的页（`src/ui/Setup.tsx`，外壳的 `jade_status`、`jade_install`）：有 Node 22.18 以上和 npm 时一键 `npm install -g @uncarved/jade`，也给出命令自己装；没有 Node 或太旧时指去 Node 的下载页。"重新检查"重算 PATH（Windows 上也读注册表里现在的 PATH），找到了就起 jade。安装包不装 jade：那要用户来选，安装包里没有地方问。jade 的升级仍由 `jade/update` 负责，外壳不管。
 
 ## 3. 握手
 

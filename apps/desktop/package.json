@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc -p tsconfig.json",
+    "installer-art": "bun scripts/installer-art.ts",
     "tauri": "tauri"
   },
   "dependencies": {

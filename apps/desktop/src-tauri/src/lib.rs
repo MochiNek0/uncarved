@@ -9,7 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -78,19 +78,70 @@ fn find(name: &str, path: &OsStr) -> Option<PathBuf> {
     None
 }
 
-/// 找 jade、起 jade 用的 PATH，第一次用时算好。Windows 上就是进程自己的。macOS、Linux 上从 Finder、Dock、桌面启动器打开的程序
+/// 找 jade、起 jade 用的 PATH，第一次用时算好（refresh_search_path 重算）
+static SEARCH_PATH: RwLock<Option<OsString>> = RwLock::new(None);
+
+/// 找 jade、起 jade 用的 PATH。Windows 上就是进程自己的。macOS、Linux 上从 Finder、Dock、桌面启动器打开的程序
 /// 只有系统默认的 PATH（/usr/bin:/bin:/usr/sbin:/sbin），npm 全局装的 jade（/opt/homebrew/bin、~/.nvm/...）和它第一行要的 node
 /// 都不在里面：先问用户的登录 shell 要它的 PATH，再接上进程自己的，最后补几个常见的安装位置
-fn search_path() -> &'static OsString {
-    static PATH: OnceLock<OsString> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let own = std::env::var_os("PATH").unwrap_or_default();
-        if cfg!(windows) {
-            return own;
-        }
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        merge_paths(login_shell_path(), &own, home.as_deref())
-    })
+fn search_path() -> OsString {
+    if let Some(p) = SEARCH_PATH.read().unwrap().as_ref() {
+        return p.clone();
+    }
+    let p = compute_search_path(false);
+    SEARCH_PATH.write().unwrap().get_or_insert(p).clone()
+}
+
+/// 重算 PATH：窗口开着时用户装了 Node、jade 之后（jade_status 的 refresh）
+fn refresh_search_path() -> OsString {
+    let p = compute_search_path(true);
+    *SEARCH_PATH.write().unwrap() = Some(p.clone());
+    p
+}
+
+/// fresh：Windows 上也读注册表里现在的 PATH。进程的 PATH 是启动时从资源管理器拿的，之后装的 Node 加进去的目录不在里面
+fn compute_search_path(fresh: bool) -> OsString {
+    let own = std::env::var_os("PATH").unwrap_or_default();
+    if cfg!(windows) {
+        return if fresh { merge_paths(registry_path(), &own, None) } else { own };
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    merge_paths(login_shell_path(), &own, home.as_deref())
+}
+
+/// 注册表里现在的 PATH（系统的接用户的，%USERPROFILE% 这些已经展开）。没有可用的 API 不引新依赖，问 PowerShell
+#[cfg(windows)]
+fn registry_path() -> Option<OsString> {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')",
+    ])
+    .stdin(Stdio::null())
+    .stderr(Stdio::null());
+    no_window(&mut cmd);
+    let out = cmd.output().ok().filter(|o| o.status.success())?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!path.trim_matches(';').is_empty()).then(|| OsString::from(path))
+}
+
+#[cfg(not(windows))]
+fn registry_path() -> Option<OsString> {
+    None
+}
+
+/// 不要为子进程弹一个控制台窗口（Windows）
+fn no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
 }
 
 /// 常见的、登录 shell 可能没给的安装位置（只留存在的）
@@ -198,12 +249,115 @@ fn jade_command() -> Result<(PathBuf, Vec<String>), String> {
     if let Ok(cmd) = std::env::var("JADE_DESKTOP_JADE") {
         let mut parts = cmd.split_whitespace().map(String::from);
         let program = parts.next().ok_or("JADE_DESKTOP_JADE is empty")?;
-        let found = find(&program, search_path()).ok_or_else(|| format!("cannot find {program} (from JADE_DESKTOP_JADE)"))?;
+        let found = find(&program, &search_path()).ok_or_else(|| format!("cannot find {program} (from JADE_DESKTOP_JADE)"))?;
         return Ok((found, parts.collect()));
     }
-    find("jade", search_path())
+    find("jade", &search_path())
         .map(|p| (p, Vec::new()))
-        .ok_or_else(|| "jade is not installed, or not on PATH. Install it with: npm install -g @uncarved/jade".into())
+        .ok_or_else(|| format!("jade is not installed, or not on PATH. Install it with: npm install -g {JADE_PACKAGE}"))
+}
+
+/// jade 的 npm 包
+const JADE_PACKAGE: &str = "@uncarved/jade";
+
+/// 给前端的：装没装 jade，有没有 Node、npm（没装 jade 时窗口提示怎么装，src/ui/Setup.tsx）
+#[derive(Serialize)]
+struct JadeStatus {
+    /// 找到的 jade
+    jade: Option<String>,
+    /// node --version，例如 v22.18.0
+    node: Option<String>,
+    /// 找到的 npm
+    npm: Option<String>,
+}
+
+/// 跑一次 program args，返回 stdout 的第一行
+fn first_line(program: &Path, args: &[&str], path: &OsStr) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).env("PATH", path).stdin(Stdio::null()).stderr(Stdio::null());
+    no_window(&mut cmd);
+    let out = cmd.output().ok().filter(|o| o.status.success())?;
+    String::from_utf8_lossy(&out.stdout).lines().next().map(|l| l.trim().to_string()).filter(|l| !l.is_empty())
+}
+
+/// npm 全局安装的程序所在的目录：npm prefix -g，Windows 上就是它，别处是它下面的 bin
+fn npm_bin(npm: &Path, path: &OsStr) -> Option<PathBuf> {
+    let prefix = PathBuf::from(first_line(npm, &["prefix", "-g"], path)?);
+    Some(if cfg!(windows) { prefix } else { prefix.join("bin") })
+}
+
+fn status(refresh: bool) -> JadeStatus {
+    let mut path = if refresh { refresh_search_path() } else { search_path() };
+    let npm = find("npm", &path);
+    let mut jade = jade_command().ok().map(|(p, _)| p);
+    // npm 装好了 jade，它的目录却不在 PATH 里（改过 prefix 之类）：把那个目录接到 PATH 前面。
+    // JADE_DESKTOP_JADE 给了就只看它：起的也只会是它
+    if jade.is_none() && std::env::var_os("JADE_DESKTOP_JADE").is_none() {
+        if let Some(dir) = npm.as_deref().and_then(|n| npm_bin(n, &path)) {
+            if let Some(found) = find("jade", dir.as_os_str()) {
+                let mut dirs = vec![dir];
+                dirs.extend(std::env::split_paths(&path));
+                if let Ok(joined) = std::env::join_paths(dirs) {
+                    path = joined;
+                    *SEARCH_PATH.write().unwrap() = Some(path.clone());
+                }
+                jade = Some(found);
+            }
+        }
+    }
+    let node = find("node", &path).and_then(|n| first_line(&n, &["--version"], &path));
+    JadeStatus {
+        jade: jade.map(|p| p.display().to_string()),
+        node,
+        npm: npm.map(|p| p.display().to_string()),
+    }
+}
+
+/// 找 jade、node、npm。refresh：先重算 PATH（用户刚在别处装了什么）
+#[tauri::command]
+async fn jade_status(refresh: bool) -> Result<JadeStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || status(refresh)).await.map_err(|e| e.to_string())
+}
+
+/// 用 npm 全局装 jade（npm install -g @uncarved/jade）。它 stdout、stderr 的每一行、退出码经 on_event 交给前端；装完前端再问 jade_status
+#[tauri::command]
+fn jade_install(on_event: Channel<JadeEvent>) -> Result<(), String> {
+    let path = search_path();
+    let npm = find("npm", &path).ok_or("npm is not installed, or not on PATH")?;
+    let mut cmd = Command::new(&npm);
+    cmd.args(["install", "-g", JADE_PACKAGE, "--no-fund", "--no-audit"])
+        .env("PATH", &path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    no_window(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", npm.display()))?;
+    let readers: Vec<_> = [child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|e| Box::new(e) as _)]
+        .into_iter()
+        .flatten()
+        .map(|pipe| {
+            let tx = on_event.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(pipe);
+                let mut buf = Vec::new();
+                while reader.read_until(b'\n', &mut buf).map(|n| n > 0).unwrap_or(false) {
+                    let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+                    buf.clear();
+                    if !line.is_empty() {
+                        let _ = tx.send(JadeEvent::Line { line });
+                    }
+                }
+            })
+        })
+        .collect();
+    thread::spawn(move || {
+        for r in readers {
+            let _ = r.join();
+        }
+        let code = child.wait().ok().and_then(|s| s.code());
+        let _ = on_event.send(JadeEvent::Exit { code, stderr: String::new() });
+    });
+    Ok(())
 }
 
 fn log_file(app: &AppHandle) -> Option<fs::File> {
@@ -225,13 +379,7 @@ fn jade_start(app: AppHandle, procs: State<'_, Procs>, cwd: String, on_event: Ch
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // 不要为 jade 弹一个控制台窗口
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    no_window(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", program.display()))?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take().ok_or("no stderr")?;
@@ -412,15 +560,18 @@ fn open_file(cwd: String, path: String) -> Result<(), String> {
 /// 桌面版的发布页：更新提示的"下载"只打开这下面的网址（src/updates.ts 的 RELEASES_PAGE）
 const RELEASES_PAGE: &str = "https://github.com/MochiNek0/uncarved/releases/";
 
+/// 没装 Node 时提示去的下载页（src/ui/Setup.tsx 的 NODE_DOWNLOAD）
+const NODE_DOWNLOAD: &str = "https://nodejs.org/en/download";
+
 fn is_release_url(url: &str) -> bool {
     url.strip_prefix(RELEASES_PAGE)
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || "-._/".contains(c)) && !rest.contains(".."))
 }
 
-/// 用默认浏览器打开桌面版的下载页
+/// 用默认浏览器打开桌面版的下载页，或者 Node 的下载页
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
-    if !is_release_url(&url) {
+    if !is_release_url(&url) && url != NODE_DOWNLOAD {
         return Err(format!("not a release page: {url}"));
     }
     let mut cmd = if cfg!(windows) {
@@ -475,7 +626,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Procs::default())
-        .invoke_handler(tauri::generate_handler![jade_start, jade_send, jade_stop, initial_folder, open_file, open_url, read_image])
+        .invoke_handler(tauri::generate_handler![jade_start, jade_send, jade_stop, jade_status, jade_install, initial_folder, open_file, open_url, read_image])
         // 窗口先不显示（tauri.conf.json 的 visible: false），页面加载完再显示：WebView 准备好之前不出现一块白的，
         // 一出现就是 index.html 里的启动画面
         .on_page_load(|webview, payload| {
@@ -518,10 +669,20 @@ mod tests {
         assert_eq!(find("surely-no-such-program-here", &path), None);
         // cargo 一定在 PATH 里，也在算出来的 PATH 里
         assert!(find("cargo", &path).is_some());
-        assert!(find("cargo", search_path()).is_some());
+        assert!(find("cargo", &search_path()).is_some());
         // 带着扩展名的也找得到
         if cfg!(windows) {
             assert!(find("cargo.exe", &path).is_some_and(|p| p.ends_with("cargo.exe")));
+        }
+    }
+
+    /// 重算的 PATH（Windows 上接上注册表里的）照样有进程自己 PATH 里的；找得到 node，也问得出它的版本
+    #[test]
+    fn the_refreshed_path_keeps_the_process_path_and_finds_node() {
+        let fresh = compute_search_path(true);
+        assert!(find("cargo", &fresh).is_some());
+        if let Some(node) = find("node", &fresh) {
+            assert!(first_line(&node, &["--version"], &fresh).is_some_and(|v| v.starts_with('v')));
         }
     }
 

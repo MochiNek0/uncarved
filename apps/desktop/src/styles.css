@@ -3985,3 +3985,73 @@ button.brand-home {
 .reply-actions .icon-button {
   color: var(--fg-dim);
 }
+
+/* ---------- 找不到 jade：装 jade 的页（Setup.tsx） ---------- */
+
+.setup {
+  margin: auto;
+  padding: 24px;
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 4px;
+}
+.setup .logo {
+  width: 72px;
+  height: 72px;
+}
+.setup h2 {
+  margin: 12px 0 4px;
+  font-size: 1.35em;
+  font-weight: 500;
+}
+.setup p {
+  margin: 4px 0;
+}
+.setup-intro {
+  color: var(--fg-dim);
+}
+.setup-wait,
+.setup-failed {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.setup-failed {
+  color: var(--error);
+}
+.setup-log {
+  align-self: stretch;
+  text-align: left;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--bg-code);
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  max-height: 180px;
+  overflow-y: auto;
+  margin: 8px 0 0;
+}
+.setup .row {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  margin-top: 16px;
+}
+.setup-manual {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 20px;
+  color: var(--fg-dim);
+  font-size: var(--text-sm);
+}
+.setup-manual code {
+  background: var(--bg-code);
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  color: var(--fg);
+}

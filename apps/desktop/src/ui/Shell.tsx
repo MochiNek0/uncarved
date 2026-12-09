@@ -1,6 +1,7 @@
 // 窗口的布局（照 deepseek-harness）：左边侧栏是"工作区 → 会话"，底部是设置；中间是对话（或轨迹）和输入框，底下是状态栏。
 // 侧栏可以收起（Ctrl+B）、拖宽窄；窄窗口里它是盖在上面的抽屉。
 // 没选文件夹时中间是活跃度的方块图和最近的文件夹（Overview.tsx）；选中的工作区的 jade 起不来、退出了时说明原因，可以重试。
+// 找不到 jade 时中间是装 jade 的页（Setup.tsx）。
 // 模型和权限模式在输入框下面；子 Agent 的对话是只读的，标题栏上可以回到打开它的会话
 
 import { createEffect, createMemo, createSignal, For, type JSX, Match, on, onCleanup, Show, Switch } from "solid-js";
@@ -16,6 +17,7 @@ import { Review } from "./Review.tsx";
 import { narrow, prefs } from "../prefs.ts";
 import { Settings } from "./Settings.tsx";
 import { Overview } from "./Overview.tsx";
+import { Setup } from "./Setup.tsx";
 import { Jobs } from "./Toolbar.tsx";
 import { Trace } from "./Trace.tsx";
 import { Txt } from "./Txt.tsx";
@@ -129,6 +131,8 @@ export interface Host {
   files?: Files;
   /** 桌面版自己的版本和更新检查（updates.ts）；测试里没有 */
   updates?: Updates;
+  /** 用默认浏览器打开网址（只放行桌面版的发布页和 Node 的下载页）；测试里没有 */
+  openUrl?: (url: string) => Promise<void>;
 }
 
 export interface Updates {
@@ -209,12 +213,15 @@ export function Shell(props: { app: App; host: Host }) {
               fallback={
                 <>
                   <TopBar side={side} />
-                  <Show when={stage()} fallback={<Overview app={a} choose={() => void choose()} />}>
-                    {(w) => (
-                      <Show when={w().process !== "failed"} fallback={<Failure app={a} ws={st.selected!} w={w()} />}>
-                        <Empty app={a} w={w()} files={props.host.files} />
-                      </Show>
-                    )}
+                  {/* 找不到 jade：先装上它 */}
+                  <Show when={!st.setup} fallback={<Setup app={a} setup={st.setup!} {...(props.host.openUrl ? { openUrl: props.host.openUrl } : {})} />}>
+                    <Show when={stage()} fallback={<Overview app={a} choose={() => void choose()} />}>
+                      {(w) => (
+                        <Show when={w().process !== "failed"} fallback={<Failure app={a} ws={st.selected!} w={w()} />}>
+                          <Empty app={a} w={w()} files={props.host.files} />
+                        </Show>
+                      )}
+                    </Show>
                   </Show>
                 </>
               }
