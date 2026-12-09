@@ -3,7 +3,7 @@
 // index.html 里的启动画面在第一次的列表到了之后淡出（最多等 SPLASH_MS）
 
 import { getVersion } from "@tauri-apps/api/app";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { homeDir } from "@tauri-apps/api/path";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -60,8 +60,26 @@ const app = createApp(tauriSpawn, {
 });
 
 const m = messages(
-  { addFolder: "Add a folder", attachImages: "Attach images", images: "Images", newDesktop: (v: string) => `Jade desktop ${v} is available.`, download: "Download" },
-  { addFolder: "添加文件夹", attachImages: "附加图片", images: "图片", newDesktop: (v) => `Jade 桌面版 ${v} 已发布。`, download: "下载" },
+  {
+    addFolder: "Add a folder",
+    attachImages: "Attach images",
+    images: "Images",
+    newDesktop: (v: string) => `Jade desktop ${v} is available.`,
+    download: "Download",
+    readyDesktop: (v: string) => `Jade desktop ${v} is ready. It installs when you quit.`,
+    restart: "Restart now",
+    installFailed: (why: string) => `Couldn't install the update: ${why}`,
+  },
+  {
+    addFolder: "添加文件夹",
+    attachImages: "附加图片",
+    images: "图片",
+    newDesktop: (v) => `Jade 桌面版 ${v} 已发布。`,
+    download: "下载",
+    readyDesktop: (v) => `Jade 桌面版 ${v} 已下载，退出时安装。`,
+    restart: "立即重启",
+    installFailed: (why) => `更新没装上：${why}`,
+  },
 );
 
 const version = await getVersion().catch(() => undefined);
@@ -70,6 +88,12 @@ const updates: Updates | undefined = version
       version,
       check: (force) => checkForUpdate({ current: version, ...(force ? { force } : {}) }),
       open: (url) => invoke<void>("open_url", { url }),
+      download(v, onProgress) {
+        const progress = new Channel<{ downloaded: number; total?: number | null }>();
+        progress.onmessage = (p) => onProgress?.(p.total ? Math.min(1, p.downloaded / p.total) : undefined);
+        return invoke<void>("update_download", { version: v, onProgress: progress });
+      },
+      install: () => invoke<void>("update_install"),
     }
   : undefined;
 
@@ -149,6 +173,17 @@ if (updates && prefs.checkUpdates() && !import.meta.env.DEV)
   setTimeout(() => {
     void updates
       .check()
-      .then((r) => r && app.toast(m().newDesktop(r.version), "info", { label: m().download, url: r.url }))
+      .then(async (r) => {
+        if (!r) return;
+        // 后台下载、验好签名，提示可以马上重启；下不了（这个发布没有这个系统的更新包、断网）就照旧给下载页
+        try {
+          await updates.download(r.version);
+        } catch {
+          app.toast(m().newDesktop(r.version), "info", { label: m().download, url: r.url });
+          return;
+        }
+        const restart = () => void updates.install().catch((e: unknown) => app.toast(m().installFailed(e instanceof Error ? e.message : String(e))));
+        app.toast(m().readyDesktop(r.version), "info", { label: m().restart, run: restart });
+      })
       .catch(() => {});
   }, UPDATE_DELAY_MS);

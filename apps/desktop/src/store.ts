@@ -118,8 +118,8 @@ export interface Toast {
   level: string;
   /** UI.notice 的 id：同一个 id 原地改写 */
   id?: string;
-  /** 带一个打开网页的按钮（桌面版有新版本时的下载页）；有它的提示留得久一些 */
-  link?: { label: string; url: string };
+  /** 带一个按钮：打开网页（桌面版的下载页）或者做一件事（重启并更新）；有它的提示留得久一些 */
+  link?: { label: string; url?: string; run?: () => void };
 }
 
 export interface Job {

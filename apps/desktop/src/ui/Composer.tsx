@@ -12,6 +12,7 @@ import type { SessionState } from "../store.ts";
 import { I } from "./icons.tsx";
 import { ModelPicker, ModeMenu } from "./Toolbar.tsx";
 import { Txt } from "./Txt.tsx";
+import { viewImage } from "./Viewer.tsx";
 
 const m = messages(
   {
@@ -375,7 +376,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
             <For each={images()}>
               {(img, i) => (
                 <div class="attachment" title={img.name}>
-                  <img src={img.url} alt={img.name} />
+                  <img src={img.url} alt={img.name} onClick={() => viewImage(img.url, img.name)} />
                   <button class="icon-button remove" title={m().remove} onClick={() => removeImage(i())}>
                     <I.close size={13} />
                   </button>

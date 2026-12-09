@@ -18,6 +18,8 @@ use tauri::ipc::Channel;
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, RunEvent, State};
 
+mod update;
+
 /// 关掉 stdin 之后等 jade 自己退出这么久，过了就结束它
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// jade 退出时带给前端的 stderr 末尾行数：启动就失败时要告诉用户为什么
@@ -625,8 +627,22 @@ pub fn run() {
     });
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Procs::default())
-        .invoke_handler(tauri::generate_handler![jade_start, jade_send, jade_stop, jade_status, jade_install, initial_folder, open_file, open_url, read_image])
+        .manage(update::Pending::default())
+        .invoke_handler(tauri::generate_handler![
+            jade_start,
+            jade_send,
+            jade_stop,
+            jade_status,
+            jade_install,
+            initial_folder,
+            open_file,
+            open_url,
+            read_image,
+            update::update_download,
+            update::update_install
+        ])
         // 窗口先不显示（tauri.conf.json 的 visible: false），页面加载完再显示：WebView 准备好之前不出现一块白的，
         // 一出现就是 index.html 里的启动画面
         .on_page_load(|webview, payload| {
@@ -637,24 +653,30 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building the jade desktop app");
     app.run(|app, event| {
-        // 窗口关了：让每个 jade 关好它的会话再退出（会话之后还能恢复）
+        // 窗口关了：让每个 jade 关好它的会话再退出（会话之后还能恢复）；下载好的更新这时装
         if let RunEvent::Exit = event {
-            let procs = app.state::<Procs>();
-            let ids: Vec<u32> = procs.map.lock().unwrap().keys().copied().collect();
-            for id in &ids {
-                if let Some(p) = procs.map.lock().unwrap().get_mut(id) {
-                    p.stdin = None;
-                }
-            }
-            // 等一会儿，不等太久
-            for _ in 0..50 {
-                if procs.map.lock().unwrap().is_empty() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
+            stop_jades(app);
+            update::install_on_exit(&app.state::<update::Pending>());
         }
     });
+}
+
+/// 让每个 jade 关好它的会话（关掉 stdin），等它们退出，最多等 5 秒
+fn stop_jades(app: &AppHandle) {
+    let procs = app.state::<Procs>();
+    let ids: Vec<u32> = procs.map.lock().unwrap().keys().copied().collect();
+    for id in &ids {
+        if let Some(p) = procs.map.lock().unwrap().get_mut(id) {
+            p.stdin = None;
+        }
+    }
+    // 等一会儿，不等太久
+    for _ in 0..50 {
+        if procs.map.lock().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[cfg(test)]

@@ -586,7 +586,11 @@ header.title .back {
   border-radius: var(--radius-md);
   overflow-x: auto;
 }
+.md {
+  overflow-wrap: break-word;
+}
 .md :not(pre) > code {
+  overflow-wrap: anywhere;
   background: var(--bg-code);
   padding: 1px 4px;
   border-radius: var(--radius-sm);
@@ -639,6 +643,8 @@ header.title .back {
 .thinking-body.live-body {
   max-height: 120px;
   overflow: hidden;
+  /* 每来一段整个重画：不能拿它当滚动锚点，不然往上看的时候位置跟着跳 */
+  overflow-anchor: none;
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 28px);
   mask-image: linear-gradient(to bottom, transparent 0, #000 28px);
 }
@@ -887,6 +893,7 @@ header.title .back {
   color: var(--warn);
 }
 .progress {
+  overflow-wrap: anywhere;
   /* 对齐卡片头的文字：左边距 12 + 图标 15 + 间距 8 */
   padding: 0 12px 6px 35px;
   color: var(--fg-dim);
@@ -896,9 +903,12 @@ header.title .back {
 .card-body {
   border-top: 1px solid var(--border);
   padding: 8px 12px;
+  min-width: 0;
 }
+/* 展开的内容里没有空格的长串（路径、网址、长命令、堆栈）要折行，不然撑出框：一行的工具调用不裁剪溢出 */
 .card-body .details {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   margin: 0 0 8px;
   color: var(--fg-dim);
 }
@@ -1024,13 +1034,18 @@ header.title .back {
 .b-head {
   display: flex;
   gap: 8px;
+  overflow-wrap: anywhere;
   font-family: var(--mono);
   font-size: var(--text-xs);
   color: var(--fg-dim);
   margin-bottom: 4px;
 }
+.b-head > span:first-child {
+  min-width: 0;
+}
 .b-text {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-family: var(--mono);
   font-size: var(--text-sm);
 }
@@ -1106,11 +1121,14 @@ header.title .back {
 .b-terminal pre {
   margin: 4px 0 0;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   max-height: 400px;
   overflow: auto;
 }
 .b-terminal .cmd {
   color: var(--accent);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .b-image {
   display: block;
@@ -1130,6 +1148,8 @@ header.title .back {
 }
 .b-files .path {
   flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .status {
   width: 1.2em;
@@ -1143,6 +1163,13 @@ header.title .back {
 }
 .s-modified {
   color: var(--warn);
+}
+/* 表格比框宽时在框里横着滚 */
+.b-table,
+.md table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
 }
 .b-table {
   border-collapse: collapse;
@@ -1310,6 +1337,46 @@ header.title .back {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  cursor: zoom-in;
+}
+
+/* 看图（Viewer.tsx）：盖住整个窗口，图片按窗口缩小、不放大，点空白处关 */
+.viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 48px;
+  background: rgb(0 0 0 / 0.72);
+  cursor: zoom-out;
+  animation: viewer-in 0.12s ease-out;
+}
+@keyframes viewer-in {
+  from {
+    opacity: 0;
+  }
+}
+.viewer img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--radius-md);
+  box-shadow: 0 12px 40px rgb(0 0 0 / 0.35);
+  background: var(--bg);
+  cursor: default;
+}
+.viewer .viewer-close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  padding: 6px;
+  border-radius: var(--radius-sm);
+  color: #fff;
+}
+.viewer .viewer-close:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.15);
 }
 .attachment .remove {
   position: absolute;
@@ -1322,13 +1389,17 @@ header.title .back {
   display: flex;
 }
 
+/* 和对话、输入框同一列（.composer：最宽 800、左右 20），底下留出和侧栏的设置一样的空 */
 .statusbar {
   display: flex;
   align-items: center;
   gap: 16px;
   flex: none;
-  height: 32px;
-  padding: 0 16px;
+  height: 44px;
+  width: 100%;
+  max-width: 800px;
+  margin: 0 auto;
+  padding: 0 20px 8px;
   font-size: var(--text-xs);
   color: var(--fg-dim);
   white-space: nowrap;
@@ -1981,6 +2052,11 @@ kbd {
   text-decoration: underline;
   cursor: pointer;
 }
+/* 提示是反色的（深底浅字）：全局 button:hover 的浅色底盖上来，字就看不见了 */
+.toast-link:hover:not(:disabled) {
+  background: none;
+  opacity: 0.75;
+}
 @keyframes toast-in {
   from {
     opacity: 0;
@@ -2495,9 +2571,13 @@ button.primary,
 .session:hover .when {
   display: none;
 }
+/* 设置：和文件夹列表隔一道线，底下留出空，和右边的状态栏同一高度、同一条线上 */
 .sidebar-foot {
   flex: none;
-  height: 32px;
+  height: 44px;
+  margin: -8px -8px 0;
+  padding: 0 8px 8px;
+  border-top: 1px solid var(--border);
   display: flex;
   align-items: center;
 }
@@ -3100,7 +3180,7 @@ dl.meta dd {
     display: none;
   }
   .statusbar {
-    padding: 4px 12px;
+    padding: 0 12px 8px;
   }
   .settings {
     flex-direction: column;

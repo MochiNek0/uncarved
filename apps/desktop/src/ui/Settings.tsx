@@ -52,10 +52,15 @@ const m = messages(
     checking: "Checking…",
     upToDate: "Up to date",
     available: (v: string) => `${v} is available`,
+    update: "Update",
     download: "Download",
+    downloading: (v: string, pct?: number) => `Downloading ${v}…${pct === undefined ? "" : ` ${pct}%`}`,
+    ready: (v: string) => `${v} is downloaded and installs when you quit`,
+    restart: "Restart now",
+    downloadFailed: (why: string) => `Couldn't update: ${why}`,
     checkFailed: (why: string) => `Couldn't check: ${why}`,
-    autoCheck: "Check for updates automatically",
-    autoCheckHint: "Once a day at start. jade itself updates on its own (jade/update); its version is above.",
+    autoCheck: "Update automatically",
+    autoCheckHint: "Checks once a day at start and downloads a new version in the background; it installs when you quit or restart. jade itself updates on its own (jade/update); its version is above.",
   },
   {
     settings: "设置",
@@ -94,10 +99,15 @@ const m = messages(
     checking: "正在检查…",
     upToDate: "已是最新版本",
     available: (v) => `有新版本 ${v}`,
+    update: "更新",
     download: "下载",
+    downloading: (v, pct) => `正在下载 ${v}…${pct === undefined ? "" : ` ${pct}%`}`,
+    ready: (v) => `${v} 已下载，退出时安装`,
+    restart: "立即重启",
+    downloadFailed: (why) => `更新失败：${why}`,
     checkFailed: (why) => `检查失败：${why}`,
-    autoCheck: "自动检查更新",
-    autoCheckHint: "启动时检查，每天最多一次。jade 本身会自己更新（jade/update 插件），版本见上面。",
+    autoCheck: "自动更新",
+    autoCheckHint: "启动时检查，每天最多一次；有新版本就在后台下载，退出或重启时安装。jade 本身会自己更新（jade/update 插件），版本见上面。",
   },
 );
 
@@ -159,19 +169,43 @@ function Row(props: { title: string; hint?: JSX.Element; children: JSX.Element }
   );
 }
 
-/** 关于页里桌面版的版本和"检查更新" */
+/** 关于页里桌面版的版本和"检查更新"：查到新版本可以就地下载（带进度）、重启安装；更新不了时给下载页 */
 function DesktopVersion(props: { updates: Updates }) {
-  type Status = { kind: "idle" } | { kind: "checking" } | { kind: "current" } | { kind: "newer"; release: Release } | { kind: "failed"; why: string };
+  type Status =
+    | { kind: "idle" }
+    | { kind: "checking" }
+    | { kind: "current" }
+    | { kind: "newer"; release: Release }
+    | { kind: "downloading"; release: Release; fraction?: number | undefined }
+    | { kind: "ready"; release: Release }
+    | { kind: "updateFailed"; release: Release; why: string }
+    | { kind: "failed"; why: string };
   const [status, setStatus] = createSignal<Status>({ kind: "idle" });
+  const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
   const check = async () => {
     setStatus({ kind: "checking" });
     try {
       const release = await props.updates.check(true);
       setStatus(release ? { kind: "newer", release } : { kind: "current" });
     } catch (e) {
-      setStatus({ kind: "failed", why: e instanceof Error ? e.message : String(e) });
+      setStatus({ kind: "failed", why: why(e) });
     }
   };
+  const update = async (release: Release) => {
+    setStatus({ kind: "downloading", release });
+    try {
+      await props.updates.download(release.version, (fraction) => setStatus({ kind: "downloading", release, fraction }));
+      setStatus({ kind: "ready", release });
+    } catch (e) {
+      setStatus({ kind: "updateFailed", release, why: why(e) });
+    }
+  };
+  const restart = (release: Release) => props.updates.install().catch((e: unknown) => setStatus({ kind: "updateFailed", release, why: why(e) }));
+  const page = (release: Release) => (
+    <button class="link" onClick={() => void props.updates.open(release.url).catch(() => {})}>
+      {m().download}
+    </button>
+  );
   const hint = () => {
     const s = status();
     if (s.kind === "checking") return m().checking;
@@ -181,17 +215,34 @@ function DesktopVersion(props: { updates: Updates }) {
       return (
         <>
           {m().available(s.release.version)} ·{" "}
-          <button class="link" onClick={() => void props.updates.open(s.release.url).catch(() => {})}>
-            {m().download}
+          <button class="link" onClick={() => void update(s.release)}>
+            {m().update}
           </button>
+        </>
+      );
+    if (s.kind === "downloading") return m().downloading(s.release.version, s.fraction === undefined ? undefined : Math.round(s.fraction * 100));
+    if (s.kind === "ready")
+      return (
+        <>
+          {m().ready(s.release.version)} ·{" "}
+          <button class="link" onClick={() => void restart(s.release)}>
+            {m().restart}
+          </button>
+        </>
+      );
+    if (s.kind === "updateFailed")
+      return (
+        <>
+          {m().downloadFailed(s.why)} · {page(s.release)}
         </>
       );
     return undefined;
   };
+  const busy = () => status().kind === "checking" || status().kind === "downloading";
   return (
     <>
       <Row title={`${m().desktop} ${props.updates.version}`} hint={hint()}>
-        <button class="small" disabled={status().kind === "checking"} onClick={() => void check()}>
+        <button class="small" disabled={busy()} onClick={() => void check()}>
           {m().checkNow}
         </button>
       </Row>

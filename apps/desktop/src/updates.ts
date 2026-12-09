@@ -1,5 +1,6 @@
-// 桌面版自己的更新检查：查 GitHub 上 tag 为 desktop-v* 的发布（内测版是预发布，也算），比现在的新就提示，点了打开下载页。
-// 不在窗口里自动安装（Tauri 的 updater 要签名密钥，内测阶段不做）。jade 本身的更新是 jade/update 插件管的，经 notify 显示成提示。
+// 桌面版自己的更新检查：查 GitHub 上 tag 为 desktop-v* 的发布（内测版是预发布，也算），比现在的新就交给
+// Tauri 一侧（src-tauri/src/update.rs）按版本下载、验签名、装；更新不了时提示里的"下载"打开发布页。
+// jade 本身的更新是 jade/update 插件管的，经 notify 显示成提示。
 // 自动检查每天最多一次，结果记在 localStorage；设置的"关于"里可以关掉，也可以马上查
 
 export const REPO = "MochiNek0/uncarved";

@@ -68,18 +68,32 @@ const m = messages(
   },
 );
 
-/** 离底部这么近算"在看最新的"：新内容到了跟着滚 */
+/** 往下滚到离底部这么近算回到"在看最新的"：新内容到了又跟着滚 */
 const STICK_PX = 80;
 
 export function Conversation(props: { app: App; s: SessionState }) {
   let box!: HTMLDivElement;
   let stick = true;
+  let lastTop = 0;
+  // 往上滚一点就不再跟着滚：以前要离底部 80 px 以上才算，流式输出（思考）时每来一段都把往上滚的一小步拉回底部，
+  // 触摸板、平滑滚动一步只有几十 px，就一直跳。到底了、或者往下滚回离底部 80 px 以内时再跟着
   const onScroll = () => {
-    stick = box.scrollHeight - box.scrollTop - box.clientHeight < STICK_PX;
+    const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+    if (dist <= 2) stick = true;
+    else if (box.scrollTop < lastTop) stick = false;
+    else if (box.scrollTop > lastTop && dist < STICK_PX) stick = true;
+    lastTop = box.scrollTop;
     track();
   };
+  // 滚轮往上一动就停：平滑滚动的第一个 scroll 事件之前也许已经来了一段输出
+  const onWheel = (e: WheelEvent) => {
+    if (e.deltaY < 0) stick = false;
+  };
   const toBottom = () => {
-    if (stick) box.scrollTop = box.scrollHeight;
+    if (stick) {
+      box.scrollTop = box.scrollHeight;
+      lastTop = box.scrollTop;
+    }
   };
   onMount(toBottom);
   // 下面换了更高的东西（ask_user 的问题代替了输入框、输入框长高）：看着最新的时候仍然贴着底
@@ -144,7 +158,7 @@ export function Conversation(props: { app: App; s: SessionState }) {
 
   return (
     <div class="conv-wrap">
-      <div class="conversation" ref={box} onScroll={onScroll} onClick={onCopyCode}>
+      <div class="conversation" ref={box} onScroll={onScroll} onWheel={onWheel} onClick={onCopyCode}>
         <div class="column">
           <Show when={props.s.more}>
             <button class="earlier" disabled={loading()} onClick={earlier}>
@@ -319,7 +333,7 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
         {(i) => (
           <div class="msg user" data-id={i().id}>
             {/* 附件在上、文字气泡在下，都靠右，各自按内容宽：气泡不再被图片撑宽 */}
-            <Show when={i().card}>{(card) => <Blocks blocks={card()} onMore={() => props.app.details(props.s.id, i().id)} />}</Show>
+            <Show when={i().card}>{(card) => <Blocks blocks={card()} onMore={() => props.app.details(props.s.id, i().id)} full={() => props.s.details[i().id]?.card} />}</Show>
             <Show when={i().text}>
               <div class="bubble">{i().text}</div>
               {/* 指上去气泡下面出现"复制"，复制发的原文 */}
@@ -463,7 +477,7 @@ function ToolCard(props: { app: App; s: SessionState; item: Of<"tool">; row?: bo
               <Txt t={full()!.details} />
             </pre>
           </Show>
-          <Show when={card()}>{(c) => <Blocks blocks={c()} onMore={more} />}</Show>
+          <Show when={card()}>{(c) => <Blocks blocks={c()} onMore={more} full={() => full()?.card} />}</Show>
         </div>
       </Show>
     </div>
@@ -497,7 +511,7 @@ function EventCard(props: { app: App; s: SessionState; item: Of<"event">; row?: 
               <Txt t={full()!.details} />
             </pre>
           </Show>
-          <Show when={card()}>{(c) => <Blocks blocks={c()} onMore={() => props.app.details(props.s.id, props.item.id)} />}</Show>
+          <Show when={card()}>{(c) => <Blocks blocks={c()} onMore={() => props.app.details(props.s.id, props.item.id)} full={() => full()?.card} />}</Show>
         </div>
       </Show>
     </div>

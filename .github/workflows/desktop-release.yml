@@ -1,7 +1,9 @@
 name: desktop release
 
 # 桌面版的安装包：Windows（NSIS）、macOS（.app、.dmg，Intel 和 Apple Silicon 一个包）、Linux（.deb、.rpm、.AppImage）。
-# Tauri 不能交叉编译，开发机是 Windows，Mac 和 Linux 的包只能在这里出。产物在每次运行的 Artifacts 里，没有签名、公证。
+# Tauri 不能交叉编译，开发机是 Windows，Mac 和 Linux 的包只能在这里出。产物在每次运行的 Artifacts 里，没有代码签名、公证。
+# 自动更新（tauri-plugin-updater）：每个更新包带一个 .sig，用仓库 secret TAURI_SIGNING_PRIVATE_KEY（和 _PASSWORD）签，
+# 公钥在 tauri.conf.json 的 plugins.updater；发布里多一个 latest.json，窗口按版本取它（src-tauri/src/update.rs）。
 # 只手动触发：Actions 页面选分支运行，或 gh workflow run desktop-release.yml --ref <分支>（流程文件要先在默认分支上）
 # publish 勾上时，三个包都出好后建 GitHub 发布 desktop-v<版本>（版本取 tauri.conf.json 的），标为预发布（内测）：
 # 窗口里的更新检查（src/updates.ts）找的就是 desktop-v* 的发布。同一个 tag 已经有发布时失败，不覆盖
@@ -25,20 +27,29 @@ jobs:
           - name: windows
             os: windows-latest
             args: ""
-            bundle: apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+            bundle: |
+              apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+              apps/desktop/src-tauri/target/release/bundle/nsis/*.exe.sig
+          # 自动更新用的是 macos/ 下的 .app.tar.gz，.dmg 给第一次安装
           - name: macos
             os: macos-latest
             args: --target universal-apple-darwin
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
-            bundle: apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            bundle: |
+              apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+              apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
+              apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
           # 22.04 的 glibc 旧一些，出的包在更多发行版上能跑
           - name: linux
             os: ubuntu-22.04
             args: ""
             bundle: |
               apps/desktop/src-tauri/target/release/bundle/deb/*.deb
+              apps/desktop/src-tauri/target/release/bundle/deb/*.deb.sig
               apps/desktop/src-tauri/target/release/bundle/rpm/*.rpm
+              apps/desktop/src-tauri/target/release/bundle/rpm/*.rpm.sig
               apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
+              apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage.sig
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -58,10 +69,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - run: bun install --frozen-lockfile
-      # beforeBuildCommand 会先 vite build 出前端
+      # beforeBuildCommand 会先 vite build 出前端。tauri.updater.conf.json 打开更新包和签名：
+      # 本地的 tauri build 不带它，没有私钥也能出安装包
       - name: tauri build
         working-directory: apps/desktop
-        run: bunx tauri build ${{ matrix.args }}
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: bunx tauri build --config src-tauri/tauri.updater.conf.json ${{ matrix.args }}
       # 外壳的单元测试（找 jade 的 PATH 等）。要在 tauri build 之后：编译时要有前端的 dist
       - name: cargo test
         working-directory: apps/desktop/src-tauri
@@ -87,6 +102,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(jq -r .version apps/desktop/src-tauri/tauri.conf.json)
+          # 自动更新的清单：每个系统（和安装方式）的更新包的网址和签名。发布的文件名就是产物的文件名
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/desktop-v$version"
+          entry() {
+            local f
+            f=$(find dist -type f -name "$1" | head -n 1)
+            [ -n "$f" ] && [ -f "$f.sig" ] || { echo "no $1 with a .sig" >&2; return 1; }
+            jq -n --arg url "$base/$(basename "$f")" --arg sig "$(cat "$f.sig")" '{url: $url, signature: $sig}'
+          }
+          win=$(entry '*-setup.exe')
+          mac=$(entry '*.app.tar.gz')
+          appimage=$(entry '*.AppImage')
+          deb=$(entry '*.deb')
+          rpm=$(entry '*.rpm')
+          jq -n --arg version "$version" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --argjson win "$win" --argjson mac "$mac" --argjson appimage "$appimage" --argjson deb "$deb" --argjson rpm "$rpm" \
+            '{version: $version, pub_date: $date, platforms: {
+              "windows-x86_64": $win, "windows-x86_64-nsis": $win,
+              "darwin-aarch64": $mac, "darwin-x86_64": $mac, "darwin-aarch64-app": $mac, "darwin-x86_64-app": $mac,
+              "linux-x86_64": $appimage, "linux-x86_64-appimage": $appimage, "linux-x86_64-deb": $deb, "linux-x86_64-rpm": $rpm
+            }}' > dist/latest.json
+          cat dist/latest.json
           # Linux 的产物带着 deb/、rpm/、appimage/ 子目录下载下来，gh 传不了目录：取出所有文件
           mapfile -t files < <(find dist -type f)
           printf '%s\n' "${files[@]}"

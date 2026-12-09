@@ -1,0 +1,93 @@
+// 桌面版自己的更新（tauri-plugin-updater）：窗口里的 src/updates.ts 照旧查 GitHub 上最新的 desktop-v* 发布，
+// 查到了交给这里，从那个发布下载 latest.json 和对应这个系统的安装包，用 tauri.conf.json 里的公钥验签名。
+// 下载完先放着：窗口里点"重启并更新"马上装、重启；没点的话窗口关掉时装（Windows 上 NSIS 被动安装，不重启）。
+// 发布都是预发布，GitHub 的 releases/latest 指不到，所以端点每次按版本拼（desktop-release.yml 传 latest.json）
+
+use std::sync::Mutex;
+
+use serde::Serialize;
+use tauri::ipc::Channel;
+use tauri::{AppHandle, State, Url};
+use tauri_plugin_updater::{Update, UpdaterExt};
+
+/// 发布的下载地址，后面接版本号（同 src/updates.ts 的 REPO、TAG_PREFIX）
+const RELEASE_DOWNLOAD: &str = "https://github.com/MochiNek0/uncarved/releases/download/desktop-v";
+
+/// 下载好、验过签名的更新，等着装
+#[derive(Default)]
+pub struct Pending(Mutex<Option<(Update, Vec<u8>)>>);
+
+#[derive(Clone, Serialize)]
+pub struct DownloadProgress {
+    downloaded: u64,
+    total: Option<u64>,
+}
+
+/// 版本号只能是 1.2.3、1.2.3-beta.1 这样的：它要拼进网址
+fn valid_version(v: &str) -> bool {
+    v.len() <= 64 && v.starts_with(|c: char| c.is_ascii_digit()) && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+fn endpoint(version: &str) -> Result<Url, String> {
+    if !valid_version(version) {
+        return Err(format!("not a version: {version}"));
+    }
+    Url::parse(&format!("{RELEASE_DOWNLOAD}{version}/latest.json")).map_err(|e| e.to_string())
+}
+
+/// 下载 version 这个桌面版、验签名，放着等装。已经下好同一个版本时什么都不做
+#[tauri::command]
+pub async fn update_download(app: AppHandle, pending: State<'_, Pending>, version: String, on_progress: Channel<DownloadProgress>) -> Result<(), String> {
+    if pending.0.lock().unwrap().as_ref().is_some_and(|(u, _)| u.version == version) {
+        return Ok(());
+    }
+    let updater = app.updater_builder().endpoints(vec![endpoint(&version)?]).map_err(|e| e.to_string())?.build().map_err(|e| e.to_string())?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|e| format!("cannot check desktop {version}: {e}"))?
+        .ok_or_else(|| format!("desktop {version} is not newer than this one"))?;
+    let mut downloaded = 0u64;
+    let bytes = update
+        .download(
+            |chunk, total| {
+                downloaded += chunk as u64;
+                let _ = on_progress.send(DownloadProgress { downloaded, total });
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| format!("cannot download desktop {version}: {e}"))?;
+    *pending.0.lock().unwrap() = Some((update, bytes));
+    Ok(())
+}
+
+/// 装下载好的更新并重启。Windows 上安装包接手、这个进程马上退出；别的系统装好后重启
+#[tauri::command]
+pub fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Result<(), String> {
+    let (update, bytes) = pending.0.lock().unwrap().take().ok_or("no update has been downloaded")?;
+    // Windows 上 install 直接 exit(0)，不经过 RunEvent::Exit：先让 jade 关好会话
+    crate::stop_jades(&app);
+    update.install(&bytes).map_err(|e| format!("cannot install desktop {}: {e}", update.version))?;
+    app.restart()
+}
+
+/// 窗口关掉时：下载好了还没装的这时装，装完不重启
+pub fn install_on_exit(pending: &Pending) {
+    let Some((update, bytes)) = pending.0.lock().unwrap().take() else { return };
+    let _ = update.restart_after_install(false).install(&bytes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_is_the_release_of_that_version() {
+        assert_eq!(endpoint("0.2.0").unwrap().as_str(), "https://github.com/MochiNek0/uncarved/releases/download/desktop-v0.2.0/latest.json");
+        assert_eq!(endpoint("0.2.0-beta.1").unwrap().as_str(), "https://github.com/MochiNek0/uncarved/releases/download/desktop-v0.2.0-beta.1/latest.json");
+        for bad in ["", "v1.0.0", "1.0.0/../../x", "1.0.0?x=1", "1.0.0#", "1.0 .0"] {
+            assert!(endpoint(bad).is_err(), "{bad}");
+        }
+    }
+}

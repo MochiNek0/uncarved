@@ -7,6 +7,7 @@ import { messages } from "../i18n.ts";
 import { highlight, langOf, renderMarkdown } from "../markdown.ts";
 import type { CardBlock, FileChange, Text } from "../protocol.ts";
 import { Txt } from "./Txt.tsx";
+import { viewImage } from "./Viewer.tsx";
 
 const m = messages(
   {
@@ -25,15 +26,28 @@ const MAX_DIFF_HIGHLIGHT = 5000;
 type B<T extends CardBlock["type"]> = Extract<CardBlock, { type: T }>;
 const is = <T extends CardBlock["type"]>(b: CardBlock, type: T): B<T> | false => (b.type === type && !(b as { omitted?: boolean }).omitted ? (b as B<T>) : false);
 
-export function Blocks(props: { blocks: readonly CardBlock[]; onMore?: () => void }) {
+/**
+ * full：item/details 取到的完整块（图片是原图）。点图片时先用缩略图打开看图，onMore 去取，取到了换成原图
+ */
+export function Blocks(props: { blocks: readonly CardBlock[]; onMore?: () => void; full?: () => readonly CardBlock[] | undefined }) {
+  const view = (b: B<"image">) => {
+    // 第几张图：完整的块里同一位置的那张就是它的原图
+    const k = props.blocks.filter((x) => x.type === "image").indexOf(b);
+    const original = () => {
+      const img = props.full?.()?.filter((x) => is(x, "image"))[k] as B<"image"> | undefined;
+      return img?.ref ?? b.ref;
+    };
+    viewImage(original, b.alt ?? "");
+    if (!props.full?.()) props.onMore?.();
+  };
   return (
     <div class="blocks">
-      <For each={props.blocks}>{(b) => <Block b={b} onMore={props.onMore} />}</For>
+      <For each={props.blocks}>{(b) => <Block b={b} onMore={props.onMore} onImage={view} />}</For>
     </div>
   );
 }
 
-function Block(props: { b: CardBlock; onMore?: () => void }) {
+function Block(props: { b: CardBlock; onMore?: () => void; onImage: (b: B<"image">) => void }) {
   return (
     <Switch fallback={<Show when={(props.b as { text?: Text }).text !== undefined}><div class="b-text"><Txt t={(props.b as { text?: Text }).text} /></div></Show>}>
       <Match when={(props.b as { omitted?: boolean }).omitted}>
@@ -54,7 +68,7 @@ function Block(props: { b: CardBlock; onMore?: () => void }) {
             alt={b().alt ?? ""}
             // 知道宽高就先占好位置：图片载入后对话不再往下跳
             style={b().width && b().height ? { "aspect-ratio": `${b().width} / ${b().height}` } : undefined}
-            onClick={() => props.onMore?.()}
+            onClick={() => props.onImage(b())}
           />
         )}
       </Match>

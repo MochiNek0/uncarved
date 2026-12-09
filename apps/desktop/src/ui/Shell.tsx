@@ -23,6 +23,7 @@ import { Setup } from "./Setup.tsx";
 import { Jobs } from "./Toolbar.tsx";
 import { Trace } from "./Trace.tsx";
 import { Txt } from "./Txt.tsx";
+import { Viewer } from "./Viewer.tsx";
 import { WindowControls } from "./Window.tsx";
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg），应用图标也是从它画的
 import mascot from "../../../jade/assets/logo.svg";
@@ -145,6 +146,10 @@ export interface Updates {
   check(force?: boolean): Promise<Release | undefined>;
   /** 用浏览器打开下载页（只认发布页下面的网址） */
   open(url: string): Promise<void>;
+  /** 下载这个版本、验签名，放着等装；onProgress 是 0 到 1，不知道总大小时是 undefined */
+  download(version: string, onProgress?: (fraction: number | undefined) => void): Promise<void>;
+  /** 装下载好的那个并重启 */
+  install(): Promise<void>;
 }
 
 
@@ -264,6 +269,7 @@ export function Shell(props: { app: App; host: Host }) {
       </Show>
       <Dialogs app={a} />
       <Toasts app={a} updates={props.host.updates} />
+      <Viewer />
     </div>
   );
 }
@@ -825,13 +831,15 @@ function Toasts(props: { app: App; updates?: Updates | undefined }) {
         {(t) => (
           <div class={`toast ${t.level}`} role={t.level === "error" ? "alert" : "status"} onClick={() => props.app.dismiss(t.key)}>
             <Txt t={t.message} />
-            <Show when={t.link && props.updates ? t.link : undefined}>
+            <Show when={t.link && (t.link.run || props.updates) ? t.link : undefined}>
               {(l) => (
                 <button
                   class="toast-link"
                   onClick={(e) => {
                     e.stopPropagation();
-                    void props.updates!.open(l().url).catch(() => {});
+                    const { run, url } = l();
+                    if (run) run();
+                    else if (url) void props.updates!.open(url).catch(() => {});
                     props.app.dismiss(t.key);
                   }}
                 >
