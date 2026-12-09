@@ -120,6 +120,14 @@ interface Feed {
   traceEarly?: LogEvent[];
   /** 状态栏的用量：速度、缓存命中率、上下文（usage 通知） */
   usage: UsageMeter;
+  /** 整段日志重算的对话项（replayed），记着算的时候日志的最后一个 seq：日志没变时翻页、取展开内容不再读日志重放 */
+  replay?: Replay;
+}
+
+interface Replay {
+  seq: number;
+  items: Item[];
+  details: Items;
 }
 
 /** 外壳的一个标签页：里面的会话会因为 /clear、/resume 换掉 */
@@ -474,6 +482,19 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     watches.delete(id);
   };
 
+  /**
+   * 一个会话的日志整个算成对话项（itemsOf），按日志的最后一个 seq 记在 feed 上：往上翻页、展开旧的项、子 Agent 的对话
+   * 在日志没变时不再读日志、不再重放。来了新事件（seq 变了）就重算；插件清单变了内核会写事件，renderer 换了也跟着重算
+   */
+  const replayed = async (feed: Feed, history: () => Promise<LogEvent[]>, child: boolean): Promise<Replay> => {
+    const seq = feed.lastSeq;
+    if (feed.replay?.seq === seq) return feed.replay;
+    const r = { seq, ...itemsOf(await history(), { cwd, renderers, child, warn: () => {} }) };
+    // 读日志期间又来了事件：算出来的可能比 seq 新，不记
+    if (feed.lastSeq === seq) feed.replay = r;
+    return r;
+  };
+
   /** session/items、item/details 的会话：开着的标签页，或者被 watch 的子会话 */
   const sourceOf = (p: Record<string, unknown>): { feed: Feed; history: () => Promise<LogEvent[]>; child: boolean; session?: Session } => {
     const id = str(p, "session");
@@ -503,6 +524,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       t.traceEarly = undefined;
       t.usage = new UsageMeter();
       t.lastSeq = next.state.lastSeq;
+      t.replay = undefined;
       t.off = listen(t);
       t.closed = false;
       tabs.set(next.id, t);
@@ -785,7 +807,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           }
         }
         const limit = typeof p.limit === "number" && p.limit > 0 ? Math.min(Math.floor(p.limit), MAX_PAGE) : 100;
-        const { items } = itemsOf(await readLog(id), { cwd, renderers, child: true, warn: () => {} });
+        const { items } = await replayed(watches.get(id)!, () => readLog(id), true);
         return { items: items.slice(-limit).map(withThumbs), more: items.length > limit };
       }
       case "session/unwatch": {
@@ -796,7 +818,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const src = sourceOf(p);
         const limit = typeof p.limit === "number" && p.limit > 0 ? Math.min(Math.floor(p.limit), MAX_PAGE) : 100;
         const before = typeof p.before === "number" ? p.before : Infinity;
-        const { items, details } = itemsOf(await src.history(), { cwd, renderers, child: src.child, warn: () => {} });
+        const { items, details } = await replayed(src.feed, src.history, src.child);
         // system 项没有 seq，按它那次请求的 seq 算
         const older = items.filter((i) => ("seq" in i ? i.seq : i.after) < before);
         const page = older.slice(-limit).map(withThumbs);
@@ -835,7 +857,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const id = str(p, "id");
         // 丢了（或者是恢复之前的）：从日志重新算
         const live = src.feed.items.details(id);
-        let found = live ?? itemsOf(await src.history(), { cwd, renderers, child: src.child, warn: () => {} }).details.details(id);
+        let found = live ?? (await replayed(src.feed, src.history, src.child)).details.details(id);
         // 结果里的图片：原图不记着，从日志重新算这一项
         if (found?.images) found = itemsOf(await src.history(), { cwd, renderers, child: src.child, warn: () => {}, originals: true }).details.details(id) ?? found;
         if (found) found = withThumbs(found);
@@ -852,7 +874,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const only = p.path === undefined ? undefined : str(p, "path");
         // 标签页的对话项只认识打开之后的轮次：更早的从日志重新算
         let items = tab.items;
-        if (!items.turnCalls(turn)) items = itemsOf(await tab.s.history(), { cwd, renderers, warn: () => {} }).details;
+        if (!items.turnCalls(turn)) items = (await replayed(tab, () => tab.s.history(), false)).details;
         const calls = items.turnCalls(turn);
         const changes = (await changesOf(tab.s, items, turn))?.changes?.filter((f) => only === undefined || f.path === only) ?? [];
         if (!calls || changes.length === 0) throw new RpcFailure(NO_CHANGES, only === undefined ? `turn ${turn} changed no files` : `turn ${turn} did not change ${only}`);

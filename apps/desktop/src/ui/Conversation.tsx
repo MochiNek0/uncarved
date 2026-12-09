@@ -5,7 +5,7 @@
 import { createEffect, createMemo, createSignal, For, Index, type JSX, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { intlLocale, messages } from "../i18n.ts";
-import { renderMarkdown } from "../markdown.ts";
+import { newStreamed, renderMarkdown, streamMarkdown } from "../markdown.ts";
 import type { CardBlock, Item } from "../protocol.ts";
 import { answersOf, doing, type Segment, segments, summary } from "../steps.ts";
 import type { SessionState } from "../store.ts";
@@ -176,7 +176,7 @@ export function Conversation(props: { app: App; s: SessionState }) {
           <Show when={props.s.delta}>
             {(d) => (
               <Show when={d().kind === "text"} fallback={<LiveThinking text={d().text} />}>
-                <div class="msg assistant md streaming" innerHTML={renderMarkdown(d().text)} />
+                <StreamingMarkdown class="msg assistant md streaming" text={d().text} />
               </Show>
             )}
           </Show>
@@ -228,18 +228,44 @@ function Fold(props: { title: string; children: JSX.Element }) {
   );
 }
 
+/**
+ * 正在流式输出的 markdown：已经结束的块渲染一次、留在页面里，每次只换掉最后两块（markdown.ts 的 streamMarkdown）。
+ * 块直接放在这个元素下面，不包一层：样式里的 .md > :last-child 等要看得到它们
+ */
+function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTMLDivElement) => void; onUpdate?: () => void }) {
+  let el!: HTMLDivElement;
+  const st = newStreamed();
+  /** 上次的最后两块：下次换掉 */
+  let tail: ChildNode[] = [];
+  createEffect(() => {
+    const r = streamMarkdown(st, props.text);
+    if (r.reset) {
+      el.replaceChildren();
+      tail = [];
+    }
+    for (const n of tail) n.remove();
+    if (r.append) el.insertAdjacentHTML("beforeend", r.append);
+    const t = document.createElement("template");
+    t.innerHTML = r.tail;
+    tail = [...t.content.childNodes];
+    el.append(t.content);
+    props.onUpdate?.();
+  });
+  return (
+    <div
+      class={props.class}
+      ref={(e) => {
+        el = e;
+        props.ref?.(e);
+      }}
+    />
+  );
+}
+
 /** 正在流式输出的思考：一出来就有标题（文字闪着光），默认展开，只露最后几行；想完变成上面的 Fold（收起） */
 function LiveThinking(props: { text: string }) {
   const [open, setOpen] = createSignal(true);
   let body: HTMLDivElement | undefined;
-  createEffect(
-    on(
-      () => props.text,
-      () => {
-        if (body) body.scrollTop = body.scrollHeight;
-      },
-    ),
-  );
   return (
     <div class={`thinking live ${open() ? "open" : ""}`}>
       <button class="thinking-head" aria-expanded={open()} onClick={() => setOpen(!open())}>
@@ -247,7 +273,13 @@ function LiveThinking(props: { text: string }) {
         <span class="shimmer">{m().thinking}</span>
       </button>
       <Show when={open()}>
-        <div class="thinking-body live-body md" ref={body} innerHTML={renderMarkdown(props.text)} />
+        <StreamingMarkdown
+          class="thinking-body live-body md"
+          text={props.text}
+          ref={(el) => (body = el)}
+          // 只露最后几行：写进去之后滚到底
+          onUpdate={() => body && (body.scrollTop = body.scrollHeight)}
+        />
       </Show>
     </div>
   );

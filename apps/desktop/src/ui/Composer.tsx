@@ -138,16 +138,21 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
       { defer: true },
     ),
   );
+  /** 现在的草稿键：卸掉时用它，不再读 props.s（会话关掉时外面 <Show> 的 s() 已经读不得，读了抛 "Stale read"，整次更新中断） */
+  let currentKey: string | undefined;
   // 换了会话：先记下原来那个的草稿，再换成这个的；打开会话就能直接打字
   createEffect(
     on(draftKey, (key, prev) => {
       if (prev !== undefined) save(prev);
+      currentKey = key;
       load(key);
       queueMicrotask(() => area?.focus({ preventScroll: true }));
     }),
   );
   // 输入框换了位置（空会话的中间 → 下面）、整个卸掉时：草稿留着
-  onCleanup(() => save(draftKey()));
+  onCleanup(() => {
+    if (currentKey !== undefined) save(currentKey);
+  });
 
   // ---------- "/" 命令 ----------
   const commandQuery = () => /^\/(\S*)$/.exec(text())?.[1];

@@ -278,6 +278,13 @@ describe("jade --desktop", () => {
     // 恢复的会话照样能接着说
     await d.call("session/submit", { session: s, text: "go on" });
     await d.next(() => d.items(s).some((i) => i.kind === "assistant" && i.text === "again <go on>"));
+    // 上面翻页时记下的对话项（按日志的最后一个 seq）不再用：新的一轮在页里
+    await d.turnEnded(s, 3);
+    const now = await d.call("session/items", { session: s, limit: 2 });
+    expect(now.items.map((i: { kind: string; text?: string }) => [i.kind, i.text])).toEqual([
+      ["assistant", "again <go on>"],
+      ["turn", undefined],
+    ]);
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

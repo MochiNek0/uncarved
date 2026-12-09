@@ -679,10 +679,16 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     if (!s) return;
     if (s.watch) return unwatch(id);
     const watched = Object.values(state.sessions).filter((x) => x.watch?.parent === id).map((x) => x.id);
-    update((a) => dropSession(a, id));
-    if (!conns.has(s.ws)) return;
-    for (const child of watched) await request(s.ws, "session/unwatch", { session: child }).catch(() => {});
-    await request(s.ws, "session/close", { session: id }).catch(() => {});
+    const ws = s.ws;
+    // 界面上去掉时出了错（某个组件卸载时抛的）也照样让 jade 关掉它，不留一个窗口里看不见、jade 里还开着的会话
+    try {
+      update((a) => dropSession(a, id));
+    } finally {
+      if (conns.has(ws)) {
+        for (const child of watched) await request(ws, "session/unwatch", { session: child }).catch(() => {});
+        await request(ws, "session/close", { session: id }).catch(() => {});
+      }
+    }
   }
 
   /** 打开子 Agent 的对话（工具项的 child；只读）：最近的一页，之后的经通知来 */

@@ -43,7 +43,8 @@ export class Rpc {
   readonly #pending = new Map<number, Pending>();
   readonly #incoming = new Map<number | string, AbortController>();
   #next = 1;
-  #buf = "";
+  /** 还没收完的一行：分块存着，收到换行时才拼起来（一条大消息分成很多小块到达时不反复复制前面的部分） */
+  #parts: string[] = [];
   #closed: Error | undefined;
   /** 对方发来的不是协议消息的行 */
   onGarbage: ((line: string) => void) | undefined;
@@ -56,12 +57,20 @@ export class Rpc {
 
   /** 喂进对方发来的文本（已按 UTF-8 解码） */
   feed(chunk: string): void {
-    this.#buf += chunk;
-    for (let i = this.#buf.indexOf("\n"); i !== -1; i = this.#buf.indexOf("\n")) {
-      const line = this.#buf.slice(0, i).replace(/\r$/, "");
-      this.#buf = this.#buf.slice(i + 1);
+    // 只在新来的这块里找换行：之前的块里一定没有
+    let start = 0;
+    for (let i = chunk.indexOf("\n"); i !== -1; i = chunk.indexOf("\n", start)) {
+      let line = chunk.slice(start, i);
+      start = i + 1;
+      if (this.#parts.length > 0) {
+        this.#parts.push(line);
+        line = this.#parts.join("");
+        this.#parts = [];
+      }
+      if (line.endsWith("\r")) line = line.slice(0, -1);
       if (line.trim()) this.#receive(line);
     }
+    if (start < chunk.length) this.#parts.push(start === 0 ? chunk : chunk.slice(start));
   }
 
   /** 发请求；signal 中止时发 $/cancel，并以 signal.reason 拒绝 */
