@@ -81,19 +81,25 @@ const INSTALL =
   "reading a video needs ffmpeg (ffprobe and ffmpeg on PATH), which is not installed. Tell the user; it can be installed with `winget install Gyan.FFmpeg` on Windows, `brew install ffmpeg` on macOS or the system's package manager on Linux";
 
 export async function readVideo(full: string, opts: VideoOptions): Promise<VideoResult> {
-  const ffprobe = opts.ffprobe ?? "ffprobe";
-  const ffmpeg = opts.ffmpeg ?? "ffmpeg";
-  let probe: Probe;
   try {
-    const r = await exec([ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", full], opts.signal);
-    if (r.code !== 0) return { content: `ffprobe could not read ${opts.name}: ${r.stderr.trim() || `exit code ${r.code}`}`, isError: true };
-    const parsed = parseProbe(r.stdout.toString("utf8"));
-    if (typeof parsed === "string") return { content: `${opts.name}: ${parsed}`, isError: true };
-    probe = parsed;
+    return await read(full, opts);
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { content: INSTALL, isError: true };
+    // ffprobe、ffmpeg 哪个不在 PATH 里都说怎么装（只装了 ffprobe 的也有）
+    if (e instanceof MissingProgram) return { content: INSTALL, isError: true };
     throw e;
   }
+}
+
+/** exec 启动不了程序（不在 PATH 里） */
+class MissingProgram extends Error {}
+
+async function read(full: string, opts: VideoOptions): Promise<VideoResult> {
+  const ffprobe = opts.ffprobe ?? "ffprobe";
+  const ffmpeg = opts.ffmpeg ?? "ffmpeg";
+  const r = await exec([ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", full], opts.signal);
+  if (r.code !== 0) return { content: `ffprobe could not read ${opts.name}: ${r.stderr.trim() || `exit code ${r.code}`}`, isError: true };
+  const probe = parseProbe(r.stdout.toString("utf8"));
+  if (typeof probe === "string") return { content: `${opts.name}: ${probe}`, isError: true };
 
   // 有的模型把可选参数都填上（"" 和 0）：当没给
   const range = parseRange(opts.from, opts.to, probe.duration);
@@ -118,9 +124,14 @@ export async function readVideo(full: string, opts: VideoOptions): Promise<Video
       return { content: [textBlock(text, opts.origin), { kind: "video", source: { type: "base64", media_type: video.mediaType, data: video.data.toString("base64") }, origin: opts.origin, trust: "untrusted" }] };
     }
     // 压完还太大、压不了：改发帧，说一声
-    return stills(ffmpeg, full, probe, range, DEFAULT_FRAMES, subtitles, { ...opts, note: video });
+    return stills(ffmpeg, full, probe, range, defaultFrames(range), subtitles, { ...opts, note: video });
   }
-  return stills(ffmpeg, full, probe, range, frames ?? Math.min(DEFAULT_FRAMES, Math.max(1, Math.ceil((range.to - range.from) * 2))), subtitles, opts);
+  return stills(ffmpeg, full, probe, range, frames ?? defaultFrames(range), subtitles, opts);
+}
+
+/** 没给 frames 时取几帧：DEFAULT_FRAMES，很短的时间段每秒最多 2 帧 */
+function defaultFrames(range: Range): number {
+  return Math.min(DEFAULT_FRAMES, Math.max(1, Math.ceil((range.to - range.from) * 2)));
 }
 
 /** 抽帧：每帧前面一行写着时间 */
@@ -334,7 +345,9 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 /** 跑一个程序，收下 stdout 的字节和 stderr；signal 中止时结束它。程序不存在时 reject（ENOENT） */
 async function exec(cmd: string[], signal?: AbortSignal): Promise<{ code: number | null; stdout: Buffer; stderr: string }> {
   signal?.throwIfAborted();
-  const proc = await spawn(cmd);
+  const proc = await spawn(cmd).catch((e: unknown) => {
+    throw (e as NodeJS.ErrnoException).code === "ENOENT" ? new MissingProgram(`${cmd[0]} is not on PATH`) : e;
+  });
   const stop = () => proc.kill();
   signal?.addEventListener("abort", stop, { once: true });
   try {

@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { lockFile, ScreenBusy, withScreen } from "../plugins/computer/lock.ts";
+import { bootTime, lockFile, ScreenBusy, withScreen } from "../plugins/computer/lock.ts";
 
 const home = () => mkdtempSync(path.join(tmpdir(), "jade-screen-"));
 const never = new AbortController().signal;
@@ -18,7 +18,7 @@ describe("screen lock", () => {
   test("holds the lock while running and removes it after", async () => {
     const h = home();
     const seen = await withScreen(h, never, () => {}, async () => readFileSync(lockFile(h), "utf8"));
-    expect(seen).toMatch(new RegExp(`^${process.pid} [0-9a-f-]{36}$`));
+    expect(seen).toMatch(new RegExp(`^${process.pid} [0-9a-f-]{36} ${bootTime()}$`));
     expect(existsSync(lockFile(h))).toBe(false);
   });
 
@@ -64,6 +64,22 @@ describe("screen lock", () => {
     const ran = await withScreen(h, never, () => (waited = true), async () => true, 300);
     expect(ran).toBe(true);
     expect(waited).toBe(false);
+  });
+
+  test("takes over a lock written before the last restart, though its process id now belongs to a live process", async () => {
+    const h = home();
+    const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+    try {
+      plant(h, `${other.pid} 00000000-0000-0000-0000-000000000000 ${bootTime() - 3600}`);
+      let waited = false;
+      expect(await withScreen(h, never, () => (waited = true), async () => true, 300)).toBe(true);
+      expect(waited).toBe(false);
+      // 这次开机写的照常等
+      plant(h, `${other.pid} 00000000-0000-0000-0000-000000000000 ${bootTime()}`);
+      expect(await withScreen(h, never, () => {}, async () => true, 300).catch((e) => e)).toBeInstanceOf(ScreenBusy);
+    } finally {
+      other.kill();
+    }
   });
 
   test("takes over a lock left with this process's id by an earlier jade", async () => {

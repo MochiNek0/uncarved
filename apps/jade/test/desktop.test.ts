@@ -60,7 +60,9 @@ async function desktop(script: Step[], childScript: Step[] = [], config?: Record
   await writeFile(path.join(dir, "script.json"), JSON.stringify(script));
   await writeFile(path.join(dir, "child.json"), JSON.stringify(childScript));
 
-  const child = spawn(process.execPath, [BIN, "--desktop"], { cwd, env: { ...process.env, JADE_HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
+  // bun test 自己按 UTC 跑，起的 jade 不设 TZ 时按本机时区：给它同一个时区，按天数的（activity）两边才对得上
+  const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const child = spawn(process.execPath, [BIN, "--desktop"], { cwd, env: { ...process.env, TZ, JADE_HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "";
   child.stderr.on("data", (d) => (stderr += d));
   /** jade 发来的全部消息：回复、通知、请求 */

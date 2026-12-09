@@ -359,6 +359,8 @@ export interface SessionManager {
    * 开着的（这个进程里、别的 jade 里）不删，不在返回值里。只有核心交给前端的会话管理器有
    */
   delete?(sessions: readonly string[]): Promise<string[]>;
+  /** delete 现在能不能用（会话存在插件给的存储里时不能，调了会报错）；没有这个方法时看 delete 在不在 */
+  canDelete?(): boolean;
 }
 
 /** start 开的会话 */

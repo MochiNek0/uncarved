@@ -3,6 +3,7 @@ import { cp, mkdir, readdir, readFile, rename, rm, utimes, writeFile } from "nod
 import path from "node:path";
 import type { Block, ModelResponse, State } from "uncarved";
 import { NO_APPROVAL_REASON, NO_APPROVER_ERROR, ServiceUnavailable, StaleContext } from "../src/index.ts";
+import { bootTime } from "../src/session.ts";
 import { info, world } from "./helpers.ts";
 
 type Step = Omit<ModelResponse, "model">;
@@ -544,7 +545,8 @@ describe("sessions started side by side", () => {
     const s = await host.sessions.open();
     const id = s.id;
     const lock = path.join(w.home, "state", "locks", id.toLowerCase());
-    expect(await readFile(lock, "utf8")).toBe(String(process.pid));
+    const mine = `${process.pid} ${bootTime()}`;
+    expect(await readFile(lock, "utf8")).toBe(mine);
     await host.sessions.close();
     await expect(readFile(lock, "utf8")).rejects.toThrow();
     // 另一个还活着的进程（这里借父进程的号）开着它
@@ -557,12 +559,32 @@ describe("sessions started side by side", () => {
     await gone.exited;
     await writeFile(lock, String(gone.pid));
     const again = await host.sessions.open({ resume: id });
-    expect(await readFile(lock, "utf8")).toBe(String(process.pid));
+    expect(await readFile(lock, "utf8")).toBe(mine);
     // 恢复当前会话：新旧两个会话同时持有，旧的离开时锁还在
     await host.sessions.open({ resume: again.id });
-    expect(await readFile(lock, "utf8")).toBe(String(process.pid));
+    expect(await readFile(lock, "utf8")).toBe(mine);
     await host.close();
     await expect(readFile(lock, "utf8")).rejects.toThrow();
+  });
+
+  test("a lock written before the last restart is taken over even when its process id now belongs to a live process", async () => {
+    const { w, host } = await setup();
+    const id = (await host.sessions.open()).id;
+    await host.sessions.close();
+    const lock = path.join(w.home, "state", "locks", id.toLowerCase());
+    // 父进程还活着，但锁是一小时前开机时写的：那个进程号现在是别的程序
+    await writeFile(lock, `${process.ppid} ${bootTime() - 3600}`);
+    await host.sessions.open({ resume: id });
+    expect(await readFile(lock, "utf8")).toBe(`${process.pid} ${bootTime()}`);
+    await host.sessions.close();
+    // 这次开机写的照常算持有
+    await writeFile(lock, `${process.ppid} ${bootTime()}`);
+    await expect(host.sessions.open({ resume: id })).rejects.toThrow(`open in another jade (process ${process.ppid})`);
+    // delete 也把重启前的锁当作没人持有
+    await writeFile(lock, `${process.ppid} ${bootTime() - 3600}`);
+    expect(await host.sessions.delete!([id])).toEqual([id.toLowerCase()]);
+    await rm(lock, { force: true });
+    await host.close();
   });
 
   test("delete removes closed sessions' logs, and not those open here or in another live jade", async () => {
@@ -572,6 +594,7 @@ describe("sessions started side by side", () => {
     const elsewhere = (await host.sessions.open()).id;
     const open = (await host.sessions.open()).id;
     await writeFile(path.join(w.home, "state", "locks", elsewhere.toLowerCase()), String(process.ppid));
+    expect(host.sessions.canDelete!()).toBe(true);
     expect(await host.sessions.delete!([closed, elsewhere, open])).toEqual([closed.toLowerCase()]);
     await expect(readFile(log(closed), "utf8")).rejects.toThrow();
     expect(await readFile(log(elsewhere), "utf8")).toContain("session.started");
@@ -828,6 +851,9 @@ describe("tools registered after session() returns", () => {
       await w.plugin("bundled", { id: "store", provides: ["store@1"] }, STORE);
       await w.plugin("bundled", { id: "late" }, LATE);
     });
+    // 存储是插件给的：删不了，canDelete 先说
+    expect(host.sessions.canDelete!()).toBe(false);
+    await expect(host.sessions.delete!(["x"])).rejects.toThrow("cannot delete");
     const s = await host.sessions.open();
     g.__late!(tool("fresh"));
     (globalThis as { __failReads?: number }).__failReads = 1;

@@ -1,11 +1,13 @@
 // 屏幕锁：只有一块屏幕，同一时间只让一个 use_computer 调用操作它，不管调用来自哪个会话、哪个 jade 进程。
 // 工具的 concurrency: "exclusive" 只管同一个会话里的调用；这里跨会话、跨进程。
-// 锁文件是 $JADE_HOME/state/locks/computer，里面是持有它的进程号和这次调用的随机标记（"pid token"，和会话锁一样用 wx 新建）。
+// 锁文件是 $JADE_HOME/state/locks/computer，里面是持有它的进程号、这次调用的随机标记和开机时刻（"pid token boot"，和会话锁一样用 wx 新建）。
+// 开机时刻不是这次开机的锁是重启前留下的：进程号可能已经被不相干的程序用上，不看它在不在。
 // 同一个进程里的几个会话靠标记分开：进程号一样，标记不一样。
 // 拿不到时每隔一会儿再试，等到超时报错；持有它的进程已经不在（崩了、被杀）时接过来。
 
 import { randomUUID } from "node:crypto";
 import { mkdir, open as openFile, readFile, rm, stat } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 /** 拿不到锁时等这么久，过了就报错 */
@@ -32,7 +34,7 @@ export async function withScreen<T>(home: string, signal: AbortSignal, onWait: (
   const deadline = Date.now() + waitMs;
   let waited = false;
   const token = randomUUID();
-  const mine = `${process.pid} ${token}`;
+  const mine = `${process.pid} ${token} ${bootTime()}`;
   for (;;) {
     signal.throwIfAborted();
     const holder = await take(file, mine, token);
@@ -93,10 +95,11 @@ async function take(file: string, mine: string, token: string): Promise<"taken" 
 async function holderOf(file: string): Promise<number | undefined | "stale"> {
   const text = (await readFile(file, "utf8").catch(() => undefined))?.trim();
   if (text === undefined) return undefined;
-  const [first = "", token] = text.split(/\s+/);
+  const [first = "", token, boot] = text.split(/\s+/);
   const pid = Number(first);
   if (Number.isInteger(pid) && pid > 0) {
     // 自己的进程号：标记是这个进程里正持有的调用的才算持有；没有标记或标记不认识，是上一个用这个进程号的 jade 留下的
+    if (!sameBoot(boot)) return "stale";
     return (pid === process.pid ? token !== undefined && heldHere.has(token) : alive(pid)) ? pid : "stale";
   }
   const age = await stat(file).then((s) => Date.now() - s.mtimeMs, () => 0);
@@ -125,6 +128,20 @@ async function removeStale(file: string): Promise<boolean> {
   } finally {
     await rm(guard, { force: true }).catch(() => {});
   }
+}
+
+/** 开机时刻（Unix 秒），同 jade 核心的会话锁 */
+export function bootTime(): number {
+  return Math.round(Date.now() / 1000 - os.uptime());
+}
+
+/** 系统时间被调过时算出来的开机时刻会跟着动：差这么多秒以内算同一次开机 */
+const BOOT_SLACK_S = 60;
+
+/** 锁文件里的开机时刻是不是这次开机（没有这一项的旧锁当作是） */
+function sameBoot(written: string | undefined): boolean {
+  const boot = Number(written);
+  return written === undefined || !Number.isFinite(boot) || Math.abs(boot - bootTime()) <= BOOT_SLACK_S;
 }
 
 function alive(pid: number): boolean {

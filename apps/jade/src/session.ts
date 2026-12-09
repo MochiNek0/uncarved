@@ -1,6 +1,7 @@
 // 会话：uncarved Runtime 的创建、恢复、切换（4.2），会话级作用域，afterTurn / send（4.3），兜底关卡（第 7 节）。
 
 import { mkdir, open as openFile, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { JsonlLogStore } from "@uncarved/store-jsonl";
 import {
@@ -591,12 +592,17 @@ export class Sessions implements SessionManager {
     }
   }
 
+  /** delete 能不能用：会话存在插件给的存储（store@1）里时不能 */
+  canDelete(): boolean {
+    return !this.#host.service<HostStore>("store@1", this.#host.core);
+  }
+
   /**
    * 删掉这些会话的日志，连同和它们互相引用的子 Agent 的会话（JsonlLogStore.delete）；返回删掉的会话 ID。
    * 这个进程里开着的、别的 jade 拿着会话锁的那一组不删（不在返回值里）。只有核心自己的日志存储能删
    */
   async delete(sessions: readonly string[]): Promise<string[]> {
-    if (this.#host.service<HostStore>("store@1", this.#host.core)) throw new Error("the session store in use cannot delete sessions");
+    if (!this.canDelete()) throw new Error("the session store in use cannot delete sessions");
     const store = (this.#store ??= this.#defaultStore()) as JsonlLogStore;
     // 等后台的清理做完：两边同时删同一批文件没有意义
     await this.#pruning;
@@ -1158,7 +1164,7 @@ export class Sessions implements SessionManager {
   }
 
   /**
-   * 拿会话锁：文件里是持有它的进程号。别的进程还活着就拒绝；进程已经不在（崩了、被杀）的锁直接接过来。
+   * 拿会话锁：文件里是持有它的进程号和开机时刻。别的进程还活着就拒绝；进程已经不在（崩了、被杀）的锁直接接过来。
    * 同一个进程里的重复打开由 #open、#start 自己挡
    */
   async #lock(id: string): Promise<void> {
@@ -1176,7 +1182,7 @@ export class Sessions implements SessionManager {
       try {
         const f = await openFile(file, "wx");
         try {
-          await f.writeFile(String(process.pid));
+          await f.writeFile(`${process.pid} ${bootTime()}`);
           await f.close();
         } catch (e) {
           await f.close().catch(() => {});
@@ -1235,8 +1241,9 @@ const LOCK_POLL_MS = 50;
 async function lockHolder(file: string): Promise<number | undefined | "stale"> {
   const text = (await readFile(file, "utf8").catch(() => undefined))?.trim();
   if (text === undefined) return undefined;
-  const pid = Number(text);
-  if (text !== "" && Number.isInteger(pid) && pid > 0) return pid !== process.pid && alive(pid) ? pid : "stale";
+  const [first = "", boot] = text.split(/\s+/);
+  const pid = Number(first);
+  if (first !== "" && Number.isInteger(pid) && pid > 0) return pid !== process.pid && sameBoot(boot) && alive(pid) ? pid : "stale";
   const age = await stat(file).then((s) => Date.now() - s.mtimeMs, () => 0);
   return age < LOCK_EMPTY_MS ? undefined : "stale";
 }
@@ -1263,6 +1270,23 @@ async function removeStaleLock(file: string): Promise<boolean> {
   } finally {
     await rm(guard, { force: true }).catch(() => {});
   }
+}
+
+/**
+ * 开机时刻（Unix 秒）。锁文件里和进程号写在一起：崩溃、断电重启后进程号会被不相干的程序用上，
+ * 开机时刻不一样就知道锁是上次开机留下的，不看那个进程号在不在
+ */
+export function bootTime(): number {
+  return Math.round(Date.now() / 1000 - os.uptime());
+}
+
+/** 系统时间被调过时算出来的开机时刻会跟着动：差这么多秒以内算同一次开机 */
+const BOOT_SLACK_S = 60;
+
+/** 锁文件里的开机时刻是不是这次开机（旧格式没有这一项时当作是） */
+function sameBoot(written: string | undefined): boolean {
+  const boot = Number(written);
+  return written === undefined || !Number.isFinite(boot) || Math.abs(boot - bootTime()) <= BOOT_SLACK_S;
 }
 
 /** 进程还在不在（signal 0 只检查，不发信号；没有权限发信号也说明它在） */

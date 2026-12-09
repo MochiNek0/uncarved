@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Block, ToolContext } from "uncarved";
 import { fsTools } from "../plugins/fs/fs.ts";
-import { clock, parseProbe, parseRange, parseSrt, parseTime } from "../plugins/fs/video.ts";
+import { clock, parseProbe, parseRange, parseSrt, parseTime, readVideo } from "../plugins/fs/video.ts";
 
 describe("video parsing", () => {
   test("times are seconds or h:mm:ss, and are shown as m:ss with tenths", () => {
@@ -96,6 +96,12 @@ describe.skipIf(!hasFfmpeg)("reading a real video (ffmpeg)", () => {
   });
   afterAll(async () => {
     if (dir) await rm(dir, { recursive: true, force: true });
+  });
+
+  test("with ffprobe but no ffmpeg on PATH, the answer says how to install it", async () => {
+    const r = await readVideo(path.join(dir, "clip.mp4"), { name: "clip.mp4", native: false, origin: { by: "tool", name: "read_file" }, ffmpeg: "jade-no-such-ffmpeg" });
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain("winget install Gyan.FFmpeg");
   });
 
   test("the whole video comes as 12 timed frames, its details and its subtitles", async () => {
