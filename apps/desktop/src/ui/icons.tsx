@@ -26,10 +26,13 @@ import Folder from "lucide-solid/icons/folder";
 import FolderPlus from "lucide-solid/icons/folder-plus";
 import Gauge from "lucide-solid/icons/gauge";
 import GitBranch from "lucide-solid/icons/git-branch";
+import Hash from "lucide-solid/icons/hash";
 import Info from "lucide-solid/icons/info";
 import LoaderCircle from "lucide-solid/icons/loader-circle";
 import MessageCircleQuestion from "lucide-solid/icons/message-circle-question-mark";
 import MessageSquare from "lucide-solid/icons/message-square";
+import Maximize2 from "lucide-solid/icons/maximize-2";
+import Minimize2 from "lucide-solid/icons/minimize-2";
 import Minus from "lucide-solid/icons/minus";
 import Monitor from "lucide-solid/icons/monitor";
 import Moon from "lucide-solid/icons/moon";
@@ -104,6 +107,11 @@ export const I = {
   event: make(Puzzle),
   expanded: make(ChevronDown),
   up: make(ChevronUp),
+  /** 复制会话 id */
+  id: make(Hash),
+  /** 输入框放大、还原 */
+  grow: make(Maximize2),
+  shrink: make(Minimize2),
   pencil: make(Pencil),
   file: make(FileText),
   folderAdd: make(FolderPlus),

@@ -255,7 +255,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **`session` 从哪来：** `jade/desktop` 用 `ctx.provide("ui@1", (caller) => …)` 的函数形式，按调用方给 UI 实例；`caller.session` 就是发问的会话。审批插件在 `session()` 里取 `ui@1`（`approval/index.ts:117`），所以审批的问题都带会话。在 `process()` 里取的（少数）没有 `session`，显示在当前窗口。
 - **子会话：** 子 Agent 的问题带的是子会话的 id。`jade/desktop` 在自己的 `session()` 里记下 `ctx.session.parent`，发出去之前把子会话换成它的顶层会话，再加上 `label`（子 Agent 的标签）放在标题前面。
 - `mask: true` 的输入（密钥）外壳不写进任何日志。
-- 同一个会话同时只显示一个对话框，后来的排队；不同会话的各自显示在自己的标签页里，侧栏标上"等你回答"。
+- 同一个会话同时只显示一个对话框，后来的排队；不同会话的各自显示在自己的标签页里，侧栏标上"等你回答"。开着的会话里的 `ui/select`、`ui/input`、`ui/ask`（审批、`/model` 的提问、ask_user）画在那个会话的输入框的位置，不盖住对话（输入框藏起来，草稿留着）；窗口自己问的确认（删除前）和不属于开着的会话的照旧是盖在窗口上的对话框。
 
 `UI.suspend` 不提供：`jade/editor` 会提示"这个前端不能把终端交给编辑器"（`editor/index.ts:46`）。以后可以加一个 `ui/edit { text } → { text? }`，由外壳在窗口里编辑，到时再加进 `UI` 的可选方法。
 

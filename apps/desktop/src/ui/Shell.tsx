@@ -7,9 +7,10 @@
 import { createEffect, createMemo, createSignal, For, type JSX, Match, on, onCleanup, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { ago, tokens } from "../format.ts";
-import { type SessionState, shownDialog, shownWorkspaces, type UsageInfo, type WorkspaceState } from "../store.ts";
+import { inlineDialog, type SessionState, shownWorkspaces, type UsageInfo, type WorkspaceState } from "../store.ts";
 import { Composer, type Files } from "./Composer.tsx";
 import { Ask } from "./Ask.tsx";
+import { DecideInput, DecideSelect } from "./Decide.tsx";
 import { Conversation } from "./Conversation.tsx";
 import { Dialogs } from "./Dialogs.tsx";
 import { keySpec } from "../keys.ts";
@@ -27,7 +28,7 @@ import { WindowControls } from "./Window.tsx";
 import mascot from "../../../jade/assets/logo.svg";
 import { messages } from "../i18n.ts";
 import type { Release } from "../updates.ts";
-import type { AskParams } from "../protocol.ts";
+import type { AskParams, InputParams, SelectParams } from "../protocol.ts";
 
 const m = messages(
   {
@@ -268,20 +269,30 @@ export function Shell(props: { app: App; host: Host }) {
 }
 
 /**
- * 对话下面的一块：平时是输入框；jade 用 ask_user 问这个会话时换成问题（输入框藏起来不卸掉，写了一半的字和附件留着）。
- * 轨迹视图、旁观的会话没有输入框，但问题照样显示在这里
+ * 对话下面的一块：平时是输入框；jade 在这个会话里问用户时（ask_user 的问题、审批、/model 的提问）换成那张卡片，
+ * 输入框藏起来不卸掉，写了一半的字和附件留着。轨迹视图、旁观的会话没有输入框，但卡片照样显示在这里
  */
 function Bottom(props: { app: App; s: SessionState; composer: boolean; files?: Files }) {
   const asking = createMemo(() => {
-    const d = shownDialog(props.app.state);
-    return d?.kind === "ask" && d.session === props.s.id ? d : undefined;
+    const d = inlineDialog(props.app.state);
+    return d?.session === props.s.id ? d : undefined;
   });
   return (
     <>
       <Show when={asking()} keyed>
         {(d) => (
           <div class="composer">
-            <Ask app={props.app} key={d.key} p={d.params as AskParams} />
+            <Switch>
+              <Match when={d.kind === "ask"}>
+                <Ask app={props.app} key={d.key} p={d.params as AskParams} />
+              </Match>
+              <Match when={d.kind === "select"}>
+                <DecideSelect app={props.app} key={d.key} p={d.params as SelectParams} />
+              </Match>
+              <Match when={d.kind === "input"}>
+                <DecideInput app={props.app} key={d.key} p={d.params as InputParams} />
+              </Match>
+            </Switch>
           </div>
         )}
       </Show>
@@ -346,7 +357,7 @@ function CopyId(props: { id: string }) {
   };
   return (
     <button class="icon-button copy-id" title={copied() ? m().idCopied : m().copyId(props.id)} aria-label={m().copyId(props.id)} onClick={copy}>
-      <Show when={copied()} fallback={<I.copy size={13} />}>
+      <Show when={copied()} fallback={<I.id size={13} />}>
         <I.done size={13} />
       </Show>
     </button>

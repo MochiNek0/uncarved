@@ -103,6 +103,15 @@ export type Dialog = { key: number; ws?: string; session?: string; confirm?: boo
  */
 export const shownDialog = (a: AppState): Dialog | undefined => a.dialogs.find((d) => d.session === undefined || d.session === a.current || !a.sessions[d.session]);
 
+/**
+ * 画在输入框位置的对话框：jade 在一个开着的会话里问的（ask_user、审批、/model 的提问……），不盖住对话。
+ * 窗口自己问的确认（删除前）和不属于开着的会话的，照旧盖在窗口上（Dialogs）
+ */
+export const inlineDialog = (a: AppState): Dialog | undefined => {
+  const d = shownDialog(a);
+  return d && !d.confirm && d.session !== undefined && a.sessions[d.session] ? d : undefined;
+};
+
 export interface Toast {
   key: number;
   message: string;

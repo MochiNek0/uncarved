@@ -1,7 +1,8 @@
 // 输入框：回车发送（和终端里一样：命令、简写、运行中交给 steer、否则排队，都在 jade 那边），Shift+回车换行，
 // Esc 中止（session/abort）。插件改输入框（draft/set、draft/insert）时照着改；变了就告诉 jade（draft/changed）。
 // "/" 开头时列命令，打了补全的触发字符（例如 "@"）时列候选（desktop.md 5.2、5.3）；图片可以粘贴、选、拖进来，
-// 拖进来的别的文件插入 "@路径"（由 jade/mentions 处理）
+// 拖进来的别的文件插入 "@路径"（由 jade/mentions 处理）。
+// 没发出去的字和图片按会话记着：换到别的会话再回来还在。平时三行，右上角的按钮把它放大，写长的要求时看得全
 
 import { createPathRanker, mentionAt, mentionDir, mentionText } from "@uncarved/jade-api/frontend";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
@@ -21,6 +22,8 @@ const m = messages(
     remove: "Remove",
     toAccept: "to accept",
     attach: "Attach images",
+    grow: "Expand the input box",
+    shrink: "Shrink the input box",
     stop: "Stop (Esc)",
     sendBusy: "Send (given to jade while it works, or queued)",
     send: "Send (Enter)",
@@ -33,6 +36,8 @@ const m = messages(
     remove: "移除",
     toAccept: "接受",
     attach: "附加图片",
+    grow: "放大输入框",
+    shrink: "缩小输入框",
     stop: "停止 (Esc)",
     sendBusy: "发送（jade 正在工作时交给它，或排队）",
     send: "发送 (Enter)",
@@ -50,6 +55,9 @@ export interface Files {
 }
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
+
+/** 每个会话没发出去的字和图片（没开会话时按工作区记）：换会话、输入框换了位置（空会话在中间）都还在 */
+const drafts = new Map<string, { text: string; images: Attachment[] }>();
 
 /** 浏览器里的图片（粘贴的）转成附件 */
 export async function attachmentOf(file: Blob, name: string): Promise<Attachment> {
@@ -82,16 +90,34 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   const [at, setAt] = createSignal(0);
   /** Esc 收起了列表：输入变了再显示 */
   const [hidden, setHidden] = createSignal(false);
+  /** 放大了：写长的要求时看得全；发出去后还原 */
+  const [big, setBig] = createSignal(false);
   let area!: HTMLTextAreaElement;
 
   const ws = () => (props.s ? props.s.ws : props.app.currentWs());
   const w = () => (ws() ? props.app.state.workspaces[ws()!] : undefined);
+  /** 草稿记在哪：会话，没开会话时是工作区 */
+  const draftKey = () => (props.s ? props.s.id : `ws:${ws() ?? ""}`);
 
   const set = (value: string, caret = value.length) => {
     setText(value);
     setCursor(caret);
     setHidden(false);
     if (props.s) props.app.draftChanged(props.s.id, value);
+  };
+
+  /** 记下 key 的草稿；空的不记 */
+  const save = (key: string) => {
+    if (text() || images().length) drafts.set(key, { text: text(), images: images() });
+    else drafts.delete(key);
+  };
+  /** 换成 key 的草稿（没有就是空的） */
+  const load = (key: string) => {
+    const d = drafts.get(key);
+    // 两边都是空的：什么都不用做（也不用告诉 jade）
+    if (!d && !text() && !images().length) return;
+    set(d?.text ?? "");
+    setImages(d?.images ?? []);
   };
 
   // jade 改输入框
@@ -111,17 +137,16 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
       { defer: true },
     ),
   );
-  // 换了会话：输入框清空
+  // 换了会话：先记下原来那个的草稿，再换成这个的；打开会话就能直接打字
   createEffect(
-    on(
-      () => props.s?.id,
-      () => {
-        setText("");
-        setImages([]);
-      },
-      { defer: true },
-    ),
+    on(draftKey, (key, prev) => {
+      if (prev !== undefined) save(prev);
+      load(key);
+      queueMicrotask(() => area?.focus({ preventScroll: true }));
+    }),
   );
+  // 输入框换了位置（空会话的中间 → 下面）、整个卸掉时：草稿留着
+  onCleanup(() => save(draftKey()));
 
   // ---------- "/" 命令 ----------
   const commandQuery = () => /^\/(\S*)$/.exec(text())?.[1];
@@ -245,6 +270,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     if (!t.trim() && !imgs.length) return;
     set("");
     setImages([]);
+    setBig(false);
+    drafts.delete(draftKey());
     void props.app.submit(t, imgs).then((ok) => {
       if (ok) for (const i of imgs) URL.revokeObjectURL(i.url);
       // 没发出去（例如模型看不了图）：放回来
@@ -320,7 +347,12 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
           </button>
         </div>
       </Show>
-      <div class="input-box">
+      <div class={`input-box ${big() ? "big" : ""}`}>
+        <button class="icon-button grow" title={big() ? m().shrink : m().grow} aria-label={big() ? m().shrink : m().grow} aria-pressed={big()} onClick={() => (setBig(!big()), area.focus())}>
+          <Show when={big()} fallback={<I.grow size={13} />}>
+            <I.shrink size={13} />
+          </Show>
+        </button>
         <Show when={picks().length}>
           <div class="picks" role="listbox">
             <For each={picks()}>

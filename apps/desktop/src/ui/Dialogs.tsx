@@ -1,11 +1,12 @@
 // jade 问的问题（ui/select、ui/input；desktop.md 第 7 节）：同一个会话一次只显示一个，后来的排队。
 // 别的会话的问题不在这里显示，侧栏标"等你回答"（session/attention）。取消就是不带 value 回答。
-// ask_user 的问题（ui/ask）显示在那个会话的输入框的位置（Shell 的 Bottom），这里只管它的会话没开着的时候
+// 开着的会话里 jade 问的（ui/ask、ui/select、ui/input）显示在那个会话的输入框的位置（Shell 的 Bottom、store 的 inlineDialog），
+// 这里只管窗口自己问的确认和不属于开着的会话的
 
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import type { App } from "../app.ts";
 import type { AskParams, InputParams, SelectParams } from "../protocol.ts";
-import { type Dialog, shownDialog } from "../store.ts";
+import { type Dialog, inlineDialog, shownDialog } from "../store.ts";
 import { Ask } from "./Ask.tsx";
 import { I } from "./icons.tsx";
 import { messages } from "../i18n.ts";
@@ -17,11 +18,8 @@ const m = messages(
 );
 
 export function Dialogs(props: { app: App }) {
-  /** 现在该显示的：不属于任何会话的，或者属于正在看的会话的，最早的那个；开着的会话的 ask_user 不在这里 */
-  const shown = createMemo(() => {
-    const d = shownDialog(props.app.state);
-    return d?.kind === "ask" && d.session !== undefined && props.app.state.sessions[d.session] ? undefined : d;
-  });
+  /** 现在该显示的：不属于任何会话的，或者属于正在看的会话的，最早的那个；画在输入框位置的不在这里 */
+  const shown = createMemo(() => (inlineDialog(props.app.state) ? undefined : shownDialog(props.app.state)));
   return (
     <Show when={shown()} keyed>
       {(d: Dialog) => (
