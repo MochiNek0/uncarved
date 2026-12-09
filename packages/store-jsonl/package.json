@@ -1,6 +1,6 @@
 {
   "name": "@uncarved/store-jsonl",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "JSONL file-backed log store for uncarved",
   "license": "MIT",
   "repository": {
