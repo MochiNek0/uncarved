@@ -1,0 +1,577 @@
+// 外壳的控制器（app.ts）对着真的 jade --desktop：不经窗口，管道换成 Node 的子进程，模型换成按脚本回复的插件（同 apps/jade/test/desktop.test.ts）
+
+import { afterEach, expect, test } from "bun:test";
+import { spawn as spawnChild } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createApp, type Storage } from "../src/app.ts";
+import type { Spawn } from "../src/jade.ts";
+import { PROTOCOL } from "../src/protocol.ts";
+import { isNote, keyOf, shownWorkspaces } from "../src/store.ts";
+
+const BIN = path.resolve(import.meta.dir, "../../jade/bin/jade.js");
+
+const FAKE_MODEL = `import { readFileSync } from "node:fs";
+const script = JSON.parse(readFileSync(new URL("./script.json", import.meta.url), "utf8"));
+// 子 Agent（prompt 里有 [child] 的会话）按 child.json 回复
+const childScript = JSON.parse(readFileSync(new URL("./child.json", import.meta.url), "utf8"));
+const origin = { by: "model", provider: "scripted", model: "s1" };
+const provider = {
+  id: "scripted",
+  async complete(req) {
+    const n = req.messages.filter((m) => m.role === "assistant").length;
+    const first = (req.messages[0]?.content ?? []).map((b) => b.text ?? "").join("");
+    const next = (first.includes("[child]") ? childScript : script)[n];
+    if (!next) throw new Error("script exhausted");
+    await new Promise((r) => setTimeout(r, next.delay ?? 0));
+    if (next.tool) return { model: "s1", stopReason: "tool_use", content: [{ kind: "tool_use", id: "call" + n, name: next.tool.name, input: next.tool.input, origin, trust: "trusted" }] };
+    return { model: "s1", stopReason: "end", content: [{ kind: "text", text: next.say, origin, trust: "trusted" }] };
+  },
+};
+// 保存过的模型：两个服务，s1 是当前的；s3 能设思考力度
+const now = { group: "A", name: "s1" };
+const efforts = {};
+const watchers = new Set();
+const catalog = async () => [
+  { name: "A", models: [{ name: "s1", ...(now.name === "s1" ? { current: true } : {}) }] },
+  { name: "B", models: [{ name: "s3", ...(now.name === "s3" ? { current: true } : {}), efforts: ["low", "high"], defaultEffort: "high", ...(efforts.s3 ? { effort: efforts.s3 } : {}) }] },
+];
+export default { process(ctx) {
+  ctx.provide("provider@1", provider);
+  ctx.provide("models@1", {
+    current: () => ({ kind: "scripted", model: now.name, via: "a script", contextWindow: 100000, vision: true, ...(efforts[now.name] ? { effort: efforts[now.name] } : {}) }),
+    complete: provider.complete,
+    list: async () => ["s1", "s2"],
+    saved: async () => ["s1", "s3"],
+    catalog,
+    async choose(group, name) {
+      if (!(await catalog()).some((g) => g.name === group && g.models.some((m) => m.name === name))) throw new Error("no saved model " + name + " in " + group);
+      Object.assign(now, { group, name });
+      for (const fn of watchers) fn();
+    },
+    async setEffort(group, name, effort) {
+      if (effort !== undefined && !["low", "high"].includes(effort)) throw new Error("reasoning effort must be one of low, high");
+      if (effort === undefined) delete efforts[name];
+      else efforts[name] = effort;
+      for (const fn of watchers) fn();
+    },
+    subscribe(fn) {
+      watchers.add(fn);
+      return () => watchers.delete(fn);
+    },
+    // 设置里的"模型"页：服务记在内存里
+    async services() {
+      return services;
+    },
+    async saveService(edit) {
+      if (!edit.models.length) throw new Error("add at least one model");
+      const { apiKey, id, ...rest } = edit;
+      const next = { ...rest, id: id ?? "svc" + (services.length + 1), label: rest.name ?? rest.kind, hasKey: Boolean(apiKey), current: false };
+      services = [...services.filter((x) => x.id !== next.id), next];
+      return next.id;
+    },
+    async deleteService(id) {
+      services = services.filter((x) => x.id !== id);
+    },
+    async fetchModelList(service) {
+      if (!service.apiKey) throw new Error("could not fetch the model list: HTTP 401");
+      return ["m1", "m2"];
+    },
+  });
+} };
+let services = [];`;
+
+let tmp: string[] = [];
+let stops: (() => void)[] = [];
+afterEach(async () => {
+  for (const stop of stops) stop();
+  stops = [];
+  await new Promise((r) => setTimeout(r, 300));
+  for (const d of tmp) await rm(d, { recursive: true, force: true }).catch(() => {});
+  tmp = [];
+});
+
+type Step = { say: string; delay?: number } | { tool: { name: string; input: unknown }; delay?: number };
+
+/** 一个 JADE_HOME（装着假模型）、一个工作目录，和在里面起 jade 的 Spawn */
+async function setup(script: Step[], childScript: Step[] = []) {
+  const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-home-")));
+  const cwd = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-cwd-")));
+  tmp.push(home, cwd);
+  const dir = path.join(home, "plugins", "fake-model");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], optional: ["ui@1"], replaces: ["jade/models"] }));
+  await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
+  await writeFile(path.join(dir, "script.json"), JSON.stringify(script));
+  await writeFile(path.join(dir, "child.json"), JSON.stringify(childScript));
+  const spawn: Spawn = async (where, on) => {
+    const child = spawnChild(process.execPath, [BIN, "--desktop"], { cwd: where, env: { ...process.env, JADE_HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
+    let buf = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (d: string) => {
+      buf += d;
+      for (let i = buf.indexOf("\n"); i !== -1; i = buf.indexOf("\n")) {
+        on.line(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+      }
+    });
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("exit", (code) => on.exit(code, stderr.trim()));
+    const close = () => child.stdin.end();
+    stops.push(close);
+    return { write: (line) => void child.stdin.write(line), close };
+  };
+  /** 同一个 JADE_HOME 下的另一个工作目录 */
+  const folder = async () => {
+    const d = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-cwd-")));
+    tmp.push(d);
+    return d;
+  };
+  return { cwd, spawn, folder, home };
+}
+
+/** 等到 check 成立 */
+async function until(check: () => unknown, what: string, ms = 20_000) {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+test("a message runs through the window's state: the approval is a dialog, the write a card, the turn lists its changes; the session resumes", async () => {
+  const { cwd, spawn } = await setup([{ tool: { name: "write_file", input: { path: "a.txt", content: "one\ntwo\n" } } }, { say: "**written**" }]);
+  const app = createApp(spawn, { client: { name: "test", version: "0" } });
+  await app.addFolder(cwd);
+  const ws = keyOf(cwd);
+  const w = () => app.state.workspaces[ws]!;
+  expect(w().process).toBe("ready");
+  expect(w().info).toMatchObject({ protocol: 1, cwd, services: { undo: true } });
+  expect(w().model?.model).toBe("s1");
+
+  // 没有会话时发消息：先开一个
+  await app.submit("write it");
+  const id = app.state.current!;
+  expect(id).toBeDefined();
+  await until(() => app.state.dialogs.length > 0, "the approval");
+  const dialog = app.state.dialogs[0]!;
+  expect(dialog).toMatchObject({ session: id, kind: "select", params: { title: "Allow write_file?" } });
+  await until(() => app.state.sessions[id]?.attention, "attention");
+  app.answer(dialog.key, "once");
+
+  const s = () => app.state.sessions[id]!;
+  await until(() => s().items.some((i) => i.kind === "turn" && i.changes), "the turn's changes");
+  expect(app.state.dialogs).toEqual([]);
+  expect(s().attention).toBe(false);
+  // 系统提示词在第一次请求处，回复之前；第二次请求它没变，不再有
+  expect(s().items.map((i) => i.kind)).toEqual(["user", "system", "tool", "assistant", "turn"]);
+  const items = () => s().items.filter((i) => !isNote(i));
+  expect(items()[1]).toMatchObject({ name: "write_file", state: "done", card: [{ type: "diff", path: "a.txt", added: 2 }] });
+  expect(items()[3]).toMatchObject({ changes: [{ path: "a.txt", status: "added", added: 2, removed: 0 }] });
+  expect(await readFile(path.join(cwd, "a.txt"), "utf8")).toBe("one\ntwo\n");
+  // 一轮结束后侧栏的列表有了它
+  await until(() => w().sessions.some((x) => x.id === id), "the session in the list");
+  expect(w().sessions.find((x) => x.id === id)?.title).toBe("write it");
+
+  // 点改了的文件：右侧审阅取它这一轮的 diff
+  const turn = items()[3]!.id;
+  await app.openReview(id, turn, "a.txt");
+  expect(app.state.review).toMatchObject({ session: id, turn, path: "a.txt", changes: [{ path: "a.txt" }] });
+  expect(app.state.review!.files["a.txt"]!.patch).toContain("+one\n+two");
+  // 这一轮没改的文件：说明原因
+  await app.reviewFile("nope.txt");
+  expect(app.state.review!.files["nope.txt"]!.error).toContain("did not change");
+
+  // 展开工具卡片：取来没随项发的内容（卡片本身是完整的，不再发）
+  expect(items()[1]).toMatchObject({ more: true });
+  await app.details(id, items()[1]!.id);
+  expect(s().details[items()[1]!.id]?.details).toBeDefined();
+
+  // 关掉再从侧栏打开：取回最近的一页
+  await app.closeSession(id);
+  expect(app.state.sessions[id]).toBeUndefined();
+  expect(app.state.review).toBeUndefined();
+  await app.openSession(ws, id);
+  expect(app.state.current).toBe(id);
+  // 加载说明（loaded instructions）是一行说明，不是提示
+  expect(items().map((i) => i.kind)).toEqual(["user", "tool", "assistant", "turn"]);
+  expect(items()[3]).toMatchObject({ changes: [{ path: "a.txt" }] });
+  // 恢复的会话也能审阅（jade 从日志重新算这一轮）
+  await app.openReview(id, items()[3]!.id, "a.txt");
+  expect(app.state.review!.files["a.txt"]!.patch).toContain("+one\n+two");
+  app.shutdown();
+}, 60_000);
+
+test("each folder has its own jade; the sidebar comes from the session index; an idle folder's jade stops; folders are remembered", async () => {
+  const { cwd: a, spawn, folder } = await setup([{ say: "hello" }]);
+  const b = await folder();
+  let saved: string[] = [];
+  const storage: Storage = { folders: () => saved, setFolders: (f) => void (saved = f) };
+  const idleMs = 10 * 60 * 1000;
+  const app = createApp(spawn, { storage, idleMs });
+  await app.boot();
+  expect(app.state.workspaces).toEqual({});
+
+  await app.addFolder(a);
+  await app.addFolder(b);
+  const [wa, wb] = [keyOf(a), keyOf(b)];
+  expect(app.running().sort()).toEqual([wa, wb].sort());
+  expect(saved).toEqual([a, b]);
+  expect(app.state.folders).toEqual([wa, wb]);
+  expect(app.state.selected).toBe(wb);
+
+  // 在 a 里说一句：它进了索引，侧栏在 a 下面列出来
+  const id = (await app.newSession(wa))!;
+  expect(app.state.sessions[id]?.ws).toBe(wa);
+  await app.submit("hi");
+  await until(() => app.state.workspaces[wa]!.sessions.some((x) => x.id === id), "the session under its folder");
+  expect(app.state.workspaces[wb]!.sessions).toEqual([]);
+
+  // b 没有会话开着：闲够了结束它的 jade；a 有会话开着，不结束
+  app.sweep(0);
+  app.sweep(idleMs);
+  expect(app.running()).toEqual([wa]);
+  expect(app.state.workspaces[wb]!.process).toBe("stopped");
+  // 要用时再起
+  const other = (await app.newSession(wb))!;
+  expect(app.running().sort()).toEqual([wa, wb].sort());
+  await app.closeSession(other);
+
+  // 拿掉 a：会话关掉、jade 结束，记的文件夹只剩 b；它在索引里有会话，仍列在侧栏（不再是用户加的）
+  await app.removeFolder(wa);
+  expect(app.state.sessions[id]).toBeUndefined();
+  expect(app.running()).toEqual([wb]);
+  expect(saved).toEqual([b]);
+  expect(app.state.workspaces[wa]).toMatchObject({ pinned: false, process: "stopped" });
+  await app.refreshList();
+  expect(app.state.workspaces[wa]!.sessions.map((x) => x.id)).toEqual([id]);
+  app.shutdown();
+  expect(app.running()).toEqual([]);
+
+  // 重开窗口：记着的文件夹列出来，起第一个回答侧栏，但不选中（中间是方块图）
+  const again = createApp(spawn, { storage, idleMs });
+  await again.boot();
+  expect(again.state.folders).toEqual([wb]);
+  expect(again.running()).toEqual([wb]);
+  expect(again.state.selected).toBeUndefined();
+  expect(again.currentWs()).toBeUndefined();
+  // 方块图：今天发的那一条
+  await until(() => again.state.activity, "the activity");
+  expect(Object.values(again.state.activity!)).toEqual([1]);
+  // 没选文件夹时设置问起着的那个
+  expect(again.settingsWs()).toBe(wb);
+  // 命令行给的文件夹选中它
+  const given = createApp(spawn, { storage, idleMs });
+  await given.boot(a);
+  expect(given.state.selected).toBe(wa);
+  given.shutdown();
+  await until(() => again.state.workspaces[wa]?.sessions.length, "the index in the sidebar");
+  again.shutdown();
+
+  // 一个文件夹都没加过：在用户目录起 jade，侧栏照样列出索引；用户目录自己没有会话，不列、不选中
+  const home = await folder();
+  const blank = createApp(spawn, { storage: { folders: () => [], setFolders: () => {} }, idleMs });
+  await blank.boot(undefined, home);
+  expect(blank.running()).toEqual([keyOf(home)]);
+  expect(blank.state.selected).toBeUndefined();
+  await until(() => blank.state.workspaces[wa]?.sessions.length, "the index without a folder");
+  expect(shownWorkspaces(blank.state)).not.toContain(keyOf(home));
+  expect(shownWorkspaces(blank.state)).toContain(wa);
+  // 闲够了照常结束
+  blank.sweep(0);
+  blank.sweep(idleMs);
+  expect(blank.running()).toEqual([]);
+  blank.shutdown();
+}, 60_000);
+
+test("deleting a session or a folder asks first, closes what is open and removes the logs", async () => {
+  const { cwd, spawn, home } = await setup([{ say: "one" }, { say: "two" }]);
+  const app = createApp(spawn);
+  await app.addFolder(cwd);
+  const ws = keyOf(cwd);
+  const w = () => app.state.workspaces[ws]!;
+  const log = (id: string) => path.join(home, "sessions", `${id.toLowerCase()}.jsonl`);
+  const first = (await app.newSession(ws))!;
+  await app.submit("first");
+  const second = (await app.newSession(ws))!;
+  await app.submit("second");
+  await until(() => w().sessions.length === 2, "both sessions in the list");
+
+  // 取消：什么都不删
+  const cancelled = app.deleteSession(ws, first);
+  await until(() => app.state.dialogs.length, "the question");
+  expect(app.state.dialogs[0]!.params.title).toContain("first");
+  app.answer(app.state.dialogs[0]!.key, "cancel");
+  await cancelled;
+  expect(await readFile(log(first), "utf8")).toContain("session.started");
+
+  // 删掉开着的那个：先关掉，日志没了，侧栏里也没了
+  expect(app.state.sessions[second]).toBeDefined();
+  const deleting = app.deleteSession(ws, second);
+  await until(() => app.state.dialogs.length, "the question");
+  app.answer(app.state.dialogs[0]!.key, "delete");
+  await deleting;
+  expect(app.state.sessions[second]).toBeUndefined();
+  await expect(readFile(log(second), "utf8")).rejects.toThrow();
+  expect(w().sessions.map((x) => x.id)).toEqual([first]);
+
+  // 删掉文件夹：剩下的会话也删掉，文件夹从侧栏拿掉，里面的文件不动
+  await writeFile(path.join(cwd, "keep.txt"), "mine\n");
+  const removing = app.deleteFolder(ws);
+  await until(() => app.state.dialogs.length, "the question");
+  expect((app.state.dialogs[0]!.params as { detail?: string }).detail).toContain("not touched");
+  app.answer(app.state.dialogs[0]!.key, "delete");
+  await removing;
+  await expect(readFile(log(first), "utf8")).rejects.toThrow();
+  expect(app.state.workspaces[ws]).toBeUndefined();
+  expect(app.state.folders).toEqual([]);
+  expect(await readFile(path.join(cwd, "keep.txt"), "utf8")).toBe("mine\n");
+  app.shutdown();
+}, 60_000);
+
+/** 1×1 的 PNG */
+const DOT = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+test("the toolbar's model and mode, commands and completions, a sub-agent's conversation read only, and a message with an image", async () => {
+  const { cwd, spawn } = await setup(
+    [{ tool: { name: "task", input: { description: "look around", prompt: "[child] look" } } }, { say: "done" }, { say: "a dot" }],
+    [{ say: "found", delay: 1500 }],
+  );
+  await writeFile(path.join(cwd, "notes.md"), "notes\n");
+  const app = createApp(spawn);
+  await app.addFolder(cwd);
+  const ws = keyOf(cwd);
+  const w = () => app.state.workspaces[ws]!;
+
+  // 握手后取的：命令、补全、权限模式
+  await until(() => w().commands && w().modes, "the commands and modes");
+  expect(w().commands!.map((c) => c.name)).toContain("compact");
+  expect(w().completions).toContainEqual(expect.objectContaining({ trigger: "@" }));
+  expect(await app.candidates(ws, "@")).toContain("notes.md");
+  expect(await app.modelOptions(ws)).toMatchObject({ current: "s1", saved: ["s1", "s3"], available: ["s1", "s2"], groups: [{ name: "A" }, { name: "B" }] });
+  // 保存过的模型直接换，思考力度一起改；不对的说原因
+  expect(await app.chooseModel(ws, "B", "s3", "low")).toBe(true);
+  await until(() => w().model?.model === "s3" && w().model?.effort === "low", "the model notification");
+  expect(await app.chooseModel(ws, "B", "s3", "huge")).toBe(false);
+  expect(app.state.toasts.at(-1)?.message).toContain("must be one of low, high");
+  expect(await app.chooseModel(ws, "B", "s3", null)).toBe(true);
+  await until(() => w().model?.effort === undefined, "the effort back to the default");
+  expect(await app.chooseModel(ws, "A", "s1")).toBe(true);
+  await until(() => w().model?.model === "s1", "back to s1");
+  // 设置里的"模型"页：加一个服务，取模型列表，删掉；出错时返回原因（留在编辑卡片上，不弹提示）
+  expect(w().info?.services.models).toBe(true);
+  const toasts = app.state.toasts.length;
+  expect(await app.modelServices(ws)).toEqual([]);
+  const saved = await app.saveService(ws, { name: "D", kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k", models: [{ name: "d1", contextWindow: "128K", vision: true }] });
+  expect(saved).toEqual({ id: "svc1" });
+  expect(await app.modelServices(ws)).toEqual([{ id: "svc1", name: "D", label: "D", kind: "openai-compat", baseURL: "https://d.example/v1", hasKey: true, current: false, models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
+  expect(await app.saveService(ws, { kind: "openai-compat", models: [] })).toEqual({ error: "add at least one model" });
+  expect(await app.saveService(ws, { kind: "nope" as never, models: [] })).toMatchObject({ error: expect.stringContaining("service.kind") });
+  expect(await app.fetchModelList(ws, { kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k" })).toEqual({ models: ["m1", "m2"] });
+  expect(await app.fetchModelList(ws, { id: "svc1", kind: "openai-compat" })).toEqual({ error: "could not fetch the model list: HTTP 401" });
+  expect(await app.forgetService(ws, "svc1")).toBeUndefined();
+  expect(await app.modelServices(ws)).toEqual([]);
+  expect(app.state.toasts.length).toBe(toasts);
+
+  const other = w().modes!.find((m) => m.name !== w().mode)!.name;
+  await app.setMode(ws, other);
+  await until(() => w().mode === other, "the mode notification");
+
+  // 子 Agent 的对话：从工具项的 child 打开，只读，回到打开它的会话
+  await app.submit("go");
+  const id = app.state.current!;
+  const s = () => app.state.sessions[id]!;
+  await until(() => s().items.some((i) => i.kind === "tool" && i.child), "the call's child");
+  const child = (s().items.find((i) => i.kind === "tool") as { child: string }).child;
+  // 子 Agent 也是后台任务（task 登记的 job）：状态栏列出来，能取它的输出
+  await until(() => Object.values(app.state.jobs).some((j) => j.title === "look around"), "the sub-agent's job");
+  const job = Object.keys(app.state.jobs).find((k) => app.state.jobs[k]!.title === "look around")!;
+  expect(job.startsWith(`${ws}#`)).toBe(true);
+  expect(app.state.jobs[job]).toMatchObject({ ws, kind: "agent", session: id });
+  expect(await app.jobOutput(job)).toBeDefined();
+  await app.watch(id, child);
+  expect(app.state.current).toBe(child);
+  expect(app.state.sessions[child]).toMatchObject({ ws, watch: { parent: id } });
+  const c = () => app.state.sessions[child]!;
+  await until(() => c().items.some((i) => i.kind === "assistant"), "the sub-agent's reply");
+  expect(c().items.find((i) => i.kind === "user")).toMatchObject({ text: expect.stringContaining("[child] look") });
+  expect(await app.submit("not here")).toBe(false);
+  await app.unwatch(child);
+  expect(app.state.current).toBe(id);
+  expect(app.state.sessions[child]).toBeUndefined();
+
+  // 带图片的消息：user 项里有它的缩略图
+  await until(() => s().items.some((i) => i.kind === "turn"), "the turn's end");
+  expect(await app.submit("look at this", [{ data: DOT, mediaType: "image/png", name: "dot.png", url: "" }])).toBe(true);
+  await until(() => s().items.filter((i) => i.kind === "user").length === 2, "the message with its image");
+  expect(s().items.filter((i) => i.kind === "user")[1]).toMatchObject({ text: "look at this", card: [{ type: "image" }] });
+
+  // 关掉会话时，从它打开的子 Agent 的对话一起去掉
+  await app.watch(id, child);
+  await app.closeSession(id);
+  expect(app.state.sessions).toEqual({});
+  app.shutdown();
+}, 60_000);
+
+test("the trace lists every step with its times and tokens, follows the session as it runs, and gives a step's input and output", async () => {
+  const { cwd, spawn } = await setup([{ tool: { name: "read_file", input: { path: "a.txt" } } }, { say: "it says hi" }, { tool: { name: "read_file", input: { path: "a.txt" } }, delay: 300 }, { say: "still hi" }]);
+  await writeFile(path.join(cwd, "a.txt"), "hi\n");
+  const app = createApp(spawn);
+  await app.addFolder(cwd);
+  await app.submit("read a.txt");
+  const id = app.state.current!;
+  const s = () => app.state.sessions[id]!;
+  await until(() => s().items.some((i) => i.kind === "turn"), "the first turn");
+
+  await app.showView(id, "trace");
+  expect(s().view).toBe("trace");
+  const t = () => s().trace!;
+  expect(t().steps.map((x) => [x.kind, x.title, x.state])).toEqual([
+    ["session", "session.started", undefined],
+    ["input", "User", undefined],
+    ["request", "Request 1", "done"],
+    // 第一次请求发出的系统提示词（日志里没有，jade 记着）；第二次没变，没有
+    ["system", "System prompt", undefined],
+    ["tool", "read_file", "done"],
+    ["request", "Request 2", "done"],
+    ["text", "Reply", undefined],
+    ["turn", "Turn ended: end", undefined],
+  ]);
+  const system = t().steps[3]!;
+  expect(system).toMatchObject({ parent: t().steps[2]!.id, preview: expect.stringMatching(/^\d+ sections · [\d,]+ characters$/) });
+  await app.selectStep(id, system.id);
+  expect(t().details[system.id]).toMatchObject({ input: expect.stringContaining("## jade/prompts") });
+  const tool = t().steps[4]!;
+  // 预览是实际执行的参数（路径已经换成绝对的）
+  expect(tool).toMatchObject({ turn: 1, parent: t().steps[2]!.id, decidedBy: "jade/approval", preview: expect.stringContaining("a.txt") });
+  expect(Date.parse(tool.end!)).toBeGreaterThanOrEqual(Date.parse(tool.at));
+
+  // 完整的输入、输出
+  await app.selectStep(id, tool.id);
+  expect(t().selected).toBe(tool.id);
+  expect(t().details[tool.id]).toMatchObject({ input: expect.stringMatching(/^\{\n  "path": ".*a\.txt"\n\}$/), output: expect.stringContaining("hi") });
+  await app.selectStep(id, "nope");
+  expect(t().details.nope).toMatchObject({ error: expect.stringContaining("no step") });
+
+  // 之后的步骤经 trace 通知到：在跑的请求先是 running
+  await app.showView(id, "chat");
+  expect(await app.submit("again")).toBe(true);
+  await until(() => t().steps.some((x) => x.title === "Request 3"), "the next request");
+  await until(() => s().items.filter((i) => i.kind === "turn").length === 2, "the second turn");
+  await until(() => t().steps.at(-1)?.kind === "turn", "the second turn in the trace");
+  expect(t().steps.filter((x) => x.turn === 2).map((x) => [x.kind, x.state])).toEqual([
+    ["input", undefined],
+    ["request", "done"],
+    ["tool", "done"],
+    ["request", "done"],
+    ["text", undefined],
+    ["turn", undefined],
+  ]);
+  app.shutdown();
+}, 60_000);
+
+test("the Plugins page lists every plugin, changes a plugin's settings and keeps the reason when it refuses", async () => {
+  const { cwd, spawn, home } = await setup([]);
+  const app = createApp(spawn);
+  await app.addFolder(cwd);
+  const ws = keyOf(cwd);
+  expect(app.state.workspaces[ws]!.info?.services.plugins).toBe(true);
+  const plugins = await app.pluginList(ws);
+  const suggest = plugins.find((p) => p.id === "jade/suggest")!;
+  expect(suggest.settings?.fields[0]).toMatchObject({ kind: "toggle", key: "enabled", value: false });
+  expect(plugins.some((p) => p.id === "jade/commands" && !p.settings)).toBe(true);
+  const on = await app.setPlugin(ws, "jade/suggest", "enabled", true);
+  expect(on).toMatchObject({ message: expect.stringContaining("on"), fields: [{ key: "enabled", value: true }, {}] });
+  expect(JSON.parse(await readFile(path.join(home, "state", "suggest.json"), "utf8")).enabled).toBe(true);
+  expect(await app.setPlugin(ws, "jade/suggest", "nope", true)).toEqual({ error: "unknown setting nope" });
+  expect(await app.runPlugin(ws, "jade/suggest", "x")).toMatchObject({ error: expect.stringContaining("no actions") });
+  // "/" 的列表里没有设置页、按钮替代了的命令
+  await until(() => app.state.workspaces[ws]!.commands, "the commands");
+  const names = app.state.workspaces[ws]!.commands!.map((c) => c.name);
+  for (const n of ["suggest", "computer", "search", "plugins", "copy", "cost"]) expect(names).not.toContain(n);
+  app.shutdown();
+}, 60_000);
+
+test("a jade that cannot start, or exits, is reported with its reason", async () => {
+  const app = createApp(async () => {
+    throw new Error("jade is not installed, or not on PATH");
+  });
+  await app.addFolder("C:/nowhere");
+  expect(app.state.workspaces[keyOf("C:/nowhere")]).toMatchObject({ process: "failed", failure: expect.stringContaining("not installed") });
+
+  const { cwd, spawn } = await setup([]);
+  const dying = createApp(async (where, on) => {
+    const pipe = await spawn(where, on);
+    return { ...pipe, write: () => pipe.close() };
+  });
+  await dying.addFolder(cwd);
+  const w = () => dying.state.workspaces[keyOf(cwd)]!;
+  await until(() => w().failure, "the exit");
+  expect(w()).toMatchObject({ process: "failed", failure: expect.stringContaining("jade exited") });
+
+  // 退出比 jade_start 的回答先到（找不到 node 时就这样）：不能一直停在 starting
+  const instant = createApp(async (_where, on) => {
+    on.exit(127, "env: node: No such file or directory");
+    return { write: () => {}, close: () => {} };
+  });
+  await instant.addFolder("C:/instant");
+  const v = () => instant.state.workspaces[keyOf("C:/instant")]!;
+  await until(() => v().failure, "the early exit");
+  expect(v()).toMatchObject({ process: "failed", failure: expect.stringContaining("node: No such file") });
+}, 60_000);
+
+test("the window is kept out of screen captures only while some jade is using the computer, and not after that jade exits", async () => {
+  /** 假的 jade：握手照答，别的请求都说没有这个方法；jade 发给外壳的请求由测试塞进来 */
+  const pipes: { send: (m: object) => void; replies: Map<unknown, unknown>; exit: () => void }[] = [];
+  const spawn: Spawn = async (cwd, on) => {
+    const replies = new Map<unknown, unknown>();
+    pipes.push({
+      send: (m) => on.line(JSON.stringify({ jsonrpc: "2.0", ...m })),
+      replies,
+      exit: () => on.exit(0, ""),
+    });
+    return {
+      write: (line) => {
+        const m = JSON.parse(line);
+        if (m.method === undefined) return void replies.set(m.id, m.result ?? m.error);
+        if (m.id === undefined) return;
+        const result = m.method === "initialize" ? { protocol: PROTOCOL, jade: "0", cwd, home: cwd, services: {} } : undefined;
+        queueMicrotask(() => on.line(JSON.stringify({ jsonrpc: "2.0", id: m.id, ...(result ? { result } : { error: { code: -32601, message: "no" } }) })));
+      },
+      close: () => {},
+    };
+  };
+  const calls: boolean[] = [];
+  let release!: () => void;
+  const app = createApp(spawn, {
+    conceal: (on) => {
+      calls.push(on);
+      // 藏起来要一会儿：没藏好之前不回答
+      return on ? new Promise<void>((r) => (release = r)) : Promise.resolve();
+    },
+  });
+  await app.addFolder("C:/one");
+  await app.addFolder("C:/two");
+  const [one, two] = pipes;
+  one!.send({ id: 1, method: "window/conceal", params: { on: true } });
+  await until(() => calls.length === 1, "the window to be asked to hide");
+  // 第二个 jade 也要：等第一个藏好了才一起回答
+  two!.send({ id: 1, method: "window/conceal", params: { on: true } });
+  await new Promise((r) => setTimeout(r, 50));
+  expect(one!.replies.has(1)).toBe(false);
+  expect(two!.replies.has(1)).toBe(false);
+  release();
+  await until(() => one!.replies.has(1) && two!.replies.has(1), "both answers");
+  expect(calls).toEqual([true]);
+  // 一个用完了：另一个还在用，照样藏着
+  one!.send({ method: "window/conceal", params: { on: false } });
+  await new Promise((r) => setTimeout(r, 50));
+  expect(calls).toEqual([true]);
+  // 另一个没说用完就退出了：恢复
+  two!.exit();
+  await until(() => calls.length === 2, "the window to show again");
+  expect(calls).toEqual([true, false]);
+}, 20_000);

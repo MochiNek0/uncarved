@@ -1,0 +1,79 @@
+// 对话里的过程收成一组：连着的工具调用、思考、插件事件是一组，平时只有一行摘要，点开是一行一步。
+// 要人看的（等审批、出错、被拒、改了文件的 diff）不收进组：照旧是卡片，把组断开。只有一步的不成组。
+
+import { messages } from "./i18n.ts";
+import type { Item } from "./protocol.ts";
+
+const m = messages(
+  {
+    toolCalls: (n: number) => `${n} tool call${n === 1 ? "" : "s"}`,
+    steps: (n: number) => `${n} steps`,
+  },
+  {
+    toolCalls: (n) => `${n} 次工具调用`,
+    steps: (n) => `${n} 步`,
+  },
+);
+
+export type Segment = { key: string; item: Item } | { key: string; steps: Item[]; live: boolean };
+
+const isStep = (i: Item): boolean => i.kind === "tool" || i.kind === "thinking" || i.kind === "event";
+
+/** 要人看的工具项：不收进组 */
+export function standsOut(i: Item): boolean {
+  if (i.kind !== "tool") return false;
+  return i.state === "awaiting" || i.state === "error" || i.state === "denied" || (i.card?.some((b) => b.type === "diff") ?? false);
+}
+
+/** 按顺序切成段：key 稳定（组用它第一项的 id），往后加项时组还是那个组。busy：会话在跑，最后一组算正在进行 */
+export function segments(items: readonly Item[], busy: boolean): Segment[] {
+  const out: Segment[] = [];
+  let run: Item[] = [];
+  const flush = (last: boolean) => {
+    if (run.length === 1) out.push({ key: run[0]!.id, item: run[0]! });
+    else if (run.length > 1) {
+      const running = run.some((i) => i.kind === "tool" && (i.state === "running" || i.state === "awaiting"));
+      out.push({ key: `steps:${run[0]!.id}`, steps: run, live: running || (last && busy) });
+    }
+    run = [];
+  };
+  for (const i of items) {
+    if (isStep(i) && !standsOut(i)) {
+      run.push(i);
+      continue;
+    }
+    flush(false);
+    out.push({ key: i.id, item: i });
+  }
+  flush(true);
+  return out;
+}
+
+/** 组的摘要：几次工具调用，按工具名、插件名计数（外壳不认识工具，只数名字）；没有工具调用时是几步 */
+export function summary(steps: readonly Item[]): { label: string; detail: string } {
+  const counts = new Map<string, number>();
+  let tools = 0;
+  for (const i of steps) {
+    if (i.kind === "tool") {
+      tools++;
+      counts.set(i.name, (counts.get(i.name) ?? 0) + 1);
+    } else if (i.kind === "event") counts.set(i.plugin, (counts.get(i.plugin) ?? 0) + 1);
+  }
+  const label = tools > 0 ? m().toolCalls(tools) : m().steps(steps.length);
+  const detail = [...counts].map(([name, n]) => (n > 1 ? `${name} ${n}` : name)).join(" · ");
+  return { label, detail };
+}
+
+/** 会话正在做什么：每种的动画不一样（ui/Pulse.tsx）。不在跑时 undefined */
+export type Doing = "waiting" | "thinking" | "writing" | "tool" | "awaiting";
+
+export function doing(s: { busy?: string; attention: boolean; delta?: { kind: "text" | "thinking" }; items: readonly Item[] }): Doing | undefined {
+  if (!s.busy) return undefined;
+  if (s.attention) return "awaiting";
+  if (s.delta) return s.delta.kind === "thinking" ? "thinking" : "writing";
+  const last = s.items[s.items.length - 1];
+  if (last?.kind === "tool" && last.state === "awaiting") return "awaiting";
+  if (last?.kind === "tool" && last.state === "running") return "tool";
+  // 发出请求、回复还没开始，或者在跑命令、插件的事
+  return "waiting";
+}

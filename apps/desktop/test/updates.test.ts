@@ -1,0 +1,61 @@
+import { describe, expect, test } from "bun:test";
+import { CHECK_EVERY_MS, checkForUpdate, isNewer, newestRelease } from "../src/updates.ts";
+
+/** localStorage 的样子 */
+function memory() {
+  const m = new Map<string, string>();
+  return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v) };
+}
+
+const page = (tag: string) => `https://github.com/MochiNek0/uncarved/releases/tag/${tag}`;
+
+describe("desktop updates", () => {
+  test("versions compare by number, and a release beats its prerelease", () => {
+    expect(isNewer("0.1.1", "0.1.0")).toBe(true);
+    expect(isNewer("0.10.0", "0.9.9")).toBe(true);
+    expect(isNewer("0.1.0", "0.1.0")).toBe(false);
+    expect(isNewer("0.1.0", "0.1.0-beta.2")).toBe(true);
+    expect(isNewer("0.1.0-beta.2", "0.1.0")).toBe(false);
+  });
+
+  test("only desktop-v* releases count, drafts don't, and jade's own releases are skipped", () => {
+    const list = [
+      { tag_name: "jade-v0.9.0", html_url: page("jade-v0.9.0") },
+      { tag_name: "desktop-v0.3.0", html_url: page("desktop-v0.3.0"), draft: true },
+      { tag_name: "desktop-v0.1.0", html_url: page("desktop-v0.1.0"), prerelease: true },
+      { tag_name: "desktop-v0.2.0", html_url: page("desktop-v0.2.0"), prerelease: true },
+      { tag_name: "desktop-vnext", html_url: page("desktop-vnext") },
+    ];
+    expect(newestRelease(list)).toEqual({ version: "0.2.0", url: page("desktop-v0.2.0") });
+    expect(newestRelease([{ tag_name: "jade-v1.0.0" }])).toBeUndefined();
+    expect(newestRelease({ message: "API rate limit exceeded" })).toBeUndefined();
+    // 页面地址不在发布页下面时自己拼
+    expect(newestRelease([{ tag_name: "desktop-v0.4.0", html_url: "https://evil.example/x" }])?.url).toBe(page("desktop-v0.4.0"));
+  });
+
+  test("checks at most once a day unless forced, and stays quiet when it cannot reach GitHub", async () => {
+    const storage = memory();
+    let calls = 0;
+    let latest = { version: "0.1.1", url: page("desktop-v0.1.1") };
+    const newest = async () => (calls++, latest);
+    const now = 1_000_000;
+
+    expect(await checkForUpdate({ current: "0.1.0", now, newest, storage })).toEqual(latest);
+    latest = { version: "0.1.2", url: page("desktop-v0.1.2") };
+    // 一天之内用缓存
+    expect((await checkForUpdate({ current: "0.1.0", now: now + 1000, newest, storage }))?.version).toBe("0.1.1");
+    expect(calls).toBe(1);
+    // force 马上查
+    expect((await checkForUpdate({ current: "0.1.0", now: now + 2000, newest, storage, force: true }))?.version).toBe("0.1.2");
+    expect(calls).toBe(2);
+    // 已经是最新
+    expect(await checkForUpdate({ current: "0.1.2", now: now + 3000, newest, storage })).toBeUndefined();
+
+    const failing = async () => {
+      throw new Error("offline");
+    };
+    // 过了一天、查不到：自动的不说话，force 的报错
+    expect(await checkForUpdate({ current: "0.1.0", now: now + 2000 + CHECK_EVERY_MS, newest: failing, storage })).toBeUndefined();
+    await expect(checkForUpdate({ current: "0.1.0", now, newest: failing, storage, force: true })).rejects.toThrow("offline");
+  });
+});

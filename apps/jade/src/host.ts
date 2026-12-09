@@ -300,6 +300,7 @@ export class PluginHost {
         void this.#saveFaults();
       },
       report: (m) => this.#report(m),
+      frontends: () => new Set(this.plan.entries.filter((e) => e.source.manifest.frontend).map((e) => e.source.manifest.id)),
     }));
   }
 

@@ -7,18 +7,22 @@ import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
 import type { Span, Text } from "@uncarved/jade-api";
-import type { Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+import type { CardBlock, FileChange, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+import { type SystemSection, SystemTracker } from "./system.ts";
+import { dataUrl, type Thumbnail, thumbnail } from "./thumb.ts";
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
 
 export type Item =
-  | { kind: "user"; id: string; seq: number; text: string }
+  | { kind: "user"; id: string; seq: number; text: string; card?: CardBlock[]; more?: boolean }
   | { kind: "assistant"; id: string; seq: number; text: string }
   | { kind: "thinking"; id: string; seq: number; text: string }
-  | { kind: "tool"; id: string; seq: number; toolUseId: string; name: string; call: Text; state: ToolState; result?: Text; more?: boolean }
-  | { kind: "event"; id: string; seq: number; plugin: string; line: Text; more?: boolean }
-  | { kind: "print"; id: string; text: Text; more?: boolean }
-  | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage };
+  | { kind: "tool"; id: string; seq: number; toolUseId: string; name: string; call: Text; state: ToolState; result?: Text; card?: CardBlock[]; child?: string; more?: boolean }
+  | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: CardBlock[]; more?: boolean }
+  | { kind: "print"; id: string; after: number; text: Text; more?: boolean }
+  /** 发给模型的系统提示词，第一次请求和之后变了时各一项（changed）；不在日志里，从日志读的对话没有它 */
+  | { kind: "system"; id: string; after: number; sections: SystemSection[]; changed?: true }
+  | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage; changes?: FileChange[]; untracked?: true };
 
 type ToolItem = Extract<Item, { kind: "tool" }>;
 
@@ -28,6 +32,20 @@ const MAX_DETAIL_LINES = 2000;
 export const MAX_DETAILS = 200_000;
 /** 最多记着这么多项的展开内容，最早的先丢；丢了的从日志重新算（见 frontend.ts 的 item/details） */
 const MAX_KEPT_DETAILS = 300;
+/** 对话项里的卡片序列化后最多这么多字节：多的块从后往前换成 omitted，完整的经 item/details 取 */
+export const MAX_CARD_BYTES = 16 * 1024;
+/** 对话项里 terminal 块的输出只留最后这么多行 */
+const MAX_TERMINAL_LINES = 200;
+/** 块被省略时留下的标题字段 */
+const TITLE_FIELDS = ["path", "command", "added", "removed", "exitCode"] as const;
+
+/** 一项展开的内容：插件给的 details，和对话项里放不下的完整卡片 */
+export interface Expanded {
+  details?: Text;
+  card?: CardBlock[];
+  /** 卡片里有结果的图片：原图不记在这里，item/details 用 originals 重新算 */
+  images?: true;
+}
 
 /** 去掉字符串里旧写法的 ANSI 颜色：外壳只认 Span 的样式。片段和嵌套照留 */
 export function clean(t: Text | undefined | null): Text {
@@ -51,6 +69,51 @@ const firstLine = (t: Text): Text => (typeof t === "string" ? t.split("\n")[0]! 
 const textOf = (blocks: Block[]) => blocks.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("\n");
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** 插件给的块去掉 ANSI 颜色；不是 { type: string } 的扔掉 */
+function cleanCard(card: unknown): CardBlock[] {
+  if (!Array.isArray(card)) return [];
+  return card.flatMap((b): CardBlock[] => {
+    if (b === null || typeof b !== "object" || typeof (b as { type?: unknown }).type !== "string") return [];
+    const block = b as CardBlock;
+    switch (block.type) {
+      case "text":
+        return [{ ...block, text: clean(block.text) }];
+      case "terminal":
+        return [{ ...block, output: stripVTControlCharacters(String(block.output ?? "")) }];
+      case "table":
+        return [{ ...block, rows: Array.isArray(block.rows) ? block.rows.map((r) => (Array.isArray(r) ? r.map(clean) : [])) : [] }];
+      default:
+        return [block];
+    }
+  });
+}
+
+/**
+ * 对话项里放得下的卡片：terminal 只留最后 MAX_TERMINAL_LINES 行，整张超过 MAX_CARD_BYTES 时从后往前把块换成
+ * 只有标题字段的 { omitted: true }。cut 说明有没有省略（这时完整的卡片要留着给 item/details）
+ */
+export function fitCard(card: CardBlock[]): { shown: CardBlock[]; cut: boolean } {
+  let cut = false;
+  const shown = card.map((b): CardBlock => {
+    if (b.type !== "terminal") return b;
+    const lines = b.output.split("\n");
+    if (lines.length <= MAX_TERMINAL_LINES) return b;
+    cut = true;
+    return { ...b, output: lines.slice(-MAX_TERMINAL_LINES).join("\n") };
+  });
+  // 缩略图的大小有上限（thumb.ts），不算在里面：省略的只是文字一类的块
+  const size = () => Buffer.byteLength(JSON.stringify(shown, (k, v) => (k === "ref" ? "" : v)));
+  for (let i = shown.length - 1; i >= 0 && size() > MAX_CARD_BYTES; i--) {
+    const b = shown[i] as Record<string, unknown>;
+    if (b.type === "image") continue;
+    const stub: Record<string, unknown> = { type: b.type, omitted: true };
+    for (const k of TITLE_FIELDS) if (b[k] !== undefined) stub[k] = b[k];
+    shown[i] = stub as unknown as CardBlock;
+    cut = true;
+  }
+  return { shown, cut };
+}
+
 /** 显示用的路径：工作目录里的用相对路径，其余用绝对路径；都用正斜杠（同 tui 的 render.ts） */
 function display(cwd: string, full: string): string {
   const rel = path.relative(cwd, full);
@@ -73,6 +136,42 @@ export interface ItemsOptions {
   warn(message: string): void;
   /** 跟着正在跑的会话（调用 renderer.before）；重新算日志里已有的内容时为 false：文件已经变了 */
   live: boolean;
+  /** image 块放原图而不是缩略图（item/details 重新算一项时） */
+  originals?: boolean;
+  /** 子会话（子 Agent）的对话：父会话交给它的话（origin 是 runtime）也显示成 user 项 */
+  child?: boolean;
+  /** 缩略图先不解码（itemsOf）：image 块上挂着原图，要发出去的那些再经 withThumbs 解 */
+  lazy?: boolean;
+}
+
+/** 缩略图按"调用:第几块:大小"记着，往回翻页、重新算日志时不用再解码；解不了的记 undefined */
+const thumbs = new Map<string, Thumbnail | undefined>();
+const MAX_THUMBS = 200;
+
+/** 还没解码的 image 块上挂的原图：Symbol 的键 JSON 不带、fitCard 也不算大小 */
+const PENDING = Symbol("pending thumbnail");
+type Pending = { key: string; mediaType: string; data: string };
+
+/** 一张缩略图：记着的直接用，否则解码后记下 */
+function thumbOf({ key, mediaType, data }: Pending): Thumbnail | undefined {
+  if (thumbs.has(key)) return thumbs.get(key);
+  const thumb = thumbnail(mediaType, data);
+  thumbs.set(key, thumb);
+  while (thumbs.size > MAX_THUMBS) thumbs.delete(thumbs.keys().next().value!);
+  return thumb;
+}
+
+/** 缩略图的 image 块；解不了又太大：只说有一张图，点开取原图 */
+const imageBlock = (thumb: Thumbnail | undefined): CardBlock => (thumb ? { type: "image", ...thumb } : ({ type: "image", omitted: true } as unknown as CardBlock));
+
+/**
+ * lazy 算出的对话项、展开内容（有 card 的）：卡片里没解码的图片换成缩略图。一个日志重新算一遍时只解要发出去的那些，
+ * 不然图片多于 MAX_THUMBS 的会话每次翻页都要把全部图片解一遍（缓存按顺序被挤掉）
+ */
+export function withThumbs<T extends object>(x: T): T {
+  const card = (x as { card?: CardBlock[] }).card;
+  if (!card?.some((b) => PENDING in b)) return x;
+  return { ...x, card: card.map((b) => (PENDING in b ? imageBlock(thumbOf((b as { [PENDING]: Pending })[PENDING])) : b)) };
 }
 
 export class Items {
@@ -84,18 +183,26 @@ export class Items {
   readonly #befores = new Map<string, unknown>();
   /** 调用行省略了的参数（renderer.details），结果出来后放在展开内容的最前面 */
   readonly #callDetails = new Map<string, Text>();
-  readonly #details = new Map<string, Text>();
+  readonly #details = new Map<string, Expanded>();
+  /** 正在跑的调用的决定在哪些事件里（linkChild 按它找） */
+  readonly #decidedIn = new Map<string, string[]>();
   readonly #failed = new Set<string>();
   #turnUsage: Required<Usage> | undefined;
+  /** 这一轮到目前的工具调用 */
+  #turnCalls: { toolUseId: string; name: string }[] = [];
+  /** turn 项的 id → 那一轮的工具调用：本轮改动（undo@1 的 changes）按它们找 */
+  readonly #calls = new Map<string, { toolUseId: string; name: string }[]>();
   /** 最近一轮以 error、aborted 结束：随后抛出的同一个错误前端不必再显示 */
   turnFailed = false;
+  /** 日志里记的系统提示词：第一次和变了时在那次请求处放一个 system 项 */
+  readonly #system = new SystemTracker();
 
   constructor(options: ItemsOptions) {
     this.#o = options;
   }
 
   /** 一项展开的内容；没有或已经丢了时 undefined */
-  details(id: string): Text | undefined {
+  details(id: string): Expanded | undefined {
     return this.#details.get(id);
   }
 
@@ -104,13 +211,31 @@ export class Items {
     return this.#names.get(toolUseId);
   }
 
+  /** 一轮（turn 项的 id）的工具调用；不认识这一轮时 undefined */
+  turnCalls(turnId: string): { toolUseId: string; name: string }[] | undefined {
+    return this.#calls.get(turnId);
+  }
+
   /** 记下一项展开的内容，返回有没有 */
   keep(id: string, details: Text | undefined): boolean {
-    if (!hasText(details)) return false;
+    return this.#expand(id, details).more === true;
+  }
+
+  /** 记下一项展开的内容和放不下的完整卡片；返回对话项要加上的 card、more */
+  #expand(id: string, details: Text | undefined, card?: unknown, images = false): { card?: CardBlock[]; more?: true } {
+    const full = cleanCard(card);
+    const fit = full.length ? fitCard(full) : undefined;
+    const kept: Expanded = {
+      ...(hasText(details) ? { details: clean(details) } : {}),
+      ...(fit?.cut || images ? { card: full } : {}),
+      ...(images ? { images: true as const } : {}),
+    };
+    const shown = fit ? { card: fit.shown } : {};
     this.#details.delete(id);
-    this.#details.set(id, clean(details));
+    if (kept.details === undefined && kept.card === undefined) return shown;
+    this.#details.set(id, kept);
     while (this.#details.size > MAX_KEPT_DETAILS) this.#details.delete(this.#details.keys().next().value!);
-    return true;
+    return { ...shown, more: true };
   }
 
   #renderer(name: string): { plugin: string; renderer: ToolRenderer } | undefined {
@@ -192,7 +317,7 @@ export class Items {
   }
 
   #completed(d: EventDataMap["tool.completed"]): void {
-    const item = this.#tools.get(d.toolUseId);
+    let item = this.#tools.get(d.toolUseId);
     if (!item) return;
     const name = item.name;
     const text = textOf(d.content).trim();
@@ -201,16 +326,19 @@ export class Items {
       r.result?.({ toolUseId: d.toolUseId, input: this.#inputs.get(d.toolUseId), text, isError: d.isError === true, before: this.#befores.get(d.toolUseId) }),
     );
     const state: ToolState = d.isError ? "error" : "done";
+    // 子 Agent 的对话：日志里的结果带着它（重新算的、恢复的会话也有）
+    if (d.child && item.child !== d.child.sessionId) this.#tools.set(d.toolUseId, (item = { ...item, child: d.child.sessionId }));
     this.#forget(d.toolUseId);
-    // null：插件不要显示结果
-    if (mine === null) {
-      const more = this.keep(d.toolUseId, call);
-      this.#update(item, { state, ...(more ? { more } : {}) });
+    // 结果里的图片：卡片最后的 image 块
+    const pictures = this.#pictures(d.toolUseId, d.content);
+    const withPictures = (card: unknown) => [...cleanCard(card), ...pictures];
+    // null：插件不要显示结果；line 是 null：不显示结果行，只有卡片
+    if (mine === null || mine?.line === null) {
+      this.#update(item, { state, ...this.#expand(d.toolUseId, call, withPictures(mine?.card), pictures.length > 0) });
       return;
     }
     if (mine && hasText(mine.line)) {
-      const more = this.keep(d.toolUseId, joinDetails([call, mine.details]));
-      this.#update(item, { state, result: clean(firstLine(mine.line)), ...(more ? { more } : {}) });
+      this.#update(item, { state, result: clean(firstLine(mine.line!)), ...this.#expand(d.toolUseId, joinDetails([call, mine.details]), withPictures(mine.card), pictures.length > 0) });
       return;
     }
     const lines = text.split("\n");
@@ -218,14 +346,56 @@ export class Items {
     const width = d.isError ? 200 : 160;
     const hidden = lines.length > shown || lines.some((l) => l.length > width);
     const full = lines.length > MAX_DETAIL_LINES ? `${lines.slice(0, MAX_DETAIL_LINES).join("\n")}\n… ${lines.length - MAX_DETAIL_LINES} more lines` : text;
-    const more = this.keep(d.toolUseId, joinDetails([call, hidden ? full : undefined]));
     const result: Text = d.isError
       ? { text: lines.slice(0, shown).map((l) => clip(l, width)).join("\n"), style: "error" }
       : `${clip(lines[0] ?? "", width)}${lines.length > 1 ? ` (+${lines.length - 1} lines)` : ""}`;
-    this.#update(item, { state, result, ...(more ? { more } : {}) });
+    // 只给了卡片（或者结果里有图片）：卡片代替完整的结果文字
+    const card = withPictures(mine?.card);
+    // 出错时展开的总是完整的原因（卡片头里的一行会被截断）
+    const rest: Text | undefined = d.isError ? { text: full, style: "error" } : hidden ? full : undefined;
+    const expanded = card.length ? this.#expand(d.toolUseId, call, card, pictures.length > 0) : this.#expand(d.toolUseId, joinDetails([call, rest]));
+    this.#update(item, { state, result, ...expanded });
+  }
+
+  /** 结果里的图片换成 image 块：平时是缩略图，originals 时是原图（item/details） */
+  #pictures(toolUseId: string, content: Block[]): CardBlock[] {
+    const out: CardBlock[] = [];
+    for (const [i, b] of content.entries()) {
+      if (b.kind !== "image") continue;
+      const source = b.source as { type?: unknown; media_type?: unknown; data?: unknown } | null;
+      if (source?.type !== "base64" || typeof source.media_type !== "string" || typeof source.data !== "string") continue;
+      if (this.#o.originals) {
+        out.push({ type: "image", ref: dataUrl(source.media_type, source.data) });
+        continue;
+      }
+      const pending: Pending = { key: `${toolUseId}:${i}:${source.data.length}`, mediaType: source.media_type, data: source.data };
+      if (this.#o.lazy && !thumbs.has(pending.key)) out.push({ type: "image", [PENDING]: pending } as unknown as CardBlock);
+      else out.push(imageBlock(thumbOf(pending)));
+    }
+    return out;
+  }
+
+  /**
+   * 正在跑的一次调用开了子会话（子 Agent）：子会话的 parent.eventId 是这次调用的决定所在的事件（tool.decided，
+   * 或者审批的回答）。找到那次调用就给它的项加上 child，返回有没有找到
+   */
+  linkChild(eventId: string, child: string): boolean {
+    for (const [toolUseId, events] of this.#decidedIn) {
+      if (!events.includes(eventId)) continue;
+      const item = this.#tools.get(toolUseId);
+      if (!item) return false;
+      if (item.child !== child) this.#update(item, { child });
+      return true;
+    }
+    return false;
+  }
+
+  #decidedAt(eventId: string, toolUseId: string): void {
+    this.#decidedIn.set(toolUseId, [...(this.#decidedIn.get(toolUseId) ?? []), eventId]);
   }
 
   #forget(toolUseId: string): void {
+    this.#decidedIn.delete(toolUseId);
     this.#inputs.delete(toolUseId);
     this.#befores.delete(toolUseId);
     this.#callDetails.delete(toolUseId);
@@ -239,18 +409,30 @@ export class Items {
         const d = e.data as EventDataMap["input.received"];
         if (d.kind === "message") {
           // 宿主附带的说明（例如自动续写）不是用户说的话
-          const text = d.content.flatMap((b) => (b.kind === "text" && b.origin.by === "user" ? [b.text] : [])).join("\n");
-          if (text) this.#o.emit("add", { kind: "user", id: `u${e.seq}`, seq: e.seq, text });
+          const text = d.content.flatMap((b) => (b.kind === "text" && (b.origin.by === "user" || (this.#o.child === true && b.origin.by === "runtime")) ? [b.text] : [])).join("\n");
+          // 用户贴进来的图片：缩略图，原图经 item/details
+          const id = `u${e.seq}`;
+          const pictures = this.#pictures(id, d.content.filter((b) => b.origin.by === "user"));
+          if (text || pictures.length) this.#o.emit("add", { kind: "user", id, seq: e.seq, text, ...(pictures.length ? this.#expand(id, undefined, pictures, true) : {}) });
         } else if (d.kind === "approval") {
           // 对等待审批的调用的回答：和关卡直接决定的一样
           const input = this.#inputs.get(d.toolUseId);
+          this.#decidedAt(e.id, d.toolUseId);
           this.#decided(e.seq, { toolUseId: d.toolUseId, decision: d.approved ? "allow" : "deny", input, ...(d.approved || !d.reason ? {} : { reason: d.reason }) });
         }
         return;
       }
-      case "model.requested":
-        this.#turnUsage ??= { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+      case "derived.recorded": {
+        const d = e.data as EventDataMap["derived.recorded"];
+        this.#system.recorded(d.key, d.value);
         return;
+      }
+      case "model.requested": {
+        this.#turnUsage ??= { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+        const sys = this.#system.take();
+        if (sys) this.#o.emit("add", { kind: "system", id: `sys${e.seq}`, after: e.seq, sections: sys.sections, ...(sys.previous ? { changed: true as const } : {}) });
+        return;
+      }
       case "model.responded": {
         const d = e.data as EventDataMap["model.responded"];
         this.#count(d.usage);
@@ -258,10 +440,15 @@ export class Items {
         if (thinking) this.#o.emit("add", { kind: "thinking", id: `k${e.seq}`, seq: e.seq, text: thinking });
         const text = textOf(d.content).trim();
         if (text) this.#o.emit("add", { kind: "assistant", id: `a${e.seq}`, seq: e.seq, text });
-        for (const b of d.content) if (b.kind === "tool_use") this.#names.set(b.id, b.name);
+        for (const b of d.content) {
+          if (b.kind !== "tool_use") continue;
+          this.#names.set(b.id, b.name);
+          this.#turnCalls.push({ toolUseId: b.id, name: b.name });
+        }
         return;
       }
       case "tool.decided":
+        this.#decidedAt(e.id, (e.data as EventDataMap["tool.decided"]).toolUseId);
         return this.#decided(e.seq, e.data as EventDataMap["tool.decided"]);
       case "tool.completed":
         return this.#completed(e.data as EventDataMap["tool.completed"]);
@@ -277,6 +464,8 @@ export class Items {
         this.turnFailed = d.reason === "error" || d.reason === "aborted";
         const usage = this.#turnUsage;
         this.#turnUsage = undefined;
+        this.#calls.set(`t${e.seq}`, this.#turnCalls);
+        this.#turnCalls = [];
         this.#o.emit("add", { kind: "turn", id: `t${e.seq}`, seq: e.seq, reason: d.reason, ...(d.error ? { error: d.error } : {}), ...(usage ? { usage } : {}) });
         return;
       }
@@ -312,8 +501,7 @@ export class Items {
         return this.#renderFailed(found.plugin, e.type, err);
       }
       if (!shown || !hasText(shown.line)) return;
-      const more = this.keep(id, shown.details);
-      this.#o.emit("add", { kind: "event", id, seq: e.seq, plugin, line: clean(firstLine(shown.line)), ...(more ? { more } : {}) });
+      this.#o.emit("add", { kind: "event", id, seq: e.seq, plugin, line: clean(firstLine(shown.line)), ...this.#expand(id, shown.details, shown.card) });
       return;
     }
     if (!e.type.endsWith("/notice")) return;
@@ -324,12 +512,13 @@ export class Items {
   }
 }
 
-/** 把一段日志整个算成对话项（恢复的会话、往回翻页、取丢了的展开内容）：后来的更新换掉同一项 */
+/** 把一段日志整个算成对话项（恢复的会话、往回翻页、取丢了的展开内容）：后来的更新换掉同一项。卡片里的图片要发出去前经 withThumbs */
 export function itemsOf(events: LogEvent[], opts: Omit<ItemsOptions, "emit" | "live">): { items: Item[]; details: Items } {
   const byId = new Map<string, Item>();
   const details = new Items({
     ...opts,
     live: false,
+    lazy: true,
     emit: (_op, item) => {
       byId.set(item.id, item);
     },

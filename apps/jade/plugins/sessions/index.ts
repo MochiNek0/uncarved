@@ -88,12 +88,19 @@ export default definePlugin({
     const file = path.join(ctx.home, "state", "sessions.jsonl");
     // 核心清理掉的会话（jade/core 的 keepSessionDays）还留在索引里：日志不在了就不列
     const logOf = (id: string) => path.join(ctx.home, "sessions", `${id.toLowerCase()}.jsonl`);
-    const list = async (cwd: string) => {
-      const all = await listSessions(file, cwd);
-      const kept = await Promise.all(all.map((s) => access(logOf(s.id)).then(() => true, () => false)));
-      return all.filter((_, i) => kept[i]);
+    const kept = async (sessions: SessionSummary[]) => {
+      const there = await Promise.all(sessions.map((s) => access(logOf(s.id)).then(() => true, () => false)));
+      return sessions.filter((_, i) => there[i]);
     };
-    ctx.provide("sessions@1", { list } satisfies SessionIndex);
+    const list = async (cwd: string) => kept(await listSessions(file, cwd));
+    const all = async () => {
+      const groups = await Promise.all([...(await listAllSessions(file)).values()].map(kept));
+      return groups
+        .filter((g) => g.length > 0)
+        .map((g) => ({ cwd: g[0]!.cwd, sessions: g }))
+        .sort((a, b) => b.sessions[0]!.at.localeCompare(a.sessions[0]!.at));
+    };
+    ctx.provide("sessions@1", { list, all } satisfies SessionIndex);
     const commands = ctx.require<Commands>("commands@1");
 
     commands.register({

@@ -39,7 +39,21 @@ describe("todo_write", () => {
     expect(todoRenderer.summary!(input)).toBe("1/3 · now: edit the file");
     expect(plain(todoRenderer.call!(input)!)).toBe("Todos 1/3 · now: edit the file");
     expect(todoRenderer.details!(input)).toBe("[x] read\n[~] edit  the\nfile\n[ ] test");
-    expect(todoRenderer.result!({ toolUseId: "t", input, text: "ok", isError: false })).toBeNull();
+    // 结果行不显示（line 是 null）；桌面版的卡片里是清单的表格
+    expect(todoRenderer.result!({ toolUseId: "t", input, text: "ok", isError: false })).toEqual({
+      line: null,
+      card: [
+        {
+          type: "table",
+          columns: ["Status", "Todo"],
+          rows: [
+            [{ text: "done", style: "ok" }, "read"],
+            [{ text: "in progress", style: "accent" }, "edit  the\nfile"],
+            [{ text: "pending", style: "dim" }, "test"],
+          ],
+        },
+      ],
+    });
     expect(todoRenderer.result!({ toolUseId: "t", input, text: "bad", isError: true })).toBeUndefined();
     expect(todoRenderer.summary!(null)).toBe("0/0");
   });

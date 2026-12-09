@@ -14,6 +14,7 @@ import type { ToolMeta } from "@uncarved/jade-api";
 import { grepTool } from "./grep.ts";
 import { MAX_PDF_BYTES, PAGES_HELP, readPdf } from "./pdf.ts";
 import { globMatcher, run } from "./sys.ts";
+import { FRAMES_HELP, FROM_HELP, readVideo, TO_HELP, VIDEO_TYPES } from "./video.ts";
 
 const MAX_LINES = 2000;
 const MAX_LINE_CHARS = 2000;
@@ -54,6 +55,8 @@ export interface FsOptions {
   seen?: SeenFiles;
   /** 模型能不能直接读 PDF（models@1 的 pdf），每次读时取。不能读时 read_file 在本地把 PDF 转成文字；不给时算能读 */
   pdf?: () => boolean;
+  /** 模型能不能直接看视频（models@1 的 video），每次读时取。不能看时 read_file 在本地抽帧；不给时算不能看 */
+  video?: () => boolean;
 }
 
 /** 读过或写过的文件当时的样子；只在本会话、本进程内有效，恢复的会话要重新读 */
@@ -132,13 +135,23 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
   const readFileTool: Tool = {
     name: "read_file",
     description:
-      "Read a UTF-8 text file, an image (png, jpg, gif, webp) or a PDF. Text is returned as lines prefixed with their 1-based line number and a tab. " +
+      "Read a UTF-8 text file, an image (png, jpg, gif, webp), a PDF or a video (mp4, mov, webm, mkv, avi and others; needs ffmpeg). Text is returned as lines prefixed with their 1-based line number and a tab. " +
       `At most ${MAX_LINES} lines (about ${MAX_READ_CHARS / 1000}k characters) are returned per call; use offset (1-based start line) and limit to page through larger files. ` +
       `Lines longer than ${MAX_LINE_CHARS} characters are cut and marked "[line truncated]"; do not copy a cut line into edit_file. ` +
-      "A PDF is read in pages (see pages).",
+      "A PDF is read in pages (see pages). " +
+      "A video comes with its length, size and text subtitles, and as still frames with their times (or as the video itself when the model can watch videos): " +
+      "read the whole video first, then read again with from, to and frames to look closely at a part; this is much quicker than taking frames with ffmpeg yourself.",
     inputSchema: {
       type: "object",
-      properties: { path: str, offset: int, limit: int, pages: { type: "string", description: PAGES_HELP } },
+      properties: {
+        path: str,
+        offset: int,
+        limit: int,
+        pages: { type: "string", description: PAGES_HELP },
+        from: { type: "string", description: FROM_HELP },
+        to: { type: "string", description: TO_HELP },
+        frames: { type: "integer", description: FRAMES_HELP },
+      },
       required: ["path"],
       additionalProperties: false,
     },
@@ -146,7 +159,15 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
     concurrency: "safe",
     idempotent: true,
     async execute(input, ctx) {
-      const { path: p, offset = 1, limit = MAX_LINES, pages } = input as { path: string; offset?: number; limit?: number; pages?: string };
+      const { path: p, offset = 1, limit = MAX_LINES, pages, from, to, frames } = input as {
+        path: string;
+        offset?: number;
+        limit?: number;
+        pages?: string;
+        from?: string | number;
+        to?: string | number;
+        frames?: number;
+      };
       if (limit < 1) return { content: "limit must be at least 1", isError: true };
       const full = at(p);
       const info = await stat(full);
@@ -162,11 +183,14 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
         };
         return { content: [image] };
       }
+      if (VIDEO_TYPES[path.extname(full).toLowerCase()]) {
+        return readVideo(full, { from, to, frames, native: opts.video?.() ?? false, name: display(cwd, full), origin: { by: "tool", name: "read_file" }, signal: ctx.signal });
+      }
       if (path.extname(full).toLowerCase() === ".pdf") {
         if (info.size > MAX_PDF_BYTES) return { content: `PDF is ${info.size} bytes; at most ${MAX_PDF_BYTES} can be read`, isError: true };
-        return readPdf(await readFile(full), { pages, documents: opts.pdf?.() ?? true, name: display(cwd, full), origin: { by: "tool", name: "read_file" }, signal: ctx.signal });
+        // 有的模型把可选参数都填上，pages 给 ""：当没给
+        return readPdf(await readFile(full), { pages: pages || undefined, documents: opts.pdf?.() ?? true, name: display(cwd, full), origin: { by: "tool", name: "read_file" }, signal: ctx.signal });
       }
-      if (pages !== undefined) return { content: "pages is only for PDF files; use offset and limit for text", isError: true };
       const buf = await readFile(full);
       if (buf.subarray(0, 8000).includes(0)) {
         return { content: `${display(cwd, full)} is a binary file (${buf.length} bytes) and cannot be shown as text`, isError: true };
@@ -174,7 +198,11 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
       // 不是 UTF-8 的文件（多半是 GBK）照样给模型看，但不算读过：改它会把原来的字节写坏
       const strict = utf8(buf);
       const text = strict ?? legacyText(buf);
-      const note = strict === undefined ? `\n(${notUtf8(display(cwd, full))})` : "";
+      // 有的模型把可选参数都填上：文本文件不管 pages、不报错，但说一声，免得它以为读到的就是那几页
+      const pagesNote =
+        (pages ? "\n(pages is only for PDF files and was ignored; use offset and limit for text)" : "") +
+        ((from !== undefined && from !== "") || (to !== undefined && to !== "") || frames ? "\n(from, to and frames are only for videos and were ignored)" : "");
+      const note = (strict === undefined ? `\n(${notUtf8(display(cwd, full))})` : "") + pagesNote;
       if (strict !== undefined) remember(full, info, opts.responses?.calls ?? -1, ctx?.toolUseId);
       if (text.length === 0) return { content: "(empty file)" };
       const lines = text.split(/\r?\n/);

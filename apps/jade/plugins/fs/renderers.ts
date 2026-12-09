@@ -7,8 +7,8 @@ import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { Span, Text } from "@uncarved/jade-api";
-import type { ToolRenderer } from "@uncarved/jade-api/services";
-import { diffLines, diffStats, renderDiff } from "./diff.ts";
+import type { CardBlock, ToolRenderer } from "@uncarved/jade-api/services";
+import { diffLines, diffStats, renderDiff, unifiedPatch } from "./diff.ts";
 import { applyEditsToText, display, type Edit } from "./fs.ts";
 import { added, clip, dim, lines as joinLines, removed, warn } from "./style.ts";
 
@@ -66,6 +66,8 @@ interface FileDiff {
   added: number;
   removed: number;
   text: Text;
+  /** 桌面版卡片里的 diff 块 */
+  card: CardBlock;
 }
 
 /** 对话里折叠的 diff 最多显示这么多行 */
@@ -96,7 +98,8 @@ function fileDiff(cwd: string, tool: FileTool, input: unknown): FileDiff | undef
   }
   const lines = diffLines(before ?? "", after);
   const { added, removed } = diffStats(lines);
-  return { added, removed, text: renderDiff(before ?? "", after, MAX_DIFF_LINES, lines) };
+  const card: CardBlock = { type: "diff", path: pathOf(cwd, i), added, removed, patch: unifiedPatch(lines) };
+  return { added, removed, text: renderDiff(before ?? "", after, MAX_DIFF_LINES, lines), card };
 }
 
 /** 修改文件的工具：预览是 diff；结果行后面是增删的行数，展开看完整的 diff */
@@ -111,10 +114,31 @@ function fileRenderer(cwd: string, tool: FileTool, summary: (input: unknown) => 
       if (!diff || isError) return undefined;
       const [first = "", ...rest] = text.split("\n");
       const extra = rest.length ? [capped(rest, MAX_RESULT_LINES)] : [];
-      return { line: [dim(`${clip(first, 150)} `), added(`+${diff.added}`), " ", removed(`-${diff.removed}`)], details: joinLines([...extra, diff.text]) };
+      return {
+        line: [dim(`${clip(first, 150)} `), added(`+${diff.added}`), " ", removed(`-${diff.removed}`)],
+        details: joinLines([...extra, diff.text]),
+        card: [...(rest.length ? [{ type: "terminal" as const, output: rest.join("\n") }] : []), diff.card],
+      };
     },
   };
 }
+
+/** read_file 的结果（"行号\t内容" 的行）在桌面版里是带行号的代码；图片、PDF、出错时照默认的显示 */
+function readCard(cwd: string, input: unknown, text: string): CardBlock[] | undefined {
+  const rows: string[] = [];
+  let start: number | undefined;
+  for (const row of text.split("\n")) {
+    const m = /^(\d+)\t(.*)$/.exec(row);
+    if (!m) break;
+    start ??= Number(m[1]);
+    rows.push(m[2]!);
+  }
+  if (start === undefined) return undefined;
+  return [{ type: "code", path: pathOf(cwd, args(input)), text: rows.join("\n"), startLine: start }];
+}
+
+/** grep、glob 的结果在桌面版里等宽显示 */
+const listCard = (text: string): CardBlock[] | undefined => (text ? [{ type: "code", text }] : undefined);
 
 export function fsRenderers(cwd: string): ToolRenderer[] {
   // 默认摘要是 path 参数，审批插件换成绝对路径后太长：统一换回相对路径
@@ -125,7 +149,14 @@ export function fsRenderers(cwd: string): ToolRenderer[] {
     return `${i.pattern}${at && at !== "." ? ` in ${at}` : ""}`;
   };
   return [
-    { tool: "read_file", summary: where },
+    {
+      tool: "read_file",
+      summary: where,
+      result: ({ input, text, isError }) => {
+        const card = isError ? undefined : readCard(cwd, input, text);
+        return card ? { card } : undefined;
+      },
+    },
     { tool: "list_dir", summary: where },
     fileRenderer(cwd, "edit_file", where),
     fileRenderer(cwd, "multi_edit", (input) => {
@@ -133,7 +164,7 @@ export function fsRenderers(cwd: string): ToolRenderer[] {
       return `${pathOf(cwd, i)}, ${Array.isArray(i.edits) ? i.edits.length : 0} edits`;
     }),
     fileRenderer(cwd, "write_file", where),
-    { tool: "grep", summary: search },
-    { tool: "glob", summary: search },
+    { tool: "grep", summary: search, result: ({ text, isError }) => (isError || !listCard(text) ? undefined : { card: listCard(text) }) },
+    { tool: "glob", summary: search, result: ({ text, isError }) => (isError || !listCard(text) ? undefined : { card: listCard(text) }) },
   ];
 }

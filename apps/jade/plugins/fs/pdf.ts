@@ -41,6 +41,15 @@ export function readsPdf(models: Models | undefined, sessionModel: string | unde
   };
 }
 
+/** 模型能不能直接看视频（models@1 的 video）：同 readsPdf */
+export function readsVideo(models: Models | undefined, sessionModel: string | undefined): () => boolean {
+  return () => {
+    if (!models) return false;
+    const model = sessionModel ? models.describe?.(sessionModel) : models.current();
+    return model?.video ?? false;
+  };
+}
+
 /** pages 参数的说明，read_file 的 inputSchema 和提示里用 */
 export const PAGES_HELP = `PDF only: the pages to read, e.g. "3" or "1-10" (at most ${MAX_PDF_PAGES} per call). Without it a PDF of up to ${DEFAULT_PDF_PAGES} pages is read whole, a longer one from page 1 to ${DEFAULT_PDF_PAGES}.`;
 

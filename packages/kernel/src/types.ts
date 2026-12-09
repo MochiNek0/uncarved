@@ -39,6 +39,8 @@ export type Block =
   | (BlockBase & { kind: "text"; text: string })
   | (BlockBase & { kind: "image"; source: unknown })
   | (BlockBase & { kind: "document"; source: unknown })
+  /** 视频：source 和图片一样，{ type: "base64", media_type: "video/mp4", data } 或 { type: "url", url }。只有能看视频的模型收得到，别的发出前换成说明 */
+  | (BlockBase & { kind: "video"; source: unknown })
   | (BlockBase & { kind: "thinking"; text: string })
   | (BlockBase & { kind: "tool_use"; id: string; name: string; input: unknown })
   | (BlockBase & { kind: "tool_result"; toolUseId: string; content: Block[]; isError: boolean })

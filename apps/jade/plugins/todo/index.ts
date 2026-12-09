@@ -14,7 +14,7 @@
 
 import type { Block, LocalHookSpec, LogEvent, Message, Tool, UserInput } from "uncarved";
 import { definePlugin, type SessionContext, type Span, type Text, type UI } from "@uncarved/jade-api";
-import type { Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+import type { CardBlock, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
 
 export type TodoStatus = "pending" | "in_progress" | "completed";
 
@@ -238,9 +238,16 @@ export const todoRenderer: ToolRenderer = {
   summary: (input) => progressLine(list(input)),
   call: (input) => [bold("Todos"), " ", progressLine(list(input))],
   details: (input) => renderTodos(list(input)),
-  // 清单就是参数，结果不再显示（出错时照常显示）
-  result: ({ isError }) => (isError ? undefined : null),
+  // 清单就是参数，结果不再显示（出错时照常显示）；桌面版的卡片里是清单的表格
+  result: ({ isError, input }) => (isError ? undefined : { line: null, card: [todoTable(list(input))] }),
 };
+
+const STATUS: Record<TodoStatus, Span> = { pending: { text: "pending", style: "dim" }, in_progress: { text: "in progress", style: "accent" }, completed: { text: "done", style: "ok" } };
+
+/** 桌面版卡片里的清单 */
+export function todoTable(todos: Todo[]): CardBlock {
+  return { type: "table", columns: ["Status", "Todo"], rows: todos.map((t) => [STATUS[t?.status] ?? STATUS.pending, String(t?.content ?? "")]) };
+}
 
 /** 输入框上方的一块：还有没做完的项时显示，全部做完或清空时去掉（一轮结束时也去掉） */
 export function todoPanel(todos: Todo[]): Text | undefined {

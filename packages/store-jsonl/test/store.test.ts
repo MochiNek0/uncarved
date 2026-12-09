@@ -358,6 +358,48 @@ test("prune 只整组删除互相引用的会话；有锁的那组不删", async
   expect(await left()).toEqual(["d.jsonl", "l.jsonl", "q.jsonl"]);
 });
 
+test("delete 删掉要删的会话和它那一组（子会话），不管新旧；有锁、keep 的那组不删；别的空会话不碰", async () => {
+  const store = new JsonlLogStore(dir);
+  const input = line(2, "input.received");
+  await store.append("p", [line(1, "session.started"), input, line(3, "tool.completed", { child: { sessionId: "c", seq: 1 } })]);
+  await store.append("c", [line(1, "session.started", { parent: { sessionId: "p", eventId: "e2" } }), input]);
+  await store.append("other", [line(1, "session.started"), input]);
+  await store.append("empty", [line(1, "session.started"), line(2, "session.detached")]);
+  await store.append("l", [line(1, "session.started"), input]);
+  await store.append("k", [line(1, "session.started"), input]);
+  await age("empty", 1);
+  await writeFile(path.join(dir, "l.jsonl.lock"), "1:x");
+
+  expect((await store.delete(["P", "l", "k", "nope"], { keep: (id) => id === "k" })).sort()).toEqual(["c", "p"]);
+  expect(await left()).toEqual(["empty.jsonl", "k.jsonl", "l.jsonl", "other.jsonl"]);
+});
+
+test("delete 只顺着 parent 往下删：删分叉不碰原会话，被留下的日志引用的子会话留着", async () => {
+  const store = new JsonlLogStore(dir);
+  const input = line(2, "input.received");
+  const child = line(3, "tool.completed", { child: { sessionId: "c", seq: 1 } });
+  // a 跑过子会话 c，g 是 c 的子会话；b 是从 a 复制出的分叉，带着 a 的 child 引用
+  await store.append("a", [line(1, "session.started"), input, child]);
+  await store.append("c", [line(1, "session.started", { parent: { sessionId: "a", eventId: "e2" } }), input, line(3, "tool.completed", { child: { sessionId: "g", seq: 1 } })]);
+  await store.append("g", [line(1, "session.started", { parent: { sessionId: "c", eventId: "e2" } }), input]);
+  await store.append("b", [line(1, "session.started"), input, child, line(4, "input.received")]);
+
+  expect(await store.delete(["b"])).toEqual(["b"]);
+  expect(await left()).toEqual(["a.jsonl", "c.jsonl", "g.jsonl"]);
+
+  // 再分叉一次，删原会话：c 还被分叉引用，c 和它的子会话 g 都留着
+  await store.append("b2", [line(1, "session.started"), input, child]);
+  expect(await store.delete(["a"])).toEqual(["a"]);
+  expect(await left()).toEqual(["b2.jsonl", "c.jsonl", "g.jsonl"]);
+
+  // c 的 parent 是 a，不是分叉：删分叉时 c 不跟着走
+  expect(await store.delete(["b2"])).toEqual(["b2"]);
+  expect(await left()).toEqual(["c.jsonl", "g.jsonl"]);
+  // 直接删 c：连同 g
+  expect((await store.delete(["C"])).sort()).toEqual(["c", "g"]);
+  expect(await left()).toEqual([]);
+});
+
 test("prune 删掉不再被引用、放了一段时间的内容文件", async () => {
   const store = new JsonlLogStore(dir, { blobMinChars: 100 });
   const img = (b: Buffer): LogEvent => line(2, "input.received", { source: { type: "base64", media_type: "image/png", data: b.toString("base64") } });

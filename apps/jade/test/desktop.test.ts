@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { PNG } from "pngjs";
 
 const BIN = path.resolve(import.meta.dir, "../bin/jade.js");
 
@@ -20,12 +21,15 @@ afterEach(async () => {
 // 按这个会话里已有的回复数取脚本的下一条：{ say } 回一段话（带上收到的最后一句），{ tool } 调用一个工具
 const FAKE_MODEL = `import { readFileSync } from "node:fs";
 const script = JSON.parse(readFileSync(new URL("./script.json", import.meta.url), "utf8"));
+// 子 Agent（prompt 里有 [child] 的会话）按 child.json 回复
+const childScript = JSON.parse(readFileSync(new URL("./child.json", import.meta.url), "utf8"));
 const origin = { by: "model", provider: "scripted", model: "s1" };
 const provider = {
   id: "scripted",
   async complete(req) {
     const n = req.messages.filter((m) => m.role === "assistant").length;
-    const next = script[n];
+    const first = (req.messages[0]?.content ?? []).map((b) => b.text ?? "").join("");
+    const next = (first.includes("[child]") ? childScript : script)[n];
     if (!next) throw new Error("script exhausted");
     await new Promise((r) => setTimeout(r, next.delay ?? 0));
     if (next.tool) return { model: "s1", stopReason: "tool_use", content: [{ kind: "tool_use", id: "call" + n, name: next.tool.name, input: next.tool.input, origin, trust: "trusted" }] };
@@ -35,14 +39,15 @@ const provider = {
 };
 export default { process(ctx) {
   ctx.provide("provider@1", provider);
-  ctx.provide("models@1", { current: () => ({ kind: "scripted", model: "s1", via: "a script", contextWindow: 1000 }), complete: provider.complete, list: async () => [] });
+  ctx.provide("models@1", { current: () => ({ kind: "scripted", model: "s1", via: "a script", contextWindow: 1000, vision: true }), complete: provider.complete, list: async () => [] });
 } };`;
 
 type Step = { say: string; delay?: number } | { tool: { name: string; input: unknown }; delay?: number };
 type Message = { jsonrpc: "2.0"; id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { code: number; message: string } };
 
-async function desktop(script: Step[]) {
+async function desktop(script: Step[], childScript: Step[] = [], config?: Record<string, unknown>) {
   const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-home-")));
+  if (config) await writeFile(path.join(home, "config.json"), JSON.stringify(config));
   const cwd = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-cwd-")));
   tmp.push(home, cwd);
   const dir = path.join(home, "plugins", "fake-model");
@@ -53,8 +58,11 @@ async function desktop(script: Step[]) {
   );
   await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
   await writeFile(path.join(dir, "script.json"), JSON.stringify(script));
+  await writeFile(path.join(dir, "child.json"), JSON.stringify(childScript));
 
-  const child = spawn(process.execPath, [BIN, "--desktop"], { cwd, env: { ...process.env, JADE_HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
+  // bun test 自己按 UTC 跑，起的 jade 不设 TZ 时按本机时区：给它同一个时区，按天数的（activity）两边才对得上
+  const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const child = spawn(process.execPath, [BIN, "--desktop"], { cwd, env: { ...process.env, TZ, JADE_HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "";
   child.stderr.on("data", (d) => (stderr += d));
   /** jade 发来的全部消息：回复、通知、请求 */
@@ -111,7 +119,7 @@ describe("jade --desktop", () => {
     const d = await desktop([]);
     expect(await d.call("session/list")).toEqual({ error: { code: -32002, message: "send initialize first" } });
     const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
-    expect(info).toMatchObject({ protocol: 1, cwd: d.cwd, home: d.home, model: { kind: "scripted", model: "s1", contextWindow: 1000 }, services: { sessions: true, steer: true, withdraw: true } });
+    expect(info).toMatchObject({ protocol: 1, cwd: d.cwd, home: d.home, model: { kind: "scripted", model: "s1", contextWindow: 1000 }, services: { sessions: true, steer: true, withdraw: true, undo: true } });
     expect(typeof info.jade).toBe("string");
     expect(await d.call("nope")).toMatchObject({ error: { code: -32601 } });
     expect(await d.call("session/submit", { session: "missing", text: "x" })).toMatchObject({ error: { code: 1001 } });
@@ -134,7 +142,7 @@ describe("jade --desktop", () => {
     const s = await opened(d);
     expect(await d.call("session/submit", { session: s, text: "hello" })).toEqual({ as: "sent" });
     await d.turnEnded(s);
-    const items = d.items(s);
+    const items = d.items(s).filter((i) => i.kind !== "system");
     expect(items.map((i) => i.kind)).toEqual(["user", "assistant", "turn"]);
     expect(items[0]).toMatchObject({ text: "hello" });
     expect(items[1]).toMatchObject({ text: "one <hello>" });
@@ -142,6 +150,46 @@ describe("jade --desktop", () => {
     const phases = d.notes("session/phase", s).map((m) => m.params!.busy);
     expect(phases).toContain("Working");
     await d.next(() => d.notes("session/phase", s).at(-1)?.params?.busy === undefined);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("the system prompt sent to the model is an item at its first request, and again only when it changes", async () => {
+    const d = await desktop([{ say: "one" }, { say: "two" }, { say: "three" }]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "hello" });
+    await d.turnEnded(s);
+    const first = d.items(s).filter((i) => i.kind === "system");
+    expect(first).toHaveLength(1);
+    expect(first[0].changed).toBeUndefined();
+    expect(first[0].sections.some((x: { plugin: string; text: string }) => x.plugin === "jade/prompts" && x.text.length > 0)).toBe(true);
+    // 用户的消息、系统提示词、回复：放在这次请求处，回复之前
+    expect(d.items(s).map((i) => i.kind)).toEqual(["user", "system", "assistant", "turn"]);
+    await d.call("session/submit", { session: s, text: "again" });
+    await d.turnEnded(s, 2);
+    expect(d.items(s).filter((i) => i.kind === "system")).toHaveLength(1);
+    // 换到 plan 模式：它加了一段，下一次请求是"变了"的一项，轨迹里那一步说加了谁的
+    await d.call("mode/set", { mode: "plan" });
+    await d.call("session/submit", { session: s, text: "plan it" });
+    await d.turnEnded(s, 3);
+    const changed = d.items(s).filter((i) => i.kind === "system");
+    expect(changed).toHaveLength(2);
+    expect(changed[1].changed).toBe(true);
+    const { steps } = await d.call("session/trace", { session: s });
+    const sys = steps.filter((x: { kind: string }) => x.kind === "system");
+    expect(sys.map((x: { title: string }) => x.title)).toEqual(["System prompt", "System prompt changed"]);
+    expect(sys[1].preview).toContain("+ jade/modes");
+    expect(await d.call("trace/details", { session: s, id: sys[1].id })).toMatchObject({ output: expect.stringContaining("Added:") });
+    // 系统提示词记在日志里：关掉再恢复，对话的页和轨迹里都还在
+    await d.call("session/close", { session: s });
+    await d.call("session/open", { resume: s });
+    const page = await d.call("session/items", { session: s, limit: 100 });
+    const kept = page.items.filter((i: { kind: string }) => i.kind === "system");
+    expect(kept.map((i: { id: string; changed?: true }) => [i.id, i.changed])).toEqual(changed.map((i) => [i.id, i.changed]));
+    expect(page.items.map((i: { kind: string }) => i.kind).slice(0, 3)).toEqual(["user", "system", "assistant"]);
+    const again = (await d.call("session/trace", { session: s })).steps.filter((x: { kind: string }) => x.kind === "system");
+    expect(again.map((x: { title: string; preview: string }) => [x.title, x.preview])).toEqual(sys.map((x: { title: string; preview: string }) => [x.title, x.preview]));
+    expect(await d.call("trace/details", { session: s, id: again[0].id })).toMatchObject({ input: expect.stringContaining("jade/prompts") });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);
@@ -155,9 +203,12 @@ describe("jade --desktop", () => {
     expect((ask.params!.options as { value: string }[]).map((o) => o.value)).toContain("once");
     const awaiting = d.items(s).find((i) => i.kind === "tool");
     expect(awaiting).toMatchObject({ name: "write_file", state: "awaiting" });
+    expect(await d.next((m) => m.method === "session/attention")).toMatchObject({ params: { session: s, waiting: true } });
     d.write({ id: ask.id, result: { value: "once" } });
+    await d.next((m) => m.method === "session/attention" && m.params?.waiting === false);
     await d.turnEnded(s);
-    expect(d.items(s).find((i) => i.kind === "tool")).toMatchObject({ state: "done" });
+    // 卡片里是这次写入的 diff
+    expect(d.items(s).find((i) => i.kind === "tool")).toMatchObject({ state: "done", card: [{ type: "diff", path: "a.txt", added: 1, removed: 0, patch: "@@ -0,0 +1,1 @@\n+hi" }] });
     expect(await readFile(path.join(d.cwd, "a.txt"), "utf8")).toBe("hi");
     d.end();
     expect(await d.exited).toBe(0);
@@ -182,20 +233,26 @@ describe("jade --desktop", () => {
     const d = await desktop([]);
     const s = await opened(d);
     const list = (await d.call("commands/list")) as { name: string }[];
-    expect(list.map((c) => c.name)).toContain("cost");
+    expect(list.map((c) => c.name)).toContain("compact");
+    // 窗口里有按钮、菜单、设置页的不列；打出来照样能用
+    for (const name of ["resume", "clear", "model", "mode", "copy", "cost", "suggest", "computer", "search", "plugins"]) expect(list.map((c) => c.name)).not.toContain(name);
     expect(await d.call("session/submit", { session: s, text: "/cost" })).toEqual({ as: "command" });
     await d.next(() => d.items(s).filter((i) => i.kind === "print").length >= 2);
     const printed = d.items(s).filter((i) => i.kind === "print");
     expect(printed[0].text).toEqual({ text: "› /cost", style: "dim" });
+    // after：它之前最后一个日志事件，外壳按它把命令的输出插在对的位置
+    expect(typeof printed[0].after).toBe("number");
     await d.call("session/submit", { session: s, text: "/nope" });
     await d.next(() => d.items(s).some((i) => i.kind === "print" && JSON.stringify(i.text).includes("unknown command /nope")));
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);
 
-  test("a closed session resumes; session/items pages its conversation and item/details expands a tool result", async () => {
+  test("a closed session resumes; session/items pages its conversation and item/details gives the card too big for the item", async () => {
     const d = await desktop([{ tool: { name: "read_file", input: { path: "notes.txt" } } }, { say: "read" }, { say: "more" }, { say: "again" }]);
-    await writeFile(path.join(d.cwd, "notes.txt"), "line one\nline two\nline three\n");
+    // 超过 16 KB：对话项里的 code 块省略，完整的经 item/details 取
+    const lines = ["line one", "line two", "line three", ...Array.from({ length: 1000 }, (_, i) => `filler line ${i} ${"-".repeat(20)}`)];
+    await writeFile(path.join(d.cwd, "notes.txt"), `${lines.join("\n")}\n`);
     const s = await opened(d);
     await d.call("session/submit", { session: s, text: "read notes" });
     await d.turnEnded(s);
@@ -206,20 +263,266 @@ describe("jade --desktop", () => {
 
     const back = await d.call("session/open", { resume: s });
     expect(back).toMatchObject({ session: s, messages: 6 });
-    const last = await d.call("session/items", { session: s, limit: 3 });
-    expect(last.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "assistant", "turn"]);
+    // 读进来的文件超过假模型的上下文（1000 token），jade/compact 在第二轮清掉了旧的工具输出
+    const last = await d.call("session/items", { session: s, limit: 4 });
+    expect(last.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "event", "assistant", "turn"]);
     expect(last.more).toBe(true);
     const older = await d.call("session/items", { session: s, before: last.items[0].seq, limit: 100 });
     expect(older.more).toBe(false);
     const tool = older.items.find((i: { kind: string }) => i.kind === "tool");
-    expect(tool).toMatchObject({ name: "read_file", state: "done", more: true });
-    const { details } = await d.call("item/details", { session: s, id: tool.id });
-    expect(JSON.stringify(details)).toContain("line three");
+    expect(tool).toMatchObject({ name: "read_file", state: "done", more: true, card: [{ type: "code", path: "notes.txt", omitted: true }] });
+    const { card } = await d.call("item/details", { session: s, id: tool.id });
+    expect(card).toEqual([{ type: "code", path: "notes.txt", text: lines.join("\n"), startLine: 1 }]);
     expect(await d.call("item/details", { session: s, id: "nothing" })).toMatchObject({ error: { code: 1003 } });
 
     // 恢复的会话照样能接着说
     await d.call("session/submit", { session: s, text: "go on" });
     await d.next(() => d.items(s).some((i) => i.kind === "assistant" && i.text === "again <go on>"));
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("the turn item carries the files the turn changed and turn/diff gives their patch, also after resuming; untracked commands are noted", async () => {
+    const d = await desktop([
+      { tool: { name: "write_file", input: { path: "a.txt", content: "one\ntwo\n" } } },
+      { say: "written" },
+      { tool: { name: "bash", input: { command: "echo hi" } } },
+      { say: "ran" },
+    ]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "write it" });
+    const ask = await d.next((m) => m.method === "ui/select");
+    d.write({ id: ask.id, result: { value: "once" } });
+    await d.next(() => d.items(s).some((i) => i.kind === "turn" && i.changes));
+    const turn = d.items(s).find((i) => i.kind === "turn");
+    const a = { path: "a.txt", status: "added", added: 2, removed: 0 };
+    expect(turn).toMatchObject({ reason: "end", changes: [a] });
+    expect(turn.untracked).toBeUndefined();
+    expect(await d.call("turn/diff", { session: s, turn: turn.id })).toEqual({ files: [{ ...a, patch: "@@ -0,0 +1,2 @@\n+one\n+two" }] });
+    expect(await d.call("turn/diff", { session: s, turn: turn.id, path: "b.txt" })).toMatchObject({ error: { code: 1005 } });
+    expect(await d.call("turn/diff", { session: s, turn: "t9999" })).toMatchObject({ error: { code: 1005 } });
+    // 不在 git 仓库里：命令改了什么算不出来，turn 项注明（echo 不用审批）
+    await d.call("session/submit", { session: s, text: "run it" });
+    await d.next(() => d.items(s).some((i) => i.kind === "turn" && i.untracked));
+    expect(d.items(s).filter((i) => i.kind === "turn")[1].changes).toBeUndefined();
+
+    await d.call("session/close", { session: s });
+    await d.call("session/open", { resume: s });
+    const page = await d.call("session/items", { session: s, limit: 100 });
+    const turns = page.items.filter((i: { kind: string }) => i.kind === "turn");
+    expect(turns).toMatchObject([{ id: turn.id, changes: [a] }, { untracked: true }]);
+    expect(await d.call("turn/diff", { session: s, turn: turn.id, path: "a.txt" })).toEqual({ files: [{ ...a, patch: "@@ -0,0 +1,2 @@\n+one\n+two" }] });
+    // 从日志重新算的写文件卡片没有执行前的内容：diff 从 undo@1 的 written 补上，和跑的时候的一样；命令的不补
+    const tools = page.items.filter((i: { kind: string }) => i.kind === "tool");
+    const live = d.items(s).find((i) => i.kind === "tool" && i.name === "write_file");
+    expect(tools.find((i: { name: string }) => i.name === "write_file").card).toEqual(live.card);
+    expect(live.card).toContainEqual({ type: "diff", path: "a.txt", added: 2, removed: 0, patch: "@@ -0,0 +1,2 @@\n+one\n+two" });
+    expect(tools.find((i: { name: string }) => i.name === "bash").card?.some((b: { type: string }) => b.type === "diff")).toBeFalsy();
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("an image in a tool result is a thumbnail on the item; item/details gives the original", async () => {
+    const d = await desktop([{ tool: { name: "read_file", input: { path: "shot.png" } } }, { say: "seen" }]);
+    const png = new PNG({ width: 600, height: 400 });
+    png.data.fill(200);
+    const original = PNG.sync.write(png);
+    await writeFile(path.join(d.cwd, "shot.png"), original);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "look" });
+    await d.turnEnded(s);
+    const tool = d.items(s).find((i) => i.kind === "tool");
+    expect(tool).toMatchObject({ name: "read_file", state: "done", more: true, card: [{ type: "image", width: 600, height: 400 }] });
+    const thumb = PNG.sync.read(Buffer.from(tool.card[0].ref.split(",")[1], "base64"));
+    expect([thumb.width, thumb.height]).toEqual([256, 171]);
+    const { card } = await d.call("item/details", { session: s, id: tool.id });
+    expect(card).toEqual([{ type: "image", ref: `data:image/png;base64,${original.toString("base64")}` }]);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("workspaces/list gives the session index grouped by directory", async () => {
+    const d = await desktop([{ say: "hello" }]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "hi" });
+    await d.turnEnded(s);
+    const { workspaces } = await d.call("workspaces/list", { limit: 5 });
+    expect(workspaces).toHaveLength(1);
+    expect(workspaces[0]).toMatchObject({ cwd: d.cwd, more: false, sessions: [{ id: s, title: "hi" }] });
+    // 一个目录点过"更多"：按它自己的数目
+    const second = await opened(d);
+    await d.call("session/submit", { session: second, text: "again" });
+    await d.turnEnded(second);
+    expect((await d.call("workspaces/list", { limit: 1 })).workspaces[0]).toMatchObject({ more: true, sessions: [{}] });
+    expect((await d.call("workspaces/list", { limit: 1, limits: { [d.cwd]: 5 } })).workspaces[0]).toMatchObject({ more: false, sessions: [{}, {}] });
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("the permission mode and the model can be read and changed; changes are notified", async () => {
+    const d = await desktop([]);
+    const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
+    expect(info).toMatchObject({ mode: "ask", services: { modes: true } });
+    const { modes, current } = await d.call("mode/list", {});
+    expect(current).toBe("ask");
+    expect(modes.map((m: { name: string }) => m.name)).toContain("auto");
+    expect(await d.call("mode/set", { mode: "auto" })).toEqual({});
+    expect((await d.next((m) => m.method === "mode")).params).toEqual({ mode: "auto" });
+    expect(await d.call("mode/set", { mode: "nope" })).toMatchObject({ error: { code: -32602 } });
+    expect(await d.call("model/options")).toEqual({ current: "s1", saved: [], available: [] });
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("images are sent with a message and shown as thumbnails on the user's item; not with a command", async () => {
+    const d = await desktop([{ say: "nice" }]);
+    const s = await opened(d);
+    const png = new PNG({ width: 4, height: 4 });
+    png.data.fill(255);
+    const data = PNG.sync.write(png).toString("base64");
+    expect(await d.call("session/submit", { session: s, text: "see", images: [{ data, mediaType: "image/png" }] })).toEqual({ as: "sent" });
+    await d.turnEnded(s);
+    const user = d.items(s).find((i) => i.kind === "user");
+    expect(user).toMatchObject({ text: "see", more: true, card: [{ type: "image", ref: `data:image/png;base64,${data}`, width: 4, height: 4 }] });
+    expect(await d.call("session/submit", { session: s, text: "/cost", images: [{ data, mediaType: "image/png" }] })).toMatchObject({ error: { code: 1004 } });
+    expect(await d.call("session/submit", { session: s, text: "x", images: [{ data, mediaType: "text/plain" }] })).toMatchObject({ error: { code: -32602 } });
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("a sub-agent's call carries its session; session/watch follows it while it runs and reads it from the log once it ended", async () => {
+    const d = await desktop([{ tool: { name: "task", input: { description: "look around", prompt: "[child] look" } } }, { say: "done" }], [{ say: "found", delay: 800 }]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "delegate" });
+    // 子 Agent 还在跑：工具项已经带上 child
+    const running = await d.next(() => d.items(s).some((i) => i.kind === "tool" && i.child && i.state === "running"));
+    expect(running).toBeDefined();
+    const child = d.items(s).find((i) => i.kind === "tool").child as string;
+    // 子会话可能刚开、日志还是空的：第一页里没有的，经通知带着子会话的 id 发过来
+    const first = await d.call("session/watch", { session: child });
+    const seen = () => [...first.items, ...d.items(child)];
+    await d.next(() => seen().some((i) => i.kind === "assistant" && i.text.startsWith("found")));
+    expect(seen().filter((i) => i.kind === "user").map((i) => i.text)).toEqual([expect.stringContaining("[child] look")]);
+    await d.turnEnded(s);
+    expect(d.items(s).find((i) => i.kind === "tool")).toMatchObject({ state: "done", child });
+    const page = await d.call("session/items", { session: child, limit: 10 });
+    expect(page.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "system", "assistant", "turn"]);
+    expect(await d.call("session/unwatch", { session: child })).toEqual({});
+    expect(await d.call("session/items", { session: child, limit: 10 })).toMatchObject({ error: { code: 1001 } });
+    // 结束了的：从日志读
+    const again = await d.call("session/watch", { session: child });
+    expect(again.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "system", "assistant", "turn"]);
+    expect(await d.call("session/watch", { session: "no-such-session" })).toMatchObject({ error: { code: 1001 } });
+    expect(await d.call("session/watch", { session: s })).toMatchObject({ error: { code: -32602 } });
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("a watched sub-agent's images are thumbnails both on the page read from its log and on items that come later", async () => {
+    const d = await desktop(
+      [{ tool: { name: "task", input: { description: "look", prompt: "[child] look" } } }, { say: "done" }],
+      [{ tool: { name: "read_file", input: { path: "a.png" } } }, { tool: { name: "read_file", input: { path: "b.png" } }, delay: 1500 }, { say: "found" }],
+    );
+    for (const [name, width] of [["a.png", 300], ["b.png", 500]] as const) {
+      const png = new PNG({ width, height: 100 });
+      png.data.fill(120);
+      await writeFile(path.join(d.cwd, name), PNG.sync.write(png));
+    }
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "delegate" });
+    await d.next(() => d.items(s).some((i) => i.kind === "tool" && i.child));
+    const child = d.items(s).find((i) => i.kind === "tool").child as string;
+    // a.png 已经读了、b.png 还在等：a 在从日志读的那一页里，b 经通知来
+    await new Promise((r) => setTimeout(r, 700));
+    const first = await d.call("session/watch", { session: child });
+    expect(first.items.find((i: { kind: string }) => i.kind === "tool")).toMatchObject({ state: "done", card: [{ type: "image", width: 300, ref: expect.stringMatching(/^data:image\/png;base64,/) }] });
+    const b = () => d.items(child).find((i) => i.kind === "tool" && i.state === "done" && i.card?.[0]?.width === 500);
+    await d.next(() => !!b());
+    expect(b().card[0].ref).toMatch(/^data:image\/png;base64,/);
+    await d.turnEnded(s);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("a watched sub-agent's write after the watch carries the diff from the file as it was before", async () => {
+    // 能写文件的子 Agent：它的写文件照常问人
+    const d = await desktop(
+      [{ tool: { name: "task", input: { description: "edit", prompt: "[child] edit" } } }, { say: "done" }],
+      [{ tool: { name: "read_file", input: { path: "a.txt" } } }, { tool: { name: "write_file", input: { path: "a.txt", content: "new\n" } }, delay: 1500 }, { say: "edited" }],
+      { "jade/task": { write: true } },
+    );
+    await writeFile(path.join(d.cwd, "a.txt"), "old\n");
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "delegate" });
+    await d.next(() => d.items(s).some((i) => i.kind === "tool" && i.child));
+    const child = d.items(s).find((i) => i.kind === "tool" && i.child).child as string;
+    // 写文件（等 1.5 秒才来）在 watch 之后
+    await d.call("session/watch", { session: child });
+    const ask = await d.next((m) => m.method === "ui/select");
+    d.write({ id: ask.id, result: { value: "once" } });
+    const done = () => d.items(child).find((i) => i.kind === "tool" && i.name === "write_file" && !["running", "awaiting"].includes(i.state));
+    await d.next(() => !!done());
+    expect(done()).toMatchObject({ state: "done" });
+    expect(done().card).toContainEqual(expect.objectContaining({ type: "diff", path: "a.txt", added: 1, removed: 1 }));
+    await d.turnEnded(s);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("activity counts the user's messages per day across sessions, not a sub-agent's, and picks up new ones", async () => {
+    const d = await desktop([{ say: "one" }, { say: "two" }]);
+    // 子 Agent 的会话（session.started 带 parent）和别的种类的输入不算
+    const sessions = path.join(d.home, "sessions");
+    await mkdir(sessions, { recursive: true });
+    const at = "2026-03-04T12:00:00.000Z";
+    const line = (type: string, data: unknown) => JSON.stringify({ v: 1, id: Math.random().toString(36), seq: 1, at, type, data, origin: { by: "runtime" } });
+    await writeFile(path.join(sessions, "old.jsonl"), [line("session.started", { plugins: [] }), line("input.received", { kind: "message", content: [] }), line("input.received", { kind: "approval" }), line("input.received", { kind: "message", content: [] })].join("\n") + "\n");
+    await writeFile(path.join(sessions, "child.jsonl"), [line("session.started", { plugins: [], parent: { sessionId: "old" } }), line("input.received", { kind: "message", content: [] })].join("\n") + "\n");
+    const s = await opened(d);
+    const day = (iso: string) => {
+      const t = new Date(iso);
+      return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
+    };
+    expect((await d.call("activity")).days).toEqual({ [day(at)]: 2 });
+    await d.call("session/submit", { session: s, text: "hi" });
+    await d.turnEnded(s);
+    await d.call("session/submit", { session: s, text: "again" });
+    await d.turnEnded(s, 2);
+    const today = day(new Date().toISOString());
+    expect((await d.call("activity")).days).toEqual({ [day(at)]: 2, [today]: 2 });
+    // 结果按文件记在缓存里
+    expect(existsSync(path.join(d.home, "cache", "desktop-activity.json"))).toBe(true);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("plugins/list gives every plugin's state and the settings plugins register; plugins/set changes them", async () => {
+    const d = await desktop([]);
+    const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
+    expect(info.services).toMatchObject({ activity: true, plugins: true });
+    const list = async () => (await d.call("plugins/list")).plugins as { id?: string; state: string; settings?: { title: string; fields: { key?: string; value?: unknown }[] } }[];
+    const suggest = (await list()).find((p) => p.id === "jade/suggest")!;
+    expect(suggest.state).toBe("active");
+    expect(suggest.settings).toMatchObject({ title: "Prompt suggestions", fields: [{ kind: "toggle", key: "enabled", value: false }, { kind: "choice", key: "model", value: "" }] });
+    expect((await list()).find((p) => p.id === "jade/web")?.settings?.title).toBe("Web search");
+    // 没有设置的插件也列出来，只是没有 settings
+    expect((await list()).find((p) => p.id === "jade/commands")).toMatchObject({ state: "active" });
+    expect((await list()).find((p) => p.id === "jade/commands")?.settings).toBeUndefined();
+
+    const set = await d.call("plugins/set", { plugin: "jade/suggest", key: "enabled", value: true });
+    expect(set.message).toContain("suggestions are on");
+    expect(set.fields[0]).toMatchObject({ key: "enabled", value: true });
+    // 和 /suggest 存在同一个文件
+    expect(JSON.parse(await readFile(path.join(d.home, "state", "suggest.json"), "utf8"))).toMatchObject({ enabled: true });
+    // 插件拒绝的值：1007 带原因，什么都不改
+    expect(await d.call("plugins/set", { plugin: "jade/suggest", key: "enabled", value: "yes" })).toMatchObject({ error: { code: 1007, message: "unknown setting enabled" } });
+    expect(JSON.parse(await readFile(path.join(d.home, "state", "suggest.json"), "utf8"))).toMatchObject({ enabled: true });
+    expect(await d.call("plugins/set", { plugin: "test/fake-model", key: "x", value: true })).toMatchObject({ error: { code: -32601 } });
+    // 搜索服务的密钥：不给出，只说存着；写进 .env
+    expect(await d.call("plugins/set", { plugin: "jade/web", key: "tavily", value: "tvly-123" })).toMatchObject({ message: "Web search is on with Tavily." });
+    const web = (await list()).find((p) => p.id === "jade/web")!.settings!.fields.find((f) => f.key === "tavily");
+    expect(web).toMatchObject({ kind: "text", value: "", secret: true, saved: true });
+    expect(await readFile(path.join(d.home, ".env"), "utf8")).toContain("TAVILY_API_KEY=tvly-123");
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

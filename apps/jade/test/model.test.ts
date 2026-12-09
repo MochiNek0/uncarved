@@ -286,6 +286,128 @@ describe("/model", () => {
     }
   });
 
+  test("services lists the saved services without their keys; saveService, deleteService and fetchModelList manage them without asking", async () => {
+    const { home, host, shared, models } = await setup();
+    try {
+      const list = await models.services!();
+      expect(list.map((s) => [s.label, s.kind, s.baseURL, s.hasKey, s.current, s.models])).toEqual([
+        ["openai-compat · a.example", "openai-compat", "https://a.example/v1", true, true, [{ name: "m1", current: true }]],
+        ["openai-compat · b.example", "openai-compat", "https://b.example/v1", true, false, [{ name: "m2", maxTokens: "64000" }]],
+      ]);
+      expect(JSON.stringify(list)).not.toContain("ka");
+      const [a, b] = list;
+
+      // 新加一个：密钥、模型和它们的设置；不是正在用的，.env 不变
+      const id = await models.saveService!({ name: "Claude", kind: "anthropic", baseURL: "https://c.example", apiKey: "kc", models: [{ name: "c1", contextWindow: "200K", vision: false }, { name: "c2" }] });
+      const c = (await models.services!()).find((s) => s.id === id)!;
+      expect(c).toMatchObject({ label: "Claude", kind: "anthropic", hasKey: true, current: false, models: [{ name: "c1", contextWindow: "200K", vision: false }, { name: "c2" }] });
+      expect(models.current()!.model).toBe("m1");
+
+      // 改正在用的服务：不给密钥沿用原来的；正在用的模型删掉了，换成它的第一个
+      await models.saveService!({ id: a!.id, kind: "openai-compat", baseURL: "https://a.example/v1", models: [{ name: "m9", maxTokens: "32K" }] });
+      expect(models.current()!.model).toBe("m9");
+      const env = await readEnvFile(home);
+      expect(env).toContain("OPENAI_COMPAT_API_KEY=ka");
+      expect(env).toContain("JADE_MAX_TOKENS=32K");
+
+      // 内容不对时什么都不改
+      await expect(models.saveService!({ kind: "openai-compat", models: [{ name: "x" }] })).rejects.toThrow("a base URL is required");
+      await expect(models.saveService!({ kind: "openai-compat", baseURL: "ftp://x", models: [{ name: "x" }] })).rejects.toThrow("http:// or https://");
+      await expect(models.saveService!({ kind: "openai-compat", baseURL: "https://x.example", models: [] })).rejects.toThrow("at least one model");
+      await expect(models.saveService!({ kind: "openai-compat", baseURL: "https://x.example", models: [{ name: "x" }, { name: "x" }] })).rejects.toThrow("listed twice");
+      await expect(models.saveService!({ kind: "openai-compat", baseURL: "https://x.example", models: [{ name: "x", contextWindow: "lots" }] })).rejects.toThrow("number of tokens");
+      await expect(models.saveService!({ kind: "openai-compat", baseURL: "https://b.example/v1", apiKey: "kb", models: [{ name: "x" }] })).rejects.toThrow("already saved as openai-compat · b.example");
+      expect((await models.services!()).length).toBe(3);
+
+      // 列模型：密钥不给时用保存过的
+      respond = () => Response.json({ data: [{ id: "m2" }, { id: "m3" }] });
+      expect(await models.fetchModelList!({ id: b!.id, kind: "openai-compat", baseURL: "https://b.example/v1" })).toEqual(["m2", "m3"]);
+      respond = () => new Response("no", { status: 401 });
+      await expect(models.fetchModelList!({ kind: "openai-compat", baseURL: "https://b.example/v1" })).rejects.toThrow("HTTP 401");
+
+      // 正在用的不能删；别的删掉，连同密钥
+      const now = (await models.services!()).find((s) => s.current)!;
+      await expect(models.deleteService!(now.id)).rejects.toThrow("in use");
+      await models.deleteService!(b!.id);
+      const saved = await readFile(path.join(home, "models.json"), "utf8");
+      expect(saved).not.toContain("kb");
+      expect((await models.services!()).map((s) => s.label)).toEqual(["Claude", "openai-compat · a.example"]);
+      expect(shared.asked).toEqual([]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("saveService keeps, sets or removes a model's price with its time-based rules; services gives it back; a bad price changes nothing", async () => {
+    const { host, models } = await setup();
+    try {
+      const b = (await models.services!()).find((s) => !s.current)!;
+      const save = (price?: unknown) => models.saveService!({ id: b.id, kind: "openai-compat", baseURL: "https://b.example/v1", models: [{ name: "m2", maxTokens: "64000", ...(price !== undefined ? { price: price as never } : {}) }] });
+      const priceOf = async () => (await models.services!()).find((s) => s.id === b.id)!.models[0]!.price;
+      // 峰谷价：夜里半价
+      const price = { currency: "CNY" as const, input: 2, output: 8, cacheRead: 0.5, rules: [{ times: [{ from: "00:30", to: "08:30" }], tz: "UTC+8", scale: 0.5 }] };
+      await save(price);
+      expect(await priceOf()).toEqual(price);
+      expect(models.price!("m2", new Date("2026-03-04T20:00:00Z"))).toMatchObject({ currency: "CNY", input: 1, output: 4, cacheRead: 0.25 });
+      expect(models.price!("m2", new Date("2026-03-04T04:00:00Z"))).toMatchObject({ currency: "CNY", input: 2, output: 8, cacheRead: 0.5 });
+      // 不给时沿用
+      await save();
+      expect(await priceOf()).toEqual(price);
+      // 写错的：什么都不改
+      await expect(save({ currency: "CNY", input: -1, output: 8 })).rejects.toThrow("m2: the price needs an input and an output price");
+      await expect(save({ currency: "EUR", input: 1, output: 8 })).rejects.toThrow("USD or CNY");
+      await expect(save({ ...price, rules: [{ times: [{ from: "25:00" }], scale: 0.5 }] })).rejects.toThrow("time-based price is not valid");
+      await expect(save({ ...price, rules: [{ days: [6] }] })).rejects.toThrow("needs a share of the base price or a price");
+      expect(await priceOf()).toEqual(price);
+      // null 删掉
+      await save(null);
+      expect(await priceOf()).toBeUndefined();
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("with no model configured yet, the first saved service is used", async () => {
+    const { home, host, models } = await setup("");
+    try {
+      expect(models.current()).toBeUndefined();
+      await models.saveService!({ kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "kd", models: [{ name: "d1" }] });
+      expect(models.current()!.model).toBe("d1");
+      expect(await readEnvFile(home)).toContain("OPENAI_COMPAT_MODEL=d1");
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("catalog groups the saved models by service; choose and setEffort change them without asking", async () => {
+    const { home, host, shared, models } = await setup();
+    try {
+      const services = { services: [...SERVICES.services, { env: { JADE_PROVIDER: "anthropic", ANTHROPIC_BASE_URL: "https://c.example", ANTHROPIC_API_KEY: "kc" }, models: [{ name: "c1", settings: {} }] }] };
+      await writeFile(path.join(home, "models.json"), JSON.stringify(services));
+      const C = "anthropic · c.example";
+      expect(await models.catalog!()).toEqual([
+        { name: C, models: [{ name: "c1", efforts: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "high" }] },
+        { name: "openai-compat · a.example", models: [{ name: "m1", current: true }] },
+        { name: "openai-compat · b.example", models: [{ name: "m2" }] },
+      ]);
+      await models.choose!(C, "c1");
+      expect(models.current()!.model).toBe("c1");
+      await models.setEffort!(C, "c1", "max");
+      expect(await readEnvFile(home)).toContain("JADE_EFFORT=max");
+      expect((await models.catalog!())[0]!.models[0]).toMatchObject({ current: true, effort: "max" });
+      // 回到默认；不是当前的模型改在 models.json 里
+      await models.setEffort!(C, "c1", undefined);
+      expect(await readEnvFile(home)).not.toContain("JADE_EFFORT");
+      await expect(models.setEffort!(C, "c1", "huge")).rejects.toThrow("must be one of low, medium, high, xhigh, max");
+      await expect(models.setEffort!("openai-compat · b.example", "m2", "low")).rejects.toThrow("no reasoning effort setting");
+      await expect(models.choose!(C, "nope")).rejects.toThrow("no saved model nope");
+      // 不问人
+      expect(shared.asked).toEqual([]);
+    } finally {
+      await host.close();
+    }
+  });
+
   test("the menu changes the current model's settings", async () => {
     const { home, shared, host, ctx, command, models } = await setup();
     try {
@@ -1015,7 +1137,7 @@ describe("prices and service names in /model", () => {
       expect(m2.price).toEqual({ currency: "CNY", input: 2, output: 8, cacheRead: 0.5, rules: [{ times: [{ from: "00:30", to: "08:30" }], tz: "UTC+8", scale: 0.5 }] });
       // 设置没动
       expect(m2.settings).toEqual({ JADE_MAX_TOKENS: "64000" });
-      expect(models.price!("m2", new Date("2026-11-26T12:00:00+08:00"))).toEqual({ currency: "CNY", input: 2, output: 8, cacheRead: 0.5 });
+      expect(models.price!("m2", new Date("2026-11-26T12:00:00+08:00"))).toMatchObject({ currency: "CNY", input: 2, output: 8, cacheRead: 0.5 });
       expect(models.price!("m2", new Date("2026-11-26T01:00:00+08:00"))).toMatchObject({ currency: "CNY", input: 1, output: 4, cacheRead: 0.25 });
       expect(models.price!("m1", new Date())).toBeUndefined();
       // 主菜单里也看得到

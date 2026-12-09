@@ -349,6 +349,18 @@ export interface SessionManager {
    * 只有核心交给前端的会话管理器有；前端转交给命令等的包装可以没有
    */
   start?(opts?: OpenOptions): Promise<StartedSession>;
+  /**
+   * 读一个会话的日志，只读，不打开它（例如桌面版显示子 Agent 的对话，包括已经结束的）；没有这个会话时是空的。
+   * 只有核心交给前端的会话管理器有
+   */
+  history?(session: string): Promise<LogEvent[]>;
+  /**
+   * 删掉这些会话（日志，连同它们的子 Agent 的会话），删了就恢复不了；返回删掉的会话 ID。
+   * 开着的（这个进程里、别的 jade 里）不删，不在返回值里。只有核心交给前端的会话管理器有
+   */
+  delete?(sessions: readonly string[]): Promise<string[]>;
+  /** delete 现在能不能用（会话存在插件给的存储里时不能，调了会报错）；没有这个方法时看 delete 在不在 */
+  canDelete?(): boolean;
 }
 
 /** start 开的会话 */
@@ -504,6 +516,11 @@ export interface UI {
    * 用户能打开列表看每一件的输出、停掉它。返回更新它的句柄，用完调用 dispose。不能显示的前端没有这个方法
    */
   job?(request: JobRequest): Job;
+  /**
+   * 屏幕要被截图、操作时（use_computer）把前端自己的窗口排除在截图之外：resolve 时它已经不出现在截图里了（或者前端做不到、没开这个设置），
+   * 调用返回的函数恢复。几个调用方同时要时都恢复了才恢复。屏幕上没有自己窗口的前端（终端）没有这个方法
+   */
+  conceal?(): Promise<() => void>;
 }
 
 /** UI.job 的参数 */

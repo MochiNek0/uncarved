@@ -10,7 +10,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Delta, Message, ModelRequest } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
-import type { Commands, Models } from "@uncarved/jade-api/services";
+import type { Commands, Models, Settings as PluginSettings } from "@uncarved/jade-api/services";
 
 export const SYSTEM = [
   "You predict the next message the USER will type to an AI coding assistant.",
@@ -95,6 +95,12 @@ export function tidy(reply: string): string | undefined {
   return line.length > 300 ? `${line.slice(0, 299)}…` : line;
 }
 
+/** 模型被限流（HTTP 429）：错误本身或它的 cause（宿主把别的插件的错包成 PluginError）带着 status 429 */
+const rateLimited = (e: unknown): boolean => {
+  for (let x = e, i = 0; x instanceof Error && i < 5; x = x.cause, i++) if ((x as { status?: unknown }).status === 429) return true;
+  return false;
+};
+
 /** 生效的设置：model 为 undefined 时用会话的模型 */
 export interface Settings {
   enabled: boolean;
@@ -146,6 +152,43 @@ export default definePlugin({
       return `${describe()}.`;
     };
 
+    /** 能选的预测模型：/model 保存过的，加上当前服务提供的（不用先在 /model 里保存） */
+    const choices = async () => {
+      const [saved, listed] = await Promise.all([models.saved?.() ?? ([] as string[]), models.list().catch((): string[] => [])]);
+      return { saved, names: [...new Set([...saved, ...listed])] };
+    };
+
+    // 桌面版设置里的"插件"页：和 /suggest 改的是同一份
+    ctx.service<PluginSettings>("settings@1")?.register({
+      title: "Prompt suggestions",
+      description: "After each turn, predict your next message and show it in gray in the message box: Tab or → accepts it, typing ignores it.",
+      async fields() {
+        const { saved, names } = await choices();
+        // 设过的模型不在列表里了（服务换了）：照样列出来，免得显示成别的
+        const all = settings.model && !names.includes(settings.model) ? [settings.model, ...names] : names;
+        return [
+          { kind: "toggle", key: "enabled", label: "Suggest my next message", hint: "Each prediction is one more model request.", value: settings.enabled },
+          {
+            kind: "choice",
+            key: "model",
+            label: "Model that predicts",
+            hint: "A small, fast model is enough.",
+            value: settings.model ?? "",
+            options: [{ label: "The session's model", value: "" }, ...all.map((m) => ({ label: m, value: m, ...(saved.includes(m) ? {} : { hint: "offered by the current service" }) }))],
+          },
+        ];
+      },
+      async set(key, value) {
+        if (key === "enabled" && typeof value === "boolean") return update({ enabled: value });
+        if (key === "model" && typeof value === "string") {
+          const name = value.trim();
+          if (name && models.saved && !(await choices()).names.includes(name)) throw new Error(`${name} is not a saved model or one the current service offers`);
+          return update({ model: name || undefined });
+        }
+        throw new Error(`unknown setting ${key}`);
+      },
+    });
+
     ctx.service<Commands>("commands@1")?.register({
       name: "suggest",
       args: "[on|off|model [name]]",
@@ -156,9 +199,7 @@ export default definePlugin({
         const [sub = "", ...rest] = args.trim().split(/\s+/);
         if (sub === "on" || sub === "off") return update({ enabled: sub === "on" });
         if (sub === "model") {
-          // 能选的：/model 保存过的，加上当前服务提供的（不用先在 /model 里保存）
-          const [saved, listed] = await Promise.all([models.saved?.() ?? ([] as string[]), models.list().catch((): string[] => [])]);
-          const names = [...new Set([...saved, ...listed])];
+          const { saved, names } = await choices();
           let name: string | undefined = rest.join(" ");
           if (!name) {
             const SESSION = "\0session";
@@ -242,6 +283,8 @@ export default definePlugin({
         const res = await models.complete(request, {
           signal: AbortSignal.any([mine.signal, firstLine.signal, timeout]),
           onDelta,
+          // 预测可有可无：失败了就算了，不重试（免得免费模型被限流时连着弹九次重试的提示，重试也算进限额）
+          retries: 0,
           ...(model ? { model } : {}),
         });
         text = res.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("");
@@ -249,8 +292,9 @@ export default definePlugin({
         // 第一行完整后自己停下的，用已经收到的
         if (firstLine.signal.aborted && !mine.signal.aborted) text = streamed;
         else {
-          // 超时、被中止不打扰用户；模型出错（配置不对之类）说一次，否则开着却什么都不显示，看不出为什么
-          if (!mine.signal.aborted && !timeout.aborted && !ctx.signal.aborted) warn(e);
+          // 超时、被中止、被限流（429，每次的 request id 不同，去重挡不住）不打扰用户；
+          // 模型出错（配置不对之类）说一次，否则开着却什么都不显示，看不出为什么
+          if (!mine.signal.aborted && !timeout.aborted && !ctx.signal.aborted && !rateLimited(e)) warn(e);
           return;
         }
       }

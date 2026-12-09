@@ -34,9 +34,36 @@ test("a sub-agent's question goes to its top-level session; one from outside any
     { label: "B", value: "b" },
   ];
   expect(await ui.forCaller({ session: "child" }).select({ title: "Pick", options })).toBe("b");
-  expect(sent[0]).toMatchObject({ method: "ui/select", params: { session: "top", title: "Pick" } });
+  // 顶层会话标上"等你回答"，答完去掉
+  expect(sent.map((m) => m.method)).toEqual(["session/attention", "ui/select", "session/attention"]);
+  expect(sent[0].params).toEqual({ session: "top", waiting: true });
+  expect(sent[1]).toMatchObject({ method: "ui/select", params: { session: "top", title: "Pick" } });
+  expect(sent[2].params).toEqual({ session: "top", waiting: false });
+  // 不属于哪个会话的问题：没有 session，也不标
   await ui.forCaller({}).select({ title: "Global", options });
-  expect(sent[1].params.session).toBeUndefined();
+  expect(sent.slice(3).map((m) => m.method)).toEqual(["ui/select"]);
+  expect(sent[3].params.session).toBeUndefined();
+});
+
+test("a session stays marked while any of its questions is open", async () => {
+  const ui = new DesktopUI();
+  let answer!: (v: unknown) => void;
+  const { rpc, sent } = shell(() => undefined);
+  ui.attach(rpc);
+  const u = ui.forCaller({ session: "s" });
+  const first = new AbortController();
+  const a = u.input({ title: "One?" }, first.signal);
+  const b = u.input({ title: "Two?" });
+  const attention = () => sent.filter((m) => m.method === "session/attention").map((m) => m.params.waiting);
+  expect(attention()).toEqual([true]);
+  first.abort();
+  await a;
+  expect(attention()).toEqual([true]);
+  const second = sent.filter((m) => m.method === "ui/input")[1];
+  answer = (v) => rpc.feed(`${JSON.stringify({ jsonrpc: "2.0", id: second.id, result: v })}\n`);
+  answer({ value: "x" });
+  expect(await b).toBe("x");
+  expect(attention()).toEqual([true, false]);
 });
 
 test("an answer that is not one of the options counts as cancelled; an aborted question sends $/cancel", async () => {
@@ -51,7 +78,7 @@ test("an answer that is not one of the options counts as cancelled; an aborted q
   ac.abort();
   expect(await pending).toBeUndefined();
   const asked = sent.find((m) => m.method === "ui/input");
-  expect(sent.at(-1)).toEqual({ jsonrpc: "2.0", method: "$/cancel", params: { id: asked.id } });
+  expect(sent.filter((m) => m.method !== "session/attention").at(-1)).toEqual({ jsonrpc: "2.0", method: "$/cancel", params: { id: asked.id } });
 });
 
 test("notices before the app connects are sent once it does; styles survive and ANSI colours are dropped", () => {
@@ -71,6 +98,12 @@ test("notices before the app connects are sent once it does; styles survive and 
   expect(own.draft!.text()).toBe("changed in the app");
   own.dispose();
   expect(sent.slice(-2).map((m) => m.method)).toEqual(["status", "panel"]);
+
+  // 权限模式在窗口里有自己的菜单：它的状态段不发
+  const modes = u.session!({ session: "s", plugin: "jade/modes" })!;
+  const before = sent.length;
+  modes.status!("auto (shift+tab)");
+  expect(sent.length).toBe(before);
 });
 
 test("a background job sends its tail and keeps the full output for job/output; it can be stopped", async () => {
@@ -90,4 +123,24 @@ test("a background job sends its tail and keeps the full output for job/output; 
   job.dispose();
   expect(sent.at(-1)).toEqual({ jsonrpc: "2.0", method: "job/remove", params: { job: 1, session: "s" } });
   expect(ui.jobOutput(1)).toBeUndefined();
+});
+
+test("conceal waits for the window to hide, and its release says so once; with no shell it goes on at once", async () => {
+  const ui = new DesktopUI();
+  expect(typeof (await ui.forCaller({ session: "s" }).conceal!())).toBe("function");
+  let answer!: () => void;
+  const { rpc, sent } = shell((method) => (method === "window/conceal" ? undefined : null));
+  ui.attach(rpc);
+  let hidden = false;
+  const pending = ui.forCaller({ session: "s" }).conceal!().then((r) => ((hidden = true), r));
+  await new Promise((r) => setTimeout(r, 20));
+  // 窗口还没回答：不往下走
+  expect(hidden).toBe(false);
+  expect(sent).toMatchObject([{ method: "window/conceal", params: { on: true } }]);
+  answer = () => rpc.feed(`${JSON.stringify({ jsonrpc: "2.0", id: sent[0].id, result: {} })}\n`);
+  answer();
+  const reveal = await pending;
+  reveal();
+  reveal();
+  expect(sent.slice(1)).toEqual([{ jsonrpc: "2.0", method: "window/conceal", params: { on: false } }]);
 });

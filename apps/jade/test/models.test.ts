@@ -18,6 +18,7 @@ import {
   RateGate,
   RETRY_DELAYS_MS,
   rpmFromEnv,
+  videoFromEnv,
   visionFromEnv,
   fallbacksFromEnv,
   thinkingFromEnv,
@@ -49,6 +50,25 @@ describe("withRetry", () => {
     const res = await withRetry(inner, { delaysMs: [1] }).complete(request, { signal: new AbortController().signal });
     expect(calls).toBe(2);
     expect(res.provider).toBe("inner");
+  });
+
+  test("retries: 0 on one call fails it at once without onRetry; other calls keep the default", async () => {
+    let calls = 0;
+    const inner: Provider = {
+      id: "inner",
+      async complete() {
+        if (++calls <= 2) throw new ProviderError("HTTP 429", { retryable: true, status: 429 });
+        return { model: "m", content: [], stopReason: "end" };
+      },
+    };
+    const retried: number[] = [];
+    const p = withRetry(inner, { delaysMs: [1], onRetry: (i) => retried.push(i.attempt) });
+    await expect(p.complete(request, { signal: new AbortController().signal, retries: 0 })).rejects.toThrow("HTTP 429");
+    expect(calls).toBe(1);
+    expect(retried).toEqual([]);
+    await p.complete(request, { signal: new AbortController().signal });
+    expect(calls).toBe(3);
+    expect(retried).toEqual([1]);
   });
 
   test("tells the caller when the request waits (queue, retry) and when it is actually sent", async () => {
@@ -320,6 +340,16 @@ describe("model configuration", () => {
     expect(visionFromEnv({ OPENAI_COMPAT_BASE_URL: "http://x", JADE_VISION: "on" })).toBe(true);
     expect(visionFromEnv({ JADE_VISION: "0" })).toBe(false);
     expect(() => visionFromEnv({ JADE_VISION: "maybe" })).toThrow("JADE_VISION");
+  });
+
+  test("JADE_VIDEO: off by default, and only compatible services can turn it on", () => {
+    expect(videoFromEnv({ OPENAI_COMPAT_BASE_URL: "http://x" })).toBe(false);
+    expect(videoFromEnv({ OPENAI_COMPAT_BASE_URL: "http://x", JADE_VIDEO: "on" })).toBe(true);
+    expect(videoFromEnv({ JADE_PROVIDER: "openai-compat", JADE_VIDEO: " Yes " })).toBe(true);
+    // Claude 和 OpenAI Responses 不收视频
+    expect(videoFromEnv({ JADE_VIDEO: "on" })).toBe(false);
+    expect(videoFromEnv({ OPENAI_API_KEY: "k", JADE_VIDEO: "on" })).toBe(false);
+    expect(() => videoFromEnv({ OPENAI_COMPAT_BASE_URL: "http://x", JADE_VIDEO: "maybe" })).toThrow("JADE_VIDEO");
   });
 
   test("JADE_PDF: on by default only for Claude at the official address, never for OpenAI", () => {

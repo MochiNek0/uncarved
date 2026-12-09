@@ -207,6 +207,9 @@ function toBlockParam(b: Block, documents: boolean): ContentBlockParam[] {
       return [{ type: "image", source: b.source } as ContentBlockParam];
     case "document":
       return documents ? [{ type: "document", source: b.source } as ContentBlockParam] : [{ type: "text", text: "[document omitted: this model is set not to read PDF files]" }];
+    case "video":
+      // Messages API 不收视频
+      return [{ type: "text", text: `[video omitted: not supported by ${PROVIDER_ID}]` }];
     case "tool_use": {
       // 其他 provider 解析参数失败时 input 是原始字符串，这个 API 只接受对象：包一层，否则整个请求被拒绝
       const plain = typeof b.input === "object" && b.input !== null && !Array.isArray(b.input);

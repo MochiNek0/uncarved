@@ -1,0 +1,545 @@
+// 一个会话的对话：Item 一项一项画出来（desktop.md 4.2），最后是正在流式输出的文字。
+// 连着的工具调用、思考、插件事件收成一组（steps.ts）：一行摘要，点开一行一步，不带框；正在跑时摘要下面是当前那一步。
+// 要人看的工具项不收进组（出错、被拒、等审批、有 diff），但也不画框：和正文一样是一行，点开看块（4.3）。只有一轮改了的文件是卡片。
+
+import { createEffect, createMemo, createSignal, For, Index, type JSX, Match, on, onMount, Show, Switch } from "solid-js";
+import type { App } from "../app.ts";
+import { intlLocale, messages } from "../i18n.ts";
+import { renderMarkdown } from "../markdown.ts";
+import type { Item } from "../protocol.ts";
+import { doing, type Segment, segments, summary } from "../steps.ts";
+import type { SessionState } from "../store.ts";
+import { Blocks, Files } from "./Blocks.tsx";
+import { I } from "./icons.tsx";
+import { Pulse } from "./Pulse.tsx";
+import { Txt } from "./Txt.tsx";
+
+type Of<K extends Item["kind"]> = Extract<Item, { kind: K }>;
+const kind = <K extends Item["kind"]>(i: Item, k: K): Of<K> | false => (i.kind === k ? (i as Of<K>) : false);
+
+const m = messages(
+  {
+    loading: "Loading…",
+    showEarlier: "Show earlier messages",
+    loadingConversation: "Loading the conversation",
+    yourMessages: "Your messages",
+    thinking: "Thinking",
+    systemPrompt: "System prompt",
+    systemPromptChanged: "System prompt changed",
+    sections: (n: number) => `${n} sections`,
+    chars: (n: string) => `${n} chars`,
+    untrusted: "untrusted",
+    volatile: "volatile",
+    openSubagent: "Open the sub-agent's conversation",
+    subagent: "Sub-agent",
+    turnFailed: "The turn failed.",
+    interrupted: "Interrupted",
+    changedFiles: (n: number) => `Changed ${n} file${n === 1 ? "" : "s"}`,
+    more: (n: number) => `${n} more`,
+    untracked: "This turn also ran shell commands; what they changed is not listed.",
+    copied: "Copied",
+    copy: "Copy",
+  },
+  {
+    loading: "正在加载…",
+    showEarlier: "显示更早的消息",
+    loadingConversation: "正在加载对话",
+    yourMessages: "你发的消息",
+    thinking: "思考",
+    systemPrompt: "系统提示词",
+    systemPromptChanged: "系统提示词有变",
+    sections: (n) => `${n} 段`,
+    chars: (n) => `${n} 字符`,
+    untrusted: "不受信任",
+    volatile: "易变",
+    openSubagent: "打开子 Agent 的对话",
+    subagent: "子 Agent",
+    turnFailed: "这一轮失败了。",
+    interrupted: "已中断",
+    changedFiles: (n) => `改了 ${n} 个文件`,
+    more: (n) => `还有 ${n} 个`,
+    untracked: "这一轮还跑了 shell 命令，它们改的文件没有列出。",
+    copied: "已复制",
+    copy: "复制",
+  },
+);
+
+/** 离底部这么近算"在看最新的"：新内容到了跟着滚 */
+const STICK_PX = 80;
+
+export function Conversation(props: { app: App; s: SessionState }) {
+  let box!: HTMLDivElement;
+  let stick = true;
+  const onScroll = () => {
+    stick = box.scrollHeight - box.scrollTop - box.clientHeight < STICK_PX;
+    track();
+  };
+  const toBottom = () => {
+    if (stick) box.scrollTop = box.scrollHeight;
+  };
+  onMount(toBottom);
+  // 新的项、流式输出、进度：在底部时跟着滚
+  // 看最后一项的 id 而不是项数：到了 MAX_ITEMS 之后来一项丢一项，项数不变
+  createEffect(on(() => [props.s.items.at(-1)?.id, props.s.delta?.text, Object.keys(props.s.progress).length, props.s.id], () => queueMicrotask(toBottom)));
+  createEffect(on(() => props.s.id, () => (stick = true)));
+
+  // 段按 key 画（字符串）：组往后加步、项更新时组件留着，展开的状态不丢
+  const segs = createMemo(() => segments(props.s.items, !!props.s.busy));
+  const byKey = createMemo(() => new Map(segs().map((g) => [g.key, g])));
+
+  // ---------- 右边的"我发过的"：一条一道横线，指上去展开成列表，点了滚回那条 ----------
+  const mine = createMemo(() => props.s.items.filter((i): i is Of<"user"> => i.kind === "user" && !!i.text?.trim()));
+  /** 现在看到的是哪一条之后的内容：顶上往下 1/3 处之前最后一条 */
+  const [at, setAt] = createSignal<string>();
+  const track = () => {
+    const line = box.getBoundingClientRect().top + box.clientHeight / 3;
+    let here: string | undefined;
+    for (const el of box.querySelectorAll<HTMLElement>(".msg.user[data-id]")) {
+      if (el.getBoundingClientRect().top > line) break;
+      here = el.dataset.id;
+    }
+    setAt(here);
+  };
+  createEffect(on(() => [mine().length, props.s.id], () => queueMicrotask(track)));
+  const jump = (id: string) => {
+    const el = box.querySelector<HTMLElement>(`.msg.user[data-id="${CSS.escape(id)}"]`);
+    if (!el) return;
+    stick = false;
+    box.scrollTo({ top: box.scrollTop + el.getBoundingClientRect().top - box.getBoundingClientRect().top - 16, behavior: "smooth" });
+  };
+
+  // 代码块的"复制"（markdown.ts 画的按钮）：复制代码原文，按钮变成对勾一会儿
+  const onCopyCode = (e: MouseEvent) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>(".code-copy");
+    const code = btn?.parentElement?.querySelector("pre code");
+    if (!btn || !code) return;
+    void navigator.clipboard?.writeText(code.textContent ?? "").then(() => {
+      btn.classList.add("copied");
+      setTimeout(() => btn.classList.remove("copied"), 1500);
+    });
+  };
+
+  const [loading, setLoading] = createSignal(false);
+  const earlier = async () => {
+    setLoading(true);
+    const height = box.scrollHeight;
+    try {
+      await props.app.loadItems(props.s.id, true);
+      // 留在原来看的位置
+      box.scrollTop += box.scrollHeight - height;
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div class="conv-wrap">
+      <div class="conversation" ref={box} onScroll={onScroll} onClick={onCopyCode}>
+        <div class="column">
+          <Show when={props.s.more}>
+            <button class="earlier" disabled={loading()} onClick={earlier}>
+              {loading() ? m().loading : m().showEarlier}
+            </button>
+          </Show>
+          <Show when={props.s.loading && props.s.items.length === 0}>
+            <div class="conv-loading t-dim">
+              <I.busy spin /> {m().loadingConversation}
+            </div>
+          </Show>
+          <For each={segs().map((g) => g.key)}>
+            {(key) => <Show when={byKey().get(key)}>{(g) => <SegmentView app={props.app} s={props.s} seg={g()} />}</Show>}
+          </For>
+          <Show when={props.s.delta}>
+            {(d) => (
+              <Show when={d().kind === "text"} fallback={<LiveThinking text={d().text} />}>
+                <div class="msg assistant md streaming" innerHTML={renderMarkdown(d().text)} />
+              </Show>
+            )}
+          </Show>
+          {/* 发出请求、回复还没开始：三个跳的点（思考、写字、跑工具各有自己的动画） */}
+          <Show when={doing(props.s) === "waiting" && props.s.commandProgress === undefined}>
+            <div class="working">
+              <Pulse doing="waiting" />
+              <span class="shimmer">{props.s.busy}</span>
+            </div>
+          </Show>
+          <Show when={props.s.commandProgress !== undefined}>
+            <div class="print live">
+              <Txt t={props.s.commandProgress} />
+            </div>
+          </Show>
+        </div>
+      </div>
+      <Show when={mine().length > 1}>
+        <nav class="my-messages" aria-label={m().yourMessages}>
+          <div class="ticks">
+            <For each={mine()}>{(msg) => <span class={`tick ${at() === msg.id ? "on" : ""}`} />}</For>
+          </div>
+          <div class="my-list">
+            <For each={mine()}>
+              {(msg) => (
+                <button class={at() === msg.id ? "on" : ""} title={msg.text} onClick={() => jump(msg.id)}>
+                  {msg.text}
+                </button>
+              )}
+            </For>
+          </div>
+        </nav>
+      </Show>
+    </div>
+  );
+}
+
+/** 默认收起、点标题展开的一项：模型的思考、系统提示词 */
+function Fold(props: { title: string; children: JSX.Element }) {
+  const [open, setOpen] = createSignal(false);
+  return (
+    <div class={`thinking ${open() ? "open" : ""}`}>
+      <button class="thinking-head" aria-expanded={open()} onClick={() => setOpen(!open())}>
+        <I.collapsed size={13} class="chev" />
+        <span>{props.title}</span>
+      </button>
+      <Show when={open()}>{props.children}</Show>
+    </div>
+  );
+}
+
+/** 正在流式输出的思考：一出来就有标题（文字闪着光），默认展开，只露最后几行；想完变成上面的 Fold（收起） */
+function LiveThinking(props: { text: string }) {
+  const [open, setOpen] = createSignal(true);
+  let body: HTMLDivElement | undefined;
+  createEffect(
+    on(
+      () => props.text,
+      () => {
+        if (body) body.scrollTop = body.scrollHeight;
+      },
+    ),
+  );
+  return (
+    <div class={`thinking live ${open() ? "open" : ""}`}>
+      <button class="thinking-head" aria-expanded={open()} onClick={() => setOpen(!open())}>
+        <Pulse doing="thinking" />
+        <span class="shimmer">{m().thinking}</span>
+      </button>
+      <Show when={open()}>
+        <div class="thinking-body live-body md" ref={body} innerHTML={renderMarkdown(props.text)} />
+      </Show>
+    </div>
+  );
+}
+
+/** 发给模型的系统提示词：每段注明哪个插件加的、来自哪个文件 */
+function SystemPrompt(props: { item: Extract<Item, { kind: "system" }> }) {
+  const chars = () => props.item.sections.reduce((n, s) => n + s.text.length, 0);
+  const title = () =>
+    `${props.item.changed ? m().systemPromptChanged : m().systemPrompt} · ${m().sections(props.item.sections.length)} · ${m().chars(chars().toLocaleString(intlLocale()))}`;
+  return (
+    <Fold title={title()}>
+      <div class="thinking-body system-body">
+        <For each={props.item.sections}>
+          {(sec) => (
+            <div class="system-section">
+              <div class="system-meta">
+                {[sec.plugin, sec.source, sec.trusted ? undefined : m().untrusted, sec.stable ? undefined : m().volatile].filter(Boolean).join(" · ")}
+              </div>
+              <pre>{sec.text}</pre>
+            </div>
+          )}
+        </For>
+      </div>
+    </Fold>
+  );
+}
+
+function SegmentView(props: { app: App; s: SessionState; seg: Segment }) {
+  return (
+    <Show when={"steps" in props.seg && props.seg} fallback={<ItemView app={props.app} s={props.s} item={(props.seg as { item: Item }).item} />}>
+      {(g) => <Steps app={props.app} s={props.s} steps={g().steps} live={g().live} />}
+    </Show>
+  );
+}
+
+/** 一组过程：平时一行摘要；正在跑时摘要转圈、下面是最后一步；点开是一行一步 */
+function Steps(props: { app: App; s: SessionState; steps: Item[]; live: boolean }) {
+  const [open, setOpen] = createSignal(false);
+  const sum = createMemo(() => summary(props.steps));
+  const last = () => props.steps[props.steps.length - 1];
+  /** 组里正在跑的工具：转圈；在等审批：扩散的环。别的时候（等模型）动画在对话底部 */
+  const running = () => {
+    if (!props.live) return undefined;
+    const t = props.steps.filter((i) => i.kind === "tool");
+    if (t.some((i) => i.state === "awaiting")) return "awaiting" as const;
+    if (t.some((i) => i.state === "running")) return "tool" as const;
+    return undefined;
+  };
+  return (
+    <div class={`steps ${open() ? "open" : ""} ${props.live ? "live" : ""}`}>
+      <button class="steps-head" aria-expanded={open()} onClick={() => setOpen(!open())}>
+        <Show when={running()} fallback={<I.collapsed size={13} class="chev" />}>
+          {(r) => <Pulse doing={r()} />}
+        </Show>
+        <span class={`steps-label ${running() ? "shimmer" : ""}`}>{sum().label}</span>
+        <span class="steps-detail">{sum().detail}</span>
+      </button>
+      <Show
+        when={open()}
+        fallback={
+          <Show when={props.live && last()?.kind === "tool" && last()}>
+            {(i) => (
+              <div class="steps-body">
+                <ItemView app={props.app} s={props.s} item={i()} />
+              </div>
+            )}
+          </Show>
+        }
+      >
+        <div class="steps-body">
+          <Index each={props.steps}>{(i) => <ItemView app={props.app} s={props.s} item={i()} />}</Index>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+function ItemView(props: { app: App; s: SessionState; item: Item }) {
+  return (
+    <Switch>
+      <Match when={kind(props.item, "user")}>
+        {(i) => (
+          <div class="msg user" data-id={i().id}>
+            {/* 附件在上、文字气泡在下，都靠右，各自按内容宽：气泡不再被图片撑宽 */}
+            <Show when={i().card}>{(card) => <Blocks blocks={card()} onMore={() => props.app.details(props.s.id, i().id)} />}</Show>
+            <Show when={i().text}>
+              <div class="bubble">{i().text}</div>
+              {/* 指上去气泡下面出现"复制"，复制发的原文 */}
+              <div class="msg-actions">
+                <CopyButton text={i().text} />
+              </div>
+            </Show>
+          </div>
+        )}
+      </Match>
+      <Match when={kind(props.item, "assistant")}>{(i) => <Reply text={i().text} />}</Match>
+      <Match when={kind(props.item, "thinking")}>
+        {(i) => (
+          <Fold title={m().thinking}>
+            <div class="thinking-body md" innerHTML={renderMarkdown(i().text)} />
+          </Fold>
+        )}
+      </Match>
+      <Match when={kind(props.item, "system")}>{(i) => <SystemPrompt item={i()} />}</Match>
+      {/* 工具调用一律不画框：和正文一样是一行，点开看（改了哪些文件在一轮结束的卡片里） */}
+      <Match when={kind(props.item, "tool")}>{(i) => <ToolCard app={props.app} s={props.s} item={i()} row />}</Match>
+      {/* 插件的事件（例如 "[attached @路径]"）不画框：和组里的一步一样是一行普通的字 */}
+      <Match when={kind(props.item, "event")}>{(i) => <EventCard app={props.app} s={props.s} item={i()} row />}</Match>
+      <Match when={kind(props.item, "print")}>
+        {(i) => (
+          <div class="print">
+            <Txt t={i().text} />
+          </div>
+        )}
+      </Match>
+      <Match when={kind(props.item, "turn")}>{(i) => <TurnEnd app={props.app} s={props.s} item={i()} />}</Match>
+    </Switch>
+  );
+}
+
+/** 工具项的状态图标 */
+function StateIcon(props: { state: string }) {
+  return (
+    <Switch fallback={<I.done />}>
+      <Match when={props.state === "running"}>
+        <Pulse doing="tool" />
+      </Match>
+      <Match when={props.state === "awaiting"}>
+        <Pulse doing="awaiting" />
+      </Match>
+      <Match when={props.state === "error"}>
+        <I.error />
+      </Match>
+      <Match when={props.state === "denied"}>
+        <I.denied />
+      </Match>
+      <Match when={props.state === "interrupted"}>
+        <I.interrupted />
+      </Match>
+    </Switch>
+  );
+}
+
+function ToolCard(props: { app: App; s: SessionState; item: Of<"tool">; row?: boolean }) {
+  // 一组里的一行只在点了时展开：正在跑的那一步不把输出摊开
+  const opensItself = () => !props.row && (props.item.state === "running" || props.item.state === "awaiting" || props.item.state === "error");
+  /** 用户点过就照用户的，否则按状态 */
+  const [chosen, setChosen] = createSignal<boolean | undefined>(undefined);
+  const open = () => chosen() ?? opensItself();
+  const full = () => props.s.details[props.item.id];
+  const more = () => props.app.details(props.s.id, props.item.id);
+  // 展开了、还有没发的内容：取来
+  createEffect(() => {
+    if (open() && props.item.more && !full()) void more();
+  });
+  const card = () => full()?.card ?? props.item.card;
+  // 出错、被拒绝时展开的是完整的原因：和正文一样的字，换行显示全
+  const failed = () => props.item.state === "error" || props.item.state === "denied";
+  return (
+    <div class={`card tool st-${props.item.state} ${props.row ? "row" : ""}`}>
+      <div class="card-head" onClick={() => setChosen(!open())}>
+        <span class="icon">
+          <StateIcon state={props.item.state} />
+        </span>
+        <span class={`call ${props.item.state === "running" ? "shimmer" : ""}`}>
+          <Txt t={props.item.call} />
+        </span>
+        {/* 子 Agent 的对话（session/watch）：只读地看它在做什么 */}
+        <Show when={props.item.child}>
+          {(child) => (
+            <button
+              class="link subagent"
+              title={m().openSubagent}
+              onClick={(e) => {
+                e.stopPropagation();
+                void props.app.watch(props.s.id, child());
+              }}
+            >
+              <I.subagent /> {m().subagent}
+            </button>
+          )}
+        </Show>
+        {/* 一行里成功了就不写结果（"Exit code 0"、文件第一行）：没出事不用看 */}
+        <Show when={props.item.result !== undefined && !(props.row && props.item.state === "done")}>
+          <span class="result">
+            <Txt t={props.item.result} />
+          </span>
+        </Show>
+      </div>
+      <Show when={props.s.progress[props.item.toolUseId]}>
+        <div class="progress">
+          <Txt t={props.s.progress[props.item.toolUseId]} />
+        </div>
+      </Show>
+      <Show when={open() && (card()?.length || full()?.details !== undefined)}>
+        <div class="card-body">
+          {/* 有卡片时 details 是终端界面画的同一份内容（例如写文件的 diff），不再显示一遍 */}
+          <Show when={full()?.details !== undefined && !card()?.length}>
+            <pre class={`details ${failed() ? "reason" : ""}`}>
+              <Txt t={full()!.details} />
+            </pre>
+          </Show>
+          <Show when={card()}>{(c) => <Blocks blocks={c()} onMore={more} />}</Show>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+function EventCard(props: { app: App; s: SessionState; item: Of<"event">; row?: boolean }) {
+  const [open, setOpen] = createSignal(false);
+  const full = () => props.s.details[props.item.id];
+  const card = () => full()?.card ?? props.item.card;
+  const expandable = () => props.item.more || (props.item.card?.length ?? 0) > 0;
+  const toggle = () => {
+    if (!expandable()) return;
+    setOpen(!open());
+    if (open() && props.item.more) void props.app.details(props.s.id, props.item.id);
+  };
+  return (
+    <div class={`card event ${props.row ? "row" : ""}`}>
+      <div class="card-head" onClick={toggle}>
+        <span class="icon">
+          <I.event />
+        </span>
+        <span class="call">
+          <Txt t={props.item.line} />
+        </span>
+      </div>
+      <Show when={open()}>
+        <div class="card-body">
+          <Show when={full()?.details !== undefined}>
+            <pre class="details">
+              <Txt t={full()!.details} />
+            </pre>
+          </Show>
+          <Show when={card()}>{(c) => <Blocks blocks={c()} onMore={() => props.app.details(props.s.id, props.item.id)} />}</Show>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+/** 一轮结束：出错、被中断时说一句；改了文件时列出来（diff 审阅在 6c） */
+/** 改了的文件卡片先列这么多行，多的折叠（desktop.md 5.5） */
+const CHANGES_SHOWN = 4;
+
+function TurnEnd(props: { app: App; s: SessionState; item: Of<"turn"> }) {
+  const [all, setAll] = createSignal(false);
+  const changes = () => props.item.changes ?? [];
+  const shown = () => (all() ? changes() : changes().slice(0, CHANGES_SHOWN));
+  const reviewing = () => {
+    const r = props.app.state.review;
+    return r?.session === props.s.id && r.turn === props.item.id ? r.path : undefined;
+  };
+  return (
+    <>
+      <Show when={props.item.reason === "error"}>
+        <div class="turn-end t-error">{props.item.error ?? m().turnFailed}</div>
+      </Show>
+      <Show when={props.item.reason === "aborted"}>
+        <div class="turn-end t-warn">{m().interrupted}</div>
+      </Show>
+      <Show when={props.item.changes?.length || props.item.untracked}>
+        <div class="card changes">
+          <div class="card-head">
+            <span class="call">
+              {m().changedFiles(props.item.changes?.length ?? 0)}
+            </span>
+          </div>
+          <Show when={changes().length}>
+            <Files files={shown()} current={reviewing()} onOpen={(f) => void props.app.openReview(props.s.id, props.item.id, f.path)} />
+          </Show>
+          <Show when={!all() && changes().length > CHANGES_SHOWN}>
+            <button class="link more-files" onClick={() => setAll(true)}>
+              {m().more(changes().length - CHANGES_SHOWN)}
+            </button>
+          </Show>
+          <Show when={props.item.untracked}>
+            <div class="note t-dim">{m().untracked}</div>
+          </Show>
+        </div>
+      </Show>
+    </>
+  );
+}
+
+/** 模型的一段回复：指上去右下角有"复制"（复制写的原文，markdown 原样） */
+function Reply(props: { text: string }) {
+  return (
+    <div class="reply">
+      <div class="msg assistant md" innerHTML={renderMarkdown(props.text)} />
+      <div class="reply-actions">
+        <CopyButton text={props.text} />
+      </div>
+    </div>
+  );
+}
+
+/** "复制"：复制原文，按钮变成对勾一会儿 */
+function CopyButton(props: { text: string }) {
+  const [copied, setCopied] = createSignal(false);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const copy = () => {
+    void navigator.clipboard?.writeText(props.text).then(() => {
+      setCopied(true);
+      clearTimeout(timer);
+      timer = setTimeout(() => setCopied(false), 1500);
+    });
+  };
+  return (
+    <button class="icon-button" title={copied() ? m().copied : m().copy} onClick={copy}>
+      <Show when={copied()} fallback={<I.copy size={14} />}>
+        <I.done size={14} />
+      </Show>
+    </button>
+  );
+}

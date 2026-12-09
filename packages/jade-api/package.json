@@ -1,6 +1,6 @@
 {
   "name": "@uncarved/jade-api",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "Types and definePlugin for writing jade plugins, and the input handling front ends share",
   "license": "MIT",
   "repository": {
@@ -29,6 +29,11 @@
       "bun": "./src/rpc.ts",
       "types": "./dist/rpc.d.ts",
       "import": "./dist/rpc.js"
+    },
+    "./diff": {
+      "bun": "./src/diff.ts",
+      "types": "./dist/diff.d.ts",
+      "import": "./dist/diff.js"
     }
   },
   "files": [

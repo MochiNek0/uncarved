@@ -14,6 +14,10 @@ const JOB_TAIL = 4000;
 const MAX_JOB_OUTPUT = 100_000;
 /** 后台任务的输出攒这么久发一次 */
 const JOB_FLUSH_MS = 100;
+/** 请窗口不出现在截图里时最多等它这么久 */
+const CONCEAL_MS = 3000;
+/** 窗口里有自己控件的状态段：不发。权限模式在输入框下面有菜单，状态栏上再写一遍（还是警告的黄色）像出了问题 */
+const WINDOW_SHOWS = new Set(["jade/modes"]);
 
 type Level = "info" | "warning" | "error";
 
@@ -45,6 +49,8 @@ export class DesktopUI {
   #notices = 0;
   #nextJob = 0;
   readonly #jobs = new Map<number, JobEntry>();
+  /** 每个会话还没回答的对话框有几个（session/attention） */
+  readonly #waiting = new Map<string, number>();
 
   /** 外壳握手之后开始发；之前的提示攒着，这时一起发 */
   attach(rpc: Rpc): void {
@@ -103,6 +109,23 @@ export class DesktopUI {
     return true;
   }
 
+  /** 会话 session 发出一个对话框，返回答完（或撤回）时调用的函数。从没有到有、从有到没有时发 session/attention */
+  #ask(session: string | undefined): () => void {
+    if (session === undefined) return () => {};
+    const n = (this.#waiting.get(session) ?? 0) + 1;
+    this.#waiting.set(session, n);
+    if (n === 1) this.#notify("session/attention", { session, waiting: true });
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const left = (this.#waiting.get(session) ?? 1) - 1;
+      if (left > 0) return void this.#waiting.set(session, left);
+      this.#waiting.delete(session);
+      this.#notify("session/attention", { session, waiting: false });
+    };
+  }
+
   /** 给一个调用方的 ui@1 */
   forCaller(caller: Pick<Caller, "session">): UI {
     const ui = this;
@@ -134,6 +157,7 @@ export class DesktopUI {
           ...(o.group ? { group: String(o.group) } : {}),
           ...(o.current ? { current: true } : {}),
         }));
+        const answered = this.#ask(session());
         try {
           const r = (await rpc.request("ui/select", { ...withSession(), title: String(req.title), ...(req.detail !== undefined ? { detail: clean(req.detail) } : {}), options }, signal)) as { value?: unknown } | null;
           const value = r?.value;
@@ -141,11 +165,14 @@ export class DesktopUI {
           return typeof value === "string" && options.some((o) => o.value === value) ? (value as (typeof req.options)[number]["value"]) : undefined;
         } catch {
           return undefined;
+        } finally {
+          answered();
         }
       },
       input: async (req, signal) => {
         const rpc = this.#rpc;
         if (!rpc || signal?.aborted) return undefined;
+        const answered = this.#ask(session());
         try {
           const r = (await rpc.request(
             "ui/input",
@@ -161,6 +188,8 @@ export class DesktopUI {
           return typeof r?.value === "string" ? r.value : undefined;
         } catch {
           return undefined;
+        } finally {
+          answered();
         }
       },
       copy: (text) => {
@@ -170,6 +199,7 @@ export class DesktopUI {
       },
       session: ({ session: s, plugin }) => ui.#sessionUI(String(s), String(plugin)),
       job: (req) => ui.#job(req),
+      conceal: () => ui.#conceal(),
     };
   }
 
@@ -179,7 +209,9 @@ export class DesktopUI {
       if (!gone) this.#notify(method, { session, ...params });
     };
     return {
-      status: (text) => send("status", { plugin, ...(text !== undefined ? { segment: segment(text) } : {}) }),
+      status: (text) => {
+        if (!WINDOW_SHOWS.has(plugin)) send("status", { plugin, ...(text !== undefined ? { segment: segment(text) } : {}) });
+      },
       panel: (text) => send("panel", { plugin, ...(text !== undefined ? { text: clean(text) } : {}) }),
       draft: {
         text: () => this.draftText(session),
@@ -200,6 +232,26 @@ export class DesktopUI {
         this.#notify("panel", { session, plugin });
         gone = true;
       },
+    };
+  }
+
+  /**
+   * 请窗口不出现在截图里（window/conceal on），等它回答；返回的函数请它恢复（on: false，外壳按次数算）。
+   * 外壳没连上、不认识这个请求（旧版）、CONCEAL_MS 内没回答时照常往下走：截图里可能有 jade 的窗口，但不卡住操作电脑
+   */
+  async #conceal(): Promise<() => void> {
+    const rpc = this.#rpc;
+    if (!rpc) return () => {};
+    try {
+      await rpc.request("window/conceal", { on: true }, AbortSignal.timeout(CONCEAL_MS));
+    } catch {
+      // 超时的那次外壳之后也许还是藏了：照样请它恢复
+    }
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      this.#rpc?.notify("window/conceal", { on: false });
     };
   }
 

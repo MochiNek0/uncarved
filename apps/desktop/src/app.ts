@@ -1,0 +1,918 @@
+// 外壳的控制器。一个窗口管全部工作区（desktop.md 2.2）：每个有会话开着的工作区一个 jade 进程，要用时才起，
+// 没有会话开着、也没在跑的工作区过 idleMs 结束它的进程。侧栏的列表来自任意一个 jade 的 workspaces/list（全局的会话索引），
+// 加上用户自己加的文件夹（storage 记着）。状态在 Solid 的 store 里；jade 的通知经 store.ts 的 apply 落进去，
+// ui/select、ui/input 变成对话框，等用户回答。界面只调这里的方法。
+
+import type { RpcHandler } from "@uncarved/jade-api/rpc";
+import { batch } from "solid-js";
+import { createStore, produce } from "solid-js/store";
+import { messages } from "./i18n.ts";
+import { Connection, type Spawn } from "./jade.ts";
+import { type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
+import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
+
+const m = messages(
+  {
+    delete: "Delete",
+    cancel: "Cancel",
+    exited: (code: number | null) => `jade exited${code === null ? "" : ` with code ${code}`}.`,
+    protocolMismatch: (jade: string, theirs: number, ours: number) => `This jade (${jade}) speaks protocol ${theirs}; this app speaks ${ours}. Update ${theirs > ours ? "the app" : "jade"}.`,
+    notRunning: "jade is not running",
+    keptOne: "This session is open in another jade, so it was not deleted. Close it there first.",
+    keptMany: (n: number) => `${n} sessions are open in another jade and were not deleted. Close them there first.`,
+    thisSession: "this session",
+    deleteSession: (title: string) => `Delete "${title}"?`,
+    deleteSessionDetail: "The conversation is deleted for good, with its sub-agents' conversations. Files it changed stay as they are.",
+    deleteFolderSessions: (n: number) => `Its ${n === 1 ? "session is" : `${n} sessions are`} deleted for good. The folder and its files are not touched.`,
+    deleteFolderEmpty: "It has no sessions; it is only removed from the sidebar. The folder and its files are not touched.",
+    deleteFolder: (name: string) => `Delete ${name} from Jade?`,
+    pluginsAbort: "The plugins changed since this session was last used, and it cannot continue with them.",
+    pluginsAsk: "The plugins changed since this session was last used. Continue with the current plugins?",
+    continue: "Continue",
+    notNow: "Not now",
+    subAgent: "Sub-agent",
+    earlierGone: "The earlier content of this file is not kept.",
+  },
+  {
+    delete: "删除",
+    cancel: "取消",
+    exited: (code) => `jade 退出了${code === null ? "" : `，退出码 ${code}`}。`,
+    protocolMismatch: (jade, theirs, ours) => `这个 jade（${jade}）用的是第 ${theirs} 版协议，这个应用用的是第 ${ours} 版。请更新${theirs > ours ? "应用" : " jade"}。`,
+    notRunning: "jade 没有在运行",
+    keptOne: "这个会话在另一个 jade 里开着，没有删除。先在那边关掉它。",
+    keptMany: (n) => `${n} 个会话在另一个 jade 里开着，没有删除。先在那边关掉它们。`,
+    thisSession: "这个会话",
+    deleteSession: (title) => `删除「${title}」？`,
+    deleteSessionDetail: "这段对话会被永久删除，连同它的子 Agent 的对话。它改过的文件保持原样。",
+    deleteFolderSessions: (n) => `它的 ${n} 个会话会被永久删除。文件夹和里面的文件不会动。`,
+    deleteFolderEmpty: "它没有会话，只是从侧栏里拿掉。文件夹和里面的文件不会动。",
+    deleteFolder: (name) => `从 Jade 里删除 ${name}？`,
+    pluginsAbort: "上次用这个会话之后插件变了，它没法用现在的插件继续。",
+    pluginsAsk: "上次用这个会话之后插件变了。要用现在的插件继续吗？",
+    continue: "继续",
+    notNow: "先不",
+    subAgent: "子 Agent",
+    earlierGone: "这个文件之前的内容没有保存。",
+  },
+);
+
+/** 打开会话、往上翻时一次取这么多项 */
+const PAGE = 60;
+/** 输入框变了多久之后告诉 jade（desktop.md 5.2：节流 200 ms） */
+const DRAFT_MS = 200;
+/** 侧栏每个工作区先列这么多个会话，点一次"更多"再多这么多 */
+const LISTED = 10;
+
+/** 外壳自己记的东西：用户加的文件夹 */
+export interface Storage {
+  folders(): string[];
+  setFolders(folders: string[]): void;
+}
+
+export interface AppOptions {
+  client?: { name: string; version: string };
+  /** 工作区没有会话开着、也没在跑多久之后结束它的 jade（默认 10 分钟） */
+  idleMs?: number;
+  storage?: Storage;
+  /**
+   * 窗口不出现在截图里（true）或恢复（false）：有 jade 在操作电脑（window/conceal）时才藏。
+   * resolve 时已经生效；不给时（测试）什么也不做
+   */
+  conceal?: (on: boolean) => Promise<void>;
+}
+
+export type App = ReturnType<typeof createApp>;
+
+/** 输入框里的图片（session/submit 的 images）：data 是 base64，url 是给缩略图用的 */
+export interface Attachment {
+  data: string;
+  mediaType: string;
+  name: string;
+  url: string;
+}
+
+export function createApp(spawn: Spawn, options: AppOptions = {}) {
+  const client = options.client ?? { name: "jade-desktop", version: "0.1.0" };
+  const idleMs = options.idleMs ?? 10 * 60 * 1000;
+  const storage = options.storage;
+  const [state, setState] = createStore<AppState>(emptyApp());
+  const update = (fn: (a: AppState) => void) => setState(produce(fn));
+  /** 工作区的键 → 它的 jade（握手完才放进来） */
+  const conns = new Map<string, Connection>();
+  /** 正在起的：同一个工作区同时要用时等同一个 */
+  const starting = new Map<string, Promise<Connection | undefined>>();
+  /** 每个 jade 进程（起它时的那个对象）现在有几个 use_computer 在操作屏幕：有一个以上时窗口不出现在截图里 */
+  const concealing = new Map<object, number>();
+  /** 改动 concealing 后：从没有变成有、从有变成没有时告诉窗口 */
+  let concealed = false;
+  /** 一次一个排着做：第二个要藏的请求也等到第一个真的藏好了才回答 */
+  let conceal = Promise.resolve();
+  const syncConceal = () =>
+    (conceal = conceal.then(async () => {
+      const want = [...concealing.values()].some((n) => n > 0);
+      if (want === concealed) return;
+      concealed = want;
+      await options.conceal?.(want).catch(() => {});
+    }));
+  /** 工作区闲下来的时间：到 idleMs 就结束它的 jade */
+  const idleSince = new Map<string, number>();
+  /** 对话框的 key → 回答它 */
+  const answers = new Map<number, (value?: string) => void>();
+  let dialogKey = 0;
+  let toastKey = 1_000_000;
+  /** 侧栏里点过"更多"的工作区要列多少个会话（工作区键 → 数目）；别的列 LISTED 个 */
+  const listed = new Map<string, number>();
+
+  const toast = (message: string, level = "error", link?: Toast["link"]) => update((a) => void a.toasts.push({ key: ++toastKey, message, level, ...(link ? { link } : {}) }));
+  const failed = (e: unknown) => toast(e instanceof Error ? e.message : String(e));
+  const wsOf = (session: string) => state.sessions[session]?.ws;
+
+  /** 一个工作区的 jade 发来的请求和通知 */
+  const handler =
+    (ws: string, proc: object = {}): RpcHandler =>
+    (method, params, signal) => {
+      // jade 要操作电脑：等窗口不出现在截图里了再回答；on: false 是它用完了
+      if (method === "window/conceal") {
+        const on = (params as { on?: unknown }).on === true;
+        const n = Math.max(0, (concealing.get(proc) ?? 0) + (on ? 1 : -1));
+        if (n) concealing.set(proc, n);
+        else concealing.delete(proc);
+        return syncConceal().then(() => ({}));
+      }
+      if (method === "ui/select" || method === "ui/input") {
+        const p = params as SelectParams & InputParams;
+        return ask(ws, method === "ui/select" ? "select" : "input", p, signal).then((value) => (value === undefined ? {} : { value }));
+      }
+      if (method === "copy") {
+        void navigator.clipboard?.writeText((params as { text: string }).text).catch(() => {});
+        return undefined;
+      }
+      update((a) => apply(a, ws, method, params));
+      // 一轮结束：侧栏的标题、顺序可能变了
+      if (method === "item/add" && (params as { item: Item }).item.kind === "turn") void refreshList();
+      return undefined;
+    };
+
+  /** 显示一个对话框，等用户回答（取消时 undefined）；signal 中止时收起 */
+  function ask(ws: string, kind: "select" | "input", p: SelectParams & InputParams, signal?: AbortSignal, confirm = false): Promise<string | undefined> {
+    return new Promise((resolve) => {
+      const key = ++dialogKey;
+      const finish = (value?: string) => {
+        if (!answers.delete(key)) return;
+        update((a) => void (a.dialogs = a.dialogs.filter((d) => d.key !== key)));
+        resolve(value);
+      };
+      answers.set(key, finish);
+      const base = { key, ws, session: p.session, ...(confirm ? { confirm } : {}) };
+      update((a) => void a.dialogs.push(kind === "select" ? { ...base, kind: "select", params: p } : { ...base, kind: "input", params: p }));
+      // jade 撤回了（别处先回答了、这一轮被中止）：收起对话框
+      signal?.addEventListener("abort", () => finish(), { once: true });
+    });
+  }
+
+  /** 删除之前问一下：选了 Delete 才是 true；默认选中的是 Cancel，直接回车不会删 */
+  const confirmDelete = async (ws: string, title: string, detail: string) =>
+    (await ask(ws, "select", { title, detail, options: [{ label: m().delete, value: "delete" }, { label: m().cancel, value: "cancel", current: true }] } as SelectParams & InputParams, undefined, true)) === "delete";
+
+  /** 加一个工作区（还没有的话） */
+  const ensureWorkspace = (cwd: string, pinned: boolean): string => {
+    const key = keyOf(cwd);
+    update((a) => {
+      const w = a.workspaces[key];
+      if (!w) a.workspaces[key] = emptyWorkspace(cwd, pinned);
+      else if (pinned && !w.pinned) {
+        w.pinned = true;
+        w.cwd = cwd;
+      }
+    });
+    return key;
+  };
+
+  /** 工作区的 jade：没起就起，握手。起不来时 undefined（原因记在工作区上） */
+  function connect(ws: string): Promise<Connection | undefined> {
+    const have = conns.get(ws);
+    if (have) return Promise.resolve(have);
+    let p = starting.get(ws);
+    if (p) return p;
+    p = start(ws).finally(() => starting.delete(ws));
+    starting.set(ws, p);
+    return p;
+  }
+
+  async function start(ws: string): Promise<Connection | undefined> {
+    const cwd = state.workspaces[ws]!.cwd;
+    update((a) => {
+      const w = a.workspaces[ws]!;
+      w.process = "starting";
+      w.failure = undefined;
+    });
+    const fail = (why: unknown) => {
+      update((a) => {
+        const w = a.workspaces[ws]!;
+        w.process = "failed";
+        w.failure = why instanceof Error ? why.message : String(why);
+      });
+      return undefined;
+    };
+    let c: Connection;
+    const proc = {};
+    try {
+      c = await Connection.start(spawn, cwd, handler(ws, proc));
+    } catch (e) {
+      return fail(e);
+    }
+    void c.exited.then(({ code, stderr }) => {
+      // 退出了的 jade 不再操作电脑：它没说用完的也算用完
+      if (concealing.delete(proc)) void syncConceal();
+      if (conns.get(ws) !== c) return;
+      conns.delete(ws);
+      idleSince.delete(ws);
+      // 不是我们让它退的：它的会话都没了
+      update((a) => {
+        for (const s of Object.values(a.sessions)) if (s.ws === ws) delete a.sessions[s.id];
+        if (a.current && !a.sessions[a.current]) a.current = undefined;
+        if (a.review && !a.sessions[a.review.session]) a.review = undefined;
+        a.dialogs = a.dialogs.filter((d) => d.ws !== ws);
+        const w = a.workspaces[ws]!;
+        w.process = "failed";
+        w.failure = `${m().exited(code)}${stderr ? `\n\n${stderr}` : ""}`;
+      });
+    });
+    let info: InitializeResult;
+    try {
+      info = (await c.request("initialize", { protocol: PROTOCOL, client })) as InitializeResult;
+      if (info.protocol !== PROTOCOL) {
+        c.close();
+        return fail(m().protocolMismatch(info.jade, info.protocol, PROTOCOL));
+      }
+      conns.set(ws, c);
+      update((a) => {
+        const w = a.workspaces[ws]!;
+        Object.assign(w, { process: "ready", info, model: info.model, mode: info.mode });
+      });
+    } catch (e) {
+      c.close();
+      return fail(e);
+    }
+    void refreshList();
+    void extras(ws, c, info);
+    return c;
+  }
+
+  /** 握手后：命令、补全的触发字符、插件的键、权限模式（取不到的就没有） */
+  async function extras(ws: string, c: Connection, info: InitializeResult) {
+    const get = <T>(method: string, ok: boolean) => (ok ? c.request<T>(method, {}).catch(() => undefined) : Promise.resolve(undefined));
+    const [commands, completions, keys, modes] = await Promise.all([
+      get<CommandInfo[]>("commands/list", true),
+      get<CompletionInfo[]>("completions/list", info.services.completions),
+      get<{ key: string }[]>("keys/list", info.services.keys),
+      get<{ modes: { name: string; description: string }[] }>("mode/list", info.services.modes),
+    ]);
+    update((a) => {
+      const w = a.workspaces[ws];
+      if (!w) return;
+      w.commands = commands;
+      w.completions = completions;
+      w.keys = keys?.map((k) => k.key.toLowerCase());
+      w.modes = modes?.modes;
+    });
+  }
+
+  /** 关掉一个工作区的 jade（它会关好会话，之后还能恢复） */
+  function stop(ws: string) {
+    const c = conns.get(ws);
+    conns.delete(ws);
+    idleSince.delete(ws);
+    c?.close();
+    update((a) => {
+      const w = a.workspaces[ws];
+      if (w && w.process !== "failed") w.process = "stopped";
+    });
+  }
+
+  const request = async <T>(ws: string, method: string, params: Record<string, unknown> = {}): Promise<T> => {
+    const c = await connect(ws);
+    if (!c) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
+    idleSince.delete(ws);
+    return c.request<T>(method, params);
+  };
+
+  /** 侧栏：问任意一个起着的 jade 要全局的会话索引 */
+  async function refreshList() {
+    const [ws, c] = [...conns].find(([k]) => state.workspaces[k]?.info?.services.sessions) ?? [];
+    if (!ws || !c) return setState("listing", false);
+    try {
+      const { workspaces } = await c.request<{ workspaces: { cwd: string; sessions: SessionSummary[]; more: boolean }[] }>("workspaces/list", {
+        limit: LISTED,
+        limits: Object.fromEntries([...listed].flatMap(([k, n]) => (state.workspaces[k] ? [[state.workspaces[k]!.cwd, n]] : []))),
+      });
+      batch(() => {
+        for (const w of workspaces) ensureWorkspace(w.cwd, false);
+        update((a) => {
+          const seen = new Set<string>();
+          for (const w of workspaces) {
+            const key = keyOf(w.cwd);
+            seen.add(key);
+            Object.assign(a.workspaces[key]!, { sessions: w.sessions, more: w.more });
+          }
+          // 索引里没有了的（会话都被清理了）：用户加的和用户目录留着，其余的去掉
+          for (const [key, w] of Object.entries(a.workspaces)) {
+            if (seen.has(key)) continue;
+            w.sessions = [];
+            w.more = false;
+            if (!w.pinned && key !== a.home && w.process === "stopped" && !Object.values(a.sessions).some((s) => s.ws === key)) delete a.workspaces[key];
+          }
+        });
+      });
+    } catch {
+      // 侧栏照旧
+    }
+    setState("listing", false);
+  }
+
+  /** 侧栏一个工作区的"更多"：它多列一些 */
+  async function showMore(ws: string) {
+    listed.set(ws, (listed.get(ws) ?? LISTED) + LISTED);
+    await refreshList();
+  }
+
+  /**
+   * 开始：用户加过的文件夹列出来。命令行给了文件夹时选中它；别的时候什么都不选（中间是活跃度的方块图），
+   * 只起一个 jade 回答侧栏和方块图：加过的第一个文件夹的，一个都没加过时用户目录的（不选中、不算用户加的），闲够了照常结束
+   */
+  async function boot(first?: string, home?: string) {
+    const folders = storage?.folders() ?? [];
+    for (const f of folders) ensureWorkspace(f, true);
+    setState("folders", folders.map(keyOf));
+    if (home) setState("home", ensureWorkspace(home, false));
+    const ws = first ? undefined : (state.folders[0] ?? state.home);
+    // 侧栏等第一次的列表：这之前显示占位
+    if (first || ws) setState("listing", true);
+    const c = first ? await addFolder(first) : ws ? await connect(ws) : undefined;
+    if (!c) setState("listing", false);
+    void loadActivity();
+  }
+
+  /** 空白页的方块图：每天发了多少条消息，问任意一个起着、能数的 jade（全部目录的） */
+  async function loadActivity() {
+    const found = [...conns].find(([k]) => state.workspaces[k]?.info?.services.activity);
+    if (!found) return;
+    try {
+      const { days } = await found[1].request<{ days: Record<string, number> }>("activity", {});
+      setState("activity", days);
+    } catch {
+      // 方块图照旧
+    }
+  }
+
+  /** 加一个文件夹（已经有的就是选中它），起它的 jade */
+  async function addFolder(cwd: string) {
+    const ws = ensureWorkspace(cwd, true);
+    update((a) => {
+      if (!a.folders.includes(ws)) a.folders.push(ws);
+      a.selected = ws;
+      a.current = undefined;
+    });
+    storage?.setFolders(state.folders.map((k) => state.workspaces[k]!.cwd));
+    return connect(ws);
+  }
+
+  /** 从侧栏拿掉一个文件夹：它开着的会话关掉、jade 结束；索引里还有它的会话时仍会列出来 */
+  async function removeFolder(ws: string) {
+    for (const s of Object.values(state.sessions)) if (s.ws === ws) await closeSession(s.id);
+    stop(ws);
+    update((a) => {
+      a.folders = a.folders.filter((k) => k !== ws);
+      const w = a.workspaces[ws];
+      if (w) w.pinned = false;
+      if (w && w.sessions.length === 0 && ws !== a.home) delete a.workspaces[ws];
+      if (a.selected === ws) a.selected = undefined;
+    });
+    storage?.setFolders(state.folders.map((k) => state.workspaces[k]!.cwd));
+  }
+
+  /** 用来删会话的 jade：已经起着、能删的任意一个（日志是全局的），没有就起这个工作区的 */
+  async function remover(ws: string): Promise<Connection> {
+    const running = [...conns].find(([k]) => state.workspaces[k]?.info?.services.delete);
+    const c = running?.[1] ?? (await connect(ws));
+    if (!c) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
+    return c;
+  }
+
+  /** 删掉这些会话：窗口里开着的先关掉，再让 jade 删日志。别的 jade 开着的删不了，说一声 */
+  async function removeSessions(ws: string, ids: string[]) {
+    for (const id of ids) if (state.sessions[id]) await closeSession(id);
+    try {
+      const { kept } = await (await remover(ws)).request<{ deleted: string[]; kept: string[] }>("session/delete", { sessions: ids });
+      if (kept.length === 1) toast(m().keptOne, "warning");
+      else if (kept.length > 1) toast(m().keptMany(kept.length), "warning");
+    } catch (e) {
+      failed(e);
+    }
+    await refreshList();
+  }
+
+  /** 侧栏里删一个会话（先问） */
+  async function deleteSession(ws: string, id: string) {
+    const title = state.sessions[id]?.title ?? state.workspaces[ws]?.sessions.find((x) => x.id === id)?.title ?? m().thisSession;
+    if (!(await confirmDelete(ws, m().deleteSession(title), m().deleteSessionDetail))) return;
+    await removeSessions(ws, [id]);
+  }
+
+  /** 侧栏里删一个文件夹（先问）：它的会话全部删掉，从侧栏拿掉。文件夹本身和里面的文件不动 */
+  async function deleteFolder(ws: string) {
+    const w = state.workspaces[ws];
+    if (!w) return;
+    let ids: string[];
+    try {
+      const { workspaces } = await (await remover(ws)).request<{ workspaces: { cwd: string; sessions: SessionSummary[] }[] }>("workspaces/list", { limit: 1_000_000 });
+      ids = workspaces.find((x) => keyOf(x.cwd) === ws)?.sessions.map((x) => x.id) ?? [];
+    } catch (e) {
+      return failed(e);
+    }
+    for (const s of Object.values(state.sessions)) if (s.ws === ws && !s.watch && !ids.includes(s.id)) ids.push(s.id);
+    const name = w.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) ?? w.cwd;
+    const detail = ids.length ? m().deleteFolderSessions(ids.length) : m().deleteFolderEmpty;
+    if (!(await confirmDelete(ws, m().deleteFolder(name), detail))) return;
+    if (ids.length) await removeSessions(ws, ids);
+    if (w.pinned) await removeFolder(ws);
+    else {
+      stop(ws);
+      update((a) => {
+        if (a.workspaces[ws]?.sessions.length === 0) delete a.workspaces[ws];
+        if (a.selected === ws) a.selected = undefined;
+      });
+    }
+  }
+
+  /** 选中一个工作区（没有会话开着时显示它的空白页） */
+  function select(ws: string) {
+    update((a) => {
+      a.selected = ws;
+      a.current = undefined;
+    });
+    // 失败过的不自动重试：失败页上有"重试"
+    if (state.workspaces[ws]?.process === "stopped") void connect(ws);
+  }
+
+  const retry = (ws: string) => void connect(ws);
+
+  /** 回到没选文件夹的页（方块图）：开着的会话不关 */
+  const showOverview = () =>
+    update((a) => {
+      a.selected = undefined;
+      a.current = undefined;
+    });
+
+  /** 插件清单变了（desktop.md 5.4）：问用户要不要接受 */
+  async function adopt(ws: string, opened: Opened) {
+    if (!opened.held) return;
+    if (opened.held.resolution === "abort") {
+      toast(m().pluginsAbort);
+      return;
+    }
+    const value = await localSelect(ws, {
+      session: opened.session,
+      title: m().pluginsAsk,
+      options: [
+        { label: m().continue, value: "yes" },
+        { label: m().notNow, value: "no" },
+      ],
+    });
+    await request(ws, "session/plugins", { session: opened.session, approved: value === "yes" }).catch(failed);
+  }
+
+  /** 外壳自己要问的（不是 jade 发来的），用同一种对话框 */
+  function localSelect(ws: string, params: SelectParams): Promise<string | undefined> {
+    return new Promise((resolve) => {
+      const key = ++dialogKey;
+      answers.set(key, (value) => {
+        answers.delete(key);
+        update((a) => void (a.dialogs = a.dialogs.filter((d) => d.key !== key)));
+        resolve(value);
+      });
+      update((a) => void a.dialogs.push({ key, ws, session: params.session, kind: "select", params }));
+    });
+  }
+
+  /** 在一个工作区里开新会话（不给就是选中的那个） */
+  async function newSession(ws = state.selected): Promise<string | undefined> {
+    if (!ws) return undefined;
+    try {
+      const opened = await request<Opened>(ws, "session/open");
+      update((a) => {
+        a.sessions[opened.session] = emptySession(opened.session, ws, opened.title);
+        a.current = opened.session;
+        a.selected = ws;
+      });
+      return opened.session;
+    } catch (e) {
+      failed(e);
+      return undefined;
+    }
+  }
+
+  /** 侧栏点一个会话：开着的切过去，没开的在它的工作区里恢复 */
+  async function openSession(ws: string, id: string) {
+    if (state.sessions[id]) {
+      update((a) => {
+        a.current = id;
+        a.selected = a.sessions[id]!.ws;
+      });
+      return;
+    }
+    // 先显示它（标题和"加载中"），jade 起来、打开、第一页回来之后再填上：不闪别的页面
+    update((a) => {
+      a.sessions[id] = { ...emptySession(id, ws, a.workspaces[ws]?.sessions.find((x) => x.id === id)?.title), loading: true };
+      a.current = id;
+      a.selected = ws;
+    });
+    try {
+      const opened = await request<Opened>(ws, "session/open", { resume: id });
+      update((a) => {
+        const s = a.sessions[id];
+        if (opened.session !== id) {
+          if (s) delete a.sessions[id];
+          a.sessions[opened.session] = { ...emptySession(opened.session, ws), loading: true };
+          if (a.current === id) a.current = opened.session;
+        }
+        if (opened.title) a.sessions[opened.session]!.title = opened.title;
+      });
+      await loadItems(opened.session, false);
+      update((a) => {
+        const s = a.sessions[opened.session];
+        if (s) s.loading = undefined;
+      });
+      await adopt(ws, opened);
+    } catch (e) {
+      update((a) => {
+        if (a.sessions[id]?.loading) dropSession(a, id);
+      });
+      failed(e);
+    }
+  }
+
+  async function closeSession(id: string) {
+    const s = state.sessions[id];
+    if (!s) return;
+    if (s.watch) return unwatch(id);
+    const watched = Object.values(state.sessions).filter((x) => x.watch?.parent === id).map((x) => x.id);
+    update((a) => dropSession(a, id));
+    if (!conns.has(s.ws)) return;
+    for (const child of watched) await request(s.ws, "session/unwatch", { session: child }).catch(() => {});
+    await request(s.ws, "session/close", { session: id }).catch(() => {});
+  }
+
+  /** 打开子 Agent 的对话（工具项的 child；只读）：最近的一页，之后的经通知来 */
+  async function watch(parent: string, child: string) {
+    const p = state.sessions[parent];
+    if (!p) return;
+    if (state.sessions[child]) {
+      setState("current", child);
+      return;
+    }
+    // 先建好：比回复先到的通知（订阅之后的）落得进来，回复的一页再按 id 合进去
+    update((a) => {
+      a.sessions[child] = { ...emptySession(child, p.ws, m().subAgent), watch: { parent } };
+      a.current = child;
+    });
+    try {
+      const page = await request<{ items: Item[]; more: boolean }>(p.ws, "session/watch", { session: child, limit: PAGE });
+      update((a) => {
+        const s = a.sessions[child];
+        if (s) putPage(s, page.items, page.more, false);
+      });
+    } catch (e) {
+      update((a) => {
+        dropSession(a, child);
+        if (a.sessions[parent]) a.current = parent;
+      });
+      failed(e);
+    }
+  }
+
+  /** 离开子 Agent 的对话：回到打开它的会话 */
+  async function unwatch(child: string) {
+    const s = state.sessions[child];
+    if (!s?.watch) return;
+    const parent = s.watch.parent;
+    update((a) => {
+      dropSession(a, child);
+      if (a.sessions[parent]) a.current = parent;
+    });
+    if (conns.has(s.ws)) await request(s.ws, "session/unwatch", { session: child }).catch(() => {});
+  }
+
+  /** 取一页对话：打开时最近的一页，older 时更早的一页 */
+  async function loadItems(id: string, older: boolean) {
+    const s = state.sessions[id];
+    if (!s) return;
+    const first = s.items.find((i) => "seq" in i) as { seq: number } | undefined;
+    const before = older && first ? first.seq : undefined;
+    const page = await request<{ items: Item[]; more: boolean }>(s.ws, "session/items", { session: id, limit: PAGE, ...(before !== undefined ? { before } : {}) });
+    update((a) => {
+      const t = a.sessions[id];
+      if (t) putPage(t, page.items, page.more, older);
+    });
+  }
+
+  /** 发一条消息（可以带图片）；还没有会话时在选中的工作区里先开一个。没发出去时返回 false（输入框留着内容） */
+  async function submit(text: string, images: Attachment[] = []): Promise<boolean> {
+    const id = state.current ?? (await newSession());
+    const ws = id && wsOf(id);
+    if (!id || !ws || state.sessions[id]?.watch) return false;
+    try {
+      await request(ws, "session/submit", { session: id, text, ...(images.length ? { images: images.map(({ data, mediaType }) => ({ data, mediaType })) } : {}) });
+      return true;
+    } catch (e) {
+      failed(e);
+      return false;
+    }
+  }
+
+  /** 现在看的工作区：看着的会话的，或者选中的；都没有时 undefined（中间是方块图） */
+  const currentWs = () => (state.current ? wsOf(state.current) : state.selected);
+
+  /**
+   * 设置里问哪个 jade（模型、权限模式、插件是整个 JADE_HOME 的，哪个都一样）：现在看的；没有时用起着的任意一个，
+   * 都没起时用户目录的（设置页把它起起来）
+   */
+  const settingsWs = () => currentWs() ?? [...conns.keys()][0] ?? state.home;
+
+  /** 模型选择器打开时取（available 要联网） */
+  const modelOptions = (ws: string) => request<ModelOptions>(ws, "model/options");
+
+  /** 换成保存过的模型、改它的思考力度（effort 是 null 时回到默认）：不经对话框，整个进程的 */
+  async function chooseModel(ws: string, group: string, name: string, effort?: string | null): Promise<boolean> {
+    try {
+      await request(ws, "model/choose", { group, name, ...(effort !== undefined ? { effort } : {}) });
+      return true;
+    } catch (e) {
+      failed(e);
+      return false;
+    }
+  }
+
+  /** 对话和轨迹之间切换；第一次看轨迹时取它，之后跟着 trace 通知 */
+  async function showView(session: string, view: "chat" | "trace") {
+    const s = state.sessions[session];
+    if (!s) return;
+    update((a) => void (a.sessions[session]!.view = view));
+    if (view !== "trace" || s.trace) return;
+    const ws = s.ws;
+    // 先建好：回复之前到的通知也落得进来
+    update((a) => void (a.sessions[session]!.trace = { steps: [], more: false, details: {} }));
+    try {
+      const r = await request<{ steps: Step[]; more: boolean }>(ws, "session/trace", { session });
+      update((a) => {
+        const t = a.sessions[session]?.trace;
+        if (!t) return;
+        const known = new Set(t.steps.map((x) => x.id));
+        putSteps(t, r.steps.filter((x) => !known.has(x.id)));
+        t.more = r.more;
+      });
+    } catch (e) {
+      update((a) => {
+        const x = a.sessions[session];
+        if (x) x.trace = undefined;
+      });
+      failed(e);
+    }
+  }
+
+  /** 选中轨迹的一步，取它完整的输入、输出（取过的不再取） */
+  async function selectStep(session: string, id: string | undefined) {
+    const s = state.sessions[session];
+    if (!s?.trace) return;
+    update((a) => void (a.sessions[session]!.trace!.selected = id));
+    if (id === undefined || s.trace.details[id]) return;
+    try {
+      const d = await request<StepDetails>(s.ws, "trace/details", { session, id });
+      update((a) => {
+        const t = a.sessions[session]?.trace;
+        if (t) t.details[id] = d;
+      });
+    } catch (e) {
+      update((a) => {
+        const t = a.sessions[session]?.trace;
+        if (t) t.details[id] = { error: e instanceof Error ? e.message : String(e) };
+      });
+    }
+  }
+
+  // 设置里的"模型"页：服务的加、改、删（desktop.md 5.3）。出错时返回原因，留在编辑的卡片上，不弹提示
+  const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+  const modelServices = (ws: string) => request<{ services: ModelService[] }>(ws, "model/services").then((r) => r.services);
+  const saveService = (ws: string, service: ServiceEdit) =>
+    request<{ id: string }>(ws, "model/save", { service }).then(
+      (r) => ({ id: r.id }),
+      (e: unknown) => ({ error: message(e) }),
+    );
+  const forgetService = (ws: string, id: string) =>
+    request(ws, "model/forget", { id }).then(
+      () => undefined,
+      (e: unknown) => message(e),
+    );
+  const fetchModelList = (ws: string, service: Omit<ServiceEdit, "models">) =>
+    request<{ models: string[] }>(ws, "model/fetch", { service }).then(
+      (r) => ({ models: r.models }),
+      (e: unknown) => ({ error: message(e) }),
+    );
+
+  // 设置里的"插件"页（desktop.md 5.3）：每个插件的状态，登记了设置的照着画；改不了时返回原因
+  const pluginList = (ws: string) => request<{ plugins: PluginInfo[] }>(ws, "plugins/list").then((r) => r.plugins);
+  const setPlugin = (ws: string, plugin: string, key: string, value: boolean | string) =>
+    request<{ message?: string; fields: SettingField[] }>(ws, "plugins/set", { plugin, key, value }).then(
+      (r) => r,
+      (e: unknown) => ({ error: message(e) }),
+    );
+  const runPlugin = (ws: string, plugin: string, key: string) => {
+    update((a) => void delete a.pluginProgress[plugin]);
+    return request<{ message?: string; fields: SettingField[] }>(ws, "plugins/run", { plugin, key }).then(
+      (r) => r,
+      (e: unknown) => ({ error: message(e) }),
+    ).finally(() => update((a) => void delete a.pluginProgress[plugin]));
+  };
+
+  /** 打开设置，page 是哪一页；不给时停在上次那页 */
+  const openSettings = (page?: SettingsPage) => setState("settings", page ?? state.settings ?? "general");
+  const closeSettings = () => setState("settings", undefined);
+
+  /** 权限模式是整个进程的（desktop.md 第 13 节）：不带会话 */
+  async function setMode(ws: string, mode: string) {
+    await request(ws, "mode/set", { mode }).catch(failed);
+  }
+
+  /** 补全的候选（completions@1） */
+  const candidates = (ws: string, trigger: string, dir?: string) =>
+    request<string[]>(ws, "completions/candidates", { trigger, ...(dir !== undefined ? { dir } : {}) }).catch(() => [] as string[]);
+
+  /** 插件的键 */
+  async function runKey(ws: string, key: string) {
+    await request(ws, "keys/run", { key }).catch(failed);
+  }
+
+  /** job 的键是 "工作区键#job" */
+  async function stopJob(key: string) {
+    const j = state.jobs[key];
+    if (j) await request(j.ws, "job/stop", { job: j.job }).catch(failed);
+  }
+
+  async function jobOutput(key: string): Promise<Text | undefined> {
+    const j = state.jobs[key];
+    if (!j) return undefined;
+    try {
+      return (await request<{ output: Text }>(j.ws, "job/output", { job: j.job })).output;
+    } catch (e) {
+      failed(e);
+      return undefined;
+    }
+  }
+
+  const sessionRequest = (id: string, method: string) => {
+    const ws = wsOf(id);
+    if (ws) void request(ws, method, { session: id }).catch(failed);
+  };
+  const abort = (id: string) => sessionRequest(id, "session/abort");
+  const unqueue = (id: string) => sessionRequest(id, "session/unqueue");
+
+  let draftTimer: ReturnType<typeof setTimeout> | undefined;
+  /** 输入框变了：节流后告诉 jade（插件的 Draft.text() 读这份） */
+  function draftChanged(id: string, text: string) {
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => {
+      const ws = wsOf(id);
+      if (ws) conns.get(ws)?.notify("draft/changed", { session: id, text });
+    }, DRAFT_MS);
+  }
+
+  /** 展开一项：取它的完整内容 */
+  async function details(id: string, itemId: string) {
+    const s = state.sessions[id];
+    if (!s || s.details[itemId]) return;
+    try {
+      const found = await request<{ details?: Text; card?: CardBlock[] }>(s.ws, "item/details", { session: id, id: itemId });
+      update((a) => {
+        const t = a.sessions[id];
+        if (t) t.details[itemId] = found;
+      });
+    } catch (e) {
+      failed(e);
+    }
+  }
+
+  /** 打开一轮的 diff 审阅，看其中一个文件 */
+  async function openReview(session: string, turn: string, path: string) {
+    const item = state.sessions[session]?.items.find((i) => i.kind === "turn" && i.id === turn);
+    const changes = item?.kind === "turn" ? (item.changes ?? []) : [];
+    update((a) => void (a.review = { session, turn, changes, path, files: {} }));
+    await loadReviewFile(path);
+  }
+
+  /** 审阅里换一个文件 */
+  async function reviewFile(path: string) {
+    update((a) => void (a.review && (a.review.path = path)));
+    await loadReviewFile(path);
+  }
+
+  /** 取审阅里一个文件的 diff（一个一个地取，desktop.md 第 9 节）；取过的不再取 */
+  async function loadReviewFile(path: string) {
+    const r = state.review;
+    const ws = r && wsOf(r.session);
+    if (!r || !ws || r.files[path]) return;
+    const { session, turn } = r;
+    const put = (f: { loading?: true; patch?: string; binary?: true; tooLarge?: true; error?: string }) =>
+      update((a) => {
+        if (a.review?.session === session && a.review.turn === turn) a.review.files[path] = f;
+      });
+    put({ loading: true });
+    try {
+      const { files } = await request<{ files: (FileChange & { patch?: string; binary?: true; tooLarge?: true })[] }>(ws, "turn/diff", { session, turn, path });
+      const f = files[0];
+      put(f ? { ...(f.patch !== undefined ? { patch: f.patch } : {}), ...(f.binary ? { binary: true } : {}), ...(f.tooLarge ? { tooLarge: true } : {}) } : { error: m().earlierGone });
+    } catch (e) {
+      put({ error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  const answer = (key: number, value?: string) => answers.get(key)?.(value);
+  const dismiss = (key: number) => update((a) => void (a.toasts = a.toasts.filter((t) => t.key !== key)));
+
+  /** 闲着的工作区：没有会话开着、没有对话框在等。闲够 idleMs 就结束它的 jade */
+  function sweep(now = Date.now()) {
+    for (const ws of conns.keys()) {
+      const busy = Object.values(state.sessions).some((s) => s.ws === ws) || state.dialogs.some((d) => d.ws === ws);
+      if (busy) {
+        idleSince.delete(ws);
+        continue;
+      }
+      const since = idleSince.get(ws);
+      if (since === undefined) idleSince.set(ws, now);
+      else if (now - since >= idleMs) stop(ws);
+    }
+  }
+  const sweeper = setInterval(sweep, Math.min(60_000, Math.max(50, idleMs / 4)));
+
+  /** 窗口关之前：让每个 jade 关好会话 */
+  const shutdown = () => {
+    clearInterval(sweeper);
+    for (const ws of [...conns.keys()]) stop(ws);
+  };
+
+  /** 测试用：哪些工作区的 jade 起着 */
+  const running = () => [...conns.keys()];
+
+  return {
+    state,
+    boot,
+    addFolder,
+    removeFolder,
+    deleteSession,
+    deleteFolder,
+    select,
+    showOverview,
+    retry,
+    newSession,
+    openSession,
+    closeSession,
+    watch,
+    unwatch,
+    currentWs,
+    settingsWs,
+    loadActivity,
+    pluginList,
+    setPlugin,
+    runPlugin,
+    modelOptions,
+    chooseModel,
+    modelServices,
+    saveService,
+    forgetService,
+    fetchModelList,
+    openSettings,
+    closeSettings,
+    showView,
+    selectStep,
+    setMode,
+    candidates,
+    runKey,
+    stopJob,
+    jobOutput,
+    loadItems,
+    submit,
+    abort,
+    unqueue,
+    draftChanged,
+    details,
+    openReview,
+    reviewFile,
+    toast,
+    answer,
+    dismiss,
+    showMore,
+    refreshList,
+    sweep,
+    running,
+    shutdown,
+  };
+}

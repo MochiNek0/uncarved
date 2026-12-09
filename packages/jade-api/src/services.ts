@@ -137,17 +137,48 @@ export interface ToolRenderer {
   before?(input: unknown): unknown;
   /**
    * 结果：line 接在调用行的 "⎿ " 后面（一行），details 是展开后的内容（可以多行）；
-   * 返回 null 时不显示结果；默认显示结果文字的第一行，多出的行折叠起来
+   * 返回 null 时不显示结果；默认显示结果文字的第一行，多出的行折叠起来。
+   * card 是桌面版卡片里的内容（见 CardBlock），终端界面不看。只给 card 不给 line 时结果行照默认的显示，
+   * 终端界面的展开内容也照默认的；桌面版用 card 代替默认的展开内容（完整的结果文字）。
+   * line 是 null 时和返回 null 一样不显示结果，只是桌面版还有 card。
+   * 结果里的图片由桌面版自己加在卡片最后（缩略图），渲染器不用管
    */
-  result?(r: { toolUseId: string; input: unknown; text: string; isError: boolean; before?: unknown }): { line: Text; details?: Text } | null | undefined;
+  result?(r: { toolUseId: string; input: unknown; text: string; isError: boolean; before?: unknown }): { line?: Text | null; details?: Text; card?: CardBlock[] } | null | undefined;
 }
 
 /** 插件自己的事件（hook 的 ctx.emit 写入的）怎么显示。只能为自己的事件注册：event 不带 "<插件 id>/" 前缀 */
 export interface EventRenderer {
   event: string;
-  /** line 显示成一行，details 是展开后的内容；返回 undefined 时不显示 */
-  render(data: unknown): { line: Text; details?: Text } | undefined;
+  /** line 显示成一行，details 是展开后的内容，card 是桌面版卡片里的内容（同 ToolRenderer.result）；返回 undefined 时不显示 */
+  render(data: unknown): { line: Text; details?: Text; card?: CardBlock[] } | undefined;
 }
+
+/** 一个改了的文件：卡片里的文件列表、桌面版"这一轮改了哪些文件" */
+export interface FileChange {
+  path: string;
+  status: "added" | "modified" | "deleted";
+  added: number;
+  removed: number;
+}
+
+/**
+ * 桌面版卡片里的一块（docs/design/desktop.md 4.3）。外壳只认这几种，每种有固定的画法；
+ * 不认识的 type 当 text 画，所以以后加种类不用改协议。路径用工作目录里的相对路径（正斜杠），其余用绝对路径
+ */
+export type CardBlock =
+  /** 带样式的文字，退路 */
+  | { type: "text"; text: Text }
+  | { type: "markdown"; text: string }
+  /** 代码：高亮、行号从 startLine 开始（默认 1） */
+  | { type: "code"; lang?: string; path?: string; text: string; startLine?: number }
+  /** unified diff 的各段（"@@ … @@" 开头，不带 ---/+++ 文件头） */
+  | { type: "diff"; path: string; added: number; removed: number; patch: string }
+  /** 命令的输出，等宽显示；ANSI 颜色由 jade 这一侧去掉 */
+  | { type: "terminal"; command?: string; output: string; exitCode?: number }
+  /** ref 是缩略图的 data URL（最长边 256 px） */
+  | { type: "image"; ref: string; width?: number; height?: number; alt?: string }
+  | { type: "files"; files: FileChange[] }
+  | { type: "table"; columns: string[]; rows: Text[][] };
 
 export interface Renderers {
   /** 为一个工具登记显示方式，返回撤销函数。同一个工具已有登记时跳过并报告（同 Commands.register） */
@@ -162,6 +193,93 @@ export interface Renderers {
 
 // ---------- models@1（jade/models） ----------
 
+/** models@1 的 catalog() 里的一个服务 */
+export interface ModelGroup {
+  /** 服务的名字：用户起的，否则类型和主机名（/model 里分组的标题） */
+  name: string;
+  models: { name: string; current?: true; efforts?: string[]; effort?: string; defaultEffort?: string }[];
+}
+
+/** models@1 的 services() 里一个保存过的服务（桌面版设置里的"模型"页）；密钥不给出，只说有没有 */
+export interface ModelService {
+  /** 服务的类型、地址、密钥没变时不变；改了之后是新的 id */
+  id: string;
+  /** 用户起的名字 */
+  name?: string;
+  /** 分组的标题：name，否则类型和主机名（同 ModelGroup.name） */
+  label: string;
+  kind: "openai-compat" | "openai" | "anthropic";
+  baseURL?: string;
+  hasKey: boolean;
+  /** 正在用的模型在这个服务上 */
+  current: boolean;
+  models: ModelServiceModel[];
+}
+
+/** 服务下的一个模型和它在设置页里能改的几项；token 数是写在配置里的样子（"128K"），没设时没有 */
+export interface ModelServiceModel {
+  name: string;
+  current?: true;
+  contextWindow?: string;
+  maxTokens?: string;
+  /** 能不能看图片；没设时没有（按服务的默认） */
+  vision?: boolean;
+  /** 能不能直接看视频（JADE_VIDEO）；没设时没有（不能） */
+  video?: boolean;
+  /** 用户填的单价；没填时没有 */
+  price?: ModelPrice;
+}
+
+/** saveService 的参数：id 是要改的服务，没有时新加一个 */
+export interface ModelServiceEdit {
+  id?: string;
+  name?: string;
+  kind: ModelService["kind"];
+  baseURL?: string;
+  /** 不给时沿用保存过的密钥；空字符串删掉 */
+  apiKey?: string;
+  /** price 不给时沿用保存过的单价，null 删掉 */
+  models: (Omit<ModelServiceModel, "current" | "price"> & { price?: ModelPrice | null })[];
+}
+
+/** 每百万 token 的单价的几项；规则里没写的项用基础价 */
+export interface PriceRates {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
+/** 一天里的一段 HH:MM：from 算在内、to 不算；from 比 to 晚时跨零点 */
+export interface PriceTimeRange {
+  from?: string;
+  to?: string;
+}
+
+/** 按时间的单价（峰谷价、周末价、限时折扣）：从上往下第一条符合的算数 */
+export interface PriceRule extends PriceRates {
+  /** 星期几，0 是周日 */
+  days?: number[];
+  times?: PriceTimeRange[];
+  /** 起止日期 YYYY-MM-DD，两头都算在内 */
+  since?: string;
+  until?: string;
+  /** IANA 时区或 UTC+8 这种写法；没有时用本机时区 */
+  tz?: string;
+  /** 基础价的倍数（50% 是 0.5）；有它时不看逐项的价格 */
+  scale?: number;
+}
+
+/** 模型的单价（存在 models.json 那个模型上）：每百万 token；cacheRead、cacheWrite 没有时按 input 算 */
+export interface ModelPrice {
+  currency: "USD" | "CNY";
+  input: number;
+  output: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  rules?: PriceRule[];
+}
+
 /** models@1 */
 export interface Models {
   /** 当前配置的服务和模型；没有配置时 undefined。via 是给人看的服务说明，例如 "the Anthropic API" */
@@ -175,8 +293,12 @@ export interface Models {
     vision: boolean;
     /** 模型能不能直接读 PDF（JADE_PDF；不设时只有 Anthropic 官方地址算能读）。不能读时工具在本地把 PDF 转成文字 */
     pdf?: boolean;
+    /** 模型能不能直接看视频（JADE_VIDEO，只对 OpenAI 兼容服务有效；不设时不能）。不能看时工具在本地抽帧 */
+    video?: boolean;
     /** 每次回复的输出上限（JADE_MAX_TOKENS，含 .env 里的）；不设或写错时没有，用服务的默认值 */
     maxTokens?: number;
+    /** 设了的思考力度（JADE_EFFORT）；没设时没有 */
+    effort?: string;
   } | undefined;
   /**
    * 完成一次请求，带重试和限速。默认用当前配置的模型（限速和会话共用）；
@@ -193,6 +315,8 @@ export interface Models {
       onWait?: () => void;
       /** 请求真正发出时调用（每次重试都调一次）：调用方的超时可以从这里算起，不算排队和等重试的时间 */
       onSend?: () => void;
+      /** 失败后最多重试几次，不设时用默认的（9 次）；0 表示失败了直接报错，不重试也不提示重试 */
+      retries?: number;
     },
   ): Promise<ModelResponse>;
   /**
@@ -206,6 +330,26 @@ export interface Models {
   price?(model: string, at: Date): Price | undefined;
   /** /model 保存过的模型名（complete 的 model 能用的那些），最近用过的在前 */
   saved?(): Promise<string[]>;
+  /**
+   * 保存过的模型按服务分组（和 /model 的主菜单一样），正在用的那个 current；当前的模型没保存过时也在它的服务里。
+   * efforts 是这个模型能设的思考力度（服务不支持时没有），effort 是设了的那个，没设时用 defaultEffort
+   */
+  catalog?(): Promise<ModelGroup[]>;
+  /** 换成 group 里叫 name 的保存过的模型；没有这个模型或配置用不了时抛出 */
+  choose?(group: string, name: string): Promise<void>;
+  /** 设 group 里 name 这个模型的思考力度，undefined 回到默认；不支持或者值不对时抛出 */
+  setEffort?(group: string, name: string, effort: string | undefined): Promise<void>;
+  /** 保存过的服务，按名字排；正在用的模型还没保存时先记下它 */
+  services?(): Promise<ModelService[]>;
+  /**
+   * 保存一个服务（新加或者改），返回它的 id。改的是正在用的服务时 .env 跟着改（模型删掉了就换成它的第一个）；
+   * 还没配置任何模型时换成它的第一个模型。内容不对时抛出，什么都不改
+   */
+  saveService?(edit: ModelServiceEdit): Promise<string>;
+  /** 删掉一个保存过的服务和它的密钥；正在用的服务不能删 */
+  deleteService?(id: string): Promise<void>;
+  /** 问服务要它的模型列表（密钥不给时用 id 那个服务保存过的）；取不到时抛出原因 */
+  fetchModelList?(service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">): Promise<string[]>;
   /** 配置换了（/model）时调用，返回取消订阅。前端用它更新状态栏 */
   subscribe?(fn: () => void): () => void;
 }
@@ -344,6 +488,8 @@ export interface SessionSummary {
 export interface SessionIndex {
   /** cwd 里的会话，最近用过的在前（jade --continue 取第一个） */
   list(cwd: string): Promise<SessionSummary[]>;
+  /** 全部目录的会话，按目录分组：最近用过的目录在前，每组里最近用过的会话在前（桌面版的侧栏） */
+  all?(): Promise<{ cwd: string; sessions: SessionSummary[] }[]>;
 }
 
 // ---------- shell@1（jade/shell） ----------
@@ -399,6 +545,19 @@ export interface Undo {
    * label 在对话框和结果里显示，例如 "$ npm install"。拍不了快照时（不在 git 仓库里、配置关掉了）只执行 fn
    */
   track<T>(session: string, label: string, fn: () => Promise<T>): Promise<T>;
+  /**
+   * 这些工具调用（一轮里的全部调用，子 Agent 的改动算在开它的那次调用里）改了的文件，路径是工作目录里的相对路径（正斜杠）。
+   * 写文件的工具按它们执行前后的内容算；shell 命令改的按这一轮的工作区快照算（只在 git 仓库里有）。
+   * snapshot：这一轮拍到了工作区快照，命令改的文件在 files 里；没有时命令改的不在里面
+   */
+  changes?(session: string, toolUseIds: readonly string[]): Promise<{ files: FileChange[]; snapshot: boolean }>;
+  /** changes 给出的一个文件（file 是那里的 path）这一轮开始前和结束后的内容；null 是不存在。不是这一轮改的文件时 undefined */
+  diff?(session: string, toolUseIds: readonly string[], file: string): Promise<{ before: string | null; after: string | null } | undefined>;
+  /**
+   * 一次写文件的工具调用（会话 session 里的 toolUseId）写的文件（工作目录里的相对路径，正斜杠）和它写之前、之后的内容；null 是不存在。
+   * 不是写文件的调用、没有快照、没改内容或算不出写之后的内容时 undefined。桌面版给恢复的会话里写文件的卡片补 diff
+   */
+  written?(session: string, toolUseId: string): Promise<{ path: string; before: string | null; after: string | null } | undefined>;
 }
 
 // ---------- tools@1（jade/tools） ----------
@@ -423,6 +582,43 @@ export interface Tools {
    * 其他工具（bash）只执行 approval@1 认定为只读的调用
    */
   list(): Tool[];
+}
+
+// ---------- settings@1（jade/settings） ----------
+
+/**
+ * 插件的设置在界面上的一项（桌面版设置里的"插件"页照着画，不认识具体插件）。key 在一个插件里唯一；
+ * disabled 是改不了的原因（例如这台机器不支持、被环境变量盖住）
+ */
+export type SettingField =
+  | { kind: "toggle"; key: string; label: string; hint?: string; value: boolean; disabled?: string }
+  | { kind: "choice"; key: string; label: string; hint?: string; value: string; options: { label: string; value: string; hint?: string }[]; disabled?: string }
+  /** secret：值不给出（value 是空的），saved 说有没有存着 */
+  | { kind: "text"; key: string; label: string; hint?: string; value: string; placeholder?: string; secret?: true; saved?: boolean; disabled?: string }
+  /** 一个按钮，按了调 run */
+  | { kind: "action"; key: string; label: string; hint?: string; button: string; disabled?: string }
+  /** 一段说明 */
+  | { kind: "note"; text: string; tone?: "ok" | "warn" | "error" };
+
+/** 一个插件的设置 */
+export interface SettingsPanel {
+  /** 标题，例如 "Prompt suggestions" */
+  title: string;
+  /** 一句话说它做什么 */
+  description?: string;
+  /** 现在的设置（每次打开设置页时取） */
+  fields(): SettingField[] | Promise<SettingField[]>;
+  /** 改一项（toggle 是 boolean，choice、text 是 string）：返回给人看的结果；值不对时抛出原因，什么都不改 */
+  set(key: string, value: boolean | string): Promise<string | void> | string | void;
+  /** 按了 action：progress 报进度；返回给人看的结果，失败时抛出原因 */
+  run?(key: string, opts: { signal: AbortSignal; progress(line: string): void }): Promise<string | void>;
+}
+
+/** settings@1：插件登记自己的设置，前端照着画。一个插件一份，再登记换掉旧的；调用方关闭时自动撤销 */
+export interface Settings {
+  register(panel: SettingsPanel): () => void;
+  /** 登记了的，按插件 id 排 */
+  list(): { plugin: string; panel: SettingsPanel }[];
 }
 
 // ---------- steer@1（jade/steer） ----------

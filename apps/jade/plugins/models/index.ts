@@ -12,7 +12,8 @@ import type { Commands, Models } from "@uncarved/jade-api/services";
 import { contextWindow } from "./context.ts";
 import { envWithFile, hasProvider, parseTokens } from "./config.ts";
 import { configurator } from "./configure.ts";
-import { isBuiltinKind, KEY_KEY, listModels, MODEL_KEY, providerFromEnv, providerInfo, providerKind, RateGate, pdfFromEnv, rpmFromEnv, visionFromEnv, withRetry, type RetriedResponse, type RetryingProvider, type RetryOptions, withSessionHeader } from "./provider.ts";
+import { type Codec, fitRequest, hasMediaIn } from "./images.ts";
+import { isBuiltinKind, KEY_KEY, listModels, MODEL_KEY, providerFromEnv, providerInfo, providerKind, RateGate, pdfFromEnv, rpmFromEnv, videoFromEnv, visionFromEnv, withRetry, type RetriedResponse, type RetryingProvider, type RetryOptions, withSessionHeader } from "./provider.ts";
 import { priceAt } from "./price.ts";
 import { MODEL_SETTINGS, parseSavedServices, readSavedServices, type Env, type SavedService } from "./saved.ts";
 
@@ -31,6 +32,22 @@ type RetryInfo = Parameters<NonNullable<RetryOptions["onRetry"]>>[0];
 const retryShows = new Map<string, (info: RetryInfo) => void>();
 /** 重试的提示；next 是接下来做什么（"retrying in 5s"） */
 const retryText = ({ attempt, retries, error }: RetryInfo, next: string) => `model request failed (${error.message}); ${next} (retry ${attempt}, at most ${retries})`;
+
+/** 请求里有图片时才加载解码的库（和 provider 在同一个 vendor 文件里，发请求前已经加载过）；video 是发给的模型能不能看视频 */
+async function fit(request: ModelRequest, video: boolean): Promise<ModelRequest> {
+  if (!hasMediaIn(request)) return request;
+  const { jpeg, PNG } = await import("./vendor.ts");
+  return fitRequest(request, { jpeg, PNG } as unknown as Codec, { video });
+}
+
+/** 写错的 JADE_VIDEO 在创建 provider 时报错，这里当作不能看 */
+const seesVideo = (snapshot: Env): boolean => {
+  try {
+    return videoFromEnv(snapshot);
+  } catch {
+    return false;
+  }
+};
 
 export default definePlugin({
   async process(ctx) {
@@ -157,8 +174,15 @@ export default definePlugin({
       return m?.price ? priceAt(m.price, at) : undefined;
     };
 
-    const current: RetryingProvider["complete"] = (request, options) => provider().then((p) => p.complete(request, options));
-    const complete: Models["complete"] = (request, { model, ...options }) => (model ? saved(model).then((p) => p.complete(request, options)) : current(request, options));
+    // 发出前缩小图片、限制图片的总量（images.ts）：所有请求都经这两个函数
+    const current: RetryingProvider["complete"] = (request, options) => provider().then(async (p) => p.complete(await fit(request, seesVideo(env)), options));
+    const complete: Models["complete"] = (request, { model, ...options }) =>
+      model
+        ? saved(model).then(async (p) => {
+            const found = resolve(model, savedNow());
+            return p.complete(await fit(request, found === "current" ? seesVideo(env) : found ? seesVideo(found) : false), options);
+          })
+        : current(request, options);
 
     // 转发的 provider：会话创建时固定的是这个壳，/model 之后下一次请求就用新的配置
     ctx.provide("provider@1", { id: "jade/models", complete: current } satisfies Provider);
@@ -192,7 +216,9 @@ export default definePlugin({
         contextWindow: contextWindow(info.model, snapshot),
         vision,
         pdf,
+        video: seesVideo(snapshot),
         ...(maxTokens === undefined ? {} : { maxTokens }),
+        ...(snapshot.JADE_EFFORT ? { effort: snapshot.JADE_EFFORT } : {}),
       };
     };
 
@@ -213,6 +239,13 @@ export default definePlugin({
         const names = (await readSavedServices(modelsFile)).flatMap((s) => (isBuiltinKind(providerKind(s.env)) ? s.models.map((m) => m.name) : []));
         return [...new Set(names)];
       },
+      catalog: () => quiet().catalog(),
+      choose: (group, name) => quiet().choose(group, name),
+      setEffort: (group, name, effort) => quiet().setEffort(group, name, effort),
+      services: () => quiet().services(),
+      saveService: (edit) => quiet().saveService(edit),
+      deleteService: (id) => quiet().deleteService(id),
+      fetchModelList: (service) => quiet().fetchModelList(service),
       subscribe(fn: () => void) {
         watchers.add(fn);
         return () => void watchers.delete(fn);
@@ -234,6 +267,18 @@ export default definePlugin({
       }
       notify();
     };
+
+    /** 不问人的配置（models@1 的 catalog、choose、setEffort）：这几个方法不用 ui，出错时抛出说过的原因 */
+    const quiet = () =>
+      configurator({
+        envFile,
+        modelsFile,
+        env: () => env,
+        apply,
+        report: () => {},
+        ui: { select: () => Promise.resolve(undefined), input: () => Promise.resolve(undefined) } as unknown as UI,
+        signal: new AbortController().signal,
+      });
 
     const commands = ctx.service<Commands>("commands@1");
     setup.command = commands !== undefined;

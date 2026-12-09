@@ -3,6 +3,7 @@ import { cp, mkdir, readdir, readFile, rename, rm, utimes, writeFile } from "nod
 import path from "node:path";
 import type { Block, ModelResponse, State } from "uncarved";
 import { NO_APPROVAL_REASON, NO_APPROVER_ERROR, ServiceUnavailable, StaleContext } from "../src/index.ts";
+import { bootTime } from "../src/session.ts";
 import { info, world } from "./helpers.ts";
 
 type Step = Omit<ModelResponse, "model">;
@@ -538,6 +539,148 @@ describe("sessions started side by side", () => {
     expect(host.sessions.current).toBe(current);
     await host.close();
   });
+
+  test("a session open in another live jade cannot be opened; a lock left by a process that is gone is taken over", async () => {
+    const { w, host } = await setup();
+    const s = await host.sessions.open();
+    const id = s.id;
+    const lock = path.join(w.home, "state", "locks", id.toLowerCase());
+    const mine = `${process.pid} ${bootTime()}`;
+    expect(await readFile(lock, "utf8")).toBe(mine);
+    await host.sessions.close();
+    await expect(readFile(lock, "utf8")).rejects.toThrow();
+    // 另一个还活着的进程（这里借父进程的号）开着它
+    await writeFile(lock, String(process.ppid));
+    await expect(host.sessions.open({ resume: id })).rejects.toThrow(`open in another jade (process ${process.ppid})`);
+    await expect(host.sessions.start({ resume: id })).rejects.toThrow("open in another jade");
+    expect(await readFile(lock, "utf8")).toBe(String(process.ppid));
+    // 进程已经不在
+    const gone = Bun.spawn(["bun", "-e", "0"]);
+    await gone.exited;
+    await writeFile(lock, String(gone.pid));
+    const again = await host.sessions.open({ resume: id });
+    expect(await readFile(lock, "utf8")).toBe(mine);
+    // 恢复当前会话：新旧两个会话同时持有，旧的离开时锁还在
+    await host.sessions.open({ resume: again.id });
+    expect(await readFile(lock, "utf8")).toBe(mine);
+    await host.close();
+    await expect(readFile(lock, "utf8")).rejects.toThrow();
+  });
+
+  test("a lock written before the last restart is taken over even when its process id now belongs to a live process", async () => {
+    const { w, host } = await setup();
+    const id = (await host.sessions.open()).id;
+    await host.sessions.close();
+    const lock = path.join(w.home, "state", "locks", id.toLowerCase());
+    // 父进程还活着，但锁是一小时前开机时写的：那个进程号现在是别的程序
+    await writeFile(lock, `${process.ppid} ${bootTime() - 3600}`);
+    await host.sessions.open({ resume: id });
+    expect(await readFile(lock, "utf8")).toBe(`${process.pid} ${bootTime()}`);
+    await host.sessions.close();
+    // 这次开机写的照常算持有
+    await writeFile(lock, `${process.ppid} ${bootTime()}`);
+    await expect(host.sessions.open({ resume: id })).rejects.toThrow(`open in another jade (process ${process.ppid})`);
+    // delete 也把重启前的锁当作没人持有
+    await writeFile(lock, `${process.ppid} ${bootTime() - 3600}`);
+    expect(await host.sessions.delete!([id])).toEqual([id.toLowerCase()]);
+    await rm(lock, { force: true });
+    await host.close();
+  });
+
+  test("delete removes closed sessions' logs, and not those open here or in another live jade", async () => {
+    const { w, host } = await setup();
+    const log = (id: string) => path.join(w.home, "sessions", `${id.toLowerCase()}.jsonl`);
+    const closed = (await host.sessions.open()).id;
+    const elsewhere = (await host.sessions.open()).id;
+    const open = (await host.sessions.open()).id;
+    await writeFile(path.join(w.home, "state", "locks", elsewhere.toLowerCase()), String(process.ppid));
+    expect(host.sessions.canDelete!()).toBe(true);
+    expect(await host.sessions.delete!([closed, elsewhere, open])).toEqual([closed.toLowerCase()]);
+    await expect(readFile(log(closed), "utf8")).rejects.toThrow();
+    expect(await readFile(log(elsewhere), "utf8")).toContain("session.started");
+    expect(await readFile(log(open), "utf8")).toContain("session.started");
+    await rm(path.join(w.home, "state", "locks", elsewhere.toLowerCase()));
+    await host.close();
+  });
+
+  test("delete keeps a session open elsewhere whose log name has capitals, and one whose lock was just made and is still empty", async () => {
+    const { w, host } = await setup();
+    const locks = path.join(w.home, "state", "locks");
+    const capital = (await host.sessions.open()).id;
+    const opening = (await host.sessions.open()).id;
+    await host.sessions.open();
+    // 日志文件名带大写（存储按文件名原样给 ID），锁文件照常是小写的
+    const upper = capital.toUpperCase();
+    await rename(path.join(w.home, "sessions", `${capital.toLowerCase()}.jsonl`), path.join(w.home, "sessions", `${upper}.jsonl`));
+    await writeFile(path.join(locks, capital.toLowerCase()), String(process.ppid));
+    // 别的 jade 刚用 wx 建好锁、还没写进程号
+    await writeFile(path.join(locks, opening.toLowerCase()), "");
+    expect(await host.sessions.delete!([upper, opening])).toEqual([]);
+    expect(await readFile(path.join(w.home, "sessions", `${upper}.jsonl`), "utf8")).toContain("session.started");
+    expect(await readFile(path.join(w.home, "sessions", `${opening.toLowerCase()}.jsonl`), "utf8")).toContain("session.started");
+    await rm(path.join(locks, capital.toLowerCase()));
+    await rm(path.join(locks, opening.toLowerCase()));
+    await host.close();
+  });
+
+  test("a lock another jade has just made and not yet written is not taken; once written, its process is named", async () => {
+    const { w, host } = await setup();
+    const id = (await host.sessions.open()).id;
+    await host.sessions.close();
+    const lock = path.join(w.home, "state", "locks", id.toLowerCase());
+    await writeFile(lock, "");
+    const opening = host.sessions.open({ resume: id });
+    await new Promise((r) => setTimeout(r, 200));
+    // 还在等：锁没被删掉、换成这个进程的
+    expect(await readFile(lock, "utf8")).toBe("");
+    await writeFile(lock, String(process.ppid));
+    await expect(opening).rejects.toThrow(`open in another jade (process ${process.ppid})`);
+    await rm(lock);
+    await host.close();
+  });
+});
+
+describe("switching frontends", () => {
+  // 前端插件：进程级提供 frontend@1，会话里什么也不交给内核（或者交工具：code 换成 TOOLS）
+  const FRONT = `export default { process(ctx) { ctx.provide("frontend@1", {}); }, session() {} };`;
+  const front = (w: Awaited<ReturnType<typeof world>>, id: string, frontend: { name: string; default?: boolean; flag?: string }, code = FRONT) =>
+    w.plugin("bundled", { id, provides: ["frontend@1"], frontend }, code.replace("export default { async session", `export default { process(ctx) { ctx.provide("frontend@1", {}); }, async session`));
+
+  test("a session resumed with another frontend continues without asking; the change is still in the log", async () => {
+    const w = await world();
+    await w.plugin("bundled", { id: "models", provides: ["provider@1"] }, PROVIDER);
+    await front(w, "term", { name: "term", default: true });
+    await front(w, "win", { name: "win", flag: "--win" });
+    const first = await w.start();
+    g.__script!.push(say("hi"));
+    const s = await first.sessions.open();
+    await s.send(msg("go"));
+    const id = s.id;
+    await first.close();
+
+    const second = await w.start({ flags: ["--win"] });
+    const r = await second.sessions.open({ resume: id });
+    expect(r.state.held).toBeUndefined();
+    expect(r.state.plugins.map((p) => p.id)).toContain("win");
+    const types = (await second.sessions.history(id)).map((e) => e.type);
+    expect(types.slice(-2)).toEqual(["plugins.changed", "input.received"]);
+    await second.close();
+  });
+
+  test("a frontend that gives the model tools is a real change and is asked about", async () => {
+    const w = await world();
+    await w.plugin("bundled", { id: "models", provides: ["provider@1"] }, PROVIDER);
+    await front(w, "term", { name: "term", default: true });
+    await front(w, "win", { name: "win", flag: "--win" }, TOOLS);
+    const first = await w.start();
+    const s = await first.sessions.open();
+    const id = s.id;
+    await first.close();
+    const second = await w.start({ flags: ["--win"] });
+    const r = await second.sessions.open({ resume: id });
+    expect(r.state.held?.resolution).toBe("ask");
+    await second.close();
+  });
 });
 
 describe("plugins that cannot join", () => {
@@ -708,6 +851,9 @@ describe("tools registered after session() returns", () => {
       await w.plugin("bundled", { id: "store", provides: ["store@1"] }, STORE);
       await w.plugin("bundled", { id: "late" }, LATE);
     });
+    // 存储是插件给的：删不了，canDelete 先说
+    expect(host.sessions.canDelete!()).toBe(false);
+    await expect(host.sessions.delete!(["x"])).rejects.toThrow("cannot delete");
     const s = await host.sessions.open();
     g.__late!(tool("fresh"));
     (globalThis as { __failReads?: number }).__failReads = 1;

@@ -7,7 +7,7 @@
 import path from "node:path";
 import { definePlugin, type ScopeContext, type Span, type UI } from "@uncarved/jade-api";
 import os from "node:os";
-import type { Commands, Pdf, Prompts, Renderers } from "@uncarved/jade-api/services";
+import type { Commands, Pdf, Prompts, Renderers, SettingField, Settings } from "@uncarved/jade-api/services";
 import { envWithFile, updateEnvFile, type Env } from "./env.ts";
 import { webRenderers } from "./renderers.ts";
 import { parseOrder, parseResults, SEARCH_PROVIDERS, webTools } from "./web.ts";
@@ -25,6 +25,10 @@ let offNote: (() => void) | undefined;
 
 const envFile = (ctx: ScopeContext) => path.join(ctx.home, ".env");
 
+/** 设置页上搜索服务的名字（配置里是小写的） */
+const LABELS: Record<string, string> = { tinyfish: "TinyFish", anysearch: "AnySearch", tavily: "Tavily", exa: "Exa", firecrawl: "Firecrawl", jina: "Jina" };
+const label = (name: string) => LABELS[name] ?? name;
+
 /** 配置项，旧 jade 的环境变量 JADE_SEARCH、JADE_SEARCH_RESULTS 仍然有效（配置项优先）；不合法时抛错 */
 function settings(ctx: ScopeContext, env: Env): { order?: string[]; results: number } {
   const fromConfig = ctx.config.search !== undefined && ctx.config.search !== null;
@@ -38,6 +42,49 @@ export default definePlugin({
   process(ctx) {
     const renderers = ctx.service<Renderers>("renderers@1");
     if (renderers) for (const r of webRenderers) renderers.tool(r);
+
+    // 桌面版设置里的"插件"页：每个搜索服务一个密钥，和 /search 写的是同一个文件
+    ctx.service<Settings>("settings@1")?.register({
+      title: "Web search",
+      description: "Search services web_search uses, tried in order (the next takes over when one fails); web_fetch falls back to them when a page cannot be fetched directly.",
+      async fields() {
+        const env = (keys ??= await envWithFile(envFile(ctx)));
+        const on = SEARCH_PROVIDERS.filter((p) => env[p.env]);
+        const fields: SettingField[] = [
+          on.length
+            ? { kind: "note", text: `Web search is on with ${on.map((p) => label(p.name)).join(", ")}.`, tone: "ok" }
+            : { kind: "note", text: "Web search is off: add an API key for one of the services below." },
+        ];
+        for (const p of SEARCH_PROVIDERS) {
+          fields.push({
+            kind: "text",
+            key: p.name,
+            label: label(p.name),
+            hint: p.signup,
+            value: "",
+            secret: true,
+            saved: Boolean(env[p.env]),
+            placeholder: env[p.env] ? "type a new key to replace it" : "API key",
+            ...(process.env[p.env] ? { disabled: `${p.env} is set in your shell environment, which takes precedence over ${envFile(ctx)}.` } : {}),
+          });
+        }
+        return fields;
+      },
+      async set(key, value) {
+        const p = SEARCH_PROVIDERS.find((x) => x.name === key);
+        if (!p || typeof value !== "string") throw new Error(`unknown setting ${key}`);
+        if (process.env[p.env]) throw new Error(`${p.env} is set in your shell environment, which takes precedence over ${envFile(ctx)}; change or unset it there`);
+        const file = envFile(ctx);
+        const env = (keys ??= await envWithFile(file));
+        const k = value.trim();
+        if (k && !/^[!-~]+$/.test(k)) throw new Error("the API key can only have printable ASCII characters, without spaces");
+        await updateEnvFile(file, { [p.env]: k || undefined }, env);
+        if (!k) return `${label(p.name)} removed.`;
+        offNote?.();
+        offNote = undefined;
+        return `Web search is on with ${label(p.name)}.`;
+      },
+    });
 
     ctx.service<Commands>("commands@1")?.register({
       name: "search",

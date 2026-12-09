@@ -54,8 +54,10 @@
     "@uncarved/store-jsonl": "workspace:*",
     "htmlparser2": "^10.0.0",
     "ink": "7.1.1",
+    "jpeg-js": "^0.4.4",
     "pdf-lib": "^1.17.1",
     "picomatch": "^4.0.3",
+    "pngjs": "^7.0.0",
     "react": "^19.2.0",
     "string-width": "^8.2.0",
     "uncarved": "workspace:*",
@@ -64,6 +66,7 @@
   },
   "devDependencies": {
     "@types/picomatch": "^4.0.2",
+    "@types/pngjs": "^6.0.5",
     "@types/react": "^19.2.0"
   }
 }

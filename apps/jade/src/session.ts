@@ -1,6 +1,7 @@
 // 会话：uncarved Runtime 的创建、恢复、切换（4.2），会话级作用域，afterTurn / send（4.3），兜底关卡（第 7 节）。
 
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, open as openFile, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { JsonlLogStore } from "@uncarved/store-jsonl";
 import {
@@ -79,6 +80,8 @@ export interface SessionHost {
   untrack(plugin: string, scope: Scope): void;
   fault(plugin: string, reason: string): void;
   report(message: string): void;
+  /** 在 plugin.json 里声明了 frontend 的插件（包括没激活的）：它们换了不算会话的插件变化，恢复时核心自己批准 */
+  frontends?(): ReadonlySet<string>;
 }
 
 const KERNEL_LAYER: Record<PluginSource["layer"], Layer> = { bundled: "distro", user: "user", project: "project" };
@@ -511,6 +514,8 @@ export class Sessions implements SessionManager {
   #waiting: (() => void)[] = [];
   /** 子会话的对话框排成一队，一次一个（7.4） */
   #dialogs: Promise<unknown> = Promise.resolve();
+  /** 这个进程持有的会话锁（state/locks/<id>）和持有它的会话数：恢复当前会话时新旧两个同时持有 */
+  #locks = new Map<string, number>();
 
   constructor(host: SessionHost) {
     this.#host = host;
@@ -577,6 +582,44 @@ export class Sessions implements SessionManager {
     return handle;
   }
 
+  /** 一个会话的日志，只读，不打开它（前端显示子 Agent 的对话）；没有这个会话时是空的 */
+  async history(session: string): Promise<LogEvent[]> {
+    const store = this.#host.service<HostStore>("store@1", this.#host.core) ?? (this.#store ??= this.#defaultStore());
+    try {
+      return await readAll(store, session);
+    } catch {
+      return [];
+    }
+  }
+
+  /** delete 能不能用：会话存在插件给的存储（store@1）里时不能 */
+  canDelete(): boolean {
+    return !this.#host.service<HostStore>("store@1", this.#host.core);
+  }
+
+  /**
+   * 删掉这些会话的日志，连同和它们互相引用的子 Agent 的会话（JsonlLogStore.delete）；返回删掉的会话 ID。
+   * 这个进程里开着的、别的 jade 拿着会话锁的那一组不删（不在返回值里）。只有核心自己的日志存储能删
+   */
+  async delete(sessions: readonly string[]): Promise<string[]> {
+    if (!this.canDelete()) throw new Error("the session store in use cannot delete sessions");
+    const store = (this.#store ??= this.#defaultStore()) as JsonlLogStore;
+    // 等后台的清理做完：两边同时删同一批文件没有意义
+    await this.#pruning;
+    const dir = path.dirname(this.#lockFile("x"));
+    const elsewhere = new Set<string>();
+    for (const name of await readdir(dir).catch(() => [] as string[])) {
+      // 别的进程拿着的，和刚建好还没写进程号的（正在被打开）都算开着
+      if ((await lockHolder(path.join(dir, name))) !== "stale") elsewhere.add(name.toLowerCase());
+    }
+    // 这几个集合里都是小写的 ID，存储给的是日志文件名里的原样
+    const open = (id: string) => {
+      const key = id.toLowerCase();
+      return this.#live.has(key) || this.#locks.has(key) || elsewhere.has(key);
+    };
+    return store.delete(sessions, { keep: open });
+  }
+
   #isStarted(id: string): boolean {
     return [...this.#started.keys()].some((s) => s.id === id);
   }
@@ -600,25 +643,31 @@ export class Sessions implements SessionManager {
     const store = host.service<HostStore>("store@1", host.core) ?? (this.#store ??= this.#defaultStore());
 
     if (opts.fork && opts.resume !== undefined) throw new Error("sessions.open: resume and fork cannot be used together");
-    const s: LiveSession = new LiveSession(opts.resume ?? crypto.randomUUID(), store, host.report, () => this.#guarded(s));
+    const id = opts.resume ?? crypto.randomUUID();
+    // 别的 jade 进程开着这个会话时不能再开：两个进程写同一份日志，后写的那个会被存储拒绝，它的会话就断了
+    await this.#lock(id);
+    const s: LiveSession = new LiveSession(id, store, host.report, () => this.#guarded(s));
     this.#live.add(s.id.toLowerCase());
-    // 复制出的会话：先写好日志，再和恢复一样打开。打开失败时留下的日志没人引用，不影响原会话
-    if (opts.fork) await copyLog(store, opts.fork.session, opts.fork.before, s.id);
-    // 直接恢复一个子会话（例如按 id）：层数从日志里的 parent 往上数
-    if (opts.resume !== undefined || opts.fork) s.depth = await depthOf(store, s.id);
     let rt: Runtime;
     const core = this.#corePlugin(s);
     const kernelPlugins = () => [core, ...s.parts.map((p) => p.kernel())];
     try {
+      // 复制出的会话：先写好日志，再和恢复一样打开。打开失败时留下的日志没人引用，不影响原会话
+      if (opts.fork) await copyLog(store, opts.fork.session, opts.fork.before, s.id);
+      // 直接恢复一个子会话（例如按 id）：层数从日志里的 parent 往上数
+      if (opts.resume !== undefined || opts.fork) s.depth = await depthOf(store, s.id);
       for (const p of host.active()) if (p.module.session) await this.#join(s, p);
       const plugins = kernelPlugins();
       rt = opts.resume !== undefined || opts.fork
         ? await Runtime.resume({ store: s.runtimeStore(), provider, plugins, sessionId: s.id })
         : await Runtime.create({ store: s.runtimeStore(), provider, plugins, sessionId: s.id });
+      if (frontendsOnly(rt.state, host.frontends?.(), plugins)) await rt.send({ kind: "plugins", approved: true });
     } catch (e) {
       // session() 里排进来的输入不会再执行了
       s.leave();
       await this.#closeParts(s);
+      this.#live.delete(s.id.toLowerCase());
+      await this.#unlock(id);
       throw e;
     }
     s.attach(rt, provider, kernelPlugins);
@@ -1107,6 +1156,64 @@ export class Sessions implements SessionManager {
     s.store.release?.(s.id);
     this.#live.delete(s.id.toLowerCase());
     await this.#closeParts(s);
+    await this.#unlock(s.id);
+  }
+
+  #lockFile(id: string): string {
+    return path.join(this.#host.home, "state", "locks", id.toLowerCase());
+  }
+
+  /**
+   * 拿会话锁：文件里是持有它的进程号和开机时刻。别的进程还活着就拒绝；进程已经不在（崩了、被杀）的锁直接接过来。
+   * 同一个进程里的重复打开由 #open、#start 自己挡
+   */
+  async #lock(id: string): Promise<void> {
+    const key = id.toLowerCase();
+    const held = this.#locks.get(key);
+    if (held !== undefined) {
+      this.#locks.set(key, held + 1);
+      return;
+    }
+    const file = this.#lockFile(id);
+    await mkdir(path.dirname(file), { recursive: true });
+    // 锁文件刚被别的进程建好、还没写进程号时等它写完；等不到（或一直抢不到）就报错
+    const deadline = Date.now() + 2 * LOCK_EMPTY_MS;
+    for (;;) {
+      try {
+        const f = await openFile(file, "wx");
+        try {
+          await f.writeFile(`${process.pid} ${bootTime()}`);
+          await f.close();
+        } catch (e) {
+          await f.close().catch(() => {});
+          await rm(file, { force: true }).catch(() => {});
+          throw e;
+        }
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      }
+      // 锁文件在：持有它的进程还在就说是哪个（两个进程同时接手过期的锁，输的那个看到的是赢的那个）
+      const holder = await lockHolder(file);
+      if (typeof holder === "number") throw new Error(`session ${id} is open in another jade (process ${holder}); close it there first`);
+      if (Date.now() >= deadline) throw new Error(`session ${id} is being opened by another jade; try again`);
+      // 持有它的进程不在了：在 takeover 保护下再看一次还是过期的才删，删完马上再试；别的情况（文件刚建好、别人正在接手）等一会儿
+      if (holder === "stale" && (await removeStaleLock(file))) continue;
+      await new Promise((r) => setTimeout(r, LOCK_POLL_MS));
+    }
+    this.#locks.set(key, 1);
+  }
+
+  async #unlock(id: string): Promise<void> {
+    const key = id.toLowerCase();
+    const held = this.#locks.get(key);
+    if (held === undefined) return;
+    if (held > 1) {
+      this.#locks.set(key, held - 1);
+      return;
+    }
+    this.#locks.delete(key);
+    await rm(this.#lockFile(id), { force: true }).catch(() => {});
   }
 
   /**
@@ -1121,6 +1228,90 @@ export class Sessions implements SessionManager {
       for (const e of await p.owner.scope.close(DISPOSE_TIMEOUT_MS, deadline)) this.#host.report(e instanceof Error ? e.message : String(e));
     }
   }
+}
+
+/** 会话锁文件刚用 wx 建好、还没写进程号：超过这么久还是空的就当作没人持有 */
+const LOCK_EMPTY_MS = 5_000;
+const LOCK_POLL_MS = 50;
+
+/**
+ * 会话锁现在的持有者：别的还活着的进程的进程号；文件不在了、刚建好还没写进程号时 undefined；
+ * 持有它的进程已经不在、或是上一个用这个进程号的 jade 留下的（同一个进程里的重复打开由 #locks 挡）时 "stale"
+ */
+async function lockHolder(file: string): Promise<number | undefined | "stale"> {
+  const text = (await readFile(file, "utf8").catch(() => undefined))?.trim();
+  if (text === undefined) return undefined;
+  const [first = "", boot] = text.split(/\s+/);
+  const pid = Number(first);
+  if (first !== "" && Number.isInteger(pid) && pid > 0) return pid !== process.pid && sameBoot(boot) && alive(pid) ? pid : "stale";
+  const age = await stat(file).then((s) => Date.now() - s.mtimeMs, () => 0);
+  return age < LOCK_EMPTY_MS ? undefined : "stale";
+}
+
+/**
+ * 删掉过期的会话锁。几个进程可能同时看到它过期：先用 wx 建 <锁>.takeover，建到的那个在里面再看一次还是过期的才删，
+ * 别的这次不删。不然一个删了旧锁、建了自己的锁之后，另一个会把这把新锁也删掉，两个进程一起开着同一个会话。
+ * 返回 true 时可以马上再试着拿
+ */
+async function removeStaleLock(file: string): Promise<boolean> {
+  const guard = `${file}.takeover`;
+  try {
+    await (await openFile(guard, "wx")).close();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    // 接手的进程在中间崩了：留下的 takeover 放久了就删
+    const age = await stat(guard).then((s) => Date.now() - s.mtimeMs, () => 0);
+    if (age >= LOCK_EMPTY_MS) await rm(guard, { force: true }).catch(() => {});
+    return false;
+  }
+  try {
+    if ((await lockHolder(file)) === "stale") await rm(file, { force: true });
+    return true;
+  } finally {
+    await rm(guard, { force: true }).catch(() => {});
+  }
+}
+
+/**
+ * 开机时刻（Unix 秒）。锁文件里和进程号写在一起：崩溃、断电重启后进程号会被不相干的程序用上，
+ * 开机时刻不一样就知道锁是上次开机留下的，不看那个进程号在不在
+ */
+export function bootTime(): number {
+  return Math.round(Date.now() / 1000 - os.uptime());
+}
+
+/** 系统时间被调过时算出来的开机时刻会跟着动：差这么多秒以内算同一次开机 */
+const BOOT_SLACK_S = 60;
+
+/** 锁文件里的开机时刻是不是这次开机（旧格式没有这一项时当作是） */
+function sameBoot(written: string | undefined): boolean {
+  const boot = Number(written);
+  return written === undefined || !Number.isFinite(boot) || Math.abs(boot - bootTime()) <= BOOT_SLACK_S;
+}
+
+/** 进程还在不在（signal 0 只检查，不发信号；没有权限发信号也说明它在） */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * 恢复的会话等着批准插件变化，而变的只有前端插件（终端界面换成桌面版之类）：前端不进会话的状态，换了不用问人。
+ * 加进来的前端插件也不能交给内核工具或 hook，否则照常问
+ */
+function frontendsOnly(state: State, frontends: ReadonlySet<string> | undefined, plugins: Plugin[]): boolean {
+  if (!frontends || state.held?.resolution !== "ask") return false;
+  const was = new Map(state.plugins.map((p) => [p.id, p.version]));
+  const now = new Map(state.held.plugins.map((p) => [p.id, p.version]));
+  const changed = [...new Set([...was.keys(), ...now.keys()])].filter((id) => was.get(id) !== now.get(id));
+  return changed.every((id) => {
+    const p = plugins.find((x) => x.id === id);
+    return frontends.has(id) && !p?.tools?.length && !p?.hooks?.length;
+  });
 }
 
 function compatProblem(id: string, version: string, hooks: (LocalHookSpec | RemoteHookSpec)[]): string | undefined {

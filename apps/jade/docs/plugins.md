@@ -11,7 +11,7 @@ jade 自带的功能全是 `apps/jade/plugins/` 下的普通插件，和第三�
 | 插件 | 提供的能力 |
 |---|---|
 | `jade/tui`、`jade/print`、`jade/serve`、`jade/desktop` | 终端界面、`-p` 非交互模式、`--serve` 无头多会话模式、`--desktop` 桌面版外壳的前端（开发中，协议见 docs/design/desktop.md） |
-| `jade/fs`、`jade/shell` | 文件读写、运行命令（`shell@1` 供其他插件调用）；`read_file` 按页读 PDF（`pdf@1` 供其他插件调用） |
+| `jade/fs`、`jade/shell` | 文件读写、运行命令（`shell@1` 供其他插件调用）；`read_file` 按页读 PDF（`pdf@1` 供其他插件调用），读视频（要装 ffmpeg：时长、字幕和带时间的帧，`from`、`to`、`frames` 放大一段；模型能看视频时发视频本身） |
 | `jade/web` | `web_fetch`、`web_search`、`/search`；下载的 PDF 存进会话的临时目录，用 `read_file` 按页读 |
 | `jade/models` | 模型路由、`/model`（按服务分组列出模型，回车切换；新加的模型加好后直接进它的设置菜单；设置、单价、服务名在 Manage models 里）、`provider@1` |
 | `jade/approval` | 权限审批、模式、审查 |

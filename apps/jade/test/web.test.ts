@@ -8,6 +8,7 @@ import type { Block, Tool, ToolContext } from "uncarved";
 import type { UI } from "../src/index.ts";
 import type { CommandContext, Commands } from "@uncarved/jade-api/services";
 import { htmlToMarkdown, isPrivateHost, parseOrder, parseResults, SEARCH_OFF, SEARCH_PROVIDERS, webTools } from "../plugins/web/web.ts";
+import { webRenderers } from "../plugins/web/renderers.ts";
 import { msg, say, scripted, turn } from "./scripted-host.ts";
 import { makePdf } from "./pdf-fixture.ts";
 import { MAX_PDF_BYTES, pdfOverview } from "../plugins/fs/pdf.ts";
@@ -332,4 +333,12 @@ describe("jade/web plugin", () => {
       await host.close();
     }
   });
+});
+
+test("web_fetch's page text is a markdown card in the desktop app; the terminal keeps the default line", () => {
+  const fetch = webRenderers.find((r) => r.tool === "web_fetch")!;
+  const result = (text: string, isError = false) => fetch.result!({ toolUseId: "w", input: {}, text, isError });
+  expect(result("URL: https://a.test/\nTitle: A\n\n# Hello\n\nworld")).toEqual({ card: [{ type: "markdown", text: "# Hello\n\nworld" }] });
+  expect(result("invalid URL: x", true)).toBeUndefined();
+  expect(result("(page has 10 characters; offset 20 is past the end)")).toBeUndefined();
 });

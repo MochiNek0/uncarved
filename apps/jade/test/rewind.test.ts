@@ -1,6 +1,8 @@
 // /rewind（jade/sessions）：回到某条消息之前。原会话不动，复制出它在那条消息之前的部分作为新会话（sessions.open 的 fork）。
 
 import { afterEach, expect, test } from "bun:test";
+import { readdir } from "node:fs/promises";
+import path from "node:path";
 import type { UI } from "../src/index.ts";
 import type { CommandContext, Commands } from "@uncarved/jade-api/services";
 import { cleanup, say, scriptedHost, textOf } from "./scripted-ui.ts";
@@ -53,8 +55,10 @@ test("/rewind with nothing sent says so, and cancelling changes nothing", async 
 });
 
 test("sessions.open refuses to fork from something that is not a user message", async () => {
-  const { host } = await scriptedHost();
+  const { host, home } = await scriptedHost();
   const s = await host.sessions.open();
   await expect(host.sessions.open({ fork: { session: s.id, before: 1 } })).rejects.toThrow("is not a message from the user");
   expect(host.sessions.current!.id).toBe(s.id);
+  // 失败的分叉不留下锁：只有开着的原会话有锁文件
+  expect(await readdir(path.join(home, "state", "locks"))).toEqual([s.id.toLowerCase()]);
 });

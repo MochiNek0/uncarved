@@ -73,7 +73,10 @@ function ansiTool(r: ToolRenderer): ToolRenderer {
   if (r.result)
     out.result = (x) => {
       const o = r.result!(x);
-      return o ? { line: ansi(o.line), ...(o.details !== undefined ? { details: ansi(o.details) } : {}) } : o;
+      // 只给了 card（桌面版用的）：终端照默认的显示；line 是 null：不显示结果
+      if (o && o.line === undefined) return undefined;
+      if (o && o.line === null) return null;
+      return o ? { line: ansi(o.line!), ...(o.details !== undefined ? { details: ansi(o.details) } : {}) } : o;
     };
   return out;
 }

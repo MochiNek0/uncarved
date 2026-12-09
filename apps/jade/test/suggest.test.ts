@@ -148,6 +148,20 @@ describe("jade/suggest", () => {
     expect(shared.hints.filter(Boolean)).toEqual([]);
   });
 
+  test("predicts without retrying, and a rate-limited prediction (429) is not reported", async () => {
+    const { host, shared, send } = await scriptedHost({ config: { "jade/suggest": { enabled: true, model: "small" } } });
+    shared.script.push(say("done"), { error: "openai-compat HTTP 429: rate limit (request id: 1)", status: 429 }, say("again"), { error: "openai-compat HTTP 429: rate limit (request id: 2)", status: 429 });
+    const s = await host.sessions.open();
+    await send(s, "fix it");
+    await until(() => shared.modelOptions.length === 1);
+    await send(s, "and this");
+    await until(() => shared.modelOptions.length === 2);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(shared.retryOptions).toEqual([0, 0]);
+    expect(shared.notes.filter((n) => n.includes("429"))).toEqual([]);
+    expect(shared.hints.filter(Boolean)).toEqual([]);
+  });
+
   test("does not predict after a failed turn", async () => {
     const { host, shared, send } = await scriptedHost({ config: { "jade/suggest": { enabled: true } } });
     shared.script.push({ error: "boom" });

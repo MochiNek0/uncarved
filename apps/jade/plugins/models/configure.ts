@@ -6,13 +6,15 @@
 //
 // 从旧 jade 的 ui/configure.ts 移植。省掉了旧 jade 的"插件提供的模型服务"（新的 jade 还没有这种服务）。
 
+import { createHash } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { hasProvider, parseTokens } from "./config.ts";
 import { contextWindow } from "./context.ts";
-import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, parseRulePrices, parseWhen, priceSummary, symbol, type Currency, type ModelPrice, type PriceRule } from "./price.ts";
-import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
+import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, parseRulePrices, parseWhen, priceSummary, readPrice, symbol, type Currency, type ModelPrice, type PriceRule } from "./price.ts";
+import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, videoFromEnv, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
 import { MODEL_SETTINGS, readSavedServices, updateEnvFile, writeSavedServices, type Env, type SavedModel, type SavedService } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
+import type { ModelGroup, ModelService, ModelServiceEdit } from "@uncarved/jade-api/services";
 
 export interface ConfigureOptions {
   envFile: string;
@@ -35,6 +37,15 @@ export interface Configure {
   provider(): Promise<boolean>;
   /** /model [name] */
   model(arg: string | undefined): Promise<void>;
+  /** models@1 的 catalog、choose、setEffort：不问人，出错时抛出 */
+  catalog(): Promise<ModelGroup[]>;
+  choose(group: string, name: string): Promise<void>;
+  setEffort(group: string, name: string, effort: string | undefined): Promise<void>;
+  /** models@1 的 services、saveService、deleteService、fetchModelList（桌面版设置里的"模型"页）：不问人，出错时抛出 */
+  services(): Promise<ModelService[]>;
+  saveService(edit: ModelServiceEdit): Promise<string>;
+  deleteService(id: string): Promise<void>;
+  fetchModelList(service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">): Promise<string[]>;
 }
 
 const PROVIDERS: Array<{ kind: ProviderKind; label: string; hint: string }> = [
@@ -44,6 +55,27 @@ const PROVIDERS: Array<{ kind: ProviderKind; label: string; hint: string }> = [
 ];
 
 /** JADE_VISION 设成了什么；没设或写错时 undefined */
+/** 设置页给的单价：读得出来、规则一条没丢才算对（readPrice 会悄悄跳过写错的规则），否则抛出原因 */
+function checkedPrice(model: string, raw: unknown): ModelPrice {
+  const p = readPrice(raw);
+  if (!p) throw new Error(`${model}: the price needs an input and an output price, numbers of 0 or more`);
+  const o = raw as { currency?: unknown; rules?: unknown[] };
+  if (o.currency !== "USD" && o.currency !== "CNY") throw new Error(`${model}: the currency must be USD or CNY`);
+  const invalid = new Error(`${model}: a time-based price is not valid (days are 0-6 from Sunday, times HH:MM, dates YYYY-MM-DD, a time zone like Asia/Shanghai or UTC+8)`);
+  if (o.rules !== undefined && !Array.isArray(o.rules)) throw invalid;
+  if ((o.rules?.length ?? 0) !== (p.rules?.length ?? 0)) throw invalid;
+  for (const [i, r] of (p.rules ?? []).entries()) {
+    // readPrice 跳过写错的部分（一个写错的时段会让规则整天都算）：每一部分都要读得出来
+    const raw = (o.rules![i] ?? {}) as Record<string, unknown>;
+    const count = (v: unknown) => (Array.isArray(v) ? v.length : v === undefined ? 0 : -1);
+    if (count(raw.days) !== (r.days?.length ?? 0) || count(raw.times) !== (r.times?.length ?? 0)) throw invalid;
+    for (const k of ["since", "until", "tz", "scale"] as const) if ((raw[k] !== undefined) !== (r[k] !== undefined)) throw invalid;
+    const priced = r.scale !== undefined || r.input !== undefined || r.output !== undefined || r.cacheRead !== undefined || r.cacheWrite !== undefined;
+    if (!priced) throw new Error(`${model}: time-based price ${i + 1} needs a share of the base price or a price`);
+  }
+  return p;
+}
+
 function visionSetting(env: Env): boolean | undefined {
   if (!env.JADE_VISION?.trim()) return undefined;
   try {
@@ -56,6 +88,16 @@ function visionSetting(env: Env): boolean | undefined {
 function visionHint(env: Env, kind: string): string {
   const v = visionSetting(env);
   return v === undefined ? `${isBuiltinKind(kind) && kind !== "openai-compat" ? "yes" : "no"} (default)` : v ? "yes" : "no";
+}
+
+/** JADE_VIDEO 设成了什么；没设或写错时 undefined（只对 OpenAI 兼容服务有效，见 videoFromEnv） */
+function videoSetting(env: Env): boolean | undefined {
+  if (!env.JADE_VIDEO?.trim()) return undefined;
+  try {
+    return videoFromEnv({ JADE_PROVIDER: "openai-compat", JADE_VIDEO: env.JADE_VIDEO });
+  } catch {
+    return undefined;
+  }
 }
 
 /** JADE_PDF 设成了什么；没设或写错时 undefined（只对 Claude 有效，见 pdfFromEnv） */
@@ -184,7 +226,12 @@ function settingsSummary(settings: Env, kind: string, window: number): string {
 
 export function configurator(opts: ConfigureOptions): Configure {
   const { ui, envFile, modelsFile } = opts;
-  const report = (text: string) => opts.report(text);
+  /** 最后说的一句：catalog 之外的几个方法失败时拿它当错误（useSaved、applyConfig 失败时都先说过原因） */
+  let lastReport: string | undefined;
+  const report = (text: string) => {
+    lastReport = text;
+    opts.report(text);
+  };
 
   /** 保存过的、有效的服务，最近用过的在前 */
   const savedServices = async () => (await readSavedServices(modelsFile)).filter((s) => serviceId(s.env) !== undefined);
@@ -442,6 +489,7 @@ export function configurator(opts: ConfigureOptions): Configure {
             { label: "Requests per minute", value: "rpm", hint: env.JADE_RPM ? `${env.JADE_RPM}/min` : "no limit (slows down after being rate limited)" },
             { label: "Can see images", value: "vision", hint: visionHint(env, kind) },
             ...(kind === "anthropic" ? [{ label: "Can read PDF files", value: "pdf", hint: pdfHint(env, baseURL) }] : []),
+            ...(kind === "openai-compat" ? [{ label: "Can watch videos", value: "video", hint: videoSetting(env) ? "yes" : `no${videoSetting(env) === undefined ? " (default)" : ""}` }] : []),
             ...(kind === "anthropic" ? [{ label: "Server-side fallback", value: "fallbacks", hint: fallbacksHint(env, baseURL) }] : []),
             ...(kind === "anthropic" ? [{ label: "Send thinking settings", value: "thinking", hint: thinkingSetting(env) === false ? "off" : `on${env.JADE_THINKING ? "" : " (default)"}` }] : []),
             ...(kind === "openai-compat" ? [{ label: "Extra request body", value: "extra", hint: env.OPENAI_COMPAT_EXTRA_BODY ? shorten(env.OPENAI_COMPAT_EXTRA_BODY) : "none" }] : []),
@@ -498,6 +546,22 @@ export function configurator(opts: ConfigureOptions): Configure {
         if (await target.update({ JADE_VISION: choice === DEFAULT ? undefined : choice })) {
           const on = choice === DEFAULT ? isBuiltinKind(kind) && kind !== "openai-compat" : choice === "on";
           report(on ? "Images will be sent to the model." : "Images will be replaced with a note.");
+        }
+      } else if (action === "video" && kind === "openai-compat") {
+        const current = videoSetting(env);
+        const choice = await ui.select(
+          {
+            title: "Can this model watch videos directly (sent as video_url)?",
+            options: [
+              { label: "Yes", value: "on", hint: current === true ? "current" : "video files are sent to the model; services that cannot take them reject the request" },
+              { label: "No", value: "off", hint: current !== true ? "current" : "frames are taken on this computer with ffmpeg and sent as images" },
+            ],
+          },
+          opts.signal,
+        );
+        if (choice === undefined) continue;
+        if (await target.update({ JADE_VIDEO: choice === "on" ? "on" : undefined })) {
+          report(choice === "on" ? "Videos will be sent to the model." : "Videos will be read as frames taken on this computer.");
         }
       } else if (action === "pdf" && kind === "anthropic") {
         const DEFAULT = "\0default";
@@ -895,5 +959,184 @@ export function configurator(opts: ConfigureOptions): Configure {
     }
   }
 
-  return { provider: configureProvider, model: configureModel };
+  /** 没设思考力度时实际用的：Claude 是 high，其他的是服务的默认值 */
+  const defaultEffort = (kind: string) => (kind === "anthropic" ? "high" : undefined);
+
+  async function catalog(): Promise<ModelGroup[]> {
+    const env = opts.env();
+    if (!hasProvider(env)) return [];
+    const groups: ModelGroup[] = [];
+    for (const e of await entries()) {
+      const name = groupOf(e.service);
+      let g = groups.find((x) => x.name === name);
+      if (!g) groups.push((g = { name, models: [] }));
+      const kind = providerKind(e.service.env);
+      const efforts = isBuiltinKind(kind) ? EFFORTS[kind] : undefined;
+      const settings = e.current ? pick(env, MODEL_SETTINGS) : e.model.settings;
+      const def = defaultEffort(kind);
+      g.models.push({
+        name: e.model.name,
+        ...(e.current ? { current: true as const } : {}),
+        ...(efforts ? { efforts: [...efforts], ...(settings.JADE_EFFORT ? { effort: settings.JADE_EFFORT } : {}), ...(def ? { defaultEffort: def } : {}) } : {}),
+      });
+    }
+    return groups;
+  }
+
+  async function entryOf(group: string, name: string): Promise<Entry> {
+    const e = (await entries()).find((x) => groupOf(x.service) === group && x.model.name === name);
+    if (!e) throw new Error(`no saved model ${name} in ${group}`);
+    return e;
+  }
+
+  const failing = (what: string) => new Error(lastReport ?? what);
+
+  async function choose(group: string, name: string): Promise<void> {
+    const e = await entryOf(group, name);
+    if (e.current) return;
+    lastReport = undefined;
+    if (!(await useSaved(e.service, e.model))) throw failing(`could not switch to ${name}`);
+  }
+
+  async function setEffort(group: string, name: string, effort: string | undefined): Promise<void> {
+    const e = await entryOf(group, name);
+    const kind = providerKind(e.service.env);
+    const efforts = isBuiltinKind(kind) ? EFFORTS[kind] : undefined;
+    if (!efforts) throw new Error(`${name} (${group}) has no reasoning effort setting`);
+    if (effort !== undefined && !efforts.includes(effort)) throw new Error(`reasoning effort must be one of ${efforts.join(", ")}, got ${JSON.stringify(effort)}`);
+    lastReport = undefined;
+    if (!(await settingsTarget(e).update({ JADE_EFFORT: effort }))) throw failing(`could not set the reasoning effort of ${name}`);
+  }
+
+  // ---------- 桌面版设置里的"模型"页（照 deepseek-harness：服务一行一个，点开改地址、密钥、模型） ----------
+
+  /** 给外面的服务 id：类型、地址、密钥的哈希，不让密钥出去 */
+  const publicId = (s: SavedService) => createHash("sha256").update(serviceId(s.env) ?? "").digest("hex").slice(0, 12);
+
+  async function services(): Promise<ModelService[]> {
+    // 正在用的模型还没记下（例如只写了 .env）：先记下，它的服务才在列表里
+    await remember().catch(() => {});
+    const env = opts.env();
+    const currentId = hasProvider(env) ? serviceId(env) : undefined;
+    const currentModel = currentId ? providerInfo(env).model : undefined;
+    return sortedServices(await savedServices()).map((s) => {
+      const kind = providerKind(s.env) as ProviderKind;
+      const current = currentId !== undefined && serviceId(s.env) === currentId;
+      return {
+        id: publicId(s),
+        ...(s.name ? { name: s.name } : {}),
+        label: groupOf(s),
+        kind,
+        ...(s.env[URL_KEY[kind]] ? { baseURL: s.env[URL_KEY[kind]] } : {}),
+        hasKey: Boolean(s.env[KEY_KEY[kind]]),
+        current,
+        models: [...s.models]
+          .sort((a, b) => byName(a.name, b.name))
+          .map((m) => {
+            const on = current && m.name === currentModel;
+            const settings = on ? pick(env, MODEL_SETTINGS) : m.settings;
+            const vision = visionSetting(settings);
+            const video = videoSetting(settings);
+            return {
+              name: m.name,
+              ...(on ? { current: true as const } : {}),
+              ...(settings.JADE_CONTEXT_WINDOW ? { contextWindow: settings.JADE_CONTEXT_WINDOW } : {}),
+              ...(settings.JADE_MAX_TOKENS ? { maxTokens: settings.JADE_MAX_TOKENS } : {}),
+              ...(vision !== undefined ? { vision } : {}),
+              ...(video ? { video } : {}),
+              ...(m.price ? { price: m.price } : {}),
+            };
+          }),
+      };
+    });
+  }
+
+  /** id 对应的保存过的服务；没有时抛出（列表打开之后别处改过） */
+  const savedById = async (id: string) => {
+    const s = (await savedServices()).find((x) => publicId(x) === id);
+    if (!s) throw new Error("this service is no longer saved; open the list again");
+    return s;
+  };
+
+  /** 编辑的服务换成变量：密钥不给时沿用 old 的（类型改了也带过去） */
+  function editEnv(edit: Pick<ModelServiceEdit, "kind" | "baseURL" | "apiKey">, old: SavedService | undefined): Record<string, string> {
+    const kind = edit.kind;
+    if (!isBuiltinKind(kind)) throw new Error(`the protocol must be one of ${PROVIDERS.map((p) => p.kind).join(", ")}`);
+    const baseURL = edit.baseURL?.trim() || undefined;
+    if (kind === "openai-compat" && !baseURL) throw new Error("a base URL is required");
+    if (baseURL) {
+      let ok = false;
+      try {
+        ok = ["http:", "https:"].includes(new URL(baseURL).protocol);
+      } catch {}
+      if (!ok) throw new Error(`the base URL must start with http:// or https://, got ${JSON.stringify(baseURL)}`);
+    }
+    const oldKey = old ? old.env[KEY_KEY[providerKind(old.env) as ProviderKind]] : undefined;
+    const key = edit.apiKey === undefined ? oldKey : edit.apiKey.trim() || undefined;
+    if (key && !/^[\x21-\x7e]+$/.test(key)) throw new Error("the API key can only have printable ASCII characters, without spaces");
+    return { JADE_PROVIDER: kind, ...(baseURL ? { [URL_KEY[kind]]: baseURL } : {}), ...(key ? { [KEY_KEY[kind]]: key } : {}) };
+  }
+
+  async function saveService(edit: ModelServiceEdit): Promise<string> {
+    const all = await readSavedServices(modelsFile);
+    const old = edit.id === undefined ? undefined : all.find((s) => serviceId(s.env) !== undefined && publicId(s) === edit.id);
+    if (edit.id !== undefined && !old) throw new Error("this service is no longer saved; open the list again");
+    const env = editEnv(edit, old);
+    const names = edit.models.map((m) => m.name.trim());
+    if (names.length === 0 || names.some((n) => !n)) throw new Error("add at least one model, and give every model a name");
+    const twice = names.find((n, i) => names.indexOf(n) !== i);
+    if (twice) throw new Error(`the model ${twice} is listed twice`);
+    const models: SavedModel[] = edit.models.map((m, i) => {
+      const name = names[i]!;
+      const prev = old?.models.find((x) => x.name === name);
+      const settings: Record<string, string> = { ...prev?.settings };
+      const set = (k: string, v: string | undefined) => (v ? (settings[k] = v) : delete settings[k]);
+      if (m.contextWindow?.trim()) parseTokens(`${name}: context window`, m.contextWindow);
+      if (m.maxTokens?.trim()) parseTokens(`${name}: output limit`, m.maxTokens);
+      set("JADE_CONTEXT_WINDOW", m.contextWindow?.trim());
+      set("JADE_MAX_TOKENS", m.maxTokens?.trim());
+      set("JADE_VISION", m.vision === undefined ? undefined : m.vision ? "on" : "off");
+      // 旧版设置页不发 video：沿用原来的
+      if (m.video !== undefined) set("JADE_VIDEO", m.video ? "on" : undefined);
+      // price：不给时沿用，null 删掉，给了的要整个写对（写错的规则不悄悄丢掉）
+      const price = m.price === undefined ? prev?.price : m.price === null ? undefined : checkedPrice(name, m.price);
+      return { name, settings, ...(price ? { price } : {}) };
+    });
+    const name = edit.name?.trim();
+    const next: SavedService = { ...(name ? { name } : {}), env, models };
+    const clash = all.find((s) => s !== old && serviceId(s.env) === serviceId(env));
+    if (clash) throw new Error(`the same service (protocol, address and key) is already saved as ${groupOf(clash)}`);
+    const i = old ? all.indexOf(old) : -1;
+    await writeSavedServices(modelsFile, i === -1 ? [...all, next] : [...all.slice(0, i), next, ...all.slice(i + 1)]);
+    // 改的是正在用的服务：.env 跟着改，模型还在就接着用它；还没配置模型时用这个服务
+    const current = opts.env();
+    const wasCurrent = old !== undefined && hasProvider(current) && serviceId(old.env) === serviceId(current);
+    if (wasCurrent || !hasProvider(current)) {
+      const model = (wasCurrent ? models.find((m) => m.name === providerInfo(current).model) : undefined) ?? models[0]!;
+      lastReport = undefined;
+      if (!(await useSaved(next, model, wasCurrent ? serviceId(old.env) : undefined))) throw failing(`saved, but could not use ${model.name}`);
+    }
+    return publicId(next);
+  }
+
+  async function deleteService(id: string): Promise<void> {
+    const s = await savedById(id);
+    const env = opts.env();
+    if (hasProvider(env) && serviceId(s.env) === serviceId(env)) throw new Error(`${groupOf(s)} is in use; switch to a model of another service first`);
+    const sid = serviceId(s.env);
+    await writeSavedServices(
+      modelsFile,
+      (await readSavedServices(modelsFile)).filter((x) => serviceId(x.env) !== sid),
+    );
+  }
+
+  async function fetchModelList(service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">): Promise<string[]> {
+    const old = service.id === undefined ? undefined : await savedById(service.id);
+    const env = editEnv(service, old);
+    const { models, error } = await fetchModels(env, opts.fetch, opts.signal);
+    if (error) throw new Error(`could not fetch the model list: ${error}`);
+    return models;
+  }
+
+  return { provider: configureProvider, model: configureModel, catalog, choose, setEffort, services, saveService, deleteService, fetchModelList };
 }

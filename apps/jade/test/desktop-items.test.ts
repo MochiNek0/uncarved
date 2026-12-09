@@ -1,0 +1,240 @@
+// 桌面版对话项里的卡片（plugins/desktop/items.ts，docs/design/desktop.md 4.3）：16 KB 的省略、terminal 只留末尾、
+// 放不下的完整卡片经 item/details 取。
+
+import { describe, expect, test } from "bun:test";
+import type { LogEvent } from "uncarved";
+import type { CardBlock, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+import { fitCard, type Item, Items, itemsOf, MAX_CARD_BYTES, withThumbs } from "../plugins/desktop/items.ts";
+import { thumbnail } from "../plugins/desktop/thumb.ts";
+import { jpeg, PNG } from "../plugins/desktop/vendor.ts";
+
+const origin = { by: "model", provider: "p", model: "m" } as const;
+
+/** 调用一次工具 t（结果文字是 text），renderer 是它的显示方式；返回最后的工具项和 Items */
+function run(renderer: Omit<ToolRenderer, "tool">, text = "done", isError = false) {
+  const renderers = { forTool: (name: string) => (name === "t" ? { renderer: { tool: "t", ...renderer }, plugin: "test/p" } : undefined), forEvent: () => undefined } as unknown as Renderers;
+  let last: Item | undefined;
+  const items = new Items({ cwd: process.cwd(), renderers, live: true, warn: () => {}, emit: (_op, item) => (last = item) });
+  const events = [
+    { seq: 1, type: "model.responded", data: { content: [{ kind: "tool_use", id: "c1", name: "t", input: {}, origin, trust: "trusted" }] } },
+    { seq: 2, type: "tool.decided", data: { toolUseId: "c1", decision: "allow", input: {} } },
+    { seq: 3, type: "tool.completed", data: { toolUseId: "c1", content: [{ kind: "text", text, origin, trust: "trusted" }], isError } },
+  ];
+  for (const e of events) items.event({ origin: { by: "host" }, ...e } as unknown as LogEvent);
+  return { item: last as Extract<Item, { kind: "tool" }>, items };
+}
+
+describe("errors", () => {
+  test("a short error is still expandable: the full text is the expanded content, styled as an error", () => {
+    const { item, items } = run({}, "boom: bad path", true);
+    expect(item).toMatchObject({ state: "error", result: { text: "boom: bad path", style: "error" }, more: true });
+    expect(items.details(item.id)).toEqual({ details: [{ text: "boom: bad path", style: "error" }] });
+  });
+});
+
+describe("fitCard", () => {
+  test("a small card is sent whole", () => {
+    const card: CardBlock[] = [{ type: "code", text: "x" }];
+    expect(fitCard(card)).toEqual({ shown: card, cut: false });
+  });
+
+  test("blocks are replaced from the back with their title fields until the card fits in 16 KB", () => {
+    const big = "x".repeat(10_000);
+    const card: CardBlock[] = [
+      { type: "diff", path: "a.ts", added: 1, removed: 2, patch: big },
+      { type: "diff", path: "b.ts", added: 3, removed: 4, patch: big },
+      { type: "terminal", command: "make", output: big, exitCode: 1 },
+    ];
+    const { shown, cut } = fitCard(card);
+    expect(cut).toBe(true);
+    expect(shown[0]).toEqual(card[0]!);
+    expect(shown.slice(1)).toEqual([
+      { type: "diff", path: "b.ts", added: 3, removed: 4, omitted: true },
+      { type: "terminal", command: "make", exitCode: 1, omitted: true },
+    ] as unknown as CardBlock[]);
+    expect(Buffer.byteLength(JSON.stringify(shown))).toBeLessThanOrEqual(MAX_CARD_BYTES);
+  });
+
+  test("terminal output keeps its last 200 lines", () => {
+    const output = Array.from({ length: 250 }, (_, i) => `l${i}`).join("\n");
+    const { shown, cut } = fitCard([{ type: "terminal", output }]);
+    expect(cut).toBe(true);
+    const kept = (shown[0] as { output: string }).output.split("\n");
+    expect(kept).toHaveLength(200);
+    expect(kept[0]).toBe("l50");
+  });
+});
+
+describe("cards on tool items", () => {
+  test("a renderer's card goes on the item; ANSI colours are taken out", () => {
+    const { item, items } = run({ result: () => ({ line: "ok", card: [{ type: "terminal", output: "\x1b[31mred\x1b[0m" }] }) });
+    expect(item).toMatchObject({ state: "done", result: "ok", card: [{ type: "terminal", output: "red" }] });
+    expect(item.more).toBeUndefined();
+    expect(items.details(item.id)).toBeUndefined();
+  });
+
+  test("a card without a line keeps the default result line and replaces the full text as the expanded content", () => {
+    const { item } = run({ result: () => ({ card: [{ type: "code", text: "a\nb" }] }) }, "a\nb");
+    expect(item).toMatchObject({ result: "a (+1 lines)", card: [{ type: "code", text: "a\nb" }] });
+    expect(item.more).toBeUndefined();
+  });
+
+  test("a card cut to fit is kept whole for item/details", () => {
+    const output = Array.from({ length: 300 }, (_, i) => `l${i}`).join("\n");
+    const { item, items } = run({ result: () => ({ card: [{ type: "terminal", output }] }) });
+    expect(item.more).toBe(true);
+    expect((item.card![0] as { output: string }).output.split("\n")).toHaveLength(200);
+    expect(items.details(item.id)).toEqual({ card: [{ type: "terminal", output }] });
+  });
+
+  test("a card that is not a list of blocks is ignored", () => {
+    const { item } = run({ result: () => ({ line: "ok", card: [null, { no: "type" }, { type: "markdown", text: "*x*" }] as unknown as CardBlock[] }) });
+    expect(item.card).toEqual([{ type: "markdown", text: "*x*" }]);
+  });
+});
+
+/** w×h 的一张图，左半红、右半蓝 */
+function picture(kind: "png" | "jpeg", w: number, h: number): string {
+  const data = Buffer.alloc(w * h * 4);
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      data[i] = x < w / 2 ? 255 : 0;
+      data[i + 2] = x < w / 2 ? 0 : 255;
+      data[i + 3] = 255;
+    }
+  if (kind === "jpeg") return Buffer.from(jpeg.encode({ width: w, height: h, data }, 90).data).toString("base64");
+  const png = new PNG({ width: w, height: h });
+  png.data = data;
+  return PNG.sync.write(png).toString("base64");
+}
+
+/** data URL 里的图片解出来 */
+function decoded(ref: string) {
+  const [, type, b64] = /^data:(image\/\w+);base64,(.*)$/.exec(ref)!;
+  const buf = Buffer.from(b64!, "base64");
+  return { type, ...(type === "image/png" ? PNG.sync.read(buf) : jpeg.decode(buf, { useTArray: true })) };
+}
+
+describe("thumbnail", () => {
+  test("PNG and JPEG are shrunk to 256 px on the longest side, in their own format, keeping the colours", () => {
+    for (const kind of ["png", "jpeg"] as const) {
+      const t = thumbnail(`image/${kind}`, picture(kind, 1000, 500))!;
+      expect(t).toMatchObject({ width: 1000, height: 500 });
+      const img = decoded(t.ref);
+      expect(img).toMatchObject({ type: `image/${kind}`, width: 256, height: 128 });
+      // 左上角还是红的，右下角还是蓝的
+      expect(img.data[0]).toBeGreaterThan(200);
+      expect(img.data[(img.width * img.height - 1) * 4 + 2]).toBeGreaterThan(200);
+    }
+  });
+
+  test("a small image is used as it is; one that cannot be decoded is used only when small", () => {
+    const small = picture("png", 40, 20);
+    expect(thumbnail("image/png", small)).toEqual({ ref: `data:image/png;base64,${small}`, width: 40, height: 20 });
+    expect(thumbnail("image/gif", "R0lGOD")).toEqual({ ref: "data:image/gif;base64,R0lGOD" });
+    expect(thumbnail("image/webp", "x".repeat(100_000))).toBeUndefined();
+    expect(thumbnail("image/png", "x".repeat(100_000))).toBeUndefined();
+  });
+});
+
+describe("images in tool results", () => {
+  const image = (data: string, media_type = "image/png") => ({ kind: "image", source: { type: "base64", media_type, data }, origin, trust: "untrusted" });
+  function shot(content: unknown[], originals = false) {
+    const renderers = { forTool: () => undefined, forEvent: () => undefined } as unknown as Renderers;
+    let last: Item | undefined;
+    const items = new Items({ cwd: process.cwd(), renderers, live: true, originals, warn: () => {}, emit: (_op, item) => (last = item) });
+    const events = [
+      { seq: 1, type: "model.responded", data: { content: [{ kind: "tool_use", id: "s1", name: "screenshot", input: {}, origin, trust: "trusted" }] } },
+      { seq: 2, type: "tool.decided", data: { toolUseId: "s1", decision: "allow", input: {} } },
+      { seq: 3, type: "tool.completed", data: { toolUseId: "s1", content } },
+    ];
+    for (const e of events) items.event({ origin: { by: "host" }, ...e } as unknown as LogEvent);
+    return { item: last as Extract<Item, { kind: "tool" }>, items };
+  }
+
+  test("each image becomes an image block with a thumbnail at the end of the card; the original comes with originals", () => {
+    const big = picture("jpeg", 800, 600);
+    const { item, items } = shot([{ kind: "text", text: "screen 800x600", origin, trust: "trusted" }, image(big, "image/jpeg")]);
+    expect(item.result).toBe("screen 800x600");
+    expect(item.card).toHaveLength(1);
+    expect(item.card![0]).toMatchObject({ type: "image", width: 800, height: 600 });
+    expect(decoded((item.card![0] as { ref: string }).ref)).toMatchObject({ width: 256, height: 192 });
+    expect(item.more).toBe(true);
+    expect(items.details(item.id)).toMatchObject({ images: true });
+    expect(shot([image(big, "image/jpeg")], true).item.card).toEqual([{ type: "image", ref: `data:image/jpeg;base64,${big}` }]);
+  });
+
+  test("from the log (itemsOf) images are decoded only when withThumbs is given the items being sent", () => {
+    const pic = picture("png", 400, 300);
+    const events = [1, 2].flatMap((n) => [
+      { seq: n * 10, type: "model.responded", data: { content: [{ kind: "tool_use", id: `lazy${n}`, name: "screenshot", input: {}, origin, trust: "trusted" }] } },
+      { seq: n * 10 + 1, type: "tool.decided", data: { toolUseId: `lazy${n}`, decision: "allow", input: {} } },
+      { seq: n * 10 + 2, type: "tool.completed", data: { toolUseId: `lazy${n}`, content: [image(pic)] } },
+    ]);
+    const renderers = { forTool: () => undefined, forEvent: () => undefined } as unknown as Renderers;
+    const { items, details } = itemsOf(events.map((e) => ({ origin: { by: "host" }, ...e }) as unknown as LogEvent), { cwd: process.cwd(), renderers, warn: () => {} });
+    const tools = items.filter((i): i is Extract<Item, { kind: "tool" }> => i.kind === "tool");
+    // 还没解：发出去的 JSON 里没有图
+    expect(JSON.parse(JSON.stringify(tools[0]!.card))).toEqual([{ type: "image" }]);
+    const sent = withThumbs(tools[1]!);
+    expect(sent.card![0]).toMatchObject({ type: "image", width: 400, height: 300 });
+    expect(decoded((sent.card![0] as { ref: string }).ref)).toMatchObject({ width: 256, height: 192 });
+    // 展开内容同样
+    expect(withThumbs(details.details(tools[0]!.id)!).card![0]).toMatchObject({ type: "image", width: 400 });
+    // 解过的图片再从日志算时直接是缩略图
+    const again = itemsOf(events.map((e) => ({ origin: { by: "host" }, ...e }) as unknown as LogEvent), { cwd: process.cwd(), renderers, warn: () => {} });
+    expect(again.items.find((i) => i.id === tools[1]!.id)).toMatchObject({ card: [{ type: "image", width: 400 }] });
+  });
+
+  test("an image that cannot be shown small is an omitted image block", () => {
+    const { item } = shot([image("x".repeat(100_000), "image/webp")]);
+    expect(item.card).toEqual([{ type: "image", omitted: true }] as unknown as CardBlock[]);
+  });
+
+  test("thumbnails do not count toward the 16 KB and are not the blocks left out", () => {
+    const card = [{ type: "code", text: "x".repeat(20_000) }, { type: "image", ref: `data:image/png;base64,${"A".repeat(30_000)}` }] as CardBlock[];
+    const { shown } = fitCard(card);
+    expect(shown[0]).toEqual({ type: "code", omitted: true } as unknown as CardBlock);
+    expect(shown[1]).toEqual(card[1]!);
+    expect(fitCard([card[1]!]).cut).toBe(false);
+  });
+});
+
+describe("sub-agents", () => {
+  test("a running call gets child when its sub-agent opens; a finished one gets it from tool.completed", () => {
+    const renderers = { forTool: () => undefined, forEvent: () => undefined } as unknown as Renderers;
+    let last: Item | undefined;
+    const items = new Items({ cwd: process.cwd(), renderers, live: true, warn: () => {}, emit: (_op, item) => (last = item) });
+    const feed = (e: object) => items.event({ origin: { by: "host" }, ...e } as unknown as LogEvent);
+    feed({ id: "e1", seq: 1, type: "model.responded", data: { content: [{ kind: "tool_use", id: "c1", name: "task", input: {}, origin, trust: "trusted" }] } });
+    feed({ id: "e2", seq: 2, type: "tool.decided", data: { toolUseId: "c1", decision: "allow", input: {} } });
+    expect(items.linkChild("nope", "kid")).toBe(false);
+    expect(items.linkChild("e2", "kid")).toBe(true);
+    expect(last).toMatchObject({ kind: "tool", state: "running", child: "kid" });
+    feed({ id: "e3", seq: 3, type: "tool.completed", data: { toolUseId: "c1", content: [], isError: false, child: { sessionId: "kid", seq: 9 } } });
+    expect(last).toMatchObject({ kind: "tool", state: "done", child: "kid" });
+    // 结束了的调用：不再找得到
+    expect(items.linkChild("e2", "kid")).toBe(false);
+    // 日志里重新算的：child 来自 tool.completed
+    let again: Item | undefined;
+    const fresh = new Items({ cwd: process.cwd(), renderers, live: false, warn: () => {}, emit: (_op, item) => (again = item) });
+    for (const [type, data] of [
+      ["model.responded", { content: [{ kind: "tool_use", id: "c2", name: "task", input: {}, origin, trust: "trusted" }] }],
+      ["tool.decided", { toolUseId: "c2", decision: "allow", input: {} }],
+      ["tool.completed", { toolUseId: "c2", content: [], isError: false, child: { sessionId: "kid2", seq: 3 } }],
+    ] as const)
+      fresh.event({ origin: { by: "host" }, id: type, seq: 1, type, data } as unknown as LogEvent);
+    expect(again).toMatchObject({ kind: "tool", child: "kid2" });
+  });
+
+  test("in a sub-agent's conversation the parent's instructions (origin runtime) are user items", () => {
+    const renderers = { forTool: () => undefined, forEvent: () => undefined } as unknown as Renderers;
+    const out: Item[] = [];
+    const input = { id: "i", seq: 1, type: "input.received", origin: { by: "host" }, data: { kind: "message", content: [{ kind: "text", text: "look", origin: { by: "runtime" }, trust: "trusted" }] } };
+    new Items({ cwd: process.cwd(), renderers, live: false, warn: () => {}, emit: (_op, item) => out.push(item) }).event(input as unknown as LogEvent);
+    expect(out).toEqual([]);
+    new Items({ cwd: process.cwd(), renderers, live: false, child: true, warn: () => {}, emit: (_op, item) => out.push(item) }).event(input as unknown as LogEvent);
+    expect(out).toEqual([{ kind: "user", id: "u1", seq: 1, text: "look" }]);
+  });
+});

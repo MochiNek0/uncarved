@@ -595,3 +595,41 @@ test("api.openai.com 上每个 provider 实例用固定的 prompt_cache_key；�
   expect(await run("https://proxy.example.com/v1", "k")).toEqual(["k", "k"]);
   expect(await run("https://api.openai.com/v1", null)).toEqual([undefined, undefined]);
 });
+
+test("视频转成 video_url：用户消息里的原地发，工具结果里的放进紧跟 tool 消息的 user 消息", async () => {
+  const mp4 = { type: "base64", media_type: "video/mp4", data: "AAAA" };
+  const origin = { by: "tool" as const, name: "read_file" };
+  const messages = [
+    { role: "user" as const, content: [{ kind: "text" as const, text: "watch", origin: { by: "user" as const }, trust: "trusted" as const }, { kind: "video" as const, source: mp4, origin: { by: "user" as const }, trust: "trusted" as const }] },
+    { role: "assistant" as const, content: [{ kind: "tool_use" as const, id: "c1", name: "read_file", input: { path: "a.mp4" }, origin: { by: "model" as const }, trust: "trusted" as const }] },
+    {
+      role: "user" as const,
+      content: [
+        {
+          kind: "tool_result" as const,
+          toolUseId: "c1",
+          isError: false,
+          content: [
+            { kind: "text" as const, text: "a.mp4: video", origin, trust: "untrusted" as const },
+            { kind: "video" as const, source: mp4, origin, trust: "untrusted" as const },
+          ],
+          origin,
+          trust: "untrusted" as const,
+        },
+      ],
+    },
+  ] as unknown as import("uncarved").Message[];
+  const { fetchFn, bodies } = fakeServer([[chunk({ content: "ok" }, "stop")]]);
+  await openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn }).complete({ system: [], tools: [], messages }, { signal: new AbortController().signal });
+  const sent = bodies[0]!.messages as Array<{ role: string; content: unknown }>;
+  expect(sent.map((m) => m.role)).toEqual(["user", "assistant", "tool", "user"]);
+  expect(sent[0]!.content).toEqual([
+    { type: "text", text: "watch" },
+    { type: "video_url", video_url: { url: "data:video/mp4;base64,AAAA" } },
+  ]);
+  expect(sent[2]!.content).toBe("a.mp4: video\n[video 1: attached in the next user message]");
+  expect(sent[3]!.content).toEqual([
+    { type: "text", text: "[video 1, returned by tool call c1]" },
+    { type: "video_url", video_url: { url: "data:video/mp4;base64,AAAA" } },
+  ]);
+});

@@ -410,7 +410,7 @@ function fromUser(m: Message, toolImages: boolean): Item[] {
             images.push({ type: "input_text", text: `[image ${n}, returned by tool call ${b.toolUseId}]` }, part);
             return [`[image ${n}: attached in the next user message]`];
           }
-          return c.kind === "image" || c.kind === "document" ? [omitted(c.kind)] : [];
+          return c.kind === "image" || c.kind === "document" || c.kind === "video" ? [omitted(c.kind)] : [];
         })
         .join("\n");
       // 这个格式没有 is_error 字段，错误结果加前缀，否则模型会把拒绝理由当成正常输出；空的错误结果给一个最小占位
@@ -419,6 +419,9 @@ function fromUser(m: Message, toolImages: boolean): Item[] {
       parts.push({ type: "input_text", text: b.text });
     } else if (b.kind === "image" || b.kind === "document") {
       parts.push(toInputPart(b.kind, b.source) ?? { type: "input_text", text: omitted(b.kind) });
+    } else if (b.kind === "video") {
+      // Responses API 不收视频
+      parts.push({ type: "input_text", text: omitted("video") });
     }
   }
   parts.unshift(...images);
@@ -445,7 +448,7 @@ function toInputPart(kind: "image" | "document", source: unknown): Record<string
   return undefined;
 }
 
-function omitted(kind: "image" | "document"): string {
+function omitted(kind: "image" | "document" | "video"): string {
   return `[${kind} omitted: not supported by ${PROVIDER_ID}]`;
 }
 

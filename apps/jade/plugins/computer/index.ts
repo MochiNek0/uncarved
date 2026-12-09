@@ -16,11 +16,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Block, Usage } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
-import type { Commands, Models, Renderers } from "@uncarved/jade-api/services";
+import type { Commands, Models, Renderers, SettingField, Settings } from "@uncarved/jade-api/services";
 import { describeSteps, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
 import { browserDriver, startBridge, type Bridge } from "./browser.ts";
 import type { Driver } from "./driver.ts";
 import { linuxDriver, linuxNotes } from "./linux.ts";
+import { ScreenBusy, withScreen } from "./lock.ts";
 import { macosDriver } from "./macos.ts";
 import { currentPlatform, type Platform } from "./platform.ts";
 import { DOWNLOAD_MB, installSpeech, speechDir, speechInstalled, transcribe } from "./speech.ts";
@@ -30,12 +31,12 @@ import { windowsDriver } from "./windows.ts";
 /** use_computer 正在开的子会话：那次调用的 parent.eventId 和子会话的状态。子会话的 session() 据此知道自己是 computer 模式 */
 const opening = new Map<string, Control>();
 
-/** 驱动（常驻的辅助进程）整个进程共用：每个子会话各起一个要多等一两秒（Windows 编译 C#）。use_computer 是 exclusive 的，同一时间只有一个子会话在用 */
+/** 驱动（常驻的辅助进程）整个进程共用：每个子会话各起一个要多等一两秒（Windows 编译 C#）。use_computer 持有屏幕锁（lock.ts），同一时间只有一个子会话在用 */
 let driver: Driver | undefined;
 
 /**
  * 正在用的 computer 工具（最近打开的 computer 子会话的）。审批的预览是进程级的渲染器，要靠它把编号解释成控件；
- * use_computer 是 exclusive 的，同一时间只有一个子会话在操作
+ * use_computer 持有屏幕锁（lock.ts），同一时间只有一个子会话在操作
  */
 let active: ComputerTool | undefined;
 
@@ -170,6 +171,61 @@ export default definePlugin({
     home = ctx.home;
     startBrowser();
     const configFile = path.join(ctx.home, "config.json");
+    /** 开、关（/computer on|off 和设置页）：从下一个会话起 */
+    const turn = async (value: boolean) => {
+      await setEnabled(configFile, value);
+      on = value || process.env.JADE_COMPUTER === "1";
+      startBrowser();
+    };
+
+    // 桌面版设置里的"插件"页：和 /computer 改的是同一份
+    ctx.service<Settings>("settings@1")?.register({
+      title: "Computer use (beta)",
+      description: "The model hands screen work to a sub-agent that sees screenshots and uses the mouse and keyboard; each action goes through approval like other tools.",
+      fields() {
+        if (platform === undefined) return [{ kind: "note", text: `Computer use is not available on ${process.platform}.`, tone: "warn" }];
+        const fields: SettingField[] = [
+          {
+            kind: "toggle",
+            key: "enabled",
+            label: "Let the model use this computer",
+            hint: "From the next session.",
+            value: on,
+            ...(process.env.JADE_COMPUTER === "1" ? { disabled: "JADE_COMPUTER=1 in the environment keeps it on." } : {}),
+          },
+        ];
+        if (platform !== "windows") fields.push({ kind: "note", text: `The ${platform === "macos" ? "macOS" : "Linux"} driver has only run in CI so far.`, tone: "warn" });
+        if (platform === "windows") {
+          const status = browserStatus().trim();
+          if (on && status) fields.push({ kind: "note", text: status, tone: (bridge?.conns().length ?? 0) > 0 ? "ok" : "warn" });
+          const installed = speechInstalled(ctx.home);
+          fields.push({
+            kind: "action",
+            key: "speech",
+            label: "Speech recognition",
+            hint: installed
+              ? `Installed in ${speechDir(ctx.home)}: watch turns what is said into text on this computer.`
+              : `Lets watch hear the sound playing and turn speech into text, on this computer (downloads about ${DOWNLOAD_MB} MB).`,
+            button: installed ? "Installed" : "Install",
+            ...(installed ? { disabled: "Already installed." } : {}),
+          });
+        }
+        return fields;
+      },
+      async set(key, value) {
+        if (key !== "enabled" || typeof value !== "boolean") throw new Error(`unknown setting ${key}`);
+        if (platform === undefined) throw new Error(`computer use is not available on ${process.platform}`);
+        await turn(value);
+        return `Computer use is ${value ? "on" : "off"} from the next session.`;
+      },
+      async run(key, o) {
+        if (key !== "speech" || platform !== "windows") throw new Error(`unknown action ${key}`);
+        if (speechInstalled(ctx.home)) return "Speech recognition is already installed.";
+        await installSpeech(ctx.home, o.signal, o.progress);
+        return "Speech recognition is installed: watch now also turns what is said into text.";
+      },
+    });
+
     ctx.service<Commands>("commands@1")?.register({
       name: "computer",
       args: "[on|off|speech]",
@@ -206,12 +262,10 @@ export default definePlugin({
           );
         }
         try {
-          await setEnabled(configFile, arg === "on");
+          await turn(arg === "on");
         } catch (e) {
           return `Could not update ${configFile}: ${e instanceof Error ? e.message : String(e)}`;
         }
-        on = arg === "on" || env !== "";
-        startBrowser();
         return `Computer use (beta) is ${arg} from the next session (/clear or restart).${env}`;
       },
     });
@@ -235,6 +289,7 @@ export default definePlugin({
       },
       progress(update) {
         const p = update as ComputerProgress;
+        if (p?.kind === "computer-wait") return `  ↳ waiting: another session${p.pid ? ` (process ${p.pid})` : ""} is using the screen`;
         if (p?.kind === "computer-start") return "  ↳ starting";
         if (p?.kind === "computer-model") return "  ↳ thinking";
         if (p?.kind === "computer-step") return `  ↳ ${p.decision === "deny" ? "✗ " : ""}${describeSteps(p.input)}`;
@@ -335,7 +390,32 @@ export default definePlugin({
         },
         usage: (id, u) => void usage.set(id, u),
     });
-    ctx.kernel.tool(useComputer);
+    // 只有一块屏幕：别的会话、别的 jade 在用时排队等（lock.ts），等太久报错给模型
+    const home = ctx.home;
+    ctx.kernel.tool({
+      ...useComputer,
+      execute: async (input, tctx) => {
+        try {
+          return await withScreen(
+            home,
+            tctx.signal,
+            (pid) => tctx.progress({ kind: "computer-wait", ...(pid ? { pid } : {}) } satisfies ComputerProgress),
+            async () => {
+              // 操作屏幕期间桌面版的窗口不出现在截图里（看不到、也点不到 jade 自己）；别的时候用户截图照常有它
+              const reveal = (await ctx.service<UI>("ui@1")?.conceal?.()) ?? (() => {});
+              try {
+                return await useComputer.execute(input, tctx);
+              } finally {
+                reveal();
+              }
+            },
+          );
+        } catch (e) {
+          if (e instanceof ScreenBusy) return { content: `${e.message}. Tell the user, or try again later.`, isError: true };
+          throw e;
+        }
+      },
+    });
     // 子会话的用量记成本插件的事件（和 jade/task 的子 Agent 一样），界面据此计入会话用量；只能在 hook 里记
     ctx.kernel.hook({
       kind: "transform",

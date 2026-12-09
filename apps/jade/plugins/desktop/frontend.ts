@@ -9,10 +9,16 @@ import { readFileSync } from "node:fs";
 import { format } from "node:util";
 import type { LogEvent, RuntimeNotice } from "uncarved";
 import type { Frontend, OpenOptions, Session, SessionManager, StartedSession, Text } from "@uncarved/jade-api";
-import { errorText, InputController } from "@uncarved/jade-api/frontend";
+import { errorText, type ImageInput, InputController } from "@uncarved/jade-api/frontend";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
-import type { Commands, Completions, Keys, Models, Renderers, SessionIndex, Steer, Withdraw } from "@uncarved/jade-api/services";
-import { clean, hasText, type Item, Items, itemsOf, MAX_DETAILS } from "./items.ts";
+import { diffLines, diffStats, unifiedPatch } from "@uncarved/jade-api/diff";
+import type { CardBlock, Commands, Completions, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Settings, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
+import type { Jade } from "@uncarved/jade-api";
+import { activity } from "./activity.ts";
+import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, withThumbs } from "./items.ts";
+import { Trace, traceOf } from "./trace.ts";
+import { type UsageInfo, UsageMeter } from "./usage.ts";
+import type { Children } from "./children.ts";
 import type { DesktopUI } from "./ui.ts";
 
 export const PROTOCOL = 1;
@@ -24,11 +30,42 @@ export const NOT_INITIALIZED = -32002;
 export const NO_SESSION = 1001;
 export const HELD = 1002;
 export const NO_DETAILS = 1003;
+export const NO_IMAGES = 1004;
+export const NO_CHANGES = 1005;
+/** model/choose 换不过去（配置用不了、思考力度不对）：message 是原因 */
+export const MODEL_FAILED = 1006;
+/** plugins/set、plugins/run 被插件拒绝或失败：message 是原因 */
+export const PLUGIN_FAILED = 1007;
+
+/** session/trace 最多回这么多步（最近的） */
+const MAX_TRACE = 5000;
 
 /** 流式输出攒这么久发一次 */
 const DELTA_FLUSH_MS = 30;
 /** session/items 一页最多这么多项 */
 const MAX_PAGE = 500;
+/**
+ * 窗口里有对应按钮、菜单、设置页的命令：commands/list 不列（打出来照样能用）。
+ * 侧栏和新会话、模型选择、权限模式、回复上的复制按钮、状态栏的花费、设置里的"插件"页
+ */
+const WINDOW_HAS = new Set(["resume", "clear", "model", "mode", "copy", "cost", "suggest", "computer", "search", "plugins"]);
+/** workspaces/list 默认每个目录给这么多个会话 */
+const WORKSPACE_SESSIONS = 30;
+const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+/** turn/diff 里一个文件的 patch 超过这么多个字符时只给 tooLarge */
+const MAX_PATCH = 1024 * 1024;
+
+/** session/submit 的 images：[{ data, mediaType }]，base64 */
+function imagesOf(v: unknown): ImageInput[] {
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) throw new RpcFailure(BAD_PARAMS, `"images" must be a list`);
+  return v.map((i, n) => {
+    const { data, mediaType } = obj(i);
+    if (typeof data !== "string" || !data) throw new RpcFailure(BAD_PARAMS, `"images[${n}].data" must be base64`);
+    if (typeof mediaType !== "string" || !IMAGE_TYPES.has(mediaType)) throw new RpcFailure(BAD_PARAMS, `"images[${n}].mediaType" must be one of ${[...IMAGE_TYPES].join(", ")}`);
+    return { data, mediaType };
+  });
+}
 
 const USAGE = `usage: jade --desktop
 
@@ -48,37 +85,98 @@ export interface DesktopServices {
   cwd: string;
   home: string;
   ui: DesktopUI;
+  children: Children;
   commands: Commands;
   renderers: Renderers;
-  models?: Models;
+  /** 取的时候再取：jade/models 可选地要 ui@1（desktop 提供），desktop 的 process() 里还拿不到 */
+  models?: () => Models | undefined;
+  /** 取的时候再取：desktop、modes、approval 的可选依赖成环，desktop 的 process() 里还拿不到 */
+  modes?: () => Modes | undefined;
   completions?: Completions;
   keys?: Keys;
   index?: SessionIndex;
   steer?: Steer;
   withdraw?: Withdraw;
+  /** 同 modes：取的时候再取，desktop 的 process() 里还拿不到 */
+  undo?: () => Undo | undefined;
+  /** 插件的设置（设置里的"插件"页）；取的时候再取 */
+  settings?: () => Settings | undefined;
+  /** 每个插件的状态（jade@1） */
+  jade?: Jade;
+}
+
+/** 一个会话发给外壳的对话：标签页里的会话，或者被 session/watch 的子会话 */
+interface Feed {
+  readonly id: string;
+  items: Items;
+  /** 攒着还没发的流式输出 */
+  delta: { kind: "text" | "thinking"; text: string } | undefined;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  /** 最后一个日志事件的 seq：命令的输出（print）记着它，外壳据此放在对的位置 */
+  lastSeq: number;
+  /** 外壳要过轨迹（session/trace）之后才有，之后的事件改动了哪几步就发 trace 通知 */
+  trace?: Trace;
+  /** session/trace 正在读日志：这期间到的事件先放这里 */
+  traceEarly?: LogEvent[];
+  /** 状态栏的用量：速度、缓存命中率、上下文（usage 通知） */
+  usage: UsageMeter;
 }
 
 /** 外壳的一个标签页：里面的会话会因为 /clear、/resume 换掉 */
-interface Tab {
+interface Tab extends Feed {
   s: StartedSession;
-  items: Items;
   input: InputController;
   off: () => void;
   busy: string | undefined;
   queued: readonly string[];
-  /** 攒着还没发的流式输出 */
-  delta: { kind: "text" | "thinking"; text: string } | undefined;
-  timer: ReturnType<typeof setTimeout> | undefined;
   printed: number;
   closed: boolean;
+}
+
+/** 外壳在看的子会话（只读）：还在跑时跟着它的通知，结束了 off 是空的 */
+interface Watch extends Feed {
+  off: () => void;
 }
 
 /** 测试用：换掉 stdin、stdout */
 export const streams: { io?: { stdin: NodeJS.ReadableStream; stdout: NodeJS.WritableStream } } = {};
 
+/** 插件服务抛出的错误的原因：宿主包了一层"plugin ... (models@1.saveService): "，显示在设置页上的只要原因 */
+const reason = (e: unknown) => (e instanceof Error && e.cause instanceof Error ? e.cause.message : e instanceof Error ? e.message : String(e));
+
+/** model/save、model/fetch 的 service：形状不对时 BAD_PARAMS */
+function serviceEdit(raw: unknown): ModelServiceEdit {
+  const o = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+  const opt = (k: string) => {
+    if (o[k] !== undefined && typeof o[k] !== "string") throw new RpcFailure(BAD_PARAMS, `"service.${k}" must be a string`);
+    return o[k] === undefined ? {} : { [k]: o[k] as string };
+  };
+  if (o.kind !== "openai-compat" && o.kind !== "openai" && o.kind !== "anthropic") throw new RpcFailure(BAD_PARAMS, `"service.kind" must be openai-compat, openai or anthropic`);
+  if (!Array.isArray(o.models)) throw new RpcFailure(BAD_PARAMS, `"service.models" must be an array`);
+  const models = o.models.map((m: unknown) => {
+    const x = (typeof m === "object" && m !== null ? m : {}) as Record<string, unknown>;
+    if (typeof x.name !== "string") throw new RpcFailure(BAD_PARAMS, `every model needs a "name"`);
+    if (x.vision !== undefined && typeof x.vision !== "boolean") throw new RpcFailure(BAD_PARAMS, `"vision" must be true or false`);
+    for (const k of ["contextWindow", "maxTokens"]) if (x[k] !== undefined && typeof x[k] !== "string") throw new RpcFailure(BAD_PARAMS, `"${k}" must be a string`);
+    // price 的内容由 jade/models 检查
+    if (x.price !== undefined && x.price !== null && (typeof x.price !== "object" || Array.isArray(x.price))) throw new RpcFailure(BAD_PARAMS, `"price" must be an object or null`);
+    return {
+      name: x.name,
+      ...(x.contextWindow !== undefined ? { contextWindow: x.contextWindow as string } : {}),
+      ...(x.maxTokens !== undefined ? { maxTokens: x.maxTokens as string } : {}),
+      ...(x.vision !== undefined ? { vision: x.vision as boolean } : {}),
+      ...(x.price !== undefined ? { price: x.price as NonNullable<ModelServiceEdit["models"][number]["price"]> } : {}),
+    };
+  });
+  return { ...opt("id"), ...opt("name"), kind: o.kind, ...opt("baseURL"), ...opt("apiKey"), models };
+}
+
 export function desktopFrontend(services: DesktopServices): Frontend {
   return { run: (opts) => run(services, opts) };
 }
+
+/** initialize 和 model 通知里的模型：models@1 的 current() 里外壳用得到的那几项 */
+const modelInfo = (c: NonNullable<ReturnType<Models["current"]>>) => ({ kind: c.kind, model: c.model, contextWindow: c.contextWindow, ...(c.effort ? { effort: c.effort } : {}) });
 
 const obj = (p: unknown): Record<string, unknown> => (typeof p === "object" && p !== null && !Array.isArray(p) ? (p as Record<string, unknown>) : {});
 const str = (p: Record<string, unknown>, key: string): string => {
@@ -102,7 +200,11 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     process.stderr.write("jade: this jade cannot run several sessions at once\n");
     return 1;
   }
-  const { cwd, home, ui, commands, renderers, models, completions, keys, index, steer, withdraw } = services;
+  const { cwd, home, ui, children, commands, renderers, completions, keys, index, steer, withdraw } = services;
+  const models = services.models?.();
+  const modes = services.modes?.();
+  const undo = services.undo?.();
+  const settings = services.settings?.();
   const stdin: NodeJS.ReadableStream = streams.io?.stdin ?? process.stdin;
   const stdout = streams.io?.stdout ?? process.stdout;
 
@@ -112,6 +214,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
 
   let initialized = false;
   const tabs = new Map<string, Tab>();
+  const watches = new Map<string, Watch>();
   /** 还没回复的请求：stdin 关了以后先等它们回复完 */
   const pending = new Set<Promise<unknown>>();
 
@@ -135,12 +238,16 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     return tab;
   };
 
-  const flush = (tab: Tab) => {
-    clearTimeout(tab.timer);
-    tab.timer = undefined;
-    if (!tab.delta) return;
-    rpc.notify("delta", { session: tab.s.id, kind: tab.delta.kind, text: tab.delta.text });
-    tab.delta = undefined;
+  const flush = (feed: Feed) => {
+    clearTimeout(feed.timer);
+    feed.timer = undefined;
+    if (!feed.delta) return;
+    rpc.notify("delta", { session: feed.id, kind: feed.delta.kind, text: feed.delta.text });
+    feed.delta = undefined;
+  };
+
+  const usage = (feed: Feed, info: UsageInfo | undefined) => {
+    if (info) rpc.notify("usage", { session: feed.id, ...info });
   };
 
   const phase = (tab: Tab) => rpc.notify("session/phase", { session: tab.s.id, ...(tab.busy ? { busy: tab.busy } : {}), queued: [...tab.queued] });
@@ -148,68 +255,139 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
   const print = (tab: Tab, text: Text, details?: Text) => {
     const id = `p${++tab.printed}`;
     const more = tab.items.keep(id, details);
-    const item: Item = { kind: "print", id, text: clean(text), ...(more ? { more } : {}) };
+    const item: Item = { kind: "print", id, after: tab.lastSeq, text: clean(text), ...(more ? { more } : {}) };
     rpc.notify("item/add", { session: tab.s.id, item });
   };
 
-  const newItems = (tab: () => Tab) =>
-    new Items({
+  /** 对话项发给外壳；模型的回复到了时以它为准，攒着的增量不要了 */
+  const send = (feed: Feed, op: "add" | "update", item: Item) => {
+    if (item.kind === "assistant" || item.kind === "thinking") {
+      clearTimeout(feed.timer);
+      feed.timer = undefined;
+      feed.delta = undefined;
+    }
+    rpc.notify(op === "add" ? "item/add" : "item/update", { session: feed.id, item });
+  };
+
+  // ---------- 本轮改动（desktop.md 5.5） ----------
+
+  /** 算过的本轮改动：会话 id:turn 项的 id → 改了的文件，命令改的有没有算进去 */
+  const turnChanges = new Map<string, Promise<{ changes?: FileChange[]; untracked?: true } | undefined>>();
+
+  /** 一轮的改动（items 是认识这一轮的那份对话项）；没有 undo@1 或这一轮没有工具调用时 undefined */
+  const changesOf = (s: Session, items: Items, turnId: string) => {
+    const calls = items.turnCalls(turnId);
+    if (!undo?.changes || !calls?.length) return undefined;
+    const key = `${s.id}:${turnId}`;
+    let found = turnChanges.get(key);
+    if (!found) {
+      found = undo
+        .changes(s.id, calls.map((c) => c.toolUseId))
+        .then(({ files, snapshot }) => {
+          // 没有工作区快照时命令改的文件算不出来：卡片上注明（同 /undo）
+          const untracked = !snapshot && calls.some((c) => s.tool(c.name)?.meta?.shell !== undefined);
+          return { ...(files.length ? { changes: files } : {}), ...(untracked ? { untracked: true as const } : {}) };
+        })
+        .catch(() => undefined);
+      turnChanges.set(key, found);
+    }
+    return found;
+  };
+
+  /** turn 项带上这一轮的改动 */
+  const withChanges = async (s: Session, items: Items, item: Item): Promise<Item> => {
+    if (item.kind !== "turn") return item;
+    const found = await changesOf(s, items, item.id);
+    return found && (found.changes || found.untracked) ? { ...item, ...found } : item;
+  };
+
+  /**
+   * 从日志重新算的工具项没有执行前的内容（renderer.before），写文件的卡片没有 diff：从 undo@1 的 written 补上（desktop.md 9）。
+   * 已经有 diff 块的、没做完的不补
+   */
+  const withWritten = async (s: Session, toolUseId: string, card: CardBlock[] | undefined): Promise<CardBlock[] | undefined> => {
+    if (!undo?.written || card?.some((b) => b.type === "diff")) return card;
+    const w = await undo.written(s.id, toolUseId).catch(() => undefined);
+    if (!w || w.before?.includes("\0") || w.after?.includes("\0")) return card;
+    const lines = diffLines(w.before ?? "", w.after ?? "");
+    const { added, removed } = diffStats(lines);
+    return [...(card ?? []), { type: "diff", path: w.path, added, removed, patch: unifiedPatch(lines) }];
+  };
+  const withWrittenItem = async (s: Session, item: Item): Promise<Item> => {
+    if (item.kind !== "tool" || item.state !== "done") return item;
+    const card = await withWritten(s, item.toolUseId, item.card);
+    return card === item.card ? item : { ...item, card: fitCard(card!).shown };
+  };
+
+  const newItems = (tab: () => Tab) => {
+    const items: Items = new Items({
       cwd,
       renderers,
       live: true,
       emit: (op, item) => {
         const t = tab();
-        // 模型的回复到了：以它为准，攒着的增量不要了
-        if (item.kind === "assistant" || item.kind === "thinking") {
-          clearTimeout(t.timer);
-          t.timer = undefined;
-          t.delta = undefined;
+        send(t, op, item);
+        // 一轮结束：jade/undo 补拍结束时的快照是在这之后（event 的 observe），等它排上再算
+        if (op === "add" && item.kind === "turn" && undo?.changes) {
+          const s = t.s;
+          setTimeout(() => {
+            void withChanges(s, items, item).then((next) => {
+              if (next !== item && t.s === s && !t.closed) send(t, "update", next);
+            });
+          }, 0);
         }
-        rpc.notify(op === "add" ? "item/add" : "item/update", { session: t.s.id, item });
       },
       warn: (message) => print(tab(), { text: `[warning] ${message}`, style: "warn" }),
     });
-
-  /** 会话的运行时通知：日志事件换成对话项，流式输出攒一下再发，工具进度换成一行 */
-  const listen = (tab: Tab) =>
-    tab.s.subscribe((n: RuntimeNotice) => {
-      switch (n.type) {
-        case "event":
-          flushIfOther(tab, n.event);
-          tab.items.event(n.event as LogEvent);
-          return;
-        case "delta": {
-          const d = n.delta;
-          if (d.kind === "reset") {
-            flush(tab);
-            rpc.notify("delta", { session: tab.s.id, kind: "reset" });
-            return;
-          }
-          if (d.kind === "tool_input") return;
-          if (tab.delta && tab.delta.kind !== d.kind) flush(tab);
-          tab.delta = { kind: d.kind, text: (tab.delta?.text ?? "") + d.text };
-          tab.timer ??= setTimeout(() => flush(tab), DELTA_FLUSH_MS);
-          return;
-        }
-        case "tool-progress":
-          return progress(tab, n.toolUseId, n.update);
-        case "hook-error":
-          return print(tab, { text: `[hook error] ${n.info.plugin} at ${n.info.point}: ${errorText(n.info.error)}`, style: "warn" });
-        case "warning":
-          return print(tab, { text: `[warning] ${n.code}`, style: "warn" });
-        default:
-          return;
-      }
-    });
-
-  /** 别的事件到了时，攒着的增量先发出去，顺序不乱 */
-  const flushIfOther = (tab: Tab, e: LogEvent) => {
-    if (e.type !== "model.responded") flush(tab);
+    return items;
   };
 
+  /** 会话的一条运行时通知：日志事件换成对话项，流式输出攒一下再发，工具进度换成一行；warn 显示 hook 的错误和警告 */
+  const notice = (feed: Feed, n: RuntimeNotice, warn?: (text: Text) => void) => {
+    switch (n.type) {
+      case "event":
+        // 别的事件到了时，攒着的增量先发出去，顺序不乱
+        if (n.event.type !== "model.responded") flush(feed);
+        feed.lastSeq = n.event.seq;
+        feed.items.event(n.event as LogEvent);
+        if (n.event.type === "model.responded") usage(feed, feed.usage.responded(n.event as LogEvent));
+        if (feed.traceEarly) feed.traceEarly.push(n.event as LogEvent);
+        else if (feed.trace) {
+          const steps = feed.trace.add(n.event as LogEvent);
+          if (steps.length > 0) rpc.notify("trace", { session: feed.id, steps });
+        }
+        return;
+      case "delta": {
+        const d = n.delta;
+        if (d.kind === "reset") {
+          feed.usage.reset();
+          flush(feed);
+          rpc.notify("delta", { session: feed.id, kind: "reset" });
+          return;
+        }
+        usage(feed, feed.usage.delta(d.text));
+        if (d.kind === "tool_input") return;
+        if (feed.delta && feed.delta.kind !== d.kind) flush(feed);
+        feed.delta = { kind: d.kind, text: (feed.delta?.text ?? "") + d.text };
+        feed.timer ??= setTimeout(() => flush(feed), DELTA_FLUSH_MS);
+        return;
+      }
+      case "tool-progress":
+        return progress(feed, n.toolUseId, n.update);
+      case "hook-error":
+        return warn?.({ text: `[hook error] ${n.info.plugin} at ${n.info.point}: ${errorText(n.info.error)}`, style: "warn" });
+      case "warning":
+        return warn?.({ text: `[warning] ${n.code}`, style: "warn" });
+      default:
+        return;
+    }
+  };
+
+  const listen = (tab: Tab) => tab.s.subscribe((n: RuntimeNotice) => notice(tab, n, (text) => print(tab, text)));
+
   /** 工具的进度：有 renderer 的 progress 时由它换成一行；否则 { text } 形式的取最后一行 */
-  const progress = (tab: Tab, toolUseId: string, update: unknown) => {
-    const name = tab.items.toolName(toolUseId) ?? "?";
+  const progress = (feed: Feed, toolUseId: string, update: unknown) => {
+    const name = feed.items.toolName(toolUseId) ?? "?";
     let line: Text | undefined;
     try {
       const r = renderers.forTool(name)?.renderer;
@@ -221,7 +399,89 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     } catch {
       return;
     }
-    if (hasText(line)) rpc.notify("progress", { session: tab.s.id, toolUseId, line: clean(line) });
+    if (hasText(line)) rpc.notify("progress", { session: feed.id, toolUseId, line: clean(line) });
+  };
+
+  // ---------- 子 Agent 的对话（session/watch） ----------
+
+  const readLog = opts.sessions.history?.bind(opts.sessions);
+
+  /** 开着的会话（标签页）或被 watch 的子会话的对话项 */
+  const feedOf = (id: string): Feed | undefined => tabs.get(id) ?? watches.get(id);
+
+  /** 子会话开了：父会话里开它的那次调用带上 child */
+  children.onOpen = (id, child) => {
+    feedOf(child.parent)?.items.linkChild(child.eventId, id);
+  };
+  /** 子会话结束了：之后它不会再有通知 */
+  children.onClose = (id) => {
+    const w = watches.get(id);
+    if (!w) return;
+    flush(w);
+    w.off();
+    w.off = () => {};
+  };
+
+  /** 开始跟一个子会话：先订阅（还在跑的话），读日志建好状态，再接上读日志期间到的通知 */
+  const watch = async (id: string): Promise<Watch> => {
+    const live = children.get(id);
+    let ready = false;
+    // Items 留着这个对象本身：读完日志后在它上面把 live 改成 true
+    const options: ItemsOptions = {
+      cwd,
+      renderers,
+      live: false,
+      child: true,
+      warn: (m: string) => void process.stderr.write(`jade: ${m}\n`),
+      // 读日志时的图片不解码（那时的项不发，session/items 另算）；之后发出去的项再解，也包括读日志时放进来、后来更新的
+      lazy: true,
+      emit: (op, item) => ready && send(w, op, withThumbs(item)),
+    };
+    const w: Watch = {
+      id,
+      items: new Items(options),
+      delta: undefined,
+      timer: undefined,
+      usage: new UsageMeter(),
+      lastSeq: -1,
+      off: () => {},
+    };
+    const early: RuntimeNotice[] = [];
+    w.off = live ? live.subscribe((n) => (ready ? notice(w, n) : early.push(n))) : () => {};
+    watches.set(id, w);
+    try {
+      for (const e of await readLog!(id)) {
+        w.items.event(e);
+        w.lastSeq = e.seq;
+      }
+    } catch (e) {
+      w.off();
+      watches.delete(id);
+      throw e;
+    }
+    // 之后的是正在发生的：调用 renderer.before（例如按执行前的文件算 diff）
+    options.live = true;
+    ready = true;
+    for (const n of early) if (n.type !== "event" || n.event.seq > w.lastSeq) notice(w, n);
+    return w;
+  };
+
+  const unwatch = (id: string) => {
+    const w = watches.get(id);
+    if (!w) return;
+    flush(w);
+    w.off();
+    watches.delete(id);
+  };
+
+  /** session/items、item/details 的会话：开着的标签页，或者被 watch 的子会话 */
+  const sourceOf = (p: Record<string, unknown>): { feed: Feed; history: () => Promise<LogEvent[]>; child: boolean; session?: Session } => {
+    const id = str(p, "session");
+    const tab = tabs.get(id);
+    if (tab) return { feed: tab, history: () => tab.s.history(), child: false, session: tab.s };
+    const w = watches.get(id);
+    if (w && readLog) return { feed: w, history: () => readLog(id), child: true };
+    throw new RpcFailure(NO_SESSION, `no open or watched session ${id}`);
   };
 
   /** 标签页里的会话管理器，交给命令：/clear、/resume、/rewind 换掉这个标签页的会话 */
@@ -239,6 +499,10 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       ui.forget(prev.id);
       t.s = next;
       t.items = newItems(tab);
+      t.trace = undefined;
+      t.traceEarly = undefined;
+      t.usage = new UsageMeter();
+      t.lastSeq = next.state.lastSeq;
       t.off = listen(t);
       t.closed = false;
       tabs.set(next.id, t);
@@ -295,6 +559,9 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     let tab!: Tab;
     const get = () => tab;
     tab = {
+      get id() {
+        return tab.s.id;
+      },
       s,
       items: newItems(get),
       input: undefined as unknown as InputController,
@@ -303,7 +570,9 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       queued: [],
       delta: undefined,
       timer: undefined,
+      usage: new UsageMeter(),
       printed: 0,
+      lastSeq: s.state.lastSeq,
       closed: false,
     };
     tab.input = new InputController({
@@ -362,7 +631,43 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     return tab;
   };
 
-  async function handle(method: string, p: Record<string, unknown>, _signal: AbortSignal): Promise<unknown> {
+  /** 一个插件的设置：plugins/set、plugins/run 的 plugin 登记了的 */
+  const panelOf = (p: Record<string, unknown>) => {
+    const plugin = str(p, "plugin");
+    const found = settings?.list().find((x) => x.plugin === plugin);
+    if (!found) throw new RpcFailure(NOT_FOUND, `${plugin} has no settings`);
+    return found.panel;
+  };
+
+  /** plugins/list：每个插件（读不出清单的按目录名），有设置的带上标题、说明和现在的设置；一个插件的设置取不到时带上原因 */
+  async function pluginList() {
+    const panels = new Map((settings?.list() ?? []).map((x) => [x.plugin, x.panel]));
+    return Promise.all(
+      (services.jade?.plugins() ?? []).map(async (x) => {
+        const panel = x.id ? panels.get(x.id) : undefined;
+        let fields: Awaited<ReturnType<NonNullable<typeof panel>["fields"]>> | undefined;
+        let error: string | undefined;
+        if (panel) {
+          try {
+            fields = await panel.fields();
+          } catch (e) {
+            error = errorText(e);
+          }
+        }
+        return {
+          ...(x.id ? { id: x.id } : {}),
+          ...(x.version ? { version: x.version } : {}),
+          layer: x.layer,
+          dir: x.dir,
+          state: x.state,
+          ...(x.reason ? { reason: x.reason } : {}),
+          ...(panel ? { settings: { title: panel.title, ...(panel.description ? { description: panel.description } : {}), fields: fields ?? [], actions: panel.run !== undefined, ...(error ? { error } : {}) } } : {}),
+        };
+      }),
+    );
+  }
+
+  async function handle(method: string, p: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
     switch (method) {
       case "initialize": {
         if (initialized) throw new RpcFailure(BAD_PARAMS, "already initialized");
@@ -376,11 +681,62 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           cwd,
           home,
           ...(branch ? { branch } : {}),
-          ...(current ? { model: { kind: current.kind, model: current.model, contextWindow: current.contextWindow } } : {}),
-          services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined },
+          ...(current ? { model: modelInfo(current) } : {}),
+          ...(modes ? { mode: modes.current() } : {}),
+          services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined && opts.sessions.canDelete?.() !== false, models: models?.saveService !== undefined, activity: true, plugins: services.jade !== undefined },
         };
       }
 
+      case "workspaces/list": {
+        if (!index?.all) throw new RpcFailure(NOT_FOUND, "workspaces/list needs the jade/sessions plugin, which is not enabled");
+        const limit = typeof p.limit === "number" && p.limit > 0 ? Math.floor(p.limit) : WORKSPACE_SESSIONS;
+        // 侧栏点过某个目录的"更多"：那个目录按它自己的数目给（键是这里返回过的 cwd）
+        const limits = typeof p.limits === "object" && p.limits !== null ? (p.limits as Record<string, unknown>) : {};
+        const limitOf = (cwd: string) => {
+          const n = limits[cwd];
+          return typeof n === "number" && n > 0 ? Math.floor(n) : limit;
+        };
+        const workspaces = (await index.all()).map((w) => ({ cwd: w.cwd, sessions: w.sessions.slice(0, limitOf(w.cwd)), more: w.sessions.length > limitOf(w.cwd) }));
+        return { workspaces };
+      }
+      // 空白页的方块图：每天发了多少条消息（全部目录的）
+      case "activity":
+        return { days: await activity(home) };
+      // 设置里的"插件"页：每个插件的状态，登记了设置（settings@1）的带上它的设置
+      case "plugins/list":
+        return { plugins: await pluginList() };
+      case "plugins/set": {
+        const panel = panelOf(p);
+        const key = str(p, "key");
+        if (typeof p.value !== "boolean" && typeof p.value !== "string") throw new RpcFailure(BAD_PARAMS, `"value" must be a boolean or a string`);
+        try {
+          const message = await panel.set(key, p.value);
+          return { ...(message ? { message } : {}), fields: await panel.fields() };
+        } catch (e) {
+          throw new RpcFailure(PLUGIN_FAILED, errorText(e));
+        }
+      }
+      case "plugins/run": {
+        const panel = panelOf(p);
+        const plugin = str(p, "plugin");
+        const key = str(p, "key");
+        if (!panel.run) throw new RpcFailure(NOT_FOUND, `${plugin} has no actions`);
+        try {
+          const message = await panel.run(key, { signal, progress: (line) => rpc.notify("plugins/progress", { plugin, key, line: clean(line) }) });
+          return { ...(message ? { message } : {}), fields: await panel.fields() };
+        } catch (e) {
+          throw new RpcFailure(PLUGIN_FAILED, errorText(e));
+        }
+      }
+      // 删掉会话（侧栏）：日志连同子 Agent 的会话，删了恢复不了。开着的（这个 jade 的标签页里、别的 jade 里）不删，外壳先关掉自己开着的
+      case "session/delete": {
+        if (!opts.sessions.delete || opts.sessions.canDelete?.() === false) throw new RpcFailure(NOT_FOUND, "this jade cannot delete sessions");
+        const ids = p.sessions;
+        if (!Array.isArray(ids) || !ids.every((x) => typeof x === "string" && x)) throw new RpcFailure(BAD_PARAMS, '"sessions" must be a list of session ids');
+        const deleted = new Set((await opts.sessions.delete(ids as string[])).map((x) => x.toLowerCase()));
+        // 返回调用方给的写法；删不掉的（还开着）单列
+        return { deleted: (ids as string[]).filter((x) => deleted.has(x.toLowerCase())), kept: (ids as string[]).filter((x) => !deleted.has(x.toLowerCase())) };
+      }
       case "session/list": {
         if (!index) throw new RpcFailure(NOT_FOUND, "session/list needs the jade/sessions plugin, which is not enabled");
         const limit = typeof p.limit === "number" && p.limit > 0 ? Math.floor(p.limit) : undefined;
@@ -415,29 +771,116 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         await closeTab(tabOf(p));
         return {};
       }
+      case "session/watch": {
+        const id = str(p, "session");
+        if (tabs.has(id)) throw new RpcFailure(BAD_PARAMS, `${id} is open in a tab; session/watch is for sub-agents`);
+        if (!readLog) throw new RpcFailure(NOT_FOUND, "this jade cannot read another session's log");
+        if (!watches.has(id)) {
+          const w = await watch(id);
+          // 子会话刚开、日志还没写的时候也能看：之后的事件经订阅来
+          if (w.lastSeq < 0 && !children.get(id)) {
+            unwatch(id);
+            throw new RpcFailure(NO_SESSION, `no session ${id}`);
+          }
+        }
+        const limit = typeof p.limit === "number" && p.limit > 0 ? Math.min(Math.floor(p.limit), MAX_PAGE) : 100;
+        const { items } = itemsOf(await readLog(id), { cwd, renderers, child: true, warn: () => {} });
+        return { items: items.slice(-limit).map(withThumbs), more: items.length > limit };
+      }
+      case "session/unwatch": {
+        unwatch(str(p, "session"));
+        return {};
+      }
       case "session/items": {
-        const tab = tabOf(p);
+        const src = sourceOf(p);
         const limit = typeof p.limit === "number" && p.limit > 0 ? Math.min(Math.floor(p.limit), MAX_PAGE) : 100;
         const before = typeof p.before === "number" ? p.before : Infinity;
-        const { items } = itemsOf(await tab.s.history(), { cwd, renderers, warn: () => {} });
-        const older = items.filter((i) => "seq" in i && i.seq < before);
-        return { items: older.slice(-limit), more: older.length > limit };
+        const { items, details } = itemsOf(await src.history(), { cwd, renderers, child: src.child, warn: () => {} });
+        // system 项没有 seq，按它那次请求的 seq 算
+        const older = items.filter((i) => ("seq" in i ? i.seq : i.after) < before);
+        const page = older.slice(-limit).map(withThumbs);
+        // 子会话的改动算在父会话那一轮里，它自己的 turn 项不带
+        const s = src.session;
+        return { items: s ? await Promise.all(page.map(async (i) => withWrittenItem(s, await withChanges(s, details, i)))) : page, more: older.length > limit };
+      }
+      case "session/trace": {
+        const src = sourceOf(p);
+        const feed = src.feed;
+        if (!feed.trace) {
+          if (feed.traceEarly) throw new RpcFailure(BAD_PARAMS, "session/trace is already being read for this session");
+          const early: LogEvent[] = (feed.traceEarly = []);
+          try {
+            const events = await src.history();
+            const t = traceOf(events);
+            const last = events.at(-1)?.seq ?? -1;
+            for (const e of early) if (e.seq > last) t.add(e);
+            feed.trace = t;
+          } finally {
+            feed.traceEarly = undefined;
+          }
+        }
+        const steps = feed.trace.steps;
+        return { steps: steps.slice(-MAX_TRACE), more: steps.length > MAX_TRACE };
+      }
+      case "trace/details": {
+        const src = sourceOf(p);
+        const id = str(p, "id");
+        const found = src.feed.trace?.details(id) ?? traceOf(await src.history()).details(id);
+        if (found === undefined) throw new RpcFailure(NO_DETAILS, `no step ${id}`);
+        return found;
       }
       case "item/details": {
-        const tab = tabOf(p);
+        const src = sourceOf(p);
         const id = str(p, "id");
-        let details = tab.items.details(id);
         // 丢了（或者是恢复之前的）：从日志重新算
-        if (details === undefined) details = itemsOf(await tab.s.history(), { cwd, renderers, warn: () => {} }).details.details(id);
-        if (details === undefined) throw new RpcFailure(NO_DETAILS, `no details for ${id}`);
-        return { details: clip(details) };
+        const live = src.feed.items.details(id);
+        let found = live ?? itemsOf(await src.history(), { cwd, renderers, child: src.child, warn: () => {} }).details.details(id);
+        // 结果里的图片：原图不记着，从日志重新算这一项
+        if (found?.images) found = itemsOf(await src.history(), { cwd, renderers, child: src.child, warn: () => {}, originals: true }).details.details(id) ?? found;
+        if (found) found = withThumbs(found);
+        // 从日志重新算的完整卡片代替对话项里的，也补上 diff（同 session/items）
+        if (!live && found?.card && src.session) found = { ...found, card: await withWritten(src.session, id, found.card) };
+        if (found === undefined) throw new RpcFailure(NO_DETAILS, `no details for ${id}`);
+        return { ...(found.details !== undefined ? { details: clip(found.details) } : {}), ...(found.card ? { card: clipCard(found.card) } : {}) };
+      }
+
+      case "turn/diff": {
+        const tab = tabOf(p);
+        const turn = str(p, "turn");
+        if (!undo?.changes || !undo.diff) throw new RpcFailure(NOT_FOUND, "turn/diff needs the jade/undo plugin, which is not enabled");
+        const only = p.path === undefined ? undefined : str(p, "path");
+        // 标签页的对话项只认识打开之后的轮次：更早的从日志重新算
+        let items = tab.items;
+        if (!items.turnCalls(turn)) items = itemsOf(await tab.s.history(), { cwd, renderers, warn: () => {} }).details;
+        const calls = items.turnCalls(turn);
+        const changes = (await changesOf(tab.s, items, turn))?.changes?.filter((f) => only === undefined || f.path === only) ?? [];
+        if (!calls || changes.length === 0) throw new RpcFailure(NO_CHANGES, only === undefined ? `turn ${turn} changed no files` : `turn ${turn} did not change ${only}`);
+        const ids = calls.map((c) => c.toolUseId);
+        const files = [];
+        for (const f of changes) {
+          const d = await undo.diff(tab.s.id, ids, f.path);
+          if (!d) continue;
+          if (d.before?.includes("\0") || d.after?.includes("\0")) {
+            files.push({ ...f, binary: true });
+            continue;
+          }
+          const patch = unifiedPatch(diffLines(d.before ?? "", d.after ?? ""), Infinity);
+          files.push(patch.length > MAX_PATCH ? { ...f, tooLarge: true } : { ...f, patch });
+        }
+        return { files };
       }
 
       case "session/submit": {
         const tab = tabOf(p);
-        if (typeof p.text !== "string" || !p.text.trim()) throw new RpcFailure(BAD_PARAMS, `"text" must be a non-empty string`);
+        const images = imagesOf(p.images);
+        if (typeof p.text !== "string" || (!p.text.trim() && images.length === 0)) throw new RpcFailure(BAD_PARAMS, `"text" must be a non-empty string`);
+        if (images.length > 0 && models?.current()?.vision !== true) throw new RpcFailure(NO_IMAGES, "the current model cannot see images");
         if (tab.s.state.held) throw new RpcFailure(HELD, "the plugins changed since this session was last used; answer session/plugins first");
-        return { as: tab.input.submit(p.text) };
+        try {
+          return { as: tab.input.submit(p.text, images) };
+        } catch (e) {
+          throw new RpcFailure(NO_IMAGES, errorText(e));
+        }
       }
       case "session/abort": {
         tabOf(p).input.interrupt();
@@ -454,7 +897,8 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       }
 
       case "commands/list":
-        return commands.list();
+        // 窗口自己有的不列（侧栏的会话、新会话按钮、模型选择、权限模式）；打出来照样能用
+        return commands.list().filter((c) => !WINDOW_HAS.has(c.name));
       case "completions/list":
         return (completions?.list() ?? []).map(({ completion: c }) => ({ trigger: c.trigger, label: c.label, ...(c.hint ? { hint: c.hint } : {}) }));
       case "completions/candidates": {
@@ -484,6 +928,81 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         if (output === undefined) throw new RpcFailure(NO_DETAILS, `no job ${p.job}`);
         return { output };
       }
+
+      // 模型是整个进程（工作区）共用的配置
+      case "model/options": {
+        if (!models) throw new RpcFailure(NOT_FOUND, "model/options needs the jade/models plugin, which is not enabled");
+        // list() 要联网：外壳打开选择器时才取
+        const [saved, available, groups] = await Promise.all([models.saved?.().catch(() => []) ?? [], models.list().catch(() => []), models.catalog?.().catch(() => undefined)]);
+        const current = models.current();
+        return { ...(current ? { current: current.model } : {}), saved, available, ...(groups ? { groups } : {}) };
+      }
+      // 换成保存过的模型、改它的思考力度：不问人，整个进程共用（和 mode/set 一样不用 session）
+      case "model/choose": {
+        if (!models?.choose || !models.setEffort) throw new RpcFailure(NOT_FOUND, "model/choose needs a jade/models that can choose models");
+        const group = str(p, "group");
+        const name = str(p, "name");
+        if (p.effort !== undefined && p.effort !== null && typeof p.effort !== "string") throw new RpcFailure(BAD_PARAMS, `"effort" must be a string or null`);
+        try {
+          await models.choose(group, name);
+          if (p.effort !== undefined) await models.setEffort(group, name, p.effort ?? undefined);
+        } catch (e) {
+          throw new RpcFailure(MODEL_FAILED, e instanceof Error ? e.message : String(e));
+        }
+        return {};
+      }
+      // 设置里的"模型"页（desktop.md 5.3）：保存过的服务，加、改、删，问服务要模型列表；密钥只进不出
+      case "model/services": {
+        if (!models?.services) throw new RpcFailure(NOT_FOUND, "model/services needs a jade/models that can list its services");
+        return { services: await models.services() };
+      }
+      case "model/save": {
+        if (!models?.saveService) throw new RpcFailure(NOT_FOUND, "model/save needs a jade/models that can save services");
+        const edit = serviceEdit(p.service);
+        try {
+          return { id: await models.saveService(edit) };
+        } catch (e) {
+          throw new RpcFailure(MODEL_FAILED, reason(e));
+        }
+      }
+      case "model/forget": {
+        if (!models?.deleteService) throw new RpcFailure(NOT_FOUND, "model/forget needs a jade/models that can delete services");
+        try {
+          await models.deleteService(str(p, "id"));
+        } catch (e) {
+          throw new RpcFailure(MODEL_FAILED, reason(e));
+        }
+        return {};
+      }
+      case "model/fetch": {
+        if (!models?.fetchModelList) throw new RpcFailure(NOT_FOUND, "model/fetch needs a jade/models that can fetch model lists");
+        const { models: _none, ...service } = serviceEdit({ ...(p.service as object), models: [] });
+        try {
+          return { models: await models.fetchModelList(service) };
+        } catch (e) {
+          throw new RpcFailure(MODEL_FAILED, reason(e));
+        }
+      }
+      case "model/use": {
+        const tab = tabOf(p);
+        if (!commands.get("model")) throw new RpcFailure(NOT_FOUND, "there is no /model command");
+        const name = p.name === undefined ? "" : str(p, "name").trim();
+        // 和在这个标签页里打 /model 一样：没配过的模型经 ui/select、ui/input 问服务和密钥
+        tab.input.submit(name ? `/model ${name}` : "/model");
+        return {};
+      }
+      // 权限模式也是整个进程共用的（jade/modes 记在 approval@1 上）
+      case "mode/list": {
+        if (!modes) throw new RpcFailure(NOT_FOUND, "mode/list needs the jade/modes plugin, which is not enabled");
+        return { current: modes.current(), modes: modes.list() };
+      }
+      case "mode/set": {
+        if (!modes) throw new RpcFailure(NOT_FOUND, "mode/set needs the jade/modes plugin, which is not enabled");
+        const mode = str(p, "mode");
+        if (!modes.list().some((m) => m.name === mode)) throw new RpcFailure(BAD_PARAMS, `unknown mode ${mode}`);
+        modes.set(mode);
+        return {};
+      }
       default:
         throw new RpcFailure(NOT_FOUND, `unknown method ${method}`);
     }
@@ -491,8 +1010,9 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
 
   const offModel = models?.subscribe?.(() => {
     const c = models.current();
-    rpc.notify("model", c ? { model: { kind: c.kind, model: c.model, contextWindow: c.contextWindow } } : {});
+    rpc.notify("model", c ? { model: modelInfo(c) } : {});
   });
+  const offMode = modes?.subscribe((mode) => rpc.notify("mode", { mode }));
 
   let interrupted = false;
   const ended = new Promise<void>((resolve) => {
@@ -517,6 +1037,9 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     rpc.close(new Error("the desktop app closed the connection"));
     ui.detach();
     offModel?.();
+    offMode?.();
+    children.onOpen = children.onClose = undefined;
+    for (const id of [...watches.keys()]) unwatch(id);
     for (const tab of [...tabs.values()]) await closeTab(tab).catch(() => {});
   } finally {
     console.log = saved.log;
@@ -546,6 +1069,21 @@ function clip(t: Text): Text {
   };
   const out = walk(t);
   return cut ? [out, { text: `\n… cut at ${MAX_DETAILS} characters`, style: "dim" }] : out;
+}
+
+/** 完整的卡片里的长文字（代码、diff、命令输出、markdown）合起来最多 MAX_DETAILS 个字符；图片不截 */
+function clipCard(card: CardBlock[]): CardBlock[] {
+  let left = MAX_DETAILS;
+  const note = `\n… cut at ${MAX_DETAILS} characters`;
+  return card.map((b) => {
+    if (b.type === "text") return { ...b, text: clip(b.text) };
+    const field = b.type === "diff" ? "patch" : b.type === "terminal" ? "output" : b.type === "code" || b.type === "markdown" ? "text" : undefined;
+    if (!field) return b;
+    const s = String((b as Record<string, unknown>)[field] ?? "");
+    const kept = s.slice(0, Math.max(0, left));
+    left -= kept.length;
+    return { ...b, [field]: kept.length < s.length ? kept + note : kept };
+  });
 }
 
 /** 当前分支；不在仓库里或没有 git 时 undefined */

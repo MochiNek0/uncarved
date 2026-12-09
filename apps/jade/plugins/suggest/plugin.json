@@ -4,7 +4,7 @@
   "api": "^1",
   "entry": "./index.ts",
   "requires": ["models@1"],
-  "optional": ["ui@1", "commands@1"],
+  "optional": ["ui@1", "commands@1", "settings@1"],
   "config": {
     "enabled": {
       "default": false,

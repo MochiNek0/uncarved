@@ -17,6 +17,8 @@ export interface Checkpoint {
   before: string | null;
   /** 写入后内容的 sha256，撤销前用来判断文件之后有没有被改过 */
   afterHash: string;
+  /** 写入后的内容（null 是写完文件不在了）：桌面版这一轮的 diff 用，文件之后又被改过也算得对。旧的快照没有 */
+  after?: string | null;
   /** 写入完成的时间（毫秒，带小数），决定撤销顺序 */
   at: number;
   /** 子 Agent（子会话）写的：根会话里打开它的那次工具调用（例如 task）。/undo 按它找到是哪一轮 */

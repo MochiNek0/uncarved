@@ -53,9 +53,10 @@ export type RetriedResponse = ModelResponse & { retries?: RetryRecord[] };
 
 /**
  * withRetry 的 complete 比内核的 Provider 多收两个可选的回调，就是 models@1 的 complete 的 onWait、onSend
- * （见 jade-api 的 Models.complete）：请求开始等待（限速排队、重试前的等待）、真正发出时告诉调用方
+ * （见 jade-api 的 Models.complete）：请求开始等待（限速排队、重试前的等待）、真正发出时告诉调用方；
+ * 还有 retries：这一次最多重试几次，不设时用 RetryOptions 的
  */
-export type RetryCallOptions = Parameters<Provider["complete"]>[1] & { onWait?: () => void; onSend?: () => void };
+export type RetryCallOptions = Parameters<Provider["complete"]>[1] & { onWait?: () => void; onSend?: () => void; retries?: number };
 
 /** withRetry 包出来的 Provider：仍然是内核的 Provider（多出的参数都可选），models@1 经它把 onWait、onSend 传下来 */
 export interface RetryingProvider extends Provider {
@@ -64,13 +65,13 @@ export interface RetryingProvider extends Provider {
 
 export function withRetry(inner: Provider, opts: RetryOptions = {}): RetryingProvider {
   const delays = opts.delaysMs ?? RETRY_DELAYS_MS;
-  const retries = opts.retries ?? delays.length;
+  const defaultRetries = opts.retries ?? delays.length;
   const max = opts.maxDelayMs ?? MAX_RETRY_DELAY_MS;
   const random = opts.random ?? Math.random;
   return {
     id: `retry(${inner.id})`,
     async complete(request: ModelRequest, options: RetryCallOptions): Promise<RetriedResponse> {
-      const { onWait, onSend, ...forwarded } = options;
+      const { onWait, onSend, retries = defaultRetries, ...forwarded } = options;
       const failures: RetryRecord[] = [];
       for (let attempt = 1; ; attempt++) {
         let streamed = false;
@@ -351,6 +352,17 @@ export function visionFromEnv(env: Env = process.env): boolean {
 }
 
 /**
+ * JADE_VIDEO：模型能不能直接看视频（read_file 读到的视频按 video_url 原样发给它）。只对 OpenAI 兼容服务有效：
+ * Claude 和 OpenAI Responses 不收视频，总是算不能看。不设时算不能看：不支持的服务收到视频会拒绝整个请求。
+ * 不能看时 read_file 在本地用 ffmpeg 抽帧，发的是带时间的图片
+ */
+export function videoFromEnv(env: Env = process.env): boolean {
+  const text = env.JADE_VIDEO?.trim().toLowerCase();
+  if (text && !["1", "true", "on", "yes", "0", "false", "off", "no"].includes(text)) throw new Error(`JADE_VIDEO must be on or off, got ${JSON.stringify(env.JADE_VIDEO)}`);
+  return providerKind(env) === "openai-compat" && ["1", "true", "on", "yes"].includes(text ?? "");
+}
+
+/**
  * JADE_PDF：模型能不能直接读 PDF（工具和 @ 引用读到的 PDF 作为文件发给模型）。只对 Claude 有效：
  * OpenAI 的两个 provider 不在工具结果里发 PDF，总是算不能读。不设时只有 Anthropic 官方地址算能读：
  * 中转站多半不认 document 块，整个请求返回 400，而它一直留在历史里。不能读时工具在本地把 PDF 转成文字
@@ -448,6 +460,7 @@ export function providerInfo(env: Env = process.env): ProviderInfo {
  * JADE_IDLE_TIMEOUT 是等模型服务回数据的时限，见 idleTimeoutFromEnv
  * JADE_VISION 是模型能不能看图片，见 visionFromEnv
  * JADE_PDF 是模型能不能直接读 PDF，见 pdfFromEnv；Claude 不能读时 document 块换成一行说明
+ * JADE_VIDEO 是模型能不能直接看视频，见 videoFromEnv（不能看的在 images.ts 里发出前换成说明）
  * JADE_FALLBACKS 是 Claude 被安全策略拒绝时要不要服务端换模型重试，见 fallbacksFromEnv
  * JADE_THINKING 是 Anthropic 格式的请求里带不带 thinking，见 thinkingFromEnv
  * 用到时才导入 provider（经 ./vendor.ts，构建后连同 SDK 是一个文件）：不在启动时加载。
@@ -463,6 +476,8 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
   const idleTimeoutMs = idleTimeoutFromEnv(env);
   const toolResultImages = visionFromEnv(env);
   const documents = pdfFromEnv(env);
+  // 写错时在这里就报错
+  videoFromEnv(env);
   if (kind === "openai") {
     if (!env.OPENAI_API_KEY) throw new Error("OPENAI_API_KEY is required for the openai provider");
     const { openaiResponsesProvider } = await import("./vendor.ts");
