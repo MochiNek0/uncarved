@@ -428,7 +428,10 @@ describe("jade/undo keeps its checkpoints small", () => {
     await (await w.restart()).close();
     expect(existsSync(path.join(w.home, "checkpoints", "gone"))).toBe(true);
     await rm(path.join(w.home, "state", "checkpoints-pruned"));
-    await (await w.restart()).close();
+    // 整理在后台跑，关掉宿主就停下：等它做完再关
+    const h = await w.restart();
+    for (let i = 0; i < 200 && existsSync(path.join(w.home, "checkpoints", "gone")); i++) await Bun.sleep(10);
+    await h.close();
     expect(existsSync(path.join(w.home, "checkpoints", "gone"))).toBe(false);
     expect(existsSync(path.join(w.home, "checkpoints", "kept"))).toBe(true);
   });
