@@ -87,4 +87,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(jq -r .version apps/desktop/src-tauri/tauri.conf.json)
-          gh release create "desktop-v$version" dist/*             --target "$GITHUB_SHA"             --prerelease             --title "Jade desktop $version (beta)"             --notes "Jade desktop $version, an internal beta. The installers are not signed. The app needs jade on PATH: npm install -g @uncarved/jade"
+          # Linux 的产物带着 deb/、rpm/、appimage/ 子目录下载下来，gh 传不了目录：取出所有文件
+          mapfile -t files < <(find dist -type f)
+          printf '%s\n' "${files[@]}"
+          gh release create "desktop-v$version" "${files[@]}"            --target "$GITHUB_SHA"             --prerelease             --title "Jade desktop $version (beta)"             --notes "Jade desktop $version, an internal beta. The installers are not signed. The app needs jade on PATH: npm install -g @uncarved/jade"
