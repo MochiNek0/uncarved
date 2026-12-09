@@ -3,7 +3,7 @@
 // 子会话（子 Agent）的问题换成它的顶层会话；标题前标上子 Agent 的名字、整个进程排成一队是核心做的（session.ts 的 #childUI）。
 
 import { format } from "node:util";
-import type { Caller, Job, JobRequest, SessionUI, StatusSegment, Text, UI } from "@uncarved/jade-api";
+import type { AskRequest, Caller, Job, JobRequest, SessionUI, StatusSegment, Text, UI } from "@uncarved/jade-api";
 import type { Rpc } from "@uncarved/jade-api/rpc";
 import { clean } from "./items.ts";
 
@@ -40,6 +40,8 @@ const plain = (t: Text): string => {
 
 export class DesktopUI {
   #rpc: Rpc | undefined;
+  /** 外壳在 initialize 里说它认识的请求（features），例如 ui/ask */
+  #features = new Set<string>();
   #early: [string, unknown][] = [];
   #closed = false;
   /** 子会话 → 父会话（desktop 插件在自己的 session() 里记下） */
@@ -53,8 +55,9 @@ export class DesktopUI {
   readonly #waiting = new Map<string, number>();
 
   /** 外壳握手之后开始发；之前的提示攒着，这时一起发 */
-  attach(rpc: Rpc): void {
+  attach(rpc: Rpc, features: readonly string[] = []): void {
     this.#rpc = rpc;
+    this.#features = new Set(features);
     for (const [method, params] of this.#early.splice(0)) rpc.notify(method, params);
   }
 
@@ -192,6 +195,10 @@ export class DesktopUI {
           answered();
         }
       },
+      // 外壳认识 ui/ask 才有：没有时 jade/ask 改用 select、input 一个个问
+      get ask() {
+        return ui.#rpc && ui.#features.has("ui/ask") ? (req: AskRequest, signal?: AbortSignal) => ui.#askAll(session(), req, signal) : undefined;
+      },
       copy: (text) => {
         if (!this.#rpc) return false;
         this.#notify("copy", { text: String(text) });
@@ -201,6 +208,27 @@ export class DesktopUI {
       job: (req) => ui.#job(req),
       conceal: () => ui.#conceal(),
     };
+  }
+
+  /** ui/ask：几个问题一起交给外壳，等每个问题的回答；跳过、外壳回了不对的东西时 undefined */
+  async #askAll(session: string | undefined, req: AskRequest, signal?: AbortSignal): Promise<string[] | undefined> {
+    const rpc = this.#rpc;
+    if (!rpc || signal?.aborted || !req.questions.length) return undefined;
+    const questions = req.questions.map((q) => ({
+      question: String(q.question),
+      ...(q.header ? { header: String(q.header) } : {}),
+      options: q.options.map((o) => ({ label: String(o.label), ...(o.description ? { description: String(o.description) } : {}) })),
+    }));
+    const answered = this.#ask(session);
+    try {
+      const r = (await rpc.request("ui/ask", { ...(session === undefined ? {} : { session }), ...(req.from ? { from: String(req.from) } : {}), questions }, signal)) as { answers?: unknown } | null;
+      const a = r?.answers;
+      return Array.isArray(a) && a.length === questions.length && a.every((x) => typeof x === "string") ? (a as string[]) : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      answered();
+    }
   }
 
   #sessionUI(session: string, plugin: string): SessionUI {

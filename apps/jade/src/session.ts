@@ -884,6 +884,13 @@ export class Sessions implements SessionManager {
           return (req: Parameters<UI["input"]>[0], signal?: AbortSignal) =>
             queued(() => (signal?.aborted ? Promise.resolve(undefined) : target.input({ ...req, title: `[${name}] ${req.title}` }, signal)));
         }
+        if (prop === "ask") {
+          // 前端可能按连没连上外壳决定有没有 ask：每次读的时候看
+          const ask = Reflect.get(target, "ask") as UI["ask"];
+          if (!ask) return undefined;
+          return (req: Parameters<NonNullable<UI["ask"]>>[0], signal?: AbortSignal) =>
+            queued(() => (signal?.aborted ? Promise.resolve(undefined) : ask.call(target, { ...req, from: req.from ?? name }, signal)));
+        }
         const v = Reflect.get(target, prop);
         return typeof v === "function" ? v.bind(target) : v;
       },

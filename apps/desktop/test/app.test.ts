@@ -205,6 +205,32 @@ test("a message runs through the window's state: the approval is a dialog, the w
   app.shutdown();
 }, 60_000);
 
+test("ask_user's questions come together as one ui/ask, shown in the session, and the answers go back to the model", async () => {
+  const questions = [
+    { question: "Which database?", header: "Database", options: [{ label: "SQLite", description: "one file" }, { label: "Postgres" }] },
+    { question: "Which cache?", options: [{ label: "None" }, { label: "Redis" }] },
+  ];
+  const { cwd, spawn } = await setup([{ tool: { name: "ask_user", input: { questions } } }, { say: "noted" }]);
+  const app = createApp(spawn, { client: { name: "test", version: "0" } });
+  await app.addFolder(cwd);
+  await app.submit("set it up");
+  const id = app.state.current!;
+  await until(() => app.state.dialogs.length > 0, "the questions");
+  const d = app.state.dialogs[0]!;
+  expect(d).toMatchObject({ session: id, kind: "ask", params: { session: id, questions } });
+  await until(() => app.state.sessions[id]?.attention, "attention");
+  app.answer(d.key, ["Postgres", "a queue"]);
+  const s = () => app.state.sessions[id]!;
+  await until(() => s().items.some((i) => i.kind === "turn"), "the end of the turn");
+  expect(app.state.dialogs).toEqual([]);
+  expect(s().attention).toBe(false);
+  const tool = s().items.find((i) => i.kind === "tool") as { name: string; state: string; result?: unknown } | undefined;
+  expect(tool).toMatchObject({ name: "ask_user", state: "done" });
+  expect(JSON.stringify(tool)).toContain("Postgres · a queue");
+  // 对话里画成用户那一边的问答气泡
+  expect(tool).toMatchObject({ card: [{ type: "answers", answers: [{ question: "Which database?", header: "Database", answer: "Postgres" }, { question: "Which cache?", answer: "a queue" }] }] });
+});
+
 test("each folder has its own jade; the sidebar comes from the session index; an idle folder's jade stops; folders are remembered", async () => {
   const { cwd: a, spawn, folder } = await setup([{ say: "hello" }]);
   const b = await folder();
@@ -303,7 +329,7 @@ test("deleting a session or a folder asks first, closes what is open and removes
   // 取消：什么都不删
   const cancelled = app.deleteSession(ws, first);
   await until(() => app.state.dialogs.length, "the question");
-  expect(app.state.dialogs[0]!.params.title).toContain("first");
+  expect((app.state.dialogs[0]!.params as { title: string }).title).toContain("first");
   app.answer(app.state.dialogs[0]!.key, "cancel");
   await cancelled;
   expect(await readFile(log(first), "utf8")).toContain("session.started");

@@ -672,7 +672,8 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       case "initialize": {
         if (initialized) throw new RpcFailure(BAD_PARAMS, "already initialized");
         initialized = true;
-        ui.attach(rpc);
+        // features：外壳认识的可选请求（现在只有 ui/ask）。旧外壳不发，jade 照旧只用 ui/select、ui/input
+        ui.attach(rpc, Array.isArray(p.features) ? p.features.filter((f): f is string => typeof f === "string") : []);
         const current = models?.current();
         const branch = await gitBranch(cwd);
         return {

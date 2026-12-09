@@ -1,7 +1,7 @@
 // 外壳的状态：普通的对象，加上把 jade 的通知落进去的函数（desktop.md 第 6 节）。
 // 这些函数直接改传进来的对象，界面用 Solid 的 produce 调它们；测试直接拿普通对象测，不用窗口。
 
-import type { CardBlock, FileChange, InitializeResult, InputParams, Item, ModelInfo, SelectParams, SessionSummary, StatusSegment, Step, StepDetails, Text } from "./protocol.ts";
+import type { AskParams, CardBlock, FileChange, InitializeResult, InputParams, Item, ModelInfo, SelectParams, SessionSummary, StatusSegment, Step, StepDetails, Text } from "./protocol.ts";
 
 /** 一个会话最多留这么多项，更早的丢掉，往上翻时再用 session/items 取（desktop.md 第 9 节） */
 export const MAX_ITEMS = 500;
@@ -91,7 +91,17 @@ export function putSteps(t: TraceState, steps: Step[]): void {
  * confirm：窗口自己问的确认（例如删除前）：第一个选项是要做的事（危险的，红色），标着 current 的是取消（默认）；
  * 说明是普通文字，不是 jade 发来的终端文本
  */
-export type Dialog = { key: number; ws?: string; session?: string; confirm?: boolean } & ({ kind: "select"; params: SelectParams } | { kind: "input"; params: InputParams });
+export type Dialog = { key: number; ws?: string; session?: string; confirm?: boolean } & (
+  | { kind: "select"; params: SelectParams }
+  | { kind: "input"; params: InputParams }
+  | { kind: "ask"; params: AskParams }
+);
+
+/**
+ * 现在该显示的对话框：不属于任何会话的，或者属于正在看的会话的，最早的那个（同一个会话一次只显示一个，后来的排队）。
+ * 是 ask_user 的问题（kind ask）而且它的会话开着时，问题显示在输入框的位置，不是盖在窗口上
+ */
+export const shownDialog = (a: AppState): Dialog | undefined => a.dialogs.find((d) => d.session === undefined || d.session === a.current || !a.sessions[d.session]);
 
 export interface Toast {
   key: number;

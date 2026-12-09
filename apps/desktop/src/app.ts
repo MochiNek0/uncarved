@@ -8,7 +8,7 @@ import { batch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
-import { type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
+import { type AskParams, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
 import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
 
 const m = messages(
@@ -140,7 +140,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /** 工作区闲下来的时间：到 idleMs 就结束它的 jade */
   const idleSince = new Map<string, number>();
   /** 对话框的 key → 回答它 */
-  const answers = new Map<number, (value?: string) => void>();
+  const answers = new Map<number, (value?: string | string[]) => void>();
   let dialogKey = 0;
   let toastKey = 1_000_000;
   /** 侧栏里点过"更多"的工作区要列多少个会话（工作区键 → 数目）；别的列 LISTED 个 */
@@ -166,6 +166,22 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         const p = params as SelectParams & InputParams;
         return ask(ws, method === "ui/select" ? "select" : "input", p, signal).then((value) => (value === undefined ? {} : { value }));
       }
+      // ask_user 的几个问题：显示在那个会话的输入框的位置，一起回答
+      if (method === "ui/ask") {
+        const p = params as AskParams;
+        if (!Array.isArray(p?.questions) || !p.questions.length) return Promise.resolve({});
+        return new Promise((resolve) => {
+          const key = ++dialogKey;
+          const finish = (value?: string | string[]) => {
+            if (!answers.delete(key)) return;
+            update((a) => void (a.dialogs = a.dialogs.filter((d) => d.key !== key)));
+            resolve(Array.isArray(value) ? { answers: value } : {});
+          };
+          answers.set(key, finish);
+          update((a) => void a.dialogs.push({ key, ws, session: p.session, kind: "ask", params: p }));
+          signal?.addEventListener("abort", () => finish(), { once: true });
+        });
+      }
       if (method === "copy") {
         void navigator.clipboard?.writeText((params as { text: string }).text).catch(() => {});
         return undefined;
@@ -180,10 +196,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   function ask(ws: string, kind: "select" | "input", p: SelectParams & InputParams, signal?: AbortSignal, confirm = false): Promise<string | undefined> {
     return new Promise((resolve) => {
       const key = ++dialogKey;
-      const finish = (value?: string) => {
+      const finish = (value?: string | string[]) => {
         if (!answers.delete(key)) return;
         update((a) => void (a.dialogs = a.dialogs.filter((d) => d.key !== key)));
-        resolve(value);
+        resolve(typeof value === "string" ? value : undefined);
       };
       answers.set(key, finish);
       const base = { key, ws, session: p.session, ...(confirm ? { confirm } : {}) };
@@ -265,7 +281,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     });
     let info: InitializeResult;
     try {
-      info = (await c.request("initialize", { protocol: PROTOCOL, client })) as InitializeResult;
+      // features：外壳认识的可选请求，jade 据此决定用不用它们
+      info = (await c.request("initialize", { protocol: PROTOCOL, client, features: ["ui/ask"] })) as InitializeResult;
       if (info.protocol !== PROTOCOL) {
         c.close();
         return fail(m().protocolMismatch(info.jade, info.protocol, PROTOCOL));
@@ -594,7 +611,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       answers.set(key, (value) => {
         answers.delete(key);
         update((a) => void (a.dialogs = a.dialogs.filter((d) => d.key !== key)));
-        resolve(value);
+        resolve(typeof value === "string" ? value : undefined);
       });
       update((a) => void a.dialogs.push({ key, ws, session: params.session, kind: "select", params }));
     });
@@ -940,7 +957,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
   }
 
-  const answer = (key: number, value?: string) => answers.get(key)?.(value);
+  /** 回答一个对话框：选项的 value、输入的文字，或者 ask_user 每个问题的回答；不给就是取消 */
+  const answer = (key: number, value?: string | string[]) => answers.get(key)?.(value);
   const dismiss = (key: number) => update((a) => void (a.toasts = a.toasts.filter((t) => t.key !== key)));
 
   /** 闲着的工作区：没有会话开着、没有对话框在等。闲够 idleMs 就结束它的 jade */

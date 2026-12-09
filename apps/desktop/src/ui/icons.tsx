@@ -13,6 +13,7 @@ import Check from "lucide-solid/icons/check";
 import ChevronDown from "lucide-solid/icons/chevron-down";
 import ChevronLeft from "lucide-solid/icons/chevron-left";
 import ChevronRight from "lucide-solid/icons/chevron-right";
+import ChevronUp from "lucide-solid/icons/chevron-up";
 import CircleAlert from "lucide-solid/icons/circle-exclamation-point";
 import CircleQuestionMark from "lucide-solid/icons/circle-question-mark";
 import CircleX from "lucide-solid/icons/circle-x";
@@ -36,6 +37,7 @@ import FileDiff from "lucide-solid/icons/file-diff";
 import PanelLeft from "lucide-solid/icons/panel-left";
 import PanelRight from "lucide-solid/icons/panel-right";
 import Paperclip from "lucide-solid/icons/paperclip";
+import Pencil from "lucide-solid/icons/pencil";
 import Plus from "lucide-solid/icons/plus";
 import Puzzle from "lucide-solid/icons/puzzle";
 import WrapText from "lucide-solid/icons/text-wrap";
@@ -101,6 +103,8 @@ export const I = {
   error: make(CircleX),
   event: make(Puzzle),
   expanded: make(ChevronDown),
+  up: make(ChevronUp),
+  pencil: make(Pencil),
   file: make(FileText),
   folderAdd: make(FolderPlus),
   info: make(Info),

@@ -64,6 +64,38 @@ describe("ask_user", () => {
     expect(asked).toEqual(["Which database?", "input: Which database?", "Which database?", "input: Which database?"]);
   });
 
+  test("a frontend that can ask everything at once gets all the questions in one call", async () => {
+    const seen: unknown[] = [];
+    const { ui, asked } = fakeUi([]);
+    ui.ask = async (r) => (seen.push(r), ["Postgres", "  "]);
+    const r = await askUserTool(askVia(ui)).execute(
+      { questions: [{ header: "  Database ", ...q("Which database?", "SQLite", "Postgres") }, { label: "ignored", ...q("Which cache?", "None", "Redis") }] },
+      ctx(),
+    );
+    // 空的回答是用户跳过了这一题；select、input 一个都没用
+    expect(r.content).toBe("Q: Which database?\nA: Postgres\n\nQ: Which cache?\nA: (skipped by the user)");
+    // 桌面版的气泡：对上 header，跳过的没有 answer
+    expect(askRenderer.result!({ toolUseId: "t", input: { questions: [{ header: "Database", ...q("Which database?", "a", "b") }, q("Which cache?", "a", "b")] }, text: r.content as string, isError: false })).toMatchObject({
+      line: "Postgres · (skipped)",
+      card: [{ type: "answers", answers: [{ question: "Which database?", header: "Database", answer: "Postgres" }, { question: "Which cache?" }] }],
+    });
+    expect(asked).toEqual([]);
+    expect(seen).toEqual([
+      {
+        questions: [
+          { question: "Which database?", header: "Database", options: [{ label: "SQLite" }, { label: "Postgres" }] },
+          { question: "Which cache?", options: [{ label: "None" }, { label: "Redis" }] },
+        ],
+      },
+    ]);
+  });
+
+  test("skipping the questions in a frontend that asks them together dismisses them", async () => {
+    const { ui } = fakeUi([]);
+    ui.ask = async () => undefined;
+    expect((await askUserTool(askVia(ui)).execute({ questions: [q("Go?", "yes", "no")] }, ctx())).content).toBe(DISMISSED);
+  });
+
   test("checks the number of questions and options", async () => {
     const tool = askUserTool(async () => ["x"]);
     expect((await tool.execute({ questions: [] }, ctx())).isError).toBe(true);
@@ -88,7 +120,7 @@ describe("ask_user", () => {
     expect(askRenderer.summary!({ questions: [q("Which database?", "a", "b")] })).toBe("Which database?");
     expect(askRenderer.summary!({ questions: [q("a?", "x", "y"), q("b?", "x", "y")] })).toBe("2 questions");
     const two = "Q: a?\nA: x\n\nQ: b?\nA: y";
-    expect(askRenderer.result!({ toolUseId: "t", input: {}, text: two, isError: false })).toEqual({ line: "x · y", details: "a? → x\nb? → y" });
+    expect(askRenderer.result!({ toolUseId: "t", input: {}, text: two, isError: false })).toMatchObject({ line: "x · y", details: "a? → x\nb? → y" });
     expect(askRenderer.result!({ toolUseId: "t", input: {}, text: DISMISSED, isError: false })).toEqual({ line: "dismissed" });
   });
 

@@ -108,6 +108,14 @@ export interface SelectParams {
   options: { label: string; value: string; hint?: string; group?: string; current?: boolean }[];
 }
 
+/** ui/ask：jade 的 ask_user 一次问的几个问题；回答 { answers: string[] }（每个问题一个），跳过时不带 answers */
+export interface AskParams {
+  session?: string;
+  /** 谁在问（子 Agent 的标签） */
+  from?: string;
+  questions: { question: string; header?: string; options: { label: string; description?: string }[] }[];
+}
+
 export interface InputParams {
   session?: string;
   title: string;

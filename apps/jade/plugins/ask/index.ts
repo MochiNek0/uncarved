@@ -5,11 +5,13 @@
 // 从旧 jade 的 tools/ask.ts 和 main.ts 的 askUser 移植。
 
 import type { Tool } from "uncarved";
-import { definePlugin, type UI } from "@uncarved/jade-api";
+import { definePlugin, type AskQuestion, type UI } from "@uncarved/jade-api";
 import type { Renderers, ToolRenderer } from "@uncarved/jade-api/services";
 
 export interface Question {
   question: string;
+  /** 很短的标签：能把几个问题放在一起问的前端（UI.ask）用它当标题 */
+  header?: string;
   options: { label: string; description?: string }[];
 }
 
@@ -19,6 +21,9 @@ export type AskUser = (questions: Question[], signal: AbortSignal) => Promise<st
 const MAX_QUESTIONS = 4;
 /** 选项的值是序号，"其他" 的值不会和它重复 */
 const OTHER = "other";
+
+/** 用户跳过了这一个问题（UI.ask 给的空回答） */
+export const SKIPPED = "(skipped by the user)";
 
 export const DISMISSED =
   "The user dismissed the questions without answering. Do not ask again: proceed with your best judgment and state your assumptions, or end your turn.";
@@ -33,6 +38,15 @@ const BACK = "back";
 export function askVia(ui: UI): AskUser {
   return async (questions, signal) => {
     if (!ui.interactive) return undefined;
+    // 前端能把几个问题放在一起问（桌面版）：交给它。前端可能按连没连上决定有没有 ask，所以每次问的时候看
+    const together = ui.ask;
+    if (together) {
+      const got = await together.call(ui, { questions: questions.map(asked) }, signal);
+      signal.throwIfAborted();
+      if (got === undefined) return undefined;
+      // 空的回答是用户跳过了这一个问题；前端少给了的当作没回答
+      return questions.map((_, i) => (got[i] === undefined ? "(no answer)" : got[i]!.trim() || SKIPPED));
+    }
     const answers: string[] = [];
     let i = 0;
     while (i < questions.length) {
@@ -72,6 +86,16 @@ export function askVia(ui: UI): AskUser {
   };
 }
 
+/** 交给 UI.ask 的问题：只要它认识的字段，header 去掉空白、截短 */
+const asked = (q: Question): AskQuestion => {
+  const header = typeof q.header === "string" ? q.header.trim().slice(0, 24) : "";
+  return {
+    question: String(q.question),
+    ...(header ? { header } : {}),
+    options: q.options.map((o) => ({ label: String(o.label), ...(o.description ? { description: String(o.description) } : {}) })),
+  };
+};
+
 export function askUserTool(ask: AskUser): Tool {
   return {
     name: "ask_user",
@@ -79,7 +103,7 @@ export function askUserTool(ask: AskUser): Tool {
       "Ask the user one to four questions and wait for the answers. Use it before starting work when the request is ambiguous in a way that changes what you would do " +
       "(scope, approach, a trade-off or preference only the user can decide). Do not ask about things you can find out from the code, docs or tools, " +
       "or that have a sensible default (pick it and say so). Each question offers 2-4 options; the user can also type their own answer. " +
-      "Put your recommended option first.",
+      "Put your recommended option first and end its label with \" (Recommended)\".",
     inputSchema: {
       type: "object",
       properties: {
@@ -89,9 +113,9 @@ export function askUserTool(ask: AskUser): Tool {
             type: "object",
             properties: {
               question: { type: "string", description: "The complete question, ending with a question mark" },
-              // 模型常给每个问题加一个短标题，名字不定；收下但不用，免得整个调用被拒
-              label: { type: "string", description: "Optional short tag; not shown" },
-              header: { type: "string", description: "Optional short tag; not shown" },
+              header: { type: "string", description: "Very short tag for the question (1-3 words), e.g. Database, Scope" },
+              // 模型有时把短标题叫 label：收下但不用，免得整个调用被拒
+              label: { type: "string", description: "Optional short tag; prefer header" },
               options: {
                 type: "array",
                 items: {
@@ -132,6 +156,16 @@ export function askUserTool(ask: AskUser): Tool {
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + "…" : s);
 const args = (input: unknown) => (input !== null && typeof input === "object" ? input : {}) as Record<string, unknown>;
 
+/** 问题和回答（结果文字里的 "Q: …\nA: …"），对上调用时的 header；跳过的没有 answer */
+function answered(input: unknown, text: string): { question: string; header?: string; answer?: string }[] {
+  const asked = Array.isArray(args(input).questions) ? (args(input).questions as { question?: unknown; header?: unknown }[]) : [];
+  return [...text.matchAll(/^Q: (.*)\nA: (.*)$/gm)].map((m, i) => {
+    const header = asked[i]?.question === m[1] && typeof asked[i]?.header === "string" ? (asked[i]!.header as string).trim() : "";
+    const a = m[2]!;
+    return { question: m[1]!, ...(header ? { header } : {}), ...(a === SKIPPED || a === "(no answer)" ? {} : { answer: a }) };
+  });
+}
+
 export const askRenderer: ToolRenderer = {
   tool: "ask_user",
   summary: (input) => {
@@ -139,12 +173,19 @@ export const askRenderer: ToolRenderer = {
     return Array.isArray(q) && q.length === 1 ? clip(String((q[0] as { question?: unknown })?.question ?? ""), 120) : `${Array.isArray(q) ? q.length : 0} questions`;
   },
   // 结果显示用户的回答（旧 jade 每答一题在对话里记一行"问题 → 回答"）
-  result: ({ text, isError }) => {
+  // 桌面版另有一块 answers 卡片：画成用户那一边的气泡
+  result: ({ text, isError, input }) => {
     if (isError) return undefined;
     if (text === DISMISSED) return { line: "dismissed" };
-    const pairs = [...text.matchAll(/^Q: (.*)\nA: (.*)$/gm)].map((m) => ({ q: m[1]!, a: m[2]! }));
+    const pairs = answered(input, text);
     if (!pairs.length) return undefined;
-    return { line: clip(pairs.map((p) => p.a).join(" · "), 200), ...(pairs.length > 1 ? { details: pairs.map((p) => `${p.q} → ${p.a}`).join("\n") } : {}) };
+    const shown = (a?: string) => a ?? "(skipped)";
+    const details = pairs.map((p) => `${p.question} → ${shown(p.answer)}`).join("\n");
+    return {
+      line: clip(pairs.map((p) => shown(p.answer)).join(" · "), 200),
+      ...(pairs.length > 1 ? { details } : {}),
+      card: [{ type: "answers", text: details, answers: pairs }],
+    };
   },
 };
 

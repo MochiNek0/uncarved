@@ -2,12 +2,12 @@
 // 连着的工具调用、思考、插件事件收成一组（steps.ts）：一行摘要，点开一行一步，不带框；正在跑时摘要下面是当前那一步。
 // 要人看的工具项不收进组（出错、被拒、等审批、有 diff），但也不画框：和正文一样是一行，点开看块（4.3）。只有一轮改了的文件是卡片。
 
-import { createEffect, createMemo, createSignal, For, Index, type JSX, Match, on, onMount, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, type JSX, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { intlLocale, messages } from "../i18n.ts";
 import { renderMarkdown } from "../markdown.ts";
-import type { Item } from "../protocol.ts";
-import { doing, type Segment, segments, summary } from "../steps.ts";
+import type { CardBlock, Item } from "../protocol.ts";
+import { answersOf, doing, type Segment, segments, summary } from "../steps.ts";
 import type { SessionState } from "../store.ts";
 import { Blocks, Files } from "./Blocks.tsx";
 import { I } from "./icons.tsx";
@@ -39,6 +39,8 @@ const m = messages(
     untracked: "This turn also ran shell commands; what they changed is not listed.",
     copied: "Copied",
     copy: "Copy",
+    answers: "Questions and answers",
+    skipped: "Skipped",
   },
   {
     loading: "正在加载…",
@@ -61,6 +63,8 @@ const m = messages(
     untracked: "这一轮还跑了 shell 命令，它们改的文件没有列出。",
     copied: "已复制",
     copy: "复制",
+    answers: "问题与回答",
+    skipped: "已跳过",
   },
 );
 
@@ -78,6 +82,12 @@ export function Conversation(props: { app: App; s: SessionState }) {
     if (stick) box.scrollTop = box.scrollHeight;
   };
   onMount(toBottom);
+  // 下面换了更高的东西（ask_user 的问题代替了输入框、输入框长高）：看着最新的时候仍然贴着底
+  onMount(() => {
+    const ro = new ResizeObserver(toBottom);
+    ro.observe(box);
+    onCleanup(() => ro.disconnect());
+  });
   // 新的项、流式输出、进度：在底部时跟着滚
   // 看最后一项的 id 而不是项数：到了 MAX_ITEMS 之后来一项丢一项，项数不变
   createEffect(on(() => [props.s.items.at(-1)?.id, props.s.delta?.text, Object.keys(props.s.progress).length, props.s.id], () => queueMicrotask(toBottom)));
@@ -330,6 +340,7 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
       </Match>
       <Match when={kind(props.item, "system")}>{(i) => <SystemPrompt item={i()} />}</Match>
       {/* 工具调用一律不画框：和正文一样是一行，点开看（改了哪些文件在一轮结束的卡片里） */}
+      <Match when={answersOf(props.item)}>{(b) => <Answers block={b()} />}</Match>
       <Match when={kind(props.item, "tool")}>{(i) => <ToolCard app={props.app} s={props.s} item={i()} row />}</Match>
       {/* 插件的事件（例如 "[attached @路径]"）不画框：和组里的一步一样是一行普通的字 */}
       <Match when={kind(props.item, "event")}>{(i) => <EventCard app={props.app} s={props.s} item={i()} row />}</Match>
@@ -365,6 +376,31 @@ function StateIcon(props: { state: string }) {
         <I.interrupted />
       </Match>
     </Switch>
+  );
+}
+
+/** 回答过的一组问题：用户那一边的气泡，每个问题淡色在上、回答在下（同 dsh 的 QuestionReplyView） */
+function Answers(props: { block: Extract<CardBlock, { type: "answers" }> }) {
+  return (
+    <div class="msg user">
+      <div class="bubble answers" aria-label={m().answers}>
+        <dl>
+          <For each={props.block.answers}>
+            {(a) => (
+              <div>
+                <dt>
+                  <Show when={a.header && a.header !== a.question}>
+                    <span class="answers-header">{a.header}</span>
+                  </Show>
+                  <span>{a.question}</span>
+                </dt>
+                <dd class={a.answer === undefined ? "skipped" : ""}>{a.answer ?? m().skipped}</dd>
+              </div>
+            )}
+          </For>
+        </dl>
+      </div>
+    </div>
   );
 }
 

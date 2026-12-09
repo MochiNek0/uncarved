@@ -496,6 +496,12 @@ export interface UI {
   /** 请用户输入一行；不能提问、用户取消或 signal 中止时返回 undefined */
   input(request: InputRequest, signal?: AbortSignal): Promise<string | undefined>;
   /**
+   * 一次问用户几个问题（ask_user）：前端把它们放在一起显示，每个问题选一个选项或者自己写回答，最后一起交。
+   * 返回每个问题的回答（选项的 label 或用户写的文字）；用户跳过、不能提问或 signal 中止时返回 undefined。
+   * 做不到放在一起问的前端没有这个方法，调用方改用 select、input 一个个问
+   */
+  ask?(request: AskRequest, signal?: AbortSignal): Promise<string[] | undefined>;
+  /**
    * 把文字放进用户的系统剪贴板；交给终端了返回 true，这个前端现在做不到返回 false。
    * 没有剪贴板的前端（例如 -p）没有这个方法
    */
@@ -589,6 +595,22 @@ export interface SelectRequest<T extends string> {
    * current：现在用着的那一项，前端醒目地标出来，打开时选中它
    */
   options: { label: string; value: T; /** 选项后面的灰色说明 */ hint?: string; group?: string; current?: boolean }[];
+}
+
+/** UI.ask 的参数 */
+export interface AskRequest {
+  questions: AskQuestion[];
+  /** 谁在问，例如子 Agent 的标签；前端标在问题上方 */
+  from?: string;
+}
+
+export interface AskQuestion {
+  /** 完整的问题 */
+  question: string;
+  /** 很短的标签（几个字），几个问题时当作它的标题；没有时前端用序号 */
+  header?: string;
+  /** 建议的回答；用户也可以不选、自己写 */
+  options: { label: string; /** 选它意味着什么 */ description?: string }[];
 }
 
 export interface PluginModule {

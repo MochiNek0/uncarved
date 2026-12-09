@@ -49,7 +49,7 @@
 
 ```jsonc
 // → initialize
-{ "protocol": 1, "client": { "name": "jade-desktop", "version": "0.1.0" } }
+{ "protocol": 1, "client": { "name": "jade-desktop", "version": "0.1.0" }, "features": ["ui/ask"] }  // features：外壳认识的可选请求（第 7 节），旧外壳不发
 // ← 结果
 {
   "protocol": 1,                       // jade 这一侧用的版本；外壳不支持时自己退出并提示升级
@@ -248,6 +248,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 |---|---|---|
 | `ui/select` | `{ session?, title, detail?: Text, options: [{ label, value, hint?, group?, current? }] }` | `{ value?: string }`：取消时没有 `value` |
 | `ui/input` | `{ session?, title, initial?, placeholder?, mask? }` | `{ value?: string }` |
+| `ui/ask` | `{ session?, from?, questions: [{ question, header?, options: [{ label, description? }] }] }` | `{ answers?: string[] }`：每个问题一个回答（选项的 label 或用户写的文字），跳过时没有 `answers`。`UI.ask`（jade-api），`jade/ask` 的 ask_user 一次问的几个问题。只发给在 `initialize` 的 `features` 里写了 `ui/ask` 的外壳，别的外壳照旧收到一个个 `ui/select`、`ui/input`。`from` 是子 Agent 的标签。外壳把问题显示在那个会话的输入框的位置（输入框藏起来不清空），不盖住对话，一次一题、能翻页（照 dsh 的问题卡片）；空字符串是用户跳过了那一题，jade 告诉模型 `(skipped by the user)`；选项名字末尾的 `(Recommended)` 显示成"推荐"并预先选上，回答里不带它。算在 `session/attention` 里。回答后 ask_user 的结果带一块 `answers` 卡片（问题、header、回答，跳过的没有回答），外壳画成用户那一边的问答气泡 |
 | `window/conceal` | `{ on: boolean }` | `{}`：`on: true` 的等窗口真的不出现在截图里了才回答。`UI.conceal`（jade-api），`jade/computer` 拿到屏幕锁后、操作屏幕前发 `on: true`，用完发 `on: false`（不等回答）。外壳按每个 jade 进程数着，全都用完（或那个 jade 退出了）才恢复；设置里关了"操作电脑时不出现在截图里"时照样回答、不藏。jade 等它最多 3 s，旧外壳不认识也照常往下走 |
 
 - 调用方的 `signal` 中止（另一个渠道先回答了、这一轮被中止）时 `Rpc` 发 `$/cancel`，外壳收起对话框。

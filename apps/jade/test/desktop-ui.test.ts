@@ -144,3 +144,27 @@ test("conceal waits for the window to hide, and its release says so once; with n
   reveal();
   expect(sent.slice(1)).toEqual([{ jsonrpc: "2.0", method: "window/conceal", params: { on: false } }]);
 });
+
+test("ui/ask is offered only to a shell that says it knows it, and carries all the questions at once", async () => {
+  const old = new DesktopUI();
+  old.attach(shell().rpc);
+  expect(old.forCaller({ session: "s" }).ask).toBeUndefined();
+
+  const ui = new DesktopUI();
+  const { rpc, sent } = shell((method) => (method === "ui/ask" ? { answers: ["Postgres", "my own"] } : undefined));
+  ui.attach(rpc, ["ui/ask"]);
+  ui.child("child", "top");
+  const u = ui.forCaller({ session: "child" });
+  const questions = [
+    { question: "Which database?", header: "DB", options: [{ label: "SQLite", description: "one file" }, { label: "Postgres" }] },
+    { question: "Which cache?", options: [{ label: "None" }, { label: "Redis" }] },
+  ];
+  expect(await u.ask!({ questions, from: "explorer" })).toEqual(["Postgres", "my own"]);
+  expect(sent.map((m) => m.method)).toEqual(["session/attention", "ui/ask", "session/attention"]);
+  expect(sent[1].params).toEqual({ session: "top", from: "explorer", questions });
+
+  // 回答的个数不对：当作跳过
+  const bad = new DesktopUI();
+  bad.attach(shell(() => ({ answers: ["only one"] })).rpc, ["ui/ask"]);
+  expect(await bad.forCaller({ session: "s" }).ask!({ questions })).toBeUndefined();
+});

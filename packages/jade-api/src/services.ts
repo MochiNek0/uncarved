@@ -178,7 +178,12 @@ export type CardBlock =
   /** ref 是缩略图的 data URL（最长边 256 px） */
   | { type: "image"; ref: string; width?: number; height?: number; alt?: string }
   | { type: "files"; files: FileChange[] }
-  | { type: "table"; columns: string[]; rows: Text[][] };
+  | { type: "table"; columns: string[]; rows: Text[][] }
+  /**
+   * 用户对一组问题的回答（ask_user）：桌面版画成用户那一边的气泡，问题淡色、回答在下面；没有 answer 的是跳过了。
+   * text 是同样内容的纯文字，不认识这一种的前端画它
+   */
+  | { type: "answers"; text: string; answers: { question: string; header?: string; answer?: string }[] };
 
 export interface Renderers {
   /** 为一个工具登记显示方式，返回撤销函数。同一个工具已有登记时跳过并报告（同 Commands.register） */

@@ -2,7 +2,7 @@
 // 要人看的（等审批、出错、被拒、改了文件的 diff）不收进组：照旧是卡片，把组断开。只有一步的不成组。
 
 import { messages } from "./i18n.ts";
-import type { Item } from "./protocol.ts";
+import type { CardBlock, Item } from "./protocol.ts";
 
 const m = messages(
   {
@@ -22,7 +22,14 @@ const isStep = (i: Item): boolean => i.kind === "tool" || i.kind === "thinking" 
 /** 要人看的工具项：不收进组 */
 export function standsOut(i: Item): boolean {
   if (i.kind !== "tool") return false;
-  return i.state === "awaiting" || i.state === "error" || i.state === "denied" || (i.card?.some((b) => b.type === "diff") ?? false);
+  return i.state === "awaiting" || i.state === "error" || i.state === "denied" || (i.card?.some((b) => b.type === "diff") ?? false) || answersOf(i) !== undefined;
+}
+
+/** 回答过的问题（ask_user 的 answers 卡片）：对话里画成用户那一边的气泡，不收进组 */
+export function answersOf(i: Item): Extract<CardBlock, { type: "answers" }> | undefined {
+  if (i.kind !== "tool" || i.state !== "done") return undefined;
+  const b = i.card?.find((x) => x.type === "answers");
+  return b && Array.isArray((b as { answers?: unknown }).answers) ? (b as Extract<CardBlock, { type: "answers" }>) : undefined;
 }
 
 /** 按顺序切成段：key 稳定（组用它第一项的 id），往后加项时组还是那个组。busy：会话在跑，最后一组算正在进行 */

@@ -7,8 +7,9 @@
 import { createEffect, createMemo, createSignal, For, type JSX, Match, on, onCleanup, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { ago, tokens } from "../format.ts";
-import { type SessionState, shownWorkspaces, type UsageInfo, type WorkspaceState } from "../store.ts";
+import { type SessionState, shownDialog, shownWorkspaces, type UsageInfo, type WorkspaceState } from "../store.ts";
 import { Composer, type Files } from "./Composer.tsx";
+import { Ask } from "./Ask.tsx";
 import { Conversation } from "./Conversation.tsx";
 import { Dialogs } from "./Dialogs.tsx";
 import { keySpec } from "../keys.ts";
@@ -26,6 +27,7 @@ import { WindowControls } from "./Window.tsx";
 import mascot from "../../../jade/assets/logo.svg";
 import { messages } from "../i18n.ts";
 import type { Release } from "../updates.ts";
+import type { AskParams } from "../protocol.ts";
 
 const m = messages(
   {
@@ -237,14 +239,12 @@ export function Shell(props: { app: App; host: Host }) {
                         <Show when={s().view === "trace"} fallback={<Conversation app={a} s={s()} />}>
                           <Trace app={a} s={s()} />
                         </Show>
-                        <Show when={!s().watch && s().view !== "trace"}>
-                          <Composer app={a} s={s()} files={props.host.files} />
-                        </Show>
+                        <Bottom app={a} s={s()} composer={!s().watch && s().view !== "trace"} files={props.host.files} />
                       </>
                     }
                   >
                     <Stage cwd={st.workspaces[s().ws]?.cwd ?? ""}>
-                      <Composer app={a} s={s()} files={props.host.files} />
+                      <Bottom app={a} s={s()} composer files={props.host.files} />
                     </Stage>
                   </Show>
                 </>
@@ -264,6 +264,33 @@ export function Shell(props: { app: App; host: Host }) {
       <Dialogs app={a} />
       <Toasts app={a} updates={props.host.updates} />
     </div>
+  );
+}
+
+/**
+ * 对话下面的一块：平时是输入框；jade 用 ask_user 问这个会话时换成问题（输入框藏起来不卸掉，写了一半的字和附件留着）。
+ * 轨迹视图、旁观的会话没有输入框，但问题照样显示在这里
+ */
+function Bottom(props: { app: App; s: SessionState; composer: boolean; files?: Files }) {
+  const asking = createMemo(() => {
+    const d = shownDialog(props.app.state);
+    return d?.kind === "ask" && d.session === props.s.id ? d : undefined;
+  });
+  return (
+    <>
+      <Show when={asking()} keyed>
+        {(d) => (
+          <div class="composer">
+            <Ask app={props.app} key={d.key} p={d.params as AskParams} />
+          </div>
+        )}
+      </Show>
+      <Show when={props.composer}>
+        <div class="composer-slot" style={asking() ? { display: "none" } : {}}>
+          <Composer app={props.app} s={props.s} files={props.files} />
+        </div>
+      </Show>
+    </>
   );
 }
 
