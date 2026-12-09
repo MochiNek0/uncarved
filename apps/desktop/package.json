@@ -1,7 +1,7 @@
 {
   "name": "jade-desktop",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "The jade desktop app: a Tauri window that talks to jade --desktop",
   "type": "module",
   "scripts": {
