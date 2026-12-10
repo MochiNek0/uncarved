@@ -1,5 +1,5 @@
 // 空白页的方块图（ui/Overview.tsx）怎么算：一格一天、一列一周，颜色分四档；过去一年的几个数。
-// activity 给的是日期 YYYY-MM-DD（本机时区）→ 那天发的消息数
+// activity 给的是日期 YYYY-MM-DD（本机时区）→ 那天的数（人工消息、完成的轮次、Token、费用），按选的指标切换
 
 /** 方块图画多少周（加上这一周） */
 const WEEKS = 52;
@@ -8,6 +8,76 @@ const WEEKS = 52;
 export function dayKey(d: Date): string {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/** jade 的 activity 回的东西：几个指标各自按日期分组 */
+export interface ActivityData {
+  /** 人工消息（不含插件的自动续写、提醒，含中途 steer） */
+  messages: Record<string, number>;
+  /** 正常完成的轮次 */
+  turns: Record<string, number>;
+  /** 中断或报错的轮次 */
+  interrupted: Record<string, number>;
+  /** 输入加输出的 Token 数 */
+  tokens: Record<string, number>;
+  /** 货币 → 日期 → 金额 */
+  costs: Record<string, Record<string, number>>;
+}
+
+/** 方块图与底下的数按哪个指标看 */
+export type Metric = "turns" | "messages" | "tokens" | "cost";
+
+/** 旧外壳只认的 activity 结果：日期 → 消息数（没有新指标时退回它） */
+export interface LegacyActivity {
+  days?: Record<string, number>;
+}
+
+/** 把 jade 回的东西换成各指标的日期 → 数；费用按货币分开 */
+export function metricsOf(raw: unknown): ActivityData {
+  const r = (typeof raw === "object" && raw !== null ? raw : {}) as Partial<ActivityData> & LegacyActivity;
+  const obj = (v: unknown) => (typeof v === "object" && v !== null ? (v as Record<string, number>) : {});
+  const costs: Record<string, Record<string, number>> = {};
+  for (const [currency, days] of Object.entries(obj(r.costs))) costs[currency] = obj(days);
+  const legacy = obj(r.days);
+  const data: ActivityData = {
+    messages: Object.keys(obj(r.messages)).length ? obj(r.messages) : legacy,
+    turns: obj(r.turns),
+    interrupted: obj(r.interrupted),
+    tokens: obj(r.tokens),
+    costs,
+  };
+  return data;
+}
+
+/** 一个指标的全部日期 → 数（方块图和统计都按它算） */
+export function daysOf(data: ActivityData, metric: Metric): Record<string, number> {
+  if (metric !== "cost") return data[metric];
+  const out: Record<string, number> = {};
+  for (const days of Object.values(data.costs)) for (const [day, n] of Object.entries(days)) out[day] = (out[day] ?? 0) + n;
+  return out;
+}
+
+/** 某一天各货币的金额：货币 → 金额（费用指标的气泡、合计用） */
+export function costOn(data: ActivityData, day: string): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [currency, days] of Object.entries(data.costs)) {
+    const n = days[day];
+    if (n) out[currency] = n;
+  }
+  return out;
+}
+
+const SYMBOLS: Record<string, string> = { USD: "$", CNY: "¥" };
+
+/** 各货币的金额写成一句话：$0.42、¥3.10、0.05 EUR；很小但不为零的留四位 */
+export function moneyText(amounts: Record<string, number>): string {
+  return Object.entries(amounts)
+    .filter(([, n]) => n > 0)
+    .map(([currency, n]) => {
+      const shown = n < 0.01 ? n.toFixed(4) : n.toFixed(2);
+      return SYMBOLS[currency] ? `${SYMBOLS[currency]}${shown}` : `${shown} ${currency}`;
+    })
+    .join(" + ");
 }
 
 export interface Cell {
@@ -20,7 +90,7 @@ export interface Cell {
 }
 
 /**
- * 方块图的格子：一列一周（周日在上），最后一列是这一周；颜色的四档按有消息的那些天的分位数分，
+ * 方块图的格子：一列一周（周日在上），最后一列是这一周；颜色的四档按有数的那些天的分位数分，
  * 一两天特别多的不会把别的天都压成最淡的
  */
 export function heatmap(days: Record<string, number>, today = new Date()): { weeks: Cell[][]; max: number } {
@@ -45,7 +115,7 @@ export function heatmap(days: Record<string, number>, today = new Date()): { wee
   return { weeks, max: counts.at(-1) ?? 0 };
 }
 
-/** 过去一年的几个数：消息、有消息的天数、连着的天数（今天还没发也接着昨天算）、最多的一天 */
+/** 过去一年的几个数：合计、有活动的天数、连着的天数（今天还没有也接着昨天算）、最多的一天 */
 export function stats(days: Record<string, number>, today = new Date()) {
   const end = new Date(today.getFullYear(), today.getMonth(), today.getDate());
   const since = new Date(end);

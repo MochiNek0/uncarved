@@ -1,10 +1,11 @@
-// 没选文件夹时中间的页：活跃度的方块图（同 GitHub 的提交图：一列一周，一格一天，颜色越深那天发的消息越多），
-// 几个数字，和最近用过的文件夹；选一个文件夹（或加一个）之后才有输入框。数据来自 jade 的 activity（全部目录的会话日志）
+// 没选文件夹时中间的页：活跃度的方块图（同 GitHub 的提交图：一列一周，一格一天，颜色越深那天的数越多），
+// 几个指标可切换（默认正常完成的轮次），几个数字，和最近用过的文件夹；选一个文件夹（或加一个）之后才有输入框。
+// 数据来自 jade 的 activity（全部目录的会话日志）
 
 import { createEffect, createMemo, createSignal, For, onMount, Show } from "solid-js";
 import type { App } from "../app.ts";
-import { ago } from "../format.ts";
-import { heatmap, stats } from "../activity.ts";
+import { ago, tokens as shortTokens } from "../format.ts";
+import { type ActivityData, costOn, type Metric, daysOf, heatmap, moneyText, stats } from "../activity.ts";
 import { intlLocale, messages } from "../i18n.ts";
 import { shownWorkspaces } from "../store.ts";
 import { I } from "./icons.tsx";
@@ -16,26 +17,35 @@ const RECENT = 6;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 const num = (n: number) => n.toLocaleString(intlLocale());
-const messagesOf = (n: number) => `${num(n)} message${n === 1 ? "" : "s"}`;
 
 const m = messages(
   {
     welcome: "Welcome back",
     pickFolder: "Pick a folder to start a session in it.",
     activity: "Activity",
-    counting: "Counting your messages…",
-    lastYear: (n: number) => `${messagesOf(n)} in the last year`,
-    messages: (n: number) => messagesOf(n),
-    noMessages: "No messages",
+    counting: "Counting your turns…",
+    lastYear: (text: string) => `${text} in the last year`,
+    turns: (n: number) => `${num(n)} turn${n === 1 ? "" : "s"}`,
+    messages: (n: number) => `${num(n)} message${n === 1 ? "" : "s"}`,
+    tokens: (n: number) => `${shortTokens(n)} token${n === 1 ? "" : "s"}`,
+    cost: (text: string) => text,
+    noActivity: "Nothing",
+    noDataYet: "No activity yet",
     onDate: (date: string) => ` on ${date}`,
     month: (i: number) => MONTHS[i]!,
     mon: "Mon",
     wed: "Wed",
     fri: "Fri",
+    tabTurns: "Turns",
+    tabMessages: "Messages",
+    tabTokens: "Tokens",
+    tabCost: "Cost",
     activeDays: "active days",
     streak: "day streak",
     longest: "longest streak",
+    interrupted: "interrupted",
     busiest: "on the busiest day",
+    mostExpensive: "on the most expensive day",
     less: "Less",
     more: "More",
     folders: "Folders",
@@ -50,19 +60,29 @@ const m = messages(
     welcome: "欢迎回来",
     pickFolder: "选一个文件夹，在里面开始会话。",
     activity: "活跃度",
-    counting: "正在统计你的消息…",
-    lastYear: (n) => `过去一年 ${num(n)} 条消息`,
+    counting: "正在统计你的轮次…",
+    lastYear: (text) => `过去一年 ${text}`,
+    turns: (n) => `${num(n)} 个轮次`,
     messages: (n) => `${num(n)} 条消息`,
-    noMessages: "没有消息",
+    tokens: (n) => `${shortTokens(n)} Token`,
+    cost: (text) => text,
+    noActivity: "没有",
+    noDataYet: "还没有活动",
     onDate: (date) => `，${date}`,
     month: (i) => `${i + 1}月`,
     mon: "周一",
     wed: "周三",
     fri: "周五",
+    tabTurns: "轮次",
+    tabMessages: "消息",
+    tabTokens: "Token",
+    tabCost: "费用",
     activeDays: "天活跃",
     streak: "天连续使用",
     longest: "天最长连续",
-    busiest: "条，最多的一天",
+    interrupted: "次中断",
+    busiest: "最多的一天",
+    mostExpensive: "最贵的一天",
     less: "少",
     more: "多",
     folders: "文件夹",
@@ -80,12 +100,41 @@ const longDate = (d: Date) => d.toLocaleDateString(intlLocale(), { weekday: "sho
 const baseName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) ?? p;
 const parentOf = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).slice(0, -1).join("\\") || p;
 
+const EMPTY: ActivityData = { messages: {}, turns: {}, interrupted: {}, tokens: {}, costs: {} };
+
 export function Overview(props: { app: App; choose: () => void }) {
   const st = props.app.state;
   // jade 起来之前 boot 已经在取；之后每次回到这页再取一次（刚才那个会话的消息算进去）
   onMount(() => void props.app.loadActivity());
-  const map = createMemo(() => heatmap(st.activity ?? {}));
-  const numbers = createMemo(() => stats(st.activity ?? {}));
+  const data = createMemo(() => st.activity ?? EMPTY);
+  const [picked, setPicked] = createSignal<Metric>("turns");
+  const metric = picked;
+  const days = createMemo(() => daysOf(data(), metric()));
+  const map = createMemo(() => heatmap(days()));
+  const numbers = createMemo(() => stats(days()));
+  /** 过去一年的费用按货币合计（stats 只给一个数） */
+  const yearCost = createMemo(() => {
+    const out: Record<string, number> = {};
+    for (const [currency, byDay] of Object.entries(data().costs)) {
+      const total = stats(byDay).total;
+      if (total > 0) out[currency] = total;
+    }
+    return out;
+  });
+  const interrupted = createMemo(() => stats(data().interrupted).total);
+  /** 一个数按当前指标写成一句话（cost 看那一天的金额） */
+  const label = (n: number, day?: string): string => {
+    switch (metric()) {
+      case "cost":
+        return m().cost(day === undefined ? moneyText(yearCost()) : moneyText(costOn(data(), day)));
+      case "messages":
+        return m().messages(n);
+      case "tokens":
+        return m().tokens(n);
+      default:
+        return m().turns(n);
+    }
+  };
   /** 列上的月份：这一列里有某月 1 号时写那个月 */
   const monthOf = (week: { date: Date }[], i: number) => {
     const first = week.find((c) => c.date.getDate() === 1);
@@ -128,9 +177,25 @@ export function Overview(props: { app: App; choose: () => void }) {
             <span class="set-title">{m().activity}</span>
             <span class="t-dim">
               <Show when={st.activity} fallback={<><I.busy spin size={13} /> {m().counting}</>}>
-                {m().lastYear(numbers().total)}
+                <Show when={numbers().total > 0} fallback={m().noDataYet}>
+                  {m().lastYear(label(numbers().total))}
+                </Show>
               </Show>
             </span>
+          </div>
+          <div class="segmented overview-metrics">
+            <button classList={{ on: metric() === "turns" }} onClick={() => { setTip(); setPicked("turns"); }}>
+              {m().tabTurns}
+            </button>
+            <button classList={{ on: metric() === "messages" }} onClick={() => { setTip(); setPicked("messages"); }}>
+              {m().tabMessages}
+            </button>
+            <button classList={{ on: metric() === "tokens" }} onClick={() => { setTip(); setPicked("tokens"); }}>
+              {m().tabTokens}
+            </button>
+            <button classList={{ on: metric() === "cost" }} onClick={() => { setTip(); setPicked("cost"); }}>
+              {m().tabCost}
+            </button>
           </div>
           <div class="heatmap-scroll" ref={scroller}>
             <div class="heatmap">
@@ -154,7 +219,7 @@ export function Overview(props: { app: App; choose: () => void }) {
                           onMouseEnter={(e) => {
                             if (c.future) return;
                             const r = e.currentTarget.getBoundingClientRect();
-                            setTip({ count: c.count ? m().messages(c.count) : m().noMessages, date: longDate(c.date), x: r.left + r.width / 2, y: r.top, bottom: r.bottom });
+                            setTip({ count: c.count ? label(c.count, c.key) : m().noActivity, date: longDate(c.date), x: r.left + r.width / 2, y: r.top, bottom: r.bottom });
                           }}
                           onMouseLeave={() => setTip()}
                         />
@@ -191,9 +256,14 @@ export function Overview(props: { app: App; choose: () => void }) {
               <Show when={numbers().best}>
                 {(b) => (
                   <span title={longDate(new Date(`${b().key}T00:00`))}>
-                    <b>{b().count}</b> {m().busiest}
+                    <b>{label(b().count, b().key)}</b> {m()[metric() === "cost" ? "mostExpensive" : "busiest"]}
                   </span>
                 )}
+              </Show>
+              <Show when={metric() === "turns" && interrupted() > 0}>
+                <span>
+                  <b>{interrupted()}</b> {m().interrupted}
+                </span>
               </Show>
             </div>
             <div class="heatmap-legend">

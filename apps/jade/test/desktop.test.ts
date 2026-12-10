@@ -495,27 +495,52 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
-  test("activity counts the user's messages per day across sessions, not a sub-agent's, and picks up new ones", async () => {
-    const d = await desktop([{ say: "one" }, { say: "two" }]);
+  test("activity counts human messages, finished turns, changed files and cost per day across sessions, not a sub-agent's", async () => {
+    const d = await desktop([{ say: "one" }, { say: "two" }], [], { "jade/cost": { prices: { s1: { input: 10, output: 20 } } } });
     // 子 Agent 的会话（session.started 带 parent）和别的种类的输入不算
     const sessions = path.join(d.home, "sessions");
     await mkdir(sessions, { recursive: true });
     const at = "2026-03-04T12:00:00.000Z";
-    const line = (type: string, data: unknown) => JSON.stringify({ v: 1, id: Math.random().toString(36), seq: 1, at, type, data, origin: { by: "runtime" } });
-    await writeFile(path.join(sessions, "old.jsonl"), [line("session.started", { plugins: [] }), line("input.received", { kind: "message", content: [] }), line("input.received", { kind: "approval" }), line("input.received", { kind: "message", content: [] })].join("\n") + "\n");
-    await writeFile(path.join(sessions, "child.jsonl"), [line("session.started", { plugins: [], parent: { sessionId: "old" } }), line("input.received", { kind: "message", content: [] })].join("\n") + "\n");
+    const line = (type: string, data: unknown, origin: unknown = { by: "runtime" }) => JSON.stringify({ v: 1, id: Math.random().toString(36), seq: 1, at, type, data, origin });
+    const text = (by: string) => ({ kind: "text", text: "hi", origin: { by }, trust: "trusted" });
+    await writeFile(
+      path.join(sessions, "old.jsonl"),
+      [
+        line("session.started", { plugins: [] }),
+        line("input.received", { kind: "message", content: [text("user")] }),
+        line("input.received", { kind: "approval" }),
+        line("turn.ended", { reason: "end" }),
+        // 插件自己发的说明（自动续写、待办提醒）：不是人说的话，引出的轮次也不算完成轮次
+        line("input.received", { kind: "message", content: [text("plugin")] }),
+        line("turn.ended", { reason: "end" }),
+        line("input.received", { kind: "message", content: [text("user")] }),
+        line("jade/steer/said", { text: "also check this", as: "user" }, { by: "plugin", id: "jade/steer" }),
+        line("turn.ended", { reason: "aborted" }),
+        line("model.responded", { content: [], usage: { inputTokens: 1_000_000, outputTokens: 0 } }, { by: "model", provider: "p", model: "s1" }),
+      ].join("\n") + "\n",
+    );
+    await writeFile(path.join(sessions, "child.jsonl"), [line("session.started", { plugins: [], parent: { sessionId: "old" } }), line("input.received", { kind: "message", content: [text("user")] }), line("model.responded", { content: [], usage: { inputTokens: 9_000, outputTokens: 1_000 } }, { by: "model", provider: "p", model: "s1" }), line("turn.ended", { reason: "end" })].join("\n") + "\n");
     const s = await opened(d);
     const day = (iso: string) => {
       const t = new Date(iso);
       return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
     };
-    expect((await d.call("activity")).days).toEqual({ [day(at)]: 2 });
+    const old = day(at);
+    const result = await d.call("activity");
+    expect(result.messages).toEqual({ [old]: 3 });
+    expect(result.turns).toEqual({ [old]: 1 });
+    expect(result.interrupted).toEqual({ [old]: 1 });
+    expect(result.tokens).toEqual({ [old]: 1_000_000 });
+    expect(result.costs).toEqual({ USD: { [old]: 10 } });
+    // 新的会话：两轮，各一条消息
     await d.call("session/submit", { session: s, text: "hi" });
     await d.turnEnded(s);
     await d.call("session/submit", { session: s, text: "again" });
     await d.turnEnded(s, 2);
     const today = day(new Date().toISOString());
-    expect((await d.call("activity")).days).toEqual({ [day(at)]: 2, [today]: 2 });
+    const again = await d.call("activity");
+    expect(again.messages).toEqual({ [old]: 3, [today]: 2 });
+    expect(again.turns).toEqual({ [old]: 1, [today]: 2 });
     // 结果按文件记在缓存里
     expect(existsSync(path.join(d.home, "cache", "desktop-activity.json"))).toBe(true);
     d.end();

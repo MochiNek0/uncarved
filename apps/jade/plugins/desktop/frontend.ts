@@ -12,7 +12,7 @@ import type { Frontend, OpenOptions, Session, SessionManager, StartedSession, Te
 import { errorText, type ImageInput, InputController } from "@uncarved/jade-api/frontend";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
 import { diffLines, diffStats, unifiedPatch } from "@uncarved/jade-api/diff";
-import type { CardBlock, Commands, Completions, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Settings, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
+import type { CardBlock, Commands, Completions, Cost, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Settings, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
 import type { Jade } from "@uncarved/jade-api";
 import { activity } from "./activity.ts";
 import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, withThumbs } from "./items.ts";
@@ -99,6 +99,8 @@ export interface DesktopServices {
   withdraw?: Withdraw;
   /** 同 modes：取的时候再取，desktop 的 process() 里还拿不到 */
   undo?: () => Undo | undefined;
+  /** 同 modes：取的时候再取。jade/cost 的单价，方块图按事件时间算每天的费用 */
+  cost?: () => Cost | undefined;
   /** 插件的设置（设置里的"插件"页）；取的时候再取 */
   settings?: () => Settings | undefined;
   /** 每个插件的状态（jade@1） */
@@ -733,9 +735,9 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const workspaces = (await index.all()).map((w) => ({ cwd: w.cwd, sessions: w.sessions.slice(0, limitOf(w.cwd)), more: w.sessions.length > limitOf(w.cwd) }));
         return { workspaces };
       }
-      // 空白页的方块图：每天发了多少条消息（全部目录的）
+      // 空白页的方块图：每天的人工消息、完成的轮次、Token 和估算费用（全部目录的）
       case "activity":
-        return { days: await activity(home) };
+        return await activity(home, { cost: services.cost?.(), currentModel: () => models?.current()?.model ?? "" });
       // 设置里的"插件"页：每个插件的状态，登记了设置（settings@1）的带上它的设置
       case "plugins/list":
         return { plugins: await pluginList() };
