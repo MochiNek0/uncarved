@@ -741,6 +741,9 @@ function Workspace(props: { app: App; ws: string }) {
 /** 状态栏放不下时先收起来的顺序：压缩、分支、输入输出、花费、tps、缓存；插件要求 keep 的不收 */
 const COLLAPSE_KEYS = ["compact", "branch", "tokens", "money", "speed", "cache"] as const;
 
+/** 放回来时留的余量：速度、token 的文字宽一点窄一点时不至于收起来又放回去 */
+const SLACK = 8;
+
 type StatusPart = { text: string; tone?: StatusSegment["tone"] };
 
 function StatusBar(props: { app: App }) {
@@ -805,7 +808,7 @@ function StatusBar(props: { app: App }) {
   /** 一行放不下就按 collapsible 的顺序一段一段收起来，收下的放进 ⋯ 的菜单 */
   let bar!: HTMLElement;
   let raf = 0;
-  const over = () => {
+  const over = (slack = 0) => {
     if (!bar || !bar.clientWidth) return false;
     const cs = getComputedStyle(bar);
     const room = bar.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
@@ -813,14 +816,21 @@ function StatusBar(props: { app: App }) {
     const widths = [...bar.children]
       .filter((el) => getComputedStyle(el).display !== "none")
       .map((el) => el.getBoundingClientRect().width);
-    return widths.reduce((a, b) => a + b, 0) + gap * Math.max(0, widths.length - 1) > room + 0.5;
+    return widths.reduce((a, b) => a + b, 0) + gap * Math.max(0, widths.length - 1) > room - slack + 0.5;
+  };
+  /** 一段的元素（按 data-sk）；收起时也留在 DOM 里 */
+  const elsOf = (key: string) => [...bar.querySelectorAll<HTMLElement>("[data-sk]")].filter((el) => el.dataset.sk === key);
+  /** 集合没变就不写：每个 rAF 都写一次会让“更多状态”的菜单跟着重新算 */
+  const commit = (next: ReadonlySet<string>, was: ReadonlySet<string>) => {
+    if (next.size === was.size && [...next].every((key) => was.has(key))) return;
+    setCollapsed(next);
   };
   const fit = () => {
     if (!bar) return;
     const order = collapsible();
     const before = collapsed();
     const current = new Set([...before].filter((key) => order.includes(key)));
-    if (current.size !== before.size) setCollapsed(new Set(current));
+    commit(new Set(current), before);
     // 放不下：按顺序再收起来一段
     for (const key of order) {
       if (!over()) break;
@@ -828,19 +838,21 @@ function StatusBar(props: { app: App }) {
       current.add(key);
       setCollapsed(new Set(current));
     }
-    // 放得下：从最重要的收起项开始试着放回来（菜单不整个重建，展开着也不收）
+    // 放得下：从最重要的收起项开始试着放回来。先只动 DOM 量，不走 collapsed：
+    // 中途写进信号会让“更多状态”的菜单跟着卸掉重建，正展开着也会被收起来
     if (!over()) {
       for (let i = order.length - 1; i >= 0; i--) {
         const key = order[i]!;
         if (!current.has(key)) continue;
-        current.delete(key);
-        setCollapsed(new Set(current));
-        if (over()) {
-          current.add(key);
-          setCollapsed(new Set(current));
+        const els = elsOf(key);
+        for (const el of els) el.classList.remove("status-hidden");
+        if (over(SLACK)) {
+          for (const el of els) el.classList.add("status-hidden");
           break;
         }
+        current.delete(key);
       }
+      commit(new Set(current), before);
     }
   };
   const scheduleFit = () => {
@@ -871,7 +883,7 @@ function StatusBar(props: { app: App }) {
     <footer class="statusbar" ref={bar}>
       <div class="statusbar-side">
         <Show when={w()?.info?.branch}>
-          <span title={m().gitBranch} classList={{ "status-hidden": hidden("branch") }}>
+          <span title={m().gitBranch} data-sk="branch" classList={{ "status-hidden": hidden("branch") }}>
             <I.branch /> {w()!.info!.branch}
           </span>
         </Show>
@@ -882,7 +894,7 @@ function StatusBar(props: { app: App }) {
         {(plugin) => (
           <Show when={s()?.status[plugin]}>
             {(seg) => (
-              <span class={seg().tone ? `t-${seg().tone}` : undefined} classList={{ "status-hidden": hidden(statusKey(plugin)) }}>
+              <span class={seg().tone ? `t-${seg().tone}` : undefined} data-sk={statusKey(plugin)} classList={{ "status-hidden": hidden(statusKey(plugin)) }}>
                 {statusText(plugin, seg())}
               </span>
             )}
@@ -926,7 +938,7 @@ function UsageSegments(props: { u: UsageInfo; limit?: number; hidden?: (key: str
     <>
       <Show when={props.u.spent}>
         {(v) => (
-          <span class="usage-spent" classList={{ "status-hidden": props.hidden?.("tokens") }} title={m().spentHint}>
+          <span class="usage-spent" data-sk="tokens" classList={{ "status-hidden": props.hidden?.("tokens") }} title={m().spentHint}>
             {m().spent(tokens(v().input), tokens(v().output))}
           </span>
         )}
@@ -944,14 +956,14 @@ function UsageSegments(props: { u: UsageInfo; limit?: number; hidden?: (key: str
       </Show>
       <Show when={speed()}>
         {(v) => (
-          <span class="usage-speed" classList={{ "status-hidden": props.hidden?.("speed") }} title={v().live ? m().speedLive : m().speedLast}>
+          <span class="usage-speed" data-sk="speed" classList={{ "status-hidden": props.hidden?.("speed") }} title={v().live ? m().speedLive : m().speedLast}>
             {speedText(v())}
           </span>
         )}
       </Show>
       <Show when={cache()}>
         {(c) => (
-          <span class={cacheLow() ? "t-warn" : undefined} classList={{ "status-hidden": props.hidden?.("cache") }} title={m().cacheHint}>
+          <span class={cacheLow() ? "t-warn" : undefined} data-sk="cache" classList={{ "status-hidden": props.hidden?.("cache") }} title={m().cacheHint}>
             {cacheText(c())}
           </span>
         )}
