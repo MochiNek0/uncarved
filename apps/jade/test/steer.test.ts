@@ -53,7 +53,7 @@ describe("jade/steer", () => {
     expect(g.__steer!.pending(s.id)).toEqual([]);
     // 加了一句、交给了模型
     expect(changes).toEqual([1, 0]);
-    expect((await s.history()).filter((e) => e.type === "jade/steer/said").map((e) => e.data)).toEqual([{ text: "also check B" }]);
+    expect((await s.history()).filter((e) => e.type === "jade/steer/said").map((e) => e.data)).toEqual([{ text: "also check B", as: "user" }]);
 
     // 恢复的会话里它还在同一个位置
     await host.close();

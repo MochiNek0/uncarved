@@ -86,7 +86,7 @@ function ansiEvent(r: EventRenderer): EventRenderer {
     event: r.event,
     render: (data) => {
       const o = r.render(data);
-      return o && { line: ansi(o.line), ...(o.details !== undefined ? { details: ansi(o.details) } : {}) };
+      return o && { line: ansi(o.line), ...(o.details !== undefined ? { details: ansi(o.details) } : {}), ...(o.as ? { as: o.as } : {}) };
     },
   };
 }

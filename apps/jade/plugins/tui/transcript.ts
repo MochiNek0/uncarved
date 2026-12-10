@@ -457,6 +457,7 @@ export function transcript(opts: TranscriptOptions): Transcript {
       return renderFailed(found.plugin, e.type, err);
     }
     if (!shown || typeof shown.line !== "string") return;
+    if (shown.as === "user") return self.echo(shown.line);
     const details = typeof shown.details === "string" && shown.details ? shown.details.replace(/^/gm, "    ") : undefined;
     screen.log(shown.line, { details });
   }

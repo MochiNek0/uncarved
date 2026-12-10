@@ -234,7 +234,7 @@ export class Trace {
       default: {
         // 插件记的事件：类型是 插件id/名字；标成用户输入的事件在轨迹里仍然是 User
         const data = e.data as { as?: unknown; text?: unknown } | null;
-        if (data?.as === "user" && typeof data.text === "string") {
+        if (data && (data.as === "user" || e.type === "jade/steer/said") && typeof data.text === "string") {
           put({ ...base("input", "User"), end: e.at, preview: oneLine(data.text) }, e);
         } else {
           const preview = oneLine(json(lighten(e.data)));
@@ -253,8 +253,8 @@ export class Trace {
     const out: StepDetails = {};
     switch (step.kind) {
       case "input": {
-        const data = sources[0]!.data as { content?: Block[]; text?: unknown };
-        out.input = clip(data.content ? blocksText(data.content) : typeof data.text === "string" ? data.text : json(lighten(data)));
+        const data = (sources[0]!.data ?? {}) as { content?: unknown; text?: unknown };
+        out.input = clip(typeof data.text === "string" ? data.text : Array.isArray(data.content) ? blocksText(data.content as Block[]) : json(lighten(data)));
         break;
       }
       case "session":

@@ -67,6 +67,23 @@ test("a plugin event marked as user input becomes a User step, not a plugin even
   expect(t.details(changed[0]!.id)).toEqual({ input: "also check this" });
 });
 
+test("steer events logged before as: user was added still become User steps", () => {
+  const t = new Trace();
+  t.add(ev("input.received", { kind: "message", content: [text("start")] }, "2026-12-07T10:00:01.000Z", "user"));
+  const changed = t.add(ev("jade/steer/said", { text: "old steer" }, "2026-12-07T10:00:02.000Z", "plugin"));
+  expect(changed).toHaveLength(1);
+  expect(changed[0]).toMatchObject({ kind: "input", title: "User", turn: 1, preview: "old steer" });
+  expect(t.details(changed[0]!.id)).toEqual({ input: "old steer" });
+});
+
+test("user-input details prefer text and tolerate non-block content", () => {
+  const t = new Trace();
+  t.add(ev("input.received", { kind: "message", content: [text("start")] }, "2026-12-07T10:00:01.000Z", "user"));
+  const changed = t.add(ev("jade/steer/said", { text: "also check this", as: "user", content: "not-blocks" }, "2026-12-07T10:00:02.000Z", "plugin"));
+  expect(changed).toHaveLength(1);
+  expect(t.details(changed[0]!.id)).toEqual({ input: "also check this" });
+});
+
 test("details give the full input and output of a step", () => {
   const t = traceOf(log());
   expect(t.details("tu1")).toEqual({ input: '{\n  "path": "a.ts"\n}', output: "line 1" });

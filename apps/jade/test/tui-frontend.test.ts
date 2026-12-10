@@ -266,7 +266,7 @@ test("a message typed while the agent works reaches the model with the next requ
     const last = g.__requests![1]!.messages.at(-1)!;
     expect(last.content[0]!.kind).toBe("tool_result");
     expect(last.content.at(-1)!.text).toBe("and count the files");
-    expect(t.output()).toContain("and count the files");
+    expect(t.output()).toContain("› and count the files");
     expect(t.output()).not.toContain("(sent while working)");
     await sleep(200);
     expect(g.__requests!.length).toBe(2);
