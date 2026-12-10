@@ -232,7 +232,7 @@ function Fold(props: { title: string; children: JSX.Element }) {
  * 正在流式输出的 markdown：已经结束的块渲染一次、留在页面里，每次只换掉最后两块（markdown.ts 的 streamMarkdown）。
  * 块直接放在这个元素下面，不包一层：样式里的 .md > :last-child 等要看得到它们
  */
-function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTMLDivElement) => void; onUpdate?: () => void }) {
+function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTMLDivElement) => void; onUpdate?: () => void; onScroll?: (e: Event) => void }) {
   let el!: HTMLDivElement;
   const st = newStreamed();
   /** 上次的最后两块：下次换掉 */
@@ -258,6 +258,7 @@ function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTML
         el = e;
         props.ref?.(e);
       }}
+      onScroll={props.onScroll}
     />
   );
 }
@@ -266,6 +267,12 @@ function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTML
 function LiveThinking(props: { text: string }) {
   const [open, setOpen] = createSignal(true);
   let body: HTMLDivElement | undefined;
+  // 想的时候往下贴：自己滚上去了就不再跟着，回到底部再跟
+  let follow = true;
+  const onScroll = (e: Event) => {
+    const el = e.currentTarget as HTMLDivElement;
+    follow = el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
+  };
   return (
     <div class={`thinking live ${open() ? "open" : ""}`}>
       <button class="thinking-head" aria-expanded={open()} onClick={() => setOpen(!open())}>
@@ -276,9 +283,13 @@ function LiveThinking(props: { text: string }) {
         <StreamingMarkdown
           class="thinking-body live-body md"
           text={props.text}
-          ref={(el) => (body = el)}
-          // 只露最后几行：写进去之后滚到底
-          onUpdate={() => body && (body.scrollTop = body.scrollHeight)}
+          ref={(el) => {
+            body = el;
+            follow = true;
+          }}
+          // 只露最后几行：写进去之后滚到底；滚上去看之前的内容时不打断
+          onScroll={onScroll}
+          onUpdate={() => body && follow && (body.scrollTop = body.scrollHeight)}
         />
       </Show>
     </div>

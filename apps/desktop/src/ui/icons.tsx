@@ -20,6 +20,7 @@ import CircleX from "lucide-solid/icons/circle-x";
 import Copy from "lucide-solid/icons/copy";
 import Cpu from "lucide-solid/icons/cpu";
 import Download from "lucide-solid/icons/download";
+import Ellipsis from "lucide-solid/icons/ellipsis";
 import ExternalLink from "lucide-solid/icons/external-link";
 import FileText from "lucide-solid/icons/file-text";
 import Folder from "lucide-solid/icons/folder";
@@ -106,6 +107,7 @@ export const I = {
   error: make(CircleX),
   event: make(Puzzle),
   expanded: make(ChevronDown),
+  more: make(Ellipsis),
   up: make(ChevronUp),
   /** 复制会话 id */
   id: make(Hash),
