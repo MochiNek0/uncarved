@@ -232,9 +232,14 @@ export class Trace {
         break;
       }
       default: {
-        // 插件记的事件：类型是 插件id/名字
-        const preview = oneLine(json(lighten(e.data)));
-        put({ ...base("event", e.type), end: e.at, ...(preview && preview !== "{}" ? { preview } : {}) }, e);
+        // 插件记的事件：类型是 插件id/名字；标成用户输入的事件在轨迹里仍然是 User
+        const data = e.data as { as?: unknown; text?: unknown } | null;
+        if (data?.as === "user" && typeof data.text === "string") {
+          put({ ...base("input", "User"), end: e.at, preview: oneLine(data.text) }, e);
+        } else {
+          const preview = oneLine(json(lighten(e.data)));
+          put({ ...base("event", e.type), end: e.at, ...(preview && preview !== "{}" ? { preview } : {}) }, e);
+        }
       }
     }
     return changed;
@@ -247,11 +252,15 @@ export class Trace {
     if (!step || !sources) return undefined;
     const out: StepDetails = {};
     switch (step.kind) {
-      case "input":
+      case "input": {
+        const data = sources[0]!.data as { content?: Block[]; text?: unknown };
+        out.input = clip(data.content ? blocksText(data.content) : typeof data.text === "string" ? data.text : json(lighten(data)));
+        break;
+      }
       case "session":
       case "turn":
       case "event":
-        out.input = clip(step.kind === "input" ? blocksText((sources[0]!.data as { content?: Block[] }).content ?? []) : json(lighten(sources[0]!.data)));
+        out.input = clip(json(lighten(sources[0]!.data)));
         break;
       case "system": {
         const sys = this.#systems.get(step.seq);

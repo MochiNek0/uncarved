@@ -18,7 +18,7 @@ export type Item =
   | { kind: "assistant"; id: string; seq: number; text: string }
   | { kind: "thinking"; id: string; seq: number; text: string }
   | { kind: "tool"; id: string; seq: number; toolUseId: string; name: string; call: Text; state: ToolState; result?: Text; card?: CardBlock[]; child?: string; more?: boolean }
-  | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: CardBlock[]; more?: boolean }
+  | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: CardBlock[]; more?: boolean; as?: "user" }
   | { kind: "print"; id: string; after: number; text: Text; more?: boolean }
   /** 发给模型的系统提示词，第一次请求和之后变了时各一项（changed）；不在日志里，从日志读的对话没有它 */
   | { kind: "system"; id: string; after: number; sections: SystemSection[]; changed?: true }
@@ -501,7 +501,7 @@ export class Items {
         return this.#renderFailed(found.plugin, e.type, err);
       }
       if (!shown || !hasText(shown.line)) return;
-      this.#o.emit("add", { kind: "event", id, seq: e.seq, plugin, line: clean(firstLine(shown.line)), ...this.#expand(id, shown.details, shown.card) });
+      this.#o.emit("add", { kind: "event", id, seq: e.seq, plugin, line: clean(shown.as === "user" ? shown.line : firstLine(shown.line)), ...this.#expand(id, shown.details, shown.card), ...(shown.as === "user" ? { as: "user" as const } : {}) });
       return;
     }
     if (!e.type.endsWith("/notice")) return;

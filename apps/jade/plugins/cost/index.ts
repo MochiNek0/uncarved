@@ -166,7 +166,7 @@ export default definePlugin({
     let spent: Money | undefined;
     /** 上次记进 derived 之后又算了钱：没有单价时不往日志里写空的合计 */
     let dirty = false;
-    const show = () => ctx.status?.(spent && Object.keys(spent).length ? money(spent) : undefined);
+    const show = () => ctx.status?.(spent && Object.keys(spent).length ? `spent ${money(spent)}` : undefined);
     ctx.kernel.hook({
       kind: "observe",
       point: "event",

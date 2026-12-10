@@ -2,7 +2,7 @@
 // 要人看的（等审批、出错、被拒、改了文件的 diff）不收进组：照旧是卡片，把组断开。只有一步的不成组。
 
 import { messages } from "./i18n.ts";
-import type { CardBlock, Item } from "./protocol.ts";
+import type { CardBlock, Item, Text } from "./protocol.ts";
 
 const m = messages(
   {
@@ -17,7 +17,7 @@ const m = messages(
 
 export type Segment = { key: string; item: Item } | { key: string; steps: Item[]; live: boolean };
 
-const isStep = (i: Item): boolean => i.kind === "tool" || i.kind === "thinking" || i.kind === "event";
+const isStep = (i: Item): boolean => i.kind === "tool" || i.kind === "thinking" || (i.kind === "event" && i.as !== "user");
 
 /** 要人看的工具项：不收进组 */
 export function standsOut(i: Item): boolean {
@@ -30,6 +30,25 @@ export function answersOf(i: Item): Extract<CardBlock, { type: "answers" }> | un
   if (i.kind !== "tool" || i.state !== "done") return undefined;
   const b = i.card?.find((x) => x.type === "answers");
   return b && Array.isArray((b as { answers?: unknown }).answers) ? (b as Extract<CardBlock, { type: "answers" }>) : undefined;
+}
+
+const textOf = (t: Text): string => {
+  if (typeof t === "string") return t;
+  if (Array.isArray(t)) return (t as readonly Text[]).map(textOf).join("");
+  return String((t as { text?: unknown }).text ?? "");
+};
+
+/** 右侧刻度列出的用户消息：普通用户消息，以及渲染器标成用户消息的插件事件 */
+export function userMessages(items: readonly Item[]): { id: string; text: string }[] {
+  const out: { id: string; text: string }[] = [];
+  for (const i of items) {
+    if (i.kind === "user" && i.text.trim()) out.push({ id: i.id, text: i.text });
+    else if (i.kind === "event" && i.as === "user") {
+      const text = textOf(i.line);
+      if (text.trim()) out.push({ id: i.id, text });
+    }
+  }
+  return out;
 }
 
 /** 按顺序切成段：key 稳定（组用它第一项的 id），往后加项时组还是那个组。busy：会话在跑，最后一组算正在进行 */

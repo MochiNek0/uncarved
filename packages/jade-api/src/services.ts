@@ -149,8 +149,8 @@ export interface ToolRenderer {
 /** 插件自己的事件（hook 的 ctx.emit 写入的）怎么显示。只能为自己的事件注册：event 不带 "<插件 id>/" 前缀 */
 export interface EventRenderer {
   event: string;
-  /** line 显示成一行，details 是展开后的内容，card 是桌面版卡片里的内容（同 ToolRenderer.result）；返回 undefined 时不显示 */
-  render(data: unknown): { line: Text; details?: Text; card?: CardBlock[] } | undefined;
+  /** line 显示成一行，details 是展开后的内容，card 是桌面版卡片里的内容（同 ToolRenderer.result）；返回 undefined 时不显示。as: "user" 让桌面版把 line 画成用户气泡 */
+  render(data: unknown): { line: Text; details?: Text; card?: CardBlock[]; as?: "user" } | undefined;
 }
 
 /** 一个改了的文件：卡片里的文件列表、桌面版"这一轮改了哪些文件" */

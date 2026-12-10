@@ -7,12 +7,12 @@ import type { App } from "../app.ts";
 import { intlLocale, messages } from "../i18n.ts";
 import { newStreamed, renderMarkdown, streamMarkdown } from "../markdown.ts";
 import type { CardBlock, Item } from "../protocol.ts";
-import { answersOf, doing, type Segment, segments, summary } from "../steps.ts";
+import { answersOf, doing, type Segment, segments, summary, userMessages } from "../steps.ts";
 import type { SessionState } from "../store.ts";
 import { Blocks, Files } from "./Blocks.tsx";
 import { I } from "./icons.tsx";
 import { Pulse } from "./Pulse.tsx";
-import { Txt } from "./Txt.tsx";
+import { plain, Txt } from "./Txt.tsx";
 
 type Of<K extends Item["kind"]> = Extract<Item, { kind: K }>;
 const kind = <K extends Item["kind"]>(i: Item, k: K): Of<K> | false => (i.kind === k ? (i as Of<K>) : false);
@@ -112,7 +112,7 @@ export function Conversation(props: { app: App; s: SessionState }) {
   const byKey = createMemo(() => new Map(segs().map((g) => [g.key, g])));
 
   // ---------- 右边的"我发过的"：一条一道横线，指上去展开成列表，点了滚回那条 ----------
-  const mine = createMemo(() => props.s.items.filter((i): i is Of<"user"> => i.kind === "user" && !!i.text?.trim()));
+  const mine = createMemo(() => userMessages(props.s.items));
   /** 现在看到的是哪一条之后的内容：顶上往下 1/3 处之前最后一条 */
   const [at, setAt] = createSignal<string>();
   const track = () => {
@@ -526,7 +526,16 @@ function EventCard(props: { app: App; s: SessionState; item: Of<"event">; row?: 
     setOpen(!open());
     if (open() && props.item.more) void props.app.details(props.s.id, props.item.id);
   };
-  return (
+  return props.item.as === "user" ? (
+    <div class="msg user" data-id={props.item.id}>
+      <div class="bubble">
+        <Txt t={props.item.line} />
+      </div>
+      <div class="msg-actions">
+        <CopyButton text={plain(props.item.line)} />
+      </div>
+    </div>
+  ) : (
     <div class={`card event ${props.row ? "row" : ""}`}>
       <div class="card-head" onClick={toggle}>
         <span class="icon">

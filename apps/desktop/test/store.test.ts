@@ -116,6 +116,13 @@ describe("notifications", () => {
     expect([s.busy, s.status]).toEqual([undefined, {}]);
   });
 
+  test("usage notifications keep the parts that were not sent, including the session total", () => {
+    const app = opened();
+    apply(app, "w", "usage", { session: "s", context: 1200, spent: { input: 1000, output: 200 } });
+    apply(app, "w", "usage", { session: "s", speed: { tps: 42 } });
+    expect(app.sessions.s!.usage).toEqual({ context: 1200, spent: { input: 1000, output: 200 }, speed: { tps: 42 } });
+  });
+
   test("a session's notice of any level is one line in its conversation, rewritten in place (a model retry's countdown), coloured by level", () => {
     const app = opened();
     const s = app.sessions.s!;

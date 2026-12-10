@@ -46,6 +46,8 @@ export class DesktopUI {
   #closed = false;
   /** 子会话 → 父会话（desktop 插件在自己的 session() 里记下） */
   readonly #parents = new Map<string, string>();
+  /** 会话 → 插件 → 当前作用域：旧会话延迟 dispose 时不要清掉新会话的状态 */
+  readonly #scopes = new Map<string, Map<string, object>>();
   /** 外壳里输入框的文字（draft/changed）：Draft.text() 是同步的，只能读这份 */
   readonly #drafts = new Map<string, string>();
   #notices = 0;
@@ -97,6 +99,7 @@ export class DesktopUI {
   /** 会话离开了：忘掉它的输入框和后台任务 */
   forget(session: string): void {
     this.#drafts.delete(session);
+    this.#scopes.delete(session);
   }
 
   /** 后台任务的完整输出；没有这个任务时 undefined */
@@ -233,8 +236,13 @@ export class DesktopUI {
 
   #sessionUI(session: string, plugin: string): SessionUI {
     let gone = false;
+    let plugins = this.#scopes.get(session);
+    if (!plugins) this.#scopes.set(session, (plugins = new Map()));
+    const token = {};
+    plugins.set(plugin, token);
+    const current = () => this.#scopes.get(session)?.get(plugin) === token;
     const send = (method: string, params: Record<string, unknown>) => {
-      if (!gone) this.#notify(method, { session, ...params });
+      if (!gone && current()) this.#notify(method, { session, ...params });
     };
     return {
       status: (text) => {
@@ -256,9 +264,12 @@ export class DesktopUI {
       },
       dispose: () => {
         if (gone) return;
+        gone = true;
+        if (!current()) return;
+        plugins.delete(plugin);
+        if (plugins.size === 0) this.#scopes.delete(session);
         this.#notify("status", { session, plugin });
         this.#notify("panel", { session, plugin });
-        gone = true;
       },
     };
   }

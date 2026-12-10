@@ -7,7 +7,7 @@
 // 当作普通消息发出去。
 
 import type { Block, Message } from "uncarved";
-import { definePlugin, type Span } from "@uncarved/jade-api";
+import { definePlugin } from "@uncarved/jade-api";
 import type { Renderers, Steer } from "@uncarved/jade-api/services";
 
 const ID = "jade/steer";
@@ -38,10 +38,6 @@ function changed(): void {
     }
   }
 }
-
-// 带语义样式的文字（jade-api 的 Text）：怎么画由前端决定
-const bold = (text: string): Span => ({ text, style: "bold" });
-const dim = (text: string): Span => ({ text, style: "dim" });
 
 export default definePlugin({
   process(ctx) {
@@ -82,7 +78,7 @@ export default definePlugin({
       render(data) {
         const text = (data as { text?: unknown } | null)?.text;
         if (typeof text !== "string") return undefined;
-        return { line: ["\n", bold(`› ${text.replace(/\n/g, "\n  ")}`), " ", dim("(sent while working)")] };
+        return { line: text, as: "user" };
       },
     });
   },
@@ -121,7 +117,7 @@ export default definePlugin({
           try {
             // 先落盘再用（I-5）；事件给前端显示
             await hook.record(KEY, said);
-            for (const text of texts) await hook.emit("said", { text });
+            for (const text of texts) await hook.emit("said", { text, as: "user" });
           } catch (e) {
             entry.pending.unshift(...texts);
             throw e;

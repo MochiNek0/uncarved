@@ -34,7 +34,7 @@ const provider = {
     await new Promise((r) => setTimeout(r, next.delay ?? 0));
     if (next.tool) return { model: "s1", stopReason: "tool_use", content: [{ kind: "tool_use", id: "call" + n, name: next.tool.name, input: next.tool.input, origin, trust: "trusted" }] };
     const heard = req.messages.at(-1).content.map((b) => b.text ?? "").join("");
-    return { model: "s1", stopReason: "end", content: [{ kind: "text", text: next.say + " <" + heard + ">", origin, trust: "trusted" }] };
+    return { model: "s1", stopReason: "end", content: [{ kind: "text", text: next.say + " <" + heard + ">", origin, trust: "trusted" }], ...(next.usage ? { usage: next.usage } : {}) };
   },
 };
 export default { process(ctx) {
@@ -42,7 +42,7 @@ export default { process(ctx) {
   ctx.provide("models@1", { current: () => ({ kind: "scripted", model: "s1", via: "a script", contextWindow: 1000, vision: true }), complete: provider.complete, list: async () => [] });
 } };`;
 
-type Step = { say: string; delay?: number } | { tool: { name: string; input: unknown }; delay?: number };
+type Step = { say: string; delay?: number; usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number } } | { tool: { name: string; input: unknown }; delay?: number };
 type Message = { jsonrpc: "2.0"; id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { code: number; message: string } };
 
 async function desktop(script: Step[], childScript: Step[] = [], config?: Record<string, unknown>) {
@@ -150,6 +150,25 @@ describe("jade --desktop", () => {
     const phases = d.notes("session/phase", s).map((m) => m.params!.busy);
     expect(phases).toContain("Working");
     await d.next(() => d.notes("session/phase", s).at(-1)?.params?.busy === undefined);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("the status bar reports the session's token usage and the cost at the configured price", async () => {
+    const d = await desktop([{ say: "one", usage: { inputTokens: 100_000, outputTokens: 10_000 } }], [], {
+      "jade/cost": { prices: { s1: { input: 10, output: 20 } } },
+    });
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "hello" });
+    await d.turnEnded(s);
+    await Bun.sleep(100);
+    expect(d.notes("status", s).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20" });
+    expect(d.notes("usage", s).at(-1)?.params).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
+    await d.call("session/close", { session: s });
+    const resumed = (await d.call("session/open", { resume: s })).session as string;
+    await Bun.sleep(100);
+    expect(d.notes("usage", resumed).at(-1)?.params).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
+    expect(d.notes("status", resumed).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20" });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

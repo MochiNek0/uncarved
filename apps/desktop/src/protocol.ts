@@ -14,7 +14,7 @@ export type Item =
   | { kind: "assistant"; id: string; seq: number; text: string }
   | { kind: "thinking"; id: string; seq: number; text: string }
   | { kind: "tool"; id: string; seq: number; toolUseId: string; name: string; call: Text; state: ToolState; result?: Text; card?: CardBlock[]; child?: string; more?: boolean }
-  | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: CardBlock[]; more?: boolean }
+  | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: CardBlock[]; more?: boolean; as?: "user" }
   | { kind: "print"; id: string; after: number; text: Text; more?: boolean }
   | { kind: "system"; id: string; after: number; sections: SystemSection[]; changed?: true }
   | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage; changes?: FileChange[]; untracked?: true };

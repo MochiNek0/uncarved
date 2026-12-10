@@ -85,7 +85,7 @@ type Item =
       card?: Block[];                 // 卡片的内容（4.3）：渲染器给了才有
       child?: string;                 // 这次调用开的子会话（子 Agent），点开看它的对话（5.1）
       more?: boolean }                // 有展开的内容（details、完整结果、省略掉的块）：点开时 item/details 去取
-  | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: Block[]; more?: boolean }   // 插件事件（renderers.forEvent）
+  | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: Block[]; more?: boolean; as?: "user" }   // 插件事件（renderers.forEvent）；as: "user" 画成用户气泡
   | { kind: "print"; id: string; after: number; text: Text; more?: boolean }   // 命令的 ctx.print、命令返回的文字；after 是它之前最后一项的 seq
   | { kind: "system"; id: string; after: number;                              // 发给模型的系统提示词，after 是那次 model.requested 的 seq
       sections: { plugin: string; source?: string; text: string; trusted: boolean; stable: boolean }[];
@@ -118,7 +118,7 @@ type Block =
 type FileChange = { path: string; status: "added" | "modified" | "deleted"; added: number; removed: number }
 ```
 
-- **块从哪来：** `renderers@1` 的 `ToolRenderer.result` 和 `EventRenderer.render` 的返回值加一个可选的 `card?: Block[]`（jade-api 加可选字段，升小版本）。终端界面不看 `card`，照旧用 `line` 和 `details`；只给了 `details` 的渲染器在窗口里是一个 `text` 块，所以没改的插件照样能显示。
+- **块从哪来：** `renderers@1` 的 `ToolRenderer.result` 和 `EventRenderer.render` 的返回值加一个可选的 `card?: Block[]`（jade-api 加可选字段，升小版本）。终端界面不看 `card`，照旧用 `line` 和 `details`；只给了 `details` 的渲染器在窗口里是一个 `text` 块，所以没改的插件照样能显示。`EventRenderer.render` 还可以返回 `as: "user"`，让桌面版把 `line` 画成用户气泡，并且不收进过程组（`jade/steer` 用它显示工作中发给模型的消息）。
 - **内置插件给的块：** 写文件的工具（`write_file`、`edit` 一类）给 `diff`（`before` 已经有了）；`bash` 一类给 `terminal`；`read` 给 `code`；`grep`、`glob` 给 `files` 或 `code`；`web_fetch` 给 `markdown`；computer use 的截图给 `image`；`todo` 给 `table` 或 `markdown`。这些是改各插件的渲染器，不改工具。
 - **大小：** 一项的 `card` 序列化后超过 16 KB 时，jade 这一侧从后往前把块换成 `omitted: true`，并标 `more: true`。`terminal` 的输出只留最后 200 行，完整的经 `item/details`。
 - **卡片默认折叠**成标题行，正在运行、出错、等审批的展开；"详细"开关（外壳的设置）让所有卡片默认展开。
@@ -216,7 +216,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `session/trace` | `{ session }` | `{ steps: Step[], more: boolean }` | 整个会话的轨迹，最多最近的 5000 步（`more` 说前面还有）；之后的经 `trace` 通知来 |
 | `trace/details` | `{ session, id }` | `{ input?, output? }` | 一步完整的输入、输出（每段最多 200 KB）；没有这一步回 1003 |
 
-`Step` 是 `{ id, seq, turn, kind, at, end?, title, preview?, state?, parent?, model?, usage?, stopReason?, decidedBy?, child? }`（`apps/jade/plugins/desktop/trace.ts`）。`kind` 是 input、request、system、thinking、text、tool、event、turn、session；回复里的块、工具调用和 system 的 `parent` 是那次请求。工具的用时从放行（或用户批准）算起，等审批的时间不算。system 是这次请求发出的系统提示词，只在第一次和变了时有（同对话里的 `system` 项，4.2）：预览是段数和字数，或者加了、去掉了哪个插件的段落（"+ jade/modes"）；`trace/details` 的 `input` 是整份，`output` 是和上一次比加了、去掉了的段落。和对话项一样从日志里的 `derived.recorded`（4.2）算，重启、恢复后仍在。
+`Step` 是 `{ id, seq, turn, kind, at, end?, title, preview?, state?, parent?, model?, usage?, stopReason?, decidedBy?, child? }`（`apps/jade/plugins/desktop/trace.ts`）。`kind` 是 input、request、system、thinking、text、tool、event、turn、session；回复里的块、工具调用和 system 的 `parent` 是那次请求。工具的用时从放行（或用户批准）算起，等审批的时间不算。system 是这次请求发出的系统提示词，只在第一次和变了时有（同对话里的 `system` 项，4.2）：预览是段数和字数，或者加了、去掉了哪个插件的段落（"+ jade/modes"）；`trace/details` 的 `input` 是整份，`output` 是和上一次比加了、去掉了的段落。和对话项一样从日志里的 `derived.recorded`（4.2）算，重启、恢复后仍在。插件事件的 `data` 带 `as: "user"` 时，轨迹按 `User` 输入步骤显示，不显示插件事件类型；`jade/steer` 用它表示工作中发给模型的消息。
 
 ## 6. jade → 外壳的通知
 
@@ -231,6 +231,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `command/progress` | `{ session, text?: Text }` | 命令运行中的临时显示（`CommandContext.progress`） |
 | `session/phase` | `{ session, busy?: "Working" \| "Running" \| "Interrupting", queued: string[] }` | 忙不忙、等着发的消息（steer 的在前） |
 | `status` | `{ session, plugin, segment?: StatusSegment }` | 状态栏上插件的一段；没有就是去掉 |
+| `usage` | `{ session, context?, speed?, cache?, spent?: { input: number, output: number } }` | 状态栏的用量：最近上下文、输出速度、缓存命中率、本会话累计输入输出；没带的部分不变。恢复会话时从日志重算后先发一次 |
 | `panel` | `{ session, plugin, text?: Text }` | 输入框上方插件的一块 |
 | `draft/set` · `draft/insert` · `draft/hint` | `{ session, text? }` | 插件改输入框（`withdraw`、`suggest`）。外壳改完后照常发 `draft/changed` |
 | `notify` | `{ session?, message, level }` | 没有 `session` 的显示在当前窗口 |

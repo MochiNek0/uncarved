@@ -4,15 +4,28 @@ import { UsageMeter } from "../plugins/desktop/usage.ts";
 
 const responded = (usage: Usage | undefined, model = "m1"): LogEvent =>
   ({ seq: 1, type: "model.responded", at: "", origin: { by: "model", provider: "p", model }, data: { content: [], usage } }) as unknown as LogEvent;
+const plugin = (usage: unknown): LogEvent =>
+  ({ seq: 2, type: "test/used", at: "", origin: { by: "plugin", id: "test/p" }, data: { usage } }) as unknown as LogEvent;
 
 test("usage: context and cache hit rate from a reply, the average over this model's requests", () => {
   const m = new UsageMeter();
-  expect(m.responded(responded({ inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0 }))).toEqual({ context: 1200, cache: { last: 0, avg: 0 } });
+  expect(m.responded(responded({ inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0 }))).toEqual({ context: 1200, cache: { last: 0, avg: 0 }, spent: { input: 1000, output: 200 } });
   // 报过缓存之后没带字段：没命中
   expect(m.responded(responded({ inputTokens: 1000, outputTokens: 0, cacheReadTokens: 900 }))?.cache).toEqual({ last: 0.9, avg: 0.45 });
   expect(m.responded(responded({ inputTokens: 1000, outputTokens: 0 }))?.cache).toEqual({ last: 0, avg: 0.3 });
   // 换了模型：重新累计；这个模型没报过缓存，不显示
-  expect(m.responded(responded({ inputTokens: 500, outputTokens: 0 }, "m2"))).toEqual({ context: 500 });
+  expect(m.responded(responded({ inputTokens: 500, outputTokens: 0 }, "m2"))).toEqual({ context: 500, spent: { input: 3500, output: 200 } });
+});
+
+test("usage: plugin requests count toward the session total; replay rebuilds it from the log", () => {
+  const m = new UsageMeter();
+  expect(m.event(responded({ inputTokens: 100, outputTokens: 20 }))?.spent).toEqual({ input: 100, output: 20 });
+  expect(m.event(plugin({ inputTokens: 30, outputTokens: 4, cacheReadTokens: 10 }))?.spent).toEqual({ input: 130, output: 24 });
+  expect(m.event(plugin({ inputTokens: "lots" }))).toBeUndefined();
+  expect(m.replay([responded({ inputTokens: 100, outputTokens: 20 }), plugin({ inputTokens: 30, outputTokens: 4 }), responded({ inputTokens: 50, outputTokens: 5 })])).toEqual({
+    context: 55,
+    spent: { input: 180, output: 29 },
+  });
 });
 
 test("usage: speed counts from the first delta, the exact one uses the reported output tokens", async () => {

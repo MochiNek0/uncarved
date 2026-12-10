@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Item, ToolState } from "../src/protocol.ts";
-import { doing, segments, summary } from "../src/steps.ts";
+import { doing, segments, summary, userMessages } from "../src/steps.ts";
 
 const tool = (seq: number, name = "read_file", state: ToolState = "done", extra: Partial<Item> = {}): Item =>
   ({ kind: "tool", id: `t${seq}`, seq, toolUseId: `u${seq}`, name, call: `${name}()`, state, ...extra }) as Item;
@@ -15,6 +15,19 @@ describe("steps", () => {
   test("tool calls, thoughts and events in a row are one group; messages break it", () => {
     const ev: Item = { kind: "event", id: "e3", seq: 3, plugin: "jade/approval", line: "reviewed" };
     expect(keys([user(0), think(1), tool(2), ev, tool(4, "bash"), say(5)])).toEqual(["u0", "[k1,t2,e3,t4]", "a5"]);
+  });
+
+  test("a user-message event stays outside the process group", () => {
+    const ev: Item = { kind: "event", id: "e2", seq: 2, plugin: "jade/steer", line: "› wait", as: "user" };
+    expect(keys([tool(1), ev, tool(3)])).toEqual(["t1", "e2", "t3"]);
+  });
+
+  test("the right-hand ticks include messages sent while working", () => {
+    const ev: Item = { kind: "event", id: "e2", seq: 2, plugin: "jade/steer", line: "wait", as: "user" };
+    expect(userMessages([user(1), ev])).toEqual([
+      { id: "u1", text: "do it" },
+      { id: "e2", text: "wait" },
+    ]);
   });
 
   test("a single step is not grouped", () => {

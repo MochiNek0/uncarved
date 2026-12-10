@@ -1409,7 +1409,8 @@ header.title .back {
   flex: 1;
 }
 /* 速度的数字一直在变：等宽数字，旁边的段不跟着挪 */
-.usage-speed {
+.usage-speed,
+.usage-spent {
   font-variant-numeric: tabular-nums;
 }
 .statusbar > span,

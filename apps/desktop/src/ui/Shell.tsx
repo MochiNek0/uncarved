@@ -73,6 +73,8 @@ const m = messages(
     showMore: "Show more",
     gitBranch: "Git branch",
     contextHint: "Context: the last reply's input plus output, roughly where the next request starts, out of the model's context window",
+    spentHint: "Session token usage, including sub-agents and compaction",
+    spent: (input: string, output: string) => `tokens ${input} in / ${output} out`,
     ctx: "ctx",
     speedLive: "Output speed, estimated while the reply streams",
     speedLast: "Output speed of the last reply",
@@ -120,6 +122,8 @@ const m = messages(
     showMore: "显示更多",
     gitBranch: "Git 分支",
     contextHint: "上下文：上一次回复的输入加输出，大致是下一次请求的起点，占模型上下文窗口的多少",
+    spentHint: "本会话累计消耗的 Token，包含子 Agent 和压缩",
+    spent: (input, output) => `Token ${input} 输入 / ${output} 输出`,
     ctx: "上下文",
     speedLive: "输出速度，回复生成时的估计值",
     speedLast: "上一次回复的输出速度",
@@ -765,6 +769,13 @@ function UsageSegments(props: { u: UsageInfo; limit?: number }) {
   };
   return (
     <>
+      <Show when={props.u.spent}>
+        {(v) => (
+          <span class="usage-spent" title={m().spentHint}>
+            {m().spent(tokens(v().input), tokens(v().output))}
+          </span>
+        )}
+      </Show>
       <Show when={props.u.context !== undefined}>
         <span
           class={(pct() ?? 0) >= 80 ? "t-warn" : ""}

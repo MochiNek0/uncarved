@@ -58,6 +58,15 @@ test("each request, the blocks it returned, each tool call and plugin events bec
   expect(bash!.end).toBe("2026-12-07T10:00:03.100Z");
 });
 
+test("a plugin event marked as user input becomes a User step, not a plugin event", () => {
+  const t = new Trace();
+  t.add(ev("input.received", { kind: "message", content: [text("start")] }, "2026-12-07T10:00:01.000Z", "user"));
+  const changed = t.add(ev("jade/steer/said", { text: "also check this", as: "user" }, "2026-12-07T10:00:02.000Z", "plugin"));
+  expect(changed).toHaveLength(1);
+  expect(changed[0]).toMatchObject({ kind: "input", title: "User", turn: 1, preview: "also check this" });
+  expect(t.details(changed[0]!.id)).toEqual({ input: "also check this" });
+});
+
 test("details give the full input and output of a step", () => {
   const t = traceOf(log());
   expect(t.details("tu1")).toEqual({ input: '{\n  "path": "a.ts"\n}', output: "line 1" });
