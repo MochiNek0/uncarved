@@ -30,22 +30,18 @@ export type DesktopUpdateStatus =
   | { kind: "ready"; release: Release; warning?: string }
   | { kind: "failed"; why: string; release?: Release };
 
-export interface DesktopUpdateMessages {
-  available(version: string): string;
-  download: string;
-  ready(version: string): string;
-  installFailed(why: string): string;
-}
-
 const releaseOf = (version: string): Release => ({ version, url: `${RELEASES_PAGE}tag/${TAG_PREFIX}${version}` });
 const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export type DesktopUpdateController = ReturnType<typeof createDesktopUpdates>;
 
-export function createDesktopUpdates(updates: Updates, messages: DesktopUpdateMessages, notify: (message: string, level?: "error" | "info", link?: { label: string; url: string }) => void, channel: () => UpdateChannel = () => "stable") {
+/** 状态只在标题栏的入口和设置页里显示，不弹提示 */
+export function createDesktopUpdates(updates: Updates, channel: () => UpdateChannel = () => "stable") {
   const [status, setStatus] = createSignal<DesktopUpdateStatus>({ kind: "idle" });
-  const [lastChecked, setLastChecked] = createSignal(updates.lastChecked(channel()));
-  /** 自动检查/下载和手动操作不会并发；后来的操作等当前这次做完 */
+  // 上次检查时间从缓存读：换了通道就是那个通道的；每次检查完重读一次
+  const [checks, setChecks] = createSignal(0);
+  const lastChecked = () => (checks(), updates.lastChecked(channel()));
+  /** 自动检查/下载和手动操作不会并发 */
   let task: Promise<void> | undefined;
   const exclusive = (fn: () => Promise<void>) => {
     if (task) return task;
@@ -53,24 +49,41 @@ export function createDesktopUpdates(updates: Updates, messages: DesktopUpdateMe
     return task;
   };
 
-  const doDownload = (release: Release, automatic: boolean) => async () => {
+  const doDownload = (release: Release) => async () => {
     // 已经下载过同一个版本（例如启动时恢复过）：直接显示待安装，不再走一次下载
-    if (await updates.pending().catch(() => null) === release.version) {
+    if ((await updates.pending().catch(() => null)) === release.version) {
       setStatus({ kind: "ready", release });
-      if (automatic) notify(messages.ready(release.version), "info");
       return;
     }
+    const before = status();
     setStatus({ kind: "downloading", release });
     try {
       await updates.download(release.version, (fraction) => setStatus((s) => (s.kind === "downloading" && s.release.version === release.version ? { ...s, fraction } : s)));
       setStatus({ kind: "ready", release });
-      if (automatic) notify(messages.ready(release.version), "info");
     } catch (e) {
-      setStatus({ kind: "failed", why: why(e), release });
-      if (automatic) notify(messages.available(release.version), "info", { label: messages.download, url: release.url });
+      // 下新版本失败时，已经下好的旧版本还在 Rust 里：照样可以重启安装它
+      setStatus(before.kind === "ready" ? before : { kind: "failed", why: why(e), release });
     }
   };
-  const download = (release: Release, automatic: boolean) => exclusive(doDownload(release, automatic));
+
+  /** automatic：后台定时检查，不显示"正在检查"、查到就下载、查不到不报错；手动检查绕过缓存并显示结果 */
+  const runCheck = (automatic: boolean) => async () => {
+    const before = status();
+    // 已经下载好的更新一直保留"立即重启"，检查只在后台进行
+    const keep = before.kind === "ready";
+    if (!automatic && !keep) setStatus({ kind: "checking" });
+    try {
+      const release = await updates.check(!automatic, channel());
+      if (release) {
+        if (automatic || (keep && before.release.version !== release.version)) await doDownload(release)();
+        else if (!keep) setStatus({ kind: "newer", release });
+      } else if (!keep) setStatus(automatic ? (before.kind === "failed" || before.kind === "newer" ? { kind: "idle" } : before) : { kind: "current" });
+    } catch (e) {
+      if (!keep && !automatic) setStatus({ kind: "failed", why: why(e) });
+    } finally {
+      setChecks((n) => n + 1);
+    }
+  };
 
   return {
     status,
@@ -86,41 +99,25 @@ export function createDesktopUpdates(updates: Updates, messages: DesktopUpdateMe
         // 查询不了就照常检查
       }
     },
-    /** automatic：启动时静默检查并下载；手动检查绕过缓存并显示错误 */
-    check(automatic = false) {
-      return exclusive(async () => {
-        setStatus({ kind: "checking" });
-        try {
-          const release = await updates.check(!automatic, channel());
-          setLastChecked(updates.lastChecked(channel()));
-          if (!release) {
-            if (status().kind !== "ready") setStatus({ kind: automatic ? "idle" : "current" });
-          } else if (automatic) await doDownload(release, true)();
-          else {
-            setStatus({ kind: "newer", release });
-            notify(messages.available(release.version), "info");
-          }
-        } catch (e) {
-          setStatus({ kind: "failed", why: why(e) });
-        }
-      });
+    /** 正在下载或检查时，等它做完再查（例如下载中途换了通道） */
+    check(automatic = false): Promise<void> {
+      if (task) return task.then(() => exclusive(runCheck(automatic)));
+      return exclusive(runCheck(automatic));
     },
     download() {
       if (task) return task;
       const s = status();
-      if (s.kind === "newer") return download(s.release, false);
-      if (s.kind === "failed" && s.release) return download(s.release, false);
+      if (s.kind === "newer" || (s.kind === "failed" && s.release)) return exclusive(doDownload(s.release!));
       return Promise.resolve();
     },
+    /** 失败时 Rust 保留着待安装包：继续显示"立即重启"并带上原因，可以直接重试 */
     async install() {
       try {
         await updates.install();
       } catch (e) {
-        // 安装失败时 Rust 保留着待安装包：继续显示“立即重启”，可以直接重试
         const s = status();
         if (s.kind === "ready") setStatus({ ...s, warning: why(e) });
         else setStatus({ kind: "failed", why: why(e), ...(s.kind === "failed" && s.release ? { release: s.release } : {}) });
-        notify(messages.installFailed(why(e)));
       }
     },
   };

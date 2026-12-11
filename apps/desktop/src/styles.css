@@ -2594,10 +2594,89 @@ button.primary,
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 76px;
+  height: 44px;
   flex: none;
   margin-bottom: -4px;
-  padding: 32px 4px 0 6px;
+  padding: 0 4px 0 6px;
+}
+/* 侧栏最上面一行：和右边窗口按钮那一行（.window-bar）一样高，空着时只是拖动区域 */
+.side-top {
+  flex: none;
+  height: 32px;
+  margin-bottom: -8px;
+  position: relative;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  padding: 0 0 0 2px;
+}
+/* 更新入口：一行纯文字加图标，没有底色，和侧栏其他文字一个样子；下好了用正文色，失败用错误色 */
+.update-entry {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+}
+/* 侧栏收起时在窗口按钮那一行：靠左，和侧栏展开时的位置差不多 */
+/* 左边距 = 下面标题栏里吉祥物的左边：20 - 12 + (30 - 20) / 2；窄窗口量出来是 20 */
+.window-bar .update-entry {
+  margin-right: auto;
+  padding-left: 13px;
+  display: flex;
+  align-items: center;
+}
+.window-bar .update-pill {
+  padding-left: 0;
+}
+.window-bar .update-panel {
+  left: 8px;
+}
+.update-pill {
+  height: 24px;
+  max-width: 100%;
+  padding: 0 6px;
+  border: none;
+  background: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  cursor: pointer;
+  color: var(--fg-dim);
+}
+.update-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.update-pill:hover,
+.update-pill.ready {
+  color: var(--fg);
+}
+.update-pill.error {
+  color: var(--error);
+}
+.update-panel {
+  position: absolute;
+  left: 0;
+  width: 244px;
+  max-width: calc(100vw - 24px);
+  top: calc(100% + 2px);
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 14%);
+}
+.update-panel p {
+  margin: 0 0 10px;
+  font-size: var(--text-sm);
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.update-panel-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
 }
 .brand-logo {
   width: 22px;
@@ -2690,10 +2769,10 @@ body.resizing {
 body.resizing .sidebar {
   transition: none;
 }
+/* 左边距和会话的标题栏一样（20px）：收起侧栏时吉祥物在两种标题栏里位置相同，换页不跳 */
 header.title.bare {
   border-bottom: none;
   min-height: 40px;
-  padding-left: 12px;
 }
 /* 收起侧栏后的开关：吉祥物，指上去换成侧栏图标 */
 /* 宽度固定：换图标时后面的标题不挪 */
@@ -3168,6 +3247,9 @@ dl.meta dd {
 /* ---------- 窄窗口（手机、分屏）：侧栏是抽屉，审阅、轨迹的详情盖满，边距变小 ---------- */
 
 @media (max-width: 720px) {
+  .window-bar .update-entry {
+    padding-left: 20px;
+  }
   .sidebar {
     position: fixed;
     top: 0;
@@ -3335,69 +3417,6 @@ dl.meta dd {
   height: 32px;
   position: relative;
   z-index: 40;
-}
-.update-indicator {
-  position: relative;
-  margin-right: auto;
-  min-width: 0;
-}
-.update-indicator-button {
-  height: 24px;
-  margin: 4px 0 0 8px;
-  padding: 0 9px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--fg-dim);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-xs);
-  max-width: min(360px, 50vw);
-}
-.update-indicator-button span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.update-indicator-button:hover {
-  background: var(--bg-hover);
-  color: var(--fg);
-}
-.update-indicator-button.ready {
-  color: var(--accent);
-}
-.update-indicator-button.error {
-  color: var(--red, #c42b1c);
-}
-.update-indicator-panel {
-  position: absolute;
-  top: 30px;
-  left: 8px;
-  width: min(340px, calc(100vw - 32px));
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg);
-  box-shadow: 0 8px 28px rgb(0 0 0 / 18%);
-}
-.update-indicator-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: var(--text-sm);
-}
-.update-indicator-panel p {
-  margin: 6px 0 10px;
-  color: var(--fg-dim);
-  font-size: var(--text-xs);
-  overflow-wrap: anywhere;
-}
-.update-indicator-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
 }
 .work-body {
   flex: 1;

@@ -6,6 +6,7 @@ import Activity from "lucide-solid/icons/activity";
 import ArrowLeft from "lucide-solid/icons/arrow-left";
 import ArrowUp from "lucide-solid/icons/arrow-up";
 import Ban from "lucide-solid/icons/ban";
+import RefreshCw from "lucide-solid/icons/refresh-cw";
 import Bot from "lucide-solid/icons/bot";
 import Brain from "lucide-solid/icons/brain";
 import BriefcaseBusiness from "lucide-solid/icons/briefcase-business";
@@ -103,6 +104,7 @@ export const I = {
   collapsed: make(ChevronRight),
   denied: make(Ban),
   download: make(Download),
+  update: make(RefreshCw),
   done: make(Check),
   error: make(CircleX),
   event: make(Puzzle),

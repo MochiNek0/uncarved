@@ -64,7 +64,7 @@
   "jade/prompts": { "claudeInstructions": false },
   // computer use（Beta）：/computer on|off 改的就是 enabled；model 是子会话用的模型（要能看图片），不写时用会话的模型
   "jade/computer": { "enabled": true, "model": "claude-sonnet-5-5" },
-  // 自动更新：enabled 控制启动和每 6 小时的检查，auto 控制是否后台安装，channel 是 stable（npm latest）或 prerelease（npm next）
+  // 自动更新：enabled 控制启动和每 6 小时的检查，auto 控制是否后台安装，channel 是 stable（npm latest）或 prerelease（npm latest 和 next 里更新的那个）
   "jade/update": { "enabled": true, "auto": true, "channel": "stable" },
   // 不在 shell 命令之前给工作区拍快照（/undo 就撤销不了命令的改动）
   "jade/undo": { "shell": false },

@@ -1,7 +1,7 @@
 // 桌面版自己的更新（tauri-plugin-updater）：窗口里的 src/updates.ts 照旧查 GitHub 上最新的 desktop-v* 发布，
 // 查到了交给这里，从那个发布下载 latest.json 和对应这个系统的安装包，用 tauri.conf.json 里的公钥验签名。
 // 下载完先放着：窗口里点"重启并更新"马上装、重启；没点的话窗口关掉时装（Windows 上 NSIS 被动安装，不重启）。
-// 发布都是预发布，GitHub 的 releases/latest 指不到，所以端点每次按版本拼（desktop-release.yml 传 latest.json）
+// 发布有正式版也有预发布，GitHub 的 releases/latest 指的是 jade 的发布，所以端点每次按版本拼（desktop-release.yml 传 latest.json）
 
 use std::sync::Mutex;
 
@@ -73,13 +73,17 @@ pub fn update_pending(pending: State<'_, Pending>) -> Option<String> {
 pub fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Result<(), String> {
     let (update, bytes) = pending.0.lock().unwrap().take().ok_or("no update has been downloaded")?;
     let version = update.version.clone();
-    // Windows 上 install 直接 exit(0)，不经过 RunEvent::Exit：先让 jade 关好会话
+    // Windows 上 install 启动安装包后直接 exit(0)，不经过 RunEvent::Exit：只能先让 jade 关好会话
+    // （没装上时窗口会把它们重新连上）。别的系统装好才停，装不上时 jade 照常在跑
+    #[cfg(windows)]
     crate::stop_jades(&app);
     if let Err(e) = update.install(&bytes) {
         // 安装失败别丢掉已经验签的包，用户可以直接重试
         *pending.0.lock().unwrap() = Some((update, bytes));
         return Err(format!("cannot install desktop {version}: {e}"));
     }
+    #[cfg(not(windows))]
+    crate::stop_jades(&app);
     app.restart()
 }
 

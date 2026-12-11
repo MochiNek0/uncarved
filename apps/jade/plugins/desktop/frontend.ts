@@ -26,6 +26,12 @@ export const PROTOCOL = 1;
 /** 错误码（desktop.md 第 8 节） */
 export const NOT_FOUND = -32601;
 export const BAD_PARAMS = -32602;
+
+/** update/check、update/status 的 channel：不给时是 stable */
+function updateChannel(v: unknown): UpdateChannel {
+  if (v === undefined || v === "stable" || v === "prerelease") return v ?? "stable";
+  throw new RpcFailure(BAD_PARAMS, '"channel" must be stable or prerelease');
+}
 export const NOT_INITIALIZED = -32002;
 export const NO_SESSION = 1001;
 export const HELD = 1002;
@@ -756,14 +762,14 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
 
       // 设置里的 Jade 更新：手动检查绕过缓存；安装由核心的后台升级服务完成，下次启动生效
       case "update/check": {
-        if (p.channel !== undefined && p.channel !== "stable" && p.channel !== "prerelease") throw new RpcFailure(BAD_PARAMS, '"channel" must be stable or prerelease');
-        const latest = await services.updater.newer(true, p.channel as UpdateChannel | undefined);
-        return { version: services.updater.version, install: services.updater.install, ...(latest ? { latest } : {}) };
+        const channel = updateChannel(p.channel);
+        const latest = await services.updater.newer(true, channel);
+        return { version: services.updater.version, install: services.updater.install, channel, ...(latest ? { latest } : {}) };
       }
       case "update/install":
         return services.updater.upgrade(str(p, "latest"), true);
       case "update/status":
-        return services.updater.status();
+        return services.updater.status(updateChannel(p.channel));
       case "update/log":
         return services.updater.log(typeof p.lines === "number" ? p.lines : undefined);
 

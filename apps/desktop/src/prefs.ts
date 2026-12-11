@@ -3,6 +3,7 @@
 
 import { createEffect, createRoot, createSignal } from "solid-js";
 import type { UpdateChannel } from "@uncarved/jade-api";
+import { DEFAULT_CHANNEL } from "./updates.ts";
 
 export type Theme = "system" | "light" | "dark";
 export type FontSize = "small" | "default" | "large";
@@ -27,13 +28,13 @@ interface Saved {
   reviewWidth: number;
   /** 有 jade 在操作电脑时窗口不出现在截图、录屏、共享屏幕里（computer use 的截图看不见 jade 自己，desktop.md 10）；别的时候照常 */
   hideFromCapture: boolean;
-  /** 自动检查 Jade 和 Jade Desktop 更新（同时同步到 jade/update.enabled） */
+  /** 自动检查 Jade 和 Jade Desktop 更新（在设置里改时也写到 jade/update.enabled） */
   checkUpdates: boolean;
-  /** 稳定版或预发布通道 */
-  updateChannel: UpdateChannel;
+  /** 稳定版或预发布通道；用户没选过时不存，跟着 DEFAULT_CHANNEL 走（updates.ts） */
+  updateChannel?: UpdateChannel;
 }
 
-const DEFAULTS: Saved = { language: "system", theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520, hideFromCapture: true, checkUpdates: true, updateChannel: "stable" };
+const DEFAULTS: Saved = { language: "system", theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520, hideFromCapture: true, checkUpdates: true };
 
 function load(): Saved {
   try {
@@ -82,7 +83,10 @@ export const prefs = createRoot(() => {
     setHideFromCapture: (hideFromCapture: boolean) => set({ hideFromCapture }),
     checkUpdates: () => saved().checkUpdates,
     setCheckUpdates: (checkUpdates: boolean) => set({ checkUpdates }),
-    updateChannel: () => saved().updateChannel === "prerelease" ? "prerelease" : "stable",
+    updateChannel: (): UpdateChannel => {
+      const c = saved().updateChannel;
+      return c === "prerelease" || c === "stable" ? c : DEFAULT_CHANNEL;
+    },
     setUpdateChannel: (updateChannel: UpdateChannel) => set({ updateChannel }),
   };
 });
