@@ -175,5 +175,5 @@ interface State {
 - **刚好碰上内核在开始或收尾一轮**（`RuntimeBusy`），或者内核已经回到空闲、jade 这一轮的 `afterTurn` 还在跑：排到后面，作为下一轮发。
 - **`/rewind`** 和 `copyLog` 一样只列开始一轮的消息。`jade/withdraw` 的 `withdrawn` 事件多了 `turn`：撤回的是不是包括开始这一轮的那条（模型这一轮一个字都没回时是），`/rewind` 据此决定要不要从列表里去掉它。
 - **`InputController.submit`** 的返回值 `"steer"` 改名 `"joined"`；带图片的消息也能并进这一轮（以前 `steer@1` 只收文字）。
-- **还没有集成测试的路径：** 停在等审批时 `join`（内核测试覆盖了收件箱在 `awaiting` 的规则，jade 这一层的转交没有），`jade/continue` 在一轮中途的消息不重新计续写次数。
+- **集成测试：** 停在等审批时 `join`（`apps/jade/test/approval.test.ts`），`jade/continue` 在一轮中途的消息不重新计续写次数（`apps/jade/test/continue.test.ts`）。
 

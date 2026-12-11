@@ -9,8 +9,9 @@ import { plainText } from "@uncarved/jade-api";
 import { featureHost, msg, reply, results, textOf, use } from "./feature-host.ts";
 
 interface ApproverState {
-  /** 渠道的回答，按顺序用掉："hang" 等到被中止，"throw" 抛错 */
+  /** 渠道的回答，按顺序用掉："hang" 等到被中止，"throw" 抛错，"call" 先等 call() 再用下一个 */
   answers: string[];
+  call?: () => Promise<void>;
   seen: { title: string; detail?: string; options: string[] }[];
   aborted: number;
 }
@@ -26,6 +27,7 @@ const APPROVER = {
     const next = a().answers.shift();
     if (next === "hang") return new Promise((r) => signal.addEventListener("abort", () => { a().aborted++; r(undefined); }, { once: true }));
     if (next === "throw") throw new Error("chat is down");
+    if (next === "call") { await a().call(); return a().answers.shift(); }
     return next;
   });
 } };`,
@@ -126,6 +128,32 @@ describe("asking through the kernel", () => {
       await s.send(msg("write it"));
       expect(existsSync(path.join(w.cwd, "hello.txt"))).toBe(true);
       expect(trail(await s.history())).toEqual(["decided w ask by jade/approval", "approval w true", "answered w once by terminal", "ended end"]);
+    } finally {
+      await w.host.close();
+    }
+  }, 30_000);
+
+  test("a message joined while the turn waits for approval reaches the model after the tool result, in the same turn", async () => {
+    const w = await world([APPROVER]);
+    w.state.interactive = false;
+    w.state.script.push({ content: [write("w", "hello.txt")], stopReason: "tool_use" }, reply("done"));
+    try {
+      const s = await w.host.sessions.open();
+      g.__approver!.answers = ["call", "once"];
+      g.__approver!.call = async () => {
+        expect(s.state.phase).toBe("awaiting");
+        await s.send(msg("also say hi"), { join: true });
+        expect(s.state.phase).toBe("awaiting");
+      };
+      await s.send(msg("write it"));
+      await s.idle();
+      expect(existsSync(path.join(w.cwd, "hello.txt"))).toBe(true);
+      expect(w.state.requests).toHaveLength(2);
+      const users = w.state.requests[1]!.messages.filter((m) => m.role === "user");
+      expect(users.map((m) => textOf(m.content))).toEqual(["write it", "", "also say hi"]);
+      expect(results(w.state.requests[1]!)).toHaveLength(0);
+      expect(users[1]!.content.some((b) => b.kind === "tool_result")).toBe(true);
+      expect(trail(await s.history())).toEqual(["decided w ask by jade/approval", "approval w true", "answered w once by test/approver", "ended end"]);
     } finally {
       await w.host.close();
     }
