@@ -6,6 +6,9 @@
 //   正文：具体步骤，可以引用同目录里的脚本、模板、参考资料
 //
 // 系统提示词里只列出每个 skill 的名字和描述；模型判断任务用得上时调用 skill 工具，才读入正文（渐进加载，省上下文）。
+// 装的 skill 多了，列表本身也会很长：超过预算（listTokens）时描述只留第一句，还超就只列名字，
+// 模型用 skill 工具的 query 按完整描述搜索（skillListing、searchSkills）。
+// front matter 写了 disable-model-invocation: true 的 skill 不列给模型、也搜不到；skill 工具只在用户用 /<skill 名> 要求过之后才读入它。
 // 用户也可以用 /<skill 名> 直接要求使用某个 skill。
 //
 // 查找位置（同名时后面的覆盖前面的）：
@@ -17,7 +20,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Tool } from "uncarved";
-import { projectDirs } from "./project.ts";
+import { estimateTokens, projectDirs } from "./project.ts";
 
 export interface Skill {
   name: string;
@@ -27,6 +30,8 @@ export interface Skill {
   layer: "user" | "project";
   /** 前一个同名 skill 被它覆盖 */
   overrides?: string;
+  /** disable-model-invocation: true：不列给模型、搜不到，用户用 /<skill 名> 要求过才能读入 */
+  hidden?: boolean;
 }
 
 export const NAME = /^[a-z0-9][a-z0-9_-]*$/i;
@@ -34,6 +39,12 @@ export const NAME = /^[a-z0-9][a-z0-9_-]*$/i;
 const MAX_DESCRIPTION = 400;
 /** skill 工具列出的目录内文件数上限 */
 const MAX_FILES = 60;
+/** 压缩后每个描述留的长度上限 */
+const MAX_SHORT = 100;
+/** 一次搜索最多返回几个 */
+const MAX_MATCHES = 8;
+/** 系统提示词里 skill 列表的默认预算（token） */
+export const DEFAULT_LIST_TOKENS = 2000;
 
 export async function loadSkills(opts: {
   home: string;
@@ -90,6 +101,7 @@ export async function loadSkills(opts: {
         dir: skillDir,
         layer,
         overrides: prev?.dir,
+        ...(/^(true|yes)$/i.test(meta["disable-model-invocation"] ?? "") ? { hidden: true } : {}),
       });
     }
   }
@@ -123,54 +135,143 @@ export function parseSkill(text: string): { meta: Record<string, string>; body: 
 /** 系统提示词的 skill 列表里这个 skill 的一行（/skills 按它估算占用） */
 export const skillLine = (s: Skill) => `- ${s.name}: ${s.description.replace(/\s+/g, " ")}`;
 
-/** 系统提示词里的 skill 列表；没有 skill 时为 undefined */
-export function skillsPrompt(skills: Skill[]): string | undefined {
-  if (skills.length === 0) return undefined;
-  return [
+/** 描述的第一句，最多 MAX_SHORT 个字符 */
+export function shortDescription(description: string): string {
+  const flat = description.replace(/\s+/g, " ").trim();
+  const end = /[.!?](?=\s)|[。！？]/.exec(flat);
+  const first = end ? flat.slice(0, end.index + 1) : flat;
+  return first.length > MAX_SHORT ? `${first.slice(0, MAX_SHORT).trimEnd()}…` : first;
+}
+
+/** 列表的详细程度：完整描述、第一句、只有名字 */
+export type ListTier = "full" | "short" | "names";
+
+const HEADER =
+  "Skills are packaged instructions for specific kinds of tasks, installed by the user or shipped with the repository. " +
+  "When a task matches a skill's description, call the skill tool with its name before starting, then follow the instructions it returns. " +
+  "Files a skill refers to are relative to its directory, which the skill tool tells you.";
+
+/**
+ * 系统提示词里的 skill 列表；没有要列的 skill 时为 undefined。
+ * 按预算选详细程度：完整描述放得下就用完整的，否则每个只留第一句，还放不下就只列名字（名字总是全列）。
+ * 结果只取决于 skill 和预算，不变时提示缓存不失效
+ */
+export function skillListing(skills: Skill[], budget = DEFAULT_LIST_TOKENS): { text: string; tier: ListTier; count: number } | undefined {
+  const shown = skills.filter((s) => !s.hidden);
+  if (shown.length === 0) return undefined;
+  const full = ["# Skills", HEADER, "", ...shown.map(skillLine)].join("\n");
+  if (estimateTokens(full) <= budget) return { text: full, tier: "full", count: shown.length };
+  const search = "When a task might match a skill, call the skill tool with `query` (a few words about the task) to search the full descriptions, then load the one that fits by `name`.";
+  const short = [
     "# Skills",
-    "Skills are packaged instructions for specific kinds of tasks, installed by the user or shipped with the repository. " +
-      "When a task matches a skill's description, call the skill tool with its name before starting, then follow the instructions it returns. " +
-      "Files a skill refers to are relative to its directory, which the skill tool tells you.",
+    HEADER,
+    `The descriptions below are shortened to fit (${shown.length} skills). ${search}`,
     "",
-    ...skills.map(skillLine),
+    ...shown.map((s) => `- ${s.name}: ${shortDescription(s.description)}`),
   ].join("\n");
+  if (estimateTokens(short) <= budget) return { text: short, tier: "short", count: shown.length };
+  const names = ["# Skills", HEADER, `Only the names are listed to fit (${shown.length} skills). ${search}`, "", shown.map((s) => s.name).join(", ")].join("\n");
+  return { text: names, tier: "names", count: shown.length };
+}
+
+/** 系统提示词里的 skill 列表的文字；没有要列的 skill 时为 undefined */
+export function skillsPrompt(skills: Skill[], budget?: number): string | undefined {
+  return skillListing(skills, budget)?.text;
+}
+
+/** 搜索用的词：字母数字连成的词，中日韩文字每两个字一组（只有一个字时就是这个字） */
+function terms(text: string): string[] {
+  const out = new Set<string>();
+  for (const w of text.toLowerCase().match(/[a-z0-9]+|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+/g) ?? []) {
+    if (/^[a-z0-9]/.test(w)) {
+      if (w.length > 1 || /\d/.test(w)) out.add(w);
+    } else if (w.length === 1) out.add(w);
+    else for (let i = 0; i + 1 < w.length; i++) out.add(w.slice(i, i + 2));
+  }
+  return [...out];
+}
+
+/** 按关键词给 skill 排序：词出现在名字里 3 分，在描述里 1 分；一个词也没对上的不要 */
+export function searchSkills(skills: Skill[], query: string, limit = MAX_MATCHES): Skill[] {
+  const words = terms(query);
+  if (words.length === 0) return [];
+  const scored: { s: Skill; score: number }[] = [];
+  for (const s of skills) {
+    if (s.hidden) continue;
+    const name = s.name.toLowerCase();
+    const description = s.description.toLowerCase();
+    let score = 0;
+    for (const w of words) score += (name.includes(w) ? 3 : 0) + (description.includes(w) ? 1 : 0);
+    if (score > 0) scored.push({ s, score });
+  }
+  return scored
+    .sort((a, b) => b.score - a.score || a.s.name.localeCompare(b.s.name))
+    .slice(0, limit)
+    .map((x) => x.s);
 }
 
 /**
  * skill 工具：读入某个 skill 的正文，以及它目录里的文件。
  * 会话里的工具列表在会话创建时就定了，所以不管有没有 skill 都注册它，名字也不写成 enum：
  * 会话中途装的 skill 用 current() 取最新的列表，找不到时先 refresh() 重新查找一次。
- * 说明里告诉模型怎么装 skill（装到 install 给的目录），否则它会照别的工具的习惯放进 .claude/skills
+ * 说明里告诉模型怎么装 skill（装到 install 给的目录），否则它会照别的工具的习惯放进 .claude/skills。
+ * invoked：用户在这个会话里用 /<skill 名> 要求过的 skill；隐藏的（disable-model-invocation）只有这些能读入
  */
-export function skillTool(current: () => Skill[], refresh: () => Promise<void>, install: { user: string; project: string }): Tool {
+export function skillTool(
+  current: () => Skill[],
+  refresh: () => Promise<void>,
+  install: { user: string; project: string },
+  invoked: (name: string) => boolean = () => false,
+): Tool {
   const lookup = (name: string) => current().find((s) => s.name.toLowerCase() === name.toLowerCase());
   return {
     name: "skill",
     description:
-      'Load the instructions of a skill listed in the system prompt under "# Skills". Call it when a task matches the skill\'s description, then follow the instructions. ' +
+      'Load the instructions of a skill listed in the system prompt under "# Skills" (give `name`), then follow them. Call it when a task matches the skill\'s description. ' +
+      "When the list there is shortened, give `query` instead to search the skills' full descriptions. " +
       "To install a new skill, run `jade skills add <source>` in the shell (<source>: a git repository such as user/repo or a URL, an npm package, or a local directory; " +
       "add `--path <dir>` for one skill inside a repository with several). It installs into " +
       `${install.user}; add \`--project\` to install into ${install.project} for this project only. ` +
       "Do not copy skills into .claude/skills. A newly installed skill can be used right away.",
     inputSchema: {
       type: "object",
-      properties: { name: { type: "string", description: "the skill's name" } },
-      required: ["name"],
+      properties: {
+        name: { type: "string", description: "the skill's name: load its instructions" },
+        query: { type: "string", description: "a few words about the task: search the skills' descriptions instead of loading one" },
+      },
       additionalProperties: false,
     },
     effect: "read",
     concurrency: "safe",
     idempotent: true,
     async execute(input) {
-      const name = String((input as { name?: unknown }).name ?? "");
+      const { name: rawName, query } = input as { name?: unknown; query?: unknown };
+      if (typeof rawName !== "string" || !rawName.trim()) {
+        if (typeof query !== "string" || !query.trim()) return { content: "Give the skill's name to load it, or a query to search the skills.", isError: true };
+        let found = searchSkills(current(), query);
+        if (found.length === 0) {
+          await refresh();
+          found = searchSkills(current(), query);
+        }
+        if (found.length === 0) return { content: `No skill matches ${JSON.stringify(query)}. Try other words, or pick from the names in the system prompt.` };
+        return {
+          content: [`Skills matching ${JSON.stringify(query)} (load one with the skill tool and its name):`, ...found.map((s) => skillLine(s))].join("\n"),
+        };
+      }
+      const name = rawName;
       let skill = lookup(name);
       if (!skill) {
         await refresh();
         skill = lookup(name);
       }
       if (!skill) {
-        const names = current().map((s) => s.name);
+        const names = current()
+          .filter((s) => !s.hidden)
+          .map((s) => s.name);
         return { content: `There is no skill named ${JSON.stringify(name)}. ${names.length ? `Available: ${names.join(", ")}.` : "No skills are installed."}`, isError: true };
+      }
+      if (skill.hidden && !invoked(skill.name)) {
+        return { content: `The skill ${JSON.stringify(skill.name)} is used only when the user asks for it with /${skill.name}. Do not load it on your own.`, isError: true };
       }
       let text: string;
       try {

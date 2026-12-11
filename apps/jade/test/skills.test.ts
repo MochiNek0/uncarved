@@ -7,9 +7,9 @@ import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { CommandContext, Commands } from "@uncarved/jade-api/services";
-import { manageSkills } from "../plugins/skills/index.ts";
+import { invokedSkills, manageSkills, skillMessage } from "../plugins/skills/index.ts";
 import { readRecords } from "../plugins/skills/install.ts";
-import { loadSkills, parseSkill, skillTool } from "../plugins/skills/skills.ts";
+import { loadSkills, parseSkill, searchSkills, shortDescription, skillListing, skillTool, type Skill } from "../plugins/skills/skills.ts";
 import { fetchSource } from "../src/fetch.ts";
 import { parseSource, treeHash, type SessionManager, type Sources, type UI } from "../src/index.ts";
 import { featureHost, msg, reply, results, tempDir, textOf, use } from "./feature-host.ts";
@@ -60,6 +60,95 @@ describe("skills", () => {
     const unknown = await skillTool(() => skills, async () => {}, { user: "u", project: "p" }).execute({ name: "nope" }, {} as never);
     expect(unknown.isError).toBe(true);
   });
+});
+
+describe("a long skill list", () => {
+  const sk = (name: string, description: string, extra: Partial<Skill> = {}): Skill => ({ name, description, dir: `/s/${name}`, layer: "user", ...extra });
+  const many = Array.from({ length: 40 }, (_, i) =>
+    sk(`skill-${i}`, `Does task number ${i}. Use it when the user asks for task ${i}, with many more words that explain the details of when and how to use it in practice.`),
+  );
+
+  test("first sentence of a description, at most 100 characters", () => {
+    expect(shortDescription("Work with PDFs. Use for PDF files.")).toBe("Work with PDFs.");
+    expect(shortDescription("读取、合并 PDF。处理 PDF 时使用")).toBe("读取、合并 PDF。");
+    expect(shortDescription("v1.2 notes")).toBe("v1.2 notes");
+    expect(shortDescription("x".repeat(150))).toBe(`${"x".repeat(100)}…`);
+  });
+
+  test("full descriptions within the budget; first sentences, then names only, over it; hidden skills are left out", () => {
+    const full = skillListing(many, 100_000)!;
+    expect(full.tier).toBe("full");
+    expect(full.text).toContain("many more words");
+    const short = skillListing(many, 1200)!;
+    expect(short.tier).toBe("short");
+    expect(short.text).toContain("- skill-3: Does task number 3.\n");
+    expect(short.text).toContain("`query`");
+    const names = skillListing(many, 100)!;
+    expect(names.tier).toBe("names");
+    expect(names.text).toContain("\nskill-0, skill-1, skill-2, ");
+    expect(names.text).not.toContain("Does task");
+
+    expect(skillListing([sk("deploy", "deploy it", { hidden: true })])).toBeUndefined();
+    expect(skillListing([sk("deploy", "deploy it", { hidden: true }), sk("pdf", "PDFs")])!.text).not.toContain("deploy");
+  });
+
+  test("search ranks name matches first, handles CJK, skips hidden skills; the skill tool searches with query", async () => {
+    const skills = [sk("pdf", "读取、合并、拆分 PDF 文件"), sk("docx", "Word documents, also export to PDF"), sk("release", "cut a release", { hidden: true })];
+    expect(searchSkills(skills, "pdf").map((s) => s.name)).toEqual(["pdf", "docx"]);
+    expect(searchSkills(skills, "合并文件").map((s) => s.name)).toEqual(["pdf"]);
+    expect(searchSkills(skills, "release")).toEqual([]);
+    const tool = skillTool(() => skills, async () => {}, { user: "u", project: "p" });
+    const found = await tool.execute({ query: "merge pdf" }, {} as never);
+    expect(found.content).toContain("- pdf: 读取、合并、拆分 PDF 文件");
+    expect((await tool.execute({ query: "weather" }, {} as never)).content).toContain("No skill matches");
+    expect((await tool.execute({}, {} as never)).isError).toBe(true);
+    // 隐藏的 skill 模型自己读不了；用户用 /release 要求过之后才行（这里目录不存在，所以是读不到，而不是被拒）
+    expect((await tool.execute({ name: "release" }, {} as never)).content).toContain("only when the user asks for it with /release");
+    const asked = skillTool(() => skills, async () => {}, { user: "u", project: "p" }, (n) => n === "release");
+    expect((await asked.execute({ name: "release" }, {} as never)).content).toContain("Could not read the skill");
+  });
+
+  test("only the user's own /<skill> messages count as asking for a skill", () => {
+    const text = (by: "user" | "model", t: string) => ({ kind: "text", text: t, origin: { by }, trust: "trusted" });
+    const found = invokedSkills([
+      { role: "user", content: [text("user", skillMessage("Release", "")), text("user", skillMessage("deploy", "to prod"))] },
+      { role: "assistant", content: [text("model", skillMessage("secret", ""))] },
+      { role: "user", content: [text("user", 'Please Use the "nope" skill.')] },
+    ] as never);
+    expect([...found].sort()).toEqual(["deploy", "release"]);
+  });
+
+  test("disable-model-invocation in front matter hides a skill from the model but keeps /<skill>", async () => {
+    const home = await tempDir("jade-skills-home-");
+    await skill(path.join(home, "skills"), "release", "---\ndescription: cut a release\ndisable-model-invocation: true\n---\nsteps");
+    await skill(path.join(home, "skills"), "pdf", "---\ndescription: work with PDFs\n---\nsteps");
+    const { host, state } = await featureHost({ home, config: { "jade/skills": { listTokens: 10 } } });
+    try {
+      state.script.push({ content: [use("a", "skill", { name: "release" })], stopReason: "tool_use" }, reply("ok"), { content: [use("b", "skill", { name: "release" })], stopReason: "tool_use" }, reply("done"));
+      const s = await host.sessions.open();
+      await s.send(msg("hi"));
+      // 模型自己要读：拒绝
+      expect(results(state.requests[1]!)[0]!.isError).toBe(true);
+      expect(textOf(results(state.requests[1]!)[0]!.content)).toContain("/release");
+      // 用户用 /release 要求之后可以
+      const prompt = (await host.service<Commands>("commands@1")!.get("release")!.command.run("", ctxFor(host.sessions))) as { prompt: string };
+      await s.send(msg(prompt.prompt));
+      expect(results(state.requests[3]!)[0]!.isError).toBe(false);
+      expect(textOf(results(state.requests[3]!)[0]!.content)).toContain("steps");
+      const listed = state.requests[0]!.system.find((x) => x.text.startsWith("# Skills"))!.text;
+      // 预算很小：只列名字
+      expect(listed).toContain("Only the names are listed");
+      expect(listed).toContain("\npdf");
+      expect(listed).not.toContain("release");
+      const commands = host.service<Commands>("commands@1")!;
+      expect(commands.get("release")?.plugin).toBe("jade/skills");
+      const list = shown(await commands.get("skills")!.command.run("", ctxFor(host.sessions)));
+      expect(list).toContain("only as /release");
+      expect(list).toContain("only the names are listed");
+    } finally {
+      await host.close();
+    }
+  }, 30_000);
 });
 
 describe("jade/skills plugin", () => {

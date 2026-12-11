@@ -1,8 +1,15 @@
 {
   "id": "jade/skills",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "api": "^1",
   "entry": "./index.ts",
   "requires": ["sources@1"],
-  "optional": ["ui@1", "prompts@1", "commands@1", "approval@1", "cli@1"]
+  "optional": ["ui@1", "prompts@1", "commands@1", "approval@1", "cli@1"],
+  "config": {
+    "listTokens": {
+      "default": 2000,
+      "description": "the most tokens the skill list in the system prompt may take (a number, or \"2k\"). Over it each description is cut to its first sentence, and if that still does not fit only the names are listed; the agent then searches the full descriptions with the skill tool",
+      "project": true
+    }
+  }
 }

@@ -1,8 +1,15 @@
 {
   "id": "jade/mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "api": "^1",
   "entry": "./index.ts",
   "requires": ["trust@1"],
-  "optional": ["ui@1", "commands@1", "prompts@1", "cli@1"]
+  "optional": ["ui@1", "commands@1", "prompts@1", "cli@1", "models@1"],
+  "config": {
+    "deferTokens": {
+      "default": "10%",
+      "description": "when the definitions of all MCP tools together take more tokens than this, they are left out of requests and the agent loads the ones it needs with mcp_search, seeing only the tool names until then. A number or \"20k\", a share of the model's context window such as \"10%\", true or 0 to always defer, false to never. Each tool loaded changes the tool list, so that request rebuilds the whole prompt cache",
+      "project": true
+    }
+  }
 }

@@ -7,10 +7,12 @@
 // 能交互时会话不等连上过的服务：每个服务上次连上时的工具记在 $JADE_HOME/state/mcp-tools.json（McpToolCache），还在连接时
 // 先按它们提供，调用时再等连上；第一次用的服务最多等 STARTUP_WAIT_MS，等不到的连上后工具从下一轮起有。不能交互时（-p）通常只有一轮，照常等到每个服务连上或超时。
 // 服务进程退出后，下一次调用它的工具时重新连接一次。
+// 工具定义合计超过 deferTokens 时延迟加载：请求里只放加载过的，模型用 mcp_search 找（见 defer.ts）。
 
 import path from "node:path";
 import { definePlugin, type Cli, type ProcessContext, type Text, type Tool, type Trust, type UI } from "@uncarved/jade-api";
-import type { Commands, Prompts } from "@uncarved/jade-api/services";
+import type { Commands, Models, Prompts } from "@uncarved/jade-api/services";
+import { deferBudget, deferredPrompt, loadedIn, SEARCH_TOOL, searchTool, toolTokens, type Deferrable } from "./defer.ts";
 import { describeServer, loadMcpConfig, McpClient, mcpCacheKey, McpToolCache, mcpTools, mcpTrustHash, type McpServerEntry } from "./mcp.ts";
 import { manageMcp, manageUsage } from "./install.ts";
 import { bold, clip, dim, display, error, estimateTokens, lines as joinLines, ok, realPath, repoRoot, splitArgs, warn, withLegacyTrust } from "./project.ts";
@@ -203,8 +205,35 @@ ${text}`
 
 /** 一个服务每次请求都带着的大约多少 token：发给模型的工具定义，加上它的使用说明。没连上时为 0 */
 function serverTokens(c: McpClient): number {
-  const tools = mcpTools([c]).reduce((n, t) => n + estimateTokens(JSON.stringify({ name: t.name, description: t.description, input_schema: t.inputSchema })), 0);
-  return tools + estimateTokens(instructions(c) ?? "");
+  return mcpTools([c]).reduce((n, t) => n + toolTokens(t), 0) + estimateTokens(instructions(c) ?? "");
+}
+
+/** 现在的 MCP 工具，同名的只算第一个（和注册时一样） */
+function catalogOf(clients: readonly McpClient[]): Deferrable[] {
+  const seen = new Set<string>();
+  const out: Deferrable[] = [];
+  for (const c of clients) {
+    for (const t of mcpTools([c])) {
+      if (seen.has(t.name)) continue;
+      seen.add(t.name);
+      out.push({ name: t.name, server: c.name, description: t.description, tokens: toolTokens(t) });
+    }
+  }
+  return out;
+}
+
+/** 工具定义合计超过预算时延迟 */
+const overBudget = (catalog: readonly Deferrable[], budget: number) => catalog.length > 0 && catalog.reduce((n, t) => n + t.tokens, 0) > budget;
+
+/** 配置的 deferTokens 按模型的上下文窗口换成预算。model：会话自己的模型（task、computer 的子会话可能用另一个），不给时用当前模型 */
+export function budgetOf(config: Readonly<Record<string, unknown>>, models: Models | undefined, model?: string): number {
+  let window: number | undefined;
+  try {
+    window = (model ? models?.describe?.(model) : models?.current())?.contextWindow;
+  } catch {
+    // 模型还没配置好
+  }
+  return deferBudget(config.deferTokens, window);
 }
 
 /** 连接对象的编号：服务重新加进来（/mcp add --force）后是新的连接，旧工具要换掉 */
@@ -283,7 +312,21 @@ export default definePlugin({
           if (tools.length) lines.push(["  tools  ", tools.flatMap((t, k) => [...(k ? [", "] : []), t.name, ...(t.annotations?.readOnlyHint ? [dim(" (read)")] : [])])]);
           if (c.status === "failed" && c.stderr.length) lines.push(dim(c.stderr.map((l) => `  │ ${clip(l, 200)}`).join("\n")));
         }
-        if (total) lines.push(dim(`≈${total} tokens in every request (tool definitions and server instructions); remove or disable servers you do not use to save them`));
+        if (total) {
+          const budget = budgetOf(ctx.config, ctx.service<Models>("models@1"));
+          const catalog = catalogOf(clients);
+          const defs = catalog.reduce((n, t) => n + t.tokens, 0);
+          const notes = clients.reduce((n, c) => n + estimateTokens(instructions(c) ?? ""), 0);
+          // 延迟时每次请求带着的：mcp_search 本身、提示词里的工具名列表、服务的使用说明
+          const always = toolTokens(searchTool(() => [], () => {})) + estimateTokens(deferredPrompt(catalog) ?? "") + notes;
+          lines.push(
+            overBudget(catalog, budget)
+              ? dim(
+                  `tool definitions (≈${defs} tokens) are over deferTokens (${budget}), so they are deferred: the agent sees the tool names and loads the ones it needs with ${SEARCH_TOOL}; ≈${always} tokens are in every request (${SEARCH_TOOL}, the list of tool names and server instructions), plus the tools loaded so far`,
+                )
+              : dim(`≈${total} tokens in every request (tool definitions and server instructions); remove or disable servers you do not use to save them`),
+          );
+        }
         return joinLines(lines);
       },
     });
@@ -299,6 +342,14 @@ export default definePlugin({
     if (!servers) return;
     await servers.start();
     const prompts = ctx.service<Prompts>("prompts@1");
+    const models = ctx.service<Models>("models@1");
+    /** 现在的 MCP 工具（按 sync 时的服务），延迟加载时用 */
+    let catalog: Deferrable[] = [];
+    /** 延迟加载时，这个会话加载过的工具（只增不减；历史里的另外推，见 loadedIn） */
+    const loaded = new Set<string>();
+    /** 这次请求是否延迟；context.project 里定，context.build 按它过滤 */
+    let deferring = false;
+    let deferredNote: { text: string; off: () => void } | undefined;
     // 这个会话里注册了的工具、加了的说明；服务变了就按现在的增减（session() 之后注册的从下一轮起生效）
     const tools = new Map<string, { key: string; off: () => void }>();
     const notes = new Map<McpClient, { text: string; off: () => void }>();
@@ -306,6 +357,7 @@ export default definePlugin({
     const sync = () => {
       const want = new Map<string, { key: string; tool: Tool }>();
       for (const c of servers.clients) for (const t of mcpTools([c])) if (!want.has(t.name)) want.set(t.name, { key: toolKey(c, t), tool: t });
+      catalog = catalogOf(servers.clients);
       for (const [name, r] of tools) {
         if (want.get(name)?.key === r.key) continue;
         r.off();
@@ -335,5 +387,43 @@ export default definePlugin({
     sync();
     const unwatch = servers.watch(sync);
     await ctx.effect(() => unwatch);
+
+    // 延迟加载。mcp_search 总是注册（会话的工具表在会话创建时定了，服务可能之后才连上），不延迟时从请求里拿掉
+    ctx.kernel.tool(
+      searchTool(
+        () => (deferring ? catalog.filter((t) => !loaded.has(t.name)) : []),
+        (names) => names.forEach((n) => loaded.add(n)),
+      ),
+    );
+    /** 定这次请求是否延迟，系统提示词里的工具名列表跟着改；没变时什么也不做（不让提示缓存失效） */
+    const decide = () => {
+      deferring = overBudget(catalog, budgetOf(ctx.config, models, ctx.session.model));
+      const text = deferring ? deferredPrompt(catalog) : undefined;
+      if (text === deferredNote?.text) return;
+      deferredNote?.off();
+      deferredNote = text && prompts ? { text, off: prompts.add({ text, untrusted: true }) } : undefined;
+    };
+    await ctx.effect(() => () => deferredNote?.off());
+    // context.project 在 context.build（jade/prompts 拼提示词）之前执行
+    ctx.kernel.hook({
+      kind: "transform",
+      point: "context.project",
+      // 出错时这一轮照旧（沿用上一次的决定），不让它失败
+      optional: true,
+      fn: (messages) => {
+        decide();
+        if (deferring) for (const n of loadedIn(messages)) loaded.add(n);
+        return messages;
+      },
+    });
+    ctx.kernel.hook({
+      kind: "transform",
+      point: "context.build",
+      fn: (req) => {
+        if (!deferring) return { ...req, tools: req.tools.filter((t) => t.name !== SEARCH_TOOL) };
+        const deferred = new Set(catalog.filter((t) => !loaded.has(t.name)).map((t) => t.name));
+        return { ...req, tools: req.tools.filter((t) => !deferred.has(t.name)) };
+      },
+    });
   },
 });

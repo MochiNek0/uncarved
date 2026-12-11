@@ -68,6 +68,10 @@
   "jade/undo": { "shell": false },
   // 每多少条你的消息在后台回顾一次记忆（这期间模型自己用过 memory 工具就不回顾），0 关掉
   "jade/memory": { "reviewEvery": 10 },
+  // 系统提示词里 skill 列表的预算：超过时描述只留第一句，还超就只列名字，模型用 skill 工具搜索（见 plugins.md）
+  "jade/skills": { "listTokens": 2000 },
+  // MCP 工具定义合计超过它时延迟加载，模型用 mcp_search 按需加载：token 数、"10%"（会话所用模型上下文窗口的比例，默认）、true 或 0 总是、false 从不；每加载一次工具整段提示缓存重写一次
+  "jade/mcp": { "deferTokens": "10%" },
   // 会话日志保留多少天（默认 30，0 不清理）：启动后在后台删掉这么久没用过的会话和没发过消息的空会话，一天最多一次；
   // 有父子关系的会话（子 Agent）整组都过期才删，正开着的不删。只读用户层的 config.json
   "jade/core": { "keepSessionDays": 30 }

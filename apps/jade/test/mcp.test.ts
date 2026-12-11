@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import type { Block } from "uncarved";
 import type { CommandContext, Commands } from "@uncarved/jade-api/services";
+import { deferBudget, loadedIn, searchTools, type Deferrable } from "../plugins/mcp/defer.ts";
+import { budgetOf } from "../plugins/mcp/index.ts";
 import { manageMcp } from "../plugins/mcp/install.ts";
 import { expandEnv, loadMcpConfig, McpClient, McpToolCache, mcpToolName, mcpTools, type McpServerEntry } from "../plugins/mcp/mcp.ts";
 import type { SessionManager, UI } from "../src/index.ts";
@@ -261,6 +263,9 @@ describe("jade/mcp plugin", () => {
       const instr = state.requests[0]!.system.find((x) => x.text.includes("Use echo for testing."))!;
       expect(instr.trust).toBe("untrusted");
       expect(state.requests[0]!.tools.map((t) => t.name)).toContain("mcp__fake__weird_name_with_chars");
+      // 定义没超过预算：不延迟，mcp_search 不在请求里
+      expect(state.requests[0]!.tools.map((t) => t.name)).not.toContain("mcp_search");
+      expect(state.requests[0]!.system.some((x) => x.text.startsWith("# MCP tools (deferred)"))).toBe(false);
       const [e, p, f] = results(state.requests[1]!);
       expect(textOf(e!.content)).toBe("echo: hi");
       expect(p!.content.map((b) => b.kind)).toEqual(["image", "text"]);
@@ -577,6 +582,118 @@ describe("/mcp add and remove", () => {
       expect(shown(await run(`add fake "${process.execPath}" "${SERVER}"`))).toContain("added MCP server fake");
       expect(JSON.parse(await readFile(path.join(home, "mcp.json"), "utf8")).mcpServers.fake).toEqual({ command: process.execPath, args: [SERVER] });
       expect(shown(await run("add"))).toContain("usage: /mcp add");
+    } finally {
+      await host.close();
+    }
+  }, 30_000);
+});
+
+describe("deferred MCP tools", () => {
+  const tool = (server: string, name: string, description: string): Deferrable => ({ name: `mcp__${server}__${name}`, server, description, tokens: 10 });
+  const tools = [
+    tool("github", "create_issue", "Create an issue in a repository."),
+    tool("github", "get_issue", "Read an issue."),
+    tool("slack", "send_message", "Send a message to a channel."),
+    tool("docs", "search", "搜索文档内容"),
+  ];
+
+  test("the budget: tokens, a share of the context window, always or never", () => {
+    expect(deferBudget(undefined, 200_000)).toBe(20_000);
+    expect(deferBudget(undefined, undefined)).toBe(10_000);
+    expect(deferBudget("5%", 200_000)).toBe(10_000);
+    expect(deferBudget("20k", 200_000)).toBe(20_000);
+    expect(deferBudget(3000, 200_000)).toBe(3000);
+    expect(deferBudget(true, 200_000)).toBe(0);
+    expect(deferBudget(false, 200_000)).toBe(Infinity);
+    expect(deferBudget("nonsense", 200_000)).toBe(20_000);
+    expect(deferBudget(0, 200_000)).toBe(0);
+    expect(deferBudget(1500.4, 200_000)).toBe(1500);
+    expect(deferBudget(-5, 200_000)).toBe(20_000);
+  });
+
+  test("the budget follows the session's own model (a child session may use another one)", () => {
+    const models = { current: () => ({ contextWindow: 1_000_000 }), describe: (m: string) => (m === "cheap" ? { contextWindow: 10_000 } : undefined) } as never;
+    expect(budgetOf({ deferTokens: "10%" }, models)).toBe(100_000);
+    expect(budgetOf({ deferTokens: "10%" }, models, "cheap")).toBe(1000);
+    // 查不到这个模型：不知道窗口
+    expect(budgetOf({}, models, "unknown")).toBe(10_000);
+  });
+
+  test("search by keywords (names count more than descriptions, CJK too) or by full names", () => {
+    expect(searchTools(tools, "create issue").map((t) => t.name)).toEqual(["mcp__github__create_issue", "mcp__github__get_issue"]);
+    expect(searchTools(tools, "slack").map((t) => t.name)).toEqual(["mcp__slack__send_message"]);
+    expect(searchTools(tools, "查文档").map((t) => t.name)).toEqual(["mcp__docs__search"]);
+    expect(searchTools(tools, "mcp__github__get_issue, mcp__slack__send_message").map((t) => t.name)).toEqual(["mcp__github__get_issue", "mcp__slack__send_message"]);
+    expect(searchTools(tools, "weather")).toEqual([]);
+    expect(searchTools(tools, "issue", 1)).toHaveLength(1);
+    // "mcp" 不让每个工具都对上；句末的标点不算进全名
+    expect(searchTools(tools, "mcp slack").map((t) => t.name)).toEqual(["mcp__slack__send_message"]);
+    expect(searchTools(tools, "use mcp__github__get_issue.").map((t) => t.name)).toEqual(["mcp__github__get_issue"]);
+  });
+
+  test("tools loaded earlier are found in the history: search results and calls", () => {
+    const origin = { by: "model" as const };
+    const loaded = loadedIn([
+      { role: "assistant", content: [{ kind: "tool_use", id: "s", name: "mcp_search", input: { query: "x" }, origin }, { kind: "tool_use", id: "c", name: "mcp__slack__send_message", input: {}, origin }] },
+      { role: "user", content: [{ kind: "tool_result", toolUseId: "s", isError: false, origin: { by: "tool", name: "mcp_search" }, content: [{ kind: "text", text: "- a\n\nLoaded tools: mcp__github__get_issue, mcp__docs__search\nmore", origin: { by: "tool", name: "mcp_search" } }] }] },
+    ] as never);
+    expect([...loaded].sort()).toEqual(["mcp__docs__search", "mcp__github__get_issue", "mcp__slack__send_message"]);
+  });
+
+  test("over deferTokens the definitions leave the request; mcp_search loads tools from the next step, and they stay loaded", async () => {
+    const home = await tempDir("jade-mcp-home-");
+    await writeFile(path.join(home, "mcp.json"), JSON.stringify({ mcpServers: { fake: fakeServer } }));
+    const { host, state } = await featureHost({ home, config: { "jade/approval": { mode: "yolo" }, "jade/mcp": { deferTokens: true } } });
+    try {
+      state.script.push(
+        { content: [use("s", "mcp_search", { query: "echo text" })], stopReason: "tool_use" },
+        { content: [use("e", "mcp__fake__echo", { text: "hi" })], stopReason: "tool_use" },
+        reply("done"),
+        reply("again"),
+      );
+      const s = await host.sessions.open();
+      await s.send(msg("echo hi"));
+      const names = (i: number) => state.requests[i]!.tools.map((t) => t.name);
+      expect(names(0)).toContain("mcp_search");
+      expect(names(0).filter((n) => n.startsWith("mcp__"))).toEqual([]);
+      const listed = state.requests[0]!.system.find((x) => x.text.startsWith("# MCP tools (deferred)"))!;
+      expect(listed.trust).toBe("untrusted");
+      expect(listed.text).toContain("- fake: echo, picture");
+      // 服务的使用说明照样在
+      expect(state.requests[0]!.system.some((x) => x.text.includes("Use echo for testing."))).toBe(true);
+
+      const found = textOf(results(state.requests[1]!)[0]!.content);
+      expect(found).toContain("mcp__fake__echo: Echo text back.");
+      expect(found).toContain("Loaded tools: mcp__fake__echo");
+      expect(names(1).filter((n) => n.startsWith("mcp__"))).toEqual(["mcp__fake__echo"]);
+      expect(textOf(results(state.requests[2]!)[0]!.content)).toBe("echo: hi");
+
+      // 下一轮还在；提示词里的列表没变
+      await s.send(msg("more"));
+      expect(names(3).filter((n) => n.startsWith("mcp__"))).toEqual(["mcp__fake__echo"]);
+      expect(state.requests[3]!.system.find((x) => x.text.startsWith("# MCP tools (deferred)"))!.text).toBe(listed.text);
+
+      expect(shown(await mcp(host, ""))).toContain("deferred");
+    } finally {
+      await host.close();
+    }
+  }, 30_000);
+
+  test("a server added mid-session that goes over deferTokens is deferred from the next turn", async () => {
+    const home = await tempDir("jade-mcp-home-");
+    const { host, state } = await featureHost({ home, config: { "jade/approval": { mode: "yolo" }, "jade/mcp": { deferTokens: 1 } } });
+    try {
+      state.script.push(reply("one"), reply("two"));
+      const s = await host.sessions.open();
+      await s.send(msg("before"));
+      expect(state.requests[0]!.tools.map((t) => t.name)).not.toContain("mcp_search");
+      await mcp(host, `add fake -- "${process.execPath}" "${SERVER}"`);
+      for (let i = 0; i < 100 && !(await mcpConnected(host)); i++) await new Promise((r) => setTimeout(r, 100));
+      await s.send(msg("added"));
+      const names = state.requests[1]!.tools.map((t) => t.name);
+      expect(names).toContain("mcp_search");
+      expect(names.filter((n) => n.startsWith("mcp__"))).toEqual([]);
+      expect(state.requests[1]!.system.find((x) => x.text.startsWith("# MCP tools (deferred)"))!.text).toContain("- fake: echo");
     } finally {
       await host.close();
     }

@@ -7,9 +7,10 @@
 import path from "node:path";
 import { definePlugin, type Cli, type Sources, type Text, type UI } from "@uncarved/jade-api";
 import type { Approval, Commands, Prompts } from "@uncarved/jade-api/services";
+import type { Message } from "uncarved";
 import { addSkill, removeSkill, skillsRoot, updateSkills } from "./install.ts";
 import { bold, clip, dim, display, error, estimateTokens, lines as joinLines, plain, realPath, repoRoot, splitArgs } from "./project.ts";
-import { loadSkills, skillLine, skillsPrompt, skillTool, type Skill } from "./skills.ts";
+import { DEFAULT_LIST_TOKENS, loadSkills, skillLine, skillListing, skillTool, type Skill } from "./skills.ts";
 
 const ID = "jade/skills";
 
@@ -18,7 +19,34 @@ export function skillMessage(name: string, args: string): string {
   return `Use the "${name}" skill${args.trim() ? ` for this: ${args.trim()}` : "."}`;
 }
 
+const SKILL_MESSAGE = /^Use the "([^"]+)" skill(?:\.$| for this: )/;
+
+/**
+ * 用户在历史里用 /<skill 名> 要求过的 skill（小写）：用户写的文字以 skillMessage 开头的。
+ * 只看用户写的（origin.by === "user"），模型和工具输出冒充不了
+ */
+export function invokedSkills(messages: readonly Message[]): Set<string> {
+  const out = new Set<string>();
+  for (const m of messages) {
+    if (m.role !== "user") continue;
+    for (const b of m.content) {
+      if (b.kind !== "text" || b.origin?.by !== "user") continue;
+      const name = SKILL_MESSAGE.exec(b.text)?.[1];
+      if (name) out.add(name.toLowerCase());
+    }
+  }
+  return out;
+}
+
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** 配置的 listTokens：正整数或 "2k" 这样的写法；不设或写错时用默认值 */
+export function listBudget(value: unknown): number {
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
+  const m = typeof value === "string" ? /^\s*(\d+(?:\.\d+)?)\s*(k?)\s*$/i.exec(value) : null;
+  const n = m ? Math.round(Number(m[1]) * (m[2] ? 1000 : 1)) : 0;
+  return n > 0 ? n : DEFAULT_LIST_TOKENS;
+}
 
 /** cmd 是 "/skills" 或 "jade skills" */
 export const manageUsage = (cmd: string) => `usage: ${cmd} [list]
@@ -35,7 +63,7 @@ export const manageUsage = (cmd: string) => `usage: ${cmd} [list]
 /** list / add / update / remove，参数已经切好；返回给用户看的结果，用法错误或失败时抛错。cmd 用在提示里 */
 export async function manageSkills(
   argv: readonly string[],
-  env: { home: string; cwd: string; cmd: string; sources: Sources; log?: (text: string) => void; skills?: Skill[] },
+  env: { home: string; cwd: string; cmd: string; sources: Sources; log?: (text: string) => void; skills?: Skill[]; listTokens?: number },
 ): Promise<Text> {
   const usage = manageUsage(env.cmd);
   const [sub, ...tail] = argv;
@@ -49,10 +77,23 @@ export async function manageSkills(
     if (skills.length === 0) {
       return dim(`(no skills) install one with ${env.cmd} add <source>, or put it in ${display(env.cwd, path.join(env.home, "skills"))}/<name>/SKILL.md or .jade/skills/<name>/SKILL.md\nthe skill tool itself takes ≈${toolTokens} tokens in every request`);
     }
-    const total = toolTokens + estimateTokens(skillsPrompt(skills)!);
+    const budget = env.listTokens ?? DEFAULT_LIST_TOKENS;
+    const listing = skillListing(skills, budget);
+    const total = toolTokens + estimateTokens(listing?.text ?? "");
+    const tier =
+      listing?.tier === "short"
+        ? `; the full list would not fit in listTokens (${budget}), so each description is cut to its first sentence and the agent searches the rest`
+        : listing?.tier === "names"
+          ? `; the list would not fit in listTokens (${budget}) even with short descriptions, so only the names are listed and the agent searches the descriptions`
+          : "";
     return joinLines([
-      ...skills.map((sk): Text => [bold(sk.name), " ", dim(`${sk.layer} · ${display(env.cwd, sk.dir)} · ≈${estimateTokens(skillLine(sk))} tokens`), `\n  ${clip(sk.description.replace(/\s+/g, " "), 300)}`]),
-      dim(`≈${total} tokens in every request (the skill list and the skill tool); a skill's instructions are read only when it is used`),
+      ...skills.map((sk): Text => [
+        bold(sk.name),
+        " ",
+        dim(`${sk.layer} · ${display(env.cwd, sk.dir)} · ${sk.hidden ? `only as /${sk.name} (disable-model-invocation)` : `≈${estimateTokens(skillLine(sk))} tokens`}`),
+        `\n  ${clip(sk.description.replace(/\s+/g, " "), 300)}`,
+      ]),
+      dim(`≈${total} tokens in every request (the skill list and the skill tool)${tier}; a skill's instructions are read only when it is used`),
     ]);
   }
   const positionals: string[] = [];
@@ -112,6 +153,7 @@ const warned = new Set<string>();
 export default definePlugin({
   process(ctx) {
     const sources = ctx.require<Sources>("sources@1");
+    const listTokens = listBudget(ctx.config.listTokens);
     latest = undefined;
     skillCommands.clear();
     ctx.service<Commands>("commands@1")?.register({
@@ -127,7 +169,7 @@ export default definePlugin({
           return error(errorText(e));
         }
         try {
-          return await manageSkills(argv, { home: ctx.home, cwd: ctx.cwd, cmd: "/skills", sources, log: (t) => cctx.print(dim(t)), ...(latest ? { skills: latest } : {}) });
+          return await manageSkills(argv, { home: ctx.home, cwd: ctx.cwd, cmd: "/skills", sources, log: (t) => cctx.print(dim(t)), listTokens, ...(latest ? { skills: latest } : {}) });
         } catch (e) {
           return error(errorText(e));
         }
@@ -137,7 +179,7 @@ export default definePlugin({
     ctx.service<Cli>("cli@1")?.register({
       name: "skills",
       // 终端里的命令输出到 stdout，常常被管道接走：只要文字
-      run: async (argv, cli) => plain(await manageSkills(argv, { home: ctx.home, cwd: ctx.cwd, cmd: "jade skills", sources, log: cli.log })),
+      run: async (argv, cli) => plain(await manageSkills(argv, { home: ctx.home, cwd: ctx.cwd, cmd: "jade skills", sources, log: cli.log, listTokens })),
     });
   },
 
@@ -146,6 +188,7 @@ export default definePlugin({
     const approval = ctx.service<Approval>("approval@1");
     const prompts = ctx.service<Prompts>("prompts@1");
     const commands = ctx.service<Commands>("commands@1");
+    const listTokens = listBudget(ctx.config.listTokens);
 
     /** 这个会话现在的 skill，和据此加上的东西（都挂在会话作用域上，随会话撤销） */
     let current: Skill[] = [];
@@ -158,13 +201,14 @@ export default definePlugin({
     const child = ctx.session.parent !== undefined;
     /** 更新提示词里的列表和可读目录；没变时什么也不做（不让提示缓存失效），返回 false */
     const applyPrompt = (skills: Skill[]): boolean => {
-      const key = JSON.stringify(skills.map((s) => [s.name, s.description, s.dir, s.layer]));
+      const key = JSON.stringify(skills.map((s) => [s.name, s.description, s.dir, s.layer, s.hidden === true]));
       if (key === shown) return false;
       shown = key;
 
-      // 有随仓库分发的 skill 时整段不可信
+      // 有随仓库分发的 skill 时整段不可信。列表超过预算时压缩（见 skillListing）
       removeSection?.();
-      removeSection = skills.length ? prompts?.add({ text: skillsPrompt(skills)!, untrusted: !skills.every((s) => s.layer === "user") }) : undefined;
+      const listing = skillListing(skills, listTokens);
+      removeSection = listing ? prompts?.add({ text: listing.text, untrusted: !skills.every((s) => s.hidden || s.layer === "user") }) : undefined;
 
       // 读 skill 目录里的文件（脚本、参考资料）不用问
       const dirs = new Set(skills.map((s) => s.dir));
@@ -225,13 +269,18 @@ export default definePlugin({
     // 会话中途装的 skill（/skills add、jade skills add，或模型自己装的）马上能用：
     // 工具列表在会话创建时就定了，所以 skill 工具总是注册；每次调用模型之前重新查找一次，
     // 列表变了才更新提示词。context.project 在 context.build（jade/prompts 拼提示词）之前执行
-    ctx.kernel.tool(skillTool(() => current, refresh, { user: skillsRoot(ctx.home, ctx.cwd, false), project: skillsRoot(ctx.home, ctx.cwd, true) }));
+    // 隐藏的 skill（disable-model-invocation）只在用户用 /<skill 名> 要求过之后读入；从历史里推，恢复会话后照样在，压缩掉了的记在内存里
+    const invoked = new Set<string>();
+    ctx.kernel.tool(
+      skillTool(() => current, refresh, { user: skillsRoot(ctx.home, ctx.cwd, false), project: skillsRoot(ctx.home, ctx.cwd, true) }, (name) => invoked.has(name.toLowerCase())),
+    );
     ctx.kernel.hook({
       kind: "transform",
       point: "context.project",
       // 查找出错时沿用上一次的列表，不让这一轮失败
       optional: true,
       fn: async (messages) => {
+        for (const n of invokedSkills(messages)) invoked.add(n);
         await refresh();
         return messages;
       },
