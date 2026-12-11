@@ -106,6 +106,25 @@ test("notices before the app connects are sent once it does; styles survive and 
   expect(sent.length).toBe(before);
 });
 
+test("an old session scope cannot clear the replacement's status or panel", () => {
+  const ui = new DesktopUI();
+  const { rpc, sent } = shell();
+  ui.attach(rpc);
+  const u = ui.forCaller({ session: "s" });
+  const old = u.session!({ session: "s", plugin: "p" })!;
+  old.status!("old");
+  old.panel!("old panel");
+  const next = u.session!({ session: "s", plugin: "p" })!;
+  next.status!("new");
+  next.panel!("new panel");
+  old.dispose();
+  expect(sent.filter((m) => m.method === "status").at(-1)?.params.segment).toEqual({ text: "new" });
+  expect(sent.filter((m) => m.method === "panel").at(-1)?.params.text).toEqual("new panel");
+  next.dispose();
+  expect(sent.filter((m) => m.method === "status").at(-1)?.params.segment).toBeUndefined();
+  expect(sent.filter((m) => m.method === "panel").at(-1)?.params.text).toBeUndefined();
+});
+
 test("a background job sends its tail and keeps the full output for job/output; it can be stopped", async () => {
   const ui = new DesktopUI();
   const { rpc, sent } = shell();

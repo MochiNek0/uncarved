@@ -7,12 +7,12 @@ import type { App } from "../app.ts";
 import { intlLocale, messages } from "../i18n.ts";
 import { newStreamed, renderMarkdown, streamMarkdown } from "../markdown.ts";
 import type { CardBlock, Item } from "../protocol.ts";
-import { answersOf, doing, type Segment, segments, summary } from "../steps.ts";
+import { answersOf, doing, type Segment, segments, summary, userMessages } from "../steps.ts";
 import type { SessionState } from "../store.ts";
 import { Blocks, Files } from "./Blocks.tsx";
 import { I } from "./icons.tsx";
 import { Pulse } from "./Pulse.tsx";
-import { Txt } from "./Txt.tsx";
+import { plain, Txt } from "./Txt.tsx";
 
 type Of<K extends Item["kind"]> = Extract<Item, { kind: K }>;
 const kind = <K extends Item["kind"]>(i: Item, k: K): Of<K> | false => (i.kind === k ? (i as Of<K>) : false);
@@ -112,7 +112,7 @@ export function Conversation(props: { app: App; s: SessionState }) {
   const byKey = createMemo(() => new Map(segs().map((g) => [g.key, g])));
 
   // ---------- 右边的"我发过的"：一条一道横线，指上去展开成列表，点了滚回那条 ----------
-  const mine = createMemo(() => props.s.items.filter((i): i is Of<"user"> => i.kind === "user" && !!i.text?.trim()));
+  const mine = createMemo(() => userMessages(props.s.items));
   /** 现在看到的是哪一条之后的内容：顶上往下 1/3 处之前最后一条 */
   const [at, setAt] = createSignal<string>();
   const track = () => {
@@ -232,7 +232,7 @@ function Fold(props: { title: string; children: JSX.Element }) {
  * 正在流式输出的 markdown：已经结束的块渲染一次、留在页面里，每次只换掉最后两块（markdown.ts 的 streamMarkdown）。
  * 块直接放在这个元素下面，不包一层：样式里的 .md > :last-child 等要看得到它们
  */
-function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTMLDivElement) => void; onUpdate?: () => void }) {
+function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTMLDivElement) => void; onUpdate?: () => void; onScroll?: (e: Event) => void }) {
   let el!: HTMLDivElement;
   const st = newStreamed();
   /** 上次的最后两块：下次换掉 */
@@ -258,6 +258,7 @@ function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTML
         el = e;
         props.ref?.(e);
       }}
+      onScroll={props.onScroll}
     />
   );
 }
@@ -266,6 +267,12 @@ function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTML
 function LiveThinking(props: { text: string }) {
   const [open, setOpen] = createSignal(true);
   let body: HTMLDivElement | undefined;
+  // 想的时候往下贴：自己滚上去了就不再跟着，回到底部再跟
+  let follow = true;
+  const onScroll = (e: Event) => {
+    const el = e.currentTarget as HTMLDivElement;
+    follow = el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
+  };
   return (
     <div class={`thinking live ${open() ? "open" : ""}`}>
       <button class="thinking-head" aria-expanded={open()} onClick={() => setOpen(!open())}>
@@ -276,9 +283,13 @@ function LiveThinking(props: { text: string }) {
         <StreamingMarkdown
           class="thinking-body live-body md"
           text={props.text}
-          ref={(el) => (body = el)}
-          // 只露最后几行：写进去之后滚到底
-          onUpdate={() => body && (body.scrollTop = body.scrollHeight)}
+          ref={(el) => {
+            body = el;
+            follow = true;
+          }}
+          // 只露最后几行：写进去之后滚到底；滚上去看之前的内容时不打断
+          onScroll={onScroll}
+          onUpdate={() => body && follow && (body.scrollTop = body.scrollHeight)}
         />
       </Show>
     </div>
@@ -526,7 +537,16 @@ function EventCard(props: { app: App; s: SessionState; item: Of<"event">; row?: 
     setOpen(!open());
     if (open() && props.item.more) void props.app.details(props.s.id, props.item.id);
   };
-  return (
+  return props.item.as === "user" ? (
+    <div class="msg user" data-id={props.item.id}>
+      <div class="bubble">
+        <Txt t={props.item.line} />
+      </div>
+      <div class="msg-actions">
+        <CopyButton text={plain(props.item.line)} />
+      </div>
+    </div>
+  ) : (
     <div class={`card event ${props.row ? "row" : ""}`}>
       <div class="card-head" onClick={toggle}>
         <span class="icon">

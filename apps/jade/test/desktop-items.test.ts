@@ -201,6 +201,24 @@ describe("images in tool results", () => {
   });
 });
 
+describe("events", () => {
+  test("a renderer that says its events are the user's words shows the whole line as a user message", () => {
+    const renderers = {
+      forTool: () => undefined,
+      forEvent: () => ({ plugin: "jade/steer", renderer: { event: "said", as: "user", render: () => ({ line: "first\nsecond" }) } }),
+    } as unknown as Renderers;
+    const out: Item[] = [];
+    new Items({ cwd: process.cwd(), renderers, live: false, warn: () => {}, emit: (_op, item) => out.push(item) }).event({
+      id: "e1",
+      seq: 1,
+      type: "jade/steer/said",
+      origin: { by: "plugin", id: "jade/steer" },
+      data: { text: "wait" },
+    } as unknown as LogEvent);
+    expect(out).toEqual([{ kind: "event", id: "e1", seq: 1, plugin: "jade/steer", line: "first\nsecond", as: "user" }]);
+  });
+});
+
 describe("sub-agents", () => {
   test("a running call gets child when its sub-agent opens; a finished one gets it from tool.completed", () => {
     const renderers = { forTool: () => undefined, forEvent: () => undefined } as unknown as Renderers;

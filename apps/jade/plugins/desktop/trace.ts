@@ -97,6 +97,14 @@ export class Trace {
   #byId = new Map<string, Step>();
   #sources = new Map<string, LogEvent[]>();
   #turn = 0;
+  /** 有一轮正在跑：这时收到的消息是并进这一轮的（宪法 4.4），不开新的一轮 */
+  #open = false;
+  /** 这种插件事件记的是用户说的话（渲染器声明了 as: "user"，例如旧版 jade/steer 的 said） */
+  readonly #userEvent: (type: string) => boolean;
+
+  constructor(userEvent: (type: string) => boolean = () => false) {
+    this.#userEvent = userEvent;
+  }
   #requests = 0;
   /** 发出去还没回来的请求 */
   #pending: Step | undefined;
@@ -134,7 +142,8 @@ export class Trace {
       case "input.received": {
         const d = e.data as EventDataMap["input.received"];
         if (d.kind === "message") {
-          this.#turn++;
+          if (!this.#open) this.#turn++;
+          this.#open = true;
           const text = blocksText(d.content);
           const images = d.content.filter((b) => b.kind === "image").length;
           put({ ...base("input", e.origin.by === "user" ? "User" : `Input (${e.origin.by})`), end: e.at, preview: oneLine(text || (images ? `${images} image${images > 1 ? "s" : ""}` : "")) }, e);
@@ -149,6 +158,11 @@ export class Trace {
             touch(tool, e);
           }
         } else {
+          // /retry 也开始一轮（只在空闲时收）：之后中途说的话是这一轮的
+          if (d.kind === "retry" && !this.#open) {
+            this.#turn++;
+            this.#open = true;
+          }
           put({ ...base("session", d.kind === "retry" ? "retry" : `plugins ${d.approved ? "approved" : "not approved"}`), end: e.at }, e);
         }
         break;
@@ -222,6 +236,7 @@ export class Trace {
       }
       case "turn.ended": {
         const d = e.data as EventDataMap["turn.ended"];
+        this.#open = false;
         if (this.#pending) {
           this.#pending.state = "interrupted";
           this.#pending.end = e.at;
@@ -232,9 +247,14 @@ export class Trace {
         break;
       }
       default: {
-        // 插件记的事件：类型是 插件id/名字
-        const preview = oneLine(json(lighten(e.data)));
-        put({ ...base("event", e.type), end: e.at, ...(preview && preview !== "{}" ? { preview } : {}) }, e);
+        // 插件记的事件：类型是 插件id/名字。渲染器说它是用户说的话的，在轨迹里是 User
+        const data = e.data as { text?: unknown } | null;
+        if (data && typeof data.text === "string" && this.#userEvent(e.type)) {
+          put({ ...base("input", "User"), end: e.at, preview: oneLine(data.text) }, e);
+        } else {
+          const preview = oneLine(json(lighten(e.data)));
+          put({ ...base("event", e.type), end: e.at, ...(preview && preview !== "{}" ? { preview } : {}) }, e);
+        }
       }
     }
     return changed;
@@ -247,11 +267,15 @@ export class Trace {
     if (!step || !sources) return undefined;
     const out: StepDetails = {};
     switch (step.kind) {
-      case "input":
+      case "input": {
+        const data = (sources[0]!.data ?? {}) as { content?: unknown; text?: unknown };
+        out.input = clip(typeof data.text === "string" ? data.text : Array.isArray(data.content) ? blocksText(data.content as Block[]) : json(lighten(data)));
+        break;
+      }
       case "session":
       case "turn":
       case "event":
-        out.input = clip(step.kind === "input" ? blocksText((sources[0]!.data as { content?: Block[] }).content ?? []) : json(lighten(sources[0]!.data)));
+        out.input = clip(json(lighten(sources[0]!.data)));
         break;
       case "system": {
         const sys = this.#systems.get(step.seq);
@@ -317,9 +341,9 @@ function systemPreview(sys: SystemSnapshot): string {
 const sectionsText = (list: readonly SystemSection[]) =>
   list.map((x) => `## ${[x.plugin, x.source, x.trusted ? "" : "untrusted", x.stable ? "" : "volatile"].filter(Boolean).join(" · ")}\n\n${x.text}`).join("\n\n");
 
-/** 整段日志的轨迹 */
-export function traceOf(events: readonly LogEvent[]): Trace {
-  const t = new Trace();
+/** 整段日志的轨迹；userEvent 同 Trace 的构造参数 */
+export function traceOf(events: readonly LogEvent[], userEvent?: (type: string) => boolean): Trace {
+  const t = new Trace(userEvent);
   for (const e of events) t.add(e);
   return t;
 }

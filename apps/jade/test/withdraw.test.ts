@@ -16,7 +16,7 @@ afterEach(async () => {
 });
 
 // 测试用的插件：把 withdraw@1 交给测试；__hang 时请求模型之前（投影已经做完）停住，直到这一轮被中止；
-// wait 工具执行时同样停住；__say 时在投影开始时经 jade/steer 说一句话（附在这一轮的消息上）
+// wait 工具执行时同样停住；__say 时在投影开始时经 jade/steer 说一句话（并进这一轮：内核的收件箱）
 const HELPER = {
   "plugins/helper/plugin.json": JSON.stringify({ id: "test/helper", version: "1.0.0", api: "^1", entry: "index.mjs", requires: ["withdraw@1", "steer@1"] }),
   "plugins/helper/index.mjs": `export default { session(ctx) {
@@ -61,7 +61,7 @@ describe("jade/withdraw", () => {
     g.__hang = true;
     await sendAndInterrupt(s, "oops, wrong message");
     expect(shared.drafts.at(-1)).toBe("oops, wrong message");
-    expect((await s.history()).filter((e) => e.type === "jade/withdraw/withdrawn").map((e) => e.data)).toEqual([{ text: "oops, wrong message" }]);
+    expect((await s.history()).filter((e) => e.type === "jade/withdraw/withdrawn").map((e) => e.data)).toEqual([{ text: "oops, wrong message", turn: true }]);
     // /retry 没有可以重新请求的消息：直接说明，不开始一轮，也不请求模型
     const requests = shared.requests.length;
     const ends = (await s.history()).filter((e) => e.type === "turn.ended").length;
@@ -113,18 +113,46 @@ describe("jade/withdraw", () => {
     expect(host.sessions.current!.state.messages).toEqual([]);
   });
 
-  test("what was said mid-turn with a withdrawn message goes with the next message instead", async () => {
+  test("what was said mid-turn before the model answered is withdrawn with the message: both back in the input", async () => {
     const { host, shared, send } = await scriptedHost({ files: HELPER });
     shared.script.push(say("ok"));
     const s = await host.sessions.open();
     g.__hang = true;
     g.__say = "and keep it short";
     await sendAndInterrupt(s, "oops");
+    expect(shared.drafts.at(-1)).toBe("oops\nand keep it short");
     await send(s, "the real one");
-    const last = shared.requests.at(-1)!.messages;
-    expect(last.length).toBe(1);
-    expect(textOf(last[0]!.content)).toContain("the real one");
-    expect(textOf(last[0]!.content)).toContain("and keep it short");
-    expect(textOf(last[0]!.content)).not.toContain("oops");
+    expect(userTexts(shared.requests.at(-1)!.messages)).toEqual(["the real one"]);
+  });
+
+  test("esc only withdraws this turn's messages, not an unanswered one left by an earlier turn", async () => {
+    const { host, shared } = await scriptedHost({ files: HELPER });
+    const s = await host.sessions.open();
+    // 第一轮没有回复、也没有撤回（不是用户按 esc 中断的）："first" 留在消息里
+    g.__hang = true;
+    await sendAndInterrupt(s, "first", { arm: false });
+    g.__hang = true;
+    await sendAndInterrupt(s, "second");
+    expect(shared.drafts.at(-1)).toBe("second");
+    expect((await s.history()).filter((e) => e.type === "jade/withdraw/withdrawn").map((e) => e.data)).toEqual([{ text: "second", turn: true }]);
+  });
+
+  test("after the model answered, only what was said mid-turn and not yet seen is withdrawn", async () => {
+    const { host, shared, send } = await scriptedHost({ files: HELPER });
+    shared.script.push(use("w1", "wait", {}), say("done"));
+    const s = await host.sessions.open();
+    const hanging = new Promise<void>((r) => (g.__hanging = r));
+    const sent = s.send({ kind: "message", content: userText("start") }).catch(() => {});
+    await hanging;
+    // 工具执行时说的：在收件箱里，模型还没看到
+    await s.send({ kind: "message", content: userText("never mind") }, { join: true });
+    expect(g.__withdraw!.arm(s.id)).toBe(true);
+    s.abort(new Error("interrupted by user"));
+    await sent;
+    await s.idle();
+    expect(shared.drafts.at(-1)).toBe("never mind");
+    expect((await s.history()).filter((e) => e.type === "jade/withdraw/withdrawn").map((e) => e.data)).toEqual([{ text: "never mind", turn: false }]);
+    await send(s, "next");
+    expect(userTexts(shared.requests.at(-1)!.messages)).toEqual(["start", "waited", "next"]);
   });
 });

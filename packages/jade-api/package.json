@@ -34,6 +34,11 @@
       "bun": "./src/diff.ts",
       "types": "./dist/diff.d.ts",
       "import": "./dist/diff.js"
+    },
+    "./usage": {
+      "bun": "./src/usage.ts",
+      "types": "./dist/usage.d.ts",
+      "import": "./dist/usage.js"
     }
   },
   "files": [

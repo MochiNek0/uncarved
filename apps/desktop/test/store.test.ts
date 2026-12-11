@@ -1,7 +1,7 @@
 // 外壳的状态：jade 的通知怎么落进去（desktop.md 第 6 节），diff 块的 patch 怎么拆
 
 import { describe, expect, test } from "bun:test";
-import { dayKey, heatmap, stats } from "../src/activity.ts";
+import { costOn, dayKey, daysOf, heatmap, metricsOf, moneyText, stats } from "../src/activity.ts";
 import { parsePatch, splitRows } from "../src/diff.ts";
 import { priceDraft, priceFromDraft, priceShort, priceSummary } from "../src/price.ts";
 import { keySpec } from "../src/keys.ts";
@@ -114,6 +114,13 @@ describe("notifications", () => {
     apply(app, "w", "status", { session: "s", plugin: "p" });
     apply(app, "w", "session/phase", { session: "s", queued: [] });
     expect([s.busy, s.status]).toEqual([undefined, {}]);
+  });
+
+  test("usage notifications keep the parts that were not sent, including the session total", () => {
+    const app = opened();
+    apply(app, "w", "usage", { session: "s", context: 1200, spent: { input: 1000, output: 200 } });
+    apply(app, "w", "usage", { session: "s", speed: { tps: 42 } });
+    expect(app.sessions.s!.usage).toEqual({ context: 1200, spent: { input: 1000, output: 200 }, speed: { tps: 42 } });
   });
 
   test("a session's notice of any level is one line in its conversation, rewritten in place (a model retry's countdown), coloured by level", () => {
@@ -325,6 +332,21 @@ describe("the activity heatmap", () => {
     expect(stats({ ...days, "2026-12-08": 1 }, today).current).toBe(4);
     expect(stats({}, today)).toEqual({ total: 0, active: 0, current: 0, longest: 0, best: undefined });
     expect(dayKey(new Date(2026, 0, 2))).toBe("2026-01-02");
+  });
+  test("the metrics jade sends fall back to the old message days; the cost metric adds up every currency", () => {
+    const legacy = metricsOf({ days: { "2026-12-01": 3 } });
+    expect(legacy.messages).toEqual({ "2026-12-01": 3 });
+    const fresh = metricsOf({ messages: { "2026-12-01": 3 }, turns: { "2026-12-01": 2 }, interrupted: {}, tokens: { "2026-12-01": 5000 }, costs: { USD: { "2026-12-01": 0.5 }, CNY: { "2026-12-01": 2 } } });
+    expect(daysOf(fresh, "turns")).toEqual({ "2026-12-01": 2 });
+    expect(daysOf(fresh, "tokens")).toEqual({ "2026-12-01": 5000 });
+    // 不同货币不相加：各自按占自己合计的份额
+    expect(daysOf(fresh, "cost")).toEqual({ "2026-12-01": 2 });
+    const two = metricsOf({ costs: { USD: { "2026-12-01": 1, "2026-12-02": 3 }, CNY: { "2026-12-02": 100 } } });
+    expect(daysOf(two, "cost")).toEqual({ "2026-12-01": 0.25, "2026-12-02": 1.75 });
+    expect(costOn(fresh, "2026-12-01")).toEqual({ USD: 0.5, CNY: 2 });
+    expect(moneyText({ USD: 0.5, CNY: 2, EUR: 0.001 })).toBe("$0.50 + ¥2.00 + 0.0010 EUR");
+    // 什么都没有时全是空的
+    expect(metricsOf(undefined)).toEqual({ messages: {}, turns: {}, interrupted: {}, tokens: {}, costs: {} });
   });
 });
 

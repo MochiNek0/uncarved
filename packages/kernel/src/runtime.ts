@@ -135,6 +135,8 @@ export class Runtime {
   #listeners = new Set<(n: RuntimeNotice) => void>();
   #abort = new AbortController();
   #busy = false;
+  /** #drive 正在执行 Effect：这期间用户消息可以直接提交（4.4） */
+  #driving = false;
   #detached = false;
   /** 本次对外调用中 event observe 已写入的事件数，以及是否已经警告过 */
   #cascade = 0;
@@ -235,14 +237,25 @@ export class Runtime {
     this.#abort.abort(reason);
   }
 
+  /**
+   * 交给会话一条输入。空闲时开始一轮，这一轮结束后返回。
+   * 一轮正在驱动时只接受用户消息：记进日志（进收件箱，由 step 决定并入的位置，4.4）后就返回，不另起驱动；
+   * 别的输入这时抛 RuntimeBusy
+   */
   async send(input: UserInput): Promise<void> {
+    // 外部输入不能自称模型输出：写进日志后 I-6 的检查会把它当成被改过的模型块，会话再也无法继续（I-8）。
+    // 只在这里拦新的输入，不放进 step()：旧日志里已经有的照样能重建（8.3）
+    if (input.kind === "message" && input.content.some((b) => b.origin.by === "model")) {
+      throw new InvalidTransition("input.received", this.#state.phase, "input blocks must not be attributed to the model");
+    }
+    // 检查和提交之间不能有 await：#drive 结束前会等已经排进写入队列的事件，排进去的就一定有人驱动。
+    // 返回前等它落盘、它直接触发的 observe 及其写入完成；不等这一轮别的 observe（5.1）
+    if (input.kind === "message" && this.#driving && !this.#detached) {
+      const { observed } = await this.#write("input.received", input, { by: "user" });
+      return observed;
+    }
     this.#enter(input.kind === "plugins");
     try {
-      // 外部输入不能自称模型输出：写进日志后 I-6 的检查会把它当成被改过的模型块，会话再也无法继续（I-8）。
-      // 只在这里拦新的输入，不放进 step()：旧日志里已经有的照样能重建（8.3）
-      if (input.kind === "message" && input.content.some((b) => b.origin.by === "model")) {
-        throw new InvalidTransition("input.received", this.#state.phase, "input blocks must not be attributed to the model");
-      }
       await this.#commit("input.received", input, { by: "user" });
       // 插件变化的批准只记录结果，接下来做什么一律由 recover() 根据状态决定，与 resume() 一致（4.6）
       if (input.kind === "plugins") this.#queue.length = 0;
@@ -382,13 +395,29 @@ export class Runtime {
   }
 
   async #drive(): Promise<void> {
+    this.#driving = true;
     try {
-      while (this.#queue.length > 0) {
+      for (;;) {
+        if (this.#queue.length === 0) {
+          // 驱动中途提交的用户消息可能还在写入队列里：等它们落盘，它们带来的 Effect 也由这里执行
+          let writes: Promise<void>;
+          do {
+            writes = this.#writes;
+            await writes;
+          } while (writes !== this.#writes);
+          if (this.#queue.length === 0) break;
+        }
         // 中断后不再开始任何 Effect，即使上一步（例如关卡）没有理会 signal（4.4）
         this.#abort.signal.throwIfAborted();
-        await this.#execute(this.#queue.shift()!);
+        const effect = this.#queue.shift()!;
+        // 被之后的事件取代了的不再执行：例如要结束这一轮时收到用户消息，step 改成了接着这一轮
+        if (!current(effect, this.#state)) continue;
+        await this.#execute(effect);
       }
+      // 从最后一次检查到这里没有 await：此后提交的用户消息走 #enter，不会落进没人驱动的队列
+      this.#driving = false;
     } catch (err) {
+      this.#driving = false;
       this.#queue.length = 0;
       const phase = this.#state.phase;
       if (phase !== "new" && phase !== "idle" && phase !== "ended") {
@@ -428,7 +457,8 @@ export class Runtime {
         return this.#commit("turn.ended", { reason: "stopped" }, RUNTIME);
       }
       case "EndTurn":
-        return this.#commit("turn.ended", { reason: effect.reason }, RUNTIME);
+        // 写入队列里可能排着一条用户消息，它让 step 接着这一轮：轮到这里时不再是 ending 就不写（4.4）
+        return this.#append("turn.ended", { reason: effect.reason }, RUNTIME, 0, (s) => s.phase === "ending");
     }
   }
 
@@ -606,11 +636,20 @@ export class Runtime {
     return this.#append(type, data, origin, depth);
   }
 
-  /** depth：这个事件是 event observe 写入链上的第几层，0 表示不是由 event observe 写入的 */
-  #append(type: string, data: unknown, origin: Origin, depth = 0): Promise<void> {
+  /**
+   * depth：这个事件是 event observe 写入链上的第几层，0 表示不是由 event observe 写入的。
+   * when：轮到它写入时状态还满足才写，否则什么都不做（排在它前面的事件可能已经改了阶段）
+   */
+  #append(type: string, data: unknown, origin: Origin, depth = 0, when?: (s: State) => boolean): Promise<void> {
+    return this.#write(type, data, origin, depth, when).then(() => {});
+  }
+
+  /** 同 #append；observed 是这个事件直接触发的 event observe（没有写入或没有分发时没有） */
+  #write(type: string, data: unknown, origin: Origin, depth = 0, when?: (s: State) => boolean): Promise<{ observed?: Promise<void> }> {
     // 调用时立即拷贝：工具、provider、插件可能还留着 data 的引用，之后再改不能影响日志和状态（I-5）
     data = structuredClone(data);
-    const run = async () => {
+    const run = async (): Promise<{ observed?: Promise<void> }> => {
+      if (when && !when(this.#state)) return {};
       const event = {
         v: 1,
         id: this.#newId(),
@@ -631,14 +670,19 @@ export class Runtime {
       // 否则 #settle 永远等不完
       if (depth > 0) this.#cascade++;
       if (depth < MAX_EVENT_DEPTH && this.#cascade <= MAX_CASCADE_EVENTS) {
-        this.#hooks.observe("event", event, this.#ctxAt(depth + 1));
-      } else if (!this.#cascadeWarned) {
+        return { observed: this.#hooks.observe("event", event, this.#ctxAt(depth + 1)) };
+      }
+      if (!this.#cascadeWarned) {
         this.#cascadeWarned = true;
         this.#notify({ type: "warning", code: "event-loop" });
       }
+      return {};
     };
     const p = this.#writes.then(run);
-    this.#writes = p.catch(() => {});
+    this.#writes = p.then(
+      () => {},
+      () => {},
+    );
     return p;
   }
 
@@ -690,6 +734,24 @@ export class Runtime {
         // 订阅者的错误不影响运行
       }
     }
+  }
+}
+
+/** Effect 还对应当前的阶段：不对应的是被之后的事件取代了的（4.4） */
+function current(effect: Effect, s: State): boolean {
+  switch (effect.type) {
+    case "CallModel":
+      return s.phase === "model";
+    case "DecideTools":
+      return s.phase === "deciding";
+    case "RunTools":
+      return s.phase === "tools";
+    case "AwaitInput":
+      return s.phase === "awaiting";
+    case "DecideContinue":
+      return s.phase === "continuing";
+    case "EndTurn":
+      return s.phase === "ending";
   }
 }
 

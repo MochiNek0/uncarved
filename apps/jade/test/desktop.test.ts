@@ -34,7 +34,7 @@ const provider = {
     await new Promise((r) => setTimeout(r, next.delay ?? 0));
     if (next.tool) return { model: "s1", stopReason: "tool_use", content: [{ kind: "tool_use", id: "call" + n, name: next.tool.name, input: next.tool.input, origin, trust: "trusted" }] };
     const heard = req.messages.at(-1).content.map((b) => b.text ?? "").join("");
-    return { model: "s1", stopReason: "end", content: [{ kind: "text", text: next.say + " <" + heard + ">", origin, trust: "trusted" }] };
+    return { model: "s1", stopReason: "end", content: [{ kind: "text", text: next.say + " <" + heard + ">", origin, trust: "trusted" }], ...(next.usage ? { usage: next.usage } : {}) };
   },
 };
 export default { process(ctx) {
@@ -42,7 +42,7 @@ export default { process(ctx) {
   ctx.provide("models@1", { current: () => ({ kind: "scripted", model: "s1", via: "a script", contextWindow: 1000, vision: true }), complete: provider.complete, list: async () => [] });
 } };`;
 
-type Step = { say: string; delay?: number } | { tool: { name: string; input: unknown }; delay?: number };
+type Step = { say: string; delay?: number; usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number } } | { tool: { name: string; input: unknown }; delay?: number };
 type Message = { jsonrpc: "2.0"; id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { code: number; message: string } };
 
 async function desktop(script: Step[], childScript: Step[] = [], config?: Record<string, unknown>) {
@@ -150,6 +150,25 @@ describe("jade --desktop", () => {
     const phases = d.notes("session/phase", s).map((m) => m.params!.busy);
     expect(phases).toContain("Working");
     await d.next(() => d.notes("session/phase", s).at(-1)?.params?.busy === undefined);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("the status bar reports the session's token usage and the cost at the configured price", async () => {
+    const d = await desktop([{ say: "one", usage: { inputTokens: 100_000, outputTokens: 10_000 } }], [], {
+      "jade/cost": { prices: { s1: { input: 10, output: 20 } } },
+    });
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "hello" });
+    await d.turnEnded(s);
+    await Bun.sleep(100);
+    expect(d.notes("status", s).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20", short: "$1.20" });
+    expect(d.notes("usage", s).at(-1)?.params).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
+    await d.call("session/close", { session: s });
+    const resumed = (await d.call("session/open", { resume: s })).session as string;
+    await Bun.sleep(100);
+    expect(d.notes("usage", resumed).at(-1)?.params).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
+    expect(d.notes("status", resumed).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20", short: "$1.20" });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);
@@ -476,29 +495,70 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
-  test("activity counts the user's messages per day across sessions, not a sub-agent's, and picks up new ones", async () => {
-    const d = await desktop([{ say: "one" }, { say: "two" }]);
+  test("activity counts human messages, finished turns, changed files and cost per day across sessions, not a sub-agent's", async () => {
+    const d = await desktop([{ say: "one" }, { say: "two" }], [], { "jade/cost": { prices: { s1: { input: 10, output: 20 } } } });
     // 子 Agent 的会话（session.started 带 parent）和别的种类的输入不算
     const sessions = path.join(d.home, "sessions");
     await mkdir(sessions, { recursive: true });
     const at = "2026-03-04T12:00:00.000Z";
-    const line = (type: string, data: unknown) => JSON.stringify({ v: 1, id: Math.random().toString(36), seq: 1, at, type, data, origin: { by: "runtime" } });
-    await writeFile(path.join(sessions, "old.jsonl"), [line("session.started", { plugins: [] }), line("input.received", { kind: "message", content: [] }), line("input.received", { kind: "approval" }), line("input.received", { kind: "message", content: [] })].join("\n") + "\n");
-    await writeFile(path.join(sessions, "child.jsonl"), [line("session.started", { plugins: [], parent: { sessionId: "old" } }), line("input.received", { kind: "message", content: [] })].join("\n") + "\n");
+    const line = (type: string, data: unknown, origin: unknown = { by: "runtime" }) => JSON.stringify({ v: 1, id: Math.random().toString(36), seq: 1, at, type, data, origin });
+    const text = (by: string) => ({ kind: "text", text: "hi", origin: { by }, trust: "trusted" });
+    await writeFile(
+      path.join(sessions, "old.jsonl"),
+      [
+        line("session.started", { plugins: [] }),
+        line("input.received", { kind: "message", content: [text("user")] }),
+        line("input.received", { kind: "approval" }),
+        // 一轮进行中说的话（宪法 4.4）：算消息，不开新的一轮
+        line("input.received", { kind: "message", content: [text("user")] }),
+        line("turn.ended", { reason: "end" }),
+        // 插件自己发的说明（自动续写、待办提醒）：不是人说的话，引出的轮次也不算完成轮次
+        line("input.received", { kind: "message", content: [text("plugin")] }),
+        line("turn.ended", { reason: "end" }),
+        line("input.received", { kind: "message", content: [text("user")] }),
+        // 旧版 jade/steer 记的话：它的渲染器说这是用户说的，算消息
+        line("jade/steer/said", { text: "also check this" }, { by: "plugin", id: "jade/steer" }),
+        line("turn.ended", { reason: "aborted" }),
+        // 被输出上限截断、jade/continue 接着续写：还是同一个任务，续写完算一个完成的轮次
+        line("input.received", { kind: "message", content: [text("user")] }),
+        line("turn.ended", { reason: "max_tokens" }),
+        line("input.received", { kind: "message", content: [text("plugin")] }),
+        line("turn.ended", { reason: "end" }),
+        // 同一个半小时里同一个模型的用量合成一份；插件自己的请求按当前模型（s1）算钱
+        line("model.responded", { content: [], usage: { inputTokens: 600_000, outputTokens: 0 } }, { by: "model", provider: "p", model: "s1" }),
+        line("model.responded", { content: [], usage: { inputTokens: 400_000, outputTokens: 0 } }, { by: "model", provider: "p", model: "s1" }),
+        line("jade/compact/compacted", { usage: { inputTokens: 500_000, outputTokens: 0 } }, { by: "plugin", id: "jade/compact" }),
+        // 截断了、后面没有续写：算中断
+        line("input.received", { kind: "message", content: [text("user")] }),
+        line("turn.ended", { reason: "max_tokens" }),
+      ].join("\n") + "\n",
+    );
+    await writeFile(path.join(sessions, "child.jsonl"), [line("session.started", { plugins: [], parent: { sessionId: "old" } }), line("input.received", { kind: "message", content: [text("user")] }), line("model.responded", { content: [], usage: { inputTokens: 9_000, outputTokens: 1_000 } }, { by: "model", provider: "p", model: "s1" }), line("turn.ended", { reason: "end" })].join("\n") + "\n");
     const s = await opened(d);
     const day = (iso: string) => {
       const t = new Date(iso);
       return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
     };
-    expect((await d.call("activity")).days).toEqual({ [day(at)]: 2 });
+    const old = day(at);
+    const result = await d.call("activity");
+    expect(result.messages).toEqual({ [old]: 6 });
+    expect(result.turns).toEqual({ [old]: 2 });
+    expect(result.interrupted).toEqual({ [old]: 2 });
+    expect(result.tokens).toEqual({ [old]: 1_500_000 });
+    expect(result.costs).toEqual({ USD: { [old]: 15 } });
+    // 新的会话：两轮，各一条消息
     await d.call("session/submit", { session: s, text: "hi" });
     await d.turnEnded(s);
     await d.call("session/submit", { session: s, text: "again" });
     await d.turnEnded(s, 2);
     const today = day(new Date().toISOString());
-    expect((await d.call("activity")).days).toEqual({ [day(at)]: 2, [today]: 2 });
-    // 结果按文件记在缓存里
-    expect(existsSync(path.join(d.home, "cache", "desktop-activity.json"))).toBe(true);
+    const again = await d.call("activity");
+    expect(again.messages).toEqual({ [old]: 6, [today]: 2 });
+    expect(again.turns).toEqual({ [old]: 2, [today]: 2 });
+    // 结果按文件记在缓存里；用量按（半小时, 模型）合计，不是一条请求一条
+    const cached = JSON.parse(await readFile(path.join(d.home, "cache", "desktop-activity.json"), "utf8"));
+    expect(cached.logs["old.jsonl"].usage).toHaveLength(2);
+    expect(cached.logs["child.jsonl"].usage).toEqual([]);
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

@@ -12,7 +12,7 @@ import type { Frontend, OpenOptions, Session, SessionManager, StartedSession, Te
 import { errorText, type ImageInput, InputController } from "@uncarved/jade-api/frontend";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
 import { diffLines, diffStats, unifiedPatch } from "@uncarved/jade-api/diff";
-import type { CardBlock, Commands, Completions, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Settings, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
+import type { CardBlock, Commands, Completions, Cost, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Settings, Undo, Withdraw } from "@uncarved/jade-api/services";
 import type { Jade } from "@uncarved/jade-api";
 import { activity } from "./activity.ts";
 import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, withThumbs } from "./items.ts";
@@ -95,10 +95,11 @@ export interface DesktopServices {
   completions?: Completions;
   keys?: Keys;
   index?: SessionIndex;
-  steer?: Steer;
   withdraw?: Withdraw;
   /** 同 modes：取的时候再取，desktop 的 process() 里还拿不到 */
   undo?: () => Undo | undefined;
+  /** 同 modes：取的时候再取。jade/cost 的单价，方块图按事件时间算每天的费用 */
+  cost?: () => Cost | undefined;
   /** 插件的设置（设置里的"插件"页）；取的时候再取 */
   settings?: () => Settings | undefined;
   /** 每个插件的状态（jade@1） */
@@ -118,7 +119,7 @@ interface Feed {
   trace?: Trace;
   /** session/trace 正在读日志：这期间到的事件先放这里 */
   traceEarly?: LogEvent[];
-  /** 状态栏的用量：速度、缓存命中率、上下文（usage 通知） */
+  /** 状态栏的用量：速度、缓存命中率、上下文、累计输入输出（usage 通知） */
   usage: UsageMeter;
   /** 整段日志重算的对话项（replayed），记着算的时候日志的最后一个 seq：日志没变时翻页、取展开内容不再读日志重放 */
   replay?: Replay;
@@ -208,7 +209,15 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     process.stderr.write("jade: this jade cannot run several sessions at once\n");
     return 1;
   }
-  const { cwd, home, ui, children, commands, renderers, completions, keys, index, steer, withdraw } = services;
+  const { cwd, home, ui, children, commands, renderers, completions, keys, index, withdraw } = services;
+  /** 渲染器说这种插件事件是用户说的话（as: "user"，例如旧版 jade/steer 的 said）：轨迹里是 User */
+  const userEvent = (type: string): boolean => {
+    try {
+      return renderers.forEvent(type)?.renderer.as === "user";
+    } catch {
+      return false;
+    }
+  };
   const models = services.models?.();
   const modes = services.modes?.();
   const undo = services.undo?.();
@@ -358,7 +367,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         if (n.event.type !== "model.responded") flush(feed);
         feed.lastSeq = n.event.seq;
         feed.items.event(n.event as LogEvent);
-        if (n.event.type === "model.responded") usage(feed, feed.usage.responded(n.event as LogEvent));
+        if (n.event.type === "model.responded" || n.event.origin.by === "plugin") usage(feed, feed.usage.event(n.event as LogEvent));
         if (feed.traceEarly) feed.traceEarly.push(n.event as LogEvent);
         else if (feed.trace) {
           const steps = feed.trace.add(n.event as LogEvent);
@@ -457,10 +466,13 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     const early: RuntimeNotice[] = [];
     w.off = live ? live.subscribe((n) => (ready ? notice(w, n) : early.push(n))) : () => {};
     watches.set(id, w);
+    let info: UsageInfo | undefined;
     try {
       for (const e of await readLog!(id)) {
         w.items.event(e);
         w.lastSeq = e.seq;
+        const next = w.usage.event(e);
+        if (next) info = { ...info, ...next };
       }
     } catch (e) {
       w.off();
@@ -470,6 +482,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     // 之后的是正在发生的：调用 renderer.before（例如按执行前的文件算 diff）
     options.live = true;
     ready = true;
+    if (info && Object.keys(info).length) usage(w, info);
     for (const n of early) if (n.type !== "event" || n.event.seq > w.lastSeq) notice(w, n);
     return w;
   };
@@ -531,7 +544,10 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       // 换下来的会话离开（仍可恢复）；它正在跑的命令就是换会话的这条，不等
       void prev.close().catch(() => {});
       const old = prev.id;
+      let info: UsageInfo | undefined;
+      if (o?.resume !== undefined || o?.fork !== undefined) info = t.usage.replay(await next.history());
       rpc.notify("session/replaced", { session: old, next: await describe(next, o) });
+      if (info && Object.keys(info).length) usage(t, info);
       if (o?.resume !== undefined || o?.fork !== undefined) await resumeWork(t);
       return next;
     },
@@ -599,7 +615,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     };
     tab.input = new InputController({
       commands,
-      ...(steer ? { steer } : {}),
       ...(withdraw ? { withdraw } : {}),
       // 命令弹的对话框属于这个标签页现在的会话（/clear 之后是新的那个）
       ui: ui.forCaller({
@@ -650,6 +665,10 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     });
     tab.off = listen(tab);
     tabs.set(s.id, tab);
+    if ((o.resume !== undefined || o.fork !== undefined) && s.state.lastSeq >= 0) {
+      const info = tab.usage.replay(await s.history());
+      if (Object.keys(info).length) usage(tab, info);
+    }
     return tab;
   };
 
@@ -706,7 +725,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           ...(branch ? { branch } : {}),
           ...(current ? { model: modelInfo(current) } : {}),
           ...(modes ? { mode: modes.current() } : {}),
-          services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined && opts.sessions.canDelete?.() !== false, models: models?.saveService !== undefined, activity: true, plugins: services.jade !== undefined },
+          services: { sessions: index !== undefined, steer: true, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined && opts.sessions.canDelete?.() !== false, models: models?.saveService !== undefined, activity: true, plugins: services.jade !== undefined },
         };
       }
 
@@ -722,9 +741,12 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const workspaces = (await index.all()).map((w) => ({ cwd: w.cwd, sessions: w.sessions.slice(0, limitOf(w.cwd)), more: w.sessions.length > limitOf(w.cwd) }));
         return { workspaces };
       }
-      // 空白页的方块图：每天发了多少条消息（全部目录的）
-      case "activity":
-        return { days: await activity(home) };
+      // 空白页的方块图：每天的人工消息、完成的轮次、Token 和估算费用（全部目录的）
+      case "activity": {
+        const result = await activity(home, { cost: services.cost?.(), currentModel: () => models?.current()?.model ?? "", userEvent });
+        // days：这次之前的外壳只认它（每天的消息数）
+        return { ...result, days: result.messages };
+      }
       // 设置里的"插件"页：每个插件的状态，登记了设置（settings@1）的带上它的设置
       case "plugins/list":
         return { plugins: await pluginList() };
@@ -834,7 +856,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           const early: LogEvent[] = (feed.traceEarly = []);
           try {
             const events = await src.history();
-            const t = traceOf(events);
+            const t = traceOf(events, userEvent);
             const last = events.at(-1)?.seq ?? -1;
             for (const e of early) if (e.seq > last) t.add(e);
             feed.trace = t;
@@ -848,7 +870,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       case "trace/details": {
         const src = sourceOf(p);
         const id = str(p, "id");
-        const found = src.feed.trace?.details(id) ?? traceOf(await src.history()).details(id);
+        const found = src.feed.trace?.details(id) ?? traceOf(await src.history(), userEvent).details(id);
         if (found === undefined) throw new RpcFailure(NO_DETAILS, `no step ${id}`);
         return found;
       }

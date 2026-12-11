@@ -217,11 +217,13 @@ export class HookBus {
   }
 
   /**
-   * 并发执行，调用方不等待，错误只记录。未完成的 observe 由 idle() 等待。
+   * 并发执行，调用方不必等待，错误只记录。未完成的 observe 由 idle() 等待；
+   * 返回的 Promise 在这一次分发的 hook 都结束时完成（不会失败），只想等这一个事件的调用方用它。
    * 运行时直接交出状态和日志事件本身：这里把它们冻结，所有 hook 共享同一份，谁也改不了（I-5）
    */
-  observe<P extends ObservePoint>(point: P, payload: ObservePayloads[P], ctx: HookContextFor): void {
+  observe<P extends ObservePoint>(point: P, payload: ObservePayloads[P], ctx: HookContextFor): Promise<void> {
     deepFreeze(payload);
+    const started: Promise<void>[] = [];
     for (const h of this.ordered(point)) {
       if (h.spec.kind !== "observe") continue;
       const p = invoke(h.spec.fn as AnyFn, payload, ctx(h.plugin), h.spec.timeoutMs).then(
@@ -230,7 +232,9 @@ export class HookBus {
       );
       this.#pending.add(p);
       void p.finally(() => this.#pending.delete(p));
+      started.push(p);
     }
+    return Promise.all(started).then(() => {});
   }
 
   get busy(): boolean {

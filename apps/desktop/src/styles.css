@@ -642,8 +642,9 @@ header.title .back {
 /* 正在想：只露最后几行，上沿淡出（assistant-ui 的 Reasoning） */
 .thinking-body.live-body {
   max-height: 120px;
-  overflow: hidden;
-  /* 每来一段整个重画：不能拿它当滚动锚点，不然往上看的时候位置跟着跳 */
+  /* 想的过程中也能往上滚看之前的：内容变多时由 Conversation.tsx 决定要不要跟到底 */
+  overflow-y: auto;
+  overflow-x: hidden;
   overflow-anchor: none;
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 28px);
   mask-image: linear-gradient(to bottom, transparent 0, #000 28px);
@@ -1188,7 +1189,7 @@ header.title .back {
   max-width: 800px;
   width: 100%;
   margin: 0 auto;
-  padding: 0 20px 12px;
+  padding: 0 20px;
 }
 .panels,
 .queued {
@@ -1389,34 +1390,48 @@ header.title .back {
   display: flex;
 }
 
-/* 和对话、输入框同一列（.composer：最宽 800、左右 20），底下留出和侧栏的设置一样的空 */
+/* 和对话、输入框同一列（.composer：最宽 800、左右 20），底下留出和侧栏的设置一样的空；
+   只占一行：放不下时 StatusBar 按顺序把段收进右边的 ⋯，点开是一个下拉面板 */
 .statusbar {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 16px;
   flex: none;
   height: 44px;
   width: 100%;
   max-width: 800px;
   margin: 0 auto;
-  padding: 0 20px 8px;
+  padding: 8px 20px;
   font-size: var(--text-xs);
   color: var(--fg-dim);
   white-space: nowrap;
   overflow: visible;
 }
-.statusbar .spacer {
-  flex: 1;
+/* 左边一组（分支、后台任务）靠左，右边空出来给用量 */
+.statusbar-side {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex: none;
+  margin-right: auto;
+}
+/* 收起来的段：留在 DOM 里量宽度，只是不占地方 */
+.statusbar .status-hidden {
+  display: none;
 }
 /* 速度的数字一直在变：等宽数字，旁边的段不跟着挪 */
-.usage-speed {
+.usage-speed,
+.usage-spent {
   font-variant-numeric: tabular-nums;
 }
 .statusbar > span,
+.statusbar-side > span,
 .statusbar .menu-button {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: none;
 }
 .statusbar .menu-button {
   border: none;
@@ -1424,6 +1439,30 @@ header.title .back {
   padding: 0 4px;
   font-size: var(--text-xs);
   color: inherit;
+}
+/* 收起来的段的下拉：字体和状态栏里的段一样 */
+.status-more {
+  display: flex;
+  align-items: center;
+}
+.status-more .menu-button {
+  line-height: 1;
+}
+.status-more .menu-pop {
+  min-width: 0;
+  max-width: min(360px, calc(100vw - 24px));
+}
+.status-more-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.status-more-row {
+  padding: 4px 8px;
+  font-size: var(--text-xs);
+  color: var(--fg-dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* ---------- 下拉面板（模型、权限模式、后台任务） ---------- */
@@ -2576,7 +2615,7 @@ button.primary,
   flex: none;
   height: 44px;
   margin: -8px -8px 0;
-  padding: 0 8px 8px;
+  padding: 8px;
   border-top: 1px solid var(--border);
   display: flex;
   align-items: center;
@@ -3181,6 +3220,10 @@ dl.meta dd {
   }
   .statusbar {
     padding: 0 12px 8px;
+    gap: 10px;
+  }
+  .statusbar-side {
+    gap: 10px;
   }
   .settings {
     flex-direction: column;
@@ -4226,6 +4269,13 @@ button.switch.on .switch-knob {
   align-items: center;
   gap: 6px;
 }
+.overview-metrics {
+  align-self: flex-start;
+  font-size: var(--text-xs);
+}
+.overview-metrics button {
+  padding: 3px 10px;
+}
 .heatmap-scroll {
   overflow-x: auto;
   padding-bottom: 2px;
@@ -4394,7 +4444,17 @@ button.brand-home {
 .reply {
   position: relative;
 }
-/* "复制"浮在回复下面，不占地方：平时看不见的按钮不该在每条回复后面留一块空白 */
+/* 回复下面和下一条之间的空隙也算"指着这条回复"：鼠标往下挪去点"复制"，路过空隙时按钮不会消失 */
+.reply::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: 12px;
+}
+/* "复制"浮在回复下面，不占地方：平时看不见的按钮不该在每条回复后面留一块空白。
+   按钮落在和下一条之间的空隙里，尽量少压住下一条的开头 */
 .reply-actions {
   position: absolute;
   top: 100%;
@@ -4402,30 +4462,41 @@ button.brand-home {
   z-index: 1;
   display: flex;
   justify-content: flex-start;
-  height: 26px;
-  margin-top: -2px;
+  align-items: center;
+  height: 22px;
+  margin-top: -3px;
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.12s;
 }
+
 .reply:hover .reply-actions,
 .reply-actions:focus-within {
   opacity: 1;
   pointer-events: auto;
 }
-/* 用户的消息：气泡下面靠右，指上去才出现；同样浮着，不占地方 */
+/* 用户的消息：气泡下面靠右，指上去才出现；同样浮着，不占地方，空隙也算指着这条 */
 .msg.user {
   position: relative;
+}
+.msg.user::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: 12px;
 }
 .msg-actions {
   position: absolute;
   top: 100%;
-  right: 0;
+  right: -6px;
   z-index: 1;
   display: flex;
   justify-content: flex-end;
-  height: 26px;
-  margin-top: -2px;
+  align-items: center;
+  height: 22px;
+  margin-top: -3px;
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.12s;
@@ -4438,6 +4509,13 @@ button.brand-home {
 .msg-actions .icon-button,
 .reply-actions .icon-button {
   color: var(--fg-dim);
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+}
+.msg-actions .icon-button:hover,
+.reply-actions .icon-button:hover {
+  color: var(--fg);
+  background: var(--bg-hover);
 }
 
 /* ---------- 找不到 jade：装 jade 的页（Setup.tsx） ---------- */

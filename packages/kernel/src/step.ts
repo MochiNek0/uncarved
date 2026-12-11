@@ -32,7 +32,7 @@ export class InvalidTransition extends Error {
 }
 
 export function initialState(sessionId: string): State {
-  return { sessionId, lastSeq: 0, phase: "new", messages: [], batch: [], plugins: [], derived: {} };
+  return { sessionId, lastSeq: 0, phase: "new", messages: [], batch: [], inbox: [], plugins: [], derived: {} };
 }
 
 export function step(s: State, e: LogEvent): StepResult {
@@ -68,9 +68,27 @@ export function step(s: State, e: LogEvent): StepResult {
       }
       if (s.held) throw new InvalidTransition(e.type, s.phase, "plugin change not accepted");
       if (d.kind === "message") {
-        expect("idle");
-        const messages: Message[] = [...s.messages, { role: "user", content: d.content }];
-        return ok({ ...base, phase: "model", messages }, [{ type: "CallModel" }]);
+        const message: Message = { role: "user", content: d.content };
+        switch (s.phase) {
+          case "idle":
+            return ok({ ...base, phase: "model", messages: [...s.messages, message] }, [{ type: "CallModel" }]);
+          // 一轮进行中：先进收件箱，在下一个合法的位置并入（4.4）。continuing 也一样：
+          // 这时请求可能已经在投影，直接追加会让它排在一条没看到它的回复前面
+          case "model":
+          case "deciding":
+          case "awaiting":
+          case "tools":
+          case "continuing":
+            return ok({ ...base, inbox: [...s.inbox, message] });
+          case "ending":
+            // 正常结束前收到：不结束了，并入后经 turn.continue 接着这一轮
+            if (s.ending === "end") {
+              return ok({ ...flush({ ...base, inbox: [...s.inbox, message] }), phase: "continuing", ending: undefined }, [{ type: "DecideContinue" }]);
+            }
+            return ok({ ...base, inbox: [...s.inbox, message] });
+          default:
+            throw new InvalidTransition(e.type, s.phase);
+        }
       }
       if (d.kind === "retry") {
         expect("idle");
@@ -111,7 +129,7 @@ export function step(s: State, e: LogEvent): StepResult {
       if (ids.size !== calls.length) throw new InvalidTransition(e.type, s.phase, "duplicate tool_use id");
 
       // 暂停后接着请求也要经过 turn.continue，否则一直暂停的模型会绕过步数上限
-      if (d.stopReason === "pause") return ok({ ...next, phase: "continuing" }, [{ type: "DecideContinue" }]);
+      if (d.stopReason === "pause") return ok({ ...flush(next), phase: "continuing" }, [{ type: "DecideContinue" }]);
 
       if (d.stopReason === "tool_use" && calls.length > 0) {
         return ok({ ...next, phase: "deciding", batch: calls }, [
@@ -121,6 +139,10 @@ export function step(s: State, e: LogEvent): StepResult {
 
       // 被截断或拒绝的回复里可能带着不完整的 tool_use：一律不执行，补上错误结果，保证历史合法
       const reason = endReason(d.stopReason);
+      // 正常结束时还有用户这期间说的话：并入后经 turn.continue 接着这一轮，不晾着它（4.4）
+      if (reason === "end" && s.inbox.length > 0) {
+        return ok({ ...flush(closeBatch({ ...next, batch: calls })), phase: "continuing" }, [{ type: "DecideContinue" }]);
+      }
       return ok({ ...closeBatch({ ...next, batch: calls }), phase: "ending", ending: reason }, [
         { type: "EndTurn", reason },
       ]);
@@ -169,7 +191,8 @@ export function step(s: State, e: LogEvent): StepResult {
       if (s.phase === "new" || s.phase === "idle") {
         throw new InvalidTransition(e.type, s.phase);
       }
-      const closed = closeBatch(base);
+      // 收件箱里的话并进消息，不自动开始下一轮（4.4）
+      const closed = flush(closeBatch(base));
       return ok({ ...closed, phase: "idle", ending: undefined });
     }
 
@@ -261,7 +284,13 @@ function reopenDecisions(s: State): StepResult {
 
 function settleResults(s: State): StepResult {
   if (s.batch.some((c) => !c.result)) return ok(s);
-  return ok({ ...closeBatch(s), phase: "continuing" }, [{ type: "DecideContinue" }]);
+  return ok({ ...flush(closeBatch(s)), phase: "continuing" }, [{ type: "DecideContinue" }]);
+}
+
+/** 收件箱里的用户消息按收到的顺序追加到消息末尾，每条单独一条消息（4.4） */
+function flush(s: State): State {
+  if (s.inbox.length === 0) return s;
+  return { ...s, messages: [...s.messages, ...s.inbox], inbox: [] };
 }
 
 /** 为每个工具调用补齐结果（缺失的记为错误），作为一条 user 消息追加，并清空 batch */

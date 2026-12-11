@@ -9,6 +9,7 @@ import { createStore, produce } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
 import { type AskParams, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
+import { metricsOf } from "./activity.ts";
 import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
 
 const m = messages(
@@ -470,13 +471,13 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       });
   }
 
-  /** 空白页的方块图：每天发了多少条消息，问任意一个起着、能数的 jade（全部目录的） */
+  /** 空白页的方块图：每天的人工消息、完成的轮次、Token 和费用，问任意一个起着、能数的 jade（全部目录的） */
   async function loadActivity() {
     const found = [...conns].find(([k]) => state.workspaces[k]?.info?.services.activity);
     if (!found) return;
     try {
-      const { days } = await found[1].request<{ days: Record<string, number> }>("activity", {});
-      setState("activity", days);
+      const raw = await found[1].request<unknown>("activity", {});
+      setState("activity", metricsOf(raw));
     } catch {
       // 方块图照旧
     }
