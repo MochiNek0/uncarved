@@ -742,8 +742,11 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         return { workspaces };
       }
       // 空白页的方块图：每天的人工消息、完成的轮次、Token 和估算费用（全部目录的）
-      case "activity":
-        return await activity(home, { cost: services.cost?.(), currentModel: () => models?.current()?.model ?? "", userEvent });
+      case "activity": {
+        const result = await activity(home, { cost: services.cost?.(), currentModel: () => models?.current()?.model ?? "", userEvent });
+        // days：这次之前的外壳只认它（每天的消息数）
+        return { ...result, days: result.messages };
+      }
       // 设置里的"插件"页：每个插件的状态，登记了设置（settings@1）的带上它的设置
       case "plugins/list":
         return { plugins: await pluginList() };

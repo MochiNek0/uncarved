@@ -158,6 +158,11 @@ export class Trace {
             touch(tool, e);
           }
         } else {
+          // /retry 也开始一轮（只在空闲时收）：之后中途说的话是这一轮的
+          if (d.kind === "retry" && !this.#open) {
+            this.#turn++;
+            this.#open = true;
+          }
           put({ ...base("session", d.kind === "retry" ? "retry" : `plugins ${d.approved ? "approved" : "not approved"}`), end: e.at }, e);
         }
         break;

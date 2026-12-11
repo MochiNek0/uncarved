@@ -249,10 +249,11 @@ export class InputController {
     }
     // 模型正在工作、前面也没有别的在排队：并进正在跑的这一轮（宪法 4.4），不等它结束。
     // 命令、已经有东西在排队、正在跑的是命令时照旧排队，先后顺序不变
+    // 内核回到空闲（这一轮刚结束、插件排在它后面的工作还在跑）、有插件变化等着确认（内核不收）时不并：
+    // 排进自己的队，esc 还能把它放回输入框
     const s = this.#o.session();
-    if (this.#saying && name === undefined && this.#queue.length === 0 && s) {
+    if (this.#saying && name === undefined && this.#queue.length === 0 && s && midTurn(s)) {
       this.#o.view.echo(text);
-      // 这一轮刚结束、插件排在它后面的工作还在跑时，会话把它排到后面；#say 等会话空闲（idle），也会等到它
       void s.send({ kind: "message", content: contentOf(text, images) }, { join: true }).catch((e) => this.#o.view.log(error(`[error] ${errorText(e)}`)));
       return "joined";
     }
@@ -342,6 +343,17 @@ export class InputController {
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([this.#work?.catch(() => {}), new Promise((r) => (timer = setTimeout(r, STOP_WAIT_MS)))]);
     clearTimeout(timer);
+  }
+}
+
+/** 内核正在跑一轮、收得下消息：这时提交的消息进它的收件箱（宪法 4.4） */
+function midTurn(s: { readonly state: { readonly phase: string; readonly held?: unknown } }): boolean {
+  try {
+    const { phase, held } = s.state;
+    return held === undefined && phase !== "new" && phase !== "idle" && phase !== "ended";
+  } catch {
+    // 会话还没建好，或者已经关了
+    return false;
   }
 }
 

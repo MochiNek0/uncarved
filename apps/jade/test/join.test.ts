@@ -60,6 +60,21 @@ describe("Session.send with join", () => {
     expect(s.state.phase).toBe("idle");
   });
 
+  test("a turn started by /retry is running too: a message joined into it is not listed by /rewind", async () => {
+    const { host, shared } = await scriptedHost({ files: HELPER });
+    shared.script.push({ error: "boom" }, use("u1", "hold", {}), say("done"));
+    const s = await host.sessions.open();
+    await s.send({ kind: "message", content: userText("start") }).catch(() => {});
+    const joined = whileHolding(() => s.send({ kind: "message", content: userText("mid-retry") }, { join: true }));
+    await s.send({ kind: "retry" });
+    await joined;
+    await s.idle();
+    expect(userTexts(shared.requests.at(-1)!.messages)).toEqual(["start", "held", "mid-retry"]);
+    const c: CommandContext = { signal: new AbortController().signal, ui: host.service<UI>("ui@1")!, sessions: host.sessions, print: () => {} };
+    await host.service<Commands>("commands@1")!.get("rewind")!.command.run("", c);
+    expect(shared.drafts.at(-1)).toBe("start");
+  });
+
   test("forking or rewinding from a message said mid-turn is refused; /rewind only lists messages that started a turn", async () => {
     const { host, shared } = await scriptedHost({ files: HELPER });
     shared.script.push(use("u1", "hold", {}), say("done"));

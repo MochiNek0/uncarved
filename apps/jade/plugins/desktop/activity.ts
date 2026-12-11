@@ -67,7 +67,7 @@ export interface ActivityResult {
 }
 
 /** 缓存的格式；改了数法时加一，旧的作废 */
-const VERSION = 9;
+const VERSION = 10;
 
 /** 本机时区的日期 YYYY-MM-DD */
 export function localDay(at: Date): string {
@@ -143,6 +143,11 @@ async function countLog(file: string): Promise<Counts> {
       if (Number.isNaN(at.getTime())) continue;
       const day = localDay(at);
 
+      // /retry 也开始一轮（只在空闲时收）：之后中途说的话并进它，不另算一轮
+      if (e.type === "input.received" && e.data?.kind === "retry") {
+        open = true;
+        continue;
+      }
       if (e.type === "input.received" && e.data?.kind === "message") {
         const content = e.data.content;
         // 内核把所有 input.received 的 origin 都写成 user；真正的人工消息看内容块的 origin。

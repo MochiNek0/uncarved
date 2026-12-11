@@ -298,6 +298,17 @@ class LiveSession implements Session {
     try {
       await start();
       while (this.rt.phase === "awaiting") {
+        // 并进来的消息先交给内核（进收件箱），再看要不要停：和其他时候一轮中途说的话一样，
+        // 中断时并进消息、jade/withdraw 能撤回，而不是这一轮结束后又作为新的一轮发出去
+        for (let i = 0; i < this.#answers.length; ) {
+          const a = this.#answers[i]!;
+          if (a.input.kind !== "message") {
+            i++;
+            continue;
+          }
+          this.#answers.splice(i, 1);
+          await this.rt.send(a.input).then(a.resolve, a.reject);
+        }
         const stop = turn.stop ?? (this.#attended() ? undefined : { reason: new Error(NO_APPROVER_ERROR) });
         if (stop) {
           const reason = stop.reason ?? new Error("aborted");

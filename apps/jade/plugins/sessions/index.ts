@@ -144,7 +144,11 @@ export default definePlugin({
           // turn 是 false 的只撤回了这一轮中途说的话。旧日志里没有 turn，撤回的都是开始这一轮的
           if (e.type === "jade/withdraw/withdrawn" && (e.data as { turn?: unknown } | null)?.turn !== false) sent.pop();
           if (e.type === "turn.ended") open = false;
-          if (e.type !== "input.received" || (e.data as UserInput).kind !== "message") continue;
+          if (e.type !== "input.received") continue;
+          const kind = (e.data as UserInput).kind;
+          // /retry 也开始一轮（只在空闲时收）：它中途说的话同样不能分叉
+          if (kind === "retry") open = true;
+          if (kind !== "message") continue;
           const started = !open;
           open = true;
           const text = userText(e.data as UserInput);

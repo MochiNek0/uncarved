@@ -125,6 +125,18 @@ describe("jade/withdraw", () => {
     expect(userTexts(shared.requests.at(-1)!.messages)).toEqual(["the real one"]);
   });
 
+  test("esc only withdraws this turn's messages, not an unanswered one left by an earlier turn", async () => {
+    const { host, shared } = await scriptedHost({ files: HELPER });
+    const s = await host.sessions.open();
+    // 第一轮没有回复、也没有撤回（不是用户按 esc 中断的）："first" 留在消息里
+    g.__hang = true;
+    await sendAndInterrupt(s, "first", { arm: false });
+    g.__hang = true;
+    await sendAndInterrupt(s, "second");
+    expect(shared.drafts.at(-1)).toBe("second");
+    expect((await s.history()).filter((e) => e.type === "jade/withdraw/withdrawn").map((e) => e.data)).toEqual([{ text: "second", turn: true }]);
+  });
+
   test("after the model answered, only what was said mid-turn and not yet seen is withdrawn", async () => {
     const { host, shared, send } = await scriptedHost({ files: HELPER });
     shared.script.push(use("w1", "wait", {}), say("done"));

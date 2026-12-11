@@ -71,18 +71,24 @@ export default definePlugin({
       if (sessions.get(id) === entry) sessions.delete(id);
     });
 
-    /** 有一轮正在跑；这一轮模型回复过没有 */
+    /** 有一轮正在跑；这一轮模型回复过没有；这一轮收到的用户消息有几条（/retry 开始的算重发的那一条） */
     let open = false;
     let replied = false;
+    let said = 0;
     ctx.kernel.hook({
       kind: "observe",
       point: "event",
       fn: async (e, hook) => {
         if (e.type === "input.received") {
-          if ((e.data as { kind?: unknown }).kind === "message" && !open) {
+          const kind = (e.data as { kind?: unknown }).kind;
+          if (kind !== "message" && kind !== "retry") return;
+          // 空闲时收到的开始一轮（retry 只在空闲时收）；一轮进行中的消息并进这一轮（宪法 4.4）
+          if (!open) {
             open = true;
             replied = false;
+            said = 0;
           }
+          said++;
           return;
         }
         if (e.type === "model.responded") replied = true;
@@ -93,9 +99,10 @@ export default definePlugin({
         if (!armed || (e.data as { reason?: unknown }).reason !== "aborted") return;
         const messages = ctx.session.state().messages;
         const done = (hook.derived[KEY] as number[] | undefined) ?? [];
-        // 末尾连着的用户消息；碰到模型的回复或者工具的结果就停：那之前的模型已经看过、做了事
+        // 末尾连着的、这一轮收到的用户消息；碰到模型的回复或者工具的结果就停：那之前的模型已经看过、做了事。
+        // 最多 said 条：再往前的是之前的轮次留下、模型没回过的（例如那一轮出错了），不归这次 esc 撤回
         const ats: number[] = [];
-        for (let at = messages.length - 1; at >= 0; at--) {
+        for (let at = messages.length - 1; at >= 0 && ats.length < said; at--) {
           const m = messages[at]!;
           if (m.role !== "user" || m.content.some((b) => b.kind === "tool_result") || done.includes(at)) break;
           ats.unshift(at);

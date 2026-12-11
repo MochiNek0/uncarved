@@ -30,10 +30,12 @@ function fakeSession() {
   const contents: unknown[][] = [];
   let release: (() => void) | undefined;
   const aborted: unknown[] = [];
+  /** 内核的阶段：不设时不看（当作在跑） */
+  const kernel: { phase?: string; held?: unknown } = {};
   const session = {
     id: "s1",
     get state() {
-      return { messages: sent.map(() => ({ role: "user", content: [] })) } as unknown as Session["state"];
+      return { messages: sent.map(() => ({ role: "user", content: [] })), ...kernel } as unknown as Session["state"];
     },
     send: async (input: UserInput, options?: { join?: boolean }) => {
       if (input.kind === "message" && options?.join) {
@@ -51,7 +53,7 @@ function fakeSession() {
       release?.();
     },
   } as unknown as Session;
-  return { session, sent, joined, contents, aborted, release: () => release?.() };
+  return { session, sent, joined, contents, aborted, kernel, release: () => release?.() };
 }
 
 function setup(opts: { commands?: Command[]; withdraw?: Withdraw; draft?: boolean; own?: string[] } = {}) {
@@ -109,6 +111,24 @@ test("a message is sent; one typed while the model works joins that turn, shown 
   await tick();
   expect(t.sent).toEqual(["first"]);
   expect(t.input.running).toBe(false);
+});
+
+test("a message typed once the kernel is idle again (plugin work after the turn still runs) or holds a plugin change is queued, not joined", async () => {
+  const t = setup();
+  t.input.submit("first");
+  await tick();
+  // 这一轮结束了，#say 还在等会话空闲（afterTurn）
+  t.kernel.phase = "idle";
+  expect(t.input.submit("second")).toBe("queued");
+  expect(t.queued()).toEqual(["second"]);
+  // 还在队里：再按一次 esc 能放回输入框
+  t.input.interrupt();
+  t.input.interrupt();
+  expect(t.draft()).toBe("second");
+  t.kernel.phase = "model";
+  t.kernel.held = { plugins: [], resolution: "ask" };
+  expect(t.input.submit("third")).toBe("queued");
+  expect(t.joined).toEqual([]);
 });
 
 test("while a command runs, or something is already queued, a message is queued and sent after it", async () => {
