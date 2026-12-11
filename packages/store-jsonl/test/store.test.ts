@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
-import { appendFile, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { appendFile, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { readAll, Runtime, type Block, type LogEvent, type Provider, type Tool } from "uncarved";
@@ -147,8 +147,8 @@ test("同一会话有另一个写入者时拒绝写入，不把日志写坏", as
   expect((await readAll(a, "s1")).map((e) => e.seq)).toEqual([1, 2, 3]);
 });
 
-test("每次追加持有锁：别人持锁时等待，持锁进程已退出时接管，写完释放", async () => {
-  const store = new JsonlLogStore(dir);
+test("追加持有锁：别人持锁时等待，持锁进程已退出时接管；写完留着锁，空闲一会儿后放掉", async () => {
+  const store = new JsonlLogStore(dir, { leaseIdleMs: 100 });
   const lock = path.join(dir, "s1.jsonl.lock");
 
   // 活着的进程（父进程）持有锁：等它释放后才写入
@@ -157,15 +157,98 @@ test("每次追加持有锁：别人持锁时等待，持锁进程已退出时�
   const t0 = Date.now();
   await store.append("s1", [ev(1)]);
   expect(Date.now() - t0).toBeGreaterThanOrEqual(150);
+  // 写完锁还留着，接着写不用再拿；空闲 leaseIdleMs 之后放掉
+  expect(await readFile(lock, "utf8")).toStartWith(`${process.pid}:`);
+  await store.append("s1", [ev(2)]);
+  expect(await Bun.file(lock).exists()).toBe(true);
+  await Bun.sleep(300);
+  expect(await Bun.file(lock).exists()).toBe(false);
 
   // 已退出的进程留下的锁：直接接管
   const dead = Bun.spawn(["bun", "--version"], { stdout: "ignore" });
   await dead.exited;
   await writeFile(lock, String(dead.pid));
-  await store.append("s1", [ev(2)]);
+  await store.append("s1", [ev(3)]);
+  await store.release("s1");
 
-  expect((await readAll(store, "s1")).map((e) => e.seq)).toEqual([1, 2]);
+  expect((await readAll(store, "s1")).map((e) => e.seq)).toEqual([1, 2, 3]);
   expect(await Bun.file(lock).exists()).toBe(false);
+});
+
+test("租着的锁：release 之后马上没了；另一个实例等它空闲放掉后接着写，本实例下次写时发现文件变了", async () => {
+  const a = new JsonlLogStore(dir, { leaseIdleMs: 200 });
+  const b = new JsonlLogStore(dir, { leaseIdleMs: 0 });
+  const lock = path.join(dir, "s1.jsonl.lock");
+  await a.append("s1", [ev(1)]);
+  await readAll(b, "s1");
+  // b 等 a 空闲放掉锁才写得进去
+  const t0 = Date.now();
+  await b.append("s1", [ev(2)]);
+  expect(Date.now() - t0).toBeGreaterThanOrEqual(150);
+  // a 不知道 b 写过：重新拿锁后比对文件大小，拒绝
+  await expect(a.append("s1", [ev(2)])).rejects.toBeInstanceOf(ConcurrentWrite);
+  expect(await Bun.file(lock).exists()).toBe(false);
+  // 写失败后从文件重新确认结尾，接着写对的 seq
+  await a.append("s1", [ev(3)]);
+  expect(await Bun.file(lock).exists()).toBe(true);
+  await a.release("s1");
+  expect(await Bun.file(lock).exists()).toBe(false);
+  expect((await readAll(b, "s1")).map((e) => e.seq)).toEqual([1, 2, 3]);
+});
+
+test("一直在写的会话：租着的锁隔一阵更新时间，不会被别人当成失效的", async () => {
+  const store = new JsonlLogStore(dir, { leaseIdleMs: 60_000 });
+  const lock = path.join(dir, "s1.jsonl.lock");
+  await store.append("s1", [ev(1)]);
+  const later = Date.now() + 45_000;
+  try {
+    setSystemTime(new Date(later));
+    await store.append("s1", [ev(2)]);
+    expect(Math.abs((await stat(lock)).mtimeMs - later)).toBeLessThan(5_000);
+  } finally {
+    setSystemTime();
+  }
+  await store.release("s1");
+});
+
+test("同一实例同时追加同一个会话：排队一个个写，seq 检查照常", async () => {
+  const store = new JsonlLogStore(dir);
+  await store.append("s1", [ev(1)]);
+  const results = await Promise.allSettled([store.append("s1", [ev(2)]), store.append("s1", [ev(2)]), store.append("s1", [ev(3)])]);
+  expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected", "fulfilled"]);
+  expect((results[1] as PromiseRejectedResult).reason).toBeInstanceOf(ConcurrentWrite);
+  await store.release("s1");
+  expect((await readAll(store, "s1")).map((e) => e.seq)).toEqual([1, 2, 3]);
+});
+
+test("租着锁的会话 prune、delete 都不删；release 之后照常", async () => {
+  const store = new JsonlLogStore(dir);
+  await store.append("s1", [ev(1)]);
+  const old = new Date(Date.now() - 40 * 86_400_000);
+  await utimes(path.join(dir, "s1.jsonl"), old, old);
+  expect(await store.prune({ before: Date.now() - 30 * 86_400_000 })).toEqual([]);
+  expect(await store.delete(["s1"])).toEqual([]);
+  await store.release("s1");
+  expect(await store.delete(["s1"])).toEqual(["s1"]);
+});
+
+test("进程退出时删掉租着的锁", async () => {
+  const script = path.join(dir, "exit.ts");
+  const src = path.resolve(import.meta.dir, "../src/index.ts").replaceAll("\\", "/");
+  await writeFile(
+    script,
+    `import { JsonlLogStore } from ${JSON.stringify(src)};
+const store = new JsonlLogStore(${JSON.stringify(dir.replaceAll("\\", "/"))}, { leaseIdleMs: 60_000 });
+await store.append("s1", [{ v: 1, id: "e1", seq: 1, at: "2026-01-01T00:00:00.000Z", type: "x/test", data: {}, origin: { by: "runtime" } }]);
+console.log((await Bun.file(${JSON.stringify(path.join(dir, "s1.jsonl.lock").replaceAll("\\", "/"))}).exists()) ? "held" : "missing");
+`,
+  );
+  const child = Bun.spawn(["bun", script], { stdout: "pipe" });
+  // 租约的计时器不拖住退出
+  expect(await child.exited).toBe(0);
+  expect((await new Response(child.stdout).text()).trim()).toBe("held");
+  expect(await Bun.file(path.join(dir, "s1.jsonl.lock")).exists()).toBe(false);
+  expect((await readAll(new JsonlLogStore(dir), "s1")).map((e) => e.seq)).toEqual([1]);
 });
 
 test("两个实例同时追加同一个 seq：只有一个成功，日志保持合法", async () => {
@@ -319,6 +402,8 @@ test("引用的文件不见了算日志损坏，报出行号", async () => {
 });
 
 const DAY = 86_400_000;
+/** 准备日志的 store：写完就放掉锁，不然 prune、delete 会把它们当成正在写的 */
+const NO_LEASE = { leaseIdleMs: 0 };
 /** 一行事件，type 和 data 自己定 */
 const line = (seq: number, type: string, data: unknown = {}): LogEvent => ({ ...ev(seq), type, data });
 /** 把会话日志的修改时间改到 daysAgo 天前 */
@@ -326,7 +411,7 @@ const age = (id: string, daysAgo: number) => utimes(path.join(dir, `${id}.jsonl`
 const left = async () => (await readdir(dir)).filter((n) => n.endsWith(".jsonl")).sort();
 
 test("prune 删掉过期的日志和离开了的空会话，留下新的、没离开的空会话", async () => {
-  const store = new JsonlLogStore(dir);
+  const store = new JsonlLogStore(dir, NO_LEASE);
   await store.append("old", [line(1, "session.started"), line(2, "input.received")]);
   await store.append("new", [line(1, "session.started"), line(2, "input.received")]);
   await store.append("empty", [line(1, "session.started"), line(2, "session.detached")]);
@@ -343,7 +428,7 @@ test("prune 删掉过期的日志和离开了的空会话，留下新的、没�
 });
 
 test("prune 只整组删除互相引用的会话；有锁的那组不删", async () => {
-  const store = new JsonlLogStore(dir);
+  const store = new JsonlLogStore(dir, NO_LEASE);
   const input = line(2, "input.received");
   // p 引用 c（child），c 引用 p（parent）；q 是旧的父会话，但它的子会话 d 还新
   await store.append("p", [line(1, "session.started"), input, line(3, "tool.completed", { child: { sessionId: "c", seq: 1 } })]);
@@ -359,7 +444,7 @@ test("prune 只整组删除互相引用的会话；有锁的那组不删", async
 });
 
 test("delete 删掉要删的会话和它那一组（子会话），不管新旧；有锁、keep 的那组不删；别的空会话不碰", async () => {
-  const store = new JsonlLogStore(dir);
+  const store = new JsonlLogStore(dir, NO_LEASE);
   const input = line(2, "input.received");
   await store.append("p", [line(1, "session.started"), input, line(3, "tool.completed", { child: { sessionId: "c", seq: 1 } })]);
   await store.append("c", [line(1, "session.started", { parent: { sessionId: "p", eventId: "e2" } }), input]);
@@ -375,7 +460,7 @@ test("delete 删掉要删的会话和它那一组（子会话），不管新旧�
 });
 
 test("delete 只顺着 parent 往下删：删分叉不碰原会话，被留下的日志引用的子会话留着", async () => {
-  const store = new JsonlLogStore(dir);
+  const store = new JsonlLogStore(dir, NO_LEASE);
   const input = line(2, "input.received");
   const child = line(3, "tool.completed", { child: { sessionId: "c", seq: 1 } });
   // a 跑过子会话 c，g 是 c 的子会话；b 是从 a 复制出的分叉，带着 a 的 child 引用
@@ -401,7 +486,7 @@ test("delete 只顺着 parent 往下删：删分叉不碰原会话，被留下�
 });
 
 test("prune 删掉不再被引用、放了一段时间的内容文件", async () => {
-  const store = new JsonlLogStore(dir, { blobMinChars: 100 });
+  const store = new JsonlLogStore(dir, { ...NO_LEASE, blobMinChars: 100 });
   const img = (b: Buffer): LogEvent => line(2, "input.received", { source: { type: "base64", media_type: "image/png", data: b.toString("base64") } });
   await store.append("old", [line(1, "session.started"), img(Buffer.alloc(200, 1))]);
   await store.append("new", [line(1, "session.started"), img(Buffer.alloc(200, 2))]);

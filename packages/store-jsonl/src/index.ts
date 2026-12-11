@@ -5,13 +5,16 @@
 // - 崩溃可能在文件末尾留下不完整的一行。这次写入从未 resolve，所以读取时忽略它，
 //   下次 append 之前截掉。中间某行损坏则直接报错，不做任何修复（I-3）
 // - 只追加。唯一的删除是 prune：整组删掉过期的日志，有引用关系的会话（3.4）要么一起删、要么都留着
-// - 每个会话只能有一个写入者（4.3）。每次 append 持有 <id>.jsonl.lock（独占创建），检查和写入之间不会插进别的写入；
+// - 每个会话只能有一个写入者（4.3）。append 持有 <id>.jsonl.lock（独占创建），检查和写入之间不会插进别的写入；
 //   另一个进程（或另一个实例）也在写同一个会话时，本实例的下一次 append 会发现文件和自己最后写入时不一致，
 //   拒绝写入（ConcurrentWrite）。持锁进程已经不在、或者锁存在时间过长时锁视为失效，可以接管
+// - 锁和日志的文件句柄按会话租用：一次 append 之后先留着，接着的 append 不再建锁、打开文件（Windows 上这两样比 fsync 还贵）。
+//   空闲 leaseIdleMs、release、写失败时放掉；进程退出时删掉还拿着的锁。别的实例、进程要写时最多多等 leaseIdleMs
 // - 大块的 base64（截图、PDF）可以存成单独的文件（构造时给 blobMinChars）：见 externalize
 
 import { createHash, randomUUID } from "node:crypto";
-import { link, mkdir, open, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { rmSync } from "node:fs";
+import { type FileHandle, link, mkdir, open, readdir, readFile, rename, rm, stat, utimes } from "node:fs/promises";
 import path from "node:path";
 import type { LogEvent, LogStore, TrustRecord, TrustStore } from "uncarved";
 
@@ -43,6 +46,19 @@ export interface JsonlLogStoreOptions {
    * 读出的事件和写入的一模一样（data 放回原来的位置），内核和插件看不出区别；文件按内容命名，同一张图只存一份；没有日志再引用时由 prune 删掉
    */
   blobMinChars?: number;
+  /** 最后一次 append 之后锁和文件句柄留多久（毫秒），默认 1000；0 是每次 append 写完就放掉 */
+  leaseIdleMs?: number;
+}
+
+/** 一个会话租着的锁和日志句柄（JsonlLogStore 的 append） */
+interface Lease {
+  lockFile: string;
+  unlock: () => Promise<void>;
+  /** 截掉残行、确认结尾之后才打开 */
+  fh?: FileHandle;
+  /** 锁文件的 mtime 最后一次更新的时间 */
+  touched: number;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 export interface PruneOptions {
@@ -78,10 +94,16 @@ export class JsonlLogStore implements LogStore {
   readonly #blobMinChars: number | undefined;
   /** 本实例写过的会话，以及最后一次写入后文件应有的大小和最后一个 seq */
   #tails = new Map<string, { size: number; seq: number }>();
+  readonly #leaseIdleMs: number;
+  /** 按日志文件：租着的锁和句柄 */
+  #leases = new Map<string, Lease>();
+  /** 按日志文件：本实例对它的 append、放掉租约排成队，一次一个 */
+  #queues = new Map<string, Promise<void>>();
 
   constructor(dir: string, opts: JsonlLogStoreOptions = {}) {
     this.dir = dir;
     this.#blobMinChars = opts.blobMinChars;
+    this.#leaseIdleMs = opts.leaseIdleMs ?? LEASE_IDLE_MS;
   }
 
   /** 单独存放的大块内容所在的目录 */
@@ -92,24 +114,68 @@ export class JsonlLogStore implements LogStore {
   async append(sessionId: string, events: LogEvent[]): Promise<void> {
     if (events.length === 0) return;
     const file = this.#file(sessionId);
-    if (!this.#tails.has(sessionId)) await mkdir(this.dir, { recursive: true });
-    const lockFile = `${file}.lock`;
-    const release = await acquire(lockFile, (holder) => new ConcurrentWrite(sessionId, `lock ${lockFile} is held by process ${holder}`));
+    return this.#serial(file, async () => {
+      if (!this.#tails.has(sessionId)) await mkdir(this.dir, { recursive: true });
+      let lease = this.#leases.get(file);
+      try {
+        if (!lease) {
+          const lockFile = `${file}.lock`;
+          const unlock = await acquire(lockFile, (holder) => new ConcurrentWrite(sessionId, `lock ${lockFile} is held by process ${holder}`));
+          lease = { lockFile, unlock, touched: Date.now() };
+          this.#leases.set(file, lease);
+          leased.add(lockFile);
+          exitCleanup();
+        } else if (Date.now() - lease.touched > LEASE_TOUCH_MS) {
+          // 锁存在太久会被别人当成失效的（LOCK_STALE_MS）：一直在写就一直更新它的时间
+          await utimes(lease.lockFile, new Date(), new Date());
+          lease.touched = Date.now();
+        }
+        clearTimeout(lease.timer);
+        await this.#appendLocked(sessionId, file, events, lease);
+      } catch (err) {
+        // 写到一半出错时文件状态不明（可能留下残行，也可能整行已经落盘）：下次从文件重新确认
+        this.#tails.delete(sessionId);
+        // 放不掉锁不盖过原来的错误：锁里是本进程、但不再拿着的，下次会被当成失效的接管
+        await this.#unlease(file).catch(() => {});
+        throw err;
+      }
+      if (this.#leaseIdleMs <= 0) return this.#unlease(file);
+      const held = lease;
+      held.timer = setTimeout(() => void this.#serial(file, () => (this.#leases.get(file) === held ? this.#unlease(file) : Promise.resolve())).catch(() => {}), this.#leaseIdleMs);
+      held.timer.unref?.();
+    });
+  }
+
+  /** 对同一个日志文件的操作一个接一个 */
+  #serial(file: string, fn: () => Promise<void>): Promise<void> {
+    const p = (this.#queues.get(file) ?? Promise.resolve()).then(fn);
+    const done = p.catch(() => {});
+    this.#queues.set(file, done);
+    void done.then(() => this.#queues.get(file) === done && this.#queues.delete(file));
+    return p;
+  }
+
+  /** 放掉租约：关句柄、删锁 */
+  async #unlease(file: string): Promise<void> {
+    const lease = this.#leases.get(file);
+    if (!lease) return;
+    this.#leases.delete(file);
+    clearTimeout(lease.timer);
     try {
-      await this.#appendLocked(sessionId, file, events);
-    } catch (err) {
-      // 写到一半出错时文件状态不明（可能留下残行，也可能整行已经落盘）：下次从文件重新确认
-      this.#tails.delete(sessionId);
-      throw err;
+      await lease.fh?.close();
     } finally {
-      await release();
+      leased.delete(lease.lockFile);
+      await lease.unlock();
     }
   }
 
-  async #appendLocked(sessionId: string, file: string, events: LogEvent[]): Promise<void> {
+  async #appendLocked(sessionId: string, file: string, events: LogEvent[], lease: Lease): Promise<void> {
     let tail = this.#tails.get(sessionId);
     let created = false;
     if (tail === undefined) {
+      // 要从文件确认结尾（可能截掉残行）：之前开着的句柄不用了
+      await lease.fh?.close();
+      lease.fh = undefined;
       // 第一次写（或上次出错）：截掉残行，从文件里取最后一个事件
       const kept = await dropTornTail(file);
       created = kept === undefined;
@@ -126,20 +192,16 @@ export class JsonlLogStore implements LogStore {
     const lines = events.map((e) => JSON.stringify(e, this.#blobMinChars === undefined ? undefined : externalize(this.#blobMinChars, blobs)) + "\n");
     // 先让单独存放的内容落盘，再写引用它们的行：行写好了，内容一定在
     if (blobs.size) await this.#writeBlobs(blobs);
-    const fh = await open(file, "a");
-    try {
-      // 文件大小和本实例最后一次写入后不同，说明别人写过
-      const { size } = await fh.stat();
-      if (size !== tail.size) throw new ConcurrentWrite(sessionId, `log is ${size} bytes, expected ${tail.size}`);
-      const data = Buffer.from(lines.join(""));
-      await fh.writeFile(data);
-      await fh.sync();
-      // 新建的文件还要同步目录，否则断电后目录里可能没有这个文件
-      if (created) await syncDir(this.dir);
-      this.#tails.set(sessionId, { size: size + data.length, seq: events.at(-1)!.seq });
-    } finally {
-      await fh.close();
-    }
+    const fh = (lease.fh ??= await open(file, "a"));
+    // 文件大小和本实例最后一次写入后不同，说明别人写过
+    const { size } = await fh.stat();
+    if (size !== tail.size) throw new ConcurrentWrite(sessionId, `log is ${size} bytes, expected ${tail.size}`);
+    const data = Buffer.from(lines.join(""));
+    await fh.writeFile(data);
+    await fh.sync();
+    // 新建的文件还要同步目录，否则断电后目录里可能没有这个文件
+    if (created) await syncDir(this.dir);
+    this.#tails.set(sessionId, { size: size + data.length, seq: events.at(-1)!.seq });
   }
 
   /** 写入还没有的内容文件：先写临时文件、fsync，再改名，读的人不会看到写了一半的文件 */
@@ -193,9 +255,16 @@ export class JsonlLogStore implements LogStore {
     }
   }
 
-  /** 会话离开后丢掉它的写入位置：常驻进程开过很多会话也不会越积越多。之后再写时从文件重新确认，和第一次写一样 */
-  release(sessionId: string): void {
-    this.#tails.delete(sessionId);
+  /**
+   * 会话离开后丢掉它的写入位置，放掉锁和句柄：常驻进程开过很多会话也不会越积越多。之后再写时从文件重新确认，和第一次写一样。
+   * 排在已经开始的 append 后面；resolve 时锁已经删掉，别的进程可以接着写
+   */
+  release(sessionId: string): Promise<void> {
+    const file = this.#file(sessionId);
+    return this.#serial(file, async () => {
+      this.#tails.delete(sessionId);
+      await this.#unlease(file);
+    });
   }
 
   /** 分块读取，内存占用与日志长度无关 */
@@ -469,10 +538,14 @@ export class JsonlTrustStore implements TrustStore {
 
 const READ_CHUNK_BYTES = 64 * 1024;
 const LOCK_WAIT_MS = 10_000;
+/** append 之后锁和句柄默认留多久 */
+const LEASE_IDLE_MS = 1_000;
+/** 租着的锁隔多久更新一次 mtime：要远小于 LOCK_STALE_MS */
+const LEASE_TOUCH_MS = 20_000;
 /** 空锁文件（进程在创建和写入 pid 之间退出）超过这个时间视为失效 */
 const EMPTY_LOCK_STALE_MS = 5_000;
 /**
- * 一次 append 持锁的时间很短，超过这个时间的锁即使记录的进程还活着也视为失效：
+ * 一次 append 持锁的时间很短，租着的锁每 LEASE_TOUCH_MS 更新一次时间，超过这个时间的锁即使记录的进程还活着也视为失效：
  * 那个 pid 可能已经被无关的进程复用（例如容器重启后），或者锁来自另一台机器、另一个 pid 命名空间（共享卷），pid 在这里没有意义
  */
 const LOCK_STALE_MS = 60_000;
@@ -482,6 +555,23 @@ const LOCK_STALE_MS = 60_000;
  * 只比较 pid 会把上次留下的锁当成自己的，永远等下去
  */
 const held = new Set<string>();
+
+/** 本进程租着的锁文件（JsonlLogStore 的 append）：进程退出时删掉，不留给下一个进程去判断失效，也不挡着 prune、delete */
+const leased = new Set<string>();
+let cleanupInstalled = false;
+function exitCleanup(): void {
+  if (cleanupInstalled) return;
+  cleanupInstalled = true;
+  process.once("exit", () => {
+    for (const lockFile of leased) {
+      try {
+        rmSync(lockFile, { force: true });
+      } catch {
+        // 退出时删不掉：下一个进程按 pid 已经不在接管
+      }
+    }
+  });
+}
 
 /**
  * 独占创建锁文件并写入本进程 pid；被占用时等待，持有者已退出时接管。返回释放函数。

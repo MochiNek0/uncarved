@@ -138,7 +138,7 @@ export const DEFAULT_CLOSE_TIMEOUT_MS = 10_000;
  * store@1 的契约：内核的 LogStore，加一个可选的 release（宿主离开会话时调用），存储可以丢掉为它缓存的状态，
  * 之后再写也必须照常工作。这是 jade 和存储之间的约定，不属于内核（宪法 4.3）
  */
-export type HostStore = LogStore & { release?(sessionId: string): void };
+export type HostStore = LogStore & { release?(sessionId: string): void | Promise<void> };
 
 type Job = { run: () => Promise<void>; resolve: () => void; reject: (e: unknown) => void };
 
@@ -897,7 +897,8 @@ export class Sessions implements SessionManager {
       } catch (e) {
         this.#host.report(`sub-agent session ${s.id}: could not end it: ${e instanceof Error ? e.message : String(e)}`);
       }
-      s.store.release?.(s.id);
+      // 放掉日志的锁再交还会话：别的进程接着打开时不用等
+      await Promise.resolve(s.store.release?.(s.id)).catch(() => {});
       await this.#closeParts(s);
       s.child?.session.children.delete(s);
       s.onEnd?.();
@@ -1203,7 +1204,7 @@ export class Sessions implements SessionManager {
     } catch (e) {
       this.#host.report(`session ${s.id}: detach failed: ${e instanceof Error ? e.message : String(e)}`);
     }
-    s.store.release?.(s.id);
+    await Promise.resolve(s.store.release?.(s.id)).catch(() => {});
     this.#live.delete(s.id.toLowerCase());
     await this.#closeParts(s);
     await this.#unlock(s.id);
