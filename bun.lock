@@ -17,7 +17,7 @@
     },
     "apps/desktop": {
       "name": "jade-desktop",
-      "version": "0.1.4",
+      "version": "0.1.5",
       "dependencies": {
         "@tauri-apps/api": "~2.12.0",
         "@tauri-apps/plugin-dialog": "~2.8.0",
@@ -39,7 +39,7 @@
     },
     "apps/jade": {
       "name": "@uncarved/jade",
-      "version": "0.8.0",
+      "version": "0.8.1",
       "bin": {
         "jade": "./bin/jade.js",
       },
@@ -71,7 +71,7 @@
     },
     "packages/jade-api": {
       "name": "@uncarved/jade-api",
-      "version": "1.11.0",
+      "version": "1.12.0",
       "peerDependencies": {
         "uncarved": "workspace:^",
       },
