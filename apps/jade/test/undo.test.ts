@@ -3,12 +3,13 @@
 
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Block, Message } from "uncarved";
 import type { UI } from "../src/index.ts";
 import type { CommandContext, Commands, Undo } from "@uncarved/jade-api/services";
-import { lastTurnChanges, turnToolNames, type Checkpoint } from "../plugins/undo/checkpoint.ts";
+import { Checkpoints, lastTurnChanges, turnToolNames, type Checkpoint } from "../plugins/undo/checkpoint.ts";
 import { ROTATE_MS } from "../plugins/undo/snapshot.ts";
 import { MODEL, say, cleanup, scriptedHost, textOf, use } from "./scripted-ui.ts";
 
@@ -19,6 +20,29 @@ import { plain as plainText } from "../plugins/tui/screen.ts";
 import type { Text } from "@uncarved/jade-api";
 /** 命令的结果（这里都是要显示的文字）只比文字 */
 const plain = (r: unknown) => plainText(r as Text);
+
+describe("Checkpoints.list", () => {
+  test("lists asked for at the same time share one read; a list asked for after a save sees it", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "jade-checkpoints-"));
+    try {
+      const cps = new Checkpoints(dir);
+      const write = (id: string) => cps.save("s1", { toolUseId: id, tool: "write_file", path: path.join(dir, `${id}.txt`), before: null, afterHash: "", after: id });
+      await write("c1");
+      const [a, b] = await Promise.all([cps.list("s1"), cps.list("s1")]);
+      expect(a.map((c) => c.toolUseId)).toEqual(["c1"]);
+      // 同一次读取的结果（各自一份数组，调用方改了数组互不影响）
+      expect(a[0]).toBe(b[0]!);
+      expect(a).not.toBe(b);
+      // 存之前开始读的不共用：存好之后再要的看得到新的，即使旧的那次还没读完
+      const early = cps.list("s1");
+      await new Checkpoints(dir).save("s1", { toolUseId: "c2", tool: "write_file", path: path.join(dir, "c2.txt"), before: null, afterHash: "", after: "c2" });
+      expect((await cps.list("s1")).map((c) => c.toolUseId).sort()).toEqual(["c1", "c2"]);
+      await early;
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("turn-level undo", () => {
   const text = (t: string, by: "user" | "plugin" = "user"): Block =>

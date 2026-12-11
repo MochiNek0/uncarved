@@ -513,8 +513,16 @@ export class Items {
   }
 }
 
-/** 把一段日志整个算成对话项（恢复的会话、往回翻页、取丢了的展开内容）：后来的更新换掉同一项。卡片里的图片要发出去前经 withThumbs */
-export function itemsOf(events: LogEvent[], opts: Omit<ItemsOptions, "emit" | "live">): { items: Item[]; details: Items } {
+/** 从日志算出的对话项，之后的事件可以接着喂进来（event），不用整段重算 */
+export interface Replayed {
+  details: Items;
+  event(e: LogEvent): void;
+  /** 现在的对话项，按第一次出现的顺序 */
+  items(): Item[];
+}
+
+/** 同 itemsOf，但留着接着算 */
+export function replayOf(events: Iterable<LogEvent>, opts: Omit<ItemsOptions, "emit" | "live">): Replayed {
   const byId = new Map<string, Item>();
   const details = new Items({
     ...opts,
@@ -525,5 +533,11 @@ export function itemsOf(events: LogEvent[], opts: Omit<ItemsOptions, "emit" | "l
     },
   });
   for (const e of events) details.event(e);
-  return { items: [...byId.values()], details };
+  return { details, event: (e) => details.event(e), items: () => [...byId.values()] };
+}
+
+/** 把一段日志整个算成对话项（恢复的会话、往回翻页、取丢了的展开内容）：后来的更新换掉同一项。卡片里的图片要发出去前经 withThumbs */
+export function itemsOf(events: LogEvent[], opts: Omit<ItemsOptions, "emit" | "live">): { items: Item[]; details: Items } {
+  const r = replayOf(events, opts);
+  return { items: r.items(), details: r.details };
 }

@@ -39,11 +39,29 @@ export class Checkpoints {
     await mkdir(dir, { recursive: true });
     const full: Checkpoint = { ...cp, at: performance.timeOrigin + performance.now() };
     await writeFile(path.join(dir, `${safe(cp.toolUseId)}.json`), JSON.stringify(full));
+    saved.set(dir, (saved.get(dir) ?? 0) + 1);
   }
 
-  /** 本会话的所有快照，最新的在前 */
+  /**
+   * 本会话的所有快照，最新的在前。同时要的（桌面版一页里每个工具项都要查 written）共用一次读取：
+   * 快照带着文件的全部内容，每项各读一遍整个目录是 项数 × 快照数。开始读之后又存过快照的不共用，
+   * 存好之后才要的一定看得到它
+   */
   async list(sessionId: string): Promise<Checkpoint[]> {
     const dir = path.join(this.#dir, safe(sessionId));
+    const gen = saved.get(dir) ?? 0;
+    let r = reading.get(dir);
+    if (!r || r.gen !== gen) {
+      const p = this.#read(dir);
+      const entry = { gen, p };
+      reading.set(dir, entry);
+      void p.finally(() => reading.get(dir) === entry && reading.delete(dir)).catch(() => {});
+      r = entry;
+    }
+    return [...(await r.p)];
+  }
+
+  async #read(dir: string): Promise<Checkpoint[]> {
     let names: string[];
     try {
       names = await readdir(dir);
@@ -102,6 +120,10 @@ export class Checkpoints {
 }
 
 const UNDONE = "undone.json";
+/** 正在读的快照目录（list 共用一次读取），gen 是开始读时这个目录存过几次快照 */
+const reading = new Map<string, { gen: number; p: Promise<Checkpoint[]> }>();
+/** 本进程往每个快照目录存过几次：各个 Checkpoints 实例（插件的、每个会话的）共用 */
+const saved = new Map<string, number>();
 
 /**
  * 最近一轮还有没撤销的修改的快照（最新的在前）。一轮从一条用户自己写的消息开始；

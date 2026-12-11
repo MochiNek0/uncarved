@@ -4,7 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import type { LogEvent } from "uncarved";
 import type { CardBlock, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
-import { fitCard, type Item, Items, itemsOf, MAX_CARD_BYTES, withThumbs } from "../plugins/desktop/items.ts";
+import { fitCard, type Item, Items, itemsOf, MAX_CARD_BYTES, replayOf, withThumbs } from "../plugins/desktop/items.ts";
 import { thumbnail } from "../plugins/desktop/thumb.ts";
 import { jpeg, PNG } from "../plugins/desktop/vendor.ts";
 
@@ -254,5 +254,34 @@ describe("sub-agents", () => {
     expect(out).toEqual([]);
     new Items({ cwd: process.cwd(), renderers, live: false, child: true, warn: () => {}, emit: (_op, item) => out.push(item) }).event(input as unknown as LogEvent);
     expect(out).toEqual([{ kind: "user", id: "u1", seq: 1, text: "look" }]);
+  });
+});
+
+describe("replayOf", () => {
+  test("events fed after replaying a log give the same items and details as replaying the whole log", () => {
+    const renderers = { forTool: () => undefined, forEvent: () => undefined } as unknown as Renderers;
+    const user = { by: "user" } as const;
+    const events = (
+      [
+        ["input.received", { kind: "message", content: [{ kind: "text", text: "go", origin: user, trust: "trusted" }] }],
+        ["model.responded", { content: [{ kind: "text", text: "on it", origin, trust: "trusted" }, { kind: "tool_use", id: "c1", name: "t", input: {}, origin, trust: "trusted" }] }],
+        ["tool.decided", { toolUseId: "c1", decision: "allow", input: {} }],
+        ["tool.completed", { toolUseId: "c1", content: [{ kind: "text", text: "first", origin, trust: "trusted" }], isError: false }],
+        ["model.responded", { content: [{ kind: "tool_use", id: "c2", name: "t", input: {}, origin, trust: "trusted" }] }],
+        ["tool.decided", { toolUseId: "c2", decision: "allow", input: {} }],
+        ["tool.completed", { toolUseId: "c2", content: [{ kind: "text", text: "second", origin, trust: "trusted" }], isError: true }],
+        ["model.responded", { content: [{ kind: "text", text: "done", origin, trust: "trusted" }] }],
+        ["turn.ended", { reason: "end" }],
+      ] as const
+    ).map(([type, data], i) => ({ v: 1, id: `e${i + 1}`, seq: i + 1, at: i, type, data, origin: { by: "host" } }) as unknown as LogEvent);
+    const opts = { cwd: process.cwd(), renderers, warn: () => {} };
+    const whole = itemsOf(events, opts);
+    expect(whole.items.map((i) => i.kind)).toContain("tool");
+    for (let at = 0; at <= events.length; at++) {
+      const r = replayOf(events.slice(0, at), opts);
+      for (const e of events.slice(at)) r.event(e);
+      expect(r.items()).toEqual(whole.items);
+      for (const i of whole.items) expect(r.details.details(i.id)).toEqual(whole.details.details(i.id));
+    }
   });
 });
