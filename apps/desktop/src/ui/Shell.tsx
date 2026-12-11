@@ -917,7 +917,7 @@ function StatusBar(props: { app: App }) {
             <I.branch /> {w()!.info!.branch}
           </span>
         </Show>
-        <Jobs app={props.app} ws={ws()} />
+        <Jobs app={props.app} session={st.current} />
       </div>
       <Show when={s()}>{(x) => <UsageSegments u={x().usage} limit={w()?.model?.contextWindow} hidden={hidden} />}</Show>
       <For each={statusKeys()}>

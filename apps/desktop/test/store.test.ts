@@ -9,7 +9,7 @@ import type { Item, Step } from "../src/protocol.ts";
 import { ago, duration, rankModels, tokens } from "../src/format.ts";
 import { locale } from "../src/i18n.ts";
 import { prefs } from "../src/prefs.ts";
-import { apply, emptyApp, emptySession, emptyWorkspace, keyOf, MAX_ITEMS, MAX_STEPS, putItem, putPage, putSteps, shownWorkspaces } from "../src/store.ts";
+import { apply, emptyApp, emptySession, emptyWorkspace, jobsInSession, keyOf, MAX_ITEMS, MAX_STEPS, putItem, putPage, putSteps, shownWorkspaces } from "../src/store.ts";
 
 const say = (seq: number, text = `a${seq}`): Item => ({ kind: "assistant", id: `a${seq}`, seq, text });
 const print = (id: string, after: number): Item => ({ kind: "print", id, after, text: id });
@@ -165,6 +165,18 @@ describe("notifications", () => {
     expect(app.jobs).toEqual({ "w#1": { job: 1, title: "build", done: true, ws: "w" }, "v#1": { job: 1, title: "serve", ws: "v" } });
     apply(app, "w", "job/remove", { job: 1 });
     expect(Object.keys(app.jobs)).toEqual(["v#1"]);
+  });
+
+  test("the job badge only shows the current session's jobs, so a new session starts empty", () => {
+    const app = opened();
+    app.sessions.t = emptySession("t", "w");
+    apply(app, "w", "job/add", { job: 1, session: "s", title: "old session build" });
+    apply(app, "w", "job/add", { job: 2, title: "workspace job" });
+    expect(jobsInSession(app.jobs, "s").map(([, job]) => job.title)).toEqual(["old session build"]);
+    expect(jobsInSession(app.jobs, "t")).toEqual([]);
+    expect(jobsInSession(app.jobs, undefined)).toEqual([]);
+    apply(app, "w", "job/add", { job: 3, session: "t", title: "new session build" });
+    expect(jobsInSession(app.jobs, "t").map(([, job]) => job.title)).toEqual(["new session build"]);
   });
 
   test("a session that closes takes the sub-agent conversations opened from it and its review along", () => {
