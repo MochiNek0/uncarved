@@ -1,6 +1,6 @@
 # 设计：一轮进行中的用户消息进内核
 
-> 状态：草案，待实现 · 2026-12-11。第 4 节的四个问题已按倾向决定；第 9 节是还要在实现时确认的
+> 状态：内核已实现（第 8 节 1、2 步）· 2026-12-11。第 4 节的四个问题已按倾向决定；第 9 节是还要在实现时确认的
 >
 > 相关：[jade.md](./jade.md) 第 9 节（`jade/steer`、`jade/withdraw`）、第 10 节"一轮中途不能再发用户消息"那一条（本文推翻它）；[desktop.md](./desktop.md) 4.2（对话项）、5.1（`activity`、分叉）、5.2（输入）、5.6（轨迹）；宪法 1.3、3.2、4.2、4.4、4.8、I-1、I-4、I-5、I-8、I-10
 
@@ -60,8 +60,7 @@ interface State {
 | 阶段 | 做什么 |
 |---|---|
 | `idle` | 不变：追加到 `messages`，进入 `model`，`CallModel` |
-| `model`、`deciding`、`awaiting`、`tools` | 放进 `inbox`，阶段和 Effect 都不变 |
-| `continuing` | 直接追加到 `messages`（最后一条消息已经完整），阶段和 Effect 不变；接下来那次请求就带着它 |
+| `model`、`deciding`、`awaiting`、`tools`、`continuing` | 放进 `inbox`，阶段和 Effect 都不变。`continuing` 也一样：这时 `turn.continue` 之后的那次请求可能已经在投影，直接追加会让它排在一条没看到它的回复前面 |
 | `ending`，且 `ending` 是 `end` | 收件箱连同这条一起并进 `messages`，转到 `continuing`，`DecideContinue`（Q1、Q2） |
 | `ending`，其他原因 | 放进 `inbox`，`turn.ended` 时按 Q3 处理 |
 | `new`、`ended`，或者有没接受的插件变化（`held`） | 不变：拒绝 |
@@ -77,12 +76,12 @@ interface State {
 
 ### 5.3 运行时
 
-- `send({ kind: "message" })` 在驱动中途也可以调用：经同一个单写者队列提交 `input.received`（来源 `user`，I-10 照旧：先落盘），更新状态，**不另起驱动**；落盘、它触发的 observe 结束后返回。正在驱动的那次调用照常在一轮结束后返回。其他种类的输入在驱动中途照旧抛 `RuntimeBusy`。
+- `send({ kind: "message" })` 在驱动中途也可以调用：经同一个单写者队列提交 `input.received`（来源 `user`，I-10 照旧：先落盘），更新状态，**不另起驱动**；落盘、它直接触发的 observe 及其写入完成后返回（宪法 5.1 第 2 款加了这个例外）。`#drive` 在队列空了之后还要等写入队列里排着的事件落盘再退出，所以驱动中途排进去的输入一定有人接着驱动。正在驱动的那次调用照常在一轮结束后返回。其他种类的输入在驱动中途照旧抛 `RuntimeBusy`。
 - 驱动中途提交的事件让 `step` 给出了新的 Effect 时（只有 `ending` → `continuing` 这一种），用它们替换队列里还没开始的 Effect。
 - 执行一个 Effect、提交它的结果之前，都要确认状态还在产生它的阶段：`EndTurn` 还没写 `turn.ended` 时被一条输入改成了 `continuing`，就不再写。两边经同一个写入队列串行，谁先落盘谁算数；输入落在 `turn.ended` 之后，就是 `idle` 里的普通输入，开始新的一轮。
 - 宿主写入（4.8）仍然只在空闲时允许：这里放开的只是用户消息。
 
-### 5.4 宪法修订稿（v0.12）
+### 5.4 宪法修订稿（v0.12，已写进 CONSTITUTION.md；下面是草稿，以宪法为准）
 
 **3.2** `input.received` 一行改为：
 
@@ -167,5 +166,4 @@ interface State {
 
 - `recover()` 时收件箱不空：各阶段的分支都要接得上 5.2 的规则（例如 `ending` 的原因是 `max_tokens` 时，收件箱等 `turn.ended` 再并入），确认没有哪个分支把它漏掉。
 - 进程外插件（5.5）看到的 `State` 多了 `inbox`：协议上是新增字段，确认现有的进程外插件不做穷举。
-- 一轮中途 `send` 返回的时机：等它触发的 observe 结束，会不会被正在进行的长工具拖住（observe 本身不等工具，预计不会）。
 - 桌面版的"工作中发送"现在有排队显示（`session/phase` 的 `queued`，steer 的在前），改完后实际看一下插话从发出到被模型看到之间，界面要不要再给提示。

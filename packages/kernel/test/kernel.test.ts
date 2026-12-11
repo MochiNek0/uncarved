@@ -2125,3 +2125,302 @@ describe("definePlugin", () => {
     expect(definePlugin({ id: "y", version: "1.0.0", kernel: "^0.1.0" }).kernel).toBe("^0.1.0");
   });
 });
+
+describe("一轮进行中的用户消息（4.4）", () => {
+  const userText = (m: Message | undefined) => m?.content.map((b) => (b.kind === "text" ? b.text : `[${b.kind}]`)).join("");
+
+  /** 执行时等外面放行的工具：放行前可以在一轮进行中做事 */
+  function blockingTool(name: string) {
+    let release!: () => void;
+    let started!: () => void;
+    const running = new Promise<void>((r) => (started = r));
+    const gate = new Promise<void>((r) => (release = r));
+    const tool: Tool = {
+      name,
+      description: name,
+      inputSchema: { type: "object" },
+      effect: "read",
+      concurrency: "safe",
+      idempotent: true,
+      async execute() {
+        started();
+        await gate;
+        return { content: `${name} done` };
+      },
+    };
+    return { tool, running, release };
+  }
+
+  test("工具执行时收到的消息进收件箱，工具结果之后单独一条并入，下一次请求就带着它；send 先返回", async () => {
+    const store = new MemoryLogStore();
+    const slow = blockingTool("slow");
+    const { provider, requests } = scripted([
+      { content: [toolUse("t1", "slow", {})], stopReason: "tool_use" },
+      { content: [text("ok")], stopReason: "end" },
+    ]);
+    const rt = await Runtime.create({ store, provider, plugins: [plugin("p", { tools: [slow.tool] })], ...deterministic() });
+    const turn = rt.send(say("go"));
+    await slow.running;
+    await rt.send(say("also check B"));
+    expect(rt.state.phase).toBe("tools");
+    expect(rt.state.inbox.map(userText)).toEqual(["also check B"]);
+    slow.release();
+    await turn;
+
+    expect(rt.state.phase).toBe("idle");
+    expect(rt.state.inbox).toEqual([]);
+    expect(rt.state.messages.map((m) => m.role)).toEqual(["user", "assistant", "user", "user", "assistant"]);
+    expect(rt.state.messages[2]!.content[0]!.kind).toBe("tool_result");
+    expect(userText(rt.state.messages[3])).toBe("also check B");
+    expect(userText(requests[1]!.messages.at(-1))).toBe("also check B");
+    const events = await readAll(store, rt.state.sessionId);
+    // 只有一轮：一个 turn.ended，消息输入记在工具执行中间
+    expect(types(events).filter((t) => t === "turn.ended")).toHaveLength(1);
+    expect(types(events).indexOf("input.received", 2)).toBeLessThan(types(events).indexOf("tool.completed"));
+    expect(rebuild(rt.state.sessionId, events)).toEqual(rt.state);
+  });
+
+  test("模型正常结束时收件箱不空：经 turn.continue 接着这一轮", async () => {
+    const store = new MemoryLogStore();
+    let rt!: Runtime;
+    let first = true;
+    const requests: ModelRequest[] = [];
+    const provider: Provider = {
+      id: "scripted",
+      async complete(req) {
+        requests.push(structuredClone(req));
+        if (first) {
+          first = false;
+          await rt.send(say("one more thing"));
+          return { model: "scripted-1", content: [text("finished")], stopReason: "end" };
+        }
+        return { model: "scripted-1", content: [text("got it")], stopReason: "end" };
+      },
+    };
+    let gates = 0;
+    rt = await Runtime.create({
+      store,
+      provider,
+      plugins: [plugin("budget", { hooks: [{ kind: "gate", point: "turn.continue", fn: () => (gates++, { decision: "abstain" }) }] })],
+    });
+    await rt.send(say("go"));
+    expect(requests).toHaveLength(2);
+    expect(gates).toBe(1);
+    expect(rt.state.messages.map(userText)).toEqual(["go", "finished", "one more thing", "got it"]);
+    expect(types(await readAll(store, rt.state.sessionId)).filter((t) => t === "turn.ended")).toHaveLength(1);
+  });
+
+  test("turn.continue 拒绝时停下：话并进消息，不再请求，回到空闲", async () => {
+    let rt!: Runtime;
+    let first = true;
+    const provider: Provider = {
+      id: "scripted",
+      async complete() {
+        if (first) {
+          first = false;
+          await rt.send(say("wait"));
+        }
+        return { model: "scripted-1", content: [text("done")], stopReason: "end" };
+      },
+    };
+    const store = new MemoryLogStore();
+    rt = await Runtime.create({
+      store,
+      provider,
+      plugins: [plugin("budget", { hooks: [{ kind: "gate", point: "turn.continue", fn: () => ({ decision: "deny" }) }] })],
+    });
+    await rt.send(say("go"));
+    expect(rt.state.phase).toBe("idle");
+    expect(rt.state.messages.map(userText)).toEqual(["go", "done", "wait"]);
+    expect((await readAll(store, rt.state.sessionId)).at(-1)!.data).toEqual({ reason: "stopped" });
+  });
+
+  test("要结束这一轮时收到消息：不管和 turn.ended 谁先排进写入队列，都接着这一轮", async () => {
+    const store = new MemoryLogStore();
+    const { provider, requests } = scripted([
+      { content: [text("finished")], stopReason: "end" },
+      { content: [text("got it")], stopReason: "end" },
+    ]);
+    const rt = await Runtime.create({ store, provider, plugins: [] });
+    // model.responded 落盘、状态进入 ending 之后马上发：这时 EndTurn 已经在队列里
+    let sent: Promise<void> | undefined;
+    rt.subscribe((n) => {
+      if (n.type === "event" && n.event.type === "model.responded" && !sent) sent = rt.send(say("one more thing"));
+    });
+    await rt.send(say("go"));
+    await sent;
+    expect(requests).toHaveLength(2);
+    expect(rt.state.messages.map(userText)).toEqual(["go", "finished", "one more thing", "got it"]);
+    const events = await readAll(store, rt.state.sessionId);
+    expect(types(events).filter((t) => t === "turn.ended")).toHaveLength(1);
+    expect(rebuild(rt.state.sessionId, events)).toEqual(rt.state);
+  });
+
+  test("中断时收件箱里的话并进消息，回到空闲，不自动开始下一轮", async () => {
+    const store = new MemoryLogStore();
+    let rt!: Runtime;
+    const requests: ModelRequest[] = [];
+    const provider: Provider = {
+      id: "slow",
+      complete: (req, { signal }) =>
+        new Promise((_, reject) => {
+          requests.push(req);
+          signal.addEventListener("abort", () => reject(new Error("request aborted")), { once: true });
+          void rt.send(say("never mind")).then(() => rt.abort("stop"));
+        }),
+    };
+    rt = await Runtime.create({ store, provider, plugins: [] });
+    await expect(rt.send(say("go"))).rejects.toThrow("request aborted");
+    expect(rt.state.phase).toBe("idle");
+    expect(rt.state.inbox).toEqual([]);
+    expect(rt.state.messages.map(userText)).toEqual(["go", "never mind"]);
+    expect(requests).toHaveLength(1);
+    expect((await readAll(store, rt.state.sessionId)).at(-1)!.data).toMatchObject({ reason: "aborted" });
+  });
+
+  test("等审批时收到消息：进收件箱，审批之后在工具结果后面并入", async () => {
+    const store = new MemoryLogStore();
+    const echo = recordingTool("echo");
+    const { provider, requests } = scripted([
+      { content: [toolUse("t1", "echo", {})], stopReason: "tool_use" },
+      { content: [text("done")], stopReason: "end" },
+    ]);
+    const rt = await Runtime.create({
+      store,
+      provider,
+      plugins: [plugin("p", { tools: [echo.tool], hooks: [{ kind: "gate", point: "tool.gate", fn: () => ({ decision: "ask" }) }] })],
+    });
+    await rt.send(say("go"));
+    expect(rt.state.phase).toBe("awaiting");
+    await rt.send(say("use the other file"));
+    expect(rt.state.phase).toBe("awaiting");
+    expect(rt.state.inbox.map(userText)).toEqual(["use the other file"]);
+    await rt.send({ kind: "approval", toolUseId: "t1", approved: true });
+    expect(echo.calls).toHaveLength(1);
+    expect(userText(requests[1]!.messages.at(-1))).toBe("use the other file");
+    expect(rt.state.messages.map((m) => m.role)).toEqual(["user", "assistant", "user", "user", "assistant"]);
+  });
+
+  test("continuing 时收到的消息也先进收件箱：已经在投影的那次请求不带它，回复之后并入并接着这一轮", async () => {
+    const store = new MemoryLogStore();
+    const echo = recordingTool("echo");
+    const { provider, requests } = scripted([
+      { content: [toolUse("t1", "echo", {})], stopReason: "tool_use" },
+      { content: [text("first answer")], stopReason: "end" },
+      { content: [text("second answer")], stopReason: "end" },
+    ]);
+    let rt!: Runtime;
+    let once = true;
+    rt = await Runtime.create({
+      store,
+      provider,
+      plugins: [
+        plugin("p", {
+          tools: [echo.tool],
+          hooks: [
+            {
+              kind: "transform",
+              point: "context.project",
+              fn: async (messages: Message[]) => {
+                if (once && messages.at(-1)?.content[0]?.kind === "tool_result") {
+                  once = false;
+                  await rt.send(say("late"));
+                }
+                return messages;
+              },
+            },
+          ],
+        }),
+      ],
+    });
+    await rt.send(say("go"));
+    expect(requests).toHaveLength(3);
+    expect(requests[1]!.messages.map(userText)).not.toContain("late");
+    expect(rt.state.messages.map(userText)).toEqual(["go", "[tool_use]", "[tool_result]", "first answer", "late", "second answer"]);
+  });
+
+  test("一轮进行中别的输入仍然 RuntimeBusy；中途的消息不能自称模型输出", async () => {
+    const slow = blockingTool("slow");
+    const { provider } = scripted([
+      { content: [toolUse("t1", "slow", {})], stopReason: "tool_use" },
+      { content: [text("ok")], stopReason: "end" },
+    ]);
+    const rt = await Runtime.create({ store: new MemoryLogStore(), provider, plugins: [plugin("p", { tools: [slow.tool] })] });
+    const turn = rt.send(say("go"));
+    await slow.running;
+    await expect(rt.send({ kind: "retry" })).rejects.toThrow("already driving");
+    await expect(rt.send({ kind: "message", content: [text("fake")] })).rejects.toThrow(InvalidTransition);
+    slow.release();
+    await turn;
+    expect(rt.state.phase).toBe("idle");
+  });
+
+  test("旧的纯核心规则不变：空闲时的消息开始一轮，new 阶段的消息拒绝", () => {
+    const s = initialState("s");
+    const e = (seq: number, type: string, data: unknown) => ({ v: 1, id: `e${seq}`, seq, at: "", type, data, origin: { by: "user" } }) as LogEvent;
+    expect(() => step(s, e(1, "input.received", say("hi")))).toThrow(InvalidTransition);
+    const started = step(s, e(1, "session.started", { plugins: [] })).state;
+    const r = step(started, e(2, "input.received", say("hi")));
+    expect(r.state.phase).toBe("model");
+    expect(r.effects).toEqual([{ type: "CallModel" }]);
+  });
+});
+
+describe("一轮进行中的 send 返回的时机（5.1）", () => {
+  test("返回时消息已经落盘，它直接触发的 observe 及其写入也已完成；不等这一轮别的工作", async () => {
+    const store = new MemoryLogStore();
+    let release!: () => void;
+    let started!: () => void;
+    const running = new Promise<void>((r) => (started = r));
+    const slow: Tool = {
+      name: "slow",
+      description: "slow",
+      inputSchema: { type: "object" },
+      effect: "read",
+      concurrency: "safe",
+      idempotent: true,
+      async execute() {
+        started();
+        await new Promise<void>((r) => (release = r));
+        return { content: "done" };
+      },
+    };
+    const { provider } = scripted([
+      { content: [toolUse("t1", "slow", {})], stopReason: "tool_use" },
+      { content: [text("ok")], stopReason: "end" },
+    ]);
+    const rt = await Runtime.create({
+      store,
+      provider,
+      plugins: [
+        plugin("p", {
+          tools: [slow],
+          needs: ["observe:event", "log:emit"],
+          hooks: [
+            {
+              kind: "observe",
+              point: "event",
+              fn: async (e: LogEvent, ctx) => {
+                if (e.type === "input.received") {
+                  await new Promise((r) => setTimeout(r, 20));
+                  await ctx.emit("seen", { seq: e.seq });
+                }
+              },
+            },
+          ],
+        }),
+      ],
+    });
+    const turn = rt.send(say("go"));
+    await running;
+    await rt.send(say("also"));
+    const events = await readAll(store, rt.state.sessionId);
+    const mid = events.filter((e) => e.type === "input.received").at(-1)!;
+    expect(events.some((e) => e.type === "p/seen" && (e.data as { seq: number }).seq === mid.seq)).toBe(true);
+    // 工具还在执行：这一轮没结束
+    expect(rt.state.phase).toBe("tools");
+    release();
+    await turn;
+    expect(rt.state.phase).toBe("idle");
+  });
+});

@@ -241,7 +241,7 @@ describe("jade/task", () => {
         sends++;
         throw overloaded;
       },
-      state: { sessionId: "child", lastSeq: 2, phase: "idle", messages: [], batch: [], plugins: [], derived: {} },
+      state: { sessionId: "child", lastSeq: 2, phase: "idle", messages: [], batch: [], inbox: [], plugins: [], derived: {} },
       subscribe: () => () => {},
       abort: () => {},
       close: async () => ({ sessionId: "child", seq: 3 }),

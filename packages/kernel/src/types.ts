@@ -186,6 +186,11 @@ export interface State {
   messages: Message[];
   /** 本轮模型提出的工具调用 */
   batch: PendingCall[];
+  /**
+   * 一轮进行中收到、还没并进 messages 的用户消息，按收到的顺序（4.4）。
+   * 在一批工具结果之后、模型暂停之后、模型正常结束时（接着这一轮）、这一轮结束时并入
+   */
+  inbox: Message[];
   /** 最近一次被接受的插件清单 */
   plugins: PluginManifestEntry[];
   /** 尚未被接受的插件清单变化；存在时会话暂停（4.6） */
