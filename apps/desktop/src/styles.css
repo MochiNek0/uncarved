@@ -4444,7 +4444,17 @@ button.brand-home {
 .reply {
   position: relative;
 }
-/* "复制"浮在回复下面，不占地方：平时看不见的按钮不该在每条回复后面留一块空白 */
+/* 回复下面和下一条之间的空隙也算"指着这条回复"：鼠标往下挪去点"复制"，路过空隙时按钮不会消失 */
+.reply::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: 12px;
+}
+/* "复制"浮在回复下面，不占地方：平时看不见的按钮不该在每条回复后面留一块空白。
+   按钮落在和下一条之间的空隙里，尽量少压住下一条的开头 */
 .reply-actions {
   position: absolute;
   top: 100%;
@@ -4452,30 +4462,41 @@ button.brand-home {
   z-index: 1;
   display: flex;
   justify-content: flex-start;
-  height: 26px;
-  margin-top: -2px;
+  align-items: center;
+  height: 22px;
+  margin-top: -3px;
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.12s;
 }
+
 .reply:hover .reply-actions,
 .reply-actions:focus-within {
   opacity: 1;
   pointer-events: auto;
 }
-/* 用户的消息：气泡下面靠右，指上去才出现；同样浮着，不占地方 */
+/* 用户的消息：气泡下面靠右，指上去才出现；同样浮着，不占地方，空隙也算指着这条 */
 .msg.user {
   position: relative;
+}
+.msg.user::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: 12px;
 }
 .msg-actions {
   position: absolute;
   top: 100%;
-  right: 0;
+  right: -6px;
   z-index: 1;
   display: flex;
   justify-content: flex-end;
-  height: 26px;
-  margin-top: -2px;
+  align-items: center;
+  height: 22px;
+  margin-top: -3px;
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.12s;
@@ -4488,6 +4509,13 @@ button.brand-home {
 .msg-actions .icon-button,
 .reply-actions .icon-button {
   color: var(--fg-dim);
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+}
+.msg-actions .icon-button:hover,
+.reply-actions .icon-button:hover {
+  color: var(--fg);
+  background: var(--bg-hover);
 }
 
 /* ---------- 找不到 jade：装 jade 的页（Setup.tsx） ---------- */
