@@ -25,7 +25,7 @@ pub struct DownloadProgress {
 
 /// 版本号只能是 1.2.3、1.2.3-beta.1 这样的：它要拼进网址
 fn valid_version(v: &str) -> bool {
-    v.len() <= 64 && v.starts_with(|c: char| c.is_ascii_digit()) && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    v.len() <= 64 && semver::Version::parse(v).is_ok()
 }
 
 fn endpoint(version: &str) -> Result<Url, String> {
@@ -62,13 +62,24 @@ pub async fn update_download(app: AppHandle, pending: State<'_, Pending>, versio
     Ok(())
 }
 
+/// 已经下载好、验过签名的版本；重开设置也能显示“立即重启”
+#[tauri::command]
+pub fn update_pending(pending: State<'_, Pending>) -> Option<String> {
+    pending.0.lock().unwrap().as_ref().map(|(u, _)| u.version.clone())
+}
+
 /// 装下载好的更新并重启。Windows 上安装包接手、这个进程马上退出；别的系统装好后重启
 #[tauri::command]
 pub fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Result<(), String> {
     let (update, bytes) = pending.0.lock().unwrap().take().ok_or("no update has been downloaded")?;
+    let version = update.version.clone();
     // Windows 上 install 直接 exit(0)，不经过 RunEvent::Exit：先让 jade 关好会话
     crate::stop_jades(&app);
-    update.install(&bytes).map_err(|e| format!("cannot install desktop {}: {e}", update.version))?;
+    if let Err(e) = update.install(&bytes) {
+        // 安装失败别丢掉已经验签的包，用户可以直接重试
+        *pending.0.lock().unwrap() = Some((update, bytes));
+        return Err(format!("cannot install desktop {version}: {e}"));
+    }
     app.restart()
 }
 
@@ -86,7 +97,7 @@ mod tests {
     fn endpoint_is_the_release_of_that_version() {
         assert_eq!(endpoint("0.2.0").unwrap().as_str(), "https://github.com/MochiNek0/uncarved/releases/download/desktop-v0.2.0/latest.json");
         assert_eq!(endpoint("0.2.0-beta.1").unwrap().as_str(), "https://github.com/MochiNek0/uncarved/releases/download/desktop-v0.2.0-beta.1/latest.json");
-        for bad in ["", "v1.0.0", "1.0.0/../../x", "1.0.0?x=1", "1.0.0#", "1.0 .0"] {
+        for bad in ["", "v1.0.0", "1.0.0/../../x", "1.0.0?x=1", "1.0.0#", "1.0 .0", "1...", "1-"] {
             assert!(endpoint(bad).is_err(), "{bad}");
         }
     }

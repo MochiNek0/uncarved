@@ -6,7 +6,7 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { checkForUpdate } from "../plugins/update/index.ts";
-import { autoUpdate, autoUpdateEnabled, detectInstall, isNewer, newerVersion, updater, upgradeHint, VERSION } from "../src/update.ts";
+import { autoUpdate, autoUpdateEnabled, CHECK_EVERY_MS, detectInstall, fetchLatest, isNewer, newerVersion, readUpdateLog, updater, upgradeHint, VERSION } from "../src/update.ts";
 
 describe("update check", () => {
   test("compares versions", () => {
@@ -17,9 +17,12 @@ describe("update check", () => {
     expect(isNewer("0.1.1", "0.1.2")).toBe(false);
     expect(isNewer("0.1.2", "0.1.2-beta.1")).toBe(true);
     expect(isNewer("0.1.2-beta.1", "0.1.2")).toBe(false);
+    expect(isNewer("0.1.2-beta.10", "0.1.2-beta.2")).toBe(true);
+    expect(isNewer("1.2.3.4", "1.2.3")).toBe(false);
+    expect(isNewer("bad", "0.1.2")).toBe(false);
   });
 
-  test("asks npm at most once a day and caches the answer", async () => {
+  test("asks npm at most once per interval and caches the answer", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "jade-update-"));
     let calls = 0;
     const latest = async () => (calls++, "0.2.0");
@@ -42,6 +45,59 @@ describe("update check", () => {
     } finally {
       delete process.env.JADE_UPDATE_CHECK;
     }
+  });
+
+  test("a forced manual check bypasses cache and the automatic-check switch, and reports network errors", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "jade-update-"));
+    let calls = 0;
+    const latest = async () => (calls++, "0.3.0");
+    expect(await newerVersion(home, { current: "0.1.2", latest })).toBe("0.3.0");
+    expect(await newerVersion(home, { current: "0.1.2", latest, force: true })).toBe("0.3.0");
+    expect(calls).toBe(2);
+    process.env.JADE_UPDATE_CHECK = "off";
+    try {
+      expect(await newerVersion(home, { current: "0.1.2", latest, force: true })).toBe("0.3.0");
+      expect(calls).toBe(3);
+      await expect(newerVersion(home, { latest: () => Promise.reject(new Error("offline")), force: true })).rejects.toThrow("offline");
+    } finally {
+      delete process.env.JADE_UPDATE_CHECK;
+    }
+  });
+
+  test("stable and prerelease channels use separate caches, and failed checks keep the last result", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "jade-update-"));
+    let calls = 0;
+    const latest = async () => (calls++, "0.3.0");
+    expect(await newerVersion(home, { current: "0.1.2", channel: "stable", now: 1000, latest })).toBe("0.3.0");
+    expect(await newerVersion(home, { current: "0.1.2", channel: "prerelease", now: 1000, latest })).toBe("0.3.0");
+    expect(calls).toBe(2);
+    expect(await newerVersion(home, { current: "0.1.2", channel: "stable", now: 2000, latest })).toBe("0.3.0");
+    expect(calls).toBe(2);
+    const failing = async () => { throw new Error("offline"); };
+    expect(await newerVersion(home, { current: "0.1.2", channel: "stable", now: 1000 + CHECK_EVERY_MS, latest: failing })).toBe("0.3.0");
+    expect(await newerVersion(home, { current: "0.1.2", channel: "stable", now: 2000 + CHECK_EVERY_MS, latest: failing })).toBe("0.3.0");
+    expect(calls).toBe(2);
+  });
+
+  test("npm dist-tags select stable and prerelease versions", async () => {
+    const response = (tags: Record<string, string>) => new Response(JSON.stringify({ "dist-tags": tags }), { status: 200 });
+    expect(await fetchLatest("stable", undefined, async () => response({ latest: "0.3.0", next: "0.4.0-beta.1" }))).toBe("0.3.0");
+    expect(await fetchLatest("prerelease", undefined, async () => response({ latest: "0.3.0", next: "0.4.0-beta.1" }))).toBe("0.4.0-beta.1");
+    await expect(fetchLatest("prerelease", undefined, async () => response({ latest: "0.3.0" }))).rejects.toThrow("no prerelease version");
+  });
+
+  test("reads only the tail of the update log and reports persistent status", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "jade-update-"));
+    expect(await readUpdateLog(home)).toMatchObject({ lines: [], truncated: false, busy: false });
+    await writeFile(path.join(home, "update.log"), "first\n" + "x".repeat(70_000) + "\n最后一行");
+    await writeFile(path.join(home, "update-attempt.json"), JSON.stringify({ version: "0.3.0", at: 123, ok: true }));
+    await writeFile(path.join(home, "update.lock"), "1");
+    const log = await readUpdateLog(home, 2);
+    expect(log.lines).toHaveLength(2);
+    expect(log.lines.at(-1)).toBe("最后一行");
+    expect(log.lines[0]!.length).toBeLessThanOrEqual(2001);
+    expect(log.truncated).toBe(true);
+    expect(log).toMatchObject({ busy: true, attempt: { version: "0.3.0", ok: true } });
   });
 
   test("detects how jade was installed", () => {
@@ -73,6 +129,7 @@ describe("update check", () => {
     expect(r.status).toBe("installed");
     expect(await readFile(path.join(home, "update.log"), "utf8")).toContain("added 1 package");
     expect(existsSync(path.join(home, "update.lock"))).toBe(false);
+    expect(await autoUpdate(home, "0.2.0", { install: npm, command: node("console.log('should not run')") })).toEqual({ status: "skipped", why: "installed" });
   });
 
   test("does not retry a failed version right away", async () => {
@@ -81,6 +138,8 @@ describe("update check", () => {
     expect(r).toEqual({ status: "failed", log: path.join(home, "update.log") });
     expect(await readFile(path.join(home, "update.log"), "utf8")).toContain("EACCES");
     expect(await autoUpdate(home, "0.2.0", { install: npm, command: node("") })).toEqual({ status: "skipped", why: "failed-recently" });
+    // 手动更新可以绕过冷却，立即重试
+    expect((await alive(autoUpdate(home, "0.2.0", { install: npm, command: node(""), force: true }))).status).toBe("installed");
     // 更新的版本照常试
     expect((await alive(autoUpdate(home, "0.2.1", { install: npm, command: node("") }))).status).toBe("installed");
   });
@@ -119,6 +178,15 @@ describe("jade/update", () => {
     const notes: string[] = [];
     await alive(checkForUpdate({ update: updater(await home(), { install: npm, latest: async () => "99.0.0", command: [process.execPath, "-e", ""] }), auto: true, notify: (m) => notes.push(m) }));
     expect(notes).toEqual(["jade 99.0.0 was installed in the background; restart jade to use it"]);
+  });
+
+  test("a version already installed by an earlier check is not installed or announced again", async () => {
+    const notes: string[] = [];
+    const update = updater(await home(), { install: npm });
+    update.newer = async () => "99.0.0";
+    update.upgrade = async () => ({ status: "skipped", why: "installed" });
+    await checkForUpdate({ update, auto: true, notify: (m) => notes.push(m) });
+    expect(notes).toEqual([]);
   });
 
   test("with auto off it only tells, and an up-to-date or dev jade says nothing", async () => {

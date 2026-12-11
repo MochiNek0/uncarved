@@ -16,7 +16,7 @@ import { autoHideScrollbars } from "./scrollbars.ts";
 import { tauriSetup, tauriSpawn } from "./tauri.ts";
 import { base64 } from "./ui/Composer.tsx";
 import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
-import { checkForUpdate } from "./updates.ts";
+import { checkForUpdate, checkedAt } from "./updates.ts";
 import { lockWheelAxis } from "./wheel.ts";
 import "./styles.css";
 
@@ -64,21 +64,11 @@ const m = messages(
     addFolder: "Add a folder",
     attachImages: "Attach images",
     images: "Images",
-    newDesktop: (v: string) => `Jade desktop ${v} is available.`,
-    download: "Download",
-    readyDesktop: (v: string) => `Jade desktop ${v} is ready. It installs when you quit.`,
-    restart: "Restart now",
-    installFailed: (why: string) => `Couldn't install the update: ${why}`,
   },
   {
     addFolder: "添加文件夹",
     attachImages: "附加图片",
     images: "图片",
-    newDesktop: (v) => `Jade 桌面版 ${v} 已发布。`,
-    download: "下载",
-    readyDesktop: (v) => `Jade 桌面版 ${v} 已下载，退出时安装。`,
-    restart: "立即重启",
-    installFailed: (why) => `更新没装上：${why}`,
   },
 );
 
@@ -86,7 +76,9 @@ const version = await getVersion().catch(() => undefined);
 const updates: Updates | undefined = version
   ? {
       version,
-      check: (force) => checkForUpdate({ current: version, ...(force ? { force } : {}) }),
+      check: (force, channel) => checkForUpdate({ current: version, ...(channel ? { channel } : {}), ...(force ? { force } : {}) }),
+      lastChecked: (channel) => checkedAt(globalThis.localStorage, channel),
+      pending: () => invoke<string | null>("update_pending"),
       open: (url) => invoke<void>("open_url", { url }),
       download(v, onProgress) {
         const progress = new Channel<{ downloaded: number; total?: number | null }>();
@@ -165,25 +157,3 @@ void app.boot(first, home).finally(() =>
   ),
 );
 window.addEventListener("beforeunload", () => app.shutdown());
-
-/** 启动后等这么久再查桌面版的更新：启动画面淡出之后，提示才看得见 */
-const UPDATE_DELAY_MS = 5_000;
-// 开发时（bunx tauri dev）不查
-if (updates && prefs.checkUpdates() && !import.meta.env.DEV)
-  setTimeout(() => {
-    void updates
-      .check()
-      .then(async (r) => {
-        if (!r) return;
-        // 后台下载、验好签名，提示可以马上重启；下不了（这个发布没有这个系统的更新包、断网）就照旧给下载页
-        try {
-          await updates.download(r.version);
-        } catch {
-          app.toast(m().newDesktop(r.version), "info", { label: m().download, url: r.url });
-          return;
-        }
-        const restart = () => void updates.install().catch((e: unknown) => app.toast(m().installFailed(e instanceof Error ? e.message : String(e))));
-        app.toast(m().readyDesktop(r.version), "info", { label: m().restart, run: restart });
-      })
-      .catch(() => {});
-  }, UPDATE_DELAY_MS);

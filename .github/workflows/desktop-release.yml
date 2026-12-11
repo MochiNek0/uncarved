@@ -5,15 +5,20 @@ name: desktop release
 # 自动更新（tauri-plugin-updater）：每个更新包带一个 .sig，用仓库 secret TAURI_SIGNING_PRIVATE_KEY（和 _PASSWORD）签，
 # 公钥在 tauri.conf.json 的 plugins.updater；发布里多一个 latest.json，窗口按版本取它（src-tauri/src/update.rs）。
 # 只手动触发：Actions 页面选分支运行，或 gh workflow run desktop-release.yml --ref <分支>（流程文件要先在默认分支上）
-# publish 勾上时，三个包都出好后建 GitHub 发布 desktop-v<版本>（版本取 tauri.conf.json 的），标为预发布（内测）：
+# publish 勾上时，三个包都出好后建 GitHub 发布 desktop-v<版本>（版本取 tauri.conf.json 的），channel 决定稳定版还是预发布：
 # 窗口里的更新检查（src/updates.ts）找的就是 desktop-v* 的发布。同一个 tag 已经有发布时失败，不覆盖
 on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "Publish a GitHub prerelease desktop-v<version> with the installers"
+        description: "Publish a GitHub release desktop-v<version> with the installers"
         type: boolean
         default: false
+      channel:
+        description: "Release channel"
+        type: choice
+        options: [prerelease, stable]
+        default: prerelease
 
 permissions:
   contents: write
@@ -97,9 +102,10 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: create the prerelease
+      - name: create the release
         env:
           GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ inputs.channel }}
         run: |
           version=$(jq -r .version apps/desktop/src-tauri/tauri.conf.json)
           # 自动更新的清单：每个系统（和安装方式）的更新包的网址和签名。发布的文件名就是产物的文件名
@@ -126,4 +132,12 @@ jobs:
           # Linux 的产物带着 deb/、rpm/、appimage/ 子目录下载下来，gh 传不了目录：取出所有文件
           mapfile -t files < <(find dist -type f)
           printf '%s\n' "${files[@]}"
-          gh release create "desktop-v$version" "${files[@]}"            --target "$GITHUB_SHA"             --prerelease             --title "Jade desktop $version (beta)"             --notes "Jade desktop $version, an internal beta. The installers are not signed. The app needs jade on PATH: npm install -g @uncarved/jade"
+          flags=()
+          title="Jade desktop $version"
+          notes="Jade desktop $version. The installers are not signed. The app needs jade on PATH: npm install -g @uncarved/jade"
+          if [ "$CHANNEL" = prerelease ]; then
+            flags+=(--prerelease)
+            title+=" (beta)"
+            notes="Jade desktop $version, an internal beta. The installers are not signed. The app needs jade on PATH: npm install -g @uncarved/jade"
+          fi
+          gh release create "desktop-v$version" "${files[@]}" --target "$GITHUB_SHA" "${flags[@]}" --title "$title" --notes "$notes"

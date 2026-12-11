@@ -41,7 +41,7 @@
 
 ### 2.3 找 jade
 
-第一版不内置 Node：外壳在 PATH 里找 `jade`（全局 npm 装的那份），版本不对由握手的 `protocol` 提示。找不到时窗口中间是装 jade 的页（`src/ui/Setup.tsx`，外壳的 `jade_status`、`jade_install`）：有 Node 22.18 以上和 npm 时一键 `npm install -g @uncarved/jade`，也给出命令自己装；没有 Node 或太旧时指去 Node 的下载页。"重新检查"重算 PATH（Windows 上也读注册表里现在的 PATH），找到了就起 jade。安装包不装 jade：那要用户来选，安装包里没有地方问。jade 的升级仍由 `jade/update` 负责，外壳不管。
+第一版不内置 Node：外壳在 PATH 里找 `jade`（全局 npm 装的那份），版本不对由握手的 `protocol` 提示。找不到时窗口中间是装 jade 的页（`src/ui/Setup.tsx`，外壳的 `jade_status`、`jade_install`）：有 Node 22.18 以上和 npm 时一键 `npm install -g @uncarved/jade`，也给出命令自己装；没有 Node 或太旧时指去 Node 的下载页。"重新检查"重算 PATH（Windows 上也读注册表里现在的 PATH），找到了就起 jade。安装包不装 jade：那要用户来选，安装包里没有地方问。启动时的自动升级仍由 `jade/update` 负责；设置 → 关于里的手动检查、更新经 `update/check`、`update/install` 调用同一份核心 `update@1` 服务。
 
 ## 3. 握手
 
@@ -182,6 +182,10 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `model/fetch` | `{ service: { id?, kind, baseURL?, apiKey? } }` | `{ models: string[] }` | `fetchModelList`：问服务要模型列表，密钥不给时用 `id` 那个服务的。取不到回 1006 |
 | `mode/list` | `{ session }` | `{ current, modes: [{ name, description }] }` | `modes@1`；没有这个服务时 `-32601` |
 | `mode/set` | `{ session, mode }` | `{}` | `modes.set`，从下一个工具调用起生效；变化经 `mode` 通知 |
+| `update/check` | `{ channel?: "stable" \| "prerelease" }` | `{ version, channel, install: "npm" \| "bun" \| "pnpm" \| "yarn" \| "dev", latest? }` | 设置里的 Jade 更新：核心 `update@1.newer(true, channel)`，绕过缓存和自动检查开关立即查 npm；稳定版取 `latest`，预发布取 `next`。失败把原因作为 RPC 错误返回。`initialize` 的 `services.update` |
+| `update/install` | `{ latest }` | `{ status: "installed" } \| { status: "skipped", why: "busy" \| "failed-recently" \| "unsupported" \| "installed" } \| { status: "failed", log }` | 核心 `update@1.upgrade(latest, true)` 后台安装指定的确切版本；手动操作不受自动升级开关和失败重试冷却限制。安装完成后外壳关闭当前工作区的会话、等旧进程退出再启动新进程，其他工作区不受影响 |
+| `update/status` | `{}` | `{ busy, checkedAt?, attempt?: { version, at, ok }, logPath }` | 安装锁、上次检查和最近一次完成记录；`attempt` 是持久记录，重开设置也能知道是否已有版本待重启 |
+| `update/log` | `{ lines?: number }` | `{ busy, checkedAt?, attempt?, logPath, lines: string[], truncated }` | 安全读取 `$JADE_HOME/update.log` 末尾（最多 80 行、64 KB），不接受调用方给出的路径 |
 
 模型是整个进程（工作区）共用的配置，模式按会话（`modes@1` 按调用方给实例）。
 

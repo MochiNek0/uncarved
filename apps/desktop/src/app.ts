@@ -8,7 +8,7 @@ import { batch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
-import { type AskParams, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
+import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
 import { metricsOf } from "./activity.ts";
 import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
 
@@ -339,6 +339,17 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     idleSince.delete(ws);
     return c.request<T>(method, params);
   };
+
+  /** 安装好 Jade 后重启当前工作区：先关会话，等旧进程退出，再用新版本启动 */
+  async function restartWorkspace(ws: string) {
+    const c = conns.get(ws);
+    if (!c) return;
+    const exited = c.exited;
+    for (const s of Object.values(state.sessions)) if (s.ws === ws) await closeSession(s.id);
+    stop(ws);
+    await exited;
+    await connect(ws);
+  }
 
   /** 侧栏：问任意一个起着的 jade 要全局的会话索引 */
   async function refreshList() {
@@ -863,6 +874,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     ).finally(() => update((a) => void delete a.pluginProgress[plugin]));
   };
 
+  // 设置里的 Jade 更新：检查立即联网；安装只作用于这次启动的进程，完成后由用户重启当前工作区
+  const checkJadeUpdate = (ws: string, channel: UpdateChannel = "stable") => request<JadeUpdateCheck>(ws, "update/check", { channel });
+  const installJadeUpdate = (ws: string, latest: string) => request<AutoUpdateResult>(ws, "update/install", { latest });
+  const jadeUpdateStatus = (ws: string) => request<UpdateStatus>(ws, "update/status");
+  const jadeUpdateLog = (ws: string) => request<UpdateLog>(ws, "update/log", { lines: 80 });
+
   /** 打开设置，page 是哪一页；不给时停在上次那页 */
   const openSettings = (page?: SettingsPage) => setState("settings", page ?? state.settings ?? "general");
   const closeSettings = () => setState("settings", undefined);
@@ -1011,6 +1028,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     unwatch,
     currentWs,
     settingsWs,
+    checkJadeUpdate,
+    installJadeUpdate,
+    jadeUpdateStatus,
+    jadeUpdateLog,
+    restartWorkspace,
     loadActivity,
     pluginList,
     setPlugin,

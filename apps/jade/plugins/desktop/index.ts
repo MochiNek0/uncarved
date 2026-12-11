@@ -1,7 +1,7 @@
 // jade/desktop：jade --desktop，桌面版外壳的前端。提供 frontend@1 和 ui@1；协议见 docs/design/desktop.md。
 // 命令、显示方式、补全、快捷键都来自注册表插件，这里不认识任何具体功能。
 
-import { definePlugin, type Jade } from "@uncarved/jade-api";
+import { definePlugin, type Jade, type Updater } from "@uncarved/jade-api";
 import type { Commands, Completions, Cost, Keys, Models, Modes, Renderers, SessionIndex, Settings, Undo, Withdraw } from "@uncarved/jade-api/services";
 import { Children } from "./children.ts";
 import { desktopFrontend } from "./frontend.ts";
@@ -22,6 +22,7 @@ export default definePlugin({
         home: ctx.home,
         ui,
         children,
+        updater: ctx.require<Updater>("update@1"),
         commands: ctx.require<Commands>("commands@1"),
         renderers: ctx.require<Renderers>("renderers@1"),
         models: () => ctx.service<Models>("models@1"),

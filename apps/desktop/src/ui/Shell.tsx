@@ -26,10 +26,12 @@ import { Trace } from "./Trace.tsx";
 import { Txt } from "./Txt.tsx";
 import { Viewer } from "./Viewer.tsx";
 import { WindowControls } from "./Window.tsx";
+import { UpdateIndicator } from "./UpdateIndicator.tsx";
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg），应用图标也是从它画的
 import mascot from "../../../jade/assets/logo.svg";
 import { messages } from "../i18n.ts";
-import type { Release } from "../updates.ts";
+import { createDesktopUpdates, type Updates } from "../desktop-updates.ts";
+import { CHECK_EVERY_MS } from "../updates.ts";
 import type { AskParams, InputParams, SelectParams, StatusSegment } from "../protocol.ts";
 
 const m = messages(
@@ -76,6 +78,10 @@ const m = messages(
     contextHint: "Context: the last reply's input plus output, roughly where the next request starts, out of the model's context window",
     spentHint: "Session token usage, including sub-agents and compaction",
     spent: (input: string, output: string) => `tokens ${input} in / ${output} out`,
+    newDesktop: (v: string) => `Jade desktop ${v} is available.`,
+    download: "Download",
+    readyDesktop: (v: string) => `Jade desktop ${v} is downloaded and installs when you quit.`,
+    installFailed: (why: string) => `Couldn't install the update: ${why}`,
     spentMoney: (amount: string) => `spent ${amount}`,
     moreStatus: "More status",
     ctx: "ctx",
@@ -134,6 +140,10 @@ const m = messages(
     speedLast: "上一次回复的输出速度",
     cacheHint: "提示词缓存命中率：上一次请求的，和这个会话里这个模型的平均值",
     cache: (last, avg) => `缓存 ${last}（平均 ${avg}）`,
+    newDesktop: (v) => `Jade 桌面版 ${v} 已发布。`,
+    download: "下载",
+    readyDesktop: (v) => `Jade 桌面版 ${v} 已下载，退出时安装。`,
+    installFailed: (why) => `更新没装上：${why}`,
   },
 );
 
@@ -148,18 +158,7 @@ export interface Host {
   openUrl?: (url: string) => Promise<void>;
 }
 
-export interface Updates {
-  /** 这个桌面版的版本 */
-  version: string;
-  /** force：不管一天一次的缓存马上查，查不到时 reject */
-  check(force?: boolean): Promise<Release | undefined>;
-  /** 用浏览器打开下载页（只认发布页下面的网址） */
-  open(url: string): Promise<void>;
-  /** 下载这个版本、验签名，放着等装；onProgress 是 0 到 1，不知道总大小时是 undefined */
-  download(version: string, onProgress?: (fraction: number | undefined) => void): Promise<void>;
-  /** 装下载好的那个并重启 */
-  install(): Promise<void>;
-}
+export type { Updates } from "../desktop-updates.ts";
 
 
 /** 侧栏开着没有、开关它：宽窗口记在设置里，窄窗口是抽屉（不记） */
@@ -171,6 +170,37 @@ interface Side {
 export function Shell(props: { app: App; host: Host }) {
   const a = props.app;
   const st = a.state;
+  const desktopUpdates = createMemo(() =>
+    props.host.updates
+      ? createDesktopUpdates(props.host.updates, {
+          available: (v) => m().newDesktop(v),
+          download: m().download,
+          ready: (v) => m().readyDesktop(v),
+          installFailed: (why) => m().installFailed(why),
+        }, () => {}, () => prefs.updateChannel())
+      : undefined,
+  );
+  onMount(() => {
+    const u = desktopUpdates?.();
+    if (!u) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let periodic: ReturnType<typeof setInterval> | undefined;
+    let gone = false;
+    onCleanup(() => {
+      gone = true;
+      clearTimeout(timer);
+      clearInterval(periodic);
+    });
+    void u.restore().then(() => {
+      if (gone) return;
+      // 开发时（bunx tauri dev）不查；启动画面淡出之后提示才看得见
+      if (!prefs.checkUpdates() || import.meta.env.DEV) return;
+      timer = setTimeout(() => void u.check(true), 5000);
+      periodic = setInterval(() => {
+        if (prefs.checkUpdates()) void u.check(true);
+      }, CHECK_EVERY_MS);
+    });
+  });
   const choose = async () => {
     const dir = await props.host.pickFolder();
     if (dir) await a.addFolder(dir);
@@ -221,6 +251,7 @@ export function Shell(props: { app: App; host: Host }) {
       {/* 右边一块：最上面一行只有窗口的按钮（拖动窗口用），下面是对话和改动栏 */}
       <div class="work">
         <div class="window-bar" data-tauri-drag-region>
+          <Show when={desktopUpdates?.()}>{(u) => <UpdateIndicator updates={u()} onDetails={() => a.openSettings("about")} />}</Show>
           <WindowControls />
         </div>
         <div class="work-body">
@@ -274,7 +305,7 @@ export function Shell(props: { app: App; host: Host }) {
         </div>
       </div>
       <Show when={st.settings}>
-        <Settings app={a} updates={props.host.updates} />
+        <Settings app={a} updates={desktopUpdates?.()} />
       </Show>
       <Dialogs app={a} />
       <Toasts app={a} updates={props.host.updates} />

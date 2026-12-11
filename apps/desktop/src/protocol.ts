@@ -1,11 +1,11 @@
 // jade --desktop 的协议里外壳用到的数据形状（docs/design/desktop.md 第 4 节）。
 // Text、卡片的块、FileChange 直接用 jade-api 的类型；Item 照 jade/desktop 的 items.ts 写一份（它不在 jade-api 里）。
 
-import type { StatusSegment, Text } from "@uncarved/jade-api";
+import type { AutoUpdateResult, Install, StatusSegment, Text, UpdateChannel, UpdateLog, UpdateStatus } from "@uncarved/jade-api";
 import type { CardBlock, FileChange, ModelPrice, PriceRule, SessionSummary, SettingField } from "@uncarved/jade-api/services";
 import type { Usage } from "uncarved";
 
-export type { CardBlock, FileChange, ModelPrice, PriceRule, SessionSummary, SettingField, StatusSegment, Text, Usage };
+export type { AutoUpdateResult, CardBlock, FileChange, Install, ModelPrice, PriceRule, SessionSummary, SettingField, StatusSegment, Text, UpdateChannel, UpdateLog, UpdateStatus, Usage };
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
 
@@ -36,7 +36,15 @@ export interface InitializeResult {
   branch?: string;
   model?: ModelInfo;
   mode?: string;
-  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; modes: boolean; undo?: boolean; delete?: boolean; models?: boolean; activity?: boolean; plugins?: boolean };
+  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; modes: boolean; undo?: boolean; delete?: boolean; models?: boolean; activity?: boolean; plugins?: boolean; update?: boolean };
+}
+
+/** update/check：当前 Jade、安装方式和手动查到的新版本 */
+export interface JadeUpdateCheck {
+  version: string;
+  install: Install["kind"];
+  channel: UpdateChannel;
+  latest?: string;
 }
 
 /** plugins/list 里的一个插件：登记了设置的带着 settings */

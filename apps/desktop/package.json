@@ -17,11 +17,13 @@
     "highlight.js": "^11.12.0",
     "lucide-solid": "~1.88.0",
     "markdown-it": "^15.0.3",
+    "semver": "^7.8.6",
     "solid-js": "^1.9.20"
   },
   "devDependencies": {
     "@tauri-apps/cli": "~2.12.0",
     "@types/markdown-it": "^14.2.0",
+    "@types/semver": "^7.8.0",
     "@uncarved/jade-api": "workspace:*",
     "uncarved": "workspace:*",
     "vite": "^8.4.1",
