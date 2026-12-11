@@ -466,6 +466,27 @@ export interface PluginSourceSpec {
   spec: string;
 }
 
+export type UpdateChannel = "stable" | "prerelease";
+
+export interface UpdateAttempt {
+  version: string;
+  at: number;
+  ok: boolean;
+}
+
+/** 更新日志和最近一次完成的安装记录；路径由核心提供，前端不读任意文件 */
+export interface UpdateStatus {
+  busy: boolean;
+  checkedAt?: number;
+  attempt?: UpdateAttempt;
+  logPath: string;
+}
+
+export interface UpdateLog extends UpdateStatus {
+  lines: string[];
+  truncated: boolean;
+}
+
 /**
  * update@1：jade 本身的版本和升级，由核心提供（不是插件，见 3.4）。和 `jade update` 是同一套代码；
  * 启动时要不要查、查到了怎么告诉用户是插件的事（jade/update）
@@ -475,12 +496,16 @@ export interface Updater {
   readonly version: string;
   /** jade 是怎么装的；dev 是仓库里的开发版或 npm link，不能自动升级 */
   readonly install: Install["kind"];
-  /** 有比当前更新的版本时返回它的版本号。每天最多查一次 npm，其余时候用缓存；查不到时 undefined */
-  newer(): Promise<string | undefined>;
+  /** 有比当前更新的版本时返回它的版本号。默认每 6 小时最多查一次；force 立即联网检查，失败时抛错 */
+  newer(force?: boolean, channel?: UpdateChannel): Promise<string | undefined>;
   /** 用户有没有用环境变量关掉自动升级（JADE_AUTO_UPDATE、JADE_UPDATE_CHECK） */
   autoEnabled(): boolean;
-  /** 在后台把 jade 升级到 latest，下次启动生效 */
-  upgrade(latest: string): Promise<AutoUpdateResult>;
+  /** 在后台把 jade 升级到指定的确切版本，下次启动生效；force 跳过最近失败版本的自动重试冷却 */
+  upgrade(latest: string, force?: boolean): Promise<AutoUpdateResult>;
+  /** 安装锁、检查时间和最近一次完成记录 */
+  status(): Promise<UpdateStatus>;
+  /** 安全读取更新日志末尾；不接收调用方给出的路径 */
+  log(lines?: number): Promise<UpdateLog>;
 }
 
 export type Install = { kind: "npm" | "bun" | "pnpm" | "yarn"; dir: string } | { kind: "dev"; dir: string };
@@ -489,7 +514,7 @@ export type AutoUpdateResult =
   /** 装好了，下次启动生效 */
   | { status: "installed" }
   /** 别的 jade 正在升级，或者这个版本不久前刚失败过：这次不试 */
-  | { status: "skipped"; why: "busy" | "failed-recently" | "unsupported" }
+  | { status: "skipped"; why: "busy" | "failed-recently" | "unsupported" | "installed" }
   | { status: "failed"; log: string };
 
 /** ui@1：前端提供的和用户打交道的方式。每个前端都提供它，形状由 jade 定义 */

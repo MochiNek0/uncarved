@@ -263,6 +263,11 @@ export function shownWorkspaces(a: AppState): string[] {
   return [...a.folders.filter((k) => a.workspaces[k]), ...others];
 }
 
+/** 状态栏只显示当前会话的任务；没有会话或任务时不显示入口 */
+export function jobsInSession(jobs: AppState["jobs"], session: string | undefined): [string, Job][] {
+  return session === undefined ? [] : Object.entries(jobs).filter(([, job]) => job.session === session);
+}
+
 export const emptySession = (id: string, ws: string, title?: string): SessionState => ({
   id,
   ws,

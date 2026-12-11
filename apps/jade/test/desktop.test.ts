@@ -119,8 +119,14 @@ describe("jade --desktop", () => {
     const d = await desktop([]);
     expect(await d.call("session/list")).toEqual({ error: { code: -32002, message: "send initialize first" } });
     const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
-    expect(info).toMatchObject({ protocol: 1, cwd: d.cwd, home: d.home, model: { kind: "scripted", model: "s1", contextWindow: 1000 }, services: { sessions: true, steer: true, withdraw: true, undo: true } });
+    expect(info).toMatchObject({ protocol: 1, cwd: d.cwd, home: d.home, model: { kind: "scripted", model: "s1", contextWindow: 1000 }, services: { sessions: true, steer: true, withdraw: true, undo: true, update: true } });
     expect(typeof info.jade).toBe("string");
+    // 仓库里运行的 dev 版不能自动安装；手动安装和启动时的自动检查走同一份核心服务
+    expect(await d.call("update/install", { latest: "99.0.0" })).toEqual({ status: "skipped", why: "unsupported" });
+    expect(await d.call("update/status")).toMatchObject({ busy: false });
+    expect(await d.call("update/log", { lines: 2 })).toMatchObject({ lines: [], truncated: false, busy: false });
+    expect(await d.call("update/check", { channel: "bad" })).toMatchObject({ error: { code: -32602 } });
+    expect(await d.call("update/install")).toMatchObject({ error: { code: -32602 } });
     expect(await d.call("nope")).toMatchObject({ error: { code: -32601 } });
     expect(await d.call("session/submit", { session: "missing", text: "x" })).toMatchObject({ error: { code: 1001 } });
     d.end();

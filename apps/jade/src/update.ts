@@ -1,85 +1,85 @@
 // jade 本身的升级：查 npm 上的最新版本，按 jade 的安装方式（npm、bun、pnpm、yarn 全局安装）升级。
 // jade update 直接用这里（核心命令，插件坏了也能升级）；启动时的检查和后台升级在 jade/update 插件里，经核心的 update@1 服务（updater）用这里。
-// 启动时的检查每天最多一次，结果缓存在 $JADE_HOME/update-check.json，查不到时什么也不说
+// 启动时和每 6 小时检查，结果按通道缓存在 $JADE_HOME/update-check*.json，查不到时什么也不说
 
 import { spawn } from "node:child_process";
 import { closeSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AutoUpdateResult, Install, Updater } from "./api.ts";
+import type { AutoUpdateResult, Install, UpdateAttempt, UpdateChannel, UpdateLog, UpdateStatus, Updater } from "./api.ts";
 import { npmCommand, which } from "./fetch.ts";
+import { gt, prerelease, valid } from "semver";
 
 export type { AutoUpdateResult, Install } from "./api.ts";
 
 export const PACKAGE = "@uncarved/jade";
 /** 正在运行的 jade 的版本 */
 export const VERSION: string = JSON.parse(readFileSync(path.join(packageDir(), "package.json"), "utf8")).version;
-const LATEST_URL = `https://registry.npmjs.org/${PACKAGE}/latest`;
-const CHECK_EVERY_MS = 24 * 60 * 60 * 1000;
+const REGISTRY_URL = `https://registry.npmjs.org/${encodeURIComponent(PACKAGE)}`;
+export const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 const TIMEOUT_MS = 5000;
 /** 后台升级最多跑这么久；锁文件比这更旧就当作上次升级的进程已经不在了 */
 const INSTALL_TIMEOUT_MS = 10 * 60 * 1000;
 /** 同一个版本升级失败后，隔这么久才再自动试 */
 const RETRY_FAILED_MS = 24 * 60 * 60 * 1000;
 
-/** 比较 x.y.z 版本号：a 比 b 新时为 true。带预发布后缀的只比主版本号，主版本号相同时正式版算更新 */
+/** 完整 SemVer 比较；非法版本不算更新 */
 export function isNewer(a: string, b: string): boolean {
-  const parse = (v: string) => {
-    const [core, pre] = v.trim().replace(/^v/, "").split("-", 2);
-    return { parts: core!.split(".").map((n) => Number.parseInt(n, 10) || 0), pre: pre !== undefined };
-  };
-  const x = parse(a);
-  const y = parse(b);
-  for (let i = 0; i < 3; i++) {
-    const d = (x.parts[i] ?? 0) - (y.parts[i] ?? 0);
-    if (d) return d > 0;
-  }
-  return !x.pre && y.pre;
+  return valid(a) !== null && valid(b) !== null && gt(a, b);
 }
 
-/** 从 npm registry 读最新版本号；网络不通、超时或返回不对时 reject */
-export async function fetchLatest(signal?: AbortSignal): Promise<string> {
-  const res = await fetch(LATEST_URL, {
+/** 稳定版取 latest，预发布取 next；安装时始终固定到查到的确切版本 */
+export async function fetchLatest(channel: UpdateChannel = "stable", signal?: AbortSignal, fetcher: (input: string | URL | Request, init?: RequestInit) => Promise<Response> = fetch): Promise<string> {
+  const res = await fetcher(REGISTRY_URL, {
     headers: { accept: "application/json" },
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]) : AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`npm registry answered ${res.status}`);
-  const { version } = (await res.json()) as { version?: unknown };
-  if (typeof version !== "string" || !/^\d+\.\d+\.\d+/.test(version)) throw new Error("npm registry gave no version");
+  const { "dist-tags": tags } = (await res.json()) as { "dist-tags"?: Record<string, unknown> };
+  const version = tags?.[channel === "stable" ? "latest" : "next"];
+  if (typeof version !== "string" || !valid(version)) throw new Error(`npm registry gave no ${channel} version`);
+  if ((channel === "stable") !== (prerelease(version) === null)) throw new Error(`npm ${channel} tag points to the wrong release channel`);
   return version;
 }
 
+const cacheFile = (home: string, channel: UpdateChannel) => path.join(home, channel === "stable" ? "update-check.json" : "update-check-prerelease.json");
+
 interface CheckCache {
   checkedAt: number;
-  latest: string;
+  latest: string | null;
+  channel: UpdateChannel;
 }
 
 /**
- * 启动时用：有比当前更新的版本时返回它的版本号。距上次查询不到一天时用缓存，不发请求；
- * JADE_UPDATE_CHECK=off 时不查。任何错误都当作没有新版本
+ * 有比当前更新的版本时返回它的版本号。默认每 6 小时最多查一次，其余时候用缓存；
+ * force：绕过缓存和自动检查开关立即查；失败时抛错。默认任何错误都当作没有新版本
  */
-export async function newerVersion(home: string, opts: { now?: number; current?: string; latest?: () => Promise<string> } = {}): Promise<string | undefined> {
-  if (/^(0|off|false|no)$/i.test(process.env.JADE_UPDATE_CHECK?.trim() ?? "")) return undefined;
+export async function newerVersion(home: string, opts: { now?: number; current?: string; latest?: () => Promise<string>; force?: boolean; channel?: UpdateChannel } = {}): Promise<string | undefined> {
+  if (!opts.force && /^(0|off|false|no)$/i.test(process.env.JADE_UPDATE_CHECK?.trim() ?? "")) return undefined;
   const now = opts.now ?? Date.now();
   const current = opts.current ?? VERSION;
-  const file = path.join(home, "update-check.json");
+  const channel = opts.channel ?? "stable";
+  const file = cacheFile(home, channel);
   let cache: CheckCache | undefined;
   try {
     const c = JSON.parse(await readFile(file, "utf8")) as Partial<CheckCache>;
-    if (typeof c.checkedAt === "number" && typeof c.latest === "string") cache = c as CheckCache;
+    if (typeof c.checkedAt === "number" && (typeof c.latest === "string" || c.latest === null)) cache = c as CheckCache;
   } catch {}
-  if (!cache || now - cache.checkedAt >= CHECK_EVERY_MS || now < cache.checkedAt) {
+  if (cache?.channel !== channel) cache = undefined;
+  if (opts.force || !cache || now - cache.checkedAt >= CHECK_EVERY_MS || now < cache.checkedAt) {
     try {
-      cache = { checkedAt: now, latest: await (opts.latest ?? fetchLatest)() };
-    } catch {
-      return undefined;
+      cache = { checkedAt: now, latest: await (opts.latest ?? (() => fetchLatest(channel)))(), channel };
+    } catch (e) {
+      if (opts.force) throw e;
+      // 失败也记时间，避免频繁重试；保留上一次成功查到的版本
+      cache = { checkedAt: now, latest: cache?.latest ?? null, channel };
     }
     await mkdir(home, { recursive: true })
       .then(() => writeFile(file, JSON.stringify(cache) + "\n"))
       .catch(() => {});
   }
-  return isNewer(cache.latest, current) ? cache.latest : undefined;
+  return cache.latest && isNewer(cache.latest, current) ? cache.latest : undefined;
 }
 
 /**
@@ -106,8 +106,8 @@ function packageDir(): string {
 }
 
 /** 给用户看的升级命令 */
-export function upgradeHint(kind: Install["kind"] = detectInstall().kind): string {
-  const spec = `${PACKAGE}@latest`;
+export function upgradeHint(kind: Install["kind"] = detectInstall().kind, version = "latest"): string {
+  const spec = `${PACKAGE}@${version}`;
   if (kind === "bun") return `bun add -g ${spec}`;
   if (kind === "pnpm") return `pnpm add -g ${spec}`;
   if (kind === "yarn") return `yarn global add ${spec}`;
@@ -115,8 +115,8 @@ export function upgradeHint(kind: Install["kind"] = detectInstall().kind): strin
 }
 
 /** 实际执行的升级命令；找不到对应的程序时为 undefined */
-function upgradeCommand(kind: Install["kind"]): string[] | undefined {
-  const spec = `${PACKAGE}@latest`;
+function upgradeCommand(kind: Install["kind"], version: string): string[] | undefined {
+  const spec = `${PACKAGE}@${version}`;
   if (kind === "npm") {
     const npm = npmCommand();
     return npm && [...npm, "install", "-g", spec];
@@ -131,17 +131,18 @@ function upgradeCommand(kind: Install["kind"]): string[] | undefined {
 /** jade update：返回退出码。输出直接写到终端，安装命令的输出也直接显示 */
 export async function updateCli(args: string[]): Promise<number> {
   if (args.includes("-h") || args.includes("--help")) {
-    console.log(`Usage: jade update [--check]\n\n  Upgrade jade to the latest version on npm.\n  --check   only report whether a newer version exists`);
+    console.log("Usage: jade update [--check] [--prerelease]\n\n  Upgrade jade to the latest version on npm.\n  --check       only report whether a newer version exists\n  --prerelease  use the npm next tag instead of latest");
     return 0;
   }
-  const unknown = args.find((a) => a !== "--check");
+  const channel: UpdateChannel = args.includes("--prerelease") ? "prerelease" : "stable";
+  const unknown = args.find((a) => a !== "--check" && a !== "--prerelease");
   if (unknown) {
     console.error(`jade update: unknown option ${unknown}`);
     return 2;
   }
   let latest: string;
   try {
-    latest = await fetchLatest();
+    latest = await fetchLatest(channel);
   } catch (err) {
     console.error(`jade update: could not reach the npm registry: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
@@ -152,16 +153,16 @@ export async function updateCli(args: string[]): Promise<number> {
   }
   const install = detectInstall();
   if (args.includes("--check")) {
-    console.log(`jade ${latest} is available (you have ${VERSION}). Run: ${install.kind === "dev" ? upgradeHint("npm") : upgradeHint(install.kind)}`);
+    console.log(`jade ${latest} is available (you have ${VERSION}). Run: ${install.kind === "dev" ? upgradeHint("npm", latest) : upgradeHint(install.kind, latest)}`);
     return 0;
   }
   if (install.kind === "dev") {
-    console.error(`jade update: this jade runs from ${install.dir}, not from a global install (a checkout or npm link); update it with git, or install the package with: ${upgradeHint("npm")}`);
+    console.error(`jade update: this jade runs from ${install.dir}, not from a global install (a checkout or npm link); update it with git, or install the package with: ${upgradeHint("npm", latest)}`);
     return 1;
   }
-  const cmd = upgradeCommand(install.kind);
+  const cmd = upgradeCommand(install.kind, latest);
   if (!cmd) {
-    console.error(`jade update: ${install.kind} was not found; run: ${upgradeHint(install.kind)}`);
+    console.error(`jade update: ${install.kind} was not found; run: ${upgradeHint(install.kind, latest)}`);
     return 1;
   }
   console.log(`Updating jade ${VERSION} → ${latest} with ${install.kind}…`);
@@ -171,7 +172,7 @@ export async function updateCli(args: string[]): Promise<number> {
     child.on("exit", (c) => resolve(c));
   });
   if (code !== 0) {
-    console.error(`jade update: ${install.kind} failed${code === -1 ? " to start" : ` (exit ${code})`}. Run it yourself: ${upgradeHint(install.kind)}`);
+    console.error(`jade update: ${install.kind} failed${code === -1 ? " to start" : ` (exit ${code})`}. Run it yourself: ${upgradeHint(install.kind, latest)}`);
     return 1;
   }
   console.log(`jade ${latest} is installed.`);
@@ -195,17 +196,19 @@ interface Attempt {
  * 在后台把 jade 升级到 latest。安装进程和 jade 脱离：jade 先退出时它照常装完，不会留下装了一半的包。
  * 多个 jade 同时启动时用 $JADE_HOME/update.lock 保证只有一个在装；输出写进 $JADE_HOME/update.log
  */
-export async function autoUpdate(home: string, latest: string, opts: { install?: Install; command?: string[] } = {}): Promise<AutoUpdateResult> {
+export async function autoUpdate(home: string, latest: string, opts: { install?: Install; command?: string[]; force?: boolean } = {}): Promise<AutoUpdateResult> {
+  if (!valid(latest)) throw new Error(`not a version: ${latest}`);
   const install = opts.install ?? detectInstall();
   if (install.kind === "dev") return { status: "skipped", why: "unsupported" };
-  const cmd = opts.command ?? upgradeCommand(install.kind);
+  const cmd = opts.command ?? upgradeCommand(install.kind, latest);
   if (!cmd) return { status: "skipped", why: "unsupported" };
 
   const attemptFile = path.join(home, "update-attempt.json");
   const last = await readFile(attemptFile, "utf8")
     .then((t) => JSON.parse(t) as Attempt)
     .catch(() => undefined);
-  if (last && !last.ok && last.version === latest && Date.now() - last.at < RETRY_FAILED_MS) return { status: "skipped", why: "failed-recently" };
+  if (!opts.force && last && !last.ok && last.version === latest && Date.now() - last.at < RETRY_FAILED_MS) return { status: "skipped", why: "failed-recently" };
+  if (!opts.force && last?.ok && last.version === latest) return { status: "skipped", why: "installed" };
 
   await mkdir(home, { recursive: true });
   const lock = path.join(home, "update.lock");
@@ -240,15 +243,59 @@ export async function autoUpdate(home: string, latest: string, opts: { install?:
   return ok ? { status: "installed" } : { status: "failed", log };
 }
 
+async function updateStatus(home: string): Promise<UpdateStatus> {
+  const [attempt, checks, busy] = await Promise.all([
+    readFile(path.join(home, "update-attempt.json"), "utf8")
+      .then((t) => JSON.parse(t) as UpdateAttempt)
+      .catch(() => undefined),
+    Promise.all((["stable", "prerelease"] as const).map((channel) => readFile(cacheFile(home, channel), "utf8")
+      .then((t) => (JSON.parse(t) as CheckCache).checkedAt)
+      .catch(() => undefined))),
+    stat(path.join(home, "update.lock")).then(() => true, () => false),
+  ]);
+  const checkedAt = Math.max(...checks.filter((at): at is number => typeof at === "number"));
+  return { busy, ...(Number.isFinite(checkedAt) ? { checkedAt } : {}), ...(attempt ? { attempt } : {}), logPath: path.join(home, "update.log") };
+}
+
+/** 只读文件末尾：日志可能很大，也可能正在写入；单行和总字节都设上限 */
+export async function readUpdateLog(home: string, lines = 80): Promise<UpdateLog> {
+  const status = await updateStatus(home);
+  const file = status.logPath;
+  let handle;
+  try {
+    handle = await open(file, "r");
+  } catch {
+    return { ...status, lines: [], truncated: false };
+  }
+  try {
+    const size = (await handle.stat()).size;
+    const maxBytes = 64 * 1024;
+    const length = Math.min(size, maxBytes);
+    const buffer = Buffer.alloc(length);
+    await handle.read(buffer, 0, length, size - length);
+    let text = buffer.toString("utf8");
+    // 从多字节字符中间开始解码时，丢掉头部不完整的替换字符
+    if (length < size) text = text.replace(/^\uFFFD+/, "");
+    const all = text.split(/\r?\n/);
+    if (all.at(-1) === "") all.pop();
+    const keep = all.slice(-Math.max(1, Math.min(500, lines))).map((line) => line.length > 2000 ? `${line.slice(0, 2000)}…` : line);
+    return { ...status, lines: keep, truncated: length < size || all.length > keep.length };
+  } finally {
+    await handle.close();
+  }
+}
+
 /** update@1（3.4）：$JADE_HOME 固定下来的这一套。opts 是测试用的：假装的安装方式、最新版本和升级命令 */
 export function updater(home: string, opts: { install?: Install; latest?: () => Promise<string>; command?: string[] } = {}): Updater {
   const install = opts.install ?? detectInstall();
   return {
     version: VERSION,
     install: install.kind,
-    newer: () => newerVersion(home, opts.latest ? { latest: opts.latest } : {}),
+    newer: (force, channel) => newerVersion(home, { ...(opts.latest ? { latest: opts.latest } : {}), ...(force ? { force } : {}), ...(channel ? { channel } : {}) }),
     autoEnabled: autoUpdateEnabled,
-    upgrade: (latest) => autoUpdate(home, latest, { install, ...(opts.command ? { command: opts.command } : {}) }),
+    upgrade: (latest, force) => autoUpdate(home, latest, { install, ...(opts.command ? { command: opts.command } : {}), ...(force ? { force } : {}) }),
+    status: () => updateStatus(home),
+    log: (lines) => readUpdateLog(home, lines),
   };
 }
 

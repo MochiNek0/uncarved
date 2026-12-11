@@ -1416,6 +1416,11 @@ header.title .back {
   flex: none;
   margin-right: auto;
 }
+/* inline-flex 按钮直接放在块里会多出基线下方的高度；整个菜单也按 flex 居中 */
+.statusbar .menu {
+  display: flex;
+  align-items: center;
+}
 /* 收起来的段：留在 DOM 里量宽度，只是不占地方 */
 .statusbar .status-hidden {
   display: none;
@@ -1562,14 +1567,18 @@ header.title .back {
   gap: 6px;
 }
 .jobs .menu-pop {
-  max-width: none;
+  width: min(470px, calc(100vw - 24px));
+  min-width: 0;
+  max-width: calc(100vw - 24px);
+  overflow-x: hidden;
 }
 .jobs-list {
-  width: 460px;
-  max-width: 80vw;
+  width: 100%;
+  min-width: 0;
   gap: 4px;
 }
 .job {
+  min-width: 0;
   padding: 4px 6px;
   color: var(--fg);
 }
@@ -1577,12 +1586,23 @@ header.title .back {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 .job-title {
   flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.job-head .hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.job-head .link {
+  flex: none;
 }
 .job-tail {
   margin: 4px 0 0;
@@ -1592,6 +1612,7 @@ header.title .back {
   border-radius: var(--radius-sm);
   padding: 6px 8px;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .job-tail.full {
   max-height: 320px;
@@ -3315,6 +3336,69 @@ dl.meta dd {
   position: relative;
   z-index: 40;
 }
+.update-indicator {
+  position: relative;
+  margin-right: auto;
+  min-width: 0;
+}
+.update-indicator-button {
+  height: 24px;
+  margin: 4px 0 0 8px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-dim);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-xs);
+  max-width: min(360px, 50vw);
+}
+.update-indicator-button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.update-indicator-button:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.update-indicator-button.ready {
+  color: var(--accent);
+}
+.update-indicator-button.error {
+  color: var(--red, #c42b1c);
+}
+.update-indicator-panel {
+  position: absolute;
+  top: 30px;
+  left: 8px;
+  width: min(340px, calc(100vw - 32px));
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 18%);
+}
+.update-indicator-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-sm);
+}
+.update-indicator-panel p {
+  margin: 6px 0 10px;
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+.update-indicator-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
 .work-body {
   flex: 1;
   min-height: 0;
@@ -3879,6 +3963,18 @@ button.small {
 }
 .set-value.mono {
   font-family: var(--mono);
+}
+.update-log {
+  margin: 8px 0 0;
+  padding: 8px;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-radius: 6px;
+  background: var(--bg-hover);
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
 }
 /* 权限模式：整行是一个单选 */
 button.set-item.option {

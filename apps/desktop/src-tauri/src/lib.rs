@@ -641,6 +641,7 @@ pub fn run() {
             open_url,
             read_image,
             update::update_download,
+            update::update_pending,
             update::update_install
         ])
         // 窗口先不显示（tauri.conf.json 的 visible: false），页面加载完再显示：WebView 准备好之前不出现一块白的，

@@ -1,13 +1,17 @@
-// jade/update：启动时（每天最多一次）查 npm 上有没有更新的 jade，有就在后台升级，下次启动生效；
-// 配置 auto 为 false 或 JADE_AUTO_UPDATE=off 时只提示。仓库里的开发版和 npm link 既不提示也不升级。
-// 查询和升级经核心的 update@1 服务，和 jade update 是同一套；不想要它就 jade plugins disable jade/update。
+// jade/update：启动时和每 6 小时查 npm 上有没有更新的 jade，有就在后台升级，下次启动生效；
+// enabled 关掉自动检查，auto 为 false 或 JADE_AUTO_UPDATE=off 时只提示。开发版和 npm link 不提示也不升级。
+// 查询和升级经核心的 update@1 服务，和 jade update 是同一套；设置同时写到 JADE_HOME/config.json。
 
-import { definePlugin, type UI, type Updater } from "@uncarved/jade-api";
+import { definePlugin, type UI, type Updater, type UpdateChannel } from "@uncarved/jade-api";
+import type { Settings } from "@uncarved/jade-api/services";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
 
 export interface CheckOptions {
   /** 核心的 update@1 */
   update: Updater;
   auto: boolean;
+  channel?: UpdateChannel;
   notify: (message: string, level?: "info" | "warning") => void;
 }
 
@@ -15,22 +19,105 @@ export interface CheckOptions {
 export async function checkForUpdate(o: CheckOptions): Promise<void> {
   const { update } = o;
   if (update.install === "dev") return;
-  const latest = await update.newer().catch(() => undefined);
+  const latest = await update.newer(false, o.channel).catch(() => undefined);
   if (!latest) return;
-  const manual = () => o.notify(`jade ${latest} is available (you have ${update.version}); run jade update`);
+  const manual = () => o.notify(`jade ${latest} is available (you have ${update.version}); run jade update${o.channel === "prerelease" ? " --prerelease" : ""}`);
   if (!o.auto || !update.autoEnabled()) return manual();
   const result = await update.upgrade(latest).catch(() => undefined);
   if (result?.status === "installed") o.notify(`jade ${latest} was installed in the background; restart jade to use it`);
   else if (result?.status === "failed") o.notify(`automatic update to jade ${latest} failed (see ${result.log}); run jade update`, "warning");
+  else if (result?.status === "skipped" && result.why === "installed") return;
   else if (result?.status !== "skipped" || result.why !== "busy") manual();
 }
 
+const EVERY_MS = 6 * 60 * 60 * 1000;
+const FIRST_MS = 5000;
+const channelOf = (v: unknown): UpdateChannel => (v === "prerelease" ? "prerelease" : "stable");
+
+/** 原子更新用户级配置，别的插件和别的键原样留下 */
+async function saveConfig(file: string, patch: Record<string, boolean | string>): Promise<void> {
+  let raw: Record<string, unknown> = {};
+  try {
+    raw = JSON.parse(await readFile(file, "utf8"));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("expected an object of plugin ids");
+  const section = raw["jade/update"];
+  raw["jade/update"] = { ...(typeof section === "object" && section !== null && !Array.isArray(section) ? section : {}), ...patch };
+  await mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  await writeFile(tmp, JSON.stringify(raw, null, 2) + "\n");
+  await rename(tmp, file);
+}
+
 export default definePlugin({
-  process(ctx) {
+  async process(ctx) {
     const ui = ctx.service<UI>("ui@1");
-    // 不能提问的前端（jade -p）是脚本在用，不提示也不升级
-    if (!ui?.interactive) return;
-    // 作用域关闭后 ui 失效，再提示会抛错：那时也没人看了
-    void checkForUpdate({ update: ctx.require<Updater>("update@1"), auto: ctx.config.auto !== false, notify: (m, level) => ui.notify(m, level) }).catch(() => {});
+    const update = ctx.require<Updater>("update@1");
+    let enabled = ctx.config.enabled !== false;
+    let autoEnabled = ctx.config.auto !== false;
+    let channel = channelOf(ctx.config.channel);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let running = false;
+    let stopped = false;
+    // 设置页可能同时同步 enabled 和 channel：读改写配置必须串行，避免互相覆盖
+    let writing = Promise.resolve();
+    const save = (patch: Record<string, boolean | string>) => {
+      const next = writing.then(() => saveConfig(path.join(ctx.home, "config.json"), patch));
+      writing = next.catch(() => {});
+      return next;
+    };
+
+    const schedule = (delay = FIRST_MS) => {
+      clearTimeout(timer);
+      if (!enabled || !ui?.interactive || stopped) return;
+      timer = setTimeout(() => void tick(), delay);
+      timer.unref?.();
+    };
+    const tick = async () => {
+      if (stopped || running || !enabled) return;
+      running = true;
+      try {
+        await checkForUpdate({ update, auto: autoEnabled, channel, notify: (m, level) => {
+          if (!stopped && !ctx.signal.aborted) ui?.notify(m, level);
+        } });
+      } finally {
+        running = false;
+        schedule(EVERY_MS);
+      }
+    };
+
+    ctx.service<Settings>("settings@1")?.register({
+      title: "Jade updates",
+      description: "Checks every 6 hours while jade is running. Changes apply to every folder.",
+      fields: () => [
+        { kind: "toggle", key: "enabled", label: "Check automatically", value: enabled },
+        { kind: "toggle", key: "auto", label: "Install automatically", value: autoEnabled },
+        { kind: "choice", key: "channel", label: "Release channel", value: channel, options: [{ label: "Stable", value: "stable" }, { label: "Prerelease (npm next)", value: "prerelease" }] },
+      ],
+      async set(key, value) {
+        if (key === "enabled" && typeof value === "boolean") {
+          await save({ enabled: value });
+          enabled = value;
+          schedule(value ? FIRST_MS : 0);
+        } else if (key === "auto" && typeof value === "boolean") {
+          await save({ auto: value });
+          autoEnabled = value;
+        } else if (key === "channel" && (value === "stable" || value === "prerelease")) {
+          await save({ channel: value });
+          channel = value;
+          schedule();
+        } else throw new Error(`unknown update setting ${key}`);
+      },
+    });
+
+    await ctx.effect(() => {
+      schedule();
+      return () => {
+        stopped = true;
+        clearTimeout(timer);
+      };
+    });
   },
 });

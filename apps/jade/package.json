@@ -59,6 +59,7 @@
     "picomatch": "^4.0.3",
     "pngjs": "^7.0.0",
     "react": "^19.2.0",
+    "semver": "^7.8.6",
     "string-width": "^8.2.0",
     "uncarved": "workspace:*",
     "unpdf": "^2.2.3",
@@ -67,6 +68,7 @@
   "devDependencies": {
     "@types/picomatch": "^4.0.2",
     "@types/pngjs": "^6.0.5",
-    "@types/react": "^19.2.0"
+    "@types/react": "^19.2.0",
+    "@types/semver": "^7.8.0"
   }
 }

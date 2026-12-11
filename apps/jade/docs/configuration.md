@@ -26,7 +26,7 @@
 | `JADE_SHELL` | shell | shell 工具用的 shell，默认 bash（Windows 上是 Git Bash） |
 | `JADE_BROWSER` | shell | screenshot 工具用的浏览器（Chrome / Edge / Chromium） |
 | `JADE_AUTO_UPDATE` | shell | 设为 `off` 关闭后台自动升级 |
-| `JADE_UPDATE_CHECK` | shell | 设为 `off` 不检查更新 |
+| `JADE_UPDATE_CHECK` | shell | 设为 `off` 不检查更新。桌面版“关于”页的手动检查不受它限制 |
 | `JADE_CHECKS` | shell | 设为 `off` 关闭改文件后的项目检查（`jade/checks`） |
 | `JADE_NOTIFY` | shell | 设为 `off` 关闭终端的桌面通知（iTerm2、WezTerm、Ghostty） |
 | `JADE_TITLE` | shell | 设为 `off` 不让终端标签页标题跟着 jade 的状态变 |
@@ -64,6 +64,8 @@
   "jade/prompts": { "claudeInstructions": false },
   // computer use（Beta）：/computer on|off 改的就是 enabled；model 是子会话用的模型（要能看图片），不写时用会话的模型
   "jade/computer": { "enabled": true, "model": "claude-sonnet-5-5" },
+  // 自动更新：enabled 控制启动和每 6 小时的检查，auto 控制是否后台安装，channel 是 stable（npm latest）或 prerelease（npm next）
+  "jade/update": { "enabled": true, "auto": true, "channel": "stable" },
   // 不在 shell 命令之前给工作区拍快照（/undo 就撤销不了命令的改动）
   "jade/undo": { "shell": false },
   // 每多少条你的消息在后台回顾一次记忆（这期间模型自己用过 memory 工具就不回顾），0 关掉

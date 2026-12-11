@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { format } from "node:util";
 import type { LogEvent, RuntimeNotice } from "uncarved";
-import type { Frontend, OpenOptions, Session, SessionManager, StartedSession, Text } from "@uncarved/jade-api";
+import type { Frontend, OpenOptions, Session, SessionManager, StartedSession, Text, UpdateChannel, Updater } from "@uncarved/jade-api";
 import { errorText, type ImageInput, InputController } from "@uncarved/jade-api/frontend";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
 import { diffLines, diffStats, unifiedPatch } from "@uncarved/jade-api/diff";
@@ -86,6 +86,7 @@ export interface DesktopServices {
   home: string;
   ui: DesktopUI;
   children: Children;
+  updater: Updater;
   commands: Commands;
   renderers: Renderers;
   /** 取的时候再取：jade/models 可选地要 ui@1（desktop 提供），desktop 的 process() 里还拿不到 */
@@ -749,9 +750,22 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           ...(branch ? { branch } : {}),
           ...(current ? { model: modelInfo(current) } : {}),
           ...(modes ? { mode: modes.current() } : {}),
-          services: { sessions: index !== undefined, steer: true, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined && opts.sessions.canDelete?.() !== false, models: models?.saveService !== undefined, activity: true, plugins: services.jade !== undefined },
+          services: { sessions: index !== undefined, steer: true, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined && opts.sessions.canDelete?.() !== false, models: models?.saveService !== undefined, activity: true, plugins: services.jade !== undefined, update: true },
         };
       }
+
+      // 设置里的 Jade 更新：手动检查绕过缓存；安装由核心的后台升级服务完成，下次启动生效
+      case "update/check": {
+        if (p.channel !== undefined && p.channel !== "stable" && p.channel !== "prerelease") throw new RpcFailure(BAD_PARAMS, '"channel" must be stable or prerelease');
+        const latest = await services.updater.newer(true, p.channel as UpdateChannel | undefined);
+        return { version: services.updater.version, install: services.updater.install, ...(latest ? { latest } : {}) };
+      }
+      case "update/install":
+        return services.updater.upgrade(str(p, "latest"), true);
+      case "update/status":
+        return services.updater.status();
+      case "update/log":
+        return services.updater.log(typeof p.lines === "number" ? p.lines : undefined);
 
       case "workspaces/list": {
         if (!index?.all) throw new RpcFailure(NOT_FOUND, "workspaces/list needs the jade/sessions plugin, which is not enabled");

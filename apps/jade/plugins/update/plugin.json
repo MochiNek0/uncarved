@@ -4,8 +4,16 @@
   "api": "^1",
   "entry": "./index.ts",
   "requires": ["update@1"],
-  "optional": ["ui@1"],
+  "optional": ["ui@1", "settings@1"],
   "config": {
+    "enabled": {
+      "default": true,
+      "description": "check for jade updates at startup and every 6 hours; false disables automatic checks"
+    },
+    "channel": {
+      "default": "stable",
+      "description": "stable uses npm latest; prerelease uses npm next"
+    },
     "auto": {
       "default": true,
       "description": "install a newer jade in the background (it takes effect on the next launch); false only tells you about it. $JADE_AUTO_UPDATE=off still works, and $JADE_UPDATE_CHECK=off turns the check off"

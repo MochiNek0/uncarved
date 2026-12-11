@@ -663,3 +663,44 @@ test("the window is kept out of screen captures only while some jade is using th
   await until(() => calls.length === 2, "the window to show again");
   expect(calls).toEqual([true, false]);
 }, 20_000);
+
+test("jade updates use the settings workspace, and restart waits for the old process before starting the new version", async () => {
+  const events: string[] = [];
+  const requests: { cwd: string; method: string; params: Record<string, unknown> }[] = [];
+  let generation = 0;
+  const spawn: Spawn = async (cwd, on) => {
+    const id = ++generation;
+    events.push(`start ${id}`);
+    return {
+      write: (line) => {
+        const m = JSON.parse(line);
+        if (m.method === undefined) return;
+        requests.push({ cwd, method: m.method, params: m.params });
+        const result = m.method === "initialize"
+          ? { protocol: PROTOCOL, jade: id === 1 ? "0.8.0" : "0.9.0", cwd, home: cwd, services: { update: true } }
+          : m.method === "update/check"
+            ? { version: id === 1 ? "0.8.0" : "0.9.0", install: "npm", channel: "stable", ...(id === 1 ? { latest: "0.9.0" } : {}) }
+            : m.method === "update/install" ? { status: "installed" }
+            : m.method === "update/status" ? { busy: false, checkedAt: 123, logPath: "C:/update.log" }
+            : m.method === "update/log" ? { busy: false, lines: ["done"], truncated: false, logPath: "C:/update.log" } : undefined;
+        queueMicrotask(() => on.line(JSON.stringify({ jsonrpc: "2.0", id: m.id, ...(result ? { result } : { error: { code: -32601, message: "no" } }) })));
+      },
+      close: () => {
+        events.push(`close ${id}`);
+        queueMicrotask(() => on.exit(0, ""));
+      },
+    };
+  };
+  const app = createApp(spawn);
+  await app.addFolder("C:/one");
+  const ws = app.settingsWs()!;
+  expect(await app.checkJadeUpdate(ws)).toEqual({ version: "0.8.0", install: "npm", channel: "stable", latest: "0.9.0" });
+  expect(await app.installJadeUpdate(ws, "0.9.0")).toEqual({ status: "installed" });
+  expect(await app.jadeUpdateStatus(ws)).toMatchObject({ busy: false, checkedAt: 123 });
+  expect(await app.jadeUpdateLog(ws)).toMatchObject({ lines: ["done"] });
+  await app.restartWorkspace(ws);
+  expect(events).toEqual(["start 1", "close 1", "start 2"]);
+  expect(await app.checkJadeUpdate(ws)).toEqual({ version: "0.9.0", install: "npm", channel: "stable" });
+  expect(requests.filter((r) => r.method.startsWith("update/")).every((r) => r.cwd === app.state.workspaces[ws]!.cwd)).toBe(true);
+  app.shutdown();
+});

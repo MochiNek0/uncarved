@@ -9,6 +9,7 @@ import { Txt } from "./Txt.tsx";
 import type { ModelOptions, ModelPrice, Text } from "../protocol.ts";
 import { priceShort, priceSummary } from "../price.ts";
 import { messages } from "../i18n.ts";
+import { jobsInSession } from "../store.ts";
 
 const m = messages(
   {
@@ -397,9 +398,9 @@ export function ModeMenu(props: { app: App; ws: string }) {
   );
 }
 
-/** 状态栏上的后台任务：这个工作区的 job，末尾的输出；可以停、看完整的输出 */
-export function Jobs(props: { app: App; ws?: string }) {
-  const jobs = () => Object.entries(props.app.state.jobs).filter(([, j]) => j.ws === props.ws);
+/** 状态栏上的后台任务：当前会话的 job，末尾的输出；可以停、看完整的输出 */
+export function Jobs(props: { app: App; session?: string }) {
+  const jobs = () => jobsInSession(props.app.state.jobs, props.session);
   const running = () => jobs().filter(([, j]) => !j.done).length;
   const [output, setOutput] = createSignal<{ key: string; text?: Text }>();
   const show = async (key: string) => {

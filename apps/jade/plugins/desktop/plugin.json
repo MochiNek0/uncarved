@@ -4,7 +4,7 @@
   "api": "^1",
   "entry": "./index.ts",
   "provides": ["frontend@1", "ui@1"],
-  "requires": ["commands@1", "renderers@1"],
+  "requires": ["commands@1", "renderers@1", "update@1"],
   "optional": ["models@1", "modes@1", "completions@1", "keys@1", "sessions@1", "withdraw@1", "undo@1", "settings@1", "cost@1", "jade@1"],
   "frontend": { "name": "desktop", "flag": "--desktop" }
 }
