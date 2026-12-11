@@ -233,7 +233,7 @@ test("a plugin event rendered as user input uses the normal message layout and f
   const screen = {
     log: (text: string, o?: { details?: string; kind?: "message" | "command" | "more" }) => logged.push({ text: plain(text), kind: o?.kind, details: o?.details }),
   } as unknown as Screen;
-  const said: EventRenderer = { event: "said", render: (data) => ({ line: (data as { text: string }).text, as: "user" }) };
+  const said: EventRenderer = { event: "said", as: "user", render: (data) => ({ line: (data as { text: string }).text }) };
   const t = transcript({
     screen,
     cwd: "/",

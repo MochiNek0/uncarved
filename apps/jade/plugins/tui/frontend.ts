@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Frontend, Job, JobRequest, OpenOptions, Session, SessionManager, SessionUI, StatusSegment, Text, UI } from "@uncarved/jade-api";
 import { errorText, InputController } from "@uncarved/jade-api/frontend";
-import type { Commands, Completions, EventRenderer, Keys, Models, Renderers, SessionIndex, Steer, ToolRenderer, Withdraw } from "@uncarved/jade-api/services";
+import type { Commands, Completions, EventRenderer, Keys, Models, Renderers, SessionIndex, ToolRenderer, Withdraw } from "@uncarved/jade-api/services";
 import { InputHistory } from "./history.ts";
 import { ansi, dim, red, safeScreen, yellow, type CommandInfo, type CompletionInfo, type JobInfo, type Screen } from "./screen.ts";
 import { transcript, type Transcript } from "./transcript.ts";
@@ -84,9 +84,10 @@ function ansiTool(r: ToolRenderer): ToolRenderer {
 function ansiEvent(r: EventRenderer): EventRenderer {
   return {
     event: r.event,
+    ...(r.as ? { as: r.as } : {}),
     render: (data) => {
       const o = r.render(data);
-      return o && { line: ansi(o.line), ...(o.details !== undefined ? { details: ansi(o.details) } : {}), ...(o.as ? { as: o.as } : {}) };
+      return o && { line: ansi(o.line), ...(o.details !== undefined ? { details: ansi(o.details) } : {}) };
     },
   };
 }
@@ -116,8 +117,6 @@ export interface FrontendServices {
   completions?: Completions;
   /** 会话索引（jade/sessions），--continue 用 */
   index?: SessionIndex;
-  /** 一轮中途说的话（jade/steer）：有它时，模型工作中提交的消息在下一次请求模型时就交给它，不等这一轮结束 */
-  steer?: Steer;
   /** 中断时模型还没有回复的消息撤回、放回输入框（jade/withdraw） */
   withdraw?: Withdraw;
 }
@@ -393,7 +392,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     return 2;
   }
 
-  const { cwd, home, commands, keys, renderers, models, completions, index, steer, withdraw } = services;
+  const { cwd, home, commands, keys, renderers, models, completions, index, withdraw } = services;
   const sessions = opts.sessions;
   // --continue：这个目录里最近用过的会话（索引由 jade/sessions 在收到第一条消息时写）
   if (args.cont && !index) {
@@ -564,7 +563,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
 
   // ---------- 运行 ----------
 
-  // 输入怎么处理（简写、命令、jade/steer、排队、esc）在 jade-api 的 InputController 里，和桌面版共用；这里只管怎么显示
+  // 输入怎么处理（简写、命令、运行中并进这一轮、排队、esc）在 jade-api 的 InputController 里，和桌面版共用；这里只管怎么显示
   let quitting = false;
 
   /** 命令的临时显示：末尾几行，每行占进度区的一行 */
@@ -576,7 +575,6 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
 
   const input = new InputController({
     commands,
-    ...(steer ? { steer } : {}),
     ...(withdraw ? { withdraw } : {}),
     ui: bridge.ui,
     sessions: manager,

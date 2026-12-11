@@ -149,8 +149,14 @@ export interface ToolRenderer {
 /** 插件自己的事件（hook 的 ctx.emit 写入的）怎么显示。只能为自己的事件注册：event 不带 "<插件 id>/" 前缀 */
 export interface EventRenderer {
   event: string;
-  /** line 显示成一行，details 是展开后的内容，card 是桌面版卡片里的内容（同 ToolRenderer.result）；返回 undefined 时不显示。as: "user" 让桌面版把 line 画成用户气泡 */
-  render(data: unknown): { line: Text; details?: Text; card?: CardBlock[]; as?: "user" } | undefined;
+  /**
+   * 这种事件记的是用户说的话（例如旧版 jade/steer 记下的、一轮中途说的话）：前端画成用户的消息，轨迹里是 User，
+   * 活跃度算作用户的消息；line 是那句话的原文。项目层插件的这个声明不算数（它们不能替用户说话）。
+   * 新写的插件用不到它：一轮中途的话现在是内核里的用户消息（Session.send 的 join）
+   */
+  as?: "user";
+  /** line 显示成一行，details 是展开后的内容，card 是桌面版卡片里的内容（同 ToolRenderer.result）；返回 undefined 时不显示 */
+  render(data: unknown): { line: Text; details?: Text; card?: CardBlock[] } | undefined;
 }
 
 /** 一个改了的文件：卡片里的文件列表、桌面版"这一轮改了哪些文件" */
@@ -628,7 +634,11 @@ export interface Settings {
 
 // ---------- steer@1（jade/steer） ----------
 
-/** steer@1：在一轮的中途对模型说话。项目层插件不能替用户说话，push、take 对它们抛错 */
+/**
+ * steer@1：在一轮的中途对模型说话。项目层插件不能替用户说话，push、take 对它们抛错。
+ * 过时：一轮中途的话现在直接是内核里的用户消息，前端用 Session.send 的 join。jade/steer 的 push 转给它，
+ * pending、take 总是空的，subscribe 不再触发；留到 jade-api 的下一个主版本
+ */
 export interface Steer {
   /**
    * 用户在一轮中途说的一句话：下一次请求模型时附在最后一条消息（刚执行完的工具的结果）后面，并记进日志。

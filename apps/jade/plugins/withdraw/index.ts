@@ -1,7 +1,8 @@
 // jade/withdraw：用户中断一轮时模型还没有回复（例如消息发错了、马上按了 esc），撤回这条消息，文字放回输入框，会话还是这一个。
 //
 // 日志只追加，内核状态里这条消息还在：撤回记进 derived（消息的下标），context.project 把它从投影里去掉，模型不会再看到它。
-// 只有最后一条消息会被撤回，去掉它不改变前面消息的下标，所以按下标记东西的插件不受影响：
+// 撤回的是末尾模型还没回过的那几条用户消息：开始这一轮的那条，加上这一轮中途说的、还没交给模型的（宪法 4.4：
+// 中断时它们从收件箱并进消息）。只去掉末尾的，不改变前面消息的下标，所以按下标记东西的插件不受影响：
 // 排在这里之前的（jade/mentions）按内核里的下标记，撤回的消息带着它的附件一起去掉；
 // 排在这里之后的（prompts@1 的 note、jade/steer、压缩）按去掉之后的下标记，附在撤回的消息上的说明落到下一条消息上，不会丢。
 //
@@ -70,24 +71,40 @@ export default definePlugin({
       if (sessions.get(id) === entry) sessions.delete(id);
     });
 
+    /** 有一轮正在跑；这一轮模型回复过没有 */
+    let open = false;
+    let replied = false;
     ctx.kernel.hook({
       kind: "observe",
       point: "event",
       fn: async (e, hook) => {
+        if (e.type === "input.received") {
+          if ((e.data as { kind?: unknown }).kind === "message" && !open) {
+            open = true;
+            replied = false;
+          }
+          return;
+        }
+        if (e.type === "model.responded") replied = true;
         if (e.type !== "turn.ended") return;
+        open = false;
         const armed = entry.armed;
         entry.armed = false;
         if (!armed || (e.data as { reason?: unknown }).reason !== "aborted") return;
         const messages = ctx.session.state().messages;
-        const at = messages.length - 1;
-        const last = messages[at];
-        // 模型回复过（最后一条是它的回复，或者工具的结果）就不撤回：那时已经做了事
-        if (!last || last.role !== "user" || last.content.some((b) => b.kind === "tool_result")) return;
         const done = (hook.derived[KEY] as number[] | undefined) ?? [];
-        if (done.includes(at)) return;
-        const text = userText(last);
-        await hook.record(KEY, [...done, at]);
-        await hook.emit("withdrawn", { text });
+        // 末尾连着的用户消息；碰到模型的回复或者工具的结果就停：那之前的模型已经看过、做了事
+        const ats: number[] = [];
+        for (let at = messages.length - 1; at >= 0; at--) {
+          const m = messages[at]!;
+          if (m.role !== "user" || m.content.some((b) => b.kind === "tool_result") || done.includes(at)) break;
+          ats.unshift(at);
+        }
+        if (ats.length === 0) return;
+        const text = ats.map((at) => userText(messages[at]!)).filter(Boolean).join("\n");
+        await hook.record(KEY, [...done, ...ats]);
+        // turn：开始这一轮的那条也撤回了（模型这一轮什么都没回）；否则只是这一轮中途说的、模型还没看到的话
+        await hook.emit("withdrawn", { text, turn: !replied });
         // 放在已经输入的内容前面（中断时取回的排队消息也在那里）
         const typed = ctx.input?.text() ?? "";
         if (text) ctx.input?.set(typed.trim() ? `${text}\n${typed}` : text);

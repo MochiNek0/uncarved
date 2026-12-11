@@ -14,7 +14,7 @@ export function dayKey(d: Date): string {
 
 /** jade 的 activity 回的东西：几个指标各自按日期分组 */
 export interface ActivityData {
-  /** 人工消息（不含插件的自动续写、提醒，含中途 steer） */
+  /** 人工消息（不含插件的自动续写、提醒，含一轮中途说的话） */
   messages: Record<string, number>;
   /** 正常完成的轮次 */
   turns: Record<string, number>;

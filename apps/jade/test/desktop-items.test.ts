@@ -202,10 +202,10 @@ describe("images in tool results", () => {
 });
 
 describe("events", () => {
-  test("a renderer can mark its line as a user message", () => {
+  test("a renderer that says its events are the user's words shows the whole line as a user message", () => {
     const renderers = {
       forTool: () => undefined,
-      forEvent: () => ({ plugin: "jade/steer", renderer: { event: "said", render: () => ({ line: "first\nsecond", as: "user" }) } }),
+      forEvent: () => ({ plugin: "jade/steer", renderer: { event: "said", as: "user", render: () => ({ line: "first\nsecond" }) } }),
     } as unknown as Renderers;
     const out: Item[] = [];
     new Items({ cwd: process.cwd(), renderers, live: false, warn: () => {}, emit: (_op, item) => out.push(item) }).event({

@@ -26,7 +26,7 @@ interface UsageSlot {
 }
 
 interface Counts {
-  /** 日期 YYYY-MM-DD → 人工消息数（含一轮中途 steer 的话） */
+  /** 日期 YYYY-MM-DD → 人工消息数（含一轮中途说的话） */
   messages: Record<string, number>;
   /** 日期 → 正常完成的轮次（turn.ended 的 reason 是 end） */
   turns: Record<string, number>;
@@ -34,6 +34,8 @@ interface Counts {
   interrupted: Record<string, number>;
   /** 用量，按（时段, 模型）合计 */
   usage: UsageSlot[];
+  /** 插件事件的类型 → 日期 → 条数：取的时候问渲染器哪些是用户说的话（旧版 jade/steer 的 said） */
+  events: Record<string, Record<string, number>>;
 }
 
 /** 缓存里一个日志文件的结果 */
@@ -47,10 +49,12 @@ export interface ActivityOptions {
   cost?: Cost;
   /** 插件自己的请求没有模型名，按当前模型定价 */
   currentModel?: () => string;
+  /** 这种插件事件记的是用户说的话（渲染器声明了 as: "user"）：算作人工消息 */
+  userEvent?: (type: string) => boolean;
 }
 
 export interface ActivityResult {
-  /** 人工消息数（不含插件的自动续写、提醒，含中途 steer） */
+  /** 人工消息数（不含插件的自动续写、提醒，含一轮中途说的话） */
   messages: Record<string, number>;
   /** 正常完成的轮次 */
   turns: Record<string, number>;
@@ -63,7 +67,7 @@ export interface ActivityResult {
 }
 
 /** 缓存的格式；改了数法时加一，旧的作废 */
-const VERSION = 8;
+const VERSION = 9;
 
 /** 本机时区的日期 YYYY-MM-DD */
 export function localDay(at: Date): string {
@@ -71,7 +75,10 @@ export function localDay(at: Date): string {
   return `${at.getFullYear()}-${p(at.getMonth() + 1)}-${p(at.getDate())}`;
 }
 
-const emptyCounts = (): Counts => ({ messages: {}, turns: {}, interrupted: {}, usage: [] });
+const emptyCounts = (): Counts => ({ messages: {}, turns: {}, interrupted: {}, usage: [], events: {} });
+
+/** 一行里事件的类型和时间：插件事件很多，只为数条数不整行解析。日志的每行按 v、id、seq、at、type 的顺序开头 */
+const HEAD = /^\{"v":\d+,"id":"[^"]*","seq":\d+,"at":"([^"]+)","type":"([^"]+)"/;
 
 function bump(days: Record<string, number>, day: string, n = 1): void {
   days[day] = (days[day] ?? 0) + n;
@@ -96,7 +103,9 @@ async function countLog(file: string): Promise<Counts> {
   const lines = createInterface({ input: createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity });
   let first = true;
   let child = false;
-  /** 正在跑的这一轮是人发起的（插件的自动续写、提醒引出的轮次不是） */
+  /** 有一轮正在跑：这时收到的消息是并进这一轮的（宪法 4.4），不开新的一轮 */
+  let open = false;
+  /** 正在跑的这一轮是人发起的，或者人中途说了话（插件的自动续写、提醒引出的轮次不是） */
   let human = false;
   /** 人发起的一轮被输出上限截断了（max_tokens）的那天：插件接着续写的轮次仍算它的；没有续写就算中断 */
   let cut: string | undefined;
@@ -115,8 +124,14 @@ async function countLog(file: string): Promise<Counts> {
         // 子 Agent 的对话什么都不计：不用往下读
         if (child) break;
       }
+      // 插件事件只数条数（不解析）；带用量的还要往下走
+      const head = HEAD.exec(line);
+      if (head && head[2]!.includes("/")) {
+        const at = new Date(head[1]!);
+        if (!Number.isNaN(at.getTime())) bump((counts.events[head[2]!] ??= {}), localDay(at));
+      }
       // 先按字面筛：绝大多数行是模型的回复和工具结果，不解析
-      if (!line.includes('"input.received"') && !line.includes('"turn.ended"') && !line.includes('"jade/steer/said"') && !line.includes('"usage"')) continue;
+      if (!line.includes('"input.received"') && !line.includes('"turn.ended"') && !line.includes('"usage"')) continue;
       let e: LogLine;
       try {
         e = JSON.parse(line) as LogLine;
@@ -133,7 +148,13 @@ async function countLog(file: string): Promise<Counts> {
         // 内核把所有 input.received 的 origin 都写成 user；真正的人工消息看内容块的 origin。
         // 空 content 是旧日志里的简写，退回事件的 origin。
         const fromUser = Array.isArray(content) && (content.length === 0 ? e.origin?.by === "user" : content.some((b) => b?.origin?.by === "user"));
-        // 内核只在空闲时收输入：一条输入就是新的一轮
+        if (fromUser) bump(counts.messages, day);
+        // 一轮进行中收到的：并进这一轮，人说了话这一轮就算人的
+        if (open) {
+          if (fromUser) human = true;
+          continue;
+        }
+        open = true;
         if (cut !== undefined && !fromUser) {
           human = true; // jade/continue 的续写：还是那个人的任务
         } else {
@@ -141,14 +162,10 @@ async function countLog(file: string): Promise<Counts> {
           human = fromUser;
         }
         cut = undefined;
-        if (fromUser) bump(counts.messages, day);
-        continue;
-      }
-      if (e.type === "jade/steer/said") {
-        bump(counts.messages, day);
         continue;
       }
       if (e.type === "turn.ended") {
+        open = false;
         // 插件自动续写、待办提醒引出的轮次不算；被截断的先记下，看下一条输入是不是续写
         if (!human) continue;
         human = false;
@@ -231,11 +248,28 @@ export async function activity(home: string, options: ActivityOptions = {}): Pro
     }
   }
 
+  const answers = new Map<string, boolean>();
+  const userEvent = (type: string): boolean => {
+    let user = answers.get(type);
+    if (user === undefined) {
+      try {
+        user = options.userEvent?.(type) === true;
+      } catch {
+        user = false;
+      }
+      answers.set(type, user);
+    }
+    return user;
+  };
   const usage: UsageSlot[] = [];
   for (const f of Object.values(next)) {
     for (const [day, n] of Object.entries(f.messages)) bump(result.messages, day, n);
     for (const [day, n] of Object.entries(f.turns)) bump(result.turns, day, n);
     for (const [day, n] of Object.entries(f.interrupted)) bump(result.interrupted, day, n);
+    for (const [type, days] of Object.entries(f.events)) {
+      if (!userEvent(type)) continue;
+      for (const [day, n] of Object.entries(days)) bump(result.messages, day, n);
+    }
     usage.push(...f.usage);
   }
 

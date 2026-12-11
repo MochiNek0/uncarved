@@ -501,7 +501,8 @@ export class Items {
         return this.#renderFailed(found.plugin, e.type, err);
       }
       if (!shown || !hasText(shown.line)) return;
-      this.#o.emit("add", { kind: "event", id, seq: e.seq, plugin, line: clean(shown.as === "user" ? shown.line : firstLine(shown.line)), ...this.#expand(id, shown.details, shown.card), ...(shown.as === "user" ? { as: "user" as const } : {}) });
+      const user = found.renderer.as === "user";
+      this.#o.emit("add", { kind: "event", id, seq: e.seq, plugin, line: clean(user ? shown.line : firstLine(shown.line)), ...this.#expand(id, shown.details, shown.card), ...(user ? { as: "user" as const } : {}) });
       return;
     }
     if (!e.type.endsWith("/notice")) return;

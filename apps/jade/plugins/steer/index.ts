@@ -1,43 +1,34 @@
-// jade/steer：在一轮的中途对模型说话。内核只在空闲时接受用户消息（一轮没完时不能再发一条），
-// 所以不走输入：前端经 steer@1 把话交过来，下一次请求模型时在 context.project 里附在最后一条消息
-// （这时是刚执行完的工具的结果）后面，并写进日志（derived），之后的投影、恢复的会话里它都在同一个位置。
-// 和 prompts@1 的 note 是同一个办法，区别是这里是用户自己说的话，所以项目层插件不能用。
+// jade/steer：在一轮的中途对模型说话。
 //
-// 这一轮没有再请求模型就结束了的（模型正在写最后一条回复时说的），话还留在这里：前端在一轮结束后用 take 取回，
-// 当作普通消息发出去。
+// 现在这件事由内核做（宪法 4.4）：一轮进行中的用户消息进内核的收件箱，在下一批工具结果之后交给模型，
+// 前端用 Session.send 的 join。这个插件只剩两件事：
+//
+// 1. 旧日志：以前一轮中途说的话不是用户输入，而是这里记进 derived 的（消息下标 → 那些话），另记一条 jade/steer/said 给前端显示。
+//    恢复这样的会话时仍要在 context.project 里把话附回原来的位置，前端仍要把 said 事件显示成用户的消息（渲染器的 as: "user"）。
+//    不再写新的。
+// 2. steer@1 留给第三方前端到 jade-api 的下一个主版本：push 转给会话的 send（join），pending、take 总是空的，subscribe 不再触发。
 
 import type { Block, Message } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
 import type { Renderers, Steer } from "@uncarved/jade-api/services";
 
 const ID = "jade/steer";
-/** derived 里：消息的下标 → 附在它后面的话 */
+/** 旧日志的 derived 里：消息的下标 → 附在它后面的话 */
 const KEY = `${ID}/said`;
 type Said = Record<string, string[]>;
 
-/** 附在用户的话前面，告诉模型这是中途说的 */
+/** 旧日志里附在用户的话前面的说明，恢复时照原样投影 */
 export const MARKER = "[The user sent the following while you were working. Take it into account from here on.]";
 
 interface Entry {
-  /** 还没交给模型的话 */
-  pending: string[];
   /** 这个会话有没有一轮正在跑 */
   running(): boolean;
+  /** 一句话并进正在跑的一轮 */
+  join(text: string): void;
 }
 
 /** 打开着的会话。模块每个进程只加载一次，进程级和会话级共用 */
 const sessions = new Map<string, Entry>();
-const watchers = new Set<() => void>();
-
-function changed(): void {
-  for (const fn of [...watchers]) {
-    try {
-      fn();
-    } catch {
-      // 订阅者的错不连累这里
-    }
-  }
-}
 
 export default definePlugin({
   process(ctx) {
@@ -51,34 +42,29 @@ export default definePlugin({
           if (typeof text !== "string" || !text.trim()) throw new Error("steer.push: text must be a non-empty string");
           const s = sessions.get(session);
           if (!s?.running()) return false;
-          s.pending.push(text);
-          changed();
+          s.join(text);
           return true;
         },
-        pending: (session) => [...(sessions.get(session)?.pending ?? [])],
-        take(session) {
+        pending: () => [],
+        take(_session) {
           user("take");
-          const taken = sessions.get(session)?.pending.splice(0) ?? [];
-          if (taken.length > 0) changed();
-          return taken;
+          return [];
         },
         subscribe(fn) {
           if (typeof fn !== "function") throw new Error("steer.subscribe: fn must be a function");
-          watchers.add(fn);
-          const off = () => void watchers.delete(fn);
-          caller.onDispose(off);
-          return off;
+          return () => {};
         },
       };
     });
 
-    // 交给模型的那一刻在对话里显示出来，和用户发的消息一个样子；恢复的会话重新显示时也在原来的位置
+    // 旧日志里的 said 事件：用户说的话，前端和用户发的消息一个样子，在原来的位置
     ctx.service<Renderers>("renderers@1")?.event({
       event: "said",
+      as: "user",
       render(data) {
         const text = (data as { text?: unknown } | null)?.text;
         if (typeof text !== "string") return undefined;
-        return { line: text, as: "user" };
+        return { line: text };
       },
     });
   },
@@ -86,7 +72,6 @@ export default definePlugin({
   async session(ctx) {
     const id = ctx.session.id;
     const entry: Entry = {
-      pending: [],
       running() {
         try {
           const phase = ctx.session.phase();
@@ -96,34 +81,26 @@ export default definePlugin({
           return false;
         }
       },
+      join(text) {
+        // 不等：调用方可能就在这一轮里（例如工具执行中）
+        const content: Block[] = [{ kind: "text", text, origin: { by: "user" }, trust: "trusted" }];
+        void ctx.session.send({ kind: "message", content }, { join: true }).catch((e) => ctx.report(`could not pass on what was said mid-turn: ${e instanceof Error ? e.message : String(e)}`));
+      },
     };
     sessions.set(id, entry);
     await ctx.effect(() => () => {
       if (sessions.get(id) === entry) sessions.delete(id);
-      if (entry.pending.length > 0) changed();
     });
 
+    // 旧日志：derived 里记着的话附回它们原来的位置。新会话里没有这一项，什么都不做
     ctx.kernel.hook({
       kind: "transform",
       point: "context.project",
       // 排在压缩之类改动消息列表的 hook 前面：下标按日志里的消息算
       order: -39,
-      fn: async (messages, hook) => {
-        let said = (hook.derived[KEY] as Said | undefined) ?? {};
-        if (entry.pending.length > 0 && messages.at(-1)?.role === "user") {
-          const texts = entry.pending.splice(0);
-          const at = String(messages.length - 1);
-          said = { ...said, [at]: [...(said[at] ?? []), ...texts] };
-          try {
-            // 先落盘再用（I-5）；事件给前端显示
-            await hook.record(KEY, said);
-            for (const text of texts) await hook.emit("said", { text, as: "user" });
-          } catch (e) {
-            entry.pending.unshift(...texts);
-            throw e;
-          }
-          changed();
-        }
+      fn: (messages, hook) => {
+        const said = hook.derived[KEY] as Said | undefined;
+        if (!said) return messages;
         return messages.map((m, i): Message => {
           const texts = said[i];
           if (!texts?.length || m.role !== "user") return m;

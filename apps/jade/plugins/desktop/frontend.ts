@@ -12,7 +12,7 @@ import type { Frontend, OpenOptions, Session, SessionManager, StartedSession, Te
 import { errorText, type ImageInput, InputController } from "@uncarved/jade-api/frontend";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
 import { diffLines, diffStats, unifiedPatch } from "@uncarved/jade-api/diff";
-import type { CardBlock, Commands, Completions, Cost, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Settings, Steer, Undo, Withdraw } from "@uncarved/jade-api/services";
+import type { CardBlock, Commands, Completions, Cost, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Settings, Undo, Withdraw } from "@uncarved/jade-api/services";
 import type { Jade } from "@uncarved/jade-api";
 import { activity } from "./activity.ts";
 import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, withThumbs } from "./items.ts";
@@ -95,7 +95,6 @@ export interface DesktopServices {
   completions?: Completions;
   keys?: Keys;
   index?: SessionIndex;
-  steer?: Steer;
   withdraw?: Withdraw;
   /** 同 modes：取的时候再取，desktop 的 process() 里还拿不到 */
   undo?: () => Undo | undefined;
@@ -210,7 +209,15 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     process.stderr.write("jade: this jade cannot run several sessions at once\n");
     return 1;
   }
-  const { cwd, home, ui, children, commands, renderers, completions, keys, index, steer, withdraw } = services;
+  const { cwd, home, ui, children, commands, renderers, completions, keys, index, withdraw } = services;
+  /** 渲染器说这种插件事件是用户说的话（as: "user"，例如旧版 jade/steer 的 said）：轨迹里是 User */
+  const userEvent = (type: string): boolean => {
+    try {
+      return renderers.forEvent(type)?.renderer.as === "user";
+    } catch {
+      return false;
+    }
+  };
   const models = services.models?.();
   const modes = services.modes?.();
   const undo = services.undo?.();
@@ -608,7 +615,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     };
     tab.input = new InputController({
       commands,
-      ...(steer ? { steer } : {}),
       ...(withdraw ? { withdraw } : {}),
       // 命令弹的对话框属于这个标签页现在的会话（/clear 之后是新的那个）
       ui: ui.forCaller({
@@ -719,7 +725,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           ...(branch ? { branch } : {}),
           ...(current ? { model: modelInfo(current) } : {}),
           ...(modes ? { mode: modes.current() } : {}),
-          services: { sessions: index !== undefined, steer: steer !== undefined, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined && opts.sessions.canDelete?.() !== false, models: models?.saveService !== undefined, activity: true, plugins: services.jade !== undefined },
+          services: { sessions: index !== undefined, steer: true, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined && opts.sessions.canDelete?.() !== false, models: models?.saveService !== undefined, activity: true, plugins: services.jade !== undefined },
         };
       }
 
@@ -737,7 +743,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       }
       // 空白页的方块图：每天的人工消息、完成的轮次、Token 和估算费用（全部目录的）
       case "activity":
-        return await activity(home, { cost: services.cost?.(), currentModel: () => models?.current()?.model ?? "" });
+        return await activity(home, { cost: services.cost?.(), currentModel: () => models?.current()?.model ?? "", userEvent });
       // 设置里的"插件"页：每个插件的状态，登记了设置（settings@1）的带上它的设置
       case "plugins/list":
         return { plugins: await pluginList() };
@@ -847,7 +853,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           const early: LogEvent[] = (feed.traceEarly = []);
           try {
             const events = await src.history();
-            const t = traceOf(events);
+            const t = traceOf(events, userEvent);
             const last = events.at(-1)?.seq ?? -1;
             for (const e of early) if (e.seq > last) t.add(e);
             feed.trace = t;
@@ -861,7 +867,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       case "trace/details": {
         const src = sourceOf(p);
         const id = str(p, "id");
-        const found = src.feed.trace?.details(id) ?? traceOf(await src.history()).details(id);
+        const found = src.feed.trace?.details(id) ?? traceOf(await src.history(), userEvent).details(id);
         if (found === undefined) throw new RpcFailure(NO_DETAILS, `no step ${id}`);
         return found;
       }

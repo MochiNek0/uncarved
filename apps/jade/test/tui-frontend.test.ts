@@ -182,7 +182,12 @@ test("@ completes a file path, and sending it attaches the file's content", asyn
 });
 
 test("↑ takes queued messages back into the input; esc twice interrupts and moves them back too", async () => {
-  const { start } = await setup();
+  const { home, start } = await setup();
+  // 模型工作时打的消息会并进这一轮；要排队，前面得先排着一条命令。/note <文字> 把文字作为消息发给模型
+  const note = path.join(home, "plugins", "note");
+  await mkdir(note, { recursive: true });
+  await writeFile(path.join(note, "plugin.json"), JSON.stringify({ id: "test/note", version: "1.0.0", api: "^1", entry: "index.mjs", requires: ["commands@1"] }));
+  await writeFile(path.join(note, "index.mjs"), `export default { process(ctx) { ctx.require("commands@1").register({ name: "note", description: "send a note", run: (args) => ({ prompt: args }) }); } };`);
   let release!: () => void;
   g.__hold = new Promise((r) => (release = r));
   g.__script = [
@@ -202,13 +207,15 @@ test("↑ takes queued messages back into the input; esc twice interrupts and mo
 
     await t.type("first\r");
     await until(() => g.__requests!.length === 1);
+    await t.type("/note\r");
     await t.type("second\r");
-    await until(() => t.output().includes("queued: second"));
+    await until(() => t.output().includes("second") && t.output().includes("queued:"));
     expect(t.output()).toContain("↑ to edit queued messages");
 
-    // ↑ 取回来改，不打断正在跑的一轮
+    // ↑ 取回来改，不打断正在跑的一轮：两条一行一条放回输入框，合起来是 /note second edited
     await t.type("\x1b[A");
-    await t.type(" edited");
+    await t.type("\x7f".repeat("second".length + 1));
+    await t.type(" second edited");
     release();
     await until(() => t.output().includes("first answer"));
     expect(g.__requests!.length).toBe(1);
@@ -220,13 +227,13 @@ test("↑ takes queued messages back into the input; esc twice interrupts and mo
     g.__hold = new Promise(() => {});
     await t.type("third\r");
     await until(() => g.__requests!.length === 3);
-    await t.type("fourth\r");
-    await until(() => t.output().includes("queued: fourth"));
+    await t.type("/note fourth\r");
+    await until(() => t.output().includes("queued: /note fourth"));
     await t.type("\x1b");
     await until(() => t.output().includes("press esc again to edit it"));
     await t.type("\x1b");
     await until(() => t.output().includes("moved 1 queued message back to the input"));
-    await until(() => t.output().includes("› fourth"));
+    await until(() => t.output().includes("› /note fourth"));
     await sleep(300);
     expect(g.__requests!.length).toBe(3);
 
@@ -258,15 +265,16 @@ test("a message typed while the agent works reaches the model with the next requ
     await t.type("look around\r");
     await until(() => g.__requests!.length === 1);
     await t.type("and count the files\r");
-    await until(() => t.output().includes("queued: and count the files"));
+    // 马上作为用户的消息显示，不在排队的列表里
+    await until(() => t.output().includes("› and count the files"));
+    expect(t.output()).not.toContain("queued: and count the files");
     release();
     await until(() => t.output().includes("both done"));
-    // 同一轮的第二次请求里就有这句话，排在工具结果后面；没有另起一轮
+    // 同一轮的第二次请求里就有这句话，单独一条排在工具结果后面；没有另起一轮
     expect(g.__requests!.length).toBe(2);
-    const last = g.__requests![1]!.messages.at(-1)!;
-    expect(last.content[0]!.kind).toBe("tool_result");
-    expect(last.content.at(-1)!.text).toBe("and count the files");
-    expect(t.output()).toContain("› and count the files");
+    const messages = g.__requests![1]!.messages;
+    expect(messages.at(-2)!.content[0]!.kind).toBe("tool_result");
+    expect(messages.at(-1)!.content.map((b) => b.text)).toEqual(["and count the files"]);
     expect(t.output()).not.toContain("(sent while working)");
     await sleep(200);
     expect(g.__requests!.length).toBe(2);

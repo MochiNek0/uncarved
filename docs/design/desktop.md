@@ -57,7 +57,7 @@
   "cwd": "D:\\work\\proj", "home": "C:\\Users\\me\\.jade",
   "branch": "main",                    // 不在仓库里没有
   "model": { "kind": "anthropic", "model": "claude-...", "contextWindow": 200000 },  // models@1 的 current()，没配时没有
-  "services": { "sessions": true, "steer": true, "withdraw": true, "completions": true, "undo": true, "modes": true }  // 可选服务有没有，外壳据此显示功能
+  "services": { "sessions": true, "steer": true, "withdraw": true, "completions": true, "undo": true, "modes": true }  // 可选服务有没有，外壳据此显示功能（steer 现在总是 true：工作中发的消息并进这一轮，宪法 4.4）
 }
 ```
 
@@ -118,7 +118,7 @@ type Block =
 type FileChange = { path: string; status: "added" | "modified" | "deleted"; added: number; removed: number }
 ```
 
-- **块从哪来：** `renderers@1` 的 `ToolRenderer.result` 和 `EventRenderer.render` 的返回值加一个可选的 `card?: Block[]`（jade-api 加可选字段，升小版本）。终端界面不看 `card`，照旧用 `line` 和 `details`；只给了 `details` 的渲染器在窗口里是一个 `text` 块，所以没改的插件照样能显示。`EventRenderer.render` 还可以返回 `as: "user"`，让桌面版把 `line` 画成用户气泡，并且不收进过程组（`jade/steer` 用它显示工作中发给模型的消息）。
+- **块从哪来：** `renderers@1` 的 `ToolRenderer.result` 和 `EventRenderer.render` 的返回值加一个可选的 `card?: Block[]`（jade-api 加可选字段，升小版本）。终端界面不看 `card`，照旧用 `line` 和 `details`；只给了 `details` 的渲染器在窗口里是一个 `text` 块，所以没改的插件照样能显示。`EventRenderer` 还可以在注册时声明 `as: "user"`（这种事件记的是用户说的话）：桌面版把 `line` 画成用户气泡、不收进过程组，轨迹里是 User，活跃度算消息。项目层插件的这个声明不算数（`jade/renderers`）。现在只有旧版 `jade/steer` 记下的 `said` 事件用它；工作中发的消息本身是 `input.received`，不用任何标记（宪法 4.4，`mid-turn-input.md`）。
 - **内置插件给的块：** 写文件的工具（`write_file`、`edit` 一类）给 `diff`（`before` 已经有了）；`bash` 一类给 `terminal`；`read` 给 `code`；`grep`、`glob` 给 `files` 或 `code`；`web_fetch` 给 `markdown`；computer use 的截图给 `image`；`todo` 给 `table` 或 `markdown`。这些是改各插件的渲染器，不改工具。
 - **大小：** 一项的 `card` 序列化后超过 16 KB 时，jade 这一侧从后往前把块换成 `omitted: true`，并标 `more: true`。`terminal` 的输出只留最后 200 行，完整的经 `item/details`。
 - **卡片默认折叠**成标题行，正在运行、出错、等审批的展开；"详细"开关（外壳的设置）让所有卡片默认展开。
@@ -144,15 +144,15 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
-| `session/submit` | `{ session, text, images?: [{ data, mediaType }] }` | `{ as: "command" \| "steer" \| "queued" \| "sent" }` | 和终端里按回车一样：简写（`!`）、斜杠命令、运行中交给 `steer@1`、否则排队。马上返回，过程看通知。`images` 是粘贴或拖进来的图片（base64），作为消息里的图片块发给模型；模型看不了图（`models@1` 的 `vision` 是 false）或者这一行是命令时回 1004 |
+| `session/submit` | `{ session, text, images?: [{ data, mediaType }] }` | `{ as: "command" \| "joined" \| "queued" \| "sent" }` | 和终端里按回车一样：简写（`!`）、斜杠命令、模型工作时并进这一轮（`Session.send` 的 `join`：先进内核的收件箱，在下一批工具结果之后交给模型；正在跑命令、前面有排着的时候照旧排队）、否则发出。马上返回，过程看通知。`images` 是粘贴或拖进来的图片（base64），作为消息里的图片块发给模型；模型看不了图（`models@1` 的 `vision` 是 false）或者这一行是命令时回 1004 |
 | `session/abort` | `{ session }` | `{}` | 同终端里的 esc：中止命令、交给 `withdraw@1`（被撤回的文字经 `draft/set` 放回输入框）、中止这一轮。第二次（3 s 内）把排队的消息放回输入框 |
 | `session/unqueue` | `{ session }` | `{}` | 排队的消息放回输入框（`draft/set`） |
 | `draft/changed` | `{ session, text }`（通知） | — | 输入框变了，节流 200 ms。`Draft.text()` 是同步的，jade 这一侧只能读这份副本 |
 
-- **附件：** 图片走 `images`；拖进来的文件（不是图片）外壳在输入框里插入 `@路径`，由 `jade/mentions` 照常处理，协议不另加。`InputController.submit` 要加一个可选的图片参数，排队和 steer 的消息也带着图片（jade-api 加可选参数）。
+- **附件：** 图片走 `images`；拖进来的文件（不是图片）外壳在输入框里插入 `@路径`，由 `jade/mentions` 照常处理，协议不另加。`InputController.submit` 要加一个可选的图片参数，排队和并进这一轮的消息也带着图片（jade-api 加可选参数）。
 - **@ 引用：** 输入框里打 `@` 用 `completions/candidates` 补全路径，和终端一样。
 
-"排队、steer、简写、命令、esc"这段逻辑在 `@uncarved/jade-api/frontend` 的 `InputController` 里（原来写在 `tui/frontend.ts` 的 `run` 里），tui 和 desktop 共用。放在 jade-api 而不是某个插件里，是因为内置插件之间不能互相 import（`test/boundaries.test.ts`），第三方前端也能用同一份。前端只实现 `InputView`（怎么显示忙、排队的消息、提示、命令的输出、输入框）。
+"排队、并进这一轮、简写、命令、esc"这段逻辑在 `@uncarved/jade-api/frontend` 的 `InputController` 里（原来写在 `tui/frontend.ts` 的 `run` 里），tui 和 desktop 共用。放在 jade-api 而不是某个插件里，是因为内置插件之间不能互相 import（`test/boundaries.test.ts`），第三方前端也能用同一份。前端只实现 `InputView`（怎么显示忙、排队的消息、提示、命令的输出、输入框）。
 
 ### 5.3 命令、补全、键、模型
 
@@ -216,7 +216,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `session/trace` | `{ session }` | `{ steps: Step[], more: boolean }` | 整个会话的轨迹，最多最近的 5000 步（`more` 说前面还有）；之后的经 `trace` 通知来 |
 | `trace/details` | `{ session, id }` | `{ input?, output? }` | 一步完整的输入、输出（每段最多 200 KB）；没有这一步回 1003 |
 
-`Step` 是 `{ id, seq, turn, kind, at, end?, title, preview?, state?, parent?, model?, usage?, stopReason?, decidedBy?, child? }`（`apps/jade/plugins/desktop/trace.ts`）。`kind` 是 input、request、system、thinking、text、tool、event、turn、session；回复里的块、工具调用和 system 的 `parent` 是那次请求。工具的用时从放行（或用户批准）算起，等审批的时间不算。system 是这次请求发出的系统提示词，只在第一次和变了时有（同对话里的 `system` 项，4.2）：预览是段数和字数，或者加了、去掉了哪个插件的段落（"+ jade/modes"）；`trace/details` 的 `input` 是整份，`output` 是和上一次比加了、去掉了的段落。和对话项一样从日志里的 `derived.recorded`（4.2）算，重启、恢复后仍在。插件事件的 `data` 带 `as: "user"` 时，轨迹按 `User` 输入步骤显示，不显示插件事件类型；`jade/steer` 用它表示工作中发给模型的消息。
+`Step` 是 `{ id, seq, turn, kind, at, end?, title, preview?, state?, parent?, model?, usage?, stopReason?, decidedBy?, child? }`（`apps/jade/plugins/desktop/trace.ts`）。`kind` 是 input、request、system、thinking、text、tool、event、turn、session；回复里的块、工具调用和 system 的 `parent` 是那次请求。工具的用时从放行（或用户批准）算起，等审批的时间不算。system 是这次请求发出的系统提示词，只在第一次和变了时有（同对话里的 `system` 项，4.2）：预览是段数和字数，或者加了、去掉了哪个插件的段落（"+ jade/modes"）；`trace/details` 的 `input` 是整份，`output` 是和上一次比加了、去掉了的段落。和对话项一样从日志里的 `derived.recorded`（4.2）算，重启、恢复后仍在。一轮进行中收到的消息（宪法 4.4）是这一轮里的 `User` 步骤，不开新的一轮（`turn` 不加）。渲染器声明了 `as: "user"` 的插件事件（旧版 `jade/steer` 的 `said`）也按 `User` 输入步骤显示，不显示插件事件类型；事件 `data` 里自己写的 `as` 不算。
 
 ## 6. jade → 外壳的通知
 
@@ -229,7 +229,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `delta` | `{ session, kind: "text" \| "thinking", text }` | 流式输出。jade 这一侧攒 30 ms 发一次；模型回复完整后以 `item/add` 的 assistant 为准，外壳丢掉攒的增量。`reset` 时发 `{ kind: "reset" }` |
 | `progress` | `{ session, toolUseId, line?: Text }` | `renderer.progress` 算出的一行；`line` 没有就是去掉 |
 | `command/progress` | `{ session, text?: Text }` | 命令运行中的临时显示（`CommandContext.progress`） |
-| `session/phase` | `{ session, busy?: "Working" \| "Running" \| "Interrupting", queued: string[] }` | 忙不忙、等着发的消息（steer 的在前） |
+| `session/phase` | `{ session, busy?: "Working" \| "Running" \| "Interrupting", queued: string[] }` | 忙不忙、排着队等正在做的事做完再发的消息（并进这一轮的不在这里：它们已经是对话里的用户消息） |
 | `status` | `{ session, plugin, segment?: StatusSegment }` | 状态栏上插件的一段；没有就是去掉 |
 | `usage` | `{ session, context?, speed?, cache?, spent?: { input: number, output: number } }` | 状态栏的用量：最近上下文、输出速度、缓存命中率、本会话累计输入输出；没带的部分不变。恢复会话时从日志重算后先发一次 |
 | `panel` | `{ session, plugin, text?: Text }` | 输入框上方插件的一块 |
@@ -333,7 +333,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **原图不记在内存里：** 有图片的项总是 `more: true`，`item/details` 从日志重新算这一项，`card` 里的 `image` 块带原图的 data URL（不截）。
 - **`line: null`：** 渲染器返回 `{ line: null, card }` 时不显示结果行（同返回 `null`），只是桌面版有卡片。`todo_write` 就是这样：终端里结果照旧隐藏。
 - **`workspaces/list`** 用 `sessions@1` 新加的可选方法 `all()`（按目录分组，最近用过的目录在前；日志已经被清理的会话不列），每组的 `cwd` 取最近那个会话记的写法。没有 `all()` 时回 `-32601`。
-- **图片（`session/submit` 的 `images`）：** `mediaType` 只收 png、jpeg、gif、webp；`text` 可以是空的。带图片的消息不交给 `steer@1`（它只收文字），运行中时排队，带着图片发；`takeBack`（esc 两次、`session/unqueue`）只能把文字放回输入框，图片丢掉。这一行是命令（包括简写）时 `InputController.submit` 抛错，回 1004；`models@1` 的 `vision` 不是 true 时也回 1004。`user` 项带上图片的缩略图（`card` 里的 `image` 块，同工具结果），原图经 `item/details`。
+- **图片（`session/submit` 的 `images`）：** `mediaType` 只收 png、jpeg、gif、webp；`text` 可以是空的。带图片的消息和文字一样，模型工作时并进这一轮；`takeBack`（esc 两次、`session/unqueue`）只能把文字放回输入框，图片丢掉。这一行是命令（包括简写）时 `InputController.submit` 抛错，回 1004；`models@1` 的 `vision` 不是 true 时也回 1004。`user` 项带上图片的缩略图（`card` 里的 `image` 块，同工具结果），原图经 `item/details`。
 - **模式是整个进程的，不是按会话：** `jade/modes` 把模式记在 `approval@1` 上，一个进程只有一个。所以 `mode/list`、`mode/set` 不用 `session`（给了也不看），`mode` 通知是 `{ mode }`，不带 `session`；`initialize` 的结果带 `mode`，`services.modes` 说有没有。`modes@1` 在 `run()` 开始时才取：`jade/desktop` → `jade/modes` → `approval@1` → `jade/desktop` 的 `ui@1` 经可选依赖成环，环在 desktop 这里断开，它的 `process()` 里还拿不到。
 - **`model/options`** 回 `{ current?, saved, available }`，`current` 是模型名；`saved()` 不支持时是空的，`list()` 出错时也是空的。**`model/use`** 就是在那个标签页里提交 `/model <name>`（会回显成一个 `print` 项），没有 `/model` 命令时回 `-32601`。
 - **`session/attention`** 按会话数着还没回答的 `ui/select`、`ui/input`：从 0 变 1 时发 `waiting: true`，回到 0 时发 `waiting: false`（答了、取消了、被撤回都算）。不属于任何会话的问题不发。

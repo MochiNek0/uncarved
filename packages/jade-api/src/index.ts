@@ -179,9 +179,11 @@ export interface SessionControl {
    * session() 里也可以调用：排着队，等会话建好（全部插件加入之后）再开始，所以不要在 session() 里 await 它；会话没能打开时 reject。
    *
    * `kind: "approval"` 是对等待人工审批的调用的回答，属于正在跑的这一轮，不排队：内核停下来等审批时交给它，
-   * 内核接着跑到再次停下（下一个审批，或这一轮结束）时 resolve。没有在跑的一轮、或没有这个待批的调用时 reject
+   * 内核接着跑到再次停下（下一个审批，或这一轮结束）时 resolve。没有在跑的一轮、或没有这个待批的调用时 reject。
+   *
+   * `join`：见 SendOptions。只有替用户说话的插件（例如 jade/steer 转交前端的话）才该用
    */
-  send(input: UserInput): Promise<void>;
+  send(input: UserInput, options?: SendOptions): Promise<void>;
   /**
    * 中止正在跑的这一轮（例如用户在别处喊停）；空闲时什么都不做。项目层插件不能用。
    * 在子会话里调用时顶层会话这一轮也中止：用户要停的是整件事
@@ -301,15 +303,25 @@ export interface Draft {
 
 // ---------- 核心消费的服务契约（3.4） ----------
 
+/** Session.send、SessionControl.send 的选项 */
+export interface SendOptions {
+  /**
+   * 一条消息（`kind: "message"`）在一轮正在跑时并进这一轮（uncarved 宪法 4.4：先进内核的收件箱，
+   * 在下一批工具结果之后交给模型；模型正要结束时接着这一轮），而不是排到这一轮之后。
+   * 并进去了的话，消息落盘就 resolve；没有在跑的一轮时和不带它一样。用户在模型工作时说的话用它
+   */
+  join?: boolean;
+}
+
 /** 前端拿到的会话 */
 export interface Session {
   readonly id: string;
   readonly state: State;
   /**
    * 发一条输入；正在跑时排队。这一轮跑完时 resolve（之后的 afterTurn 不等）。内核停下来等人工审批时这一轮还没完。
-   * `kind: "approval"`（审批的回答）不排队，交给正在等的这一轮
+   * `kind: "approval"`（审批的回答）不排队，交给正在等的这一轮。`join` 见 SendOptions
    */
-  send(input: UserInput): Promise<void>;
+  send(input: UserInput, options?: SendOptions): Promise<void>;
   /** 排队的输入和 afterTurn 全部处理完时 resolve */
   idle(): Promise<void>;
   /** 继续日志里没做完的工作（崩溃、重启后） */

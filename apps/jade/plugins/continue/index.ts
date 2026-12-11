@@ -25,6 +25,8 @@ export default definePlugin({
     let count = 0;
     /** 我们发出、还没收到的续写；收到它不算用户的新输入 */
     let pending: Block | undefined;
+    /** 有一轮正在跑：这时收到的消息是并进这一轮的（宪法 4.4），不是新的输入 */
+    let open = false;
 
     const note = (): Block => ({ kind: "text", text: `[Note from jade] ${CONTINUE_NOTE}`, origin: { by: "plugin", id: ctx.plugin }, trust: "trusted" });
 
@@ -35,13 +37,15 @@ export default definePlugin({
         if (e.type === "input.received") {
           const input = e.data as UserInput;
           // 用户（或别的插件替用户）发的新消息：重新计数。/retry、审批不算新输入
-          if (input.kind !== "message") return;
+          if (input.kind !== "message" || open) return;
+          open = true;
           const ours = pending !== undefined && input.content.length === 1 && input.content[0]!.kind === "text" && input.content[0]!.origin.by === "plugin" && input.content[0]!.origin.id === ctx.plugin;
           if (ours) pending = undefined;
           else count = 0;
           return;
         }
         if (e.type !== "turn.ended") return;
+        open = false;
         if ((e.data as { reason?: unknown }).reason !== "max_tokens" || count >= max) return;
         count++;
         const n = count;

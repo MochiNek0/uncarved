@@ -7,9 +7,11 @@ import { JsonlLogStore } from "@uncarved/store-jsonl";
 import {
   checkCompat,
   readAll,
+  rebuild,
   definePlugin as kernelPlugin,
   InvalidTransition,
   Runtime,
+  RuntimeBusy,
   type GateResult,
   type Layer,
   type LocalHookSpec,
@@ -33,6 +35,7 @@ import {
   type PluginModule,
   type PluginSource,
   type Secrets,
+  type SendOptions,
   type ChildSession,
   type Session,
   type SessionContext,
@@ -246,9 +249,10 @@ class LiveSession implements Session {
     return this.rt.state;
   }
 
-  send(input: UserInput): Promise<void> {
+  send(input: UserInput, options?: SendOptions): Promise<void> {
     // 对插件变化的确认不开始一轮（内核只记录结果）
     if (input.kind === "plugins") return this.#enqueue(() => this.rt.send(input));
+    if (input.kind === "message" && options?.join) return this.#join(input);
     if (input.kind !== "approval") return this.#enqueue(() => this.#drive(() => this.rt.send(input)));
     // 审批的回答属于正在跑的这一轮，不排到它后面
     if (this.#left) return Promise.reject(this.#left);
@@ -257,6 +261,30 @@ class LiveSession implements Session {
     return new Promise((resolve, reject) => {
       this.#answers.push({ input, resolve, reject });
       turn.wake?.();
+    });
+  }
+
+  /**
+   * 一条消息并进正在跑的一轮（宪法 4.4）：落盘就返回。没有在跑的一轮时和普通的 send 一样排队。
+   * 停在等审批时内核没有在驱动，交给 #drive 的循环去送（和审批的回答同一条路），不和它的 endTurn、send 撞上
+   */
+  #join(input: UserInput): Promise<void> {
+    if (this.#left) return Promise.reject(this.#left);
+    const turn = this.#turn;
+    const phase = this.#attached ? this.rt.phase : "new";
+    const later = () => this.#enqueue(() => this.#drive(() => this.rt.send(input)));
+    // 内核已经回到空闲（这一轮刚结束，afterTurn 还在跑）：直接 send 会在队列之外开始一轮
+    if (!turn || phase === "new" || phase === "idle" || phase === "ended") return later();
+    if (phase === "awaiting") {
+      return new Promise((resolve, reject) => {
+        this.#answers.push({ input, resolve, reject });
+        turn.wake?.();
+      });
+    }
+    // 内核在驱动这一轮：只记进日志，不另起驱动。刚好碰上它在开始或收尾（RuntimeBusy）时排到后面
+    return this.rt.send(input).catch((e) => {
+      if (e instanceof RuntimeBusy) return later();
+      throw e;
     });
   }
 
@@ -297,7 +325,11 @@ class LiveSession implements Session {
       }
     } finally {
       this.#turn = undefined;
-      for (const a of this.#answers.splice(0)) a.reject(new Error(`session ${this.id}: the turn ended before this approval was used`));
+      for (const a of this.#answers.splice(0)) {
+        // 等审批时并进来、还没送到的消息不丢：排到后面，作为下一轮发
+        if (a.input.kind === "message") void this.#enqueue(() => this.#drive(() => this.rt.send(a.input))).then(a.resolve, a.reject);
+        else a.reject(new Error(`session ${this.id}: the turn ended before this approval was used`));
+      }
     }
   }
 
@@ -565,7 +597,7 @@ export class Sessions implements SessionManager {
       get state() {
         return s.state;
       },
-      send: (input) => s.send(input),
+      send: (input, options) => s.send(input, options),
       idle: () => s.idle(),
       recover: () => s.recover(),
       abort: (reason) => s.abort(reason),
@@ -975,10 +1007,10 @@ export class Sessions implements SessionManager {
           if (scope.closed) throw new StaleContext(id);
           s.afterTurn(fn, owner);
         },
-        send: (input) => {
+        send: (input, options) => {
           if (scope.closed) throw new StaleContext(id);
           if (layer === "project") throw new Error(`plugin ${id}: project plugins cannot send input on the user's behalf`);
-          return s.send(input);
+          return s.send(input, options);
         },
         abort: (reason) => {
           if (scope.closed) throw new StaleContext(id);
@@ -1429,8 +1461,9 @@ async function depthOf(store: LogStore, sessionId: string): Promise<number> {
 }
 
 /**
- * 把 from 的日志里 seq 小于 before 的事件写成新会话 to 的日志（OpenOptions.fork）。before 要是一条消息输入的 seq：
- * 这样复制出的会话停在一轮结束之后、下一条消息之前，恢复时没有没做完的一轮
+ * 把 from 的日志里 seq 小于 before 的事件写成新会话 to 的日志（OpenOptions.fork）。before 要是会话空闲时收到的一条消息输入的 seq：
+ * 这样复制出的会话停在一轮结束之后、下一条消息之前，恢复时没有没做完的一轮。
+ * 一轮进行中收到的消息（宪法 4.4）不行：从它前面切开，新会话停在一轮中间
  */
 async function copyLog(store: LogStore, from: string, before: number, to: string): Promise<void> {
   const events = await readAll(store, from);
@@ -1438,5 +1471,7 @@ async function copyLog(store: LogStore, from: string, before: number, to: string
   if (!at || at.type !== "input.received" || (at.data as UserInput).kind !== "message") {
     throw new Error(`sessions.open: seq ${before} of session ${from} is not a message from the user`);
   }
-  await store.append(to, events.filter((e) => e.seq < before));
+  const kept = events.filter((e) => e.seq < before);
+  if (rebuild(from, kept).phase !== "idle") throw new Error(`sessions.open: seq ${before} of session ${from} was sent while a turn was running; fork from a message that started a turn`);
+  await store.append(to, kept);
 }

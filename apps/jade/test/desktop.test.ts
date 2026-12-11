@@ -509,12 +509,15 @@ describe("jade --desktop", () => {
         line("session.started", { plugins: [] }),
         line("input.received", { kind: "message", content: [text("user")] }),
         line("input.received", { kind: "approval" }),
+        // 一轮进行中说的话（宪法 4.4）：算消息，不开新的一轮
+        line("input.received", { kind: "message", content: [text("user")] }),
         line("turn.ended", { reason: "end" }),
         // 插件自己发的说明（自动续写、待办提醒）：不是人说的话，引出的轮次也不算完成轮次
         line("input.received", { kind: "message", content: [text("plugin")] }),
         line("turn.ended", { reason: "end" }),
         line("input.received", { kind: "message", content: [text("user")] }),
-        line("jade/steer/said", { text: "also check this", as: "user" }, { by: "plugin", id: "jade/steer" }),
+        // 旧版 jade/steer 记的话：它的渲染器说这是用户说的，算消息
+        line("jade/steer/said", { text: "also check this" }, { by: "plugin", id: "jade/steer" }),
         line("turn.ended", { reason: "aborted" }),
         // 被输出上限截断、jade/continue 接着续写：还是同一个任务，续写完算一个完成的轮次
         line("input.received", { kind: "message", content: [text("user")] }),
@@ -538,7 +541,7 @@ describe("jade --desktop", () => {
     };
     const old = day(at);
     const result = await d.call("activity");
-    expect(result.messages).toEqual({ [old]: 5 });
+    expect(result.messages).toEqual({ [old]: 6 });
     expect(result.turns).toEqual({ [old]: 2 });
     expect(result.interrupted).toEqual({ [old]: 2 });
     expect(result.tokens).toEqual({ [old]: 1_500_000 });
@@ -550,7 +553,7 @@ describe("jade --desktop", () => {
     await d.turnEnded(s, 2);
     const today = day(new Date().toISOString());
     const again = await d.call("activity");
-    expect(again.messages).toEqual({ [old]: 5, [today]: 2 });
+    expect(again.messages).toEqual({ [old]: 6, [today]: 2 });
     expect(again.turns).toEqual({ [old]: 2, [today]: 2 });
     // 结果按文件记在缓存里；用量按（半小时, 模型）合计，不是一条请求一条
     const cached = JSON.parse(await readFile(path.join(d.home, "cache", "desktop-activity.json"), "utf8"));

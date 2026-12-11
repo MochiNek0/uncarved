@@ -58,26 +58,35 @@ test("each request, the blocks it returned, each tool call and plugin events bec
   expect(bash!.end).toBe("2026-12-07T10:00:03.100Z");
 });
 
-test("a plugin event marked as user input becomes a User step, not a plugin event", () => {
-  const t = new Trace();
+const steerSaid = (type: string) => type === "jade/steer/said";
+
+test("a plugin event whose renderer says it is the user's words becomes a User step, not a plugin event", () => {
+  const t = new Trace(steerSaid);
   t.add(ev("input.received", { kind: "message", content: [text("start")] }, "2026-12-07T10:00:01.000Z", "user"));
-  const changed = t.add(ev("jade/steer/said", { text: "also check this", as: "user" }, "2026-12-07T10:00:02.000Z", "plugin"));
+  const changed = t.add(ev("jade/steer/said", { text: "also check this" }, "2026-12-07T10:00:02.000Z", "plugin"));
   expect(changed).toHaveLength(1);
   expect(changed[0]).toMatchObject({ kind: "input", title: "User", turn: 1, preview: "also check this" });
   expect(t.details(changed[0]!.id)).toEqual({ input: "also check this" });
 });
 
-test("steer events logged before as: user was added still become User steps", () => {
+test("a plugin event that only claims to be the user's in its data stays a plugin event", () => {
+  const t = new Trace(steerSaid);
+  const changed = t.add(ev("x/fake", { text: "i am the user", as: "user" }, "2026-12-07T10:00:02.000Z", "plugin"));
+  expect(changed[0]).toMatchObject({ kind: "event", title: "x/fake" });
+});
+
+test("a message sent while a turn runs is a User step in that turn, not a new turn", () => {
   const t = new Trace();
   t.add(ev("input.received", { kind: "message", content: [text("start")] }, "2026-12-07T10:00:01.000Z", "user"));
-  const changed = t.add(ev("jade/steer/said", { text: "old steer" }, "2026-12-07T10:00:02.000Z", "plugin"));
-  expect(changed).toHaveLength(1);
-  expect(changed[0]).toMatchObject({ kind: "input", title: "User", turn: 1, preview: "old steer" });
-  expect(t.details(changed[0]!.id)).toEqual({ input: "old steer" });
+  const mid = t.add(ev("input.received", { kind: "message", content: [text("also this")] }, "2026-12-07T10:00:02.000Z", "user"));
+  expect(mid[0]).toMatchObject({ kind: "input", title: "User", turn: 1, preview: "also this" });
+  t.add(ev("turn.ended", { reason: "end" }, "2026-12-07T10:00:03.000Z", "runtime"));
+  const next = t.add(ev("input.received", { kind: "message", content: [text("next")] }, "2026-12-07T10:00:04.000Z", "user"));
+  expect(next[0]).toMatchObject({ turn: 2 });
 });
 
 test("user-input details prefer text and tolerate non-block content", () => {
-  const t = new Trace();
+  const t = new Trace(steerSaid);
   t.add(ev("input.received", { kind: "message", content: [text("start")] }, "2026-12-07T10:00:01.000Z", "user"));
   const changed = t.add(ev("jade/steer/said", { text: "also check this", as: "user", content: "not-blocks" }, "2026-12-07T10:00:02.000Z", "plugin"));
   expect(changed).toHaveLength(1);

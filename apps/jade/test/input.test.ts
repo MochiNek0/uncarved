@@ -4,7 +4,7 @@
 import { expect, test } from "bun:test";
 import { plainText, type Session, type SessionManager, type Text, type UI, type UserInput } from "@uncarved/jade-api";
 import { commandName, InputController, type InputView } from "@uncarved/jade-api/frontend";
-import type { Command, Commands, Steer, Withdraw } from "@uncarved/jade-api/services";
+import type { Command, Commands, Withdraw } from "@uncarved/jade-api/services";
 
 function commandsOf(list: Command[]): Commands {
   return {
@@ -21,9 +21,11 @@ function commandsOf(list: Command[]): Commands {
   };
 }
 
-/** 一个会话：send 的消息要等 release 才算这一轮结束 */
+/** 一个会话：send 的消息要等 release 才算这一轮结束；join 的消息并进这一轮，马上返回 */
 function fakeSession() {
   const sent: string[] = [];
+  /** 并进正在跑的一轮的消息（send 的 join） */
+  const joined: string[] = [];
   /** 发出的消息的全部内容块 */
   const contents: unknown[][] = [];
   let release: (() => void) | undefined;
@@ -33,7 +35,12 @@ function fakeSession() {
     get state() {
       return { messages: sent.map(() => ({ role: "user", content: [] })) } as unknown as Session["state"];
     },
-    send: async (input: UserInput) => {
+    send: async (input: UserInput, options?: { join?: boolean }) => {
+      if (input.kind === "message" && options?.join) {
+        joined.push(input.content.map((b) => (b.kind === "text" ? b.text : "")).join(""));
+        contents.push(input.content);
+        return;
+      }
       if (input.kind === "message") contents.push(input.content);
       if (input.kind === "message") sent.push(input.content.map((b) => (b.kind === "text" ? b.text : "")).join(""));
       await new Promise<void>((r) => (release = r));
@@ -44,10 +51,10 @@ function fakeSession() {
       release?.();
     },
   } as unknown as Session;
-  return { session, sent, contents, aborted, release: () => release?.() };
+  return { session, sent, joined, contents, aborted, release: () => release?.() };
 }
 
-function setup(opts: { commands?: Command[]; steer?: Steer; withdraw?: Withdraw; draft?: boolean; own?: string[] } = {}) {
+function setup(opts: { commands?: Command[]; withdraw?: Withdraw; draft?: boolean; own?: string[] } = {}) {
   const f = fakeSession();
   const log: string[] = [];
   const printed: string[] = [];
@@ -66,7 +73,6 @@ function setup(opts: { commands?: Command[]; steer?: Steer; withdraw?: Withdraw;
   };
   const input = new InputController({
     commands: commandsOf(opts.commands ?? []),
-    ...(opts.steer ? { steer: opts.steer } : {}),
     ...(opts.withdraw ? { withdraw: opts.withdraw } : {}),
     ui: { interactive: false, notify: () => {}, select: async () => undefined, input: async () => undefined } as UI,
     sessions: {} as SessionManager,
@@ -90,61 +96,57 @@ function setup(opts: { commands?: Command[]; steer?: Steer; withdraw?: Withdraw;
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
-test("a message is sent; one typed while it runs is queued and sent after it", async () => {
+test("a message is sent; one typed while the model works joins that turn, shown right away", async () => {
   const t = setup();
   expect(t.input.submit("first")).toBe("sent");
   await tick();
   expect(t.input.running).toBe(true);
-  expect(t.input.submit("second")).toBe("queued");
-  expect(t.queued()).toEqual(["second"]);
-  t.release();
-  await tick();
-  expect(t.sent).toEqual(["first", "second"]);
-  t.release();
-  await tick();
-  expect(t.input.running).toBe(false);
+  expect(t.input.submit("second")).toBe("joined");
+  expect(t.queued()).toEqual([]);
+  expect(t.joined).toEqual(["second"]);
   expect(t.echoed).toEqual(["first", "second"]);
+  t.release();
+  await tick();
+  expect(t.sent).toEqual(["first"]);
+  expect(t.input.running).toBe(false);
 });
 
-test("images go with their message as image blocks; while the model works such a message is queued, not steered", async () => {
-  const steered: string[] = [];
-  const steer: Steer = { push: (_s, text) => (steered.push(text), true), pending: () => [], take: () => [], subscribe: () => () => {} };
-  const t = setup({ steer });
+test("while a command runs, or something is already queued, a message is queued and sent after it", async () => {
+  let finish!: () => void;
+  const t = setup({ commands: [{ name: "slow", run: () => new Promise<void>((r) => (finish = r)) }] });
+  t.input.submit("/slow");
+  await tick();
+  expect(t.input.submit("after the command")).toBe("queued");
+  expect(t.input.submit("and this")).toBe("queued");
+  expect(t.queued()).toEqual(["after the command", "and this"]);
+  finish();
+  await tick();
+  expect(t.sent).toEqual(["after the command"]);
+  // 前面还有排着的：照旧排队，不插到它前面
+  expect(t.input.submit("third")).toBe("queued");
+  t.release();
+  await tick();
+  t.release();
+  await tick();
+  t.release();
+  await tick();
+  expect(t.sent).toEqual(["after the command", "and this", "third"]);
+  expect(t.joined).toEqual([]);
+});
+
+test("images go with their message as image blocks, also when it joins the running turn", async () => {
+  const t = setup();
   const shot = { data: "AAAA", mediaType: "image/png" };
   const image = { kind: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" }, origin: { by: "user" }, trust: "trusted" };
   expect(t.input.submit("look", [shot])).toBe("sent");
   await tick();
   expect(t.contents[0]).toEqual([{ kind: "text", text: "look", origin: { by: "user" }, trust: "trusted" }, image]);
-  // 运行中：只收文字的 steer 不要它，排队
-  expect(t.input.submit("", [shot])).toBe("queued");
-  expect(steered).toEqual([]);
-  t.release();
-  await tick();
+  // 运行中：只有图片的消息也并进这一轮
+  expect(t.input.submit("", [shot])).toBe("joined");
   expect(t.contents[1]).toEqual([image]);
   t.release();
   await tick();
   expect(() => t.input.submit("/cost", [shot])).toThrow("images can only be sent with a message");
-});
-
-test("while the model works a message goes to jade/steer instead of the queue", async () => {
-  const pending: string[] = [];
-  const steer: Steer = {
-    push: (_s, text) => (pending.push(text), true),
-    pending: () => [...pending],
-    take: () => pending.splice(0),
-    subscribe: () => () => {},
-  };
-  const t = setup({ steer });
-  t.input.submit("first");
-  await tick();
-  expect(t.input.submit("by the way")).toBe("steer");
-  expect(t.queued()).toEqual(["by the way"]);
-  // 这一轮没再请求模型就结束了：没交出去的话当普通消息发
-  t.release();
-  await tick();
-  await tick();
-  expect(t.sent).toEqual(["first", "by the way"]);
-  t.release();
 });
 
 test("commands run, their text is printed, a prefix is the command's shorthand, and a path is not a command", async () => {
@@ -192,11 +194,12 @@ test("instant and front-end commands run while a turn is running; /exit and /qui
 
 test("an interrupt stops the turn and arms jade/withdraw; a second one moves queued messages back into the input", async () => {
   const armed: string[] = [];
-  const t = setup({ withdraw: { arm: (s) => (armed.push(s), true) } });
+  const t = setup({ withdraw: { arm: (s) => (armed.push(s), true) }, commands: [{ name: "later", run: () => {} }] });
   t.input.submit("first");
   await tick();
+  // 命令排着队：后面的消息也排在它后面，不并进这一轮
+  t.input.submit("/later");
   t.input.submit("second");
-  t.input.submit("third");
   t.input.interrupt();
   expect(armed).toEqual(["s1"]);
   expect(t.input.withdrawing).toEqual({ session: "s1", messages: 1 });
@@ -204,15 +207,15 @@ test("an interrupt stops the turn and arms jade/withdraw; a second one moves que
   expect(t.log.at(-1)).toBe("[2 queued messages will still be sent; press esc again to edit them]");
   t.input.interrupt();
   expect(t.log.at(-1)).toBe("[moved 2 queued messages back to the input]");
-  expect(t.draft()).toBe("second\nthird");
+  expect(t.draft()).toBe("/later\nsecond");
   expect(t.queued()).toEqual([]);
 });
 
 test("without an input box a second interrupt clears the queued messages", async () => {
-  const t = setup({ draft: false });
+  const t = setup({ draft: false, commands: [{ name: "later", run: () => {} }] });
   t.input.submit("first");
   await tick();
-  t.input.submit("second");
+  t.input.submit("/later");
   t.input.interrupt();
   t.input.interrupt();
   expect(t.log.at(-1)).toBe("[cleared 1 queued message]");
@@ -221,10 +224,10 @@ test("without an input box a second interrupt clears the queued messages", async
 });
 
 test("stop aborts the running turn and nothing queued runs afterwards", async () => {
-  const t = setup();
+  const t = setup({ commands: [{ name: "later", run: () => {} }] });
   t.input.submit("first");
   await tick();
-  t.input.submit("second");
+  t.input.submit("/later");
   await t.input.stop();
   expect(t.aborted).toHaveLength(1);
   await tick();

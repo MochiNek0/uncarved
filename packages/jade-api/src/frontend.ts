@@ -1,4 +1,4 @@
-// 给前端插件用的输入处理：用户提交的一行怎么办（命令的简写、斜杠命令、运行中交给 jade/steer、排队），
+// 给前端插件用的输入处理：用户提交的一行怎么办（命令的简写、斜杠命令、运行中并进正在跑的一轮、排队），
 // 中断（esc：中止命令、交给 jade/withdraw、中止这一轮，再按一次把排队的消息放回输入框），以及按顺序执行排队的输入。
 // 终端界面（jade/tui）和桌面版（jade/desktop）用的是同一份；第三方前端也可以用，和内置的走同一条路（3.5）。
 //
@@ -13,7 +13,7 @@ import type { CommandContext, Commands, Steer, Withdraw } from "./services.ts";
 export interface InputView {
   /** 忙的时候显示的字（Working 发消息、Running 跑命令、Interrupting 正在中断）；undefined 是不忙 */
   busy(label: "Working" | "Running" | "Interrupting" | undefined): void;
-  /** 等着发的消息：交给 jade/steer 的在前（它们先到模型那里），排队的在后 */
+  /** 排着队、等正在做的事做完再发的消息（并进正在跑的一轮的不在这里：它们已经在对话里） */
   queued(texts: readonly string[]): void;
   /** 一条输入开始执行时，在对话里显示用户打的字 */
   echo(text: string): void;
@@ -34,7 +34,7 @@ export interface InputView {
 
 export interface InputOptions {
   commands: Commands;
-  /** 一轮中途说的话（jade/steer）：有它时，运行中提交的消息在下一次请求模型时就交给模型 */
+  /** 过时，不再使用：运行中提交的消息经 Session.send 的 join 并进正在跑的一轮 */
   steer?: Steer;
   /** 中断时模型还没回复的消息撤回（jade/withdraw） */
   withdraw?: Withdraw;
@@ -54,8 +54,8 @@ export interface InputOptions {
   exit(): void;
 }
 
-/** submit 怎么处理了这一行 */
-export type Submitted = "command" | "steer" | "queued" | "sent";
+/** submit 怎么处理了这一行：joined 是并进了正在跑的一轮 */
+export type Submitted = "command" | "joined" | "queued" | "sent";
 
 /** 和消息一起发的图片（粘贴、拖进来的），base64 */
 export interface ImageInput {
@@ -97,23 +97,17 @@ export class InputController {
   /** 等待执行的输入：运行中提交的消息和需要独占会话的命令排在这里，按顺序执行 */
   readonly #queue: Queued[] = [];
   #running = false;
+  /** 正在做的是发给会话的一条消息（不是命令、不是打开会话）：这时提交的消息可以并进这一轮 */
+  #saying = false;
   #work: Promise<void> | undefined;
   #interruptedAt = 0;
   #interruptPending = false;
   readonly #commandAborts = new Set<AbortController>();
   #stopping = false;
   #withdrawing: { session: string; messages: number } | undefined;
-  readonly #offSteer: (() => void) | undefined;
 
   constructor(options: InputOptions) {
     this.#o = options;
-    let off: (() => void) | undefined;
-    try {
-      off = options.steer?.subscribe(() => this.#showQueued());
-    } catch {
-      // 没有订阅上：交给模型之后显示的列表要等下一次变化才更新
-    }
-    this.#offSteer = off;
   }
 
   /** 有输入（消息、命令、打开会话）正在执行 */
@@ -134,38 +128,8 @@ export class InputController {
     return this.#o.own?.names.includes(name) === true || name === "exit" || name === "quit" || this.#o.commands.get(name)?.command.instant === true;
   }
 
-  // ---------- jade/steer ----------
-
-  // steer@1 出错时当作没有它
-  #pending(): string[] {
-    const s = this.#o.session();
-    try {
-      return s && this.#o.steer ? this.#o.steer.pending(s.id) : [];
-    } catch {
-      return [];
-    }
-  }
-
-  #take(): string[] {
-    const s = this.#o.session();
-    try {
-      return s && this.#o.steer ? this.#o.steer.take(s.id) : [];
-    } catch {
-      return [];
-    }
-  }
-
-  #push(text: string): boolean {
-    const s = this.#o.session();
-    try {
-      return s !== undefined && this.#o.steer !== undefined && this.#o.steer.push(s.id, text);
-    } catch {
-      return false;
-    }
-  }
-
   #showQueued(): void {
-    this.#o.view.queued([...this.#pending(), ...this.#queue.map((q) => q.text)]);
+    this.#o.view.queued(this.#queue.map((q) => q.text));
   }
 
   // ---------- 执行 ----------
@@ -210,14 +174,15 @@ export class InputController {
     if (!s) return this.#o.view.log(error("[error] there is no open session. Use /clear or /resume to continue."));
     this.#o.view.busy(undefined);
     this.#o.view.busy("Working");
-    const content: Block[] = [
-      ...(text || images.length === 0 ? [{ kind: "text" as const, text, origin: { by: "user" as const }, trust: "trusted" as const }] : []),
-      ...images.map((i) => ({ kind: "image" as const, source: { type: "base64", media_type: i.mediaType, data: i.data }, origin: { by: "user" as const }, trust: "trusted" as const })),
-    ];
-    await this.guard(async () => {
-      await s.send({ kind: "message", content });
-      await s.idle();
-    });
+    this.#saying = true;
+    try {
+      await this.guard(async () => {
+        await s.send({ kind: "message", content: contentOf(text, images) });
+        await s.idle();
+      });
+    } finally {
+      this.#saying = false;
+    }
   }
 
   /** 执行一条命令；返回 false 表示退出 */
@@ -264,8 +229,7 @@ export class InputController {
   }
 
   /**
-   * 用户提交了一行（终端里按回车）。images 是和这条消息一起发的图片：带图片的消息不交给 jade/steer（它只收文字），
-   * 运行中时排队；带图片的是命令时抛错
+   * 用户提交了一行（终端里按回车）。images 是和这条消息一起发的图片；带图片的是命令时抛错
    */
   submit(text: string, images: readonly ImageInput[] = []): Submitted {
     if (this.#stopping) return "queued";
@@ -283,13 +247,14 @@ export class InputController {
       });
       return "command";
     }
-    // 模型正在工作、前面也没有别的在排队：这句话在下一次请求模型时就交给它（jade/steer），不等这一轮结束。
-    // 命令、已经有东西在排队时照旧排队，先后顺序不变
-    if (this.#running && name === undefined && images.length === 0 && this.#queue.length === 0 && this.#push(text)) {
-      this.#showQueued();
-      // 没赶上这一轮的，等正在做的事做完再发（那时不一定是 pump 在跑，例如刚恢复会话）
-      void this.#work?.catch(() => {}).then(() => this.#pump());
-      return "steer";
+    // 模型正在工作、前面也没有别的在排队：并进正在跑的这一轮（宪法 4.4），不等它结束。
+    // 命令、已经有东西在排队、正在跑的是命令时照旧排队，先后顺序不变
+    const s = this.#o.session();
+    if (this.#saying && name === undefined && this.#queue.length === 0 && s) {
+      this.#o.view.echo(text);
+      // 这一轮刚结束、插件排在它后面的工作还在跑时，会话把它排到后面；#say 等会话空闲（idle），也会等到它
+      void s.send({ kind: "message", content: contentOf(text, images) }, { join: true }).catch((e) => this.#o.view.log(error(`[error] ${errorText(e)}`)));
+      return "joined";
     }
     this.#queue.push(images.length > 0 ? { text, images } : { text });
     const running = this.#running;
@@ -303,8 +268,6 @@ export class InputController {
     let exit = false;
     await this.#occupy(async () => {
       for (;;) {
-        // 中途说的话没赶上这一轮（模型没有再被请求就结束了）：当普通消息发，排在后来排队的前面
-        this.#queue.unshift(...this.#take().map((text) => ({ text })));
         if (this.#queue.length === 0 || this.#stopping) break;
         if (this.#interruptPending) this.#interruptedAt = Date.now();
         this.#interruptPending = false;
@@ -342,13 +305,12 @@ export class InputController {
     }
     current?.abort(new Error("interrupted by user"));
     this.#o.view.busy("Interrupting");
-    const n = this.#queue.length + this.#pending().length;
+    const n = this.#queue.length;
     if (n === 0) return;
     const messages = plural(n, "message", "messages");
     if (again) {
       if (this.takeBack()) this.#o.view.log(dim(`[moved ${n} queued ${messages} back to the input]`));
       else {
-        this.#take();
         this.#queue.length = 0;
         this.#showQueued();
         this.#o.view.log(dim(`[cleared ${n} queued ${messages}]`));
@@ -361,9 +323,9 @@ export class InputController {
   /** 排队的消息不再自动发送，放回输入框（在已经输入的内容前面，一条一行；图片放不回去，丢掉）；没有可放回的返回 false */
   takeBack(): boolean {
     const draft = this.#o.view.draft;
-    if (!draft || this.#queue.length + this.#pending().length === 0) return false;
+    if (!draft || this.#queue.length === 0) return false;
     const typed = draft.text();
-    draft.set([...this.#take(), ...this.#queue.splice(0).map((q) => q.text), ...(typed.trim() ? [typed] : [])].join("\n"));
+    draft.set([...this.#queue.splice(0).map((q) => q.text), ...(typed.trim() ? [typed] : [])].join("\n"));
     this.#showQueued();
     return true;
   }
@@ -380,8 +342,15 @@ export class InputController {
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([this.#work?.catch(() => {}), new Promise((r) => (timer = setTimeout(r, STOP_WAIT_MS)))]);
     clearTimeout(timer);
-    this.#offSteer?.();
   }
+}
+
+/** 用户消息的内容块：文字（只有图片时不带空文字），再是图片 */
+function contentOf(text: string, images: readonly ImageInput[]): Block[] {
+  return [
+    ...(text || images.length === 0 ? [{ kind: "text" as const, text, origin: { by: "user" as const }, trust: "trusted" as const }] : []),
+    ...images.map((i) => ({ kind: "image" as const, source: { type: "base64", media_type: i.mediaType, data: i.data }, origin: { by: "user" as const }, trust: "trusted" as const })),
+  ];
 }
 
 export { createPathRanker, mentionAt, mentionDir, mentionText } from "./mentions.ts";
