@@ -339,7 +339,10 @@ describe("the activity heatmap", () => {
     const fresh = metricsOf({ messages: { "2026-12-01": 3 }, turns: { "2026-12-01": 2 }, interrupted: {}, tokens: { "2026-12-01": 5000 }, costs: { USD: { "2026-12-01": 0.5 }, CNY: { "2026-12-01": 2 } } });
     expect(daysOf(fresh, "turns")).toEqual({ "2026-12-01": 2 });
     expect(daysOf(fresh, "tokens")).toEqual({ "2026-12-01": 5000 });
-    expect(daysOf(fresh, "cost")).toEqual({ "2026-12-01": 2.5 });
+    // 不同货币不相加：各自按占自己合计的份额
+    expect(daysOf(fresh, "cost")).toEqual({ "2026-12-01": 2 });
+    const two = metricsOf({ costs: { USD: { "2026-12-01": 1, "2026-12-02": 3 }, CNY: { "2026-12-02": 100 } } });
+    expect(daysOf(two, "cost")).toEqual({ "2026-12-01": 0.25, "2026-12-02": 1.75 });
     expect(costOn(fresh, "2026-12-01")).toEqual({ USD: 0.5, CNY: 2 });
     expect(moneyText({ USD: 0.5, CNY: 2, EUR: 0.001 })).toBe("$0.50 + ¥2.00 + 0.0010 EUR");
     // 什么都没有时全是空的

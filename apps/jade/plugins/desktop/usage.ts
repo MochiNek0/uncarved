@@ -1,6 +1,7 @@
 // 状态栏的用量（desktop.md 5.6）：上下文用量、输出速度、缓存命中率、会话累计的输入输出，同终端界面（tui/transcript.ts）的算法。
 // 跟着会话的运行时通知算：增量来时估速度，model.responded 到了用服务端报的数换成准确值；恢复时从日志重算。
 
+import { usageIn } from "@uncarved/jade-api/usage";
 import type { EventDataMap, LogEvent, Usage } from "uncarved";
 
 /** usage 通知的内容：没有的部分不变 */
@@ -17,17 +18,6 @@ export interface UsageInfo {
 
 /** 输出中多久发一次估计的速度 */
 const LIVE_MS = 500;
-
-/** 插件事件 data 里的用量：只取数字字段 */
-function usageOf(u: unknown): Usage | undefined {
-  if (typeof u !== "object" || u === null) return undefined;
-  const out: Usage = {};
-  for (const k of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const) {
-    const v = (u as Record<string, unknown>)[k];
-    if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
-  }
-  return Object.keys(out).length ? out : undefined;
-}
 
 export class UsageMeter {
   #first = 0;
@@ -65,9 +55,9 @@ export class UsageMeter {
   /** 一条日志事件：模型回复，或者插件请求（压缩、审查、子 Agent）的用量 */
   event(e: LogEvent): UsageInfo | undefined {
     if (e.type === "model.responded") return this.responded(e);
-    if (e.origin.by !== "plugin") return undefined;
-    const u = usageOf((e.data as { usage?: unknown } | null)?.usage);
-    return u ? this.#add(u) : undefined;
+    // 插件自己的请求：同 jade/cost 认的那些
+    const u = usageIn(e);
+    return u ? this.#add(u.usage) : undefined;
   }
 
   /** 一次回复到了：准确的速度（收到过增量才算）、上下文用量、缓存命中率、累计用量 */

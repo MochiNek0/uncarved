@@ -753,9 +753,8 @@ function StatusBar(props: { app: App }) {
   const w = () => (ws() ? st.workspaces[ws()!] : undefined);
   const statusKeys = () => Object.keys(s()?.status ?? {});
   const statusKey = (plugin: string) => (plugin === "jade/compact" ? "compact" : plugin === "jade/cost" ? "money" : `status:${plugin}`);
-  /** 花费那段是 jade/cost 发来的 "spent $0.12"：前面这个字按界面语言写 */
-  const statusText = (plugin: string, seg: StatusSegment) =>
-    plugin === "jade/cost" && seg.text.startsWith("spent ") ? m().spentMoney(seg.text.slice(6)) : seg.text;
+  /** 花费那段：jade/cost 的 short 只是金额，前面的"花费"按界面语言写；没有 short（旧版本）时照它的原文 */
+  const statusText = (plugin: string, seg: StatusSegment) => (plugin === "jade/cost" && seg.short ? m().spentMoney(seg.short) : seg.text);
   /** 一段现在文字是什么；没有这一段时 undefined（也用来判断该不该收起） */
   const part = (key: string): StatusPart | undefined => {
     const statusOf = (plugin: string): StatusPart | undefined => {

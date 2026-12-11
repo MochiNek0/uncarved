@@ -1,6 +1,8 @@
 // 空白页的方块图（ui/Overview.tsx）怎么算：一格一天、一列一周，颜色分四档；过去一年的几个数。
 // activity 给的是日期 YYYY-MM-DD（本机时区）→ 那天的数（人工消息、完成的轮次、Token、费用），按选的指标切换
 
+import { money } from "@uncarved/jade-api/usage";
+
 /** 方块图画多少周（加上这一周） */
 const WEEKS = 52;
 
@@ -49,11 +51,19 @@ export function metricsOf(raw: unknown): ActivityData {
   return data;
 }
 
-/** 一个指标的全部日期 → 数（方块图和统计都按它算） */
+/**
+ * 一个指标的全部日期 → 数（方块图和统计都按它算）。
+ * 费用的不同货币不能直接相加：每种货币先除以它自己的合计，再把各货币的份额加起来，只用来排深浅、找最贵的一天；
+ * 显示出来的金额另外按货币写（costOn、moneyText）
+ */
 export function daysOf(data: ActivityData, metric: Metric): Record<string, number> {
   if (metric !== "cost") return data[metric];
   const out: Record<string, number> = {};
-  for (const days of Object.values(data.costs)) for (const [day, n] of Object.entries(days)) out[day] = (out[day] ?? 0) + n;
+  for (const days of Object.values(data.costs)) {
+    const total = Object.values(days).reduce((a, n) => a + (n > 0 ? n : 0), 0);
+    if (total <= 0) continue;
+    for (const [day, n] of Object.entries(days)) if (n > 0) out[day] = (out[day] ?? 0) + n / total;
+  }
   return out;
 }
 
@@ -67,17 +77,9 @@ export function costOn(data: ActivityData, day: string): Record<string, number> 
   return out;
 }
 
-const SYMBOLS: Record<string, string> = { USD: "$", CNY: "¥" };
-
-/** 各货币的金额写成一句话：$0.42、¥3.10、0.05 EUR；很小但不为零的留四位 */
+/** 各货币的金额写成一句话：$0.42、¥3.10、0.05 EUR；很小但不为零的留四位，为零的不写（写法同 jade/cost） */
 export function moneyText(amounts: Record<string, number>): string {
-  return Object.entries(amounts)
-    .filter(([, n]) => n > 0)
-    .map(([currency, n]) => {
-      const shown = n < 0.01 ? n.toFixed(4) : n.toFixed(2);
-      return SYMBOLS[currency] ? `${SYMBOLS[currency]}${shown}` : `${shown} ${currency}`;
-    })
-    .join(" + ");
+  return money(Object.fromEntries(Object.entries(amounts).filter(([, n]) => n > 0)));
 }
 
 export interface Cell {

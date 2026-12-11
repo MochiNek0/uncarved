@@ -1,6 +1,8 @@
 // 桌面版空白页的活跃度方块图（desktop.md 5.1 activity）：每天的人工消息、正常完成的轮次、Token 数和估算费用。
 // 都从 $JADE_HOME/sessions 的日志里数。子 Agent 的对话不计消息、轮次和用量（它的用量由 jade/task 等插件记在根会话里）。
 // 日期按本机时区。日志只追加：每个文件按大小和修改时间记一份结果（$JADE_HOME/cache/desktop-activity.json），没变的不再读。
+// 用量按（半小时, 模型）合起来记，不是一条请求一条：缓存的大小跟着用过的时段走，不跟着请求数涨；
+// 费用在取的时候按那个半小时开头的单价算，单价改了也跟着变（峰谷价按半小时切，整点、半点的分界都对得上）。
 // 用别的日志存储（store@1）时这个目录是空的，方块图也是空的。
 
 import { createReadStream } from "node:fs";
@@ -8,12 +10,17 @@ import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promi
 import path from "node:path";
 import { createInterface } from "node:readline";
 import type { Cost, Price } from "@uncarved/jade-api/services";
+import { addUsage, costOf, currencyOf, PLUGIN_REQUEST, usageIn } from "@uncarved/jade-api/usage";
 import type { Usage } from "uncarved";
 
-/** 一条带用量的事件：定价时按它的时间取单价 */
-interface UsageEvent {
-  at: string;
-  /** 空的是插件自己的请求：按当前模型定价（同 jade/cost） */
+/** 用量合在一起的时段：半小时 */
+const SLOT_MS = 30 * 60 * 1000;
+
+/** 一个时段里一个模型的用量合计：定价时按时段开头取单价 */
+interface UsageSlot {
+  /** 时段开头（毫秒） */
+  at: number;
+  /** PLUGIN_REQUEST 是插件自己的请求：按当前模型定价（同 jade/cost） */
   model: string;
   usage: Usage;
 }
@@ -25,8 +32,8 @@ interface Counts {
   turns: Record<string, number>;
   /** 日期 → 中断或报错的轮次 */
   interrupted: Record<string, number>;
-  /** 带用量的事件 */
-  usage: UsageEvent[];
+  /** 用量，按（时段, 模型）合计 */
+  usage: UsageSlot[];
 }
 
 /** 缓存里一个日志文件的结果 */
@@ -56,7 +63,7 @@ export interface ActivityResult {
 }
 
 /** 缓存的格式；改了数法时加一，旧的作废 */
-const VERSION = 7;
+const VERSION = 8;
 
 /** 本机时区的日期 YYYY-MM-DD */
 export function localDay(at: Date): string {
@@ -70,16 +77,6 @@ function bump(days: Record<string, number>, day: string, n = 1): void {
   days[day] = (days[day] ?? 0) + n;
 }
 
-function usageOf(value: unknown): Usage | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const out: Usage = {};
-  for (const k of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const) {
-    const v = (value as Record<string, unknown>)[k];
-    if (typeof v === "number" && Number.isFinite(v) && v >= 0) out[k] = v;
-  }
-  return Object.keys(out).length ? out : undefined;
-}
-
 interface LogLine {
   type?: string;
   at?: string;
@@ -89,6 +86,7 @@ interface LogLine {
     content?: { origin?: { by?: string } }[];
     reason?: string;
     usage?: unknown;
+    parent?: unknown;
   };
 }
 
@@ -98,8 +96,11 @@ async function countLog(file: string): Promise<Counts> {
   const lines = createInterface({ input: createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity });
   let first = true;
   let child = false;
-  /** 还没结束的人工任务：插件自动续写不增加它；max_tokens 续写仍算同一个任务 */
-  let pendingHuman = 0;
+  /** 正在跑的这一轮是人发起的（插件的自动续写、提醒引出的轮次不是） */
+  let human = false;
+  /** 人发起的一轮被输出上限截断了（max_tokens）的那天：插件接着续写的轮次仍算它的；没有续写就算中断 */
+  let cut: string | undefined;
+  const slots = new Map<string, UsageSlot>();
   try {
     for await (const line of lines) {
       if (first) {
@@ -108,9 +109,11 @@ async function countLog(file: string): Promise<Counts> {
         if (line.includes('"session.started"') && line.includes('"parent"')) {
           try {
             const e = JSON.parse(line) as LogLine;
-            if (e.type === "session.started" && (e.data as { parent?: unknown } | undefined)?.parent) child = true;
+            if (e.type === "session.started" && e.data?.parent) child = true;
           } catch {}
         }
+        // 子 Agent 的对话什么都不计：不用往下读
+        if (child) break;
       }
       // 先按字面筛：绝大多数行是模型的回复和工具结果，不解析
       if (!line.includes('"input.received"') && !line.includes('"turn.ended"') && !line.includes('"jade/steer/said"') && !line.includes('"usage"')) continue;
@@ -125,17 +128,20 @@ async function countLog(file: string): Promise<Counts> {
       if (Number.isNaN(at.getTime())) continue;
       const day = localDay(at);
 
-      if (child) continue;
-
       if (e.type === "input.received" && e.data?.kind === "message") {
         const content = e.data.content;
         // 内核把所有 input.received 的 origin 都写成 user；真正的人工消息看内容块的 origin。
         // 空 content 是旧日志里的简写，退回事件的 origin。
-        const human = Array.isArray(content) && (content.length === 0 ? e.origin?.by === "user" : content.some((b) => b?.origin?.by === "user"));
-        if (human) {
-          bump(counts.messages, day);
-          pendingHuman++;
+        const fromUser = Array.isArray(content) && (content.length === 0 ? e.origin?.by === "user" : content.some((b) => b?.origin?.by === "user"));
+        // 内核只在空闲时收输入：一条输入就是新的一轮
+        if (cut !== undefined && !fromUser) {
+          human = true; // jade/continue 的续写：还是那个人的任务
+        } else {
+          if (cut !== undefined) bump(counts.interrupted, cut);
+          human = fromUser;
         }
+        cut = undefined;
+        if (fromUser) bump(counts.messages, day);
         continue;
       }
       if (e.type === "jade/steer/said") {
@@ -143,31 +149,28 @@ async function countLog(file: string): Promise<Counts> {
         continue;
       }
       if (e.type === "turn.ended") {
-        // 插件自动续写、待办提醒引出的轮次不算完成轮次；max_tokens 后的自动续写仍算同一个任务
-        if (pendingHuman === 0) continue;
-        if (e.data?.reason === "max_tokens") continue;
-        pendingHuman--;
-        if (e.data?.reason === "end") bump(counts.turns, day);
-        else bump(counts.interrupted, day);
+        // 插件自动续写、待办提醒引出的轮次不算；被截断的先记下，看下一条输入是不是续写
+        if (!human) continue;
+        human = false;
+        if (e.data?.reason === "max_tokens") cut = day;
+        else bump(e.data?.reason === "end" ? counts.turns : counts.interrupted, day);
         continue;
       }
-      const usage = usageOf(e.data?.usage);
-      if (!usage) continue;
-      counts.usage.push({ at: e.at, model: e.type === "model.responded" && e.origin?.by === "model" ? (e.origin.model ?? "") : "", usage });
+      const used = usageIn(e);
+      if (!used) continue;
+      const slot = Math.floor(at.getTime() / SLOT_MS) * SLOT_MS;
+      const key = `${slot} ${used.model}`;
+      let s = slots.get(key);
+      if (!s) slots.set(key, (s = { at: slot, model: used.model, usage: {} }));
+      addUsage(s.usage, used.usage);
     }
   } finally {
     lines.close();
   }
+  // 截断之后日志就结束了：没有续写，算中断（日志再长出来时整份重数）
+  if (cut !== undefined) bump(counts.interrupted, cut);
+  counts.usage = [...slots.values()];
   return counts;
-}
-
-/** 一份用量按单价是多少钱。inputTokens 含缓存命中和写入的部分（Usage 的约定） */
-function costOf(u: Usage, p: Price): number {
-  const n = (v: number | undefined) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-  const read = n(u.cacheReadTokens);
-  const write = n(u.cacheWriteTokens);
-  const plain = Math.max(0, n(u.inputTokens) - read - write);
-  return (plain * p.input + read * (p.cacheRead ?? p.input) + write * (p.cacheWrite ?? p.input) + n(u.outputTokens) * p.output) / 1_000_000;
 }
 
 /** 进程里的那份（按 home）：同一个 jade 里第二次取不用再读缓存文件 */
@@ -228,7 +231,7 @@ export async function activity(home: string, options: ActivityOptions = {}): Pro
     }
   }
 
-  const usage: UsageEvent[] = [];
+  const usage: UsageSlot[] = [];
   for (const f of Object.values(next)) {
     for (const [day, n] of Object.entries(f.messages)) bump(result.messages, day, n);
     for (const [day, n] of Object.entries(f.turns)) bump(result.turns, day, n);
@@ -241,7 +244,7 @@ export async function activity(home: string, options: ActivityOptions = {}): Pro
     if (Number.isNaN(at.getTime())) continue;
     const day = localDay(at);
     bump(result.tokens, day, (u.usage.inputTokens ?? 0) + (u.usage.outputTokens ?? 0));
-    const model = u.model || options.currentModel?.() || "";
+    const model = u.model !== PLUGIN_REQUEST ? u.model : (options.currentModel?.() ?? "");
     if (!options.cost || !model) continue;
     let rate: Price | undefined;
     try {
@@ -250,8 +253,7 @@ export async function activity(home: string, options: ActivityOptions = {}): Pro
       // 单价服务出错：这项不计钱，Token 仍在
     }
     if (!rate) continue;
-    const currency = (rate.currency ?? "USD").toUpperCase();
-    bump((result.costs[currency] ??= {}), day, costOf(u.usage, rate));
+    bump((result.costs[currencyOf(rate)] ??= {}), day, costOf(u.usage, rate));
   }
   return result;
 }

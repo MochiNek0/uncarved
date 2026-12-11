@@ -12,12 +12,15 @@
 // 没有单价的模型只计 token，不计钱。用量来自日志：模型的每次回复，以及插件自己发的请求（压缩的总结、auto 模式的审查、子 Agent），
 // 后者不知道用的是哪个模型，按会话当前的模型算。状态栏的合计每轮结束时记进 derived，恢复会话后接着算；/cost 每次从整份日志重算。
 
-import type { LogEvent, Usage } from "uncarved";
+import type { Usage } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
 import type { Commands, Cost, Models, Price } from "@uncarved/jade-api/services";
+import { addUsage, costOf, currencyOf, money, PLUGIN_REQUEST, usageIn } from "@uncarved/jade-api/usage";
 import { cacheReport, prefixWatcher } from "./cache.ts";
 
 export type { Price };
+// 折算和金额的写法在 jade-api（桌面版的方块图、状态栏也用）；这里转出，旧的测试和调用照旧
+export { costOf, money };
 type Totals = Record<string, Required<Usage>>;
 /** 货币 → 金额 */
 type Money = Record<string, number>;
@@ -27,7 +30,7 @@ const OLD_KEY = "jade/cost/usage";
 /** 状态栏的合计：货币 → 金额 */
 const KEY = "jade/cost/spent";
 /** 插件自己发的请求没有记模型名时记在这个名字下，算钱时按当前模型 */
-const UNKNOWN = "";
+const UNKNOWN = PLUGIN_REQUEST;
 
 /** 配置里的 prices；写错的条目忽略 */
 export function parsePrices(value: unknown): Record<string, Price> {
@@ -54,43 +57,15 @@ export function priceOf(prices: Record<string, Price>, model: string): Price | u
   return best === undefined ? undefined : prices[best];
 }
 
-/** 一份用量按单价是多少钱。inputTokens 含缓存命中和写入的部分（Usage 的约定） */
-export function costOf(u: Usage, p: Price): number {
-  const n = (v: number | undefined) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-  const read = n(u.cacheReadTokens);
-  const write = n(u.cacheWriteTokens);
-  const plain = Math.max(0, n(u.inputTokens) - read - write);
-  return (plain * p.input + read * (p.cacheRead ?? p.input) + write * (p.cacheWrite ?? p.input) + n(u.outputTokens) * p.output) / 1_000_000;
-}
-
-/** 一个事件带来的用量和它的模型；不带用量的事件 undefined */
-function usageIn(e: LogEvent): { model: string; usage: Usage } | undefined {
-  const usage = (e.data as { usage?: Usage } | null)?.usage;
-  if (!usage || typeof usage !== "object") return undefined;
-  if (e.type === "model.responded") return { model: e.origin.by === "model" ? e.origin.model : UNKNOWN, usage };
-  return e.origin.by === "plugin" ? { model: UNKNOWN, usage } : undefined;
-}
-
 function add(totals: Totals, model: string, u: Usage): void {
-  const t = (totals[model] ??= { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 });
-  for (const k of Object.keys(t) as (keyof Usage)[]) {
-    const v = u[k];
-    if (typeof v === "number" && Number.isFinite(v)) t[k] += v;
-  }
+  addUsage((totals[model] ??= { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }), u);
 }
 
 function addMoney(to: Money, p: Price, amount: number): void {
-  const c = p.currency ?? "USD";
+  const c = currencyOf(p);
   to[c] = (to[c] ?? 0) + amount;
 }
 
-const SYMBOLS: Record<string, string> = { USD: "$", CNY: "¥" };
-const amount = (n: number) => (n < 0.01 && n > 0 ? n.toFixed(4) : n.toFixed(2));
-/** "$0.12 + ¥0.80"；没有符号的货币写成 "0.12 EUR" */
-export const money = (m: Money) =>
-  Object.entries(m)
-    .map(([c, n]) => (SYMBOLS[c] ? `${SYMBOLS[c]}${amount(n)}` : `${amount(n)} ${c}`))
-    .join(" + ");
 const tokens = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
 /** 取单价：先 models@1.price（/model 里填的），再配置里的。可选服务用的时候再取（设计 3.3） */
@@ -166,7 +141,8 @@ export default definePlugin({
     let spent: Money | undefined;
     /** 上次记进 derived 之后又算了钱：没有单价时不往日志里写空的合计 */
     let dirty = false;
-    const show = () => ctx.status?.(spent && Object.keys(spent).length ? `spent ${money(spent)}` : undefined);
+    // short 只是金额：窄的时候用它，桌面版也拿它配上自己界面语言的"花费"
+    const show = () => ctx.status?.(spent && Object.keys(spent).length ? { text: `spent ${money(spent)}`, short: money(spent) } : undefined);
     ctx.kernel.hook({
       kind: "observe",
       point: "event",

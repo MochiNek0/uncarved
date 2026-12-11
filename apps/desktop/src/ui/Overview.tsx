@@ -31,6 +31,7 @@ const m = messages(
     cost: (text: string) => text,
     noActivity: "Nothing",
     noDataYet: "No activity yet",
+    noPrices: "No prices set: add one under a model's price in Settings → Models",
     onDate: (date: string) => ` on ${date}`,
     month: (i: number) => MONTHS[i]!,
     mon: "Mon",
@@ -68,6 +69,7 @@ const m = messages(
     cost: (text) => text,
     noActivity: "没有",
     noDataYet: "还没有活动",
+    noPrices: "还没有设置单价：在设置 → 模型里给模型填价格",
     onDate: (date) => `，${date}`,
     month: (i) => `${i + 1}月`,
     mon: "周一",
@@ -107,8 +109,7 @@ export function Overview(props: { app: App; choose: () => void }) {
   // jade 起来之前 boot 已经在取；之后每次回到这页再取一次（刚才那个会话的消息算进去）
   onMount(() => void props.app.loadActivity());
   const data = createMemo(() => st.activity ?? EMPTY);
-  const [picked, setPicked] = createSignal<Metric>("turns");
-  const metric = picked;
+  const [metric, setMetric] = createSignal<Metric>("turns");
   const days = createMemo(() => daysOf(data(), metric()));
   const map = createMemo(() => heatmap(days()));
   const numbers = createMemo(() => stats(days()));
@@ -177,23 +178,23 @@ export function Overview(props: { app: App; choose: () => void }) {
             <span class="set-title">{m().activity}</span>
             <span class="t-dim">
               <Show when={st.activity} fallback={<><I.busy spin size={13} /> {m().counting}</>}>
-                <Show when={numbers().total > 0} fallback={m().noDataYet}>
+                <Show when={numbers().total > 0} fallback={metric() === "cost" && stats(data().tokens).total > 0 ? m().noPrices : m().noDataYet}>
                   {m().lastYear(label(numbers().total))}
                 </Show>
               </Show>
             </span>
           </div>
           <div class="segmented overview-metrics">
-            <button classList={{ on: metric() === "turns" }} onClick={() => { setTip(); setPicked("turns"); }}>
+            <button classList={{ on: metric() === "turns" }} onClick={() => { setTip(); setMetric("turns"); }}>
               {m().tabTurns}
             </button>
-            <button classList={{ on: metric() === "messages" }} onClick={() => { setTip(); setPicked("messages"); }}>
+            <button classList={{ on: metric() === "messages" }} onClick={() => { setTip(); setMetric("messages"); }}>
               {m().tabMessages}
             </button>
-            <button classList={{ on: metric() === "tokens" }} onClick={() => { setTip(); setPicked("tokens"); }}>
+            <button classList={{ on: metric() === "tokens" }} onClick={() => { setTip(); setMetric("tokens"); }}>
               {m().tabTokens}
             </button>
-            <button classList={{ on: metric() === "cost" }} onClick={() => { setTip(); setPicked("cost"); }}>
+            <button classList={{ on: metric() === "cost" }} onClick={() => { setTip(); setMetric("cost"); }}>
               {m().tabCost}
             </button>
           </div>
