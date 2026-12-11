@@ -380,7 +380,7 @@ jade 对每一条的回答：5.2–5.4、3.3、3.5、第 6 节。
 | 项目层插件的确认 | 内核的 `checkImports`（检查插件不 import 目录外的代码）没有导出；`loadProjectPluginFactory` 要求默认导出内核插件，和 jade 的模块形状不同 | **已解决，内核新增 `importProjectModule`**：确认流程和 `loadProjectPluginFactory` 完全相同（后者改为调用它），但不管模块形状，返回模块和一个可多次使用的 `mark(plugin)`。jade 每个会话用它标记交给内核的插件。安全检查只有内核这一份 |
 | 停在等待人工审批的一轮结束不了 | `abort` 只发信号，等待期间没有操作在跑；发新消息被拒绝，逐个拒绝又会再请求一次模型 | **已解决，内核新增 `Runtime.endTurn`**（宪法 4.4，v0.10）：没有在驱动时写入 `turn.ended`（`aborted`）。jade 的会话和 `jade/approval` 已经用上（第 7 节）。子 Agent（`jade/task`）的关卡还是在关卡里面等回答 |
 | 一批工具调用里有一个不是 `safe` 的，整批都依次执行 | 内核规定（第六章） | **已解决，修宪**（v0.11）：按模型给出的顺序分段，连续的 `safe` 调用并发，`exclusive` 的单独执行。执行工具只有运行时能做，内核之外改不了 |
-| 一轮中途不能再发用户消息 | 内核只在 `idle` 阶段接受消息输入 | **不改内核**：`context.project` 加 `derived` 就能把话附在工具结果后面（`jade/steer`），和 `prompts@1.note` 是同一个办法；内核外能做对，按宪法 1.3 不进内核。代价是日志里这句话是插件记的 `derived` 和 `jade/steer/said`，不是 `input.received` |
+| 一轮中途不能再发用户消息 | 内核只在 `idle` 阶段接受消息输入 | **2026-12-11 重新考虑，打算进内核**：见 [mid-turn-input.md](./mid-turn-input.md)。下面的做法让模型能不能看到用户的话取决于插件在不在（I-5），"这是用户说的"也由插件声明（I-8），当时低估了。原结论：**不改内核**：`context.project` 加 `derived` 就能把话附在工具结果后面（`jade/steer`），和 `prompts@1.note` 是同一个办法；内核外能做对，按宪法 1.3 不进内核。代价是日志里这句话是插件记的 `derived` 和 `jade/steer/said`，不是 `input.received` |
 | 撤回模型还没回复的消息 | 日志只追加，内核状态里的消息只增不减 | **不改内核**：撤回记进 `derived`，`context.project` 把它从投影里去掉（I-4 允许投影省略），会话 id 不变（`jade/withdraw`）；内核外能做对，按宪法 1.3 不进内核。代价是内核状态（`state.messages`、会话标题）里这条消息还在，只有投影里没有；`/rewind` 的列表按 `jade/withdraw/withdrawn` 事件去掉它，`jade/tui` 不对它提示 `/retry` |
 
 ## 11. 实施顺序
