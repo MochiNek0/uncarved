@@ -26,7 +26,7 @@ jade 自带的功能全是 `apps/jade/plugins/` 下的普通插件，和第三�
 | `jade/custom-commands` | 把 Markdown 文件变成斜杠命令 |
 | `jade/hooks` | 在配置里写 shell 命令，工具调用前后、一轮结束时运行 |
 | `jade/cost` | 按单价把 token 用量换算成钱（`/model` 里给模型填的，可以分时段、美元或人民币；或者配置里的），`/cost`；`/cost` 还列出提示缓存的命中率、Jade 改变请求前缀的次数（压缩、系统提示词……）和前缀没变却没命中的次数 |
-| `jade/steer` | agent 工作时说的话在下一次请求模型时就交给它 |
+| `jade/steer` | 过时：一轮中途的话现在由内核并进这一轮。只为恢复旧会话（把当时说的话放回原处）和旧的 `steer@1` 接口留着 |
 | `jade/withdraw` | 按 esc 时模型还没回复的消息撤回、放回输入框，会话不换 |
 | `jade/editor` | Ctrl+G 用 `$EDITOR` 编辑输入 |
 | `jade/computer`（Beta） | 模型看屏幕、用键鼠操作电脑：主会话通过 `use_computer` 把屏幕上的事交给只带 `computer` 工具的子会话。默认关闭，`/computer on` 打开（下一个会话生效）；每个动作照常审批。Windows 上它不往 jade 所在的窗口（终端、编辑器）打字、按键或点击。主要在 Windows 上测过，macOS、Linux 的驱动只在 CI 上跑过 |

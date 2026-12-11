@@ -6,7 +6,7 @@ The desktop app for jade: a Tauri 2 window that starts a `jade --desktop` for ea
 - `src/`: the window (SolidJS + Vite). `jade.ts` is the JSON-RPC connection (the `Rpc` from `@uncarved/jade-api/rpc`), `store.ts` the state and how notifications land in it, `app.ts` the controller, `ui/` the components.
 - `test/`: `bun test`. `store.test.ts` tests the state; `app.test.ts` runs the controller against a real `jade --desktop` with a scripted model.
 
-The window is hidden from screen capture (`contentProtected` in `tauri.conf.json`) so computer use does not see or click jade itself; Settings -> General -> Hide from screen capture turns that off, for example to take a screenshot of the window.
+While jade is using the computer, the window is hidden from screen capture (content protection set at runtime in `src/main.tsx`) so computer use does not see or click jade itself; at other times screenshots and recordings include it as usual. Settings -> General -> Hide from screen capture turns this off.
 
 ## Running it
 

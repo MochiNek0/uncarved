@@ -52,7 +52,7 @@ await plugin.close();
 
 | 方法 | 参数 | 回复 |
 |---|---|---|
-| `initialize` | `{ kernel: "0.1.0" }` | 插件清单 |
+| `initialize` | `{ kernel: "<内核版本>" }`（运行中的 `uncarved` 的版本，例如 `"0.1.9"`） | 插件清单 |
 | `hook` | `{ hook, sessionId, payload }` | transform：只含可写字段的对象；gate：`{ decision, reason? }`；observe：`{}` |
 | `$/cancel` | `{ id }`（通知） | — |
 | `shutdown` | `{}` | `{}` |

@@ -61,7 +61,7 @@ jade -v                       # 打印版本
 
 ### 斜杠命令
 
-`/clear` `/resume` `/rewind` `/retry` `/mode` `/model` `/plugins` `/mcp` `/skills` `/memory` `/undo` `/search` `/compact` `/schedule` `/suggest` `/checks` `/copy` `/sh` `/shells` `/computer` `/cost` `/help` `/exit`
+`/clear` `/resume` `/rewind` `/retry` `/mode` `/model` `/plugins` `/mcp` `/skills` `/memory` `/undo` `/search` `/compact` `/schedule` `/suggest` `/checks` `/copy` `/sh` `/shells` `/computer` `/cost` `/tasks` `/help` `/exit`
 
 - `/copy`：把最后一条回复的原文放进剪贴板，没有折行和排版符号；`/copy code` 只要其中最后一个代码块。
 - `/undo`：撤销上一轮改过的文件；在 git 仓库里，这一轮 shell 命令改动、新建、删除的文件也一起恢复（被 `.gitignore` 忽略的除外）。
@@ -79,12 +79,13 @@ jade -v                       # 打印版本
 | Ctrl+J、Alt+Enter、行尾 `\` 再回车 | 换行（Windows Terminal 里 Ctrl+Enter 也行；终端单独上报 Shift+Enter 时它也换行） |
 | Ctrl+G | 用编辑器写这条消息，存盘退出后回到输入框 |
 | Shift+Tab | 切换权限模式 |
+| Ctrl+T（或 `/tasks`、点状态栏） | 列出子 Agent 和后台命令 |
 | ↑ 或连按两次 Esc | 取回还没送到的话 |
 | 2 秒内连按两次 Ctrl+C | 直接退出，不经过任何插件 |
 
 Ctrl+G 用的编辑器依次取 `$VISUAL`、`$EDITOR`，或配置 `{"jade/editor": {"editor": "code --wait"}}`。
 
-agent 工作的时候可以接着打字：发出去的话在它下一次请求模型时就到（跟在刚执行完的工具的结果后面），不用等这一轮结束；这一轮先结束了的，当下一条消息发。
+agent 工作的时候可以接着打字（也能带图片）：发出去的话并进这一轮，跟在下一批工具结果后面交给模型，不用等这一轮结束；模型正在写最后一条回复时说的，它写完会接着回你，还算同一轮。这一轮被中断或出错时，话留在会话里，不会自动开始下一轮。
 
 ## 权限
 

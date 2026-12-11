@@ -1,5 +1,0 @@
-{
-  "id": "example/git-review",
-  "version": "1.0.0",
-  "description": "A git_diff tool and two slash commands"
-}

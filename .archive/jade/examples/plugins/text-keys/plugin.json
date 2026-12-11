@@ -1,5 +1,0 @@
-{
-  "id": "example/text-keys",
-  "command": "python",
-  "args": ["text_keys.py"]
-}

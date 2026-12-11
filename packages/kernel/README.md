@@ -67,7 +67,7 @@ await rt.send({
 | `rt.close()` | 结束会话，之后日志不再接受事件 |
 | `rt.detach()` | 宿主离开会话，会话保持可恢复，之后本实例不再可用 |
 
-**取消是协作式的**：`abort()` 之后不再开始新的步骤，正在运行的 hook、Provider、工具通过 `signal` 得知中断。忽略 `signal` 的 hook 最多运行到自己的超时；忽略 `signal` 的 Provider 或工具会让这一轮一直等到它们自己返回。内置的 Provider 都不设请求超时，需要时用 `AbortSignal.timeout()` 之类的方式在外层中断。
+**取消是协作式的**：`abort()` 之后不再开始新的步骤，正在运行的 hook、Provider、工具通过 `signal` 得知中断。忽略 `signal` 的 hook 最多运行到自己的超时；忽略 `signal` 的 Provider 或工具会让这一轮一直等到它们自己返回。内置的 Provider 不设总的请求超时（两个 OpenAI 的 Provider 只有 90 秒没收到数据就中断的空闲超时），需要时用 `AbortSignal.timeout()` 之类的方式在外层中断。
 
 内核状态完全由事件日志重建。`MemoryLogStore` 只在内存里；要持久化可以用 [`@uncarved/store-jsonl`](https://www.npmjs.com/package/@uncarved/store-jsonl)，或自己实现 `LogStore` 接口。
 

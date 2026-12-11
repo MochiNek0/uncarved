@@ -2,7 +2,7 @@
 
 [← 回到 README](../README.md)
 
-一个 `jade --serve` 进程里开 1、5、10、20 个会话，每个会话同时跑 5 轮带工具调用的真实模型对话，每轮结束等 1 秒后对整棵进程树采样，口径和提示词与 jcode 的 [bench_headless_memory.py](https://github.com/1jehuang/jcode/blob/master/scripts/bench_headless_memory.py) 相同。复现：`bun scripts/bench-serve-memory.ts --sessions 1,5,10,20 --runtime node`（`--scripted` 换成不联网的假模型）。
+一个 `jade --serve` 进程里开 1、5、10、20 个会话，每个会话同时跑 5 轮带工具调用的真实模型对话，每轮结束等 1 秒后对整棵进程树采样，口径和提示词与 jcode 的 [bench_headless_memory.py](https://github.com/1jehuang/jcode/blob/master/scripts/bench_headless_memory.py) 相同。复现（在 `apps/jade` 下）：`bun scripts/bench-serve-memory.ts --sessions 1,5,10,20 --runtime node`（`--scripted` 换成不联网的假模型）。
 
 | 工具 | 第一个会话 | 每多一个会话 | 和 jcode 比（每多一个） |
 |---|---:|---:|---|

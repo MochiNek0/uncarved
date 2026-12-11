@@ -2,7 +2,7 @@
 
 > 状态：草案；第 11 节第 1–7 步已实现（含从 npm、git 和本地目录安装/更新插件），第 8 步改名已提前完成（2026-11-05）。
 >
-> 范围：从零重写 jade 层（`apps/jade`）。旧 jade（0.1.3）已归档到 `.archive/jade`，下文的"旧 jade"和旧文件路径都指那里。uncarved 内核原则上不动；实现过程中发现内核缺的东西，记在第 10 节，逐项决定进不进内核。
+> 范围：从零重写 jade 层（`apps/jade`）。旧 jade（0.1.3）曾归档在 `.archive/jade`，2026-12-11 删除；下文的"旧 jade"和旧文件路径指它，代码在提交 `a8e1051` 里。uncarved 内核原则上不动；实现过程中发现内核缺的东西，记在第 10 节，逐项决定进不进内核。
 >
 > 参考：pi（earendil-works/pi，原 badlogic/pi-mono）的扩展系统；dsh（DeepSeek Harness，基于 cordis）的"万物皆插件"。
 
@@ -404,7 +404,7 @@ jade 对每一条的回答：5.2–5.4、3.3、3.5、第 6 节。
    大部分已完成：web、todo、ask、task、compact、mcp、skills、checks、memory、undo、mentions、continue、repeats、budget，各有测试（`test/<插件>.test.ts`）。期间核心改了两处：会话队列的竞争（上一条 `send` 刚 resolve 就再 `send`，新输入没人处理），兜底关卡只认 `approval@1` 的提供者（见第 7 节）。
    已完成：从 npm、git 和本地目录安装/更新插件（`test/install.test.ts` 覆盖本地目录、git 提交、npm 包、`--link`、`--project`、`--path`、本地改动保护和更新记录）。
    移植中发现的缺口，以后再定：~~子 Agent 的日志不能关联到父会话~~（2026-11-19 解决：子 Agent 是核心开的子会话，见 [live-tools-and-child-sessions.md](./live-tools-and-child-sessions.md)）；~~`session()` 执行期间（包括 `ctx.effect` 里立即执行的部分）调用 `session.send` 会失败，因为 Runtime 在全部插件加入之后才建~~（2026-11-21 解决：排着队等 Runtime 建好再开始，会话没能打开时 reject；`jade/schedule` 改为会话建好就先检查一次）；~~一个进程同时只有一个会话~~（2026-11-25：`SessionManager.start` 开并存的会话，`jade/serve` 用它）；工作目录和项目层插件仍按进程定，所以并存的会话都在同一目录。已经补上的："给模型留一句说明"的接口（`prompts@1.note`，memory、undo 原来各自在 `context.project` 里附说明；`/undo` 的已撤销记录仍存在 `$JADE_HOME/checkpoints`）；`jade/checks` 不再复制 jade/shell 找 shell、杀进程树的代码，改由 `shell@1` 提供。
-8. ~~功能对齐后改名为 jade~~：已提前完成（2026-11-05）。旧 jade 归档到 `.archive/jade`，新实现直接占用 `apps/jade` 和 `jade` 命令；功能对齐前，jade 只是开发中的版本。
+8. ~~功能对齐后改名为 jade~~：已提前完成（2026-11-05）。旧 jade 归档到 `.archive/jade`（2026-12-11 删除，见提交 `a8e1051`），新实现直接占用 `apps/jade` 和 `jade` 命令；功能对齐前，jade 只是开发中的版本。
 
 ## 附录 A：参考调研摘要
 

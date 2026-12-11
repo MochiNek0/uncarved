@@ -18,12 +18,18 @@
 | `JADE_THINKING` | `.env` | Anthropic 格式的请求里带不带 `thinking`（adaptive）和默认的 effort；设成 `off` 给见到这个字段就拒绝请求的服务用（例如基元律动的 egg-alpha-004），模型自己决定思不思考。可在 `/model` 的模型设置里按模型改 |
 | `JADE_PDF` | `.env` | 模型能不能直接读 PDF（只对 Claude 有效）。不设时只有 Anthropic 官方地址算能读：中转站多半不认 PDF，整个请求被拒绝。不能读时 `read_file`、`@` 引用在本地把 PDF 转成文字，历史里已有的 PDF 换成一行说明。可在 `/model` 的模型设置里按模型改 |
 | `JADE_VIDEO` | `.env` | 模型能不能直接看视频（只对 OpenAI 兼容服务有效，按 `video_url` 发；默认不能）。不能看时 `read_file` 用本机的 ffmpeg 抽帧，发带时间的图片；历史里已有的视频换成一行说明。可在 `/model` 的模型设置（Can watch videos）或桌面版的模型页里按模型改 |
+| `JADE_VISION` | `.env` | 模型能不能看图片（工具读到的图片、截图）。不设时 Claude 和 OpenAI 算能看，OpenAI 兼容服务算不能看（不支持图片的模型收到图片会拒绝整个请求）。可在 `/model` 的模型设置里按模型改 |
+| `JADE_IDLE_TIMEOUT` | `.env` | 多少秒没收到模型服务的任何数据就中断并重试，`0` 表示不限；默认 90。只对 OpenAI 和 OpenAI 兼容服务有效 |
+| `OPENAI_COMPAT_EXTRA_BODY` | `.env` | OpenAI 兼容服务每次请求合并进请求体的 JSON，例如 `{"enable_thinking":true}`；这类服务没有统一的思考力度字段，`JADE_EFFORT` 对它无效，在这里设 |
 | `JADE_SEARCH` | `.env` | 搜索服务顺序，逗号分隔 |
 | `JADE_SEARCH_RESULTS` | `.env` | 每次搜索返回条数，默认 10 |
 | `JADE_SHELL` | shell | shell 工具用的 shell，默认 bash（Windows 上是 Git Bash） |
 | `JADE_BROWSER` | shell | screenshot 工具用的浏览器（Chrome / Edge / Chromium） |
 | `JADE_AUTO_UPDATE` | shell | 设为 `off` 关闭后台自动升级 |
 | `JADE_UPDATE_CHECK` | shell | 设为 `off` 不检查更新 |
+| `JADE_CHECKS` | shell | 设为 `off` 关闭改文件后的项目检查（`jade/checks`） |
+| `JADE_NOTIFY` | shell | 设为 `off` 关闭终端的桌面通知（iTerm2、WezTerm、Ghostty） |
+| `JADE_TITLE` | shell | 设为 `off` 不让终端标签页标题跟着 jade 的状态变 |
 | `JADE_COMPUTER` | shell | 设为 `1` 打开 computer use（Beta），不管配置里怎么写；平时用 `/computer on` 就行 |
 | `HTTPS_PROXY` / `HTTP_PROXY` | shell | 模型和 web 请求走代理（Node.js 版本太旧、不支持时启动时会提示；Bun 都支持） |
 
@@ -73,12 +79,18 @@
 ```
 ~/.jade/                       # $JADE_HOME：用户层
   .env                         # 模型配置（/model 也写这里）
+  models.json                  # /model 保存的模型和各模型的设置
   config.json                  # 用户层插件配置
+  plugins.json                 # 用户停用的插件
+  mcp.json                     # 用户层 MCP 服务
+  checks.json                  # 用户层的项目检查命令
+  history.jsonl                # 输入框的历史（按工作目录）
   mode.json                    # 当前权限模式
   MEMORY.md                    # 用户层记忆（MEMORY.archive.md 是归档）
   projects/<key>/MEMORY.md     # 各项目的记忆
   plugins/                     # 用户层插件
   commands/                    # 自定义斜杠命令（<名字>.md）
+  skills/<名字>/SKILL.md        # 用户层技能
   checkpoints/                 # /undo 的文件快照和工作区快照记录（按会话；会话日志清理掉之后一起删）
   shadows/                     # 工作区快照的影子 git 仓库（按项目共用，30 天换一代；没有会话再用时删掉，定期打包）
   sessions/<id>.jsonl          # 会话日志（过期的自动清理，见上面的 keepSessionDays）
@@ -92,7 +104,13 @@
     secrets/<id>.json          # 各插件的密钥，0600
     faults.json                # 连续崩溃记录
     schedules.json             # 定时任务
+    suggest.json               # /suggest 的开关和模型（盖过 config.json）
+  cache/
+    desktop-activity.json      # 桌面版空白页方块图的缓存
 ./.jade/                       # 项目层（随代码仓库分发）
   config.json                  # 项目层插件配置（只能设标了 project 的键）
   plugins/                     # 项目层插件（首次加载需确认）
+  mcp.json、checks.json         # 项目层 MCP 服务、检查命令（仓库根目录的 .mcp.json 也认）
+  skills/<名字>/SKILL.md        # 项目层技能
+  commands/                    # 项目层自定义斜杠命令
 ```

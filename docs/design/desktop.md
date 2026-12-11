@@ -1,7 +1,7 @@
 # 设计：桌面版的协议（jade --desktop）
 
-> 状态：协议的第一版在 jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），卡片（4.3）、协议补齐、本轮改动（5.5）也做了。外壳（窗口）在 `apps/desktop`（Tauri 2 + SolidJS），做到第 6 步的 6d，加上一轮界面的修整（设置、轨迹、模型选择器，第 13 节）。第 13 节是实现时和草案不同的地方。
-> 2026-12-07 修订（未实现）：界面以 deepseek-harness 的前端为参照——侧栏按"工作区 → 会话"、工具显示成卡片、每轮结束有"改了哪些文件"的卡片和 diff 审阅。为此加了多工作区（2.2）、卡片（4.3）、本轮改动（5.5）、附件、子 Agent 的对话、模型和模式的切换，改了 G4、G5
+> 状态：协议的第一版在 jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），卡片（4.3）、协议补齐、本轮改动（5.5）也做了。外壳（窗口）在 `apps/desktop`（Tauri 2 + SolidJS），第 6 步 6a–6e 都已做，加上几轮界面的修整（设置、轨迹、模型选择器、活动和状态栏，第 13 节）；第 7 步的内存基准还没做。第 13 节是实现时和草案不同的地方。
+> 2026-12-07 修订（已随 6b–6e 实现）：界面以 deepseek-harness 的前端为参照——侧栏按"工作区 → 会话"、工具显示成卡片、每轮结束有"改了哪些文件"的卡片和 diff 审阅。为此加了多工作区（2.2）、卡片（4.3）、本轮改动（5.5）、附件、子 Agent 的对话、模型和模式的切换，改了 G4、G5
 >
 > 相关：[jade.md](./jade.md) 3.4（前端是插件）、4.3（插件的界面）；`apps/jade/plugins/serve`（无头、多会话，协议的起点）、`apps/jade/plugins/tui/frontend.ts`（终端界面用到的全部服务，协议要覆盖的范围）、`apps/jade/src/rpc.ts`（复用的 JSON-RPC）
 
@@ -279,8 +279,8 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 ## 9. 内存和流量
 
-- **外壳只保存看得见的内容：** 对话用虚拟列表，每个会话最多留约 500 项，滚出去的丢掉，往回滚再用 `session/items` 取。详情、完整的工具输出、后台任务的完整输出都只在展开时取。
-- **jade 这一侧不另存一份：** `session/items` 和 `item/details` 每次从 `Session.history()` 和 `renderers@1` 现算。如果太慢，再给每个会话加一份按 `seq` 的小缓存（只存 Item，不存详情），会话关掉时扔掉。
+- **外壳只保存看得见的内容：** 每个会话最多留 500 项（`apps/desktop/src/store.ts` 的 `MAX_ITEMS`），滚出去的丢掉，往回滚再用 `session/items` 取；没有用虚拟列表（[performance-optimization.md](../performance-optimization.md) 4.1）。详情、完整的工具输出、后台任务的完整输出都只在展开时取。
+- **jade 这一侧只存算好的对话项：** 从日志重放出的对话项按会话记着算到的 `seq`，之后的事件到了接着算，翻页、取展开内容不再重读日志；工具项的 diff 块按工具调用记着（`plugins/desktop/frontend.ts` 的 `replayed`、`withWritten`）。`plugins.changed` 时丢掉重算。见 [performance-optimization.md](../performance-optimization.md)。
 - **流式输出合批：** `delta` 每 30 ms 一条，后台任务的输出每 100 ms 一条（同 `tui` 的 `JOB_REDRAW_MS`）。
 - **截图：** computer use 的截图结果在 Item 里是 `image` 块，只放缩略图（最长边 256 px 的 data URL），原图用 `item/details` 取。
 - **diff：** 卡片里的 `diff` 块受 4.3 的 16 KB 限制；"本轮改动"的完整 diff 只在打开审阅时经 `turn/diff` 一个文件一个文件地取。外壳超过 5000 行的 diff 不再高亮。
@@ -305,8 +305,8 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 ## 12. 待定
 
-- 外壳写 Item 用哪种 markdown 渲染：要能增量（只重新解析最后一段）。
-- `session/items` 现算的速度：要拿一个几 MB 的真实会话量一下，决定要不要第 9 节的缓存。
+- ~~外壳写 Item 用哪种 markdown 渲染：要能增量~~：已做，流式输出时完成的块只渲染一次，只重新解析最后两块（`apps/desktop/src/markdown.ts` 的 `streamMarkdown`）。
+- ~~`session/items` 现算的速度、要不要第 9 节的缓存~~：量过，加了（第 9 节，[performance-optimization.md](../performance-optimization.md)）。
 - 要不要给 `UI` 加 `edit`（第 7 节），让 `jade/editor` 在桌面版里也能用。
 - 外壳打开的文件夹不是 git 仓库、或者在 WSL 里时，`jade` 用哪一份（Windows 的还是 WSL 的）。
 - 右侧面板除了 diff 审阅以外要不要文件树、终端、网页预览（deepseek-harness 都有）。文件树和预览外壳自己能做，不用协议；终端要 jade 这一侧给伪终端，量比较大，先不做。

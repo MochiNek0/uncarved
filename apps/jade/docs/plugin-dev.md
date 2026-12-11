@@ -72,7 +72,7 @@ export default definePlugin({
 }
 ```
 
-- `@uncarved/jade-api` 只有类型和 `definePlugin`（原样返回传给它的对象，只为了让编辑器知道 `ctx` 的类型）。要写进 `dependencies`，不能写进 `devDependencies`：`jade plugins add` 装依赖时不装开发依赖。
+- `@uncarved/jade-api` 主要是类型和 `definePlugin`（原样返回传给它的对象，只为了让编辑器知道 `ctx` 的类型），另有几个小工具（`plainText`，子路径 `/services`、`/frontend`、`/rpc`、`/diff`、`/usage`），都不依赖 jade 本身。要写进 `dependencies`，不能写进 `devDependencies`：`jade plugins add` 装依赖时不装开发依赖。
 - 别的插件提供的服务（`commands@1`、`prompts@1`、`approval@1`……）的类型在 `@uncarved/jade-api/services`。`ctx.require` 取 `requires` 里的服务，`ctx.service` 取 `optional` 里的，没有提供者时返回 `undefined`。
 - 不要 import `@uncarved/jade` 本身：那会在进程里加载第二份宿主。运行时要用的东西都从 `ctx` 拿。
 - 入口可以直接是 `.ts`，Node 22.18+ 和 Bun 都能加载，不用编译。在 Node 上只能用不需要转换就能去掉类型的语法（不能用 `enum`、`namespace`、参数属性），只导入类型时要写成 `import type`。
