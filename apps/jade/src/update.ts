@@ -16,7 +16,8 @@ export type { AutoUpdateResult, Install } from "./api.ts";
 export const PACKAGE = "@uncarved/jade";
 /** 正在运行的 jade 的版本 */
 export const VERSION: string = JSON.parse(readFileSync(path.join(packageDir(), "package.json"), "utf8")).version;
-const REGISTRY_URL = `https://registry.npmjs.org/${encodeURIComponent(PACKAGE)}`;
+/** 和 npm 客户端一样只转义作用域后面的 /（@uncarved%2fjade） */
+const REGISTRY_URL = `https://registry.npmjs.org/${PACKAGE.replace("/", "%2f")}`;
 export const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 const TIMEOUT_MS = 5000;
 /** 后台升级最多跑这么久；锁文件比这更旧就当作上次升级的进程已经不在了 */
@@ -29,18 +30,32 @@ export function isNewer(a: string, b: string): boolean {
   return valid(a) !== null && valid(b) !== null && gt(a, b);
 }
 
-/** 稳定版取 latest，预发布取 next；安装时始终固定到查到的确切版本 */
+/**
+ * 稳定版取 latest（必须是正式版）；预发布取 latest 和 next 里更新的那个：next 落后或者没有时照样拿到正式版。
+ * 安装时始终固定到查到的确切版本
+ */
 export async function fetchLatest(channel: UpdateChannel = "stable", signal?: AbortSignal, fetcher: (input: string | URL | Request, init?: RequestInit) => Promise<Response> = fetch): Promise<string> {
   const res = await fetcher(REGISTRY_URL, {
-    headers: { accept: "application/json" },
+    // 精简的包信息（只有 dist-tags 和各版本的安装信息），不带每个版本的 README
+    headers: { accept: "application/vnd.npm.install-v1+json" },
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]) : AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`npm registry answered ${res.status}`);
   const { "dist-tags": tags } = (await res.json()) as { "dist-tags"?: Record<string, unknown> };
-  const version = tags?.[channel === "stable" ? "latest" : "next"];
-  if (typeof version !== "string" || !valid(version)) throw new Error(`npm registry gave no ${channel} version`);
-  if ((channel === "stable") !== (prerelease(version) === null)) throw new Error(`npm ${channel} tag points to the wrong release channel`);
-  return version;
+  const tag = (name: string) => {
+    const v = tags?.[name];
+    return typeof v === "string" && valid(v) ? v : undefined;
+  };
+  const latest = tag("latest");
+  if (channel === "stable") {
+    if (!latest) throw new Error("npm registry gave no stable version");
+    if (prerelease(latest) !== null) throw new Error(`npm latest tag points to a prerelease (${latest})`);
+    return latest;
+  }
+  const next = tag("next");
+  const newest = latest && next ? (gt(next, latest) ? next : latest) : (next ?? latest);
+  if (!newest) throw new Error("npm registry gave no version");
+  return newest;
 }
 
 const cacheFile = (home: string, channel: UpdateChannel) => path.join(home, channel === "stable" ? "update-check.json" : "update-check-prerelease.json");
@@ -66,6 +81,7 @@ export async function newerVersion(home: string, opts: { now?: number; current?:
     const c = JSON.parse(await readFile(file, "utf8")) as Partial<CheckCache>;
     if (typeof c.checkedAt === "number" && (typeof c.latest === "string" || c.latest === null)) cache = c as CheckCache;
   } catch {}
+  // 旧版缓存没有 channel（当时也不分通道），一律重查
   if (cache?.channel !== channel) cache = undefined;
   if (opts.force || !cache || now - cache.checkedAt >= CHECK_EVERY_MS || now < cache.checkedAt) {
     try {
@@ -243,18 +259,19 @@ export async function autoUpdate(home: string, latest: string, opts: { install?:
   return ok ? { status: "installed" } : { status: "failed", log };
 }
 
-async function updateStatus(home: string): Promise<UpdateStatus> {
-  const [attempt, checks, busy] = await Promise.all([
+/** busy 和 takeLock 用同一个标准：比安装超时还旧的锁是上次异常退出留下的，不算在装 */
+async function updateStatus(home: string, channel: UpdateChannel = "stable"): Promise<UpdateStatus> {
+  const [attempt, checkedAt, busy] = await Promise.all([
     readFile(path.join(home, "update-attempt.json"), "utf8")
       .then((t) => JSON.parse(t) as UpdateAttempt)
       .catch(() => undefined),
-    Promise.all((["stable", "prerelease"] as const).map((channel) => readFile(cacheFile(home, channel), "utf8")
-      .then((t) => (JSON.parse(t) as CheckCache).checkedAt)
-      .catch(() => undefined))),
-    stat(path.join(home, "update.lock")).then(() => true, () => false),
+    readFile(cacheFile(home, channel), "utf8")
+      .then((t) => JSON.parse(t) as Partial<CheckCache>)
+      .then((c) => (c.channel === channel && typeof c.checkedAt === "number" ? c.checkedAt : undefined))
+      .catch(() => undefined),
+    stat(path.join(home, "update.lock")).then((s) => Date.now() - s.mtimeMs < INSTALL_TIMEOUT_MS, () => false),
   ]);
-  const checkedAt = Math.max(...checks.filter((at): at is number => typeof at === "number"));
-  return { busy, ...(Number.isFinite(checkedAt) ? { checkedAt } : {}), ...(attempt ? { attempt } : {}), logPath: path.join(home, "update.log") };
+  return { busy, ...(checkedAt !== undefined ? { checkedAt } : {}), ...(attempt ? { attempt } : {}), logPath: path.join(home, "update.log") };
 }
 
 /** 只读文件末尾：日志可能很大，也可能正在写入；单行和总字节都设上限 */
@@ -294,7 +311,7 @@ export function updater(home: string, opts: { install?: Install; latest?: () => 
     newer: (force, channel) => newerVersion(home, { ...(opts.latest ? { latest: opts.latest } : {}), ...(force ? { force } : {}), ...(channel ? { channel } : {}) }),
     autoEnabled: autoUpdateEnabled,
     upgrade: (latest, force) => autoUpdate(home, latest, { install, ...(opts.command ? { command: opts.command } : {}), ...(force ? { force } : {}) }),
-    status: () => updateStatus(home),
+    status: (channel) => updateStatus(home, channel),
     log: (lines) => readUpdateLog(home, lines),
   };
 }

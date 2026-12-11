@@ -30,7 +30,7 @@ import { UpdateIndicator } from "./UpdateIndicator.tsx";
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg），应用图标也是从它画的
 import mascot from "../../../jade/assets/logo.svg";
 import { messages } from "../i18n.ts";
-import { createDesktopUpdates, type Updates } from "../desktop-updates.ts";
+import { createDesktopUpdates, type DesktopUpdateController, type Updates } from "../desktop-updates.ts";
 import { CHECK_EVERY_MS } from "../updates.ts";
 import type { AskParams, InputParams, SelectParams, StatusSegment } from "../protocol.ts";
 
@@ -78,10 +78,6 @@ const m = messages(
     contextHint: "Context: the last reply's input plus output, roughly where the next request starts, out of the model's context window",
     spentHint: "Session token usage, including sub-agents and compaction",
     spent: (input: string, output: string) => `tokens ${input} in / ${output} out`,
-    newDesktop: (v: string) => `Jade desktop ${v} is available.`,
-    download: "Download",
-    readyDesktop: (v: string) => `Jade desktop ${v} is downloaded and installs when you quit.`,
-    installFailed: (why: string) => `Couldn't install the update: ${why}`,
     spentMoney: (amount: string) => `spent ${amount}`,
     moreStatus: "More status",
     ctx: "ctx",
@@ -140,10 +136,6 @@ const m = messages(
     speedLast: "上一次回复的输出速度",
     cacheHint: "提示词缓存命中率：上一次请求的，和这个会话里这个模型的平均值",
     cache: (last, avg) => `缓存 ${last}（平均 ${avg}）`,
-    newDesktop: (v) => `Jade 桌面版 ${v} 已发布。`,
-    download: "下载",
-    readyDesktop: (v) => `Jade 桌面版 ${v} 已下载，退出时安装。`,
-    installFailed: (why) => `更新没装上：${why}`,
   },
 );
 
@@ -170,35 +162,45 @@ interface Side {
 export function Shell(props: { app: App; host: Host }) {
   const a = props.app;
   const st = a.state;
-  const desktopUpdates = createMemo(() =>
-    props.host.updates
-      ? createDesktopUpdates(props.host.updates, {
-          available: (v) => m().newDesktop(v),
-          download: m().download,
-          ready: (v) => m().readyDesktop(v),
-          installFailed: (why) => m().installFailed(why),
-        }, () => {}, () => prefs.updateChannel())
-      : undefined,
-  );
-  onMount(() => {
-    const u = desktopUpdates?.();
-    if (!u) return;
+  const host = props.host.updates;
+  // Windows 上装更新之前 Rust 先让所有 jade 退出（安装包接手后进程直接退出）；没装上时把原来起着的工作区重新连上
+  const desktopUpdates = host
+    ? createDesktopUpdates(
+        {
+          ...host,
+          async install() {
+            const running = a.running();
+            try {
+              await host.install();
+            } catch (e) {
+              for (const ws of running) void a.reconnect(ws);
+              throw e;
+            }
+          },
+        },
+        () => prefs.updateChannel(),
+      )
+    : undefined;
+  // 后台检查：启动画面淡出之后查一次，之后每次查完隔 CHECK_EVERY_MS 再查（比缓存的有效期稍长，必定联网）。
+  // 设置里打开、关掉自动更新马上生效。开发时（bunx tauri dev）不查
+  const [restored, setRestored] = createSignal(false);
+  onMount(() => void desktopUpdates?.restore().finally(() => setRestored(true)));
+  createEffect(() => {
+    const u = desktopUpdates;
+    if (!u || !restored() || !prefs.checkUpdates() || import.meta.env.DEV) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let periodic: ReturnType<typeof setInterval> | undefined;
     let gone = false;
+    const loop = (delay: number) => {
+      timer = setTimeout(() => {
+        void u.check(true).finally(() => {
+          if (!gone) loop(CHECK_EVERY_MS);
+        });
+      }, delay);
+    };
+    loop(5000);
     onCleanup(() => {
       gone = true;
       clearTimeout(timer);
-      clearInterval(periodic);
-    });
-    void u.restore().then(() => {
-      if (gone) return;
-      // 开发时（bunx tauri dev）不查；启动画面淡出之后提示才看得见
-      if (!prefs.checkUpdates() || import.meta.env.DEV) return;
-      timer = setTimeout(() => void u.check(true), 5000);
-      periodic = setInterval(() => {
-        if (prefs.checkUpdates()) void u.check(true);
-      }, CHECK_EVERY_MS);
     });
   });
   const choose = async () => {
@@ -244,14 +246,17 @@ export function Shell(props: { app: App; host: Host }) {
       <Sidebar app={a} choose={choose} side={side} openSettings={() => {
         setDrawer(false);
         a.openSettings();
-      }} />
+      }} updates={desktopUpdates} />
       <Show when={narrow() && drawer()}>
         <div class="drawer-mask" onClick={() => setDrawer(false)} />
       </Show>
       {/* 右边一块：最上面一行只有窗口的按钮（拖动窗口用），下面是对话和改动栏 */}
       <div class="work">
         <div class="window-bar" data-tauri-drag-region>
-          <Show when={desktopUpdates?.()}>{(u) => <UpdateIndicator updates={u()} onDetails={() => a.openSettings("about")} />}</Show>
+          {/* 侧栏收起时，侧栏顶部的更新入口挪到这一行的最左边（同一高度），图标和下面标题栏的吉祥物左对齐 */}
+          <Show when={!side.shown() && desktopUpdates}>
+            <UpdateIndicator updates={desktopUpdates!} onDetails={() => a.openSettings("about")} />
+          </Show>
           <WindowControls />
         </div>
         <div class="work-body">
@@ -305,7 +310,7 @@ export function Shell(props: { app: App; host: Host }) {
         </div>
       </div>
       <Show when={st.settings}>
-        <Settings app={a} updates={desktopUpdates?.()} />
+        <Settings app={a} updates={desktopUpdates} />
       </Show>
       <Dialogs app={a} />
       <Toasts app={a} updates={props.host.updates} />
@@ -540,7 +545,7 @@ function displayName(st: App["state"], ws: string): { name: string; parent?: str
   return { name, parent: cwd.replace(/[\\/]+$/, "").split(/[\\/]/).at(-2) };
 }
 
-function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings: () => void }) {
+function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings: () => void; updates?: DesktopUpdateController | undefined }) {
   const st = props.app.state;
   const order = createMemo(() => shownWorkspaces(st));
   /** 先列这么多个工作区，"更多"再多列；现在看的那个排在后面也列出来 */
@@ -573,6 +578,10 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
   };
   return (
     <aside class="sidebar" aria-hidden={!props.side.shown()}>
+      {/* 最上面一行和右边的窗口按钮同高：拖动窗口用，有桌面版更新时放更新的入口 */}
+      <div class="side-top" data-tauri-drag-region>
+        <Show when={props.updates}>{(u) => <UpdateIndicator updates={u()} onDetails={() => props.app.openSettings("about")} />}</Show>
+      </div>
       <div class="brand" data-tauri-drag-region>
         {/* 点标志回到没选文件夹的页（方块图） */}
         <button class="brand-home" title={m().overview} onClick={() => props.app.showOverview()}>

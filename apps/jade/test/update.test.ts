@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { checkForUpdate } from "../plugins/update/index.ts";
@@ -83,7 +83,18 @@ describe("update check", () => {
     const response = (tags: Record<string, string>) => new Response(JSON.stringify({ "dist-tags": tags }), { status: 200 });
     expect(await fetchLatest("stable", undefined, async () => response({ latest: "0.3.0", next: "0.4.0-beta.1" }))).toBe("0.3.0");
     expect(await fetchLatest("prerelease", undefined, async () => response({ latest: "0.3.0", next: "0.4.0-beta.1" }))).toBe("0.4.0-beta.1");
-    await expect(fetchLatest("prerelease", undefined, async () => response({ latest: "0.3.0" }))).rejects.toThrow("no prerelease version");
+    // 预发布通道取 latest 和 next 里更新的：next 没有或落后时拿到正式版
+    expect(await fetchLatest("prerelease", undefined, async () => response({ latest: "0.3.0" }))).toBe("0.3.0");
+    expect(await fetchLatest("prerelease", undefined, async () => response({ latest: "0.4.0", next: "0.4.0-beta.1" }))).toBe("0.4.0");
+    await expect(fetchLatest("stable", undefined, async () => response({ latest: "0.4.0-beta.1" }))).rejects.toThrow("prerelease");
+    await expect(fetchLatest("prerelease", undefined, async () => response({}))).rejects.toThrow("no version");
+    // 精简的包信息，包名只转义 /
+    let asked: { url: string; accept: string | null } | undefined;
+    await fetchLatest("stable", undefined, async (url, init) => {
+      asked = { url: String(url), accept: new Headers(init?.headers).get("accept") };
+      return response({ latest: "0.3.0" });
+    });
+    expect(asked).toEqual({ url: "https://registry.npmjs.org/@uncarved%2fjade", accept: "application/vnd.npm.install-v1+json" });
   });
 
   test("reads only the tail of the update log and reports persistent status", async () => {
@@ -98,6 +109,10 @@ describe("update check", () => {
     expect(log.lines[0]!.length).toBeLessThanOrEqual(2001);
     expect(log.truncated).toBe(true);
     expect(log).toMatchObject({ busy: true, attempt: { version: "0.3.0", ok: true } });
+    // 比安装超时还旧的锁是异常退出留下的，不算在装
+    const old = new Date(Date.now() - 11 * 60 * 1000);
+    await utimes(path.join(home, "update.lock"), old, old);
+    expect((await readUpdateLog(home)).busy).toBe(false);
   });
 
   test("detects how jade was installed", () => {

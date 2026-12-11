@@ -182,9 +182,9 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `model/fetch` | `{ service: { id?, kind, baseURL?, apiKey? } }` | `{ models: string[] }` | `fetchModelList`：问服务要模型列表，密钥不给时用 `id` 那个服务的。取不到回 1006 |
 | `mode/list` | `{ session }` | `{ current, modes: [{ name, description }] }` | `modes@1`；没有这个服务时 `-32601` |
 | `mode/set` | `{ session, mode }` | `{}` | `modes.set`，从下一个工具调用起生效；变化经 `mode` 通知 |
-| `update/check` | `{ channel?: "stable" \| "prerelease" }` | `{ version, channel, install: "npm" \| "bun" \| "pnpm" \| "yarn" \| "dev", latest? }` | 设置里的 Jade 更新：核心 `update@1.newer(true, channel)`，绕过缓存和自动检查开关立即查 npm；稳定版取 `latest`，预发布取 `next`。失败把原因作为 RPC 错误返回。`initialize` 的 `services.update` |
-| `update/install` | `{ latest }` | `{ status: "installed" } \| { status: "skipped", why: "busy" \| "failed-recently" \| "unsupported" \| "installed" } \| { status: "failed", log }` | 核心 `update@1.upgrade(latest, true)` 后台安装指定的确切版本；手动操作不受自动升级开关和失败重试冷却限制。安装完成后外壳关闭当前工作区的会话、等旧进程退出再启动新进程，其他工作区不受影响 |
-| `update/status` | `{}` | `{ busy, checkedAt?, attempt?: { version, at, ok }, logPath }` | 安装锁、上次检查和最近一次完成记录；`attempt` 是持久记录，重开设置也能知道是否已有版本待重启 |
+| `update/check` | `{ channel?: "stable" \| "prerelease" }` | `{ version, channel, install: "npm" \| "bun" \| "pnpm" \| "yarn" \| "dev", latest? }` | 设置里的 Jade 更新：核心 `update@1.newer(true, channel)`，绕过缓存和自动检查开关立即查 npm；稳定版取 `latest`（必须是正式版），预发布取 `latest` 和 `next` 里更新的那个（`next` 落后或没有时照样拿到正式版）。失败把原因作为 RPC 错误返回。`initialize` 的 `services.update` |
+| `update/install` | `{ latest }` | `{ status: "installed" } \| { status: "skipped", why: "busy" \| "failed-recently" \| "unsupported" \| "installed" } \| { status: "failed", log }` | 核心 `update@1.upgrade(latest, true)` 后台安装指定的确切版本；手动操作不受自动升级开关和失败重试冷却限制。安装完成后由用户点"重启工作区"：有回复或后台任务在跑时先确认；外壳关闭当前工作区的会话、等旧进程退出再启动新进程，再重新打开原来开着的会话，其他工作区不受影响 |
+| `update/status` | `{ channel?: "stable" \| "prerelease" }` | `{ busy, checkedAt?, attempt?: { version, at, ok }, logPath }` | 安装锁（比安装超时还旧的锁不算 busy）、这个通道的上次检查和最近一次完成记录；外壳在 busy 时每 3 秒再查一次；`attempt` 是持久记录，重开设置也能知道是否已有版本待重启 |
 | `update/log` | `{ lines?: number }` | `{ busy, checkedAt?, attempt?, logPath, lines: string[], truncated }` | 安全读取 `$JADE_HOME/update.log` 末尾（最多 80 行、64 KB），不接受调用方给出的路径 |
 
 模型是整个进程（工作区）共用的配置，模式按会话（`modes@1` 按调用方给实例）。

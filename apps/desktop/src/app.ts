@@ -24,6 +24,9 @@ const m = messages(
     thisSession: "this session",
     deleteSession: (title: string) => `Delete "${title}"?`,
     deleteSessionDetail: "The conversation is deleted for good, with its sub-agents' conversations. Files it changed stay as they are.",
+    restartBusy: "Restart this workspace now?",
+    restartBusyDetail: "A reply or a background job is still running here. Restarting stops it; the conversations reopen afterwards.",
+    restart: "Restart",
     deleteFolderSessions: (n: number) => `Its ${n === 1 ? "session is" : `${n} sessions are`} deleted for good. The folder and its files are not touched.`,
     deleteFolderEmpty: "It has no sessions; it is only removed from the sidebar. The folder and its files are not touched.",
     deleteFolder: (name: string) => `Delete ${name} from Jade?`,
@@ -47,6 +50,9 @@ const m = messages(
     thisSession: "这个会话",
     deleteSession: (title) => `删除「${title}」？`,
     deleteSessionDetail: "这段对话会被永久删除，连同它的子 Agent 的对话。它改过的文件保持原样。",
+    restartBusy: "现在重启这个工作区？",
+    restartBusyDetail: "这里还有回复或后台任务在运行，重启会把它停掉；对话之后会重新打开。",
+    restart: "重启",
     deleteFolderSessions: (n) => `它的 ${n} 个会话会被永久删除。文件夹和里面的文件不会动。`,
     deleteFolderEmpty: "它没有会话，只是从侧栏里拿掉。文件夹和里面的文件不会动。",
     deleteFolder: (name) => `从 Jade 里删除 ${name}？`,
@@ -340,15 +346,43 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     return c.request<T>(method, params);
   };
 
-  /** 安装好 Jade 后重启当前工作区：先关会话，等旧进程退出，再用新版本启动 */
-  async function restartWorkspace(ws: string) {
+  /**
+   * 安装好 Jade 后重启这个工作区：有回复或后台任务在跑时先问；关好会话、等旧进程退出，用新版本启动，再把原来开着的会话打开。
+   * 用户取消时返回 false
+   */
+  async function restartWorkspace(ws: string): Promise<boolean> {
     const c = conns.get(ws);
-    if (!c) return;
+    if (!c) return (await connect(ws)) !== undefined;
+    const open = Object.values(state.sessions).filter((s) => s.ws === ws && !s.watch);
+    const busy = open.some((s) => s.busy) || Object.values(state.jobs).some((j) => j.ws === ws && !j.done);
+    if (busy) {
+      const answer = await ask(ws, "select", { title: m().restartBusy, detail: m().restartBusyDetail, options: [{ label: m().restart, value: "restart" }, { label: m().cancel, value: "cancel", current: true }] } as SelectParams & InputParams, undefined, true);
+      if (answer !== "restart") return false;
+    }
+    const ids = open.map((s) => s.id);
+    const current = state.current && ids.includes(state.current) ? state.current : undefined;
     const exited = c.exited;
     for (const s of Object.values(state.sessions)) if (s.ws === ws) await closeSession(s.id);
-    stop(ws);
+    // 不经过 stop()：它把工作区标成 stopped，设置页看到会马上 retry，新进程可能在旧的退出之前就起来
+    conns.delete(ws);
+    idleSince.delete(ws);
+    update((a) => {
+      const w = a.workspaces[ws];
+      if (w) w.process = "starting";
+    });
+    c.close();
     await exited;
-    await connect(ws);
+    if (!(await connect(ws))) return true;
+    for (const id of ids) await openSession(ws, id);
+    if (current) await openSession(ws, current);
+    return true;
+  }
+
+  /** 这个工作区的 jade 被外面停掉之后（装桌面版更新失败）：等它退出，最多等几秒，再连上 */
+  async function reconnect(ws: string) {
+    const c = conns.get(ws);
+    if (c) await Promise.race([c.exited, new Promise((r) => setTimeout(r, 6000))]);
+    if (!conns.has(ws)) await connect(ws);
   }
 
   /** 侧栏：问任意一个起着的 jade 要全局的会话索引 */
@@ -877,7 +911,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   // 设置里的 Jade 更新：检查立即联网；安装只作用于这次启动的进程，完成后由用户重启当前工作区
   const checkJadeUpdate = (ws: string, channel: UpdateChannel = "stable") => request<JadeUpdateCheck>(ws, "update/check", { channel });
   const installJadeUpdate = (ws: string, latest: string) => request<AutoUpdateResult>(ws, "update/install", { latest });
-  const jadeUpdateStatus = (ws: string) => request<UpdateStatus>(ws, "update/status");
+  const jadeUpdateStatus = (ws: string, channel: UpdateChannel = "stable") => request<UpdateStatus>(ws, "update/status", { channel });
   const jadeUpdateLog = (ws: string) => request<UpdateLog>(ws, "update/log", { lines: 80 });
 
   /** 打开设置，page 是哪一页；不给时停在上次那页 */
@@ -1033,6 +1067,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     jadeUpdateStatus,
     jadeUpdateLog,
     restartWorkspace,
+    reconnect,
     loadActivity,
     pluginList,
     setPlugin,

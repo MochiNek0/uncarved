@@ -502,8 +502,8 @@ export interface Updater {
   autoEnabled(): boolean;
   /** 在后台把 jade 升级到指定的确切版本，下次启动生效；force 跳过最近失败版本的自动重试冷却 */
   upgrade(latest: string, force?: boolean): Promise<AutoUpdateResult>;
-  /** 安装锁、检查时间和最近一次完成记录 */
-  status(): Promise<UpdateStatus>;
+  /** 安装锁、这个通道（默认 stable）的上次检查时间和最近一次完成记录 */
+  status(channel?: UpdateChannel): Promise<UpdateStatus>;
   /** 安全读取更新日志末尾；不接收调用方给出的路径 */
   log(lines?: number): Promise<UpdateLog>;
 }

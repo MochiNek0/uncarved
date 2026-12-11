@@ -10,7 +10,7 @@ import { type FontSize, type Language, prefs, type Theme } from "../prefs.ts";
 import type { SettingsPage } from "../store.ts";
 import type { Install } from "../protocol.ts";
 import { isNewer } from "../updates.ts";
-import type { DesktopUpdateStatus } from "../desktop-updates.ts";
+import type { DesktopUpdateController } from "../desktop-updates.ts";
 import type { Release } from "../updates.ts";
 import { I } from "./icons.tsx";
 import { ModelsPage } from "./Models.tsx";
@@ -54,7 +54,9 @@ const m = messages(
     restarting: "Restarting…",
     jadeInstalled: (v: string) => `Jade ${v} is installed. Restart this workspace to use it; other workspaces will use it next time they start.`,
     restartWorkspace: "Restart workspace",
-    jadeUpdateSkipped: (why: string) => `Update skipped: ${why}`,
+    jadeUpdateBusy: "Another jade is installing an update. Try again when it finishes.",
+    jadeUpdateUnsupportedInstall: "This jade can't update itself: the package manager it was installed with wasn't found.",
+    jadeUpdateFailedRecently: "This version failed to install recently.",
     jadeDev: "This jade runs from a checkout or npm link. Update it with git or reinstall the global package.",
     jadeUpdateUnsupported: "This jade cannot check for updates inside the desktop app. Update jade, then reopen this page.",
     checkNow: "Check for updates",
@@ -70,11 +72,11 @@ const m = messages(
     checkFailed: (why: string) => `Couldn't check: ${why}`,
     updateFailedLog: "Update failed; see the log:",
     autoCheck: "Update automatically",
-    autoCheckHint: "Checks every 6 hours and installs updates in the background. This controls both Jade Desktop and the jade/update plugin.",
+    autoCheckHint: "Checks every 6 hours and gets updates ready in the background. Changing it here also changes the jade/update plugin.",
     updateChannel: "Release channel",
     stable: "Stable",
     prerelease: "Prerelease",
-    channelHint: "Prerelease uses GitHub prereleases and the npm next tag; it may be less reliable.",
+    channelHint: "Prerelease also gets betas (GitHub prereleases, npm next) as well as every stable release. Changing it here also changes jade/update.",
     lastChecked: "Last checked",
     neverChecked: "Never",
     viewLog: "View log",
@@ -118,7 +120,9 @@ const m = messages(
     restarting: "正在重启…",
     jadeInstalled: (v) => `Jade ${v} 已安装。重启当前工作区后生效；其他工作区下次启动时使用新版本。`,
     restartWorkspace: "重启工作区",
-    jadeUpdateSkipped: (why) => `暂时没有更新：${why}`,
+    jadeUpdateBusy: "另一个 Jade 正在安装更新，完成后再试。",
+    jadeUpdateUnsupportedInstall: "这个 Jade 不能自动更新：找不到安装它的包管理器。",
+    jadeUpdateFailedRecently: "这个版本最近安装失败过。",
     jadeDev: "这个 Jade 来自代码仓库或 npm link，请用 git 更新，或重新安装全局包。",
     jadeUpdateUnsupported: "当前 Jade 不支持在桌面版内检查更新。请先升级 Jade，再重新打开此页。",
     checkNow: "检查更新",
@@ -134,11 +138,11 @@ const m = messages(
     checkFailed: (why) => `检查失败：${why}`,
     updateFailedLog: "更新失败，日志：",
     autoCheck: "自动更新",
-    autoCheckHint: "每 6 小时检查一次，并在后台安装更新。此开关同时控制 Jade 桌面版和 jade/update 插件。",
+    autoCheckHint: "每 6 小时检查一次，在后台准备好更新。在这里修改时，jade/update 插件的设置也会一起改。",
     updateChannel: "更新通道",
     stable: "稳定版",
     prerelease: "预发布",
-    channelHint: "预发布使用 GitHub prerelease 和 npm next 标签，稳定性可能较低。",
+    channelHint: "预发布除了所有正式版，还会收到测试版（GitHub prerelease、npm next）。在这里修改时，jade/update 也会一起改。",
     lastChecked: "上次检查",
     neverChecked: "尚未检查",
     viewLog: "查看日志",
@@ -205,9 +209,10 @@ function Row(props: { title: string; hint?: JSX.Element; children: JSX.Element }
   );
 }
 
-type DesktopUpdates = ReturnType<typeof import("../desktop-updates.ts")["createDesktopUpdates"]>;
-
-/** 开关和通道是用户级设置：同步到当前及所有正在运行的工作区 */
+/**
+ * 开关和通道是用户级设置：用户在这里改时写到当前及所有正在运行的工作区的 jade/update。
+ * 只在用户改的时候写：打开页面时不写，免得把在插件页或 config.json 里改过的值悄悄改回去
+ */
 async function syncJadeUpdates(app: App, ws: string | undefined, patch: Record<string, boolean | string>) {
   const targets = new Set([...(ws ? [ws] : []), ...app.running()]);
   const results: Awaited<ReturnType<App["setPlugin"]>>[] = [];
@@ -221,12 +226,8 @@ async function syncJadeUpdates(app: App, ws: string | undefined, patch: Record<s
 const timeText = (at: number | undefined) => at === undefined ? m().neverChecked : new Date(at).toLocaleString();
 
 /** 关于页里桌面版的版本和更新：窗口共享后台下载的进度和待安装状态，重开设置不用再下载一次 */
-function DesktopVersion(props: { app: App; ws: string | undefined; updates: DesktopUpdates }) {
-  const status = () => props.updates.status() as DesktopUpdateStatus;
-  onMount(() => void (async () => {
-    if (props.ws) await syncJadeUpdates(props.app, props.ws, { enabled: prefs.checkUpdates() });
-    await syncJadeUpdates(props.app, props.ws, { channel: prefs.updateChannel() });
-  })());
+function DesktopVersion(props: { app: App; ws: string | undefined; updates: DesktopUpdateController }) {
+  const status = () => props.updates.status();
   const page = (release: Release) => (
     <button class="link" onClick={() => void props.updates.open(release.url).catch(() => {})}>
       {m().download}
@@ -266,6 +267,7 @@ function DesktopVersion(props: { app: App; ws: string | undefined; updates: Desk
   };
   const busy = () => status().kind === "checking" || status().kind === "downloading";
   const setChannel = (channel: "stable" | "prerelease") => {
+    if (channel === prefs.updateChannel()) return;
     prefs.setUpdateChannel(channel);
     void syncJadeUpdates(props.app, props.ws, { channel });
     void props.updates.check();
@@ -311,13 +313,23 @@ function JadeVersion(props: { app: App; ws: string; supported: boolean }) {
   const [logError, setLogError] = createSignal<string | undefined>();
   const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
   const current = () => props.app.state.workspaces[props.ws]?.info?.jade ?? "";
+  /** 上次检查时间和安装状态；别的 jade（或后台）正在装时每隔几秒再看一次，装完显示结果 */
+  let poll: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(poll));
   const restore = async () => {
+    clearTimeout(poll);
     if (!props.supported) return;
     try {
-      const r = await props.app.jadeUpdateStatus(props.ws);
+      const r = await props.app.jadeUpdateStatus(props.ws, prefs.updateChannel());
       setLastChecked(r.checkedAt);
-      if (r.attempt?.ok && isNewer(r.attempt.version, current())) setStatus({ kind: "installed", latest: r.attempt.version });
-      else if (r.busy) setStatus({ kind: "installing", latest: r.attempt?.version ?? "" });
+      const kind = status().kind;
+      // 手动操作进行中时只更新时间，不改状态
+      if (kind !== "idle" && kind !== "installing") return;
+      if (r.busy) {
+        setStatus({ kind: "installing", latest: "" });
+        poll = setTimeout(() => void restore(), 3000);
+      } else if (r.attempt?.ok && isNewer(r.attempt.version, current())) setStatus({ kind: "installed", latest: r.attempt.version });
+      else if (kind === "installing") setStatus(r.attempt && !r.attempt.ok ? { kind: "failed", why: m().updateFailedLog } : { kind: "idle" });
     } catch {
       // 旧版没有状态方法时仍可手动检查
     }
@@ -329,7 +341,7 @@ function JadeVersion(props: { app: App; ws: string; supported: boolean }) {
     try {
       const r = await props.app.checkJadeUpdate(props.ws, prefs.updateChannel());
       setStatus(r.latest ? { kind: "newer", latest: r.latest, install: r.install } : { kind: "current" });
-      void props.app.jadeUpdateStatus(props.ws).then((s) => setLastChecked(s.checkedAt)).catch(() => {});
+      void props.app.jadeUpdateStatus(props.ws, r.channel ?? prefs.updateChannel()).then((s) => setLastChecked(s.checkedAt)).catch(() => {});
     } catch (e) {
       setStatus({ kind: "failed", why: why(e) });
     }
@@ -341,18 +353,17 @@ function JadeVersion(props: { app: App; ws: string; supported: boolean }) {
       const r = await props.app.installJadeUpdate(props.ws, latest);
       if (r.status === "installed") setStatus({ kind: "installed", latest });
       else if (r.status === "failed") setStatus({ kind: "failed", why: m().updateFailedLog, latest, install });
-      else if (r.status === "skipped" && r.why === "installed") setStatus({ kind: "installed", latest });
-      else setStatus({ kind: "failed", why: m().jadeUpdateSkipped(r.why), latest, install });
+      else if (r.why === "installed") setStatus({ kind: "installed", latest });
+      else setStatus({ kind: "failed", why: r.why === "busy" ? m().jadeUpdateBusy : r.why === "unsupported" ? m().jadeUpdateUnsupportedInstall : m().jadeUpdateFailedRecently, latest, install });
     } catch (e) {
       setStatus({ kind: "failed", why: why(e), latest, install });
     }
   };
-  const restart = async () => {
+  // 重启成功时这一行会随工作区重连重新挂上（Ready），新的那份从 update/status 读状态和检查时间
+  const restart = async (latest: string) => {
     setStatus({ kind: "restarting" });
     try {
-      await props.app.restartWorkspace(props.ws);
-      setStatus({ kind: "idle" });
-      setLastChecked(undefined);
+      if (!(await props.app.restartWorkspace(props.ws))) setStatus({ kind: "installed", latest });
     } catch (e) {
       setStatus({ kind: "failed", why: why(e) });
     }
@@ -386,7 +397,7 @@ function JadeVersion(props: { app: App; ws: string; supported: boolean }) {
       return (
         <>
           {m().jadeInstalled(s.latest)} ·{" "}
-          <button class="link" onClick={() => void restart()}>
+          <button class="link" onClick={() => void restart(s.latest)}>
             {m().restartWorkspace}
           </button>
         </>
@@ -414,7 +425,7 @@ function JadeVersion(props: { app: App; ws: string; supported: boolean }) {
   );
 }
 
-export function Settings(props: { app: App; updates?: DesktopUpdates }) {
+export function Settings(props: { app: App; updates?: DesktopUpdateController | undefined }) {
   const st = props.app.state;
   const page = () => st.settings ?? "general";
   const setPage = (p: SettingsPage) => props.app.openSettings(p);

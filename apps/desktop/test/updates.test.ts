@@ -38,6 +38,10 @@ describe("desktop updates", () => {
     const beta = { tag_name: "desktop-v0.6.0-beta.2", prerelease: true };
     expect(newestRelease([stable, beta], "stable")).toEqual({ version: "0.5.0", url: page("desktop-v0.5.0") });
     expect(newestRelease([stable, beta], "prerelease")).toEqual({ version: "0.6.0-beta.2", url: page("desktop-v0.6.0-beta.2") });
+    // 预发布通道也收正式版：正式版比手上的测试版新时照样拿到
+    const ga = { tag_name: "desktop-v0.7.0", prerelease: false };
+    expect(newestRelease([stable, beta, ga], "prerelease")?.version).toBe("0.7.0");
+    expect(newestRelease([beta], "stable")).toBeUndefined();
   });
 
   test("checks at most once per interval unless forced, and keeps the last result when GitHub is unavailable", async () => {
@@ -65,6 +69,15 @@ describe("desktop updates", () => {
     expect((await checkForUpdate({ current: "0.1.0", now: now + 2000 + CHECK_EVERY_MS, newest: failing, storage }))?.version).toBe("0.1.2");
     expect(await checkForUpdate({ current: "0.1.0", now: now + 3000 + CHECK_EVERY_MS, newest: failing, storage })).toEqual(latest);
     await expect(checkForUpdate({ current: "0.1.0", now, newest: failing, storage, force: true })).rejects.toThrow("offline");
+  });
+
+  test("an old cache without a channel is not trusted", async () => {
+    const storage = memory();
+    storage.setItem("jade.updateCheck", JSON.stringify({ checkedAt: 1000, latest: { version: "0.9.0-beta.1", url: page("desktop-v0.9.0-beta.1") } }));
+    let calls = 0;
+    const newest = async () => (calls++, undefined);
+    expect(await checkForUpdate({ current: "0.1.0", channel: "stable", now: 2000, newest, storage })).toBeUndefined();
+    expect(calls).toBe(1);
   });
 
   test("stable and prerelease checks use separate caches", async () => {

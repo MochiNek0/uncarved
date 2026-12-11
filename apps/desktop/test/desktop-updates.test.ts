@@ -8,8 +8,7 @@ const deferred = <T>() => {
   return { promise, resolve };
 };
 
-function fake(overrides: Partial<Updates> = {}) {
-  const notes: string[] = [];
+function fake(overrides: Partial<Updates> = {}, channel?: () => "stable" | "prerelease") {
   const updates: Updates = {
     version: "0.1.0",
     check: async () => release,
@@ -20,21 +19,30 @@ function fake(overrides: Partial<Updates> = {}) {
     install: async () => {},
     ...overrides,
   };
-  const u = createDesktopUpdates(updates, { available: (v) => `${v} available`, download: "Download", ready: (v) => `${v} ready`, installFailed: (why) => why }, (m) => notes.push(m));
-  return { u, updates, notes };
+  return { u: createDesktopUpdates(updates, channel), updates };
 }
 
 describe("shared desktop update state", () => {
   test("automatic download shares progress and ready state with the settings page", async () => {
     const downloading = deferred<void>();
-    const { u, notes } = fake({ download: async (_v, progress) => { progress?.(0.5); await downloading.promise; } });
+    const { u } = fake({ download: async (_v, progress) => { progress?.(0.5); await downloading.promise; } });
     const task = u.check(true);
     await Bun.sleep(0);
     expect(u.status()).toMatchObject({ kind: "downloading", release, fraction: 0.5 });
     downloading.resolve();
     await task;
     expect(u.status()).toEqual({ kind: "ready", release });
-    expect(notes).toEqual(["0.2.0 ready"]);
+  });
+
+  test("an automatic check does not show checking, and finding nothing stays quiet", async () => {
+    const checking = deferred<undefined>();
+    const { u } = fake({ check: () => checking.promise });
+    const task = u.check(true);
+    await Bun.sleep(0);
+    expect(u.status()).toEqual({ kind: "idle" });
+    checking.resolve(undefined);
+    await task;
+    expect(u.status()).toEqual({ kind: "idle" });
   });
 
   test("restores a pending update and does not download it again", async () => {
@@ -44,6 +52,43 @@ describe("shared desktop update state", () => {
     expect(u.status()).toMatchObject({ kind: "ready", release: { version: "0.2.0" } });
     await u.download();
     expect(downloads).toBe(0);
+  });
+
+  test("a downloaded update stays ready through later checks, found nothing or failed", async () => {
+    let result: () => Promise<typeof release | undefined> = async () => undefined;
+    const { u } = fake({ pending: async () => "0.2.0", check: () => result() });
+    await u.restore();
+    await u.check();
+    expect(u.status()).toMatchObject({ kind: "ready", release: { version: "0.2.0" } });
+    result = async () => { throw new Error("offline"); };
+    await u.check();
+    await u.check(true);
+    expect(u.status()).toMatchObject({ kind: "ready", release: { version: "0.2.0" } });
+  });
+
+  test("a newer release found while one is ready is downloaded in its place", async () => {
+    const newer = { version: "0.3.0", url: "https://github.com/MochiNek0/uncarved/releases/tag/desktop-v0.3.0" };
+    const downloaded: string[] = [];
+    const { u } = fake({ pending: async () => "0.2.0", check: async () => newer, download: async (v) => void downloaded.push(v) });
+    await u.restore();
+    await u.check();
+    expect(downloaded).toEqual(["0.3.0"]);
+    expect(u.status()).toEqual({ kind: "ready", release: newer });
+  });
+
+  test("a check asked for during a download runs after it instead of being dropped", async () => {
+    const downloading = deferred<void>();
+    const channels: string[] = [];
+    let channel: "stable" | "prerelease" = "stable";
+    const { u } = fake({ check: async (_f, c) => (channels.push(c!), release), download: () => downloading.promise }, () => channel);
+    await u.check();
+    const download = u.download();
+    channel = "prerelease";
+    const check = u.check();
+    downloading.resolve();
+    await download;
+    await check;
+    expect(channels).toEqual(["stable", "prerelease"]);
   });
 
   test("concurrent operations share one download", async () => {
@@ -72,20 +117,24 @@ describe("shared desktop update state", () => {
   });
 
   test("an install failure keeps the ready state so the same download can be retried", async () => {
-    const { u, notes } = fake({ pending: async () => "0.2.0", install: async () => { throw new Error("installer failed"); } });
+    const { u } = fake({ pending: async () => "0.2.0", install: async () => { throw new Error("installer failed"); } });
     await u.restore();
     await u.install();
     expect(u.status()).toMatchObject({ kind: "ready", release: { version: "0.2.0" }, warning: "installer failed" });
-    expect(notes).toEqual(["installer failed"]);
   });
 
-  test("uses the selected channel and exposes its last check time", async () => {
+  test("uses the selected channel, and the last check time follows the channel and each check", async () => {
     let seen: string | undefined;
-    const manager = createDesktopUpdates({ version: "0.1.0", check: async (_force, channel) => { seen = channel; return undefined; }, lastChecked: () => 123, pending: async () => null, open: async () => {}, download: async () => {}, install: async () => {} }, { available: (v) => v, download: "Download", ready: (v) => v, installFailed: (e) => e }, () => {}, () => "prerelease");
-    expect(manager.lastChecked()).toBe(123);
-    await manager.check();
+    let channel: "stable" | "prerelease" = "prerelease";
+    const times = { stable: 1, prerelease: 2 };
+    const { u } = fake({ check: async (_force, c) => { seen = c; times.prerelease = 3; return undefined; }, lastChecked: (c) => times[c] }, () => channel);
+    expect(u.lastChecked()).toBe(2);
+    await u.check();
     expect(seen).toBe("prerelease");
-    expect(manager.status()).toEqual({ kind: "current" });
+    expect(u.lastChecked()).toBe(3);
+    expect(u.status()).toEqual({ kind: "current" });
+    channel = "stable";
+    expect(u.lastChecked()).toBe(1);
   });
 
   test("manual checks bypass the cache and keep check failures visible", async () => {

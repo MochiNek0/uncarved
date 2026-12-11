@@ -86,7 +86,7 @@
 - **提交信息**：`Release <包> <版本>, <包> <版本>`，例如 `Release jade 0.3.1, jade-api 1.2.0`。
 - **tag**：只给 jade 打，格式是 `jade-v<版本>`。
 - **GitHub Release**：只给 jade 发，标题是 `jade v<版本>`，正文用中文，写法照上一次。创建命令：`gh release create jade-v<版本> --title "jade v<版本>" --notes-file <文件> --verify-tag --latest`。
-- **桌面版**：jade 发布之后再发。版本号写在四处，一起改：`apps/desktop/src-tauri/tauri.conf.json`、`apps/desktop/package.json`、`apps/desktop/src-tauri/Cargo.toml`（连同 `Cargo.lock`）、`bun.lock` 里 `apps/desktop` 那一项。然后 `gh workflow run desktop-release.yml --ref main -f publish=true`：三个系统各出安装包（约 20 分钟），建预发布 `desktop-v<版本>`（版本取 `tauri.conf.json`），同一个 tag 已经有发布时失败。自动更新的包用仓库 secret `TAURI_SIGNING_PRIVATE_KEY` 签名，私钥丢了已装的窗口就再也更新不了。发布后检查 `latest.json`：每个平台的地址都能下载，每个签名的 trusted comment 写的是新版本。工作流写的发布说明是固定的一行英文，按 jade 的写法换成中文（`gh release edit --notes-file`）。
+- **桌面版**：jade 发布之后再发。版本号写在四处，一起改：`apps/desktop/src-tauri/tauri.conf.json`、`apps/desktop/package.json`、`apps/desktop/src-tauri/Cargo.toml`（连同 `Cargo.lock`）、`bun.lock` 里 `apps/desktop` 那一项。然后 `gh workflow run desktop-release.yml --ref main -f publish=true`：三个系统各出安装包（约 20 分钟），建预发布 `desktop-v<版本>`（版本取 `tauri.conf.json`），同一个 tag 已经有发布时失败。发正式版加 `-f channel=stable`（版本号不能带 `-beta` 这类后缀）；想让没选过通道的用户也只收正式版时，把 `apps/desktop/src/updates.ts` 的 `DEFAULT_CHANNEL` 改成 `"stable"`，随这一版发出去。自动更新的包用仓库 secret `TAURI_SIGNING_PRIVATE_KEY` 签名，私钥丢了已装的窗口就再也更新不了。发布后检查 `latest.json`：每个平台的地址都能下载，每个签名的 trusted comment 写的是新版本。工作流写的发布说明是固定的一行英文，按 jade 的写法换成中文（`gh release edit --notes-file`）。
 - **查询 registry**：
 
   ```sh
