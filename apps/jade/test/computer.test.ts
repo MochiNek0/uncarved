@@ -318,6 +318,14 @@ describe("computer tool", () => {
     );
   });
 
+  test("a list that reached the cap says the window may have more", async () => {
+    const many = Array.from({ length: 80 }, (_, i) => ({ role: "button", name: `B${i + 1}`, x: 0, y: i * 10, width: 10, height: 10 }));
+    const full = await setup({ elements: many }).run({ action: "screenshot" });
+    expect(allText(full)).toContain('[80] button "B80" at (3, 398)\n(the list stops at 80 elements, so the window may have more that are not listed');
+    const short = await setup({ elements: many.slice(0, 79) }).run({ action: "screenshot" });
+    expect(allText(short)).not.toContain("the list stops at");
+  });
+
   test("the element list names the active window when it has a title", async () => {
     const { run } = setup({ elements: FORM, title: "Sign up - Chrome" });
     const r = await run({ action: "screenshot" });

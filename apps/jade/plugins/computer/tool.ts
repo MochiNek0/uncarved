@@ -205,6 +205,8 @@ export const ONE_STEP_NOTE =
 const NOTE_AFTER = new Set(["click", "select", "drag", "type", "key"]);
 /** 控件列表那段文字的开头，elideOldLooks 据此认出它 */
 const LIST_HEAD = "Elements in the active window";
+/** 控件列表满了（MAX_ELEMENTS 个）时接在列表后面 */
+const FULL_NOTE = `(the list stops at ${MAX_ELEMENTS} elements, so the window may have more that are not listed: to act on one, click it by its position in the screenshot, or scroll it into view)`;
 
 const STEPS = ["click", "select", "type", "key", "key_down", "key_up", "scroll", "move", "drag", "wait", "window"] as const;
 type StepAction = (typeof STEPS)[number];
@@ -382,7 +384,7 @@ interface Point {
 /** 最近一次截图，连同那时前台窗口的标题和控件 */
 /** ocr：列表里有从屏幕上读的字，system 是系统的 OCR 读的，model 是模型看图读的 */
 /** labeled：编号画在了截图上 */
-export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect & { hidden?: true }; labeled?: true };
+export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect & { hidden?: true }; labeled?: true; full?: true };
 
 /**
  * 前台窗口在截图里的范围（截图坐标，裁到截图以内）；窗口差不多铺满截图（最大化，只空出任务栏）或者不知道时 undefined。
@@ -1644,13 +1646,17 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     let screen: Screen;
     let elements: Element[] = [];
     let title: string | undefined;
+    // 驱动给满了 MAX_ELEMENTS 个：窗口里多半还有没列出来的，告诉模型（驱动不报有没有截掉，满了就当截掉了）
+    let full = false;
     const started = Date.now();
     for (;;) {
       screen = await d.screenshot(MAX_SIDE, signal, JPEG_QUALITY, mark);
       elements = [];
+      full = false;
       try {
         title = (await d.title(signal)).trim() || undefined;
         elements = await d.elements(MAX_ELEMENTS, signal);
+        full = elements.length >= MAX_ELEMENTS;
       } catch (err) {
         if (err instanceof StoppedError) throw err;
         signal.throwIfAborted();
@@ -1698,7 +1704,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         signal.throwIfAborted();
       }
     }
-    return { ...screen, elements, ...(title ? { title } : {}), ...(texts.length ? { texts } : {}), ...(ocr ? { ocr } : {}), ...(window ? { window } : {}), ...(labeled ? { labeled: true as const } : {}) };
+    return { ...screen, elements, ...(title ? { title } : {}), ...(texts.length ? { texts } : {}), ...(ocr ? { ocr } : {}), ...(window ? { window } : {}), ...(labeled ? { labeled: true as const } : {}), ...(full ? { full: true as const } : {}) };
   }
 
   /** 放大看截图里的一块：现截的，画上截图坐标的网格和这一块里的编号；不改 last，编号、坐标照旧按最新的截图 */
@@ -1882,7 +1888,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       text(`${intro} Screen now (${l.shotWidth}x${l.shotHeight}):`),
       image(l),
       ...(list || texts || win
-        ? [text(`${LIST_HEAD}${l.title ? ` ${JSON.stringify(l.title.slice(0, 80))}` : ""} (click one with element: <number>${l.labeled ? "; the numbers are drawn on the screenshot too" : ""}):\n${win ? `${win}\n` : ""}${l.ocr ? `${l.ocr === "model" ? READ_NOTE : OCR_NOTE}\n` : ""}${list}${texts}`)]
+        ? [text(`${LIST_HEAD}${l.title ? ` ${JSON.stringify(l.title.slice(0, 80))}` : ""} (click one with element: <number>${l.labeled ? "; the numbers are drawn on the screenshot too" : ""}):\n${win ? `${win}\n` : ""}${l.ocr ? `${l.ocr === "model" ? READ_NOTE : OCR_NOTE}\n` : ""}${list}${l.full ? `\n${FULL_NOTE}` : ""}${texts}`)]
         : []),
     ];
   };
