@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { panel } from "../src/panel.ts";
+import { MAIN_MIN, panel, panelLayout } from "../src/panel.ts";
+import { REVIEW_MIN } from "../src/prefs.ts";
 
 test("右栏的 tab 按工作区分开，同一个文件只开一个，关掉选中的就选它旁边的", () => {
   panel.openFiles("a");
@@ -25,4 +26,21 @@ test("右栏的 tab 按工作区分开，同一个文件只开一个，关掉选
   for (const t of panel.tabsOf("a")) panel.close(t.id);
   expect(panel.active("a")).toBeUndefined();
   expect(panel.active("b")).toBe(panel.tabsOf("b")[0]!.id);
+});
+
+test("侧栏、对话、右栏怎么摆（照 deepseek-harness）：右栏先缩，对话至少留 MAIN_MIN；还放不下侧栏让出来当抽屉；窄窗口右栏盖满", () => {
+  const L = (window: number, side: number, open = true) => panelLayout({ window, side, want: 520, open, narrow: false });
+  // 够宽：用户拖的多宽就多宽
+  expect(L(1600, 260)).toEqual({ mode: "dock", width: 520, sideDrawer: false });
+  // 不够：右栏先缩，对话留 MAIN_MIN
+  expect(L(1100, 260)).toEqual({ mode: "dock", width: 1100 - 260 - MAIN_MIN, sideDrawer: false });
+  expect(L(260 + MAIN_MIN + REVIEW_MIN, 260).sideDrawer).toBe(false);
+  // 再窄：侧栏让出来，右栏和对话并排
+  expect(L(900, 260)).toEqual({ mode: "dock", width: 900 - MAIN_MIN, sideDrawer: true });
+  expect(L(721, 260)).toEqual({ mode: "dock", width: 721 - MAIN_MIN, sideDrawer: true });
+  // 右栏关着时侧栏照用户的设置；侧栏本来收着时不算让
+  expect(L(900, 260, false).sideDrawer).toBe(false);
+  expect(L(900, 0)).toEqual({ mode: "dock", width: 500, sideDrawer: false });
+  // 窄窗口：侧栏是抽屉，右栏盖满
+  expect(panelLayout({ window: 700, side: 260, want: 520, open: true, narrow: true })).toEqual({ mode: "full", width: 700, sideDrawer: true });
 });

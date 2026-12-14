@@ -2267,7 +2267,7 @@ kbd {
   flex-direction: column;
   min-height: 0;
   border-left: 1px solid var(--border);
-  background: var(--bg-side);
+  background: var(--bg);
 }
 .resize-handle.left {
   right: auto;
@@ -2380,21 +2380,34 @@ kbd {
 .file-num.del {
   color: var(--removed);
 }
+/* 选中的 tab 自己的一行工具：左边是看的是什么，右边是按钮；和下面的内容同一块白底，不另画线 */
 .review-bar {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 6px 8px 6px 16px;
-  border-bottom: 1px solid var(--border);
+  min-height: 40px;
+  padding: 0 8px 0 16px;
   background: var(--bg);
   flex: none;
 }
 .review-path {
-  font: var(--text-sm) var(--mono);
+  font-size: var(--text-sm);
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+}
+.review-path .file-dir {
+  font-weight: 400;
+}
+/* 右栏里的 diff 铺满整块，用内容的白底，不像对话里那样是一张灰卡片 */
+.review-body .b-diff .diff {
+  background: var(--bg);
+}
+/* 行号和上面的文件名对齐在 16px */
+.review-body .diff tr > td:first-child {
+  padding-left: 16px;
 }
 .review-bar .segmented {
   margin-right: 4px;
@@ -2410,14 +2423,55 @@ kbd {
   background: var(--bg-hover);
   color: var(--fg);
 }
-/* 右栏的 tab（Panel.tsx）：一排 tab 在最上面，下面是选中的那个；没有 tab 时是两个入口 */
-.panel-holder:not([hidden]) {
-  display: contents;
+/* 开关是滑进滑出，和侧栏一样（0.2s）：关着时右边距是负的自己的宽，整块移到窗口右边外面，对话跟着一起变宽；
+   滑完才 visibility: hidden，滑回来时先显示 */
+.review {
+  transition: margin-right 0.2s ease, visibility 0s;
 }
+.review:not(.open) {
+  margin-right: calc(-1 * var(--panel-w, 520px));
+  visibility: hidden;
+  transition: margin-right 0.2s ease, visibility 0s 0.2s;
+}
+/* 左边线往上接到窗口顶（窗口按钮那一行是透明的），和侧栏的右边线一样通到顶。画在右栏自己身上，
+   改窗口宽度、开关、拖宽时都和右栏的边一起走；侧栏抽屉的遮罩也盖得住它 */
+.review::before {
+  content: "";
+  position: absolute;
+  top: -32px;
+  left: -1px;
+  width: 1px;
+  height: 32px;
+  background: var(--border);
+  pointer-events: none;
+}
+/* 换档（panel.ts 的 panelLayout：并排 ↔ 盖满）的那一下宽度也过渡，对话像侧栏收起那样被挤掉、再挤回来。
+   只在换档时（Shell 的 panel-switching），平时改窗口宽度右栏要立刻跟上 */
+.shell.panel-switching .review {
+  transition: width 0.2s ease, margin-right 0.2s ease, visibility 0s;
+}
+/* 窄窗口：右栏占满，对话被挤到 0；挤完才藏起来（拿不到焦点），右栏一关先显示出来 */
+.shell.panel-full .review {
+  border-left: none;
+}
+.shell.panel-full .review::before {
+  display: none;
+}
+.shell.panel-full.panel-open main {
+  overflow: hidden;
+  visibility: hidden;
+  transition: visibility 0s 0.2s;
+}
+/* 拖宽时不要过渡，不然跟不上鼠标 */
+body.resizing .review {
+  transition: none;
+}
+/* 右栏的 tab（Panel.tsx）：整块白底，和中间的对话是同一种底色，只靠左边一道线分开。最上面一排 tab 44 高，和对话的标题栏连成一条线；
+   选中的 tab 是浅灰的一块（和侧栏选中的会话一样）。tab、工具栏、文件列表、文件树、代码、终端的左边缘都对齐在 16px */
 .panel-tabs {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   min-height: 44px;
   padding: 0 8px;
   border-bottom: 1px solid var(--border);
@@ -2439,15 +2493,19 @@ kbd {
   gap: 6px;
   max-width: 180px;
   height: 30px;
-  padding: 0 4px 0 10px;
+  padding: 0 4px 0 8px;
   border-radius: var(--radius-sm);
   color: var(--fg-dim);
   font-size: var(--text-sm);
   cursor: default;
   user-select: none;
 }
+.panel-tab .icon {
+  flex: none;
+}
 .panel-tab:hover {
   background: var(--bg-hover);
+  color: var(--fg);
 }
 .panel-tab.on {
   background: var(--accent-soft);
@@ -2462,6 +2520,7 @@ kbd {
   width: 20px;
   height: 20px;
   justify-content: center;
+  padding: 0;
   border-radius: 6px;
   visibility: hidden;
 }
@@ -2473,19 +2532,38 @@ kbd {
   background: var(--bg-hover);
   color: var(--fg);
 }
+/* 右边的"+"：没有框的图标按钮。右栏的开关在对话的标题栏最右边；右栏盖在对话上时那个被盖住，才在这里多一个隐藏按钮 */
 .panel-new .menu-button,
-.panel-start-more .menu-button {
-  padding: 6px;
+.panel-hide {
+  width: 28px;
+  height: 28px;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  background: none;
   color: var(--fg-dim);
   border-radius: var(--radius-sm);
 }
 .panel-new .menu-button:hover,
-.panel-start-more .menu-button:hover {
+.panel-hide:hover {
   background: var(--bg-hover);
   color: var(--fg);
 }
+
 .panel-new .menu-pop {
-  min-width: 180px;
+  min-width: 200px;
+}
+.panel-openers .menu-item {
+  align-items: center;
+}
+.panel-openers .menu-item .icon {
+  flex: none;
+  color: var(--fg-dim);
+}
+.panel-openers .hint {
+  margin-left: auto;
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
 }
 .panel-body {
   flex: 1;
@@ -2502,45 +2580,77 @@ kbd {
 .panel-pane[hidden] {
   display: none;
 }
+/* 没有 tab 时（照 deepseek-harness 右栏的"开始"）：一列入口卡片居中，上面是淡色的指南针水印（不是按钮）。
+   ::after 是一块占高度 10% 的空白，把整列往上抬一点；右栏矮时它先让出来 */
 .panel-start {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  width: 100%;
-  max-width: 240px;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 0 24px;
 }
-.panel-start-item {
+.panel-start::after {
+  content: "";
+  flex: 0 1 10%;
+}
+.panel-start-hero {
+  display: flex;
+  margin-bottom: 16px;
+  color: color-mix(in srgb, var(--fg-dim) 35%, transparent);
+}
+/* 一张卡片 380 宽（右栏窄时跟着缩，两边留 24），图标一格 26，名字下面一行淡色的说明 */
+.panel-start-entry {
+  flex: none;
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-height: 44px;
-  padding: 0 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--bg);
+  gap: 14px;
+  width: 380px;
+  max-width: 100%;
+  min-height: 56px;
+  padding: 12px 20px;
+  border: 0.5px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
   color: var(--fg);
-  font-size: var(--text-sm);
+  text-align: left;
 }
-button.panel-start-item:hover,
-.panel-start-main:hover:not(:disabled) {
+.panel-start-entry:hover {
   background: var(--bg-hover);
 }
-.panel-start-item.split {
-  padding: 0 4px 0 0;
-  overflow: visible;
-}
-.panel-start-main {
-  flex: 1;
-  align-self: stretch;
+.panel-start-icon {
+  flex: none;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 0 14px;
-  border: none;
-  border-radius: var(--radius-md) 0 0 var(--radius-md);
-  background: none;
-  color: inherit;
-  font-size: inherit;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  color: var(--fg-dim);
+}
+.panel-start-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.panel-start-title,
+.panel-start-desc {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.panel-start-title {
+  font-size: var(--text-md);
+  line-height: 1.4;
+}
+.panel-start-desc {
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--fg-dim);
 }
 .files {
   flex: 1;
@@ -2552,17 +2662,18 @@ button.panel-start-item:hover,
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 4px;
+  padding: 0 8px 8px;
 }
+/* 行内的缩进在 Files.tsx：每层 16，第一层 8（加上外面的 8，箭头在 16） */
 .tree-row {
   display: flex;
   align-items: center;
   gap: 6px;
   width: 100%;
-  min-height: 26px;
+  min-height: 28px;
   padding-right: 8px;
   border: none;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: none;
   text-align: left;
   font-size: var(--text-sm);
@@ -2580,13 +2691,14 @@ button.panel-start-item:hover,
   flex: none;
   width: 13px;
   display: inline-flex;
+  color: var(--fg-dim);
 }
 .tree-name {
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .tree-note {
-  min-height: 24px;
+  min-height: 28px;
   display: flex;
   align-items: center;
   font-size: var(--text-xs);
@@ -2595,15 +2707,14 @@ button.panel-start-item:hover,
   flex: 1;
   min-height: 0;
   overflow: auto;
-  background: var(--bg);
 }
 .preview > p {
-  margin: 16px;
+  margin: 8px 16px;
   font-size: var(--text-sm);
 }
 .preview-code {
   margin: 0;
-  padding: 12px 16px;
+  padding: 4px 16px 16px;
   font: var(--text-xs) / 1.6 var(--mono);
   tab-size: 4;
   width: max-content;
@@ -2615,25 +2726,27 @@ button.panel-start-item:hover,
   word-break: break-all;
 }
 .preview-md {
-  padding: 12px 20px;
+  padding: 4px 16px 16px;
 }
 .preview-image {
   display: block;
   max-width: calc(100% - 32px);
-  margin: 16px;
+  margin: 4px 16px 16px;
   cursor: zoom-in;
 }
-.terminal {
+.panel-term {
   flex: 1;
   min-height: 0;
-  padding: 6px 0 0 10px;
-  background: var(--bg-side);
+  padding: 8px 8px 0 16px;
 }
-.terminal .xterm {
+.panel-term-screen {
+  height: 100%;
+}
+.panel-term .xterm {
   height: 100%;
 }
 /* xterm.css 默认给滚动层黑底，比内容宽一点，会在四周露出一圈黑边 */
-.terminal .xterm-viewport {
+.panel-term .xterm-viewport {
   background-color: transparent !important;
 }
 /* 几个选一个（assistant-ui / shadcn 的 Tabs）：浅灰的槽，选中的是里面浮起来的一块 */
@@ -2984,10 +3097,10 @@ body.resizing {
   cursor: col-resize;
   user-select: none;
 }
-.shell:not(.narrow) .sidebar {
+.shell:not(.side-drawer) .sidebar {
   transition: margin-left 0.2s ease, visibility 0s;
 }
-.shell.side-hidden:not(.narrow) .sidebar {
+.shell.side-hidden:not(.side-drawer) .sidebar {
   margin-left: calc(-1 * var(--side-w, 260px));
   visibility: hidden;
   transition: margin-left 0.2s ease, visibility 0s 0.2s;
@@ -3463,9 +3576,16 @@ dl.meta dd {
   }
   .toast,
   .sidebar,
+  .review,
   .skeleton-row,
   .dialog.confirm {
     animation: none;
+    transition: none;
+  }
+  /* 右栏的过渡写在更具体的选择器上，这里也要一样具体才盖得住 */
+  .review:not(.open),
+  .shell.panel-switching .review,
+  .shell.panel-full.panel-open main {
     transition: none;
   }
 }
@@ -3476,28 +3596,8 @@ dl.meta dd {
   .window-bar .update-entry {
     padding-left: 20px;
   }
-  .sidebar {
-    position: fixed;
-    top: 0;
-    left: 0;
-    bottom: 0;
-    width: min(300px, 86vw);
-    z-index: 30;
-    transform: translateX(-102%);
-    transition: transform 0.18s ease-out;
-    box-shadow: 0 0 24px rgb(0 0 0 / 0.2);
-  }
-  .shell.side-shown .sidebar {
-    transform: none;
-  }
   .resize-handle {
     display: none;
-  }
-  .drawer-mask {
-    position: fixed;
-    inset: 0;
-    background: rgb(0 0 0 / 0.3);
-    z-index: 29;
   }
   header.title {
     padding: 6px 12px;
@@ -3524,7 +3624,6 @@ dl.meta dd {
   .menu-pop.right {
     right: -40px;
   }
-  .review,
   .inspector {
     position: fixed;
     inset: 32px 0 0 0;
@@ -3671,6 +3770,35 @@ dl.meta dd {
   background: #c42b1c;
   color: #fff;
 }
+/* 侧栏当抽屉用（panel.ts 的 sideDrawer）：窄窗口，或者右栏开着、三个并排放不下时。盖在上面，点外面收起 */
+.shell.side-drawer .sidebar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: min(300px, 86vw);
+  z-index: 30;
+  transform: translateX(-102%);
+  transition: transform 0.18s ease-out;
+  box-shadow: 0 0 24px rgb(0 0 0 / 0.2);
+}
+.shell.side-drawer.side-shown .sidebar {
+  transform: none;
+}
+/* 收着的抽屉移到窗口外，阴影还会在左边缘露出一道 */
+.shell.side-drawer.side-hidden .sidebar {
+  box-shadow: none;
+}
+.shell.side-drawer .sidebar .resize-handle {
+  display: none;
+}
+.drawer-mask {
+  position: fixed;
+  inset: 0;
+  background: rgb(0 0 0 / 0.3);
+  z-index: 29;
+}
+
 /* ---------- 菜单里的一行：名字一行，说明在下面一行；权限模式的菜单窄一些 ---------- */
 
 .menu-pop .menu-text {
@@ -3718,7 +3846,7 @@ dl.meta dd {
 }
 
 /* 提示条：在中间那一栏居中，不是整个窗口 */
-.shell.side-shown:not(.narrow) .toasts {
+.shell.side-shown:not(.side-drawer) .toasts {
   left: calc(50% + var(--side-w, 260px) / 2);
 }
 

@@ -21,9 +21,13 @@ const m = messages(
     files: "Workspace files",
     newTerminal: "New terminal",
     newTab: "New tab",
-    chooseShell: "Choose a shell",
+    browse: "Browse",
+    defaultShell: "Default",
     close: "Close",
     noFolder: "Choose a folder to browse its files or open a terminal in it.",
+    filesHint: "Browse the files in this workspace",
+    terminal: "Terminal",
+    terminalHint: (shell: string) => `Run commands in this workspace (${shell})`,
   },
   {
     dragResize: "拖动调整宽度",
@@ -32,15 +36,24 @@ const m = messages(
     files: "工作区文件",
     newTerminal: "新建终端",
     newTab: "新建 tab",
-    chooseShell: "选择 shell",
+    browse: "浏览",
+    defaultShell: "默认",
     close: "关闭",
     noFolder: "选一个文件夹后，可以在这里浏览它的文件、开终端。",
+    filesHint: "浏览这个工作区的文件",
+    terminal: "终端",
+    terminalHint: (shell) => `在这个工作区里运行命令（${shell}）`,
   },
 );
 
 let shellList: Promise<{ id: string; label: string }[]> | undefined;
 
-export function Panel(props: { app: App; host?: PanelHost; openFile: (cwd: string, path: string) => Promise<void>; onClose: () => void }) {
+/**
+ * @param props.shown 开着：关着时滑到窗口右边外面（还挂着，终端不断），拿不到焦点
+ * @param props.width 摆出来的宽（Shell 按 panelLayout 算，不一定是用户拖的那个）
+ * @param props.overlay 盖满窗口（窄窗口）：标题栏上的开关被盖住了，右栏自己给一个隐藏按钮
+ */
+export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width: number; overlay: boolean; openFile: (cwd: string, path: string) => Promise<void>; onClose: () => void }) {
   const a = props.app;
   const st = a.state;
   const ws = () => a.currentWs();
@@ -69,7 +82,8 @@ export function Panel(props: { app: App; host?: PanelHost; openFile: (cwd: strin
   const resize = (e: PointerEvent) => {
     e.preventDefault();
     const start = e.clientX;
-    const width = prefs.reviewWidth();
+    // 从现在看到的宽度起算：并排放不下时右栏比用户拖的窄，从记着的宽度算会一下跳回去
+    const width = props.width;
     const move = (ev: PointerEvent) => prefs.setReviewWidth(width - (ev.clientX - start));
     const up = () => {
       window.removeEventListener("pointermove", move);
@@ -99,25 +113,39 @@ export function Panel(props: { app: App; host?: PanelHost; openFile: (cwd: strin
       </button>
     </div>
   );
-  /** 选 shell 的菜单项 */
-  const ShellItems = (p: { close: () => void }) => (
-    <For each={shells() ?? []}>
-      {(s) => (
-        <button
-          class="menu-item"
-          onClick={() => {
-            p.close();
-            openTerm(s);
-          }}
-        >
-          <I.terminal size={14} /> {s.label}
+  /** "+" 菜单：浏览（工作区文件）、新建终端（每个 shell 一行，第一个是默认的） */
+  const Openers = (p: { close: () => void }) => {
+    const run = (f: () => void) => () => {
+      p.close();
+      f();
+    };
+    return (
+      <>
+        <div class="menu-group">{m().browse}</div>
+        <button class="menu-item" onClick={run(openFiles)}>
+          <I.folder size={15} />
+          <span>{m().files}</span>
         </button>
-      )}
-    </For>
-  );
+        <Show when={shells()?.length}>
+          <div class="menu-group">{m().newTerminal}</div>
+          <For each={shells()}>
+            {(s, k) => (
+              <button class="menu-item" onClick={run(() => openTerm(s))}>
+                <I.terminal size={15} />
+                <span>{s.label}</span>
+                <Show when={k() === 0 && shells()!.length > 1}>
+                  <span class="hint">{m().defaultShell}</span>
+                </Show>
+              </button>
+            )}
+          </For>
+        </Show>
+      </>
+    );
+  };
 
   return (
-    <aside class="review" style={{ width: `${prefs.reviewWidth()}px` }}>
+    <aside class={`review ${props.shown ? "open" : ""}`} style={{ width: `${props.width}px`, "--panel-w": `${props.width}px` }} inert={!props.shown} aria-hidden={!props.shown}>
       <div class="resize-handle left" onPointerDown={resize} title={m().dragResize} />
       <div class="panel-tabs">
         <div class="panel-tab-list">
@@ -129,52 +157,58 @@ export function Panel(props: { app: App; host?: PanelHost; openFile: (cwd: strin
         <Show when={props.host && ws()}>
           <Menu class="panel-new" align="right" title={m().newTab} button={<I.new size={15} />}>
             {(close) => (
-              <div class="menu-list">
-                <button
-                  class="menu-item"
-                  onClick={() => {
-                    close();
-                    openFiles();
-                  }}
-                >
-                  <I.folder size={14} /> {m().files}
-                </button>
-                <ShellItems close={close} />
+              <div class="menu-list panel-openers">
+                <Openers close={close} />
               </div>
             )}
           </Menu>
         </Show>
-        <button class="icon-button" onClick={props.onClose} title={m().hide}>
-          <I.close />
-        </button>
+        <Show when={props.overlay}>
+          <button class="icon-button panel-hide" onClick={props.onClose} title={m().hide}>
+            <I.changes size={15} />
+          </button>
+        </Show>
       </div>
       <div class="panel-body">
         <Show when={!active()}>
-          <div class="review-empty">
-            <Show when={props.host && ws()} fallback={<p class="t-dim">{m().noFolder}</p>}>
-              <div class="panel-start">
-                <button class="panel-start-item" onClick={openFiles}>
-                  <I.folder size={20} />
-                  <span>{m().files}</span>
-                </button>
-                <div class="panel-start-item split">
-                  <button class="panel-start-main" onClick={() => openTerm()} disabled={!shells()?.length}>
-                    <I.terminal size={20} />
-                    <span>{m().newTerminal}</span>
-                  </button>
-                  <Show when={(shells()?.length ?? 0) > 1}>
-                    <Menu class="panel-start-more" align="right" title={m().chooseShell} button={<I.menu size={14} />}>
-                      {(close) => (
-                        <div class="menu-list">
-                          <ShellItems close={close} />
-                        </div>
-                      )}
-                    </Menu>
-                  </Show>
-                </div>
+          <Show
+            when={props.host && ws()}
+            fallback={
+              <div class="review-empty">
+                <p class="t-dim">{m().noFolder}</p>
               </div>
-            </Show>
-          </div>
+            }
+          >
+            {/* 照 deepseek-harness 右栏的"开始"：淡色的指南针水印，下面一列入口卡片（图标、名字、一行说明），整列居中略偏上，不加标题。
+                终端用默认的 shell，别的从"+"里选 */}
+            <div class="panel-start">
+              <span class="panel-start-hero">
+                <I.compass size={56} />
+              </span>
+              <button class="panel-start-entry" onClick={openFiles}>
+                <span class="panel-start-icon">
+                  <I.folder size={24} />
+                </span>
+                <span class="panel-start-text">
+                  <span class="panel-start-title">{m().files}</span>
+                  <span class="panel-start-desc">{m().filesHint}</span>
+                </span>
+              </button>
+              <Show when={shells()?.[0]}>
+                {(s) => (
+                  <button class="panel-start-entry" onClick={() => openTerm()}>
+                    <span class="panel-start-icon">
+                      <I.terminal size={24} />
+                    </span>
+                    <span class="panel-start-text">
+                      <span class="panel-start-title">{m().terminal}</span>
+                      <span class="panel-start-desc">{m().terminalHint(s().label)}</span>
+                    </span>
+                  </button>
+                )}
+              </Show>
+            </div>
+          </Show>
         </Show>
         <Show when={active() === DIFF && review()}>{(r) => <Changes app={a} r={r()} openFile={props.openFile} />}</Show>
         {/* 全部工作区的 tab 都挂着，只显示选中的：终端换 tab、换会话都不断，文件树记着展开到哪 */}

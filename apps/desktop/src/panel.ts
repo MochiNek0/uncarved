@@ -4,6 +4,7 @@
 
 import { createRoot } from "solid-js";
 import { createStore, produce } from "solid-js/store";
+import { REVIEW_MIN } from "./prefs.ts";
 
 export const DIFF = "diff";
 
@@ -25,6 +26,26 @@ export interface TermHandle {
   write(data: string): void;
   resize(cols: number, rows: number): void;
   close(): void;
+}
+
+/** 右栏开着时对话至少留这么宽（同 deepseek-harness 的 CENTER_MIN） */
+export const MAIN_MIN = 400;
+
+/**
+ * 侧栏、对话、右栏怎么摆（照 deepseek-harness 的 computeColumns）：右栏从不盖在对话上。
+ * - 地方不够时右栏先缩（最窄 REVIEW_MIN），对话至少留 MAIN_MIN；
+ * - 右栏开着、三个并排还放不下时，侧栏让出来：变成抽屉（sideDrawer），用户的侧栏设置不动，
+ *   右栏关了或窗口宽回来就回到原样；
+ * - 窄窗口（narrow）侧栏本来就是抽屉，右栏盖满窗口（full）。
+ * @param o.window 窗口宽；o.side 侧栏照用户的设置占多宽（收起时 0）；o.want 用户拖出来的右栏宽；o.open 右栏开没开
+ */
+export function panelLayout(o: { window: number; side: number; want: number; open: boolean; narrow: boolean }): { mode: "dock" | "full"; width: number; sideDrawer: boolean } {
+  if (o.narrow) return { mode: "full", width: o.window, sideDrawer: true };
+  const fits = (side: number) => o.window - side - MAIN_MIN >= REVIEW_MIN;
+  const sideDrawer = o.open && o.side > 0 && !fits(o.side);
+  const room = o.window - (sideDrawer ? 0 : o.side);
+  if (!fits(sideDrawer ? 0 : o.side)) return { mode: "full", width: o.window, sideDrawer };
+  return { mode: "dock", width: Math.min(o.want, room - MAIN_MIN), sideDrawer };
 }
 
 let next = 0;

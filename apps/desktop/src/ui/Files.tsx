@@ -75,13 +75,13 @@ export function FileTree(props: { host: PanelHost; cwd: string; onOpen: (path: s
   const Level = (p: { path: string; depth: number }) => (
     <Switch>
       <Match when={!dirs[p.path]}>
-        <div class="tree-note t-dim" style={{ "padding-left": `${p.depth * 14 + 26}px` }}>
+        <div class="tree-note t-dim" style={{ "padding-left": `${p.depth * 16 + 27}px` }}>
           {m().loading}
         </div>
       </Match>
       <Match when={dirs[p.path]!.error}>
         {(e) => (
-          <div class="tree-note t-error" style={{ "padding-left": `${p.depth * 14 + 26}px` }}>
+          <div class="tree-note t-error" style={{ "padding-left": `${p.depth * 16 + 27}px` }}>
             {e()}
           </div>
         )}
@@ -90,7 +90,7 @@ export function FileTree(props: { host: PanelHost; cwd: string; onOpen: (path: s
         {(entries) => (
           <>
             <Show when={entries().length === 0}>
-              <div class="tree-note t-dim" style={{ "padding-left": `${p.depth * 14 + 26}px` }}>
+              <div class="tree-note t-dim" style={{ "padding-left": `${p.depth * 16 + 27}px` }}>
                 {m().empty}
               </div>
             </Show>
@@ -99,7 +99,7 @@ export function FileTree(props: { host: PanelHost; cwd: string; onOpen: (path: s
                 const path = p.path ? `${p.path}/${e.name}` : e.name;
                 return (
                   <>
-                    <button class="tree-row" style={{ "padding-left": `${p.depth * 14 + 8}px` }} title={path} onClick={() => (e.dir ? toggle(path) : props.onOpen(path))}>
+                    <button class="tree-row" style={{ "padding-left": `${p.depth * 16 + 8}px` }} title={path} onClick={() => (e.dir ? toggle(path) : props.onOpen(path))}>
                       <span class="tree-twist">{e.dir ? open[path] ? <I.expanded size={13} /> : <I.collapsed size={13} /> : null}</span>
                       {e.dir ? open[path] ? <I.folderOpen size={14} /> : <I.folder size={14} /> : <I.file size={14} />}
                       <span class="tree-name">{e.name}</span>
@@ -112,7 +112,7 @@ export function FileTree(props: { host: PanelHost; cwd: string; onOpen: (path: s
               }}
             </For>
             <Show when={dirs[p.path]!.more}>
-              <div class="tree-note t-dim" style={{ "padding-left": `${p.depth * 14 + 26}px` }}>
+              <div class="tree-note t-dim" style={{ "padding-left": `${p.depth * 16 + 27}px` }}>
                 {m().more}
               </div>
             </Show>

@@ -19,7 +19,7 @@ const m = messages(
 function theme(): ITheme {
   const css = getComputedStyle(document.documentElement);
   const v = (name: string) => css.getPropertyValue(name).trim();
-  return { background: v("--bg-side"), foreground: v("--fg"), cursor: v("--fg"), cursorAccent: v("--bg-side"), selectionBackground: v("--accent-soft") || v("--bg-hover") };
+  return { background: v("--bg"), foreground: v("--fg"), cursor: v("--fg"), cursorAccent: v("--bg"), selectionBackground: v("--accent-soft") || v("--bg-hover") };
 }
 
 export function Terminal(props: { host: PanelHost; cwd: string; shell: string; shown: boolean }) {
@@ -97,5 +97,11 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; s
     term.dispose();
   });
 
-  return <div class="terminal" ref={box} />;
+  // 留白在外层：FitAddon 按 xterm 父元素的宽高算行列，父元素带 padding 时（border-box）会多算，右边和最下面一行被裁掉。
+  // class 不叫 terminal：xterm 给它自己的根元素加的就是 "terminal xterm"，同名的样式会再套一遍到 xterm 上
+  return (
+    <div class="panel-term">
+      <div class="panel-term-screen" ref={box} />
+    </div>
+  );
 }
