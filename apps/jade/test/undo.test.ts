@@ -354,6 +354,36 @@ describe("jade/undo with shell commands from the turn's end, sub-agents and /sh"
     expect(await undo.written!(s.id, "u3")).toBeUndefined();
   }, 30_000);
 
+  test("undo@1 leaves out what switching to another branch changed and files outside the working directory; a commit of the turn's edits still counts", async () => {
+    const { host, shared, send, file, cwd } = await repo();
+    // 提交的时间放在很久以前：这一轮开始之前就有的提交按时间认（git 的提交时间只到秒，和这一轮同一秒提交的分不出来）
+    const old = { ...process.env, GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z" };
+    const git = (...args: string[]) => Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, env: old }).stdout.toString();
+    git("checkout", "-q", "-b", "other");
+    await writeFile(file("kept.txt"), "other branch\n");
+    await writeFile(file("only-there.txt"), "x\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "other");
+    git("checkout", "-q", "-");
+    const outside = path.join(await mkdtemp(path.join(tmpdir(), "jade-outside-")), "scratch.txt");
+    const undo = host.service<Undo>("undo@1")!;
+    shared.script.push(
+      // 第一轮：切到另一个分支看看（review），在工作目录外面写个临时文件，再用命令改一个文件
+      use("u1", "bash", { command: "git checkout -q other" }),
+      use("u2", "write_file", { path: outside, content: "notes\n" }),
+      use("u3", "bash", { command: "printf 'new\\n' > made.txt" }),
+      say("looked"),
+      // 第二轮：命令改了文件又提交（HEAD 往前走，不是换分支）
+      use("u4", "bash", { command: "printf 'edited\\n' > kept.txt && git -c user.name=t -c user.email=t@t commit -qam edit" }),
+      say("committed"),
+    );
+    const s = await host.sessions.open();
+    await send(s, "review the other branch");
+    await send(s, "edit it");
+    expect(await undo.changes!(s.id, ["u1", "u2", "u3"])).toEqual({ files: [{ path: "made.txt", status: "added", added: 1, removed: 0 }], snapshot: true });
+    expect(await undo.changes!(s.id, ["u4"])).toEqual({ files: [{ path: "kept.txt", status: "modified", added: 1, removed: 1 }], snapshot: true });
+  }, 30_000);
+
   test("/sh is a step of its own, undone in time order with the agent's turns", async () => {
     const { host, shared, send, undo, sh, file } = await repo();
     shared.script.push(use("u1", "bash", { command: "printf agent > kept.txt" }), say("done"));

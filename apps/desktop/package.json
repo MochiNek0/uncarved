@@ -17,6 +17,7 @@
     "highlight.js": "^11.12.0",
     "lucide-solid": "~1.88.0",
     "markdown-it": "^15.0.3",
+    "markdown-it-cjk-friendly": "^3.0.0",
     "semver": "^7.8.6",
     "solid-js": "^1.9.20"
   },

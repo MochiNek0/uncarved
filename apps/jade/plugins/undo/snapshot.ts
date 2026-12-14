@@ -30,6 +30,9 @@ export interface Snapshot {
   label?: string;
   /** 拍下的时间，和 Checkpoint.at 同一个钟 */
   at: number;
+  /** 拍 tree、after 时项目仓库的 HEAD：这一轮切了分支（git checkout 另一个分支）时，换分支带来的变化不算改动（between） */
+  head?: string;
+  headAfter?: string;
 }
 
 /** 快照之后变了的一个文件。added：之后新出现的（撤销时删掉）；其余的恢复成快照里的内容 */
@@ -161,6 +164,17 @@ export class Snapshots {
     return serial(this.#dir, fn);
   }
 
+  /** 项目仓库现在的 HEAD（提交）；没有提交、不在仓库里时 undefined */
+  head(): Promise<string | undefined> {
+    return this.#serial(() => this.#head());
+  }
+
+  async #head(): Promise<string | undefined> {
+    const r = await this.#prepare();
+    if (!r) return undefined;
+    return (await git(["rev-parse", "--verify", "-q", "HEAD"], { cwd: r.root, env: projectEnv() }).catch(() => "")).trim() || undefined;
+  }
+
   /** 给工作区拍一张快照，返回 tree；不在 git 仓库里时 undefined */
   take(): Promise<string | undefined> {
     return this.#serial(() => this.#take());
@@ -228,7 +242,7 @@ export class Snapshots {
    * 这张快照到这一轮结束（after；没有时是工作区现在的样子，end 是它的 tree）之间变了的文件和行数：桌面版的本轮改动用。
    * 和 changes 不同，有 after 时不用再拍一张
    */
-  between(snap: Pick<Snapshot, "tree" | "after">): Promise<{ files: Changed[]; end: string } | undefined> {
+  between(snap: Pick<Snapshot, "tree" | "after" | "at" | "head" | "headAfter">): Promise<{ files: Changed[]; end: string } | undefined> {
     return this.#serial(async () => {
       const r = await this.#prepare();
       const end = snap.after ?? (await this.#take());
@@ -239,11 +253,13 @@ export class Snapshots {
       const kinds = new Map<string, string>();
       for (let i = 0; i + 1 < status.length; i += 2) kinds.set(status[i + 1]!, status[i]!);
       const files: Changed[] = [];
+      const switched = await this.#switched(r, snap);
       // --numstat -z：每个文件一段 "新增\t删除\t路径"，二进制文件的行数是 "-"
       for (const row of (await diff("--numstat")).split("\0")) {
         const m = /^(-|\d+)\t(-|\d+)\t(.*)$/s.exec(row);
         if (!m) continue;
         const kind = kinds.get(m[3]!);
+        if (switched && !switched.committed.has(m[3]!) && (await this.#fromSwitch(r, m[3]!, snap.tree, end, switched))) continue;
         const binary = m[1] === "-";
         files.push({
           path: path.join(r.root, m[3]!),
@@ -255,6 +271,31 @@ export class Snapshots {
       }
       return { files, end };
     });
+  }
+
+  /**
+   * 这一轮 HEAD 变了（切了分支、拉取、提交）时，前后的 HEAD，和这一轮里新做的提交动过的文件（仓库里的相对路径）：
+   * 这些文件可能是这一轮用命令改完再提交的，照样算改动。别的分支上原有的提交、拉下来的提交时间都在这一轮之前
+   */
+  async #switched(r: { root: string }, snap: Pick<Snapshot, "at" | "head" | "headAfter">): Promise<{ from: string; to: string; committed: Set<string> } | undefined> {
+    const { head: from, headAfter: to } = snap;
+    if (!from || !to || from === to) return undefined;
+    const log = await git(["log", "-z", "--format=", "--name-only", `--since=@${Math.floor(snap.at / 1000)}`, `${from}..${to}`], { cwd: r.root, env: projectEnv() }).catch(() => undefined);
+    if (log === undefined) return undefined;
+    return { from, to, committed: new Set(log.split(/[\0\n]/).filter(Boolean)) };
+  }
+
+  /** 这个文件（仓库里的相对路径）开始时是旧 HEAD 检出的样子、结束时是新 HEAD 检出的样子：只是换分支带来的 */
+  async #fromSwitch(r: { env: NodeJS.ProcessEnv; root: string }, rel: string, tree: string, end: string, sw: { from: string; to: string }): Promise<boolean> {
+    // 影子仓库原样存内容；项目仓库的提交要按 .gitattributes、autocrlf 转成检出的样子再比（cat-file --filters）
+    const blob = (env: NodeJS.ProcessEnv, how: string, rev: string) => git(["cat-file", how, `${rev}:${rel}`], { cwd: r.root, env }).catch(() => null);
+    const [before, after, checkedOutBefore, checkedOutAfter] = await Promise.all([
+      blob(r.env, "blob", tree),
+      blob(r.env, "blob", end),
+      blob(projectEnv(), "--filters", sw.from),
+      blob(projectEnv(), "--filters", sw.to),
+    ]);
+    return before === checkedOutBefore && after === checkedOutAfter;
   }
 
   /** 文件（绝对路径）在快照 tree 里的内容；不在里面时 null */
@@ -294,7 +335,8 @@ export class Snapshots {
     return this.#serial(async () => {
       const after = await this.#take();
       if (!after) return;
-      await this.#write((await this.#list()).map((s) => (s.toolUseId === toolUseId ? { ...s, after } : s)));
+      const headAfter = await this.#head();
+      await this.#write((await this.#list()).map((s) => (s.toolUseId === toolUseId ? { ...s, after, ...(headAfter ? { headAfter } : {}) } : s)));
     });
   }
 
@@ -318,6 +360,15 @@ export class Snapshots {
  */
 export function packAt(gitDir: string): Promise<void> {
   return serial(gitDir, () => packShadow(gitDir));
+}
+
+/** 项目自己仓库的 git 环境：继承来的 GIT_DIR 之类不能用 */
+function projectEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  return env;
 }
 
 /** 影子仓库的 git 环境。GIT_INDEX_FILE 由调用方决定：继承来的不能用 */

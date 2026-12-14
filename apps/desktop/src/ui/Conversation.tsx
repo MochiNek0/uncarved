@@ -2,7 +2,7 @@
 // 连着的工具调用、思考、插件事件收成一组（steps.ts）：一行摘要，点开一行一步，不带框；正在跑时摘要下面是当前那一步。
 // 要人看的工具项不收进组（出错、被拒、等审批、有 diff），但也不画框：和正文一样是一行，点开看块（4.3）。只有一轮改了的文件是卡片。
 
-import { createEffect, createMemo, createSignal, For, Index, type JSX, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
+import { createContext, createEffect, createMemo, createSignal, For, Index, type JSX, Match, on, onCleanup, onMount, Show, Switch, useContext } from "solid-js";
 import type { App } from "../app.ts";
 import { intlLocale, messages } from "../i18n.ts";
 import { newStreamed, renderMarkdown, streamMarkdown } from "../markdown.ts";
@@ -12,7 +12,7 @@ import type { SessionState } from "../store.ts";
 import { Blocks, Files } from "./Blocks.tsx";
 import { I } from "./icons.tsx";
 import { Pulse } from "./Pulse.tsx";
-import { plain, Txt } from "./Txt.tsx";
+import { Txt } from "./Txt.tsx";
 
 type Of<K extends Item["kind"]> = Extract<Item, { kind: K }>;
 const kind = <K extends Item["kind"]>(i: Item, k: K): Of<K> | false => (i.kind === k ? (i as Of<K>) : false);
@@ -37,8 +37,6 @@ const m = messages(
     changedFiles: (n: number) => `Changed ${n} file${n === 1 ? "" : "s"}`,
     more: (n: number) => `${n} more`,
     untracked: "This turn also ran shell commands; what they changed is not listed.",
-    copied: "Copied",
-    copy: "Copy",
     answers: "Questions and answers",
     skipped: "Skipped",
   },
@@ -61,8 +59,6 @@ const m = messages(
     changedFiles: (n) => `改了 ${n} 个文件`,
     more: (n) => `还有 ${n} 个`,
     untracked: "这一轮还跑了 shell 命令，它们改的文件没有列出。",
-    copied: "已复制",
-    copy: "复制",
     answers: "问题与回答",
     skipped: "已跳过",
   },
@@ -70,6 +66,18 @@ const m = messages(
 
 /** 往下滚到离底部这么近算回到"在看最新的"：新内容到了又跟着滚 */
 const STICK_PX = 80;
+
+/**
+ * 用户点开、收起了哪些项（按项的 id）和组（按组的 key）。放在对话这一层：一步成了一组、组跑完了，画它们的组件会重新画，
+ * 点开的状态不跟着丢。点开什么就是在看它：不再跟着新内容往下滚
+ */
+const Opened = createContext<{ get: (id: string) => boolean | undefined; set: (id: string, open: boolean) => void }>({ get: () => undefined, set: () => {} });
+
+/** 这一项点开了没有：用户点过就照用户的，否则 fallback */
+function useOpen(id: () => string, fallback: () => boolean = () => false) {
+  const o = useContext(Opened);
+  return [() => o.get(id()) ?? fallback(), (open: boolean) => o.set(id(), open)] as const;
+}
 
 export function Conversation(props: { app: App; s: SessionState }) {
   let box!: HTMLDivElement;
@@ -106,6 +114,16 @@ export function Conversation(props: { app: App; s: SessionState }) {
   // 看最后一项的 id 而不是项数：到了 MAX_ITEMS 之后来一项丢一项，项数不变
   createEffect(on(() => [props.s.items.at(-1)?.id, props.s.delta?.text, Object.keys(props.s.progress).length, props.s.id], () => queueMicrotask(toBottom)));
   createEffect(on(() => props.s.id, () => (stick = true)));
+
+  const [opened, setOpened] = createSignal<Record<string, boolean>>({});
+  createEffect(on(() => props.s.id, () => setOpened({})));
+  const open = {
+    get: (id: string) => opened()[id],
+    set: (id: string, v: boolean) => {
+      if (v) stick = false;
+      setOpened((o) => ({ ...o, [id]: v }));
+    },
+  };
 
   // 段按 key 画（字符串）：组往后加步、项更新时组件留着，展开的状态不丢
   const segs = createMemo(() => segments(props.s.items, !!props.s.busy));
@@ -157,66 +175,68 @@ export function Conversation(props: { app: App; s: SessionState }) {
   };
 
   return (
-    <div class="conv-wrap">
-      <div class="conversation" ref={box} onScroll={onScroll} onWheel={onWheel} onClick={onCopyCode}>
-        <div class="column">
-          <Show when={props.s.more}>
-            <button class="earlier" disabled={loading()} onClick={earlier}>
-              {loading() ? m().loading : m().showEarlier}
-            </button>
-          </Show>
-          <Show when={props.s.loading && props.s.items.length === 0}>
-            <div class="conv-loading t-dim">
-              <I.busy spin /> {m().loadingConversation}
-            </div>
-          </Show>
-          <For each={segs().map((g) => g.key)}>
-            {(key) => <Show when={byKey().get(key)}>{(g) => <SegmentView app={props.app} s={props.s} seg={g()} />}</Show>}
-          </For>
-          <Show when={props.s.delta}>
-            {(d) => (
-              <Show when={d().kind === "text"} fallback={<LiveThinking text={d().text} />}>
-                <StreamingMarkdown class="msg assistant md streaming" text={d().text} />
-              </Show>
-            )}
-          </Show>
-          {/* 发出请求、回复还没开始：三个跳的点（思考、写字、跑工具各有自己的动画） */}
-          <Show when={doing(props.s) === "waiting" && props.s.commandProgress === undefined}>
-            <div class="working">
-              <Pulse doing="waiting" />
-              <span class="shimmer">{props.s.busy}</span>
-            </div>
-          </Show>
-          <Show when={props.s.commandProgress !== undefined}>
-            <div class="print live">
-              <Txt t={props.s.commandProgress} />
-            </div>
-          </Show>
-        </div>
-      </div>
-      <Show when={mine().length > 1}>
-        <nav class="my-messages" aria-label={m().yourMessages}>
-          <div class="ticks">
-            <For each={mine()}>{(msg) => <span class={`tick ${at() === msg.id ? "on" : ""}`} />}</For>
-          </div>
-          <div class="my-list">
-            <For each={mine()}>
-              {(msg) => (
-                <button class={at() === msg.id ? "on" : ""} title={msg.text} onClick={() => jump(msg.id)}>
-                  {msg.text}
-                </button>
-              )}
+    <Opened.Provider value={open}>
+      <div class="conv-wrap">
+        <div class="conversation" ref={box} onScroll={onScroll} onWheel={onWheel} onClick={onCopyCode}>
+          <div class="column">
+            <Show when={props.s.more}>
+              <button class="earlier" disabled={loading()} onClick={earlier}>
+                {loading() ? m().loading : m().showEarlier}
+              </button>
+            </Show>
+            <Show when={props.s.loading && props.s.items.length === 0}>
+              <div class="conv-loading t-dim">
+                <I.busy spin /> {m().loadingConversation}
+              </div>
+            </Show>
+            <For each={segs().map((g) => g.key)}>
+              {(key) => <Show when={byKey().get(key)}>{(g) => <SegmentView app={props.app} s={props.s} seg={g()} />}</Show>}
             </For>
+            <Show when={props.s.delta}>
+              {(d) => (
+                <Show when={d().kind === "text"} fallback={<LiveThinking text={d().text} />}>
+                  <StreamingMarkdown class="msg assistant md streaming" text={d().text} />
+                </Show>
+              )}
+            </Show>
+            {/* 发出请求、回复还没开始：三个跳的点（思考、写字、跑工具各有自己的动画） */}
+            <Show when={doing(props.s) === "waiting" && props.s.commandProgress === undefined}>
+              <div class="working">
+                <Pulse doing="waiting" />
+                <span class="shimmer">{props.s.busy}</span>
+              </div>
+            </Show>
+            <Show when={props.s.commandProgress !== undefined}>
+              <div class="print live">
+                <Txt t={props.s.commandProgress} />
+              </div>
+            </Show>
           </div>
-        </nav>
-      </Show>
-    </div>
+        </div>
+        <Show when={mine().length > 1}>
+          <nav class="my-messages" aria-label={m().yourMessages}>
+            <div class="ticks">
+              <For each={mine()}>{(msg) => <span class={`tick ${at() === msg.id ? "on" : ""}`} />}</For>
+            </div>
+            <div class="my-list">
+              <For each={mine()}>
+                {(msg) => (
+                  <button class={at() === msg.id ? "on" : ""} title={msg.text} onClick={() => jump(msg.id)}>
+                    {msg.text}
+                  </button>
+                )}
+              </For>
+            </div>
+          </nav>
+        </Show>
+      </div>
+    </Opened.Provider>
   );
 }
 
 /** 默认收起、点标题展开的一项：模型的思考、系统提示词 */
-function Fold(props: { title: string; children: JSX.Element }) {
-  const [open, setOpen] = createSignal(false);
+function Fold(props: { id: string; title: string; children: JSX.Element }) {
+  const [open, setOpen] = useOpen(() => props.id);
   return (
     <div class={`thinking ${open() ? "open" : ""}`}>
       <button class="thinking-head" aria-expanded={open()} onClick={() => setOpen(!open())}>
@@ -302,7 +322,7 @@ function SystemPrompt(props: { item: Extract<Item, { kind: "system" }> }) {
   const title = () =>
     `${props.item.changed ? m().systemPromptChanged : m().systemPrompt} · ${m().sections(props.item.sections.length)} · ${m().chars(chars().toLocaleString(intlLocale()))}`;
   return (
-    <Fold title={title()}>
+    <Fold id={props.item.id} title={title()}>
       <div class="thinking-body system-body">
         <For each={props.item.sections}>
           {(sec) => (
@@ -322,14 +342,23 @@ function SystemPrompt(props: { item: Extract<Item, { kind: "system" }> }) {
 function SegmentView(props: { app: App; s: SessionState; seg: Segment }) {
   return (
     <Show when={"steps" in props.seg && props.seg} fallback={<ItemView app={props.app} s={props.s} item={(props.seg as { item: Item }).item} />}>
-      {(g) => <Steps app={props.app} s={props.s} steps={g().steps} live={g().live} />}
+      {(g) => <Steps app={props.app} s={props.s} id={g().key} steps={g().steps} live={g().live} />}
     </Show>
   );
 }
 
-/** 一组过程：平时一行摘要；正在跑时摘要转圈、下面是最后一步；点开是一行一步 */
-function Steps(props: { app: App; s: SessionState; steps: Item[]; live: boolean }) {
-  const [open, setOpen] = createSignal(false);
+/**
+ * 一组过程：平时一行摘要；正在跑时摘要转圈、下面是最后一步；点开是一行一步。
+ * 组里有用户点开的项时也是展开的：点开正在跑的最后一步、只有一步时点开的那项，后面来了新的一步也还在原处
+ */
+function Steps(props: { app: App; s: SessionState; id: string; steps: Item[]; live: boolean }) {
+  const o = useContext(Opened);
+  const open = () => o.get(props.id) === true || props.steps.some((i) => o.get(i.id) === true);
+  // 收起时连组里点开的项一起收起，不然它们又把组撑开
+  const setOpen = (v: boolean) => {
+    if (!v) for (const i of props.steps) if (o.get(i.id)) o.set(i.id, false);
+    o.set(props.id, v);
+  };
   const sum = createMemo(() => summary(props.steps));
   const last = () => props.steps[props.steps.length - 1];
   /** 组里正在跑的工具：转圈；在等审批：扩散的环。别的时候（等模型）动画在对话底部 */
@@ -379,10 +408,6 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
             <Show when={i().card}>{(card) => <Blocks blocks={card()} onMore={() => props.app.details(props.s.id, i().id)} full={() => props.s.details[i().id]?.card} />}</Show>
             <Show when={i().text}>
               <div class="bubble">{i().text}</div>
-              {/* 指上去气泡下面出现"复制"，复制发的原文 */}
-              <div class="msg-actions">
-                <CopyButton text={i().text} />
-              </div>
             </Show>
           </div>
         )}
@@ -390,7 +415,7 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
       <Match when={kind(props.item, "assistant")}>{(i) => <Reply text={i().text} />}</Match>
       <Match when={kind(props.item, "thinking")}>
         {(i) => (
-          <Fold title={m().thinking}>
+          <Fold id={i().id} title={m().thinking}>
             <div class="thinking-body md" innerHTML={renderMarkdown(i().text)} />
           </Fold>
         )}
@@ -465,8 +490,7 @@ function ToolCard(props: { app: App; s: SessionState; item: Of<"tool">; row?: bo
   // 一组里的一行只在点了时展开：正在跑的那一步不把输出摊开
   const opensItself = () => !props.row && (props.item.state === "running" || props.item.state === "awaiting" || props.item.state === "error");
   /** 用户点过就照用户的，否则按状态 */
-  const [chosen, setChosen] = createSignal<boolean | undefined>(undefined);
-  const open = () => chosen() ?? opensItself();
+  const [open, setOpen] = useOpen(() => props.item.id, opensItself);
   const full = () => props.s.details[props.item.id];
   const more = () => props.app.details(props.s.id, props.item.id);
   // 展开了、还有没发的内容：取来
@@ -478,7 +502,7 @@ function ToolCard(props: { app: App; s: SessionState; item: Of<"tool">; row?: bo
   const failed = () => props.item.state === "error" || props.item.state === "denied";
   return (
     <div class={`card tool st-${props.item.state} ${props.row ? "row" : ""}`}>
-      <div class="card-head" onClick={() => setChosen(!open())}>
+      <div class="card-head" onClick={() => setOpen(!open())}>
         <span class="icon">
           <StateIcon state={props.item.state} />
         </span>
@@ -528,7 +552,7 @@ function ToolCard(props: { app: App; s: SessionState; item: Of<"tool">; row?: bo
 }
 
 function EventCard(props: { app: App; s: SessionState; item: Of<"event">; row?: boolean }) {
-  const [open, setOpen] = createSignal(false);
+  const [open, setOpen] = useOpen(() => props.item.id);
   const full = () => props.s.details[props.item.id];
   const card = () => full()?.card ?? props.item.card;
   const expandable = () => props.item.more || (props.item.card?.length ?? 0) > 0;
@@ -541,9 +565,6 @@ function EventCard(props: { app: App; s: SessionState; item: Of<"event">; row?: 
     <div class="msg user" data-id={props.item.id}>
       <div class="bubble">
         <Txt t={props.item.line} />
-      </div>
-      <div class="msg-actions">
-        <CopyButton text={plain(props.item.line)} />
       </div>
     </div>
   ) : (
@@ -614,34 +635,7 @@ function TurnEnd(props: { app: App; s: SessionState; item: Of<"turn"> }) {
   );
 }
 
-/** 模型的一段回复：指上去右下角有"复制"（复制写的原文，markdown 原样） */
+/** 模型的一段回复 */
 function Reply(props: { text: string }) {
-  return (
-    <div class="reply">
-      <div class="msg assistant md" innerHTML={renderMarkdown(props.text)} />
-      <div class="reply-actions">
-        <CopyButton text={props.text} />
-      </div>
-    </div>
-  );
-}
-
-/** "复制"：复制原文，按钮变成对勾一会儿 */
-function CopyButton(props: { text: string }) {
-  const [copied, setCopied] = createSignal(false);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const copy = () => {
-    void navigator.clipboard?.writeText(props.text).then(() => {
-      setCopied(true);
-      clearTimeout(timer);
-      timer = setTimeout(() => setCopied(false), 1500);
-    });
-  };
-  return (
-    <button class="icon-button" title={copied() ? m().copied : m().copy} onClick={copy}>
-      <Show when={copied()} fallback={<I.copy size={14} />}>
-        <I.done size={14} />
-      </Show>
-    </button>
-  );
+  return <div class="msg assistant md" innerHTML={renderMarkdown(props.text)} />;
 }

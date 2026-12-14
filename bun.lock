@@ -24,6 +24,7 @@
         "highlight.js": "^11.12.0",
         "lucide-solid": "~1.88.0",
         "markdown-it": "^15.0.3",
+        "markdown-it-cjk-friendly": "^3.0.0",
         "semver": "^7.8.6",
         "solid-js": "^1.9.20",
       },
@@ -455,6 +456,8 @@
     "lucide-solid": ["lucide-solid@1.88.0", "", { "peerDependencies": { "solid-js": "^1.4.7" } }, "sha512-W7lGNXvCrEkd16C7VE6NjJYWm9XdQWxYL9ezHCCNEsO8l/JFgoYsQqp+mEf98TU2dPVnH/AypR49zUdlG+4nDQ=="],
 
     "markdown-it": ["markdown-it@15.0.3", "", { "dependencies": { "argparse": "^3.0.3", "entities": "^8.1.0", "linkify-it": "^6.1.0", "mdurl": "^2.1.0", "punycode.js": "^2.3.1", "uc.micro": "^3.0.0" }, "bin": { "markdown-it": "bin/markdown-it.mjs" } }, "sha512-+Az7Ojz3iRGu8KYMvJ6xVhvrxP3eE+vEtJX75Ow88XBpcQNV/0lGX5ZynIIBftREo4DC2jsveAMDaeltmm8QvQ=="],
+
+    "markdown-it-cjk-friendly": ["markdown-it-cjk-friendly@3.0.0", "", { "dependencies": { "get-east-asian-width": "^1.4.0" }, "peerDependencies": { "@types/markdown-it": ">=14.2.0", "markdown-it": "*" }, "optionalPeers": ["@types/markdown-it"] }, "sha512-y4OkqwenFXmb1i3w7qfh9E60qNX6U4KzECke8N/7io9SARFSvbR/wde0q/l6/Az9doieLOIw7ZsbDSgl27DR4g=="],
 
     "mdurl": ["mdurl@2.1.0", "", {}, "sha512-1+HBaOx0zi/dQWht8rNv9MYf9qqpqL/kxI0hXImU6Y547zM6Sni8BQibt7ifgMcYtQg41ao3Ivd6cnSM86inpg=="],
 

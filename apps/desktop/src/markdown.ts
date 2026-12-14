@@ -15,6 +15,7 @@ import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 import MarkdownIt from "markdown-it";
+import cjkFriendly from "markdown-it-cjk-friendly";
 
 for (const [name, lang] of Object.entries({ bash, css, diff, go, javascript, json, markdown, python, rust, typescript, xml, yaml })) hljs.registerLanguage(name, lang);
 hljs.registerAliases(["sh", "shell", "zsh", "console"], { languageName: "bash" });
@@ -55,6 +56,8 @@ const md = new MarkdownIt({
   breaks: false,
   highlight: (code, lang) => `<pre class="code"><code>${highlight(code, lang || undefined)}</code></pre>`,
 });
+// 中文里加粗的字以标点结尾、后面紧跟汉字（"**列表项（一）**说明"）时，CommonMark 不认收尾的 **，星号原样显示：这个插件放宽了这条规则
+md.use(cjkFriendly);
 
 // 代码块右上角一个"复制"按钮（指上去出现）；点了由对话那边接（ui/Conversation.tsx 的 onCopyCode）。
 // markdown 是拼成字符串的，用不了 icons.tsx 的组件：这里是同一套 Lucide 的 copy 和 check 两个图标的 SVG

@@ -193,6 +193,8 @@ export default definePlugin({
         const out: FileChange[] = [];
         for (const f of files.values()) {
           const shown = shownName(f.full);
+          // 工作目录外面的（jade/scratch 的临时文件之类）不是项目的改动，不列
+          if (path.isAbsolute(shown)) continue;
           if (f.counted) {
             out.push({ path: shown, status: f.counted.status, added: f.counted.added, removed: f.counted.removed });
             continue;
@@ -409,7 +411,8 @@ export default definePlugin({
           await closing.get(root);
           const tree = await snapshots.take();
           if (!tree) return undefined;
-          await snapshots.save({ toolUseId, tree, at: now(), ...(via ? { via } : {}) });
+          const head = await snapshots.head();
+          await snapshots.save({ toolUseId, tree, at: now(), ...(via ? { via } : {}), ...(head ? { head } : {}) });
           return { snapshots, toolUseId };
         })().catch(() => undefined);
         turnSnaps.set(root, p);

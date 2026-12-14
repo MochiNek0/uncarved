@@ -82,3 +82,12 @@ test("earlier blocks are rendered once: each step only parses the last two block
   // 每次重新解析的只有最后两块左右，不是全文
   expect(parsed / Math.ceil(paras.length / 100)).toBeLessThan(1000);
 });
+
+test("bold ending in punctuation right before CJK text is still bold", () => {
+  for (const [src, inner] of [
+    ["**列表项（一）**说明文字", "列表项（一）"],
+    ["这是**加粗：**后面的文字", "加粗："],
+    ["注意**“引号”**的情况", "“引号”"],
+    ["使用 **`foo()`**函数", "<code>foo()</code>"],
+  ] as const) expect(renderMarkdown(src)).toContain(`<strong>${inner}</strong>`);
+});
