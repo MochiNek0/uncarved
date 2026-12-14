@@ -1,8 +1,9 @@
-// 窗口里的 Spawn：Rust 那边（src-tauri/src/lib.rs）起 jade，经 Channel 把它的每一行交过来
+// 窗口里的 Spawn：Rust 那边（src-tauri/src/lib.rs）起 jade，经 Channel 把它的每一行交过来；右栏的文件和终端也在这里接到 Rust
 
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { JadeSetup, JadeStatus } from "./app.ts";
 import type { Spawn } from "./jade.ts";
+import type { PanelHost } from "./panel.ts";
 
 type JadeEvent = { type: "line"; line: string } | { type: "exit"; code: number | null; stderr: string };
 
@@ -26,5 +27,29 @@ export const tauriSetup: JadeSetup = {
     });
     await invoke("jade_install", { onEvent: events });
     return done;
+  },
+};
+
+type TermEvent = { type: "data"; data: string } | { type: "exit"; code: number | null };
+
+/** 右栏的工作区文件和终端（Rust 那边的 panel.rs） */
+export const tauriPanel: PanelHost = {
+  listDir: (cwd, path) => invoke("list_dir", { cwd, path }),
+  readText: (cwd, path) => invoke("read_text", { cwd, path }),
+  async imageUrl(cwd, path) {
+    // read_image 只读那四种图片，并且限大小
+    const bytes = await invoke<ArrayBuffer>("read_image", { path: `${cwd.replace(/[\\/]+$/, "")}/${path}` });
+    return URL.createObjectURL(new Blob([bytes]));
+  },
+  shells: () => invoke("term_shells"),
+  async startTerm(cwd, shell, size, on) {
+    const events = new Channel<TermEvent>();
+    events.onmessage = (e) => (e.type === "data" ? on.data(e.data) : on.exit(e.code));
+    const id = await invoke<number>("term_start", { cwd, shell, cols: size.cols, rows: size.rows, onEvent: events });
+    return {
+      write: (data) => void invoke("term_write", { id, data }).catch(() => {}),
+      resize: (cols, rows) => void invoke("term_resize", { id, cols, rows }).catch(() => {}),
+      close: () => void invoke("term_stop", { id }).catch(() => {}),
+    };
   },
 };

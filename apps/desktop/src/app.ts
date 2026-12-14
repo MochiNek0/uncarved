@@ -989,6 +989,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     await loadReviewFile(path);
   }
 
+  /** 关掉改动的 tab */
+  function closeReview() {
+    update((a) => void (a.review = undefined));
+  }
+
   /** 审阅里换一个文件 */
   async function reviewFile(path: string) {
     update((a) => void (a.review && (a.review.path = path)));
@@ -1094,6 +1099,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     draftChanged,
     details,
     openReview,
+    closeReview,
     reviewFile,
     toast,
     answer,

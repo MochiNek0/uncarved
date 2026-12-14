@@ -54,6 +54,7 @@ import Settings from "lucide-solid/icons/settings";
 import Shield from "lucide-solid/icons/shield";
 import Square from "lucide-solid/icons/square";
 import SquarePen from "lucide-solid/icons/square-pen";
+import SquareTerminal from "lucide-solid/icons/square-terminal";
 import Sun from "lucide-solid/icons/sun";
 import Trash2 from "lucide-solid/icons/trash";
 import TriangleAlert from "lucide-solid/icons/triangle-exclamation-point";
@@ -139,4 +140,6 @@ export const I = {
   plugin: make(Puzzle),
   price: make(Coins),
   folderOpen: make(FolderOpen),
+  /** 右栏的终端 */
+  terminal: make(SquareTerminal),
 };

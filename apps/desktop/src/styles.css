@@ -2410,6 +2410,232 @@ kbd {
   background: var(--bg-hover);
   color: var(--fg);
 }
+/* 右栏的 tab（Panel.tsx）：一排 tab 在最上面，下面是选中的那个；没有 tab 时是两个入口 */
+.panel-holder:not([hidden]) {
+  display: contents;
+}
+.panel-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+.panel-tab-list {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.panel-tab {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 180px;
+  height: 30px;
+  padding: 0 4px 0 10px;
+  border-radius: var(--radius-sm);
+  color: var(--fg-dim);
+  font-size: var(--text-sm);
+  cursor: default;
+  user-select: none;
+}
+.panel-tab:hover {
+  background: var(--bg-hover);
+}
+.panel-tab.on {
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+.panel-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.panel-tab-close {
+  width: 20px;
+  height: 20px;
+  justify-content: center;
+  border-radius: 6px;
+  visibility: hidden;
+}
+.panel-tab:hover .panel-tab-close,
+.panel-tab.on .panel-tab-close {
+  visibility: visible;
+}
+.panel-tab-close:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.panel-new .menu-button,
+.panel-start-more .menu-button {
+  padding: 6px;
+  color: var(--fg-dim);
+  border-radius: var(--radius-sm);
+}
+.panel-new .menu-button:hover,
+.panel-start-more .menu-button:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.panel-new .menu-pop {
+  min-width: 180px;
+}
+.panel-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.panel-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.panel-pane[hidden] {
+  display: none;
+}
+.panel-start {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 240px;
+}
+.panel-start-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: var(--text-sm);
+}
+button.panel-start-item:hover,
+.panel-start-main:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.panel-start-item.split {
+  padding: 0 4px 0 0;
+  overflow: visible;
+}
+.panel-start-main {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 14px;
+  border: none;
+  border-radius: var(--radius-md) 0 0 var(--radius-md);
+  background: none;
+  color: inherit;
+  font-size: inherit;
+}
+.files {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.tree {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 4px;
+}
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 26px;
+  padding-right: 8px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  text-align: left;
+  font-size: var(--text-sm);
+  color: var(--fg);
+  white-space: nowrap;
+}
+.tree-row:hover {
+  background: var(--bg-hover);
+}
+.tree-row .icon {
+  flex: none;
+  color: var(--fg-dim);
+}
+.tree-twist {
+  flex: none;
+  width: 13px;
+  display: inline-flex;
+}
+.tree-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tree-note {
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+  font-size: var(--text-xs);
+}
+.preview {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg);
+}
+.preview > p {
+  margin: 16px;
+  font-size: var(--text-sm);
+}
+.preview-code {
+  margin: 0;
+  padding: 12px 16px;
+  font: var(--text-xs) / 1.6 var(--mono);
+  tab-size: 4;
+  width: max-content;
+  min-width: 100%;
+}
+.preview-code.wrap {
+  width: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.preview-md {
+  padding: 12px 20px;
+}
+.preview-image {
+  display: block;
+  max-width: calc(100% - 32px);
+  margin: 16px;
+  cursor: zoom-in;
+}
+.terminal {
+  flex: 1;
+  min-height: 0;
+  padding: 6px 0 0 10px;
+  background: var(--bg-side);
+}
+.terminal .xterm {
+  height: 100%;
+}
+/* xterm.css 默认给滚动层黑底，比内容宽一点，会在四周露出一圈黑边 */
+.terminal .xterm-viewport {
+  background-color: transparent !important;
+}
 /* 几个选一个（assistant-ui / shadcn 的 Tabs）：浅灰的槽，选中的是里面浮起来的一块 */
 .segmented {
   display: flex;

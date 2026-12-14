@@ -13,7 +13,7 @@ import { createApp, type Storage } from "./app.ts";
 import { messages } from "./i18n.ts";
 import { prefs } from "./prefs.ts";
 import { autoHideScrollbars } from "./scrollbars.ts";
-import { tauriSetup, tauriSpawn } from "./tauri.ts";
+import { tauriPanel, tauriSetup, tauriSpawn } from "./tauri.ts";
 import { base64 } from "./ui/Composer.tsx";
 import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
 import { checkForUpdate, checkedAt } from "./updates.ts";
@@ -99,6 +99,7 @@ const host: Host = {
     return typeof dir === "string" ? dir : undefined;
   },
   openFile: (cwd, path) => invoke<void>("open_file", { cwd, path }),
+  panel: tauriPanel,
   files: {
     async pickImages() {
       const picked = await open({ multiple: true, title: m().attachImages, filters: [{ name: m().images, extensions: Object.keys(MEDIA) }] });
