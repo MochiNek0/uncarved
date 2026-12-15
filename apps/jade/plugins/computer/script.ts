@@ -8,6 +8,10 @@
  * 不许从字符串生成代码（eval、new Function）。worker 是为了能结束它：vm 的超时管不到 await 之后的死循环，
  * worker 卡住了照样能 terminate。vm 不算安全边界，这里防的是模型写出的代码顺手碰到文件、网络、子进程，
  * 能做的事和 actions 列表一样，只是多了判断
+ *
+ * 跨调用保留（2026-12-15，借鉴 deepseek-harness 的 cua_run_code）：同一个 computer 工具（一个子会话）的几次 code 在同一个
+ * worker、同一个上下文里跑，放在 globalThis 上的函数和值下一次还在。merge 评测里时间大多花在模型每段重写一遍策略
+ * （每段几千 token 的输出），策略留下来以后后面几段只要调用它。超时、取消、急停时结束 worker，放着的东西没了，结果里说明
  */
 import { Worker } from "node:worker_threads";
 
@@ -37,27 +41,34 @@ globalThis.__reply = function (id, ok, v) {
   __p.delete(id);
   if (ok) p.res(v === "" ? undefined : JSON.parse(v)); else p.rej(new Error(v));
 };
+// 每次运行开始时清掉上一次没回复的请求：上一段没 await 的 act() 不会跑进这一段，等着它们的代码永远停在那里
+globalThis.__reset = function () { __q.length = 0; __p.clear(); };
 globalThis.__result = function (v) { return v === undefined ? "" : __str(v); };
 globalThis.__error = function (e) { return e && typeof e.message === "string" ? (e.name && e.name !== "Error" ? e.name + ": " : "") + e.message : __str(e); };
 `;
 
-/** worker 里跑的（CommonJS，Node 和 Bun 都认 eval 的 worker） */
+/** worker 里跑的（CommonJS，Node 和 Bun 都认 eval 的 worker）：收到 run 就在同一个上下文里跑一段，回 done / error（带 run 的编号） */
 const WORKER = String.raw`
 const { parentPort, workerData } = require("node:worker_threads");
 const vm = require("node:vm");
 const ctx = vm.createContext({}, { codeGeneration: { strings: false, wasm: false } });
 vm.runInContext(workerData.api, ctx);
 const pump = () => { const s = ctx.__take(); if (s) parentPort.postMessage({ t: "asks", s }); };
-const timer = setInterval(pump, 5);
-const finish = (m) => { clearInterval(timer); pump(); parentPort.postMessage(m); };
-parentPort.on("message", (m) => ctx.__reply(m.id, m.ok, m.v));
-let fn;
-try {
-  fn = vm.runInContext("(async () => {\n" + workerData.code + "\n})", ctx, { filename: "script.js", lineOffset: -1 });
-} catch (e) {
-  finish({ t: "error", e: ctx.__error(e) });
-}
-if (fn) fn().then((v) => finish({ t: "done", v: ctx.__result(v) }), (e) => finish({ t: "error", e: ctx.__error(e) }));
+let timer;
+parentPort.on("message", (m) => {
+  if (m.t !== "run") return ctx.__reply(m.id, m.ok, m.v);
+  ctx.__reset();
+  clearInterval(timer);
+  timer = setInterval(pump, 5);
+  const finish = (r) => { clearInterval(timer); pump(); parentPort.postMessage(Object.assign({ run: m.run }, r)); };
+  let fn;
+  try {
+    fn = vm.runInContext("(async () => {\n" + m.code + "\n})", ctx, { filename: "script.js", lineOffset: -1 });
+  } catch (e) {
+    return finish({ t: "error", e: ctx.__error(e) });
+  }
+  fn().then((v) => finish({ t: "done", v: ctx.__result(v) }), (e) => finish({ t: "error", e: ctx.__error(e) }));
+});
 `;
 
 /** jade 这边接请求的；抛错的话错误信息交给脚本（它可以 catch），fatal 的错误结束整个脚本 */
@@ -77,60 +88,114 @@ export interface ScriptResult {
   log: string[];
   /** 超时被结束 */
   timedOut?: boolean;
+  /** 这一次结束了 worker（超时、出了意外）：globalThis 上放的东西没了，下一次从空的开始 */
+  cleared?: boolean;
 }
 
 export const MAX_LOG_CHARS = 4000;
 
-export function runScript(code: string, host: ScriptHost, timeoutMs: number, signal: AbortSignal): Promise<ScriptResult> {
-  signal.throwIfAborted();
-  return new Promise<ScriptResult>((resolve, reject) => {
-    const log: string[] = [];
-    let logChars = 0;
-    let settled = false;
-    const worker = new Worker(WORKER, { eval: true, workerData: { api: API, code } });
-    const end = (r: ScriptResult | { err: unknown }) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
-      void worker.terminate();
-      if ("err" in r) reject(r.err);
-      else resolve(r);
-    };
-    const onAbort = () => end({ err: signal.reason ?? new Error("aborted") });
-    signal.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => end({ ok: false, value: "", error: `the script ran longer than ${Math.round(timeoutMs / 1000)} s and was stopped`, log, timedOut: true }), timeoutMs);
-    // 请求一个接一个做：脚本同时发几个 act（Promise.all）也不会交错着点
-    let queue = Promise.resolve();
-    const handle = async (id: number, kind: string, arg: unknown) => {
-      try {
-        let v: unknown;
-        if (kind === "look") v = await host.look();
-        else if (kind === "act") v = await host.act(arg);
-        else if (kind === "sleep") await host.sleep(typeof arg === "number" ? arg : NaN);
-        else throw new Error(`unknown request ${kind}`);
-        if (!settled) worker.postMessage({ id, ok: true, v: v === undefined ? "" : JSON.stringify(v) });
-      } catch (err) {
-        if (host.fatal(err)) return end({ err });
-        if (!settled) worker.postMessage({ id, ok: false, v: err instanceof Error ? err.message : String(err) });
-      }
-    };
-    worker.on("message", (m: { t: string; s?: string; v?: string; e?: string }) => {
-      if (settled) return;
-      if (m.t === "asks") {
-        for (const a of JSON.parse(m.s!) as { id: number; k: string; a: unknown }[]) {
-          if (a.k === "log") {
-            const line = String(a.a);
-            if (logChars < MAX_LOG_CHARS) log.push(logChars + line.length > MAX_LOG_CHARS ? `${line.slice(0, MAX_LOG_CHARS - logChars)}… (log cut off)` : line);
-            logChars += line.length;
-          } else queue = queue.then(() => handle(a.id, a.k, a.a));
-        }
-      } else if (m.t === "done" || m.t === "error") {
-        // 先等排着的请求做完（最后一个 log 之前的 act 已经发出去了，脚本却没 await 它）
-        void queue.then(() => end(m.t === "done" ? { ok: true, value: m.v ?? "", log } : { ok: false, value: "", error: m.e, log }));
-      }
+/** 一个子会话的脚本环境：几次 run 共用一个 worker（globalThis 上的东西留着），close 时结束 */
+export interface ScriptRunner {
+  run(code: string, host: ScriptHost, timeoutMs: number, signal: AbortSignal): Promise<ScriptResult>;
+  close(): void;
+}
+
+export function scriptRunner(): ScriptRunner {
+  let worker: Worker | undefined;
+  let runs = 0;
+  // 正在跑的那一次收 worker 的消息；没在跑时为空
+  let onMessage: ((m: { t: string; run?: number; s?: string; v?: string; e?: string }) => void) | undefined;
+  let onGone: ((err: unknown) => void) | undefined;
+  const kill = () => {
+    const w = worker;
+    worker = undefined;
+    if (w) void w.terminate();
+  };
+  const spawn = () => {
+    const w = new Worker(WORKER, { eval: true, workerData: { api: API } });
+    // 空着的 worker 不拦着 jade 退出
+    w.unref();
+    w.on("message", (m) => onMessage?.(m));
+    w.on("error", (err: unknown) => {
+      if (worker === w) worker = undefined;
+      onGone?.(err);
     });
-    worker.on("error", (err: unknown) => end({ ok: false, value: "", error: err instanceof Error ? err.message : String(err), log }));
-    worker.on("exit", () => end({ ok: false, value: "", error: "the script stopped unexpectedly", log }));
-  });
+    w.on("exit", () => {
+      if (worker === w) worker = undefined;
+      onGone?.(new Error("the script stopped unexpectedly"));
+    });
+    return w;
+  };
+  return {
+    close: kill,
+    run(code, host, timeoutMs, signal) {
+      signal.throwIfAborted();
+      return new Promise<ScriptResult>((resolve, reject) => {
+        const log: string[] = [];
+        let logChars = 0;
+        let settled = false;
+        const w = (worker ??= spawn());
+        const run = ++runs;
+        const end = (r: ScriptResult | { err: unknown }, clear = false) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal.removeEventListener("abort", onAbort);
+          onMessage = undefined;
+          onGone = undefined;
+          if (clear) kill();
+          if ("err" in r) reject(r.err);
+          else resolve(clear ? { ...r, cleared: true } : r);
+        };
+        const onAbort = () => end({ err: signal.reason ?? new Error("aborted") }, true);
+        signal.addEventListener("abort", onAbort, { once: true });
+        const timer = setTimeout(
+          () => end({ ok: false, value: "", error: `the script ran longer than ${Math.round(timeoutMs / 1000)} s and was stopped`, log, timedOut: true }, true),
+          timeoutMs,
+        );
+        // 请求一个接一个做：脚本同时发几个 act（Promise.all）也不会交错着点
+        let queue = Promise.resolve();
+        const handle = async (id: number, kind: string, arg: unknown) => {
+          try {
+            let v: unknown;
+            if (kind === "look") v = await host.look();
+            else if (kind === "act") v = await host.act(arg);
+            else if (kind === "sleep") await host.sleep(typeof arg === "number" ? arg : NaN);
+            else throw new Error(`unknown request ${kind}`);
+            if (!settled) w.postMessage({ id, ok: true, v: v === undefined ? "" : JSON.stringify(v) });
+          } catch (err) {
+            if (host.fatal(err)) return end({ err }, true);
+            if (!settled) w.postMessage({ id, ok: false, v: err instanceof Error ? err.message : String(err) });
+          }
+        };
+        onMessage = (m) => {
+          if (settled) return;
+          if (m.t === "asks") {
+            for (const a of JSON.parse(m.s!) as { id: number; k: string; a: unknown }[]) {
+              if (a.k === "log") {
+                const line = String(a.a);
+                if (logChars < MAX_LOG_CHARS) log.push(logChars + line.length > MAX_LOG_CHARS ? `${line.slice(0, MAX_LOG_CHARS - logChars)}… (log cut off)` : line);
+                logChars += line.length;
+              } else queue = queue.then(() => handle(a.id, a.k, a.a));
+            }
+          } else if ((m.t === "done" || m.t === "error") && m.run === run) {
+            // 先等排着的请求做完（最后一个 log 之前的 act 已经发出去了，脚本却没 await 它）
+            void queue.then(() => end(m.t === "done" ? { ok: true, value: m.v ?? "", log } : { ok: false, value: "", error: m.e, log }));
+          }
+        };
+        onGone = (err) => end({ ok: false, value: "", error: err instanceof Error ? err.message : String(err), log }, true);
+        w.postMessage({ t: "run", run, code });
+      });
+    },
+  };
+}
+
+/** 跑一次就结束（不留东西） */
+export async function runScript(code: string, host: ScriptHost, timeoutMs: number, signal: AbortSignal): Promise<ScriptResult> {
+  const r = scriptRunner();
+  try {
+    return await r.run(code, host, timeoutMs, signal);
+  } finally {
+    r.close();
+  }
 }

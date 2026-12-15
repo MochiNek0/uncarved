@@ -20,7 +20,7 @@ import type { Block, Message, Tool, ToolResult } from "uncarved";
 import { StoppedError, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 import { HINTS, type Platform } from "./platform.ts";
 import type { Heard, Speech } from "./speech.ts";
-import { MAX_LOG_CHARS, runScript, type ScriptHost, type ScriptResult } from "./script.ts";
+import { MAX_LOG_CHARS, scriptRunner, type ScriptHost, type ScriptResult } from "./script.ts";
 
 /** 截图的长边。越大越费 token，模型也不会因此点得更准 */
 const MAX_SIDE = 1280;
@@ -1591,12 +1591,20 @@ export const MAX_SCRIPT_STEPS = 1000;
  * viewed：每次请求模型之前调用（index.ts 的 context.build hook），记下这次请求里最新的截图。
  * firstLook：截图并读控件，返回交给模型的块；use_computer 把它和任务放在一起，子会话不用先花一轮截图
  */
-export type ComputerTool = Tool & { viewed(): void; firstLook(signal: AbortSignal): Promise<Block[]>; explain(input: unknown): string };
+export type ComputerTool = Tool & {
+  viewed(): void;
+  firstLook(signal: AbortSignal): Promise<Block[]>;
+  explain(input: unknown): string;
+  /** 结束脚本环境（会话结束时）：globalThis 上放的东西不再留着 */
+  close(): void;
+};
 
 export function computerTool(opts: ComputerOptions): ComputerTool {
   const hints = HINTS[opts.platform ?? "windows"];
   /** 最近一次截图 */
   let last: Look | undefined;
+  /** code 的脚本环境：几次 code 共用，globalThis 上放的函数和值留到下一次 */
+  const scripts = scriptRunner();
   /**
    * 模型这次回复时看到的截图。一次回复里的几个 computer 调用像一个 actions 列表：编号和坐标都按这张算，
    * 不按前一个调用刚截的（模型没看过，列表的编号可能已经变了，例如点完下拉框的选项列表就收起来了）。
@@ -2129,7 +2137,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     };
     let r: ScriptResult;
     try {
-      r = await runScript(code, host, SCRIPT_MS, signal);
+      r = await scripts.run(code, host, SCRIPT_MS, signal);
     } catch (err) {
       await releaseHeld(d, state.held, done);
       signal.throwIfAborted();
@@ -2152,11 +2160,13 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       r.value ? `It returned: ${r.value.length > MAX_LOG_CHARS ? `${r.value.slice(0, MAX_LOG_CHARS)}…` : r.value}` : "",
       // sensenova 把读到的东西放在最后一个表达式里（REPL 的习惯）或者自己定义了 log 数组，什么也没交回来，只好一个个重读
       r.ok && !r.log.length && !r.value ? "Nothing came back from it: the value of the last line is not returned; use return or log()." : "",
+      r.cleared ? "What earlier scripts put on globalThis is gone: the next script starts empty." : "",
     ].filter(Boolean);
     return { content: shown(intro.join("\n"), last), isError: !r.ok };
   }
 
   return {
+    close: scripts.close,
     viewed() {
       tracking = true;
       seen = last;
@@ -2236,6 +2246,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       "it throws an Error if a step fails, which you can catch; " +
       `await sleep(ms); log(...) and the returned value come back to you (up to ${MAX_LOG_CHARS} characters). ` +
       `A script runs at most ${SCRIPT_MS / 1000} s and ${MAX_SCRIPT_STEPS} steps; one screenshot comes back at the end, as after an actions list. ` +
+      "What you put on globalThis stays for your later scripts in this task (const, let and function declarations last only for one script): " +
+      "define a strategy once, for example globalThis.play = async (moves) => { ... }, and a later script can just run return await play(200). It is cleared when a script times out or is stopped. " +
       "After a scroll, call look() again before clicking by element number. " +
       "Example: for (let i = 0; i < 15; i++) { const l = await look(); const hit = l.text.find((t) => t.includes(\"secret\")); if (hit) return hit; await act({action: \"scroll\", element: l.elements.find((e) => e.scroll !== undefined).n, amount: 10}); } return \"not found\". " +
       ((opts.platform ?? "windows") !== "windows"

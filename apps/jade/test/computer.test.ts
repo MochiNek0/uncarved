@@ -1331,6 +1331,34 @@ return out.join(",");`,
     await expect(p).rejects.toThrow("cancelled");
   });
 
+  test("what a script puts on globalThis stays for the next script; declarations do not", async () => {
+    const { run } = setup({ elements: FORM });
+    await run({ code: `globalThis.count = 1; globalThis.names = async () => (await look()).elements.map((e) => e.name); const local = 5;` });
+    const r = await run({ code: `count++; return [count, typeof local, (await names()).length];` });
+    expect(allText(r)).toContain("It returned: [2,\"undefined\",4]");
+    expect(allText(r)).not.toContain("is gone");
+  });
+
+  test("a cancelled script clears what was kept, and the next script starts empty", async () => {
+    const { driver } = fakeDriver();
+    const tool = computerTool({ driver: () => driver });
+    const exec = (input: unknown, signal = new AbortController().signal) => tool.execute(input, { signal } as never);
+    await exec({ code: "globalThis.kept = 1;" });
+    const ac = new AbortController();
+    const p = exec({ code: "while (true) {}" }, ac.signal);
+    setTimeout(() => ac.abort(new Error("cancelled")), 200);
+    await expect(p).rejects.toThrow("cancelled");
+    expect(allText(await exec({ code: "return typeof kept;" }))).toContain("It returned: undefined");
+    tool.close();
+  });
+
+  test("a step an earlier script left running does not run in the next one", async () => {
+    const { calls, run } = setup({ elements: FORM });
+    await run({ code: `(async () => { await sleep(0); await act({ action: "type", text: "late" }); })(); return 1;` });
+    await run({ code: `await sleep(20); return 2;` });
+    expect(calls.filter((c) => c.startsWith("type"))).toEqual([]);
+  });
+
   test("code goes alone, and is explained with its source", () => {
     expect(explainSteps({ code: "await act({action: 'key', keys: 'enter'})", title: "press enter" }, undefined)).toContain("Run this script (\"press enter\")");
     expect(describeSteps({ code: "x", title: "find the word" })).toBe('script "find the word"');

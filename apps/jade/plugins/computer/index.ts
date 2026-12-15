@@ -362,6 +362,8 @@ export default definePlugin({
       active = tool;
       await ctx.effect(() => () => {
         if (active === tool) active = undefined;
+        // 子会话结束：脚本环境（worker）跟着结束
+        tool.close();
       });
       control.firstLook = (signal) => tool.firstLook(signal);
       // context.build 在每次请求模型之前、等它跑完才请求：这时最新的截图就是模型这次回复时看到的（见 tool.ts 的 seen）
