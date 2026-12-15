@@ -39,7 +39,22 @@ const provider = {
 };
 export default { process(ctx) {
   ctx.provide("provider@1", provider);
-  ctx.provide("models@1", { current: () => ({ kind: "scripted", model: "s1", via: "a script", contextWindow: 1000, vision: true }), complete: provider.complete, list: async () => [] });
+  // 每个会话用自己的模型：choose 给了会话时只换那个会话的（这里不管默认）
+  const picked = new Map();
+  const watchers = new Set();
+  const modelOf = (s) => (s && picked.get(s)) || "s1";
+  ctx.provide("models@1", {
+    current: (s) => ({ kind: "scripted", model: modelOf(s), via: "a script", contextWindow: 1000, vision: true }),
+    complete: provider.complete,
+    list: async () => [],
+    catalog: async (s) => [{ name: "g", models: ["s1", "s2"].map((name) => ({ name, ...(name === modelOf(s) ? { current: true } : {}) })) }],
+    choose: async (group, name, s) => {
+      if (s) picked.set(s, name);
+      for (const fn of watchers) fn();
+    },
+    setEffort: async () => {},
+    subscribe: (fn) => (watchers.add(fn), () => watchers.delete(fn)),
+  });
 } };`;
 
 type Step = { say: string; delay?: number; usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number } } | { tool: { name: string; input: unknown }; delay?: number };
@@ -401,7 +416,17 @@ describe("jade --desktop", () => {
     expect(await d.call("mode/set", { mode: "auto" })).toEqual({});
     expect((await d.next((m) => m.method === "mode")).params).toEqual({ mode: "auto" });
     expect(await d.call("mode/set", { mode: "nope" })).toMatchObject({ error: { code: -32602 } });
-    expect(await d.call("model/options")).toEqual({ current: "s1", saved: [], available: [] });
+    expect(await d.call("model/options")).toEqual({ current: "s1", saved: [], groups: [{ name: "g", models: [{ name: "s1", current: true }, { name: "s2" }] }] });
+    // 每个会话用自己的模型：session/open 说它用的，换一个会话的不影响另一个，带 session 的 model 通知说是哪个会话的
+    const one = (await d.call("session/open")) as { session: string; model?: { model: string } };
+    const two = (await d.call("session/open")) as { session: string; model?: { model: string } };
+    expect(one.model).toMatchObject({ model: "s1", contextWindow: 1000 });
+    expect(await d.call("model/choose", { group: "g", name: "s2", session: one.session })).toEqual({});
+    expect((await d.next((m) => m.method === "model" && m.params?.session === one.session)).params).toMatchObject({ model: { model: "s2" } });
+    expect((await d.next((m) => m.method === "model" && m.params?.session === two.session)).params).toMatchObject({ model: { model: "s1" } });
+    expect(await d.call("model/options", { session: one.session })).toMatchObject({ current: "s2", groups: [{ models: [{ name: "s1" }, { name: "s2", current: true }] }] });
+    expect(await d.call("model/options", { session: two.session })).toMatchObject({ current: "s1" });
+    expect(await d.call("model/choose", { group: "g", name: "s2", session: "nope" })).toMatchObject({ error: { code: expect.any(Number) } });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

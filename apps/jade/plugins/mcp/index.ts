@@ -226,10 +226,10 @@ function catalogOf(clients: readonly McpClient[]): Deferrable[] {
 const overBudget = (catalog: readonly Deferrable[], budget: number) => catalog.length > 0 && catalog.reduce((n, t) => n + t.tokens, 0) > budget;
 
 /** 配置的 deferTokens 按模型的上下文窗口换成预算。model：会话自己的模型（task、computer 的子会话可能用另一个），不给时用当前模型 */
-export function budgetOf(config: Readonly<Record<string, unknown>>, models: Models | undefined, model?: string): number {
+export function budgetOf(config: Readonly<Record<string, unknown>>, models: Models | undefined, model?: string, session?: string): number {
   let window: number | undefined;
   try {
-    window = (model ? models?.describe?.(model) : models?.current())?.contextWindow;
+    window = (model ? models?.describe?.(model) : models?.current(session))?.contextWindow;
   } catch {
     // 模型还没配置好
   }
@@ -397,7 +397,7 @@ export default definePlugin({
     );
     /** 定这次请求是否延迟，系统提示词里的工具名列表跟着改；没变时什么也不做（不让提示缓存失效） */
     const decide = () => {
-      deferring = overBudget(catalog, budgetOf(ctx.config, models, ctx.session.model));
+      deferring = overBudget(catalog, budgetOf(ctx.config, models, ctx.session.model, ctx.session.id));
       const text = deferring ? deferredPrompt(catalog) : undefined;
       if (text === deferredNote?.text) return;
       deferredNote?.off();

@@ -469,8 +469,8 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     return true;
   }
 
-  // /model 换了配置：状态栏跟着换
-  const offModel = models?.subscribe?.(() => screen.status({ model: models.current()?.model ?? "(no model)" }));
+  // /model 换了配置、会话换了模型：状态栏跟着换（显示的是看着的会话用的模型）
+  const offModel = models?.subscribe?.(() => screen.status({ model: models.current(current?.id)?.model ?? "(no model)" }));
 
   // ---------- 会话 ----------
 
@@ -490,8 +490,8 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   const view: Transcript = transcript({
     screen,
     cwd,
-    contextWindow: () => models?.current()?.contextWindow ?? 0,
-    maxTokens: () => models?.current()?.maxTokens,
+    contextWindow: () => models?.current(current?.id)?.contextWindow ?? 0,
+    maxTokens: () => models?.current(current?.id)?.maxTokens,
     canRetry,
     renderer: (tool) => {
       const found = renderers.forTool(tool);
@@ -509,7 +509,8 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     current = s;
     view.reset();
     screen.clear();
-    screen.status({ session: s.id, context: undefined, cache: undefined, spent: undefined, speed: undefined });
+    // 每个会话用自己的模型：恢复的会话是它原来用的
+    screen.status({ session: s.id, model: models?.current(s.id)?.model ?? "(no model)", context: undefined, cache: undefined, spent: undefined, speed: undefined });
     // 状态栏上插件自己的段落跟着换：新会话的显示出来，旧会话的留着（换回去还在）
     bridge.show(s.id);
     if (resumed) await view.replay(await s.history(), true);

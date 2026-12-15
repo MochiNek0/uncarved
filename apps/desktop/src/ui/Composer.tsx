@@ -404,7 +404,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
           </Show>
           <Show when={ws()}>{(k) => <ModeMenu app={props.app} ws={k()} />}</Show>
           <span class="spacer" />
-          <Show when={ws()}>{(k) => <ModelPicker app={props.app} ws={k()} />}</Show>
+          <Show when={ws()}>{(k) => <ModelPicker app={props.app} ws={k()} {...(props.s && !props.s.loading ? { session: props.s.id } : {})} />}</Show>
           <Show when={props.s?.busy}>
             <button class="round stop" onClick={() => props.app.abort(props.s!.id)} title={m().stop}>
               <I.stop size={13} />

@@ -304,7 +304,7 @@ export default definePlugin({
     // 子会话用的模型（配置 model）：/model 保存过的名字，或当前服务上的另一个模型；不设时用会话的模型。
     // 配了就当它能看图片：models@1 只知道会话模型的 vision，配置的模型是用户特意为看屏幕选的
     const model = typeof ctx.config.model === "string" && ctx.config.model.trim() ? ctx.config.model.trim() : undefined;
-    const available = () => model !== undefined || models?.current()?.vision !== false;
+    const available = () => model !== undefined || models?.current(ctx.session.id)?.vision !== false;
     const provider =
       model && models
         ? { id: ctx.plugin, complete: (req: Parameters<Models["complete"]>[0], o: Parameters<Models["complete"]>[1]) => models.complete(req, { ...o, model }) }

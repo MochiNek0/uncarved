@@ -69,7 +69,7 @@ export default definePlugin({
     const maxSteps = typeof configured === "number" && Number.isInteger(configured) && configured > 0 ? configured : Infinity;
     const write = ctx.config.write === true;
     // 子会话按它自己用的模型（spawn 时给的 model）算
-    const window = () => (ctx.session.model ? models.describe?.(ctx.session.model) : models.current())?.contextWindow ?? FALLBACK_WINDOW;
+    const window = () => (ctx.session.model ? models.describe?.(ctx.session.model) : models.current(ctx.session.id))?.contextWindow ?? FALLBACK_WINDOW;
     const wrapUpConfig = ctx.config.wrapUpTokens;
     const wrapUpTokens = typeof wrapUpConfig === "number" && Number.isInteger(wrapUpConfig) && wrapUpConfig > 0 ? wrapUpConfig : DEFAULT_WRAP_UP_TOKENS;
     /** 历史到了这么多 token 就停下来写报告 */

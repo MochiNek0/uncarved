@@ -57,7 +57,7 @@ export default definePlugin({
     /** 本进程里已经扫过的消息条数：没有 @ 的消息不用记进日志 */
     let scanned = 0;
     const service = ctx.service<Pdf>("pdf@1");
-    const pdf = service ? { service, ...(ctx.session.model ? { model: ctx.session.model } : {}) } : undefined;
+    const pdf = service ? { service, session: ctx.session.id, ...(ctx.session.model ? { model: ctx.session.model } : {}) } : undefined;
     ctx.kernel.hook({
       kind: "transform",
       point: "context.project",

@@ -12,7 +12,7 @@ import type { CommandContext, Commands, Models } from "@uncarved/jade-api/servic
 import { parseEnv } from "../plugins/models/config.ts";
 import { plain } from "../plugins/tui/screen.ts";
 import { updateEnvFile } from "../plugins/models/saved.ts";
-import type { ModelRequest } from "uncarved";
+import type { ModelRequest, UserInput } from "uncarved";
 
 const BUNDLED = path.resolve(import.meta.dir, "../plugins");
 /** 这些测试要用的 bundled 插件；其余的停用 */
@@ -970,6 +970,156 @@ describe("/model", () => {
       await host.close();
     }
   });
+});
+
+// 每个会话用自己的模型：在一个会话里换模型不影响别的会话和正在跑的这一轮，恢复的会话接着用它原来的
+describe("each session uses its own model", () => {
+  const A = "openai-compat · a.example";
+  const B = "openai-compat · b.example";
+  const sse = (delta: object, finish: string) =>
+    new Response(
+      [
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: finish }] })}\n\n`,
+        "data: [DONE]\n\n",
+      ].join(""),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  const hi: UserInput = { kind: "message", content: [{ kind: "text", text: "hi", origin: { by: "user" }, trust: "trusted" }] };
+  /** 发给模型的请求：哪个服务、哪个模型 */
+  const sent = () => urls.flatMap((u, i) => (u.endsWith("/chat/completions") ? [`${new URL(u).host} ${(bodies[i] as { model?: string }).model}`] : []));
+
+  test("choosing a model for one session changes it and the default for new sessions; other sessions keep theirs", async () => {
+    const { host, models } = await setup();
+    respond = () => sse({ content: "ok" }, "stop");
+    try {
+      const one = await host.sessions.start!();
+      const two = await host.sessions.start!();
+      await models.choose!(B, "m2", one.id);
+      expect(models.current(one.id)!.model).toBe("m2");
+      expect(models.current(two.id)!.model).toBe("m1");
+      expect(models.current()!.model).toBe("m2");
+      // 选择器里标成现在用着的是那个会话的
+      expect((await models.catalog!(two.id)).flatMap((g) => g.models.filter((m) => m.current).map((m) => `${g.name} ${m.name}`))).toEqual([`${A} m1`]);
+      expect((await models.catalog!(one.id)).flatMap((g) => g.models.filter((m) => m.current).map((m) => `${g.name} ${m.name}`))).toEqual([`${B} m2`]);
+      await one.send(hi);
+      await two.send(hi);
+      const three = await host.sessions.start!();
+      await three.send(hi);
+      expect(sent()).toEqual(["b.example m2", "a.example m1", "b.example m2"]);
+      // 不给会话时只换默认，开着的会话不变
+      await models.choose!(A, "m1");
+      expect(models.current(one.id)!.model).toBe("m2");
+      expect(models.current()!.model).toBe("m1");
+      await Promise.all([one.close(), two.close(), three.close()]);
+    } finally {
+      await host.close();
+    }
+  }, 20_000);
+
+  test("a turn keeps its model when the session switches models mid-turn; its sub-agent uses it too; the next turn uses the new one", async () => {
+    const { host, models } = await setup(ENV_A, ["task"]);
+    let main = 0;
+    let s: Awaited<ReturnType<typeof host.sessions.open>> | undefined;
+    respond = async (url, init) => {
+      if (!url.endsWith("/chat/completions")) return new Response("not found", { status: 404 });
+      if (String(init.body).includes("sub-agent for a coding agent")) {
+        // 子 Agent 在跑的时候换模型
+        await models.choose!(B, "m2", s!.id);
+        return sse({ content: "report" }, "stop");
+      }
+      if (++main === 1) {
+        const call = { index: 0, id: "t1", type: "function", function: { name: "task", arguments: JSON.stringify({ description: "look", prompt: "look around" }) } };
+        return sse({ tool_calls: [call] }, "tool_calls");
+      }
+      return sse({ content: "done" }, "stop");
+    };
+    try {
+      s = await host.sessions.open();
+      await s.send(hi);
+      expect(models.current(s.id)!.model).toBe("m2");
+      // 第一次请求、子 Agent、拿到报告之后的那次请求都是这一轮开始时的模型
+      expect(sent()).toEqual(["a.example m1", "a.example m1", "a.example m1"]);
+      await s.send(hi);
+      expect(sent().at(-1)).toBe("b.example m2");
+    } finally {
+      await host.close();
+    }
+  }, 20_000);
+
+  test("a resumed session uses the model it used before, written in its log, not the current default", async () => {
+    const { home, host, models } = await setup();
+    respond = () => sse({ content: "ok" }, "stop");
+    try {
+      const first = await host.sessions.open();
+      await models.choose!(B, "m2", first.id);
+      await first.send(hi);
+      const id = first.id;
+      // 换到另一个会话（原来的离开），默认换回 m1
+      const other = await host.sessions.open();
+      await models.choose!(A, "m1", other.id);
+      const events = await (await host.sessions.open({ resume: id })).history();
+      expect(events.some((e) => e.type === "derived.recorded" && JSON.stringify(e.data).includes('"model":"m2"'))).toBe(true);
+      const resumed = host.sessions.current!;
+      expect(models.current(resumed.id)!.model).toBe("m2");
+      await resumed.send(hi);
+      expect(sent().at(-1)).toBe("b.example m2");
+      // 它的服务删掉了：说清楚，不悄悄换成默认的
+      await writeFile(path.join(home, "models.json"), JSON.stringify({ services: [SERVICES.services[0]] }));
+      expect(models.current(resumed.id)).toBeUndefined();
+      const before = sent().length;
+      await expect(resumed.send(hi)).rejects.toThrow("this session uses m2 (openai-compat · b.example), which is no longer saved");
+      expect(sent().length).toBe(before);
+    } finally {
+      await host.close();
+    }
+  }, 20_000);
+
+  test("/model in a session switches that session; picking the default model brings a session back to it", async () => {
+    const { host, ctx, command, models } = await setup();
+    respond = () => sse({ content: "ok" }, "stop");
+    try {
+      const s = await host.sessions.open();
+      await command.run("m2", ctx);
+      expect(models.current(s.id)!.model).toBe("m2");
+      // 别的会话把默认换回 m1；这个会话还是 m2，再 /model m1 时换回来
+      const other = await host.sessions.start!();
+      await models.choose!(A, "m1", other.id);
+      expect(models.current(s.id)!.model).toBe("m2");
+      await command.run("m1", ctx);
+      expect(models.current(s.id)!.model).toBe("m1");
+      await other.close();
+    } finally {
+      await host.close();
+    }
+  }, 20_000);
+
+  test("/model marks the model the session uses, not the default for new sessions", async () => {
+    const { home, host, shared, ctx, command, models } = await setup();
+    try {
+      const s = await host.sessions.open();
+      const other = await host.sessions.start!();
+      await models.choose!(B, "m2", s.id);
+      await models.choose!(A, "m1", other.id);
+      // 主菜单按服务排：model:0 是 a.example 的 m1（默认），model:1 是 b.example 的 m2（这个会话的）
+      shared.selects = [undefined];
+      await command.run("", ctx);
+      expect(shared.currents.at(-1)).toEqual(["model:1"]);
+      // 管理菜单也一样
+      shared.selects = ["manage", undefined, undefined];
+      await command.run("", ctx);
+      expect(shared.asked).toContain("Manage models");
+      expect(shared.currents.at(-1)).toEqual(["model:1"]);
+      // 选标着的那个：会话照旧用它，它也成为默认
+      shared.selects = [1];
+      await command.run("", ctx);
+      expect(models.current(s.id)!.model).toBe("m2");
+      expect(await readEnvFile(home)).toContain("OPENAI_COMPAT_MODEL=m2");
+      await other.close();
+    } finally {
+      await host.close();
+    }
+  }, 20_000);
 });
 
 describe(".env values", () => {

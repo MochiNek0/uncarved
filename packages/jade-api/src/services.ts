@@ -293,8 +293,12 @@ export interface ModelPrice {
 
 /** models@1 */
 export interface Models {
-  /** 当前配置的服务和模型；没有配置时 undefined。via 是给人看的服务说明，例如 "the Anthropic API" */
-  current(): {
+  /**
+   * 当前配置的服务和模型；没有配置时 undefined。via 是给人看的服务说明，例如 "the Anthropic API"。
+   * 每个会话用自己的模型（建会话时的默认，子会话沿用父会话的，在会话里换过的就是换的那个）：给了 session（会话 id）时是那个会话用的，
+   * 它用的模型已经删掉时 undefined；不给时是新会话的默认
+   */
+  current(session?: string): {
     kind: string;
     model: string;
     via: string;
@@ -312,7 +316,7 @@ export interface Models {
     effort?: string;
   } | undefined;
   /**
-   * 完成一次请求，带重试和限速。默认用当前配置的模型（限速和会话共用）；
+   * 完成一次请求，带重试和限速。默认用当前配置的模型（限速和会话共用），给了 session 时用那个会话用的模型；
    * model 是 /model 保存过的模型名（$JADE_HOME/models.json），用它和它自己的设置；
    * 没保存过时当作当前服务上的模型名（list() 里的那些），用这个服务的默认设置
    */
@@ -322,6 +326,8 @@ export interface Models {
       signal: AbortSignal;
       onDelta?: (delta: import("uncarved").Delta) => void;
       model?: string;
+      /** 没给 model 时用这个会话（会话 id）用的模型 */
+      session?: string;
       /** 请求开始等待时调用：在限速里排队、等前面的请求结束，或者失败后等着重试。可能马上就接着 onSend */
       onWait?: () => void;
       /** 请求真正发出时调用（每次重试都调一次）：调用方的超时可以从这里算起，不算排队和等重试的时间 */
@@ -342,12 +348,15 @@ export interface Models {
   /** /model 保存过的模型名（complete 的 model 能用的那些），最近用过的在前 */
   saved?(): Promise<string[]>;
   /**
-   * 保存过的模型按服务分组（和 /model 的主菜单一样），正在用的那个 current；当前的模型没保存过时也在它的服务里。
-   * efforts 是这个模型能设的思考力度（服务不支持时没有），effort 是设了的那个，没设时用 defaultEffort
+   * 保存过的模型按服务分组（和 /model 的主菜单一样），正在用的那个 current（给了 session 时是那个会话用的，否则是新会话的默认）；
+   * 当前的模型没保存过时也在它的服务里。efforts 是这个模型能设的思考力度（服务不支持时没有），effort 是设了的那个，没设时用 defaultEffort
    */
-  catalog?(): Promise<ModelGroup[]>;
-  /** 换成 group 里叫 name 的保存过的模型；没有这个模型或配置用不了时抛出 */
-  choose?(group: string, name: string): Promise<void>;
+  catalog?(session?: string): Promise<ModelGroup[]>;
+  /**
+   * 换成 group 里叫 name 的保存过的模型，作为新会话的默认；给了 session 时那个会话也从下一次请求起改用它，别的会话不变。
+   * 没有这个模型或配置用不了时抛出
+   */
+  choose?(group: string, name: string, session?: string): Promise<void>;
   /** 设 group 里 name 这个模型的思考力度，undefined 回到默认；不支持或者值不对时抛出 */
   setEffort?(group: string, name: string, effort: string | undefined): Promise<void>;
   /** 保存过的服务，按名字排；正在用的模型还没保存时先记下它 */
@@ -361,7 +370,7 @@ export interface Models {
   deleteService?(id: string): Promise<void>;
   /** 问服务要它的模型列表（密钥不给时用 id 那个服务保存过的）；取不到时抛出原因 */
   fetchModelList?(service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">): Promise<string[]>;
-  /** 配置换了（/model）时调用，返回取消订阅。前端用它更新状态栏 */
+  /** 配置换了（/model）、某个会话换了模型时调用，返回取消订阅。前端用它更新状态栏（按会话重新取 current） */
   subscribe?(fn: () => void): () => void;
 }
 
@@ -539,10 +548,10 @@ export interface Pdf {
   readonly maxBytes: number;
   /**
    * 读 pages 页（"3"、"1-10"；不给时页数少就全读，否则读前几页）。name 是给模型看的文件名或路径。
-   * model 是会话自己配的模型（ctx.session.model）：按它判断能不能直接读 PDF，不给时看当前模型。
+   * model 是会话自己配的模型（ctx.session.model）：按它判断能不能直接读 PDF，不给时看会话 session 用的模型，都不给时看新会话的默认模型。
    * 页码不对、有密码、文件坏了时 isError
    */
-  read(data: Uint8Array, opts: { pages?: string; name: string; origin: Block["origin"]; model?: string; signal?: AbortSignal }): Promise<{ content: Block[] | string; isError?: boolean }>;
+  read(data: Uint8Array, opts: { pages?: string; name: string; origin: Block["origin"]; model?: string; session?: string; signal?: AbortSignal }): Promise<{ content: Block[] | string; isError?: boolean }>;
   /** 页数、标题、开头 previewChars 个字符的文字（最多看前 20 页）；读不了时返回原因。signal 停了时抛出 */
   overview(data: Uint8Array, previewChars?: number, signal?: AbortSignal): Promise<{ pages: number; title?: string; preview: string } | string>;
 }

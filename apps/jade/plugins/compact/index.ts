@@ -21,12 +21,12 @@ function trimAtFor(config: Record<string, unknown>): () => number {
 }
 
 /** 自动压缩的阈值：配置的 thresholdTokens（token 数，或 "70%" 这样按当前模型窗口的比例），否则按当前模型的上下文窗口算 */
-function thresholdFor(config: Record<string, unknown>, models: Models): () => number {
+function thresholdFor(config: Record<string, unknown>, models: Models, session?: string): () => number {
   const configured = parseTokens(config.thresholdTokens);
   const percent = parsePercent(config.thresholdTokens);
   return () => {
     if (configured) return configured;
-    const m = models.current();
+    const m = models.current(session);
     // 别的模型插件可能不给窗口（或给错）
     if (!m || !(typeof m.contextWindow === "number" && m.contextWindow > 0)) return FALLBACK_THRESHOLD;
     if (percent) return Math.floor(m.contextWindow * percent);
@@ -38,8 +38,8 @@ function thresholdFor(config: Record<string, unknown>, models: Models): () => nu
  * 当前模型的缓存读、写单价是原价的几分之几：jade/cost 配了单价时按单价算，没配的那一项按 DEFAULT_CACHE。
  * 只配了 input、output 时不当成缓存没打折：多半只是没写缓存价
  */
-function cachePriceOf(cost: Cost | undefined, models: Models): CachePrice {
-  const model = models.current()?.model;
+function cachePriceOf(cost: Cost | undefined, models: Models, session: string): CachePrice {
+  const model = models.current(session)?.model;
   const p = model ? cost?.price(model) : undefined;
   if (!p || !(p.input > 0)) return DEFAULT_CACHE;
   return {
@@ -87,9 +87,10 @@ export default definePlugin({
     const models = ctx.require<Models>("models@1");
     const configured = parseTokens(ctx.config.thresholdTokens);
     const keepTokens = parseTokens(ctx.config.keepTokens);
-    const threshold = thresholdFor(ctx.config, models);
-    const c = compactor({ complete: (req, o) => models.complete(req, o), threshold, keepTokens, trimAt, cachePrice: () => cachePriceOf(ctx.service<Cost>("cost@1"), models), id: ctx.plugin, writes: (t) => ctx.session.tool(t)?.meta?.writes });
     const id = ctx.session.id;
+    // 按这个会话用的模型：它的窗口、单价，总结也让它写
+    const threshold = thresholdFor(ctx.config, models, id);
+    const c = compactor({ complete: (req, o) => models.complete(req, { ...o, session: id }), threshold, keepTokens, trimAt, cachePrice: () => cachePriceOf(ctx.service<Cost>("cost@1"), models, id), id: ctx.plugin, writes: (t) => ctx.session.tool(t)?.meta?.writes });
     /** 状态栏上的一段：多少 token 时自动压缩，投影离它不远（85%）时变黄 */
     const show = (projected?: number) => {
       const at = threshold();
@@ -143,7 +144,7 @@ export default definePlugin({
         retried = true;
         c.request(undefined, true);
         const ui = ctx.service<UI>("ui@1");
-        const window = models.current()?.contextWindow;
+        const window = models.current(id)?.contextWindow;
         ui?.notify(
           "the request was too long or too large for the model; compacting the history and retrying" +
             (configured || !window ? "" : ` (jade assumed a ${window}-token window; set the real one with JADE_CONTEXT_WINDOW)`),

@@ -676,7 +676,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     try {
       const opened = await request<Opened>(ws, "session/open");
       update((a) => {
-        a.sessions[opened.session] = emptySession(opened.session, ws, opened.title);
+        a.sessions[opened.session] = { ...emptySession(opened.session, ws, opened.title), ...(opened.model ? { model: opened.model } : {}) };
         a.current = opened.session;
         a.selected = ws;
       });
@@ -712,6 +712,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
           if (a.current === id) a.current = opened.session;
         }
         if (opened.title) a.sessions[opened.session]!.title = opened.title;
+        if (opened.model) a.sessions[opened.session]!.model = opened.model;
       });
       await loadItems(opened.session, false);
       update((a) => {
@@ -820,13 +821,16 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
    */
   const settingsWs = () => currentWs() ?? [...conns.keys()][0] ?? state.home;
 
-  /** 模型选择器打开时取（available 要联网） */
-  const modelOptions = (ws: string) => request<ModelOptions>(ws, "model/options");
+  /** 模型选择器打开时取：给了 session 时 current 是那个会话用的，否则是新会话的默认 */
+  const modelOptions = (ws: string, session?: string) => request<ModelOptions>(ws, "model/options", session ? { session } : {});
 
-  /** 换成保存过的模型、改它的思考力度（effort 是 null 时回到默认）：不经对话框，整个进程的 */
-  async function chooseModel(ws: string, group: string, name: string, effort?: string | null): Promise<boolean> {
+  /**
+   * 换成保存过的模型、改它的思考力度（effort 是 null 时回到默认）：不经对话框。成为新会话的默认；
+   * 给了 session 时那个会话也改用它，别的会话不变
+   */
+  async function chooseModel(ws: string, group: string, name: string, effort?: string | null, session?: string): Promise<boolean> {
     try {
-      await request(ws, "model/choose", { group, name, ...(effort !== undefined ? { effort } : {}) });
+      await request(ws, "model/choose", { group, name, ...(effort !== undefined ? { effort } : {}), ...(session ? { session } : {}) });
       return true;
     } catch (e) {
       failed(e);

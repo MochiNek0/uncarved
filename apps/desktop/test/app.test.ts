@@ -378,7 +378,7 @@ test("the toolbar's model and mode, commands and completions, a sub-agent's conv
   expect(w().commands!.map((c) => c.name)).toContain("compact");
   expect(w().completions).toContainEqual(expect.objectContaining({ trigger: "@" }));
   expect(await app.candidates(ws, "@")).toContain("notes.md");
-  expect(await app.modelOptions(ws)).toMatchObject({ current: "s1", saved: ["s1", "s3"], available: ["s1", "s2"], groups: [{ name: "A" }, { name: "B" }] });
+  expect(await app.modelOptions(ws)).toMatchObject({ current: "s1", saved: ["s1", "s3"], groups: [{ name: "A" }, { name: "B" }] });
   // 保存过的模型直接换，思考力度一起改；不对的说原因
   expect(await app.chooseModel(ws, "B", "s3", "low")).toBe(true);
   await until(() => w().model?.model === "s3" && w().model?.effort === "low", "the model notification");

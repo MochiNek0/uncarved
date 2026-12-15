@@ -65,7 +65,7 @@ export async function attachMentions(
      * pdf@1（jade/fs）：PDF 和 read_file 不给 pages 时读到的一样（前几页；模型能直接读 PDF 时是文件，否则是文字）。
      * model 是会话自己配的模型。没有时整个 PDF 作为 document 块附上
      */
-    pdf?: { service: Pdf; model?: string };
+    pdf?: { service: Pdf; model?: string; session?: string };
   },
 ): Promise<Attachments> {
   const out: Attachments = { blocks: [], attached: [], failed: [] };
@@ -113,7 +113,7 @@ export async function attachMentions(
         const data = (await readFile(full)).toString("base64");
         return { block: { kind: "document", source: { type: "base64", media_type: "application/pdf", data }, origin, trust: "untrusted" } };
       }
-      const read = await pdf.service.read(await readFile(full), { name: shown, origin, ...(pdf.model ? { model: pdf.model } : {}) });
+      const read = await pdf.service.read(await readFile(full), { name: shown, origin, session: pdf.session, ...(pdf.model ? { model: pdf.model } : {}) });
       if (read.isError) return { error: read.content as string };
       return typeof read.content === "string" ? read.content : { blocks: read.content };
     }

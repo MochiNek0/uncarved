@@ -27,7 +27,7 @@ export default definePlugin({
     if (!browser) return;
     const models = ctx.service<Models>("models@1");
     // 换了模型（/model）之后也按新的配置判断
-    const available = () => models?.current()?.vision !== false;
+    const available = () => models?.current(ctx.session.id)?.vision !== false;
     const tool = screenshotTool({ cwd: ctx.cwd, browser, available });
     if (!tool) return;
     ctx.kernel.tool(tool);

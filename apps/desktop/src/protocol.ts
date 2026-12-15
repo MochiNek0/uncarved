@@ -105,6 +105,8 @@ export interface ModelInfo {
 export interface Opened {
   session: string;
   title?: string;
+  /** 这个会话用的模型（恢复的会话是它原来用的），可能和 initialize 的默认不同 */
+  model?: ModelInfo;
   messages: number;
   held?: { plugins: unknown; resolution: string };
 }
@@ -166,7 +168,6 @@ export interface ModelGroup {
 export interface ModelOptions {
   current?: string;
   saved: string[];
-  available: string[];
   groups?: ModelGroup[];
 }
 

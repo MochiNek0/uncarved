@@ -33,6 +33,8 @@ export interface SessionState {
   status: Record<string, StatusSegment>;
   /** 状态栏的用量（usage 通知）：上下文、输出速度、缓存命中率、累计输入输出 */
   usage: UsageInfo;
+  /** 这个会话用的模型（session/open 的 model，之后跟着带 session 的 model 通知）；没有时看工作区的默认 */
+  model?: ModelInfo;
   /** 输入框上方：插件 → 它的一块 */
   panels: Record<string, Text>;
   /** 有对话框在等回答 */
@@ -415,14 +417,18 @@ function note(s: SessionState, id: string, message: Text) {
 const leveled = (message: string, level: string | undefined): Text =>
   level === "warning" ? { text: message, style: "warn" } : level === "error" ? { text: message, style: "error" } : message;
 
-/** 落一条通知（ws 是发来它的那个 jade 的工作区）：带 session 的交给那个会话，模型和模式是这个工作区的，其余是整个窗口的 */
+/** 落一条通知（ws 是发来它的那个 jade 的工作区）：带 session 的交给那个会话，不带 session 的模型和模式是这个工作区的，其余是整个窗口的 */
 export function apply(app: AppState, ws: string, method: string, params: unknown): void {
   const p = (params ?? {}) as Record<string, unknown>;
   const w = app.workspaces[ws];
   switch (method) {
-    case "model":
-      if (w) w.model = p.model as ModelInfo | undefined;
+    case "model": {
+      // 带 session 的是那个会话用的模型，不带的是这个工作区新会话的默认
+      const s = typeof p.session === "string" ? app.sessions[p.session] : undefined;
+      if (s) s.model = p.model as ModelInfo | undefined;
+      else if (w && p.session === undefined) w.model = p.model as ModelInfo | undefined;
       return;
+    }
     case "mode":
       if (w) w.mode = p.mode as string;
       return;

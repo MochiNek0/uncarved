@@ -597,9 +597,12 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         // 没有标题照样打开
       }
     }
+    // 会话用自己的模型（恢复的会话是它原来用的），可能和 initialize 的默认不同
+    const model = models?.current(s.id);
     return {
       session: s.id,
       ...(title ? { title } : {}),
+      ...(model ? { model: modelInfo(model) } : {}),
       messages: state.messages.length,
       ...(state.held ? { held: { plugins: state.held.plugins, resolution: state.held.resolution } } : {}),
     };
@@ -965,7 +968,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const tab = tabOf(p);
         const images = imagesOf(p.images);
         if (typeof p.text !== "string" || (!p.text.trim() && images.length === 0)) throw new RpcFailure(BAD_PARAMS, `"text" must be a non-empty string`);
-        if (images.length > 0 && models?.current()?.vision !== true) throw new RpcFailure(NO_IMAGES, "the current model cannot see images");
+        if (images.length > 0 && models?.current(tab.s.id)?.vision !== true) throw new RpcFailure(NO_IMAGES, "the current model cannot see images");
         if (tab.s.state.held) throw new RpcFailure(HELD, "the plugins changed since this session was last used; answer session/plugins first");
         try {
           return { as: tab.input.submit(p.text, images) };
@@ -1020,22 +1023,24 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         return { output };
       }
 
-      // 模型是整个进程（工作区）共用的配置
+      // 每个会话用自己的模型：给了 session 时说的是那个会话的，否则是新会话的默认
       case "model/options": {
         if (!models) throw new RpcFailure(NOT_FOUND, "model/options needs the jade/models plugin, which is not enabled");
-        // list() 要联网：外壳打开选择器时才取
-        const [saved, available, groups] = await Promise.all([models.saved?.().catch(() => []) ?? [], models.list().catch(() => []), models.catalog?.().catch(() => undefined)]);
-        const current = models.current();
-        return { ...(current ? { current: current.model } : {}), saved, available, ...(groups ? { groups } : {}) };
+        const session = p.session === undefined ? undefined : tabOf(p).s.id;
+        // 只读本地文件，不取服务的模型列表（list() 要联网，最多等 10 秒，选择器又用不上）
+        const [saved, groups] = await Promise.all([models.saved?.().catch(() => []) ?? [], models.catalog?.(session).catch(() => undefined)]);
+        const current = models.current(session);
+        return { ...(current ? { current: current.model } : {}), saved, ...(groups ? { groups } : {}) };
       }
-      // 换成保存过的模型、改它的思考力度：不问人，整个进程共用（和 mode/set 一样不用 session）
+      // 换成保存过的模型、改它的思考力度：不问人。成为新会话的默认；给了 session 时那个会话也改用它，别的会话不变
       case "model/choose": {
         if (!models?.choose || !models.setEffort) throw new RpcFailure(NOT_FOUND, "model/choose needs a jade/models that can choose models");
         const group = str(p, "group");
         const name = str(p, "name");
+        const session = p.session === undefined ? undefined : tabOf(p).s.id;
         if (p.effort !== undefined && p.effort !== null && typeof p.effort !== "string") throw new RpcFailure(BAD_PARAMS, `"effort" must be a string or null`);
         try {
-          await models.choose(group, name);
+          await models.choose(group, name, session);
           if (p.effort !== undefined) await models.setEffort(group, name, p.effort ?? undefined);
         } catch (e) {
           throw new RpcFailure(MODEL_FAILED, e instanceof Error ? e.message : String(e));
@@ -1099,9 +1104,14 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     }
   }
 
+  // 默认模型（不带 session）和每个打开的会话用的模型（带 session）：哪个变了都一起发，外壳照着换
   const offModel = models?.subscribe?.(() => {
     const c = models.current();
     rpc.notify("model", c ? { model: modelInfo(c) } : {});
+    for (const id of tabs.keys()) {
+      const m = models.current(id);
+      rpc.notify("model", { session: id, ...(m ? { model: modelInfo(m) } : {}) });
+    }
   });
   const offMode = modes?.subscribe((mode) => rpc.notify("mode", { mode }));
 

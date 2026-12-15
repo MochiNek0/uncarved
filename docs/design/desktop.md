@@ -132,7 +132,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `workspaces/list` | `{ limit?, limits?: { [cwd]: number } }` | `{ workspaces: [{ cwd, sessions: SessionSummary[], more }] }` | 会话索引里全部目录的会话（2.2），每个目录最近的 `limit` 个（默认 30；`limits` 里有的目录按它的数目，键是这里返回过的 `cwd`），目录按最近用过排。外壳把它和自己记的文件夹列表合起来画侧栏 |
 | `activity` | `{}` | `{ messages, turns, interrupted, tokens, costs: { [货币]: { "YYYY-MM-DD": number } } }` | 空白页的方块图，全部目录的，按本机时区分天，外壳可以切换看哪个指标（默认正常完成的轮次）。`messages`：人工消息（`input.received` 的 `message` 里有人发的块，加上 `jade/steer/said`；插件自动续写、提醒不算）。`turns`：正常完成的轮次（`turn.ended` 的 `reason` 是 `end`）。`interrupted`：中断或报错的轮次。`tokens`：模型的输入加输出 Token（包含插件请求；缓存命中和写入算在输入里）。`costs`：带用量的事件按 `jade/cost` 的单价（按事件时间）折算的金额，不同货币分开；没有单价的模型只计 Token，不计费用。消息、轮次、用量和 Token 都来自 `$JADE_HOME/sessions` 的日志；子 Agent 的对话不计消息、轮次和用量。被输出上限截断（`max_tokens`）后由插件续写的轮次算同一个任务；截断后没有续写的算中断。认哪些事件的用量、怎么折算、金额怎么写在 `@uncarved/jade-api/usage`（`jade/cost` 用同一份）。每个日志文件按大小和修改时间缓存在 `cache/desktop-activity.json`，没变的不再读；用量按（半小时, 模型）合计后缓存，费用在取的时候按那个半小时开头的单价算。`initialize` 的 `services.activity` |
 | `session/list` | `{ limit? }` | `SessionSummary[]` | `sessions@1` 的 `list(cwd)`；没有这个服务时 `-32601` |
-| `session/open` | `{ resume?: id } \| { fork: { session, before } } \| {}` | `{ session, title?, messages, held? }` | `sessions.start`。`held` 是插件清单变化（见 5.4） |
+| `session/open` | `{ resume?: id } \| { fork: { session, before } } \| {}` | `{ session, title?, model?, messages, held? }` | `sessions.start`。`held` 是插件清单变化（见 5.4）。`model` 是这个会话用的模型（同 `initialize` 的 `model`；恢复的会话是它原来用的，可能和默认不同） |
 | `session/close` | `{ session }` | `{}` | `StartedSession.close`，仍可恢复；超时规则同 `--serve` |
 | `session/delete` | `{ sessions: id[] }` | `{ deleted: id[], kept: id[] }` | 删掉这些会话的日志，连同它们的子 Agent 的会话，恢复不了（`SessionManager.delete`）。开着的（这个 jade 的标签页里、别的 jade 里）不删，列在 `kept`；外壳先关掉自己开着的。`initialize` 的 `services.delete` 说能不能删 |
 | `session/items` | `{ session, before?: seq, limit }` | `{ items: Item[], more: boolean }` | 分页取已有的对话，从新往旧。外壳打开会话时只取最近一屏，往上滚再取（G4） |
@@ -170,8 +170,8 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
-| `model/options` | `{}` | `{ current?, saved: string[], available: string[], groups?: ModelGroup[] }` | `models@1` 的 `current()`、`saved()`、`list()`；`list()` 要联网，外壳打开选择器时才取 |
-| `model/choose` | `{ group, name, effort?: string \| null }` | `{}` | 不经对话框换成已保存的模型（`models@1` 的 `choose`），给了 `effort` 再设思考强度（`setEffort`，`null` 是回到默认）。失败回 1006 |
+| `model/options` | `{ session? }` | `{ current?, saved: string[], groups?: ModelGroup[] }` | `models@1` 的 `current(session)`、`saved()`、`catalog(session)`，只读本地文件；外壳打开选择器时才取。给了 `session` 时 `current` 和 `groups` 里标的是那个会话用的模型，否则是新会话的默认。原来还有联网取的 `available`（`list()`，最多等 10 秒），选择器用不上，去掉了 |
+| `model/choose` | `{ group, name, effort?: string \| null, session? }` | `{}` | 不经对话框换成已保存的模型（`models@1` 的 `choose`），给了 `effort` 再设思考强度（`setEffort`，`null` 是回到默认）。换成的模型是新会话的默认；给了 `session` 时那个会话也从下一轮起改用它，别的会话（包括正在跑的）不变。窗口的选择器在会话里给 `session`，没开会话时（设置页、空白页）不给，只换默认。失败回 1006 |
 | `model/use` | `{ session, name? }` | `{}` | 在这个会话的标签页里执行 `/model <name>`：没配过的模型照样经 `ui/select`、`ui/input` 问服务和密钥。不给 `name` 就是 `/model`（添加模型）。换好后照常发 `model` 通知。窗口现在不用它（见下面的设置页） |
 | `model/services` | `{}` | `{ services: ModelService[] }` | `models@1` 的 `services()`：保存过的服务（`id`、`name?`、`label`、`kind`、`baseURL?`、`hasKey`、`current`、`models: [{ name, current?, contextWindow?, maxTokens?, vision? }]`）。密钥不给出 |
 | `model/save` | `{ service: { id?, name?, kind, baseURL?, apiKey?, models } }` | `{ id }` | `saveService`：没有 `id` 是新加；`apiKey` 不给时沿用保存过的，空字符串删掉；模型的 `price`（`ModelPrice`：币种、四项单价、按时间的规则）不给时沿用，`null` 删掉，给了的要整个写对（写错的规则不悄悄丢掉）。改的是正在用的服务时跟着换（模型删掉了就用它的第一个），还没配置模型时用它。不对时回 1006，什么都不改 |
@@ -241,7 +241,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `notify` | `{ session?, message, level }` | 没有 `session` 的显示在当前窗口 |
 | `notice` | `{ id, session?, message, level }` | `UI.notice`：同一个 `id` 原地改写 |
 | `job/add` · `job/update` · `job/remove` | `{ job, session, kind, title, status?, done?, tail?: Text }` | `UI.job`。只发输出的末尾（最多 4 KB），完整的用 `job/output` 取 |
-| `model` | `{ model? }` | `models.subscribe` 触发时发新的 `current()`（带 `effort`） |
+| `model` | `{ session?, model? }` | `models.subscribe` 触发时发：不带 `session` 的一条是新会话的默认（`current()`，带 `effort`），每个打开的会话再发一条带 `session` 的（`current(session)`）。外壳把带 `session` 的记在那个会话上，选择器和上下文用量看它，没有时看默认 |
 | `trace` | `{ session, steps: Step[] }` | 新的或变了的步骤（5.6），按 `id` 换掉或插入 |
 | `mode` | `{ session, mode }` | `modes.subscribe` 触发时发 |
 | `session/attention` | `{ session, waiting: boolean }` | 这个会话有对话框在等回答（`ui/select`、`ui/input` 发出、答完或撤回）。外壳据此在侧栏标"等你回答"，后台的标签页也能看到。子会话的问题算在顶层会话上 |

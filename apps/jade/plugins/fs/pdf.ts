@@ -33,19 +33,19 @@ type Origin = Block["origin"];
  * 不知道时（没有 models@1、它没说）算不能读：发了 document 块而服务不认，整个请求被拒绝，而它一直留在历史里；
  * 转成文字只是看不到版面
  */
-export function readsPdf(models: Models | undefined, sessionModel: string | undefined): () => boolean {
+export function readsPdf(models: Models | undefined, sessionModel: string | undefined, session?: string): () => boolean {
   return () => {
     if (!models) return false;
-    const model = sessionModel ? models.describe?.(sessionModel) : models.current();
+    const model = sessionModel ? models.describe?.(sessionModel) : models.current(session);
     return model?.pdf ?? false;
   };
 }
 
 /** 模型能不能直接看视频（models@1 的 video）：同 readsPdf */
-export function readsVideo(models: Models | undefined, sessionModel: string | undefined): () => boolean {
+export function readsVideo(models: Models | undefined, sessionModel: string | undefined, session?: string): () => boolean {
   return () => {
     if (!models) return false;
-    const model = sessionModel ? models.describe?.(sessionModel) : models.current();
+    const model = sessionModel ? models.describe?.(sessionModel) : models.current(session);
     return model?.video ?? false;
   };
 }

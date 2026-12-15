@@ -76,11 +76,14 @@ interface ModelRow {
 
 /**
  * 模型选择（照 deepseek-harness）：按钮上是模型和思考力度；打开后第一层是"模型""思考力度"两行，各自点进去选。
- * 模型按服务分组，多于 4 个时有搜索（上下键选、回车确定）。保存过的模型经 model/choose 直接换，不弹对话框；
+ * 模型按服务分组，多于 4 个时有搜索（上下键选、回车确定）。保存过的模型经 model/choose 直接换，不弹对话框：
+ * 给了 session 时换的是这个会话的（同时成为新会话的默认），别的会话不变；没有会话时只换默认。
  * 加服务、加模型在设置的"模型"页（"管理模型…"），down 是设置里的那个，没有这一项
  */
-export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
+export function ModelPicker(props: { app: App; ws: string; down?: boolean; session?: string }) {
   const w = () => props.app.state.workspaces[props.ws];
+  /** 显示的模型：给了会话时是它用的（每个会话用自己的模型），否则是新会话的默认 */
+  const model = () => (props.session ? props.app.state.sessions[props.session]?.model : undefined) ?? w()?.model;
   const [options, setOptions] = createSignal<ModelOptions>();
   const [failed, setFailed] = createSignal<string>();
   const [pane, setPane] = createSignal<"root" | "model" | "effort">("root");
@@ -96,7 +99,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
   const load = () => {
     setFailed(undefined);
     props.app
-      .modelOptions(props.ws)
+      .modelOptions(props.ws, props.session)
       .then(setOptions)
       .catch((e: unknown) => setFailed(e instanceof Error ? e.message : String(e)));
     if (w()?.info?.services.models)
@@ -123,7 +126,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
   const effortOf = (r: ModelRow | undefined) => (r?.efforts ? (r.effort ?? (r.defaultEffort ? `${r.defaultEffort}` : m().default)) : undefined);
   /** 按钮上：模型名，有思考力度时加上 */
   const label = () => {
-    const cur = w()?.model;
+    const cur = model();
     if (!cur) return m().noModel;
     const e = cur.effort ?? effortOf(current());
     return e ? `${cur.model} · ${e}` : cur.model;
@@ -134,7 +137,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
     if (pending()) return;
     if (r.current) return close();
     setPending(key(r));
-    const ok = await props.app.chooseModel(props.ws, r.group, r.name);
+    const ok = await props.app.chooseModel(props.ws, r.group, r.name, undefined, props.session);
     setPending(undefined);
     if (ok) {
       close();
@@ -147,7 +150,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
     if (!r || pending()) return;
     if ((r.effort ?? undefined) === effort) return close();
     setPending(`effort\u0000${effort ?? ""}`);
-    const ok = await props.app.chooseModel(props.ws, r.group, r.name, effort ?? null);
+    const ok = await props.app.chooseModel(props.ws, r.group, r.name, effort ?? null, props.session);
     setPending(undefined);
     if (ok) {
       close();
@@ -186,11 +189,11 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
       align={props.down ? "left" : "right"}
       up={!props.down}
       onOpen={() => {
-        setPane(w()?.model ? "root" : "model");
+        setPane(model() ? "root" : "model");
         setQuery("");
         setHi(0);
         load();
-        if (!w()?.model) queueMicrotask(() => search?.focus());
+        if (!model()) queueMicrotask(() => search?.focus());
       }}
       onEscape={() => {
         if (pane() === "root") return false;
@@ -222,7 +225,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
               <Match when={pane() === "root"}>
                 <button class="menu-item drill" onClick={() => drill("model")}>
                   <span class="menu-key">{m().model}</span>
-                  <span class="menu-value">{w()?.model?.model ?? m().none}</span>
+                  <span class="menu-value">{model()?.model ?? m().none}</span>
                   <I.collapsed size={14} />
                 </button>
                 <Show when={current()?.efforts}>
@@ -254,7 +257,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean }) {
                 </Show>
               </Match>
               <Match when={pane() === "model"}>
-                <Show when={w()?.model}>
+                <Show when={model()}>
                   <button class="menu-item back" onClick={() => setPane("root")}>
                     <I.left size={14} /> <span>{m().model}</span>
                   </button>
