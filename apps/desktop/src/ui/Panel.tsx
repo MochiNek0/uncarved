@@ -2,7 +2,7 @@
 // 改动（在对话里点一轮改了的文件时打开）、工作区文件、文件预览、终端。tab 按工作区分开，看哪个工作区的会话就显示哪个的。
 // 一个 tab 都没有时给两个入口：工作区文件、新建终端；"+" 也能开。tab 的状态在 panel.ts
 
-import { createResource, For, type JSX, Match, Show, Switch } from "solid-js";
+import { createEffect, createResource, For, type JSX, Match, on, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { messages } from "../i18n.ts";
 import { DIFF, panel, type PanelHost, type Tab } from "../panel.ts";
@@ -62,7 +62,12 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
   const review = () => (st.review && st.review.session === st.current ? st.review : undefined);
   const [shells] = createResource(
     () => props.host,
-    (h) => (shellList ??= h.shells().catch(() => [])),
+    // 失败了不记着：下回打开右栏再问一遍，不然到重开窗口前一直没有终端
+    (h) =>
+      (shellList ??= h.shells().catch(() => {
+        shellList = undefined;
+        return [];
+      })),
   );
   const ids = () => [...(review() ? [DIFF] : []), ...panel.tabsOf(ws()).map((t) => t.id)];
   /** 选中的 tab：记着的那个还在就是它，不然是最后一个 */
@@ -74,10 +79,11 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
     const w = ws();
     if (w) panel.openFiles(w);
   };
-  const openTerm = (shell?: { id: string; label: string }) => {
+  /** dir：工作区里的子文件夹（文件树里"在这里开终端"） */
+  const openTerm = (shell?: { id: string; label: string }, dir?: string) => {
     const w = ws();
     const s = shell ?? shells()?.[0];
-    if (w && s) panel.openTerm(w, s);
+    if (w && s) panel.openTerm(w, s, dir);
   };
   const resize = (e: PointerEvent) => {
     e.preventDefault();
@@ -97,8 +103,16 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
 
   const label = (t: Tab) => (t.kind === "files" ? m().files : t.kind === "file" ? parts(t.path).name : t.label);
   const icon = (t: Tab) => (t.kind === "files" ? <I.folder size={14} /> : t.kind === "file" ? <I.file size={14} /> : <I.terminal size={14} />);
-  const TabButton = (p: { id: string; icon: JSX.Element; label: string; title?: string; onClose: () => void }) => (
-    <div class={`panel-tab ${active() === p.id ? "on" : ""}`} title={p.title ?? p.label} onClick={() => ws() && panel.activate(ws()!, p.id)} onAuxClick={(e) => e.button === 1 && p.onClose()}>
+  /** loose：没固定的预览 tab，斜体，双击固定；exited：shell 退出了的终端，调暗 */
+  const TabButton = (p: { id: string; icon: JSX.Element; label: string; title?: string; loose?: boolean; exited?: boolean; onClose: () => void }) => (
+    <div
+      class={`panel-tab ${active() === p.id ? "on" : ""} ${p.loose ? "loose" : ""} ${p.exited ? "exited" : ""}`}
+      data-tab={p.id}
+      title={p.title ?? p.label}
+      onClick={() => ws() && panel.activate(ws()!, p.id)}
+      onDblClick={() => p.loose && panel.pin(p.id)}
+      onAuxClick={(e) => e.button === 1 && p.onClose()}
+    >
       {p.icon}
       <span class="panel-tab-label">{p.label}</span>
       <button
@@ -144,15 +158,30 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
     );
   };
 
+  // tab 多了排不下时横着滚：选中的（新开的、切过去的）滚进来；竖着的滚轮也横着滚
+  let tabList!: HTMLDivElement;
+  createEffect(
+    on([active, () => props.shown], ([id, shown]) => {
+      if (id && shown) requestAnimationFrame(() => tabList.querySelector(`[data-tab="${id}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
+    }),
+  );
+  const wheel = (e: WheelEvent) => {
+    if (e.deltaX !== 0 || e.deltaY === 0 || tabList.scrollWidth <= tabList.clientWidth) return;
+    e.preventDefault();
+    tabList.scrollLeft += e.deltaY;
+  };
+  /** 终端在哪个文件夹里开：工作区，或者它里面的子文件夹 */
+  const termCwd = (t: Tab & { kind: "term" }) => (t.dir ? `${cwd(t.ws)}/${t.dir}` : cwd(t.ws));
+
   return (
     <aside class={`review ${props.shown ? "open" : ""}`} style={{ width: `${props.width}px`, "--panel-w": `${props.width}px` }} inert={!props.shown} aria-hidden={!props.shown}>
       <div class="resize-handle left" onPointerDown={resize} title={m().dragResize} />
       <div class="panel-tabs">
-        <div class="panel-tab-list">
+        <div class="panel-tab-list" ref={tabList} onWheel={wheel}>
           <Show when={review()}>
             {(r) => <TabButton id={DIFF} icon={<I.diff size={14} />} label={m().changes} title={`${m().changes} · ${r().path}`} onClose={() => a.closeReview()} />}
           </Show>
-          <For each={panel.tabsOf(ws())}>{(t) => <TabButton id={t.id} icon={icon(t)} label={label(t)} {...(t.kind === "file" ? { title: t.path } : {})} onClose={() => panel.close(t.id)} />}</For>
+          <For each={panel.tabsOf(ws())}>{(t) => <TabButton id={t.id} icon={icon(t)} label={label(t)} loose={t.kind === "file" && !t.pinned} exited={t.kind === "term" && !!t.exited} {...(t.kind === "file" ? { title: t.path } : t.kind === "term" && t.dir ? { title: `${t.label} · ${t.dir}` } : {})} onClose={() => panel.close(t.id)} />}</For>
         </div>
         <Show when={props.host && ws()}>
           <Menu class="panel-new" align="right" title={m().newTab} button={<I.new size={15} />}>
@@ -219,12 +248,19 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
                 <div class="panel-pane" hidden={!(t.ws === ws() && active() === t.id)}>
                   <Switch>
                     <Match when={t.kind === "files"}>
-                      <FileTree host={host()} cwd={cwd(t.ws)} onOpen={(path) => panel.openFile(t.ws, path)} />
+                      <FileTree
+                        host={host()}
+                        cwd={cwd(t.ws)}
+                        changed={panel.changed(t.ws)}
+                        onOpen={(path, pin) => panel.openFile(t.ws, path, pin)}
+                        {...(shells()?.length ? { onTerminal: (dir: string) => openTerm(undefined, dir) } : {})}
+                        toast={(msg) => a.toast(msg)}
+                      />
                     </Match>
                     <Match when={t.kind === "file" && t}>
-                      {(f) => <FilePreview host={host()} cwd={cwd(t.ws)} path={f().path} openFile={props.openFile} toast={(msg) => a.toast(msg)} />}
+                      {(f) => <FilePreview host={host()} cwd={cwd(t.ws)} path={f().path} changed={panel.changed(t.ws)} shown={props.shown && t.ws === ws() && active() === t.id} openFile={props.openFile} toast={(msg) => a.toast(msg)} />}
                     </Match>
-                    <Match when={t.kind === "term" && t}>{(term) => <Terminal host={host()} cwd={cwd(t.ws)} shell={term().shell} shown={t.ws === ws() && active() === t.id} />}</Match>
+                    <Match when={t.kind === "term" && t}>{(term) => <Terminal host={host()} cwd={termCwd(term())} shell={term().shell} shown={t.ws === ws() && active() === t.id} onExit={(x) => panel.setExited(t.id, x)} />}</Match>
                   </Switch>
                 </div>
               )}

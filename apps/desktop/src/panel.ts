@@ -8,15 +8,26 @@ import { REVIEW_MIN } from "./prefs.ts";
 
 export const DIFF = "diff";
 
-export type Tab = { id: string; ws: string } & ({ kind: "files" } | { kind: "file"; path: string } | { kind: "term"; shell: string; label: string });
+/**
+ * file 的 pinned：没固定的是"预览 tab"（斜体），在文件树里点别的文件时被换掉；双击文件或 tab 固定下来。
+ * term 的 dir：在工作区的哪个子文件夹里开的（相对路径），没有就是工作区本身；exited：shell 退出了（tab 调暗，终端里按回车重新起）
+ */
+export type Tab = { id: string; ws: string } & ({ kind: "files" } | { kind: "file"; path: string; pinned: boolean } | { kind: "term"; shell: string; label: string; dir?: string; exited?: boolean });
 
 /** Tauri 一侧给右栏的（src-tauri/src/panel.rs）；测试里没有 */
 export interface PanelHost {
-  /** path 是工作区里的相对路径（"/" 分隔，"" 是工作区本身） */
-  listDir(cwd: string, path: string): Promise<{ entries: { name: string; dir: boolean }[]; more?: true }>;
+  /**
+   * path 是工作区里的相对路径（"/" 分隔，"" 是工作区本身）。checkIgnored 时问 git 哪些被忽略了（ignored），
+   * 这个文件夹本身已经被忽略了时不用问
+   */
+  listDir(cwd: string, path: string, checkIgnored: boolean): Promise<{ entries: { name: string; dir: boolean; ignored?: true }[]; more?: true }>;
   readText(cwd: string, path: string): Promise<{ text?: string; binary?: true; tooLarge?: true }>;
   /** 读一张工作区里的图片，给一个 blob: 网址（用完 revoke） */
   imageUrl(cwd: string, path: string): Promise<string>;
+  /** 下载一张网上的图片（Markdown 预览里的 logo、徽章；有缓存，见 remote_image.rs），给一个 blob: 网址（用完 revoke） */
+  remoteImageUrl(url: string): Promise<string>;
+  /** 预览一个 HTML 文件的网址（127.0.0.1 上的预览服务，见 preview.rs）：页面里相对路径的资源照常加载；后面加 ?mode=run 时页面带运行脚本的 CSP */
+  previewUrl(cwd: string, path: string): Promise<string>;
   /** 能起的 shell，第一个是默认的 */
   shells(): Promise<{ id: string; label: string }[]>;
   startTerm(cwd: string, shell: string, size: { cols: number; rows: number }, on: { data: (d: string) => void; exit: (code: number | null) => void }): Promise<TermHandle>;
@@ -48,10 +59,33 @@ export function panelLayout(o: { window: number; side: number; want: number; ope
   return { mode: "dock", width: Math.min(o.want, room - MAIN_MIN), sideDrawer };
 }
 
+/**
+ * Markdown 里一张图片的 src 换成工作区里的相对路径："/" 开头的从工作区算，别的从 md 文件所在的文件夹算。
+ * 网址（http:、data: 等）、出了工作区的、空的给 undefined
+ * @param from md 文件在工作区里的相对路径
+ */
+export function resolveRel(from: string, src: string): string | undefined {
+  if (!src || /^[a-z][a-z0-9+.-]*:/i.test(src) || src.startsWith("//")) return undefined;
+  let path: string;
+  try {
+    path = decodeURI(src.split(/[?#]/)[0]!);
+  } catch {
+    return undefined;
+  }
+  const out = path.startsWith("/") ? [] : from.split("/").slice(0, -1);
+  for (const seg of path.split(/[\\/]/)) {
+    if (!seg || seg === ".") continue;
+    if (seg !== "..") out.push(seg);
+    else if (!out.pop()) return undefined;
+  }
+  return out.length ? out.join("/") : undefined;
+}
+
 let next = 0;
 
 export const panel = createRoot(() => {
-  const [st, set] = createStore<{ tabs: Tab[]; active: Record<string, string> }>({ tabs: [], active: {} });
+  // changed：每个工作区的一轮结束、改了文件时加一，文件树和预览跟着重读
+  const [st, set] = createStore<{ tabs: Tab[]; active: Record<string, string>; changed: Record<string, number> }>({ tabs: [], active: {}, changed: {} });
   const add = (tab: Tab) =>
     set(
       produce((s) => {
@@ -60,6 +94,13 @@ export const panel = createRoot(() => {
       }),
     );
   const activate = (ws: string, id: string) => set("active", ws, id);
+  const pinTab = (id: string) =>
+    set(
+      produce((s) => {
+        const t = s.tabs.find((t) => t.id === id);
+        if (t?.kind === "file") t.pinned = true;
+      }),
+    );
   return {
     tabsOf: (ws: string | undefined) => (ws ? st.tabs.filter((t) => t.ws === ws) : []),
     /** 全部工作区的 tab：都挂着，只显示现在的工作区选中的那个（终端换 tab 不断） */
@@ -72,16 +113,58 @@ export const panel = createRoot(() => {
       if (had) activate(ws, had.id);
       else add({ id: `t${++next}`, ws, kind: "files" });
     },
-    /** 预览一个文件：同一个文件只开一个 tab */
-    openFile(ws: string, path: string) {
+    /**
+     * 预览一个文件：同一个文件只开一个 tab。不固定（pin 为 false）时换掉这个工作区没固定的那个预览 tab，在原来的位置；
+     * pin 时固定下来（已经开着的也固定）
+     */
+    openFile(ws: string, path: string, pin = false) {
       const had = st.tabs.find((t) => t.ws === ws && t.kind === "file" && t.path === path);
-      if (had) activate(ws, had.id);
-      else add({ id: `t${++next}`, ws, kind: "file", path });
+      if (had) {
+        if (pin) pinTab(had.id);
+        activate(ws, had.id);
+        return;
+      }
+      const tab: Tab = { id: `t${++next}`, ws, kind: "file", path, pinned: pin };
+      const loose = st.tabs.findIndex((t) => t.ws === ws && t.kind === "file" && !t.pinned);
+      if (loose < 0) return add(tab);
+      set(
+        produce((s) => {
+          s.tabs.splice(loose, 1, tab);
+          s.active[ws] = tab.id;
+        }),
+      );
     },
-    /** 新终端：同一种 shell 开了几个时标上序号 */
-    openTerm(ws: string, shell: { id: string; label: string }) {
+    /** 把预览 tab 固定下来 */
+    pin: pinTab,
+    /** 新终端：同一种 shell 开了几个时标上序号；dir 是工作区里的子文件夹，标在名字后面 */
+    openTerm(ws: string, shell: { id: string; label: string }, dir?: string) {
       const same = st.tabs.filter((t) => t.ws === ws && t.kind === "term" && t.shell === shell.id).length;
-      add({ id: `t${++next}`, ws, kind: "term", shell: shell.id, label: same ? `${shell.label} ${same + 1}` : shell.label });
+      const label = same ? `${shell.label} ${same + 1}` : shell.label;
+      add({ id: `t${++next}`, ws, kind: "term", shell: shell.id, ...(dir ? { label: `${label} · ${dir.split("/").at(-1)}`, dir } : { label }) });
+    },
+    /** 终端的 shell 退出了、又起来了 */
+    setExited(id: string, exited: boolean) {
+      set(
+        produce((s) => {
+          const t = s.tabs.find((t) => t.id === id);
+          if (t?.kind === "term") t.exited = exited;
+        }),
+      );
+    },
+    /** 一轮结束、改了文件：这个工作区的文件树和预览重读 */
+    touch(ws: string) {
+      set("changed", ws, (n) => (n ?? 0) + 1);
+    },
+    changed: (ws: string) => st.changed[ws] ?? 0,
+    /** 移除了文件夹：关掉它全部的 tab（终端结束） */
+    closeWs(ws: string) {
+      set(
+        produce((s) => {
+          s.tabs = s.tabs.filter((t) => t.ws !== ws);
+          delete s.active[ws];
+          delete s.changed[ws];
+        }),
+      );
     },
     /** 关掉一个 tab；关的是选中的就选它旁边的 */
     close(id: string) {

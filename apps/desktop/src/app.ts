@@ -10,6 +10,7 @@ import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
 import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
 import { metricsOf } from "./activity.ts";
+import { panel } from "./panel.ts";
 import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
 
 const m = messages(
@@ -194,8 +195,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         return undefined;
       }
       update((a) => apply(a, ws, method, params));
-      // 一轮结束：侧栏的标题、顺序可能变了
-      if (method === "item/add" && (params as { item: Item }).item.kind === "turn") void refreshList();
+      // 一轮结束：侧栏的标题、顺序可能变了；改了文件（或没法知道改没改）时右栏的文件树和预览重读
+      if (method === "item/add" && (params as { item: Item }).item.kind === "turn") {
+        void refreshList();
+        const turn = (params as { item: Item & { kind: "turn" } }).item;
+        if (turn.changes?.length || turn.untracked) panel.touch(ws);
+      }
       return undefined;
     };
 
@@ -549,6 +554,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   async function removeFolder(ws: string) {
     for (const s of Object.values(state.sessions)) if (s.ws === ws) await closeSession(s.id);
     stop(ws);
+    // 右栏里这个文件夹的 tab 全关掉：终端结束，不然要到关窗口才停
+    panel.closeWs(ws);
     update((a) => {
       a.folders = a.folders.filter((k) => k !== ws);
       const w = a.workspaces[ws];

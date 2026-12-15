@@ -4,10 +4,11 @@
 // 解开链接后也要还在工作区里）。终端：用伪终端（Windows 上是 ConPTY）起一个 shell，输出经 Channel 交给前端的 xterm.js，
 // 键入和窗口大小经 term_write、term_resize 交回来。shell 只能是 term_shells 列出的那几个，前端只给它的 id
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -24,7 +25,7 @@ const MAX_TEXT: u64 = 1024 * 1024;
 const SNIFF: usize = 8000;
 
 /// rel 是工作区里的相对路径（"/" 分隔，"" 是工作区本身）：拼出完整路径，不在工作区里的不给
-fn inside(cwd: &str, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn inside(cwd: &str, rel: &str) -> Result<PathBuf, String> {
     let r = Path::new(rel);
     if r.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
         return Err(format!("{rel} is not a path inside the folder"));
@@ -41,6 +42,9 @@ fn inside(cwd: &str, rel: &str) -> Result<PathBuf, String> {
 pub struct Entry {
     name: String,
     dir: bool,
+    /// git 忽略了它（.gitignore 等）：文件树里显示成灰的
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    ignored: bool,
 }
 
 #[derive(Serialize)]
@@ -51,10 +55,36 @@ pub struct Listing {
     more: bool,
 }
 
-/// 列一层目录：文件夹在前，再按名字（不分大小写）；.git 不列
+/// 列一层目录：文件夹在前，再按名字（不分大小写）；.git 不列。
+/// check_ignored 时问 git 哪些被忽略了（前端知道上一层整个被忽略了时不问：里面的肯定也是）。
+/// 要起 git，不在主线程上做
 #[tauri::command]
-pub fn list_dir(cwd: String, path: String) -> Result<Listing, String> {
-    let dir = inside(&cwd, &path)?;
+pub async fn list_dir(cwd: String, path: String, check_ignored: bool) -> Result<Listing, String> {
+    tauri::async_runtime::spawn_blocking(move || list(&cwd, &path, check_ignored)).await.map_err(|e| e.to_string())?
+}
+
+/// 这一层里 git 忽略了的名字（git check-ignore：认 .gitignore、.git/info/exclude、全局的忽略规则，跟踪着的不算）。
+/// 一层只起一次 git；不是 git 仓库（退出码 128）、没装 git 时都当没有
+fn ignored_names(dir: &Path, names: &[&str]) -> HashSet<String> {
+    if names.is_empty() {
+        return HashSet::new();
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(["check-ignore", "-z", "--stdin"]).current_dir(dir).env("PATH", super::search_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    super::no_window(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else { return HashSet::new() };
+    // 另一个线程写：名字多时 git 边读边写，同一个线程先写完再读会互相等住
+    let input: Vec<u8> = names.iter().flat_map(|n| n.bytes().chain([0])).collect();
+    let writer = child.stdin.take().map(|mut stdin| thread::spawn(move || drop(stdin.write_all(&input))));
+    let out = child.wait_with_output();
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
+    out.map(|o| o.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect()).unwrap_or_default()
+}
+
+fn list(cwd: &str, path: &str, check_ignored: bool) -> Result<Listing, String> {
+    let dir = inside(cwd, path)?;
     let mut entries = Vec::new();
     for e in fs::read_dir(&dir).map_err(|e| format!("cannot read {path}: {e}"))?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -63,11 +93,17 @@ pub fn list_dir(cwd: String, path: String) -> Result<Listing, String> {
         }
         // 指向文件夹的链接也算文件夹（metadata 跟着链接走）
         let dir = fs::metadata(e.path()).is_ok_and(|m| m.is_dir());
-        entries.push(Entry { name, dir });
+        entries.push(Entry { name, dir, ignored: false });
     }
     entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     let more = entries.len() > MAX_ENTRIES;
     entries.truncate(MAX_ENTRIES);
+    if check_ignored {
+        let ignored = ignored_names(&dir, &entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>());
+        for e in &mut entries {
+            e.ignored = ignored.contains(&e.name);
+        }
+    }
     Ok(Listing { entries, more })
 }
 
@@ -311,9 +347,30 @@ mod tests {
         assert!(inside(&cwd, "a/../../x").is_err());
         let abs = dir.join("a").to_string_lossy().into_owned();
         assert!(inside(&cwd, &abs).is_err());
-        let listing = list_dir(cwd.clone(), "a".into()).unwrap();
+        let listing = list(&cwd, "a", false).unwrap();
         assert_eq!(listing.entries.len(), 1);
         assert_eq!(read_text(cwd, "a/b.txt".into()).unwrap().text.as_deref(), Some("hi"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_git_ignores_is_marked() {
+        let dir = std::env::temp_dir().join(format!("jade-panel-git-{}", std::process::id()));
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::write(dir.join(".gitignore"), "target/\n*.log\n").unwrap();
+        fs::write(dir.join("a.log"), "").unwrap();
+        fs::write(dir.join("main.rs"), "").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        // 还不是 git 仓库：都不算忽略
+        assert!(list(&cwd, "", true).unwrap().entries.iter().all(|e| !e.ignored));
+        let git = Command::new("git").arg("init").arg("-q").current_dir(&dir).status();
+        if git.is_ok_and(|s| s.success()) {
+            let listing = list(&cwd, "", true).unwrap();
+            let ignored: Vec<&str> = listing.entries.iter().filter(|e| e.ignored).map(|e| e.name.as_str()).collect();
+            assert_eq!(ignored, ["target", "a.log"]);
+            // 不问时不标
+            assert!(list(&cwd, "", false).unwrap().entries.iter().all(|e| !e.ignored));
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1,11 +1,60 @@
 import { expect, test } from "bun:test";
-import { MAIN_MIN, panel, panelLayout } from "../src/panel.ts";
+import { MAIN_MIN, panel, panelLayout, resolveRel } from "../src/panel.ts";
+
+test("Markdown 里图片的相对路径换成工作区里的：从 md 所在的文件夹算，/ 开头的从工作区算，出了工作区和网址不算", () => {
+  expect(resolveRel("docs/a.md", "img/x.png")).toBe("docs/img/x.png");
+  expect(resolveRel("docs/a.md", "./img/x.png?raw=1#top")).toBe("docs/img/x.png");
+  expect(resolveRel("docs/a.md", "../logo%20big.png")).toBe("logo big.png");
+  expect(resolveRel("docs/a.md", "/assets/x.png")).toBe("assets/x.png");
+  expect(resolveRel("README.md", "shot.png")).toBe("shot.png");
+  expect(resolveRel("README.md", "../outside.png")).toBeUndefined();
+  expect(resolveRel("docs/a.md", "https://example.com/x.png")).toBeUndefined();
+  expect(resolveRel("docs/a.md", "data:image/png;base64,AAAA")).toBeUndefined();
+  expect(resolveRel("docs/a.md", "//cdn.example.com/x.png")).toBeUndefined();
+  expect(resolveRel("docs/a.md", "")).toBeUndefined();
+});
 import { REVIEW_MIN } from "../src/prefs.ts";
+
+test("没固定的预览 tab 在原位被下一个文件换掉，双击（pin）固定；固定的不换", () => {
+  panel.openFiles("p");
+  panel.openFile("p", "a.ts");
+  panel.openTerm("p", { id: "pwsh", label: "PowerShell" }, "src/sub");
+  panel.openFile("p", "b.ts");
+  const names = () => panel.tabsOf("p").map((t) => (t.kind === "file" ? `${t.path}${t.pinned ? "" : "*"}` : t.kind === "term" ? t.label : t.kind));
+  expect(names()).toEqual(["files", "b.ts*", "PowerShell · sub"]);
+  expect(panel.active("p")).toBe(panel.tabsOf("p")[1]!.id);
+  panel.openFile("p", "b.ts", true);
+  panel.openFile("p", "c.ts");
+  expect(names()).toEqual(["files", "b.ts", "PowerShell · sub", "c.ts*"]);
+  panel.pin(panel.tabsOf("p")[3]!.id);
+  panel.openFile("p", "d.ts");
+  expect(names()).toEqual(["files", "b.ts", "PowerShell · sub", "c.ts", "d.ts*"]);
+});
+
+test("移除文件夹关掉它全部的 tab；一轮改了文件时 changed 加一", () => {
+  panel.openFiles("q");
+  panel.openTerm("q", { id: "pwsh", label: "PowerShell" });
+  panel.openFiles("r");
+  expect(panel.changed("q")).toBe(0);
+  panel.touch("q");
+  expect(panel.changed("q")).toBe(1);
+  // 终端的 shell 退出了、又起来了
+  const term = panel.tabsOf("q")[1]!;
+  panel.setExited(term.id, true);
+  expect(panel.tabsOf("q")[1]).toMatchObject({ kind: "term", exited: true });
+  panel.setExited(term.id, false);
+  expect(panel.tabsOf("q")[1]).toMatchObject({ kind: "term", exited: false });
+  panel.closeWs("q");
+  expect(panel.tabsOf("q")).toEqual([]);
+  expect(panel.active("q")).toBeUndefined();
+  expect(panel.changed("q")).toBe(0);
+  expect(panel.tabsOf("r").length).toBe(1);
+});
 
 test("右栏的 tab 按工作区分开，同一个文件只开一个，关掉选中的就选它旁边的", () => {
   panel.openFiles("a");
-  panel.openFile("a", "src/x.ts");
-  panel.openFile("a", "src/y.ts");
+  panel.openFile("a", "src/x.ts", true);
+  panel.openFile("a", "src/y.ts", true);
   panel.openFile("a", "src/x.ts");
   panel.openFiles("b");
   panel.openTerm("a", { id: "pwsh", label: "PowerShell" });

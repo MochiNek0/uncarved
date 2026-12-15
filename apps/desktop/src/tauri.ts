@@ -34,12 +34,24 @@ type TermEvent = { type: "data"; data: string } | { type: "exit"; code: number |
 
 /** 右栏的工作区文件和终端（Rust 那边的 panel.rs） */
 export const tauriPanel: PanelHost = {
-  listDir: (cwd, path) => invoke("list_dir", { cwd, path }),
+  listDir: (cwd, path, checkIgnored) => invoke("list_dir", { cwd, path, checkIgnored }),
   readText: (cwd, path) => invoke("read_text", { cwd, path }),
   async imageUrl(cwd, path) {
     // read_image 只读那四种图片，并且限大小
     const bytes = await invoke<ArrayBuffer>("read_image", { path: `${cwd.replace(/[\\/]+$/, "")}/${path}` });
     return URL.createObjectURL(new Blob([bytes]));
+  },
+  async remoteImageUrl(url) {
+    const bytes = await invoke<ArrayBuffer>("fetch_image", { url });
+    // Rust 那边只收 PNG、JPEG、GIF、WebP、SVG；前四种看文件头就认得，SVG 要标上类型 <img> 才显示
+    const head = new Uint8Array(bytes, 0, Math.min(4, bytes.byteLength));
+    const raster = [[0x89, 0x50], [0xff, 0xd8], [0x47, 0x49], [0x52, 0x49]].some(([a, b]) => head[0] === a && head[1] === b);
+    return URL.createObjectURL(new Blob([bytes], raster ? {} : { type: "image/svg+xml" }));
+  },
+  async previewUrl(cwd, path) {
+    // base 是 127.0.0.1 上预览服务里这个工作区的前缀（带令牌，preview.rs）
+    const { base } = await invoke<{ base: string }>("preview_root", { cwd });
+    return `${base}${path.split("/").map(encodeURIComponent).join("/")}`;
   },
   shells: () => invoke("term_shells"),
   async startTerm(cwd, shell, size, on) {

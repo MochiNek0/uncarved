@@ -19,6 +19,8 @@ use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, RunEvent, State};
 
 mod panel;
+mod preview;
+mod remote_image;
 mod update;
 
 /// 关掉 stdin 之后等 jade 自己退出这么久，过了就结束它
@@ -632,6 +634,11 @@ pub fn run() {
         .manage(Procs::default())
         .manage(update::Pending::default())
         .manage(panel::Terms::default())
+        .manage(preview::Preview::default())
+        .setup(|app| {
+            remote_image::purge_in_background(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             jade_start,
             jade_send,
@@ -642,6 +649,8 @@ pub fn run() {
             open_file,
             open_url,
             read_image,
+            remote_image::fetch_image,
+            preview::preview_root,
             panel::list_dir,
             panel::read_text,
             panel::term_shells,

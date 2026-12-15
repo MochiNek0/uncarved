@@ -2511,6 +2511,15 @@ body.resizing .review {
   background: var(--accent-soft);
   color: var(--fg);
 }
+/* 没固定的预览 tab：在文件树里点别的文件时被换掉 */
+.panel-tab.loose .panel-tab-label {
+  font-style: italic;
+}
+/* shell 退出了的终端：图标和名字调暗（终端里按回车重新起） */
+.panel-tab.exited > .icon,
+.panel-tab.exited .panel-tab-label {
+  opacity: 0.5;
+}
 .panel-tab-label {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2687,6 +2696,39 @@ body.resizing .review {
   flex: none;
   color: var(--fg-dim);
 }
+/* git 忽略了的（.gitignore 等）：名字和图标都淡下去 */
+.tree-row.ignored .tree-name,
+.tree-row.ignored .icon {
+  opacity: 0.5;
+}
+/* 指上去时右边出现"在这里开终端""复制相对路径"，名字给它们让出地方 */
+.tree-item {
+  position: relative;
+}
+.tree-actions {
+  position: absolute;
+  top: 0;
+  right: 4px;
+  bottom: 0;
+  display: none;
+  align-items: center;
+  gap: 2px;
+}
+.tree-actions .icon-button {
+  width: 22px;
+  height: 22px;
+  justify-content: center;
+  padding: 0;
+}
+.tree-actions .icon-button:hover {
+  color: var(--fg);
+}
+.tree-item:hover .tree-actions {
+  display: flex;
+}
+.tree-item:hover .tree-row {
+  padding-right: 56px;
+}
 .tree-twist {
   flex: none;
   width: 13px;
@@ -2727,6 +2769,18 @@ body.resizing .review {
 }
 .preview-md {
   padding: 4px 16px 16px;
+}
+/* HTML 预览：占满预览区，白底（页面没写背景时同浏览器） */
+.preview-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: none;
+  background: #fff;
+}
+.preview-md img {
+  max-width: 100%;
+  cursor: zoom-in;
 }
 .preview-image {
   display: block;

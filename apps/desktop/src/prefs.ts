@@ -26,6 +26,8 @@ interface Saved {
   /** 右边的改动栏开着没有、多宽 */
   reviewOpen: boolean;
   reviewWidth: number;
+  /** 右栏预览文件时长行换不换行 */
+  previewWrap: boolean;
   /** 有 jade 在操作电脑时窗口不出现在截图、录屏、共享屏幕里（computer use 的截图看不见 jade 自己，desktop.md 10）；别的时候照常 */
   hideFromCapture: boolean;
   /** 自动检查 Jade 和 Jade Desktop 更新（在设置里改时也写到 jade/update.enabled） */
@@ -34,7 +36,7 @@ interface Saved {
   updateChannel?: UpdateChannel;
 }
 
-const DEFAULTS: Saved = { language: "system", theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520, hideFromCapture: true, checkUpdates: true };
+const DEFAULTS: Saved = { language: "system", theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520, previewWrap: false, hideFromCapture: true, checkUpdates: true };
 
 function load(): Saved {
   try {
@@ -79,6 +81,8 @@ export const prefs = createRoot(() => {
     reviewWidth: () => Math.min(REVIEW_MAX, Math.max(REVIEW_MIN, saved().reviewWidth)),
     setReviewOpen: (reviewOpen: boolean) => set({ reviewOpen }),
     setReviewWidth: (w: number) => set({ reviewWidth: Math.round(Math.min(REVIEW_MAX, Math.max(REVIEW_MIN, w))) }),
+    previewWrap: () => saved().previewWrap,
+    setPreviewWrap: (previewWrap: boolean) => set({ previewWrap }),
     hideFromCapture: () => saved().hideFromCapture,
     setHideFromCapture: (hideFromCapture: boolean) => set({ hideFromCapture }),
     checkUpdates: () => saved().checkUpdates,

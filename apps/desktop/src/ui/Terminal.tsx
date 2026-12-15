@@ -1,5 +1,6 @@
 // 右栏的终端 tab（外框在 Panel.tsx）：xterm.js 画，Rust 一侧的伪终端跑 shell（panel.rs）。
-// tab 不选中时只是藏起来，shell 照常跑；关掉 tab 才结束 shell。shell 退出后 tab 留着，看得到最后的输出。
+// tab 不选中时只是藏起来，shell 照常跑；关掉 tab 才结束 shell。shell 退出后 tab 留着（调暗），看得到最后的输出，
+// 按回车在同一个文件夹用同一种 shell 再起一个。
 // 有选中的文字时 Ctrl+C 复制，没有时照常发给 shell（中断）；粘贴走浏览器的粘贴
 
 import { FitAddon } from "@xterm/addon-fit";
@@ -11,8 +12,8 @@ import type { PanelHost, TermHandle } from "../panel.ts";
 import { prefs } from "../prefs.ts";
 
 const m = messages(
-  { exited: (code: string) => `[The process exited${code}]`, failed: (e: string) => `Cannot start the terminal: ${e}` },
-  { exited: (code: string) => `[进程已退出${code}]`, failed: (e: string) => `终端起不来：${e}` },
+  { exited: (code: string) => `[The process exited${code}]`, failed: (e: string) => `Cannot start the terminal: ${e}`, restart: "Press Enter to start it again." },
+  { exited: (code: string) => `[进程已退出${code}]`, failed: (e: string) => `终端起不来：${e}`, restart: "按回车重新启动。" },
 );
 
 /** 照着窗口现在的主题取颜色 */
@@ -22,7 +23,8 @@ function theme(): ITheme {
   return { background: v("--bg"), foreground: v("--fg"), cursor: v("--fg"), cursorAccent: v("--bg"), selectionBackground: v("--accent-soft") || v("--bg-hover") };
 }
 
-export function Terminal(props: { host: PanelHost; cwd: string; shell: string; shown: boolean }) {
+/** @param props.onExit shell 退出了（true）、又起来了（false） */
+export function Terminal(props: { host: PanelHost; cwd: string; shell: string; shown: boolean; onExit: (exited: boolean) => void }) {
   let box!: HTMLDivElement;
   const term = new XTerm({
     fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono").trim() || "monospace",
@@ -35,6 +37,10 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; s
   term.loadAddon(fit);
   let handle: TermHandle | undefined;
   let gone = false;
+  /** shell 退出了（或起不来）：这时按回车重新起，别的键不管 */
+  let exited = false;
+  /** 第几次起的 shell：重新起了以后，上一个迟到的事件不管 */
+  let run = 0;
   /** 量一下大小：藏着（宽 0）时不量 */
   const refit = () => {
     if (box.clientWidth > 0 && box.clientHeight > 0) fit.fit();
@@ -55,21 +61,40 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; s
     const ro = new ResizeObserver(refit);
     ro.observe(box);
     onCleanup(() => ro.disconnect());
+    term.onData((d) => {
+      if (!exited) handle?.write(d);
+      else if (d === "\r") start();
+    });
+    term.onResize(({ cols, rows }) => handle?.resize(cols, rows));
+    start();
+  });
+
+  const ended = (text: string) => {
+    handle = undefined;
+    exited = true;
+    props.onExit(true);
+    term.write(`${text}\r\n\x1b[2m${m().restart}\x1b[0m\r\n`);
+  };
+  /** 起 shell：第一次和退出后按回车时 */
+  function start() {
+    const mine = ++run;
+    if (exited) term.write("\r\n");
+    exited = false;
+    props.onExit(false);
     props.host
       .startTerm(props.cwd, props.shell, { cols: term.cols, rows: term.rows }, {
-        data: (d) => term.write(d),
-        exit: (code) => term.write(`\r\n\x1b[2m${m().exited(code === null ? "" : `: ${code}`)}\x1b[0m\r\n`),
+        data: (d) => mine === run && term.write(d),
+        exit: (code) => mine === run && ended(`\r\n\x1b[2m${m().exited(code === null ? "" : `: ${code}`)}\x1b[0m`),
       })
       .then((h) => {
-        if (gone) return h.close();
+        // 关了 tab、又重新起了，或者还没拿到就已经退出了
+        if (gone || mine !== run || exited) return h.close();
         handle = h;
-        term.onData((d) => h.write(d));
-        term.onResize(({ cols, rows }) => h.resize(cols, rows));
         // 起 shell 期间大小可能变了
         h.resize(term.cols, term.rows);
       })
-      .catch((e: unknown) => term.write(`\x1b[31m${m().failed(e instanceof Error ? e.message : String(e))}\x1b[0m\r\n`));
-  });
+      .catch((e: unknown) => mine === run && ended(`\x1b[31m${m().failed(e instanceof Error ? e.message : String(e))}\x1b[0m`));
+  }
 
   // 选中时量大小、拿到焦点
   createEffect(
