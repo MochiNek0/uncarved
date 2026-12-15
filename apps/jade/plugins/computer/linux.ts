@@ -934,6 +934,11 @@ def mutter_idle():
 def monitor():
     return "mutter" if GNOME and not MON["error"] else "none"
 
+# 启动前的输入：mutter 记的（这时 jade 还没发过键鼠），和 X11 用 XScreenSaver、Windows 用 GetLastInputInfo 一样
+_ms = mutter_idle()
+if _ms is not None:
+    MON["user"] = time.monotonic() - _ms / 1000.0
+
 def last_user():
     ms = mutter_idle()
     if ms is None:
