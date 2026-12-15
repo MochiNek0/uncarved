@@ -189,7 +189,7 @@ export class JsonlLogStore implements LogStore {
     const gap = events.findIndex((e, i) => i > 0 && e.seq !== events[i - 1]!.seq + 1);
     if (gap > 0) throw new Error(`session ${sessionId}: events in a batch must have consecutive seq, got ${events[gap - 1]!.seq} then ${events[gap]!.seq}`);
     const blobs = new Map<string, Buffer>();
-    const lines = events.map((e) => JSON.stringify(e, this.#blobMinChars === undefined ? undefined : externalize(this.#blobMinChars, blobs)) + "\n");
+    const lines = events.map((e) => JSON.stringify(e, externalize(this.#blobMinChars, blobs)) + "\n");
     // 先让单独存放的内容落盘，再写引用它们的行：行写好了，内容一定在
     if (blobs.size) await this.#writeBlobs(blobs);
     const fh = (lease.fh ??= await open(file, "a"));
@@ -212,7 +212,9 @@ export class JsonlLogStore implements LogStore {
     for (const [name, bytes] of blobs) {
       const target = path.join(dir, name);
       const have = await stat(target).catch(() => undefined);
-      if (have?.size === bytes.length) continue;
+      // 已经有了：更新时间再引用它。prune 只删放了一段时间、没人引用的文件，
+      // 不更新的话，扫描之后才写进日志的引用会指向一个刚被删掉的旧文件
+      if (have?.size === bytes.length && (await touch(target))) continue;
       const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
       const fh = await open(tmp, "w");
       try {
@@ -227,7 +229,7 @@ export class JsonlLogStore implements LogStore {
     if (created) await syncDir(dir);
   }
 
-  /** 把行里的 "$blob" 换回 data；文件不见了算日志损坏 */
+  /** 把行里的 "$blob" 换回 data（转义过的键同时还原，见 externalize）；文件不见了算日志损坏 */
   async #internalize(sessionId: string, line: number, refs: Record<string, unknown>[]): Promise<void> {
     for (const ref of refs) {
       const name = ref.$blob as string;
@@ -237,7 +239,7 @@ export class JsonlLogStore implements LogStore {
       } catch (cause) {
         throw new CorruptLog(sessionId, line, new Error(`blob ${name} is missing from ${this.blobDir}`, { cause }));
       }
-      const entries = Object.entries(ref).map(([k, v]) => (k === "$blob" ? ["data", bytes.toString("base64")] : [k, v]));
+      const entries = Object.entries(ref).map(([k, v]) => (k === "$blob" ? ["data", bytes.toString("base64")] : ESCAPED_KEY.test(k) ? [k.slice(1), v] : [k, v]));
       for (const k of Object.keys(ref)) delete ref[k];
       Object.assign(ref, Object.fromEntries(entries));
     }
@@ -297,7 +299,7 @@ export class JsonlLogStore implements LogStore {
           // 指向单独存放的内容的地方（只在行里出现过 "$blob" 时才找）
           const refs: Record<string, unknown>[] = [];
           try {
-            e = text.includes('"$blob"') ? (JSON.parse(text, (_k, v: unknown) => (isBlobRef(v) && refs.push(v), v)) as LogEvent) : (JSON.parse(text) as LogEvent);
+            e = text.includes('blob"') ? (JSON.parse(text, (_k, v: unknown) => revive(v, refs)) as LogEvent) : (JSON.parse(text) as LogEvent);
           } catch (cause) {
             throw new CorruptLog(sessionId, line, cause);
           }
@@ -323,7 +325,7 @@ export class JsonlLogStore implements LogStore {
     const { logs, root } = await this.#scan(now, opts.before);
     const kept = new Set<string>();
     for (const [id, log] of logs) if (!log.expired || opts.keep?.(id)) kept.add(root(id));
-    return this.#remove([...logs.keys()].filter((id) => !kept.has(root(id))), logs, now);
+    return this.#remove([...logs.keys()].filter((id) => !kept.has(root(id))), logs, root, now);
   }
 
   /**
@@ -334,7 +336,7 @@ export class JsonlLogStore implements LogStore {
    */
   async delete(sessionIds: readonly string[], opts: { keep?: (sessionId: string) => boolean; now?: number } = {}): Promise<string[]> {
     const now = opts.now ?? Date.now();
-    const { logs, locked } = await this.#scan(now, -Infinity);
+    const { logs, locked, root } = await this.#scan(now, -Infinity);
     const byLower = new Map([...logs.keys()].map((id) => [id.toLowerCase(), id]));
     const children = new Map<string, string[]>();
     for (const [id, log] of logs) {
@@ -375,12 +377,12 @@ export class JsonlLogStore implements LogStore {
         changed = true;
       }
     }
-    return this.#remove([...doomed], logs, now);
+    return this.#remove([...doomed], logs, root, now);
   }
 
   /** 读一遍全部日志：每个会话过没过期（最后写入早于 before、或离开了的空会话，有锁的不算）、引用了谁、用了哪些内容文件，按引用连成组 */
   async #scan(now: number, before: number) {
-    const logs = new Map<string, { expired: boolean; refs: string[]; parent: string | undefined; blobs: string[] }>();
+    const logs = new Map<string, ScannedLog>();
     const up = new Map<string, string>();
     const root = (id: string): string => {
       let r = id;
@@ -399,9 +401,9 @@ export class JsonlLogStore implements LogStore {
     for (const name of names) {
       if (!name.endsWith(".jsonl")) continue;
       const id = name.slice(0, -".jsonl".length);
-      let text: string, mtime: number;
+      let text: string, mtime: number, size: number;
       try {
-        mtime = (await stat(path.join(this.dir, name))).mtimeMs;
+        ({ mtimeMs: mtime, size } = await stat(path.join(this.dir, name)));
         text = await readFile(path.join(this.dir, name), "utf8");
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
@@ -410,6 +412,8 @@ export class JsonlLogStore implements LogStore {
       const lastType = /"type":"([^"]*)"/.exec(text.trimEnd().slice(text.trimEnd().lastIndexOf("\n") + 1))?.[1];
       const empty = !text.includes('"type":"input.received"') && (lastType === "session.detached" || lastType === "session.ended") && mtime < now - PRUNE_GRACE_MS;
       logs.set(id, {
+        mtime,
+        size,
         expired: !locked.has(id) && (mtime < before || empty),
         // parent 和 child 都是 { sessionId, ... }；多认出几个只会少删
         refs: [...text.matchAll(/"sessionId":"([^"\\]+)"/g)].map((m) => m[1]!.toLowerCase()),
@@ -428,12 +432,42 @@ export class JsonlLogStore implements LogStore {
     return { logs, root, locked };
   }
 
-  /** 删掉这些日志，再删掉不再被任何日志引用、放了一段时间的内容文件 */
-  async #remove(ids: string[], logs: Map<string, { blobs: string[] }>, now: number): Promise<string[]> {
+  /**
+   * 删掉这些日志，再删掉不再被任何日志引用、放了一段时间的内容文件。
+   * 扫描时看到的"没有锁"到这里可能已经不成立（别的进程、实例开始写了）：按组（group 相同的一组）先拿到每个日志的锁，
+   * 确认日志和扫描时一样（大小、修改时间），才删。有一个拿不到锁或者变了，整组都不删：留下的日志里的引用总能解析到（3.4）
+   */
+  async #remove(ids: string[], logs: Map<string, ScannedLog>, group: (id: string) => string, now: number): Promise<string[]> {
     const removed: string[] = [];
-    for (const id of ids) {
-      await rm(path.join(this.dir, `${id}.jsonl`), { force: true });
-      removed.push(id);
+    const groups = new Map<string, string[]>();
+    for (const id of ids) groups.set(group(id), [...(groups.get(group(id)) ?? []), id]);
+    for (const members of groups.values()) {
+      const unlocks: (() => Promise<void>)[] = [];
+      try {
+        let ok = true;
+        for (const id of members) {
+          const file = path.join(this.dir, `${id}.jsonl`);
+          const unlock = await tryAcquire(`${file}.lock`);
+          if (!unlock) {
+            ok = false;
+            break;
+          }
+          unlocks.push(unlock);
+          const now = await stat(file).catch(() => undefined);
+          const was = logs.get(id);
+          if (now && (!was || now.size !== was.size || now.mtimeMs !== was.mtime)) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) continue;
+        for (const id of members) {
+          await rm(path.join(this.dir, `${id}.jsonl`), { force: true });
+          removed.push(id);
+        }
+      } finally {
+        for (const unlock of unlocks) await unlock();
+      }
     }
     const gone = new Set(removed);
     const used = new Set([...logs].filter(([id]) => !gone.has(id)).flatMap(([, log]) => log.blobs));
@@ -464,28 +498,69 @@ export class JsonlLogStore implements LogStore {
   }
 }
 
+/** 一个日志扫描时的样子（#scan） */
+interface ScannedLog {
+  mtime: number;
+  size: number;
+  expired: boolean;
+  refs: string[];
+  parent: string | undefined;
+  blobs: string[];
+}
+
+/** 写入时要转义的键：$blob、$$blob……（前面加一个 $） */
+const BLOB_KEY = /^\$+blob$/;
+/** 读出时要还原的键：$$blob、$$$blob……（去掉一个 $） */
+const ESCAPED_KEY = /^\$\$+blob$/;
+
+/** JSON 写出时会不会有 data 这个键 */
+const hasData = (o: Record<string, unknown>) => o.data !== undefined && typeof o.data !== "function" && typeof o.data !== "symbol";
+
 /**
  * JSON.stringify 的 replacer：data 够长的 { type: "base64", data } 换成 { ..., "$blob": 文件名 }（键的位置不变），内容记进 blobs。
- * data 不是规范的 base64（有空白、填充不对）时照原样写在行里：解码再编码回不到同一个字符串，读出的事件就和写入的不一样了
+ * data 不是规范的 base64（有空白、填充不对）时照原样写在行里：解码再编码回不到同一个字符串，读出的事件就和写入的不一样了。
+ *
+ * 读的时候，没有 data 的 { type: "base64" } 里的 "$blob" 一律当作这里写的引用。事件里本来就可能有这样的对象
+ * （模型给的工具参数、工具结果），所以写出时没有 data 的 { type: "base64" } 里，$blob、$$blob……这些键都前面加一个 $，
+ * 读的时候去掉：只有这里写的引用是 "$blob"。旧日志没有转义过，它里面的引用都是 store 写的，照样读得出（8.3）。
+ * min 为 undefined 时不存单独的文件，只转义
  */
-function externalize(min: number, blobs: Map<string, Buffer>) {
+function externalize(min: number | undefined, blobs: Map<string, Buffer>) {
   return (_key: string, value: unknown): unknown => {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
     const o = value as Record<string, unknown>;
-    if (o.type !== "base64" || typeof o.data !== "string" || o.data.length < min || "$blob" in o) return value;
-    const bytes = Buffer.from(o.data, "base64");
-    if (bytes.toString("base64") !== o.data) return value;
-    const media = typeof o.media_type === "string" ? o.media_type : "";
-    const name = `${createHash("sha256").update(bytes).digest("hex")}.${BLOB_EXT[media] ?? "bin"}`;
-    blobs.set(name, bytes);
-    return Object.fromEntries(Object.entries(o).map(([k, v]) => (k === "data" ? ["$blob", name] : [k, v])));
+    if (o.type !== "base64") return value;
+    let name: string | undefined;
+    if (min !== undefined && typeof o.data === "string" && o.data.length >= min) {
+      const bytes = Buffer.from(o.data, "base64");
+      if (bytes.toString("base64") === o.data) {
+        const media = typeof o.media_type === "string" ? o.media_type : "";
+        name = `${createHash("sha256").update(bytes).digest("hex")}.${BLOB_EXT[media] ?? "bin"}`;
+        blobs.set(name, bytes);
+      }
+    }
+    // 写出后还带着 data 的，读的时候不碰，照原样写
+    if (name === undefined && (hasData(o) || !Object.keys(o).some((k) => BLOB_KEY.test(k)))) return value;
+    return Object.fromEntries(
+      Object.entries(o).map(([k, v]) => (k === "data" && name !== undefined ? ["$blob", name] : BLOB_KEY.test(k) ? [`$${k}`, v] : [k, v])),
+    );
   };
 }
 
-function isBlobRef(v: unknown): v is Record<string, unknown> {
-  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+/**
+ * JSON.parse 的 reviver：没有 data 的 { type: "base64" } 里，"$blob" 是文件名合法的引用时记进 refs（换回 data、还原转义由 #internalize 做），
+ * 否则只还原转义过的键
+ */
+function revive(v: unknown, refs: Record<string, unknown>[]): unknown {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return v;
   const o = v as Record<string, unknown>;
-  return o.type === "base64" && !("data" in o) && typeof o.$blob === "string" && BLOB_NAME.test(o.$blob);
+  if (o.type !== "base64" || "data" in o) return v;
+  if (typeof o.$blob === "string" && BLOB_NAME.test(o.$blob)) {
+    refs.push(o);
+    return o;
+  }
+  if (!Object.keys(o).some((k) => ESCAPED_KEY.test(k))) return v;
+  return Object.fromEntries(Object.entries(o).map(([k, x]) => (ESCAPED_KEY.test(k) ? [k.slice(1), x] : [k, x])));
 }
 
 /** 信任确认记录（7.1）：一个 .jsonl 文件，一行一条记录，只追加 */
@@ -611,6 +686,41 @@ async function acquire(lockFile: string, timeout: (holder: string) => Error): Pr
     }
     if (Date.now() > deadline) throw timeout(owner?.split(":")[0] || "?");
     await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+/** 锁空着就拿下（不等、不接管失效的锁），返回释放函数；被占用时返回 undefined。prune、delete 用：拿不到就不删 */
+async function tryAcquire(lockFile: string): Promise<(() => Promise<void>) | undefined> {
+  let fh: FileHandle;
+  try {
+    fh = await open(lockFile, "wx");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EEXIST" || (code === "EPERM" && process.platform === "win32")) return undefined;
+    throw err;
+  }
+  const token = `${process.pid}:${randomUUID()}`;
+  held.add(token);
+  try {
+    await fh.writeFile(token);
+  } finally {
+    await fh.close();
+  }
+  return async () => {
+    await rm(lockFile, { force: true });
+    held.delete(token);
+  };
+}
+
+/** 把文件的修改时间改成现在；文件不在了返回 false */
+async function touch(file: string): Promise<boolean> {
+  try {
+    const now = new Date();
+    await utimes(file, now, now);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
   }
 }
 

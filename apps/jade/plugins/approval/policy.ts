@@ -57,6 +57,20 @@ export interface PolicyOptions {
   secretRoots?: readonly string[];
   /** 用户的主目录，默认 os.homedir()；测试用 */
   homeDir?: string;
+  /**
+   * 执行 shell 命令的工具用哪个 shell 程序跑命令（名字或路径）。命令按 bash 的语法分词：不是 bash 一类的 shell（pwsh、cmd、fish……）
+   * 分词的结果和它实际看到的参数对不上（pwsh 里 a,b 是两个参数），这时认不出任何命令，只有原文规则放行。不给或返回 undefined 时按 bash
+   */
+  dialect?(tool: string): string | undefined;
+}
+
+/** 语法和 bash 一样、按 bash 分词不会看错参数的 shell */
+const POSIX_SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "mksh", "ash"]);
+/** dialect 给的 shell 程序是 bash 一类的 */
+export function posixShell(shell: string | undefined): boolean {
+  if (shell === undefined) return true;
+  const name = path.win32.basename(shell.trim()).replace(/\.exe$/i, "").toLowerCase();
+  return POSIX_SHELLS.has(name);
 }
 
 /** 放着凭据、密钥的目录名：路径里有这一段就算敏感 */
@@ -87,8 +101,20 @@ export interface Policy {
   absolutePath(input: unknown): unknown;
 }
 
-/** 白名单命令里会写文件或执行其他程序的参数 */
-const UNSAFE_ARGS = [/\s--(output|pre|pre-glob|ext-diff|textconv|open-files-in-pager)(=|\s|$)/];
+/** 白名单命令里会写文件或执行其他程序的长选项（git 的 --output、--ext-diff、--textconv、grep --open-files-in-pager，rg 的 --pre） */
+const UNSAFE_LONG = ["output", "pre", "pre-glob", "ext-diff", "textconv", "open-files-in-pager"];
+/** 是 UNSAFE_LONG 里某个选项的前缀、但本身是另一个选项的全名的（git diff --text 就是 -a） */
+const SAFE_EXACT = ["text"];
+
+/**
+ * arg 是 names 里某个长选项的写法：--name、--name=值，或者它的前缀（getopt_long 和 git 都接受唯一的前缀，--outp=x 就是 --output=x）。
+ * 有歧义的前缀程序自己会报错，这里也算上：只会多问。exact 里的是别的选项的全名，按全名算
+ */
+function longOption(arg: string, names: readonly string[], exact: readonly string[] = []): boolean {
+  if (!arg.startsWith("--")) return false;
+  const name = arg.slice(2).split("=")[0]!;
+  return name !== "" && !exact.includes(name) && names.some((n) => n.startsWith(name));
+}
 
 /** 不管参数是什么都只读的命令（路径另外检查） */
 const READ_ANY = new Set(
@@ -119,25 +145,28 @@ const SED_PRINT = /^(\d+|\$)(,(\d+|\$))?p$/;
  * 用默认程序打开后只是查看的文件：浏览器、图片查看器、PDF 阅读器、文本编辑器。
  * 不含 .js（Windows 默认用 WSH 执行）、.bat、.lnk、.url 这类打开就会执行或跳转的
  */
-const VIEWABLE = /\.(html?|svg|png|jpe?g|gif|webp|bmp|ico|pdf|md|txt)$/i;
+const VIEWABLE = /\.(html?|xhtml|svg|png|jpe?g|gif|webp|bmp|ico|pdf|md|txt)$/i;
+/** 浏览器打开后能跑脚本、能把数据发到网上的：auto 模式下不算只读（文件可能是模型刚不经审查写的） */
+const SCRIPTABLE = /\.(html?|xhtml|svg)$/i;
 
 /**
  * 打开文件给用户看的命令：start "" <文件>（Windows，Git 自带的 /usr/bin/start）、open <文件>（macOS）、xdg-open <文件>。
  * 只认一个本地文件、扩展名是 VIEWABLE 的形式；路径在不在工作目录里由调用方另外检查。
  * URL（会把内容带到网络上）、选项、cmd 会特殊处理的字符都不认
  */
-function opensForViewing(name: string, args: string[]): boolean {
+function opensForViewing(name: string, args: string[]): "read" | "view" | undefined {
   let files: string[];
   if (name === "start") files = args[0] === "" ? args.slice(1) : args;
   else if (name === "xdg-open" || (name === "open" && process.platform === "darwin")) files = args;
-  else return false;
-  if (files.length !== 1) return false;
+  else return undefined;
+  if (files.length !== 1) return undefined;
   const f = files[0]!;
   // 盘符（D:\、D:/）之外的 xxx: 都当成 URL 或协议
   const scheme = /^[a-z][a-z0-9+.-]*:/i.test(f) && !/^[a-z]:[\\/]/i.test(f);
   // cmd 的 start 把 /wait、/b 这样的词当成开关；/d/x.html 这种 Git Bash 路径不算
   const startSwitch = name === "start" && /^\/[^/]*$/.test(f);
-  return !scheme && !startSwitch && !f.startsWith("-") && !/[%^&|<>"!]/.test(f) && VIEWABLE.test(f);
+  if (scheme || startSwitch || f.startsWith("-") || /[%^&|<>"!]/.test(f) || !VIEWABLE.test(f)) return undefined;
+  return SCRIPTABLE.test(f) ? "view" : "read";
 }
 
 const positional = (args: string[]) => args.filter((a) => !a.startsWith("-"));
@@ -162,7 +191,8 @@ function gitKind(args: string[]): CommandKind | undefined {
   return undefined;
 }
 
-type CommandKind = "read" | "edit";
+/** view：打开能跑脚本的网页给用户看（见 SCRIPTABLE），auto 模式之外按只读算 */
+type CommandKind = "read" | "edit" | "view";
 
 /** 第一个位置参数（或 -e 的值）是模式的搜索命令 */
 const GREPS = new Set(["grep", "egrep", "fgrep", "rg"]);
@@ -226,25 +256,26 @@ export function commandKind(words: string[]): CommandKind | undefined {
   if (first === undefined) return undefined;
   // /usr/bin/grep、/bin/cat 就是 grep、cat；别的目录下的同名程序不认
   const name = first.replace(/^\/(usr\/)?bin\/(?=[^/]+$)/, "");
-  if (UNSAFE_ARGS.some((re) => re.test(` ${args.join(" ")} `))) return undefined;
+  if (args.some((a) => longOption(a, UNSAFE_LONG, SAFE_EXACT))) return undefined;
   if (name === "git") return gitKind(args);
   // 不改任何文件，按只读算；打开工作目录之外的文件照常先问
-  if (opensForViewing(name, args)) return "read";
+  const view = opensForViewing(name, args);
+  if (view) return view;
   if (VERSIONED.has(name) && args.length === 1 && VERSION_ARGS.has(args[0]!)) return "read";
   if (READ_ANY.has(name)) {
     // file -C 会编译并写出 magic 文件
-    if (name === "file" && args.some((a) => /^-[a-zA-Z]*C/.test(a))) return undefined;
+    if (name === "file" && args.some((a) => /^-[a-zA-Z]*C/.test(a) || longOption(a, ["compile"]))) return undefined;
     return "read";
   }
   switch (name) {
     case "tree":
-      return args.some((a) => /^-[a-zA-Z]*o/.test(a)) ? undefined : "read";
+      return args.some((a) => /^-[a-zA-Z]*o/.test(a) || longOption(a, ["output"])) ? undefined : "read";
     case "date":
-      return args.some((a) => /^(-[a-zA-Z]*s|--set)/.test(a)) ? undefined : "read";
+      return args.some((a) => /^-[a-zA-Z]*s/.test(a) || longOption(a, ["set"])) ? undefined : "read";
     case "hostname":
       return args.length === 0 ? "read" : undefined;
     case "sort":
-      return args.some((a) => /^(-[a-zA-Z]*o|--compress-program)/.test(a)) ? undefined : "read";
+      return args.some((a) => /^-[a-zA-Z]*o/.test(a) || longOption(a, ["output", "compress-program"])) ? undefined : "read";
     // 第二个位置参数是输出文件
     case "uniq":
     case "xxd":
@@ -379,11 +410,12 @@ export function shellWords(command: string): Word[] | undefined {
   return tokens;
 }
 
-/** 复合命令里的一条简单命令。inputs、outputs：重定向的目标 */
+/** 复合命令里的一条简单命令。inputs、outputs：重定向的目标；op：它和前一条命令之间的控制符（第一条没有） */
 export interface SimpleCommand {
   words: Word[];
   inputs: Word[];
   outputs: Word[];
+  op?: "&&" | "||" | "|" | ";";
 }
 
 /** 把命令按 && || | ; 拆成简单命令；有空命令或分不了词时返回 undefined */
@@ -403,7 +435,7 @@ export function shellCommands(command: string): SimpleCommand[] | undefined {
     } else {
       if (cur.words.length === 0) return undefined;
       cmds.push(cur);
-      cur = { words: [], inputs: [], outputs: [] };
+      cur = { words: [], inputs: [], outputs: [], op: t.op };
     }
   }
   if (cur.words.length > 0) cmds.push(cur);
@@ -413,34 +445,39 @@ export function shellCommands(command: string): SimpleCommand[] | undefined {
 }
 
 const joined = (words: Word[]) => words.map((w) => w.value).join(" ");
+const readLike = (kind: CommandKind | undefined) => kind === "read" || kind === "view";
 /** 输出只能丢进 /dev/null：其他重定向会写文件 */
 const quietOutputs = (c: SimpleCommand) => c.outputs.every((w) => !w.glob && w.value === "/dev/null");
 
 /** 每条简单命令都只读（或是 cd），重定向只丢弃输出。不看路径 */
 export function isSafeCommand(command: string): boolean {
   const cmds = shellCommands(command);
-  return !!cmds && cmds.every((c) => quietOutputs(c) && (c.words[0]!.value === "cd" || commandKind(c.words.map((w) => w.value)) === "read"));
+  return !!cmds && cmds.every((c) => quietOutputs(c) && (c.words[0]!.value === "cd" || readLike(commandKind(c.words.map((w) => w.value)))));
 }
 
 /** 这些命令的第二个词后面跟的是要执行的东西（脚本名、子命令），前缀要带上第三个词 */
 const RUNNERS = /^(npm|pnpm|yarn|bun|npx|bunx|uv|poetry|pipenv|docker|kubectl|cargo|go|dotnet)\s+(run|exec|x|compose|tool)$/;
 /** 前缀规则批准过的命令再加上这些参数，性质就变了（强制、删除、跳过检查），要重新问 */
 const DANGEROUS_ARGS = /^(-f|--force|--force-with-lease|--hard|-D|--delete|--no-verify|-rf|-fr|-Rf|--prune)$|^--force[=-]/;
+/** 同上的长选项，连同它们的前缀（--forc 就是 --force） */
+const DANGEROUS_LONG = ["force", "force-with-lease", "force-if-includes", "hard", "delete", "no-verify", "prune", "mirror"];
 
 /**
- * 前缀规则只匹配能完整分词、且前缀按整词对齐的命令，避免 "npm test && …" 搭便车；
- * 前缀之后出现危险参数（git push 之后的 --force）也不算
+ * 词 w 让命令变危险：DANGEROUS_ARGS、DANGEROUS_LONG（含前缀），连写的短选项里带 f 或 D（-fu、-uf），
+ * git push 的 +refspec（强制推送这一个分支）和 :refspec（删除远端分支）
  */
-function matchesPrefix(command: string, prefix: string): boolean {
-  const words = shellWords(command);
-  return !!words && prefixCovers(words, prefix);
+function dangerous(w: string, words: readonly string[]): boolean {
+  if (DANGEROUS_ARGS.test(w) || longOption(w, DANGEROUS_LONG)) return true;
+  if (/^-[a-zA-Z]+$/.test(w) && /[fD]/.test(w)) return true;
+  return words[0] === "git" && words[1] === "push" && /^[+:]./.test(w);
 }
 
+/** 前缀规则覆盖这条命令：前缀按整词对齐，前缀之后没有危险参数（git push 之后的 --force）。路径另外检查（policy 里的 prefixOk） */
 function prefixCovers(words: Word[], prefix: string): boolean {
   const c = joined(words);
   if (c !== prefix && !c.startsWith(prefix + " ")) return false;
-  const extra = words.slice(prefix.split(" ").length);
-  return !extra.some((w) => DANGEROUS_ARGS.test(w.value));
+  const values = words.map((w) => w.value);
+  return !values.slice(prefix.split(" ").length).some((w) => dangerous(w, values));
 }
 
 /**
@@ -453,7 +490,7 @@ function prefixCovers(words: Word[], prefix: string): boolean {
 export function bashRules(command: string): AllowRule[] {
   const exact = [{ tool: "bash", command: command.trim() }];
   const cmds = shellCommands(command);
-  const unsafe = cmds?.filter((c) => c.words[0]!.value !== "cd" && commandKind(c.words.map((w) => w.value)) !== "read");
+  const unsafe = cmds?.filter((c) => c.words[0]!.value !== "cd" && !readLike(commandKind(c.words.map((w) => w.value))));
   if (!cmds || !unsafe || unsafe.length === 0 || !cmds.every(quietOutputs) || unsafe.some((c) => c.inputs.length > 0)) return exact;
   // 只有一条命令、又只能按原文记时，记整条原文（和关卡比较的是同一个字符串）
   if (cmds.length === 1 && !prefixOf(unsafe[0]!.words)) return exact;
@@ -467,7 +504,7 @@ export function bashRules(command: string): AllowRule[] {
 /** 一条简单命令的前缀规则；只能按原文记时返回 undefined */
 function prefixOf(all: Word[]): string | undefined {
   const words = all.map((w) => w.value);
-  if (words.length < 2 || words[1]!.startsWith("-") || words.some((w) => DANGEROUS_ARGS.test(w))) return undefined;
+  if (words.length < 2 || words[1]!.startsWith("-") || words.some((w) => dangerous(w, words))) return undefined;
   const n = RUNNERS.test(words.slice(0, 2).join(" ")) && words.length >= 3 && !words[2]!.startsWith("-") ? 3 : 2;
   return words.slice(0, n).join(" ");
 }
@@ -573,10 +610,10 @@ export function policy(opts: PolicyOptions): Policy {
   /**
    * 命令参数里有指向工作目录之外的路径。选项也要看：--opt=path 的值，以及粘在短选项后面的值（-f/etc/x）
    */
-  const argsOutside = (base: string, words: Word[], readable?: (base: string, v: string, glob: boolean) => boolean) => {
+  const argsOutside = (base: string, words: Word[], readable?: (base: string, v: string, glob: boolean) => boolean, from = 1) => {
     const skip = notPaths(words.map((w) => w.value));
     return words.slice(1).some((w, i) => {
-      if (skip.has(i + 1)) return false;
+      if (i + 1 < from || skip.has(i + 1)) return false;
       const v = w.value;
       const candidates = !v.startsWith("-")
         ? [v]
@@ -585,36 +622,72 @@ export function policy(opts: PolicyOptions): Policy {
     });
   };
   /**
+   * 前缀规则覆盖这条命令（相对 base 目录）：前缀本身是用户批准过的，不看路径（少问）；
+   * 前缀之后加上的参数里有工作目录之外的路径时不算（"rm tmp.txt" 的规则不能顺带删掉 ~/Documents）
+   */
+  const prefixOk = (base: string, words: Word[], prefix: string) =>
+    prefixCovers(words, prefix) && !argsOutside(base, words, undefined, prefix.split(" ").length);
+  /** 写进 .git 里的东西（config、hooks、.git 文件本身）等于能让之后的任何 git 命令执行任意程序（core.fsmonitor、hooks） */
+  const gitInternal = (p: string) => {
+    const abs = path.resolve(opts.cwd, p);
+    return [abs, real(abs)].some((x) => x.split(/[\\/]/).some((seg) => seg.toLowerCase() === ".git"));
+  };
+  const posix = (tool: string) => posixShell(opts.dialect?.(tool));
+  /**
    * 判断一条 bash 命令能不能不问就执行。复合命令（&& || | ;）要求每条简单命令都满足：
-   * 只读命令；edits 时还可以是建目录、碰文件的命令；ruled 时还可以是"总是允许"的规则覆盖的命令。
+   * 只读命令；edits 时还可以是建目录、碰文件的命令；ruled 时还可以是"总是允许"的规则覆盖的命令；
+   * pages 时还可以是打开能跑脚本的网页（auto 模式下不行）。
    * reads 时只读命令读工作目录之外不敏感的路径（见 secret）也算在里面。
-   * 输出重定向只能是 /dev/null。cd 到工作目录里的目录后，后面的相对路径按新目录算。
+   * 输出重定向只能是 /dev/null。cd 到工作目录里的目录后，之后只在它成功时才跑的命令（&& 之后）的相对路径按新目录算；
+   * 可能在原来的目录里跑的（||、; 之后：cd 可能失败），两个目录都要检查；管道里的 cd 在子 shell 里，不改变目录。
    * 返回 inside（可以放行）、outside（认识，但碰到了工作目录之外的路径，先问）、undefined（不认识）
    */
   const classifyBash = (
     command: string,
-    { edits, reads, ruled }: { edits: boolean; reads?: boolean; ruled?: (words: Word[]) => boolean },
+    { edits, reads, ruled, pages = true }: { edits: boolean; reads?: boolean; ruled?: (words: Word[], base: string) => boolean; pages?: boolean },
   ): "inside" | "outside" | undefined => {
     const cmds = shellCommands(command);
     if (!cmds) return undefined;
-    let base = opts.cwd;
+    const uniq = (xs: string[]) => [...new Set(xs)];
+    /** 到目前为止的命令成功、失败时，下一条命令可能在哪些目录里跑 */
+    let ok = [opts.cwd];
+    let failed: string[] = [];
+    /** 当前这条管道的命令在哪些目录里跑；pipeOk、pipeFailed：管道成功、失败后在哪些目录里 */
+    let bases = [opts.cwd];
+    let pipeOk = bases;
+    let pipeFailed = bases;
+    let lead: SimpleCommand["op"];
     let outside = false;
-    for (const c of cmds) {
+    for (let k = 0; k < cmds.length; k++) {
+      const c = cmds[k]!;
+      const piped = c.op === "|" || cmds[k + 1]?.op === "|";
+      if (c.op !== "|") {
+        lead = c.op;
+        bases = c.op === "&&" ? ok : c.op === "||" ? failed : c.op === ";" ? uniq([...ok, ...failed]) : [opts.cwd];
+        pipeOk = bases;
+        pipeFailed = bases;
+      }
       if (!quietOutputs(c) || c.words[0]!.glob) return undefined;
-      // 输入重定向只读
-      if (c.inputs.some((w) => w.value !== "/dev/null" && pathOutside(base, w.value, w.glob) && !(reads && readableOutside(base, w.value, w.glob)))) outside = true;
+      for (const base of bases) {
+        // 输入重定向只读
+        if (c.inputs.some((w) => w.value !== "/dev/null" && pathOutside(base, w.value, w.glob) && !(reads && readableOutside(base, w.value, w.glob)))) outside = true;
+      }
       if (c.words[0]!.value === "cd") {
         const target = c.words[1];
         // 不带参数的 cd 回到 home；cd 到外面以后，后面的相对路径都说不清了
-        if (!target || c.words.length > 2 || target.glob || target.value.startsWith("-") || pathOutside(base, target.value, false)) return undefined;
-        base = path.resolve(base, nativePath(target.value));
-        continue;
+        if (!target || c.words.length > 2 || target.glob || target.value.startsWith("-") || bases.some((b) => pathOutside(b, target.value, false))) return undefined;
+        if (!piped) pipeOk = uniq(bases.map((b) => path.resolve(b, nativePath(target.value))));
+      } else if (!bases.every((b) => ruled?.(c.words, b))) {
+        // 规则覆盖的命令：前缀之后的参数在 ruled 里看过路径
+        const kind = commandKind(c.words.map((w) => w.value));
+        if (!kind || (kind === "edit" && !edits) || (kind === "view" && !pages)) return undefined;
+        if (bases.some((b) => argsOutside(b, c.words, reads && kind === "read" ? readableOutside : undefined))) outside = true;
       }
-      // 规则覆盖的命令和原来的前缀规则一样不看路径
-      if (ruled?.(c.words)) continue;
-      const kind = commandKind(c.words.map((w) => w.value));
-      if (!kind || (kind === "edit" && !edits)) return undefined;
-      if (argsOutside(base, c.words, reads && kind === "read" ? readableOutside : undefined)) outside = true;
+      if (cmds[k + 1]?.op === "|") continue;
+      // 一条管道结束：按它前面的控制符更新成功、失败后的目录
+      if (lead === "&&") [ok, failed] = [pipeOk, uniq([...failed, ...pipeFailed])];
+      else if (lead === "||") [ok, failed] = [uniq([...ok, ...pipeOk]), pipeFailed];
+      else [ok, failed] = [pipeOk, pipeFailed];
     }
     return outside ? "outside" : "inside";
   };
@@ -629,7 +702,12 @@ export function policy(opts: PolicyOptions): Policy {
     },
     rulesFor(call) {
       const field = opts.shell(call.name);
-      if (field !== undefined) return bashRules(String((call.input as Record<string, unknown> | null)?.[field] ?? "")).map((r) => ({ ...r, tool: call.name }));
+      if (field !== undefined) {
+        const command = String((call.input as Record<string, unknown> | null)?.[field] ?? "");
+        // 不是 bash 一类的 shell：分词说不准，只记原文
+        if (!posix(call.name)) return [{ tool: call.name, command: command.trim() }];
+        return bashRules(command).map((r) => ({ ...r, tool: call.name }));
+      }
       const input = call.input as { path?: unknown; url?: unknown } | null;
       if (typeof input?.url === "string") {
         const host = hostOf(input.url);
@@ -660,25 +738,32 @@ export function policy(opts: PolicyOptions): Policy {
       const outside =
         (typeof input.path === "string" && !inside(input.path)) ||
         (call.name === "glob" && typeof input.pattern === "string" && globEscapes(input.pattern));
+      /** 按 bash 分词判断这条命令；不是 bash 一类的 shell 时不认任何命令 */
+      const parsable = isShell && posix(call.name);
+      /** 改动 .git 里的东西：auto 模式下也要审查，不带目录的"总是允许"规则不覆盖 */
+      const git = tool.effect !== "read" && typeof input.path === "string" && gitInternal(input.path);
       /** 会把参数发到网络上的只读工具 */
       const network = typeof input.url === "string" && !isLoopback(hostOf(input.url));
       const covers = (r: AllowRule) => {
         if (r.tool !== call.name) return false;
         if (r.command !== undefined) return isShell && command.trim() === r.command;
-        if (r.prefix !== undefined) return isShell && matchesPrefix(command, r.prefix);
+        if (r.prefix !== undefined) {
+          const words = parsable ? shellWords(command) : undefined;
+          return !!words && prefixOk(opts.cwd, words, r.prefix);
+        }
         // glob 的 pattern 越界时路径本身说明不了范围，目录规则不算
         if (r.dir !== undefined) return typeof input.path === "string" && within(r.dir, input.path) && !(call.name === "glob" && globEscapes(input.pattern ?? ""));
         if (r.host !== undefined) return network && hostOf(input.url!) === r.host;
-        return !outside;
+        return !outside && !git;
       };
       const allRules = rules;
       const ruled = allRules.some(covers);
       /** 复合命令里的一条简单命令被这个工具的命令规则覆盖 */
-      const ruledWords = (words: Word[]) =>
+      const ruledWords = (words: Word[], base: string) =>
         allRules.some(
           (r) =>
             r.tool === call.name &&
-            ((r.command !== undefined && joined(words) === r.command) || (r.prefix !== undefined && prefixCovers(words, r.prefix))),
+            ((r.command !== undefined && joined(words) === r.command) || (r.prefix !== undefined && prefixOk(base, words, r.prefix))),
         );
 
       if (tool.effect === "read") {
@@ -700,7 +785,7 @@ export function policy(opts: PolicyOptions): Policy {
       // plan：和 readonly 一样不改任何东西，只是拒绝的理由告诉模型先给出计划
       if (mode === "readonly" || mode === "plan") {
         // 只读命令也要和 read_file 一样：读工作目录之外的东西先问
-        const gate = isShell ? bashGate(classifyBash(command, { edits: false })) : undefined;
+        const gate = parsable ? bashGate(classifyBash(command, { edits: false })) : undefined;
         if (gate) return gate;
         return {
           decision: "deny",
@@ -711,9 +796,11 @@ export function policy(opts: PolicyOptions): Policy {
         };
       }
       if (mode === "yolo" || ruled) return { decision: "allow" };
-      if (tool.effect === "write") return { decision: mode === "auto" && !outside ? "allow" : "ask" };
+      if (tool.effect === "write") return { decision: mode === "auto" && !outside && !git ? "allow" : "ask" };
       // external
-      const gate = isShell ? bashGate(classifyBash(command, { edits: mode === "auto", reads: mode === "auto", ruled: ruledWords })) : undefined;
+      const gate = parsable
+        ? bashGate(classifyBash(command, { edits: mode === "auto", reads: mode === "auto", pages: mode !== "auto", ruled: ruledWords }))
+        : undefined;
       return gate ?? { decision: "ask" };
     },
   };

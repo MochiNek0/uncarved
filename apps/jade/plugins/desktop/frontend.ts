@@ -555,7 +555,22 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     },
     async open(o?: OpenOptions) {
       const t = tab();
+      // 标签页已经关了（命令在 session/close 之后才走到这里）：不再开会话
+      if (t.closed) throw new Error("this tab is closed");
       const next = await start(o);
+      // 会话的信息在换之前算好：换好之后马上发 session/replaced，中间没有等待，新会话的通知不会比它先到
+      let described: Awaited<ReturnType<typeof describe>>;
+      try {
+        described = await describe(next, o);
+      } catch (e) {
+        await next.close().catch(() => {});
+        throw e;
+      }
+      // 等的时候标签页被关掉了（session/close）：新开的会话也关掉，不留在一个关掉的标签页里、或者 tabs 里指着关掉的会话
+      if (t.closed) {
+        await next.close().catch(() => {});
+        throw new Error("this tab is closed");
+      }
       const prev = t.s;
       flush(t);
       t.off();
@@ -570,16 +585,15 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       t.replay = undefined;
       t.written = undefined;
       t.off = listen(t);
-      t.closed = false;
       tabs.set(next.id, t);
+      rpc.notify("session/replaced", { session: prev.id, next: described });
       // 换下来的会话离开（仍可恢复）；它正在跑的命令就是换会话的这条，不等
       void prev.close().catch(() => {});
-      const old = prev.id;
-      let info: UsageInfo | undefined;
-      if (o?.resume !== undefined || o?.fork !== undefined) info = t.usage.replay(await next.history());
-      rpc.notify("session/replaced", { session: old, next: await describe(next, o) });
-      if (info && Object.keys(info).length) usage(t, info);
-      if (o?.resume !== undefined || o?.fork !== undefined) await resumeWork(t);
+      if (o?.resume !== undefined || o?.fork !== undefined) {
+        const info = t.usage.replay(await next.history());
+        if (Object.keys(info).length && !t.closed && t.s === next) usage(t, info);
+      }
+      if ((o?.resume !== undefined || o?.fork !== undefined) && !t.closed && t.s === next) await resumeWork(t);
       return next;
     },
     async close() {

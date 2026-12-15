@@ -9,6 +9,8 @@
 // 等用户停手（C# 的 WaitForUser）：键鼠动作之前，用户最近 0.5 s 里动过鼠标或键盘就等，最多 5 s，还在动就不做这一步，
 // 回 ERR 说明。用户的输入由一个低级键鼠钩子（WH_KEYBOARD_LL、WH_MOUSE_LL，单独的线程）记下，程序注入的（jade 自己的
 // SendInput 也是）不算。借鉴 deepseek-harness 的 USER_ACTIVE（2026-12-15）：以前只有急停，用户正在用电脑时 jade 照样点、照样打字。
+// 钩子没装上或被 Windows 摘掉（回调超时）时退回 GetLastInputInfo，去掉 jade 自己刚注入的。scrollto 和 reveal 退回滚轮时也等；
+// type 途中每个字、每行之前再看，用户动了就停下说明（不然他打的字混进来，回车把半句话发出去）。
 //
 // 不碰 jade 自己的窗口（终端、编辑器，见 C# 的 FindOwn）：打进去的字会变成用户的消息。type 每个字之前看前台窗口还是不是开始时那个。
 //
@@ -24,7 +26,8 @@ import os from "node:os";
 import path from "node:path";
 import { helperDriver, type Driver } from "./driver.ts";
 
-const CSHARP = String.raw`
+/** 辅助进程的 C#：导出给测试 */
+export const CSHARP = String.raw`
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -261,8 +264,10 @@ public static class JadeComputer {
     return i;
   }
   static void Send(params INPUT[] inputs) {
-    if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT))) != inputs.Length)
-      throw new Exception("SendInput was blocked (error " + Marshal.GetLastWin32Error() + "); a window running as administrator may have focus");
+    try {
+      if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT))) != inputs.Length)
+        throw new Exception("SendInput was blocked (error " + Marshal.GetLastWin32Error() + "); a window running as administrator may have focus");
+    } finally { Interlocked.Exchange(ref lastInjected, userClock.ElapsedMilliseconds); }
   }
   static uint Down(string button) {
     return button == "right" ? 0x8u : button == "middle" ? 0x20u : 0x2u;
@@ -1629,6 +1634,8 @@ public static class JadeComputer {
     double perNotch = 0;
     for (int tries = 0; tries < 3 && away() != 0 && !va.IsEmpty; tries++) {
       if (Own(RootAt(wx, wy))) return OWN_POINT;
+      string busy = WaitForUser();
+      if (busy != null) return busy;
       double before = away();
       int notches = perNotch > 0 ? (int)Math.Max(1, Math.Min(60, Math.Round(Math.Abs(before) / perNotch))) : 1;
       CursorTo(wx, wy);
@@ -1774,15 +1781,21 @@ public static class JadeComputer {
   // 钩子装上了没有（0 是没装上，GetLastError 记在 hookError）：idle 命令报出来，查问题用
   static long hooked;
   static int hookError;
+  // 钩子最后一次被调用的时刻（注入的输入也算）和 jade 最后一次注入输入（SendInput、SetCursorPos）的时刻
+  static long lastHook, lastInjected = long.MinValue / 2;
+  // 钩子被 Windows 悄悄摘掉了（回调超过 LowLevelHooksTimeout 时，Windows 7 起不再调用也不说）：GetLastInputInfo 里有钩子没看到的输入
+  static long hooksLost;
   const int USER_QUIET_MS = 500;
   const int USER_WAIT_MS = 5000;
   static IntPtr KeyHook(int code, IntPtr w, IntPtr l) {
     // KBDLLHOOKSTRUCT.flags 在偏移 8：LLKHF_INJECTED 0x10
+    if (code >= 0) Interlocked.Exchange(ref lastHook, userClock.ElapsedMilliseconds);
     if (code >= 0 && (Marshal.ReadInt32(l, 8) & 0x10) == 0) Interlocked.Exchange(ref lastUser, userClock.ElapsedMilliseconds);
     return CallNextHookEx(IntPtr.Zero, code, w, l);
   }
   static IntPtr MouseHook(int code, IntPtr w, IntPtr l) {
     // MSLLHOOKSTRUCT.flags 在偏移 12：LLMHF_INJECTED 0x1；w 是消息，0x200 是移动
+    if (code >= 0) Interlocked.Exchange(ref lastHook, userClock.ElapsedMilliseconds);
     if (code >= 0 && (Marshal.ReadInt32(l, 12) & 0x1) == 0) {
       long now = userClock.ElapsedMilliseconds;
       if (!(w.ToInt64() == 0x200 && now < Interlocked.Read(ref ownMoveUntil))) Interlocked.Exchange(ref lastUser, now);
@@ -1802,6 +1815,7 @@ public static class JadeComputer {
       if (k == IntPtr.Zero) hookError = Marshal.GetLastWin32Error();
       IntPtr ms = SetWindowsHookEx(14, mouseHook, mod, 0);
       if (ms == IntPtr.Zero) hookError = Marshal.GetLastWin32Error();
+      Interlocked.Exchange(ref lastHook, userClock.ElapsedMilliseconds);
       Interlocked.Exchange(ref hooked, (k != IntPtr.Zero ? 1 : 0) + (ms != IntPtr.Zero ? 2 : 0));
       HookMsg m;
       while (GetMessage(out m, IntPtr.Zero, 0, 0) > 0) { }
@@ -1815,12 +1829,27 @@ public static class JadeComputer {
     var cm = MonitorRect(MonitorFromPoint(p, 1));
     return p.X <= cm.Left + 2 && p.Y <= cm.Top + 2;
   }
+  // 用户最后一次动键鼠的时刻。两个钩子都在时按钩子记的；没装上（SetWindowsHookEx 失败）或被 Windows 摘掉时退回 GetLastInputInfo：
+  // 它也算注入的输入，分不出别的程序注入的，只能把 jade 自己注入之后一小会儿里的去掉；jade 正连着注入（打字）时也看不出用户的输入
+  static long LastUser() {
+    long user = Interlocked.Read(ref lastUser);
+    var li = new LastInput { cbSize = (uint)Marshal.SizeOf(typeof(LastInput)) };
+    if (!GetLastInputInfo(ref li)) return user;
+    long now = userClock.ElapsedMilliseconds;
+    long t = now - (long)unchecked(GetTickCount() - li.dwTime);
+    if (Interlocked.Read(ref hooked) == 3 && Interlocked.Read(ref hooksLost) == 0) {
+      // 有输入发生在钩子最后一次被调用之后 1 s 还多、过了 250 ms 钩子仍没看到：钩子没了（jade 自己注入的输入也算心跳）
+      if (t - Interlocked.Read(ref lastHook) > 1000 && now - t >= 250) Interlocked.Exchange(ref hooksLost, 1);
+      else return user;
+    }
+    return t > Interlocked.Read(ref lastInjected) + 150 ? Math.Max(user, t) : user;
+  }
   // 用户最近 USER_QUIET_MS 里没动键鼠才往下做；动着就等，最多 USER_WAIT_MS。返回 null 是可以做
   static string WaitForUser() {
     long start = userClock.ElapsedMilliseconds;
     while (true) {
       long now = userClock.ElapsedMilliseconds;
-      if (now - Interlocked.Read(ref lastUser) >= USER_QUIET_MS) return null;
+      if (now - LastUser() >= USER_QUIET_MS) return null;
       if (AtCorner()) return "STOP";
       if (now - start >= USER_WAIT_MS) return "ERR someone is using the mouse or keyboard right now (still moving after " + (USER_WAIT_MS / 1000) + " s), so this step was not done and nothing was clicked, typed or pressed: the user may be working on this computer. Give a wait of a few seconds and try again; if it keeps happening, stop and report that the user was using the computer";
       Thread.Sleep(50);
@@ -1829,13 +1858,18 @@ public static class JadeComputer {
   static void CursorTo(int x, int y) {
     Interlocked.Exchange(ref ownMoveUntil, userClock.ElapsedMilliseconds + 150);
     SetCursorPos(x, y);
+    Interlocked.Exchange(ref lastInjected, userClock.ElapsedMilliseconds);
   }
+  // 打字途中（since 以后）用户动了键鼠：他打的字会和 jade 的混在一起，回车可能把一半的话发出去
+  const string USER_TYPED = "ERR someone used the mouse or keyboard while this was being typed, so typing stopped after {0} of {1} characters: the user may be working on this computer. Look at the screen before typing the rest; if it keeps happening, stop and report that the user was using the computer";
+  static bool UserSince(long since) { return LastUser() > since; }
 
   public static string Run(string line) {
     StartHooks();
     var a = line.Split(' ');
     // 用户多久没动键鼠了（毫秒）、钩子装上了哪些（1 键盘、2 鼠标）、装不上时的错误码：只读，查问题用
-    if (a[0] == "idle") return "OK " + (userClock.ElapsedMilliseconds - Interlocked.Read(ref lastUser)) + " " + Interlocked.Read(ref hooked) + " " + hookError;
+    // 第四项 1 表示钩子被 Windows 摘掉了（这时和没装上一样，按 GetLastInputInfo 算）
+    if (a[0] == "idle") return "OK " + (userClock.ElapsedMilliseconds - LastUser()) + " " + Interlocked.Read(ref hooked) + " " + hookError + " " + Interlocked.Read(ref hooksLost);
     if (a[0] == "shot") return a.Length > 4 ? Shot(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4])) : Shot(int.Parse(a[1]), a.Length > 2 ? int.Parse(a[2]) : 0);
     if (a[0] == "labels") return Labels(int.Parse(a[1]), a.Length > 2 ? a[2] : "");
     if (a[0] == "zoom") {
@@ -1879,8 +1913,8 @@ public static class JadeComputer {
       var cm = MonitorRect(MonitorFromPoint(p, 1));
       if (p.X <= cm.Left + 2 && p.Y <= cm.Top + 2) return "STOP";
     }
-    // 键鼠动作：用户正在用电脑时先等他停手
-    if (a[0] == "activate" || a[0] == "click" || a[0] == "move" || a[0] == "drag" || a[0] == "scroll" || a[0] == "type" || a[0] == "key" || a[0] == "keydown") {
+    // 键鼠动作：用户正在用电脑时先等他停手。reveal 只有退回滚轮时才动鼠标，在 Reveal 里等
+    if (a[0] == "activate" || a[0] == "click" || a[0] == "move" || a[0] == "drag" || a[0] == "scroll" || a[0] == "type" || a[0] == "key" || a[0] == "keydown" || a[0] == "scrollto") {
       string busy = WaitForUser();
       if (busy != null) return busy;
     }
@@ -1947,9 +1981,13 @@ public static class JadeComputer {
         // 有 ASCII 以外的字（中文）的行经剪贴板粘贴；\n 不粘进去，照样按回车（粘贴进去的换行在聊天程序里不发送）
         string changed = null;
         int k = 0;
+        // 开始前等过用户停手（WaitForUser）；之后每个字、每行之前再看一眼，用户动了就停
+        long typeFrom = userClock.ElapsedMilliseconds;
+        bool user = false;
         string[] parts = text.Split('\n');
-        for (int pi = 0; pi < parts.Length && changed == null; pi++) {
+        for (int pi = 0; pi < parts.Length && changed == null && !user; pi++) {
           if (pi > 0) {
+            if (UserSince(typeFrom)) { user = true; break; }
             if (GetForegroundWindow() != fg) { changed = "x"; break; }
             Send(Key(0x0D, 0, 0), Key(0x0D, 0, 2));
             Thread.Sleep(5);
@@ -1959,18 +1997,21 @@ public static class JadeComputer {
           bool wide = false;
           foreach (char ch in part) if (ch > 0x7E) { wide = true; break; }
           if (wide) {
+            if (UserSince(typeFrom)) { user = true; break; }
             string r = Paste(part, fg);
             if (r != "OK") { if (k == 0) return r; changed = "x"; break; }
             k += part.Length;
             continue;
           }
           foreach (char c in part) {
+            if (UserSince(typeFrom)) { user = true; break; }
             if (GetForegroundWindow() != fg) { changed = "x"; break; }
             Send(Key(0, c, 4), Key(0, c, 4 | 2));
             Thread.Sleep(5);
             k++;
           }
         }
+        if (user) return string.Format(USER_TYPED, k, text.Length);
         if (changed != null)
           return "ERR the active window changed after " + k + " of " + text.Length + " characters, so the rest was not typed: look at the screen, click the field again and type what is missing";
         return "OK";

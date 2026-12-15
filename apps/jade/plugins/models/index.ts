@@ -230,6 +230,8 @@ export default definePlugin({
       }
       return b.logged ?? b.initial ?? defaultRef();
     };
+    /** 会话此刻在用的模型：一轮在跑时是这一轮定下的（中途换的从下一轮起用），否则同 refOf */
+    const activeOf = (id: string): ModelRef | undefined => bindings.get(id)?.turn ?? refOf(id);
     /** 会话改用 ref，并通知前端 */
     const pickFor = (id: string | undefined, ref: ModelRef | undefined) => {
       const b = id === undefined ? undefined : bindings.get(id);
@@ -260,7 +262,7 @@ export default definePlugin({
     /** 请求上带的模型（session() 的 model.before 加的）；没有时按会话找 */
     const refOfRequest = (request: ModelRequest) => {
       const tag = tagOf(request);
-      return tag?.model ?? (tag?.session ? refOf(tag.session) : undefined);
+      return tag?.model ?? (tag?.session ? activeOf(tag.session) : undefined);
     };
 
     // 发出前缩小图片、限制图片的总量（images.ts）：所有请求都经这两个函数
@@ -271,7 +273,7 @@ export default definePlugin({
             const found = resolve(model, savedNow());
             return p.complete(await fit(request, found === "current" ? seesVideo(env) : found ? seesVideo(found) : false), options);
           })
-        : send(request, session ? refOf(session) : refOfRequest(request), options);
+        : send(request, session ? activeOf(session) : refOfRequest(request), options);
 
     setup = {
       configured: () => hasProvider(env),
@@ -291,7 +293,11 @@ export default definePlugin({
       },
       endTurn(id) {
         const b = bindings.get(id);
-        if (b) b.turn = undefined;
+        if (!b) return;
+        const was = b.turn;
+        b.turn = undefined;
+        // 这一轮里换过模型：current(session) 从现在起说的是新的，前端（状态栏、压缩的阈值）重新取
+        if (was && !sameRef(was, refOf(id))) notify();
       },
       logged(id, ref) {
         const b = bindings.get(id);
@@ -340,7 +346,8 @@ export default definePlugin({
     ctx.provide("models@1", {
       current(session) {
         if (session === undefined) return hasProvider(env) ? describe(env) : undefined;
-        const ref = refOf(session);
+        // 一轮在跑时是这一轮发给的模型：压缩的阈值、PDF/图片能不能直接发都要按它，中途换的从下一轮起才算
+        const ref = activeOf(session);
         const found = ref ? envOfRef(ref) : undefined;
         // 会话用的模型删掉了：说不出它是什么样的，请求时会报错
         return found === "current" ? describe(env) : found ? describe(found) : undefined;

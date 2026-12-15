@@ -1027,6 +1027,8 @@ export function configurator(opts: ConfigureOptions): Configure {
   async function choose(group: string, name: string): Promise<void> {
     const e = await entryOf(group, name);
     if (e.current) return;
+    // 同 /model：只写在 .env 里的当前模型先记下，不然换掉之后还在用它的会话就找不到它了
+    await remember().catch(() => {});
     lastReport = undefined;
     if (!(await useSaved(e.service, e.model))) throw failing(`could not switch to ${name}`);
   }

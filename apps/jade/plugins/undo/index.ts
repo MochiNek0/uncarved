@@ -248,7 +248,10 @@ export default definePlugin({
     /** 文件的显示名：恢复前算好（恢复时会删掉新建的文件）。文件可能已经不在了：解析它所在的目录 */
     const shownName = (p: string) => display(cwd, path.join(realPath(path.dirname(p)), path.basename(p)));
     /** 撤销用户自己执行的命令（undo@1.track 记下的一步） */
-    const undoRun = async (sessionId: string, snapshots: Snapshots, run: Snapshot, { changes, conflicts }: { changes: Change[]; conflicts: Set<string> }, ui: UI, signal: AbortSignal) => {
+    /** 拍快照时没加进去、看起来像新建的文件：不删，说一声 */
+    const keptNote = (kept: readonly string[]) =>
+      kept.length > 0 ? ["\n", dim(`Kept ${kept.slice(0, MAX_LISTED).map(shownName).join(", ")}${kept.length > MAX_LISTED ? ` and ${kept.length - MAX_LISTED} more` : ""}: the snapshot could not read ${kept.length > 1 ? "them" : "it"} (locked by another program?), so jade cannot tell whether ${kept.length > 1 ? "they" : "it"} existed before; delete by hand if needed.`)] : [];
+    const undoRun = async (sessionId: string, snapshots: Snapshots, run: Snapshot, { changes, conflicts, kept = [] }: { changes: Change[]; conflicts: Set<string>; kept?: string[] }, ui: UI, signal: AbortSignal) => {
       const shown = new Map(changes.map((c) => [c.path, shownName(c.path)]));
       const rows = changes.map((c) => `  ${c.added ? "delete " : "restore"} ${shown.get(c.path)}`);
       const list = rows.length > MAX_LISTED ? [...rows.slice(0, MAX_LISTED), `  … ${rows.length - MAX_LISTED} more`].join("\n") : rows.join("\n");
@@ -274,7 +277,7 @@ export default definePlugin({
       const what = changes.slice(0, MAX_LISTED).map((c) => (c.added ? `deleted ${shown.get(c.path)} (the command had created it)` : `restored ${shown.get(c.path)}`));
       if (changes.length > MAX_LISTED) what.push(`and ${changes.length - MAX_LISTED} more files`);
       ctx.service<Prompts>("prompts@1")?.note(sessionId, `The user undid what their own shell command ${run.label} changed: ${what.join("; ")}. Read these files again before changing them.`);
-      return [ok(`Undid your command ${run.label} (${files}):`), "\n", dim(list)];
+      return [ok(`Undid your command ${run.label} (${files}):`), "\n", dim(list), ...keptNote(kept)];
     };
     ctx.service<Commands>("commands@1")?.register({
       name: "undo",
@@ -294,6 +297,7 @@ export default definePlugin({
         let snap: Snapshot | undefined;
         let tree: Change[] = [];
         let conflicts = new Set<string>();
+        let kept: string[] = [];
         for (;;) {
           const hits = lastTurnChanges<Checkpoint | Snapshot>(s.state.messages, entries, undone);
           // 用户的命令比这一轮的改动新（例如这一轮之后跑的 !npm i）：先撤销它。它引出的那一轮比它晚，先撤那一轮
@@ -308,7 +312,7 @@ export default definePlugin({
           }
           cps = hits.filter((h): h is Checkpoint => "path" in h);
           snap = hits.find((h): h is Snapshot => "tree" in h);
-          ({ changes: tree, conflicts } = snap ? await snapshots.changes(snap) : { changes: [], conflicts: new Set<string>() });
+          ({ changes: tree, conflicts, kept } = snap ? await snapshots.changes(snap) : { changes: [], conflicts: new Set<string>(), kept: [] });
           if (!snap || cps.length > 0 || tree.length > 0) break;
           // 命令什么都没改（或者已经改回去了）的一轮：没有可撤销的，看更早的一轮
           undone.add(snap.toolUseId);
@@ -368,7 +372,7 @@ export default definePlugin({
         if (plan.size > MAX_LISTED) what.push(`and ${plan.size - MAX_LISTED} more files`);
         ctx.service<Prompts>("prompts@1")?.note(s.id, `The user undid your changes from your last turn: ${what.join("; ")}. Read these files again before changing them.`);
         const title = snap ? `Undid the last turn (${plan.size} file${plan.size > 1 ? "s" : ""}):` : `Undid ${cps.length} change${cps.length > 1 ? "s" : ""} from the last turn:`;
-        return [ok(title), "\n", dim(list), ...(shellToo ? ["\n", dim(SHELL_NOTE)] : [])];
+        return [ok(title), "\n", dim(list), ...(shellToo ? ["\n", dim(SHELL_NOTE)] : []), ...keptNote(kept)];
       },
     });
   },

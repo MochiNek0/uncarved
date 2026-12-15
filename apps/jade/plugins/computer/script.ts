@@ -71,10 +71,14 @@ parentPort.on("message", (m) => {
 });
 `;
 
-/** jade 这边接请求的；抛错的话错误信息交给脚本（它可以 catch），fatal 的错误结束整个脚本 */
+/**
+ * jade 这边接请求的；抛错的话错误信息交给脚本（它可以 catch），fatal 的错误结束整个脚本。
+ * ended：脚本结束（急停、超时、取消、worker 没了）时 abort，正在做的 act 做完手上这一步就停（不是立刻打断：
+ * 做到一半结束辅助进程会留下按着的键）。run 等它停下来才返回
+ */
 export interface ScriptHost {
   look(): Promise<unknown>;
-  act(steps: unknown): Promise<unknown>;
+  act(steps: unknown, ended: AbortSignal): Promise<unknown>;
   sleep(ms: number): Promise<void>;
   /** 这个错误不交给脚本，结束脚本并原样抛出（急停、取消） */
   fatal(err: unknown): boolean;
@@ -94,6 +98,9 @@ export interface ScriptResult {
 
 export const MAX_LOG_CHARS = 4000;
 
+/** 脚本结束时最多等正在做的请求停下来这么久：一步最长是 10 s 的 wait、sleep（取消时驱动立刻停） */
+const DRAIN_MS = 15_000;
+
 /** 一个子会话的脚本环境：几次 run 共用一个 worker（globalThis 上的东西留着），close 时结束 */
 export interface ScriptRunner {
   run(code: string, host: ScriptHost, timeoutMs: number, signal: AbortSignal): Promise<ScriptResult>;
@@ -106,6 +113,8 @@ export function scriptRunner(): ScriptRunner {
   // 正在跑的那一次收 worker 的消息；没在跑时为空
   let onMessage: ((m: { t: string; run?: number; s?: string; v?: string; e?: string }) => void) | undefined;
   let onGone: ((err: unknown) => void) | undefined;
+  // 正在跑的那一次用的 worker：结束掉的旧 worker 晚到的 exit、error、消息不算到下一次头上
+  let active: Worker | undefined;
   const kill = () => {
     const w = worker;
     worker = undefined;
@@ -115,14 +124,16 @@ export function scriptRunner(): ScriptRunner {
     const w = new Worker(WORKER, { eval: true, workerData: { api: API } });
     // 空着的 worker 不拦着 jade 退出
     w.unref();
-    w.on("message", (m) => onMessage?.(m));
+    w.on("message", (m) => {
+      if (active === w) onMessage?.(m);
+    });
     w.on("error", (err: unknown) => {
       if (worker === w) worker = undefined;
-      onGone?.(err);
+      if (active === w) onGone?.(err);
     });
     w.on("exit", () => {
       if (worker === w) worker = undefined;
-      onGone?.(new Error("the script stopped unexpectedly"));
+      if (active === w) onGone?.(new Error("the script stopped unexpectedly"));
     });
     return w;
   };
@@ -135,7 +146,13 @@ export function scriptRunner(): ScriptRunner {
         let logChars = 0;
         let settled = false;
         const w = (worker ??= spawn());
+        active = w;
         const run = ++runs;
+        // 结束时 abort：正在做的 act 做完这一步就停
+        const stop = new AbortController();
+        // 正在做的请求（宿主那边），结束时等它停下来再返回：返回以后调用方要松开按住的键、截最后一张图，
+        // 晚到的 act 不能和这些、和下一次调用交错，晚到的 keydown 也不能按下一个没人松开的键
+        let current: Promise<unknown> | undefined;
         const end = (r: ScriptResult | { err: unknown }, clear = false) => {
           if (settled) return;
           settled = true;
@@ -143,9 +160,19 @@ export function scriptRunner(): ScriptRunner {
           signal.removeEventListener("abort", onAbort);
           onMessage = undefined;
           onGone = undefined;
+          if (active === w) active = undefined;
           if (clear) kill();
-          if ("err" in r) reject(r.err);
-          else resolve(clear ? { ...r, cleared: true } : r);
+          stop.abort(new Error("the script ended"));
+          const finish = () => {
+            if ("err" in r) reject(r.err);
+            else resolve(clear ? { ...r, cleared: true } : r);
+          };
+          if (!current) return finish();
+          let cap: ReturnType<typeof setTimeout> | undefined;
+          void Promise.race([current, new Promise((res) => (cap = setTimeout(res, DRAIN_MS)))]).then(() => {
+            clearTimeout(cap);
+            finish();
+          });
         };
         const onAbort = () => end({ err: signal.reason ?? new Error("aborted") }, true);
         signal.addEventListener("abort", onAbort, { once: true });
@@ -153,19 +180,26 @@ export function scriptRunner(): ScriptRunner {
           () => end({ ok: false, value: "", error: `the script ran longer than ${Math.round(timeoutMs / 1000)} s and was stopped`, log, timedOut: true }, true),
           timeoutMs,
         );
-        // 请求一个接一个做：脚本同时发几个 act（Promise.all）也不会交错着点
+        // 请求一个接一个做：脚本同时发几个 act（Promise.all）也不会交错着点。
+        // 脚本结束了（急停、超时、取消、worker 没了）排着的请求一个也不做：急停以后用户把鼠标挪开，后面的 act 不会接着点
         let queue = Promise.resolve();
         const handle = async (id: number, kind: string, arg: unknown) => {
+          if (settled) return;
+          let p: Promise<unknown>;
+          if (kind === "look") p = host.look();
+          else if (kind === "act") p = host.act(arg, stop.signal);
+          else if (kind === "sleep") p = host.sleep(typeof arg === "number" ? arg : NaN);
+          else p = Promise.reject(new Error(`unknown request ${kind}`));
+          current = p.catch(() => {});
           try {
-            let v: unknown;
-            if (kind === "look") v = await host.look();
-            else if (kind === "act") v = await host.act(arg);
-            else if (kind === "sleep") await host.sleep(typeof arg === "number" ? arg : NaN);
-            else throw new Error(`unknown request ${kind}`);
+            const v = await p;
             if (!settled) w.postMessage({ id, ok: true, v: v === undefined ? "" : JSON.stringify(v) });
           } catch (err) {
+            if (settled) return;
             if (host.fatal(err)) return end({ err }, true);
-            if (!settled) w.postMessage({ id, ok: false, v: err instanceof Error ? err.message : String(err) });
+            w.postMessage({ id, ok: false, v: err instanceof Error ? err.message : String(err) });
+          } finally {
+            current = undefined;
           }
         };
         onMessage = (m) => {

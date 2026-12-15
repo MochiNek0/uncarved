@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { appendFile, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -497,4 +498,88 @@ test("prune 删掉不再被引用、放了一段时间的内容文件", async ()
   expect(await store.prune({ before: Date.now() - 30 * DAY })).toEqual(["old"]);
   expect(await readdir(blobs)).toHaveLength(1);
   expect((await readAll(store, "new")).length).toBe(2);
+});
+
+test("事件里本来就像引用的对象（模型、工具写的 $blob）照原样读回，不会当成缺了文件的引用", async () => {
+  const name = `${"a".repeat(64)}.png`;
+  const fake = { type: "base64", media_type: "image/png", $blob: name };
+  // 各种看起来像转义过的键也要原样回来；还有一个真的大图块，它的旁边另有一个 $blob 键
+  const odd = { type: "base64", $$blob: name, $$$blob: "x" };
+  const both = { type: "base64", media_type: "image/png", $blob: name, data: Buffer.alloc(3000, 9).toString("base64") };
+  const e = { ...ev(1), data: { input: fake, out: [odd, both], plain: { $blob: name } } };
+  const store = new JsonlLogStore(dir, { blobMinChars: 100 });
+  await store.append("s1", [e]);
+  const back = await readAll(new JsonlLogStore(dir), "s1");
+  expect(back.map((x) => JSON.stringify(x))).toEqual([JSON.stringify(e)]);
+  // 不给 blobMinChars 的实例写的也一样
+  await new JsonlLogStore(dir).append("s2", [e]);
+  expect((await readAll(store, "s2")).map((x) => JSON.stringify(x))).toEqual([JSON.stringify(e)]);
+  // 行里的 "$blob" 只剩 store 写的引用，和不是 { type: "base64" } 的对象里的（读的时候本来就不碰）
+  const text = await readFile(path.join(dir, "s1.jsonl"), "utf8");
+  expect(text.match(/"\$blob":/g)).toHaveLength(2);
+  expect(text).toContain('"$$blob"');
+});
+
+test("旧日志里 store 写的引用照样读得出（8.3）", async () => {
+  const big = Buffer.alloc(3000, 4);
+  const store = new JsonlLogStore(dir, { blobMinChars: 100 });
+  await store.append("s1", [withImage(1, big)]);
+  // 模拟旧版本写的行：引用的写法没变
+  const text = await readFile(path.join(dir, "s1.jsonl"), "utf8");
+  expect(text).toMatch(/"media_type":"image\/jpeg","\$blob":"[0-9a-f]{64}\.jpg"/);
+  expect((await readAll(store, "s1")).map((x) => JSON.stringify(x))).toEqual([JSON.stringify(withImage(1, big))]);
+});
+
+test("已有的内容文件再被引用时更新它的时间，prune 不会删掉刚被引用的文件", async () => {
+  const store = new JsonlLogStore(dir, { ...NO_LEASE, blobMinChars: 100 });
+  const bytes = Buffer.alloc(300, 5);
+  await store.append("a", [withImage(1, bytes)]);
+  const blobs = path.join(dir, "blobs");
+  const [name] = await readdir(blobs);
+  const old = new Date(Date.now() - 2 * DAY);
+  await utimes(path.join(blobs, name!), old, old);
+  await store.append("b", [withImage(1, bytes)]);
+  expect((await stat(path.join(blobs, name!))).mtimeMs).toBeGreaterThan(Date.now() - 60_000);
+});
+
+test("prune、delete 删日志前拿锁：扫描之后才开始写的会话不删", async () => {
+  const store = new JsonlLogStore(dir, NO_LEASE);
+  const input = line(2, "input.received");
+  await store.append("old", [line(1, "session.started"), input]);
+  await age("old", 40);
+  // keep 在扫描之后、删除之前被调用：这时另一个进程建锁开始写
+  const lockFile = path.join(dir, "old.jsonl.lock");
+  const removed = await store.prune({
+    before: Date.now() - 30 * DAY,
+    keep: () => {
+      writeFileSync(lockFile, `${process.ppid}:other`);
+      return false;
+    },
+  });
+  expect(removed).toEqual([]);
+  expect(await left()).toEqual(["old.jsonl"]);
+  await rm(lockFile);
+  // 扫描之后日志又被写过（锁已经放掉）也不删
+  const removed2 = await store.prune({
+    before: Date.now() - 30 * DAY,
+    keep: () => {
+      appendFileSync(path.join(dir, "old.jsonl"), JSON.stringify(line(3, "input.received")) + "\n");
+      return false;
+    },
+  });
+  expect(removed2).toEqual([]);
+  expect(await left()).toEqual(["old.jsonl"]);
+  // delete 也一样
+  const removed3 = await store.delete(["old"], {
+    keep: () => {
+      writeFileSync(lockFile, `${process.ppid}:other`);
+      return false;
+    },
+  });
+  expect(removed3).toEqual([]);
+  await rm(lockFile);
+  // 没人碰时照常删，锁也不留下
+  await age("old", 40);
+  expect(await store.prune({ before: Date.now() - 30 * DAY })).toEqual(["old"]);
+  expect(await readdir(dir)).toEqual([]);
 });

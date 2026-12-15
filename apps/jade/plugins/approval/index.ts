@@ -7,14 +7,16 @@
 //
 // 没有这个插件（停用、坏掉、被隔离）时，核心的兜底关卡拒绝所有非只读工具（第 7 节），所以这里出错不会放行。
 // 用户选的"总是允许"记进日志（derived），恢复会话后仍然有效；选"在这个目录里总是允许"的记在
-// $JADE_HOME/state/approvals.json（按工作目录），以后在这个目录里开的会话都有效。模式是进程级的，来自配置，可以经 approval@1 改。
+// $JADE_HOME/state/approvals.json（按工作目录），以后在这个目录里开的会话都有效。模式是进程级的，来自配置，可以经 approval@1 改
+// （项目层插件不能改）。这些不在日志里的设置（模式、approvals.json 里的规则、登记的目录、跑命令的 shell）会影响判断，
+// 所以关卡每次判断前，它们和日志里记的上一份不同时先记一份（jade/approval/settings，宪法 4.8、I-5）。
 
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { EventDataMap, GatedToolCall, Message } from "uncarved";
 import { definePlugin, plainText, type Caller, type SelectRequest, type Text, type UI } from "@uncarved/jade-api";
-import type { Answer, Approval, Approver, Models, Renderers } from "@uncarved/jade-api/services";
+import type { Answer, Approval, Approver, Models, Renderers, Shell } from "@uncarved/jade-api/services";
 import { describeRule, MODES, policy, type AllowRule, type Mode } from "./policy.ts";
 import { ASK_USER, commandFiles, commandOf, reviewer, type Review } from "./review.ts";
 
@@ -24,6 +26,20 @@ const EXPLAIN = "explain";
 
 /** derived 里保存"总是允许"规则的键 */
 const RULES_KEY = "jade/approval/rules";
+/** derived 里记下关卡判断时用的、不在日志里的设置的键（见 Settings） */
+const SETTINGS_KEY = "jade/approval/settings";
+
+/** 影响关卡判断、但来自进程或文件而不是日志的设置：恢复会话、事后查看时据此知道当时为什么放行 */
+interface Settings {
+  mode: Mode;
+  /** approvals.json 里这个工作目录的规则 */
+  forever: AllowRule[];
+  /** allowRead、allowWrite 登记的目录 */
+  readRoots: string[];
+  writeRoots: string[];
+  /** 执行 shell 命令的工具用的 shell（shell@1 的 executable）；不是 bash 一类的时候不按命令放行 */
+  shell?: string;
+}
 /** 等用户回答的默认时限，过了按拒绝处理。配置 askTimeoutMinutes 可以改 */
 const ASK_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 /** askTimeoutMinutes 的上限：定时器最长约 24.8 天 */
@@ -91,6 +107,8 @@ export default definePlugin({
     ctx.provide("approval@1", (caller): Approval => ({
       mode: () => mode,
       setMode(next: Mode) {
+        // 和 allowRead、allowWrite 一样：克隆的仓库不能把自己换成 yolo、auto
+        if (caller.layer === "project") throw new Error("approval.setMode: project plugins cannot change the approval mode");
         if (!(MODES as readonly string[]).includes(next)) throw new Error(`mode must be one of ${MODES.join(", ")}`);
         mode = next;
       },
@@ -113,7 +131,16 @@ export default definePlugin({
   },
 
   async session(ctx) {
-    const rules = policy({ cwd: ctx.cwd, readRoots, writeRoots, secretRoots: [ctx.home], shell: (t) => ctx.session.tool(t)?.meta?.shell });
+    // 命令按 bash 分词；jade/shell 配的是 pwsh 这类 shell 时 policy 不按命令放行。别的插件的 shell 工具用什么 shell 不知道，按同一个算
+    const shellProgram = () => ctx.service<Shell>("shell@1")?.executable;
+    const rules = policy({
+      cwd: ctx.cwd,
+      readRoots,
+      writeRoots,
+      secretRoots: [ctx.home],
+      shell: (t) => ctx.session.tool(t)?.meta?.shell,
+      dialect: () => shellProgram(),
+    });
     const ui = ctx.service<UI>("ui@1");
     if (badMode !== undefined) {
       ui?.notify(`jade/approval: mode must be one of ${MODES.join(", ")}, got ${badMode}; using ask`, "warning");
@@ -230,6 +257,17 @@ export default definePlugin({
       if (parent) sessionAdders.get(parent)?.(rules);
     };
     sessionAdders.set(id, adopt);
+    /** 最近记进日志的设置（JSON）；恢复的会话从日志里的那份开始 */
+    let recordedSettings: string | undefined;
+    const recordSettings = async (hook: { derived: Readonly<Record<string, unknown>>; record(key: string, value: unknown): Promise<void> }) => {
+      const shell = shellProgram();
+      const now: Settings = { mode, forever: [...forever], readRoots: [...readRoots], writeRoots: [...writeRoots], ...(shell ? { shell } : {}) };
+      const json = JSON.stringify(now);
+      recordedSettings ??= JSON.stringify(hook.derived[SETTINGS_KEY]);
+      if (json === recordedSettings) return;
+      recordedSettings = json;
+      await hook.record(SETTINGS_KEY, now);
+    };
     await ctx.effect(() => () => {
       if (sessionChecks.get(id) === check) sessionChecks.delete(id);
       if (sessionRules.get(id) === saved) sessionRules.delete(id);
@@ -250,6 +288,8 @@ export default definePlugin({
       timeoutMs: GATE_TIMEOUT_MS,
       fn: async (call, hook) => {
         seen.set(call.toolUseId, { call });
+        // 先记下这次判断用的设置，再判断（I-5：影响决定的输入先进日志）
+        await recordSettings(hook);
         // 只读的会话：只读规则放行的照常放行；其余的 auto 模式下由审查按只读的标准判断，被拦下不转回问用户，
         // 其他模式、没有审查时拒绝（静态规则认不出的命令，例如 for 循环、python -c，常常其实只读）
         if (readOnlySessions.has(id) && call.tool.effect !== "read") {

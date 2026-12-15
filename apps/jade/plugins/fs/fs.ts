@@ -7,7 +7,7 @@
 // 那次修改的内容是模型看到读取结果之前就写好的。
 
 import type { Stats } from "node:fs";
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Block, Message, Tool } from "uncarved";
 import type { ToolMeta } from "@uncarved/jade-api";
@@ -22,6 +22,36 @@ const MAX_LINE_CHARS = 2000;
 const MAX_READ_CHARS = 100_000;
 const MAX_GLOB = 500;
 const MAX_IMAGE_BYTES = 5_000_000;
+/** read_file 读文本文件的上限：整个文件要读进内存、按行切开，再大的（日志、数据文件）用 grep 或 shell 看一部分 */
+export const MAX_TEXT_BYTES = 32 * 1024 * 1024;
+
+/**
+ * 读一个普通文件，最多 max 字节，每读一块看一次 signal（Esc 能停下，I-9）。超过 max 时返回读到的字节数（不再往下读）。
+ * 不是普通文件（FIFO、设备、套接字）的要先挡掉：打开 FIFO 会一直等，/dev/zero 读不完
+ */
+export async function readCapped(full: string, max: number, signal?: AbortSignal): Promise<Buffer | { over: number }> {
+  signal?.throwIfAborted();
+  const fh = await open(full, "r");
+  try {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunk = Buffer.allocUnsafe(1 << 20);
+    while (true) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await fh.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > max) return { over: total };
+      chunks.push(Buffer.from(chunk.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+/** FIFO、设备、套接字之类：read_file 和 @ 引用都不读 */
+export const notRegular = (shown: string) => `${shown} is not a regular file (a pipe, device or socket) and cannot be read`;
 const IMAGE_TYPES: Record<string, string> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -172,12 +202,14 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
       const full = at(p);
       const info = await stat(full);
       if (info.isDirectory()) return { content: `${display(cwd, full)} is a directory; use list_dir`, isError: true };
+      if (!info.isFile()) return { content: notRegular(display(cwd, full)), isError: true };
       const mediaType = IMAGE_TYPES[path.extname(full).toLowerCase()];
       if (mediaType) {
-        if (info.size > MAX_IMAGE_BYTES) return { content: `image is ${info.size} bytes; at most ${MAX_IMAGE_BYTES} can be read`, isError: true };
+        const data = info.size > MAX_IMAGE_BYTES ? { over: info.size } : await readCapped(full, MAX_IMAGE_BYTES, ctx.signal);
+        if (!Buffer.isBuffer(data)) return { content: `image is ${data.over}${data.over > info.size ? "+" : ""} bytes; at most ${MAX_IMAGE_BYTES} can be read`, isError: true };
         const image: Block = {
           kind: "image",
-          source: { type: "base64", media_type: mediaType, data: (await readFile(full)).toString("base64") },
+          source: { type: "base64", media_type: mediaType, data: data.toString("base64") },
           origin: { by: "tool", name: "read_file" },
           trust: "untrusted",
         };
@@ -187,11 +219,19 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
         return readVideo(full, { from, to, frames, native: opts.video?.() ?? false, name: display(cwd, full), origin: { by: "tool", name: "read_file" }, signal: ctx.signal });
       }
       if (path.extname(full).toLowerCase() === ".pdf") {
-        if (info.size > MAX_PDF_BYTES) return { content: `PDF is ${info.size} bytes; at most ${MAX_PDF_BYTES} can be read`, isError: true };
+        const data = info.size > MAX_PDF_BYTES ? { over: info.size } : await readCapped(full, MAX_PDF_BYTES, ctx.signal);
+        if (!Buffer.isBuffer(data)) return { content: `PDF is ${data.over}${data.over > info.size ? "+" : ""} bytes; at most ${MAX_PDF_BYTES} can be read`, isError: true };
         // 有的模型把可选参数都填上，pages 给 ""：当没给
-        return readPdf(await readFile(full), { pages: pages || undefined, documents: opts.pdf?.() ?? true, name: display(cwd, full), origin: { by: "tool", name: "read_file" }, signal: ctx.signal });
+        return readPdf(data, { pages: pages || undefined, documents: opts.pdf?.() ?? true, name: display(cwd, full), origin: { by: "tool", name: "read_file" }, signal: ctx.signal });
       }
-      const buf = await readFile(full);
+      const read = info.size > MAX_TEXT_BYTES ? { over: info.size } : await readCapped(full, MAX_TEXT_BYTES, ctx.signal);
+      if (!Buffer.isBuffer(read)) {
+        return {
+          content: `${display(cwd, full)} is ${read.over > info.size ? "over " : ""}${read.over > info.size ? MAX_TEXT_BYTES : read.over} bytes; read_file reads files of up to ${MAX_TEXT_BYTES} bytes. Use grep to find the part you need, or the shell to print part of it`,
+          isError: true,
+        };
+      }
+      const buf = read;
       if (buf.subarray(0, 8000).includes(0)) {
         return { content: `${display(cwd, full)} is a binary file (${buf.length} bytes) and cannot be shown as text`, isError: true };
       }

@@ -29,6 +29,8 @@ const MAX_BYTES = 10_000_000;
 /** PDF 存成文件、按页读，可以比网页大；pdf@1 的上限更小时按它的 */
 const MAX_PDF_BYTES = 50_000_000;
 const MAX_IMAGE_BYTES = 5_000_000;
+/** 出错的响应（非 2xx）只显示开头几百个字符：响应体最多读这么多字节 */
+const MAX_ERROR_BYTES = 64 * 1024;
 const TIMEOUT_MS = 30_000;
 /** 分页时不重新下载：同一个 URL 的转换结果保留这么久 */
 const CACHE_MS = 15 * 60_000;
@@ -194,21 +196,67 @@ function refused(url: URL): string | undefined {
 }
 
 export function isPrivateHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  // 方括号（URL 里的 IPv6）、结尾的点（localhost. 也是 localhost）、IPv6 的 zone（fe80::1%eth0）
+  const host = hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").replace(/%.*$/, "").toLowerCase();
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return true;
   const kind = isIP(host);
-  if (kind === 4) {
-    const [a, b] = host.split(".").map(Number) as [number, number];
-    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
-  }
-  if (kind === 6) {
-    if (host === "::" || host === "::1") return true;
-    // ::ffff:127.0.0.1 这类映射地址按 IPv4 判断
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host);
-    if (mapped) return isPrivateHost(mapped[1]!);
-    return /^(fc|fd|fe[89ab])/.test(host);
-  }
+  if (kind === 4) return privateV4(host.split(".").reduce((n, part) => n * 256 + Number(part), 0));
+  if (kind === 6) return privateV6(host);
   return false;
+}
+
+/** 本机、内网、链路本地、运营商 NAT、基准测试、组播和保留的 IPv4 地址（n 是 32 位整数） */
+function privateV4(n: number): boolean {
+  const a = Math.floor(n / 2 ** 24);
+  const b = Math.floor(n / 2 ** 16) % 256;
+  const c = Math.floor(n / 2 ** 8) % 256;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
+  );
+}
+
+/** IPv6 地址的 8 个 16 位段；结尾可以是 IPv4 的写法（::ffff:127.0.0.1）。isIP 已经确认是 IPv6 */
+function v6Words(host: string): number[] {
+  let text = host;
+  const v4 = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(text);
+  if (v4) {
+    const [a, b, c, d] = v4.slice(1).map(Number) as [number, number, number, number];
+    text = `${text.slice(0, v4.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const [head, tail] = text.split("::") as [string, string | undefined];
+  const parse = (s: string) => (s ? s.split(":").map((x) => parseInt(x, 16)) : []);
+  const left = parse(head);
+  const right = tail === undefined ? [] : parse(tail);
+  return [...left, ...Array<number>(8 - left.length - right.length).fill(0), ...right];
+}
+
+/**
+ * 本机、内网、链路本地、站点本地、组播的 IPv6 地址，以及内嵌了这类 IPv4 地址的：映射（::ffff:a.b.c.d）、转换（::ffff:0:a.b.c.d）、
+ * 兼容（::a.b.c.d）、NAT64（64:ff9b::/96，64:ff9b:1::/48 整段是本地用的）、6to4（2002::/16）、Teredo（2001:0::/32，客户端地址按位取反）。
+ * URL 会把内嵌的 IPv4 规范成十六进制（[::ffff:127.0.0.1] → [::ffff:7f00:1]），所以按数值判断，不按写法
+ */
+function privateV6(host: string): boolean {
+  const w = v6Words(host);
+  const zero = (from: number, to: number) => w.slice(from, to).every((x) => x === 0);
+  const v4 = (hi: number) => w[hi]! * 65536 + w[hi + 1]!;
+  if (zero(0, 7) && (w[7] === 0 || w[7] === 1)) return true;
+  if (zero(0, 5) && w[5] === 0xffff) return privateV4(v4(6));
+  if (zero(0, 4) && w[4] === 0xffff && w[5] === 0) return privateV4(v4(6));
+  if (zero(0, 6)) return privateV4(v4(6));
+  if (w[0] === 0x64 && w[1] === 0xff9b) return w[2] === 1 || (zero(2, 6) && privateV4(v4(6)));
+  if (w[0] === 0x2002) return privateV4(v4(1));
+  if (w[0] === 0x2001 && w[1] === 0) return privateV4(2 ** 32 - 1 - v4(6));
+  const top = w[0]!;
+  return (top & 0xfe00) === 0xfc00 || (top & 0xffc0) === 0xfe80 || (top & 0xffc0) === 0xfec0 || (top & 0xff00) === 0xff00;
 }
 
 /** 下载并转换；出错时返回给模型的结果 */
@@ -247,7 +295,7 @@ async function download(fetchImpl: typeof fetch, lookup: Lookup, target: URL, si
     if (problem) return { content: `${target.href} redirects to ${url.href}, which is refused: ${problem}`, isError: true };
   }
   if (!res.ok) {
-    const body = await res.text().catch(() => "");
+    const body = await readHead(res, MAX_ERROR_BYTES).catch(() => "");
     return {
       content: `HTTP ${res.status} ${res.statusText} from ${url.href}${body ? `\n${clip((await htmlToMarkdown(body)).text || body, 1000)}` : ""}`,
       isError: true,
@@ -319,6 +367,31 @@ function binaryBlock(kind: "image" | "document", mediaType: string, buf: Uint8Ar
     trust: "untrusted",
   };
 }
+
+/** 响应体的前 max 个字节（按 UTF-8 解码）：出错的响应只显示开头，后面的不读 */
+async function readHead(res: Response, max: number): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (size < max) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    size += value.length;
+  }
+  void reader.cancel().catch(() => {});
+  return new TextDecoder().decode(Buffer.concat(chunks).subarray(0, max));
+}
+
+/** 搜索服务返回的正文，最多 MAX_BYTES 字节；更大时抛错（换下一个服务），不整个读进内存 */
+async function textOf(res: Response, label: string): Promise<string> {
+  const buf = await readLimited(res, MAX_BYTES);
+  if (!buf) throw new Error(`${label} returned more than ${MAX_BYTES} bytes (larger than this tool reads)`);
+  return new TextDecoder().decode(buf);
+}
+
+const jsonOf = async (res: Response, label: string): Promise<unknown> => JSON.parse(await textOf(res, label));
 
 async function readLimited(res: Response, max: number): Promise<Uint8Array | undefined> {
   const reader = res.body?.getReader();
@@ -497,7 +570,7 @@ export interface SearchProvider {
 /** 发请求；非 2xx 时抛出带状态码和响应内容的错误 */
 async function request(fetchImpl: typeof fetch, label: string, url: string, init: RequestInit, signal: AbortSignal): Promise<Response> {
   const res = await fetchImpl(url, { ...init, signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]) });
-  if (!res.ok) throw new Error(`${label} returned HTTP ${res.status}: ${clip(await res.text().catch(() => ""), 500)}`);
+  if (!res.ok) throw new Error(`${label} returned HTTP ${res.status}: ${clip(await readHead(res, MAX_ERROR_BYTES).catch(() => ""), 500)}`);
   return res;
 }
 
@@ -540,12 +613,12 @@ export const SEARCH_PROVIDERS: SearchProvider[] = [
       async search(query, count, signal) {
         // 没有条数参数，固定返回一页
         const res = await request(f, "TinyFish search", `https://api.search.tinyfish.ai?query=${encodeURIComponent(query)}`, { headers: { "x-api-key": key } }, signal);
-        const body = (await res.json()) as { results?: unknown };
+        const body = (await jsonOf(res, "the service")) as { results?: unknown };
         return { results: toResults(body.results, ["snippet"]).slice(0, count) };
       },
       async read(url, signal) {
         const res = await request(f, "TinyFish fetch", "https://api.fetch.tinyfish.ai", json({ "x-api-key": key }, { urls: [url], format: "markdown" }), signal);
-        const body = (await res.json()) as { results?: Array<{ text?: unknown }>; errors?: Array<{ error?: unknown }> };
+        const body = (await jsonOf(res, "the service")) as { results?: Array<{ text?: unknown }>; errors?: Array<{ error?: unknown }> };
         return nonEmpty(body.results?.[0]?.text, "TinyFish fetch", body.errors?.[0]?.error);
       },
     }),
@@ -558,7 +631,7 @@ export const SEARCH_PROVIDERS: SearchProvider[] = [
       const auth = { authorization: `Bearer ${key}` };
       /** 200 也可能是错误：成功是 code === 0 */
       const unwrap = async (res: Response, label: string) => {
-        const body = (await res.json()) as { code?: unknown; message?: unknown; data?: { results?: unknown; content?: unknown } };
+        const body = (await jsonOf(res, "the service")) as { code?: unknown; message?: unknown; data?: { results?: unknown; content?: unknown } };
         if (body.code !== 0) throw new Error(`${label} failed: ${str(body.message) || `code=${String(body.code)}`}`);
         return body.data ?? {};
       };
@@ -585,12 +658,12 @@ export const SEARCH_PROVIDERS: SearchProvider[] = [
         name: "tavily",
         async search(query, count, signal) {
           const res = await request(f, "Tavily", "https://api.tavily.com/search", json(auth, { query, max_results: count, search_depth: "basic", include_answer: true }), signal);
-          const body = (await res.json()) as { answer?: unknown; results?: unknown };
+          const body = (await jsonOf(res, "the service")) as { answer?: unknown; results?: unknown };
           return { answer: str(body.answer) || undefined, results: toResults(body.results, ["content"]) };
         },
         async read(url, signal) {
           const res = await request(f, "Tavily extract", "https://api.tavily.com/extract", json(auth, { urls: [url] }), signal);
-          const body = (await res.json()) as { results?: Array<{ raw_content?: unknown }>; failed_results?: Array<{ error?: unknown }> };
+          const body = (await jsonOf(res, "the service")) as { results?: Array<{ raw_content?: unknown }>; failed_results?: Array<{ error?: unknown }> };
           return nonEmpty(body.results?.[0]?.raw_content, "Tavily extract", body.failed_results?.[0]?.error);
         },
       };
@@ -607,11 +680,11 @@ export const SEARCH_PROVIDERS: SearchProvider[] = [
         async search(query, count, signal) {
           // 只取一段正文当摘要，要全文会按全文计费
           const res = await request(f, "Exa search", "https://api.exa.ai/search", json(auth, { query, numResults: count, contents: { text: { maxCharacters: 1000 } } }), signal);
-          return { results: toResults(((await res.json()) as { results?: unknown }).results, ["text"]) };
+          return { results: toResults(((await jsonOf(res, "the service")) as { results?: unknown }).results, ["text"]) };
         },
         async read(url, signal) {
           const res = await request(f, "Exa contents", "https://api.exa.ai/contents", json(auth, { urls: [url], text: { maxCharacters: 200_000 } }), signal);
-          return nonEmpty(((await res.json()) as { results?: Array<{ text?: unknown }> }).results?.[0]?.text, "Exa contents");
+          return nonEmpty(((await jsonOf(res, "the service")) as { results?: Array<{ text?: unknown }> }).results?.[0]?.text, "Exa contents");
         },
       };
     },
@@ -626,11 +699,11 @@ export const SEARCH_PROVIDERS: SearchProvider[] = [
         name: "firecrawl",
         async search(query, count, signal) {
           const res = await request(f, "Firecrawl search", "https://api.firecrawl.dev/v1/search", json(auth, { query, limit: count }), signal);
-          return { results: toResults(((await res.json()) as { data?: unknown }).data, ["description", "markdown"]) };
+          return { results: toResults(((await jsonOf(res, "the service")) as { data?: unknown }).data, ["description", "markdown"]) };
         },
         async read(url, signal) {
           const res = await request(f, "Firecrawl scrape", "https://api.firecrawl.dev/v1/scrape", json(auth, { url, formats: ["markdown"] }), signal);
-          const body = (await res.json()) as { data?: { markdown?: unknown }; error?: unknown };
+          const body = (await jsonOf(res, "the service")) as { data?: { markdown?: unknown }; error?: unknown };
           return nonEmpty(body.data?.markdown, "Firecrawl scrape", body.error);
         },
       };
@@ -647,13 +720,13 @@ export const SEARCH_PROVIDERS: SearchProvider[] = [
         async search(query, count, signal) {
           const res = await request(f, "Jina search", `https://s.jina.ai/${encodeURIComponent(query)}`, { headers: { ...auth, accept: "application/json" } }, signal);
           // 返回过裸数组，也返回过 { data: [...] }
-          const body = (await res.json()) as unknown;
+          const body = (await jsonOf(res, "the service")) as unknown;
           const list = Array.isArray(body) ? body : (body as { data?: unknown })?.data;
           return { results: toResults(list, ["description", "content"]).slice(0, count) };
         },
         async read(url, signal) {
           const res = await request(f, "Jina reader", `https://r.jina.ai/${url}`, { headers: { ...auth, accept: "text/plain" } }, signal);
-          return nonEmpty(await res.text(), "Jina reader");
+          return nonEmpty(await textOf(res, "Jina reader"), "Jina reader");
         },
       };
     },

@@ -43,10 +43,25 @@ export interface ResolveOptions {
 const rank = (e: PlanEntry) => LAYERS.indexOf(e.source.layer);
 
 export function resolve(sources: readonly PluginSource[], opts: ResolveOptions): Plan {
+  // 代替（replaces）要在代替者自己能激活时才生效：代替者因为缺依赖、冲突、成环、没选中的前端而不激活时，
+  // 被它代替的插件照常参加。代替者的结局要算完整个计划才知道：把没激活的代替者连同它的结局记下，不让它参加，
+  // 重算一遍，直到不再变（记下的只增，必然停）
+  const dropped = new Map<PluginSource, PlanEntry>();
+  for (;;) {
+    const r = plan(sources, opts, dropped);
+    const failed = r.entries.filter((e) => e.state !== "active" && r.replacers.has(e.source));
+    if (failed.length === 0) return r.plan;
+    for (const e of failed) dropped.set(e.source, { ...e });
+  }
+}
+
+function plan(sources: readonly PluginSource[], opts: ResolveOptions, dropped: ReadonlyMap<PluginSource, PlanEntry>): { plan: Plan; entries: PlanEntry[]; replacers: Set<PluginSource> } {
   const warnings: string[] = [];
   const entries: PlanEntry[] = [];
   const byId = new Map<string, PlanEntry>();
   const core = new Set(opts.coreServices ?? []);
+  /** 这一遍里代替了别的插件的 */
+  const replacers = new Set<PluginSource>();
   const out = (e: PlanEntry, state: PlanState, reason: string) => {
     e.state = state;
     e.reason = reason;
@@ -62,6 +77,13 @@ export function resolve(sources: readonly PluginSource[], opts: ResolveOptions):
     if (first) out(e, "duplicate", `id ${id} is already used by ${first.source.dir}`);
     else byId.set(id, e);
     if (e.state !== "active") continue;
+    // 上一遍里代替了别的插件、自己却没激活的：保留那时的结局，不再参加，也不再代替
+    const was = dropped.get(source);
+    if (was) {
+      out(e, was.state, was.reason ?? "");
+      if (was.expected) e.expected = true;
+      continue;
+    }
     // 核心自己提供的服务不能被插件占用（host 会拒绝 provide，这里提前说明）
     const taken = (source.manifest.provides ?? []).filter((s) => core.has(s));
     if (opts.safe && source.layer !== "bundled") out(e, "disabled", "safe mode");
@@ -80,6 +102,7 @@ export function resolve(sources: readonly PluginSource[], opts: ResolveOptions):
         warnings.push(`${e.source.manifest.id}: a project plugin cannot replace ${t.source.layer} plugin ${target}; ignored`);
       } else if (t.state === "active") {
         out(t, "replaced", `replaced by ${e.source.manifest.id}`);
+        replacers.add(e.source);
       }
     }
   }
@@ -155,7 +178,7 @@ export function resolve(sources: readonly PluginSource[], opts: ResolveOptions):
     // 核心自己提供的服务也列出来，`jade plugins list` 才看得全
     for (const s of core) map.set(s, "jade");
     const frontend = live().find((e) => e.source.manifest.frontend)?.source.manifest.id;
-    return { entries, order: order.sorted.map((e) => e.source), providers: map, warnings, ...(frontend ? { frontend } : {}) };
+    return { plan: { entries, order: order.sorted.map((e) => e.source), providers: map, warnings, ...(frontend ? { frontend } : {}) }, entries, replacers };
   }
 }
 

@@ -279,6 +279,14 @@ export class McpError extends Error {
   }
 }
 
+/** HTTP 服务不认带着的会话 id 了（404，多半是服务重启过）：按 MCP 规范要重新 initialize，开一个新会话 */
+export class McpSessionLost extends McpError {
+  constructor() {
+    super("the server no longer knows this MCP session (HTTP 404); it may have restarted");
+    this.name = "McpSessionLost";
+  }
+}
+
 export type McpStatus = "disconnected" | "connecting" | "connected" | "failed";
 
 export interface McpClientOptions {
@@ -446,11 +454,18 @@ export class McpClient {
     if (this.status !== "connected" || !this.#transport) await this.connect();
     // 会话的工具可能来自上次连上时（known），这次连上后服务已经不提供了
     if (!this.tools.some((x) => x.name === name)) throw new McpError(`the server no longer offers the tool "${name}"; /mcp lists its current tools`);
-    const t = this.#transport!;
     const limit = AbortSignal.timeout(this.entry.config.toolTimeoutMs ?? 600_000);
     const both = AbortSignal.any([signal, limit]);
     try {
-      return (await t.request("tools/call", { name, arguments: args ?? {} }, both)) as never;
+      try {
+        return (await this.#transport!.request("tools/call", { name, arguments: args ?? {} }, both)) as never;
+      } catch (err) {
+        // 服务丢了会话（重启过）：它没有执行这次调用，开一个新会话再调一次
+        if (!(err instanceof McpSessionLost) || both.aborted) throw err;
+        await this.connect();
+        if (!this.tools.some((x) => x.name === name)) throw new McpError(`the server no longer offers the tool "${name}"; /mcp lists its current tools`);
+        return (await this.#transport!.request("tools/call", { name, arguments: args ?? {} }, both)) as never;
+      }
     } catch (err) {
       if (limit.aborted && !signal.aborted) throw new McpError(`timed out after ${(this.entry.config.toolTimeoutMs ?? 600_000) / 1000}s`);
       throw err;
@@ -608,7 +623,17 @@ function httpTransport(c: McpServerConfig, doFetch: typeof fetch): Transport {
   const t: Transport = {
     async request(method, params, signal) {
       const id = nextId++;
+      const had = session;
       const res = await post({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) }, signal);
+      if (res.status === 404 && had !== undefined) {
+        // 规范：带着会话 id 收到 404 就是会话没了，要重新 initialize（不带 id）。这个传输就此结束，状态不再是"已连接"
+        await res.body?.cancel().catch(() => {});
+        session = undefined;
+        const lost = new McpSessionLost();
+        markClosed(lost.message);
+        abort.abort();
+        throw lost;
+      }
       if (!res.ok) {
         const text = (await res.text().catch(() => "")).slice(0, 500);
         throw new McpError(`HTTP ${res.status}${res.status === 401 ? " (unauthorized: check the headers in the MCP config)" : ""}${text ? `: ${text}` : ""}`);
@@ -752,34 +777,80 @@ class Rpc {
 
 // ---------- 工具 ----------
 
-/** mcp__<服务>__<工具>，和 Claude Code 一样；只保留字母数字、_、-，超长时截断并加上哈希避免重名 */
-export function mcpToolName(server: string, tool: string): string {
+/**
+ * mcp__<服务>__<工具>，和 Claude Code 一样；只保留字母数字、_、-，超长时截断并加上哈希避免重名。
+ * hashed：总是加上哈希（同一个服务的两个工具换完字符后同名时，例如 "a.b" 和 "a_b"）
+ */
+export function mcpToolName(server: string, tool: string, hashed = false): string {
   const clean = (s: string) => s.replace(/[^A-Za-z0-9_-]/g, "_");
   const full = `mcp__${clean(server)}__${clean(tool)}`;
-  if (full.length <= MAX_TOOL_NAME) return full;
+  if (full.length <= MAX_TOOL_NAME && !hashed) return full;
   const hash = createHash("sha256").update(`${server}\0${tool}`).digest("hex").slice(0, 8);
   return `${full.slice(0, MAX_TOOL_NAME - 9)}_${hash}`;
+}
+
+/** 根上的这些关键字服务商不认（Anthropic 要求 type 是 object，OpenAI 不许根上 anyOf/oneOf/allOf/not/enum） */
+const ROOT_COMBINATORS = ["anyOf", "oneOf", "allOf", "not", "enum"] as const;
+
+/**
+ * 服务给的 inputSchema 能不能当工具的参数：根上必须是对象（type 不写时补上 object），不能有 anyOf 之类。
+ * 不能时返回原因：这个工具不给模型，不然它让每个会话的每次请求都被服务商拒绝
+ */
+export function mcpInputSchema(raw: unknown): { schema: Record<string, unknown> } | { problem: string } {
+  if (raw === undefined || raw === null) return { schema: { type: "object" } };
+  if (typeof raw !== "object" || Array.isArray(raw)) return { problem: "its inputSchema is not a JSON object" };
+  const schema = raw as Record<string, unknown>;
+  if (schema.type !== undefined && schema.type !== "object") return { problem: `its inputSchema has type ${JSON.stringify(schema.type)}; tool parameters must be an object` };
+  const bad = ROOT_COMBINATORS.find((k) => schema[k] !== undefined);
+  if (bad) return { problem: `its inputSchema has "${bad}" at the top level, which model providers reject` };
+  return { schema: { ...schema, type: "object" } };
 }
 
 /**
  * 把服务的工具变成 jade 的工具：已连接的用服务列出的，还在连接的用上次连上时的（调用时等连上，见 McpClient.offered）。
  * readOnly 为 true 时只要声明了只读的工具（给子 Agent）
  */
-export function mcpTools(clients: McpClient[], opts: { readOnly?: boolean } = {}): Tool[] {
+export function mcpTools(clients: McpClient[], opts: { readOnly?: boolean; onSkip?: (message: string) => void } = {}): Tool[] {
   const out: Tool[] = [];
   const names = new Set<string>();
+  const skip = (message: string) => {
+    try {
+      opts.onSkip?.(message);
+    } catch {
+      // 报告出错不影响别的工具
+    }
+  };
   for (const client of clients) {
-    for (const info of client.offered()) {
+    const offered = client.offered();
+    // 同一个服务的工具换完字符后同名：都加上哈希，名字只看工具本身，不看服务列出的先后
+    const count = new Map<string, number>();
+    for (const info of offered) count.set(mcpToolName(client.name, info.name), (count.get(mcpToolName(client.name, info.name)) ?? 0) + 1);
+    const seenRaw = new Set<string>();
+    for (const info of offered) {
       const readOnly = info.annotations?.readOnlyHint === true;
       if (opts.readOnly && !readOnly) continue;
-      const name = mcpToolName(client.name, info.name);
-      if (names.has(name)) continue;
+      if (seenRaw.has(info.name)) {
+        skip(`MCP server "${client.name}" lists the tool "${info.name}" twice; using the first`);
+        continue;
+      }
+      seenRaw.add(info.name);
+      const plain = mcpToolName(client.name, info.name);
+      const name = (count.get(plain) ?? 0) > 1 ? mcpToolName(client.name, info.name, true) : plain;
+      if (names.has(name)) {
+        // 两个服务的名字换完字符后相同（例如 "my.server" 和 "my_server"）：改服务的名字就能分开
+        skip(`the tool "${info.name}" of MCP server "${client.name}" is left out: its name ${name} is taken by another server's tool; give one of the servers a different name`);
+        continue;
+      }
+      const checked = mcpInputSchema(info.inputSchema);
+      if ("problem" in checked) {
+        skip(`the tool "${info.name}" of MCP server "${client.name}" is left out: ${checked.problem}`);
+        continue;
+      }
       names.add(name);
-      const schema = info.inputSchema && typeof info.inputSchema === "object" ? info.inputSchema : { type: "object" };
       out.push({
         name,
         description: `${(info.description ?? info.title ?? info.annotations?.title ?? info.name).trim()}\n\n(Tool "${info.name}" from the MCP server "${client.name}".)`,
-        inputSchema: { type: "object", ...schema },
+        inputSchema: checked.schema,
         // 服务没有声明只读的，都按有外部副作用处理：ask 模式下先问，auto 模式下先交给审查
         effect: readOnly ? "read" : "external",
         concurrency: readOnly ? "safe" : "exclusive",

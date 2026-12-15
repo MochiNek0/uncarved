@@ -90,6 +90,8 @@ export type Layer = (typeof LAYERS)[number];
 
 export const DEFAULT_HOOK_TIMEOUT_MS = 30_000;
 const MAX_TIMER_MS = 2 ** 31 - 1;
+/** hook 执行期间被中断后等它自己结束的时间，和 provider 一样（runtime 的 ABORT_GRACE_MS） */
+const ABORT_GRACE_MS = 1_000;
 
 export class HookTimeout extends Error {
   constructor() {
@@ -247,11 +249,21 @@ export class HookBus {
   }
 }
 
+/**
+ * 执行一个 hook，受超时约束。hook 执行期间被中断时，它在宽限期内没有结束就以中断的原因失败，不再等它（I-9）：
+ * 不理会 signal 的 hook 不能让中断一直等到它超时。它之后的写入照样被拒绝（见 live），所以放弃它不会在日志里留下迟到的东西。
+ * 开始时就已经中断的（例如中断后 turn.ended 的 observe，收尾用的）不受影响，照常等到超时
+ */
 async function invoke(fn: AnyFn, payload: unknown, ctx: HookContext, timeoutMs = DEFAULT_HOOK_TIMEOUT_MS) {
   const ac = new AbortController();
-  const forward = () => ac.abort(ctx.signal.reason);
+  let rejectAborted: (reason: unknown) => void = () => {};
+  let grace: ReturnType<typeof setTimeout> | undefined;
+  const forward = () => {
+    ac.abort(ctx.signal.reason);
+    grace = setTimeout(() => rejectAborted(ctx.signal.reason), ABORT_GRACE_MS);
+  };
   // 已经中断的信号不会再触发 abort 事件
-  if (ctx.signal.aborted) forward();
+  if (ctx.signal.aborted) ac.abort(ctx.signal.reason);
   else ctx.signal.addEventListener("abort", forward, { once: true });
   let timer: ReturnType<typeof setTimeout> | undefined;
   // hook 返回或超时之后，它的写入一律拒绝：保证"所有 hook 结束"即"不会再有插件写入"
@@ -263,6 +275,7 @@ async function invoke(fn: AnyFn, payload: unknown, ctx: HookContext, timeoutMs =
     return await Promise.race([
       Promise.resolve().then(() => fn(payload, scoped)),
       new Promise<never>((_, reject) => {
+        rejectAborted = reject;
         // setTimeout 超过 2^31-1 毫秒会当成 1 毫秒，截到上限
         timer = setTimeout(() => {
           ac.abort();
@@ -273,6 +286,7 @@ async function invoke(fn: AnyFn, payload: unknown, ctx: HookContext, timeoutMs =
   } finally {
     done = true;
     clearTimeout(timer);
+    clearTimeout(grace);
     ctx.signal.removeEventListener("abort", forward);
   }
 }

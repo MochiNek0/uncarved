@@ -108,7 +108,9 @@ async function setup(script: Step[], childScript: Step[] = []) {
   await writeFile(path.join(dir, "script.json"), JSON.stringify(script));
   await writeFile(path.join(dir, "child.json"), JSON.stringify(childScript));
   const spawn: Spawn = async (where, on) => {
-    const child = spawnChild(process.execPath, [BIN, "--desktop"], { cwd: where, env: { ...process.env, JADE_HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
+    // bun test 自己按 UTC 跑：给 jade 同一个时区，按天数的（activity）两边才对得上（同 apps/jade/test/desktop.test.ts）
+    const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const child = spawnChild(process.execPath, [BIN, "--desktop"], { cwd: where, env: { ...process.env, TZ, JADE_HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
     let buf = "";
     let stderr = "";
     child.stdout.setEncoding("utf8");

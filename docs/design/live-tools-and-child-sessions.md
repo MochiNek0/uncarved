@@ -146,7 +146,7 @@ async execute(input, toolCtx) {
 ### 4.4 日志与恢复
 
 - 父会话的 `tool.completed` 带 `child: { sessionId, seq }`，子会话的 `session.started` 带 `parent`。内核保证引用能解析到（3.4），所以 jade 删除会话时，要连同或者阻止删除被引用的子会话（`jade/sessions` 以后加删除功能时注意）。
-- 父会话崩溃时子会话可能没有 `session.ended`：父会话那次调用会变成 `tool.interrupted`，子会话日志留着，不再被使用。`task` 声明了 `idempotent`，恢复后会重新运行，开一个新的子会话。
+- 父会话崩溃时子会话可能没有 `session.ended`：父会话那次调用会变成 `tool.interrupted`，子会话日志留着，不再被使用。`task` 声明了 `idempotent`，恢复后会重新运行，开一个新的子会话。（2026-12-16 补）核心也不让单独打开子会话：日志里有 `parent` 的会话不能 `open`、`resume`、`fork`（报"is a sub-agent's session and cannot be opened on its own"）。开它的插件给的工具范围（`tools` 是函数，写不进日志）、系统提示词、模型都只在那时的内存里，单独打开就成了带着全部工具、没有委派说明的顶层会话。它的日志仍可经 `SessionManager.history` 只读地看（桌面版的 `session/watch` 就是这样）。
 - 以后可以加"查看子会话"：渲染器从 `child` 引用读出子会话日志，展开显示。不在这次范围内。
 
 ### 4.5 迁移
@@ -200,7 +200,7 @@ pi 在"第一条消息发出前"等，比 jade 在"会话打开时"等更好：�
 **决定**：放在 jade 核心的 `spawn` 里，跟 dsh 一样。上限防的是资源失控，不是策略：任何开子会话的插件都不能绕过它。
 - 层数默认 **1**（不是草稿里的 3）：子 Agent 再开子 Agent 的需求还没出现过，要的人在配置里调大；0 表示不允许开子会话。
 - 一棵会话树同时最多 **8** 个子会话，顶层会话超出的 `spawn` 等待前面的结束，而不是报错（并行的 task 调用照样能跑完）；`SpawnOptions.signal` 中止时（用户按 Esc）不再等。子会话超出的 `spawn` 直接报错：它自己占着名额，层数大于 1 时一层层等下去会死锁。
-- 层数从日志算：子会话的 `session.started` 带着 `parent`，沿着它往上数。内核已经保证引用能解析到（宪法 3.4），所以恢复的会话也数得对，不用另记。
+- 层数从日志算：子会话的 `session.started` 带着 `parent`，沿着它往上数。内核已经保证引用能解析到（宪法 3.4），所以恢复的会话也数得对，不用另记。（2026-12-16 补：子会话本身现在不能单独恢复，见 4.4；层数照旧从日志数。）
 - 配置在核心的配置里（用户 `config.json` 的 `"jade/core": { "maxDepth": 1, "maxActive": 8 }`），不是某个插件的配置；项目层的 `.jade/config.json` 设不了，克隆的仓库不能放宽上限。
 
 ### 7.3 子会话的系统提示词

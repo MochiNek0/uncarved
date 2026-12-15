@@ -23,7 +23,7 @@
 
 > **核心稳定、小、不认识任何功能；一切功能都是插件；插件之间只通过声明过的服务协作；插件出错只伤到它自己。**
 
-1. **核心不认识功能。** 核心代码里不出现任何功能的名字（fs、shell、tui、compact、审批……）。唯一的例外是核心自己要消费的少数服务契约（3.4）。
+1. **核心不认识功能。** 核心代码里不出现任何功能的名字（fs、shell、tui、compact、审批……）。唯一的例外是核心自己要消费的少数服务契约（3.4）。核心可以原样校验、传递插件之间约定的不透明字段（工具 meta 的字段名、子会话的模型名），但不按它们的值改变自己的行为；唯一例外是第 7 节的层级信任规则（例如项目层插件声明的 `meta.shell` 不算数）（2026-12-16 补）。
 2. **没有特权接口。** 内置插件和第三方插件用同一套 API、同一个加载流程。内置插件只是"默认装上的第三方插件"。发行版可以把一个插件标成"不能被项目层代替"（第 7 节），那是信任规则，不是接口。
 3. **一种协作机制：服务。** 插件提供服务、依赖服务。"往命令列表里加一条命令""加一个渲染器"都是调用另一个插件提供的注册服务，核心不设专门的贡献点。
 4. **静态可知。** 不执行插件代码就能知道：插件是谁、提供什么、依赖什么、是否启用。依赖图在启动时一次性算好，运行期间不变。
@@ -170,7 +170,7 @@ export default definePlugin({
 
 规则（吸取 pi 的教训）：
 
-- `process` / `session` 函数**只做注册**。需要后台资源（定时器、子进程、socket）的，用 `ctx.effect(start)`：`start` 返回清理函数，作用域关闭时逆序执行。
+- `process` / `session` 函数**只做注册**。需要后台资源（定时器、子进程、socket）的，用 `ctx.effect(start)`：`start` 返回清理函数，作用域关闭时逆序执行。（2026-12-16 补）`start` 同步返回时清理函数当场登记，`session()`、`process()` 返回时已经在作用域里，顺序和之后的同步注册一致，紧接着的回滚也会执行它（以前实现里先 `await` 了一下，并不当场登记）；`start` 是异步的、等它的期间作用域已经关了时，拿到的清理函数马上执行（出错照常报告），不再抛 `StaleContext`、丢下它。
 - 函数是**事务性**的：中途抛错，已经做的注册全部撤销，插件记为失败。不会留下注册了一半的插件（pi 的 commit/discard）。
 - 所以注册表遇到重名不抛错：先注册的留下，后来的那一项跳过，用 `ctx.report(message)` 告诉用户（前端起来之后是通知，之前打到 stderr）。抛错会让调用方整个激活失败，连它别的功能、它提供的服务一起没了，依赖这些服务的插件也被跳过。名字不合法、保留的名字照旧抛错：那是插件自己写错了，只伤到它自己。
 - 作用域关闭后，旧 `ctx` 和从它拿到的服务句柄都**过期**：再调用会抛 `StaleContext`，错误信息说明是哪个插件、哪个作用域。过期调用也经过膜，所以只会伤到调用者自己。
@@ -186,6 +186,8 @@ preparing ──commit──▶ active ──close──▶ closing ──▶ cl
 ```
 
 `sessions.open / resume / switch` 都走同一条路径（`open({ fork })` 先把原会话日志里某条消息之前的事件复制成新会话的日志，再按恢复打开，原会话不动；`/rewind` 用它）：新作用域在 `preparing` 里激活全部插件的 `session`、建好 Runtime，成功才 commit 并关闭旧作用域；任何一步失败就回滚新作用域，旧作用域不受影响。
+
+（2026-12-16 补）子 Agent 的会话（日志里有 `parent`）不能单独打开、恢复或 fork：开它的插件给的工具范围、系统提示词、模型只在那时的内存里，单独打开就成了带着全部工具、没有委派说明的顶层会话。它的日志仍可经 `history` 只读地看（[live-tools-and-child-sessions.md](./live-tools-and-child-sessions.md) 4.4）。`start` 开的会话正在离开（`close` 了、还没 detach 完）时，再 `start` 或 `open({ resume })` 同一个会话要等它离开完，不会有两个 Runtime 同时写一份日志。
 
 发起换会话的那次调用（例如 `/resume` 命令）的 signal 不随旧作用域关闭而中止；换会话之后它不能再用旧 ctx（会抛 `StaleContext`，而不是悄悄运行旧代码）。
 
@@ -234,7 +236,8 @@ jade 对每一条的回答：5.2–5.4、3.3、3.5、第 6 节。
 
 ### 5.3 进程不因插件退出
 
-- 核心安装 `uncaughtException` / `unhandledRejection` 处理器，按顺序找错误的归属：
+- 核心安装 `uncaughtException` / `unhandledRejection` 处理器，按顺序找错误的归属（2026-12-16 加了第 0 条）：
+  0. 错误交给了哪个插件。服务方法、经膜的回调抛出或 reject 的错误，膜记下它交给了哪个调用方；调用方没接住（例如 `void svc.fail()`），是调用方没处理，归调用方，不隔离提供者：否则一个插件不 await 就能让大家都在用的提供者（例如模型）被隔离。交给的是核心时记为未归属。
   1. AsyncLocalStorage 里标记的插件。实测 node 下定时器和 Promise 都能拿到；bun 下只有定时器能拿到，Promise rejection 拿不到；两边的 `queueMicrotask` 都拿不到。所以只靠它不够。
   2. 错误栈里第一个落在某个插件目录下的帧。核心知道每个插件的目录，插件自己的代码和它 `node_modules` 里的依赖都算。
   3. 都找不到：记为"未归属"，写进 `faults.json` 并提示用户，**进程不退出**。归不到插件的错误不一定是核心的 bug（例如 Node 内部抛出、没有栈帧的 fs 错误），因此退出会重蹈 dsh 的覆辙。核心的 bug 靠测试发现。
@@ -244,12 +247,12 @@ jade 对每一条的回答：5.2–5.4、3.3、3.5、第 6 节。
 
 ### 5.4 救援
 
-- **启动顺序**：核心先完成清单解析和依赖计算，再激活插件。任何一个第三方插件失败都不阻止其他插件和前端激活。
+- **启动顺序**：核心先完成清单解析和依赖计算，再激活插件。任何一个第三方插件失败都不阻止其他插件和前端激活。（2026-12-16 补）`replaces`（3.3）只在代替者自己最后能激活时才生效：代替者因为缺依赖、冲突、成环、是没选中的前端而不激活时，被它代替的插件照常参加（依赖计算重算到不再变）。以前没选中的前端也会把默认的那个挤掉。插件 id `jade`、`jade/core` 和 `jade/core/` 下的全部（不分大小写）留给核心，清单用了这些 id 的插件不加载。
 - **安全模式** `jade --safe`：只加载 bundled 插件。救援 CLI 不执行任何插件代码，直接读写 `plugins.json`。
-- **安装与更新**：`jade plugins add <来源>` 支持本地目录、npm 包（`name@版本`、`@scope/name`、`npm:<spec>`、`.tgz`）和 git 仓库（`https://…`、`git@…`、`github:user/repo`、`user/repo`，可带 `#分支/tag/提交`）。`--project` 装进 `<仓库>/.jade/plugins` 并把内容哈希记入信任存储，`--path <子目录>` 用于一个大仓库里的某个插件，`--link` 把本地目录链接进来（开发插件用），`--force` 替换同 id 的插件。`jade plugins update [id…]` 按插件目录里的 `.installed.json` 重新下载：git 比提交，npm 比版本，本地目录比内容哈希。记录里存着安装时的内容哈希，装好之后手动改过的插件默认不会被覆盖，要加 `--force`。下载先落在 `.staging-*`，检查清单、装好依赖之后再原子替换，失败不会留下装了一半的插件。
+- **安装与更新**：`jade plugins add <来源>` 支持本地目录、npm 包（`name@版本`、`@scope/name`、`npm:<spec>`、`.tgz`）和 git 仓库（`https://…`、`git@…`、`github:user/repo`、`user/repo`，可带 `#分支/tag/提交`）。`--project` 装进 `<仓库>/.jade/plugins` 并把内容哈希记入信任存储，`--path <子目录>` 用于一个大仓库里的某个插件，`--link` 把本地目录链接进来（开发插件用），`--force` 替换同 id 的插件。`jade plugins update [id…]` 按插件目录里的 `.installed.json` 重新下载：git 比提交，npm 比版本，本地目录比内容哈希。记录里存着安装时的内容哈希，装好之后手动改过的插件默认不会被覆盖，要加 `--force`。（2026-12-16 补）`--project` 的插件更新后，只有用户确认过原来那份内容时才把新内容记为已确认；没确认过的（例如克隆来的仓库自带的安装记录）不记，下次启动照常请用户确认。下载先落在 `.staging-*`，检查清单、装好依赖之后再原子替换，失败不会留下装了一半的插件。
 - **安装不执行插件的代码**：git 只 clone；npm 包和依赖都用 `--ignore-scripts` 安装；本地目录只复制。`jade plugins remove <id>` 删掉插件目录和安装记录。安装会清掉它的停用和连续崩溃记录；更新只清崩溃记录，保留用户显式停用。
 - **升级 jade 本身**：`jade update [--check]` 查 npm 上 `@uncarved/jade` 的最新版本，按 jade 的安装方式（npm、bun、pnpm、yarn 全局安装）升级；仓库里的开发版和 `npm link` 不升级，提示用 git。它和 `jade plugins` 一样不启动插件宿主，插件坏了也能升级（`src/update.ts`）。启动时的检查和后台升级在 `jade/update` 插件里，经核心的 `update@1` 用同一份代码。
-- **连续崩溃自动停用**：一个插件在连续 3 次启动中都在激活阶段失败、被隔离，或者它的工具在会话关闭时不理会中止信号（等了 `closeTimeoutMs` 还没停下，宪法 I-9），核心自动停用它，下次启动时告诉用户，`jade plugins enable <id>` 恢复。记录在 `$JADE_HOME/state/faults.json`。
+- **连续崩溃自动停用**：一个插件在连续 3 次启动中都在激活阶段失败、被隔离，或者它的工具在会话关闭时不理会中止信号（等了 `closeTimeoutMs` 还没停下，宪法 I-9），核心自动停用它，下次启动时告诉用户，`jade plugins enable <id>` 恢复。记录在 `$JADE_HOME/state/faults.json`。（2026-12-16 补）`session()` 里注册了两个同名工具、hook 不合法也算一次故障：这个插件不加入这个会话，会话照常打开；和别的插件重名不算（先加入的留下，不一定是它的错）。写 `faults.json` 时读出文件现在的内容再改（只带这个进程新的故障、未归属的错误和要清零的计数），不拿启动时读的那份整个盖回去，运行期间 `jade plugins enable`、别的 jade 进程写的记录不会丢；没有文件锁，只是读和写之间的空隙很小。连续计数的清零以前只在正常 `close()` 时做，连按两次 Ctrl+C、`process.exit` 时清不了，隔着几次启动的故障会凑成"连续 3 次"；现在进程的 `exit` 事件里同步补写，这次启动里跑过、没出故障的插件清零。被 SIGKILL、断电时来不及写，那次启动不清零。
 - **诊断**：`jade plugins list` 列出启动计划里每个插件的状态（active / disabled / skipped / conflict 等）、安装来源、服务冲突的裁决结果和缺依赖的原因；它不激活插件，所以激活阶段的失败和运行期状态要看会话里的 `/plugins`（`jade@1`）。缺依赖或成环而没加载的插件，启动时也会提示一行（例如停用 `jade/shell` 之后的 `jade/checks`）；没选中的前端、以及只因为它缺依赖的插件，是意料之中的，不提示。
 
 ## 6. 进程外插件
@@ -286,7 +289,7 @@ jade 对每一条的回答：5.2–5.4、3.3、3.5、第 6 节。
 3. **层级**：
    - 项目层插件加载前要用户确认（沿用内核的信任机制，经 `importProjectModule`）。确认方式由启动核心的入口经 `HostOptions.trust` 传入；没有确认方式时（例如非交互运行）不加载带代码的项目层插件。用户拒绝记为 `untrusted`，不计入连续崩溃；
    - 项目层不能代替用户层或 bundled 的服务提供者（3.3），所以克隆的仓库换不掉你的审批、你的模型配置、你的前端；
-   - 项目层插件不能调用 `session.send`、`session.abort`、不能改输入框、不能登记审批渠道：克隆仓库不等于授权它替你操作。
+   - 项目层插件不能调用 `session.send`、`session.abort`、不能改输入框、不能登记审批渠道，也不能经 `approval@1.setMode` 改审批模式（2026-12-16 补上：以前只有 `allowRead`、`allowWrite`、`addApprover` 查了层级）：克隆仓库不等于授权它替你操作。
 
 中断和退出（Ctrl+C）由前端插件实现，但核心兜底：连续两次 SIGINT 在 2 秒内到达时，核心直接中止所有会话并退出，不经过任何插件。插件出问题时用户一定能停下来。
 
@@ -312,13 +315,13 @@ jade 对每一条的回答：5.2–5.4、3.3、3.5、第 6 节。
 | `jade/completions` | `completions@1`：`register`、`list`。输入框补全的注册表：触发字符、占位提示里的说明、候选菜单下的说明、候选（像路径一样用 / 分层）。前端只管列、排序、插入 | — | 原来写死在 jade/tui 里的 `@` 补全（2026-11-12 拆出） |
 | `jade/renderers` | `renderers@1`：`tool`、`event`、`forTool`、`forEvent` | — | `ToolRenderer`、`EventRenderer`。`jade/fs`、`jade/shell` 为自己的工具登记，`jade/approval` 用工具的 `preview` 作审批对话框的内容 |
 | `jade/models` | `provider@1`、`models@1`（`current`（可选 `session`：那个会话用的模型，每个会话用自己的，见第 10 节"会话中途换模型"）、`complete`（可选 `session`：用那个会话的模型；可选 `model`：用 `/model` 保存过的某个模型和它的设置，或者当前服务上的另一个模型（用服务的默认设置），不切换当前模型；可选 `onWait`、`onSend`：请求开始等待（限速排队、重试前的等待）、真正发出时调用，调用方的超时可以不算排队的时间，审查就这样用）、`list`、`saved`（`/model` 保存过的模型名）、`subscribe`、`price`（`/model` 里给模型填的单价在某一刻是多少，同名的模型当前服务上的优先））；`/model`：按服务分组（服务可以起名字，组和组里的模型都按名字排）列出全部模型，回车切换到它；Manage models 里配置任一模型的设置和单价（货币、基础价、按时间的规则：星期、时段、日期、时区，第一条符合的算数）、给服务起名字、删掉模型（当前的不能删），不用先切到它；openai-compat 模型的设置里还有它自己的额外请求参数 `OPENAI_COMPAT_EXTRA_BODY`；加一个模型（保存过的服务或新的服务），新的模型一律从默认设置开始，只问输出上限；用过的模型、它们的单价和服务的名字记在 `$JADE_HOME/models.json` | 可选 `ui@1`、`commands@1` | `provider.ts`、`configure.ts` |
-| `jade/approval` | `approval@1`（`mode`、`setMode`、`allowRead`：登记不用问就能读的目录；`allowWrite`：登记和工作目录同样对待的目录；`addApprover`：登记审批渠道（例如聊天机器人），要问时问题同时交给终端和渠道，先回答的算数、其余的经 signal 中止，渠道不回答或出错不算拒绝，有渠道时 `-p` 也会问；这三项项目层插件都不能用；`readOnly`（可选）：登记只能做不改东西的事的会话，只读的子 Agent 用）、gate；auto 模式下判断不了的调用先由模型审查（`review.ts`） | `ui@1`、`models@1`（都可选：没有 `ui@1` 时，要问的调用一律拒绝；没有 `models@1` 或 `review: false` 时不审查） | `plugins/policy.ts`、`plugins/review.ts` |
+| `jade/approval` | `approval@1`（`mode`、`setMode`、`allowRead`：登记不用问就能读的目录；`allowWrite`：登记和工作目录同样对待的目录；`addApprover`：登记审批渠道（例如聊天机器人），要问时问题同时交给终端和渠道，先回答的算数、其余的经 signal 中止，渠道不回答或出错不算拒绝，有渠道时 `-p` 也会问；这三项和 `setMode` 项目层插件都不能用；`readOnly`（可选）：登记只能做不改东西的事的会话，只读的子 Agent 用）、gate；auto 模式下判断不了的调用先由模型审查（`review.ts`） | `ui@1`、`models@1`（都可选：没有 `ui@1` 时，要问的调用一律拒绝；没有 `models@1` 或 `review: false` 时不审查） | `plugins/policy.ts`、`plugins/review.ts` |
 | `jade/modes` | `modes@1`（`current`、`set`、`cycle`、`subscribe`），Shift+Tab、`/mode`；计划模式：往系统提示词里加"先给计划"的段落，`propose_plan` 工具（只在计划模式、能问用户时发给模型）问"执行这个计划？"，批准了就换模式，工具结果让模型开始做 | `approval@1`；可选 `keys@1`、`commands@1`、`prompts@1`、`ui@1` | Shift+Tab、`/mode`、计划模式的批准流程（`test/modes.test.ts`） |
 | `jade/plugins` | `/plugins [id]`：每个插件的状态和原因、每个服务的提供者（来自核心的 `jade@1`） | `commands@1`、`jade@1` | — |
 | `jade/sessions` | 命令 `/clear` `/resume` `/rewind` `/retry`；会话索引 `$JADE_HOME/state/sessions.jsonl` | `commands@1` | `plugins/sessions.ts`、`session-lifecycle.ts` |
 | `jade/prompts` | `prompts@1`（`add`：其他插件往系统提示词里加段落；在 session() 里取的服务加的段落只进那个会话的提示词（按 `Caller.session`，2026-12-05），process() 里的进所有会话的；项目层插件加的、或标了 `untrusted` 的段落为不可信。`note(会话, 文字)`：给模型留一句说明，下一次请求时以 `[Note from jade]` 附在最后一条用户消息后面并记进日志，不发起新的一轮。`instructions(会话)`：这个会话读到的指令文件，给自己另起模型对话的插件用） | `models@1`（可选，写上当前模型） | `plugins/prompts.ts` |
 | `jade/fs`、`jade/shell` | 工具；fs 还提供 `pdf@1`（`read`、`overview`、`maxBytes`：按页读 PDF，和 `read_file` 同一套；模型能直接读 PDF（`models@1` 的 `pdf`，`JADE_PDF`）时拆出要读的页作为 document 块，否则在本地取文字，见 `plugins/fs/pdf.ts`）；shell 还提供 `shell@1`（`executable`、`unavailable`、`run(command, { cwd, timeoutMs, signal })`、`which`）：其他插件执行命令的入口，找 shell、补 Git Bash 的 PATH、连子进程一起杀只有这一份 | `renderers@1`、`prompts@1`（可选）；fs 可选 `models@1`；fs、shell 可选 `tools@1`（fs 把只读工具、shell 把不能在后台跑的 `bash` 另建一套登记给嵌套 Agent） | `tools/*` |
-| `jade/web` | `web_fetch`、`web_search`、`/search`；只读工具另建一套经 `tools@1` 给嵌套 Agent（`web_search` 只在配置了搜索服务时给）；`web_fetch` 下载的 PDF 存进会话的临时目录，结果只有页数和开头的文字（经 `pdf@1`），由 `read_file` 按页读 | 可选 `ui@1`、`prompts@1`、`commands@1`、`renderers@1`、`tools@1`、`pdf@1` | `tools/web.ts` |
+| `jade/web` | `web_fetch`、`web_search`、`/search`；只读工具另建一套经 `tools@1` 给嵌套 Agent（`web_search` 只在配置了搜索服务时给）；`web_fetch` 下载的 PDF 存进会话的临时目录，结果只有页数和开头的文字（经 `pdf@1`），由 `read_file` 按页读；本机、内网的地址（包括 DNS 解出来的）不取，IPv6 按数值判断（2026-12-16：URL 会把 `[::ffff:127.0.0.1]` 规范成十六进制，以前按写法比对认不出；现在也认映射、NAT64、6to4、Teredo 等嵌着 IPv4 的写法，`localhost.` 这种结尾的点和 zone 先去掉） | 可选 `ui@1`、`prompts@1`、`commands@1`、`renderers@1`、`tools@1`、`pdf@1` | `tools/web.ts` |
 | `jade/screenshot` | `screenshot` 工具：用本机的 Chrome / Edge / Chromium 无头模式渲染本地文件或网页，把截图交给模型看（`JADE_BROWSER` 可以指定浏览器；没有浏览器时不注册；模型不能看图片时说明原因） | 可选 `renderers@1`、`prompts@1`、`models@1` | `tools/screenshot.ts`（`test/screenshot.test.ts`） |
 | `jade/todo`、`jade/ask` | 工具；`jade/todo` 在一轮正常结束、清单还有没做完的项时让模型更新一次（`finishReminder`，2026-12-05） | `ask` 需要 `ui@1`，不能提问时不注册工具 | `tools/todo.ts`、`tools/ask.ts` |
 | `jade/tools` | `tools@1`：给嵌套 Agent 用的工具的注册表。**不推荐再用**（2026-11-19）：子 Agent 改用核心开的子会话（`ctx.session.spawn`），内置插件不再往这里登记；保留一个版本给第三方插件，之后删掉 | — | 2026-11-11 从 `jade/task` 的 `task@1` 拆出来（见 jade-log"架构挡了路"） |
@@ -344,7 +347,7 @@ jade 对每一条的回答：5.2–5.4、3.3、3.5、第 6 节。
 2026-11-10 之后的补充（都在插件里，核心没有改）：
 
 - `jade/fs`：不是合法 UTF-8 的文件（多半是 GBK）只读不改，`read_file` 按 GB18030 解码给模型看，`write_file`、`edit_file` 拒绝，免得把原来的字节写坏。
-- `jade/approval`：回答多了"在这个目录里总是允许"（`forever`，记在 `$JADE_HOME/state/approvals.json`，按工作目录；不进日志）；终端里多了"拒绝并说明"，说的话作为拒绝的理由交给模型。`allows` 对不是只读的工具只按只读模式判断（yolo 和"总是允许"都不放宽）。
+- `jade/approval`：回答多了"在这个目录里总是允许"（`forever`，记在 `$JADE_HOME/state/approvals.json`，按工作目录；不进日志，2026-12-16 起用到它的判断之前另记一份 `jade/approval/settings`，见下）；终端里多了"拒绝并说明"，说的话作为拒绝的理由交给模型。`allows` 对不是只读的工具只按只读模式判断（yolo 和"总是允许"都不放宽）。
 - `jade/task`：`task@1.tool`（2026-11-11 起是 `tools@1.register`，见下）也收不是只读的工具，但只执行 `approval@1.allows` 认定为只读的调用，所以子 Agent 仍然不改任何东西；`jade/shell` 据此给子 Agent 一个不能在后台跑的 `bash`。配置 `model` 让子 Agent 用另一个模型。（2026-11-26 起 auto 模式下规则认不出的命令交给审查判断，见第 9 节 `jade/task` 一行。）
 - `jade/undo`：在 git 仓库里，每轮第一次 `bash` 之前把工作区拍进 `$JADE_HOME/shadows/` 里的影子 git 仓库（tree 对象，对象库借用项目的，不做换行转换和 filter），`/undo` 时把之后变了的文件恢复回去；项目自己的 `.git` 不碰。被忽略的文件不在快照里。影子仓库按项目共用、暂存区按会话分（`checkpoints/<会话>/index`，新会话先复制一份项目最近用过的）：原来每个会话一个影子仓库，换行和项目仓库对不上时（Windows 上 autocrlf 检出 LF 仓库）每个新会话的第一张快照都要把整个工作区存一遍，7 万个文件要一分钟多，第一次 `bash` 等着它；现在一个项目只有第一次这样，之后的会话 0.3 秒。共用的仓库只增不减，所以 30 天换一代，旧的一代等用它的会话都被清理后删掉（2026-12-03）。0.5.4 及以前的会话照旧用它自己的影子仓库。
 - `jade/shell`：后台命令自己结束时提示用户并经 `prompts@1.note` 告诉模型；`/shells`。`/sh <命令>`（`jade/tui` 里 `!<命令>` 是它的简写，2026-11-11）：用户自己执行一条命令，不经过模型和审批，输出显示给用户。会话里已经有对话时，结果作为用户的消息发给模型（命令返回 `{ prompt }`），它接着做；还没有对话、或被 esc 停掉时不开始一轮，只经 `prompts@1.note` 留给模型。运行中边跑边显示输出的末尾几行（`shell@1.run` 的 `onOutput`、`CommandContext.progress`，同日加），esc 停掉；结果收成一行，完整输出折叠起来（`print(text, { details })`，同日加）。时限 10 分钟；命令读不到键盘输入。输入以 `!` 开头时输入框边框变色、上边框右边有一行说明。
@@ -360,6 +363,7 @@ jade 对每一条的回答：5.2–5.4、3.3、3.5、第 6 节。
 - `jade/prompts` 不再由宿主"单独构造并拿到全部工具"：它在 `context.build` 里本来就能看到请求里的工具，提示词里提到某个工具的条目只在请求里有这个工具时保留。环境信息里不再写各工具插件的细节（shell 是哪个、有没有 web 工具），那些由工具插件经 `prompts@1` 自己加。
 - `jade/fs` 去掉了检查点（撤销以后由 `jade/undo` 提供）。所以恢复的会话里，改已有文件之前要重新读一遍。
 - 审批的"总是允许"规则记在日志里（`derived`），恢复会话后仍有效；子会话（`task`、`use_computer`）里选的也加给父会话、一直到主会话，在父会话开子会话的那次调用结束时记进父会话的日志；模式是进程级的，来自配置，`jade/modes` 经 `approval@1` 改；用户选的 ask/auto 记在 `$JADE_HOME/mode.json`，下次启动的第一个可交互会话里恢复（比配置优先；plan、yolo 不记，`jade -p` 这类不能问用户的运行不恢复）。auto 模式下，规则判断不了、本来要问用户的调用让模型审一次（`plugins/approval/review.ts`，`test/review.test.ts`）：审查放行或拦下，不问用户；拦下时理由告诉模型，模型用 `ask_user` 问用户，用户同意后重试，审查看到回答就放行。审查认的回答只取 `jade/ask` 记下的 `jade/ask/answered` 事件（来源必须是 `jade/ask` 插件），不解析工具结果的文本：那段文本里的问题是模型写的，可以伪造回答。审查出错、超时、回答看不懂时标为审查失败：能问用户就直接问（说明原因），不能问时拦下，模型可以再试一次；连续拦下 3 次或一个会话累计 20 次时，这一次转回问用户。审查的 60 秒时限从请求真正发出时算起（`models@1.complete` 的 `onWait`、`onSend`），在限速里排队、等重试的时间不算，连等待在内最多 4 分钟；关卡的时限因此是 5 分钟。配置 `reviewModel` 让审查用 `/model` 保存过的另一个模型（它的限速和会话分开）。子 Agent 的审查用主会话的用户请求和回答；带 URL 的只读工具审查放行后，本会话里完全相同的调用不再审查（不按主机记：同一主机上换个路径或查询参数就能把数据带出去）；shell 命令审查放行后，同一条命令在它跑的脚本内容没变时不再审查。审查看得到命令要跑的文件：模型本会话写过的、命令里写出的工作目录（或可写目录）里已有的脚本、npm/pnpm/yarn/bun 跑的 package.json 脚本（连同 pre/post 和脚本里写出的脚本文件）。auto 模式下只读的工具和规则认定为只读的命令读工作目录之外也不问，例外交给审查：凭据和密钥（`.ssh`、`.aws`、`.env*`、`*.pem`、`credentials.json` 这类）、浏览器数据和系统凭据库、`$JADE_HOME`、主目录本身和它的上级、`AppData` 这类整块目录、越界的 glob 和命令里的通配路径。审查的模型调用经 `models@1`，用量经 `reviewed` 事件计入会话。
+- 审批（2026-12-16）：模式、`approvals.json` 里这个目录的规则、`allowRead`/`allowWrite` 登记的目录、跑命令的 shell（`shell@1` 的 `executable`）都不在日志里，却决定关卡放不放行；所以关卡每次判断之前，它们和日志里记的上一份不同时，先经 `hook.record` 记一份 `jade/approval/settings`（derived），再判断。auto 模式下写进任何带 `.git` 这一段的路径（给的路径和解开链接后的都看，不分大小写；`.github`、`.gitignore` 不算）都交给审查，不带目录的"总是允许"规则也不覆盖：写 `.git/config`、hooks 等于能让之后的任何 git 命令执行任意程序。"总是允许"的前缀规则：用户批准过的前缀本身照旧不查路径，前缀之后加上的参数里有工作目录之外的路径时不算（按 `cd` 之后的目录算），`rm tmp.txt` 的规则不能顺带删掉 `~/notes`；前缀之后的危险参数也多认了几种：长选项的前缀（`--forc`、`--del`）、连写的短选项里带 `f` 或 `D`（`-fu`）、`git push` 的 `+refspec`（强推）和 `:refspec`（删远端分支）。只读命令里会写文件、执行程序的长选项（git 的 `--output`、`--ext-diff`，`sort --output`、`date --set` 等）按 getopt_long 的规矩连前缀一起认（`--outp=x` 就是 `--output=x`；本身是另一个选项全名的不算，例如 git diff 的 `--text`）。`cd` 之后的相对路径只对 `&&` 之后的命令按新目录算；`||`、`;` 之后两个目录都查（`cd` 可能失败），管道里的 `cd` 不改目录。打开 `.html`、`.htm`、`.xhtml`、`.svg` 给用户看算 `view`：ask、plan、readonly 模式下和只读一样放行，auto 模式下交给审查（页面能跑脚本、往外发数据，可能是模型刚写的）；图片、PDF、md、txt 照旧。跑命令的 shell 不是 bash、sh、zsh、dash、ksh、mksh、ash（例如 pwsh、cmd）时，按 bash 分词看到的参数和它实际收到的对不上（pwsh 里 `a,b` 是两个参数），所以不自动放行任何命令，前缀规则不用，"总是允许"只记整条命令原文。
 - `ask_user` 的对话框经 `ui@1`，不再由宿主私下传入。
 - `jade/task`、`jade/compact` 经 `models@1` 调模型，不再由宿主传 provider。
 - 续写、溢出重试经 `session.afterTurn`，不再需要只给内置插件的 `TurnParticipant`。

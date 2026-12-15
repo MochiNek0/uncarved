@@ -296,7 +296,8 @@ export interface Models {
   /**
    * 当前配置的服务和模型；没有配置时 undefined。via 是给人看的服务说明，例如 "the Anthropic API"。
    * 每个会话用自己的模型（建会话时的默认，子会话沿用父会话的，在会话里换过的就是换的那个）：给了 session（会话 id）时是那个会话用的，
-   * 它用的模型已经删掉时 undefined；不给时是新会话的默认
+   * 它用的模型已经删掉时 undefined；不给时是新会话的默认。一轮进行中是这一轮在用的模型：一轮里换模型从下一轮起生效，
+   * 这一轮结束时 subscribe 的回调会被调用
    */
   current(session?: string): {
     kind: string;
@@ -316,7 +317,7 @@ export interface Models {
     effort?: string;
   } | undefined;
   /**
-   * 完成一次请求，带重试和限速。默认用当前配置的模型（限速和会话共用），给了 session 时用那个会话用的模型；
+   * 完成一次请求，带重试和限速。默认用当前配置的模型（限速和会话共用），给了 session 时用那个会话用的模型（一轮进行中是这一轮在用的，和 current(session) 一样）；
    * model 是 /model 保存过的模型名（$JADE_HOME/models.json），用它和它自己的设置；
    * 没保存过时当作当前服务上的模型名（list() 里的那些），用这个服务的默认设置
    */
@@ -353,7 +354,7 @@ export interface Models {
    */
   catalog?(session?: string): Promise<ModelGroup[]>;
   /**
-   * 换成 group 里叫 name 的保存过的模型，作为新会话的默认；给了 session 时那个会话也从下一次请求起改用它，别的会话不变。
+   * 换成 group 里叫 name 的保存过的模型，作为新会话的默认；给了 session 时那个会话也改用它（一轮进行中换的，从下一轮起），别的会话不变。
    * 没有这个模型或配置用不了时抛出
    */
   choose?(group: string, name: string, session?: string): Promise<void>;

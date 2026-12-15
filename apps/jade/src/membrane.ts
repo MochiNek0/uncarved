@@ -62,6 +62,39 @@ export class Scope {
   }
 }
 
+/**
+ * ctx.effect 的实现（4.1）：以 owner 的身份执行 start，把它返回的清理函数登记到 owner 的作用域。
+ * start 同步返回时当场登记：session() / process() 返回时已经登记好，顺序也和之后的同步注册一致，
+ * 紧接着的回滚（scope.close）能执行它。start 是异步的、等它的期间作用域关了：清理函数马上执行，不丢下它，
+ * 出错交给 onError。插件调用自己的代码，不过膜：膜会把返回的清理函数也包起来，作用域关闭时它就被当成过期调用拒绝了
+ */
+export function runEffect(owner: Owner, start: () => unknown, onError: (e: unknown) => void): Promise<void> {
+  if (owner.scope.closed) return Promise.reject(new StaleContext(owner.plugin));
+  const settle = (d: unknown): void | Promise<void> => {
+    if (typeof d !== "function") return;
+    if (!owner.scope.closed) return owner.scope.add(d as Disposer);
+    return (async () => {
+      try {
+        await ambient.run(owner, d as Disposer);
+      } catch (e) {
+        onError(new PluginError(owner.plugin, "dispose", e));
+      }
+    })();
+  };
+  let result: unknown;
+  try {
+    result = ambient.run(owner, start);
+  } catch (e) {
+    return Promise.reject(e);
+  }
+  if (result instanceof Promise) return result.then(settle);
+  try {
+    return Promise.resolve(settle(result));
+  } catch (e) {
+    return Promise.reject(e);
+  }
+}
+
 /** 一段代码属于哪个插件的哪个作用域 */
 export interface Owner {
   plugin: string;
@@ -72,6 +105,32 @@ export interface Owner {
 
 /** 当前正在执行的插件代码的归属；定时器、Promise 回调会继承它（node 下可靠，bun 下只有定时器可靠，见 5.3） */
 export const ambient = new AsyncLocalStorage<Owner>();
+
+/**
+ * 交还给调用方的错误 → 调用方的插件 id。服务方法、回调抛出或 reject 的错误交到调用方手里以后，
+ * 接不接住是调用方的事：调用方没接住、变成没人处理的异常时，归调用方（5.3），不隔离提供者
+ */
+const deliveredTo = new WeakMap<object, string>();
+
+/** 这个错误最后交给了哪个插件；没经过服务句柄、回调交给谁时 undefined */
+export function deliveredError(e: unknown): string | undefined {
+  return typeof e === "object" && e !== null ? deliveredTo.get(e) : undefined;
+}
+
+/** fn 的结果（或它抛出、reject 的错误）交给 caller：错误记在 caller 名下 */
+function deliver<T>(caller: string, fn: () => T): T {
+  const mark = (e: unknown) => {
+    if (typeof e === "object" && e !== null) deliveredTo.set(e, caller);
+    throw e;
+  };
+  let result: T;
+  try {
+    result = fn();
+  } catch (e) {
+    return mark(e);
+  }
+  return (result instanceof Promise ? result.catch(mark) : result) as T;
+}
 
 const PASS_THROUGH = (e: unknown) => e instanceof PluginError || e instanceof StaleContext || e instanceof ServiceUnavailable;
 
@@ -106,7 +165,8 @@ export function wrap<T>(value: T, owner: Owner, depth = 0): T {
       // 参数里的回调属于调用方
       const caller = ambient.getStore();
       const a = caller ? args.map((x) => wrap(x, caller)) : args;
-      return invoke(owner, fn.name || "callback", () => fn.apply(this, a));
+      const run = () => invoke(owner, fn.name || "callback", () => fn.apply(this, a));
+      return caller ? deliver(caller.plugin, run) : run();
     };
     wrapped.add(out);
     return out as T;
@@ -136,7 +196,7 @@ export function serviceHandle<T extends object>(service: string, impl: object, p
         if (caller.scope.closed) throw new StaleContext(caller.plugin);
         if (!isLive()) throw new ServiceUnavailable(service, provider.plugin);
         const a = args.map((x) => wrap(x, caller));
-        return invoke(provider, `${service}.${String(prop)}`, () => method.apply(impl, a));
+        return deliver(caller.plugin, () => invoke(provider, `${service}.${String(prop)}`, () => method.apply(impl, a)));
       };
     },
     has(_, prop) {

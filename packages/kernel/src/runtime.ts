@@ -97,6 +97,14 @@ export class ToolCallModified extends Error {
   }
 }
 
+/** hook 产出的内容块或系统段没有标明来源、信任级别（I-8、5.4），或者工具结果冒充模型输出 */
+export class UnattributedContent extends Error {
+  constructor(what: string) {
+    super(`${what} must carry a valid origin and trust level`);
+    this.name = "UnattributedContent";
+  }
+}
+
 export class UnresolvedRef extends Error {
   constructor(detail: string) {
     super(`unresolved session reference: ${detail}`);
@@ -107,10 +115,16 @@ export class UnresolvedRef extends Error {
 /** event observe 写入链的最大层数 */
 const MAX_EVENT_DEPTH = 16;
 /**
- * 一次对外调用中，由 event observe 写入、还会再分发给 event observe 的事件总数上限。
- * 只限层数不够：两个插件互相回应时，事件数随层数指数增长
+ * 一条写入链（由一个不是 event observe 写入的事件引出）中，由 event observe 写入、还会再分发给 event observe 的事件总数上限。
+ * 只限层数不够：两个插件互相回应时，事件数随层数指数增长。
+ * 按链计而不是按对外调用计：一轮很长时，各个事件正常引出的写入加起来会超过上限，之后的事件（包括 turn.ended）就再也分发不到了
  */
 const MAX_CASCADE_EVENTS = 256;
+
+/** 一条 event observe 写入链：已写入的事件数 */
+interface Cascade {
+  count: number;
+}
 
 /** 中断后等 provider 自己结束的时间，超过就不再等它 */
 const ABORT_GRACE_MS = 1_000;
@@ -138,8 +152,7 @@ export class Runtime {
   /** #drive 正在执行 Effect：这期间用户消息可以直接提交（4.4） */
   #driving = false;
   #detached = false;
-  /** 本次对外调用中 event observe 已写入的事件数，以及是否已经警告过 */
-  #cascade = 0;
+  /** 本次对外调用中是否已经因为写入链超过上限警告过 */
   #cascadeWarned = false;
 
   private constructor(opts: RuntimeOptions, state: State) {
@@ -245,6 +258,10 @@ export class Runtime {
   async send(input: UserInput): Promise<void> {
     // 外部输入不能自称模型输出：写进日志后 I-6 的检查会把它当成被改过的模型块，会话再也无法继续（I-8）。
     // 只在这里拦新的输入，不放进 step()：旧日志里已经有的照样能重建（8.3）
+    // 每个块都必须标明来源和信任级别（I-8）：类型检查管不到 JS 调用方和反序列化来的输入
+    if (input.kind === "message" && !(Array.isArray(input.content) && input.content.every(attributed))) {
+      throw new InvalidTransition("input.received", this.#state.phase, "input blocks must carry an origin and a trust level");
+    }
     if (input.kind === "message" && input.content.some((b) => b.origin.by === "model")) {
       throw new InvalidTransition("input.received", this.#state.phase, "input blocks must not be attributed to the model");
     }
@@ -370,7 +387,6 @@ export class Runtime {
     if (this.#detached) throw new SessionDetached();
     if (this.#busy) throw new RuntimeBusy();
     this.#busy = true;
-    this.#cascade = 0;
     this.#cascadeWarned = false;
     // 之前的中断只针对当时的那一轮，不能带进这次调用触发的 hook
     if (this.#abort.signal.aborted) this.#abort = new AbortController();
@@ -389,7 +405,6 @@ export class Runtime {
     const held = this.#state.held;
     if (held && !(pluginApproval && held.resolution === "ask")) throw new PluginsHeld(held.resolution);
     this.#busy = true;
-    this.#cascade = 0;
     this.#cascadeWarned = false;
     if (this.#abort.signal.aborted) this.#abort = new AbortController();
   }
@@ -453,6 +468,8 @@ export class Runtime {
         return;
       case "DecideContinue": {
         const g = await this.#gate("turn.continue", this.#state);
+        // 中断时关卡多半是出错（被中断）才判了 deny：这一轮要以 aborted 结束，而不是 stopped（4.4）
+        this.#abort.signal.throwIfAborted();
         if (g.decision === "allow" || g.decision === "abstain") return this.#callModel();
         return this.#commit("turn.ended", { reason: "stopped" }, RUNTIME);
       }
@@ -467,6 +484,8 @@ export class Runtime {
     // 模型块只能整块省略，不能编辑（I-6）：每个 hook 的输出都要检查
     const logged = modelBlocks(this.#state.messages);
     const unmodified = (messages: Message[]) => {
+      // 投影里的每个块都要标明来源和信任级别（I-8）
+      if (!messages.every((m) => Array.isArray(m.content) && m.content.every(attributed))) throw new UnattributedContent("message block");
       // 投影里的模型块必须是日志中模型块的子序列：不能编辑、复制、调换顺序，也不能挪出 assistant 消息。
       // assistant 消息里只能有模型块，否则把模型块改个来源就能绕过检查
       let next = 0;
@@ -496,9 +515,14 @@ export class Runtime {
         inputSchema: structuredClone(t.inputSchema),
       })),
     };
-    request = await this.#transform("context.build", request, (r) => unmodified(r.messages));
+    // 系统段和内容块一样必须带 origin 和 trust，并标注 stable 或 volatile（5.4）：做不到的算这个 hook 出错
+    const wellFormed = (r: ModelRequest) => {
+      if (!Array.isArray(r.system) || !r.system.every(segmentOk)) throw new UnattributedContent("system segment");
+      unmodified(r.messages);
+    };
+    request = await this.#transform("context.build", request, wellFormed);
     if (cacheOrderBroken(request.system)) this.#notify({ type: "warning", code: "cache-order" });
-    request = await this.#transform("model.before", request, (r) => unmodified(r.messages));
+    request = await this.#transform("model.before", request, wellFormed);
 
     signal.throwIfAborted();
     const requestHash = createHash("sha256").update(JSON.stringify(request)).digest("hex");
@@ -555,6 +579,8 @@ export class Runtime {
       input: final.input,
       tool: toolInfo(this.#tools.get(call.name)!),
     });
+    // 中断时的决策（多半是关卡被中断、按出错判的 deny）不记：这一轮以 aborted 结束，没有决策的调用由 turn.ended 收尾
+    this.#abort.signal.throwIfAborted();
     await this.#commit(
       "tool.decided",
       {
@@ -576,6 +602,7 @@ export class Runtime {
       // 依次执行时，前一个工具执行期间被中断，后面的不再启动
       signal.throwIfAborted();
       const sessionId = this.#state.sessionId;
+      let raw: Block[] | string;
       let content: Block[];
       let isError: boolean;
       let child: ChildRef | undefined;
@@ -588,21 +615,31 @@ export class Runtime {
           parent: { sessionId, eventId: c.decidedAt! },
           progress: (update) => this.#notify({ type: "tool-progress", toolUseId: c.toolUseId, name: c.name, update }),
         });
-        content = typeof r.content === "string" ? [{ kind: "text", text: r.content, origin, trust: "untrusted" }] : r.content;
+        raw = r.content;
         isError = r.isError ?? false;
         child = r.child;
       } catch (err) {
         if (signal.aborted) throw err;
         const text = err instanceof Error ? err.message : String(err);
-        content = [{ kind: "text", text, origin, trust: "untrusted" }];
+        raw = [{ kind: "text", text, origin, trust: "untrusted" }];
         isError = true;
       }
+      // 工具结果默认是 untrusted（第六章），来源就是这个工具（I-8）。工具不能把自己的输出记成模型的：
+      // 写进日志后 I-6 的检查会把它当成被改过的模型块，会话再也无法继续。
+      // 不在上面的 try 里：内容根本不是块的，是工具违反了契约，本轮出错（内核不替工具写给模型看的说明，I-1）
+      content = typeof raw === "string" ? [{ kind: "text", text: raw, origin, trust: "untrusted" }] : withDefaults(raw, origin);
       // 工具的输出拷贝一次再交给 hook 冻结：工具自己可能还留着引用
-      const out = await this.#transform("tool.after", {
-        call: { toolUseId: c.toolUseId, name: c.name, input: c.input },
-        content: structuredClone(content),
-        isError,
-      });
+      const out = await this.#transform(
+        "tool.after",
+        {
+          call: { toolUseId: c.toolUseId, name: c.name, input: c.input },
+          content: structuredClone(content),
+          isError,
+        },
+        (o) => {
+          if (!Array.isArray(o.content) || !o.content.every((b) => attributed(b) && b.origin.by !== "model")) throw new UnattributedContent("tool result block");
+        },
+      );
       if (child && !(await resolves(this.#store, child.sessionId, (e) => e.seq === child.seq))) {
         throw new UnresolvedRef(`child ${child.sessionId}@${child.seq}`);
       }
@@ -632,20 +669,28 @@ export class Runtime {
 
   // ---------- 写入（单写者队列，I-10） ----------
 
-  #commit<T extends CoreEventType>(type: T, data: EventDataMap[T], origin: Origin, depth = 0): Promise<void> {
-    return this.#append(type, data, origin, depth);
+  #commit<T extends CoreEventType>(type: T, data: EventDataMap[T], origin: Origin, depth = 0, chain?: Cascade): Promise<void> {
+    return this.#append(type, data, origin, depth, undefined, chain);
   }
 
   /**
    * depth：这个事件是 event observe 写入链上的第几层，0 表示不是由 event observe 写入的。
-   * when：轮到它写入时状态还满足才写，否则什么都不做（排在它前面的事件可能已经改了阶段）
+   * when：轮到它写入时状态还满足才写，否则什么都不做（排在它前面的事件可能已经改了阶段）。
+   * chain：depth > 0 时它所在的写入链；depth 为 0 的事件开始一条新链
    */
-  #append(type: string, data: unknown, origin: Origin, depth = 0, when?: (s: State) => boolean): Promise<void> {
-    return this.#write(type, data, origin, depth, when).then(() => {});
+  #append(type: string, data: unknown, origin: Origin, depth = 0, when?: (s: State) => boolean, chain?: Cascade): Promise<void> {
+    return this.#write(type, data, origin, depth, when, chain).then(() => {});
   }
 
   /** 同 #append；observed 是这个事件直接触发的 event observe（没有写入或没有分发时没有） */
-  #write(type: string, data: unknown, origin: Origin, depth = 0, when?: (s: State) => boolean): Promise<{ observed?: Promise<void> }> {
+  #write(
+    type: string,
+    data: unknown,
+    origin: Origin,
+    depth = 0,
+    when?: (s: State) => boolean,
+    chain: Cascade = { count: 0 },
+  ): Promise<{ observed?: Promise<void> }> {
     // 调用时立即拷贝：工具、provider、插件可能还留着 data 的引用，之后再改不能影响日志和状态（I-5）
     data = structuredClone(data);
     const run = async (): Promise<{ observed?: Promise<void> }> => {
@@ -668,9 +713,9 @@ export class Runtime {
       this.#notify({ type: "event", event: structuredClone(event) });
       // event observe 的写入会再触发 event observe。链条过长（例如插件对每个事件都写一条）时不再分发，
       // 否则 #settle 永远等不完
-      if (depth > 0) this.#cascade++;
-      if (depth < MAX_EVENT_DEPTH && this.#cascade <= MAX_CASCADE_EVENTS) {
-        return { observed: this.#hooks.observe("event", event, this.#ctxAt(depth + 1)) };
+      if (depth > 0) chain.count++;
+      if (depth < MAX_EVENT_DEPTH && chain.count <= MAX_CASCADE_EVENTS) {
+        return { observed: this.#hooks.observe("event", event, this.#ctxAt(depth + 1, chain)) };
       }
       if (!this.#cascadeWarned) {
         this.#cascadeWarned = true;
@@ -690,8 +735,8 @@ export class Runtime {
 
   #hookCtx: HookContextFor = (plugin) => this.#ctxAt(0)(plugin);
 
-  /** hook 上下文，写入的事件记为第 depth 层（见 #append） */
-  #ctxAt(depth: number): HookContextFor {
+  /** hook 上下文，写入的事件记为第 depth 层、属于写入链 chain（见 #append）；depth 为 0 时每次写入各开一条链 */
+  #ctxAt(depth: number, chain?: Cascade): HookContextFor {
     return (plugin) => {
       const origin: Origin = { by: "plugin", id: plugin };
       // 写日志的能力必须在 needs 中声明（8.2）
@@ -702,8 +747,8 @@ export class Runtime {
         signal: this.#abort.signal,
         derived: deepFreeze(this.#state.derived),
         record: (key, value) =>
-          declared("log:record").then(() => this.#commit("derived.recorded", { key, value }, origin, depth)),
-        emit: (type, data) => declared("log:emit").then(() => this.#append(`${plugin}/${type}`, data, origin, depth)),
+          declared("log:record").then(() => this.#commit("derived.recorded", { key, value }, origin, depth, chain)),
+        emit: (type, data) => declared("log:emit").then(() => this.#append(`${plugin}/${type}`, data, origin, depth, undefined, chain)),
       };
     };
   }
@@ -824,6 +869,46 @@ function canonical(v: unknown): string {
     return `{${keys.map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",")}}`;
   }
   return JSON.stringify(v) ?? "null";
+}
+
+const ORIGINS = new Set(["user", "model", "tool", "plugin", "runtime", "host"]);
+
+function isOrigin(o: unknown): o is Origin {
+  return o !== null && typeof o === "object" && ORIGINS.has((o as { by?: unknown }).by as string);
+}
+
+function isTrust(t: unknown): boolean {
+  return t === "trusted" || t === "untrusted";
+}
+
+/** 块（以及 tool_result 里的块）标明了来源和信任级别（I-8） */
+function attributed(b: unknown): b is Block {
+  if (b === null || typeof b !== "object") return false;
+  const x = b as Block;
+  if (!isOrigin(x.origin) || !isTrust(x.trust)) return false;
+  return x.kind !== "tool_result" || (Array.isArray(x.content) && x.content.every(attributed));
+}
+
+function segmentOk(seg: unknown): boolean {
+  if (seg === null || typeof seg !== "object") return false;
+  const x = seg as SystemSegment;
+  return typeof x.text === "string" && (x.stability === "stable" || x.stability === "volatile") && isOrigin(x.origin) && isTrust(x.trust);
+}
+
+/**
+ * 工具返回的块：没有信任级别的按工具结果的默认补成 untrusted（第六章）；没有来源、来源不合法或者冒充模型的，来源记为这个工具（I-8）。
+ * 已经标好的原样保留（工具可以把自己读到的用户内容等标成别的来源）
+ */
+function withDefaults(blocks: Block[], origin: Origin): Block[] {
+  if (!Array.isArray(blocks)) throw new TypeError("tool result content must be a string or an array of blocks");
+  return blocks.map((b) => {
+    if (b === null || typeof b !== "object") throw new TypeError("tool result content must be a string or an array of blocks");
+    const fixed = { ...b } as Block;
+    if (!isOrigin(fixed.origin) || fixed.origin.by === "model") fixed.origin = origin;
+    if (!isTrust(fixed.trust)) fixed.trust = "untrusted";
+    if (fixed.kind === "tool_result") fixed.content = withDefaults(fixed.content, origin);
+    return fixed;
+  });
 }
 
 function cacheOrderBroken(system: SystemSegment[]): boolean {

@@ -270,7 +270,13 @@ export function compactor(opts: CompactorOptions): Compactor {
     }
 
     const cut = cutPoint(messages, from, keep);
-    if (cut === undefined) return done(current);
+    if (cut === undefined) {
+      // 没有能压缩的部分（对话还太短）：/compact 的请求到此为止，不留到之后某次请求时自己总结
+      forced = false;
+      focus = undefined;
+      overflowed = false;
+      return done(current);
+    }
 
     if (!forced) {
       const trimmed = await tryTrim(cut, (saved) => tokens - saved <= threshold * TRIM_TARGET);

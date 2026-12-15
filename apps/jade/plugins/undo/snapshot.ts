@@ -33,6 +33,11 @@ export interface Snapshot {
   /** 拍 tree、after 时项目仓库的 HEAD：这一轮切了分支（git checkout 另一个分支）时，换分支带来的变化不算改动（between） */
   head?: string;
   headAfter?: string;
+  /**
+   * 拍 tree 时有文件没加进去（被别的程序锁着、读不了）：那些文件（仓库里的相对路径）；分不出是哪些时为 true。
+   * 它们不在 tree 里，之后看起来像是新出现的，撤销时不能当成这一轮新建的删掉
+   */
+  unsure?: string[] | true;
 }
 
 /** 快照之后变了的一个文件。added：之后新出现的（撤销时删掉）；其余的恢复成快照里的内容 */
@@ -102,6 +107,8 @@ export class Snapshots {
   readonly #shadows: string;
   /** 影子仓库准备好之后的 git 环境；不在 git 仓库里（或没有 git）时 undefined */
   #ready: Promise<Ready | undefined> | undefined;
+  /** 这个进程拍的、有文件没加进去的 tree → 那些文件（save 时记进快照，见 Snapshot.unsure） */
+  readonly #unsure = new Map<string, string[] | true>();
 
   /** dir：这个会话的快照目录；cwd：会话的工作目录；shadows：放共用影子仓库的目录 */
   constructor(dir: string, cwd: string, shadows: string) {
@@ -188,10 +195,18 @@ export class Snapshots {
       this.#ready = undefined;
       return this.#take(false);
     }
-    await git(["add", "-A", "--ignore-errors", "."], { cwd: r.root, env: r.env }).catch(() => {
-      // 有的文件加不进去（被别的程序锁着、嵌套的仓库）：其余的照样拍
-    });
+    // 有的文件加不进去（被别的程序锁着、嵌套的仓库）：其余的照样拍，记下哪些没加进去（退出码 1）。
+    // 整个加不了（index.lock 还在之类，退出码 128）时暂存区还是之前的样子，拍出来的不是现在的工作区：不拍
+    let unsure: string[] | true | undefined;
+    try {
+      await git(["add", "-A", "--ignore-errors", "."], { cwd: r.root, env: r.env });
+    } catch (err) {
+      const e = err as { code?: unknown; stderr?: string };
+      if (e.code !== 1) throw err;
+      unsure = unindexed(e.stderr ?? "");
+    }
     const tree = (await git(["write-tree"], { cwd: r.root, env: r.env })).trim();
+    if (unsure !== undefined && (unsure === true || unsure.length > 0)) this.#unsure.set(tree, unsure);
     // 留一份给这个项目之后开的会话
     if (r.seed) await copyIndex(r.env.GIT_INDEX_FILE!, r.seed).catch(() => {});
     return tree;
@@ -202,15 +217,20 @@ export class Snapshots {
    * 有 after 时是 tree 到 after 之间变了的文件，工作区现在和 after 不一样的算之后改过；
    * 没有时（旧记录、进程中途退出）是 tree 到现在变了的文件，分不出哪些是之后改的
    */
-  changes(snap: Pick<Snapshot, "tree" | "after">): Promise<{ changes: Change[]; conflicts: Set<string> }> {
+  changes(snap: Pick<Snapshot, "tree" | "after" | "unsure">): Promise<{ changes: Change[]; conflicts: Set<string>; kept: string[] }> {
     return this.#serial(async () => {
       const r = await this.#prepare();
       const now = await this.#take();
-      if (!r || !now) return { changes: [], conflicts: new Set<string>() };
+      if (!r || !now) return { changes: [], conflicts: new Set<string>(), kept: [] };
       const end = snap.after ?? now;
-      const changes = await this.#diff(r, snap.tree, end);
+      const all = await this.#diff(r, snap.tree, end);
+      // 拍 tree 时没加进去的文件看起来像新出现的：可能本来就在，不删（撤销绝不删掉不确定是这一轮建的文件）
+      const unsure = snap.unsure ?? this.#unsure.get(snap.tree);
+      const doubt = (c: Change) => c.added && unsure !== undefined && (unsure === true || unsure.includes(path.relative(r.root, c.path).split(path.sep).join("/")));
+      const kept = all.filter(doubt).map((c) => c.path);
+      const changes = all.filter((c) => !doubt(c));
       const later = new Set((await this.#diff(r, end, now)).map((c) => c.path));
-      return { changes, conflicts: new Set(changes.map((c) => c.path).filter((p) => later.has(p))) };
+      return { changes, conflicts: new Set(changes.map((c) => c.path).filter((p) => later.has(p))), kept };
     });
   }
 
@@ -327,7 +347,9 @@ export class Snapshots {
   }
 
   save(snapshot: Snapshot): Promise<void> {
-    return this.#serial(async () => this.#write([snapshot, ...(await this.#list())]));
+    const unsure = snapshot.unsure ?? this.#unsure.get(snapshot.tree);
+    const saved = unsure === undefined ? snapshot : { ...snapshot, unsure };
+    return this.#serial(async () => this.#write([saved, ...(await this.#list())]));
   }
 
   /** 给这张快照补上结束时的 tree（现在工作区的样子） */
@@ -435,9 +457,27 @@ async function packShadow(gitDir: string): Promise<void> {
   await git(["prune-packed", "-q"], { cwd: gitDir, env });
 }
 
+/**
+ * git add --ignore-errors 说没加进去的文件（仓库里的相对路径）；有认不出的错误时 true（分不出是哪些）。
+ * 没有提交的嵌套仓库每次都加不进去，也从来不在快照里，不算
+ */
+export function unindexed(stderr: string): string[] | true {
+  const out: string[] = [];
+  for (const line of stderr.split(/\r?\n/)) {
+    if (!line.startsWith("error: ") && !line.startsWith("fatal: ")) continue;
+    const m = /^error: unable to index file '(.*)'$/.exec(line) ?? /^error: open\("(.*)"\): /.exec(line);
+    if (m) {
+      if (!out.includes(m[1]!)) out.push(m[1]!);
+    } else if (!/^error: '.*' does not have a commit checked out$/.test(line)) return true;
+  }
+  return out;
+}
+
 function git(args: string[], opts: { cwd: string; env?: NodeJS.ProcessEnv; input?: string }): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = execFile("git", args, { cwd: opts.cwd, env: opts.env, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
+    const child = execFile("git", args, { cwd: opts.cwd, env: opts.env, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) =>
+      err ? reject(Object.assign(err, { stderr: String(stderr ?? "") })) : resolve(stdout),
+    );
     if (opts.input !== undefined) child.stdin?.end(opts.input);
   });
 }

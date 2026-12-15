@@ -6,7 +6,7 @@ import type { Block, Message, ToolResult } from "uncarved";
 import { blind, hitNote, HIDDEN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, parseHit, parseOcr, parseSound, parseWindows, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
 import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
-import { virtualKey } from "../plugins/computer/windows.ts";
+import { CSHARP, virtualKey } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
 import { describeSteps } from "../plugins/computer/delegate.ts";
 import { gnomeExtension, LINUX_SOURCE, WAYLAND_SOURCE } from "../plugins/computer/linux.ts";
@@ -1187,6 +1187,28 @@ describe("platforms", () => {
     }
   });
 
+  test("the Windows helper waits for the user before every step that moves the mouse or types, and checks again while typing", () => {
+    const guarded = /if \((a\[0\] == "\w+"(?: \|\| )?)+\) \{\n\s+string busy = WaitForUser\(\);/.exec(CSHARP)?.[0] ?? "";
+    for (const c of ["activate", "click", "move", "drag", "scroll", "scrollto", "type", "key", "keydown"]) expect(guarded).toContain(`"${c}"`);
+    // reveal 只在退回滚轮时动鼠标：在那之前等
+    const reveal = CSHARP.slice(CSHARP.indexOf("static string Reveal("), CSHARP.indexOf("static AutomationElement FindInLists("));
+    expect(reveal.indexOf("WaitForUser()")).toBeGreaterThan(-1);
+    expect(reveal.indexOf("WaitForUser()")).toBeLessThan(reveal.indexOf("CursorTo(wx, wy)"));
+    const type = CSHARP.slice(CSHARP.indexOf('case "type": {'), CSHARP.indexOf('case "key": {'));
+    expect(type.match(/UserSince\(typeFrom\)/g)).toHaveLength(3);
+    // 钩子没装上、被摘掉时退回 GetLastInputInfo
+    expect(CSHARP).toContain("if (now - LastUser() >= USER_QUIET_MS) return null;");
+  });
+
+  test("the Windows helper's C# compiles", () => {
+    if (process.platform !== "win32" || !Bun.which("powershell")) return;
+    // 只编译（Add-Type），不调用任何方法：不碰键鼠
+    const ps = "$cs = [Console]::In.ReadToEnd(); Add-Type -ReferencedAssemblies System.Drawing,UIAutomationClient,UIAutomationTypes,WindowsBase -TypeDefinition $cs; 'ok'";
+    const r = Bun.spawnSync(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], { stdin: Buffer.from(CSHARP) });
+    expect(r.stderr.toString()).toBe("");
+    expect(r.stdout.toString().trim()).toBe("ok");
+  }, 120_000);
+
   test("the GNOME Shell extension is an ES module from GNOME 45 and uses imports before", () => {
     const esm = gnomeExtension(46);
     expect(esm["extension.js"]).toContain('import Gio from "gi://Gio";');
@@ -1318,6 +1340,23 @@ return out.join(",");`,
     const { calls, run } = setup({ stopOnType: true, elements: FORM });
     const r = await run({ code: `await act({ action: "type", text: "a" }); await act({ action: "type", text: "b" });` });
     expect(r.isError).toBe(true);
+    expect(firstText(r)).toContain("The user stopped computer use");
+    expect(calls.filter((c) => c.startsWith("type"))).toEqual([]);
+  });
+
+  test("after the emergency stop, the acts a script started together are not done once the mouse leaves the corner", async () => {
+    const { calls, driver } = fakeDriver({ elements: FORM });
+    let stops = 0;
+    const type = driver.type.bind(driver);
+    // 只有第一次在角上：之后用户把鼠标挪开了
+    driver.type = async (...a: Parameters<Driver["type"]>) => {
+      if (!stops++) throw new StoppedError("stopped");
+      return type(...a);
+    };
+    const tool = computerTool({ driver: () => driver });
+    const r = await tool.execute({ code: `await Promise.all([act({ action: "type", text: "a" }), act({ action: "type", text: "b" }), act({ action: "type", text: "c" })]);` }, { signal: new AbortController().signal } as never);
+    await new Promise((res) => setTimeout(res, 50));
+    tool.close();
     expect(firstText(r)).toContain("The user stopped computer use");
     expect(calls.filter((c) => c.startsWith("type"))).toEqual([]);
   });

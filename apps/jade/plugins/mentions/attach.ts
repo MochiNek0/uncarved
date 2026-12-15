@@ -3,7 +3,7 @@
 // 旧 jade 用 read_file / list_dir 工具本身读取，读到的文件算作"读过"；jade/fs 的工具是它会话里的私有对象，
 // 别的插件拿不到，所以这里自己读，格式和 read_file、list_dir 返回的一样（带行号）。
 
-import { readdir, readFile, stat } from "node:fs/promises";
+import { open, readdir, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Pdf } from "@uncarved/jade-api/services";
@@ -18,6 +18,36 @@ const MAX_READ_CHARS = 100_000;
 const MAX_IMAGE_BYTES = 5_000_000;
 /** 没有 pdf@1 时整个 PDF 作为 document 块附上的上限 */
 const MAX_PDF_BYTES = 10_000_000;
+/** 文本文件的上限，同 read_file */
+const MAX_TEXT_BYTES = 32 * 1024 * 1024;
+
+/**
+ * 读一个普通文件，最多 max 字节，每读一块看一次 signal（Esc 能停下，I-9）。超过 max 时返回读到的字节数（不再往下读）。
+ * 不是普通文件（FIFO、设备、套接字）的要先挡掉：打开 FIFO 会一直等，/dev/zero 读不完
+ */
+export async function readCapped(full: string, max: number, signal?: AbortSignal): Promise<Buffer | { over: number }> {
+  signal?.throwIfAborted();
+  const fh = await open(full, "r");
+  try {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunk = Buffer.allocUnsafe(1 << 20);
+    while (true) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await fh.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > max) return { over: total };
+      chunks.push(Buffer.from(chunk.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+/** FIFO、设备、套接字之类：同 read_file，不附上 */
+export const notRegular = (shown: string) => `${shown} is not a regular file (a pipe, device or socket) and cannot be read`;
 /** 一条消息最多附上几个引用 */
 const MAX_MENTIONS = 20;
 const IMAGE_TYPES: Record<string, string> = {
@@ -78,6 +108,10 @@ export async function attachMentions(
     const shown = display(opts.cwd, full);
     try {
       const dir = info.isDirectory();
+      if (!dir && !info.isFile()) {
+        out.failed.push({ path: shown, reason: notRegular(shown) });
+        continue;
+      }
       const content = dir ? await listDir(full) : await readAny(full, shown, info.size);
       if (typeof content === "object" && "error" in content) {
         out.failed.push({ path: shown, reason: content.error });
@@ -101,23 +135,27 @@ export async function attachMentions(
     const ext = path.extname(full).toLowerCase();
     const mediaType = IMAGE_TYPES[ext];
     if (mediaType) {
-      if (size > MAX_IMAGE_BYTES) return { error: `image is ${size} bytes; at most ${MAX_IMAGE_BYTES} can be attached` };
-      const data = (await readFile(full)).toString("base64");
+      const buf = size > MAX_IMAGE_BYTES ? { over: size } : await readCapped(full, MAX_IMAGE_BYTES, opts.signal);
+      if (!Buffer.isBuffer(buf)) return { error: `image is ${buf.over} bytes; at most ${MAX_IMAGE_BYTES} can be attached` };
+      const data = buf.toString("base64");
       return { block: { kind: "image", source: { type: "base64", media_type: mediaType, data }, origin, trust: "untrusted" } };
     }
     if (ext === ".pdf") {
       const pdf = opts.pdf;
       const max = pdf?.service.maxBytes ?? MAX_PDF_BYTES;
-      if (size > max) return { error: `PDF is ${size} bytes; at most ${max} can be attached` };
+      const bytes = size > max ? { over: size } : await readCapped(full, max, opts.signal);
+      if (!Buffer.isBuffer(bytes)) return { error: `PDF is ${bytes.over} bytes; at most ${max} can be attached` };
       if (!pdf) {
-        const data = (await readFile(full)).toString("base64");
+        const data = bytes.toString("base64");
         return { block: { kind: "document", source: { type: "base64", media_type: "application/pdf", data }, origin, trust: "untrusted" } };
       }
-      const read = await pdf.service.read(await readFile(full), { name: shown, origin, session: pdf.session, ...(pdf.model ? { model: pdf.model } : {}) });
+      const read = await pdf.service.read(bytes, { name: shown, origin, session: pdf.session, ...(opts.signal ? { signal: opts.signal } : {}), ...(pdf.model ? { model: pdf.model } : {}) });
       if (read.isError) return { error: read.content as string };
       return typeof read.content === "string" ? read.content : { blocks: read.content };
     }
-    const buf = await readFile(full);
+    const read = size > MAX_TEXT_BYTES ? { over: size } : await readCapped(full, MAX_TEXT_BYTES, opts.signal);
+    if (!Buffer.isBuffer(read)) return { error: `${shown} is over ${MAX_TEXT_BYTES} bytes; ask jade to look at part of it instead` };
+    const buf = read;
     if (buf.subarray(0, 8000).includes(0)) return { error: `${shown} is a binary file (${buf.length} bytes) and cannot be shown as text` };
     return numbered(buf.toString("utf8"));
   }

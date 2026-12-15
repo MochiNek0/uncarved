@@ -49,13 +49,30 @@ export function isRemote(spec: object): spec is RemoteHookSpec {
   return (spec as { remote?: unknown }).remote === true;
 }
 
+/**
+ * hook 超时的上限：48 小时。超时不得关闭（5.1、5.5 第 3 款），而一个大得离谱的数（例如 1e15）和关闭没有区别
+ * （定时器最多 2^31-1 毫秒，约 24.8 天，再大的数会被截到这里）。人工确认类的关卡最长等一天左右（例如 jade/budget 的 24 小时加 1 分钟），
+ * 48 小时给它们留出余量
+ */
+export const MAX_HOOK_TIMEOUT_MS = 48 * 60 * 60 * 1000;
+
+/** 超时设置的检查（5.1）：不给时用默认值；给了必须是正的有限数，且不超过 MAX_HOOK_TIMEOUT_MS */
+export function checkTimeout(point: string, timeoutMs: number | undefined): string | undefined {
+  if (timeoutMs === undefined) return undefined;
+  if (!(typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0)) return `${point}: timeoutMs must be a positive finite number`;
+  if (timeoutMs > MAX_HOOK_TIMEOUT_MS) return `${point}: timeoutMs must not exceed ${MAX_HOOK_TIMEOUT_MS} ms`;
+  return undefined;
+}
+
 /** 注册前检查，返回问题描述；没有问题返回 undefined */
 export function checkRemoteHook(spec: RemoteHookSpec): string | undefined {
   const point = POINTS[spec.point];
   if (!point) return `unknown extension point ${JSON.stringify(spec.point)}`;
   if (spec.kind !== point.kind) return `${spec.point} is a ${point.kind} point, not ${spec.kind}`;
   if ((spec as { optional?: unknown }).optional) return `${spec.point}: out-of-process hooks cannot be optional`;
-  if (!(Number.isFinite(spec.timeoutMs) && spec.timeoutMs > 0)) return `${spec.point}: timeoutMs must be a positive finite number`;
+  // 进程外 hook 必须自己给出超时
+  const timeout = checkTimeout(spec.point, spec.timeoutMs ?? NaN);
+  if (timeout) return timeout;
   const strings = (a: unknown) => Array.isArray(a) && a.every((f) => typeof f === "string");
   if (!strings(spec.reads) || !strings(spec.writes)) return `${spec.point}: reads and writes must be arrays of field names`;
   const badRead = spec.reads.find((f) => f !== "derived" && !point.reads.includes(f));

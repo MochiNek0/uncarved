@@ -35,6 +35,11 @@ export interface SessionState {
   usage: UsageInfo;
   /** 这个会话用的模型（session/open 的 model，之后跟着带 session 的 model 通知）；没有时看工作区的默认 */
   model?: ModelInfo;
+  /**
+   * 这个会话记着的模型已经不在保存的模型里了（jade 发来带 session、不带 model 的 model 通知，或者 session/open 没给 model）：
+   * 它的请求会失败，界面显示"模型不在了"，不拿工作区的默认顶替
+   */
+  modelMissing?: boolean;
   /** 输入框上方：插件 → 它的一块 */
   panels: Record<string, Text>;
   /** 有对话框在等回答 */
@@ -387,6 +392,22 @@ export function applySession(s: SessionState, method: string, p: Record<string, 
   }
 }
 
+/** session/open、session/replaced 给的模型：没给而工作区有默认模型时是会话记着的模型不在了（jade 不拿默认顶替） */
+export const modelFields = (model: ModelInfo | undefined, w: WorkspaceState | undefined): Pick<SessionState, "model" | "modelMissing"> =>
+  model ? { model } : w?.model ? { modelMissing: true } : {};
+
+/**
+ * 界面上显示的一个会话的模型：它自己的；子 Agent 的对话（watch）用打开它的会话的（子 Agent 用父会话那一轮的模型）；
+ * 不知道会话的模型时用工作区的默认。missing：会话记着的模型不在了，不显示默认
+ */
+export function modelOf(a: AppState, session: string | undefined, ws: string): { model?: ModelInfo; missing?: true } {
+  let s = session === undefined ? undefined : a.sessions[session];
+  for (let i = 0; s?.watch && i < 10; i++) s = a.sessions[s.watch.parent];
+  if (s?.modelMissing) return { missing: true };
+  const model = s?.model ?? a.workspaces[ws]?.model;
+  return model ? { model } : {};
+}
+
 /** 一个会话从窗口里去掉：连同从它打开的子 Agent 的对话、它的审阅；正看着的换成"没有会话" */
 export function dropSession(app: AppState, id: string): void {
   for (const s of Object.values(app.sessions)) if (s.watch?.parent === id) dropSession(app, s.id);
@@ -425,8 +446,10 @@ export function apply(app: AppState, ws: string, method: string, params: unknown
     case "model": {
       // 带 session 的是那个会话用的模型，不带的是这个工作区新会话的默认
       const s = typeof p.session === "string" ? app.sessions[p.session] : undefined;
-      if (s) s.model = p.model as ModelInfo | undefined;
-      else if (w && p.session === undefined) w.model = p.model as ModelInfo | undefined;
+      if (s) {
+        s.model = p.model as ModelInfo | undefined;
+        s.modelMissing = p.model === undefined ? true : undefined;
+      } else if (w && p.session === undefined) w.model = p.model as ModelInfo | undefined;
       return;
     }
     case "mode":
@@ -458,12 +481,13 @@ export function apply(app: AppState, ws: string, method: string, params: unknown
       delete app.jobs[`${ws}#${p.job as number}`];
       return;
     case "session/replaced": {
-      // /clear、/resume、/rewind：标签页里换了会话
+      // /clear、/resume、/rewind：标签页里换了会话。新会话的对话由外壳接着取（app.ts 的 session/replaced），这之前是"加载中"；
+      // 它用自己的模型（恢复的是它原来用的）
       const old = p.session as string;
-      const next = p.next as { session: string; title?: string };
+      const next = p.next as { session: string; title?: string; model?: ModelInfo };
       const current = app.current === old;
       dropSession(app, old);
-      app.sessions[next.session] = emptySession(next.session, ws, next.title);
+      app.sessions[next.session] = { ...emptySession(next.session, ws, next.title), loading: true, ...modelFields(next.model, w) };
       if (current) app.current = next.session;
       return;
     }

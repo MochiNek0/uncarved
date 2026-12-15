@@ -94,6 +94,7 @@ const FAKE_UI = `export default { process(ctx) {
     input: async (r) => { g().inputsAsked.push(r.title); return g().inputs.shift(); },
     session: ({ plugin }) => ({
       status: (t) => { if (plugin === "jade/models") g().statuses.push(t); },
+      draft: { text: () => "", insert: () => {}, set: () => {}, hint: () => {} },
       dispose() {},
     }),
   });
@@ -130,11 +131,12 @@ afterEach(async () => {
   for (const d of tmp.splice(0)) await rm(d, { recursive: true, force: true });
 });
 
-async function setup(env: string = ENV_A, keep: string[] = []) {
+async function setup(env: string = ENV_A, keep: string[] = [], config?: object) {
   const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-model-")));
   const cwd = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-model-cwd-")));
   tmp.push(home, cwd);
   await writeFile(path.join(home, ".env"), env);
+  if (config) await writeFile(path.join(home, "config.json"), JSON.stringify(config));
   await writeFile(path.join(home, "models.json"), JSON.stringify(SERVICES));
   const plugin = async (name: string, manifest: object, code: string) => {
     const dir = path.join(home, "plugins", name);
@@ -1115,6 +1117,71 @@ describe("each session uses its own model", () => {
       await command.run("", ctx);
       expect(models.current(s.id)!.model).toBe("m2");
       expect(await readEnvFile(home)).toContain("OPENAI_COMPAT_MODEL=m2");
+      await other.close();
+    } finally {
+      await host.close();
+    }
+  }, 20_000);
+
+  test("a model written only in .env stays usable for its sessions after another session picks a model in the desktop picker", async () => {
+    const { home, host, models } = await setup("JADE_PROVIDER=openai-compat\nOPENAI_COMPAT_BASE_URL=https://c.example/v1\nOPENAI_COMPAT_MODEL=m3\nOPENAI_COMPAT_API_KEY=kc\n");
+    respond = () => sse({ content: "ok" }, "stop");
+    try {
+      const one = await host.sessions.start!();
+      const two = await host.sessions.start!();
+      await models.choose!(B, "m2", two.id);
+      expect(models.current(one.id)?.model).toBe("m3");
+      await one.send(hi);
+      expect(sent()).toEqual(["c.example m3"]);
+      const saved = JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as { services: { models: { name: string }[] }[] };
+      expect(saved.services.flatMap((s) => s.models.map((m) => m.name))).toContain("m3");
+      await Promise.all([one.close(), two.close()]);
+    } finally {
+      await host.close();
+    }
+  }, 20_000);
+
+  test("during a turn, models@1 with the session describes and sends to the turn's model, not one picked mid-turn; the picker is told when the turn ends", async () => {
+    const { host, models } = await setup();
+    let s: Awaited<ReturnType<typeof host.sessions.open>> | undefined;
+    let n = 0;
+    const during: string[] = [];
+    respond = async (url) => {
+      if (!url.endsWith("/chat/completions")) return new Response("not found", { status: 404 });
+      if (++n === 1) {
+        await models.choose!(B, "m2", s!.id);
+        during.push(models.current(s!.id)!.model);
+        // 例如压缩的总结：给的是会话
+        await models.complete({ system: [], messages: [], tools: [] }, { signal: new AbortController().signal, session: s!.id, retries: 0 });
+      }
+      return sse({ content: "ok" }, "stop");
+    };
+    try {
+      s = await host.sessions.open();
+      let told = 0;
+      models.subscribe!(() => void (told += 1));
+      await s.send(hi);
+      expect(during).toEqual(["m1"]);
+      expect(sent()).toEqual(["a.example m1", "a.example m1"]);
+      // 这一轮结束：会话改用选的那个，前端被告知
+      expect(models.current(s.id)!.model).toBe("m2");
+      expect(told).toBeGreaterThanOrEqual(2);
+    } finally {
+      await host.close();
+    }
+  }, 20_000);
+
+  test("suggest predicts with the session's model, not the default for new sessions", async () => {
+    const { host, models } = await setup(ENV_A, ["suggest"], { "jade/suggest": { enabled: true } });
+    respond = () => sse({ content: "ok" }, "stop");
+    try {
+      const one = await host.sessions.open();
+      const other = await host.sessions.start!();
+      await models.choose!(B, "m2", one.id);
+      await models.choose!(A, "m1", other.id);
+      await one.send(hi);
+      for (let i = 0; i < 200 && sent().length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+      expect(sent()).toEqual(["b.example m2", "b.example m2"]);
       await other.close();
     } finally {
       await host.close();

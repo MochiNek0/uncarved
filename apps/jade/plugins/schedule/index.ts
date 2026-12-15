@@ -8,7 +8,7 @@ import type { Tool, UserInput } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
 import type { Commands } from "@uncarved/jade-api/services";
 import { parseCron } from "./cron.ts";
-import { claimDue, nextAt, sameDir, ScheduleStore, type Task } from "./store.ts";
+import { claimDue, nextAt, sameDir, ScheduleStore, type Task, unclaim } from "./store.ts";
 
 const ID = "jade/schedule";
 const TITLE_CHARS = 120;
@@ -266,7 +266,7 @@ export default definePlugin({
       if (ctx.signal.aborted) return;
       let due: Task[];
       try {
-        due = await claimDue(store, ctx.cwd, ctx.session.id, new Date(), running);
+        due = await claimDue(store, ctx.cwd, ctx.session.id, new Date(), running, ctx.signal);
       } catch (e) {
         if (ctx.signal.aborted) return;
         if (!warned) ui.notify(`schedule: ${err(e)}`, "warning");
@@ -274,8 +274,9 @@ export default definePlugin({
         return;
       }
       warned = false;
-      for (const t of due) {
-        if (ctx.signal.aborted) return;
+      for (const [i, t] of due.entries()) {
+        // 认领之后会话离开了：没发出去的放回去，留给下一个会话
+        if (ctx.signal.aborted) return void unclaim(store, due.slice(i)).catch(() => {});
         running.add(t.id);
         ui.notify(`[scheduled task "${t.title}" (${t.id})]`);
         ctx.session

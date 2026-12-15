@@ -139,6 +139,89 @@ describe("web_fetch", () => {
     for (const h of ["example.com", "8.8.8.8", "172.32.0.1", "2606:4700::1111"]) expect(isPrivateHost(h)).toBe(false);
   });
 
+  // URL 会把 IPv6 里的 IPv4 写法规范成十六进制（[::ffff:127.0.0.1] → [::ffff:7f00:1]），检查要认这种写法和别的内嵌 IPv4 的地址
+  test("private host detection sees IPv4 inside IPv6 after URL normalization", () => {
+    const host = (u: string) => new URL(u).hostname;
+    expect(host("http://[::ffff:127.0.0.1]/")).toBe("[::ffff:7f00:1]");
+    for (const h of [
+      host("http://[::ffff:127.0.0.1]/"),
+      host("http://[::ffff:10.0.0.1]/"),
+      host("http://[::127.0.0.1]/"),
+      host("http://[64:ff9b::127.0.0.1]/"),
+      host("http://[64:ff9b::a9fe:a9fe]/"),
+      "[64:ff9b:1::1]",
+      "[2002:7f00:1::]",
+      "[fe80::1]",
+      "[fec0::1]",
+      "[ff02::1]",
+      "[::]",
+      "0:0:0:0:0:0:0:1",
+      "::ffff:0:7f00:1",
+      "0.0.0.0",
+      "224.0.0.1",
+      "255.255.255.255",
+      "localhost.",
+      "198.18.0.1",
+    ]) {
+      expect([h, isPrivateHost(h)]).toEqual([h, true]);
+    }
+    for (const h of ["[2606:4700::1111]", host("http://[::ffff:8.8.8.8]/"), host("http://[64:ff9b::8.8.8.8]/"), "[2002:808:808::1]", "1.1.1.1"]) {
+      expect([h, isPrivateHost(h)]).toEqual([h, false]);
+    }
+  });
+
+  test("web_fetch refuses an IPv4-mapped loopback address without sending the request", async () => {
+    const { impl, seen } = fakeFetch({});
+    const { tools } = webTools({ env: {}, fetch: impl, lookup: publicLookup });
+    const r = await exec(tools, "web_fetch", { url: "http://[::ffff:127.0.0.1]:8080/admin" });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("local or private address");
+    expect(seen).toEqual([]);
+  });
+
+  /** 不停地给数据的响应体，记下被读走了多少字节 */
+  const endless = (status: number, headers: Record<string, string> = { "content-type": "text/plain" }) => {
+    const pulled = { bytes: 0 };
+    const chunk = new Uint8Array(64 * 1024).fill(97);
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        pulled.bytes += chunk.length;
+        if (pulled.bytes > 64_000_000) c.close();
+        else c.enqueue(chunk);
+      },
+    });
+    return { response: () => new Response(body, { status, headers }), pulled };
+  };
+
+  test("an error page's body is read only up to a limit", async () => {
+    const big = endless(404);
+    const { impl } = fakeFetch({ "https://example.com/huge404": big.response });
+    const { tools } = webTools({ env: {}, fetch: impl, lookup: publicLookup });
+    const r = await exec(tools, "web_fetch", { url: "https://example.com/huge404" });
+    expect(r.isError).toBe(true);
+    expect(r.text).toStartWith("HTTP 404");
+    expect(big.pulled.bytes).toBeLessThan(1_000_000);
+  });
+
+  test("a search service's error body and page text are read only up to a limit", async () => {
+    const err = endless(500);
+    const ok = endless(200);
+    let calls = 0;
+    const impl = (async (url: string | URL | Request) => {
+      const u = String(url);
+      if (u.startsWith("https://r.jina.ai/")) return calls++ === 0 ? err.response() : ok.response();
+      return new Response("Just a moment", { status: 403 });
+    }) as typeof fetch;
+    const { tools } = webTools({ env: { JINA_API_KEY: "j" }, fetch: impl, lookup: publicLookup });
+    const first = await exec(tools, "web_fetch", { url: "https://example.com/a" });
+    expect(first.text).toContain("jina: Jina reader returned HTTP 500");
+    expect(err.pulled.bytes).toBeLessThan(1_000_000);
+    const second = await exec(tools, "web_fetch", { url: "https://example.com/b" });
+    expect(second.isError).toBe(true);
+    expect(second.text).toContain("larger than");
+    expect(ok.pulled.bytes).toBeLessThan(11_000_000);
+  });
+
   test("fetches directly first and asks a search service only when blocked, failing or thin", async () => {
     const seen: string[] = [];
     const longText = "word ".repeat(100);

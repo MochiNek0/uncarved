@@ -49,7 +49,7 @@ import {
   type ToolMeta,
   type UI,
 } from "./api.ts";
-import { ambient, DISPOSE_TIMEOUT_MS, invoke, Scope, type Owner } from "./membrane.ts";
+import { ambient, DISPOSE_TIMEOUT_MS, invoke, runEffect, Scope, type Owner } from "./membrane.ts";
 import { scopedSecrets } from "./secrets.ts";
 
 /** 核心自己交给内核的插件：兜底关卡 */
@@ -545,6 +545,8 @@ export class Sessions implements SessionManager {
   #current: LiveSession | undefined;
   /** start 开的会话和交出去的句柄 */
   #started = new Map<LiveSession, StartedSession>();
+  /** start 开的、正在离开的会话：小写的 id → 离开完 */
+  #leaving = new Map<string, Promise<void>>();
   #store: LogStore | undefined;
   /** 这个进程开着的会话（包括正在打开的）：清理时不删 */
   #live = new Set<string>();
@@ -597,6 +599,7 @@ export class Sessions implements SessionManager {
   }
 
   async #start(opts: OpenOptions): Promise<StartedSession> {
+    await this.#closed(opts.resume);
     // 同一个会话的日志不能同时挂两个 Runtime
     if (opts.resume !== undefined && (opts.resume === this.#current?.id || this.#isStarted(opts.resume))) {
       throw new Error(`session ${opts.resume} is already open`);
@@ -615,11 +618,17 @@ export class Sessions implements SessionManager {
       subscribe: (fn) => s.subscribe(fn),
       history: () => s.history(),
       tool: (name) => s.tool(name),
-      close: () =>
-        (closing ??= (async () => {
+      // 离开完（detach）才从 #started 去掉：离开期间再 start / open 同一个会话要等它离开完，不能两个 Runtime 同时写一份日志
+      close: () => {
+        if (closing) return closing;
+        const key = s.id.toLowerCase();
+        closing = this.#leave(s).finally(() => {
           this.#started.delete(s);
-          await this.#leave(s);
-        })()),
+          if (this.#leaving.get(key) === closing) this.#leaving.delete(key);
+        });
+        this.#leaving.set(key, closing);
+        return closing;
+      },
     };
     this.#started.set(s, handle);
     return handle;
@@ -667,7 +676,13 @@ export class Sessions implements SessionManager {
     return [...this.#started.keys()].some((s) => s.id === id);
   }
 
+  /** 要恢复的会话是 start 开的、正在离开：等它离开完 */
+  async #closed(id: string | undefined): Promise<void> {
+    if (id !== undefined) await this.#leaving.get(id.toLowerCase())?.catch(() => {});
+  }
+
   async #open(opts: OpenOptions): Promise<Session> {
+    await this.#closed(opts.resume);
     // 同一个会话的日志不能同时挂两个 Runtime：start 开着的不能再成为当前会话
     if (opts.resume !== undefined && this.#isStarted(opts.resume)) throw new Error(`session ${opts.resume} is already open`);
     const s = await this.#build(opts);
@@ -697,8 +712,12 @@ export class Sessions implements SessionManager {
     try {
       // 复制出的会话：先写好日志，再和恢复一样打开。打开失败时留下的日志没人引用，不影响原会话
       if (opts.fork) await copyLog(store, opts.fork.session, opts.fork.before, s.id);
-      // 直接恢复一个子会话（例如按 id）：层数从日志里的 parent 往上数
-      if (opts.resume !== undefined || opts.fork) s.depth = await depthOf(store, s.id);
+      // 子会话（日志里有 parent）不能单独打开：开它的插件给的工具范围、系统提示词、模型只在那时的内存里，
+      // 单独打开它就成了带着全部工具、没有委派说明的顶层会话（I-5）。它的日志只读（history），父会话恢复后需要时开新的子会话
+      if (opts.resume !== undefined || opts.fork) {
+        s.depth = await depthOf(store, s.id);
+        if (s.depth > 0) throw new Error(`session ${opts.resume ?? opts.fork!.session} is a sub-agent's session and cannot be opened on its own; its log can still be read`);
+      }
       for (const p of host.active()) if (p.module.session) await this.#join(s, p);
       const plugins = kernelPlugins();
       rt = opts.resume !== undefined || opts.fork
@@ -1004,11 +1023,7 @@ export class Sessions implements SessionManager {
         declared(name, [manifest.requires, manifest.optional]);
         return forSession<T>(name, host.service<T>(name, owner));
       },
-      effect: async (start) => {
-        if (scope.closed) throw new StaleContext(id);
-        const d = await ambient.run(owner, start);
-        if (typeof d === "function") scope.add(d);
-      },
+      effect: (start) => runEffect(owner, start, (e) => host.report(e instanceof Error ? e.message : String(e))),
       report: (message) => {
         if (scope.closed) throw new StaleContext(id);
         host.report(`${id}: ${String(message)}`);
@@ -1107,12 +1122,17 @@ export class Sessions implements SessionManager {
     }
     open = false;
     // 内核构造 Runtime 时会因为重名工具、不合法的 hook 拒绝整个会话：提前检查，只排除这一个插件
+    // 和别的插件重名不一定是这个插件的错（先加入的留下），不记故障；自己注册了两个同名工具、hook 不合法是它自己写错了，
+    // 和 session() 抛错一样记一次故障（5.4），连续几次就自动停用
     const clash = tools.find((t) => holder(t.name));
-    const problem = clash ? `tool ${clash.name} is already registered by ${holder(clash.name)!.source.manifest.id}` : compatProblem(id, manifest.version, hooks);
+    const twice = tools.find((t, i) => tools.findIndex((x) => x.name === t.name) !== i);
+    const own = twice ? `tool ${twice.name} is registered twice` : compatProblem(id, manifest.version, hooks);
+    const problem = clash ? `tool ${clash.name} is already registered by ${holder(clash.name)!.source.manifest.id}` : own;
     if (problem) {
       host.untrack(id, scope);
       await scope.close();
       host.report(`plugin ${id} did not join session ${s.id}: ${problem}`);
+      if (!clash) host.fault(id, problem);
       return;
     }
     const live = hooks.map((h) => liveHook(h, owner));

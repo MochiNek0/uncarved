@@ -356,7 +356,18 @@ export default definePlugin({
     const refused = new Set<string>();
     const sync = () => {
       const want = new Map<string, { key: string; tool: Tool }>();
-      for (const c of servers.clients) for (const t of mcpTools([c])) if (!want.has(t.name)) want.set(t.name, { key: toolKey(c, t), tool: t });
+      // 不能给模型的工具（参数不是对象、重名）说一次，不悄悄丢掉
+      const skipped = (m: string) => {
+        if (refused.has(m)) return;
+        refused.add(m);
+        ctx.report(m);
+      };
+      for (const c of servers.clients) {
+        for (const t of mcpTools([c], { onSkip: skipped })) {
+          if (!want.has(t.name)) want.set(t.name, { key: toolKey(c, t), tool: t });
+          else skipped(`the tool ${t.name} of MCP server "${c.name}" is left out: another server's tool has the same name; give one of the servers a different name`);
+        }
+      }
       catalog = catalogOf(servers.clients);
       for (const [name, r] of tools) {
         if (want.get(name)?.key === r.key) continue;

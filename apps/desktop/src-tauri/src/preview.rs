@@ -7,6 +7,8 @@
 //   allow-same-origin，origin 是 null）和这里每个页面带的 CSP（connect-src 里没有 ipc），一共三层；
 // - 端口随机，网址里带一个 128 位的随机令牌（每次启动换一个），只认 Host 是 127.0.0.1:<端口> 的请求（DNS rebinding）：
 //   电脑上别的网页猜不到网址，读不到工作区的文件；
+// - 工作区的 id 也是随机的（每次启动、每个文件夹各一个 128 位的），不是文件夹路径的哈希：运行脚本的页面知道自己工作区的网址，
+//   但猜不到别的工作区的，读不到它们的文件（desktop.md：页面只能读同一个工作区里的文件）。所以 ACAO 可以是 *（页面的 origin 是 null）；
 // - 只给 preview_root 登记过的工作区里的文件（同 panel::inside 的检查，解开链接后也要在里面），.git 下的不给；只读，只认 GET、HEAD。
 //
 // 两种模式，看网址的 ?mode=：
@@ -38,6 +40,8 @@ struct Server {
     port: u16,
     token: String,
     roots: Roots,
+    /// 文件夹 → 它的 id（随机的，同一个文件夹这次启动里一直是同一个）
+    ids: Mutex<HashMap<String, String>>,
 }
 
 #[derive(Default)]
@@ -60,7 +64,7 @@ fn random_token() -> String {
 fn start() -> Result<Server, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("cannot start the preview server: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let server = Server { port, token: random_token(), roots: Roots::default() };
+    let server = Server { port, token: random_token(), roots: Roots::default(), ids: Mutex::default() };
     let (token, roots) = (server.token.clone(), server.roots.clone());
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -77,9 +81,17 @@ fn start() -> Result<Server, String> {
 #[tauri::command]
 pub fn preview_root(preview: State<'_, Preview>, cwd: String) -> Result<Root, String> {
     let server = preview.server.get_or_init(start).as_ref().map_err(Clone::clone)?;
-    let id = super::remote_image::key(&cwd);
-    server.roots.lock().unwrap().insert(id.clone(), cwd);
+    let id = server.register(cwd);
     Ok(Root { base: format!("http://127.0.0.1:{}/{}/{id}/", server.port, server.token) })
+}
+
+impl Server {
+    /// 登记一个文件夹，给它的 id：第一次登记时随机取一个，之后同一个文件夹（同 remote_image::key 认的写法）还是它
+    fn register(&self, cwd: String) -> String {
+        let id = self.ids.lock().unwrap().entry(super::remote_image::key(&cwd)).or_insert_with(random_token).clone();
+        self.roots.lock().unwrap().insert(id.clone(), cwd);
+        id
+    }
 }
 
 fn mime(path: &Path) -> &'static str {
@@ -289,6 +301,17 @@ mod tests {
         // 别的 Host（DNS rebinding）
         assert!(get("evil.example:80", &format!("/{}/w/a.html", server.token)).starts_with("HTTP/1.1 403"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_workspace_id_cannot_be_derived_from_its_folder() {
+        let server = start().unwrap();
+        let (a, b) = (server.register("C:/one".into()), server.register("C:/two".into()));
+        assert_ne!(a, b);
+        assert_eq!(server.register("C:/one".into()), a);
+        // 不是路径的哈希：一个工作区里的页面算不出别的工作区的网址
+        assert_ne!(a, super::super::remote_image::key("C:/one"));
+        assert_eq!(a.len(), 32);
     }
 
     #[test]

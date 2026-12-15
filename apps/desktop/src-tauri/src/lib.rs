@@ -9,6 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -25,6 +26,8 @@ mod update;
 
 /// 关掉 stdin 之后等 jade 自己退出这么久，过了就结束它
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// jade 退出后最多再等它的输出读完这么久：它起的进程（继承了管道的）还开着管道时，不等到它们也退出才报告退出
+const EXIT_DRAIN: Duration = Duration::from_secs(2);
 /// jade 退出时带给前端的 stderr 末尾行数：启动就失败时要告诉用户为什么
 const STDERR_TAIL: usize = 20;
 
@@ -257,9 +260,34 @@ fn jade_command() -> Result<(PathBuf, Vec<String>), String> {
         let found = find(&program, &search_path()).ok_or_else(|| format!("cannot find {program} (from JADE_DESKTOP_JADE)"))?;
         return Ok((found, parts.collect()));
     }
-    find("jade", &search_path())
-        .map(|p| (p, Vec::new()))
-        .ok_or_else(|| format!("jade is not installed, or not on PATH. Install it with: npm install -g {JADE_PACKAGE}"))
+    let found = find("jade", &search_path()).ok_or_else(|| format!("jade is not installed, or not on PATH. Install it with: npm install -g {JADE_PACKAGE}"))?;
+    Ok(direct_node(&found, &search_path()).unwrap_or((found, Vec::new())))
+}
+
+/// Windows 上 npm 装的是 jade.cmd：直接起它的话子进程是 cmd.exe，node 是孙子进程，结束 cmd.exe（jade_stop 过了时间、关窗口时）
+/// 留下 node 一直跑。认得出 npm 的 .cmd（最后一行是 "%_prog%" "%dp0%\…\jade.js" %*）时改成直接起 node 跑那个脚本，
+/// 和 macOS、Linux 上一样子进程就是 node；node 用 .cmd 旁边的 node.exe（npm 这样找），没有就从 PATH 找。认不出时照旧
+fn direct_node(cmd: &Path, path: &OsStr) -> Option<(PathBuf, Vec<String>)> {
+    if !cmd.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd")) {
+        return None;
+    }
+    let dir = cmd.parent()?;
+    let rel = npm_shim_script(&fs::read_to_string(cmd).ok()?)?;
+    let script = rel.split(['\\', '/']).filter(|c| !c.is_empty()).fold(dir.to_path_buf(), |p, c| p.join(c));
+    if !script.is_file() {
+        return None;
+    }
+    let local = dir.join("node.exe");
+    let node = if local.is_file() { local } else { find("node", path)? };
+    Some((node, vec![script.to_string_lossy().into_owned()]))
+}
+
+/// npm 的 .cmd 里起的脚本（相对 .cmd 所在的文件夹）："%dp0%\node_modules\@uncarved\jade\bin\jade.js"
+fn npm_shim_script(text: &str) -> Option<String> {
+    let start = text.rfind("\"%dp0%\\")? + "\"%dp0%\\".len();
+    let rel = &text[start..start + text[start..].find('"')?];
+    let lower = rel.to_ascii_lowercase();
+    (lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs")).then(|| rel.to_owned())
 }
 
 /// jade 的 npm 包
@@ -418,8 +446,11 @@ fn jade_start(app: AppHandle, procs: State<'_, Procs>, cwd: String, on_event: Ch
         }
     });
 
-    // stdout：一行一条协议消息，原样交给前端；读完（jade 退出）时报告退出码
+    // stdout：一行一条协议消息，原样交给前端。报告退出之后的行不再交（退出之后前端不再认它）
     let map = procs.map.clone();
+    let reported = Arc::new(AtomicBool::new(false));
+    let (drained_tx, drained_rx) = mpsc::channel::<()>();
+    let (out_event, out_reported) = (on_event.clone(), reported.clone());
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::new();
@@ -428,14 +459,32 @@ fn jade_start(app: AppHandle, procs: State<'_, Procs>, cwd: String, on_event: Ch
             let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
             buf.clear();
             // 前端的通道没了（页面重新加载之类）：让 jade 退出，同时照样读完它的输出，不然它写满管道就卡住、一直不退出
-            if open && !line.is_empty() && on_event.send(JadeEvent::Line { line }).is_err() {
+            if open && !line.is_empty() && !out_reported.load(Ordering::SeqCst) && out_event.send(JadeEvent::Line { line }).is_err() {
                 open = false;
                 stop(&map, id);
             }
         }
         let _ = err_thread.join();
-        let proc = map.lock().unwrap().remove(&id);
-        let code = proc.and_then(|mut p| p.child.wait().ok()).and_then(|s| s.code());
+        let _ = drained_tx.send(());
+    });
+
+    // 退出：看进程本身，不看管道。jade 起的进程继承了它的管道、比它活得久时，管道读不完，以前要等到它们也退出才报告
+    let map = procs.map.clone();
+    thread::spawn(move || {
+        let code = loop {
+            if let Some(p) = map.lock().unwrap().get_mut(&id) {
+                if let Ok(Some(status)) = p.child.try_wait() {
+                    break status.code();
+                }
+            } else {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        // 它最后写的几行（stdout 的回复、stderr 的原因）先读完，最多等一会儿
+        let _ = drained_rx.recv_timeout(EXIT_DRAIN);
+        map.lock().unwrap().remove(&id);
+        reported.store(true, Ordering::SeqCst);
         let stderr = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
         let _ = on_event.send(JadeEvent::Exit { code, stderr });
     });
@@ -690,18 +739,43 @@ fn stop_jades(app: &AppHandle) {
             p.stdin = None;
         }
     }
-    // 等一会儿，不等太久
+    // 等一会儿，不等太久；还没退的结束它（子进程就是 node，见 direct_node），不在窗口关掉后留着
     for _ in 0..50 {
         if procs.map.lock().unwrap().is_empty() {
             break;
         }
         thread::sleep(Duration::from_millis(100));
     }
+    for p in procs.map.lock().unwrap().values_mut() {
+        let _ = p.child.kill();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_npm_cmd_shim_runs_its_script_with_node_directly() {
+        let shim = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@uncarved\\jade\\bin\\jade.js\" %*\r\n";
+        assert_eq!(npm_shim_script(shim).as_deref(), Some("node_modules\\@uncarved\\jade\\bin\\jade.js"));
+        assert_eq!(npm_shim_script("@echo off\r\nbun x jade %*"), None);
+
+        let dir = std::env::temp_dir().join(format!("jade-shim-{}", std::process::id()));
+        let script = dir.join("node_modules").join("@uncarved").join("jade").join("bin");
+        fs::create_dir_all(&script).unwrap();
+        fs::write(script.join("jade.js"), "").unwrap();
+        fs::write(dir.join("jade.cmd"), shim).unwrap();
+        fs::write(dir.join("node.exe"), "").unwrap();
+        let (node, args) = direct_node(&dir.join("jade.cmd"), OsStr::new("")).unwrap();
+        assert_eq!(node, dir.join("node.exe"));
+        assert_eq!(PathBuf::from(&args[0]), script.join("jade.js"));
+        // 不是 .cmd、脚本不在：照旧起它本身
+        assert!(direct_node(&dir.join("node.exe"), OsStr::new("")).is_none());
+        fs::remove_file(script.join("jade.js")).unwrap();
+        assert!(direct_node(&dir.join("jade.cmd"), OsStr::new("")).is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn finds_a_program_on_path_and_takes_paths_as_they_are() {

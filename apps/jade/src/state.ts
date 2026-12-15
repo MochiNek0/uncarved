@@ -1,6 +1,7 @@
 // $JADE_HOME 下的两份状态：plugins.json（用户停用的插件）和 state/faults.json（连续崩溃的记录，5.4）。
 
 import { randomBytes } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { TrustRecord, TrustStore } from "uncarved";
@@ -55,7 +56,11 @@ export async function writePluginsConfig(home: string, config: PluginsConfig): P
 }
 
 export async function readFaults(home: string): Promise<Faults> {
-  const raw = (await readJson(faultsPath(home))) as Partial<Faults> | undefined;
+  return parseFaults(await readJson(faultsPath(home)));
+}
+
+function parseFaults(value: unknown): Faults {
+  const raw = value as Partial<Faults> | undefined;
   return {
     streaks: raw?.streaks && typeof raw.streaks === "object" ? raw.streaks : {},
     autoDisabled: strings(raw?.autoDisabled),
@@ -66,6 +71,38 @@ export async function readFaults(home: string): Promise<Faults> {
 export async function writeFaults(home: string, faults: Faults): Promise<void> {
   faults.unattributed = faults.unattributed.slice(-UNATTRIBUTED_KEEP);
   await writeJson(faultsPath(home), faults);
+}
+
+/**
+ * 读出 faults.json、改、写回（5.4）。别的进程、`jade plugins enable` 在这期间改过的记录不会被一份旧的拷贝盖掉。
+ * 读不出（文件坏了）时从 fallback 改起
+ */
+export async function updateFaults(home: string, change: (f: Faults) => void, fallback: () => Faults): Promise<void> {
+  let faults: Faults;
+  try {
+    faults = await readFaults(home);
+  } catch {
+    faults = fallback();
+  }
+  change(faults);
+  await writeFaults(home, faults);
+}
+
+/** 同上，同步：进程退出（process 的 exit 事件）时用，那时不能再等异步的写 */
+export function updateFaultsSync(home: string, change: (f: Faults) => void, fallback: () => Faults): void {
+  const file = faultsPath(home);
+  let faults: Faults;
+  try {
+    faults = parseFaults(JSON.parse(readFileSync(file, "utf8")));
+  } catch (e) {
+    faults = (e as NodeJS.ErrnoException).code === "ENOENT" ? parseFaults(undefined) : fallback();
+  }
+  change(faults);
+  faults.unattributed = faults.unattributed.slice(-UNATTRIBUTED_KEEP);
+  mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, JSON.stringify(faults, null, 2) + "\n");
+  renameSync(tmp, file);
 }
 
 /** 记一次故障；本次启动里同一个插件只记一次。达到上限时自动停用，返回 true */

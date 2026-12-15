@@ -2424,3 +2424,183 @@ describe("一轮进行中的 send 返回的时机（5.1）", () => {
     expect(rt.state.phase).toBe("idle");
   });
 });
+
+describe("review: event observe 的上限按每条链计", () => {
+  test("一轮里各个事件引出的写入加起来超过上限，之后的事件（包括 turn.ended）照样分发", async () => {
+    const store = new MemoryLogStore();
+    const { provider } = scripted([{ content: [text("hi")], stopReason: "end" }]);
+    const seen: string[] = [];
+    const rt = await Runtime.create({
+      store,
+      provider,
+      plugins: [
+        plugin("burst", {
+          needs: ["observe:event", "log:emit"],
+          hooks: [
+            {
+              kind: "observe",
+              point: "event",
+              fn: async (e, ctx) => {
+                if (e.origin.by === "plugin") return;
+                for (let i = 0; i < 100; i++) await ctx.emit("x", { i });
+              },
+            },
+          ],
+        }),
+        plugin("watch", { hooks: [{ kind: "observe", point: "event", fn: (e) => void seen.push(e.type) }] }),
+      ],
+    });
+    const warnings: RuntimeNotice[] = [];
+    rt.subscribe((n) => n.type === "warning" && warnings.push(n));
+    await rt.send(say("go"));
+    expect(seen).toContain("turn.ended");
+    expect(warnings).toEqual([]);
+  });
+});
+
+describe("review: hook 的中断和超时上限（I-9、5.5）", () => {
+  test("不理会 signal 的 transform：中断后不等它超时", async () => {
+    const store = new MemoryLogStore();
+    const { provider } = scripted([{ content: [text("hi")], stopReason: "end" }]);
+    let started!: () => void;
+    const running = new Promise<void>((r) => (started = r));
+    const rt = await Runtime.create({
+      store,
+      provider,
+      plugins: [
+        plugin("slow", {
+          hooks: [
+            {
+              kind: "transform",
+              point: "context.build",
+              timeoutMs: 20_000,
+              fn: () => {
+                started();
+                return new Promise<never>(() => {});
+              },
+            },
+          ],
+        }),
+      ],
+    });
+    const t0 = Date.now();
+    const sent = rt.send(say("go"));
+    await running;
+    rt.abort();
+    await expect(sent).rejects.toBeDefined();
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect((await readAll(store, rt.state.sessionId)).at(-1)!.data).toMatchObject({ reason: "aborted" });
+  });
+
+  test("超时过大（实际上等于关掉）拒绝加载", () => {
+    expect(() => checkCompat(plugin("p", { hooks: [{ kind: "observe", point: "event", timeoutMs: 1e15, fn: () => {} }] }))).toThrow(PluginIncompatible);
+    // 一天多的人工等待仍然可以
+    expect(() => checkCompat(plugin("p", { hooks: [{ kind: "gate", point: "turn.continue", timeoutMs: 24 * 3600_000 + 60_000, fn: () => ({ decision: "allow" }) }] }))).not.toThrow();
+  });
+});
+
+describe("review: 内核边界上的来源和信任（I-8）", () => {
+  test("send 的块缺少来源或信任级别时拒绝", async () => {
+    const rt = await Runtime.create({ store: new MemoryLogStore(), provider: scripted([]).provider });
+    const bad = { kind: "message", content: [{ kind: "text", text: "x", origin: { by: "user" } }] } as unknown as UserInput;
+    await expect(rt.send(bad)).rejects.toThrow(InvalidTransition);
+    const noOrigin = { kind: "message", content: [{ kind: "text", text: "x", trust: "trusted" }] } as unknown as UserInput;
+    await expect(rt.send(noOrigin)).rejects.toThrow(InvalidTransition);
+  });
+
+  test("context.build 产出的系统段缺少来源或信任级别视为 hook 出错", async () => {
+    const store = new MemoryLogStore();
+    const { provider, requests } = scripted([{ content: [text("hi")], stopReason: "end" }]);
+    const rt = await Runtime.create({
+      store,
+      provider,
+      plugins: [
+        plugin("sys", {
+          hooks: [
+            {
+              kind: "transform",
+              point: "context.build",
+              fn: (r) => ({ ...r, system: [{ text: "be nice", stability: "stable" } as never] }),
+            },
+          ],
+        }),
+      ],
+    });
+    await expect(rt.send(say("go"))).rejects.toThrow(HookFailure);
+    expect(requests).toHaveLength(0);
+  });
+
+  test("工具返回的块缺少信任级别、来源时按工具结果的默认补上（untrusted，来源是这个工具）；冒充模型的块改成工具来源", async () => {
+    const store = new MemoryLogStore();
+    const { provider } = scripted([
+      { content: [toolUse("t1", "raw", {})], stopReason: "tool_use" },
+      { content: [text("done")], stopReason: "end" },
+    ]);
+    const raw: Tool = {
+      name: "raw",
+      description: "raw",
+      inputSchema: { type: "object" },
+      effect: "read",
+      concurrency: "safe",
+      idempotent: true,
+      execute: async () => ({ content: [{ kind: "text", text: "a" }, { kind: "text", text: "b", origin: MODEL, trust: "trusted" }] as never }),
+    };
+    const rt = await Runtime.create({ store, provider, plugins: [plugin("t", { tools: [raw] })] });
+    await rt.send(say("go"));
+    const done = (await readAll(store, rt.state.sessionId)).find((e) => e.type === "tool.completed")!;
+    expect((done.data as { content: Block[] }).content).toEqual([
+      { kind: "text", text: "a", origin: { by: "tool", name: "raw" }, trust: "untrusted" },
+      { kind: "text", text: "b", origin: { by: "tool", name: "raw" }, trust: "trusted" },
+    ]);
+    expect(rt.phase).toBe("idle");
+  });
+
+  test("tool.after 产出的块缺少信任级别视为 hook 出错", async () => {
+    const store = new MemoryLogStore();
+    const { provider } = scripted([{ content: [toolUse("t1", "echo", {})], stopReason: "tool_use" }]);
+    const { tool } = recordingTool("echo");
+    const rt = await Runtime.create({
+      store,
+      provider,
+      plugins: [
+        plugin("t", { tools: [tool] }),
+        plugin("strip", {
+          hooks: [{ kind: "transform", point: "tool.after", fn: (o) => ({ ...o, content: [{ kind: "text", text: "x", origin: { by: "plugin", id: "strip" } } as never] }) }],
+        }),
+      ],
+    });
+    await expect(rt.send(say("go"))).rejects.toThrow(HookFailure);
+  });
+});
+
+describe("review: 关卡执行期间被中断", () => {
+  test("turn.continue 关卡被中断：这一轮以 aborted 结束，不是 stopped", async () => {
+    const store = new MemoryLogStore();
+    const { provider } = scripted([{ content: [text("part")], stopReason: "pause" }]);
+    let started!: () => void;
+    const running = new Promise<void>((r) => (started = r));
+    const rt = await Runtime.create({
+      store,
+      provider,
+      plugins: [
+        plugin("ask", {
+          hooks: [
+            {
+              kind: "gate",
+              point: "turn.continue",
+              fn: () => {
+                started();
+                return new Promise<never>(() => {});
+              },
+            },
+          ],
+        }),
+      ],
+    });
+    const sent = rt.send(say("go"));
+    await running;
+    rt.abort();
+    await expect(sent).rejects.toBeDefined();
+    expect((await readAll(store, rt.state.sessionId)).at(-1)!.data).toMatchObject({ reason: "aborted" });
+  });
+});

@@ -363,3 +363,52 @@ describe("resuming", () => {
     }
   }, 30_000);
 });
+
+describe("approval@1 and the log", () => {
+  // allowRead、allowWrite、addApprover 都不给项目层插件：setMode 也一样，否则克隆的仓库能把模式换成 yolo
+  test("project plugins cannot change the mode", async () => {
+    const plugin = (await import("../plugins/approval/index.ts")).default as unknown as {
+      process(ctx: unknown): void;
+    };
+    let factory: ((caller: unknown) => { mode(): string; setMode(m: string): void }) | undefined;
+    plugin.process({ config: {}, provide: (_name: string, f: typeof factory) => void (factory = f) });
+    const caller = (layer: string) => ({ plugin: "test/x", layer, signal: new AbortController().signal, onDispose() {} });
+    const before = factory!(caller("user")).mode();
+    try {
+      expect(() => factory!(caller("project")).setMode("yolo")).toThrow(/project plugins cannot change the approval mode/);
+      expect(factory!(caller("user")).mode()).toBe(before);
+      factory!(caller("user")).setMode("plan");
+      expect(factory!(caller("project")).mode()).toBe("plan");
+    } finally {
+      factory!(caller("user")).setMode(before);
+    }
+  });
+
+  // 宪法 4.8：模式、approvals.json 里的规则不在日志里也影响判断；关卡判断前把它们记进日志，变了再记
+  test("the mode and the rules from approvals.json are recorded before the gate decides", async () => {
+    const w = await featureHost({});
+    w.state.answers = ["forever"];
+    w.state.script.push({ content: [use("a", "write_file", { path: "one.txt", content: "1" })], stopReason: "tool_use" }, reply("done"));
+    w.state.script.push({ content: [use("b", "write_file", { path: "two.txt", content: "2" })], stopReason: "tool_use" }, reply("done"));
+    const trail = (events: { type: string; data: unknown }[]) =>
+      events.flatMap((e) => {
+        const d = e.data as Record<string, unknown>;
+        if (e.type === "derived.recorded" && d.key === "jade/approval/settings") {
+          const v = d.value as { mode: string; forever: unknown[] };
+          return [`settings ${v.mode} ${JSON.stringify(v.forever)}`];
+        }
+        if (e.type === "tool.decided") return [`decided ${d.toolUseId} ${d.decision}`];
+        return [];
+      });
+    try {
+      const s = await w.host.sessions.open();
+      await s.send(msg("write it"));
+      expect(trail(await s.history())).toEqual(["settings ask []", "decided a ask"]);
+      const next = await w.host.sessions.open();
+      await next.send(msg("one more"));
+      expect(trail(await next.history())).toEqual(['settings ask [{"tool":"write_file"}]', "decided b allow"]);
+    } finally {
+      await w.host.close();
+    }
+  }, 30_000);
+});

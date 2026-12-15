@@ -1,7 +1,7 @@
 // 插件声明与兼容性检查。对应宪法 4.6、8.2。
 
 import type { HookSpec, Layer } from "./hooks.ts";
-import { checkRemoteHook, isRemote } from "./remote.ts";
+import { checkRemoteHook, checkTimeout, isRemote } from "./remote.ts";
 import type { PluginManifestEntry, ResumePolicy, Tool } from "./types.ts";
 
 /** 与 package.json 的 version 保持一致，插件用 semver 的 ^ 范围声明兼容的内核版本 */
@@ -101,12 +101,6 @@ function satisfiesCaret(range: string, version: string): boolean | undefined {
     if (h !== w) return h > w;
   }
   return true;
-}
-
-/** 所有 hook 都必须有超时，不能关闭（5.1）：Infinity、NaN、非正数一律拒绝 */
-function checkTimeout(point: string, timeoutMs: number | undefined): string | undefined {
-  if (timeoutMs === undefined || (Number.isFinite(timeoutMs) && timeoutMs > 0)) return undefined;
-  return `${point}: timeoutMs must be a positive finite number`;
 }
 
 const POLICY_RANK: Record<ResumePolicy, number> = { continue: 0, ask: 1, abort: 2 };

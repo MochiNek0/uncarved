@@ -69,7 +69,7 @@ function addMoney(to: Money, p: Price, amount: number): void {
 const tokens = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
 /** 取单价：先 models@1.price（/model 里填的），再配置里的。可选服务用的时候再取（设计 3.3） */
-function pricer(config: Record<string, unknown>, models: () => Models | undefined) {
+export function pricer(config: Record<string, unknown>, models: () => Models | undefined) {
   const prices = parsePrices(config.prices);
   const price = (model: string, at: Date = new Date()): Price | undefined => {
     try {
@@ -80,8 +80,8 @@ function pricer(config: Record<string, unknown>, models: () => Models | undefine
     }
     return priceOf(prices, model);
   };
-  /** 日志里的模型名；插件自己发的请求按当前模型 */
-  const forLogged = (model: string, at: Date) => price(model === UNKNOWN ? (models()?.current()?.model ?? "") : model, at);
+  /** 日志里的模型名；插件自己发的请求按会话（session）用的模型，不是新会话的默认 */
+  const forLogged = (model: string, at: Date, session: string) => price(model === UNKNOWN ? (models()?.current(session)?.model ?? "") : model, at);
   return { price, forLogged };
 }
 
@@ -104,7 +104,7 @@ export default definePlugin({
           const u = usageIn(e);
           if (!u) continue;
           add(totals, u.model, u.usage);
-          const p = forLogged(u.model, new Date(e.at));
+          const p = forLogged(u.model, new Date(e.at), s.id);
           if (p) addMoney((spent[u.model] ??= {}), p, costOf(u.usage, p));
         }
         const rows = Object.entries(totals).map(([model, u]) => {
@@ -153,7 +153,7 @@ export default definePlugin({
           spent = saved ? { ...saved } : {};
           if (!saved) {
             for (const [model, u] of Object.entries((hook.derived[OLD_KEY] as Totals | undefined) ?? {})) {
-              const p = forLogged(model, new Date());
+              const p = forLogged(model, new Date(), ctx.session.id);
               if (p) addMoney(spent, p, costOf(u, p));
             }
           }
@@ -161,7 +161,7 @@ export default definePlugin({
         }
         const u = usageIn(e);
         if (u) {
-          const p = forLogged(u.model, new Date(e.at));
+          const p = forLogged(u.model, new Date(e.at), ctx.session.id);
           if (p) {
             addMoney(spent, p, costOf(u.usage, p));
             dirty = true;

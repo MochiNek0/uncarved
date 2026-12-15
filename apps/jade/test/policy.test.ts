@@ -477,3 +477,121 @@ describe("policy", () => {
     expect(decide("auto", "bash", { nope: 1 })).toBe("deny");
   });
 });
+
+// 一次审查找出的漏洞：每条都先有失败的测试
+describe("policy holes", () => {
+  const cwd = path.resolve("/work");
+  const tools: (ToolInfo & { meta?: ToolMeta })[] = [...fsTools(cwd), shellTool({ cwd })];
+  const shell = (name: string) => tools.find((t) => t.name === name)?.meta?.shell;
+  const gated = (name: string, input: unknown) => ({ toolUseId: "t", name, input, tool: tools.find((t) => t.name === name)! });
+  const decide = (mode: Mode, name: string, input: unknown, rules: { tool: string; prefix?: string; command?: string }[] = [], extra: object = {}) =>
+    policy({ shell, cwd, ...extra }).decide(gated(name, input), { mode, rules }).decision;
+  const elsewhere = path.resolve("/elsewhere/docs").replace(/\\/g, "/");
+
+  // cd 只在 && 和 ; 之后带到下一条命令：|| 之后是 cd 失败了才跑，| 的两边各在自己的子 shell 里
+  test("cd only moves the base directory for commands that run after it succeeded", () => {
+    for (const command of [
+      "cd src || cat ../../x",
+      "cd src | cat ../../x",
+      "cd src || cat ../x",
+      "cd src | cat ../x",
+      // cd 失败时 ; 后面的命令仍在原来的目录里跑
+      "cd src; cat ../x",
+      "cd src && ls || cat ../x",
+    ]) {
+      expect([command, decide("ask", "bash", { command })]).toEqual([command, "ask"]);
+      // auto 模式下读外面不敏感的路径不问，敏感的要审查：../.ssh 从 src 里看在工作目录里，其实在外面
+      const secret = command.replace(/\.\.\/(\.\.\/)?x$/, "../.ssh/id_rsa");
+      expect([secret, decide("auto", "bash", { command: secret })]).toEqual([secret, "ask"]);
+    }
+    for (const command of ["cd src && cat ../a.ts", "cd src && cd lib && cat ../../a.ts", "cd src || ls"]) {
+      expect([command, decide("ask", "bash", { command })]).toEqual([command, "allow"]);
+    }
+  });
+
+  // getopt_long 和 git 都接受长选项的唯一前缀
+  test("abbreviated long options that write files or run programs are not read-only", () => {
+    for (const c of [
+      "git grep --open-files-in-pa=sh foo",
+      "git grep --open-files foo",
+      "sort --o=out a.ts",
+      "sort --outp out a.ts",
+      "sort --compress-prog=sh a.ts",
+      "git diff --outp=x",
+      "git log --ext-di",
+      "git show --textc HEAD",
+      "date --se=2020-01-01",
+      "file --comp x",
+      "rg --pre=sh foo",
+    ]) {
+      expect([c, isSafeCommand(c)]).toEqual([c, false]);
+      expect([c, decide("auto", "bash", { command: c })]).toEqual([c, "ask"]);
+    }
+    for (const c of ["git diff --text", "git log --pretty=oneline", "git log --no-ext-diff", "sort --check a.ts", "date --date=yesterday"]) {
+      expect([c, isSafeCommand(c)]).toEqual([c, true]);
+    }
+  });
+
+  // git status 会跑 .git/config 里的 core.fsmonitor：写 .git 里的东西等于执行任意程序
+  test("writes into .git need review even in auto mode, and a plain always-allow rule does not cover them", () => {
+    for (const p of [".git/config", ".git/hooks/pre-commit", "sub/.git/config", ".GIT/config"]) {
+      const full = path.join(cwd, p);
+      expect([p, decide("auto", "write_file", { path: full, content: "" })]).toEqual([p, "ask"]);
+      expect([p, decide("auto", "write_file", { path: full, content: "" }, [{ tool: "write_file" }])]).toEqual([p, "ask"]);
+    }
+    expect(decide("auto", "write_file", { path: path.join(cwd, ".github/workflows/ci.yml"), content: "" })).toBe("allow");
+    expect(decide("auto", "write_file", { path: path.join(cwd, ".gitignore"), content: "" })).toBe("allow");
+  });
+
+  // 前缀规则不看路径是为了少问；但前缀之后加上的工作目录之外的路径、强制推送的写法不能搭便车
+  test("prefix rules do not cover extra paths outside the working directory or force pushes", () => {
+    const rm = [{ tool: "bash", prefix: "rm tmp.txt" }];
+    expect(decide("ask", "bash", { command: `rm tmp.txt ${elsewhere} -r` }, rm)).toBe("ask");
+    expect(decide("ask", "bash", { command: `cd src && rm tmp.txt ${elsewhere}` }, rm)).toBe("ask");
+    expect(decide("ask", "bash", { command: "rm tmp.txt other.txt" }, rm)).toBe("allow");
+    expect(decide("ask", "bash", { command: "rm tmp.txt ~/notes" }, rm)).toBe("ask");
+    const push = [{ tool: "bash", prefix: "git push" }];
+    for (const command of [
+      "git push origin +main",
+      "git push origin +HEAD:main",
+      "git push -fu origin main",
+      "git push -uf origin main",
+      "git push --forc origin main",
+      "git push --force-with origin main",
+      "git push origin :main",
+      "git push --mirror",
+      "git push --del origin x",
+      "git status && git push origin +main",
+    ]) {
+      expect([command, decide("ask", "bash", { command }, push)]).toEqual([command, "ask"]);
+    }
+    expect(decide("ask", "bash", { command: "git push origin main" }, push)).toBe("allow");
+    expect(decide("ask", "bash", { command: "git push -u origin main" }, push)).toBe("allow");
+    expect(bashRules("git push -fu origin main")).toEqual([{ tool: "bash", command: "git push -fu origin main" }]);
+  });
+
+  // 网页能跑脚本、把数据发出去：auto 模式下工作目录里的 .html 是模型自己不经审查写的
+  test("opening a page that can run scripts is reviewed in auto mode; other viewable files are not", () => {
+    for (const f of ["out/x.html", "out/x.htm", "out/x.svg", "out/x.xhtml"]) {
+      expect([f, decide("auto", "bash", { command: `start "" ${f}` })]).toEqual([f, "ask"]);
+      expect([f, decide("ask", "bash", { command: `start "" ${f}` })]).toEqual([f, "allow"]);
+    }
+    expect(decide("auto", "bash", { command: 'start "" out/shot.png' })).toBe("allow");
+    expect(decide("auto", "bash", { command: 'start "" out/report.pdf' })).toBe("allow");
+  });
+
+  // 命令按 bash 分词；shell 不是 bash 一类时（pwsh 里 a,b 是两个参数）认不出任何命令，一律问
+  test("commands for a shell that is not POSIX are never auto-allowed", () => {
+    const pwsh = { dialect: () => "pwsh" };
+    for (const command of ["cat x,C:/Users/u/.ssh/id_rsa", "git status", "ls"]) {
+      expect([command, decide("ask", "bash", { command }, [], pwsh)]).toEqual([command, "ask"]);
+      expect([command, decide("auto", "bash", { command }, [], pwsh)]).toEqual([command, "ask"]);
+      expect([command, decide("plan", "bash", { command }, [], pwsh)]).toEqual([command, "deny"]);
+    }
+    // 规则仍然有效：用户自己批准过的命令
+    expect(decide("ask", "bash", { command: "git status" }, [{ tool: "bash", command: "git status" }], pwsh)).toBe("allow");
+    expect(decide("ask", "bash", { command: "git status" }, [], { dialect: () => "/usr/bin/bash" })).toBe("allow");
+    expect(decide("ask", "bash", { command: "git status" }, [], { dialect: () => "C:\\Program Files\\Git\\bin\\bash.exe" })).toBe("allow");
+    expect(decide("ask", "bash", { command: "git status" }, [], { dialect: () => "zsh" })).toBe("allow");
+  });
+});

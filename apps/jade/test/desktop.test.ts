@@ -642,4 +642,21 @@ describe("jade --desktop", () => {
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);
+
+  test("a tab closed while /clear is opening its new session does not come back with that session", async () => {
+    const d = await desktop([]);
+    const s = await opened(d);
+    // /clear 和 session/close 一起到：close 在 /clear 开新会话的中途
+    const clearing = d.call("session/submit", { session: s, text: "/clear" });
+    const closing = d.call("session/close", { session: s });
+    await Promise.all([clearing, closing]);
+    await new Promise((r) => setTimeout(r, 500));
+    for (const m of d.notes("session/replaced")) {
+      const fresh = (m.params!.next as { session: string }).session;
+      expect(await d.call("session/items", { session: fresh })).toMatchObject({ error: { code: 1001 } });
+    }
+    expect(d.notes("session/replaced")).toEqual([]);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
 });

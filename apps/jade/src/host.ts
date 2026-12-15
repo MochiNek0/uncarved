@@ -11,7 +11,6 @@ import {
   type Caller,
   type Cli,
   type CliCommand,
-  type Disposer,
   type Jade,
   type PluginLayer,
   type PluginModule,
@@ -25,13 +24,13 @@ import { pluginConfig, readConfigFile, type ConfigFile } from "./config.ts";
 import { fetchSource } from "./fetch.ts";
 import { treeHash } from "./hash.ts";
 import { discover, type BrokenSource, type LayerRoot } from "./manifest.ts";
-import { ambient, invoke, Scope, serviceHandle, type Owner } from "./membrane.ts";
+import { ambient, deliveredError, invoke, runEffect, Scope, serviceHandle, type Owner } from "./membrane.ts";
 import { startRemote } from "./remote.ts";
 import { resolve, type Plan, type PlanState } from "./resolve.ts";
 import { scopedSecrets, SecretsStore } from "./secrets.ts";
 import { CORE_PLUGIN_ID, Sessions } from "./session.ts";
 import { parseSource } from "./source.ts";
-import { countFault, FileTrustStore, readFaults, readPluginsConfig, writeFaults, type Faults } from "./state.ts";
+import { countFault, FileTrustStore, readFaults, readPluginsConfig, updateFaults, updateFaultsSync, type Faults } from "./state.ts";
 import { updater } from "./update.ts";
 
 /** untrusted：项目层插件没有得到用户确认，没有执行它的任何代码 */
@@ -106,6 +105,9 @@ export async function planPlugins(opts: Pick<HostOptions, "roots" | "home" | "fl
   return { plan, broken, faults };
 }
 
+/** 还没写进 faults.json 的改动：新的故障、归不到插件的错误、要清零连续计数的插件 */
+type FaultChanges = { faults: { id: string; reason: string }[]; unattributed: Faults["unattributed"]; reset?: Set<string> };
+
 export class PluginHost {
   readonly plan: Plan;
   readonly #opts: HostOptions;
@@ -113,6 +115,13 @@ export class PluginHost {
   readonly #faults: Faults;
   /** 本次启动里已经记过故障的插件 */
   readonly #faulted = new Set<string>();
+  /**
+   * 还没写进 faults.json 的改动。写的时候读出文件现在的内容再改（read-modify-write），
+   * 不拿启动时读的那份整个盖回去：运行期间 `jade plugins enable`、别的 jade 进程写的记录不会丢（5.4）
+   */
+  #pending: FaultChanges = { faults: [], unattributed: [] };
+  /** close() 已经开始：之后进程退出时不用再在 exit 事件里补写 */
+  #closing = false;
   readonly #status = new Map<string, { state: PluginState; reason?: string }>();
   readonly #active: Active[] = [];
   readonly #services = new Map<string, { impl: object | ((caller: Caller) => object); provider: Owner }>();
@@ -239,30 +248,60 @@ export class PluginHost {
   }
 
   /**
-   * 处理没人接住的异常（5.3）。归属顺序：AsyncLocalStorage → 错误栈里的插件目录 → 未归属。
+   * 处理没人接住的异常（5.3）。归属顺序：错误交给了谁 → AsyncLocalStorage → 错误栈里的插件目录 → 未归属。
+   * 服务方法 reject 给调用方、调用方没接住（`void svc.fail()`）的，是调用方没处理，归调用方，不隔离提供者：
+   * 否则一个插件不 await 就能让大家都在用的提供者（例如模型）被隔离。
    * 能归到插件的隔离它；未归属的记下来，进程不退出
    */
   handleUncaught(error: unknown): void {
-    const plugin = ambient.getStore()?.plugin ?? (error instanceof PluginError ? error.plugin : undefined) ?? this.#blame(error);
+    const plugin = deliveredError(error) ?? ambient.getStore()?.plugin ?? (error instanceof PluginError ? error.plugin : undefined) ?? this.#blame(error);
     const message = error instanceof Error ? error.message : String(error);
     if (plugin && plugin !== CORE_ID) {
       void this.quarantine(plugin, message);
       return;
     }
-    this.#faults.unattributed.push({ at: new Date().toISOString(), error: error instanceof Error ? (error.stack ?? message) : message });
+    const entry = { at: new Date().toISOString(), error: error instanceof Error ? (error.stack ?? message) : message };
+    this.#faults.unattributed = [...this.#faults.unattributed, entry].slice(-20);
+    this.#pending.unattributed.push(entry);
     this.#report(`unhandled error not attributable to any plugin: ${message}`);
     void this.#saveFaults();
   }
 
-  /** 安装进程级的异常处理器，返回卸载函数 */
+  /**
+   * 安装进程级的异常处理器，返回卸载函数。也在进程退出（exit 事件）时补写故障记录：
+   * 连按两次 Ctrl+C、前端或插件直接 process.exit 时 close() 不会执行，不补写的话这次启动里跑得好好的插件
+   * 连续故障计数清不了零，隔着几次启动的故障也会凑成"连续 3 次"
+   */
   installProcessHandlers(): () => void {
     const handler = (e: unknown) => this.handleUncaught(e);
+    const exit = () => this.saveFaultsOnExit();
     process.on("uncaughtException", handler);
     process.on("unhandledRejection", handler);
+    process.on("exit", exit);
     return () => {
       process.off("uncaughtException", handler);
       process.off("unhandledRejection", handler);
+      process.off("exit", exit);
     };
+  }
+
+  /**
+   * 进程要退出了、close() 没有执行：同步地把还没写的故障记录写下，并像 close() 一样把这次启动里跑过、没出故障的插件的连续计数清零。
+   * 被强行杀掉（SIGKILL、断电）时什么都来不及写，那次启动不清零
+   */
+  saveFaultsOnExit(): void {
+    // close() 已经开始时它登记过要清零的插件，只是可能还没写完
+    if (!this.#closing) {
+      this.#closing = true;
+      this.#markRan();
+    }
+    const p = this.#pending;
+    if (p.faults.length === 0 && p.unattributed.length === 0 && !p.reset) return;
+    try {
+      updateFaultsSync(this.#opts.home, (f) => this.#apply(f, this.#take()), () => this.#faults);
+    } catch {
+      // 退出时写不了就算了：下次启动最多多算一次
+    }
   }
 
   /** 隔离一个插件：关闭它的作用域、撤销它的注册，它提供的服务随之失效（5.3） */
@@ -311,12 +350,13 @@ export class PluginHost {
   async close(): Promise<void> {
     if (this.#sessions) await this.#sessions.close();
     await this.#core.scope.close();
-    const ran = new Set(this.#active.map((a) => a.source.manifest.id));
+    const exiting = this.#closing;
+    this.#closing = true;
+    if (!exiting) this.#markRan();
     while (this.#active.length > 0) {
       const a = this.#active.pop()!;
       for (const e of await a.owner.scope.close()) this.#report(String(e instanceof Error ? e.message : e));
     }
-    for (const id of Object.keys(this.#faults.streaks)) if (ran.has(id) && !this.#faulted.has(id)) delete this.#faults.streaks[id];
     await this.#saveFaults();
   }
 
@@ -420,13 +460,8 @@ export class PluginHost {
         if (owner.scope.closed) throw new StaleContext(id);
         this.#report(`${id}: ${String(message)}`);
       },
-      effect: async (start): Promise<void> => {
-        if (owner.scope.closed) throw new StaleContext(id);
-        // 插件调用自己的代码，不过膜：膜会把返回的清理函数也包起来，作用域关闭时它就被当成过期调用拒绝了。
-        // Scope.close 自己以插件身份执行清理函数、接住错误
-        const d = (await ambient.run(owner, start)) as Disposer | void;
-        if (typeof d === "function") owner.scope.add(d);
-      },
+      // Scope.close 自己以插件身份执行清理函数、接住错误；作用域关了以后才拿到的清理函数由 runEffect 当场执行
+      effect: (start): Promise<void> => runEffect(owner, start, (e) => this.#report(e instanceof Error ? e.message : String(e))),
     };
   }
 
@@ -498,13 +533,46 @@ export class PluginHost {
   #fault(id: string, reason: string): void {
     if (this.#faulted.has(id)) return;
     this.#faulted.add(id);
+    this.#pending.faults.push({ id, reason });
     if (countFault(this.#faults, id, reason)) {
       this.#report(`plugin ${id} faulted in ${this.#faults.streaks[id]!.count} launches in a row and will be disabled from the next launch; run "jade plugins enable ${id}" to retry`);
     }
   }
 
+  /** 这次启动里跑到关闭的插件：没出故障的连续计数清零（写的时候再看有没有出故障） */
+  #markRan(): void {
+    const reset = (this.#pending.reset ??= new Set());
+    for (const a of this.#active) reset.add(a.source.manifest.id);
+  }
+
+  /** 取走还没写的改动 */
+  #take(): FaultChanges {
+    const taken = this.#pending;
+    this.#pending = { faults: [], unattributed: [] };
+    return taken;
+  }
+
+  /** 把改动用到 faults.json 现在的内容上 */
+  #apply(f: Faults, changes: FaultChanges): void {
+    for (const { id, reason } of changes.faults) countFault(f, id, reason);
+    f.unattributed.push(...changes.unattributed);
+    for (const id of changes.reset ?? []) if (!this.#faulted.has(id)) delete f.streaks[id];
+  }
+
   #saveFaults(): Promise<void> {
-    this.#writing = this.#writing.then(() => writeFaults(this.#opts.home, this.#faults)).catch((e) => this.#report(`cannot save faults: ${e instanceof Error ? e.message : e}`));
+    this.#writing = this.#writing.then(async () => {
+      const changes = this.#take();
+      if (changes.faults.length === 0 && changes.unattributed.length === 0 && !changes.reset) return;
+      try {
+        await updateFaults(this.#opts.home, (f) => this.#apply(f, changes), () => this.#faults);
+      } catch (e) {
+        // 没写成：改动放回去，下次再写
+        this.#pending.faults.unshift(...changes.faults);
+        this.#pending.unattributed.unshift(...changes.unattributed);
+        if (changes.reset) for (const id of changes.reset) (this.#pending.reset ??= new Set()).add(id);
+        this.#report(`cannot save faults: ${e instanceof Error ? e.message : e}`);
+      }
+    });
     return this.#writing;
   }
 

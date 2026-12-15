@@ -129,11 +129,14 @@ export function nextAt(cron: string, from: Date): string | undefined {
  * 认领 cwd 里到点的任务：记下这次投递，推进到 now 之后的下一次（错过的几次只算一次），
  * 一次性的任务结束。skip 里的任务（上一次还没跑完）不认领，留到下次检查
  */
-export function claimDue(store: ScheduleStore, cwd: string, session: string, now: Date, skip: ReadonlySet<string> = new Set()): Promise<Task[]> {
+export function claimDue(store: ScheduleStore, cwd: string, session: string, now: Date, skip: ReadonlySet<string> = new Set(), signal?: AbortSignal): Promise<Task[]> {
   return store.update((tasks) => {
     const due: Task[] = [];
+    // 等锁的时候会话离开了：不认领，留给下一个打开的会话（认领了却发不出去，一次性的提醒就丢了）
+    if (signal?.aborted) return due;
     for (const t of tasks) {
       if (t.status !== "active" || !sameDir(t.cwd, cwd) || !t.next || Date.parse(t.next) > now.getTime() || skip.has(t.id)) continue;
+      const prev = structuredClone(t);
       t.last = { at: now.toISOString(), session };
       t.updatedAt = now.toISOString();
       const next = t.recurring ? nextAt(t.cron, now) : undefined;
@@ -142,8 +145,29 @@ export function claimDue(store: ScheduleStore, cwd: string, session: string, now
         t.status = "ended";
         delete t.next;
       }
-      due.push({ ...t });
+      const claimed = { ...t };
+      claimedFrom.set(claimed, prev);
+      due.push(claimed);
     }
     return due;
+  });
+}
+
+/** claimDue 返回的任务 → 认领前的样子（unclaim 用） */
+const claimedFrom = new WeakMap<Task, Task>();
+
+/**
+ * 认领了却没发出去（会话正好离开）：放回认领前的样子，下一个会话照样收到。
+ * claimed 是 claimDue 返回的；之后有人改过这个任务（last 不再是这次认领）的不动
+ */
+export function unclaim(store: ScheduleStore, claimed: readonly Task[]): Promise<void> {
+  return store.update((tasks) => {
+    for (const c of claimed) {
+      const i = tasks.findIndex((t) => t.id === c.id);
+      const prev = claimedFrom.get(c);
+      const t = tasks[i];
+      if (!t || !prev || t.last?.at !== c.last?.at || t.last?.session !== c.last?.session) continue;
+      tasks[i] = { ...prev };
+    }
   });
 }

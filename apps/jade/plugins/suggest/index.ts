@@ -285,7 +285,8 @@ export default definePlugin({
           onDelta,
           // 预测可有可无：失败了就算了，不重试（免得免费模型被限流时连着弹九次重试的提示，重试也算进限额）
           retries: 0,
-          ...(model ? { model } : {}),
+          // 没指定模型时用这个会话的模型，不是新会话的默认
+          ...(model ? { model } : { session: ctx.session.id }),
         });
         text = res.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("");
       } catch (e) {

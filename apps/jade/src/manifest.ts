@@ -18,8 +18,14 @@ export interface BrokenSource {
 }
 
 const SERVICE = /^[a-z0-9][\w.\-/]*@\d+$/i;
-/** 核心自己的身份（调用方 id、交给内核的插件 id），插件不能用 */
-const RESERVED_IDS: ReadonlySet<string> = new Set(["jade", "jade/core"]);
+/**
+ * 核心自己的身份（调用方 id、交给内核的插件 id，例如 jade/core、子会话的 jade/core/delegation），插件不能用。
+ * jade/core/ 下面整个留给核心：以后加的核心插件不会和已经装上的插件撞名。不分大小写（ID 也不分）
+ */
+function reservedId(id: string): boolean {
+  const lower = id.toLowerCase();
+  return lower === "jade" || lower === "jade/core" || lower.startsWith("jade/core/");
+}
 const ID = /^[a-z0-9][\w.\-]*(\/[a-z0-9][\w.\-]*)*$/i;
 
 /** 插件 id 的形状；救援 CLI 用它拒绝带路径分隔符或 .. 的 id */
@@ -93,7 +99,7 @@ export function parseManifest(raw: unknown): Manifest {
   };
   const id = str("id");
   if (!ID.test(id)) throw new Error(`plugin.json: invalid id "${id}"`);
-  if (RESERVED_IDS.has(id)) throw new Error(`plugin.json: id "${id}" is reserved for the core`);
+  if (reservedId(id)) throw new Error(`plugin.json: id "${id}" is reserved for the core`);
   const manifest: Manifest = { id, version: str("version"), api: str("api") };
   if (parseCaret(manifest.api) === undefined) throw new Error(`plugin.json: "api" must be a ^ range like "^1", got "${manifest.api}"`);
 

@@ -231,12 +231,18 @@ async function updateOne(root: string, rec: InstallRecord, opts: UpdateOptions):
     }
 
     const from = rec.commit?.slice(0, 7) ?? rec.version;
+    // 项目层：安装记录在仓库里（克隆来的仓库自己写的），来源是它说的。只有用户确认过现在这份内容时，
+    // 才把新内容记为已确认；否则不记，下次启动时内核照常请用户确认（第 7 节）
+    const vouched = opts.project && opts.trust && exists ? await trusted(opts.trust, dir) : false;
     await replaceDir(root, dir, fetched.dir, { force: true, label: rec.id });
     const next: InstallRecord = { ...rec, version: fetched.manifest.version, hash: fetched.hash, updatedAt: now() };
     if (fetched.commit) next.commit = fetched.commit;
     else delete next.commit;
     await saveRecord(root, rec.id, next);
-    if (opts.project && opts.trust) await trustPlugin(opts.trust, dir, opts.log);
+    if (opts.project && opts.trust) {
+      if (vouched) await trustPlugin(opts.trust, dir, opts.log);
+      else opts.log?.(`${rec.id}: updated from ${rec.source}, which you have not confirmed; jade will ask before loading it`);
+    }
     return { id: rec.id, dir, status: "updated", from, to };
   } catch (e) {
     return { id: rec.id, dir, status: "failed", error: e instanceof Error ? e.message : String(e) };
@@ -335,6 +341,15 @@ async function removeDir(p: string): Promise<void> {
 }
 
 /** 项目层插件装好后记下内容哈希，下次启动不用再问；记不下时只提示，安装本身算成功 */
+/** 这个插件目录现在的内容用户确认过 */
+async function trusted(trust: TrustStore, dir: string): Promise<boolean> {
+  try {
+    return await trust.has((await hashDir(path.resolve(dir))).hash);
+  } catch {
+    return false;
+  }
+}
+
 async function trustPlugin(trust: TrustStore, dir: string, log?: (text: string) => void): Promise<void> {
   try {
     const root = path.resolve(dir);

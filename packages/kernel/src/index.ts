@@ -22,7 +22,7 @@ export type {
   TransformPayloads,
   TransformPoint,
 } from "./hooks.ts";
-export { RemoteHookError } from "./remote.ts";
+export { MAX_HOOK_TIMEOUT_MS, RemoteHookError } from "./remote.ts";
 export type { ExtensionPoint, RemoteHookSpec } from "./remote.ts";
 export { asProjectPlugin, hashDir, importProjectModule, loadProjectPlugin, loadProjectPluginFactory, MemoryTrustStore, requireTrust, subsetPlugin, UntrustedPlugin } from "./trust.ts";
 export type { ConfirmTrust, ProjectModule, TrustGrant, TrustOptions, TrustRecord, TrustStore } from "./trust.ts";

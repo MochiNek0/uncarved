@@ -7,7 +7,7 @@
 import { createEffect, createMemo, createSignal, For, type JSX, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { ago, tokens } from "../format.ts";
-import { inlineDialog, type SessionState, shownWorkspaces, type UsageInfo, type WorkspaceState } from "../store.ts";
+import { inlineDialog, modelOf, type SessionState, shownWorkspaces, type UsageInfo, type WorkspaceState } from "../store.ts";
 import { Composer, type Files } from "./Composer.tsx";
 import { Ask } from "./Ask.tsx";
 import { DecideInput, DecideSelect } from "./Decide.tsx";
@@ -969,7 +969,7 @@ function StatusBar(props: { app: App }) {
         </Show>
         <Jobs app={props.app} session={st.current} />
       </div>
-      <Show when={s()}>{(x) => <UsageSegments u={x().usage} limit={(x().model ?? w()?.model)?.contextWindow} hidden={hidden} />}</Show>
+      <Show when={s()}>{(x) => <UsageSegments u={x().usage} limit={modelOf(st, x().id, x().ws).model?.contextWindow} hidden={hidden} />}</Show>
       <For each={statusKeys()}>
         {(plugin) => (
           <Show when={s()?.status[plugin]}>

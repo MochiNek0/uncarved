@@ -1384,6 +1384,8 @@ async function perform(
   done: string[],
   signal: AbortSignal,
   reread: (signal: AbortSignal) => Promise<Element[] | undefined>,
+  /** 脚本已经结束（急停、超时、worker 没了）：下一步之前停下。不交给驱动：步骤做到一半时结束辅助进程会留下按着的键、鼠标键 */
+  ended?: AbortSignal,
 ): Promise<void> {
   const at = async (s: Step, probe = false): Promise<Point> => {
     const p = await locate(s);
@@ -1434,6 +1436,7 @@ async function perform(
   };
   const start = ops.some((o) => o.settles) ? await d.foreground(signal).catch(() => undefined) : undefined;
   for (const [i, op] of ops.entries()) {
+    ended?.throwIfAborted();
     // 实时：wait 就是等这么久（不等新窗口），之后也不等界面停下
     if (state.realtime && steps[i]!.action === "wait") {
       await pause(d, steps[i]!.ms!, signal);
@@ -2098,13 +2101,14 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers", held: new Set(), ...(realtime ? { realtime } : {}) };
     const done: string[] = [];
     const host: ScriptHost = {
+      // ended：脚本结束了（急停、超时、worker 没了），正在做的 act 做完这一步就停
       async look() {
         view = last = await look(d, signal, undefined, false);
         state.moved = false;
         state.scrolled = false;
         return lookData(view);
       },
-      async act(raw) {
+      async act(raw, ended) {
         const steps = (Array.isArray(raw) ? raw : [raw]) as Step[];
         if (!steps.length) throw new Error("act() needs a step or a list of steps");
         if (done.length + steps.length > MAX_SCRIPT_STEPS) throw new Error(`a script can do at most ${MAX_SCRIPT_STEPS} steps`);
@@ -2121,7 +2125,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         }
         const before = done.length;
         try {
-          await perform(d, steps, ops, view, state, done, signal, reread);
+          await perform(d, steps, ops, view, state, done, signal, reread, ended);
         } catch (err) {
           if (!(err instanceof StepFailed)) throw err;
           const so = done.length > before ? ` (done before it: ${done.slice(before).join(", ")})` : "";

@@ -9,12 +9,14 @@ import { Txt } from "./Txt.tsx";
 import type { ModelOptions, ModelPrice, Text } from "../protocol.ts";
 import { priceShort, priceSummary } from "../price.ts";
 import { messages } from "../i18n.ts";
-import { jobsInSession } from "../store.ts";
+import { jobsInSession, modelOf } from "../store.ts";
 
 const m = messages(
   {
     model: "Model",
     noModel: "No model",
+    modelMissing: "Model missing",
+    modelMissingHint: "This session's model is no longer saved, so its requests fail. Choose another model.",
     default: "default",
     retry: "Retry",
     effort: "Reasoning effort",
@@ -40,6 +42,8 @@ const m = messages(
   {
     model: "模型",
     noModel: "没有模型",
+    modelMissing: "模型不在了",
+    modelMissingHint: "这个会话用的模型已经不在保存的模型里，它的请求会失败。请换一个模型。",
     default: "默认",
     retry: "重试",
     effort: "思考力度",
@@ -82,8 +86,9 @@ interface ModelRow {
  */
 export function ModelPicker(props: { app: App; ws: string; down?: boolean; session?: string }) {
   const w = () => props.app.state.workspaces[props.ws];
-  /** 显示的模型：给了会话时是它用的（每个会话用自己的模型），否则是新会话的默认 */
-  const model = () => (props.session ? props.app.state.sessions[props.session]?.model : undefined) ?? w()?.model;
+  /** 显示的模型：给了会话时是它用的（每个会话用自己的模型），否则是新会话的默认；会话记着的模型不在了时没有，显示"模型不在了" */
+  const shownModel = () => modelOf(props.app.state, props.session, props.ws);
+  const model = () => shownModel().model;
   const [options, setOptions] = createSignal<ModelOptions>();
   const [failed, setFailed] = createSignal<string>();
   const [pane, setPane] = createSignal<"root" | "model" | "effort">("root");
@@ -127,7 +132,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean; sessi
   /** 按钮上：模型名，有思考力度时加上 */
   const label = () => {
     const cur = model();
-    if (!cur) return m().noModel;
+    if (!cur) return shownModel().missing ? m().modelMissing : m().noModel;
     const e = cur.effort ?? effortOf(current());
     return e ? `${cur.model} · ${e}` : cur.model;
   };
@@ -185,7 +190,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean; sessi
   return (
     <Menu
       class="model-picker"
-      title={m().model}
+      title={shownModel().missing ? m().modelMissingHint : m().model}
       align={props.down ? "left" : "right"}
       up={!props.down}
       onOpen={() => {

@@ -59,6 +59,8 @@ describe("注册检查（5.5）", () => {
   const cases: Array<[string, RemoteHookSpec]> = [
     ["超时为无穷", remote({ kind: "gate", point: "tool.gate", call, timeoutMs: Infinity })],
     ["超时为 0", remote({ kind: "gate", point: "tool.gate", call, timeoutMs: 0 })],
+    ["超时大到等于关掉", remote({ kind: "gate", point: "tool.gate", call, timeoutMs: 1e15 })],
+    ["缺少超时", { ...remote({ kind: "gate", point: "tool.gate", call }), timeoutMs: undefined } as unknown as RemoteHookSpec],
     ["optional", { ...remote({ kind: "transform", point: "context.build", call }), optional: true } as RemoteHookSpec],
     ["读不存在的字段", remote({ kind: "transform", point: "context.build", call, reads: ["secrets"] })],
     ["写只读字段", remote({ kind: "transform", point: "tool.before", call, writes: ["name"] })],
