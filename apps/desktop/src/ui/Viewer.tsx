@@ -1,12 +1,12 @@
 // 看图：对话里的图片（工具结果、截图、发出去的图片）和输入框里的附件点一下，盖在窗口上看大图。
 // 对话里的图片只有缩略图（最长边 256 px），原图经 item/details 取：先显示缩略图，原图到了换上。
-// Esc、点空白处、右上角的关闭都关掉
+// Esc、点空白处、底部正中的关闭都关掉。关闭不放右上角：那里是窗口的关闭，关掉看图后鼠标停在旁边，容易顺手把应用关了
 
 import { type Accessor, createSignal, onCleanup, onMount, Show } from "solid-js";
 import { messages } from "../i18n.ts";
 import { I } from "./icons.tsx";
 
-const m = messages({ close: "Close" }, { close: "关闭" });
+const m = messages({ close: "Close (Esc)" }, { close: "关闭（Esc）" });
 
 interface Shown {
   /** 现在能显示的：原图到了是原图，没到是缩略图 */

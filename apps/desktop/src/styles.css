@@ -1345,11 +1345,13 @@ header.title .back {
 .viewer {
   position: fixed;
   inset: 0;
-  z-index: 30;
+  /* 盖过窗口的按钮（.window-bar 是 40）：看图开着时点不到关应用 */
+  z-index: 50;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 48px;
+  /* 底下多留一些给关闭：图再大也不压在按钮下面 */
+  padding: 48px 48px 72px;
   background: rgb(0 0 0 / 0.72);
   cursor: zoom-out;
   animation: viewer-in 0.12s ease-out;
@@ -1368,16 +1370,26 @@ header.title .back {
   background: var(--bg);
   cursor: default;
 }
+/* 看图开着时窗口的按钮藏起来：透过半透明的底看得见，却点不到 */
+.shell:has(> .viewer) .window-controls {
+  visibility: hidden;
+}
+/* 关闭在底部正中，离窗口的关闭远：关掉看图后鼠标不会停在关应用的按钮旁边 */
 .viewer .viewer-close {
   position: absolute;
-  top: 12px;
-  right: 12px;
-  padding: 6px;
-  border-radius: var(--radius-sm);
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 32px;
+  height: 32px;
+  justify-content: center;
+  padding: 0;
+  border-radius: 50%;
+  background: rgb(255 255 255 / 0.12);
   color: #fff;
 }
 .viewer .viewer-close:hover:not(:disabled) {
-  background: rgb(255 255 255 / 0.15);
+  background: rgb(255 255 255 / 0.22);
 }
 .attachment .remove {
   position: absolute;
