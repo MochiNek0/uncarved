@@ -149,6 +149,11 @@ export interface Driver {
   keyUp?(keys: string[], signal: AbortSignal): Promise<void>;
   /** 只查急停：用户把鼠标甩到了角落时抛 StoppedError。等待（wait、sleep、按住键）期间用：那时没有别的命令替它查。目前只有 Windows 的驱动有 */
   check?(signal: AbortSignal): Promise<void>;
+  /**
+   * 用户多久没动键鼠了（毫秒，程序注入的输入不算）、低级钩子装上了哪些（1 键盘、2 鼠标）、装不上时的错误码。
+   * 键鼠动作之前驱动自己等用户停手，这个只读、查问题用。目前只有 Windows 的驱动有
+   */
+  idle?(signal: AbortSignal): Promise<{ ms: number; hooked: number; error: number }>;
   /** notches > 0 往下滚 */
   scroll(x: number, y: number, notches: number, signal: AbortSignal): Promise<void>;
   /**
@@ -539,6 +544,10 @@ export function helperDriver(opts: HelperOptions): Driver {
       ? {
           async check(signal: AbortSignal) {
             await run("check", signal);
+          },
+          async idle(signal: AbortSignal) {
+            const [, ms, hooked, error] = (await run("idle", signal)).split(" ");
+            return { ms: Number(ms), hooked: Number(hooked), error: Number(error) };
           },
         }
       : {}),

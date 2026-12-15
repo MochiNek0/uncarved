@@ -6,6 +6,10 @@
 //
 // 急停：每个键鼠动作之前看鼠标是不是在（它所在显示器的）左上角，是的话不执行，回 STOP（用户把鼠标甩到角上就能让它停）。
 //
+// 等用户停手（C# 的 WaitForUser）：键鼠动作之前，用户最近 0.5 s 里动过鼠标或键盘就等，最多 5 s，还在动就不做这一步，
+// 回 ERR 说明。用户的输入由一个低级键鼠钩子（WH_KEYBOARD_LL、WH_MOUSE_LL，单独的线程）记下，程序注入的（jade 自己的
+// SendInput 也是）不算。借鉴 deepseek-harness 的 USER_ACTIVE（2026-12-15）：以前只有急停，用户正在用电脑时 jade 照样点、照样打字。
+//
 // 不碰 jade 自己的窗口（终端、编辑器，见 C# 的 FindOwn）：打进去的字会变成用户的消息。type 每个字之前看前台窗口还是不是开始时那个。
 //
 // 打字：只有 ASCII 时一个字一个 KEYEVENTF_UNICODE；有别的字（中文）时经剪贴板粘贴，粘完换回用户原来的剪贴板。
@@ -1627,7 +1631,7 @@ public static class JadeComputer {
       if (Own(RootAt(wx, wy))) return OWN_POINT;
       double before = away();
       int notches = perNotch > 0 ? (int)Math.Max(1, Math.Min(60, Math.Round(Math.Abs(before) / perNotch))) : 1;
-      SetCursorPos(wx, wy);
+      CursorTo(wx, wy);
       Thread.Sleep(30);
       Send(Mouse(0x800, unchecked((uint)(-120 * notches * Math.Sign(before)))));
       Thread.Sleep(perNotch > 0 ? 500 : 250);
@@ -1751,8 +1755,87 @@ public static class JadeComputer {
     return GetForegroundWindow() == h ? "OK" : "ERR Windows did not let that window come to the front";
   }
 
+  // 用户最后一次动键鼠的时刻（clock 的毫秒）：低级钩子在自己的线程上记，注入的输入不算
+  delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
+  [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int id, HookProc proc, IntPtr mod, uint thread);
+  [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern int GetMessage(out HookMsg m, IntPtr h, uint min, uint max);
+  [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string name);
+  [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput li);
+  [DllImport("kernel32.dll")] static extern uint GetTickCount();
+  [StructLayout(LayoutKind.Sequential)] struct HookMsg { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public int x, y; }
+  [StructLayout(LayoutKind.Sequential)] struct LastInput { public uint cbSize, dwTime; }
+  static readonly System.Diagnostics.Stopwatch userClock = System.Diagnostics.Stopwatch.StartNew();
+  static long lastUser = long.MinValue / 2;
+  // SetCursorPos 产生的移动可能不带"注入"标志：jade 挪鼠标之后这一小会儿里的移动不算用户的
+  static long ownMoveUntil;
+  static HookProc keyHook, mouseHook;
+  static Thread hookThread;
+  // 钩子装上了没有（0 是没装上，GetLastError 记在 hookError）：idle 命令报出来，查问题用
+  static long hooked;
+  static int hookError;
+  const int USER_QUIET_MS = 500;
+  const int USER_WAIT_MS = 5000;
+  static IntPtr KeyHook(int code, IntPtr w, IntPtr l) {
+    // KBDLLHOOKSTRUCT.flags 在偏移 8：LLKHF_INJECTED 0x10
+    if (code >= 0 && (Marshal.ReadInt32(l, 8) & 0x10) == 0) Interlocked.Exchange(ref lastUser, userClock.ElapsedMilliseconds);
+    return CallNextHookEx(IntPtr.Zero, code, w, l);
+  }
+  static IntPtr MouseHook(int code, IntPtr w, IntPtr l) {
+    // MSLLHOOKSTRUCT.flags 在偏移 12：LLMHF_INJECTED 0x1；w 是消息，0x200 是移动
+    if (code >= 0 && (Marshal.ReadInt32(l, 12) & 0x1) == 0) {
+      long now = userClock.ElapsedMilliseconds;
+      if (!(w.ToInt64() == 0x200 && now < Interlocked.Read(ref ownMoveUntil))) Interlocked.Exchange(ref lastUser, now);
+    }
+    return CallNextHookEx(IntPtr.Zero, code, w, l);
+  }
+  static void StartHooks() {
+    if (hookThread != null) return;
+    // 钩子装上之前的输入：GetLastInputInfo（含注入的，这时 jade 还没动过键鼠）
+    var li = new LastInput { cbSize = (uint)Marshal.SizeOf(typeof(LastInput)) };
+    if (GetLastInputInfo(ref li)) lastUser = userClock.ElapsedMilliseconds - (long)unchecked(GetTickCount() - li.dwTime);
+    keyHook = KeyHook;
+    mouseHook = MouseHook;
+    hookThread = new Thread(() => {
+      IntPtr mod = GetModuleHandle(null);
+      IntPtr k = SetWindowsHookEx(13, keyHook, mod, 0);
+      if (k == IntPtr.Zero) hookError = Marshal.GetLastWin32Error();
+      IntPtr ms = SetWindowsHookEx(14, mouseHook, mod, 0);
+      if (ms == IntPtr.Zero) hookError = Marshal.GetLastWin32Error();
+      Interlocked.Exchange(ref hooked, (k != IntPtr.Zero ? 1 : 0) + (ms != IntPtr.Zero ? 2 : 0));
+      HookMsg m;
+      while (GetMessage(out m, IntPtr.Zero, 0, 0) > 0) { }
+    });
+    hookThread.IsBackground = true;
+    hookThread.Start();
+  }
+  static bool AtCorner() {
+    POINT p;
+    if (!GetCursorPos(out p)) return false;
+    var cm = MonitorRect(MonitorFromPoint(p, 1));
+    return p.X <= cm.Left + 2 && p.Y <= cm.Top + 2;
+  }
+  // 用户最近 USER_QUIET_MS 里没动键鼠才往下做；动着就等，最多 USER_WAIT_MS。返回 null 是可以做
+  static string WaitForUser() {
+    long start = userClock.ElapsedMilliseconds;
+    while (true) {
+      long now = userClock.ElapsedMilliseconds;
+      if (now - Interlocked.Read(ref lastUser) >= USER_QUIET_MS) return null;
+      if (AtCorner()) return "STOP";
+      if (now - start >= USER_WAIT_MS) return "ERR someone is using the mouse or keyboard right now (still moving after " + (USER_WAIT_MS / 1000) + " s), so this step was not done and nothing was clicked, typed or pressed: the user may be working on this computer. Give a wait of a few seconds and try again; if it keeps happening, stop and report that the user was using the computer";
+      Thread.Sleep(50);
+    }
+  }
+  static void CursorTo(int x, int y) {
+    Interlocked.Exchange(ref ownMoveUntil, userClock.ElapsedMilliseconds + 150);
+    SetCursorPos(x, y);
+  }
+
   public static string Run(string line) {
+    StartHooks();
     var a = line.Split(' ');
+    // 用户多久没动键鼠了（毫秒）、钩子装上了哪些（1 键盘、2 鼠标）、装不上时的错误码：只读，查问题用
+    if (a[0] == "idle") return "OK " + (userClock.ElapsedMilliseconds - Interlocked.Read(ref lastUser)) + " " + Interlocked.Read(ref hooked) + " " + hookError;
     if (a[0] == "shot") return a.Length > 4 ? Shot(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4])) : Shot(int.Parse(a[1]), a.Length > 2 ? int.Parse(a[2]) : 0);
     if (a[0] == "labels") return Labels(int.Parse(a[1]), a.Length > 2 ? a[2] : "");
     if (a[0] == "zoom") {
@@ -1796,13 +1879,18 @@ public static class JadeComputer {
       var cm = MonitorRect(MonitorFromPoint(p, 1));
       if (p.X <= cm.Left + 2 && p.Y <= cm.Top + 2) return "STOP";
     }
+    // 键鼠动作：用户正在用电脑时先等他停手
+    if (a[0] == "activate" || a[0] == "click" || a[0] == "move" || a[0] == "drag" || a[0] == "scroll" || a[0] == "type" || a[0] == "key" || a[0] == "keydown") {
+      string busy = WaitForUser();
+      if (busy != null) return busy;
+    }
     switch (a[0]) {
       // 只查急停（上面已经查过了）：tool.ts 在 wait、sleep、按住键的时候每隔一会儿发一次
       case "check": return "OK";
       case "activate": return Activate(long.Parse(a[1]));
       case "click": {
         if (Own(RootAt(int.Parse(a[1]), int.Parse(a[2])))) return OWN_POINT;
-        SetCursorPos(int.Parse(a[1]), int.Parse(a[2]));
+        CursorTo(int.Parse(a[1]), int.Parse(a[2]));
         Thread.Sleep(30);
         uint down = Down(a[3]);
         int n = int.Parse(a[4]), hold = a.Length > 5 ? int.Parse(a[5]) : 0;
@@ -1816,7 +1904,7 @@ public static class JadeComputer {
       }
       case "move": {
         int x = int.Parse(a[1]), y = int.Parse(a[2]);
-        SetCursorPos(x, y);
+        CursorTo(x, y);
         MoveTo(x, y);
         return "OK";
       }
@@ -1824,7 +1912,7 @@ public static class JadeComputer {
         int x1 = int.Parse(a[1]), y1 = int.Parse(a[2]), x2 = int.Parse(a[3]), y2 = int.Parse(a[4]);
         if (Own(RootAt(x1, y1)) || Own(RootAt(x2, y2))) return OWN_POINT;
         uint down = Down(a[5]);
-        SetCursorPos(x1, y1);
+        CursorTo(x1, y1);
         MoveTo(x1, y1);
         Thread.Sleep(50);
         Send(Mouse(down, 0));
@@ -1840,7 +1928,7 @@ public static class JadeComputer {
         return "OK";
       }
       case "scroll": {
-        SetCursorPos(int.Parse(a[1]), int.Parse(a[2]));
+        CursorTo(int.Parse(a[1]), int.Parse(a[2]));
         Thread.Sleep(30);
         Send(Mouse(0x800, unchecked((uint)(-120 * int.Parse(a[3])))));
         return "OK";
@@ -1848,7 +1936,7 @@ public static class JadeComputer {
       case "reveal":
         return Reveal(Encoding.UTF8.GetString(Convert.FromBase64String(a[1])), a.Length > 2 ? Encoding.UTF8.GetString(Convert.FromBase64String(a[2])) : "");
       case "scrollto": {
-        SetCursorPos(int.Parse(a[1]), int.Parse(a[2]));
+        CursorTo(int.Parse(a[1]), int.Parse(a[2]));
         return ScrollTo(int.Parse(a[1]), int.Parse(a[2]), a[3] == "bottom" ? 100 : 0);
       }
       case "type": {
