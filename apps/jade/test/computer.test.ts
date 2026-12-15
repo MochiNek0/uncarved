@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, hitNote, HIDDEN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, watchReport, clock, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
+import { blind, hitNote, HIDDEN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
 import { StoppedError, parseElements, parseHit, parseOcr, parseSound, parseWindows, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
 import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
 import { virtualKey } from "../plugins/computer/windows.ts";
@@ -206,9 +206,9 @@ function fakeDriver(opts: Opts = {}) {
   return { calls, settles, driver };
 }
 
-function setup(opts: Opts & { available?: boolean; speech?: ComputerOptions["speech"] } = {}) {
+function setup(opts: Opts & { available?: boolean; speech?: ComputerOptions["speech"]; ring?: boolean } = {}) {
   const { calls, settles, driver } = fakeDriver(opts);
-  const tool = computerTool({ driver: () => driver, available: () => opts.available ?? true, ...(opts.speech ? { speech: opts.speech } : {}) });
+  const tool = computerTool({ driver: () => driver, available: () => opts.available ?? true, ...(opts.speech ? { speech: opts.speech } : {}), ...(opts.ring === false ? { ring: false } : {}) });
   const run = (input: unknown): Promise<ToolResult> => tool.execute(input, { signal: new AbortController().signal } as never);
   return { calls, settles, run, tool };
 }
@@ -324,6 +324,11 @@ describe("computer tool", () => {
     expect(allText(full)).toContain('[80] button "B80" at (3, 398)\n(the list stops at 80 elements, so the window may have more that are not listed');
     const short = await setup({ elements: many.slice(0, 79) }).run({ action: "screenshot" });
     expect(allText(short)).not.toContain("the list stops at");
+    // 脚本的 look() 也说
+    const script = await setup({ elements: many }).run({ code: "const l = await look(); return [l.elements.length, l.full];" });
+    expect(allText(script)).toContain("It returned: [80,true]");
+    const notFull = await setup({ elements: many.slice(0, 79) }).run({ code: "const l = await look(); return [l.elements.length, l.full];" });
+    expect(allText(notFull)).toContain("It returned: [79,null]");
   });
 
   test("the element list names the active window when it has a title", async () => {
@@ -1738,6 +1743,15 @@ describe("computer tool: what a click did", () => {
     expect(firstText(k)).not.toContain("red ring");
   });
 
+  test("with ring: false the screenshot after a click has no ring and nothing mentions one", async () => {
+    const { run, calls } = setup({ probe: { unchanged: true }, ring: false });
+    await run({ action: "screenshot" });
+    const r = await run({ action: "click", x: 100, y: 50 });
+    expect(calls.at(-1)).toBe("shot 1280 q80");
+    expect(firstText(r)).toContain("it probably landed on nothing, or missed what you aimed at)");
+    expect(firstText(r)).not.toContain("red ring");
+  });
+
   test("when the screen does not change after a click, it waits a little longer and then says so", async () => {
     const { run, calls, settles } = setup({ probe: { unchanged: true } });
     await run({ action: "screenshot" });
@@ -1829,15 +1843,41 @@ describe("computer tool: numbers on the screenshot and zoom", () => {
     await run({ action: "zoom", element: 4, width: 100 });
     expect(calls.at(-1)).toBe("zoom 944,988 200x112 side 1280 k 0.5 boxes 4");
     expect(firstText(await run({ action: "zoom", x: 5000, y: 5 }))).toContain("zoom needs element, or x and y");
-    expect(firstText(await run({ action: "zoom", x: 5, y: 5, width: 10 }))).toContain("at least 40");
+    // 太小的框放大到 40（以前报错，白花一轮）
+    const small = await run({ action: "zoom", x: 5, y: 5, width: 10, height: 24 });
+    expect(small.isError).toBeFalsy();
+    expect(calls.at(-1)).toStartWith("zoom 0,0 80x80 ");
+    expect(firstText(await run({ action: "zoom", x: 5, y: 5, width: 0 }))).toContain("zoom width must be a positive integer");
     expect(firstText(await run({ action: "zoom", element: 9 }))).toContain("element must be a number from the latest list");
     const none = setup({ elements: FORM });
     await none.run({ action: "screenshot" });
     expect(firstText(await none.run({ action: "zoom", x: 5, y: 5 }))).toBe("zoom is not available here");
   });
 
+  test("zoom regions look at several parts in one call, after checking all of them", async () => {
+    const { run, calls } = setup({ elements: FORM, probe: {} });
+    await run({ action: "screenshot" });
+    const before = calls.length;
+    const r = await run({ action: "zoom", regions: [{ x: 50, y: 300 }, { element: 4, width: 100 }] });
+    expect(r.isError).toBeFalsy();
+    expect(calls.slice(before)).toEqual(["zoom 0,420 640x360 side 1280 k 0.5 boxes 1,2,3", "zoom 944,988 200x112 side 1280 k 0.5 boxes 4"]);
+    const blocks = r.content as { kind: string; text?: string }[];
+    expect(blocks.map((b) => b.kind)).toEqual(["text", "image", "text", "image"]);
+    expect(blocks[0]!.text).toStartWith("Region 1: zoomed in on (0, 210)–(320, 390)");
+    expect(blocks[2]!.text).toStartWith("Region 2: zoomed in on");
+    // 一块不对：哪一块也不截
+    const n = calls.length;
+    expect(firstText(await run({ action: "zoom", regions: [{ x: 50, y: 300 }, { element: 9 }] }))).toContain("region 2: element must be a number");
+    expect(firstText(await run({ action: "zoom", regions: [{ x: 50, y: 300 }], x: 5 }))).toContain("not both");
+    expect(firstText(await run({ action: "zoom", regions: Array.from({ length: ZOOM_MAX_REGIONS + 1 }, () => ({ x: 5, y: 5 })) }))).toContain(`1 to ${ZOOM_MAX_REGIONS}`);
+    expect(calls.length).toBe(n);
+  });
+
   test("the approval text for zoom names what it looks at", () => {
     expect(explainSteps({ action: "zoom", x: 10, y: 20 }, undefined)).toBe("Take an enlarged picture of the screen around (10, 20) (sent to the model provider). Nothing is clicked or typed.");
+    expect(explainSteps({ action: "zoom", regions: [{ x: 10, y: 20 }, { element: 3 }] }, undefined)).toBe(
+      "Take an enlarged picture of the screen around (10, 20), element [3] (sent to the model provider). Nothing is clicked or typed.",
+    );
   });
 });
 

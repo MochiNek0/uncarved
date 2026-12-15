@@ -32,6 +32,11 @@ const JPEG_QUALITY = 80;
 /** zoom：默认看截图里多宽一块，最小、放大图的长边 */
 const ZOOM_WIDTH = 320;
 const ZOOM_MIN = 40;
+/**
+ * zoom 的 regions 一次最多看几块。blind-chat 里 deepseek 为了分清形近的两个名字，一次 zoom 一块、来回比，
+ * 子会话一半的调用是 zoom（2026-12-15）；几块放进一次调用，一轮就能对比
+ */
+export const ZOOM_MAX_REGIONS = 6;
 const ZOOM_SIDE = 1280;
 /**
  * watch：默认看几秒、最多几秒；张数是秒数（每秒一张），至少 WATCH_MIN_FRAMES 张、最多 WATCH_MAX_FRAMES 张，拼成一张长边 WATCH_SIDE 的图。
@@ -253,6 +258,8 @@ export interface ComputerOptions {
   read?: (content: Block[], signal: AbortSignal) => Promise<string>;
   /** 把控件编号画在截图上（驱动有 labels 时）；默认画 */
   labels?: boolean;
+  /** 在点击之后的截图上画红圈，标出点在了哪里（驱动有 marks 时）；默认画 */
+  ring?: boolean;
   /**
    * watch 时听声音（index.ts 用 speech.ts）：ready 为 true 时同时录电脑正在放的声音，录完交给 transcribe 转成文字；
    * 为 false（还没下载转写程序）时不录，报告里告诉模型用户可以用 /computer speech 装上。没有时不提声音
@@ -295,6 +302,8 @@ interface Input extends Step {
   /** zoom：看多大一块（截图像素） */
   width?: number;
   height?: number;
+  /** zoom：一次看几块，每块同 element / x、y、width、height */
+  regions?: ZoomRegion[];
   /** watch：看几秒 */
   seconds?: number;
 }
@@ -1074,8 +1083,10 @@ export function explainSteps(input: unknown, view: Look | undefined, wins?: read
   const realtime = realtimeOf(input);
   if (i.action === "windows") return "List the open windows: each one's program and title (sent to the model provider). Nothing is clicked or typed.";
   if (i.action === "zoom") {
-    const at = i.element !== undefined ? (view?.elements[i.element - 1] ? `[${i.element}] ${named(view.elements[i.element - 1]!)}` : `element [${i.element}]`) : `(${i.x}, ${i.y})`;
-    return `Take an enlarged picture of the screen around ${at} (sent to the model provider). Nothing is clicked or typed.`;
+    const at = (r: ZoomRegion) =>
+      r.element !== undefined ? (view?.elements[r.element - 1] ? `[${r.element}] ${named(view.elements[r.element - 1]!)}` : `element [${r.element}]`) : `(${r.x}, ${r.y})`;
+    const where = Array.isArray(i.regions) ? i.regions.map(at).join(", ") : at(i);
+    return `Take an enlarged picture of the screen around ${where} (sent to the model provider). Nothing is clicked or typed.`;
   }
   if (i.action === "watch") {
     const secs = typeof i.seconds === "number" ? i.seconds : WATCH_SECONDS;
@@ -1335,6 +1346,8 @@ interface RunState {
   realtime?: boolean;
   /** 最后一次点击（拖动的起点）点在哪里，屏幕坐标：之后的截图上画红圈 */
   mark?: { x: number; y: number };
+  /** 不画红圈（配置 ring: false）：mark 照样记，截图上不画，说明里也不提 */
+  noRing?: true;
   /** 那一点上的控件类型（at() 查到的）：点在输入框里画面没变，是光标本来就在那里，不是点空了 */
   markRole?: string;
 }
@@ -1452,24 +1465,64 @@ async function perform(
       ms += r.ms;
     }
     await quietly(watch(signal, true), signal);
-    if (r.sinceBaseline === false) done[done.length - 1] += ` ${unchanged(steps[i]!.action!, ms, state.markRole)}`;
+    if (r.sinceBaseline === false) done[done.length - 1] += ` ${unchanged(steps[i]!.action!, ms, state.markRole, !state.noRing)}`;
   }
 }
 
 const TEXT_ROLES = new Set(["edit", "document", "combobox"]);
 
+export interface ZoomRegion {
+  element?: number;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+}
+
+/**
+ * zoom 的一块在截图里的范围；参数不对时返回错误。宽高小于 ZOOM_MIN 的放大到 ZOOM_MIN（以前报错，
+ * deepseek 给 20、24 这样的小框被拒，白花一轮），超出截图的裁到截图里
+ */
+export function zoomRegion(r: ZoomRegion, view: Look): { x1: number; y1: number; w: number; h: number } | string {
+  const { shotWidth: sw, shotHeight: sh } = view;
+  if (r === null || typeof r !== "object") return "each region is {element} or {x, y}, with optional width and height";
+  let cx: number, cy: number;
+  if (r.element !== undefined) {
+    if (r.x !== undefined || r.y !== undefined) return "give either element or x and y, not both";
+    const e = Number.isInteger(r.element) ? view.elements[r.element - 1] : undefined;
+    if (!e) return `element must be a number from the latest list (1..${view.elements.length})`;
+    ({ x: cx, y: cy } = shotCenter(e, view));
+  } else if (Number.isInteger(r.x) && Number.isInteger(r.y) && r.x! >= 0 && r.y! >= 0 && r.x! < sw && r.y! < sh) {
+    cx = r.x!;
+    cy = r.y!;
+  } else {
+    return `zoom needs element, or x and y as integers inside the latest screenshot (0..${sw - 1}, 0..${sh - 1}): the center of the part to look at`;
+  }
+  for (const [k, v] of [["width", r.width], ["height", r.height]] as const) {
+    if (v !== undefined && !(Number.isInteger(v) && v > 0)) return `zoom ${k} must be a positive integer (pixels of the latest screenshot)`;
+  }
+  const atLeast = (v: number | undefined) => (v === undefined ? undefined : Math.max(ZOOM_MIN, v));
+  const width = atLeast(r.width);
+  const height = atLeast(r.height);
+  const w = Math.min(sw, width ?? (height !== undefined ? Math.round((height * sw) / sh) : ZOOM_WIDTH));
+  const h = Math.min(sh, height ?? Math.round((w * sh) / sw));
+  const x1 = Math.max(0, Math.min(sw - w, Math.round(cx - w / 2)));
+  const y1 = Math.max(0, Math.min(sh - h, Math.round(cy - h / 2)));
+  return { x1, y1, w, h };
+}
+
 /** 截图上画了红圈时的说明 */
 function ringNote(d: Driver, state: RunState): string {
-  return d.marks && state.mark ? " The red ring in the screenshot marks where the last click was." : "";
+  return d.marks && state.mark && !state.noRing ? " The red ring in the screenshot marks where the last click was." : "";
 }
 
 /** 画面一点没变时接在这一步的说法后面 */
-function unchanged(action: string, ms: number, role?: string): string {
+function unchanged(action: string, ms: number, role?: string, ring = true): string {
   const s = (ms / 1000).toFixed(1);
   // 点进已经有光标的输入框：光标没挪，画面当然不变（没有焦点的输入框点了会出光标、边框变色，算变了）
   if (action === "click" && role && TEXT_ROLES.has(role)) return `(the screen did not change within ${s} s: the text cursor was already in this field and stayed where it was)`;
   if (action === "click" || action === "drag") {
-    return `(the screen did not change within ${s} s: it probably landed on nothing, or missed what you aimed at; the red ring in the screenshot marks where it was)`;
+    return `(the screen did not change within ${s} s: it probably landed on nothing, or missed what you aimed at${ring ? "; the red ring in the screenshot marks where it was" : ""})`;
   }
   return `(the screen did not change within ${s} s: the window may not have taken the ${action === "type" ? "text" : "keys"})`;
 }
@@ -1516,6 +1569,8 @@ export function lookData(l: Look) {
       ...shotCenter(e, l),
     })),
     text: l.texts ?? [],
+    // 列表到了 MAX_ELEMENTS 个：窗口里可能还有没列出来的（同截图后面的 FULL_NOTE）
+    ...(l.full ? { full: true } : {}),
   };
 }
 
@@ -1707,7 +1762,10 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     return { ...screen, elements, ...(title ? { title } : {}), ...(texts.length ? { texts } : {}), ...(ocr ? { ocr } : {}), ...(window ? { window } : {}), ...(labeled ? { labeled: true as const } : {}), ...(full ? { full: true as const } : {}) };
   }
 
-  /** 放大看截图里的一块：现截的，画上截图坐标的网格和这一块里的编号；不改 last，编号、坐标照旧按最新的截图 */
+  /**
+   * 放大看截图里的一块或几块（regions）：现截的，画上截图坐标的网格和这一块里的编号；不改 last，编号、坐标照旧按最新的截图。
+   * 参数全部检查完才截
+   */
   async function zoomIn(input: Input, signal: AbortSignal): Promise<ToolResult> {
     const d = opts.driver();
     if (!d.zoom) return { content: "zoom is not available here", isError: true };
@@ -1716,53 +1774,52 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       last = await look(d, signal);
       return { content: shown("Nothing was zoomed yet: look at this first and give x and y (or element) in it.", last), isError: true };
     }
-    const { shotWidth: sw, shotHeight: sh } = view;
-    let cx: number, cy: number;
-    if (input.element !== undefined) {
-      if (input.x !== undefined || input.y !== undefined) return { content: "give either element or x and y, not both", isError: true };
-      const e = Number.isInteger(input.element) ? view.elements[input.element - 1] : undefined;
-      if (!e) return { content: `element must be a number from the latest list (1..${view.elements.length})`, isError: true };
-      ({ x: cx, y: cy } = shotCenter(e, view));
-    } else if (Number.isInteger(input.x) && Number.isInteger(input.y) && input.x! >= 0 && input.y! >= 0 && input.x! < sw && input.y! < sh) {
-      cx = input.x!;
-      cy = input.y!;
+    let specs: ZoomRegion[];
+    if (input.regions !== undefined) {
+      if (input.element !== undefined || input.x !== undefined || input.y !== undefined || input.width !== undefined || input.height !== undefined) {
+        return { content: "zoom takes regions, or element (or x and y) with width and height, not both", isError: true };
+      }
+      if (!Array.isArray(input.regions) || !input.regions.length || input.regions.length > ZOOM_MAX_REGIONS) {
+        return { content: `zoom regions must be a list of 1 to ${ZOOM_MAX_REGIONS} parts, each {element} or {x, y}, with optional width and height`, isError: true };
+      }
+      specs = input.regions;
     } else {
-      return { content: `zoom needs element, or x and y as integers inside the latest screenshot (0..${sw - 1}, 0..${sh - 1}): the center of the part to look at`, isError: true };
+      specs = [input];
     }
-    for (const [k, v] of [["width", input.width], ["height", input.height]] as const) {
-      if (v !== undefined && !(Number.isInteger(v) && v >= ZOOM_MIN)) return { content: `zoom ${k} must be an integer of at least ${ZOOM_MIN} (pixels of the latest screenshot)`, isError: true };
-    }
-    const w = Math.min(sw, input.width ?? (input.height !== undefined ? Math.round((input.height * sw) / sh) : ZOOM_WIDTH));
-    const h = Math.min(sh, input.height ?? Math.round((w * sh) / sw));
-    const x1 = Math.max(0, Math.min(sw - w, Math.round(cx - w / 2)));
-    const y1 = Math.max(0, Math.min(sh - h, Math.round(cy - h / 2)));
+    const regions: ({ x1: number; y1: number; w: number; h: number } | string)[] = specs.map((r) => zoomRegion(r, view));
+    const bad = regions.findIndex((r) => typeof r === "string");
+    if (bad >= 0) return { content: `${specs.length > 1 ? `region ${bad + 1}: ` : ""}${regions[bad] as string}`, isError: true };
     // 截图坐标 -> 屏幕坐标
-    const kx = view.width / sw;
-    const ky = view.height / sh;
+    const kx = view.width / view.shotWidth;
+    const ky = view.height / view.shotHeight;
     const left = view.left ?? 0;
     const top = view.top ?? 0;
-    const region = { x: Math.round(left + x1 * kx), y: Math.round(top + y1 * ky), width: Math.round(w * kx), height: Math.round(h * ky) };
-    const boxes = view.elements.flatMap((e, i) =>
-      e.x < region.x + region.width && e.x + e.width > region.x && e.y < region.y + region.height && e.y + e.height > region.y
-        ? [{ x: e.x, y: e.y, width: e.width, height: e.height, n: i + 1 }]
-        : [],
-    );
+    const content: Block[] = [];
     try {
-      const z = await d.zoom(region, ZOOM_SIDE, JPEG_QUALITY, { left, top, k: sw / view.width }, boxes, signal);
-      return {
-        content: [
+      for (const [n, r] of regions.entries()) {
+        const { x1, y1, w, h } = r as { x1: number; y1: number; w: number; h: number };
+        const region = { x: Math.round(left + x1 * kx), y: Math.round(top + y1 * ky), width: Math.round(w * kx), height: Math.round(h * ky) };
+        const boxes = view.elements.flatMap((e, i) =>
+          e.x < region.x + region.width && e.x + e.width > region.x && e.y < region.y + region.height && e.y + e.height > region.y
+            ? [{ x: e.x, y: e.y, width: e.width, height: e.height, n: i + 1 }]
+            : [],
+        );
+        const z = await d.zoom(region, ZOOM_SIDE, JPEG_QUALITY, { left, top, k: view.shotWidth / view.width }, boxes, signal);
+        content.push(
           text(
-            `Zoomed in on (${x1}, ${y1})–(${x1 + w}, ${y1 + h}) of the latest screenshot, ${z.zoom}x, as the screen is now; nothing was clicked. ` +
-              "The red grid lines are labelled with x (top edge) and y (left edge) in the latest screenshot: to click something here, give x and y read off them" +
+            `${regions.length > 1 ? `Region ${n + 1}: z` : "Z"}oomed in on (${x1}, ${y1})–(${x1 + w}, ${y1 + h}) of the latest screenshot, ${z.zoom}x, as the screen is now; nothing was clicked. ` +
+              (n === 0 ? "The red grid lines are labelled with x (top edge) and y (left edge) in the latest screenshot: to click something here, give x and y read off them" : "Grid as above") +
               (boxes.length ? "; numbered boxes are elements of the latest list, which you can click by number." : "."),
           ),
           { kind: "image", source: { type: "base64", media_type: z.mediaType, data: z.data.toString("base64") }, origin: { by: "tool", name: "computer" }, trust: "untrusted" },
-        ],
-      };
+        );
+      }
+      return { content };
     } catch (err) {
       if (err instanceof StoppedError) throw err;
       signal.throwIfAborted();
-      return { content: `could not zoom: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+      const so = content.length ? ` (after ${content.length / 2} of ${regions.length})` : "";
+      return { content: `could not zoom${so}: ${err instanceof Error ? err.message : String(err)}`, isError: true };
     }
   }
 
@@ -2132,6 +2189,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         : (opts.labels !== false ? "Each element's number is also drawn on the screenshot, on a small colored tag at its top-left corner. " : "") +
           "Before clicking by coordinates something small, or something the list does not have (an icon in a game, a spot in a picture), give action zoom with x and y (or element) at it: " +
           "it returns that part of the screen enlarged, with grid lines labelled in coordinates of the latest screenshot, so you can read off exact x and y; it clicks nothing. " +
+          `To compare several things (names that look alike, icons), give them all in one zoom as regions (up to ${ZOOM_MAX_REGIONS}), not one zoom each. ` +
           "To see what a video shows (or anything that moves over time), start it playing and give action watch with seconds (how long, default " + WATCH_SECONDS + ", at most " + WATCH_MAX_SECONDS + "): " +
           "it takes a picture about every second of the video playing in the page (or of element, or of the active window when there is no video) and returns them in one picture, numbered in order, " +
           "with the video's progress and the captions and on-screen comments shown meanwhile" +
@@ -2173,7 +2231,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       "a click or select by number after a scroll in the same list is not done; end the list after the scroll and click in the next call (coordinates still work). " +
       "When what to do next depends on what appears (scroll until some text shows up, go through items one by one and read each, retry until something changes), " +
       "give code instead: JavaScript run as the body of an async function, with only these functions (no require, fetch, files or timers): " +
-      "await look() returns {title, elements: [{n, role, name, value?, checked?, selected?, disabled?, scroll?, x, y}], text: [lines]} for the screen now (no image; x, y are screenshot coordinates of the center, scroll is percent down); " +
+      "await look() returns {title, elements: [{n, role, name, value?, checked?, selected?, disabled?, scroll?, x, y}], text: [lines]} for the screen now (no image; x, y are screenshot coordinates of the center, scroll is percent down; full: true when the list stopped at " + MAX_ELEMENTS + " elements and the window may have more); " +
       "await act(step or [steps]) runs steps written exactly like the actions list, with element numbers from the latest look() (or from the screenshot you are looking at, before the first look()), and returns what was done; " +
       "it throws an Error if a step fails, which you can catch; " +
       `await sleep(ms); log(...) and the returned value come back to you (up to ${MAX_LOG_CHARS} characters). ` +
@@ -2207,6 +2265,15 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         },
         width: { type: "integer", description: `zoom: how wide a part of the latest screenshot to look at, default ${ZOOM_WIDTH}` },
         height: { type: "integer", description: "zoom: how tall a part, default in the screenshot's proportions" },
+        regions: {
+          type: "array",
+          description: `zoom: several parts in one call (up to ${ZOOM_MAX_REGIONS}), each with element or x and y, and optional width and height; instead of element, x, y, width and height`,
+          items: {
+            type: "object",
+            properties: { element: { type: "integer" }, x: { type: "integer" }, y: { type: "integer" }, width: { type: "integer" }, height: { type: "integer" } },
+            additionalProperties: false,
+          },
+        },
         seconds: { type: "number", description: `watch: how long to watch, default ${WATCH_SECONDS}, at most ${WATCH_MAX_SECONDS}` },
         actions: {
           type: "array",
@@ -2301,7 +2368,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       const done: string[] = [];
       const view = tracking ? seen : last;
       // 模型看的截图之后屏幕有没有可能变过：同一次回复里前面的调用已经跑过（last 换了）
-      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below", held: new Set(), ...(realtimeOf(input) ? { realtime: true } : {}) };
+      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below", held: new Set(), ...(realtimeOf(input) ? { realtime: true } : {}), ...(opts.ring === false ? { noRing: true as const } : {}) };
       try {
         if (ops.some((o) => o.needsPoint)) {
           if (!view) {
@@ -2318,7 +2385,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         } finally {
           await releaseHeld(d, state.held, done);
         }
-        last = await look(d, signal, state.mark);
+        last = await look(d, signal, state.noRing ? undefined : state.mark);
         const result = shown(`${done.length ? `Done: ${done.join(", ")}.` : "Screenshot."}${ringNote(d, state)}`, last);
         // 提醒是这里写的，不是屏幕上的内容
         const note: Block = { kind: "text", text: ONE_STEP_NOTE, origin: { by: "tool", name: "computer" }, trust: "trusted" };
@@ -2332,7 +2399,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         signal.throwIfAborted();
         const so = done.length ? ` Done before that: ${done.join(", ")}.` : "";
         if (err instanceof StepFailed) {
-          last = await look(d, signal, state.mark);
+          last = await look(d, signal, state.noRing ? undefined : state.mark);
           const before = done.length ? `Done: ${done.join(", ")}. ` : "";
           const rest = done.length + 1 < ops.length ? " The steps after it were not run." : "";
           return { content: shown(`${before}Step ${done.length + 1} failed: ${err.message}.${rest}${ringNote(d, state)}`, last), isError: true };

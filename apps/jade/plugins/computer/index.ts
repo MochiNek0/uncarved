@@ -347,7 +347,17 @@ export default definePlugin({
         platform === "windows" && ctx.config.hear !== false && ctx.config.hear !== "false"
           ? { ready: () => speechInstalled(home), transcribe: (wav: string, signal: AbortSignal) => transcribe(home, wav, signal), install: `/computer speech (it downloads about ${DOWNLOAD_MB} MB)` }
           : undefined;
-      const tool = computerTool({ driver: () => (driver ??= newDriver()), available, platform, ...(read ? { read } : {}), ...(speech ? { speech } : {}) });
+      // 截图上的编号、点击处的红圈：配置 labels: false、ring: false 时不画（评测台比较有没有它们）
+      const off = (v: unknown) => v === false || v === "false";
+      const tool = computerTool({
+        driver: () => (driver ??= newDriver()),
+        available,
+        platform,
+        ...(read ? { read } : {}),
+        ...(speech ? { speech } : {}),
+        ...(off(ctx.config.labels) ? { labels: false } : {}),
+        ...(off(ctx.config.ring) ? { ring: false } : {}),
+      });
       ctx.kernel.tool(tool);
       active = tool;
       await ctx.effect(() => () => {

@@ -159,6 +159,8 @@ export interface Report {
   label: string;
   startedAt: string;
   mode: string;
+  /** --computer 给的 "jade/computer" 配置 */
+  computer?: Record<string, unknown>;
   model?: string;
   runs: RunResult[];
 }

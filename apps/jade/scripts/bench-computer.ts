@@ -3,6 +3,7 @@
 //
 //   bun scripts/bench-computer.ts [--tasks notepad,form] [--runs 3] [--mode yolo|auto] [--label <name>]
 //                                 [--timeout <minutes>] [--baseline <report.json>] [--keep] [--list]
+//                                 [--computer labels=false,ring=false]
 //
 // 它真的会操作这台电脑：运行期间别碰键鼠，鼠标移到屏幕左上角能停下当前任务（computer 工具的急停）。
 // 每次运行用 jade -p --json，JADE_COMPUTER=1，临时 JADE_HOME（从 ~/.jade 或 $JADE_HOME 复制 .env、models.json、config.json，
@@ -43,6 +44,14 @@ function args() {
     label: get("--label") ?? mode,
     timeoutMs: Number(get("--timeout") ?? 5) * 60_000,
     baseline: get("--baseline"),
+    // 合进这次的 config.json 的 "jade/computer"，例如 labels=false,ring=false（比较截图上画不画编号、红圈）
+    computer: Object.fromEntries(
+      (get("--computer")?.split(",") ?? []).map((kv) => {
+        const [k, v] = kv.split("=");
+        if (!k || v === undefined) throw new Error("--computer takes key=value,key=value");
+        return [k, v === "true" ? true : v === "false" ? false : v];
+      }),
+    ) as Record<string, unknown>,
     keep: a.includes("--keep"),
     list: a.includes("--list"),
   };
@@ -215,6 +224,7 @@ async function main() {
   const configFile = path.join(home, "config.json");
   const config = existsSync(configFile) ? (JSON.parse(readFileSync(configFile, "utf8")) as Record<string, Record<string, unknown>>) : {};
   config["jade/approval"] = { ...config["jade/approval"], mode: o.mode };
+  config["jade/computer"] = { ...config["jade/computer"], ...o.computer };
   writeFileSync(configFile, JSON.stringify(config, null, 2));
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
@@ -226,7 +236,7 @@ async function main() {
   await sleep(5000);
 
   const site = await startSite();
-  const report: Report = { label: o.label, startedAt: new Date().toISOString(), mode: o.mode, runs: [] };
+  const report: Report = { label: o.label, startedAt: new Date().toISOString(), mode: o.mode, ...(Object.keys(o.computer).length ? { computer: o.computer } : {}), runs: [] };
   try {
     for (const task of o.tasks) {
       for (let run = 1; run <= o.runs; run++) {
