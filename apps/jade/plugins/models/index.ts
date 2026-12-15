@@ -542,17 +542,19 @@ export default definePlugin({
         countdowns.delete(id);
         retryShows.delete(id);
       });
-      // 会话用的模型：建会话时的默认（子会话是父会话的），恢复的会话是日志里记的
-      const leave = setup?.join(id, ctx.session.parent?.sessionId, () => {
-        try {
-          const v = ctx.session.state().derived[MODEL_REF_KEY];
-          return isRef(v) ? v : null;
-        } catch {
-          // session() 里还读不到会话的状态
-          return undefined;
-        }
-      });
-      if (leave) ctx.signal.addEventListener("abort", leave);
+      // 会话用的模型：建会话时的默认（子会话是父会话的），恢复的会话是日志里记的。
+      // 经 ctx.effect 登记（start 同步执行，session() 返回时已经登记好）：作用域关闭或回滚时去掉
+      void ctx.effect(() =>
+        setup?.join(id, ctx.session.parent?.sessionId, () => {
+          try {
+            const v = ctx.session.state().derived[MODEL_REF_KEY];
+            return isRef(v) ? v : null;
+          } catch {
+            // session() 里还读不到会话的状态
+            return undefined;
+          }
+        }),
+      );
       // ext[provider id] 由那个 provider 解释（4.7），这里的 provider 就是 jade/models，别的 provider 不看。
       // 用的模型先记进日志再发（I-5），恢复会话时接着用它
       ctx.kernel.hook({
