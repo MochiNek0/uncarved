@@ -642,7 +642,7 @@ func startWatch() {
   if UserInput.started || !AXIsProcessTrusted() { return }
   UserInput.started = true
   // 监听装上之前的输入：系统记的硬件输入时间
-  let secs = CGEventSourceSecondsSinceLastEventType(.hidSystemState, anyInput)
+  let secs = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyInput)
   if secs.isFinite && secs >= 0 {
     let t = nowMs() - Int64(secs * 1000)
     withInput { UserInput.last = t }
@@ -689,7 +689,7 @@ func lastUserMs() -> Int64 {
     if CGEvent.tapIsEnabled(tap: p) { return user }
     withInput { UserInput.lost = 1 }
   }
-  let secs = CGEventSourceSecondsSinceLastEventType(.hidSystemState, anyInput)
+  let secs = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyInput)
   guard secs.isFinite && secs >= 0 else { return user }
   let t = now - Int64(secs * 1000)
   return t > injected + 150 ? max(user, t) : user
@@ -1114,7 +1114,11 @@ async function compiled(signal: AbortSignal): Promise<string> {
     p.on("error", (e) => reject((e as NodeJS.ErrnoException).code === "ENOENT" ? new Error("swiftc was not found: install the Xcode command line tools (xcode-select --install)") : e));
     p.on("close", (code) => resolve({ code, err }));
   });
-  if (out.code !== 0) throw new Error(`could not compile the macOS helper: ${out.err.trim().slice(-1500)}`);
+  if (out.code !== 0) {
+    // swiftc 一次报出所有错误，每条后面跟着几行源码和说明：只取末尾会截掉前面的错误，所以先挑出 error: 行
+    const errors = [...new Set(out.err.split("\n").filter((l) => /\berror:/.test(l)).map((l) => l.trim()))].join("\n");
+    throw new Error(`could not compile the macOS helper: ${(errors || out.err.trim()).slice(-4000)}`);
+  }
   await rename(tmp, bin);
   return bin;
 }
