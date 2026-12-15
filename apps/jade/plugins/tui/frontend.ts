@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Frontend, Job, JobRequest, OpenOptions, Session, SessionManager, SessionUI, StatusSegment, Text, UI } from "@uncarved/jade-api";
-import { errorText, InputController } from "@uncarved/jade-api/frontend";
+import { errorText, InputController, suggested, suggestion } from "@uncarved/jade-api/frontend";
 import type { Commands, Completions, EventRenderer, Keys, Models, Renderers, SessionIndex, ToolRenderer, Withdraw } from "@uncarved/jade-api/services";
 import { InputHistory } from "./history.ts";
 import { ansi, dim, red, safeScreen, yellow, type CommandInfo, type CompletionInfo, type JobInfo, type Screen } from "./screen.ts";
@@ -38,7 +38,7 @@ const USAGE = `usage: jade [prompt] [--resume <session id> | --continue]
 
 Starts the terminal interface. With a prompt, sends it first.
   -c, --continue  continue the most recent session in this directory
-  -r, --resume    resume a session by id (inside jade, /resume lists them)
+  -r, --resume    resume a session by id
 Run one prompt without the interface: jade -p <prompt> (jade -p --help for more)
 jade's own commands (plugins, update, --safe): jade help`;
 
@@ -378,7 +378,7 @@ function parse(argv: readonly string[]): { prompt?: string; resume?: string; con
     else if (a === "-c" || a === "--continue") out.cont = true;
     else if (a === "--resume" || a === "-r") {
       const id = argv[++i];
-      if (!id) return `${a} needs a session id (inside jade, /resume lists the sessions)`;
+      if (!id) return `${a} needs a session id`;
       out.resume = id;
     } else if (a.startsWith("-")) return `unknown option ${a}`;
     else words.push(a);
@@ -490,17 +490,19 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
 
   let current: Session | undefined;
   let unsubscribe: (() => void) | undefined;
-  const canRetry = () => {
-    // /retry 是注册表里的一条命令（jade/sessions 的）：没有插件提供它时不提
-    if (!safely(() => commands.get("retry"), undefined)) return false;
+  /** 上一轮失败后提示用户怎样不加消息重新请求：哪条命令做这件事由注册表说（Command.suggest 的 turn-failed），没有时不提 */
+  const retryHint = (): string | undefined => {
+    const how = suggested(commands, "turn-failed");
+    if (how.length === 0) return undefined;
     // state 每次都拷贝整段历史，只取一次
     const state = current?.state;
     const last = state?.messages.at(-1);
-    if (state?.phase !== "idle" || last?.role !== "user") return false;
-    // 模型还没回复就按了 esc：这条消息会被撤回，/retry 没有可以重新请求的。
+    if (state?.phase !== "idle" || last?.role !== "user") return undefined;
+    // 模型还没回复就按了 esc：这条消息会被撤回，没有可以重新请求的。
     // jade/withdraw 在这一轮结束、显示过 turn.ended 之后才记下撤回，所以看的是 esc 时交给它的那一轮
     const withdrawing = input.withdrawing;
-    return !(withdrawing?.session === current!.id && withdrawing.messages === state.messages.length && !last.content.some((b) => b.kind === "tool_result"));
+    if (withdrawing?.session === current!.id && withdrawing.messages === state.messages.length && !last.content.some((b) => b.kind === "tool_result")) return undefined;
+    return `[${how.map((c) => `send /${c.name} to ${c.text}`).join(", or ")}]`;
   };
 
   const view: Transcript = transcript({
@@ -508,7 +510,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     cwd,
     contextWindow: () => modelOf(current?.id)?.contextWindow ?? 0,
     maxTokens: () => modelOf(current?.id)?.maxTokens,
-    canRetry,
+    retryHint,
     renderer: (tool) => {
       const found = safely(() => renderers.forTool(tool), undefined);
       return found && { plugin: found.plugin, renderer: ansiTool(found.renderer) };
@@ -544,7 +546,8 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     if (held) {
       screen.log(yellow(`Plugins changed since this session was last used: ${held.plugins.map((p) => `${p.id}@${p.version}`).join(", ")}`));
       if (held.resolution === "abort") {
-        screen.log(red("A plugin requires this session to stop. Restore the previous plugins to continue it, or /clear to start a new one."));
+        const how = suggestion(commands, "session-held");
+        screen.log(red(`A plugin requires this session to stop. Restore the previous plugins to continue it${how ? `, or use ${how}` : ""}.`));
         return;
       }
       const ok =

@@ -106,6 +106,7 @@ export default definePlugin({
     commands.register({
       name: "clear",
       description: "start a new session (the current one stays resumable)",
+      suggest: { "no-session": "start a new session", "session-held": "start a new session" },
       async run(_args, c) {
         const previous = c.sessions.current;
         await c.sessions.open();
@@ -117,6 +118,7 @@ export default definePlugin({
       name: "resume",
       args: "[session id]",
       description: "continue an earlier session in this directory",
+      suggest: { "no-session": "continue an earlier session" },
       async run(args, c) {
         let id: string | undefined = args.trim() || undefined;
         if (!id) {
@@ -176,6 +178,7 @@ export default definePlugin({
     commands.register({
       name: "retry",
       description: "ask the model again after a failed request",
+      suggest: { "turn-failed": "request again without adding a message" },
       async run(_args, c) {
         const s = c.sessions.current;
         if (!s || s.state.messages.at(-1)?.role !== "user") return "Nothing to retry: the last request did not fail before the model answered.";

@@ -365,6 +365,8 @@ function fromAssistant(m: Message): ChatMessage[] {
       : [],
   );
   // 思考块和 opaque 块在这个格式里无法回传，省略；省略后什么都不剩时整条省略，内容为空的 assistant 消息会被拒绝
+  // （2026-12-16 实测：直连 DeepSeek 的 deepseek-v4.1-flash-1214 开着思考、工具调用之后不发回 reasoning_content 照样接受，发回也接受；
+  // 据 DeepSeek 文档，旧的 deepseek-reasoner 见到它会拒绝（没实测）。所以不发回。同一个服务的 Anthropic 格式则必须带回带签名的 thinking 块，那边原样回传）
   if (!text && toolCalls.length === 0) return [];
   return [{ role: "assistant", content: text || null, ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}) }];
 }

@@ -26,7 +26,7 @@ function setup() {
     clear: noop,
     close: async () => {},
   } as unknown as Screen;
-  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, canRetry: () => false });
+  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, retryHint: () => undefined });
   const event = (type: string, data: unknown) => t.onNotice({ type: "event", event: { type, data, origin: { by: "kernel" } } as unknown as LogEvent });
   return { t, event, speeds, streamed };
 }
@@ -64,7 +64,7 @@ test("cache hit rate: a missing field after a report means 0%, but a different m
   const caches: ({ last: number; avg: number } | undefined)[] = [];
   const noop = () => {};
   const screen = { busy: noop, stream: noop, endStream: noop, status: (s: Partial<StatusInfo>) => "cache" in s && caches.push(s.cache) } as unknown as Screen;
-  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, canRetry: () => false });
+  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, retryHint: () => undefined });
   const reply = (model: string, usage: object) =>
     t.onNotice({ type: "event", event: { type: "model.responded", data: { content: [], usage }, origin: { by: "model", provider: "p", model } } as unknown as LogEvent });
   reply("a", { inputTokens: 100, cacheReadTokens: 80 });
@@ -77,7 +77,7 @@ test("cache hit rate: the average covers this session's requests to the model, a
   const caches: ({ last: number; avg: number } | undefined)[] = [];
   const noop = () => {};
   const screen = { busy: noop, stream: noop, endStream: noop, status: (s: Partial<StatusInfo>) => "cache" in s && caches.push(s.cache) } as unknown as Screen;
-  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, canRetry: () => false });
+  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, retryHint: () => undefined });
   const reply = (model: string, usage: object) =>
     t.onNotice({ type: "event", event: { type: "model.responded", data: { content: [], usage }, origin: { by: "model", provider: "p", model } } as unknown as LogEvent });
   reply("a", { inputTokens: 100, cacheReadTokens: 0 });
@@ -150,7 +150,7 @@ function recording(cwd = "/", renderer?: TranscriptOptions["renderer"], eventRen
     screen,
     cwd,
     contextWindow: () => 100_000,
-    canRetry: () => false,
+    retryHint: () => undefined,
     renderer: (tool) => renderer?.(tool) ?? own.get(tool),
     eventRenderer: (type) => eventRenderer?.(type) ?? events.get(type),
   });
@@ -238,7 +238,7 @@ test("a plugin event rendered as user input uses the normal message layout and f
     screen,
     cwd: "/",
     contextWindow: () => 100_000,
-    canRetry: () => false,
+    retryHint: () => undefined,
     eventRenderer: (type) => (type === "jade/steer/said" ? { plugin: "jade/steer", renderer: said } : undefined),
   });
   const text = Array.from({ length: 13 }, (_, i) => `line${i + 1}`).join("\n");
@@ -298,7 +298,7 @@ test("a plugin's colored result line is clipped by visible characters, never ins
   const screen = { interactive: false, log: noop, amend: (_id: string, text: string) => amended.push(text), progress: noop, stream: noop, endStream: noop, busy: noop, status: noop } as unknown as Screen;
   const g = (s: string) => `\x1b[32m${s}\x1b[39m`;
   const renderer: ToolRenderer = { tool: "deploy", result: () => ({ line: "x".repeat(198) + g("hello") }) };
-  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, canRetry: () => false, renderer: (tool) => (tool === "deploy" ? { plugin: "x/deploy", renderer } : undefined) });
+  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, retryHint: () => undefined, renderer: (tool) => (tool === "deploy" ? { plugin: "x/deploy", renderer } : undefined) });
   const event = (type: string, data: unknown) => t.onNotice({ type: "event", event: { type, data, origin: { by: "kernel" } } as unknown as LogEvent });
   event("model.responded", { content: [{ kind: "tool_use", id: "d1", name: "deploy", input: {} }], usage: {} });
   event("tool.decided", { toolUseId: "d1", input: {}, decision: "allow", decidedBy: "policy" });
@@ -309,7 +309,7 @@ test("a plugin's colored result line is clipped by visible characters, never ins
 test("a sub-agent's usage comes from the jade/task/subagent event, not from the tool result", async () => {
   const noop = () => {};
   const screen = { interactive: false, log: noop, amend: noop, progress: noop, stream: noop, endStream: noop, busy: noop, status: noop } as unknown as Screen;
-  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, canRetry: () => false });
+  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, retryHint: () => undefined });
   await t.replay(
     [
       { type: "tool.completed", data: { toolUseId: "t1", content: [], child: { sessionId: "child-1" } }, origin: { by: "kernel" } } as unknown as LogEvent,
@@ -324,7 +324,7 @@ test("a long user message is echoed as its first lines, the rest folded under th
   const logged: { text: string; details?: string }[] = [];
   const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
   const screen = { log: (text: string, o?: { details?: string }) => logged.push({ text: plain(text), ...(o?.details ? { details: plain(o.details) } : {}) }) } as unknown as Screen;
-  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, canRetry: () => false });
+  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, retryHint: () => undefined });
   t.echo("short\nmessage");
   t.echo(Array.from({ length: 30 }, (_, i) => `line-${i}`).join("\n"));
   // 前后空不空行由界面按 kind 定

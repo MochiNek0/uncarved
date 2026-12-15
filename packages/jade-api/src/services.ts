@@ -26,9 +26,20 @@ export interface Command {
   prefix?: string;
   /** 输入框里打了简写时显示的说明，例如 "shell command · you run it, not the agent" */
   prefixHint?: string;
+  /**
+   * 前端在这些情况下可以向用户提起这条命令，值是一句说明（2026-12-16 加）。前端只认识情况，不认识命令的名字（原则 1），
+   * 例如 jade/sessions 的 /retry 给 { "turn-failed": "request again without adding a message" }。没有命令提起某种情况时前端什么都不提
+   */
+  suggest?: Partial<Record<CommandSituation, string>>;
   /** 字符串：显示给用户；{ prompt }：作为用户消息发给模型；不返回：什么也不做 */
   run(args: string, ctx: CommandContext): CommandResult | Promise<CommandResult>;
 }
+
+/**
+ * 前端会向用户提起命令的情况：上一轮失败、可以不加消息重新请求（turn-failed）；没有打开的会话（no-session）；
+ * 插件要求这个会话停下、恢复不了（session-held）
+ */
+export type CommandSituation = "turn-failed" | "no-session" | "session-held";
 
 export type CommandResult = Text | { prompt: string } | void | undefined;
 
@@ -60,7 +71,7 @@ export interface Commands {
   /** 按名字找（不分大小写） */
   get(name: string): CommandEntry | undefined;
   /** 全部命令，按名字排序 */
-  list(): { name: string; args?: string; description?: string; instant?: boolean; prefix?: string; prefixHint?: string; plugin: string }[];
+  list(): { name: string; args?: string; description?: string; instant?: boolean; prefix?: string; prefixHint?: string; suggest?: Command["suggest"]; plugin: string }[];
   /** 用这个简写字符的命令 */
   byPrefix(prefix: string): CommandEntry | undefined;
 }

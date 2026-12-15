@@ -51,7 +51,7 @@ export default definePlugin({
       },
       list: () =>
         [...registry.values()]
-          .map(({ command: c, plugin }) => ({ name: c.name, ...(c.args ? { args: c.args } : {}), ...(c.description ? { description: c.description } : {}), ...(c.instant ? { instant: true } : {}), ...(c.prefix ? { prefix: c.prefix } : {}), ...(c.prefixHint ? { prefixHint: c.prefixHint } : {}), plugin }))
+          .map(({ command: c, plugin }) => ({ name: c.name, ...(c.args ? { args: c.args } : {}), ...(c.description ? { description: c.description } : {}), ...(c.instant ? { instant: true } : {}), ...(c.prefix ? { prefix: c.prefix } : {}), ...(c.prefixHint ? { prefixHint: c.prefixHint } : {}), ...(c.suggest ? { suggest: { ...c.suggest } } : {}), plugin }))
           .sort((a, b) => a.name.localeCompare(b.name)),
     }));
   },

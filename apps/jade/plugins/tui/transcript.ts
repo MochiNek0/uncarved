@@ -17,8 +17,8 @@ export interface TranscriptOptions {
   contextWindow(): number;
   /** 每次回复的输出上限（回复被截断时的提示用）；没有时说是服务的默认值 */
   maxTokens?(): number | undefined;
-  /** 上一轮失败后能否用 /retry 重新请求 */
-  canRetry(): boolean;
+  /** 上一轮失败后怎样不加消息重新请求（一行提示）；不能时 undefined */
+  retryHint(): string | undefined;
   /** 插件为自己的工具注册的显示方式（随会话的插件实例变） */
   renderer?(tool: string): { plugin: string; renderer: ToolRenderer } | undefined;
   /** 插件为自己的事件注册的显示方式，按完整的事件类型 */
@@ -433,7 +433,8 @@ export function transcript(opts: TranscriptOptions): Transcript {
           const limit = max ? `${max} tokens` : "the provider's default";
           screen.log(yellow(`[reply cut off at the output limit (${limit})]`));
         } else if (d.reason !== "end") screen.log(yellow(`[turn ended: ${d.reason}${d.error ? ` — ${d.error}` : ""}]`));
-        if (self.turnFailed && !replaying && opts.canRetry()) screen.log(dim("[send /retry to request again without adding a message]"));
+        const hint = self.turnFailed && !replaying ? opts.retryHint() : undefined;
+        if (hint) screen.log(dim(hint));
         return;
       }
       default:

@@ -310,7 +310,7 @@ jade 对每一条的回答：5.2–5.4、3.3、3.5、第 6 节。
 | `jade/print` | `frontend@1`（`-p`）、`ui@1` | — | `-p` 模式 |
 | `jade/serve` | `frontend@1`（`--serve`）、`ui@1`：无头常驻，stdin/stdout 一行一个 JSON，用 `sessions.start` 同时跑多个会话 | — | 新增（2026-11-25） |
 | `jade/desktop` | `frontend@1`（`--desktop`）、`ui@1`（按调用方给，问题带着会话）：桌面版外壳的前端，stdin/stdout 上的 JSON-RPC，多会话、能交互，协议见 [desktop.md](./desktop.md) | `commands@1`、`renderers@1` | 新增（2026-12-07） |
-| `jade/commands` | `commands@1`：`register`、`get`、`list`、`byPrefix`。只登记不执行，前端带着 `{ signal, ui, sessions, print }` 调用 `run`。命令可以带一个字符的简写 `prefix`（jade/shell 的 `/sh` 是 `!`）和输入框里的说明 `prefixHint`；简写被占了时命令照常注册、没有简写 | — | 插件命令（`PluginCommand`）。自定义命令（Markdown 文件）以后由单独的插件注册进来 |
+| `jade/commands` | `commands@1`：`register`、`get`、`list`、`byPrefix`。只登记不执行，前端带着 `{ signal, ui, sessions, print }` 调用 `run`。命令可以带一个字符的简写 `prefix`（jade/shell 的 `/sh` 是 `!`）和输入框里的说明 `prefixHint`；简写被占了时命令照常注册、没有简写。`suggest`（2026-12-16 加）：在哪些情况下前端可以向用户提起这条命令、怎么说（`turn-failed` 上一轮失败、`no-session` 没有打开的会话、`session-held` 插件要求会话停下），前端经 jade-api 的 `suggested`/`suggestion` 按情况问注册表，不认识 `/retry`、`/clear`、`/resume` 这些名字（原则 1）；jade/sessions 给这三条命令填了它 | — | 插件命令（`PluginCommand`）。自定义命令（Markdown 文件）以后由单独的插件注册进来 |
 | `jade/keys` | `keys@1`：`register`、`get`、`list`；`shift+tab` 也可以注册 | — | 快捷键 |
 | `jade/completions` | `completions@1`：`register`、`list`。输入框补全的注册表：触发字符、占位提示里的说明、候选菜单下的说明、候选（像路径一样用 / 分层）。前端只管列、排序、插入 | — | 原来写死在 jade/tui 里的 `@` 补全（2026-11-12 拆出） |
 | `jade/renderers` | `renderers@1`：`tool`、`event`、`forTool`、`forEvent` | — | `ToolRenderer`、`EventRenderer`。`jade/fs`、`jade/shell` 为自己的工具登记，`jade/approval` 用工具的 `preview` 作审批对话框的内容 |

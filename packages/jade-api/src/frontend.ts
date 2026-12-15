@@ -7,7 +7,7 @@
 
 import type { Block } from "uncarved";
 import type { Session, SessionManager, Text, UI } from "./index.ts";
-import type { CommandContext, Commands, Steer, Withdraw } from "./services.ts";
+import type { CommandContext, Commands, CommandSituation, Steer, Withdraw } from "./services.ts";
 
 /** 前端显示输入处理的结果的地方 */
 export interface InputView {
@@ -117,7 +117,7 @@ export class InputController {
 
   /**
    * 最近一次中断交给了 jade/withdraw 的那一轮：会话和这一轮结束时的消息数（当时的消息加上收件箱里等着并进去的）。
-   * 模型还没回复就中断了的消息会被撤回，前端据此不提示 /retry
+   * 模型还没回复就中断了的消息会被撤回，前端据此不提示重新请求（turn-failed 的命令）
    */
   get withdrawing(): { session: string; messages: number } | undefined {
     return this.#withdrawing;
@@ -183,7 +183,10 @@ export class InputController {
   /** 发一条用户消息，跑到会话空闲（包括插件排在这一轮之后的工作） */
   async #say(text: string, images: readonly ImageInput[] = []): Promise<void> {
     const s = this.#o.session();
-    if (!s) return this.#o.view.log(error("[error] there is no open session. Use /clear or /resume to continue."));
+    if (!s) {
+      const how = suggestion(this.#o.commands, "no-session");
+      return this.#o.view.log(error(`[error] there is no open session.${how ? ` Use ${how} to continue.` : ""}`));
+    }
     this.#o.view.busy(undefined);
     this.#o.view.busy("Working");
     this.#saying = true;
@@ -394,3 +397,22 @@ function contentOf(text: string, images: readonly ImageInput[]): Block[] {
 }
 
 export { createPathRanker, mentionAt, mentionDir, mentionText } from "./mentions.ts";
+
+/**
+ * 某种情况下可以向用户提起的命令（Command.suggest）：名字和说明，按名字排。前端不认识命令的名字，只按情况问注册表（原则 1）。
+ * 注册表的提供者被隔离时当作没有
+ */
+export function suggested(commands: Pick<Commands, "list">, situation: CommandSituation): { name: string; text: string }[] {
+  try {
+    return commands.list().flatMap((c) => (c.suggest?.[situation] ? [{ name: c.name, text: c.suggest[situation] }] : []));
+  } catch {
+    return [];
+  }
+}
+
+/** 同 suggested，写成一句话，例如 "/clear (start a new session) or /resume (continue an earlier session)"；没有时 undefined */
+export function suggestion(commands: Pick<Commands, "list">, situation: CommandSituation): string | undefined {
+  const parts = suggested(commands, situation).map((c) => `/${c.name} (${c.text})`);
+  if (parts.length === 0) return undefined;
+  return parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(", ")} or ${parts.at(-1)}`;
+}

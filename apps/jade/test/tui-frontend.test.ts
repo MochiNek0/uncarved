@@ -549,6 +549,8 @@ test("esc before the model answers withdraws the message without suggesting /ret
     await until(() => g.__requests!.length === 3);
     await t.type("\x1b");
     await until(() => t.output().includes("/retry"));
+    // 提示的说法来自 jade/sessions 注册 /retry 时给的 suggest，前端只拼句子
+    expect(t.output()).toContain("[send /retry to request again without adding a message]");
     expect(t.output().match(/\[withdrawn/g)?.length).toBe(1);
 
     ac.abort();
