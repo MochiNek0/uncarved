@@ -17,7 +17,7 @@
     },
     "apps/desktop": {
       "name": "jade-desktop",
-      "version": "0.1.5",
+      "version": "0.1.6",
       "dependencies": {
         "@tauri-apps/api": "~2.12.0",
         "@tauri-apps/plugin-dialog": "~2.8.0",
@@ -42,7 +42,7 @@
     },
     "apps/jade": {
       "name": "@uncarved/jade",
-      "version": "0.8.1",
+      "version": "0.9.0",
       "bin": {
         "jade": "./bin/jade.js",
       },
@@ -74,25 +74,25 @@
     },
     "packages/jade-api": {
       "name": "@uncarved/jade-api",
-      "version": "1.12.0",
+      "version": "1.13.0",
       "peerDependencies": {
         "uncarved": "workspace:^",
       },
     },
     "packages/kernel": {
       "name": "uncarved",
-      "version": "0.1.10",
+      "version": "0.2.0",
     },
     "packages/plugin-stdio": {
       "name": "@uncarved/plugin-stdio",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "peerDependencies": {
         "uncarved": "workspace:^",
       },
     },
     "packages/provider-anthropic": {
       "name": "@uncarved/provider-anthropic",
-      "version": "0.1.7",
+      "version": "0.2.0",
       "dependencies": {
         "@anthropic-ai/sdk": "^1.3.0",
       },
@@ -102,21 +102,21 @@
     },
     "packages/provider-openai-compat": {
       "name": "@uncarved/provider-openai-compat",
-      "version": "0.1.7",
+      "version": "0.2.0",
       "peerDependencies": {
         "uncarved": "workspace:^",
       },
     },
     "packages/provider-openai-responses": {
       "name": "@uncarved/provider-openai-responses",
-      "version": "0.1.7",
+      "version": "0.2.0",
       "peerDependencies": {
         "uncarved": "workspace:^",
       },
     },
     "packages/store-jsonl": {
       "name": "@uncarved/store-jsonl",
-      "version": "0.1.5",
+      "version": "0.2.0",
       "peerDependencies": {
         "uncarved": "workspace:^",
       },
