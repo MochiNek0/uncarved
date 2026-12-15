@@ -50,11 +50,6 @@ const MAX_TRACE = 5000;
 const DELTA_FLUSH_MS = 30;
 /** session/items 一页最多这么多项 */
 const MAX_PAGE = 500;
-/**
- * 窗口里有对应按钮、菜单、设置页的命令：commands/list 不列（打出来照样能用）。
- * 侧栏和新会话、模型选择、权限模式、回复上的复制按钮、状态栏的花费、设置里的"插件"页
- */
-const WINDOW_HAS = new Set(["resume", "clear", "model", "mode", "copy", "cost", "suggest", "computer", "search", "plugins"]);
 /** workspaces/list 默认每个目录给这么多个会话 */
 const WORKSPACE_SESSIONS = 30;
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -1005,8 +1000,8 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       }
 
       case "commands/list":
-        // 窗口自己有的不列（侧栏的会话、新会话按钮、模型选择、权限模式）；打出来照样能用
-        return commands.list().filter((c) => !WINDOW_HAS.has(c.name));
+        // 全部列出：窗口自己有界面的（侧栏的会话、模型选择……）由外壳不显示，哪些有界面只有外壳知道，这个插件不认识别的插件的命令（2026-12-16 改）
+        return commands.list();
       case "completions/list":
         return (completions?.list() ?? []).map(({ completion: c }) => ({ trigger: c.trigger, label: c.label, ...(c.hint ? { hint: c.hint } : {}) }));
       case "completions/candidates": {

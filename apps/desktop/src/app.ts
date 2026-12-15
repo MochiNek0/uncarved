@@ -405,6 +405,14 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     return c;
   }
 
+  /**
+   * 窗口里有自己的按钮、菜单、设置页的命令：输入框的 / 列表里不列，打出来照样能用。
+   * 侧栏和新会话（resume、clear）、模型选择（model）、权限模式（mode）、回复上的复制按钮（copy）、状态栏的花费（cost）、
+   * 设置里的建议开关（suggest）、电脑操作（computer）、搜索（search）、"插件"页（plugins）。
+   * 这是外壳自己的界面，所以名单在外壳里；jade 的 commands/list 全部列出（2026-12-16 起，之前由 jade/desktop 去掉它们）
+   */
+  const WINDOW_HAS = new Set(["resume", "clear", "model", "mode", "copy", "cost", "suggest", "computer", "search", "plugins"]);
+
   /** 握手后：命令、补全的触发字符、插件的键、权限模式（取不到的就没有） */
   async function extras(ws: string, c: Connection, info: InitializeResult) {
     const get = <T>(method: string, ok: boolean) => (ok ? c.request<T>(method, {}).catch(() => undefined) : Promise.resolve(undefined));
@@ -417,7 +425,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     update((a) => {
       const w = a.workspaces[ws];
       if (!w) return;
-      w.commands = commands;
+      w.commands = Array.isArray(commands) ? commands.filter((c) => !WINDOW_HAS.has(c.name)) : undefined;
       w.completions = completions;
       w.keys = keys?.map((k) => k.key.toLowerCase());
       w.modes = modes?.modes;

@@ -158,7 +158,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 | 方法 | 参数 | 结果 |
 |---|---|---|
-| `commands/list` | `{}` | `commands.list()` 加上前端自己的 `help`，去掉窗口里有自己的界面的 `resume`、`clear`、`model`、`mode`；外壳显示成命令面板 |
+| `commands/list` | `{}` | `commands.list()` 加上前端自己的 `help`，全部列出；外壳显示成命令面板，自己有界面的（侧栏和新会话、模型选择、权限模式、复制、花费、建议、电脑操作、搜索、插件页：`resume`、`clear`、`model`、`mode`、`copy`、`cost`、`suggest`、`computer`、`search`、`plugins`）不列，打出来照样能用。名单在外壳里（`app.ts` 的 `WINDOW_HAS`）：哪些功能做成了窗口的界面只有外壳知道，jade/desktop 不认识别的插件的命令（2026-12-16 改，之前由 jade 去掉） |
 | `completions/list` | `{}` | `[{ trigger, label, hint? }]` |
 | `completions/candidates` | `{ trigger, dir? }` | `string[]` |
 | `keys/list` | `{}` | `keys.list()`：外壳把能对上的组合键绑上 |

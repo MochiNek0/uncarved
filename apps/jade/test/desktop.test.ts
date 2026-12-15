@@ -274,8 +274,8 @@ describe("jade --desktop", () => {
     const s = await opened(d);
     const list = (await d.call("commands/list")) as { name: string }[];
     expect(list.map((c) => c.name)).toContain("compact");
-    // 窗口里有按钮、菜单、设置页的不列；打出来照样能用
-    for (const name of ["resume", "clear", "model", "mode", "copy", "cost", "suggest", "computer", "search", "plugins"]) expect(list.map((c) => c.name)).not.toContain(name);
+    // 全部列出：窗口里有自己界面的由外壳不显示（apps/desktop 的 WINDOW_HAS），这个插件不认识它们
+    for (const name of ["resume", "clear", "mode", "cost", "plugins"]) expect(list.map((c) => c.name)).toContain(name);
     expect(await d.call("session/submit", { session: s, text: "/cost" })).toEqual({ as: "command" });
     await d.next(() => d.items(s).filter((i) => i.kind === "print").length >= 2);
     const printed = d.items(s).filter((i) => i.kind === "print");

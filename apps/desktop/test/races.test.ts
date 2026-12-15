@@ -297,3 +297,14 @@ test("a jade told to stop is not listened to while it shuts down, so its jobs do
   expect(app.state.toasts).toEqual([]);
   app.shutdown();
 });
+
+test("the / list leaves out commands the window has its own controls for; jade lists them all", async () => {
+  const all = ["clear", "compact", "cost", "model", "resume", "undo"].map((name) => ({ name, plugin: "p" }));
+  const j = fakeJade((r) => (r.method === "commands/list" ? all : {}));
+  const app = createApp(j.spawn);
+  await app.addFolder("C:/w");
+  const ws = app.state.selected!;
+  await until(() => app.state.workspaces[ws]?.commands, "commands/list");
+  expect(app.state.workspaces[ws]!.commands!.map((c) => c.name)).toEqual(["compact", "undo"]);
+  app.shutdown();
+});
