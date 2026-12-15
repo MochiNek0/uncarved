@@ -61,7 +61,7 @@ await plugin.close();
 
 ```json
 {
-  "id": "acme/redact", "version": "1.2.0", "kernel": "^0.1",
+  "id": "acme/redact", "version": "1.2.0", "kernel": "^0.2",
   "needs": ["transform:tool.after"],
   "hooks": [
     { "name": "redact", "kind": "transform", "point": "tool.after",

@@ -43,7 +43,7 @@ import { anthropicProvider } from "@uncarved/provider-anthropic";
 const clock: Plugin = {
   id: "example/clock",
   version: "0.1.0",
-  kernel: "^0.1",
+  kernel: "^0.2",
   tools: [
     {
       name: "now",

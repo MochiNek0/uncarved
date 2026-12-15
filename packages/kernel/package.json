@@ -1,6 +1,6 @@
 {
   "name": "uncarved",
-  "version": "0.1.10",
+  "version": "0.2.0",
   "description": "A minimal, fully customizable agent harness kernel",
   "license": "MIT",
   "repository": {

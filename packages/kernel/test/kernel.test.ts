@@ -89,7 +89,7 @@ function recordingTool(name: string, opts: Partial<Tool> = {}) {
 /** 没有显式给出 needs 时，按 hook 推出所需的扩展点能力（不含 log:*，写日志的能力要显式声明） */
 function plugin(id: string, extra: Partial<Plugin> = {}): Plugin {
   const needs = extra.needs ?? (extra.hooks ?? []).map((h) => `${h.kind}:${h.point}`).filter((n) => CAPABILITIES.has(n));
-  return { id, version: "1.0.0", kernel: "^0.1", ...extra, needs };
+  return { id, version: "1.0.0", kernel: "^0.2", ...extra, needs };
 }
 
 function deterministic() {
@@ -636,9 +636,9 @@ describe("等待、恢复与兼容", () => {
   });
 
   test("内核版本按 semver 的 ^ 范围匹配，0.x 时小版本不兼容", () => {
-    expect(KERNEL_VERSION).toBe("0.1.10");
-    for (const kernel of ["^0.1", "^0.1.0", "^0.1.1", "^0.1.2", "^0.1.3", "^0.1.4", "^0.1.5", "^0.1.6", "^0.1.7", "^0.1.8", "^0.1.9", "^0.1.10", "^0"]) expect(() => checkCompat(plugin("ok", { kernel }))).not.toThrow();
-    for (const kernel of ["^0.2", "^0.1.11", "^0.0", "^0.0.1", "^1", "1", "~0.1", ">=0.1", "^0.1.x"]) {
+    expect(KERNEL_VERSION).toBe("0.2.0");
+    for (const kernel of ["^0.2", "^0.2.0", "^0"]) expect(() => checkCompat(plugin("ok", { kernel }))).not.toThrow();
+    for (const kernel of ["^0.1", "^0.1.10", "^0.3", "^0.2.1", "^0.0", "^0.0.1", "^1", "1", "~0.1", ">=0.1", "^0.1.x"]) {
       expect(() => checkCompat(plugin("bad", { kernel }))).toThrow(PluginIncompatible);
     }
   });
@@ -2118,11 +2118,11 @@ describe("definePlugin", () => {
         { kind: "observe", point: "event", fn: () => {} },
       ],
     });
-    expect(p.kernel).toBe("^0.1");
+    expect(p.kernel).toBe("^0.2");
     expect(p.needs!.sort()).toEqual(["log:emit", "observe:event", "transform:tool.after"]);
     expect(p.extra).toBe(1);
     expect(() => checkCompat(p)).not.toThrow();
-    expect(definePlugin({ id: "y", version: "1.0.0", kernel: "^0.1.0" }).kernel).toBe("^0.1.0");
+    expect(definePlugin({ id: "y", version: "1.0.0", kernel: "^0.2.0" }).kernel).toBe("^0.2.0");
   });
 });
 

@@ -40,7 +40,7 @@ async function writePlugin(name: string, version = "1.0.0") {
   await writeFile(
     path.join(root, "index.ts"),
     `globalThis.__uncarvedTrustRuns = (globalThis.__uncarvedTrustRuns ?? 0) + 1;\n` +
-      `export default { id: "${name}", version: "${version}", kernel: "^0.1" };\n`,
+      `export default { id: "${name}", version: "${version}", kernel: "^0.2" };\n`,
   );
   await writeFile(path.join(root, "lib", "prompt.md"), "hello");
   return root;
@@ -106,7 +106,7 @@ test("内容变化后需要重新确认；同一进程内已导入的目录不�
 });
 
 test("绕过加载器、直接注册的项目层插件被拒绝", async () => {
-  const forged = { id: "forged", version: "1.0.0", kernel: "^0.1", layer: "project" as const };
+  const forged = { id: "forged", version: "1.0.0", kernel: "^0.2", layer: "project" as const };
   await expect(Runtime.create({ store: new MemoryLogStore(), provider, plugins: [forged] })).rejects.toBeInstanceOf(
     UntrustedPlugin,
   );
@@ -192,7 +192,7 @@ test("包名也解析成文件：必须在插件目录内、内核自身或 Node
 });
 
 test("入口必须是目录内哈希过的文件", async () => {
-  await writeFile(path.join(dir, "outside.ts"), `export default { id: "outside", version: "1.0.0", kernel: "^0.1" };`);
+  await writeFile(path.join(dir, "outside.ts"), `export default { id: "outside", version: "1.0.0", kernel: "^0.2" };`);
   const root = await writePlugin("entry");
   for (const entry of ["../outside.ts", "missing.ts"]) {
     const { confirm, asked } = recordingConfirm(true);
@@ -264,7 +264,7 @@ test("默认导出可以是工厂函数：只确认一次，每次调用都得�
   await writeFile(
     path.join(root, "index.ts"),
     `globalThis.__uncarvedTrustRuns = (globalThis.__uncarvedTrustRuns ?? 0) + 1;\n` +
-      `export default (ctx: { name: string }) => ({ id: "factory", version: "1.0.0", kernel: "^0.1", note: ctx.name });\n`,
+      `export default (ctx: { name: string }) => ({ id: "factory", version: "1.0.0", kernel: "^0.2", note: ctx.name });\n`,
   );
   const { confirm, asked } = recordingConfirm(true);
   const make = await loadProjectPluginFactory(root, { trust: new MemoryTrustStore(), confirm });

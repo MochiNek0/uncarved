@@ -21,7 +21,7 @@ import { anthropicProvider } from "@uncarved/provider-anthropic";
 const clock: Plugin = {
   id: "example/clock",
   version: "0.1.0",
-  kernel: "^0.1",
+  kernel: "^0.2",
   tools: [
     {
       name: "now",
@@ -79,7 +79,7 @@ await rt.send({
 interface Plugin {
   id: string;
   version: string;
-  kernel: string;         // 兼容的内核版本，semver ^ 范围，如 "^0.1"
+  kernel: string;         // 兼容的内核版本，semver ^ 范围，如 "^0.2"
   needs?: string[];       // 用到的内核能力，见下表
   resume?: "continue" | "ask" | "abort";
   layer?: Layer;

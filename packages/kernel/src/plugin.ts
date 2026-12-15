@@ -5,7 +5,7 @@ import { checkRemoteHook, checkTimeout, isRemote } from "./remote.ts";
 import type { PluginManifestEntry, ResumePolicy, Tool } from "./types.ts";
 
 /** 与 package.json 的 version 保持一致，插件用 semver 的 ^ 范围声明兼容的内核版本 */
-export const KERNEL_VERSION = "0.1.10";
+export const KERNEL_VERSION = "0.2.0";
 
 /** 内核提供的能力：每个扩展点一项（`<种类>:<扩展点>`），外加插件写入日志的能力 */
 export const CAPABILITIES: ReadonlySet<string> = new Set([
@@ -27,7 +27,7 @@ export const CAPABILITIES: ReadonlySet<string> = new Set([
 export interface Plugin {
   id: string;
   version: string;
-  /** 兼容的内核版本范围，只支持 ^ 范围，形如 "^0.1"、"^1"、"^1.2.0" */
+  /** 兼容的内核版本范围，只支持 ^ 范围，形如 "^0.2"、"^1"、"^1.2.0" */
   kernel: string;
   /** 需要的内核能力，见 CAPABILITIES */
   needs?: string[];
@@ -42,7 +42,7 @@ export interface Plugin {
 export type PluginDraft = Omit<Plugin, "kernel" | "needs"> & { kernel?: string; needs?: string[] };
 
 /**
- * 补上样板字段：kernel 缺省为当前内核的 ^ 范围（如 "^0.1"），needs 加上 hooks 用到的扩展点。
+ * 补上样板字段：kernel 缺省为当前内核的 ^ 范围（如 "^0.2"），needs 加上 hooks 用到的扩展点。
  * log:record、log:emit 在调用时才用到，推不出来，用到时仍要写在 needs 里。其余字段（包括宿主自定义的字段）原样保留
  */
 export function definePlugin<T extends PluginDraft>(draft: T): T & Plugin {

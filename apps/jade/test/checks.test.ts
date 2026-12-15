@@ -47,8 +47,8 @@ async function tsProject() {
 
 /** 交给内核的插件：工具和检查的 hook */
 const kernelPlugins = (root: string, c: Checks): Plugin[] => [
-  { id: "test/tools", version: "0.1.0", kernel: "^0.1", tools: fsTools(root) },
-  { id: "jade/checks", version: "0.2.0", kernel: "^0.1", needs: ["transform:context.project", "log:record", "log:emit"], hooks: [c.hook] },
+  { id: "test/tools", version: "0.1.0", kernel: "^0.2", tools: fsTools(root) },
+  { id: "jade/checks", version: "0.2.0", kernel: "^0.2", needs: ["transform:context.project", "log:record", "log:emit"], hooks: [c.hook] },
 ];
 
 describe("parseProblems", () => {
