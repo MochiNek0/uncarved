@@ -1,6 +1,7 @@
 // 在真的桌面上试一遍这台机器的 computer 驱动（Windows、macOS、Linux 的 X11 和 Wayland）：起辅助进程、截图、读控件。
 // 给 --gtk 时（Linux 的 CI 用，Xvfb 上的 X11 和无头 gnome-shell 上的 Wayland）先开一个小的 GTK 窗口，再点它的输入框、打字、点按钮，从控件列表核对结果，查 window、texts，再查把它当成 jade 的窗口时不往里打字、点击。
 // 给 --textedit 时（macOS 的 CI 用）在 TextEdit 里开一个空的 .txt，点正文、打字（中文经剪贴板粘贴，剪贴板换得回来）、cmd+s 存盘，查截图用的是 ScreenCaptureKit，从控件列表和文件内容核对，查 Vision 的 OCR 认得出打的字、拼图是 PNG，查 window、osascript 对话框里的 texts，再查把它当成 jade 的应用时不往里打字、点击。
+// 给 --gtk、--textedit 时最后再查等用户停手：idle 有监听、jade 自己（X11 上还有别的程序）发的键鼠不算，假装用户在动时（JADE_COMPUTER_TEST_BUSY_MS）等他停手、一直动就拒绝。
 // 给 --no-screen 时（macOS 的 CI 用，没有屏幕录制和辅助功能的权限）只查辅助进程编得出、起得来、答得上 fg 和 title。
 // 给 --winforms 时（Windows，在终端里跑，终端在前台）先查不往这个终端打字、点击，再开一个 WinForms 窗口和一个挡住它一个按钮的置顶窗口，
 // 查被挡住的按钮不在控件列表里、露了一半的输入框（中心在窗口外面）按列出的位置点得中、窗口没最大化时点到后面露出来的终端会被拒、
@@ -17,7 +18,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Driver, Element } from "../plugins/computer/driver.ts";
+import { TEST_BUSY_ENV, USER_BUSY, USER_WAIT_MS, type Driver, type Element } from "../plugins/computer/driver.ts";
 import { linuxDriver } from "../plugins/computer/linux.ts";
 import { macosDriver } from "../plugins/computer/macos.ts";
 import { currentPlatform } from "../plugins/computer/platform.ts";
@@ -48,6 +49,22 @@ w.connect("destroy", Gtk.main_quit)
 w.show_all()
 w.present()
 Gtk.main()
+`;
+
+/** 另一个程序用 XTest 挪鼠标（xdotool 那样）：不算用户的 */
+const XTEST_MOVES = String.raw`
+import ctypes, time
+x = ctypes.cdll.LoadLibrary("libX11.so.6")
+t = ctypes.cdll.LoadLibrary("libXtst.so.6")
+x.XOpenDisplay.restype = ctypes.c_void_p
+x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x.XFlush.argtypes = [ctypes.c_void_p]
+t.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+d = x.XOpenDisplay(None)
+for k in range(20):
+    t.XTestFakeMotionEvent(d, -1, 200 + k * 5, 200, 0)
+    x.XFlush(d)
+    time.sleep(0.02)
 `;
 
 /**
@@ -180,6 +197,10 @@ try {
       app.kill();
     }
     if (args.has("--textedit")) await textEdit(fg);
+    if (args.has("--gtk") || args.has("--textedit")) {
+      const make = platform === "macos" ? () => macosDriver() : () => linuxDriver();
+      await userGuard(make, [Math.round((shot.left ?? 0) + shot.width / 2), Math.round((shot.top ?? 0) + shot.height / 2)]);
+    }
     if (args.has("--winforms")) await winForms(fg, els);
     if (args.has("--browser")) await browserPage(fg, els);
   }
@@ -226,6 +247,65 @@ async function refusedIn(own: Driver, point: readonly [number, number], button?:
     if (button) check(after.some((e) => e.name === button), `${JSON.stringify(button)} is still there`);
   } finally {
     own.close();
+  }
+}
+
+/**
+ * 等用户停手（driver.ts 的 USER_QUIET_MS）：idle 报出监听（macOS 的 eventtap、X11 的 xinput2、GNOME 的 mutter），jade 自己发的键鼠不算
+ * （连着挪几次鼠标不等，idle 还从挪之前算起，监听却收到了），X11 上别的程序用 XTest 发的也不算。
+ * CI 上没有真的键鼠：用 TEST_BUSY_ENV 让新起的辅助进程当用户在动，动 1.5 s 时 move 等他停了再做，一直动时 5 s 后拒绝、说用户在用电脑
+ */
+async function userGuard(make: () => Driver, at: readonly [number, number]) {
+  if (!driver.idle) {
+    check(false, "the driver has an idle command");
+    return;
+  }
+  const first = await driver.idle(signal());
+  console.log(`idle ${JSON.stringify(first)}`);
+  const want = platform === "macos" ? "eventtap" : process.env.XDG_SESSION_TYPE === "wayland" ? "mutter" : "xinput2";
+  check(first.via === want && (want === "mutter" || first.hooked === 3), `the user's input is watched with ${want}`);
+  const t0 = Date.now();
+  for (let k = 0; k < 4; k++) await driver.move(at[0] + k * 10, at[1], signal());
+  const took = Date.now() - t0;
+  check(took < 400, `four moves in a row did not wait for the user (${took} ms): jade's own input does not count`);
+  const t1 = Date.now();
+  const after = await driver.idle(signal());
+  console.log(`idle after the moves ${JSON.stringify(after)}`);
+  check(after.ms >= t1 - t0, `idle still counts from before jade's moves (${after.ms} ms)`);
+  if (want !== "mutter") check(after.seen !== undefined && after.seen < Date.now() - t0, `the monitor saw jade's moves (last event ${after.seen} ms ago)`);
+  if (want === "xinput2") {
+    const t2 = Date.now();
+    const r = spawnSync("python3", ["-c", XTEST_MOVES], { stdio: "inherit" });
+    const t3 = Date.now();
+    const other = await driver.idle(signal());
+    console.log(`idle after another program's XTest moves ${JSON.stringify(other)}`);
+    check(r.status === 0 && other.seen !== undefined && other.seen < Date.now() - t2, "the monitor saw another program's XTest moves");
+    check(other.ms >= t3 - t0, `another program's XTest moves do not count as the user's (${other.ms} ms)`);
+  }
+  // 假装用户在动：辅助进程第一次看用户动没动之后 ms 毫秒里（先起好辅助进程，等的时间从 move 开始算）
+  for (const [ms, refused] of [
+    [1500, false],
+    [60_000, true],
+  ] as const) {
+    process.env[TEST_BUSY_ENV] = String(ms);
+    const busy = make();
+    try {
+      await busy.foreground(signal());
+      delete process.env[TEST_BUSY_ENV];
+      const t = Date.now();
+      try {
+        await busy.move(at[0], at[1], signal());
+        const waited = Date.now() - t;
+        check(!refused && waited >= ms - 100 && waited < USER_WAIT_MS, `with the user moving for ${ms} ms the move waited ${waited} ms, then was done`);
+      } catch (err) {
+        const waited = Date.now() - t;
+        const msg = err instanceof Error ? err.message : String(err);
+        check(refused && msg === USER_BUSY && waited >= USER_WAIT_MS - 100, `with the user moving all the time the move is refused after ${waited} ms (${msg.slice(0, 80)}…)`);
+      }
+    } finally {
+      delete process.env[TEST_BUSY_ENV];
+      busy.close();
+    }
   }
 }
 

@@ -73,8 +73,12 @@ const frontend: Frontend = {
     /** --json：回复不边写边打印，最后一次回复的正文和用量合计在结束时一起输出 */
     let result = "";
     const used: Required<Usage> = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    // 写到终端时（不是交给别的程序）去掉能操纵终端的序列：模型可能照着读到的网页、文件说出切换备用屏幕、写剪贴板的序列
+    const safe = process.stdout.isTTY ? terminalFilter() : undefined;
     const out = (text: string) => {
       if (args.json) return;
+      if (safe) text = safe.push(text);
+      if (!text) return;
       process.stdout.write(text);
       midLine = !text.endsWith("\n");
     };
@@ -177,8 +181,37 @@ async function readStdin(): Promise<string> {
 function summary(input: unknown): string {
   const i = input as Record<string, unknown> | null;
   const s = typeof i?.command === "string" ? i.command : typeof i?.path === "string" ? i.path : typeof i?.pattern === "string" ? i.pattern : JSON.stringify(input);
-  const line = (s ?? "").split("\n")[0]!;
+  // 参数是模型写的：和提示一样去掉控制序列
+  const line = plainLine((s ?? "").split("\n")[0]!);
   return line.length > 120 ? `${line.slice(0, 120)}…` : line;
+}
+
+/** 写到 stderr 的一行：转义序列和别的控制字符都去掉 */
+const plainLine = (s: string) => stripVTControlCharacters(s).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+
+/** 转义序列（CSI、OSC、DCS 这类字符串、其余 ESC 开头的）和换行、回车、制表符之外的控制字符（含 C1） */
+const CONTROL = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b[\]P^_X][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[^[\]P^_X]?|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
+const SGR = /^\x1b\[[0-9;:]*m$/;
+/** 末尾还没写完的转义序列：单独的 ESC、没有结束字节的 CSI、没有结束符的 OSC/DCS 这类字符串 */
+const UNFINISHED = /\x1b(?:\[[0-?]*[ -/]*|[\]P^_X][^\x07\x1b]*)?$/;
+/** 最多为一个没写完的序列留这么多字符 */
+const MAX_HELD = 256;
+
+/**
+ * 写到终端的回复只留颜色（SGR）、换行、回车和制表符（同 jade/tui 的 terminalSafe）。
+ * 回复是一段一段流式写出的：一段末尾没写完的转义序列留到下一段接上再过滤，不然后一半当成文字写出去
+ */
+function terminalFilter(): { push(text: string): string } {
+  let held = "";
+  return {
+    push(text) {
+      const whole = held + text;
+      const found = whole.search(UNFINISHED);
+      const cut = found >= 0 && whole.length - found <= MAX_HELD ? found : -1;
+      held = cut >= 0 ? whole.slice(cut) : "";
+      return (cut >= 0 ? whole.slice(0, cut) : whole).replace(CONTROL, (m) => (SGR.test(m) ? m : ""));
+    },
+  };
 }
 
 /** 经过膜的错误包成了 PluginError，带着插件名；用户要看的是原因 */

@@ -557,3 +557,142 @@ test("esc before the model answers withdraws the message without suggesting /ret
     await host.close();
   }
 });
+
+test("a turn a plugin starts while the input is idle can be interrupted with esc, and the spinner goes away when it ends", async () => {
+  const { home, start } = await setup();
+  // 像 jade/schedule 到期的任务：插件在空闲时自己给会话发一条消息，不经过输入框
+  const kick = path.join(home, "plugins", "kick");
+  await mkdir(kick, { recursive: true });
+  await writeFile(path.join(kick, "plugin.json"), JSON.stringify({ id: "test/kick", version: "1.0.0", api: "^1", entry: "index.mjs" }));
+  await writeFile(path.join(kick, "index.mjs"), `export default { session(ctx) { globalThis.__kick = (text) => ctx.session.send({ kind: "message", content: [{ kind: "text", text, origin: { by: "plugin", id: "test/kick" }, trust: "trusted" }] }); } };`);
+  g.__hold = new Promise(() => {});
+  g.__script = [
+    { hold: true, content: [{ kind: "text", text: "never", origin: MODEL, trust: "trusted" }], stopReason: "end" },
+    { hold: true, content: [{ kind: "text", text: "scheduled answer", origin: MODEL, trust: "trusted" }], stopReason: "end" },
+  ];
+  g.__requests = [];
+  const t = fakeTerminal();
+  const host = await start();
+  const ac = new AbortController();
+  const kickOff = (text: string) => (globalThis as unknown as { __kick: (t: string) => Promise<void> }).__kick(text);
+  try {
+    const frontend = host.service<Frontend>("frontend@1")!;
+    const done = frontend.run({ argv: [], sessions: host.sessions, signal: ac.signal });
+    await until(() => t.output().includes("Type / for commands"));
+
+    const first = kickOff("scheduled task").catch(() => {});
+    await until(() => g.__requests!.length === 1);
+    await until(() => t.output().includes("esc to interrupt"));
+    const mark = t.output().length;
+    await t.type("\x1b");
+    await until(() => t.output().includes("[interrupted]"), 2000);
+    await first;
+    // 这一轮结束了：不再转圈，输入框回到空闲时的样子
+    await until(() => t.output().slice(mark).includes("Message jade"), 2000);
+
+    // 正常结束的也一样
+    let release!: () => void;
+    g.__hold = new Promise((r) => (release = r));
+    const idle = t.output().length;
+    const second = kickOff("another task");
+    await until(() => g.__requests!.length === 2);
+    await until(() => t.output().slice(idle).includes("Type to queue a message"));
+    const end = t.output().length;
+    release();
+    await second;
+    await until(() => t.output().includes("scheduled answer"));
+    await until(() => t.output().slice(end).includes("Message jade"), 2000);
+
+    ac.abort();
+    await done;
+  } finally {
+    await host.close();
+  }
+});
+
+test("the interface keeps working after a registry it reads while drawing (completions@1, commands@1) is stopped after an error", async () => {
+  const { start } = await setup();
+  g.__script = [{ content: [{ kind: "text", text: "still here", origin: MODEL, trust: "trusted" }], stopReason: "end" }];
+  const t = fakeTerminal();
+  const host = await start();
+  const ac = new AbortController();
+  try {
+    const frontend = host.service<Frontend>("frontend@1")!;
+    const done = frontend.run({ argv: [], sessions: host.sessions, signal: ac.signal });
+    await until(() => t.output().includes("Type / for commands"));
+    // 隔离之后它们的服务调用抛 ServiceUnavailable（3.3）：界面每次画都要读它们
+    await host.quarantine("jade/completions", "test fault");
+    await host.quarantine("jade/commands", "test fault");
+    await t.type("hello /");
+    await t.type("\x15hi there\r");
+    await until(() => t.output().includes("still here"));
+    ac.abort();
+    expect(await done).toBe(130);
+  } finally {
+    await host.close();
+  }
+});
+
+test("esc after a message joined the turn but before the model saw it withdraws that message and does not suggest /retry", async () => {
+  const { start } = await setup();
+  g.__hold = new Promise(() => {});
+  g.__script = [
+    { content: [{ kind: "tool_use", id: "t1", name: "list_dir", input: { path: "." }, origin: MODEL, trust: "trusted" }], stopReason: "tool_use" },
+    { hold: true, content: [{ kind: "text", text: "never", origin: MODEL, trust: "trusted" }], stopReason: "end" },
+  ];
+  g.__requests = [];
+  const t = fakeTerminal();
+  const host = await start();
+  const ac = new AbortController();
+  try {
+    const frontend = host.service<Frontend>("frontend@1")!;
+    const done = frontend.run({ argv: [], sessions: host.sessions, signal: ac.signal });
+    await until(() => t.output().includes("Type / for commands"));
+
+    await t.type("look around\r");
+    await until(() => g.__requests!.length === 2);
+    // 模型在想下一步时说的话：进了内核的收件箱，模型还没看到
+    await t.type("and count them\r");
+    await until(() => t.output().includes("› and count them"));
+    await t.type("\x1b");
+    await until(() => t.output().includes("[withdrawn"));
+    await sleep(200);
+    // 撤回的是最后一条消息：/retry 没有可以重新请求的（jade/sessions 会这么说），不该提示它
+    expect(t.output()).not.toContain("/retry");
+
+    ac.abort();
+    await done;
+  } finally {
+    await host.close();
+  }
+});
+
+test("an interrupted turn does not suggest /retry when no plugin provides that command", async () => {
+  const { home, start } = await setup();
+  // /retry 来自 jade/sessions：停用它，前端就不该提一条没有的命令
+  await writeFile(path.join(home, "plugins.json"), JSON.stringify({ disabled: ["jade/sessions"] }));
+  g.__hold = new Promise(() => {});
+  g.__script = [
+    { content: [{ kind: "tool_use", id: "t1", name: "list_dir", input: { path: "." }, origin: MODEL, trust: "trusted" }], stopReason: "tool_use" },
+    { hold: true, content: [{ kind: "text", text: "never", origin: MODEL, trust: "trusted" }], stopReason: "end" },
+  ];
+  g.__requests = [];
+  const t = fakeTerminal();
+  const host = await start();
+  const ac = new AbortController();
+  try {
+    const frontend = host.service<Frontend>("frontend@1")!;
+    const done = frontend.run({ argv: [], sessions: host.sessions, signal: ac.signal });
+    await until(() => t.output().includes("Type / for commands"));
+    await t.type("look around\r");
+    await until(() => g.__requests!.length === 2);
+    await t.type("\x1b");
+    await until(() => t.output().includes("[interrupted]"));
+    await sleep(200);
+    expect(t.output()).not.toContain("/retry");
+    ac.abort();
+    await done;
+  } finally {
+    await host.close();
+  }
+});

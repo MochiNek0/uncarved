@@ -140,7 +140,7 @@ describe("notifications", () => {
     const s = app.sessions.s!;
     apply(app, "w", "notice", { id: "r", session: "s", message: "model request failed; retrying in 2s (retry 1, at most 9)", level: "warning" });
     apply(app, "w", "notice", { id: "r", session: "s", message: "model request failed; retrying in 1s (retry 1, at most 9)", level: "warning" });
-    expect(s.items).toEqual([{ kind: "print", id: "note:r", after: 0, text: { text: "model request failed; retrying in 1s (retry 1, at most 9)", style: "warn" } }]);
+    expect(s.items).toEqual([{ kind: "print", id: "note:notice:r", after: 0, text: { text: "model request failed; retrying in 1s (retry 1, at most 9)", style: "warn" } }]);
     expect(app.toasts).toEqual([]);
   });
 
@@ -166,6 +166,9 @@ describe("notifications", () => {
     apply(app, "w", "notify", { message: "other", level: "warning" });
     apply(app, "w", "notice", { id: "n", message: "two", level: "info" });
     expect(app.toasts.map((t) => t.message)).toEqual(["two", "other"]);
+    // 另一个 jade 的 notice 编号也从 1 数：不改写这个工作区的
+    apply(app, "v", "notice", { id: "n", message: "three", level: "info" });
+    expect(app.toasts.map((t) => t.message)).toEqual(["two", "other", "three"]);
     apply(app, "w", "model", { model: { kind: "k", model: "m" } });
     apply(app, "w", "mode", { mode: "plan" });
     expect([app.workspaces.w!.model, app.workspaces.w!.mode]).toEqual([{ kind: "k", model: "m" }, "plan"]);

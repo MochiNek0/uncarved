@@ -24,7 +24,7 @@ import { spawn } from "node:child_process";
 import { rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { helperDriver, type Driver } from "./driver.ts";
+import { helperDriver, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
 
 /** 辅助进程的 C#：导出给测试 */
 export const CSHARP = String.raw`
@@ -1785,8 +1785,9 @@ public static class JadeComputer {
   static long lastHook, lastInjected = long.MinValue / 2;
   // 钩子被 Windows 悄悄摘掉了（回调超过 LowLevelHooksTimeout 时，Windows 7 起不再调用也不说）：GetLastInputInfo 里有钩子没看到的输入
   static long hooksLost;
-  const int USER_QUIET_MS = 500;
-  const int USER_WAIT_MS = 5000;
+  // 这几个值和下面两句话在 driver.ts（三个平台一样）
+  const int USER_QUIET_MS = ${USER_QUIET_MS};
+  const int USER_WAIT_MS = ${USER_WAIT_MS};
   static IntPtr KeyHook(int code, IntPtr w, IntPtr l) {
     // KBDLLHOOKSTRUCT.flags 在偏移 8：LLKHF_INJECTED 0x10
     if (code >= 0) Interlocked.Exchange(ref lastHook, userClock.ElapsedMilliseconds);
@@ -1851,7 +1852,7 @@ public static class JadeComputer {
       long now = userClock.ElapsedMilliseconds;
       if (now - LastUser() >= USER_QUIET_MS) return null;
       if (AtCorner()) return "STOP";
-      if (now - start >= USER_WAIT_MS) return "ERR someone is using the mouse or keyboard right now (still moving after " + (USER_WAIT_MS / 1000) + " s), so this step was not done and nothing was clicked, typed or pressed: the user may be working on this computer. Give a wait of a few seconds and try again; if it keeps happening, stop and report that the user was using the computer";
+      if (now - start >= USER_WAIT_MS) return "ERR ${USER_BUSY}";
       Thread.Sleep(50);
     }
   }
@@ -1861,7 +1862,7 @@ public static class JadeComputer {
     Interlocked.Exchange(ref lastInjected, userClock.ElapsedMilliseconds);
   }
   // 打字途中（since 以后）用户动了键鼠：他打的字会和 jade 的混在一起，回车可能把一半的话发出去
-  const string USER_TYPED = "ERR someone used the mouse or keyboard while this was being typed, so typing stopped after {0} of {1} characters: the user may be working on this computer. Look at the screen before typing the rest; if it keeps happening, stop and report that the user was using the computer";
+  const string USER_TYPED = "ERR ${USER_TYPED}";
   static bool UserSince(long since) { return LastUser() > since; }
 
   public static string Run(string line) {
@@ -2177,6 +2178,7 @@ export function windowsDriver(): Driver {
     probe: true,
     hold: true,
     check: true,
+    idle: true,
     async start() {
       const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64");
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {

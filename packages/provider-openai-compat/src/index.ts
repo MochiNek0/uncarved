@@ -185,16 +185,25 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
           throw new ProviderError(`${PROVIDER_ID} stream ended before the response finished`, { retryable: true });
         }
 
+        // DeepSeek：推理资源不足，生成被打断。内容不完整，和连接中途断开一样可以重试
+        if (finish === "insufficient_system_resource") {
+          throw new ProviderError(`${PROVIDER_ID} generation interrupted by the server: ${finish}`, { retryable: true });
+        }
+
         const origin: Origin = { by: "model", provider: PROVIDER_ID, model };
         const content: Block[] = [];
         if (reasoning) content.push({ kind: "thinking", text: reasoning, origin, trust: "trusted" });
         // 有的模型在工具调用前只输出几个换行，这种文本没有内容，存下来只会在之后每次请求里重复发送
         if (text.trim() || (text && !calls.some(Boolean))) content.push({ kind: "text", text, origin, trust: "trusted" });
+        const seen = new Set<string>();
         for (const c of calls.filter(Boolean)) {
+          // 部分服务端不给 id，或者同一批里给了重复的 id（无法对应结果，内核会拒绝整个回复）：生成一个。
+          // 生成的 id 随响应写入日志，重建时不受影响；回传时用的也是它，和工具结果对得上
+          const id = c.id && !seen.has(c.id) ? c.id : `call_${crypto.randomUUID()}`;
+          seen.add(id);
           content.push({
             kind: "tool_use",
-            // 部分服务端不给 id；同一批里重复的 id 无法对应结果。生成的 id 随响应写入日志，重建时不受影响
-            id: c.id || `call_${crypto.randomUUID()}`,
+            id,
             name: c.name,
             input: parseArgs(c.arguments),
             origin,
@@ -298,8 +307,12 @@ async function send(doFetch: typeof fetch, url: string, signal: AbortSignal, ini
     });
   }
   const status = res.status;
-  // 读错误响应体失败（例如连接被重置）时只报状态码
-  const body = async () => (await res.text().catch(() => "")).slice(0, 500);
+  // 读错误响应体失败（例如连接被重置）时只报状态码；是因为取消而失败的，照原样抛出取消的原因
+  const body = async () => {
+    const text = await res.text().catch(() => "");
+    if (signal.aborted) throw signal.reason;
+    return text.slice(0, 500);
+  };
   if (res.ok && res.body) {
     // 代理或服务端没有理会 stream: true，返回了普通 JSON 或网页：再试一次也一样
     const type = res.headers.get("content-type") ?? "";
@@ -504,7 +517,8 @@ async function* sseData(body: AsyncIterable<Uint8Array>): AsyncGenerator<string>
   };
   for await (const line of sseLines(body)) {
     if (line === "") {
-      if (data.length > 0) yield data.join("\n");
+      // data 为空的事件不分发（SSE 规范），有的服务端拿它当心跳
+      if (data.join("\n").trim()) yield data.join("\n");
       data = [];
     } else if (line.startsWith("data:")) {
       if (data.length > 0 && complete(data.join("\n"))) {

@@ -58,6 +58,18 @@ const KEYS = [
   "  transcript pgup/pgdn scroll · ctrl+home/end top/bottom · ctrl+o expands the latest item, a click the one under it · drag to select and copy · ctrl+l redraw",
 ].join("\n");
 
+/**
+ * 读注册表、模型这类服务的当前值。提供者出错被隔离后调用会抛 ServiceUnavailable（3.3），
+ * 界面每画一帧、每按一个键都要读它们：抛出来界面就死了，所以当作没有
+ */
+function safely<T>(read: () => T, fallback: T): T {
+  try {
+    return read();
+  } catch {
+    return fallback;
+  }
+}
+
 /** Text 画成终端里的样子；没有就是没有 */
 const paint = (v: Text | undefined | null): string | undefined => (v === undefined || v === null ? undefined : ansi(v));
 
@@ -407,11 +419,13 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   const history = new InputHistory(path.join(home, "history.jsonl"), cwd);
   const [past, branch, { tuiScreen }] = await Promise.all([history.load(), gitBranch(cwd), loadTui()]);
 
+  /** 会话（没有时新会话）用的模型；jade/models 出错被隔离后是没有 */
+  const modelOf = (session?: string) => safely(() => models?.current(session), undefined);
+
   /** 菜单里的命令：前端自己的 + 注册表里的，每次打开菜单时取 */
   const commandList = (): CommandInfo[] => [
     ...OWN,
-    ...commands
-      .list()
+    ...safely(() => commands.list(), [])
       .filter((c) => !OWN.some((o) => o.name === c.name))
       .map((c) => ({
         name: c.name,
@@ -422,7 +436,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   ];
   /** 输入框的补全：每次渲染时取（插件可能刚登记或撤销） */
   const completionList = (): CompletionInfo[] =>
-    (completions?.list() ?? []).map(({ completion: c }) => ({ trigger: c.trigger, label: c.label, ...(c.hint ? { hint: c.hint } : {}) }));
+    safely(() => completions?.list() ?? [], []).map(({ completion: c }) => ({ trigger: c.trigger, label: c.label, ...(c.hint ? { hint: c.hint } : {}) }));
 
   let ready = false;
   const early: string[] = [];
@@ -432,7 +446,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   // 插件、工具输出和模型的文字都经过 safeScreen 显示：只留颜色，去掉能搅乱终端的控制序列
   const screen: Screen = safeScreen(
     tuiScreen({
-      status: { cwd: shortPath(cwd), ...(branch ? { branch } : {}), model: models?.current()?.model ?? "(no model)" },
+      status: { cwd: shortPath(cwd), ...(branch ? { branch } : {}), model: modelOf()?.model ?? "(no model)" },
       version: VERSION,
       commands: commandList,
       history: past,
@@ -458,7 +472,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   const keyAbort = new AbortController();
   /** 插件的快捷键：找到了就在后台执行 */
   function key(spec: string): boolean {
-    const found = keys.get(spec);
+    const found = safely(() => keys.get(spec), undefined);
     if (!found) return false;
     const signal = keyAbort.signal;
     Promise.resolve()
@@ -470,13 +484,15 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   }
 
   // /model 换了配置、会话换了模型：状态栏跟着换（显示的是看着的会话用的模型）
-  const offModel = models?.subscribe?.(() => screen.status({ model: models.current(current?.id)?.model ?? "(no model)" }));
+  const offModel = models?.subscribe?.(() => screen.status({ model: modelOf(current?.id)?.model ?? "(no model)" }));
 
   // ---------- 会话 ----------
 
   let current: Session | undefined;
   let unsubscribe: (() => void) | undefined;
   const canRetry = () => {
+    // /retry 是注册表里的一条命令（jade/sessions 的）：没有插件提供它时不提
+    if (!safely(() => commands.get("retry"), undefined)) return false;
     // state 每次都拷贝整段历史，只取一次
     const state = current?.state;
     const last = state?.messages.at(-1);
@@ -490,18 +506,25 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   const view: Transcript = transcript({
     screen,
     cwd,
-    contextWindow: () => models?.current(current?.id)?.contextWindow ?? 0,
-    maxTokens: () => models?.current(current?.id)?.maxTokens,
+    contextWindow: () => modelOf(current?.id)?.contextWindow ?? 0,
+    maxTokens: () => modelOf(current?.id)?.maxTokens,
     canRetry,
     renderer: (tool) => {
-      const found = renderers.forTool(tool);
+      const found = safely(() => renderers.forTool(tool), undefined);
       return found && { plugin: found.plugin, renderer: ansiTool(found.renderer) };
     },
     eventRenderer: (type) => {
-      const found = renderers.forEvent(type);
+      const found = safely(() => renderers.forEvent(type), undefined);
       return found && { plugin: found.plugin, renderer: ansiEvent(found.renderer) };
     },
   });
+
+  const onNotice = (n: Parameters<Transcript["onNotice"]>[0]) => {
+    view.onNotice(n);
+    // 插件在输入空闲时发起的一轮（例如 jade/schedule 到期的任务）：转圈由 transcript 按事件开始，没有人停。
+    // 输入发起的由 InputController 在做完之后停（那时插件排在这一轮之后的工作也做完了）
+    if (n.type === "event" && n.event.type === "turn.ended" && !input.running) screen.busy(undefined);
+  };
 
   /** 换成另一个会话：清屏，恢复的会话重新显示之前的对话，然后继续日志里没做完的工作 */
   async function adopt(s: Session, resumed: boolean): Promise<void> {
@@ -510,12 +533,12 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     view.reset();
     screen.clear();
     // 每个会话用自己的模型：恢复的会话是它原来用的
-    screen.status({ session: s.id, model: models?.current(s.id)?.model ?? "(no model)", context: undefined, cache: undefined, spent: undefined, speed: undefined });
+    screen.status({ session: s.id, model: modelOf(s.id)?.model ?? "(no model)", context: undefined, cache: undefined, spent: undefined, speed: undefined });
     // 状态栏上插件自己的段落跟着换：新会话的显示出来，旧会话的留着（换回去还在）
     bridge.show(s.id);
     if (resumed) await view.replay(await s.history(), true);
     bridge.release();
-    unsubscribe = s.subscribe(view.onNotice);
+    unsubscribe = s.subscribe(onNotice);
     if (!resumed) return;
     const held = s.state.held;
     if (held) {
@@ -611,7 +634,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     quitting = true;
     await input.stop();
     keyAbort.abort(new Error("exiting"));
-    offModel?.();
+    safely(() => offModel?.(), undefined);
     unsubscribe?.();
     await screen.close();
     bridge.detach();
@@ -667,7 +690,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     screen.log(red(`[error] ${errorText(e)}`));
   }
   // 没配模型时怎么配由模型插件自己说（jade/models 在会话打开时提示）
-  if (models?.current() && !resumed) screen.log(dim("Type / for commands, esc to interrupt."));
+  if (modelOf() && !resumed) screen.log(dim("Type / for commands, esc to interrupt."));
   ready = true;
   for (const text of [...(args.prompt ? [args.prompt] : []), ...early.splice(0)]) input.submit(text);
 

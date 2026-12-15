@@ -116,16 +116,28 @@ export class InputController {
   }
 
   /**
-   * 最近一次中断交给了 jade/withdraw 的那一轮：会话和当时的消息数。
+   * 最近一次中断交给了 jade/withdraw 的那一轮：会话和这一轮结束时的消息数（当时的消息加上收件箱里等着并进去的）。
    * 模型还没回复就中断了的消息会被撤回，前端据此不提示 /retry
    */
   get withdrawing(): { session: string; messages: number } | undefined {
     return this.#withdrawing;
   }
 
+  /**
+   * 在 commands@1 里找命令。它的提供者出错被隔离后调用会抛 ServiceUnavailable（3.3）：
+   * 当作没有这条命令，不让用户按的回车把前端的按键处理抛断
+   */
+  #find(name: string): ReturnType<Commands["get"]> {
+    try {
+      return this.#o.commands.get(name);
+    } catch {
+      return undefined;
+    }
+  }
+
   /** 前端自己的命令和 exit、quit：模型工作时也立即执行 */
   #instant(name: string): boolean {
-    return this.#o.own?.names.includes(name) === true || name === "exit" || name === "quit" || this.#o.commands.get(name)?.command.instant === true;
+    return this.#o.own?.names.includes(name) === true || name === "exit" || name === "quit" || this.#find(name)?.command.instant === true;
   }
 
   #showQueued(): void {
@@ -199,7 +211,7 @@ export class InputController {
       }
       return true;
     }
-    const found = this.#o.commands.get(name);
+    const found = this.#find(name);
     if (!found) {
       view.log(error(`unknown command /${name}; /help lists the commands`));
       return true;
@@ -235,7 +247,12 @@ export class InputController {
     if (this.#stopping) return "queued";
     // 命令的简写（例如 jade/shell 的 !<命令> 就是 /sh <命令>）
     const short = [...text][0];
-    const byPrefix = short === undefined ? undefined : this.#o.commands.byPrefix(short);
+    let byPrefix: ReturnType<Commands["byPrefix"]>;
+    try {
+      byPrefix = short === undefined ? undefined : this.#o.commands.byPrefix(short);
+    } catch {
+      // 同 #find
+    }
     if (byPrefix && text.slice(short!.length).trim()) text = `/${byPrefix.command.name} ${text.slice(short!.length).trim()}`;
     const name = commandName(text);
     if (name !== undefined && images.length > 0) throw new Error("images can only be sent with a message, not with a command");
@@ -290,17 +307,28 @@ export class InputController {
 
   /**
    * 用户要中断（终端里的 esc）：中止正在跑的命令和这一轮，模型还没回复的消息交给 jade/withdraw 撤回。
-   * 排队的消息照样会发；SECOND_INTERRUPT_MS 内再中断一次，把它们放回输入框（没有输入框时清掉）
+   * 排队的消息照样会发；SECOND_INTERRUPT_MS 内再中断一次，把它们放回输入框（没有输入框时清掉）。
+   * 没有输入在执行、会话却在跑一轮（插件在空闲时发起的）时只中止那一轮
    */
   interrupt(): void {
-    if (!this.#running) return;
+    if (!this.#running) {
+      // 输入空闲时插件自己发起的一轮（例如 jade/schedule 到期的任务）：只中止它。
+      // 不交给 jade/withdraw（那不是用户刚说的话），也不改 busy（不是这里开始的，前端从 turn.ended 知道它结束）
+      const s = this.#o.session();
+      if (s && midTurn(s)) s.abort(new Error("interrupted by user"));
+      return;
+    }
     const again = this.#interruptPending || Date.now() - this.#interruptedAt < SECOND_INTERRUPT_MS;
     this.#interruptedAt = Date.now();
     this.#interruptPending = true;
     for (const ac of this.#commandAborts) ac.abort(new Error("interrupted by user"));
     const current = this.#o.session();
     try {
-      if (current && this.#o.withdraw?.arm(current.id)) this.#withdrawing = { session: current.id, messages: current.state.messages.length };
+      if (current && this.#o.withdraw?.arm(current.id)) {
+        // 收件箱里的（这一轮中途说的、模型还没看到的）在这一轮结束时并进消息，也算上：结束时的消息数才对得上
+        const state = current.state;
+        this.#withdrawing = { session: current.id, messages: state.messages.length + (state.inbox?.length ?? 0) };
+      }
     } catch {
       // 撤回不了就只是中断
     }

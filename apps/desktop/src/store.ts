@@ -457,14 +457,15 @@ export function apply(app: AppState, ws: string, method: string, params: unknown
       return;
     case "notify": {
       const s = typeof p.session === "string" ? app.sessions[p.session] : undefined;
-      if (s && (p.level ?? "info") === "info") return note(s, `note:${++toastKey}`, p.message as string);
+      if (s && (p.level ?? "info") === "info") return note(s, `note:notify:${++toastKey}`, p.message as string);
       app.toasts.push({ key: ++toastKey, message: p.message as string, level: (p.level as string) ?? "info" });
       return;
     }
     case "notice": {
-      const id = p.id as string;
+      // id 是发来它的 jade 进程里的编号（每个进程从 1 开始）：提示按工作区分开；对话里的说明行和 notify 的分开（都从 1 数）
+      const id = `${ws}#${p.id as string}`;
       const s = typeof p.session === "string" ? app.sessions[p.session] : undefined;
-      if (s) return note(s, `note:${id}`, leveled(p.message as string, p.level as string | undefined));
+      if (s) return note(s, `note:notice:${p.id as string}`, leveled(p.message as string, p.level as string | undefined));
       const at = app.toasts.findIndex((t) => t.id === id);
       const toast = { key: at === -1 ? ++toastKey : app.toasts[at]!.key, id, message: p.message as string, level: (p.level as string) ?? "info" };
       if (at === -1) app.toasts.push(toast);

@@ -543,3 +543,44 @@ test("只收到部分 output_item.done 时，缺的 item 从最终响应的 outp
   expect(res.content.map((b) => b.kind)).toEqual(["thinking", "text"]);
   expect(res.content[1]).toMatchObject({ kind: "text", text: "answer" });
 });
+
+test("同一批里重复的 call_id：后出现的换成生成的唯一 id，也写进保存的 item，回传时和结果对得上", async () => {
+  const a = { type: "function_call", id: "fc_1", call_id: "call_0", name: "echo", arguments: "{}", status: "completed" };
+  const b = { type: "function_call", id: "fc_2", call_id: "call_0", name: "echo", arguments: '{"x":1}', status: "completed" };
+  const { fetchFn, bodies } = fakeServer([[created, itemDone(0, a), itemDone(1, b), completed()], [completed()]]);
+  const provider = openaiResponsesProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn });
+  const signal = new AbortController().signal;
+  const res = await provider.complete({ system: [], tools: [], messages: [] }, { signal });
+  const ids = res.content.flatMap((x) => (x.kind === "tool_use" ? [x.id] : []));
+  expect(ids[0]).toBe("call_0");
+  expect(ids[1]).toMatch(/^call_/);
+  expect(new Set(ids).size).toBe(2);
+  await provider.complete({ system: [], tools: [], messages: [{ role: "assistant", content: res.content }] }, { signal });
+  expect(bodies[1]!.input.map((i: { call_id: string }) => i.call_id)).toEqual(ids);
+});
+
+test("SSE：data 为空的事件不分发（SSE 规范），不当成损坏的数据", async () => {
+  const sse = `data:\n\ndata: \n\ndata: ${JSON.stringify(created)}\n\ndata: ${JSON.stringify(itemDone(0, message("m1", "hi")))}\n\ndata: ${JSON.stringify(completed())}\n\n`;
+  const fetchFn = (async () => new Response(sse, { status: 200 })) as unknown as typeof fetch;
+  const res = await openaiResponsesProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn }).complete({ system: [], tools: [], messages: [] }, { signal: new AbortController().signal });
+  expect(res.content).toMatchObject([{ kind: "text", text: "hi" }]);
+});
+
+test("读错误响应体时用户取消：照原样抛出取消的原因，不报成 HTTP 错误", async () => {
+  const ctrl = new AbortController();
+  const reason = new Error("user cancelled");
+  const fetchFn = (async (_url: string, init: RequestInit) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          init.signal!.addEventListener("abort", () => c.error(init.signal!.reason));
+          setTimeout(() => ctrl.abort(reason), 10);
+        },
+      }),
+      { status: 503 },
+    )) as unknown as typeof fetch;
+  const err = await openaiResponsesProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn })
+    .complete({ system: [], tools: [], messages: [] }, { signal: ctrl.signal })
+    .catch((e) => e);
+  expect(err).toBe(reason);
+});

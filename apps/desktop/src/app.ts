@@ -78,12 +78,18 @@ const LISTED = 10;
 const EXIT_WAIT_MS = 8000;
 /**
  * 窗口还不认识的会话的通知（desktop.md 3：可能比 session/open 的回复、session/replaced 先到）先收着，会话建好时补上。
- * 每个会话最多收这么多条、这么久
+ * 每个会话最多收这么多条，从第一条起最多收这么久（AppOptions.earlyMs）
  */
 const EARLY_MAX = 500;
 const EARLY_MS = 60_000;
-/** 属于一个会话、要先收着的通知（job、notify、notice 等照旧：前者按工作区记，后者不认识会话时是提示） */
-const SESSION_NOTICES = new Set(["item/add", "item/update", "delta", "progress", "command/progress", "session/phase", "status", "usage", "panel", "session/attention", "draft/set", "draft/insert", "draft/hint", "trace", "model"]);
+/**
+ * 属于一个会话、要先收着的通知。notify、notice 也收着：会话打开时插件发的（"loaded instructions"）在会话建好后是对话里的一行，
+ * 不弹提示；会话没建成（中途关掉、换掉、jade 没了）时丢掉；一直没出现的会话的，到时照旧当提示显示，不丢。
+ * job 不收着：按工作区记，带着 session，状态栏按 session 找，会话后来才建好也找得到
+ */
+const SESSION_NOTICES = new Set(["item/add", "item/update", "delta", "progress", "command/progress", "session/phase", "status", "usage", "panel", "session/attention", "draft/set", "draft/insert", "draft/hint", "trace", "model", "notify", "notice"]);
+/** 收着的会话一直没出现时，到时仍要显示的：提示 */
+const TOASTS = new Set(["notify", "notice"]);
 
 /** 外壳自己记的东西：用户加的文件夹 */
 export interface Storage {
@@ -95,6 +101,8 @@ export interface AppOptions {
   client?: { name: string; version: string };
   /** 工作区没有会话开着、也没在跑多久之后结束它的 jade（默认 10 分钟） */
   idleMs?: number;
+  /** 还不认识的会话的通知最多收着多久（默认 60 s，测试用得短） */
+  earlyMs?: number;
   storage?: Storage;
   /**
    * 窗口不出现在截图里（true）或恢复（false）：有 jade 在操作电脑（window/conceal）时才藏。
@@ -163,8 +171,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   let toastKey = 1_000_000;
   /** 侧栏里点过"更多"的工作区要列多少个会话（工作区键 → 数目）；别的列 LISTED 个 */
   const listed = new Map<string, number>();
-  /** 还不认识的会话的通知：会话 id → 按到达顺序 */
-  const early = new Map<string, { ws: string; at: number; method: string; params: unknown }[]>();
+  /** 还不认识的会话的通知：会话 id → 按到达顺序，和到时（earlyMs）放掉它们的定时器 */
+  const early = new Map<string, { list: { ws: string; method: string; params: unknown }[]; timer: ReturnType<typeof setTimeout> }>();
+  const earlyMs = options.earlyMs ?? EARLY_MS;
   /** 每个工作区还没回来的请求数（plugins/run、update/install 这些可能很久）：有的话不算闲着 */
   const inflight = new Map<string, number>();
   /**
@@ -174,12 +183,42 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const opening = new Map<string, { cancelled: boolean; done: Promise<void> }>();
   /** 正在 watch 的子会话（session/watch 还没回来）：id → 这一次的标记，中途离开的删掉 */
   const watching = new Map<string, object>();
+  /** 每个连接的进程标记（handler 的 proc） */
+  const procOf = new WeakMap<Connection, object>();
+  /**
+   * 我们让它退出了的 jade（停掉、重启）：它退出之前还会发通知（关会话时的 job/remove、提示……），不再认。
+   * 不然它的 job/add、job/remove 落在同一个工作区键下，和已经起来的新进程的 job 1 混在一起（forgetWs 收掉的又回来）
+   */
+  const retired = new WeakSet<object>();
+  const retire = (c: Connection) => {
+    const proc = procOf.get(c);
+    if (proc) retired.add(proc);
+    c.close();
+  };
 
+  /** 收着一条还不认识的会话的通知 */
+  const hold = (id: string, ws: string, method: string, params: unknown) => {
+    let held = early.get(id);
+    if (!held) early.set(id, (held = { list: [], timer: setTimeout(() => expire(id), earlyMs) }));
+    if (held.list.length < EARLY_MAX) held.list.push({ ws, method, params });
+  };
+  /** 不再收着这个会话的通知（会话关掉、换掉、没建成）：返回收着的 */
+  const unhold = (id: string) => {
+    const held = early.get(id);
+    if (!held) return [];
+    clearTimeout(held.timer);
+    early.delete(id);
+    return held.list;
+  };
   /** 会话建好了：补上先到的通知 */
   const flushEarly = (id: string) => {
-    const list = early.get(id);
-    early.delete(id);
-    if (list?.length) update((a) => void list.forEach((n) => apply(a, n.ws, n.method, n.params)));
+    const list = unhold(id);
+    if (list.length) update((a) => void list.forEach((n) => apply(a, n.ws, n.method, n.params)));
+  };
+  /** 收够了时间，会话还没出现（不是窗口开的会话）：别的丢掉，提示照旧显示（store 里不认识的会话的提示是提示） */
+  const expire = (id: string) => {
+    const list = unhold(id).filter((n) => TOASTS.has(n.method));
+    if (list.length) update((a) => void list.forEach((n) => apply(a, n.ws, n.method, n.params)));
   };
   /** 一个工作区的 jade 没了（退出、被停掉）：它的 job 去掉，等着回答的对话框（外壳自己问的也算）当取消，先收着的通知丢掉 */
   const forgetWs = (ws: string) => {
@@ -188,7 +227,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       a.dialogs = a.dialogs.filter((d) => d.ws !== ws);
       for (const [key, job] of Object.entries(a.jobs)) if (job.ws === ws) delete a.jobs[key];
     });
-    for (const [id, list] of early) if (list.every((n) => n.ws === ws)) early.delete(id);
+    for (const [id, held] of early) if (held.list.every((n) => n.ws === ws)) unhold(id);
   };
 
   const toast = (message: string, level = "error", link?: Toast["link"]) => update((a) => void a.toasts.push({ key: ++toastKey, message, level, ...(link ? { link } : {}) }));
@@ -207,6 +246,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         else concealing.delete(proc);
         return syncConceal().then(() => ({}));
       }
+      // 让它退出了的 jade：通知不再认，它的提问当取消
+      if (retired.has(proc)) return undefined;
       if (method === "ui/select" || method === "ui/input") {
         const p = params as SelectParams & InputParams;
         return ask(ws, method === "ui/select" ? "select" : "input", p, signal).then((value) => (value === undefined ? {} : { value }));
@@ -233,20 +274,17 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       }
       const sid = (params as { session?: unknown } | undefined)?.session;
       if (typeof sid === "string" && SESSION_NOTICES.has(method) && !state.sessions[sid]) {
-        const now = Date.now();
-        const list = (early.get(sid) ?? []).filter((n) => now - n.at < EARLY_MS);
-        if (list.length < EARLY_MAX) list.push({ ws, at: now, method, params });
-        early.set(sid, list);
+        hold(sid, ws, method, params);
         return undefined;
       }
       if (method === "session/replaced") {
         const p = params as { session: string; next: Opened };
-        early.delete(p.session);
+        unhold(p.session);
         update((a) => apply(a, ws, method, params));
         void replaced(ws, p.next);
         return undefined;
       }
-      if (method === "session/closed") early.delete((params as { session: string }).session);
+      if (method === "session/closed") unhold((params as { session: string }).session);
       update((a) => apply(a, ws, method, params));
       // 一轮结束：侧栏的标题、顺序可能变了；改了文件（或没法知道改没改）时右栏的文件树和预览重读
       if (method === "item/add" && (params as { item: Item }).item.kind === "turn") {
@@ -322,6 +360,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     const proc = {};
     try {
       c = await Connection.start(spawn, cwd, handler(ws, proc));
+      procOf.set(c, proc);
     } catch (e) {
       // 多半是找不到 jade（被卸载了之类）：是的话中间换成装 jade 的页
       if (options.setup && !state.setup) void findJade(false);
@@ -390,7 +429,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     const c = conns.get(ws);
     conns.delete(ws);
     idleSince.delete(ws);
-    c?.close();
+    if (c) retire(c);
     // 之后它的退出不经过上面的 exited（conns 里已经不是它）：job、对话框在这里收掉，新进程的 job 编号从 1 开始，不和旧的混
     if (c) forgetWs(ws);
     update((a) => {
@@ -437,7 +476,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       const w = a.workspaces[ws];
       if (w) w.process = "starting";
     });
-    c.close();
+    retire(c);
     forgetWs(ws);
     // 旧进程一直不退（Windows 上 jade.cmd 起的 node 之类）也不一直等
     await Promise.race([exited, new Promise((r) => setTimeout(r, EXIT_WAIT_MS))]);
@@ -820,7 +859,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /** jade 开着、窗口里已经没有了的会话：关掉，丢掉它先到的通知 */
   async function closeOpened(ws: string, id: string) {
     if (conns.has(ws)) await request(ws, "session/close", { session: id }).catch(() => {});
-    early.delete(id);
+    unhold(id);
   }
 
   /** 标签页里换了会话（session/replaced，store 已经换好、标成加载中）：补上先到的通知，取它的对话，插件清单变了时问用户 */
@@ -854,12 +893,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         for (const child of watched) {
           watching.delete(child);
           await request(ws, "session/unwatch", { session: child }).catch(() => {});
-          early.delete(child);
+          unhold(child);
         }
         await request(ws, "session/close", { session: id }).catch(() => {});
       }
       // session/close 回来之后不会再有它的通知（同一根管道，按顺序）
-      early.delete(id);
+      unhold(id);
     }
   }
 
@@ -883,7 +922,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       // 回复之前离开了（或者关掉了父会话）：那时的 session/unwatch 走在前面，jade 这边还在跟着，再取消一次
       if (watching.get(child) !== mark) {
         if (!state.sessions[child] && conns.has(p.ws)) await request(p.ws, "session/unwatch", { session: child }).catch(() => {});
-        if (!state.sessions[child]) early.delete(child);
+        if (!state.sessions[child]) unhold(child);
         return;
       }
       update((a) => {
@@ -915,7 +954,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       if (a.sessions[parent]) a.current = parent;
     });
     if (conns.has(ws)) await request(ws, "session/unwatch", { session: child }).catch(() => {});
-    early.delete(child);
+    unhold(child);
   }
 
   /** 取一页对话：打开时最近的一页，older 时更早的一页 */
@@ -1197,6 +1236,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     clearInterval(sweeper);
     for (const t of draftTimers.values()) clearTimeout(t);
     draftTimers.clear();
+    for (const id of [...early.keys()]) unhold(id);
     for (const ws of [...conns.keys()]) stop(ws);
   };
 

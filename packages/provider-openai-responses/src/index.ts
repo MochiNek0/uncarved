@@ -183,7 +183,8 @@ export function openaiResponsesProvider(opts: OpenAIResponsesOptions): Provider 
         const output = final.output ?? [];
         const items = Array.from({ length: Math.max(done.length, output.length) }, (_, i) => done[i] ?? output[i]).filter(Boolean) as Item[];
         const origin: Origin = { by: "model", provider: PROVIDER_ID, model };
-        const content = items.flatMap((item) => toBlocks(item, origin));
+        const seen = new Set<string>();
+        const content = items.flatMap((item) => toBlocks(item, origin, seen));
         const u = final.usage;
         const usage: Usage | undefined = u
           ? { inputTokens: u.input_tokens, outputTokens: u.output_tokens, cacheReadTokens: u.input_tokens_details?.cached_tokens }
@@ -270,8 +271,12 @@ async function send(doFetch: typeof fetch, url: string, signal: AbortSignal, ini
     });
   }
   const status = res.status;
-  // 读错误响应体失败（例如连接被重置）时只报状态码
-  const body = async () => (await res.text().catch(() => "")).slice(0, 500);
+  // 读错误响应体失败（例如连接被重置）时只报状态码；是因为取消而失败的，照原样抛出取消的原因
+  const body = async () => {
+    const text = await res.text().catch(() => "");
+    if (signal.aborted) throw signal.reason;
+    return text.slice(0, 500);
+  };
   if (res.ok && res.body) {
     // 代理或服务端没有理会 stream: true，返回了普通 JSON 或网页：再试一次也一样
     const type = res.headers.get("content-type") ?? "";
@@ -305,7 +310,8 @@ function retryAfter(v: string | null): number | undefined {
 
 // ---------- 输出 item → 内容块 ----------
 
-function toBlocks(item: Item, origin: Origin): Block[] {
+/** seen：这一批里已经用过的 call_id */
+function toBlocks(item: Item, origin: Origin, seen: Set<string>): Block[] {
   const ext = { [PROVIDER_ID]: { item } };
   const base = { origin, trust: "trusted" as const, ext };
   switch (item.type) {
@@ -322,8 +328,10 @@ function toBlocks(item: Item, origin: Origin): Block[] {
       return [{ ...base, kind: "text", text }];
     }
     case "function_call": {
-      // 部分兼容服务端不给 call_id；同一批里重复的 id 无法对应结果。生成的 id 也写进保存的 item，回传时和结果对得上
-      const id = item.call_id ? String(item.call_id) : `call_${crypto.randomUUID()}`;
+      // 部分兼容服务端不给 call_id，或者同一批里给了重复的（无法对应结果，内核会拒绝整个回复）：生成一个。
+      // 生成的 id 也写进保存的 item，回传时和结果对得上
+      const id = item.call_id && !seen.has(String(item.call_id)) ? String(item.call_id) : `call_${crypto.randomUUID()}`;
+      seen.add(id);
       return [
         {
           ...base,
@@ -514,7 +522,8 @@ async function* sseData(body: AsyncIterable<Uint8Array>): AsyncGenerator<string>
   };
   for await (const line of sseLines(body)) {
     if (line === "") {
-      if (data.length > 0) yield data.join("\n");
+      // data 为空的事件不分发（SSE 规范），有的服务端拿它当心跳
+      if (data.join("\n").trim()) yield data.join("\n");
       data = [];
     } else if (line.startsWith("data:")) {
       if (data.length > 0 && complete(data.join("\n"))) {

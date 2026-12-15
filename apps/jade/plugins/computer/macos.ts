@@ -9,6 +9,12 @@
 // 之前的系统、或者它不行时用 CGWindowListCreateImage（macOS 15 的 SDK 把它标成不可用，运行时还在，用 dlsym 取），
 // 再不行退回 /usr/sbin/screencapture。等界面停下来时每 100 ms 要的小图直接让 ScreenCaptureKit 按 96x54 截。
 //
+// 等用户停手（Swift 的 waitForUser，同 Windows，值和说法在 driver.ts）：键鼠动作之前，用户最近 0.5 s 里动过鼠标或键盘就等，最多 5 s，
+// 还在动就不做这一步，回 ERR 说明；type 途中每个字、每次回车、粘贴之前再看，用户动了就停。用户的输入由一个事件监听（CGEventTap，
+// 单独的线程和 run loop）记下：硬件来的事件进程号（kCGEventSourceUnixProcessID）是 0、来源是 HID 系统，程序发的（jade 自己的
+// CGEventPost、别的程序的）带着发的进程号，不算。监听要辅助功能的权限；装不上、被系统停用后开不回来时退回
+// CGEventSourceSecondsSinceLastEventType(.hidSystemState)，去掉 jade 自己刚发过事件之后 150 ms 里的（2026-12-16）。
+//
 // 不碰 jade 自己的窗口（终端、编辑器，见 Swift 的 own）：打进去的字会变成用户的消息。type 每个字之前看前台应用还是不是开始时那个。
 // 有 ASCII 以外的字（中文）时经剪贴板粘贴，粘完换回用户原来的剪贴板：开着中文输入法时发出去的字会先进输入法。
 //
@@ -23,7 +29,7 @@ import { existsSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { helperDriver, type Driver } from "./driver.ts";
+import { helperDriver, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
 
 const SWIFT = String.raw`
 import Foundation
@@ -573,8 +579,159 @@ func scrollTo(_ x: Int, _ y: Int, _ bottom: Bool) throws -> String {
   throw Fail("there is nothing that scrolls up and down at that point")
 }
 
+// ---------- 等用户停手 ----------
+// 用户最后一次动键鼠的时刻（毫秒，开机以来）：事件监听在自己的线程上记，程序发的事件不算。这几个值和两句话在 driver.ts（三个平台一样）
+let USER_QUIET_MS: Int64 = ${USER_QUIET_MS}
+let USER_WAIT_MS: Int64 = ${USER_WAIT_MS}
+let USER_BUSY = "ERR ${USER_BUSY}"
+let USER_TYPED = "ERR ${USER_TYPED}"
+// kCGAnyInputEventType
+let anyInput = CGEventType(rawValue: ~0)!
+func nowMs() -> Int64 { Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000) }
+
+// 监听线程和主线程都碰：用 lock。静态成员是全局的，C 的回调里用得了
+enum UserInput {
+  static let lock = NSLock()
+  // 用户最后一次动键鼠；监听最后一次收到事件（发的也算，idle 报出来，看监听真在收）；jade 最后一次发键鼠事件
+  static var last: Int64 = Int64.min / 2
+  static var seen: Int64 = Int64.min / 2
+  static var injected: Int64 = Int64.min / 2
+  // 监听装上了是 3（键盘、鼠标一起），装不上时 error 是 1；lost：装上过、后来停用了开不回来（这时按系统记的时间算）
+  static var hooked: Int64 = 0
+  static var error: Int64 = 0
+  static var lost: Int64 = 0
+  static var port: CFMachPort?
+  static var started = false
+  static let me = Int64(getpid())
+  // 只给冒烟测试：第一次看用户动没动之后这么多毫秒里当用户一直在动
+  static let testBusyMs = Int64(ProcessInfo.processInfo.environment["${TEST_BUSY_ENV}"] ?? "") ?? 0
+  static var testBusyUntil: Int64 = -1
+}
+func withInput<T>(_ f: () -> T) -> T {
+  UserInput.lock.lock()
+  defer { UserInput.lock.unlock() }
+  return f()
+}
+
+let userTap: CGEventTapCallBack = { _, type, event, _ in
+  let now = nowMs()
+  if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+    // 系统停用了监听（回调太慢、在输密码）：开回来；停着的时候的输入没看到，当用户刚动过
+    let port = withInput { () -> CFMachPort? in
+      UserInput.last = now
+      UserInput.seen = now
+      return UserInput.port
+    }
+    if let p = port { CGEvent.tapEnable(tap: p, enable: true) }
+    return Unmanaged.passUnretained(event)
+  }
+  let pid = event.getIntegerValueField(.eventSourceUnixProcessID)
+  let state = event.getIntegerValueField(.eventSourceStateID)
+  withInput {
+    UserInput.seen = now
+    // 硬件来的：进程号是 0，或者来源是 HID 系统。jade 自己发的一律不算；发的鼠标事件之后 150 ms 里的移动也不算（同 Windows 的 SetCursorPos）
+    if pid != UserInput.me && (pid == 0 || state == Int64(CGEventSourceStateID.hidSystemState.rawValue)) {
+      if !(type == .mouseMoved && now < UserInput.injected + 150) { UserInput.last = now }
+    }
+  }
+  return Unmanaged.passUnretained(event)
+}
+
+// 装上事件监听（单独的线程，自己的 run loop）。没有辅助功能的权限时先不装（装不上），下一条命令再试
+func startWatch() {
+  if UserInput.started || !AXIsProcessTrusted() { return }
+  UserInput.started = true
+  // 监听装上之前的输入：系统记的硬件输入时间
+  let secs = CGEventSourceSecondsSinceLastEventType(.hidSystemState, anyInput)
+  if secs.isFinite && secs >= 0 {
+    let t = nowMs() - Int64(secs * 1000)
+    withInput { UserInput.last = t }
+  }
+  let ready = DispatchSemaphore(value: 0)
+  let thread = Thread {
+    var mask: CGEventMask = 0
+    let kinds: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp,
+                                .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel]
+    for k in kinds { mask |= CGEventMask(1) << CGEventMask(k.rawValue) }
+    // 只看不改（回调原样返回），但用 defaultTap：只听不改的键盘监听要"输入监控"的权限，没有时装得上却收不到键盘事件
+    guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: userTap, userInfo: nil) else {
+      withInput { UserInput.error = 1 }
+      ready.signal()
+      return
+    }
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0), .commonModes)
+    CGEvent.tapEnable(tap: port, enable: true)
+    let now = nowMs()
+    withInput {
+      UserInput.port = port
+      UserInput.hooked = 3
+      UserInput.seen = now
+    }
+    ready.signal()
+    CFRunLoopRun()
+    withInput { UserInput.lost = 1 }
+  }
+  thread.start()
+  _ = ready.wait(timeout: .now() + 2)
+}
+
+// 用户最后一次动键鼠的时刻。监听在时按它记的；没装上、停用了开不回来时按系统记的硬件输入时间
+// （发的事件算不算进去说不准：jade 自己刚发过事件之后 150 ms 里的去掉；jade 正连着发（打字）时看不出用户的输入）
+func lastUserMs() -> Int64 {
+  let now = nowMs()
+  if UserInput.testBusyMs > 0 {
+    if UserInput.testBusyUntil < 0 { UserInput.testBusyUntil = now + UserInput.testBusyMs }
+    if now < UserInput.testBusyUntil { return now }
+  }
+  let (user, hooked, lost, injected, port) = withInput { (UserInput.last, UserInput.hooked, UserInput.lost, UserInput.injected, UserInput.port) }
+  if hooked == 3 && lost == 0, let p = port {
+    if !CGEvent.tapIsEnabled(tap: p) { CGEvent.tapEnable(tap: p, enable: true) }
+    if CGEvent.tapIsEnabled(tap: p) { return user }
+    withInput { UserInput.lost = 1 }
+  }
+  let secs = CGEventSourceSecondsSinceLastEventType(.hidSystemState, anyInput)
+  guard secs.isFinite && secs >= 0 else { return user }
+  let t = now - Int64(secs * 1000)
+  return t > injected + 150 ? max(user, t) : user
+}
+
+// 急停：鼠标在它所在显示器的左上角
+func atCorner() -> Bool {
+  let cur = mouseLoc()
+  let cm = displayAt(cur)
+  return cur.x <= cm.minX + 2 && cur.y <= cm.minY + 2
+}
+
+// 用户最近 USER_QUIET_MS 里没动键鼠才往下做；动着就等（期间照样看急停），最多 USER_WAIT_MS。返回 nil 是可以做
+func waitForUser() -> String? {
+  let start = nowMs()
+  while true {
+    let now = nowMs()
+    if now - lastUserMs() >= USER_QUIET_MS { return nil }
+    if atCorner() { return "STOP" }
+    if now - start >= USER_WAIT_MS { return USER_BUSY }
+    usleep(50_000)
+  }
+}
+
+// 打字途中（since 以后）用户动了键鼠：他打的字会和 jade 的混在一起，回车可能把一半的话发出去
+func userSince(_ since: Int64) -> Bool { lastUserMs() > since }
+
+// 用户多久没动键鼠了（毫秒）、监听装上没有（3）、装不上的错误码、停用了没有、按什么算、监听多久没收到事件（-1：没有监听）：只读，查问题用
+func idleReply() -> String {
+  startWatch()
+  let ms = nowMs() - lastUserMs()
+  let (hooked, error, lost, seen) = withInput { (UserInput.hooked, UserInput.error, UserInput.lost, UserInput.seen) }
+  let on = hooked == 3 && lost == 0
+  return "OK \(ms) \(hooked) \(error) \(lost) \(on ? "eventtap" : "hidstate") \(on ? nowMs() - seen : -1)"
+}
+
 // ---------- 键鼠 ----------
-func post(_ e: CGEvent?) { e?.post(tap: .cghidEventTap) }
+func post(_ e: CGEvent?) {
+  e?.post(tap: .cghidEventTap)
+  let now = nowMs()
+  withInput { UserInput.injected = now }
+}
 func mouseLoc() -> CGPoint { CGEvent(source: nil)?.location ?? .zero }
 func buttons(_ b: String) -> (CGMouseButton, CGEventType, CGEventType, CGEventType) {
   switch b {
@@ -657,20 +814,26 @@ func typeText(_ text: String) -> String {
   let total = all.count
   var k = 0
   let changed = { (k: Int) in "ERR the active window changed after \(k) of \(total) characters, so the rest was not typed: look at the screen, click the field again and type what is missing" }
+  // 开始前等过用户停手（waitForUser）；之后每个字、每次回车、粘贴之前再看一眼，用户动了就停
+  let typeFrom = nowMs()
+  let typed = { (k: Int) in USER_TYPED.replacingOccurrences(of: "{0}", with: String(k)).replacingOccurrences(of: "{1}", with: String(total)) }
   for (n, part) in all.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
     if n > 0 {
+      if userSince(typeFrom) { return typed(k) }
       if frontPid() != fg { return changed(k) }
       try? key(["enter"])
       usleep(5000)
       k += 1
     }
     if part.unicodeScalars.contains(where: { $0.value > 0x7E }) {
+      if userSince(typeFrom) { return typed(k) }
       let r = paste(String(part))
       if r != "OK" { return k == 0 ? r : changed(k) }
       k += part.count
       continue
     }
     for ch in part {
+      if userSince(typeFrom) { return typed(k) }
       if frontPid() != fg { return changed(k) }
       let u = Array(String(ch).utf16)
       for down in [true, false] {
@@ -857,13 +1020,14 @@ func run(_ line: String) throws -> String {
   case "settle": return settle(i(1), i(2), a.count > 3 && a[3] == "1", a.count > 4 ? Int64(a[4]) ?? 0 : 0)
   case "fg": return "OK \(frontWindow()?.id ?? 0)"
   case "title": return "OK \(b64(title(), 512))"
+  case "idle": return idleReply()
   default: break
   }
   try needAccess()
-  // 急停：鼠标在它所在显示器的左上角
-  let cur = mouseLoc()
-  let cm = displayAt(cur)
-  if cur.x <= cm.minX + 2 && cur.y <= cm.minY + 2 { return "STOP" }
+  startWatch()
+  if atCorner() { return "STOP" }
+  // 键鼠动作：用户正在用电脑时先等他停手（scrollto 不动鼠标，也等：同 Windows）
+  if ["click", "move", "drag", "scroll", "scrollto", "type", "key"].contains(a[0]), let busy = waitForUser() { return busy }
   switch a[0] {
   case "click":
     let p = CGPoint(x: i(1), y: i(2))
@@ -963,6 +1127,7 @@ export function macosDriver(ownPid = process.pid): Driver {
     texts: true,
     window: true,
     ocr: true,
+    idle: true,
     async start(signal) {
       const bin = await compiled(signal);
       return spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, JADE_COMPUTER_PID: String(ownPid) } });

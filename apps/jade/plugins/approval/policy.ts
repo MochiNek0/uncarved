@@ -92,6 +92,20 @@ const SECRET_NAME =
 /** 主目录下这些目录整个读（grep -r、ls -R）会扫到浏览器配置、凭据库：目录本身算敏感，里面具体的路径照常判断 */
 const BROAD_HOME_DIRS = ["AppData", "AppData/Local", "AppData/Roaming", "Library", "Library/Application Support", ".config"];
 
+/**
+ * 写进去以后不经审查就会被执行的文件（相对所在的工作目录，小写、正斜杠）：
+ * .yarnrc、.yarnrc.yml 的 yarn-path、yarnPath、plugins 让任何 yarn 命令（auto 放行的 yarn list、yarn why、yarn --version）先执行它指的文件；
+ * .vscode、.idea 里是编辑器自己跑的程序（打开目录就跑的任务、扩展用的解释器路径、文件监视器）；
+ * mise 的配置（已经 mise trust 过的路径，改了内容不用重新信任）在 shell 每次提示符时执行它的 env._.source、hooks
+ */
+const AUTORUN = [
+  /(^|\/)\.yarnrc(\.yml)?$/,
+  /(^|\/)\.(vscode|idea|mise)\//,
+  /(^|\/)\.?mise(\.[^/]+)?\.toml$/,
+  /(^|\/)\.config\/mise\//,
+  /(^|\/)mise\/config(\.[^/]+)?\.toml$/,
+];
+
 export interface Policy {
   /** 给"总是允许"一个默认规则：bash 取命令的前两个词，工作目录之外的路径取所在目录，URL 取主机，其他取工具名 */
   /** 用户选"总是允许"时记下的规则；bash 的复合命令可能是好几条 */
@@ -129,6 +143,8 @@ const VERSIONED = new Set(
   "node bun deno python python3 pip pip3 go cargo rustc tsc npm pnpm yarn npx java javac gcc g++ clang make cmake git ruby php dotnet uv".split(" "),
 );
 const VERSION_ARGS = new Set(["--version", "-v", "-V", "version"]);
+/** version 这个词是改包版本的子命令（yarn version 会跑 package.json 的 preversion、version 脚本，提交、打标签），不是查版本 */
+const VERSION_SUBCOMMAND = new Set(["npm", "pnpm", "yarn"]);
 /** 只读的 git 子命令；其余的（branch、tag、stash……）要看参数 */
 const GIT_READ = new Set(
   (
@@ -167,6 +183,12 @@ function opensForViewing(name: string, args: string[]): "read" | "view" | undefi
   const startSwitch = name === "start" && /^\/[^/]*$/.test(f);
   if (scheme || startSwitch || f.startsWith("-") || /[%^&|<>"!]/.test(f) || !VIEWABLE.test(f)) return undefined;
   return SCRIPTABLE.test(f) ? "view" : "read";
+}
+
+/** 这条命令是打开文件给用户看（opensForViewing 认的形式） */
+function opener(words: string[]): boolean {
+  const [first, ...args] = words;
+  return first !== undefined && opensForViewing(first.replace(/^\/(usr\/)?bin\/(?=[^/]+$)/, ""), args) !== undefined;
 }
 
 const positional = (args: string[]) => args.filter((a) => !a.startsWith("-"));
@@ -261,7 +283,7 @@ export function commandKind(words: string[]): CommandKind | undefined {
   // 不改任何文件，按只读算；打开工作目录之外的文件照常先问
   const view = opensForViewing(name, args);
   if (view) return view;
-  if (VERSIONED.has(name) && args.length === 1 && VERSION_ARGS.has(args[0]!)) return "read";
+  if (VERSIONED.has(name) && args.length === 1 && VERSION_ARGS.has(args[0]!) && !(args[0] === "version" && VERSION_SUBCOMMAND.has(name))) return "read";
   if (READ_ANY.has(name)) {
     // file -C 会编译并写出 magic 文件
     if (name === "file" && args.some((a) => /^-[a-zA-Z]*C/.test(a) || longOption(a, ["compile"]))) return undefined;
@@ -532,6 +554,16 @@ export function nativePath(p: string, platform: string = process.platform): stri
   return m ? `${m[1]!.toUpperCase()}:${m[2] ?? "/"}` : p;
 }
 
+/**
+ * Windows 上连到别的机器或设备的路径：UNC（\\主机\共享、//主机/共享，Git Bash 也认）、\\?\UNC\、\\.\UNC\，
+ * 以及 \\?\、\\.\ 开头的设备路径（裸磁盘、管道、GLOBALROOT）。\\?\D:\ 这种本地盘的写法不算。
+ * 读一下 UNC 路径就会连那台主机（SMB、DNS 查询），主机名里能带出数据；p 是 path.resolve 过的
+ */
+export function networkPath(p: string, platform: string = process.platform): boolean {
+  if (platform !== "win32" || !/^[\\/]{2}/.test(p)) return false;
+  return !/^[\\/]{2}[?.][\\/][a-z]:([\\/]|$)/i.test(p);
+}
+
 /** 真实路径：解析符号链接；路径还不存在时解析最近的已存在的上级目录 */
 function real(p: string): string {
   try {
@@ -559,6 +591,18 @@ export function policy(opts: PolicyOptions): Policy {
     bases.set(dir, r);
     return r;
   };
+  /**
+   * 网络路径不碰文件系统：解析它（realpathSync、statSync）本身就会连到那台主机，判断还没做完数据就出去了。
+   * 字面上在工作目录、登记的目录里的照常解析（工作目录本身在网络共享上）
+   */
+  const lexicallyIn = (p: string) =>
+    [opts.cwd, ...(opts.writeRoots ?? []), ...(opts.readRoots ?? [])].some((r) => {
+      const rel = path.relative(path.resolve(r), p);
+      return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    });
+  /** p（已 resolve）是工作目录、登记的目录之外的网络路径 */
+  const remote = (p: string) => networkPath(p) && !lexicallyIn(p);
+  const realp = (p: string) => (remote(p) ? p : real(p));
   /** 真实路径 target 在真实路径 base 里 */
   const contains = (base: string, target: string) => {
     const rel = path.relative(base, target);
@@ -566,9 +610,9 @@ export function policy(opts: PolicyOptions): Policy {
     return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
   };
   /** p 在 base 目录里。按真实路径比较：目录里指向外面的符号链接也算外面 */
-  const within = (base: string, p: string) => contains(realBase(base), real(path.resolve(opts.cwd, p)));
+  const within = (base: string, p: string) => contains(realBase(base), realp(path.resolve(opts.cwd, p)));
   const inside = (p: string) => {
-    const target = real(path.resolve(opts.cwd, p));
+    const target = realp(path.resolve(opts.cwd, p));
     return contains(realBase(opts.cwd), target) || (opts.writeRoots ?? []).some((r) => contains(realBase(r), target));
   };
   const homeDir = opts.homeDir ?? os.homedir();
@@ -578,7 +622,7 @@ export function policy(opts: PolicyOptions): Policy {
    * 每次都审查又慢又占模型的限流额度
    */
   const secret = (p: string) => {
-    const target = real(path.resolve(opts.cwd, p));
+    const target = realp(path.resolve(opts.cwd, p));
     const home = realBase(homeDir);
     if (contains(target, home)) return true;
     if (BROAD_HOME_DIRS.some((d) => path.relative(realBase(path.join(homeDir, d)), target) === "")) return true;
@@ -598,7 +642,7 @@ export function policy(opts: PolicyOptions): Policy {
   const readableOutside = (base: string, v: string, glob: boolean) => {
     if (glob) return false;
     const p = argPath(base, v);
-    return p !== undefined && !secret(p);
+    return p !== undefined && !remote(p) && !secret(p);
   };
   /** glob 的 pattern 是绝对路径或含 ".." 段时，匹配范围会超出 path */
   const globEscapes = (pattern: string) => path.isAbsolute(pattern) || pattern.split(/[\\/]/).includes("..");
@@ -630,7 +674,34 @@ export function policy(opts: PolicyOptions): Policy {
   /** 写进 .git 里的东西（config、hooks、.git 文件本身）等于能让之后的任何 git 命令执行任意程序（core.fsmonitor、hooks） */
   const gitInternal = (p: string) => {
     const abs = path.resolve(opts.cwd, p);
-    return [abs, real(abs)].some((x) => x.split(/[\\/]/).some((seg) => seg.toLowerCase() === ".git"));
+    return [abs, realp(abs)].some((x) => x.split(/[\\/]/).some((seg) => seg.toLowerCase() === ".git"));
+  };
+  /**
+   * 没有 .git 这一段的 git 目录：有 HEAD 文件的目录 git 当它是（裸）仓库，在里面跑的 git 命令用它的 config
+   * （git diff --no-index 跑 diff.external）。写一个叫 HEAD 的文件可能造出这样的目录，写进已有的这样的目录（测试用的仓库）等于改它的 config、hooks。
+   * 往上找到工作目录（或登记的目录）为止；有没有 objects、refs 不看，只会多问
+   */
+  const bareGit = (p: string) => {
+    const abs = path.resolve(opts.cwd, p);
+    if ([abs, realp(abs)].some((x) => path.basename(x).toLowerCase() === "head")) return true;
+    for (let dir = path.dirname(abs); inside(dir); dir = path.dirname(dir)) {
+      try {
+        if (statSync(path.join(dir, "HEAD")).isFile()) return true;
+      } catch {
+        // 没有 HEAD
+      }
+      if (path.dirname(dir) === dir) break;
+    }
+    return false;
+  };
+  /** 写进去以后会被别的程序自己执行的文件（见 AUTORUN）：按在工作目录（或登记的目录）里的相对路径看，工作目录本身在 .vscode 下面不算 */
+  const autorun = (p: string) => {
+    const abs = path.resolve(opts.cwd, p);
+    return [abs, realp(abs)].some((x) => {
+      const root = [opts.cwd, ...(opts.writeRoots ?? [])].map((r) => [r, realBase(r)]).flat().find((r) => contains(r, x));
+      const rel = (root === undefined ? x : path.relative(root, x)).replace(/\\/g, "/").toLowerCase();
+      return AUTORUN.some((re) => re.test(rel));
+    });
   };
   const posix = (tool: string) => posixShell(opts.dialect?.(tool));
   /**
@@ -681,7 +752,9 @@ export function policy(opts: PolicyOptions): Policy {
         // 规则覆盖的命令：前缀之后的参数在 ruled 里看过路径
         const kind = commandKind(c.words.map((w) => w.value));
         if (!kind || (kind === "edit" && !edits) || (kind === "view" && !pages)) return undefined;
-        if (bases.some((b) => argsOutside(b, c.words, reads && kind === "read" ? readableOutside : undefined))) outside = true;
+        // 打开文件把路径交给系统的默认程序，不只是读进来给模型看：工作目录之外的照常先问
+        const readsOnly = reads && kind === "read" && !opener(c.words.map((w) => w.value));
+        if (bases.some((b) => argsOutside(b, c.words, readsOnly ? readableOutside : undefined))) outside = true;
       }
       if (cmds[k + 1]?.op === "|") continue;
       // 一条管道结束：按它前面的控制符更新成功、失败后的目录
@@ -717,7 +790,7 @@ export function policy(opts: PolicyOptions): Policy {
         const full = path.resolve(opts.cwd, input.path);
         let isDir = false;
         try {
-          isDir = statSync(full).isDirectory();
+          if (!remote(full)) isDir = statSync(full).isDirectory();
         } catch {
           // 还不存在的文件
         }
@@ -740,10 +813,16 @@ export function policy(opts: PolicyOptions): Policy {
         (call.name === "glob" && typeof input.pattern === "string" && globEscapes(input.pattern));
       /** 按 bash 分词判断这条命令；不是 bash 一类的 shell 时不认任何命令 */
       const parsable = isShell && posix(call.name);
-      /** 改动 .git 里的东西：auto 模式下也要审查，不带目录的"总是允许"规则不覆盖 */
-      const git = tool.effect !== "read" && typeof input.path === "string" && gitInternal(input.path);
-      /** 会把参数发到网络上的只读工具 */
-      const network = typeof input.url === "string" && !isLoopback(hostOf(input.url));
+      /**
+       * 改动 .git 里的东西、没有 .git 这一段的 git 目录、别的程序会自己执行的文件（见 AUTORUN）：
+       * auto 模式下也要审查，不带目录的"总是允许"规则不覆盖
+       */
+      const git =
+        tool.effect !== "read" && typeof input.path === "string" && (gitInternal(input.path) || bareGit(input.path) || autorun(input.path));
+      /** 会把参数发到网络上的只读工具：url 不是本机的，或者 path 是工作目录、登记的目录之外的网络路径（UNC） */
+      const network =
+        (typeof input.url === "string" && !isLoopback(hostOf(input.url))) ||
+        (typeof input.path === "string" && remote(path.resolve(opts.cwd, input.path)));
       const covers = (r: AllowRule) => {
         if (r.tool !== call.name) return false;
         if (r.command !== undefined) return isShell && command.trim() === r.command;

@@ -739,10 +739,12 @@ export function tuiScreen(opts: TuiOptions): Screen {
     store.update({ live: rest || !all ? { text: rest, pending: md.pending() } : undefined });
   };
 
-  /** signal 中止时关掉对话框，返回 undefined */
+  /** close 之后：不再接管终端，提问直接返回 undefined */
+  let closed = false;
+  /** signal 中止时关掉对话框，返回 undefined；界面关掉时也是 */
   const ask = <T>(dialog: Dialog, signal?: AbortSignal) =>
     new Promise<T>((resolve) => {
-      if (signal?.aborted) return resolve(undefined as T);
+      if (signal?.aborted || closed) return resolve(undefined as T);
       const close = () => d.resolve(undefined);
       const d = {
         ...dialog,
@@ -795,6 +797,14 @@ export function tuiScreen(opts: TuiOptions): Screen {
     return mounted;
   };
   let instance = mount();
+  /** 让出终端之后重新接管，把输入框里打了一半的字放回去 */
+  const remount = async (typed: string | undefined) => {
+    instance = mount();
+    // 等输入框画出来再返回：调用方接着就可能改输入框（编辑器里写好的内容）
+    const input = (): DraftBridge["current"] => draft.current;
+    for (let i = 0; i < 100 && !input(); i++) await new Promise((r) => setTimeout(r, 10));
+    if (typed) input()?.apply(() => ({ value: typed, cursor: typed.length }));
+  };
   /** 让出终端一次只做一回，后来的排在后面 */
   let yielding: Promise<unknown> = Promise.resolve();
   const closeTitle = titleBar(stdout, store);
@@ -919,6 +929,7 @@ export function tuiScreen(opts: TuiOptions): Screen {
     copy: (text) => void stdout.write(osc52(text)),
     suspend<T>(fn: () => T | Promise<T>): Promise<T> {
       const run = yielding.then(async () => {
+        if (closed) return fn();
         // 输入框里打了一半的字在组件里，卸载就没了：先记下
         const typed = draft.current?.get();
         stdout.write(MOUSE_OFF + CURSOR_RESET);
@@ -929,11 +940,8 @@ export function tuiScreen(opts: TuiOptions): Screen {
         try {
           return await fn();
         } finally {
-          instance = mount();
-          // 等输入框画出来再返回：调用方接着就可能改输入框（编辑器里写好的内容）
-          const input = (): DraftBridge["current"] => draft.current;
-          for (let i = 0; i < 100 && !input(); i++) await new Promise((r) => setTimeout(r, 10));
-          if (typed) input()?.apply(() => ({ value: typed, cursor: typed.length }));
+          // fn 期间界面关掉了（例如编辑器开着时退出）：终端留给 shell，不再接管
+          if (!closed) await remount(typed);
         }
       });
       yielding = run.catch(() => {});
@@ -973,6 +981,10 @@ export function tuiScreen(opts: TuiOptions): Screen {
       store.clear();
     },
     async close() {
+      if (closed) return;
+      closed = true;
+      // 还开着的对话框（没有 signal 的提问）不会再有人回答
+      for (const d of [...store.state.dialogs]) d.resolve(undefined);
       clearTimeout(doneTimer);
       clearInterval(callFrames);
       calls.clear();
@@ -2855,8 +2867,9 @@ function InputDialog({
   });
   const state = current();
   const { columns } = useScreenSize();
+  // 一行的回答：换行（终端粘贴时多发成 CR）和别的控制字符都去掉，同打字（editKey）
   usePaste((text) =>
-    setState(edit.insert(current(), text.replace(/\r?\n/g, ""))),
+    setState(edit.insert(current(), text.replace(/[\x00-\x1f\x7f]/g, ""))),
   );
   useInput((input, key) => {
     if (key.ctrl && input === "c" && selection.active()) return selection.clear();

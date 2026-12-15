@@ -396,3 +396,60 @@ test("视频换成一行说明：Messages API 不收视频", async () => {
   expect(sent[1]).toEqual(note);
   expect(sent[0]!.content).toEqual([note]);
 });
+
+test("流里的 error 事件（SDK 抛出没有状态码的 APIError）：按错误类型判断能否重试，不说成连不上", async () => {
+  const signal = new AbortController().signal;
+  // SDK 收到 SSE 的 event: error 时抛出 new APIError(undefined, body, undefined, headers, type)
+  const sseError = (type: string) =>
+    new Anthropic.APIError(undefined, { type: "error", error: { type, message: `${type} happened` } }, undefined, new Headers(), type as Anthropic.ErrorType);
+  const fail = (err: unknown) => {
+    const client = Object.assign(fakeClient(() => { throw err; }).client, { baseURL: "http://127.0.0.1:9" });
+    return anthropicProvider({ client }).complete(hi, { signal }).catch((e) => e);
+  };
+  const overloaded = await fail(sseError("overloaded_error"));
+  expect(overloaded).toBeInstanceOf(ProviderError);
+  expect(overloaded.retryable).toBe(true);
+  expect(overloaded.message).not.toContain("could not reach");
+  expect(overloaded.message).toContain("overloaded_error");
+  // 请求本身有问题，再试一次也一样
+  const invalid = await fail(sseError("invalid_request_error"));
+  expect(invalid).toMatchObject({ retryable: false, status: undefined });
+  expect(invalid.message).not.toContain("could not reach");
+  // 真正的连接错误照旧说出连的是哪里
+  const conn = await fail(new Anthropic.APIConnectionError({ message: "Connection error." }));
+  expect(conn).toMatchObject({ retryable: true, message: "anthropic could not reach http://127.0.0.1:9: Connection error." });
+});
+
+test("空的、只有空白的系统段不发送：API 拒绝空的 text 块，缓存标记打在最后一个有内容的 stable 段上", async () => {
+  const { client, calls } = fakeClient({ model: "m", content: [], stop_reason: "end_turn", usage: { input_tokens: 0, output_tokens: 0 } });
+  const provider = anthropicProvider({ client });
+  await provider.complete(
+    {
+      ...hi,
+      system: [
+        { text: "a", stability: "stable", origin: plugin, trust: "trusted" },
+        { text: "", stability: "stable", origin: plugin, trust: "trusted" },
+        { text: " \n", stability: "volatile", origin: plugin, trust: "trusted" },
+      ],
+    },
+    { signal: new AbortController().signal },
+  );
+  expect(calls[0]!.system).toEqual([{ type: "text", text: "a", cache_control: { type: "ephemeral" } }]);
+  // 全部为空时不带 system
+  await provider.complete({ ...hi, system: [{ text: "", stability: "stable", origin: plugin, trust: "trusted" }] }, { signal: new AbortController().signal });
+  expect(calls[1]).not.toHaveProperty("system");
+});
+
+test("流里没有 usage、没有 model 的兼容服务：不崩溃，模型记为请求的模型（4.7 响应必须标明模型）", async () => {
+  const { client } = fakeClient({ content: [{ type: "text", text: "hi" }], stop_reason: "end_turn" });
+  const res = await anthropicProvider({ client, model: "claude-x" }).complete(hi, { signal: new AbortController().signal });
+  expect(res.usage).toBeUndefined();
+  expect(res.model).toBe("claude-x");
+  expect(res.content[0]!.origin).toEqual({ by: "model", provider: PROVIDER_ID, model: "claude-x" });
+  // ext 换了模型时记为换后的模型
+  const other = await anthropicProvider({ client: fakeClient({ model: "", content: [], stop_reason: "end_turn" }).client }).complete(
+    { ...hi, ext: { [PROVIDER_ID]: { body: { model: "claude-y" } } } },
+    { signal: new AbortController().signal },
+  );
+  expect(other.model).toBe("claude-y");
+});

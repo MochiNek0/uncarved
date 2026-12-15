@@ -11,6 +11,59 @@
 import type { ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 
+/**
+ * 等用户停手（设计文档 5.6 第 16 项）：键鼠动作之前，用户最近 USER_QUIET_MS 里动过鼠标或键盘就等（期间照样看急停），
+ * 最多 USER_WAIT_MS，还在动就不做这一步，回 ERR USER_BUSY。等的是哪些命令：activate、click、move、drag、scroll、scrollto、
+ * type、key、keydown（驱动有的那些），reveal 退回滚轮时也等；keyup、check 不等。type 途中每个字、每次回车、每次粘贴之前再看，
+ * 用户动了就停，回 ERR USER_TYPED（{0} 打了几个字，{1} 一共几个）。
+ * 三个辅助进程（C#、Swift、Python）各自做，这几个值和说法从这里拼进它们的源码，对模型说的话各平台一样
+ */
+export const USER_QUIET_MS = 500;
+export const USER_WAIT_MS = 5000;
+export const USER_BUSY =
+  `someone is using the mouse or keyboard right now (still moving after ${USER_WAIT_MS / 1000} s), so this step was not done and nothing was clicked, typed or pressed: ` +
+  "the user may be working on this computer. Give a wait of a few seconds and try again; if it keeps happening, stop and report that the user was using the computer";
+export const USER_TYPED =
+  "someone used the mouse or keyboard while this was being typed, so typing stopped after {0} of {1} characters: the user may be working on this computer. " +
+  "Look at the screen before typing the rest; if it keeps happening, stop and report that the user was using the computer";
+/**
+ * 只给冒烟测试：辅助进程第一次看用户动没动之后的这么多毫秒里，当用户一直在动（CI 上没有真的键鼠，靠它走一遍等和拒绝）。
+ * macOS、Linux 的辅助进程认得
+ */
+export const TEST_BUSY_ENV = "JADE_COMPUTER_TEST_BUSY_MS";
+
+/** idle 命令的回复：OK 毫秒 钩子 错误码 [摘掉了 [方法 [多久没见到事件]]]，导出给测试 */
+export function parseIdle(reply: string): Idle {
+  const [, ms, hooked, error, lost, via, seen] = reply.split(" ");
+  return {
+    ms: Number(ms),
+    hooked: Number(hooked),
+    error: Number(error),
+    ...(lost !== undefined ? { lost: lost === "1" } : {}),
+    ...(via ? { via } : {}),
+    ...(seen !== undefined && Number(seen) >= 0 ? { seen: Number(seen) } : {}),
+  };
+}
+
+/** 驱动的 idle()：用户多久没动键鼠、看用户输入的东西装上了没有 */
+export interface Idle {
+  /** 用户多久没动键鼠了（毫秒；程序注入的输入不算）。什么都看不到时是 -1 */
+  ms: number;
+  /** 看输入的钩子装上了哪些：1 键盘、2 鼠标（Windows 的低级钩子；macOS 的事件监听、Linux 的 XInput2 一个管两样，装上是 3） */
+  hooked: number;
+  /** 装不上时的错误码（Windows 的 GetLastError；macOS、Linux 的见各自的辅助进程），0 是没出错 */
+  error: number;
+  /** 钩子装过、后来没了（Windows 被系统摘掉、macOS 的监听被停用、Linux 的监听线程出错）：这时退回系统的"多久没输入"，分不出注入的 */
+  lost?: boolean;
+  /**
+   * 按什么判断：hooks（Windows 的钩子）、eventtap（macOS 的事件监听）、hidstate（macOS 系统记的硬件输入时间）、xinput2（X11 的原始事件）、
+   * xscreensaver（X11 的空闲时间）、mutter（GNOME 的空闲时间）、none（看不到，不等）。Windows 的驱动不报
+   */
+  via?: string;
+  /** 监听多久没收到任何键鼠事件了（注入的也算，毫秒）：证明它真在收。macOS、X11 有 */
+  seen?: number;
+}
+
 export interface Screen {
   /** 图片的字节，格式见 mediaType */
   data: Buffer;
@@ -150,10 +203,10 @@ export interface Driver {
   /** 只查急停：用户把鼠标甩到了角落时抛 StoppedError。等待（wait、sleep、按住键）期间用：那时没有别的命令替它查。目前只有 Windows 的驱动有 */
   check?(signal: AbortSignal): Promise<void>;
   /**
-   * 用户多久没动键鼠了（毫秒，程序注入的输入不算）、低级钩子装上了哪些（1 键盘、2 鼠标）、装不上时的错误码。
-   * 键鼠动作之前驱动自己等用户停手，这个只读、查问题用。目前只有 Windows 的驱动有
+   * 用户多久没动键鼠了（毫秒，程序注入的输入不算）、看输入的钩子装上了没有，见 Idle。
+   * 键鼠动作之前驱动自己等用户停手（USER_QUIET_MS），这个只读、查问题用。三个平台的辅助进程都有
    */
-  idle?(signal: AbortSignal): Promise<{ ms: number; hooked: number; error: number }>;
+  idle?(signal: AbortSignal): Promise<Idle>;
   /** notches > 0 往下滚 */
   scroll(x: number, y: number, notches: number, signal: AbortSignal): Promise<void>;
   /**
@@ -383,6 +436,8 @@ export interface HelperOptions {
   hold?: boolean;
   /** 辅助进程认得 check 命令（只查急停） */
   check?: boolean;
+  /** 辅助进程认得 idle 命令（用户多久没动键鼠） */
+  idle?: boolean;
 }
 
 const COMMAND_MS = 15_000;
@@ -422,6 +477,8 @@ const PASTE_MS = 1_500;
  *   type base64              → OK
  *   key 键 键 ...            → OK
  *   keydown 键 ... / keyup 键 ... → OK（按住、松开；keyup 急停时也做；只有 HelperOptions.hold 时才发）
+ *   idle                     → OK 毫秒 钩子 错误码 [摘掉了(1|0) [方法 [多久没见到事件]]]（只读，见 parseIdle；只有 HelperOptions.idle 时才发）
+ * 键鼠命令之前辅助进程先等用户停手（见 USER_QUIET_MS），用户一直在动时回 ERR USER_BUSY，type 途中用户动了回 ERR USER_TYPED
  */
 export function helperDriver(opts: HelperOptions): Driver {
   let proc: { child: ChildProcess; lines: AsyncIterator<string>; stderr: () => string } | undefined;
@@ -545,9 +602,12 @@ export function helperDriver(opts: HelperOptions): Driver {
           async check(signal: AbortSignal) {
             await run("check", signal);
           },
+        }
+      : {}),
+    ...(opts.idle
+      ? {
           async idle(signal: AbortSignal) {
-            const [, ms, hooked, error] = (await run("idle", signal)).split(" ");
-            return { ms: Number(ms), hooked: Number(hooked), error: Number(error) };
+            return parseIdle(await run("idle", signal));
           },
         }
       : {}),

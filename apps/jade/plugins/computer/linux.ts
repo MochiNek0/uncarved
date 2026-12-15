@@ -14,6 +14,14 @@
 //   前台窗口、鼠标位置用 KWin 脚本问（kdotool 的办法）。中文：Plasma 6.4 起经门户的剪贴板粘贴，6.6 起也能直接打。
 // - AT-SPI 在 Wayland 上只给窗口里的坐标：按前台窗口在屏幕上的位置换算（见 Python 的 front_accessible）。
 //
+// 等用户停手（Python 的 wait_for_user，同 Windows，值和说法在 driver.ts）：键鼠动作之前，用户最近 0.5 s 里动过鼠标或键盘就等，最多 5 s，
+// 还在动就不做这一步，回 ERR 说明；type 途中再看，用户动了就停（2026-12-16）。
+// - X11：单独一条 X 连接、单独的线程收 XInput2 的原始事件（XI_RawKeyPress、XI_RawButtonPress、XI_RawMotion……）。每个事件带着来自哪个设备，
+//   XTest 发的（jade 自己的、xdotool 这类别的程序的）来自名字里有 XTEST 的虚拟设备，不算。没有 libXi、X 服务器没有 XInput 2.1、监听线程出错时
+//   退回 XScreenSaver 的空闲时间（分不出 XTest 的，去掉 jade 自己刚发过之后 150 ms 里的；libXss 也没有就不等）。
+// - Wayland：普通程序看不到键鼠事件。GNOME 上问 mutter 的空闲时间（org.gnome.Mutter.IdleMonitor），jade 经远程桌面发的也算在里面，
+//   同样去掉 jade 自己刚发过之后 150 ms 里的：jade 正连着打字时看不出用户的输入。KDE 和别的桌面没有可靠的办法，不等。
+//
 // 不碰 jade 自己的窗口（终端、编辑器，见 Python 的 ancestry）：打进去的字会变成用户的消息。type 每个字之前看前台窗口还是不是开始时那个。
 //
 // 控件：读前台窗口所属进程在 AT-SPI 里的窗口，role 换成 driver.ts 里 UI Automation 的叫法。
@@ -25,7 +33,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { helperDriver, type Driver } from "./driver.ts";
+import { helperDriver, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
 
 const HEAD = String.raw`
 import base64, ctypes, ctypes.util, json, os, sys, threading, time, zlib
@@ -42,6 +50,13 @@ try:
 except Exception as e:
     out("ERR missing Python packages (" + str(e) + "): install python3-gi, gir1.2-gtk-3.0 and gir1.2-atspi-2.0 (Debian/Ubuntu) or python3-gobject, gtk3 and at-spi2-core")
     sys.exit(0)
+
+# 等用户停手：后端记下的用户最后一次动键鼠的时刻（time.monotonic）、监听最后一次收到事件的时刻（注入的也算）、jade 最后一次发键鼠的时刻；
+# 监听装上了是 hooked 3，装不上的错误码，装上过、后来没了是 lost 1
+MON = {"user": -1e9, "seen": None, "injected": -1e9, "hooked": 0, "error": 0, "lost": 0}
+
+def injected():
+    MON["injected"] = time.monotonic()
 `;
 
 const X11 = String.raw`
@@ -94,6 +109,9 @@ x11.XFlush.argtypes = [c_void_p]
 xtst.XTestFakeMotionEvent.argtypes = [c_void_p, c_int, c_int, c_int, c_ulong]
 xtst.XTestFakeButtonEvent.argtypes = [c_void_p, c_uint, c_int, c_ulong]
 xtst.XTestFakeKeyEvent.argtypes = [c_void_p, c_uint, c_int, c_ulong]
+
+# 等用户停手的监听线程用自己的一条 X 连接：Xlib 要先知道有几个线程
+x11.XInitThreads()
 
 # 窗口在问的时候关掉了（BadWindow）：不让 Xlib 结束进程
 ERROR_HANDLER = ctypes.CFUNCTYPE(c_int, c_void_p, c_void_p)(lambda d, e: 0)
@@ -245,18 +263,21 @@ def flush():
 def move(x, y):
     xtst.XTestFakeMotionEvent(dpy, -1, x, y, 0)
     flush()
+    injected()
 
 BUTTONS = {"left": 1, "middle": 2, "right": 3}
 
 def button(name, down):
     xtst.XTestFakeButtonEvent(dpy, BUTTONS.get(name, 1), 1 if down else 0, 0)
     flush()
+    injected()
 
 def wheel(n):
     for _ in range(abs(n)):
         xtst.XTestFakeButtonEvent(dpy, 5 if n > 0 else 4, 1, 0)
         xtst.XTestFakeButtonEvent(dpy, 5 if n > 0 else 4, 0, 0)
     flush()
+    injected()
 
 def keycode_of_name(n):
     ks = x11.XStringToKeysym(keysym_name(n).encode())
@@ -268,6 +289,7 @@ def keycode_of_name(n):
 def press(kc, down):
     xtst.XTestFakeKeyEvent(dpy, kc, 1 if down else 0, 0)
     flush()
+    injected()
 
 def key(names):
     codes = [keycode_of_name(n) for n in names]
@@ -302,8 +324,12 @@ def type_text(text):
     # 键盘输入进的是当时的前台窗口：每个字之前看前台还是开始时那个，换了就停（别的窗口弹出来、点击点到了后面的窗口）
     fg = active()
     text = text.replace("\r", "")
+    # 开始前等过用户停手（wait_for_user）；之后每个字（回车也是）之前再看一眼，用户动了就停
+    since = time.monotonic()
     try:
         for k, ch in enumerate(text):
+            if user_since(since):
+                return USER_TYPED.format(k, len(text))
             if active() != fg:
                 return CHANGED % (k, len(text))
             if ch == "\n":
@@ -349,6 +375,141 @@ def pointer():
 
 def new_command():
     pass
+
+# ---------- 等用户停手：XInput2 的原始事件 ----------
+class XIEventMask(ctypes.Structure):
+    _fields_ = [("deviceid", c_int), ("mask_len", c_int), ("mask", ctypes.POINTER(ctypes.c_ubyte))]
+
+class XGenericEventCookie(ctypes.Structure):
+    _fields_ = [("type", c_int), ("serial", c_ulong), ("send_event", c_int), ("display", c_void_p), ("extension", c_int), ("evtype", c_int),
+        ("cookie", c_uint), ("data", c_void_p)]
+
+class XEvent(ctypes.Union):
+    _fields_ = [("type", c_int), ("cookie", XGenericEventCookie), ("pad", ctypes.c_long * 24)]
+
+class XIRawEvent(ctypes.Structure):
+    _fields_ = [("type", c_int), ("serial", c_ulong), ("send_event", c_int), ("display", c_void_p), ("extension", c_int), ("evtype", c_int),
+        ("time", c_ulong), ("deviceid", c_int), ("sourceid", c_int)]
+
+class XIDeviceInfo(ctypes.Structure):
+    _fields_ = [("deviceid", c_int), ("name", ctypes.c_char_p), ("use", c_int), ("attachment", c_int), ("enabled", c_int), ("num_classes", c_int), ("classes", c_void_p)]
+
+class XScreenSaverInfo(ctypes.Structure):
+    _fields_ = [("window", c_ulong), ("state", c_int), ("kind", c_int), ("til_or_since", c_ulong), ("idle", c_ulong), ("event_mask", c_ulong)]
+
+x11.XNextEvent.argtypes = [c_void_p, ctypes.POINTER(XEvent)]
+x11.XGetEventData.argtypes = [c_void_p, ctypes.POINTER(XGenericEventCookie)]
+x11.XFreeEventData.argtypes = [c_void_p, ctypes.POINTER(XGenericEventCookie)]
+x11.XQueryExtension.argtypes = [c_void_p, ctypes.c_char_p, ctypes.POINTER(c_int), ctypes.POINTER(c_int), ctypes.POINTER(c_int)]
+
+# XI_RawKeyPress、XI_RawKeyRelease、XI_RawButtonPress、XI_RawButtonRelease（滚轮也是）、XI_RawMotion；设备增减时 XI_HierarchyChanged
+XI_RAW = (13, 14, 15, 16, 17)
+XI_HIERARCHY = 11
+GENERIC_EVENT = 35
+
+# 收事件（单独的线程、单独的连接）。sourceid 是事件来自的设备：名字里有 XTEST 的是 XTest 发的，不算用户的
+def xi_watch(xi, d, opcode):
+    names = {}
+    def from_xtest(dev):
+        if dev not in names:
+            names.clear()
+            n = c_int()
+            info = xi.XIQueryDevice(d, 0, ctypes.byref(n))
+            if info:
+                arr = ctypes.cast(info, ctypes.POINTER(XIDeviceInfo))
+                for k in range(n.value):
+                    names[arr[k].deviceid] = (arr[k].name or b"").decode("utf-8", "replace")
+                xi.XIFreeDeviceInfo(info)
+            names.setdefault(dev, "")
+        return "XTEST" in names[dev]
+    ev = XEvent()
+    try:
+        while True:
+            x11.XNextEvent(d, ctypes.byref(ev))
+            if ev.type != GENERIC_EVENT or ev.cookie.extension != opcode or not x11.XGetEventData(d, ctypes.byref(ev.cookie)):
+                continue
+            try:
+                if ev.cookie.evtype == XI_HIERARCHY:
+                    names.clear()
+                elif ev.cookie.evtype in XI_RAW:
+                    now = time.monotonic()
+                    MON["seen"] = now
+                    if not from_xtest(ctypes.cast(ev.cookie.data, ctypes.POINTER(XIRawEvent)).contents.sourceid):
+                        MON["user"] = now
+            finally:
+                x11.XFreeEventData(d, ctypes.byref(ev.cookie))
+    except Exception:
+        MON["error"] = 3
+    MON["lost"] = 1
+
+# 装上监听。错误码：1 没有 libXi，2 X 服务器没有 XInput 2.1，3 监听线程出错（这时 lost 也是 1）
+def start_xi():
+    try:
+        xi = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Xi") or "libXi.so.6")
+    except OSError:
+        MON["error"] = 1
+        return
+    xi.XIQueryVersion.argtypes = [c_void_p, ctypes.POINTER(c_int), ctypes.POINTER(c_int)]
+    xi.XISelectEvents.argtypes = [c_void_p, c_ulong, ctypes.POINTER(XIEventMask), c_int]
+    xi.XIQueryDevice.restype = c_void_p
+    xi.XIQueryDevice.argtypes = [c_void_p, c_int, ctypes.POINTER(c_int)]
+    xi.XIFreeDeviceInfo.argtypes = [c_void_p]
+    d = x11.XOpenDisplay(None)
+    op, first_ev, first_err = c_int(), c_int(), c_int()
+    major, minor = c_int(2), c_int(2)
+    if (not d or not x11.XQueryExtension(d, b"XInputExtension", ctypes.byref(op), ctypes.byref(first_ev), ctypes.byref(first_err))
+            or xi.XIQueryVersion(d, ctypes.byref(major), ctypes.byref(minor)) != 0 or (major.value, minor.value) < (2, 1)):
+        MON["error"] = 2
+        return
+    bits = (ctypes.c_ubyte * 4)()
+    for t in XI_RAW + (XI_HIERARCHY,):
+        bits[t >> 3] |= 1 << (t & 7)
+    # 0：XIAllDevices。原始事件发到根窗口
+    mask = XIEventMask(0, len(bits), ctypes.cast(bits, ctypes.POINTER(ctypes.c_ubyte)))
+    xi.XISelectEvents(d, x11.XDefaultRootWindow(d), ctypes.byref(mask), 1)
+    x11.XSync(d, 0)
+    MON["seen"] = time.monotonic()
+    MON["hooked"] = 3
+    threading.Thread(target=xi_watch, args=(xi, d, op.value), daemon=True).start()
+
+# XScreenSaver 的空闲时间（XTest 发的也算）：监听装不上、没了时用
+try:
+    xss = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Xss") or "libXss.so.1")
+    xss.XScreenSaverAllocInfo.restype = c_void_p
+    xss.XScreenSaverQueryExtension.argtypes = [c_void_p, ctypes.POINTER(c_int), ctypes.POINTER(c_int)]
+    xss.XScreenSaverQueryInfo.argtypes = [c_void_p, c_ulong, c_void_p]
+    xss_info = xss.XScreenSaverAllocInfo()
+    _e, _r = c_int(), c_int()
+    if not xss_info or not xss.XScreenSaverQueryExtension(dpy, ctypes.byref(_e), ctypes.byref(_r)):
+        xss = None
+except OSError:
+    xss = None
+
+# XScreenSaver 记的最后一次输入（time.monotonic），没有时 None
+def xss_last():
+    if not xss or not xss.XScreenSaverQueryInfo(dpy, root, xss_info):
+        return None
+    return time.monotonic() - ctypes.cast(xss_info, ctypes.POINTER(XScreenSaverInfo)).contents.idle / 1000.0
+
+# 监听装上之前的输入：XScreenSaver 记的（这时 jade 还没发过键鼠）
+if xss_last() is not None:
+    MON["user"] = xss_last()
+start_xi()
+
+def monitor():
+    if MON["hooked"] == 3 and not MON["lost"]:
+        return "xinput2"
+    return "xscreensaver" if xss else "none"
+
+# 用户最后一次动键鼠的时刻。监听在时按它记的；没有时按 XScreenSaver 的，去掉 jade 自己刚发过之后 150 ms 里的
+# （jade 正连着发（打字）时看不出用户的输入）；都没有时当用户没动过
+def last_user():
+    if monitor() == "xinput2":
+        return MON["user"]
+    t = xss_last()
+    if t is None:
+        return MON["user"]
+    return max(MON["user"], t) if t > MON["injected"] + 0.15 else MON["user"]
 `;
 
 const WAYLAND = String.raw`
@@ -758,6 +919,28 @@ def kwin(x, y):
 def gnome_ext(x, y):
     return json.loads(call("org.gnome.Shell", "/org/jade/Computer", "org.jade.Computer", "State", v("(ii)", (x, y)), "(s)", timeout=2000)[0])
 
+# ---------- 等用户停手：GNOME 的空闲时间 ----------
+# Wayland 不让普通程序看键鼠事件。mutter 报多久没有输入，jade 经远程桌面发的也算在里面：去掉 jade 自己刚发过之后 150 ms 里的。
+# 问不到（不是 GNOME、mutter 没答）时不等。错误码 1：mutter 没答
+def mutter_idle():
+    if not GNOME or MON["error"]:
+        return None
+    try:
+        return call("org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core", "org.gnome.Mutter.IdleMonitor", "GetIdletime", None, "(t)", timeout=1000)[0]
+    except Exception:
+        MON["error"] = 1
+        return None
+
+def monitor():
+    return "mutter" if GNOME and not MON["error"] else "none"
+
+def last_user():
+    ms = mutter_idle()
+    if ms is None:
+        return MON["user"]
+    t = time.monotonic() - ms / 1000.0
+    return max(MON["user"], t) if t > MON["injected"] + 0.15 else MON["user"]
+
 # AT-SPI 里有 ACTIVE 状态的窗口：知道是哪个进程、标题，不知道在哪
 def atspi_state():
     desk = Atspi.get_desktop(0)
@@ -868,14 +1051,17 @@ def move(x, y):
         pb = st["sample"].get_caps().get_structure(0)
         lx, ly = lx * pb.get_value("width") / r[2], ly * pb.get_value("height") / r[3]
     API["motion"](st, float(lx), float(ly))
+    injected()
     LAST[0] = (x, y)
 
 def button(name, down):
     API["button"](BUTTONS.get(name, 0x110), down)
+    injected()
 
 def wheel(n):
     if n:
         API["axis"](n)
+        injected()
 
 # 键名对应的 X keysym（KEYSYMS 的名字）
 NAMED = {"Control_L": 0xffe3, "Shift_L": 0xffe1, "Alt_L": 0xffe9, "Super_L": 0xffeb, "Return": 0xff0d, "Tab": 0xff09, "Escape": 0xff1b,
@@ -899,6 +1085,7 @@ def key(names):
         API["keysym"](ks, True)
     for ks in reversed(syms):
         API["keysym"](ks, False)
+    injected()
 
 # 键盘布局上没有的字（中文）mutter、Plasma 6.6 以前的 KWin 会丢掉：剪贴板能用时粘贴，粘完把原来的字放回去
 def paste(text):
@@ -925,9 +1112,14 @@ def type_text(text):
         return "ERR this desktop did not share its clipboard with jade, and text outside the keyboard layout (such as Chinese) cannot be typed without it, so nothing was typed"
     fg, checked = active(), time.monotonic()
     k = 0
+    # 开始前等过用户停手（wait_for_user）；之后每次回车、粘贴之前，打字时和看前台窗口一起每 0.2 s 再看一眼，用户动了就停
+    # （问 mutter 要一次 D-Bus；jade 连着发键时 mutter 的空闲时间里分不出用户的，只有停顿处看得出）
+    since = checked
     # 有中文的行经剪贴板粘贴；\n 不粘进去，照样按回车（粘贴进去的换行在聊天程序里不发送）
     for n, part in enumerate(text.split("\n")):
         if n:
+            if user_since(since):
+                return USER_TYPED.format(k, len(text))
             new_command()
             if active() != fg:
                 return CHANGED % (k, len(text))
@@ -936,6 +1128,8 @@ def type_text(text):
             k += 1
             checked = time.monotonic()
         if wide(part):
+            if user_since(since):
+                return USER_TYPED.format(k, len(text))
             r = paste(part)
             if r != "OK":
                 return r if k == 0 else CHANGED % (k, len(text))
@@ -945,6 +1139,8 @@ def type_text(text):
         for ch in part:
             # 问前台窗口要一次 D-Bus（KDE 还要跑一次 KWin 脚本），不每个字都问
             if time.monotonic() - checked > 0.2:
+                if user_since(since):
+                    return USER_TYPED.format(k, len(text))
                 new_command()
                 if active() != fg:
                     return CHANGED % (k, len(text))
@@ -952,6 +1148,7 @@ def type_text(text):
             ks = keysym_of(ch)
             API["keysym"](ks, True)
             API["keysym"](ks, False)
+            injected()
             time.sleep(0.005)
             k += 1
     return "OK"
@@ -998,6 +1195,50 @@ CHANGED = "ERR the active window changed after %d of %d characters, so the rest 
 
 def b64(s, n=200):
     return base64.b64encode((s or "")[:n].encode("utf-8")).decode()
+
+# ---------- 等用户停手（同 Windows 的 WaitForUser；后端给 last_user、monitor） ----------
+# 这几个值和两句话在 driver.ts（三个平台一样）
+USER_QUIET = ${USER_QUIET_MS} / 1000.0
+USER_WAIT = ${USER_WAIT_MS} / 1000.0
+USER_BUSY = "ERR ${USER_BUSY}"
+USER_TYPED = "ERR ${USER_TYPED}"
+# 只给冒烟测试：第一次看用户动没动之后这么多秒里当用户一直在动
+TEST_BUSY = [int(os.environ.get("${TEST_BUSY_ENV}") or 0) / 1000.0, None]
+
+def user_last():
+    now = time.monotonic()
+    if TEST_BUSY[0] > 0:
+        if TEST_BUSY[1] is None:
+            TEST_BUSY[1] = now + TEST_BUSY[0]
+        if now < TEST_BUSY[1]:
+            return now
+    return last_user()
+
+# 用户最近 USER_QUIET 秒里没动键鼠才往下做；动着就等（期间照样看急停），最多 USER_WAIT 秒。返回 None 是可以做
+def wait_for_user():
+    start = time.monotonic()
+    while True:
+        now = time.monotonic()
+        if now - user_last() >= USER_QUIET:
+            return None
+        new_command()
+        if stopped():
+            return "STOP"
+        if now - start >= USER_WAIT:
+            return USER_BUSY
+        time.sleep(0.05)
+
+# 打字途中（since 以后）用户动了键鼠：他打的字会和 jade 的混在一起，回车可能把一半的话发出去
+def user_since(since):
+    return user_last() > since
+
+# 用户多久没动键鼠了（毫秒，-1：看不到）、监听装上没有（3）、错误码、没了没有、按什么算、监听多久没收到事件（-1：没有监听）：只读，查问题用
+def idle():
+    now, via = time.monotonic(), monitor()
+    u = user_last()
+    seen = MON["seen"] if via == "xinput2" else None
+    return "OK %d %d %d %d %s %d" % (-1 if u < -1e8 else int((now - u) * 1000), MON["hooked"], MON["error"], MON["lost"], via,
+        -1 if seen is None else int((now - seen) * 1000))
 
 # 截前台窗口所在的显示器。回复 "OK 宽 高 缩小后的宽 高 左 上 base64 截图用的方法"
 def shot(max_side, quality):
@@ -1382,9 +1623,16 @@ def run(line):
         return "OK %d" % active()
     if a[0] == "title":
         return "OK " + b64(title(), 512)
+    if a[0] == "idle":
+        return idle()
     # 急停：鼠标在它所在显示器的左上角（Wayland 上还有：用户在桌面的共享屏幕图标里停止了共享）
     if stopped():
         return "STOP"
+    # 键鼠动作：用户正在用电脑时先等他停手（scrollto 不动鼠标，也等：同 Windows）
+    if a[0] in ("click", "move", "drag", "scroll", "scrollto", "type", "key"):
+        busy = wait_for_user()
+        if busy:
+            return busy
     if a[0] == "click":
         if own(owner_at(i(1), i(2))):
             return OWN_POINT
@@ -1544,6 +1792,7 @@ export function linuxDriver(ownPid = process.pid): Driver {
     readyMs: onWayland ? 150_000 : 30_000,
     texts: true,
     window: true,
+    idle: true,
     async start() {
       if (onWayland) installGnomeExtension();
       return spawn("python3", ["-u", "-c", onWayland ? WAYLAND_SOURCE : LINUX_SOURCE], {

@@ -266,7 +266,7 @@ fn jade_command() -> Result<(PathBuf, Vec<String>), String> {
 
 /// Windows 上 npm 装的是 jade.cmd：直接起它的话子进程是 cmd.exe，node 是孙子进程，结束 cmd.exe（jade_stop 过了时间、关窗口时）
 /// 留下 node 一直跑。认得出 npm 的 .cmd（最后一行是 "%_prog%" "%dp0%\…\jade.js" %*）时改成直接起 node 跑那个脚本，
-/// 和 macOS、Linux 上一样子进程就是 node；node 用 .cmd 旁边的 node.exe（npm 这样找），没有就从 PATH 找。认不出时照旧
+/// 和 macOS、Linux 上一样子进程就是 node；node 用 .cmd 旁边的 node.exe（npm 这样找），没有就从 PATH 找。认不出时照旧起它，结束时连同它起的 jade 一起结束（见 kill）
 fn direct_node(cmd: &Path, path: &OsStr) -> Option<(PathBuf, Vec<String>)> {
     if !cmd.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd")) {
         return None;
@@ -528,9 +528,97 @@ fn stop(map: &Arc<Mutex<HashMap<u32, Proc>>>, id: u32) {
     thread::spawn(move || {
         thread::sleep(STOP_GRACE);
         if let Some(p) = map.lock().unwrap().get_mut(&id) {
-            let _ = p.child.kill();
+            kill(&mut p.child);
         }
     });
+}
+
+/// 结束 jade 的进程。macOS、Linux 上子进程就是 node（jade 是 #!/usr/bin/env node 的脚本或到它的链接，npm、pnpm 的 sh shim 用 exec），
+/// 只结束它。Windows 上子进程可能是一个 shim：pnpm、yarn 的 .cmd（npm 的认得出，直接起 node，见 direct_node；别的由 cmd.exe 跑）、
+/// volta 的 jade.exe 等。结束 shim 不会结束它起的 node（实测 .cmd 起的 node 在没有控制台时一直留着），所以先结束 shim 直接起的进程
+/// （就是 jade 本身），再结束 shim。只往下一层：jade 自己起的进程不在这里结束，同 macOS、Linux 上只结束 node——没 detached 的随 node
+/// 一起结束（libuv 把它们放进 KILL_ON_JOB_CLOSE 的 job），detached 的（自动升级的 npm install，update.ts）本来就要比 jade 活得久，
+/// 不然包装了一半。所以不用 taskkill /T，也不把 jade 放进 KILL_ON_JOB_CLOSE 的 Job Object（node 的 detached 不 breakaway，也会被结束）
+fn kill(child: &mut Child) {
+    #[cfg(windows)]
+    win::kill_launched(child);
+    let _ = child.kill();
+}
+
+#[cfg(windows)]
+mod win {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
+
+    /// 进程快照里的一项：进程号、父进程号、程序名（node.exe）
+    pub struct Entry {
+        pub pid: u32,
+        pub parent: u32,
+        pub name: String,
+    }
+
+    /// jade 本身跑在的程序：子进程是它们时没有 shim
+    fn runtime(name: &str) -> bool {
+        ["node.exe", "bun.exe"].iter().any(|n| name.eq_ignore_ascii_case(n))
+    }
+
+    /// 要结束的、shim 起的进程：子进程 pid 不是 node、bun 时它直接起的那些（jade 本身，可能还有 conhost）
+    pub fn launched_by(list: &[Entry], pid: u32) -> Vec<u32> {
+        match list.iter().find(|e| e.pid == pid) {
+            Some(me) if !runtime(&me.name) => list.iter().filter(|e| e.parent == pid && e.pid != pid).map(|e| e.pid).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn processes() -> Vec<Entry> {
+        let mut out = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut e: PROCESSENTRY32W = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut ok = Process32FirstW(snap, &mut e) != 0;
+            while ok {
+                let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                out.push(Entry { pid: e.th32ProcessID, parent: e.th32ParentProcessID, name: String::from_utf16_lossy(&e.szExeFile[..len]) });
+                ok = Process32NextW(snap, &mut e) != 0;
+            }
+            CloseHandle(snap);
+        }
+        out
+    }
+
+    /// 进程的创建时间（100 ns 为单位）
+    fn created(h: HANDLE) -> Option<u64> {
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut x, mut k, mut u) = (zero, zero, zero, zero);
+        (unsafe { GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u) } != 0).then(|| (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime))
+    }
+
+    /// 子进程是 shim 时结束它起的进程。进程号会被重用：父进程号对得上、却比 shim 先起的不是它起的，不动
+    /// （shim 的进程号在 child 的句柄关掉之前不会被重用）
+    pub fn kill_launched(child: &Child) {
+        let pids = launched_by(&processes(), child.id());
+        let Some(born) = created(child.as_raw_handle() as HANDLE) else { return };
+        for pid in pids {
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if h.is_null() {
+                    continue;
+                }
+                if created(h).is_some_and(|t| t >= born) {
+                    TerminateProcess(h, 1);
+                }
+                CloseHandle(h);
+            }
+        }
+    }
 }
 
 /// 命令行上给的文件夹（jade-desktop <文件夹>）：打开时直接打开它
@@ -739,7 +827,7 @@ fn stop_jades(app: &AppHandle) {
             p.stdin = None;
         }
     }
-    // 等一会儿，不等太久；还没退的结束它（子进程就是 node，见 direct_node），不在窗口关掉后留着
+    // 等一会儿，不等太久；还没退的结束它（Windows 上连同 shim 起的 jade，见 kill），不在窗口关掉后留着
     for _ in 0..50 {
         if procs.map.lock().unwrap().is_empty() {
             break;
@@ -747,7 +835,7 @@ fn stop_jades(app: &AppHandle) {
         thread::sleep(Duration::from_millis(100));
     }
     for p in procs.map.lock().unwrap().values_mut() {
-        let _ = p.child.kill();
+        kill(&mut p.child);
     }
 }
 
@@ -775,6 +863,57 @@ mod tests {
         fs::remove_file(script.join("jade.js")).unwrap();
         assert!(direct_node(&dir.join("jade.cmd"), OsStr::new("")).is_none());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_process_a_shim_started_is_ended_not_what_jade_started() {
+        use win::{launched_by, Entry};
+        let e = |pid, parent, name: &str| Entry { pid, parent, name: name.into() };
+        // cmd.exe 跑 .cmd → node（jade）→ 自动升级的 npm（detached，要比 jade 活得久）
+        let list = [e(10, 1, "cmd.exe"), e(11, 10, "node.exe"), e(12, 11, "cmd.exe"), e(13, 10, "conhost.exe")];
+        assert_eq!(launched_by(&list, 10), vec![11, 13]);
+        // 子进程就是 node、bun：只结束它本身
+        assert!(launched_by(&list, 11).is_empty());
+        assert!(launched_by(&[e(20, 1, "BUN.EXE"), e(21, 20, "bash.exe")], 20).is_empty());
+        // 已经不在了
+        assert!(launched_by(&list, 99).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn killing_a_cmd_shim_also_ends_the_program_it_runs() {
+        // 同 pnpm、yarn 的 .cmd：cmd.exe 跑它，它起一个一直跑的程序。像 jade_start 一样没有控制台、管道接着
+        let dir = std::env::temp_dir().join(format!("jade-kill-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("shim.cmd");
+        fs::write(&shim, "@echo off\r\nping -n 60 127.0.0.1 >NUL\r\n").unwrap();
+        let mut cmd = Command::new(&shim);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        no_window(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let started = |shim: u32| win::processes().into_iter().find(|p| p.parent == shim && p.name.eq_ignore_ascii_case("ping.exe")).map(|p| p.pid);
+        let mut ping = None;
+        for _ in 0..100 {
+            ping = started(child.id());
+            if ping.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let ping = ping.expect("the shim started ping");
+        kill(&mut child);
+        let _ = child.wait();
+        let alive = || win::processes().iter().any(|p| p.pid == ping && p.name.eq_ignore_ascii_case("ping.exe"));
+        for _ in 0..40 {
+            if !alive() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let left = alive();
+        fs::remove_dir_all(&dir).ok();
+        assert!(!left, "ping {ping} outlived its shim");
     }
 
     #[test]

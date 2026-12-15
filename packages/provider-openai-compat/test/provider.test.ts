@@ -633,3 +633,58 @@ test("视频转成 video_url：用户消息里的原地发，工具结果里的�
     { type: "video_url", video_url: { url: "data:video/mp4;base64,AAAA" } },
   ]);
 });
+
+test("同一批里重复的 tool call id：后出现的换成生成的唯一 id，否则内核无法对应结果、拒绝整个回复", async () => {
+  const { fetchFn, bodies } = fakeServer([
+    [chunk({ tool_calls: [{ index: 0, id: "call_0", function: { name: "a", arguments: "{}" } }, { index: 1, id: "call_0", function: { name: "b", arguments: "{}" } }] }, "tool_calls")],
+    [chunk({ content: "ok" }, "stop")],
+  ]);
+  const provider = openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn });
+  const signal = new AbortController().signal;
+  const res = await provider.complete({ system: [], tools: [], messages: [] }, { signal });
+  const ids = res.content.flatMap((b) => (b.kind === "tool_use" ? [b.id] : []));
+  expect(ids[0]).toBe("call_0");
+  expect(ids[1]).toMatch(/^call_/);
+  expect(new Set(ids).size).toBe(2);
+  // 回传时用的是新的 id，和工具结果对得上
+  const results: Block[] = ids.map((id) => ({ kind: "tool_result", toolUseId: id, isError: false, content: [], origin: { by: "tool", name: "a" }, trust: "untrusted" }));
+  await provider.complete({ system: [], tools: [], messages: [{ role: "assistant", content: res.content }, { role: "user", content: results }] }, { signal });
+  const sent = bodies[1]!.messages as Array<{ tool_calls?: Array<{ id: string }>; tool_call_id?: string }>;
+  expect(sent[0]!.tool_calls!.map((c) => c.id)).toEqual(ids);
+  expect(sent.slice(1).map((m) => m.tool_call_id)).toEqual(ids);
+});
+
+test("SSE：data 为空的事件不分发（SSE 规范），不当成损坏的数据", async () => {
+  const sse = `data:\n\ndata: \n\ndata: ${chunk({ content: "hi" }, "stop")}\n\ndata: [DONE]\n\n`;
+  const res = await openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: rawSSE(sse) }).complete({ system: [], tools: [], messages: [] }, { signal: new AbortController().signal });
+  expect(res.content).toMatchObject([{ kind: "text", text: "hi" }]);
+});
+
+test("finish_reason 为 insufficient_system_resource（DeepSeek：资源不足，生成被打断）：抛出可重试的 ProviderError，不当成完整回复", async () => {
+  const sse = `data: ${chunk({ content: "half" })}\n\ndata: ${chunk({}, "insufficient_system_resource")}\n\ndata: [DONE]\n\n`;
+  const err = await openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: rawSSE(sse) })
+    .complete({ system: [], tools: [], messages: [] }, { signal: new AbortController().signal })
+    .catch((e) => e);
+  expect(err).toBeInstanceOf(ProviderError);
+  expect(err).toMatchObject({ retryable: true, message: expect.stringContaining("insufficient_system_resource") });
+});
+
+test("读错误响应体时用户取消：照原样抛出取消的原因，不报成 HTTP 错误", async () => {
+  const ctrl = new AbortController();
+  const reason = new Error("user cancelled");
+  // 和真的 fetch 一样：signal 中断时响应体读取失败
+  const fetchFn = (async (_url: string, init: RequestInit) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          init.signal!.addEventListener("abort", () => c.error(init.signal!.reason));
+          setTimeout(() => ctrl.abort(reason), 10);
+        },
+      }),
+      { status: 503 },
+    )) as unknown as typeof fetch;
+  const err = await openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn })
+    .complete({ system: [], tools: [], messages: [] }, { signal: ctrl.signal })
+    .catch((e) => e);
+  expect(err).toBe(reason);
+});

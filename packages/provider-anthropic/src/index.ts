@@ -68,6 +68,7 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
       const reserved = RESERVED.find((k) => k in extra);
       if (reserved) throw new Error(`${PROVIDER_ID}: extra body must not set "${reserved}"`);
 
+      const system = toSystem(req.system);
       const stream = client.beta.messages.stream(
         {
           model,
@@ -81,7 +82,7 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
           // 自动在最后一个可缓存的块上打缓存标记，覆盖整段历史
           cache_control: { type: "ephemeral" },
           ...extra,
-          ...(req.system.length > 0 ? { system: toSystem(req.system) } : {}),
+          ...(system.length > 0 ? { system } : {}),
           ...(req.tools.length > 0
             ? {
                 tools: req.tools.map((t) => ({
@@ -109,28 +110,52 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
         throw toProviderError(err, signal, (client as { baseURL?: string }).baseURL);
       }
 
-      const origin: Origin = { by: "model", provider: PROVIDER_ID, model: msg.model };
+      // 响应必须标明实际的模型（4.7）。有的兼容服务的 message_start 里没有 model，退回请求的模型
+      const actual = msg.model || (typeof extra.model === "string" && extra.model ? extra.model : model);
+      const origin: Origin = { by: "model", provider: PROVIDER_ID, model: actual };
       const content = msg.content.map((b) => fromBlock(b, origin));
+      // 有的兼容服务的流里没有 usage：没有就不报，不能因为计量拿不到而丢掉整个回复
+      const u = msg.usage as Partial<Anthropic.Beta.BetaUsage> | null | undefined;
       return {
         provider: PROVIDER_ID,
-        model: msg.model,
+        model: actual,
         content,
         stopReason: toStopReason(msg.stop_reason, content.some((b) => b.kind === "tool_use")),
-        usage: {
-          // 这个 API 的 input_tokens 不含缓存部分，内核的 inputTokens 是输入总量
-          inputTokens: msg.usage.input_tokens + (msg.usage.cache_read_input_tokens ?? 0) + (msg.usage.cache_creation_input_tokens ?? 0),
-          outputTokens: msg.usage.output_tokens,
-          cacheReadTokens: msg.usage.cache_read_input_tokens ?? undefined,
-          cacheWriteTokens: msg.usage.cache_creation_input_tokens ?? undefined,
-        },
+        usage: u
+          ? {
+              // 这个 API 的 input_tokens 不含缓存部分，内核的 inputTokens 是输入总量
+              inputTokens: (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
+              outputTokens: u.output_tokens ?? undefined,
+              cacheReadTokens: u.cache_read_input_tokens ?? undefined,
+              cacheWriteTokens: u.cache_creation_input_tokens ?? undefined,
+            }
+          : undefined,
       };
     },
   };
 }
 
+/** 流里 error 事件的这些类型是请求本身的问题，再试一次也一样 */
+const FATAL_STREAM_ERRORS = new Set([
+  "invalid_request_error",
+  "authentication_error",
+  "permission_error",
+  "not_found_error",
+  "request_too_large",
+  "billing_error",
+]);
+
 /** SDK 的错误转成 ProviderError；读流中途的其他错误（连接中断等）可以重试；取消照原样抛出 */
 function toProviderError(err: unknown, signal: AbortSignal, baseURL?: string): unknown {
   if (signal.aborted || err instanceof Anthropic.APIUserAbortError) return err;
+  // 流里的 event: error（例如中途 overloaded_error）：SDK 抛出没有状态码的 APIError，但不是连接错误，按错误类型判断
+  if (err instanceof Anthropic.APIError && err.status === undefined && !(err instanceof Anthropic.APIConnectionError)) {
+    const type = err.type ?? undefined;
+    return new ProviderError(`${PROVIDER_ID} stream error: ${err.message}`, {
+      retryable: type === undefined || !FATAL_STREAM_ERRORS.has(type),
+      cause: err,
+    });
+  }
   if (!(err instanceof Anthropic.APIError)) {
     return new ProviderError(`${PROVIDER_ID} stream failed: ${err instanceof Error ? err.message : String(err)}`, {
       retryable: true,
@@ -158,8 +183,9 @@ function retryAfter(v: string | null): number | undefined {
   return Number.isNaN(at) ? undefined : Math.max(0, at - Date.now());
 }
 
-/** 缓存标记打在最后一个 stable 段上 */
-function toSystem(segments: SystemSegment[]): TextBlockParam[] {
+/** 缓存标记打在最后一个 stable 段上。空的、只有空白的段不发：API 拒绝空的 text 块，而它每次请求都在 */
+function toSystem(all: SystemSegment[]): TextBlockParam[] {
+  const segments = all.filter((s) => s.text.trim());
   const lastStable = segments.findLastIndex((s) => s.stability === "stable");
   return segments.map((s, i) => ({
     type: "text",

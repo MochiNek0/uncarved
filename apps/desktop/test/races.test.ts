@@ -4,18 +4,22 @@ import { expect, test } from "bun:test";
 import { createApp } from "../src/app.ts";
 import type { Spawn } from "../src/jade.ts";
 import { PROTOCOL } from "../src/protocol.ts";
-import { modelOf } from "../src/store.ts";
+import { jobsInSession, modelOf } from "../src/store.ts";
 
 type Req = { id: number; method: string; params: Record<string, unknown>; reply: (result: unknown) => void; fail: (message: string) => void };
 
 /** 假 jade：每个请求交给 answer；answer 返回 undefined 时请求留着，测试自己 reply */
-function fakeJade(answer: (r: Req) => unknown) {
+function fakeJade(answer: (r: Req) => unknown, { exitOnClose = true } = {}) {
   const requests: Req[] = [];
+  /** 每个起过的进程各自发通知（第几个进程） */
+  const procs: ((method: string, params: unknown) => void)[] = [];
   const notes: { method: string; params: Record<string, unknown> }[] = [];
   let send!: (msg: unknown) => void;
   let exit!: (code: number | null) => void;
   const spawn: Spawn = async (cwd, on) => {
-    send = (msg) => queueMicrotask(() => on.line(JSON.stringify(msg)));
+    const mine = (msg: unknown) => queueMicrotask(() => on.line(JSON.stringify(msg)));
+    send = mine;
+    procs.push((method, params) => mine({ jsonrpc: "2.0", method, params }));
     exit = (code) => queueMicrotask(() => on.exit(code, ""));
     return {
       write: (line) => {
@@ -34,7 +38,7 @@ function fakeJade(answer: (r: Req) => unknown) {
         const result = answer(r);
         if (result !== undefined) r.reply(result);
       },
-      close: () => exit(0),
+      close: () => exitOnClose && exit(0),
     };
   };
   return {
@@ -42,6 +46,7 @@ function fakeJade(answer: (r: Req) => unknown) {
     requests,
     notes,
     notify: (method: string, params: unknown) => send({ jsonrpc: "2.0", method, params }),
+    procs,
     exit: (code: number | null) => exit(code),
     ask: (method: string, params: unknown, id = 9000) => send({ jsonrpc: "2.0", id, method, params }),
   };
@@ -225,5 +230,70 @@ test("a session whose model is no longer saved shows that instead of the default
   j.notify("model", { session: "s", model: { kind: "k", model: "other" } });
   await until(() => app.state.sessions.s?.model?.model === "other", "model back");
   expect(modelOf(app.state, "s", ws).missing).toBeUndefined();
+  app.shutdown();
+});
+
+test("notices sent while a session opens land in its conversation, not as toasts; its job is found once it exists", async () => {
+  let pending: Req | undefined;
+  const j = fakeJade((r) => (r.method === "session/open" ? void (pending = r) : {}));
+  const app = createApp(j.spawn);
+  await app.addFolder("C:/w");
+  const opening = app.newSession();
+  await until(() => pending, "session/open");
+  // 插件在会话打开时发的（jade/prompts 的 loaded instructions、模型请求的重试），都比回复先到
+  j.notify("notify", { session: "n", message: "loaded instructions: AGENTS.md", level: "info" });
+  j.notify("notice", { id: 1, session: "n", message: "retrying in 3s", level: "warning" });
+  j.notify("notice", { id: 1, session: "n", message: "retrying in 2s", level: "warning" });
+  j.notify("job/add", { job: 1, session: "n", title: "build" });
+  await tick();
+  expect(app.state.toasts).toEqual([]);
+  pending!.reply({ session: "n", messages: 0 });
+  expect(await opening).toBe("n");
+  const lines = app.state.sessions.n!.items.map((i) => (i.kind === "print" ? i.text : i.kind));
+  expect(lines).toEqual(["loaded instructions: AGENTS.md", { text: "retrying in 2s", style: "warn" }]);
+  expect(app.state.toasts).toEqual([]);
+  expect(jobsInSession(app.state.jobs, "n").map(([, job]) => job.title)).toEqual(["build"]);
+  app.shutdown();
+});
+
+test("a warning for a session closed before it finished opening is dropped; one for a session that never shows up is still a toast", async () => {
+  let pending: Req | undefined;
+  const j = fakeJade((r) => (r.method === "session/open" ? void (pending = r) : r.method === "session/items" ? page(0) : {}));
+  const app = createApp(j.spawn, { earlyMs: 100 });
+  await app.addFolder("C:/w");
+  const opening = app.openSession(app.state.selected!, "x");
+  await until(() => pending, "session/open");
+  await app.closeSession("x");
+  // 关掉之后、回复之前它发的（jade 那边会话还开着）：窗口里已经没有它，收着，关掉它时丢掉
+  j.notify("notify", { session: "x", message: "No model is configured yet.", level: "warning" });
+  await tick();
+  pending!.reply({ session: "x", messages: 0 });
+  await opening;
+  // 不是窗口开的会话（一直没出现）：到时照旧是提示
+  j.notify("notify", { session: "elsewhere", message: "scheduled task failed", level: "error" });
+  await tick(200);
+  expect(app.state.toasts.map((t) => t.message)).toEqual(["scheduled task failed"]);
+  app.shutdown();
+});
+
+test("a jade told to stop is not listened to while it shuts down, so its jobs do not mix with the next process's", async () => {
+  const j = fakeJade((r) => (r.method === "session/open" ? { session: "s", messages: 0 } : {}), { exitOnClose: false });
+  const app = createApp(j.spawn, { idleMs: 1 });
+  await app.addFolder("C:/w");
+  const ws = app.state.selected!;
+  // 闲够了停掉：stdin 关了，它还在关会话
+  app.sweep(0);
+  app.sweep(10);
+  expect(app.running()).toEqual([]);
+  await app.newSession();
+  expect(j.procs.length).toBe(2);
+  const [old, next] = j.procs as [(m: string, p: unknown) => void, (m: string, p: unknown) => void];
+  next("job/add", { job: 1, session: "s", title: "new" });
+  old("job/remove", { job: 1 });
+  old("job/add", { job: 2, title: "stale", status: "running" });
+  old("notify", { message: "old jade says bye", level: "warning" });
+  await tick();
+  expect(Object.entries(app.state.jobs).map(([k, v]) => [k, v.title])).toEqual([[`${ws}#1`, "new"]]);
+  expect(app.state.toasts).toEqual([]);
   app.shutdown();
 });

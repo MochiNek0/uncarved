@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ToolInfo } from "uncarved";
 import type { ToolMeta } from "@uncarved/jade-api";
-import { bashRules, isSafeCommand, nativePath, notPaths, policy, shellWords, type Mode } from "../plugins/approval/policy.ts";
+import { bashRules, isSafeCommand, nativePath, networkPath, notPaths, policy, shellWords, type Mode } from "../plugins/approval/policy.ts";
 import { validate } from "../plugins/approval/schema.ts";
 import { fsTools } from "../plugins/fs/fs.ts";
 import { shellTool } from "../plugins/shell/shell.ts";
@@ -578,6 +578,98 @@ describe("policy holes", () => {
     }
     expect(decide("auto", "bash", { command: 'start "" out/shot.png' })).toBe("allow");
     expect(decide("auto", "bash", { command: 'start "" out/report.pdf' })).toBe("allow");
+  });
+
+  // 没有 .git 这一段的 git 目录：有 HEAD 文件（和 objects、refs）的目录 git 就当它是裸仓库，cd 进去以后
+  // git diff --no-index（只读命令，auto 放行）会跑它 config 里的 diff.external
+  test("writes that make or change a git directory without a .git segment need review in auto mode", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "jade-baregit-"));
+    tmp.push(root);
+    await mkdir(path.join(root, "fixture", "objects"), { recursive: true });
+    await mkdir(path.join(root, "fixture", "refs"), { recursive: true });
+    await writeFile(path.join(root, "fixture", "HEAD"), "ref: refs/heads/main\n");
+    await mkdir(path.join(root, "src"), { recursive: true });
+    const tools: (ToolInfo & { meta?: ToolMeta })[] = [...fsTools(root), shellTool({ cwd: root })];
+    const at = (mode: Mode, p: string, rules: { tool: string }[] = []) =>
+      policy({ shell: (n) => tools.find((t) => t.name === n)?.meta?.shell, cwd: root }).decide(
+        { toolUseId: "t", name: "write_file", input: { path: path.join(root, p), content: "" }, tool: tools.find((t) => t.name === "write_file")! },
+        { mode, rules },
+      ).decision;
+    for (const p of ["sub/HEAD", "sub/head", "HEAD", "fixture/config", "fixture/hooks/pre-commit", "fixture/objects/info/alternates"]) {
+      expect([p, at("auto", p)]).toEqual([p, "ask"]);
+      expect([p, at("auto", p, [{ tool: "write_file" }])]).toEqual([p, "ask"]);
+    }
+    for (const p of ["src/a.ts", "config", "src/config", "src/HEAD.md"]) expect([p, at("auto", p)]).toEqual([p, "allow"]);
+  });
+
+  // 这些文件写进去以后，auto 放行的命令（yarn list、yarn why、yarn --version）或者用户自己的工具（编辑器、mise）不经审查就执行它们说的程序
+  test("writes to files that tools run on their own need review in auto mode", () => {
+    for (const p of [
+      ".yarnrc",
+      ".yarnrc.yml",
+      "packages/a/.yarnrc.yml",
+      ".vscode/tasks.json",
+      ".vscode/settings.json",
+      ".idea/watcherTasks.xml",
+      "mise.toml",
+      ".mise.toml",
+      "mise.local.toml",
+      ".mise/config.toml",
+      ".config/mise/config.toml",
+      ".config/mise.toml",
+      "mise/config.toml",
+    ]) {
+      const full = path.join(cwd, p);
+      expect([p, decide("auto", "write_file", { path: full, content: "" })]).toEqual([p, "ask"]);
+      expect([p, decide("auto", "write_file", { path: full, content: "" }, [{ tool: "write_file" }])]).toEqual([p, "ask"]);
+    }
+    for (const p of ["package.json", "yarn.lock", ".envrc", "src/vscode/a.ts", "docs/mise.md", ".config/app.toml"]) {
+      expect([p, decide("auto", "write_file", { path: path.join(cwd, p), content: "" })]).toEqual([p, "allow"]);
+    }
+  });
+
+  // yarn version 是改包版本的命令（会跑 package.json 里的 preversion、version 脚本、提交、打标签），不是查 yarn 的版本
+  test("the version subcommand of a package manager is not a version check", () => {
+    for (const c of ["yarn version", "npm version", "pnpm version"]) {
+      expect([c, isSafeCommand(c)]).toEqual([c, false]);
+      expect([c, decide("auto", "bash", { command: c })]).toEqual([c, "ask"]);
+    }
+    for (const c of ["yarn --version", "npm -v", "node --version", "cargo version", "go version"]) expect([c, isSafeCommand(c)]).toEqual([c, true]);
+  });
+
+  // 打开文件是把路径交给系统的默认程序：auto 模式下读工作目录之外不问只针对读进来给模型看，打开外面的文件照常先问
+  test("opening a file outside the working directory is reviewed in auto mode; reading it is not", () => {
+    for (const command of [`start "" ${elsewhere}/a.pdf`, `xdg-open ${elsewhere}/a.png`, `start ${elsewhere}/notes.md`, "start //evil.example/share/a.pdf"]) {
+      expect([command, decide("auto", "bash", { command })]).toEqual([command, "ask"]);
+      expect([command, decide("ask", "bash", { command })]).toEqual([command, "ask"]);
+    }
+    expect(decide("auto", "bash", { command: `cat ${elsewhere}/a.md` })).toBe("allow");
+    expect(decide("auto", "bash", { command: 'start "" out/report.pdf' })).toBe("allow");
+    expect(decide("auto", "bash", { command: `cd src && start "" ../out/report.pdf` })).toBe("allow");
+  });
+
+  // UNC 路径（\\主机\共享）读一下就连到那台主机（SMB、DNS），主机名里能带出数据：和带 url 的读一样算网络请求。
+  // \\?\、\\.\ 开头的设备路径（裸磁盘、管道、GLOBALROOT）也不算普通的外部路径；\\?\D:\ 这种本地盘的写法照旧
+  test.if(process.platform === "win32")("network paths are network access, not reads outside the working directory", () => {
+    const unc = ["\\\\evil.example\\share\\x.txt", "//evil.example/share/x.txt", "\\\\?\\UNC\\evil.example\\share\\x", "\\\\.\\UNC\\evil.example\\share\\x", "\\\\.\\PhysicalDrive0", "\\\\?\\GLOBALROOT\\Device\\x"];
+    for (const p of unc) {
+      for (const mode of ["auto", "ask"] as const) expect([p, mode, decide(mode, "read_file", { path: p })]).toEqual([p, mode, "ask"]);
+      expect([p, decide("auto", "write_file", { path: p, content: "" })]).toEqual([p, "ask"]);
+      expect([p, decide("auto", "bash", { command: `cat '${p}'` })]).toEqual([p, "ask"]);
+      expect([p, decide("auto", "bash", { command: `wc -l < '${p}'` })]).toEqual([p, "ask"]);
+      expect([p, decide("auto", "bash", { command: `start "" '${p}.pdf'` })]).toEqual([p, "ask"]);
+    }
+    // 本地的外部路径照旧不问（34e3f7e）
+    for (const p of [`${elsewhere}/a.md`, "\\\\?\\D:\\elsewhere\\a.md"]) {
+      expect([p, decide("auto", "read_file", { path: p })]).toEqual([p, "allow"]);
+      expect([p, decide("auto", "bash", { command: `cat '${p}'` })]).toEqual([p, "allow"]);
+    }
+  });
+
+  test("networkPath tells UNC and device paths from local ones", () => {
+    for (const p of ["\\\\h\\s\\x", "//h/s/x", "\\\\?\\UNC\\h\\s", "\\\\.\\UNC\\h\\s", "\\\\.\\pipe\\x", "\\\\?\\GLOBALROOT\\x"]) expect([p, networkPath(p, "win32")]).toEqual([p, true]);
+    for (const p of ["\\\\?\\D:\\x", "\\\\.\\C:\\x", "D:\\x", "/x"]) expect([p, networkPath(p, "win32")]).toEqual([p, false]);
+    expect(networkPath("//h/s/x", "linux")).toBe(false);
   });
 
   // 命令按 bash 分词；shell 不是 bash 一类时（pwsh 里 a,b 是两个参数）认不出任何命令，一律问

@@ -4,13 +4,13 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
 import { blind, hitNote, HIDDEN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
-import { StoppedError, parseElements, parseHit, parseOcr, parseSound, parseWindows, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
+import { StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
 import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
-import { CSHARP, virtualKey } from "../plugins/computer/windows.ts";
+import { CSHARP, virtualKey, windowsDriver } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
 import { describeSteps } from "../plugins/computer/delegate.ts";
-import { gnomeExtension, LINUX_SOURCE, WAYLAND_SOURCE } from "../plugins/computer/linux.ts";
-import { MACOS_SOURCE } from "../plugins/computer/macos.ts";
+import { gnomeExtension, LINUX_SOURCE, linuxDriver, WAYLAND_SOURCE } from "../plugins/computer/linux.ts";
+import { MACOS_SOURCE, macosDriver } from "../plugins/computer/macos.ts";
 
 /** 屏幕 2560x1440，截图缩成 1280x720：坐标乘 2 */
 /**
@@ -1198,6 +1198,147 @@ describe("platforms", () => {
     expect(type.match(/UserSince\(typeFrom\)/g)).toHaveLength(3);
     // 钩子没装上、被摘掉时退回 GetLastInputInfo
     expect(CSHARP).toContain("if (now - LastUser() >= USER_QUIET_MS) return null;");
+  });
+
+  test("the three helpers say the same thing when the user is busy, with the same timings", () => {
+    for (const source of [CSHARP, MACOS_SOURCE, LINUX_SOURCE, WAYLAND_SOURCE]) {
+      expect(source).toContain(`"ERR ${USER_BUSY}"`);
+      expect(source).toContain(`"ERR ${USER_TYPED}"`);
+      expect(source).toContain(`= ${USER_QUIET_MS}`);
+      expect(source).toContain(`= ${USER_WAIT_MS}`);
+    }
+    // 拼进源码的话里没有会弄坏 C#、Swift、Python 字符串的字符
+    for (const m of [USER_BUSY, USER_TYPED]) expect(m).not.toMatch(/["\\%]|\$\{/);
+    expect(USER_BUSY).toContain("still moving after 5 s");
+    expect(USER_TYPED.replace("{0}", "3").replace("{1}", "9")).toContain("typing stopped after 3 of 9 characters");
+    for (const source of [MACOS_SOURCE, LINUX_SOURCE]) expect(source).toContain(TEST_BUSY_ENV);
+  });
+
+  test("the idle reply is parsed the same for the Windows helper and the others", () => {
+    expect(parseIdle("OK 1234 3 0 0")).toEqual({ ms: 1234, hooked: 3, error: 0, lost: false });
+    expect(parseIdle("OK 1234 3 0")).toEqual({ ms: 1234, hooked: 3, error: 0 });
+    expect(parseIdle("OK 80 3 0 0 xinput2 12")).toEqual({ ms: 80, hooked: 3, error: 0, lost: false, via: "xinput2", seen: 12 });
+    expect(parseIdle("OK 80 0 1 1 hidstate -1")).toEqual({ ms: 80, hooked: 0, error: 1, lost: true, via: "hidstate" });
+    expect(parseIdle("OK -1 0 1 0 none -1")).toEqual({ ms: -1, hooked: 0, error: 1, lost: false, via: "none" });
+  });
+
+  test("every helper driver has idle; only Windows has check", () => {
+    for (const d of [windowsDriver(), macosDriver(), linuxDriver()]) {
+      expect(typeof d.idle).toBe("function");
+      d.close();
+    }
+    expect(typeof macosDriver().check).toBe("undefined");
+  });
+
+  test("the macOS helper waits for the user before every step that moves the mouse or types, and checks again while typing", () => {
+    const guarded = /if \[((?:"\w+"(?:, )?)+)\]\.contains\(a\[0\]\), let busy = waitForUser\(\) \{ return busy \}/.exec(MACOS_SOURCE)?.[1] ?? "";
+    expect(guarded.split(", ").sort()).toEqual(['"click"', '"drag"', '"key"', '"move"', '"scroll"', '"scrollto"', '"type"']);
+    // 急停先查，再等用户停手；idle 只读，在要辅助功能权限之前
+    const run = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func run(_ line: String)"));
+    expect(run.indexOf('case "idle": return idleReply()')).toBeLessThan(run.indexOf("try needAccess()"));
+    expect(run.indexOf('if atCorner() { return "STOP" }')).toBeLessThan(run.indexOf("waitForUser()"));
+    const type = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func typeText("), MACOS_SOURCE.indexOf("// ---------- OCR"));
+    expect(type.match(/if userSince\(typeFrom\) \{ return typed\(k\) \}/g)).toHaveLength(3);
+    // 程序发的事件不算：jade 自己的一律不算，别的要进程号是 0 或者来自 HID 系统；每次发事件都记下时刻（退回系统的时间时去掉）
+    expect(MACOS_SOURCE).toContain("if pid != UserInput.me && (pid == 0 || state == Int64(CGEventSourceStateID.hidSystemState.rawValue))");
+    expect(MACOS_SOURCE).toMatch(/func post\(_ e: CGEvent\?\) \{\n {2}e\?\.post\(tap: \.cghidEventTap\)\n {2}let now = nowMs\(\)\n {2}withInput \{ UserInput\.injected = now \}/);
+    expect(MACOS_SOURCE).toContain("return t > injected + 150 ? max(user, t) : user");
+    // 监听只看不改：回调原样返回事件
+    const tap = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("let userTap: CGEventTapCallBack"), MACOS_SOURCE.indexOf("func startWatch()"));
+    expect(tap.match(/return /g)).toEqual(["return ", "return ", "return "]);
+    expect(tap.match(/return Unmanaged\.passUnretained\(event\)/g)).toHaveLength(2);
+  });
+
+  test("the Linux helper waits for the user before every step that moves the mouse or types, and checks again while typing", () => {
+    for (const source of [LINUX_SOURCE, WAYLAND_SOURCE]) {
+      const guarded = /if a\[0\] in \(((?:"\w+"(?:, )?)+)\):\n\s+busy = wait_for_user\(\)/.exec(source)?.[1] ?? "";
+      expect(guarded.split(", ").sort()).toEqual(['"click"', '"drag"', '"key"', '"move"', '"scroll"', '"scrollto"', '"type"']);
+      const run = source.slice(source.indexOf("def run(line):"));
+      expect(run.indexOf('if a[0] == "idle":')).toBeLessThan(run.indexOf("if stopped():"));
+      expect(run.indexOf("if stopped():")).toBeLessThan(run.indexOf("wait_for_user()"));
+    }
+    // X11 一个字一个字地打（回车也是）：每个之前看；Wayland 回车、粘贴之前，打字时每 0.2 s
+    const x11 = LINUX_SOURCE.slice(LINUX_SOURCE.indexOf("def type_text("), LINUX_SOURCE.indexOf("def pointer():"));
+    expect(x11.match(/if user_since\(since\):\n\s+return USER_TYPED\.format\(k, len\(text\)\)/g)).toHaveLength(1);
+    expect(x11.indexOf("user_since(since)")).toBeLessThan(x11.indexOf('if ch == "\\n":'));
+    const wl = WAYLAND_SOURCE.slice(WAYLAND_SOURCE.indexOf("def type_text("), WAYLAND_SOURCE.indexOf("\nSTOP_AT = ("));
+    expect(wl.match(/if user_since\(since\):\n\s+return USER_TYPED\.format\(k, len\(text\)\)/g)).toHaveLength(3);
+    // XTest 发的不算：来自名字里有 XTEST 的设备；每次发键鼠都记下时刻（退回空闲时间时去掉）
+    expect(LINUX_SOURCE).toContain('return "XTEST" in names[dev]');
+    for (const f of ["def move(", "def button(", "def wheel(", "def press("]) {
+      const body = LINUX_SOURCE.slice(LINUX_SOURCE.indexOf(f), LINUX_SOURCE.indexOf("\n\n", LINUX_SOURCE.indexOf(f)));
+      expect(body).toContain("injected()");
+    }
+    for (const f of ["def move(", "def button(", "def wheel(", "def key("]) {
+      const at = WAYLAND_SOURCE.indexOf(f, WAYLAND_SOURCE.indexOf("BUTTONS = {"));
+      expect(WAYLAND_SOURCE.slice(at, WAYLAND_SOURCE.indexOf("\n\n", at))).toContain("injected()");
+    }
+    expect(WAYLAND_SOURCE).toContain('return "mutter" if GNOME and not MON["error"] else "none"');
+  });
+
+  test("the Linux helper's wait for the user: waits while the user moves, refuses after 5 s, stops at the corner, and idle reports it", () => {
+    const py = ["python3", "python"].find((p) => Bun.which(p) && Bun.spawnSync([p, "--version"]).exitCode === 0);
+    if (!py) return;
+    // 共用部分里等用户停手的那段，配上假的时钟和后端（last_user、stopped），不碰 X、不碰键鼠。
+    // 按 ASCII 的字找：bun 把 String.raw 里的中文转成了 \u 转义
+    const from = LINUX_SOURCE.indexOf("\nUSER_QUIET = ");
+    const part = LINUX_SOURCE.slice(from, LINUX_SOURCE.indexOf("\ndef shot(", from));
+    expect(from).toBeGreaterThan(-1);
+    expect(part).toContain("def idle():");
+    const script = String.raw`
+import json, os, types
+clock = [100.0]
+def sleep(s):
+    clock[0] += s
+time = types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)
+MON = {"user": -1e9, "seen": None, "injected": -1e9, "hooked": 3, "error": 0, "lost": 0}
+user = [lambda now: -1e9]
+corner = [False]
+def last_user():
+    return user[0](clock[0])
+def stopped():
+    return corner[0]
+def new_command():
+    pass
+def monitor():
+    return "xinput2"
+${part}
+out = {}
+start = clock[0]
+out["quiet"] = [wait_for_user(), round(clock[0] - start, 2)]
+# 用户动到 101.2：等到 101.7
+user[0] = lambda now: min(now, 101.2)
+clock[0] = 100.0
+out["waits"] = [wait_for_user(), round(clock[0] - 100.0, 2)]
+# 一直在动：5 s 后拒绝
+user[0] = lambda now: now
+clock[0] = 100.0
+out["busy"] = [wait_for_user(), round(clock[0] - 100.0, 2)]
+corner[0] = True
+out["corner"] = wait_for_user()
+corner[0] = False
+user[0] = lambda now: 99.0
+clock[0] = 100.0
+MON["seen"] = 99.5
+out["idle"] = idle()
+out["since"] = [user_since(98.0), user_since(99.5)]
+out["typed"] = USER_TYPED.format(3, 9)
+print(json.dumps(out))
+`;
+    const r = Bun.spawnSync([py, "-c", script]);
+    expect(r.stderr.toString()).toBe("");
+    const out = JSON.parse(r.stdout.toString());
+    expect(out.quiet).toEqual([null, 0]);
+    expect(out.waits[0]).toBeNull();
+    expect(out.waits[1]).toBeGreaterThanOrEqual(1.7);
+    expect(out.waits[1]).toBeLessThan(1.8);
+    expect(out.busy[0]).toBe(`ERR ${USER_BUSY}`);
+    expect(out.busy[1]).toBeGreaterThanOrEqual(5);
+    expect(out.busy[1]).toBeLessThan(5.1);
+    expect(out.corner).toBe("STOP");
+    expect(out.idle).toBe("OK 1000 3 0 0 xinput2 500");
+    expect(out.since).toEqual([true, false]);
+    expect(out.typed).toBe(`ERR ${USER_TYPED.replace("{0}", "3").replace("{1}", "9")}`);
   });
 
   test("the Windows helper's C# compiles", () => {

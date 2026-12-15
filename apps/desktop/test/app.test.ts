@@ -208,6 +208,18 @@ test("a message runs through the window's state: the approval is a dialog, the w
   app.shutdown();
 }, 60_000);
 
+test("the instructions a new session loads are a line in its conversation, not a toast, though jade says so before session/open answers", async () => {
+  const { cwd, spawn } = await setup([{ say: "hi" }]);
+  await writeFile(path.join(cwd, "AGENTS.md"), "Be brief.\n");
+  const app = createApp(spawn, { client: { name: "test", version: "0" } });
+  await app.addFolder(cwd);
+  const id = (await app.newSession())!;
+  const lines = app.state.sessions[id]!.items.filter((i) => i.kind === "print").map((i) => (i.kind === "print" ? i.text : ""));
+  expect(lines).toEqual([expect.stringMatching(/^loaded instructions: .*AGENTS\.md/)]);
+  expect(app.state.toasts.filter((t) => t.message.includes("loaded instructions"))).toEqual([]);
+  app.shutdown();
+}, 60_000);
+
 test("ask_user's questions come together as one ui/ask, shown in the session, and the answers go back to the model", async () => {
   const questions = [
     { question: "Which database?", header: "Database", options: [{ label: "SQLite", description: "one file" }, { label: "Postgres" }] },

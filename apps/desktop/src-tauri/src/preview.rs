@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -228,7 +228,11 @@ fn answer(stream: TcpStream, port: u16, token: &str, roots: &Mutex<HashMap<Strin
     if method != "HEAD" {
         out.write_all(&reply.body)?;
     }
-    out.flush()
+    out.flush()?;
+    // 写完马上发 FIN，不等句柄全部关掉：Windows 上 accept 来的连接会被这期间启动的子进程（git、jade）继承，
+    // 本进程关了自己的句柄，连接也还开着；子进程退出时系统强行重置它，浏览器可能连已经收到的响应一起丢掉。
+    // shutdown 作用在连接本身，不管句柄在谁手里（去掉句柄的继承标志在装了分层网络驱动的机器上不管用）
+    out.shutdown(Shutdown::Write)
 }
 
 #[cfg(test)]

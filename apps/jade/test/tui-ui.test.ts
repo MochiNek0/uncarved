@@ -486,6 +486,18 @@ describe("terminal UI", () => {
     expect(calls.submit).toEqual([pasted]);
   });
 
+  test("C1 control characters in recalled text (NEL, 8-bit CSI) are drawn one column each, not raw", async () => {
+    // U+0085（NEL）有的终端当换行，U+009B 是 8 位的 CSI：原样输出会把输入框画乱
+    const pasted = "before\u0085after \u009b31m red";
+    const { calls, type, raw } = setup([pasted]);
+    await type("\x1b[A");
+    expect(raw()).toContain("before�after");
+    expect(raw()).not.toContain("\u0085");
+    expect(raw()).not.toContain("\u009b");
+    await type("\r");
+    expect(calls.submit).toEqual([pasted]);
+  });
+
   test("up and down move past /commands and @ mentions in the history instead of their menus", async () => {
     const { calls, type } = setup(["oldest", "/mo", "fix @src/u", "newest"]);
     for (let i = 0; i < 4; i++) await type("\x1b[A");
@@ -548,6 +560,16 @@ describe("terminal UI", () => {
     expect(await key).toBe("sk-secret");
     expect(output()).not.toContain("sk-secret");
     expect(output()).toContain("•••••••••");
+  });
+
+  test("pasting into an input dialog drops line breaks the terminal sent as CR and other control characters", async () => {
+    const { screen, type } = setup();
+    // 终端粘贴时多把换行发成 CR；复制来的 key 末尾常带着换行，中间也可能夹着制表符
+    const key = screen.input("API key", { mask: true });
+    await sleep(80);
+    await type("\x1b[200~sk-\tabc\rdef\r\n\x1b[201~");
+    await type("\r");
+    expect(await key).toBe("sk-abcdef");
   });
 
   test("the status bar animates its dots by what is going on, the conversation marks thinking with a ●", async () => {
@@ -711,6 +733,37 @@ describe("terminal UI", () => {
     await type("hi");
     await sleep(50);
     expect(output()).toContain("hi");
+  });
+
+  test("closing while the terminal is lent out (suspend) does not take it back when the borrower returns", async () => {
+    const { screen: ui, raw, clear } = setup();
+    await sleep(80);
+    let back!: () => void;
+    const lent = ui.suspend!(() => new Promise<void>((r) => (back = r)));
+    await sleep(80);
+    // 例如 $EDITOR 开着的时候 jade 收到 SIGTERM 要退出
+    await ui.close();
+    screen = undefined;
+    clear();
+    back();
+    await lent;
+    await sleep(100);
+    // 不再切回备用屏幕、不再打开鼠标上报：终端留给 shell
+    expect(raw()).not.toContain("\x1b[?1049h");
+    expect(raw()).not.toContain("\x1b[?1000h");
+  });
+
+  test("dialogs still open when the screen closes return undefined, and later ones are not shown", async () => {
+    const { screen: ui } = setup();
+    const picked = ui.select("Continue with the new plugins?", [{ label: "Yes", value: true }]);
+    const typed = ui.input("Name");
+    await sleep(80);
+    await ui.close();
+    screen = undefined;
+    const pending = sleep(300).then(() => "still waiting");
+    expect(await Promise.race([picked, pending])).toBeUndefined();
+    expect(await Promise.race([typed, pending])).toBeUndefined();
+    expect(await Promise.race([ui.select("Again?", [{ label: "Yes", value: true }]), pending])).toBeUndefined();
   });
 
   test("plugins' status bar segments are shown", async () => {
