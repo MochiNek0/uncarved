@@ -48,12 +48,14 @@ import Puzzle from "lucide-solid/icons/puzzle";
 import WrapText from "lucide-solid/icons/text-wrap";
 import ScrollText from "lucide-solid/icons/scroll-text";
 import Coins from "lucide-solid/icons/coins";
+import Compass from "lucide-solid/icons/compass";
 import FolderOpen from "lucide-solid/icons/folder-open";
 import Search from "lucide-solid/icons/search";
 import Settings from "lucide-solid/icons/settings";
 import Shield from "lucide-solid/icons/shield";
 import Square from "lucide-solid/icons/square";
 import SquarePen from "lucide-solid/icons/square-pen";
+import SquareTerminal from "lucide-solid/icons/square-terminal";
 import Sun from "lucide-solid/icons/sun";
 import Trash2 from "lucide-solid/icons/trash";
 import TriangleAlert from "lucide-solid/icons/triangle-exclamation-point";
@@ -139,4 +141,8 @@ export const I = {
   plugin: make(Puzzle),
   price: make(Coins),
   folderOpen: make(FolderOpen),
+  /** 右栏的终端 */
+  terminal: make(SquareTerminal),
+  /** 右栏没有 tab 时的水印 */
+  compass: make(Compass),
 };

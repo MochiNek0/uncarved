@@ -1,6 +1,30 @@
 // 流式 markdown：每一步，渲染好的前面几块加上最后的 tail，都和整段一次渲染的一样
 import { expect, test } from "bun:test";
-import { newStreamed, renderMarkdown, streamMarkdown } from "../src/markdown.ts";
+import { keepAttr, newStreamed, renderMarkdown, renderMarkdownFile, streamMarkdown } from "../src/markdown.ts";
+
+test("对话里的 markdown 不认 HTML，预览 .md 文件时认（之后过 sanitize）", () => {
+  const readme = '<p align="center">一个 Agent：<b>一切功能都是插件</b>。</p>';
+  expect(renderMarkdown(readme)).toContain("&lt;p align=");
+  expect(renderMarkdownFile(readme)).toContain('<p align="center">');
+  expect(renderMarkdownFile(readme)).toContain("<b>一切功能都是插件</b>");
+});
+
+test("sanitize 留下的属性：白名单里的；href、src 只要安全的网址", () => {
+  expect(keepAttr("align", "center")).toBe(true);
+  expect(keepAttr("width", "36")).toBe(true);
+  expect(keepAttr("onerror", "alert(1)")).toBe(false);
+  expect(keepAttr("style", "position:fixed")).toBe(false);
+  expect(keepAttr("id", "x")).toBe(false);
+  expect(keepAttr("href", "https://example.com")).toBe(true);
+  expect(keepAttr("href", "docs/a.md")).toBe(true);
+  expect(keepAttr("href", "#install")).toBe(true);
+  expect(keepAttr("href", " JavaScript:alert(1)")).toBe(false);
+  expect(keepAttr("src", "https://cdn.jsdelivr.net/npm/@uncarved/jade/assets/logo.svg")).toBe(true);
+  expect(keepAttr("src", "./logo.png")).toBe(true);
+  expect(keepAttr("src", "data:image/png;base64,AAAA")).toBe(true);
+  expect(keepAttr("src", "data:image/svg+xml,<svg onload=x>")).toBe(false);
+  expect(keepAttr("src", "file:///C:/secret.png")).toBe(false);
+});
 
 const SAMPLE = [
   "# Title",

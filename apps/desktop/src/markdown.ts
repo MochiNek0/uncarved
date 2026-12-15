@@ -1,4 +1,5 @@
-// markdown 和代码高亮。markdown-it 不收 HTML（模型和插件给的文字不能变成页面里的标签）；
+// markdown 和代码高亮。对话里的 markdown-it 不收 HTML（模型和插件给的文字不能变成页面里的标签），
+// 右栏预览工作区里的 .md 文件时收，但要过 sanitize 的白名单；
 // highlight.js 只带常用的几种语言，别的照原样显示（desktop.md G4：安装包和内存都要小）。
 
 import hljs from "highlight.js/lib/core";
@@ -50,34 +51,88 @@ export function langOf(path: string | undefined): string | undefined {
   return ext && hljs.getLanguage(ext) ? ext : undefined;
 }
 
-const md = new MarkdownIt({
-  html: false,
-  linkify: true,
-  breaks: false,
-  highlight: (code, lang) => `<pre class="code"><code>${highlight(code, lang || undefined)}</code></pre>`,
-});
-// 中文里加粗的字以标点结尾、后面紧跟汉字（"**列表项（一）**说明"）时，CommonMark 不认收尾的 **，星号原样显示：这个插件放宽了这条规则
-md.use(cjkFriendly);
+/** html：认不认原样写的 HTML。对话里不认（模型和插件给的文字不能变成标签）；右栏预览工作区里的 .md 文件时认，插进页面前过 sanitize */
+function create(html: boolean) {
+  const md = new MarkdownIt({
+    html,
+    linkify: true,
+    breaks: false,
+    highlight: (code, lang) => `<pre class="code"><code>${highlight(code, lang || undefined)}</code></pre>`,
+  });
+  // 中文里加粗的字以标点结尾、后面紧跟汉字（"**列表项（一）**说明"）时，CommonMark 不认收尾的 **，星号原样显示：这个插件放宽了这条规则
+  md.use(cjkFriendly);
 
-// 代码块右上角一个"复制"按钮（指上去出现）；点了由对话那边接（ui/Conversation.tsx 的 onCopyCode）。
-// markdown 是拼成字符串的，用不了 icons.tsx 的组件：这里是同一套 Lucide 的 copy 和 check 两个图标的 SVG
-const svg = (body: string) =>
-  `<svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
-const COPY = svg('<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>');
-const CHECK = svg('<path d="M20 6 9 17l-5-5"/>');
-const fence = md.renderer.rules.fence!;
-md.renderer.rules.fence = (tokens, idx, options, env, self) =>
-  `<div class="code-block"><button class="code-copy" type="button" title="Copy" aria-label="Copy"><span class="when-idle">${COPY}</span><span class="when-copied">${CHECK}</span></button>${fence(tokens, idx, options, env, self)}</div>`;
+  // 代码块右上角一个"复制"按钮（指上去出现）；点了由对话那边接（ui/Conversation.tsx 的 onCopyCode）。
+  // markdown 是拼成字符串的，用不了 icons.tsx 的组件：这里是同一套 Lucide 的 copy 和 check 两个图标的 SVG
+  const svg = (body: string) =>
+    `<svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+  const COPY = svg('<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>');
+  const CHECK = svg('<path d="M20 6 9 17l-5-5"/>');
+  const fence = md.renderer.rules.fence!;
+  md.renderer.rules.fence = (tokens, idx, options, env, self) =>
+    `<div class="code-block"><button class="code-copy" type="button" title="Copy" aria-label="Copy"><span class="when-idle">${COPY}</span><span class="when-copied">${CHECK}</span></button>${fence(tokens, idx, options, env, self)}</div>`;
 
-// 链接在系统浏览器里打开，不在窗口里跳走
-const defaultLink = md.renderer.rules.link_open ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
-md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
-  tokens[idx]!.attrSet("target", "_blank");
-  tokens[idx]!.attrSet("rel", "noreferrer");
-  return defaultLink(tokens, idx, options, env, self);
-};
+  // 链接在系统浏览器里打开，不在窗口里跳走
+  const defaultLink = md.renderer.rules.link_open ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
+  md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
+    tokens[idx]!.attrSet("target", "_blank");
+    tokens[idx]!.attrSet("rel", "noreferrer");
+    return defaultLink(tokens, idx, options, env, self);
+  };
+  return md;
+}
+
+const md = create(false);
+const mdFile = create(true);
 
 export const renderMarkdown = (text: string) => md.render(text);
+
+/** 右栏预览工作区里的 .md 文件：认 HTML（README 常写 <p align="center">、<img width>），得到的 HTML 要先过 sanitize 再插进页面 */
+export const renderMarkdownFile = (text: string) => mdFile.render(text);
+
+// sanitize：README 里的 HTML 只留白名单里的标签和属性。预览插在窗口自己的页面里，页面能调 Tauri 的命令（起终端等），
+// 仓库里的文件不能借它执行什么：CSP 已经挡了内联脚本、on* 和 javascript:，这里是第二层。
+// 不在白名单里的标签：DROP 里的连内容一起删，别的拆掉标签、留下里面的内容
+const KEEP = new Set(
+  "a abbr b blockquote br caption code dd del details div dl dt em h1 h2 h3 h4 h5 h6 hr i img ins kbd li mark ol p pre q s samp small span strong sub summary sup table tbody td tfoot th thead tr tt u ul button svg path rect".split(" "),
+);
+const DROP = new Set("script style iframe frame frameset object embed applet form input textarea select option button noscript template title meta link base source audio video canvas math foreignobject".split(" "));
+const ATTRS = new Set("align alt height width title colspan rowspan open start type class lang dir src href aria-hidden aria-label viewbox fill stroke stroke-width stroke-linecap stroke-linejoin d x y rx ry xmlns".split(" "));
+
+/** 一个属性留不留：白名单里的，href 只要 http(s)、mailto、页内锚点或相对路径，src 只要 http(s)、相对路径或 data:image/（非 SVG） */
+export function keepAttr(name: string, value: string): boolean {
+  const n = name.toLowerCase();
+  if (!ATTRS.has(n)) return false;
+  const v = value.trim().toLowerCase();
+  const scheme = /^([a-z][a-z0-9+.-]*):/.exec(v)?.[1];
+  if (n === "href") return !scheme || scheme === "http" || scheme === "https" || scheme === "mailto";
+  if (n === "src") return !scheme || scheme === "http" || scheme === "https" || (scheme === "data" && v.startsWith("data:image/") && !v.startsWith("data:image/svg"));
+  return true;
+}
+
+/** 就地清理（<template> 的 content）。button 只留我们自己画的代码块复制按钮（fence 规则），README 里写的删掉 */
+export function sanitize(root: DocumentFragment | Element): void {
+  for (const el of [...root.querySelectorAll("*")]) {
+    // 祖先已经删掉了
+    if (!root.contains(el)) continue;
+    const tag = el.localName.toLowerCase();
+    const ours = tag === "button" && el.classList.contains("code-copy") && el.parentElement?.classList.contains("code-block");
+    if (DROP.has(tag) && !ours) {
+      el.remove();
+      continue;
+    }
+    if (!KEEP.has(tag)) {
+      el.replaceWith(...el.childNodes);
+      continue;
+    }
+    for (const a of [...el.attributes]) if (!keepAttr(a.name, a.value)) el.removeAttribute(a.name);
+    // 链接都在系统浏览器里打开（同 link_open 规则）
+    if (tag === "a") {
+      el.setAttribute("target", "_blank");
+      el.setAttribute("rel", "noreferrer");
+    }
+  }
+}
 
 /**
  * 流式输出的 markdown：只往后加的文字，前面已经结束的块渲染一次就不再动，每次只重新解析、渲染最后两块。

@@ -15,8 +15,9 @@ import { Conversation } from "./Conversation.tsx";
 import { Dialogs } from "./Dialogs.tsx";
 import { keySpec } from "../keys.ts";
 import { I } from "./icons.tsx";
-import { Review } from "./Review.tsx";
+import { Panel } from "./Panel.tsx";
 import { narrow, prefs } from "../prefs.ts";
+import { DIFF, panel, panelLayout, type PanelHost } from "../panel.ts";
 import { Settings } from "./Settings.tsx";
 import { Overview } from "./Overview.tsx";
 import { Setup } from "./Setup.tsx";
@@ -38,8 +39,8 @@ const m = messages(
   {
     showSidebar: "Show the sidebar (Ctrl+B)",
     hideSidebar: "Hide the sidebar (Ctrl+B)",
-    hideChanges: "Hide changes",
-    showChanges: "Show changes",
+    hideChanges: "Hide the panel",
+    showChanges: "Show the panel: changes, files, terminals",
     conversation: "Conversation",
     chat: "Chat",
     traceHint: "Every step jade took: requests, tool calls, timings and tokens",
@@ -89,8 +90,8 @@ const m = messages(
   {
     showSidebar: "显示侧栏 (Ctrl+B)",
     hideSidebar: "隐藏侧栏 (Ctrl+B)",
-    hideChanges: "隐藏改动",
-    showChanges: "显示改动",
+    hideChanges: "隐藏右栏",
+    showChanges: "显示右栏：改动、文件、终端",
     conversation: "对话",
     chat: "对话",
     traceHint: "jade 走的每一步：请求、工具调用、耗时和 token",
@@ -144,6 +145,8 @@ export interface Host {
   pickFolder(): Promise<string | undefined>;
   openFile(cwd: string, path: string): Promise<void>;
   files?: Files;
+  /** 右栏的工作区文件和终端；测试里没有 */
+  panel?: PanelHost;
   /** 桌面版自己的版本和更新检查（updates.ts）；测试里没有 */
   updates?: Updates;
   /** 用默认浏览器打开网址（只放行桌面版的发布页和 Node 的下载页）；测试里没有 */
@@ -208,25 +211,63 @@ export function Shell(props: { app: App; host: Host }) {
     if (dir) await a.addFolder(dir);
   };
   const session = () => (st.current ? st.sessions[st.current] : undefined);
-  /** 右边的改动栏：和侧栏一样用按钮开关，记着开没开；在对话里点了改了的文件时自己打开 */
+  /** 右栏：和侧栏一样用按钮开关，记着开没开；在对话里点了改了的文件时自己打开，切到改动 tab */
   const changes: Side = {
     shown: () => prefs.reviewOpen(),
     toggle: () => prefs.setReviewOpen(!prefs.reviewOpen()),
   };
-  createEffect(on([() => st.review, () => st.review?.path], ([r]) => r && prefs.setReviewOpen(true), { defer: true }));
+  createEffect(
+    on(
+      [() => st.review, () => st.review?.path],
+      ([r]) => {
+        if (!r) return;
+        prefs.setReviewOpen(true);
+        const ws = st.sessions[r.session]?.ws;
+        if (ws) panel.activate(ws, DIFF);
+      },
+      { defer: true },
+    ),
+  );
   /** 没有会话开着时中间显示的工作区：选中的；没选时是方块图 */
   const stage = () => (st.selected ? st.workspaces[st.selected] : undefined);
+  // 侧栏、对话、右栏怎么摆（panel.ts 的 panelLayout，照 deepseek-harness）：看窗口宽、用户的侧栏设置、右栏开没开。
+  // 三个并排放不下时侧栏让出来，当抽屉用（sideDrawer），用户的设置不动
+  const [winW, setWinW] = createSignal(window.innerWidth);
+  const onResize = () => setWinW(window.innerWidth);
+  window.addEventListener("resize", onResize);
+  onCleanup(() => window.removeEventListener("resize", onResize));
+  const layout = createMemo(() =>
+    panelLayout({ window: winW(), side: prefs.sidebarCollapsed() ? 0 : prefs.sidebarWidth(), want: prefs.reviewWidth(), open: changes.shown(), narrow: narrow() }),
+  );
+  const drawerMode = () => layout().sideDrawer;
+  // 换档（并排 ↔ 盖满）时右栏的宽度过渡一下，对话像侧栏收起那样被挤掉；平时改窗口宽度不过渡，不然右栏跟不上窗口
+  const [switching, setSwitching] = createSignal(false);
+  let switchTimer: ReturnType<typeof setTimeout> | undefined;
+  createEffect(
+    on(
+      () => layout().mode,
+      () => {
+        setSwitching(true);
+        clearTimeout(switchTimer);
+        switchTimer = setTimeout(() => setSwitching(false), 250);
+      },
+      { defer: true },
+    ),
+  );
+  onCleanup(() => clearTimeout(switchTimer));
   const [drawer, setDrawer] = createSignal(false);
   const side: Side = {
-    shown: () => (narrow() ? drawer() : !prefs.sidebarCollapsed()),
-    toggle: () => (narrow() ? setDrawer(!drawer()) : prefs.setSidebarCollapsed(!prefs.sidebarCollapsed())),
+    shown: () => (drawerMode() ? drawer() : !prefs.sidebarCollapsed()),
+    toggle: () => (drawerMode() ? setDrawer(!drawer()) : prefs.setSidebarCollapsed(!prefs.sidebarCollapsed())),
   };
   // 窄窗口里选了会话、文件夹：抽屉收起来，让出地方
   createEffect(on([() => st.current, () => st.selected], () => setDrawer(false), { defer: true }));
-  createEffect(on(narrow, () => setDrawer(false), { defer: true }));
+  createEffect(on(drawerMode, () => setDrawer(false), { defer: true }));
 
   // 插件的键（keys@1）：现在看的工作区的 jade 登记了的才接；没人登记的 Ctrl+B 开关侧栏
   const onKey = (e: KeyboardEvent) => {
+    // 终端里的键都给 shell（Ctrl+B 在 shell 里是左移一格）
+    if (e.target instanceof Element && e.target.closest(".panel-term")) return;
     const spec = keySpec(e);
     const ws = a.currentWs();
     if (!spec || st.dialogs.length) return;
@@ -242,12 +283,12 @@ export function Shell(props: { app: App; host: Host }) {
   onCleanup(() => window.removeEventListener("keydown", onKey));
 
   return (
-    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""}`} style={{ "--side-w": `${prefs.sidebarWidth()}px` }}>
+    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""} ${drawerMode() ? "side-drawer" : ""} panel-${layout().mode} ${changes.shown() ? "panel-open" : ""} ${switching() ? "panel-switching" : ""}`} style={{ "--side-w": `${prefs.sidebarWidth()}px` }}>
       <Sidebar app={a} choose={choose} side={side} openSettings={() => {
         setDrawer(false);
         a.openSettings();
       }} updates={desktopUpdates} />
-      <Show when={narrow() && drawer()}>
+      <Show when={drawerMode() && drawer()}>
         <div class="drawer-mask" onClick={() => setDrawer(false)} />
       </Show>
       {/* 右边一块：最上面一行只有窗口的按钮（拖动窗口用），下面是对话和改动栏 */}
@@ -265,7 +306,7 @@ export function Shell(props: { app: App; host: Host }) {
               when={session()}
               fallback={
                 <>
-                  <TopBar side={side} />
+                  <TopBar side={side} changes={changes} />
                   {/* 找不到 jade：先装上它 */}
                   <Show when={!st.setup} fallback={<Setup app={a} setup={st.setup!} {...(props.host.openUrl ? { openUrl: props.host.openUrl } : {})} />}>
                     <Show when={stage()} fallback={<Overview app={a} choose={() => void choose()} />}>
@@ -303,10 +344,8 @@ export function Shell(props: { app: App; host: Host }) {
             </Show>
             <StatusBar app={a} />
           </main>
-          {/* 改动跟着它的会话：看别的会话时栏是空的（还记着） */}
-          <Show when={changes.shown()}>
-            <Review app={a} r={st.review && st.review.session === st.current ? st.review : undefined} openFile={props.host.openFile} onClose={changes.toggle} />
-          </Show>
+          {/* 右栏：改动、工作区文件、终端的 tab。一直挂着，开关是从右边滑进滑出（和侧栏一样），藏起来时 tab 都还在，终端不断 */}
+          <Panel app={a} {...(props.host.panel ? { host: props.host.panel } : {})} shown={changes.shown()} width={layout().width} overlay={layout().mode === "full"} openFile={props.host.openFile} onClose={changes.toggle} />
         </div>
       </div>
       <Show when={st.settings}>
@@ -369,10 +408,12 @@ function SideToggle(props: { side: Side }) {
 }
 
 /** 没有会话时的标题栏：拖动窗口用，侧栏收起时有开侧栏的按钮 */
-function TopBar(props: { side: Side; children?: JSX.Element }) {
+function TopBar(props: { side: Side; changes: Side; children?: JSX.Element }) {
   return (
     <header class="title bare" data-tauri-drag-region>
       <SideToggle side={props.side} />
+      <span class="spacer" data-tauri-drag-region />
+      <ChangesToggle changes={props.changes} />
     </header>
   );
 }
@@ -384,7 +425,7 @@ const short = (t: string) => {
   return chars.length > TITLE_CHARS ? `${chars.slice(0, TITLE_CHARS).join("")}…` : t;
 };
 
-/** 标题栏最右边：开关右边的改动栏 */
+/** 标题栏最右边：开关右栏 */
 function ChangesToggle(props: { changes: Side }) {
   return (
     <button class={`icon-button changes-toggle ${props.changes.shown() ? "on" : ""}`} title={props.changes.shown() ? m().hideChanges : m().showChanges} onClick={props.changes.toggle}>

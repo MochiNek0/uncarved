@@ -18,6 +18,9 @@ use tauri::ipc::Channel;
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, RunEvent, State};
 
+mod panel;
+mod preview;
+mod remote_image;
 mod update;
 
 /// 关掉 stdin 之后等 jade 自己退出这么久，过了就结束它
@@ -630,6 +633,12 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Procs::default())
         .manage(update::Pending::default())
+        .manage(panel::Terms::default())
+        .manage(preview::Preview::default())
+        .setup(|app| {
+            remote_image::purge_in_background(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             jade_start,
             jade_send,
@@ -640,6 +649,15 @@ pub fn run() {
             open_file,
             open_url,
             read_image,
+            remote_image::fetch_image,
+            preview::preview_root,
+            panel::list_dir,
+            panel::read_text,
+            panel::term_shells,
+            panel::term_start,
+            panel::term_write,
+            panel::term_resize,
+            panel::term_stop,
             update::update_download,
             update::update_pending,
             update::update_install
@@ -656,6 +674,7 @@ pub fn run() {
     app.run(|app, event| {
         // 窗口关了：让每个 jade 关好它的会话再退出（会话之后还能恢复）；下载好的更新这时装
         if let RunEvent::Exit = event {
+            panel::stop_all(&app.state::<panel::Terms>());
             stop_jades(app);
             update::install_on_exit(&app.state::<update::Pending>());
         }
