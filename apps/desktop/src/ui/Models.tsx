@@ -2,7 +2,7 @@
 // 名字、协议、地址、密钥、模型（上下文窗口、输出上限、能不能看图），"取可用的模型"问服务要列表勾选。
 // 服务和密钥记在 $JADE_HOME（models.json、.env），所有文件夹共用；经现在这个文件夹的 jade 改（desktop.md 5.3）
 
-import { createMemo, createSignal, For, Index, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, on, onMount, Show } from "solid-js";
 import type { App } from "../app.ts";
 import { messages } from "../i18n.ts";
 import type { ModelPrice, ModelService, ServiceEdit, ServiceKind } from "../protocol.ts";
@@ -209,6 +209,8 @@ export function ModelsPage(props: { app: App; ws: string }) {
     void load();
   };
   const w = () => props.app.state.workspaces[props.ws];
+  // 上面换了模型（或别处换的）："在用"跟着变：每次换模型通知都换成新的 model 对象
+  createEffect(on(() => w()?.model, () => void load(), { defer: true }));
 
   return (
     <>
