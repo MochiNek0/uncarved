@@ -21,7 +21,8 @@
     "markdown-it": "^15.0.3",
     "markdown-it-cjk-friendly": "^3.0.0",
     "semver": "^7.8.6",
-    "solid-js": "^1.9.20"
+    "solid-js": "^1.9.20",
+    "temml": "^0.14.1"
   },
   "devDependencies": {
     "@tauri-apps/cli": "~2.12.0",

@@ -18,6 +18,8 @@ import { base64 } from "./ui/Composer.tsx";
 import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
 import { checkForUpdate, checkedAt } from "./updates.ts";
 import { lockWheelAxis } from "./wheel.ts";
+// 公式（MathML）的字体和间距；排在 styles.css 前面，让我们自己的规则能盖过它
+import "temml/dist/Temml-Local.css";
 import "./styles.css";
 
 lockWheelAxis();

@@ -1,6 +1,7 @@
 // markdown 和代码高亮。对话里的 markdown-it 不收 HTML（模型和插件给的文字不能变成页面里的标签），
 // 右栏预览工作区里的 .md 文件时收，但要过 sanitize 的白名单；
 // highlight.js 只带常用的几种语言，别的照原样显示（desktop.md G4：安装包和内存都要小）。
+// 公式（$…$、$$…$$、\(…\)、\[…\]）用 Temml 转成 MathML，由 WebView 自己排版，不带字体（同样是 G4）。
 
 import hljs from "highlight.js/lib/core";
 import bash from "highlight.js/lib/languages/bash";
@@ -17,6 +18,8 @@ import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 import MarkdownIt from "markdown-it";
 import cjkFriendly from "markdown-it-cjk-friendly";
+import type { StateBlock, StateInline } from "markdown-it";
+import temml from "temml";
 
 for (const [name, lang] of Object.entries({ bash, css, diff, go, javascript, json, markdown, python, rust, typescript, xml, yaml })) hljs.registerLanguage(name, lang);
 hljs.registerAliases(["sh", "shell", "zsh", "console"], { languageName: "bash" });
@@ -51,6 +54,98 @@ export function langOf(path: string | undefined): string | undefined {
   return ext && hljs.getLanguage(ext) ? ext : undefined;
 }
 
+/** TeX 转成 MathML；写错了（不认的命令、括号不配对）原样显示，指上去看错在哪 */
+export function renderTex(tex: string, display: boolean, source: string): string {
+  try {
+    return temml.renderToString(tex, { displayMode: display, throwOnError: true });
+  } catch (e) {
+    return `<code class="math-error" title="${escapeHtml(e instanceof Error ? e.message.trim() : String(e))}">${escapeHtml(source)}</code>`;
+  }
+}
+
+const CLOSE: Record<string, string> = { $$: "$$", "\\[": "\\]", "\\(": "\\)", $: "$" };
+
+/**
+ * 行内公式：$…$、\(…\) 是行内的，$$…$$、\[…\] 写在段落中间时单独占一行。排在 escape 和反引号前面：
+ * 公式里的 \ 不是转义，` 也不是行内代码（"$$y` -\iff p(y`)$$" 里的两个 ` 不该配成一段代码）。
+ * 单个 $ 照 Pandoc 的规矩，免得把钱数当成公式："$5 和 $10" 不是：开头的 $ 后面不能是空白，
+ * 收尾的 $ 前面不能是空白、后面不能紧跟数字，中间不能有没转义的 $。找不到收尾的就不是公式（流式输出时，没写完的先原样显示）
+ */
+function mathInline(state: StateInline, silent: boolean): boolean {
+  const src = state.src;
+  const start = state.pos;
+  let open: string;
+  if (src.startsWith("$$", start)) open = "$$";
+  else if (src[start] === "$") open = "$";
+  else if (src.startsWith("\\(", start) || src.startsWith("\\[", start)) open = src.slice(start, start + 2);
+  else return false;
+  const close = CLOSE[open]!;
+  const from = start + open.length;
+  let end: number;
+  if (open === "$") {
+    if (from >= src.length || /\s/.test(src[from]!)) return false;
+    end = from;
+    for (;;) {
+      end = src.indexOf("$", end);
+      if (end < 0) return false;
+      if (src[end - 1] !== "\\") break;
+      end++;
+    }
+    if (/\s/.test(src[end - 1]!) || /[0-9]/.test(src[end + 1] ?? "")) return false;
+  } else {
+    end = src.indexOf(close, from);
+    if (end < 0) return false;
+  }
+  const tex = src.slice(from, end);
+  if (!tex.trim()) return false;
+  if (!silent) {
+    const t = state.push("math_inline", "math", 0);
+    t.content = tex;
+    t.markup = open;
+  }
+  state.pos = end + close.length;
+  return true;
+}
+
+/**
+ * 独占几行的公式：以 $$ 或 \[ 开头的行，到以 $$ 或 \] 结尾的行为止（可以是同一行）。中间有空行、没找到收尾的不算，
+ * 留给段落和行内规则（流式输出时还没写完的公式先照段落显示，写完了再变成公式，只动最后一块）
+ */
+function mathBlock(state: StateBlock, startLine: number, endLine: number, silent: boolean): boolean {
+  if (state.sCount[startLine]! - state.blkIndent >= 4) return false;
+  const lineOf = (n: number) => state.src.slice(state.bMarks[n]! + state.tShift[n]!, state.eMarks[n]!).trimEnd();
+  const first = lineOf(startLine);
+  const open = first.startsWith("$$") ? "$$" : first.startsWith("\\[") ? "\\[" : undefined;
+  if (!open) return false;
+  const close = CLOSE[open]!;
+  const lines: string[] = [];
+  let line = startLine;
+  let rest = first.slice(open.length);
+  for (;;) {
+    const at = rest.indexOf(close);
+    if (at >= 0) {
+      // 收尾之后还有字（"$$a$$ 和 $$b$$"）：不是独占几行的公式
+      if (at + close.length !== rest.length) return false;
+      lines.push(rest.slice(0, at));
+      break;
+    }
+    lines.push(rest);
+    line++;
+    if (line >= endLine || state.isEmpty(line) || state.sCount[line]! < state.blkIndent) return false;
+    rest = lineOf(line);
+  }
+  const tex = lines.join("\n").trim();
+  if (!tex) return false;
+  if (silent) return true;
+  state.line = line + 1;
+  const t = state.push("math_block", "math", 0);
+  t.block = true;
+  t.content = tex;
+  t.markup = open;
+  t.map = [startLine, state.line];
+  return true;
+}
+
 /** html：认不认原样写的 HTML。对话里不认（模型和插件给的文字不能变成标签）；右栏预览工作区里的 .md 文件时认，插进页面前过 sanitize */
 function create(html: boolean) {
   const md = new MarkdownIt({
@@ -61,6 +156,17 @@ function create(html: boolean) {
   });
   // 中文里加粗的字以标点结尾、后面紧跟汉字（"**列表项（一）**说明"）时，CommonMark 不认收尾的 **，星号原样显示：这个插件放宽了这条规则
   md.use(cjkFriendly);
+
+  md.inline.ruler.before("escape", "math_inline", mathInline);
+  md.block.ruler.before("fence", "math_block", mathBlock, { alt: ["paragraph", "reference", "blockquote", "list"] });
+  md.renderer.rules.math_inline = (tokens, idx) => {
+    const t = tokens[idx]!;
+    return renderTex(t.content, t.markup === "$$" || t.markup === "\\[", t.markup + t.content + CLOSE[t.markup]);
+  };
+  md.renderer.rules.math_block = (tokens, idx) => {
+    const t = tokens[idx]!;
+    return `<div class="math-block">${renderTex(t.content, true, t.markup + t.content + CLOSE[t.markup])}</div>\n`;
+  };
 
   // 代码块右上角一个"复制"按钮（指上去出现）；点了由对话那边接（ui/Conversation.tsx 的 onCopyCode）。
   // markdown 是拼成字符串的，用不了 icons.tsx 的组件：这里是同一套 Lucide 的 copy 和 check 两个图标的 SVG
@@ -94,10 +200,20 @@ export const renderMarkdownFile = (text: string) => mdFile.render(text);
 // 仓库里的文件不能借它执行什么：CSP 已经挡了内联脚本、on* 和 javascript:，这里是第二层。
 // 不在白名单里的标签：DROP 里的连内容一起删，别的拆掉标签、留下里面的内容
 const KEEP = new Set(
-  "a abbr b blockquote br caption code dd del details div dl dt em h1 h2 h3 h4 h5 h6 hr i img ins kbd li mark ol p pre q s samp small span strong sub summary sup table tbody td tfoot th thead tr tt u ul button svg path rect".split(" "),
+  (
+    "a abbr b blockquote br caption code dd del details div dl dt em h1 h2 h3 h4 h5 h6 hr i img ins kbd li mark ol p pre q s samp small span strong sub summary sup table tbody td tfoot th thead tr tt u ul button svg path rect" +
+    // MathML（公式，renderTex 出的和 README 里原样写的）：只管排版，不能执行什么
+    " math semantics annotation mrow mi mn mo ms mtext mspace mpadded mphantom mstyle merror mfrac msqrt mroot msub msup msubsup munder mover munderover mmultiscripts mprescripts none mtable mtr mtd menclose"
+  ).split(" "),
 );
-const DROP = new Set("script style iframe frame frameset object embed applet form input textarea select option button noscript template title meta link base source audio video canvas math foreignobject".split(" "));
-const ATTRS = new Set("align alt height width title colspan rowspan open start type class lang dir src href aria-hidden aria-label viewbox fill stroke stroke-width stroke-linecap stroke-linejoin d x y rx ry xmlns".split(" "));
+const DROP = new Set("script style iframe frame frameset object embed applet form input textarea select option button noscript template title meta link base source audio video canvas foreignobject annotation-xml".split(" "));
+const ATTRS = new Set(
+  (
+    "align alt height width title colspan rowspan open start type class lang dir src href aria-hidden aria-label viewbox fill stroke stroke-width stroke-linecap stroke-linejoin d x y rx ry xmlns" +
+    // MathML 的
+    " display displaystyle scriptlevel mathvariant encoding stretchy fence separator form lspace rspace largeop movablelimits symmetric minsize maxsize accent accentunder linethickness depth voffset notation columnalign rowalign columnspacing rowspacing columnlines rowlines frame"
+  ).split(" "),
+);
 
 /** 一个属性留不留：白名单里的，href 只要 http(s)、mailto、页内锚点或相对路径，src 只要 http(s)、相对路径或 data:image/（非 SVG） */
 export function keepAttr(name: string, value: string): boolean {

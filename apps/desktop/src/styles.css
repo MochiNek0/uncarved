@@ -609,6 +609,18 @@ header.title .back {
   border: 1px solid var(--border);
   padding: 4px 8px;
 }
+/* 公式：独占几行的居中，太宽时横向滚动，不撑破对话栏；写错的公式原样显示成红色的代码 */
+.md .math-block {
+  margin: 0.75em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.md math {
+  font-size: 1.1em;
+}
+.md .math-error {
+  color: var(--error);
+}
 
 .thinking {
   color: var(--fg-dim);
