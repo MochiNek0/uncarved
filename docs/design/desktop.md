@@ -179,7 +179,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `plugins/set` | `{ plugin, key, value: boolean \| string }` | `{ message?, fields }` | 改一项，回插件的新字段；插件拒绝时 1007 带原因，什么都不改 |
 | `plugins/run` | `{ plugin, key }` | `{ message?, fields }` | 按一个 action；进度经 `plugins/progress { plugin, key, line }` 通知。失败 1007 |
 | `model/forget` | `{ id }` | `{}` | `deleteService`：连同密钥删掉；正在用的不能删（1006） |
-| `model/fetch` | `{ service: { id?, kind, baseURL?, apiKey? } }` | `{ models: string[] }` | `fetchModelList`：问服务要模型列表，密钥不给时用 `id` 那个服务的。取不到回 1006 |
+| `model/fetch` | `{ service: { id?, kind, baseURL?, apiKey? } }` | `{ models: string[], limits?: { [name]: { contextWindow?, maxTokens? } } }` | `listService`（没有时 `fetchModelList`）：问服务要模型列表，密钥不给时用 `id` 那个服务的。`limits` 是服务在列表里写了的上下文窗口、输出上限（例如 OpenRouter 的 `context_length`、vLLM 的 `max_model_len`）；没有内置的模型表，服务不写就没有。外壳 Update list 时把它们填进新加的和空着的格子，Apply 之前能改。取不到回 1006 |
 | `mode/list` | `{ session }` | `{ current, modes: [{ name, description }] }` | `modes@1`；没有这个服务时 `-32601` |
 | `mode/set` | `{ session, mode }` | `{}` | `modes.set`，从下一个工具调用起生效；变化经 `mode` 通知 |
 | `update/check` | `{ channel?: "stable" \| "prerelease" }` | `{ version, channel, install: "npm" \| "bun" \| "pnpm" \| "yarn" \| "dev", latest? }` | 设置里的 Jade 更新：核心 `update@1.newer(true, channel)`，绕过缓存和自动检查开关立即查 npm；稳定版取 `latest`（必须是正式版），预发布取 `latest` 和 `next` 里更新的那个（`next` 落后或没有时照样拿到正式版）。失败把原因作为 RPC 错误返回。`initialize` 的 `services.update` |

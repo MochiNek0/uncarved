@@ -1080,10 +1080,14 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         return {};
       }
       case "model/fetch": {
-        if (!models?.fetchModelList) throw new RpcFailure(NOT_FOUND, "model/fetch needs a jade/models that can fetch model lists");
+        if (!models?.fetchModelList && !models?.listService) throw new RpcFailure(NOT_FOUND, "model/fetch needs a jade/models that can fetch model lists");
         const { models: _none, ...service } = serviceEdit({ ...(p.service as object), models: [] });
         try {
-          return { models: await models.fetchModelList(service) };
+          if (!models.listService) return { models: await models.fetchModelList!(service) };
+          // 名字照旧是 models（旧外壳只认它），服务在列表里写了的上下文窗口、输出上限另放在 limits 里
+          const listed = await models.listService(service);
+          const limits = Object.fromEntries(listed.filter((m) => m.contextWindow || m.maxTokens).map(({ name, ...limit }) => [name, limit]));
+          return { models: listed.map((m) => m.name), ...(Object.keys(limits).length ? { limits } : {}) };
         } catch (e) {
           throw new RpcFailure(MODEL_FAILED, reason(e));
         }

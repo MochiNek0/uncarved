@@ -1,6 +1,7 @@
 // Provider：按环境变量选择，外面包一层重试（4.7：重试是包装 Provider 的事）。
 
 import { ProviderError, type ModelRequest, type ModelResponse, type Provider } from "uncarved";
+import type { FetchedModel } from "@uncarved/jade-api/services";
 import { parseTokens } from "./config.ts";
 
 /** 默认的重试等待：一次比一次久，最长 3 分钟 */
@@ -543,14 +544,47 @@ export function withSessionHeader(request: ModelRequest, sessionId: string): Mod
 
 /** 服务提供的模型列表；不支持或出错时返回空数组 */
 export async function listModels(env: Env = process.env, fetchImpl: typeof fetch = fetch): Promise<string[]> {
-  return (await fetchModels(env, fetchImpl)).models;
+  return (await fetchModels(env, fetchImpl)).models.map((m) => m.name);
 }
 
 /** 取模型列表最多等这么久 */
 const LIST_TIMEOUT_MS = 10_000;
 
+/** 正整数的 token 数；数字的字符串也算。取第一个像样的 */
+function tokenCount(...values: unknown[]): number | undefined {
+  for (const v of values) {
+    const n = typeof v === "string" && /^\d+$/.test(v.trim()) ? Number(v) : v;
+    if (typeof n === "number" && Number.isSafeInteger(n) && n > 0) return n;
+  }
+  return undefined;
+}
+
+/**
+ * 读模型列表的回复。标准的是 data 数组（OpenAI、Anthropic 的格式），有的网关给的是 models 对象（键是模型名）。
+ * 标准格式只有 id；上下文窗口、输出上限是一些服务自己加的字段，名字各家不一样，认得的就读出来（不内置模型表，全看服务怎么说）：
+ * 例如 OpenRouter 的 context_length 和 top_provider.max_completion_tokens、vLLM 的 max_model_len、max_input_tokens 和 max_tokens，
+ * models.dev 式的 limit.context 和 limit.output，还有 context_window、max_output_tokens 这些写法
+ */
+export function readModelList(body: unknown): FetchedModel[] {
+  const b = (body ?? {}) as { data?: unknown; models?: unknown };
+  const entries: [string | undefined, unknown][] = Array.isArray(b.data)
+    ? b.data.map((x) => [undefined, x])
+    : b.models && typeof b.models === "object" && !Array.isArray(b.models)
+      ? Object.entries(b.models)
+      : [];
+  return entries.flatMap(([key, raw]) => {
+    if (!raw || typeof raw !== "object") return [];
+    const m = raw as Record<string, any>;
+    const name = typeof m.id === "string" && m.id ? m.id : key;
+    if (!name) return [];
+    const contextWindow = tokenCount(m.context_length, m.context_window, m.contextWindow, m.max_input_tokens, m.limit?.context, m.max_context_length, m.max_model_len);
+    const maxTokens = tokenCount(m.max_output_tokens, m.maxOutputTokens, m.top_provider?.max_completion_tokens, m.max_completion_tokens, m.limit?.output, m.max_tokens, m.maxTokens);
+    return [{ name, ...(contextWindow ? { contextWindow } : {}), ...(maxTokens ? { maxTokens } : {}) }];
+  });
+}
+
 /** 服务提供的模型列表；取不到时 models 为空，error 说明原因（/model 要告诉用户）。signal 中止时也返回空列表 */
-export async function fetchModels(env: Env, fetchImpl: typeof fetch = fetch, signal?: AbortSignal): Promise<{ models: string[]; error?: string }> {
+export async function fetchModels(env: Env, fetchImpl: typeof fetch = fetch, signal?: AbortSignal): Promise<{ models: FetchedModel[]; error?: string }> {
   const kind = providerKind(env);
   if (!isBuiltinKind(kind)) return { models: [] };
   const info = providerInfo(env);
@@ -568,8 +602,7 @@ export async function fetchModels(env: Env, fetchImpl: typeof fetch = fetch, sig
       signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     });
     if (!res.ok) return { models: [], error: `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}` };
-    const body = (await res.json()) as { data?: Array<{ id?: unknown }> };
-    const models = (body.data ?? []).flatMap((m) => (typeof m.id === "string" ? [m.id] : []));
+    const models = readModelList(await res.json());
     return models.length > 0 ? { models } : { models, error: "the service returned no models" };
   } catch (err) {
     if (signal?.aborted) return { models: [] };

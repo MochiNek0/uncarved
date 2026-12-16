@@ -16,6 +16,7 @@ import {
   providerInfo,
   providerKind,
   RateGate,
+  readModelList,
   RETRY_DELAYS_MS,
   rpmFromEnv,
   videoFromEnv,
@@ -501,4 +502,23 @@ test("withSessionHeader keeps headers and other ext already on the request", () 
     "openai-responses": { headers: { "x-session-id": "s-2" } },
     mine: 1,
   });
+});
+
+test("readModelList reads the context window and output limit a model list states, under the names services use, and never guesses", () => {
+  // OpenRouter
+  expect(readModelList({ data: [{ id: "a/b", context_length: 1_048_576, top_provider: { max_completion_tokens: 65_536 } }, { id: "c", context_length: 32000, top_provider: { max_completion_tokens: null } }] })).toEqual([
+    { name: "a/b", contextWindow: 1_048_576, maxTokens: 65_536 },
+    { name: "c", contextWindow: 32000 },
+  ]);
+  // vLLM, Anthropic-style, models.dev-style, strings of digits
+  expect(readModelList({ data: [{ id: "v", max_model_len: 40960 }, { id: "x", max_input_tokens: 200000, max_tokens: 64000 }, { id: "y", limit: { context: "128000", output: "8192" } }] })).toEqual([
+    { name: "v", contextWindow: 40960 },
+    { name: "x", contextWindow: 200000, maxTokens: 64000 },
+    { name: "y", contextWindow: 128000, maxTokens: 8192 },
+  ]);
+  // the plain OpenAI list has ids only; nonsense values are dropped, entries without a name skipped
+  expect(readModelList({ data: [{ id: "gpt", object: "model" }, { id: "z", context_length: -1, max_tokens: 1.5 }, { object: "model" }, null] })).toEqual([{ name: "gpt" }, { name: "z" }]);
+  // gateways that give a models object keyed by name
+  expect(readModelList({ models: { m: { context_window: 64000 }, n: { id: "n2" } } })).toEqual([{ name: "m", contextWindow: 64000 }, { name: "n2" }]);
+  expect(readModelList({ unexpected: true })).toEqual([]);
 });

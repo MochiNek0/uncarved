@@ -5,7 +5,7 @@
 import { createEffect, createMemo, createSignal, For, Index, on, onMount, Show } from "solid-js";
 import type { App } from "../app.ts";
 import { messages } from "../i18n.ts";
-import type { ModelPrice, ModelService, ServiceEdit, ServiceKind } from "../protocol.ts";
+import type { ModelLimit, ModelPrice, ModelService, ServiceEdit, ServiceKind } from "../protocol.ts";
 import { type PriceDraft, priceDraft, priceFromDraft, priceSummary } from "../price.ts";
 import { PriceEditor } from "./Price.tsx";
 import { I } from "./icons.tsx";
@@ -176,6 +176,23 @@ interface Row {
 }
 
 const blankRow = (): Row => ({ name: "", contextWindow: "", maxTokens: "", vision: "", video: false, price: priceDraft(undefined) });
+
+/** 填进输入框的 token 数：正好是整千、整百万时写成 128K、1M，否则原样（不四舍五入，填进去的就是服务说的） */
+const tokenField = (n: number | undefined) => {
+  if (typeof n !== "number" || !Number.isSafeInteger(n) || n <= 0) return "";
+  return n % 1_000_000 === 0 ? `${n / 1_000_000}M` : n % 1000 === 0 ? `${n / 1000}K` : String(n);
+};
+
+/** 取到的列表里服务写了的上下文窗口、输出上限，空着的格子用它们填上；自己填过的不动 */
+const withLimit = (r: Row, limit: ModelLimit | undefined): Row => ({
+  ...r,
+  contextWindow: r.contextWindow.trim() || tokenField(limit?.contextWindow),
+  maxTokens: r.maxTokens.trim() || tokenField(limit?.maxTokens),
+});
+
+/** 取到的列表里一个模型右边淡色的一句：服务写了的上下文窗口、输出上限 */
+const limitSummary = (limit: ModelLimit | undefined) =>
+  [tokenField(limit?.contextWindow) && m().context(tokenField(limit?.contextWindow)), tokenField(limit?.maxTokens) && m().output(tokenField(limit?.maxTokens))].filter(Boolean).join(" · ");
 
 /** 收起时模型右边的一句：改过的那几项和单价 */
 const rowSummary = (r: Row) => {
@@ -389,8 +406,8 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
   const [error, setError] = createSignal<string>();
   const [busy, setBusy] = createSignal<"save" | "fetch" | "delete">();
   const [confirmDelete, setConfirmDelete] = createSignal(false);
-  /** 取到的模型列表和勾选；勾选一开始是已经有的 */
-  const [fetched, setFetched] = createSignal<{ models: string[]; checked: Set<string>; query: string }>();
+  /** 取到的模型列表和勾选；勾选一开始是已经有的。limits 是服务在列表里写了的上下文窗口、输出上限 */
+  const [fetched, setFetched] = createSignal<{ models: string[]; limits: Record<string, ModelLimit>; checked: Set<string>; query: string }>();
 
   const service = (): Omit<ServiceEdit, "models"> => ({
     ...(s ? { id: s.id } : {}),
@@ -451,15 +468,20 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
     const r = await props.app.fetchModelList(props.ws, service());
     setBusy(undefined);
     if ("error" in r) return setError(r.error);
-    setFetched({ models: r.models, checked: new Set(rows().map((x) => x.name.trim()).filter((n) => r.models.includes(n))), query: "" });
+    setFetched({ models: r.models, limits: r.limits, checked: new Set(rows().map((x) => x.name.trim()).filter((n) => r.models.includes(n))), query: "" });
   };
-  /** 勾选的换进模型列表：取消勾选的去掉，新勾的加在后面，列表里没有的（自己填的）留着 */
+  /**
+   * 勾选的换进模型列表：取消勾选的去掉，新勾的加在后面，列表里没有的（自己填的）留着。
+   * 服务在列表里写了上下文窗口、输出上限的，新加的和留着的里空着的格子照它填上（Apply 之前都看得见、能改）
+   */
   const applyFetched = () => {
     const f = fetched();
     if (!f) return;
-    const kept = rows().filter((r) => r.name.trim() && (!f.models.includes(r.name.trim()) || f.checked.has(r.name.trim())));
+    const kept = rows()
+      .filter((r) => r.name.trim() && (!f.models.includes(r.name.trim()) || f.checked.has(r.name.trim())))
+      .map((r) => withLimit(r, f.limits[r.name.trim()]));
     const have = new Set(kept.map((r) => r.name.trim()));
-    const added = f.models.filter((x) => f.checked.has(x) && !have.has(x)).map((x) => ({ ...blankRow(), name: x }));
+    const added = f.models.filter((x) => f.checked.has(x) && !have.has(x)).map((x) => withLimit({ ...blankRow(), name: x }, f.limits[x]));
     setRows([...kept, ...added]);
     setFetched(undefined);
   };
@@ -617,6 +639,9 @@ function ServiceEditor(props: { app: App; ws: string; service?: ModelService; do
                     <label class="check-row mono">
                       <input type="checkbox" checked={f().checked.has(id)} onChange={(e) => toggle(id, e.currentTarget.checked)} />
                       {id}
+                      <Show when={limitSummary(f().limits[id])}>
+                        <span class="fetched-limit">{limitSummary(f().limits[id])}</span>
+                      </Show>
                     </label>
                   )}
                 </For>

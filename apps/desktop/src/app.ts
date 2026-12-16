@@ -8,7 +8,7 @@ import { batch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
-import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
+import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelLimit, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
 import { metricsOf } from "./activity.ts";
 import { panel } from "./panel.ts";
 import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, modelFields, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
@@ -1079,8 +1079,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       (e: unknown) => message(e),
     );
   const fetchModelList = (ws: string, service: Omit<ServiceEdit, "models">) =>
-    request<{ models: string[] }>(ws, "model/fetch", { service }).then(
-      (r) => ({ models: r.models }),
+    request<{ models: string[]; limits?: Record<string, ModelLimit> }>(ws, "model/fetch", { service }).then(
+      // limits：服务在列表里写了的上下文窗口、输出上限；旧的 jade 不给
+      (r) => ({ models: r.models, limits: r.limits && typeof r.limits === "object" ? r.limits : {} }),
       (e: unknown) => ({ error: message(e) }),
     );
 

@@ -324,6 +324,9 @@ describe("/model", () => {
       // 列模型：密钥不给时用保存过的
       respond = () => Response.json({ data: [{ id: "m2" }, { id: "m3" }] });
       expect(await models.fetchModelList!({ id: b!.id, kind: "openai-compat", baseURL: "https://b.example/v1" })).toEqual(["m2", "m3"]);
+      // 服务在列表里写了上下文窗口、输出上限的，listService 带上
+      respond = () => Response.json({ data: [{ id: "m2", context_length: 131072, top_provider: { max_completion_tokens: 8192 } }, { id: "m3" }] });
+      expect(await models.listService!({ id: b!.id, kind: "openai-compat", baseURL: "https://b.example/v1" })).toEqual([{ name: "m2", contextWindow: 131072, maxTokens: 8192 }, { name: "m3" }]);
       respond = () => new Response("no", { status: 401 });
       await expect(models.fetchModelList!({ kind: "openai-compat", baseURL: "https://b.example/v1" })).rejects.toThrow("HTTP 401");
 

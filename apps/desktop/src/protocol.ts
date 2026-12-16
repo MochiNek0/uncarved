@@ -83,6 +83,12 @@ export interface ServiceModel {
   price?: ModelPrice;
 }
 
+/** model/fetch 里服务在列表里写了的一个模型的上下文窗口、输出上限（token 数） */
+export interface ModelLimit {
+  contextWindow?: number;
+  maxTokens?: number;
+}
+
 /** model/save 的 service：apiKey 不给时沿用保存过的，空字符串删掉 */
 export interface ServiceEdit {
   id?: string;

@@ -14,7 +14,7 @@ import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, pars
 import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, videoFromEnv, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
 import { MODEL_SETTINGS, readSavedServices, updateEnvFile, writeSavedServices, type Env, type SavedModel, type SavedService } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
-import type { ModelGroup, ModelService, ModelServiceEdit } from "@uncarved/jade-api/services";
+import type { FetchedModel, ModelGroup, ModelService, ModelServiceEdit } from "@uncarved/jade-api/services";
 
 export interface ConfigureOptions {
   envFile: string;
@@ -50,6 +50,7 @@ export interface Configure {
   saveService(edit: ModelServiceEdit): Promise<string>;
   deleteService(id: string): Promise<void>;
   fetchModelList(service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">): Promise<string[]>;
+  listService(service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">): Promise<FetchedModel[]>;
 }
 
 const PROVIDERS: Array<{ kind: ProviderKind; label: string; hint: string }> = [
@@ -377,7 +378,8 @@ export function configurator(opts: ConfigureOptions): Configure {
     const fetching = `Fetching the model list from ${host}…`;
     const notice = ui.notice?.(fetching);
     if (!notice) report(fetching);
-    const { models, error } = await fetchModels(env, opts.fetch, opts.signal);
+    const { models: listed, error } = await fetchModels(env, opts.fetch, opts.signal);
+    const models = listed.map((m) => m.name);
     if (opts.signal.aborted) {
       notice?.update(`Stopped fetching the model list from ${host}.`);
       return undefined;
@@ -1163,7 +1165,8 @@ export function configurator(opts: ConfigureOptions): Configure {
     );
   }
 
-  async function fetchModelList(service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">): Promise<string[]> {
+  /** 服务的模型列表，带上服务在列表里写了的上下文窗口和输出上限 */
+  async function listService(service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">): Promise<FetchedModel[]> {
     const old = service.id === undefined ? undefined : await savedById(service.id);
     const env = editEnv(service, old);
     const { models, error } = await fetchModels(env, opts.fetch, opts.signal);
@@ -1171,5 +1174,7 @@ export function configurator(opts: ConfigureOptions): Configure {
     return models;
   }
 
-  return { provider: configureProvider, model: configureModel, catalog, choose, setEffort, services, saveService, deleteService, fetchModelList };
+  const fetchModelList = async (service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">) => (await listService(service)).map((m) => m.name);
+
+  return { provider: configureProvider, model: configureModel, catalog, choose, setEffort, services, saveService, deleteService, fetchModelList, listService };
 }

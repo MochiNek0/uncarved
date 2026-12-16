@@ -80,6 +80,10 @@ export default { process(ctx) {
       if (!service.apiKey) throw new Error("could not fetch the model list: HTTP 401");
       return ["m1", "m2"];
     },
+    async listService(service) {
+      if (!service.apiKey) throw new Error("could not fetch the model list: HTTP 401");
+      return [{ name: "m1", contextWindow: 128000, maxTokens: 8192 }, { name: "m2" }];
+    },
   });
 } };
 let services = [];`;
@@ -411,7 +415,7 @@ test("the toolbar's model and mode, commands and completions, a sub-agent's conv
   expect(await app.modelServices(ws)).toEqual([{ id: "svc1", name: "D", label: "D", kind: "openai-compat", baseURL: "https://d.example/v1", hasKey: true, current: false, models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
   expect(await app.saveService(ws, { kind: "openai-compat", models: [] })).toEqual({ error: "add at least one model" });
   expect(await app.saveService(ws, { kind: "nope" as never, models: [] })).toMatchObject({ error: expect.stringContaining("service.kind") });
-  expect(await app.fetchModelList(ws, { kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k" })).toEqual({ models: ["m1", "m2"] });
+  expect(await app.fetchModelList(ws, { kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k" })).toEqual({ models: ["m1", "m2"], limits: { m1: { contextWindow: 128000, maxTokens: 8192 } } });
   expect(await app.fetchModelList(ws, { id: "svc1", kind: "openai-compat" })).toEqual({ error: "could not fetch the model list: HTTP 401" });
   expect(await app.forgetService(ws, "svc1")).toBeUndefined();
   expect(await app.modelServices(ws)).toEqual([]);

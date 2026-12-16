@@ -4335,6 +4335,14 @@ button.small {
 .fetched-head input {
   flex: 1;
 }
+.fetched-limit {
+  margin-left: auto;
+  padding-left: 12px;
+  font-family: var(--sans);
+  font-size: var(--text-xs);
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
 .fetched-list {
   max-height: 200px;
   overflow-y: auto;

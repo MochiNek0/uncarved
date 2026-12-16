@@ -252,6 +252,13 @@ export interface ModelServiceModel {
   price?: ModelPrice;
 }
 
+/** 服务的模型列表里的一个模型；上下文窗口、输出上限只在服务的列表写了时有（不是每个服务都写） */
+export interface FetchedModel {
+  name: string;
+  contextWindow?: number;
+  maxTokens?: number;
+}
+
 /** saveService 的参数：id 是要改的服务，没有时新加一个 */
 export interface ModelServiceEdit {
   id?: string;
@@ -382,6 +389,8 @@ export interface Models {
   deleteService?(id: string): Promise<void>;
   /** 问服务要它的模型列表（密钥不给时用 id 那个服务保存过的）；取不到时抛出原因 */
   fetchModelList?(service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">): Promise<string[]>;
+  /** 同 fetchModelList，每个模型带上服务在列表里写了的上下文窗口、输出上限（1.14） */
+  listService?(service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">): Promise<FetchedModel[]>;
   /** 配置换了（/model）、某个会话换了模型时调用，返回取消订阅。前端用它更新状态栏（按会话重新取 current） */
   subscribe?(fn: () => void): () => void;
 }

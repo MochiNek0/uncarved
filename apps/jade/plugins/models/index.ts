@@ -380,6 +380,7 @@ export default definePlugin({
       saveService: (edit) => quiet().saveService(edit),
       deleteService: (id) => quiet().deleteService(id),
       fetchModelList: (service) => quiet().fetchModelList(service),
+      listService: (service) => quiet().listService(service),
       subscribe(fn: () => void) {
         watchers.add(fn);
         return () => void watchers.delete(fn);
