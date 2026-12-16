@@ -96,6 +96,7 @@ const MEDIA: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpe
 const host: Host = {
   ...(updates ? { updates } : {}),
   openUrl: (url) => invoke<void>("open_url", { url }),
+  openLink: (url) => invoke<void>("open_link", { url }),
   async pickFolder() {
     const dir = await open({ directory: true, multiple: false, title: m().addFolder });
     return typeof dir === "string" ? dir : undefined;

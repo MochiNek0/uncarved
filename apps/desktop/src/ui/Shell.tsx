@@ -155,6 +155,8 @@ export interface Host {
   updates?: Updates;
   /** 用默认浏览器打开网址（只放行桌面版的发布页和 Node 的下载页）；测试里没有 */
   openUrl?: (url: string) => Promise<void>;
+  /** 用默认浏览器打开对话、Markdown 预览里点的链接（http、https、mailto）；测试里没有，链接照 WebView 的默认 */
+  openLink?: (url: string) => Promise<void>;
 }
 
 export type { Updates } from "../desktop-updates.ts";
@@ -285,6 +287,20 @@ export function Shell(props: { app: App; host: Host }) {
   };
   window.addEventListener("keydown", onKey);
   onCleanup(() => window.removeEventListener("keydown", onKey));
+
+  // Markdown 里的链接（对话、预览）：WebView 里 target=_blank 什么也不做，交给系统浏览器；别的写法（相对路径、#锚点）不跳走窗口
+  const openLink = props.host.openLink;
+  if (openLink) {
+    const onLink = (e: MouseEvent) => {
+      if (e.defaultPrevented || e.button !== 0 || !(e.target instanceof Element)) return;
+      const link = e.target.closest<HTMLAnchorElement>("a[href]");
+      if (!link?.closest(".md")) return;
+      e.preventDefault();
+      if (/^(https?:|mailto:)/i.test(link.href)) openLink(link.href).catch((err) => console.warn(`cannot open ${link.href}`, err));
+    };
+    window.addEventListener("click", onLink);
+    onCleanup(() => window.removeEventListener("click", onLink));
+  }
 
   return (
     <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""} ${drawerMode() ? "side-drawer" : ""} panel-${layout().mode} ${changes.shown() ? "panel-open" : ""} ${switching() ? "panel-switching" : ""}`} style={{ "--side-w": `${prefs.sidebarWidth()}px` }}>

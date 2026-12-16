@@ -733,6 +733,37 @@ fn open_url(url: String) -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| format!("cannot open {url}: {e}"))
 }
 
+/// 对话和 Markdown 预览里的链接能打开的：http、https 和 mailto，整个网址里没有空白和控制字符
+fn is_web_link(url: &str) -> bool {
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    let scheme = ["https://", "http://", "mailto:"].iter().find(|s| lower.starts_with(**s));
+    scheme.is_some_and(|s| url.len() > s.len() && url.len() <= 8192)
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// 用默认浏览器（mailto 是默认邮件程序）打开对话里点的链接；WebView 里 target=_blank 什么也不做
+#[tauri::command]
+fn open_link(url: String) -> Result<(), String> {
+    if !is_web_link(&url) {
+        return Err(format!("not a web link: {url}"));
+    }
+    let mut cmd = if cfg!(windows) {
+        // 不用 explorer：它把参数里的逗号当分隔符，带逗号的网址会被截断
+        let mut c = Command::new("rundll32.exe");
+        c.arg("url.dll,FileProtocolHandler").arg(&url);
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        c.arg(&url);
+        c
+    } else {
+        let mut c = Command::new("xdg-open");
+        c.arg(&url);
+        c
+    };
+    cmd.spawn().map(|_| ()).map_err(|e| format!("cannot open {url}: {e}"))
+}
+
 /// 附件的图片最大这么大：再大的模型一般也不收，读进窗口还占内存
 const MAX_IMAGE: u64 = 20 * 1024 * 1024;
 
@@ -785,6 +816,7 @@ pub fn run() {
             initial_folder,
             open_file,
             open_url,
+            open_link,
             read_image,
             remote_image::fetch_image,
             preview::preview_root,
@@ -1049,6 +1081,20 @@ mod tests {
         assert!(!is_release_url("https://github.com/MochiNek0/uncarved/releases/tag/x y"));
         assert!(!is_release_url("https://github.com/MochiNek0/uncarved/releases/../../evil"));
         assert!(open_url("file:///etc/passwd".into()).is_err());
+    }
+
+    #[test]
+    fn only_web_links_are_opened_from_the_conversation() {
+        assert!(is_web_link("https://example.com/a,b?q=1&r=2#x"));
+        assert!(is_web_link("HTTP://example.com"));
+        assert!(is_web_link("mailto:someone@example.com"));
+        assert!(!is_web_link("https://"));
+        assert!(!is_web_link("file:///etc/passwd"));
+        assert!(!is_web_link("javascript:alert(1)"));
+        assert!(!is_web_link("C:\\Windows\\System32\\calc.exe"));
+        assert!(!is_web_link("https://example.com/a b"));
+        assert!(!is_web_link("https://example.com/\n--flag"));
+        assert!(open_link("ms-settings:".into()).is_err());
     }
 
     #[test]
