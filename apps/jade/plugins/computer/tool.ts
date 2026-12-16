@@ -2289,7 +2289,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       "Each round trip is expensive, so put steps whose outcome you can predict into one actions list, " +
       `e.g. ${hints.example}; ` +
       "After every step the tool waits until the active window stops changing. After steps that open a window or load a page, " +
-      "add a wait with the longest it may take: it ends as soon as a new window has appeared and settled (a page loading in the same window waits the full time). Take a separate screenshot when you need to see the screen before deciding. " +
+      "add a wait with the longest it may take: it ends as soon as the new window or the changed page has settled (when nothing has changed yet, it waits for a change up to that time). Take a separate screenshot when you need to see the screen before deciding. " +
       "Clicks in a list use the screenshot you are looking at. A click or drag by element number finds that same element again if earlier steps in the list moved it, " +
       "and the list stops before it if it is gone, so several element clicks or drags in one list are safe even when each one changes the page; " +
       "end the list before clicking something not on the screenshot yet; " +
