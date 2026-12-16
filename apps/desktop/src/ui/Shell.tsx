@@ -70,6 +70,8 @@ const m = messages(
     newInFolder: "New session in this folder",
     deleteFolder: "Delete this folder's sessions and remove it from the list",
     deleteSession: "Delete this session",
+    renameSession: "Rename (double-click the title too)",
+    renameHint: "Enter saves · Esc cancels · empty for the automatic title",
     copyId: (id: string) => `Copy the session ID (${id})`,
     idCopied: "Session ID copied",
     closeSession: "Close (it can be resumed)",
@@ -121,6 +123,8 @@ const m = messages(
     newInFolder: "在这个文件夹里新建会话",
     deleteFolder: "删除这个文件夹的会话，并把它从列表中移除",
     deleteSession: "删除这个会话",
+    renameSession: "重命名（也可以双击标题）",
+    renameHint: "回车保存 · Esc 取消 · 留空恢复自动标题",
     copyId: (id) => `复制会话 ID（${id}）`,
     idCopied: "已复制会话 ID",
     closeSession: "关闭（之后可以恢复）",
@@ -697,6 +701,44 @@ function Marks(props: { attention?: boolean; busy?: boolean | string }) {
   );
 }
 
+/** 侧栏里改名的输入框：出现时选中全部文字；回车、点到别处交出文字，Esc 交出 undefined */
+function RenameInput(props: { initial: string; placeholder: string; onDone: (value: string | undefined) => void }) {
+  let el!: HTMLInputElement;
+  let done = false;
+  const finish = (value: string | undefined) => {
+    if (done) return;
+    done = true;
+    props.onDone(value);
+  };
+  onMount(() => {
+    el.focus();
+    el.select();
+  });
+  return (
+    <input
+      ref={el}
+      class="session-rename"
+      value={props.initial}
+      placeholder={props.placeholder}
+      title={m().renameHint}
+      maxLength={200}
+      onClick={(e) => e.stopPropagation()}
+      onDblClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter" && !e.isComposing) {
+          e.preventDefault();
+          finish(el.value);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          finish(undefined);
+        }
+      }}
+      onBlur={() => finish(el.value)}
+    />
+  );
+}
+
 function Workspace(props: { app: App; ws: string }) {
   const st = props.app.state;
   const w = () => st.workspaces[props.ws]!;
@@ -710,9 +752,11 @@ function Workspace(props: { app: App; ws: string }) {
     const listed = new Set(w().sessions.map((x) => x.id));
     const fresh = mine()
       .filter((s) => !listed.has(s.id))
-      .map((s) => ({ id: s.id, title: s.title ?? m().newSession, at: undefined as string | undefined }));
-    return [...fresh, ...w().sessions.map((x) => ({ id: x.id, title: x.title, at: x.at }))];
+      .map((s) => ({ id: s.id, title: s.title ?? m().newSession, at: undefined as string | undefined, titledBy: undefined as "user" | "model" | undefined }));
+    return [...fresh, ...w().sessions.map((x) => ({ id: x.id, title: x.title, at: x.at, titledBy: x.titledBy }))];
   });
+  /** 有哪个起着的 jade 能改名（会话索引是全局的，用哪个都行） */
+  const canRename = () => Object.values(st.workspaces).some((x) => x.info?.services.rename);
   /** 正看着的会话：子 Agent 的对话算在打开它的会话上 */
   const viewing = () => {
     const s = st.current ? st.sessions[st.current] : undefined;
@@ -766,18 +810,48 @@ function Workspace(props: { app: App; ws: string }) {
           <For each={rows()}>
             {(r) => {
               const s = () => st.sessions[r.id];
+              const title = () => s()?.title ?? r.title;
+              // 改名：标题换成输入框，回车或点到别处保存，Esc 取消；用户起过名字时框里是它，否则空着（占位文字是现在的标题）
+              const [editing, setEditing] = createSignal(false);
+              const rename = () => {
+                if (canRename()) setEditing(true);
+              };
               return (
                 <div
-                  class={`session ${viewing() === r.id ? "current" : ""} ${s() ? `open ${phaseOf(s()!)}` : ""}`}
-                  title={s() ? phaseTitle(phaseOf(s()!)) : undefined}
-                  onClick={() => void props.app.openSession(props.ws, r.id)}
+                  class={`session ${viewing() === r.id ? "current" : ""} ${s() ? `open ${phaseOf(s()!)}` : ""} ${editing() ? "editing" : ""}`}
+                  title={editing() ? undefined : s() ? phaseTitle(phaseOf(s()!)) : undefined}
+                  onClick={() => {
+                    if (!editing()) void props.app.openSession(props.ws, r.id);
+                  }}
                 >
-                  <span class="session-title">{s()?.title ?? r.title}</span>
+                  <Show when={editing()} fallback={<span class="session-title" onDblClick={(e) => (e.stopPropagation(), rename())}>{title()}</span>}>
+                    <RenameInput
+                      initial={r.titledBy === "user" ? title() : ""}
+                      placeholder={title()}
+                      onDone={(value) => {
+                        setEditing(false);
+                        if (value !== undefined && value.trim() !== (r.titledBy === "user" ? title() : "")) void props.app.renameSession(props.ws, r.id, value);
+                      }}
+                    />
+                  </Show>
+                  <Show when={!editing()}>
                   <Show when={!s()?.attention && !s()?.busy}>
                     <span class="when t-dim">{ago(r.at)}</span>
                   </Show>
                   {/* 在跑：左边的点在闪，不再加转圈 */}
                   <Marks attention={s()?.attention} />
+                  <Show when={canRename()}>
+                    <button
+                      class="icon-button"
+                      title={m().renameSession}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        rename();
+                      }}
+                    >
+                      <I.pencil />
+                    </button>
+                  </Show>
                   <CopyId id={r.id} />
                   <button
                     class="icon-button"
@@ -800,6 +874,7 @@ function Workspace(props: { app: App; ws: string }) {
                     >
                       <I.close />
                     </button>
+                  </Show>
                   </Show>
                 </div>
               );

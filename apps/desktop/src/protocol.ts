@@ -36,7 +36,7 @@ export interface InitializeResult {
   branch?: string;
   model?: ModelInfo;
   mode?: string;
-  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; modes: boolean; undo?: boolean; delete?: boolean; models?: boolean; activity?: boolean; plugins?: boolean; update?: boolean };
+  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; modes: boolean; undo?: boolean; delete?: boolean; rename?: boolean; models?: boolean; activity?: boolean; plugins?: boolean; update?: boolean };
 }
 
 /** update/check：当前 Jade、安装方式和手动查到的新版本 */

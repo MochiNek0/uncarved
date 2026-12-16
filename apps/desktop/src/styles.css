@@ -374,6 +374,19 @@ code {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* 改名：输入框占满标题的位置 */
+.session-rename {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  padding: 1px 4px;
+  margin: -2px 0;
+  outline: none;
+}
 .badge {
   display: inline-flex;
   flex: none;

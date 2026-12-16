@@ -134,7 +134,7 @@ describe("jade --desktop", () => {
     const d = await desktop([]);
     expect(await d.call("session/list")).toEqual({ error: { code: -32002, message: "send initialize first" } });
     const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
-    expect(info).toMatchObject({ protocol: 1, cwd: d.cwd, home: d.home, model: { kind: "scripted", model: "s1", contextWindow: 1000 }, services: { sessions: true, steer: true, withdraw: true, undo: true, update: true } });
+    expect(info).toMatchObject({ protocol: 1, cwd: d.cwd, home: d.home, model: { kind: "scripted", model: "s1", contextWindow: 1000 }, services: { sessions: true, steer: true, withdraw: true, undo: true, rename: true, update: true } });
     expect(typeof info.jade).toBe("string");
     // 仓库里运行的 dev 版不能自动安装；手动安装和启动时的自动检查走同一份核心服务
     expect(await d.call("update/install", { latest: "99.0.0" })).toEqual({ status: "skipped", why: "unsupported" });
@@ -148,6 +148,25 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
     // stdout 上只有协议
     for (const l of d.lines) expect(() => JSON.parse(l)).not.toThrow();
+  }, 60_000);
+
+  test("session/rename names a session in the index; sessions/changed tells the shell", async () => {
+    const d = await desktop([{ say: "one" }]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "first message" });
+    await d.turnEnded(s);
+    // 进索引时就说一声：侧栏不用等这一轮结束
+    expect(d.notes("sessions/changed").map((m) => m.params?.session)).toEqual([s]);
+    expect(await d.call("session/rename", { session: s, title: "  My   session " })).toEqual({});
+    await d.next(() => d.notes("sessions/changed").length === 2);
+    const listed = async () => (await d.call("workspaces/list")).workspaces[0].sessions[0];
+    expect(await listed()).toMatchObject({ id: s, title: "My session", titledBy: "user" });
+    expect(await d.call("session/rename", { session: s })).toMatchObject({ error: { code: -32602 } });
+    await d.call("session/rename", { session: s, title: "" });
+    expect(await listed()).toMatchObject({ id: s, title: "first message" });
+    expect((await listed()).titledBy).toBeUndefined();
+    d.end();
+    expect(await d.exited).toBe(0);
   }, 60_000);
 
   test("a request sent just before stdin closes is still answered before jade exits", async () => {

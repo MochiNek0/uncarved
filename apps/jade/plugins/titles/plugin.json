@@ -1,0 +1,18 @@
+{
+  "id": "jade/titles",
+  "version": "0.1.0",
+  "api": "^1",
+  "entry": "./index.ts",
+  "requires": ["sessions@1", "models@1"],
+  "optional": ["settings@1"],
+  "config": {
+    "enabled": {
+      "default": false,
+      "description": "after the first turn of a session, ask a model for a short title to list it under (in /resume and the desktop sidebar) instead of the start of the first message; one more model request per session; a name given with /rename always wins; the desktop's plugin settings override it"
+    },
+    "model": {
+      "default": "",
+      "description": "the model that writes titles: a name saved with /model or a model of the current service; empty uses the session's model"
+    }
+  }
+}

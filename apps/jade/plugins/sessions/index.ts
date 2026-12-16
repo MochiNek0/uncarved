@@ -1,6 +1,9 @@
-// jade/sessions：/clear、/resume、/rewind、/retry，以及 /resume 用的会话索引。
+// jade/sessions：/clear、/resume、/rewind、/retry、/rename，以及 /resume 和桌面版侧栏用的会话索引。
 // 索引是 $JADE_HOME/state/sessions.jsonl，每行 { id, cwd, title, at }：会话在本进程里第一次收到消息时追加一行。
-// 读的时候按 id 合并：标题取最早的一行，时间取最晚的一行；目录按 cwdKey 比较。
+// 起名字的行是 { id, by: "user" | "model", title, named }：/rename、sessions@1.rename 写 user（空标题表示去掉），
+// 别的插件（jade/titles 让模型总结的）经 sessions@1.rename 的 by: "model" 写 model。名字行没有 at，旧的 jade 读索引时跳过它们。
+// 读的时候按 id 合并：标题是最后一个用户起的名字，没有时最后一个模型起的，再没有时最早一行的（第一条消息的开头）；
+// 时间取最晚的一行（名字行不算，改名不改顺序）；目录按 cwdKey 比较。
 
 import { access, appendFile, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
@@ -9,6 +12,8 @@ import { definePlugin, type Draft } from "@uncarved/jade-api";
 import type { Commands, SessionIndex, SessionSummary } from "@uncarved/jade-api/services";
 
 const TITLE_CHARS = 80;
+/** 起的名字（用户的、模型的）最多这么多字 */
+const NAME_CHARS = 80;
 
 /** 比较目录用的键：绝对路径、去掉末尾的分隔符；Windows 上不分大小写 */
 export function cwdKey(cwd: string): string {
@@ -25,17 +30,30 @@ export async function listAllSessions(file: string): Promise<Map<string, Session
     return new Map();
   }
   const byId = new Map<string, SessionSummary>();
+  /** 起过的名字：每个会话用户的、模型的各取最后一个（用户的可以是空的：去掉了） */
+  const names = new Map<string, { user?: string; model?: string }>();
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
-    let e: SessionSummary;
+    let e: SessionSummary & { by?: unknown };
     try {
       e = JSON.parse(line);
     } catch {
       continue; // 写到一半的行
     }
-    if (typeof e?.id !== "string" || typeof e.cwd !== "string" || typeof e.at !== "string") continue;
+    if (typeof e?.id !== "string") continue;
+    if (e.by === "user" || e.by === "model") {
+      if (typeof e.title === "string") names.set(e.id, { ...names.get(e.id), [e.by]: e.title });
+      continue;
+    }
+    if (typeof e.cwd !== "string" || typeof e.at !== "string") continue;
     const seen = byId.get(e.id);
-    byId.set(e.id, seen ? { ...seen, at: e.at > seen.at ? e.at : seen.at } : e);
+    byId.set(e.id, seen ? { ...seen, at: e.at > seen.at ? e.at : seen.at } : { id: e.id, cwd: e.cwd, title: typeof e.title === "string" ? e.title : "", at: e.at });
+  }
+  for (const [id, n] of names) {
+    const s = byId.get(id);
+    if (!s) continue; // 还没发过消息的会话：发了以后才列出来
+    if (n.user) byId.set(id, { ...s, title: n.user, titledBy: "user" });
+    else if (n.model) byId.set(id, { ...s, title: n.model, titledBy: "model" });
   }
   const byCwd = new Map<string, SessionSummary[]>();
   for (const s of byId.values()) {
@@ -80,8 +98,42 @@ const oneLine = (text: string) => {
   return one.length > TITLE_CHARS ? `${one.slice(0, TITLE_CHARS)}…` : one;
 };
 
+/** 起的名字整理成一行：空白并成一个空格，太长的截断 */
+export function cleanName(title: string): string {
+  const one = title.replace(/\s+/g, " ").trim();
+  return one.length > NAME_CHARS ? `${one.slice(0, NAME_CHARS - 1)}…` : one;
+}
+
 /** 最近打开的会话的输入框（/rewind 把消息放回去）；前端没有输入框时为 undefined */
 let input: Draft | undefined;
+
+/** 标题变了的通知（sessions@1.subscribe） */
+const watchers = new Set<(id: string) => void>();
+const changed = (id: string) => {
+  for (const fn of watchers) {
+    try {
+      fn(id);
+    } catch {
+      // 一个订阅者出错不影响别的
+    }
+  }
+};
+
+/** 索引里追加一个名字行 */
+async function appendName(file: string, id: string, by: "user" | "model", title: string): Promise<void> {
+  await mkdir(path.dirname(file), { recursive: true });
+  await appendFile(file, `${JSON.stringify({ id, by, title, named: new Date().toISOString() })}\n`);
+  changed(id);
+}
+
+/** 索引里这个会话的条目（不管在哪个目录） */
+async function summaryOf(file: string, id: string): Promise<SessionSummary | undefined> {
+  for (const group of (await listAllSessions(file)).values()) {
+    const s = group.find((x) => x.id === id);
+    if (s) return s;
+  }
+  return undefined;
+}
 
 export default definePlugin({
   process(ctx) {
@@ -100,8 +152,45 @@ export default definePlugin({
         .map((g) => ({ cwd: g[0]!.cwd, sessions: g }))
         .sort((a, b) => b.sessions[0]!.at.localeCompare(a.sessions[0]!.at));
     };
-    ctx.provide("sessions@1", { list, all } satisfies SessionIndex);
+    const rename = async (id: string, title: string, opts?: { by?: "user" | "model" }) => {
+      if (typeof id !== "string" || !id) throw new Error("rename needs a session id");
+      const name = cleanName(String(title));
+      if (opts?.by === "model") {
+        // 模型起的名字：空的不算；用户起过名字时不写（合并时也盖不过它，只是省一行）
+        if (!name || (await summaryOf(file, id))?.titledBy === "user") return;
+        await appendName(file, id, "model", name);
+        return;
+      }
+      await appendName(file, id, "user", name);
+    };
+    const subscribe = (fn: (id: string) => void) => {
+      watchers.add(fn);
+      return () => void watchers.delete(fn);
+    };
+    ctx.provide("sessions@1", { list, all, rename, subscribe } satisfies SessionIndex);
     const commands = ctx.require<Commands>("commands@1");
+
+    commands.register({
+      name: "rename",
+      args: "[title]",
+      description: "name this session (an empty name goes back to the automatic title)",
+      // 只改索引里的名字，不碰会话
+      instant: true,
+      async run(args, c) {
+        const s = c.sessions.current;
+        if (!s) return "There is no open session.";
+        let title = args.trim();
+        if (!title) {
+          const now = await summaryOf(file, s.id).catch(() => undefined);
+          const typed = await c.ui.input({ title: "Name this session (leave empty for the automatic title)", initial: now?.titledBy === "user" ? now.title : "", placeholder: now?.title ?? "" }, c.signal);
+          if (typed === undefined) return;
+          title = typed;
+        }
+        const name = cleanName(title);
+        await rename(s.id, name);
+        return name ? `Named this session "${name}".` : "This session shows its automatic title again.";
+      },
+    });
 
     commands.register({
       name: "clear",
@@ -209,6 +298,7 @@ export default definePlugin({
         const entry: SessionSummary = { id: ctx.session.id, cwd: path.resolve(ctx.cwd), title, at: new Date().toISOString() };
         await mkdir(path.dirname(file), { recursive: true });
         await appendFile(file, `${JSON.stringify(entry)}\n`);
+        changed(ctx.session.id);
       },
     });
   },

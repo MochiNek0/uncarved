@@ -182,6 +182,13 @@ test("a message runs through the window's state: the approval is a dialog, the w
   // 一轮结束后侧栏的列表有了它
   await until(() => w().sessions.some((x) => x.id === id), "the session in the list");
   expect(w().sessions.find((x) => x.id === id)?.title).toBe("write it");
+  // 侧栏里改名：列表和开着的会话都换成新名字；清空回到第一条消息
+  await app.renameSession(ws, id, "  Named   here ");
+  expect(w().sessions.find((x) => x.id === id)).toMatchObject({ title: "Named here", titledBy: "user" });
+  expect(s().title).toBe("Named here");
+  await app.renameSession(ws, id, "");
+  expect(w().sessions.find((x) => x.id === id)?.title).toBe("write it");
+  expect(s().title).toBe("write it");
 
   // 点改了的文件：右侧审阅取它这一轮的 diff
   const turn = items()[3]!.id;

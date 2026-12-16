@@ -272,6 +272,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         void navigator.clipboard?.writeText((params as { text: string }).text).catch(() => {});
         return undefined;
       }
+      // 会话进了索引、改了名、模型起了名（索引是全局的，哪个 jade 发的都一样）：侧栏重新取
+      if (method === "sessions/changed") {
+        soonRefresh();
+        return undefined;
+      }
       const sid = (params as { session?: unknown } | undefined)?.session;
       if (typeof sid === "string" && SESSION_NOTICES.has(method) && !state.sessions[sid]) {
         hold(sid, ws, method, params);
@@ -518,6 +523,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
             const key = keyOf(w.cwd);
             seen.add(key);
             Object.assign(a.workspaces[key]!, { sessions: w.sessions, more: w.more });
+            // 开着的会话的标题跟着索引（改了名、模型起了名）
+            for (const x of w.sessions) {
+              const open = a.sessions[x.id];
+              if (open && open.title !== x.title) open.title = x.title;
+            }
           }
           // 索引里没有了的（会话都被清理了）：用户加的和用户目录留着，其余的去掉
           for (const [key, w] of Object.entries(a.workspaces)) {
@@ -532,6 +542,42 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       // 侧栏照旧
     }
     setState("listing", false);
+  }
+
+  /** 一下子来几个 sessions/changed（进索引、起名）时只取一次 */
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  function soonRefresh() {
+    if (refreshTimer) return;
+    refreshTimer = setTimeout(() => {
+      refreshTimer = undefined;
+      void refreshList();
+    }, 100);
+  }
+
+  /** 侧栏里给会话改名：空的回到自动的标题。改名记在全局的会话索引里，用哪个起着的 jade 都行 */
+  async function renameSession(ws: string, id: string, title: string) {
+    const name = title.replace(/\s+/g, " ").trim();
+    const before = state.sessions[id]?.title;
+    // 先显示新名字，不等 jade；失败时放回去
+    if (name) update((a) => {
+      const s = a.sessions[id];
+      if (s) s.title = name;
+      const row = a.workspaces[ws]?.sessions.find((x) => x.id === id);
+      if (row) Object.assign(row, { title: name, titledBy: "user" });
+    });
+    try {
+      const running = [...conns].find(([k]) => state.workspaces[k]?.info?.services.rename);
+      const c = running?.[1] ?? (await connect(ws));
+      if (!c) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
+      await c.request("session/rename", { session: id, title: name });
+    } catch (e) {
+      update((a) => {
+        const s = a.sessions[id];
+        if (s) s.title = before;
+      });
+      failed(e);
+    }
+    await refreshList();
   }
 
   /** 侧栏一个工作区的"更多"：它多列一些 */
@@ -1257,6 +1303,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     addFolder,
     removeFolder,
     deleteSession,
+    renameSession,
     deleteFolder,
     select,
     showOverview,

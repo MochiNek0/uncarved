@@ -1,4 +1,4 @@
-// jade/sessions 的会话索引：按 id 合并、按目录分组、目录比较不受写法影响。
+// jade/sessions 的会话索引：按 id 合并、按目录分组、目录比较不受写法影响；用户、模型起的名字。
 
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -61,4 +61,33 @@ test("lines without a time are skipped instead of breaking the sort", async () =
     { id: "3", cwd: a, title: "ok too", at: "2026-01-02T00:00:00Z" },
   ]);
   expect((await listSessions(file, a)).map((s) => s.id)).toEqual(["3", "1"]);
+});
+
+test("names: the last name the user gave wins, then the last one a model gave; naming does not move a session", async () => {
+  const file = await index([
+    // 名字行可以在会话进索引之前（还没发消息时改的名）
+    { id: "1", by: "user", title: "early name", named: "2026-01-01T00:00:00Z" },
+    { id: "1", cwd: a, title: "first message", at: "2026-01-02T00:00:00Z" },
+    { id: "2", cwd: a, title: "second message", at: "2026-01-03T00:00:00Z" },
+    { id: "2", by: "model", title: "Model title", named: "2026-01-04T00:00:00Z" },
+    { id: "3", cwd: a, title: "third message", at: "2026-01-01T00:00:00Z" },
+    { id: "3", by: "model", title: "Model title 3", named: "2026-01-05T00:00:00Z" },
+    { id: "3", by: "user", title: "Mine", named: "2026-01-06T00:00:00Z" },
+    { id: "3", by: "model", title: "Later model title", named: "2026-01-07T00:00:00Z" },
+    // 去掉用户的名字：回到模型的
+    { id: "2", by: "user", title: "named then cleared", named: "2026-01-08T00:00:00Z" },
+    { id: "2", by: "user", title: "", named: "2026-01-09T00:00:00Z" },
+    // 没进索引的会话只有名字：不列出来
+    { id: "4", by: "user", title: "never sent", named: "2026-01-09T00:00:00Z" },
+  ]);
+  expect((await listSessions(file, a)).map((s) => [s.id, s.title, s.titledBy, s.at])).toEqual([
+    ["2", "Model title", "model", "2026-01-03T00:00:00Z"],
+    ["1", "early name", "user", "2026-01-02T00:00:00Z"],
+    ["3", "Mine", "user", "2026-01-01T00:00:00Z"],
+  ]);
+});
+
+test("a session without a name has no titledBy", async () => {
+  const file = await index([{ id: "1", cwd: a, title: "plain", at: "2026-01-01T00:00:00Z" }]);
+  expect(await listSessions(file, a)).toEqual([{ id: "1", cwd: a, title: "plain", at: "2026-01-01T00:00:00Z" }]);
 });

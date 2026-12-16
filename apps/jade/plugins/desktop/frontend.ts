@@ -768,7 +768,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           ...(branch ? { branch } : {}),
           ...(current ? { model: modelInfo(current) } : {}),
           ...(modes ? { mode: modes.current() } : {}),
-          services: { sessions: index !== undefined, steer: true, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined && opts.sessions.canDelete?.() !== false, models: models?.saveService !== undefined, activity: true, plugins: services.jade !== undefined, update: true },
+          services: { sessions: index !== undefined, steer: true, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined && opts.sessions.canDelete?.() !== false, rename: index?.rename !== undefined, models: models?.saveService !== undefined, activity: true, plugins: services.jade !== undefined, update: true },
         };
       }
 
@@ -837,6 +837,13 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const deleted = new Set((await opts.sessions.delete(ids as string[])).map((x) => x.toLowerCase()));
         // 返回调用方给的写法；删不掉的（还开着）单列
         return { deleted: (ids as string[]).filter((x) => deleted.has(x.toLowerCase())), kept: (ids as string[]).filter((x) => !deleted.has(x.toLowerCase())) };
+      }
+      // 侧栏里给会话改名：空的标题回到自动的（模型起的或第一条消息的开头）
+      case "session/rename": {
+        if (!index?.rename) throw new RpcFailure(NOT_FOUND, "session/rename needs the jade/sessions plugin, which is not enabled");
+        if (typeof p.title !== "string") throw new RpcFailure(BAD_PARAMS, '"title" must be a string');
+        await index.rename(str(p, "session"), p.title);
+        return {};
       }
       case "session/list": {
         if (!index) throw new RpcFailure(NOT_FOUND, "session/list needs the jade/sessions plugin, which is not enabled");
@@ -1127,6 +1134,8 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     }
   });
   const offMode = modes?.subscribe((mode) => rpc.notify("mode", { mode }));
+  // 会话进了索引、改了名、模型起了名：外壳重新取侧栏的列表
+  const offIndex = index?.subscribe?.((id) => rpc.notify("sessions/changed", { session: id }));
 
   let interrupted = false;
   const ended = new Promise<void>((resolve) => {
@@ -1152,6 +1161,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     ui.detach();
     offModel?.();
     offMode?.();
+    offIndex?.();
     children.onOpen = children.onClose = undefined;
     for (const id of [...watches.keys()]) unwatch(id);
     for (const tab of [...tabs.values()]) await closeTab(tab).catch(() => {});
