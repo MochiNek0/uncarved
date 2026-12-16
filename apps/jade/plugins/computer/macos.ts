@@ -1037,9 +1037,9 @@ func run(_ line: String) throws -> String {
   case "elements": return try elements(i(1))
   case "texts": return try texts(i(1))
   case "window":
-    // 前台窗口的范围（点）：OK 左 上 右 下，没有时只有 OK
+    // 前台窗口的范围（点）：OK 左 上 右 下 [o]（o：是 jade 自己的窗口），没有时只有 OK
     guard let r = frontWindow()?.rect else { return "OK" }
-    return "OK \(Int(r.minX)) \(Int(r.minY)) \(Int(r.maxX)) \(Int(r.maxY))"
+    return "OK \(Int(r.minX)) \(Int(r.minY)) \(Int(r.maxX)) \(Int(r.maxY))\(isOwn(frontPid()) ? " o" : "")"
   case "settle": return settle(i(1), i(2), a.count > 3 && a[3] == "1", a.count > 4 ? Int64(a[4]) ?? 0 : 0)
   case "fg": return "OK \(frontWindow()?.id ?? 0)"
   case "title": return "OK \(b64(title(), 512))"

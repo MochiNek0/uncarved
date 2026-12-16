@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, hitNote, HIDDEN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
+import { blind, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
 import { ESC_TWICE_MS, StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
 import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
 import { CSHARP, virtualKey, windowsDriver } from "../plugins/computer/windows.ts";
@@ -17,7 +17,7 @@ import { MACOS_SOURCE, macosDriver } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; stopAtCheck?: number; stopHow?: "esc"; resume?: boolean; frames?: boolean; media?: Media[]; sound?: Sound };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect & { own?: true }; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; stopAtCheck?: number; stopHow?: "esc"; resume?: boolean; frames?: boolean; media?: Media[]; sound?: Sound };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -682,6 +682,27 @@ describe("computer tool", () => {
     expect(r.isError).toBe(true);
     expect(firstText(r)).toContain("The user stopped computer use (pressed Esc twice). Done before that: typed");
     expect(firstText(r)).toContain("Do not use this tool again unless the user asks");
+  });
+
+  test("jade's own window in front is not read: no controls, no text, no OCR, and the model is told to switch", async () => {
+    const ocr: OcrLine[] = [{ text: "PS C:\\> jade", x: 10, y: 10, width: 200, height: 20 }];
+    const { calls, run } = setup({ window: { x: 0, y: 0, width: 2560, height: 1440, own: true }, elements: FORM, texts: ["prompt"], ocr });
+    const r = await run({ action: "screenshot" });
+    const all = allText(r);
+    expect(all).toContain(OWN_NOTE);
+    expect(all).not.toContain("Submit");
+    expect(all).not.toContain("prompt");
+    expect(calls).not.toContain("ocr");
+    // 别的窗口照常读
+    const other = setup({ window: { x: 0, y: 0, width: 2560, height: 1440 }, elements: FORM });
+    const r2 = await other.run({ action: "screenshot" });
+    expect(allText(r2)).toContain("Submit");
+    expect(allText(r2)).not.toContain(OWN_NOTE);
+  });
+
+  test("the Windows and macOS helpers mark jade's own window in the window reply", () => {
+    expect(CSHARP).toContain('(Showing(h, true) ? "" : " h") + (Own(h) ? " o" : "")');
+    expect(MACOS_SOURCE).toContain('(isOwn(frontPid()) ? " o" : "")');
   });
 
   test("handing over a task clears an earlier Esc-twice stop before looking", async () => {

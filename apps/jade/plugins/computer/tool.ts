@@ -394,7 +394,7 @@ interface Point {
 /** 最近一次截图，连同那时前台窗口的标题和控件 */
 /** ocr：列表里有从屏幕上读的字，system 是系统的 OCR 读的，model 是模型看图读的 */
 /** labeled：编号画在了截图上 */
-export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect & { hidden?: true }; labeled?: true; full?: true };
+export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect & { hidden?: true; own?: true }; labeled?: true; full?: true };
 
 /**
  * 前台窗口在截图里的范围（截图坐标，裁到截图以内）；窗口差不多铺满截图（最大化，只空出任务栏）或者不知道时 undefined。
@@ -412,11 +412,20 @@ export function windowInShot(l: Pick<Look, "window" | "width" | "height" | "shot
 
 /** 列表开头一句：窗口只占截图的这一块 */
 export function windowNote(l: Look): string | undefined {
+  if (l.window?.own) return OWN_NOTE;
   // 前台窗口画面上没有了（藏到了托盘、透明、被挡住）：截图上是别的窗口和桌面，列表里它的控件点下去点的是别的东西
   if (l.window?.hidden) return HIDDEN_NOTE;
   const r = windowInShot(l);
   return r && `The active window covers only (${r.x1}, ${r.y1})–(${r.x2}, ${r.y2}) of the screenshot; points outside that are on other windows.`;
 }
+
+/**
+ * 前台是 jade 自己的窗口（跑 jade 的终端、编辑器）：它的控件和文字不读、不请模型读（2026-12-16 的计时里，交任务时读终端的字
+ * 平均要 36–44 s，常常读满读字的超时），点它、在里面打字本来也被拒。告诉模型先换到任务要的窗口
+ */
+export const OWN_NOTE =
+  "The active window is the terminal or editor that jade itself runs in: its controls and text are not read, and clicking or typing in it is refused. " +
+  "Switch to the window the task needs first: a window step with a number from the open windows list, or open the app.";
 
 export const HIDDEN_NOTE =
   "The active window does not show on screen (the program may have hidden itself, for example to the notification area, or something covers it): " +
@@ -1722,10 +1731,19 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     // 驱动给满了 MAX_ELEMENTS 个：窗口里多半还有没列出来的，告诉模型（驱动不报有没有截掉，满了就当截掉了）
     let full = false;
     const started = Date.now();
+    let window: (Rect & { hidden?: true; own?: true }) | undefined;
     for (;;) {
       screen = await d.screenshot(MAX_SIDE, signal, JPEG_QUALITY, mark);
       elements = [];
       full = false;
+      try {
+        window = d.window ? await d.window(signal) : undefined;
+      } catch (err) {
+        if (err instanceof StoppedError) throw err;
+        signal.throwIfAborted();
+      }
+      // jade 自己的窗口：控件、文字、OCR 都不读（OWN_NOTE）
+      if (window?.own) break;
       try {
         title = (await d.title(signal)).trim() || undefined;
         elements = await d.elements(MAX_ELEMENTS, signal);
@@ -1741,14 +1759,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     }
     let texts: string[] = [];
     let ocr: Look["ocr"];
-    let window: Rect | undefined;
-    try {
-      window = d.window ? await d.window(signal) : undefined;
-    } catch (err) {
-      if (err instanceof StoppedError) throw err;
-      signal.throwIfAborted();
-    }
-    try {
+    if (!window?.own) try {
       // 驱动多读一些，fitText 再把每行截短放进 MAX_TEXT_CHARS
       if (d.texts) texts = fitText(visibleText(await d.texts(MAX_TEXT_CHARS * 4, signal), elements), MAX_TEXT_CHARS);
       // UI Automation 在这个窗口里读不到东西（微信 4.x、游戏）：用 OCR 从屏幕上读字，每行作为 text 加进列表，按编号点

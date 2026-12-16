@@ -1922,7 +1922,7 @@ public static class JadeComputer {
       if (h == IntPtr.Zero) return "OK";
       if (IsWindowVisible(h) && !Own(h)) Seen(h);
       if (DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RECT))) != 0 && !GetWindowRect(h, out r)) return "OK";
-      return "OK " + r.Left + " " + r.Top + " " + r.Right + " " + r.Bottom + (Showing(h, true) ? "" : " h");
+      return "OK " + r.Left + " " + r.Top + " " + r.Right + " " + r.Bottom + (Showing(h, true) ? "" : " h") + (Own(h) ? " o" : "");
     }
     if (a[0] == "windows") return Windows();
     // 松开按住的键：不看急停（急停时更要松开），也不看前台是谁（按住时换了前台窗口，也要松开）

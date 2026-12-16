@@ -266,7 +266,7 @@ export interface Driver {
    * 前台窗口看得见的范围（不含 Windows 10 起窗口四周看不见的拖动边框），按虚拟桌面的物理像素；没有前台窗口时 undefined。
    * 窗口没铺满屏幕时告诉模型它在截图里的哪一块，免得按截图估的坐标点到窗口外面。三个驱动都有（macOS 按点，Linux 含窗口管理器的边框、不含 GTK 窗口的阴影）
    */
-  window?(signal: AbortSignal): Promise<(Rect & { hidden?: true }) | undefined>;
+  window?(signal: AbortSignal): Promise<(Rect & { hidden?: true; own?: true }) | undefined>;
   /**
    * 这一点上是网页的 <select> 时直接选上名字是 option 的那项（Chrome 的下拉弹出框不在网页里，点开了也读不到选项）：
    * handled 为 false 时不是 <select>，照常点开再找；error 是找不到这一项。只有接上浏览器扩展时有（browser.ts）
@@ -493,7 +493,7 @@ const PASTE_MS = 1_500;
  *   fg                       → OK 前台窗口的编号
  *   title                    → OK base64
  *   windows                  → OK 窗口 窗口 ...，每个是 句柄,标记,base64(程序),base64(标题)；标记里 m 最小化、a 前台、h 看不见（只有 HelperOptions.windows 时才发）
- *   window                   → OK 左 上 右 下 [h]（h：前台窗口在屏幕上看不见），没有前台窗口时 OK
+ *   window                   → OK 左 上 右 下 [h] [o]（h：前台窗口在屏幕上看不见；o：是 jade 自己的窗口，跑 jade 的终端、编辑器），没有前台窗口时 OK
  *   activate 句柄            → OK，换不过去时 ERR（同上）
  *   click x y 按钮 次数 [按住毫秒] / move x y / drag x1 y1 x2 y2 按钮 / scroll x y 格数 → OK
  *   scrollto x y top|bottom  → OK 百分比
@@ -727,11 +727,12 @@ export function helperDriver(opts: HelperOptions): Driver {
     ...(opts.window
       ? {
           async window(signal: AbortSignal) {
-            // OK 左 上 右 下 [h]；没有前台窗口时只有 OK
+            // OK 左 上 右 下 [h] [o]；没有前台窗口时只有 OK
             const parts = (await run("window", signal)).split(" ").slice(1);
             const [l, t, r, b] = parts.slice(0, 4).map(Number);
             if (l === undefined || t === undefined || r === undefined || b === undefined || r <= l || b <= t) return undefined;
-            return { x: l, y: t, width: r - l, height: b - t, ...(parts[4] === "h" ? { hidden: true as const } : {}) };
+            const flags = parts.slice(4);
+            return { x: l, y: t, width: r - l, height: b - t, ...(flags.includes("h") ? { hidden: true as const } : {}), ...(flags.includes("o") ? { own: true as const } : {}) };
           },
         }
       : {}),
