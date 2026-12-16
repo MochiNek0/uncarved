@@ -60,6 +60,25 @@ describe("jade/cost", () => {
     expect(times.every((t) => t instanceof Date && !Number.isNaN(t.getTime()))).toBe(true);
   });
 
+  test("a sub-agent on another model is priced at that model, in the status bar and in /cost", async () => {
+    const { host, shared, send } = await scriptedHost({
+      config: { "jade/task": { model: "cheap" }, "jade/cost": { prices: { s1: { input: 10, output: 10 }, cheap: { input: 1, output: 1 } } }, "jade/compact": { thresholdTokens: "1m" } },
+    });
+    const c: CommandContext = { signal: new AbortController().signal, ui: host.service<UI>("ui@1")!, sessions: host.sessions, print: () => {} };
+    const cost = () => host.service<Commands>("commands@1")!.get("cost")!.command.run("", c);
+    const s = await host.sessions.open();
+    shared.script.push(
+      use("u1", "task", { description: "look", prompt: "look around" }),
+      // 子 Agent 的回复来自配置的 cheap
+      { ...say("report", { inputTokens: 1_000_000, outputTokens: 0 }), model: "cheap" },
+      say("done", { inputTokens: 100_000, outputTokens: 0 }),
+    );
+    await send(s, "go");
+    // 主会话：10 万 × $10 = $1（task 那次回复没有用量）；子 Agent：100 万 × $1 = $1。原来子 Agent 按 s1 算是 $10
+    expect(s.state.derived["jade/cost/spent"]).toEqual({ USD: expect.closeTo(2, 6) });
+    expect(await cost()).toBe("cheap: 1.00M in, 0 out · $1.00\ns1: 100.0k in, 0 out · $1.00\nTotal: $2.00");
+  });
+
   test("different currencies are added up separately", () => {
     expect(money({ USD: 0.12, CNY: 0.8 })).toBe("$0.12 + ¥0.80");
     expect(money({ EUR: 1 })).toBe("1.00 EUR");

@@ -10,7 +10,7 @@ import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promi
 import path from "node:path";
 import { createInterface } from "node:readline";
 import type { Cost, Price } from "@uncarved/jade-api/services";
-import { addUsage, costOf, currencyOf, PLUGIN_REQUEST, usageIn } from "@uncarved/jade-api/usage";
+import { addUsage, costOf, currencyOf, PLUGIN_REQUEST, usagesIn } from "@uncarved/jade-api/usage";
 import type { Usage } from "uncarved";
 
 /** 用量合在一起的时段：半小时 */
@@ -178,13 +178,14 @@ async function countLog(file: string): Promise<Counts> {
         else bump(e.data?.reason === "end" ? counts.turns : counts.interrupted, day);
         continue;
       }
-      const used = usageIn(e);
-      if (!used) continue;
-      const slot = Math.floor(at.getTime() / SLOT_MS) * SLOT_MS;
-      const key = `${slot} ${used.model}`;
-      let s = slots.get(key);
-      if (!s) slots.set(key, (s = { at: slot, model: used.model, usage: {} }));
-      addUsage(s.usage, used.usage);
+      // 子 Agent 的用量按它自己用的模型分开（usagesIn），各按各的单价
+      for (const used of usagesIn(e)) {
+        const slot = Math.floor(at.getTime() / SLOT_MS) * SLOT_MS;
+        const key = `${slot} ${used.model}`;
+        let s = slots.get(key);
+        if (!s) slots.set(key, (s = { at: slot, model: used.model, usage: {} }));
+        addUsage(s.usage, used.usage);
+      }
     }
   } finally {
     lines.close();

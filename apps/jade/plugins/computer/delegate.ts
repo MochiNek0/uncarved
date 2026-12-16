@@ -8,6 +8,7 @@
 
 import type { Block, ChildRef, EventDataMap, Message, SessionRef, Tool, ToolResult, Usage } from "uncarved";
 import type { ChildSession } from "@uncarved/jade-api";
+import { PLUGIN_REQUEST, usageTally } from "@uncarved/jade-api/usage";
 import { HINTS, type Platform } from "./platform.ts";
 import { KEEP_READS, realtimeOf } from "./tool.ts";
 
@@ -52,8 +53,8 @@ export interface Control {
   wrapUp: boolean;
   /** 截图并读控件，作为任务的一部分交给子会话（index.ts 在子会话的 session() 里接上 computer 工具的 firstLook） */
   firstLook?: (signal: AbortSignal) => Promise<Block[]>;
-  /** 子会话的日志之外用掉的（computer 工具请模型看图读字），算进子会话的用量 */
-  addUsage?: (usage: Usage) => void;
+  /** 子会话的日志之外用掉的（computer 工具请模型看图读字），算进子会话的用量；model 是用的模型（不知道时不写） */
+  addUsage?: (usage: Usage, model?: string) => void;
 }
 
 /** 本轮（最近一条用户输入之后）模型已经回复了几次 */
@@ -183,7 +184,7 @@ export interface UseComputerOptions {
   /** 交任务时附的 howToWork 按哪个系统写（默认 Windows） */
   platform?: Platform;
   /** 跑完时子会话的用量，记进父会话（index.ts 在 tool.after 里记成事件） */
-  usage?(toolUseId: string, usage: Usage): void;
+  usage?(toolUseId: string, usage: Usage, byModel: Record<string, Usage>): void;
 }
 
 /** 带给下一个子会话的前情最多这么多个字符（约 1k token），超出时去掉最早的 */
@@ -321,10 +322,9 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
       if (opts.available && !opts.available()) {
         return { content: "use_computer is not available: the current model cannot see images (JADE_VISION is off).", isError: true };
       }
-      const used: Required<Usage> = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
-      const addUsage = (u: Usage) => {
-        for (const k of Object.keys(used) as (keyof Usage)[]) used[k] += u[k] ?? 0;
-      };
+      // 按模型分开记：子会话、看图读字可以用另一个模型（配置 model、readModel），算钱时按各自的单价
+      const used = usageTally();
+      const addUsage = (u: Usage, model?: string) => used.add(model || PLUGIN_REQUEST, u);
       const reused = live;
       live = undefined;
       let child: ChildSession;
@@ -351,8 +351,7 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
         const e = n.event;
         if (e.type === "model.requested") ctx.progress({ kind: "computer-model" } satisfies ComputerProgress);
         else if (e.type === "model.responded") {
-          const u = (e.data as EventDataMap["model.responded"]).usage;
-          for (const k of Object.keys(used) as (keyof Usage)[]) used[k] += u?.[k] ?? 0;
+          used.add(e.origin.by === "model" ? e.origin.model : PLUGIN_REQUEST, (e.data as EventDataMap["model.responded"]).usage);
         } else if (e.type === "tool.decided") {
           const d = e.data as EventDataMap["tool.decided"];
           ctx.progress({ kind: "computer-step", input: d.input, decision: d.decision } satisfies ComputerProgress);
@@ -410,7 +409,7 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
           earlier.push(...done, ...now);
           ref = await child.close().catch(() => undefined);
         }
-        opts.usage?.(ctx.toolUseId, used);
+        opts.usage?.(ctx.toolUseId, used.total, used.byModel);
       }
       if (ctx.signal.aborted) throw failure ?? ctx.signal.reason;
       const linked = ref ? { child: ref } : {};

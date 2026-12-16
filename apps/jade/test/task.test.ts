@@ -174,6 +174,27 @@ describe("jade/task", () => {
     expect(env(1)).toBe(env(0)!);
   });
 
+  test("interrupting the turn while a sub-agent runs still logs what it has used, and it is priced", async () => {
+    const { host, shared, send } = await scriptedHost({ config: { "jade/cost": { prices: { s1: { input: 1, output: 1 } } } } });
+    shared.script.push(
+      use("u1", "task", { description: "look", prompt: "list the root" }),
+      // 子 Agent 的第一次回复有用量；它要用工具时用户按了中断
+      { ...use("c1", "list_dir", { path: "." }), usage: { inputTokens: 1_000_000, outputTokens: 0 } },
+      say("never seen"),
+    );
+    const s = await host.sessions.open();
+    s.subscribe((n: RuntimeNotice) => {
+      if (n.type === "tool-progress" && (n.update as { kind?: string }).kind === "task-tool") s.abort(new Error("interrupted by user"));
+    });
+    await send(s, "go");
+    const history = await s.history();
+    expect(history.findLast((e) => e.type === "turn.ended")?.data).toMatchObject({ reason: "aborted" });
+    const logged = history.filter((e) => e.type === "jade/task/subagent").map((e) => e.data);
+    expect(logged).toEqual([{ toolUseId: "u1", usage: { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }, byModel: { s1: { inputTokens: 1_000_000, outputTokens: 0 } } }]);
+    // 状态栏的合计记进了日志（不用等下一轮），恢复会话后也还在
+    expect(s.state.derived["jade/cost/spent"]).toEqual({ USD: expect.closeTo(1, 6) });
+  });
+
   test("the sub-agent's token usage is logged in the session, so the status bar can count it", async () => {
     const { host, shared, send } = await scriptedHost();
     shared.script.push(
@@ -185,7 +206,10 @@ describe("jade/task", () => {
     const s = await host.sessions.open();
     await send(s, "go");
     const logged = (await s.history()).filter((e) => e.type === "jade/task/subagent").map((e) => e.data);
-    expect(logged).toEqual([{ toolUseId: "u1", usage: { inputTokens: 300, outputTokens: 30, cacheReadTokens: 50, cacheWriteTokens: 0 } }]);
+    // 按模型分开的也记下：子 Agent 可以用另一个模型，算钱时按它自己的
+    expect(logged).toEqual([
+      { toolUseId: "u1", usage: { inputTokens: 300, outputTokens: 30, cacheReadTokens: 50, cacheWriteTokens: 0 }, byModel: { s1: { inputTokens: 300, outputTokens: 30, cacheReadTokens: 50 } } },
+    ]);
   });
 
   test("a sub-agent that runs out of steps is asked for its report", async () => {

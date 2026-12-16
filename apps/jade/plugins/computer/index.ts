@@ -337,7 +337,8 @@ export default definePlugin({
               },
               { signal, ...(readModel ? { model: readModel } : {}) },
             );
-            if (res.usage) control.addUsage?.(res.usage);
+            // 按回复它的模型算钱（同主会话的回复）
+            if (res.usage) control.addUsage?.(res.usage, res.model);
             return res.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("");
           }
         : undefined;
@@ -382,7 +383,7 @@ export default definePlugin({
 
     if (!ctx.session.canSpawn) return;
     /** 跑完、还没记进日志的子会话用量，按 use_computer 调用的 toolUseId */
-    const usage = new Map<string, Usage>();
+    const usage = new Map<string, { usage: Usage; byModel: Record<string, Usage> }>();
     const useComputer = useComputerTool({
         available,
         platform,
@@ -400,7 +401,7 @@ export default definePlugin({
             opening.delete(ref.eventId);
           }
         },
-        usage: (id, u) => void usage.set(id, u),
+        usage: (id, u, byModel) => void usage.set(id, { usage: u, byModel }),
     });
     // 只有一块屏幕：别的会话、别的 jade 在用时排队等（lock.ts），等太久报错给模型
     const home = ctx.home;
@@ -436,15 +437,19 @@ export default definePlugin({
         const u = usage.get(outcome.call.toolUseId);
         if (!u) return undefined;
         usage.delete(outcome.call.toolUseId);
-        await hook.emit("subagent", { toolUseId: outcome.call.toolUseId, usage: u });
+        // 同 jade/task：合计加上按模型分的
+        await hook.emit("subagent", { toolUseId: outcome.call.toolUseId, usage: u.usage, byModel: u.byModel });
         return undefined;
       },
     });
-    ctx.kernel.hook({ kind: "observe", point: "event", fn: (e) => {
+    ctx.kernel.hook({ kind: "observe", point: "event", fn: async (e, hook) => {
         if (e.type !== "turn.ended") return;
-        usage.clear();
         // 前面子会话的前情只带给同一轮里的下一个：下一轮是用户的新请求，屏幕也可能变了
         useComputer.newTurn();
+        // 同 jade/task：被中断的调用不经过 tool.after，还没记的用量在一轮结束时记上（宽限期之后才到的下一轮结束时记）
+        const left = [...usage];
+        usage.clear();
+        for (const [toolUseId, u] of left) await hook.emit("subagent", { toolUseId, usage: u.usage, byModel: u.byModel });
       },
     });
     ctx.kernel.hook({

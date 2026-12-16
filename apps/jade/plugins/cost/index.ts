@@ -10,12 +10,12 @@
 //
 // 每个回复按它的时间（事件的 at）取单价，所以峰谷价按请求发生的时段算。不同货币分开合计，不换算。
 // 没有单价的模型只计 token，不计钱。用量来自日志：模型的每次回复，以及插件自己发的请求（压缩的总结、auto 模式的审查、子 Agent），
-// 后者不知道用的是哪个模型，按会话当前的模型算。状态栏的合计每轮结束时记进 derived，恢复会话后接着算；/cost 每次从整份日志重算。
+// 后者不知道用的是哪个模型，按会话当前的模型算；子 Agent 的用量带着按模型分的（byModel），按它自己用的模型算。状态栏的合计每轮结束时记进 derived，恢复会话后接着算；/cost 每次从整份日志重算。
 
 import type { Usage } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
 import type { Commands, Cost, Models, Price } from "@uncarved/jade-api/services";
-import { addUsage, costOf, currencyOf, money, PLUGIN_REQUEST, usageIn } from "@uncarved/jade-api/usage";
+import { addUsage, costOf, currencyOf, money, PLUGIN_REQUEST, usagesIn } from "@uncarved/jade-api/usage";
 import { cacheReport, prefixWatcher } from "./cache.ts";
 
 export type { Price };
@@ -101,11 +101,11 @@ export default definePlugin({
         const spent: Record<string, Money> = {};
         const history = await s.history();
         for (const e of history) {
-          const u = usageIn(e);
-          if (!u) continue;
-          add(totals, u.model, u.usage);
-          const p = forLogged(u.model, new Date(e.at), s.id);
-          if (p) addMoney((spent[u.model] ??= {}), p, costOf(u.usage, p));
+          for (const u of usagesIn(e)) {
+            add(totals, u.model, u.usage);
+            const p = forLogged(u.model, new Date(e.at), s.id);
+            if (p) addMoney((spent[u.model] ??= {}), p, costOf(u.usage, p));
+          }
         }
         const rows = Object.entries(totals).map(([model, u]) => {
           const cached = u.cacheReadTokens ? `, ${tokens(u.cacheReadTokens)} from cache` : "";
@@ -141,6 +141,8 @@ export default definePlugin({
     let spent: Money | undefined;
     /** 上次记进 derived 之后又算了钱：没有单价时不往日志里写空的合计 */
     let dirty = false;
+    /** 一轮已经结束、下一轮还没开始：这时到的用量（被中断的子 Agent 在 turn.ended 之后才记）马上记进 derived，不等下一轮 */
+    let between = false;
     // short 只是金额：窄的时候用它，桌面版也拿它配上自己界面语言的"花费"
     const show = () => ctx.status?.(spent && Object.keys(spent).length ? { text: `spent ${money(spent)}`, short: money(spent) } : undefined);
     ctx.kernel.hook({
@@ -159,17 +161,27 @@ export default definePlugin({
           }
           show();
         }
-        const u = usageIn(e);
-        if (u) {
-          const p = forLogged(u.model, new Date(e.at), ctx.session.id);
-          if (p) {
-            addMoney(spent, p, costOf(u.usage, p));
-            dirty = true;
-            show();
+        if (e.type === "input.received" || e.type === "model.requested") between = false;
+        const parts = usagesIn(e);
+        if (parts.length) {
+          for (const u of parts) {
+            const p = forLogged(u.model, new Date(e.at), ctx.session.id);
+            if (p) {
+              addMoney(spent, p, costOf(u.usage, p));
+              dirty = true;
+            }
           }
-        } else if (e.type === "turn.ended" && dirty) {
-          dirty = false;
-          await hook.record(KEY, spent);
+          if (dirty) show();
+          if (between && dirty) {
+            dirty = false;
+            await hook.record(KEY, spent);
+          }
+        } else if (e.type === "turn.ended") {
+          between = true;
+          if (dirty) {
+            dirty = false;
+            await hook.record(KEY, spent);
+          }
         }
       },
     });

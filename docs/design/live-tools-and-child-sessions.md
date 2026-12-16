@@ -140,7 +140,7 @@ async execute(input, toolCtx) {
 | `jade/prompts` | 子会话里给环境信息和指令文件（CLAUDE.md 一类），不给主 Agent 的角色说明（由 `system` 代替），见第 7 节第 3 条 |
 | `jade/sessions` | `/resume` 的列表不列子会话 |
 | `jade/task` | 改用 `spawn`，见 4.5 |
-| `jade/cost` | 子会话的用量在它自己的日志里；先保留现在由 `jade/task` 记 `derived` 的做法，以后再改成从子会话日志统计 |
+| `jade/cost` | 子会话的用量在它自己的日志里；先保留现在由 `jade/task` 记 `derived` 的做法，以后再改成从子会话日志统计。（2026-12-16）`jade/task`、`jade/computer` 记进父会话的 `subagent` 事件除了合计 `usage`，还带 `byModel`（子会话每次回复的模型 → 用量，看图读字的请求按回复它的模型），`usagesIn`（jade-api/usage）据此分开，`jade/cost` 和桌面版的方块图按子 Agent 自己用的模型算钱；原来不带模型名，按父会话当前的模型算，子 Agent 配了另一个模型时价钱不对。旧日志没有 `byModel`，照旧。被中断的调用不经过 `tool.after`，原来子 Agent 中断前用掉的不记、不算钱；现在一轮结束（`turn.ended`）时把还没记的记上，过了中断的宽限期才停下来的下一轮结束时记。`jade/cost` 在两轮之间收到用量时马上记进 derived，不等下一轮 |
 | `jade/tui` | 不变：子会话不是当前会话，它的过程仍由打开它的工具经 `ctx.progress` 显示 |
 
 ### 4.4 日志与恢复

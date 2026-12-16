@@ -81,7 +81,7 @@ export default definePlugin({
     // 层数到了上限的会话（默认子 Agent 不能再开子 Agent）不给 task 工具
     if (!ctx.session.canSpawn) return;
     /** 跑完、还没记进日志的子 Agent 用量，按 task 调用的 toolUseId */
-    const usage = new Map<string, Usage>();
+    const usage = new Map<string, { usage: Usage; byModel: Record<string, Usage> }>();
     // 子 Agent 用的模型：/model 保存过的名字，或当前服务上的另一个模型；不设时用会话的模型
     const model = typeof ctx.config.model === "string" && ctx.config.model ? ctx.config.model : undefined;
     const provider = model ? { id: ctx.plugin, complete: (req: Parameters<Models["complete"]>[0], o: Parameters<Models["complete"]>[1]) => models.complete(req, { ...o, model }) } : undefined;
@@ -114,7 +114,7 @@ export default definePlugin({
             release?.();
           };
         },
-        usage: (toolUseId, u) => void usage.set(toolUseId, u),
+        usage: (toolUseId, u, byModel) => void usage.set(toolUseId, { usage: u, byModel }),
         job: (description, stop) => ctx.service<UI>("ui@1")?.job?.({ session: ctx.session.id, kind: "agent", title: description, stop }),
         describe: (name, input) => ctx.service<Renderers>("renderers@1")?.forTool(name)?.renderer.summary?.(input) ?? clip(JSON.stringify(input) ?? "", 120),
       }),
@@ -127,12 +127,23 @@ export default definePlugin({
         const u = usage.get(outcome.call.toolUseId);
         if (!u) return undefined;
         usage.delete(outcome.call.toolUseId);
-        await hook.emit("subagent", { toolUseId: outcome.call.toolUseId, usage: u });
+        // usage 是合计（只数 token 的、旧的读者用），byModel 按子 Agent 用的模型分开（usagesIn 据此按各自的单价算钱）
+        await hook.emit("subagent", { toolUseId: outcome.call.toolUseId, usage: u.usage, byModel: u.byModel });
         return undefined;
       },
     });
-    // 被中断的调用不经过 tool.after，一轮结束时还留着的不会再用到
-    ctx.kernel.hook({ kind: "observe", point: "event", fn: (e) => void (e.type === "turn.ended" && usage.clear()) });
+    // 被中断的调用不经过 tool.after：一轮结束时把还没记的记上，中断前子 Agent 已经用掉的也算钱。
+    // 中断的宽限期过了才停下来的（用量在这之后才到），下一轮结束时再记
+    ctx.kernel.hook({
+      kind: "observe",
+      point: "event",
+      fn: async (e, hook) => {
+        if (e.type !== "turn.ended" || !usage.size) return;
+        const left = [...usage];
+        usage.clear();
+        for (const [toolUseId, u] of left) await hook.emit("subagent", { toolUseId, usage: u.usage, byModel: u.byModel });
+      },
+    });
   },
 });
 

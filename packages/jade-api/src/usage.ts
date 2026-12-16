@@ -4,8 +4,10 @@
 import type { Usage } from "uncarved";
 import type { Price } from "./services.ts";
 
-/** 插件自己发的请求（压缩、审查、子 Agent）在日志里没有模型名：按当前模型定价 */
+/** 插件自己发的请求（压缩、审查）在日志里没有模型名：按当前模型定价。子 Agent 的用量带 byModel 时按各自的模型 */
 export const PLUGIN_REQUEST = "";
+
+const FIELDS = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const;
 
 /** 只取 Usage 的四个数字字段（有限、非负）；一个都没有时 undefined */
 export function usageOf(value: unknown): Usage | undefined {
@@ -26,14 +28,64 @@ export interface UsageSource {
 }
 
 /**
- * 一个事件带来的用量和它的模型：model.responded 是模型的回复；插件发的事件 data.usage 是插件自己的请求，
- * 模型是 PLUGIN_REQUEST。别的事件、不带用量的 undefined
+ * 一个事件带来的用量（合计）和它的模型：model.responded 是模型的回复；插件发的事件 data.usage 是插件自己的请求，
+ * 模型是 PLUGIN_REQUEST。别的事件、不带用量的 undefined。只数 token 时用它；算钱用 usagesIn
  */
 export function usageIn(e: UsageSource): { model: string; usage: Usage } | undefined {
   const usage = usageOf((e.data as { usage?: unknown } | null | undefined)?.usage);
   if (!usage) return undefined;
   if (e.type === "model.responded") return { model: e.origin?.by === "model" ? (e.origin.model ?? PLUGIN_REQUEST) : PLUGIN_REQUEST, usage };
   return e.origin?.by === "plugin" ? { model: PLUGIN_REQUEST, usage } : undefined;
+}
+
+/**
+ * 算钱用：一个事件的用量按模型分开。插件的事件除了合计 data.usage，还可以带 data.byModel（模型名 → 用量，
+ * 例如子 Agent 用的是另一个模型）：各自按自己的模型；合计里 byModel 没分到的部分（旧的、写错的）还是 PLUGIN_REQUEST。
+ * 没有 byModel 时同 usageIn
+ */
+export function usagesIn(e: UsageSource): { model: string; usage: Usage }[] {
+  const one = usageIn(e);
+  if (!one) return [];
+  const raw = e.type === "model.responded" ? undefined : (e.data as { byModel?: unknown } | null | undefined)?.byModel;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return [one];
+  const out: { model: string; usage: Usage }[] = [];
+  const left: Usage = { ...one.usage };
+  for (const [model, value] of Object.entries(raw)) {
+    const usage = usageOf(value);
+    if (!usage) continue;
+    // 不超过合计：分出去的每项最多是合计还剩的
+    const part: Usage = {};
+    for (const k of FIELDS) {
+      const n = Math.min(usage[k] ?? 0, left[k] ?? 0);
+      if (n > 0) {
+        part[k] = n;
+        left[k] = (left[k] ?? 0) - n;
+      }
+    }
+    if (Object.keys(part).length) out.push({ model, usage: part });
+  }
+  const rest: Usage = {};
+  for (const k of FIELDS) if ((left[k] ?? 0) > 0) rest[k] = left[k];
+  if (Object.keys(rest).length) out.push({ model: PLUGIN_REQUEST, usage: rest });
+  return out.length ? out : [one];
+}
+
+/**
+ * 子 Agent 一路上的用量：合计和按模型分的（model 是 PLUGIN_REQUEST 时不知道是哪个）。
+ * 记进父会话的事件写 { usage: total, byModel }，usagesIn 据此按各自的模型算钱
+ */
+export function usageTally() {
+  const total: Required<Usage> = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  const byModel: Record<string, Usage> = {};
+  return {
+    total,
+    byModel,
+    add(model: string, u: Usage | undefined) {
+      if (!u) return;
+      for (const k of FIELDS) total[k] += u[k] ?? 0;
+      addUsage((byModel[model] ??= {}), u);
+    },
+  };
 }
 
 /** 两份用量相加（没有的字段当 0，结果只留出现过的字段） */

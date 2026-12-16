@@ -69,7 +69,7 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
       { kind: "computer-model" },
     ]);
     const logged = (await s.history()).filter((e) => e.type === "jade/computer/subagent").map((e) => e.data);
-    expect(logged).toEqual([{ toolUseId: "u1", usage: { inputTokens: 2200, outputTokens: 30, cacheReadTokens: 0, cacheWriteTokens: 0 } }]);
+    expect(logged).toEqual([{ toolUseId: "u1", usage: { inputTokens: 2200, outputTokens: 30, cacheReadTokens: 0, cacheWriteTokens: 0 }, byModel: { s1: { inputTokens: 2200, outputTokens: 30 } } }]);
   });
 
   test("use_computer waits while another jade holds the screen and goes on once it lets go", async () => {

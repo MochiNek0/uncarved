@@ -25,8 +25,8 @@ afterEach(cleanup);
 
 export const MODEL = { by: "model", provider: "scripted", model: "s1" } as const;
 
-/** 一次回复；error 表示这次请求抛出这个错误 */
-export type Step = Omit<ModelResponse, "model"> | { error: string; status?: number };
+/** 一次回复；error 表示这次请求抛出这个错误。model 是回复它的模型（默认 s1），例如子 Agent 用的另一个模型 */
+export type Step = (Omit<ModelResponse, "model"> & { model?: string }) | { error: string; status?: number };
 
 export const say = (text: string, usage?: ModelResponse["usage"]): Step => ({
   content: [{ kind: "text", text, origin: MODEL, trust: "trusted" }],

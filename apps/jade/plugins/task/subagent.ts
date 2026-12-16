@@ -7,6 +7,7 @@
 import type { Block, ChildRef, EventDataMap, Message, SessionRef, Tool, ToolResult, Usage } from "uncarved";
 import { ProviderError } from "uncarved";
 import type { ChildSession, Job, Text } from "@uncarved/jade-api";
+import { PLUGIN_REQUEST, usageTally } from "@uncarved/jade-api/usage";
 
 /** ctx.progress 推送的内容 */
 export type TaskProgress =
@@ -39,7 +40,7 @@ export interface TaskOptions {
   /** 子会话开好后登记它的运行状态，子会话里本插件的 hook 按会话 id 找到它；返回撤销 */
   register(child: string, control: Control): () => void;
   /** 子 Agent 跑完时（成功、失败、中止都算）调用，给出它这次调用模型的用量合计 */
-  usage?(toolUseId: string, usage: Usage): void;
+  usage?(toolUseId: string, usage: Usage, byModel: Record<string, Usage>): void;
   /**
    * 把子 Agent 登记到前端的后台列表里（UI.job），用户能看它在做什么、单独停掉它；前端不支持时返回 undefined。
    * describe 给出工具调用括号里的一行摘要
@@ -157,12 +158,13 @@ export function taskTool(opts: TaskOptions): Tool {
     async execute(input, ctx): Promise<ToolResult> {
       const { description, prompt } = input as { description: string; prompt: string };
       const control: Control = { wrapUp: false, maxSteps: opts.maxSteps, write: opts.write };
-      const used: Required<Usage> = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+      // 按模型分开记：子 Agent 可以用另一个模型（配置 model），算钱时按它自己的单价
+      const used = usageTally();
       let child: ChildSession;
       try {
         child = await opts.spawn(ctx.parent, description, ctx.signal);
       } catch (e) {
-        opts.usage?.(ctx.toolUseId, used);
+        opts.usage?.(ctx.toolUseId, used.total, used.byModel);
         if (ctx.signal.aborted) throw e;
         return { content: `Could not start a sub-agent: ${e instanceof Error ? e.message : String(e)}`, isError: true };
       }
@@ -188,7 +190,7 @@ export function taskTool(opts: TaskOptions): Tool {
           for (const b of data.content) if (b.kind === "tool_use") names.set(b.id, b.name);
           const said = data.content.flatMap((b) => (b.kind === "text" && b.text.trim() ? [b.text.trim()] : [])).join("\n");
           if (said) job?.append(`${said}\n\n`);
-          for (const k of Object.keys(used) as (keyof Usage)[]) used[k] += data.usage?.[k] ?? 0;
+          used.add(n.event.origin.by === "model" ? n.event.origin.model : PLUGIN_REQUEST, data.usage);
           // 输入 token 已含缓存部分（各 provider 的 Usage 约定）；这次的输出也会进下一次请求
           if (data.usage) control.lastTokens = (data.usage.inputTokens ?? 0) + (data.usage.outputTokens ?? 0);
         } else if (n.event.type === "tool.decided") {
@@ -246,7 +248,7 @@ export function taskTool(opts: TaskOptions): Tool {
         ref = await child.close().catch(() => undefined);
         unregister();
         job?.dispose();
-        opts.usage?.(ctx.toolUseId, used);
+        opts.usage?.(ctx.toolUseId, used.total, used.byModel);
       }
       if (ctx.signal.aborted) throw failure ?? ctx.signal.reason;
 
