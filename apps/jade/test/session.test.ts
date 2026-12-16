@@ -56,6 +56,13 @@ const ALLOW_ALL = `export default { process(ctx) { ctx.provide("approval@1", {})
 } };`;
 
 /** 工具结果：toolUseId → [是否出错, 文字] */
+/** 锁文件是这个进程这次开机写的。开机时刻由 now - uptime 四舍五入得来，两次算可能差一秒 */
+async function expectMyLock(lock: string) {
+  const [pid, boot] = (await readFile(lock, "utf8")).split(" ");
+  expect(pid).toBe(String(process.pid));
+  expect(Math.abs(Number(boot) - bootTime())).toBeLessThanOrEqual(1);
+}
+
 function results(state: State) {
   const out: Record<string, [boolean, string]> = {};
   for (const m of state.messages) {
@@ -545,8 +552,7 @@ describe("sessions started side by side", () => {
     const s = await host.sessions.open();
     const id = s.id;
     const lock = path.join(w.home, "state", "locks", id.toLowerCase());
-    const mine = `${process.pid} ${bootTime()}`;
-    expect(await readFile(lock, "utf8")).toBe(mine);
+    await expectMyLock(lock);
     await host.sessions.close();
     await expect(readFile(lock, "utf8")).rejects.toThrow();
     // 另一个还活着的进程（这里借父进程的号）开着它
@@ -559,10 +565,10 @@ describe("sessions started side by side", () => {
     await gone.exited;
     await writeFile(lock, String(gone.pid));
     const again = await host.sessions.open({ resume: id });
-    expect(await readFile(lock, "utf8")).toBe(mine);
+    await expectMyLock(lock);
     // 恢复当前会话：新旧两个会话同时持有，旧的离开时锁还在
     await host.sessions.open({ resume: again.id });
-    expect(await readFile(lock, "utf8")).toBe(mine);
+    await expectMyLock(lock);
     await host.close();
     await expect(readFile(lock, "utf8")).rejects.toThrow();
   });
@@ -575,7 +581,7 @@ describe("sessions started side by side", () => {
     // 父进程还活着，但锁是一小时前开机时写的：那个进程号现在是别的程序
     await writeFile(lock, `${process.ppid} ${bootTime() - 3600}`);
     await host.sessions.open({ resume: id });
-    expect(await readFile(lock, "utf8")).toBe(`${process.pid} ${bootTime()}`);
+    await expectMyLock(lock);
     await host.sessions.close();
     // 这次开机写的照常算持有
     await writeFile(lock, `${process.ppid} ${bootTime()}`);
