@@ -3329,8 +3329,8 @@ button.round.stop {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 2px 4px 4px;
-  padding: 4px 8px;
+  margin: 4px 0 6px;
+  padding: 5px 8px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   color: var(--fg-dim);
@@ -3922,19 +3922,25 @@ dl.meta dd {
   color: var(--fg-dim);
   line-height: 1.55;
 }
-/* 删除前的确认：左边红色的图标，右下角取消、删除 */
+/* 删除前的确认：标题一行（左边红色的图标），下面是名字（灰底，最多两行）和说明，右下角取消、删除 */
 .dialog.confirm {
-  width: min(440px, 90vw);
+  width: min(420px, 90vw);
   padding: 20px 20px 16px;
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 4px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
   border-radius: var(--radius-lg);
   animation: pop-in 0.14s ease-out;
 }
+.confirm-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
 .confirm-icon {
-  width: 36px;
-  height: 36px;
+  flex: none;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
   display: flex;
   align-items: center;
@@ -3942,17 +3948,33 @@ dl.meta dd {
   color: var(--error);
   background: color-mix(in srgb, var(--error) 12%, transparent);
 }
-.confirm-body .dialog-title {
-  font-size: var(--text-lg);
-  margin: 6px 0 6px;
+.confirm-head .dialog-title {
+  margin: 0;
+}
+.confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.confirm-subject {
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  font-weight: 500;
+  line-height: 1.5;
   overflow-wrap: anywhere;
 }
+.confirm-subject > span {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .confirm-actions {
-  grid-column: 1 / -1;
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  margin-top: 16px;
+  margin-top: 4px;
 }
 .confirm-actions button {
   min-width: 80px;

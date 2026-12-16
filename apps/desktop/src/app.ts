@@ -11,7 +11,7 @@ import { Connection, type Spawn } from "./jade.ts";
 import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelLimit, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
 import { metricsOf } from "./activity.ts";
 import { panel } from "./panel.ts";
-import { type AppState, apply, type CommandInfo, type CompletionInfo, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, modelFields, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
+import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, modelFields, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
 
 const m = messages(
   {
@@ -23,14 +23,14 @@ const m = messages(
     keptOne: "This session is open in another jade, so it was not deleted. Close it there first.",
     keptMany: (n: number) => `${n} sessions are open in another jade and were not deleted. Close them there first.`,
     thisSession: "this session",
-    deleteSession: (title: string) => `Delete "${title}"?`,
+    deleteSession: "Delete this session?",
     deleteSessionDetail: "The conversation is deleted for good, with its sub-agents' conversations. Files it changed stay as they are.",
     restartBusy: "Restart this workspace now?",
     restartBusyDetail: "A reply or a background job is still running here. Restarting stops it; the conversations reopen afterwards.",
     restart: "Restart",
     deleteFolderSessions: (n: number) => `Its ${n === 1 ? "session is" : `${n} sessions are`} deleted for good. The folder and its files are not touched.`,
     deleteFolderEmpty: "It has no sessions; it is only removed from the sidebar. The folder and its files are not touched.",
-    deleteFolder: (name: string) => `Delete ${name} from Jade?`,
+    deleteFolder: "Remove this folder from Jade?",
     installed: "jade is installed.",
     installedNotFound: "npm says jade is installed, but it is still not found. Check that npm's global folder is on PATH, then Check again.",
     pluginsAbort: "The plugins changed since this session was last used, and it cannot continue with them.",
@@ -49,14 +49,14 @@ const m = messages(
     keptOne: "这个会话在另一个 jade 里开着，没有删除。先在那边关掉它。",
     keptMany: (n) => `${n} 个会话在另一个 jade 里开着，没有删除。先在那边关掉它们。`,
     thisSession: "这个会话",
-    deleteSession: (title) => `删除「${title}」？`,
+    deleteSession: "删除这个会话？",
     deleteSessionDetail: "这段对话会被永久删除，连同它的子 Agent 的对话。它改过的文件保持原样。",
     restartBusy: "现在重启这个工作区？",
     restartBusyDetail: "这里还有回复或后台任务在运行，重启会把它停掉；对话之后会重新打开。",
     restart: "重启",
     deleteFolderSessions: (n) => `它的 ${n} 个会话会被永久删除。文件夹和里面的文件不会动。`,
     deleteFolderEmpty: "它没有会话，只是从侧栏里拿掉。文件夹和里面的文件不会动。",
-    deleteFolder: (name) => `从 Jade 里删除 ${name}？`,
+    deleteFolder: "从 Jade 里移除这个文件夹？",
     installed: "jade 装好了。",
     installedNotFound: "npm 说装好了，但还是找不到 jade。看看 npm 的全局目录在不在 PATH 里，然后点“重新检查”。",
     pluginsAbort: "上次用这个会话之后插件变了，它没法用现在的插件继续。",
@@ -296,7 +296,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     };
 
   /** 显示一个对话框，等用户回答（取消时 undefined）；signal 中止时收起 */
-  function ask(ws: string, kind: "select" | "input", p: SelectParams & InputParams, signal?: AbortSignal, confirm = false): Promise<string | undefined> {
+  function ask(ws: string, kind: "select" | "input", p: SelectParams & InputParams, signal?: AbortSignal, confirm?: Confirm): Promise<string | undefined> {
     return new Promise((resolve) => {
       const key = ++dialogKey;
       const finish = (value?: string | string[]) => {
@@ -313,8 +313,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   }
 
   /** 删除之前问一下：选了 Delete 才是 true；默认选中的是 Cancel，直接回车不会删 */
-  const confirmDelete = async (ws: string, title: string, detail: string) =>
-    (await ask(ws, "select", { title, detail, options: [{ label: m().delete, value: "delete" }, { label: m().cancel, value: "cancel", current: true }] } as SelectParams & InputParams, undefined, true)) === "delete";
+  const confirmDelete = async (ws: string, title: string, subject: string, detail: string) =>
+    (await ask(ws, "select", { title, detail, options: [{ label: m().delete, value: "delete" }, { label: m().cancel, value: "cancel", current: true }] } as SelectParams & InputParams, undefined, { subject })) === "delete";
 
   /** 加一个工作区（还没有的话） */
   const ensureWorkspace = (cwd: string, pinned: boolean): string => {
@@ -470,7 +470,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     const open = Object.values(state.sessions).filter((s) => s.ws === ws && !s.watch);
     const busy = open.some((s) => s.busy) || Object.values(state.jobs).some((j) => j.ws === ws && !j.done);
     if (busy) {
-      const answer = await ask(ws, "select", { title: m().restartBusy, detail: m().restartBusyDetail, options: [{ label: m().restart, value: "restart" }, { label: m().cancel, value: "cancel", current: true }] } as SelectParams & InputParams, undefined, true);
+      const answer = await ask(ws, "select", { title: m().restartBusy, detail: m().restartBusyDetail, options: [{ label: m().restart, value: "restart" }, { label: m().cancel, value: "cancel", current: true }] } as SelectParams & InputParams, undefined, { icon: "update" });
       if (answer !== "restart") return false;
     }
     const ids = open.map((s) => s.id);
@@ -701,7 +701,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /** 侧栏里删一个会话（先问） */
   async function deleteSession(ws: string, id: string) {
     const title = state.sessions[id]?.title ?? state.workspaces[ws]?.sessions.find((x) => x.id === id)?.title ?? m().thisSession;
-    if (!(await confirmDelete(ws, m().deleteSession(title), m().deleteSessionDetail))) return;
+    if (!(await confirmDelete(ws, m().deleteSession, title, m().deleteSessionDetail))) return;
     await removeSessions(ws, [id]);
   }
 
@@ -717,9 +717,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       return failed(e);
     }
     for (const s of Object.values(state.sessions)) if (s.ws === ws && !s.watch && !ids.includes(s.id)) ids.push(s.id);
-    const name = w.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) ?? w.cwd;
     const detail = ids.length ? m().deleteFolderSessions(ids.length) : m().deleteFolderEmpty;
-    if (!(await confirmDelete(ws, m().deleteFolder(name), detail))) return;
+    if (!(await confirmDelete(ws, m().deleteFolder, w.cwd, detail))) return;
     if (ids.length) await removeSessions(ws, ids);
     if (w.pinned) await removeFolder(ws);
     else {

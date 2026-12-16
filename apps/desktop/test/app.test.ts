@@ -348,7 +348,7 @@ test("deleting a session or a folder asks first, closes what is open and removes
   // 取消：什么都不删
   const cancelled = app.deleteSession(ws, first);
   await until(() => app.state.dialogs.length, "the question");
-  expect((app.state.dialogs[0]!.params as { title: string }).title).toContain("first");
+  expect(app.state.dialogs[0]!.confirm?.subject).toContain("first");
   app.answer(app.state.dialogs[0]!.key, "cancel");
   await cancelled;
   expect(await readFile(log(first), "utf8")).toContain("session.started");

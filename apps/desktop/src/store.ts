@@ -96,12 +96,14 @@ export function putSteps(t: TraceState, steps: Step[]): void {
   }
 }
 
-/** 等用户回答的对话框（ui/select、ui/input）。ws 是问的那个 jade 的工作区 */
 /**
- * confirm：窗口自己问的确认（例如删除前）：第一个选项是要做的事（危险的，红色），标着 current 的是取消（默认）；
- * 说明是普通文字，不是 jade 发来的终端文本
+ * 窗口自己问的确认（例如删除前）：第一个选项是要做的事（危险的，红色），标着 current 的是取消（默认）；
+ * 说明是普通文字，不是 jade 发来的终端文本。subject 是要处理的东西的名字（会话标题、文件夹名），在标题下面单独一块显示；
+ * icon 是左边的图标，默认是删除
  */
-export type Dialog = { key: number; ws?: string; session?: string; confirm?: boolean } & (
+export type Confirm = { subject?: string; icon?: "remove" | "update" };
+/** 等用户回答的对话框（ui/select、ui/input）。ws 是问的那个 jade 的工作区；confirm 见 Confirm */
+export type Dialog = { key: number; ws?: string; session?: string; confirm?: Confirm } & (
   | { kind: "select"; params: SelectParams }
   | { kind: "input"; params: InputParams }
   | { kind: "ask"; params: AskParams }

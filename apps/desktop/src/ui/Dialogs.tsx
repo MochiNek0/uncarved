@@ -6,7 +6,7 @@
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import type { App } from "../app.ts";
 import type { AskParams, InputParams, SelectParams } from "../protocol.ts";
-import { type Dialog, inlineDialog, shownDialog } from "../store.ts";
+import { type Confirm, type Dialog, inlineDialog, shownDialog } from "../store.ts";
 import { Ask } from "./Ask.tsx";
 import { I } from "./icons.tsx";
 import { messages } from "../i18n.ts";
@@ -35,7 +35,7 @@ export function Dialogs(props: { app: App }) {
               </div>
             }
           >
-            <ConfirmDialog app={props.app} key={d.key} p={d.params as SelectParams} />
+            <ConfirmDialog app={props.app} key={d.key} p={d.params as SelectParams} c={d.confirm!} />
           </Show>
           </Show>
         </div>
@@ -44,8 +44,8 @@ export function Dialogs(props: { app: App }) {
   );
 }
 
-/** 窗口自己问的确认（删除前）：图标、标题、说明，右下角取消和红色的确认；默认是取消，Esc 也是取消 */
-function ConfirmDialog(props: { app: App; key: number; p: SelectParams }) {
+/** 窗口自己问的确认（删除前）：图标和标题一行，下面是要处理的东西的名字、说明，右下角取消和红色的确认；默认是取消，Esc 也是取消 */
+function ConfirmDialog(props: { app: App; key: number; p: SelectParams; c: Confirm }) {
   const action = props.p.options.find((o) => !o.current) ?? props.p.options[0]!;
   const cancel = props.p.options.find((o) => o.current);
   const pick = (value?: string) => props.app.answer(props.key, value);
@@ -62,13 +62,22 @@ function ConfirmDialog(props: { app: App; key: number; p: SelectParams }) {
   onCleanup(() => window.removeEventListener("keydown", onKey));
   return (
     <div class="dialog confirm" role="alertdialog" aria-labelledby="confirm-title">
-      <div class="confirm-icon">
-        <I.remove size={18} />
-      </div>
-      <div class="confirm-body">
+      <div class="confirm-head">
+        <div class="confirm-icon">
+          <Show when={props.c.icon === "update"} fallback={<I.remove size={16} />}>
+            <I.update size={16} />
+          </Show>
+        </div>
         <div class="dialog-title" id="confirm-title">
           {props.p.title}
         </div>
+      </div>
+      <div class="confirm-body">
+        <Show when={props.c.subject}>
+          <div class="confirm-subject" title={props.c.subject}>
+            <span>{props.c.subject}</span>
+          </div>
+        </Show>
         <Show when={props.p.detail !== undefined}>
           <p class="dialog-text">
             <Txt t={props.p.detail} />
