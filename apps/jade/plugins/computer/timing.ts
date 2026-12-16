@@ -2,17 +2,27 @@
 // Skydive 快十几倍几乎全在模型上；先量清楚我们自己一次子会话里工具和模型各占多少，再决定往哪里使劲。
 // 模型那边不用另记：model.requested、model.responded 的 at 就是一次请求的起止（评测台从日志算）。
 //
-// 驱动外面包一层（timedDriver），每条命令按名字归到一段。辅助进程一次做一条命令（driver.ts 的 run 排队），
+// 驱动外面包一层（timedDriver），每条命令按名字归到一段（等界面再按参数分成三段，见 settleKind）。辅助进程一次做一条命令（driver.ts 的 run 排队），
 // 同一段里同时发出的（读字时几批 crops）按区间的并集算，不重复计；不同段之间会重叠：模型读字（read）和后面几批拼图（ocr）同时在跑。
 // 所以各段加起来可能大于或小于 ms（ms 是整次调用的墙上时间，没归到哪一段的是 tool.ts 自己的计算、sleep、pause 里的等待）。
 
 import type { Driver } from "./driver.ts";
 
-export const BUCKETS = ["capture", "ui", "ocr", "read", "act", "settle"] as const;
+export const BUCKETS = ["capture", "ui", "ocr", "read", "act", "settle", "wait", "unchanged"] as const;
 export type Bucket = (typeof BUCKETS)[number];
 
+/**
+ * settle 分三种（tool.ts 里的三处，按参数认）：每步之后等画面停下（change 为 false）是 settle；
+ * 点击、按键、打字之后画面一点没变，再多等一会儿看有没有反应（avoid 是 0，NO_CHANGE_MS）是 unchanged；
+ * 模型要的 wait（等新窗口出来，avoid 是调用开始时的前台窗口或者没给）是 wait
+ */
+function settleKind(args: unknown[]): Bucket {
+  if (!args[2]) return "settle";
+  return args[4] === 0 ? "unchanged" : "wait";
+}
+
 /** 驱动的方法归到哪一段；不在这里的（close、idle、resume）不计时 */
-const OF: Partial<Record<keyof Driver, Bucket>> = {
+const OF: Partial<Record<keyof Driver, Bucket | ((args: unknown[]) => Bucket)>> = {
   screenshot: "capture",
   labels: "capture",
   zoom: "capture",
@@ -40,8 +50,8 @@ const OF: Partial<Record<keyof Driver, Bucket>> = {
   scrollTo: "act",
   activate: "act",
   choose: "act",
-  settle: "settle",
-  baseline: "settle",
+  settle: settleKind,
+  baseline: "unchanged",
   check: "settle",
 };
 
@@ -86,12 +96,12 @@ export function timedDriver(d: Driver, clock: () => Clock): Driver {
   return new Proxy(d, {
     get(target, key, receiver) {
       const v = Reflect.get(target, key, receiver);
-      const bucket = typeof key === "string" ? OF[key as keyof Driver] : undefined;
-      if (typeof v !== "function" || !bucket) return v;
+      const of = typeof key === "string" ? OF[key as keyof Driver] : undefined;
+      if (typeof v !== "function" || !of) return v;
       return (...args: unknown[]) => {
         const c = clock();
         c.command();
-        return c.span(bucket, () => (v as (...a: unknown[]) => Promise<unknown>).apply(target, args));
+        return c.span(typeof of === "function" ? of(args) : of, () => (v as (...a: unknown[]) => Promise<unknown>).apply(target, args));
       };
     },
   });

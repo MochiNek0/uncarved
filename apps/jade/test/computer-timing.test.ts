@@ -61,3 +61,30 @@ describe("timing", () => {
     expect(calls).toEqual(["click", "shot"]);
   });
 });
+
+describe("settle kinds", () => {
+  test("waiting after a step, a requested wait and the extra wait when nothing changed go to separate buckets", async () => {
+    const seen: unknown[][] = [];
+    const d = {
+      async settle(...a: unknown[]) {
+        seen.push(a);
+        await sleep(15);
+        return { ms: 15, stable: true, changed: false };
+      },
+      async baseline() {},
+    } as unknown as Driver;
+    const clock = new Clock();
+    const t = timedDriver(d, () => clock);
+    const s = new AbortController().signal;
+    await t.settle(300, 1500, false, s);
+    await t.settle(0, 2000, true, s, 42);
+    await t.settle(0, 2000, true, s, undefined);
+    await t.settle(0, 1000, true, s, 0);
+    await t.baseline!(s);
+    const r = clock.done();
+    expect(r.settle).toBeGreaterThanOrEqual(10);
+    expect(r.wait).toBeGreaterThanOrEqual(25);
+    expect(r.unchanged).toBeGreaterThanOrEqual(10);
+    expect(r.commands).toBe(5);
+  });
+});

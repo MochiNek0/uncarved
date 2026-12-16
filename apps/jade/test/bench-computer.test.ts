@@ -38,7 +38,7 @@ const LOG = [
 describe("metrics", () => {
   test("time: model requests from requested to responded, and the computer timing events summed", () => {
     const at = (iso: string, type: string, data: unknown, origin: unknown = { by: "runtime" }) => ({ v: 1 as const, id: "x", seq: 1, at: iso, type, data, origin }) as never;
-    const t = { ms: 900, capture: 100, ui: 200, ocr: 0, read: 0, act: 300, settle: 250, commands: 6 };
+    const t = { ms: 900, capture: 100, ui: 200, ocr: 0, read: 0, act: 300, settle: 250, wait: 0, unchanged: 40, commands: 6 };
     const events = [
       at("2026-12-16T00:00:00.000Z", "model.requested", { requestHash: "a" }),
       at("2026-12-16T00:00:02.500Z", "model.responded", { content: [], usage: {} }, model),
@@ -49,15 +49,15 @@ describe("metrics", () => {
     ];
     const m = metrics(events);
     expect(m.modelMs).toBe(3500);
-    expect(m.tool).toEqual({ ms: 1800, capture: 200, ui: 400, ocr: 0, read: 0, act: 600, settle: 500 });
+    expect(m.tool).toEqual({ ms: 1800, capture: 200, ui: 400, ocr: 0, read: 0, act: 600, settle: 500, wait: 0, unchanged: 80 });
     // 计时事件不算插件的用量
     expect(m.plugins.input).toBe(0);
     const rows = summarize([{ task: "form", run: 1, ok: true, detail: "", seconds: 10, logBytes: 0, metrics: m }]);
     expect(rows[0]!.modelS).toBe(3.5);
     expect(rows[0]!.toolS).toBe(1.8);
     const out = timeTable(rows);
-    expect(out).toContain("| task | seconds | model | tool | capture | ui | ocr | read | act | settle |");
-    expect(out).toContain("| form | 10 | 3.5 | 1.8 | 0.2 | 0.4 | 0.0 | 0.0 | 0.6 | 0.5 |");
+    expect(out).toContain("| task | seconds | model | tool | capture | ui | ocr | read | act | settle | wait | unchanged |");
+    expect(out).toContain("| form | 10 | 3.5 | 1.8 | 0.2 | 0.4 | 0.0 | 0.0 | 0.6 | 0.5 | 0.0 | 0.1 |");
   });
 
   test("screenshots stored as separate files (blobs) count like inline ones when the blob directory is given", async () => {

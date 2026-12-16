@@ -814,16 +814,43 @@ public static class JadeComputer {
     return gi.hwndCaret.ToInt64() + "," + p.X + "," + p.Y + "," + (gi.rcCaret.Bottom - gi.rcCaret.Top);
   }
   // off：不再比（这一步看完了），settle 不用每次多截一张
+  // 同一个窗口（句柄和位置大小都没变）NOISE_REUSE_MS 以内再记 baseline 时，自己会动的格子用上次算的，只看一次、不再等 NOISE_MS：
+  // 每次点、按键、打字之前原来都要两次 Exact 加 120 ms，约 200 ms（2026-12-16 的计时：merge 一次运行约 30 s）。
+  // 用旧的不会把变了的说成没变以外的错：新出现的动画会被当成"变了"，只是少等一会儿、少一句"没变"；光标的格子每次现算
+  const int NOISE_REUSE_MS = 10000;
+  static long noiseHwnd;
+  static byte[] noiseRect;
+  static bool[] noiseCache;
+  static long noiseAt = long.MinValue / 2;
+  static bool SameBytes(byte[] a, byte[] b) {
+    if (a == null || b == null || a.Length != b.Length) return false;
+    for (int k = 0; k < a.Length; k++) if (a[k] != b[k]) return false;
+    return true;
+  }
   static string Baseline(bool off) {
     baseFp = null;
     if (off) return "OK";
+    long h0 = GetForegroundWindow().ToInt64();
     var a = Exact();
-    Thread.Sleep(NOISE_MS);
-    var b = Exact();
-    for (int k = EX_W * EX_H; k < a.Length; k++) if (a[k] != b[k]) return "OK";
-    var noise = new bool[EX_W * EX_H];
+    var rect = new byte[16];
+    Array.Copy(a, EX_W * EX_H, rect, 0, 16);
+    long now0 = userClock.ElapsedMilliseconds;
+    bool[] noise;
     int n = 0;
-    for (int k = 0; k < EX_W * EX_H; k++) if (noise[k] = Math.Abs(a[k] - b[k]) >= EX_DIFF) n++;
+    var b = a;
+    if (h0 != 0 && h0 == noiseHwnd && now0 - noiseAt < NOISE_REUSE_MS && SameBytes(rect, noiseRect)) {
+      // 上次太吵（全屏视频）没记 baseline：这次也不记
+      if (noiseCache == null) return "OK";
+      noise = (bool[])noiseCache.Clone();
+    } else {
+      Thread.Sleep(NOISE_MS);
+      b = Exact();
+      for (int k = EX_W * EX_H; k < a.Length; k++) if (a[k] != b[k]) return "OK";
+      noise = new bool[EX_W * EX_H];
+      for (int k = 0; k < EX_W * EX_H; k++) if (noise[k] = Math.Abs(a[k] - b[k]) >= EX_DIFF) n++;
+      noiseHwnd = h0; noiseRect = rect; noiseAt = now0;
+      noiseCache = n > NOISE_MAX * EX_W * EX_H ? null : (bool[])noise.Clone();
+    }
     // 闪烁的光标：两次看可能正好都亮着，不算 noise，之后一灭就成了"变了"（编辑器、输入框里永远说变了）。系统知道光标在哪就把那几格也算 noise
     uint pid;
     var gi = new GUITHREADINFO { cbSize = Marshal.SizeOf(typeof(GUITHREADINFO)) };

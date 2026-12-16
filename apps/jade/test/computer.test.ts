@@ -634,7 +634,7 @@ describe("computer tool", () => {
     const r = await run({ actions: [{ action: "key", keys: "win" }, { action: "wait", ms: 2000 }, { action: "type", text: "x" }] });
     expect(r.isError).toBeFalsy();
     // wait 只认这次调用开始时的前台窗口（42）以外的新窗口
-    expect(settles).toEqual(["300 1500 false", "0 2000 true avoid 42", "300 1500 false"]);
+    expect(settles).toEqual(["200 1500 false", "0 2000 true avoid 42", "200 1500 false"]);
     expect(firstText(r)).toBe("Done: pressed win, waited 700 ms (until a new window appeared and settled), typed 1 characters. Screen now (1280x720):");
   });
 
@@ -643,7 +643,7 @@ describe("computer tool", () => {
     const t = performance.now();
     const r = await run({ actions: [{ action: "key", keys: "enter" }, { action: "wait", ms: 50 }] });
     expect(r.isError).toBeFalsy();
-    expect(performance.now() - t).toBeGreaterThanOrEqual(340);
+    expect(performance.now() - t).toBeGreaterThanOrEqual(240);
     expect(firstText(r)).toBe("Done: pressed enter, waited 50 ms. Screen now (1280x720):");
     expect(calls).toEqual(["key enter", "shot 1280 q80"]);
   });
@@ -719,7 +719,7 @@ describe("computer tool", () => {
     const look = tool.takeTiming()!;
     await run({ actions: [{ action: "click", element: 3 }, { action: "type", text: "hi" }] });
     const t = tool.takeTiming()!;
-    expect(Object.keys(t).sort()).toEqual(["act", "capture", "commands", "ms", "ocr", "read", "settle", "ui"]);
+    expect(Object.keys(t).sort()).toEqual(["act", "capture", "commands", "ms", "ocr", "read", "settle", "ui", "unchanged", "wait"]);
     // 两步动作、等界面、最后的截图和列表：比只截一张图多
     expect(t.commands).toBeGreaterThan(look.commands + 2);
     for (const v of Object.values(t)) expect(Number.isInteger(v) && v >= 0).toBe(true);
@@ -2060,9 +2060,9 @@ describe("computer tool: what a click did", () => {
     const { run, calls, settles } = setup({ probe: { unchanged: true } });
     await run({ action: "screenshot" });
     const r = await run({ action: "click", x: 100, y: 50 });
-    expect(firstText(r)).toContain("clicked left at (100, 50) (the screen did not change within 1.3 s: it probably landed on nothing");
+    expect(firstText(r)).toContain("clicked left at (100, 50) (the screen did not change within 1.2 s: it probably landed on nothing");
     expect(calls.filter((c) => c.startsWith("baseline"))).toEqual(["baseline", "baseline off"]);
-    expect(settles.slice(-2)).toEqual(["300 1500 false", "0 1000 true avoid 0"]);
+    expect(settles.slice(-2)).toEqual(["200 1500 false", "0 1000 true avoid 0"]);
     const t = await run({ action: "type", text: "hi" });
     expect(firstText(t)).toContain("the window may not have taken the text");
   });
@@ -2078,7 +2078,7 @@ describe("computer tool: what a click did", () => {
     await run({ action: "screenshot" });
     const r = await run({ action: "click", x: 100, y: 50 });
     expect(firstText(r)).toBe("Done: clicked left at (100, 50). The red ring in the screenshot marks where the last click was. Screen now (1280x720):");
-    expect(settles.slice(-1)).toEqual(["300 1500 false"]);
+    expect(settles.slice(-1)).toEqual(["200 1500 false"]);
   });
 
   test("a window brought to the front that does not show on screen is a failed step, and the list says so", async () => {
