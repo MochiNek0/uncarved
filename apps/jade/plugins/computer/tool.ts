@@ -72,6 +72,8 @@ const NO_CHANGE_MS = 1000;
 /** 做完以后要看画面变没变的动作 */
 const WATCHED = new Set(["click", "drag", "key", "type"]);
 const MAX_WAIT_MS = 10_000;
+/** 后台模式做的步骤在结果里注明 */
+const VIA = "via UI Automation";
 const MAX_STEPS = 20;
 /** 长按最多按住这么久 */
 const MAX_HOLD_MS = 5000;
@@ -264,6 +266,11 @@ export interface ComputerOptions {
   /** 在点击之后的截图上画红圈，标出点在了哪里（驱动有 marks 时）；默认画 */
   ring?: boolean;
   /**
+   * 后台模式（配置 background: true）：按编号的点击、空输入框里打字、select 改调控件自己的接口（驱动的 press、fill、pick），
+   * 不挪真鼠标、不等用户停手；没有合适接口的照旧真键鼠。默认关
+   */
+  background?: boolean;
+  /**
    * watch 时听声音（index.ts 用 speech.ts）：ready 为 true 时同时录电脑正在放的声音，录完交给 transcribe 转成文字；
    * 为 false（还没下载转写程序）时不录，报告里告诉模型用户可以用 /computer speech 装上。没有时不提声音
    */
@@ -320,9 +327,9 @@ interface Op {
   switches?: boolean;
   /**
    * start：这串步骤（上一个 wait 之后）开始时的前台窗口（wait 只认它以外的新窗口）；at 的 probe：查这一点上是什么（点击、拖动的起点），之后的截图上画红圈标出来；
-   * held：按住没松开的键（key_down 加、key_up 减）；seen（wait）：等的变化在前面的步骤里已经有了（见 waitSeen）
+   * held：按住没松开的键（key_down 加、key_up 减）；seen（wait）：等的变化在前面的步骤里已经有了（见 waitSeen）；background：后台模式
    */
-  run: (d: Driver, at: (s: Step, probe?: boolean) => Promise<Point>, signal: AbortSignal, start: number | undefined, held: Set<string>, seen?: Seen) => Promise<string>;
+  run: (d: Driver, at: (s: Step, probe?: boolean) => Promise<Point>, signal: AbortSignal, start: number | undefined, held: Set<string>, seen?: Seen, background?: boolean) => Promise<string>;
 }
 
 /** 一步没做成，但屏幕可能已经变了（下拉框开着）：后面的步骤不做，照样截图交回 */
@@ -391,6 +398,8 @@ interface Point {
   label: string;
   /** 列表里这一点上的控件类型（按编号的那个，按坐标时落在的那个） */
   role?: string;
+  /** 后台模式下按编号的（不是 OCR 的行）：那个控件现在的位置和类型，给驱动的 press、pick */
+  uia?: Rect & { role: string; web?: boolean };
 }
 
 /** 最近一次截图，连同那时前台窗口的标题和控件 */
@@ -731,6 +740,11 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
         needsPoint: true,
         run: async (d, at, signal) => {
           const p = await at(s, true);
+          // 后台模式：单击改调控件自己的接口，没有合适的接口时照旧真点击
+          if (p.uia && button === "left" && clicks === 1 && !hold && d.press) {
+            const how = await d.press(p.uia, signal);
+            if (how) return `clicked ${button} ${p.label} (${VIA}: ${how})`;
+          }
           await d.click(p.x, p.y, button, clicks, signal, hold);
           return hold ? `held ${button} for ${hold} ms ${p.label}` : `clicked ${button}${clicks > 1 ? ` x${clicks}` : ""} ${p.label}`;
         },
@@ -772,6 +786,8 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
             if (chose.error) throw new StepFailed(chose.error);
             return `selected ${JSON.stringify((chose.name ?? option).trim().slice(0, 60))} ${p.label}`;
           }
+          const picked = p.uia && d.pick ? await d.pick(p.uia, option, signal) : undefined;
+          if (picked !== undefined) return `selected ${JSON.stringify(picked.trim().slice(0, 60))} ${p.label} (${VIA})`;
           await d.click(p.x, p.y, "left", 1, signal);
           await settle(d, SETTLE_MIN_MS, SETTLE_MAX_MS, false, signal);
           const found = findOption(await d.elements(MAX_ELEMENTS, signal), option);
@@ -845,7 +861,8 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
       if (typeof text !== "string" || text === "") return "type needs text";
       return {
         needsPoint: false,
-        run: async (d, _, signal) => {
+        run: async (d, _, signal, __, ___, ____, background) => {
+          if (background && d.fill && (await d.fill(text, signal))) return `typed ${text.length} characters (${VIA}: set the value)`;
           await d.type(text, signal);
           return `typed ${text.length} characters`;
         },
@@ -1368,6 +1385,8 @@ interface RunState {
   noRing?: true;
   /** 那一点上的控件类型（at() 查到的）：点在输入框里画面没变，是光标本来就在那里，不是点空了 */
   markRole?: string;
+  /** 后台模式（ComputerOptions.background） */
+  background?: true;
   /** wait 用：上一个 wait 之后第一步做之前的前台窗口。之后前台换成别的窗口，就是步骤打开了新窗口 */
   avoid?: number;
   /** wait 用：上一步做之前、之后的前台窗口，和它让那个窗口变了没有（和做之前的 baseline 比） */
@@ -1446,7 +1465,8 @@ async function perform(
           e = found;
         }
       }
-      return { x: Math.round(e.x + e.width / 2), y: Math.round(e.y + e.height / 2), label, role: e.role };
+      const uia = state.background && !e.ocr ? { uia: { x: e.x, y: e.y, width: e.width, height: e.height, role: e.role, ...(e.web ? { web: true } : {}) } } : {};
+      return { x: Math.round(e.x + e.width / 2), y: Math.round(e.y + e.height / 2), label, role: e.role, ...uia };
     }
     const x = (screen!.left ?? 0) + Math.round((s.x! * screen!.width) / screen!.shotWidth);
     const y = (screen!.top ?? 0) + Math.round((s.y! * screen!.height) / screen!.shotHeight);
@@ -1483,7 +1503,7 @@ async function perform(
     const watch = !state.realtime && !op.settles && !op.switches && (watched || steps[i + 1]?.action === "wait") && d.baseline ? d.baseline : undefined;
     if (watch) await quietly(watch(signal), signal);
     try {
-      done.push(await op.run(d, at, signal, start, state.held, seen));
+      done.push(await op.run(d, at, signal, start, state.held, seen, state.background));
     } catch (err) {
       if (watch) await quietly(watch(signal, true), signal);
       // 驱动拒绝点到 jade 自己的窗口上：多半是按截图估的坐标在没最大化的窗口外面，说出窗口的范围，并交回一张新截图
@@ -2170,7 +2190,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     const d = driverOf();
     // 脚本里的编号先按模型看的截图算，look() 以后按最新的
     let view = tracking ? seen : last;
-    const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers", held: new Set(), ...(realtime ? { realtime } : {}) };
+    const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers", held: new Set(), ...(realtime ? { realtime } : {}), ...(opts.background ? { background: true as const } : {}) };
     const done: string[] = [];
     const host: ScriptHost = {
       // ended：脚本结束了（急停、超时、worker 没了），正在做的 act 做完这一步就停
@@ -2460,7 +2480,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       const done: string[] = [];
       const view = tracking ? seen : last;
       // 模型看的截图之后屏幕有没有可能变过：同一次回复里前面的调用已经跑过（last 换了）
-      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below", held: new Set(), ...(realtimeOf(input) ? { realtime: true } : {}), ...(opts.ring === false ? { noRing: true as const } : {}) };
+      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below", held: new Set(), ...(realtimeOf(input) ? { realtime: true } : {}), ...(opts.ring === false ? { noRing: true as const } : {}), ...(opts.background ? { background: true as const } : {}) };
       try {
         if (ops.some((o) => o.needsPoint)) {
           if (!view) {

@@ -928,6 +928,135 @@ public static class JadeComputer {
     } catch (Exception) {}
     return "OK " + (active ? "a" : "-") + " " + B64(app) + " " + B64(title) + " " + role + " " + B64(name);
   }
+  // 后台模式（tool.ts 的 background）：按编号的一步改调控件自己的接口，不挪真鼠标、不等用户停手。
+  // 在列表里那个控件的中心往上找类型一样、位置对得上（每边差 MATCH_PX 以内）的控件；对不上、没有合适的接口时回 "OK -"，tool.ts 照旧真点击
+  const int MATCH_PX = 6;
+  // Invoke 打开模态对话框的 Win32 按钮要等对话框关掉才返回：最多等这么久就当做了
+  const int PRESS_MS = 1500;
+  static AutomationElement Match(int x, int y, int w, int h, string role) {
+    if (Own(RootAt(x + w / 2, y + h / 2))) return null;
+    AutomationElement e;
+    try { e = AutomationElement.FromPoint(new System.Windows.Point(x + w / 2.0, y + h / 2.0)); } catch (Exception) { return null; }
+    var walker = TreeWalker.ControlViewWalker;
+    for (int k = 0; e != null && k < 6; k++) {
+      try {
+        string r = e.Current.ControlType.ProgrammaticName.Substring(12).ToLowerInvariant();
+        var b = e.Current.BoundingRectangle;
+        if (r == role && !b.IsEmpty && Math.Abs(b.X - x) <= MATCH_PX && Math.Abs(b.Y - y) <= MATCH_PX && Math.Abs(b.Width - w) <= MATCH_PX && Math.Abs(b.Height - h) <= MATCH_PX) return e;
+        e = walker.GetParent(e);
+      } catch (Exception) { return null; }
+    }
+    return null;
+  }
+  // 在另一个线程上做，最多等 PRESS_MS：回 null 是做完了（或者还在等对话框），否则是出错的说法
+  static string Within(Action f) {
+    string err = null;
+    var t = new Thread(() => { try { f(); } catch (Exception ex) { err = ex.GetType().Name + ": " + ex.Message; } });
+    t.IsBackground = true;
+    t.Start();
+    if (!t.Join(PRESS_MS)) return null;
+    return err;
+  }
+  // 在网页里：往上有网址是 http、file 的 document（Chrome、Edge 的网页）。列表里没标 web（没接上扩展）时自己查
+  static bool InWeb(AutomationElement e) {
+    var walker = TreeWalker.ControlViewWalker;
+    try {
+      for (var p = walker.GetParent(e); p != null; p = walker.GetParent(p)) {
+        if (p.Current.ControlType != ControlType.Document) continue;
+        var v = PatternOf(p, ValuePattern.Pattern) as ValuePattern;
+        string u = v == null ? null : v.Current.Value;
+        if (u != null && (u.StartsWith("http") || u.StartsWith("file:"))) return true;
+      }
+    } catch (Exception) {}
+    return false;
+  }
+  static object PatternOf(AutomationElement e, AutomationPattern p) {
+    object o;
+    return e.TryGetCurrentPattern(p, out o) ? o : null;
+  }
+  // 空的、能改的输入框（不是密码框）
+  static bool EmptyEditable(AutomationElement e) {
+    try {
+      if (e.Current.IsPassword || !e.Current.IsEnabled) return false;
+      var v = PatternOf(e, ValuePattern.Pattern) as ValuePattern;
+      return v != null && !v.Current.IsReadOnly && string.IsNullOrEmpty(v.Current.Value);
+    } catch (Exception) { return false; }
+  }
+  // 点一下：勾选框切换；下拉框展开；空输入框只给键盘焦点（有字的照旧真点击：光标要落在点的地方）；按钮、链接、菜单项 Invoke。
+  // 列表项、标签页、单选框：网页里（web）用 SelectionItem 选中（Chrome 当成点击），没有 SelectionItem 的（带 onclick 的列表项）Invoke；
+  // 程序自己的窗口里照旧真点击：Win32 的列表框、标签页被这样选中时不发通知，看着选中了程序却不知道（WinForms 的 ListBox 实测如此），
+  // 资源管理器的文件行 Invoke 是打开
+  static string Press(int x, int y, int w, int h, string role, bool web) {
+    var e = Match(x, y, w, h, role);
+    if (e == null) return "OK -";
+    string how = null;
+    Action act = null;
+    object p;
+    bool item = role == "listitem" || role == "treeitem" || role == "dataitem" || role == "tabitem" || role == "radiobutton";
+    try {
+      if (!e.Current.IsEnabled) return "OK -";
+      if (item && (p = PatternOf(e, SelectionItemPattern.Pattern)) != null) {
+        if (!web && !InWeb(e)) return "OK -";
+        var s = (SelectionItemPattern)p; how = "select"; act = () => s.Select();
+      }
+      else if (role == "checkbox" && (p = PatternOf(e, TogglePattern.Pattern)) != null) { var s = (TogglePattern)p; how = "toggle"; act = () => s.Toggle(); }
+      else if (role == "combobox" && (p = PatternOf(e, ExpandCollapsePattern.Pattern)) != null) { var s = (ExpandCollapsePattern)p; how = "expand"; act = () => s.Expand(); }
+      else if (role == "edit" || role == "document") { if (EmptyEditable(e) && e.Current.IsKeyboardFocusable) { var s = e; how = "focus"; act = () => s.SetFocus(); } }
+      else if ((role == "button" || role == "splitbutton" || role == "hyperlink" || role == "menuitem" || item) && (p = PatternOf(e, InvokePattern.Pattern)) != null) { var s = (InvokePattern)p; how = "invoke"; act = () => s.Invoke(); }
+      else if (role == "button" && (p = PatternOf(e, TogglePattern.Pattern)) != null) { var s = (TogglePattern)p; how = "toggle"; act = () => s.Toggle(); }
+      else if (role == "menuitem" && (p = PatternOf(e, ExpandCollapsePattern.Pattern)) != null) { var s = (ExpandCollapsePattern)p; how = "expand"; act = () => s.Expand(); }
+    } catch (Exception) { return "OK -"; }
+    if (act == null) return "OK -";
+    return Within(act) == null ? "OK " + how : "OK -";
+  }
+  // 打字：键盘焦点在前台窗口里一个空的、能改的输入框时直接设值。有换行、制表符的照旧真键盘（回车要发送、跳到下一格）
+  static string Fill(string text) {
+    if (text.IndexOf('\n') >= 0 || text.IndexOf('\t') >= 0) return "OK 0";
+    IntPtr fg = GetForegroundWindow();
+    if (fg == IntPtr.Zero || Own(fg)) return "OK 0";
+    try {
+      var e = AutomationElement.FocusedElement;
+      if (e == null || e.Current.ProcessId != (int)PidOf(fg) || !EmptyEditable(e)) return "OK 0";
+      var v = (ValuePattern)PatternOf(e, ValuePattern.Pattern);
+      return Within(() => v.SetValue(text)) == null ? "OK 1" : "OK 0";
+    } catch (Exception) { return "OK 0"; }
+  }
+  // 网页里的下拉框里名字对得上的一项直接选上（先找一样的，不分大小写，再找名字里含有它、只有一个的）；收起时读不到选项就先展开，没选成再收起。
+  // 程序自己的窗口照旧点开再点：Win32 的下拉框被这样选中时不发通知
+  static string Pick(int x, int y, int w, int h, string role, bool web, string option) {
+    var e = Match(x, y, w, h, role);
+    if (e == null || !(web || InWeb(e))) return "OK -";
+    try {
+      var ec = PatternOf(e, ExpandCollapsePattern.Pattern) as ExpandCollapsePattern;
+      var cond = new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem), new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataItem));
+      var items = e.FindAll(TreeScope.Descendants, cond);
+      bool opened = false;
+      if (items.Count == 0 && ec != null) {
+        Within(() => ec.Expand());
+        opened = true;
+        Thread.Sleep(200);
+        items = e.FindAll(TreeScope.Descendants, cond);
+      }
+      string want = option.Trim().ToLowerInvariant();
+      AutomationElement best = null, part = null;
+      int parts = 0;
+      foreach (AutomationElement i in items) {
+        string n = (i.Current.Name ?? "").Trim().ToLowerInvariant();
+        if (n == want) { best = i; break; }
+        if (n.Length > 0 && n.Contains(want)) { part = i; parts++; }
+      }
+      if (best == null && parts == 1) best = part;
+      var sel = best == null ? null : PatternOf(best, SelectionItemPattern.Pattern) as SelectionItemPattern;
+      if (sel == null || Within(() => sel.Select()) != null) {
+        if (opened) Within(() => ec.Collapse());
+        return "OK -";
+      }
+      if (ec != null) Within(() => { if (ec.Current.ExpandCollapseState == ExpandCollapseState.Expanded) ec.Collapse(); });
+      return "OK " + B64(best.Current.Name ?? option);
+    } catch (Exception) { return "OK -"; }
+  }
+
   // 至少等 min 毫秒，之后每 STEP 毫秒看一次前台窗口，连续两次一样就返回；最多等 max。
   // change 为 1 时要先看到和开始时不一样，再停下来才算：等的东西（新窗口、网页）还没出现时屏幕也是静止的。
   // 回复 "OK 用了多少毫秒 停下来了(1|0) 变过(1|0)"
@@ -1977,6 +2106,10 @@ public static class JadeComputer {
     switch (a[0]) {
       // 只查急停（上面已经查过了）：tool.ts 在 wait、sleep、按住键的时候每隔一会儿发一次
       case "check": return "OK";
+      // 后台模式：不动真键鼠，不等用户停手（上面查过急停）
+      case "press": return Press(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), a[5], a[6] == "1");
+      case "fill": return Fill(Encoding.UTF8.GetString(Convert.FromBase64String(a[1])).Replace("\r", ""));
+      case "pick": return Pick(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), a[5], a[6] == "1", Encoding.UTF8.GetString(Convert.FromBase64String(a[7])));
       case "activate": return Activate(long.Parse(a[1]));
       case "click": {
         if (Own(RootAt(int.Parse(a[1]), int.Parse(a[2])))) return OWN_POINT;
@@ -2237,6 +2370,7 @@ export function windowsDriver(): Driver {
     check: true,
     idle: true,
     esc: true,
+    uia: true,
     async start() {
       const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64");
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {

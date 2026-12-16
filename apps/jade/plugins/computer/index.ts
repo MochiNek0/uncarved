@@ -358,6 +358,8 @@ export default definePlugin({
         ...(speech ? { speech } : {}),
         ...(off(ctx.config.labels) ? { labels: false } : {}),
         ...(off(ctx.config.ring) ? { ring: false } : {}),
+        // 后台模式：配置 background: true 时按编号的点击、打字、select 改调控件自己的接口
+        ...(ctx.config.background === true || ctx.config.background === "true" ? { background: true } : {}),
       });
       ctx.kernel.tool(tool);
       active = tool;

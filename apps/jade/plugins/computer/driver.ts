@@ -274,6 +274,16 @@ export interface Driver {
    */
   choose?(x: number, y: number, option: string, signal: AbortSignal): Promise<{ handled: false } | { handled: true; name?: string; error?: string }>;
   /**
+   * 后台模式（tool.ts 的 background）：按编号点一下改调控件自己的接口，不挪真鼠标、不等用户停手。e 是列表里那个控件现在的位置和类型，
+   * 在它中心往上找类型一样、位置对得上的控件；web 是网页里的（选中列表项、单选框、标签页只在网页里改调接口）。返回用了什么（select、toggle、expand、focus、invoke）；对不上、没有合适的接口时 undefined，照旧真点击。
+   * 目前只有 Windows 的驱动有（UI Automation）
+   */
+  press?(e: Rect & { role: string; web?: boolean }, signal: AbortSignal): Promise<string | undefined>;
+  /** 后台模式的打字：键盘焦点在前台窗口里一个空的、能改的输入框（不是密码框）、没有换行和制表符时直接设值，返回 true；不然 false，照旧真键盘 */
+  fill?(text: string, signal: AbortSignal): Promise<boolean>;
+  /** 后台模式的 select：网页里的下拉框 e 里名字对得上的一项直接选上，返回它的名字；找不到、不在网页里时 undefined，照旧点开再点 */
+  pick?(e: Rect & { role: string; web?: boolean }, option: string, signal: AbortSignal): Promise<string | undefined>;
+  /**
    * 打开着的顶层窗口（任务栏、alt+tab 里的那些，不含 jade 自己的），从上到下（最近用过的在前）。
    * 子会话只看得见前台窗口，要去别的窗口时原来只能按 alt+tab、点任务栏去碰运气（两个 Chrome 时进了另一个，2026-12-04）。目前只有 Windows 的驱动有
    */
@@ -462,6 +472,8 @@ export interface HelperOptions {
   idle?: boolean;
   /** 辅助进程认双击 Esc，认得 resume 命令 */
   esc?: boolean;
+  /** 辅助进程认得 press、fill、pick 命令（后台模式） */
+  uia?: boolean;
 }
 
 const COMMAND_MS = 15_000;
@@ -503,6 +515,9 @@ const PASTE_MS = 1_500;
  *   keydown 键 ... / keyup 键 ... → OK（按住、松开；keyup 急停时也做；只有 HelperOptions.hold 时才发）
  *   idle                     → OK 毫秒 钩子 错误码 [摘掉了(1|0) [方法 [多久没见到事件]]]（只读，见 parseIdle；只有 HelperOptions.idle 时才发）
  *   resume                   → OK（清掉双击 Esc 记下的停；只有 HelperOptions.esc 时才发）
+ *   press x y 宽 高 类型 网页(1|0) → OK 用了什么 | OK -（后台模式点一下，见 Driver.press；只有 HelperOptions.uia 时才发）
+ *   fill base64              → OK 1|0（后台模式打字，见 Driver.fill）
+ *   pick x y 宽 高 类型 网页(1|0) base64(选项) → OK base64(名字) | OK -（后台模式的 select，见 Driver.pick）
  * 键鼠命令之前辅助进程先等用户停手（见 USER_QUIET_MS），用户一直在动时回 ERR USER_BUSY，type 途中用户动了回 ERR USER_TYPED
  */
 export function helperDriver(opts: HelperOptions): Driver {
@@ -641,6 +656,21 @@ export function helperDriver(opts: HelperOptions): Driver {
       ? {
           async resume(signal: AbortSignal) {
             await run("resume", signal);
+          },
+        }
+      : {}),
+    ...(opts.uia
+      ? {
+          async press(e: Rect & { role: string; web?: boolean }, signal: AbortSignal) {
+            const how = (await run(`press ${Math.round(e.x)} ${Math.round(e.y)} ${Math.round(e.width)} ${Math.round(e.height)} ${e.role} ${e.web ? 1 : 0}`, signal)).split(" ")[1];
+            return how && how !== "-" ? how : undefined;
+          },
+          async fill(text: string, signal: AbortSignal) {
+            return (await run(`fill ${Buffer.from(text, "utf8").toString("base64")}`, signal)).split(" ")[1] === "1";
+          },
+          async pick(e: Rect & { role: string; web?: boolean }, option: string, signal: AbortSignal) {
+            const got = (await run(`pick ${Math.round(e.x)} ${Math.round(e.y)} ${Math.round(e.width)} ${Math.round(e.height)} ${e.role} ${e.web ? 1 : 0} ${Buffer.from(option, "utf8").toString("base64")}`, signal)).split(" ")[1];
+            return got && got !== "-" ? Buffer.from(got, "base64").toString("utf8") : undefined;
           },
         }
       : {}),

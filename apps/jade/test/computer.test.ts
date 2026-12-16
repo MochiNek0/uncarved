@@ -17,7 +17,7 @@ import { MACOS_SOURCE, macosDriver } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect & { own?: true }; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; stopAtCheck?: number; stopHow?: "esc"; resume?: boolean; fg?: number[]; frames?: boolean; media?: Media[]; sound?: Sound };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect & { own?: true }; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; stopAtCheck?: number; stopHow?: "esc"; resume?: boolean; fg?: number[]; uia?: { press?: string; fill?: boolean; pick?: string }; frames?: boolean; media?: Media[]; sound?: Sound };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -81,6 +81,23 @@ function fakeDriver(opts: Opts = {}) {
       calls.push(`scrollto ${x} ${y} ${to}`);
       return to === "bottom" ? 100 : 0;
     },
+    // 后台模式：press、fill、pick 记下调用，按 opts.uia 回答
+    ...(opts.uia
+      ? {
+          async press(e: Rect & { role: string; web?: boolean }) {
+            calls.push(`press ${e.role} ${e.x},${e.y} ${e.width}x${e.height}${e.web ? " web" : ""}`);
+            return opts.uia!.press;
+          },
+          async fill(text: string) {
+            calls.push(`fill ${text}`);
+            return opts.uia!.fill ?? false;
+          },
+          async pick(e: Rect & { role: string }, option: string) {
+            calls.push(`pick ${e.role} ${option}`);
+            return opts.uia!.pick;
+          },
+        }
+      : {}),
     // fg：依次给出的前台窗口（用完了一直给最后一个）
     async foreground() {
       return opts.fg ? (opts.fg.length > 1 ? opts.fg.shift()! : opts.fg[0]!) : 42;
@@ -214,9 +231,9 @@ function fakeDriver(opts: Opts = {}) {
   return { calls, settles, driver };
 }
 
-function setup(opts: Opts & { available?: boolean; speech?: ComputerOptions["speech"]; ring?: boolean } = {}) {
+function setup(opts: Opts & { available?: boolean; speech?: ComputerOptions["speech"]; ring?: boolean; background?: boolean } = {}) {
   const { calls, settles, driver } = fakeDriver(opts);
-  const tool = computerTool({ driver: () => driver, available: () => opts.available ?? true, ...(opts.speech ? { speech: opts.speech } : {}), ...(opts.ring === false ? { ring: false } : {}) });
+  const tool = computerTool({ driver: () => driver, available: () => opts.available ?? true, ...(opts.speech ? { speech: opts.speech } : {}), ...(opts.ring === false ? { ring: false } : {}), ...(opts.background ? { background: true } : {}) });
   const run = (input: unknown): Promise<ToolResult> => tool.execute(input, { signal: new AbortController().signal } as never);
   return { calls, settles, run, tool };
 }
@@ -675,6 +692,47 @@ describe("computer tool", () => {
     const r = await run({ actions: [{ action: "key", keys: "enter" }, { action: "wait", ms: 2000 }] });
     expect(performance.now() - t).toBeGreaterThanOrEqual(250);
     expect(firstText(r)).toMatch(/waited \d+ ms \(a new window had appeared and settled\)/);
+  });
+
+  test("background mode clicks a numbered control through its own interface and says so; by coordinates, or off, it clicks for real", async () => {
+    const on = setup({ elements: FORM, background: true, uia: { press: "invoke" } });
+    await on.run({ action: "screenshot" });
+    const r = await on.run({ action: "click", element: 3 });
+    expect(on.calls).toContain("press button 40,560 120x80");
+    expect(on.calls.some((c) => c.startsWith("click "))).toBe(false);
+    expect(firstText(r)).toContain('clicked left on [3] button "Submit" (via UI Automation: invoke)');
+    await on.run({ action: "click", x: 50, y: 300 });
+    expect(on.calls.filter((c) => c.startsWith("press"))).toHaveLength(1);
+    expect(on.calls).toContain("click 100 600 left 1");
+    // 双击、右键照旧真点击
+    await on.run({ action: "click", element: 3, clicks: 2 });
+    expect(on.calls.filter((c) => c.startsWith("press"))).toHaveLength(1);
+
+    const off = setup({ elements: FORM, uia: { press: "invoke" } });
+    await off.run({ action: "screenshot" });
+    await off.run({ action: "click", element: 3 });
+    expect(off.calls.some((c) => c.startsWith("press"))).toBe(false);
+    expect(off.calls).toContain("click 100 600 left 1");
+  });
+
+  test("background mode falls back to real input when the control has no interface for it", async () => {
+    const { calls, run } = setup({ elements: FORM, background: true, uia: { fill: false } });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "click", element: 2 }, { action: "type", text: "hi" }] });
+    expect(calls).toContain("press checkbox 50,520 26x28");
+    expect(calls).toContain("click 63 534 left 1");
+    expect(calls).toContain("fill hi");
+    expect(calls).toContain("type hi");
+    expect(firstText(r)).toContain("typed 2 characters.");
+  });
+
+  test("background mode types into an empty field by setting its value, and selects in a web dropdown directly", async () => {
+    const { calls, run } = setup({ elements: [{ role: "combobox", name: "Size", web: true, x: 40, y: 360, width: 200, height: 40 }], background: true, uia: { fill: true, pick: "Large" } });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "select", element: 1, option: "large" }, { action: "type", text: "hi" }] });
+    expect(calls).toContain("pick combobox large");
+    expect(calls).not.toContain("type hi");
+    expect(firstText(r)).toContain('selected "Large" on [1] combobox "Size" (via UI Automation), typed 2 characters (via UI Automation: set the value)');
   });
 
   test("waitSeen: a new window in front, or the last step changed the window still in front", () => {
@@ -1455,6 +1513,23 @@ print(json.dumps(out))
     expect(out.since).toEqual([true, false]);
     expect(out.typed).toBe(`ERR ${USER_TYPED.replace("{0}", "3").replace("{1}", "9")}`);
     expect(out.esc).toEqual(["STOP esc", "STOP esc", "STOP esc"]);
+  });
+
+  test("the Windows helper's background commands do not wait for the user, and select list items, tabs and dropdown options only in web pages", () => {
+    const run = CSHARP.slice(CSHARP.indexOf("public static string Run(string line)"));
+    const busy = run.slice(run.indexOf('if (a[0] == "activate"'), run.indexOf("string busy = WaitForUser();"));
+    for (const c of ["press", "fill", "pick"]) {
+      expect(busy).not.toContain(`"${c}"`);
+      expect(run).toContain(`case "${c}":`);
+      // 急停照样查：在 Stopped() 之后
+      expect(run.indexOf(`case "${c}":`)).toBeGreaterThan(run.indexOf("string stopped = Stopped();"));
+    }
+    const press = CSHARP.slice(CSHARP.indexOf("static string Press("), CSHARP.indexOf("static string Fill("));
+    expect(press).toContain('if (!web && !InWeb(e)) return "OK -";');
+    const pick = CSHARP.slice(CSHARP.indexOf("static string Pick("), CSHARP.indexOf("const int STEP = 100;"));
+    expect(pick).toContain('if (e == null || !(web || InWeb(e))) return "OK -";');
+    expect(typeof windowsDriver().press).toBe("function");
+    expect(macosDriver().press).toBeUndefined();
   });
 
   test("the three helpers take settle mode 2 (the change was already seen): changed from the start, then the same stability as a wait", () => {

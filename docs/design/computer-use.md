@@ -1,6 +1,6 @@
 # 设计：computer-use 插件（jade/computer）
 
-> 状态：最小版本已实现 · 2026-11-27；评测台 · 2026-11-28；省略旧截图、JPEG、下拉框 select、等界面停下来、少拆调用 · 2026-11-29；滚动位置、scroll 的 to、drag / move / 长按、文档控件、多显示器、子会话的模型、子会话里的"总是允许"、截图单独存放、审查看得懂点的是什么、主会话不先侦察、macOS 和 Linux 的驱动（没在真机上跑过） · 2026-11-30；代码模式 · 2026-12-01；代码模式放宽上限 · 2026-12-02；浏览器扩展、read、窗口列表 · 2026-12-04；点击的反馈、编号画在截图上、zoom、按住键和 realtime、watch 和听声音 · 2026-12-05；deepseek 上的缓存、zoom 一次看几块 · 2026-12-15；对照 Skydive 和开源的 Freefall 的改造方案、计时、双击 Esc 急停、不读 jade 自己的窗口、少等界面、模型要的 wait 不白等 · 2026-12-16。第 4 节是实测数据，第 5 节是接下来可能要做的事（评测台在 5.1，对照 Skydive 的方案在 5.7）
+> 状态：最小版本已实现 · 2026-11-27；评测台 · 2026-11-28；省略旧截图、JPEG、下拉框 select、等界面停下来、少拆调用 · 2026-11-29；滚动位置、scroll 的 to、drag / move / 长按、文档控件、多显示器、子会话的模型、子会话里的"总是允许"、截图单独存放、审查看得懂点的是什么、主会话不先侦察、macOS 和 Linux 的驱动（没在真机上跑过） · 2026-11-30；代码模式 · 2026-12-01；代码模式放宽上限 · 2026-12-02；浏览器扩展、read、窗口列表 · 2026-12-04；点击的反馈、编号画在截图上、zoom、按住键和 realtime、watch 和听声音 · 2026-12-05；deepseek 上的缓存、zoom 一次看几块 · 2026-12-15；对照 Skydive 和开源的 Freefall 的改造方案、计时、双击 Esc 急停、不读 jade 自己的窗口、少等界面、模型要的 wait 不白等、后台模式（Windows） · 2026-12-16。第 4 节是实测数据，第 5 节是接下来可能要做的事（评测台在 5.1，对照 Skydive 的方案在 5.7）
 >
 > 相关：[jade.md](./jade.md)；宪法 I-4（投影）、I-5（日志可重建）、I-6、I-9（可中断）
 
@@ -373,7 +373,7 @@ OpenAI 12-14 发布的 Skydive（ChatGPT 的 macOS 桌面版里，Pro 和 Busine
 | Live 模式：实时模型（Gemini Live / OpenAI Realtime），说话时约每秒一帧，边听边看边动 | 没有 | 最接近 Skydive，也最大，见第 6 项 |
 | — | 代码模式，`globalThis` 跨调用保留 | 我们有它没有 |
 
-顺序：1 → 2 → 3（都只改插件，各配一轮评测）；4、5 等第 1 项的数据出来再定，要用户拍板；6 先不做。到 12-16 做了 1（连同计时引出的 1a–1c）和 2，3 没做。不抄的：Freefall 的元素编号（我们的更全）、"是不是对我说的"决策模型（没有语音用不上）、Dexter 定位模型（OCR 加读字模型已经管着，做快节奏游戏时再看）。
+顺序：1 → 2 → 3（都只改插件，各配一轮评测）；4、5 等第 1 项的数据出来再定，要用户拍板；6 先不做。到 12-16 做了 1（连同计时引出的 1a–1c）、2 和 3（3 只有 Windows）。不抄的：Freefall 的元素编号（我们的更全）、"是不是对我说的"决策模型（没有语音用不上）、Dexter 定位模型（OCR 加读字模型已经管着，做快节奏游戏时再看）。
 
 1. **计时**（2026-12-16 做了）：Skydive 快在模型，我们得先知道一次子会话的时间花在哪，才知道 3–6 哪项值得。
    - `timing.ts`：驱动外面包一层（`timedDriver`，Proxy），每条命令按名字归到一段：capture（截图、画编号、zoom、watch 的帧）、ui（控件、文字、整页、标题、窗口、at、reveal）、ocr（ocr、拼图）、act（点、打字、按键、滚动、拖、换窗口、select）、settle（settle、baseline、急停的 check）；模型读字（`opts.read`）单独一段 read。同一段里同时发出的（几批拼图）按区间的并集算；段和段之间会重叠（读字和后面几批拼图同时跑），没归到哪段的是 tool.ts 自己的计算和 pause 里的 sleep，所以各段加起来不等于 ms。
@@ -404,7 +404,12 @@ OpenAI 12-14 发布的 Skydive（ChatGPT 的 macOS 桌面版里，Pro 和 Busine
    - 打字途中按的：原来报"用户在用电脑"（`USER_TYPED`），双击过 Esc 时改报急停。等用户停手（`WaitForUser`）时也看它：按 Esc 本身就是用户在动。
    - 模型在想的时候按下去，要等它下一次动键鼠才拦得住（辅助进程一问一答，没法主动通知）；那之前截图、读控件照常，不会有动作。
    - 验证：单元测试查三个源码里认 Esc 的条件、`resume` 在急停检查之前处理，Linux 的等用户停手那段配假时钟跑过（双击过 Esc 时等的时候、打字途中都回 `STOP esc`），工具里 esc 的急停说法、`firstLook` 先 `resume`。真机上 Windows 辅助进程编译、`resume`、`check` 有回答。`computer-driver-smoke.ts` 加了 `escGuard`：jade 自己连按两次 Esc 之后照样能动（Windows 用 `check`，在 `--winforms` 里；macOS、Linux 挪一下鼠标，在 `--textedit`、`--gtk` 里），`resume` 有回答。真机（Windows，2026-12-16）：用户在别的窗口连按两次 Esc，`check` 回 `STOP esc`；1.5 s 后不 `resume` 仍是停着的，`resume` 之后恢复。没测：单按一次不停（单元测试只查了源码里的条件），macOS、Linux 上真的用户按键（CI 上没有键盘）。
-3. **后台模式**（没做）：按编号的 click、type、select、勾选、展开改调控件自己的接口（Windows UIA 的 Invoke、Value、Toggle、SelectionItem、ExpandCollapse；macOS 的 `AXPress`、设 `AXValue`；Linux AT-SPI 的 Action、EditableText），不挪真鼠标。没有这些接口的控件、OCR 的行、按坐标的、drag、scroll、游戏照旧真键鼠。好处：用户可以同时用电脑（5.6 第 16 项的一半，`USER_BUSY` 也少了），不抢焦点，不会点到窗口外，不等鼠标移动。风险：有的程序对 Invoke 和真点击反应不同，设值不一定触发 input 事件。先做成配置项、默认关，评测台 A/B（form、explorer、chat）。审批、审查看到的说明不变（`[5] button "Save"`），结果里注明 via UIA。
+3. **后台模式**（2026-12-16 做了，只有 Windows）：按编号的 click、type、select、勾选、展开改调控件自己的接口（Windows UIA 的 Invoke、Value、Toggle、SelectionItem、ExpandCollapse；macOS 的 `AXPress`、设 `AXValue`；Linux AT-SPI 的 Action、EditableText），不挪真鼠标。没有这些接口的控件、OCR 的行、按坐标的、drag、scroll、游戏照旧真键鼠。好处：用户可以同时用电脑（5.6 第 16 项的一半，`USER_BUSY` 也少了），不抢焦点，不会点到窗口外，不等鼠标移动。风险：有的程序对 Invoke 和真点击反应不同，设值不一定触发 input 事件。先做成配置项、默认关，评测台 A/B（form、explorer、chat）。审批、审查看到的说明不变（`[5] button "Save"`），结果里注明 via UIA。
+   - 做成的样子：配置 `"jade/computer": { "background": true }`（评测台 `--computer background=true`），默认关。按编号的单击先问驱动的 `press`：辅助进程在列表里那个控件的中心往上找类型一样、位置对得上（每边差 6 px 以内）的控件，按钮、链接、菜单项 Invoke，勾选框 Toggle，下拉框 Expand，空的输入框（不是密码框）只给键盘焦点（SetFocus）；`type` 先问 `fill`：键盘焦点在前台窗口里一个空的、能改的输入框、没有换行和制表符时直接 SetValue；`select` 先问 `pick`。对不上、没有合适接口的照旧真键鼠：按坐标的、双击、右键、长按、有字的输入框、OCR 的行、drag、scroll、按键。这三条命令不等用户停手，急停（双击 Esc、左上角）照样查。Invoke 在另一个线程上做，最多等 1.5 s（打开模态对话框的 Win32 按钮要等对话框关掉才返回）。结果里注明 `(via UI Automation: invoke)`，审批、审查看到的说明不变。
+   - 实测改的：WinForms 的 ListBox 用 SelectionItem 选中，看着选中了却不发 SelectedIndexChanged（Win32 的列表框、标签页、下拉框被程序这样选中都不发通知）。所以选中列表项、标签页、单选框和 `pick` 只在网页里做（列表里标了 web，或者往上有网址是 http、file 的 document：Chrome 把它当成点击），程序自己的窗口里照旧真点击；资源管理器的文件行 Invoke 是打开，也不用。
+   - 真机（Windows，WinForms 测试窗口）：按钮 invoke 两次计数到 2，勾选框 toggle，空输入框 focus 后 fill 设值，事件都触发了；有字的输入框、位置对不上的不做；下拉框、列表项（程序自己的窗口）退回真点击。全程用户在挪鼠标，没有等也没有打断。
+   - 评测（`ds-background`，form、explorer、chat 各 3 次，和同一天的 `ds-branch-full` 比）：9/9，键鼠时间 -53%（form -65%、chat -79%），工具 -9%，总耗时 -4%（在波动之内）。chat 有一次发了两条：子会话觉得第一条把"我会参加"说死了，自己发了一条更正，不是重复发送。省的时间不多，好处主要是不抢鼠标。
+   - 没做：macOS（`AXPress`、设 `AXValue`）、Linux（AT-SPI 的 Action、EditableText），只能在 CI 上验证。已知的小毛病：给输入框焦点后画面不变，照样多等 `NO_CHANGE_MS`（约 1 s）并说"画面没变"。
 4. **边写边执行**（没做，要先定）：插件能经 `ChildSession.subscribe` 收到 `tool_input` 增量，解析到一半的 `actions` 就开始做。但这样动作发生在 `model.responded` 进日志之前、审批之前：流中途断了，屏幕变了日志里却没有（I-5），审批的顺序也破了。要做得在内核里有"流式工具调用"。省下的是每轮生成剩下几步的时间（几百 token，1–2 s），代码模式和 `globalThis` 已经压掉大半输出。等第 1 项的数据。
 5. **直通和语音**（没做，要用户定）：`/do <目标>` 或桌面版按住说话，直接交给 computer 子会话，不经主会话（主会话每次交接多 2 轮，短指令最明显）；前面一层常用指令匹配（滚动、切标签页、打开某应用）不调模型。语音转文字可以用 `speech.ts` 已有的 sherpa-onnx + SenseVoice（目前只有 Windows），桌面版要加麦克风和快捷键。12-02 决定过不跳过主会话，那次是为了压拆开交；这次的理由是延迟和语音，不一样。
 6. **Live 模式**（先不做）：接实时多模态模型（Gemini Live / OpenAI Realtime），画面变了约每秒送一帧、说话时送音频，工具用现有的按编号动作、`look`、`say`，长任务交回普通子会话。要新的双向流 provider（现在的 provider 都是一问一答的 `complete`），还要定帧、转写、工具调用怎么进日志（I-5）。现在用的 deepseek、hy4、sensenova 都没有实时视频，Gemini 在国内还有网络问题。等第 1、5 项之后、确定要语音再说。
