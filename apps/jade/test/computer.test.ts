@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
+import { blind, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
 import { ESC_TWICE_MS, StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
 import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
 import { CSHARP, virtualKey, windowsDriver } from "../plugins/computer/windows.ts";
@@ -17,7 +17,7 @@ import { MACOS_SOURCE, macosDriver } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect & { own?: true }; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; stopAtCheck?: number; stopHow?: "esc"; resume?: boolean; frames?: boolean; media?: Media[]; sound?: Sound };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect & { own?: true }; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; stopAtCheck?: number; stopHow?: "esc"; resume?: boolean; fg?: number[]; frames?: boolean; media?: Media[]; sound?: Sound };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -81,8 +81,9 @@ function fakeDriver(opts: Opts = {}) {
       calls.push(`scrollto ${x} ${y} ${to}`);
       return to === "bottom" ? 100 : 0;
     },
+    // fg：依次给出的前台窗口（用完了一直给最后一个）
     async foreground() {
-      return 42;
+      return opts.fg ? (opts.fg.length > 1 ? opts.fg.shift()! : opts.fg[0]!) : 42;
     },
     ...(opts.resume
       ? {
@@ -636,6 +637,55 @@ describe("computer tool", () => {
     // wait 只认这次调用开始时的前台窗口（42）以外的新窗口
     expect(settles).toEqual(["200 1500 false", "0 2000 true avoid 42", "200 1500 false"]);
     expect(firstText(r)).toBe("Done: pressed win, waited 700 ms (until a new window appeared and settled), typed 1 characters. Screen now (1280x720):");
+  });
+
+  test("a wait after a step that already opened a new window only waits for it to settle", async () => {
+    // 按 win+r 之前前台是 42，之后是运行框 77：wait 开始时新窗口已经在前台，不再等它"出现"
+    const { settles, run } = setup({ fg: [42, 77], waited: { ms: 500, stable: true, changed: true } });
+    const r = await run({ actions: [{ action: "key", keys: "win+r" }, { action: "wait", ms: 2000 }, { action: "type", text: "notepad" }, { action: "wait", ms: 3000 }] });
+    expect(r.isError).toBeFalsy();
+    // 第二个 wait 只认 type 之前的前台窗口（77）以外的：打字没换窗口，照旧等新窗口
+    expect(settles).toEqual(["200 1500 false", "0 2000 seen avoid 42", "200 1500 false", "0 3000 true avoid 77"]);
+    expect(firstText(r)).toContain("pressed win+r, waited 500 ms (a new window had appeared and settled), typed 7 characters, waited 500 ms (until a new window appeared and settled)");
+  });
+
+  test("a wait after a step that changed its window only waits for the screen to settle; nothing changed yet waits for a change", async () => {
+    const changed = setup({ probe: {}, waited: { ms: 500, stable: true, changed: true } });
+    await changed.run({ action: "screenshot" });
+    const r = await changed.run({ actions: [{ action: "scroll", x: 10, y: 10, amount: 5 }, { action: "wait", ms: 1500 }] });
+    // 下一步是 wait 时滚动前也记 baseline（平常滚动不记）
+    expect(changed.calls.filter((c) => c.startsWith("baseline"))).toEqual(["baseline", "baseline off"]);
+    expect(changed.settles).toEqual(["200 1500 false", "0 1500 seen avoid 42"]);
+    expect(firstText(r)).toContain("waited 500 ms (the window had changed and settled)");
+
+    // 点了链接画面还没变（网页还没回来）：照旧等变化
+    const not = setup({ probe: { unchanged: true }, waited: { ms: 1500, stable: false, changed: false } });
+    await not.run({ action: "screenshot" });
+    await not.run({ actions: [{ action: "click", x: 10, y: 10 }, { action: "wait", ms: 1500 }] });
+    expect(not.settles.at(-1)).toBe("0 1500 true avoid 42");
+  });
+
+  test("a wait that ends early still waits while the browser shows its stop button", async () => {
+    const doc: Element = { role: "document", name: "", x: 0, y: 200, width: 1000, height: 800 };
+    const stop: Element = { role: "button", name: "Stop", x: 100, y: 100, width: 60, height: 60 };
+    const { run } = setup({ fg: [42, 77], elements: [stop, doc], waited: { ms: 100, stable: true, changed: true } });
+    // 约 300 ms 后加载完（停止换回重新加载）
+    setTimeout(() => (stop.name = "Reload"), 300);
+    const t = performance.now();
+    const r = await run({ actions: [{ action: "key", keys: "enter" }, { action: "wait", ms: 2000 }] });
+    expect(performance.now() - t).toBeGreaterThanOrEqual(250);
+    expect(firstText(r)).toMatch(/waited \d+ ms \(a new window had appeared and settled\)/);
+  });
+
+  test("waitSeen: a new window in front, or the last step changed the window still in front", () => {
+    expect(waitSeen(77, 42, undefined)).toBe("window");
+    expect(waitSeen(42, 42, { before: 42, after: 42, changed: true })).toBe("screen");
+    // 开始菜单关了回到原来的窗口：上一步做之前前台是开始菜单，不算
+    expect(waitSeen(42, 42, { before: 9, after: 42, changed: true })).toBeUndefined();
+    expect(waitSeen(42, 42, { before: 42, after: 42, changed: false })).toBeUndefined();
+    expect(waitSeen(42, 42, { before: 42, after: 42 })).toBeUndefined();
+    expect(waitSeen(undefined, 42, undefined)).toBeUndefined();
+    expect(waitSeen(0, 42, undefined)).toBeUndefined();
   });
 
   test("when the screen can not be watched it falls back to fixed waits", async () => {
@@ -1405,6 +1455,15 @@ print(json.dumps(out))
     expect(out.since).toEqual([true, false]);
     expect(out.typed).toBe(`ERR ${USER_TYPED.replace("{0}", "3").replace("{1}", "9")}`);
     expect(out.esc).toEqual(["STOP esc", "STOP esc", "STOP esc"]);
+  });
+
+  test("the three helpers take settle mode 2 (the change was already seen): changed from the start, then the same stability as a wait", () => {
+    expect(CSHARP).toContain('a.Length > 3 && (a[3] == "1" || a[3] == "2")');
+    expect(CSHARP).toContain("bool changed = seen;");
+    expect(MACOS_SOURCE).toContain('a.count > 3 && (a[3] == "1" || a[3] == "2")');
+    expect(MACOS_SOURCE).toContain("var changed = seen");
+    expect(LINUX_SOURCE).toContain('a[3] in ("1", "2"), i(4), len(a) > 3 and a[3] == "2"');
+    expect(LINUX_SOURCE).toContain("prev, changed, stable = first, seen, 0");
   });
 
   test("the three helpers stop on Esc pressed twice by the user, and resume clears it before the stop check", () => {

@@ -14,11 +14,11 @@ export type Bucket = (typeof BUCKETS)[number];
 /**
  * settle 分三种（tool.ts 里的三处，按参数认）：每步之后等画面停下（change 为 false）是 settle；
  * 点击、按键、打字之后画面一点没变，再多等一会儿看有没有反应（avoid 是 0，NO_CHANGE_MS）是 unchanged；
- * 模型要的 wait（等新窗口出来，avoid 是调用开始时的前台窗口或者没给）是 wait
+ * 模型要的 wait（等新窗口出来，avoid 是这串步骤开始前的前台窗口或者没给；change 是 "seen" 时只等画面停下）是 wait
  */
 function settleKind(args: unknown[]): Bucket {
   if (!args[2]) return "settle";
-  return args[4] === 0 ? "unchanged" : "wait";
+  return args[2] === true && args[4] === 0 ? "unchanged" : "wait";
 }
 
 /** 驱动的方法归到哪一段；不在这里的（close、idle、resume）不计时 */

@@ -319,10 +319,10 @@ interface Op {
   /** 换了前台窗口：之后不再按旧列表的编号点 */
   switches?: boolean;
   /**
-   * start：这次调用开始时的前台窗口（wait 只认它以外的新窗口）；at 的 probe：查这一点上是什么（点击、拖动的起点），之后的截图上画红圈标出来；
-   * held：按住没松开的键（key_down 加、key_up 减）
+   * start：这串步骤（上一个 wait 之后）开始时的前台窗口（wait 只认它以外的新窗口）；at 的 probe：查这一点上是什么（点击、拖动的起点），之后的截图上画红圈标出来；
+   * held：按住没松开的键（key_down 加、key_up 减）；seen（wait）：等的变化在前面的步骤里已经有了（见 waitSeen）
    */
-  run: (d: Driver, at: (s: Step, probe?: boolean) => Promise<Point>, signal: AbortSignal, start: number | undefined, held: Set<string>) => Promise<string>;
+  run: (d: Driver, at: (s: Step, probe?: boolean) => Promise<Point>, signal: AbortSignal, start: number | undefined, held: Set<string>, seen?: Seen) => Promise<string>;
 }
 
 /** 一步没做成，但屏幕可能已经变了（下拉框开着）：后面的步骤不做，照样截图交回 */
@@ -906,8 +906,14 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
       return {
         needsPoint: false,
         settles: true,
-        // 最多等 ms：调用开始时的前台窗口以外的新窗口出来、停下来就提前结束；同一个窗口里加载网页、等的东西还没出现时等满
-        run: async (d, __, signal, start) => {
+        // 最多等 ms：开始时的前台窗口以外的新窗口出来、停下来就提前结束；同一个窗口里加载网页、等的东西还没出现时等满。
+        // 前面的步骤里已经变了（seen）：只等画面停下来，浏览器还在加载时等它加载完
+        run: async (d, __, signal, start, ___, seen) => {
+          if (seen) {
+            const r = await settle(d, 0, ms!, "seen", signal, start);
+            const took = r.ms + (r.stable ? await pageLoaded(d, ms! - r.ms, signal) : 0);
+            return r.stable ? `waited ${took} ms (${seen === "window" ? "a new window had appeared" : "the window had changed"} and settled)` : `waited ${took} ms`;
+          }
           const r = await settle(d, 0, ms!, true, signal, start);
           return r.changed && r.stable ? `waited ${r.ms} ms (until a new window appeared and settled)` : `waited ${r.ms} ms`;
         },
@@ -1323,7 +1329,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /** 等界面停下来；看不了屏幕（锁屏、UAC 的安全桌面）时退回固定等 min（change 时等满 max） */
-async function settle(d: Driver, min: number, max: number, change: boolean, signal: AbortSignal, avoid?: number): Promise<Settled> {
+async function settle(d: Driver, min: number, max: number, change: boolean | "seen", signal: AbortSignal, avoid?: number): Promise<Settled> {
   try {
     return await d.settle(min, max, change, signal, avoid);
   } catch (err) {
@@ -1362,6 +1368,10 @@ interface RunState {
   noRing?: true;
   /** 那一点上的控件类型（at() 查到的）：点在输入框里画面没变，是光标本来就在那里，不是点空了 */
   markRole?: string;
+  /** wait 用：上一个 wait 之后第一步做之前的前台窗口。之后前台换成别的窗口，就是步骤打开了新窗口 */
+  avoid?: number;
+  /** wait 用：上一步做之前、之后的前台窗口，和它让那个窗口变了没有（和做之前的 baseline 比） */
+  last?: { before?: number; after?: number; changed?: boolean };
 }
 
 /** 按 view 检查每一步要点的地方（编号、坐标）；不对时返回错误 */
@@ -1446,20 +1456,34 @@ async function perform(
       .sort((a, b) => a.width * a.height - b.width * b.height)[0];
     return { x, y, label: `at (${s.x}, ${s.y})${under ? ` on ${named(under)}` : ""}`, ...(under ? { role: under.role } : {}) };
   };
-  const start = ops.some((o) => o.settles) ? await d.foreground(signal).catch(() => undefined) : undefined;
+  const fg = () => d.foreground(signal).catch((err) => (err instanceof StoppedError ? Promise.reject(err) : undefined));
+  // 前台窗口，上一步做完时查的（这次 perform 里）：下一步做之前不用再查
+  let known: number | undefined;
   for (const [i, op] of ops.entries()) {
     ended?.throwIfAborted();
+    const action = steps[i]!.action ?? "";
     // 实时：wait 就是等这么久（不等新窗口），之后也不等界面停下
-    if (state.realtime && steps[i]!.action === "wait") {
+    if (state.realtime && action === "wait") {
       await pause(d, steps[i]!.ms!, signal);
       done.push(`waited ${steps[i]!.ms} ms`);
       continue;
     }
-    // 做之前记下画面，做完看变没变（wait、换窗口这些自己等的不看）
-    const watch = !state.realtime && !op.settles && !op.switches && WATCHED.has(steps[i]!.action ?? "") && d.baseline ? d.baseline : undefined;
+    let start: number | undefined, seen: Seen | undefined, before: number | undefined;
+    if (op.settles) {
+      const now = await fg();
+      start = state.avoid ?? now;
+      seen = waitSeen(now, start, state.last);
+      state.avoid = state.last = known = undefined;
+    } else if (!state.realtime) {
+      before = known ?? (await fg());
+      state.avoid ??= before;
+    }
+    // 做之前记下画面，做完看变没变（wait、换窗口这些自己等的不看）；下一步是 wait 时也记，wait 用它知道这一步让窗口变了没有
+    const watched = WATCHED.has(action);
+    const watch = !state.realtime && !op.settles && !op.switches && (watched || steps[i + 1]?.action === "wait") && d.baseline ? d.baseline : undefined;
     if (watch) await quietly(watch(signal), signal);
     try {
-      done.push(await op.run(d, at, signal, start, state.held));
+      done.push(await op.run(d, at, signal, start, state.held, seen));
     } catch (err) {
       if (watch) await quietly(watch(signal, true), signal);
       // 驱动拒绝点到 jade 自己的窗口上：多半是按截图估的坐标在没最大化的窗口外面，说出窗口的范围，并交回一张新截图
@@ -1472,16 +1496,45 @@ async function perform(
     if (op.switches) state.switched = true;
     if (op.settles || state.realtime) continue;
     let r = await settle(d, SETTLE_MIN_MS, SETTLE_MAX_MS, false, signal);
-    if (!watch) continue;
-    let ms = r.ms;
-    // 一点没变：慢的界面过一会儿才有反应，再等一会儿（变了就停）
-    if (r.sinceBaseline === false) {
-      r = await settle(d, 0, NO_CHANGE_MS, true, signal, 0);
-      ms += r.ms;
+    if (watch) {
+      let ms = r.ms;
+      // 一点没变：慢的界面过一会儿才有反应，再等一会儿（变了就停）
+      if (watched && r.sinceBaseline === false) {
+        r = await settle(d, 0, NO_CHANGE_MS, true, signal, 0);
+        ms += r.ms;
+      }
+      await quietly(watch(signal, true), signal);
+      if (watched && r.sinceBaseline === false) done[done.length - 1] += ` ${unchanged(action, ms, state.markRole, !state.noRing)}`;
     }
-    await quietly(watch(signal, true), signal);
-    if (r.sinceBaseline === false) done[done.length - 1] += ` ${unchanged(steps[i]!.action!, ms, state.markRole, !state.noRing)}`;
+    known = await fg();
+    state.last = { before, after: known, ...(watch && r.sinceBaseline !== undefined ? { changed: r.sinceBaseline } : {}) };
   }
+}
+
+/** wait 等的变化在它之前的步骤里已经有了：window 是前台换成了新窗口，screen 是上一步让它所在的窗口变了、那个窗口还在前台 */
+type Seen = "window" | "screen";
+
+/**
+ * 每一步之后本来就要等界面停下，步骤打开的窗口、翻到的页面多半在 wait 开始前就出来了。原来 wait 只认它开始以后的变化，
+ * 这时就等满（2026-12-16 的评测：win+r 打开记事本后的 wait 3000、资源管理器回车进目录后的 wait 2000、按 End 之后的 wait 3000 都等满了）。
+ * now：wait 开始时的前台窗口；start：这串步骤开始前的；last：上一步。上一步没让窗口变（点了链接，网页还没回来）时照旧等变化
+ */
+export function waitSeen(now: number | undefined, start: number | undefined, last: RunState["last"]): Seen | undefined {
+  if (now === undefined || now === 0) return undefined;
+  if (start !== undefined && now !== start) return "window";
+  if (last?.changed && last.before === now && last.after === now) return "screen";
+  return undefined;
+}
+
+/** 浏览器还在加载（工具栏上有"停止"）时等它加载完，最多 ms；返回多等了多少毫秒 */
+async function pageLoaded(d: Driver, ms: number, signal: AbortSignal): Promise<number> {
+  const t = Date.now();
+  while (Date.now() - t < ms) {
+    const elements = await d.elements(MAX_ELEMENTS, signal).catch((err) => (err instanceof StoppedError ? Promise.reject(err) : undefined));
+    if (!elements || !pageLoading(elements)) break;
+    await pause(d, Math.max(0, Math.min(300, ms - (Date.now() - t))), signal);
+  }
+  return Date.now() - t;
 }
 
 const TEXT_ROLES = new Set(["edit", "document", "combobox"]);

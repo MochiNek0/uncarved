@@ -936,7 +936,8 @@ public static class JadeComputer {
   // 而且连续 CHANGE_STABLE 次一样才算。原来只看画面：按 enter 打开应用时，开始菜单一关、回到原来的窗口，
   // 画面就"变过又停下"，应用还没出来就往下走，后面打的字进了原来的窗口（VS Code）；资源管理器画出来以后还要一会儿才接得住键盘
   const int CHANGE_STABLE = 5;
-  static string Settle(int min, int max, bool change, long avoid) {
+  // seen（settle 的第三项是 2）：等的变化已经有了（新窗口在步骤里就出来了、画面已经变过），只等它连续 CHANGE_STABLE 次一样
+  static string Settle(int min, int max, bool change, long avoid, bool seen) {
     var t = System.Diagnostics.Stopwatch.StartNew();
     // baseline 留着，直到下一次 baseline 命令：一步之后可能等两回（第一回没变时再多等一会儿），两回都和它比
     byte[] bse = baseFp;
@@ -944,7 +945,7 @@ public static class JadeComputer {
     string bc = baseCaret;
     bool since = bse != null && (Differs(bse, Exact(), bn) || Caret() != bc);
     byte[] first = Fingerprint(), prev = first;
-    bool changed = false;
+    bool changed = seen;
     int same = 0;
     while (true) {
       Thread.Sleep(STEP);
@@ -1939,7 +1940,7 @@ public static class JadeComputer {
     if (a[0] == "elements") return Elements(int.Parse(a[1]), a.Length > 2 && a[2] == "1");
     if (a[0] == "texts") return Texts(int.Parse(a[1]));
     if (a[0] == "page") return Page(int.Parse(a[1]));
-    if (a[0] == "settle") return Settle(int.Parse(a[1]), int.Parse(a[2]), a.Length > 3 && a[3] == "1", a.Length > 4 ? long.Parse(a[4]) : 0);
+    if (a[0] == "settle") return Settle(int.Parse(a[1]), int.Parse(a[2]), a.Length > 3 && (a[3] == "1" || a[3] == "2"), a.Length > 4 ? long.Parse(a[4]) : 0, a.Length > 3 && a[3] == "2");
     if (a[0] == "fg") return "OK " + GetForegroundWindow().ToInt64();
     if (a[0] == "crops") return Sheets(a.Length > 1 ? a[1] : "");
     // 前台窗口看得见的范围：DWMWA_EXTENDED_FRAME_BOUNDS（9）不含四周看不见的拖动边框，取不到时用 GetWindowRect

@@ -325,11 +325,11 @@ func same(_ a: [UInt8], _ b: [UInt8]) -> Bool {
   }
   return true
 }
-func settle(_ min: Int, _ max: Int, _ change: Bool, _ avoid: Int64) -> String {
+func settle(_ min: Int, _ max: Int, _ change: Bool, _ avoid: Int64, _ seen: Bool = false) -> String {
   let t0 = Date()
   let first = fingerprint()
   var prev = first
-  var changed = false
+  var changed = seen
   var stable = 0
   while true {
     usleep(100_000)
@@ -1040,7 +1040,7 @@ func run(_ line: String) throws -> String {
     // 前台窗口的范围（点）：OK 左 上 右 下 [o]（o：是 jade 自己的窗口），没有时只有 OK
     guard let r = frontWindow()?.rect else { return "OK" }
     return "OK \(Int(r.minX)) \(Int(r.minY)) \(Int(r.maxX)) \(Int(r.maxY))\(isOwn(frontPid()) ? " o" : "")"
-  case "settle": return settle(i(1), i(2), a.count > 3 && a[3] == "1", a.count > 4 ? Int64(a[4]) ?? 0 : 0)
+  case "settle": return settle(i(1), i(2), a.count > 3 && (a[3] == "1" || a[3] == "2"), a.count > 4 ? Int64(a[4]) ?? 0 : 0, a.count > 3 && a[3] == "2")
   case "fg": return "OK \(frontWindow()?.id ?? 0)"
   case "title": return "OK \(b64(title(), 512))"
   case "idle": return idleReply()

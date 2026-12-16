@@ -1315,10 +1315,10 @@ def same(a, b):
                 return False
     return True
 
-def settle(lo, hi, change, avoid):
+def settle(lo, hi, change, avoid, seen=False):
     t0 = time.monotonic()
     first = fingerprint()
-    prev, changed, stable = first, False, 0
+    prev, changed, stable = first, seen, 0
     while True:
         time.sleep(0.1)
         cur = fingerprint()
@@ -1650,7 +1650,7 @@ def run(line):
         r = active_rect()
         return "OK %d %d %d %d" % (r[0], r[1], r[0] + r[2], r[1] + r[3]) if r else "OK"
     if a[0] == "settle":
-        return settle(i(1), i(2), len(a) > 3 and a[3] == "1", i(4))
+        return settle(i(1), i(2), len(a) > 3 and a[3] in ("1", "2"), i(4), len(a) > 3 and a[3] == "2")
     if a[0] == "fg":
         return "OK %d" % active()
     if a[0] == "title":

@@ -80,11 +80,14 @@ describe("settle kinds", () => {
     await t.settle(0, 2000, true, s, 42);
     await t.settle(0, 2000, true, s, undefined);
     await t.settle(0, 1000, true, s, 0);
+    // 已经变过的 wait（seen）没有开始前的前台窗口时也算 wait，不算 unchanged
+    await t.settle(0, 2000, "seen", s, 0);
     await t.baseline!(s);
     const r = clock.done();
     expect(r.settle).toBeGreaterThanOrEqual(10);
-    expect(r.wait).toBeGreaterThanOrEqual(25);
+    expect(r.wait).toBeGreaterThanOrEqual(40);
     expect(r.unchanged).toBeGreaterThanOrEqual(10);
-    expect(r.commands).toBe(5);
+    expect(r.unchanged).toBeLessThan(30);
+    expect(r.commands).toBe(6);
   });
 });

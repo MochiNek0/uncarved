@@ -226,9 +226,10 @@ export interface Driver {
   /**
    * 等前台窗口不再变化：至少 minMs，之后每 100 ms 看一次，连续两次一样就返回，最多 maxMs。
    * change：要等到一个新窗口（前台不是 avoid 的窗口）出来、画面变过、连续约 0.5 s 不变才算（等一个还没出现的窗口）。
+   * "seen"：等的变化已经有了（步骤里新窗口已经出来、画面已经变过），只等它连续约 0.5 s 不变（协议里写 2）。
    * 返回用了多少毫秒、停下来没有、变过没有
    */
-  settle(minMs: number, maxMs: number, change: boolean, signal: AbortSignal, avoid?: number): Promise<Settled>;
+  settle(minMs: number, maxMs: number, change: boolean | "seen", signal: AbortSignal, avoid?: number): Promise<Settled>;
   /** 前台窗口的编号（0：没有） */
   foreground(signal: AbortSignal): Promise<number>;
   /** 前台窗口的标题（没有前台窗口时是空的） */
@@ -482,7 +483,7 @@ const PASTE_MS = 1_500;
  *   reveal base64(文字) [base64(after)] → OK base64(找到的名字) 类型 同档的个数 看得见(1|0) base64(每个前面的文字，一行一个)，找不到时 ERR（只有 HelperOptions.reveal 时才发）
  *   ocr 最多几个字符         → OK x|y|w|h|base64|指纹 ...（只有 HelperOptions.ocr 时才发，见 parseOcr）
  *   crops x,y,w,h,编号;...   → OK base64(PNG) ...（同上）
- *   settle 最少 最多 0|1 避开的窗口 → OK 毫秒 停下来(1|0) 变过(1|0) [和 baseline 比变过(1|0)]
+ *   settle 最少 最多 0|1|2 避开的窗口 → OK 毫秒 停下来(1|0) 变过(1|0) [和 baseline 比变过(1|0)]
  *   baseline [off]           → OK（记下前台窗口的样子，之后 settle 的回复里多一项，off 时不再比；只有 HelperOptions.probe 时才发）
  *   labels 质量 [x,y,w,h,编号;...] → OK base64（在上一次 shot 的图上画编号；只有 HelperOptions.probe 时才发）
  *   zoom x y w h 长边 质量 k 左 上 [x,y,w,h,编号;...] → OK 宽 高 倍数 base64（现截一块放大，画截图坐标的网格；同上）
@@ -650,7 +651,7 @@ export function helperDriver(opts: HelperOptions): Driver {
       return Number((await run("fg", signal)).split(" ")[1]);
     },
     async settle(minMs, maxMs, change, signal, avoid) {
-      const [, ms, stable, changed, since] = (await run(`settle ${Math.round(minMs)} ${Math.round(maxMs)} ${change ? 1 : 0} ${avoid ?? 0}`, signal)).split(" ");
+      const [, ms, stable, changed, since] = (await run(`settle ${Math.round(minMs)} ${Math.round(maxMs)} ${change === "seen" ? 2 : change ? 1 : 0} ${avoid ?? 0}`, signal)).split(" ");
       return { ms: +ms!, stable: stable === "1", changed: changed === "1", ...(since === "1" || since === "0" ? { sinceBaseline: since === "1" } : {}) };
     },
     async title(signal) {
