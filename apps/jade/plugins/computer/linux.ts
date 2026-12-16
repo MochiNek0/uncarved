@@ -1636,6 +1636,106 @@ def keysym_of(ch):
     cp = ord(ch)
     return cp if 0x20 <= cp <= 0x7e or 0xa0 <= cp <= 0xff else 0x01000000 | cp
 
+# ---------- 后台模式（同 Windows 的 press、fill；pick 还没有，select 照旧点开再点） ----------
+# 在前台窗口的树里找类型一样、位置对得上（每边差 6 像素以内）的控件（AT-SPI 没有可靠的"这一点上是什么"：坐标要经 COORD 换算）。
+# 按钮、链接、菜单项、勾选框、下拉框做它的动作（click、press、activate……），空的输入框只给焦点；
+# 列表项、标签页、单选框只在网页里（往上有 DOCUMENT_WEB）做，程序自己的窗口照旧真点击（同 Windows）
+ITEMS = ("listitem", "treeitem", "dataitem", "tabitem", "radiobutton")
+
+def node_role(a, st):
+    r = a.get_role()
+    if r == R.TEXT:
+        return "document" if st.contains(S.MULTI_LINE) else "edit"
+    return ROLES.get(r)
+
+def find_node(test):
+    win = front_accessible()
+    if win is None or not COORD[3]:
+        return None
+    budget = {"nodes": 0, "until": time.monotonic() + 2}
+
+    def walk(a, depth, web):
+        if depth > 60 or budget["nodes"] > 4000 or time.monotonic() > budget["until"]:
+            return None
+        budget["nodes"] += 1
+        try:
+            st = a.get_state_set()
+            if not st.contains(S.SHOWING):
+                return None
+            r = a.get_role()
+            if test(a, st):
+                return (a, st, web)
+        except Exception:
+            return None
+        web = web or r == R.DOCUMENT_WEB
+        for c in children(a):
+            got = walk(c, depth + 1, web)
+            if got:
+                return got
+        return None
+
+    return walk(win, 0, False)
+
+def empty_editable(a, st):
+    try:
+        return st.contains(S.EDITABLE) and (st.contains(S.ENABLED) or st.contains(S.SENSITIVE)) and a.get_role() != R.PASSWORD_TEXT and text_of(a, 1) == ""
+    except Exception:
+        return False
+
+def do_named(a, prefer):
+    try:
+        names = [(Atspi.Action.get_action_name(a, k) or "").lower() for k in range(Atspi.Action.get_n_actions(a))]
+    except Exception:
+        return False
+    for p in prefer:
+        if p in names:
+            try:
+                return bool(Atspi.Action.do_action(a, names.index(p)))
+            except Exception:
+                return False
+    return False
+
+def ui_press(x, y, w, h, want, web):
+    if own(active_pid()):
+        return "OK -"
+
+    def same(a, st):
+        if node_role(a, st) != want:
+            return False
+        f = extents(a)
+        return bool(f) and all(abs(p - q) <= 6 for p, q in zip(f, (x, y, w, h)))
+
+    got = find_node(same)
+    if not got:
+        return "OK -"
+    a, st, inweb = got
+    if not st.contains(S.ENABLED) and not st.contains(S.SENSITIVE):
+        return "OK -"
+    if want in ITEMS and not (web or inweb):
+        return "OK -"
+    if want in ("edit", "document"):
+        if not empty_editable(a, st):
+            return "OK -"
+        try:
+            return "OK focus" if Atspi.Component.grab_focus(a) else "OK -"
+        except Exception:
+            return "OK -"
+    prefer = {"checkbox": ("toggle", "click", "press", "activate"), "combobox": ("press", "click", "activate")}.get(want, ("click", "press", "activate", "jump"))
+    if not do_named(a, prefer):
+        return "OK -"
+    return "OK " + {"checkbox": "toggle", "combobox": "expand"}.get(want, "select" if want in ITEMS else "invoke")
+
+def ui_fill(text):
+    if "\n" in text or "\t" in text or own(active_pid()):
+        return "OK 0"
+    got = find_node(lambda a, st: st.contains(S.FOCUSED) and st.contains(S.EDITABLE))
+    if not got or not empty_editable(got[0], got[1]):
+        return "OK 0"
+    try:
+        return "OK 1" if Atspi.EditableText.set_text_contents(got[0], text) else "OK 0"
+    except Exception:
+        return "OK 0"
+
 def run(line):
     new_command()
     a = line.split(" ")
@@ -1665,6 +1765,13 @@ def run(line):
     stop = stop_reason()
     if stop:
         return stop
+    # 后台模式：不动真键鼠，不等用户停手（上面查过急停）
+    if a[0] == "press":
+        return ui_press(i(1), i(2), i(3), i(4), a[5] if len(a) > 5 else "", len(a) > 6 and a[6] == "1")
+    if a[0] == "fill":
+        return ui_fill(base64.b64decode(a[1]).decode("utf-8").replace("\r", ""))
+    if a[0] == "pick":
+        return "OK -"
     # 键鼠动作：用户正在用电脑时先等他停手（scrollto 不动鼠标，也等：同 Windows）
     if a[0] in ("click", "move", "drag", "scroll", "scrollto", "type", "key"):
         busy = wait_for_user()
@@ -1831,6 +1938,7 @@ export function linuxDriver(ownPid = process.pid): Driver {
     window: true,
     idle: true,
     esc: true,
+    uia: true,
     async start() {
       if (onWayland) installGnomeExtension();
       return spawn("python3", ["-u", "-c", onWayland ? WAYLAND_SOURCE : LINUX_SOURCE], {

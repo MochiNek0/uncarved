@@ -1027,6 +1027,73 @@ func crops(_ spec: String) throws -> String {
   return out
 }
 
+// ---------- 后台模式（同 Windows 的 press、fill；pick 还没有，select 照旧点开再点） ----------
+// 在列表里那个控件的中心问是什么，往上找类型一样、位置对得上（每边差 6 点以内）的；按钮、链接、菜单项、勾选框、下拉框 AXPress，
+// 空的输入框只给焦点。列表项、标签页、单选框只在网页里（往上有 AXWebArea）按，程序自己的窗口照旧真点击（同 Windows）
+func axRole(_ e: AXUIElement) -> String? { role(str(e, kAXRoleAttribute) ?? "", str(e, kAXSubroleAttribute)) }
+func matchAt(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ want: String) -> AXUIElement? {
+  let c = CGPoint(x: Double(x) + Double(w) / 2, y: Double(y) + Double(h) / 2)
+  if isOwn(ownerAt(c)) { return nil }
+  let sys = AXUIElementCreateSystemWide()
+  AXUIElementSetMessagingTimeout(sys, 1.0)
+  var hit: AXUIElement?
+  guard AXUIElementCopyElementAtPosition(sys, Float(c.x), Float(c.y), &hit) == .success, var e = hit else { return nil }
+  for _ in 0..<6 {
+    if axRole(e) == want, let f = frame(e), abs(f.minX - CGFloat(x)) <= 6, abs(f.minY - CGFloat(y)) <= 6, abs(f.width - CGFloat(w)) <= 6, abs(f.height - CGFloat(h)) <= 6 { return e }
+    guard let p = attr(e, kAXParentAttribute) else { return nil }
+    e = p as! AXUIElement
+  }
+  return nil
+}
+func inWeb(_ e: AXUIElement) -> Bool {
+  var cur = e
+  for _ in 0..<60 {
+    guard let p = attr(cur, kAXParentAttribute) else { return false }
+    cur = p as! AXUIElement
+    if str(cur, kAXRoleAttribute) == "AXWebArea" { return true }
+  }
+  return false
+}
+func actionNames(_ e: AXUIElement) -> [String] {
+  var v: CFArray?
+  return AXUIElementCopyActionNames(e, &v) == .success ? (v as? [String]) ?? [] : []
+}
+// 空的、能改的输入框（不是密码框）
+func emptyEditable(_ e: AXUIElement) -> Bool {
+  let r = str(e, kAXRoleAttribute) ?? ""
+  guard ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(r), str(e, kAXSubroleAttribute) != "AXSecureTextField",
+        (attr(e, kAXEnabledAttribute) as? Bool) != false else { return false }
+  var settable: DarwinBoolean = false
+  guard AXUIElementIsAttributeSettable(e, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue else { return false }
+  return (str(e, kAXValueAttribute) ?? "").isEmpty
+}
+func axPress(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ want: String, _ web: Bool) -> String {
+  guard let e = matchAt(x, y, w, h, want), (attr(e, kAXEnabledAttribute) as? Bool) != false else { return "OK -" }
+  let item = ["listitem", "treeitem", "dataitem", "tabitem", "radiobutton"].contains(want)
+  if item && !web && !inWeb(e) { return "OK -" }
+  if want == "edit" || want == "document" {
+    guard emptyEditable(e), AXUIElementSetAttributeValue(e, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else { return "OK -" }
+    return "OK focus"
+  }
+  guard actionNames(e).contains(kAXPressAction as String) else { return "OK -" }
+  AXUIElementSetMessagingTimeout(e, 1.5)
+  let r = AXUIElementPerformAction(e, kAXPressAction as CFString)
+  // 打开模态窗口的按钮要等它关掉才回，超时是 cannotComplete：已经按了（同 Windows 的 PRESS_MS）
+  guard r == .success || r == .cannotComplete else { return "OK -" }
+  return "OK " + (want == "checkbox" ? "toggle" : want == "combobox" ? "expand" : item ? "select" : "invoke")
+}
+// 打字：键盘焦点在前台程序里一个空的、能改的输入框、没有换行和制表符时直接设值
+func axFill(_ text: String) -> String {
+  if text.contains("\n") || text.contains("\t") { return "OK 0" }
+  guard let pid = frontPid(), !isOwn(pid) else { return "OK 0" }
+  let app = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(app, 1.0)
+  guard let f = attr(app, kAXFocusedUIElementAttribute) else { return "OK 0" }
+  let e = f as! AXUIElement
+  guard emptyEditable(e) else { return "OK 0" }
+  return AXUIElementSetAttributeValue(e, kAXValueAttribute as CFString, text as CFString) == .success ? "OK 1" : "OK 0"
+}
+
 func run(_ line: String) throws -> String {
   let a = line.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
   func i(_ k: Int) -> Int { k < a.count ? Int(a[k]) ?? 0 : 0 }
@@ -1053,6 +1120,15 @@ func run(_ line: String) throws -> String {
   try needAccess()
   startWatch()
   if let s = stopped() { return s }
+  // 后台模式：不动真键鼠，不等用户停手（上面查过急停）
+  switch a[0] {
+  case "press": return axPress(i(1), i(2), i(3), i(4), a.count > 5 ? a[5] : "", a.count > 6 && a[6] == "1")
+  case "fill":
+    guard let d = Data(base64Encoded: a.count > 1 ? a[1] : ""), let s = String(data: d, encoding: .utf8) else { throw Fail("bad text") }
+    return axFill(s.replacingOccurrences(of: "\r", with: ""))
+  case "pick": return "OK -"
+  default: break
+  }
   // 键鼠动作：用户正在用电脑时先等他停手（scrollto 不动鼠标，也等：同 Windows）
   if ["click", "move", "drag", "scroll", "scrollto", "type", "key"].contains(a[0]), let busy = waitForUser() { return busy }
   switch a[0] {
@@ -1160,6 +1236,7 @@ export function macosDriver(ownPid = process.pid): Driver {
     ocr: true,
     idle: true,
     esc: true,
+    uia: true,
     async start(signal) {
       const bin = await compiled(signal);
       return spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, JADE_COMPUTER_PID: String(ownPid) } });

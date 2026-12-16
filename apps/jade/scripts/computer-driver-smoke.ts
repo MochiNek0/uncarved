@@ -193,6 +193,14 @@ try {
         await windowAndTexts(edit, "Hello from jade");
         // 把 GTK 窗口的进程当成 jade：它的窗口在前台时不打字、不按键，点它被拒
         await refusedIn(linuxDriver(app.pid), centre(edit), "Hi Ada é");
+        // 后台模式：清空输入框（真键鼠），再给它焦点、设值、按按钮，都不动真鼠标
+        await driver.click(...centre(edit), "left", 1, signal());
+        await driver.key(["ctrl", "a"], signal());
+        await driver.key(["backspace"], signal());
+        await background(edit, "Hi Ada é");
+        const done = await driver.elements(80, signal());
+        check(done.some((e) => e.role === "edit" && e.value === "Bo"), "background: fill set the entry");
+        check(done.some((e) => e.role === "button" && e.name === "Hi Bo"), "background: press clicked the button");
       }
       app.kill();
     }
@@ -208,6 +216,19 @@ try {
   }
 } finally {
   driver.close();
+}
+
+/** 后台模式（press、fill）：空的输入框 field 给焦点、设成 Bo，再按名字是 button 的按钮 */
+async function background(field: Element, button: string) {
+  if (!driver.press || !driver.fill) return check(false, "background: the driver has press and fill");
+  check((await driver.press(field, signal())) === "focus", "background: press gives the empty field the focus");
+  check(await driver.fill("Bo", signal()), "background: fill sets the empty field");
+  check(!(await driver.fill("more", signal())), "background: fill leaves a field that has text alone");
+  await driver.settle(300, 1500, false, signal());
+  const b = (await driver.elements(80, signal())).find((e) => e.role === "button" && e.name === button);
+  check(!!b, `the ${button} button is in the element list`);
+  if (b) check((await driver.press(b, signal())) === "invoke", `background: press invokes ${button}`);
+  await driver.settle(300, 1500, false, signal());
 }
 
 /** window 是前台窗口（含 inside 的中心、比屏幕小），texts 里有 text */
@@ -412,6 +433,23 @@ async function textEdit(before: number) {
     await driver.settle(300, 2000, false, signal());
   } finally {
     dialog.kill();
+  }
+  // 后台模式：对话框的输入框给焦点、设值，按 OK，都不动真鼠标；对话框回的是填进去的字
+  const ask = spawn("osascript", ["-e", "activate", "-e", 'display dialog "Your name?" default answer "" buttons {"Cancel", "OK"}'], { stdio: ["ignore", "pipe", "ignore"] });
+  let answer = "";
+  ask.stdout!.on("data", (b) => (answer += b));
+  const asked = new Promise((r) => ask.on("close", r));
+  try {
+    await driver.settle(500, 5000, true, signal(), await driver.foreground(signal()));
+    const els = await driver.elements(80, signal());
+    console.log(`dialog elements:\n  ${show(els)}`);
+    const field = els.find((e) => e.role === "edit");
+    check(!!field, "the dialog's text field is in the element list");
+    if (field) await background(field, "OK");
+    await Promise.race([asked, new Promise((r) => setTimeout(r, 5000))]);
+    check(answer.includes("text returned:Bo"), `background: the dialog returned what fill set (${JSON.stringify(answer.trim())})`);
+  } finally {
+    ask.kill();
   }
   spawnSync("open", ["-a", "TextEdit"]);
   await driver.settle(500, 3000, false, signal());

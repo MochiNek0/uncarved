@@ -1544,8 +1544,28 @@ print(json.dumps(out))
     expect(press).toContain('if (!web && !InWeb(e)) return "OK -";');
     const pick = CSHARP.slice(CSHARP.indexOf("static string Pick("), CSHARP.indexOf("const int STEP = 100;"));
     expect(pick).toContain('if (e == null || !(web || InWeb(e))) return "OK -";');
-    expect(typeof windowsDriver().press).toBe("function");
-    expect(macosDriver().press).toBeUndefined();
+    for (const d of [windowsDriver(), macosDriver(), linuxDriver()]) {
+      expect(typeof d.press).toBe("function");
+      expect(typeof d.fill).toBe("function");
+    }
+  });
+
+  test("the macOS and Linux helpers' background commands skip the wait for the user, keep the stop check, and press items only in web pages", () => {
+    const mrun = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func run(_ line: String)"));
+    expect(mrun.indexOf('case "press":')).toBeGreaterThan(mrun.indexOf("if let s = stopped() { return s }"));
+    expect(mrun.indexOf('case "press":')).toBeLessThan(mrun.indexOf("let busy = waitForUser()"));
+    expect(mrun).toContain('case "pick": return "OK -"');
+    const mpress = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func axPress("), MACOS_SOURCE.indexOf("func axFill("));
+    expect(mpress).toContain('if item && !web && !inWeb(e) { return "OK -" }');
+    expect(mpress).toContain("kAXPressAction");
+    expect(MACOS_SOURCE).toContain('str(e, kAXSubroleAttribute) != "AXSecureTextField"');
+    for (const source of [LINUX_SOURCE, WAYLAND_SOURCE]) {
+      const lrun = source.slice(source.indexOf("def run(line):"));
+      expect(lrun.indexOf('if a[0] == "press":')).toBeGreaterThan(lrun.indexOf("stop = stop_reason()"));
+      expect(lrun.indexOf('if a[0] == "press":')).toBeLessThan(lrun.indexOf("busy = wait_for_user()"));
+      expect(source).toContain("if want in ITEMS and not (web or inweb):");
+      expect(source).toContain("a.get_role() != R.PASSWORD_TEXT");
+    }
   });
 
   test("the three helpers take settle mode 2 (the change was already seen): changed from the start, then the same stability as a wait", () => {
