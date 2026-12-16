@@ -74,6 +74,8 @@ const WATCHED = new Set(["click", "drag", "key", "type"]);
 const MAX_WAIT_MS = 10_000;
 /** 后台模式做的步骤在结果里注明 */
 const VIA = "via UI Automation";
+/** 后台模式点输入框只给了键盘焦点：结果以它结尾 */
+const FOCUSED = `(${VIA}: focus)`;
 const MAX_STEPS = 20;
 /** 长按最多按住这么久 */
 const MAX_HOLD_MS = 5000;
@@ -1518,13 +1520,15 @@ async function perform(
     let r = await settle(d, SETTLE_MIN_MS, SETTLE_MAX_MS, false, signal);
     if (watch) {
       let ms = r.ms;
+      // 后台模式只给输入框键盘焦点：画面本来就不变（光标常常不画出来），不再多等、不说"没变"
+      const expect = watched && !done[done.length - 1]!.endsWith(FOCUSED);
       // 一点没变：慢的界面过一会儿才有反应，再等一会儿（变了就停）
-      if (watched && r.sinceBaseline === false) {
+      if (expect && r.sinceBaseline === false) {
         r = await settle(d, 0, NO_CHANGE_MS, true, signal, 0);
         ms += r.ms;
       }
       await quietly(watch(signal, true), signal);
-      if (watched && r.sinceBaseline === false) done[done.length - 1] += ` ${unchanged(action, ms, state.markRole, !state.noRing)}`;
+      if (expect && r.sinceBaseline === false) done[done.length - 1] += ` ${unchanged(action, ms, state.markRole, !state.noRing)}`;
     }
     known = await fg();
     state.last = { before, after: known, ...(watch && r.sinceBaseline !== undefined ? { changed: r.sinceBaseline } : {}) };

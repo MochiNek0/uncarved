@@ -726,6 +726,22 @@ describe("computer tool", () => {
     expect(firstText(r)).toContain("typed 2 characters.");
   });
 
+  test("background mode giving a field the focus does not wait longer or say the screen did not change", async () => {
+    const { calls, settles, run } = setup({ elements: FORM, background: true, probe: { unchanged: true }, uia: { press: "focus" } });
+    await run({ action: "screenshot" });
+    const r = await run({ action: "click", element: 1 });
+    expect(calls).toContain("press edit 40,360 600x80");
+    expect(settles.at(-1)).toBe("200 1500 false");
+    expect(firstText(r)).toContain('clicked left on [1] edit "Email" (via UI Automation: focus).');
+    expect(firstText(r)).not.toContain("did not change");
+    // 别的接口（invoke）画面没变照旧多等、照旧说
+    const inv = setup({ elements: FORM, background: true, probe: { unchanged: true }, uia: { press: "invoke" } });
+    await inv.run({ action: "screenshot" });
+    const k = await inv.run({ action: "click", element: 3 });
+    expect(inv.settles.at(-1)).toBe("0 1000 true avoid 0");
+    expect(firstText(k)).toContain("did not change");
+  });
+
   test("background mode types into an empty field by setting its value, and selects in a web dropdown directly", async () => {
     const { calls, run } = setup({ elements: [{ role: "combobox", name: "Size", web: true, x: 40, y: 360, width: 200, height: 40 }], background: true, uia: { fill: true, pick: "Large" } });
     await run({ action: "screenshot" });
