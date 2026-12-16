@@ -15,6 +15,9 @@
 // CGEventPost、别的程序的）带着发的进程号，不算。监听要辅助功能的权限；装不上、被系统停用后开不回来时退回
 // CGEventSourceSecondsSinceLastEventType(.hidSystemState)，去掉 jade 自己刚发过事件之后 150 ms 里的（2026-12-16）。
 //
+// 急停：鼠标在左上角（STOP），或者用户双击了 Esc（同一个事件监听认，见 driver.ts 的 ESC_TWICE_MS；STOP esc，一直停到 resume）。
+// 监听装不上时只有左上角。
+//
 // 不碰 jade 自己的窗口（终端、编辑器，见 Swift 的 own）：打进去的字会变成用户的消息。type 每个字之前看前台应用还是不是开始时那个。
 // 有 ASCII 以外的字（中文）时经剪贴板粘贴，粘完换回用户原来的剪贴板：开着中文输入法时发出去的字会先进输入法。
 //
@@ -29,7 +32,7 @@ import { existsSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { helperDriver, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
+import { ESC_TWICE_MS, helperDriver, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
 
 const SWIFT = String.raw`
 import Foundation
@@ -585,6 +588,7 @@ let USER_QUIET_MS: Int64 = ${USER_QUIET_MS}
 let USER_WAIT_MS: Int64 = ${USER_WAIT_MS}
 let USER_BUSY = "ERR ${USER_BUSY}"
 let USER_TYPED = "ERR ${USER_TYPED}"
+let ESC_TWICE_MS: Int64 = ${ESC_TWICE_MS}
 // kCGAnyInputEventType
 let anyInput = CGEventType(rawValue: ~0)!
 func nowMs() -> Int64 { Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000) }
@@ -603,6 +607,9 @@ enum UserInput {
   static var port: CFMachPort?
   static var started = false
   static let me = Int64(getpid())
+  // 双击 Esc：用户上一次按下 Esc 的时刻（自动重复的不算），停了没有（resume 清掉）
+  static var lastEsc: Int64 = Int64.min / 2
+  static var escStop = false
   // 只给冒烟测试：第一次看用户动没动之后这么多毫秒里当用户一直在动
   static let testBusyMs = Int64(ProcessInfo.processInfo.environment["${TEST_BUSY_ENV}"] ?? "") ?? 0
   static var testBusyUntil: Int64 = -1
@@ -632,6 +639,15 @@ let userTap: CGEventTapCallBack = { _, type, event, _ in
     // 硬件来的：进程号是 0，或者来源是 HID 系统。jade 自己发的一律不算；发的鼠标事件之后 150 ms 里的移动也不算（同 Windows 的 SetCursorPos）
     if pid != UserInput.me && (pid == 0 || state == Int64(CGEventSourceStateID.hidSystemState.rawValue)) {
       if !(type == .mouseMoved && now < UserInput.injected + 150) { UserInput.last = now }
+      // 53：kVK_Escape；按住不放的自动重复不算
+      if type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode) == 53 && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+        if now - UserInput.lastEsc <= ESC_TWICE_MS {
+          UserInput.escStop = true
+          UserInput.lastEsc = Int64.min / 2
+        } else {
+          UserInput.lastEsc = now
+        }
+      }
     }
   }
   return Unmanaged.passUnretained(event)
@@ -702,13 +718,19 @@ func atCorner() -> Bool {
   return cur.x <= cm.minX + 2 && cur.y <= cm.minY + 2
 }
 
+// 急停：双击过 Esc 回 STOP esc，鼠标在左上角回 STOP，都不是时 nil
+func stopped() -> String? {
+  if withInput({ UserInput.escStop }) { return "STOP esc" }
+  return atCorner() ? "STOP" : nil
+}
+
 // 用户最近 USER_QUIET_MS 里没动键鼠才往下做；动着就等（期间照样看急停），最多 USER_WAIT_MS。返回 nil 是可以做
 func waitForUser() -> String? {
   let start = nowMs()
   while true {
     let now = nowMs()
     if now - lastUserMs() >= USER_QUIET_MS { return nil }
-    if atCorner() { return "STOP" }
+    if let s = stopped() { return s }
     if now - start >= USER_WAIT_MS { return USER_BUSY }
     usleep(50_000)
   }
@@ -816,7 +838,8 @@ func typeText(_ text: String) -> String {
   let changed = { (k: Int) in "ERR the active window changed after \(k) of \(total) characters, so the rest was not typed: look at the screen, click the field again and type what is missing" }
   // 开始前等过用户停手（waitForUser）；之后每个字、每次回车、粘贴之前再看一眼，用户动了就停
   let typeFrom = nowMs()
-  let typed = { (k: Int) in USER_TYPED.replacingOccurrences(of: "{0}", with: String(k)).replacingOccurrences(of: "{1}", with: String(total)) }
+  // 打字途中双击了 Esc：说是急停，不是"用户在用电脑"
+  let typed = { (k: Int) in withInput({ UserInput.escStop }) ? "STOP esc" : USER_TYPED.replacingOccurrences(of: "{0}", with: String(k)).replacingOccurrences(of: "{1}", with: String(total)) }
   for (n, part) in all.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
     if n > 0 {
       if userSince(typeFrom) { return typed(k) }
@@ -1021,11 +1044,15 @@ func run(_ line: String) throws -> String {
   case "fg": return "OK \(frontWindow()?.id ?? 0)"
   case "title": return "OK \(b64(title(), 512))"
   case "idle": return idleReply()
+  // 交下一个任务时清掉双击 Esc 记下的停
+  case "resume":
+    withInput { UserInput.escStop = false }
+    return "OK"
   default: break
   }
   try needAccess()
   startWatch()
-  if atCorner() { return "STOP" }
+  if let s = stopped() { return s }
   // 键鼠动作：用户正在用电脑时先等他停手（scrollto 不动鼠标，也等：同 Windows）
   if ["click", "move", "drag", "scroll", "scrollto", "type", "key"].contains(a[0]), let busy = waitForUser() { return busy }
   switch a[0] {
@@ -1132,6 +1159,7 @@ export function macosDriver(ownPid = process.pid): Driver {
     window: true,
     ocr: true,
     idle: true,
+    esc: true,
     async start(signal) {
       const bin = await compiled(signal);
       return spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, JADE_COMPUTER_PID: String(ownPid) } });

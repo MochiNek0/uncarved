@@ -5,6 +5,7 @@
 // 截到的图和点击的位置对不上。多显示器时截前台窗口所在的那块（C# 的 ActiveMonitor），坐标按整个虚拟桌面算。
 //
 // 急停：每个键鼠动作之前看鼠标是不是在（它所在显示器的）左上角，是的话不执行，回 STOP（用户把鼠标甩到角上就能让它停）。
+// 用户双击了 Esc（低级键盘钩子认，见 driver.ts 的 ESC_TWICE_MS）也停，回 STOP esc，一直停到 resume。
 //
 // 等用户停手（C# 的 WaitForUser）：键鼠动作之前，用户最近 0.5 s 里动过鼠标或键盘就等，最多 5 s，还在动就不做这一步，
 // 回 ERR 说明。用户的输入由一个低级键鼠钩子（WH_KEYBOARD_LL、WH_MOUSE_LL，单独的线程）记下，程序注入的（jade 自己的
@@ -24,7 +25,7 @@ import { spawn } from "node:child_process";
 import { rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { helperDriver, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
+import { ESC_TWICE_MS, helperDriver, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
 
 /** 辅助进程的 C#：导出给测试 */
 export const CSHARP = String.raw`
@@ -1788,10 +1789,31 @@ public static class JadeComputer {
   // 这几个值和下面两句话在 driver.ts（三个平台一样）
   const int USER_QUIET_MS = ${USER_QUIET_MS};
   const int USER_WAIT_MS = ${USER_WAIT_MS};
+  // 双击 Esc：用户上一次按下 Esc 的时刻、Esc 现在是不是按着（按住不放时钩子收到一串自动重复的按下，只算第一下；只在钩子线程上碰），
+  // 停了没有（1：之后的键鼠命令回 STOP esc，resume 清掉）
+  const int ESC_TWICE_MS = ${ESC_TWICE_MS};
+  static long lastEsc = long.MinValue / 2;
+  static bool escHeld;
+  static long escStop;
   static IntPtr KeyHook(int code, IntPtr w, IntPtr l) {
-    // KBDLLHOOKSTRUCT.flags 在偏移 8：LLKHF_INJECTED 0x10
+    // KBDLLHOOKSTRUCT.vkCode 在偏移 0，flags 在偏移 8：LLKHF_INJECTED 0x10
     if (code >= 0) Interlocked.Exchange(ref lastHook, userClock.ElapsedMilliseconds);
-    if (code >= 0 && (Marshal.ReadInt32(l, 8) & 0x10) == 0) Interlocked.Exchange(ref lastUser, userClock.ElapsedMilliseconds);
+    if (code >= 0 && (Marshal.ReadInt32(l, 8) & 0x10) == 0) {
+      long now = userClock.ElapsedMilliseconds;
+      Interlocked.Exchange(ref lastUser, now);
+      // 0x1b：VK_ESCAPE；w：0x100、0x104 按下，0x101、0x105 松开
+      if (Marshal.ReadInt32(l, 0) == 0x1b) {
+        long msg = w.ToInt64();
+        if (msg == 0x101 || msg == 0x105) escHeld = false;
+        else if ((msg == 0x100 || msg == 0x104) && !escHeld) {
+          escHeld = true;
+          if (now - Interlocked.Read(ref lastEsc) <= ESC_TWICE_MS) {
+            Interlocked.Exchange(ref escStop, 1);
+            Interlocked.Exchange(ref lastEsc, long.MinValue / 2);
+          } else Interlocked.Exchange(ref lastEsc, now);
+        }
+      }
+    }
     return CallNextHookEx(IntPtr.Zero, code, w, l);
   }
   static IntPtr MouseHook(int code, IntPtr w, IntPtr l) {
@@ -1830,6 +1852,11 @@ public static class JadeComputer {
     var cm = MonitorRect(MonitorFromPoint(p, 1));
     return p.X <= cm.Left + 2 && p.Y <= cm.Top + 2;
   }
+  // 急停：双击过 Esc 回 STOP esc，鼠标在左上角回 STOP，都不是时 null
+  static string Stopped() {
+    if (Interlocked.Read(ref escStop) != 0) return "STOP esc";
+    return AtCorner() ? "STOP" : null;
+  }
   // 用户最后一次动键鼠的时刻。两个钩子都在时按钩子记的；没装上（SetWindowsHookEx 失败）或被 Windows 摘掉时退回 GetLastInputInfo：
   // 它也算注入的输入，分不出别的程序注入的，只能把 jade 自己注入之后一小会儿里的去掉；jade 正连着注入（打字）时也看不出用户的输入
   static long LastUser() {
@@ -1851,7 +1878,8 @@ public static class JadeComputer {
     while (true) {
       long now = userClock.ElapsedMilliseconds;
       if (now - LastUser() >= USER_QUIET_MS) return null;
-      if (AtCorner()) return "STOP";
+      string stop = Stopped();
+      if (stop != null) return stop;
       if (now - start >= USER_WAIT_MS) return "ERR ${USER_BUSY}";
       Thread.Sleep(50);
     }
@@ -1908,12 +1936,11 @@ public static class JadeComputer {
       GetWindowText(GetForegroundWindow(), t, t.Capacity);
       return "OK " + B64(t.ToString());
     }
-    POINT p;
-    // 急停：鼠标在它所在显示器的左上角
-    if (GetCursorPos(out p)) {
-      var cm = MonitorRect(MonitorFromPoint(p, 1));
-      if (p.X <= cm.Left + 2 && p.Y <= cm.Top + 2) return "STOP";
-    }
+    // 交下一个任务时清掉双击 Esc 记下的停
+    if (a[0] == "resume") { Interlocked.Exchange(ref escStop, 0); return "OK"; }
+    // 急停：双击过 Esc，或者鼠标在它所在显示器的左上角
+    string stopped = Stopped();
+    if (stopped != null) return stopped;
     // 键鼠动作：用户正在用电脑时先等他停手。reveal 只有退回滚轮时才动鼠标，在 Reveal 里等
     if (a[0] == "activate" || a[0] == "click" || a[0] == "move" || a[0] == "drag" || a[0] == "scroll" || a[0] == "type" || a[0] == "key" || a[0] == "keydown" || a[0] == "scrollto") {
       string busy = WaitForUser();
@@ -2012,6 +2039,8 @@ public static class JadeComputer {
             k++;
           }
         }
+        // 打字途中双击了 Esc：说是急停，不是"用户在用电脑"
+        if (user && Interlocked.Read(ref escStop) != 0) return "STOP esc";
         if (user) return string.Format(USER_TYPED, k, text.Length);
         if (changed != null)
           return "ERR the active window changed after " + k + " of " + text.Length + " characters, so the rest was not typed: look at the screen, click the field again and type what is missing";
@@ -2179,6 +2208,7 @@ export function windowsDriver(): Driver {
     hold: true,
     check: true,
     idle: true,
+    esc: true,
     async start() {
       const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64");
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {

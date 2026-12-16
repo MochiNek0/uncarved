@@ -31,6 +31,13 @@ export const USER_TYPED =
  * macOS、Linux 的辅助进程认得
  */
 export const TEST_BUSY_ENV = "JADE_COMPUTER_TEST_BUSY_MS";
+/**
+ * 双击 Esc 急停（设计文档 5.7 第 2 项，借鉴 Skydive、Freefall）：用户亲手按的 Esc（注入的不算，按住不放的自动重复不算），
+ * 两次按下相隔不到 ESC_TWICE_MS 就记下"停"，之后键鼠命令和 check 都回 STOP esc，直到 resume（use_computer 交下一个任务时）。
+ * 不是像左上角那样鼠标挪开就恢复：停在半路的子会话再调用也做不了，用户要重新开口。三个辅助进程各自在已有的输入监听里认，
+ * 监听装不上、Wayland 上没有，只剩左上角
+ */
+export const ESC_TWICE_MS = 1000;
 
 /** idle 命令的回复：OK 毫秒 钩子 错误码 [摘掉了 [方法 [多久没见到事件]]]，导出给测试 */
 export function parseIdle(reply: string): Idle {
@@ -200,8 +207,10 @@ export interface Driver {
   keyDown?(keys: string[], signal: AbortSignal): Promise<void>;
   /** 倒序松开这些键；急停时也松开（辅助进程不拦） */
   keyUp?(keys: string[], signal: AbortSignal): Promise<void>;
-  /** 只查急停：用户把鼠标甩到了角落时抛 StoppedError。等待（wait、sleep、按住键）期间用：那时没有别的命令替它查。目前只有 Windows 的驱动有 */
+  /** 只查急停：用户把鼠标甩到了角落、双击了 Esc 时抛 StoppedError。等待（wait、sleep、按住键）期间用：那时没有别的命令替它查。目前只有 Windows 的驱动有 */
   check?(signal: AbortSignal): Promise<void>;
+  /** 清掉双击 Esc 记下的"停"（见 ESC_TWICE_MS）：use_computer 交下一个任务时，用户又开口了 */
+  resume?(signal: AbortSignal): Promise<void>;
   /**
    * 用户多久没动键鼠了（毫秒，程序注入的输入不算）、看输入的钩子装上了没有，见 Idle。
    * 键鼠动作之前驱动自己等用户停手（USER_QUIET_MS），这个只读、查问题用。三个平台的辅助进程都有
@@ -380,8 +389,20 @@ export function parseOcr(reply: string): OcrLine[] {
     });
 }
 
-/** 用户把鼠标移到了左上角 */
-export class StoppedError extends Error {}
+/** 用户叫停了：把鼠标移到了左上角（corner），或者双击了 Esc（esc） */
+export class StoppedError extends Error {
+  readonly how: "corner" | "esc";
+  constructor(message: string, how: "corner" | "esc" = "corner") {
+    super(message);
+    this.how = how;
+  }
+}
+
+/** 交给模型的"用户叫停了"：so 是叫停之前做了的（" Done before that: …."，可以空） */
+export function stoppedText(err: StoppedError, so = ""): string {
+  const how = err.how === "esc" ? "pressed Esc twice" : "moved the mouse to the top-left corner of a screen";
+  return `The user stopped computer use (${how}).${so} Do not use this tool again unless the user asks; tell them what you did so far.`;
+}
 
 /** 解析 elements 命令的回复：每个控件一段 role|x|y|w|h|flags|名字|内容|滚动（名字、内容是 base64 的 UTF-8），导出给测试 */
 export function parseElements(reply: string): Element[] {
@@ -438,6 +459,8 @@ export interface HelperOptions {
   check?: boolean;
   /** 辅助进程认得 idle 命令（用户多久没动键鼠） */
   idle?: boolean;
+  /** 辅助进程认双击 Esc，认得 resume 命令 */
+  esc?: boolean;
 }
 
 const COMMAND_MS = 15_000;
@@ -451,7 +474,7 @@ const PASTE_MS = 1_500;
 
 /**
  * 按行协议的驱动。辅助进程先回一行 READY，之后每收一行命令回一行：
- * OK ...、ERR 原因，或者 STOP（急停：鼠标在左上角，没执行）。命令：
+ * OK ...、ERR 原因，或者 STOP（急停：鼠标在左上角，没执行）、STOP esc（用户双击了 Esc，没执行，见 ESC_TWICE_MS）。命令：
  *   shot 长边 质量 [x y]     → OK 宽 高 缩小后的宽 高 左 上 base64 [截图用的方法]（x y：在这一点画红圈，只有 HelperOptions.probe 时才发）
  *   elements 最多几个 [1]    → OK 控件 控件 ...（见 parseElements；1：标出网页里的，只有 Windows）
  *   texts 最多几个字符       → OK base64 base64 ...（只有 HelperOptions.texts 时才发）
@@ -478,6 +501,7 @@ const PASTE_MS = 1_500;
  *   key 键 键 ...            → OK
  *   keydown 键 ... / keyup 键 ... → OK（按住、松开；keyup 急停时也做；只有 HelperOptions.hold 时才发）
  *   idle                     → OK 毫秒 钩子 错误码 [摘掉了(1|0) [方法 [多久没见到事件]]]（只读，见 parseIdle；只有 HelperOptions.idle 时才发）
+ *   resume                   → OK（清掉双击 Esc 记下的停；只有 HelperOptions.esc 时才发）
  * 键鼠命令之前辅助进程先等用户停手（见 USER_QUIET_MS），用户一直在动时回 ERR USER_BUSY，type 途中用户动了回 ERR USER_TYPED
  */
 export function helperDriver(opts: HelperOptions): Driver {
@@ -555,6 +579,7 @@ export function helperDriver(opts: HelperOptions): Driver {
     p.child.stdin!.write(cmd + "\n");
     const r = await next(p, ms, signal);
     if (r === "STOP") throw new StoppedError("stopped by the user");
+    if (r === "STOP esc") throw new StoppedError("stopped by the user (Esc twice)", "esc");
     if (r.startsWith("ERR ")) throw new Error(r.slice(4));
     return r;
   }
@@ -608,6 +633,13 @@ export function helperDriver(opts: HelperOptions): Driver {
       ? {
           async idle(signal: AbortSignal) {
             return parseIdle(await run("idle", signal));
+          },
+        }
+      : {}),
+    ...(opts.esc
+      ? {
+          async resume(signal: AbortSignal) {
+            await run("resume", signal);
           },
         }
       : {}),

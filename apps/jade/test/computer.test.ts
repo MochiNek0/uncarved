@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
 import { blind, hitNote, HIDDEN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
-import { StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
+import { ESC_TWICE_MS, StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
 import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
 import { CSHARP, virtualKey, windowsDriver } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
@@ -17,7 +17,7 @@ import { MACOS_SOURCE, macosDriver } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; stopAtCheck?: number; frames?: boolean; media?: Media[]; sound?: Sound };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; stopAtCheck?: number; stopHow?: "esc"; resume?: boolean; frames?: boolean; media?: Media[]; sound?: Sound };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -35,7 +35,7 @@ function fakeDriver(opts: Opts = {}) {
       return { data: Buffer.from("jpg"), mediaType: quality ? "image/jpeg" : "image/png", width: 2560, height: 1440, ...at, shotWidth: 1280, shotHeight: 720 };
     },
     async click(x, y, button, count, _signal, hold) {
-      if (opts.stop) throw new StoppedError("stopped");
+      if (opts.stop) throw new StoppedError("stopped", opts.stopHow);
       if (opts.refuseClick) throw new Error(opts.refuseClick);
       calls.push(`click ${x} ${y} ${button} ${count}${hold ? ` hold ${hold}` : ""}`);
       clicked = true;
@@ -84,6 +84,13 @@ function fakeDriver(opts: Opts = {}) {
     async foreground() {
       return 42;
     },
+    ...(opts.resume
+      ? {
+          async resume() {
+            calls.push("resume");
+          },
+        }
+      : {}),
     ...(opts.reveal
       ? {
           async reveal(text: string, after: string | undefined) {
@@ -665,7 +672,37 @@ describe("computer tool", () => {
     await run({ action: "screenshot" });
     const r = await run({ action: "click", x: 1, y: 1 });
     expect(r.isError).toBe(true);
-    expect(firstText(r)).toContain("The user stopped computer use");
+    expect(firstText(r)).toContain("The user stopped computer use (moved the mouse to the top-left corner of a screen)");
+  });
+
+  test("the user pressing Esc twice stops it, and the model is told so", async () => {
+    const { run } = setup({ stop: true, stopHow: "esc" });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "type", text: "a" }, { action: "click", x: 1, y: 1 }] });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toContain("The user stopped computer use (pressed Esc twice). Done before that: typed");
+    expect(firstText(r)).toContain("Do not use this tool again unless the user asks");
+  });
+
+  test("handing over a task clears an earlier Esc-twice stop before looking", async () => {
+    const { calls, tool } = setup({ resume: true });
+    await tool.firstLook(new AbortController().signal);
+    expect(calls[0]).toBe("resume");
+    expect(calls[1]).toMatch(/^shot /);
+  });
+
+  test("each call leaves its timing once: how long it took and how many driver commands it sent", async () => {
+    const { run, tool } = setup({ elements: FORM });
+    expect(tool.takeTiming()).toBeUndefined();
+    await run({ action: "screenshot" });
+    const look = tool.takeTiming()!;
+    await run({ actions: [{ action: "click", element: 3 }, { action: "type", text: "hi" }] });
+    const t = tool.takeTiming()!;
+    expect(Object.keys(t).sort()).toEqual(["act", "capture", "commands", "ms", "ocr", "read", "settle", "ui"]);
+    // 两步动作、等界面、最后的截图和列表：比只截一张图多
+    expect(t.commands).toBeGreaterThan(look.commands + 2);
+    for (const v of Object.values(t)) expect(Number.isInteger(v) && v >= 0).toBe(true);
+    expect(tool.takeTiming()).toBeUndefined();
   });
 
   test("does nothing when the model cannot see images", async () => {
@@ -1236,7 +1273,8 @@ describe("platforms", () => {
     // 急停先查，再等用户停手；idle 只读，在要辅助功能权限之前
     const run = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func run(_ line: String)"));
     expect(run.indexOf('case "idle": return idleReply()')).toBeLessThan(run.indexOf("try needAccess()"));
-    expect(run.indexOf('if atCorner() { return "STOP" }')).toBeLessThan(run.indexOf("waitForUser()"));
+    expect(run.indexOf("if let s = stopped() { return s }")).toBeGreaterThan(-1);
+    expect(run.indexOf("if let s = stopped() { return s }")).toBeLessThan(run.indexOf("waitForUser()"));
     const type = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func typeText("), MACOS_SOURCE.indexOf("// ---------- OCR"));
     expect(type.match(/if userSince\(typeFrom\) \{ return typed\(k\) \}/g)).toHaveLength(3);
     // 程序发的事件不算：jade 自己的一律不算，别的要进程号是 0 或者来自 HID 系统；每次发事件都记下时刻（退回系统的时间时去掉）
@@ -1254,15 +1292,16 @@ describe("platforms", () => {
       const guarded = /if a\[0\] in \(((?:"\w+"(?:, )?)+)\):\n\s+busy = wait_for_user\(\)/.exec(source)?.[1] ?? "";
       expect(guarded.split(", ").sort()).toEqual(['"click"', '"drag"', '"key"', '"move"', '"scroll"', '"scrollto"', '"type"']);
       const run = source.slice(source.indexOf("def run(line):"));
-      expect(run.indexOf('if a[0] == "idle":')).toBeLessThan(run.indexOf("if stopped():"));
-      expect(run.indexOf("if stopped():")).toBeLessThan(run.indexOf("wait_for_user()"));
+      expect(run.indexOf('if a[0] == "idle":')).toBeLessThan(run.indexOf("stop = stop_reason()"));
+      expect(run.indexOf("stop = stop_reason()")).toBeGreaterThan(-1);
+      expect(run.indexOf("stop = stop_reason()")).toBeLessThan(run.indexOf("wait_for_user()"));
     }
     // X11 一个字一个字地打（回车也是）：每个之前看；Wayland 回车、粘贴之前，打字时每 0.2 s
     const x11 = LINUX_SOURCE.slice(LINUX_SOURCE.indexOf("def type_text("), LINUX_SOURCE.indexOf("def pointer():"));
-    expect(x11.match(/if user_since\(since\):\n\s+return USER_TYPED\.format\(k, len\(text\)\)/g)).toHaveLength(1);
+    expect(x11.match(/if user_since\(since\):\n\s+return typed\(k, len\(text\)\)/g)).toHaveLength(1);
     expect(x11.indexOf("user_since(since)")).toBeLessThan(x11.indexOf('if ch == "\\n":'));
     const wl = WAYLAND_SOURCE.slice(WAYLAND_SOURCE.indexOf("def type_text("), WAYLAND_SOURCE.indexOf("\nSTOP_AT = ("));
-    expect(wl.match(/if user_since\(since\):\n\s+return USER_TYPED\.format\(k, len\(text\)\)/g)).toHaveLength(3);
+    expect(wl.match(/if user_since\(since\):\n\s+return typed\(k, len\(text\)\)/g)).toHaveLength(3);
     // XTest 发的不算：来自名字里有 XTEST 的设备；每次发键鼠都记下时刻（退回空闲时间时去掉）
     expect(LINUX_SOURCE).toContain('return "XTEST" in names[dev]');
     for (const f of ["def move(", "def button(", "def wheel(", "def press("]) {
@@ -1291,7 +1330,7 @@ clock = [100.0]
 def sleep(s):
     clock[0] += s
 time = types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)
-MON = {"user": -1e9, "seen": None, "injected": -1e9, "hooked": 3, "error": 0, "lost": 0}
+MON = {"user": -1e9, "seen": None, "injected": -1e9, "hooked": 3, "error": 0, "lost": 0, "esc_stop": False}
 user = [lambda now: -1e9]
 corner = [False]
 def last_user():
@@ -1322,7 +1361,12 @@ clock[0] = 100.0
 MON["seen"] = 99.5
 out["idle"] = idle()
 out["since"] = [user_since(98.0), user_since(99.5)]
-out["typed"] = USER_TYPED.format(3, 9)
+out["typed"] = typed(3, 9)
+# 双击过 Esc：等的时候、打字途中都说是急停
+MON["esc_stop"] = True
+user[0] = lambda now: now
+clock[0] = 100.0
+out["esc"] = [wait_for_user(), typed(3, 9), stop_reason()]
 print(json.dumps(out))
 `;
     const r = Bun.spawnSync([py, "-c", script]);
@@ -1339,6 +1383,37 @@ print(json.dumps(out))
     expect(out.idle).toBe("OK 1000 3 0 0 xinput2 500");
     expect(out.since).toEqual([true, false]);
     expect(out.typed).toBe(`ERR ${USER_TYPED.replace("{0}", "3").replace("{1}", "9")}`);
+    expect(out.esc).toEqual(["STOP esc", "STOP esc", "STOP esc"]);
+  });
+
+  test("the three helpers stop on Esc pressed twice by the user, and resume clears it before the stop check", () => {
+    for (const source of [CSHARP, MACOS_SOURCE, LINUX_SOURCE]) expect(source).toContain(`${ESC_TWICE_MS}`);
+    // Windows：低级键盘钩子里，不是注入的 VK_ESCAPE，按住不放的重复只算一下
+    const hook = CSHARP.slice(CSHARP.indexOf("static IntPtr KeyHook("), CSHARP.indexOf("static IntPtr MouseHook("));
+    expect(hook).toContain("(Marshal.ReadInt32(l, 8) & 0x10) == 0");
+    expect(hook).toContain("Marshal.ReadInt32(l, 0) == 0x1b");
+    expect(hook).toContain("!escHeld");
+    const run = CSHARP.slice(CSHARP.indexOf("public static string Run(string line)"));
+    expect(run.indexOf('if (a[0] == "resume")')).toBeGreaterThan(-1);
+    expect(run.indexOf('if (a[0] == "resume")')).toBeLessThan(run.indexOf("string stopped = Stopped();"));
+    expect(CSHARP).toContain('if (Interlocked.Read(ref escStop) != 0) return "STOP esc";');
+    // macOS：事件监听里，硬件来的 keyDown、kVK_Escape、不是自动重复
+    const tap = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("let userTap: CGEventTapCallBack"), MACOS_SOURCE.indexOf("func startWatch()"));
+    expect(tap).toContain("event.getIntegerValueField(.keyboardEventKeycode) == 53 && event.getIntegerValueField(.keyboardEventAutorepeat) == 0");
+    const mrun = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func run(_ line: String)"));
+    expect(mrun.indexOf('case "resume":')).toBeLessThan(mrun.indexOf("try needAccess()"));
+    // Linux X11：XInput2 的原始按键，不是 XTest 发的，键码是 XK_Escape 的
+    expect(LINUX_SOURCE).toContain("if esc and raw.detail == esc:");
+    expect(LINUX_SOURCE).toContain("x11.XKeysymToKeycode(d, 0xff1b)");
+    for (const source of [LINUX_SOURCE, WAYLAND_SOURCE]) {
+      const lrun = source.slice(source.indexOf("def run(line):"));
+      expect(lrun.indexOf('if a[0] == "resume":')).toBeGreaterThan(-1);
+      expect(lrun.indexOf('if a[0] == "resume":')).toBeLessThan(lrun.indexOf("stop = stop_reason()"));
+    }
+    for (const d of [windowsDriver(), macosDriver(), linuxDriver()]) {
+      expect(typeof d.resume).toBe("function");
+      d.close();
+    }
   });
 
   test("the Windows helper's C# compiles", () => {

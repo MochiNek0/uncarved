@@ -17,10 +17,11 @@ import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Block, Message, Tool, ToolResult } from "uncarved";
-import { StoppedError, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
+import { StoppedError, stoppedText, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 import { HINTS, type Platform } from "./platform.ts";
 import type { Heard, Speech } from "./speech.ts";
 import { MAX_LOG_CHARS, scriptRunner, type ScriptHost, type ScriptResult } from "./script.ts";
+import { Clock, timedDriver, type Timing } from "./timing.ts";
 
 /** 截图的长边。越大越费 token，模型也不会因此点得更准 */
 const MAX_SIDE = 1280;
@@ -1600,10 +1601,16 @@ export type ComputerTool = Tool & {
   explain(input: unknown): string;
   /** 结束脚本环境（会话结束时）：globalThis 上放的东西不再留着 */
   close(): void;
+  /** 上一次调用各段花的时间（timing.ts），取一次就清掉；index.ts 在 tool.after 里记成 jade/computer/timing 事件 */
+  takeTiming(): Timing | undefined;
 };
 
 export function computerTool(opts: ComputerOptions): ComputerTool {
   const hints = HINTS[opts.platform ?? "windows"];
+  /** 这次调用的计时（execute 开始时换新的）；驱动都经 driverOf 取，命令计到它上面 */
+  let clock = new Clock();
+  let timing: Timing | undefined;
+  const driverOf = () => timedDriver(opts.driver(), () => clock);
   /** 最近一次截图 */
   let last: Look | undefined;
   /** code 的脚本环境：几次 code 共用，globalThis 上放的函数和值留到下一次 */
@@ -1649,7 +1656,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         { kind: "text", text: READ_PROMPT, origin, trust: "trusted" },
         ...sheets.map((data): Block => ({ kind: "image", source: { type: "base64", media_type: "image/png", data: data.toString("base64") }, origin, trust: "untrusted" })),
       ];
-      const got = parseRead(await opts.read!(blocks, AbortSignal.any([signal, AbortSignal.timeout(READ_MS)])));
+      const got = parseRead(await clock.span("read", () => opts.read!(blocks, AbortSignal.any([signal, AbortSignal.timeout(READ_MS)]))));
       // 一个编号都没对上（回复不是这个格式）、编号错位：当作读不了
       return batch.some((_, i) => got.has(i + 1)) && !misnumbered(batch, got) ? got : "failed";
     } catch (err) {
@@ -1700,7 +1707,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     return { elements: ocrElements(lines.map((l, i) => ({ ...l, text: read[i] ?? l.text }))), by: "model" };
   }
   const reread = async (signal: AbortSignal) => {
-    const d = opts.driver();
+    const d = driverOf();
     if (!d.ocr) return undefined;
     const window = d.window ? await d.window(signal).catch(() => undefined) : undefined;
     return (await readText(d, signal, window, false)).elements;
@@ -1778,7 +1785,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
    * 参数全部检查完才截
    */
   async function zoomIn(input: Input, signal: AbortSignal): Promise<ToolResult> {
-    const d = opts.driver();
+    const d = driverOf();
     if (!d.zoom) return { content: "zoom is not available here", isError: true };
     const view = tracking ? seen : last;
     if (!view) {
@@ -1839,7 +1846,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
    * 同时每隔 WATCH_POLL_MS 读一次视频的进度、字幕和弹幕。不点、不按，不改 last
    */
   async function watchIt(input: Input, signal: AbortSignal): Promise<ToolResult> {
-    const d = opts.driver();
+    const d = driverOf();
     if (!d.frames) return { content: "watch is not available here", isError: true };
     const secs = input.seconds ?? WATCH_SECONDS;
     if (typeof secs !== "number" || !(secs >= 1 && secs <= WATCH_MAX_SECONDS)) return { content: `watch seconds must be a number from 1 to ${WATCH_MAX_SECONDS}`, isError: true };
@@ -1975,8 +1982,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
    * 给了位置（element 或 x、y）和 amount（几屏，正数往下）时滚着读：读不到文字的窗口（微信）每屏 OCR 一次，拼起来
    */
   async function readPage(input: Input, signal: AbortSignal): Promise<ToolResult> {
-    const d = opts.driver();
-    const stopped = { content: "The user stopped computer use (moved the mouse to the top-left corner of a screen). Do not use this tool again unless the user asks; tell them what you did so far.", isError: true };
+    const d = driverOf();
     const place = input.element !== undefined || input.x !== undefined || input.y !== undefined;
     try {
       // 先读整页：给了位置也先试（模型常顺手带上网页的 element；微信的文章窗口也是 document），读到了就不滚着 OCR
@@ -2024,7 +2030,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       return { content: d.page ? "There is no text to read in the active window: read the screenshot instead." : "read is not available on this system: scroll and read the text that comes with each screenshot instead.", isError: true };
     } catch (err) {
       signal.throwIfAborted();
-      if (err instanceof StoppedError) return stopped;
+      if (err instanceof StoppedError) return { content: stoppedText(err), isError: true };
       return { content: `read failed: ${err instanceof Error ? err.message : String(err)}`, isError: true };
     }
   }
@@ -2095,7 +2101,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
   }
 
   async function runCode(code: string, signal: AbortSignal, realtime = false): Promise<ToolResult> {
-    const d = opts.driver();
+    const d = driverOf();
     // 脚本里的编号先按模型看的截图算，look() 以后按最新的
     let view = tracking ? seen : last;
     const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers", held: new Set(), ...(realtime ? { realtime } : {}) };
@@ -2147,10 +2153,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       signal.throwIfAborted();
       const so = done.length ? ` Done before that: ${listDone(done)}.` : "";
       if (err instanceof StoppedError) {
-        return {
-          content: `The user stopped computer use (moved the mouse to the top-left corner of a screen).${so} Do not use this tool again unless the user asks; tell them what you did so far.`,
-          isError: true,
-        };
+        return { content: stoppedText(err, so), isError: true };
       }
       return { content: `The script failed: ${err instanceof Error ? err.message : String(err)}.${so}`, isError: true };
     }
@@ -2169,7 +2172,12 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     return { content: shown(intro.join("\n"), last), isError: !r.ok };
   }
 
-  return {
+  const tool: ComputerTool = {
+    takeTiming() {
+      const t = timing;
+      timing = undefined;
+      return t;
+    },
     close: scripts.close,
     viewed() {
       tracking = true;
@@ -2179,7 +2187,9 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       return explainSteps(input, tracking ? seen : last, wins, opts.speech?.ready());
     },
     async firstLook(signal) {
-      const d = opts.driver();
+      const d = driverOf();
+      // 交了新任务：用户又开口了，清掉上一次双击 Esc 记下的停
+      await d.resume?.(signal);
       last = await look(d, signal);
       // 窗口列表：要去的窗口不在前台时（jade 的终端在前面），子会话按编号换过去，不用 alt+tab、点任务栏碰运气
       let list: Block | undefined;
@@ -2344,7 +2354,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       if (input.action === "watch") return watchIt(input, signal);
       if (input.action === "windows") {
         try {
-          const list = await listWindows(opts.driver(), signal);
+          const list = await listWindows(driverOf(), signal);
           return list ? { content: [list] } : { content: "listing windows is not available here", isError: true };
         } catch (err) {
           signal.throwIfAborted();
@@ -2380,7 +2390,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         ops.push(op);
       }
 
-      const d = opts.driver();
+      const d = driverOf();
       const done: string[] = [];
       const view = tracking ? seen : last;
       // 模型看的截图之后屏幕有没有可能变过：同一次回复里前面的调用已经跑过（last 换了）
@@ -2421,13 +2431,22 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           return { content: shown(`${before}Step ${done.length + 1} failed: ${err.message}.${rest}${ringNote(d, state)}`, last), isError: true };
         }
         if (err instanceof StoppedError) {
-          return {
-            content: `The user stopped computer use (moved the mouse to the top-left corner of a screen).${so} Do not use this tool again unless the user asks; tell them what you did so far.`,
-            isError: true,
-          };
+          return { content: stoppedText(err, so), isError: true };
         }
         return { content: `computer step ${done.length + 1} failed: ${err instanceof Error ? err.message : String(err)}.${so}`, isError: true };
       }
     },
   };
+  // 每次调用一个新的 Clock：被中断的调用也留下到那时为止的（tool.after 不跑，下一次调用前就被换掉）
+  const run = tool.execute.bind(tool);
+  tool.execute = async (raw, ctx) => {
+    clock = new Clock();
+    timing = undefined;
+    try {
+      return await run(raw, ctx);
+    } finally {
+      timing = clock.done();
+    }
+  };
+  return tool;
 }

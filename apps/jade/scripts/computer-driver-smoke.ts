@@ -199,7 +199,9 @@ try {
     if (args.has("--textedit")) await textEdit(fg);
     if (args.has("--gtk") || args.has("--textedit")) {
       const make = platform === "macos" ? () => macosDriver() : () => linuxDriver();
-      await userGuard(make, [Math.round((shot.left ?? 0) + shot.width / 2), Math.round((shot.top ?? 0) + shot.height / 2)]);
+      const mid = [Math.round((shot.left ?? 0) + shot.width / 2), Math.round((shot.top ?? 0) + shot.height / 2)] as const;
+      await escGuard(mid);
+      await userGuard(make, mid);
     }
     if (args.has("--winforms")) await winForms(fg, els);
     if (args.has("--browser")) await browserPage(fg, els);
@@ -248,6 +250,28 @@ async function refusedIn(own: Driver, point: readonly [number, number], button?:
   } finally {
     own.close();
   }
+}
+
+/**
+ * 双击 Esc 只认用户亲手按的（driver.ts 的 ESC_TWICE_MS）：jade 自己连按两次 Esc 之后照样能动（Windows 用 check 查急停，
+ * 别的平台挪一下鼠标到 at），resume 有回答。真的用户按键 CI 上没有，没测
+ */
+async function escGuard(at?: readonly [number, number]) {
+  if (!driver.resume) {
+    check(false, "the driver has a resume command");
+    return;
+  }
+  await driver.key(["esc"], signal());
+  await driver.key(["esc"], signal());
+  try {
+    if (driver.check) await driver.check(signal());
+    else if (at) await driver.move(at[0], at[1], signal());
+    check(true, "Esc pressed twice by jade itself does not stop it");
+  } catch (err) {
+    check(false, `Esc pressed twice by jade itself does not stop it (${err instanceof Error ? err.message : String(err)})`);
+  }
+  await driver.resume(signal());
+  check(true, "resume answers");
 }
 
 /**
@@ -426,6 +450,7 @@ async function winForms(before: number, terminal: Element[]) {
   try {
     await driver.settle(1500, 8000, true, signal(), await driver.foreground(signal()));
     check((await driver.title(signal())) === "jade smoke", "the form is in front");
+    await escGuard();
     const els = await driver.elements(80, signal());
     console.log(`form elements (${els.length}):\n  ${show(els)}`);
     // 多行的 TextBox 在 UI Automation 里是 document

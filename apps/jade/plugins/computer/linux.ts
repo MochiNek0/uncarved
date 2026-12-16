@@ -33,7 +33,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { helperDriver, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
+import { ESC_TWICE_MS, helperDriver, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
 
 const HEAD = String.raw`
 import base64, ctypes, ctypes.util, json, os, sys, threading, time, zlib
@@ -53,7 +53,10 @@ except Exception as e:
 
 # 等用户停手：后端记下的用户最后一次动键鼠的时刻（time.monotonic）、监听最后一次收到事件的时刻（注入的也算）、jade 最后一次发键鼠的时刻；
 # 监听装上了是 hooked 3，装不上的错误码，装上过、后来没了是 lost 1
-MON = {"user": -1e9, "seen": None, "injected": -1e9, "hooked": 0, "error": 0, "lost": 0}
+# 双击 Esc（只有 X11 的监听认得，见 driver.ts 的 ESC_TWICE_MS）：用户上一次按下 Esc 的时刻、Esc 按着没有、停了没有（resume 清掉）
+MON = {"user": -1e9, "seen": None, "injected": -1e9, "hooked": 0, "error": 0, "lost": 0, "esc_last": -1e9, "esc_held": False, "esc_stop": False}
+# 监听线程在后面的代码定义完之前就可能收到事件：这个值放在这里
+ESC_TWICE = ${ESC_TWICE_MS} / 1000.0
 
 def injected():
     MON["injected"] = time.monotonic()
@@ -329,7 +332,7 @@ def type_text(text):
     try:
         for k, ch in enumerate(text):
             if user_since(since):
-                return USER_TYPED.format(k, len(text))
+                return typed(k, len(text))
             if active() != fg:
                 return CHANGED % (k, len(text))
             if ch == "\n":
@@ -389,7 +392,7 @@ class XEvent(ctypes.Union):
 
 class XIRawEvent(ctypes.Structure):
     _fields_ = [("type", c_int), ("serial", c_ulong), ("send_event", c_int), ("display", c_void_p), ("extension", c_int), ("evtype", c_int),
-        ("time", c_ulong), ("deviceid", c_int), ("sourceid", c_int)]
+        ("time", c_ulong), ("deviceid", c_int), ("sourceid", c_int), ("detail", c_int)]
 
 class XIDeviceInfo(ctypes.Structure):
     _fields_ = [("deviceid", c_int), ("name", ctypes.c_char_p), ("use", c_int), ("attachment", c_int), ("enabled", c_int), ("num_classes", c_int), ("classes", c_void_p)]
@@ -408,7 +411,7 @@ XI_HIERARCHY = 11
 GENERIC_EVENT = 35
 
 # 收事件（单独的线程、单独的连接）。sourceid 是事件来自的设备：名字里有 XTEST 的是 XTest 发的，不算用户的
-def xi_watch(xi, d, opcode):
+def xi_watch(xi, d, opcode, esc):
     names = {}
     def from_xtest(dev):
         if dev not in names:
@@ -434,8 +437,20 @@ def xi_watch(xi, d, opcode):
                 elif ev.cookie.evtype in XI_RAW:
                     now = time.monotonic()
                     MON["seen"] = now
-                    if not from_xtest(ctypes.cast(ev.cookie.data, ctypes.POINTER(XIRawEvent)).contents.sourceid):
+                    raw = ctypes.cast(ev.cookie.data, ctypes.POINTER(XIRawEvent)).contents
+                    if not from_xtest(raw.sourceid):
                         MON["user"] = now
+                        # 双击 Esc：13 是 XI_RawKeyPress、14 是 XI_RawKeyRelease，detail 是键码；按住不放时只算第一下
+                        if esc and raw.detail == esc:
+                            if ev.cookie.evtype == 14:
+                                MON["esc_held"] = False
+                            elif ev.cookie.evtype == 13 and not MON["esc_held"]:
+                                MON["esc_held"] = True
+                                if now - MON["esc_last"] <= ESC_TWICE:
+                                    MON["esc_stop"] = True
+                                    MON["esc_last"] = -1e9
+                                else:
+                                    MON["esc_last"] = now
             finally:
                 x11.XFreeEventData(d, ctypes.byref(ev.cookie))
     except Exception:
@@ -470,7 +485,8 @@ def start_xi():
     x11.XSync(d, 0)
     MON["seen"] = time.monotonic()
     MON["hooked"] = 3
-    threading.Thread(target=xi_watch, args=(xi, d, op.value), daemon=True).start()
+    # 0xff1b：XK_Escape
+    threading.Thread(target=xi_watch, args=(xi, d, op.value, x11.XKeysymToKeycode(d, 0xff1b)), daemon=True).start()
 
 # XScreenSaver 的空闲时间（XTest 发的也算）：监听装不上、没了时用
 try:
@@ -1124,7 +1140,7 @@ def type_text(text):
     for n, part in enumerate(text.split("\n")):
         if n:
             if user_since(since):
-                return USER_TYPED.format(k, len(text))
+                return typed(k, len(text))
             new_command()
             if active() != fg:
                 return CHANGED % (k, len(text))
@@ -1134,7 +1150,7 @@ def type_text(text):
             checked = time.monotonic()
         if wide(part):
             if user_since(since):
-                return USER_TYPED.format(k, len(text))
+                return typed(k, len(text))
             r = paste(part)
             if r != "OK":
                 return r if k == 0 else CHANGED % (k, len(text))
@@ -1145,7 +1161,7 @@ def type_text(text):
             # 问前台窗口要一次 D-Bus（KDE 还要跑一次 KWin 脚本），不每个字都问
             if time.monotonic() - checked > 0.2:
                 if user_since(since):
-                    return USER_TYPED.format(k, len(text))
+                    return typed(k, len(text))
                 new_command()
                 if active() != fg:
                     return CHANGED % (k, len(text))
@@ -1207,6 +1223,16 @@ USER_QUIET = ${USER_QUIET_MS} / 1000.0
 USER_WAIT = ${USER_WAIT_MS} / 1000.0
 USER_BUSY = "ERR ${USER_BUSY}"
 USER_TYPED = "ERR ${USER_TYPED}"
+
+# 急停：双击过 Esc 回 STOP esc，鼠标在左上角（Wayland：用户停止了共享屏幕）回 STOP，都不是时 None
+def stop_reason():
+    if MON["esc_stop"]:
+        return "STOP esc"
+    return "STOP" if stopped() else None
+
+# 打字途中用户动了键鼠：双击了 Esc 时说是急停，不是"用户在用电脑"
+def typed(k, n):
+    return "STOP esc" if MON["esc_stop"] else USER_TYPED.format(k, n)
 # 只给冒烟测试：第一次看用户动没动之后这么多秒里当用户一直在动
 TEST_BUSY = [int(os.environ.get("${TEST_BUSY_ENV}") or 0) / 1000.0, None]
 
@@ -1227,8 +1253,9 @@ def wait_for_user():
         if now - user_last() >= USER_QUIET:
             return None
         new_command()
-        if stopped():
-            return "STOP"
+        stop = stop_reason()
+        if stop:
+            return stop
         if now - start >= USER_WAIT:
             return USER_BUSY
         time.sleep(0.05)
@@ -1630,9 +1657,14 @@ def run(line):
         return "OK " + b64(title(), 512)
     if a[0] == "idle":
         return idle()
-    # 急停：鼠标在它所在显示器的左上角（Wayland 上还有：用户在桌面的共享屏幕图标里停止了共享）
-    if stopped():
-        return "STOP"
+    # 交下一个任务时清掉双击 Esc 记下的停
+    if a[0] == "resume":
+        MON["esc_stop"] = False
+        return "OK"
+    # 急停：双击过 Esc，或者鼠标在它所在显示器的左上角（Wayland 上还有：用户在桌面的共享屏幕图标里停止了共享）
+    stop = stop_reason()
+    if stop:
+        return stop
     # 键鼠动作：用户正在用电脑时先等他停手（scrollto 不动鼠标，也等：同 Windows）
     if a[0] in ("click", "move", "drag", "scroll", "scrollto", "type", "key"):
         busy = wait_for_user()
@@ -1798,6 +1830,7 @@ export function linuxDriver(ownPid = process.pid): Driver {
     texts: true,
     window: true,
     idle: true,
+    esc: true,
     async start() {
       if (onWayland) installGnomeExtension();
       return spawn("python3", ["-u", "-c", onWayland ? WAYLAND_SOURCE : LINUX_SOURCE], {

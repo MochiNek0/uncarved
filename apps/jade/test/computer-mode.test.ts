@@ -34,7 +34,7 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
   });
 
   test("the main session hands the task to a child that has only the computer tool and a short system prompt", async () => {
-    const { host, shared, send } = await scriptedHost(NO_READ);
+    const { host, home, shared, send } = await scriptedHost(NO_READ);
     shared.script.push(
       use("u1", "use_computer", { goal: "open notepad", details: "report the window title" }),
       // 子会话
@@ -70,6 +70,12 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     ]);
     const logged = (await s.history()).filter((e) => e.type === "jade/computer/subagent").map((e) => e.data);
     expect(logged).toEqual([{ toolUseId: "u1", usage: { inputTokens: 2200, outputTokens: 30, cacheReadTokens: 0, cacheWriteTokens: 0 }, byModel: { s1: { inputTokens: 2200, outputTokens: 30 } } }]);
+    // 子会话的日志里每个 computer 调用一条计时（这次超出范围的等待在碰驱动之前就报错：没有命令）
+    const childId = (await s.history()).flatMap((e) => (e.type === "tool.completed" ? [(e.data as { child?: { sessionId: string } }).child?.sessionId] : [])).find(Boolean)!;
+    const kid = (await readFile(path.join(home, "sessions", `${childId}.jsonl`), "utf8")).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    const timing = kid.filter((e) => e.type === "jade/computer/timing").map((e) => e.data);
+    expect(timing).toHaveLength(1);
+    expect(timing[0]).toMatchObject({ toolUseId: "c1", commands: 0, act: 0 });
   });
 
   test("use_computer waits while another jade holds the screen and goes on once it lets go", async () => {
