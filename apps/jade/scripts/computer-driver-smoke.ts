@@ -230,9 +230,10 @@ async function chromePick() {
   writeFileSync(page, `<!doctype html><title>jade pick</title><body style="font:20px sans-serif">
 <select id="s" style="font-size:20px" onchange="document.title='picked ' + this.value"><option>Small</option><option>Medium</option><option>Large</option></select></body>`);
   const before = await driver.foreground(signal());
-  // 无障碍树要 Chrome 自己打开（--force-renderer-accessibility）；Linux 的 CI 里没有沙盒要的权限
+  // 无障碍树要 Chrome 自己打开（--force-renderer-accessibility；Linux 上还要 AT-SPI 说开着：ACCESSIBILITY_ENABLED、org.a11y.Status）；Linux 的 CI 里没有沙盒要的权限
+  if (platform === "linux") spawnSync("busctl", ["--user", "set-property", "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status", "IsEnabled", "b", "true"], { stdio: "inherit" });
   const browser = spawn(exe, [`--user-data-dir=${path.join(dir, "profile")}`, "--no-first-run", "--no-default-browser-check", "--new-window",
-    "--force-renderer-accessibility", "--window-position=80,80", "--window-size=700,500", ...(platform === "linux" ? ["--no-sandbox"] : []), pathToFileURL(page).href], { stdio: "ignore" });
+    "--force-renderer-accessibility", "--window-position=80,80", "--window-size=700,500", ...(platform === "linux" ? ["--no-sandbox"] : []), pathToFileURL(page).href], { stdio: "ignore", env: { ...process.env, ACCESSIBILITY_ENABLED: "1" } });
   try {
     await driver.settle(3000, 20000, true, signal(), before);
     let title = "";
@@ -249,6 +250,7 @@ async function chromePick() {
     if (!box) return;
     const got = await driver.pick(box, "large", signal());
     check(got === "Large", `pick chose Large (${JSON.stringify(got)})`);
+    if (got !== "Large" && platform === "macos") axDump(browser.pid!);
     await driver.settle(300, 1500, false, signal());
     title = await driver.title(signal());
     check(title.startsWith("picked Large"), `the page got the change (${JSON.stringify(title)})`);
@@ -256,6 +258,43 @@ async function chromePick() {
   } finally {
     browser.kill();
   }
+}
+
+/** 诊断（macOS 上 pick 没成时）：Chrome 里每个 AXPopUpButton 的属性、动作、子树，按一下以后再看一遍，菜单开着时应用下面的 AXMenu */
+function axDump(pid: number) {
+  const script = String.raw`
+import ApplicationServices
+import Foundation
+let app = AXUIElementCreateApplication(${pid})
+func attr(_ e: AXUIElement, _ n: String) -> AnyObject? { var v: AnyObject?; return AXUIElementCopyAttributeValue(e, n as CFString, &v) == .success ? v : nil }
+func kids(_ e: AXUIElement) -> [AXUIElement] { (attr(e, "AXChildren") as? [AXUIElement]) ?? [] }
+func desc(_ e: AXUIElement) -> String {
+  var names: CFArray?; AXUIElementCopyAttributeNames(e, &names)
+  var acts: CFArray?; AXUIElementCopyActionNames(e, &acts)
+  let r = attr(e, "AXRole") as? String ?? "?"
+  return "\(r) title=\(attr(e, "AXTitle") as? String ?? "") value=\(String(describing: attr(e, "AXValue"))) actions=\((acts as? [String]) ?? []) attrs=\((names as? [String])?.count ?? 0)"
+}
+func tree(_ e: AXUIElement, _ d: Int) { if d > 5 { return }; print(String(repeating: "  ", count: d) + desc(e)); for c in kids(e) { tree(c, d + 1) } }
+var pops: [AXUIElement] = []
+func find(_ e: AXUIElement, _ d: Int) { if d > 40 { return }; if attr(e, "AXRole") as? String == "AXPopUpButton" { pops.append(e) }; for c in kids(e) { find(c, d + 1) } }
+find(app, 0)
+print("popups: \(pops.count)")
+for p in pops {
+  tree(p, 0)
+  AXUIElementSetMessagingTimeout(p, 1.5)
+  print("press: \(AXUIElementPerformAction(p, "AXPress" as CFString).rawValue)")
+  usleep(500_000)
+  tree(p, 0)
+  var menus: [AXUIElement] = []
+  func m(_ e: AXUIElement, _ d: Int) { if d > 6 { return }; if attr(e, "AXRole") as? String == "AXMenu" { menus.append(e) }; for c in kids(e) { m(c, d + 1) } }
+  m(app, 0)
+  print("menus under the app: \(menus.count)")
+  for x in menus { tree(x, 1) }
+}
+`;
+  const file = path.join(mkdtempSync(path.join(tmpdir(), "jade-axdump-")), "dump.swift");
+  writeFileSync(file, script);
+  spawnSync("swift", [file], { stdio: "inherit", timeout: 120_000 });
 }
 
 /** 后台模式（press、fill）：空的输入框 field 给焦点、设成 Bo，再按名字是 button 的按钮 */
