@@ -1636,7 +1636,7 @@ def keysym_of(ch):
     cp = ord(ch)
     return cp if 0x20 <= cp <= 0x7e or 0xa0 <= cp <= 0xff else 0x01000000 | cp
 
-# ---------- 后台模式（同 Windows 的 press、fill；pick 还没有，select 照旧点开再点） ----------
+# ---------- 后台模式（同 Windows 的 press、fill、pick） ----------
 # 在前台窗口的树里找类型一样、位置对得上（每边差 6 像素以内）的控件（AT-SPI 没有可靠的"这一点上是什么"：坐标要经 COORD 换算）。
 # 按钮、链接、菜单项、勾选框、下拉框做它的动作（click、press、activate……），空的输入框只给焦点；
 # 列表项、标签页、单选框只在网页里（往上有 DOCUMENT_WEB）做，程序自己的窗口照旧真点击（同 Windows）
@@ -1725,6 +1725,86 @@ def ui_press(x, y, w, h, want, web):
         return "OK -"
     return "OK " + {"checkbox": "toggle", "combobox": "expand"}.get(want, "select" if want in ITEMS else "invoke")
 
+# 网页里的下拉框里名字对得上的一项直接选上（先找一样的，不分大小写，再找名字里含有它、只有一个的），同 Windows 的 Pick。
+# 选项是下拉框下面的菜单项、列表项（Chrome 收起时也挂着），读不到时先做下拉框的动作展开；做选项的动作，不行再用父节点的 Selection 选它；
+# 没选成、选完还展开着就再做一次下拉框的动作收起。程序自己的窗口照旧点开再点
+OPTION_ROLES = (R.MENU_ITEM, R.LIST_ITEM, R.CHECK_MENU_ITEM, R.RADIO_MENU_ITEM)
+TOGGLE = ("press", "click", "activate", "expand or contract")
+
+def option_nodes(a, depth=0):
+    if depth > 4:
+        return []
+    out = []
+    for c in children(a):
+        try:
+            r = c.get_role()
+        except Exception:
+            continue
+        out += [(c, a)] if r in OPTION_ROLES else option_nodes(c, depth + 1)
+    return out
+
+def ui_pick(x, y, w, h, want, web, option):
+    if own(active_pid()):
+        return "OK -"
+
+    def same(a, st):
+        if node_role(a, st) != want:
+            return False
+        f = extents(a)
+        return bool(f) and all(abs(p - q) <= 6 for p, q in zip(f, (x, y, w, h)))
+
+    got = find_node(same)
+    if not got:
+        return "OK -"
+    a, st, inweb = got
+    if not (web or inweb) or (not st.contains(S.ENABLED) and not st.contains(S.SENSITIVE)):
+        return "OK -"
+    items = option_nodes(a)
+    opened = False
+    if not items and do_named(a, TOGGLE):
+        opened = True
+        time.sleep(0.2)
+        items = option_nodes(a)
+
+    def expanded():
+        try:
+            return a.get_state_set().contains(S.EXPANDED)
+        except Exception:
+            return False
+
+    want_name = option.strip().lower()
+    best, parts = None, []
+    for it in items:
+        try:
+            n = (it[0].get_name() or "").strip().lower()
+        except Exception:
+            continue
+        if n == want_name:
+            best = it
+            break
+        if n and want_name in n:
+            parts.append(it)
+    if best is None and len(parts) == 1:
+        best = parts[0]
+    done = False
+    if best:
+        node, parent = best
+        done = do_named(node, ("click", "press", "activate", "select"))
+        if not done:
+            try:
+                done = bool(Atspi.Selection.select_child(parent, node.get_index_in_parent()))
+            except Exception:
+                done = False
+    if (opened and not done) or (done and expanded()):
+        do_named(a, TOGGLE)
+    if not done:
+        return "OK -"
+    try:
+        name = best[0].get_name() or option
+    except Exception:
+        name = option
+    return "OK " + b64(name)
+
 def ui_fill(text):
     if "\n" in text or "\t" in text or own(active_pid()):
         return "OK 0"
@@ -1771,7 +1851,7 @@ def run(line):
     if a[0] == "fill":
         return ui_fill(base64.b64decode(a[1]).decode("utf-8").replace("\r", ""))
     if a[0] == "pick":
-        return "OK -"
+        return ui_pick(i(1), i(2), i(3), i(4), a[5], a[6] == "1", base64.b64decode(a[7]).decode("utf-8"))
     # 键鼠动作：用户正在用电脑时先等他停手（scrollto 不动鼠标，也等：同 Windows）
     if a[0] in ("click", "move", "drag", "scroll", "scrollto", "type", "key"):
         busy = wait_for_user()

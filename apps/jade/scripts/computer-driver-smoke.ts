@@ -8,8 +8,9 @@
 // 长文本打得完、中文经剪贴板粘得进去且剪贴板换得回来、打字中途前台窗口换了就停。
 // 给 --browser 时（Windows，同样在终端里跑）用临时的用户目录开一个没最大化的 Chrome（没有时用 Edge），网页里一个输入框下半截在可见区外、一个上半截被滚上去，
 // 查列出的中心在网页可见区里、点下去打得进去，点后面露出来的终端被拒。
+// 给 --chrome 时（macOS 和 Linux X11 的 CI 用）用临时的用户目录开 Chrome，网页里一个 <select>，查后台模式的 pick 不点开就选上了 Large、网页收到了 change。
 //
-//   bun apps/jade/scripts/computer-driver-smoke.ts [--gtk] [--textedit] [--no-screen] [--winforms] [--browser]
+//   bun apps/jade/scripts/computer-driver-smoke.ts [--gtk] [--textedit] [--no-screen] [--winforms] [--browser] [--chrome]
 //
 // 会操作键鼠：别在自己用着的桌面上跑。
 
@@ -213,9 +214,50 @@ try {
     }
     if (args.has("--winforms")) await winForms(fg, els);
     if (args.has("--browser")) await browserPage(fg, els);
+    if (args.has("--chrome")) await chromePick();
   }
 } finally {
   driver.close();
+}
+
+const PICK_PAGE = `<!doctype html><title>jade pick</title><body style="font:20px sans-serif">
+<select id="s" style="font-size:20px" onchange="document.title='picked ' + this.value"><option>Small</option><option>Medium</option><option>Large</option></select></body>`;
+
+/** 后台模式的 pick（macOS、Linux）：Chrome 网页里的 <select> 不点开就选上 Large，网页收到 change（标题变成 picked Large） */
+async function chromePick() {
+  const exe = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium"].find((f) => existsSync(f));
+  if (!exe) return console.log("skip: Chrome is not installed");
+  if (!driver.pick) return check(false, "pick: the driver has pick");
+  const dir = mkdtempSync(path.join(tmpdir(), "jade-smoke-chrome-"));
+  const page = path.join(dir, "pick.html");
+  writeFileSync(page, PICK_PAGE);
+  const before = await driver.foreground(signal());
+  // 无障碍树要 Chrome 自己打开（--force-renderer-accessibility）；Linux 的 CI 里没有沙盒要的权限
+  const browser = spawn(exe, [`--user-data-dir=${path.join(dir, "profile")}`, "--no-first-run", "--no-default-browser-check", "--new-window",
+    "--force-renderer-accessibility", "--window-position=80,80", "--window-size=700,500", ...(platform === "linux" ? ["--no-sandbox"] : []), pathToFileURL(page).href], { stdio: "ignore" });
+  try {
+    await driver.settle(3000, 20000, true, signal(), before);
+    let title = "";
+    for (let k = 0; k < 20 && !(title = await driver.title(signal())).startsWith("jade pick"); k++) await driver.settle(500, 1000, false, signal());
+    check(title.startsWith("jade pick"), `Chrome is in front with the page (${JSON.stringify(title)})`);
+    let box: Element | undefined;
+    for (let k = 0; k < 10 && !box; k++) {
+      const els = await driver.elements(80, signal());
+      box = els.find((e) => e.role === "combobox");
+      if (!box && k === 9) console.log(`elements (${els.length}):\n  ${show(els)}`);
+      if (!box) await driver.settle(500, 1000, false, signal());
+    }
+    check(!!box, "the <select> is a combobox in the element list");
+    if (!box) return;
+    const got = await driver.pick(box, "large", signal());
+    check(got === "Large", `pick chose Large (${JSON.stringify(got)})`);
+    await driver.settle(300, 1500, false, signal());
+    title = await driver.title(signal());
+    check(title.startsWith("picked Large"), `the page got the change (${JSON.stringify(title)})`);
+    check((await driver.pick(box, "Huge", signal())) === undefined, "pick leaves the dropdown alone when no option matches");
+  } finally {
+    browser.kill();
+  }
 }
 
 /** 后台模式（press、fill）：空的输入框 field 给焦点、设成 Bo，再按名字是 button 的按钮 */

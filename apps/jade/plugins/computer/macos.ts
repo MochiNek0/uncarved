@@ -1027,7 +1027,7 @@ func crops(_ spec: String) throws -> String {
   return out
 }
 
-// ---------- 后台模式（同 Windows 的 press、fill；pick 还没有，select 照旧点开再点） ----------
+// ---------- 后台模式（同 Windows 的 press、fill、pick） ----------
 // 在列表里那个控件的中心问是什么，往上找类型一样、位置对得上（每边差 6 点以内）的；按钮、链接、菜单项、勾选框、下拉框 AXPress，
 // 空的输入框只给焦点。列表项、标签页、单选框只在网页里（往上有 AXWebArea）按，程序自己的窗口照旧真点击（同 Windows）
 func axRole(_ e: AXUIElement) -> String? { role(str(e, kAXRoleAttribute) ?? "", str(e, kAXSubroleAttribute)) }
@@ -1094,6 +1094,53 @@ func axFill(_ text: String) -> String {
   return AXUIElementSetAttributeValue(e, kAXValueAttribute as CFString, text as CFString) == .success ? "OK 1" : "OK 0"
 }
 
+// 网页里的下拉框里名字对得上的一项直接选上（先找一样的，不分大小写，再找名字里含有它、只有一个的），同 Windows 的 Pick。
+// 选项是下拉框下面的 AXMenuItem（Chrome 收起时也挂着），读不到时先 AXPress 展开（Safari 展开后才有），没选成再 AXCancel 收起。
+// 程序自己的窗口照旧点开再点
+func menuItems(_ e: AXUIElement, _ depth: Int = 0) -> [AXUIElement] {
+  if depth > 4 { return [] }
+  var out: [AXUIElement] = []
+  for c in children(e) {
+    if str(c, kAXRoleAttribute) == "AXMenuItem" { out.append(c) } else { out += menuItems(c, depth + 1) }
+  }
+  return out
+}
+func itemName(_ e: AXUIElement) -> String {
+  for a in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] { if let s = str(e, a), !s.isEmpty { return s } }
+  return innerText(e, 0)
+}
+func axPick(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ want: String, _ web: Bool, _ option: String) -> String {
+  guard let e = matchAt(x, y, w, h, want), web || inWeb(e), (attr(e, kAXEnabledAttribute) as? Bool) != false else { return "OK -" }
+  AXUIElementSetMessagingTimeout(e, 1.5)
+  var items = menuItems(e)
+  var opened = false
+  if items.isEmpty && actionNames(e).contains(kAXPressAction as String) {
+    let r = AXUIElementPerformAction(e, kAXPressAction as CFString)
+    guard r == .success || r == .cannotComplete else { return "OK -" }
+    opened = true
+    usleep(200_000)
+    items = menuItems(e)
+  }
+  let target = option.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  var best: AXUIElement?
+  var parts: [AXUIElement] = []
+  for i in items {
+    let n = itemName(i).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if n == target { best = i; break }
+    if !n.isEmpty && n.contains(target) { parts.append(i) }
+  }
+  if best == nil && parts.count == 1 { best = parts[0] }
+  func close() {
+    guard opened else { return }
+    for m in children(e) where str(m, kAXRoleAttribute) == "AXMenu" { _ = AXUIElementPerformAction(m, kAXCancelAction as CFString) }
+  }
+  guard let b = best else { close(); return "OK -" }
+  AXUIElementSetMessagingTimeout(b, 1.5)
+  let r = AXUIElementPerformAction(b, kAXPressAction as CFString)
+  if r != .success && r != .cannotComplete && AXUIElementSetAttributeValue(b, kAXSelectedAttribute as CFString, kCFBooleanTrue) != .success { close(); return "OK -" }
+  return "OK " + b64(itemName(b).isEmpty ? option : itemName(b))
+}
+
 func run(_ line: String) throws -> String {
   let a = line.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
   func i(_ k: Int) -> Int { k < a.count ? Int(a[k]) ?? 0 : 0 }
@@ -1126,7 +1173,9 @@ func run(_ line: String) throws -> String {
   case "fill":
     guard let d = Data(base64Encoded: a.count > 1 ? a[1] : ""), let s = String(data: d, encoding: .utf8) else { throw Fail("bad text") }
     return axFill(s.replacingOccurrences(of: "\r", with: ""))
-  case "pick": return "OK -"
+  case "pick":
+    guard a.count > 7, let d = Data(base64Encoded: a[7]), let o = String(data: d, encoding: .utf8) else { throw Fail("bad option") }
+    return axPick(i(1), i(2), i(3), i(4), a[5], a[6] == "1", o)
   default: break
   }
   // 键鼠动作：用户正在用电脑时先等他停手（scrollto 不动鼠标，也等：同 Windows）

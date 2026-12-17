@@ -1547,14 +1547,18 @@ print(json.dumps(out))
     for (const d of [windowsDriver(), macosDriver(), linuxDriver()]) {
       expect(typeof d.press).toBe("function");
       expect(typeof d.fill).toBe("function");
+      expect(typeof d.pick).toBe("function");
     }
   });
 
-  test("the macOS and Linux helpers' background commands skip the wait for the user, keep the stop check, and press items only in web pages", () => {
+  test("the macOS and Linux helpers' background commands skip the wait for the user, keep the stop check, and press items and pick options only in web pages", () => {
     const mrun = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func run(_ line: String)"));
     expect(mrun.indexOf('case "press":')).toBeGreaterThan(mrun.indexOf("if let s = stopped() { return s }"));
     expect(mrun.indexOf('case "press":')).toBeLessThan(mrun.indexOf("let busy = waitForUser()"));
-    expect(mrun).toContain('case "pick": return "OK -"');
+    expect(mrun.indexOf('case "pick":')).toBeGreaterThan(mrun.indexOf("if let s = stopped() { return s }"));
+    expect(mrun.indexOf('case "pick":')).toBeLessThan(mrun.indexOf("let busy = waitForUser()"));
+    const mpick = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func axPick("), MACOS_SOURCE.indexOf("func run(_ line: String)"));
+    expect(mpick).toContain("guard let e = matchAt(x, y, w, h, want), web || inWeb(e)");
     const mpress = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func axPress("), MACOS_SOURCE.indexOf("func axFill("));
     expect(mpress).toContain('if item && !web && !inWeb(e) { return "OK -" }');
     expect(mpress).toContain("kAXPressAction");
@@ -1564,6 +1568,9 @@ print(json.dumps(out))
       expect(lrun.indexOf('if a[0] == "press":')).toBeGreaterThan(lrun.indexOf("stop = stop_reason()"));
       expect(lrun.indexOf('if a[0] == "press":')).toBeLessThan(lrun.indexOf("busy = wait_for_user()"));
       expect(source).toContain("if want in ITEMS and not (web or inweb):");
+      expect(lrun.indexOf('if a[0] == "pick":')).toBeGreaterThan(lrun.indexOf("stop = stop_reason()"));
+      expect(lrun.indexOf('if a[0] == "pick":')).toBeLessThan(lrun.indexOf("busy = wait_for_user()"));
+      expect(source).toContain("if not (web or inweb) or (not st.contains(S.ENABLED)");
       expect(source).toContain("a.get_role() != R.PASSWORD_TEXT");
     }
   });
