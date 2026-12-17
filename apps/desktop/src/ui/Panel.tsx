@@ -258,7 +258,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
                       />
                     </Match>
                     <Match when={t.kind === "file" && t}>
-                      {(f) => <FilePreview host={host()} cwd={cwd(t.ws)} path={f().path} changed={panel.changed(t.ws)} shown={props.shown && t.ws === ws() && active() === t.id} openFile={props.openFile} toast={(msg) => a.toast(msg)} />}
+                      {(f) => <FilePreview host={host()} cwd={cwd(t.ws)} path={f().path} line={f().line} jump={f().jump ?? 0} changed={panel.changed(t.ws)} shown={props.shown && t.ws === ws() && active() === t.id} openFile={props.openFile} toast={(msg) => a.toast(msg)} />}
                     </Match>
                     <Match when={t.kind === "term" && t}>{(term) => <Terminal host={host()} cwd={termCwd(term())} shell={term().shell} shown={t.ws === ws() && active() === t.id} onExit={(x) => panel.setExited(t.id, x)} />}</Match>
                   </Switch>

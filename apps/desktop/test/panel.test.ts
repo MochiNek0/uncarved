@@ -1,5 +1,49 @@
 import { expect, test } from "bun:test";
-import { MAIN_MIN, panel, panelLayout, resolveRel } from "../src/panel.ts";
+import { fileExists, MAIN_MIN, panel, panelLayout, relPath, resolveRel } from "../src/panel.ts";
+
+test("文件链接只给在的文件：列所在的文件夹看有没有，有盘符的不分大小写；文件夹不在算没有，没列全算有；同一个文件夹 5 s 内只列一次", async () => {
+  const asked: string[] = [];
+  const host = {
+    listDir: async (_cwd: string, dir: string) => {
+      asked.push(dir);
+      if (dir === "src") return { entries: [{ name: "App.ts", dir: false }, { name: "ui", dir: true }] };
+      if (dir === "big") return { entries: [], more: true as const };
+      throw new Error("cannot open");
+    },
+  };
+  expect(await fileExists(host, "C:\\r", "src/app.ts", 1000)).toBe(true);
+  expect(await fileExists(host, "C:\\r", "src/ui", 1000)).toBe(false);
+  expect(await fileExists(host, "C:\\r", "src/none.ts", 1000)).toBe(false);
+  expect(await fileExists(host, "/r", "src/app.ts", 1000)).toBe(false);
+  expect(await fileExists(host, "C:\\r", "dsh-agent-loop/src/agent.ts", 1000)).toBe(false);
+  expect(await fileExists(host, "C:\\r", "big/x.ts", 1000)).toBe(true);
+  expect(asked.filter((d) => d === "src")).toHaveLength(2);
+  await fileExists(host, "C:\\r", "src/app.ts", 7000);
+  expect(asked.filter((d) => d === "src")).toHaveLength(3);
+});
+
+test("对话里文件链接的路径换成工作区里的相对路径：相对的从工作区算，绝对的要在工作区里（有盘符的不分大小写）", () => {
+  expect(relPath("C:\\work\\repo", "src/app.ts")).toBe("src/app.ts");
+  expect(relPath("C:\\work\\repo", "./src\\app.ts")).toBe("src/app.ts");
+  expect(relPath("C:\\work\\repo\\", "c:/Work/Repo/src/app.ts")).toBe("src/app.ts");
+  expect(relPath("C:\\work\\repo", "C:\\work\\repo2\\x.ts")).toBeUndefined();
+  expect(relPath("/home/me/repo", "/home/me/repo/a/b.md")).toBe("a/b.md");
+  expect(relPath("/home/me/repo", "/home/me/Repo/a.md")).toBeUndefined();
+  expect(relPath("/home/me/repo", "../other/a.md")).toBeUndefined();
+  expect(relPath("/home/me/repo", "a/../b.md")).toBe("b.md");
+  expect(relPath("/home/me/repo", "/home/me/repo")).toBeUndefined();
+});
+
+test("打开文件时带行号：已经开着的 tab 换成这一行，每次 jump 加一，同一行再点也再跳", () => {
+  panel.openFile("wl", "a.ts", false, 10);
+  const tab = () => panel.tabsOf("wl").find((t) => t.kind === "file" && t.path === "a.ts") as { line?: number; jump?: number };
+  expect([tab().line, tab().jump]).toEqual([10, 1]);
+  panel.openFile("wl", "a.ts", false, 10);
+  expect([tab().line, tab().jump]).toEqual([10, 2]);
+  panel.openFile("wl", "a.ts");
+  expect([tab().line, tab().jump]).toEqual([10, 2]);
+  panel.closeWs("wl");
+});
 
 test("Markdown 里图片的相对路径换成工作区里的：从 md 所在的文件夹算，/ 开头的从工作区算，出了工作区和网址不算", () => {
   expect(resolveRel("docs/a.md", "img/x.png")).toBe("docs/img/x.png");

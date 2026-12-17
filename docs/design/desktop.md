@@ -92,7 +92,8 @@ type Item =
       changed?: true }                // 不是第一次：和上一次请求的不一样了（加了记忆、换了模式……）
   | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage;
       changes?: FileChange[];         // 这一轮改了的文件（5.5），没改就没有
-      untracked?: true }              // 这一轮跑过命令、又没有工作区快照：命令改的文件不在 changes 里
+      untracked?: true;               // 这一轮跑过命令、又没有工作区快照：命令改的文件不在 changes 里
+      ms?: number }                   // 这一轮用了多久（毫秒），按日志事件的时间算
 ```
 
 - `id` 在一个会话里唯一，后来的更新（`item/update`）按 `id` 换掉整项。
@@ -239,7 +240,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `delta` | `{ session, kind: "text" \| "thinking", text }` | 流式输出。jade 这一侧攒 30 ms 发一次；模型回复完整后以 `item/add` 的 assistant 为准，外壳丢掉攒的增量。`reset` 时发 `{ kind: "reset" }` |
 | `progress` | `{ session, toolUseId, line?: Text }` | `renderer.progress` 算出的一行；`line` 没有就是去掉 |
 | `command/progress` | `{ session, text?: Text }` | 命令运行中的临时显示（`CommandContext.progress`） |
-| `session/phase` | `{ session, busy?: "Working" \| "Running" \| "Interrupting", queued: string[] }` | 忙不忙、排着队等正在做的事做完再发的消息（并进这一轮的不在这里：它们已经是对话里的用户消息） |
+| `session/phase` | `{ session, busy?: "Working" \| "Running" \| "Interrupting", since?: number, queued: string[] }` | 忙不忙、排着队等正在做的事做完再发的消息（并进这一轮的不在这里：它们已经是对话里的用户消息）。`since`：正在跑的这一轮从什么时候开始（毫秒时间戳，日志事件的时间）；刚提交、日志里还没有这一轮时不带，外壳从收到 busy 时算 |
 | `status` | `{ session, plugin, segment?: StatusSegment }` | 状态栏上插件的一段；没有就是去掉 |
 | `usage` | `{ session, context?, speed?, cache?, spent?: { input: number, output: number } }` | 状态栏的用量：最近上下文、输出速度、缓存命中率、本会话累计输入输出；没带的部分不变。恢复会话时从日志重算后先发一次 |
 | `panel` | `{ session, plugin, text?: Text }` | 输入框上方插件的一块 |
@@ -386,3 +387,4 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **链接（2026-12-16）：** 对话和 .md 预览里的链接原来点了没反应：`markdown.ts` 给它们加了 `target="_blank"`，但 WebView 里新窗口什么也不做。现在窗口接住 `.md` 里的链接点击（`Shell.tsx`），http、https、mailto 交给 Rust 的 `open_link` 用默认浏览器（邮件程序）打开，别的写法（相对路径、`#` 锚点）不打开也不让窗口跳走。`open_link` 自己再查一遍：只收这三种开头、没有空白和控制字符的网址；Windows 上经 `rundll32 url.dll,FileProtocolHandler` 打开，不用 explorer（它把逗号当参数分隔，带逗号的网址会被截断）。`open_url` 照旧只放行发布页和 Node 的下载页。
 - **会话的名字（2026-12-16）：** 会话原来只能用第一条消息的开头当标题。现在可以自己起名：侧栏会话那一行指上去有铅笔（也可以双击标题），标题变成输入框，回车或点到别处保存、Esc 取消，留空回到自动的标题；终端里是 `/rename [标题]`（不带标题时弹输入框）。名字记在会话索引里（`sessions.jsonl` 追加 `{ id, by: "user", title, named }`，没有 `at`，旧 jade 读的时候跳过），改名不改侧栏的顺序。新插件 `jade/titles`（默认关，设置里"插件"页的 Session titles 开，可以选模型）在会话第一轮结束后让模型起一个短标题（`by: "model"`），用户起过名字的不起，起了也盖不过用户的；用掉的 token 记成 `jade/titles/titled` 事件（带 `byModel`），`/cost` 和方块图按起名的模型算钱。jade-api 1.14 的 `sessions@1` 加可选的 `rename`、`subscribe`，`SessionSummary` 加 `titledBy`；协议加 `session/rename`、`sessions/changed`（会话一进索引就发，侧栏不用等这一轮结束）、`services.rename`。起名不放在 `jade/sessions` 里：它要 `models@1`，`jade/models` → `ui@1`（前端提供）→ `sessions@1` 成环，激活顺序会变，`$JADE_HOME/commands/clear.md` 这样的自定义命令就会抢在 `/clear` 前面登记。
 - **定时任务页（2026-12-17）：** 定时任务原来只能在输入框里打 `/schedule`。现在侧栏"新会话"下面、文件夹上面有"定时任务"，点开后中间是一页（盖住会话和空白页，选会话、文件夹、回方块图时关掉；`AppState.page`）：全部文件夹的任务按文件夹分组（侧栏里有的按侧栏的顺序在前），一行写名称、什么时候、下次或"已暂停""已结束"、上次运行，右边是立即运行、暂停或恢复、编辑、删除（删除先在行里问一句）。新建、编辑在原地展开一张卡片：提示、名称、文件夹（新建时选，之后不能改：jade/schedule 的任务不能换目录）、时间。时间先选常用的一种——每天、工作日、每周（选星期几）、每小时（第几分）、一次（日期和时刻）——由 `src/schedule.ts` 换成 cron，编辑时从 cron 认回来；认不出的是"自定义"，直接写 cron，可以勾"只运行一次"。下面写接下来三次的时间，由 jade 的 `schedule/preview` 算（cron 写错时显示它给的原因）。"立即运行"取 `schedule/message`，在任务的文件夹里开新会话发出去，不移动下一次。开着这页时每 30 秒重新取一次列表。jade 这边 jade/schedule 提供 `schedule@1`（jade-api 1.15），jade/desktop 可选地用它回答 `schedule/*`（`initialize` 的 `services.schedule`）；问的是设置用的那个 jade（任务是整个 JADE_HOME 的）。`/schedule` 加进外壳的 `WINDOW_HAS`，输入框的 / 列表里不再列（打出来照样能用），模型的 `schedule_*` 工具不变。到点的任务照旧只发给那个文件夹里开着的会话。
+- **一轮的用时、正文和代码块、文件链接（2026-12-17，照 DeepSeek Harness 的做法）：** `turn` 项带 `ms`：这一轮从用户的消息（没有时从第一次请求模型）到结束用了多久，按日志事件的时间算，重新打开会话也有；一轮中间追加的消息不算新的开始。一轮结束后最后一行淡色写"已完成，用时 1分3秒"，被中断的写进"已中断，用时 …"，出错的不写。在跑时对话最后一行写"Working · 12秒"，每秒走一下，从 `session/phase` 的 `since` 算（没有时从窗口收到 busy 时算）。**代码块：** 浅底不带框（浅色 `#f7f8f9`，深色 `#1b1b1e`），字号比正文小 3px（默认 11px；里面的 `<code>` 以前被全局的 `code { font-size }` 定成 13px），上面一条左边是语言、右边是"换行"开关和"复制"，一直显示（以前复制按钮指上去才出现）；默认长行换行，开关只管这一块、不记着，关了时横向滚动。高亮换成 dsh 的配色（`--hl-*` 变量，浅色深色各一份）。正文行高 1.7，行内代码小一号、带一道很淡的边，链接是蓝色、指上去点状下划线。**文件链接：** 对话里（不是右栏预览的 .md）目标是本地路径的 Markdown 链接，和像路径的行内代码（要有扩展名，没有 / 时扩展名要是常见的，`props.app` 不算），点了在右栏预览那个文件，带行号（`#L42`、`#L42-L50`、`:42`、`:42:7`、`:42-50`）时滚到那一行、那一行的底色 2 秒淡掉；Markdown、HTML 先切到源码。代码块里的不链接，模型的提示词不改。路径从会话的工作区算，绝对路径要在工作区里。画出来后先看文件在不在（列它所在的文件夹，每个文件夹记 5 s；文件夹太大没列全时当成在）：在的才变成链接，出了工作区的、不在的（例如别的仓库、依赖包里的路径）换回原来的字；确认之前和普通的字一样，不闪。**右栏预览**默认换行（设置的键改名为 `previewNoWrap`：旧的 `previewWrap: false` 是当时的默认，不再照它）。

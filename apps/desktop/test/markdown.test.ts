@@ -1,6 +1,56 @@
 // 流式 markdown：每一步，渲染好的前面几块加上最后的 tail，都和整段一次渲染的一样
 import { expect, test } from "bun:test";
-import { keepAttr, newStreamed, renderMarkdown, renderMarkdownFile, streamMarkdown } from "../src/markdown.ts";
+import { codePath, keepAttr, newStreamed, parseFileLink, renderMarkdown, renderMarkdownFile, streamMarkdown } from "../src/markdown.ts";
+import { runTime } from "../src/format.ts";
+
+test("链接的目标是不是本地文件、第几行（同 dsh 的 parseFileLink）", () => {
+  expect(parseFileLink("src/app.ts")).toEqual({ path: "src/app.ts" });
+  expect(parseFileLink("/abs/app.ts#L42")).toEqual({ path: "/abs/app.ts", line: 42 });
+  expect(parseFileLink("/abs/app.ts#L42-L50")).toEqual({ path: "/abs/app.ts", line: 42 });
+  expect(parseFileLink("src/app.ts:42")).toEqual({ path: "src/app.ts", line: 42 });
+  expect(parseFileLink("src/app.ts:42:7")).toEqual({ path: "src/app.ts", line: 42 });
+  expect(parseFileLink("src/app.ts:42-50")).toEqual({ path: "src/app.ts", line: 42 });
+  expect(parseFileLink("C:%5Cwork%5Capp.ts#L3")).toEqual({ path: "C:\\work\\app.ts", line: 3 });
+  expect(parseFileLink("my%20file.md")).toEqual({ path: "my file.md" });
+  expect(parseFileLink("https://example.com/a.ts")).toBeUndefined();
+  expect(parseFileLink("mailto:a@b.c")).toBeUndefined();
+  expect(parseFileLink("#install")).toBeUndefined();
+  expect(parseFileLink("a.ts?x=1")).toBeUndefined();
+});
+
+test("行内代码像文件路径的才当成文件：要有扩展名，没有 / 时扩展名要是常见的", () => {
+  expect(codePath("src/app.ts:42")).toEqual({ path: "src/app.ts", line: 42 });
+  expect(codePath("apps/desktop/src/app.ts")).toEqual({ path: "apps/desktop/src/app.ts" });
+  expect(codePath("README.md")).toEqual({ path: "README.md" });
+  expect(codePath("index.ts#L7")).toEqual({ path: "index.ts", line: 7 });
+  expect(codePath("C:\\work\\a.rs:3")).toEqual({ path: "C:\\work\\a.rs", line: 3 });
+  for (const no of ["props.app", "JSON.parse", "s.busy", "@uncarved/jade-api", "jade/desktop", "npm install", "v1.2.3", "a.ts()", "example.com/a.js", "foo"]) expect([no, codePath(no)]).toEqual([no, undefined]);
+});
+
+test("对话里：本地文件的链接和像路径的行内代码是文件链接，代码块里、网址链接里的不是；预览 .md 文件时不做", () => {
+  const html = renderMarkdown("看 [app.ts:42](</abs/app.ts#L42>) 和 `src/b.ts:7`，[文档](https://x.dev) [`c.ts`](https://x.dev)\n\n```\nsrc/c.ts:1\n```");
+  expect(html).toContain('<a class="file-link" href="#" data-path="/abs/app.ts" data-line="42"');
+  expect(html).toContain('data-path="src/b.ts" data-line="7"');
+  expect(html).toContain('<a href="https://x.dev" target="_blank" rel="noreferrer"><code>c.ts</code></a>');
+  expect(html).not.toContain('data-path="src/c.ts"');
+  expect(html).not.toContain('data-path="c.ts"');
+  expect(renderMarkdownFile("[a](docs/a.md) `src/b.ts`")).not.toContain("file-link");
+});
+
+test("代码块上面一条有语言、换行开关（默认换行）和复制", () => {
+  const html = renderMarkdown("```ts\nconst a = 1\n```");
+  expect(html).toContain('<span class="code-lang">ts</span>');
+  expect(html).toContain('class="code-wrap on"');
+  expect(html).toContain('aria-pressed="true"');
+  expect(html).toContain('class="code-copy"');
+});
+
+test("一轮用了多久：12s、1m 3s、1h 0m 5s，不到 1 s 算 1 s", () => {
+  expect(runTime(400)).toBe("1s");
+  expect(runTime(12_900)).toBe("12s");
+  expect(runTime(63_000)).toBe("1m 3s");
+  expect(runTime(3_605_000)).toBe("1h 0m 5s");
+});
 
 test("对话里的 markdown 不认 HTML，预览 .md 文件时认（之后过 sanitize）", () => {
   const readme = '<p align="center">一个 Agent：<b>一切功能都是插件</b>。</p>';

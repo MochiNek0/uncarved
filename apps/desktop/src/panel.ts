@@ -10,9 +10,10 @@ export const DIFF = "diff";
 
 /**
  * file 的 pinned：没固定的是"预览 tab"（斜体），在文件树里点别的文件时被换掉；双击文件或 tab 固定下来。
+ * line：对话里点了带行号的文件链接，滚到这一行、闪一下；jump 每点一次加一，同一行再点一次也再跳
  * term 的 dir：在工作区的哪个子文件夹里开的（相对路径），没有就是工作区本身；exited：shell 退出了（tab 调暗，终端里按回车重新起）
  */
-export type Tab = { id: string; ws: string } & ({ kind: "files" } | { kind: "file"; path: string; pinned: boolean } | { kind: "term"; shell: string; label: string; dir?: string; exited?: boolean });
+export type Tab = { id: string; ws: string } & ({ kind: "files" } | { kind: "file"; path: string; pinned: boolean; line?: number; jump?: number } | { kind: "term"; shell: string; label: string; dir?: string; exited?: boolean });
 
 /** Tauri 一侧给右栏的（src-tauri/src/panel.rs）；测试里没有 */
 export interface PanelHost {
@@ -81,6 +82,56 @@ export function resolveRel(from: string, src: string): string | undefined {
   return out.length ? out.join("/") : undefined;
 }
 
+/**
+ * 对话里文件链接的路径换成工作区里的相对路径（"/" 分隔）：相对路径从工作区算，绝对路径要在工作区里面
+ * （有盘符的不分大小写）。出了工作区的、空的给 undefined
+ */
+export function relPath(cwd: string, path: string): string | undefined {
+  const norm = (p: string) => p.replace(/\\/g, "/");
+  const root = norm(cwd).replace(/\/+$/, "");
+  let p = norm(path.trim());
+  if (/^(?:\/|[a-z]:\/)/i.test(p)) {
+    const win = /^[a-z]:/i.test(root);
+    const same = (x: string) => (win ? x.toLowerCase() : x);
+    if (!same(p).startsWith(`${same(root)}/`)) return undefined;
+    p = p.slice(root.length + 1);
+  }
+  const out: string[] = [];
+  for (const seg of p.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg !== "..") out.push(seg);
+    else if (!out.pop()) return undefined;
+  }
+  return out.length ? out.join("/") : undefined;
+}
+
+/** fileExists 读过的文件夹：每个文件夹记 5 s，一轮里新建的文件过一会儿也认得出 */
+const dirs = new Map<string, { at: number; names: Promise<Set<string> | "unknown"> }>();
+
+/**
+ * 工作区里有没有这个文件（rel 是相对路径）：列它所在的文件夹看有没有这个名字（有盘符的不分大小写）。
+ * 文件夹不在、读不了算没有；文件夹太大没列全时说不准，算有
+ */
+export function fileExists(host: Pick<PanelHost, "listDir">, cwd: string, rel: string, now = Date.now()): Promise<boolean> {
+  const win = /^[a-z]:/i.test(cwd);
+  const fold = (x: string) => (win ? x.toLowerCase() : x);
+  const i = rel.lastIndexOf("/");
+  const dir = i < 0 ? "" : rel.slice(0, i);
+  const key = `${cwd}\n${fold(dir)}`;
+  let c = dirs.get(key);
+  if (!c || now - c.at > 5000) {
+    c = {
+      at: now,
+      names: host.listDir(cwd, dir, false).then(
+        (r) => (r.more ? "unknown" : new Set(r.entries.filter((e) => !e.dir).map((e) => fold(e.name)))),
+        () => new Set<string>(),
+      ),
+    };
+    dirs.set(key, c);
+  }
+  return c.names.then((n) => n === "unknown" || n.has(fold(rel.slice(i + 1))));
+}
+
 let next = 0;
 
 export const panel = createRoot(() => {
@@ -115,16 +166,26 @@ export const panel = createRoot(() => {
     },
     /**
      * 预览一个文件：同一个文件只开一个 tab。不固定（pin 为 false）时换掉这个工作区没固定的那个预览 tab，在原来的位置；
-     * pin 时固定下来（已经开着的也固定）
+     * pin 时固定下来（已经开着的也固定）。line：打开后跳到这一行（从 1 数）
      */
-    openFile(ws: string, path: string, pin = false) {
+    openFile(ws: string, path: string, pin = false, line?: number) {
       const had = st.tabs.find((t) => t.ws === ws && t.kind === "file" && t.path === path);
       if (had) {
         if (pin) pinTab(had.id);
+        if (line)
+          set(
+            produce((s) => {
+              const t = s.tabs.find((t) => t.id === had.id);
+              if (t?.kind === "file") {
+                t.line = line;
+                t.jump = (t.jump ?? 0) + 1;
+              }
+            }),
+          );
         activate(ws, had.id);
         return;
       }
-      const tab: Tab = { id: `t${++next}`, ws, kind: "file", path, pinned: pin };
+      const tab: Tab = { id: `t${++next}`, ws, kind: "file", path, pinned: pin, ...(line ? { line, jump: 1 } : {}) };
       const loose = st.tabs.findIndex((t) => t.ws === ws && t.kind === "file" && !t.pinned);
       if (loose < 0) return add(tab);
       set(

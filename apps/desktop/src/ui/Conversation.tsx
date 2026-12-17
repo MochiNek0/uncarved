@@ -5,7 +5,9 @@
 import { createContext, createEffect, createMemo, createSignal, For, Index, type JSX, Match, on, onCleanup, onMount, Show, Switch, useContext } from "solid-js";
 import type { App } from "../app.ts";
 import { intlLocale, messages } from "../i18n.ts";
-import { newStreamed, renderMarkdown, streamMarkdown } from "../markdown.ts";
+import { runTime } from "../format.ts";
+import { newStreamed, onCodeAction, renderMarkdown, streamMarkdown } from "../markdown.ts";
+import { fileExists, type PanelHost, relPath } from "../panel.ts";
 import type { CardBlock, Item } from "../protocol.ts";
 import { answersOf, doing, type Segment, segments, summary, userMessages } from "../steps.ts";
 import type { SessionState } from "../store.ts";
@@ -34,6 +36,8 @@ const m = messages(
     subagent: "Sub-agent",
     turnFailed: "The turn failed.",
     interrupted: "Interrupted",
+    interruptedIn: (t: string) => `Interrupted after ${t}`,
+    completedIn: (t: string) => `Completed in ${t}`,
     changedFiles: (n: number) => `Changed ${n} file${n === 1 ? "" : "s"}`,
     more: (n: number) => `${n} more`,
     untracked: "This turn also ran shell commands; what they changed is not listed.",
@@ -56,6 +60,8 @@ const m = messages(
     subagent: "子 Agent",
     turnFailed: "这一轮失败了。",
     interrupted: "已中断",
+    interruptedIn: (t) => `已中断，用时 ${t}`,
+    completedIn: (t) => `已完成，用时 ${t}`,
     changedFiles: (n) => `改了 ${n} 个文件`,
     more: (n) => `还有 ${n} 个`,
     untracked: "这一轮还跑了 shell 命令，它们改的文件没有列出。",
@@ -79,7 +85,7 @@ function useOpen(id: () => string, fallback: () => boolean = () => false) {
   return [() => o.get(id()) ?? fallback(), (open: boolean) => o.set(id(), open)] as const;
 }
 
-export function Conversation(props: { app: App; s: SessionState }) {
+export function Conversation(props: { app: App; s: SessionState; files?: Pick<PanelHost, "listDir"> | undefined }) {
   let box!: HTMLDivElement;
   let stick = true;
   let lastTop = 0;
@@ -150,16 +156,45 @@ export function Conversation(props: { app: App; s: SessionState }) {
     box.scrollTo({ top: box.scrollTop + el.getBoundingClientRect().top - box.getBoundingClientRect().top - 16, behavior: "smooth" });
   };
 
-  // 代码块的"复制"（markdown.ts 画的按钮）：复制代码原文，按钮变成对勾一会儿
-  const onCopyCode = (e: MouseEvent) => {
-    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>(".code-copy");
-    const code = btn?.parentElement?.querySelector("pre code");
-    if (!btn || !code) return;
-    void navigator.clipboard?.writeText(code.textContent ?? "").then(() => {
-      btn.classList.add("copied");
-      setTimeout(() => btn.classList.remove("copied"), 1500);
-    });
+  // 代码块的复制、换行开关（markdown.ts 画的按钮）；文件链接在右栏预览，带行号的跳到那一行
+  const onClick = (e: MouseEvent) => {
+    if (onCodeAction(e)) return;
+    const link = (e.target as Element).closest?.<HTMLElement>("a.file-link.ok[data-path]");
+    if (!link) return;
+    e.preventDefault();
+    const line = Number(link.dataset.line);
+    props.app.openFileAt(props.s.ws, link.dataset.path!, line >= 1 ? line : undefined);
   };
+
+  // 文件链接先看文件在不在：在会话的工作区里、有这个文件的才是链接（加 ok），别的换回原来的字。
+  // 新画出来的（流式输出、展开、往上翻）都看一遍；没有 Tauri 一侧（测试）时都当成有
+  onMount(() => {
+    const check = () => {
+      const cwd = props.app.state.workspaces[props.s.ws]?.cwd;
+      if (!cwd) return;
+      for (const a of box.querySelectorAll<HTMLElement>("a.file-link:not([data-checked])")) {
+        a.dataset.checked = "";
+        const rel = relPath(cwd, a.dataset.path!);
+        const drop = () => a.isConnected && a.replaceWith(...a.childNodes);
+        if (!rel) drop();
+        else if (!props.files) a.classList.add("ok");
+        else void fileExists(props.files, cwd, rel).then((ok) => (ok ? a.classList.add("ok") : drop()));
+      }
+    };
+    const mo = new MutationObserver(check);
+    mo.observe(box, { childList: true, subtree: true });
+    check();
+    onCleanup(() => mo.disconnect());
+  });
+
+  // 这一轮跑了多久：在跑时每秒走一下
+  const [now, setNow] = createSignal(Date.now());
+  createEffect(() => {
+    if (!props.s.busy) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    onCleanup(() => clearInterval(timer));
+  });
 
   const [loading, setLoading] = createSignal(false);
   const earlier = async () => {
@@ -177,7 +212,7 @@ export function Conversation(props: { app: App; s: SessionState }) {
   return (
     <Opened.Provider value={open}>
       <div class="conv-wrap">
-        <div class="conversation" ref={box} onScroll={onScroll} onWheel={onWheel} onClick={onCopyCode}>
+        <div class="conversation" ref={box} onScroll={onScroll} onWheel={onWheel} onClick={onClick}>
           <div class="column">
             <Show when={props.s.more}>
               <button class="earlier" disabled={loading()} onClick={earlier}>
@@ -199,11 +234,14 @@ export function Conversation(props: { app: App; s: SessionState }) {
                 </Show>
               )}
             </Show>
-            {/* 发出请求、回复还没开始：三个跳的点（思考、写字、跑工具各有自己的动画） */}
-            <Show when={doing(props.s) === "waiting" && props.s.commandProgress === undefined}>
+            {/* 在跑时最后一行写着跑了多久（同 dsh）。发出请求、回复还没开始时前面是三个跳的点、字闪着光（思考、写字、跑工具各有自己的动画） */}
+            <Show when={props.s.busy && props.s.commandProgress === undefined}>
               <div class="working">
-                <Pulse doing="waiting" />
-                <span class="shimmer">{props.s.busy}</span>
+                <Show when={doing(props.s) === "waiting"}>
+                  <Pulse doing="waiting" />
+                </Show>
+                <span class={doing(props.s) === "waiting" ? "shimmer" : ""}>{props.s.busy}</span>
+                <Show when={props.s.busySince}>{(t) => <span class="run-clock">{runTime(now() - t())}</span>}</Show>
               </div>
             </Show>
             <Show when={props.s.commandProgress !== undefined}>
@@ -609,7 +647,7 @@ function TurnEnd(props: { app: App; s: SessionState; item: Of<"turn"> }) {
         <div class="turn-end t-error">{props.item.error ?? m().turnFailed}</div>
       </Show>
       <Show when={props.item.reason === "aborted"}>
-        <div class="turn-end t-warn">{m().interrupted}</div>
+        <div class="turn-end t-warn">{props.item.ms !== undefined ? m().interruptedIn(runTime(props.item.ms)) : m().interrupted}</div>
       </Show>
       <Show when={props.item.changes?.length || props.item.untracked}>
         <div class="card changes">
@@ -630,6 +668,10 @@ function TurnEnd(props: { app: App; s: SessionState; item: Of<"turn"> }) {
             <div class="note t-dim">{m().untracked}</div>
           </Show>
         </div>
+      </Show>
+      {/* 一轮用了多久：出错、被中断的在上面那行里说 */}
+      <Show when={props.item.ms !== undefined && props.item.reason !== "error" && props.item.reason !== "aborted"}>
+        <div class="turn-time">{m().completedIn(runTime(props.item.ms!))}</div>
       </Show>
     </>
   );

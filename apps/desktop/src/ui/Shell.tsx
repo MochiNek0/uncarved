@@ -364,7 +364,7 @@ export function Shell(props: { app: App; host: Host }) {
                     when={blank(s())}
                     fallback={
                       <>
-                        <Show when={s().view === "trace"} fallback={<Conversation app={a} s={s()} />}>
+                        <Show when={s().view === "trace"} fallback={<Conversation app={a} s={s()} files={props.host.panel} />}>
                           <Trace app={a} s={s()} />
                         </Show>
                         <Bottom app={a} s={s()} composer={!s().watch && s().view !== "trace"} files={props.host.files} />

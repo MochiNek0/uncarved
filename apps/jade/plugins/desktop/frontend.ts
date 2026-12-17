@@ -274,7 +274,11 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     if (info) rpc.notify("usage", { session: feed.id, ...info });
   };
 
-  const phase = (tab: Tab) => rpc.notify("session/phase", { session: tab.s.id, ...(tab.busy ? { busy: tab.busy } : {}), queued: [...tab.queued] });
+  // since：正在跑的这一轮从什么时候开始（外壳显示已经跑了多久）；刚提交、日志里还没有这一轮时没有，外壳从收到 busy 时算
+  const phase = (tab: Tab) => {
+    const since = tab.busy ? tab.items.turnStart : undefined;
+    rpc.notify("session/phase", { session: tab.s.id, ...(tab.busy ? { busy: tab.busy } : {}), ...(since !== undefined ? { since } : {}), queued: [...tab.queued] });
+  };
 
   const print = (tab: Tab, text: Text, details?: Text) => {
     const id = `p${++tab.printed}`;

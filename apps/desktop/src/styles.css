@@ -4,7 +4,7 @@
   --bg: #ffffff;
   --bg-side: #fafafa;
   --bg-card: #ffffff;
-  --bg-code: #f6f6f7;
+  --bg-code: #f7f8f9;
   --bg-hover: #f4f4f5;
   --border: #e4e4e7;
   --fg: #18181b;
@@ -23,6 +23,18 @@
   --removed-bg: #fdeced;
   --scroll: rgba(0, 0, 0, 0.18);
   --scroll-hover: rgba(0, 0, 0, 0.34);
+  /* 正文里的链接、文件链接；跳到的那一行闪一下的底色；行内代码的边（照 dsh 的配色） */
+  --link: #4176e6;
+  --line-mark: rgba(38, 49, 72, 0.14);
+  --code-edge: rgba(0, 0, 0, 0.06);
+  /* 代码高亮（dsh 的 shiki 配色） */
+  --hl-keyword: #d6336c;
+  --hl-string: #2f9e44;
+  --hl-constant: #1c7ed6;
+  --hl-comment: #868e96;
+  --hl-function: #6741d9;
+  --hl-variable: #e8590c;
+  --hl-type: #0c8599;
   --mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
   --sans: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
   /* 刻度：字号四档（md 是正文，跟着设置里的字号走）；等宽字一律 sm */
@@ -43,7 +55,7 @@
     --bg: #131315;
     --bg-side: #18181b;
     --bg-card: #18181b;
-    --bg-code: #1e1e21;
+    --bg-code: #1b1b1e;
     --bg-hover: #27272a;
     --border: #2a2a2e;
     --fg: #fafafa;
@@ -61,13 +73,23 @@
     --removed-bg: #3d1e20;
     --scroll: rgba(255, 255, 255, 0.2);
     --scroll-hover: rgba(255, 255, 255, 0.36);
+    --link: #7aaaff;
+    --line-mark: rgba(255, 255, 255, 0.16);
+    --code-edge: rgba(255, 255, 255, 0.08);
+    --hl-keyword: #faa2c1;
+    --hl-string: #69db7c;
+    --hl-constant: #4dabf7;
+    --hl-comment: #868e96;
+    --hl-function: #b197fc;
+    --hl-variable: #ffa94d;
+    --hl-type: #66d9e8;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #131315;
     --bg-side: #18181b;
     --bg-card: #18181b;
-    --bg-code: #1e1e21;
+    --bg-code: #1b1b1e;
     --bg-hover: #27272a;
     --border: #2a2a2e;
     --fg: #fafafa;
@@ -85,6 +107,16 @@
     --removed-bg: #3d1e20;
     --scroll: rgba(255, 255, 255, 0.2);
     --scroll-hover: rgba(255, 255, 255, 0.36);
+    --link: #7aaaff;
+    --line-mark: rgba(255, 255, 255, 0.16);
+    --code-edge: rgba(255, 255, 255, 0.08);
+    --hl-keyword: #faa2c1;
+    --hl-string: #69db7c;
+    --hl-constant: #4dabf7;
+    --hl-comment: #868e96;
+    --hl-function: #b197fc;
+    --hl-variable: #ffa94d;
+    --hl-type: #66d9e8;
   }
 }
 :root[data-theme="light"] {
@@ -552,34 +584,54 @@ header.title .back {
 .md > :last-child {
   margin-bottom: 0;
 }
-/* 代码块：指上去右上角出现"复制" */
+/* 代码块（照 dsh）：浅底、不带框，上面一条是语言和"换行""复制"两个按钮。默认长行换行，关了换行时横向滚动 */
 .code-block {
-  position: relative;
+  margin: 12px 0;
+  background: var(--bg-code);
+  border-radius: var(--radius-md);
+  overflow: hidden;
 }
-.code-copy {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  width: 28px;
-  height: 28px;
+.code-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 0 16px;
+  min-height: 32px;
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+}
+.code-lang {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.code-actions {
+  display: flex;
+  gap: 2px;
+}
+.code-copy,
+.code-wrap {
+  width: 26px;
+  height: 26px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: var(--fg-dim);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  opacity: 0;
-  transition: opacity 0.12s;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
 }
-.code-block:hover .code-copy,
-.code-copy:focus-visible,
-.code-copy.copied {
-  opacity: 1;
-}
-.code-copy:hover:not(:disabled) {
+.code-copy:hover:not(:disabled),
+.code-wrap:hover:not(:disabled) {
   color: var(--fg);
-  background: var(--bg);
+  background: var(--bg-hover);
+}
+.code-wrap.on {
+  color: var(--fg);
 }
 .code-copy .when-copied,
 .code-copy.copied .when-idle {
@@ -593,26 +645,54 @@ header.title .back {
   display: inline-flex;
 }
 .md pre.code {
-  background: var(--bg-code);
-  border: 1px solid var(--border);
-  padding: 12px 16px;
-  border-radius: var(--radius-md);
+  margin: 0;
+  padding: 4px 16px 14px;
+  font: calc(var(--text-md) - 3px) / 1.65 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   overflow-x: auto;
+  background: none;
+}
+/* 里面的 <code> 跟着 pre 的字号：不然全局的 code { font-size } 盖过它，代码块的字一直是 13px */
+.md pre.code code {
+  font: inherit;
+}
+.md .code-block.nowrap pre.code {
+  white-space: pre;
+  overflow-wrap: normal;
 }
 .md {
   overflow-wrap: break-word;
+  line-height: 1.7;
 }
 .md :not(pre) > code {
   overflow-wrap: anywhere;
+  font-size: 0.875em;
   background: var(--bg-code);
-  padding: 1px 4px;
-  border-radius: var(--radius-sm);
+  border: 0.5px solid var(--code-edge);
+  padding: 1px 5px;
+  border-radius: 6px;
 }
+/* 链接（照 dsh）：蓝色、不带下划线，指上去是点状下划线。文件链接（a.file-link）点了在右栏预览 */
 .md a {
+  color: var(--link);
+  font-weight: 500;
+  text-decoration: none;
+}
+.md a:hover,
+.md a:focus-visible {
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+.md a.file-link.ok > code {
+  color: var(--link);
+}
+/* 还没确认文件在不在的文件链接：和普通的字一样，确认了才变成链接（不在的换回原来的字） */
+.md a.file-link:not(.ok) {
   color: inherit;
-  text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
-  text-underline-offset: 2px;
+  font-weight: inherit;
+  cursor: text;
+  pointer-events: none;
 }
 .md table {
   border-collapse: collapse;
@@ -856,6 +936,18 @@ header.title .back {
 }
 .turn-end {
   font-size: var(--text-sm);
+}
+/* 一轮用了多久、在跑的这一轮跑了多久：数字等宽，跳的时候不晃 */
+.turn-time {
+  color: var(--fg-dim);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+.run-clock {
+  font-variant-numeric: tabular-nums;
+}
+.run-clock::before {
+  content: "· ";
 }
 
 /* ---------- 卡片 ---------- */
@@ -2191,94 +2283,50 @@ kbd {
   color: var(--removed);
 }
 
-/* ---------- 代码高亮（highlight.js 的类） ---------- */
+/* ---------- 代码高亮（highlight.js 的类；颜色是上面的 --hl-*，浅色、深色各一份） ---------- */
 
 .hljs-keyword,
 .hljs-selector-tag,
-.hljs-built_in {
-  color: #a626a4;
+.hljs-built_in,
+.hljs-meta {
+  color: var(--hl-keyword);
 }
 .hljs-string,
 .hljs-attr-value,
-.hljs-regexp {
-  color: #50a14f;
+.hljs-regexp,
+.hljs-addition {
+  color: var(--hl-string);
 }
 .hljs-number,
-.hljs-literal {
-  color: #986801;
+.hljs-literal,
+.hljs-symbol {
+  color: var(--hl-constant);
 }
-.hljs-comment {
-  color: var(--fg-dim);
+.hljs-comment,
+.hljs-quote {
+  color: var(--hl-comment);
   font-style: italic;
 }
 .hljs-title,
-.hljs-title.function_ {
-  color: #4078f2;
+.hljs-title.function_,
+.hljs-section {
+  color: var(--hl-function);
 }
 .hljs-attr,
 .hljs-property,
-.hljs-variable {
-  color: #c18401;
+.hljs-variable,
+.hljs-params {
+  color: var(--hl-variable);
 }
 .hljs-type,
-.hljs-class {
-  color: #0184bc;
+.hljs-class,
+.hljs-title.class_,
+.hljs-name,
+.hljs-tag {
+  color: var(--hl-type);
 }
-:root[data-theme="dark"] .hljs-keyword,
-:root[data-theme="dark"] .hljs-selector-tag,
-:root[data-theme="dark"] .hljs-built_in {
-    color: #c678dd;
-}
-:root[data-theme="dark"] .hljs-string,
-:root[data-theme="dark"] .hljs-attr-value,
-:root[data-theme="dark"] .hljs-regexp {
-    color: #98c379;
-}
-:root[data-theme="dark"] .hljs-number,
-:root[data-theme="dark"] .hljs-literal {
-    color: #d19a66;
-}
-:root[data-theme="dark"] .hljs-title,
-:root[data-theme="dark"] .hljs-title.function_ {
-    color: #61afef;
-}
-:root[data-theme="dark"] .hljs-attr,
-:root[data-theme="dark"] .hljs-property,
-:root[data-theme="dark"] .hljs-variable {
-    color: #e5c07b;
-}
-:root[data-theme="dark"] .hljs-type,
-:root[data-theme="dark"] .hljs-class {
-    color: #56b6c2;
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .hljs-keyword,
-  :root:not([data-theme="light"]) .hljs-selector-tag,
-  :root:not([data-theme="light"]) .hljs-built_in {
-    color: #c678dd;
-  }
-  :root:not([data-theme="light"]) .hljs-string,
-  :root:not([data-theme="light"]) .hljs-attr-value,
-  :root:not([data-theme="light"]) .hljs-regexp {
-    color: #98c379;
-  }
-  :root:not([data-theme="light"]) .hljs-number,
-  :root:not([data-theme="light"]) .hljs-literal {
-    color: #d19a66;
-  }
-  :root:not([data-theme="light"]) .hljs-title,
-  :root:not([data-theme="light"]) .hljs-title.function_ {
-    color: #61afef;
-  }
-  :root:not([data-theme="light"]) .hljs-attr,
-  :root:not([data-theme="light"]) .hljs-property,
-  :root:not([data-theme="light"]) .hljs-variable {
-    color: #e5c07b;
-  }
-  :root:not([data-theme="light"]) .hljs-type,
-  :root:not([data-theme="light"]) .hljs-class {
-    color: #56b6c2;
-  }
+.hljs-deletion {
+  color: var(--removed);
 }
 
 /* ---------- diff 审阅（右侧） ---------- */
@@ -2786,6 +2834,25 @@ body.resizing .review {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  /* 跳到的那一行的底色（.line-mark）按它定位 */
+  position: relative;
+}
+/* 对话里点了带行号的文件链接：那一行的底色，2 s 淡掉（同 dsh 的 lineMark） */
+.line-mark {
+  position: absolute;
+  left: 0;
+  background: var(--line-mark);
+  pointer-events: none;
+  animation: line-mark-fade 2s ease-in forwards;
+}
+@keyframes line-mark-fade {
+  0%,
+  30% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
 }
 .preview > p {
   margin: 8px 16px;

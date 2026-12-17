@@ -19,7 +19,11 @@ import yaml from "highlight.js/lib/languages/yaml";
 import MarkdownIt from "markdown-it";
 import cjkFriendly from "markdown-it-cjk-friendly";
 import type { StateBlock, StateInline } from "markdown-it";
+import { untrack } from "solid-js";
 import temml from "temml";
+import { messages } from "./i18n.ts";
+
+const m = messages({ copy: "Copy", wrap: "Wrap long lines", noWrap: "Don't wrap long lines" }, { copy: "复制", wrap: "长行换行", noWrap: "长行不换行" });
 
 for (const [name, lang] of Object.entries({ bash, css, diff, go, javascript, json, markdown, python, rust, typescript, xml, yaml })) hljs.registerLanguage(name, lang);
 hljs.registerAliases(["sh", "shell", "zsh", "console"], { languageName: "bash" });
@@ -146,6 +150,58 @@ function mathBlock(state: StateBlock, startLine: number, endLine: number, silent
   return true;
 }
 
+/**
+ * Markdown 链接的目标是不是本地文件（照 dsh 的 parseFileLink）：相对路径、/ 或 \ 开头、盘符开头的算，网址（http:、mailto: 等）不算。
+ * 行号可以写成 #L42、#L42-L50、:42、:42:7、:42-50，只用开始那行
+ */
+export function parseFileLink(value: string): { path: string; line?: number } | undefined {
+  const hash = value.indexOf("#");
+  const destination = hash < 0 ? value : value.slice(0, hash);
+  if (destination.includes("?")) return undefined;
+  let path: string;
+  try {
+    path = decodeURIComponent(destination);
+  } catch {
+    return undefined;
+  }
+  // 页内锚点（"#标题"）、控制字符
+  if (!path || /[\u0000-\u001f\u007f]/.test(path)) return undefined;
+  const explicit = /^(?:[\\/]|\.{1,2}[\\/]|[a-z]:[\\/])/i.test(path);
+  if (!explicit && /^[a-z][a-z0-9+.-]*:/i.test(path)) return undefined;
+  const suffix = hash < 0 ? /:(\d+)(?::\d+|-(\d+))?$/.exec(path) : null;
+  if (suffix) path = path.slice(0, -suffix[0].length);
+  if (!path) return undefined;
+  const match = suffix ?? (hash < 0 ? null : /^L(\d+)(?:-L(\d+))?$/.exec(value.slice(hash + 1)));
+  if (!match) return { path };
+  const line = Number(match[1]);
+  const end = match[2] === undefined ? line : Number(match[2]);
+  if (!Number.isSafeInteger(line) || line < 1 || end < line) return { path };
+  return { path, line };
+}
+
+/** 没有 / 时，行内代码要是这些扩展名才当成文件（`props.app`、`JSON.parse` 不是） */
+const FILE_EXTS = new Set(
+  "ts tsx mts cts js jsx mjs cjs json jsonc md markdown mdx css scss less html htm vue svelte rs go py rb java kt kts swift c h cc cpp hpp cs php lua sh bash zsh ps1 bat cmd toml yaml yml ini cfg conf env lock txt log csv xml svg sql graphql proto gradle dockerfile makefile".split(" "),
+);
+
+/**
+ * 行内代码像不像一个文件路径（`src/app.ts:42`、`apps/desktop/src/app.ts`、`README.md`）：不带空格，要有扩展名，
+ * 没有 / 时扩展名要在 FILE_EXTS 里；后面可以跟行号（同 parseFileLink）。不检查文件在不在，点了才找
+ */
+export function codePath(text: string): { path: string; line?: number } | undefined {
+  const m = /^((?:[a-z]:[\\/]|\.{0,2}[\\/])?(?:[\w@.+-]+[\\/])*[\w@.+-]*\.([a-z][a-z0-9]{0,9}))(?::(\d+)(?::\d+|-\d+)?|#L(\d+)(?:-L\d+)?)?$/i.exec(text.trim());
+  if (!m) return undefined;
+  const path = m[1]!;
+  if (!/[\\/]/.test(path) && !FILE_EXTS.has(m[2]!.toLowerCase())) return undefined;
+  // 网址的样子（"example.com/a.js"）不算：第一段带点、后面又有 / 的，像域名
+  if (/^[\w-]+\.[\w.-]+\//.test(path)) return undefined;
+  const line = Number(m[3] ?? m[4]);
+  return line >= 1 && Number.isSafeInteger(line) ? { path, line } : { path };
+}
+
+const fileAttrs = (f: { path: string; line?: number }) =>
+  `class="file-link" href="#" data-path="${escapeHtml(f.path)}"${f.line ? ` data-line="${f.line}"` : ""} title="${escapeHtml(f.path + (f.line ? `:${f.line}` : ""))}"`;
+
 /** html：认不认原样写的 HTML。对话里不认（模型和插件给的文字不能变成标签）；右栏预览工作区里的 .md 文件时认，插进页面前过 sanitize */
 function create(html: boolean) {
   const md = new MarkdownIt({
@@ -168,30 +224,82 @@ function create(html: boolean) {
     return `<div class="math-block">${renderTex(t.content, true, t.markup + t.content + CLOSE[t.markup])}</div>\n`;
   };
 
-  // 代码块右上角一个"复制"按钮（指上去出现）；点了由对话那边接（ui/Conversation.tsx 的 onCopyCode）。
-  // markdown 是拼成字符串的，用不了 icons.tsx 的组件：这里是同一套 Lucide 的 copy 和 check 两个图标的 SVG
+  // 代码块上面一条：左边是语言，右边是"换行"开关和"复制"（同 dsh）。默认长行换行，开关只管这一块、不记着；
+  // 点了由 onCodeAction 接（对话和右栏的 Markdown 预览都用它）。
+  // markdown 是拼成字符串的，用不了 icons.tsx 的组件：这里是同一套 Lucide 的 wrap-text、copy、check 图标的 SVG
   const svg = (body: string) =>
     `<svg class="icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
   const COPY = svg('<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>');
   const CHECK = svg('<path d="M20 6 9 17l-5-5"/>');
+  const WRAP = svg('<path d="m16 16-3 3 3 3"/><path d="M3 12h14.5a1 1 0 0 1 0 7H13"/><path d="M3 19h6"/><path d="M3 5h18"/>');
   const fence = md.renderer.rules.fence!;
-  md.renderer.rules.fence = (tokens, idx, options, env, self) =>
-    `<div class="code-block"><button class="code-copy" type="button" title="Copy" aria-label="Copy"><span class="when-idle">${COPY}</span><span class="when-copied">${CHECK}</span></button>${fence(tokens, idx, options, env, self)}</div>`;
+  md.renderer.rules.fence = (tokens, idx, options, env, self) => {
+    const lang = tokens[idx]!.info.trim().split(/\s+/)[0] ?? "";
+    // 不跟踪语言：渲染对话的 innerHTML 不能因为设置变了（右栏开关、拖宽）整段重画，代码块的换行开关会被重置
+    const t = untrack(m);
+    return (
+      `<div class="code-block"><div class="code-head"><span class="code-lang">${escapeHtml(lang)}</span><span class="code-actions">` +
+      `<button class="code-wrap on" type="button" title="${t.noWrap}" aria-label="${t.wrap}" aria-pressed="true">${WRAP}</button>` +
+      `<button class="code-copy" type="button" title="${t.copy}" aria-label="${t.copy}"><span class="when-idle">${COPY}</span><span class="when-copied">${CHECK}</span></button>` +
+      `</span></div>${fence(tokens, idx, options, env, self)}</div>`
+    );
+  };
 
-  // 链接在系统浏览器里打开，不在窗口里跳走
+  // 链接在系统浏览器里打开，不在窗口里跳走。对话里（不认 HTML 的这份）目标是本地文件的链接在右栏预览，带行号的跳到那行
   const defaultLink = md.renderer.rules.link_open ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
+  const defaultClose = md.renderer.rules.link_close ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
   md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
-    tokens[idx]!.attrSet("target", "_blank");
-    tokens[idx]!.attrSet("rel", "noreferrer");
+    const t = tokens[idx]!;
+    // 行内代码在链接里时不再变成文件链接（链接里不能套链接）
+    (env as { inLink?: boolean }).inLink = true;
+    const file = html ? undefined : parseFileLink(String(t.attrGet("href") ?? ""));
+    if (file) return `<a ${fileAttrs(file)}>`;
+    t.attrSet("target", "_blank");
+    t.attrSet("rel", "noreferrer");
     return defaultLink(tokens, idx, options, env, self);
   };
+  md.renderer.rules.link_close = (tokens, idx, options, env, self) => {
+    (env as { inLink?: boolean }).inLink = false;
+    return defaultClose(tokens, idx, options, env, self);
+  };
+  if (!html) {
+    const code = md.renderer.rules.code_inline!;
+    md.renderer.rules.code_inline = (tokens, idx, options, env, self) => {
+      const out = code(tokens, idx, options, env, self);
+      const file = (env as { inLink?: boolean }).inLink ? undefined : codePath(tokens[idx]!.content);
+      return file ? `<a ${fileAttrs(file)}>${out}</a>` : out;
+    };
+  }
   return md;
 }
 
 const md = create(false);
 const mdFile = create(true);
 
-export const renderMarkdown = (text: string) => md.render(text);
+export const renderMarkdown = (text: string) => md.render(text, {});
+
+/**
+ * 代码块上的按钮（fence 规则画的）：复制代码原文，按钮变成对勾一会儿；换行开关切这一块换不换行。
+ * 给容器的 click 用，是这两个按钮时返回 true
+ */
+export function onCodeAction(e: MouseEvent): boolean {
+  const btn = (e.target as Element | null)?.closest?.<HTMLButtonElement>(".code-copy, .code-wrap");
+  const block = btn?.closest(".code-block");
+  if (!btn || !block) return false;
+  if (btn.classList.contains("code-wrap")) {
+    const on = block.classList.toggle("nowrap") === false;
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", String(on));
+    btn.title = on ? m().noWrap : m().wrap;
+    return true;
+  }
+  const code = block.querySelector("pre code");
+  void navigator.clipboard?.writeText(code?.textContent ?? "").then(() => {
+    btn.classList.add("copied");
+    setTimeout(() => btn.classList.remove("copied"), 1500);
+  });
+  return true;
+}
 
 /** 右栏预览工作区里的 .md 文件：认 HTML（README 常写 <p align="center">、<img width>），得到的 HTML 要先过 sanitize 再插进页面 */
 export const renderMarkdownFile = (text: string) => mdFile.render(text);
@@ -226,13 +334,13 @@ export function keepAttr(name: string, value: string): boolean {
   return true;
 }
 
-/** 就地清理（<template> 的 content）。button 只留我们自己画的代码块复制按钮（fence 规则），README 里写的删掉 */
+/** 就地清理（<template> 的 content）。button 只留我们自己画的代码块按钮（fence 规则的复制、换行），README 里写的删掉 */
 export function sanitize(root: DocumentFragment | Element): void {
   for (const el of [...root.querySelectorAll("*")]) {
     // 祖先已经删掉了
     if (!root.contains(el)) continue;
     const tag = el.localName.toLowerCase();
-    const ours = tag === "button" && el.classList.contains("code-copy") && el.parentElement?.classList.contains("code-block");
+    const ours = tag === "button" && (el.classList.contains("code-copy") || el.classList.contains("code-wrap")) && el.parentElement?.parentElement?.parentElement?.classList.contains("code-block");
     if (DROP.has(tag) && !ours) {
       el.remove();
       continue;

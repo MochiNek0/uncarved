@@ -22,7 +22,8 @@ export type Item =
   | { kind: "print"; id: string; after: number; text: Text; more?: boolean }
   /** 发给模型的系统提示词，第一次请求和之后变了时各一项（changed）；不在日志里，从日志读的对话没有它 */
   | { kind: "system"; id: string; after: number; sections: SystemSection[]; changed?: true }
-  | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage; changes?: FileChange[]; untracked?: true };
+  /** ms：这一轮从开始（用户的消息或第一次请求模型）到结束用了多久，按日志事件的时间算，重新读日志也一样 */
+  | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage; changes?: FileChange[]; untracked?: true; ms?: number };
 
 type ToolItem = Extract<Item, { kind: "tool" }>;
 
@@ -192,6 +193,7 @@ export class Items {
   #turnCalls: { toolUseId: string; name: string }[] = [];
   /** turn 项的 id → 那一轮的工具调用：本轮改动（undo@1 的 changes）按它们找 */
   readonly #calls = new Map<string, { toolUseId: string; name: string }[]>();
+  #turnStart: number | undefined;
   /** 最近一轮以 error、aborted 结束：随后抛出的同一个错误前端不必再显示 */
   turnFailed = false;
   /** 日志里记的系统提示词：第一次和变了时在那次请求处放一个 system 项 */
@@ -402,8 +404,18 @@ export class Items {
     this.#tools.delete(toolUseId);
   }
 
+  /** 正在跑的这一轮从什么时候开始（毫秒时间戳，日志事件的时间）；没在跑、还没记到开始时 undefined */
+  get turnStart(): number | undefined {
+    return this.#turnStart;
+  }
+
   /** 一个日志事件 */
   event(e: LogEvent): void {
+    // 一轮从用户的消息（没有消息时从第一次请求模型）算起；一轮中间追加的消息不算新的开始
+    if ((e.type === "input.received" && (e.data as EventDataMap["input.received"]).kind === "message") || e.type === "model.requested") {
+      const at = Date.parse(e.at);
+      if (Number.isFinite(at)) this.#turnStart ??= at;
+    }
     switch (e.type) {
       case "input.received": {
         const d = e.data as EventDataMap["input.received"];
@@ -466,7 +478,10 @@ export class Items {
         this.#turnUsage = undefined;
         this.#calls.set(`t${e.seq}`, this.#turnCalls);
         this.#turnCalls = [];
-        this.#o.emit("add", { kind: "turn", id: `t${e.seq}`, seq: e.seq, reason: d.reason, ...(d.error ? { error: d.error } : {}), ...(usage ? { usage } : {}) });
+        const end = Date.parse(e.at);
+        const ms = this.#turnStart !== undefined && Number.isFinite(end) ? Math.max(0, end - this.#turnStart) : undefined;
+        this.#turnStart = undefined;
+        this.#o.emit("add", { kind: "turn", id: `t${e.seq}`, seq: e.seq, reason: d.reason, ...(d.error ? { error: d.error } : {}), ...(usage ? { usage } : {}), ...(ms !== undefined ? { ms } : {}) });
         return;
       }
       default:

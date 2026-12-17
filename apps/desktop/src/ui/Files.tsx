@@ -5,7 +5,7 @@
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, Show, Switch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { messages } from "../i18n.ts";
-import { highlight, langOf, renderMarkdownFile, sanitize } from "../markdown.ts";
+import { highlight, langOf, onCodeAction, renderMarkdownFile, sanitize } from "../markdown.ts";
 import { type PanelHost, resolveRel } from "../panel.ts";
 import { prefs } from "../prefs.ts";
 import { I } from "./icons.tsx";
@@ -230,10 +230,61 @@ function MarkdownPreview(props: { host: PanelHost; cwd: string; path: string; te
       );
     }
   });
+  // 代码块的复制、换行开关；图片点了放大
   const zoom = (e: MouseEvent) => {
+    if (onCodeAction(e)) return;
     if (e.target instanceof HTMLImageElement && e.target.src) viewImage(e.target.src, e.target.alt);
   };
   return <div class="md preview-md" ref={box} innerHTML={html()} onClick={zoom} />;
+}
+
+/**
+ * 预览里滚到第 line 行（从 1 数）放在顶上，加一条 2 s 淡掉的底色。高亮的 HTML 是一整段（一个 span 可能跨好几行），
+ * 不按行拆：在文字节点里数到第 line - 1 个换行，用 Range 量出那一行的位置和高度（长行换行时也对）。行号超出文件时跳到最后一行
+ */
+function revealLine(scroller: HTMLElement, code: HTMLElement, line: number) {
+  const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+  let row = 1;
+  let rowStart: [Node, number] = [code, 0];
+  let end: [Node, number] | undefined;
+  let last: Text | undefined;
+  outer: for (let n = walker.nextNode() as Text | null; n; n = walker.nextNode() as Text | null) {
+    last = n;
+    for (let i = n.data.indexOf("\n"); i >= 0; i = n.data.indexOf("\n", i + 1)) {
+      if (row === line) {
+        end = [n, i];
+        break outer;
+      }
+      row++;
+      rowStart = [n, i + 1];
+    }
+  }
+  if (!last) return;
+  end ??= [last, last.data.length];
+  // 量位置：在那里临时插一个空的 span（空行、行尾也量得出），先量后面的，插的时候拆开文字节点不影响前面的偏移
+  const y = (at: [Node, number]) => {
+    const r = document.createRange();
+    r.setStart(at[0], at[1]);
+    const s = document.createElement("span");
+    r.insertNode(s);
+    const box = s.getBoundingClientRect();
+    s.remove();
+    return box;
+  };
+  const bottom = y(end).bottom;
+  const top = y(rowStart).top;
+  code.normalize();
+  const base = scroller.getBoundingClientRect().top - scroller.scrollTop;
+  const lh = parseFloat(getComputedStyle(code).lineHeight) || 18;
+  scroller.querySelector(".line-mark")?.remove();
+  const mark = document.createElement("div");
+  mark.className = "line-mark";
+  mark.style.top = `${top - base}px`;
+  mark.style.height = `${Math.max(lh, bottom - top)}px`;
+  mark.style.width = `${scroller.scrollWidth}px`;
+  mark.addEventListener("animationend", () => mark.remove());
+  scroller.append(mark);
+  scroller.scrollTop = Math.max(0, top - base - lh);
 }
 
 /**
@@ -241,9 +292,10 @@ function MarkdownPreview(props: { host: PanelHost; cwd: string; path: string; te
  * HTML 文件渲染后在 iframe 里看（127.0.0.1 上的预览服务，见 src-tauri/src/preview.rs），可以切到源码。
  * 默认是静态预览（同 dsh）：iframe 是 sandbox=""，脚本不跑，网上的东西不加载；切到"运行脚本"才换成 sandbox="allow-scripts"
  * 的 iframe（网址加 ?mode=run，服务给宽一些的 CSP）。两种都不给 allow-same-origin。tab 没在显示（shown 为 false）时卸掉，
- * 页面的脚本、动画不在后台跑，切回来重新加载。刷新、一轮改了文件时也重新加载
+ * 页面的脚本、动画不在后台跑，切回来重新加载。刷新、一轮改了文件时也重新加载。
+ * line、jump：对话里点了带行号的文件链接（jump 每点一次加一）：切到源码，滚到那一行放在顶上，那一行闪一下（同 dsh 的 markLine）
  */
-export function FilePreview(props: { host: PanelHost; cwd: string; path: string; changed: number; shown: boolean; openFile: (cwd: string, path: string) => Promise<void>; toast: (message: string) => void }) {
+export function FilePreview(props: { host: PanelHost; cwd: string; path: string; line?: number | undefined; jump: number; changed: number; shown: boolean; openFile: (cwd: string, path: string) => Promise<void>; toast: (message: string) => void }) {
   const ext = extOf(props.path);
   const image = IMAGES.has(ext);
   const markdown = ext === "md" || ext === "markdown";
@@ -282,6 +334,33 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
   );
   onCleanup(() => shownUrl && URL.revokeObjectURL(shownUrl));
   const wrap = prefs.previewWrap;
+  let scroller!: HTMLDivElement;
+  // 要跳到某一行：Markdown、HTML 先切到源码（行号是源码的）
+  createEffect(
+    on(
+      () => props.jump,
+      () => {
+        if (props.line && (markdown || page)) {
+          setRendered(false);
+          setRun(false);
+        }
+      },
+    ),
+  );
+  // 换了换行方式：那一行的位置变了，底色去掉
+  createEffect(on(wrap, () => scroller.querySelector(".line-mark")?.remove(), { defer: true }));
+  // 源码画出来之后再跳：文字读到了、换了换行方式之后位置都会变，只在 jump 变了、或者跳之前文字还没到时跳
+  let jumped = 0;
+  createEffect(
+    on([() => props.jump, () => t()?.text, wrap, rendered], () => {
+      const line = props.line;
+      if (!line || jumped === props.jump || t()?.text === undefined || ((markdown || page) && rendered())) return;
+      const code = scroller.querySelector<HTMLElement>(".preview-code code");
+      if (!code) return;
+      jumped = props.jump;
+      queueMicrotask(() => revealLine(scroller, code, line));
+    }),
+  );
   const open = () => props.openFile(props.cwd, props.path).catch((e: unknown) => props.toast(errText(e)));
   const t = () => text() as ({ text?: string; binary?: true; tooLarge?: true; error?: string } | undefined);
 
@@ -335,7 +414,7 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
           <I.open size={14} />
         </button>
       </div>
-      <div class="preview">
+      <div class="preview" ref={scroller}>
         <Switch>
           <Match when={image}>
             <Switch>

@@ -25,6 +25,8 @@ export interface SessionState {
   /** 正在流式输出的文字（模型的回复完整到了就丢掉） */
   delta?: { kind: "text" | "thinking"; text: string };
   busy?: string;
+  /** 正在跑的这一轮从什么时候开始（毫秒时间戳）：jade 给了 since 就用它，没给时从窗口收到 busy 时算 */
+  busySince?: number;
   queued: string[];
   /** 正在跑的工具的进度行：toolUseId → 一行 */
   progress: Record<string, Text>;
@@ -355,6 +357,9 @@ export function applySession(s: SessionState, method: string, p: Record<string, 
       s.commandProgress = p.text as Text | undefined;
       return;
     case "session/phase":
+      if (!p.busy) s.busySince = undefined;
+      else if (typeof p.since === "number") s.busySince = p.since;
+      else if (!s.busy) s.busySince = Date.now();
       s.busy = p.busy as string | undefined;
       s.queued = (p.queued as string[] | undefined) ?? [];
       if (!s.busy) s.commandProgress = undefined;

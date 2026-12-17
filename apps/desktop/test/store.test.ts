@@ -128,6 +128,21 @@ describe("notifications", () => {
     expect([s.busy, s.status]).toEqual([undefined, {}]);
   });
 
+  test("how long the running turn has run: from jade's since when it gives one, else from when the window saw busy", () => {
+    const app = opened();
+    const before = Date.now();
+    apply(app, "w", "session/phase", { session: "s", busy: "Working", queued: [] });
+    const s = app.sessions.s!;
+    expect(s.busySince).toBeGreaterThanOrEqual(before);
+    apply(app, "w", "session/phase", { session: "s", busy: "Working", since: 1000, queued: [] });
+    expect(s.busySince).toBe(1000);
+    // 还在跑、这次没给 since：不从头算
+    apply(app, "w", "session/phase", { session: "s", busy: "Working", queued: ["next"] });
+    expect(s.busySince).toBe(1000);
+    apply(app, "w", "session/phase", { session: "s", queued: [] });
+    expect(s.busySince).toBeUndefined();
+  });
+
   test("usage notifications keep the parts that were not sent, including the session total", () => {
     const app = opened();
     apply(app, "w", "usage", { session: "s", context: 1200, spent: { input: 1000, output: 200 } });

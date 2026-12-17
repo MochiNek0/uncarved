@@ -10,7 +10,8 @@ import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
 import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelLimit, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ScheduledTask, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
 import { metricsOf } from "./activity.ts";
-import { panel } from "./panel.ts";
+import { panel, relPath } from "./panel.ts";
+import { prefs } from "./prefs.ts";
 import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, modelFields, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
 
 const m = messages(
@@ -20,6 +21,7 @@ const m = messages(
     exited: (code: number | null) => `jade exited${code === null ? "" : ` with code ${code}`}.`,
     protocolMismatch: (jade: string, theirs: number, ours: number) => `This jade (${jade}) speaks protocol ${theirs}; this app speaks ${ours}. Update ${theirs > ours ? "the app" : "jade"}.`,
     notRunning: "jade is not running",
+    outsideFolder: (path: string) => `${path} is not in this session's folder, so it cannot be previewed here.`,
     keptOne: "This session is open in another jade, so it was not deleted. Close it there first.",
     keptMany: (n: number) => `${n} sessions are open in another jade and were not deleted. Close them there first.`,
     thisSession: "this session",
@@ -46,6 +48,7 @@ const m = messages(
     exited: (code) => `jade 退出了${code === null ? "" : `，退出码 ${code}`}。`,
     protocolMismatch: (jade, theirs, ours) => `这个 jade（${jade}）用的是第 ${theirs} 版协议，这个应用用的是第 ${ours} 版。请更新${theirs > ours ? "应用" : " jade"}。`,
     notRunning: "jade 没有在运行",
+    outsideFolder: (path) => `${path} 不在这个会话的文件夹里，不能在这里预览。`,
     keptOne: "这个会话在另一个 jade 里开着，没有删除。先在那边关掉它。",
     keptMany: (n) => `${n} 个会话在另一个 jade 里开着，没有删除。先在那边关掉它们。`,
     thisSession: "这个会话",
@@ -1259,6 +1262,18 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     await loadReviewFile(path);
   }
 
+  /**
+   * 对话里点了文件链接：在右栏预览这个文件（打开右栏），有行号时跳到那一行。路径从会话的工作区算，出了工作区的只提示一下。
+   * 文件在不在由预览去读，没有时预览里写着为什么打不开
+   */
+  function openFileAt(ws: string, path: string, line?: number) {
+    const cwd = state.workspaces[ws]?.cwd;
+    const rel = cwd ? relPath(cwd, path) : undefined;
+    if (!rel) return toast(m().outsideFolder(path), "warning");
+    panel.openFile(ws, rel, false, line);
+    prefs.setReviewOpen(true);
+  }
+
   /** 关掉改动的 tab */
   function closeReview() {
     update((a) => void (a.review = undefined));
@@ -1383,6 +1398,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     draftChanged,
     details,
     openReview,
+    openFileAt,
     closeReview,
     reviewFile,
     toast,

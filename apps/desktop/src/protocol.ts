@@ -17,7 +17,7 @@ export type Item =
   | { kind: "event"; id: string; seq: number; plugin: string; line: Text; card?: CardBlock[]; more?: boolean; as?: "user" }
   | { kind: "print"; id: string; after: number; text: Text; more?: boolean }
   | { kind: "system"; id: string; after: number; sections: SystemSection[]; changed?: true }
-  | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage; changes?: FileChange[]; untracked?: true };
+  | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage; changes?: FileChange[]; untracked?: true; ms?: number };
 
 /** 系统提示词的一段（system 项） */
 export interface SystemSection {
