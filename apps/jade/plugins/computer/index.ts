@@ -358,6 +358,8 @@ export default definePlugin({
         ...(speech ? { speech } : {}),
         ...(off(ctx.config.labels) ? { labels: false } : {}),
         ...(off(ctx.config.ring) ? { ring: false } : {}),
+        // 后台模式：配置 background: true 时按编号的点击、打字、select 改调控件自己的接口
+        ...(ctx.config.background === true || ctx.config.background === "true" ? { background: true } : {}),
       });
       ctx.kernel.tool(tool);
       active = tool;
@@ -367,6 +369,18 @@ export default definePlugin({
         tool.close();
       });
       control.firstLook = (signal) => tool.firstLook(signal);
+      // 每次 computer 调用各段花的时间记成 jade/computer/timing（设计文档 5.7 第 1 项），评测台按它拆开工具这边的耗时。
+      // 被中断的调用不经过 tool.after，不记
+      ctx.kernel.hook({
+        kind: "transform",
+        point: "tool.after",
+        fn: async (outcome, hook) => {
+          if (outcome.call.name !== "computer") return undefined;
+          const t = tool.takeTiming();
+          if (t) await hook.emit("timing", { toolUseId: outcome.call.toolUseId, ...t });
+          return undefined;
+        },
+      });
       // context.build 在每次请求模型之前、等它跑完才请求：这时最新的截图就是模型这次回复时看到的（见 tool.ts 的 seen）
       ctx.kernel.hook({
         kind: "transform",

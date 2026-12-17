@@ -4,6 +4,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { Block, LogEvent, Usage } from "uncarved";
+import { BUCKETS, type Bucket } from "../../plugins/computer/timing.ts";
 
 const BLOB_NAME = /^[0-9a-f]{64}\.[a-z0-9]+$/;
 
@@ -37,6 +38,13 @@ export interface Metrics {
   reply: string;
   /** 这一轮怎么结束的（turn.ended 的 reason） */
   ended?: string;
+  /** 模型请求花的时间合计（毫秒）：每次 model.requested 到 model.responded 的 at，主会话和子会话都算 */
+  modelMs: number;
+  /**
+   * computer 调用里各段花的时间合计（毫秒），来自 jade/computer/timing 事件（timing.ts）：ms 是调用的墙上时间，
+   * 各段之间会重叠（读字和拼图同时跑）。没有这个事件的旧日志全是 0
+   */
+  tool: Record<Bucket | "ms", number>;
 }
 
 const zero = (): Tokens => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
@@ -87,11 +95,20 @@ export function metrics(events: LogEvent[]): Metrics {
     useComputerCalls: 0,
     otherTools: [],
     reply: "",
+    modelMs: 0,
+    tool: Object.fromEntries(["ms", ...BUCKETS].map((b) => [b, 0])) as Metrics["tool"],
   };
   const other = new Set<string>();
+  // 上一次 model.requested 的时刻：子会话、主会话的日志先后合在一起，每个会话里请求和回复成对出现
+  let requested: number | undefined;
   for (const e of events) {
     const data = e.data as Record<string, unknown> | null;
-    if (e.type === "model.responded") {
+    if (e.type === "model.requested") {
+      requested = Date.parse(e.at);
+    } else if (e.type === "model.responded") {
+      const at = Date.parse(e.at);
+      if (requested !== undefined && Number.isFinite(requested) && Number.isFinite(at)) m.modelMs += at - requested;
+      requested = undefined;
       m.rounds++;
       const { content, usage } = data as { content: Block[]; usage?: Usage };
       add(m.model, usage);
@@ -122,6 +139,8 @@ export function metrics(events: LogEvent[]): Metrics {
           if (src.type === "base64" && typeof src.data === "string") m.imageBytes += src.data.length;
         }
       }
+    } else if (e.type === "jade/computer/timing" && data) {
+      for (const b of ["ms", ...BUCKETS] as const) m.tool[b] += typeof data[b] === "number" ? data[b] : 0;
     } else if (e.type === "turn.ended") {
       m.ended = (data as { reason?: string }).reason;
     } else if (e.origin.by === "plugin" && !e.type.endsWith("/subagent") && data && typeof data === "object" && "usage" in data) {
@@ -176,6 +195,10 @@ export interface Summary {
   plugins: number;
   seconds: number;
   logKB: number;
+  /** 模型请求、computer 调用和它里面各段的秒数（每次运行的合计取平均） */
+  modelS: number;
+  toolS: number;
+  parts: Record<Bucket, number>;
 }
 
 const avg = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
@@ -196,6 +219,9 @@ export function summarize(runs: RunResult[]): Summary[] {
       plugins: avg(ms.map((m) => m.plugins.input + m.plugins.output)),
       seconds: avg(rs.map((r) => r.seconds)),
       logKB: avg(rs.map((r) => r.logBytes / 1024)),
+      modelS: avg(ms.map((m) => (m.modelMs ?? 0) / 1000)),
+      toolS: avg(ms.map((m) => (m.tool?.ms ?? 0) / 1000)),
+      parts: Object.fromEntries(BUCKETS.map((b) => [b, avg(ms.map((m) => (m.tool?.[b] ?? 0) / 1000))])) as Record<Bucket, number>,
     };
   };
   const rows = tasks.map((t) => row(t, runs.filter((r) => r.task === t)));
@@ -222,6 +248,25 @@ export function table(rows: Summary[], baseline?: Summary[]): string {
       `| ${r.task} | ${r.passed}/${r.runs}${b ? ` (was ${b.passed}/${b.runs})` : ""} | ${delta(r.rounds, b?.rounds, (n) => n.toFixed(1))} | ` +
         `${delta(r.input, b?.input, k)} | ${delta(r.output, b?.output, k)} | ${delta(r.cacheRead, b?.cacheRead, k)} | ` +
         `${delta(r.plugins, b?.plugins, k)} | ${delta(r.seconds, b?.seconds, (n) => n.toFixed(0))} | ${delta(r.logKB, b?.logKB, (n) => `${n.toFixed(0)}KB`)} |`,
+    );
+  }
+  return lines.join("\n");
+}
+
+/**
+ * 时间花在哪：每个任务一行，秒数（平均）。model 是模型请求，tool 是 computer 调用，后面是 tool 里的各段（会重叠，见 timing.ts）；
+ * 剩下的（seconds 减去 model 和 tool）是主会话交接、审批、进程启动这些
+ */
+export function timeTable(rows: Summary[], baseline?: Summary[]): string {
+  const head = `| task | seconds | model | tool | ${BUCKETS.join(" | ")} |`;
+  const lines = [head, `|---|---|---|---|${BUCKETS.map(() => "---|").join("")}`];
+  const s = (n: number) => n.toFixed(1);
+  for (const r of rows) {
+    const b = baseline?.find((x) => x.task === r.task);
+    lines.push(
+      `| ${r.task} | ${delta(r.seconds, b?.seconds, (n) => n.toFixed(0))} | ${delta(r.modelS, b?.modelS, s)} | ${delta(r.toolS, b?.toolS, s)} | ` +
+        BUCKETS.map((k) => delta(r.parts[k], b?.parts?.[k], s)).join(" | ") +
+        " |",
     );
   }
   return lines.join("\n");

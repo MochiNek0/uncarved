@@ -15,6 +15,9 @@
 // CGEventPost、别的程序的）带着发的进程号，不算。监听要辅助功能的权限；装不上、被系统停用后开不回来时退回
 // CGEventSourceSecondsSinceLastEventType(.hidSystemState)，去掉 jade 自己刚发过事件之后 150 ms 里的（2026-12-16）。
 //
+// 急停：鼠标在左上角（STOP），或者用户双击了 Esc（同一个事件监听认，见 driver.ts 的 ESC_TWICE_MS；STOP esc，一直停到 resume）。
+// 监听装不上时只有左上角。
+//
 // 不碰 jade 自己的窗口（终端、编辑器，见 Swift 的 own）：打进去的字会变成用户的消息。type 每个字之前看前台应用还是不是开始时那个。
 // 有 ASCII 以外的字（中文）时经剪贴板粘贴，粘完换回用户原来的剪贴板：开着中文输入法时发出去的字会先进输入法。
 //
@@ -29,7 +32,7 @@ import { existsSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { helperDriver, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
+import { ESC_TWICE_MS, helperDriver, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
 
 const SWIFT = String.raw`
 import Foundation
@@ -322,11 +325,11 @@ func same(_ a: [UInt8], _ b: [UInt8]) -> Bool {
   }
   return true
 }
-func settle(_ min: Int, _ max: Int, _ change: Bool, _ avoid: Int64) -> String {
+func settle(_ min: Int, _ max: Int, _ change: Bool, _ avoid: Int64, _ seen: Bool = false) -> String {
   let t0 = Date()
   let first = fingerprint()
   var prev = first
-  var changed = false
+  var changed = seen
   var stable = 0
   while true {
     usleep(100_000)
@@ -585,6 +588,7 @@ let USER_QUIET_MS: Int64 = ${USER_QUIET_MS}
 let USER_WAIT_MS: Int64 = ${USER_WAIT_MS}
 let USER_BUSY = "ERR ${USER_BUSY}"
 let USER_TYPED = "ERR ${USER_TYPED}"
+let ESC_TWICE_MS: Int64 = ${ESC_TWICE_MS}
 // kCGAnyInputEventType
 let anyInput = CGEventType(rawValue: ~0)!
 func nowMs() -> Int64 { Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000) }
@@ -603,6 +607,9 @@ enum UserInput {
   static var port: CFMachPort?
   static var started = false
   static let me = Int64(getpid())
+  // 双击 Esc：用户上一次按下 Esc 的时刻（自动重复的不算），停了没有（resume 清掉）
+  static var lastEsc: Int64 = Int64.min / 2
+  static var escStop = false
   // 只给冒烟测试：第一次看用户动没动之后这么多毫秒里当用户一直在动
   static let testBusyMs = Int64(ProcessInfo.processInfo.environment["${TEST_BUSY_ENV}"] ?? "") ?? 0
   static var testBusyUntil: Int64 = -1
@@ -632,6 +639,15 @@ let userTap: CGEventTapCallBack = { _, type, event, _ in
     // 硬件来的：进程号是 0，或者来源是 HID 系统。jade 自己发的一律不算；发的鼠标事件之后 150 ms 里的移动也不算（同 Windows 的 SetCursorPos）
     if pid != UserInput.me && (pid == 0 || state == Int64(CGEventSourceStateID.hidSystemState.rawValue)) {
       if !(type == .mouseMoved && now < UserInput.injected + 150) { UserInput.last = now }
+      // 53：kVK_Escape；按住不放的自动重复不算
+      if type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode) == 53 && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+        if now - UserInput.lastEsc <= ESC_TWICE_MS {
+          UserInput.escStop = true
+          UserInput.lastEsc = Int64.min / 2
+        } else {
+          UserInput.lastEsc = now
+        }
+      }
     }
   }
   return Unmanaged.passUnretained(event)
@@ -702,13 +718,19 @@ func atCorner() -> Bool {
   return cur.x <= cm.minX + 2 && cur.y <= cm.minY + 2
 }
 
+// 急停：双击过 Esc 回 STOP esc，鼠标在左上角回 STOP，都不是时 nil
+func stopped() -> String? {
+  if withInput({ UserInput.escStop }) { return "STOP esc" }
+  return atCorner() ? "STOP" : nil
+}
+
 // 用户最近 USER_QUIET_MS 里没动键鼠才往下做；动着就等（期间照样看急停），最多 USER_WAIT_MS。返回 nil 是可以做
 func waitForUser() -> String? {
   let start = nowMs()
   while true {
     let now = nowMs()
     if now - lastUserMs() >= USER_QUIET_MS { return nil }
-    if atCorner() { return "STOP" }
+    if let s = stopped() { return s }
     if now - start >= USER_WAIT_MS { return USER_BUSY }
     usleep(50_000)
   }
@@ -816,7 +838,8 @@ func typeText(_ text: String) -> String {
   let changed = { (k: Int) in "ERR the active window changed after \(k) of \(total) characters, so the rest was not typed: look at the screen, click the field again and type what is missing" }
   // 开始前等过用户停手（waitForUser）；之后每个字、每次回车、粘贴之前再看一眼，用户动了就停
   let typeFrom = nowMs()
-  let typed = { (k: Int) in USER_TYPED.replacingOccurrences(of: "{0}", with: String(k)).replacingOccurrences(of: "{1}", with: String(total)) }
+  // 打字途中双击了 Esc：说是急停，不是"用户在用电脑"
+  let typed = { (k: Int) in withInput({ UserInput.escStop }) ? "STOP esc" : USER_TYPED.replacingOccurrences(of: "{0}", with: String(k)).replacingOccurrences(of: "{1}", with: String(total)) }
   for (n, part) in all.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
     if n > 0 {
       if userSince(typeFrom) { return typed(k) }
@@ -1004,6 +1027,127 @@ func crops(_ spec: String) throws -> String {
   return out
 }
 
+// ---------- 后台模式（同 Windows 的 press、fill、pick） ----------
+// 在列表里那个控件的中心问是什么，往上找类型一样、位置对得上（每边差 6 点以内）的；按钮、链接、菜单项、勾选框、下拉框 AXPress，
+// 空的输入框只给焦点。列表项、标签页、单选框只在网页里（往上有 AXWebArea）按，程序自己的窗口照旧真点击（同 Windows）
+func axRole(_ e: AXUIElement) -> String? { role(str(e, kAXRoleAttribute) ?? "", str(e, kAXSubroleAttribute)) }
+func matchAt(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ want: String) -> AXUIElement? {
+  let c = CGPoint(x: Double(x) + Double(w) / 2, y: Double(y) + Double(h) / 2)
+  if isOwn(ownerAt(c)) { return nil }
+  let sys = AXUIElementCreateSystemWide()
+  AXUIElementSetMessagingTimeout(sys, 1.0)
+  var hit: AXUIElement?
+  guard AXUIElementCopyElementAtPosition(sys, Float(c.x), Float(c.y), &hit) == .success, var e = hit else { return nil }
+  for _ in 0..<6 {
+    if axRole(e) == want, let f = frame(e), abs(f.minX - CGFloat(x)) <= 6, abs(f.minY - CGFloat(y)) <= 6, abs(f.width - CGFloat(w)) <= 6, abs(f.height - CGFloat(h)) <= 6 { return e }
+    guard let p = attr(e, kAXParentAttribute) else { return nil }
+    e = p as! AXUIElement
+  }
+  return nil
+}
+func inWeb(_ e: AXUIElement) -> Bool {
+  var cur = e
+  for _ in 0..<60 {
+    guard let p = attr(cur, kAXParentAttribute) else { return false }
+    cur = p as! AXUIElement
+    if str(cur, kAXRoleAttribute) == "AXWebArea" { return true }
+  }
+  return false
+}
+func actionNames(_ e: AXUIElement) -> [String] {
+  var v: CFArray?
+  return AXUIElementCopyActionNames(e, &v) == .success ? (v as? [String]) ?? [] : []
+}
+// 空的、能改的输入框（不是密码框）
+func emptyEditable(_ e: AXUIElement) -> Bool {
+  let r = str(e, kAXRoleAttribute) ?? ""
+  guard ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(r), str(e, kAXSubroleAttribute) != "AXSecureTextField",
+        (attr(e, kAXEnabledAttribute) as? Bool) != false else { return false }
+  var settable: DarwinBoolean = false
+  guard AXUIElementIsAttributeSettable(e, kAXValueAttribute as CFString, &settable) == .success, settable.boolValue else { return false }
+  return (str(e, kAXValueAttribute) ?? "").isEmpty
+}
+func axPress(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ want: String, _ web: Bool) -> String {
+  guard let e = matchAt(x, y, w, h, want), (attr(e, kAXEnabledAttribute) as? Bool) != false else { return "OK -" }
+  let item = ["listitem", "treeitem", "dataitem", "tabitem", "radiobutton"].contains(want)
+  if item && !web && !inWeb(e) { return "OK -" }
+  if want == "edit" || want == "document" {
+    guard emptyEditable(e), AXUIElementSetAttributeValue(e, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else { return "OK -" }
+    return "OK focus"
+  }
+  guard actionNames(e).contains(kAXPressAction as String) else { return "OK -" }
+  AXUIElementSetMessagingTimeout(e, 1.5)
+  let r = AXUIElementPerformAction(e, kAXPressAction as CFString)
+  // 打开模态窗口的按钮要等它关掉才回，超时是 cannotComplete：已经按了（同 Windows 的 PRESS_MS）
+  guard r == .success || r == .cannotComplete else { return "OK -" }
+  return "OK " + (want == "checkbox" ? "toggle" : want == "combobox" ? "expand" : item ? "select" : "invoke")
+}
+// 打字：键盘焦点在前台程序里一个空的、能改的输入框、没有换行和制表符时直接设值
+func axFill(_ text: String) -> String {
+  if text.contains("\n") || text.contains("\t") { return "OK 0" }
+  guard let pid = frontPid(), !isOwn(pid) else { return "OK 0" }
+  let app = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(app, 1.0)
+  guard let f = attr(app, kAXFocusedUIElementAttribute) else { return "OK 0" }
+  let e = f as! AXUIElement
+  guard emptyEditable(e) else { return "OK 0" }
+  return AXUIElementSetAttributeValue(e, kAXValueAttribute as CFString, text as CFString) == .success ? "OK 1" : "OK 0"
+}
+
+// 网页里的下拉框里名字对得上的一项直接选上（先找一样的，不分大小写，再找名字里含有它、只有一个的），同 Windows 的 Pick。
+// 选项是下拉框下面的 AXMenuItem（名字在 AXValue 里），Chrome 收起时只挂着选中的那一项：对不上时先 AXPress 展开再找，没选成再 AXCancel 收起。
+// 程序自己的窗口照旧点开再点
+func menuItems(_ e: AXUIElement, _ depth: Int = 0) -> [AXUIElement] {
+  if depth > 4 { return [] }
+  var out: [AXUIElement] = []
+  for c in children(e) {
+    if str(c, kAXRoleAttribute) == "AXMenuItem" { out.append(c) } else { out += menuItems(c, depth + 1) }
+  }
+  return out
+}
+func itemName(_ e: AXUIElement) -> String {
+  for a in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] { if let s = str(e, a), !s.isEmpty { return s } }
+  return innerText(e, 0)
+}
+func axPick(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ want: String, _ web: Bool, _ option: String) -> String {
+  guard let e = matchAt(x, y, w, h, want), web || inWeb(e), (attr(e, kAXEnabledAttribute) as? Bool) != false else { return "OK -" }
+  AXUIElementSetMessagingTimeout(e, 1.5)
+  let target = option.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  func match(_ items: [AXUIElement]) -> AXUIElement? {
+    var parts: [AXUIElement] = []
+    for i in items {
+      let n = itemName(i).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if n == target { return i }
+      if !n.isEmpty && n.contains(target) { parts.append(i) }
+    }
+    return parts.count == 1 ? parts[0] : nil
+  }
+  // Chrome 收起时下面只挂着选中的那一项：没有对得上的就 AXPress 展开（选项到了下面的 AXMenu 里）再找
+  var best = match(menuItems(e))
+  var opened = false
+  if best == nil && actionNames(e).contains(kAXPressAction as String) {
+    let r = AXUIElementPerformAction(e, kAXPressAction as CFString)
+    guard r == .success || r == .cannotComplete else { return "OK -" }
+    opened = true
+    // 菜单要过一会儿才挂上来（CI 上 200 ms 还没有）：最多等 1.5 s
+    for _ in 0..<15 {
+      usleep(100_000)
+      let items = menuItems(e)
+      best = match(items)
+      if best != nil || items.count > 1 { break }
+    }
+  }
+  func close() {
+    guard opened else { return }
+    for m in children(e) where str(m, kAXRoleAttribute) == "AXMenu" { _ = AXUIElementPerformAction(m, kAXCancelAction as CFString) }
+  }
+  guard let b = best else { close(); return "OK -" }
+  AXUIElementSetMessagingTimeout(b, 1.5)
+  let r = AXUIElementPerformAction(b, kAXPressAction as CFString)
+  if r != .success && r != .cannotComplete && AXUIElementSetAttributeValue(b, kAXSelectedAttribute as CFString, kCFBooleanTrue) != .success { close(); return "OK -" }
+  return "OK " + b64(itemName(b).isEmpty ? option : itemName(b))
+}
+
 func run(_ line: String) throws -> String {
   let a = line.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
   func i(_ k: Int) -> Int { k < a.count ? Int(a[k]) ?? 0 : 0 }
@@ -1014,18 +1158,33 @@ func run(_ line: String) throws -> String {
   case "elements": return try elements(i(1))
   case "texts": return try texts(i(1))
   case "window":
-    // 前台窗口的范围（点）：OK 左 上 右 下，没有时只有 OK
+    // 前台窗口的范围（点）：OK 左 上 右 下 [o]（o：是 jade 自己的窗口），没有时只有 OK
     guard let r = frontWindow()?.rect else { return "OK" }
-    return "OK \(Int(r.minX)) \(Int(r.minY)) \(Int(r.maxX)) \(Int(r.maxY))"
-  case "settle": return settle(i(1), i(2), a.count > 3 && a[3] == "1", a.count > 4 ? Int64(a[4]) ?? 0 : 0)
+    return "OK \(Int(r.minX)) \(Int(r.minY)) \(Int(r.maxX)) \(Int(r.maxY))\(isOwn(frontPid()) ? " o" : "")"
+  case "settle": return settle(i(1), i(2), a.count > 3 && (a[3] == "1" || a[3] == "2"), a.count > 4 ? Int64(a[4]) ?? 0 : 0, a.count > 3 && a[3] == "2")
   case "fg": return "OK \(frontWindow()?.id ?? 0)"
   case "title": return "OK \(b64(title(), 512))"
   case "idle": return idleReply()
+  // 交下一个任务时清掉双击 Esc 记下的停
+  case "resume":
+    withInput { UserInput.escStop = false }
+    return "OK"
   default: break
   }
   try needAccess()
   startWatch()
-  if atCorner() { return "STOP" }
+  if let s = stopped() { return s }
+  // 后台模式：不动真键鼠，不等用户停手（上面查过急停）
+  switch a[0] {
+  case "press": return axPress(i(1), i(2), i(3), i(4), a.count > 5 ? a[5] : "", a.count > 6 && a[6] == "1")
+  case "fill":
+    guard let d = Data(base64Encoded: a.count > 1 ? a[1] : ""), let s = String(data: d, encoding: .utf8) else { throw Fail("bad text") }
+    return axFill(s.replacingOccurrences(of: "\r", with: ""))
+  case "pick":
+    guard a.count > 7, let d = Data(base64Encoded: a[7]), let o = String(data: d, encoding: .utf8) else { throw Fail("bad option") }
+    return axPick(i(1), i(2), i(3), i(4), a[5], a[6] == "1", o)
+  default: break
+  }
   // 键鼠动作：用户正在用电脑时先等他停手（scrollto 不动鼠标，也等：同 Windows）
   if ["click", "move", "drag", "scroll", "scrollto", "type", "key"].contains(a[0]), let busy = waitForUser() { return busy }
   switch a[0] {
@@ -1132,6 +1291,8 @@ export function macosDriver(ownPid = process.pid): Driver {
     window: true,
     ocr: true,
     idle: true,
+    esc: true,
+    uia: true,
     async start(signal) {
       const bin = await compiled(signal);
       return spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, JADE_COMPUTER_PID: String(ownPid) } });

@@ -3,8 +3,8 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, hitNote, HIDDEN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
-import { StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
+import { blind, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, REPEAT_LIMIT, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
+import { ESC_TWICE_MS, StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
 import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
 import { CSHARP, virtualKey, windowsDriver } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
@@ -17,7 +17,7 @@ import { MACOS_SOURCE, macosDriver } from "../plugins/computer/macos.ts";
  * opened：点过一次之后 elements 返回这些（下拉框打开了）。
  * waited：wait 步骤等到的结果（默认等满、没变过）；settleFails：看不了屏幕
  */
-type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; stopAtCheck?: number; frames?: boolean; media?: Media[]; sound?: Sound };
+type Opts = { crops?: boolean; title?: string; left?: number; top?: number; stop?: boolean; stopOnType?: boolean; elements?: Element[] | "fail"; opened?: Element[]; waited?: Settled; settleFails?: boolean; scrollToFails?: boolean; texts?: string[] | "fail"; page?: { text: string; truncated: boolean; images?: number; expanders?: { name: string; before: string; more?: boolean }[]; below?: boolean; loaded?: boolean; links?: { name: string; url: string }[]; pictures?: { name: string; before: string }[] } | null; ocr?: OcrLine[]; ocrScreens?: OcrLine[][]; window?: Rect & { own?: true }; refuseClick?: string; windows?: WindowInfo[]; activateFails?: string; reveal?: { name: string; role: string; count: number; visible: boolean; before: string[] } | "missing"; probe?: { hit?: Hit; unchanged?: boolean; hiddenAfterActivate?: boolean }; hold?: boolean; stopAtCheck?: number; stopHow?: "esc"; resume?: boolean; fg?: number[]; uia?: { press?: string; fill?: boolean; pick?: string }; frames?: boolean; media?: Media[]; sound?: Sound };
 
 function fakeDriver(opts: Opts = {}) {
   const calls: string[] = [];
@@ -35,7 +35,7 @@ function fakeDriver(opts: Opts = {}) {
       return { data: Buffer.from("jpg"), mediaType: quality ? "image/jpeg" : "image/png", width: 2560, height: 1440, ...at, shotWidth: 1280, shotHeight: 720 };
     },
     async click(x, y, button, count, _signal, hold) {
-      if (opts.stop) throw new StoppedError("stopped");
+      if (opts.stop) throw new StoppedError("stopped", opts.stopHow);
       if (opts.refuseClick) throw new Error(opts.refuseClick);
       calls.push(`click ${x} ${y} ${button} ${count}${hold ? ` hold ${hold}` : ""}`);
       clicked = true;
@@ -81,9 +81,34 @@ function fakeDriver(opts: Opts = {}) {
       calls.push(`scrollto ${x} ${y} ${to}`);
       return to === "bottom" ? 100 : 0;
     },
+    // 后台模式：press、fill、pick 记下调用，按 opts.uia 回答
+    ...(opts.uia
+      ? {
+          async press(e: Rect & { role: string; web?: boolean }) {
+            calls.push(`press ${e.role} ${e.x},${e.y} ${e.width}x${e.height}${e.web ? " web" : ""}`);
+            return opts.uia!.press;
+          },
+          async fill(text: string) {
+            calls.push(`fill ${text}`);
+            return opts.uia!.fill ?? false;
+          },
+          async pick(e: Rect & { role: string }, option: string) {
+            calls.push(`pick ${e.role} ${option}`);
+            return opts.uia!.pick;
+          },
+        }
+      : {}),
+    // fg：依次给出的前台窗口（用完了一直给最后一个）
     async foreground() {
-      return 42;
+      return opts.fg ? (opts.fg.length > 1 ? opts.fg.shift()! : opts.fg[0]!) : 42;
     },
+    ...(opts.resume
+      ? {
+          async resume() {
+            calls.push("resume");
+          },
+        }
+      : {}),
     ...(opts.reveal
       ? {
           async reveal(text: string, after: string | undefined) {
@@ -206,9 +231,9 @@ function fakeDriver(opts: Opts = {}) {
   return { calls, settles, driver };
 }
 
-function setup(opts: Opts & { available?: boolean; speech?: ComputerOptions["speech"]; ring?: boolean } = {}) {
+function setup(opts: Opts & { available?: boolean; speech?: ComputerOptions["speech"]; ring?: boolean; background?: boolean } = {}) {
   const { calls, settles, driver } = fakeDriver(opts);
-  const tool = computerTool({ driver: () => driver, available: () => opts.available ?? true, ...(opts.speech ? { speech: opts.speech } : {}), ...(opts.ring === false ? { ring: false } : {}) });
+  const tool = computerTool({ driver: () => driver, available: () => opts.available ?? true, ...(opts.speech ? { speech: opts.speech } : {}), ...(opts.ring === false ? { ring: false } : {}), ...(opts.background ? { background: true } : {}) });
   const run = (input: unknown): Promise<ToolResult> => tool.execute(input, { signal: new AbortController().signal } as never);
   return { calls, settles, run, tool };
 }
@@ -627,8 +652,114 @@ describe("computer tool", () => {
     const r = await run({ actions: [{ action: "key", keys: "win" }, { action: "wait", ms: 2000 }, { action: "type", text: "x" }] });
     expect(r.isError).toBeFalsy();
     // wait 只认这次调用开始时的前台窗口（42）以外的新窗口
-    expect(settles).toEqual(["300 1500 false", "0 2000 true avoid 42", "300 1500 false"]);
+    expect(settles).toEqual(["200 1500 false", "0 2000 true avoid 42", "200 1500 false"]);
     expect(firstText(r)).toBe("Done: pressed win, waited 700 ms (until a new window appeared and settled), typed 1 characters. Screen now (1280x720):");
+  });
+
+  test("a wait after a step that already opened a new window only waits for it to settle", async () => {
+    // 按 win+r 之前前台是 42，之后是运行框 77：wait 开始时新窗口已经在前台，不再等它"出现"
+    const { settles, run } = setup({ fg: [42, 77], waited: { ms: 500, stable: true, changed: true } });
+    const r = await run({ actions: [{ action: "key", keys: "win+r" }, { action: "wait", ms: 2000 }, { action: "type", text: "notepad" }, { action: "wait", ms: 3000 }] });
+    expect(r.isError).toBeFalsy();
+    // 第二个 wait 只认 type 之前的前台窗口（77）以外的：打字没换窗口，照旧等新窗口
+    expect(settles).toEqual(["200 1500 false", "0 2000 seen avoid 42", "200 1500 false", "0 3000 true avoid 77"]);
+    expect(firstText(r)).toContain("pressed win+r, waited 500 ms (a new window had appeared and settled), typed 7 characters, waited 500 ms (until a new window appeared and settled)");
+  });
+
+  test("a wait after a step that changed its window only waits for the screen to settle; nothing changed yet waits for a change", async () => {
+    const changed = setup({ probe: {}, waited: { ms: 500, stable: true, changed: true } });
+    await changed.run({ action: "screenshot" });
+    const r = await changed.run({ actions: [{ action: "scroll", x: 10, y: 10, amount: 5 }, { action: "wait", ms: 1500 }] });
+    // 下一步是 wait 时滚动前也记 baseline（平常滚动不记）
+    expect(changed.calls.filter((c) => c.startsWith("baseline"))).toEqual(["baseline", "baseline off"]);
+    expect(changed.settles).toEqual(["200 1500 false", "0 1500 seen avoid 42"]);
+    expect(firstText(r)).toContain("waited 500 ms (the window had changed and settled)");
+
+    // 点了链接画面还没变（网页还没回来）：照旧等变化
+    const not = setup({ probe: { unchanged: true }, waited: { ms: 1500, stable: false, changed: false } });
+    await not.run({ action: "screenshot" });
+    await not.run({ actions: [{ action: "click", x: 10, y: 10 }, { action: "wait", ms: 1500 }] });
+    expect(not.settles.at(-1)).toBe("0 1500 true avoid 42");
+  });
+
+  test("a wait that ends early still waits while the browser shows its stop button", async () => {
+    const doc: Element = { role: "document", name: "", x: 0, y: 200, width: 1000, height: 800 };
+    const stop: Element = { role: "button", name: "Stop", x: 100, y: 100, width: 60, height: 60 };
+    const { run } = setup({ fg: [42, 77], elements: [stop, doc], waited: { ms: 100, stable: true, changed: true } });
+    // 约 300 ms 后加载完（停止换回重新加载）
+    setTimeout(() => (stop.name = "Reload"), 300);
+    const t = performance.now();
+    const r = await run({ actions: [{ action: "key", keys: "enter" }, { action: "wait", ms: 2000 }] });
+    expect(performance.now() - t).toBeGreaterThanOrEqual(250);
+    expect(firstText(r)).toMatch(/waited \d+ ms \(a new window had appeared and settled\)/);
+  });
+
+  test("background mode clicks a numbered control through its own interface and says so; by coordinates, or off, it clicks for real", async () => {
+    const on = setup({ elements: FORM, background: true, uia: { press: "invoke" } });
+    await on.run({ action: "screenshot" });
+    const r = await on.run({ action: "click", element: 3 });
+    expect(on.calls).toContain("press button 40,560 120x80");
+    expect(on.calls.some((c) => c.startsWith("click "))).toBe(false);
+    expect(firstText(r)).toContain('clicked left on [3] button "Submit" (via UI Automation: invoke)');
+    await on.run({ action: "click", x: 50, y: 300 });
+    expect(on.calls.filter((c) => c.startsWith("press"))).toHaveLength(1);
+    expect(on.calls).toContain("click 100 600 left 1");
+    // 双击、右键照旧真点击
+    await on.run({ action: "click", element: 3, clicks: 2 });
+    expect(on.calls.filter((c) => c.startsWith("press"))).toHaveLength(1);
+
+    const off = setup({ elements: FORM, uia: { press: "invoke" } });
+    await off.run({ action: "screenshot" });
+    await off.run({ action: "click", element: 3 });
+    expect(off.calls.some((c) => c.startsWith("press"))).toBe(false);
+    expect(off.calls).toContain("click 100 600 left 1");
+  });
+
+  test("background mode falls back to real input when the control has no interface for it", async () => {
+    const { calls, run } = setup({ elements: FORM, background: true, uia: { fill: false } });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "click", element: 2 }, { action: "type", text: "hi" }] });
+    expect(calls).toContain("press checkbox 50,520 26x28");
+    expect(calls).toContain("click 63 534 left 1");
+    expect(calls).toContain("fill hi");
+    expect(calls).toContain("type hi");
+    expect(firstText(r)).toContain("typed 2 characters.");
+  });
+
+  test("background mode giving a field the focus does not wait longer or say the screen did not change", async () => {
+    const { calls, settles, run } = setup({ elements: FORM, background: true, probe: { unchanged: true }, uia: { press: "focus" } });
+    await run({ action: "screenshot" });
+    const r = await run({ action: "click", element: 1 });
+    expect(calls).toContain("press edit 40,360 600x80");
+    expect(settles.at(-1)).toBe("200 1500 false");
+    expect(firstText(r)).toContain('clicked left on [1] edit "Email" (via UI Automation: focus).');
+    expect(firstText(r)).not.toContain("did not change");
+    // 别的接口（invoke）画面没变照旧多等、照旧说
+    const inv = setup({ elements: FORM, background: true, probe: { unchanged: true }, uia: { press: "invoke" } });
+    await inv.run({ action: "screenshot" });
+    const k = await inv.run({ action: "click", element: 3 });
+    expect(inv.settles.at(-1)).toBe("0 1000 true avoid 0");
+    expect(firstText(k)).toContain("did not change");
+  });
+
+  test("background mode types into an empty field by setting its value, and selects in a web dropdown directly", async () => {
+    const { calls, run } = setup({ elements: [{ role: "combobox", name: "Size", web: true, x: 40, y: 360, width: 200, height: 40 }], background: true, uia: { fill: true, pick: "Large" } });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "select", element: 1, option: "large" }, { action: "type", text: "hi" }] });
+    expect(calls).toContain("pick combobox large");
+    expect(calls).not.toContain("type hi");
+    expect(firstText(r)).toContain('selected "Large" on [1] combobox "Size" (via UI Automation), typed 2 characters (via UI Automation: set the value)');
+  });
+
+  test("waitSeen: a new window in front, or the last step changed the window still in front", () => {
+    expect(waitSeen(77, 42, undefined)).toBe("window");
+    expect(waitSeen(42, 42, { before: 42, after: 42, changed: true })).toBe("screen");
+    // 开始菜单关了回到原来的窗口：上一步做之前前台是开始菜单，不算
+    expect(waitSeen(42, 42, { before: 9, after: 42, changed: true })).toBeUndefined();
+    expect(waitSeen(42, 42, { before: 42, after: 42, changed: false })).toBeUndefined();
+    expect(waitSeen(42, 42, { before: 42, after: 42 })).toBeUndefined();
+    expect(waitSeen(undefined, 42, undefined)).toBeUndefined();
+    expect(waitSeen(0, 42, undefined)).toBeUndefined();
   });
 
   test("when the screen can not be watched it falls back to fixed waits", async () => {
@@ -636,7 +767,7 @@ describe("computer tool", () => {
     const t = performance.now();
     const r = await run({ actions: [{ action: "key", keys: "enter" }, { action: "wait", ms: 50 }] });
     expect(r.isError).toBeFalsy();
-    expect(performance.now() - t).toBeGreaterThanOrEqual(340);
+    expect(performance.now() - t).toBeGreaterThanOrEqual(240);
     expect(firstText(r)).toBe("Done: pressed enter, waited 50 ms. Screen now (1280x720):");
     expect(calls).toEqual(["key enter", "shot 1280 q80"]);
   });
@@ -665,7 +796,58 @@ describe("computer tool", () => {
     await run({ action: "screenshot" });
     const r = await run({ action: "click", x: 1, y: 1 });
     expect(r.isError).toBe(true);
-    expect(firstText(r)).toContain("The user stopped computer use");
+    expect(firstText(r)).toContain("The user stopped computer use (moved the mouse to the top-left corner of a screen)");
+  });
+
+  test("the user pressing Esc twice stops it, and the model is told so", async () => {
+    const { run } = setup({ stop: true, stopHow: "esc" });
+    await run({ action: "screenshot" });
+    const r = await run({ actions: [{ action: "type", text: "a" }, { action: "click", x: 1, y: 1 }] });
+    expect(r.isError).toBe(true);
+    expect(firstText(r)).toContain("The user stopped computer use (pressed Esc twice). Done before that: typed");
+    expect(firstText(r)).toContain("Do not use this tool again unless the user asks");
+  });
+
+  test("jade's own window in front is not read: no controls, no text, no OCR, and the model is told to switch", async () => {
+    const ocr: OcrLine[] = [{ text: "PS C:\\> jade", x: 10, y: 10, width: 200, height: 20 }];
+    const { calls, run } = setup({ window: { x: 0, y: 0, width: 2560, height: 1440, own: true }, elements: FORM, texts: ["prompt"], ocr });
+    const r = await run({ action: "screenshot" });
+    const all = allText(r);
+    expect(all).toContain(OWN_NOTE);
+    expect(all).not.toContain("Submit");
+    expect(all).not.toContain("prompt");
+    expect(calls).not.toContain("ocr");
+    // 别的窗口照常读
+    const other = setup({ window: { x: 0, y: 0, width: 2560, height: 1440 }, elements: FORM });
+    const r2 = await other.run({ action: "screenshot" });
+    expect(allText(r2)).toContain("Submit");
+    expect(allText(r2)).not.toContain(OWN_NOTE);
+  });
+
+  test("the Windows and macOS helpers mark jade's own window in the window reply", () => {
+    expect(CSHARP).toContain('(Showing(h, true) ? "" : " h") + (Own(h) ? " o" : "")');
+    expect(MACOS_SOURCE).toContain('(isOwn(frontPid()) ? " o" : "")');
+  });
+
+  test("handing over a task clears an earlier Esc-twice stop before looking", async () => {
+    const { calls, tool } = setup({ resume: true });
+    await tool.firstLook(new AbortController().signal);
+    expect(calls[0]).toBe("resume");
+    expect(calls[1]).toMatch(/^shot /);
+  });
+
+  test("each call leaves its timing once: how long it took and how many driver commands it sent", async () => {
+    const { run, tool } = setup({ elements: FORM });
+    expect(tool.takeTiming()).toBeUndefined();
+    await run({ action: "screenshot" });
+    const look = tool.takeTiming()!;
+    await run({ actions: [{ action: "click", element: 3 }, { action: "type", text: "hi" }] });
+    const t = tool.takeTiming()!;
+    expect(Object.keys(t).sort()).toEqual(["act", "capture", "commands", "ms", "ocr", "read", "settle", "ui", "unchanged", "wait"]);
+    // 两步动作、等界面、最后的截图和列表：比只截一张图多
+    expect(t.commands).toBeGreaterThan(look.commands + 2);
+    for (const v of Object.values(t)) expect(Number.isInteger(v) && v >= 0).toBe(true);
+    expect(tool.takeTiming()).toBeUndefined();
   });
 
   test("does nothing when the model cannot see images", async () => {
@@ -1236,7 +1418,8 @@ describe("platforms", () => {
     // 急停先查，再等用户停手；idle 只读，在要辅助功能权限之前
     const run = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func run(_ line: String)"));
     expect(run.indexOf('case "idle": return idleReply()')).toBeLessThan(run.indexOf("try needAccess()"));
-    expect(run.indexOf('if atCorner() { return "STOP" }')).toBeLessThan(run.indexOf("waitForUser()"));
+    expect(run.indexOf("if let s = stopped() { return s }")).toBeGreaterThan(-1);
+    expect(run.indexOf("if let s = stopped() { return s }")).toBeLessThan(run.indexOf("waitForUser()"));
     const type = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func typeText("), MACOS_SOURCE.indexOf("// ---------- OCR"));
     expect(type.match(/if userSince\(typeFrom\) \{ return typed\(k\) \}/g)).toHaveLength(3);
     // 程序发的事件不算：jade 自己的一律不算，别的要进程号是 0 或者来自 HID 系统；每次发事件都记下时刻（退回系统的时间时去掉）
@@ -1254,15 +1437,16 @@ describe("platforms", () => {
       const guarded = /if a\[0\] in \(((?:"\w+"(?:, )?)+)\):\n\s+busy = wait_for_user\(\)/.exec(source)?.[1] ?? "";
       expect(guarded.split(", ").sort()).toEqual(['"click"', '"drag"', '"key"', '"move"', '"scroll"', '"scrollto"', '"type"']);
       const run = source.slice(source.indexOf("def run(line):"));
-      expect(run.indexOf('if a[0] == "idle":')).toBeLessThan(run.indexOf("if stopped():"));
-      expect(run.indexOf("if stopped():")).toBeLessThan(run.indexOf("wait_for_user()"));
+      expect(run.indexOf('if a[0] == "idle":')).toBeLessThan(run.indexOf("stop = stop_reason()"));
+      expect(run.indexOf("stop = stop_reason()")).toBeGreaterThan(-1);
+      expect(run.indexOf("stop = stop_reason()")).toBeLessThan(run.indexOf("wait_for_user()"));
     }
     // X11 一个字一个字地打（回车也是）：每个之前看；Wayland 回车、粘贴之前，打字时每 0.2 s
     const x11 = LINUX_SOURCE.slice(LINUX_SOURCE.indexOf("def type_text("), LINUX_SOURCE.indexOf("def pointer():"));
-    expect(x11.match(/if user_since\(since\):\n\s+return USER_TYPED\.format\(k, len\(text\)\)/g)).toHaveLength(1);
+    expect(x11.match(/if user_since\(since\):\n\s+return typed\(k, len\(text\)\)/g)).toHaveLength(1);
     expect(x11.indexOf("user_since(since)")).toBeLessThan(x11.indexOf('if ch == "\\n":'));
     const wl = WAYLAND_SOURCE.slice(WAYLAND_SOURCE.indexOf("def type_text("), WAYLAND_SOURCE.indexOf("\nSTOP_AT = ("));
-    expect(wl.match(/if user_since\(since\):\n\s+return USER_TYPED\.format\(k, len\(text\)\)/g)).toHaveLength(3);
+    expect(wl.match(/if user_since\(since\):\n\s+return typed\(k, len\(text\)\)/g)).toHaveLength(3);
     // XTest 发的不算：来自名字里有 XTEST 的设备；每次发键鼠都记下时刻（退回空闲时间时去掉）
     expect(LINUX_SOURCE).toContain('return "XTEST" in names[dev]');
     for (const f of ["def move(", "def button(", "def wheel(", "def press("]) {
@@ -1291,7 +1475,7 @@ clock = [100.0]
 def sleep(s):
     clock[0] += s
 time = types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)
-MON = {"user": -1e9, "seen": None, "injected": -1e9, "hooked": 3, "error": 0, "lost": 0}
+MON = {"user": -1e9, "seen": None, "injected": -1e9, "hooked": 3, "error": 0, "lost": 0, "esc_stop": False}
 user = [lambda now: -1e9]
 corner = [False]
 def last_user():
@@ -1322,7 +1506,12 @@ clock[0] = 100.0
 MON["seen"] = 99.5
 out["idle"] = idle()
 out["since"] = [user_since(98.0), user_since(99.5)]
-out["typed"] = USER_TYPED.format(3, 9)
+out["typed"] = typed(3, 9)
+# 双击过 Esc：等的时候、打字途中都说是急停
+MON["esc_stop"] = True
+user[0] = lambda now: now
+clock[0] = 100.0
+out["esc"] = [wait_for_user(), typed(3, 9), stop_reason()]
 print(json.dumps(out))
 `;
     const r = Bun.spawnSync([py, "-c", script]);
@@ -1339,6 +1528,90 @@ print(json.dumps(out))
     expect(out.idle).toBe("OK 1000 3 0 0 xinput2 500");
     expect(out.since).toEqual([true, false]);
     expect(out.typed).toBe(`ERR ${USER_TYPED.replace("{0}", "3").replace("{1}", "9")}`);
+    expect(out.esc).toEqual(["STOP esc", "STOP esc", "STOP esc"]);
+  });
+
+  test("the Windows helper's background commands do not wait for the user, and select list items, tabs and dropdown options only in web pages", () => {
+    const run = CSHARP.slice(CSHARP.indexOf("public static string Run(string line)"));
+    const busy = run.slice(run.indexOf('if (a[0] == "activate"'), run.indexOf("string busy = WaitForUser();"));
+    for (const c of ["press", "fill", "pick"]) {
+      expect(busy).not.toContain(`"${c}"`);
+      expect(run).toContain(`case "${c}":`);
+      // 急停照样查：在 Stopped() 之后
+      expect(run.indexOf(`case "${c}":`)).toBeGreaterThan(run.indexOf("string stopped = Stopped();"));
+    }
+    const press = CSHARP.slice(CSHARP.indexOf("static string Press("), CSHARP.indexOf("static string Fill("));
+    expect(press).toContain('if (!web && !InWeb(e)) return "OK -";');
+    const pick = CSHARP.slice(CSHARP.indexOf("static string Pick("), CSHARP.indexOf("const int STEP = 100;"));
+    expect(pick).toContain('if (e == null || !(web || InWeb(e))) return "OK -";');
+    for (const d of [windowsDriver(), macosDriver(), linuxDriver()]) {
+      expect(typeof d.press).toBe("function");
+      expect(typeof d.fill).toBe("function");
+      expect(typeof d.pick).toBe("function");
+    }
+  });
+
+  test("the macOS and Linux helpers' background commands skip the wait for the user, keep the stop check, and press items and pick options only in web pages", () => {
+    const mrun = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func run(_ line: String)"));
+    expect(mrun.indexOf('case "press":')).toBeGreaterThan(mrun.indexOf("if let s = stopped() { return s }"));
+    expect(mrun.indexOf('case "press":')).toBeLessThan(mrun.indexOf("let busy = waitForUser()"));
+    expect(mrun.indexOf('case "pick":')).toBeGreaterThan(mrun.indexOf("if let s = stopped() { return s }"));
+    expect(mrun.indexOf('case "pick":')).toBeLessThan(mrun.indexOf("let busy = waitForUser()"));
+    const mpick = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func axPick("), MACOS_SOURCE.indexOf("func run(_ line: String)"));
+    expect(mpick).toContain("guard let e = matchAt(x, y, w, h, want), web || inWeb(e)");
+    const mpress = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func axPress("), MACOS_SOURCE.indexOf("func axFill("));
+    expect(mpress).toContain('if item && !web && !inWeb(e) { return "OK -" }');
+    expect(mpress).toContain("kAXPressAction");
+    expect(MACOS_SOURCE).toContain('str(e, kAXSubroleAttribute) != "AXSecureTextField"');
+    for (const source of [LINUX_SOURCE, WAYLAND_SOURCE]) {
+      const lrun = source.slice(source.indexOf("def run(line):"));
+      expect(lrun.indexOf('if a[0] == "press":')).toBeGreaterThan(lrun.indexOf("stop = stop_reason()"));
+      expect(lrun.indexOf('if a[0] == "press":')).toBeLessThan(lrun.indexOf("busy = wait_for_user()"));
+      expect(source).toContain("if want in ITEMS and not (web or inweb):");
+      expect(lrun.indexOf('if a[0] == "pick":')).toBeGreaterThan(lrun.indexOf("stop = stop_reason()"));
+      expect(lrun.indexOf('if a[0] == "pick":')).toBeLessThan(lrun.indexOf("busy = wait_for_user()"));
+      expect(source).toContain("if not (web or inweb) or (not st.contains(S.ENABLED)");
+      expect(source).toContain("a.get_role() != R.PASSWORD_TEXT");
+    }
+  });
+
+  test("the three helpers take settle mode 2 (the change was already seen): changed from the start, then the same stability as a wait", () => {
+    expect(CSHARP).toContain('a.Length > 3 && (a[3] == "1" || a[3] == "2")');
+    expect(CSHARP).toContain("bool changed = seen;");
+    expect(MACOS_SOURCE).toContain('a.count > 3 && (a[3] == "1" || a[3] == "2")');
+    expect(MACOS_SOURCE).toContain("var changed = seen");
+    expect(LINUX_SOURCE).toContain('a[3] in ("1", "2"), i(4), len(a) > 3 and a[3] == "2"');
+    expect(LINUX_SOURCE).toContain("prev, changed, stable = first, seen, 0");
+  });
+
+  test("the three helpers stop on Esc pressed twice by the user, and resume clears it before the stop check", () => {
+    for (const source of [CSHARP, MACOS_SOURCE, LINUX_SOURCE]) expect(source).toContain(`${ESC_TWICE_MS}`);
+    // Windows：低级键盘钩子里，不是注入的 VK_ESCAPE，按住不放的重复只算一下
+    const hook = CSHARP.slice(CSHARP.indexOf("static IntPtr KeyHook("), CSHARP.indexOf("static IntPtr MouseHook("));
+    expect(hook).toContain("(Marshal.ReadInt32(l, 8) & 0x10) == 0");
+    expect(hook).toContain("Marshal.ReadInt32(l, 0) == 0x1b");
+    expect(hook).toContain("!escHeld");
+    const run = CSHARP.slice(CSHARP.indexOf("public static string Run(string line)"));
+    expect(run.indexOf('if (a[0] == "resume")')).toBeGreaterThan(-1);
+    expect(run.indexOf('if (a[0] == "resume")')).toBeLessThan(run.indexOf("string stopped = Stopped();"));
+    expect(CSHARP).toContain('if (Interlocked.Read(ref escStop) != 0) return "STOP esc";');
+    // macOS：事件监听里，硬件来的 keyDown、kVK_Escape、不是自动重复
+    const tap = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("let userTap: CGEventTapCallBack"), MACOS_SOURCE.indexOf("func startWatch()"));
+    expect(tap).toContain("event.getIntegerValueField(.keyboardEventKeycode) == 53 && event.getIntegerValueField(.keyboardEventAutorepeat) == 0");
+    const mrun = MACOS_SOURCE.slice(MACOS_SOURCE.indexOf("func run(_ line: String)"));
+    expect(mrun.indexOf('case "resume":')).toBeLessThan(mrun.indexOf("try needAccess()"));
+    // Linux X11：XInput2 的原始按键，不是 XTest 发的，键码是 XK_Escape 的
+    expect(LINUX_SOURCE).toContain("if esc and raw.detail == esc:");
+    expect(LINUX_SOURCE).toContain("x11.XKeysymToKeycode(d, 0xff1b)");
+    for (const source of [LINUX_SOURCE, WAYLAND_SOURCE]) {
+      const lrun = source.slice(source.indexOf("def run(line):"));
+      expect(lrun.indexOf('if a[0] == "resume":')).toBeGreaterThan(-1);
+      expect(lrun.indexOf('if a[0] == "resume":')).toBeLessThan(lrun.indexOf("stop = stop_reason()"));
+    }
+    for (const d of [windowsDriver(), macosDriver(), linuxDriver()]) {
+      expect(typeof d.resume).toBe("function");
+      d.close();
+    }
   });
 
   test("the Windows helper's C# compiles", () => {
@@ -1960,13 +2233,45 @@ describe("computer tool: what a click did", () => {
     expect(firstText(r)).not.toContain("red ring");
   });
 
+  test("the same step done REPEAT_LIMIT times in a row with no change on screen is not done again", async () => {
+    const { run, calls } = setup({ probe: { unchanged: true } });
+    await run({ action: "screenshot" });
+    // 中间 zoom、wait 不重新数（跨调用）
+    for (let k = 0; k < REPEAT_LIMIT; k++) {
+      const r = await run({ action: "key", keys: "end" });
+      expect(firstText(r)).toContain("did not change");
+      if (k === 0) await run({ actions: [{ action: "wait", ms: 10 }] });
+    }
+    const before = calls.filter((c) => c === "key end").length;
+    const r = await run({ action: "key", keys: "end" });
+    expect(calls.filter((c) => c === "key end").length).toBe(before);
+    expect(firstText(r)).toContain(`this exact key was already done ${REPEAT_LIMIT} times in a row and the screen did not change`);
+    // 换一步（按 Home）不受影响，之后再按 End 重新数
+    await run({ action: "key", keys: "home" });
+    await run({ action: "key", keys: "end" });
+    expect(calls.filter((c) => c === "key end").length).toBe(before + 1);
+  });
+
+  test("a step that changed the screen does not count towards the repeat limit, nor does a scroll in between", async () => {
+    const moving = setup({});
+    await moving.run({ action: "screenshot" });
+    for (let k = 0; k < REPEAT_LIMIT + 2; k++) await moving.run({ action: "key", keys: "left" });
+    expect(moving.calls.filter((c) => c === "key left").length).toBe(REPEAT_LIMIT + 2);
+    const still = setup({ probe: { unchanged: true } });
+    await still.run({ action: "screenshot" });
+    for (let k = 0; k < REPEAT_LIMIT; k++) await still.run({ action: "key", keys: "end" });
+    await still.run({ action: "scroll", x: 100, y: 100, amount: -3 });
+    await still.run({ action: "key", keys: "end" });
+    expect(still.calls.filter((c) => c === "key end").length).toBe(REPEAT_LIMIT + 1);
+  });
+
   test("when the screen does not change after a click, it waits a little longer and then says so", async () => {
     const { run, calls, settles } = setup({ probe: { unchanged: true } });
     await run({ action: "screenshot" });
     const r = await run({ action: "click", x: 100, y: 50 });
-    expect(firstText(r)).toContain("clicked left at (100, 50) (the screen did not change within 1.3 s: it probably landed on nothing");
+    expect(firstText(r)).toContain("clicked left at (100, 50) (the screen did not change within 1.2 s: it probably landed on nothing");
     expect(calls.filter((c) => c.startsWith("baseline"))).toEqual(["baseline", "baseline off"]);
-    expect(settles.slice(-2)).toEqual(["300 1500 false", "0 1000 true avoid 0"]);
+    expect(settles.slice(-2)).toEqual(["200 1500 false", "0 1000 true avoid 0"]);
     const t = await run({ action: "type", text: "hi" });
     expect(firstText(t)).toContain("the window may not have taken the text");
   });
@@ -1982,7 +2287,7 @@ describe("computer tool: what a click did", () => {
     await run({ action: "screenshot" });
     const r = await run({ action: "click", x: 100, y: 50 });
     expect(firstText(r)).toBe("Done: clicked left at (100, 50). The red ring in the screenshot marks where the last click was. Screen now (1280x720):");
-    expect(settles.slice(-1)).toEqual(["300 1500 false"]);
+    expect(settles.slice(-1)).toEqual(["200 1500 false"]);
   });
 
   test("a window brought to the front that does not show on screen is a failed step, and the list says so", async () => {

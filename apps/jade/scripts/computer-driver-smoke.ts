@@ -8,8 +8,9 @@
 // 长文本打得完、中文经剪贴板粘得进去且剪贴板换得回来、打字中途前台窗口换了就停。
 // 给 --browser 时（Windows，同样在终端里跑）用临时的用户目录开一个没最大化的 Chrome（没有时用 Edge），网页里一个输入框下半截在可见区外、一个上半截被滚上去，
 // 查列出的中心在网页可见区里、点下去打得进去，点后面露出来的终端被拒。
+// 给 --chrome 时（macOS 和 Linux X11 的 CI 用）用临时的用户目录开 Chrome，网页里一个 <select>，查后台模式的 pick 不点开就选上了 Large、网页收到了 change。
 //
-//   bun apps/jade/scripts/computer-driver-smoke.ts [--gtk] [--textedit] [--no-screen] [--winforms] [--browser]
+//   bun apps/jade/scripts/computer-driver-smoke.ts [--gtk] [--textedit] [--no-screen] [--winforms] [--browser] [--chrome]
 //
 // 会操作键鼠：别在自己用着的桌面上跑。
 
@@ -193,19 +194,84 @@ try {
         await windowAndTexts(edit, "Hello from jade");
         // 把 GTK 窗口的进程当成 jade：它的窗口在前台时不打字、不按键，点它被拒
         await refusedIn(linuxDriver(app.pid), centre(edit), "Hi Ada é");
+        // 后台模式：清空输入框（真键鼠），再给它焦点、设值、按按钮，都不动真鼠标
+        await driver.click(...centre(edit), "left", 1, signal());
+        await driver.key(["ctrl", "a"], signal());
+        await driver.key(["backspace"], signal());
+        await background(edit, "Hi Ada é");
+        const done = await driver.elements(80, signal());
+        check(done.some((e) => e.role === "edit" && e.value === "Bo"), "background: fill set the entry");
+        check(done.some((e) => e.role === "button" && e.name === "Hi Bo"), "background: press clicked the button");
       }
       app.kill();
     }
     if (args.has("--textedit")) await textEdit(fg);
     if (args.has("--gtk") || args.has("--textedit")) {
       const make = platform === "macos" ? () => macosDriver() : () => linuxDriver();
-      await userGuard(make, [Math.round((shot.left ?? 0) + shot.width / 2), Math.round((shot.top ?? 0) + shot.height / 2)]);
+      const mid = [Math.round((shot.left ?? 0) + shot.width / 2), Math.round((shot.top ?? 0) + shot.height / 2)] as const;
+      await escGuard(mid);
+      await userGuard(make, mid);
     }
     if (args.has("--winforms")) await winForms(fg, els);
     if (args.has("--browser")) await browserPage(fg, els);
+    if (args.has("--chrome")) await chromePick();
   }
 } finally {
   driver.close();
+}
+
+/** 后台模式的 pick（macOS、Linux）：Chrome 网页里的 <select> 不点开就选上 Large，网页收到 change（标题变成 picked Large） */
+async function chromePick() {
+  const exe = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium"].find((f) => existsSync(f));
+  if (!exe) return console.log("skip: Chrome is not installed");
+  if (!driver.pick) return check(false, "pick: the driver has pick");
+  const dir = mkdtempSync(path.join(tmpdir(), "jade-smoke-chrome-"));
+  const page = path.join(dir, "pick.html");
+  writeFileSync(page, `<!doctype html><title>jade pick</title><body style="font:20px sans-serif">
+<select id="s" style="font-size:20px" onchange="document.title='picked ' + this.value"><option>Small</option><option>Medium</option><option>Large</option></select></body>`);
+  const before = await driver.foreground(signal());
+  // 无障碍树要 Chrome 自己打开（--force-renderer-accessibility；Linux 上还要 AT-SPI 说开着：ACCESSIBILITY_ENABLED、org.a11y.Status）；Linux 的 CI 里没有沙盒要的权限
+  if (platform === "linux") spawnSync("busctl", ["--user", "set-property", "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status", "IsEnabled", "b", "true"], { stdio: "inherit" });
+  const browser = spawn(exe, [`--user-data-dir=${path.join(dir, "profile")}`, "--no-first-run", "--no-default-browser-check", "--new-window",
+    "--force-renderer-accessibility", "--window-position=80,80", "--window-size=700,500", ...(platform === "linux" ? ["--no-sandbox"] : []), pathToFileURL(page).href], { stdio: "ignore", env: { ...process.env, ACCESSIBILITY_ENABLED: "1" } });
+  try {
+    await driver.settle(3000, 20000, true, signal(), before);
+    let title = "";
+    for (let k = 0; k < 20 && !(title = await driver.title(signal())).startsWith("jade pick"); k++) await driver.settle(500, 1000, false, signal());
+    check(title.startsWith("jade pick"), `Chrome is in front with the page (${JSON.stringify(title)})`);
+    let box: Element | undefined;
+    for (let k = 0; k < 10 && !box; k++) {
+      const els = await driver.elements(80, signal());
+      // Chrome 自己的工具栏里也有下拉框：要网页里那个（值是 Small；Linux 不列下拉框的值，就要网页的 document 里面的）
+      const doc = els.find((e) => e.role === "document" && e.name.startsWith("jade pick"));
+      const inDoc = (e: Element) => !!doc && e.x >= doc.x && e.y >= doc.y && e.x + e.width <= doc.x + doc.width && e.y + e.height <= doc.y + doc.height;
+      box = els.find((e) => e.role === "combobox" && (e.value === "Small" || e.name === "Small" || inDoc(e)));
+      if (!box && k === 9) console.log(`elements (${els.length}):\n  ${show(els)}`);
+      if (!box) await driver.settle(500, 1000, false, signal());
+    }
+    check(!!box, "the <select> is a combobox in the element list (value Small, or inside the page)");
+    if (!box) return;
+    const got = await driver.pick(box, "large", signal());
+    check(got === "Large", `pick chose Large (${JSON.stringify(got)})`);
+    for (let k = 0; k < 10 && !(title = await driver.title(signal())).startsWith("picked Large"); k++) await driver.settle(300, 1000, false, signal());
+    check(title.startsWith("picked Large"), `the page got the change (${JSON.stringify(title)})`);
+    check((await driver.pick(box, "Huge", signal())) === undefined, "pick leaves the dropdown alone when no option matches");
+  } finally {
+    browser.kill();
+  }
+}
+
+/** 后台模式（press、fill）：空的输入框 field 给焦点、设成 Bo，再按名字是 button 的按钮 */
+async function background(field: Element, button: string) {
+  if (!driver.press || !driver.fill) return check(false, "background: the driver has press and fill");
+  check((await driver.press(field, signal())) === "focus", "background: press gives the empty field the focus");
+  check(await driver.fill("Bo", signal()), "background: fill sets the empty field");
+  check(!(await driver.fill("more", signal())), "background: fill leaves a field that has text alone");
+  await driver.settle(300, 1500, false, signal());
+  const b = (await driver.elements(80, signal())).find((e) => e.role === "button" && e.name === button);
+  check(!!b, `the ${button} button is in the element list`);
+  if (b) check((await driver.press(b, signal())) === "invoke", `background: press invokes ${button}`);
+  await driver.settle(300, 1500, false, signal());
 }
 
 /** window 是前台窗口（含 inside 的中心、比屏幕小），texts 里有 text */
@@ -248,6 +314,28 @@ async function refusedIn(own: Driver, point: readonly [number, number], button?:
   } finally {
     own.close();
   }
+}
+
+/**
+ * 双击 Esc 只认用户亲手按的（driver.ts 的 ESC_TWICE_MS）：jade 自己连按两次 Esc 之后照样能动（Windows 用 check 查急停，
+ * 别的平台挪一下鼠标到 at），resume 有回答。真的用户按键 CI 上没有，没测
+ */
+async function escGuard(at?: readonly [number, number]) {
+  if (!driver.resume) {
+    check(false, "the driver has a resume command");
+    return;
+  }
+  await driver.key(["esc"], signal());
+  await driver.key(["esc"], signal());
+  try {
+    if (driver.check) await driver.check(signal());
+    else if (at) await driver.move(at[0], at[1], signal());
+    check(true, "Esc pressed twice by jade itself does not stop it");
+  } catch (err) {
+    check(false, `Esc pressed twice by jade itself does not stop it (${err instanceof Error ? err.message : String(err)})`);
+  }
+  await driver.resume(signal());
+  check(true, "resume answers");
 }
 
 /**
@@ -389,6 +477,23 @@ async function textEdit(before: number) {
   } finally {
     dialog.kill();
   }
+  // 后台模式：对话框的输入框给焦点、设值，按 OK，都不动真鼠标；对话框回的是填进去的字
+  const ask = spawn("osascript", ["-e", "activate", "-e", 'display dialog "Your name?" default answer "" buttons {"Cancel", "OK"}'], { stdio: ["ignore", "pipe", "ignore"] });
+  let answer = "";
+  ask.stdout!.on("data", (b) => (answer += b));
+  const asked = new Promise((r) => ask.on("close", r));
+  try {
+    await driver.settle(500, 5000, true, signal(), await driver.foreground(signal()));
+    const els = await driver.elements(80, signal());
+    console.log(`dialog elements:\n  ${show(els)}`);
+    const field = els.find((e) => e.role === "edit");
+    check(!!field, "the dialog's text field is in the element list");
+    if (field) await background(field, "OK");
+    await Promise.race([asked, new Promise((r) => setTimeout(r, 5000))]);
+    check(answer.includes("text returned:Bo"), `background: the dialog returned what fill set (${JSON.stringify(answer.trim())})`);
+  } finally {
+    ask.kill();
+  }
   spawnSync("open", ["-a", "TextEdit"]);
   await driver.settle(500, 3000, false, signal());
   check((await driver.title(signal())).includes("note"), "TextEdit is in front again");
@@ -426,6 +531,7 @@ async function winForms(before: number, terminal: Element[]) {
   try {
     await driver.settle(1500, 8000, true, signal(), await driver.foreground(signal()));
     check((await driver.title(signal())) === "jade smoke", "the form is in front");
+    await escGuard();
     const els = await driver.elements(80, signal());
     console.log(`form elements (${els.length}):\n  ${show(els)}`);
     // 多行的 TextBox 在 UI Automation 里是 document

@@ -15,7 +15,7 @@ import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { childSessions, metrics, parseLog, summarize, table, type Report, type RunResult } from "./bench-computer/metrics.ts";
+import { childSessions, metrics, parseLog, summarize, table, timeTable, type Report, type RunResult } from "./bench-computer/metrics.ts";
 import { startSite } from "./bench-computer/site.ts";
 import { TASKS, type Ctx, type Task } from "./bench-computer/tasks.ts";
 import { kill, killTree, pids } from "./bench-computer/win.ts";
@@ -259,6 +259,8 @@ async function main() {
 
   console.log(`\nmodel ${report.model ?? "?"} · mode ${o.mode}${o.baseline ? ` · compared with ${o.baseline}` : ""}\n`);
   console.log(table(summarize(report.runs), baseline));
+  console.log(`\nwhere the time went (seconds):\n`);
+  console.log(timeTable(summarize(report.runs), baseline));
   console.log(`\nreport: ${path.join(out, "report.json")}${o.keep ? `\nJADE_HOME kept at ${home}` : ""}`);
 }
 

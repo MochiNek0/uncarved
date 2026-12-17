@@ -31,6 +31,13 @@ export const USER_TYPED =
  * macOS、Linux 的辅助进程认得
  */
 export const TEST_BUSY_ENV = "JADE_COMPUTER_TEST_BUSY_MS";
+/**
+ * 双击 Esc 急停（设计文档 5.7 第 2 项，借鉴 Skydive、Freefall）：用户亲手按的 Esc（注入的不算，按住不放的自动重复不算），
+ * 两次按下相隔不到 ESC_TWICE_MS 就记下"停"，之后键鼠命令和 check 都回 STOP esc，直到 resume（use_computer 交下一个任务时）。
+ * 不是像左上角那样鼠标挪开就恢复：停在半路的子会话再调用也做不了，用户要重新开口。三个辅助进程各自在已有的输入监听里认，
+ * 监听装不上、Wayland 上没有，只剩左上角
+ */
+export const ESC_TWICE_MS = 1000;
 
 /** idle 命令的回复：OK 毫秒 钩子 错误码 [摘掉了 [方法 [多久没见到事件]]]，导出给测试 */
 export function parseIdle(reply: string): Idle {
@@ -200,8 +207,10 @@ export interface Driver {
   keyDown?(keys: string[], signal: AbortSignal): Promise<void>;
   /** 倒序松开这些键；急停时也松开（辅助进程不拦） */
   keyUp?(keys: string[], signal: AbortSignal): Promise<void>;
-  /** 只查急停：用户把鼠标甩到了角落时抛 StoppedError。等待（wait、sleep、按住键）期间用：那时没有别的命令替它查。目前只有 Windows 的驱动有 */
+  /** 只查急停：用户把鼠标甩到了角落、双击了 Esc 时抛 StoppedError。等待（wait、sleep、按住键）期间用：那时没有别的命令替它查。目前只有 Windows 的驱动有 */
   check?(signal: AbortSignal): Promise<void>;
+  /** 清掉双击 Esc 记下的"停"（见 ESC_TWICE_MS）：use_computer 交下一个任务时，用户又开口了 */
+  resume?(signal: AbortSignal): Promise<void>;
   /**
    * 用户多久没动键鼠了（毫秒，程序注入的输入不算）、看输入的钩子装上了没有，见 Idle。
    * 键鼠动作之前驱动自己等用户停手（USER_QUIET_MS），这个只读、查问题用。三个平台的辅助进程都有
@@ -217,9 +226,10 @@ export interface Driver {
   /**
    * 等前台窗口不再变化：至少 minMs，之后每 100 ms 看一次，连续两次一样就返回，最多 maxMs。
    * change：要等到一个新窗口（前台不是 avoid 的窗口）出来、画面变过、连续约 0.5 s 不变才算（等一个还没出现的窗口）。
+   * "seen"：等的变化已经有了（步骤里新窗口已经出来、画面已经变过），只等它连续约 0.5 s 不变（协议里写 2）。
    * 返回用了多少毫秒、停下来没有、变过没有
    */
-  settle(minMs: number, maxMs: number, change: boolean, signal: AbortSignal, avoid?: number): Promise<Settled>;
+  settle(minMs: number, maxMs: number, change: boolean | "seen", signal: AbortSignal, avoid?: number): Promise<Settled>;
   /** 前台窗口的编号（0：没有） */
   foreground(signal: AbortSignal): Promise<number>;
   /** 前台窗口的标题（没有前台窗口时是空的） */
@@ -257,12 +267,22 @@ export interface Driver {
    * 前台窗口看得见的范围（不含 Windows 10 起窗口四周看不见的拖动边框），按虚拟桌面的物理像素；没有前台窗口时 undefined。
    * 窗口没铺满屏幕时告诉模型它在截图里的哪一块，免得按截图估的坐标点到窗口外面。三个驱动都有（macOS 按点，Linux 含窗口管理器的边框、不含 GTK 窗口的阴影）
    */
-  window?(signal: AbortSignal): Promise<(Rect & { hidden?: true }) | undefined>;
+  window?(signal: AbortSignal): Promise<(Rect & { hidden?: true; own?: true }) | undefined>;
   /**
    * 这一点上是网页的 <select> 时直接选上名字是 option 的那项（Chrome 的下拉弹出框不在网页里，点开了也读不到选项）：
    * handled 为 false 时不是 <select>，照常点开再找；error 是找不到这一项。只有接上浏览器扩展时有（browser.ts）
    */
   choose?(x: number, y: number, option: string, signal: AbortSignal): Promise<{ handled: false } | { handled: true; name?: string; error?: string }>;
+  /**
+   * 后台模式（tool.ts 的 background）：按编号点一下改调控件自己的接口，不挪真鼠标、不等用户停手。e 是列表里那个控件现在的位置和类型，
+   * 在它中心往上找类型一样、位置对得上的控件；web 是网页里的（选中列表项、单选框、标签页只在网页里改调接口）。返回用了什么（select、toggle、expand、focus、invoke）；对不上、没有合适的接口时 undefined，照旧真点击。
+   * 目前只有 Windows 的驱动有（UI Automation）
+   */
+  press?(e: Rect & { role: string; web?: boolean }, signal: AbortSignal): Promise<string | undefined>;
+  /** 后台模式的打字：键盘焦点在前台窗口里一个空的、能改的输入框（不是密码框）、没有换行和制表符时直接设值，返回 true；不然 false，照旧真键盘 */
+  fill?(text: string, signal: AbortSignal): Promise<boolean>;
+  /** 后台模式的 select：网页里的下拉框 e 里名字对得上的一项直接选上，返回它的名字；找不到、不在网页里时 undefined，照旧点开再点 */
+  pick?(e: Rect & { role: string; web?: boolean }, option: string, signal: AbortSignal): Promise<string | undefined>;
   /**
    * 打开着的顶层窗口（任务栏、alt+tab 里的那些，不含 jade 自己的），从上到下（最近用过的在前）。
    * 子会话只看得见前台窗口，要去别的窗口时原来只能按 alt+tab、点任务栏去碰运气（两个 Chrome 时进了另一个，2026-12-04）。目前只有 Windows 的驱动有
@@ -380,8 +400,20 @@ export function parseOcr(reply: string): OcrLine[] {
     });
 }
 
-/** 用户把鼠标移到了左上角 */
-export class StoppedError extends Error {}
+/** 用户叫停了：把鼠标移到了左上角（corner），或者双击了 Esc（esc） */
+export class StoppedError extends Error {
+  readonly how: "corner" | "esc";
+  constructor(message: string, how: "corner" | "esc" = "corner") {
+    super(message);
+    this.how = how;
+  }
+}
+
+/** 交给模型的"用户叫停了"：so 是叫停之前做了的（" Done before that: …."，可以空） */
+export function stoppedText(err: StoppedError, so = ""): string {
+  const how = err.how === "esc" ? "pressed Esc twice" : "moved the mouse to the top-left corner of a screen";
+  return `The user stopped computer use (${how}).${so} Do not use this tool again unless the user asks; tell them what you did so far.`;
+}
 
 /** 解析 elements 命令的回复：每个控件一段 role|x|y|w|h|flags|名字|内容|滚动（名字、内容是 base64 的 UTF-8），导出给测试 */
 export function parseElements(reply: string): Element[] {
@@ -438,6 +470,10 @@ export interface HelperOptions {
   check?: boolean;
   /** 辅助进程认得 idle 命令（用户多久没动键鼠） */
   idle?: boolean;
+  /** 辅助进程认双击 Esc，认得 resume 命令 */
+  esc?: boolean;
+  /** 辅助进程认得 press、fill、pick 命令（后台模式） */
+  uia?: boolean;
 }
 
 const COMMAND_MS = 15_000;
@@ -451,7 +487,7 @@ const PASTE_MS = 1_500;
 
 /**
  * 按行协议的驱动。辅助进程先回一行 READY，之后每收一行命令回一行：
- * OK ...、ERR 原因，或者 STOP（急停：鼠标在左上角，没执行）。命令：
+ * OK ...、ERR 原因，或者 STOP（急停：鼠标在左上角，没执行）、STOP esc（用户双击了 Esc，没执行，见 ESC_TWICE_MS）。命令：
  *   shot 长边 质量 [x y]     → OK 宽 高 缩小后的宽 高 左 上 base64 [截图用的方法]（x y：在这一点画红圈，只有 HelperOptions.probe 时才发）
  *   elements 最多几个 [1]    → OK 控件 控件 ...（见 parseElements；1：标出网页里的，只有 Windows）
  *   texts 最多几个字符       → OK base64 base64 ...（只有 HelperOptions.texts 时才发）
@@ -459,7 +495,7 @@ const PASTE_MS = 1_500;
  *   reveal base64(文字) [base64(after)] → OK base64(找到的名字) 类型 同档的个数 看得见(1|0) base64(每个前面的文字，一行一个)，找不到时 ERR（只有 HelperOptions.reveal 时才发）
  *   ocr 最多几个字符         → OK x|y|w|h|base64|指纹 ...（只有 HelperOptions.ocr 时才发，见 parseOcr）
  *   crops x,y,w,h,编号;...   → OK base64(PNG) ...（同上）
- *   settle 最少 最多 0|1 避开的窗口 → OK 毫秒 停下来(1|0) 变过(1|0) [和 baseline 比变过(1|0)]
+ *   settle 最少 最多 0|1|2 避开的窗口 → OK 毫秒 停下来(1|0) 变过(1|0) [和 baseline 比变过(1|0)]
  *   baseline [off]           → OK（记下前台窗口的样子，之后 settle 的回复里多一项，off 时不再比；只有 HelperOptions.probe 时才发）
  *   labels 质量 [x,y,w,h,编号;...] → OK base64（在上一次 shot 的图上画编号；只有 HelperOptions.probe 时才发）
  *   zoom x y w h 长边 质量 k 左 上 [x,y,w,h,编号;...] → OK 宽 高 倍数 base64（现截一块放大，画截图坐标的网格；同上）
@@ -470,7 +506,7 @@ const PASTE_MS = 1_500;
  *   fg                       → OK 前台窗口的编号
  *   title                    → OK base64
  *   windows                  → OK 窗口 窗口 ...，每个是 句柄,标记,base64(程序),base64(标题)；标记里 m 最小化、a 前台、h 看不见（只有 HelperOptions.windows 时才发）
- *   window                   → OK 左 上 右 下 [h]（h：前台窗口在屏幕上看不见），没有前台窗口时 OK
+ *   window                   → OK 左 上 右 下 [h] [o]（h：前台窗口在屏幕上看不见；o：是 jade 自己的窗口，跑 jade 的终端、编辑器），没有前台窗口时 OK
  *   activate 句柄            → OK，换不过去时 ERR（同上）
  *   click x y 按钮 次数 [按住毫秒] / move x y / drag x1 y1 x2 y2 按钮 / scroll x y 格数 → OK
  *   scrollto x y top|bottom  → OK 百分比
@@ -478,6 +514,10 @@ const PASTE_MS = 1_500;
  *   key 键 键 ...            → OK
  *   keydown 键 ... / keyup 键 ... → OK（按住、松开；keyup 急停时也做；只有 HelperOptions.hold 时才发）
  *   idle                     → OK 毫秒 钩子 错误码 [摘掉了(1|0) [方法 [多久没见到事件]]]（只读，见 parseIdle；只有 HelperOptions.idle 时才发）
+ *   resume                   → OK（清掉双击 Esc 记下的停；只有 HelperOptions.esc 时才发）
+ *   press x y 宽 高 类型 网页(1|0) → OK 用了什么 | OK -（后台模式点一下，见 Driver.press；只有 HelperOptions.uia 时才发）
+ *   fill base64              → OK 1|0（后台模式打字，见 Driver.fill）
+ *   pick x y 宽 高 类型 网页(1|0) base64(选项) → OK base64(名字) | OK -（后台模式的 select，见 Driver.pick）
  * 键鼠命令之前辅助进程先等用户停手（见 USER_QUIET_MS），用户一直在动时回 ERR USER_BUSY，type 途中用户动了回 ERR USER_TYPED
  */
 export function helperDriver(opts: HelperOptions): Driver {
@@ -555,6 +595,7 @@ export function helperDriver(opts: HelperOptions): Driver {
     p.child.stdin!.write(cmd + "\n");
     const r = await next(p, ms, signal);
     if (r === "STOP") throw new StoppedError("stopped by the user");
+    if (r === "STOP esc") throw new StoppedError("stopped by the user (Esc twice)", "esc");
     if (r.startsWith("ERR ")) throw new Error(r.slice(4));
     return r;
   }
@@ -611,6 +652,28 @@ export function helperDriver(opts: HelperOptions): Driver {
           },
         }
       : {}),
+    ...(opts.esc
+      ? {
+          async resume(signal: AbortSignal) {
+            await run("resume", signal);
+          },
+        }
+      : {}),
+    ...(opts.uia
+      ? {
+          async press(e: Rect & { role: string; web?: boolean }, signal: AbortSignal) {
+            const how = (await run(`press ${Math.round(e.x)} ${Math.round(e.y)} ${Math.round(e.width)} ${Math.round(e.height)} ${e.role} ${e.web ? 1 : 0}`, signal)).split(" ")[1];
+            return how && how !== "-" ? how : undefined;
+          },
+          async fill(text: string, signal: AbortSignal) {
+            return (await run(`fill ${Buffer.from(text, "utf8").toString("base64")}`, signal)).split(" ")[1] === "1";
+          },
+          async pick(e: Rect & { role: string; web?: boolean }, option: string, signal: AbortSignal) {
+            const got = (await run(`pick ${Math.round(e.x)} ${Math.round(e.y)} ${Math.round(e.width)} ${Math.round(e.height)} ${e.role} ${e.web ? 1 : 0} ${Buffer.from(option, "utf8").toString("base64")}`, signal)).split(" ")[1];
+            return got && got !== "-" ? Buffer.from(got, "base64").toString("utf8") : undefined;
+          },
+        }
+      : {}),
     async scrollTo(x, y, to, signal) {
       return Number((await run(`scrollto ${x} ${y} ${to}`, signal)).split(" ")[1]);
     },
@@ -618,7 +681,7 @@ export function helperDriver(opts: HelperOptions): Driver {
       return Number((await run("fg", signal)).split(" ")[1]);
     },
     async settle(minMs, maxMs, change, signal, avoid) {
-      const [, ms, stable, changed, since] = (await run(`settle ${Math.round(minMs)} ${Math.round(maxMs)} ${change ? 1 : 0} ${avoid ?? 0}`, signal)).split(" ");
+      const [, ms, stable, changed, since] = (await run(`settle ${Math.round(minMs)} ${Math.round(maxMs)} ${change === "seen" ? 2 : change ? 1 : 0} ${avoid ?? 0}`, signal)).split(" ");
       return { ms: +ms!, stable: stable === "1", changed: changed === "1", ...(since === "1" || since === "0" ? { sinceBaseline: since === "1" } : {}) };
     },
     async title(signal) {
@@ -695,11 +758,12 @@ export function helperDriver(opts: HelperOptions): Driver {
     ...(opts.window
       ? {
           async window(signal: AbortSignal) {
-            // OK 左 上 右 下 [h]；没有前台窗口时只有 OK
+            // OK 左 上 右 下 [h] [o]；没有前台窗口时只有 OK
             const parts = (await run("window", signal)).split(" ").slice(1);
             const [l, t, r, b] = parts.slice(0, 4).map(Number);
             if (l === undefined || t === undefined || r === undefined || b === undefined || r <= l || b <= t) return undefined;
-            return { x: l, y: t, width: r - l, height: b - t, ...(parts[4] === "h" ? { hidden: true as const } : {}) };
+            const flags = parts.slice(4);
+            return { x: l, y: t, width: r - l, height: b - t, ...(flags.includes("h") ? { hidden: true as const } : {}), ...(flags.includes("o") ? { own: true as const } : {}) };
           },
         }
       : {}),

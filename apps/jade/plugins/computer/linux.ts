@@ -33,7 +33,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { helperDriver, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
+import { ESC_TWICE_MS, helperDriver, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
 
 const HEAD = String.raw`
 import base64, ctypes, ctypes.util, json, os, sys, threading, time, zlib
@@ -53,7 +53,10 @@ except Exception as e:
 
 # 等用户停手：后端记下的用户最后一次动键鼠的时刻（time.monotonic）、监听最后一次收到事件的时刻（注入的也算）、jade 最后一次发键鼠的时刻；
 # 监听装上了是 hooked 3，装不上的错误码，装上过、后来没了是 lost 1
-MON = {"user": -1e9, "seen": None, "injected": -1e9, "hooked": 0, "error": 0, "lost": 0}
+# 双击 Esc（只有 X11 的监听认得，见 driver.ts 的 ESC_TWICE_MS）：用户上一次按下 Esc 的时刻、Esc 按着没有、停了没有（resume 清掉）
+MON = {"user": -1e9, "seen": None, "injected": -1e9, "hooked": 0, "error": 0, "lost": 0, "esc_last": -1e9, "esc_held": False, "esc_stop": False}
+# 监听线程在后面的代码定义完之前就可能收到事件：这个值放在这里
+ESC_TWICE = ${ESC_TWICE_MS} / 1000.0
 
 def injected():
     MON["injected"] = time.monotonic()
@@ -329,7 +332,7 @@ def type_text(text):
     try:
         for k, ch in enumerate(text):
             if user_since(since):
-                return USER_TYPED.format(k, len(text))
+                return typed(k, len(text))
             if active() != fg:
                 return CHANGED % (k, len(text))
             if ch == "\n":
@@ -389,7 +392,7 @@ class XEvent(ctypes.Union):
 
 class XIRawEvent(ctypes.Structure):
     _fields_ = [("type", c_int), ("serial", c_ulong), ("send_event", c_int), ("display", c_void_p), ("extension", c_int), ("evtype", c_int),
-        ("time", c_ulong), ("deviceid", c_int), ("sourceid", c_int)]
+        ("time", c_ulong), ("deviceid", c_int), ("sourceid", c_int), ("detail", c_int)]
 
 class XIDeviceInfo(ctypes.Structure):
     _fields_ = [("deviceid", c_int), ("name", ctypes.c_char_p), ("use", c_int), ("attachment", c_int), ("enabled", c_int), ("num_classes", c_int), ("classes", c_void_p)]
@@ -408,7 +411,7 @@ XI_HIERARCHY = 11
 GENERIC_EVENT = 35
 
 # 收事件（单独的线程、单独的连接）。sourceid 是事件来自的设备：名字里有 XTEST 的是 XTest 发的，不算用户的
-def xi_watch(xi, d, opcode):
+def xi_watch(xi, d, opcode, esc):
     names = {}
     def from_xtest(dev):
         if dev not in names:
@@ -434,8 +437,20 @@ def xi_watch(xi, d, opcode):
                 elif ev.cookie.evtype in XI_RAW:
                     now = time.monotonic()
                     MON["seen"] = now
-                    if not from_xtest(ctypes.cast(ev.cookie.data, ctypes.POINTER(XIRawEvent)).contents.sourceid):
+                    raw = ctypes.cast(ev.cookie.data, ctypes.POINTER(XIRawEvent)).contents
+                    if not from_xtest(raw.sourceid):
                         MON["user"] = now
+                        # 双击 Esc：13 是 XI_RawKeyPress、14 是 XI_RawKeyRelease，detail 是键码；按住不放时只算第一下
+                        if esc and raw.detail == esc:
+                            if ev.cookie.evtype == 14:
+                                MON["esc_held"] = False
+                            elif ev.cookie.evtype == 13 and not MON["esc_held"]:
+                                MON["esc_held"] = True
+                                if now - MON["esc_last"] <= ESC_TWICE:
+                                    MON["esc_stop"] = True
+                                    MON["esc_last"] = -1e9
+                                else:
+                                    MON["esc_last"] = now
             finally:
                 x11.XFreeEventData(d, ctypes.byref(ev.cookie))
     except Exception:
@@ -470,7 +485,8 @@ def start_xi():
     x11.XSync(d, 0)
     MON["seen"] = time.monotonic()
     MON["hooked"] = 3
-    threading.Thread(target=xi_watch, args=(xi, d, op.value), daemon=True).start()
+    # 0xff1b：XK_Escape
+    threading.Thread(target=xi_watch, args=(xi, d, op.value, x11.XKeysymToKeycode(d, 0xff1b)), daemon=True).start()
 
 # XScreenSaver 的空闲时间（XTest 发的也算）：监听装不上、没了时用
 try:
@@ -1124,7 +1140,7 @@ def type_text(text):
     for n, part in enumerate(text.split("\n")):
         if n:
             if user_since(since):
-                return USER_TYPED.format(k, len(text))
+                return typed(k, len(text))
             new_command()
             if active() != fg:
                 return CHANGED % (k, len(text))
@@ -1134,7 +1150,7 @@ def type_text(text):
             checked = time.monotonic()
         if wide(part):
             if user_since(since):
-                return USER_TYPED.format(k, len(text))
+                return typed(k, len(text))
             r = paste(part)
             if r != "OK":
                 return r if k == 0 else CHANGED % (k, len(text))
@@ -1145,7 +1161,7 @@ def type_text(text):
             # 问前台窗口要一次 D-Bus（KDE 还要跑一次 KWin 脚本），不每个字都问
             if time.monotonic() - checked > 0.2:
                 if user_since(since):
-                    return USER_TYPED.format(k, len(text))
+                    return typed(k, len(text))
                 new_command()
                 if active() != fg:
                     return CHANGED % (k, len(text))
@@ -1207,6 +1223,16 @@ USER_QUIET = ${USER_QUIET_MS} / 1000.0
 USER_WAIT = ${USER_WAIT_MS} / 1000.0
 USER_BUSY = "ERR ${USER_BUSY}"
 USER_TYPED = "ERR ${USER_TYPED}"
+
+# 急停：双击过 Esc 回 STOP esc，鼠标在左上角（Wayland：用户停止了共享屏幕）回 STOP，都不是时 None
+def stop_reason():
+    if MON["esc_stop"]:
+        return "STOP esc"
+    return "STOP" if stopped() else None
+
+# 打字途中用户动了键鼠：双击了 Esc 时说是急停，不是"用户在用电脑"
+def typed(k, n):
+    return "STOP esc" if MON["esc_stop"] else USER_TYPED.format(k, n)
 # 只给冒烟测试：第一次看用户动没动之后这么多秒里当用户一直在动
 TEST_BUSY = [int(os.environ.get("${TEST_BUSY_ENV}") or 0) / 1000.0, None]
 
@@ -1227,8 +1253,9 @@ def wait_for_user():
         if now - user_last() >= USER_QUIET:
             return None
         new_command()
-        if stopped():
-            return "STOP"
+        stop = stop_reason()
+        if stop:
+            return stop
         if now - start >= USER_WAIT:
             return USER_BUSY
         time.sleep(0.05)
@@ -1288,10 +1315,10 @@ def same(a, b):
                 return False
     return True
 
-def settle(lo, hi, change, avoid):
+def settle(lo, hi, change, avoid, seen=False):
     t0 = time.monotonic()
     first = fingerprint()
-    prev, changed, stable = first, False, 0
+    prev, changed, stable = first, seen, 0
     while True:
         time.sleep(0.1)
         cur = fingerprint()
@@ -1609,6 +1636,186 @@ def keysym_of(ch):
     cp = ord(ch)
     return cp if 0x20 <= cp <= 0x7e or 0xa0 <= cp <= 0xff else 0x01000000 | cp
 
+# ---------- 后台模式（同 Windows 的 press、fill、pick） ----------
+# 在前台窗口的树里找类型一样、位置对得上（每边差 6 像素以内）的控件（AT-SPI 没有可靠的"这一点上是什么"：坐标要经 COORD 换算）。
+# 按钮、链接、菜单项、勾选框、下拉框做它的动作（click、press、activate……），空的输入框只给焦点；
+# 列表项、标签页、单选框只在网页里（往上有 DOCUMENT_WEB）做，程序自己的窗口照旧真点击（同 Windows）
+ITEMS = ("listitem", "treeitem", "dataitem", "tabitem", "radiobutton")
+
+def node_role(a, st):
+    r = a.get_role()
+    if r == R.TEXT:
+        return "document" if st.contains(S.MULTI_LINE) else "edit"
+    return ROLES.get(r)
+
+def find_node(test):
+    win = front_accessible()
+    if win is None or not COORD[3]:
+        return None
+    budget = {"nodes": 0, "until": time.monotonic() + 2}
+
+    def walk(a, depth, web):
+        if depth > 60 or budget["nodes"] > 4000 or time.monotonic() > budget["until"]:
+            return None
+        budget["nodes"] += 1
+        try:
+            st = a.get_state_set()
+            if not st.contains(S.SHOWING):
+                return None
+            r = a.get_role()
+            if test(a, st):
+                return (a, st, web)
+        except Exception:
+            return None
+        web = web or r == R.DOCUMENT_WEB
+        for c in children(a):
+            got = walk(c, depth + 1, web)
+            if got:
+                return got
+        return None
+
+    return walk(win, 0, False)
+
+def empty_editable(a, st):
+    try:
+        return st.contains(S.EDITABLE) and (st.contains(S.ENABLED) or st.contains(S.SENSITIVE)) and a.get_role() != R.PASSWORD_TEXT and text_of(a, 1) == ""
+    except Exception:
+        return False
+
+def do_named(a, prefer):
+    try:
+        names = [(Atspi.Action.get_action_name(a, k) or "").lower() for k in range(Atspi.Action.get_n_actions(a))]
+    except Exception:
+        return False
+    for p in prefer:
+        if p in names:
+            try:
+                return bool(Atspi.Action.do_action(a, names.index(p)))
+            except Exception:
+                return False
+    return False
+
+def ui_press(x, y, w, h, want, web):
+    if own(active_pid()):
+        return "OK -"
+
+    def same(a, st):
+        if node_role(a, st) != want:
+            return False
+        f = extents(a)
+        return bool(f) and all(abs(p - q) <= 6 for p, q in zip(f, (x, y, w, h)))
+
+    got = find_node(same)
+    if not got:
+        return "OK -"
+    a, st, inweb = got
+    if not st.contains(S.ENABLED) and not st.contains(S.SENSITIVE):
+        return "OK -"
+    if want in ITEMS and not (web or inweb):
+        return "OK -"
+    if want in ("edit", "document"):
+        if not empty_editable(a, st):
+            return "OK -"
+        try:
+            return "OK focus" if Atspi.Component.grab_focus(a) else "OK -"
+        except Exception:
+            return "OK -"
+    prefer = {"checkbox": ("toggle", "click", "press", "activate"), "combobox": ("press", "click", "activate")}.get(want, ("click", "press", "activate", "jump"))
+    if not do_named(a, prefer):
+        return "OK -"
+    return "OK " + {"checkbox": "toggle", "combobox": "expand"}.get(want, "select" if want in ITEMS else "invoke")
+
+# 网页里的下拉框里名字对得上的一项直接选上（先找一样的，不分大小写，再找名字里含有它、只有一个的），同 Windows 的 Pick。
+# 选项是下拉框下面的菜单项、列表项（Chrome 收起时也挂着），读不到时先做下拉框的动作展开；做选项的动作，不行再用父节点的 Selection 选它；
+# 没选成、选完还展开着就再做一次下拉框的动作收起。程序自己的窗口照旧点开再点
+OPTION_ROLES = (R.MENU_ITEM, R.LIST_ITEM, R.CHECK_MENU_ITEM, R.RADIO_MENU_ITEM)
+TOGGLE = ("press", "click", "activate", "expand or contract")
+
+def option_nodes(a, depth=0):
+    if depth > 4:
+        return []
+    out = []
+    for c in children(a):
+        try:
+            r = c.get_role()
+        except Exception:
+            continue
+        out += [(c, a)] if r in OPTION_ROLES else option_nodes(c, depth + 1)
+    return out
+
+def ui_pick(x, y, w, h, want, web, option):
+    if own(active_pid()):
+        return "OK -"
+
+    def same(a, st):
+        if node_role(a, st) != want:
+            return False
+        f = extents(a)
+        return bool(f) and all(abs(p - q) <= 6 for p, q in zip(f, (x, y, w, h)))
+
+    got = find_node(same)
+    if not got:
+        return "OK -"
+    a, st, inweb = got
+    if not (web or inweb) or (not st.contains(S.ENABLED) and not st.contains(S.SENSITIVE)):
+        return "OK -"
+    items = option_nodes(a)
+    opened = False
+    if not items and do_named(a, TOGGLE):
+        opened = True
+        time.sleep(0.2)
+        items = option_nodes(a)
+
+    def expanded():
+        try:
+            return a.get_state_set().contains(S.EXPANDED)
+        except Exception:
+            return False
+
+    want_name = option.strip().lower()
+    best, parts = None, []
+    for it in items:
+        try:
+            n = (it[0].get_name() or "").strip().lower()
+        except Exception:
+            continue
+        if n == want_name:
+            best = it
+            break
+        if n and want_name in n:
+            parts.append(it)
+    if best is None and len(parts) == 1:
+        best = parts[0]
+    done = False
+    if best:
+        node, parent = best
+        done = do_named(node, ("click", "press", "activate", "select"))
+        if not done:
+            try:
+                done = bool(Atspi.Selection.select_child(parent, node.get_index_in_parent()))
+            except Exception:
+                done = False
+    if (opened and not done) or (done and expanded()):
+        do_named(a, TOGGLE)
+    if not done:
+        return "OK -"
+    try:
+        name = best[0].get_name() or option
+    except Exception:
+        name = option
+    return "OK " + b64(name)
+
+def ui_fill(text):
+    if "\n" in text or "\t" in text or own(active_pid()):
+        return "OK 0"
+    got = find_node(lambda a, st: st.contains(S.FOCUSED) and st.contains(S.EDITABLE))
+    if not got or not empty_editable(got[0], got[1]):
+        return "OK 0"
+    try:
+        return "OK 1" if Atspi.EditableText.set_text_contents(got[0], text) else "OK 0"
+    except Exception:
+        return "OK 0"
+
 def run(line):
     new_command()
     a = line.split(" ")
@@ -1623,16 +1830,28 @@ def run(line):
         r = active_rect()
         return "OK %d %d %d %d" % (r[0], r[1], r[0] + r[2], r[1] + r[3]) if r else "OK"
     if a[0] == "settle":
-        return settle(i(1), i(2), len(a) > 3 and a[3] == "1", i(4))
+        return settle(i(1), i(2), len(a) > 3 and a[3] in ("1", "2"), i(4), len(a) > 3 and a[3] == "2")
     if a[0] == "fg":
         return "OK %d" % active()
     if a[0] == "title":
         return "OK " + b64(title(), 512)
     if a[0] == "idle":
         return idle()
-    # 急停：鼠标在它所在显示器的左上角（Wayland 上还有：用户在桌面的共享屏幕图标里停止了共享）
-    if stopped():
-        return "STOP"
+    # 交下一个任务时清掉双击 Esc 记下的停
+    if a[0] == "resume":
+        MON["esc_stop"] = False
+        return "OK"
+    # 急停：双击过 Esc，或者鼠标在它所在显示器的左上角（Wayland 上还有：用户在桌面的共享屏幕图标里停止了共享）
+    stop = stop_reason()
+    if stop:
+        return stop
+    # 后台模式：不动真键鼠，不等用户停手（上面查过急停）
+    if a[0] == "press":
+        return ui_press(i(1), i(2), i(3), i(4), a[5] if len(a) > 5 else "", len(a) > 6 and a[6] == "1")
+    if a[0] == "fill":
+        return ui_fill(base64.b64decode(a[1]).decode("utf-8").replace("\r", ""))
+    if a[0] == "pick":
+        return ui_pick(i(1), i(2), i(3), i(4), a[5], a[6] == "1", base64.b64decode(a[7]).decode("utf-8"))
     # 键鼠动作：用户正在用电脑时先等他停手（scrollto 不动鼠标，也等：同 Windows）
     if a[0] in ("click", "move", "drag", "scroll", "scrollto", "type", "key"):
         busy = wait_for_user()
@@ -1798,6 +2017,8 @@ export function linuxDriver(ownPid = process.pid): Driver {
     texts: true,
     window: true,
     idle: true,
+    esc: true,
+    uia: true,
     async start() {
       if (onWayland) installGnomeExtension();
       return spawn("python3", ["-u", "-c", onWayland ? WAYLAND_SOURCE : LINUX_SOURCE], {

@@ -5,6 +5,7 @@
 // 截到的图和点击的位置对不上。多显示器时截前台窗口所在的那块（C# 的 ActiveMonitor），坐标按整个虚拟桌面算。
 //
 // 急停：每个键鼠动作之前看鼠标是不是在（它所在显示器的）左上角，是的话不执行，回 STOP（用户把鼠标甩到角上就能让它停）。
+// 用户双击了 Esc（低级键盘钩子认，见 driver.ts 的 ESC_TWICE_MS）也停，回 STOP esc，一直停到 resume。
 //
 // 等用户停手（C# 的 WaitForUser）：键鼠动作之前，用户最近 0.5 s 里动过鼠标或键盘就等，最多 5 s，还在动就不做这一步，
 // 回 ERR 说明。用户的输入由一个低级键鼠钩子（WH_KEYBOARD_LL、WH_MOUSE_LL，单独的线程）记下，程序注入的（jade 自己的
@@ -24,7 +25,7 @@ import { spawn } from "node:child_process";
 import { rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { helperDriver, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
+import { ESC_TWICE_MS, helperDriver, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
 
 /** 辅助进程的 C#：导出给测试 */
 export const CSHARP = String.raw`
@@ -813,16 +814,43 @@ public static class JadeComputer {
     return gi.hwndCaret.ToInt64() + "," + p.X + "," + p.Y + "," + (gi.rcCaret.Bottom - gi.rcCaret.Top);
   }
   // off：不再比（这一步看完了），settle 不用每次多截一张
+  // 同一个窗口（句柄和位置大小都没变）NOISE_REUSE_MS 以内再记 baseline 时，自己会动的格子用上次算的，只看一次、不再等 NOISE_MS：
+  // 每次点、按键、打字之前原来都要两次 Exact 加 120 ms，约 200 ms（2026-12-16 的计时：merge 一次运行约 30 s）。
+  // 用旧的不会把变了的说成没变以外的错：新出现的动画会被当成"变了"，只是少等一会儿、少一句"没变"；光标的格子每次现算
+  const int NOISE_REUSE_MS = 10000;
+  static long noiseHwnd;
+  static byte[] noiseRect;
+  static bool[] noiseCache;
+  static long noiseAt = long.MinValue / 2;
+  static bool SameBytes(byte[] a, byte[] b) {
+    if (a == null || b == null || a.Length != b.Length) return false;
+    for (int k = 0; k < a.Length; k++) if (a[k] != b[k]) return false;
+    return true;
+  }
   static string Baseline(bool off) {
     baseFp = null;
     if (off) return "OK";
+    long h0 = GetForegroundWindow().ToInt64();
     var a = Exact();
-    Thread.Sleep(NOISE_MS);
-    var b = Exact();
-    for (int k = EX_W * EX_H; k < a.Length; k++) if (a[k] != b[k]) return "OK";
-    var noise = new bool[EX_W * EX_H];
+    var rect = new byte[16];
+    Array.Copy(a, EX_W * EX_H, rect, 0, 16);
+    long now0 = userClock.ElapsedMilliseconds;
+    bool[] noise;
     int n = 0;
-    for (int k = 0; k < EX_W * EX_H; k++) if (noise[k] = Math.Abs(a[k] - b[k]) >= EX_DIFF) n++;
+    var b = a;
+    if (h0 != 0 && h0 == noiseHwnd && now0 - noiseAt < NOISE_REUSE_MS && SameBytes(rect, noiseRect)) {
+      // 上次太吵（全屏视频）没记 baseline：这次也不记
+      if (noiseCache == null) return "OK";
+      noise = (bool[])noiseCache.Clone();
+    } else {
+      Thread.Sleep(NOISE_MS);
+      b = Exact();
+      for (int k = EX_W * EX_H; k < a.Length; k++) if (a[k] != b[k]) return "OK";
+      noise = new bool[EX_W * EX_H];
+      for (int k = 0; k < EX_W * EX_H; k++) if (noise[k] = Math.Abs(a[k] - b[k]) >= EX_DIFF) n++;
+      noiseHwnd = h0; noiseRect = rect; noiseAt = now0;
+      noiseCache = n > NOISE_MAX * EX_W * EX_H ? null : (bool[])noise.Clone();
+    }
     // 闪烁的光标：两次看可能正好都亮着，不算 noise，之后一灭就成了"变了"（编辑器、输入框里永远说变了）。系统知道光标在哪就把那几格也算 noise
     uint pid;
     var gi = new GUITHREADINFO { cbSize = Marshal.SizeOf(typeof(GUITHREADINFO)) };
@@ -900,6 +928,135 @@ public static class JadeComputer {
     } catch (Exception) {}
     return "OK " + (active ? "a" : "-") + " " + B64(app) + " " + B64(title) + " " + role + " " + B64(name);
   }
+  // 后台模式（tool.ts 的 background）：按编号的一步改调控件自己的接口，不挪真鼠标、不等用户停手。
+  // 在列表里那个控件的中心往上找类型一样、位置对得上（每边差 MATCH_PX 以内）的控件；对不上、没有合适的接口时回 "OK -"，tool.ts 照旧真点击
+  const int MATCH_PX = 6;
+  // Invoke 打开模态对话框的 Win32 按钮要等对话框关掉才返回：最多等这么久就当做了
+  const int PRESS_MS = 1500;
+  static AutomationElement Match(int x, int y, int w, int h, string role) {
+    if (Own(RootAt(x + w / 2, y + h / 2))) return null;
+    AutomationElement e;
+    try { e = AutomationElement.FromPoint(new System.Windows.Point(x + w / 2.0, y + h / 2.0)); } catch (Exception) { return null; }
+    var walker = TreeWalker.ControlViewWalker;
+    for (int k = 0; e != null && k < 6; k++) {
+      try {
+        string r = e.Current.ControlType.ProgrammaticName.Substring(12).ToLowerInvariant();
+        var b = e.Current.BoundingRectangle;
+        if (r == role && !b.IsEmpty && Math.Abs(b.X - x) <= MATCH_PX && Math.Abs(b.Y - y) <= MATCH_PX && Math.Abs(b.Width - w) <= MATCH_PX && Math.Abs(b.Height - h) <= MATCH_PX) return e;
+        e = walker.GetParent(e);
+      } catch (Exception) { return null; }
+    }
+    return null;
+  }
+  // 在另一个线程上做，最多等 PRESS_MS：回 null 是做完了（或者还在等对话框），否则是出错的说法
+  static string Within(Action f) {
+    string err = null;
+    var t = new Thread(() => { try { f(); } catch (Exception ex) { err = ex.GetType().Name + ": " + ex.Message; } });
+    t.IsBackground = true;
+    t.Start();
+    if (!t.Join(PRESS_MS)) return null;
+    return err;
+  }
+  // 在网页里：往上有网址是 http、file 的 document（Chrome、Edge 的网页）。列表里没标 web（没接上扩展）时自己查
+  static bool InWeb(AutomationElement e) {
+    var walker = TreeWalker.ControlViewWalker;
+    try {
+      for (var p = walker.GetParent(e); p != null; p = walker.GetParent(p)) {
+        if (p.Current.ControlType != ControlType.Document) continue;
+        var v = PatternOf(p, ValuePattern.Pattern) as ValuePattern;
+        string u = v == null ? null : v.Current.Value;
+        if (u != null && (u.StartsWith("http") || u.StartsWith("file:"))) return true;
+      }
+    } catch (Exception) {}
+    return false;
+  }
+  static object PatternOf(AutomationElement e, AutomationPattern p) {
+    object o;
+    return e.TryGetCurrentPattern(p, out o) ? o : null;
+  }
+  // 空的、能改的输入框（不是密码框）
+  static bool EmptyEditable(AutomationElement e) {
+    try {
+      if (e.Current.IsPassword || !e.Current.IsEnabled) return false;
+      var v = PatternOf(e, ValuePattern.Pattern) as ValuePattern;
+      return v != null && !v.Current.IsReadOnly && string.IsNullOrEmpty(v.Current.Value);
+    } catch (Exception) { return false; }
+  }
+  // 点一下：勾选框切换；下拉框展开；空输入框只给键盘焦点（有字的照旧真点击：光标要落在点的地方）；按钮、链接、菜单项 Invoke。
+  // 列表项、标签页、单选框：网页里（web）用 SelectionItem 选中（Chrome 当成点击），没有 SelectionItem 的（带 onclick 的列表项）Invoke；
+  // 程序自己的窗口里照旧真点击：Win32 的列表框、标签页被这样选中时不发通知，看着选中了程序却不知道（WinForms 的 ListBox 实测如此），
+  // 资源管理器的文件行 Invoke 是打开
+  static string Press(int x, int y, int w, int h, string role, bool web) {
+    var e = Match(x, y, w, h, role);
+    if (e == null) return "OK -";
+    string how = null;
+    Action act = null;
+    object p;
+    bool item = role == "listitem" || role == "treeitem" || role == "dataitem" || role == "tabitem" || role == "radiobutton";
+    try {
+      if (!e.Current.IsEnabled) return "OK -";
+      if (item && (p = PatternOf(e, SelectionItemPattern.Pattern)) != null) {
+        if (!web && !InWeb(e)) return "OK -";
+        var s = (SelectionItemPattern)p; how = "select"; act = () => s.Select();
+      }
+      else if (role == "checkbox" && (p = PatternOf(e, TogglePattern.Pattern)) != null) { var s = (TogglePattern)p; how = "toggle"; act = () => s.Toggle(); }
+      else if (role == "combobox" && (p = PatternOf(e, ExpandCollapsePattern.Pattern)) != null) { var s = (ExpandCollapsePattern)p; how = "expand"; act = () => s.Expand(); }
+      else if (role == "edit" || role == "document") { if (EmptyEditable(e) && e.Current.IsKeyboardFocusable) { var s = e; how = "focus"; act = () => s.SetFocus(); } }
+      else if ((role == "button" || role == "splitbutton" || role == "hyperlink" || role == "menuitem" || item) && (p = PatternOf(e, InvokePattern.Pattern)) != null) { var s = (InvokePattern)p; how = "invoke"; act = () => s.Invoke(); }
+      else if (role == "button" && (p = PatternOf(e, TogglePattern.Pattern)) != null) { var s = (TogglePattern)p; how = "toggle"; act = () => s.Toggle(); }
+      else if (role == "menuitem" && (p = PatternOf(e, ExpandCollapsePattern.Pattern)) != null) { var s = (ExpandCollapsePattern)p; how = "expand"; act = () => s.Expand(); }
+    } catch (Exception) { return "OK -"; }
+    if (act == null) return "OK -";
+    return Within(act) == null ? "OK " + how : "OK -";
+  }
+  // 打字：键盘焦点在前台窗口里一个空的、能改的输入框时直接设值。有换行、制表符的照旧真键盘（回车要发送、跳到下一格）
+  static string Fill(string text) {
+    if (text.IndexOf('\n') >= 0 || text.IndexOf('\t') >= 0) return "OK 0";
+    IntPtr fg = GetForegroundWindow();
+    if (fg == IntPtr.Zero || Own(fg)) return "OK 0";
+    try {
+      var e = AutomationElement.FocusedElement;
+      if (e == null || e.Current.ProcessId != (int)PidOf(fg) || !EmptyEditable(e)) return "OK 0";
+      var v = (ValuePattern)PatternOf(e, ValuePattern.Pattern);
+      return Within(() => v.SetValue(text)) == null ? "OK 1" : "OK 0";
+    } catch (Exception) { return "OK 0"; }
+  }
+  // 网页里的下拉框里名字对得上的一项直接选上（先找一样的，不分大小写，再找名字里含有它、只有一个的）；收起时读不到选项就先展开，没选成再收起。
+  // 程序自己的窗口照旧点开再点：Win32 的下拉框被这样选中时不发通知
+  static string Pick(int x, int y, int w, int h, string role, bool web, string option) {
+    var e = Match(x, y, w, h, role);
+    if (e == null || !(web || InWeb(e))) return "OK -";
+    try {
+      var ec = PatternOf(e, ExpandCollapsePattern.Pattern) as ExpandCollapsePattern;
+      var cond = new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem), new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataItem));
+      var items = e.FindAll(TreeScope.Descendants, cond);
+      bool opened = false;
+      if (items.Count == 0 && ec != null) {
+        Within(() => ec.Expand());
+        opened = true;
+        Thread.Sleep(200);
+        items = e.FindAll(TreeScope.Descendants, cond);
+      }
+      string want = option.Trim().ToLowerInvariant();
+      AutomationElement best = null, part = null;
+      int parts = 0;
+      foreach (AutomationElement i in items) {
+        string n = (i.Current.Name ?? "").Trim().ToLowerInvariant();
+        if (n == want) { best = i; break; }
+        if (n.Length > 0 && n.Contains(want)) { part = i; parts++; }
+      }
+      if (best == null && parts == 1) best = part;
+      var sel = best == null ? null : PatternOf(best, SelectionItemPattern.Pattern) as SelectionItemPattern;
+      if (sel == null || Within(() => sel.Select()) != null) {
+        if (opened) Within(() => ec.Collapse());
+        return "OK -";
+      }
+      if (ec != null) Within(() => { if (ec.Current.ExpandCollapseState == ExpandCollapseState.Expanded) ec.Collapse(); });
+      return "OK " + B64(best.Current.Name ?? option);
+    } catch (Exception) { return "OK -"; }
+  }
+
   // 至少等 min 毫秒，之后每 STEP 毫秒看一次前台窗口，连续两次一样就返回；最多等 max。
   // change 为 1 时要先看到和开始时不一样，再停下来才算：等的东西（新窗口、网页）还没出现时屏幕也是静止的。
   // 回复 "OK 用了多少毫秒 停下来了(1|0) 变过(1|0)"
@@ -908,7 +1065,8 @@ public static class JadeComputer {
   // 而且连续 CHANGE_STABLE 次一样才算。原来只看画面：按 enter 打开应用时，开始菜单一关、回到原来的窗口，
   // 画面就"变过又停下"，应用还没出来就往下走，后面打的字进了原来的窗口（VS Code）；资源管理器画出来以后还要一会儿才接得住键盘
   const int CHANGE_STABLE = 5;
-  static string Settle(int min, int max, bool change, long avoid) {
+  // seen（settle 的第三项是 2）：等的变化已经有了（新窗口在步骤里就出来了、画面已经变过），只等它连续 CHANGE_STABLE 次一样
+  static string Settle(int min, int max, bool change, long avoid, bool seen) {
     var t = System.Diagnostics.Stopwatch.StartNew();
     // baseline 留着，直到下一次 baseline 命令：一步之后可能等两回（第一回没变时再多等一会儿），两回都和它比
     byte[] bse = baseFp;
@@ -916,7 +1074,7 @@ public static class JadeComputer {
     string bc = baseCaret;
     bool since = bse != null && (Differs(bse, Exact(), bn) || Caret() != bc);
     byte[] first = Fingerprint(), prev = first;
-    bool changed = false;
+    bool changed = seen;
     int same = 0;
     while (true) {
       Thread.Sleep(STEP);
@@ -1742,7 +1900,7 @@ public static class JadeComputer {
     return sb.ToString();
   }
 
-  // 换到前台：Windows 只让前台进程换前台窗口，先挂到前台窗口的线程上（AttachThreadInput）；还不行就按一下 alt（最近一次输入是本进程的）再试
+  // 换到前台：Windows 只让前台进程换前台窗口，先挂到前台窗口的线程上（AttachThreadInput）；还不行就按一下 shift（最近一次输入是本进程的）再试
   static string Activate(long id) {
     IntPtr h = new IntPtr(id);
     if (!IsWindow(h)) return "ERR that window is no longer open: list the windows again";
@@ -1751,7 +1909,8 @@ public static class JadeComputer {
     if (!IsWindowVisible(h)) { ShowWindow(h, 5); if (!IsWindowVisible(h)) ShowWindow(h, 5); }
     if (IsIconic(h)) { ShowWindow(h, 9); if (IsIconic(h)) ShowWindow(h, 9); }
     for (int attempt = 0; attempt < 2 && GetForegroundWindow() != h; attempt++) {
-      if (attempt == 1) Send(Key(0x12, 0, 0), Key(0x12, 0, 2));
+      // shift 不用 alt：alt 松开时要是已经落到换上来的窗口里，Chrome 把焦点给菜单按钮，之后的方向键打开菜单
+      if (attempt == 1) Send(Key(0x10, 0, 0), Key(0x10, 0, 2));
       IntPtr fg = GetForegroundWindow();
       uint pid;
       uint other = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, out pid), me = GetCurrentThreadId();
@@ -1788,10 +1947,31 @@ public static class JadeComputer {
   // 这几个值和下面两句话在 driver.ts（三个平台一样）
   const int USER_QUIET_MS = ${USER_QUIET_MS};
   const int USER_WAIT_MS = ${USER_WAIT_MS};
+  // 双击 Esc：用户上一次按下 Esc 的时刻、Esc 现在是不是按着（按住不放时钩子收到一串自动重复的按下，只算第一下；只在钩子线程上碰），
+  // 停了没有（1：之后的键鼠命令回 STOP esc，resume 清掉）
+  const int ESC_TWICE_MS = ${ESC_TWICE_MS};
+  static long lastEsc = long.MinValue / 2;
+  static bool escHeld;
+  static long escStop;
   static IntPtr KeyHook(int code, IntPtr w, IntPtr l) {
-    // KBDLLHOOKSTRUCT.flags 在偏移 8：LLKHF_INJECTED 0x10
+    // KBDLLHOOKSTRUCT.vkCode 在偏移 0，flags 在偏移 8：LLKHF_INJECTED 0x10
     if (code >= 0) Interlocked.Exchange(ref lastHook, userClock.ElapsedMilliseconds);
-    if (code >= 0 && (Marshal.ReadInt32(l, 8) & 0x10) == 0) Interlocked.Exchange(ref lastUser, userClock.ElapsedMilliseconds);
+    if (code >= 0 && (Marshal.ReadInt32(l, 8) & 0x10) == 0) {
+      long now = userClock.ElapsedMilliseconds;
+      Interlocked.Exchange(ref lastUser, now);
+      // 0x1b：VK_ESCAPE；w：0x100、0x104 按下，0x101、0x105 松开
+      if (Marshal.ReadInt32(l, 0) == 0x1b) {
+        long msg = w.ToInt64();
+        if (msg == 0x101 || msg == 0x105) escHeld = false;
+        else if ((msg == 0x100 || msg == 0x104) && !escHeld) {
+          escHeld = true;
+          if (now - Interlocked.Read(ref lastEsc) <= ESC_TWICE_MS) {
+            Interlocked.Exchange(ref escStop, 1);
+            Interlocked.Exchange(ref lastEsc, long.MinValue / 2);
+          } else Interlocked.Exchange(ref lastEsc, now);
+        }
+      }
+    }
     return CallNextHookEx(IntPtr.Zero, code, w, l);
   }
   static IntPtr MouseHook(int code, IntPtr w, IntPtr l) {
@@ -1830,6 +2010,11 @@ public static class JadeComputer {
     var cm = MonitorRect(MonitorFromPoint(p, 1));
     return p.X <= cm.Left + 2 && p.Y <= cm.Top + 2;
   }
+  // 急停：双击过 Esc 回 STOP esc，鼠标在左上角回 STOP，都不是时 null
+  static string Stopped() {
+    if (Interlocked.Read(ref escStop) != 0) return "STOP esc";
+    return AtCorner() ? "STOP" : null;
+  }
   // 用户最后一次动键鼠的时刻。两个钩子都在时按钩子记的；没装上（SetWindowsHookEx 失败）或被 Windows 摘掉时退回 GetLastInputInfo：
   // 它也算注入的输入，分不出别的程序注入的，只能把 jade 自己注入之后一小会儿里的去掉；jade 正连着注入（打字）时也看不出用户的输入
   static long LastUser() {
@@ -1851,7 +2036,8 @@ public static class JadeComputer {
     while (true) {
       long now = userClock.ElapsedMilliseconds;
       if (now - LastUser() >= USER_QUIET_MS) return null;
-      if (AtCorner()) return "STOP";
+      string stop = Stopped();
+      if (stop != null) return stop;
       if (now - start >= USER_WAIT_MS) return "ERR ${USER_BUSY}";
       Thread.Sleep(50);
     }
@@ -1884,7 +2070,7 @@ public static class JadeComputer {
     if (a[0] == "elements") return Elements(int.Parse(a[1]), a.Length > 2 && a[2] == "1");
     if (a[0] == "texts") return Texts(int.Parse(a[1]));
     if (a[0] == "page") return Page(int.Parse(a[1]));
-    if (a[0] == "settle") return Settle(int.Parse(a[1]), int.Parse(a[2]), a.Length > 3 && a[3] == "1", a.Length > 4 ? long.Parse(a[4]) : 0);
+    if (a[0] == "settle") return Settle(int.Parse(a[1]), int.Parse(a[2]), a.Length > 3 && (a[3] == "1" || a[3] == "2"), a.Length > 4 ? long.Parse(a[4]) : 0, a.Length > 3 && a[3] == "2");
     if (a[0] == "fg") return "OK " + GetForegroundWindow().ToInt64();
     if (a[0] == "crops") return Sheets(a.Length > 1 ? a[1] : "");
     // 前台窗口看得见的范围：DWMWA_EXTENDED_FRAME_BOUNDS（9）不含四周看不见的拖动边框，取不到时用 GetWindowRect
@@ -1894,7 +2080,7 @@ public static class JadeComputer {
       if (h == IntPtr.Zero) return "OK";
       if (IsWindowVisible(h) && !Own(h)) Seen(h);
       if (DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RECT))) != 0 && !GetWindowRect(h, out r)) return "OK";
-      return "OK " + r.Left + " " + r.Top + " " + r.Right + " " + r.Bottom + (Showing(h, true) ? "" : " h");
+      return "OK " + r.Left + " " + r.Top + " " + r.Right + " " + r.Bottom + (Showing(h, true) ? "" : " h") + (Own(h) ? " o" : "");
     }
     if (a[0] == "windows") return Windows();
     // 松开按住的键：不看急停（急停时更要松开），也不看前台是谁（按住时换了前台窗口，也要松开）
@@ -1908,12 +2094,11 @@ public static class JadeComputer {
       GetWindowText(GetForegroundWindow(), t, t.Capacity);
       return "OK " + B64(t.ToString());
     }
-    POINT p;
-    // 急停：鼠标在它所在显示器的左上角
-    if (GetCursorPos(out p)) {
-      var cm = MonitorRect(MonitorFromPoint(p, 1));
-      if (p.X <= cm.Left + 2 && p.Y <= cm.Top + 2) return "STOP";
-    }
+    // 交下一个任务时清掉双击 Esc 记下的停
+    if (a[0] == "resume") { Interlocked.Exchange(ref escStop, 0); return "OK"; }
+    // 急停：双击过 Esc，或者鼠标在它所在显示器的左上角
+    string stopped = Stopped();
+    if (stopped != null) return stopped;
     // 键鼠动作：用户正在用电脑时先等他停手。reveal 只有退回滚轮时才动鼠标，在 Reveal 里等
     if (a[0] == "activate" || a[0] == "click" || a[0] == "move" || a[0] == "drag" || a[0] == "scroll" || a[0] == "type" || a[0] == "key" || a[0] == "keydown" || a[0] == "scrollto") {
       string busy = WaitForUser();
@@ -1922,6 +2107,10 @@ public static class JadeComputer {
     switch (a[0]) {
       // 只查急停（上面已经查过了）：tool.ts 在 wait、sleep、按住键的时候每隔一会儿发一次
       case "check": return "OK";
+      // 后台模式：不动真键鼠，不等用户停手（上面查过急停）
+      case "press": return Press(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), a[5], a[6] == "1");
+      case "fill": return Fill(Encoding.UTF8.GetString(Convert.FromBase64String(a[1])).Replace("\r", ""));
+      case "pick": return Pick(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), a[5], a[6] == "1", Encoding.UTF8.GetString(Convert.FromBase64String(a[7])));
       case "activate": return Activate(long.Parse(a[1]));
       case "click": {
         if (Own(RootAt(int.Parse(a[1]), int.Parse(a[2])))) return OWN_POINT;
@@ -2012,6 +2201,8 @@ public static class JadeComputer {
             k++;
           }
         }
+        // 打字途中双击了 Esc：说是急停，不是"用户在用电脑"
+        if (user && Interlocked.Read(ref escStop) != 0) return "STOP esc";
         if (user) return string.Format(USER_TYPED, k, text.Length);
         if (changed != null)
           return "ERR the active window changed after " + k + " of " + text.Length + " characters, so the rest was not typed: look at the screen, click the field again and type what is missing";
@@ -2179,6 +2370,8 @@ export function windowsDriver(): Driver {
     hold: true,
     check: true,
     idle: true,
+    esc: true,
+    uia: true,
     async start() {
       const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64");
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {

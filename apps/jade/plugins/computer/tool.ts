@@ -17,10 +17,11 @@ import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Block, Message, Tool, ToolResult } from "uncarved";
-import { StoppedError, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
+import { StoppedError, stoppedText, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 import { HINTS, type Platform } from "./platform.ts";
 import type { Heard, Speech } from "./speech.ts";
 import { MAX_LOG_CHARS, scriptRunner, type ScriptHost, type ScriptResult } from "./script.ts";
+import { Clock, timedDriver, type Timing } from "./timing.ts";
 
 /** 截图的长边。越大越费 token，模型也不会因此点得更准 */
 const MAX_SIDE = 1280;
@@ -57,9 +58,11 @@ const WATCH_SILENT = 0.01;
 /**
  * 每个动作之后等前台窗口不再变化，再做下一个或截图：至少 SETTLE_MIN_MS（有的界面过一会儿才开始变），最多 SETTLE_MAX_MS。
  * 原来固定等 500 ms：一串九次点击光等就是 4.5 s，网页加载超过 500 ms 时截到的又是旧的。
- * 上限不放太大：一直在动的窗口（视频、动画多的游戏）每一步都要等满
+ * 上限不放太大：一直在动的窗口（视频、动画多的游戏）每一步都要等满。
+ * 下限 300 → 200 ms（2026-12-16，5.7 第 1b 项）：每步之后等画面停下是工具里最大的一段（merge 每步约 450 ms）；
+ * 过了 200 ms 才开始变的慢界面，点击、按键、打字之后还有 NO_CHANGE_MS 那一回兜着（画面一点没变就再等，变了就停）
  */
-const SETTLE_MIN_MS = 300;
+const SETTLE_MIN_MS = 200;
 const SETTLE_MAX_MS = 1500;
 /**
  * 点击、按键、打字之后画面一点没变时再多等这么久：网页、游戏的服务器慢，过一会儿才有反应。还是没变就告诉模型
@@ -68,7 +71,17 @@ const SETTLE_MAX_MS = 1500;
 const NO_CHANGE_MS = 1000;
 /** 做完以后要看画面变没变的动作 */
 const WATCHED = new Set(["click", "drag", "key", "type"]);
+/**
+ * 同一步（参数一样）连着做了这么多次、每次画面都没变，下一次就不做（借鉴 DeskDive 的 REPEAT_ACTION_LIMIT）：
+ * ds-branch-full 的 scroll 里模型反复按 End 核对有没有滚到底，每次没变还多等约 1 s，一次运行合计 31 s。
+ * 只数画面没变的：游戏里连着按同一个方向键、每次都动了的不算
+ */
+export const REPEAT_LIMIT = 3;
 const MAX_WAIT_MS = 10_000;
+/** 后台模式做的步骤在结果里注明 */
+const VIA = "via UI Automation";
+/** 后台模式点输入框只给了键盘焦点：结果以它结尾 */
+const FOCUSED = `(${VIA}: focus)`;
 const MAX_STEPS = 20;
 /** 长按最多按住这么久 */
 const MAX_HOLD_MS = 5000;
@@ -261,6 +274,11 @@ export interface ComputerOptions {
   /** 在点击之后的截图上画红圈，标出点在了哪里（驱动有 marks 时）；默认画 */
   ring?: boolean;
   /**
+   * 后台模式（配置 background: true）：按编号的点击、空输入框里打字、select 改调控件自己的接口（驱动的 press、fill、pick），
+   * 不挪真鼠标、不等用户停手；没有合适接口的照旧真键鼠。默认关
+   */
+  background?: boolean;
+  /**
    * watch 时听声音（index.ts 用 speech.ts）：ready 为 true 时同时录电脑正在放的声音，录完交给 transcribe 转成文字；
    * 为 false（还没下载转写程序）时不录，报告里告诉模型用户可以用 /computer speech 装上。没有时不提声音
    */
@@ -316,10 +334,10 @@ interface Op {
   /** 换了前台窗口：之后不再按旧列表的编号点 */
   switches?: boolean;
   /**
-   * start：这次调用开始时的前台窗口（wait 只认它以外的新窗口）；at 的 probe：查这一点上是什么（点击、拖动的起点），之后的截图上画红圈标出来；
-   * held：按住没松开的键（key_down 加、key_up 减）
+   * start：这串步骤（上一个 wait 之后）开始时的前台窗口（wait 只认它以外的新窗口）；at 的 probe：查这一点上是什么（点击、拖动的起点），之后的截图上画红圈标出来；
+   * held：按住没松开的键（key_down 加、key_up 减）；seen（wait）：等的变化在前面的步骤里已经有了（见 waitSeen）；background：后台模式
    */
-  run: (d: Driver, at: (s: Step, probe?: boolean) => Promise<Point>, signal: AbortSignal, start: number | undefined, held: Set<string>) => Promise<string>;
+  run: (d: Driver, at: (s: Step, probe?: boolean) => Promise<Point>, signal: AbortSignal, start: number | undefined, held: Set<string>, seen?: Seen, background?: boolean) => Promise<string>;
 }
 
 /** 一步没做成，但屏幕可能已经变了（下拉框开着）：后面的步骤不做，照样截图交回 */
@@ -388,12 +406,14 @@ interface Point {
   label: string;
   /** 列表里这一点上的控件类型（按编号的那个，按坐标时落在的那个） */
   role?: string;
+  /** 后台模式下按编号的（不是 OCR 的行）：那个控件现在的位置和类型，给驱动的 press、pick */
+  uia?: Rect & { role: string; web?: boolean };
 }
 
 /** 最近一次截图，连同那时前台窗口的标题和控件 */
 /** ocr：列表里有从屏幕上读的字，system 是系统的 OCR 读的，model 是模型看图读的 */
 /** labeled：编号画在了截图上 */
-export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect & { hidden?: true }; labeled?: true; full?: true };
+export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect & { hidden?: true; own?: true }; labeled?: true; full?: true };
 
 /**
  * 前台窗口在截图里的范围（截图坐标，裁到截图以内）；窗口差不多铺满截图（最大化，只空出任务栏）或者不知道时 undefined。
@@ -411,11 +431,20 @@ export function windowInShot(l: Pick<Look, "window" | "width" | "height" | "shot
 
 /** 列表开头一句：窗口只占截图的这一块 */
 export function windowNote(l: Look): string | undefined {
+  if (l.window?.own) return OWN_NOTE;
   // 前台窗口画面上没有了（藏到了托盘、透明、被挡住）：截图上是别的窗口和桌面，列表里它的控件点下去点的是别的东西
   if (l.window?.hidden) return HIDDEN_NOTE;
   const r = windowInShot(l);
   return r && `The active window covers only (${r.x1}, ${r.y1})–(${r.x2}, ${r.y2}) of the screenshot; points outside that are on other windows.`;
 }
+
+/**
+ * 前台是 jade 自己的窗口（跑 jade 的终端、编辑器）：它的控件和文字不读、不请模型读（2026-12-16 的计时里，交任务时读终端的字
+ * 平均要 36–44 s，常常读满读字的超时），点它、在里面打字本来也被拒。告诉模型先换到任务要的窗口
+ */
+export const OWN_NOTE =
+  "The active window is the terminal or editor that jade itself runs in: its controls and text are not read, and clicking or typing in it is refused. " +
+  "Switch to the window the task needs first: a window step with a number from the open windows list, or open the app.";
 
 export const HIDDEN_NOTE =
   "The active window does not show on screen (the program may have hidden itself, for example to the notification area, or something covers it): " +
@@ -719,6 +748,11 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
         needsPoint: true,
         run: async (d, at, signal) => {
           const p = await at(s, true);
+          // 后台模式：单击改调控件自己的接口，没有合适的接口时照旧真点击
+          if (p.uia && button === "left" && clicks === 1 && !hold && d.press) {
+            const how = await d.press(p.uia, signal);
+            if (how) return `clicked ${button} ${p.label} (${VIA}: ${how})`;
+          }
           await d.click(p.x, p.y, button, clicks, signal, hold);
           return hold ? `held ${button} for ${hold} ms ${p.label}` : `clicked ${button}${clicks > 1 ? ` x${clicks}` : ""} ${p.label}`;
         },
@@ -760,6 +794,8 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
             if (chose.error) throw new StepFailed(chose.error);
             return `selected ${JSON.stringify((chose.name ?? option).trim().slice(0, 60))} ${p.label}`;
           }
+          const picked = p.uia && d.pick ? await d.pick(p.uia, option, signal) : undefined;
+          if (picked !== undefined) return `selected ${JSON.stringify(picked.trim().slice(0, 60))} ${p.label} (${VIA})`;
           await d.click(p.x, p.y, "left", 1, signal);
           await settle(d, SETTLE_MIN_MS, SETTLE_MAX_MS, false, signal);
           const found = findOption(await d.elements(MAX_ELEMENTS, signal), option);
@@ -833,7 +869,8 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
       if (typeof text !== "string" || text === "") return "type needs text";
       return {
         needsPoint: false,
-        run: async (d, _, signal) => {
+        run: async (d, _, signal, __, ___, ____, background) => {
+          if (background && d.fill && (await d.fill(text, signal))) return `typed ${text.length} characters (${VIA}: set the value)`;
           await d.type(text, signal);
           return `typed ${text.length} characters`;
         },
@@ -894,8 +931,14 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
       return {
         needsPoint: false,
         settles: true,
-        // 最多等 ms：调用开始时的前台窗口以外的新窗口出来、停下来就提前结束；同一个窗口里加载网页、等的东西还没出现时等满
-        run: async (d, __, signal, start) => {
+        // 最多等 ms：开始时的前台窗口以外的新窗口出来、停下来就提前结束；同一个窗口里加载网页、等的东西还没出现时等满。
+        // 前面的步骤里已经变了（seen）：只等画面停下来，浏览器还在加载时等它加载完
+        run: async (d, __, signal, start, ___, seen) => {
+          if (seen) {
+            const r = await settle(d, 0, ms!, "seen", signal, start);
+            const took = r.ms + (r.stable ? await pageLoaded(d, ms! - r.ms, signal) : 0);
+            return r.stable ? `waited ${took} ms (${seen === "window" ? "a new window had appeared" : "the window had changed"} and settled)` : `waited ${took} ms`;
+          }
           const r = await settle(d, 0, ms!, true, signal, start);
           return r.changed && r.stable ? `waited ${r.ms} ms (until a new window appeared and settled)` : `waited ${r.ms} ms`;
         },
@@ -1311,7 +1354,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /** 等界面停下来；看不了屏幕（锁屏、UAC 的安全桌面）时退回固定等 min（change 时等满 max） */
-async function settle(d: Driver, min: number, max: number, change: boolean, signal: AbortSignal, avoid?: number): Promise<Settled> {
+async function settle(d: Driver, min: number, max: number, change: boolean | "seen", signal: AbortSignal, avoid?: number): Promise<Settled> {
   try {
     return await d.settle(min, max, change, signal, avoid);
   } catch (err) {
@@ -1350,6 +1393,24 @@ interface RunState {
   noRing?: true;
   /** 那一点上的控件类型（at() 查到的）：点在输入框里画面没变，是光标本来就在那里，不是点空了 */
   markRole?: string;
+  /** 后台模式（ComputerOptions.background） */
+  background?: true;
+  /** 子会话里跨调用的：上一步（WATCHED 里的）是什么、连着几次画面没变，见 REPEAT_LIMIT */
+  repeat?: Repeat;
+  /** wait 用：上一个 wait 之后第一步做之前的前台窗口。之后前台换成别的窗口，就是步骤打开了新窗口 */
+  avoid?: number;
+  /** wait 用：上一步做之前、之后的前台窗口，和它让那个窗口变了没有（和做之前的 baseline 比） */
+  last?: { before?: number; after?: number; changed?: boolean };
+}
+
+export interface Repeat {
+  key?: string;
+  n: number;
+}
+
+/** 认同一步用的：参数按名字排好序，编号、坐标、按键、文字一样就是同一步 */
+export function stepKey(s: Step): string {
+  return JSON.stringify(Object.keys(s).sort().map((k) => [k, (s as Record<string, unknown>)[k]]));
 }
 
 /** 按 view 检查每一步要点的地方（编号、坐标）；不对时返回错误 */
@@ -1424,7 +1485,8 @@ async function perform(
           e = found;
         }
       }
-      return { x: Math.round(e.x + e.width / 2), y: Math.round(e.y + e.height / 2), label, role: e.role };
+      const uia = state.background && !e.ocr ? { uia: { x: e.x, y: e.y, width: e.width, height: e.height, role: e.role, ...(e.web ? { web: true } : {}) } } : {};
+      return { x: Math.round(e.x + e.width / 2), y: Math.round(e.y + e.height / 2), label, role: e.role, ...uia };
     }
     const x = (screen!.left ?? 0) + Math.round((s.x! * screen!.width) / screen!.shotWidth);
     const y = (screen!.top ?? 0) + Math.round((s.y! * screen!.height) / screen!.shotHeight);
@@ -1434,20 +1496,41 @@ async function perform(
       .sort((a, b) => a.width * a.height - b.width * b.height)[0];
     return { x, y, label: `at (${s.x}, ${s.y})${under ? ` on ${named(under)}` : ""}`, ...(under ? { role: under.role } : {}) };
   };
-  const start = ops.some((o) => o.settles) ? await d.foreground(signal).catch(() => undefined) : undefined;
+  const fg = () => d.foreground(signal).catch((err) => (err instanceof StoppedError ? Promise.reject(err) : undefined));
+  // 前台窗口，上一步做完时查的（这次 perform 里）：下一步做之前不用再查
+  let known: number | undefined;
   for (const [i, op] of ops.entries()) {
     ended?.throwIfAborted();
+    const action = steps[i]!.action ?? "";
     // 实时：wait 就是等这么久（不等新窗口），之后也不等界面停下
-    if (state.realtime && steps[i]!.action === "wait") {
+    if (state.realtime && action === "wait") {
       await pause(d, steps[i]!.ms!, signal);
       done.push(`waited ${steps[i]!.ms} ms`);
       continue;
     }
-    // 做之前记下画面，做完看变没变（wait、换窗口这些自己等的不看）
-    const watch = !state.realtime && !op.settles && !op.switches && WATCHED.has(steps[i]!.action ?? "") && d.baseline ? d.baseline : undefined;
+    let start: number | undefined, seen: Seen | undefined, before: number | undefined;
+    if (op.settles) {
+      const now = await fg();
+      start = state.avoid ?? now;
+      seen = waitSeen(now, start, state.last);
+      state.avoid = state.last = known = undefined;
+    } else if (!state.realtime) {
+      before = known ?? (await fg());
+      state.avoid ??= before;
+    }
+    // 做之前记下画面，做完看变没变（wait、换窗口这些自己等的不看）；下一步是 wait 时也记，wait 用它知道这一步让窗口变了没有
+    const watched = WATCHED.has(action);
+    const key = state.repeat && watched && !state.realtime ? stepKey(steps[i]!) : undefined;
+    if (key !== undefined && state.repeat!.key === key && state.repeat!.n >= REPEAT_LIMIT) {
+      throw new StepFailed(
+        `this exact ${action} was already done ${state.repeat!.n} times in a row and the screen did not change any of those times, so it was not done again: ` +
+          "doing it once more will not change anything. Look at the screenshot: if what you wanted is already there, go on or report; otherwise try something different",
+      );
+    }
+    const watch = !state.realtime && !op.settles && !op.switches && (watched || steps[i + 1]?.action === "wait") && d.baseline ? d.baseline : undefined;
     if (watch) await quietly(watch(signal), signal);
     try {
-      done.push(await op.run(d, at, signal, start, state.held));
+      done.push(await op.run(d, at, signal, start, state.held, seen, state.background));
     } catch (err) {
       if (watch) await quietly(watch(signal, true), signal);
       // 驱动拒绝点到 jade 自己的窗口上：多半是按截图估的坐标在没最大化的窗口外面，说出窗口的范围，并交回一张新截图
@@ -1455,21 +1538,62 @@ async function perform(
       if (outside) throw new StepFailed(`${err.message}. ${outside}`);
       throw err;
     }
+    // 不看画面的步骤（滚动、换窗口、没记 baseline 的……）：重新数；wait 不算，按 End、等一下、再按 End 还是同一件事
+    if (state.repeat && action !== "wait" && (key === undefined || !watch)) {
+      state.repeat.key = undefined;
+      state.repeat.n = 0;
+    }
     state.moved = true;
     if (steps[i]!.action === "scroll") state.scrolled = true;
     if (op.switches) state.switched = true;
     if (op.settles || state.realtime) continue;
     let r = await settle(d, SETTLE_MIN_MS, SETTLE_MAX_MS, false, signal);
-    if (!watch) continue;
-    let ms = r.ms;
-    // 一点没变：慢的界面过一会儿才有反应，再等一会儿（变了就停）
-    if (r.sinceBaseline === false) {
-      r = await settle(d, 0, NO_CHANGE_MS, true, signal, 0);
-      ms += r.ms;
+    if (watch) {
+      let ms = r.ms;
+      // 后台模式只给输入框键盘焦点：画面本来就不变（光标常常不画出来），不再多等、不说"没变"
+      const expect = watched && !done[done.length - 1]!.endsWith(FOCUSED);
+      // 一点没变：慢的界面过一会儿才有反应，再等一会儿（变了就停）
+      if (expect && r.sinceBaseline === false) {
+        r = await settle(d, 0, NO_CHANGE_MS, true, signal, 0);
+        ms += r.ms;
+      }
+      await quietly(watch(signal, true), signal);
+      if (expect && r.sinceBaseline === false) done[done.length - 1] += ` ${unchanged(action, ms, state.markRole, !state.noRing)}`;
+      if (key !== undefined) {
+        const same = expect && r.sinceBaseline === false;
+        state.repeat!.n = same ? (state.repeat!.key === key ? state.repeat!.n + 1 : 1) : 0;
+        state.repeat!.key = same ? key : undefined;
+      }
     }
-    await quietly(watch(signal, true), signal);
-    if (r.sinceBaseline === false) done[done.length - 1] += ` ${unchanged(steps[i]!.action!, ms, state.markRole, !state.noRing)}`;
+    known = await fg();
+    state.last = { before, after: known, ...(watch && r.sinceBaseline !== undefined ? { changed: r.sinceBaseline } : {}) };
   }
+}
+
+/** wait 等的变化在它之前的步骤里已经有了：window 是前台换成了新窗口，screen 是上一步让它所在的窗口变了、那个窗口还在前台 */
+type Seen = "window" | "screen";
+
+/**
+ * 每一步之后本来就要等界面停下，步骤打开的窗口、翻到的页面多半在 wait 开始前就出来了。原来 wait 只认它开始以后的变化，
+ * 这时就等满（2026-12-16 的评测：win+r 打开记事本后的 wait 3000、资源管理器回车进目录后的 wait 2000、按 End 之后的 wait 3000 都等满了）。
+ * now：wait 开始时的前台窗口；start：这串步骤开始前的；last：上一步。上一步没让窗口变（点了链接，网页还没回来）时照旧等变化
+ */
+export function waitSeen(now: number | undefined, start: number | undefined, last: RunState["last"]): Seen | undefined {
+  if (now === undefined || now === 0) return undefined;
+  if (start !== undefined && now !== start) return "window";
+  if (last?.changed && last.before === now && last.after === now) return "screen";
+  return undefined;
+}
+
+/** 浏览器还在加载（工具栏上有"停止"）时等它加载完，最多 ms；返回多等了多少毫秒 */
+async function pageLoaded(d: Driver, ms: number, signal: AbortSignal): Promise<number> {
+  const t = Date.now();
+  while (Date.now() - t < ms) {
+    const elements = await d.elements(MAX_ELEMENTS, signal).catch((err) => (err instanceof StoppedError ? Promise.reject(err) : undefined));
+    if (!elements || !pageLoading(elements)) break;
+    await pause(d, Math.max(0, Math.min(300, ms - (Date.now() - t))), signal);
+  }
+  return Date.now() - t;
 }
 
 const TEXT_ROLES = new Set(["edit", "document", "combobox"]);
@@ -1600,12 +1724,20 @@ export type ComputerTool = Tool & {
   explain(input: unknown): string;
   /** 结束脚本环境（会话结束时）：globalThis 上放的东西不再留着 */
   close(): void;
+  /** 上一次调用各段花的时间（timing.ts），取一次就清掉；index.ts 在 tool.after 里记成 jade/computer/timing 事件 */
+  takeTiming(): Timing | undefined;
 };
 
 export function computerTool(opts: ComputerOptions): ComputerTool {
   const hints = HINTS[opts.platform ?? "windows"];
+  /** 这次调用的计时（execute 开始时换新的）；驱动都经 driverOf 取，命令计到它上面 */
+  let clock = new Clock();
+  let timing: Timing | undefined;
+  const driverOf = () => timedDriver(opts.driver(), () => clock);
   /** 最近一次截图 */
   let last: Look | undefined;
+  /** 同一步连着做、画面没变的次数（跨调用，见 REPEAT_LIMIT） */
+  const repeat: Repeat = { n: 0 };
   /** code 的脚本环境：几次 code 共用，globalThis 上放的函数和值留到下一次 */
   const scripts = scriptRunner();
   /**
@@ -1649,7 +1781,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         { kind: "text", text: READ_PROMPT, origin, trust: "trusted" },
         ...sheets.map((data): Block => ({ kind: "image", source: { type: "base64", media_type: "image/png", data: data.toString("base64") }, origin, trust: "untrusted" })),
       ];
-      const got = parseRead(await opts.read!(blocks, AbortSignal.any([signal, AbortSignal.timeout(READ_MS)])));
+      const got = parseRead(await clock.span("read", () => opts.read!(blocks, AbortSignal.any([signal, AbortSignal.timeout(READ_MS)]))));
       // 一个编号都没对上（回复不是这个格式）、编号错位：当作读不了
       return batch.some((_, i) => got.has(i + 1)) && !misnumbered(batch, got) ? got : "failed";
     } catch (err) {
@@ -1700,7 +1832,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     return { elements: ocrElements(lines.map((l, i) => ({ ...l, text: read[i] ?? l.text }))), by: "model" };
   }
   const reread = async (signal: AbortSignal) => {
-    const d = opts.driver();
+    const d = driverOf();
     if (!d.ocr) return undefined;
     const window = d.window ? await d.window(signal).catch(() => undefined) : undefined;
     return (await readText(d, signal, window, false)).elements;
@@ -1715,10 +1847,19 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     // 驱动给满了 MAX_ELEMENTS 个：窗口里多半还有没列出来的，告诉模型（驱动不报有没有截掉，满了就当截掉了）
     let full = false;
     const started = Date.now();
+    let window: (Rect & { hidden?: true; own?: true }) | undefined;
     for (;;) {
       screen = await d.screenshot(MAX_SIDE, signal, JPEG_QUALITY, mark);
       elements = [];
       full = false;
+      try {
+        window = d.window ? await d.window(signal) : undefined;
+      } catch (err) {
+        if (err instanceof StoppedError) throw err;
+        signal.throwIfAborted();
+      }
+      // jade 自己的窗口：控件、文字、OCR 都不读（OWN_NOTE）
+      if (window?.own) break;
       try {
         title = (await d.title(signal)).trim() || undefined;
         elements = await d.elements(MAX_ELEMENTS, signal);
@@ -1734,14 +1875,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     }
     let texts: string[] = [];
     let ocr: Look["ocr"];
-    let window: Rect | undefined;
-    try {
-      window = d.window ? await d.window(signal) : undefined;
-    } catch (err) {
-      if (err instanceof StoppedError) throw err;
-      signal.throwIfAborted();
-    }
-    try {
+    if (!window?.own) try {
       // 驱动多读一些，fitText 再把每行截短放进 MAX_TEXT_CHARS
       if (d.texts) texts = fitText(visibleText(await d.texts(MAX_TEXT_CHARS * 4, signal), elements), MAX_TEXT_CHARS);
       // UI Automation 在这个窗口里读不到东西（微信 4.x、游戏）：用 OCR 从屏幕上读字，每行作为 text 加进列表，按编号点
@@ -1778,7 +1912,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
    * 参数全部检查完才截
    */
   async function zoomIn(input: Input, signal: AbortSignal): Promise<ToolResult> {
-    const d = opts.driver();
+    const d = driverOf();
     if (!d.zoom) return { content: "zoom is not available here", isError: true };
     const view = tracking ? seen : last;
     if (!view) {
@@ -1839,7 +1973,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
    * 同时每隔 WATCH_POLL_MS 读一次视频的进度、字幕和弹幕。不点、不按，不改 last
    */
   async function watchIt(input: Input, signal: AbortSignal): Promise<ToolResult> {
-    const d = opts.driver();
+    const d = driverOf();
     if (!d.frames) return { content: "watch is not available here", isError: true };
     const secs = input.seconds ?? WATCH_SECONDS;
     if (typeof secs !== "number" || !(secs >= 1 && secs <= WATCH_MAX_SECONDS)) return { content: `watch seconds must be a number from 1 to ${WATCH_MAX_SECONDS}`, isError: true };
@@ -1975,8 +2109,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
    * 给了位置（element 或 x、y）和 amount（几屏，正数往下）时滚着读：读不到文字的窗口（微信）每屏 OCR 一次，拼起来
    */
   async function readPage(input: Input, signal: AbortSignal): Promise<ToolResult> {
-    const d = opts.driver();
-    const stopped = { content: "The user stopped computer use (moved the mouse to the top-left corner of a screen). Do not use this tool again unless the user asks; tell them what you did so far.", isError: true };
+    const d = driverOf();
     const place = input.element !== undefined || input.x !== undefined || input.y !== undefined;
     try {
       // 先读整页：给了位置也先试（模型常顺手带上网页的 element；微信的文章窗口也是 document），读到了就不滚着 OCR
@@ -2024,7 +2157,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       return { content: d.page ? "There is no text to read in the active window: read the screenshot instead." : "read is not available on this system: scroll and read the text that comes with each screenshot instead.", isError: true };
     } catch (err) {
       signal.throwIfAborted();
-      if (err instanceof StoppedError) return stopped;
+      if (err instanceof StoppedError) return { content: stoppedText(err), isError: true };
       return { content: `read failed: ${err instanceof Error ? err.message : String(err)}`, isError: true };
     }
   }
@@ -2095,10 +2228,10 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
   }
 
   async function runCode(code: string, signal: AbortSignal, realtime = false): Promise<ToolResult> {
-    const d = opts.driver();
+    const d = driverOf();
     // 脚本里的编号先按模型看的截图算，look() 以后按最新的
     let view = tracking ? seen : last;
-    const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers", held: new Set(), ...(realtime ? { realtime } : {}) };
+    const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers", held: new Set(), ...(realtime ? { realtime } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
     const done: string[] = [];
     const host: ScriptHost = {
       // ended：脚本结束了（急停、超时、worker 没了），正在做的 act 做完这一步就停
@@ -2147,10 +2280,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       signal.throwIfAborted();
       const so = done.length ? ` Done before that: ${listDone(done)}.` : "";
       if (err instanceof StoppedError) {
-        return {
-          content: `The user stopped computer use (moved the mouse to the top-left corner of a screen).${so} Do not use this tool again unless the user asks; tell them what you did so far.`,
-          isError: true,
-        };
+        return { content: stoppedText(err, so), isError: true };
       }
       return { content: `The script failed: ${err instanceof Error ? err.message : String(err)}.${so}`, isError: true };
     }
@@ -2169,7 +2299,12 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     return { content: shown(intro.join("\n"), last), isError: !r.ok };
   }
 
-  return {
+  const tool: ComputerTool = {
+    takeTiming() {
+      const t = timing;
+      timing = undefined;
+      return t;
+    },
     close: scripts.close,
     viewed() {
       tracking = true;
@@ -2179,7 +2314,9 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       return explainSteps(input, tracking ? seen : last, wins, opts.speech?.ready());
     },
     async firstLook(signal) {
-      const d = opts.driver();
+      const d = driverOf();
+      // 交了新任务：用户又开口了，清掉上一次双击 Esc 记下的停
+      await d.resume?.(signal);
       last = await look(d, signal);
       // 窗口列表：要去的窗口不在前台时（jade 的终端在前面），子会话按编号换过去，不用 alt+tab、点任务栏碰运气
       let list: Block | undefined;
@@ -2213,7 +2350,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       "Each round trip is expensive, so put steps whose outcome you can predict into one actions list, " +
       `e.g. ${hints.example}; ` +
       "After every step the tool waits until the active window stops changing. After steps that open a window or load a page, " +
-      "add a wait with the longest it may take: it ends as soon as a new window has appeared and settled (a page loading in the same window waits the full time). Take a separate screenshot when you need to see the screen before deciding. " +
+      "add a wait with the longest it may take: it ends as soon as the new window or the changed page has settled (when nothing has changed yet, it waits for a change up to that time). Take a separate screenshot when you need to see the screen before deciding. " +
       "Clicks in a list use the screenshot you are looking at. A click or drag by element number finds that same element again if earlier steps in the list moved it, " +
       "and the list stops before it if it is gone, so several element clicks or drags in one list are safe even when each one changes the page; " +
       "end the list before clicking something not on the screenshot yet; " +
@@ -2344,7 +2481,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       if (input.action === "watch") return watchIt(input, signal);
       if (input.action === "windows") {
         try {
-          const list = await listWindows(opts.driver(), signal);
+          const list = await listWindows(driverOf(), signal);
           return list ? { content: [list] } : { content: "listing windows is not available here", isError: true };
         } catch (err) {
           signal.throwIfAborted();
@@ -2380,11 +2517,11 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         ops.push(op);
       }
 
-      const d = opts.driver();
+      const d = driverOf();
       const done: string[] = [];
       const view = tracking ? seen : last;
       // 模型看的截图之后屏幕有没有可能变过：同一次回复里前面的调用已经跑过（last 换了）
-      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below", held: new Set(), ...(realtimeOf(input) ? { realtime: true } : {}), ...(opts.ring === false ? { noRing: true as const } : {}) };
+      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below", held: new Set(), ...(realtimeOf(input) ? { realtime: true } : {}), ...(opts.ring === false ? { noRing: true as const } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
       try {
         if (ops.some((o) => o.needsPoint)) {
           if (!view) {
@@ -2421,13 +2558,22 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           return { content: shown(`${before}Step ${done.length + 1} failed: ${err.message}.${rest}${ringNote(d, state)}`, last), isError: true };
         }
         if (err instanceof StoppedError) {
-          return {
-            content: `The user stopped computer use (moved the mouse to the top-left corner of a screen).${so} Do not use this tool again unless the user asks; tell them what you did so far.`,
-            isError: true,
-          };
+          return { content: stoppedText(err, so), isError: true };
         }
         return { content: `computer step ${done.length + 1} failed: ${err instanceof Error ? err.message : String(err)}.${so}`, isError: true };
       }
     },
   };
+  // 每次调用一个新的 Clock：被中断的调用也留下到那时为止的（tool.after 不跑，下一次调用前就被换掉）
+  const run = tool.execute.bind(tool);
+  tool.execute = async (raw, ctx) => {
+    clock = new Clock();
+    timing = undefined;
+    try {
+      return await run(raw, ctx);
+    } finally {
+      timing = clock.done();
+    }
+  };
+  return tool;
 }

@@ -1,6 +1,6 @@
 # 设计：computer-use 插件（jade/computer）
 
-> 状态：最小版本已实现 · 2026-11-27；评测台 · 2026-11-28；省略旧截图、JPEG、下拉框 select、等界面停下来、少拆调用 · 2026-11-29；滚动位置、scroll 的 to、drag / move / 长按、文档控件、多显示器、子会话的模型、子会话里的"总是允许"、截图单独存放、审查看得懂点的是什么、主会话不先侦察、macOS 和 Linux 的驱动（没在真机上跑过） · 2026-11-30；代码模式 · 2026-12-01；代码模式放宽上限 · 2026-12-02；浏览器扩展、read、窗口列表 · 2026-12-04；点击的反馈、编号画在截图上、zoom、按住键和 realtime、watch 和听声音 · 2026-12-05；deepseek 上的缓存、zoom 一次看几块 · 2026-12-15。第 4 节是实测数据，第 5 节是接下来可能要做的事（评测台在 5.1）
+> 状态：最小版本已实现 · 2026-11-27；评测台 · 2026-11-28；省略旧截图、JPEG、下拉框 select、等界面停下来、少拆调用 · 2026-11-29；滚动位置、scroll 的 to、drag / move / 长按、文档控件、多显示器、子会话的模型、子会话里的"总是允许"、截图单独存放、审查看得懂点的是什么、主会话不先侦察、macOS 和 Linux 的驱动（没在真机上跑过） · 2026-11-30；代码模式 · 2026-12-01；代码模式放宽上限 · 2026-12-02；浏览器扩展、read、窗口列表 · 2026-12-04；点击的反馈、编号画在截图上、zoom、按住键和 realtime、watch 和听声音 · 2026-12-05；deepseek 上的缓存、zoom 一次看几块 · 2026-12-15；对照 Skydive 和开源的 Freefall 的改造方案、计时、双击 Esc 急停、不读 jade 自己的窗口、少等界面、模型要的 wait 不白等、后台模式（Windows） · 2026-12-16；后台模式的 macOS、Linux（含 pick，只在 CI 上跑过） · 2026-12-17。第 4 节是实测数据，第 5 节是接下来可能要做的事（评测台在 5.1，对照 Skydive 的方案在 5.7）
 >
 > 相关：[jade.md](./jade.md)；宪法 I-4（投影）、I-5（日志可重建）、I-6、I-9（可中断）
 
@@ -18,6 +18,7 @@
 | `windows.ts` | 常驻的 PowerShell 进程，用 `Add-Type` 编译一段 C#（源码经环境变量传进去，放进 `-EncodedCommand` 会超过命令行 32767 字符的上限），按行收命令、按行回结果，不需要装任何依赖。进程先声明 per-monitor DPI aware，截屏和点击都按物理像素算。只截主屏。等待中被取消或超时就结束进程，下次再启动。还用 UI Automation 读前台窗口里能操作的控件（见 5.4 第 9 项） |
 | `tool.ts` | `computer` 工具：`screenshot / click / select / type / key / key_down / key_up / scroll / move / drag / wait / window`，另有只看不动的 `read`、`windows`、`zoom`、`watch`，或者一段代码（`code`，见 5.5 第 13a 项）。`action` 是一个动作，`actions` 是一串（最多 20 个），整串做完才截一张图。截图长边缩到 1280，坐标按最近一次截图的比例换回屏幕坐标。每张截图附一份前台窗口的控件列表，`click`、`select`、`scroll`、`move`、`drag` 可以给 `element`（列表里的编号）代替 `x`、`y`。参数全部检查完才碰屏幕 |
 | `script.ts` | 在 worker 线程的 vm 上下文里跑 `code` 的脚本，只和外面交换字符串 |
+| `timing.ts` | 一次 `computer` 调用里截图、读控件、OCR、模型读字、键鼠动作、等界面各花多少毫秒（见 5.7 第 1 项） |
 | `speech.ts` | `watch` 听声音（只有 Windows）：`/computer speech` 下载的 sherpa-onnx + SenseVoice、silero VAD、spleeter，录下的声音在本机转成带时间的文字（见 5.4 第 10d 项） |
 | `delegate.ts` | `use_computer` 工具（computer 模式，见 5.2 第 3 项）：主会话把任务交给一个子会话，收回它的报告 |
 | `macos.ts` | 一段 Swift，第一次用时 `swiftc` 编译，按源码哈希存在 `~/Library/Caches/jade/computer/`。见 5.6 第 15 项 |
@@ -26,7 +27,7 @@
 | `index.ts` | Beta，默认关闭：配置 `"jade/computer": {"enabled": true}`（`/computer on|off` 改它，下一个会话生效）或设 `JADE_COMPUTER=1`，且在 Windows、macOS、Linux 上才注册，按系统选驱动和提示词。主会话只有 `use_computer`，它开的子会话只有 `computer`；模型不能看图片时（`models@1` 的 `vision`）请求里不给 `use_computer` |
 
 - `effect: "external"`：每次调用都经过 jade/approval。截图也是，它会把屏幕内容发给模型提供方。
-- 急停：每个键鼠动作之前看鼠标是不是在它所在显示器的左上角，是就不执行，告诉模型停下。等待的时候（realtime 的 wait、脚本的 sleep、key 带 ms 的按住）没有键鼠动作，这时每 250 ms 发一条只查急停的 `check`（Windows），按着的键照样松开（2026-12-06：以前要等这段等完，按住键的游戏里人物一直跑）。
+- 急停：每个键鼠动作之前看鼠标是不是在它所在显示器的左上角，或者用户刚双击过 Esc（见 5.7 第 2 项），是就不执行，告诉模型停下。等待的时候（realtime 的 wait、脚本的 sleep、key 带 ms 的按住）没有键鼠动作，这时每 250 ms 发一条只查急停的 `check`（Windows），按着的键照样松开（2026-12-06：以前要等这段等完，按住键的游戏里人物一直跑）。
 - 多显示器：截图和控件列表都按前台窗口所在的那块显示器（见 5.6 第 14 项）。
 - 截屏：第一次约 2.3 s（编译 C#），之后约 100 ms；1920×1080 缩到 1280×720，存成质量 80 的 JPEG，50–130 KB（PNG 是 300 KB 到 1.5 MB，见 5.3 第 6 项）。
 
@@ -352,3 +353,68 @@ bun scripts/bench-computer.ts [--tasks notepad,form] [--runs 3] [--mode yolo|aut
      - 验证：只能在 CI 上跑（`.github/workflows/computer-drivers.yml`，冒烟测试的 `userGuard`）。查 `idle` 的 `via`（macOS `eventtap`、X11 `xinput2`、GNOME `mutter`）；连着挪四次鼠标不等，`idle` 仍从挪之前算起，`seen` 说监听收到了这几次；X11 上另一个进程用 XTest 挪鼠标，监听收到了、不算用户的。CI 上没有真的键鼠，等和拒绝靠只给测试用的 `JADE_COMPUTER_TEST_BUSY_MS`（辅助进程第一次看用户动没动之后这么多毫秒里当用户一直在动）：1.5 s 时 `move` 等过才做，60 s 时 5 s 后拒绝，错误就是 `USER_BUSY`。Python 的等待逻辑另在单元测试里配假时钟跑过（等、拒绝、急停、`idle` 的回复）。
    - 真机验证（用户动鼠标，脚本只挪鼠标）：钩子装上（键盘、鼠标都有）；用户动的时候 idle 2–3 ms；jade 自己挪两次都不等，之后 idle 4.2 s（自己的移动不算）；用户先动约 2 s 再停，jade 等了 1.1 s 才挪；一直动，5039 ms 后拒绝。没跑评测：评测时没人碰电脑，每步只多一次判断。
    - 代价：辅助进程活着的时候（jade 开着 computer），全机的键鼠事件都经过这个钩子，回调只记一个时间。没做 deepseek-harness 的另一半：用户动过 jade 刚用过的窗口时，下一次请求提醒"重新看一遍"。
+
+### 5.7 对照 Skydive：改造方案（2026-12-16）
+
+OpenAI 12-14 发布的 Skydive（ChatGPT 的 macOS 桌面版里，Pro 和 Business Premium 才有）快的原因在模型：不再一轮一张截图，而是把整个桌面的实时视频和麦克风的音频直接流给模型（据报道是 GPT-6.1 Terra），它边看边听边出动作。OpenAI 给的数是默认档比旧的 Computer Use 快 17 倍、Fastest 档 26 倍，OSWorld 2.1 每个任务约 2 分钟（旧的约 11 分钟），Fastest 每分钟约 300 次点击；准确率只说"相近"，没有分数。动作怎么表达（坐标还是元素）、视频帧率都没公开，也没有开发者 API。安全上是两段：先用一个看模型内部激活的探针挑出有风险的动作，再交给一个推理模型复审；动一下鼠标就暂停，连按两次 Esc 就结束。
+
+开源的替代里最火的是 Freefall（walidboulanouar/freefall，MIT，12-15 建仓），open-skydive（Anil-matcha/open-skydive）是它改名的 fork（LICENSE 第一行写着 Freefall），多了一个经 Claude Code CLI 用 Claude 订阅的选项。Freefall 不是视频流，是用工程手段往 Skydive 靠：
+
+| Freefall | 我们 | 差距 |
+|---|---|---|
+| ScreenCaptureKit 截图，画面变了才发，缩小、带时间戳 | 每串动作做完截一张，等界面停下（settle），旧截图省略 | 回合制下差不多，不改 |
+| 无障碍元素编号 `#N`，动作前核对 | UIA、DOM 扩展、OCR 三层，按编号点会重新定位（relocate），zoom、read、watch | 我们走得更远 |
+| 规划模型一行一条命令，一行写完就执行 | 整个工具调用写完才执行 | 有，见第 4 项 |
+| 快的决策模型回答"是对我说的吗""做完了吗""危险吗" | 子会话一个模型包办，读字可以另配 `readModel` | 小：我们没有语音 |
+| "向下滚动""下一个标签页""打开 Safari"不调模型 | 没有 | 只在直通、语音时有用，见第 5 项 |
+| 后台模式：指针不动，在别的应用里做 | 一律 SendInput / CGEvent 的真键鼠 | 有，见第 3 项 |
+| 双击 Esc 急停，动键鼠就暂停 | 左上角急停，用户在动就等、一直动就拒绝 | 缺双击 Esc，见第 2 项 |
+| 每个动作记六个时间点 | 评测台只有总耗时和轮数 | 有，见第 1 项 |
+| Live 模式：实时模型（Gemini Live / OpenAI Realtime），说话时约每秒一帧，边听边看边动 | 没有 | 最接近 Skydive，也最大，见第 6 项 |
+| — | 代码模式，`globalThis` 跨调用保留 | 我们有它没有 |
+
+顺序：1 → 2 → 3（都只改插件，各配一轮评测）；4、5 等第 1 项的数据出来再定，要用户拍板；6 先不做。到 12-16 做了 1（连同计时引出的 1a–1c）、2 和 3（3 只有 Windows）。不抄的：Freefall 的元素编号（我们的更全）、"是不是对我说的"决策模型（没有语音用不上）、Dexter 定位模型（OCR 加读字模型已经管着，做快节奏游戏时再看）。
+
+1. **计时**（2026-12-16 做了）：Skydive 快在模型，我们得先知道一次子会话的时间花在哪，才知道 3–6 哪项值得。
+   - `timing.ts`：驱动外面包一层（`timedDriver`，Proxy），每条命令按名字归到一段：capture（截图、画编号、zoom、watch 的帧）、ui（控件、文字、整页、标题、窗口、at、reveal）、ocr（ocr、拼图）、act（点、打字、按键、滚动、拖、换窗口、select）、settle（settle、baseline、急停的 check）；模型读字（`opts.read`）单独一段 read。同一段里同时发出的（几批拼图）按区间的并集算；段和段之间会重叠（读字和后面几批拼图同时跑），没归到哪段的是 tool.ts 自己的计算和 pause 里的 sleep，所以各段加起来不等于 ms。
+   - 每次 `computer` 调用一个新的 `Clock`；子会话里一个 `tool.after` hook 取出来记成 `jade/computer/timing` 事件（`toolUseId`、`ms`、各段、`commands`）。被中断的调用不经过 `tool.after`，不记。`firstLook`（主会话交任务时截的第一张）不记。
+   - 模型那边不另记：`model.requested`、`model.responded` 的 `at` 就是一次请求的起止（含排队、重试，不分首个 token 和生成）。
+   - 评测台：`metrics` 多了 `modelMs`（每对请求、回复之间的时间，主会话和子会话都算）和 `tool`（计时事件逐段相加），汇总表后面多一张"where the time went"：seconds、model、tool、各段的秒数。seconds 减去 model 和 tool 剩下的是主会话交接、审批、进程启动这些。旧的 report.json 没有这些字段，比较时只显示新的数。
+   - 基线（`ds-timing`，2026-12-16，deepseek-v4.1-flash-1214，yolo，11 个任务各 3 次）：33/33，平均 7.1 轮、73.8k 输入、63.5 s。一次运行平均：模型请求 22.5 s（36%），computer 调用 26.4 s（42%），其中等界面 14.2 s、模型读字 5.5 s、截图 1.7 s、读控件 1.2 s、键鼠 1.2 s、OCR 0.1 s。截图、读控件、键鼠加起来只占约 4 s，驱动本身不慢。
+   - **没计时的那一块最大：交任务时的第一眼。**子会话从 `session.started` 到收到任务（`input.received`）平均 13.9 s；网页任务 2–4 s，notepad、calculator、explorer 平均 36–44 s（9 次里 6 次是 50 s），占这三项总耗时的一半以上。原因：交任务时前台是跑 jade 的终端，UI Automation 读不到它的控件（blind），于是 OCR，再把终端里的字切成 4 批拼图请读字模型（deepseek）读，常常读满 `READ_MS` 的 45 s 超时。读的是 jade 自己的窗口，对任务没用（点它本来就被拒）。本机复现：前台是终端时 `firstLook` 发了 4 批读字请求；辅助进程第一次起来（编译 C#）约 3 s。
+   - 等界面是工具里最大的一段：merge 每步约 0.65 s（86 s / 约 130 步），notepad、explorer、scroll 每次运行约 10 s。
+   - 由此调整 5.7 的顺序：先做"前台是 jade 自己的窗口时不 OCR、不请模型读字"（预计桌面任务各省 30–40 s，平时用时交任务的那一刻前台几乎总是 jade 的终端或桌面版），再看等界面能不能少等；第 4 项（边写边执行）最多省模型那 36% 里生成的一部分，排在后面。
+1a. **不读 jade 自己的窗口**（2026-12-16 做了，第 1 项的计时查出来的）：驱动的 `window` 多一个标志 `o`（Windows 用已有的 `Own`，macOS 用 `isOwn(frontPid())`），前台是跑 jade 的终端、编辑器时 `look()` 不读控件、文字，不 OCR、不请模型读字，列表里只有一句 `OWN_NOTE`：这是 jade 自己的窗口，点它、在里面打字都会被拒，先按窗口列表换过去或者打开应用。截图照常。Linux 没有 OCR，不用标。代价：jade 跑在 VS Code 的终端里、任务又在 VS Code 里时，以前还看得到它的控件列表（点、打字本来就被拒），现在看不到。
+   - 本机复现（前台是终端）：`firstLook` 从 5.2 s、4 批读字请求变成 1.5 s（含辅助进程启动）、0.1 s，只剩截图和窗口列表。
+   - 评测（`ds-own-window`，deepseek，notepad、calculator、explorer 各 3 次，和 `ds-timing` 比）：9/9，**25 s（-65%）**：notepad 85 → 33 s、calculator 66 → 18 s、explorer 62 → 23 s；轮数 -4%、输入 -9%。calculator 原来工具里的 15 s 读字（打开计算器前那张截图还是终端）也没了。网页任务交任务时前台是浏览器，不受影响，没重跑。
+1b. **少等界面**（2026-12-16 做了）：先把计时里的 settle 拆成三段（`timing.ts` 按 `settle` 的参数认）：settle 是每步之后等画面停下，wait 是模型要的 `wait`，unchanged 是"点、按键、打字之后画面一点没变"那套——动作之前的 baseline 加上没变时多等的 `NO_CHANGE_MS`。`ds-settle-split`（deepseek，notepad、explorer、form、chat、scroll、drag、merge 各 2 次）：每次运行平均 settle 12.2 s、unchanged 6.9 s、wait 2.9 s；merge 一次运行 settle 64 s、unchanged 35 s。查下来 unchanged 主要是 baseline 本身：每次点、按键、打字之前看两次前台窗口、中间等 120 ms（`NOISE_MS`），找出自己会动的格子，约 200 ms 一次。
+   - 同一个窗口（句柄、位置大小都没变）10 s 内再记 baseline 时用上次算出的会动的格子，只看一次（Windows 驱动的 `NOISE_REUSE_MS`）；光标的格子照旧每次现算。用旧的出错只会往"变了"那边错（新出现的动画被当成变化），少等、少一句"画面没变"，不会把变了的说成没变。
+   - 每步之后等画面停下的下限 300 → 200 ms（`SETTLE_MIN_MS`），停下的判断不变（连着两次一样）；200 ms 以后才开始变的慢界面，点、按键、打字之后还有 `NO_CHANGE_MS` 那一回兜着。
+   - 评测（`ds-settle-faster`，同样 7 个任务各 2 次，和 `ds-settle-split` 比）：14/14，工具 -14%（settle -32%、unchanged -75%），merge 的工具 138 → 110 s；总耗时只 -3%：这一轮模型请求慢了 15%（同一时段的服务波动），scroll 有一次模型写了一段连滚 40 次找单词的脚本（28 s），和等界面无关，日志里没有截到旧画面、点空的。
+   - 剩下的：模型要的 wait 每次运行 2–7 s（开应用后 `wait 2000` 常常等满，新窗口出来以后画面还在动），每步之后的 settle 仍有 0.3 s 左右；merge 每步还剩约 0.3 s settle、0.1 s 截图。
+1c. **模型要的 wait 不白等**（2026-12-16 做了）：`ds-settle-faster` 里没靠新窗口提前结束的 wait 全都等满了：win+r 开记事本后的 `wait 3000`、资源管理器回车进目录后的 `wait 2000`、按 End 之后的 `wait 3000`。原因是每步之后本来就要等界面停下，步骤打开的窗口、翻到的页面在 wait 开始前就出来了，而 wait 只认它开始以后的变化（本机复现：直接在回车后等，记事本 1.2 s 就结束）。
+   - wait 开始时先看变化是不是已经有了（`waitSeen`）：前台换成了这串步骤（上一个 wait 之后）开始前那个窗口以外的窗口（window）；或者上一步让它所在的窗口变了（和做之前的 baseline 比，做之前、之后、现在前台都是同一个窗口；screen）。有了就只等画面连续约 0.5 s 不变（`settle` 的第三项 2，三个辅助进程都认：一开始就算"变过"），浏览器工具栏上还有"停止"时等它加载完（`pageLoading`）。没有时照旧等变化：点了链接网页还没回来、按键窗口没接住都还是等。开始菜单关掉回到原来的窗口不算（上一步做之前前台是开始菜单）。
+   - 下一步是 wait 时，滚动这些平常不记 baseline 的步骤之前也记一次，好知道它让窗口变了没有；"画面没变"的说法和多等的 `NO_CHANGE_MS` 仍只给点、按键、打字、拖动。macOS、Linux 没有 baseline，只有 window 那一种。
+   - 评测（`ds-wait-seen`，explorer、form、chat、scroll、drag、merge 各 2 次，和 `ds-settle-faster` 比）：12/12，wait -49%（scroll -46%、explorer -36%），工具 -22%，总耗时 -23%（merge 的工具 -30% 和 wait 无关，是波动；模型 +6%）。同一个窗口里的 wait 从 1.5–3 s 变成约 0.9 s（0.5 s 的稳定加上查一次"停止"按钮读控件的 0.3–0.4 s），新窗口的仍看它画完（资源管理器 2.1–2.3 s）。日志里提前结束的没有截到旧画面；Ctrl+End 窗口没接住的那次照旧等满。notepad 两次没跑：前台残留了一个记事本（本机探测时留下的），任务要求先关掉。
+   - 工具描述里 wait 的说法跟着改：新窗口或变了的页面停下就结束，还没变时等变化，最多等这么久（原来写同一个窗口里加载网页要等满）。
+   - 分支上的全量（`ds-branch-full`，11 个任务各 3 次，和当天早上的 `ds-timing` 比）：32/33，58 s（-9%），等界面 -59%；notepad -64%、calculator -59%、explorer -66%、chat -22%、blind-chat -15%。没过的 1 次是 merge 5 分钟到时（到 128，那次模型输出 21.7k）。scroll 变成 18 轮、144 s：三次都是模型把"33% fits"和段落数当成没滚到底，反复按 End 核对（每次没变多等约 1 s，合计 31 s）、放大看自己的答案，没有截到旧画面；同一份代码半小时前 9.5 轮。重跑 scroll、merge 各 3 次（`ds-branch-recheck`）：6/6，scroll 9.7 轮、30 s（-17%），merge 135 s（-40%），是模型的波动。
+2. **双击 Esc 急停**（2026-12-16 做了）：用户亲手按的 Esc，两次按下相隔不到 1 s（`driver.ts` 的 `ESC_TWICE_MS`）就记下"停"，之后键鼠命令和 `check` 都回 `STOP esc`，工具结果说"pressed Esc twice"（`stoppedText`，原来写死"moved the mouse to the top-left corner"的三处都换成它）。左上角照旧。
+   - 认的地方是三个辅助进程已有的输入监听：Windows 的 `WH_KEYBOARD_LL`（`VK_ESCAPE`，不带 `LLKHF_INJECTED`）、macOS 的 `CGEventTap`（keycode 53，硬件来的，不是自动重复）、Linux X11 的 XInput2 原始按键（键码是 `XK_Escape` 的，不是 XTest 设备来的）。按住不放时 Windows、X11 只算第一下（记着松开没有），macOS 看自动重复的标志。jade 自己发的 Esc 一律不算：子会话的一串动作里按两次 esc 关弹窗不会把自己停掉。Wayland、监听装不上（没有辅助功能权限、没有 libXi）时只有左上角。
+   - 和左上角不同，它是记住的，不是"鼠标挪开就恢复"：停在半路的子会话再调用也做不了。清掉它的是 `resume` 命令（`Driver.resume`），`use_computer` 每次交任务时（`firstLook` 之前）发：用户又开口了。
+   - 打字途中按的：原来报"用户在用电脑"（`USER_TYPED`），双击过 Esc 时改报急停。等用户停手（`WaitForUser`）时也看它：按 Esc 本身就是用户在动。
+   - 模型在想的时候按下去，要等它下一次动键鼠才拦得住（辅助进程一问一答，没法主动通知）；那之前截图、读控件照常，不会有动作。
+   - 验证：单元测试查三个源码里认 Esc 的条件、`resume` 在急停检查之前处理，Linux 的等用户停手那段配假时钟跑过（双击过 Esc 时等的时候、打字途中都回 `STOP esc`），工具里 esc 的急停说法、`firstLook` 先 `resume`。真机上 Windows 辅助进程编译、`resume`、`check` 有回答。`computer-driver-smoke.ts` 加了 `escGuard`：jade 自己连按两次 Esc 之后照样能动（Windows 用 `check`，在 `--winforms` 里；macOS、Linux 挪一下鼠标，在 `--textedit`、`--gtk` 里），`resume` 有回答。真机（Windows，2026-12-16）：用户在别的窗口连按两次 Esc，`check` 回 `STOP esc`；1.5 s 后不 `resume` 仍是停着的，`resume` 之后恢复。没测：单按一次不停（单元测试只查了源码里的条件），macOS、Linux 上真的用户按键（CI 上没有键盘）。
+3. **后台模式**（2026-12-16 做了；macOS、Linux 只在 CI 上跑过）：按编号的 click、type、select、勾选、展开改调控件自己的接口（Windows UIA 的 Invoke、Value、Toggle、SelectionItem、ExpandCollapse；macOS 的 `AXPress`、设 `AXValue`；Linux AT-SPI 的 Action、EditableText），不挪真鼠标。没有这些接口的控件、OCR 的行、按坐标的、drag、scroll、游戏照旧真键鼠。好处：用户可以同时用电脑（5.6 第 16 项的一半，`USER_BUSY` 也少了），不抢焦点，不会点到窗口外，不等鼠标移动。风险：有的程序对 Invoke 和真点击反应不同，设值不一定触发 input 事件。先做成配置项、默认关，评测台 A/B（form、explorer、chat）。审批、审查看到的说明不变（`[5] button "Save"`），结果里注明 via UIA。
+   - 做成的样子：配置 `"jade/computer": { "background": true }`（评测台 `--computer background=true`），默认关。按编号的单击先问驱动的 `press`：辅助进程在列表里那个控件的中心往上找类型一样、位置对得上（每边差 6 px 以内）的控件，按钮、链接、菜单项 Invoke，勾选框 Toggle，下拉框 Expand，空的输入框（不是密码框）只给键盘焦点（SetFocus）；`type` 先问 `fill`：键盘焦点在前台窗口里一个空的、能改的输入框、没有换行和制表符时直接 SetValue；`select` 先问 `pick`。对不上、没有合适接口的照旧真键鼠：按坐标的、双击、右键、长按、有字的输入框、OCR 的行、drag、scroll、按键。这三条命令不等用户停手，急停（双击 Esc、左上角）照样查。Invoke 在另一个线程上做，最多等 1.5 s（打开模态对话框的 Win32 按钮要等对话框关掉才返回）。结果里注明 `(via UI Automation: invoke)`，审批、审查看到的说明不变。
+   - 实测改的：WinForms 的 ListBox 用 SelectionItem 选中，看着选中了却不发 SelectedIndexChanged（Win32 的列表框、标签页、下拉框被程序这样选中都不发通知）。所以选中列表项、标签页、单选框和 `pick` 只在网页里做（列表里标了 web，或者往上有网址是 http、file 的 document：Chrome 把它当成点击），程序自己的窗口里照旧真点击；资源管理器的文件行 Invoke 是打开，也不用。
+   - 真机（Windows，WinForms 测试窗口）：按钮 invoke 两次计数到 2，勾选框 toggle，空输入框 focus 后 fill 设值，事件都触发了；有字的输入框、位置对不上的不做；下拉框、列表项（程序自己的窗口）退回真点击。全程用户在挪鼠标，没有等也没有打断。
+   - 评测（`ds-background`，form、explorer、chat 各 3 次，和同一天的 `ds-branch-full` 比）：9/9，键鼠时间 -53%（form -65%、chat -79%），工具 -9%，总耗时 -4%（在波动之内）。chat 有一次发了两条：子会话觉得第一条把"我会参加"说死了，自己发了一条更正，不是重复发送。省的时间不多，好处主要是不抢鼠标。
+   - macOS、Linux（同一天）：`press`、`fill` 同 Windows 的规则，`pick` 12-17 补上（见本项最后一段）。macOS 在列表里那个控件的中心 `AXUIElementCopyElementAtPosition`，往上找 `role()` 一样、位置差 6 点以内的；按钮、链接、菜单项、勾选框、下拉框 `AXPress`（超时的 `cannotComplete` 当成按了：打开模态窗口的按钮要等它关掉），空的输入框设 `AXFocused`，`fill` 设焦点元素的 `AXValue`（能设、是空的、不是 `AXSecureTextField`）。Linux 的 AT-SPI 没有可靠的"这一点上是什么"（坐标经 `COORD` 换算），在前台窗口的树里找类型一样、位置差 6 像素以内的；做 `Action` 里名字是 click、press、activate、jump（勾选框先 toggle）的那个，空的输入框 `grab_focus`，`fill` 找有 FOCUSED、EDITABLE 的节点 `set_text_contents`。列表项、标签页、单选框只在网页里（macOS 往上有 `AXWebArea`，Linux 有 `DOCUMENT_WEB`）。`computer-driver-smoke.ts` 加了 `background`：GTK 窗口里清空输入框，press 给焦点、fill 设成 Bo、press 按 Greet，核对输入框是 Bo、按钮变成 Hi Bo；macOS 开一个带输入框的 osascript 对话框，同样设成 Bo、按 OK，核对对话框回的是 Bo。CI（run 49839935881）X11、Wayland（GNOME）、macOS 三项全过：focus、fill、有字时 fill 不动、press 按钮，GTK 的按钮变成 Hi Bo，osascript 对话框回 `text returned:Bo`；同一次里双击 Esc 的 `escGuard`、`resume` 在三处也是第一次真跑，都过了。给输入框焦点后画面不变，原来照样多等 `NO_CHANGE_MS`（约 1 s）并说"画面没变"；12-16 改了：结果以 `(via UI Automation: focus)` 结尾时不再多等、不说（`FOCUSED`）。复测（`ds-background-focus`，form、chat 各 2 次）：4/4，6 次 focus 都没有多等，unchanged -25%。
+   - **macOS、Linux 的 `pick`**（2026-12-17）：同 Windows，只在网页里（matchAt 找到的下拉框往上有 `AXWebArea`、`DOCUMENT_WEB`），选项名字一样（不分大小写）或者含有它的只有一个时才选，程序自己的窗口照旧点开再点。macOS：Chrome 的 `<select>` 收起时下面只挂着选中的那一项（`AXMenuItem`，名字在 `AXValue`），对不上就 `AXPress` 下拉框，最多等 1.5 s 等选项挂到下面的 `AXMenu` 里，再 `AXPress` 那一项（不行设 `AXSelected`），没选成 `AXCancel` 收起。Linux：下拉框下面的菜单项、列表项（Chrome 收起时也全挂着），做它的 click、press、activate、select，不行用父节点的 `Selection.select_child`；没选成或选完还展开着就再做一次下拉框的动作。`computer-driver-smoke.ts --chrome`（X11、macOS 的 CI）：Chrome 网页里一个 `<select>`，pick Large 不点开就选上、网页收到 change（标题变成 picked Large），名字对不上的不动。CI（run 49967970168，X11、Wayland（GNOME）、macOS）全过。查的时候踩到的：Linux 的 Chrome 要 AT-SPI 说开着（`org.a11y.Status IsEnabled`、`ACCESSIBILITY_ENABLED`，加上 `--force-renderer-accessibility`）才有无障碍树，不然控件列表是空的；macOS 的控件列表里第一个下拉框是 Chrome 工具栏上的，不是网页里的；Linux 的控件列表不带下拉框现在的值（`combobox ""`），macOS、Windows 带，没改。真机、评测都没跑（没有 Mac、Linux 桌面）。
+4. **边写边执行**（没做，要先定）：插件能经 `ChildSession.subscribe` 收到 `tool_input` 增量，解析到一半的 `actions` 就开始做。但这样动作发生在 `model.responded` 进日志之前、审批之前：流中途断了，屏幕变了日志里却没有（I-5），审批的顺序也破了。要做得在内核里有"流式工具调用"。省下的是每轮生成剩下几步的时间（几百 token，1–2 s），代码模式和 `globalThis` 已经压掉大半输出。等第 1 项的数据。
+5. **直通和语音**（没做，要用户定）：`/do <目标>` 或桌面版按住说话，直接交给 computer 子会话，不经主会话（主会话每次交接多 2 轮，短指令最明显）；前面一层常用指令匹配（滚动、切标签页、打开某应用）不调模型。语音转文字可以用 `speech.ts` 已有的 sherpa-onnx + SenseVoice（目前只有 Windows），桌面版要加麦克风和快捷键。12-02 决定过不跳过主会话，那次是为了压拆开交；这次的理由是延迟和语音，不一样。
+6. **Live 模式**（先不做）：接实时多模态模型（Gemini Live / OpenAI Realtime），画面变了约每秒送一帧、说话时送音频，工具用现有的按编号动作、`look`、`say`，长任务交回普通子会话。要新的双向流 provider（现在的 provider 都是一问一答的 `complete`），还要定帧、转写、工具调用怎么进日志（I-5）。现在用的 deepseek、hy4、sensenova 都没有实时视频，Gemini 在国内还有网络问题。等第 1、5 项之后、确定要语音再说。
+7. **同一步第四次就拒绝**（2026-12-17，借鉴 DeskDive 的 `REPEAT_ACTION_LIMIT = 4`）：同一步（参数一样，`stepKey`）连着做了 `REPEAT_LIMIT`（3）次、每次画面都没变（点、拖、按键、打字之后和 baseline 比），第 4 次不做，这一步报错：再做也不会变，看截图，要的已经有了就往下走或报告，不然换个办法。子会话里跨调用数，中间的 zoom、look、wait 不重新数，别的步骤（滚动、换窗口……）、画面变了重新数；realtime 不数。DeskDive 不看画面变没变，第 4 次一律拒绝，我们只数没变的：merge、2048 连着按同一个方向键、每次都动了的不算。代码模式的循环里一直按一个已经没用的键，第 4 次脚本会报错停下。起因是 `ds-branch-full` 的 scroll 一次运行反复按 End 核对、每次没变多等约 1 s，合计 31 s。
+   - 评测（`ds-repeat-limit`，deepseek，scroll、merge 各 3 次）：6/6；scroll 8.0 轮、22 s（`ds-branch-recheck` 9.7 轮、30 s），merge 7.3 轮、181 s（135 s；merge 2 的 242 s 是脚本里截图、读控件多，capture 38 s、ui 18 s）。**一次也没触发**：6 次运行里按键后画面没变的一共 2 次，都没连着重复，这几轮模型没有反复按 End。变化在波动之内，规则本身的效果这轮没测到，只说明没误拦 merge。12-16 的报告不在本机（`--baseline` 没法用），比的是上面记的数。
+   - 评测台自己的毛病（同一天，用户看到 merge 里开了 Chrome 的"自定义及控制 Google Chrome"菜单，手动关掉才接着玩）：评测台开浏览器后的 `focusProfile`（`bench-computer/win.ts`）不管浏览器在不在前台，都先模拟按一下 alt 再 `SetForegroundWindow`（绕前台锁）。浏览器本来就在前台，alt 进了 Chrome，Chrome 把单按的 alt 当成把焦点给右上角的菜单按钮：之后 ↑↓ 打开菜单，←→ 在工具栏里移动，网页收不到。merge 2 的脚本棋盘不变就重试同一个方向，往菜单里按了约 170 次 ↑（画面每次都变，第 7 项拦不住）；merge 1 第一下 ← 没反应，模型点了一下网页才好。以前评测里"第一下按键没反应"、多的轮数可能也有它的份。改成在前台时什么都不按，不在时按 shift（同样算本进程的输入，Chrome、网页都不理）；`blind-app.ts` 和驱动 `Activate` 第二次尝试前的 alt 也换成 shift。复测（`ds-no-alt`，merge、scroll 各 3 次，和 `ds-repeat-limit` 比）：6/6，merge 三次第一下方向键网页都收到了（Moves 变成 1，一次没先点网页），没再开菜单；merge 139 s（-23%）、scroll 29 s（+31%，模型 +60%，scroll 2 走了 12 轮，波动）。
+
