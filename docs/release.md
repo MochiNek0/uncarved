@@ -79,7 +79,7 @@
 ## 本仓库的约定
 
 - **工具**：bun workspace。包之间的依赖写成 `workspace:*` / `workspace:^`，发布时由 bun 换成本地的版本号。所以只能用 `bun publish`，各包的 `prepublishOnly` 会拒绝 `npm publish`，并在发布前自动构建。
-- **检查**：在仓库根目录运行 `bun install --frozen-lockfile`、`bun run typecheck`、`bun test`、`bun run build`、`bun run smoke:node`。CI 在 `.github/workflows/ci.yml`，只能手动触发（`gh workflow run ci.yml`），在三个系统上运行。
+- **检查**：在仓库根目录运行 `bun install --frozen-lockfile`、`bun run typecheck`、`bun run test`（每个测试默认最多 30 秒，直接 `bun test` 是 5 秒）、`bun run build`、`bun run smoke:node`。CI 在 `.github/workflows/ci.yml`，只能手动触发（`gh workflow run ci.yml`），在三个系统上运行。
 - **lockfile**：`bun install` 不会更新 `bun.lock` 里 workspace 包的 `"version"`，要手动改。
 - **版本常量**：`uncarved` 的版本还写在 `packages/kernel/src/plugin.ts` 的 `KERNEL_VERSION`，以及它的测试里；`@uncarved/jade-api` 的版本还写在 `apps/jade/src/api.ts` 的 `API_VERSION`，有测试检查两者一致。
 - **依赖顺序**：`uncarved` → 其他 `@uncarved/*` 包 → `@uncarved/jade`。

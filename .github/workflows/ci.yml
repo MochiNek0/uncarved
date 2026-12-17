@@ -25,7 +25,9 @@ jobs:
       # 另外也挡掉偶发的时序抖动。重跑也失败才算失败
       - name: bun test (retry once on failure)
         shell: bash
-        run: bun test || { echo "::warning::bun test failed, retrying once"; bun test; }
+        # 每个测试默认最多 30 秒（bun 默认 5 秒）：macOS、Linux 的 CI 机器有时整体慢很多，5 秒会让一片测试一起超时。
+        # 只能用命令行的 --timeout：bunfig 的 [test] timeout 不认，预加载里的 setDefaultTimeout 只管第一个测试文件
+        run: bun run test || { echo "::warning::bun test failed, retrying once"; bun run test; }
       - run: bun run build
       # 发布产物在纯 Node 下能导入、能跑
       - run: bun run smoke:node
