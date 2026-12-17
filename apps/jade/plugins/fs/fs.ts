@@ -61,6 +61,15 @@ const IMAGE_TYPES: Record<string, string> = {
 };
 /** 遍历目录时跳过 */
 export const SKIP_DIRS = new Set([".git", "node_modules"]);
+const SKIP_GIT = new Set([".git"]);
+
+/**
+ * 从 root 往下要跳过的目录：root 本身在 node_modules 里时（查一个依赖包的源码）不跳过 node_modules，
+ * 不然包里套的 node_modules/@scope/... 全被跳过、什么都找不到，模型只好改用 bash 的 grep、find
+ */
+export function skipDirs(root: string): ReadonlySet<string> {
+  return path.resolve(root).split(/[\\/]/).includes("node_modules") ? SKIP_GIT : SKIP_DIRS;
+}
 
 const str = { type: "string" } as const;
 const int = { type: "integer" } as const;
@@ -405,7 +414,7 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
     description:
       `Find files by glob pattern (e.g. "src/**/*.ts"), relative to path (default: the working directory). ` +
       `Unlike grep's include, "*.ts" matches only directly under path; use "**/*.ts" for any depth. ` +
-      `Skips files ignored by git, .git and node_modules. Returns at most ${MAX_GLOB} paths.`,
+      `Skips files ignored by git, .git and node_modules (node_modules is searched when path is inside one). Returns at most ${MAX_GLOB} paths.`,
     inputSchema: {
       type: "object",
       properties: { pattern: str, path: str },
@@ -421,13 +430,14 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
       const out: string[] = [];
       let more = false;
       const match = globMatcher(pattern);
+      const skip = skipDirs(root);
       const tracked = await gitFiles(root);
       const candidates = tracked
         ? filterAsync(tracked, async (rel) => match(rel) && Boolean((await statOrUndefined(path.join(root, rel)))?.isFile()))
         : scanGlob(root, match, signal);
       for await (const rel of candidates) {
         signal.throwIfAborted();
-        if (rel.split(/[\\/]/).some((seg) => SKIP_DIRS.has(seg))) continue;
+        if (rel.split(/[\\/]/).some((seg) => skip.has(seg))) continue;
         if (out.length >= MAX_GLOB) {
           more = true;
           break;
@@ -580,14 +590,15 @@ async function gitFiles(root: string): Promise<string[] | undefined> {
 }
 
 export async function listFiles(root: string, signal: AbortSignal): Promise<Iterable<string> | AsyncIterable<string>> {
+  const skip = skipDirs(root);
   const tracked = await gitFiles(root);
-  if (!tracked) return walk(root, signal);
-  return tracked.filter((rel) => !rel.split("/").some((seg) => SKIP_DIRS.has(seg))).map((rel) => path.join(root, rel));
+  if (!tracked) return walk(root, signal, true, skip);
+  return tracked.filter((rel) => !rel.split("/").some((seg) => skip.has(seg))).map((rel) => path.join(root, rel));
 }
 
 /** 不在 git 仓库里时的 glob：遍历目录，跳过隐藏文件和目录（和原先 Bun.Glob#scan 的默认行为一致），产出相对路径 */
 async function* scanGlob(root: string, match: (rel: string) => boolean, signal: AbortSignal): AsyncIterable<string> {
-  for await (const full of walk(root, signal)) {
+  for await (const full of walk(root, signal, true, skipDirs(root))) {
     const rel = path.relative(root, full).split(path.sep).join("/");
     if (rel.split("/").some((seg) => seg.startsWith("."))) continue;
     if (match(rel)) yield rel;
@@ -598,7 +609,7 @@ async function* filterAsync<T>(items: Iterable<T>, keep: (item: T) => Promise<bo
   for (const item of items) if (await keep(item)) yield item;
 }
 
-async function* walk(dir: string, signal: AbortSignal, top = true): AsyncIterable<string> {
+async function* walk(dir: string, signal: AbortSignal, top = true, skip: ReadonlySet<string> = SKIP_DIRS): AsyncIterable<string> {
   signal.throwIfAborted();
   let found;
   try {
@@ -614,7 +625,7 @@ async function* walk(dir: string, signal: AbortSignal, top = true): AsyncIterabl
   for (const e of entries) {
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
-      if (!SKIP_DIRS.has(e.name)) yield* walk(full, signal, false);
+      if (!skip.has(e.name)) yield* walk(full, signal, false, skip);
     } else if (e.isFile()) {
       yield full;
     }

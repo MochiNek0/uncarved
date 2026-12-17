@@ -7,7 +7,7 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { Tool } from "uncarved";
-import { display, listFiles, statOrUndefined } from "./fs.ts";
+import { display, listFiles, skipDirs, statOrUndefined } from "./fs.ts";
 import { globMatcher, spawn, text, type Proc } from "./sys.ts";
 
 const MAX_MATCHES = 200;
@@ -61,7 +61,7 @@ export function grepTool(cwd: string, opts: GrepOptions = {}): Tool {
     name: "grep",
     description:
       "Search file contents with a regular expression (JavaScript syntax). Searches path (a file or directory, default: the working directory), " +
-      `optionally only files matching the glob include (e.g. "*.ts" matches at any depth; "src/**/*.ts" limits it to src). Skips files ignored by git, binary files and .git/node_modules. ` +
+      `optionally only files matching the glob include (e.g. "*.ts" matches at any depth; "src/**/*.ts" limits it to src). Skips files ignored by git, binary files and .git/node_modules (node_modules is searched when path is inside one). ` +
       `output_mode: "content" (default) returns "file:line:text" for matches and "file-line-text" for context lines, at most ${MAX_MATCHES} matches; ` +
       `"files" returns only the paths of matching files; "count" returns "file:count". ` +
       `context (0-${MAX_CONTEXT}) adds that many lines before and after each match in content mode. ` +
@@ -189,7 +189,9 @@ async function ripgrep(rg: string, s: Search): Promise<Found | undefined | "miss
 }
 
 async function ripgrepOnce(rg: string, s: Search, sorted: boolean): Promise<Found | undefined | "missing"> {
-  const args = [...(sorted ? ["--sort", "path"] : []), "--hidden", "--glob", "!.git", "--glob", "!node_modules", "--max-filesize", `${MAX_FILE_BYTES}`];
+  // 在 node_modules 里搜（查依赖包的源码）时不跳过 node_modules，见 skipDirs
+  const skip = skipDirs(s.root).has("node_modules") ? ["--glob", "!node_modules"] : [];
+  const args = [...(sorted ? ["--sort", "path"] : []), "--hidden", "--glob", "!.git", ...skip, "--max-filesize", `${MAX_FILE_BYTES}`];
   // files、count 模式用不到每一行的内容：让 ripgrep 只报文件名（和行数），不用逐条解析 JSON
   if (s.mode === "content") args.push("--json");
   else if (s.mode === "files") args.push("--files-with-matches", "--null");

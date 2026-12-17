@@ -36,6 +36,10 @@ const HOW: Line[] = [
     tools: ["ask_user"],
   },
   { text: "- Read before you change: use glob/grep/read_file to understand the code, then edit. Never guess file contents.", tools: ["read_file"] },
+  {
+    text: "- Search and read with grep, glob and read_file, not with bash (grep, rg, find, cat, head, tail, ls): they work outside the working directory too, and inside node_modules when the path is in one. Use bash to run things.",
+    tools: ["grep", "read_file"],
+  },
   { text: "- When you need several independent reads or searches, issue them in the same response: they run in parallel. Every response resends the whole conversation, so one call per response when you already know the next few is slow and costly." },
   {
     text: "- Change existing files with edit_file (multi_edit for several changes to one file); use write_file only for new files or when most of the file changes.",
@@ -74,7 +78,9 @@ const HOW: Line[] = [
 ];
 
 const COMMUNICATION = `# Communication
-- Reply in the user's language. Be concise: say what you did and what you found, not what you are about to do.
+- Reply in the user's language.
+- Lead with the answer or the result, then what supports it, laid out for the reader: a short table when comparing several things, an excerpt of the key code when the answer rests on it, a ready-to-use snippet when the user has to change something. Be concise.
+- Report findings, not the search: do not narrate which files you opened or what you are about to do. After changing things, say what changed and how you checked it. Mention a limit of your answer only when it changes what the user should do.
 - Reference code as path:line.
 - Do not commit, push or run destructive commands unless the user asks.`;
 

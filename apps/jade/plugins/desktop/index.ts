@@ -2,11 +2,23 @@
 // 命令、显示方式、补全、快捷键都来自注册表插件，这里不认识任何具体功能。
 
 import { definePlugin, type Jade, type Updater } from "@uncarved/jade-api";
-import type { Commands, Completions, Cost, Keys, Models, Modes, Renderers, Schedules, SessionIndex, Settings, Undo, Withdraw } from "@uncarved/jade-api/services";
+import type { Commands, Completions, Cost, Keys, Models, Modes, Prompts, Renderers, Schedules, SessionIndex, Settings, Undo, Withdraw } from "@uncarved/jade-api/services";
 import { Children } from "./children.ts";
 import { desktopFrontend } from "./frontend.ts";
 import { SYSTEM_KEY, toSections } from "./system.ts";
 import { DesktopUI } from "./ui.ts";
+
+/**
+ * 只给顶层会话（用户在窗口里看的）：窗口把回复里本地文件的 Markdown 链接画成可点的链接，在右栏预览、跳到那一行，
+ * 所以请模型把提到的文件写成链接，不写纯文本的 path:line（同 DeepSeek Harness 的提示词）。
+ * 窗口只预览工作目录里的文件，外面的文件写成行内代码，路径看得全
+ */
+export const FILE_LINKS =
+  "- The user reads your replies in Jade Desktop, which renders Markdown and opens links to local files in a side preview at the given line. " +
+  "So instead of plain path:line, outside code blocks and commands, link every mention of an existing file in the working directory, repeats and tables included: " +
+  "[app.ts:42](</absolute/path/to/app.ts#L42>), with #L42-L50 for a range and no line part when none applies. " +
+  "Label a link with the file name (add parent directories only to tell files apart) and keep the full path in the target. " +
+  "Write files outside the working directory as inline code with their full path.";
 
 const ui = new DesktopUI();
 const children = new Children();
@@ -55,7 +67,10 @@ export default definePlugin({
       },
     });
     const parent = ctx.session.parent;
-    if (!parent) return;
+    if (!parent) {
+      ctx.service<Prompts>("prompts@1")?.add({ text: FILE_LINKS });
+      return;
+    }
     const forget = ui.child(ctx.session.id, parent.sessionId);
     const gone = children.open(ctx.session.id, { parent: parent.sessionId, eventId: parent.eventId, subscribe: (fn) => ctx.session.subscribe(fn) });
     ctx.signal.addEventListener(

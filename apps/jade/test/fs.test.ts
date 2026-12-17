@@ -289,6 +289,19 @@ describe.each(variants)("grep (%s)", (_name, rg) => {
     expect((await exec(tools, "grep", { pattern: "nothing" })).text).toBe("No matches");
   });
 
+  test("node_modules is skipped, except when the search starts inside one (a dependency's own nested packages)", async () => {
+    const cwd = await workspace();
+    const nested = path.join(cwd, "node_modules", "pkg", "node_modules", "@s", "x", "src");
+    await mkdir(nested, { recursive: true });
+    await writeFile(path.join(nested, "agent.ts"), "const needle = 1;\n");
+    const tools = fsTools(cwd, { rg });
+    expect((await exec(tools, "grep", { pattern: "needle" })).text).toBe("No matches");
+    const found = (await exec(tools, "grep", { pattern: "needle", path: "node_modules/pkg", output_mode: "files" })).text;
+    expect(found.replaceAll("\\", "/")).toContain("node_modules/@s/x/src/agent.ts");
+    const globbed = (await exec(tools, "glob", { pattern: "**/agent.ts", path: "node_modules/pkg" })).text;
+    expect(globbed.replaceAll("\\", "/")).toContain("node_modules/@s/x/src/agent.ts");
+  });
+
   test("head_limit and glob, the names other tools use", async () => {
     const { tools } = await repo();
     expect((await exec(tools, "grep", { pattern: "foo", glob: "*.ts" })).text).toBe("a.ts:2:foo two\na.ts:6:foo six");

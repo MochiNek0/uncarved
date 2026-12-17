@@ -175,7 +175,14 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
       for (const a of box.querySelectorAll<HTMLElement>("a.file-link:not([data-checked])")) {
         a.dataset.checked = "";
         const rel = relPath(cwd, a.dataset.path!);
-        const drop = () => a.isConnected && a.replaceWith(...a.childNodes);
+        // 换回原来的字：完整的路径留在提示里（链接的字只是文件名时，看得出指的是哪个）
+        const drop = () => {
+          if (!a.isConnected) return;
+          const span = document.createElement("span");
+          span.title = a.title;
+          span.append(...a.childNodes);
+          a.replaceWith(span);
+        };
         if (!rel) drop();
         else if (!props.files) a.classList.add("ok");
         else void fileExists(props.files, cwd, rel).then((ok) => (ok ? a.classList.add("ok") : drop()));

@@ -187,6 +187,9 @@ describe("jade --desktop", () => {
     expect(items[0]).toMatchObject({ text: "hello" });
     expect(items[1]).toMatchObject({ text: "one <hello>" });
     expect(items[2]).toMatchObject({ reason: "end" });
+    // 窗口会把本地文件的链接画成可点的：请模型把提到的文件写成链接
+    const system = d.items(s).find((i) => i.kind === "system") as { sections: { plugin: string; text: string }[] } | undefined;
+    expect(system?.sections.some((x) => x.plugin === "jade/desktop" && x.text.includes("Jade Desktop"))).toBe(true);
     // 一轮用了多久：从用户的消息到结束，模型回复前等了 200 ms
     expect((items[2] as { ms?: number }).ms).toBeGreaterThanOrEqual(150);
     const phases = d.notes("session/phase", s).map((m) => m.params!.busy);
