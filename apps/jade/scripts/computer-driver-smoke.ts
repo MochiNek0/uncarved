@@ -253,90 +253,12 @@ async function chromePick() {
     if (!box) return;
     const got = await driver.pick(box, "large", signal());
     check(got === "Large", `pick chose Large (${JSON.stringify(got)})`);
-    if (got !== "Large" && platform === "macos") {
-      await driver.key(["esc"], signal());
-      axDump(browser.pid!, box);
-    }
     for (let k = 0; k < 10 && !(title = await driver.title(signal())).startsWith("picked Large"); k++) await driver.settle(300, 1000, false, signal());
     check(title.startsWith("picked Large"), `the page got the change (${JSON.stringify(title)})`);
     check((await driver.pick(box, "Huge", signal())) === undefined, "pick leaves the dropdown alone when no option matches");
   } finally {
     browser.kill();
   }
-}
-
-/** 诊断（macOS 上 pick 没成时）：照 pick 的步骤一步步做，打印每一步的结果码；菜单开着时在整个应用里找名字是 Large 的菜单项 */
-function axDump(pid: number, box: Element) {
-  const script = String.raw`
-import ApplicationServices
-import Foundation
-let app = AXUIElementCreateApplication(${pid})
-AXUIElementSetMessagingTimeout(app, 2)
-func attr(_ e: AXUIElement, _ n: String) -> AnyObject? { var v: AnyObject?; return AXUIElementCopyAttributeValue(e, n as CFString, &v) == .success ? v : nil }
-func kids(_ e: AXUIElement) -> [AXUIElement] { (attr(e, "AXChildren") as? [AXUIElement]) ?? [] }
-func s(_ e: AXUIElement, _ n: String) -> String { attr(e, n).map { String(describing: $0) } ?? "-" }
-func acts(_ e: AXUIElement) -> [String] { var v: CFArray?; AXUIElementCopyActionNames(e, &v); return (v as? [String]) ?? [] }
-func all(_ e: AXUIElement, _ d: Int, _ f: (AXUIElement) -> Bool, _ out: inout [AXUIElement]) { if d > 30 { return }; if f(e) { out.append(e) }; for c in kids(e) { all(c, d + 1, f, &out) } }
-// 同 matchAt：列出的控件的中心问是什么，往上走 6 层，打印每层的 role、subrole、frame；再同 inWeb 往上找 AXWebArea
-let bx = ${box.x}.0, by = ${box.y}.0, bw = ${box.width}.0, bh = ${box.height}.0
-print("listed combobox \(bx),\(by) \(bw)x\(bh)")
-let sys = AXUIElementCreateSystemWide()
-AXUIElementSetMessagingTimeout(sys, 1.0)
-var hit: AXUIElement?
-let hr = AXUIElementCopyElementAtPosition(sys, Float(bx + bw / 2), Float(by + bh / 2), &hit)
-print("element at centre: \(hr.rawValue)")
-if var e = hit {
-  for k in 0..<8 {
-    var pos: AnyObject?, size: AnyObject?
-    var pt = CGPoint.zero, sz = CGSize.zero
-    if AXUIElementCopyAttributeValue(e, "AXPosition" as CFString, &pos) == .success { AXValueGetValue(pos as! AXValue, .cgPoint, &pt) }
-    if AXUIElementCopyAttributeValue(e, "AXSize" as CFString, &size) == .success { AXValueGetValue(size as! AXValue, .cgSize, &sz) }
-    print("  up \(k): \(s(e, "AXRole")) \(s(e, "AXSubrole")) enabled=\(s(e, "AXEnabled")) frame \(pt.x),\(pt.y) \(sz.width)x\(sz.height)")
-    guard let p = attr(e, "AXParent") else { break }
-    e = p as! AXUIElement
-  }
-}
-var pops: [AXUIElement] = []
-all(app, 0, { s($0, "AXRole") == "AXPopUpButton" && s($0, "AXValue") == "Small" }, &pops)
-if let p0 = pops.first {
-  var cur = p0, web = false
-  for _ in 0..<60 { guard let p = attr(cur, "AXParent") else { break }; cur = p as! AXUIElement; if s(cur, "AXRole") == "AXWebArea" { web = true; break } }
-  print("popup under AXWebArea: \(web)")
-}
-print("web popups: \(pops.count)")
-guard let p = pops.first else { exit(0) }
-AXUIElementSetMessagingTimeout(p, 1.5)
-print("popup actions \(acts(p)) children \(kids(p).map { s($0, "AXRole") + ":" + s($0, "AXValue") })")
-var settable: DarwinBoolean = false
-AXUIElementIsAttributeSettable(p, "AXValue" as CFString, &settable)
-print("popup AXValue settable \(settable.boolValue)")
-let t0 = Date()
-print("press popup: \(AXUIElementPerformAction(p, "AXPress" as CFString).rawValue) in \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
-for k in 0..<15 {
-  usleep(100_000)
-  var items: [AXUIElement] = []
-  all(p, 0, { s($0, "AXRole") == "AXMenuItem" }, &items)
-  if items.count > 1 || k == 14 { print("after \((k + 1) * 100) ms items under popup: \(items.map { s($0, "AXValue") + "/" + s($0, "AXTitle") })"); break }
-}
-print("app children: \(kids(app).map { s($0, "AXRole") + ":" + s($0, "AXTitle") })")
-var large: [AXUIElement] = []
-all(app, 0, { s($0, "AXRole") == "AXMenuItem" && (s($0, "AXValue") == "Large" || s($0, "AXTitle") == "Large") }, &large)
-print("Large items in the app: \(large.count)")
-for (k, l) in large.enumerated() {
-  var sel: DarwinBoolean = false
-  AXUIElementIsAttributeSettable(l, "AXSelected" as CFString, &sel)
-  print("  #\(k) parent \(attr(l, "AXParent").map { s($0 as! AXUIElement, "AXRole") } ?? "-") actions \(acts(l)) selected settable \(sel.boolValue)")
-}
-if let l = large.first {
-  AXUIElementSetMessagingTimeout(l, 1.5)
-  print("press Large: \(AXUIElementPerformAction(l, "AXPress" as CFString).rawValue)")
-  usleep(500_000)
-  print("popup value now \(s(p, "AXValue"))")
-}
-`;
-  const file = path.join(mkdtempSync(path.join(tmpdir(), "jade-axdump-")), "dump.swift");
-  writeFileSync(file, script);
-  spawnSync("swift", [file], { stdio: "inherit", timeout: 120_000 });
 }
 
 /** 后台模式（press、fill）：空的输入框 field 给焦点、设成 Bo，再按名字是 button 的按钮 */
