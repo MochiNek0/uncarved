@@ -249,9 +249,12 @@ export function Shell(props: { app: App; host: Host }) {
   // 换档（并排 ↔ 盖满）时右栏的宽度过渡一下，对话像侧栏收起那样被挤掉；平时改窗口宽度不过渡，不然右栏跟不上窗口
   const [switching, setSwitching] = createSignal(false);
   let switchTimer: ReturnType<typeof setTimeout> | undefined;
+  // 单独做成 memo：layout 每次都是新对象，on(() => layout().mode) 会在每次改宽度时都跑，
+  // 拖宽右栏时 panel-switching 一直开着，宽度带着 0.2s 过渡追鼠标，拖起来发粘
+  const mode = createMemo(() => layout().mode);
   createEffect(
     on(
-      () => layout().mode,
+      mode,
       () => {
         setSwitching(true);
         clearTimeout(switchTimer);

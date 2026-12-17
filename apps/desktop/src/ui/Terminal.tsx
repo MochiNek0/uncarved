@@ -29,6 +29,8 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; s
   const term = new XTerm({
     fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono").trim() || "monospace",
     fontSize: 13,
+    // xterm 6 用 canvas 量字高，取整后比 Cascadia Code 真正的上下沿矮零点几像素，g、j、y 的尾巴正好贴底，行一裁就缺一截：留一点行距
+    lineHeight: 1.1,
     cursorBlink: true,
     scrollback: 5000,
     theme: theme(),
