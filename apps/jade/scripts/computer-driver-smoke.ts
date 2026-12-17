@@ -242,12 +242,14 @@ async function chromePick() {
     let box: Element | undefined;
     for (let k = 0; k < 10 && !box; k++) {
       const els = await driver.elements(80, signal());
-      // Chrome 自己的工具栏里也有下拉框：要网页里那个（值是 Small）
-      box = els.find((e) => e.role === "combobox" && (e.value === "Small" || e.name === "Small"));
+      // Chrome 自己的工具栏里也有下拉框：要网页里那个（值是 Small；Linux 不列下拉框的值，就要网页的 document 里面的）
+      const doc = els.find((e) => e.role === "document" && e.name.startsWith("jade pick"));
+      const inDoc = (e: Element) => !!doc && e.x >= doc.x && e.y >= doc.y && e.x + e.width <= doc.x + doc.width && e.y + e.height <= doc.y + doc.height;
+      box = els.find((e) => e.role === "combobox" && (e.value === "Small" || e.name === "Small" || inDoc(e)));
       if (!box && k === 9) console.log(`elements (${els.length}):\n  ${show(els)}`);
       if (!box) await driver.settle(500, 1000, false, signal());
     }
-    check(!!box, "the <select> is a combobox in the element list, with Small");
+    check(!!box, "the <select> is a combobox in the element list (value Small, or inside the page)");
     if (!box) return;
     const got = await driver.pick(box, "large", signal());
     check(got === "Large", `pick chose Large (${JSON.stringify(got)})`);
