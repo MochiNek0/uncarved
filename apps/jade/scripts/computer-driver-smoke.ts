@@ -220,9 +220,6 @@ try {
   driver.close();
 }
 
-const PICK_PAGE = `<!doctype html><title>jade pick</title><body style="font:20px sans-serif">
-<select id="s" style="font-size:20px" onchange="document.title='picked ' + this.value"><option>Small</option><option>Medium</option><option>Large</option></select></body>`;
-
 /** 后台模式的 pick（macOS、Linux）：Chrome 网页里的 <select> 不点开就选上 Large，网页收到 change（标题变成 picked Large） */
 async function chromePick() {
   const exe = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium"].find((f) => existsSync(f));
@@ -230,7 +227,8 @@ async function chromePick() {
   if (!driver.pick) return check(false, "pick: the driver has pick");
   const dir = mkdtempSync(path.join(tmpdir(), "jade-smoke-chrome-"));
   const page = path.join(dir, "pick.html");
-  writeFileSync(page, PICK_PAGE);
+  writeFileSync(page, `<!doctype html><title>jade pick</title><body style="font:20px sans-serif">
+<select id="s" style="font-size:20px" onchange="document.title='picked ' + this.value"><option>Small</option><option>Medium</option><option>Large</option></select></body>`);
   const before = await driver.foreground(signal());
   // 无障碍树要 Chrome 自己打开（--force-renderer-accessibility）；Linux 的 CI 里没有沙盒要的权限
   const browser = spawn(exe, [`--user-data-dir=${path.join(dir, "profile")}`, "--no-first-run", "--no-default-browser-check", "--new-window",
