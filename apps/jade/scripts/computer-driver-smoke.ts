@@ -251,8 +251,7 @@ async function chromePick() {
     const got = await driver.pick(box, "large", signal());
     check(got === "Large", `pick chose Large (${JSON.stringify(got)})`);
     if (got !== "Large" && platform === "macos") axDump(browser.pid!);
-    await driver.settle(300, 1500, false, signal());
-    title = await driver.title(signal());
+    for (let k = 0; k < 10 && !(title = await driver.title(signal())).startsWith("picked Large"); k++) await driver.settle(300, 1000, false, signal());
     check(title.startsWith("picked Large"), `the page got the change (${JSON.stringify(title)})`);
     check((await driver.pick(box, "Huge", signal())) === undefined, "pick leaves the dropdown alone when no option matches");
   } finally {

@@ -1129,8 +1129,13 @@ func axPick(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ want: String, _ web: Bool,
     let r = AXUIElementPerformAction(e, kAXPressAction as CFString)
     guard r == .success || r == .cannotComplete else { return "OK -" }
     opened = true
-    usleep(200_000)
-    best = match(menuItems(e))
+    // 菜单要过一会儿才挂上来（CI 上 200 ms 还没有）：最多等 1.5 s
+    for _ in 0..<15 {
+      usleep(100_000)
+      let items = menuItems(e)
+      best = match(items)
+      if best != nil || items.count > 1 { break }
+    }
   }
   func close() {
     guard opened else { return }
