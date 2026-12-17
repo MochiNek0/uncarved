@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "api": "^1",
   "entry": "./index.ts",
+  "provides": ["schedule@1"],
   "optional": ["commands@1", "ui@1"],
   "config": {
     "checkSeconds": {

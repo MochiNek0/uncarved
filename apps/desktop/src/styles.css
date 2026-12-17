@@ -3133,6 +3133,11 @@ button.primary,
 .sidebar-head .icon-button {
   padding: 2px;
 }
+/* 新会话下面的"定时任务"：和文件夹的行同高 */
+.side-nav {
+  margin-top: 8px;
+  min-height: 32px;
+}
 .session .when {
   font-size: var(--text-xs);
   flex: none;
@@ -3657,6 +3662,118 @@ dl.meta dd {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* ---------- 定时任务页（ui/Schedules.tsx）：版式同方块图那页，卡片、表单同设置里的模型页 ---------- */
+
+.sched-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-md);
+}
+.sched-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 16px;
+}
+.sched-folder {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  padding: 0 4px;
+}
+.sched-folder .t-dim {
+  font-weight: 400;
+  font-size: var(--text-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sched-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px 10px 16px;
+}
+.sched-row.off .sched-name {
+  color: var(--fg-dim);
+}
+.sched-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.sched-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sched-meta {
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+}
+.sched-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  font-size: var(--text-xs);
+}
+.sched-editor textarea {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+  font-size: var(--text-sm);
+  resize: vertical;
+  min-height: 72px;
+}
+.sched-editor textarea:focus {
+  border-color: var(--accent);
+}
+.form-grid.sched-grid {
+  grid-template-columns: 1fr 1fr;
+}
+.sched-when {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 16px;
+}
+.sched-when .form-field.wide {
+  flex: 1 1 100%;
+}
+.sched-days {
+  display: flex;
+  gap: 4px;
+}
+.sched-days button {
+  width: 34px;
+  height: 30px;
+  padding: 0;
+  font-size: var(--text-sm);
+  background: var(--bg);
+}
+.sched-days button.on,
+.sched-days button.on:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.sched-upcoming {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--text-xs);
 }
 
 /* ---------- 动效：系统要求少动时不动 ---------- */

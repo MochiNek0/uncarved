@@ -15,6 +15,7 @@ import ChevronDown from "lucide-solid/icons/chevron-down";
 import ChevronLeft from "lucide-solid/icons/chevron-left";
 import ChevronRight from "lucide-solid/icons/chevron-right";
 import ChevronUp from "lucide-solid/icons/chevron-up";
+import Clock from "lucide-solid/icons/clock";
 import CircleAlert from "lucide-solid/icons/circle-exclamation-point";
 import CircleQuestionMark from "lucide-solid/icons/circle-question-mark";
 import CircleX from "lucide-solid/icons/circle-x";
@@ -42,6 +43,8 @@ import FileDiff from "lucide-solid/icons/file-diff";
 import PanelLeft from "lucide-solid/icons/panel-left";
 import PanelRight from "lucide-solid/icons/panel-right";
 import Paperclip from "lucide-solid/icons/paperclip";
+import Pause from "lucide-solid/icons/pause";
+import Play from "lucide-solid/icons/play";
 import Pencil from "lucide-solid/icons/pencil";
 import Plus from "lucide-solid/icons/plus";
 import Puzzle from "lucide-solid/icons/puzzle";
@@ -138,6 +141,10 @@ export const I = {
   subagent: make(Bot),
   wrap: make(WrapText),
   warning: make(TriangleAlert),
+  /** 定时任务；立即运行、暂停 */
+  schedule: make(Clock),
+  run: make(Play),
+  pause: make(Pause),
   plugin: make(Puzzle),
   price: make(Coins),
   folderOpen: make(FolderOpen),

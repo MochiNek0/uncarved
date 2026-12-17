@@ -226,6 +226,8 @@ export interface AppState {
   home?: string;
   /** 开着的设置和它的哪一页 */
   settings?: SettingsPage;
+  /** 中间显示的是窗口自己的页（侧栏"新会话"下面的"定时任务"），盖住会话和空白页；选会话、文件夹、回方块图时关掉 */
+  page?: "schedules";
   /** 空白页的方块图（activity）：几个指标各自按日期分组；还没取到时没有 */
   activity?: ActivityData;
   /** 插件的按钮正在做的：插件 → 最近一行进度（plugins/progress） */

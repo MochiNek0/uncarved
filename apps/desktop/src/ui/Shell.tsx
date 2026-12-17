@@ -20,6 +20,7 @@ import { narrow, prefs } from "../prefs.ts";
 import { DIFF, panel, panelLayout, type PanelHost } from "../panel.ts";
 import { Settings } from "./Settings.tsx";
 import { Overview } from "./Overview.tsx";
+import { Schedules } from "./Schedules.tsx";
 import { Setup } from "./Setup.tsx";
 import { Jobs } from "./Toolbar.tsx";
 import { Menu } from "./Menu.tsx";
@@ -60,6 +61,7 @@ const m = messages(
     loadingSessions: "Loading sessions",
     moreFolders: "Show more folders",
     settings: "Settings",
+    schedules: "Scheduled tasks",
     dragResize: "Drag to resize",
     phaseAttention: "Open · waiting for your answer",
     phaseBusy: "Open · working",
@@ -113,6 +115,7 @@ const m = messages(
     loadingSessions: "正在加载会话",
     moreFolders: "显示更多文件夹",
     settings: "设置",
+    schedules: "定时任务",
     dragResize: "拖动调整宽度",
     phaseAttention: "已打开 · 等你回答",
     phaseBusy: "已打开 · 运行中",
@@ -325,6 +328,16 @@ export function Shell(props: { app: App; host: Host }) {
         </div>
         <div class="work-body">
           <main>
+            {/* 窗口自己的页（定时任务）盖住会话和空白页 */}
+            <Show
+              when={st.page !== "schedules"}
+              fallback={
+                <>
+                  <TopBar side={side} changes={changes} />
+                  <Schedules app={a} />
+                </>
+              }
+            >
             <Show
               when={session()}
               fallback={
@@ -364,6 +377,7 @@ export function Shell(props: { app: App; host: Host }) {
                   </Show>
                 </>
               )}
+            </Show>
             </Show>
             <StatusBar app={a} />
           </main>
@@ -659,6 +673,10 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
       </div>
       <button class="new-session" onClick={fresh}>
         <I.newSession /> {m().newSession}
+      </button>
+      {/* 窗口自己的页：在新会话下面、文件夹上面 */}
+      <button class={`nav-item side-nav ${st.page === "schedules" ? "on" : ""}`} onClick={() => props.app.showSchedules()}>
+        <I.schedule /> <span>{m().schedules}</span>
       </button>
       <div class="sidebar-head">
         <span class="name">{m().workspaces}</span>

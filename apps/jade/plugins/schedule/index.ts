@@ -1,13 +1,13 @@
 // jade/schedule：定时任务。任务存在 $JADE_HOME/state/schedules.json，重启后还在；
 // 到点时投到创建它的目录里正在运行的 jade 的当前会话（正在跑就排在本轮之后），没有 jade 开着就等着，
 // 下次打开时错过的几次只补一次。不能提问的前端（jade -p）不投递。
-// 管理入口：/schedule 命令和给模型的 schedule_create、schedule_list、schedule_edit 工具，共用同一份存储。
+// 管理入口：/schedule 命令、给模型的 schedule_create、schedule_list、schedule_edit 工具和给前端的 schedule@1（桌面版的定时任务页），共用同一份存储。
 
 import path from "node:path";
 import type { Tool, UserInput } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
-import type { Commands } from "@uncarved/jade-api/services";
-import { parseCron } from "./cron.ts";
+import type { Commands, ScheduledTask, Schedules } from "@uncarved/jade-api/services";
+import { nextRun, parseCron } from "./cron.ts";
 import { claimDue, nextAt, sameDir, ScheduleStore, type Task, unclaim } from "./store.ts";
 
 const ID = "jade/schedule";
@@ -113,6 +113,37 @@ function listing(tasks: Task[], cwd: string): string {
   return sorted.map((t) => describe(t, cwd)).join("\n");
 }
 
+/** schedule@1 给出的样子：不带投递的去向和会话 id */
+function publicTask(t: Task): ScheduledTask {
+  const { target: _target, last, ...rest } = t;
+  return { ...rest, ...(last ? { lastRun: last.at } : {}) };
+}
+
+/** cron 从 from 起的下几次触发时间 */
+export function preview(cron: string, count = 3, from = new Date()): string[] {
+  const c = parseCron(cron);
+  const out: string[] = [];
+  for (let d = nextRun(c, from); d && out.length < Math.min(Math.max(count, 1), 10); d = nextRun(c, d)) out.push(d.toISOString());
+  return out;
+}
+
+function schedules(store: ScheduleStore): Schedules {
+  return {
+    list: async () => (await store.list()).map(publicTask),
+    create: async (opts) => publicTask(await createTask(store, opts)),
+    edit: async (id, action, patch) => {
+      const t = await editTask(store, id, action, patch);
+      return t && publicTask(t);
+    },
+    preview: (cron, count) => preview(cron, count),
+    message: async (id) => {
+      const t = (await store.list()).find((x) => x.id === id);
+      if (!t) throw new Error(`no scheduled task ${id}`);
+      return messageText(t);
+    },
+  };
+}
+
 const messageText = (t: Task) => `[Scheduled task "${t.title}" (${t.id})]\n${t.prompt}`;
 
 /** 到点时发给模型的消息 */
@@ -210,6 +241,7 @@ function tools(store: ScheduleStore, cwd: string): Tool[] {
 export default definePlugin({
   process(ctx) {
     const store = new ScheduleStore(ctx.home);
+    ctx.provide("schedule@1", schedules(store));
     ctx.service<Commands>("commands@1")?.register({
       name: "schedule",
       args: "[add|once|pause|resume|rm|run] …",

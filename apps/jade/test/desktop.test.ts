@@ -644,6 +644,44 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
+  test("schedule/* lists, creates, edits and previews the scheduled tasks /schedule keeps", async () => {
+    const d = await desktop([]);
+    const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
+    expect(info.services.schedule).toBe(true);
+    expect(await d.call("schedule/list")).toEqual({ tasks: [] });
+
+    const { task } = await d.call("schedule/create", { prompt: "summarize the commits", cron: "0 9 * * 1-5", cwd: d.cwd, title: "Commits" });
+    expect(task).toMatchObject({ title: "Commits", prompt: "summarize the commits", cron: "0 9 * * 1-5", recurring: true, cwd: d.cwd, status: "active" });
+    expect(Date.parse(task.next)).toBeGreaterThan(Date.now());
+    // 不给出投递的去向
+    expect(task.target).toBeUndefined();
+    // 和 /schedule 是同一份
+    const stored = JSON.parse(await readFile(path.join(d.home, "state", "schedules.json"), "utf8"));
+    expect(stored.tasks.map((t: { id: string }) => t.id)).toEqual([task.id]);
+
+    expect((await d.call("schedule/edit", { id: task.id, action: "pause" })).task).toMatchObject({ status: "paused" });
+    expect((await d.call("schedule/edit", { id: task.id, action: "pause" })).task.next).toBeUndefined();
+    const edited = (await d.call("schedule/edit", { id: task.id, action: "update", cron: "30 8 * * *", recurring: false })).task;
+    expect(edited).toMatchObject({ cron: "30 8 * * *", recurring: false, status: "paused" });
+    expect((await d.call("schedule/edit", { id: task.id, action: "resume" })).task.status).toBe("active");
+    expect((await d.call("schedule/message", { id: task.id })).text).toBe(`[Scheduled task "Commits" (${task.id})]\nsummarize the commits`);
+
+    const { next } = await d.call("schedule/preview", { cron: "0 9 * * *", count: 2 });
+    expect(next).toHaveLength(2);
+    expect(new Date(next[0]).getHours()).toBe(9);
+    // 写错的 cron、没有的任务：1008 带原因
+    expect(await d.call("schedule/preview", { cron: "0 25 * * *" })).toMatchObject({ error: { code: 1008, message: expect.stringContaining("hour") } });
+    expect(await d.call("schedule/create", { prompt: "x", cron: "0 9 30 2 *", cwd: d.cwd })).toMatchObject({ error: { code: 1008, message: expect.stringContaining("never fires") } });
+    expect(await d.call("schedule/edit", { id: "nope", action: "pause" })).toMatchObject({ error: { code: 1008 } });
+    expect(await d.call("schedule/edit", { id: task.id, action: "explode" })).toMatchObject({ error: { code: -32602 } });
+    expect(await d.call("schedule/create", { cron: "0 9 * * *", cwd: d.cwd })).toMatchObject({ error: { code: -32602 } });
+
+    expect(await d.call("schedule/edit", { id: task.id, action: "delete" })).toEqual({});
+    expect(await d.call("schedule/list")).toEqual({ tasks: [] });
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
   test("/clear replaces the tab's session and says so with session/replaced", async () => {
     const d = await desktop([{ say: "one" }, { say: "two" }]);
     const s = await opened(d);

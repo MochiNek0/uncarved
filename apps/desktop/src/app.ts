@@ -8,7 +8,7 @@ import { batch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
-import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelLimit, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
+import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelLimit, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ScheduledTask, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
 import { metricsOf } from "./activity.ts";
 import { panel } from "./panel.ts";
 import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, modelFields, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
@@ -413,10 +413,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /**
    * 窗口里有自己的按钮、菜单、设置页的命令：输入框的 / 列表里不列，打出来照样能用。
    * 侧栏和新会话（resume、clear）、模型选择（model）、权限模式（mode）、回复上的复制按钮（copy）、状态栏的花费（cost）、
-   * 设置里的建议开关（suggest）、电脑操作（computer）、搜索（search）、"插件"页（plugins）。
+   * 设置里的建议开关（suggest）、电脑操作（computer）、搜索（search）、"插件"页（plugins）、侧栏的"定时任务"页（schedule）。
    * 这是外壳自己的界面，所以名单在外壳里；jade 的 commands/list 全部列出（2026-12-16 起，之前由 jade/desktop 去掉它们）
    */
-  const WINDOW_HAS = new Set(["resume", "clear", "model", "mode", "copy", "cost", "suggest", "computer", "search", "plugins"]);
+  const WINDOW_HAS = new Set(["resume", "clear", "model", "mode", "copy", "cost", "suggest", "computer", "search", "plugins", "schedule"]);
 
   /** 握手后：命令、补全的触发字符、插件的键、权限模式（取不到的就没有） */
   async function extras(ws: string, c: Connection, info: InitializeResult) {
@@ -702,6 +702,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       if (!a.folders.includes(ws)) a.folders.push(ws);
       a.selected = ws;
       a.current = undefined;
+      a.page = undefined;
     });
     storage?.setFolders(state.folders.map((k) => state.workspaces[k]!.cwd));
     return ws;
@@ -781,6 +782,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     update((a) => {
       a.selected = ws;
       a.current = undefined;
+      a.page = undefined;
     });
     // 失败过的不自动重试：失败页上有"重试"
     if (state.workspaces[ws]?.process === "stopped") void connect(ws);
@@ -793,6 +795,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     update((a) => {
       a.selected = undefined;
       a.current = undefined;
+      a.page = undefined;
     });
 
   /** 插件清单变了（desktop.md 5.4）：问用户要不要接受 */
@@ -832,14 +835,15 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   async function newSession(ws = state.selected): Promise<string | undefined> {
     if (!ws) return undefined;
     // 回复之前用户去看了别的（别的会话、别的文件夹、方块图）：会话照样建好，不把用户拉回来
-    const before = { current: state.current, selected: state.selected };
+    const before = { current: state.current, selected: state.selected, page: state.page };
     try {
       const opened = await request<Opened>(ws, "session/open");
       update((a) => {
         a.sessions[opened.session] = { ...emptySession(opened.session, ws, opened.title), ...modelFields(opened.model, a.workspaces[ws]) };
-        if (a.current === before.current && a.selected === before.selected) {
+        if (a.current === before.current && a.selected === before.selected && a.page === before.page) {
           a.current = opened.session;
           a.selected = ws;
+          a.page = undefined;
         }
       });
       flushEarly(opened.session);
@@ -856,6 +860,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       update((a) => {
         a.current = id;
         a.selected = a.sessions[id]!.ws;
+        a.page = undefined;
       });
       return;
     }
@@ -864,6 +869,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       a.sessions[id] = { ...emptySession(id, ws, a.workspaces[ws]?.sessions.find((x) => x.id === id)?.title), loading: true };
       a.current = id;
       a.selected = ws;
+      a.page = undefined;
     });
     const prev = opening.get(id);
     let settle!: () => void;
@@ -1151,6 +1157,28 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const jadeUpdateStatus = (ws: string, channel: UpdateChannel = "stable") => request<UpdateStatus>(ws, "update/status", { channel });
   const jadeUpdateLog = (ws: string) => request<UpdateLog>(ws, "update/log", { lines: 80 });
 
+  // 侧栏"新会话"下面的"定时任务"页：任务是整个 JADE_HOME 的（全部文件夹），问设置用的那个 jade。出错时抛出原因，页面上显示
+  const showSchedules = () => setState("page", "schedules");
+  const scheduleList = () => request<{ tasks: ScheduledTask[] }>(settingsWs()!, "schedule/list").then((r) => r.tasks);
+  const createSchedule = (task: { prompt: string; cron: string; cwd: string; title?: string; recurring: boolean }) =>
+    request<{ task: ScheduledTask }>(settingsWs()!, "schedule/create", task).then((r) => r.task);
+  const editSchedule = (id: string, action: "update" | "pause" | "resume" | "delete", patch: { prompt?: string; cron?: string; title?: string; recurring?: boolean } = {}) =>
+    request<{ task?: ScheduledTask }>(settingsWs()!, "schedule/edit", { id, action, ...patch }).then((r) => r.task);
+  const previewSchedule = (cron: string) => request<{ next: string[] }>(settingsWs()!, "schedule/preview", { cron, count: 3 }).then((r) => r.next);
+
+  /** 立即运行：在任务的文件夹里开一个新会话，发出到点时会发的那条消息（不移动下一次） */
+  async function runSchedule(task: ScheduledTask) {
+    try {
+      const { text } = await request<{ text: string }>(settingsWs()!, "schedule/message", { id: task.id });
+      const ws = ensureWorkspace(task.cwd, false);
+      select(ws);
+      const id = await newSession(ws);
+      if (id) await request(ws, "session/submit", { session: id, text });
+    } catch (e) {
+      failed(e);
+    }
+  }
+
   /** 打开设置，page 是哪一页；不给时停在上次那页 */
   const openSettings = (page?: SettingsPage) => setState("settings", page ?? state.settings ?? "general");
   const closeSettings = () => setState("settings", undefined);
@@ -1335,6 +1363,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     fetchModelList,
     openSettings,
     closeSettings,
+    showSchedules,
+    scheduleList,
+    createSchedule,
+    editSchedule,
+    previewSchedule,
+    runSchedule,
     showView,
     selectStep,
     setMode,

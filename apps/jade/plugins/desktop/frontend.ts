@@ -12,7 +12,7 @@ import type { Frontend, OpenOptions, Session, SessionManager, StartedSession, Te
 import { errorText, type ImageInput, InputController } from "@uncarved/jade-api/frontend";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
 import { diffLines, diffStats, unifiedPatch } from "@uncarved/jade-api/diff";
-import type { CardBlock, Commands, Completions, Cost, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Settings, Undo, Withdraw } from "@uncarved/jade-api/services";
+import type { CardBlock, Commands, Completions, Cost, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, ScheduleAction, Schedules, SessionIndex, Settings, Undo, Withdraw } from "@uncarved/jade-api/services";
 import type { Jade } from "@uncarved/jade-api";
 import { activity } from "./activity.ts";
 import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, type Replayed, replayOf, withThumbs } from "./items.ts";
@@ -42,6 +42,8 @@ export const NO_CHANGES = 1005;
 export const MODEL_FAILED = 1006;
 /** plugins/set、plugins/run 被插件拒绝或失败：message 是原因 */
 export const PLUGIN_FAILED = 1007;
+/** schedule/* 被 jade/schedule 拒绝（cron 写错、没有这个任务、存储的锁拿不到）：message 是原因 */
+export const SCHEDULE_FAILED = 1008;
 
 /** session/trace 最多回这么多步（最近的） */
 const MAX_TRACE = 5000;
@@ -106,6 +108,8 @@ export interface DesktopServices {
   settings?: () => Settings | undefined;
   /** 每个插件的状态（jade@1） */
   jade?: Jade;
+  /** 定时任务（窗口的定时任务页）；同 modes：jade/schedule 可选地要 ui@1，取的时候再取 */
+  schedules?: () => Schedules | undefined;
 }
 
 /** 一个会话发给外壳的对话：标签页里的会话，或者被 session/watch 的子会话 */
@@ -751,6 +755,44 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     );
   }
 
+  /** schedule/*：参数照 schedule@1 检查一遍，插件拒绝的原因原样给外壳 */
+  async function schedule(method: string, p: Record<string, unknown>): Promise<unknown> {
+    const s = services.schedules?.();
+    if (!s) throw new RpcFailure(NOT_FOUND, `${method} needs the jade/schedule plugin, which is not enabled`);
+    const opt = (key: string) => {
+      const v = p[key];
+      if (v !== undefined && typeof v !== "string") throw new RpcFailure(BAD_PARAMS, `"${key}" must be a string`);
+      return v as string | undefined;
+    };
+    if (p.recurring !== undefined && typeof p.recurring !== "boolean") throw new RpcFailure(BAD_PARAMS, '"recurring" must be a boolean');
+    const recurring = p.recurring as boolean | undefined;
+    const fields = { ...(opt("title") !== undefined ? { title: opt("title")! } : {}), ...(recurring !== undefined ? { recurring } : {}) };
+    try {
+      switch (method) {
+        case "schedule/list":
+          return { tasks: await s.list() };
+        case "schedule/create":
+          return { task: await s.create({ prompt: str(p, "prompt"), cron: str(p, "cron"), cwd: str(p, "cwd"), ...fields }) };
+        case "schedule/edit": {
+          const action = str(p, "action");
+          if (!["update", "pause", "resume", "delete"].includes(action)) throw new RpcFailure(BAD_PARAMS, '"action" must be update, pause, resume or delete');
+          const patch = { ...fields, ...(opt("prompt") !== undefined ? { prompt: opt("prompt")! } : {}), ...(opt("cron") !== undefined ? { cron: opt("cron")! } : {}) };
+          const task = await s.edit(str(p, "id"), action as ScheduleAction, patch);
+          return task ? { task } : {};
+        }
+        case "schedule/preview": {
+          const count = typeof p.count === "number" ? p.count : undefined;
+          return { next: s.preview(str(p, "cron"), count) };
+        }
+        default:
+          return { text: await s.message(str(p, "id")) };
+      }
+    } catch (e) {
+      if (e instanceof RpcFailure) throw e;
+      throw new RpcFailure(SCHEDULE_FAILED, reason(e));
+    }
+  }
+
   async function handle(method: string, p: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
     switch (method) {
       case "initialize": {
@@ -768,7 +810,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           ...(branch ? { branch } : {}),
           ...(current ? { model: modelInfo(current) } : {}),
           ...(modes ? { mode: modes.current() } : {}),
-          services: { sessions: index !== undefined, steer: true, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined && opts.sessions.canDelete?.() !== false, rename: index?.rename !== undefined, models: models?.saveService !== undefined, activity: true, plugins: services.jade !== undefined, update: true },
+          services: { sessions: index !== undefined, steer: true, withdraw: withdraw !== undefined, completions: completions !== undefined, keys: keys !== undefined, modes: modes !== undefined, undo: undo?.changes !== undefined, delete: opts.sessions.delete !== undefined && opts.sessions.canDelete?.() !== false, rename: index?.rename !== undefined, models: models?.saveService !== undefined, activity: true, plugins: services.jade !== undefined, update: true, schedule: services.schedules?.() !== undefined },
         };
       }
 
@@ -1119,6 +1161,13 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         modes.set(mode);
         return {};
       }
+      // 定时任务（窗口的定时任务页）：全部目录的，和 /schedule 是同一份存储
+      case "schedule/list":
+      case "schedule/create":
+      case "schedule/edit":
+      case "schedule/preview":
+      case "schedule/message":
+        return schedule(method, p);
       default:
         throw new RpcFailure(NOT_FOUND, `unknown method ${method}`);
     }

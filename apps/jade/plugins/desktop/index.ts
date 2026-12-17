@@ -2,7 +2,7 @@
 // 命令、显示方式、补全、快捷键都来自注册表插件，这里不认识任何具体功能。
 
 import { definePlugin, type Jade, type Updater } from "@uncarved/jade-api";
-import type { Commands, Completions, Cost, Keys, Models, Modes, Renderers, SessionIndex, Settings, Undo, Withdraw } from "@uncarved/jade-api/services";
+import type { Commands, Completions, Cost, Keys, Models, Modes, Renderers, Schedules, SessionIndex, Settings, Undo, Withdraw } from "@uncarved/jade-api/services";
 import { Children } from "./children.ts";
 import { desktopFrontend } from "./frontend.ts";
 import { SYSTEM_KEY, toSections } from "./system.ts";
@@ -34,6 +34,7 @@ export default definePlugin({
         undo: () => ctx.service<Undo>("undo@1"),
         settings: () => ctx.service<Settings>("settings@1"),
         cost: () => ctx.service<Cost>("cost@1"),
+        schedules: () => ctx.service<Schedules>("schedule@1"),
         ...optional("jade", ctx.service<Jade>("jade@1")),
       }),
     );
