@@ -38,6 +38,15 @@ pub(crate) fn inside(cwd: &str, rel: &str) -> Result<PathBuf, String> {
     Ok(full)
 }
 
+/// 预览读文件、列目录用的路径：相对路径要在工作区里（inside）；绝对路径是对话里点的工作区之外的文件链接
+/// （例如装好的依赖包的源码），同 dsh 只读地给看，和 read_image 一样不限目录。HTML 预览服务（preview.rs）仍只给工作区里的
+pub(crate) fn resolve(cwd: &str, path: &str) -> Result<PathBuf, String> {
+    if Path::new(path).is_absolute() {
+        return fs::canonicalize(path).map_err(|e| format!("cannot open {path}: {e}"));
+    }
+    inside(cwd, path)
+}
+
 #[derive(Serialize)]
 pub struct Entry {
     name: String,
@@ -84,7 +93,7 @@ fn ignored_names(dir: &Path, names: &[&str]) -> HashSet<String> {
 }
 
 fn list(cwd: &str, path: &str, check_ignored: bool) -> Result<Listing, String> {
-    let dir = inside(cwd, path)?;
+    let dir = resolve(cwd, path)?;
     let mut entries = Vec::new();
     for e in fs::read_dir(&dir).map_err(|e| format!("cannot read {path}: {e}"))?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -131,7 +140,7 @@ fn sniff_text(bytes: Vec<u8>) -> TextFile {
 /// 读一个文件来预览：太大的、二进制的（含 NUL 或不是 UTF-8）不给内容
 #[tauri::command]
 pub fn read_text(cwd: String, path: String) -> Result<TextFile, String> {
-    let full = inside(&cwd, &path)?;
+    let full = resolve(&cwd, &path)?;
     let size = fs::metadata(&full).map_err(|e| format!("cannot read {path}: {e}"))?.len();
     if size > MAX_TEXT {
         return Ok(TextFile { too_large: true, ..Default::default() });
@@ -347,6 +356,10 @@ mod tests {
         assert!(inside(&cwd, "a/../../x").is_err());
         let abs = dir.join("a").to_string_lossy().into_owned();
         assert!(inside(&cwd, &abs).is_err());
+        // 绝对路径（工作区外的文件链接）只读地给；相对路径照样不能出工作区
+        assert!(resolve(&cwd, &abs).is_ok());
+        assert!(resolve(&cwd, "../x").is_err());
+        assert!(list(&cwd, &abs, false).is_ok());
         let listing = list(&cwd, "a", false).unwrap();
         assert_eq!(listing.entries.len(), 1);
         assert_eq!(read_text(cwd, "a/b.txt".into()).unwrap().text.as_deref(), Some("hi"));

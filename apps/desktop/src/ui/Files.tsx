@@ -6,7 +6,7 @@ import { createEffect, createMemo, createResource, createSignal, For, Match, on,
 import { createStore, produce } from "solid-js/store";
 import { messages } from "../i18n.ts";
 import { highlight, langOf, onCodeAction, renderMarkdownFile, sanitize } from "../markdown.ts";
-import { type PanelHost, resolveRel } from "../panel.ts";
+import { absolute, type PanelHost, resolveRel } from "../panel.ts";
 import { prefs } from "../prefs.ts";
 import { I } from "./icons.tsx";
 import { parts } from "./Review.tsx";
@@ -299,7 +299,8 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
   const ext = extOf(props.path);
   const image = IMAGES.has(ext);
   const markdown = ext === "md" || ext === "markdown";
-  const page = ext === "html" || ext === "htm";
+  // 工作区外的文件（对话里的链接）：HTML 预览服务只给工作区里的，看源码
+  const page = (ext === "html" || ext === "htm") && !absolute(props.path);
   const [rendered, setRendered] = createSignal(true);
   /** HTML 预览运行页面的脚本：每次打开都从静态预览开始 */
   const [run, setRun] = createSignal(false);

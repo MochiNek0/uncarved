@@ -7,7 +7,7 @@ import type { App } from "../app.ts";
 import { intlLocale, messages } from "../i18n.ts";
 import { runTime } from "../format.ts";
 import { newStreamed, onCodeAction, renderMarkdown, streamMarkdown } from "../markdown.ts";
-import { fileExists, type PanelHost, relPath } from "../panel.ts";
+import { fileExists, linkPath, type PanelHost } from "../panel.ts";
 import type { CardBlock, Item } from "../protocol.ts";
 import { answersOf, doing, type Segment, segments, summary, userMessages } from "../steps.ts";
 import type { SessionState } from "../store.ts";
@@ -174,7 +174,7 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
       if (!cwd) return;
       for (const a of box.querySelectorAll<HTMLElement>("a.file-link:not([data-checked])")) {
         a.dataset.checked = "";
-        const rel = relPath(cwd, a.dataset.path!);
+        const rel = linkPath(cwd, a.dataset.path!);
         // 换回原来的字：完整的路径留在提示里（链接的字只是文件名时，看得出指的是哪个）
         const drop = () => {
           if (!a.isConnected) return;
@@ -656,16 +656,15 @@ function TurnEnd(props: { app: App; s: SessionState; item: Of<"turn"> }) {
       <Show when={props.item.reason === "aborted"}>
         <div class="turn-end t-warn">{props.item.ms !== undefined ? m().interruptedIn(runTime(props.item.ms)) : m().interrupted}</div>
       </Show>
-      <Show when={props.item.changes?.length || props.item.untracked}>
+      {/* 只有列得出改了的文件时才有卡片：只跑了 shell 命令（untracked）、没改文件的一轮不写"改了 0 个文件" */}
+      <Show when={changes().length}>
         <div class="card changes">
           <div class="card-head">
             <span class="call">
-              {m().changedFiles(props.item.changes?.length ?? 0)}
+              {m().changedFiles(changes().length)}
             </span>
           </div>
-          <Show when={changes().length}>
-            <Files files={shown()} current={reviewing()} onOpen={(f) => void props.app.openReview(props.s.id, props.item.id, f.path)} />
-          </Show>
+          <Files files={shown()} current={reviewing()} onOpen={(f) => void props.app.openReview(props.s.id, props.item.id, f.path)} />
           <Show when={!all() && changes().length > CHANGES_SHOWN}>
             <button class="link more-files" onClick={() => setAll(true)}>
               {m().more(changes().length - CHANGES_SHOWN)}

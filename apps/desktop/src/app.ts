@@ -10,7 +10,7 @@ import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
 import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelLimit, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ScheduledTask, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
 import { metricsOf } from "./activity.ts";
-import { panel, relPath } from "./panel.ts";
+import { linkPath, panel } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, modelFields, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
 
@@ -1263,12 +1263,13 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   }
 
   /**
-   * 对话里点了文件链接：在右栏预览这个文件（打开右栏），有行号时跳到那一行。路径从会话的工作区算，出了工作区的只提示一下。
+   * 对话里点了文件链接：在右栏预览这个文件（打开右栏），有行号时跳到那一行。路径从会话的工作区算；工作区外的绝对路径也预览（只读），
+   * 出了工作区的相对路径只提示一下。
    * 文件在不在由预览去读，没有时预览里写着为什么打不开
    */
   function openFileAt(ws: string, path: string, line?: number) {
     const cwd = state.workspaces[ws]?.cwd;
-    const rel = cwd ? relPath(cwd, path) : undefined;
+    const rel = cwd ? linkPath(cwd, path) : undefined;
     if (!rel) return toast(m().outsideFolder(path), "warning");
     panel.openFile(ws, rel, false, line);
     prefs.setReviewOpen(true);

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { fileExists, MAIN_MIN, panel, panelLayout, relPath, resolveRel } from "../src/panel.ts";
+import { fileExists, linkPath, MAIN_MIN, panel, panelLayout, relPath, resolveRel } from "../src/panel.ts";
 
 test("文件链接只给在的文件：列所在的文件夹看有没有，有盘符的不分大小写；文件夹不在算没有，没列全算有；同一个文件夹 5 s 内只列一次", async () => {
   const asked: string[] = [];
@@ -136,4 +136,19 @@ test("侧栏、对话、右栏怎么摆（照 deepseek-harness）：右栏先缩
   expect(L(900, 0)).toEqual({ mode: "dock", width: 500, sideDrawer: false });
   // 窄窗口：侧栏是抽屉，右栏盖满
   expect(panelLayout({ window: 700, side: 260, want: 520, open: true, narrow: true })).toEqual({ mode: "full", width: 700, sideDrawer: true });
+});
+
+test("文件链接：工作区里的换成相对路径，工作区外的绝对路径原样给（右栏只读地预览），出了工作区的相对路径不给", async () => {
+  expect(linkPath("C:\\work\\repo", "C:/work/repo/src/app.ts")).toBe("src/app.ts");
+  expect(linkPath("C:\\work\\repo", "/D:/nvm/node_modules/pkg/src/agent.ts")).toBe("D:/nvm/node_modules/pkg/src/agent.ts");
+  expect(linkPath("C:\\work\\repo", "D:\\nvm\\x.ts")).toBe("D:/nvm/x.ts");
+  expect(linkPath("/home/me/repo", "/opt/lib/x.ts")).toBe("/opt/lib/x.ts");
+  expect(linkPath("/home/me/repo", "../other/x.ts")).toBeUndefined();
+  expect(linkPath("/home/me/repo", "/opt/../etc/x")).toBeUndefined();
+  // 工作区外的文件在不在：列它的文件夹（绝对路径）
+  const asked: string[] = [];
+  const host = { listDir: async (_cwd: string, dir: string) => (asked.push(dir), { entries: [{ name: "agent.ts", dir: false }] }) };
+  expect(await fileExists(host, "C:\\work\\repo", "D:/nvm/pkg/src/agent.ts", 50_000)).toBe(true);
+  expect(await fileExists(host, "C:\\work\\repo", "D:/agent.ts", 50_000)).toBe(true);
+  expect(asked).toEqual(["D:/nvm/pkg/src", "D:/"]);
 });

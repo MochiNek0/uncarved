@@ -37,7 +37,7 @@ const HOW: Line[] = [
   },
   { text: "- Read before you change: use glob/grep/read_file to understand the code, then edit. Never guess file contents.", tools: ["read_file"] },
   {
-    text: "- Search and read with grep, glob and read_file, not with bash (grep, rg, find, cat, head, tail, ls): they work outside the working directory too, and inside node_modules when the path is in one. Use bash to run things.",
+    text: "- Search, list and read with grep, glob, list_dir and read_file, not with bash (grep, rg, find, ls, cat, head, tail): they work outside the working directory too, and inside node_modules when the path is in one. Use bash to run things, and for what these tools cannot see, such as environment variables.",
     tools: ["grep", "read_file"],
   },
   { text: "- When you need several independent reads or searches, issue them in the same response: they run in parallel. Every response resends the whole conversation, so one call per response when you already know the next few is slow and costly." },

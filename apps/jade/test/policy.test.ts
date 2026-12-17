@@ -115,6 +115,14 @@ describe("policy", () => {
     expect(d("auto", "bash", { command: "cat ~/.aws/credentials" })).toBe("ask");
     expect(d("auto", "bash", { command: `ls "${path.dirname(dep)}"/*` })).toBe("ask");
     expect(d("auto", "bash", { command: `touch "${dep}"` })).toBe("ask");
+    // cd 到外面再读（查依赖包的源码时几乎每条都这样）：只读的放行；之后改东西、cd 到敏感的目录、目标带变量的照旧先问；ask 模式也照旧问
+    const pkg = path.dirname(dep);
+    expect(d("auto", "bash", { command: `cd "${pkg}" && grep -rn foo . | head -20; sed -n 1,40p "${path.basename(dep)}"` })).toBe("allow");
+    expect(d("auto", "bash", { command: `cd "${pkg}" && touch x` })).toBe("ask");
+    expect(d("auto", "bash", { command: `cd "${pkg}" && cat ../../.env` })).toBe("ask");
+    expect(d("auto", "bash", { command: `cd "${path.join(home, ".ssh")}" && ls` })).toBe("ask");
+    expect(d("auto", "bash", { command: "cd $DSH_INSTALL_DIR && ls" })).toBe("ask");
+    expect(d("ask", "bash", { command: `cd "${pkg}" && ls` })).toBe("ask");
     expect(d("readonly", "bash", { command: `cat "${dep}"` })).toBe("ask");
   });
 

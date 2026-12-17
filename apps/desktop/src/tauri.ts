@@ -38,7 +38,8 @@ export const tauriPanel: PanelHost = {
   readText: (cwd, path) => invoke("read_text", { cwd, path }),
   async imageUrl(cwd, path) {
     // read_image 只读那四种图片，并且限大小
-    const bytes = await invoke<ArrayBuffer>("read_image", { path: `${cwd.replace(/[\\/]+$/, "")}/${path}` });
+    const full = /^(?:\/|[a-z]:\/)/i.test(path) ? path : `${cwd.replace(/[\\/]+$/, "")}/${path}`;
+    const bytes = await invoke<ArrayBuffer>("read_image", { path: full });
     return URL.createObjectURL(new Blob([bytes]));
   },
   async remoteImageUrl(url) {

@@ -105,6 +105,20 @@ export function relPath(cwd: string, path: string): string | undefined {
   return out.length ? out.join("/") : undefined;
 }
 
+/**
+ * 文件链接在右栏打开时用的路径：工作区里的换成相对路径（relPath），工作区外的绝对路径原样给（"/" 分隔，
+ * "/D:/x" 这种去掉前面的 "/"）：右栏只读地预览它（Rust 的 panel::resolve）。出了工作区的相对路径给 undefined
+ */
+export function linkPath(cwd: string, path: string): string | undefined {
+  const rel = relPath(cwd, path);
+  if (rel) return rel;
+  const p = path.trim().replace(/\\/g, "/").replace(/^\/([a-z]:\/)/i, "$1");
+  return /^(?:\/|[a-z]:\/)/i.test(p) && !p.split("/").includes("..") ? p : undefined;
+}
+
+/** 绝对路径：工作区外的文件 */
+export const absolute = (path: string) => /^(?:\/|[a-z]:\/)/i.test(path);
+
 /** fileExists 读过的文件夹：每个文件夹记 5 s，一轮里新建的文件过一会儿也认得出 */
 const dirs = new Map<string, { at: number; names: Promise<Set<string> | "unknown"> }>();
 
@@ -116,7 +130,8 @@ export function fileExists(host: Pick<PanelHost, "listDir">, cwd: string, rel: s
   const win = /^[a-z]:/i.test(cwd);
   const fold = (x: string) => (win ? x.toLowerCase() : x);
   const i = rel.lastIndexOf("/");
-  const dir = i < 0 ? "" : rel.slice(0, i);
+  // "/x" 在根目录里
+  const dir = i < 0 ? "" : (rel.slice(0, i) || "/").replace(/^[a-z]:$/i, "$&/");
   const key = `${cwd}\n${fold(dir)}`;
   let c = dirs.get(key);
   if (!c || now - c.at > 5000) {

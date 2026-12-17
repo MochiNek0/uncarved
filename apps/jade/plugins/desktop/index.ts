@@ -10,15 +10,13 @@ import { DesktopUI } from "./ui.ts";
 
 /**
  * 只给顶层会话（用户在窗口里看的）：窗口把回复里本地文件的 Markdown 链接画成可点的链接，在右栏预览、跳到那一行，
- * 所以请模型把提到的文件写成链接，不写纯文本的 path:line（同 DeepSeek Harness 的提示词）。
- * 窗口只预览工作目录里的文件，外面的文件写成行内代码，路径看得全
+ * 所以请模型把提到的文件写成链接，不写纯文本的 path:line（同 DeepSeek Harness 的提示词）。工作区外的文件（依赖包的源码）右栏也只读地预览
  */
 export const FILE_LINKS =
   "- The user reads your replies in Jade Desktop, which renders Markdown and opens links to local files in a side preview at the given line. " +
-  "So instead of plain path:line, outside code blocks and commands, link every mention of an existing file in the working directory, repeats and tables included: " +
+  "So instead of plain path:line, outside code blocks and commands, link every mention of an existing local file, repeats and tables included: " +
   "[app.ts:42](</absolute/path/to/app.ts#L42>), with #L42-L50 for a range and no line part when none applies. " +
-  "Label a link with the file name (add parent directories only to tell files apart) and keep the full path in the target. " +
-  "Write files outside the working directory as inline code with their full path.";
+  "Label a link with the file name (add parent directories only to tell files apart) and keep the full absolute path in the target.";
 
 const ui = new DesktopUI();
 const children = new Children();

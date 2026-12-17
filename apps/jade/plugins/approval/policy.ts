@@ -745,8 +745,13 @@ export function policy(opts: PolicyOptions): Policy {
       }
       if (c.words[0]!.value === "cd") {
         const target = c.words[1];
-        // 不带参数的 cd 回到 home；cd 到外面以后，后面的相对路径都说不清了
-        if (!target || c.words.length > 2 || target.glob || target.value.startsWith("-") || bases.some((b) => pathOutside(b, target.value, false))) return undefined;
+        // 不带参数的 cd 回到 home
+        if (!target || c.words.length > 2 || target.glob || target.value.startsWith("-")) return undefined;
+        // cd 到工作目录外面：只在 reads（auto 模式）时认，目标要是写明的、不敏感的路径（同 readableOutside，不带变量）。
+        // 之后的命令按新目录检查：只读的读那里照样放行，改东西的碰到的路径都在外面，先问。
+        // 查依赖包的源码时模型几乎每条都是 "cd /d/…/node_modules/pkg; grep …"，以前每条都交给审查（2026-12-17 的会话里审查比模型本身还花时间）
+        const leaves = bases.some((b) => pathOutside(b, target.value, false));
+        if (leaves && !(reads && !/[$`]/.test(target.value) && bases.every((b) => readableOutside(b, target.value, false)))) return undefined;
         if (!piped) pipeOk = uniq(bases.map((b) => path.resolve(b, nativePath(target.value))));
       } else if (!bases.every((b) => ruled?.(c.words, b))) {
         // 规则覆盖的命令：前缀之后的参数在 ruled 里看过路径
