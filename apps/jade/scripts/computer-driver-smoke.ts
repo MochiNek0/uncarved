@@ -357,10 +357,18 @@ async function userGuard(make: () => Driver, at: readonly [number, number]) {
   const took = Date.now() - t0;
   check(took < 400, `four moves in a row did not wait for the user (${took} ms): jade's own input does not count`);
   const t1 = Date.now();
-  const after = await driver.idle(signal());
+  let after = await driver.idle(signal());
   console.log(`idle after the moves ${JSON.stringify(after)}`);
   check(after.ms >= t1 - t0, `idle still counts from before jade's moves (${after.ms} ms)`);
-  if (want !== "mutter") check(after.seen !== undefined && after.seen < Date.now() - t0, `the monitor saw jade's moves (last event ${after.seen} ms ago)`);
+  if (want !== "mutter") {
+    // 监听的事件是异步送到的：CI 机器慢时问得太早还没收到（2026-12-17 的 linux 收到前问了，seen 是 641 ms 前）。最多等 1 s
+    const seen = () => after.seen !== undefined && after.seen < Date.now() - t0;
+    for (const end = Date.now() + 1000; !seen() && Date.now() < end; ) {
+      await new Promise((r) => setTimeout(r, 50));
+      after = await driver.idle(signal());
+    }
+    check(seen(), `the monitor saw jade's moves (last event ${after.seen} ms ago)`);
+  }
   if (want === "xinput2") {
     const t2 = Date.now();
     const r = spawnSync("python3", ["-c", XTEST_MOVES], { stdio: "inherit" });
