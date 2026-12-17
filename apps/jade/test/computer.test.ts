@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
+import { blind, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, REPEAT_LIMIT, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
 import { ESC_TWICE_MS, StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
 import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
 import { CSHARP, virtualKey, windowsDriver } from "../plugins/computer/windows.ts";
@@ -2231,6 +2231,38 @@ describe("computer tool: what a click did", () => {
     expect(calls.at(-1)).toBe("shot 1280 q80");
     expect(firstText(r)).toContain("it probably landed on nothing, or missed what you aimed at)");
     expect(firstText(r)).not.toContain("red ring");
+  });
+
+  test("the same step done REPEAT_LIMIT times in a row with no change on screen is not done again", async () => {
+    const { run, calls } = setup({ probe: { unchanged: true } });
+    await run({ action: "screenshot" });
+    // 中间 zoom、wait 不重新数（跨调用）
+    for (let k = 0; k < REPEAT_LIMIT; k++) {
+      const r = await run({ action: "key", keys: "end" });
+      expect(firstText(r)).toContain("did not change");
+      if (k === 0) await run({ actions: [{ action: "wait", ms: 10 }] });
+    }
+    const before = calls.filter((c) => c === "key end").length;
+    const r = await run({ action: "key", keys: "end" });
+    expect(calls.filter((c) => c === "key end").length).toBe(before);
+    expect(firstText(r)).toContain(`this exact key was already done ${REPEAT_LIMIT} times in a row and the screen did not change`);
+    // 换一步（按 Home）不受影响，之后再按 End 重新数
+    await run({ action: "key", keys: "home" });
+    await run({ action: "key", keys: "end" });
+    expect(calls.filter((c) => c === "key end").length).toBe(before + 1);
+  });
+
+  test("a step that changed the screen does not count towards the repeat limit, nor does a scroll in between", async () => {
+    const moving = setup({});
+    await moving.run({ action: "screenshot" });
+    for (let k = 0; k < REPEAT_LIMIT + 2; k++) await moving.run({ action: "key", keys: "left" });
+    expect(moving.calls.filter((c) => c === "key left").length).toBe(REPEAT_LIMIT + 2);
+    const still = setup({ probe: { unchanged: true } });
+    await still.run({ action: "screenshot" });
+    for (let k = 0; k < REPEAT_LIMIT; k++) await still.run({ action: "key", keys: "end" });
+    await still.run({ action: "scroll", x: 100, y: 100, amount: -3 });
+    await still.run({ action: "key", keys: "end" });
+    expect(still.calls.filter((c) => c === "key end").length).toBe(REPEAT_LIMIT + 1);
   });
 
   test("when the screen does not change after a click, it waits a little longer and then says so", async () => {

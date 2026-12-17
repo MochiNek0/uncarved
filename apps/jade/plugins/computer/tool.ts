@@ -71,6 +71,12 @@ const SETTLE_MAX_MS = 1500;
 const NO_CHANGE_MS = 1000;
 /** 做完以后要看画面变没变的动作 */
 const WATCHED = new Set(["click", "drag", "key", "type"]);
+/**
+ * 同一步（参数一样）连着做了这么多次、每次画面都没变，下一次就不做（借鉴 DeskDive 的 REPEAT_ACTION_LIMIT）：
+ * ds-branch-full 的 scroll 里模型反复按 End 核对有没有滚到底，每次没变还多等约 1 s，一次运行合计 31 s。
+ * 只数画面没变的：游戏里连着按同一个方向键、每次都动了的不算
+ */
+export const REPEAT_LIMIT = 3;
 const MAX_WAIT_MS = 10_000;
 /** 后台模式做的步骤在结果里注明 */
 const VIA = "via UI Automation";
@@ -1389,10 +1395,22 @@ interface RunState {
   markRole?: string;
   /** 后台模式（ComputerOptions.background） */
   background?: true;
+  /** 子会话里跨调用的：上一步（WATCHED 里的）是什么、连着几次画面没变，见 REPEAT_LIMIT */
+  repeat?: Repeat;
   /** wait 用：上一个 wait 之后第一步做之前的前台窗口。之后前台换成别的窗口，就是步骤打开了新窗口 */
   avoid?: number;
   /** wait 用：上一步做之前、之后的前台窗口，和它让那个窗口变了没有（和做之前的 baseline 比） */
   last?: { before?: number; after?: number; changed?: boolean };
+}
+
+export interface Repeat {
+  key?: string;
+  n: number;
+}
+
+/** 认同一步用的：参数按名字排好序，编号、坐标、按键、文字一样就是同一步 */
+export function stepKey(s: Step): string {
+  return JSON.stringify(Object.keys(s).sort().map((k) => [k, (s as Record<string, unknown>)[k]]));
 }
 
 /** 按 view 检查每一步要点的地方（编号、坐标）；不对时返回错误 */
@@ -1502,6 +1520,13 @@ async function perform(
     }
     // 做之前记下画面，做完看变没变（wait、换窗口这些自己等的不看）；下一步是 wait 时也记，wait 用它知道这一步让窗口变了没有
     const watched = WATCHED.has(action);
+    const key = state.repeat && watched && !state.realtime ? stepKey(steps[i]!) : undefined;
+    if (key !== undefined && state.repeat!.key === key && state.repeat!.n >= REPEAT_LIMIT) {
+      throw new StepFailed(
+        `this exact ${action} was already done ${state.repeat!.n} times in a row and the screen did not change any of those times, so it was not done again: ` +
+          "doing it once more will not change anything. Look at the screenshot: if what you wanted is already there, go on or report; otherwise try something different",
+      );
+    }
     const watch = !state.realtime && !op.settles && !op.switches && (watched || steps[i + 1]?.action === "wait") && d.baseline ? d.baseline : undefined;
     if (watch) await quietly(watch(signal), signal);
     try {
@@ -1512,6 +1537,11 @@ async function perform(
       const outside = screen && err instanceof Error && !(err instanceof StoppedError) && err.message.includes("jade runs in") && outsideWindow(steps[i]!, screen);
       if (outside) throw new StepFailed(`${err.message}. ${outside}`);
       throw err;
+    }
+    // 不看画面的步骤（滚动、换窗口、没记 baseline 的……）：重新数；wait 不算，按 End、等一下、再按 End 还是同一件事
+    if (state.repeat && action !== "wait" && (key === undefined || !watch)) {
+      state.repeat.key = undefined;
+      state.repeat.n = 0;
     }
     state.moved = true;
     if (steps[i]!.action === "scroll") state.scrolled = true;
@@ -1529,6 +1559,11 @@ async function perform(
       }
       await quietly(watch(signal, true), signal);
       if (expect && r.sinceBaseline === false) done[done.length - 1] += ` ${unchanged(action, ms, state.markRole, !state.noRing)}`;
+      if (key !== undefined) {
+        const same = expect && r.sinceBaseline === false;
+        state.repeat!.n = same ? (state.repeat!.key === key ? state.repeat!.n + 1 : 1) : 0;
+        state.repeat!.key = same ? key : undefined;
+      }
     }
     known = await fg();
     state.last = { before, after: known, ...(watch && r.sinceBaseline !== undefined ? { changed: r.sinceBaseline } : {}) };
@@ -1701,6 +1736,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
   const driverOf = () => timedDriver(opts.driver(), () => clock);
   /** 最近一次截图 */
   let last: Look | undefined;
+  /** 同一步连着做、画面没变的次数（跨调用，见 REPEAT_LIMIT） */
+  const repeat: Repeat = { n: 0 };
   /** code 的脚本环境：几次 code 共用，globalThis 上放的函数和值留到下一次 */
   const scripts = scriptRunner();
   /**
@@ -2194,7 +2231,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     const d = driverOf();
     // 脚本里的编号先按模型看的截图算，look() 以后按最新的
     let view = tracking ? seen : last;
-    const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers", held: new Set(), ...(realtime ? { realtime } : {}), ...(opts.background ? { background: true as const } : {}) };
+    const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers", held: new Set(), ...(realtime ? { realtime } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
     const done: string[] = [];
     const host: ScriptHost = {
       // ended：脚本结束了（急停、超时、worker 没了），正在做的 act 做完这一步就停
@@ -2484,7 +2521,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       const done: string[] = [];
       const view = tracking ? seen : last;
       // 模型看的截图之后屏幕有没有可能变过：同一次回复里前面的调用已经跑过（last 换了）
-      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below", held: new Set(), ...(realtimeOf(input) ? { realtime: true } : {}), ...(opts.ring === false ? { noRing: true as const } : {}), ...(opts.background ? { background: true as const } : {}) };
+      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below", held: new Set(), ...(realtimeOf(input) ? { realtime: true } : {}), ...(opts.ring === false ? { noRing: true as const } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
       try {
         if (ops.some((o) => o.needsPoint)) {
           if (!view) {
