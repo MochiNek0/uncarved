@@ -242,11 +242,12 @@ async function chromePick() {
     let box: Element | undefined;
     for (let k = 0; k < 10 && !box; k++) {
       const els = await driver.elements(80, signal());
-      box = els.find((e) => e.role === "combobox");
+      // Chrome 自己的工具栏里也有下拉框：要网页里那个（值是 Small）
+      box = els.find((e) => e.role === "combobox" && (e.value === "Small" || e.name === "Small"));
       if (!box && k === 9) console.log(`elements (${els.length}):\n  ${show(els)}`);
       if (!box) await driver.settle(500, 1000, false, signal());
     }
-    check(!!box, "the <select> is a combobox in the element list");
+    check(!!box, "the <select> is a combobox in the element list, with Small");
     if (!box) return;
     const got = await driver.pick(box, "large", signal());
     check(got === "Large", `pick chose Large (${JSON.stringify(got)})`);
