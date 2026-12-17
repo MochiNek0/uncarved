@@ -105,6 +105,8 @@ async function setup(script: Step[], childScript: Step[] = []) {
   const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-home-")));
   const cwd = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-cwd-")));
   tmp.push(home, cwd);
+  // 不读本机 ~/.claude/CLAUDE.md：读到了会多一条 print 项（同 apps/jade/test/scripted-ui.ts）
+  await writeFile(path.join(home, "config.json"), JSON.stringify({ "jade/prompts": { claudeInstructions: false } }));
   const dir = path.join(home, "plugins", "fake-model");
   await mkdir(dir, { recursive: true });
   await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], optional: ["ui@1"], replaces: ["jade/models"] }));

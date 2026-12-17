@@ -18,6 +18,15 @@ import { CONTEXT_LIMIT_NOTE, OMITTED, subagentPrompt, taskTool, WRAP_UP } from "
 import { SEARCH_PROVIDERS } from "../plugins/web/web.ts";
 
 const SEARCH_KEYS = SEARCH_PROVIDERS.map((p) => p.env);
+/**
+ * 第 n 次请求的最后一条消息里有 text；没有时把每次请求的最后一条都列出来。
+ * macOS CI 上偶尔 cat 的结果只有 "Exit code 0"（2026-12-17，本机复现不出来），留着全貌好查是哪一步
+ */
+function expectSeen(requests: { messages: { content: unknown }[] }[], n: number, text: string) {
+  const lasts = requests.map((r) => textOf(r.messages.at(-1)!.content as never));
+  if (!lasts[n]?.includes(text)) throw new Error(`request ${n} lacks ${JSON.stringify(text)}; last message of each request:\n${JSON.stringify(lasts, null, 1)}`);
+}
+
 /** scriptedHost 默认是 yolo，子 Agent 不会问；要看它问的测试用 ask */
 const ASK = { "jade/approval": { mode: "ask" } };
 
@@ -447,7 +456,7 @@ report: a.txt is x`);
     const s = await host.sessions.open();
     await send(s, "go");
     expect(shared.requests[1]!.tools.map((t) => t.name)).toContain("bash");
-    expect(textOf(shared.requests[2]!.messages.at(-1)!.content)).toContain("hello");
+    expectSeen(shared.requests, 2, "hello");
     expect(textOf(shared.requests[3]!.messages.at(-1)!.content)).toContain("sub-agents can only run read-only commands");
     expect(existsSync(path.join(cwd, "a.txt"))).toBe(true);
   }, 30_000);
@@ -479,7 +488,7 @@ report: a.txt is x`);
     );
     const s = await host.sessions.open();
     await send(s, "go");
-    expect(textOf(shared.requests[2]!.messages.at(-1)!.content)).toContain("hello");
+    expectSeen(shared.requests, 2, "hello");
     expect(textOf(shared.requests[3]!.messages.at(-1)!.content)).toContain("sub-agents can only run read-only commands");
     expect(existsSync(path.join(cwd, "a.txt"))).toBe(true);
     expect(textOf(shared.requests[4]!.messages.at(-1)!.content)).toBe("report");
