@@ -1095,7 +1095,7 @@ func axFill(_ text: String) -> String {
 }
 
 // 网页里的下拉框里名字对得上的一项直接选上（先找一样的，不分大小写，再找名字里含有它、只有一个的），同 Windows 的 Pick。
-// 选项是下拉框下面的 AXMenuItem（Chrome 收起时也挂着），读不到时先 AXPress 展开（Safari 展开后才有），没选成再 AXCancel 收起。
+// 选项是下拉框下面的 AXMenuItem（名字在 AXValue 里），Chrome 收起时只挂着选中的那一项：对不上时先 AXPress 展开再找，没选成再 AXCancel 收起。
 // 程序自己的窗口照旧点开再点
 func menuItems(_ e: AXUIElement, _ depth: Int = 0) -> [AXUIElement] {
   if depth > 4 { return [] }
@@ -1112,24 +1112,26 @@ func itemName(_ e: AXUIElement) -> String {
 func axPick(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ want: String, _ web: Bool, _ option: String) -> String {
   guard let e = matchAt(x, y, w, h, want), web || inWeb(e), (attr(e, kAXEnabledAttribute) as? Bool) != false else { return "OK -" }
   AXUIElementSetMessagingTimeout(e, 1.5)
-  var items = menuItems(e)
+  let target = option.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  func match(_ items: [AXUIElement]) -> AXUIElement? {
+    var parts: [AXUIElement] = []
+    for i in items {
+      let n = itemName(i).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if n == target { return i }
+      if !n.isEmpty && n.contains(target) { parts.append(i) }
+    }
+    return parts.count == 1 ? parts[0] : nil
+  }
+  // Chrome 收起时下面只挂着选中的那一项：没有对得上的就 AXPress 展开（选项到了下面的 AXMenu 里）再找
+  var best = match(menuItems(e))
   var opened = false
-  if items.isEmpty && actionNames(e).contains(kAXPressAction as String) {
+  if best == nil && actionNames(e).contains(kAXPressAction as String) {
     let r = AXUIElementPerformAction(e, kAXPressAction as CFString)
     guard r == .success || r == .cannotComplete else { return "OK -" }
     opened = true
     usleep(200_000)
-    items = menuItems(e)
+    best = match(menuItems(e))
   }
-  let target = option.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  var best: AXUIElement?
-  var parts: [AXUIElement] = []
-  for i in items {
-    let n = itemName(i).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if n == target { best = i; break }
-    if !n.isEmpty && n.contains(target) { parts.append(i) }
-  }
-  if best == nil && parts.count == 1 { best = parts[0] }
   func close() {
     guard opened else { return }
     for m in children(e) where str(m, kAXRoleAttribute) == "AXMenu" { _ = AXUIElementPerformAction(m, kAXCancelAction as CFString) }
