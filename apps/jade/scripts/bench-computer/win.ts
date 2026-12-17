@@ -55,13 +55,16 @@ export async function openBrowser(url: string, profile: string, cleanup: (fn: ()
   if (!(await focusProfile(profile))) throw new Error("the bench browser could not be brought to the front; another window kept focus");
 }
 
-/** 把这个配置目录的浏览器窗口放到前台；返回它是不是前台窗口 */
+/**
+ * 把这个配置目录的浏览器窗口放到前台；返回它是不是前台窗口。已经在前台时什么都不按；不在时先按一下 shift（本进程收到最近一次输入，Windows 才让它换前台）。
+ * 原来不管在不在前台都按 alt：Chrome 把单按的 alt 当成把焦点给右上角的菜单按钮，之后的 ↑↓ 打开"自定义及控制 Google Chrome"，←→ 在工具栏里移动，网页收不到（ds-repeat-limit 的 merge，2026-12-17）
+ */
 async function focusProfile(profile: string): Promise<boolean> {
   const out = await ps(
     `Add-Type -Namespace Jade -Name W -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);'
 $ids = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like ${quote(`*--user-data-dir=${profile}*`)} } | ForEach-Object { [uint32]$_.ProcessId })
 $w = Get-Process -Id $ids -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-if ($w) { [Jade.W]::keybd_event(0x12, 0, 0, [IntPtr]::Zero); [Jade.W]::keybd_event(0x12, 0, 2, [IntPtr]::Zero); [void][Jade.W]::SetForegroundWindow($w.MainWindowHandle); Start-Sleep -Milliseconds 300 }
+if ($w -and [Jade.W]::GetForegroundWindow() -ne $w.MainWindowHandle) { [Jade.W]::keybd_event(0x10, 0, 0, [IntPtr]::Zero); [Jade.W]::keybd_event(0x10, 0, 2, [IntPtr]::Zero); [void][Jade.W]::SetForegroundWindow($w.MainWindowHandle); Start-Sleep -Milliseconds 300 }
 $p = [uint32]0; [void][Jade.W]::GetWindowThreadProcessId([Jade.W]::GetForegroundWindow(), [ref]$p)
 if ($ids -contains $p) { 'front' } else { 'other' }`,
   ).catch(() => "");

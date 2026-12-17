@@ -213,7 +213,7 @@ export async function openBlindApp(logFile: string, cleanup: (fn: () => Promise<
       `Add-Type -Namespace Jade -Name P -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);'
 $w = Get-Process -Id ${child.pid} -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq '${TITLE}' }
 if (-not $w) { 'none'; exit }
-if ([Jade.P]::GetForegroundWindow() -ne $w.MainWindowHandle) { [Jade.P]::keybd_event(0x12, 0, 0, [IntPtr]::Zero); [Jade.P]::keybd_event(0x12, 0, 2, [IntPtr]::Zero); [void][Jade.P]::SetForegroundWindow($w.MainWindowHandle); Start-Sleep -Milliseconds 300 }
+if ([Jade.P]::GetForegroundWindow() -ne $w.MainWindowHandle) { [Jade.P]::keybd_event(0x10, 0, 0, [IntPtr]::Zero); [Jade.P]::keybd_event(0x10, 0, 2, [IntPtr]::Zero); [void][Jade.P]::SetForegroundWindow($w.MainWindowHandle); Start-Sleep -Milliseconds 300 }
 if ([Jade.P]::GetForegroundWindow() -eq $w.MainWindowHandle) { 'front' } else { 'other' }`,
     ).catch(() => "none");
     if (out === "front") return;

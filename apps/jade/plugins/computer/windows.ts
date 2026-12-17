@@ -1900,7 +1900,7 @@ public static class JadeComputer {
     return sb.ToString();
   }
 
-  // 换到前台：Windows 只让前台进程换前台窗口，先挂到前台窗口的线程上（AttachThreadInput）；还不行就按一下 alt（最近一次输入是本进程的）再试
+  // 换到前台：Windows 只让前台进程换前台窗口，先挂到前台窗口的线程上（AttachThreadInput）；还不行就按一下 shift（最近一次输入是本进程的）再试
   static string Activate(long id) {
     IntPtr h = new IntPtr(id);
     if (!IsWindow(h)) return "ERR that window is no longer open: list the windows again";
@@ -1909,7 +1909,8 @@ public static class JadeComputer {
     if (!IsWindowVisible(h)) { ShowWindow(h, 5); if (!IsWindowVisible(h)) ShowWindow(h, 5); }
     if (IsIconic(h)) { ShowWindow(h, 9); if (IsIconic(h)) ShowWindow(h, 9); }
     for (int attempt = 0; attempt < 2 && GetForegroundWindow() != h; attempt++) {
-      if (attempt == 1) Send(Key(0x12, 0, 0), Key(0x12, 0, 2));
+      // shift 不用 alt：alt 松开时要是已经落到换上来的窗口里，Chrome 把焦点给菜单按钮，之后的方向键打开菜单
+      if (attempt == 1) Send(Key(0x10, 0, 0), Key(0x10, 0, 2));
       IntPtr fg = GetForegroundWindow();
       uint pid;
       uint other = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, out pid), me = GetCurrentThreadId();
