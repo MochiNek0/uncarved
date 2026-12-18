@@ -20,22 +20,21 @@ import type { Commands } from "../commands/types.ts";
 import type { Models } from "../models/types.ts";
 import type { Renderers } from "../renderers/types.ts";
 import type { SettingField, Settings } from "../settings/types.ts";
-import { describeSteps, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, USE_COMPUTER, useComputerTool, type ComputerProgress, type Control } from "./delegate.ts";
-import { browserDriver, startBridge, type Bridge } from "./browser.ts";
+import type { Bridge } from "./browser.ts";
+import type { Control, ComputerProgress } from "./delegate.ts";
+import { describeSteps, KEEP_READS, USE_COMPUTER } from "./describe.ts";
 import type { Driver } from "./driver.ts";
-import { linuxDriver, linuxNotes } from "./linux.ts";
-import { ScreenBusy, withScreen } from "./lock.ts";
-import { macosDriver } from "./macos.ts";
-import { currentPlatform, type Platform } from "./platform.ts";
-import { DOWNLOAD_MB, installSpeech, speechDir, speechInstalled, transcribe } from "./speech.ts";
-import { computerTool, elideOldLooks, elideOldReads, KEEP_READS, KEEP_TEXTS, type ComputerTool } from "./tool.ts";
-import { windowsDriver } from "./windows.ts";
+import { currentPlatform } from "./platform.ts";
+import type { ComputerTool } from "./tool.ts";
 
 /** use_computer 正在开的子会话：那次调用的 parent.eventId 和子会话的状态。子会话的 session() 据此知道自己是 computer 模式 */
 const opening = new Map<string, Control>();
 
 /** 驱动（常驻的辅助进程）整个进程共用：每个子会话各起一个要多等一两秒（Windows 编译 C#）。use_computer 持有屏幕锁（lock.ts），同一时间只有一个子会话在用 */
 let driver: Driver | undefined;
+let driverFactory: (() => Driver) | undefined;
+let browserModule: typeof import("./browser.ts") | undefined;
+let browserLoading: Promise<typeof import("./browser.ts")> | undefined;
 
 /**
  * 正在用的 computer 工具（最近打开的 computer 子会话的）。审批的预览是进程级的渲染器，要靠它把编号解释成控件；
@@ -49,7 +48,18 @@ let on = false;
 const enabled = () => on && platform !== undefined;
 /** linuxNotes 的提醒这个进程里说过了 */
 let warnedLinux = false;
-const DRIVERS: Record<Platform, () => Driver> = { windows: windowsDriver, macos: macosDriver, linux: linuxDriver };
+/** 当前系统的驱动和浏览器扩展模块都按需加载：默认关闭 computer use 时启动不加载它们 */
+async function loadDriver(): Promise<void> {
+  if (driverFactory || !platform) return;
+  if (platform === "windows") {
+    driverFactory = (await import("./windows.ts")).windowsDriver;
+    await loadBrowser();
+  } else if (platform === "macos") {
+    driverFactory = (await import("./macos.ts")).macosDriver;
+  } else {
+    driverFactory = (await import("./linux.ts")).linuxDriver;
+  }
+}
 
 /**
  * 浏览器扩展连过来的服务（browser.ts）。只有 Windows：网页在屏幕上的位置靠 UI Automation 里的网页 document 和标出的网页控件。
@@ -67,7 +77,19 @@ let retry: ReturnType<typeof setInterval> | undefined;
  * computer use 开着时开服务，关着时关掉（/computer off）。开过但端口被另一个 jade 占着时重开：
  * 那个 jade 退出以后这里要接得上，不能等到重启（以前开过一次就不再试）
  */
-const startBrowser = () => {
+async function loadBrowser(): Promise<typeof import("./browser.ts")> {
+  if (!browserModule) {
+    browserLoading ??= import("./browser.ts");
+    try {
+      browserModule = await browserLoading;
+    } catch (e) {
+      browserLoading = undefined;
+      throw e;
+    }
+  }
+  return browserModule;
+}
+const startBrowser = async () => {
   if (platform !== "windows" || !home) return;
   if (!enabled()) return stopBrowser();
   if (bridge?.error()) {
@@ -76,6 +98,8 @@ const startBrowser = () => {
   }
   if (!bridge) {
     try {
+      const { startBridge } = await loadBrowser();
+      if (!enabled() || !home || bridge) return;
       bridge = startBridge({ key: prepareExtension(home) });
       extensionError = undefined;
     } catch (e) {
@@ -83,7 +107,7 @@ const startBrowser = () => {
     }
   }
   if (!retry) {
-    retry = setInterval(startBrowser, BRIDGE_RETRY_MS);
+    retry = setInterval(() => void startBrowser(), BRIDGE_RETRY_MS);
     retry.unref?.();
   }
 };
@@ -145,9 +169,9 @@ function prepareExtension(h: string): string {
   return k;
 }
 const newDriver = (): Driver => {
-  const d = DRIVERS[platform!]();
-  startBrowser();
-  return platform === "windows" ? browserDriver(d, liveBridge) : d;
+  const d = driverFactory!();
+  void startBrowser();
+  return platform === "windows" ? browserModule!.browserDriver(d, liveBridge) : d;
 };
 
 /** /computer 里说浏览器扩展接上了没有 */
@@ -169,23 +193,23 @@ function browserStatus(): string {
 }
 
 export default definePlugin({
-  process(ctx) {
+  async process(ctx) {
     on = ctx.config.enabled === true || process.env.JADE_COMPUTER === "1";
     home = ctx.home;
-    startBrowser();
+    await startBrowser();
     const configFile = path.join(ctx.home, "config.json");
     /** 开、关（/computer on|off 和设置页）：从下一个会话起 */
     const turn = async (value: boolean) => {
       await setEnabled(configFile, value);
       on = value || process.env.JADE_COMPUTER === "1";
-      startBrowser();
+      await startBrowser();
     };
 
     // 桌面版设置里的"插件"页：和 /computer 改的是同一份
     ctx.service<Settings>("settings@1")?.register({
       title: "Computer use (beta)",
       description: "The model hands screen work to a sub-agent that sees screenshots and uses the mouse and keyboard; each action goes through approval like other tools.",
-      fields() {
+      async fields() {
         if (platform === undefined) return [{ kind: "note", text: `Computer use is not available on ${process.platform}.`, tone: "warn" }];
         const fields: SettingField[] = [
           {
@@ -201,14 +225,15 @@ export default definePlugin({
         if (platform === "windows") {
           const status = browserStatus().trim();
           if (on && status) fields.push({ kind: "note", text: status, tone: (bridge?.conns().length ?? 0) > 0 ? "ok" : "warn" });
-          const installed = speechInstalled(ctx.home);
+          const speech = await import("./speech.ts");
+          const installed = speech.speechInstalled(ctx.home);
           fields.push({
             kind: "action",
             key: "speech",
             label: "Speech recognition",
             hint: installed
-              ? `Installed in ${speechDir(ctx.home)}: watch turns what is said into text on this computer.`
-              : `Lets watch hear the sound playing and turn speech into text, on this computer (downloads about ${DOWNLOAD_MB} MB).`,
+              ? `Installed in ${speech.speechDir(ctx.home)}: watch turns what is said into text on this computer.`
+              : `Lets watch hear the sound playing and turn speech into text, on this computer (downloads about ${speech.DOWNLOAD_MB} MB).`,
             button: installed ? "Installed" : "Install",
             ...(installed ? { disabled: "Already installed." } : {}),
           });
@@ -223,8 +248,9 @@ export default definePlugin({
       },
       async run(key, o) {
         if (key !== "speech" || platform !== "windows") throw new Error(`unknown action ${key}`);
-        if (speechInstalled(ctx.home)) return "Speech recognition is already installed.";
-        await installSpeech(ctx.home, o.signal, o.progress);
+        const speech = await import("./speech.ts");
+        if (speech.speechInstalled(ctx.home)) return "Speech recognition is already installed.";
+        await speech.installSpeech(ctx.home, o.signal, o.progress);
         return "Speech recognition is installed: watch now also turns what is said into text.";
       },
     });
@@ -241,26 +267,32 @@ export default definePlugin({
         if (arg === "speech") {
           // watch 听声音用的本地转写程序和模型：用户要了才下载
           if (platform !== "windows") return "Hearing the sound in watch is only available on Windows.";
-          if (speechInstalled(ctx.home)) return `Speech recognition is installed in ${speechDir(ctx.home)}: watch turns what is said into text on this computer.`;
+          const speech = await import("./speech.ts");
+          if (speech.speechInstalled(ctx.home)) return `Speech recognition is installed in ${speech.speechDir(ctx.home)}: watch turns what is said into text on this computer.`;
           try {
-            await installSpeech(ctx.home, cmd.signal, (line) => (cmd.progress ? cmd.progress(line) : cmd.print(line)));
+            await speech.installSpeech(ctx.home, cmd.signal, (line) => (cmd.progress ? cmd.progress(line) : cmd.print(line)));
           } catch (e) {
             return `Could not install speech recognition: ${e instanceof Error ? e.message : String(e)}`;
           }
-          return `Speech recognition is installed in ${speechDir(ctx.home)}. From now on, watch also records the sound playing on the computer and turns what is said into text, on this computer.`;
+          return `Speech recognition is installed in ${speech.speechDir(ctx.home)}. From now on, watch also records the sound playing on the computer and turns what is said into text, on this computer.`;
         }
         const env = process.env.JADE_COMPUTER === "1" ? " JADE_COMPUTER=1 keeps it on whatever config.json says." : "";
         if (!arg) {
+          const linux = platform === "linux" ? (await import("./linux.ts")).linuxNotes() : "";
+          const speech =
+            on && platform === "windows"
+              ? await import("./speech.ts").then((m) =>
+                  m.speechInstalled(ctx.home)
+                    ? "Speech: installed; watch turns what is said into text on this computer.\n"
+                    : `Speech: not installed, so watch does not hear the sound. /computer speech downloads local speech recognition (about ${m.DOWNLOAD_MB} MB).\n`,
+                )
+              : "";
           return (
             `Computer use (beta) is ${on ? "on" : "off"}.${env}\n` +
             "When on, the model hands screen work to a sub-agent (use_computer) that sees screenshots and clicks and types; each action goes through approval like other tools.\n" +
-            (platform === "linux" ? linuxNotes() : "") +
+            linux +
             (on ? browserStatus() : "") +
-            (on && platform === "windows"
-              ? speechInstalled(ctx.home)
-                ? "Speech: installed; watch turns what is said into text on this computer.\n"
-                : `Speech: not installed, so watch does not hear the sound. /computer speech downloads local speech recognition (about ${DOWNLOAD_MB} MB).\n`
-              : "") +
+            speech +
             `${platform === "windows" ? "" : `The ${platform === "macos" ? "macOS" : "Linux"} driver has only run in CI so far. `}/computer on|off turns it on or off from the next session.`
           );
         }
@@ -303,6 +335,7 @@ export default definePlugin({
 
   async session(ctx) {
     if (!enabled()) return;
+    const { KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, useComputerTool } = await import("./delegate.ts");
     const models = ctx.service<Models>("models@1");
     // 子会话用的模型（配置 model）：/model 保存过的名字，或当前服务上的另一个模型；不设时用会话的模型。
     // 配了就当它能看图片：models@1 只知道会话模型的 vision，配置的模型是用户特意为看屏幕选的
@@ -345,12 +378,19 @@ export default definePlugin({
             return res.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("");
           }
         : undefined;
+      const { computerTool, elideOldLooks, elideOldReads, KEEP_TEXTS } = await import("./tool.ts");
+      await loadDriver();
       // watch 听声音：Windows 才能录；配置 hear: false 时不录也不提
       const home = ctx.home;
-      const speech =
-        platform === "windows" && ctx.config.hear !== false && ctx.config.hear !== "false"
-          ? { ready: () => speechInstalled(home), transcribe: (wav: string, signal: AbortSignal) => transcribe(home, wav, signal), install: `/computer speech (it downloads about ${DOWNLOAD_MB} MB)` }
-          : undefined;
+      const speechMod =
+        platform === "windows" && ctx.config.hear !== false && ctx.config.hear !== "false" ? await import("./speech.ts") : undefined;
+      const speech = speechMod
+        ? {
+            ready: () => speechMod.speechInstalled(home),
+            transcribe: (wav: string, signal: AbortSignal) => speechMod.transcribe(home, wav, signal),
+            install: `/computer speech (it downloads about ${speechMod.DOWNLOAD_MB} MB)`,
+          }
+        : undefined;
       // 截图上的编号、点击处的红圈：配置 labels: false、ring: false 时不画（评测台比较有没有它们）
       const off = (v: unknown) => v === false || v === "false";
       const tool = computerTool({
@@ -408,7 +448,7 @@ export default definePlugin({
           // GNOME 的 Wayland 上没启用扩展时急停的角落、不点 jade 自己的窗口都不起作用：开子会话时说一次
           if (platform === "linux" && !warnedLinux) {
             warnedLinux = true;
-            const note = linuxNotes();
+            const note = (await import("./linux.ts")).linuxNotes();
             if (note) ctx.service<UI>("ui@1")?.notify(note.trim(), "warning");
           }
           opening.set(ref.eventId, control);
@@ -425,6 +465,7 @@ export default definePlugin({
     ctx.kernel.tool({
       ...useComputer,
       execute: async (input, tctx) => {
+        const { withScreen, ScreenBusy } = await import("./lock.ts");
         try {
           return await withScreen(
             home,

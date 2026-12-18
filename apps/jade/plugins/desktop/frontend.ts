@@ -4,8 +4,8 @@
 //
 // 外壳的一个标签页对应这里的一个 Tab：/clear、/resume、/rewind 在标签页里换会话，Tab 跟着换，外壳收到 session/replaced。
 
-import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import path from "node:path";
 import { format } from "node:util";
 import type { LogEvent, RuntimeNotice } from "uncarved";
 import type { Frontend, Jade, OpenOptions, Session, SessionManager, StartedSession, Text } from "@uncarved/jade-api";
@@ -694,7 +694,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         // features：外壳认识的可选请求（现在只有 ui/ask）。旧外壳不发，jade 照旧只用 ui/select、ui/input
         ui.attach(rpc, Array.isArray(p.features) ? p.features.filter((f): f is string => typeof f === "string") : []);
         const current = models?.current();
-        const branch = await gitBranch(cwd);
+        const branch = gitBranch(cwd);
         const callablePlugins = new Set(
           (services.jade?.plugins() ?? [])
             .filter((x) => x.state === "active" && typeof x.id === "string" && (x.layer === "bundled" || x.layer === "user"))
@@ -1078,9 +1078,48 @@ function clipCard(card: CardBlock[]): CardBlock[] {
   });
 }
 
-/** 当前分支；不在仓库里或没有 git 时 undefined */
-function gitBranch(cwd: string): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    execFile("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, timeout: 2000, windowsHide: true }, (err, out) => resolve(err ? undefined : out.trim() || undefined));
-  });
+/** HEAD 文件的内容：ref 指出分支，否则是分离 HEAD 的提交 */
+function headBranch(head: string): string | undefined {
+  const line = head.split(/\r?\n/, 1)[0]!.trim();
+  if (!line) return undefined;
+  if (!line.startsWith("ref:")) return "HEAD";
+  const ref = line.slice(4).trim();
+  if (ref.startsWith("refs/heads/")) return ref.slice("refs/heads/".length) || undefined;
+  return ref.replace(/^refs\//, "") || undefined;
+}
+
+/** 当前分支；不在仓库里时 undefined。直接读 .git/HEAD，省去启动 git 子进程的约 30 ms */
+function gitBranch(cwd: string): string | undefined {
+  const envGitDir = process.env.GIT_DIR;
+  if (envGitDir) {
+    try {
+      return headBranch(readFileSync(path.resolve(cwd, envGitDir, "HEAD"), "utf8"));
+    } catch {
+      return undefined;
+    }
+  }
+  let dir = path.resolve(cwd);
+  for (;;) {
+    const dotGit = path.join(dir, ".git");
+    let st;
+    try {
+      st = statSync(dotGit);
+    } catch {
+      const parent = path.dirname(dir);
+      if (parent === dir) return undefined;
+      dir = parent;
+      continue;
+    }
+    try {
+      if (st.isDirectory()) return headBranch(readFileSync(path.join(dotGit, "HEAD"), "utf8"));
+      if (!st.isFile()) return undefined;
+      // worktree、子模块：.git 是文件，第一行写 gitdir: <目录>
+      const line = readFileSync(dotGit, "utf8").split(/\r?\n/, 1)[0]!.trim();
+      if (!line.startsWith("gitdir:")) return undefined;
+      const gitDir = path.resolve(dir, line.slice("gitdir:".length).trim());
+      return headBranch(readFileSync(path.join(gitDir, "HEAD"), "utf8"));
+    } catch {
+      return undefined;
+    }
+  }
 }

@@ -13,7 +13,6 @@
 // 从旧 jade 的 tools/web.ts 移植。服务的 key 每次调用时取（search()），/search 改了 key 当前会话立即用上，不用重开会话。
 
 import { createHash } from "node:crypto";
-import { lookup as dnsLookup } from "node:dns/promises";
 import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import os from "node:os";
@@ -63,7 +62,11 @@ interface PdfSaving {
   reader?: Pick<Pdf, "overview" | "maxBytes">;
 }
 
-const defaultLookup = async (hostname: string) => (await dnsLookup(hostname, { all: true })).map((a) => a.address);
+const defaultLookup = async (hostname: string) => {
+  // node:dns/promises 第一次导入要几毫秒，真正解析主机名时才加载
+  const { lookup } = await import("node:dns/promises");
+  return (await lookup(hostname, { all: true })).map((a) => a.address);
+};
 
 export interface WebTools {
   /** web_fetch 和 web_search；没有配置搜索服务时 web_search 返回错误，不应发给模型 */
