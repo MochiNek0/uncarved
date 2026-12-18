@@ -2,7 +2,7 @@
 // 改动（在对话里点一轮改了的文件时打开）、工作区文件、文件预览、终端。tab 按工作区分开，看哪个工作区的会话就显示哪个的。
 // 一个 tab 都没有时给两个入口：工作区文件、新建终端；"+" 也能开。tab 的状态在 panel.ts
 
-import { createEffect, createResource, For, type JSX, Match, on, Show, Switch } from "solid-js";
+import { createEffect, createResource, For, type JSX, lazy, Match, on, Show, Suspense, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { locale, messages } from "../i18n.ts";
 import { DIFF, panel, type PanelHost, type Tab } from "../panel.ts";
@@ -13,7 +13,9 @@ import { I } from "./icons.tsx";
 import { Menu } from "./Menu.tsx";
 import { Changes, parts } from "./Review.tsx";
 import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
-import { Terminal } from "./Terminal.tsx";
+
+// xterm 是这个界面里最重的一块（约 330 kB）：只有真的开了终端 tab 才加载它和它的样式
+const Terminal = lazy(() => import("./Terminal.tsx").then((m) => ({ default: m.Terminal })));
 
 const m = messages(
   {
@@ -307,7 +309,13 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
                     <Match when={t.kind === "file" && t}>
                       {(f) => <FilePreview host={host()} cwd={cwd(t.ws)} path={f().path} line={f().line} jump={f().jump ?? 0} changed={panel.changed(t.ws)} shown={props.shown && t.ws === ws() && active() === t.id} openFile={props.openFile} toast={(msg) => a.toast(msg)} />}
                     </Match>
-                    <Match when={t.kind === "term" && t}>{(term) => <Terminal host={host()} cwd={termCwd(term())} shell={term().shell} shown={t.ws === ws() && active() === t.id} onExit={(x) => panel.setExited(t.id, x)} />}</Match>
+                    <Match when={t.kind === "term" && t}>
+                      {(term) => (
+                        <Suspense fallback={null}>
+                          <Terminal host={host()} cwd={termCwd(term())} shell={term().shell} shown={t.ws === ws() && active() === t.id} onExit={(x) => panel.setExited(t.id, x)} />
+                        </Suspense>
+                      )}
+                    </Match>
                     <Match when={t.kind === "plugin" && slots.panel(t.panelId)}>
                       {(kind) => {
                         return <SlotMount class="slot-page" plugin={kind().plugin} key={`${t.id}:${kind().plugin}`} context={() => createWebContext(a, kind().plugin, t.ws)} render={(el, ctx) => kind().render(el, ctx)} />;
