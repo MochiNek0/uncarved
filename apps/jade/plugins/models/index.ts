@@ -396,6 +396,7 @@ export default definePlugin({
       fetchModelList: (service) => quiet().fetchModelList(service),
       listService: (service) => quiet().listService(service),
       subscribe(fn: () => void) {
+        if (typeof fn !== "function") throw new Error("subscribe listener must be a function");
         watchers.add(fn);
         return () => void watchers.delete(fn);
       },

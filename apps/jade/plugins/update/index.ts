@@ -109,7 +109,7 @@ export default definePlugin({
         return update.status(parseChannel(ch));
       },
       log(lines) {
-        return update.log(typeof lines === "number" ? lines : undefined);
+        return update.log(typeof lines === "number" && Number.isFinite(lines) ? lines : undefined);
       },
     } satisfies Updates);
 

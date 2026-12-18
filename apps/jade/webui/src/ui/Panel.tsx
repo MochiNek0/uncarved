@@ -30,6 +30,7 @@ const m = messages(
     filesHint: "Browse the files in this workspace",
     terminal: "Terminal",
     terminalHint: (shell: string) => `Run commands in this workspace (${shell})`,
+    plugins: "Plugins",
   },
   {
     dragResize: "拖动调整宽度",
@@ -45,6 +46,7 @@ const m = messages(
     filesHint: "浏览这个工作区的文件",
     terminal: "终端",
     terminalHint: (shell) => `在这个工作区里运行命令（${shell}）`,
+    plugins: "插件",
   },
 );
 
@@ -174,7 +176,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
           </For>
         </Show>
         <Show when={slots.panels().length}>
-          <div class="menu-group">Plugins</div>
+          <div class="menu-group">{m().plugins}</div>
           <For each={slots.panels()}>
             {(kind) => (
               <button class="menu-item" onClick={run(() => openPluginPanel(kind.id))}>
@@ -307,7 +309,10 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
                     </Match>
                     <Match when={t.kind === "term" && t}>{(term) => <Terminal host={host()} cwd={termCwd(term())} shell={term().shell} shown={t.ws === ws() && active() === t.id} onExit={(x) => panel.setExited(t.id, x)} />}</Match>
                     <Match when={t.kind === "plugin" && slots.panel(t.panelId)}>
-                      {(kind) => <SlotMount class="slot-page" plugin={kind().plugin} key={t.id} render={(el) => kind().render(el, createWebContext(a, kind().plugin))} />}
+                      {(kind) => {
+                        const ctx = createWebContext(a, kind().plugin, t.ws);
+                        return <SlotMount class="slot-page" plugin={kind().plugin} key={`${t.id}:${kind().plugin}`} ctx={ctx} render={(el) => kind().render(el, ctx)} />;
+                      }}
                     </Match>
                   </Switch>
                 </div>

@@ -80,7 +80,10 @@ function Block(props: { app?: App; b: CardBlock; onMore?: () => void; onImage: (
       <Match when={is(props.b, "table")}>{(b) => <Table columns={b().columns} rows={b().rows} />}</Match>
       {/* 外壳不认识的块类型先问插件的 block 插槽，都没有再退回 text（web.md 6.2） */}
       <Match when={custom()}>
-        {(r) => <SlotMount class="b-plugin" plugin={r().plugin} key={props.b} render={(el) => r().render(el, props.b as unknown as Record<string, unknown>, createWebContext(props.app!, r().plugin))} />}
+        {(r) => {
+          const ctx = createWebContext(props.app!, r().plugin);
+          return <SlotMount class="b-plugin" plugin={r().plugin} key={props.b} ctx={ctx} render={(el) => r().render(el, props.b as unknown as Record<string, unknown>, ctx)} />;
+        }}
       </Match>
     </Switch>
   );

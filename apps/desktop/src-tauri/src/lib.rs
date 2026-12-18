@@ -25,8 +25,8 @@ mod preview;
 mod remote_image;
 mod update;
 
-/// 关掉 stdin 之后等 jade 自己退出这么久，过了就结束它
-const STOP_GRACE: Duration = Duration::from_secs(5);
+/// 关掉 stdin 之后等 jade 自己退出这么久，过了就结束它（严格大于 jade --web 的 STOP_MS + KILL_MS + server.close）
+const STOP_GRACE: Duration = Duration::from_secs(7);
 /// jade 退出时带给启动页的 stderr 末尾行数：启动就失败时要告诉用户为什么
 const STDERR_TAIL: usize = 20;
 
@@ -351,19 +351,35 @@ async fn jade_status(refresh: bool) -> Result<JadeStatus, String> {
     tauri::async_runtime::spawn_blocking(move || status(refresh)).await.map_err(|e| e.to_string())
 }
 
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
 /// 用 npm 全局装 jade（npm install -g @uncarved/jade）。它 stdout、stderr 的每一行、退出码经 on_event 交给前端；装完前端再问 jade_status
 #[tauri::command]
-fn jade_install(on_event: Channel<JadeEvent>) -> Result<(), String> {
-    let path = search_path();
-    let npm = find("npm", &path).ok_or("npm is not installed, or not on PATH")?;
-    let mut cmd = Command::new(&npm);
-    cmd.args(["install", "-g", JADE_PACKAGE, "--no-fund", "--no-audit"])
-        .env("PATH", &path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    no_window(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| format!("cannot start {}: {e}", npm.display()))?;
+async fn jade_install(on_event: Channel<JadeEvent>) -> Result<(), String> {
+    if INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err("jade installation is already in progress".into());
+    }
+    let spawn_res = tauri::async_runtime::spawn_blocking(move || {
+        let path = search_path();
+        let npm = find("npm", &path).ok_or_else(|| "npm is not installed, or not on PATH".to_string())?;
+        let mut cmd = Command::new(&npm);
+        cmd.args(["install", "-g", JADE_PACKAGE, "--no-fund", "--no-audit"])
+            .env("PATH", &path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        no_window(&mut cmd);
+        cmd.spawn().map_err(|e| format!("cannot start {}: {e}", npm.display()))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut child = match spawn_res {
+        Ok(c) => c,
+        Err(e) => {
+            INSTALLING.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+    };
     let readers: Vec<_> = [child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|e| Box::new(e) as _)]
         .into_iter()
         .flatten()
@@ -387,6 +403,7 @@ fn jade_install(on_event: Channel<JadeEvent>) -> Result<(), String> {
             let _ = r.join();
         }
         let code = child.wait().ok().and_then(|s| s.code());
+        INSTALLING.store(false, Ordering::SeqCst);
         let _ = on_event.send(JadeEvent::Exit { code, stderr: String::new() });
     });
     Ok(())
@@ -403,7 +420,13 @@ fn log_file(app: &AppHandle) -> Option<fs::File> {
 struct Web {
     /// 它的网址（带令牌）；没起、已经退出时 None
     url: Mutex<Option<String>>,
-    /// 是我们让它退出的（关窗口、装更新）：退出后不当成出错
+    /// 当前活跃的端口（供导航守卫放行）
+    port: Mutex<Option<u16>>,
+    /// 启动页 origin（供导航守卫放行）
+    launcher_origin: Mutex<Option<String>>,
+    /// 串行化 start_web，防止并发拉起多个 jade --web
+    start_lock: Mutex<()>,
+    /// 是我们让它退出的（关窗口、装更新）：退出后不当成出错，也不再跳回启动页
     stopping: AtomicBool,
     /// 加过几份 capability：每份的名字要不一样
     granted: Mutex<u32>,
@@ -449,6 +472,18 @@ const WEB_PERMISSIONS: &[&str] = &[
     "allow-update-install",
 ];
 
+/// 按 UTF-8 字节上限截断，避免多字节 stderr 经百分号编码撑爆 HTTP 请求头（HTTP 431）
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// 起 jade --web（已经起着时直接给它的网址），给它的端口加上权限，返回网址。启动页（index.html）拿到后打开它。
 /// jade --web 自己退出时（不是我们让它退出的）窗口回到启动页，带着 ?exited= 和它 stderr 的最后几行
 #[tauri::command]
@@ -457,7 +492,16 @@ async fn web_start(app: AppHandle, webview: tauri::Webview) -> Result<String, St
         return Ok(url);
     }
     let launcher = webview.url().map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || start_web(&app, launcher)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let web = app.state::<Web>();
+        let _guard = web.start_lock.lock().unwrap();
+        if let Some(url) = web.url.lock().unwrap().clone() {
+            return Ok(url);
+        }
+        start_web(&app, launcher)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
@@ -465,7 +509,7 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&program);
     cmd.args(&args)
-        .args(["--web", "--no-open"])
+        .args(["--web", "--no-open", "--shell"])
         .args(initial_folder())
         .current_dir(&home)
         // jade 第一行是 #!/usr/bin/env node：node 也要从这个 PATH 里找
@@ -488,6 +532,7 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
     procs.map.lock().unwrap().insert(id, Proc { stdin, child });
     let web = app.state::<Web>();
     web.stopping.store(false, Ordering::SeqCst);
+    *web.launcher_origin.lock().unwrap() = Some(launcher.origin().ascii_serialization());
 
     // stderr：记进日志，留着最后几行
     let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
@@ -511,21 +556,38 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
     });
     let tail_text = |tail: &Arc<Mutex<VecDeque<String>>>| tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
 
-    // stdout：第一行是网址，之后的照样读完（不读的话写满管道它会卡住）
-    let (first_tx, first_rx) = mpsc::channel::<String>();
+    // stdout：持续扫描直到匹配 {"url": ...}（避免插件提前打日志误报"jade 太旧"），之后的照样读完防管道写满
+    let (found_tx, found_rx) = mpsc::channel::<(String, u16)>();
+    let out_tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
+    let out_tail_w = out_tail.clone();
+    let mut out_log = log_file(app);
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::new();
-        let mut first = Some(first_tx);
+        let mut pending = Some(found_tx);
         while reader.read_until(b'\n', &mut buf).map(|n| n > 0).unwrap_or(false) {
             let line = String::from_utf8_lossy(&buf).trim_end().to_string();
             buf.clear();
-            if !line.is_empty() {
-                if let Some(tx) = first.take() {
-                    let _ = tx.send(line);
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(tx) = pending.as_ref() {
+                if let Some(found) = web_url(&line) {
+                    let _ = tx.send(found);
+                    pending = None;
+                    continue;
+                }
+                if let Some(f) = out_log.as_mut() {
+                    let _ = writeln!(f, "[jade --web stdout] {line}");
+                }
+                let mut t = out_tail_w.lock().unwrap();
+                t.push_back(line);
+                if t.len() > 5 {
+                    t.pop_front();
                 }
             }
         }
+        drop(pending);
         let _ = err_thread.join();
     });
 
@@ -534,15 +596,21 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
         // 刚退出的话 stderr 可能还没读完：等一下再取
         thread::sleep(Duration::from_millis(300));
         let t = tail_text(&tail);
-        Err(if t.is_empty() { why } else { format!("{why}\n{t}") })
+        let o = tail_text(&out_tail);
+        let extra = [o, t].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+        Err(if extra.is_empty() { why } else { format!("{why}\n{extra}") })
     };
-    let (url, port) = match first_rx.recv_timeout(WEB_START) {
-        Ok(line) => match web_url(&line) {
-            Some(found) => found,
-            None => return fail("jade did not start its window: it may be too old for this app (it needs jade --web). Update jade, then try again.".into()),
-        },
+    let (url, port) = match found_rx.recv_timeout(WEB_START) {
+        Ok(found) => found,
         Err(mpsc::RecvTimeoutError::Timeout) => return fail(format!("jade did not start its window within {} s", WEB_START.as_secs())),
-        Err(mpsc::RecvTimeoutError::Disconnected) => return fail("jade exited before it started its window".into()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let msg = if out_tail.lock().unwrap().is_empty() {
+                "jade exited before it started its window".into()
+            } else {
+                "jade did not start its window: it may be too old for this app (it needs jade --web). Update jade, then try again.".into()
+            };
+            return fail(msg);
+        }
     };
 
     let n = {
@@ -557,9 +625,10 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
     if let Err(e) = app.add_capability(grant) {
         return fail(format!("cannot let the window use jade --web: {e}"));
     }
+    *web.port.lock().unwrap() = Some(port);
     *web.url.lock().unwrap() = Some(url.clone());
 
-    // 退出：看进程本身。我们让它退出的（stop_jades）回启动页重新起；自己退出的回启动页说原因
+    // 退出：看进程本身。主动停止（关窗口、装更新）不导航；意外退出时清理 PTY 并回启动页说原因
     let app = app.clone();
     thread::spawn(move || {
         let map = app.state::<Procs>().map.clone();
@@ -574,14 +643,21 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
             thread::sleep(Duration::from_millis(200));
         };
         map.lock().unwrap().remove(&id);
-        thread::sleep(Duration::from_millis(300));
         let web = app.state::<Web>();
         *web.url.lock().unwrap() = None;
-        let mut back = launcher.clone();
-        if !web.stopping.load(Ordering::SeqCst) {
-            let why = format!("jade exited{}\n{}", code.map(|c| format!(" with code {c}")).unwrap_or_default(), tail_text(&tail));
-            back.query_pairs_mut().clear().append_pair("exited", why.chars().take(4000).collect::<String>().as_str());
+        *web.port.lock().unwrap() = None;
+        if web.stopping.load(Ordering::SeqCst) {
+            return;
         }
+        // 等 stderr 读完末尾几行再跳回启动页
+        thread::sleep(Duration::from_millis(300));
+        if web.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        panel::stop_all(&app.state::<panel::Terms>());
+        let mut back = launcher.clone();
+        let why = format!("jade exited{}\n{}", code.map(|c| format!(" with code {c}")).unwrap_or_default(), tail_text(&tail));
+        back.query_pairs_mut().clear().append_pair("exited", truncate_utf8(&why, 3000));
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.navigate(back);
         }
@@ -602,7 +678,7 @@ fn writer(mut stdin: ChildStdin) -> mpsc::Sender<String> {
     tx
 }
 
-/// 让 jade 退出：关掉它的 stdin（它会关好全部会话），过一会儿还在就结束它
+/// 让 jade 退出：关掉它的 stdin（它会关好全部会话），等它退出、超时则结束它，并回收句柄移出 map（防僵尸进程与后续退出卡满等待）
 fn stop(map: &Arc<Mutex<HashMap<u32, Proc>>>, id: u32) {
     if let Some(p) = map.lock().unwrap().get_mut(&id) {
         p.stdin = None;
@@ -611,9 +687,29 @@ fn stop(map: &Arc<Mutex<HashMap<u32, Proc>>>, id: u32) {
     }
     let map = map.clone();
     thread::spawn(move || {
-        thread::sleep(STOP_GRACE);
-        if let Some(p) = map.lock().unwrap().get_mut(&id) {
+        let steps = (STOP_GRACE.as_millis() / 100).max(1);
+        for _ in 0..steps {
+            let done = {
+                let mut m = map.lock().unwrap();
+                match m.get_mut(&id) {
+                    Some(p) => match p.child.try_wait() {
+                        Ok(Some(_)) | Err(_) => {
+                            m.remove(&id);
+                            true
+                        }
+                        Ok(None) => false,
+                    },
+                    None => true,
+                }
+            };
+            if done {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if let Some(mut p) = map.lock().unwrap().remove(&id) {
             kill(&mut p.child);
+            let _ = p.child.wait();
         }
     });
 }
@@ -706,9 +802,19 @@ mod win {
     }
 }
 
-/// 命令行上给的文件夹（jade-desktop <文件夹>）：打开时直接打开它
+/// 命令行上给的文件夹（jade-desktop <文件夹>）：先按当前工作目录解析成绝对路径，再交给运行在 $HOME 的 jade --web
 fn initial_folder() -> Option<String> {
-    std::env::args().nth(1).filter(|a| !a.starts_with('-') && Path::new(a).is_dir())
+    let raw = std::env::args().nth(1).filter(|a| !a.starts_with('-') && Path::new(a).is_dir())?;
+    let p = Path::new(&raw);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().ok().map(|c| c.join(p)).unwrap_or_else(|| p.to_path_buf())
+    };
+    let resolved = fs::canonicalize(&abs).unwrap_or(abs);
+    // Windows 上 fs::canonicalize 带 \\?\ 前缀，去掉以便传给 Node / 前端显示
+    let s = resolved.to_string_lossy().into_owned();
+    Some(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
 }
 
 /// 桌面版的发布页：更新提示的"下载"只打开这下面的网址（src/updates.ts 的 RELEASES_PAGE）
@@ -722,13 +828,22 @@ fn is_release_url(url: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || "-._/".contains(c)) && !rest.contains(".."))
 }
 
+/// 后台回收拉起的外部浏览器进程，避免 macOS/Linux 上留下僵尸进程
+fn spawn_and_reap(mut cmd: Command, url: &str) -> Result<(), String> {
+    let mut child = cmd.spawn().map_err(|e| format!("cannot open {url}: {e}"))?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 /// 用默认浏览器打开桌面版的下载页，或者 Node 的下载页
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
     if !is_release_url(&url) && url != NODE_DOWNLOAD {
         return Err(format!("not a release page: {url}"));
     }
-    let mut cmd = if cfg!(windows) {
+    let cmd = if cfg!(windows) {
         // explorer 收到网址就交给默认浏览器
         let mut c = Command::new("explorer.exe");
         c.arg(&url);
@@ -742,7 +857,7 @@ fn open_url(url: String) -> Result<(), String> {
         c.arg(&url);
         c
     };
-    cmd.spawn().map(|_| ()).map_err(|e| format!("cannot open {url}: {e}"))
+    spawn_and_reap(cmd, &url)
 }
 
 /// 对话和 Markdown 预览里的链接能打开的：http、https 和 mailto，整个网址里没有空白和控制字符
@@ -759,7 +874,7 @@ fn open_link(url: String) -> Result<(), String> {
     if !is_web_link(&url) {
         return Err(format!("not a web link: {url}"));
     }
-    let mut cmd = if cfg!(windows) {
+    let cmd = if cfg!(windows) {
         // 不用 explorer：它把参数里的逗号当分隔符，带逗号的网址会被截断
         let mut c = Command::new("rundll32.exe");
         c.arg("url.dll,FileProtocolHandler").arg(&url);
@@ -773,7 +888,7 @@ fn open_link(url: String) -> Result<(), String> {
         c.arg(&url);
         c
     };
-    cmd.spawn().map(|_| ()).map_err(|e| format!("cannot open {url}: {e}"))
+    spawn_and_reap(cmd, &url)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -782,7 +897,28 @@ pub fn run() {
     thread::spawn(|| {
         search_path();
     });
+    let nav_guard = tauri::plugin::Builder::<tauri::Wry, ()>::new("nav-guard")
+        .on_navigation(|webview, url| {
+            // 只放行主窗口的启动页（tauri://localhost / http://tauri.localhost / dev localhost:1420）与当前活跃的 jade --web 端口
+            let web = webview.app_handle().state::<Web>();
+            if let Some(active_port) = *web.port.lock().unwrap() {
+                if url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost")) && url.port() == Some(active_port) {
+                    return true;
+                }
+            }
+            if let Some(origin) = web.launcher_origin.lock().unwrap().as_ref() {
+                if url.origin().ascii_serialization() == *origin {
+                    return true;
+                }
+            }
+            // 启动页首次加载前 launcher_origin 尚未写入：允许 tauri 协议及 dev localhost:1420
+            matches!(url.scheme(), "tauri" | "about")
+                || (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"))
+                || (cfg!(debug_assertions) && url.scheme() == "http" && matches!(url.host_str(), Some("localhost") | Some("127.0.0.1")) && url.port() == Some(1420))
+        })
+        .build();
     let app = tauri::Builder::default()
+        .plugin(nav_guard)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Procs::default())
@@ -813,8 +949,12 @@ pub fn run() {
         ])
         // 窗口先不显示（tauri.conf.json 的 visible: false），页面加载完再显示：WebView 准备好之前不出现一块白的，
         // 一出现就是 index.html 里的启动画面
-        .on_page_load(|webview, payload| {
-            if payload.event() == PageLoadEvent::Finished {
+        .on_page_load(|webview, payload| match payload.event() {
+            // 刷新或切换页面时清理旧页面留下的 PTY 终端
+            PageLoadEvent::Started => {
+                panel::stop_all(&webview.app_handle().state::<panel::Terms>());
+            }
+            PageLoadEvent::Finished => {
                 let _ = webview.window().show();
             }
         })
@@ -830,26 +970,33 @@ pub fn run() {
     });
 }
 
-/// 让每个 jade 关好它的会话（关掉 stdin），等它们退出，最多等 5 秒
+/// 让每个 jade 关好它的会话（关掉 stdin），直接轮询 try_wait 回收，最多等 STOP_GRACE
 fn stop_jades(app: &AppHandle) {
-    // 是我们让它退出的：退出后窗口回到启动页重新起，不当成出错
+    // 是我们让它退出的：退出后不再跳回启动页
     app.state::<Web>().stopping.store(true, Ordering::SeqCst);
     let procs = app.state::<Procs>();
-    let ids: Vec<u32> = procs.map.lock().unwrap().keys().copied().collect();
-    for id in &ids {
-        if let Some(p) = procs.map.lock().unwrap().get_mut(id) {
+    {
+        let mut map = procs.map.lock().unwrap();
+        for p in map.values_mut() {
             p.stdin = None;
         }
     }
-    // 等一会儿，不等太久；还没退的结束它（Windows 上连同 shim 起的 jade，见 kill），不在窗口关掉后留着
-    for _ in 0..50 {
-        if procs.map.lock().unwrap().is_empty() {
-            break;
+    let steps = (STOP_GRACE.as_millis() / 100).max(1);
+    for _ in 0..steps {
+        let empty = {
+            let mut map = procs.map.lock().unwrap();
+            map.retain(|_, p| matches!(p.child.try_wait(), Ok(None)));
+            map.is_empty()
+        };
+        if empty {
+            return;
         }
         thread::sleep(Duration::from_millis(100));
     }
-    for p in procs.map.lock().unwrap().values_mut() {
+    let leftovers: Vec<Proc> = procs.map.lock().unwrap().drain().map(|(_, p)| p).collect();
+    for mut p in leftovers {
         kill(&mut p.child);
+        let _ = p.child.try_wait();
     }
 }
 

@@ -5,14 +5,13 @@
 import { definePlugin, type Jade } from "@uncarved/jade-api";
 import type { PluginSettingEntry, SettingActionResult, Settings, SettingsPanel } from "./types.ts";
 
-const registry = new Map<string, SettingsPanel>();
-const progressMap = new Map<string, string>();
-
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const notFound = (msg: string) => Object.assign(new Error(msg), { name: "PluginCallNotFound" });
 
 export default definePlugin({
   process(ctx) {
+    const registry = new Map<string, SettingsPanel>();
+    const progressMap = new Map<string, { token: symbol; line: string }>();
     const jade = () => ctx.service<Jade>("jade@1");
 
     const panelOf = (plugin: string): SettingsPanel => {
@@ -71,17 +70,19 @@ export default definePlugin({
       const panel = panelOf(plugin);
       if (typeof key !== "string" || !key) throw new Error('"key" must be a non-empty string');
       if (!panel.run) throw notFound(`${plugin} has no actions`);
+      const token = Symbol(plugin);
       progressMap.delete(plugin);
       try {
         const message = await panel.run(key, {
           signal: ctx.signal,
           progress: (line) => {
-            progressMap.set(plugin, line);
+            const cur = progressMap.get(plugin);
+            if (!cur || cur.token === token) progressMap.set(plugin, { token, line });
           },
         });
         return { ...(message ? { message } : {}), fields: await panel.fields() };
       } finally {
-        progressMap.delete(plugin);
+        if (progressMap.get(plugin)?.token === token) progressMap.delete(plugin);
       }
     };
 
@@ -100,7 +101,7 @@ export default definePlugin({
       plugins,
       set,
       run,
-      progress: (plugin) => progressMap.get(plugin),
+      progress: (plugin) => progressMap.get(plugin)?.line,
     }));
   },
 });

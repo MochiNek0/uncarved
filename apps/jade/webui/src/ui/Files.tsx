@@ -93,7 +93,7 @@ export function FileTree(props: { host: PanelHost; cwd: string; changed: number;
   };
   createEffect(on(() => props.changed, refresh, { defer: true }));
   const copy = (path: string) =>
-    navigator.clipboard.writeText(path).then(
+    (navigator.clipboard?.writeText(path) ?? Promise.reject(new Error("clipboard unavailable"))).then(
       () => props.toast(m().copied(path)),
       (e: unknown) => props.toast(errText(e)),
     );

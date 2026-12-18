@@ -68,7 +68,13 @@ function extractUsages(e: UsageSource, cost?: Cost): { model: string; usage: Usa
 }
 
 function calcCost(u: Usage, p: Price, cost: Cost): number {
-  if (cost.costOf) return cost.costOf(u, p);
+  if (cost.costOf) {
+    try {
+      return cost.costOf(u, p);
+    } catch {
+      // 单价服务异常时退回本地计算，不崩整个活跃度统计
+    }
+  }
   const n = (v: number | undefined) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
   const read = n(u.cacheReadTokens);
   const write = n(u.cacheWriteTokens);
@@ -76,7 +82,14 @@ function calcCost(u: Usage, p: Price, cost: Cost): number {
   return (plain * p.input + read * (p.cacheRead ?? p.input) + write * (p.cacheWrite ?? p.input) + n(u.outputTokens) * p.output) / 1_000_000;
 }
 
-const currencyOf = (p: Price, cost: Cost) => (cost.currencyOf ? cost.currencyOf(p) : (p.currency ?? "USD").toUpperCase());
+function currencyOf(p: Price, cost: Cost): string {
+  if (cost.currencyOf) {
+    try {
+      return cost.currencyOf(p);
+    } catch {}
+  }
+  return (p.currency ?? "USD").toUpperCase();
+}
 
 /** 用量合在一起的时段：半小时 */
 const SLOT_MS = 30 * 60 * 1000;

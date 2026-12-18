@@ -4,7 +4,7 @@
 // ui/select、ui/input 变成对话框，等用户回答。界面只调这里的方法。
 
 import type { RpcHandler } from "@uncarved/jade-api/rpc";
-import { batch } from "solid-js";
+import { batch, createSignal } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
@@ -152,6 +152,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const update = (fn: (a: AppState) => void) => setState(produce(fn));
   /** 工作区的键 → 它的 jade（握手完才放进来） */
   const conns = new Map<string, Connection>();
+  /** conns 变化时加一：settingsWs() 读它，响应式地跟着连接起停变 */
+  const [connsVer, setConnsVer] = createSignal(0);
+  const bumpConns = () => setConnsVer((n) => n + 1);
   /** 正在起的：同一个工作区同时要用时等同一个 */
   const starting = new Map<string, Promise<Connection | undefined>>();
   /** 每个 jade 进程（起它时的那个对象）现在有几个 use_computer 在操作屏幕：有一个以上时窗口不出现在截图里 */
@@ -380,6 +383,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       if (concealing.delete(proc)) void syncConceal();
       if (conns.get(ws) !== c) return;
       conns.delete(ws);
+      bumpConns();
       idleSince.delete(ws);
       forgetWs(ws);
       // 不是我们让它退的：它的会话都没了
@@ -401,6 +405,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         return fail(m().protocolMismatch(info.jade, info.protocol, PROTOCOL));
       }
       conns.set(ws, c);
+      bumpConns();
       update((a) => {
         const w = a.workspaces[ws]!;
         Object.assign(w, { process: "ready", info, model: info.model, mode: info.mode });
@@ -436,10 +441,13 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
             .catch(() => undefined)
         : Promise.resolve(undefined),
     ]);
+    // 连接已被替换（重连、重启）：旧连接的慢响应不覆盖新的
+    if (conns.get(ws) !== c) return;
     const hidden = slots.hiddenCommands();
     update((a) => {
       const w = a.workspaces[ws];
       if (!w) return;
+      // 保留初始过滤（供状态检查与直接订阅方使用），Composer 里还会按 slots.hiddenCommands() 响应式再筛
       w.commands = Array.isArray(commands) ? commands.filter((c) => !WINDOW_HAS.has(c.name) && !hidden.has(c.name)) : undefined;
       w.completions = completions;
       w.keys = keys?.map((k) => k.key.toLowerCase());
@@ -451,6 +459,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   function stop(ws: string) {
     const c = conns.get(ws);
     conns.delete(ws);
+    bumpConns();
     idleSince.delete(ws);
     if (c) retire(c);
     // 之后它的退出不经过上面的 exited（conns 里已经不是它）：job、对话框在这里收掉，新进程的 job 编号从 1 开始，不和旧的混
@@ -494,6 +503,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     for (const s of Object.values(state.sessions)) if (s.ws === ws) await closeSession(s.id);
     // 不经过 stop()：它把工作区标成 stopped，设置页看到会马上 retry，新进程可能在旧的退出之前就起来
     conns.delete(ws);
+    bumpConns();
     idleSince.delete(ws);
     update((a) => {
       const w = a.workspaces[ws];
@@ -1060,7 +1070,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
    * 设置里问哪个 jade（模型、权限模式、插件是整个 JADE_HOME 的，哪个都一样）：现在看的；没有时用起着的任意一个，
    * 都没起时用户目录的（设置页把它起起来）
    */
-  const settingsWs = () => currentWs() ?? [...conns.keys()][0] ?? state.home;
+  const settingsWs = () => {
+    connsVer();
+    return currentWs() ?? [...conns.keys()][0] ?? state.home;
+  };
 
   /** 经 plugin/call 调用某个工作区里提供 service 的活跃插件（优先用 initialize 报告的提供者，替换内置插件时照样成立） */
   const DEFAULT_PROVIDERS: Record<string, string> = {
@@ -1164,15 +1177,19 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /** 插件向会话发送消息：newSession 为 true（或给了 cwd 且未打开会话）时在该目录开新会话并发送，否则发到当前会话 */
   async function sendIn(text: string, opts?: { cwd?: string; newSession?: boolean }): Promise<void> {
-    if (opts?.newSession || (!state.current && opts?.cwd)) {
-      const ws = opts?.cwd ? ensureWorkspace(opts.cwd, false) : (currentWs() ?? settingsWs());
+    const target = opts?.cwd ? ensureWorkspace(opts.cwd, false) : undefined;
+    const curWs = state.current ? wsOf(state.current) : undefined;
+    // 要新会话、没有打开的会话、或指定的目录不是当前会话的目录：在那里开新会话
+    if (opts?.newSession || !state.current || (target !== undefined && target !== curWs)) {
+      const ws = target ?? currentWs() ?? settingsWs();
       if (!ws) throw new Error(m().notRunning);
       select(ws);
       const id = await newSession(ws);
-      if (id) await request(ws, "session/submit", { session: id, text });
+      if (!id) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
+      await request(ws, "session/submit", { session: id, text });
       return;
     }
-    await submit(text);
+    if (!(await submit(text))) throw new Error("the message could not be sent to this session");
   }
 
   /** 打开设置，page 是哪一页；不给时停在上次那页 */

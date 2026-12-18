@@ -14,8 +14,14 @@ test("bundled plugins import nothing from the core", async () => {
   for (const e of await readdir(root, { recursive: true, withFileTypes: true })) {
     if (!e.isFile() || !e.name.endsWith(".ts")) continue;
     const file = path.join(e.parentPath, e.name);
-    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*"((?:\.\.\/)+(?:src|dist)\/[^"]*|@uncarved\/jade)"/g)) {
-      bad.push(`${path.relative(root, file)}: ${m[1]}`);
+    const src = await readFile(file, "utf8");
+    for (const m of src.matchAll(/(?:from|import\()\s*(["'])((?:\.\.\/)+(?:src|dist)\/[^"']*|@uncarved\/jade(?:\/[^"']*)?)\1/g)) {
+      bad.push(`${path.relative(root, file)}: ${m[2]}`);
+    }
+    for (const imp of transpiler.scanImports(src)) {
+      if (imp.path === "@uncarved/jade" || imp.path.startsWith("@uncarved/jade/")) {
+        bad.push(`${path.relative(root, file)}: ${imp.path} (runtime import)`);
+      }
     }
   }
   expect(bad).toEqual([]);
@@ -39,8 +45,8 @@ test("bundled plugins only import types.ts from other bundled plugins", async ()
       if (rel[0] !== own) bad.push(`${path.relative(root, file)}: ${spec} (runtime import)`);
     }
     // 2. 连 type-only 的跨插件相对 import 也只能指向对方的 types.ts，不能碰对方的内部文件
-    for (const m of src.matchAll(/(?:from|import\()\s*"(\.\.?\/[^"]*)"/g)) {
-      const spec = m[1]!;
+    for (const m of src.matchAll(/(?:from|import\()\s*(["'])(\.\.?\/[^"']*)\1/g)) {
+      const spec = m[2]!;
       if (spec.endsWith("package.json")) continue;
       const rel = path.relative(root, path.resolve(path.dirname(file), spec)).split(path.sep);
       if (rel[0] === own) continue;
@@ -51,7 +57,7 @@ test("bundled plugins only import types.ts from other bundled plugins", async ()
   expect(bad).toEqual([]);
 });
 
-test("plugins/*/types.ts are types-only", async () => {
+test("plugins/*/types.ts are types-only and never reference non-exported internal files", async () => {
   const root = path.resolve(import.meta.dir, "../plugins");
   const bad: string[] = [];
   for (const e of await readdir(root, { withFileTypes: true })) {
@@ -67,6 +73,12 @@ test("plugins/*/types.ts are types-only", async () => {
     if (out !== "" && out !== "export {};") {
       bad.push(`${e.name}/types.ts emits runtime code: ${out.slice(0, 120)}`);
     }
+    for (const m of src.matchAll(/(?:from|import\()\s*(["'])(\.\.?\/[^"']*)\1/g)) {
+      const spec = m[2]!;
+      const rel = path.relative(root, path.resolve(path.dirname(file), spec)).split(path.sep);
+      const isPluginTypes = rel.length === 2 && rel[0] !== ".." && rel[1] === "types.ts";
+      if (!isPluginTypes) bad.push(`${e.name}/types.ts references internal file ${spec}`);
+    }
   }
   expect(bad).toEqual([]);
 });
@@ -78,15 +90,15 @@ test("bundled plugins and webui do not import deprecated @uncarved/jade-api subp
   for (const e of await readdir(pluginsRoot, { recursive: true, withFileTypes: true })) {
     if (!e.isFile() || !e.name.endsWith(".ts")) continue;
     const file = path.join(e.parentPath, e.name);
-    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*"(@uncarved\/jade-api\/(?:services|usage|diff))"/g)) {
-      bad.push(`plugins/${path.relative(pluginsRoot, file)}: ${m[1]}`);
+    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*(["'])(@uncarved\/jade-api\/(?:services|usage|diff))\1/g)) {
+      bad.push(`plugins/${path.relative(pluginsRoot, file)}: ${m[2]}`);
     }
   }
   for (const e of await readdir(webuiRoot, { recursive: true, withFileTypes: true })) {
     if (!e.isFile() || (!e.name.endsWith(".ts") && !e.name.endsWith(".tsx"))) continue;
     const file = path.join(e.parentPath, e.name);
-    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*"(@uncarved\/jade-api\/(?:services|usage|diff|frontend))"/g)) {
-      bad.push(`webui/src/${path.relative(webuiRoot, file)}: ${m[1]}`);
+    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*(["'])(@uncarved\/jade-api\/(?:services|usage|diff|frontend))\1/g)) {
+      bad.push(`webui/src/${path.relative(webuiRoot, file)}: ${m[2]}`);
     }
   }
   expect(bad).toEqual([]);

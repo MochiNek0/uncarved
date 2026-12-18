@@ -8,6 +8,7 @@ import { createPathRanker, mentionAt, mentionDir, mentionText } from "../mention
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import type { App, Attachment } from "../app.ts";
 import { messages } from "../i18n.ts";
+import { slots } from "../slots.ts";
 import type { SessionState } from "../store.ts";
 import { I } from "./icons.tsx";
 import { ModelPicker, ModeMenu } from "./Toolbar.tsx";
@@ -159,7 +160,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   const commandPicks = createMemo<Pick[]>(() => {
     const q = commandQuery()?.toLowerCase();
     if (q === undefined) return [];
-    const all = w()?.commands ?? [];
+    const hidden = slots.hiddenCommands();
+    const all = (w()?.commands ?? []).filter((c) => !hidden.has(c.name));
     const starts = all.filter((c) => c.name.toLowerCase().startsWith(q));
     const contains = all.filter((c) => !c.name.toLowerCase().startsWith(q) && c.name.toLowerCase().includes(q));
     return [...starts, ...contains].slice(0, SHOWN).map((c) => ({

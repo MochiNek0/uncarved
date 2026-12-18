@@ -240,7 +240,7 @@ const withLimit = (r: Row, limit: ModelLimit | undefined): Row => ({
 const limitSummary = (limit: ModelLimit | undefined, m: typeof EN) =>
   [tokenField(limit?.contextWindow) && m.context(tokenField(limit?.contextWindow)), tokenField(limit?.maxTokens) && m.output(tokenField(limit?.maxTokens))].filter(Boolean).join(" · ");
 
-const rowSummary = (r: Row, loc: string) => {
+const rowSummary = (r: Row, loc: string, kind: ServiceKind) => {
   const m = msg(loc);
   let price = "";
   try {
@@ -252,7 +252,7 @@ const rowSummary = (r: Row, loc: string) => {
     r.contextWindow.trim() && m.context(r.contextWindow.trim()),
     r.maxTokens.trim() && m.output(r.maxTokens.trim()),
     r.vision && (r.vision === "yes" ? m.images : m.noImages),
-    r.video && m.video,
+    kind === "openai-compat" && r.video && m.video,
     price,
   ]
     .filter(Boolean)
@@ -288,7 +288,7 @@ function rankModels<T extends { name: string }>(items: readonly T[], query: stri
 
 function h<K extends keyof HTMLElementTagNameMap>(
   tag: K,
-  attrs?: { className?: string; title?: string; text?: string; disabled?: boolean; type?: string; role?: string; ariaChecked?: string; ariaLabel?: string },
+  attrs?: { className?: string; title?: string; text?: string; disabled?: boolean; type?: string; role?: string; ariaChecked?: string; ariaPressed?: string; ariaLabel?: string; ariaExpanded?: string; ariaHaspopup?: string },
   ...children: (Node | string | undefined | false)[]
 ): HTMLElementTagNameMap[K] {
   const el = document.createElement(tag);
@@ -299,7 +299,10 @@ function h<K extends keyof HTMLElementTagNameMap>(
   if (attrs?.type && "type" in el) (el as HTMLInputElement).type = attrs.type;
   if (attrs?.role) el.setAttribute("role", attrs.role);
   if (attrs?.ariaChecked !== undefined) el.setAttribute("aria-checked", attrs.ariaChecked);
+  if (attrs?.ariaPressed !== undefined) el.setAttribute("aria-pressed", attrs.ariaPressed);
   if (attrs?.ariaLabel !== undefined) el.setAttribute("aria-label", attrs.ariaLabel);
+  if (attrs?.ariaExpanded !== undefined) el.setAttribute("aria-expanded", attrs.ariaExpanded);
+  if (attrs?.ariaHaspopup !== undefined) el.setAttribute("aria-haspopup", attrs.ariaHaspopup);
   for (const c of children) {
     if (!c) continue;
     el.append(typeof c === "string" ? document.createTextNode(c) : c);
@@ -317,14 +320,19 @@ function mountPopupMenu(
   cleanups: (() => void)[],
   renderPop: (close: () => void) => HTMLElement,
   onEscape?: () => boolean,
+  onClose?: () => void,
 ): () => void {
   let pop: HTMLElement | undefined;
+  btn.setAttribute("aria-haspopup", "menu");
+  btn.setAttribute("aria-expanded", "false");
   const close = () => {
     if (!pop) return;
     pop.remove();
     pop = undefined;
+    btn.setAttribute("aria-expanded", "false");
     document.removeEventListener("mousedown", onOut);
     document.removeEventListener("keydown", onKey, true);
+    onClose?.();
   };
   const onOut = (e: MouseEvent) => {
     if (!wrap.contains(e.target as Node)) close();
@@ -342,6 +350,7 @@ function mountPopupMenu(
     if (pop) return close();
     pop = h("div", { className: `menu-pop ${side}` }, renderPop(close));
     wrap.append(pop);
+    btn.setAttribute("aria-expanded", "true");
     document.addEventListener("mousedown", onOut);
     document.addEventListener("keydown", onKey, true);
   });
@@ -380,6 +389,7 @@ function renderModelPicker(
 
   let popContainer: HTMLElement | undefined;
   let closePop = () => {};
+  let loadSeq = 0;
 
   const rows = (): ModelRow[] => (options?.groups ?? []).flatMap((g) => g.models.map((x) => ({ group: g.name, ...x })));
   const currentRow = () => rows().find((r) => r.current);
@@ -404,17 +414,18 @@ function renderModelPicker(
   };
 
   const load = () => {
+    const mine = ++loadSeq;
     failed = undefined;
     void ctx
       .call<ModelOptions>("models@1", "options")
       .then((o) => {
-        if (disposed) return;
+        if (disposed || mine !== loadSeq) return;
         options = o;
         updateButton();
         if (popContainer) drawPop();
       })
       .catch((e: unknown) => {
-        if (disposed) return;
+        if (disposed || mine !== loadSeq) return;
         failed = errMsg(e);
         if (popContainer) drawPop();
       });
@@ -519,6 +530,19 @@ function renderModelPicker(
     }
 
     if (pane === "model") {
+      // 保留正在输入的搜索框，避免异步 load() 返回时重建整棵弹窗抢走焦点
+      const existingInput = popContainer.querySelector<HTMLInputElement>(".menu-search input");
+      const keepFocus = existingInput && document.activeElement === existingInput;
+      const selStart = existingInput?.selectionStart ?? null;
+      const selEnd = existingInput?.selectionEnd ?? null;
+
+      popContainer.textContent = "";
+      if (failed) {
+        const retry = h("button", { className: "link", text: m.retry });
+        retry.addEventListener("click", load);
+        popContainer.append(h("div", { className: "menu-note t-error" }, `${failed} `, retry));
+      }
+
       if (options?.current) {
         const back = h("button", { className: "menu-item back" }, ctx.icon("left", { size: 14 }), " ", h("span", { text: m.model }));
         back.addEventListener("click", () => {
@@ -530,14 +554,26 @@ function renderModelPicker(
 
       const all = rows();
       const scroll = h("div", { className: "menu-scroll" });
+      let flat: ModelRow[] = [];
+      let itemBtns: HTMLButtonElement[] = [];
+      const syncHi = (next: number) => {
+        if (next === hi) return;
+        if (all.length > 4) {
+          itemBtns[hi]?.classList.remove("hi");
+          itemBtns[next]?.classList.add("hi");
+        }
+        hi = next;
+      };
       const drawScroll = () => {
         scroll.textContent = "";
+        itemBtns = [];
         const list = rankModels(all, all.length > 4 ? query : "");
         const groups: { name: string; rows: ModelRow[] }[] = [];
         for (const r of all) if (!groups.some((g) => g.name === r.group)) groups.push({ name: r.group, rows: [] });
         for (const r of list) groups.find((g) => g.name === r.group)!.rows.push(r);
         const shown = groups.filter((g) => g.rows.length > 0);
-        const flat = shown.flatMap((g) => g.rows);
+        flat = shown.flatMap((g) => g.rows);
+        if (hi >= flat.length) hi = 0;
 
         if (!options && !failed) {
           scroll.append(h("div", { className: "menu-note t-dim" }, ctx.icon("busy", { spin: true }), ` ${m.loading}`));
@@ -552,11 +588,12 @@ function renderModelPicker(
           scroll.append(h("div", { className: "menu-group sticky", text: g.name }));
           for (const r of g.rows) {
             const k = rowKey(r);
+            const idx = itemBtns.length;
             const p = priceMap.get(k);
             const item = h(
               "button",
               {
-                className: `menu-item ${r.current ? "on" : ""} ${flat[hi] === r && all.length > 4 ? "hi" : ""}`,
+                className: `menu-item ${r.current ? "on" : ""} ${idx === hi && all.length > 4 ? "hi" : ""}`,
                 disabled: Boolean(pending && pending !== k),
               },
               checkIcon(Boolean(r.current), pending === k),
@@ -564,10 +601,9 @@ function renderModelPicker(
               effortOf(r) && r.effort ? h("span", { className: "hint", text: r.effort }) : undefined,
               p ? h("span", { className: "hint price-hint", title: m.perMillionHint(priceSummary(p, ctx.locale)), text: priceShort(p) }) : undefined,
             );
-            item.addEventListener("mouseenter", () => {
-              hi = flat.indexOf(r);
-            });
+            item.addEventListener("mouseenter", () => syncHi(idx));
             item.addEventListener("click", () => void choose(r));
+            itemBtns.push(item);
             scroll.append(item);
           }
         }
@@ -575,29 +611,35 @@ function renderModelPicker(
       };
 
       if (all.length > 4) {
-        const input = h("input");
-        input.value = query;
-        input.placeholder = m.searchModels();
-        input.addEventListener("input", () => {
+        const input = existingInput ?? h("input");
+        if (!existingInput) {
+          input.value = query;
+          input.placeholder = m.searchModels();
+        }
+        input.oninput = () => {
           query = input.value;
           hi = 0;
           drawScroll();
-        });
-        input.addEventListener("keydown", (e) => {
-          const flat = drawScroll();
+        };
+        input.onkeydown = (e) => {
           if (e.key === "ArrowDown" || e.key === "ArrowUp") {
             e.preventDefault();
-            if (flat.length) {
-              hi = (hi + (e.key === "ArrowDown" ? 1 : flat.length - 1)) % flat.length;
-              drawScroll();
-            }
+            if (flat.length) syncHi((hi + (e.key === "ArrowDown" ? 1 : flat.length - 1)) % flat.length);
           } else if (e.key === "Enter" || (e.key === "Tab" && !e.shiftKey && flat.length)) {
             e.preventDefault();
             const r = flat[hi];
             if (r) void choose(r);
           }
-        });
+        };
         popContainer.append(h("div", { className: "menu-search" }, ctx.icon("search", { size: 14 }), input));
+        if (keepFocus) {
+          input.focus();
+          if (selStart !== null && selEnd !== null) {
+            try {
+              input.setSelectionRange(selStart, selEnd);
+            } catch {}
+          }
+        }
       }
       drawScroll();
       popContainer.append(scroll);
@@ -636,7 +678,7 @@ function renderModelPicker(
   closePop = mountPopupMenu(
     wrap,
     btn,
-    "left",
+    "right",
     cleanups,
     () => {
       pane = options?.current ? "root" : "model";
@@ -654,6 +696,9 @@ function renderModelPicker(
       drawPop();
       return true;
     },
+    () => {
+      popContainer = undefined;
+    },
   );
 
   cleanups.push(() => {
@@ -663,7 +708,7 @@ function renderModelPicker(
 
   updateButton();
   load();
-  return { el: wrap, refresh: load };
+  return { el: wrap, refresh: () => { updateButton(); load(); } };
 }
 
 /** 价格编辑器（每百万 token 价格 + 按时间规则） */
@@ -734,7 +779,8 @@ function renderPriceEditor(draft: PriceDraft, ctx: WebContext, onChange: (next: 
 
       const chips = h("div", { className: "day-chips", title: m.days });
       dayNames.forEach((day, n) => {
-        const chip = h("button", { className: rule.days.includes(n) ? "on" : "", text: day });
+        const on = rule.days.includes(n);
+        const chip = h("button", { className: on ? "on" : "", text: day, ariaPressed: String(on) });
         chip.addEventListener("click", () => {
           const nextDays = rule.days.includes(n) ? rule.days.filter((x) => x !== n) : [...rule.days, n];
           putRule({ days: nextDays }, true);
@@ -966,8 +1012,12 @@ function renderServiceEditor(
     card.textContent = "";
     const m = msg(ctx.locale);
 
-    const closeBtn = h("button", { className: "icon-button", title: m.close }, ctx.icon("close"));
-    closeBtn.addEventListener("click", cancel);
+    const tryCancel = () => {
+      if (busy === "save" || busy === "delete") return;
+      cancel();
+    };
+    const closeBtn = h("button", { className: "icon-button", title: m.close, disabled: busy === "save" || busy === "delete" }, ctx.icon("close"));
+    closeBtn.addEventListener("click", tryCancel);
     card.append(
       h(
         "div",
@@ -1001,38 +1051,46 @@ function renderServiceEditor(
     urlInp.spellcheck = false;
     urlInp.addEventListener("input", () => (url = urlInp.value));
 
-    const keyLabel = h(
-      "span",
-      { className: "form-label" },
-      m.apiKey,
-      existing?.hasKey && key === undefined ? h("span", { className: "key-saved" }, h("span", { className: "key-dot ok" }), ` ${m.saved}`) : undefined,
-    );
+    // 原位更新 API Key 区域（saved 徽章、placeholder 与 Remove/Keep 按钮），避免输入第一个字符时整卡重绘丢焦点
+    const keySavedEl = h("span", { className: "key-saved" }, h("span", { className: "key-dot ok" }), ` ${m.saved}`);
+    const keyLabel = h("span", { className: "form-label" }, m.apiKey, keySavedEl);
     const keyInp = h("input", { type: "password" });
     keyInp.value = key ?? "";
-    keyInp.placeholder = key === "" ? m.keyRemoved : existing?.hasKey ? m.keyReplace : kind === "openai-compat" ? m.keyNone : "";
     keyInp.autocomplete = "off";
     keyInp.spellcheck = false;
+    const keyActionSlot = h("span");
+    const syncKeyUi = () => {
+      keySavedEl.style.display = existing?.hasKey && key === undefined ? "" : "none";
+      keyInp.placeholder = key === "" ? m.keyRemoved : existing?.hasKey ? m.keyReplace : kind === "openai-compat" ? m.keyNone : "";
+      keyActionSlot.textContent = "";
+      if (existing?.hasKey && key === undefined) {
+        const rmBtn = h("button", { className: "link danger", text: m.remove });
+        rmBtn.addEventListener("click", () => {
+          key = "";
+          keyInp.value = "";
+          syncKeyUi();
+        });
+        keyActionSlot.append(rmBtn);
+        keyActionSlot.style.display = "";
+      } else if (key === "") {
+        const keepBtn = h("button", { className: "link", text: m.keep });
+        keepBtn.addEventListener("click", () => {
+          key = undefined;
+          keyInp.value = "";
+          syncKeyUi();
+        });
+        keyActionSlot.append(keepBtn);
+        keyActionSlot.style.display = "";
+      } else {
+        keyActionSlot.style.display = "none";
+      }
+    };
     keyInp.addEventListener("input", () => {
-      const had = key;
       key = keyInp.value || undefined;
-      if ((had === undefined) !== (key === undefined) || had === "") draw();
+      syncKeyUi();
     });
-    const keyField = h("div", { className: "key-field" }, keyInp);
-    if (existing?.hasKey && key === undefined) {
-      const rmBtn = h("button", { className: "link danger", text: m.remove });
-      rmBtn.addEventListener("click", () => {
-        key = "";
-        draw();
-      });
-      keyField.append(rmBtn);
-    } else if (key === "") {
-      const keepBtn = h("button", { className: "link", text: m.keep });
-      keepBtn.addEventListener("click", () => {
-        key = undefined;
-        draw();
-      });
-      keyField.append(keepBtn);
-    }
+    syncKeyUi();
+    const keyField = h("div", { className: "key-field" }, keyInp, keyActionSlot);
 
     card.append(
       h(
@@ -1063,7 +1121,7 @@ function renderServiceEditor(
         idInp.spellcheck = false;
         idInp.addEventListener("input", () => (rows[i]!.name = idInp.value));
 
-        const summary = !r.more ? rowSummary(r, ctx.locale) : "";
+        const summary = !r.more ? rowSummary(r, ctx.locale, kind) : "";
         const moreBtn = h("button", { className: `icon-button ${r.more ? "on" : ""}`, title: m.moreTitle }, ctx.icon("settings", { size: 14 }));
         moreBtn.addEventListener("click", () => {
           rows[i]!.more = !rows[i]!.more;
@@ -1256,8 +1314,8 @@ function renderServiceEditor(
       }
     }
 
-    const cancelBtn = h("button", { text: m.cancel });
-    cancelBtn.addEventListener("click", cancel);
+    const cancelBtn = h("button", { text: m.cancel, disabled: busy === "save" || busy === "delete" });
+    cancelBtn.addEventListener("click", tryCancel);
     const applyBtn = h("button", { className: "primary", disabled: Boolean(busy) }, busy === "save" ? ctx.icon("busy", { size: 13, spin: true }) : undefined, busy === "save" ? ` ${m.apply}` : m.apply);
     applyBtn.addEventListener("click", () => void save());
     foot.append(h("span", { className: "spacer" }), cancelBtn, applyBtn);
@@ -1273,6 +1331,7 @@ function renderModelsPage(root: HTMLElement, ctx: WebContext): () => void {
   let failed: string | undefined;
   let openId: string | undefined;
   let disposed = false;
+  let loadSeq = 0;
   let subCleanups: (() => void)[] = [];
 
   const clearSubs = () => {
@@ -1288,11 +1347,12 @@ function renderModelsPage(root: HTMLElement, ctx: WebContext): () => void {
     pickerCleanups,
   );
 
-  const load = () =>
-    ctx
+  const load = () => {
+    const mine = ++loadSeq;
+    return ctx
       .call<ModelService[]>("models@1", "services")
       .then((list) => {
-        if (disposed) return;
+        if (disposed || mine !== loadSeq) return;
         failed = undefined;
         services = list;
         picker.refresh();
@@ -1300,10 +1360,11 @@ function renderModelsPage(root: HTMLElement, ctx: WebContext): () => void {
         if (!openId) drawProviders();
       })
       .catch((e: unknown) => {
-        if (disposed) return;
+        if (disposed || mine !== loadSeq) return;
         failed = errMsg(e);
         if (!openId) drawProviders();
       });
+  };
 
   const done = () => {
     openId = undefined;
@@ -1418,7 +1479,9 @@ function renderModelsPage(root: HTMLElement, ctx: WebContext): () => void {
     if (ctx.locale !== lastLocale) {
       lastLocale = ctx.locale;
       drawTop();
+      picker.refresh();
       if (!openId) drawProviders();
+      return;
     }
     void load();
   });

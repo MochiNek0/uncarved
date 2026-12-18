@@ -269,6 +269,17 @@ function create(html: boolean) {
       const file = (env as { inLink?: boolean }).inLink ? undefined : codePath(tokens[idx]!.content);
       return file ? `<a ${fileAttrs(file)}>${out}</a>` : out;
     };
+    // 对话（不可信文本）里的远程图片改成外链，不在呈现回复时静默外发请求（防提示词注入偷带上下文）
+    const defaultImage = md.renderer.rules.image ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
+    md.renderer.rules.image = (tokens, idx, options, env, self) => {
+      const t = tokens[idx]!;
+      const src = String(t.attrGet("src") ?? "");
+      if (/^https?:\/\//i.test(src)) {
+        const alt = t.content || src;
+        return `<a href="${escapeHtml(src)}" target="_blank" rel="noreferrer">${escapeHtml(alt)}</a>`;
+      }
+      return defaultImage(tokens, idx, options, env, self);
+    };
   }
   return md;
 }

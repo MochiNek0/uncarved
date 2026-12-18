@@ -413,16 +413,17 @@ function JadeVersion(props: { app: App; ws: string; supported: boolean }) {
   );
 }
 
-export function Settings(props: { app: App; updates?: DesktopUpdateController | undefined }) {
+export function Settings(props: { app: App; updates?: DesktopUpdateController | undefined; canConceal?: boolean }) {
   const st = props.app.state;
   const page = () => st.settings ?? "general";
   const setPage = (p: SettingsPage) => props.app.openSettings(p);
   const close = () => props.app.closeSettings();
   const ws = () => props.app.settingsWs();
   const w = () => (ws() ? st.workspaces[ws()!] : undefined);
-  // 模型、插件和权限模式要问 jade：停了的再起来（失败的不自动重试，页上有原因）
+  const customPage = () => pluginPages().find((p) => p.id === activePage());
+  // 模型、插件、权限模式或插件覆写的通用页要问 jade：停了的再起来（失败的不自动重试，页上有原因）
   createEffect(() => {
-    if (page() !== "general" && w()?.process === "stopped") props.app.retry(ws()!);
+    if ((page() !== "general" || customPage()) && w()?.process === "stopped") props.app.retry(ws()!);
   });
   /** jade 起好了才显示的部分；在起时转圈，失败时说原因 */
   const Ready = (p: { children: JSX.Element }) => (
@@ -469,7 +470,6 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
     if (p === "general" || p === "about" || pluginPages().some((x) => x.id === p)) return p;
     return "general";
   };
-  const customPage = () => pluginPages().find((p) => p.id === activePage());
   const allLanguages = () => {
     const builtIn = new Set<string>(LANGUAGES.map((l) => l.key));
     return [...LANGUAGES, ...slots.locales().filter((l) => !builtIn.has(l.key)).map((l) => ({ key: l.key as Language, label: () => l.label }))];
@@ -570,9 +570,11 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
                 >
                   <Toggle checked={!prefs.sidebarCollapsed()} label={m().showSidebar} onChange={(v) => prefs.setSidebarCollapsed(!v)} />
                 </Row>
-                <Row title={m().hideCapture} hint={m().hideCaptureHint}>
-                  <Toggle checked={prefs.hideFromCapture()} label={m().hideCapture} onChange={(v) => prefs.setHideFromCapture(v)} />
-                </Row>
+                <Show when={props.canConceal}>
+                  <Row title={m().hideCapture} hint={m().hideCaptureHint}>
+                    <Toggle checked={prefs.hideFromCapture()} label={m().hideCapture} onChange={(v) => prefs.setHideFromCapture(v)} />
+                  </Row>
+                </Show>
               </div>
             </section>
           </Show>
@@ -608,14 +610,17 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
               </>
             }
           >
-            {(p) => (
-              <>
-                <h2>{resolveText(p().title, locale())}</h2>
-                <Ready>
-                  <SlotMount plugin={p().plugin} key={p().id} render={(el) => p().render(el, createWebContext(props.app, p().plugin))} />
-                </Ready>
-              </>
-            )}
+            {(p) => {
+              const ctx = createWebContext(props.app, p().plugin);
+              return (
+                <>
+                  <h2>{resolveText(p().title, locale())}</h2>
+                  <Ready>
+                    <SlotMount plugin={p().plugin} key={`${p().plugin}:${p().id}`} ctx={ctx} render={(el) => p().render(el, ctx)} />
+                  </Ready>
+                </>
+              );
+            }}
           </Show>
         </div>
       </div>

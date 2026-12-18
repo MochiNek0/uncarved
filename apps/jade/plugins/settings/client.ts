@@ -74,16 +74,19 @@ function createChoiceMenu(
   const current = field.options.find((o) => o.value === field.value);
   const btn = h(
     "button",
-    { className: "menu-button", title: field.disabled ?? field.label },
+    { className: "menu-button", title: field.disabled ?? field.label, disabled: Boolean(field.disabled) || busy },
     h("span", { className: "label", text: current?.label ?? field.value }),
     busy ? ctx.icon("busy", { size: 13, spin: true }) : ctx.icon("menu", { size: 13 }),
   );
+  btn.setAttribute("aria-haspopup", "menu");
+  btn.setAttribute("aria-expanded", "false");
   let pop: HTMLElement | undefined;
 
   const close = () => {
     if (!pop) return;
     pop.remove();
     pop = undefined;
+    btn.setAttribute("aria-expanded", "false");
     document.removeEventListener("mousedown", onOut);
     document.removeEventListener("keydown", onKey, true);
   };
@@ -100,12 +103,13 @@ function createChoiceMenu(
   cleanups.push(close);
 
   btn.addEventListener("click", () => {
+    if (field.disabled || busy) return;
     if (pop) return close();
     const list = h("div", { className: "menu-list" });
     for (const o of field.options) {
       const item = h(
         "button",
-        { className: `menu-item ${o.value === field.value ? "on" : ""}`, disabled: Boolean(field.disabled) },
+        { className: `menu-item ${o.value === field.value ? "on" : ""}`, disabled: Boolean(field.disabled) || busy },
         h("span", { className: "check" }, o.value === field.value ? ctx.icon("done") : undefined),
         h("span", { className: "menu-text" }, h("span", { text: o.label }), o.hint ? h("span", { className: "hint", text: o.hint }) : undefined),
       );
@@ -117,6 +121,7 @@ function createChoiceMenu(
     }
     pop = h("div", { className: "menu-pop right" }, list);
     wrap.append(pop);
+    btn.setAttribute("aria-expanded", "true");
     document.addEventListener("mousedown", onOut);
     document.addEventListener("keydown", onKey, true);
   });
@@ -125,7 +130,12 @@ function createChoiceMenu(
   return wrap;
 }
 
-function renderPluginCard(plugin: PluginSettingEntry, ctx: WebContext, pageCleanups: (() => void)[]): HTMLElement {
+function renderPluginCard(
+  plugin: PluginSettingEntry,
+  ctx: WebContext,
+  pageCleanups: (() => void)[],
+  onUpdate: (fields: SettingField[]) => void,
+): HTMLElement {
   const id = plugin.id!;
   const meta = plugin.settings!;
   let fields: SettingField[] = meta.fields;
@@ -136,6 +146,8 @@ function renderPluginCard(plugin: PluginSettingEntry, ctx: WebContext, pageClean
   let poll: ReturnType<typeof setInterval> | undefined;
   const drafts = new Map<string, string>();
   let cardCleanups: (() => void)[] = [];
+  let progressRow: HTMLElement | undefined;
+  let progressSpan: HTMLElement | undefined;
 
   const clearCard = () => {
     for (const fn of cardCleanups) fn();
@@ -144,24 +156,33 @@ function renderPluginCard(plugin: PluginSettingEntry, ctx: WebContext, pageClean
   pageCleanups.push(() => {
     disposed = true;
     clearInterval(poll);
+    poll = undefined;
     clearCard();
   });
 
   const card = h("div", { className: "plugin-card" });
 
+  const syncProgress = () => {
+    if (!progressRow || !progressSpan) return;
+    progressSpan.textContent = progressText ?? "";
+    progressRow.style.display = busyKey && progressText ? "" : "none";
+  };
+
   const applyResult = (r: SettingActionResult) => {
     error = undefined;
     fields = r.fields;
+    onUpdate(r.fields);
     if (r.message) ctx.toast(r.message, "info");
   };
 
   const setVal = async (key: string, value: boolean | string) => {
+    if (busyKey) return;
     busyKey = key;
     draw();
     try {
       const r = await ctx.call<SettingActionResult>("settings@1", "set", [id, key, value]);
       if (disposed) return;
-      drafts.delete(key);
+      if (drafts.get(key) === value) drafts.delete(key);
       applyResult(r);
     } catch (e) {
       if (disposed) return;
@@ -175,17 +196,19 @@ function renderPluginCard(plugin: PluginSettingEntry, ctx: WebContext, pageClean
   };
 
   const runAction = async (key: string) => {
+    if (busyKey) return;
     busyKey = key;
     progressText = undefined;
     draw();
+    clearInterval(poll);
     poll = setInterval(() => {
       void ctx
         .call<string | undefined>("settings@1", "progress", [id])
         .then((line) => {
-          if (disposed || !busyKey) return;
+          if (disposed || busyKey !== key) return;
           if (line && line !== progressText) {
             progressText = line;
-            draw();
+            syncProgress();
           }
         })
         .catch(() => {});
@@ -240,14 +263,14 @@ function renderPluginCard(plugin: PluginSettingEntry, ctx: WebContext, pageClean
             role: "switch",
             ariaChecked: String(f.value),
             ariaLabel: f.label,
-            disabled: Boolean(f.disabled) || busyKey === f.key,
+            disabled: Boolean(f.disabled) || Boolean(busyKey),
           },
           h("span", { className: "switch-knob" }),
         );
         sw.addEventListener("click", () => void setVal(f.key, !f.value));
         row.append(sw);
       } else if (f.kind === "choice") {
-        row.append(createChoiceMenu(f, busyKey === f.key, ctx, cardCleanups, (v) => void setVal(f.key, v)));
+        row.append(createChoiceMenu(f, Boolean(busyKey), ctx, cardCleanups, (v) => void setVal(f.key, v)));
       } else if (f.kind === "text") {
         const wrap = h("div", { className: "key-field" });
         const draft = drafts.get(f.key);
@@ -260,6 +283,7 @@ function renderPluginCard(plugin: PluginSettingEntry, ctx: WebContext, pageClean
 
         const actionSlot = h("span");
         const saveNow = () => {
+          if (busyKey) return;
           const v = drafts.get(f.key);
           if (v === undefined) return;
           void setVal(f.key, v);
@@ -271,16 +295,20 @@ function renderPluginCard(plugin: PluginSettingEntry, ctx: WebContext, pageClean
           if (hasDraft) {
             const btn = h(
               "button",
-              { className: "primary small", disabled: busyKey === f.key },
+              { className: "primary small", disabled: Boolean(busyKey) },
               busyKey === f.key ? ctx.icon("busy", { size: 13, spin: true }) : undefined,
               m.save,
             );
             btn.addEventListener("click", saveNow);
             actionSlot.append(btn);
+            actionSlot.style.display = "";
           } else if (f.saved && !f.disabled) {
-            const btn = h("button", { className: "link danger", disabled: busyKey === f.key, text: m.remove });
+            const btn = h("button", { className: "link danger", disabled: Boolean(busyKey), text: m.remove });
             btn.addEventListener("click", () => void setVal(f.key, ""));
             actionSlot.append(btn);
+            actionSlot.style.display = "";
+          } else {
+            actionSlot.style.display = "none";
           }
         };
         input.addEventListener("input", () => {
@@ -309,9 +337,10 @@ function renderPluginCard(plugin: PluginSettingEntry, ctx: WebContext, pageClean
     }
     card.append(list);
 
-    if (busyKey && progressText) {
-      card.append(h("div", { className: "field-note" }, ctx.icon("busy", { size: 14, spin: true }), h("span", { text: progressText })));
-    }
+    progressSpan = h("span");
+    progressRow = h("div", { className: "field-note" }, ctx.icon("busy", { size: 14, spin: true }), progressSpan);
+    syncProgress();
+    card.append(progressRow);
     if (error) {
       card.append(h("div", { className: "form-error" }, ctx.icon("error", { size: 14 }), " ", h("span", { text: error })));
     }
@@ -404,7 +433,13 @@ function renderPluginsPage(root: HTMLElement, ctx: WebContext): () => void {
       settingsSection.append(h("div", { className: "set-empty", text: m.noSettings }));
     } else {
       const cards = h("div", { className: "plugin-cards" });
-      for (const p of configurable) cards.append(renderPluginCard(p, ctx, subCleanups));
+      for (const p of configurable) {
+        cards.append(
+          renderPluginCard(p, ctx, subCleanups, (nextFields) => {
+            if (p.settings) p.settings = { ...p.settings, fields: nextFields, error: undefined };
+          }),
+        );
+      }
       settingsSection.append(cards);
     }
     root.append(settingsSection);

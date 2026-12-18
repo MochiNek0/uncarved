@@ -162,6 +162,8 @@ export interface Host {
   openLink?: (url: string) => Promise<void>;
   /** false：不画窗口自己的标题栏按钮（浏览器里，web.tsx）；不给时画 */
   windowControls?: false;
+  /** true：外壳支持 set_content_protected（只在桌面版窗口里显示截图隐藏设置） */
+  canConceal?: boolean;
 }
 
 export type { Updates } from "../desktop-updates.ts";
@@ -274,8 +276,8 @@ export function Shell(props: { app: App; host: Host }) {
     shown: () => (drawerMode() ? drawer() : !prefs.sidebarCollapsed()),
     toggle: () => (drawerMode() ? setDrawer(!drawer()) : prefs.setSidebarCollapsed(!prefs.sidebarCollapsed())),
   };
-  // 窄窗口里选了会话、文件夹：抽屉收起来，让出地方
-  createEffect(on([() => st.current, () => st.selected], () => setDrawer(false), { defer: true }));
+  // 窄窗口里选了会话、文件夹或插件侧栏页：抽屉收起来，让出地方
+  createEffect(on([() => st.current, () => st.selected, () => st.page], () => setDrawer(false), { defer: true }));
   createEffect(on(drawerMode, () => setDrawer(false), { defer: true }));
 
   // 插件的键（keys@1）：现在看的工作区的 jade 登记了的才接；没人登记的 Ctrl+B 开关侧栏
@@ -378,12 +380,15 @@ export function Shell(props: { app: App; host: Host }) {
             </Show>
               }
             >
-              {(p) => (
-                <>
-                  <TopBar side={side} changes={changes} />
-                  <SlotMount class="slot-page" plugin={p().plugin} key={p().id} render={(el) => p().render(el, createWebContext(a, p().plugin))} />
-                </>
-              )}
+              {(p) => {
+                const ctx = createWebContext(a, p().plugin);
+                return (
+                  <>
+                    <TopBar side={side} changes={changes} />
+                    <SlotMount class="slot-page" plugin={p().plugin} key={`${p().plugin}:${p().id}`} ctx={ctx} render={(el) => p().render(el, ctx)} />
+                  </>
+                );
+              }}
             </Show>
             <StatusBar app={a} />
           </main>
@@ -392,7 +397,7 @@ export function Shell(props: { app: App; host: Host }) {
         </div>
       </div>
       <Show when={st.settings}>
-        <Settings app={a} updates={desktopUpdates} />
+        <Settings app={a} updates={desktopUpdates} canConceal={props.host.canConceal === true} />
       </Show>
       <Dialogs app={a} />
       <Toasts app={a} updates={props.host.updates} />
@@ -741,16 +746,19 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
         </Show>
         {/* 插件注册的侧栏分节（sidebar 插槽） */}
         <For each={slots.sidebars()}>
-          {(sec) => (
-            <div class="sidebar-section">
-              <Show when={sec.title}>
-                <div class="sidebar-head">
-                  <span class="name">{resolveText(sec.title!, locale())}</span>
-                </div>
-              </Show>
-              <SlotMount plugin={sec.plugin} key={sec.id} render={(el) => sec.render(el, createWebContext(props.app, sec.plugin))} />
-            </div>
-          )}
+          {(sec) => {
+            const ctx = createWebContext(props.app, sec.plugin);
+            return (
+              <div class="sidebar-section">
+                <Show when={sec.title}>
+                  <div class="sidebar-head">
+                    <span class="name">{resolveText(sec.title!, locale())}</span>
+                  </div>
+                </Show>
+                <SlotMount plugin={sec.plugin} key={`${sec.plugin}:${sec.id}`} ctx={ctx} render={(el) => sec.render(el, ctx)} />
+              </div>
+            );
+          }}
         </For>
       </div>
       <div class="sidebar-foot">

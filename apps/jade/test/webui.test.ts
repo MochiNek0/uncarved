@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
-import { inside, listDir, readText, resolve, sniffText } from "../plugins/webui/files.ts";
+import { inside, listDir, readText, resolve, revealOnly, sniffText } from "../plugins/webui/files.ts";
 import { fileApi, startWebServer, type WebServer } from "../plugins/webui/server.ts";
 
 let tmp: string[] = [];
@@ -35,6 +35,26 @@ describe("files", () => {
     await expect(inside(root, path.join(root, "a"))).rejects.toThrow("not a path inside");
     await expect(resolve(root, path.join(root, "a"))).resolves.toBeString();
     expect((await readText(root, "a/b.txt")).text).toBe("hi");
+    // 以 ".." 开头的合法文件名不被误拒
+    await writeFile(path.join(root, "..env"), "ok");
+    expect((await readText(root, "..env")).text).toBe("ok");
+    // UNC 路径一律拒绝
+    await expect(resolve(root, "\\\\attacker.example\\share\\x")).rejects.toThrow("unsupported path");
+    await expect(resolve(root, "//attacker.example/share/x")).rejects.toThrow("unsupported path");
+  });
+
+  test("revealOnly rejects symlinks and executable extensions", async () => {
+    const root = await dir();
+    await writeFile(path.join(root, "note.txt"), "hi");
+    await writeFile(path.join(root, "run.cmd"), "echo 1");
+    expect(await revealOnly(root, path.join(root, "note.txt"))).toBe(false);
+    expect(await revealOnly(root, path.join(root, "run.cmd"))).toBe(true);
+    try {
+      await symlink(path.join(root, "note.txt"), path.join(root, "link.txt"));
+      expect(await revealOnly(root, path.join(root, "link.txt"))).toBe(true);
+    } catch {
+      // 机器不让建文件链接时跳过
+    }
   });
 
   test("a link out of the folder is refused", async () => {
@@ -112,8 +132,33 @@ describe("server", () => {
     expect((await post(base, "nothing", {}, { Cookie: cookie })).status).toBe(404);
     const form = await fetch(`${base}/api/hello`, { method: "POST", headers: { Cookie: cookie, "Content-Type": "application/x-www-form-urlencoded" }, body: "a=1" });
     expect(form.status).toBe(415);
+    // 跨站 Origin 被拒绝
+    const badOrigin = await post(base, "hello", {}, { Cookie: cookie, Origin: "http://evil.example" });
+    expect(badOrigin.status).toBe(403);
+    // 非 ASCII 的 32 字符 token 不触发 RangeError 500
+    expect((await fetch(`${base}/?token=${encodeURIComponent("中".repeat(32))}`, { redirect: "manual" })).status).toBe(403);
+    // Cookie 带端口号，避免多实例冲突
+    expect(cookie.startsWith(`jade_web_${server.port}=`)).toBe(true);
     // 方法出错：回 error，不是 500
     expect(await (await post(base, "readText", { cwd: os.tmpdir(), path: "../x" }, { Cookie: cookie })).json()).toHaveProperty("error");
+  });
+
+  test("shell mode tightens CSP img-src and static files reject bad encoding / traversal cache bypass", async () => {
+    const ui = await dir();
+    await writeFile(path.join(ui, "web.html"), "<!doctype html><p>jade</p>");
+    const server = await startWebServer({ ui, port: 0, shell: true, api: fileApi, jade: { command: process.execPath, args: [] } });
+    servers.push(server);
+    const base = `http://127.0.0.1:${server.port}`;
+    const auth = await fetch(server.url, { redirect: "manual" });
+    const cookie = auth.headers.get("set-cookie")!.split(";")[0]!;
+    const page = await fetch(`${base}/`, { headers: { Cookie: cookie } });
+    const csp = page.headers.get("content-security-policy")!;
+    expect(csp).toContain("img-src 'self' data: blob:;");
+    expect(csp).not.toContain("img-src 'self' data: blob: https:");
+    expect((await fetch(`${base}/%ZZ`, { headers: { Cookie: cookie } })).status).toBe(400);
+    const normalized = await fetch(`${base}/assets/%2e%2e/web.html`, { headers: { Cookie: cookie } });
+    expect(normalized.status).toBe(200);
+    expect(normalized.headers.get("cache-control")).toBe("no-store");
   });
 
   test("a request for another host name is refused (DNS rebinding)", async () => {

@@ -61,8 +61,12 @@ const wsSpawn: Spawn = (cwd, on) =>
       const line = String(e.data);
       // jade 的行都是 {"jsonrpc"…}；jade --web 自己的只有退出这一条
       if (line.startsWith('{"$exit"')) {
-        const m = JSON.parse(line) as { $exit: number | null; stderr?: string };
-        exit(m.$exit, m.stderr ?? "");
+        try {
+          const m = JSON.parse(line) as { $exit: number | null; stderr?: string };
+          exit(m.$exit ?? null, m.stderr ?? "");
+        } catch {
+          exit(null, line);
+        }
         return;
       }
       on.line(line);
@@ -73,7 +77,10 @@ const wsSpawn: Spawn = (cwd, on) =>
         if (ws.readyState === WebSocket.OPEN) ws.send(line);
         else if (ws.readyState === WebSocket.CONNECTING) early.push(line);
       },
-      close: () => ws.close(),
+      close: () => {
+      early.length = 0;
+      ws.close();
+    },
     });
   });
 
@@ -99,11 +106,42 @@ const panel: PanelHost = {
 };
 
 const m = messages(
-  { addFolder: "Add a folder", folderPath: "Path of the folder to add", attachImages: "Attach images", images: "Images" },
-  { addFolder: "添加文件夹", folderPath: "要添加的文件夹的路径", attachImages: "附加图片", images: "图片" },
+  {
+    addFolder: "Add a folder",
+    folderPath: "Path of the folder to add",
+    attachImages: "Attach images",
+    images: "Images",
+    pluginLoadFailed: (id: string, err: string) => `Plugin ${id} failed to load: ${err}`,
+    infoFailed: "Could not reach jade --web; check that jade is running and reload.",
+  },
+  {
+    addFolder: "添加文件夹",
+    folderPath: "要添加的文件夹的路径",
+    attachImages: "附加图片",
+    images: "图片",
+    pluginLoadFailed: (id, err) => `插件 ${id} 的界面加载失败：${err}`,
+    infoFailed: "连不上 jade --web；请确认 jade 正在运行并刷新页面。",
+  },
 );
 
-const info = await api<{ home: string; folder: string | null; version: string | null }>("info");
+/** 启动画面最多等这么久：jade 起得慢、起不来时窗口照样能用 */
+const SPLASH_MS = 10_000;
+let splashGone = false;
+const hideSplash = () => {
+  if (splashGone) return;
+  splashGone = true;
+  const el = document.getElementById("splash");
+  if (!el) return;
+  el.classList.add("gone");
+  setTimeout(() => el.remove(), 300);
+};
+setTimeout(hideSplash, SPLASH_MS);
+
+let infoError: string | undefined;
+const info = await api<{ home: string; folder: string | null; version: string | null }>("info").catch((e) => {
+  infoError = e instanceof Error ? e.message : String(e);
+  return { home: "", folder: null, version: null };
+});
 const shellVersion = inShell ? await getVersion().catch(() => undefined) : undefined;
 
 // Storage 是同步的：先取一份，改的时候本地先改、再存到 jade 那边。桌面版的启动页带来了以前存在窗口里的，并进去（只这一次）
@@ -204,6 +242,7 @@ const host: Host = inShell
       openFile: (cwd, path) => api<void>("openFile", { cwd, path }),
       panel,
       files: shellFiles,
+      canConceal: true,
     }
   : {
       // 浏览器拿不到文件夹的路径：先让用户输入
@@ -218,35 +257,28 @@ const host: Host = inShell
       windowControls: false,
     };
 
-// 插件的浏览器一半在 Shell 起来之前加载（docs/design/web.md 6.1）：一个插件抛错只跳过它，界面照常
+// 插件的浏览器一半在 Shell 起来之前加载（docs/design/web.md 6.1）：一个插件抛错/超时只跳过它，界面照常
 const clientPlugins = await api<ClientPluginDescriptor[]>("plugins").catch(() => [] as ClientPluginDescriptor[]);
-await loadClientPlugins(clientPlugins);
+const { failed: failedClientPlugins } = await loadClientPlugins(clientPlugins);
 
 render(() => <Shell app={app} host={host} />, document.getElementById("root")!);
-
-/** 启动画面最多等这么久：jade 起得慢、起不来时窗口照样能用 */
-const SPLASH_MS = 10_000;
-let splashGone = false;
-const hideSplash = () => {
-  if (splashGone) return;
-  splashGone = true;
-  const el = document.getElementById("splash");
-  if (!el) return;
-  el.classList.add("gone");
-  setTimeout(() => el.remove(), 300);
-};
-setTimeout(hideSplash, SPLASH_MS);
+for (const f of failedClientPlugins) app.toast(m().pluginLoadFailed(f.id, f.error), "warning");
+if (infoError) app.toast(`${m().infoFailed} (${infoError})`, "error");
 
 // 操作电脑的中途改了设置：马上照着改
 if (inShell) createRoot(() => createEffect(on(prefs.hideFromCapture, () => void protect().catch(() => {}), { defer: true })));
 
-void app.boot(info.folder ?? undefined, info.home).finally(() =>
-  createRoot((dispose) =>
-    createEffect(() => {
-      if (app.state.listing) return;
-      hideSplash();
-      dispose();
-    }),
-  ),
-);
+if (info.home) {
+  void app.boot(info.folder ?? undefined, info.home).finally(() =>
+    createRoot((dispose) =>
+      createEffect(() => {
+        if (app.state.listing) return;
+        hideSplash();
+        dispose();
+      }),
+    ),
+  );
+} else {
+  hideSplash();
+}
 window.addEventListener("beforeunload", () => app.shutdown());

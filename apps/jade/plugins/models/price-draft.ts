@@ -20,6 +20,7 @@ const EN = {
   ruleCacheRead: (rule: string) => `${rule}: the cache read price`,
   ruleCacheWrite: (rule: string) => `${rule}: the cache write price`,
   needOne: (rule: string) => `${rule}: write at least one price, or a share of the base price`,
+  badTz: (rule: string, got: string) => `${rule}: unknown time zone "${got}"`,
   summary: (input: string, output: string, rules: number) => `${input} in · ${output} out${rules ? ` · ${rules} time-based price${rules > 1 ? "s" : ""}` : ""}`,
 };
 
@@ -40,6 +41,7 @@ const ZH: typeof EN = {
   ruleCacheRead: (rule) => `${rule}：缓存读取价格`,
   ruleCacheWrite: (rule) => `${rule}：缓存写入价格`,
   needOne: (rule) => `${rule}：至少写一个价格，或者基础价格的百分比`,
+  badTz: (rule, got) => `${rule}：不认识的时区「${got}」`,
   summary: (input, output, rules) => `输入 ${input} · 输出 ${output}${rules ? ` · ${rules} 条按时间的价格` : ""}`,
 };
 
@@ -73,6 +75,17 @@ export interface PriceDraft {
 export const SYMBOL: Record<Currency, string> = { USD: "$", CNY: "¥" };
 export const daysOfWeek = (loc = "en"): string[] => msg(loc).days.split(" ");
 const TIME = /^([01]?\d|2[0-3]):([0-5]\d)$/;
+const OFFSET = /^(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?$/i;
+
+function validTz(tz: string): boolean {
+  if (OFFSET.test(tz)) return true;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const text = (n: number | undefined) => (n === undefined ? "" : String(n));
 const percent = (scale: number) => String(Math.round(scale * 10000) / 100);
@@ -132,13 +145,18 @@ export function priceFromDraft(d: PriceDraft, loc = "en"): ModelPrice | undefine
       .filter(Boolean);
     if (ranges.length) {
       out.times = ranges.map((x) => {
-        const [from = "", to = ""] = x.split(/\s*[-–~]\s*/);
+        const parts = x.split(/\s*[-–~]\s*/);
+        const [from = "", to = ""] = parts;
         const ok = (t: string) => TIME.test(t) || t === "24:00";
-        if (!ok(from) || !ok(to)) throw new Error(m.badTimes(n, x));
+        if (parts.length !== 2 || !ok(from) || !ok(to)) throw new Error(m.badTimes(n, x));
         return { from: from === "24:00" ? "00:00" : from, ...(to === "24:00" ? {} : { to }) };
       });
     }
-    if (r.tz.trim()) out.tz = r.tz.trim();
+    if (r.tz.trim()) {
+      const tz = r.tz.trim();
+      if (!validTz(tz)) throw new Error(m.badTz(n, tz));
+      out.tz = tz;
+    }
     if (r.since) out.since = r.since;
     if (r.until) out.until = r.until;
     if (r.mode === "scale") {

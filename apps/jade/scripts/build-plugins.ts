@@ -5,12 +5,16 @@
 //
 // 这里只去掉类型，不做类型检查：类型检查由 bun run typecheck（根 tsconfig.json，含 apps/*/plugins）做。
 // 原来用 tsc 编译，要连带检查 ink、@anthropic-ai/sdk 等九百多个声明文件，比去类型本身慢得多。
+import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 const pkg = path.dirname(import.meta.dir);
 const src = path.join(pkg, "plugins");
 const out = path.join(pkg, "plugins-dist");
+if (!existsSync(path.join(src, "webui", "ui", "web.html"))) {
+  throw new Error("webui assets missing (plugins/webui/ui/web.html); run `bun run build:web` first");
+}
 await rm(out, { recursive: true, force: true });
 
 // 插件开了 erasableSyntaxOnly，去类型就是全部的转换。保留没用到的导入，和 verbatimModuleSyntax 下 tsc 的输出一致
@@ -19,20 +23,37 @@ const transpiler = new Bun.Transpiler({ loader: "ts", target: "node", trimUnused
 const RELATIVE_TS = /(\bfrom\s*|\bimport\s*\(?\s*)(["'])(\.\.?\/[^"'\n]*?)\.ts\2/g;
 
 const vendors: string[] = [];
-/** 插件的浏览器一半（client.ts）：打成单文件浏览器 ESM，同时写到 plugins-dist 和 plugins（开发模式下 bun 直接跑源码也用得到） */
+/** 插件的浏览器一半（按 plugin.json 的 client 字段，默认忽略生成的 client.js）：打成单文件浏览器 ESM，同时写到 plugins-dist 和 plugins */
 const clients: { from: string; srcOut: string; distOut: string }[] = [];
+const clientOutputFiles = new Set<string>();
+for (const entry of await readdir(src, { withFileTypes: true })) {
+  if (!entry.isDirectory()) continue;
+  const pluginDir = path.join(src, entry.name);
+  let manifest: { client?: unknown };
+  try {
+    manifest = JSON.parse(await readFile(path.join(pluginDir, "plugin.json"), "utf8")) as { client?: unknown };
+  } catch {
+    continue;
+  }
+  if (typeof manifest.client !== "string" || !manifest.client) continue;
+  const outRel = manifest.client.replace(/\.ts$/, ".js");
+  const srcJs = path.resolve(pluginDir, outRel);
+  const srcTs = path.resolve(pluginDir, manifest.client.endsWith(".ts") ? manifest.client : manifest.client.replace(/\.js$/, ".ts"));
+  if (!existsSync(srcTs)) throw new Error(`plugin ${entry.name} declares client ${manifest.client}, but ${path.relative(pkg, srcTs)} does not exist`);
+  const relOut = path.relative(src, srcJs);
+  if (relOut.startsWith("..") || path.isAbsolute(relOut)) throw new Error(`plugin ${entry.name} client ${manifest.client} escapes plugin directory`);
+  clients.push({ from: srcTs, srcOut: srcJs, distOut: path.join(out, relOut) });
+  clientOutputFiles.add(srcJs);
+  clientOutputFiles.add(srcTs);
+}
+
 const writes: Promise<void>[] = [];
 for (const entry of await readdir(src, { recursive: true, withFileTypes: true })) {
   if (!entry.isFile()) continue;
   const from = path.join(entry.parentPath, entry.name);
   const rel = path.relative(src, from);
-  // 构建产物 client.js 由下面从 client.ts 现打，不照抄旧的
-  if (entry.name === "client.js" && rel.split(path.sep).length === 2) continue;
-  if (entry.name === "client.ts" && rel.split(path.sep).length === 2) {
-    const dir = path.dirname(rel);
-    clients.push({ from, srcOut: path.join(src, dir, "client.js"), distOut: path.join(out, dir, "client.js") });
-    continue;
-  }
+  // 构建产物 client.js 与其源文件由下面统一用 Bun.build 打包，不直接转译拷贝
+  if (clientOutputFiles.has(from)) continue;
   writes.push(
     (async () => {
       let target = path.join(out, rel);
@@ -51,6 +72,7 @@ for (const entry of await readdir(src, { recursive: true, withFileTypes: true })
       } else if (entry.name === "plugin.json") {
         const manifest = JSON.parse(data.toString("utf8"));
         if (typeof manifest.entry === "string") manifest.entry = manifest.entry.replace(/\.ts$/, ".js");
+        if (typeof manifest.client === "string") manifest.client = manifest.client.replace(/\.ts$/, ".js");
         data = JSON.stringify(manifest, null, 2) + "\n";
       }
       await mkdir(path.dirname(target), { recursive: true });
@@ -98,11 +120,13 @@ for (const c of clients) {
     target: "browser",
     format: "esm",
     minify: { syntax: true, whitespace: false, identifiers: false },
+    define: { "process.env.NODE_ENV": '"production"' },
   });
   if (!result.success) {
     for (const log of result.logs) console.error(log);
     throw new Error(`bundling browser client ${c.from} failed`);
   }
+  if (result.outputs.length !== 1) throw new Error(`browser client ${c.from} must emit a single file, got ${result.outputs.length}`);
   const code = await result.outputs[0]!.text();
   await mkdir(path.dirname(c.distOut), { recursive: true });
   await Promise.all([writeFile(c.distOut, code), writeFile(c.srcOut, code)]);

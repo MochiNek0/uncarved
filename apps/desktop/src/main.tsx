@@ -36,7 +36,7 @@ const tauriSetup = {
 };
 
 /** 带给网页的 localStorage 键（prefs.ts、updates.ts，和以前记的文件夹） */
-const CARRY = ["jade.prefs", "jade.updateCheck", "jade.folders", "jade.lastFolder"];
+const CARRY = ["jade.prefs", "jade.updateCheck", "jade.updateCheck:prerelease", "jade.folders", "jade.lastFolder"];
 /** 装 jade 的页留着 npm 输出的这么多行 */
 const SETUP_LOG = 200;
 
@@ -46,14 +46,12 @@ const m = messages(
     failed: "jade could not start the window.",
     again: "Start again",
     update: "Update jade",
-    updating: "Updating jade…",
   },
   {
     exited: "jade 停了。",
     failed: "jade 没能把窗口起来。",
     again: "重新启动",
     update: "更新 jade",
-    updating: "正在更新 jade…",
   },
 );
 
@@ -82,14 +80,15 @@ function Launcher() {
 
   /** 找 jade，找到了就起 jade --web、打开它 */
   async function start(refresh: boolean) {
-    const found = await tauriSetup.status(refresh).catch(() => undefined);
-    if (found && !found.jade) {
-      setSt({ error: undefined, setup: { phase: "missing", ...(found.node ? { node: found.node } : {}), npm: !!found.npm, log: st.setup?.log ?? [] } });
-      hideSplash();
-      return;
-    }
+    if (busy()) return;
     setBusy(true);
     try {
+      const found = await tauriSetup.status(refresh).catch(() => undefined);
+      if (found && !found.jade) {
+        setSt({ error: undefined, setup: { phase: "missing", ...(found.node ? { node: found.node } : {}), npm: !!found.npm, log: st.setup?.log ?? [] } });
+        hideSplash();
+        return;
+      }
       const url = await invoke<string>("web_start");
       location.replace(url + carry());
     } catch (e) {

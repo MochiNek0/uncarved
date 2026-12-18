@@ -130,7 +130,7 @@ export default definePlugin({
     modeFile = path.join(ctx.home, "mode.json");
     restored = false;
     const set = (mode: string) => {
-      if (typeof mode !== "string" || !(mode in DESCRIPTIONS)) throw new Error(`unknown mode ${String(mode)}`);
+      if (typeof mode !== "string" || !Object.hasOwn(DESCRIPTIONS, mode)) throw new Error(`unknown mode ${String(mode)}`);
       setMode(approval, mode);
     };
     const cycle = () => {
@@ -147,6 +147,7 @@ export default definePlugin({
       set,
       cycle,
       subscribe(fn) {
+        if (typeof fn !== "function") throw new Error("subscribe listener must be a function");
         listeners.add(fn);
         const off = () => void listeners.delete(fn);
         caller.onDispose(off);
@@ -169,7 +170,7 @@ export default definePlugin({
           );
           if (!want) return;
         }
-        if (!(want in DESCRIPTIONS)) return `unknown mode ${want}; one of ${Object.keys(DESCRIPTIONS).join(", ")}`;
+        if (!Object.hasOwn(DESCRIPTIONS, want)) return `unknown mode ${want}; one of ${Object.keys(DESCRIPTIONS).join(", ")}`;
         set(want);
         return `mode: ${approval.mode()}`;
       },

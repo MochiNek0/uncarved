@@ -30,8 +30,13 @@ type Msg = string | ((...args: never[]) => string);
 
 /** 一组界面文字：en 是样子，zh 的键和参数都要和它一样；插件经 strings 插槽登记的同名字符串优先 */
 export function messages<T extends Record<string, Msg>>(en: T, zh: NoInfer<T>): () => T {
+  let lastLoc: string | undefined;
+  let lastVer = -1;
+  let lastOut: T | undefined;
   return () => {
     const loc = locale();
+    const ver = slots.version();
+    if (lastOut !== undefined && loc === lastLoc && ver === lastVer) return lastOut;
     const base = loc === "zh" ? zh : en;
     const out: Record<string, Msg> = { ...base };
     for (const key of Object.keys(base)) {
@@ -40,7 +45,9 @@ export function messages<T extends Record<string, Msg>>(en: T, zh: NoInfer<T>): 
         if (override !== undefined) out[key] = override;
       }
     }
-    return out as T;
+    lastLoc = loc;
+    lastVer = ver;
+    return (lastOut = out as T);
   };
 }
 

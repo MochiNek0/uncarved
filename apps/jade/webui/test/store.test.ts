@@ -3,7 +3,8 @@
 import { describe, expect, test } from "bun:test";
 import { costOn, dayKey, daysOf, heatmap, metricsOf, moneyText, stats } from "../src/activity.ts";
 import { parsePatch, splitRows } from "../src/diff.ts";
-import { priceDraft, priceFromDraft, priceShort, priceSummary } from "../src/price.ts";
+import { priceDraft, priceFromDraft } from "../../plugins/models/price-draft.ts";
+import { priceShort, priceSummary } from "../src/price.ts";
 import { keySpec } from "../src/keys.ts";
 import type { Item, Step } from "../src/protocol.ts";
 import { ago, duration, rankModels, tokens } from "../src/format.ts";

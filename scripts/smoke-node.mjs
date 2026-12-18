@@ -2,10 +2,10 @@
 // 先 bun run build，再 node scripts/smoke-node.mjs
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { KERNEL_VERSION, MemoryTrustStore, Runtime, loadProjectPlugin, readAll } from "uncarved";
 import { JsonlLogStore } from "@uncarved/store-jsonl";
 import "@uncarved/plugin-stdio";
@@ -54,6 +54,14 @@ try {
   });
   assert.equal(jade.status, 0, jade.stderr);
   assert.doesNotMatch(jade.stderr, /failed to activate|no frontend plugin/, jade.stderr);
+
+  // Node 下发布产物必须带上 webui 页面、插件浏览器模块与 @uncarved/jade/plugins/*/types
+  await access(path.join(repo, "apps", "jade", "plugins-dist", "webui", "ui", "web.html"));
+  for (const p of ["models", "modes", "schedule", "settings"]) {
+    await access(path.join(repo, "apps", "jade", "plugins-dist", p, "client.js"));
+  }
+  await access(path.join(repo, "apps", "jade", "plugins-dist", "models", "types.d.ts"));
+  await import(pathToFileURL(path.join(repo, "apps", "jade", "plugins-dist", "models", "types.js")).href);
 } finally {
   await rm(tmp, { recursive: true, force: true });
   await rm(pluginDir, { recursive: true, force: true });

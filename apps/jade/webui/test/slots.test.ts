@@ -78,6 +78,8 @@ describe("slot registry", () => {
         "--semi": "#fff; position: fixed",
         "--brace": "#fff } .dialog { display: none }",
         "--url": "url(https://evil.example/a.png)",
+        "--esc": "\\75 rl(https://evil.example/a.png)",
+        "--imgset": "image-set(url(a.png) 1x)",
         "--import": "@import 'evil.css'",
         "--expr": "expression(alert(1))",
         "--empty": "   ",
@@ -124,6 +126,26 @@ describe("slot registry", () => {
     expect(reg.toolbar().map((t) => t.id)).toEqual(["ping"]);
   });
 
+  test("preserves referential identity across unrelated slot bumps and times out hung client plugins", async () => {
+    const reg = createSlotRegistry();
+    const meta = { id: "acme/stable", layer: "bundled" as const };
+    reg.addSidebar(meta, { id: "sec", title: "Sec", render: noop });
+    const first = reg.sidebars()[0];
+    const disposeOther = reg.addToolbar(meta, { id: "btn", title: "Btn", run: noop });
+    expect(reg.sidebars()[0]).toBe(first);
+    disposeOther();
+
+    const res = await loadClientPlugins(
+      [{ id: "acme/hang", layer: "user", url: "/plugins/acme/hang/client.js" }],
+      () => new Promise(() => {}),
+      reg,
+      20,
+    );
+    expect(res.loaded).toEqual([]);
+    expect(res.failed[0]?.id).toBe("acme/hang");
+    expect(res.failed[0]?.error).toContain("timed out");
+  });
+
   test("jade/schedule client registers the schedules sidebar page with bilingual titles and hides /schedule", async () => {
     const reg = createSlotRegistry();
     await reg.activate({ id: "jade/schedule", layer: "bundled" }, scheduleClient);
@@ -153,5 +175,9 @@ describe("slot registry", () => {
     const p = { currency: "CNY" as const, input: 2, output: 8, rules: [{ times: [{ from: "00:30", to: "08:30" }], scale: 0.5 }] };
     expect(priceFromDraft(priceDraft(p))).toEqual(p);
     expect(priceSummary(p, "zh")).toBe("输入 ¥2 · 输出 ¥8 · 1 条按时间的价格");
+    const badRange = { ...priceDraft(p), rules: [{ ...priceDraft(p).rules[0]!, times: "00:30-08:30-12:00" }] };
+    expect(() => priceFromDraft(badRange)).toThrow("HH:MM-HH:MM");
+    const badTz = { ...priceDraft(p), rules: [{ ...priceDraft(p).rules[0]!, tz: "Mars/Phobos" }] };
+    expect(() => priceFromDraft(badTz)).toThrow("unknown time zone");
   });
 });

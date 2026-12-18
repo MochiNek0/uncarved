@@ -50,7 +50,7 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; s
 
   term.attachCustomKeyEventHandler((e) => {
     if (e.type === "keydown" && e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "c" && term.hasSelection()) {
-      void navigator.clipboard.writeText(term.getSelection());
+      void navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
       term.clearSelection();
       return false;
     }

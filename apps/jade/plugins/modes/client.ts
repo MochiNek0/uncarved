@@ -27,7 +27,7 @@ const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 function h<K extends keyof HTMLElementTagNameMap>(
   tag: K,
-  attrs?: { className?: string; text?: string; role?: string; ariaChecked?: string; disabled?: boolean },
+  attrs?: { className?: string; text?: string; role?: string; ariaChecked?: string; ariaLabel?: string; disabled?: boolean },
   ...children: (Node | string | undefined | false)[]
 ): HTMLElementTagNameMap[K] {
   const el = document.createElement(tag);
@@ -35,6 +35,7 @@ function h<K extends keyof HTMLElementTagNameMap>(
   if (attrs?.text !== undefined) el.textContent = attrs.text;
   if (attrs?.role) el.setAttribute("role", attrs.role);
   if (attrs?.ariaChecked !== undefined) el.setAttribute("aria-checked", attrs.ariaChecked);
+  if (attrs?.ariaLabel !== undefined) el.setAttribute("aria-label", attrs.ariaLabel);
   if (attrs?.disabled && "disabled" in el) (el as HTMLButtonElement).disabled = true;
   for (const c of children) {
     if (!c) continue;
@@ -53,25 +54,29 @@ function renderPermissionsPage(root: HTMLElement, ctx: WebContext): () => void {
   let failed: string | undefined;
   let busy = false;
   let disposed = false;
+  let loadSeq = 0;
 
-  const load = () =>
-    ctx
+  const load = () => {
+    const mine = ++loadSeq;
+    return ctx
       .call<ModesState>("modes@1", "state")
       .then((s) => {
-        if (disposed) return;
+        if (disposed || mine !== loadSeq) return;
         failed = undefined;
         data = s;
         draw();
       })
       .catch((e: unknown) => {
-        if (disposed) return;
+        if (disposed || mine !== loadSeq) return;
         failed = errMsg(e);
         draw();
       });
+  };
 
   const pick = async (name: string) => {
     if (busy || data?.current === name) return;
     busy = true;
+    ++loadSeq;
     try {
       await ctx.call("modes@1", "set", [name]);
       if (disposed) return;
@@ -112,7 +117,8 @@ function renderPermissionsPage(root: HTMLElement, ctx: WebContext): () => void {
       return;
     }
 
-    const card = h("div", { className: "list-card", role: "radiogroup" });
+    const card = h("div", { className: "list-card", role: "radiogroup", ariaLabel: m.permissionMode });
+    const btns: HTMLButtonElement[] = [];
     for (const item of data.modes) {
       const on = data.current === item.name;
       const btn = h(
@@ -122,6 +128,18 @@ function renderPermissionsPage(root: HTMLElement, ctx: WebContext): () => void {
         h("span", { className: "set-row-text" }, h("span", { className: "set-row-title", text: item.name }), h("span", { className: "set-row-hint", text: item.description })),
       );
       btn.addEventListener("click", () => void pick(item.name));
+      btn.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowDown" || e.key === "ArrowRight") {
+          e.preventDefault();
+          const next = btns[(btns.indexOf(btn) + 1) % btns.length];
+          next?.focus();
+        } else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
+          e.preventDefault();
+          const next = btns[(btns.indexOf(btn) + btns.length - 1) % btns.length];
+          next?.focus();
+        }
+      });
+      btns.push(btn);
       card.append(btn);
     }
     section.append(card);

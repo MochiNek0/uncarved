@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, State, Url};
+use tauri::{AppHandle, Manager, State, Url};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// 发布的下载地址，后面接版本号（同 src/updates.ts 的 REPO、TAG_PREFIX）
@@ -73,17 +73,25 @@ pub fn update_pending(pending: State<'_, Pending>) -> Option<String> {
 pub fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Result<(), String> {
     let (update, bytes) = pending.0.lock().unwrap().take().ok_or("no update has been downloaded")?;
     let version = update.version.clone();
-    // Windows 上 install 启动安装包后直接 exit(0)，不经过 RunEvent::Exit：只能先让 jade 关好会话
-    // （没装上时窗口会把它们重新连上）。别的系统装好才停，装不上时 jade 照常在跑
+    // Windows 上 install 启动安装包后直接 exit(0)，不经过 RunEvent::Exit：只能先让终端和 jade 关好会话
+    // 别的系统装好才停，装不上时 jade 照常在跑
     #[cfg(windows)]
-    crate::stop_jades(&app);
+    {
+        crate::panel::stop_all(&app.state::<crate::panel::Terms>());
+        crate::stop_jades(&app);
+    }
     if let Err(e) = update.install(&bytes) {
-        // 安装失败别丢掉已经验签的包，用户可以直接重试
+        // 安装失败别丢掉已经验签的包，用户可以直接重试；Windows 上 jade --web 已被停掉，复位 stopping 标志便于前端或用户重启
         *pending.0.lock().unwrap() = Some((update, bytes));
+        #[cfg(windows)]
+        app.state::<crate::Web>().stopping.store(false, std::sync::atomic::Ordering::SeqCst);
         return Err(format!("cannot install desktop {version}: {e}"));
     }
     #[cfg(not(windows))]
-    crate::stop_jades(&app);
+    {
+        crate::panel::stop_all(&app.state::<crate::panel::Terms>());
+        crate::stop_jades(&app);
+    }
     app.restart()
 }
 

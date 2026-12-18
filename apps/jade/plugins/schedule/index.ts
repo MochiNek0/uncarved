@@ -123,8 +123,9 @@ function publicTask(t: Task): ScheduledTask {
 /** cron 从 from 起的下几次触发时间 */
 export function preview(cron: string, count = 3, from = new Date()): string[] {
   const c = parseCron(cron);
+  const limit = Number.isFinite(count) ? Math.min(Math.max(Math.floor(count), 1), 10) : 3;
   const out: string[] = [];
-  for (let d = nextRun(c, from); d && out.length < Math.min(Math.max(count, 1), 10); d = nextRun(c, d)) out.push(d.toISOString());
+  for (let d = nextRun(c, from); d && out.length < limit; d = nextRun(c, d)) out.push(d.toISOString());
   return out;
 }
 
@@ -148,7 +149,18 @@ function schedules(store: ScheduleStore): Schedules {
       );
     },
     edit: async (id, action, patch) => {
-      const t = await editTask(store, reqStr(id, "id"), reqStr(action, "action") as EditAction, patch);
+      let cleanPatch: { prompt?: string; cron?: string; title?: string; recurring?: boolean } | undefined;
+      if (patch !== undefined) {
+        if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw new Error('"patch" must be an object');
+        const p = patch as Record<string, unknown>;
+        cleanPatch = {
+          ...(p.prompt !== undefined ? { prompt: reqStr(p.prompt, "prompt") } : {}),
+          ...(p.cron !== undefined ? { cron: reqStr(p.cron, "cron") } : {}),
+          ...(p.title !== undefined ? { title: reqStr(p.title, "title") } : {}),
+          ...(p.recurring !== undefined ? { recurring: Boolean(p.recurring) } : {}),
+        };
+      }
+      const t = await editTask(store, reqStr(id, "id"), reqStr(action, "action") as EditAction, cleanPatch);
       return t && publicTask(t);
     },
     preview: (cron, count) => preview(reqStr(cron, "cron"), count),

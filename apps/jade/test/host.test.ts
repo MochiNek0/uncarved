@@ -302,15 +302,28 @@ describe("jade@1 client & call", () => {
     await w.plugin(
       "bundled",
       { id: "acme/svc", provides: ["svc@1"], client: "./client.js" },
-      `export default { process(ctx) { ctx.provide("svc@1", { echo: (x) => "hi:" + x, boom: () => { throw new Error("nope"); } }); } };`,
+      `export default { process(ctx) { ctx.provide("svc@1", { echo: (x) => "hi:" + x, boom: () => { throw new Error("nope"); }, get trap() { return () => "nope"; } }); } };`,
+    );
+    await w.plugin(
+      "bundled",
+      { id: "acme/internal", provides: ["internal@1"] },
+      `export default { process(ctx) { ctx.provide("internal@1", { secret: () => "no" }); } };`,
+    );
+    await w.plugin(
+      "bundled",
+      { id: "acme/plain", requires: ["jade@1"] },
+      `export default { process(ctx) { globalThis.__jadePlain = ctx.require("jade@1"); } };`,
     );
     await w.plugin(
       "user",
-      { id: "acme/front", requires: ["jade@1"], replaces: ["jade/other"], client: "./ui.js" },
+      { id: "acme/front", requires: ["jade@1"], replaces: ["jade/other"], client: "./ui.js", frontend: { name: "front", default: true } },
       `export default { process(ctx) { globalThis.__jadeFront = ctx.require("jade@1"); } };`,
     );
     const host = await w.start();
-    const g = globalThis as { __jadeFront?: { plugins(): { id?: string; client?: string; replaces?: string[] }[]; call(p: string, s: string, m: string, a?: unknown[]): Promise<unknown> } };
+    const g = globalThis as {
+      __jadeFront?: { plugins(): { id?: string; client?: string; replaces?: string[] }[]; call(p: string, s: string, m: string, a?: unknown[]): Promise<unknown> };
+      __jadePlain?: { call(p: string, s: string, m: string, a?: unknown[]): Promise<unknown> };
+    };
     try {
       const ps = g.__jadeFront!.plugins();
       expect(ps.find((p) => p.id === "acme/svc")).toMatchObject({ client: "./client.js" });
@@ -326,12 +339,16 @@ describe("jade@1 client & call", () => {
       }
       expect(caught).toBeInstanceOf(PluginError);
       expect((caught as PluginError).plugin).toBe("acme/svc");
-      // 冒充别的插件或调核心服务被拒
+      // 冒充别的插件、调核心服务、调无 client 的插件、调 getter、或由非前端插件调用均被拒
       await expect(g.__jadeFront!.call("acme/other", "svc@1", "echo", ["x"])).rejects.toThrow("does not provide");
       await expect(g.__jadeFront!.call("jade", "jade@1", "plugins", [])).rejects.toThrow("cannot be called");
+      await expect(g.__jadeFront!.call("acme/internal", "internal@1", "secret", [])).rejects.toThrow("does not expose a web client");
+      await expect(g.__jadeFront!.call("acme/svc", "svc@1", "trap", [])).rejects.toThrow("has no method");
+      await expect(g.__jadePlain!.call("acme/svc", "svc@1", "echo", ["x"])).rejects.toThrow("only frontend plugins");
     } finally {
       await host.close();
       delete g.__jadeFront;
+      delete g.__jadePlain;
     }
   });
 });

@@ -1,26 +1,9 @@
-// 窗口里经 Rust 做的事（src-tauri/src/lib.rs、panel.rs、preview.rs、remote_image.rs）：
-// - 启动页（main.tsx）：找 jade、用 npm 装 jade；
-// - jade --web 的网页在桌面版的窗口里时（web.tsx）：终端、HTML 预览、网上的图片（有缓存）。
-// 工作区的文件、附件的图片、"用默认程序打开"在 jade 那边（/api），不在这里
+// 窗口里经 Rust 做的事（src-tauri/src/panel.rs、preview.rs、remote_image.rs）：
+// jade --web 的网页在桌面版的窗口里时（web.tsx）：终端、HTML 预览、网上的图片（有缓存）。
+// 启动页找/装 jade 在 apps/desktop/src/main.tsx；工作区的文件、附件的图片、"用默认程序打开"在 jade 那边（/api）
 
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { JadeSetup, JadeStatus } from "./app.ts";
 import type { PanelHost } from "./panel.ts";
-
-type JadeEvent = { type: "line"; line: string } | { type: "exit"; code: number | null; stderr: string };
-
-/** 找 jade、用 npm 装 jade（Rust 那边的 jade_status、jade_install） */
-export const tauriSetup: JadeSetup = {
-  status: (refresh) => invoke<JadeStatus>("jade_status", { refresh }),
-  async install(line) {
-    const events = new Channel<JadeEvent>();
-    const done = new Promise<number | null>((resolve) => {
-      events.onmessage = (e) => (e.type === "line" ? line(e.line) : resolve(e.code));
-    });
-    await invoke("jade_install", { onEvent: events });
-    return done;
-  },
-};
 
 type TermEvent = { type: "data"; data: string } | { type: "exit"; code: number | null };
 

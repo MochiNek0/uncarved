@@ -42,6 +42,7 @@ const EN = {
   upcoming: "Next runs:",
   checking: "Checking…",
   past: "That time has passed.",
+  tooFar: "One-time cron only stores month and day, so pick a date within the next year.",
   bad: (what: string): string => ({ time: "Pick a time.", days: "Pick at least one day.", minute: "The minute must be 0–59.", date: "Pick a date.", cron: "Write a cron expression." } as Record<string, string>)[what] ?? "",
   needPrompt: "Write a prompt.",
   save: "Save",
@@ -98,6 +99,7 @@ const ZH: typeof EN = {
   upcoming: "接下来：",
   checking: "正在检查…",
   past: "这个时间已经过了。",
+  tooFar: "五字段 cron 不存年份，只一次请选未来一年内的日期。",
   bad: (what) => ({ time: "选一个时刻。", days: "至少选一天。", minute: "分钟要在 0–59 之间。", date: "选一个日期。", cron: "写一个 cron 表达式。" } as Record<string, string>)[what] ?? "",
   needPrompt: "写一条提示。",
   save: "保存",
@@ -198,30 +200,35 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
   let editing: string | undefined;
   let confirmingId: string | undefined;
   let workingId: string | undefined;
+  let runningId: string | undefined;
   let disposed = false;
+  let loadSeq = 0;
   let editorCleanup: (() => void) | undefined;
 
   const call = <T>(method: string, args: readonly unknown[] = []) => ctx.call<T>("schedule@1", method, args);
 
   const defaultFolder = () => ctx.cwd || ctx.folders[0];
 
-  const load = () =>
-    call<ScheduledTask[]>("list").then(
+  const load = () => {
+    const mine = ++loadSeq;
+    return call<ScheduledTask[]>("list").then(
       (list) => {
-        if (disposed) return;
+        if (disposed || mine !== loadSeq) return;
         failed = undefined;
         tasks = list;
         // 正在编辑时不重建整页，避免打断输入焦点
         if (!editing) draw();
       },
       (e: unknown) => {
-        if (disposed) return;
+        if (disposed || mine !== loadSeq) return;
         failed = errMsg(e);
         if (!editing) draw();
       },
     );
+  };
 
   const saved = (t: ScheduledTask | undefined, id?: string) => {
+    ++loadSeq;
     const rest = (tasks ?? []).filter((x) => x.id !== (t?.id ?? id));
     tasks = t ? [...rest, t] : rest;
   };
@@ -239,15 +246,25 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
   };
 
   const runNow = async (t: ScheduledTask) => {
+    if (runningId || workingId) return;
+    runningId = t.id;
+    draw();
     try {
       const text = await call<string>("message", [t.id]);
+      if (disposed) return;
       await ctx.send(text, { cwd: t.cwd, newSession: true });
     } catch (e) {
-      ctx.toast(errMsg(e), "error");
+      if (!disposed) ctx.toast(errMsg(e), "error");
+    } finally {
+      if (!disposed) {
+        runningId = undefined;
+        draw();
+      }
     }
   };
 
   const act = async (t: ScheduledTask, action: "pause" | "resume" | "delete") => {
+    if (workingId || runningId) return;
     workingId = t.id;
     draw();
     try {
@@ -277,6 +294,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
     let selectedFolder = folder;
     let when: When = task ? fromCron(task.cron, task.recurring, task.next) : defaultWhen();
     let saving = false;
+    let closed = false;
     let error: string | undefined;
     let previewSeq = 0;
     let previewTimer: ReturnType<typeof setTimeout> | undefined;
@@ -339,7 +357,14 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
       try {
         const c = toCron(when);
         const at = onceAt(when);
-        if (at && at.getTime() <= Date.now()) return { error: m.past };
+        if (at) {
+          const now = Date.now();
+          if (at.getTime() <= now) return { error: m.past };
+          // 五字段 cron 不含年份，若今年同一月日还没到却选了明年的日期，会提前一年触发
+          const sameDayThisYear = new Date(new Date().getFullYear(), at.getMonth(), at.getDate(), at.getHours(), at.getMinutes());
+          if (at.getFullYear() > new Date().getFullYear() && sameDayThisYear.getTime() > now) return { error: m.tooFar };
+          if (at.getFullYear() - new Date().getFullYear() > 1) return { error: m.tooFar };
+        }
         return c;
       } catch (e) {
         return { error: m.bad(errMsg(e)) || errMsg(e) };
@@ -415,9 +440,10 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
         const minIn = h("input", { type: "number" });
         minIn.min = "0";
         minIn.max = "59";
-        minIn.value = String(when.minute);
+        minIn.value = Number.isInteger(when.minute) ? String(when.minute) : "";
         minIn.addEventListener("input", () => {
-          when = { ...when, minute: minIn.valueAsNumber };
+          const v = minIn.value.trim();
+          when = { ...when, minute: v === "" ? -1 : Number(v) };
           schedulePreview();
         });
         whenBox.append(h("label", { className: "form-field" }, h("span", { className: "form-label", text: m.minute }), minIn));
@@ -453,7 +479,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
       btn.addEventListener("click", () => {
         if (f === "custom" && when.freq !== "custom") {
           const c = computeCron();
-          when = "error" in c ? { ...when, freq: f } : { ...when, freq: f, cron: c.cron };
+          when = "error" in c ? { ...when, freq: f } : { ...when, freq: f, cron: c.cron, once: !c.recurring };
         } else {
           when = { ...when, freq: f };
         }
@@ -476,32 +502,36 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
     setErr(undefined);
 
     cancelBtn.addEventListener("click", () => {
+      if (saving) return;
       editing = undefined;
       draw();
     });
 
     saveBtn.addEventListener("click", async () => {
+      if (saving) return;
       const c = computeCron();
       if (!prompt.trim()) return setErr(m.needPrompt);
       if ("error" in c) return setErr(c.error);
       saving = true;
       saveBtn.disabled = true;
+      cancelBtn.disabled = true;
       setErr(undefined);
       try {
         const result = task
           ? await call<ScheduledTask | undefined>("edit", [task.id, "update", { title, prompt, cron: c.cron, recurring: c.recurring }])
           : await call<ScheduledTask>("create", [{ title, prompt, cwd: selectedFolder, cron: c.cron, recurring: c.recurring }]);
-        if (disposed) return;
+        if (disposed || closed) return;
         if (result) saved(result);
         editing = undefined;
         draw();
       } catch (e) {
-        if (disposed) return;
+        if (disposed || closed) return;
         setErr(errMsg(e));
       } finally {
-        if (!disposed) {
+        if (!disposed && !closed) {
           saving = false;
           saveBtn.disabled = false;
+          cancelBtn.disabled = false;
         }
       }
     });
@@ -514,7 +544,10 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
 
     return {
       node: card,
-      cleanup: () => clearTimeout(previewTimer),
+      cleanup: () => {
+        closed = true;
+        clearTimeout(previewTimer);
+      },
     };
   }
 
@@ -522,7 +555,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
     const loc = ctx.locale;
     const intl = ctx.intlLocale;
     const m = msg(loc);
-    const working = workingId === t.id;
+    const rowBusy = workingId !== undefined || runningId !== undefined;
     const confirming = confirmingId === t.id;
     const state = t.status === "active" && t.next ? m.next(fullDate(new Date(t.next), intl)) : t.status === "paused" ? m.paused : m.ended;
     const metaText = `${describe(t, loc, intl)} · ${state}${t.lastRun ? ` · ${m.last(ago(t.lastRun, loc, intl))}` : ""}`;
@@ -535,32 +568,32 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
     );
 
     if (confirming) {
-      const delBtn = h("button", { className: "small danger", text: m.remove, disabled: working });
+      const delBtn = h("button", { className: "small danger", text: m.remove, disabled: rowBusy });
       delBtn.addEventListener("click", () => void act(t, "delete"));
-      const cancelBtn = h("button", { className: "small", text: m.cancel });
+      const cancelBtn = h("button", { className: "small", text: m.cancel, disabled: rowBusy });
       cancelBtn.addEventListener("click", () => {
         confirmingId = undefined;
         draw();
       });
       row.append(h("div", { className: "sched-actions" }, h("span", { className: "t-dim", text: m.confirmRemove }), delBtn, cancelBtn));
     } else {
-      const runBtn = h("button", { className: "icon-button", title: m.runNow }, ctx.icon("run"));
+      const runBtn = h("button", { className: "icon-button", title: m.runNow, disabled: rowBusy }, runningId === t.id ? ctx.icon("busy", { spin: true }) : ctx.icon("run"));
       runBtn.addEventListener("click", () => void runNow(t));
 
       const toggleBtn =
         t.status === "active"
-          ? h("button", { className: "icon-button", title: m.pause, disabled: working }, ctx.icon("pause"))
-          : h("button", { className: "icon-button", title: m.resume, disabled: working }, ctx.icon("update"));
+          ? h("button", { className: "icon-button", title: m.pause, disabled: rowBusy }, ctx.icon("pause"))
+          : h("button", { className: "icon-button", title: m.resume, disabled: rowBusy }, ctx.icon("update"));
       toggleBtn.addEventListener("click", () => void act(t, t.status === "active" ? "pause" : "resume"));
 
-      const editBtn = h("button", { className: "icon-button", title: m.edit, disabled: editing !== undefined }, ctx.icon("pencil"));
+      const editBtn = h("button", { className: "icon-button", title: m.edit, disabled: editing !== undefined || rowBusy }, ctx.icon("pencil"));
       editBtn.addEventListener("click", () => {
         confirmingId = undefined;
         editing = t.id;
         draw();
       });
 
-      const removeBtn = h("button", { className: "icon-button", title: m.remove }, ctx.icon("remove"));
+      const removeBtn = h("button", { className: "icon-button", title: m.remove, disabled: rowBusy }, ctx.icon("remove"));
       removeBtn.addEventListener("click", () => {
         confirmingId = t.id;
         draw();
@@ -578,6 +611,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
 
     const m = msg(ctx.locale);
     const defFolder = defaultFolder();
+    if (editing === "new" && !defFolder) editing = undefined;
     const overview = h("div", { className: "overview" });
     const inner = h("div", { className: "overview-inner" });
     const section = h("section", { className: "set-section" });

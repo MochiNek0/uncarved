@@ -69,5 +69,6 @@ export class Connection {
 
   close(): void {
     this.#pipe.close();
+    this.rpc.close(new Error("connection closed"));
   }
 }

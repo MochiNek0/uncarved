@@ -15,7 +15,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo, Socket } from "node:net";
 import path from "node:path";
 import type { WebSocket } from "ws";
-import { listDir, openFile, readImage, readText } from "./files.ts";
+import { isUnsafeHostPath, listDir, openFile, readImage, readText } from "./files.ts";
 import { WebSocketServer } from "./vendor.ts";
 
 const COOKIE = "jade_web";
@@ -23,8 +23,16 @@ const COOKIE = "jade_web";
 const MAX_BODY = 1024 * 1024;
 /** 子进程的 stderr 留最后这么多行，退出时交给界面 */
 const STDERR_TAIL = 20;
-/** 关子进程：先关 stdin，这么久还没退出就结束它 */
-const STOP_MS = 5000;
+/** stderr 单行最大留存长度，防止无换行巨行撑爆内存 */
+const MAX_ERR_LINE = 8192;
+/** 关子进程：先关 stdin，这么久还没退出就发 SIGTERM，再等一会儿仍未退出就 SIGKILL（严格小于桌面壳的 STOP_GRACE） */
+const STOP_MS = 3500;
+const KILL_MS = 1500;
+/** 单个 webui 进程最多同时挂起的 jade --desktop 子进程数 */
+const MAX_CHILDREN = 32;
+/** ws 发送缓冲区高水位：超过时暂停读子进程 stdout */
+const WS_HIGH_WATER = 4 * 1024 * 1024;
+const PLUGIN_ID_RE = /^[a-z0-9._-]+\/[a-z0-9._-]+$/i;
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -66,6 +74,8 @@ export interface WebServerOptions {
   jade: { command: string; args: string[] };
   /** 要提供给页面的插件浏览器模块（/plugins/<id>/client.js） */
   plugins?: readonly ClientPlugin[];
+  /** 由桌面版壳启动时为 true：收紧 CSP img-src（对话不直接发外网图片请求，改由壳的 remote_image 代理预览） */
+  shell?: boolean;
   port: number;
 }
 
@@ -88,17 +98,27 @@ export const fileApi: Api = {
   openFile: (p) => openFile(str(p.cwd, "cwd"), str(p.path, "path")),
 };
 
-function cookieOf(req: IncomingMessage): string | undefined {
+function cookieOf(req: IncomingMessage, name: string): string | undefined {
   for (const part of (req.headers.cookie ?? "").split(";")) {
     const [k, ...v] = part.trim().split("=");
-    if (k === COOKIE) return v.join("=");
+    if (k === name) return v.join("=");
   }
   return undefined;
 }
 
-const same = (a: string | undefined, b: string) => a !== undefined && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+function same(a: string | undefined, b: string): boolean {
+  if (a === undefined) return false;
+  const ba = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
 
-function securityHeaders(res: ServerResponse, port: number): void {
+const isWithin = (root: string, full: string): boolean => {
+  const rel = path.relative(root, full);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+};
+
+function securityHeaders(res: ServerResponse, port: number, shell: boolean): void {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-Frame-Options", "DENY");
@@ -109,8 +129,8 @@ function securityHeaders(res: ServerResponse, port: number): void {
       "script-src 'self'",
       // Solid 写 style 属性，启动画面有内联的 <style>
       "style-src 'self' 'unsafe-inline'",
-      // 对话、Markdown 预览里网上的图片浏览器直接加载
-      "img-src 'self' data: blob: https: http:",
+      // 桌面壳模式下收紧 img-src，防止对话里的 Markdown 图片静默外发请求；纯浏览器模式保留 https/http 供图片加载
+      shell ? "img-src 'self' data: blob:" : "img-src 'self' data: blob: https: http:",
       "font-src 'self' data:",
       // 在桌面版的窗口里：Tauri 的 IPC（ipc:、http://ipc.localhost），桌面版自己的更新检查（GitHub 的 API）
       `connect-src 'self' ws://127.0.0.1:${port} ws://localhost:${port} ipc: http://ipc.localhost https://api.github.com`,
@@ -124,17 +144,25 @@ function securityHeaders(res: ServerResponse, port: number): void {
   );
 }
 
-function send(res: ServerResponse, status: number, body: string | Buffer, type = "text/plain; charset=utf-8"): void {
-  res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store" });
+function send(res: ServerResponse, status: number, body: string | Buffer, type = "text/plain; charset=utf-8", extra?: Record<string, string>): void {
+  res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store", ...extra });
   res.end(body);
 }
 
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super("request too large");
+  }
+}
+
 async function readBody(req: IncomingMessage): Promise<string> {
+  const declared = Number(req.headers["content-length"]);
+  if (Number.isFinite(declared) && declared > MAX_BODY) throw new PayloadTooLargeError();
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const c of req as AsyncIterable<Buffer>) {
     size += c.length;
-    if (size > MAX_BODY) throw new Error("request too large");
+    if (size > MAX_BODY) throw new PayloadTooLargeError();
     chunks.push(c);
   }
   return Buffer.concat(chunks).toString("utf8");
@@ -146,24 +174,36 @@ function pipe(ws: WebSocket, cwd: string, jade: WebServerOptions["jade"], childr
   try {
     child = spawn(jade.command, [...jade.args, "--desktop"], { cwd, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   } catch (e) {
-    ws.send(JSON.stringify({ $exit: null, stderr: e instanceof Error ? e.message : String(e) }));
+    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ $exit: null, stderr: e instanceof Error ? e.message : String(e) }));
     ws.close();
     return;
   }
   children.add(child);
   const tail: string[] = [];
   let errRest = "";
+  const pushErr = (line: string) => {
+    tail.push(line.length > MAX_ERR_LINE ? `${line.slice(0, MAX_ERR_LINE)}…` : line);
+    if (tail.length > STDERR_TAIL) tail.shift();
+  };
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (d: string) => {
     const lines = (errRest + d).split("\n");
     errRest = lines.pop()!;
-    for (const l of lines) {
-      tail.push(l.replace(/\r$/, ""));
-      if (tail.length > STDERR_TAIL) tail.shift();
-    }
+    if (errRest.length > MAX_ERR_LINE) errRest = errRest.slice(0, MAX_ERR_LINE);
+    for (const l of lines) pushErr(l.replace(/\r$/, ""));
   });
   // 按 LF 切分（不用 readline：它会在 U+2028/2029 处切开）
   let rest = "";
+  let resumeTimer: ReturnType<typeof setInterval> | undefined;
+  const checkResume = () => {
+    if (ws.readyState !== ws.OPEN || ws.bufferedAmount < WS_HIGH_WATER / 2) {
+      if (resumeTimer) {
+        clearInterval(resumeTimer);
+        resumeTimer = undefined;
+      }
+      child.stdout.resume();
+    }
+  };
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (d: string) => {
     const lines = (rest + d).split("\n");
@@ -172,14 +212,28 @@ function pipe(ws: WebSocket, cwd: string, jade: WebServerOptions["jade"], childr
       const line = l.replace(/\r$/, "");
       if (line && ws.readyState === ws.OPEN) ws.send(line);
     }
+    if (ws.readyState === ws.OPEN && ws.bufferedAmount > WS_HIGH_WATER && !resumeTimer) {
+      child.stdout.pause();
+      resumeTimer = setInterval(checkResume, 50);
+      resumeTimer.unref?.();
+    }
   });
   let exited = false;
   const report = (code: number | null, extra?: string) => {
     if (exited) return;
     exited = true;
+    if (resumeTimer) {
+      clearInterval(resumeTimer);
+      resumeTimer = undefined;
+    }
     children.delete(child);
-    if (errRest) tail.push(errRest);
-    if (extra) tail.push(extra);
+    if (rest && ws.readyState === ws.OPEN) {
+      const last = rest.replace(/\r$/, "");
+      if (last) ws.send(last);
+      rest = "";
+    }
+    if (errRest) pushErr(errRest.replace(/\r$/, ""));
+    if (extra) pushErr(extra);
     if (ws.readyState === ws.OPEN) {
       ws.send(JSON.stringify({ $exit: code, stderr: tail.join("\n") }));
       ws.close();
@@ -188,45 +242,83 @@ function pipe(ws: WebSocket, cwd: string, jade: WebServerOptions["jade"], childr
   child.on("error", (e) => report(null, `cannot start jade: ${e.message}`));
   child.on("close", (code) => report(code));
   child.stdin.on("error", () => {});
+  ws.on("error", () => {
+    ws.terminate();
+    void stop(child);
+  });
   ws.on("message", (data, binary) => {
     if (binary || exited) return;
     const text = data.toString();
     child.stdin.write(text.endsWith("\n") ? text : `${text}\n`);
   });
   // 界面没了（关了、重新加载）：让 jade 退出（关 stdin = 外壳没了，desktop.md 2.1）
-  ws.on("close", () => stop(child));
+  ws.on("close", () => void stop(child));
 }
 
 function stop(child: ChildProcessWithoutNullStreams): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return Promise.resolve();
   return new Promise((done) => {
-    const timer = setTimeout(() => child.kill(), STOP_MS);
-    child.once("close", () => {
-      clearTimeout(timer);
+    let finished = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let giveUpTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(termTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (giveUpTimer) clearTimeout(giveUpTimer);
       done();
-    });
-    child.stdin.end();
+    };
+    const termTimer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {}
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        giveUpTimer = setTimeout(finish, 500);
+      }, KILL_MS);
+    }, STOP_MS);
+    child.once("close", finish);
+    child.once("error", finish);
+    try {
+      child.stdin.end();
+    } catch {}
   });
 }
 
 export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   const token = randomBytes(16).toString("hex");
   const children = new Set<ChildProcessWithoutNullStreams>();
+  const shell = o.shell === true;
   let port = 0;
-  const hosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+  let cookieName = COOKIE;
+  let hosts = new Set<string>();
+  let allowedOrigins = new Set<string>();
+  const initPort = (p: number) => {
+    port = p;
+    cookieName = `${COOKIE}_${port}`;
+    hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, ...(port === 80 ? ["127.0.0.1", "localhost"] : [])]);
+    allowedOrigins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`, ...(port === 80 ? ["http://127.0.0.1", "http://localhost"] : [])]);
+  };
   const uiRoot = path.resolve(o.ui);
+  const realUiRoot = await realpath(uiRoot).catch(() => uiRoot);
   // 只放行 bundled 和 user 的插件，且 client 路径不能出插件目录（web.md 6.1、W7）
   const pluginEntries: { id: string; layer: "bundled" | "user"; dir: string; file: string; url: string; replaces?: readonly string[] }[] = [];
   const pluginByUrl = new Map<string, (typeof pluginEntries)[number]>();
   for (const p of o.plugins ?? []) {
     if (p.layer !== "bundled" && p.layer !== "user") continue;
+    if (!PLUGIN_ID_RE.test(p.id)) continue;
     const dir = path.resolve(p.dir);
     const file = path.resolve(dir, p.client);
     const rel = path.relative(dir, file);
-    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
     const url = `/plugins/${p.id}/client.js`;
     const entry = { id: p.id, layer: p.layer, dir, file, url, ...(p.replaces?.length ? { replaces: [...p.replaces] } : {}) };
-    pluginEntries.push(entry);
+    const existingIdx = pluginEntries.findIndex((e) => e.url === url);
+    if (existingIdx !== -1) pluginEntries[existingIdx] = entry;
+    else pluginEntries.push(entry);
     pluginByUrl.set(url, entry);
   }
   const api: Api = {
@@ -234,7 +326,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     ...o.api,
   };
 
-  const authed = (req: IncomingMessage) => same(cookieOf(req), token);
+  const authed = (req: IncomingMessage) => same(cookieOf(req, cookieName), token);
 
   async function servePluginClient(res: ServerResponse, pathname: string): Promise<void> {
     const entry = pluginByUrl.get(pathname);
@@ -243,7 +335,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     const [realDir, realFile] = await Promise.all([realpath(entry.dir).catch(() => undefined), realpath(entry.file).catch(() => undefined)]);
     if (!realDir || !realFile) return send(res, 404, "not found");
     const rel = path.relative(realDir, realFile);
-    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return send(res, 404, "not found");
+    if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return send(res, 404, "not found");
     const ok = await stat(realFile).then((s) => s.isFile(), () => false);
     if (!ok) return send(res, 404, "not found");
     res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store" });
@@ -251,28 +343,41 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   }
 
   async function serveStatic(res: ServerResponse, pathname: string): Promise<void> {
-    const rel = pathname === "/" ? "web.html" : decodeURIComponent(pathname).replace(/^\/+/, "");
-    const full = path.resolve(uiRoot, rel);
-    if (full !== uiRoot && !full.startsWith(uiRoot + path.sep)) return send(res, 404, "not found");
-    const ok = await stat(full).then((s) => s.isFile(), () => false);
+    let decoded: string;
+    try {
+      decoded = pathname === "/" ? "web.html" : decodeURIComponent(pathname).replace(/^\/+/, "");
+    } catch {
+      return send(res, 400, "bad request");
+    }
+    const full = path.resolve(uiRoot, decoded);
+    if (!isWithin(uiRoot, full)) return send(res, 404, "not found");
+    const realFull = await realpath(full).catch(() => undefined);
+    if (!realFull || !isWithin(realUiRoot, realFull)) return send(res, 404, "not found");
+    const ok = await stat(realFull).then((s) => s.isFile(), () => false);
     if (!ok) return send(res, 404, "not found");
-    const ext = path.extname(full).toLowerCase();
+    const ext = path.extname(realFull).toLowerCase();
+    const normRel = path.relative(realUiRoot, realFull).replaceAll("\\", "/");
     res.writeHead(200, {
       "Content-Type": MIME[ext] ?? "application/octet-stream",
       // 带哈希的资源可以缓存；页面本身不缓存，jade 更新后马上用新的界面
-      "Cache-Control": rel.startsWith("assets/") ? "public, max-age=31536000, immutable" : "no-store",
+      "Cache-Control": normRel.startsWith("assets/") ? "private, max-age=31536000, immutable" : "no-store",
     });
-    res.end(await readFile(full));
+    res.end(await readFile(realFull));
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    securityHeaders(res, port);
-    if (!hosts().has(req.headers.host ?? "")) return send(res, 403, "wrong host");
-    const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
+    securityHeaders(res, port, shell);
+    if (!hosts.has((req.headers.host ?? "").toLowerCase())) return send(res, 403, "wrong host");
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
+    } catch {
+      return send(res, 400, "bad request");
+    }
     const given = url.searchParams.get("token");
     if (req.method === "GET" && url.pathname === "/" && given !== null) {
       if (!same(given, token)) return send(res, 403, "wrong token: open the address that jade --web printed");
-      res.writeHead(302, { "Set-Cookie": `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/`, Location: "/", "Cache-Control": "no-store" });
+      res.writeHead(302, { "Set-Cookie": `${cookieName}=${token}; HttpOnly; SameSite=Lax; Path=/`, Location: "/", "Cache-Control": "no-store" });
       res.end();
       return;
     }
@@ -280,7 +385,10 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
 
     if (url.pathname.startsWith("/api/")) {
       if (req.method !== "POST") return send(res, 405, "POST only");
-      if (!(req.headers["content-type"] ?? "").startsWith("application/json")) return send(res, 415, "application/json only");
+      const origin = req.headers.origin;
+      if (origin !== undefined && !allowedOrigins.has(origin.toLowerCase())) return send(res, 403, "wrong origin");
+      const mediaType = (req.headers["content-type"] ?? "").split(";", 1)[0]!.trim().toLowerCase();
+      if (mediaType !== "application/json") return send(res, 415, "application/json only");
       const name = url.pathname.slice(5);
       const fn = Object.hasOwn(api, name) ? api[name] : undefined;
       if (!fn) return send(res, 404, `no method ${name}`);
@@ -290,13 +398,15 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
         if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("params must be an object");
         result = await fn(params as Record<string, unknown>);
       } catch (e) {
+        if (e instanceof PayloadTooLargeError) return send(res, 413, "request too large", "text/plain; charset=utf-8", { Connection: "close" });
         return send(res, 200, JSON.stringify({ error: e instanceof Error ? e.message : String(e) }), "application/json; charset=utf-8");
       }
-      // 二进制（图片）原样给
-      if (result instanceof Uint8Array) return send(res, 200, Buffer.from(result), "application/octet-stream");
+      // 二进制（图片）原样给，避免对 Buffer 再做整块拷贝
+      const asBuf = (b: Uint8Array) => (Buffer.isBuffer(b) ? b : Buffer.from(b.buffer, b.byteOffset, b.byteLength));
+      if (result instanceof Uint8Array) return send(res, 200, asBuf(result), "application/octet-stream");
       if (result && typeof result === "object" && "bytes" in result && (result as { bytes: unknown }).bytes instanceof Uint8Array) {
         const r = result as { bytes: Uint8Array; mediaType?: string };
-        return send(res, 200, Buffer.from(r.bytes), r.mediaType ?? "application/octet-stream");
+        return send(res, 200, asBuf(r.bytes), r.mediaType ?? "application/octet-stream");
       }
       return send(res, 200, JSON.stringify({ result: result ?? null }), "application/json; charset=utf-8");
     }
@@ -319,25 +429,42 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     socket.once("close", () => sockets.delete(socket));
   });
 
+  let closing = false;
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
+  wss.on("error", () => {});
   server.on("upgrade", (req, socket, head) => {
+    socket.on("error", () => {});
     const reject = (status: string) => {
-      socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+      if (!socket.destroyed) socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
     };
-    if (!hosts().has(req.headers.host ?? "")) return reject("403 Forbidden");
-    const origin = req.headers.origin;
-    if (!origin || !hosts().has(origin.replace(/^http:\/\//, ""))) return reject("403 Forbidden");
-    if (!authed(req)) return reject("401 Unauthorized");
-    const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
-    const cwd = url.searchParams.get("cwd");
-    if (url.pathname !== "/ws" || !cwd || !path.isAbsolute(cwd)) return reject("400 Bad Request");
-    void stat(cwd).then(
-      (s) => {
-        if (!s.isDirectory()) return reject("404 Not Found");
-        wss.handleUpgrade(req, socket, head, (ws) => pipe(ws, cwd, o.jade, children));
-      },
-      () => reject("404 Not Found"),
-    );
+    try {
+      if (closing) return reject("503 Service Unavailable");
+      if (!hosts.has((req.headers.host ?? "").toLowerCase())) return reject("403 Forbidden");
+      const origin = req.headers.origin;
+      if (!origin || !allowedOrigins.has(origin.toLowerCase())) return reject("403 Forbidden");
+      if (!authed(req)) return reject("401 Unauthorized");
+      const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
+      const cwd = url.searchParams.get("cwd");
+      if (url.pathname !== "/ws" || !cwd || !path.isAbsolute(cwd) || isUnsafeHostPath(cwd)) return reject("400 Bad Request");
+      if (children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
+      void stat(cwd).then(
+        (s) => {
+          if (closing || socket.destroyed) return reject("503 Service Unavailable");
+          if (children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
+          if (!s.isDirectory()) return reject("404 Not Found");
+          wss.handleUpgrade(req, socket, head, (ws) => {
+            if (closing) {
+              ws.close(1001, "server closing");
+              return;
+            }
+            pipe(ws, cwd, o.jade, children);
+          });
+        },
+        () => reject("404 Not Found"),
+      );
+    } catch {
+      reject("400 Bad Request");
+    }
   });
 
   const listen = (p: number) =>
@@ -348,6 +475,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       };
       const onListening = () => {
         server.off("error", onError);
+        initPort((server.address() as AddressInfo).port);
         done();
       };
       server.once("error", onError);
@@ -361,22 +489,34 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     if ((e as NodeJS.ErrnoException).code !== "EADDRINUSE" || o.port === 0) throw e;
     await listen(0);
   }
-  port = (server.address() as AddressInfo).port;
 
+  let closePromise: Promise<void> | undefined;
   return {
     url: `http://127.0.0.1:${port}/?token=${token}`,
     port,
-    async close() {
-      await Promise.all([...children].map(stop));
-      for (const c of wss.clients) c.terminate();
-      wss.close();
-      // Bun 下升级过的连接断了之后 close 的回调也不来（Node 下会来）：最多等一秒
-      await new Promise<void>((done) => {
-        setTimeout(done, 1000);
-        server.close(() => done());
-        server.closeAllConnections();
-        for (const s of sockets) s.destroy();
-      });
+    close() {
+      if (closePromise) return closePromise;
+      closing = true;
+      closePromise = (async () => {
+        await Promise.all([...children].map(stop));
+        for (const c of wss.clients) c.terminate();
+        wss.close();
+        // Bun 下升级过的连接断了之后 close 的回调也不来（Node 下会来）：最多等一秒
+        await new Promise<void>((done) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            done();
+          };
+          const timer = setTimeout(finish, 1000);
+          server.close(finish);
+          server.closeAllConnections();
+          for (const s of sockets) s.destroy();
+        });
+      })();
+      return closePromise;
     },
   };
 }

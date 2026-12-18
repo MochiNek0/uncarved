@@ -50,7 +50,7 @@ export function toCron(w: When): { cron: string; recurring: boolean } {
     case "once": {
       const [h, m] = hm(w.time);
       const d = /^(\d{4})-(\d{2})-(\d{2})$/.exec(w.date);
-      if (!d) throw new Error("date");
+      if (!d || !onceAt(w)) throw new Error("date");
       return { cron: `${m} ${h} ${Number(d[3])} ${Number(d[2])} *`, recurring: false };
     }
     case "custom": {
@@ -61,13 +61,21 @@ export function toCron(w: When): { cron: string; recurring: boolean } {
   }
 }
 
-/** 只一次的那个时间点（本机时区）；不是只一次、填得不对时 undefined */
+/** 只一次的那个时间点（本机时区）；不是只一次、填得不对或日历溢出（如 2 月 30 日）时 undefined */
 export function onceAt(w: When): Date | undefined {
   if (w.freq !== "once") return undefined;
   const d = /^(\d{4})-(\d{2})-(\d{2})$/.exec(w.date);
   const t = /^(\d{1,2}):(\d{2})$/.exec(w.time);
   if (!d || !t) return undefined;
-  return new Date(Number(d[1]), Number(d[2]) - 1, Number(d[3]), Number(t[1]), Number(t[2]));
+  const y = Number(d[1]);
+  const mo = Number(d[2]);
+  const day = Number(d[3]);
+  const h = Number(t[1]);
+  const mi = Number(t[2]);
+  if (mo < 1 || mo > 12 || day < 1 || day > 31 || h > 23 || mi > 59) return undefined;
+  const out = new Date(y, mo - 1, day, h, mi);
+  if (out.getFullYear() !== y || out.getMonth() !== mo - 1 || out.getDate() !== day) return undefined;
+  return out;
 }
 
 /**
@@ -77,7 +85,8 @@ export function onceAt(w: When): Date | undefined {
 export function fromCron(cron: string, recurring: boolean, next?: string): When {
   const base = { ...defaultWhen(), cron, once: !recurring };
   const p = cron.trim().split(/\s+/);
-  const num = (s: string | undefined, max: number) => (s !== undefined && /^\d{1,2}$/.test(s) && Number(s) <= max ? Number(s) : undefined);
+  const num = (s: string | undefined, max: number, min = 0) =>
+    s !== undefined && /^\d{1,2}$/.test(s) && Number(s) >= min && Number(s) <= max ? Number(s) : undefined;
   const [mi, ho, dom, mon, dow] = p;
   const minute = num(mi, 59);
   const hour = num(ho, 23);
@@ -90,11 +99,18 @@ export function fromCron(cron: string, recurring: boolean, next?: string): When 
     if (dow === "1-5") return { ...base, freq: "weekdays", time };
     if (dow && /^[0-7](,[0-7])*$/.test(dow)) return { ...base, freq: "weekly", time, days: [...new Set(dow.split(",").map((d) => Number(d) % 7))].sort((a, b) => a - b) };
   }
-  const day = num(dom, 31);
-  const month = num(mon, 12);
+  const day = num(dom, 31, 1);
+  const month = num(mon, 12, 1);
   if (!recurring && day !== undefined && month !== undefined && dow === "*") {
     const at = next ? new Date(next) : undefined;
-    const year = at && at.getMonth() + 1 === month && at.getDate() === day ? at.getFullYear() : new Date().getFullYear();
+    let year: number;
+    if (at && at.getMonth() + 1 === month && at.getDate() === day) {
+      year = at.getFullYear();
+    } else {
+      const now = new Date();
+      const cand = new Date(now.getFullYear(), month - 1, day, hour, minute);
+      year = cand.getTime() > now.getTime() ? now.getFullYear() : now.getFullYear() + 1;
+    }
     return { ...base, freq: "once", time, date: `${year}-${pad(month)}-${pad(day)}` };
   }
   return { ...base, freq: "custom" };

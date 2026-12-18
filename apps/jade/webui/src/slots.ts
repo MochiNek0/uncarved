@@ -38,6 +38,7 @@ interface Entry<T> {
   meta: PluginMeta;
   item: T;
   seq: number;
+  registered: Registered<T>;
 }
 
 const LAYER_RANK: Record<"bundled" | "user", number> = { bundled: 0, user: 1 };
@@ -70,10 +71,10 @@ function resolveSingle<T>(entries: readonly Entry<T>[], keyOf: (item: T) => stri
 const byOrder = <T extends { order?: number }>(list: Entry<T>[]): Registered<T>[] =>
   [...list]
     .sort((a, b) => (a.item.order ?? 0) - (b.item.order ?? 0) || a.seq - b.seq)
-    .map((e) => ({ ...e.item, plugin: e.meta.id, layer: e.meta.layer }));
+    .map((e) => e.registered);
 
 const CSS_VAR_NAME = /^--[a-z0-9-]+$/i;
-const BAD_CSS_VALUE = /[;{}]|url\s*\(|@import|expression\s*\(/i;
+const BAD_CSS_VALUE = /[;{}\\]|(?:url|image-set|src)\s*\(|@import|expression\s*\(/i;
 
 /** 主题只收合法的 CSS 自定义属性（--*）和安全的值，防注入任意 CSS（web.md 6.2） */
 export function sanitizeThemeVars(vars: Readonly<Record<string, string>>): Record<string, string> {
@@ -106,7 +107,9 @@ export function createSlotRegistry() {
     const strings: Entry<WebStrings>[] = [];
 
     function push<T>(list: Entry<T>[], meta: PluginMeta, item: T): WebDisposer {
-      const entry: Entry<T> = { meta, item, seq: ++seq };
+      // 保留稳定引用，避免无关插槽变动导致 SolidJS <For> 销毁重挂全部侧栏/工具栏插件
+      const registered: Registered<T> = { ...item, plugin: meta.id, layer: meta.layer };
+      const entry: Entry<T> = { meta, item, seq: ++seq, registered };
       list.push(entry);
       bump();
       let done = false;
@@ -190,12 +193,11 @@ export function createSlotRegistry() {
       },
       block(type: string): Registered<WebBlockRenderer> | undefined {
         ver();
-        const found = resolveSingle(blocks, (b) => b.type).find((e) => e.item.type === type);
-        return found ? { ...found.item, plugin: found.meta.id, layer: found.meta.layer } : undefined;
+        return resolveSingle(blocks, (b) => b.type).find((e) => e.item.type === type)?.registered;
       },
       themes(): Registered<WebTheme>[] {
         ver();
-        return resolveSingle(themes, (t) => t.id).map((e) => ({ ...e.item, plugin: e.meta.id, layer: e.meta.layer }));
+        return resolveSingle(themes, (t) => t.id).map((e) => e.registered);
       },
       theme(id: string): Registered<WebTheme> | undefined {
         return registry.themes().find((t) => t.id === id);
@@ -280,23 +282,43 @@ export type SlotRegistry = ReturnType<typeof createSlotRegistry>;
 /** 浏览器窗口全局唯一的插槽注册表 */
 export const slots = createSlotRegistry();
 
+/** 单个插件浏览器入口的加载超时：防卡死启动画面 */
+const CLIENT_LOAD_MS = 10_000;
+
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms);
+    p.then(
+      (v) => {
+        clearTimeout(t);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(t);
+        reject(e);
+      },
+    );
+  });
+}
+
 /**
  * 逐个加载 jade/webui 列出的插件浏览器模块（web.md 6.1）：
- * 任何一个插件加载或执行抛错只跳过它（回滚它已经登记的插槽），界面照常。
+ * 任何一个插件加载或执行抛错/超时只跳过它（回滚它已经登记的插槽），界面照常。
  */
 export async function loadClientPlugins(
   list: readonly ClientPluginDescriptor[],
   importer: (url: string) => Promise<{ default?: unknown }> = (url) => import(/* @vite-ignore */ url),
   registry: SlotRegistry = slots,
+  timeoutMs = CLIENT_LOAD_MS,
 ): Promise<{ loaded: string[]; failed: { id: string; error: string }[] }> {
   const loaded: string[] = [];
   const failed: { id: string; error: string }[] = [];
   for (const p of list) {
     if (p.layer !== "bundled" && p.layer !== "user") continue;
     try {
-      const mod = await importer(p.url);
+      const mod = await withTimeout(importer(p.url), timeoutMs, p.id);
       if (typeof mod?.default !== "function") throw new Error(`client module must default-export a function`);
-      await registry.activate(p, mod.default as WebPlugin);
+      await withTimeout(Promise.resolve(registry.activate(p, mod.default as WebPlugin)), timeoutMs, p.id);
       loaded.push(p.id);
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);

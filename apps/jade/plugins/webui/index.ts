@@ -51,13 +51,18 @@ function folderStore(home: string) {
     }
   };
   let writing = Promise.resolve();
-  const write = (folders: string[]) =>
-    (writing = writing.then(async () => {
-      await mkdir(path.dirname(file), { recursive: true });
-      const tmp = `${file}.${process.pid}.tmp`;
-      await writeFile(tmp, `${JSON.stringify({ folders }, null, 2)}\n`);
-      await rename(tmp, file);
-    }));
+  const write = (folders: string[]) => {
+    const next = writing
+      .catch(() => {})
+      .then(async () => {
+        await mkdir(path.dirname(file), { recursive: true });
+        const tmp = `${file}.${process.pid}.tmp`;
+        await writeFile(tmp, `${JSON.stringify({ folders }, null, 2)}\n`);
+        await rename(tmp, file);
+      });
+    writing = next.catch(() => {});
+    return next;
+  };
   return { read, write };
 }
 
@@ -78,15 +83,29 @@ export default definePlugin({
           process.stdout.write(`${USAGE}\n`);
           return 0;
         }
-        let port = typeof ctx.config.port === "number" ? ctx.config.port : 4747;
+        // 非 TTY 时 stdout 专用于输出 {"url": ...} JSON，避免插件或依赖的 console.log 污染协议行
+        if (!process.stdout.isTTY) {
+          const toErr = (...a: unknown[]) => process.stderr.write(`${a.map(String).join(" ")}\n`);
+          console.log = toErr;
+          console.info = toErr;
+        }
+        const cfgPort = ctx.config.port;
+        let port = typeof cfgPort === "number" && Number.isInteger(cfgPort) && cfgPort >= 0 && cfgPort <= 65535 ? cfgPort : 4747;
         let open = process.stdout.isTTY === true;
+        let shell = false;
         let folder: string | undefined;
         for (let i = 0; i < argv.length; i++) {
           const a = argv[i]!;
           if (a === "--web") continue;
           if (a === "--no-open") open = false;
+          else if (a === "--shell") shell = true;
           else if (a === "--port") {
-            port = Number(argv[++i]);
+            const raw = argv[++i];
+            if (!raw || !/^\d+$/.test(raw)) {
+              process.stderr.write(`--port needs a port number\n\n${USAGE}\n`);
+              return 2;
+            }
+            port = Number(raw);
             if (!Number.isInteger(port) || port < 0 || port > 65535) {
               process.stderr.write(`--port needs a port number\n\n${USAGE}\n`);
               return 2;
@@ -97,11 +116,13 @@ export default definePlugin({
             return 2;
           }
         }
-        if (folder === undefined && path.resolve(ctx.cwd) !== path.resolve(homedir())) folder = ctx.cwd;
+        const samePath = (a: string, b: string) =>
+          process.platform === "win32" ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
+        if (folder === undefined && !samePath(ctx.cwd, homedir())) folder = ctx.cwd;
 
         const uiDir = process.env.JADE_WEB_UI || fileURLToPath(new URL("./ui/", import.meta.url));
         if (!existsSync(path.join(uiDir, "web.html"))) {
-          process.stderr.write(`jade: the window's files are missing (${uiDir}); in the repository, build them with: bun run --cwd apps/jade build:web\n`);
+          process.stderr.write(`jade: the window's files are missing (${uiDir}); in the repository, build them with: bun run --cwd apps/jade build\n`);
           return 1;
         }
         // 子进程和这个进程是同一个 jade：同一个 node、同样的参数，不找 PATH 里的 jade（界面和协议必须同一个版本）
@@ -118,6 +139,7 @@ export default definePlugin({
         const server = await startWebServer({
           ui: uiDir,
           port,
+          shell,
           plugins,
           jade: { command: process.execPath, args: [...process.execArgv, entry] },
           api: {
@@ -140,12 +162,27 @@ export default definePlugin({
         if (open) openBrowser(server.url);
 
         await new Promise<void>((done) => {
-          signal.addEventListener("abort", () => done(), { once: true });
-          process.once("SIGINT", () => done());
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener("abort", finish);
+            process.off("SIGINT", finish);
+            process.off("SIGTERM", finish);
+            if (process.platform !== "win32") process.off("SIGHUP", finish);
+            process.stdin.off("end", finish);
+            process.stdin.off("error", finish);
+            done();
+          };
+          if (signal.aborted) return finish();
+          signal.addEventListener("abort", finish, { once: true });
+          process.on("SIGINT", finish);
+          process.on("SIGTERM", finish);
+          if (process.platform !== "win32") process.on("SIGHUP", finish);
           // 壳（桌面版）关掉 stdin = 壳没了
           if (!process.stdin.isTTY) {
-            process.stdin.on("end", () => done());
-            process.stdin.on("error", () => done());
+            process.stdin.on("end", finish);
+            process.stdin.on("error", finish);
             process.stdin.resume();
           }
         });

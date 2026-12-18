@@ -39,7 +39,9 @@
     "src",
     "plugins",
     "plugins-dist",
-    "sdk"
+    "sdk",
+    "!**/__pycache__/**",
+    "!**/*.pyc"
   ],
   "engines": {
     "node": ">=22.18"

@@ -43,4 +43,8 @@ test("a one-time task's year comes from its next run", () => {
   expect(fromCron("0 9 3 1 *", false, new Date(2028, 0, 3, 9, 0).toISOString())).toMatchObject({ freq: "once", date: "2028-01-03", time: "09:00" });
   expect(onceAt(w({ freq: "once", date: "2027-03-04", time: "10:20" }))).toEqual(new Date(2027, 2, 4, 10, 20));
   expect(onceAt(w({ freq: "daily" }))).toBeUndefined();
+  expect(onceAt(w({ freq: "once", date: "2026-02-30", time: "10:00" }))).toBeUndefined();
+  expect(() => toCron(w({ freq: "once", date: "2026-02-30", time: "10:00" }))).toThrow("date");
+  expect(fromCron("0 9 0 1 *", false).freq).toBe("custom");
+  expect(fromCron("0 9 1 0 *", false).freq).toBe("custom");
 });

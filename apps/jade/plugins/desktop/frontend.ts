@@ -305,12 +305,12 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     if (!block) {
       block = undo
         .written(s.id, toolUseId)
-        .catch(() => undefined)
         .then((w): CardBlock | undefined => {
           if (!w || w.before?.includes("\0") || w.after?.includes("\0")) return undefined;
           const { added, removed, patch } = undo.patch!(w.before ?? "", w.after ?? "");
           return { type: "diff", path: w.path, added, removed, patch };
-        });
+        })
+        .catch(() => undefined);
       written.set(toolUseId, block);
     }
     const b = await block;
@@ -695,7 +695,16 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         ui.attach(rpc, Array.isArray(p.features) ? p.features.filter((f): f is string => typeof f === "string") : []);
         const current = models?.current();
         const branch = await gitBranch(cwd);
-        const providers = Object.fromEntries((services.jade?.services() ?? []).map((s) => [s.service, s.provider]));
+        const callablePlugins = new Set(
+          (services.jade?.plugins() ?? [])
+            .filter((x) => x.state === "active" && typeof x.id === "string" && (x.layer === "bundled" || x.layer === "user"))
+            .map((x) => x.id!),
+        );
+        const providers = Object.fromEntries(
+          (services.jade?.services() ?? [])
+            .filter((s) => s.provider !== "jade" && (callablePlugins.size === 0 || callablePlugins.has(s.provider)))
+            .map((s) => [s.service, s.provider]),
+        );
         return {
           protocol: PROTOCOL,
           jade: VERSION,
@@ -712,7 +721,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
             completions: completions !== undefined,
             keys: keys !== undefined,
             modes: modes !== undefined,
-            undo: undo?.changes !== undefined,
+            undo: undo?.changes !== undefined && undo?.diff !== undefined && undo?.patch !== undefined,
             delete: opts.sessions.delete !== undefined && opts.sessions.canDelete?.() !== false,
             rename: index?.rename !== undefined,
             models: models?.saveService !== undefined,
@@ -959,10 +968,23 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const service = str(p, "service");
         const fn = str(p, "method");
         if (p.args !== undefined && !Array.isArray(p.args)) throw new RpcFailure(BAD_PARAMS, '"args" must be an array');
+        // 禁止经 plugin/call 调内置服务的进程内非 RPC 方法（回调订阅、直接发模型请求、注册设置面板等）
+        const deniedByService: Record<string, Set<string>> = {
+          "models@1": new Set(["complete", "subscribe", "price", "describe", "list"]),
+          "modes@1": new Set(["subscribe"]),
+          "settings@1": new Set(["register", "list"]),
+        };
+        if (deniedByService[service]?.has(fn)) throw new RpcFailure(NOT_FOUND, `${service}.${fn} is not callable via plugin/call`);
         const args = (p.args as unknown[] | undefined) ?? [];
         try {
           const result = await services.jade.call(plugin, service, fn, args);
-          return result === undefined ? {} : { result };
+          const payload = result === undefined ? {} : { result };
+          try {
+            JSON.stringify(payload);
+          } catch {
+            throw new RpcFailure(PLUGIN_FAILED, `${service}.${fn} returned a non-JSON-serializable value`);
+          }
+          return payload;
         } catch (e) {
           if (e instanceof RpcFailure) throw e;
           const causeName = e instanceof Error && e.cause instanceof Error ? e.cause.name : undefined;
