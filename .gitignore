@@ -6,3 +6,5 @@ plugins-dist/
 .plugins-build/
 # Git Bash（MSYS）启动时崩溃写下的转储
 *.stackdump
+# jade --web 的界面：apps/desktop 的 build:web 构建出来的
+apps/jade/plugins/webui/ui/

@@ -43,7 +43,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "node ../../scripts/clean-dist.mjs && tsc -p tsconfig.build.json && bun scripts/build-plugins.ts",
+    "build": "node ../../scripts/clean-dist.mjs && tsc -p tsconfig.build.json && bun run --cwd ../desktop build:web && bun scripts/build-plugins.ts",
     "prepublishOnly": "node ../../scripts/require-bun-publish.mjs && bun run build"
   },
   "dependencies": {
@@ -63,12 +63,14 @@
     "string-width": "^8.2.0",
     "uncarved": "workspace:*",
     "unpdf": "^2.2.3",
-    "wrap-ansi": "^10.0.2"
+    "wrap-ansi": "^10.0.2",
+    "ws": "^8.23.3"
   },
   "devDependencies": {
     "@types/picomatch": "^4.0.2",
     "@types/pngjs": "^6.0.5",
     "@types/react": "^19.2.0",
-    "@types/semver": "^7.8.0"
+    "@types/semver": "^7.8.0",
+    "@types/ws": "^8.18.2"
   }
 }

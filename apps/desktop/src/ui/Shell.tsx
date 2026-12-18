@@ -160,6 +160,8 @@ export interface Host {
   openUrl?: (url: string) => Promise<void>;
   /** 用默认浏览器打开对话、Markdown 预览里点的链接（http、https、mailto）；测试里没有，链接照 WebView 的默认 */
   openLink?: (url: string) => Promise<void>;
+  /** false：不画窗口自己的标题栏按钮（浏览器里，web.tsx）；不给时画 */
+  windowControls?: false;
 }
 
 export type { Updates } from "../desktop-updates.ts";
@@ -324,7 +326,9 @@ export function Shell(props: { app: App; host: Host }) {
           <Show when={!side.shown() && desktopUpdates}>
             <UpdateIndicator updates={desktopUpdates!} onDetails={() => a.openSettings("about")} />
           </Show>
-          <WindowControls />
+          <Show when={props.host.windowControls !== false}>
+            <WindowControls />
+          </Show>
         </div>
         <div class="work-body">
           <main>

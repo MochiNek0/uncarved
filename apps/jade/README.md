@@ -49,6 +49,7 @@ jade -p --json "..."
 
 # 其他
 jade --serve                  # 无头常驻，JSON 行协议
+jade --web                    # 在浏览器里打开桌面版的界面（开发中）
 jade --safe                   # 只加载自带插件
 jade -v                       # 打印版本
 ```
@@ -58,6 +59,7 @@ jade -v                       # 打印版本
 - `-p -c`：接着这个目录里最近一次会话。
 - `--json`：结束时在 stdout 输出一个 JSON，含 `session`、`result`（最后的回复）、`reason`、`usage`。
 - `--serve`：stdin/stdout 一行一个 JSON，一个进程同时跑多个会话、多轮对话，协议见 `jade --serve --help`。
+- `--web`：在 127.0.0.1 上提供桌面版的界面并用浏览器打开，地址带一次性令牌；每个打开的文件夹起一个 `jade --desktop`。终端和 HTML 预览暂时只有桌面版有。
 
 ### 斜杠命令
 
@@ -131,7 +133,7 @@ jade 默认在改动前问你。用 Shift+Tab 或 `/mode` 切换模式，`ask` /
 
 | 插件 | 能力 |
 |---|---|
-| `jade/tui`、`jade/print`、`jade/serve`、`jade/desktop` | 终端界面、`-p`、`--serve`、桌面版的前端（`--desktop`，开发中） |
+| `jade/tui`、`jade/print`、`jade/serve`、`jade/desktop`、`jade/webui` | 终端界面、`-p`、`--serve`、桌面版的前端（`--desktop`）、浏览器里的界面（`--web`），后两个开发中 |
 | `jade/fs`、`jade/shell`、`jade/web` | 文件、命令、网页搜索 |
 | `jade/models` | 模型路由、`/model` |
 | `jade/approval` | 权限审批与审查 |

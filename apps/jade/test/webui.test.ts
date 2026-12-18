@@ -1,0 +1,177 @@
+// jade/webui（jade --web）：文件面板的路径规则、HTTP 服务的鉴权，和 /ws 管道（子进程换成回声脚本）。docs/design/web.md
+
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import WebSocket from "ws";
+import { inside, listDir, readText, resolve, sniffText } from "../plugins/webui/files.ts";
+import { fileApi, startWebServer, type WebServer } from "../plugins/webui/server.ts";
+
+let tmp: string[] = [];
+let servers: WebServer[] = [];
+afterEach(async () => {
+  for (const s of servers) await s.close();
+  servers = [];
+  for (const d of tmp) await rm(d, { recursive: true, force: true });
+  tmp = [];
+});
+
+async function dir(): Promise<string> {
+  const d = await mkdtemp(path.join(os.tmpdir(), "jade-webui-"));
+  tmp.push(d);
+  return d;
+}
+
+describe("files", () => {
+  test("relative paths stay inside the folder; absolute ones are read as they are", async () => {
+    const root = await dir();
+    await mkdir(path.join(root, "a"));
+    await writeFile(path.join(root, "a", "b.txt"), "hi");
+    await expect(inside(root, "a/b.txt")).resolves.toEndWith(path.join("a", "b.txt"));
+    await expect(inside(root, "")).resolves.toBeString();
+    await expect(inside(root, "../x")).rejects.toThrow("not a path inside");
+    await expect(inside(root, "a/../../x")).rejects.toThrow("not a path inside");
+    await expect(inside(root, path.join(root, "a"))).rejects.toThrow("not a path inside");
+    await expect(resolve(root, path.join(root, "a"))).resolves.toBeString();
+    expect((await readText(root, "a/b.txt")).text).toBe("hi");
+  });
+
+  test("a link out of the folder is refused", async () => {
+    const root = await dir();
+    const outside = await dir();
+    await writeFile(path.join(outside, "secret.txt"), "s");
+    try {
+      await symlink(outside, path.join(root, "out"), "junction");
+    } catch {
+      return; // 这台机器不让建链接
+    }
+    await expect(readText(root, "out/secret.txt")).rejects.toThrow("outside the folder");
+  });
+
+  test("listing: folders first, .git left out", async () => {
+    const root = await dir();
+    await mkdir(path.join(root, ".git"));
+    await mkdir(path.join(root, "zdir"));
+    await writeFile(path.join(root, "A.txt"), "");
+    await writeFile(path.join(root, "b.txt"), "");
+    const { entries } = await listDir(root, "", false);
+    expect(entries.map((e) => e.name)).toEqual(["zdir", "A.txt", "b.txt"]);
+  });
+
+  test("binary files are not previewed", () => {
+    expect(sniffText(new Uint8Array([97, 0, 98])).binary).toBe(true);
+    expect(sniffText(new Uint8Array([0xff, 0xfe, 0x41])).binary).toBe(true);
+    expect(sniffText(new TextEncoder().encode("中文")).text).toBe("中文");
+  });
+});
+
+/** 代替 jade --desktop：每收到一行回一行 echo:<行>；收到 quit 时退出码 3 */
+const ECHO = `process.stderr.write("started\\n");
+let rest = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (d) => {
+  const lines = (rest + d).split("\\n");
+  rest = lines.pop();
+  for (const l of lines) {
+    if (l === "quit") process.exit(3);
+    process.stdout.write("echo:" + l + "\\n");
+  }
+});
+process.stdin.on("end", () => process.exit(0));`;
+
+async function start(): Promise<{ server: WebServer; base: string; cookie: string; cwd: string }> {
+  const ui = await dir();
+  await writeFile(path.join(ui, "web.html"), "<!doctype html><p>jade</p>");
+  const script = path.join(ui, "echo.cjs");
+  await writeFile(script, ECHO);
+  const server = await startWebServer({ ui, port: 0, api: { ...fileApi, hello: (p) => ({ hi: p.name }) }, jade: { command: process.execPath, args: [script] } });
+  servers.push(server);
+  const base = `http://127.0.0.1:${server.port}`;
+  const res = await fetch(server.url, { redirect: "manual" });
+  expect(res.status).toBe(302);
+  const cookie = res.headers.get("set-cookie")!.split(";")[0]!;
+  return { server, base, cookie, cwd: await dir() };
+}
+
+const post = (base: string, method: string, body: unknown, headers: Record<string, string>) =>
+  fetch(`${base}/api/${method}`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+
+describe("server", () => {
+  test("needs the token, then the cookie; only JSON posts reach the api", async () => {
+    const { server, base, cookie } = await start();
+    expect((await fetch(`${base}/`)).status).toBe(401);
+    expect((await fetch(`${base}/?token=nope`, { redirect: "manual" })).status).toBe(403);
+    expect(server.url).toContain("token=");
+    const page = await fetch(`${base}/`, { headers: { Cookie: cookie } });
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-security-policy")).toContain("script-src 'self'");
+    expect(await page.text()).toContain("jade");
+    expect(await (await post(base, "hello", { name: "x" }, { Cookie: cookie })).json()).toEqual({ result: { hi: "x" } });
+    expect((await post(base, "hello", {}, {})).status).toBe(401);
+    expect((await post(base, "nothing", {}, { Cookie: cookie })).status).toBe(404);
+    const form = await fetch(`${base}/api/hello`, { method: "POST", headers: { Cookie: cookie, "Content-Type": "application/x-www-form-urlencoded" }, body: "a=1" });
+    expect(form.status).toBe(415);
+    // 方法出错：回 error，不是 500
+    expect(await (await post(base, "readText", { cwd: os.tmpdir(), path: "../x" }, { Cookie: cookie })).json()).toHaveProperty("error");
+  });
+
+  test("a request for another host name is refused (DNS rebinding)", async () => {
+    const { server } = await start();
+    const res = await new Promise<number>((done) => {
+      // fetch 不让改 Host，用 http 模块
+      void import("node:http").then((http) =>
+        http.get({ host: "127.0.0.1", port: server.port, path: "/", headers: { Host: `evil.example:${server.port}` } }, (r) => done(r.statusCode ?? 0)),
+      );
+    });
+    expect(res).toBe(403);
+  });
+
+  test("static files do not leave the ui folder", async () => {
+    const { base, cookie } = await start();
+    expect((await fetch(`${base}/%2e%2e%2f%2e%2e%2fetc%2fpasswd`, { headers: { Cookie: cookie } })).status).toBe(404);
+    expect((await fetch(`${base}/echo.cjs`, { headers: { Cookie: cookie } })).status).toBe(200);
+  });
+
+  const connect = (url: string, headers: Record<string, string>) =>
+    new Promise<WebSocket | string>((done) => {
+      const ws = new WebSocket(url, { headers });
+      ws.on("open", () => done(ws));
+      ws.on("error", (e) => done(e.message));
+    });
+
+  test("/ws wants the cookie, this origin and a folder", async () => {
+    const { base, cookie, cwd } = await start();
+    const url = `${base.replace("http", "ws")}/ws?cwd=${encodeURIComponent(cwd)}`;
+    expect(await connect(url, { Cookie: cookie })).toBeString();
+    expect(await connect(url, { Cookie: cookie, Origin: "http://evil.example" })).toBeString();
+    expect(await connect(url, { Origin: base })).toBeString();
+    expect(await connect(`${base.replace("http", "ws")}/ws?cwd=relative`, { Cookie: cookie, Origin: base })).toBeString();
+    const ws = await connect(url, { Cookie: cookie, Origin: base });
+    expect(ws).toBeInstanceOf(WebSocket);
+    (ws as WebSocket).close();
+  });
+
+  test("a pipe carries lines both ways and reports the exit with the last stderr lines", async () => {
+    const { base, cookie, cwd } = await start();
+    const ws = (await connect(`${base.replace("http", "ws")}/ws?cwd=${encodeURIComponent(cwd)}`, { Cookie: cookie, Origin: base })) as WebSocket;
+    const got: string[] = [];
+    // 等退出这一条，不等 close：Bun 自带的 ws 客户端收到服务端的关闭后不发 close 事件
+    let exited!: () => void;
+    const closed = new Promise<void>((done) => (exited = done));
+    ws.on("message", (d) => {
+      got.push(String(d));
+      if (got.length === 2) ws.send("quit");
+      if (String(d).startsWith('{"$exit"')) exited();
+    });
+    // 子进程起来之前写的也不丢；没带换行的补上
+    ws.send("one\n");
+    ws.send("two");
+    await closed;
+    expect(got[0]).toBe("echo:one");
+    expect(got[1]).toBe("echo:two");
+    const exit = JSON.parse(got[2]!) as { $exit: number; stderr: string };
+    expect(exit.$exit).toBe(3);
+    expect(exit.stderr).toContain("started");
+  });
+});

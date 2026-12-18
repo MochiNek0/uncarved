@@ -1,0 +1,173 @@
+# 设计：jade/webui —— 界面由 jade 自己提供，桌面版只是壳
+
+> 状态：草案（2026-12-18）。第 1 步（第 9 节）已做：`jade --web` 在浏览器里能用（`apps/jade/plugins/webui`、`apps/desktop/src/web.tsx`，`test/webui.test.ts`）。
+>
+> 相关：[desktop.md](./desktop.md)（现在的桌面协议，本设计沿用它）、[jade.md](./jade.md) 3.3–3.5（服务、前端、API 包）、[jade-log.md](./jade-log.md)"架构挡了路"。
+>
+> 参照：dsh 的 `dsh web`（界面由 dsh 自己起的 HTTP 服务提供，插件分服务端和浏览器两半）和 dsh-desktop（Tauri 只启动 `dsh web` 并把它嵌进窗口，桌面端的增强也是一个普通的 dsh 插件）。
+
+## 1. 为什么
+
+jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一侧基本做到了，桌面版没有：
+
+| 现象 | 例子 |
+|---|---|
+| 界面写死在外壳里 | `apps/desktop` 的模型页、定时任务页、插件页、设置页、侧栏、工具栏、右栏都是 SolidJS 组件。第三方插件加不了页面、按钮、右栏 tab，也加不了新的卡片块 |
+| 协议按功能开口 | `schedule/*`、`model/*`、`mode/*`、`update/*`；`jade/desktop` 可选依赖 `schedule@1`、`models@1`、`cost@1`、`modes@1`……这是 jade-log 里说的"让它认识我"：第三方功能想进桌面版，得改外壳和 `jade/desktop` |
+| 一个功能拆成跨包的改动 | 2026-11-10 以来 246 个提交里 47 个改了 `packages/jade-api/src`（`services.ts` 30 次、`index.ts` 26 次）；改了外壳的 28 个提交里 16 个同时改了 `jade/desktop`，12 个同时改了 jade-api |
+
+根本原因有三个：
+
+1. 外壳和 jade 是分开发布的两个东西，它们之间的协议只能放在公共包里、要管版本；
+2. 内置插件的服务类型集中在 `@uncarved/jade-api/services`，任何一个服务加方法都要改 jade-api（jade.md 3.5）；
+3. 界面不是插件，所以界面上的扩展点只能由外壳一个个开。
+
+## 2. 目标和约束
+
+| # | 要求 |
+|---|---|
+| W1 | 界面是一个普通的前端插件 `jade/webui`：`replaces: ["jade/webui"]` 能整个换掉，和换 `jade/tui` 一样 |
+| W2 | 插件能往界面里加东西（页、侧栏的一节、工具栏按钮、右栏 tab、卡片块的画法、主题、文案），用的是同一套插槽，内置插件也一样（没有特权接口） |
+| W3 | 桌面版的外壳只做浏览器做不到的事：窗口、托盘、系统通知、系统的选文件夹、壳自己的更新、深链接、装 jade |
+| W4 | 浏览器直接打开也能用（`jade --web` 打印网址），手机访问以后在这之上做 |
+| W5 | 加一个功能不改 jade-api，除非改的是核心契约（`ctx`、`UI`、`Frontend`、`Text`、`Rpc`、浏览器插槽） |
+| W6 | 内核、jade 核心不改：`jade/webui` 只是又一个前端插件 |
+| W7 | 安全不比现在差：页面只对本机、拿得到令牌的人开放；项目层（克隆的仓库）不能往界面里放代码 |
+
+## 3. 结构
+
+```
+┌──────────── Tauri 壳（apps/desktop/src-tauri）────────────┐
+│ 找 jade / 装 jade 的页（本地页面）                           │
+│ 起 jade --web --port 0 → 读到网址 → webview 打开它          │
+│ 窄桥：选文件夹、系统通知、托盘、壳的更新、不出现在截图里        │
+└────────────────────────────┬──────────────────────────────┘
+                             │ http://127.0.0.1:<端口>（令牌）
+┌────────────── jade --web（前端插件 jade/webui）──────────────┐
+│ 静态文件：界面（SolidJS，现在的 apps/desktop/src）            │
+│ /api/*：宿主能力（文件、图片、打开文件、外壳记的文件夹……）       │
+│ /ws：每条连接对应一个工作区的 jade --desktop 子进程，逐行转发    │
+│ 插件的浏览器一半：/plugins/<id>/client.js（第 6 节）           │
+└──────┬─────────────────────────────┬──────────────────────┘
+       │ stdio，desktop.md 的协议      │
+ jade --desktop（工作区 A）      jade --desktop（工作区 B）
+```
+
+要点：
+
+- **每个工作区一个 `jade --desktop` 进程，协议不变**（desktop.md 2.2）。原来由外壳（Rust 的 `jade_start`）起子进程，现在由 `jade/webui` 起，界面经 WebSocket 拿到同一条逐行的管道。`app.ts` 的 `Spawn` 接口本来就把"管道从哪来"隔开了（`tauri.ts` 一份、测试一份），这里再加一份。
+- **界面跟着 jade 发布**：界面的构建产物在 jade 的 npm 包里。界面和 `jade/desktop` 一起改、一起发，它们之间的协议成了一个包内部的事，不再需要 jade-api 管版本（W5）。
+- **桌面版的安装包很少需要再发**：界面的更新随 `jade update` 到达。
+
+## 4. jade/webui
+
+### 4.1 启动
+
+- 清单：`"frontend": { "name": "webui", "flag": "--web" }`（插件叫 `jade/webui`：`jade/web` 已经是 `web_fetch`、`web_search` 的插件），提供 `frontend@1`、`ui@1`（只有 `notify`，打到 stderr；这个进程自己不开会话）。
+- `jade --web [--port <n>] [--no-open] [文件夹]`：在 127.0.0.1 上监听（默认端口是配置 `port`，4747；被占用时换一个随机端口：同一个端口能留住浏览器里按 origin 存的东西）。stdout 是终端时打印网址并用默认浏览器打开；不是终端时（壳）打印一行 JSON `{ "url": "http://127.0.0.1:<端口>/?token=<令牌>" }`、不开浏览器。Ctrl+C，或者 stdin 不是终端时 stdin 关闭，关掉全部子进程后退出。文件夹不给时用工作目录（是主目录时不选）。第 2 步给壳加 `--host-bridge`。
+- 子进程：`process.execPath` 加上本进程的 `execArgv` 和入口脚本，参数 `--desktop`，工作目录是工作区。不找 PATH 里的 `jade`：子进程和界面必须是同一个版本。
+
+### 4.2 鉴权
+
+照 preview.rs 的做法：
+
+- 只听 127.0.0.1；只认 `Host` 是 `127.0.0.1:<端口>` 或 `localhost:<端口>` 的请求（防 DNS rebinding）。
+- 令牌 128 位，每次启动换一个。第一次带 `?token=` 打开时设成 Cookie（`HttpOnly`、`SameSite=Strict`、`Path=/`），再重定向到不带令牌的网址；之后的请求凭 Cookie。
+- `/ws` 升级时还要检查 `Origin` 是本服务自己的；`/api/*` 只认 POST + JSON（跨站的表单发不了 `application/json`），所以不用另做 CSRF 令牌。
+- 响应带 CSP：脚本只许本服务；`connect-src` 只许本服务和它的 `ws:`。
+
+### 4.3 /ws
+
+一条 WebSocket 是一根管道：`/ws?cwd=<工作区>` 起一个 `jade --desktop`，子进程 stdout 的每一行作为一条文本消息发给页面，页面发来的每条消息写进 stdin；子进程退出时发 `{"$exit": code, "stderr": 最后几行}` 后关闭连接，连接断了就关子进程的 stdin。和 `tauri.ts` 的 `tauriSpawn` 一一对应。
+
+### 4.4 /api：宿主能力
+
+原来由 Rust 提供、界面经 `Host` / `PanelHost` 用的能力，搬到 jade 这一侧（这样浏览器、手机也能用）：
+
+| 方法 | 对应原来的 | 说明 |
+|---|---|---|
+| `info` | `homeDir`、`initial_folder`、`getVersion` | 主目录、启动时给的文件夹、jade 的版本 |
+| `folders`、`setFolders` | 外壳的 `localStorage` | 用户加的文件夹记在 `$JADE_HOME/state/web.json`：端口会变，`localStorage` 按 origin 分，会丢；浏览器和桌面版看到同一份 |
+| `listDir`、`readText` | `panel.rs` | 规则照搬：相对路径不能出工作区（解开链接后也是），绝对路径只读；目录最多 2000 项、`.git` 不列、按需问 `git check-ignore`；文本最大 1 MB，有 NUL 或不是 UTF-8 的算二进制 |
+| `image` | `read_image` | 只给 png、jpeg、gif、webp，限大小，原样返回字节 |
+| `openFile` | `open_file` | 用系统默认程序打开。只在本机有意义，以后接了手机时只给壳的窗口 |
+
+暂不搬的：终端（要伪终端，jade 这一侧没有；浏览器里 `shells()` 返回空，界面不显示"新建终端"）、HTML 预览（必须在另一个 origin 上，不然被预览的页面能用界面的 Cookie 调 `/api`；第 2 步做成另一个端口上的服务，规则同 preview.rs）、网上的图片（浏览器直接加载，CSP 的 `img-src` 放开 https）。
+
+### 4.5 界面的入口
+
+`apps/desktop` 多一个入口 `web.html` / `src/web.tsx`：和 `main.tsx` 一样调用 `createApp` 和 `Shell`，但 `Spawn`、`Host`、`Storage` 用 `/ws`、`/api` 实现；`setup` 不给（jade 显然在）；浏览器拿不到文件夹的路径，"添加文件夹"先让用户输入路径（壳以后经窄桥给系统的对话框）；窗口自己的标题栏按钮不画（`Host.windowControls: false`）；`updates`、`conceal` 由壳的窄桥给，浏览器里没有。构建产物放进 `apps/jade/plugins/webui/ui/`（jade 的 `build` 先构建它），开发时 `jade/webui` 也可以用 `JADE_WEB_UI` 指到 vite 的输出目录。
+
+界面的源码以后搬进 jade（第 9 节第 4 步）；第 1 步先不搬，减少一次改动的面。
+
+## 5. 桌面壳
+
+- 启动时先显示本地的启动页（就是现在的 index.html 和"找 jade / 装 jade"的流程，这一步必须在 jade 之外）；找到 jade 后起 `jade --web --port 0 --host-bridge`，读到网址后让主窗口导航过去。
+- 远程网址（127.0.0.1）的页面在 Tauri 里默认调不了命令（preview.rs 里的那条 ACL）。壳给这个 origin 一份单独的 capability，只放行窄桥上的命令：`pick_folder`、`notify`、`set_content_protected`、`update_*`、`open_url`、`open_link`。`read_text`、`list_dir`、`jade_*` 这些不放行：它们已经在 jade 这一侧了。
+- 窄桥在页面里表现为 `window.__JADE_SHELL__`（壳注入），`web.tsx` 有它时用它补上 `pickFolder`、`updates`、`conceal`、`onDrop` 等，没有时（浏览器）用浏览器的办法或不提供。
+- 终端：第一阶段保留在壳的窄桥里（`term_*`），所以桌面版有、浏览器里没有。
+
+## 6. 插件的浏览器一半
+
+### 6.1 清单和加载
+
+```jsonc
+{ "id": "acme/charts", "entry": "./index.ts", "client": "./client.js", "provides": [], "requires": [] }
+```
+
+- `client` 是一个浏览器里跑的 ES 模块（已经打好包，不经过构建），`export default function (web) { ... }`。
+- `jade/webui` 从 `jade@1` 拿到激活的插件和它们的目录，把有 `client` 的列给页面；页面在 `Shell` 起来之前逐个 `import("/plugins/<id>/client.js")`。一个插件的 `client` 抛错只跳过它，界面照常（同膜的原则）。
+- **项目层的插件不加载 `client`**（W7）：它在页面里能调用全部会话的 RPC（包括回答审批），等于在用户的界面里替用户操作。用户层、bundled 的照常加载，信任级别和进程内插件一样。
+- `jade --safe` 时只有 bundled 插件，自然也只有它们的 `client`。
+
+### 6.2 插槽（`web@1`，浏览器一侧的契约）
+
+插槽的形状写在 jade-api 的一个新子路径 `@uncarved/jade-api/web`（只有类型），这是界面上唯一要管版本的契约。第一版的插槽：
+
+| 插槽 | 登记什么 |
+|---|---|
+| `page` | 设置里或侧栏里的一整页：`{ id, title, icon, render(el, ctx) }` |
+| `sidebar` | 侧栏里的一节 |
+| `toolbar` | 会话工具栏上的按钮：`{ id, title, icon, run(ctx) }` |
+| `panel` | 右栏的 tab 种类 |
+| `block` | 卡片块的画法：`{ type, render(el, block, ctx) }`，外壳不认识的 `type` 先问它（desktop.md 4.3 说不认识的当 `text` 画，这里在那之前加一步） |
+| `theme` | 一套 CSS 变量的值（`styles.css` 已经全部用变量）；只收变量值，不收任意 CSS，免得盖住或冒充审批对话框 |
+| `strings` | 界面文案和翻译 |
+
+- `render` 收到的是一个 DOM 元素，插件用什么框架都行；返回一个清理函数。
+- 审批、`ask` 的问题、插件清单变化这些对话框由界面自己画，不开插槽：插件不能遮挡或冒充它们。
+- 插槽的 `single` / 优先级规则照 dsh：同一个 `id` 的页、tab 只有一个，优先级高的（用户层 > bundled，同层按 `replaces`）胜，这样插件能换掉内置的某一页。
+
+### 6.3 浏览器一半和自己的服务端一半说话
+
+协议加一个通用的方法 `plugin/call { plugin, service, method, args }`：`jade/desktop` 经 `ctx.service(service)` 调用，**只许调用这个插件自己提供的服务**（`provides` 里有的），调用照常过膜。这样定时任务页可以由 `jade/schedule` 的浏览器一半直接调 `schedule@1`，`schedule/*` 这些按功能开的方法就能删掉。服务的方法参数和返回值要能 JSON 序列化（和进程外插件的要求一样，jade.md 第 6 节）。
+
+## 7. 拆开 services.ts
+
+- 每个内置插件提供的服务的类型挪到它自己的目录（`plugins/<名字>/types.ts`），jade 的包导出 `@uncarved/jade/plugins/<名字>/types`（只有类型）。第三方插件 `import type` 用；`test/boundaries.test.ts` 改成"插件之间只能 import 别的插件的 `types.ts`"。
+- `@uncarved/jade-api/services` 留一个主版本，转出这些类型，标为不推荐，下一个主版本删掉。
+- `frontend.ts`（输入框的补全、提交逻辑）、`usage.ts`、`diff.ts`、`mentions.ts` 这些运行时代码：只有前端用的跟着界面走，几个插件共用的变成服务（例如 `usage` 由 `jade/cost` 提供）。
+- 之后 jade-api 只剩核心契约，改它就是改核心契约，加功能不碰它（W5）。
+
+## 8. 代价和风险
+
+- **多一个进程**：`jade --web` 自己是一个 jade，插件照常激活，大约是一个 jade 的基础内存。以后可以让它在没有会话的情况下只激活前端需要的插件，或者让第一个工作区的进程兼任，先量了再说（desktop.md G4）。
+- **启动多一跳**：壳要等 `jade --web` 起来才显示界面；启动页一直在，失败时显示 jade 的 stderr。
+- **界面和壳的版本**：壳很少更新，界面随 jade 更新，窄桥上的命令只增不改；界面先看 `__JADE_SHELL__.version` 再用新命令。
+- **浏览器一半的权限**：和进程内插件一样大（进程内插件本来就能做任何事），靠层级规则（6.1）挡住克隆来的仓库。
+
+## 9. 实施顺序
+
+1. **`jade --web` 在浏览器里能用。** `jade/webui`（4.1–4.4）、`web.tsx` 入口（4.5）。验证：`jade --web` 在浏览器里开工作区、开会话、对话、审批、看文件；没有令牌的请求被拒绝；`Host` 不对的请求被拒绝。
+2. **壳改为加载网址**（第 5 节）：capability、窄桥、HTML 预览服务、终端留在桥上。验证：桌面版功能和现在一样；`list_dir` 这些命令对网页不可用。
+3. **浏览器一半和插槽**（第 6 节）、`plugin/call`。验证：把定时任务页改写成 `jade/schedule` 的 `client`，删掉协议里的 `schedule/*` 和 `jade/desktop` 对 `schedule@1` 的依赖。
+4. **界面的源码搬进 jade**（`apps/jade/webui/`），`apps/desktop` 只剩壳。
+5. **拆 services.ts**（第 7 节）。
+6. 模型页、设置页、插件页逐个迁成对应插件的 `client`，删掉剩下按功能开的协议方法。
+
+## 10. 待定
+
+- 手机访问：dsh-desktop 的做法是壳自己在前面挂一个网关（配对、限时），jade/webui 仍只听 127.0.0.1。可以照搬。
+- 终端搬进 jade 这一侧要伪终端（node-pty 是原生模块，和"npm 装上就能跑"冲突）；也可以用 Bun 的 `Bun.spawn({ terminal })`，但 jade 也要在 Node 下跑。
+- `jade --safe` 起的 `jade --web`，子进程不是安全模式：核心把 `--safe` 从 argv 里去掉了，插件看不到。要么核心给前端一个本进程是安全模式的标记，要么界面的设置里能选
+- 第 6.2 节的插槽第一版够不够：先用定时任务页、模型页把它磨出来，再写进 jade-api。
