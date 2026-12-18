@@ -2,6 +2,7 @@
 // 右栏预览工作区里的 .md 文件时收，但要过 sanitize 的白名单；
 // highlight.js 只带常用的几种语言，别的照原样显示（desktop.md G4：安装包和内存都要小）。
 // 公式（$…$、$$…$$、\(…\)、\[…\]）用 Temml 转成 MathML，由 WebView 自己排版，不带字体（同样是 G4）。
+// Temml 约 200 kB，第一次遇到公式时才按需加载；加载完成前先显示原样的 TeX，Solid 视图读到版本变了会重新渲染。
 
 import hljs from "highlight.js/lib/core";
 import bash from "highlight.js/lib/languages/bash";
@@ -19,8 +20,7 @@ import yaml from "highlight.js/lib/languages/yaml";
 import MarkdownIt from "markdown-it";
 import cjkFriendly from "markdown-it-cjk-friendly";
 import type { StateBlock, StateInline } from "markdown-it";
-import { untrack } from "solid-js";
-import temml from "temml";
+import { createSignal, untrack } from "solid-js";
 import { messages } from "./i18n.ts";
 
 const m = messages({ copy: "Copy", wrap: "Wrap long lines", noWrap: "Don't wrap long lines" }, { copy: "复制", wrap: "长行换行", noWrap: "长行不换行" });
@@ -37,6 +37,33 @@ hljs.registerAliases(["md"], { languageName: "markdown" });
 
 /** 超过这么多个字符的代码不高亮 */
 const MAX_HIGHLIGHT = 200_000;
+
+/** Temml 只在真的出现公式时加载：加载完成后递增版本，读到版本的 Solid 视图会重新渲染 */
+let temml: typeof import("temml").default | undefined;
+let loadingMath: Promise<void> | undefined;
+let mathFailure: string | undefined;
+const [mathRevision, setMathRevision] = createSignal(0);
+const mathVersion = () => mathRevision();
+
+/** 按需加载 Temml；并发的公式和测试共用同一个 Promise */
+export function loadMath(): Promise<void> {
+  if (temml) return Promise.resolve();
+  if (!loadingMath) {
+    loadingMath = import("temml")
+      .then((m) => {
+        temml = m.default;
+        mathFailure = undefined;
+        setMathRevision((n) => n + 1);
+      })
+      .catch((e: unknown) => {
+        mathFailure = e instanceof Error ? e.message : String(e);
+        loadingMath = undefined;
+        setMathRevision((n) => n + 1);
+        throw e;
+      });
+  }
+  return loadingMath;
+}
 
 export const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => `&${{ "&": "amp", "<": "lt", ">": "gt", '"': "quot", "'": "#39" }[c]};`);
 
@@ -60,6 +87,14 @@ export function langOf(path: string | undefined): string | undefined {
 
 /** TeX 转成 MathML；写错了（不认的命令、括号不配对）原样显示，指上去看错在哪 */
 export function renderTex(tex: string, display: boolean, source: string): string {
+  if (!temml) {
+    // 读到版本：加载完成后 Solid 的 innerHTML / memo 会再调一次，把占位的 TeX 换成 MathML
+    mathVersion();
+    if (!mathFailure) void loadMath().catch(() => {});
+    return mathFailure
+      ? `<code class="math-error" title="${escapeHtml(mathFailure)}">${escapeHtml(source)}</code>`
+      : `<code class="math-pending">${escapeHtml(source)}</code>`;
+  }
   try {
     return temml.renderToString(tex, { displayMode: display, throwOnError: true });
   } catch (e) {
@@ -383,6 +418,8 @@ export interface Streamed {
   text: string;
   /** 前面这么多个字符已经渲染好、不再动 */
   frozen: number;
+  /** 上次渲染时的数学引擎版本：Temml 异步加载完后版本变了，已经冻住的块里可能有公式，要整段重画 */
+  math?: number;
 }
 
 export const newStreamed = (): Streamed => ({ text: "", frozen: 0 });
@@ -394,9 +431,11 @@ export const newStreamed = (): Streamed => ({ text: "", frozen: 0 });
 export function streamMarkdown(st: Streamed, raw: string): { reset: boolean; append: string; tail: string } {
   // 和 markdown-it 一样统一换行，偏移才对得上它的行号
   const text = raw.replace(/\r\n?/g, "\n");
-  const reset = !text.startsWith(st.text);
+  const math = mathVersion();
+  const reset = !text.startsWith(st.text) || (st.math !== undefined && st.math !== math);
   if (reset) st.frozen = 0;
   st.text = text;
+  st.math = math;
   const rest = text.slice(st.frozen);
   const env = {};
   const tokens = md.parse(rest, env);

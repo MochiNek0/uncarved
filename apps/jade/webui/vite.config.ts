@@ -11,11 +11,10 @@ const logo = `data:image/svg+xml;base64,${readFileSync(new URL("../assets/logo.s
 const splashLogo = { name: "splash-logo", transformIndexHtml: (html: string) => html.replace('src="../assets/logo.svg"', `src="${logo}"`) };
 
 // 把不常变的大依赖拆成单独的 chunk：assets 是 immutable 缓存，改界面时浏览器还能复用这些依赖；每块也都在 Vite 的 500 kB 警告线以下。
-// xterm 只在 Terminal 的动态 import 里，不放进这里，让它单独成为按需加载的 Terminal chunk
+// xterm（Terminal.tsx）和 Temml（第一次出现公式时才 import）是动态 import 的，不放进这里，让它们各自成为按需加载的 chunk
 const VENDOR_CHUNKS: Record<string, readonly string[]> = {
   markdown: ["markdown-it", "markdown-it-cjk-friendly", "linkify-it", "mdurl", "uc.micro", "punycode"],
   hljs: ["highlight.js"],
-  temml: ["temml"],
   icons: ["lucide-solid"],
   semver: ["semver"],
 };

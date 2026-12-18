@@ -1,6 +1,6 @@
 // 流式 markdown：每一步，渲染好的前面几块加上最后的 tail，都和整段一次渲染的一样
 import { expect, test } from "bun:test";
-import { codePath, keepAttr, newStreamed, parseFileLink, renderMarkdown, renderMarkdownFile, streamMarkdown } from "../src/markdown.ts";
+import { codePath, keepAttr, loadMath, newStreamed, parseFileLink, renderMarkdown, renderMarkdownFile, streamMarkdown } from "../src/markdown.ts";
 import { runTime } from "../src/format.ts";
 
 test("链接的目标是不是本地文件、第几行（同 dsh 的 parseFileLink）", () => {
@@ -167,7 +167,8 @@ test("bold ending in punctuation right before CJK text is still bold", () => {
   ] as const) expect(renderMarkdown(src)).toContain(`<strong>${inner}</strong>`);
 });
 
-test("公式：$…$、$$…$$、\\(…\\)、\\[…\\] 变成 MathML，公式里的 ` 不当行内代码", () => {
+test("公式：$…$、$$…$$、\\(…\\)、\\[…\\] 变成 MathML，公式里的 ` 不当行内代码", async () => {
+  await loadMath();
   const html = renderMarkdown("$$y \\sim_zy` -\\iff p_E^\\star(a|z,y`)$$");
   expect(html).toContain('<math display="block"');
   expect(html).not.toContain("<code>");
@@ -181,20 +182,40 @@ test("公式：$…$、$$…$$、\\(…\\)、\\[…\\] 变成 MathML，公式里
   expect(renderMarkdown("`$x$`")).toContain("<code>$x$</code>");
 });
 
-test("不是公式的 $：钱数、转义的、没收尾的", () => {
+test("不是公式的 $：钱数、转义的、没收尾的", async () => {
+  await loadMath();
   for (const src of ["花了 $5 和 $10", "价格 $ 20 $", "写 \\$x\\$", "没写完的 $$a + b", "$x $"]) expect(renderMarkdown(src)).not.toContain("<math");
   expect(renderMarkdown("$$a$$ 和 $$b$$")).toContain("<p><math");
 });
 
-test("写错的公式原样显示，指上去看错在哪", () => {
+test("写错的公式原样显示，指上去看错在哪", async () => {
+  await loadMath();
   const html = renderMarkdown("$\\notacommand{x}$");
   expect(html).toContain('<code class="math-error" title="');
   expect(html).toContain("$\\notacommand{x}$</code>");
 });
 
-test("流式输出带公式的文字，拼起来和整段渲染的一样", () => {
+test("流式输出带公式的文字，拼起来和整段渲染的一样", async () => {
+  await loadMath();
   const text = ["开头 $a$ 和 $$b$$。", "", "$$", "\\sum_{i=1}^n i", "= \\frac{n(n+1)}{2}", "$$", "", "\\[ x \\]", "", "结尾 \\(y` z\\)"].join("\n");
   for (const size of [1, 4, 13]) feed(text, size);
+});
+
+test("公式：Temml 第一次用到时才加载，加载完重新渲染和流式输出会重画", async () => {
+  // 新导入一份模块，避免前面的公式测试已经加载过 Temml
+  const fresh = (await import(`../src/markdown.ts?math=${Date.now()}`)) as typeof import("../src/markdown.ts");
+  const pending = fresh.renderMarkdown("$x^2$");
+  expect(pending).toContain('class="math-pending"');
+  expect(pending).not.toContain("<math");
+  const st = fresh.newStreamed();
+  const first = fresh.streamMarkdown(st, "开头 $x^2$");
+  expect(first.append + first.tail).toContain("math-pending");
+
+  await fresh.loadMath();
+  expect(fresh.renderMarkdown("$x^2$")).toContain("<math");
+  const second = fresh.streamMarkdown(st, "开头 $x^2$");
+  expect(second.reset).toBe(true);
+  expect(second.append + second.tail).toContain("<math");
 });
 
 test("对话里的远程图片改成外链，不静默外发请求；文件预览保留 img", () => {
