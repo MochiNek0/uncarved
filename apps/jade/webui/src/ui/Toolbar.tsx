@@ -1,6 +1,6 @@
 // 会话标题栏上的工具：模型选择器、权限模式（desktop.md 5.3），状态栏上的后台任务（job）
 
-import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { rankModels } from "../format.ts";
 import { I } from "./icons.tsx";
@@ -101,18 +101,56 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean; sessi
 
   /** 填了单价的模型（"服务\u0000模型" → 单价）：model/services 里的，和 catalog 的分组同名 */
   const [prices, setPrices] = createSignal<Map<string, ModelPrice>>(new Map());
+  /** 仅在 options 仍为空且持续等待超过 150ms 时才显示加载提示，避免本地快速返回时闪一下 */
+  const [showLoading, setShowLoading] = createSignal(false);
+  let loadingTimer: ReturnType<typeof setTimeout> | undefined;
+  let reqSeq = 0;
+  onCleanup(() => clearTimeout(loadingTimer));
+
   const load = () => {
+    const seq = ++reqSeq;
     setFailed(undefined);
+    clearTimeout(loadingTimer);
+    if (!options()) {
+      loadingTimer = setTimeout(() => {
+        if (!options() && !failed()) setShowLoading(true);
+      }, 150);
+    }
     props.app
       .modelOptions(props.ws, props.session)
-      .then(setOptions)
-      .catch((e: unknown) => setFailed(e instanceof Error ? e.message : String(e)));
+      .then((res) => {
+        if (seq !== reqSeq) return;
+        clearTimeout(loadingTimer);
+        setShowLoading(false);
+        setOptions(res);
+      })
+      .catch((e: unknown) => {
+        if (seq !== reqSeq) return;
+        clearTimeout(loadingTimer);
+        setShowLoading(false);
+        setFailed(e instanceof Error ? e.message : String(e));
+      });
     if (w()?.info?.services.models)
       props.app
         .modelServices(props.ws)
-        .then((list) => setPrices(new Map(list.flatMap((s) => s.models.flatMap((x) => (x.price ? [[`${s.label}\u0000${x.name}`, x.price] as const] : []))))))
+        .then((list) => {
+          if (seq !== reqSeq) return;
+          setPrices(new Map(list.flatMap((s) => s.models.flatMap((x) => (x.price ? [[`${s.label}\u0000${x.name}`, x.price] as const] : [])))));
+        })
         .catch(() => {});
   };
+
+  // 工作区就绪后延迟静默预取模型列表，首次点击下拉框时已就绪，不再先弹“加载中”再跳高度
+  createEffect(() => {
+    const ready = w()?.process === "ready";
+    const _ws = props.ws;
+    const _session = props.session;
+    void _ws;
+    void _session;
+    if (!ready) return;
+    const timer = setTimeout(() => load(), 150);
+    onCleanup(() => clearTimeout(timer));
+  });
   const rows = createMemo<ModelRow[]>(() => {
     const o = options();
     if (!o) return [];
@@ -193,6 +231,9 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean; sessi
       title={shownModel().missing ? m().modelMissingHint : m().model}
       align={props.down ? "left" : "right"}
       up={!props.down}
+      onPrefetch={() => {
+        if (!options() && w()?.process === "ready") load();
+      }}
       onOpen={() => {
         setPane(model() ? "root" : "model");
         setQuery("");
@@ -240,7 +281,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean; sessi
                     <I.collapsed size={14} />
                   </button>
                 </Show>
-                <Show when={!options() && !failed()}>
+                <Show when={!options() && !failed() && showLoading()}>
                   <div class="menu-note t-dim">
                     <I.busy spin /> {m().loading}
                   </div>
@@ -283,7 +324,7 @@ export function ModelPicker(props: { app: App; ws: string; down?: boolean; sessi
                   </div>
                 </Show>
                 <div class="menu-scroll">
-                  <Show when={!options() && !failed()}>
+                  <Show when={!options() && !failed() && showLoading()}>
                     <div class="menu-note t-dim">
                       <I.busy spin /> {m().loading}
                     </div>

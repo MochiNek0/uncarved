@@ -20,7 +20,6 @@ use tauri::ipc::Channel;
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, RunEvent};
 
-mod remote_image;
 mod update;
 
 /// 关掉 stdin 之后等 jade 自己退出这么久，过了就结束它（严格大于 jade --web 的 STOP_MS + KILL_MS + server.close）
@@ -461,7 +460,6 @@ const WEB_PERMISSIONS: &[&str] = &[
     "dialog:allow-open",
     "allow-open-url",
     "allow-open-link",
-    "allow-fetch-image",
     "allow-update-pending",
     "allow-update-download",
     "allow-update-install",
@@ -940,17 +938,12 @@ pub fn run() {
         .manage(Procs::default())
         .manage(Web::default())
         .manage(update::Pending::default())
-        .setup(|app| {
-            remote_image::purge_in_background(app.handle());
-            Ok(())
-        })
         .invoke_handler(tauri::generate_handler![
             jade_status,
             jade_install,
             web_start,
             open_url,
             open_link,
-            remote_image::fetch_image,
             update::update_download,
             update::update_pending,
             update::update_install

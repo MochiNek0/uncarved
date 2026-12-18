@@ -20,7 +20,6 @@ import type { PanelHost, TermHandle } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { autoHideScrollbars } from "./scrollbars.ts";
 import { type ClientPluginDescriptor, loadClientPlugins } from "./slots.ts";
-import { tauriPanel } from "./tauri.ts";
 import { base64, type Files } from "./ui/Composer.tsx";
 import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
 import { checkForUpdate, checkedAt } from "./updates.ts";
@@ -173,12 +172,9 @@ const panel: PanelHost = {
   shells: () => api<{ id: string; label: string }[]>("shells"),
   startTerm: (cwd, shell, size, on) => startWebTerm(cwd, shell, size, on),
   previewUrl: (cwd, path) => api<string>("previewUrl", { cwd, path }),
-  ...(inShell
-    ? tauriPanel
-    : {
-        // 浏览器直接加载网上的图片（CSP 的 img-src 放开了）
-        remoteImageUrl: async (url: string) => url,
-      }),
+  async remoteImageUrl(url: string) {
+    return URL.createObjectURL(await api<Blob>("remoteImage", { url }));
+  },
 };
 
 const m = messages(

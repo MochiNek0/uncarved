@@ -231,7 +231,8 @@ export function Shell(props: { app: App; host: Host }) {
     shown: () => prefs.reviewOpen(),
     toggle: () => prefs.setReviewOpen(!prefs.reviewOpen()),
   };
-  const [panelMounted, setPanelMounted] = createSignal(prefs.reviewOpen());
+  const startedOpen = prefs.reviewOpen();
+  const [panelMounted, setPanelMounted] = createSignal(startedOpen);
   createEffect(() => {
     if (panelMounted()) return;
     const ws = session()?.ws ?? st.selected;
@@ -404,7 +405,7 @@ export function Shell(props: { app: App; host: Host }) {
           {/* 右栏：改动、工作区文件、终端的 tab。首次打开或已有 tab 时才挂载，之后一直挂着，藏起来时 tab 都还在，终端不断 */}
           <Show when={panelMounted()}>
             <Suspense>
-              <Panel app={a} {...(props.host.panel ? { host: props.host.panel } : {})} shown={changes.shown()} width={layout().width} overlay={layout().mode === "full"} openFile={props.host.openFile} onClose={changes.toggle} />
+              <Panel app={a} {...(props.host.panel ? { host: props.host.panel } : {})} shown={changes.shown()} animateOnMount={!startedOpen} width={layout().width} overlay={layout().mode === "full"} openFile={props.host.openFile} onClose={changes.toggle} />
             </Suspense>
           </Show>
         </div>

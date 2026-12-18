@@ -6,7 +6,6 @@ const COMMANDS: &[&str] = &[
     "web_start",
     "open_url",
     "open_link",
-    "fetch_image",
     "update_download",
     "update_pending",
     "update_install",

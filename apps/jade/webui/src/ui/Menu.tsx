@@ -1,6 +1,6 @@
 // 下拉的小面板：点按钮打开，点外面或按 Esc 收起。模型、权限模式、后台任务都用它
 
-import { createSignal, type JSX, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, type JSX, onCleanup, Show } from "solid-js";
 
 /** 弹出的面板会被裁掉的那一层：最近的不让内容溢出的祖先，没有就是窗口 */
 function clipOf(el: HTMLElement): DOMRect {
@@ -18,24 +18,34 @@ export function Menu(props: {
   align?: "left" | "right";
   up?: boolean;
   onOpen?: () => void;
+  /** 悬停或聚焦按钮时预取菜单内容，减少首次打开时的加载跳变 */
+  onPrefetch?: () => void;
   /** Esc 先给它：返回 true 表示处理了（例如从下一层回到上一层），菜单不收起 */
   onEscape?: () => boolean;
   children: (close: () => void) => JSX.Element;
 }) {
   const [open, setOpen] = createSignal(false);
-  /** 打开后量一下：照 align 摆会被裁掉时换到另一边 */
+  /** 打开后量一下：照 align 摆会被裁掉时换到另一边；测完前先 hidden，避免第一帧在错位闪一下 */
   const [flip, setFlip] = createSignal(false);
+  const [placed, setPlaced] = createSignal(false);
   let box!: HTMLDivElement;
   let pop: HTMLDivElement | undefined;
-  const place = () => {
+  createEffect(() => {
+    if (!open()) {
+      setPlaced(false);
+      return;
+    }
     setFlip(false);
-    requestAnimationFrame(() => {
-      if (!pop) return;
+    setPlaced(false);
+    // Solid 在 DOM 插入后、浏览器首帧绘制前执行 effect：同步量边界并决定是否翻转，避免首帧闪跳
+    queueMicrotask(() => {
+      if (!open() || !pop) return;
       const r = pop.getBoundingClientRect();
       const clip = clipOf(box);
       if (r.right > clip.right - 4 || r.left < clip.left + 4) setFlip(true);
+      setPlaced(true);
     });
-  };
+  });
   const close = () => setOpen(false);
   const outside = (e: MouseEvent) => {
     if (!box.contains(e.target as Node)) close();
@@ -57,18 +67,21 @@ export function Menu(props: {
       <button
         class="menu-button"
         title={props.title}
+        onPointerEnter={() => props.onPrefetch?.()}
+        onFocus={() => props.onPrefetch?.()}
         onClick={() => {
-          if (!open()) {
-            props.onOpen?.();
-            place();
-          }
+          if (!open()) props.onOpen?.();
           setOpen(!open());
         }}
       >
         {props.button}
       </button>
       <Show when={open()}>
-        <div ref={pop} class={`menu-pop ${(props.align === "right") !== flip() ? "right" : ""} ${props.up ? "up" : ""}`}>
+        <div
+          ref={pop}
+          class={`menu-pop ${(props.align === "right") !== flip() ? "right" : ""} ${props.up ? "up" : ""}`}
+          style={placed() ? undefined : { visibility: "hidden" }}
+        >
           {props.children(close)}
         </div>
       </Show>

@@ -11,6 +11,7 @@ import WebSocket from "ws";
 import { inside, listDir, readText, resolve, revealOnly, sniffText } from "../plugins/webui/files.ts";
 import { childJadeArgs } from "../plugins/webui/index.ts";
 import { previewCsp, startPreviewServer } from "../plugins/webui/preview.ts";
+import { fetchRemoteImage, imageMediaType, purgeRemoteImages, remoteImageKey, REMOTE_IMAGE_TTL_MS } from "../plugins/webui/remote-image.ts";
 import { fileApi, startWebServer, type WebServer } from "../plugins/webui/server.ts";
 import { listShells, openTerminal } from "../plugins/webui/terminal.ts";
 
@@ -575,5 +576,74 @@ process.stdin.on("end", () => { fs.appendFileSync(${JSON.stringify(idleLog)}, "e
       await new Promise((r) => setTimeout(r, 30));
     }
     expect(await Bun.file(idleLog).text()).toContain("end");
+  });
+
+  test("remoteImage validates magic bytes, rejects oversized/non-image/non-http URLs, caches and purges expired entries", async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    const svg = Buffer.from('<?xml version="1.0"?>\n<!-- logo -->\n<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+    expect(imageMediaType(png)).toBe("image/png");
+    expect(imageMediaType(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))).toBe("image/jpeg");
+    expect(imageMediaType(Buffer.from("GIF89a"))).toBe("image/gif");
+    expect(imageMediaType(Buffer.from("RIFF\x00\x00\x00\x00WEBPVP8 "))).toBe("image/webp");
+    expect(imageMediaType(svg)).toBe("image/svg+xml");
+    expect(imageMediaType(Buffer.from("<!DOCTYPE html><html><body>Not found</body></html>"))).toBeUndefined();
+    expect(imageMediaType(Buffer.from('{"error":1}'))).toBeUndefined();
+    expect(remoteImageKey("https://example.com/a.svg")).toBe(remoteImageKey("https://example.com/a.svg"));
+    expect(remoteImageKey("https://example.com/a.svg")).not.toBe(remoteImageKey("https://example.com/b.svg"));
+
+    const cacheDir = await dir();
+    let fetches = 0;
+    const mockFetch = (async (input: string | URL | Request) => {
+      fetches++;
+      const url = String(input);
+      if (url.endsWith(".png")) return new Response(png, { status: 200 });
+      if (url.endsWith(".svg")) return new Response(svg, { status: 200 });
+      if (url.endsWith(".html")) return new Response("<html>err</html>", { status: 200 });
+      if (url.endsWith(".big")) return new Response(Buffer.alloc(2048, 0x41), { status: 200 });
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    await expect(fetchRemoteImage("file:///etc/passwd", { cacheDir, fetch: mockFetch })).rejects.toThrow("http or https");
+    await expect(fetchRemoteImage("https://example.com/err.html", { cacheDir, fetch: mockFetch })).rejects.toThrow("not a PNG");
+    await expect(fetchRemoteImage("https://example.com/x.big", { cacheDir, maxBytes: 1024, fetch: mockFetch })).rejects.toThrow("larger than");
+
+    // 首次下载写入缓存，第二次命中缓存不再 fetch
+    const first = await fetchRemoteImage("https://example.com/a.png", { cacheDir, fetch: mockFetch });
+    expect(first.mediaType).toBe("image/png");
+    expect(Buffer.compare(first.bytes, png)).toBe(0);
+    const afterFirst = fetches;
+    const second = await fetchRemoteImage("https://example.com/a.png", { cacheDir, fetch: mockFetch });
+    expect(second.mediaType).toBe("image/png");
+    expect(fetches).toBe(afterFirst);
+
+    // 过期清理
+    const oldFile = path.join(cacheDir, "expired-entry");
+    const freshFile = path.join(cacheDir, "fresh-entry");
+    await writeFile(oldFile, png);
+    await writeFile(freshFile, svg);
+    const { utimes } = await import("node:fs/promises");
+    const past = new Date(Date.now() - REMOTE_IMAGE_TTL_MS - 60_000);
+    await utimes(oldFile, past, past);
+    await purgeRemoteImages(cacheDir);
+    expect(await Bun.file(oldFile).exists()).toBe(false);
+    expect(await Bun.file(freshFile).exists()).toBe(true);
+
+    // 经 /api/remoteImage 返回原样字节与正确的 Content-Type（含 SVG）
+    const ui = await dir();
+    await writeFile(path.join(ui, "web.html"), "<!doctype html><p>jade</p>");
+    const server = await startWebServer({
+      ui,
+      port: 0,
+      api: {
+        ...fileApi,
+        remoteImage: (p) => fetchRemoteImage(String(p.url), { cacheDir, fetch: mockFetch }),
+      },
+      jade: { command: process.execPath, args: [] },
+    });
+    servers.push(server);
+    const res = await post(`http://127.0.0.1:${server.port}`, "remoteImage", { url: "https://example.com/badge.svg" }, authOf(server));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/svg+xml");
+    expect(await res.text()).toContain("<svg");
   });
 });

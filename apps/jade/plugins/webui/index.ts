@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { definePlugin, type Frontend, type Jade, type PluginStatus, type UI } from "@uncarved/jade-api";
 import { readImage } from "./files.ts";
 import { startPreviewServer } from "./preview.ts";
+import { fetchRemoteImage, purgeRemoteImages } from "./remote-image.ts";
 import { type ClientPlugin, fileApi, startWebServer } from "./server.ts";
 import { listShells } from "./terminal.ts";
 
@@ -153,6 +154,8 @@ export default definePlugin({
         const plugins: ClientPlugin[] = (jade?.plugins() ?? [])
           .filter((p): p is PluginStatus & { id: string; client: string; layer: "bundled" | "user" } => p.state === "active" && typeof p.id === "string" && typeof p.client === "string" && (p.layer === "bundled" || p.layer === "user"))
           .map((p) => ({ id: p.id, layer: p.layer, dir: p.dir, client: p.client, ...(p.replaces?.length ? { replaces: p.replaces } : {}) }));
+        const remoteImageCacheDir = path.join(ctx.home, "cache", "remote-images");
+        void purgeRemoteImages(remoteImageCacheDir).catch(() => {});
         const preview = await startPreviewServer();
         try {
           const server = await startWebServer({
@@ -169,6 +172,10 @@ export default definePlugin({
               previewUrl: (p) => {
                 if (typeof p.cwd !== "string" || typeof p.path !== "string") throw new Error("cwd and path must be strings");
                 return preview.urlFor(p.cwd, p.path);
+              },
+              remoteImage: (p) => {
+                if (typeof p.url !== "string") throw new Error("url must be a string");
+                return fetchRemoteImage(p.url, { cacheDir: remoteImageCacheDir });
               },
               info: () => ({ home: homedir(), folder: folder ?? null, version: version ?? null }),
               folders: () => folders.read(),

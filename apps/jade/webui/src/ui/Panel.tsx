@@ -2,7 +2,7 @@
 // 改动（在对话里点一轮改了的文件时打开）、工作区文件、文件预览、终端。tab 按工作区分开，看哪个工作区的会话就显示哪个的。
 // 一个 tab 都没有时给两个入口：工作区文件、新建终端；"+" 也能开。tab 的状态在 panel.ts
 
-import { createEffect, createResource, For, type JSX, lazy, Match, on, Show, Suspense, Switch } from "solid-js";
+import { createEffect, createResource, createSignal, For, type JSX, lazy, Match, on, onMount, Show, Suspense, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { locale, messages } from "../i18n.ts";
 import { DIFF, panel, type PanelHost, type Tab } from "../panel.ts";
@@ -59,7 +59,16 @@ let shellList: Promise<{ id: string; label: string }[]> | undefined;
  * @param props.width 摆出来的宽（Shell 按 panelLayout 算，不一定是用户拖的那个）
  * @param props.overlay 盖满窗口（窄窗口）：标题栏上的开关被盖住了，右栏自己给一个隐藏按钮
  */
-export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width: number; overlay: boolean; openFile: (cwd: string, path: string) => Promise<void>; onClose: () => void }) {
+export function Panel(props: { app: App; host?: PanelHost; shown: boolean; animateOnMount?: boolean; width: number; overlay: boolean; openFile: (cwd: string, path: string) => Promise<void>; onClose: () => void }) {
+  const [entered, setEntered] = createSignal(!(props.animateOnMount && props.shown));
+  let aside!: HTMLElement;
+  onMount(() => {
+    if (entered()) return;
+    // 懒加载首次以打开态挂载时，先提交一帧收起布局（margin-right: -var(--panel-w)），下一帧再加 .open 触发滑入过渡
+    void aside.offsetWidth;
+    requestAnimationFrame(() => setEntered(true));
+  });
+  const isOpen = () => props.shown && entered();
   const a = props.app;
   const st = a.state;
   const ws = () => a.currentWs();
@@ -208,7 +217,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
   const termCwd = (t: Tab & { kind: "term" }) => (t.dir ? `${cwd(t.ws)}/${t.dir}` : cwd(t.ws));
 
   return (
-    <aside class={`review ${props.shown ? "open" : ""}`} style={{ width: `${props.width}px`, "--panel-w": `${props.width}px` }} inert={!props.shown} aria-hidden={!props.shown}>
+    <aside ref={aside} class={`review ${isOpen() ? "open" : ""}`} style={{ width: `${props.width}px`, "--panel-w": `${props.width}px` }} inert={!props.shown} aria-hidden={!props.shown}>
       <div class="resize-handle left" onPointerDown={resize} title={m().dragResize} />
       <div class="panel-tabs">
         <div class="panel-tab-list" ref={tabList} onWheel={wheel}>
