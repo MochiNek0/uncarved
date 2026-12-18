@@ -160,6 +160,7 @@ export default definePlugin({
             port,
             shell,
             previewPort: preview.port,
+            ...(folder ? { prewarm: folder } : {}),
             plugins,
             jade: { command: process.execPath, args: childJadeArgs(entry, safe === true) },
             api: {

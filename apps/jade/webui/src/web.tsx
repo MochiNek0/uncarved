@@ -25,7 +25,6 @@ import { base64, type Files } from "./ui/Composer.tsx";
 import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
 import { checkForUpdate, checkedAt } from "./updates.ts";
 import { lockWheelAxis } from "./wheel.ts";
-import "temml/dist/Temml-Local.css";
 import "./styles.css";
 
 lockWheelAxis();

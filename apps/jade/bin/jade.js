@@ -31,6 +31,31 @@ if (!process.versions.bun && !process.env.NODE_USE_ENV_PROXY) {
   }
 }
 
+// 启用 Node 字节码编译缓存（Node >= 22.18）：加快主入口与 40+ 插件的 ESM 模块编译；
+// 尊重用户显式设置的 NODE_DISABLE_COMPILE_CACHE / NODE_COMPILE_CACHE，默认放在 $JADE_HOME/cache/node-compile（Node 自动按版本分目录并按内容失效）
+let flushCompileCache;
+if (!process.versions.bun && !process.env.NODE_DISABLE_COMPILE_CACHE) {
+  try {
+    const mod = await import("node:module");
+    if (typeof mod.enableCompileCache === "function") {
+      if (process.env.NODE_COMPILE_CACHE) {
+        mod.enableCompileCache();
+      } else {
+        const [{ default: os }, { default: path }] = await Promise.all([import("node:os"), import("node:path")]);
+        const home = process.env.JADE_HOME || path.join(os.homedir(), ".jade");
+        mod.enableCompileCache(path.join(home, "cache", "node-compile"));
+      }
+      if (typeof mod.flushCompileCache === "function") flushCompileCache = mod.flushCompileCache;
+    }
+  } catch {
+    // 只读目录或不支持的环境：跳过编译缓存，照常启动
+  }
+}
+
 const { main } = await import(process.versions.bun ? "../src/main.ts" : "../dist/main.js");
+const code = await main(process.argv.slice(2));
+try {
+  flushCompileCache?.();
+} catch {}
 // 插件留下的句柄（定时器、子进程）不应让 jade 退不出去
-process.exit(await main(process.argv.slice(2)));
+process.exit(code);

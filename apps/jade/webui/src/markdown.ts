@@ -45,12 +45,13 @@ let mathFailure: string | undefined;
 const [mathRevision, setMathRevision] = createSignal(0);
 const mathVersion = () => mathRevision();
 
-/** 按需加载 Temml；并发的公式和测试共用同一个 Promise */
+/** 按需加载 Temml 及其样式；并发的公式和测试共用同一个 Promise */
 export function loadMath(): Promise<void> {
   if (temml) return Promise.resolve();
   if (!loadingMath) {
-    loadingMath = import("temml")
-      .then((m) => {
+    const loadCss = typeof document !== "undefined" ? import("temml/dist/Temml-Local.css").catch(() => {}) : Promise.resolve();
+    loadingMath = Promise.all([import("temml"), loadCss])
+      .then(([m]) => {
         temml = m.default;
         mathFailure = undefined;
         setMathRevision((n) => n + 1);

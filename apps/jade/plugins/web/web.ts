@@ -20,6 +20,9 @@ import path from "node:path";
 import type { Block, Tool } from "uncarved";
 import type { Pdf } from "../fs/types.ts";
 import type { Env } from "./env.ts";
+import { checkOrder, DEFAULT_RESULTS, parseOrder, parseResults } from "./providers.ts";
+
+export { parseOrder, parseResults };
 
 /** 一次返回的最多字符数，更长的用 offset 分页 */
 const MAX_CHARS = 30_000;
@@ -34,9 +37,6 @@ const TIMEOUT_MS = 30_000;
 /** 分页时不重新下载：同一个 URL 的转换结果保留这么久 */
 const CACHE_MS = 15 * 60_000;
 const MAX_CACHE = 50;
-/** 每次搜索返回的条数：默认值和 JADE_SEARCH_RESULTS 的上限 */
-const DEFAULT_RESULTS = 10;
-const MAX_RESULTS = 20;
 const USER_AGENT = "Mozilla/5.0 (compatible; jade/0.1; +https://github.com/MochiNek0/uncarved)";
 
 export interface WebOptions {
@@ -743,37 +743,6 @@ export const SEARCH_PROVIDERS: SearchProvider[] = [
 function backends(env: Env, order: string[] | undefined, fetchImpl: typeof fetch): Backend[] {
   const list = order?.length ? order.map((n) => SEARCH_PROVIDERS.find((p) => p.name === n)!) : SEARCH_PROVIDERS;
   return list.flatMap((p) => (env[p.env] ? [p.make(env[p.env]!, fetchImpl)] : []));
-}
-
-function checkOrder(order: string[]): void {
-  const unknown = order.filter((n) => !SEARCH_PROVIDERS.some((p) => p.name === n));
-  if (unknown.length) throw new Error(`unknown search service ${unknown.join(", ")}; choose from ${SEARCH_PROVIDERS.map((p) => p.name).join(", ")}`);
-}
-
-/**
- * 配置项 search（或旧 jade 的 JADE_SEARCH）：逗号分隔的服务名或服务名的数组。不设时返回 undefined；
- * 不认识的服务名抛错，错误信息里带来源 label
- */
-export function parseOrder(value: unknown, label: string): string[] | undefined {
-  if (value === undefined || value === null || value === "") return undefined;
-  const list = typeof value === "string" ? value.split(",") : Array.isArray(value) && value.every((v) => typeof v === "string") ? (value as string[]) : undefined;
-  if (!list) throw new Error(`${label} must be a comma-separated list of search services, got ${JSON.stringify(value)}`);
-  const named = list.map((s) => s.trim().toLowerCase()).filter(Boolean);
-  try {
-    checkOrder(named);
-  } catch (e) {
-    throw new Error(`${label}: ${(e as Error).message}`);
-  }
-  return named.length ? named : undefined;
-}
-
-/** 配置项 results（或旧 jade 的 JADE_SEARCH_RESULTS）：每次搜索返回的条数，1 到 MAX_RESULTS */
-export function parseResults(value: unknown, label: string): number {
-  const raw = typeof value === "string" ? value.trim() : value;
-  if (raw === undefined || raw === null || raw === "") return DEFAULT_RESULTS;
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < 1 || n > MAX_RESULTS) throw new Error(`${label} must be an integer from 1 to ${MAX_RESULTS}, got ${JSON.stringify(value)}`);
-  return n;
 }
 
 // ---------- web_search ----------

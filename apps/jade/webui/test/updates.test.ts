@@ -17,6 +17,11 @@ describe("desktop updates", () => {
     expect(isNewer("0.1.0", "0.1.0-beta.2")).toBe(true);
     expect(isNewer("0.1.0-beta.2", "0.1.0")).toBe(false);
     expect(isNewer("0.1.0-beta.10", "0.1.0-beta.2")).toBe(true);
+    expect(isNewer("0.1.0-alpha.1", "0.1.0-alpha")).toBe(true);
+    expect(isNewer("0.1.0-alpha.beta", "0.1.0-alpha.1")).toBe(true);
+    expect(isNewer("0.1.0-beta", "0.1.0-alpha.beta")).toBe(true);
+    expect(isNewer("0.1.0+build.2", "0.1.0+build.1")).toBe(false);
+    expect(isNewer("01.2.3", "1.2.2")).toBe(false);
     expect(isNewer("1.2.3.4", "1.2.3")).toBe(false);
     expect(isNewer("not-a-version", "1.2.3")).toBe(false);
   });

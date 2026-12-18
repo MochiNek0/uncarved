@@ -4,21 +4,18 @@
 // 找不到 jade 时中间是装 jade 的页（Setup.tsx）。
 // 模型和权限模式在输入框下面；子 Agent 的对话是只读的，标题栏上可以回到打开它的会话
 
-import { createEffect, createMemo, createSignal, For, type JSX, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, For, type JSX, lazy, Match, on, onCleanup, onMount, Show, Suspense, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { ago, tokens } from "../format.ts";
 import { inlineDialog, modelOf, type SessionState, shownWorkspaces, type UsageInfo, type WorkspaceState } from "../store.ts";
 import { Composer, type Files } from "./Composer.tsx";
 import { Ask } from "./Ask.tsx";
 import { DecideInput, DecideSelect } from "./Decide.tsx";
-import { Conversation } from "./Conversation.tsx";
 import { Dialogs } from "./Dialogs.tsx";
 import { keySpec } from "../keys.ts";
 import { I } from "./icons.tsx";
-import { Panel } from "./Panel.tsx";
 import { narrow, prefs } from "../prefs.ts";
 import { DIFF, panel, panelLayout, type PanelHost } from "../panel.ts";
-import { Settings } from "./Settings.tsx";
 import { Overview } from "./Overview.tsx";
 import { Setup } from "./Setup.tsx";
 import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
@@ -26,11 +23,16 @@ import { resolveText, slots } from "../slots.ts";
 import { locale } from "../i18n.ts";
 import { Jobs } from "./Toolbar.tsx";
 import { Menu } from "./Menu.tsx";
-import { Trace } from "./Trace.tsx";
 import { Txt } from "./Txt.tsx";
 import { Viewer } from "./Viewer.tsx";
 import { WindowControls } from "./Window.tsx";
 import { UpdateIndicator } from "./UpdateIndicator.tsx";
+
+// 对话、右栏、设置、轨迹包含 markdown-it、highlight.js 等重模块：按需加载，让首屏（概览/空工作区）启动更快
+const Conversation = lazy(() => import("./Conversation.tsx").then((m) => ({ default: m.Conversation })));
+const Panel = lazy(() => import("./Panel.tsx").then((m) => ({ default: m.Panel })));
+const Settings = lazy(() => import("./Settings.tsx").then((m) => ({ default: m.Settings })));
+const Trace = lazy(() => import("./Trace.tsx").then((m) => ({ default: m.Trace })));
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg），应用图标也是从它画的
 import mascot from "../../../assets/logo.svg";
 import { messages } from "../i18n.ts";
@@ -229,6 +231,12 @@ export function Shell(props: { app: App; host: Host }) {
     shown: () => prefs.reviewOpen(),
     toggle: () => prefs.setReviewOpen(!prefs.reviewOpen()),
   };
+  const [panelMounted, setPanelMounted] = createSignal(prefs.reviewOpen());
+  createEffect(() => {
+    if (panelMounted()) return;
+    const ws = session()?.ws ?? st.selected;
+    if (changes.shown() || (ws && panel.tabsOf(ws).length > 0)) setPanelMounted(true);
+  });
   createEffect(
     on(
       [() => st.review, () => st.review?.path],
@@ -364,9 +372,11 @@ export function Shell(props: { app: App; host: Host }) {
                     when={blank(s())}
                     fallback={
                       <>
-                        <Show when={s().view === "trace"} fallback={<Conversation app={a} s={s()} files={props.host.panel} />}>
-                          <Trace app={a} s={s()} />
-                        </Show>
+                        <Suspense>
+                          <Show when={s().view === "trace"} fallback={<Conversation app={a} s={s()} files={props.host.panel} />}>
+                            <Trace app={a} s={s()} />
+                          </Show>
+                        </Suspense>
                         <Bottom app={a} s={s()} composer={!s().watch && s().view !== "trace"} files={props.host.files} />
                       </>
                     }
@@ -391,12 +401,18 @@ export function Shell(props: { app: App; host: Host }) {
             </Show>
             <StatusBar app={a} />
           </main>
-          {/* 右栏：改动、工作区文件、终端的 tab。一直挂着，开关是从右边滑进滑出（和侧栏一样），藏起来时 tab 都还在，终端不断 */}
-          <Panel app={a} {...(props.host.panel ? { host: props.host.panel } : {})} shown={changes.shown()} width={layout().width} overlay={layout().mode === "full"} openFile={props.host.openFile} onClose={changes.toggle} />
+          {/* 右栏：改动、工作区文件、终端的 tab。首次打开或已有 tab 时才挂载，之后一直挂着，藏起来时 tab 都还在，终端不断 */}
+          <Show when={panelMounted()}>
+            <Suspense>
+              <Panel app={a} {...(props.host.panel ? { host: props.host.panel } : {})} shown={changes.shown()} width={layout().width} overlay={layout().mode === "full"} openFile={props.host.openFile} onClose={changes.toggle} />
+            </Suspense>
+          </Show>
         </div>
       </div>
       <Show when={st.settings}>
-        <Settings app={a} updates={desktopUpdates} canConceal={props.host.canConceal === true} />
+        <Suspense>
+          <Settings app={a} updates={desktopUpdates} canConceal={props.host.canConceal === true} />
+        </Suspense>
       </Show>
       <Dialogs app={a} />
       <Toasts app={a} updates={props.host.updates} />

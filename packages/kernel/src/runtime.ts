@@ -231,6 +231,10 @@ export class Runtime {
     return this.#state.phase;
   }
 
+  get lastSeq(): number {
+    return this.#state.lastSeq;
+  }
+
   /** 一项派生数据的拷贝；不像 state 那样拷贝整段历史 */
   derived(key: string): unknown {
     return structuredClone(this.#state.derived[key]);

@@ -16,7 +16,6 @@ const VENDOR_CHUNKS: Record<string, readonly string[]> = {
   markdown: ["markdown-it", "markdown-it-cjk-friendly", "linkify-it", "mdurl", "uc.micro", "punycode"],
   hljs: ["highlight.js"],
   icons: ["lucide-solid"],
-  semver: ["semver"],
 };
 
 function manualChunks(id: string): string | undefined {

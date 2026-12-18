@@ -11,15 +11,19 @@
 // 静态文件（界面、插件的 client.js）不要令牌，里面没有用户的数据；Cross-Origin-Resource-Policy 不许别的网站把它们当脚本、图片加载
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import path from "node:path";
+import { promisify } from "node:util";
+import { gzip as gzipCb } from "node:zlib";
 import type { WebSocket } from "ws";
 import { isUnsafeHostPath, listDir, openFile, readImage, readText } from "./files.ts";
 import { openTerminal, type TerminalHandle } from "./terminal.ts";
 import { WebSocketServer } from "./vendor.ts";
+
+const gzip = promisify(gzipCb);
 
 /** /api 的请求体最大这么大 */
 const MAX_BODY = 1024 * 1024;
@@ -36,7 +40,18 @@ const MAX_CHILDREN = 32;
 const MAX_TERMINALS = 32;
 /** ws 发送缓冲区高水位：超过时暂停读子进程 stdout */
 const WS_HIGH_WATER = 4 * 1024 * 1024;
+/** 预热的首个工作区子进程在浏览器一直没连上时，这么久后自动释放 */
+const DEFAULT_PREWARM_IDLE_MS = 15_000;
+/** 预热子进程在挂上 WebSocket 之前最多缓存这么多行 stdout */
+const MAX_PREWARM_LINES = 64;
+/** 静态资源 / 插件 client 超过这么大才做 gzip 压缩 */
+const MIN_GZIP_BYTES = 1024;
+/** 静态资源内存缓存上限（按真实路径） */
+const MAX_ASSET_CACHE = 128;
 const PLUGIN_ID_RE = /^[a-z0-9._-]+\/[a-z0-9._-]+$/i;
+
+const normCwd = (p: string) => (process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p));
+const isCompressible = (type: string) => type.startsWith("text/") || type.startsWith("application/json") || type.startsWith("image/svg+xml");
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -82,6 +97,10 @@ export interface WebServerOptions {
   shell?: boolean;
   /** HTML 预览服务（preview.ts）的端口：CSP 的 frame-src 只放行它 */
   previewPort?: number;
+  /** 启动时已知的第一个工作区：提前预热它的 jade --desktop，和浏览器加载首屏并行（docs/performance-optimization.md 8.3） */
+  prewarm?: string;
+  /** 预热子进程无人认领时的存活时长（毫秒，默认 15s） */
+  prewarmIdleMs?: number;
   port: number;
 }
 
@@ -182,17 +201,27 @@ async function readBody(req: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-/** 一根管道：一个工作区里的 jade --desktop，接在一条 WebSocket 上 */
-function pipe(ws: WebSocket, cwd: string, jade: WebServerOptions["jade"], children: Set<ChildProcessWithoutNullStreams>): void {
+interface ManagedChild {
+  readonly child: ChildProcessWithoutNullStreams;
+  attach(ws: WebSocket): void;
+}
+
+/** 启动一个工作区的 jade --desktop；可立即挂上 WebSocket，或先预热等待首个匹配的 /ws 认领 */
+function spawnWorkspace(
+  cwd: string,
+  jade: WebServerOptions["jade"],
+  children: Set<ChildProcessWithoutNullStreams>,
+  onEarlyExit?: () => void,
+): ManagedChild | { error: string } {
   let child: ChildProcessWithoutNullStreams;
   try {
     child = spawn(jade.command, [...jade.args, "--desktop"], { cwd, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   } catch (e) {
-    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ $exit: null, stderr: e instanceof Error ? e.message : String(e) }));
-    ws.close();
-    return;
+    return { error: e instanceof Error ? e.message : String(e) };
   }
   children.add(child);
+  let ws: WebSocket | undefined;
+  const pendingLines: string[] = [];
   const tail: string[] = [];
   let errRest = "";
   const pushErr = (line: string) => {
@@ -210,7 +239,7 @@ function pipe(ws: WebSocket, cwd: string, jade: WebServerOptions["jade"], childr
   let rest = "";
   let resumeTimer: ReturnType<typeof setInterval> | undefined;
   const checkResume = () => {
-    if (ws.readyState !== ws.OPEN || ws.bufferedAmount < WS_HIGH_WATER / 2) {
+    if (!ws || ws.readyState !== ws.OPEN || ws.bufferedAmount < WS_HIGH_WATER / 2) {
       if (resumeTimer) {
         clearInterval(resumeTimer);
         resumeTimer = undefined;
@@ -224,15 +253,21 @@ function pipe(ws: WebSocket, cwd: string, jade: WebServerOptions["jade"], childr
     rest = lines.pop()!;
     for (const l of lines) {
       const line = l.replace(/\r$/, "");
-      if (line && ws.readyState === ws.OPEN) ws.send(line);
+      if (!line) continue;
+      if (ws) {
+        if (ws.readyState === ws.OPEN) ws.send(line);
+      } else if (pendingLines.length < MAX_PREWARM_LINES) {
+        pendingLines.push(line);
+      }
     }
-    if (ws.readyState === ws.OPEN && ws.bufferedAmount > WS_HIGH_WATER && !resumeTimer) {
+    if (ws && ws.readyState === ws.OPEN && ws.bufferedAmount > WS_HIGH_WATER && !resumeTimer) {
       child.stdout.pause();
       resumeTimer = setInterval(checkResume, 50);
       resumeTimer.unref?.();
     }
   });
   let exited = false;
+  let exitPayload: { code: number | null; stderr: string } | undefined;
   const report = (code: number | null, extra?: string) => {
     if (exited) return;
     exited = true;
@@ -241,32 +276,71 @@ function pipe(ws: WebSocket, cwd: string, jade: WebServerOptions["jade"], childr
       resumeTimer = undefined;
     }
     children.delete(child);
-    if (rest && ws.readyState === ws.OPEN) {
+    if (rest) {
       const last = rest.replace(/\r$/, "");
-      if (last) ws.send(last);
+      if (last) {
+        if (ws && ws.readyState === ws.OPEN) ws.send(last);
+        else if (!ws && pendingLines.length < MAX_PREWARM_LINES) pendingLines.push(last);
+      }
       rest = "";
     }
-    if (errRest) pushErr(errRest.replace(/\r$/, ""));
+    if (errRest) {
+      pushErr(errRest.replace(/\r$/, ""));
+      errRest = "";
+    }
     if (extra) pushErr(extra);
-    if (ws.readyState === ws.OPEN) {
-      ws.send(JSON.stringify({ $exit: code, stderr: tail.join("\n") }));
-      ws.close();
+    exitPayload = { code, stderr: tail.join("\n") };
+    if (ws) {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ $exit: exitPayload.code, stderr: exitPayload.stderr }));
+        ws.close();
+      }
+    } else {
+      onEarlyExit?.();
     }
   };
   child.on("error", (e) => report(null, `cannot start jade: ${e.message}`));
   child.on("close", (code) => report(code));
   child.stdin.on("error", () => {});
-  ws.on("error", () => {
-    ws.terminate();
-    void stop(child);
-  });
-  ws.on("message", (data, binary) => {
-    if (binary || exited) return;
-    const text = data.toString();
-    child.stdin.write(text.endsWith("\n") ? text : `${text}\n`);
-  });
-  // 界面没了（关了、重新加载）：让 jade 退出（关 stdin = 外壳没了，desktop.md 2.1）
-  ws.on("close", () => void stop(child));
+
+  return {
+    child,
+    attach(socket: WebSocket) {
+      ws = socket;
+      for (const line of pendingLines.splice(0)) {
+        if (ws.readyState === ws.OPEN) ws.send(line);
+      }
+      if (exited && exitPayload) {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify({ $exit: exitPayload.code, stderr: exitPayload.stderr }));
+          ws.close();
+        }
+        return;
+      }
+      ws.on("error", () => {
+        ws!.terminate();
+        void stop(child);
+      });
+      ws.on("message", (data, binary) => {
+        if (binary || exited) return;
+        const text = data.toString();
+        child.stdin.write(text.endsWith("\n") ? text : `${text}\n`);
+      });
+      // 界面没了（关了、重新加载）：让 jade 退出（关 stdin = 外壳没了，desktop.md 2.1）
+      ws.on("close", () => void stop(child));
+    },
+  };
+}
+
+/** 一根管道：一个工作区里的 jade --desktop，接在一条 WebSocket 上 */
+function pipe(ws: WebSocket, cwd: string, jade: WebServerOptions["jade"], children: Set<ChildProcessWithoutNullStreams>): void {
+  const started = spawnWorkspace(cwd, jade, children);
+  if ("error" in started) {
+    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ $exit: null, stderr: started.error }));
+    ws.close();
+    return;
+  }
+  started.attach(ws);
 }
 
 /** 一个终端接在一条 WebSocket 上：服务端先说 ready（或 error），之后 data / exit 下行，data / resize 上行；连接断了就结束 shell */
@@ -415,7 +489,52 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   };
 
 
-  async function servePluginClient(res: ServerResponse, pathname: string): Promise<void> {
+  const assetCache = new Map<string, { mtimeMs: number; size: number; etag: string; raw: Buffer; gz?: Buffer }>();
+  const matchesEtag = (header: string | undefined, etag: string): boolean => {
+    if (!header) return false;
+    return header
+      .split(",")
+      .map((s) => s.trim())
+      .some((t) => t === "*" || t === etag || t === `W/${etag}`);
+  };
+  async function sendAsset(req: IncomingMessage, res: ServerResponse, realFile: string, contentType: string, cacheControl: string): Promise<void> {
+    const info = await stat(realFile).catch(() => undefined);
+    if (!info || !info.isFile()) return send(res, 404, "not found");
+    let cached = assetCache.get(realFile);
+    if (!cached || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
+      const raw = await readFile(realFile);
+      const etag = `"${createHash("sha256").update(raw).digest("base64url").slice(0, 16)}"`;
+      let gz: Buffer | undefined;
+      if (isCompressible(contentType) && raw.length >= MIN_GZIP_BYTES) {
+        const compressed = await gzip(raw, { level: 6 });
+        if (compressed.length < raw.length) gz = compressed;
+      }
+      cached = { mtimeMs: info.mtimeMs, size: info.size, etag, raw, ...(gz ? { gz } : {}) };
+      if (assetCache.size >= MAX_ASSET_CACHE) assetCache.delete(assetCache.keys().next().value!);
+      assetCache.set(realFile, cached);
+    }
+    const headers: Record<string, string> = {
+      "Content-Type": contentType,
+      "Cache-Control": cacheControl,
+      Vary: "Accept-Encoding",
+    };
+    if (cacheControl !== "no-store") {
+      headers.ETag = cached.etag;
+      if (matchesEtag(req.headers["if-none-match"], cached.etag)) {
+        res.writeHead(304, headers);
+        res.end();
+        return;
+      }
+    }
+    const acceptGzip = /\bgzip\b/i.test(String(req.headers["accept-encoding"] ?? ""));
+    const body = acceptGzip && cached.gz ? cached.gz : cached.raw;
+    if (body === cached.gz) headers["Content-Encoding"] = "gzip";
+    headers["Content-Length"] = String(body.length);
+    res.writeHead(200, headers);
+    res.end(req.method === "HEAD" ? undefined : body);
+  }
+
+  async function servePluginClient(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
     const entry = pluginByUrl.get(pathname);
     if (!entry) return send(res, 404, "not found");
     // 解开符号链接后再检查是否仍在插件目录内
@@ -423,13 +542,11 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     if (!realDir || !realFile) return send(res, 404, "not found");
     const rel = path.relative(realDir, realFile);
     if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return send(res, 404, "not found");
-    const ok = await stat(realFile).then((s) => s.isFile(), () => false);
-    if (!ok) return send(res, 404, "not found");
-    res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store" });
-    res.end(await readFile(realFile));
+    // no-cache + ETag：浏览器缓存客户端模块并按 ETag 校验，未变时 304，升级后立即生效
+    return sendAsset(req, res, realFile, "text/javascript; charset=utf-8", "private, no-cache");
   }
 
-  async function serveStatic(res: ServerResponse, pathname: string): Promise<void> {
+  async function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
     let decoded: string;
     try {
       decoded = pathname === "/" ? "web.html" : decodeURIComponent(pathname).replace(/^\/+/, "");
@@ -440,16 +557,16 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     if (!isWithin(uiRoot, full)) return send(res, 404, "not found");
     const realFull = await realpath(full).catch(() => undefined);
     if (!realFull || !isWithin(realUiRoot, realFull)) return send(res, 404, "not found");
-    const ok = await stat(realFull).then((s) => s.isFile(), () => false);
-    if (!ok) return send(res, 404, "not found");
     const ext = path.extname(realFull).toLowerCase();
     const normRel = path.relative(realUiRoot, realFull).replaceAll("\\", "/");
-    res.writeHead(200, {
-      "Content-Type": MIME[ext] ?? "application/octet-stream",
+    return sendAsset(
+      req,
+      res,
+      realFull,
+      MIME[ext] ?? "application/octet-stream",
       // 带哈希的资源可以缓存；页面本身不缓存，jade 更新后马上用新的界面
-      "Cache-Control": normRel.startsWith("assets/") ? "private, max-age=31536000, immutable" : "no-store",
-    });
-    res.end(await readFile(realFull));
+      normRel.startsWith("assets/") ? "private, max-age=31536000, immutable" : "no-store",
+    );
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -496,8 +613,8 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       return send(res, 200, JSON.stringify({ result: result ?? null }), "application/json; charset=utf-8");
     }
     if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, "GET only");
-    if (url.pathname.startsWith("/plugins/")) return servePluginClient(res, url.pathname);
-    return serveStatic(res, url.pathname);
+    if (url.pathname.startsWith("/plugins/")) return servePluginClient(req, res, url.pathname);
+    return serveStatic(req, res, url.pathname);
   }
 
   const server: Server = createServer((req, res) => {
@@ -515,6 +632,24 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   });
 
   let closing = false;
+  let prewarmWanted = o.prewarm && path.isAbsolute(o.prewarm) && !isUnsafeHostPath(o.prewarm) ? normCwd(o.prewarm) : undefined;
+  let prewarmed: { key: string; managed: ManagedChild; timer: ReturnType<typeof setTimeout> } | undefined;
+  const dropPrewarmed = (stopChild: boolean) => {
+    const p = prewarmed;
+    if (!p) return;
+    prewarmed = undefined;
+    clearTimeout(p.timer);
+    if (stopChild) void stop(p.managed.child);
+  };
+  const claimPrewarmed = (cwd: string): ManagedChild | undefined => {
+    const key = normCwd(cwd);
+    if (prewarmWanted === key) prewarmWanted = undefined;
+    if (!prewarmed || prewarmed.key !== key) return undefined;
+    const { managed, timer } = prewarmed;
+    prewarmed = undefined;
+    clearTimeout(timer);
+    return managed;
+  };
   // 子协议回 "jade"：页面给了子协议，服务一个不选的话浏览器会断开（令牌那一项不回，免得回显进响应头）
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024, handleProtocols: (protocols: Set<string>) => (protocols.has("jade") ? "jade" : false) });
   wss.on("error", () => {});
@@ -535,6 +670,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       const cwd = url.searchParams.get("cwd");
       if (!cwd || !path.isAbsolute(cwd) || isUnsafeHostPath(cwd)) return reject("400 Bad Request");
       let term: { shell: string; cols: number; rows: number } | undefined;
+      const canClaimPrewarm = !isTerm && prewarmed?.key === normCwd(cwd);
       if (isTerm) {
         const shellId = url.searchParams.get("shell") ?? "";
         const cols = Number(url.searchParams.get("cols"));
@@ -542,11 +678,12 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
         if (!shellId || shellId.length > 64 || !Number.isInteger(cols) || !Number.isInteger(rows) || cols < 1 || rows < 1) return reject("400 Bad Request");
         if (terms.size >= MAX_TERMINALS) return reject("503 Service Unavailable");
         term = { shell: shellId, cols, rows };
-      } else if (children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
+      } else if (!canClaimPrewarm && children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
       void stat(cwd).then(
         (s) => {
           if (closing || socket.destroyed) return reject("503 Service Unavailable");
-          if (term ? terms.size >= MAX_TERMINALS : children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
+          const readyPrewarm = !term && prewarmed?.key === normCwd(cwd);
+          if (term ? terms.size >= MAX_TERMINALS : !readyPrewarm && children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
           if (!s.isDirectory()) return reject("404 Not Found");
           wss.handleUpgrade(req, socket, head, (ws) => {
             if (closing) {
@@ -554,7 +691,11 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
               return;
             }
             if (term) pipeTerm(ws, { cwd, ...term }, terms);
-            else pipe(ws, cwd, o.jade, children);
+            else {
+              const claimed = claimPrewarmed(cwd);
+              if (claimed) claimed.attach(ws);
+              else pipe(ws, cwd, o.jade, children);
+            }
           });
         },
         () => reject("404 Not Found"),
@@ -587,6 +728,29 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     await listen(0);
   }
 
+  // 监听就绪后立即在后台预热首个工作区的 jade --desktop，不阻塞返回 URL
+  if (o.prewarm && prewarmWanted) {
+    const targetCwd = o.prewarm;
+    const targetKey = prewarmWanted;
+    const idleMs = Math.max(0, o.prewarmIdleMs ?? DEFAULT_PREWARM_IDLE_MS);
+    void stat(targetCwd).then(
+      (s) => {
+        if (closing || prewarmWanted !== targetKey || !s.isDirectory() || children.size >= MAX_CHILDREN) return;
+        const started = spawnWorkspace(targetCwd, o.jade, children, () => {
+          // 认领前就意外退出：丢弃预热槽位，等真正连上 /ws 时正常重起并展示真实错误
+          if (prewarmed?.key === targetKey) dropPrewarmed(false);
+        });
+        if ("error" in started) return;
+        const timer = setTimeout(() => {
+          if (prewarmed?.managed === started) dropPrewarmed(true);
+        }, idleMs);
+        timer.unref?.();
+        prewarmed = { key: targetKey, managed: started, timer };
+      },
+      () => {},
+    );
+  }
+
   let closePromise: Promise<void> | undefined;
   return {
     url: `http://127.0.0.1:${port}/?token=${token}`,
@@ -594,6 +758,8 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     close() {
       if (closePromise) return closePromise;
       closing = true;
+      prewarmWanted = undefined;
+      dropPrewarmed(false);
       closePromise = (async () => {
         for (const t of terms) t.close();
         await Promise.all([...children].map(stop));

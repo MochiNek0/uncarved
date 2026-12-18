@@ -3,7 +3,6 @@
 // jade 本身的更新是 jade/update 插件管的，经 notify 显示成提示。
 // 自动检查每 6 小时一次，结果按通道记在 localStorage；设置的"关于"里可以关掉，也可以马上查
 
-import { gt, valid } from "semver";
 import type { UpdateChannel } from "@uncarved/jade-api";
 
 export const REPO = "MochiNek0/uncarved";
@@ -26,9 +25,54 @@ export interface Release {
   url: string;
 }
 
-/** 完整 SemVer 比较；非法版本不算更新 */
+const SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  pre: readonly string[];
+}
+
+function parseSemver(raw: string): ParsedSemver | undefined {
+  const m = SEMVER_RE.exec(raw.trim().replace(/^v(?=\d)/i, ""));
+  if (!m) return undefined;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    pre: m[4] ? m[4].split(".") : [],
+  };
+}
+
+function compareSemver(a: ParsedSemver, b: ParsedSemver): number {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  if (a.pre.length === 0 && b.pre.length === 0) return 0;
+  if (a.pre.length === 0) return 1;
+  if (b.pre.length === 0) return -1;
+  const len = Math.min(a.pre.length, b.pre.length);
+  for (let i = 0; i < len; i++) {
+    const x = a.pre[i]!;
+    const y = b.pre[i]!;
+    if (x === y) continue;
+    const xNum = /^\d+$/.test(x);
+    const yNum = /^\d+$/.test(y);
+    if (xNum && yNum) return Number(x) - Number(y);
+    if (xNum) return -1;
+    if (yNum) return 1;
+    return x < y ? -1 : 1;
+  }
+  return a.pre.length - b.pre.length;
+}
+
+/** 完整 SemVer 2.0.0 比较；非法版本不算更新 */
 export function isNewer(a: string, b: string): boolean {
-  return valid(a) !== null && valid(b) !== null && gt(a, b);
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  return pa !== undefined && pb !== undefined && compareSemver(pa, pb) > 0;
 }
 
 /** GitHub 的发布列表里所选通道的最新桌面版：stable 只看正式发布，prerelease 正式发布和预发布都看（正式版出了也收得到） */
@@ -39,7 +83,7 @@ export function newestRelease(list: unknown, channel: UpdateChannel = DEFAULT_CH
     if (!r || r.draft || typeof r.tag_name !== "string" || !r.tag_name.startsWith(TAG_PREFIX)) continue;
     if (channel === "stable" && r.prerelease === true) continue;
     const version = r.tag_name.slice(TAG_PREFIX.length);
-    if (!valid(version)) continue;
+    if (!parseSemver(version)) continue;
     const url = typeof r.html_url === "string" && r.html_url.startsWith(RELEASES_PAGE) ? r.html_url : `${RELEASES_PAGE}tag/${r.tag_name}`;
     if (!best || isNewer(version, best.version)) best = { version, url };
   }

@@ -436,4 +436,144 @@ describe("server", () => {
     expect((await fetch(`${base}/plugins/repo/evil/client.js`)).status).toBe(404);
     expect((await fetch(`${base}/plugins/acme/escape/client.js`)).status).toBe(404);
   });
+
+  test("static assets and plugin clients support gzip compression, ETag 304 revalidation, and HEAD", async () => {
+    const ui = await dir();
+    const bigJs = `export const payload = ${JSON.stringify("jade-webui-compressible-".repeat(200))};\n`;
+    await mkdir(path.join(ui, "assets"), { recursive: true });
+    await writeFile(path.join(ui, "web.html"), "<!doctype html><p>jade</p>");
+    await writeFile(path.join(ui, "assets", "app.js"), bigJs);
+    const pluginDir = await dir();
+    await writeFile(path.join(pluginDir, "client.js"), bigJs);
+
+    const server = await startWebServer({
+      ui,
+      port: 0,
+      api: fileApi,
+      jade: { command: process.execPath, args: [] },
+      plugins: [{ id: "jade/test", layer: "bundled", dir: pluginDir, client: "./client.js" }],
+    });
+    servers.push(server);
+
+    const rawReq = (rawPath: string, method = "GET", extra: Record<string, string> = {}) =>
+      new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }>((resolve, reject) => {
+        const req = httpRequest({ host: "127.0.0.1", port: server.port, method, path: rawPath, headers: { Host: `127.0.0.1:${server.port}`, ...extra } }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+
+    // 插件 client.js：带 Accept-Encoding: gzip 时压缩，带 ETag 且 Cache-Control 为 private, no-cache
+    const gz = await rawReq("/plugins/jade/test/client.js", "GET", { "Accept-Encoding": "gzip" });
+    expect(gz.status).toBe(200);
+    expect(gz.headers["content-encoding"]).toBe("gzip");
+    expect(gz.headers["cache-control"]).toBe("private, no-cache");
+    expect(gz.headers["vary"]).toBe("Accept-Encoding");
+    expect(gz.body.length).toBeLessThan(Buffer.byteLength(bigJs));
+    const etag = String(gz.headers["etag"]);
+    expect(etag).toMatch(/^"[A-Za-z0-9_-]+"$/);
+
+    // If-None-Match 命中返回 304 空体
+    const cached = await rawReq("/plugins/jade/test/client.js", "GET", { "If-None-Match": etag, "Accept-Encoding": "gzip" });
+    expect(cached.status).toBe(304);
+    expect(cached.body.length).toBe(0);
+
+    // HEAD 不返回响应体，但带上正确的 Content-Length 与 ETag
+    const head = await rawReq("/assets/app.js", "HEAD", { "Accept-Encoding": "gzip" });
+    expect(head.status).toBe(200);
+    expect(head.headers["content-encoding"]).toBe("gzip");
+    expect(head.headers["cache-control"]).toBe("private, max-age=31536000, immutable");
+    expect(head.body.length).toBe(0);
+    expect(Number(head.headers["content-length"])).toBe(gz.body.length);
+  });
+
+  test("prewarm spawns the initial workspace process ahead of /ws and hands it off, or stops it when idle", async () => {
+    const ui = await dir();
+    await writeFile(path.join(ui, "web.html"), "<!doctype html><p>jade</p>");
+    const cwd = await dir();
+    const logFile = path.join(ui, "spawns.log");
+    const script = path.join(ui, "track.cjs");
+    // 每次启动记一行自己的 pid，收到 ping 回 pong:<pid>
+    await writeFile(
+      script,
+      `const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(logFile)}, process.pid + "\\n");
+let rest = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (d) => {
+  const lines = (rest + d).split("\\n");
+  rest = lines.pop();
+  for (const l of lines) {
+    if (l === "ping") process.stdout.write("pong:" + process.pid + "\\n");
+  }
+});
+process.stdin.on("end", () => process.exit(0));`,
+    );
+
+    const server = await startWebServer({
+      ui,
+      port: 0,
+      api: fileApi,
+      prewarm: cwd,
+      prewarmIdleMs: 5000,
+      jade: { command: process.execPath, args: [script] },
+    });
+    servers.push(server);
+    const base = `http://127.0.0.1:${server.port}`;
+    const token = new URL(server.url).searchParams.get("token")!;
+
+    // 等预热子进程先写完启动日志
+    const waitLog = async (count: number) => {
+      for (let i = 0; i < 60; i++) {
+        try {
+          const lines = (await Bun.file(logFile).text()).trim().split("\n").filter(Boolean);
+          if (lines.length >= count) return lines;
+        } catch {}
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`expected ${count} spawn log lines`);
+    };
+    const before = await waitLog(1);
+    const prewarmPid = before[0]!;
+
+    // 浏览器连上 /ws?cwd=<cwd> 应直接认领预热的子进程，不重起新进程
+    const ws = (await connect(`${base.replace("http", "ws")}/ws?cwd=${encodeURIComponent(cwd)}`, { Origin: base }, ["jade", `bearer.${token}`])) as WebSocket;
+    const reply = await new Promise<string>((resolve) => {
+      ws.once("message", (d) => resolve(String(d)));
+      ws.send("ping");
+    });
+    expect(reply).toBe(`pong:${prewarmPid}`);
+    expect((await waitLog(1)).length).toBe(1);
+    ws.close();
+
+    // 无人认领时按 prewarmIdleMs 自动回收
+    const idleLog = path.join(ui, "idle.log");
+    const idleScript = path.join(ui, "idle.cjs");
+    await writeFile(
+      idleScript,
+      `const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(idleLog)}, "start\\n");
+process.stdin.resume();
+process.stdin.on("end", () => { fs.appendFileSync(${JSON.stringify(idleLog)}, "end\\n"); process.exit(0); });`,
+    );
+    const idleServer = await startWebServer({
+      ui,
+      port: 0,
+      api: fileApi,
+      prewarm: cwd,
+      prewarmIdleMs: 120,
+      jade: { command: process.execPath, args: [idleScript] },
+    });
+    servers.push(idleServer);
+    for (let i = 0; i < 60; i++) {
+      try {
+        if ((await Bun.file(idleLog).text()).includes("end")) break;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    expect(await Bun.file(idleLog).text()).toContain("end");
+  });
 });

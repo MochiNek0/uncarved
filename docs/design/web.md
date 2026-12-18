@@ -204,5 +204,5 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 ## 10. 待定
 
 - 手机访问：dsh-desktop 的做法是壳自己在前面挂一个网关（配对、限时），jade/webui 仍只听 127.0.0.1。可以照搬。
-- 第 6.2 节的插槽第一版够不够：定时任务页、模型页、插件页、权限模式页已经用 `page` 磨过；`sidebar`、`toolbar`、`panel`、`block`、`theme`、`strings` 还没有内置插件用，冻结 `@uncarved/jade-api/web` 之前要么各找一个真实用法，要么先标成实验性的。
-- `jade/desktop` 还可选依赖 `models@1`、`modes@1`、`cost@1`、`undo@1` 等：用于会话卡片、`model`/`mode` 通知、活动图和 turn diff。要审一下哪些还算"让它认识我"，能挪到 `plugin/call` 或插槽的就挪。
+- 第 6.2 节的插槽第一版稳定性（2026-12-18 已标注）：`page` 已经由定时任务页、模型页、插件设置页、权限模式页 4 个内置插件验证；`sidebar`、`toolbar`、`panel`、`block`、`theme`、`strings` 尚无内置插件使用，已在 `packages/jade-api/src/web.ts` 中标为 `@experimental`，待出现真实插件用法后再冻结。
+- `jade/desktop` 可选依赖审计（2026-12-18 复核结论）：当前剩余的 `models@1`、`modes@1`、`cost@1`、`undo@1` 均为协议核心推送/会话级聚合能力（`initialize`/会话卡片的模型与模式信息、`model`/`mode` 实时推送通知、图片提交前的 `vision` 检查、活动图费用聚合、`turn` 改动与 `turn/diff` 补算），不含按功能拆出的设置 CRUD，保留为可选依赖即可。

@@ -6,6 +6,8 @@
 // - render 收到的是一个 DOM 元素，插件用什么框架都行；返回一个清理函数。
 // - 审批、ask_user 的问题、插件清单变化这些对话框由界面自己画，不开插槽。
 // - single / 优先级：同一个 id（或 block.type）只留一个，用户层 > bundled，同层按 plugin.json 的 replaces，否则先登记的胜。
+// - 稳定性：`page` 已经由内置插件（schedule、models、settings、modes）在真实页面上验证；其余 6 类插槽目前标为 `@experimental`，
+//   在出现真实插件用法并冻结之前可能调整。
 
 /** 清理函数，卸载或撤销时调用 */
 export type WebCleanup = void | (() => void);
@@ -31,7 +33,10 @@ export interface WebPage {
   render(el: HTMLElement, ctx: WebContext): WebCleanup;
 }
 
-/** 插槽：侧栏里的一节 */
+/**
+ * 插槽：侧栏里的一节
+ * @experimental 尚无内置插件验证，冻结前形状可能调整
+ */
 export interface WebSidebarSection {
   id: string;
   title?: WebText;
@@ -39,7 +44,10 @@ export interface WebSidebarSection {
   render(el: HTMLElement, ctx: WebContext): WebCleanup;
 }
 
-/** 插槽：会话标题栏（工具栏）上的按钮 */
+/**
+ * 插槽：会话标题栏（工具栏）上的按钮
+ * @experimental 尚无内置插件验证，冻结前形状可能调整
+ */
 export interface WebToolbarAction {
   id: string;
   title: WebText;
@@ -50,7 +58,10 @@ export interface WebToolbarAction {
   run(ctx: WebContext): void | Promise<void>;
 }
 
-/** 插槽：右栏的 tab 种类 */
+/**
+ * 插槽：右栏的 tab 种类
+ * @experimental 尚无内置插件验证，冻结前形状可能调整
+ */
 export interface WebPanelKind {
   id: string;
   title: WebText;
@@ -61,14 +72,20 @@ export interface WebPanelKind {
   render(el: HTMLElement, ctx: WebContext): WebCleanup;
 }
 
-/** 插槽：卡片块的画法（宿主不认识的 CardBlock.type 先问它，再退回按 text 画） */
+/**
+ * 插槽：卡片块的画法（宿主不认识的 CardBlock.type 先问它，再退回按 text 画）
+ * @experimental 尚无内置插件验证，冻结前形状可能调整
+ */
 export interface WebBlockRenderer {
   /** 要画的 CardBlock.type */
   type: string;
   render(el: HTMLElement, block: Record<string, unknown>, ctx: WebContext): WebCleanup;
 }
 
-/** 插槽：主题。只收 CSS 变量的值，不收任意 CSS，免得盖住或冒充审批对话框 */
+/**
+ * 插槽：主题。只收 CSS 变量的值，不收任意 CSS，免得盖住或冒充审批对话框
+ * @experimental 尚无内置插件验证，冻结前形状可能调整
+ */
 export interface WebTheme {
   id: string;
   label: WebText;
@@ -78,7 +95,10 @@ export interface WebTheme {
   vars: Readonly<Record<string, string>>;
 }
 
-/** 插槽：界面文案和翻译 */
+/**
+ * 插槽：界面文案和翻译
+ * @experimental 尚无内置插件验证，冻结前形状可能调整
+ */
 export interface WebStrings {
   /** 语言代码，例如 "en"、"zh"、"ja" */
   locale: string;
@@ -129,11 +149,17 @@ export interface WebContext {
 export interface WebAPI {
   readonly plugin: string;
   page(spec: WebPage): WebDisposer;
+  /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   sidebar(spec: WebSidebarSection): WebDisposer;
+  /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   toolbar(spec: WebToolbarAction): WebDisposer;
+  /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   panel(spec: WebPanelKind): WebDisposer;
+  /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   block(spec: WebBlockRenderer): WebDisposer;
+  /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   theme(spec: WebTheme): WebDisposer;
+  /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   strings(spec: WebStrings): WebDisposer;
 }
 

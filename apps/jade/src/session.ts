@@ -785,7 +785,7 @@ export class Sessions implements SessionManager {
     ]);
     clearTimeout(timer);
     if (stopped) return undefined;
-    const names = s.rt?.state.phase === "tools" ? [...new Set(s.rt.state.batch.filter((c) => c.decision === "allow" && !c.result).map((c) => c.name))] : [];
+    const names = s.rt?.phase === "tools" ? [...new Set(s.rt.state.batch.filter((c) => c.decision === "allow" && !c.result).map((c) => c.name))] : [];
     const blamed = names.map((name) => ({ name, plugin: s.parts.find((p) => p.tools.some((t) => t.name === name))?.source.manifest.id }));
     const who = blamed.length > 0 ? blamed.map((b) => `tool ${b.name}${b.plugin ? ` of plugin ${b.plugin}` : ""}`).join(", ") : "a tool or plugin";
     const why = `session ${s.id} did not stop within ${ms} ms of being closed (${who} ignored the abort signal); stopped waiting for it, it can be resumed later`;
@@ -921,7 +921,7 @@ export class Sessions implements SessionManager {
       await this.#closeParts(s);
       s.child?.session.children.delete(s);
       s.onEnd?.();
-      return { sessionId: s.id, seq: s.rt.state.lastSeq };
+      return { sessionId: s.id, seq: s.rt.lastSeq };
     })();
     return s.ended;
   }

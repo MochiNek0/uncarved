@@ -6,15 +6,17 @@
 //
 // 从旧 jade 的 ui/configure.ts 移植。省掉了旧 jade 的"插件提供的模型服务"（新的 jade 还没有这种服务）。
 
-import { createHash } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { hasProvider, parseTokens } from "./config.ts";
 import { contextWindow } from "./context.ts";
 import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, parseRulePrices, parseWhen, priceSummary, readPrice, symbol, type Currency, type ModelPrice, type PriceRule } from "./price.ts";
 import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, videoFromEnv, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
+import { describeService, groupOf, publicId, serviceId, type ModelRef } from "./ref.ts";
 import { MODEL_SETTINGS, readSavedServices, updateEnvFile, writeSavedServices, type Env, type SavedModel, type SavedService } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
 import type { FetchedModel, ModelGroup, ModelService, ModelServiceEdit } from "./types.ts";
+
+export { groupOf, publicId, type ModelRef };
 
 export interface ConfigureOptions {
   envFile: string;
@@ -160,40 +162,6 @@ const blank = (env: Env, keys: string[]) => {
   for (const k of keys) if (k in env && env[k] === undefined) out[k] = "";
   return out;
 };
-
-/** 服务的类型、地址和密钥都相同的算同一个；配置无效时返回 undefined */
-function serviceId(env: Env): string | undefined {
-  try {
-    const i = providerInfo(env);
-    if (!isBuiltinKind(i.kind)) return undefined;
-    return `${i.kind}|${i.baseURL ?? ""}|${env[KEY_KEY[i.kind]] ?? ""}`;
-  } catch {
-    return undefined;
-  }
-}
-
-/** 设置页、会话记录里用的服务 id：类型、地址、密钥的散列，不带密钥本身 */
-export const publicId = (env: Env): string => createHash("sha256").update(serviceId(env) ?? "").digest("hex").slice(0, 12);
-
-/** 一个会话用的模型：服务（publicId）、当时服务的名字（找不到 id 时按名字找，例如换了密钥）、模型名 */
-export interface ModelRef {
-  service: string;
-  group: string;
-  model: string;
-}
-
-/** 选择列表里服务的说明：类型和地址的主机名 */
-function describeService(service: SavedService): string {
-  const i = providerInfo(service.env);
-  let host = i.baseURL ?? "";
-  try {
-    host = new URL(host).host;
-  } catch {}
-  return [i.kind, host].filter(Boolean).join(" · ");
-}
-
-/** 分组的标题：用户起的名字，否则类型和主机名 */
-export const groupOf = (s: SavedService) => s.name ?? describeService(s);
 
 const byName = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
 

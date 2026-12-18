@@ -21,7 +21,6 @@ import type { CardBlock, FileChange, Renderers } from "../renderers/types.ts";
 import type { SessionIndex } from "../sessions/types.ts";
 import type { Undo } from "../undo/types.ts";
 import type { Withdraw } from "../withdraw/types.ts";
-import { activity } from "./activity.ts";
 import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, type Replayed, replayOf, withThumbs } from "./items.ts";
 import { Trace, traceOf } from "./trace.ts";
 import { type UsageInfo, UsageMeter } from "./usage.ts";
@@ -747,6 +746,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       }
       // 空白页的方块图：每天的人工消息、完成的轮次、Token 和估算费用（全部目录的）
       case "activity": {
+        const { activity } = await import("./activity.ts");
         const result = await activity(home, { cost: services.cost?.(), currentModel: () => models?.current()?.model ?? "", userEvent });
         // days：这次之前的外壳只认它（每天的消息数）
         return { ...result, days: result.messages };

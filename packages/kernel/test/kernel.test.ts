@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { HookBus } from "../src/hooks.ts";
 import {
   CAPABILITIES,
   HookExpired,
@@ -2602,5 +2603,29 @@ describe("review: 关卡执行期间被中断", () => {
     rt.abort();
     await expect(sent).rejects.toBeDefined();
     expect((await readAll(store, rt.state.sessionId)).at(-1)!.data).toMatchObject({ reason: "aborted" });
+  });
+});
+
+describe("perf: Runtime.lastSeq 与 HookBus 缓存", () => {
+  test("Runtime.lastSeq 与 state.lastSeq 同步，不克隆整个状态", async () => {
+    const store = new MemoryLogStore();
+    const { provider } = scripted([{ content: [text("hi")], stopReason: "end" }]);
+    const rt = await Runtime.create({ store, provider });
+    expect(rt.lastSeq).toBe(rt.state.lastSeq);
+    await rt.send(say("hello"));
+    expect(rt.lastSeq).toBe(rt.state.lastSeq);
+    expect(rt.lastSeq).toBeGreaterThan(1);
+  });
+
+  test("HookBus.ordered 按扩展点缓存，add 后失效，调用方修改返回数组不污染缓存", () => {
+    const bus = new HookBus(() => {});
+    bus.add("b", "user", { kind: "observe", point: "event", order: 10, fn: () => {} });
+    bus.add("a", "builtin", { kind: "observe", point: "event", order: 10, fn: () => {} });
+    const first = bus.ordered("event");
+    expect(first.map((h) => h.plugin)).toEqual(["a", "b"]);
+    first.reverse();
+    expect(bus.ordered("event").map((h) => h.plugin)).toEqual(["a", "b"]);
+    bus.add("c", "project", { kind: "observe", point: "event", order: 0, fn: () => {} });
+    expect(bus.ordered("event").map((h) => h.plugin)).toEqual(["c", "a", "b"]);
   });
 });

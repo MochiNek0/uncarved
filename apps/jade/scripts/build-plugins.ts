@@ -15,6 +15,51 @@ const out = path.join(pkg, "plugins-dist");
 if (!existsSync(path.join(src, "webui", "ui", "web.html"))) {
   throw new Error("webui assets missing (plugins/webui/ui/web.html); run `bun run build:web` first");
 }
+
+// 首屏体积预算校验（docs/performance-optimization.md 8.3）：避免后续改动意外把重依赖拉回首屏入口
+{
+  const uiDir = path.join(src, "webui", "ui");
+  const html = await readFile(path.join(uiDir, "web.html"), "utf8");
+  const refs = new Set<string>();
+  for (const m of html.matchAll(/(?:src|href)=["'](\/assets\/[^"']+\.(?:js|css))["']/g)) refs.add(m[1]!.slice(1));
+  // 顺带追一层入口 JS 里的静态 import（如 rolldown-runtime）
+  const queue = [...refs].filter((r) => r.endsWith(".js"));
+  while (queue.length) {
+    const rel = queue.pop()!;
+    const code = await readFile(path.join(uiDir, rel), "utf8");
+    for (const m of code.matchAll(/\bfrom\s*["'](\.\/[^"']+\.js)["']/g)) {
+      const next = path.posix.join(path.posix.dirname(rel), m[1]!);
+      if (!refs.has(next)) {
+        refs.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  let jsRaw = 0, jsGzip = 0, cssRaw = 0, cssGzip = 0;
+  for (const rel of refs) {
+    const buf = await readFile(path.join(uiDir, rel));
+    const gz = Bun.gzipSync(buf).byteLength;
+    if (rel.endsWith(".css")) {
+      cssRaw += buf.byteLength;
+      cssGzip += gz;
+    } else {
+      jsRaw += buf.byteLength;
+      jsGzip += gz;
+    }
+  }
+  const kb = (n: number) => `${(n / 1024).toFixed(1)} KB`;
+  const MAX_JS_RAW = 280 * 1024;
+  const MAX_JS_GZIP = 100 * 1024;
+  const MAX_CSS_RAW = 95 * 1024;
+  const MAX_CSS_GZIP = 22 * 1024;
+  console.log(`webui initial bundle: JS ${kb(jsRaw)} (gzip ${kb(jsGzip)}), CSS ${kb(cssRaw)} (gzip ${kb(cssGzip)})`);
+  if (jsRaw > MAX_JS_RAW || jsGzip > MAX_JS_GZIP || cssRaw > MAX_CSS_RAW || cssGzip > MAX_CSS_GZIP) {
+    throw new Error(
+      `webui initial bundle exceeded budget: JS ${kb(jsRaw)}/${kb(jsGzip)} gzip (limit ${kb(MAX_JS_RAW)}/${kb(MAX_JS_GZIP)}), ` +
+        `CSS ${kb(cssRaw)}/${kb(cssGzip)} gzip (limit ${kb(MAX_CSS_RAW)}/${kb(MAX_CSS_GZIP)})`,
+    );
+  }
+}
 await rm(out, { recursive: true, force: true });
 
 // 插件开了 erasableSyntaxOnly，去类型就是全部的转换。保留没用到的导入，和 verbatimModuleSyntax 下 tsc 的输出一致
