@@ -43,6 +43,8 @@ export interface PluginInfo {
   dir: string;
   state: PluginState;
   reason?: string;
+  client?: string;
+  replaces?: string[];
 }
 
 export interface HostOptions {
@@ -127,6 +129,8 @@ export class PluginHost {
   readonly #services = new Map<string, { impl: object | ((caller: Caller) => object); provider: Owner }>();
   /** 按调用方创建的服务实例：调用方作用域 → 服务名 → 实例 */
   readonly #perCaller = new WeakMap<Scope, Map<string, object>>();
+  /** Caller → 它背后的 Owner（核心服务内部经膜转发调用用，例如 jade@1.call） */
+  readonly #owners = new WeakMap<Caller, Owner>();
   readonly #core: Owner = { plugin: CORE_ID, scope: new Scope(CORE_ID) };
   /** 每个插件自己的密钥；进程级和会话级 ctx 共享同一个实例 */
   readonly #secrets: SecretsStore;
@@ -143,12 +147,13 @@ export class PluginHost {
     this.#faults = faults;
     this.#secrets = new SecretsStore(opts.home);
     for (const e of plan.entries) this.#status.set(e.source.dir, { state: e.state, ...(e.reason ? { reason: e.reason } : {}) });
-    // 核心自己的诊断服务：插件在激活阶段就能取（`/plugins` 用它）
+    // 核心自己的诊断服务：插件在激活阶段就能取（`/plugins`、jade/webui、jade/desktop 的 plugin/call 用它）
     this.#services.set(JADE_SERVICE, {
-      impl: {
-        plugins: () => this.status().map((p) => ({ ...p })),
+      impl: (caller: Caller): Jade => ({
+        plugins: () => this.status().map((p) => ({ ...p, ...(p.replaces ? { replaces: [...p.replaces] } : {}) })),
         services: () => [...this.#services].map(([service, e]) => ({ service, provider: e.provider.plugin })).sort((a, b) => a.service.localeCompare(b.service)),
-      } satisfies Jade,
+        call: (plugin, service, method, args = []) => this.#callPluginService(caller, plugin, service, method, args),
+      }),
       provider: this.#core,
     });
     // 核心自己装插件、升级自己用的代码，插件经服务用同一份，不 import 核心的模块（3.5）
@@ -231,7 +236,17 @@ export class PluginHost {
   status(): PluginInfo[] {
     const infos: PluginInfo[] = this.plan.entries.map((e) => {
       const s = this.#status.get(e.source.dir)!;
-      return { id: e.source.manifest.id, version: e.source.manifest.version, layer: e.source.layer, dir: e.source.dir, state: s.state, ...(s.reason ? { reason: s.reason } : {}) };
+      const m = e.source.manifest;
+      return {
+        id: m.id,
+        version: m.version,
+        layer: e.source.layer,
+        dir: e.source.dir,
+        state: s.state,
+        ...(s.reason ? { reason: s.reason } : {}),
+        ...(m.client ? { client: m.client } : {}),
+        ...(m.replaces?.length ? { replaces: [...m.replaces] } : {}),
+      };
     });
     for (const b of this.#broken) infos.push({ layer: b.layer, dir: b.dir, state: "broken", reason: b.error });
     return infos;
@@ -483,6 +498,7 @@ export class PluginHost {
         onDispose: (d) => caller.scope.add(d, provider),
         ...(caller.session !== undefined ? { session: caller.session } : {}),
       };
+      this.#owners.set(info, caller);
       try {
         instance = ambient.run(provider, () => impl(info));
       } catch (e) {
@@ -492,6 +508,35 @@ export class PluginHost {
       mine.set(name, instance);
     }
     return serviceHandle<T>(name, instance, provider, caller, isLive);
+  }
+
+  /**
+   * 经膜调用一个插件自己提供的服务（web.md 6.3）：
+   * - 项目层调用方不能调（防绕过 plugin.json 的依赖声明）；
+   * - 只放行 plugin 自己提供（provides）、正在激活、非核心、非项目层的服务；
+   * - 拒绝 Object.prototype 上的方法名；
+   * - 经 #handle 取服务句柄，调用照常过膜（作用域、隔离、错误归属）
+   */
+  async #callPluginService(caller: Caller, plugin: string, service: string, method: string, args: readonly unknown[]): Promise<unknown> {
+    const notFound = (msg: string) => Object.assign(new Error(msg), { name: "PluginCallNotFound" });
+    if (caller.layer === "project") throw notFound("project plugins cannot call other plugins' services");
+    const owner = this.#owners.get(caller);
+    if (!owner) throw notFound("unknown caller");
+    const entry = this.#services.get(service);
+    if (!entry) throw notFound(`service ${service} is not available`);
+    if (entry.provider === this.#core) throw notFound(`${service} is provided by jade itself and cannot be called via plugin/call`);
+    if (entry.provider.plugin !== plugin) throw notFound(`plugin ${plugin} does not provide ${service}`);
+    const active = this.#active.find((a) => a.owner === entry.provider);
+    if (!active) throw new ServiceUnavailable(service, plugin);
+    if (active.source.layer === "project") throw notFound(`project plugin ${plugin} cannot be called via plugin/call`);
+    if (!method || method === "__proto__" || Object.prototype.hasOwnProperty.call(Object.prototype, method)) {
+      throw notFound(`${service} has no method ${method}`);
+    }
+    const handle = this.#handle<Record<string, unknown>>(service, owner);
+    if (!handle) throw new ServiceUnavailable(service, plugin);
+    const fn = handle[method];
+    if (typeof fn !== "function") throw notFound(`${service} has no method ${method}`);
+    return await (fn as (...a: unknown[]) => unknown)(...args);
   }
 
   get #cwd(): string {

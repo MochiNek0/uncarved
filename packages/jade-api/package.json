@@ -39,6 +39,11 @@
       "bun": "./src/usage.ts",
       "types": "./dist/usage.d.ts",
       "import": "./dist/usage.js"
+    },
+    "./web": {
+      "bun": "./src/web.ts",
+      "types": "./dist/web.d.ts",
+      "import": "./dist/web.js"
     }
   },
   "files": [

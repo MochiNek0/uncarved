@@ -1,7 +1,7 @@
-// 定时任务页的"什么时候"和 cron 的换算（src/schedule.ts）
+// 定时任务页的"什么时候"和 cron 的换算（plugins/schedule/when.ts）
 
 import { expect, test } from "bun:test";
-import { defaultWhen, fromCron, onceAt, toCron, type When } from "../src/schedule.ts";
+import { defaultWhen, fromCron, onceAt, toCron, type When } from "../plugins/schedule/when.ts";
 
 const w = (p: Partial<When>): When => ({ ...defaultWhen(new Date(2026, 11, 17)), ...p });
 

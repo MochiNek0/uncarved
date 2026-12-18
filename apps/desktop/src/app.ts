@@ -8,10 +8,11 @@ import { batch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
-import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelLimit, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ScheduledTask, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
+import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelLimit, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
 import { metricsOf } from "./activity.ts";
 import { linkPath, panel } from "./panel.ts";
 import { prefs } from "./prefs.ts";
+import { slots } from "./slots.ts";
 import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, modelFields, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
 
 const m = messages(
@@ -416,10 +417,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /**
    * 窗口里有自己的按钮、菜单、设置页的命令：输入框的 / 列表里不列，打出来照样能用。
    * 侧栏和新会话（resume、clear）、模型选择（model）、权限模式（mode）、回复上的复制按钮（copy）、状态栏的花费（cost）、
-   * 设置里的建议开关（suggest）、电脑操作（computer）、搜索（search）、"插件"页（plugins）、侧栏的"定时任务"页（schedule）。
+   * 设置里的建议开关（suggest）、电脑操作（computer）、搜索（search）、"插件"页（plugins）；
+   * 插件页替代的命令（例如 jade/schedule 的 schedule）由插件的 page.commands 声明。
    * 这是外壳自己的界面，所以名单在外壳里；jade 的 commands/list 全部列出（2026-12-16 起，之前由 jade/desktop 去掉它们）
    */
-  const WINDOW_HAS = new Set(["resume", "clear", "model", "mode", "copy", "cost", "suggest", "computer", "search", "plugins", "schedule"]);
+  const WINDOW_HAS = new Set(["resume", "clear", "model", "mode", "copy", "cost", "suggest", "computer", "search", "plugins"]);
 
   /** 握手后：命令、补全的触发字符、插件的键、权限模式（取不到的就没有） */
   async function extras(ws: string, c: Connection, info: InitializeResult) {
@@ -430,10 +432,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       get<{ key: string }[]>("keys/list", info.services.keys),
       get<{ modes: { name: string; description: string }[] }>("mode/list", info.services.modes),
     ]);
+    const hidden = slots.hiddenCommands();
     update((a) => {
       const w = a.workspaces[ws];
       if (!w) return;
-      w.commands = Array.isArray(commands) ? commands.filter((c) => !WINDOW_HAS.has(c.name)) : undefined;
+      w.commands = Array.isArray(commands) ? commands.filter((c) => !WINDOW_HAS.has(c.name) && !hidden.has(c.name)) : undefined;
       w.completions = completions;
       w.keys = keys?.map((k) => k.key.toLowerCase());
       w.modes = modes?.modes;
@@ -1160,26 +1163,27 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const jadeUpdateStatus = (ws: string, channel: UpdateChannel = "stable") => request<UpdateStatus>(ws, "update/status", { channel });
   const jadeUpdateLog = (ws: string) => request<UpdateLog>(ws, "update/log", { lines: 80 });
 
-  // 侧栏"新会话"下面的"定时任务"页：任务是整个 JADE_HOME 的（全部文件夹），问设置用的那个 jade。出错时抛出原因，页面上显示
-  const showSchedules = () => setState("page", "schedules");
-  const scheduleList = () => request<{ tasks: ScheduledTask[] }>(settingsWs()!, "schedule/list").then((r) => r.tasks);
-  const createSchedule = (task: { prompt: string; cron: string; cwd: string; title?: string; recurring: boolean }) =>
-    request<{ task: ScheduledTask }>(settingsWs()!, "schedule/create", task).then((r) => r.task);
-  const editSchedule = (id: string, action: "update" | "pause" | "resume" | "delete", patch: { prompt?: string; cron?: string; title?: string; recurring?: boolean } = {}) =>
-    request<{ task?: ScheduledTask }>(settingsWs()!, "schedule/edit", { id, action, ...patch }).then((r) => r.task);
-  const previewSchedule = (cron: string) => request<{ next: string[] }>(settingsWs()!, "schedule/preview", { cron, count: 3 }).then((r) => r.next);
+  // 插件的浏览器一半：打开/关闭侧栏页、经 plugin/call 调用本插件的服务、在指定工作区发消息（docs/design/web.md 第 6 节）
+  const showPage = (id: string | undefined) => setState("page", id);
 
-  /** 立即运行：在任务的文件夹里开一个新会话，发出到点时会发的那条消息（不移动下一次） */
-  async function runSchedule(task: ScheduledTask) {
-    try {
-      const { text } = await request<{ text: string }>(settingsWs()!, "schedule/message", { id: task.id });
-      const ws = ensureWorkspace(task.cwd, false);
+  async function pluginCall<T = unknown>(plugin: string, service: string, method: string, args: readonly unknown[] = [], cwd?: string): Promise<T> {
+    const ws = cwd ? ensureWorkspace(cwd, false) : settingsWs();
+    if (!ws) throw new Error(m().notRunning);
+    const r = await request<{ result?: T }>(ws, "plugin/call", { plugin, service, method, args: [...args] });
+    return r.result as T;
+  }
+
+  /** 插件向会话发送消息：newSession 为 true（或给了 cwd 且未打开会话）时在该目录开新会话并发送，否则发到当前会话 */
+  async function sendIn(text: string, opts?: { cwd?: string; newSession?: boolean }): Promise<void> {
+    if (opts?.newSession || (!state.current && opts?.cwd)) {
+      const ws = opts?.cwd ? ensureWorkspace(opts.cwd, false) : (currentWs() ?? settingsWs());
+      if (!ws) throw new Error(m().notRunning);
       select(ws);
       const id = await newSession(ws);
       if (id) await request(ws, "session/submit", { session: id, text });
-    } catch (e) {
-      failed(e);
+      return;
     }
+    await submit(text);
   }
 
   /** 打开设置，page 是哪一页；不给时停在上次那页 */
@@ -1379,12 +1383,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     fetchModelList,
     openSettings,
     closeSettings,
-    showSchedules,
-    scheduleList,
-    createSchedule,
-    editSchedule,
-    previewSchedule,
-    runSchedule,
+    showPage,
+    pluginCall,
+    sendIn,
     showView,
     selectStep,
     setMode,

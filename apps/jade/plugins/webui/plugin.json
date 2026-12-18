@@ -4,6 +4,7 @@
   "api": "^1",
   "entry": "./index.ts",
   "provides": ["frontend@1", "ui@1"],
+  "optional": ["jade@1"],
   "frontend": { "name": "webui", "flag": "--web" },
   "config": {
     "port": {

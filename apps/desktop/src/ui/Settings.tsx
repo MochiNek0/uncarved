@@ -5,8 +5,9 @@
 
 import { createEffect, createSignal, For, type JSX, onCleanup, onMount, Show } from "solid-js";
 import type { App } from "../app.ts";
-import { messages } from "../i18n.ts";
+import { locale, messages } from "../i18n.ts";
 import { type FontSize, type Language, prefs, type Theme } from "../prefs.ts";
+import { resolveText, slots } from "../slots.ts";
 import type { SettingsPage } from "../store.ts";
 import type { Install } from "../protocol.ts";
 import { isNewer } from "../updates.ts";
@@ -15,6 +16,7 @@ import type { Release } from "../updates.ts";
 import { I } from "./icons.tsx";
 import { ModelsPage } from "./Models.tsx";
 import { PluginsPage } from "./Plugins.tsx";
+import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
 
 const m = messages(
   {
@@ -471,15 +473,49 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
   document.addEventListener("keydown", onKey);
   onCleanup(() => document.removeEventListener("keydown", onKey));
 
+  const pluginPages = () => slots.pages("settings");
+  const extraPages = () => {
+    const builtIn = new Set<string>(PAGES.map((p) => p.key));
+    return pluginPages().filter((p) => !builtIn.has(p.id));
+  };
+  const customPage = () => pluginPages().find((p) => p.id === page());
+  const allLanguages = () => {
+    const builtIn = new Set<string>(LANGUAGES.map((l) => l.key));
+    return [...LANGUAGES, ...slots.locales().filter((l) => !builtIn.has(l.key)).map((l) => ({ key: l.key as Language, label: () => l.label }))];
+  };
+  const allThemes = () => {
+    const builtIn = new Set<string>(THEMES.map((t) => t.key));
+    return [
+      ...THEMES,
+      ...slots
+        .themes()
+        .filter((t) => !builtIn.has(t.id))
+        .map((t) => ({ key: t.id as Theme, label: () => resolveText(t.label, locale()), icon: () => (t.scheme === "dark" ? <I.dark /> : <I.light />) })),
+    ];
+  };
+
   return (
     <div class="overlay" onMouseDown={(e) => e.target === e.currentTarget && close()}>
       <div class="settings" role="dialog" aria-label={m().settings}>
         <nav class="settings-nav">
           <div class="settings-title">{m().settings}</div>
           <For each={PAGES}>
+            {(p) => {
+              const override = () => pluginPages().find((x) => x.id === p.key);
+              return (
+                <button class={`nav-item ${page() === p.key ? "on" : ""}`} onClick={() => setPage(p.key)}>
+                  <Show when={override()?.icon} fallback={p.icon()}>
+                    {(ic) => <SlotIcon name={ic()} />}
+                  </Show>{" "}
+                  <span>{override() ? resolveText(override()!.title, locale()) : p.label()}</span>
+                </button>
+              );
+            }}
+          </For>
+          <For each={extraPages()}>
             {(p) => (
-              <button class={`nav-item ${page() === p.key ? "on" : ""}`} onClick={() => setPage(p.key)}>
-                {p.icon()} <span>{p.label()}</span>
+              <button class={`nav-item ${page() === p.id ? "on" : ""}`} onClick={() => setPage(p.id)}>
+                <SlotIcon name={p.icon} /> <span>{resolveText(p.title, locale())}</span>
               </button>
             )}
           </For>
@@ -488,6 +524,10 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
           <button class="icon-button settings-close" title={m().close} onClick={close}>
             <I.close />
           </button>
+          <Show
+            when={customPage()}
+            fallback={
+              <>
           <Show when={page() === "general"}>
             <h2>{m().general}</h2>
             <section class="set-section">
@@ -497,7 +537,7 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
               <div class="list-card">
                 <Row title={m().language}>
                   <div class="segmented">
-                    <For each={LANGUAGES}>
+                    <For each={allLanguages()}>
                       {(l) => (
                         <button class={prefs.language() === l.key ? "on" : ""} onClick={() => prefs.setLanguage(l.key)}>
                           {l.label()}
@@ -508,7 +548,7 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
                 </Row>
                 <Row title={m().theme}>
                   <div class="segmented">
-                    <For each={THEMES}>
+                    <For each={allThemes()}>
                       {(t) => (
                         <button class={prefs.theme() === t.key ? "on" : ""} onClick={() => prefs.setTheme(t.key)}>
                           {t.icon()} {t.label()}
@@ -612,6 +652,16 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
                 </section>
               )}
             </Show>
+          </Show>
+              </>
+            }
+          >
+            {(p) => (
+              <>
+                <h2>{resolveText(p().title, locale())}</h2>
+                <SlotMount plugin={p().plugin} key={p().id} render={(el) => p().render(el, createWebContext(props.app, p().plugin))} />
+              </>
+            )}
           </Show>
         </div>
       </div>

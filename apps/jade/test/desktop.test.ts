@@ -649,13 +649,18 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
-  test("schedule/* lists, creates, edits and previews the scheduled tasks /schedule keeps", async () => {
+  test("plugin/call invokes a plugin's own service through the membrane (schedule@1), and refuses other plugins' or core services", async () => {
     const d = await desktop([]);
     const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
-    expect(info.services.schedule).toBe(true);
-    expect(await d.call("schedule/list")).toEqual({ tasks: [] });
+    expect(info.services.pluginCall).toBe(true);
+    expect(info.services.schedule).toBeUndefined();
+    // 旧的 schedule/* 已从协议删掉
+    expect(await d.call("schedule/list")).toMatchObject({ error: { code: -32601 } });
 
-    const { task } = await d.call("schedule/create", { prompt: "summarize the commits", cron: "0 9 * * 1-5", cwd: d.cwd, title: "Commits" });
+    const callSched = (method: string, args: unknown[] = []) => d.call("plugin/call", { plugin: "jade/schedule", service: "schedule@1", method, args });
+    expect(await callSched("list")).toEqual({ result: [] });
+
+    const { result: task } = await callSched("create", [{ prompt: "summarize the commits", cron: "0 9 * * 1-5", cwd: d.cwd, title: "Commits" }]);
     expect(task).toMatchObject({ title: "Commits", prompt: "summarize the commits", cron: "0 9 * * 1-5", recurring: true, cwd: d.cwd, status: "active" });
     expect(Date.parse(task.next)).toBeGreaterThan(Date.now());
     // 不给出投递的去向
@@ -664,25 +669,32 @@ describe("jade --desktop", () => {
     const stored = JSON.parse(await readFile(path.join(d.home, "state", "schedules.json"), "utf8"));
     expect(stored.tasks.map((t: { id: string }) => t.id)).toEqual([task.id]);
 
-    expect((await d.call("schedule/edit", { id: task.id, action: "pause" })).task).toMatchObject({ status: "paused" });
-    expect((await d.call("schedule/edit", { id: task.id, action: "pause" })).task.next).toBeUndefined();
-    const edited = (await d.call("schedule/edit", { id: task.id, action: "update", cron: "30 8 * * *", recurring: false })).task;
+    expect((await callSched("edit", [task.id, "pause"])).result).toMatchObject({ status: "paused" });
+    expect((await callSched("edit", [task.id, "pause"])).result.next).toBeUndefined();
+    const edited = (await callSched("edit", [task.id, "update", { cron: "30 8 * * *", recurring: false }])).result;
     expect(edited).toMatchObject({ cron: "30 8 * * *", recurring: false, status: "paused" });
-    expect((await d.call("schedule/edit", { id: task.id, action: "resume" })).task.status).toBe("active");
-    expect((await d.call("schedule/message", { id: task.id })).text).toBe(`[Scheduled task "Commits" (${task.id})]\nsummarize the commits`);
+    expect((await callSched("edit", [task.id, "resume"])).result.status).toBe("active");
+    expect((await callSched("message", [task.id])).result).toBe(`[Scheduled task "Commits" (${task.id})]\nsummarize the commits`);
 
-    const { next } = await d.call("schedule/preview", { cron: "0 9 * * *", count: 2 });
+    const { result: next } = await callSched("preview", ["0 9 * * *", 2]);
     expect(next).toHaveLength(2);
     expect(new Date(next[0]).getHours()).toBe(9);
-    // 写错的 cron、没有的任务：1008 带原因
-    expect(await d.call("schedule/preview", { cron: "0 25 * * *" })).toMatchObject({ error: { code: 1008, message: expect.stringContaining("hour") } });
-    expect(await d.call("schedule/create", { prompt: "x", cron: "0 9 30 2 *", cwd: d.cwd })).toMatchObject({ error: { code: 1008, message: expect.stringContaining("never fires") } });
-    expect(await d.call("schedule/edit", { id: "nope", action: "pause" })).toMatchObject({ error: { code: 1008 } });
-    expect(await d.call("schedule/edit", { id: task.id, action: "explode" })).toMatchObject({ error: { code: -32602 } });
-    expect(await d.call("schedule/create", { cron: "0 9 * * *", cwd: d.cwd })).toMatchObject({ error: { code: -32602 } });
+    // 插件服务抛错：1007 带干净原因
+    expect(await callSched("preview", ["0 25 * * *"])).toMatchObject({ error: { code: 1007, message: expect.stringContaining("hour") } });
+    expect(await callSched("create", [{ prompt: "x", cron: "0 9 30 2 *", cwd: d.cwd }])).toMatchObject({ error: { code: 1007, message: expect.stringContaining("never fires") } });
+    expect(await callSched("edit", ["nope", "pause"])).toMatchObject({ error: { code: 1007 } });
+    expect(await callSched("edit", [task.id, "explode"])).toMatchObject({ error: { code: 1007 } });
 
-    expect(await d.call("schedule/edit", { id: task.id, action: "delete" })).toEqual({});
-    expect(await d.call("schedule/list")).toEqual({ tasks: [] });
+    // 安全边界：不能冒充调用别的插件的服务、核心服务或原型方法
+    expect(await d.call("plugin/call", { plugin: "jade/models", service: "schedule@1", method: "list" })).toMatchObject({ error: { code: -32601 } });
+    expect(await d.call("plugin/call", { plugin: "jade", service: "jade@1", method: "plugins" })).toMatchObject({ error: { code: -32601 } });
+    expect(await d.call("plugin/call", { plugin: "jade", service: "trust@1", method: "has", args: ["x"] })).toMatchObject({ error: { code: -32601 } });
+    expect(await callSched("toString")).toMatchObject({ error: { code: -32601 } });
+    expect(await callSched("__proto__")).toMatchObject({ error: { code: -32601 } });
+    expect(await d.call("plugin/call", { plugin: "jade/schedule", service: "schedule@1", method: "list", args: "nope" })).toMatchObject({ error: { code: -32602 } });
+
+    expect(await callSched("edit", [task.id, "delete"])).toEqual({});
+    expect(await callSched("list")).toEqual({ result: [] });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

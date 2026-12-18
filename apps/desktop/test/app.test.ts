@@ -10,6 +10,7 @@ import { createApp, type Storage } from "../src/app.ts";
 import { dayKey } from "../src/activity.ts";
 import type { Spawn } from "../src/jade.ts";
 import { PROTOCOL } from "../src/protocol.ts";
+import { slots } from "../src/slots.ts";
 import { isNote, keyOf, shownWorkspaces } from "../src/store.ts";
 
 const BIN = path.resolve(import.meta.dir, "../../jade/bin/jade.js");
@@ -542,28 +543,40 @@ test("the Plugins page lists every plugin, changes a plugin's settings and keeps
   expect(JSON.parse(await readFile(path.join(home, "state", "suggest.json"), "utf8")).enabled).toBe(true);
   expect(await app.setPlugin(ws, "jade/suggest", "nope", true)).toEqual({ error: "unknown setting nope" });
   expect(await app.runPlugin(ws, "jade/suggest", "x")).toMatchObject({ error: expect.stringContaining("no actions") });
-  // "/" 的列表里没有设置页、按钮替代了的命令
-  await until(() => app.state.workspaces[ws]!.commands, "the commands");
-  const names = app.state.workspaces[ws]!.commands!.map((c) => c.name);
-  for (const n of ["suggest", "computer", "search", "plugins", "copy", "cost", "schedule"]) expect(names).not.toContain(n);
+  // "/" 的列表里没有设置页、按钮替代了的命令；插件页声明替代的（schedule）在对应插件加载后也不列
+  const disposeSched = slots.addPage(
+    { id: "jade/schedule", layer: "bundled" },
+    { id: "schedules", title: "Scheduled tasks", commands: ["schedule"], render: () => {} },
+  );
+  try {
+    await until(() => app.state.workspaces[ws]!.commands, "the commands");
+    const names = app.state.workspaces[ws]!.commands!.map((c) => c.name);
+    for (const n of ["suggest", "computer", "search", "plugins", "copy", "cost"]) expect(names).not.toContain(n);
+    expect(slots.hiddenCommands().has("schedule")).toBe(true);
+  } finally {
+    disposeSched();
+  }
   app.shutdown();
 }, 60_000);
 
-test("the scheduled tasks page: tasks are made and changed through jade, and Run now sends the task in a new session in its folder", async () => {
+test("plugin/call and plugin pages: scheduled tasks work via jade/schedule's service and sendIn opens a new session in the task's folder", async () => {
   const { cwd, spawn } = await setup([{ say: "ran it" }]);
   const app = createApp(spawn, { client: { name: "test", version: "0" } });
   await app.addFolder(cwd);
   const ws = keyOf(cwd);
-  app.showSchedules();
+  app.showPage("schedules");
   expect(app.state.page).toBe("schedules");
-  expect(await app.scheduleList()).toEqual([]);
-  const task = await app.createSchedule({ title: "Daily", prompt: "check the build", cwd, cron: "0 9 * * *", recurring: true });
+  const callSched = <T>(method: string, args: unknown[] = []) => app.pluginCall<T>("jade/schedule", "schedule@1", method, args);
+  expect(await callSched<unknown[]>("list")).toEqual([]);
+  const task = await callSched<{ id: string; title: string; cwd: string; status: string }>("create", [{ title: "Daily", prompt: "check the build", cwd, cron: "0 9 * * *", recurring: true }]);
   expect(task).toMatchObject({ title: "Daily", cwd, status: "active" });
-  expect((await app.editSchedule(task.id, "pause"))?.status).toBe("paused");
-  expect(await app.previewSchedule("0 9 * * *")).toHaveLength(3);
-  expect(await app.previewSchedule("nope").then(String, (e: Error) => e.message)).toContain("cron needs 5 fields");
+  expect((await callSched<{ status: string }>("edit", [task.id, "pause"]))?.status).toBe("paused");
+  expect(await callSched<string[]>("preview", ["0 9 * * *", 3])).toHaveLength(3);
+  expect(await callSched("preview", ["nope"]).then(String, (e: Error) => e.message)).toContain("cron needs 5 fields");
 
-  await app.runSchedule(task);
+  // 立即运行：经 schedule@1.message 取文本，再由 sendIn 在任务目录开新会话发送
+  const text = await callSched<string>("message", [task.id]);
+  await app.sendIn(text, { cwd: task.cwd, newSession: true });
   // 去了任务的文件夹、新会话，页关掉
   expect(app.state.page).toBeUndefined();
   expect(app.state.selected).toBe(ws);
@@ -573,13 +586,13 @@ test("the scheduled tasks page: tasks are made and changed through jade, and Run
   const user = app.state.sessions[id]!.items.find((i) => i.kind === "user");
   expect(user).toMatchObject({ text: `[Scheduled task "Daily" (${task.id})]\ncheck the build` });
   // 立即运行不移动下一次、不改状态
-  expect((await app.scheduleList())[0]).toMatchObject({ status: "paused" });
+  expect((await callSched<{ status: string }[]>("list"))[0]).toMatchObject({ status: "paused" });
 
   // 选文件夹、回方块图时页关掉
-  app.showSchedules();
+  app.showPage("schedules");
   app.showOverview();
   expect(app.state.page).toBeUndefined();
-  expect(await app.editSchedule(task.id, "delete")).toBeUndefined();
+  expect(await callSched("edit", [task.id, "delete"])).toBeUndefined();
   app.shutdown();
 }, 60_000);
 

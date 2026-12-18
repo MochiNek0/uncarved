@@ -2,10 +2,13 @@
 // omitted 的块太大没发：只有标题字段，点开时由卡片去取完整的（item/details）
 
 import { createEffect, createMemo, createSignal, For, type JSX, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
+import type { App } from "../app.ts";
 import { type DiffRow, parsePatch, splitRows } from "../diff.ts";
 import { messages } from "../i18n.ts";
 import { highlight, langOf, renderMarkdown } from "../markdown.ts";
 import type { CardBlock, FileChange, Text } from "../protocol.ts";
+import { slots } from "../slots.ts";
+import { createWebContext, SlotMount } from "./Slots.tsx";
 import { Txt } from "./Txt.tsx";
 import { viewImage } from "./Viewer.tsx";
 
@@ -29,7 +32,7 @@ const is = <T extends CardBlock["type"]>(b: CardBlock, type: T): B<T> | false =>
 /**
  * full：item/details 取到的完整块（图片是原图）。点图片时先用缩略图打开看图，onMore 去取，取到了换成原图
  */
-export function Blocks(props: { blocks: readonly CardBlock[]; onMore?: () => void; full?: () => readonly CardBlock[] | undefined }) {
+export function Blocks(props: { app?: App; blocks: readonly CardBlock[]; onMore?: () => void; full?: () => readonly CardBlock[] | undefined }) {
   const view = (b: B<"image">) => {
     // 第几张图：完整的块里同一位置的那张就是它的原图
     const k = props.blocks.filter((x) => x.type === "image").indexOf(b);
@@ -42,12 +45,13 @@ export function Blocks(props: { blocks: readonly CardBlock[]; onMore?: () => voi
   };
   return (
     <div class="blocks">
-      <For each={props.blocks}>{(b) => <Block b={b} onMore={props.onMore} onImage={view} />}</For>
+      <For each={props.blocks}>{(b) => <Block {...(props.app ? { app: props.app } : {})} b={b} onMore={props.onMore} onImage={view} />}</For>
     </div>
   );
 }
 
-function Block(props: { b: CardBlock; onMore?: () => void; onImage: (b: B<"image">) => void }) {
+function Block(props: { app?: App; b: CardBlock; onMore?: () => void; onImage: (b: B<"image">) => void }) {
+  const custom = () => (props.app && !(props.b as { omitted?: boolean }).omitted ? slots.block(props.b.type) : undefined);
   return (
     <Switch fallback={<Show when={(props.b as { text?: Text }).text !== undefined}><div class="b-text"><Txt t={(props.b as { text?: Text }).text} /></div></Show>}>
       <Match when={(props.b as { omitted?: boolean }).omitted}>
@@ -74,6 +78,10 @@ function Block(props: { b: CardBlock; onMore?: () => void; onImage: (b: B<"image
       </Match>
       <Match when={is(props.b, "files")}>{(b) => <Files files={b().files} />}</Match>
       <Match when={is(props.b, "table")}>{(b) => <Table columns={b().columns} rows={b().rows} />}</Match>
+      {/* 外壳不认识的块类型先问插件的 block 插槽，都没有再退回 text（web.md 6.2） */}
+      <Match when={custom()}>
+        {(r) => <SlotMount class="b-plugin" plugin={r().plugin} key={props.b} render={(el) => r().render(el, props.b as unknown as Record<string, unknown>, createWebContext(props.app!, r().plugin))} />}
+      </Match>
     </Switch>
   );
 }

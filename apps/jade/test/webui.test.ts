@@ -174,4 +174,55 @@ describe("server", () => {
     expect(exit.$exit).toBe(3);
     expect(exit.stderr).toContain("started");
   });
+
+  test("plugin clients are listed by /api/plugins and served at /plugins/<id>/client.js; project plugins and escaping paths are refused", async () => {
+    const ui = await dir();
+    await writeFile(path.join(ui, "web.html"), "<!doctype html><p>jade</p>");
+    const bundledDir = await dir();
+    await writeFile(path.join(bundledDir, "client.js"), "export default function () {}");
+    await writeFile(path.join(bundledDir, "secret.ts"), "// server only");
+    const userDir = await dir();
+    await writeFile(path.join(userDir, "web.mjs"), "export default function () { return 1; }");
+    const projectDir = await dir();
+    await writeFile(path.join(projectDir, "client.js"), "export default function () { alert(1); }");
+    const escapeDir = await dir();
+    const outside = await dir();
+    await writeFile(path.join(outside, "evil.js"), "evil");
+
+    const server = await startWebServer({
+      ui,
+      port: 0,
+      api: fileApi,
+      jade: { command: process.execPath, args: [] },
+      plugins: [
+        { id: "jade/schedule", layer: "bundled", dir: bundledDir, client: "./client.js" },
+        { id: "acme/custom", layer: "user", dir: userDir, client: "./web.mjs", replaces: ["jade/schedule"] },
+        // 项目层（运行时就算误传也会被挡住）
+        { id: "repo/evil", layer: "project" as unknown as "user", dir: projectDir, client: "./client.js" },
+        // 越界路径
+        { id: "acme/escape", layer: "user", dir: escapeDir, client: "../outside/evil.js" },
+      ],
+    });
+    servers.push(server);
+    const base = `http://127.0.0.1:${server.port}`;
+    const auth = await fetch(server.url, { redirect: "manual" });
+    const cookie = auth.headers.get("set-cookie")!.split(";")[0]!;
+
+    const listed = (await (await post(base, "plugins", {}, { Cookie: cookie })).json()) as { result: { id: string; layer: string; url: string; replaces?: string[] }[] };
+    expect(listed.result).toEqual([
+      { id: "jade/schedule", layer: "bundled", url: "/plugins/jade/schedule/client.js" },
+      { id: "acme/custom", layer: "user", url: "/plugins/acme/custom/client.js", replaces: ["jade/schedule"] },
+    ]);
+
+    // 鉴权后可以取 client.js，但拿不到插件目录里别的文件，也拿不到项目层插件
+    expect((await fetch(`${base}/plugins/jade/schedule/client.js`)).status).toBe(401);
+    const js = await fetch(`${base}/plugins/jade/schedule/client.js`, { headers: { Cookie: cookie } });
+    expect(js.status).toBe(200);
+    expect(js.headers.get("content-type")).toContain("text/javascript");
+    expect(await js.text()).toContain("export default");
+    expect((await fetch(`${base}/plugins/acme/custom/client.js`, { headers: { Cookie: cookie } })).status).toBe(200);
+    expect((await fetch(`${base}/plugins/jade/schedule/secret.ts`, { headers: { Cookie: cookie } })).status).toBe(404);
+    expect((await fetch(`${base}/plugins/repo/evil/client.js`, { headers: { Cookie: cookie } })).status).toBe(404);
+    expect((await fetch(`${base}/plugins/acme/escape/client.js`, { headers: { Cookie: cookie } })).status).toBe(404);
+  });
 });

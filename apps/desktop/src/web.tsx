@@ -16,6 +16,7 @@ import type { Spawn } from "./jade.ts";
 import type { PanelHost } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { autoHideScrollbars } from "./scrollbars.ts";
+import { type ClientPluginDescriptor, loadClientPlugins } from "./slots.ts";
 import { tauriPanel } from "./tauri.ts";
 import { base64, type Files } from "./ui/Composer.tsx";
 import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
@@ -216,6 +217,10 @@ const host: Host = inShell
       openLink: openInBrowser,
       windowControls: false,
     };
+
+// 插件的浏览器一半在 Shell 起来之前加载（docs/design/web.md 6.1）：一个插件抛错只跳过它，界面照常
+const clientPlugins = await api<ClientPluginDescriptor[]>("plugins").catch(() => [] as ClientPluginDescriptor[]);
+await loadClientPlugins(clientPlugins);
 
 render(() => <Shell app={app} host={host} />, document.getElementById("root")!);
 

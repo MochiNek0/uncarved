@@ -1,5 +1,5 @@
 // 定时任务页的"什么时候"：常用的几种（每天、工作日、每周几、每小时、只一次）和 cron 互相换算，自定义的直接写 cron。
-// cron 是 jade/schedule 的五字段（分 时 日 月 星期，本机时区）；对不对、下几次是什么时候由 jade 的 schedule/preview 算
+// cron 是 jade/schedule 的五字段（分 时 日 月 星期，本机时区）；对不对、下几次是什么时候由 jade/schedule 的 schedule@1.preview 算
 
 export type Freq = "daily" | "weekdays" | "weekly" | "hourly" | "once" | "custom";
 

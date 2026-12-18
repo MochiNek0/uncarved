@@ -3843,6 +3843,21 @@ dl.meta dd {
   font-size: var(--text-xs);
 }
 
+/* 插件插槽挂载容器（docs/design/web.md 6.2） */
+.slot-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.slot-error {
+  padding: 12px 16px;
+  font-size: var(--text-sm);
+}
+.sidebar-section {
+  margin-top: 8px;
+}
+
 /* ---------- 动效：系统要求少动时不动 ---------- */
 
 @media (prefers-reduced-motion: reduce) {

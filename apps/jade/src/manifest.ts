@@ -112,6 +112,7 @@ export function parseManifest(raw: unknown): Manifest {
     }
     manifest.runtime = { command: r.command, ...(r.args ? { args: r.args as string[] } : {}) };
   }
+  if (m.client !== undefined) manifest.client = str("client");
 
   for (const k of ["provides", "requires", "optional"] as const) {
     const v = services(k);

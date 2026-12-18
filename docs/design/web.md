@@ -1,6 +1,6 @@
 # 设计：jade/webui —— 界面由 jade 自己提供，桌面版只是壳
 
-> 状态：草案（2026-12-18）。第 1、2 步（第 9 节）已做：`jade --web` 在浏览器里能用（`apps/jade/plugins/webui`、`apps/desktop/src/web.tsx`，`test/webui.test.ts`）；桌面版的窗口改为打开它（第 5 节，`src-tauri/src/lib.rs` 的 `web_start`、`src/main.tsx` 的启动页）。
+> 状态：草案（2026-12-18）。第 1、2、3 步（第 9 节）已做：`jade --web` 在浏览器里能用（`apps/jade/plugins/webui`、`apps/desktop/src/web.tsx`，`test/webui.test.ts`）；桌面版的窗口改为打开它（第 5 节，`src-tauri/src/lib.rs` 的 `web_start`、`src/main.tsx` 的启动页）；插件浏览器一半、7 类插槽（`@uncarved/jade-api/web`、`src/slots.ts`、`ui/Slots.tsx`）和 `plugin/call` 已就位，定时任务页迁成 `jade/schedule` 的 `client.ts`（`schedule/*` 和 `jade/desktop` 对 `schedule@1` 的依赖已删）。
 >
 > 相关：[desktop.md](./desktop.md)（现在的桌面协议，本设计沿用它）、[jade.md](./jade.md) 3.3–3.5（服务、前端、API 包）、[jade-log.md](./jade-log.md)"架构挡了路"。
 >
@@ -164,7 +164,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 1. **`jade --web` 在浏览器里能用。** `jade/webui`（4.1–4.4）、`web.tsx` 入口（4.5）。验证：`jade --web` 在浏览器里开工作区、开会话、对话、审批、看文件；没有令牌的请求被拒绝；`Host` 不对的请求被拒绝。
 2. **壳改为加载网址**（第 5 节）：运行时的 capability，HTML 预览服务、终端、更新留在壳里。验证：桌面版功能和现在一样；`jade_status`、`web_start` 这些命令对网页不可用。（已做，2026-12-18：开发模式实测窗口打开 jade 的页面、标题栏按钮、终端列表、预览、版本可用，`jade_status`、`web_start`、没放行的窗口命令被拒；结束 jade --web 后窗口回到启动页说原因，重新启动后命令照样可用；关窗口后不留 jade 进程。）
-3. **浏览器一半和插槽**（第 6 节）、`plugin/call`。验证：把定时任务页改写成 `jade/schedule` 的 `client`，删掉协议里的 `schedule/*` 和 `jade/desktop` 对 `schedule@1` 的依赖。
+3. **浏览器一半和插槽**（第 6 节）、`plugin/call`。验证：把定时任务页改写成 `jade/schedule` 的 `client`，删掉协议里的 `schedule/*` 和 `jade/desktop` 对 `schedule@1` 的依赖。（已做，2026-12-18：`Manifest.client`、`jade@1.plugins()` 返回 `client`/`replaces`、`jade@1.call` 经膜调用非项目层插件自己的服务；`jade/webui` 提供 `/api/plugins` 和 `/plugins/<id>/client.js`（拒绝项目层与越界路径）；`@uncarved/jade-api/web` 导出 7 类插槽契约，`apps/desktop/src/slots.ts` 实现优先级裁决、主题变量过滤与事务回滚，接入 `Shell`/`Settings`/`Panel`/`Blocks`/`prefs`/`i18n`；`jade/schedule` 的 `client.ts` + `when.ts` 由 `build-plugins.ts` 打成浏览器 ESM `client.js`，`jade/desktop` 去掉 `schedule/*` 与 `schedule@1` 依赖。）
 4. **界面的源码搬进 jade**（`apps/jade/webui/`），`apps/desktop` 只剩壳。
 5. **拆 services.ts**（第 7 节）。
 6. 模型页、设置页、插件页逐个迁成对应插件的 `client`，删掉剩下按功能开的协议方法。

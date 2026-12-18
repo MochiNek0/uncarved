@@ -450,7 +450,7 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
         {(i) => (
           <div class="msg user" data-id={i().id}>
             {/* 附件在上、文字气泡在下，都靠右，各自按内容宽：气泡不再被图片撑宽 */}
-            <Show when={i().card}>{(card) => <Blocks blocks={card()} onMore={() => props.app.details(props.s.id, i().id)} full={() => props.s.details[i().id]?.card} />}</Show>
+            <Show when={i().card}>{(card) => <Blocks app={props.app} blocks={card()} onMore={() => props.app.details(props.s.id, i().id)} full={() => props.s.details[i().id]?.card} />}</Show>
             <Show when={i().text}>
               <div class="bubble">{i().text}</div>
             </Show>
@@ -589,7 +589,7 @@ function ToolCard(props: { app: App; s: SessionState; item: Of<"tool">; row?: bo
               <Txt t={full()!.details} />
             </pre>
           </Show>
-          <Show when={card()}>{(c) => <Blocks blocks={c()} onMore={more} full={() => full()?.card} />}</Show>
+          <Show when={card()}>{(c) => <Blocks app={props.app} blocks={c()} onMore={more} full={() => full()?.card} />}</Show>
         </div>
       </Show>
     </div>
@@ -629,7 +629,7 @@ function EventCard(props: { app: App; s: SessionState; item: Of<"event">; row?: 
               <Txt t={full()!.details} />
             </pre>
           </Show>
-          <Show when={card()}>{(c) => <Blocks blocks={c()} onMore={() => props.app.details(props.s.id, props.item.id)} full={() => full()?.card} />}</Show>
+          <Show when={card()}>{(c) => <Blocks app={props.app} blocks={c()} onMore={() => props.app.details(props.s.id, props.item.id)} full={() => full()?.card} />}</Show>
         </div>
       </Show>
     </div>

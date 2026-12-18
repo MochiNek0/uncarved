@@ -4,13 +4,15 @@
 
 import { createEffect, createResource, For, type JSX, Match, on, Show, Switch } from "solid-js";
 import type { App } from "../app.ts";
-import { messages } from "../i18n.ts";
+import { locale, messages } from "../i18n.ts";
 import { DIFF, panel, type PanelHost, type Tab } from "../panel.ts";
 import { prefs } from "../prefs.ts";
+import { resolveText, slots } from "../slots.ts";
 import { FilePreview, FileTree } from "./Files.tsx";
 import { I } from "./icons.tsx";
 import { Menu } from "./Menu.tsx";
 import { Changes, parts } from "./Review.tsx";
+import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
 import { Terminal } from "./Terminal.tsx";
 
 const m = messages(
@@ -101,8 +103,25 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
     window.addEventListener("pointerup", up);
   };
 
-  const label = (t: Tab) => (t.kind === "files" ? m().files : t.kind === "file" ? parts(t.path).name : t.label);
-  const icon = (t: Tab) => (t.kind === "files" ? <I.folder size={14} /> : t.kind === "file" ? <I.file size={14} /> : <I.terminal size={14} />);
+  const openPluginPanel = (panelId: string) => {
+    const w = ws();
+    if (w) panel.openPlugin(w, panelId);
+  };
+  const label = (t: Tab) => {
+    if (t.kind === "files") return m().files;
+    if (t.kind === "file") return parts(t.path).name;
+    if (t.kind === "plugin") {
+      const k = slots.panel(t.panelId);
+      return k ? resolveText(k.title, locale()) : t.panelId;
+    }
+    return t.label;
+  };
+  const icon = (t: Tab) => {
+    if (t.kind === "files") return <I.folder size={14} />;
+    if (t.kind === "file") return <I.file size={14} />;
+    if (t.kind === "plugin") return <SlotIcon name={slots.panel(t.panelId)?.icon} size={14} />;
+    return <I.terminal size={14} />;
+  };
   /** loose：没固定的预览 tab，斜体，双击固定；exited：shell 退出了的终端，调暗 */
   const TabButton = (p: { id: string; icon: JSX.Element; label: string; title?: string; loose?: boolean; exited?: boolean; onClose: () => void }) => (
     <div
@@ -150,6 +169,17 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
                 <Show when={k() === 0 && shells()!.length > 1}>
                   <span class="hint">{m().defaultShell}</span>
                 </Show>
+              </button>
+            )}
+          </For>
+        </Show>
+        <Show when={slots.panels().length}>
+          <div class="menu-group">Plugins</div>
+          <For each={slots.panels()}>
+            {(kind) => (
+              <button class="menu-item" onClick={run(() => openPluginPanel(kind.id))}>
+                <SlotIcon name={kind.icon} size={15} />
+                <span>{resolveText(kind.title, locale())}</span>
               </button>
             )}
           </For>
@@ -236,6 +266,21 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
                   </button>
                 )}
               </Show>
+              <For each={slots.panels()}>
+                {(kind) => (
+                  <button class="panel-start-entry" onClick={() => openPluginPanel(kind.id)}>
+                    <span class="panel-start-icon">
+                      <SlotIcon name={kind.icon} size={24} />
+                    </span>
+                    <span class="panel-start-text">
+                      <span class="panel-start-title">{resolveText(kind.title, locale())}</span>
+                      <Show when={kind.description}>
+                        <span class="panel-start-desc">{resolveText(kind.description!, locale())}</span>
+                      </Show>
+                    </span>
+                  </button>
+                )}
+              </For>
             </div>
           </Show>
         </Show>
@@ -261,6 +306,9 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
                       {(f) => <FilePreview host={host()} cwd={cwd(t.ws)} path={f().path} line={f().line} jump={f().jump ?? 0} changed={panel.changed(t.ws)} shown={props.shown && t.ws === ws() && active() === t.id} openFile={props.openFile} toast={(msg) => a.toast(msg)} />}
                     </Match>
                     <Match when={t.kind === "term" && t}>{(term) => <Terminal host={host()} cwd={termCwd(term())} shell={term().shell} shown={t.ws === ws() && active() === t.id} onExit={(x) => panel.setExited(t.id, x)} />}</Match>
+                    <Match when={t.kind === "plugin" && slots.panel(t.panelId)}>
+                      {(kind) => <SlotMount class="slot-page" plugin={kind().plugin} key={t.id} render={(el) => kind().render(el, createWebContext(a, kind().plugin))} />}
+                    </Match>
                   </Switch>
                 </div>
               )}

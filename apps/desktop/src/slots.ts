@@ -1,0 +1,308 @@
+// 浏览器一侧的插槽注册表和插件加载器（docs/design/web.md 第 6 节）。
+// 纯状态 + 规则，不依赖 DOM：单元测试直接跑在 Bun 里。
+//
+// 优先级规则（6.2）：同一个 id（或 block.type、strings 的 locale+key）只留一个：
+// 用户层 > bundled；同层按 plugin.json 的 replaces；其余先登记的胜。
+// 撤销胜者时，排在后面的备选自动顶上。
+// 事务性（6.1）：插件的 export default function(web) 抛错时，撤销它已经登记的全部插槽，界面照常。
+
+import type {
+  WebAPI,
+  WebBlockRenderer,
+  WebDisposer,
+  WebPage,
+  WebPanelKind,
+  WebPlugin,
+  WebSidebarSection,
+  WebStrings,
+  WebText,
+  WebTheme,
+  WebToolbarAction,
+} from "@uncarved/jade-api/web";
+import { createRoot, createSignal } from "solid-js";
+
+export interface PluginMeta {
+  id: string;
+  layer: "bundled" | "user";
+  replaces?: readonly string[];
+}
+
+/** /api/plugins 返回的一项 */
+export interface ClientPluginDescriptor extends PluginMeta {
+  url: string;
+}
+
+export type Registered<T> = T & { readonly plugin: string; readonly layer: "bundled" | "user" };
+
+interface Entry<T> {
+  meta: PluginMeta;
+  item: T;
+  seq: number;
+}
+
+const LAYER_RANK: Record<"bundled" | "user", number> = { bundled: 0, user: 1 };
+
+/** candidate 能不能胜过 current */
+export function beats(candidate: PluginMeta, current: PluginMeta): boolean {
+  const rank = LAYER_RANK[candidate.layer] - LAYER_RANK[current.layer];
+  if (rank !== 0) return rank > 0;
+  const cReplaces = candidate.replaces?.includes(current.id) ?? false;
+  const curReplaces = current.replaces?.includes(candidate.id) ?? false;
+  return cReplaces && !curReplaces;
+}
+
+function resolveSingle<T>(entries: readonly Entry<T>[], keyOf: (item: T) => string): Entry<T>[] {
+  const winners = new Map<string, Entry<T>>();
+  const keys: string[] = [];
+  for (const e of entries) {
+    const k = keyOf(e.item);
+    const prev = winners.get(k);
+    if (!prev) {
+      winners.set(k, e);
+      keys.push(k);
+    } else if (beats(e.meta, prev.meta)) {
+      winners.set(k, e);
+    }
+  }
+  return keys.map((k) => winners.get(k)!);
+}
+
+const byOrder = <T extends { order?: number }>(list: Entry<T>[]): Registered<T>[] =>
+  [...list]
+    .sort((a, b) => (a.item.order ?? 0) - (b.item.order ?? 0) || a.seq - b.seq)
+    .map((e) => ({ ...e.item, plugin: e.meta.id, layer: e.meta.layer }));
+
+const CSS_VAR_NAME = /^--[a-z0-9-]+$/i;
+const BAD_CSS_VALUE = /[;{}]|url\s*\(|@import|expression\s*\(/i;
+
+/** 主题只收合法的 CSS 自定义属性（--*）和安全的值，防注入任意 CSS（web.md 6.2） */
+export function sanitizeThemeVars(vars: Readonly<Record<string, string>>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(vars)) {
+    if (!CSS_VAR_NAME.test(k) || typeof v !== "string") continue;
+    const trimmed = v.trim();
+    if (!trimmed || BAD_CSS_VALUE.test(trimmed)) continue;
+    out[k] = trimmed;
+  }
+  return out;
+}
+
+export function resolveText(text: WebText, loc: string): string {
+  return typeof text === "function" ? text(loc) : text;
+}
+
+export function createSlotRegistry() {
+  return createRoot(() => {
+    const [ver, setVer] = createSignal(0);
+    const bump = () => setVer((n) => n + 1);
+    let seq = 0;
+
+    const pages: Entry<WebPage>[] = [];
+    const sidebars: Entry<WebSidebarSection>[] = [];
+    const toolbars: Entry<WebToolbarAction>[] = [];
+    const panels: Entry<WebPanelKind>[] = [];
+    const blocks: Entry<WebBlockRenderer>[] = [];
+    const themes: Entry<WebTheme>[] = [];
+    const strings: Entry<WebStrings>[] = [];
+
+    function push<T>(list: Entry<T>[], meta: PluginMeta, item: T): WebDisposer {
+      const entry: Entry<T> = { meta, item, seq: ++seq };
+      list.push(entry);
+      bump();
+      let done = false;
+      return () => {
+        if (done) return;
+        done = true;
+        const i = list.indexOf(entry);
+        if (i !== -1) {
+          list.splice(i, 1);
+          bump();
+        }
+      };
+    }
+
+    const reqId = (id: unknown, kind: string) => {
+      if (typeof id !== "string" || !id.trim()) throw new Error(`${kind}: id must be a non-empty string`);
+    };
+
+    const registry = {
+      version: ver,
+      addPage(meta: PluginMeta, spec: WebPage): WebDisposer {
+        reqId(spec?.id, "page");
+        if (typeof spec.render !== "function") throw new Error(`page ${spec.id}: render must be a function`);
+        return push(pages, meta, { ...spec, where: spec.where ?? "sidebar" });
+      },
+      addSidebar(meta: PluginMeta, spec: WebSidebarSection): WebDisposer {
+        reqId(spec?.id, "sidebar");
+        if (typeof spec.render !== "function") throw new Error(`sidebar ${spec.id}: render must be a function`);
+        return push(sidebars, meta, spec);
+      },
+      addToolbar(meta: PluginMeta, spec: WebToolbarAction): WebDisposer {
+        reqId(spec?.id, "toolbar");
+        if (typeof spec.run !== "function") throw new Error(`toolbar ${spec.id}: run must be a function`);
+        return push(toolbars, meta, spec);
+      },
+      addPanel(meta: PluginMeta, spec: WebPanelKind): WebDisposer {
+        reqId(spec?.id, "panel");
+        if (typeof spec.render !== "function") throw new Error(`panel ${spec.id}: render must be a function`);
+        return push(panels, meta, spec);
+      },
+      addBlock(meta: PluginMeta, spec: WebBlockRenderer): WebDisposer {
+        reqId(spec?.type, "block");
+        if (typeof spec.render !== "function") throw new Error(`block ${spec.type}: render must be a function`);
+        return push(blocks, meta, spec);
+      },
+      addTheme(meta: PluginMeta, spec: WebTheme): WebDisposer {
+        reqId(spec?.id, "theme");
+        if (spec.scheme !== "light" && spec.scheme !== "dark") throw new Error(`theme ${spec.id}: scheme must be "light" or "dark"`);
+        if (!spec.vars || typeof spec.vars !== "object") throw new Error(`theme ${spec.id}: vars must be an object`);
+        return push(themes, meta, { ...spec, vars: sanitizeThemeVars(spec.vars) });
+      },
+      addStrings(meta: PluginMeta, spec: WebStrings): WebDisposer {
+        reqId(spec?.locale, "strings");
+        if (!spec.messages || typeof spec.messages !== "object") throw new Error(`strings ${spec.locale}: messages must be an object`);
+        return push(strings, meta, spec);
+      },
+
+      /** 全部胜出的页（可选按 sidebar / settings 筛） */
+      pages(where?: "sidebar" | "settings"): Registered<WebPage>[] {
+        ver();
+        const resolved = resolveSingle(pages, (p) => `${p.where ?? "sidebar"}:${p.id}`);
+        return byOrder(where ? resolved.filter((e) => (e.item.where ?? "sidebar") === where) : resolved);
+      },
+      page(id: string, where: "sidebar" | "settings" = "sidebar"): Registered<WebPage> | undefined {
+        return registry.pages(where).find((p) => p.id === id);
+      },
+      sidebars(): Registered<WebSidebarSection>[] {
+        ver();
+        return byOrder(resolveSingle(sidebars, (s) => s.id));
+      },
+      toolbar(): Registered<WebToolbarAction>[] {
+        ver();
+        return byOrder(resolveSingle(toolbars, (t) => t.id));
+      },
+      panels(): Registered<WebPanelKind>[] {
+        ver();
+        return byOrder(resolveSingle(panels, (p) => p.id));
+      },
+      panel(id: string): Registered<WebPanelKind> | undefined {
+        return registry.panels().find((p) => p.id === id);
+      },
+      block(type: string): Registered<WebBlockRenderer> | undefined {
+        ver();
+        const found = resolveSingle(blocks, (b) => b.type).find((e) => e.item.type === type);
+        return found ? { ...found.item, plugin: found.meta.id, layer: found.meta.layer } : undefined;
+      },
+      themes(): Registered<WebTheme>[] {
+        ver();
+        return resolveSingle(themes, (t) => t.id).map((e) => ({ ...e.item, plugin: e.meta.id, layer: e.meta.layer }));
+      },
+      theme(id: string): Registered<WebTheme> | undefined {
+        return registry.themes().find((t) => t.id === id);
+      },
+      /** 按 locale 查登记过的文案（高优先级插件的键胜） */
+      string(loc: string, key: string): string | undefined {
+        ver();
+        let winner: { meta: PluginMeta; value: string } | undefined;
+        for (const e of strings) {
+          if (e.item.locale !== loc) continue;
+          if (!Object.hasOwn(e.item.messages, key)) continue;
+          const value = e.item.messages[key];
+          if (typeof value !== "string") continue;
+          if (!winner || beats(e.meta, winner.meta)) winner = { meta: e.meta, value };
+        }
+        return winner?.value;
+      },
+      /** 插件新增的语言（带 label 的，用于设置里的语言选择） */
+      locales(): { key: string; label: string }[] {
+        ver();
+        const map = new Map<string, { meta: PluginMeta; label: string }>();
+        for (const e of strings) {
+          if (!e.item.label) continue;
+          const prev = map.get(e.item.locale);
+          if (!prev || beats(e.meta, prev.meta)) map.set(e.item.locale, { meta: e.meta, label: e.item.label });
+        }
+        return [...map.entries()].map(([key, { label }]) => ({ key, label }));
+      },
+      /** 已登记的页声明替代了的斜杠命令名 */
+      hiddenCommands(): Set<string> {
+        const out = new Set<string>();
+        for (const p of registry.pages()) {
+          for (const c of p.commands ?? []) out.add(c);
+        }
+        return out;
+      },
+      /** 以事务方式激活一个插件的浏览器入口；抛错时回滚它已登记的全部插槽 */
+      async activate(meta: PluginMeta, setup: WebPlugin): Promise<WebDisposer> {
+        const disposers: WebDisposer[] = [];
+        const track = (d: WebDisposer) => {
+          disposers.push(d);
+          return d;
+        };
+        const api: WebAPI = {
+          plugin: meta.id,
+          page: (spec) => track(registry.addPage(meta, spec)),
+          sidebar: (spec) => track(registry.addSidebar(meta, spec)),
+          toolbar: (spec) => track(registry.addToolbar(meta, spec)),
+          panel: (spec) => track(registry.addPanel(meta, spec)),
+          block: (spec) => track(registry.addBlock(meta, spec)),
+          theme: (spec) => track(registry.addTheme(meta, spec)),
+          strings: (spec) => track(registry.addStrings(meta, spec)),
+        };
+        try {
+          await setup(api);
+        } catch (e) {
+          for (const d of disposers.reverse()) d();
+          throw e;
+        }
+        return () => {
+          for (const d of disposers.reverse()) d();
+        };
+      },
+      /** 测试用：清空全部插槽 */
+      reset() {
+        pages.length = 0;
+        sidebars.length = 0;
+        toolbars.length = 0;
+        panels.length = 0;
+        blocks.length = 0;
+        themes.length = 0;
+        strings.length = 0;
+        bump();
+      },
+    };
+    return registry;
+  });
+}
+
+export type SlotRegistry = ReturnType<typeof createSlotRegistry>;
+
+/** 浏览器窗口全局唯一的插槽注册表 */
+export const slots = createSlotRegistry();
+
+/**
+ * 逐个加载 jade/webui 列出的插件浏览器模块（web.md 6.1）：
+ * 任何一个插件加载或执行抛错只跳过它（回滚它已经登记的插槽），界面照常。
+ */
+export async function loadClientPlugins(
+  list: readonly ClientPluginDescriptor[],
+  importer: (url: string) => Promise<{ default?: unknown }> = (url) => import(/* @vite-ignore */ url),
+  registry: SlotRegistry = slots,
+): Promise<{ loaded: string[]; failed: { id: string; error: string }[] }> {
+  const loaded: string[] = [];
+  const failed: { id: string; error: string }[] = [];
+  for (const p of list) {
+    if (p.layer !== "bundled" && p.layer !== "user") continue;
+    try {
+      const mod = await importer(p.url);
+      if (typeof mod?.default !== "function") throw new Error(`client module must default-export a function`);
+      await registry.activate(p, mod.default as WebPlugin);
+      loaded.push(p.id);
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e);
+      failed.push({ id: p.id, error });
+      console.warn(`jade: browser client for plugin ${p.id} failed to load: ${error}`);
+    }
+  }
+  return { loaded, failed };
+}

@@ -8,9 +8,9 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { fileURLToPath } from "node:url";
-import { definePlugin, type Frontend, type UI } from "@uncarved/jade-api";
+import { definePlugin, type Frontend, type Jade, type PluginStatus, type UI } from "@uncarved/jade-api";
 import { readImage } from "./files.ts";
-import { fileApi, startWebServer } from "./server.ts";
+import { type ClientPlugin, fileApi, startWebServer } from "./server.ts";
 
 const USAGE = `usage: jade --web [--port <n>] [--no-open] [folder]
 
@@ -110,9 +110,15 @@ export default definePlugin({
           process.stderr.write("jade: cannot tell how this jade was started\n");
           return 1;
         }
+        const jade = ctx.service<Jade>("jade@1");
+        // 项目层的插件不加载 client（web.md 6.1、W7）；--safe 时宿主只激活 bundled，自然也只有它们的 client
+        const plugins: ClientPlugin[] = (jade?.plugins() ?? [])
+          .filter((p): p is PluginStatus & { id: string; client: string; layer: "bundled" | "user" } => p.state === "active" && typeof p.id === "string" && typeof p.client === "string" && (p.layer === "bundled" || p.layer === "user"))
+          .map((p) => ({ id: p.id, layer: p.layer, dir: p.dir, client: p.client, ...(p.replaces?.length ? { replaces: p.replaces } : {}) }));
         const server = await startWebServer({
           ui: uiDir,
           port,
+          plugins,
           jade: { command: process.execPath, args: [...process.execArgv, entry] },
           api: {
             ...fileApi,

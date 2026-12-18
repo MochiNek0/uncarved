@@ -180,11 +180,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `plugins/list` | `{}` | `{ plugins: [{ id?, version?, layer, dir, state, reason?, settings?: { title, description?, fields, actions, error? } }] }` | 设置里的"插件"页：`jade@1` 的每个插件和状态；用 `settings@1` 登记了设置的带上它现在的字段（`SettingField`：toggle、choice、text（secret 的不给值，只说 saved）、action、note）。`initialize` 的 `services.plugins` |
 | `plugins/set` | `{ plugin, key, value: boolean \| string }` | `{ message?, fields }` | 改一项，回插件的新字段；插件拒绝时 1007 带原因，什么都不改 |
 | `plugins/run` | `{ plugin, key }` | `{ message?, fields }` | 按一个 action；进度经 `plugins/progress { plugin, key, line }` 通知。失败 1007 |
-| `schedule/list` | `{}` | `{ tasks: ScheduledTask[] }` | 窗口的定时任务页：`schedule@1` 的全部任务（全部目录的，`id`、`title`、`prompt`、`cron`、`recurring`、`cwd`、`status`、`next?`、`lastRun?`、`createdAt`、`updatedAt`），和 `/schedule` 是同一份。`initialize` 的 `services.schedule`；没有 jade/schedule 时 `-32601` |
-| `schedule/create` | `{ prompt, cron, cwd, title?, recurring? }` | `{ task }` | 新建；cron 写错、永远不触发时 1008 |
-| `schedule/edit` | `{ id, action: "update" \| "pause" \| "resume" \| "delete", prompt?, cron?, title?, recurring? }` | `{ task? }` | 改、暂停、恢复、删除（删除时没有 `task`）；没有这个任务、cron 写错时 1008 |
-| `schedule/preview` | `{ cron, count? }` | `{ next: string[] }` | cron 从现在起的下几次（ISO，默认 3 次，最多 10）；写错时 1008 带原因，编辑时显示在 cron 下面 |
-| `schedule/message` | `{ id }` | `{ text }` | "立即运行"发的消息，和到点时发的一样；外壳在任务的文件夹里开新会话发出去，不移动下一次 |
+| `plugin/call` | `{ plugin, service, method, args? }` | `{ result? }` | 插件的浏览器一半调用自己提供的服务（[web.md](./web.md) 6.3）：经 `jade@1.call` 过膜调用，只放行 `plugin` 自己提供且非项目层的服务，核心服务和原型方法不放行（不存在/不放行 `-32601`，插件服务抛错 1007）。`initialize` 的 `services.pluginCall`。定时任务页已改为 `jade/schedule` 的 `client` 经此调用 `schedule@1`，原 `schedule/*` 删去 |
 | `model/forget` | `{ id }` | `{}` | `deleteService`：连同密钥删掉；正在用的不能删（1006） |
 | `model/fetch` | `{ service: { id?, kind, baseURL?, apiKey? } }` | `{ models: string[], limits?: { [name]: { contextWindow?, maxTokens? } } }` | `listService`（没有时 `fetchModelList`）：问服务要模型列表，密钥不给时用 `id` 那个服务的。`limits` 是服务在列表里写了的上下文窗口、输出上限（例如 OpenRouter 的 `context_length`、vLLM 的 `max_model_len`）；没有内置的模型表，服务不写就没有。外壳 Update list 时把它们填进新加的和空着的格子，Apply 之前能改。取不到回 1006 |
 | `mode/list` | `{ session }` | `{ current, modes: [{ name, description }] }` | `modes@1`；没有这个服务时 `-32601` |
@@ -285,8 +281,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | 1004 | 带不了图片：模型看不了图，或者这一行是命令 |
 | 1005 | 没有这一轮，或这一轮没有这个文件的改动（`turn/diff`） |
 | 1006 | 换模型、改服务失败（`model/choose`：没保存这个模型、思考强度不对；`model/save`、`model/forget`、`model/fetch`：内容不对、在用、取不到列表） |
-| 1007 | 插件的设置改不了（`plugins/set`、`plugins/run`：插件拒绝或失败） |
-| 1008 | 定时任务改不了（`schedule/*`：cron 写错、没有这个任务、存储的锁拿不到） |
+| 1007 | 插件拒绝或失败（`plugins/set`、`plugins/run`、`plugin/call`） |
 
 `message` 是给人看的，外壳可以直接显示。经过膜的 `PluginError` 取 `cause` 的消息（同 `tui/frontend.ts` 的 `errorText`）。
 

@@ -20,8 +20,10 @@ import { narrow, prefs } from "../prefs.ts";
 import { DIFF, panel, panelLayout, type PanelHost } from "../panel.ts";
 import { Settings } from "./Settings.tsx";
 import { Overview } from "./Overview.tsx";
-import { Schedules } from "./Schedules.tsx";
 import { Setup } from "./Setup.tsx";
+import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
+import { resolveText, slots } from "../slots.ts";
+import { locale } from "../i18n.ts";
 import { Jobs } from "./Toolbar.tsx";
 import { Menu } from "./Menu.tsx";
 import { Trace } from "./Trace.tsx";
@@ -61,7 +63,6 @@ const m = messages(
     loadingSessions: "Loading sessions",
     moreFolders: "Show more folders",
     settings: "Settings",
-    schedules: "Scheduled tasks",
     dragResize: "Drag to resize",
     phaseAttention: "Open · waiting for your answer",
     phaseBusy: "Open · working",
@@ -115,7 +116,6 @@ const m = messages(
     loadingSessions: "正在加载会话",
     moreFolders: "显示更多文件夹",
     settings: "设置",
-    schedules: "定时任务",
     dragResize: "拖动调整宽度",
     phaseAttention: "已打开 · 等你回答",
     phaseBusy: "已打开 · 运行中",
@@ -332,16 +332,10 @@ export function Shell(props: { app: App; host: Host }) {
         </div>
         <div class="work-body">
           <main>
-            {/* 窗口自己的页（定时任务）盖住会话和空白页 */}
+            {/* 插件注册的侧栏页（例如 jade/schedule 的定时任务页）盖住会话和空白页 */}
             <Show
-              when={st.page !== "schedules"}
+              when={st.page ? slots.page(st.page, "sidebar") : undefined}
               fallback={
-                <>
-                  <TopBar side={side} changes={changes} />
-                  <Schedules app={a} />
-                </>
-              }
-            >
             <Show
               when={session()}
               fallback={
@@ -382,6 +376,14 @@ export function Shell(props: { app: App; host: Host }) {
                 </>
               )}
             </Show>
+              }
+            >
+              {(p) => (
+                <>
+                  <TopBar side={side} changes={changes} />
+                  <SlotMount class="slot-page" plugin={p().plugin} key={p().id} render={(el) => p().render(el, createWebContext(a, p().plugin))} />
+                </>
+              )}
             </Show>
             <StatusBar app={a} />
           </main>
@@ -475,6 +477,37 @@ function ChangesToggle(props: { changes: Side }) {
   );
 }
 
+/** 会话标题栏上插件注册的工具栏按钮（toolbar 插槽） */
+function ToolbarButtons(props: { app: App }) {
+  return (
+    <For each={slots.toolbar()}>
+      {(act) => {
+        const ctx = createWebContext(props.app, act.plugin);
+        const visible = () => {
+          if (!act.when) return true;
+          try {
+            return act.when(ctx);
+          } catch {
+            return false;
+          }
+        };
+        const run = () => {
+          Promise.resolve()
+            .then(() => act.run(ctx))
+            .catch((e: unknown) => props.app.toast(e instanceof Error ? e.message : String(e)));
+        };
+        return (
+          <Show when={visible()}>
+            <button class="icon-button" title={resolveText(act.title, locale())} aria-label={resolveText(act.title, locale())} onClick={run}>
+              <SlotIcon name={act.icon} size={16} />
+            </button>
+          </Show>
+        );
+      }}
+    </For>
+  );
+}
+
 /** 复制会话 ID（jade --resume <ID>、找日志时用）：按钮变成对勾一会儿 */
 function CopyId(props: { id: string }) {
   const [copied, setCopied] = createSignal(false);
@@ -532,6 +565,7 @@ function Header(props: { app: App; s: SessionState; side: Side; changes: Side })
             <CopyId id={props.s.id} />
             <Views app={props.app} s={props.s} />
             <span class="spacer" data-tauri-drag-region />
+            <ToolbarButtons app={props.app} />
             <ChangesToggle changes={props.changes} />
           </>
         }
@@ -678,10 +712,14 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
       <button class="new-session" onClick={fresh}>
         <I.newSession /> {m().newSession}
       </button>
-      {/* 窗口自己的页：在新会话下面、文件夹上面 */}
-      <button class={`nav-item side-nav ${st.page === "schedules" ? "on" : ""}`} onClick={() => props.app.showSchedules()}>
-        <I.schedule /> <span>{m().schedules}</span>
-      </button>
+      {/* 插件注册的侧栏页（例如 jade/schedule 的定时任务页）：在新会话下面、文件夹上面 */}
+      <For each={slots.pages("sidebar")}>
+        {(p) => (
+          <button class={`nav-item side-nav ${st.page === p.id ? "on" : ""}`} onClick={() => props.app.showPage(p.id)}>
+            <SlotIcon name={p.icon} /> <span>{resolveText(p.title, locale())}</span>
+          </button>
+        )}
+      </For>
       <div class="sidebar-head">
         <span class="name">{m().workspaces}</span>
         <button class="icon-button" onClick={props.choose} title={m().addFolder}>
@@ -701,6 +739,19 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
             {m().moreFolders}
           </button>
         </Show>
+        {/* 插件注册的侧栏分节（sidebar 插槽） */}
+        <For each={slots.sidebars()}>
+          {(sec) => (
+            <div class="sidebar-section">
+              <Show when={sec.title}>
+                <div class="sidebar-head">
+                  <span class="name">{resolveText(sec.title!, locale())}</span>
+                </div>
+              </Show>
+              <SlotMount plugin={sec.plugin} key={sec.id} render={(el) => sec.render(el, createWebContext(props.app, sec.plugin))} />
+            </div>
+          )}
+        </For>
       </div>
       <div class="sidebar-foot">
         <button class="nav-item" onClick={props.openSettings}>

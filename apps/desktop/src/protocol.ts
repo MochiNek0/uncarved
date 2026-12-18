@@ -2,10 +2,10 @@
 // Text、卡片的块、FileChange 直接用 jade-api 的类型；Item 照 jade/desktop 的 items.ts 写一份（它不在 jade-api 里）。
 
 import type { AutoUpdateResult, Install, StatusSegment, Text, UpdateChannel, UpdateLog, UpdateStatus } from "@uncarved/jade-api";
-import type { CardBlock, FileChange, ModelPrice, PriceRule, ScheduledTask, SessionSummary, SettingField } from "@uncarved/jade-api/services";
+import type { CardBlock, FileChange, ModelPrice, PriceRule, SessionSummary, SettingField } from "@uncarved/jade-api/services";
 import type { Usage } from "uncarved";
 
-export type { AutoUpdateResult, CardBlock, FileChange, Install, ModelPrice, PriceRule, ScheduledTask, SessionSummary, SettingField, StatusSegment, Text, UpdateChannel, UpdateLog, UpdateStatus, Usage };
+export type { AutoUpdateResult, CardBlock, FileChange, Install, ModelPrice, PriceRule, SessionSummary, SettingField, StatusSegment, Text, UpdateChannel, UpdateLog, UpdateStatus, Usage };
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
 
@@ -36,7 +36,7 @@ export interface InitializeResult {
   branch?: string;
   model?: ModelInfo;
   mode?: string;
-  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; modes: boolean; undo?: boolean; delete?: boolean; rename?: boolean; models?: boolean; activity?: boolean; plugins?: boolean; update?: boolean; schedule?: boolean };
+  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; modes: boolean; undo?: boolean; delete?: boolean; rename?: boolean; models?: boolean; activity?: boolean; plugins?: boolean; update?: boolean; pluginCall?: boolean };
 }
 
 /** update/check：当前 Jade、安装方式和手动查到的新版本 */

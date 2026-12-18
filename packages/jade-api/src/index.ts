@@ -20,6 +20,8 @@ export interface Manifest {
   entry?: string;
   /** 进程外插件的启动方式（第 6 节），和 entry 二选一 */
   runtime?: { command: string; args?: string[] };
+  /** 浏览器里跑的 ES 模块（相对插件目录），由 jade/webui 加载（web.md 第 6 节）；项目层插件不加载 */
+  client?: string;
   /** 提供的服务，形如 "commands@1" */
   provides?: string[];
   /** 必需的服务：缺任何一项就不激活 */
@@ -415,6 +417,11 @@ export interface Jade {
   plugins(): PluginStatus[];
   /** 服务名 → 提供者 id（含核心自己的 jade@1） */
   services(): { service: string; provider: string }[];
+  /**
+   * 经膜调用一个插件自己提供的服务（web.md 6.3 的 `plugin/call`）。
+   * 只放行 `plugin` 自己提供（`provides`）且非项目层的服务，核心服务不放行，项目层调用方不放行
+   */
+  call?(plugin: string, service: string, method: string, args?: readonly unknown[]): Promise<unknown>;
 }
 
 /** 一个插件在这次启动里的状态（和 PluginState 一致，这里不 import 宿主） */
@@ -425,6 +432,10 @@ export interface PluginStatus {
   dir: string;
   state: "active" | "disabled" | "duplicate" | "incompatible" | "replaced" | "conflict" | "skipped" | "broken" | "failed" | "untrusted" | "quarantined";
   reason?: string;
+  /** 清单里声明的浏览器模块（相对插件目录） */
+  client?: string;
+  /** 清单里声明代替的插件 id（浏览器插槽同层裁决用） */
+  replaces?: string[];
 }
 
 /**

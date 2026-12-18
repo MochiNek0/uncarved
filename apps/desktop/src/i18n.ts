@@ -4,8 +4,9 @@
 
 import { createEffect, createRoot } from "solid-js";
 import { prefs } from "./prefs.ts";
+import { slots } from "./slots.ts";
 
-export type Locale = "en" | "zh";
+export type Locale = "en" | "zh" | (string & {});
 
 /** 系统语言：中文（含繁体）用中文，别的都用英文 */
 export function systemLocale(): Locale {
@@ -21,19 +22,31 @@ export function locale(): Locale {
 
 /** 日期、数字交给 Intl 时用的 BCP 47 名字 */
 export function intlLocale(): string {
-  return locale() === "zh" ? "zh-CN" : "en-US";
+  const l = locale();
+  return l === "zh" ? "zh-CN" : l === "en" ? "en-US" : l;
 }
 
 type Msg = string | ((...args: never[]) => string);
 
-/** 一组界面文字：en 是样子，zh 的键和参数都要和它一样 */
+/** 一组界面文字：en 是样子，zh 的键和参数都要和它一样；插件经 strings 插槽登记的同名字符串优先 */
 export function messages<T extends Record<string, Msg>>(en: T, zh: NoInfer<T>): () => T {
-  return () => (locale() === "zh" ? zh : en);
+  return () => {
+    const loc = locale();
+    const base = loc === "zh" ? zh : en;
+    const out: Record<string, Msg> = { ...base };
+    for (const key of Object.keys(base)) {
+      if (typeof base[key] === "string") {
+        const override = slots.string(loc, key);
+        if (override !== undefined) out[key] = override;
+      }
+    }
+    return out as T;
+  };
 }
 
 createRoot(() => {
   createEffect(() => {
     const root = globalThis.document?.documentElement;
-    if (root) root.lang = locale() === "zh" ? "zh-CN" : "en";
+    if (root) root.lang = intlLocale();
   });
 });

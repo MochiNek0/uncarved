@@ -3,12 +3,13 @@
 
 import { createEffect, createRoot, createSignal } from "solid-js";
 import type { UpdateChannel } from "@uncarved/jade-api";
+import { slots } from "./slots.ts";
 import { DEFAULT_CHANNEL } from "./updates.ts";
 
-export type Theme = "system" | "light" | "dark";
+export type Theme = "system" | "light" | "dark" | (string & {});
 export type FontSize = "small" | "default" | "large";
-/** 界面语言：跟系统，或者定死一种（i18n.ts） */
-export type Language = "system" | "en" | "zh";
+/** 界面语言：跟系统，或者定死一种（i18n.ts，也可以是插件新增的语言） */
+export type Language = "system" | "en" | "zh" | (string & {});
 
 const KEY = "jade.prefs";
 const FONT_PX: Record<FontSize, number> = { small: 13, default: 14, large: 15.5 };
@@ -61,12 +62,28 @@ export const prefs = createRoot(() => {
       // 存不下也照常用
     }
   };
+  /** 上一次插件主题写到 :root 上的变量名，切走时清掉 */
+  let appliedVars: string[] = [];
   createEffect(() => {
     const root = globalThis.document?.documentElement;
     if (!root) return;
     const s = saved();
+    for (const k of appliedVars) root.style.removeProperty(k);
+    appliedVars = [];
     if (s.theme === "system") delete root.dataset.theme;
-    else root.dataset.theme = s.theme;
+    else if (s.theme === "light" || s.theme === "dark") root.dataset.theme = s.theme;
+    else {
+      const custom = slots.theme(s.theme);
+      if (custom) {
+        root.dataset.theme = custom.scheme;
+        for (const [k, v] of Object.entries(custom.vars)) {
+          root.style.setProperty(k, v);
+          appliedVars.push(k);
+        }
+      } else {
+        delete root.dataset.theme;
+      }
+    }
     root.style.setProperty("--font-size", `${FONT_PX[s.fontSize] ?? 14}px`);
   });
   return {

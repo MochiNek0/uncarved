@@ -10,7 +10,7 @@
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import path from "node:path";
@@ -48,6 +48,15 @@ export interface Api {
   [method: string]: (params: Record<string, unknown>) => Promise<unknown> | unknown;
 }
 
+/** 带浏览器一半（plugin.json 的 "client"）的已激活插件（不含项目层，web.md 6.1） */
+export interface ClientPlugin {
+  id: string;
+  layer: "bundled" | "user";
+  dir: string;
+  client: string;
+  replaces?: readonly string[];
+}
+
 export interface WebServerOptions {
   /** 界面的构建产物所在的目录（有 web.html） */
   ui: string;
@@ -55,6 +64,8 @@ export interface WebServerOptions {
   api: Api;
   /** 起一个 jade --desktop 的命令（node 和参数） */
   jade: { command: string; args: string[] };
+  /** 要提供给页面的插件浏览器模块（/plugins/<id>/client.js） */
+  plugins?: readonly ClientPlugin[];
   port: number;
 }
 
@@ -204,8 +215,40 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   let port = 0;
   const hosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
   const uiRoot = path.resolve(o.ui);
+  // 只放行 bundled 和 user 的插件，且 client 路径不能出插件目录（web.md 6.1、W7）
+  const pluginEntries: { id: string; layer: "bundled" | "user"; dir: string; file: string; url: string; replaces?: readonly string[] }[] = [];
+  const pluginByUrl = new Map<string, (typeof pluginEntries)[number]>();
+  for (const p of o.plugins ?? []) {
+    if (p.layer !== "bundled" && p.layer !== "user") continue;
+    const dir = path.resolve(p.dir);
+    const file = path.resolve(dir, p.client);
+    const rel = path.relative(dir, file);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    const url = `/plugins/${p.id}/client.js`;
+    const entry = { id: p.id, layer: p.layer, dir, file, url, ...(p.replaces?.length ? { replaces: [...p.replaces] } : {}) };
+    pluginEntries.push(entry);
+    pluginByUrl.set(url, entry);
+  }
+  const api: Api = {
+    plugins: () => pluginEntries.map(({ id, layer, url, replaces }) => ({ id, layer, url, ...(replaces ? { replaces } : {}) })),
+    ...o.api,
+  };
 
   const authed = (req: IncomingMessage) => same(cookieOf(req), token);
+
+  async function servePluginClient(res: ServerResponse, pathname: string): Promise<void> {
+    const entry = pluginByUrl.get(pathname);
+    if (!entry) return send(res, 404, "not found");
+    // 解开符号链接后再检查是否仍在插件目录内
+    const [realDir, realFile] = await Promise.all([realpath(entry.dir).catch(() => undefined), realpath(entry.file).catch(() => undefined)]);
+    if (!realDir || !realFile) return send(res, 404, "not found");
+    const rel = path.relative(realDir, realFile);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return send(res, 404, "not found");
+    const ok = await stat(realFile).then((s) => s.isFile(), () => false);
+    if (!ok) return send(res, 404, "not found");
+    res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(await readFile(realFile));
+  }
 
   async function serveStatic(res: ServerResponse, pathname: string): Promise<void> {
     const rel = pathname === "/" ? "web.html" : decodeURIComponent(pathname).replace(/^\/+/, "");
@@ -239,7 +282,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       if (req.method !== "POST") return send(res, 405, "POST only");
       if (!(req.headers["content-type"] ?? "").startsWith("application/json")) return send(res, 415, "application/json only");
       const name = url.pathname.slice(5);
-      const fn = Object.hasOwn(o.api, name) ? o.api[name] : undefined;
+      const fn = Object.hasOwn(api, name) ? api[name] : undefined;
       if (!fn) return send(res, 404, `no method ${name}`);
       let result: unknown;
       try {
@@ -258,6 +301,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       return send(res, 200, JSON.stringify({ result: result ?? null }), "application/json; charset=utf-8");
     }
     if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, "GET only");
+    if (url.pathname.startsWith("/plugins/")) return servePluginClient(res, url.pathname);
     return serveStatic(res, url.pathname);
   }
 

@@ -1,0 +1,141 @@
+// 浏览器一侧的插槽契约（web@1，docs/design/web.md 6.2）。
+// 只有类型，没有运行时代码：插件的浏览器一半（plugin.json 的 "client"）只 `import type` 用，
+// 入口导出 `export default function (web: WebAPI) { ... }`。
+//
+// 规则：
+// - render 收到的是一个 DOM 元素，插件用什么框架都行；返回一个清理函数。
+// - 审批、ask_user 的问题、插件清单变化这些对话框由界面自己画，不开插槽。
+// - single / 优先级：同一个 id（或 block.type）只留一个，用户层 > bundled，同层按 plugin.json 的 replaces，否则先登记的胜。
+
+/** 清理函数，卸载或撤销时调用 */
+export type WebCleanup = void | (() => void);
+
+/** 撤销一次插槽登记 */
+export type WebDisposer = () => void;
+
+/** 界面文字：静态字符串，或按当前语言（"en"、"zh" 等）返回字符串 */
+export type WebText = string | ((locale: string) => string);
+
+/** 插槽：设置里或侧栏里的一整页 */
+export interface WebPage {
+  id: string;
+  /** 放在哪：sidebar（侧栏"新会话"下面，占中间区域，默认）或 settings（设置窗口里的一个标签页） */
+  where?: "sidebar" | "settings";
+  title: WebText;
+  /** 图标名（宿主内置图标，例如 "schedule"、"puzzle"） */
+  icon?: string;
+  /** 排序，小的在前（默认 0） */
+  order?: number;
+  /** 由这一页替代的斜杠命令名（输入框 "/" 补全里不列，打出来照样能用） */
+  commands?: readonly string[];
+  render(el: HTMLElement, ctx: WebContext): WebCleanup;
+}
+
+/** 插槽：侧栏里的一节 */
+export interface WebSidebarSection {
+  id: string;
+  title?: WebText;
+  order?: number;
+  render(el: HTMLElement, ctx: WebContext): WebCleanup;
+}
+
+/** 插槽：会话标题栏（工具栏）上的按钮 */
+export interface WebToolbarAction {
+  id: string;
+  title: WebText;
+  icon?: string;
+  order?: number;
+  /** 返回 false 时隐藏按钮 */
+  when?(ctx: WebContext): boolean;
+  run(ctx: WebContext): void | Promise<void>;
+}
+
+/** 插槽：右栏的 tab 种类 */
+export interface WebPanelKind {
+  id: string;
+  title: WebText;
+  /** 右栏空白页入口卡片的一行说明 */
+  description?: WebText;
+  icon?: string;
+  order?: number;
+  render(el: HTMLElement, ctx: WebContext): WebCleanup;
+}
+
+/** 插槽：卡片块的画法（宿主不认识的 CardBlock.type 先问它，再退回按 text 画） */
+export interface WebBlockRenderer {
+  /** 要画的 CardBlock.type */
+  type: string;
+  render(el: HTMLElement, block: Record<string, unknown>, ctx: WebContext): WebCleanup;
+}
+
+/** 插槽：主题。只收 CSS 变量的值，不收任意 CSS，免得盖住或冒充审批对话框 */
+export interface WebTheme {
+  id: string;
+  label: WebText;
+  /** 浅色还是暗色（决定 color-scheme 和未覆盖的变量底色） */
+  scheme: "light" | "dark";
+  /** CSS 自定义属性，键必须以 "--" 开头 */
+  vars: Readonly<Record<string, string>>;
+}
+
+/** 插槽：界面文案和翻译 */
+export interface WebStrings {
+  /** 语言代码，例如 "en"、"zh"、"ja" */
+  locale: string;
+  /** 新增语言在设置里的显示名（用那种语言自己的写法，例如 "日本語"） */
+  label?: string;
+  messages: Readonly<Record<string, string>>;
+}
+
+/** 传给 render / run / when 的运行时上下文 */
+export interface WebContext {
+  /** 本插件的 id */
+  readonly plugin: string;
+  /** 当前界面语言（例如 "en"、"zh"） */
+  readonly locale: string;
+  /** 交给 Intl 的 BCP 47 语言标签（例如 "en-US"、"zh-CN"） */
+  readonly intlLocale: string;
+  /** 侧栏列出的文件夹路径（按侧栏顺序） */
+  readonly folders: readonly string[];
+  /** 当前选中或正在看的工作区路径；在概览页时为 undefined */
+  readonly cwd: string | undefined;
+  /** 当前打开的会话 id；没有时为 undefined */
+  readonly session: string | undefined;
+  /**
+   * 经协议的 `plugin/call` 调用本插件自己在服务端提供的服务（只在 plugin.json 的 `provides` 里的服务被放行，调用照常过膜）。
+   * 参数和返回值必须能 JSON 序列化
+   */
+  call<T = unknown>(service: string, method: string, args?: readonly unknown[], opts?: { cwd?: string }): Promise<T>;
+  /**
+   * 向会话发送一条消息。
+   * `newSession: true` 时在 `cwd`（或当前工作区）打开新会话并发送；否则发给当前会话
+   */
+  send(text: string, opts?: { cwd?: string; newSession?: boolean }): Promise<void>;
+  /** 显示一条提示 */
+  toast(message: string, level?: "info" | "warning" | "error"): void;
+  /** 打开一个已登记的侧栏页（传 undefined 关掉当前页） */
+  openPage(id: string | undefined): void;
+  /** 在当前工作区的右栏打开一个已登记的 tab 种类 */
+  openPanel(id: string): void;
+  /** 按当前语言查 `strings` 插槽登记的文案；找不到时用 fallback 或 key */
+  t(key: string, fallback?: string): string;
+  /** 创建宿主风格的内置图标 DOM 元素 */
+  icon(name: string, opts?: { size?: number; spin?: boolean }): HTMLElement;
+  /** 订阅上下文变化（文件夹、当前工作区、当前会话、语言、文案变化时触发）；返回取消订阅函数 */
+  subscribe(fn: () => void): WebDisposer;
+}
+
+/** 传给插件浏览器入口 `export default function (web: WebAPI)` 的注册表 */
+export interface WebAPI {
+  readonly plugin: string;
+  page(spec: WebPage): WebDisposer;
+  sidebar(spec: WebSidebarSection): WebDisposer;
+  toolbar(spec: WebToolbarAction): WebDisposer;
+  panel(spec: WebPanelKind): WebDisposer;
+  block(spec: WebBlockRenderer): WebDisposer;
+  theme(spec: WebTheme): WebDisposer;
+  strings(spec: WebStrings): WebDisposer;
+}
+
+/** 插件浏览器入口模块默认导出的函数签名 */
+export type WebPlugin = (web: WebAPI) => void | Promise<void>;

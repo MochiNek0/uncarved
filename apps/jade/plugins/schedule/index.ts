@@ -128,17 +128,33 @@ export function preview(cron: string, count = 3, from = new Date()): string[] {
 }
 
 function schedules(store: ScheduleStore): Schedules {
+  const reqStr = (v: unknown, name: string): string => {
+    if (typeof v !== "string") throw new Error(`"${name}" must be a string`);
+    return v;
+  };
   return {
     list: async () => (await store.list()).map(publicTask),
-    create: async (opts) => publicTask(await createTask(store, opts)),
+    create: async (opts) => {
+      if (!opts || typeof opts !== "object") throw new Error("options must be an object");
+      return publicTask(
+        await createTask(store, {
+          prompt: reqStr(opts.prompt, "prompt"),
+          cron: reqStr(opts.cron, "cron"),
+          cwd: reqStr(opts.cwd, "cwd"),
+          ...(opts.title !== undefined ? { title: reqStr(opts.title, "title") } : {}),
+          ...(opts.recurring !== undefined ? { recurring: Boolean(opts.recurring) } : {}),
+        }),
+      );
+    },
     edit: async (id, action, patch) => {
-      const t = await editTask(store, id, action, patch);
+      const t = await editTask(store, reqStr(id, "id"), reqStr(action, "action") as EditAction, patch);
       return t && publicTask(t);
     },
-    preview: (cron, count) => preview(cron, count),
+    preview: (cron, count) => preview(reqStr(cron, "cron"), count),
     message: async (id) => {
-      const t = (await store.list()).find((x) => x.id === id);
-      if (!t) throw new Error(`no scheduled task ${id}`);
+      const target = reqStr(id, "id");
+      const t = (await store.list()).find((x) => x.id === target);
+      if (!t) throw new Error(`no scheduled task ${target}`);
       return messageText(t);
     },
   };

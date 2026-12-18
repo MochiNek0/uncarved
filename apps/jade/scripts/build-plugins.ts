@@ -19,11 +19,20 @@ const transpiler = new Bun.Transpiler({ loader: "ts", target: "node", trimUnused
 const RELATIVE_TS = /(\bfrom\s*|\bimport\s*\(?\s*)(["'])(\.\.?\/[^"'\n]*?)\.ts\2/g;
 
 const vendors: string[] = [];
+/** 插件的浏览器一半（client.ts）：打成单文件浏览器 ESM，同时写到 plugins-dist 和 plugins（开发模式下 bun 直接跑源码也用得到） */
+const clients: { from: string; srcOut: string; distOut: string }[] = [];
 const writes: Promise<void>[] = [];
 for (const entry of await readdir(src, { recursive: true, withFileTypes: true })) {
   if (!entry.isFile()) continue;
   const from = path.join(entry.parentPath, entry.name);
   const rel = path.relative(src, from);
+  // 构建产物 client.js 由下面从 client.ts 现打，不照抄旧的
+  if (entry.name === "client.js" && rel.split(path.sep).length === 2) continue;
+  if (entry.name === "client.ts" && rel.split(path.sep).length === 2) {
+    const dir = path.dirname(rel);
+    clients.push({ from, srcOut: path.join(src, dir, "client.js"), distOut: path.join(out, dir, "client.js") });
+    continue;
+  }
   writes.push(
     (async () => {
       let target = path.join(out, rel);
@@ -74,4 +83,20 @@ for (const file of vendors) {
     throw new Error(`bundling ${file} failed`);
   }
   await Bun.write(file, result.outputs[0]!);
+}
+
+for (const c of clients) {
+  const result = await Bun.build({
+    entrypoints: [c.from],
+    target: "browser",
+    format: "esm",
+    minify: { syntax: true, whitespace: false, identifiers: false },
+  });
+  if (!result.success) {
+    for (const log of result.logs) console.error(log);
+    throw new Error(`bundling browser client ${c.from} failed`);
+  }
+  const code = await result.outputs[0]!.text();
+  await mkdir(path.dirname(c.distOut), { recursive: true });
+  await Promise.all([writeFile(c.distOut, code), writeFile(c.srcOut, code)]);
 }
