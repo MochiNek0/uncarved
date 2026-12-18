@@ -80,6 +80,8 @@ export interface WebServerOptions {
   plugins?: readonly ClientPlugin[];
   /** 由桌面版壳启动时为 true：收紧 CSP img-src（对话不直接发外网图片请求，改由壳的 remote_image 代理预览） */
   shell?: boolean;
+  /** HTML 预览服务（preview.ts）的端口：CSP 的 frame-src 只放行它 */
+  previewPort?: number;
   port: number;
 }
 
@@ -129,7 +131,7 @@ const isWithin = (root: string, full: string): boolean => {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 };
 
-function securityHeaders(res: ServerResponse, port: number, shell: boolean): void {
+function securityHeaders(res: ServerResponse, port: number, shell: boolean, previewPort?: number): void {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-Frame-Options", "DENY");
@@ -146,8 +148,8 @@ function securityHeaders(res: ServerResponse, port: number, shell: boolean): voi
       "font-src 'self' data:",
       // 在桌面版的窗口里：Tauri 的 IPC（ipc:、http://ipc.localhost），桌面版自己的更新检查（GitHub 的 API）
       `connect-src 'self' ws://127.0.0.1:${port} ws://localhost:${port} ipc: http://ipc.localhost https://api.github.com`,
-      // 桌面版右栏的 HTML 预览：127.0.0.1 上另一个端口的服务（preview.rs），iframe 带 sandbox
-      "frame-src http://127.0.0.1:*",
+      // 右栏的 HTML 预览：127.0.0.1 上另一个端口的只读服务（preview.ts），iframe 带 sandbox
+      previewPort ? `frame-src http://127.0.0.1:${previewPort}` : "frame-src 'none'",
       "object-src 'none'",
       "base-uri 'none'",
       "form-action 'none'",
@@ -379,6 +381,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   const children = new Set<ChildProcessWithoutNullStreams>();
   const terms = new Set<TerminalHandle>();
   const shell = o.shell === true;
+  const previewPort = o.previewPort;
   let port = 0;
   let hosts = new Set<string>();
   let allowedOrigins = new Set<string>();
@@ -450,7 +453,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    securityHeaders(res, port, shell);
+    securityHeaders(res, port, shell, previewPort);
     if (!hosts.has((req.headers.host ?? "").toLowerCase())) return send(res, 403, "wrong host");
     let url: URL;
     try {

@@ -23,8 +23,6 @@ tauri-plugin-updater = "2"
 # 右栏 Markdown 预览下载网上的图片（remote_image.rs）：和 tauri-plugin-updater 用的同一个 reqwest、rustls，安装包不变大
 reqwest = { version = "0.13", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-# 右栏 HTML 预览的本地服务解网址里的路径（preview.rs）：tauri 已经带着
-percent-encoding = "2"
 
 # 结束 shim 起的 jade（lib.rs 的 kill）：进程快照、按进程号结束。tauri 已经带着同一个版本
 [target.'cfg(windows)'.dependencies]

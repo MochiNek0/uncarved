@@ -289,7 +289,7 @@ function revealLine(scroller: HTMLElement, code: HTMLElement, line: number) {
 
 /**
  * 预览一个文件（只读）；changed 变了就重读。
- * HTML 文件渲染后在 iframe 里看（127.0.0.1 上的预览服务，见 src-tauri/src/preview.rs），可以切到源码。
+ * HTML 文件渲染后在 iframe 里看（127.0.0.1 上的预览服务，见 jade 的 plugins/webui/preview.ts），可以切到源码。
  * 默认是静态预览（同 dsh）：iframe 是 sandbox=""，脚本不跑，网上的东西不加载；切到"运行脚本"才换成 sandbox="allow-scripts"
  * 的 iframe（网址加 ?mode=run，服务给宽一些的 CSP）。两种都不给 allow-same-origin。tab 没在显示（shown 为 false）时卸掉，
  * 页面的脚本、动画不在后台跑，切回来重新加载。刷新、一轮改了文件时也重新加载。

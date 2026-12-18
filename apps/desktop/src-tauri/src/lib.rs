@@ -2,7 +2,7 @@
 //
 // 这里只管：找 jade、装 jade（启动页：本地的 index.html），起一个 `jade --web`、读到它的网址、给那个端口一份窄的权限
 // （运行时加的 capability，只放行浏览器做不到的那几个命令），然后让窗口打开它。每个工作区的 `jade --desktop` 由 jade --web 起，
-// 文件面板、图片、"用默认程序打开"、终端也在 jade 那边（终端走 node-pty，web.md 4.6）。窗口自己的标题栏按钮、选文件夹、拖进来的文件、桌面版的更新、HTML 预览还在这里
+// 文件面板、图片、"用默认程序打开"、终端（node-pty，web.md 4.6）和 HTML 预览（另一个端口的只读服务，4.7）也在 jade 那边。窗口自己的标题栏按钮、选文件夹、拖进来的文件、桌面版的更新、网上图片的缓存还在这里
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -20,8 +20,6 @@ use tauri::ipc::Channel;
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, RunEvent};
 
-mod panel;
-mod preview;
 mod remote_image;
 mod update;
 
@@ -448,7 +446,7 @@ fn web_url(line: &str) -> Option<(String, u16)> {
 }
 
 /// 网页（127.0.0.1:<端口> 上 jade 给的界面）能调用的命令：浏览器做不到的那几个。
-/// 文件、图片、起 jade 都不在里面（它们在 jade 那边）；HTML 预览的服务在另一个端口上，这份权限管不到它的页面
+/// 文件、图片、起 jade、终端、HTML 预览都不在里面（它们在 jade 那边）；HTML 预览的服务在另一个端口上，这份权限管不到它的页面
 const WEB_PERMISSIONS: &[&str] = &[
     "core:app:allow-version",
     "core:event:allow-listen",
@@ -464,7 +462,6 @@ const WEB_PERMISSIONS: &[&str] = &[
     "allow-open-url",
     "allow-open-link",
     "allow-fetch-image",
-    "allow-preview-root",
     "allow-update-pending",
     "allow-update-download",
     "allow-update-install",
@@ -943,7 +940,6 @@ pub fn run() {
         .manage(Procs::default())
         .manage(Web::default())
         .manage(update::Pending::default())
-        .manage(preview::Preview::default())
         .setup(|app| {
             remote_image::purge_in_background(app.handle());
             Ok(())
@@ -955,7 +951,6 @@ pub fn run() {
             open_url,
             open_link,
             remote_image::fetch_image,
-            preview::preview_root,
             update::update_download,
             update::update_pending,
             update::update_install

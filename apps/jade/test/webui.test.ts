@@ -2,6 +2,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { request as httpRequest } from "node:http";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import WebSocket from "ws";
 import { inside, listDir, readText, resolve, revealOnly, sniffText } from "../plugins/webui/files.ts";
 import { childJadeArgs } from "../plugins/webui/index.ts";
+import { previewCsp, startPreviewServer } from "../plugins/webui/preview.ts";
 import { fileApi, startWebServer, type WebServer } from "../plugins/webui/server.ts";
 import { listShells, openTerminal } from "../plugins/webui/terminal.ts";
 
@@ -132,6 +134,80 @@ test("jade --web starts each workspace's jade --desktop with --safe when this pr
   expect(childJadeArgs("/opt/jade/bin/jade.js", true, ["--import", "tsx"])).toEqual(["--import", "tsx", "/opt/jade/bin/jade.js", "--safe"]);
 });
 
+/** 直接发 HTTP（不改写网址路径，测 %2e%2e 和别的 Host） */
+const rawRequest = (port: number, method: string, rawPath: string, host = `127.0.0.1:${port}`) =>
+  new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port, method, path: rawPath, headers: { Host: host } }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+
+test("the preview server serves only registered workspace files, read-only, with a CSP per mode", async () => {
+  const root = await dir();
+  await mkdir(path.join(root, "site", ".git"), { recursive: true });
+  await writeFile(path.join(root, "site", "index.html"), "<h1>hi</h1>");
+  await writeFile(path.join(root, "site", "a b.css"), "h1{}");
+  await writeFile(path.join(root, "site", ".git", "config"), "secret");
+  await writeFile(path.join(root, "outside.txt"), "outside");
+  const preview = await startPreviewServer();
+  try {
+    const url = preview.urlFor(root, "site/index.html");
+    const u = new URL(url);
+    const [, token, id] = u.pathname.split("/");
+    expect(token).toHaveLength(32);
+    expect(id).toHaveLength(32);
+
+    const page = await rawRequest(preview.port, "GET", u.pathname);
+    expect(page.status).toBe(200);
+    expect(page.body).toBe("<h1>hi</h1>");
+    expect(page.headers["content-type"]).toContain("text/html");
+    expect(String(page.headers["content-security-policy"])).toContain("default-src 'none'");
+    expect(String(page.headers["access-control-allow-origin"])).toBe("*");
+    expect((await rawRequest(preview.port, "HEAD", u.pathname)).body).toBe("");
+
+    // 文件夹给它的 index.html；名字里的空格是百分号编码的；资源能按相对路径取
+    const dirUrl = new URL(preview.urlFor(root, "site"));
+    expect((await rawRequest(preview.port, "GET", dirUrl.pathname)).body).toBe("<h1>hi</h1>");
+    const css = await rawRequest(preview.port, "GET", new URL(preview.urlFor(root, "site/a b.css")).pathname);
+    expect(css.status).toBe(200);
+    expect(css.headers["content-type"]).toContain("text/css");
+
+    // 运行脚本模式给宽一些的 CSP，但仍不许连 Tauri 的 ipc / 嵌窗口
+    const run = await rawRequest(preview.port, "GET", `${u.pathname}?mode=run`);
+    expect(String(run.headers["content-security-policy"])).toContain("connect-src https:");
+    expect(String(run.headers["content-security-policy"])).not.toContain("ipc");
+    expect(String(page.headers["content-security-policy"])).not.toContain("ipc");
+
+    // 没有令牌、令牌不对、没登记、出了工作区、.git 下的：都不给
+    expect((await rawRequest(preview.port, "GET", `/x/${id}/site/index.html`)).status).toBe(404);
+    expect((await rawRequest(preview.port, "GET", `/${token}/x/site/index.html`)).status).toBe(404);
+    expect((await rawRequest(preview.port, "GET", `/${token}/${id}/site/.git/config`)).status).toBe(404);
+    expect((await rawRequest(preview.port, "GET", `/${token}/${id}/site/%2e%2e/%2e%2e/outside.txt`)).status).toBe(404);
+    // 别的 Host（DNS rebinding）、非只读方法
+    expect((await rawRequest(preview.port, "GET", u.pathname, "evil.example:80")).status).toBe(403);
+    expect((await rawRequest(preview.port, "POST", u.pathname)).status).toBe(405);
+
+    // 每个工作区的 id 是随机的，同一个文件夹一直是同一个，也不能从路径算出来
+    const otherId = new URL(preview.urlFor(path.join(root, "other"), "site/index.html")).pathname.split("/")[2];
+    expect(otherId).not.toBe(id);
+    expect(new URL(preview.urlFor(root, "site/index.html")).pathname.split("/")[2]).toBe(id);
+  } finally {
+    await preview.close();
+  }
+  for (const run of [false, true]) {
+    const csp = previewCsp(4000, run);
+    expect(csp).not.toContain("ipc");
+    expect(csp).not.toContain("tauri.localhost");
+    expect(csp).toContain("form-action 'none'");
+  }
+  expect(previewCsp(4000, false)).not.toContain("https:");
+  expect(previewCsp(4000, false)).not.toContain("script-src");
+});
+
 describe("server", () => {
   test("the page is open, the api needs the bearer token, no cookie is set; only JSON posts reach the api", async () => {
     const { server, base, auth, token } = await start();
@@ -143,6 +219,7 @@ describe("server", () => {
     const page = await fetch(`${base}/`);
     expect(page.status).toBe(200);
     expect(page.headers.get("content-security-policy")).toContain("script-src 'self'");
+    expect(page.headers.get("content-security-policy")).toContain("frame-src 'none'");
     expect(page.headers.get("cross-origin-resource-policy")).toBe("same-origin");
     expect(await page.text()).toContain("jade");
     expect((await post(base, "hello", {}, { Authorization: `Bearer ${token}x` })).status).toBe(401);
@@ -163,13 +240,15 @@ describe("server", () => {
   test("shell mode tightens CSP img-src and static files reject bad encoding / traversal cache bypass", async () => {
     const ui = await dir();
     await writeFile(path.join(ui, "web.html"), "<!doctype html><p>jade</p>");
-    const server = await startWebServer({ ui, port: 0, shell: true, api: fileApi, jade: { command: process.execPath, args: [] } });
+    const server = await startWebServer({ ui, port: 0, shell: true, previewPort: 4321, api: fileApi, jade: { command: process.execPath, args: [] } });
     servers.push(server);
     const base = `http://127.0.0.1:${server.port}`;
     const page = await fetch(`${base}/`);
     const csp = page.headers.get("content-security-policy")!;
     expect(csp).toContain("img-src 'self' data: blob:;");
     expect(csp).not.toContain("img-src 'self' data: blob: https:");
+    expect(csp).toContain("frame-src http://127.0.0.1:4321");
+    expect(csp).not.toContain("frame-src http://127.0.0.1:*");
     expect((await fetch(`${base}/%ZZ`)).status).toBe(400);
     const normalized = await fetch(`${base}/assets/%2e%2e/web.html`);
     expect(normalized.status).toBe(200);

@@ -10,6 +10,7 @@ import { format, inspect, stripVTControlCharacters, type InspectOptions } from "
 import { fileURLToPath } from "node:url";
 import { definePlugin, type Frontend, type Jade, type PluginStatus, type UI } from "@uncarved/jade-api";
 import { readImage } from "./files.ts";
+import { startPreviewServer } from "./preview.ts";
 import { type ClientPlugin, fileApi, startWebServer } from "./server.ts";
 import { listShells } from "./terminal.ts";
 
@@ -152,59 +153,69 @@ export default definePlugin({
         const plugins: ClientPlugin[] = (jade?.plugins() ?? [])
           .filter((p): p is PluginStatus & { id: string; client: string; layer: "bundled" | "user" } => p.state === "active" && typeof p.id === "string" && typeof p.client === "string" && (p.layer === "bundled" || p.layer === "user"))
           .map((p) => ({ id: p.id, layer: p.layer, dir: p.dir, client: p.client, ...(p.replaces?.length ? { replaces: p.replaces } : {}) }));
-        const server = await startWebServer({
-          ui: uiDir,
-          port,
-          shell,
-          plugins,
-          jade: { command: process.execPath, args: childJadeArgs(entry, safe === true) },
-          api: {
-            ...fileApi,
-            shells: () => listShells(),
-            info: () => ({ home: homedir(), folder: folder ?? null, version: version ?? null }),
-            folders: () => folders.read(),
-            setFolders: async (p) => {
-              if (!Array.isArray(p.folders) || !p.folders.every((f) => typeof f === "string")) throw new Error("folders must be a list of paths");
-              await folders.write(p.folders);
+        const preview = await startPreviewServer();
+        try {
+          const server = await startWebServer({
+            ui: uiDir,
+            port,
+            shell,
+            previewPort: preview.port,
+            plugins,
+            jade: { command: process.execPath, args: childJadeArgs(entry, safe === true) },
+            api: {
+              ...fileApi,
+              shells: () => listShells(),
+              previewUrl: (p) => {
+                if (typeof p.cwd !== "string" || typeof p.path !== "string") throw new Error("cwd and path must be strings");
+                return preview.urlFor(p.cwd, p.path);
+              },
+              info: () => ({ home: homedir(), folder: folder ?? null, version: version ?? null }),
+              folders: () => folders.read(),
+              setFolders: async (p) => {
+                if (!Array.isArray(p.folders) || !p.folders.every((f) => typeof f === "string")) throw new Error("folders must be a list of paths");
+                await folders.write(p.folders);
+              },
+              image: (p) => {
+                if (typeof p.path !== "string") throw new Error("path must be a string");
+                return readImage(typeof p.cwd === "string" ? p.cwd : "", p.path);
+              },
             },
-            image: (p) => {
-              if (typeof p.path !== "string") throw new Error("path must be a string");
-              return readImage(typeof p.cwd === "string" ? p.cwd : "", p.path);
-            },
-          },
-        });
+          });
 
-        if (process.stdout.isTTY) outWrite(`Jade is at ${server.url}\nPress Ctrl+C to stop.\n`);
-        else outWrite(`${JSON.stringify({ url: server.url })}\n`);
-        if (open) openBrowser(server.url);
+          if (process.stdout.isTTY) outWrite(`Jade is at ${server.url}\nPress Ctrl+C to stop.\n`);
+          else outWrite(`${JSON.stringify({ url: server.url })}\n`);
+          if (open) openBrowser(server.url);
 
-        await new Promise<void>((done) => {
-          let settled = false;
-          const finish = () => {
-            if (settled) return;
-            settled = true;
-            signal.removeEventListener("abort", finish);
-            process.off("SIGINT", finish);
-            process.off("SIGTERM", finish);
-            if (process.platform !== "win32") process.off("SIGHUP", finish);
-            process.stdin.off("end", finish);
-            process.stdin.off("error", finish);
-            done();
-          };
-          if (signal.aborted) return finish();
-          signal.addEventListener("abort", finish, { once: true });
-          process.on("SIGINT", finish);
-          process.on("SIGTERM", finish);
-          if (process.platform !== "win32") process.on("SIGHUP", finish);
-          // 壳（桌面版）关掉 stdin = 壳没了
-          if (!process.stdin.isTTY) {
-            process.stdin.on("end", finish);
-            process.stdin.on("error", finish);
-            process.stdin.resume();
-          }
-        });
-        await server.close();
-        return 0;
+          await new Promise<void>((done) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener("abort", finish);
+              process.off("SIGINT", finish);
+              process.off("SIGTERM", finish);
+              if (process.platform !== "win32") process.off("SIGHUP", finish);
+              process.stdin.off("end", finish);
+              process.stdin.off("error", finish);
+              done();
+            };
+            if (signal.aborted) return finish();
+            signal.addEventListener("abort", finish, { once: true });
+            process.on("SIGINT", finish);
+            process.on("SIGTERM", finish);
+            if (process.platform !== "win32") process.on("SIGHUP", finish);
+            // 壳（桌面版）关掉 stdin = 壳没了
+            if (!process.stdin.isTTY) {
+              process.stdin.on("end", finish);
+              process.stdin.on("error", finish);
+              process.stdin.resume();
+            }
+          });
+          await server.close();
+          return 0;
+        } finally {
+          await preview.close();
+        }
       },
     };
     ctx.provide("frontend@1", frontend);

@@ -32,7 +32,7 @@ export interface PanelHost {
   imageUrl(cwd: string, path: string): Promise<string>;
   /** 下载一张网上的图片（Markdown 预览里的 logo、徽章；有缓存，见 remote_image.rs），给一个 blob: 网址（用完 revoke） */
   remoteImageUrl(url: string): Promise<string>;
-  /** 预览一个 HTML 文件的网址（127.0.0.1 上的预览服务，见 preview.rs）：页面里相对路径的资源照常加载；后面加 ?mode=run 时页面带运行脚本的 CSP */
+  /** 预览一个 HTML 文件的网址（127.0.0.1 上的预览服务，见 jade 的 plugins/webui/preview.ts）：页面里相对路径的资源照常加载；后面加 ?mode=run 时页面带运行脚本的 CSP */
   previewUrl(cwd: string, path: string): Promise<string>;
   /** 能起的 shell，第一个是默认的 */
   shells(): Promise<{ id: string; label: string }[]>;

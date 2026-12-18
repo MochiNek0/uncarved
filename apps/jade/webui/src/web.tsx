@@ -1,9 +1,9 @@
 // jade --web 提供的这一页的入口（docs/design/web.md 4.5、第 5 节）：和以前的 main.tsx 一样起 createApp 和 Shell，
 // 管道是到 jade --web 的 WebSocket（/ws，那边起 jade --desktop），宿主能力是 /api/<方法>。
 // 两种地方打开它：
-// - 浏览器：系统的选文件夹对话框、拖进来的文件的路径、桌面版的更新、HTML 预览都没有，或者换成简单的办法；
+// - 浏览器：系统的选文件夹对话框、拖进来的文件的路径、桌面版的更新、网上的图片缓存都没有，或者换成简单的办法；
 // - 桌面版的窗口（Rust 起的 jade --web，有 __TAURI_INTERNALS__）：这些经 Tauri 的命令做，Rust 只给这一页的端口放行那几个（lib.rs 的 WEB_PERMISSIONS）
-// 终端两边都走 jade --web 的 /api/shells 和 /ws/term（node-pty 在 jade 进程里，web.md 4.6），不经过壳
+// 终端（/api/shells、/ws/term，web.md 4.6）和 HTML 预览（/api/previewUrl 加另一个端口的只读服务，4.7）都在 jade 进程里，两边一样，不经过壳
 // 先取令牌（它会把 ?token= 从地址栏去掉），再读 #carry=
 import { authHeaders, webToken, wsProtocols } from "./auth.ts";
 import { carriedFolders } from "./carry.ts";
@@ -173,13 +173,12 @@ const panel: PanelHost = {
   },
   shells: () => api<{ id: string; label: string }[]>("shells"),
   startTerm: (cwd, shell, size, on) => startWebTerm(cwd, shell, size, on),
+  previewUrl: (cwd, path) => api<string>("previewUrl", { cwd, path }),
   ...(inShell
     ? tauriPanel
     : {
         // 浏览器直接加载网上的图片（CSP 的 img-src 放开了）
         remoteImageUrl: async (url: string) => url,
-        // HTML 预览要放在另一个 origin 上（web.md 4.4），浏览器里还没有
-        previewUrl: () => Promise.reject(new Error("HTML preview is not available in the browser yet")),
       }),
 };
 

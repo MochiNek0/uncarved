@@ -1,6 +1,6 @@
 # 设计：jade/webui —— 界面由 jade 自己提供，桌面版只是壳
 
-> 状态：第 1–6 步（第 9 节）已全部完成（2026-12-18）：`jade --web` 在浏览器里可用（`apps/jade/plugins/webui`、`apps/jade/webui/src/web.tsx`）；桌面版壳改为加载它（`src-tauri/src/lib.rs` 的 `web_start`、`apps/desktop/src/main.tsx` 的启动页）；界面源码和测试全部迁入 `apps/jade/webui/`；`services.ts` 已拆成 20 个内置插件目录的 `types.ts`（`@uncarved/jade/plugins/*/types`）；定时任务页、模型页、插件设置页、权限模式页全部迁成对应插件的浏览器一半（`client.ts`），`schedule/*`、`model/*`、`mode/*`、`plugins/*`、`update/*` 等按功能开的协议方法全部从 `jade/desktop` 删掉，统一走 `plugin/call`。
+> 状态：第 1–8 步（第 9 节）已全部完成（2026-12-18）：`jade --web` 在浏览器里可用（`apps/jade/plugins/webui`、`apps/jade/webui/src/web.tsx`）；桌面版壳改为加载它（`src-tauri/src/lib.rs` 的 `web_start`、`apps/desktop/src/main.tsx` 的启动页）；界面源码和测试全部迁入 `apps/jade/webui/`；`services.ts` 已拆成 20 个内置插件目录的 `types.ts`（`@uncarved/jade/plugins/*/types`）；定时任务页、模型页、插件设置页、权限模式页全部迁成对应插件的浏览器一半（`client.ts`），`schedule/*`、`model/*`、`mode/*`、`plugins/*`、`update/*` 等按功能开的协议方法全部从 `jade/desktop` 删掉，统一走 `plugin/call`；终端（node-pty，4.6）和 HTML 预览（另一个端口的只读服务，4.7）也搬进了 `jade --web`，壳里的 `panel.rs`、`preview.rs` 已删掉。
 >
 > 相关：[desktop.md](./desktop.md)（现在的桌面协议，本设计沿用它）、[jade.md](./jade.md) 3.3–3.5（服务、前端、API 包）、[jade-log.md](./jade-log.md)"架构挡了路"。
 >
@@ -95,8 +95,9 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 | `image` | `read_image` | 只给 png、jpeg、gif、webp，限大小，原样返回字节 |
 | `openFile` | `open_file` | 用系统默认程序打开。只在本机有意义，以后接了手机时只给壳的窗口 |
 | `shells` | `term_shells` | 能起的 shell（`{ id, label }`，第一个是默认的）：Windows 上是 PowerShell、PowerShell 7、Command Prompt、Git Bash 里找得到的，别处是登录 shell；node-pty 装不上时是空列表，界面就不显示"新建终端" |
+| `previewUrl` | `preview_root` | 一个工作区里一个文件的 HTML 预览网址（另一个端口上的只读服务，见 4.7）：`{ cwd, path }` 返回带令牌和工作区 id 的完整网址 |
 
-暂不搬的：HTML 预览（必须在另一个 origin 上，不然被预览的页面能拿到界面的令牌调 `/api`；第 2 步做成另一个端口上的服务，规则同 preview.rs）、网上的图片（文件预览里浏览器直接加载，CSP 的 `img-src` 放开 https；对话里的 Markdown 远程图片改成链接，不走 `img-src`）。
+暂不搬的：网上的图片（文件预览里浏览器直接加载，CSP 的 `img-src` 放开 https；对话里的 Markdown 远程图片改成链接，不走 `img-src`）。
 
 ### 4.5 界面的入口
 
@@ -113,16 +114,25 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 - 连接断了（关 tab、刷新页面、`jade --web` 关机）：结束对应 shell；`jade --web` 退出时结束全部终端。最多同时 32 个。
 - 界面的 `PanelHost.shells` / `startTerm` 在浏览器和桌面版里都走这里（`web.tsx` 的 `/api/shells` 和 `/ws/term`），不再经过 Tauri；壳里的 `term_*` 命令、`panel.rs` 的 portable-pty 已删掉。屏幕恢复（headless xterm）第二版再做。
 
+### 4.7 HTML 预览
+
+右边文件预览里的 HTML 在 iframe 里看，文件由 `jade --web` 进程里的另一个只读静态服务给（`apps/jade/plugins/webui/preview.ts`，原来桌面壳的 `preview.rs` 的 Node 版），浏览器和桌面版都能用：
+
+- 第一次需要时起，只听 127.0.0.1、端口随机；网址是 `http://127.0.0.1:<端口>/<令牌>/<工作区 id>/<工作区里的相对路径>`（`/api/previewUrl` 按 `{ cwd, path }` 给出）。令牌 128 位、每次启动换一个；工作区 id 也是随机的，运行脚本的页面猜不到别的工作区的网址；只认 Host 是 `127.0.0.1:<端口>` 的请求（DNS rebinding）；只给调用过 `previewUrl` 登记的工作区里的文件（解开链接后也要在里面，`files.ts` 的 `inside`，`.git` 下的不给）；只读，只认 GET、HEAD；单个文件最大 50 MB。
+- 和原来一样两种模式看 `?mode=run`：static（默认）CSP 只许这个服务上的样式、图片、字体，脚本不跑；run 时页面带 `sandbox="allow-scripts"` 的 iframe（没有 `allow-same-origin`），网上的资源照常加载，页面能 fetch 同一个工作区里的文件。两种都不许连 Tauri 的 ipc、不许嵌窗口自己、不许提交表单。
+- `jade --web` 关掉预览服务也关掉；`jade/webui` 主页面 CSP 的 `frame-src` 只放行这个预览端口（`previewPort`）。
+- 壳里的 `preview.rs`、`preview_root` 命令和 `panel.rs` 都已删掉；`web.tsx` 的 `PanelHost.previewUrl` 在两边都走 `/api/previewUrl`。
+
 ## 5. 桌面壳
 
 - **启动页**是本地的 index.html（`src/main.tsx`）：找 jade（`jade_status`），找不到时是装 jade 的页（`Setup.tsx`，`npm install -g`），这一步必须在 jade 之外。找到后调 `web_start`：Rust 在家目录起 `jade --web --no-open [命令行给的文件夹]`（`JADE_DESKTOP_JADE` 照旧可以指向仓库里的 jade），读它 stdout 的第一行 `{"url": …}`，启动页 `location.replace` 过去。
 - **旧的 jade**（没有 `--web`）不认这个旗子，起的是终端界面：第一行不是那个 JSON（或者 60 s 没有）就当失败，结束它，启动页说"可能太旧"，带 stderr 的最后几行，可以"重新启动"或"更新 jade"（同一个 npm install）。
-- **权限**：127.0.0.1 的页面对 Tauri 是远程网址，默认调不了命令。`web_start` 读到端口后在运行时加一份 capability（`CapabilityBuilder`，只对 `http://127.0.0.1:<这个端口>/*` 和主窗口），放行的是浏览器做不到的那几个（`lib.rs` 的 `WEB_PERMISSIONS`）：窗口的标题栏按钮、`set_content_protected`、选文件夹和图片的对话框、拖放事件、`open_url`、`open_link`、`fetch_image`、`preview_root`、`update_*`、应用的版本。`jade_status`、`jade_install`、`web_start` 只给本地的启动页（`capabilities/default.json`）。HTML 预览的服务在另一个随机端口上，这份权限管不到它的页面。自定义命令要能被 capability 点名，`build.rs` 列了命令清单（`AppManifest`）；有了清单，本地页面要用的也得在 default.json 里写上。
-- **没有另起一座桥**：页面里照常用 Tauri 自己的 `invoke`（有 `__TAURI_INTERNALS__` 就是在窗口里），`web.tsx` 在窗口里时补上 `pickFolder`（系统对话框）、附件的选图和拖放、`updates`、`conceal`、窗口按钮、HTML 预览、网上的图片；浏览器里用浏览器的办法或不提供。工作区的文件、附件图片的字节、"用默认程序打开"、终端在两边都走 jade 的 `/api` / `/ws`。jade/webui 的 CSP 为此放行了 `ipc:`、`http://ipc.localhost`（Windows 上 Tauri 的 IPC）、`https://api.github.com`（桌面版的更新检查）和 `frame-src http://127.0.0.1:*`（预览）。
+- **权限**：127.0.0.1 的页面对 Tauri 是远程网址，默认调不了命令。`web_start` 读到端口后在运行时加一份 capability（`CapabilityBuilder`，只对 `http://127.0.0.1:<这个端口>/*` 和主窗口），放行的是浏览器做不到的那几个（`lib.rs` 的 `WEB_PERMISSIONS`）：窗口的标题栏按钮、`set_content_protected`、选文件夹和图片的对话框、拖放事件、`open_url`、`open_link`、`fetch_image`、`update_*`、应用的版本。`jade_status`、`jade_install`、`web_start` 只给本地的启动页（`capabilities/default.json`）。HTML 预览的服务在另一个随机端口上（由 jade 起，4.7），这份权限管不到它的页面。自定义命令要能被 capability 点名，`build.rs` 列了命令清单（`AppManifest`）；有了清单，本地页面要用的也得在 default.json 里写上。
+- **没有另起一座桥**：页面里照常用 Tauri 自己的 `invoke`（有 `__TAURI_INTERNALS__` 就是在窗口里），`web.tsx` 在窗口里时补上 `pickFolder`（系统对话框）、附件的选图和拖放、`updates`、`conceal`、窗口按钮、网上的图片（Rust 下载缓存）；浏览器里用浏览器的办法或不提供。工作区的文件、附件图片的字节、"用默认程序打开"、终端、HTML 预览在两边都走 jade 的 `/api` / `/ws`。jade/webui 的 CSP 为此放行了 `ipc:`、`http://ipc.localhost`（Windows 上 Tauri 的 IPC）、`https://api.github.com`（桌面版的更新检查）和 `frame-src http://127.0.0.1:<预览端口>`（见 4.7）。
 - **令牌**放在网页自己的 `localStorage`（按 origin 含端口隔离）：启动页（`tauri.localhost` 或开发时的 `localhost:1420`）打开带令牌的网址时页面把 `?token=` 收起来并从地址栏去掉，之后的 `/api` 和 `/ws` 都带它；不设 Cookie，别的本地端口拿不到。`jade --web` 重启后令牌变了，旧页面会收到 401，提示用户重新打开壳或命令行给的网址。
 - **窗口里存的东西**（`jade.prefs`、更新检查的时间、加过的文件夹）原来在启动页那个 origin 的 localStorage 里。启动页打开网址时带在 `#carry=` 后面，网页（`src/carry.ts`，在 `prefs.ts` 读之前）只收自己还没有的键；文件夹并进 jade 记的 `state/web.json`。
 - **退出**：`jade --web` 自己退出时窗口回到启动页（`?exited=` 带退出码和 stderr 的最后几行）；关窗口、装更新时（`stop_jades`）关它的 stdin 等 5 s，还在就结束它（它关掉自己起的 `jade --desktop`）。重启后端口可能变，每次加一份新的 capability。
-- Rust 这一侧删掉了 `jade_start`、`jade_send`、`jade_stop`、`initial_folder`、`open_file`、`read_image`、`list_dir`、`read_text`、`term_*`（都在 jade 那边了）；HTML 预览、网上图片的缓存、桌面版的更新留在壳里，所以桌面版有、浏览器里没有（终端两边都有，见 4.6）。
+- Rust 这一侧删掉了 `jade_start`、`jade_send`、`jade_stop`、`initial_folder`、`open_file`、`read_image`、`list_dir`、`read_text`、`term_*`、`preview_root`（都在 jade 那边了，`panel.rs`、`preview.rs` 也删了）；网上图片的缓存、桌面版的更新留在壳里，所以这两样桌面版有、浏览器里没有（终端和 HTML 预览两边都有，见 4.6、4.7）。
 
 ## 6. 插件的浏览器一半
 
@@ -188,14 +198,11 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 4. **界面的源码搬进 jade**（`apps/jade/webui/`），`apps/desktop` 只剩壳。（已做，2026-12-18：`apps/desktop` 的主界面源码、`web.html`、`public/theme.js` 和全部 UI 测试迁至 `apps/jade/webui/`，`apps/jade` 的 `build:web` 自己用 `webui/vite.config.ts` 构建到 `plugins/webui/ui/`，不再跨包调用 `apps/desktop`；`apps/desktop` 只保留 Tauri 壳 `src-tauri/` 与极简启动页 `index.html` + `src/{main,Setup,Window,icons,i18n,styles}`，构建产物缩至 ~46 kB JS。）
 5. **拆 services.ts**（第 7 节）。（已做，2026-12-18：20 个内置插件的服务类型全部拆到 `apps/jade/plugins/<name>/types.ts`，`apps/jade/package.json` 导出 `@uncarved/jade/plugins/*/types` 并由 `build-plugins.ts` 产出 `plugins-dist/*/types.{d.ts,js}`；全部内置插件、`webui` 与测试迁离 `@uncarved/jade-api/services`；`usage` 迁入 `jade/cost`（`cost@1` 新增 `usageIn`/`usagesIn`/`costOf`/`currencyOf`/`money`），`diff` 迁入 `jade/undo`（`undo@1.patch`）和 `jade/fs`，`mentions` 迁入 `webui/src/mentions.ts` 和 `plugins/tui/mentions.ts`；`@uncarved/jade-api/{services,usage,diff}` 及 `mentions` 标 `@deprecated` 保持 1.x 冻结兼容；`test/boundaries.test.ts` 改为校验跨插件只能 type-only import `types.ts`、所有 `types.ts` 纯类型且无已弃用子路径引用。）
 6. 模型页、设置页、插件页逐个迁成对应插件的 `client`，删掉剩下按功能开的协议方法。（已做，2026-12-18：模型页迁至 `jade/models`（`client.ts` + `price-draft.ts`、`models@1.options`），插件设置页迁至 `jade/settings`（`client.ts`、`settings@1.{plugins,set,run,progress}`），权限模式页迁至 `jade/modes`（`client.ts`、`modes@1.state`），Jade 更新迁至 `jade/update`（`updates@1.{check,install,status,log}`）；`jade/desktop` 删掉 `model/*`、`mode/*`、`plugins/*`、`update/*` 共 16 个按功能开的协议方法以及 `update@1`/`settings@1` 依赖，`initialize` 返回 `providers` 供宿主在内置插件被 `replaces` 时仍经 `plugin/call` 调用活跃提供者；`apps/jade/webui` 删掉 `Models.tsx`、`Price.tsx`、`Plugins.tsx`，`Settings.tsx` 只留宿主的通用页与关于页，其余由插件经 `web.page({ where: "settings" })` 挂载。）
-7. **终端搬进 jade**。（已做，2026-12-18：node-pty 放进 `apps/jade` 的 `optionalDependencies`、按需加载，`apps/jade/plugins/webui/terminal.ts` 列 shell、起伪终端；`/api/shells` 和 `/ws/term` 接到界面现有的终端接口（`shells`、`startTerm`，`web.tsx` 里实现），浏览器、桌面版走同一份；壳里的 `portable-pty`、`term_*`、`panel.rs` 的终端代码已删掉，只留 `inside` 给预览用；屏幕恢复第二版再做。）
-8. **HTML 预览搬进 jade**（计划）：用 Node 重写 `preview.rs`，在另一个随机端口上起静态服务（同样只听 127.0.0.1、令牌、只读、不出工作区），相对路径的图片、数据、模块都能用；另外加 dsh 那种 `srcdoc` + `sandbox=""` 的不跑脚本的快速预览。之后删掉壳里的 `preview.rs`、`preview_root`，CSP 的 `frame-src` 改成那个端口。验证：浏览器和桌面版预览带相对路径资源的页面；被预览的页面调不了界面的 `/api`。
+7. **终端搬进 jade**。（已做，2026-12-18：node-pty 放进 `apps/jade` 的 `optionalDependencies`、按需加载，`apps/jade/plugins/webui/terminal.ts` 列 shell、起伪终端；`/api/shells` 和 `/ws/term` 接到界面现有的终端接口（`shells`、`startTerm`，`web.tsx` 里实现），浏览器、桌面版走同一份；壳里的 `portable-pty`、`term_*`、`panel.rs` 已删掉；屏幕恢复第二版再做。）
+8. **HTML 预览搬进 jade**。（已做，2026-12-18：`apps/jade/plugins/webui/preview.ts` 用 Node 重写 `preview.rs`，在另一个随机端口上起只读静态服务（只听 127.0.0.1、令牌、工作区 id、不出工作区、.git 不给、限 50 MB）；`/api/previewUrl` 给网址，`PanelHost.previewUrl` 在浏览器和桌面版都走它；保留了 static（`sandbox=""`，不跑脚本、只许本服务的样式/图片/字体）和 `?mode=run`（`sandbox="allow-scripts"`）两种模式；壳里的 `preview.rs`、`preview_root` 和 `panel.rs` 已删掉，主页面 CSP 的 `frame-src` 只放行预览端口。）
 
 ## 10. 待定
 
 - 手机访问：dsh-desktop 的做法是壳自己在前面挂一个网关（配对、限时），jade/webui 仍只听 127.0.0.1。可以照搬。
-- 终端、HTML 预览搬进 jade（2026-12-18 查了 dsh 的做法，计划见第 9 节第 7、8 步）：
-  - **终端**（已做，第 7 步）：dsh 用 node-pty 1.2.0-beta（`dsh-subprocess-local`）。它带 win32/darwin/linux 的 x64、arm64 预编译二进制（Windows 用 conpty），安装脚本先用预编译的，没有才 `node-gyp rebuild`，常见平台不用编译；用 `createLazyRequire` 按需加载，加载失败只报"终端不可用"，别的照常。jade 照这个做，详见 4.6 和第 9 节第 7 步。
-  - **预览**：dsh 不另开端口。文件预览里的 HTML，静态的是 `<iframe srcdoc sandbox="">`；交互的是先读出静态声明的本地 `<script src>`、`<link rel=stylesheet>`，打成引导页放进 Blob URL，再 `<iframe sandbox="allow-scripts">`。没有 `allow-same-origin`，origin 是不透明的，碰不到界面的令牌和 `/api`，iframe 也不能向宿主要文件。缺点是图片、`fetch` 相对路径、ES module 的 `import` 都不行。另外 Blob 文档继承父页面的 CSP，jade 的 CSP 会拦掉引导页的内联脚本，照搬要用 nonce/hash 或另想办法。dsh 侧栏的浏览器是可以关 sandbox 的 iframe，拒绝打开 dsh 自己的 origin。
 - 第 6.2 节的插槽第一版够不够：定时任务页、模型页、插件页、权限模式页已经用 `page` 磨过；`sidebar`、`toolbar`、`panel`、`block`、`theme`、`strings` 还没有内置插件用，冻结 `@uncarved/jade-api/web` 之前要么各找一个真实用法，要么先标成实验性的。
 - `jade/desktop` 还可选依赖 `models@1`、`modes@1`、`cost@1`、`undo@1` 等：用于会话卡片、`model`/`mode` 通知、活动图和 turn diff。要审一下哪些还算"让它认识我"，能挪到 `plugin/call` 或插槽的就挪。
