@@ -14,8 +14,6 @@ import { isNewer } from "../updates.ts";
 import type { DesktopUpdateController } from "../desktop-updates.ts";
 import type { Release } from "../updates.ts";
 import { I } from "./icons.tsx";
-import { ModelsPage } from "./Models.tsx";
-import { PluginsPage } from "./Plugins.tsx";
 import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
 
 const m = messages(
@@ -23,9 +21,6 @@ const m = messages(
     settings: "Settings",
     close: "Close (Esc)",
     general: "General",
-    models: "Models",
-    plugins: "Plugins",
-    permissions: "Permissions",
     about: "About",
     system: "System",
     light: "Light",
@@ -44,9 +39,6 @@ const m = messages(
     sidebarKeys: "shows or hides it.",
     hideCapture: "Hide from screen capture during computer use",
     hideCaptureHint: "While jade is using the computer, its screenshots don't show this window and it can't click it (nor can your own screenshots or screen sharing at that moment). The rest of the time the window can be captured as usual.",
-    permissionMode: "Permission mode",
-    permissionModeHint: "What jade may do without asking. The same choice is under the message box.",
-    noModes: "This jade has no permission modes.",
     jadeNotRunning: "not running",
     protocol: "Protocol",
     jadeHome: "Jade home",
@@ -89,9 +81,6 @@ const m = messages(
     settings: "设置",
     close: "关闭 (Esc)",
     general: "通用",
-    models: "模型",
-    plugins: "插件",
-    permissions: "权限",
     about: "关于",
     system: "跟随系统",
     light: "浅色",
@@ -110,9 +99,6 @@ const m = messages(
     sidebarKeys: "显示或隐藏侧栏。",
     hideCapture: "操作电脑时不出现在截图里",
     hideCaptureHint: "jade 操作电脑（computer use）期间，它的截图里没有这个窗口，也点不到它（这时你自己截图、共享屏幕也看不到它）。其余时间可以照常截到这个窗口。",
-    permissionMode: "权限模式",
-    permissionModeHint: "jade 不用问就能做哪些事。输入框下面也能选。",
-    noModes: "这个 jade 没有权限模式。",
     jadeNotRunning: "没有在运行",
     protocol: "协议",
     jadeHome: "Jade 主目录",
@@ -153,11 +139,8 @@ const m = messages(
   },
 );
 
-const PAGES: { key: SettingsPage; label: () => string; icon: () => JSX.Element }[] = [
+const HOST_PAGES: { key: SettingsPage; label: () => string; icon: () => JSX.Element }[] = [
   { key: "general", label: () => m().general, icon: () => <I.settings /> },
-  { key: "models", label: () => m().models, icon: () => <I.model /> },
-  { key: "plugins", label: () => m().plugins, icon: () => <I.plugin /> },
-  { key: "permissions", label: () => m().permissions, icon: () => <I.mode /> },
   { key: "about", label: () => m().about, icon: () => <I.info /> },
 ];
 
@@ -217,12 +200,15 @@ function Row(props: { title: string; hint?: JSX.Element; children: JSX.Element }
  */
 async function syncJadeUpdates(app: App, ws: string | undefined, patch: Record<string, boolean | string>) {
   const targets = new Set([...(ws ? [ws] : []), ...app.running()]);
-  const results: Awaited<ReturnType<App["setPlugin"]>>[] = [];
-  for (const target of [...targets].filter((target) => app.state.workspaces[target]?.info?.services.update)) {
-    results.push(await app.setPlugin(target, "jade/update", Object.keys(patch)[0]!, Object.values(patch)[0]!));
+  const [key, value] = Object.entries(patch)[0]!;
+  for (const target of [...targets].filter((target) => app.state.workspaces[target]?.info?.services.plugins)) {
+    try {
+      await app.serviceCall(target, "settings@1", "set", ["jade/update", key, value]);
+    } catch (e) {
+      app.toast(e instanceof Error ? e.message : String(e));
+      return;
+    }
   }
-  const error = results.find((r) => "error" in r);
-  if (error && "error" in error) app.toast(error.error);
 }
 
 const timeText = (at: number | undefined) => at === undefined ? m().neverChecked : new Date(at).toLocaleString();
@@ -475,10 +461,15 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
 
   const pluginPages = () => slots.pages("settings");
   const extraPages = () => {
-    const builtIn = new Set<string>(PAGES.map((p) => p.key));
+    const builtIn = new Set<string>(HOST_PAGES.map((p) => p.key));
     return pluginPages().filter((p) => !builtIn.has(p.id));
   };
-  const customPage = () => pluginPages().find((p) => p.id === page());
+  const activePage = () => {
+    const p = page();
+    if (p === "general" || p === "about" || pluginPages().some((x) => x.id === p)) return p;
+    return "general";
+  };
+  const customPage = () => pluginPages().find((p) => p.id === activePage());
   const allLanguages = () => {
     const builtIn = new Set<string>(LANGUAGES.map((l) => l.key));
     return [...LANGUAGES, ...slots.locales().filter((l) => !builtIn.has(l.key)).map((l) => ({ key: l.key as Language, label: () => l.label }))];
@@ -494,31 +485,32 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
     ];
   };
 
+  const navHost = (p: (typeof HOST_PAGES)[number]) => {
+    const override = () => pluginPages().find((x) => x.id === p.key);
+    return (
+      <button class={`nav-item ${activePage() === p.key ? "on" : ""}`} onClick={() => setPage(p.key)}>
+        <Show when={override()?.icon} fallback={p.icon()}>
+          {(ic) => <SlotIcon name={ic()} />}
+        </Show>{" "}
+        <span>{override() ? resolveText(override()!.title, locale()) : p.label()}</span>
+      </button>
+    );
+  };
+
   return (
     <div class="overlay" onMouseDown={(e) => e.target === e.currentTarget && close()}>
       <div class="settings" role="dialog" aria-label={m().settings}>
         <nav class="settings-nav">
           <div class="settings-title">{m().settings}</div>
-          <For each={PAGES}>
-            {(p) => {
-              const override = () => pluginPages().find((x) => x.id === p.key);
-              return (
-                <button class={`nav-item ${page() === p.key ? "on" : ""}`} onClick={() => setPage(p.key)}>
-                  <Show when={override()?.icon} fallback={p.icon()}>
-                    {(ic) => <SlotIcon name={ic()} />}
-                  </Show>{" "}
-                  <span>{override() ? resolveText(override()!.title, locale()) : p.label()}</span>
-                </button>
-              );
-            }}
-          </For>
+          {navHost(HOST_PAGES[0]!)}
           <For each={extraPages()}>
             {(p) => (
-              <button class={`nav-item ${page() === p.id ? "on" : ""}`} onClick={() => setPage(p.id)}>
+              <button class={`nav-item ${activePage() === p.id ? "on" : ""}`} onClick={() => setPage(p.id)}>
                 <SlotIcon name={p.icon} /> <span>{resolveText(p.title, locale())}</span>
               </button>
             )}
           </For>
+          {navHost(HOST_PAGES[1]!)}
         </nav>
         <div class="settings-page">
           <button class="icon-button settings-close" title={m().close} onClick={close}>
@@ -528,7 +520,7 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
             when={customPage()}
             fallback={
               <>
-          <Show when={page() === "general"}>
+          <Show when={activePage() === "general"}>
             <h2>{m().general}</h2>
             <section class="set-section">
               <div class="set-head">
@@ -584,47 +576,7 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
               </div>
             </section>
           </Show>
-          <Show when={page() === "models"}>
-            <h2>{m().models}</h2>
-            <Ready>
-              <ModelsPage app={props.app} ws={ws()!} />
-            </Ready>
-          </Show>
-          <Show when={page() === "plugins"}>
-            <h2>{m().plugins}</h2>
-            <Ready>
-              <PluginsPage app={props.app} ws={ws()!} />
-            </Ready>
-          </Show>
-          <Show when={page() === "permissions"}>
-            <h2>{m().permissions}</h2>
-            <Ready>
-              <section class="set-section">
-                <div class="set-head">
-                  <div>
-                    <div class="set-title">{m().permissionMode}</div>
-                    <div class="set-row-hint">{m().permissionModeHint}</div>
-                  </div>
-                </div>
-                <Show when={w()!.modes?.length} fallback={<div class="set-empty">{m().noModes}</div>}>
-                  <div class="list-card" role="radiogroup">
-                    <For each={w()!.modes}>
-                      {(m) => (
-                        <button class={`set-item option ${w()!.mode === m.name ? "on" : ""}`} role="radio" aria-checked={w()!.mode === m.name} onClick={() => void props.app.setMode(ws()!, m.name)}>
-                          <span class="radio" />
-                          <span class="set-row-text">
-                            <span class="set-row-title">{m.name}</span>
-                            <span class="set-row-hint">{m.description}</span>
-                          </span>
-                        </button>
-                      )}
-                    </For>
-                  </div>
-                </Show>
-              </section>
-            </Ready>
-          </Show>
-          <Show when={page() === "about"}>
+          <Show when={activePage() === "about"}>
             <h2>{m().about}</h2>
             <section class="set-section">
               <div class="list-card">
@@ -659,7 +611,9 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
             {(p) => (
               <>
                 <h2>{resolveText(p().title, locale())}</h2>
-                <SlotMount plugin={p().plugin} key={p().id} render={(el) => p().render(el, createWebContext(props.app, p().plugin))} />
+                <Ready>
+                  <SlotMount plugin={p().plugin} key={p().id} render={(el) => p().render(el, createWebContext(props.app, p().plugin))} />
+                </Ready>
               </>
             )}
           </Show>

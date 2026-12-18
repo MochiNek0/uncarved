@@ -80,6 +80,11 @@ export function createWebContext(app: App, plugin: string): WebContext {
           shownWorkspaces(app.state).map((k) => app.state.workspaces[k]?.cwd);
           app.currentWs();
           void app.state.current;
+          const sws = app.settingsWs();
+          if (sws) {
+            void app.state.workspaces[sws]?.model;
+            void app.state.workspaces[sws]?.mode;
+          }
           slots.version();
           if (first) {
             first = false;

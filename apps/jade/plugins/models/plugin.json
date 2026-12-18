@@ -3,6 +3,7 @@
   "version": "0.3.0",
   "api": "^1",
   "entry": "./index.ts",
+  "client": "./client.js",
   "provides": ["provider@1", "models@1"],
   "optional": ["ui@1", "commands@1", "update@1"]
 }

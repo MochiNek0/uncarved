@@ -3,5 +3,7 @@
   "version": "0.1.0",
   "api": "^1",
   "entry": "./index.ts",
-  "provides": ["settings@1"]
+  "client": "./client.js",
+  "provides": ["settings@1"],
+  "optional": ["jade@1"]
 }

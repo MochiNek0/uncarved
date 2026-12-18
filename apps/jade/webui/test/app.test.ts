@@ -47,6 +47,7 @@ export default { process(ctx) {
     complete: provider.complete,
     list: async () => ["s1", "s2"],
     saved: async () => ["s1", "s3"],
+    options: async () => ({ current: now.name, saved: ["s1", "s3"], groups: await catalog() }),
     catalog,
     async choose(group, name) {
       if (!(await catalog()).some((g) => g.name === group && g.models.some((m) => m.name === name))) throw new Error("no saved model " + name + " in " + group);
@@ -416,18 +417,18 @@ test("the toolbar's model and mode, commands and completions, a sub-agent's conv
   await until(() => w().model?.effort === undefined, "the effort back to the default");
   expect(await app.chooseModel(ws, "A", "s1")).toBe(true);
   await until(() => w().model?.model === "s1", "back to s1");
-  // 设置里的"模型"页：加一个服务，取模型列表，删掉；出错时返回原因（留在编辑卡片上，不弹提示）
+  // 设置里的"模型"页（经 plugin/call 调 models@1）：加一个服务，取模型列表，删掉；出错时抛原因
   expect(w().info?.services.models).toBe(true);
   const toasts = app.state.toasts.length;
   expect(await app.modelServices(ws)).toEqual([]);
-  const saved = await app.saveService(ws, { name: "D", kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k", models: [{ name: "d1", contextWindow: "128K", vision: true }] });
-  expect(saved).toEqual({ id: "svc1" });
+  const saved = await app.serviceCall<string>(ws, "models@1", "saveService", [{ name: "D", kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k", models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
+  expect(saved).toBe("svc1");
   expect(await app.modelServices(ws)).toEqual([{ id: "svc1", name: "D", label: "D", kind: "openai-compat", baseURL: "https://d.example/v1", hasKey: true, current: false, models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
-  expect(await app.saveService(ws, { kind: "openai-compat", models: [] })).toEqual({ error: "add at least one model" });
-  expect(await app.saveService(ws, { kind: "nope" as never, models: [] })).toMatchObject({ error: expect.stringContaining("service.kind") });
-  expect(await app.fetchModelList(ws, { kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k" })).toEqual({ models: ["m1", "m2"], limits: { m1: { contextWindow: 128000, maxTokens: 8192 } } });
-  expect(await app.fetchModelList(ws, { id: "svc1", kind: "openai-compat" })).toEqual({ error: "could not fetch the model list: HTTP 401" });
-  expect(await app.forgetService(ws, "svc1")).toBeUndefined();
+  const rejected = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)));
+  expect(await rejected(app.serviceCall(ws, "models@1", "saveService", [{ kind: "openai-compat", models: [] }]))).toContain("add at least one model");
+  expect(await app.serviceCall(ws, "models@1", "listService", [{ kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k" }])).toEqual([{ name: "m1", contextWindow: 128000, maxTokens: 8192 }, { name: "m2" }]);
+  expect(await rejected(app.serviceCall(ws, "models@1", "listService", [{ id: "svc1", kind: "openai-compat" }]))).toContain("could not fetch the model list: HTTP 401");
+  await app.serviceCall(ws, "models@1", "deleteService", ["svc1"]);
   expect(await app.modelServices(ws)).toEqual([]);
   expect(app.state.toasts.length).toBe(toasts);
 
@@ -528,35 +529,35 @@ test("the trace lists every step with its times and tokens, follows the session 
   app.shutdown();
 }, 60_000);
 
-test("the Plugins page lists every plugin, changes a plugin's settings and keeps the reason when it refuses", async () => {
+test("the Plugins page lists every plugin via settings@1, changes settings and rejects invalid values", async () => {
   const { cwd, spawn, home } = await setup([]);
+  // 插件页声明替代的命令在对应插件加载后从 "/" 列表里隐去
+  const disposers = [
+    slots.addPage({ id: "jade/settings", layer: "bundled" }, { id: "plugins", where: "settings", title: "Plugins", commands: ["plugins", "suggest", "computer", "search"], render: () => {} }),
+    slots.addPage({ id: "jade/schedule", layer: "bundled" }, { id: "schedules", title: "Scheduled tasks", commands: ["schedule"], render: () => {} }),
+  ];
   const app = createApp(spawn);
-  await app.addFolder(cwd);
-  const ws = keyOf(cwd);
-  expect(app.state.workspaces[ws]!.info?.services.plugins).toBe(true);
-  const plugins = await app.pluginList(ws);
-  const suggest = plugins.find((p) => p.id === "jade/suggest")!;
-  expect(suggest.settings?.fields[0]).toMatchObject({ kind: "toggle", key: "enabled", value: false });
-  expect(plugins.some((p) => p.id === "jade/commands" && !p.settings)).toBe(true);
-  const on = await app.setPlugin(ws, "jade/suggest", "enabled", true);
-  expect(on).toMatchObject({ message: expect.stringContaining("on"), fields: [{ key: "enabled", value: true }, {}] });
-  expect(JSON.parse(await readFile(path.join(home, "state", "suggest.json"), "utf8")).enabled).toBe(true);
-  expect(await app.setPlugin(ws, "jade/suggest", "nope", true)).toEqual({ error: "unknown setting nope" });
-  expect(await app.runPlugin(ws, "jade/suggest", "x")).toMatchObject({ error: expect.stringContaining("no actions") });
-  // "/" 的列表里没有设置页、按钮替代了的命令；插件页声明替代的（schedule）在对应插件加载后也不列
-  const disposeSched = slots.addPage(
-    { id: "jade/schedule", layer: "bundled" },
-    { id: "schedules", title: "Scheduled tasks", commands: ["schedule"], render: () => {} },
-  );
   try {
+    await app.addFolder(cwd);
+    const ws = keyOf(cwd);
+    expect(app.state.workspaces[ws]!.info?.services.plugins).toBe(true);
+    const plugins = await app.serviceCall<{ id?: string; settings?: { fields: { key?: string; value?: unknown }[] } }[]>(ws, "settings@1", "plugins");
+    const suggest = plugins.find((p) => p.id === "jade/suggest")!;
+    expect(suggest.settings?.fields[0]).toMatchObject({ kind: "toggle", key: "enabled", value: false });
+    expect(plugins.some((p) => p.id === "jade/commands" && !p.settings)).toBe(true);
+    const on = await app.serviceCall<{ message?: string; fields: { key?: string; value?: unknown }[] }>(ws, "settings@1", "set", ["jade/suggest", "enabled", true]);
+    expect(on).toMatchObject({ message: expect.stringContaining("on"), fields: [{ key: "enabled", value: true }, {}] });
+    expect(JSON.parse(await readFile(path.join(home, "state", "suggest.json"), "utf8")).enabled).toBe(true);
+    const rejected = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)));
+    expect(await rejected(app.serviceCall(ws, "settings@1", "set", ["jade/suggest", "nope", true]))).toContain("unknown setting nope");
+    expect(await rejected(app.serviceCall(ws, "settings@1", "run", ["jade/suggest", "x"]))).toContain("no actions");
     await until(() => app.state.workspaces[ws]!.commands, "the commands");
     const names = app.state.workspaces[ws]!.commands!.map((c) => c.name);
-    for (const n of ["suggest", "computer", "search", "plugins", "copy", "cost"]) expect(names).not.toContain(n);
-    expect(slots.hiddenCommands().has("schedule")).toBe(true);
+    for (const n of ["suggest", "computer", "search", "plugins", "copy", "cost", "schedule"]) expect(names).not.toContain(n);
   } finally {
-    disposeSched();
+    app.shutdown();
+    for (const d of disposers) d();
   }
-  app.shutdown();
 }, 60_000);
 
 test("plugin/call and plugin pages: scheduled tasks work via jade/schedule's service and sendIn opens a new session in the task's folder", async () => {
@@ -750,13 +751,23 @@ test("jade updates use the settings workspace, and restart waits for the old pro
         const m = JSON.parse(line);
         if (m.method === undefined) return;
         requests.push({ cwd, method: m.method, params: m.params });
+        const p = m.params as { service?: string; method?: string } | undefined;
         const result = m.method === "initialize"
-          ? { protocol: PROTOCOL, jade: id === 1 ? "0.8.0" : "0.9.0", cwd, home: cwd, services: { update: true } }
-          : m.method === "update/check"
-            ? { version: id === 1 ? "0.8.0" : "0.9.0", install: "npm", channel: "stable", ...(id === 1 ? { latest: "0.9.0" } : {}) }
-            : m.method === "update/install" ? { status: "installed" }
-            : m.method === "update/status" ? { busy: false, checkedAt: 123, logPath: "C:/update.log" }
-            : m.method === "update/log" ? { busy: false, lines: ["done"], truncated: false, logPath: "C:/update.log" } : undefined;
+          ? { protocol: PROTOCOL, jade: id === 1 ? "0.8.0" : "0.9.0", cwd, home: cwd, providers: { "updates@1": "jade/update" }, services: { update: true, pluginCall: true } }
+          : m.method === "plugin/call" && p?.service === "updates@1"
+            ? {
+                result:
+                  p.method === "check"
+                    ? { version: id === 1 ? "0.8.0" : "0.9.0", install: "npm", channel: "stable", ...(id === 1 ? { latest: "0.9.0" } : {}) }
+                    : p.method === "install"
+                      ? { status: "installed" }
+                      : p.method === "status"
+                        ? { busy: false, checkedAt: 123, logPath: "C:/update.log" }
+                        : p.method === "log"
+                          ? { busy: false, lines: ["done"], truncated: false, logPath: "C:/update.log" }
+                          : undefined,
+              }
+            : undefined;
         queueMicrotask(() => on.line(JSON.stringify({ jsonrpc: "2.0", id: m.id, ...(result ? { result } : { error: { code: -32601, message: "no" } }) })));
       },
       close: () => {
@@ -775,6 +786,6 @@ test("jade updates use the settings workspace, and restart waits for the old pro
   await app.restartWorkspace(ws);
   expect(events).toEqual(["start 1", "close 1", "start 2"]);
   expect(await app.checkJadeUpdate(ws)).toEqual({ version: "0.9.0", install: "npm", channel: "stable" });
-  expect(requests.filter((r) => r.method.startsWith("update/")).every((r) => r.cwd === app.state.workspaces[ws]!.cwd)).toBe(true);
+  expect(requests.filter((r) => r.method === "plugin/call" && r.params.service === "updates@1").every((r) => r.cwd === app.state.workspaces[ws]!.cwd)).toBe(true);
   app.shutdown();
 });

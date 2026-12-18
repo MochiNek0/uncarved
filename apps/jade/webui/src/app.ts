@@ -8,7 +8,7 @@ import { batch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
-import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelLimit, type ModelOptions, type ModelService, type Opened, type PluginInfo, type ServiceEdit, type SettingField, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
+import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelOptions, type ModelService, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
 import { metricsOf } from "./activity.ts";
 import { linkPath, panel } from "./panel.ts";
 import { prefs } from "./prefs.ts";
@@ -415,22 +415,26 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   }
 
   /**
-   * 窗口里有自己的按钮、菜单、设置页的命令：输入框的 / 列表里不列，打出来照样能用。
-   * 侧栏和新会话（resume、clear）、模型选择（model）、权限模式（mode）、回复上的复制按钮（copy）、状态栏的花费（cost）、
-   * 设置里的建议开关（suggest）、电脑操作（computer）、搜索（search）、"插件"页（plugins）；
-   * 插件页替代的命令（例如 jade/schedule 的 schedule）由插件的 page.commands 声明。
-   * 这是外壳自己的界面，所以名单在外壳里；jade 的 commands/list 全部列出（2026-12-16 起，之前由 jade/desktop 去掉它们）
+   * 窗口里有自己界面的内置命令：输入框的 / 列表里不列，打出来照样能用。
+   * 侧栏和新会话（resume、clear）、回复上的复制按钮（copy）、状态栏的花费（cost）；
+   * 插件页替代的命令（model、mode、plugins、suggest、computer、search、schedule……）由各插件自己的 page.commands 声明。
    */
-  const WINDOW_HAS = new Set(["resume", "clear", "model", "mode", "copy", "cost", "suggest", "computer", "search", "plugins"]);
+  const WINDOW_HAS = new Set(["resume", "clear", "model", "mode", "copy", "cost"]);
 
   /** 握手后：命令、补全的触发字符、插件的键、权限模式（取不到的就没有） */
   async function extras(ws: string, c: Connection, info: InitializeResult) {
     const get = <T>(method: string, ok: boolean) => (ok ? c.request<T>(method, {}).catch(() => undefined) : Promise.resolve(undefined));
+    const modesProvider = info.providers?.["modes@1"] ?? "jade/modes";
     const [commands, completions, keys, modes] = await Promise.all([
       get<CommandInfo[]>("commands/list", true),
       get<CompletionInfo[]>("completions/list", info.services.completions),
       get<{ key: string }[]>("keys/list", info.services.keys),
-      get<{ modes: { name: string; description: string }[] }>("mode/list", info.services.modes),
+      info.services.modes
+        ? c
+            .request<{ result?: { modes: { name: string; description: string }[] } }>("plugin/call", { plugin: modesProvider, service: "modes@1", method: "state", args: [] })
+            .then((r) => r.result)
+            .catch(() => undefined)
+        : Promise.resolve(undefined),
     ]);
     const hidden = slots.hiddenCommands();
     update((a) => {
@@ -1058,8 +1062,24 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
    */
   const settingsWs = () => currentWs() ?? [...conns.keys()][0] ?? state.home;
 
+  /** 经 plugin/call 调用某个工作区里提供 service 的活跃插件（优先用 initialize 报告的提供者，替换内置插件时照样成立） */
+  const DEFAULT_PROVIDERS: Record<string, string> = {
+    "models@1": "jade/models",
+    "modes@1": "jade/modes",
+    "settings@1": "jade/settings",
+    "updates@1": "jade/update",
+  };
+  async function serviceCall<T = unknown>(ws: string, service: string, method: string, args: readonly unknown[] = []): Promise<T> {
+    const c = await connect(ws);
+    if (!c) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
+    const plugin = state.workspaces[ws]?.info?.providers?.[service] ?? DEFAULT_PROVIDERS[service];
+    if (!plugin) throw new Error(`service ${service} is not available`);
+    const r = await request<{ result?: T }>(ws, "plugin/call", { plugin, service, method, args: [...args] });
+    return r.result as T;
+  }
+
   /** 模型选择器打开时取：给了 session 时 current 是那个会话用的，否则是新会话的默认 */
-  const modelOptions = (ws: string, session?: string) => request<ModelOptions>(ws, "model/options", session ? { session } : {});
+  const modelOptions = (ws: string, session?: string) => serviceCall<ModelOptions>(ws, "models@1", "options", session ? [session] : []);
 
   /**
    * 换成保存过的模型、改它的思考力度（effort 是 null 时回到默认）：不经对话框。成为新会话的默认；
@@ -1067,7 +1087,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
    */
   async function chooseModel(ws: string, group: string, name: string, effort?: string | null, session?: string): Promise<boolean> {
     try {
-      await request(ws, "model/choose", { group, name, ...(effort !== undefined ? { effort } : {}), ...(session ? { session } : {}) });
+      await serviceCall(ws, "models@1", "choose", session ? [group, name, session] : [group, name]);
+      if (effort !== undefined) await serviceCall(ws, "models@1", "setEffort", effort === null ? [group, name] : [group, name, effort]);
       return true;
     } catch (e) {
       failed(e);
@@ -1122,46 +1143,14 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
   }
 
-  // 设置里的"模型"页：服务的加、改、删（desktop.md 5.3）。出错时返回原因，留在编辑的卡片上，不弹提示
-  const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
-  const modelServices = (ws: string) => request<{ services: ModelService[] }>(ws, "model/services").then((r) => r.services);
-  const saveService = (ws: string, service: ServiceEdit) =>
-    request<{ id: string }>(ws, "model/save", { service }).then(
-      (r) => ({ id: r.id }),
-      (e: unknown) => ({ error: message(e) }),
-    );
-  const forgetService = (ws: string, id: string) =>
-    request(ws, "model/forget", { id }).then(
-      () => undefined,
-      (e: unknown) => message(e),
-    );
-  const fetchModelList = (ws: string, service: Omit<ServiceEdit, "models">) =>
-    request<{ models: string[]; limits?: Record<string, ModelLimit> }>(ws, "model/fetch", { service }).then(
-      // limits：服务在列表里写了的上下文窗口、输出上限；旧的 jade 不给
-      (r) => ({ models: r.models, limits: r.limits && typeof r.limits === "object" ? r.limits : {} }),
-      (e: unknown) => ({ error: message(e) }),
-    );
+  // 模型选择器用于显示单价提示
+  const modelServices = (ws: string) => serviceCall<ModelService[]>(ws, "models@1", "services");
 
-  // 设置里的"插件"页（desktop.md 5.3）：每个插件的状态，登记了设置的照着画；改不了时返回原因
-  const pluginList = (ws: string) => request<{ plugins: PluginInfo[] }>(ws, "plugins/list").then((r) => r.plugins);
-  const setPlugin = (ws: string, plugin: string, key: string, value: boolean | string) =>
-    request<{ message?: string; fields: SettingField[] }>(ws, "plugins/set", { plugin, key, value }).then(
-      (r) => r,
-      (e: unknown) => ({ error: message(e) }),
-    );
-  const runPlugin = (ws: string, plugin: string, key: string) => {
-    update((a) => void delete a.pluginProgress[plugin]);
-    return request<{ message?: string; fields: SettingField[] }>(ws, "plugins/run", { plugin, key }).then(
-      (r) => r,
-      (e: unknown) => ({ error: message(e) }),
-    ).finally(() => update((a) => void delete a.pluginProgress[plugin]));
-  };
-
-  // 设置里的 Jade 更新：检查立即联网；安装只作用于这次启动的进程，完成后由用户重启当前工作区
-  const checkJadeUpdate = (ws: string, channel: UpdateChannel = "stable") => request<JadeUpdateCheck>(ws, "update/check", { channel });
-  const installJadeUpdate = (ws: string, latest: string) => request<AutoUpdateResult>(ws, "update/install", { latest });
-  const jadeUpdateStatus = (ws: string, channel: UpdateChannel = "stable") => request<UpdateStatus>(ws, "update/status", { channel });
-  const jadeUpdateLog = (ws: string) => request<UpdateLog>(ws, "update/log", { lines: 80 });
+  // 设置里的 Jade 更新（经 jade/update 的 updates@1）：检查立即联网；安装只作用于这次启动的进程，完成后由用户重启当前工作区
+  const checkJadeUpdate = (ws: string, channel: UpdateChannel = "stable") => serviceCall<JadeUpdateCheck>(ws, "updates@1", "check", [channel]);
+  const installJadeUpdate = (ws: string, latest: string) => serviceCall<AutoUpdateResult>(ws, "updates@1", "install", [latest]);
+  const jadeUpdateStatus = (ws: string, channel: UpdateChannel = "stable") => serviceCall<UpdateStatus>(ws, "updates@1", "status", [channel]);
+  const jadeUpdateLog = (ws: string) => serviceCall<UpdateLog>(ws, "updates@1", "log", [80]);
 
   // 插件的浏览器一半：打开/关闭侧栏页、经 plugin/call 调用本插件的服务、在指定工作区发消息（docs/design/web.md 第 6 节）
   const showPage = (id: string | undefined) => setState("page", id);
@@ -1192,7 +1181,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /** 权限模式是整个进程的（desktop.md 第 13 节）：不带会话 */
   async function setMode(ws: string, mode: string) {
-    await request(ws, "mode/set", { mode }).catch(failed);
+    await serviceCall(ws, "modes@1", "set", [mode]).catch(failed);
   }
 
   /** 补全的候选（completions@1） */
@@ -1372,19 +1361,14 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     restartWorkspace,
     reconnect,
     loadActivity,
-    pluginList,
-    setPlugin,
-    runPlugin,
     modelOptions,
     chooseModel,
     modelServices,
-    saveService,
-    forgetService,
-    fetchModelList,
     openSettings,
     closeSettings,
     showPage,
     pluginCall,
+    serviceCall,
     sendIn,
     showView,
     selectStep,

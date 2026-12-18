@@ -47,15 +47,26 @@ export default { process(ctx) {
     current: (s) => ({ kind: "scripted", model: modelOf(s), via: "a script", contextWindow: 1000, vision: true }),
     complete: provider.complete,
     list: async () => [],
+    saved: async () => [],
+    options: async (s) => ({
+      current: modelOf(s),
+      saved: [],
+      groups: [{ name: "g", models: ["s1", "s2"].map((name) => ({ name, ...(name === modelOf(s) ? { current: true } : {}) })) }],
+    }),
     catalog: async (s) => [{ name: "g", models: ["s1", "s2"].map((name) => ({ name, ...(name === modelOf(s) ? { current: true } : {}) })) }],
     choose: async (group, name, s) => {
+      if (s !== undefined && s !== "ok" && !opened.has(s)) throw new Error("no open session " + s);
       if (s) picked.set(s, name);
       for (const fn of watchers) fn();
     },
     setEffort: async () => {},
     subscribe: (fn) => (watchers.add(fn), () => watchers.delete(fn)),
   });
-} };`;
+}, session(ctx) {
+  opened.add(ctx.session.id);
+  ctx.signal.addEventListener("abort", () => opened.delete(ctx.session.id), { once: true });
+} };
+const opened = new Set();`;
 
 type Step = { say: string; delay?: number; usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number } } | { tool: { name: string; input: unknown }; delay?: number };
 type Message = { jsonrpc: "2.0"; id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { code: number; message: string } };
@@ -136,12 +147,16 @@ describe("jade --desktop", () => {
     const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
     expect(info).toMatchObject({ protocol: 1, cwd: d.cwd, home: d.home, model: { kind: "scripted", model: "s1", contextWindow: 1000 }, services: { sessions: true, steer: true, withdraw: true, undo: true, rename: true, update: true } });
     expect(typeof info.jade).toBe("string");
-    // 仓库里运行的 dev 版不能自动安装；手动安装和启动时的自动检查走同一份核心服务
-    expect(await d.call("update/install", { latest: "99.0.0" })).toEqual({ status: "skipped", why: "unsupported" });
-    expect(await d.call("update/status")).toMatchObject({ busy: false });
-    expect(await d.call("update/log", { lines: 2 })).toMatchObject({ lines: [], truncated: false, busy: false });
-    expect(await d.call("update/check", { channel: "bad" })).toMatchObject({ error: { code: -32602 } });
-    expect(await d.call("update/install")).toMatchObject({ error: { code: -32602 } });
+    // 仓库里运行的 dev 版不能自动安装；手动安装和启动时的自动检查经 jade/update 的 updates@1 走同一份核心服务
+    const callUpdate = (method: string, args: unknown[] = []) => d.call("plugin/call", { plugin: "jade/update", service: "updates@1", method, args });
+    expect((await callUpdate("install", ["99.0.0"])).result).toEqual({ status: "skipped", why: "unsupported" });
+    expect((await callUpdate("status")).result).toMatchObject({ busy: false });
+    expect((await callUpdate("log", [2])).result).toMatchObject({ lines: [], truncated: false, busy: false });
+    expect(await callUpdate("check", ["bad"])).toMatchObject({ error: { code: 1007 } });
+    expect(await callUpdate("install")).toMatchObject({ error: { code: 1007 } });
+    // 旧的 update/* 已从协议删掉
+    expect(await d.call("update/check")).toMatchObject({ error: { code: -32601 } });
+    expect(await d.call("update/install", { latest: "99.0.0" })).toMatchObject({ error: { code: -32601 } });
     expect(await d.call("nope")).toMatchObject({ error: { code: -32601 } });
     expect(await d.call("session/submit", { session: "missing", text: "x" })).toMatchObject({ error: { code: 1001 } });
     d.end();
@@ -233,7 +248,7 @@ describe("jade --desktop", () => {
     await d.turnEnded(s, 2);
     expect(d.items(s).filter((i) => i.kind === "system")).toHaveLength(1);
     // 换到 plan 模式：它加了一段，下一次请求是"变了"的一项，轨迹里那一步说加了谁的
-    await d.call("mode/set", { mode: "plan" });
+    await d.call("plugin/call", { plugin: "jade/modes", service: "modes@1", method: "set", args: ["plan"] });
     await d.call("session/submit", { session: s, text: "plan it" });
     await d.turnEnded(s, 3);
     const changed = d.items(s).filter((i) => i.kind === "system");
@@ -430,27 +445,35 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
-  test("the permission mode and the model can be read and changed; changes are notified", async () => {
+  test("the permission mode and the model can be read and changed via plugin/call; changes are notified", async () => {
     const d = await desktop([]);
     const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
-    expect(info).toMatchObject({ mode: "ask", services: { modes: true } });
-    const { modes, current } = await d.call("mode/list", {});
+    expect(info).toMatchObject({ mode: "ask", services: { modes: true }, providers: { "modes@1": "jade/modes", "models@1": "test/fake-model" } });
+    // 旧的 mode/*、model/* 已从协议删掉
+    expect(await d.call("mode/list")).toMatchObject({ error: { code: -32601 } });
+    expect(await d.call("mode/set", { mode: "auto" })).toMatchObject({ error: { code: -32601 } });
+    expect(await d.call("model/options")).toMatchObject({ error: { code: -32601 } });
+    expect(await d.call("model/services")).toMatchObject({ error: { code: -32601 } });
+
+    const callModes = (method: string, args: unknown[] = []) => d.call("plugin/call", { plugin: "jade/modes", service: "modes@1", method, args });
+    const callModels = (method: string, args: unknown[] = []) => d.call("plugin/call", { plugin: info.providers["models@1"], service: "models@1", method, args });
+    const { modes, current } = (await callModes("state")).result;
     expect(current).toBe("ask");
     expect(modes.map((m: { name: string }) => m.name)).toContain("auto");
-    expect(await d.call("mode/set", { mode: "auto" })).toEqual({});
+    expect(await callModes("set", ["auto"])).toEqual({});
     expect((await d.next((m) => m.method === "mode")).params).toEqual({ mode: "auto" });
-    expect(await d.call("mode/set", { mode: "nope" })).toMatchObject({ error: { code: -32602 } });
-    expect(await d.call("model/options")).toEqual({ current: "s1", saved: [], groups: [{ name: "g", models: [{ name: "s1", current: true }, { name: "s2" }] }] });
+    expect(await callModes("set", ["nope"])).toMatchObject({ error: { code: 1007 } });
+    expect((await callModels("options")).result).toEqual({ current: "s1", saved: [], groups: [{ name: "g", models: [{ name: "s1", current: true }, { name: "s2" }] }] });
     // 每个会话用自己的模型：session/open 说它用的，换一个会话的不影响另一个，带 session 的 model 通知说是哪个会话的
     const one = (await d.call("session/open")) as { session: string; model?: { model: string } };
     const two = (await d.call("session/open")) as { session: string; model?: { model: string } };
     expect(one.model).toMatchObject({ model: "s1", contextWindow: 1000 });
-    expect(await d.call("model/choose", { group: "g", name: "s2", session: one.session })).toEqual({});
+    expect(await callModels("choose", ["g", "s2", one.session])).toEqual({});
     expect((await d.next((m) => m.method === "model" && m.params?.session === one.session)).params).toMatchObject({ model: { model: "s2" } });
     expect((await d.next((m) => m.method === "model" && m.params?.session === two.session)).params).toMatchObject({ model: { model: "s1" } });
-    expect(await d.call("model/options", { session: one.session })).toMatchObject({ current: "s2", groups: [{ models: [{ name: "s1" }, { name: "s2", current: true }] }] });
-    expect(await d.call("model/options", { session: two.session })).toMatchObject({ current: "s1" });
-    expect(await d.call("model/choose", { group: "g", name: "s2", session: "nope" })).toMatchObject({ error: { code: expect.any(Number) } });
+    expect((await callModels("options", [one.session])).result).toMatchObject({ current: "s2", groups: [{ models: [{ name: "s1" }, { name: "s2", current: true }] }] });
+    expect((await callModels("options", [two.session])).result).toMatchObject({ current: "s1" });
+    expect(await callModels("choose", ["g", "s2", "nope"])).toMatchObject({ error: { code: 1007 } });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);
@@ -618,11 +641,16 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
-  test("plugins/list gives every plugin's state and the settings plugins register; plugins/set changes them", async () => {
+  test("settings@1 via plugin/call gives every plugin's state and changes registered settings; old plugins/* methods are removed", async () => {
     const d = await desktop([]);
     const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
     expect(info.services).toMatchObject({ activity: true, plugins: true });
-    const list = async () => (await d.call("plugins/list")).plugins as { id?: string; state: string; settings?: { title: string; fields: { key?: string; value?: unknown }[] } }[];
+    // 旧的 plugins/* 已从协议删掉
+    expect(await d.call("plugins/list")).toMatchObject({ error: { code: -32601 } });
+    expect(await d.call("plugins/set", { plugin: "jade/suggest", key: "enabled", value: true })).toMatchObject({ error: { code: -32601 } });
+
+    const callSettings = (method: string, args: unknown[] = []) => d.call("plugin/call", { plugin: "jade/settings", service: "settings@1", method, args });
+    const list = async () => (await callSettings("plugins")).result as { id?: string; state: string; settings?: { title: string; fields: { key?: string; value?: unknown }[] } }[];
     const suggest = (await list()).find((p) => p.id === "jade/suggest")!;
     expect(suggest.state).toBe("active");
     expect(suggest.settings).toMatchObject({ title: "Prompt suggestions", fields: [{ kind: "toggle", key: "enabled", value: false }, { kind: "choice", key: "model", value: "" }] });
@@ -631,17 +659,17 @@ describe("jade --desktop", () => {
     expect((await list()).find((p) => p.id === "jade/commands")).toMatchObject({ state: "active" });
     expect((await list()).find((p) => p.id === "jade/commands")?.settings).toBeUndefined();
 
-    const set = await d.call("plugins/set", { plugin: "jade/suggest", key: "enabled", value: true });
+    const set = (await callSettings("set", ["jade/suggest", "enabled", true])).result;
     expect(set.message).toContain("suggestions are on");
     expect(set.fields[0]).toMatchObject({ key: "enabled", value: true });
     // 和 /suggest 存在同一个文件
     expect(JSON.parse(await readFile(path.join(d.home, "state", "suggest.json"), "utf8"))).toMatchObject({ enabled: true });
     // 插件拒绝的值：1007 带原因，什么都不改
-    expect(await d.call("plugins/set", { plugin: "jade/suggest", key: "enabled", value: "yes" })).toMatchObject({ error: { code: 1007, message: "unknown setting enabled" } });
+    expect(await callSettings("set", ["jade/suggest", "enabled", "yes"])).toMatchObject({ error: { code: 1007, message: "unknown setting enabled" } });
     expect(JSON.parse(await readFile(path.join(d.home, "state", "suggest.json"), "utf8"))).toMatchObject({ enabled: true });
-    expect(await d.call("plugins/set", { plugin: "test/fake-model", key: "x", value: true })).toMatchObject({ error: { code: -32601 } });
+    expect(await callSettings("set", ["test/fake-model", "x", true])).toMatchObject({ error: { code: -32601 } });
     // 搜索服务的密钥：不给出，只说存着；写进 .env
-    expect(await d.call("plugins/set", { plugin: "jade/web", key: "tavily", value: "tvly-123" })).toMatchObject({ message: "Web search is on with Tavily." });
+    expect((await callSettings("set", ["jade/web", "tavily", "tvly-123"])).result).toMatchObject({ message: "Web search is on with Tavily." });
     const web = (await list()).find((p) => p.id === "jade/web")!.settings!.fields.find((f) => f.key === "tavily");
     expect(web).toMatchObject({ kind: "text", value: "", secret: true, saved: true });
     expect(await readFile(path.join(d.home, ".env"), "utf8")).toContain("TAVILY_API_KEY=tvly-123");

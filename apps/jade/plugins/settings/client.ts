@@ -1,0 +1,468 @@
+// jade/settings 的浏览器一半（docs/design/web.md 第 6、9 节）：
+// 经 web.page 登记设置里的"插件"页，经 ctx.call("settings@1", …) 读取全部插件状态和设置面板、修改设置、执行按钮。
+// 停用 jade/settings 时这一页自然不存在。
+
+import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
+import type { PluginSettingEntry, SettingActionResult, SettingField } from "./types.ts";
+
+const EN = {
+  title: "Plugins",
+  loading: "Loading",
+  retry: "Retry",
+  pluginSettings: "Plugin settings",
+  pluginSettingsHint: "Changes are saved at once, in the jade home folder, and apply in every folder.",
+  noSettings: "No plugin has settings.",
+  allPlugins: "All plugins",
+  loaded: (n: number, inactive: number) => `${n} loaded this time${inactive ? ` · ${inactive} not active` : ""}`,
+  search: "Search plugins",
+  noMatch: "No plugin matches.",
+  saved: "saved",
+  remove: "Remove",
+  save: "Save",
+};
+
+const ZH: typeof EN = {
+  title: "插件",
+  loading: "加载中",
+  retry: "重试",
+  pluginSettings: "插件设置",
+  pluginSettingsHint: "改动马上保存在 jade 主目录里，所有文件夹都生效。",
+  noSettings: "没有插件有设置项。",
+  allPlugins: "全部插件",
+  loaded: (n, inactive) => `这次加载了 ${n} 个${inactive ? ` · ${inactive} 个未启用` : ""}`,
+  search: "搜索插件",
+  noMatch: "没有匹配的插件。",
+  saved: "已保存",
+  remove: "删除",
+  save: "保存",
+};
+
+const msg = (loc: string) => (loc === "zh" ? ZH : EN);
+const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const nameOf = (p: PluginSettingEntry) => p.id ?? p.dir.split(/[\\/]/).at(-1) ?? p.dir;
+
+function h<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs?: { className?: string; title?: string; text?: string; disabled?: boolean; type?: string; role?: string; ariaChecked?: string; ariaLabel?: string },
+  ...children: (Node | string | undefined | false)[]
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  if (attrs?.className) el.className = attrs.className;
+  if (attrs?.title !== undefined) el.title = attrs.title;
+  if (attrs?.text !== undefined) el.textContent = attrs.text;
+  if (attrs?.disabled && "disabled" in el) (el as HTMLButtonElement).disabled = true;
+  if (attrs?.type && "type" in el) (el as HTMLInputElement).type = attrs.type;
+  if (attrs?.role) el.setAttribute("role", attrs.role);
+  if (attrs?.ariaChecked !== undefined) el.setAttribute("aria-checked", attrs.ariaChecked);
+  if (attrs?.ariaLabel !== undefined) el.setAttribute("aria-label", attrs.ariaLabel);
+  for (const c of children) {
+    if (!c) continue;
+    el.append(typeof c === "string" ? document.createTextNode(c) : c);
+  }
+  return el;
+}
+
+/** 简单的弹出菜单，点击外面或按 Esc 关闭 */
+function createChoiceMenu(
+  field: Extract<SettingField, { kind: "choice" }>,
+  busy: boolean,
+  ctx: WebContext,
+  cleanups: (() => void)[],
+  onSelect: (v: string) => void,
+): HTMLElement {
+  const wrap = h("div", { className: "menu select-menu" });
+  const current = field.options.find((o) => o.value === field.value);
+  const btn = h(
+    "button",
+    { className: "menu-button", title: field.disabled ?? field.label },
+    h("span", { className: "label", text: current?.label ?? field.value }),
+    busy ? ctx.icon("busy", { size: 13, spin: true }) : ctx.icon("menu", { size: 13 }),
+  );
+  let pop: HTMLElement | undefined;
+
+  const close = () => {
+    if (!pop) return;
+    pop.remove();
+    pop = undefined;
+    document.removeEventListener("mousedown", onOut);
+    document.removeEventListener("keydown", onKey, true);
+  };
+  const onOut = (e: MouseEvent) => {
+    if (!wrap.contains(e.target as Node)) close();
+  };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    }
+  };
+  cleanups.push(close);
+
+  btn.addEventListener("click", () => {
+    if (pop) return close();
+    const list = h("div", { className: "menu-list" });
+    for (const o of field.options) {
+      const item = h(
+        "button",
+        { className: `menu-item ${o.value === field.value ? "on" : ""}`, disabled: Boolean(field.disabled) },
+        h("span", { className: "check" }, o.value === field.value ? ctx.icon("done") : undefined),
+        h("span", { className: "menu-text" }, h("span", { text: o.label }), o.hint ? h("span", { className: "hint", text: o.hint }) : undefined),
+      );
+      item.addEventListener("click", () => {
+        close();
+        if (o.value !== field.value) onSelect(o.value);
+      });
+      list.append(item);
+    }
+    pop = h("div", { className: "menu-pop right" }, list);
+    wrap.append(pop);
+    document.addEventListener("mousedown", onOut);
+    document.addEventListener("keydown", onKey, true);
+  });
+
+  wrap.append(btn);
+  return wrap;
+}
+
+function renderPluginCard(plugin: PluginSettingEntry, ctx: WebContext, pageCleanups: (() => void)[]): HTMLElement {
+  const id = plugin.id!;
+  const meta = plugin.settings!;
+  let fields: SettingField[] = meta.fields;
+  let error: string | undefined = meta.error;
+  let busyKey: string | undefined;
+  let progressText: string | undefined;
+  let disposed = false;
+  let poll: ReturnType<typeof setInterval> | undefined;
+  const drafts = new Map<string, string>();
+  let cardCleanups: (() => void)[] = [];
+
+  const clearCard = () => {
+    for (const fn of cardCleanups) fn();
+    cardCleanups = [];
+  };
+  pageCleanups.push(() => {
+    disposed = true;
+    clearInterval(poll);
+    clearCard();
+  });
+
+  const card = h("div", { className: "plugin-card" });
+
+  const applyResult = (r: SettingActionResult) => {
+    error = undefined;
+    fields = r.fields;
+    if (r.message) ctx.toast(r.message, "info");
+  };
+
+  const setVal = async (key: string, value: boolean | string) => {
+    busyKey = key;
+    draw();
+    try {
+      const r = await ctx.call<SettingActionResult>("settings@1", "set", [id, key, value]);
+      if (disposed) return;
+      drafts.delete(key);
+      applyResult(r);
+    } catch (e) {
+      if (disposed) return;
+      error = errMsg(e);
+    } finally {
+      if (!disposed) {
+        busyKey = undefined;
+        draw();
+      }
+    }
+  };
+
+  const runAction = async (key: string) => {
+    busyKey = key;
+    progressText = undefined;
+    draw();
+    poll = setInterval(() => {
+      void ctx
+        .call<string | undefined>("settings@1", "progress", [id])
+        .then((line) => {
+          if (disposed || !busyKey) return;
+          if (line && line !== progressText) {
+            progressText = line;
+            draw();
+          }
+        })
+        .catch(() => {});
+    }, 350);
+    try {
+      const r = await ctx.call<SettingActionResult>("settings@1", "run", [id, key]);
+      if (disposed) return;
+      applyResult(r);
+    } catch (e) {
+      if (disposed) return;
+      error = errMsg(e);
+    } finally {
+      clearInterval(poll);
+      poll = undefined;
+      if (!disposed) {
+        busyKey = undefined;
+        progressText = undefined;
+        draw();
+      }
+    }
+  };
+
+  const draw = () => {
+    clearCard();
+    card.textContent = "";
+    const m = msg(ctx.locale);
+
+    card.append(
+      h("div", { className: "plugin-card-head" }, ctx.icon("plugin", { size: 16 }), h("span", { className: "plugin-card-title", text: meta.title }), h("span", { className: "tag mono", text: id })),
+    );
+    if (meta.description) card.append(h("div", { className: "set-row-hint plugin-card-desc", text: meta.description }));
+
+    const list = h("div", { className: "plugin-fields" });
+    for (const f of fields) {
+      if (f.kind === "note") {
+        const iconName = f.tone === "ok" ? "done" : f.tone ? "warning" : "info";
+        list.append(h("div", { className: `field-note ${f.tone ?? ""}` }, ctx.icon(iconName, { size: 14 }), h("span", { text: f.text })));
+        continue;
+      }
+
+      const row = h(
+        "div",
+        { className: `plugin-field ${f.kind === "text" ? "stacked" : ""}`, title: f.disabled },
+        h("div", { className: "set-row-text" }, h("div", { className: "set-row-title", text: f.label }), f.hint ? h("div", { className: "set-row-hint", text: f.hint }) : undefined),
+      );
+
+      if (f.kind === "toggle") {
+        const sw = h(
+          "button",
+          {
+            className: `switch ${f.value ? "on" : ""}`,
+            role: "switch",
+            ariaChecked: String(f.value),
+            ariaLabel: f.label,
+            disabled: Boolean(f.disabled) || busyKey === f.key,
+          },
+          h("span", { className: "switch-knob" }),
+        );
+        sw.addEventListener("click", () => void setVal(f.key, !f.value));
+        row.append(sw);
+      } else if (f.kind === "choice") {
+        row.append(createChoiceMenu(f, busyKey === f.key, ctx, cardCleanups, (v) => void setVal(f.key, v)));
+      } else if (f.kind === "text") {
+        const wrap = h("div", { className: "key-field" });
+        const draft = drafts.get(f.key);
+        const savedEl = h("span", { className: "key-saved" }, h("span", { className: "key-dot ok" }), ` ${m.saved}`);
+        const input = h("input", { type: f.secret ? "password" : "text", disabled: Boolean(f.disabled) });
+        input.value = draft ?? (f.secret ? "" : f.value);
+        input.placeholder = f.placeholder ?? "";
+        input.autocomplete = "off";
+        input.spellcheck = false;
+
+        const actionSlot = h("span");
+        const saveNow = () => {
+          const v = drafts.get(f.key);
+          if (v === undefined) return;
+          void setVal(f.key, v);
+        };
+        const syncActions = () => {
+          const hasDraft = drafts.has(f.key);
+          savedEl.style.display = f.saved && !hasDraft ? "" : "none";
+          actionSlot.textContent = "";
+          if (hasDraft) {
+            const btn = h(
+              "button",
+              { className: "primary small", disabled: busyKey === f.key },
+              busyKey === f.key ? ctx.icon("busy", { size: 13, spin: true }) : undefined,
+              m.save,
+            );
+            btn.addEventListener("click", saveNow);
+            actionSlot.append(btn);
+          } else if (f.saved && !f.disabled) {
+            const btn = h("button", { className: "link danger", disabled: busyKey === f.key, text: m.remove });
+            btn.addEventListener("click", () => void setVal(f.key, ""));
+            actionSlot.append(btn);
+          }
+        };
+        input.addEventListener("input", () => {
+          drafts.set(f.key, input.value);
+          syncActions();
+        });
+        input.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") saveNow();
+        });
+        syncActions();
+        wrap.append(savedEl, input, actionSlot);
+        row.append(wrap);
+      } else if (f.kind === "action") {
+        const iconEl =
+          busyKey === f.key
+            ? ctx.icon("busy", { size: 13, spin: true })
+            : f.disabled
+              ? ctx.icon("done", { size: 13 })
+              : ctx.icon("download", { size: 13 });
+        const btn = h("button", { className: "small", disabled: Boolean(f.disabled) || Boolean(busyKey) }, iconEl, f.button);
+        btn.addEventListener("click", () => void runAction(f.key));
+        row.append(btn);
+      }
+
+      list.append(row);
+    }
+    card.append(list);
+
+    if (busyKey && progressText) {
+      card.append(h("div", { className: "field-note" }, ctx.icon("busy", { size: 14, spin: true }), h("span", { text: progressText })));
+    }
+    if (error) {
+      card.append(h("div", { className: "form-error" }, ctx.icon("error", { size: 14 }), " ", h("span", { text: error })));
+    }
+  };
+
+  draw();
+  return card;
+}
+
+function renderPluginsPage(root: HTMLElement, ctx: WebContext): () => void {
+  let plugins: PluginSettingEntry[] | undefined;
+  let failed: string | undefined;
+  let query = "";
+  let disposed = false;
+  let subCleanups: (() => void)[] = [];
+
+  const clearSubs = () => {
+    for (const fn of subCleanups) fn();
+    subCleanups = [];
+  };
+
+  const load = () =>
+    ctx
+      .call<PluginSettingEntry[]>("settings@1", "plugins")
+      .then((list) => {
+        if (disposed) return;
+        failed = undefined;
+        plugins = list;
+        draw();
+      })
+      .catch((e: unknown) => {
+        if (disposed) return;
+        failed = errMsg(e);
+        draw();
+      });
+
+  const drawList = (container: HTMLElement, list: PluginSettingEntry[]) => {
+    const m = msg(ctx.locale);
+    container.textContent = "";
+    const q = query.trim().toLowerCase();
+    const all = [...list].sort((a, b) => Number(a.state === "active") - Number(b.state === "active") || nameOf(a).localeCompare(nameOf(b)));
+    const shown = q ? all.filter((p) => nameOf(p).toLowerCase().includes(q) || p.state.includes(q)) : all;
+    if (shown.length === 0) {
+      container.append(h("div", { className: "plugin-row t-dim", text: m.noMatch }));
+      return;
+    }
+    for (const p of shown) {
+      container.append(
+        h(
+          "div",
+          { className: "plugin-row", title: p.dir },
+          h("span", { className: `state-dot ${p.state === "active" ? "ok" : "off"}` }),
+          h(
+            "span",
+            { className: "plugin-row-text" },
+            h("span", { className: "plugin-name mono", text: nameOf(p) }),
+            p.reason ? h("span", { className: "set-row-hint", text: p.reason }) : undefined,
+          ),
+          p.layer !== "bundled" ? h("span", { className: "tag", text: p.layer }) : undefined,
+          p.state !== "active" ? h("span", { className: "tag warn", text: p.state }) : undefined,
+          h("span", { className: "t-dim plugin-version", text: p.version ? `v${p.version}` : "" }),
+        ),
+      );
+    }
+  };
+
+  const draw = () => {
+    clearSubs();
+    root.textContent = "";
+    const m = msg(ctx.locale);
+
+    if (!plugins) {
+      if (failed) {
+        const retry = h("button", { className: "link", text: m.retry });
+        retry.addEventListener("click", () => void load());
+        root.append(h("p", { className: "t-error" }, `${failed} `, retry));
+      } else {
+        root.append(h("div", { className: "t-dim set-loading" }, ctx.icon("busy", { spin: true }), ` ${m.loading}`));
+      }
+      return;
+    }
+
+    const configurable = plugins.filter((p) => p.settings && p.id);
+    const settingsSection = h(
+      "section",
+      { className: "set-section" },
+      h("div", { className: "set-head" }, h("div", undefined, h("div", { className: "set-title", text: m.pluginSettings }), h("div", { className: "set-row-hint", text: m.pluginSettingsHint }))),
+    );
+    if (configurable.length === 0) {
+      settingsSection.append(h("div", { className: "set-empty", text: m.noSettings }));
+    } else {
+      const cards = h("div", { className: "plugin-cards" });
+      for (const p of configurable) cards.append(renderPluginCard(p, ctx, subCleanups));
+      settingsSection.append(cards);
+    }
+    root.append(settingsSection);
+
+    const inactive = plugins.filter((p) => p.state !== "active").length;
+    const searchInput = h("input");
+    searchInput.value = query;
+    searchInput.placeholder = m.search;
+    searchInput.spellcheck = false;
+    const listCard = h("div", { className: "list-card" });
+    searchInput.addEventListener("input", () => {
+      query = searchInput.value;
+      if (plugins) drawList(listCard, plugins);
+    });
+    drawList(listCard, plugins);
+
+    root.append(
+      h(
+        "section",
+        { className: "set-section" },
+        h(
+          "div",
+          { className: "set-head" },
+          h("div", undefined, h("div", { className: "set-title", text: m.allPlugins }), h("div", { className: "set-row-hint", text: m.loaded(plugins.length, inactive) })),
+          h("label", { className: "search-field" }, ctx.icon("search", { size: 14 }), searchInput),
+        ),
+        listCard,
+      ),
+    );
+  };
+
+  let lastLocale = ctx.locale;
+  const unsub = ctx.subscribe(() => {
+    if (disposed) return;
+    if (ctx.locale !== lastLocale) {
+      lastLocale = ctx.locale;
+      draw();
+    }
+  });
+
+  draw();
+  void load();
+
+  return () => {
+    disposed = true;
+    unsub();
+    clearSubs();
+  };
+}
+
+export default function (web: WebAPI) {
+  web.page({
+    id: "plugins",
+    where: "settings",
+    order: 20,
+    icon: "plugin",
+    title: (loc) => msg(loc).title,
+    commands: ["plugins", "suggest", "computer", "search"],
+    render: renderPluginsPage,
+  });
+}

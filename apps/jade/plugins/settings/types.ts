@@ -28,9 +28,34 @@ export interface SettingsPanel {
   run?(key: string, opts: { signal: AbortSignal; progress(line: string): void }): Promise<string | void>;
 }
 
+/** settings@1.plugins() 返回的一个插件的状态和它登记的设置 */
+export interface PluginSettingEntry {
+  id?: string;
+  version?: string;
+  layer: "bundled" | "user" | "project";
+  dir: string;
+  state: string;
+  reason?: string;
+  settings?: { title: string; description?: string; fields: SettingField[]; actions: boolean; error?: string };
+}
+
+/** settings@1.set() / run() 返回的结果 */
+export interface SettingActionResult {
+  message?: string;
+  fields: SettingField[];
+}
+
 /** settings@1：插件登记自己的设置，前端照着画。一个插件一份，再登记换掉旧的；调用方关闭时自动撤销 */
 export interface Settings {
   register(panel: SettingsPanel): () => void;
   /** 登记了的，按插件 id 排 */
   list(): { plugin: string; panel: SettingsPanel }[];
+  /** 列出全部插件的状态，登记了设置的带上它的设置面板 */
+  plugins?(): Promise<PluginSettingEntry[]>;
+  /** 改某个插件的一项设置，返回更新后的字段和可选提示 */
+  set?(plugin: string, key: string, value: boolean | string): Promise<SettingActionResult>;
+  /** 执行某个插件的 action，返回更新后的字段和可选提示 */
+  run?(plugin: string, key: string): Promise<SettingActionResult>;
+  /** 正在执行的 action 最近一行进度文字 */
+  progress?(plugin: string): string | undefined;
 }

@@ -10,6 +10,13 @@ export interface ModelGroup {
   models: { name: string; current?: true; efforts?: string[]; effort?: string; defaultEffort?: string }[];
 }
 
+/** models@1.options() 返回的当前模型、保存过的模型名和按服务分组的列表 */
+export interface ModelOptions {
+  current?: string;
+  saved: string[];
+  groups?: ModelGroup[];
+}
+
 /** models@1 的 services() 里一个保存过的服务（桌面版设置里的"模型"页）；密钥不给出，只说有没有 */
 export interface ModelService {
   /** 服务的类型、地址、密钥没变时不变；改了之后是新的 id */
@@ -154,6 +161,11 @@ export interface Models {
   price?(model: string, at: Date): Price | undefined;
   /** /model 保存过的模型名（complete 的 model 能用的那些），最近用过的在前 */
   saved?(): Promise<string[]>;
+  /**
+   * 一次返回当前模型名、保存过的模型名和按服务分组的列表（给前端模型选择器和模型页用）；
+   * 只读本地文件，不联网
+   */
+  options?(session?: string): Promise<ModelOptions>;
   /**
    * 保存过的模型按服务分组（和 /model 的主菜单一样），正在用的那个 current（给了 session 时是那个会话用的，否则是新会话的默认）；
    * 当前的模型没保存过时也在它的服务里。efforts 是这个模型能设的思考力度（服务不支持时没有），effort 是设了的那个，没设时用 defaultEffort

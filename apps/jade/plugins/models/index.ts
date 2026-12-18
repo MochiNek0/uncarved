@@ -344,15 +344,21 @@ export default definePlugin({
       };
     };
 
+    const currentModel: Models["current"] = (session) => {
+      if (session === undefined) return hasProvider(env) ? describe(env) : undefined;
+      // 一轮在跑时是这一轮发给的模型：压缩的阈值、PDF/图片能不能直接发都要按它，中途换的从下一轮起才算
+      const ref = activeOf(session);
+      const found = ref ? envOfRef(ref) : undefined;
+      // 会话用的模型删掉了：说不出它是什么样的，请求时会报错
+      return found === "current" ? describe(env) : found ? describe(found) : undefined;
+    };
+    const savedNames = async () => {
+      const names = (await readSavedServices(modelsFile)).flatMap((s) => (isBuiltinKind(providerKind(s.env)) ? s.models.map((m) => m.name) : []));
+      return [...new Set(names)];
+    };
+
     ctx.provide("models@1", {
-      current(session) {
-        if (session === undefined) return hasProvider(env) ? describe(env) : undefined;
-        // 一轮在跑时是这一轮发给的模型：压缩的阈值、PDF/图片能不能直接发都要按它，中途换的从下一轮起才算
-        const ref = activeOf(session);
-        const found = ref ? envOfRef(ref) : undefined;
-        // 会话用的模型删掉了：说不出它是什么样的，请求时会报错
-        return found === "current" ? describe(env) : found ? describe(found) : undefined;
-      },
+      current: currentModel,
       describe(name) {
         // 同步的：models.json 读按修改时间缓存的那份（同 price）
         const found = resolve(name, savedNow());
@@ -362,18 +368,25 @@ export default definePlugin({
       complete,
       price,
       list: () => listModels(env),
-      async saved() {
-        const names = (await readSavedServices(modelsFile)).flatMap((s) => (isBuiltinKind(providerKind(s.env)) ? s.models.map((m) => m.name) : []));
-        return [...new Set(names)];
+      saved: savedNames,
+      async options(session) {
+        if (session !== undefined && !bindings.has(session)) throw new Error(`no open session ${session}`);
+        const [savedList, groups] = await Promise.all([
+          savedNames().catch(() => []),
+          quiet().catalog(session === undefined ? undefined : refOf(session)).catch(() => undefined),
+        ]);
+        const cur = currentModel(session);
+        return { ...(cur ? { current: cur.model } : {}), saved: savedList, ...(groups ? { groups } : {}) };
       },
       catalog: (session) => quiet().catalog(session === undefined ? undefined : refOf(session)),
       async choose(group, name, session) {
+        if (session !== undefined && !bindings.has(session)) throw new Error(`no open session ${session}`);
         await quiet().choose(group, name);
         // 换成了 .env 里的当前模型（选的本来就是它时什么都没改）：给了会话时这个会话也改用它
         if (session !== undefined) pickFor(session, defaultRef());
       },
       async setEffort(group, name, effort) {
-        await quiet().setEffort(group, name, effort);
+        await quiet().setEffort(group, name, effort ?? undefined);
         // 改的可能是某个会话正在用、但不是 .env 里当前的模型：前端要重新取
         notify();
       },

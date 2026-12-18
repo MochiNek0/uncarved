@@ -174,7 +174,7 @@ test("stopping a jade drops its jobs, so the next process's job 1 is not merged 
 
 test("a folder with a running job or a request still out is not idle", async () => {
   let pending: Req | undefined;
-  const j = fakeJade((r) => (r.method === "plugins/run" ? void (pending = r) : {}));
+  const j = fakeJade((r) => (r.method === "plugin/call" ? void (pending = r) : {}));
   const app = createApp(j.spawn, { idleMs: 1 });
   await app.addFolder("C:/w");
   const ws = app.state.selected!;
@@ -185,12 +185,12 @@ test("a folder with a running job or a request still out is not idle", async () 
   expect(app.running()).toEqual([ws]);
   j.notify("job/update", { job: 1, done: true });
   await until(() => app.state.jobs[`${ws}#1`]?.done, "job done");
-  const run = app.runPlugin(ws, "p", "k");
-  await until(() => pending, "plugins/run");
+  const run = app.pluginCall("jade/settings", "settings@1", "run", ["p", "k"], "C:/w");
+  await until(() => pending, "plugin/call");
   app.sweep(20);
   app.sweep(30);
   expect(app.running()).toEqual([ws]);
-  pending!.reply({ fields: [] });
+  pending!.reply({ result: { fields: [] } });
   await run;
   app.sweep(40);
   app.sweep(50);

@@ -1,7 +1,7 @@
 // jade/desktop：jade --desktop，桌面版外壳的前端。提供 frontend@1 和 ui@1；协议见 docs/design/desktop.md。
 // 命令、显示方式、补全、快捷键都来自注册表插件，这里不认识任何具体功能。
 
-import { definePlugin, type Jade, type Updater } from "@uncarved/jade-api";
+import { definePlugin, type Jade } from "@uncarved/jade-api";
 import type { Commands } from "../commands/types.ts";
 import type { Completions } from "../completions/types.ts";
 import type { Cost } from "../cost/types.ts";
@@ -11,7 +11,6 @@ import type { Modes } from "../modes/types.ts";
 import type { Prompts } from "../prompts/types.ts";
 import type { Renderers } from "../renderers/types.ts";
 import type { SessionIndex } from "../sessions/types.ts";
-import type { Settings } from "../settings/types.ts";
 import type { Undo } from "../undo/types.ts";
 import type { Withdraw } from "../withdraw/types.ts";
 import { Children } from "./children.ts";
@@ -43,7 +42,6 @@ export default definePlugin({
         home: ctx.home,
         ui,
         children,
-        updater: ctx.require<Updater>("update@1"),
         commands: ctx.require<Commands>("commands@1"),
         renderers: ctx.require<Renderers>("renderers@1"),
         models: () => ctx.service<Models>("models@1"),
@@ -53,7 +51,6 @@ export default definePlugin({
         ...optional("index", ctx.service<SessionIndex>("sessions@1")),
         ...optional("withdraw", ctx.service<Withdraw>("withdraw@1")),
         undo: () => ctx.service<Undo>("undo@1"),
-        settings: () => ctx.service<Settings>("settings@1"),
         cost: () => ctx.service<Cost>("cost@1"),
         ...optional("jade", ctx.service<Jade>("jade@1")),
       }),

@@ -4,6 +4,7 @@
 
 import { definePlugin, type UI, type Updater, type UpdateChannel } from "@uncarved/jade-api";
 import type { Settings } from "../settings/types.ts";
+import type { Updates } from "./types.ts";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -87,6 +88,30 @@ export default definePlugin({
         schedule(EVERY_MS);
       }
     };
+
+    const parseChannel = (v: unknown): UpdateChannel => {
+      if (v === undefined) return "stable";
+      if (v === "stable" || v === "prerelease") return v;
+      throw new Error('"channel" must be "stable" or "prerelease"');
+    };
+
+    ctx.provide("updates@1", {
+      async check(ch) {
+        const target = parseChannel(ch);
+        const latest = await update.newer(true, target);
+        return { version: update.version, install: update.install, channel: target, ...(latest ? { latest } : {}) };
+      },
+      install(latest) {
+        if (typeof latest !== "string" || !latest) throw new Error('"latest" must be a non-empty string');
+        return update.upgrade(latest, true);
+      },
+      status(ch) {
+        return update.status(parseChannel(ch));
+      },
+      log(lines) {
+        return update.log(typeof lines === "number" ? lines : undefined);
+      },
+    } satisfies Updates);
 
     ctx.service<Settings>("settings@1")?.register({
       title: "Jade updates",

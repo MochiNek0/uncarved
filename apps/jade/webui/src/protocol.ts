@@ -2,13 +2,13 @@
 // Text、卡片的块、FileChange 直接用 jade-api 的类型；Item 照 jade/desktop 的 items.ts 写一份（它不在 jade-api 里）。
 
 import type { AutoUpdateResult, Install, StatusSegment, Text, UpdateChannel, UpdateLog, UpdateStatus } from "@uncarved/jade-api";
-import type { ModelPrice, PriceRule } from "../../plugins/models/types.ts";
+import type { ModelGroup, ModelOptions, ModelPrice, ModelService, PriceRule } from "../../plugins/models/types.ts";
 import type { CardBlock, FileChange } from "../../plugins/renderers/types.ts";
 import type { SessionSummary } from "../../plugins/sessions/types.ts";
-import type { SettingField } from "../../plugins/settings/types.ts";
+import type { JadeUpdateCheck } from "../../plugins/update/types.ts";
 import type { Usage } from "uncarved";
 
-export type { AutoUpdateResult, CardBlock, FileChange, Install, ModelPrice, PriceRule, SessionSummary, SettingField, StatusSegment, Text, UpdateChannel, UpdateLog, UpdateStatus, Usage };
+export type { AutoUpdateResult, CardBlock, FileChange, Install, JadeUpdateCheck, ModelGroup, ModelOptions, ModelPrice, ModelService, PriceRule, SessionSummary, StatusSegment, Text, UpdateChannel, UpdateLog, UpdateStatus, Usage };
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
 
@@ -39,68 +39,9 @@ export interface InitializeResult {
   branch?: string;
   model?: ModelInfo;
   mode?: string;
+  /** 活跃服务到提供它的插件 id 的映射（给 plugin/call 找替换了内置插件的提供者用） */
+  providers?: Record<string, string>;
   services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; modes: boolean; undo?: boolean; delete?: boolean; rename?: boolean; models?: boolean; activity?: boolean; plugins?: boolean; update?: boolean; pluginCall?: boolean };
-}
-
-/** update/check：当前 Jade、安装方式和手动查到的新版本 */
-export interface JadeUpdateCheck {
-  version: string;
-  install: Install["kind"];
-  channel: UpdateChannel;
-  latest?: string;
-}
-
-/** plugins/list 里的一个插件：登记了设置的带着 settings */
-export interface PluginInfo {
-  id?: string;
-  version?: string;
-  layer: "bundled" | "user" | "project";
-  dir: string;
-  state: string;
-  reason?: string;
-  settings?: { title: string; description?: string; fields: SettingField[]; actions: boolean; error?: string };
-}
-
-/** model/services 里一个保存过的服务（设置里的"模型"页）；密钥不给出，只有 hasKey */
-export interface ModelService {
-  id: string;
-  name?: string;
-  label: string;
-  kind: ServiceKind;
-  baseURL?: string;
-  hasKey: boolean;
-  current: boolean;
-  models: ServiceModel[];
-}
-
-export type ServiceKind = "openai-compat" | "openai" | "anthropic";
-
-export interface ServiceModel {
-  name: string;
-  current?: true;
-  contextWindow?: string;
-  maxTokens?: string;
-  vision?: boolean;
-  /** 能直接看视频（JADE_VIDEO，只对 OpenAI 兼容服务有效） */
-  video?: boolean;
-  price?: ModelPrice;
-}
-
-/** model/fetch 里服务在列表里写了的一个模型的上下文窗口、输出上限（token 数） */
-export interface ModelLimit {
-  contextWindow?: number;
-  maxTokens?: number;
-}
-
-/** model/save 的 service：apiKey 不给时沿用保存过的，空字符串删掉 */
-export interface ServiceEdit {
-  id?: string;
-  name?: string;
-  kind: ServiceKind;
-  baseURL?: string;
-  apiKey?: string;
-  /** price 不给时沿用保存过的，null 删掉 */
-  models: (Omit<ServiceModel, "current" | "price"> & { price?: ModelPrice | null })[];
 }
 
 export interface ModelInfo {
@@ -166,18 +107,6 @@ export interface Step {
 export interface StepDetails {
   input?: string;
   output?: string;
-}
-
-/** model/options 的 groups：保存过的模型按服务分组（models@1 的 catalog） */
-export interface ModelGroup {
-  name: string;
-  models: { name: string; current?: true; efforts?: string[]; effort?: string; defaultEffort?: string }[];
-}
-
-export interface ModelOptions {
-  current?: string;
-  saved: string[];
-  groups?: ModelGroup[];
 }
 
 /** 外壳支持的协议版本 */

@@ -1,7 +1,11 @@
 // 浏览器一侧的插槽注册表和插件加载器（src/slots.ts，docs/design/web.md 第 6 节）
 
 import { describe, expect, test } from "bun:test";
+import modelsClient from "../../plugins/models/client.ts";
+import { priceDraft, priceFromDraft, priceSummary } from "../../plugins/models/price-draft.ts";
+import modesClient from "../../plugins/modes/client.ts";
 import scheduleClient from "../../plugins/schedule/client.ts";
+import settingsClient from "../../plugins/settings/client.ts";
 import { createSlotRegistry, loadClientPlugins, resolveText, sanitizeThemeVars } from "../src/slots.ts";
 
 const noop = () => {};
@@ -129,5 +133,25 @@ describe("slot registry", () => {
     expect(resolveText(page!.title, "en")).toBe("Scheduled tasks");
     expect(resolveText(page!.title, "zh")).toBe("定时任务");
     expect(reg.hiddenCommands().has("schedule")).toBe(true);
+  });
+
+  test("bundled settings clients (models, settings, modes) register ordered settings pages and hide their commands", async () => {
+    const reg = createSlotRegistry();
+    await reg.activate({ id: "jade/modes", layer: "bundled" }, modesClient);
+    await reg.activate({ id: "jade/settings", layer: "bundled" }, settingsClient);
+    await reg.activate({ id: "jade/models", layer: "bundled" }, modelsClient);
+
+    const pages = reg.pages("settings");
+    expect(pages.map((p) => p.id)).toEqual(["models", "plugins", "permissions"]);
+    expect(pages.map((p) => resolveText(p.title, "en"))).toEqual(["Models", "Plugins", "Permissions"]);
+    expect(pages.map((p) => resolveText(p.title, "zh"))).toEqual(["模型", "插件", "权限"]);
+    for (const cmd of ["model", "mode", "plugins", "suggest", "computer", "search"]) {
+      expect(reg.hiddenCommands().has(cmd)).toBe(true);
+    }
+
+    // models/price-draft 正常往返与错误校验
+    const p = { currency: "CNY" as const, input: 2, output: 8, rules: [{ times: [{ from: "00:30", to: "08:30" }], scale: 0.5 }] };
+    expect(priceFromDraft(priceDraft(p))).toEqual(p);
+    expect(priceSummary(p, "zh")).toBe("输入 ¥2 · 输出 ¥8 · 1 条按时间的价格");
   });
 });

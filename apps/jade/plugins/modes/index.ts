@@ -129,7 +129,10 @@ export default definePlugin({
     const approval = ctx.require<Approval>("approval@1");
     modeFile = path.join(ctx.home, "mode.json");
     restored = false;
-    const set = (mode: string) => setMode(approval, mode);
+    const set = (mode: string) => {
+      if (typeof mode !== "string" || !(mode in DESCRIPTIONS)) throw new Error(`unknown mode ${String(mode)}`);
+      setMode(approval, mode);
+    };
     const cycle = () => {
       const next = CYCLE[(CYCLE.indexOf(approval.mode()) + 1) % CYCLE.length]!;
       set(next);
@@ -140,6 +143,7 @@ export default definePlugin({
     ctx.provide("modes@1", (caller): Modes => ({
       current: () => approval.mode(),
       list,
+      state: () => ({ current: approval.mode(), modes: list() }),
       set,
       cycle,
       subscribe(fn) {
