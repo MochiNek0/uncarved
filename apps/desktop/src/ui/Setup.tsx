@@ -60,7 +60,7 @@ const m = messages(
   },
 );
 
-export function Setup(props: { app: App; setup: SetupState; openUrl?: (url: string) => Promise<void> }) {
+export function Setup(props: { app: Pick<App, "installJade" | "recheck">; setup: SetupState; openUrl?: (url: string) => Promise<void> }) {
   const s = () => props.setup;
   const busy = () => s().phase === "installing" || s().phase === "checking";
   /** 能在窗口里装：Node 够新，有 npm */

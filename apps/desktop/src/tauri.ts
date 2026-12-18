@@ -1,21 +1,13 @@
-// 窗口里的 Spawn：Rust 那边（src-tauri/src/lib.rs）起 jade，经 Channel 把它的每一行交过来；右栏的文件和终端也在这里接到 Rust
+// 窗口里经 Rust 做的事（src-tauri/src/lib.rs、panel.rs、preview.rs、remote_image.rs）：
+// - 启动页（main.tsx）：找 jade、用 npm 装 jade；
+// - jade --web 的网页在桌面版的窗口里时（web.tsx）：终端、HTML 预览、网上的图片（有缓存）。
+// 工作区的文件、附件的图片、"用默认程序打开"在 jade 那边（/api），不在这里
 
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { JadeSetup, JadeStatus } from "./app.ts";
-import type { Spawn } from "./jade.ts";
 import type { PanelHost } from "./panel.ts";
 
 type JadeEvent = { type: "line"; line: string } | { type: "exit"; code: number | null; stderr: string };
-
-export const tauriSpawn: Spawn = async (cwd, on) => {
-  const events = new Channel<JadeEvent>();
-  events.onmessage = (e) => (e.type === "line" ? on.line(e.line) : on.exit(e.code, e.stderr));
-  const id = await invoke<number>("jade_start", { cwd, onEvent: events });
-  return {
-    write: (line) => void invoke("jade_send", { id, line }).catch(() => {}),
-    close: () => void invoke("jade_stop", { id }).catch(() => {}),
-  };
-};
 
 /** 找 jade、用 npm 装 jade（Rust 那边的 jade_status、jade_install） */
 export const tauriSetup: JadeSetup = {
@@ -32,16 +24,8 @@ export const tauriSetup: JadeSetup = {
 
 type TermEvent = { type: "data"; data: string } | { type: "exit"; code: number | null };
 
-/** 右栏的工作区文件和终端（Rust 那边的 panel.rs） */
-export const tauriPanel: PanelHost = {
-  listDir: (cwd, path, checkIgnored) => invoke("list_dir", { cwd, path, checkIgnored }),
-  readText: (cwd, path) => invoke("read_text", { cwd, path }),
-  async imageUrl(cwd, path) {
-    // read_image 只读那四种图片，并且限大小
-    const full = /^(?:\/|[a-z]:\/)/i.test(path) ? path : `${cwd.replace(/[\\/]+$/, "")}/${path}`;
-    const bytes = await invoke<ArrayBuffer>("read_image", { path: full });
-    return URL.createObjectURL(new Blob([bytes]));
-  },
+/** 右栏里浏览器做不到的：终端（panel.rs）、HTML 预览（preview.rs）、网上的图片（remote_image.rs） */
+export const tauriPanel: Pick<PanelHost, "remoteImageUrl" | "previewUrl" | "shells" | "startTerm"> = {
   async remoteImageUrl(url) {
     const bytes = await invoke<ArrayBuffer>("fetch_image", { url });
     // Rust 那边只收 PNG、JPEG、GIF、WebP、SVG；前四种看文件头就认得，SVG 要标上类型 <img> 才显示

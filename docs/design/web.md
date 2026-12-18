@@ -1,6 +1,6 @@
 # 设计：jade/webui —— 界面由 jade 自己提供，桌面版只是壳
 
-> 状态：草案（2026-12-18）。第 1 步（第 9 节）已做：`jade --web` 在浏览器里能用（`apps/jade/plugins/webui`、`apps/desktop/src/web.tsx`，`test/webui.test.ts`）。
+> 状态：草案（2026-12-18）。第 1、2 步（第 9 节）已做：`jade --web` 在浏览器里能用（`apps/jade/plugins/webui`、`apps/desktop/src/web.tsx`，`test/webui.test.ts`）；桌面版的窗口改为打开它（第 5 节，`src-tauri/src/lib.rs` 的 `web_start`、`src/main.tsx` 的启动页）。
 >
 > 相关：[desktop.md](./desktop.md)（现在的桌面协议，本设计沿用它）、[jade.md](./jade.md) 3.3–3.5（服务、前端、API 包）、[jade-log.md](./jade-log.md)"架构挡了路"。
 >
@@ -72,7 +72,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 照 preview.rs 的做法：
 
 - 只听 127.0.0.1；只认 `Host` 是 `127.0.0.1:<端口>` 或 `localhost:<端口>` 的请求（防 DNS rebinding）。
-- 令牌 128 位，每次启动换一个。第一次带 `?token=` 打开时设成 Cookie（`HttpOnly`、`SameSite=Strict`、`Path=/`），再重定向到不带令牌的网址；之后的请求凭 Cookie。
+- 令牌 128 位，每次启动换一个。第一次带 `?token=` 打开时设成 Cookie（`HttpOnly`、`SameSite=Lax`、`Path=/`；不用 Strict：桌面版从自己的启动页打开这个网址算跨站发起的导航，重定向之后 Strict 的 Cookie 不带），再重定向到不带令牌的网址；之后的请求凭 Cookie。
 - `/ws` 升级时还要检查 `Origin` 是本服务自己的；`/api/*` 只认 POST + JSON（跨站的表单发不了 `application/json`），所以不用另做 CSRF 令牌。
 - 响应带 CSP：脚本只许本服务；`connect-src` 只许本服务和它的 `ws:`。
 
@@ -102,10 +102,14 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 ## 5. 桌面壳
 
-- 启动时先显示本地的启动页（就是现在的 index.html 和"找 jade / 装 jade"的流程，这一步必须在 jade 之外）；找到 jade 后起 `jade --web --port 0 --host-bridge`，读到网址后让主窗口导航过去。
-- 远程网址（127.0.0.1）的页面在 Tauri 里默认调不了命令（preview.rs 里的那条 ACL）。壳给这个 origin 一份单独的 capability，只放行窄桥上的命令：`pick_folder`、`notify`、`set_content_protected`、`update_*`、`open_url`、`open_link`。`read_text`、`list_dir`、`jade_*` 这些不放行：它们已经在 jade 这一侧了。
-- 窄桥在页面里表现为 `window.__JADE_SHELL__`（壳注入），`web.tsx` 有它时用它补上 `pickFolder`、`updates`、`conceal`、`onDrop` 等，没有时（浏览器）用浏览器的办法或不提供。
-- 终端：第一阶段保留在壳的窄桥里（`term_*`），所以桌面版有、浏览器里没有。
+- **启动页**是本地的 index.html（`src/main.tsx`）：找 jade（`jade_status`），找不到时是装 jade 的页（`Setup.tsx`，`npm install -g`），这一步必须在 jade 之外。找到后调 `web_start`：Rust 在家目录起 `jade --web --no-open [命令行给的文件夹]`（`JADE_DESKTOP_JADE` 照旧可以指向仓库里的 jade），读它 stdout 的第一行 `{"url": …}`，启动页 `location.replace` 过去。
+- **旧的 jade**（没有 `--web`）不认这个旗子，起的是终端界面：第一行不是那个 JSON（或者 60 s 没有）就当失败，结束它，启动页说"可能太旧"，带 stderr 的最后几行，可以"重新启动"或"更新 jade"（同一个 npm install）。
+- **权限**：127.0.0.1 的页面对 Tauri 是远程网址，默认调不了命令。`web_start` 读到端口后在运行时加一份 capability（`CapabilityBuilder`，只对 `http://127.0.0.1:<这个端口>/*` 和主窗口），放行的是浏览器做不到的那几个（`lib.rs` 的 `WEB_PERMISSIONS`）：窗口的标题栏按钮、`set_content_protected`、选文件夹和图片的对话框、拖放事件、`open_url`、`open_link`、`fetch_image`、`preview_root`、`term_*`、`update_*`、应用的版本。`jade_status`、`jade_install`、`web_start` 只给本地的启动页（`capabilities/default.json`）。HTML 预览的服务在另一个随机端口上，这份权限管不到它的页面。自定义命令要能被 capability 点名，`build.rs` 列了命令清单（`AppManifest`）；有了清单，本地页面要用的也得在 default.json 里写上。
+- **没有另起一座桥**：页面里照常用 Tauri 自己的 `invoke`（有 `__TAURI_INTERNALS__` 就是在窗口里），`web.tsx` 在窗口里时补上 `pickFolder`（系统对话框）、附件的选图和拖放、`updates`、`conceal`、窗口按钮、终端、HTML 预览、网上的图片；浏览器里用浏览器的办法或不提供。工作区的文件、附件图片的字节、"用默认程序打开"在两边都走 jade 的 `/api`。jade/webui 的 CSP 为此放行了 `ipc:`、`http://ipc.localhost`（Windows 上 Tauri 的 IPC）、`https://api.github.com`（桌面版的更新检查）和 `frame-src http://127.0.0.1:*`（预览）。
+- **Cookie** 是 `SameSite=Lax`：启动页（`tauri.localhost` 或开发时的 `localhost:1420`）打开带令牌的网址算跨站发起的导航，重定向之后 Strict 的 Cookie 不带，页面会是 401。
+- **窗口里存的东西**（`jade.prefs`、更新检查的时间、加过的文件夹）原来在启动页那个 origin 的 localStorage 里。启动页打开网址时带在 `#carry=` 后面，网页（`src/carry.ts`，在 `prefs.ts` 读之前）只收自己还没有的键；文件夹并进 jade 记的 `state/web.json`。
+- **退出**：`jade --web` 自己退出时窗口回到启动页（`?exited=` 带退出码和 stderr 的最后几行）；关窗口、装更新时（`stop_jades`）关它的 stdin 等 5 s，还在就结束它（它关掉自己起的 `jade --desktop`）。重启后端口可能变，每次加一份新的 capability。
+- Rust 这一侧删掉了 `jade_start`、`jade_send`、`jade_stop`、`initial_folder`、`open_file`、`read_image`、`list_dir`、`read_text`（都在 jade 那边了）；终端、HTML 预览、网上图片的缓存、桌面版的更新留在壳里，所以桌面版有、浏览器里没有。
 
 ## 6. 插件的浏览器一半
 
@@ -153,13 +157,13 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 - **多一个进程**：`jade --web` 自己是一个 jade，插件照常激活，大约是一个 jade 的基础内存。以后可以让它在没有会话的情况下只激活前端需要的插件，或者让第一个工作区的进程兼任，先量了再说（desktop.md G4）。
 - **启动多一跳**：壳要等 `jade --web` 起来才显示界面；启动页一直在，失败时显示 jade 的 stderr。
-- **界面和壳的版本**：壳很少更新，界面随 jade 更新，窄桥上的命令只增不改；界面先看 `__JADE_SHELL__.version` 再用新命令。
+- **界面和壳的版本**：壳很少更新，界面随 jade 更新，壳放行的命令只增不改；界面要用新命令时先看 `getVersion()`（应用的版本）。
 - **浏览器一半的权限**：和进程内插件一样大（进程内插件本来就能做任何事），靠层级规则（6.1）挡住克隆来的仓库。
 
 ## 9. 实施顺序
 
 1. **`jade --web` 在浏览器里能用。** `jade/webui`（4.1–4.4）、`web.tsx` 入口（4.5）。验证：`jade --web` 在浏览器里开工作区、开会话、对话、审批、看文件；没有令牌的请求被拒绝；`Host` 不对的请求被拒绝。
-2. **壳改为加载网址**（第 5 节）：capability、窄桥、HTML 预览服务、终端留在桥上。验证：桌面版功能和现在一样；`list_dir` 这些命令对网页不可用。
+2. **壳改为加载网址**（第 5 节）：运行时的 capability，HTML 预览服务、终端、更新留在壳里。验证：桌面版功能和现在一样；`jade_status`、`web_start` 这些命令对网页不可用。（已做，2026-12-18：开发模式实测窗口打开 jade 的页面、标题栏按钮、终端列表、预览、版本可用，`jade_status`、`web_start`、没放行的窗口命令被拒；结束 jade --web 后窗口回到启动页说原因，重新启动后命令照样可用；关窗口后不留 jade 进程。）
 3. **浏览器一半和插槽**（第 6 节）、`plugin/call`。验证：把定时任务页改写成 `jade/schedule` 的 `client`，删掉协议里的 `schedule/*` 和 `jade/desktop` 对 `schedule@1` 的依赖。
 4. **界面的源码搬进 jade**（`apps/jade/webui/`），`apps/desktop` 只剩壳。
 5. **拆 services.ts**（第 7 节）。

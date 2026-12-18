@@ -4,7 +4,9 @@
 // - /ws?cwd=<工作区>：一条 WebSocket 是一根管道，接到在那个工作区里起的 jade --desktop（协议见 desktop.md），逐行转发。
 //
 // 鉴权照 preview.rs：只听 127.0.0.1；只认 Host 是本服务的请求（DNS rebinding）；带 ?token= 打开时换成 Cookie，
-// 之后凭 Cookie；/ws 还要 Origin 是本服务；/api 只收 application/json（跨站表单发不了）
+// 之后凭 Cookie；/ws 还要 Origin 是本服务；/api 只收 application/json（跨站表单发不了）。
+// Cookie 是 SameSite=Lax 不是 Strict：桌面版从自己的启动页（另一个 origin）打开带令牌的网址，这算跨站发起的导航，
+// 重定向回 / 时 Strict 的 Cookie 不带。Lax 只多放行跨站的顶层 GET 导航，那只是打开这一页，读不到它（frame-ancestors none）
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
@@ -99,8 +101,10 @@ function securityHeaders(res: ServerResponse, port: number): void {
       // 对话、Markdown 预览里网上的图片浏览器直接加载
       "img-src 'self' data: blob: https: http:",
       "font-src 'self' data:",
-      `connect-src 'self' ws://127.0.0.1:${port} ws://localhost:${port}`,
-      "frame-src 'none'",
+      // 在桌面版的窗口里：Tauri 的 IPC（ipc:、http://ipc.localhost），桌面版自己的更新检查（GitHub 的 API）
+      `connect-src 'self' ws://127.0.0.1:${port} ws://localhost:${port} ipc: http://ipc.localhost https://api.github.com`,
+      // 桌面版右栏的 HTML 预览：127.0.0.1 上另一个端口的服务（preview.rs），iframe 带 sandbox
+      "frame-src http://127.0.0.1:*",
       "object-src 'none'",
       "base-uri 'none'",
       "form-action 'none'",
@@ -225,7 +229,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     const given = url.searchParams.get("token");
     if (req.method === "GET" && url.pathname === "/" && given !== null) {
       if (!same(given, token)) return send(res, 403, "wrong token: open the address that jade --web printed");
-      res.writeHead(302, { "Set-Cookie": `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/`, Location: "/", "Cache-Control": "no-store" });
+      res.writeHead(302, { "Set-Cookie": `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/`, Location: "/", "Cache-Control": "no-store" });
       res.end();
       return;
     }

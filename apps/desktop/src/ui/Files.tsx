@@ -1,5 +1,5 @@
 // 右栏的"工作区文件" tab 和文件预览 tab（外框在 Panel.tsx）。
-// 文件树展开到哪一层才读那一层（list_dir）；点文件在新 tab 里预览：文本高亮、Markdown 可以渲染、四种图片直接看，
+// 文件树展开到哪一层才读那一层（jade 那边的 listDir）；点文件在新 tab 里预览：文本高亮、Markdown 可以渲染、四种图片直接看，
 // 二进制和太大的只给"用默认程序打开"。都是只读的，读的是磁盘上现在的内容，"刷新"或这个工作区一轮改了文件时重读
 
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, Show, Switch } from "solid-js";

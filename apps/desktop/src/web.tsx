@@ -1,20 +1,34 @@
-// 浏览器里的入口（jade --web 提供这一页，docs/design/web.md 4.5）：和 main.tsx 一样起 createApp 和 Shell，
-// 但管道是到 jade --web 的 WebSocket（/ws，那边起 jade --desktop），宿主能力是 /api/<方法>，没有 Tauri。
-// 浏览器做不到的（系统的选文件夹对话框、拖进来的文件的路径、桌面版的更新、不出现在截图里）这里不提供或换成简单的办法
-
+// jade --web 提供的这一页的入口（docs/design/web.md 4.5、第 5 节）：和以前的 main.tsx 一样起 createApp 和 Shell，
+// 管道是到 jade --web 的 WebSocket（/ws，那边起 jade --desktop），宿主能力是 /api/<方法>。
+// 两种地方打开它：
+// - 浏览器：系统的选文件夹对话框、拖进来的文件的路径、桌面版的更新、终端、HTML 预览都没有，或者换成简单的办法；
+// - 桌面版的窗口（Rust 起的 jade --web，有 __TAURI_INTERNALS__）：这些经 Tauri 的命令做，Rust 只给这一页的端口放行那几个（lib.rs 的 WEB_PERMISSIONS）
+import { carriedFolders } from "./carry.ts";
+import { getVersion } from "@tauri-apps/api/app";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import { createEffect, createRoot, on } from "solid-js";
 import { render } from "solid-js/web";
 import { createApp, type Storage } from "./app.ts";
-import type { Spawn } from "./jade.ts";
 import { messages } from "./i18n.ts";
+import type { Spawn } from "./jade.ts";
 import type { PanelHost } from "./panel.ts";
+import { prefs } from "./prefs.ts";
 import { autoHideScrollbars } from "./scrollbars.ts";
-import { type Host, Shell } from "./ui/Shell.tsx";
+import { tauriPanel } from "./tauri.ts";
+import { base64, type Files } from "./ui/Composer.tsx";
+import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
+import { checkForUpdate, checkedAt } from "./updates.ts";
 import { lockWheelAxis } from "./wheel.ts";
 import "temml/dist/Temml-Local.css";
 import "./styles.css";
 
 lockWheelAxis();
 autoHideScrollbars();
+
+/** 在桌面版的窗口里（Tauri 把它的脚本也注进了这一页） */
+const inShell = "__TAURI_INTERNALS__" in window;
 
 /** 调 jade --web 的一项宿主能力。二进制的结果（图片）给 Blob */
 async function api<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
@@ -62,27 +76,42 @@ const wsSpawn: Spawn = (cwd, on) =>
     });
   });
 
+const MEDIA: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
+
 const panel: PanelHost = {
   listDir: (cwd, path, checkIgnored) => api("listDir", { cwd, path, checkIgnored }),
   readText: (cwd, path) => api("readText", { cwd, path }),
   async imageUrl(cwd, path) {
     return URL.createObjectURL(await api<Blob>("image", { cwd, path }));
   },
-  // 浏览器直接加载网上的图片（CSP 的 img-src 放开了）
-  remoteImageUrl: async (url) => url,
-  // HTML 预览要放在另一个 origin 上（web.md 4.4），还没做
-  previewUrl: () => Promise.reject(new Error("HTML preview is not available in the browser yet")),
-  // 终端要伪终端，jade 这一侧还没有：不列 shell，界面就不显示"新建终端"
-  shells: async () => [],
-  startTerm: () => Promise.reject(new Error("terminals are not available in the browser yet")),
+  ...(inShell
+    ? tauriPanel
+    : {
+        // 浏览器直接加载网上的图片（CSP 的 img-src 放开了）
+        remoteImageUrl: async (url: string) => url,
+        // HTML 预览要放在另一个 origin 上（web.md 4.4），浏览器里还没有
+        previewUrl: () => Promise.reject(new Error("HTML preview is not available in the browser yet")),
+        // 终端要伪终端，jade 这一侧还没有：不列 shell，界面就不显示"新建终端"
+        shells: async () => [],
+        startTerm: () => Promise.reject(new Error("terminals are not available in the browser yet")),
+      }),
 };
 
-const m = messages({ addFolder: "Path of the folder to add" }, { addFolder: "要添加的文件夹的路径" });
+const m = messages(
+  { addFolder: "Add a folder", folderPath: "Path of the folder to add", attachImages: "Attach images", images: "Images" },
+  { addFolder: "添加文件夹", folderPath: "要添加的文件夹的路径", attachImages: "附加图片", images: "图片" },
+);
 
 const info = await api<{ home: string; folder: string | null; version: string | null }>("info");
+const shellVersion = inShell ? await getVersion().catch(() => undefined) : undefined;
 
-// Storage 是同步的：先取一份，改的时候本地先改、再存到 jade 那边
+// Storage 是同步的：先取一份，改的时候本地先改、再存到 jade 那边。桌面版的启动页带来了以前存在窗口里的，并进去（只这一次）
 let folders = await api<string[]>("folders").catch(() => [] as string[]);
+const added = carriedFolders.filter((f) => !folders.includes(f));
+if (added.length) {
+  folders = [...folders, ...added];
+  void api("setFolders", { folders }).catch(() => {});
+}
 const storage: Storage = {
   folders: () => folders,
   setFolders(next) {
@@ -91,28 +120,106 @@ const storage: Storage = {
   },
 };
 
-const app = createApp(wsSpawn, { storage, ...(info.version ? { client: { name: "jade-web", version: info.version } } : {}) });
+// 不出现在截图里：只在有 jade 操作电脑时（app.ts 的 window/conceal），且设置里开着
+let computerInUse = false;
+const protect = () => invoke<void>("plugin:window|set_content_protected", { label: "main", value: computerInUse && prefs.hideFromCapture() });
+/** 藏起窗口后再等这么久才让 jade 截图 */
+const CONCEAL_SETTLE_MS = 80;
+
+const client = inShell ? { name: "jade-desktop", version: shellVersion ?? info.version ?? "0" } : { name: "jade-web", version: info.version ?? "0" };
+const app = createApp(wsSpawn, {
+  storage,
+  client,
+  ...(inShell
+    ? {
+        conceal: async (hide: boolean) => {
+          computerInUse = hide;
+          await protect();
+          // 系统合成下一帧之后才真的不出现在截图里
+          if (hide && prefs.hideFromCapture()) await new Promise((r) => setTimeout(r, CONCEAL_SETTLE_MS));
+        },
+      }
+    : {}),
+});
+
+/** 读一张附件图片（选的、拖进来的，绝对路径）：jade 那边检查类型和大小，原样给字节 */
+async function readImage(path: string) {
+  const blob = await api<Blob>("image", { path });
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const mediaType = MEDIA[path.split(".").at(-1)!.toLowerCase()] ?? blob.type;
+  const name = path.split(/[\\/]/).at(-1)!;
+  return { data: base64(bytes), mediaType, name, url: URL.createObjectURL(new Blob([bytes], { type: mediaType })) };
+}
+
+const shellFiles: Files = {
+  async pickImages() {
+    const picked = await open({ multiple: true, title: m().attachImages, filters: [{ name: m().images, extensions: Object.keys(MEDIA) }] });
+    return Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
+  },
+  readImage,
+  onDrop(handler) {
+    let off: (() => void) | undefined;
+    let gone = false;
+    // 拖进窗口的文件：Tauri 的 drag-drop 事件
+    void listen<{ paths: string[] }>("tauri://drag-drop", (e) => {
+      if (e.payload.paths.length) handler(e.payload.paths);
+    }).then((f) => (gone ? f() : (off = f)));
+    return () => {
+      gone = true;
+      off?.();
+    };
+  },
+};
+
+const updates: Updates | undefined = shellVersion
+  ? {
+      version: shellVersion,
+      check: (force, channel) => checkForUpdate({ current: shellVersion, ...(channel ? { channel } : {}), ...(force ? { force } : {}) }),
+      lastChecked: (channel) => checkedAt(globalThis.localStorage, channel),
+      pending: () => invoke<string | null>("update_pending"),
+      open: (url) => invoke<void>("open_url", { url }),
+      download(v, onProgress) {
+        const progress = new Channel<{ downloaded: number; total?: number | null }>();
+        progress.onmessage = (p) => onProgress?.(p.total ? Math.min(1, p.downloaded / p.total) : undefined);
+        return invoke<void>("update_download", { version: v, onProgress: progress });
+      },
+      install: () => invoke<void>("update_install"),
+    }
+  : undefined;
 
 const openInBrowser = async (url: string) => {
   window.open(url, "_blank", "noopener,noreferrer");
 };
 
-const host: Host = {
-  // 浏览器拿不到文件夹的路径：先让用户输入（桌面版的壳以后经窄桥给系统的对话框，web.md 第 5 节）
-  async pickFolder() {
-    const dir = window.prompt(m().addFolder)?.trim();
-    return dir || undefined;
-  },
-  openFile: (cwd, path) => api<void>("openFile", { cwd, path }),
-  panel,
-  openUrl: openInBrowser,
-  openLink: openInBrowser,
-  windowControls: false,
-};
+const host: Host = inShell
+  ? {
+      ...(updates ? { updates } : {}),
+      openUrl: (url) => invoke<void>("open_url", { url }),
+      openLink: (url) => invoke<void>("open_link", { url }),
+      async pickFolder() {
+        const dir = await open({ directory: true, multiple: false, title: m().addFolder });
+        return typeof dir === "string" ? dir : undefined;
+      },
+      openFile: (cwd, path) => api<void>("openFile", { cwd, path }),
+      panel,
+      files: shellFiles,
+    }
+  : {
+      // 浏览器拿不到文件夹的路径：先让用户输入
+      async pickFolder() {
+        const dir = window.prompt(m().folderPath)?.trim();
+        return dir || undefined;
+      },
+      openFile: (cwd, path) => api<void>("openFile", { cwd, path }),
+      panel,
+      openUrl: openInBrowser,
+      openLink: openInBrowser,
+      windowControls: false,
+    };
 
 render(() => <Shell app={app} host={host} />, document.getElementById("root")!);
 
-/** 启动画面最多等这么久 */
+/** 启动画面最多等这么久：jade 起得慢、起不来时窗口照样能用 */
 const SPLASH_MS = 10_000;
 let splashGone = false;
 const hideSplash = () => {
@@ -125,5 +232,16 @@ const hideSplash = () => {
 };
 setTimeout(hideSplash, SPLASH_MS);
 
-void app.boot(info.folder ?? undefined, info.home).finally(hideSplash);
+// 操作电脑的中途改了设置：马上照着改
+if (inShell) createRoot(() => createEffect(on(prefs.hideFromCapture, () => void protect().catch(() => {}), { defer: true })));
+
+void app.boot(info.folder ?? undefined, info.home).finally(() =>
+  createRoot((dispose) =>
+    createEffect(() => {
+      if (app.state.listing) return;
+      hideSplash();
+      dispose();
+    }),
+  ),
+);
 window.addEventListener("beforeunload", () => app.shutdown());

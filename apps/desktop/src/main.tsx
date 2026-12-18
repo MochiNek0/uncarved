@@ -1,163 +1,152 @@
-// 窗口的入口：用 Tauri 起 jade。侧栏列出用户加过的文件夹；命令行上给了文件夹时选中它，别的时候什么都不选（中间是方块图）。
-// 起一个 jade 回答侧栏和方块图：加过的第一个文件夹的，一个都没加过时用户目录的。
-// index.html 里的启动画面在第一次的列表到了之后淡出（最多等 SPLASH_MS）
+// 桌面版的启动页（本地的 index.html，docs/design/web.md 第 5 节）：窗口的界面由 jade 自己提供（jade --web），这一页只管把它起来。
+// 找 jade（Rust 的 jade_status）；找不到时是装 jade 的页（Setup.tsx，npm install -g）；找到了就让 Rust 起 jade --web（web_start），
+// 拿到网址后窗口打开它。jade --web 自己退出时 Rust 把窗口送回这一页，带着 ?exited=<原因>：这时说原因，可以重来、更新 jade。
+//
+// 窗口自己存的东西（设置、加过的文件夹、更新检查的时间）原来在这一页的 localStorage 里；网页换了 origin 拿不到，
+// 所以打开时带在网址的 # 后面（carry），网页那边只在自己还没有时收下（web.tsx）
 
-import { getVersion } from "@tauri-apps/api/app";
-import { Channel, invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { homeDir } from "@tauri-apps/api/path";
-import { open } from "@tauri-apps/plugin-dialog";
-import { createEffect, createRoot, on } from "solid-js";
+import { invoke } from "@tauri-apps/api/core";
+import { createSignal, Match, onMount, Switch } from "solid-js";
+import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
-import { createApp, type Storage } from "./app.ts";
 import { messages } from "./i18n.ts";
-import { prefs } from "./prefs.ts";
-import { autoHideScrollbars } from "./scrollbars.ts";
-import { tauriPanel, tauriSetup, tauriSpawn } from "./tauri.ts";
-import { base64 } from "./ui/Composer.tsx";
-import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
-import { checkForUpdate, checkedAt } from "./updates.ts";
-import { lockWheelAxis } from "./wheel.ts";
-// 公式（MathML）的字体和间距；排在 styles.css 前面，让我们自己的规则能盖过它
-import "temml/dist/Temml-Local.css";
+import type { SetupState } from "./store.ts";
+import { tauriSetup } from "./tauri.ts";
+import { I } from "./ui/icons.tsx";
+import { Setup } from "./ui/Setup.tsx";
+import { WindowControls } from "./ui/Window.tsx";
 import "./styles.css";
 
-lockWheelAxis();
-autoHideScrollbars();
-
-const FOLDERS = "jade.folders";
-/** 6a 只记一个文件夹：第一次启动时接过来 */
-const LAST_FOLDER = "jade.lastFolder";
-
-const storage: Storage = {
-  folders() {
-    try {
-      const list = JSON.parse(localStorage.getItem(FOLDERS) ?? "null") as unknown;
-      if (Array.isArray(list)) return list.filter((f): f is string => typeof f === "string");
-    } catch {
-      // 坏了就当没有
-    }
-    const last = localStorage.getItem(LAST_FOLDER);
-    return last ? [last] : [];
-  },
-  setFolders(folders) {
-    localStorage.setItem(FOLDERS, JSON.stringify(folders));
-  },
-};
-
-// 不出现在截图里：只在有 jade 操作电脑时（app.ts 的 window/conceal），且设置里开着。平时用户自己截图、录屏照常有这个窗口
-let computerInUse = false;
-const protect = () => invoke<void>("plugin:window|set_content_protected", { label: "main", value: computerInUse && prefs.hideFromCapture() });
-/** 藏起窗口后再等这么久才让 jade 截图 */
-const CONCEAL_SETTLE_MS = 80;
-const app = createApp(tauriSpawn, {
-  setup: tauriSetup,
-  storage,
-  conceal: async (hide) => {
-    computerInUse = hide;
-    await protect();
-    // 系统合成下一帧之后才真的不出现在截图里
-    if (hide && prefs.hideFromCapture()) await new Promise((r) => setTimeout(r, CONCEAL_SETTLE_MS));
-  },
-});
+/** 带给网页的 localStorage 键（prefs.ts、updates.ts，和以前 main.tsx 记的文件夹） */
+const CARRY = ["jade.prefs", "jade.updateCheck", "jade.folders", "jade.lastFolder"];
+/** 装 jade 的页留着 npm 输出的这么多行 */
+const SETUP_LOG = 200;
 
 const m = messages(
   {
-    addFolder: "Add a folder",
-    attachImages: "Attach images",
-    images: "Images",
+    exited: "jade stopped.",
+    failed: "jade could not start the window.",
+    again: "Start again",
+    update: "Update jade",
+    updating: "Updating jade…",
   },
   {
-    addFolder: "添加文件夹",
-    attachImages: "附加图片",
-    images: "图片",
+    exited: "jade 停了。",
+    failed: "jade 没能把窗口起来。",
+    again: "重新启动",
+    update: "更新 jade",
+    updating: "正在更新 jade…",
   },
 );
 
-const version = await getVersion().catch(() => undefined);
-const updates: Updates | undefined = version
-  ? {
-      version,
-      check: (force, channel) => checkForUpdate({ current: version, ...(channel ? { channel } : {}), ...(force ? { force } : {}) }),
-      lastChecked: (channel) => checkedAt(globalThis.localStorage, channel),
-      pending: () => invoke<string | null>("update_pending"),
-      open: (url) => invoke<void>("open_url", { url }),
-      download(v, onProgress) {
-        const progress = new Channel<{ downloaded: number; total?: number | null }>();
-        progress.onmessage = (p) => onProgress?.(p.total ? Math.min(1, p.downloaded / p.total) : undefined);
-        return invoke<void>("update_download", { version: v, onProgress: progress });
-      },
-      install: () => invoke<void>("update_install"),
-    }
-  : undefined;
+function carry(): string {
+  const out: Record<string, string> = {};
+  for (const k of CARRY) {
+    const v = localStorage.getItem(k);
+    if (v !== null) out[k] = v;
+  }
+  return Object.keys(out).length ? `#carry=${encodeURIComponent(JSON.stringify(out))}` : "";
+}
 
-const MEDIA: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
+/** 没装 Node 时 Setup 指去的下载页：open_url 只放行它（和桌面版的发布页） */
+const openUrl = (url: string) => invoke<void>("open_url", { url });
 
-const host: Host = {
-  ...(updates ? { updates } : {}),
-  openUrl: (url) => invoke<void>("open_url", { url }),
-  openLink: (url) => invoke<void>("open_link", { url }),
-  async pickFolder() {
-    const dir = await open({ directory: true, multiple: false, title: m().addFolder });
-    return typeof dir === "string" ? dir : undefined;
-  },
-  openFile: (cwd, path) => invoke<void>("open_file", { cwd, path }),
-  panel: tauriPanel,
-  files: {
-    async pickImages() {
-      const picked = await open({ multiple: true, title: m().attachImages, filters: [{ name: m().images, extensions: Object.keys(MEDIA) }] });
-      return Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
-    },
-    async readImage(path) {
-      // Rust 一侧检查类型和大小，原样给字节
-      const bytes = new Uint8Array(await invoke<ArrayBuffer>("read_image", { path }));
-      const ext = path.split(".").at(-1)!.toLowerCase();
-      const mediaType = MEDIA[ext]!;
-      const name = path.split(/[\\/]/).at(-1)!;
-      return { data: base64(bytes), mediaType, name, url: URL.createObjectURL(new Blob([bytes], { type: mediaType })) };
-    },
-    onDrop(handler) {
-      let off: (() => void) | undefined;
-      let gone = false;
-      // 拖进窗口的文件：Tauri 的 drag-drop 事件（getCurrentWebview().onDragDropEvent 也是它，但要带上整个窗口模块）
-      void listen<{ paths: string[] }>("tauri://drag-drop", (e) => {
-        if (e.payload.paths.length) handler(e.payload.paths);
-      }).then((f) => (gone ? f() : (off = f)));
-      return () => {
-        gone = true;
-        off?.();
-      };
-    },
-  },
-};
-
-render(() => <Shell app={app} host={host} />, document.getElementById("root")!);
-
-/** 启动画面最多等这么久：jade 起得慢、起不来时窗口照样能用（侧栏有自己的占位，失败页有原因） */
-const SPLASH_MS = 10_000;
-let splashGone = false;
-const hideSplash = () => {
-  if (splashGone) return;
-  splashGone = true;
+function hideSplash() {
   const el = document.getElementById("splash");
   if (!el) return;
   el.classList.add("gone");
   setTimeout(() => el.remove(), 300);
-};
-setTimeout(hideSplash, SPLASH_MS);
+}
 
-// 操作电脑的中途改了设置：马上照着改
-createRoot(() => createEffect(on(prefs.hideFromCapture, () => void protect().catch(() => {}), { defer: true })));
+function Launcher() {
+  const [st, setSt] = createStore<{ setup?: SetupState; error?: string; exited?: boolean }>({});
+  const [busy, setBusy] = createSignal(false);
 
-const first = (await invoke<string | null>("initial_folder").catch(() => null)) ?? undefined;
-const home = await homeDir().catch(() => undefined);
-void app.boot(first, home).finally(() =>
-  createRoot((dispose) =>
-    createEffect(() => {
-      if (app.state.listing) return;
+  /** 找 jade，找到了就起 jade --web、打开它 */
+  async function start(refresh: boolean) {
+    const found = await tauriSetup.status(refresh).catch(() => undefined);
+    if (found && !found.jade) {
+      setSt({ error: undefined, setup: { phase: "missing", ...(found.node ? { node: found.node } : {}), npm: !!found.npm, log: st.setup?.log ?? [] } });
       hideSplash();
-      dispose();
-    }),
-  ),
-);
-window.addEventListener("beforeunload", () => app.shutdown());
+      return;
+    }
+    setBusy(true);
+    try {
+      const url = await invoke<string>("web_start");
+      location.replace(url + carry());
+    } catch (e) {
+      setSt({ setup: undefined, exited: false, error: e instanceof Error ? e.message : String(e) });
+      hideSplash();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function recheck() {
+    if (!st.setup || st.setup.phase === "installing") return;
+    setSt("setup", "phase", "checking");
+    await start(true);
+  }
+
+  /** npm install -g @uncarved/jade：没装时是装，装了旧的时是更新 */
+  async function installJade() {
+    if (st.setup?.phase === "installing") return;
+    const found = await tauriSetup.status(false).catch(() => undefined);
+    setSt({ error: undefined, setup: { phase: "installing", ...(found?.node ? { node: found.node } : {}), npm: !!found?.npm, log: [] } });
+    let code: number | null;
+    try {
+      code = await tauriSetup.install((line) => {
+        setSt("setup", "log", (log) => [...log, line].slice(-SETUP_LOG));
+      });
+    } catch (e) {
+      setSt("setup", "log", (log) => [...log, e instanceof Error ? e.message : String(e)]);
+      setSt("setup", "phase", "failed");
+      return;
+    }
+    if (code !== 0) {
+      setSt("setup", "phase", "failed");
+      return;
+    }
+    await start(true);
+  }
+
+  onMount(() => {
+    const exited = new URLSearchParams(location.search).get("exited");
+    if (exited !== null) {
+      history.replaceState(null, "", location.pathname);
+      setSt({ exited: true, error: exited });
+      hideSplash();
+      return;
+    }
+    void start(false);
+  });
+
+  return (
+    <div class="launcher">
+      <div class="window-bar" data-tauri-drag-region>
+        <WindowControls />
+      </div>
+      <Switch>
+        <Match when={st.setup}>{(s) => <Setup app={{ installJade, recheck }} setup={s()} openUrl={openUrl} />}</Match>
+        <Match when={st.error !== undefined}>
+          <div class="setup launcher-error">
+            <h2>
+              <I.error size={18} /> {st.exited ? m().exited : m().failed}
+            </h2>
+            <pre class="setup-log">{st.error}</pre>
+            <div class="row">
+              <button class="primary" disabled={busy()} onClick={() => void start(true)}>
+                {m().again}
+              </button>
+              <button disabled={busy()} onClick={() => void installJade()}>
+                <I.download size={14} /> {m().update}
+              </button>
+            </div>
+          </div>
+        </Match>
+      </Switch>
+    </div>
+  );
+}
+
+render(() => <Launcher />, document.getElementById("root")!);
