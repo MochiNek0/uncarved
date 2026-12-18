@@ -320,9 +320,19 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
                     </Match>
                     <Match when={t.kind === "term" && t}>
                       {(term) => (
-                        <Suspense fallback={null}>
-                          <Terminal host={host()} cwd={termCwd(term())} shell={term().shell} shown={t.ws === ws() && active() === t.id} onExit={(x) => panel.setExited(t.id, x)} />
-                        </Suspense>
+                        <Show when={cwd(t.ws)}>
+                          <Suspense fallback={null}>
+                            <Terminal
+                              host={host()}
+                              cwd={termCwd(term())}
+                              shell={term().shell}
+                              {...(term().termId ? { termId: term().termId } : {})}
+                              shown={t.ws === ws() && active() === t.id}
+                              onExit={(x) => panel.setExited(t.id, x)}
+                              onTermId={(id) => panel.setTermId(t.id, id)}
+                            />
+                          </Suspense>
+                        </Show>
                       )}
                     </Match>
                     <Match when={t.kind === "plugin" && slots.panel(t.panelId)}>

@@ -4,6 +4,15 @@
   "api": "^1",
   "entry": "./index.ts",
   "client": "./client.js",
+  "clientPages": [
+    {
+      "id": "schedules",
+      "where": "sidebar",
+      "icon": "schedule",
+      "title": { "en": "Scheduled tasks", "zh": "定时任务" },
+      "commands": ["schedule"]
+    }
+  ],
   "provides": ["schedule@1"],
   "exposes": {"schedule@1": ["list", "create", "edit", "preview", "message"]},
   "optional": ["commands@1", "ui@1"],

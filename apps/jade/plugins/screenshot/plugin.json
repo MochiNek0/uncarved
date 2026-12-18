@@ -3,5 +3,6 @@
   "version": "0.2.0",
   "api": "^1",
   "entry": "./index.ts",
+  "activation": "session",
   "optional": ["renderers@1", "prompts@1", "models@1"]
 }

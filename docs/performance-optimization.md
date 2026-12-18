@@ -319,27 +319,23 @@ bun test
   - `Shell.tsx` 对 `Conversation`、`Panel`、`Settings`、`Trace` 改为 `lazy(...)` + `<Suspense>`，并将 `markdown`（103.6 KB）和 `hljs`（63.4 KB）随之移出首屏（`Panel` 首次打开或有 tab 时挂载并保持常驻，不打断终端）；
   - `jade/webui` HTTP 服务为静态资源和插件 `client.js` 增加内存缓存 + gzip 压缩（`Vary: Accept-Encoding`）+ `ETag` / `If-None-Match` 304 校验与 `HEAD` 支持，插件 `client.js` 改为 `Cache-Control: private, no-cache` + `ETag`；
   - `apps/jade/scripts/build-plugins.ts` 增加首屏 JS/CSS 体积预算校验（当前限额 JS 280 KB / 100 KB gzip、CSS 95 KB / 22 KB gzip）。
+- `jade --web` 轻量化启动（`Manifest.frontend.sessions: false`）：`apps/jade/src/host.ts` 对无会话前端只激活前端自身及其声明依赖（`jade/webui` 仅激活 1 个插件而非全部 43 个），`jade@1.plugins()` 仍基于 `plan.entries` 返回完整插件清单。同环境实测 `jade --web` 就绪时间从 **571–593 ms 降至 346–352 ms（约 -40%）**，端到端（`web` 就绪 + 100 ms 页面加载 + 预热 `/ws` 握手）从串行 **1306 ms 降至 1031 ms**。
+- 通用插件懒激活（`Manifest.activation: "eager" | "session" | "on-demand"`）：`apps/jade/src/host.ts` 支持将不提供进程级服务/命令的插件延后到首次创建/打开会话（`prepareSession()`）或显式 `plugin/call`（`ensureActive()`）时按拓扑依赖再加载；已将 9 个会话级内置插件（`budget`/`continue`/`hooks`/`repeats`/`scratch`/`screenshot`/`ask`/`task`/`todo`）设为 `"activation": "session"`。
+- 非首屏插件 `client.js` 清单懒加载（`Manifest.clientPages`）：`jade/models`、`jade/modes`、`jade/schedule`、`jade/settings` 在 `plugin.json` 声明静态页元数据，`apps/jade/webui/src/slots.ts` 启动时先按清单登记导航项与隐藏命令、不下载 `client.js`，首次打开该页时再按需动态 import 并无缝切换为真实页面，首屏再省 4 个请求与 96.6 KB（27.7 KB gzip），首屏总 HTTP 传输降至 **91.3 KB gzip**。
+- 大仓库 `git check-ignore` 优化（`apps/jade/plugins/webui/files.ts`）：非 git 目录直接跳过不再 spawn `git`；同仓库并发/连续展开目录按 12 ms 微批合并为单次 `git check-ignore -z --stdin`；结果按目录与 `.gitignore` mtime 缓存 10 s。
 
 ### 8.3 待做
 
 按目前收益和改动量排序：
 
-1. **`jade/desktop` 剩余自身模块与 `jade/computer` 已开启路径**（P3）
-   - `jade/desktop` 的 `frontend`/`items`/`trace`/`ui`/`usage` 仍在启动路径；`jade/computer` 开启后子会话建立时会加载 `delegate.ts`/`tool.ts`/平台驱动。后续按实际 profile 再决定是否拆，优先保持协议路径简单。
+1. **`jade/desktop` 剩余自身模块与更多懒激活插件**（P3）
+   - `jade/desktop` 的 `frontend`/`items`/`trace`/`ui`/`usage` 仍在启动路径；`jade/models`/`jade/approval`/`jade/fs`/`jade/undo` 等核心插件后续按实际 profile 再评估进一步拆分或懒激活。
 
-2. **插件懒激活**（P2/P3，核心改动）
-   - 现在每次 `jade --desktop` 仍会激活全部 43 个内置插件（当前系统负载下插件激活总量约 135 ms，虽然各插件明显缩短）。
-   - 可以让插件“先登记清单、真正需要时再激活”，或把不在当前任务/会话用到的插件延后；需要改 `PluginHost` 和服务/命令/工具注册契约，预计能再省几十毫秒，同时可能降低常驻内存。先拿 profile 证明哪些插件可以延后，不要一次性改全部。
-
-3. **非首屏插件 client 按需加载**（P3）
-   - 插件浏览器代码（`models/client.js` ~52.5 KB、`schedule/client.js` ~27.6 KB、`settings/client.js` ~14.4 KB、`modes/client.js` ~4.4 KB）现已支持 gzip 与 ETag 304 复用，但仍在 `Shell` 启动前全部 import；后续可按菜单/设置页打开时机进一步评估延迟加载。
-
-4. **运行时和长会话性能**（需要先 profile，P3）
+2. **运行时和长会话性能**（需要先 profile，P3）
    - 长会话（数百项、很多工具卡片/代码块）的渲染和重渲染成本、流式长回复最后两块的重解析成本；没有 profiling 证据前不引入虚拟列表（已有 `MAX_ITEMS = 500` 上限）。
-   - 文件树展开目录时每个目录 spawn 一次 `git check-ignore`，大仓库可以缓存或合批。
-   - 终端 `scrollback: 5000` 多终端时的内存；`jade --web` 进程是否只激活前端需要的插件。
+   - 终端 `scrollback: 5000` 多终端时的内存。
    - 每个工作区 `jade --desktop` 常驻约 71 MB Node + conhost；如果内存成为目标，再按 `docs/design/desktop.md` 2.2 评估一个进程承载多个 `PluginHost` 的核心方案，不要为省几十 MB 破坏项目层插件隔离。
 
-5. **完整桌面基准还没做**（`docs/design/desktop.md` 第 11 节第 7 步）
+3. **完整桌面基准还没做**（`docs/design/desktop.md` 第 11 节第 7 步）
    - 本次只测了 `jade --web` + `jade --desktop` + Headless Chrome 页面；还没有在真实 Tauri 窗口里采样外壳 + WebView2 全部进程的内存和启动时间，也没有开 1 个工作区跑 N 轮、再开 3 个工作区的场景。
    - 下一步用真实桌面窗口采样，对照 G4（外壳 < 150 MB，一个窗口一个会话），把结果记进 `apps/jade/docs/benchmarks.md`；最好把可复现的基准脚本也放进仓库。

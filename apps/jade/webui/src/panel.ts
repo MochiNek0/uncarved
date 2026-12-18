@@ -16,7 +16,7 @@ export const DIFF = "diff";
 export type Tab = { id: string; ws: string } & (
   | { kind: "files" }
   | { kind: "file"; path: string; pinned: boolean; line?: number; jump?: number }
-  | { kind: "term"; shell: string; label: string; dir?: string; exited?: boolean }
+  | { kind: "term"; shell: string; label: string; dir?: string; exited?: boolean; termId?: string }
   | { kind: "plugin"; panelId: string }
 );
 
@@ -36,7 +36,12 @@ export interface PanelHost {
   previewUrl(cwd: string, path: string): Promise<string>;
   /** 能起的 shell，第一个是默认的 */
   shells(): Promise<{ id: string; label: string }[]>;
-  startTerm(cwd: string, shell: string, size: { cols: number; rows: number }, on: { data: (d: string) => void; exit: (code: number | null) => void }): Promise<TermHandle>;
+  startTerm(
+    cwd: string,
+    shell: string,
+    size: { cols: number; rows: number; id?: string },
+    on: { data: (d: string) => void; exit: (code: number | null) => void; ready?: (id: string, reattached: boolean) => void; replay?: (data: string) => void },
+  ): Promise<TermHandle>;
 }
 
 export interface TermHandle {
@@ -153,17 +158,70 @@ export function fileExists(host: Pick<PanelHost, "listDir">, cwd: string, rel: s
 }
 
 let next = 0;
+const TERM_STORAGE_KEY = "jade.termTabs";
+
+interface SavedTermTab {
+  ws: string;
+  shell: string;
+  label: string;
+  dir?: string;
+  termId?: string;
+}
+
+function loadSavedTerms(): Tab[] {
+  try {
+    if (typeof sessionStorage === "undefined") return [];
+    const raw = sessionStorage.getItem(TERM_STORAGE_KEY);
+    if (!raw) return [];
+    const list = JSON.parse(raw) as unknown;
+    if (!Array.isArray(list)) return [];
+    const out: Tab[] = [];
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const r = item as Partial<SavedTermTab>;
+      if (typeof r.ws !== "string" || typeof r.shell !== "string" || typeof r.label !== "string") continue;
+      out.push({
+        id: `t${++next}`,
+        ws: r.ws,
+        kind: "term",
+        shell: r.shell,
+        label: r.label,
+        ...(typeof r.dir === "string" ? { dir: r.dir } : {}),
+        ...(typeof r.termId === "string" ? { termId: r.termId } : {}),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function saveTerms(tabs: readonly Tab[]): void {
+  try {
+    if (typeof sessionStorage === "undefined") return;
+    const saved: SavedTermTab[] = tabs
+      .filter((t): t is Extract<Tab, { kind: "term" }> => t.kind === "term" && !t.exited)
+      .map((t) => ({ ws: t.ws, shell: t.shell, label: t.label, ...(t.dir ? { dir: t.dir } : {}), ...(t.termId ? { termId: t.termId } : {}) }));
+    if (saved.length) sessionStorage.setItem(TERM_STORAGE_KEY, JSON.stringify(saved));
+    else sessionStorage.removeItem(TERM_STORAGE_KEY);
+  } catch {}
+}
 
 export const panel = createRoot(() => {
   // changed：每个工作区的一轮结束、改了文件时加一，文件树和预览跟着重读
-  const [st, set] = createStore<{ tabs: Tab[]; active: Record<string, string>; changed: Record<string, number> }>({ tabs: [], active: {}, changed: {} });
-  const add = (tab: Tab) =>
+  const initialTabs = loadSavedTerms();
+  const initialActive: Record<string, string> = {};
+  for (const t of initialTabs) initialActive[t.ws] = t.id;
+  const [st, set] = createStore<{ tabs: Tab[]; active: Record<string, string>; changed: Record<string, number> }>({ tabs: initialTabs, active: initialActive, changed: {} });
+  const add = (tab: Tab) => {
     set(
       produce((s) => {
         s.tabs.push(tab);
         s.active[tab.ws] = tab.id;
       }),
     );
+    if (tab.kind === "term") saveTerms(st.tabs);
+  };
   const activate = (ws: string, id: string) => set("active", ws, id);
   const pinTab = (id: string) =>
     set(
@@ -234,9 +292,23 @@ export const panel = createRoot(() => {
       set(
         produce((s) => {
           const t = s.tabs.find((t) => t.id === id);
-          if (t?.kind === "term") t.exited = exited;
+          if (t?.kind === "term") {
+            t.exited = exited;
+            if (exited) t.termId = undefined;
+          }
         }),
       );
+      saveTerms(st.tabs);
+    },
+    /** 记录服务端分配的终端 id，刷新页面后经 /ws/term?id=… 重连恢复屏幕 */
+    setTermId(id: string, termId: string | undefined) {
+      set(
+        produce((s) => {
+          const t = s.tabs.find((t) => t.id === id);
+          if (t?.kind === "term") t.termId = termId;
+        }),
+      );
+      saveTerms(st.tabs);
     },
     /** 一轮结束、改了文件：这个工作区的文件树和预览重读 */
     touch(ws: string) {
@@ -252,6 +324,7 @@ export const panel = createRoot(() => {
           delete s.changed[ws];
         }),
       );
+      saveTerms(st.tabs);
     },
     /** 关掉一个 tab；关的是选中的就选它旁边的 */
     close(id: string) {
@@ -269,6 +342,7 @@ export const panel = createRoot(() => {
           else delete s.active[tab.ws];
         }),
       );
+      if (tab.kind === "term") saveTerms(st.tabs);
     },
   };
 });

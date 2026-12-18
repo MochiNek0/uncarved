@@ -3,5 +3,6 @@
   "version": "0.1.0",
   "api": "^1",
   "entry": "./index.ts",
+  "activation": "session",
   "optional": ["approval@1", "prompts@1"]
 }

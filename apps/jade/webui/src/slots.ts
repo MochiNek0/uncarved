@@ -27,9 +27,20 @@ export interface PluginMeta {
   replaces?: readonly string[];
 }
 
+/** 清单声明的静态页元数据：首屏不下载 client.js，打开对应页面时再按需加载 */
+export interface ClientPageDescriptor {
+  id: string;
+  where?: "sidebar" | "settings";
+  title: string | Readonly<Record<string, string>>;
+  icon?: string;
+  order?: number;
+  commands?: readonly string[];
+}
+
 /** /api/plugins 返回的一项 */
 export interface ClientPluginDescriptor extends PluginMeta {
   url: string;
+  pages?: readonly ClientPageDescriptor[];
 }
 
 export type Registered<T> = T & { readonly plugin: string; readonly layer: "bundled" | "user" };
@@ -312,9 +323,17 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   });
 }
 
+function titleOf(raw: string | Readonly<Record<string, string>>): WebText {
+  if (typeof raw === "string") return raw;
+  return (loc: string) => raw[loc] ?? raw[loc.split("-")[0]!] ?? raw.en ?? Object.values(raw)[0] ?? "";
+}
+
 /**
  * 逐个加载 jade/webui 列出的插件浏览器模块（web.md 6.1）：
- * 任何一个插件加载或执行抛错/超时只跳过它（回滚它已经登记的插槽），界面照常。
+ * - 清单里声明了 `pages` 的插件首屏不下载 `client.js`，先按清单注册轻量占位页（保留侧栏/设置项、排序、replaces 与隐藏命令）；
+ *   等用户首次打开该页时再动态 import 并无缝切换为真实页面。
+ * - 未声明 `pages` 的插件（如注册侧栏节、工具栏、主题、文案或第三方旧插件）照常在启动时加载。
+ * - 任何一个插件加载或执行抛错/超时只跳过它（回滚它已经登记的插槽），界面照常。
  */
 export async function loadClientPlugins(
   list: readonly ClientPluginDescriptor[],
@@ -325,10 +344,93 @@ export async function loadClientPlugins(
   const loaded: string[] = [];
   const failed: { id: string; error: string }[] = [];
   const wanted = list.filter((p) => p.layer === "bundled" || p.layer === "user");
-  // 模块一起取（慢的是这一步），再按清单的顺序逐个 setup：插槽的同层裁决和登记顺序有关，要稳定
-  const mods = wanted.map((p) => withTimeout(importer(p.url), timeoutMs, p.id));
-  for (const m of mods) m.catch(() => {}); // 下面按顺序 await，先失败的别报成未处理的 rejection
-  for (const [i, p] of wanted.entries()) {
+  const eager = wanted.filter((p) => !p.pages?.length);
+  const lazyList = wanted.filter((p) => p.pages?.length);
+
+  // 先为清单声明了 pages 的插件登记轻量占位页（不触发网络请求与模块解析）
+  for (const p of lazyList) {
+    const stubDisposers: WebDisposer[] = [];
+    let activating: Promise<void> | undefined;
+    let activated = false;
+    const ensureLoaded = (): Promise<void> => {
+      if (activated) return Promise.resolve();
+      if (activating) return activating;
+      activating = (async () => {
+        const mod = await withTimeout(importer(p.url), timeoutMs, p.id);
+        if (typeof mod?.default !== "function") throw new Error(`client module must default-export a function`);
+        await registry.activate(p, mod.default as WebPlugin, timeoutMs);
+        activated = true;
+        // 真实页已登记，撤掉占位页（同 id 下真实页立即接管，不闪烁）
+        for (const d of stubDisposers.splice(0)) d();
+      })().catch((e) => {
+        activating = undefined;
+        throw e;
+      });
+      return activating;
+    };
+    for (const page of p.pages!) {
+      const where = page.where ?? "sidebar";
+      const d = registry.addPage(p, {
+        id: page.id,
+        where,
+        title: titleOf(page.title),
+        ...(page.icon ? { icon: page.icon } : {}),
+        ...(page.order !== undefined ? { order: page.order } : {}),
+        ...(page.commands?.length ? { commands: page.commands } : {}),
+        render(el, ctx) {
+          let gone = false;
+          let realCleanup: (() => void) | undefined;
+          let spinTimer: ReturnType<typeof setTimeout> | undefined;
+          // 超过 120ms 仍在加载才展示提示，本地 10ms 加载完时无闪动
+          spinTimer = setTimeout(() => {
+            if (gone || activated) return;
+            el.textContent = "";
+            const note = el.ownerDocument.createElement("div");
+            note.className = "slot-loading t-dim";
+            note.textContent = ctx.locale.startsWith("zh") ? "正在加载…" : "Loading…";
+            el.append(note);
+          }, 120);
+          void ensureLoaded().then(
+            () => {
+              clearTimeout(spinTimer);
+              if (gone) return;
+              el.textContent = "";
+              const real = registry.page(page.id, where);
+              if (!real || real.plugin !== p.id) return;
+              const c = real.render(el, ctx);
+              if (typeof c === "function") {
+                if (gone) c();
+                else realCleanup = c;
+              }
+            },
+            (e: unknown) => {
+              clearTimeout(spinTimer);
+              if (gone) return;
+              const err = e instanceof Error ? e.message : String(e);
+              el.textContent = "";
+              const box = el.ownerDocument.createElement("div");
+              box.className = "slot-error t-error";
+              box.textContent = `${p.id}: ${err}`;
+              el.append(box);
+              console.warn(`jade: browser client for plugin ${p.id} failed to load: ${err}`);
+            },
+          );
+          return () => {
+            gone = true;
+            clearTimeout(spinTimer);
+            realCleanup?.();
+          };
+        },
+      });
+      stubDisposers.push(d);
+    }
+    loaded.push(p.id);
+  }
+
+  // 未声明 pages 的插件：模块一起取，再按清单顺序逐个 setup（插槽同层裁决与登记顺序有关）
+  const mods = eager.map((p) => withTimeout(importer(p.url), timeoutMs, p.id));
+  for (const m of mods) m.catch(() => {});
+  for (const [i, p] of eager.entries()) {
     try {
       const mod = await mods[i]!;
       if (typeof mod?.default !== "function") throw new Error(`client module must default-export a function`);

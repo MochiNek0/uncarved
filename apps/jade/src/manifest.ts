@@ -2,7 +2,7 @@
 
 import { readdir, readFile, readlink, stat } from "node:fs/promises";
 import path from "node:path";
-import type { ConfigKey, Manifest, PluginLayer, PluginSource } from "./api.ts";
+import type { ClientPageManifest, ConfigKey, Manifest, PluginActivation, PluginLayer, PluginSource } from "./api.ts";
 
 export interface LayerRoot {
   layer: PluginLayer;
@@ -113,6 +113,44 @@ export function parseManifest(raw: unknown): Manifest {
     manifest.runtime = { command: r.command, ...(r.args ? { args: r.args as string[] } : {}) };
   }
   if (m.client !== undefined) manifest.client = str("client");
+  if (m.clientPages !== undefined) {
+    if (!Array.isArray(m.clientPages)) throw new Error(`plugin.json: "clientPages" must be a list of page descriptors`);
+    const pages: ClientPageManifest[] = [];
+    for (const rawPage of m.clientPages) {
+      if (typeof rawPage !== "object" || rawPage === null || Array.isArray(rawPage)) {
+        throw new Error(`plugin.json: each entry in "clientPages" must be an object`);
+      }
+      const p = rawPage as Record<string, unknown>;
+      if (typeof p.id !== "string" || !p.id.trim()) throw new Error(`plugin.json: "clientPages[].id" must be a non-empty string`);
+      if (p.where !== undefined && p.where !== "sidebar" && p.where !== "settings") {
+        throw new Error(`plugin.json: "clientPages[].where" must be "sidebar" or "settings"`);
+      }
+      let title: string | Record<string, string>;
+      if (typeof p.title === "string" && p.title.length > 0) {
+        title = p.title;
+      } else if (typeof p.title === "object" && p.title !== null && !Array.isArray(p.title) && Object.values(p.title).every((v) => typeof v === "string")) {
+        title = { ...(p.title as Record<string, string>) };
+      } else {
+        throw new Error(`plugin.json: "clientPages[].title" must be a string or locale map`);
+      }
+      if (p.icon !== undefined && typeof p.icon !== "string") throw new Error(`plugin.json: "clientPages[].icon" must be a string`);
+      if (p.order !== undefined && (typeof p.order !== "number" || !Number.isFinite(p.order))) {
+        throw new Error(`plugin.json: "clientPages[].order" must be a number`);
+      }
+      if (p.commands !== undefined && (!Array.isArray(p.commands) || p.commands.some((c) => typeof c !== "string" || !c))) {
+        throw new Error(`plugin.json: "clientPages[].commands" must be a list of strings`);
+      }
+      pages.push({
+        id: p.id,
+        ...(p.where ? { where: p.where } : {}),
+        title,
+        ...(p.icon ? { icon: p.icon } : {}),
+        ...(p.order !== undefined ? { order: p.order } : {}),
+        ...(p.commands ? { commands: [...(p.commands as string[])] } : {}),
+      });
+    }
+    manifest.clientPages = pages;
+  }
 
   for (const k of ["provides", "requires", "optional"] as const) {
     const v = services(k);
@@ -135,12 +173,30 @@ export function parseManifest(raw: unknown): Manifest {
     if (!Array.isArray(m.replaces) || m.replaces.some((s) => typeof s !== "string")) throw new Error(`plugin.json: "replaces" must be a list of plugin ids`);
     manifest.replaces = m.replaces as string[];
   }
+  if (m.activation !== undefined) {
+    if (m.activation !== "eager" && m.activation !== "session" && m.activation !== "on-demand") {
+      throw new Error(`plugin.json: "activation" must be "eager", "session", or "on-demand"`);
+    }
+    manifest.activation = m.activation as PluginActivation;
+  }
   if (m.frontend !== undefined) {
     const f = m.frontend as Record<string, unknown> | null;
-    if (typeof f !== "object" || f === null || typeof f.name !== "string" || (f.default !== undefined && typeof f.default !== "boolean") || (f.flag !== undefined && typeof f.flag !== "string")) {
-      throw new Error(`plugin.json: "frontend" must be { name: string, default?: boolean, flag?: string }`);
+    if (
+      typeof f !== "object" ||
+      f === null ||
+      typeof f.name !== "string" ||
+      (f.default !== undefined && typeof f.default !== "boolean") ||
+      (f.flag !== undefined && typeof f.flag !== "string") ||
+      (f.sessions !== undefined && typeof f.sessions !== "boolean")
+    ) {
+      throw new Error(`plugin.json: "frontend" must be { name: string, default?: boolean, flag?: string, sessions?: boolean }`);
     }
-    manifest.frontend = { name: f.name, ...(f.default !== undefined ? { default: f.default as boolean } : {}), ...(f.flag !== undefined ? { flag: f.flag as string } : {}) };
+    manifest.frontend = {
+      name: f.name,
+      ...(f.default !== undefined ? { default: f.default as boolean } : {}),
+      ...(f.flag !== undefined ? { flag: f.flag as string } : {}),
+      ...(f.sessions !== undefined ? { sessions: f.sessions as boolean } : {}),
+    };
   }
   if (m.config !== undefined) {
     const c = m.config as Record<string, unknown> | null;

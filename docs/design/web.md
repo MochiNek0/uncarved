@@ -110,8 +110,8 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 - node-pty（1.2.0-beta）放在 `apps/jade` 的 `optionalDependencies` 里，按需用 `createRequire` 加载；装不上或原生模块起不来时 `shells` 返回空，界面不显示"新建终端"，别的照常。Windows 上 node-pty 给的是 Buffer，按 utf8 流式解码；Unix 上是字符串。
 - `/api/shells` 列 shell；启动一个终端是 `/ws/term?cwd=<工作区>&shell=<id>&cols=<列>&rows=<行>`，鉴权、Host、Origin 和 `/ws` 一样（子协议 `jade` + `bearer.<令牌>`）。一条 WebSocket 就是一个终端：服务端先说 `{"type":"ready"}` 或 `{"type":"error","message":…}`，之后 `{"type":"data","data":…}` / `{"type":"exit","code":…}` 下行，`{"type":"data","data":…}` / `{"type":"resize","cols":…,"rows":…}` 上行；发送缓冲超过高水位时暂停 node-pty。
-- 连接断了（关 tab、刷新页面、`jade --web` 关机）：结束对应 shell；`jade --web` 退出时结束全部终端。最多同时 32 个。
-- 界面的 `PanelHost.shells` / `startTerm` 在浏览器和桌面版里都走这里（`web.tsx` 的 `/api/shells` 和 `/ws/term`），不再经过 Tauri；壳里的 `term_*` 命令、`panel.rs` 的 portable-pty 已删掉。屏幕恢复（headless xterm）第二版再做。
+- 连接断了（刷新页面、网络抖动）时服务端保留 PTY 与最近 256 KB 输出环形缓冲（默认宽限 60 s），页面通过 `sessionStorage` 记着终端 `id` 重连 `/ws/term?id=…` 后收到 `reattached: true` 与 `replay` 恢复屏幕；用户主动关掉终端 tab 时先发 `{"type":"close"}` 立即结束对应 shell；`jade --web` 退出时结束全部终端。最多同时 32 个。
+- 界面的 `PanelHost.shells` / `startTerm` 在浏览器和桌面版里都走这里（`web.tsx` 的 `/api/shells` 和 `/ws/term`），不再经过 Tauri；壳里的 `term_*` 命令、`panel.rs` 的 portable-pty 已删掉。
 
 ### 4.7 HTML 预览
 
@@ -184,7 +184,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 ## 8. 代价和风险
 
-- **多一个进程**：`jade --web` 自己是一个 jade，插件照常激活，大约是一个 jade 的基础内存。以后可以让它在没有会话的情况下只激活前端需要的插件，或者让第一个工作区的进程兼任，先量了再说（desktop.md G4）。
+- **多一个进程**：`jade --web` 清单声明 `"sessions": false`，宿主只激活它自身与所需依赖（跳过全部 40+ 会话/工具插件），启动耗时显著降低，且 `jade@1.plugins()` 仍基于计划清单列出带 `client`/`clientPages` 的插件。
 - **启动多一跳**：壳要等 `jade --web` 起来才显示界面；启动页一直在，失败时显示 jade 的 stderr。
 - **界面和壳的版本**：壳很少更新，界面随 jade 更新，壳放行的命令只增不改；界面要用新命令时先看 `getVersion()`（应用的版本）。
 - **浏览器一半的权限**：和进程内插件一样大（进程内插件本来就能做任何事），靠层级规则（6.1）挡住克隆来的仓库。

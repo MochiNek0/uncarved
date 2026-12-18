@@ -204,4 +204,69 @@ describe("slot registry", () => {
     const badTz = { ...priceDraft(p), rules: [{ ...priceDraft(p).rules[0]!, tz: "Mars/Phobos" }] };
     expect(() => priceFromDraft(badTz)).toThrow("unknown time zone");
   });
+
+  test("manifest clientPages defer importing client.js until the page is first rendered", async () => {
+    const reg = createSlotRegistry();
+    let imports = 0;
+    let rendered = 0;
+    let cleaned = 0;
+    const res = await loadClientPlugins(
+      [
+        {
+          id: "acme/lazy",
+          layer: "bundled",
+          url: "/plugins/acme/lazy/client.js",
+          pages: [{ id: "models", where: "settings", order: 10, icon: "model", title: { en: "Models", zh: "模型" }, commands: ["model"] }],
+        },
+      ],
+      async () => {
+        imports++;
+        return {
+          default: (web: { page(spec: unknown): unknown }) => {
+            web.page({
+              id: "models",
+              where: "settings",
+              order: 10,
+              icon: "model",
+              title: "Models",
+              commands: ["model"],
+              render(el: { textContent: string }) {
+                rendered++;
+                el.textContent = "real-models";
+                return () => {
+                  cleaned++;
+                };
+              },
+            });
+          },
+        };
+      },
+      reg,
+    );
+    expect(res.loaded).toEqual(["acme/lazy"]);
+    expect(imports).toBe(0);
+    // 导航项、中英文标题和隐藏命令在未加载 client.js 时就已经生效
+    const stub = reg.page("models", "settings");
+    expect(stub).toBeDefined();
+    expect(resolveText(stub!.title, "zh")).toBe("模型");
+    expect(reg.hiddenCommands().has("model")).toBe(true);
+
+    // 首次打开页面时触发按需加载并无缝渲染真实页面
+    const el = { textContent: "", ownerDocument: { createElement: () => ({ className: "", textContent: "" }) }, append() {} } as unknown as HTMLElement;
+    const ctx = { locale: "zh" } as never;
+    const dispose = stub!.render(el, ctx) as () => void;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(imports).toBe(1);
+    expect(rendered).toBe(1);
+    expect(el.textContent).toBe("real-models");
+    dispose();
+    expect(cleaned).toBe(1);
+
+    // 再次获取页面已是真实注册项，不再重复 import
+    const real = reg.page("models", "settings");
+    expect(real).not.toBe(stub);
+    real!.render(el, ctx);
+    expect(imports).toBe(1);
+    expect(rendered).toBe(2);
+  });
 });

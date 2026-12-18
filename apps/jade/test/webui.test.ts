@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import WebSocket from "ws";
-import { inside, listDir, readText, resolve, revealOnly, sniffText } from "../plugins/webui/files.ts";
+import { inside, listDir, readText, resolve, revealOnly, setRunGitCheckIgnoreForTest, sniffText } from "../plugins/webui/files.ts";
 import { childJadeArgs } from "../plugins/webui/index.ts";
 import { previewCsp, startPreviewServer } from "../plugins/webui/preview.ts";
 import { fetchRemoteImage, imageMediaType, purgeRemoteImages, remoteImageKey, REMOTE_IMAGE_TTL_MS } from "../plugins/webui/remote-image.ts";
@@ -645,5 +645,133 @@ process.stdin.on("end", () => { fs.appendFileSync(${JSON.stringify(idleLog)}, "e
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("image/svg+xml");
     expect(await res.text()).toContain("<svg");
+  });
+
+  test("listDir skips git check-ignore outside git repos, batches concurrent subdirectories, and caches per .gitignore mtime", async () => {
+    const calls: { root: string; paths: string[] }[] = [];
+    const restore = setRunGitCheckIgnoreForTest(async (root, paths) => {
+      calls.push({ root, paths: [...paths] });
+      return new Set(paths.filter((p) => p.endsWith("ignored.log") || p.endsWith("dist")));
+    });
+    try {
+      // 非 git 目录：不调用 git check-ignore
+      const plain = await dir();
+      await writeFile(path.join(plain, "ignored.log"), "x");
+      const plainList = await listDir(plain, "", true);
+      expect(plainList.entries[0]?.ignored).toBeUndefined();
+      expect(calls.length).toBe(0);
+
+      // git 仓库：同时展开两个子目录应合并为一次 git check-ignore 调用
+      const repo = await dir();
+      await mkdir(path.join(repo, ".git"));
+      await mkdir(path.join(repo, "a", "dist"), { recursive: true });
+      await mkdir(path.join(repo, "b"), { recursive: true });
+      await writeFile(path.join(repo, "a", "keep.ts"), "1");
+      await writeFile(path.join(repo, "b", "ignored.log"), "2");
+      await writeFile(path.join(repo, "b", "ok.ts"), "3");
+
+      const [la, lb] = await Promise.all([listDir(repo, "a", true), listDir(repo, "b", true)]);
+      expect(calls.length).toBe(1);
+      expect(la.entries.find((e) => e.name === "dist")?.ignored).toBe(true);
+      expect(la.entries.find((e) => e.name === "keep.ts")?.ignored).toBeUndefined();
+      expect(lb.entries.find((e) => e.name === "ignored.log")?.ignored).toBe(true);
+      expect(lb.entries.find((e) => e.name === "ok.ts")?.ignored).toBeUndefined();
+
+      // 再次列同一个目录命中缓存，不再调用 git
+      await listDir(repo, "a", true);
+      expect(calls.length).toBe(1);
+
+      // 修改 .gitignore 后立即失效重查
+      await writeFile(path.join(repo, ".gitignore"), "dist\n*.log\n");
+      const { utimes } = await import("node:fs/promises");
+      const future = new Date(Date.now() + 5000);
+      await utimes(path.join(repo, ".gitignore"), future, future);
+      await listDir(repo, "a", true);
+      expect(calls.length).toBe(2);
+    } finally {
+      restore();
+    }
+  });
+
+  test("/ws/term supports reattaching with buffered screen replay on disconnect, and explicit close kills the PTY immediately", async () => {
+    const ui = await dir();
+    await writeFile(path.join(ui, "web.html"), "<!doctype html><p>jade</p>");
+    const cwd = await dir();
+    let spawns = 0;
+    let closedCount = 0;
+    let sink: { data(d: string): void; exit(code: number | null): void } | undefined;
+
+    const server = await startWebServer({
+      ui,
+      port: 0,
+      api: fileApi,
+      termDetachMs: 2000,
+      openTerminal: (_opts, on) => {
+        spawns++;
+        sink = on;
+        return {
+          ok: true,
+          term: {
+            write(d) {
+              on.data(`echo:${d}`);
+            },
+            resize() {},
+            pause() {},
+            resume() {},
+            close() {
+              closedCount++;
+            },
+          },
+        };
+      },
+      jade: { command: process.execPath, args: [] },
+    });
+    servers.push(server);
+    const base = `http://127.0.0.1:${server.port}`;
+    const wsBase = base.replace("http", "ws");
+    const token = new URL(server.url).searchParams.get("token")!;
+    const protocols = ["jade", `bearer.${token}`];
+
+    const collect = (ws: WebSocket, count: number) =>
+      new Promise<Record<string, unknown>[]>((resolve) => {
+        const msgs: Record<string, unknown>[] = [];
+        const onMsg = (raw: WebSocket.RawData) => {
+          msgs.push(JSON.parse(String(raw)) as Record<string, unknown>);
+          if (msgs.length >= count) {
+            ws.off("message", onMsg);
+            resolve(msgs);
+          }
+        };
+        ws.on("message", onMsg);
+      });
+
+    // 1. 首次连接：拿到 ready + id，写入产生输出
+    const ws1 = new WebSocket(`${wsBase}/ws/term?cwd=${encodeURIComponent(cwd)}&shell=sh&cols=80&rows=24`, protocols, { headers: { Origin: base } });
+    const firstMsgs = collect(ws1, 2);
+    ws1.once("open", () => ws1.send(JSON.stringify({ type: "data", data: "ls\n" })));
+    const [ready1, out1] = await firstMsgs;
+    expect(ready1).toMatchObject({ type: "ready", reattached: false });
+    const termId = String(ready1!.id);
+    expect(termId.length).toBeGreaterThanOrEqual(16);
+    expect(out1).toEqual({ type: "data", data: "echo:ls\n" });
+    expect(spawns).toBe(1);
+
+    // 2. 模拟页面刷新断开（不发 close 消息）：PTY 保留，断开期间的输出继续记进环形缓冲
+    ws1.close();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(closedCount).toBe(0);
+    sink!.data("while-detached\n");
+
+    // 3. 携带 id 重连：不新起 PTY，收到 reattached: true + replay（包含断连前和断连期间的输出）
+    const ws2 = new WebSocket(`${wsBase}/ws/term?cwd=${encodeURIComponent(cwd)}&shell=sh&cols=100&rows=30&id=${termId}`, protocols, { headers: { Origin: base } });
+    const [ready2, replay2] = await collect(ws2, 2);
+    expect(ready2).toEqual({ type: "ready", id: termId, reattached: true });
+    expect(replay2).toEqual({ type: "replay", data: "echo:ls\nwhile-detached\n" });
+    expect(spawns).toBe(1);
+
+    // 4. 主动发送 close 消息：立即结束 PTY
+    ws2.send(JSON.stringify({ type: "close" }));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(closedCount).toBe(1);
   });
 });

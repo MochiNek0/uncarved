@@ -95,10 +95,58 @@ export interface Entry {
 
 /** git check-ignore 最多等这么久，防坏仓库或网络盘卡死 */
 const GIT_IGNORE_MS = 8000;
+/** 目录 git check-ignore 结果缓存时长（毫秒），.gitignore 改动时立即失效 */
+const GIT_IGNORE_CACHE_MS = 10_000;
+/** 同仓库并发/连续展开目录时，合并到同一次 git check-ignore 的微批窗口（毫秒） */
+const GIT_IGNORE_BATCH_MS = 12;
+const MAX_IGNORE_CACHE = 256;
 
-/** 这一层里 git 忽略了的名字（git check-ignore，跟踪着的不算）。不是 git 仓库、没装 git 时都当没有 */
-function ignoredNames(dir: string, names: string[]): Promise<Set<string>> {
-  if (names.length === 0) return Promise.resolve(new Set());
+const gitRootCache = new Map<string, { at: number; root: string | null }>();
+const ignoreResultCache = new Map<string, { at: number; ignored: Promise<Set<string>> }>();
+
+/** 向上找最近的 .git 目录/文件所在根（带 10s 缓存）；非 git 仓库返回 null，避免每次展开目录白白 spawn git */
+async function findGitRoot(dir: string): Promise<string | null> {
+  const now = Date.now();
+  const cached = gitRootCache.get(dir);
+  if (cached && now - cached.at < GIT_IGNORE_CACHE_MS) return cached.root;
+  const visited: string[] = [];
+  let cur = dir;
+  let found: string | null = null;
+  for (;;) {
+    const hit = gitRootCache.get(cur);
+    if (hit && now - hit.at < GIT_IGNORE_CACHE_MS) {
+      found = hit.root;
+      break;
+    }
+    visited.push(cur);
+    const hasGit = await lstat(path.join(cur, ".git")).then(() => true, () => false);
+    if (hasGit) {
+      found = cur;
+      break;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  for (const v of visited) {
+    if (gitRootCache.size >= MAX_IGNORE_CACHE) gitRootCache.delete(gitRootCache.keys().next().value!);
+    gitRootCache.set(v, { at: now, root: found });
+  }
+  return found;
+}
+
+const mtimeOf = (p: string) => stat(p).then((s) => s.mtimeMs, () => 0);
+
+/** 同一个 git 仓库短时间内的多个目录查询合批到一次 git check-ignore */
+interface IgnoreBatch {
+  timer: ReturnType<typeof setTimeout>;
+  items: { relPrefix: string; names: string[]; resolve: (s: Set<string>) => void }[];
+}
+const pendingBatches = new Map<string, IgnoreBatch>();
+
+/** 测试钩子：替换底层 git check-ignore 进程执行，验证缓存与合批 */
+export let runGitCheckIgnore = (gitRoot: string, relPaths: string[]): Promise<Set<string>> => {
+  if (relPaths.length === 0) return Promise.resolve(new Set());
   return new Promise((done) => {
     let settled = false;
     const finish = (s: Set<string>) => {
@@ -107,7 +155,7 @@ function ignoredNames(dir: string, names: string[]): Promise<Set<string>> {
       clearTimeout(timer);
       done(s);
     };
-    const child = spawn("git", ["-c", "core.fsmonitor=false", "check-ignore", "-z", "--stdin"], { cwd: dir, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    const child = spawn("git", ["-c", "core.fsmonitor=false", "check-ignore", "-z", "--stdin"], { cwd: gitRoot, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
     const timer = setTimeout(() => {
       try {
         child.kill();
@@ -120,8 +168,79 @@ function ignoredNames(dir: string, names: string[]): Promise<Set<string>> {
     child.on("error", () => finish(new Set()));
     child.on("close", (code) => finish(code === 0 ? new Set(Buffer.concat(chunks).toString("utf8").split("\0").filter(Boolean)) : new Set()));
     child.stdin.on("error", () => {});
-    child.stdin.end(names.map((n) => `${n}\0`).join(""));
+    child.stdin.end(relPaths.map((n) => `${n}\0`).join(""));
   });
+};
+
+export function setRunGitCheckIgnoreForTest(fn: typeof runGitCheckIgnore): () => void {
+  const prev = runGitCheckIgnore;
+  runGitCheckIgnore = fn;
+  gitRootCache.clear();
+  ignoreResultCache.clear();
+  return () => {
+    runGitCheckIgnore = prev;
+    gitRootCache.clear();
+    ignoreResultCache.clear();
+  };
+}
+
+function enqueueIgnoreBatch(gitRoot: string, relPrefix: string, names: string[]): Promise<Set<string>> {
+  return new Promise((resolve) => {
+    let batch = pendingBatches.get(gitRoot);
+    if (!batch) {
+      const created: IgnoreBatch = {
+        items: [],
+        timer: setTimeout(() => {
+          pendingBatches.delete(gitRoot);
+          const allPaths: string[] = [];
+          for (const item of created.items) {
+            for (const name of item.names) {
+              allPaths.push(item.relPrefix ? `${item.relPrefix}/${name}` : name);
+            }
+          }
+          void runGitCheckIgnore(gitRoot, allPaths).then(
+            (ignoredAll) => {
+              for (const item of created.items) {
+                const matched = new Set<string>();
+                for (const name of item.names) {
+                  const fullRel = item.relPrefix ? `${item.relPrefix}/${name}` : name;
+                  if (ignoredAll.has(fullRel)) matched.add(name);
+                }
+                item.resolve(matched);
+              }
+            },
+            () => {
+              for (const item of created.items) item.resolve(new Set());
+            },
+          );
+        }, GIT_IGNORE_BATCH_MS),
+      };
+      created.timer.unref?.();
+      pendingBatches.set(gitRoot, created);
+      batch = created;
+    }
+    batch.items.push({ relPrefix, names, resolve });
+  });
+}
+
+/** 这一层里 git 忽略了的名字（git check-ignore，跟踪着的不算）。非 git 仓库直接跳过；同仓库短时间并发合批并按 .gitignore mtime 缓存 */
+async function ignoredNames(dir: string, names: string[]): Promise<Set<string>> {
+  if (names.length === 0) return new Set();
+  const gitRoot = await findGitRoot(dir);
+  if (!gitRoot) return new Set();
+  const relDir = path.relative(gitRoot, dir).replaceAll("\\", "/");
+  const [dirIgnoreMtime, rootIgnoreMtime] = await Promise.all([
+    mtimeOf(path.join(dir, ".gitignore")),
+    relDir ? mtimeOf(path.join(gitRoot, ".gitignore")) : Promise.resolve(0),
+  ]);
+  const cacheKey = `${dir}\0${dirIgnoreMtime}\0${rootIgnoreMtime}\0${names.join("\0")}`;
+  const now = Date.now();
+  const hit = ignoreResultCache.get(cacheKey);
+  if (hit && now - hit.at < GIT_IGNORE_CACHE_MS) return hit.ignored;
+  const ignored = enqueueIgnoreBatch(gitRoot, relDir, names);
+  if (ignoreResultCache.size >= MAX_IGNORE_CACHE) ignoreResultCache.delete(ignoreResultCache.keys().next().value!);
+  ignoreResultCache.set(cacheKey, { at: now, ignored });
+  return ignored;
 }
 
 /** 列一层目录：文件夹在前，再按名字（不分大小写）；.git 不列。checkIgnored 时问 git 哪些被忽略了 */

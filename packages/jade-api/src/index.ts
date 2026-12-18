@@ -10,6 +10,20 @@ export type { ChildRef, LocalHookSpec, LogEvent, Provider, RemoteHookSpec, Runti
 /** 来源层级，后面的层级更高（3.3） */
 export type PluginLayer = "bundled" | "user" | "project";
 
+/** 浏览器插件页的静态清单：声明后前端先按清单渲染导航项，点进该页时才按需加载 client.js */
+export interface ClientPageManifest {
+  id: string;
+  where?: "sidebar" | "settings";
+  /** 静态标题，或按语言码映射（如 { en: "Models", zh: "模型" }） */
+  title: string | Record<string, string>;
+  icon?: string;
+  order?: number;
+  commands?: string[];
+}
+
+/** 插件激活时机：默认 eager；session 在首次打开会话时激活；on-demand 在被显式调用（如 plugin/call）时激活 */
+export type PluginActivation = "eager" | "session" | "on-demand";
+
 /** plugin.json：不执行插件代码就能读到的一切（原则 4） */
 export interface Manifest {
   id: string;
@@ -22,6 +36,8 @@ export interface Manifest {
   runtime?: { command: string; args?: string[] };
   /** 浏览器里跑的 ES 模块（相对插件目录），由 jade/webui 加载（web.md 第 6 节）；项目层插件不加载 */
   client?: string;
+  /** 浏览器页的静态元数据：声明后首屏不加载 client.js，打开对应页面时再按需加载 */
+  clientPages?: ClientPageManifest[];
   /**
    * 浏览器一侧（插件自己的 client、宿主界面）经 plugin/call / jade@1.call 能调用的方法，按服务列出：
    * { "models@1": ["options", "choose"] }。服务必须在 provides 里；没列出的方法一律拒绝（web.md 6.3）
@@ -35,8 +51,10 @@ export interface Manifest {
   optional?: string[];
   /** 代替的插件 id（3.3） */
   replaces?: string[];
-  /** 这是一个前端（3.4）：default 为默认前端，flag 为选中它的命令行开关 */
-  frontend?: { name: string; default?: boolean; flag?: string };
+  /** 激活时机（默认 eager） */
+  activation?: PluginActivation;
+  /** 这是一个前端（3.4）：default 为默认前端，flag 为选中它的命令行开关，sessions: false 表示该前端自身不开会话（宿主跳过无关插件激活） */
+  frontend?: { name: string; default?: boolean; flag?: string; sessions?: boolean };
   /** 配置项（第 8 节）：键 → 默认值、说明；project 为 true 的键项目层的 .jade/config.json 也能设 */
   config?: Record<string, ConfigKey>;
 }
@@ -445,6 +463,8 @@ export interface PluginStatus {
   reason?: string;
   /** 清单里声明的浏览器模块（相对插件目录） */
   client?: string;
+  /** 清单里声明的浏览器页元数据（支持首屏不加载 client.js） */
+  clientPages?: ClientPageManifest[];
   /** 清单里声明代替的插件 id（浏览器插槽同层裁决用） */
   replaces?: string[];
 }

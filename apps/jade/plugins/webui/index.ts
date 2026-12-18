@@ -153,7 +153,14 @@ export default definePlugin({
         // 项目层的插件不加载 client（web.md 6.1、W7）；--safe 时宿主只激活 bundled，自然也只有它们的 client
         const plugins: ClientPlugin[] = (jade?.plugins() ?? [])
           .filter((p): p is PluginStatus & { id: string; client: string; layer: "bundled" | "user" } => p.state === "active" && typeof p.id === "string" && typeof p.client === "string" && (p.layer === "bundled" || p.layer === "user"))
-          .map((p) => ({ id: p.id, layer: p.layer, dir: p.dir, client: p.client, ...(p.replaces?.length ? { replaces: p.replaces } : {}) }));
+          .map((p) => ({
+            id: p.id,
+            layer: p.layer,
+            dir: p.dir,
+            client: p.client,
+            ...(p.clientPages?.length ? { pages: p.clientPages } : {}),
+            ...(p.replaces?.length ? { replaces: p.replaces } : {}),
+          }));
         const remoteImageCacheDir = path.join(ctx.home, "cache", "remote-images");
         void purgeRemoteImages(remoteImageCacheDir).catch(() => {});
         const preview = await startPreviewServer();

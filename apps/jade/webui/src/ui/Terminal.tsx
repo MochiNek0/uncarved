@@ -24,7 +24,7 @@ function theme(): ITheme {
 }
 
 /** @param props.onExit shell 退出了（true）、又起来了（false） */
-export function Terminal(props: { host: PanelHost; cwd: string; shell: string; shown: boolean; onExit: (exited: boolean) => void }) {
+export function Terminal(props: { host: PanelHost; cwd: string; shell: string; termId?: string; shown: boolean; onExit: (exited: boolean) => void; onTermId?: (id: string | undefined) => void }) {
   let box!: HTMLDivElement;
   const term = new XTerm({
     fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono").trim() || "monospace",
@@ -68,7 +68,7 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; s
       else if (d === "\r") start();
     });
     term.onResize(({ cols, rows }) => handle?.resize(cols, rows));
-    start();
+    start(props.termId);
   });
 
   const ended = (text: string) => {
@@ -77,14 +77,20 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; s
     props.onExit(true);
     term.write(`${text}\r\n\x1b[2m${m().restart}\x1b[0m\r\n`);
   };
-  /** 起 shell：第一次和退出后按回车时 */
-  function start() {
+  /** 起 shell：第一次（可携带 termId 重连恢复屏幕）和退出后按回车时 */
+  function start(reattachId?: string) {
     const mine = ++run;
     if (exited) term.write("\r\n");
     exited = false;
     props.onExit(false);
     props.host
-      .startTerm(props.cwd, props.shell, { cols: term.cols, rows: term.rows }, {
+      .startTerm(props.cwd, props.shell, { cols: term.cols, rows: term.rows, ...(reattachId ? { id: reattachId } : {}) }, {
+        ready: (id) => mine === run && props.onTermId?.(id),
+        replay: (d) => {
+          if (mine !== run) return;
+          term.reset();
+          term.write(d);
+        },
         data: (d) => mine === run && term.write(d),
         exit: (code) => mine === run && ended(`\r\n\x1b[2m${m().exited(code === null ? "" : `: ${code}`)}\x1b[0m`),
       })

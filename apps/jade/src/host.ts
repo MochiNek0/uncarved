@@ -11,6 +11,7 @@ import {
   type Caller,
   type Cli,
   type CliCommand,
+  type ClientPageManifest,
   type Jade,
   type PluginLayer,
   type PluginModule,
@@ -44,6 +45,7 @@ export interface PluginInfo {
   state: PluginState;
   reason?: string;
   client?: string;
+  clientPages?: ClientPageManifest[];
   replaces?: string[];
 }
 
@@ -126,6 +128,10 @@ export class PluginHost {
   #closing = false;
   readonly #status = new Map<string, { state: PluginState; reason?: string }>();
   readonly #active: Active[] = [];
+  /** 计划激活但尚未加载的懒激活插件（按 id 索引，保留拓扑顺序查表） */
+  readonly #pendingLazy = new Map<string, PluginSource>();
+  /** 正在进行中的懒激活 Promise，避免并发重复加载 */
+  readonly #activating = new Map<string, Promise<void>>();
   readonly #services = new Map<string, { impl: object | ((caller: Caller) => object); provider: Owner }>();
   /** 按调用方创建的服务实例：调用方作用域 → 服务名 → 实例 */
   readonly #perCaller = new WeakMap<Scope, Map<string, object>>();
@@ -151,7 +157,16 @@ export class PluginHost {
     this.#services.set(JADE_SERVICE, {
       impl: (caller: Caller): Jade => ({
         plugins: () => this.status().map((p) => ({ ...p, ...(p.replaces ? { replaces: [...p.replaces] } : {}) })),
-        services: () => [...this.#services].map(([service, e]) => ({ service, provider: e.provider.plugin })).sort((a, b) => a.service.localeCompare(b.service)),
+        services: () => {
+          const all = new Map<string, string>();
+          for (const [service, e] of this.#services) all.set(service, e.provider.plugin);
+          for (const s of this.#pendingLazy.values()) {
+            for (const svc of s.manifest.provides ?? []) {
+              if (!all.has(svc) && this.plan.providers.get(svc) === s.manifest.id) all.set(svc, s.manifest.id);
+            }
+          }
+          return [...all].map(([service, provider]) => ({ service, provider })).sort((a, b) => a.service.localeCompare(b.service));
+        },
         call: (plugin, service, method, args = []) => this.#callPluginService(caller, plugin, service, method, args),
       }),
       provider: this.#core,
@@ -227,9 +242,78 @@ export class PluginHost {
     // 缺依赖、成环而没加载的插件：例如停用 jade/shell 之后 jade/checks 也不会运行，不能悄悄发生
     for (const e of plan.entries) if (e.state === "skipped" && !e.expected) host.#report(`plugin ${e.source.manifest.id} is not loaded: ${e.reason}`);
     for (const b of broken) host.#report(`plugin at ${b.dir}: ${b.error}`);
-    for (const source of plan.order) await host.#activate(source);
+
+    const byId = new Map(plan.order.map((s) => [s.manifest.id, s]));
+    const frontend = plan.frontend ? byId.get(plan.frontend) : undefined;
+    // 无会话前端（如 jade --web，manifest.frontend.sessions === false）：只激活前端自身及其依赖，
+    // 跳过无关会话/工具插件；jade@1.plugins() 仍基于 plan.entries 返回完整清单（含 client 与 clientPages）
+    if (frontend?.manifest.frontend?.sessions === false) {
+      const needed = host.#closure([frontend], byId);
+      for (const source of plan.order) {
+        if (needed.has(source.manifest.id)) await host.#activate(source);
+      }
+      await host.#saveFaults();
+      return host;
+    }
+
+    // 通用插件懒激活：activation === "session" 或 "on-demand" 且未被任何 eager 插件依赖的，延后到首次会话或显式调用时加载
+    const eagerSeeds = plan.order.filter((s) => (s.manifest.activation ?? "eager") === "eager");
+    const eager = host.#closure(eagerSeeds, byId);
+    for (const source of plan.order) {
+      if (eager.has(source.manifest.id)) await host.#activate(source);
+      else host.#pendingLazy.set(source.manifest.id, source);
+    }
     await host.#saveFaults();
     return host;
+  }
+
+  /** 计算一组种子插件的传递依赖集合（requires + optional），用于确定最小立即激活集 */
+  #closure(seeds: readonly PluginSource[], byId: ReadonlyMap<string, PluginSource>): Set<string> {
+    const keep = new Set<string>();
+    const stack = [...seeds];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (keep.has(cur.manifest.id)) continue;
+      keep.add(cur.manifest.id);
+      for (const svc of [...(cur.manifest.requires ?? []), ...(cur.manifest.optional ?? [])]) {
+        const providerId = this.plan.providers.get(svc);
+        const dep = providerId ? byId.get(providerId) : undefined;
+        if (dep && !keep.has(dep.manifest.id)) stack.push(dep);
+      }
+    }
+    return keep;
+  }
+
+  /** 确保某个懒激活插件（及其尚未激活的依赖）已激活 */
+  async ensureActive(id: string): Promise<void> {
+    const pending = this.#pendingLazy.get(id);
+    if (!pending) return;
+    const running = this.#activating.get(id);
+    if (running) return running;
+    const task = (async () => {
+      for (const svc of [...(pending.manifest.requires ?? []), ...(pending.manifest.optional ?? [])]) {
+        const providerId = this.plan.providers.get(svc);
+        if (providerId && providerId !== id && this.#pendingLazy.has(providerId)) {
+          await this.ensureActive(providerId);
+        }
+      }
+      if (!this.#pendingLazy.delete(id)) return;
+      await this.#activate(pending);
+      await this.#saveFaults();
+    })();
+    this.#activating.set(id, task);
+    try {
+      await task;
+    } finally {
+      this.#activating.delete(id);
+    }
+  }
+
+  /** 在首次创建/打开会话前，按拓扑顺序激活全部声明为 activation: "session" 的懒激活插件 */
+  async prepareSession(): Promise<void> {
+    if (this.#pendingLazy.size === 0) return;
+    const toLoad = this.plan.order.filter((s) => s.manifest.activation === "session" && this.#pendingLazy.has(s.manifest.id));
+    for (const s of toLoad) await this.ensureActive(s.manifest.id);
   }
 
   /** 每个插件的状态和原因，包括读不出清单的目录 */
@@ -245,6 +329,7 @@ export class PluginHost {
         state: s.state,
         ...(s.reason ? { reason: s.reason } : {}),
         ...(m.client ? { client: m.client } : {}),
+        ...(m.clientPages?.length ? { clientPages: m.clientPages } : {}),
         ...(m.replaces?.length ? { replaces: [...m.replaces] } : {}),
       };
     });
@@ -343,6 +428,7 @@ export class PluginHost {
       // 只读用户的：项目层的配置不能放宽子会话的上限
       coreConfig: () => this.#config.user[CORE_PLUGIN_ID] ?? {},
       core: this.#core,
+      prepareSession: () => this.prepareSession(),
       active: () => this.#active,
       service: (name, caller) => this.#handle(name, caller),
       provider: (name) => this.plan.providers.get(name),
@@ -530,6 +616,7 @@ export class PluginHost {
     const callerActive = this.#active.find((a) => a.owner === owner);
     if (!callerActive?.source.manifest.frontend) throw notFound("only frontend plugins can use jade@1.call");
     if (PluginHost.#deniedPluginCallServices.has(service)) throw notFound(`${service} cannot be called via plugin/call`);
+    if (this.#pendingLazy.has(plugin)) await this.ensureActive(plugin);
     const entry = this.#services.get(service);
     if (!entry) throw notFound(`service ${service} is not available`);
     if (entry.provider === this.#core) throw notFound(`${service} is provided by jade itself and cannot be called via plugin/call`);

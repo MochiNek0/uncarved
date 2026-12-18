@@ -353,3 +353,72 @@ describe("jade@1 client & call", () => {
     }
   });
 });
+
+describe("lightweight frontend & lazy activation", () => {
+  test("a frontend with sessions: false only activates itself and its dependencies, while jade@1.plugins() still reports planned clients", async () => {
+    const w = await world();
+    const g = globalThis as { __boot?: string[]; __webJade?: { plugins(): { id?: string; state: string; client?: string; clientPages?: unknown[] }[] } };
+    g.__boot = [];
+    await w.plugin(
+      "bundled",
+      { id: "acme/web", provides: ["frontend@1"], optional: ["jade@1"], frontend: { name: "web", flag: "--web", sessions: false } },
+      `export default { process(ctx) { globalThis.__boot.push("web"); globalThis.__webJade = ctx.service("jade@1"); ctx.provide("frontend@1", { run: async () => 0 }); } };`,
+    );
+    await w.plugin(
+      "bundled",
+      {
+        id: "acme/heavy",
+        client: "./client.js",
+        clientPages: [{ id: "heavy", where: "settings", title: { en: "Heavy", zh: "重插件" } }],
+      },
+      `export default { process() { globalThis.__boot.push("heavy"); } };`,
+    );
+    const host = await w.start({ flags: ["--web"] });
+    try {
+      expect(g.__boot).toEqual(["web"]);
+      const heavy = g.__webJade!.plugins().find((p) => p.id === "acme/heavy");
+      expect(heavy).toMatchObject({ state: "active", client: "./client.js", clientPages: [{ id: "heavy", where: "settings" }] });
+    } finally {
+      await host.close();
+      delete g.__boot;
+      delete g.__webJade;
+    }
+  });
+
+  test("activation: session defers import until prepareSession(), and on-demand defers until jade@1.call", async () => {
+    const w = await world();
+    const g = globalThis as { __lazy?: string[]; __lazyFront?: { call(p: string, s: string, m: string, a?: unknown[]): Promise<unknown>; services(): { service: string; provider: string }[] } };
+    g.__lazy = [];
+    await w.plugin(
+      "bundled",
+      { id: "acme/front", requires: ["jade@1"], frontend: { name: "front", default: true } },
+      `export default { process(ctx) { globalThis.__lazy.push("front"); globalThis.__lazyFront = ctx.require("jade@1"); } };`,
+    );
+    await w.plugin(
+      "bundled",
+      { id: "acme/sess", activation: "session" },
+      `export default { process() { globalThis.__lazy.push("sess"); }, session() {} };`,
+    );
+    await w.plugin(
+      "bundled",
+      { id: "acme/ondemand", activation: "on-demand", provides: ["od@1"], exposes: { "od@1": ["ping"] }, client: "./client.js" },
+      `export default { process(ctx) { globalThis.__lazy.push("ondemand"); ctx.provide("od@1", { ping: () => "pong" }); } };`,
+    );
+    const host = await w.start();
+    try {
+      expect(g.__lazy).toEqual(["front"]);
+      // 懒激活插件的服务在诊断列表里依然可见
+      expect(g.__lazyFront!.services().some((s) => s.service === "od@1" && s.provider === "acme/ondemand")).toBe(true);
+
+      await host.prepareSession();
+      expect(g.__lazy).toEqual(["front", "sess"]);
+
+      expect(await g.__lazyFront!.call("acme/ondemand", "od@1", "ping", [])).toBe("pong");
+      expect(g.__lazy).toEqual(["front", "sess", "ondemand"]);
+    } finally {
+      await host.close();
+      delete g.__lazy;
+      delete g.__lazyFront;
+    }
+  });
+});

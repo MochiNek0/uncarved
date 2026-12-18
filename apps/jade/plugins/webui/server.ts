@@ -18,6 +18,7 @@ import type { AddressInfo, Socket } from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
 import { gzip as gzipCb } from "node:zlib";
+import type { ClientPageManifest } from "@uncarved/jade-api";
 import type { WebSocket } from "ws";
 import { isUnsafeHostPath, listDir, openFile, readImage, readText } from "./files.ts";
 import { openTerminal, type TerminalHandle } from "./terminal.ts";
@@ -38,6 +39,11 @@ const KILL_MS = 1500;
 const MAX_CHILDREN = 32;
 /** 单个 webui 进程最多同时开着的终端数 */
 const MAX_TERMINALS = 32;
+/** 终端断连后（如刷新页面）服务端保留 PTY 等待重连的宽限时间 */
+const DEFAULT_TERM_DETACH_MS = 60_000;
+/** 每个终端保留用于重连恢复的最近输出字符数（约 256 KB） */
+const TERM_HISTORY_CHARS = 256 * 1024;
+const TERM_ID_RE = /^[a-f0-9]{16,32}$/i;
 /** ws 发送缓冲区高水位：超过时暂停读子进程 stdout */
 const WS_HIGH_WATER = 4 * 1024 * 1024;
 /** 预热的首个工作区子进程在浏览器一直没连上时，这么久后自动释放 */
@@ -81,6 +87,7 @@ export interface ClientPlugin {
   layer: "bundled" | "user";
   dir: string;
   client: string;
+  pages?: readonly ClientPageManifest[];
   replaces?: readonly string[];
 }
 
@@ -101,6 +108,10 @@ export interface WebServerOptions {
   prewarm?: string;
   /** 预热子进程无人认领时的存活时长（毫秒，默认 15s） */
   prewarmIdleMs?: number;
+  /** 终端 WebSocket 断开后保留 PTY 等待重连的时长（毫秒，默认 60s） */
+  termDetachMs?: number;
+  /** 测试用：替换终端启动实现 */
+  openTerminal?: typeof openTerminal;
   port: number;
 }
 
@@ -343,61 +354,72 @@ function pipe(ws: WebSocket, cwd: string, jade: WebServerOptions["jade"], childr
   started.attach(ws);
 }
 
-/** 一个终端接在一条 WebSocket 上：服务端先说 ready（或 error），之后 data / exit 下行，data / resize 上行；连接断了就结束 shell */
-function pipeTerm(ws: WebSocket, o: { cwd: string; shell: string; cols: number; rows: number }, terms: Set<TerminalHandle>): void {
-  let gone = false;
-  let handle: TerminalHandle | undefined;
-  let pauseTimer: ReturnType<typeof setInterval> | undefined;
+interface TerminalSession {
+  readonly id: string;
+  readonly cwdKey: string;
+  readonly handle: TerminalHandle;
+  ring: string;
+  ws?: WebSocket;
+  pauseTimer?: ReturnType<typeof setInterval>;
+  detachTimer?: ReturnType<typeof setTimeout>;
+  exited: boolean;
+  exitCode: number | null;
+  destroyed: boolean;
+  destroy(): void;
+}
+
+/** 将一条 WebSocket 绑定到某个终端会话（新建或重连）：支持输出环形缓冲重放与刷新重连 */
+function attachTermSocket(session: TerminalSession, ws: WebSocket, reattached: boolean, detachMs: number): void {
+  if (session.detachTimer) {
+    clearTimeout(session.detachTimer);
+    session.detachTimer = undefined;
+  }
+  const prevWs = session.ws;
+  if (prevWs && prevWs !== ws) {
+    session.ws = undefined;
+    try {
+      prevWs.close(1000, "reattached elsewhere");
+    } catch {}
+  }
+  if (session.pauseTimer) {
+    clearInterval(session.pauseTimer);
+    session.pauseTimer = undefined;
+    session.handle.resume();
+  }
+  session.ws = ws;
   const send = (message: object) => {
-    if (!gone && ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
+    if (!session.destroyed && session.ws === ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
   };
-  const cleanup = () => {
-    if (gone) return;
-    gone = true;
-    if (pauseTimer) {
-      clearInterval(pauseTimer);
-      pauseTimer = undefined;
-    }
-    if (handle) {
-      terms.delete(handle);
-      handle.close();
-    }
-  };
-  const opened = openTerminal(o, {
-    data: (data) => {
-      send({ type: "data", data });
-      if (handle && !pauseTimer && ws.readyState === ws.OPEN && ws.bufferedAmount > WS_HIGH_WATER) {
-        handle.pause();
-        pauseTimer = setInterval(() => {
-          if (ws.readyState !== ws.OPEN || ws.bufferedAmount < WS_HIGH_WATER / 2) {
-            if (pauseTimer) {
-              clearInterval(pauseTimer);
-              pauseTimer = undefined;
-            }
-            handle?.resume();
-          }
-        }, 50);
-        pauseTimer.unref?.();
-      }
-    },
-    exit: (code) => {
-      if (gone) return;
-      send({ type: "exit", code });
-      cleanup();
-      ws.close();
-    },
-  });
-  if (!opened.ok) {
-    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "error", message: opened.error }));
-    gone = true;
+  send({ type: "ready", id: session.id, reattached });
+  if (reattached && session.ring.length > 0) send({ type: "replay", data: session.ring });
+  if (session.exited) {
+    send({ type: "exit", code: session.exitCode });
+    session.destroy();
     ws.close();
     return;
   }
-  handle = opened.term;
-  terms.add(handle);
-  send({ type: "ready" });
+
+  const detach = () => {
+    if (session.ws !== ws) return;
+    session.ws = undefined;
+    if (session.pauseTimer) {
+      clearInterval(session.pauseTimer);
+      session.pauseTimer = undefined;
+      session.handle.resume();
+    }
+    if (session.destroyed) return;
+    if (session.exited || detachMs <= 0) {
+      session.destroy();
+      return;
+    }
+    session.detachTimer = setTimeout(() => {
+      if (!session.ws) session.destroy();
+    }, detachMs);
+    session.detachTimer.unref?.();
+  };
+
   ws.on("message", (raw, binary) => {
-    if (binary || gone) return;
+    if (binary || session.destroyed || session.ws !== ws) return;
     let msg: { type?: unknown; data?: unknown; cols?: unknown; rows?: unknown };
     try {
       msg = JSON.parse(raw.toString()) as typeof msg;
@@ -405,16 +427,105 @@ function pipeTerm(ws: WebSocket, o: { cwd: string; shell: string; cols: number; 
       return;
     }
     if (!msg || typeof msg !== "object") return;
-    if (msg.type === "data" && typeof msg.data === "string") handle?.write(msg.data);
+    if (msg.type === "data" && typeof msg.data === "string") session.handle.write(msg.data);
     else if (msg.type === "resize" && typeof msg.cols === "number" && typeof msg.rows === "number" && Number.isFinite(msg.cols) && Number.isFinite(msg.rows)) {
-      handle?.resize(Math.round(msg.cols), Math.round(msg.rows));
+      session.handle.resize(Math.round(msg.cols), Math.round(msg.rows));
+    } else if (msg.type === "close") {
+      // 用户主动关掉终端 tab：立即结束 PTY，不等重连宽限期
+      session.destroy();
+      ws.close();
     }
   });
   ws.on("error", () => {
     ws.terminate();
-    cleanup();
+    detach();
   });
-  ws.on("close", cleanup);
+  ws.on("close", detach);
+}
+
+/** 一个终端接在一条 WebSocket 上：有可匹配的 id 时重连并重放屏幕，否则新起 shell */
+function pipeTerm(
+  ws: WebSocket,
+  o: { cwd: string; shell: string; cols: number; rows: number; id?: string },
+  terms: Map<string, TerminalSession>,
+  detachMs: number,
+  openTermImpl: typeof openTerminal,
+): void {
+  const cwdKey = normCwd(o.cwd);
+  if (o.id) {
+    const existing = terms.get(o.id);
+    if (existing && !existing.destroyed && existing.cwdKey === cwdKey) {
+      existing.handle.resize(o.cols, o.rows);
+      attachTermSocket(existing, ws, true, detachMs);
+      return;
+    }
+  }
+  const id = randomBytes(8).toString("hex");
+  let session!: TerminalSession;
+  const opened = openTermImpl(o, {
+    data: (data) => {
+      if (!session || session.destroyed) return;
+      session.ring = session.ring.length + data.length > TERM_HISTORY_CHARS ? (session.ring + data).slice(-TERM_HISTORY_CHARS) : session.ring + data;
+      const cur = session.ws;
+      if (cur && cur.readyState === cur.OPEN) {
+        cur.send(JSON.stringify({ type: "data", data }));
+        if (!session.pauseTimer && cur.bufferedAmount > WS_HIGH_WATER) {
+          session.handle.pause();
+          session.pauseTimer = setInterval(() => {
+            if (!session.ws || session.ws.readyState !== session.ws.OPEN || session.ws.bufferedAmount < WS_HIGH_WATER / 2) {
+              if (session.pauseTimer) {
+                clearInterval(session.pauseTimer);
+                session.pauseTimer = undefined;
+              }
+              session.handle.resume();
+            }
+          }, 50);
+          session.pauseTimer.unref?.();
+        }
+      }
+    },
+    exit: (code) => {
+      if (!session || session.destroyed) return;
+      session.exited = true;
+      session.exitCode = code;
+      const cur = session.ws;
+      if (cur && cur.readyState === cur.OPEN) {
+        cur.send(JSON.stringify({ type: "exit", code }));
+        session.destroy();
+        cur.close();
+      }
+    },
+  });
+  if (!opened.ok) {
+    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "error", message: opened.error }));
+    ws.close();
+    return;
+  }
+  session = {
+    id,
+    cwdKey,
+    handle: opened.term,
+    ring: "",
+    exited: false,
+    exitCode: null,
+    destroyed: false,
+    destroy() {
+      if (session.destroyed) return;
+      session.destroyed = true;
+      if (session.pauseTimer) {
+        clearInterval(session.pauseTimer);
+        session.pauseTimer = undefined;
+      }
+      if (session.detachTimer) {
+        clearTimeout(session.detachTimer);
+        session.detachTimer = undefined;
+      }
+      terms.delete(id);
+      session.handle.close();
+    },
+  };
+  terms.set(id, session);
+  attachTermSocket(session, ws, false, detachMs);
 }
 
 function stop(child: ChildProcessWithoutNullStreams): Promise<void> {
@@ -453,7 +564,9 @@ function stop(child: ChildProcessWithoutNullStreams): Promise<void> {
 export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   const token = randomBytes(16).toString("hex");
   const children = new Set<ChildProcessWithoutNullStreams>();
-  const terms = new Set<TerminalHandle>();
+  const terms = new Map<string, TerminalSession>();
+  const termDetachMs = Math.max(0, o.termDetachMs ?? DEFAULT_TERM_DETACH_MS);
+  const openTermImpl = o.openTerminal ?? openTerminal;
   const shell = o.shell === true;
   const previewPort = o.previewPort;
   let port = 0;
@@ -467,7 +580,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   const uiRoot = path.resolve(o.ui);
   const realUiRoot = await realpath(uiRoot).catch(() => uiRoot);
   // 只放行 bundled 和 user 的插件，且 client 路径不能出插件目录（web.md 6.1、W7）
-  const pluginEntries: { id: string; layer: "bundled" | "user"; dir: string; file: string; url: string; replaces?: readonly string[] }[] = [];
+  const pluginEntries: { id: string; layer: "bundled" | "user"; dir: string; file: string; url: string; pages?: readonly ClientPageManifest[]; replaces?: readonly string[] }[] = [];
   const pluginByUrl = new Map<string, (typeof pluginEntries)[number]>();
   for (const p of o.plugins ?? []) {
     if (p.layer !== "bundled" && p.layer !== "user") continue;
@@ -477,14 +590,22 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     const rel = path.relative(dir, file);
     if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
     const url = `/plugins/${p.id}/client.js`;
-    const entry = { id: p.id, layer: p.layer, dir, file, url, ...(p.replaces?.length ? { replaces: [...p.replaces] } : {}) };
+    const entry = {
+      id: p.id,
+      layer: p.layer,
+      dir,
+      file,
+      url,
+      ...(p.pages?.length ? { pages: p.pages } : {}),
+      ...(p.replaces?.length ? { replaces: [...p.replaces] } : {}),
+    };
     const existingIdx = pluginEntries.findIndex((e) => e.url === url);
     if (existingIdx !== -1) pluginEntries[existingIdx] = entry;
     else pluginEntries.push(entry);
     pluginByUrl.set(url, entry);
   }
   const api: Api = {
-    plugins: () => pluginEntries.map(({ id, layer, url, replaces }) => ({ id, layer, url, ...(replaces ? { replaces } : {}) })),
+    plugins: () => pluginEntries.map(({ id, layer, url, pages, replaces }) => ({ id, layer, url, ...(pages ? { pages } : {}), ...(replaces ? { replaces } : {}) })),
     ...o.api,
   };
 
@@ -669,28 +790,32 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       if (!isTerm && url.pathname !== "/ws") return reject("400 Bad Request");
       const cwd = url.searchParams.get("cwd");
       if (!cwd || !path.isAbsolute(cwd) || isUnsafeHostPath(cwd)) return reject("400 Bad Request");
-      let term: { shell: string; cols: number; rows: number } | undefined;
+      let term: { shell: string; cols: number; rows: number; id?: string } | undefined;
       const canClaimPrewarm = !isTerm && prewarmed?.key === normCwd(cwd);
       if (isTerm) {
         const shellId = url.searchParams.get("shell") ?? "";
         const cols = Number(url.searchParams.get("cols"));
         const rows = Number(url.searchParams.get("rows"));
+        const rawId = url.searchParams.get("id") ?? undefined;
+        const id = rawId && TERM_ID_RE.test(rawId) ? rawId : undefined;
         if (!shellId || shellId.length > 64 || !Number.isInteger(cols) || !Number.isInteger(rows) || cols < 1 || rows < 1) return reject("400 Bad Request");
-        if (terms.size >= MAX_TERMINALS) return reject("503 Service Unavailable");
-        term = { shell: shellId, cols, rows };
+        const canReattach = Boolean(id && terms.get(id)?.cwdKey === normCwd(cwd));
+        if (!canReattach && terms.size >= MAX_TERMINALS) return reject("503 Service Unavailable");
+        term = { shell: shellId, cols, rows, ...(id ? { id } : {}) };
       } else if (!canClaimPrewarm && children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
       void stat(cwd).then(
         (s) => {
           if (closing || socket.destroyed) return reject("503 Service Unavailable");
           const readyPrewarm = !term && prewarmed?.key === normCwd(cwd);
-          if (term ? terms.size >= MAX_TERMINALS : !readyPrewarm && children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
+          const readyReattach = Boolean(term?.id && terms.get(term.id)?.cwdKey === normCwd(cwd));
+          if (term ? !readyReattach && terms.size >= MAX_TERMINALS : !readyPrewarm && children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
           if (!s.isDirectory()) return reject("404 Not Found");
           wss.handleUpgrade(req, socket, head, (ws) => {
             if (closing) {
               ws.close(1001, "server closing");
               return;
             }
-            if (term) pipeTerm(ws, { cwd, ...term }, terms);
+            if (term) pipeTerm(ws, { cwd, ...term }, terms, termDetachMs, openTermImpl);
             else {
               const claimed = claimPrewarmed(cwd);
               if (claimed) claimed.attach(ws);
@@ -761,7 +886,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       prewarmWanted = undefined;
       dropPrewarmed(false);
       closePromise = (async () => {
-        for (const t of terms) t.close();
+        for (const t of [...terms.values()]) t.destroy();
         await Promise.all([...children].map(stop));
         for (const c of wss.clients) c.terminate();
         wss.close();

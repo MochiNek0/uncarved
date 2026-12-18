@@ -5,7 +5,7 @@
   "entry": "./index.ts",
   "provides": ["frontend@1", "ui@1"],
   "optional": ["jade@1"],
-  "frontend": { "name": "webui", "flag": "--web" },
+  "frontend": { "name": "webui", "flag": "--web", "sessions": false },
   "config": {
     "port": {
       "default": 4747,

@@ -90,18 +90,31 @@ const wsSpawn: Spawn = (cwd, on) =>
     });
   });
 
-type TermMsg = { type: "ready" } | { type: "data"; data: string } | { type: "exit"; code: number | null } | { type: "error"; message?: string };
+type TermMsg =
+  | { type: "ready"; id?: string; reattached?: boolean }
+  | { type: "replay"; data: string }
+  | { type: "data"; data: string }
+  | { type: "exit"; code: number | null }
+  | { type: "error"; message?: string };
 
-/** 一个终端：/ws/term 的一条连接，一条 JSON 消息一行；服务端先说 ready（或 error），连接断了 shell 也结束 */
+/** 正在刷新/卸载页面时断开终端 WebSocket 不发 close，让服务端保留 PTY 以便刷新后重连恢复 */
+let unloading = false;
+window.addEventListener("beforeunload", () => {
+  unloading = true;
+});
+
+/** 一个终端：/ws/term 的一条连接，一条 JSON 消息一行；支持携带 id 重连并重放屏幕 */
 function startWebTerm(
   cwd: string,
   shell: string,
-  size: { cols: number; rows: number },
-  on: { data: (d: string) => void; exit: (code: number | null) => void },
+  size: { cols: number; rows: number; id?: string },
+  on: { data: (d: string) => void; exit: (code: number | null) => void; ready?: (id: string, reattached: boolean) => void; replay?: (data: string) => void },
 ): Promise<TermHandle> {
   return new Promise((resolve, reject) => {
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    const query = new URLSearchParams({ cwd, shell, cols: String(size.cols), rows: String(size.rows) });
+    const params: Record<string, string> = { cwd, shell, cols: String(size.cols), rows: String(size.rows) };
+    if (size.id) params.id = size.id;
+    const query = new URLSearchParams(params);
     const ws = new WebSocket(`${proto}://${location.host}/ws/term?${query}`, wsProtocols());
     let state: "connecting" | "open" | "closed" = "connecting";
     const closeWith = (error: string) => {
@@ -121,6 +134,7 @@ function startWebTerm(
       },
       close: () => {
         try {
+          if (!unloading && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "close" }));
           ws.close();
         } catch {}
       },
@@ -136,7 +150,13 @@ function startWebTerm(
       if (msg.type === "ready") {
         if (state !== "connecting") return;
         state = "open";
+        if (typeof msg.id === "string") on.ready?.(msg.id, msg.reattached === true);
         resolve(handle);
+      } else if (msg.type === "replay") {
+        if (typeof msg.data === "string") {
+          if (on.replay) on.replay(msg.data);
+          else on.data(msg.data);
+        }
       } else if (msg.type === "data") {
         if (typeof msg.data === "string") on.data(msg.data);
       } else if (msg.type === "exit") {
