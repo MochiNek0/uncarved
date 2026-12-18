@@ -611,12 +611,11 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
             }
           >
             {(p) => {
-              const ctx = createWebContext(props.app, p().plugin);
               return (
                 <>
                   <h2>{resolveText(p().title, locale())}</h2>
                   <Ready>
-                    <SlotMount plugin={p().plugin} key={`${p().plugin}:${p().id}`} ctx={ctx} render={(el) => p().render(el, ctx)} />
+                    <SlotMount plugin={p().plugin} key={`${p().plugin}:${p().id}`} context={() => createWebContext(props.app, p().plugin)} render={(el, ctx) => p().render(el, ctx)} />
                   </Ready>
                 </>
               );

@@ -5297,3 +5297,12 @@ button.brand-home {
   border-radius: var(--radius-sm);
   color: var(--fg);
 }
+
+/* 没有令牌时的说明（web.tsx） */
+.unauthorized {
+  max-width: 36em;
+  margin: 20vh auto 0;
+  padding: 0 24px;
+  color: var(--fg);
+  line-height: 1.6;
+}

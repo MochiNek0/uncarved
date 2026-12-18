@@ -12,6 +12,8 @@ export default definePlugin({
   process(ctx) {
     const registry = new Map<string, SettingsPanel>();
     const progressMap = new Map<string, { token: symbol; line: string }>();
+    /** 每个插件最新开始的那次 run */
+    const latest = new Map<string, symbol>();
     const jade = () => ctx.service<Jade>("jade@1");
 
     const panelOf = (plugin: string): SettingsPanel => {
@@ -70,19 +72,23 @@ export default definePlugin({
       const panel = panelOf(plugin);
       if (typeof key !== "string" || !key) throw new Error('"key" must be a non-empty string');
       if (!panel.run) throw notFound(`${plugin} has no actions`);
+      // 同一个插件同时跑两次（例如开着两个窗口）时，进度只显示最新开始的那次；旧的那次再报进度不覆盖它
       const token = Symbol(plugin);
+      latest.set(plugin, token);
       progressMap.delete(plugin);
       try {
         const message = await panel.run(key, {
           signal: ctx.signal,
           progress: (line) => {
-            const cur = progressMap.get(plugin);
-            if (!cur || cur.token === token) progressMap.set(plugin, { token, line });
+            if (latest.get(plugin) === token) progressMap.set(plugin, { token, line });
           },
         });
         return { ...(message ? { message } : {}), fields: await panel.fields() };
       } finally {
-        if (progressMap.get(plugin)?.token === token) progressMap.delete(plugin);
+        if (latest.get(plugin) === token) {
+          latest.delete(plugin);
+          progressMap.delete(plugin);
+        }
       }
     };
 

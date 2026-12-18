@@ -118,6 +118,19 @@ export function parseManifest(raw: unknown): Manifest {
     const v = services(k);
     if (v) manifest[k] = v;
   }
+  if (m.exposes !== undefined) {
+    const e = m.exposes as Record<string, unknown> | null;
+    if (typeof e !== "object" || e === null || Array.isArray(e)) throw new Error(`plugin.json: "exposes" must be { "<service>": ["method", …] }`);
+    const exposes: Record<string, string[]> = {};
+    for (const [service, methods] of Object.entries(e)) {
+      if (!manifest.provides?.includes(service)) throw new Error(`plugin.json: "exposes" names ${service}, which is not in "provides"`);
+      if (!Array.isArray(methods) || methods.some((x) => typeof x !== "string" || !/^[A-Za-z_$][\w$]*$/.test(x) || Object.prototype.hasOwnProperty.call(Object.prototype, x))) {
+        throw new Error(`plugin.json: "exposes.${service}" must be a list of method names`);
+      }
+      exposes[service] = [...(methods as string[])];
+    }
+    manifest.exposes = exposes;
+  }
   if (m.replaces !== undefined) {
     if (!Array.isArray(m.replaces) || m.replaces.some((s) => typeof s !== "string")) throw new Error(`plugin.json: "replaces" must be a list of plugin ids`);
     manifest.replaces = m.replaces as string[];

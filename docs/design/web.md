@@ -72,9 +72,11 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 照 preview.rs 的做法：
 
 - 只听 127.0.0.1；只认 `Host` 是 `127.0.0.1:<端口>` 或 `localhost:<端口>` 的请求（防 DNS rebinding）。
-- 令牌 128 位，每次启动换一个。第一次带 `?token=` 打开时设成 Cookie（`HttpOnly`、`SameSite=Lax`、`Path=/`；不用 Strict：桌面版从自己的启动页打开这个网址算跨站发起的导航，重定向之后 Strict 的 Cookie 不带），再重定向到不带令牌的网址；之后的请求凭 Cookie。
-- `/ws` 升级时还要检查 `Origin` 是本服务自己的；`/api/*` 只认 POST + JSON（跨站的表单发不了 `application/json`），所以不用另做 CSRF 令牌。
-- 响应带 CSP：脚本只许本服务；`connect-src` 只许本服务和它的 `ws:`。
+- 令牌 128 位，每次启动换一个。**不放 Cookie**：Cookie 只按主机隔离、不按端口，会被浏览器发给本机任何端口上的服务（例如克隆来的仓库起的 dev server）。页面打开 `?token=` 的网址时把令牌取出来存进 `localStorage`（按 origin 隔离，含端口），再从地址栏去掉；带错的令牌打开 `/` 直接 403。之后 `/api/*` 带 `Authorization: Bearer <令牌>`，`/ws` 用子协议 `jade` 加 `bearer.<令牌>`（浏览器的 WebSocket 设不了请求头，服务只回 `jade`）。
+- 静态文件（界面、插件的 `client.js`）不要令牌，里面没有用户的数据；`Cross-Origin-Resource-Policy: same-origin` 不让别的网站把它们当脚本、图片加载。
+- `/ws` 升级时还要检查 `Origin` 是本服务自己的；`/api/*` 还要检查 `Origin`（有的话）只认 POST + JSON（跨站的表单发不了 `application/json`），所以不用另做 CSRF 令牌。
+- 响应带 CSP：脚本只许本服务；`connect-src` 只许本服务和它的 `ws:`；`img-src` 在浏览器模式下是 `'self' data: blob: https: http:`，桌面壳模式（`--shell`）收紧成 `'self' data: blob:`。对话里的 Markdown 远程图片两种模式都改成外链（`<a>`），不直接发请求；本地预览渲染的 Markdown 仍可显示工作区里的图片。
+- 没有令牌或令牌过期（`jade --web` 重启过）时 `/api` 是 401，页面不再往下起界面，直接说明要打开 `jade --web` 打印的带 `?token=` 的网址。
 
 ### 4.3 /ws
 
@@ -92,7 +94,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 | `image` | `read_image` | 只给 png、jpeg、gif、webp，限大小，原样返回字节 |
 | `openFile` | `open_file` | 用系统默认程序打开。只在本机有意义，以后接了手机时只给壳的窗口 |
 
-暂不搬的：终端（要伪终端，jade 这一侧没有；浏览器里 `shells()` 返回空，界面不显示"新建终端"）、HTML 预览（必须在另一个 origin 上，不然被预览的页面能用界面的 Cookie 调 `/api`；第 2 步做成另一个端口上的服务，规则同 preview.rs）、网上的图片（浏览器直接加载，CSP 的 `img-src` 放开 https）。
+暂不搬的：终端（要伪终端，jade 这一侧没有；浏览器里 `shells()` 返回空，界面不显示"新建终端"）、HTML 预览（必须在另一个 origin 上，不然被预览的页面能拿到界面的令牌调 `/api`；第 2 步做成另一个端口上的服务，规则同 preview.rs）、网上的图片（文件预览里浏览器直接加载，CSP 的 `img-src` 放开 https；对话里的 Markdown 远程图片改成链接，不走 `img-src`）。
 
 ### 4.5 界面的入口
 
@@ -106,7 +108,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 - **旧的 jade**（没有 `--web`）不认这个旗子，起的是终端界面：第一行不是那个 JSON（或者 60 s 没有）就当失败，结束它，启动页说"可能太旧"，带 stderr 的最后几行，可以"重新启动"或"更新 jade"（同一个 npm install）。
 - **权限**：127.0.0.1 的页面对 Tauri 是远程网址，默认调不了命令。`web_start` 读到端口后在运行时加一份 capability（`CapabilityBuilder`，只对 `http://127.0.0.1:<这个端口>/*` 和主窗口），放行的是浏览器做不到的那几个（`lib.rs` 的 `WEB_PERMISSIONS`）：窗口的标题栏按钮、`set_content_protected`、选文件夹和图片的对话框、拖放事件、`open_url`、`open_link`、`fetch_image`、`preview_root`、`term_*`、`update_*`、应用的版本。`jade_status`、`jade_install`、`web_start` 只给本地的启动页（`capabilities/default.json`）。HTML 预览的服务在另一个随机端口上，这份权限管不到它的页面。自定义命令要能被 capability 点名，`build.rs` 列了命令清单（`AppManifest`）；有了清单，本地页面要用的也得在 default.json 里写上。
 - **没有另起一座桥**：页面里照常用 Tauri 自己的 `invoke`（有 `__TAURI_INTERNALS__` 就是在窗口里），`web.tsx` 在窗口里时补上 `pickFolder`（系统对话框）、附件的选图和拖放、`updates`、`conceal`、窗口按钮、终端、HTML 预览、网上的图片；浏览器里用浏览器的办法或不提供。工作区的文件、附件图片的字节、"用默认程序打开"在两边都走 jade 的 `/api`。jade/webui 的 CSP 为此放行了 `ipc:`、`http://ipc.localhost`（Windows 上 Tauri 的 IPC）、`https://api.github.com`（桌面版的更新检查）和 `frame-src http://127.0.0.1:*`（预览）。
-- **Cookie** 是 `SameSite=Lax`：启动页（`tauri.localhost` 或开发时的 `localhost:1420`）打开带令牌的网址算跨站发起的导航，重定向之后 Strict 的 Cookie 不带，页面会是 401。
+- **令牌**放在网页自己的 `localStorage`（按 origin 含端口隔离）：启动页（`tauri.localhost` 或开发时的 `localhost:1420`）打开带令牌的网址时页面把 `?token=` 收起来并从地址栏去掉，之后的 `/api` 和 `/ws` 都带它；不设 Cookie，别的本地端口拿不到。`jade --web` 重启后令牌变了，旧页面会收到 401，提示用户重新打开壳或命令行给的网址。
 - **窗口里存的东西**（`jade.prefs`、更新检查的时间、加过的文件夹）原来在启动页那个 origin 的 localStorage 里。启动页打开网址时带在 `#carry=` 后面，网页（`src/carry.ts`，在 `prefs.ts` 读之前）只收自己还没有的键；文件夹并进 jade 记的 `state/web.json`。
 - **退出**：`jade --web` 自己退出时窗口回到启动页（`?exited=` 带退出码和 stderr 的最后几行）；关窗口、装更新时（`stop_jades`）关它的 stdin 等 5 s，还在就结束它（它关掉自己起的 `jade --desktop`）。重启后端口可能变，每次加一份新的 capability。
 - Rust 这一侧删掉了 `jade_start`、`jade_send`、`jade_stop`、`initial_folder`、`open_file`、`read_image`、`list_dir`、`read_text`（都在 jade 那边了）；终端、HTML 预览、网上图片的缓存、桌面版的更新留在壳里，所以桌面版有、浏览器里没有。
@@ -116,10 +118,11 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 ### 6.1 清单和加载
 
 ```jsonc
-{ "id": "acme/charts", "entry": "./index.ts", "client": "./client.js", "provides": [], "requires": [] }
+{ "id": "acme/charts", "entry": "./index.ts", "client": "./client.js", "provides": ["charts@1"], "exposes": { "charts@1": ["list"] }, "requires": [] }
 ```
 
 - `client` 是一个浏览器里跑的 ES 模块（已经打好包，不经过构建），`export default function (web) { ... }`。
+- `exposes` 列出浏览器一侧（插件自己的 `client`、宿主界面）能经 `plugin/call` 调用的方法，按服务分组；没列出的方法一律拒绝（6.3）。
 - `jade/webui` 从 `jade@1` 拿到激活的插件和它们的目录，把有 `client` 的列给页面；页面在 `Shell` 起来之前逐个 `import("/plugins/<id>/client.js")`。一个插件的 `client` 抛错只跳过它，界面照常（同膜的原则）。
 - **项目层的插件不加载 `client`**（W7）：它在页面里能调用全部会话的 RPC（包括回答审批），等于在用户的界面里替用户操作。用户层、bundled 的照常加载，信任级别和进程内插件一样。
 - `jade --safe` 时只有 bundled 插件，自然也只有它们的 `client`。
@@ -144,7 +147,13 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 ### 6.3 浏览器一半和自己的服务端一半说话
 
-协议加一个通用的方法 `plugin/call { plugin, service, method, args }`：`jade/desktop` 经 `ctx.service(service)` 调用，**只许调用这个插件自己提供的服务**（`provides` 里有的），调用照常过膜。这样定时任务页可以由 `jade/schedule` 的浏览器一半直接调 `schedule@1`，`schedule/*` 这些按功能开的方法就能删掉。服务的方法参数和返回值要能 JSON 序列化（和进程外插件的要求一样，jade.md 第 6 节）。
+协议加一个通用的方法 `plugin/call { plugin, service, method, args }`：`jade/desktop` 经 `ctx.service(service)` 调用，`jade@1.call` 在宿主里检查：
+- 只有**前端插件**（带 `client`、非项目层）能调用；`jade@1.call` 也只对前端插件开放；
+- **只许调用这个插件自己提供的服务**（`provides` 里有的），且非核心、非项目层；`shell@1`、`approval@1`、`frontend@1`、`ui@1`、`provider@1` 不放行；
+- 方法必须在该插件 `plugin.json` 的 `exposes[service]` 里（显式白名单），并且是服务对象自身的函数属性（拒绝原型链方法、getter，以及 `__proto__`/`Object.prototype` 上的名字）；
+- 调用照常过膜（作用域、隔离、错误归属）；服务的方法参数和返回值要能 JSON 序列化（和进程外插件的要求一样，jade.md 第 6 节）。
+
+这样定时任务页可以由 `jade/schedule` 的浏览器一半直接调 `schedule@1`，`schedule/*` 这些按功能开的方法就能删掉。
 
 ## 7. 拆开 services.ts
 
@@ -176,7 +185,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 - 手机访问：dsh-desktop 的做法是壳自己在前面挂一个网关（配对、限时），jade/webui 仍只听 127.0.0.1。可以照搬。
 - 终端、HTML 预览搬进 jade（2026-12-18 查了 dsh 的做法，计划见第 9 节第 7、8 步）：
   - **终端**：dsh 用 node-pty 1.2.0-beta（`dsh-subprocess-local`）。它带 win32/darwin/linux 的 x64、arm64 预编译二进制（Windows 用 conpty），安装脚本先用预编译的，没有才 `node-gyp rebuild`，常见平台不用编译；用 `createLazyRequire` 按需加载，加载失败只报"终端不可用"，别的照常。所以原来"原生模块和 npm 装上就能跑冲突"的顾虑基本不成立。代价是预编译包合计约 24 MB，npm 不按平台拆。服务端用 `@xterm/headless` + `addon-serialize` 存屏幕，断线、刷新后能恢复；浏览器是 `@xterm/xterm` + `addon-fit`，jade 的界面已经有了。
-  - **预览**：dsh 不另开端口。文件预览里的 HTML，静态的是 `<iframe srcdoc sandbox="">`；交互的是先读出静态声明的本地 `<script src>`、`<link rel=stylesheet>`，打成引导页放进 Blob URL，再 `<iframe sandbox="allow-scripts">`。没有 `allow-same-origin`，origin 是不透明的，碰不到界面的 Cookie 和 `/api`，iframe 也不能向宿主要文件。缺点是图片、`fetch` 相对路径、ES module 的 `import` 都不行。另外 Blob 文档继承父页面的 CSP，jade 的 CSP 会拦掉引导页的内联脚本，照搬要用 nonce/hash 或另想办法。dsh 侧栏的浏览器是可以关 sandbox 的 iframe，拒绝打开 dsh 自己的 origin。
+  - **预览**：dsh 不另开端口。文件预览里的 HTML，静态的是 `<iframe srcdoc sandbox="">`；交互的是先读出静态声明的本地 `<script src>`、`<link rel=stylesheet>`，打成引导页放进 Blob URL，再 `<iframe sandbox="allow-scripts">`。没有 `allow-same-origin`，origin 是不透明的，碰不到界面的令牌和 `/api`，iframe 也不能向宿主要文件。缺点是图片、`fetch` 相对路径、ES module 的 `import` 都不行。另外 Blob 文档继承父页面的 CSP，jade 的 CSP 会拦掉引导页的内联脚本，照搬要用 nonce/hash 或另想办法。dsh 侧栏的浏览器是可以关 sandbox 的 iframe，拒绝打开 dsh 自己的 origin。
 - `jade --safe` 起的 `jade --web`，子进程不是安全模式：核心把 `--safe` 从 argv 里去掉了，插件看不到。要么核心给前端一个本进程是安全模式的标记，要么界面的设置里能选
 - 第 6.2 节的插槽第一版够不够：定时任务页、模型页、插件页、权限模式页已经用 `page` 磨过；`sidebar`、`toolbar`、`panel`、`block`、`theme`、`strings` 还没有内置插件用，冻结 `@uncarved/jade-api/web` 之前要么各找一个真实用法，要么先标成实验性的。
 - `jade/desktop` 还可选依赖 `models@1`、`modes@1`、`cost@1`、`undo@1` 等：用于会话卡片、`model`/`mode` 通知、活动图和 turn diff。要审一下哪些还算"让它认识我"，能挪到 `plugin/call` 或插槽的就挪。

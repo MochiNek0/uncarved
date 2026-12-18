@@ -51,3 +51,17 @@ describe("plugin config", () => {
     }
   });
 });
+
+describe("plugin.json exposes", () => {
+  const base = { id: "x/p", version: "1.0.0", api: "^1", entry: "i.mjs", provides: ["svc@1"] };
+  test("lists methods of the plugin's own services", () => {
+    expect(parseManifest({ ...base, exposes: { "svc@1": ["list", "set"] } }).exposes).toEqual({ "svc@1": ["list", "set"] });
+  });
+  test("refuses services it does not provide, non-names and Object.prototype members", () => {
+    expect(() => parseManifest({ ...base, exposes: { "other@1": ["list"] } })).toThrow("not in \"provides\"");
+    expect(() => parseManifest({ ...base, exposes: { "svc@1": ["a.b"] } })).toThrow("list of method names");
+    expect(() => parseManifest({ ...base, exposes: { "svc@1": ["__proto__"] } })).toThrow("list of method names");
+    expect(() => parseManifest({ ...base, exposes: { "svc@1": ["constructor"] } })).toThrow("list of method names");
+    expect(() => parseManifest({ ...base, exposes: ["svc@1"] })).toThrow("\"exposes\" must be");
+  });
+});

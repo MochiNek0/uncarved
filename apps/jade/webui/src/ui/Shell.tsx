@@ -381,11 +381,10 @@ export function Shell(props: { app: App; host: Host }) {
               }
             >
               {(p) => {
-                const ctx = createWebContext(a, p().plugin);
                 return (
                   <>
                     <TopBar side={side} changes={changes} />
-                    <SlotMount class="slot-page" plugin={p().plugin} key={`${p().plugin}:${p().id}`} ctx={ctx} render={(el) => p().render(el, ctx)} />
+                    <SlotMount class="slot-page" plugin={p().plugin} key={`${p().plugin}:${p().id}`} context={() => createWebContext(a, p().plugin)} render={(el, ctx) => p().render(el, ctx)} />
                   </>
                 );
               }}
@@ -488,6 +487,8 @@ function ToolbarButtons(props: { app: App }) {
     <For each={slots.toolbar()}>
       {(act) => {
         const ctx = createWebContext(props.app, act.plugin);
+        // 按钮随插件拿掉时清掉它 ctx.subscribe 留下的订阅
+        onCleanup(() => ctx.disposeAll());
         const visible = () => {
           if (!act.when) return true;
           try {
@@ -747,7 +748,6 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
         {/* 插件注册的侧栏分节（sidebar 插槽） */}
         <For each={slots.sidebars()}>
           {(sec) => {
-            const ctx = createWebContext(props.app, sec.plugin);
             return (
               <div class="sidebar-section">
                 <Show when={sec.title}>
@@ -755,7 +755,7 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
                     <span class="name">{resolveText(sec.title!, locale())}</span>
                   </div>
                 </Show>
-                <SlotMount plugin={sec.plugin} key={`${sec.plugin}:${sec.id}`} ctx={ctx} render={(el) => sec.render(el, ctx)} />
+                <SlotMount plugin={sec.plugin} key={`${sec.plugin}:${sec.id}`} context={() => createWebContext(props.app, sec.plugin)} render={(el, ctx) => sec.render(el, ctx)} />
               </div>
             );
           }}

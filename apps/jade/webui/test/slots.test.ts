@@ -144,6 +144,30 @@ describe("slot registry", () => {
     expect(res.loaded).toEqual([]);
     expect(res.failed[0]?.id).toBe("acme/hang");
     expect(res.failed[0]?.error).toContain("timed out");
+
+    // setup 超时：已经登记的撤掉，之后再登记的也马上撤掉
+    let late: (() => void) | undefined;
+    const slow = await loadClientPlugins(
+      [{ id: "acme/slow", layer: "user", url: "/plugins/acme/slow/client.js" }],
+      async () => ({
+        default: (web: { page(spec: unknown): unknown }) => {
+          web.page({ id: "early", title: "Early", render: () => {} });
+          return new Promise<void>((done) => {
+            late = () => {
+              web.page({ id: "late", title: "Late", render: () => {} });
+              done();
+            };
+          });
+        },
+      }),
+      reg,
+      20,
+    );
+    expect(slow.failed[0]?.error).toContain("timed out");
+    expect(reg.page("early", "settings") ?? reg.page("early", "sidebar")).toBeUndefined();
+    late!();
+    await Promise.resolve();
+    expect(reg.page("late", "settings") ?? reg.page("late", "sidebar")).toBeUndefined();
   });
 
   test("jade/schedule client registers the schedules sidebar page with bilingual titles and hides /schedule", async () => {

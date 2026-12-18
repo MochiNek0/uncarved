@@ -5,6 +5,7 @@
   "entry": "./index.ts",
   "client": "./client.js",
   "provides": ["schedule@1"],
+  "exposes": {"schedule@1": ["list", "create", "edit", "preview", "message"]},
   "optional": ["commands@1", "ui@1"],
   "config": {
     "checkSeconds": {

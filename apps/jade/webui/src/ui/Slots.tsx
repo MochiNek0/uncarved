@@ -136,7 +136,11 @@ export function createWebContext(app: App, plugin: string, ws?: string): HostWeb
  * render 在 untrack 里跑：插件读 ctx.locale / ctx.cwd 等不会让后台状态变化把整页重挂（丢掉未保存的表单）；
  * 只有 key 变了才重挂。ctx 给了时卸载顺带清掉它的全部 subscribe
  */
-export function SlotMount(props: { class?: string; plugin: string; key?: unknown; render: (el: HTMLElement) => WebCleanup; ctx?: HostWebContext }) {
+/**
+ * 挂一个插件画的元素。context 在每次挂载时调用、卸载时 disposeAll：同一个位置换成别的插件（key 变了）时
+ * 拿到的是新插件自己的 WebContext，不会沿用上一个插件的（否则 ctx.call 会以上一个插件的名义发出去）
+ */
+export function SlotMount(props: { class?: string; plugin: string; key?: unknown; context: () => HostWebContext; render: (el: HTMLElement, ctx: HostWebContext) => WebCleanup }) {
   let host!: HTMLDivElement;
   const [error, setError] = createSignal<string>();
   createEffect(() => {
@@ -147,10 +151,10 @@ export function SlotMount(props: { class?: string; plugin: string; key?: unknown
       setError(undefined);
     });
     const fn = untrack(() => props.render);
-    const ctx = untrack(() => props.ctx);
+    const ctx = untrack(() => props.context());
     let cleanup: WebCleanup;
     try {
-      cleanup = untrack(() => fn(host));
+      cleanup = untrack(() => fn(host, ctx));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       console.warn(`plugin ${props.plugin} render failed:`, e);
@@ -161,7 +165,7 @@ export function SlotMount(props: { class?: string; plugin: string; key?: unknown
       } catch (e) {
         console.warn(`plugin ${props.plugin} cleanup failed:`, e);
       }
-      ctx?.disposeAll();
+      ctx.disposeAll();
       host.textContent = "";
     });
   });

@@ -511,13 +511,12 @@ export class PluginHost {
   }
 
   static readonly #deniedPluginCallServices = new Set(["shell@1", "approval@1", "frontend@1", "ui@1", "provider@1"]);
-  static readonly #hostCallableServices = new Set(["models@1", "modes@1", "settings@1", "schedule@1", "updates@1"]);
 
   /**
    * 经膜调用一个插件自己提供的服务（web.md 6.3）：
    * - 只允许非项目层的前端插件调用（防普通插件绕过 plugin.json 依赖声明）；
-   * - 只放行 plugin 自己提供（provides）、正在激活、非核心、非项目层的服务，且目标插件带 client（或属于宿主已知的前端服务），并拒绝高危基础设施服务；
-   * - 仅允许调用服务对象自身的 own function 属性（拒绝原型链方法与 getter）；
+   * - 只放行 plugin 自己提供（provides）、正在激活、非核心、非项目层的服务，并拒绝高危基础设施服务；
+   * - 方法必须在目标插件清单的 exposes[service] 里（白名单），且是服务对象自身的 own function 属性（拒绝原型链方法与 getter）；
    * - 经 #handle 取服务句柄，调用照常过膜（作用域、隔离、错误归属）
    */
   async #callPluginService(caller: Caller, plugin: string, service: string, method: string, args: readonly unknown[]): Promise<unknown> {
@@ -538,11 +537,8 @@ export class PluginHost {
     const active = this.#active.find((a) => a.owner === entry.provider);
     if (!active) throw new ServiceUnavailable(service, plugin);
     if (active.source.layer === "project") throw notFound(`project plugin ${plugin} cannot be called via plugin/call`);
-    if (!active.source.manifest.client && !PluginHost.#hostCallableServices.has(service)) {
-      throw notFound(`plugin ${plugin} does not expose a web client for ${service}`);
-    }
-    if (!method || method === "__proto__" || Object.prototype.hasOwnProperty.call(Object.prototype, method)) {
-      throw notFound(`${service} has no method ${method}`);
+    if (!active.source.manifest.exposes?.[service]?.includes(method)) {
+      throw notFound(`${plugin} does not expose ${service}.${method} to the browser (plugin.json "exposes")`);
     }
     const handle = this.#handle<Record<string, unknown>>(service, owner);
     if (!handle) throw new ServiceUnavailable(service, plugin);

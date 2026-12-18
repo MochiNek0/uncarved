@@ -27,7 +27,7 @@ const within = (root: string, full: string) => {
 };
 
 /** 拒绝 Windows UNC 路径（\\server\share、//server/share，会触发出站 SMB/NTLMv2 认证）与设备路径（\\?\、\\.\） */
-export const isUnsafeHostPath = (p: string): boolean => p.includes("\0") || /^(\\\\|\/\/)/.test(p);
+export const isUnsafeHostPath = (p: string): boolean => p.includes("\0") || /^[\\/]{2}/.test(p);
 
 /** Windows NTFS Alternate Data Stream（驱动器前缀 C: 之后再出现冒号） */
 const hasNtfsAds = (p: string): boolean => process.platform === "win32" && p.replace(/^[a-z]:/i, "").includes(":");
@@ -222,13 +222,10 @@ export async function openFile(cwd: string, p: string): Promise<void> {
   });
   const reveal = await revealOnly(cwd, full);
   const target = reveal ? full : await realpath(full).catch(() => full);
-  const winTarget = target.replaceAll("/", "\\");
-  // Windows 的 explorer.exe /select,<path> 会按逗号切分参数，路径含逗号时退回打开所在文件夹
-  const winArgs = reveal
-    ? winTarget.includes(",")
-      ? [path.dirname(winTarget)]
-      : [`/select,${winTarget}`]
-    : [winTarget];
+  // explorer.exe 自己解析命令行，引号外的逗号会把参数切开（打开和 /select 都是）。
+  // Windows 的路径里不会有双引号，所以整段加引号、原样传（windowsVerbatimArguments），逗号就留在路径里
+  const winTarget = `"${target.replaceAll("/", "\\")}"`;
+  const winArgs = [reveal ? `/select,${winTarget}` : winTarget];
   const [cmd, args] =
     process.platform === "win32"
       ? ["explorer.exe", winArgs]
@@ -237,7 +234,7 @@ export async function openFile(cwd: string, p: string): Promise<void> {
         : ["xdg-open", [reveal ? path.dirname(target) : target]];
   await new Promise<void>((done, fail) => {
     // explorer 的退出码不可靠（成功也常是 1），不看；起得来就算
-    const child = spawn(cmd, args, { stdio: "ignore", detached: true, windowsHide: false });
+    const child = spawn(cmd, args, { stdio: "ignore", detached: true, windowsHide: false, windowsVerbatimArguments: process.platform === "win32" });
     child.on("error", (e) => fail(new Error(`cannot open ${p}: ${errMsg(e)}`)));
     child.on("spawn", () => {
       child.unref();

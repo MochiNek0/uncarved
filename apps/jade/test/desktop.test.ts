@@ -80,7 +80,7 @@ async function desktop(script: Step[], childScript: Step[] = [], config?: Record
   await mkdir(dir, { recursive: true });
   await writeFile(
     path.join(dir, "plugin.json"),
-    JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], replaces: ["jade/models"] }),
+    JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], exposes: { "models@1": ["options", "choose", "setEffort", "services", "saveService", "deleteService", "listService"] }, replaces: ["jade/models"] }),
   );
   await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
   await writeFile(path.join(dir, "script.json"), JSON.stringify(script));

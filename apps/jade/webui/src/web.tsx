@@ -3,6 +3,8 @@
 // 两种地方打开它：
 // - 浏览器：系统的选文件夹对话框、拖进来的文件的路径、桌面版的更新、终端、HTML 预览都没有，或者换成简单的办法；
 // - 桌面版的窗口（Rust 起的 jade --web，有 __TAURI_INTERNALS__）：这些经 Tauri 的命令做，Rust 只给这一页的端口放行那几个（lib.rs 的 WEB_PERMISSIONS）
+// 先取令牌（它会把 ?token= 从地址栏去掉），再读 #carry=
+import { authHeaders, webToken, wsProtocols } from "./auth.ts";
 import { carriedFolders } from "./carry.ts";
 import { getVersion } from "@tauri-apps/api/app";
 import { Channel, invoke } from "@tauri-apps/api/core";
@@ -32,8 +34,13 @@ autoHideScrollbars();
 const inShell = "__TAURI_INTERNALS__" in window;
 
 /** 调 jade --web 的一项宿主能力。二进制的结果（图片）给 Blob */
-async function api<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-  const res = await fetch(`/api/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(params) });
+async function api<T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs?: number): Promise<T> {
+  const res = await fetch(`/api/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify(params),
+    ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+  });
   if (!res.ok) throw new Error(`${method}: ${res.status} ${await res.text()}`);
   const type = res.headers.get("Content-Type") ?? "";
   if (!type.startsWith("application/json")) return (await res.blob()) as T;
@@ -45,7 +52,7 @@ async function api<T = unknown>(method: string, params: Record<string, unknown> 
 /** 一根管道：/ws?cwd=…，那边在这个文件夹里起 jade --desktop，一条消息一行 */
 const wsSpawn: Spawn = (cwd, on) =>
   new Promise((resolve) => {
-    const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?cwd=${encodeURIComponent(cwd)}`);
+    const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?cwd=${encodeURIComponent(cwd)}`, wsProtocols());
     /** 连上之前写的行 */
     const early: string[] = [];
     let exited = false;
@@ -113,6 +120,7 @@ const m = messages(
     images: "Images",
     pluginLoadFailed: (id: string, err: string) => `Plugin ${id} failed to load: ${err}`,
     infoFailed: "Could not reach jade --web; check that jade is running and reload.",
+    unauthorized: "Open the address that jade --web printed (the one with ?token=). Each start of jade --web uses a new one.",
   },
   {
     addFolder: "添加文件夹",
@@ -121,11 +129,14 @@ const m = messages(
     images: "图片",
     pluginLoadFailed: (id, err) => `插件 ${id} 的界面加载失败：${err}`,
     infoFailed: "连不上 jade --web；请确认 jade 正在运行并刷新页面。",
+    unauthorized: "请打开 jade --web 打印的网址（带 ?token= 的那个）。每次启动 jade --web 都会换一个。",
   },
 );
 
-/** 启动画面最多等这么久：jade 起得慢、起不来时窗口照样能用 */
-const SPLASH_MS = 10_000;
+/** 启动画面最多等这么久：jade 起得慢、起不来时窗口照样能用。要大于下面启动时的请求（STARTUP_API_MS）加上插件加载（每个最多 10 s，模块并行取） */
+const SPLASH_MS = 20_000;
+/** 启动时问 jade --web 的几项（info、folders、plugins）各自最多等这么久，一起问 */
+const STARTUP_API_MS = 5_000;
 let splashGone = false;
 const hideSplash = () => {
   if (splashGone) return;
@@ -138,14 +149,28 @@ const hideSplash = () => {
 setTimeout(hideSplash, SPLASH_MS);
 
 let infoError: string | undefined;
-const info = await api<{ home: string; folder: string | null; version: string | null }>("info").catch((e) => {
-  infoError = e instanceof Error ? e.message : String(e);
-  return { home: "", folder: null, version: null };
-});
-const shellVersion = inShell ? await getVersion().catch(() => undefined) : undefined;
-
 // Storage 是同步的：先取一份，改的时候本地先改、再存到 jade 那边。桌面版的启动页带来了以前存在窗口里的，并进去（只这一次）
-let folders = await api<string[]>("folders").catch(() => [] as string[]);
+const [info, startFolders, clientPlugins, shellVersion] = await Promise.all([
+  api<{ home: string; folder: string | null; version: string | null }>("info", {}, STARTUP_API_MS).catch((e) => {
+    infoError = e instanceof Error ? e.message : String(e);
+    return { home: "", folder: null, version: null };
+  }),
+  api<string[]>("folders", {}, STARTUP_API_MS).catch(() => [] as string[]),
+  api<ClientPluginDescriptor[]>("plugins", {}, STARTUP_API_MS).catch(() => [] as ClientPluginDescriptor[]),
+  inShell ? getVersion().catch(() => undefined) : Promise.resolve(undefined),
+]);
+// 没有令牌或令牌过期（jade --web 重启过）：界面起来了也什么都做不了，直接说怎么办
+if (!webToken() || infoError?.startsWith("info: 401")) {
+  hideSplash();
+  const root = document.getElementById("root")!;
+  root.textContent = "";
+  const p = document.createElement("p");
+  p.className = "unauthorized";
+  p.textContent = m().unauthorized;
+  root.append(p);
+  await new Promise<never>(() => {}); // 不再往下起界面
+}
+let folders = startFolders;
 const added = carriedFolders.filter((f) => !folders.includes(f));
 if (added.length) {
   folders = [...folders, ...added];
@@ -258,7 +283,6 @@ const host: Host = inShell
     };
 
 // 插件的浏览器一半在 Shell 起来之前加载（docs/design/web.md 6.1）：一个插件抛错/超时只跳过它，界面照常
-const clientPlugins = await api<ClientPluginDescriptor[]>("plugins").catch(() => [] as ClientPluginDescriptor[]);
 const { failed: failedClientPlugins } = await loadClientPlugins(clientPlugins);
 
 render(() => <Shell app={app} host={host} />, document.getElementById("root")!);

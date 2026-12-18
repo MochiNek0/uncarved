@@ -235,9 +235,18 @@ export function createSlotRegistry() {
         return out;
       },
       /** 以事务方式激活一个插件的浏览器入口；抛错时回滚它已登记的全部插槽 */
-      async activate(meta: PluginMeta, setup: WebPlugin): Promise<WebDisposer> {
+      /**
+       * 跑一个插件的 setup。抛错或超过 timeoutMs 时撤掉它已经登记的全部插槽；超时之后它再登记的也马上撤掉
+       * （setup 还在跑，但这个插件已经算加载失败了，不能留下一半的东西）
+       */
+      async activate(meta: PluginMeta, setup: WebPlugin, timeoutMs?: number): Promise<WebDisposer> {
         const disposers: WebDisposer[] = [];
+        let dead = false;
         const track = (d: WebDisposer) => {
+          if (dead) {
+            d();
+            return () => {};
+          }
           disposers.push(d);
           return d;
         };
@@ -252,8 +261,10 @@ export function createSlotRegistry() {
           strings: (spec) => track(registry.addStrings(meta, spec)),
         };
         try {
-          await setup(api);
+          const run = Promise.resolve().then(() => setup(api));
+          await (timeoutMs === undefined ? run : withTimeout(run, timeoutMs, meta.id));
         } catch (e) {
+          dead = true;
           for (const d of disposers.reverse()) d();
           throw e;
         }
@@ -313,12 +324,15 @@ export async function loadClientPlugins(
 ): Promise<{ loaded: string[]; failed: { id: string; error: string }[] }> {
   const loaded: string[] = [];
   const failed: { id: string; error: string }[] = [];
-  for (const p of list) {
-    if (p.layer !== "bundled" && p.layer !== "user") continue;
+  const wanted = list.filter((p) => p.layer === "bundled" || p.layer === "user");
+  // 模块一起取（慢的是这一步），再按清单的顺序逐个 setup：插槽的同层裁决和登记顺序有关，要稳定
+  const mods = wanted.map((p) => withTimeout(importer(p.url), timeoutMs, p.id));
+  for (const m of mods) m.catch(() => {}); // 下面按顺序 await，先失败的别报成未处理的 rejection
+  for (const [i, p] of wanted.entries()) {
     try {
-      const mod = await withTimeout(importer(p.url), timeoutMs, p.id);
+      const mod = await mods[i]!;
       if (typeof mod?.default !== "function") throw new Error(`client module must default-export a function`);
-      await withTimeout(Promise.resolve(registry.activate(p, mod.default as WebPlugin)), timeoutMs, p.id);
+      await registry.activate(p, mod.default as WebPlugin, timeoutMs);
       loaded.push(p.id);
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);

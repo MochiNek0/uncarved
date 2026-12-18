@@ -26,7 +26,8 @@ mod remote_image;
 mod update;
 
 /// 关掉 stdin 之后等 jade 自己退出这么久，过了就结束它（严格大于 jade --web 的 STOP_MS + KILL_MS + server.close）
-const STOP_GRACE: Duration = Duration::from_secs(7);
+/// jade --web 最坏要 STOP_MS 3.5 s + KILL_MS 1.5 s + 0.5 s + server.close 1 s，之后还要拆掉插件，留出余量
+const STOP_GRACE: Duration = Duration::from_secs(9);
 /// jade 退出时带给启动页的 stderr 末尾行数：启动就失败时要告诉用户为什么
 const STDERR_TAIL: usize = 20;
 
@@ -422,8 +423,10 @@ struct Web {
     url: Mutex<Option<String>>,
     /// 当前活跃的端口（供导航守卫放行）
     port: Mutex<Option<u16>>,
-    /// 启动页 origin（供导航守卫放行）
-    launcher_origin: Mutex<Option<String>>,
+    /// 启动页的 scheme、host、port（供导航守卫放行）。不比 origin：tauri://localhost 的 origin 是不透明的 "null"，
+    /// 和 data:、file: 这些一样，比 origin 会把它们全放过去
+    /// 装更新失败时也要回到这里
+    launcher: Mutex<Option<tauri::Url>>,
     /// 串行化 start_web，防止并发拉起多个 jade --web
     start_lock: Mutex<()>,
     /// 是我们让它退出的（关窗口、装更新）：退出后不当成出错，也不再跳回启动页
@@ -532,7 +535,7 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
     procs.map.lock().unwrap().insert(id, Proc { stdin, child });
     let web = app.state::<Web>();
     web.stopping.store(false, Ordering::SeqCst);
-    *web.launcher_origin.lock().unwrap() = Some(launcher.origin().ascii_serialization());
+    *web.launcher.lock().unwrap() = Some(launcher.clone());
 
     // stderr：记进日志，留着最后几行
     let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
@@ -655,14 +658,31 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
             return;
         }
         panel::stop_all(&app.state::<panel::Terms>());
-        let mut back = launcher.clone();
         let why = format!("jade exited{}\n{}", code.map(|c| format!(" with code {c}")).unwrap_or_default(), tail_text(&tail));
-        back.query_pairs_mut().clear().append_pair("exited", truncate_utf8(&why, 3000));
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.navigate(back);
-        }
+        back_to_launcher(&app, &launcher, &why);
     });
     Ok(url)
+}
+
+/// 主窗口回到启动页，`?exited=` 带上原因（启动页显示它，可以重新启动 jade）
+fn back_to_launcher(app: &AppHandle, launcher: &tauri::Url, why: &str) {
+    let mut back = launcher.clone();
+    back.query_pairs_mut().clear().append_pair("exited", truncate_utf8(why, 3000));
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.navigate(back);
+    }
+}
+
+/// 装更新失败（Windows 上 jade --web 已经停了）：回到启动页说原因，用户可以重新启动 jade 或再装一次。
+/// 不回去的话窗口停在已经没有服务的页面上，它是无边框的，连关闭按钮都在那个页面里
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn recover_after_failed_update(app: &AppHandle, why: &str) {
+    let web = app.state::<Web>();
+    web.stopping.store(false, Ordering::SeqCst);
+    let launcher = web.launcher.lock().unwrap().clone();
+    if let Some(launcher) = launcher {
+        back_to_launcher(app, &launcher, why);
+    }
 }
 
 /// jade 的 stdin 的写线程：按顺序写收到的行；发送端都没了（stop）就写完排着的行、关掉 stdin。写失败（jade 退出了）就不再写
@@ -707,7 +727,9 @@ fn stop(map: &Arc<Mutex<HashMap<u32, Proc>>>, id: u32) {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        if let Some(mut p) = map.lock().unwrap().remove(&id) {
+        // 先取出来再结束：别拿着表的锁去等进程退出（2021 版里 if let 的临时锁要到块结束才放）
+        let p = map.lock().unwrap().remove(&id);
+        if let Some(mut p) = p {
             kill(&mut p.child);
             let _ = p.child.wait();
         }
@@ -892,6 +914,11 @@ fn open_link(url: String) -> Result<(), String> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// 导航守卫比较用的 scheme、host、port
+fn url_key(url: &tauri::Url) -> (String, Option<String>, Option<u16>) {
+    (url.scheme().to_string(), url.host_str().map(str::to_string), url.port_or_known_default())
+}
+
 pub fn run() {
     // 登录 shell 可能要一两秒：先在后台算好，第一个 jade 起的时候多半已经有了
     thread::spawn(|| {
@@ -899,22 +926,19 @@ pub fn run() {
     });
     let nav_guard = tauri::plugin::Builder::<tauri::Wry, ()>::new("nav-guard")
         .on_navigation(|webview, url| {
-            // 只放行主窗口的启动页（tauri://localhost / http://tauri.localhost / dev localhost:1420）与当前活跃的 jade --web 端口
+            // 放行启动页（tauri://localhost / http://tauri.localhost / 开发时的 localhost:1420）和本机回环上的 http 页面。
+            // macOS、Linux 上 wry 对 iframe 的跳转也调这里（不分主框架），HTML 预览在另一个端口上，所以不能只认 jade --web 的端口；
+            // 别的本机端口拿不到 IPC：capability 只给 jade --web 那个端口
             let web = webview.app_handle().state::<Web>();
-            if let Some(active_port) = *web.port.lock().unwrap() {
-                if url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost")) && url.port() == Some(active_port) {
-                    return true;
-                }
+            if url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost")) {
+                return true;
             }
-            if let Some(origin) = web.launcher_origin.lock().unwrap().as_ref() {
-                if url.origin().ascii_serialization() == *origin {
-                    return true;
-                }
+            if web.launcher.lock().unwrap().as_ref().map(url_key) == Some(url_key(url)) {
+                return true;
             }
-            // 启动页首次加载前 launcher_origin 尚未写入：允许 tauri 协议及 dev localhost:1420
+            // 启动页首次加载前 launcher 尚未写入：允许 tauri 协议及 dev localhost:1420
             matches!(url.scheme(), "tauri" | "about")
                 || (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"))
-                || (cfg!(debug_assertions) && url.scheme() == "http" && matches!(url.host_str(), Some("localhost") | Some("127.0.0.1")) && url.port() == Some(1420))
         })
         .build();
     let app = tauri::Builder::default()

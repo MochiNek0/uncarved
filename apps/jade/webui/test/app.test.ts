@@ -111,7 +111,7 @@ async function setup(script: Step[], childScript: Step[] = []) {
   await writeFile(path.join(home, "config.json"), JSON.stringify({ "jade/prompts": { claudeInstructions: false } }));
   const dir = path.join(home, "plugins", "fake-model");
   await mkdir(dir, { recursive: true });
-  await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], optional: ["ui@1"], replaces: ["jade/models"] }));
+  await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], exposes: { "models@1": ["options", "choose", "setEffort", "services", "saveService", "deleteService", "listService"] }, optional: ["ui@1"], replaces: ["jade/models"] }));
   await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
   await writeFile(path.join(dir, "script.json"), JSON.stringify(script));
   await writeFile(path.join(dir, "child.json"), JSON.stringify(childScript));
@@ -552,8 +552,11 @@ test("the Plugins page lists every plugin via settings@1, changes settings and r
     expect(await rejected(app.serviceCall(ws, "settings@1", "set", ["jade/suggest", "nope", true]))).toContain("unknown setting nope");
     expect(await rejected(app.serviceCall(ws, "settings@1", "run", ["jade/suggest", "x"]))).toContain("no actions");
     await until(() => app.state.workspaces[ws]!.commands, "the commands");
+    // 窗口自己有界面的（WINDOW_HAS）从状态里去掉；插件页藏起来的（hiddenCommands）留在状态里，输入框的 / 列表按它筛
     const names = app.state.workspaces[ws]!.commands!.map((c) => c.name);
-    for (const n of ["suggest", "computer", "search", "plugins", "copy", "cost", "schedule"]) expect(names).not.toContain(n);
+    for (const n of ["copy", "cost"]) expect(names).not.toContain(n);
+    const shown = names.filter((n) => !slots.hiddenCommands().has(n));
+    for (const n of ["suggest", "computer", "search", "plugins", "schedule"]) expect(shown).not.toContain(n);
   } finally {
     app.shutdown();
     for (const d of disposers) d();

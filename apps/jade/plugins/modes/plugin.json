@@ -5,6 +5,7 @@
   "entry": "./index.ts",
   "client": "./client.js",
   "provides": ["modes@1"],
+  "exposes": {"modes@1": ["state", "set"]},
   "requires": ["approval@1"],
   "optional": ["keys@1", "commands@1", "prompts@1", "ui@1"]
 }

@@ -3,10 +3,11 @@
 // - /api/<方法>：原来由桌面版 Rust 提供的宿主能力（文件、图片、打开文件、加过的文件夹……），POST + JSON；
 // - /ws?cwd=<工作区>：一条 WebSocket 是一根管道，接到在那个工作区里起的 jade --desktop（协议见 desktop.md），逐行转发。
 //
-// 鉴权照 preview.rs：只听 127.0.0.1；只认 Host 是本服务的请求（DNS rebinding）；带 ?token= 打开时换成 Cookie，
-// 之后凭 Cookie；/ws 还要 Origin 是本服务；/api 只收 application/json（跨站表单发不了）。
-// Cookie 是 SameSite=Lax 不是 Strict：桌面版从自己的启动页（另一个 origin）打开带令牌的网址，这算跨站发起的导航，
-// 重定向回 / 时 Strict 的 Cookie 不带。Lax 只多放行跨站的顶层 GET 导航，那只是打开这一页，读不到它（frame-ancestors none）
+// 鉴权：只听 127.0.0.1；只认 Host 是本服务的请求（DNS rebinding）。令牌不放 Cookie：Cookie 只按主机隔离、不按端口，
+// 会被浏览器发给本机任何端口上的服务（例如克隆来的仓库起的 dev server）。页面从 ?token= 取出令牌存进 localStorage
+// （按 origin 隔离，含端口），之后 /api 带 Authorization: Bearer，/ws 用 WebSocket 子协议 "jade" 加 "bearer.<令牌>"
+// （浏览器的 WebSocket 设不了请求头）。/ws、/api 还要 Origin 是本服务；/api 只收 application/json。
+// 静态文件（界面、插件的 client.js）不要令牌，里面没有用户的数据；Cross-Origin-Resource-Policy 不许别的网站把它们当脚本、图片加载
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
@@ -18,7 +19,6 @@ import type { WebSocket } from "ws";
 import { isUnsafeHostPath, listDir, openFile, readImage, readText } from "./files.ts";
 import { WebSocketServer } from "./vendor.ts";
 
-const COOKIE = "jade_web";
 /** /api 的请求体最大这么大 */
 const MAX_BODY = 1024 * 1024;
 /** 子进程的 stderr 留最后这么多行，退出时交给界面 */
@@ -98,10 +98,17 @@ export const fileApi: Api = {
   openFile: (p) => openFile(str(p.cwd, "cwd"), str(p.path, "path")),
 };
 
-function cookieOf(req: IncomingMessage, name: string): string | undefined {
-  for (const part of (req.headers.cookie ?? "").split(";")) {
-    const [k, ...v] = part.trim().split("=");
-    if (k === name) return v.join("=");
+/** Authorization: Bearer <令牌> */
+function bearerOf(req: IncomingMessage): string | undefined {
+  const m = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "");
+  return m?.[1];
+}
+
+/** WebSocket 子协议里的 bearer.<令牌>（页面同时给 "jade"，服务回 "jade"） */
+function wsTokenOf(req: IncomingMessage): string | undefined {
+  for (const p of (req.headers["sec-websocket-protocol"] ?? "").split(",")) {
+    const t = p.trim();
+    if (t.startsWith("bearer.")) return t.slice("bearer.".length);
   }
   return undefined;
 }
@@ -122,6 +129,7 @@ function securityHeaders(res: ServerResponse, port: number, shell: boolean): voi
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
   res.setHeader(
     "Content-Security-Policy",
     [
@@ -293,12 +301,10 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   const children = new Set<ChildProcessWithoutNullStreams>();
   const shell = o.shell === true;
   let port = 0;
-  let cookieName = COOKIE;
   let hosts = new Set<string>();
   let allowedOrigins = new Set<string>();
   const initPort = (p: number) => {
     port = p;
-    cookieName = `${COOKIE}_${port}`;
     hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, ...(port === 80 ? ["127.0.0.1", "localhost"] : [])]);
     allowedOrigins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`, ...(port === 80 ? ["http://127.0.0.1", "http://localhost"] : [])]);
   };
@@ -326,7 +332,6 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     ...o.api,
   };
 
-  const authed = (req: IncomingMessage) => same(cookieOf(req, cookieName), token);
 
   async function servePluginClient(res: ServerResponse, pathname: string): Promise<void> {
     const entry = pluginByUrl.get(pathname);
@@ -374,16 +379,14 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     } catch {
       return send(res, 400, "bad request");
     }
+    // 带错令牌打开时直接说（页面自己从网址取令牌；对的就照常给页面）
     const given = url.searchParams.get("token");
-    if (req.method === "GET" && url.pathname === "/" && given !== null) {
-      if (!same(given, token)) return send(res, 403, "wrong token: open the address that jade --web printed");
-      res.writeHead(302, { "Set-Cookie": `${cookieName}=${token}; HttpOnly; SameSite=Lax; Path=/`, Location: "/", "Cache-Control": "no-store" });
-      res.end();
-      return;
+    if (req.method === "GET" && url.pathname === "/" && given !== null && !same(given, token)) {
+      return send(res, 403, "wrong token: open the address that jade --web printed");
     }
-    if (!authed(req)) return send(res, 401, "open the address that jade --web printed");
 
     if (url.pathname.startsWith("/api/")) {
+      if (!same(bearerOf(req), token)) return send(res, 401, "open the address that jade --web printed");
       if (req.method !== "POST") return send(res, 405, "POST only");
       const origin = req.headers.origin;
       if (origin !== undefined && !allowedOrigins.has(origin.toLowerCase())) return send(res, 403, "wrong origin");
@@ -430,7 +433,8 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   });
 
   let closing = false;
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
+  // 子协议回 "jade"：页面给了子协议，服务一个不选的话浏览器会断开（令牌那一项不回，免得回显进响应头）
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024, handleProtocols: (protocols: Set<string>) => (protocols.has("jade") ? "jade" : false) });
   wss.on("error", () => {});
   server.on("upgrade", (req, socket, head) => {
     socket.on("error", () => {});
@@ -442,7 +446,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       if (!hosts.has((req.headers.host ?? "").toLowerCase())) return reject("403 Forbidden");
       const origin = req.headers.origin;
       if (!origin || !allowedOrigins.has(origin.toLowerCase())) return reject("403 Forbidden");
-      if (!authed(req)) return reject("401 Unauthorized");
+      if (!same(wsTokenOf(req), token)) return reject("401 Unauthorized");
       const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
       const cwd = url.searchParams.get("cwd");
       if (url.pathname !== "/ws" || !cwd || !path.isAbsolute(cwd) || isUnsafeHostPath(cwd)) return reject("400 Bad Request");

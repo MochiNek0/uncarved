@@ -22,6 +22,11 @@ export interface Manifest {
   runtime?: { command: string; args?: string[] };
   /** 浏览器里跑的 ES 模块（相对插件目录），由 jade/webui 加载（web.md 第 6 节）；项目层插件不加载 */
   client?: string;
+  /**
+   * 浏览器一侧（插件自己的 client、宿主界面）经 plugin/call / jade@1.call 能调用的方法，按服务列出：
+   * { "models@1": ["options", "choose"] }。服务必须在 provides 里；没列出的方法一律拒绝（web.md 6.3）
+   */
+  exposes?: Record<string, string[]>;
   /** 提供的服务，形如 "commands@1" */
   provides?: string[];
   /** 必需的服务：缺任何一项就不激活 */
@@ -419,7 +424,9 @@ export interface Jade {
   services(): { service: string; provider: string }[];
   /**
    * 经膜调用一个插件自己提供的服务（web.md 6.3 的 `plugin/call`）。
-   * 只放行 `plugin` 自己提供（`provides`）且非项目层的服务，核心服务不放行，项目层调用方不放行
+   * 只允许前端插件（带 `client`、非项目层）调用；只放行 `plugin` 自己提供（`provides`）且非项目层的服务，
+   * `shell@1`/`approval@1`/`frontend@1`/`ui@1`/`provider@1` 不放行；方法必须在目标插件清单的
+   * `exposes[service]` 白名单里，且是服务对象自身的函数属性（拒绝原型方法和 getter）
    */
   call?(plugin: string, service: string, method: string, args?: readonly unknown[]): Promise<unknown>;
 }

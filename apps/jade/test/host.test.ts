@@ -301,8 +301,8 @@ describe("jade@1 client & call", () => {
     const w = await world();
     await w.plugin(
       "bundled",
-      { id: "acme/svc", provides: ["svc@1"], client: "./client.js" },
-      `export default { process(ctx) { ctx.provide("svc@1", { echo: (x) => "hi:" + x, boom: () => { throw new Error("nope"); }, get trap() { return () => "nope"; } }); } };`,
+      { id: "acme/svc", provides: ["svc@1"], exposes: { "svc@1": ["echo", "boom", "trap"] }, client: "./client.js" },
+      `export default { process(ctx) { ctx.provide("svc@1", { echo: (x) => "hi:" + x, boom: () => { throw new Error("nope"); }, get trap() { return () => "nope"; }, hidden: () => "no" }); } };`,
     );
     await w.plugin(
       "bundled",
@@ -342,7 +342,8 @@ describe("jade@1 client & call", () => {
       // 冒充别的插件、调核心服务、调无 client 的插件、调 getter、或由非前端插件调用均被拒
       await expect(g.__jadeFront!.call("acme/other", "svc@1", "echo", ["x"])).rejects.toThrow("does not provide");
       await expect(g.__jadeFront!.call("jade", "jade@1", "plugins", [])).rejects.toThrow("cannot be called");
-      await expect(g.__jadeFront!.call("acme/internal", "internal@1", "secret", [])).rejects.toThrow("does not expose a web client");
+      await expect(g.__jadeFront!.call("acme/internal", "internal@1", "secret", [])).rejects.toThrow("does not expose internal@1.secret");
+      await expect(g.__jadeFront!.call("acme/svc", "svc@1", "hidden", [])).rejects.toThrow("does not expose svc@1.hidden");
       await expect(g.__jadeFront!.call("acme/svc", "svc@1", "trap", [])).rejects.toThrow("has no method");
       await expect(g.__jadePlain!.call("acme/svc", "svc@1", "echo", ["x"])).rejects.toThrow("only frontend plugins");
     } finally {

@@ -81,11 +81,12 @@ pub fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Result<(),
         crate::stop_jades(&app);
     }
     if let Err(e) = update.install(&bytes) {
-        // 安装失败别丢掉已经验签的包，用户可以直接重试；Windows 上 jade --web 已被停掉，复位 stopping 标志便于前端或用户重启
+        // 安装失败别丢掉已经验签的包，用户可以直接重试；Windows 上 jade --web 已被停掉：回到启动页说原因，从那里重新启动
         *pending.0.lock().unwrap() = Some((update, bytes));
+        let why = format!("cannot install desktop {version}: {e}");
         #[cfg(windows)]
-        app.state::<crate::Web>().stopping.store(false, std::sync::atomic::Ordering::SeqCst);
-        return Err(format!("cannot install desktop {version}: {e}"));
+        crate::recover_after_failed_update(&app, &why);
+        return Err(why);
     }
     #[cfg(not(windows))]
     {

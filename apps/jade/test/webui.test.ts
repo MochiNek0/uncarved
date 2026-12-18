@@ -40,6 +40,9 @@ describe("files", () => {
     expect((await readText(root, "..env")).text).toBe("ok");
     // UNC 路径一律拒绝
     await expect(resolve(root, "\\\\attacker.example\\share\\x")).rejects.toThrow("unsupported path");
+    // 混用斜杠的写法 Windows 也当 UNC
+    await expect(resolve(root, "/\\attacker.example\\share\\x")).rejects.toThrow("unsupported path");
+    await expect(resolve(root, "\\/attacker.example/share/x")).rejects.toThrow("unsupported path");
     await expect(resolve(root, "//attacker.example/share/x")).rejects.toThrow("unsupported path");
   });
 
@@ -100,7 +103,10 @@ process.stdin.on("data", (d) => {
 });
 process.stdin.on("end", () => process.exit(0));`;
 
-async function start(): Promise<{ server: WebServer; base: string; cookie: string; cwd: string }> {
+/** 网址里的令牌，换成 /api 的请求头 */
+const authOf = (server: WebServer) => ({ Authorization: `Bearer ${new URL(server.url).searchParams.get("token")}` });
+
+async function start(): Promise<{ server: WebServer; base: string; auth: Record<string, string>; token: string; cwd: string }> {
   const ui = await dir();
   await writeFile(path.join(ui, "web.html"), "<!doctype html><p>jade</p>");
   const script = path.join(ui, "echo.cjs");
@@ -108,39 +114,39 @@ async function start(): Promise<{ server: WebServer; base: string; cookie: strin
   const server = await startWebServer({ ui, port: 0, api: { ...fileApi, hello: (p) => ({ hi: p.name }) }, jade: { command: process.execPath, args: [script] } });
   servers.push(server);
   const base = `http://127.0.0.1:${server.port}`;
-  const res = await fetch(server.url, { redirect: "manual" });
-  expect(res.status).toBe(302);
-  const cookie = res.headers.get("set-cookie")!.split(";")[0]!;
-  return { server, base, cookie, cwd: await dir() };
+  const token = new URL(server.url).searchParams.get("token")!;
+  return { server, base, auth: authOf(server), token, cwd: await dir() };
 }
 
 const post = (base: string, method: string, body: unknown, headers: Record<string, string>) =>
   fetch(`${base}/api/${method}`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
 
 describe("server", () => {
-  test("needs the token, then the cookie; only JSON posts reach the api", async () => {
-    const { server, base, cookie } = await start();
-    expect((await fetch(`${base}/`)).status).toBe(401);
+  test("the page is open, the api needs the bearer token, no cookie is set; only JSON posts reach the api", async () => {
+    const { server, base, auth, token } = await start();
     expect((await fetch(`${base}/?token=nope`, { redirect: "manual" })).status).toBe(403);
     expect(server.url).toContain("token=");
-    const page = await fetch(`${base}/`, { headers: { Cookie: cookie } });
+    const opened = await fetch(server.url, { redirect: "manual" });
+    expect(opened.status).toBe(200);
+    expect(opened.headers.get("set-cookie")).toBeNull();
+    const page = await fetch(`${base}/`);
     expect(page.status).toBe(200);
     expect(page.headers.get("content-security-policy")).toContain("script-src 'self'");
+    expect(page.headers.get("cross-origin-resource-policy")).toBe("same-origin");
     expect(await page.text()).toContain("jade");
-    expect(await (await post(base, "hello", { name: "x" }, { Cookie: cookie })).json()).toEqual({ result: { hi: "x" } });
+    expect((await post(base, "hello", {}, { Authorization: `Bearer ${token}x` })).status).toBe(401);
+    expect(await (await post(base, "hello", { name: "x" }, auth)).json()).toEqual({ result: { hi: "x" } });
     expect((await post(base, "hello", {}, {})).status).toBe(401);
-    expect((await post(base, "nothing", {}, { Cookie: cookie })).status).toBe(404);
-    const form = await fetch(`${base}/api/hello`, { method: "POST", headers: { Cookie: cookie, "Content-Type": "application/x-www-form-urlencoded" }, body: "a=1" });
+    expect((await post(base, "nothing", {}, auth)).status).toBe(404);
+    const form = await fetch(`${base}/api/hello`, { method: "POST", headers: { ...auth, "Content-Type": "application/x-www-form-urlencoded" }, body: "a=1" });
     expect(form.status).toBe(415);
     // 跨站 Origin 被拒绝
-    const badOrigin = await post(base, "hello", {}, { Cookie: cookie, Origin: "http://evil.example" });
+    const badOrigin = await post(base, "hello", {}, { ...auth, Origin: "http://evil.example" });
     expect(badOrigin.status).toBe(403);
     // 非 ASCII 的 32 字符 token 不触发 RangeError 500
     expect((await fetch(`${base}/?token=${encodeURIComponent("中".repeat(32))}`, { redirect: "manual" })).status).toBe(403);
-    // Cookie 带端口号，避免多实例冲突
-    expect(cookie.startsWith(`jade_web_${server.port}=`)).toBe(true);
     // 方法出错：回 error，不是 500
-    expect(await (await post(base, "readText", { cwd: os.tmpdir(), path: "../x" }, { Cookie: cookie })).json()).toHaveProperty("error");
+    expect(await (await post(base, "readText", { cwd: os.tmpdir(), path: "../x" }, auth)).json()).toHaveProperty("error");
   });
 
   test("shell mode tightens CSP img-src and static files reject bad encoding / traversal cache bypass", async () => {
@@ -149,14 +155,12 @@ describe("server", () => {
     const server = await startWebServer({ ui, port: 0, shell: true, api: fileApi, jade: { command: process.execPath, args: [] } });
     servers.push(server);
     const base = `http://127.0.0.1:${server.port}`;
-    const auth = await fetch(server.url, { redirect: "manual" });
-    const cookie = auth.headers.get("set-cookie")!.split(";")[0]!;
-    const page = await fetch(`${base}/`, { headers: { Cookie: cookie } });
+    const page = await fetch(`${base}/`);
     const csp = page.headers.get("content-security-policy")!;
     expect(csp).toContain("img-src 'self' data: blob:;");
     expect(csp).not.toContain("img-src 'self' data: blob: https:");
-    expect((await fetch(`${base}/%ZZ`, { headers: { Cookie: cookie } })).status).toBe(400);
-    const normalized = await fetch(`${base}/assets/%2e%2e/web.html`, { headers: { Cookie: cookie } });
+    expect((await fetch(`${base}/%ZZ`)).status).toBe(400);
+    const normalized = await fetch(`${base}/assets/%2e%2e/web.html`);
     expect(normalized.status).toBe(200);
     expect(normalized.headers.get("cache-control")).toBe("no-store");
   });
@@ -173,33 +177,36 @@ describe("server", () => {
   });
 
   test("static files do not leave the ui folder", async () => {
-    const { base, cookie } = await start();
-    expect((await fetch(`${base}/%2e%2e%2f%2e%2e%2fetc%2fpasswd`, { headers: { Cookie: cookie } })).status).toBe(404);
-    expect((await fetch(`${base}/echo.cjs`, { headers: { Cookie: cookie } })).status).toBe(200);
+    const { base } = await start();
+    expect((await fetch(`${base}/%2e%2e%2f%2e%2e%2fetc%2fpasswd`)).status).toBe(404);
+    expect((await fetch(`${base}/echo.cjs`)).status).toBe(200);
   });
 
-  const connect = (url: string, headers: Record<string, string>) =>
+  const connect = (url: string, headers: Record<string, string>, protocols: string[] = []) =>
     new Promise<WebSocket | string>((done) => {
-      const ws = new WebSocket(url, { headers });
+      const ws = new WebSocket(url, protocols, { headers });
       ws.on("open", () => done(ws));
       ws.on("error", (e) => done(e.message));
     });
 
-  test("/ws wants the cookie, this origin and a folder", async () => {
-    const { base, cookie, cwd } = await start();
+  test("/ws wants the token as a subprotocol, this origin and a folder", async () => {
+    const { base, token, cwd } = await start();
     const url = `${base.replace("http", "ws")}/ws?cwd=${encodeURIComponent(cwd)}`;
-    expect(await connect(url, { Cookie: cookie })).toBeString();
-    expect(await connect(url, { Cookie: cookie, Origin: "http://evil.example" })).toBeString();
+    const protocols = ["jade", `bearer.${token}`];
+    expect(await connect(url, {}, protocols)).toBeString();
+    expect(await connect(url, { Origin: "http://evil.example" }, protocols)).toBeString();
     expect(await connect(url, { Origin: base })).toBeString();
-    expect(await connect(`${base.replace("http", "ws")}/ws?cwd=relative`, { Cookie: cookie, Origin: base })).toBeString();
-    const ws = await connect(url, { Cookie: cookie, Origin: base });
+    expect(await connect(url, { Origin: base }, ["jade", "bearer.nope"])).toBeString();
+    expect(await connect(`${base.replace("http", "ws")}/ws?cwd=relative`, { Origin: base }, protocols)).toBeString();
+    const ws = await connect(url, { Origin: base }, protocols);
     expect(ws).toBeInstanceOf(WebSocket);
+    expect((ws as WebSocket).protocol).toBe("jade");
     (ws as WebSocket).close();
   });
 
   test("a pipe carries lines both ways and reports the exit with the last stderr lines", async () => {
-    const { base, cookie, cwd } = await start();
-    const ws = (await connect(`${base.replace("http", "ws")}/ws?cwd=${encodeURIComponent(cwd)}`, { Cookie: cookie, Origin: base })) as WebSocket;
+    const { base, token, cwd } = await start();
+    const ws = (await connect(`${base.replace("http", "ws")}/ws?cwd=${encodeURIComponent(cwd)}`, { Origin: base }, ["jade", `bearer.${token}`])) as WebSocket;
     const got: string[] = [];
     // 等退出这一条，不等 close：Bun 自带的 ws 客户端收到服务端的关闭后不发 close 事件
     let exited!: () => void;
@@ -250,24 +257,23 @@ describe("server", () => {
     });
     servers.push(server);
     const base = `http://127.0.0.1:${server.port}`;
-    const auth = await fetch(server.url, { redirect: "manual" });
-    const cookie = auth.headers.get("set-cookie")!.split(";")[0]!;
+    const auth = authOf(server);
 
-    const listed = (await (await post(base, "plugins", {}, { Cookie: cookie })).json()) as { result: { id: string; layer: string; url: string; replaces?: string[] }[] };
+    const listed = (await (await post(base, "plugins", {}, auth)).json()) as { result: { id: string; layer: string; url: string; replaces?: string[] }[] };
     expect(listed.result).toEqual([
       { id: "jade/schedule", layer: "bundled", url: "/plugins/jade/schedule/client.js" },
       { id: "acme/custom", layer: "user", url: "/plugins/acme/custom/client.js", replaces: ["jade/schedule"] },
     ]);
 
-    // 鉴权后可以取 client.js，但拿不到插件目录里别的文件，也拿不到项目层插件
-    expect((await fetch(`${base}/plugins/jade/schedule/client.js`)).status).toBe(401);
-    const js = await fetch(`${base}/plugins/jade/schedule/client.js`, { headers: { Cookie: cookie } });
+    // client.js 不要令牌（不是用户的数据），但拿不到插件目录里别的文件，也拿不到项目层插件；别的网站不能当脚本加载它
+    const js = await fetch(`${base}/plugins/jade/schedule/client.js`);
     expect(js.status).toBe(200);
     expect(js.headers.get("content-type")).toContain("text/javascript");
+    expect(js.headers.get("cross-origin-resource-policy")).toBe("same-origin");
     expect(await js.text()).toContain("export default");
-    expect((await fetch(`${base}/plugins/acme/custom/client.js`, { headers: { Cookie: cookie } })).status).toBe(200);
-    expect((await fetch(`${base}/plugins/jade/schedule/secret.ts`, { headers: { Cookie: cookie } })).status).toBe(404);
-    expect((await fetch(`${base}/plugins/repo/evil/client.js`, { headers: { Cookie: cookie } })).status).toBe(404);
-    expect((await fetch(`${base}/plugins/acme/escape/client.js`, { headers: { Cookie: cookie } })).status).toBe(404);
+    expect((await fetch(`${base}/plugins/acme/custom/client.js`)).status).toBe(200);
+    expect((await fetch(`${base}/plugins/jade/schedule/secret.ts`)).status).toBe(404);
+    expect((await fetch(`${base}/plugins/repo/evil/client.js`)).status).toBe(404);
+    expect((await fetch(`${base}/plugins/acme/escape/client.js`)).status).toBe(404);
   });
 });

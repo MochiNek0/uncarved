@@ -479,6 +479,11 @@ function renderModelPicker(
   const drawPop = () => {
     if (!popContainer) return;
     const m = msg(ctx.locale);
+    // 模型那一层重画时（异步 load() 回来、订阅到变化）留着正在输入的搜索框：先取出来再清空容器，再原样放回去
+    const existingInput = pane === "model" ? popContainer.querySelector<HTMLInputElement>(".menu-search input") : null;
+    const keepFocus = existingInput !== null && document.activeElement === existingInput;
+    const selStart = existingInput?.selectionStart ?? null;
+    const selEnd = existingInput?.selectionEnd ?? null;
     popContainer.textContent = "";
 
     if (failed) {
@@ -530,18 +535,6 @@ function renderModelPicker(
     }
 
     if (pane === "model") {
-      // 保留正在输入的搜索框，避免异步 load() 返回时重建整棵弹窗抢走焦点
-      const existingInput = popContainer.querySelector<HTMLInputElement>(".menu-search input");
-      const keepFocus = existingInput && document.activeElement === existingInput;
-      const selStart = existingInput?.selectionStart ?? null;
-      const selEnd = existingInput?.selectionEnd ?? null;
-
-      popContainer.textContent = "";
-      if (failed) {
-        const retry = h("button", { className: "link", text: m.retry });
-        retry.addEventListener("click", load);
-        popContainer.append(h("div", { className: "menu-note t-error" }, `${failed} `, retry));
-      }
 
       if (options?.current) {
         const back = h("button", { className: "menu-item back" }, ctx.icon("left", { size: 14 }), " ", h("span", { text: m.model }));

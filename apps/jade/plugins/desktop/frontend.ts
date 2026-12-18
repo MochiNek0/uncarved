@@ -968,13 +968,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const service = str(p, "service");
         const fn = str(p, "method");
         if (p.args !== undefined && !Array.isArray(p.args)) throw new RpcFailure(BAD_PARAMS, '"args" must be an array');
-        // 禁止经 plugin/call 调内置服务的进程内非 RPC 方法（回调订阅、直接发模型请求、注册设置面板等）
-        const deniedByService: Record<string, Set<string>> = {
-          "models@1": new Set(["complete", "subscribe", "price", "describe", "list"]),
-          "modes@1": new Set(["subscribe"]),
-          "settings@1": new Set(["register", "list"]),
-        };
-        if (deniedByService[service]?.has(fn)) throw new RpcFailure(NOT_FOUND, `${service}.${fn} is not callable via plugin/call`);
+        // 哪些方法能调由目标插件 plugin.json 的 exposes 决定，宿主（jade@1.call）检查
         const args = (p.args as unknown[] | undefined) ?? [];
         try {
           const result = await services.jade.call(plugin, service, fn, args);

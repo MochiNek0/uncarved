@@ -172,7 +172,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
-| `plugin/call` | `{ plugin, service, method, args? }` | `{ result? }` | 插件的浏览器一半调用自己提供的服务（[web.md](./web.md) 6.3）：经 `jade@1.call` 过膜调用，只放行 `plugin` 自己提供且非项目层的服务，核心服务和原型方法不放行（不存在/不放行 `-32601`，插件服务抛错 1007）。`initialize` 的 `services.pluginCall`。定时任务页已改为 `jade/schedule` 的 `client` 经此调用 `schedule@1`，原 `schedule/*` 删去 |
+| `plugin/call` | `{ plugin, service, method, args? }` | `{ result? }` | 插件的浏览器一半调用自己提供的服务（[web.md](./web.md) 6.3）：经 `jade@1.call` 过膜调用，只允许前端插件（带 `client`、非项目层），只放行 `plugin` 自己提供且非项目层的服务，`shell@1`/`approval@1`/`frontend@1`/`ui@1`/`provider@1` 不放行；方法必须在 `plugin.json` 的 `exposes[service]` 白名单里，原型方法和 getter 不放行（不存在/不放行 `-32601`，插件服务抛错 1007，返回值要能 JSON 序列化）。`initialize` 的 `services.pluginCall`。定时任务页已改为 `jade/schedule` 的 `client` 经此调用 `schedule@1`，原 `schedule/*` 删去 |
 
 模型和模式都是整个进程（工作区）共用的配置（`modes@1` 按进程记在 `approval@1` 上，通知不带 `session`）。
 

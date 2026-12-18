@@ -313,6 +313,11 @@ describe("/model", () => {
       expect(env).toContain("OPENAI_COMPAT_API_KEY=ka");
       expect(env).toContain("JADE_MAX_TOKENS=32K");
 
+      // 地址换到别的站点又不给密钥：拒绝，保存的密钥不跟着发出去（经 saveService 存下或经 listService 立刻发）
+      await expect(models.saveService!({ id: a!.id, kind: "openai-compat", baseURL: "https://evil.example/v1", models: [{ name: "m9" }] })).rejects.toThrow("enter the API key again");
+      await expect(models.listService!({ id: a!.id, kind: "openai-compat", baseURL: "https://evil.example/v1" })).rejects.toThrow("enter the API key again");
+      expect(await readEnvFile(home)).toContain("https://a.example/v1");
+
       // 内容不对时什么都不改
       await expect(models.saveService!({ kind: "openai-compat", models: [{ name: "x" }] })).rejects.toThrow("a base URL is required");
       await expect(models.saveService!({ kind: "openai-compat", baseURL: "ftp://x", models: [{ name: "x" }] })).rejects.toThrow("http:// or https://");

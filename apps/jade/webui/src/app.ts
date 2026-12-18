@@ -443,12 +443,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     ]);
     // 连接已被替换（重连、重启）：旧连接的慢响应不覆盖新的
     if (conns.get(ws) !== c) return;
-    const hidden = slots.hiddenCommands();
     update((a) => {
       const w = a.workspaces[ws];
       if (!w) return;
-      // 保留初始过滤（供状态检查与直接订阅方使用），Composer 里还会按 slots.hiddenCommands() 响应式再筛
-      w.commands = Array.isArray(commands) ? commands.filter((c) => !WINDOW_HAS.has(c.name) && !hidden.has(c.name)) : undefined;
+      // 插件页藏起来的命令（slots.hiddenCommands）不在这里删：Composer 按它响应式地筛，页面拿掉后命令就回来
+      w.commands = Array.isArray(commands) ? commands.filter((c) => !WINDOW_HAS.has(c.name)) : undefined;
       w.completions = completions;
       w.keys = keys?.map((k) => k.key.toLowerCase());
       w.modes = modes?.modes;

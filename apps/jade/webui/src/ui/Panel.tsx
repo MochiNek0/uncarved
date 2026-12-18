@@ -310,8 +310,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; width
                     <Match when={t.kind === "term" && t}>{(term) => <Terminal host={host()} cwd={termCwd(term())} shell={term().shell} shown={t.ws === ws() && active() === t.id} onExit={(x) => panel.setExited(t.id, x)} />}</Match>
                     <Match when={t.kind === "plugin" && slots.panel(t.panelId)}>
                       {(kind) => {
-                        const ctx = createWebContext(a, kind().plugin, t.ws);
-                        return <SlotMount class="slot-page" plugin={kind().plugin} key={`${t.id}:${kind().plugin}`} ctx={ctx} render={(el) => kind().render(el, ctx)} />;
+                        return <SlotMount class="slot-page" plugin={kind().plugin} key={`${t.id}:${kind().plugin}`} context={() => createWebContext(a, kind().plugin, t.ws)} render={(el, ctx) => kind().render(el, ctx)} />;
                       }}
                     </Match>
                   </Switch>

@@ -274,7 +274,11 @@ function create(html: boolean) {
     md.renderer.rules.image = (tokens, idx, options, env, self) => {
       const t = tokens[idx]!;
       const src = String(t.attrGet("src") ?? "");
-      if (/^https?:\/\//i.test(src)) {
+      // 只留不出本页的：data:、blob: 和相对路径（同源）。带别的 scheme 的（含 https:evil 这种不带 // 的）、
+      // 以两个斜杠或反斜杠开头的（省略协议，浏览器当成别的主机）都改成链接
+      const s = src.trim();
+      const remote = /^[\\/]{2}/.test(s) || (/^[a-z][a-z\d+.-]*:/i.test(s) && !/^(data|blob):/i.test(s));
+      if (remote) {
         const alt = t.content || src;
         return `<a href="${escapeHtml(src)}" target="_blank" rel="noreferrer">${escapeHtml(alt)}</a>`;
       }

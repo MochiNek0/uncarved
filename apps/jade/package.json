@@ -50,8 +50,8 @@
     "access": "public"
   },
   "scripts": {
-    "build:web": "vite build --config webui/vite.config.ts",
-    "build": "node ../../scripts/clean-dist.mjs && tsc -p tsconfig.build.json && bun run build:web && bun scripts/build-plugins.ts",
+    "build:web": "vite build --config webui/vite.config.ts && bun scripts/build-plugins.ts",
+    "build": "node ../../scripts/clean-dist.mjs && tsc -p tsconfig.build.json && bun run build:web",
     "prepublishOnly": "node ../../scripts/require-bun-publish.mjs && bun run build"
   },
   "dependencies": {

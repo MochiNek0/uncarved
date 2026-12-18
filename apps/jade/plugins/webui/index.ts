@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { stripVTControlCharacters } from "node:util";
+import { format, stripVTControlCharacters } from "node:util";
 import { fileURLToPath } from "node:url";
 import { definePlugin, type Frontend, type Jade, type PluginStatus, type UI } from "@uncarved/jade-api";
 import { readImage } from "./files.ts";
@@ -83,11 +83,13 @@ export default definePlugin({
           process.stdout.write(`${USAGE}\n`);
           return 0;
         }
-        // 非 TTY 时 stdout 专用于输出 {"url": ...} JSON，避免插件或依赖的 console.log 污染协议行
+        // 非 TTY 时 stdout 专用于输出 {"url": ...} JSON：之后插件或依赖经 console 打的都改到 stderr（壳把 stderr 记进日志）。
+        // 激活阶段（这之前）打到 stdout 的行壳会跳过，它一直读到网址那一行为止
         if (!process.stdout.isTTY) {
-          const toErr = (...a: unknown[]) => process.stderr.write(`${a.map(String).join(" ")}\n`);
+          const toErr = (...a: unknown[]) => void process.stderr.write(`${format(...a)}\n`);
           console.log = toErr;
           console.info = toErr;
+          console.debug = toErr;
         }
         const cfgPort = ctx.config.port;
         let port = typeof cfgPort === "number" && Number.isInteger(cfgPort) && cfgPort >= 0 && cfgPort <= 65535 ? cfgPort : 4747;

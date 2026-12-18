@@ -1093,8 +1093,11 @@ export function configurator(opts: ConfigureOptions): Configure {
     return s;
   };
 
-  /** 编辑的服务换成变量：密钥不给时沿用 old 的（protectKeyOrigin 为 true 时仅允许同源端点复用旧密钥，防止经 listService 把已保存密钥发往任意 baseURL） */
-  function editEnv(edit: Pick<ModelServiceEdit, "kind" | "baseURL" | "apiKey">, old: SavedService | undefined, protectKeyOrigin = false): Record<string, string> {
+  /**
+   * 编辑的服务换成变量：密钥不给时沿用 old 的，但只在端点没换到别处时（同协议、地址同源）。
+   * 否则一个页面或插件不给密钥、只改 baseURL，就能让保存的密钥发往任意地址（listService 立刻发，saveService 存下后下次请求发）
+   */
+  function editEnv(edit: Pick<ModelServiceEdit, "kind" | "baseURL" | "apiKey">, old: SavedService | undefined): Record<string, string> {
     if (!edit || typeof edit !== "object") throw new Error("service must be an object");
     const kind = edit.kind;
     if (typeof kind !== "string" || !isBuiltinKind(kind)) throw new Error(`the protocol must be one of ${PROVIDERS.map((p) => p.kind).join(", ")}`);
@@ -1110,8 +1113,8 @@ export function configurator(opts: ConfigureOptions): Configure {
       if (!ok) throw new Error(`the base URL must start with http:// or https://, got ${JSON.stringify(baseURL)}`);
     }
     const oldKind = old ? (providerKind(old.env) as ProviderKind) : undefined;
-    let oldKey = old && oldKind ? old.env[KEY_KEY[oldKind]] : undefined;
-    if (protectKeyOrigin && old && oldKind && edit.apiKey === undefined && oldKey) {
+    const oldKey = old && oldKind ? old.env[KEY_KEY[oldKind]] : undefined;
+    if (old && oldKind && edit.apiKey === undefined && oldKey) {
       const oldUrl = old.env[URL_KEY[oldKind]]?.trim() || undefined;
       const originOf = (u: string | undefined) => {
         if (!u) return undefined;
@@ -1122,7 +1125,7 @@ export function configurator(opts: ConfigureOptions): Configure {
         }
       };
       const sameEndpoint = oldUrl === undefined && baseURL === undefined ? oldKind === kind : originOf(oldUrl) !== undefined && originOf(oldUrl) === originOf(baseURL);
-      if (!sameEndpoint) oldKey = undefined;
+      if (!sameEndpoint) throw new Error("the service's address or protocol changed: enter the API key again");
     }
     const key = edit.apiKey === undefined ? oldKey : edit.apiKey.trim() || undefined;
     if (key && !/^[\x21-\x7e]+$/.test(key)) throw new Error("the API key can only have printable ASCII characters, without spaces");
@@ -1196,7 +1199,7 @@ export function configurator(opts: ConfigureOptions): Configure {
     if (!service || typeof service !== "object") throw new Error("service must be an object");
     if (service.id !== undefined && typeof service.id !== "string") throw new Error("id must be a string");
     const old = service.id === undefined ? undefined : await savedById(service.id);
-    const env = editEnv(service, old, true);
+    const env = editEnv(service, old);
     const { models, error } = await fetchModels(env, opts.fetch, opts.signal);
     if (error) throw new Error(`could not fetch the model list: ${error}`);
     return models;
