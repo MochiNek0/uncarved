@@ -1,8 +1,9 @@
 // jade --web 提供的这一页的入口（docs/design/web.md 4.5、第 5 节）：和以前的 main.tsx 一样起 createApp 和 Shell，
 // 管道是到 jade --web 的 WebSocket（/ws，那边起 jade --desktop），宿主能力是 /api/<方法>。
 // 两种地方打开它：
-// - 浏览器：系统的选文件夹对话框、拖进来的文件的路径、桌面版的更新、终端、HTML 预览都没有，或者换成简单的办法；
+// - 浏览器：系统的选文件夹对话框、拖进来的文件的路径、桌面版的更新、HTML 预览都没有，或者换成简单的办法；
 // - 桌面版的窗口（Rust 起的 jade --web，有 __TAURI_INTERNALS__）：这些经 Tauri 的命令做，Rust 只给这一页的端口放行那几个（lib.rs 的 WEB_PERMISSIONS）
+// 终端两边都走 jade --web 的 /api/shells 和 /ws/term（node-pty 在 jade 进程里，web.md 4.6），不经过壳
 // 先取令牌（它会把 ?token= 从地址栏去掉），再读 #carry=
 import { authHeaders, webToken, wsProtocols } from "./auth.ts";
 import { carriedFolders } from "./carry.ts";
@@ -15,7 +16,7 @@ import { render } from "solid-js/web";
 import { createApp, type Storage } from "./app.ts";
 import { messages } from "./i18n.ts";
 import type { Spawn } from "./jade.ts";
-import type { PanelHost } from "./panel.ts";
+import type { PanelHost, TermHandle } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { autoHideScrollbars } from "./scrollbars.ts";
 import { type ClientPluginDescriptor, loadClientPlugins } from "./slots.ts";
@@ -91,6 +92,77 @@ const wsSpawn: Spawn = (cwd, on) =>
     });
   });
 
+type TermMsg = { type: "ready" } | { type: "data"; data: string } | { type: "exit"; code: number | null } | { type: "error"; message?: string };
+
+/** 一个终端：/ws/term 的一条连接，一条 JSON 消息一行；服务端先说 ready（或 error），连接断了 shell 也结束 */
+function startWebTerm(
+  cwd: string,
+  shell: string,
+  size: { cols: number; rows: number },
+  on: { data: (d: string) => void; exit: (code: number | null) => void },
+): Promise<TermHandle> {
+  return new Promise((resolve, reject) => {
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const query = new URLSearchParams({ cwd, shell, cols: String(size.cols), rows: String(size.rows) });
+    const ws = new WebSocket(`${proto}://${location.host}/ws/term?${query}`, wsProtocols());
+    let state: "connecting" | "open" | "closed" = "connecting";
+    const closeWith = (error: string) => {
+      if (state !== "connecting") return;
+      state = "closed";
+      try {
+        ws.close();
+      } catch {}
+      reject(new Error(error));
+    };
+    const handle: TermHandle = {
+      write: (data) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "data", data }));
+      },
+      resize: (cols, rows) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "resize", cols, rows }));
+      },
+      close: () => {
+        try {
+          ws.close();
+        } catch {}
+      },
+    };
+    ws.onmessage = (e) => {
+      let msg: TermMsg;
+      try {
+        msg = JSON.parse(String(e.data)) as TermMsg;
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== "object" || state === "closed") return;
+      if (msg.type === "ready") {
+        if (state !== "connecting") return;
+        state = "open";
+        resolve(handle);
+      } else if (msg.type === "data") {
+        if (typeof msg.data === "string") on.data(msg.data);
+      } else if (msg.type === "exit") {
+        if (state !== "open") {
+          closeWith("the terminal exited before it started");
+          return;
+        }
+        state = "closed";
+        on.exit(typeof msg.code === "number" ? msg.code : null);
+      } else if (msg.type === "error") {
+        closeWith(msg.message || "the terminal could not start");
+      }
+    };
+    ws.onerror = () => closeWith("could not connect to jade --web");
+    ws.onclose = () => {
+      if (state === "closed") return;
+      const wasOpen = state === "open";
+      state = "closed";
+      if (wasOpen) on.exit(null);
+      else reject(new Error("the terminal connection closed"));
+    };
+  });
+}
+
 const MEDIA: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
 
 const panel: PanelHost = {
@@ -99,6 +171,8 @@ const panel: PanelHost = {
   async imageUrl(cwd, path) {
     return URL.createObjectURL(await api<Blob>("image", { cwd, path }));
   },
+  shells: () => api<{ id: string; label: string }[]>("shells"),
+  startTerm: (cwd, shell, size, on) => startWebTerm(cwd, shell, size, on),
   ...(inShell
     ? tauriPanel
     : {
@@ -106,9 +180,6 @@ const panel: PanelHost = {
         remoteImageUrl: async (url: string) => url,
         // HTML 预览要放在另一个 origin 上（web.md 4.4），浏览器里还没有
         previewUrl: () => Promise.reject(new Error("HTML preview is not available in the browser yet")),
-        // 终端要伪终端，jade 这一侧还没有：不列 shell，界面就不显示"新建终端"
-        shells: async () => [],
-        startTerm: () => Promise.reject(new Error("terminals are not available in the browser yet")),
       }),
 };
 

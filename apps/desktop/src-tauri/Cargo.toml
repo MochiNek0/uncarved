@@ -20,7 +20,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
 tauri-plugin-updater = "2"
-portable-pty = "0.9.0"
 # 右栏 Markdown 预览下载网上的图片（remote_image.rs）：和 tauri-plugin-updater 用的同一个 reqwest、rustls，安装包不变大
 reqwest = { version = "0.13", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }

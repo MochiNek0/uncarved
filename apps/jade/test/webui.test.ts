@@ -1,13 +1,16 @@
 // jade/webui（jade --web）：文件面板的路径规则、HTTP 服务的鉴权，和 /ws 管道（子进程换成回声脚本）。docs/design/web.md
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import WebSocket from "ws";
 import { inside, listDir, readText, resolve, revealOnly, sniffText } from "../plugins/webui/files.ts";
 import { childJadeArgs } from "../plugins/webui/index.ts";
 import { fileApi, startWebServer, type WebServer } from "../plugins/webui/server.ts";
+import { listShells, openTerminal } from "../plugins/webui/terminal.ts";
 
 let tmp: string[] = [];
 let servers: WebServer[] = [];
@@ -210,6 +213,76 @@ describe("server", () => {
     expect(ws).toBeInstanceOf(WebSocket);
     expect((ws as WebSocket).protocol).toBe("jade");
     (ws as WebSocket).close();
+  });
+
+  const termShells = listShells();
+  test.skipIf(termShells.length === 0)("/ws/term wants auth and reports an unknown shell", async () => {
+    const { base, token, cwd } = await start();
+    const wsBase = base.replace("http", "ws");
+    const protocols = ["jade", `bearer.${token}`];
+    const query = (shell: string, dir: string) => new URLSearchParams({ cwd: dir, shell, cols: "80", rows: "24" });
+    const badShell = `${wsBase}/ws/term?${query("no-such-shell", cwd)}`;
+    expect(await connect(`${wsBase}/ws/term?${query(termShells[0]!.id, "relative")}`, { Origin: base }, protocols)).toBeString();
+    expect(await connect(badShell, { Origin: "http://evil.example" }, protocols)).toBeString();
+    expect(await connect(badShell, { Origin: base }, ["jade", "bearer.nope"])).toBeString();
+    expect(await connect(`${wsBase}/ws/term?${new URLSearchParams({ cwd, shell: "x", cols: "0", rows: "24" })}`, { Origin: base }, protocols)).toBeString();
+
+    const ws = new WebSocket(badShell, protocols, { headers: { Origin: base } });
+    const msg = await new Promise<{ type: string; message?: string }>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("terminal handshake timed out")), 5000);
+      ws.on("error", (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+      ws.on("message", (raw) => {
+        clearTimeout(timer);
+        resolve(JSON.parse(String(raw)) as { type: string; message?: string });
+      });
+    });
+    expect(msg).toEqual({ type: "error", message: "no shell no-such-shell" });
+    await new Promise<void>((done) => {
+      if (ws.readyState === ws.CLOSED) done();
+      else ws.once("close", () => done());
+    });
+  });
+
+  test.skipIf(termShells.length === 0 || !Bun.which("node"))("node-pty terminals run a shell in the Node runtime that jade uses", () => {
+    // bun test 里的 node-pty 写端在 Windows 上会报 Socket is closed；jade --web 跑在 Node 下，这里用 node 起一遍终端模块
+    const mod = pathToFileURL(path.resolve(import.meta.dir, "../plugins/webui/terminal.ts")).href;
+    const script = `
+      import { openTerminal, listShells } from ${JSON.stringify(mod)};
+      const shell = listShells()[0];
+      let out = "";
+      let term;
+      const timer = setTimeout(() => { term?.close(); console.error("timed out: " + JSON.stringify(out.slice(-200))); process.exit(1); }, 10000);
+      const opened = openTerminal({ cwd: ${JSON.stringify(os.tmpdir())}, shell: shell.id, cols: 80, rows: 24 }, {
+        data: (d) => {
+          out += d;
+          if (out.includes("JADE_TERM_OK")) {
+            clearTimeout(timer);
+            term.resize(100, 30);
+            term.close();
+            console.log("ok");
+            setTimeout(() => process.exit(0), 100);
+          }
+        },
+        exit: () => {},
+      });
+      if (!opened.ok) { clearTimeout(timer); console.error(opened.error); process.exit(1); }
+      term = opened.term;
+      setTimeout(() => term.write("echo JADE_TERM_OK\\r\\n"), 150);
+    `;
+    const r = spawnSync("node", ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
+    expect(r.stderr).toBe("");
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("ok");
+  }, 20000);
+
+  test.skipIf(termShells.length === 0)("an unknown shell id is refused", () => {
+    expect(openTerminal({ cwd: os.tmpdir(), shell: "no-such-shell", cols: 80, rows: 24 }, { data() {}, exit() {} })).toEqual({
+      ok: false,
+      error: "no shell no-such-shell",
+    });
   });
 
   test("a pipe carries lines both ways and reports the exit with the last stderr lines", async () => {

@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { definePlugin, type Frontend, type Jade, type PluginStatus, type UI } from "@uncarved/jade-api";
 import { readImage } from "./files.ts";
 import { type ClientPlugin, fileApi, startWebServer } from "./server.ts";
+import { listShells } from "./terminal.ts";
 
 const USAGE = `usage: jade --web [--port <n>] [--no-open] [folder]
 
@@ -159,6 +160,7 @@ export default definePlugin({
           jade: { command: process.execPath, args: childJadeArgs(entry, safe === true) },
           api: {
             ...fileApi,
+            shells: () => listShells(),
             info: () => ({ home: homedir(), folder: folder ?? null, version: version ?? null }),
             folders: () => folders.read(),
             setFolders: async (p) => {

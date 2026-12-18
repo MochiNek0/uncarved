@@ -1,4 +1,4 @@
-// 右栏的终端 tab（外框在 Panel.tsx）：xterm.js 画，Rust 一侧的伪终端跑 shell（panel.rs）。
+// 右栏的终端 tab（外框在 Panel.tsx）：xterm.js 画，jade --web 里的伪终端（node-pty，plugins/webui/terminal.ts）跑 shell。
 // tab 不选中时只是藏起来，shell 照常跑；关掉 tab 才结束 shell。shell 退出后 tab 留着（调暗），看得到最后的输出，
 // 按回车在同一个文件夹用同一种 shell 再起一个。
 // 有选中的文字时 Ctrl+C 复制，没有时照常发给 shell（中断）；粘贴走浏览器的粘贴

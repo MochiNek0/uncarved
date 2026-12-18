@@ -2,7 +2,7 @@
 //
 // 这里只管：找 jade、装 jade（启动页：本地的 index.html），起一个 `jade --web`、读到它的网址、给那个端口一份窄的权限
 // （运行时加的 capability，只放行浏览器做不到的那几个命令），然后让窗口打开它。每个工作区的 `jade --desktop` 由 jade --web 起，
-// 文件面板、图片、"用默认程序打开"也在 jade 那边。窗口自己的标题栏按钮、选文件夹、拖进来的文件、桌面版的更新、终端、HTML 预览还在这里
+// 文件面板、图片、"用默认程序打开"、终端也在 jade 那边（终端走 node-pty，web.md 4.6）。窗口自己的标题栏按钮、选文件夹、拖进来的文件、桌面版的更新、HTML 预览还在这里
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -465,11 +465,6 @@ const WEB_PERMISSIONS: &[&str] = &[
     "allow-open-link",
     "allow-fetch-image",
     "allow-preview-root",
-    "allow-term-shells",
-    "allow-term-start",
-    "allow-term-write",
-    "allow-term-resize",
-    "allow-term-stop",
     "allow-update-pending",
     "allow-update-download",
     "allow-update-install",
@@ -631,7 +626,7 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
     *web.port.lock().unwrap() = Some(port);
     *web.url.lock().unwrap() = Some(url.clone());
 
-    // 退出：看进程本身。主动停止（关窗口、装更新）不导航；意外退出时清理 PTY 并回启动页说原因
+    // 退出：看进程本身。主动停止（关窗口、装更新）不导航；意外退出时回启动页说原因
     let app = app.clone();
     thread::spawn(move || {
         let map = app.state::<Procs>().map.clone();
@@ -657,7 +652,6 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
         if web.stopping.load(Ordering::SeqCst) {
             return;
         }
-        panel::stop_all(&app.state::<panel::Terms>());
         let why = format!("jade exited{}\n{}", code.map(|c| format!(" with code {c}")).unwrap_or_default(), tail_text(&tail));
         back_to_launcher(&app, &launcher, &why);
     });
@@ -949,7 +943,6 @@ pub fn run() {
         .manage(Procs::default())
         .manage(Web::default())
         .manage(update::Pending::default())
-        .manage(panel::Terms::default())
         .manage(preview::Preview::default())
         .setup(|app| {
             remote_image::purge_in_background(app.handle());
@@ -963,11 +956,6 @@ pub fn run() {
             open_link,
             remote_image::fetch_image,
             preview::preview_root,
-            panel::term_shells,
-            panel::term_start,
-            panel::term_write,
-            panel::term_resize,
-            panel::term_stop,
             update::update_download,
             update::update_pending,
             update::update_install
@@ -975,20 +963,16 @@ pub fn run() {
         // 窗口先不显示（tauri.conf.json 的 visible: false），页面加载完再显示：WebView 准备好之前不出现一块白的，
         // 一出现就是 index.html 里的启动画面
         .on_page_load(|webview, payload| match payload.event() {
-            // 刷新或切换页面时清理旧页面留下的 PTY 终端
-            PageLoadEvent::Started => {
-                panel::stop_all(&webview.app_handle().state::<panel::Terms>());
-            }
             PageLoadEvent::Finished => {
                 let _ = webview.window().show();
             }
+            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("error while building the jade desktop app");
     app.run(|app, event| {
         // 窗口关了：让每个 jade 关好它的会话再退出（会话之后还能恢复）；下载好的更新这时装
         if let RunEvent::Exit = event {
-            panel::stop_all(&app.state::<panel::Terms>());
             stop_jades(app);
             update::install_on_exit(&app.state::<update::Pending>());
         }

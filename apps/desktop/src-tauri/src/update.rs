@@ -73,11 +73,10 @@ pub fn update_pending(pending: State<'_, Pending>) -> Option<String> {
 pub fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Result<(), String> {
     let (update, bytes) = pending.0.lock().unwrap().take().ok_or("no update has been downloaded")?;
     let version = update.version.clone();
-    // Windows 上 install 启动安装包后直接 exit(0)，不经过 RunEvent::Exit：只能先让终端和 jade 关好会话
+    // Windows 上 install 启动安装包后直接 exit(0)，不经过 RunEvent::Exit：只能先让 jade 关好会话
     // 别的系统装好才停，装不上时 jade 照常在跑
     #[cfg(windows)]
     {
-        crate::panel::stop_all(&app.state::<crate::panel::Terms>());
         crate::stop_jades(&app);
     }
     if let Err(e) = update.install(&bytes) {
@@ -90,7 +89,6 @@ pub fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Result<(),
     }
     #[cfg(not(windows))]
     {
-        crate::panel::stop_all(&app.state::<crate::panel::Terms>());
         crate::stop_jades(&app);
     }
     app.restart()

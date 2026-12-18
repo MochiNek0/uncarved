@@ -1,7 +1,8 @@
 // jade --web 的 HTTP 服务（docs/design/web.md 第 4 节）：
 // - 静态文件：界面（SolidJS 的构建产物，ui/）；
 // - /api/<方法>：原来由桌面版 Rust 提供的宿主能力（文件、图片、打开文件、加过的文件夹……），POST + JSON；
-// - /ws?cwd=<工作区>：一条 WebSocket 是一根管道，接到在那个工作区里起的 jade --desktop（协议见 desktop.md），逐行转发。
+// - /ws?cwd=<工作区>：一条 WebSocket 是一根管道，接到在那个工作区里起的 jade --desktop（协议见 desktop.md），逐行转发；
+// - /ws/term?cwd=<工作区>&shell=<id>&cols=<列>&rows=<行>：一条 WebSocket 是一个终端（node-pty 起的伪终端，见 terminal.ts、web.md 4.6）。
 //
 // 鉴权：只听 127.0.0.1；只认 Host 是本服务的请求（DNS rebinding）。令牌不放 Cookie：Cookie 只按主机隔离、不按端口，
 // 会被浏览器发给本机任何端口上的服务（例如克隆来的仓库起的 dev server）。页面从 ?token= 取出令牌存进 localStorage
@@ -17,6 +18,7 @@ import type { AddressInfo, Socket } from "node:net";
 import path from "node:path";
 import type { WebSocket } from "ws";
 import { isUnsafeHostPath, listDir, openFile, readImage, readText } from "./files.ts";
+import { openTerminal, type TerminalHandle } from "./terminal.ts";
 import { WebSocketServer } from "./vendor.ts";
 
 /** /api 的请求体最大这么大 */
@@ -30,6 +32,8 @@ const STOP_MS = 3500;
 const KILL_MS = 1500;
 /** 单个 webui 进程最多同时挂起的 jade --desktop 子进程数 */
 const MAX_CHILDREN = 32;
+/** 单个 webui 进程最多同时开着的终端数 */
+const MAX_TERMINALS = 32;
 /** ws 发送缓冲区高水位：超过时暂停读子进程 stdout */
 const WS_HIGH_WATER = 4 * 1024 * 1024;
 const PLUGIN_ID_RE = /^[a-z0-9._-]+\/[a-z0-9._-]+$/i;
@@ -263,6 +267,80 @@ function pipe(ws: WebSocket, cwd: string, jade: WebServerOptions["jade"], childr
   ws.on("close", () => void stop(child));
 }
 
+/** 一个终端接在一条 WebSocket 上：服务端先说 ready（或 error），之后 data / exit 下行，data / resize 上行；连接断了就结束 shell */
+function pipeTerm(ws: WebSocket, o: { cwd: string; shell: string; cols: number; rows: number }, terms: Set<TerminalHandle>): void {
+  let gone = false;
+  let handle: TerminalHandle | undefined;
+  let pauseTimer: ReturnType<typeof setInterval> | undefined;
+  const send = (message: object) => {
+    if (!gone && ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
+  };
+  const cleanup = () => {
+    if (gone) return;
+    gone = true;
+    if (pauseTimer) {
+      clearInterval(pauseTimer);
+      pauseTimer = undefined;
+    }
+    if (handle) {
+      terms.delete(handle);
+      handle.close();
+    }
+  };
+  const opened = openTerminal(o, {
+    data: (data) => {
+      send({ type: "data", data });
+      if (handle && !pauseTimer && ws.readyState === ws.OPEN && ws.bufferedAmount > WS_HIGH_WATER) {
+        handle.pause();
+        pauseTimer = setInterval(() => {
+          if (ws.readyState !== ws.OPEN || ws.bufferedAmount < WS_HIGH_WATER / 2) {
+            if (pauseTimer) {
+              clearInterval(pauseTimer);
+              pauseTimer = undefined;
+            }
+            handle?.resume();
+          }
+        }, 50);
+        pauseTimer.unref?.();
+      }
+    },
+    exit: (code) => {
+      if (gone) return;
+      send({ type: "exit", code });
+      cleanup();
+      ws.close();
+    },
+  });
+  if (!opened.ok) {
+    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "error", message: opened.error }));
+    gone = true;
+    ws.close();
+    return;
+  }
+  handle = opened.term;
+  terms.add(handle);
+  send({ type: "ready" });
+  ws.on("message", (raw, binary) => {
+    if (binary || gone) return;
+    let msg: { type?: unknown; data?: unknown; cols?: unknown; rows?: unknown };
+    try {
+      msg = JSON.parse(raw.toString()) as typeof msg;
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "data" && typeof msg.data === "string") handle?.write(msg.data);
+    else if (msg.type === "resize" && typeof msg.cols === "number" && typeof msg.rows === "number" && Number.isFinite(msg.cols) && Number.isFinite(msg.rows)) {
+      handle?.resize(Math.round(msg.cols), Math.round(msg.rows));
+    }
+  });
+  ws.on("error", () => {
+    ws.terminate();
+    cleanup();
+  });
+  ws.on("close", cleanup);
+}
+
 function stop(child: ChildProcessWithoutNullStreams): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return Promise.resolve();
   return new Promise((done) => {
@@ -299,6 +377,7 @@ function stop(child: ChildProcessWithoutNullStreams): Promise<void> {
 export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   const token = randomBytes(16).toString("hex");
   const children = new Set<ChildProcessWithoutNullStreams>();
+  const terms = new Set<TerminalHandle>();
   const shell = o.shell === true;
   let port = 0;
   let hosts = new Set<string>();
@@ -448,20 +527,31 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       if (!origin || !allowedOrigins.has(origin.toLowerCase())) return reject("403 Forbidden");
       if (!same(wsTokenOf(req), token)) return reject("401 Unauthorized");
       const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
+      const isTerm = url.pathname === "/ws/term";
+      if (!isTerm && url.pathname !== "/ws") return reject("400 Bad Request");
       const cwd = url.searchParams.get("cwd");
-      if (url.pathname !== "/ws" || !cwd || !path.isAbsolute(cwd) || isUnsafeHostPath(cwd)) return reject("400 Bad Request");
-      if (children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
+      if (!cwd || !path.isAbsolute(cwd) || isUnsafeHostPath(cwd)) return reject("400 Bad Request");
+      let term: { shell: string; cols: number; rows: number } | undefined;
+      if (isTerm) {
+        const shellId = url.searchParams.get("shell") ?? "";
+        const cols = Number(url.searchParams.get("cols"));
+        const rows = Number(url.searchParams.get("rows"));
+        if (!shellId || shellId.length > 64 || !Number.isInteger(cols) || !Number.isInteger(rows) || cols < 1 || rows < 1) return reject("400 Bad Request");
+        if (terms.size >= MAX_TERMINALS) return reject("503 Service Unavailable");
+        term = { shell: shellId, cols, rows };
+      } else if (children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
       void stat(cwd).then(
         (s) => {
           if (closing || socket.destroyed) return reject("503 Service Unavailable");
-          if (children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
+          if (term ? terms.size >= MAX_TERMINALS : children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
           if (!s.isDirectory()) return reject("404 Not Found");
           wss.handleUpgrade(req, socket, head, (ws) => {
             if (closing) {
               ws.close(1001, "server closing");
               return;
             }
-            pipe(ws, cwd, o.jade, children);
+            if (term) pipeTerm(ws, { cwd, ...term }, terms);
+            else pipe(ws, cwd, o.jade, children);
           });
         },
         () => reject("404 Not Found"),
@@ -502,6 +592,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       if (closePromise) return closePromise;
       closing = true;
       closePromise = (async () => {
+        for (const t of terms) t.close();
         await Promise.all([...children].map(stop));
         for (const c of wss.clients) c.terminate();
         wss.close();
