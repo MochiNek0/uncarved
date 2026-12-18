@@ -936,8 +936,9 @@ pub fn run() {
             if web.launcher.lock().unwrap().as_ref().map(url_key) == Some(url_key(url)) {
                 return true;
             }
-            // 启动页首次加载前 launcher 尚未写入：允许 tauri 协议及 dev localhost:1420
-            matches!(url.scheme(), "tauri" | "about")
+            // 启动页首次加载前 launcher 尚未写入：只允许启动页自己的网址（tauri://localhost、http://tauri.localhost；开发时的 localhost:1420 已由上面的回环规则放行）
+            (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
+                || url.scheme() == "about"
                 || (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"))
         })
         .build();

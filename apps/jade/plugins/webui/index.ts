@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { format, stripVTControlCharacters } from "node:util";
+import { format, inspect, stripVTControlCharacters, type InspectOptions } from "node:util";
 import { fileURLToPath } from "node:url";
 import { definePlugin, type Frontend, type Jade, type PluginStatus, type UI } from "@uncarved/jade-api";
 import { readImage } from "./files.ts";
@@ -83,13 +83,21 @@ export default definePlugin({
           process.stdout.write(`${USAGE}\n`);
           return 0;
         }
-        // 非 TTY 时 stdout 专用于输出 {"url": ...} JSON：之后插件或依赖经 console 打的都改到 stderr（壳把 stderr 记进日志）。
-        // 激活阶段（这之前）打到 stdout 的行壳会跳过，它一直读到网址那一行为止
+        // 非 TTY 时 stdout 专用于输出 {"url": ...} JSON：之后插件或依赖经 console 打的、直接写 stdout 的都改到 stderr（壳把 stderr 记进日志），
+        // 自己的网址那一行用保存的原方法写。激活阶段（这之前）打到 stdout 的行壳会跳过，它一直读到网址那一行为止
+        const outWrite = process.stdout.write.bind(process.stdout);
         if (!process.stdout.isTTY) {
           const toErr = (...a: unknown[]) => void process.stderr.write(`${format(...a)}\n`);
           console.log = toErr;
           console.info = toErr;
           console.debug = toErr;
+          console.dir = (item?: unknown, options?: unknown) => void process.stderr.write(`${inspect(item, options as InspectOptions)}\n`);
+          console.table = toErr;
+          const errWrite = process.stderr.write.bind(process.stderr);
+          process.stdout.write = ((chunk: unknown, encoding?: unknown, cb?: unknown) =>
+            typeof encoding === "function"
+              ? errWrite(chunk as never, encoding as never)
+              : errWrite(chunk as never, encoding as never, cb as never)) as typeof process.stdout.write;
         }
         const cfgPort = ctx.config.port;
         let port = typeof cfgPort === "number" && Number.isInteger(cfgPort) && cfgPort >= 0 && cfgPort <= 65535 ? cfgPort : 4747;
@@ -159,8 +167,8 @@ export default definePlugin({
           },
         });
 
-        if (process.stdout.isTTY) process.stdout.write(`Jade is at ${server.url}\nPress Ctrl+C to stop.\n`);
-        else process.stdout.write(`${JSON.stringify({ url: server.url })}\n`);
+        if (process.stdout.isTTY) outWrite(`Jade is at ${server.url}\nPress Ctrl+C to stop.\n`);
+        else outWrite(`${JSON.stringify({ url: server.url })}\n`);
         if (open) openBrowser(server.url);
 
         await new Promise<void>((done) => {
