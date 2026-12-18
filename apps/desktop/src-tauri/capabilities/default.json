@@ -1,16 +1,20 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window: the app's own commands, the folder picker, and its own title bar (minimize, maximize, close, dragging), and hiding the window from screen capture",
+  "description": "The start page (the app's own index.html): find or install jade, start jade --web, open the Node.js download page, and the window's own title bar (minimize, maximize, close, dragging). The page jade --web serves gets its own, narrower capability at run time (lib.rs, WEB_PERMISSIONS)",
   "windows": ["main"],
   "permissions": [
-    "core:default",
-    "dialog:allow-open",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-is-maximized",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-internal-toggle-maximize",
     "core:window:allow-close",
     "core:window:allow-start-dragging",
-    "core:window:allow-set-content-protected"
+    "allow-jade-status",
+    "allow-jade-install",
+    "allow-web-start",
+    "allow-open-url"
   ]
 }

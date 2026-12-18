@@ -17,10 +17,9 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import type { Block, GateResult, LocalHookSpec, LogEvent } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
+import type { Compact } from "../compact/types.ts";
 
 const ID = "jade/repeats";
-/** jade/compact 记录压缩结果用的派生数据键（旧 jade 的约定）：记一次就说明历史被压缩过 */
-export const COMPACT_KEY = "jade/compact";
 
 /** 只打开一个文件或网址的命令：start "" x、start x、xdg-open x、open x、explorer x */
 const OPEN = /^\s*(?:start\s+""|start|xdg-open|open|explorer(?:\.exe)?)\s+(?:"([^"]+)"|'([^']+)'|([^\s"'&|;<>]+))\s*$/i;
@@ -56,7 +55,14 @@ function replacements(call: { name: string; input: unknown }): { old_string: str
 const hash = (content: Block[]) => createHash("sha1").update(JSON.stringify(content.map((b) => (b.kind === "text" ? b.text : b)))).digest("hex");
 
 /** 会话里的 hook：model.before 数回复次数，tool.gate 拒绝重复，tool.after 加提醒，event 在用户发消息、压缩后重新计 */
-export function repeatsHooks(opts: { cwd: string; id?: string; /** 执行命令的工具把命令放在哪个字段（ctx.session.tool 的 meta.shell） */ shell: (tool: string) => string | undefined }): LocalHookSpec[] {
+export function repeatsHooks(opts: {
+  cwd: string;
+  id?: string;
+  /** 执行命令的工具把命令放在哪个字段（ctx.session.tool 的 meta.shell） */
+  shell: (tool: string) => string | undefined;
+  /** 压缩插件（compact@1.derivedKey）记录压缩结果用的 derived 键；未提供时按通用命名约定识别 */
+  compactKey?: string;
+}): LocalHookSpec[] {
   const id = opts.id ?? ID;
   const cwd = opts.cwd;
   /** 模型调用的次数，每次调用模型前加一 */
@@ -176,7 +182,17 @@ export function repeatsHooks(opts: { cwd: string; id?: string; /** 执行命令�
       // 用户发了新消息，可能就是要再来一遍（"再打开看看"），之前的记录都不算了；
       // 压缩之后模型可能已经看不到之前的结果，重新执行不算重复
       fn: (e: LogEvent) => {
-        if (e.type === "derived.recorded" && (e as LogEvent<"derived.recorded">).data.key === COMPACT_KEY) version++;
+        if (
+          (e.type === "derived.recorded" &&
+            (() => {
+              const k = (e as LogEvent<"derived.recorded">).data.key;
+              return (opts.compactKey !== undefined && k === opts.compactKey) || k.endsWith("/compact");
+            })()) ||
+          e.type.endsWith("/compacted") ||
+          e.type.endsWith("/trimmed")
+        ) {
+          version++;
+        }
         if (e.type === "input.received" && (e as LogEvent<"input.received">).data.kind === "message") {
           version++;
           opened.clear();
@@ -190,6 +206,7 @@ export function repeatsHooks(opts: { cwd: string; id?: string; /** 执行命令�
 
 export default definePlugin({
   session(ctx) {
-    for (const h of repeatsHooks({ cwd: ctx.cwd, id: ctx.plugin, shell: (t) => ctx.session.tool(t)?.meta?.shell })) ctx.kernel.hook(h);
+    const compactKey = ctx.service<Compact>("compact@1")?.derivedKey;
+    for (const h of repeatsHooks({ cwd: ctx.cwd, id: ctx.plugin, shell: (t) => ctx.session.tool(t)?.meta?.shell, ...(compactKey ? { compactKey } : {}) })) ctx.kernel.hook(h);
   },
 });

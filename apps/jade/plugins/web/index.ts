@@ -7,10 +7,14 @@
 import path from "node:path";
 import { definePlugin, type ScopeContext, type Span, type UI } from "@uncarved/jade-api";
 import os from "node:os";
-import type { Commands, Pdf, Prompts, Renderers, SettingField, Settings } from "@uncarved/jade-api/services";
+import type { Commands } from "../commands/types.ts";
+import type { Pdf } from "../fs/types.ts";
+import type { Prompts } from "../prompts/types.ts";
+import type { Renderers } from "../renderers/types.ts";
+import type { SettingField, Settings } from "../settings/types.ts";
 import { envWithFile, updateEnvFile, type Env } from "./env.ts";
 import { webRenderers } from "./renderers.ts";
-import { parseOrder, parseResults, SEARCH_PROVIDERS, webTools } from "./web.ts";
+import { parseOrder, parseResults, SEARCH_PROVIDER_META } from "./providers.ts";
 
 // 带语义样式的文字（jade-api 的 Text）：怎么画由前端决定
 const dim = (text: string): Span => ({ text, style: "dim" });
@@ -49,13 +53,13 @@ export default definePlugin({
       description: "Search services web_search uses, tried in order (the next takes over when one fails); web_fetch falls back to them when a page cannot be fetched directly.",
       async fields() {
         const env = (keys ??= await envWithFile(envFile(ctx)));
-        const on = SEARCH_PROVIDERS.filter((p) => env[p.env]);
+        const on = SEARCH_PROVIDER_META.filter((p) => env[p.env]);
         const fields: SettingField[] = [
           on.length
             ? { kind: "note", text: `Web search is on with ${on.map((p) => label(p.name)).join(", ")}.`, tone: "ok" }
             : { kind: "note", text: "Web search is off: add an API key for one of the services below." },
         ];
-        for (const p of SEARCH_PROVIDERS) {
+        for (const p of SEARCH_PROVIDER_META) {
           fields.push({
             kind: "text",
             key: p.name,
@@ -71,7 +75,7 @@ export default definePlugin({
         return fields;
       },
       async set(key, value) {
-        const p = SEARCH_PROVIDERS.find((x) => x.name === key);
+        const p = SEARCH_PROVIDER_META.find((x) => x.name === key);
         if (!p || typeof value !== "string") throw new Error(`unknown setting ${key}`);
         if (process.env[p.env]) throw new Error(`${p.env} is set in your shell environment, which takes precedence over ${envFile(ctx)}; change or unset it there`);
         const file = envFile(ctx);
@@ -92,15 +96,15 @@ export default definePlugin({
       async run(_args, c) {
         const file = envFile(ctx);
         const env = (keys ??= await envWithFile(file));
-        const on = SEARCH_PROVIDERS.filter((p) => env[p.env]);
+        const on = SEARCH_PROVIDER_META.filter((p) => env[p.env]);
         const name = await c.ui.select(
           {
             title: on.length ? `Web search is on (${on.map((p) => p.name).join(", ")}; tried in order, the next one takes over on failure)` : "Web search is off",
-            options: SEARCH_PROVIDERS.map((p) => ({ label: `${p.name}${env[p.env] ? " ✓" : ""}`, value: p.name, hint: p.signup })),
+            options: SEARCH_PROVIDER_META.map((p) => ({ label: `${p.name}${env[p.env] ? " ✓" : ""}`, value: p.name, hint: p.signup })),
           },
           c.signal,
         );
-        const p = SEARCH_PROVIDERS.find((x) => x.name === name);
+        const p = SEARCH_PROVIDER_META.find((x) => x.name === name);
         if (!p) return;
         // shell 里的变量盖过文件：改文件只在这个会话里看起来生效，下一个会话又变回 shell 里的值
         if (process.env[p.env]) return `${p.env} is set in your shell environment, which takes precedence over ${file}; change or unset it there.`;
@@ -147,6 +151,7 @@ export default definePlugin({
     const id = ctx.session.id;
     const pdfDir = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(id) ? () => path.join(os.tmpdir(), "jade-scratch", id) : undefined;
     const pdf = ctx.service<Pdf>("pdf@1");
+    const { webTools } = await import("./web.ts");
     const web = webTools({ ...opts, env: () => keys ?? env, ...(pdfDir ? { pdfDir } : {}), ...(pdf ? { pdf } : {}) });
     for (const tool of web.tools) ctx.kernel.tool(tool);
 

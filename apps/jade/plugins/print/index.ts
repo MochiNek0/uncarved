@@ -4,7 +4,7 @@
 import { stripVTControlCharacters } from "node:util";
 import type { Block, LogEvent, RuntimeNotice, Usage } from "uncarved";
 import { definePlugin, type Frontend, type UI } from "@uncarved/jade-api";
-import type { SessionIndex } from "@uncarved/jade-api/services";
+import type { SessionIndex } from "../sessions/types.ts";
 
 const USAGE = `usage: jade -p <prompt> [--resume <session id> | --continue] [--json]
        echo <prompt> | jade -p

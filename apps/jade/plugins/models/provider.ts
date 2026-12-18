@@ -1,7 +1,7 @@
 // Provider：按环境变量选择，外面包一层重试（4.7：重试是包装 Provider 的事）。
 
 import { ProviderError, type ModelRequest, type ModelResponse, type Provider } from "uncarved";
-import type { FetchedModel } from "@uncarved/jade-api/services";
+import type { FetchedModel } from "./types.ts";
 import { parseTokens } from "./config.ts";
 
 /** 默认的重试等待：一次比一次久，最长 3 分钟 */

@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { CommandContext, Commands } from "@uncarved/jade-api/services";
+import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import type { UI } from "../src/index.ts";
 import type { Block, Message, RuntimeNotice } from "uncarved";
 import { CONTINUE_NOTE, describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";

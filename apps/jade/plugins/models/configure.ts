@@ -6,15 +6,17 @@
 //
 // 从旧 jade 的 ui/configure.ts 移植。省掉了旧 jade 的"插件提供的模型服务"（新的 jade 还没有这种服务）。
 
-import { createHash } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { hasProvider, parseTokens } from "./config.ts";
 import { contextWindow } from "./context.ts";
 import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, parseRulePrices, parseWhen, priceSummary, readPrice, symbol, type Currency, type ModelPrice, type PriceRule } from "./price.ts";
 import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, videoFromEnv, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
+import { describeService, groupOf, publicId, serviceId, type ModelRef } from "./ref.ts";
 import { MODEL_SETTINGS, readSavedServices, updateEnvFile, writeSavedServices, type Env, type SavedModel, type SavedService } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
-import type { FetchedModel, ModelGroup, ModelService, ModelServiceEdit } from "@uncarved/jade-api/services";
+import type { FetchedModel, ModelGroup, ModelService, ModelServiceEdit } from "./types.ts";
+
+export { groupOf, publicId, type ModelRef };
 
 export interface ConfigureOptions {
   envFile: string;
@@ -160,40 +162,6 @@ const blank = (env: Env, keys: string[]) => {
   for (const k of keys) if (k in env && env[k] === undefined) out[k] = "";
   return out;
 };
-
-/** 服务的类型、地址和密钥都相同的算同一个；配置无效时返回 undefined */
-function serviceId(env: Env): string | undefined {
-  try {
-    const i = providerInfo(env);
-    if (!isBuiltinKind(i.kind)) return undefined;
-    return `${i.kind}|${i.baseURL ?? ""}|${env[KEY_KEY[i.kind]] ?? ""}`;
-  } catch {
-    return undefined;
-  }
-}
-
-/** 设置页、会话记录里用的服务 id：类型、地址、密钥的散列，不带密钥本身 */
-export const publicId = (env: Env): string => createHash("sha256").update(serviceId(env) ?? "").digest("hex").slice(0, 12);
-
-/** 一个会话用的模型：服务（publicId）、当时服务的名字（找不到 id 时按名字找，例如换了密钥）、模型名 */
-export interface ModelRef {
-  service: string;
-  group: string;
-  model: string;
-}
-
-/** 选择列表里服务的说明：类型和地址的主机名 */
-function describeService(service: SavedService): string {
-  const i = providerInfo(service.env);
-  let host = i.baseURL ?? "";
-  try {
-    host = new URL(host).host;
-  } catch {}
-  return [i.kind, host].filter(Boolean).join(" · ");
-}
-
-/** 分组的标题：用户起的名字，否则类型和主机名 */
-export const groupOf = (s: SavedService) => s.name ?? describeService(s);
 
 const byName = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
 
@@ -1093,10 +1061,16 @@ export function configurator(opts: ConfigureOptions): Configure {
     return s;
   };
 
-  /** 编辑的服务换成变量：密钥不给时沿用 old 的（类型改了也带过去） */
+  /**
+   * 编辑的服务换成变量：密钥不给时沿用 old 的，但只在端点没换到别处时（同协议、地址同源）。
+   * 否则一个页面或插件不给密钥、只改 baseURL，就能让保存的密钥发往任意地址（listService 立刻发，saveService 存下后下次请求发）
+   */
   function editEnv(edit: Pick<ModelServiceEdit, "kind" | "baseURL" | "apiKey">, old: SavedService | undefined): Record<string, string> {
+    if (!edit || typeof edit !== "object") throw new Error("service must be an object");
     const kind = edit.kind;
-    if (!isBuiltinKind(kind)) throw new Error(`the protocol must be one of ${PROVIDERS.map((p) => p.kind).join(", ")}`);
+    if (typeof kind !== "string" || !isBuiltinKind(kind)) throw new Error(`the protocol must be one of ${PROVIDERS.map((p) => p.kind).join(", ")}`);
+    if (edit.baseURL !== undefined && typeof edit.baseURL !== "string") throw new Error("baseURL must be a string");
+    if (edit.apiKey !== undefined && typeof edit.apiKey !== "string") throw new Error("apiKey must be a string");
     const baseURL = edit.baseURL?.trim() || undefined;
     if (kind === "openai-compat" && !baseURL) throw new Error("a base URL is required");
     if (baseURL) {
@@ -1106,18 +1080,41 @@ export function configurator(opts: ConfigureOptions): Configure {
       } catch {}
       if (!ok) throw new Error(`the base URL must start with http:// or https://, got ${JSON.stringify(baseURL)}`);
     }
-    const oldKey = old ? old.env[KEY_KEY[providerKind(old.env) as ProviderKind]] : undefined;
+    const oldKind = old ? (providerKind(old.env) as ProviderKind) : undefined;
+    const oldKey = old && oldKind ? old.env[KEY_KEY[oldKind]] : undefined;
+    if (old && oldKind && edit.apiKey === undefined && oldKey) {
+      const oldUrl = old.env[URL_KEY[oldKind]]?.trim() || undefined;
+      const originOf = (u: string | undefined) => {
+        if (!u) return undefined;
+        try {
+          return new URL(u).origin;
+        } catch {
+          return undefined;
+        }
+      };
+      const sameEndpoint = oldUrl === undefined && baseURL === undefined ? oldKind === kind : originOf(oldUrl) !== undefined && originOf(oldUrl) === originOf(baseURL);
+      if (!sameEndpoint) throw new Error("the service's address or protocol changed: enter the API key again");
+    }
     const key = edit.apiKey === undefined ? oldKey : edit.apiKey.trim() || undefined;
     if (key && !/^[\x21-\x7e]+$/.test(key)) throw new Error("the API key can only have printable ASCII characters, without spaces");
     return { JADE_PROVIDER: kind, ...(baseURL ? { [URL_KEY[kind]]: baseURL } : {}), ...(key ? { [KEY_KEY[kind]]: key } : {}) };
   }
 
   async function saveService(edit: ModelServiceEdit): Promise<string> {
+    if (!edit || typeof edit !== "object") throw new Error("edit must be an object");
+    if (edit.id !== undefined && typeof edit.id !== "string") throw new Error("id must be a string");
+    if (edit.name !== undefined && typeof edit.name !== "string") throw new Error("name must be a string");
+    if (!Array.isArray(edit.models)) throw new Error("models must be an array");
     const all = await readSavedServices(modelsFile);
     const old = edit.id === undefined ? undefined : all.find((s) => serviceId(s.env) !== undefined && publicId(s.env) === edit.id);
     if (edit.id !== undefined && !old) throw new Error("this service is no longer saved; open the list again");
     const env = editEnv(edit, old);
-    const names = edit.models.map((m) => m.name.trim());
+    const names = edit.models.map((m) => {
+      if (!m || typeof m !== "object" || typeof m.name !== "string") throw new Error("every model must have a string name");
+      if (m.contextWindow !== undefined && typeof m.contextWindow !== "string") throw new Error("contextWindow must be a string");
+      if (m.maxTokens !== undefined && typeof m.maxTokens !== "string") throw new Error("maxTokens must be a string");
+      return m.name.trim();
+    });
     if (names.length === 0 || names.some((n) => !n)) throw new Error("add at least one model, and give every model a name");
     const twice = names.find((n, i) => names.indexOf(n) !== i);
     if (twice) throw new Error(`the model ${twice} is listed twice`);
@@ -1167,6 +1164,8 @@ export function configurator(opts: ConfigureOptions): Configure {
 
   /** 服务的模型列表，带上服务在列表里写了的上下文窗口和输出上限 */
   async function listService(service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">): Promise<FetchedModel[]> {
+    if (!service || typeof service !== "object") throw new Error("service must be an object");
+    if (service.id !== undefined && typeof service.id !== "string") throw new Error("id must be a string");
     const old = service.id === undefined ? undefined : await savedById(service.id);
     const env = editEnv(service, old);
     const { models, error } = await fetchModels(env, opts.fetch, opts.signal);

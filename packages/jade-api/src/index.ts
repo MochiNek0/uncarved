@@ -10,6 +10,20 @@ export type { ChildRef, LocalHookSpec, LogEvent, Provider, RemoteHookSpec, Runti
 /** 来源层级，后面的层级更高（3.3） */
 export type PluginLayer = "bundled" | "user" | "project";
 
+/** 浏览器插件页的静态清单：声明后前端先按清单渲染导航项，点进该页时才按需加载 client.js */
+export interface ClientPageManifest {
+  id: string;
+  where?: "sidebar" | "settings";
+  /** 静态标题，或按语言码映射（如 { en: "Models", zh: "模型" }） */
+  title: string | Record<string, string>;
+  icon?: string;
+  order?: number;
+  commands?: string[];
+}
+
+/** 插件激活时机：默认 eager；session 在首次打开会话时激活；on-demand 在被显式调用（如 plugin/call）时激活 */
+export type PluginActivation = "eager" | "session" | "on-demand";
+
 /** plugin.json：不执行插件代码就能读到的一切（原则 4） */
 export interface Manifest {
   id: string;
@@ -20,6 +34,15 @@ export interface Manifest {
   entry?: string;
   /** 进程外插件的启动方式（第 6 节），和 entry 二选一 */
   runtime?: { command: string; args?: string[] };
+  /** 浏览器里跑的 ES 模块（相对插件目录），由 jade/webui 加载（web.md 第 6 节）；项目层插件不加载 */
+  client?: string;
+  /** 浏览器页的静态元数据：声明后首屏不加载 client.js，打开对应页面时再按需加载 */
+  clientPages?: ClientPageManifest[];
+  /**
+   * 浏览器一侧（插件自己的 client、宿主界面）经 plugin/call / jade@1.call 能调用的方法，按服务列出：
+   * { "models@1": ["options", "choose"] }。服务必须在 provides 里；没列出的方法一律拒绝（web.md 6.3）
+   */
+  exposes?: Record<string, string[]>;
   /** 提供的服务，形如 "commands@1" */
   provides?: string[];
   /** 必需的服务：缺任何一项就不激活 */
@@ -28,8 +51,10 @@ export interface Manifest {
   optional?: string[];
   /** 代替的插件 id（3.3） */
   replaces?: string[];
-  /** 这是一个前端（3.4）：default 为默认前端，flag 为选中它的命令行开关 */
-  frontend?: { name: string; default?: boolean; flag?: string };
+  /** 激活时机（默认 eager） */
+  activation?: PluginActivation;
+  /** 这是一个前端（3.4）：default 为默认前端，flag 为选中它的命令行开关，sessions: false 表示该前端自身不开会话（宿主跳过无关插件激活） */
+  frontend?: { name: string; default?: boolean; flag?: string; sessions?: boolean };
   /** 配置项（第 8 节）：键 → 默认值、说明；project 为 true 的键项目层的 .jade/config.json 也能设 */
   config?: Record<string, ConfigKey>;
 }
@@ -109,6 +134,11 @@ export interface StatusSegment {
   short?: string;
   tone?: "ok" | "warn" | "error" | "accent";
   keep?: boolean;
+  /**
+   * 语义角色（可选）：前端据此对同类状态做专属展示或折叠顺序，而不按插件 id 硬编码。
+   * 常见值：`"mode"`（权限模式，桌面/Web 已有独立控件时可隐藏）、`"compact"`（压缩阈值）、`"cost"`（花费，配合 short 本地化显示）
+   */
+  role?: string;
 }
 
 /** 会话里的一个工具：内核看到的信息，加上注册时给的 meta */
@@ -383,7 +413,11 @@ export interface StartedSession extends Session {
 
 /** frontend@1：核心启动后把控制权交给它，返回进程的退出码 */
 export interface Frontend {
-  run(opts: { argv: readonly string[]; sessions: SessionManager; signal: AbortSignal }): Promise<number | void>;
+  /**
+   * `safe` 为 true 表示这个进程是 `jade --safe` 起的：只有自带插件。前端再起子进程（例如 jade/webui 起 jade --desktop）时
+   * 要把 `--safe` 传下去，否则子进程会加载用户层、项目层的插件
+   */
+  run(opts: { argv: readonly string[]; sessions: SessionManager; signal: AbortSignal; safe?: boolean }): Promise<number | void>;
 }
 
 /**
@@ -415,6 +449,13 @@ export interface Jade {
   plugins(): PluginStatus[];
   /** 服务名 → 提供者 id（含核心自己的 jade@1） */
   services(): { service: string; provider: string }[];
+  /**
+   * 经膜调用一个插件自己提供的服务（web.md 6.3 的 `plugin/call`）。
+   * 只允许前端插件（带 `client`、非项目层）调用；只放行 `plugin` 自己提供（`provides`）且非项目层的服务，
+   * `shell@1`/`approval@1`/`frontend@1`/`ui@1`/`provider@1` 不放行；方法必须在目标插件清单的
+   * `exposes[service]` 白名单里，且是服务对象自身的函数属性（拒绝原型方法和 getter）
+   */
+  call?(plugin: string, service: string, method: string, args?: readonly unknown[]): Promise<unknown>;
 }
 
 /** 一个插件在这次启动里的状态（和 PluginState 一致，这里不 import 宿主） */
@@ -425,6 +466,12 @@ export interface PluginStatus {
   dir: string;
   state: "active" | "disabled" | "duplicate" | "incompatible" | "replaced" | "conflict" | "skipped" | "broken" | "failed" | "untrusted" | "quarantined";
   reason?: string;
+  /** 清单里声明的浏览器模块（相对插件目录） */
+  client?: string;
+  /** 清单里声明的浏览器页元数据（支持首屏不加载 client.js） */
+  clientPages?: ClientPageManifest[];
+  /** 清单里声明代替的插件 id（浏览器插槽同层裁决用） */
+  replaces?: string[];
 }
 
 /**

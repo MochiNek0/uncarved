@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { Span, Text } from "@uncarved/jade-api";
-import type { CardBlock, ToolRenderer } from "@uncarved/jade-api/services";
+import type { CardBlock, ToolRenderer } from "../renderers/types.ts";
 import { diffLines, diffStats, renderDiff, unifiedPatch } from "./diff.ts";
 import { applyEditsToText, display, type Edit } from "./fs.ts";
 import { added, clip, dim, lines as joinLines, removed, warn } from "./style.ts";

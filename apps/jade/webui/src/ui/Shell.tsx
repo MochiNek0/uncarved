@@ -1,0 +1,1333 @@
+// 窗口的布局（照 deepseek-harness）：左边侧栏是"工作区 → 会话"，底部是设置；中间是对话（或轨迹）和输入框，底下是状态栏。
+// 侧栏可以收起（Ctrl+B）、拖宽窄；窄窗口里它是盖在上面的抽屉。
+// 没选文件夹时中间是活跃度的方块图和最近的文件夹（Overview.tsx）；选中的工作区的 jade 起不来、退出了时说明原因，可以重试。
+// 找不到 jade 时中间是装 jade 的页（Setup.tsx）。
+// 模型和权限模式在输入框下面；子 Agent 的对话是只读的，标题栏上可以回到打开它的会话
+
+import { createEffect, createMemo, createSignal, For, type JSX, lazy, Match, on, onCleanup, onMount, Show, Suspense, Switch } from "solid-js";
+import type { App } from "../app.ts";
+import { ago, tokens } from "../format.ts";
+import { inlineDialog, modelOf, type SessionState, shownWorkspaces, type UsageInfo, type WorkspaceState } from "../store.ts";
+import { Composer, type Files } from "./Composer.tsx";
+import { Ask } from "./Ask.tsx";
+import { DecideInput, DecideSelect } from "./Decide.tsx";
+import { Dialogs } from "./Dialogs.tsx";
+import { keySpec } from "../keys.ts";
+import { I } from "./icons.tsx";
+import { narrow, prefs } from "../prefs.ts";
+import { DIFF, panel, panelLayout, type PanelHost } from "../panel.ts";
+import { Overview } from "./Overview.tsx";
+import { Setup } from "./Setup.tsx";
+import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
+import { resolveText, slots } from "../slots.ts";
+import { locale } from "../i18n.ts";
+import { Jobs } from "./Toolbar.tsx";
+import { Menu } from "./Menu.tsx";
+import { Txt } from "./Txt.tsx";
+import { Viewer } from "./Viewer.tsx";
+import { WindowControls } from "./Window.tsx";
+import { UpdateIndicator } from "./UpdateIndicator.tsx";
+
+// 对话、右栏、设置、轨迹包含 markdown-it、highlight.js 等重模块：按需加载，让首屏（概览/空工作区）启动更快
+const Conversation = lazy(() => import("./Conversation.tsx").then((m) => ({ default: m.Conversation })));
+const Panel = lazy(() => import("./Panel.tsx").then((m) => ({ default: m.Panel })));
+const Settings = lazy(() => import("./Settings.tsx").then((m) => ({ default: m.Settings })));
+const Trace = lazy(() => import("./Trace.tsx").then((m) => ({ default: m.Trace })));
+// 吉祥物：jade 的 logo（apps/jade/assets/logo.svg），应用图标也是从它画的
+import mascot from "../../../assets/logo.svg";
+import { messages } from "../i18n.ts";
+import { createDesktopUpdates, type DesktopUpdateController, type Updates } from "../desktop-updates.ts";
+import { CHECK_EVERY_MS } from "../updates.ts";
+import type { AskParams, InputParams, SelectParams, StatusSegment } from "../protocol.ts";
+
+const m = messages(
+  {
+    showSidebar: "Show the sidebar (Ctrl+B)",
+    hideSidebar: "Hide the sidebar (Ctrl+B)",
+    hideChanges: "Hide the panel",
+    showChanges: "Show the panel: changes, files, terminals",
+    conversation: "Conversation",
+    chat: "Chat",
+    traceHint: "Every step jade took: requests, tool calls, timings and tokens",
+    trace: "Trace",
+    newSession: "New session",
+    back: "Back",
+    subagent: "Sub-agent",
+    subOf: (title: string) => `of ${title} · read only`,
+    working: "Working",
+    notRunningIn: (folder: string) => `jade is not running in ${folder}`,
+    tryAgain: "Try again",
+    ask: (folder: string) => `What should jade do in ${folder}?`,
+    starting: "Starting jade…",
+    overview: "Overview",
+    workspaces: "Workspaces",
+    addFolder: "Add a folder",
+    loadingSessions: "Loading sessions",
+    moreFolders: "Show more folders",
+    settings: "Settings",
+    dragResize: "Drag to resize",
+    phaseAttention: "Open · waiting for your answer",
+    phaseBusy: "Open · working",
+    phaseFailed: "Open · the last turn failed",
+    phaseIdle: "Open · idle",
+    waitingAnswer: "Waiting for your answer",
+    notRunning: (why: string) => `jade is not running: ${why}`,
+    newInFolder: "New session in this folder",
+    deleteFolder: "Delete this folder's sessions and remove it from the list",
+    deleteSession: "Delete this session",
+    renameSession: "Rename (double-click the title too)",
+    renameHint: "Enter saves · Esc cancels · empty for the automatic title",
+    copyId: (id: string) => `Copy the session ID (${id})`,
+    idCopied: "Session ID copied",
+    closeSession: "Close (it can be resumed)",
+    noSessions: "No sessions yet",
+    showMore: "Show more",
+    gitBranch: "Git branch",
+    contextHint: "Context: the last reply's input plus output, roughly where the next request starts, out of the model's context window",
+    spentHint: "Session token usage, including sub-agents and compaction",
+    spent: (input: string, output: string) => `tokens ${input} in / ${output} out`,
+    spentMoney: (amount: string) => `spent ${amount}`,
+    moreStatus: "More status",
+    ctx: "ctx",
+    speedLive: "Output speed, estimated while the reply streams",
+    speedLast: "Output speed of the last reply",
+    cacheHint: "Prompt cache hit rate: the last request's, and the average for this model in this session",
+    cache: (last: string, avg: string) => `cache ${last} (avg ${avg})`,
+  },
+  {
+    showSidebar: "显示侧栏 (Ctrl+B)",
+    hideSidebar: "隐藏侧栏 (Ctrl+B)",
+    hideChanges: "隐藏右栏",
+    showChanges: "显示右栏：改动、文件、终端",
+    conversation: "对话",
+    chat: "对话",
+    traceHint: "jade 走的每一步：请求、工具调用、耗时和 token",
+    trace: "轨迹",
+    newSession: "新会话",
+    back: "返回",
+    subagent: "子 Agent",
+    subOf: (title) => `来自「${title}」· 只读`,
+    working: "运行中",
+    notRunningIn: (folder) => `jade 没有在 ${folder} 中运行`,
+    tryAgain: "重试",
+    ask: (folder) => `要 jade 在 ${folder} 里做什么？`,
+    starting: "正在启动 jade…",
+    overview: "概览",
+    workspaces: "文件夹",
+    addFolder: "添加文件夹",
+    loadingSessions: "正在加载会话",
+    moreFolders: "显示更多文件夹",
+    settings: "设置",
+    dragResize: "拖动调整宽度",
+    phaseAttention: "已打开 · 等你回答",
+    phaseBusy: "已打开 · 运行中",
+    phaseFailed: "已打开 · 上一轮失败",
+    phaseIdle: "已打开 · 空闲",
+    waitingAnswer: "等你回答",
+    notRunning: (why) => `jade 没有在运行：${why}`,
+    newInFolder: "在这个文件夹里新建会话",
+    deleteFolder: "删除这个文件夹的会话，并把它从列表中移除",
+    deleteSession: "删除这个会话",
+    renameSession: "重命名（也可以双击标题）",
+    renameHint: "回车保存 · Esc 取消 · 留空恢复自动标题",
+    copyId: (id) => `复制会话 ID（${id}）`,
+    idCopied: "已复制会话 ID",
+    closeSession: "关闭（之后可以恢复）",
+    noSessions: "还没有会话",
+    showMore: "显示更多",
+    gitBranch: "Git 分支",
+    contextHint: "上下文：上一次回复的输入加输出，大致是下一次请求的起点，占模型上下文窗口的多少",
+    spentHint: "本会话累计消耗的 Token，包含子 Agent 和压缩",
+    spent: (input, output) => `Token ${input} 输入 / ${output} 输出`,
+    spentMoney: (amount) => `花费 ${amount}`,
+    moreStatus: "更多状态",
+    ctx: "上下文",
+    speedLive: "输出速度，回复生成时的估计值",
+    speedLast: "上一次回复的输出速度",
+    cacheHint: "提示词缓存命中率：上一次请求的，和这个会话里这个模型的平均值",
+    cache: (last, avg) => `缓存 ${last}（平均 ${avg}）`,
+  },
+);
+
+/** 外壳（Tauri 一侧）给窗口的：选文件夹、打开文件、图片附件 */
+export interface Host {
+  pickFolder(): Promise<string | undefined>;
+  openFile(cwd: string, path: string): Promise<void>;
+  files?: Files;
+  /** 右栏的工作区文件和终端；测试里没有 */
+  panel?: PanelHost;
+  /** 桌面版自己的版本和更新检查（updates.ts）；测试里没有 */
+  updates?: Updates;
+  /** 用默认浏览器打开网址（只放行桌面版的发布页和 Node 的下载页）；测试里没有 */
+  openUrl?: (url: string) => Promise<void>;
+  /** 用默认浏览器打开对话、Markdown 预览里点的链接（http、https、mailto）；测试里没有，链接照 WebView 的默认 */
+  openLink?: (url: string) => Promise<void>;
+  /** false：不画窗口自己的标题栏按钮（浏览器里，web.tsx）；不给时画 */
+  windowControls?: false;
+  /** true：外壳支持 set_content_protected（只在桌面版窗口里显示截图隐藏设置） */
+  canConceal?: boolean;
+}
+
+export type { Updates } from "../desktop-updates.ts";
+
+
+/** 侧栏开着没有、开关它：宽窗口记在设置里，窄窗口是抽屉（不记） */
+interface Side {
+  shown: () => boolean;
+  toggle: () => void;
+}
+
+export function Shell(props: { app: App; host: Host }) {
+  const a = props.app;
+  const st = a.state;
+  const host = props.host.updates;
+  // Windows 上装更新之前 Rust 先让所有 jade 退出（安装包接手后进程直接退出）；没装上时把原来起着的工作区重新连上
+  const desktopUpdates = host
+    ? createDesktopUpdates(
+        {
+          ...host,
+          async install() {
+            const running = a.running();
+            try {
+              await host.install();
+            } catch (e) {
+              for (const ws of running) void a.reconnect(ws);
+              throw e;
+            }
+          },
+        },
+        () => prefs.updateChannel(),
+      )
+    : undefined;
+  // 后台检查：启动画面淡出之后查一次，之后每次查完隔 CHECK_EVERY_MS 再查（比缓存的有效期稍长，必定联网）。
+  // 设置里打开、关掉自动更新马上生效。开发时（bunx tauri dev）不查
+  const [restored, setRestored] = createSignal(false);
+  onMount(() => void desktopUpdates?.restore().finally(() => setRestored(true)));
+  createEffect(() => {
+    const u = desktopUpdates;
+    if (!u || !restored() || !prefs.checkUpdates() || import.meta.env.DEV) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let gone = false;
+    const loop = (delay: number) => {
+      timer = setTimeout(() => {
+        void u.check(true).finally(() => {
+          if (!gone) loop(CHECK_EVERY_MS);
+        });
+      }, delay);
+    };
+    loop(5000);
+    onCleanup(() => {
+      gone = true;
+      clearTimeout(timer);
+    });
+  });
+  const choose = async () => {
+    const dir = await props.host.pickFolder();
+    if (dir) await a.addFolder(dir);
+  };
+  const session = () => (st.current ? st.sessions[st.current] : undefined);
+  /** 右栏：和侧栏一样用按钮开关，记着开没开；在对话里点了改了的文件时自己打开，切到改动 tab */
+  const changes: Side = {
+    shown: () => prefs.reviewOpen(),
+    toggle: () => prefs.setReviewOpen(!prefs.reviewOpen()),
+  };
+  const startedOpen = prefs.reviewOpen();
+  const [panelMounted, setPanelMounted] = createSignal(startedOpen);
+  createEffect(() => {
+    if (panelMounted()) return;
+    const ws = session()?.ws ?? st.selected;
+    if (changes.shown() || (ws && panel.tabsOf(ws).length > 0)) setPanelMounted(true);
+  });
+  createEffect(
+    on(
+      [() => st.review, () => st.review?.path],
+      ([r]) => {
+        if (!r) return;
+        prefs.setReviewOpen(true);
+        const ws = st.sessions[r.session]?.ws;
+        if (ws) panel.activate(ws, DIFF);
+      },
+      { defer: true },
+    ),
+  );
+  /** 没有会话开着时中间显示的工作区：选中的；没选时是方块图 */
+  const stage = () => (st.selected ? st.workspaces[st.selected] : undefined);
+  // 侧栏、对话、右栏怎么摆（panel.ts 的 panelLayout，照 deepseek-harness）：看窗口宽、用户的侧栏设置、右栏开没开。
+  // 三个并排放不下时侧栏让出来，当抽屉用（sideDrawer），用户的设置不动
+  const [winW, setWinW] = createSignal(window.innerWidth);
+  const onResize = () => setWinW(window.innerWidth);
+  window.addEventListener("resize", onResize);
+  onCleanup(() => window.removeEventListener("resize", onResize));
+  const layout = createMemo(() =>
+    panelLayout({ window: winW(), side: prefs.sidebarCollapsed() ? 0 : prefs.sidebarWidth(), want: prefs.reviewWidth(), open: changes.shown(), narrow: narrow() }),
+  );
+  const drawerMode = () => layout().sideDrawer;
+  // 换档（并排 ↔ 盖满）时右栏的宽度过渡一下，对话像侧栏收起那样被挤掉；平时改窗口宽度不过渡，不然右栏跟不上窗口
+  const [switching, setSwitching] = createSignal(false);
+  let switchTimer: ReturnType<typeof setTimeout> | undefined;
+  // 单独做成 memo：layout 每次都是新对象，on(() => layout().mode) 会在每次改宽度时都跑，
+  // 拖宽右栏时 panel-switching 一直开着，宽度带着 0.2s 过渡追鼠标，拖起来发粘
+  const mode = createMemo(() => layout().mode);
+  createEffect(
+    on(
+      mode,
+      () => {
+        setSwitching(true);
+        clearTimeout(switchTimer);
+        switchTimer = setTimeout(() => setSwitching(false), 250);
+      },
+      { defer: true },
+    ),
+  );
+  onCleanup(() => clearTimeout(switchTimer));
+  const [drawer, setDrawer] = createSignal(false);
+  const side: Side = {
+    shown: () => (drawerMode() ? drawer() : !prefs.sidebarCollapsed()),
+    toggle: () => (drawerMode() ? setDrawer(!drawer()) : prefs.setSidebarCollapsed(!prefs.sidebarCollapsed())),
+  };
+  // 窄窗口里选了会话、文件夹或插件侧栏页：抽屉收起来，让出地方
+  createEffect(on([() => st.current, () => st.selected, () => st.page], () => setDrawer(false), { defer: true }));
+  createEffect(on(drawerMode, () => setDrawer(false), { defer: true }));
+
+  // 插件的键（keys@1）：现在看的工作区的 jade 登记了的才接；没人登记的 Ctrl+B 开关侧栏
+  const onKey = (e: KeyboardEvent) => {
+    // 终端里的键都给 shell（Ctrl+B 在 shell 里是左移一格）
+    if (e.target instanceof Element && e.target.closest(".panel-term")) return;
+    const spec = keySpec(e);
+    const ws = a.currentWs();
+    if (!spec || st.dialogs.length) return;
+    if (ws && st.workspaces[ws]?.keys?.includes(spec)) {
+      e.preventDefault();
+      void a.runKey(ws, spec);
+    } else if (spec === "ctrl+b") {
+      e.preventDefault();
+      side.toggle();
+    }
+  };
+  window.addEventListener("keydown", onKey);
+  onCleanup(() => window.removeEventListener("keydown", onKey));
+
+  // Markdown 里的链接（对话、预览）：WebView 里 target=_blank 什么也不做，交给系统浏览器；别的写法（相对路径、#锚点）不跳走窗口
+  const openLink = props.host.openLink;
+  if (openLink) {
+    const onLink = (e: MouseEvent) => {
+      if (e.defaultPrevented || e.button !== 0 || !(e.target instanceof Element)) return;
+      const link = e.target.closest<HTMLAnchorElement>("a[href]");
+      if (!link?.closest(".md")) return;
+      e.preventDefault();
+      if (/^(https?:|mailto:)/i.test(link.href)) openLink(link.href).catch((err) => console.warn(`cannot open ${link.href}`, err));
+    };
+    window.addEventListener("click", onLink);
+    onCleanup(() => window.removeEventListener("click", onLink));
+  }
+
+  return (
+    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""} ${drawerMode() ? "side-drawer" : ""} panel-${layout().mode} ${changes.shown() ? "panel-open" : ""} ${switching() ? "panel-switching" : ""}`} style={{ "--side-w": `${prefs.sidebarWidth()}px` }}>
+      <Sidebar app={a} choose={choose} side={side} openSettings={() => {
+        setDrawer(false);
+        a.openSettings();
+      }} updates={desktopUpdates} />
+      <Show when={drawerMode() && drawer()}>
+        <div class="drawer-mask" onClick={() => setDrawer(false)} />
+      </Show>
+      {/* 右边一块：最上面一行只有窗口的按钮（拖动窗口用），下面是对话和改动栏 */}
+      <div class="work">
+        <div class="window-bar" data-tauri-drag-region>
+          {/* 侧栏收起时，侧栏顶部的更新入口挪到这一行的最左边（同一高度），图标和下面标题栏的吉祥物左对齐 */}
+          <Show when={!side.shown() && desktopUpdates}>
+            <UpdateIndicator updates={desktopUpdates!} onDetails={() => a.openSettings("about")} />
+          </Show>
+          <Show when={props.host.windowControls !== false}>
+            <WindowControls />
+          </Show>
+        </div>
+        <div class="work-body">
+          <main>
+            {/* 插件注册的侧栏页（例如 jade/schedule 的定时任务页）盖住会话和空白页 */}
+            <Show
+              when={st.page ? slots.page(st.page, "sidebar") : undefined}
+              fallback={
+            <Show
+              when={session()}
+              fallback={
+                <>
+                  <TopBar side={side} changes={changes} />
+                  {/* 找不到 jade：先装上它 */}
+                  <Show when={!st.setup} fallback={<Setup app={a} setup={st.setup!} {...(props.host.openUrl ? { openUrl: props.host.openUrl } : {})} />}>
+                    <Show when={stage()} fallback={<Overview app={a} choose={() => void choose()} />}>
+                      {(w) => (
+                        <Show when={w().process !== "failed"} fallback={<Failure app={a} ws={st.selected!} w={w()} />}>
+                          <Empty app={a} w={w()} files={props.host.files} />
+                        </Show>
+                      )}
+                    </Show>
+                  </Show>
+                </>
+              }
+            >
+              {(s) => (
+                <>
+                  <Header app={a} s={s()} side={side} changes={changes} />
+                  {/* 刚开的空会话：和没开会话时一样，问句和输入框在中间，不是一大片空白 */}
+                  <Show
+                    when={blank(s())}
+                    fallback={
+                      <>
+                        <Suspense>
+                          <Show when={s().view === "trace"} fallback={<Conversation app={a} s={s()} files={props.host.panel} />}>
+                            <Trace app={a} s={s()} />
+                          </Show>
+                        </Suspense>
+                        <Bottom app={a} s={s()} composer={!s().watch && s().view !== "trace"} files={props.host.files} />
+                      </>
+                    }
+                  >
+                    <Stage cwd={st.workspaces[s().ws]?.cwd ?? ""}>
+                      <Bottom app={a} s={s()} composer files={props.host.files} />
+                    </Stage>
+                  </Show>
+                </>
+              )}
+            </Show>
+              }
+            >
+              {(p) => {
+                return (
+                  <>
+                    <TopBar side={side} changes={changes} />
+                    <SlotMount class="slot-page" plugin={p().plugin} key={`${p().plugin}:${p().id}`} context={() => createWebContext(a, p().plugin)} render={(el, ctx) => p().render(el, ctx)} />
+                  </>
+                );
+              }}
+            </Show>
+            <StatusBar app={a} />
+          </main>
+          {/* 右栏：改动、工作区文件、终端的 tab。首次打开或已有 tab 时才挂载，之后一直挂着，藏起来时 tab 都还在，终端不断 */}
+          <Show when={panelMounted()}>
+            <Suspense>
+              <Panel app={a} {...(props.host.panel ? { host: props.host.panel } : {})} shown={changes.shown()} animateOnMount={!startedOpen} width={layout().width} overlay={layout().mode === "full"} openFile={props.host.openFile} onClose={changes.toggle} />
+            </Suspense>
+          </Show>
+        </div>
+      </div>
+      <Show when={st.settings}>
+        <Suspense>
+          <Settings app={a} updates={desktopUpdates} canConceal={props.host.canConceal === true} />
+        </Suspense>
+      </Show>
+      <Dialogs app={a} />
+      <Toasts app={a} updates={props.host.updates} />
+      <Viewer />
+    </div>
+  );
+}
+
+/**
+ * 对话下面的一块：平时是输入框；jade 在这个会话里问用户时（ask_user 的问题、审批、/model 的提问）换成那张卡片，
+ * 输入框藏起来不卸掉，写了一半的字和附件留着。轨迹视图、旁观的会话没有输入框，但卡片照样显示在这里
+ */
+function Bottom(props: { app: App; s: SessionState; composer: boolean; files?: Files }) {
+  const asking = createMemo(() => {
+    const d = inlineDialog(props.app.state);
+    return d?.session === props.s.id ? d : undefined;
+  });
+  return (
+    <>
+      <Show when={asking()} keyed>
+        {(d) => (
+          <div class="composer">
+            <Switch>
+              <Match when={d.kind === "ask"}>
+                <Ask app={props.app} key={d.key} p={d.params as AskParams} />
+              </Match>
+              <Match when={d.kind === "select"}>
+                <DecideSelect app={props.app} key={d.key} p={d.params as SelectParams} />
+              </Match>
+              <Match when={d.kind === "input"}>
+                <DecideInput app={props.app} key={d.key} p={d.params as InputParams} />
+              </Match>
+            </Switch>
+          </div>
+        )}
+      </Show>
+      <Show when={props.composer}>
+        <div class="composer-slot" style={asking() ? { display: "none" } : {}}>
+          <Composer app={props.app} s={props.s} files={props.files} />
+        </div>
+      </Show>
+    </>
+  );
+}
+
+/** 侧栏收起时标题栏最左边的按钮：平时是吉祥物，指上去变成侧栏的图标 */
+function SideToggle(props: { side: Side }) {
+  return (
+    <Show when={!props.side.shown()}>
+      <button class="icon-button side-toggle" title={m().showSidebar} onClick={props.side.toggle}>
+        <img class="side-toggle-logo" src={mascot} alt="" />
+        <I.sidebar class="side-toggle-icon" />
+      </button>
+    </Show>
+  );
+}
+
+/** 没有会话时的标题栏：拖动窗口用，侧栏收起时有开侧栏的按钮 */
+function TopBar(props: { side: Side; changes: Side; children?: JSX.Element }) {
+  return (
+    <header class="title bare" data-tauri-drag-region>
+      <SideToggle side={props.side} />
+      <span class="spacer" data-tauri-drag-region />
+      <ChangesToggle changes={props.changes} />
+    </header>
+  );
+}
+
+/** 子 Agent 的标题栏里父会话的标题最多这么多字，完整的在提示里 */
+const TITLE_CHARS = 10;
+const short = (t: string) => {
+  const chars = [...t];
+  return chars.length > TITLE_CHARS ? `${chars.slice(0, TITLE_CHARS).join("")}…` : t;
+};
+
+/** 标题栏最右边：开关右栏 */
+function ChangesToggle(props: { changes: Side }) {
+  return (
+    <button class={`icon-button changes-toggle ${props.changes.shown() ? "on" : ""}`} title={props.changes.shown() ? m().hideChanges : m().showChanges} onClick={props.changes.toggle}>
+      <I.changes size={16} />
+    </button>
+  );
+}
+
+/** 会话标题栏上插件注册的工具栏按钮（toolbar 插槽） */
+function ToolbarButtons(props: { app: App }) {
+  return (
+    <For each={slots.toolbar()}>
+      {(act) => {
+        const ctx = createWebContext(props.app, act.plugin);
+        // 按钮随插件拿掉时清掉它 ctx.subscribe 留下的订阅
+        onCleanup(() => ctx.disposeAll());
+        const visible = () => {
+          if (!act.when) return true;
+          try {
+            return act.when(ctx);
+          } catch {
+            return false;
+          }
+        };
+        const run = () => {
+          Promise.resolve()
+            .then(() => act.run(ctx))
+            .catch((e: unknown) => props.app.toast(e instanceof Error ? e.message : String(e)));
+        };
+        return (
+          <Show when={visible()}>
+            <button class="icon-button" title={resolveText(act.title, locale())} aria-label={resolveText(act.title, locale())} onClick={run}>
+              <SlotIcon name={act.icon} size={16} />
+            </button>
+          </Show>
+        );
+      }}
+    </For>
+  );
+}
+
+/** 复制会话 ID（jade --resume <ID>、找日志时用）：按钮变成对勾一会儿 */
+function CopyId(props: { id: string }) {
+  const [copied, setCopied] = createSignal(false);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(timer));
+  const copy = (e: MouseEvent) => {
+    e.stopPropagation();
+    void navigator.clipboard?.writeText(props.id).then(() => {
+      setCopied(true);
+      clearTimeout(timer);
+      timer = setTimeout(() => setCopied(false), 1500);
+    });
+  };
+  return (
+    <button class="icon-button copy-id" title={copied() ? m().idCopied : m().copyId(props.id)} aria-label={m().copyId(props.id)} onClick={copy}>
+      <Show when={copied()} fallback={<I.id size={13} />}>
+        <I.done size={13} />
+      </Show>
+    </button>
+  );
+}
+
+/** 对话和轨迹的切换：标题栏里的两个标签，选中的下面一道线 */
+function Views(props: { app: App; s: SessionState }) {
+  const view = () => props.s.view ?? "chat";
+  return (
+    <nav class="view-tabs" role="tablist">
+      <button role="tab" aria-selected={view() === "chat"} class={view() === "chat" ? "on" : ""} title={m().conversation} onClick={() => void props.app.showView(props.s.id, "chat")}>
+        {m().chat}
+      </button>
+      <button role="tab" aria-selected={view() === "trace"} class={view() === "trace" ? "on" : ""} title={m().traceHint} onClick={() => void props.app.showView(props.s.id, "trace")}>
+        {m().trace}
+      </button>
+    </nav>
+  );
+}
+
+/** 标题栏：会话的标题和文件夹，对话和轨迹的切换；子 Agent 的对话是"回到…"和它的说明 */
+function Header(props: { app: App; s: SessionState; side: Side; changes: Side }) {
+  const st = props.app.state;
+  const titleOf = (id: string) => st.sessions[id]?.title ?? st.workspaces[st.sessions[id]?.ws ?? ""]?.sessions.find((x) => x.id === id)?.title ?? m().newSession;
+  return (
+    <header class="title" data-tauri-drag-region>
+      <SideToggle side={props.side} />
+      <Show
+        when={props.s.watch}
+        fallback={
+          <>
+            <span class="title-text" title={titleOf(props.s.id)} data-tauri-drag-region>
+              {titleOf(props.s.id)}
+            </span>
+            <span class="t-dim where" data-tauri-drag-region>
+              {baseName(st.workspaces[props.s.ws]?.cwd ?? "")}
+            </span>
+            <CopyId id={props.s.id} />
+            <Views app={props.app} s={props.s} />
+            <span class="spacer" data-tauri-drag-region />
+            <ToolbarButtons app={props.app} />
+            <ChangesToggle changes={props.changes} />
+          </>
+        }
+      >
+        {(w) => {
+          // 子会话的忙不忙不发通知：看父会话里那次调用还在不在跑
+          const running = () => st.sessions[w().parent]?.items.some((i) => i.kind === "tool" && i.child === props.s.id && i.state === "running");
+          return (
+            <>
+              <button class="icon-button back" title={m().back} onClick={() => void props.app.unwatch(props.s.id)}>
+                <I.back />
+              </button>
+              <I.subagent />
+              <span class="title-text">{m().subagent}</span>
+              <span class="t-dim where" title={titleOf(w().parent)}>
+                {m().subOf(short(titleOf(w().parent)))}
+              </span>
+              <Show when={running()}>
+                <span class="badge busy" title={m().working}>
+                  <I.busy spin />
+                </span>
+              </Show>
+              <CopyId id={props.s.id} />
+              <Views app={props.app} s={props.s} />
+              <span class="spacer" data-tauri-drag-region />
+              <ChangesToggle changes={props.changes} />
+            </>
+          );
+        }}
+      </Show>
+    </header>
+  );
+}
+
+function Failure(props: { app: App; ws: string; w: WorkspaceState }) {
+  return (
+    <div class="failure">
+      <h2>{m().notRunningIn(baseName(props.w.cwd))}</h2>
+      <pre>{props.w.failure}</pre>
+      <div class="row">
+        <button class="primary" onClick={() => props.app.retry(props.ws)}>
+          {m().tryAgain}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** 会话里还什么都没有：没在加载、没在跑、没有更早的项，看的是对话 */
+const blank = (s: SessionState) =>
+  !s.loading && !s.watch && !s.more && !s.busy && !s.delta && s.view !== "trace" && s.items.length === 0 && s.queued.length === 0;
+
+/** 照 deepseek-harness：标志、问句和输入框一起在中间 */
+function Stage(props: { cwd: string; children: JSX.Element }) {
+  return (
+    <div class="stage">
+      <img class="logo" src={mascot} alt="" />
+      <p class="stage-ask">{m().ask(baseName(props.cwd))}</p>
+      {props.children}
+    </div>
+  );
+}
+
+/** 选中了工作区、没有打开的会话：直接打字就在这里开一个新的 */
+function Empty(props: { app: App; w: WorkspaceState; files?: Files }) {
+  return (
+    <Stage cwd={props.w.cwd}>
+      <Show
+        when={props.w.process !== "starting"}
+        fallback={
+          <p class="t-dim stage-wait">
+            <I.busy spin /> {m().starting}
+          </p>
+        }
+      >
+        <Composer app={props.app} files={props.files} />
+      </Show>
+    </Stage>
+  );
+}
+
+/** 侧栏先列这么多个工作区 */
+const FOLDERS = 8;
+
+const baseName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) ?? p;
+
+/** 侧栏上工作区的名字：文件夹名；同名的加上上一层（"project · demo2"） */
+function displayName(st: App["state"], ws: string): { name: string; parent?: string } {
+  const cwd = st.workspaces[ws]?.cwd ?? ws;
+  const name = baseName(cwd);
+  const clash = Object.entries(st.workspaces).some(([k, w]) => k !== ws && baseName(w.cwd).toLowerCase() === name.toLowerCase());
+  if (!clash) return { name };
+  return { name, parent: cwd.replace(/[\\/]+$/, "").split(/[\\/]/).at(-2) };
+}
+
+function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings: () => void; updates?: DesktopUpdateController | undefined }) {
+  const st = props.app.state;
+  const order = createMemo(() => shownWorkspaces(st));
+  /** 先列这么多个工作区，"更多"再多列；现在看的那个排在后面也列出来 */
+  const [folders, setFolders] = createSignal(FOLDERS);
+  const shown = createMemo(() => {
+    const first = order().slice(0, folders());
+    const here = props.app.currentWs();
+    return here && !first.includes(here) && order().includes(here) ? [...first, here] : first;
+  });
+  /** 新会话开在现在看的文件夹里；没选文件夹时先选一个 */
+  const fresh = () => {
+    const ws = props.app.currentWs();
+    if (ws) void props.app.newSession(ws);
+    else props.choose();
+  };
+  // 拖右边缘改宽窄
+  const resize = (e: PointerEvent) => {
+    e.preventDefault();
+    const start = e.clientX;
+    const width = prefs.sidebarWidth();
+    const move = (m: PointerEvent) => prefs.setSidebarWidth(width + m.clientX - start);
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      document.body.classList.remove("resizing");
+    };
+    document.body.classList.add("resizing");
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+  return (
+    <aside class="sidebar" aria-hidden={!props.side.shown()}>
+      {/* 最上面一行和右边的窗口按钮同高：拖动窗口用，有桌面版更新时放更新的入口 */}
+      <div class="side-top" data-tauri-drag-region>
+        <Show when={props.updates}>{(u) => <UpdateIndicator updates={u()} onDetails={() => props.app.openSettings("about")} />}</Show>
+      </div>
+      <div class="brand" data-tauri-drag-region>
+        {/* 点标志回到没选文件夹的页（方块图） */}
+        <button class="brand-home" title={m().overview} onClick={() => props.app.showOverview()}>
+          <img class="brand-logo" src={mascot} alt="" />
+          <span class="brand-name">Jade</span>
+        </button>
+        <span class="spacer" data-tauri-drag-region />
+        <button class="icon-button" title={m().hideSidebar} onClick={props.side.toggle}>
+          <I.sidebar />
+        </button>
+      </div>
+      <button class="new-session" onClick={fresh}>
+        <I.newSession /> {m().newSession}
+      </button>
+      {/* 插件注册的侧栏页（例如 jade/schedule 的定时任务页）：在新会话下面、文件夹上面 */}
+      <For each={slots.pages("sidebar")}>
+        {(p) => (
+          <button class={`nav-item side-nav ${st.page === p.id ? "on" : ""}`} onClick={() => props.app.showPage(p.id)}>
+            <SlotIcon name={p.icon} /> <span>{resolveText(p.title, locale())}</span>
+          </button>
+        )}
+      </For>
+      <div class="sidebar-head">
+        <span class="name">{m().workspaces}</span>
+        <button class="icon-button" onClick={props.choose} title={m().addFolder}>
+          <I.folderAdd />
+        </button>
+      </div>
+      <div class="workspaces">
+        {/* 第一次的列表还没到：几行占位在闪，不写字 */}
+        <Show when={st.listing && order().length === 0}>
+          <div class="skeleton" aria-label={m().loadingSessions}>
+            <For each={[62, 80, 48, 70, 56]}>{(w) => <div class="skeleton-row" style={{ width: `${w}%` }} />}</For>
+          </div>
+        </Show>
+        <For each={shown()}>{(ws) => <Workspace app={props.app} ws={ws} />}</For>
+        <Show when={order().length > shown().length}>
+          <button class="link more" onClick={() => setFolders(folders() + FOLDERS)}>
+            {m().moreFolders}
+          </button>
+        </Show>
+        {/* 插件注册的侧栏分节（sidebar 插槽） */}
+        <For each={slots.sidebars()}>
+          {(sec) => {
+            return (
+              <div class="sidebar-section">
+                <Show when={sec.title}>
+                  <div class="sidebar-head">
+                    <span class="name">{resolveText(sec.title!, locale())}</span>
+                  </div>
+                </Show>
+                <SlotMount plugin={sec.plugin} key={`${sec.plugin}:${sec.id}`} context={() => createWebContext(props.app, sec.plugin)} render={(el, ctx) => sec.render(el, ctx)} />
+              </div>
+            );
+          }}
+        </For>
+      </div>
+      <div class="sidebar-foot">
+        <button class="nav-item" onClick={props.openSettings}>
+          <I.settings /> <span>{m().settings}</span>
+        </button>
+      </div>
+      <div class="resize-handle" onPointerDown={resize} title={m().dragResize} />
+    </aside>
+  );
+}
+
+/** 开着的会话处在哪一步：侧栏标题左边的点按它上色 */
+type Phase = "attention" | "busy" | "failed" | "idle";
+function phaseOf(s: SessionState): Phase {
+  if (s.attention) return "attention";
+  if (s.busy) return "busy";
+  for (let i = s.items.length - 1; i >= 0; i--) {
+    const item = s.items[i]!;
+    if (item.kind === "turn") return item.reason === "error" ? "failed" : "idle";
+  }
+  return "idle";
+}
+const phaseTitle = (p: Phase): string =>
+  ({ attention: m().phaseAttention, busy: m().phaseBusy, failed: m().phaseFailed, idle: m().phaseIdle })[p];
+
+/** 会话的标记：在等回答、在跑 */
+function Marks(props: { attention?: boolean; busy?: boolean | string }) {
+  return (
+    <Switch>
+      <Match when={props.attention}>
+        <span class="badge attention" title={m().waitingAnswer}>
+          <I.attention />
+        </span>
+      </Match>
+      <Match when={props.busy}>
+        <span class="badge busy-dot" title={typeof props.busy === "string" ? props.busy : m().working} />
+      </Match>
+    </Switch>
+  );
+}
+
+/** 侧栏里改名的输入框：出现时选中全部文字；回车、点到别处交出文字，Esc 交出 undefined */
+function RenameInput(props: { initial: string; placeholder: string; onDone: (value: string | undefined) => void }) {
+  let el!: HTMLInputElement;
+  let done = false;
+  const finish = (value: string | undefined) => {
+    if (done) return;
+    done = true;
+    props.onDone(value);
+  };
+  onMount(() => {
+    el.focus();
+    el.select();
+  });
+  return (
+    <input
+      ref={el}
+      class="session-rename"
+      value={props.initial}
+      placeholder={props.placeholder}
+      title={m().renameHint}
+      maxLength={200}
+      onClick={(e) => e.stopPropagation()}
+      onDblClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter" && !e.isComposing) {
+          e.preventDefault();
+          finish(el.value);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          finish(undefined);
+        }
+      }}
+      onBlur={() => finish(el.value)}
+    />
+  );
+}
+
+function Workspace(props: { app: App; ws: string }) {
+  const st = props.app.state;
+  const w = () => st.workspaces[props.ws]!;
+  // 选中的、或者有会话开着的展开；用户点过就照用户的
+  const [chosen, setChosen] = createSignal<boolean | undefined>(undefined);
+  /** 这个工作区在标签页里开着的会话（子 Agent 的对话不算，它不列在侧栏） */
+  const mine = createMemo(() => Object.values(st.sessions).filter((s) => s.ws === props.ws && !s.watch));
+  const open = () => chosen() ?? (st.selected === props.ws || mine().length > 0 || w().pinned);
+  /** 会话：索引里的，加上开着、还没进索引的（新会话发第一条消息之前） */
+  const rows = createMemo(() => {
+    const listed = new Set(w().sessions.map((x) => x.id));
+    const fresh = mine()
+      .filter((s) => !listed.has(s.id))
+      .map((s) => ({ id: s.id, title: s.title ?? m().newSession, at: undefined as string | undefined, titledBy: undefined as "user" | "model" | undefined }));
+    return [...fresh, ...w().sessions.map((x) => ({ id: x.id, title: x.title, at: x.at, titledBy: x.titledBy }))];
+  });
+  /** 有哪个起着的 jade 能改名（会话索引是全局的，用哪个都行） */
+  const canRename = () => Object.values(st.workspaces).some((x) => x.info?.services.rename);
+  /** 正看着的会话：子 Agent 的对话算在打开它的会话上 */
+  const viewing = () => {
+    const s = st.current ? st.sessions[st.current] : undefined;
+    return s?.watch ? s.watch.parent : st.current;
+  };
+  return (
+    <div class="workspace">
+      <div class={`workspace-row ${st.selected === props.ws && !st.current ? "current" : ""}`} title={w().cwd} onClick={() => setChosen(!open())}>
+        {/* 平时是文件夹（展开时是打开的文件夹），指上去换成箭头 */}
+        <span class={`twisty ${open() ? "open" : ""}`}>
+          <Show when={open()} fallback={<I.folder size={14} class="folder" />}>
+            <I.folderOpen size={14} class="folder" />
+          </Show>
+          <I.collapsed size={14} class="chev" />
+        </span>
+        <span class="name">
+          {displayName(st, props.ws).name}
+          <Show when={displayName(st, props.ws).parent}>{(p) => <span class="t-dim parent"> · {p()}</span>}</Show>
+        </span>
+        <Show when={!open()}>
+          <Marks attention={mine().some((s) => s.attention)} busy={mine().some((s) => s.busy)} />
+        </Show>
+        <Show when={w().process === "failed"}>
+          <span class="badge failed" title={m().notRunning(w().failure ?? "")}>
+            <I.error size={13} />
+          </span>
+        </Show>
+        <button
+          class="icon-button"
+          title={m().newInFolder}
+          onClick={(e) => {
+            e.stopPropagation();
+            void props.app.newSession(props.ws);
+          }}
+        >
+          <I.new />
+        </button>
+        <button
+          class="icon-button"
+          title={m().deleteFolder}
+          onClick={(e) => {
+            e.stopPropagation();
+            void props.app.deleteFolder(props.ws);
+          }}
+        >
+          <I.remove />
+        </button>
+      </div>
+      <Show when={open()}>
+        <div class="sessions">
+          <For each={rows()}>
+            {(r) => {
+              const s = () => st.sessions[r.id];
+              const title = () => s()?.title ?? r.title;
+              // 改名：标题换成输入框，回车或点到别处保存，Esc 取消；用户起过名字时框里是它，否则空着（占位文字是现在的标题）
+              const [editing, setEditing] = createSignal(false);
+              const rename = () => {
+                if (canRename()) setEditing(true);
+              };
+              return (
+                <div
+                  class={`session ${viewing() === r.id ? "current" : ""} ${s() ? `open ${phaseOf(s()!)}` : ""} ${editing() ? "editing" : ""}`}
+                  title={editing() ? undefined : s() ? phaseTitle(phaseOf(s()!)) : undefined}
+                  onClick={() => {
+                    if (!editing()) void props.app.openSession(props.ws, r.id);
+                  }}
+                >
+                  <Show when={editing()} fallback={<span class="session-title" onDblClick={(e) => (e.stopPropagation(), rename())}>{title()}</span>}>
+                    <RenameInput
+                      initial={r.titledBy === "user" ? title() : ""}
+                      placeholder={title()}
+                      onDone={(value) => {
+                        setEditing(false);
+                        if (value !== undefined && value.trim() !== (r.titledBy === "user" ? title() : "")) void props.app.renameSession(props.ws, r.id, value);
+                      }}
+                    />
+                  </Show>
+                  <Show when={!editing()}>
+                  <Show when={!s()?.attention && !s()?.busy}>
+                    <span class="when t-dim">{ago(r.at)}</span>
+                  </Show>
+                  {/* 在跑：左边的点在闪，不再加转圈 */}
+                  <Marks attention={s()?.attention} />
+                  <Show when={canRename()}>
+                    <button
+                      class="icon-button"
+                      title={m().renameSession}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        rename();
+                      }}
+                    >
+                      <I.pencil />
+                    </button>
+                  </Show>
+                  <CopyId id={r.id} />
+                  <button
+                    class="icon-button"
+                    title={m().deleteSession}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void props.app.deleteSession(props.ws, r.id);
+                    }}
+                  >
+                    <I.remove />
+                  </button>
+                  <Show when={s()}>
+                    <button
+                      class="icon-button close"
+                      title={m().closeSession}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void props.app.closeSession(r.id);
+                      }}
+                    >
+                      <I.close />
+                    </button>
+                  </Show>
+                  </Show>
+                </div>
+              );
+            }}
+          </For>
+          <Show when={rows().length === 0}>
+            <div class="session t-dim">{m().noSessions}</div>
+          </Show>
+          <Show when={w().more}>
+            <button class="link more" onClick={() => void props.app.showMore(props.ws)}>
+              {m().showMore}
+            </button>
+          </Show>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+/** 状态栏放不下时先收起来的顺序：压缩、分支、输入输出、花费、tps、缓存；插件要求 keep 的不收 */
+const COLLAPSE_KEYS = ["compact", "branch", "tokens", "money", "speed", "cache"] as const;
+
+/** 放回来时留的余量：速度、token 的文字宽一点窄一点时不至于收起来又放回去 */
+const SLACK = 8;
+
+type StatusPart = { text: string; tone?: StatusSegment["tone"] };
+
+function StatusBar(props: { app: App }) {
+  const st = props.app.state;
+  const s = () => (st.current ? st.sessions[st.current] : undefined);
+  const ws = () => s()?.ws ?? st.selected;
+  const w = () => (ws() ? st.workspaces[ws()!] : undefined);
+  const statusKeys = () => Object.keys(s()?.status ?? {});
+  const compactPlugin = () => statusKeys().find((p) => s()?.status[p]?.role === "compact");
+  const costPlugin = () => statusKeys().find((p) => s()?.status[p]?.role === "cost");
+  const statusKey = (plugin: string) => (plugin === compactPlugin() ? "compact" : plugin === costPlugin() ? "money" : `status:${plugin}`);
+  /** 花费那段：role === "cost" 的 short 只是金额，前面的"花费"按界面语言写；没有 short 时照原文 */
+  const statusText = (seg: StatusSegment) => (seg.role === "cost" && seg.short ? m().spentMoney(seg.short) : seg.text);
+  /** 一段现在文字是什么；没有这一段时 undefined（也用来判断该不该收起） */
+  const part = (key: string): StatusPart | undefined => {
+    const statusOf = (plugin: string): StatusPart | undefined => {
+      const seg = s()?.status[plugin];
+      return seg ? { text: statusText(seg), ...(seg.tone ? { tone: seg.tone } : {}) } : undefined;
+    };
+    switch (key) {
+      case "branch": {
+        const b = w()?.info?.branch;
+        return b ? { text: b } : undefined;
+      }
+      case "compact": {
+        const p = compactPlugin();
+        return p ? statusOf(p) : undefined;
+      }
+      case "money": {
+        const p = costPlugin();
+        return p ? statusOf(p) : undefined;
+      }
+      case "tokens": {
+        const v = s()?.usage.spent;
+        return v ? { text: m().spent(tokens(v.input), tokens(v.output)) } : undefined;
+      }
+      case "speed": {
+        const v = s()?.usage.speed;
+        return v ? { text: speedText(v) } : undefined;
+      }
+      case "cache": {
+        const c = s()?.usage.cache;
+        return c ? { text: cacheText(c) } : undefined;
+      }
+      default:
+        return key.startsWith("status:") ? statusOf(key.slice(7)) : undefined;
+    }
+  };
+  /** 可以收起的段，先收的在前；别的插件的状态排在这六个之后 */
+  const collapsible = () => {
+    const keys: string[] = [...COLLAPSE_KEYS];
+    for (const plugin of statusKeys()) {
+      const seg = s()?.status[plugin];
+      if (plugin === compactPlugin() || plugin === costPlugin() || seg?.keep) continue;
+      keys.push(`status:${plugin}`);
+    }
+    return keys.filter((key) => part(key) !== undefined);
+  };
+  const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(new Set());
+  const hidden = (key: string) => collapsed().has(key);
+  const hiddenParts = createMemo(() =>
+    collapsible().flatMap((key) => {
+      const p = hidden(key) ? part(key) : undefined;
+      return p ? [p] : [];
+    }),
+  );
+  /** 一行放不下就按 collapsible 的顺序一段一段收起来，收下的放进 ⋯ 的菜单 */
+  let bar!: HTMLElement;
+  let raf = 0;
+  const over = (slack = 0) => {
+    if (!bar || !bar.clientWidth) return false;
+    const cs = getComputedStyle(bar);
+    const room = bar.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+    const gap = parseFloat(cs.columnGap) || 0;
+    const widths = [...bar.children]
+      .filter((el) => getComputedStyle(el).display !== "none")
+      .map((el) => el.getBoundingClientRect().width);
+    return widths.reduce((a, b) => a + b, 0) + gap * Math.max(0, widths.length - 1) > room - slack + 0.5;
+  };
+  /** 一段的元素（按 data-sk）；收起时也留在 DOM 里 */
+  const elsOf = (key: string) => [...bar.querySelectorAll<HTMLElement>("[data-sk]")].filter((el) => el.dataset.sk === key);
+  /** 集合没变就不写：每个 rAF 都写一次会让“更多状态”的菜单跟着重新算 */
+  const commit = (next: ReadonlySet<string>, was: ReadonlySet<string>) => {
+    if (next.size === was.size && [...next].every((key) => was.has(key))) return;
+    setCollapsed(next);
+  };
+  const fit = () => {
+    if (!bar) return;
+    const order = collapsible();
+    const before = collapsed();
+    const current = new Set([...before].filter((key) => order.includes(key)));
+    commit(new Set(current), before);
+    // 放不下：按顺序再收起来一段
+    for (const key of order) {
+      if (!over()) break;
+      if (current.has(key)) continue;
+      current.add(key);
+      setCollapsed(new Set(current));
+    }
+    // 放得下：从最重要的收起项开始试着放回来。先只动 DOM 量，不走 collapsed：
+    // 中途写进信号会让“更多状态”的菜单跟着卸掉重建，正展开着也会被收起来
+    if (!over()) {
+      for (let i = order.length - 1; i >= 0; i--) {
+        const key = order[i]!;
+        if (!current.has(key)) continue;
+        const els = elsOf(key);
+        for (const el of els) el.classList.remove("status-hidden");
+        if (over(SLACK)) {
+          for (const el of els) el.classList.add("status-hidden");
+          break;
+        }
+        current.delete(key);
+      }
+      commit(new Set(current), before);
+    }
+  };
+  const scheduleFit = () => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      fit();
+    });
+  };
+  createEffect(() => {
+    collapsible();
+    slots.version();
+    void m().moreStatus;
+    scheduleFit();
+  });
+  onMount(() => {
+    // 第一次先同步量一次，避免先画出一行溢出的再收起来
+    fit();
+    const ro = new ResizeObserver(scheduleFit);
+    ro.observe(bar);
+    scheduleFit();
+    onCleanup(() => {
+      ro.disconnect();
+      cancelAnimationFrame(raf);
+      raf = 0;
+    });
+  });
+  return (
+    <footer class="statusbar" ref={bar}>
+      <div class="statusbar-side">
+        <Show when={w()?.info?.branch}>
+          <span title={m().gitBranch} data-sk="branch" classList={{ "status-hidden": hidden("branch") }}>
+            <I.branch /> {w()!.info!.branch}
+          </span>
+        </Show>
+        <Jobs app={props.app} session={st.current} />
+        <For each={slots.status("left")}>
+          {(it) => (
+            <SlotMount
+              class="status-slot"
+              plugin={it.plugin}
+              key={`${it.plugin}:${it.id}`}
+              context={() => createWebContext(props.app, it.plugin)}
+              render={(el, ctx) => it.render(el, ctx)}
+            />
+          )}
+        </For>
+      </div>
+      <Show when={s()}>{(x) => <UsageSegments u={x().usage} limit={modelOf(st, x().id, x().ws).model?.contextWindow} hidden={hidden} />}</Show>
+      <For each={statusKeys()}>
+        {(plugin) => (
+          <Show when={s()?.status[plugin]}>
+            {(seg) => (
+              <span class={seg().tone ? `t-${seg().tone}` : undefined} data-sk={statusKey(plugin)} classList={{ "status-hidden": hidden(statusKey(plugin)) }}>
+                {statusText(seg())}
+              </span>
+            )}
+          </Show>
+        )}
+      </For>
+      <For each={slots.status("right")}>
+        {(it) => (
+          <SlotMount
+            class="status-slot"
+            plugin={it.plugin}
+            key={`${it.plugin}:${it.id}`}
+            context={() => createWebContext(props.app, it.plugin)}
+            render={(el, ctx) => it.render(el, ctx)}
+          />
+        )}
+      </For>
+      <Show when={hiddenParts().length > 0}>
+        <Menu class="status-more" align="right" up title={m().moreStatus} button={<I.more size={14} />}>
+          {() => (
+            <div class="status-more-list">
+              <For each={hiddenParts()}>
+                {(it) => <div class={it.tone ? `status-more-row t-${it.tone}` : "status-more-row"}>{it.text}</div>}
+              </For>
+            </div>
+          )}
+        </Menu>
+      </Show>
+    </footer>
+  );
+}
+
+/** 0.952 → 95.2%（最多一位小数） */
+const percent = (r: number) => `${Math.round(r * 1000) / 10}%`;
+
+const speedText = (v: { tps: number; live?: true }) => `${v.live ? "~" : ""}${v.tps >= 100 ? Math.round(v.tps) : v.tps.toFixed(1)} tok/s`;
+
+const cacheText = (c: { last: number; avg: number }) => m().cache(percent(c.last), percent(c.avg));
+
+/** 状态栏的用量：上下文、输出速度、缓存命中率（同终端界面） */
+function UsageSegments(props: { u: UsageInfo; limit?: number; hidden?: (key: string) => boolean }) {
+  /** 占上下文窗口的百分比；不知道窗口多大时 undefined */
+  const pct = () => (props.u.context !== undefined && props.limit ? Math.round((props.u.context / props.limit) * 100) : undefined);
+  const speed = () => props.u.speed;
+  const cache = () => props.u.cache;
+  // 这一次命中不到一半、又比平均低：缓存多半断了或过期了
+  const cacheLow = () => {
+    const c = cache();
+    return c !== undefined && c.last < 0.5 && c.last < c.avg;
+  };
+  return (
+    <>
+      <Show when={props.u.spent}>
+        {(v) => (
+          <span class="usage-spent" data-sk="tokens" classList={{ "status-hidden": props.hidden?.("tokens") }} title={m().spentHint}>
+            {m().spent(tokens(v().input), tokens(v().output))}
+          </span>
+        )}
+      </Show>
+      <Show when={props.u.context !== undefined}>
+        <span
+          class={(pct() ?? 0) >= 80 ? "t-warn" : ""}
+          title={m().contextHint}
+        >
+          {m().ctx} {tokens(props.u.context)}
+          <Show when={pct() !== undefined}>
+            /{tokens(props.limit)} ({pct()}%)
+          </Show>
+        </span>
+      </Show>
+      <Show when={speed()}>
+        {(v) => (
+          <span class="usage-speed" data-sk="speed" classList={{ "status-hidden": props.hidden?.("speed") }} title={v().live ? m().speedLive : m().speedLast}>
+            {speedText(v())}
+          </span>
+        )}
+      </Show>
+      <Show when={cache()}>
+        {(c) => (
+          <span class={cacheLow() ? "t-warn" : undefined} data-sk="cache" classList={{ "status-hidden": props.hidden?.("cache") }} title={m().cacheHint}>
+            {cacheText(c())}
+          </span>
+        )}
+      </Show>
+    </>
+  );
+}
+
+/** 提示：输入框上方居中的一条小胶囊，最多三条，过一会儿自己消失；鼠标停在上面时不消失，点一下就关 */
+function Toasts(props: { app: App; updates?: Updates | undefined }) {
+  const timers = new Map<number, ReturnType<typeof setTimeout>>();
+  const [hover, setHover] = createSignal(false);
+  const life = (t: { level: string; link?: unknown }) => (t.link ? 20_000 : t.level === "info" ? 4000 : 8000);
+  createEffect(() => {
+    const list = props.app.state.toasts;
+    const keep = new Set(list.map((t) => t.key));
+    for (const [k, timer] of timers) if (!keep.has(k)) (clearTimeout(timer), timers.delete(k));
+    if (hover()) return;
+    for (const t of list) {
+      if (timers.has(t.key)) continue;
+      timers.set(
+        t.key,
+        setTimeout(() => {
+          timers.delete(t.key);
+          props.app.dismiss(t.key);
+        }, life(t)),
+      );
+    }
+  });
+  // 停在上面：先不走，移开后重新计时
+  createEffect(
+    on(hover, (h) => {
+      if (!h) return;
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    }),
+  );
+  onCleanup(() => timers.forEach(clearTimeout));
+  return (
+    <div class="toasts" onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
+      <For each={props.app.state.toasts.slice(-3)}>
+        {(t) => (
+          <div class={`toast ${t.level}`} role={t.level === "error" ? "alert" : "status"} onClick={() => props.app.dismiss(t.key)}>
+            <Txt t={t.message} />
+            <Show when={t.link && (t.link.run || props.updates) ? t.link : undefined}>
+              {(l) => (
+                <button
+                  class="toast-link"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const { run, url } = l();
+                    if (run) run();
+                    else if (url) void props.updates!.open(url).catch(() => {});
+                    props.app.dismiss(t.key);
+                  }}
+                >
+                  {l().label}
+                </button>
+              )}
+            </Show>
+          </div>
+        )}
+      </For>
+    </div>
+  );
+}

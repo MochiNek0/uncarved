@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { UI } from "../src/index.ts";
-import type { CommandContext, Commands } from "@uncarved/jade-api/services";
+import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import { Memory, memoryTool, projectRoot } from "../plugins/memory/memory.ts";
 import { MODEL, say, cleanup, scriptedHost, textOf, use } from "./scripted-ui.ts";
 import { plain as plainText } from "../plugins/tui/screen.ts";

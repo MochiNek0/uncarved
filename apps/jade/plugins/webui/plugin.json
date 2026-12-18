@@ -1,0 +1,15 @@
+{
+  "id": "jade/webui",
+  "version": "0.1.0",
+  "api": "^1",
+  "entry": "./index.ts",
+  "provides": ["frontend@1", "ui@1"],
+  "optional": ["jade@1"],
+  "frontend": { "name": "webui", "flag": "--web", "sessions": false },
+  "config": {
+    "port": {
+      "default": 4747,
+      "description": "the port jade --web listens on at 127.0.0.1 (another one is picked when it is taken); --port overrides it"
+    }
+  }
+}

@@ -4,7 +4,7 @@ import { afterEach, expect, test } from "bun:test";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 import type { UI } from "../src/index.ts";
-import type { CommandContext, Commands } from "@uncarved/jade-api/services";
+import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import { cleanup, say, scriptedHost, textOf } from "./scripted-ui.ts";
 
 afterEach(cleanup);

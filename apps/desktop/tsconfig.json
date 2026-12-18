@@ -15,5 +15,5 @@
     "types": ["bun", "vite/client"],
     "customConditions": ["bun"]
   },
-  "include": ["src", "test", "scripts", "vite.config.ts"]
+  "include": ["src", "scripts", "vite.config.ts"]
 }

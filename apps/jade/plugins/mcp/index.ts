@@ -11,7 +11,9 @@
 
 import path from "node:path";
 import { definePlugin, type Cli, type ProcessContext, type Text, type Tool, type Trust, type UI } from "@uncarved/jade-api";
-import type { Commands, Models, Prompts } from "@uncarved/jade-api/services";
+import type { Commands } from "../commands/types.ts";
+import type { Models } from "../models/types.ts";
+import type { Prompts } from "../prompts/types.ts";
 import { deferBudget, deferredPrompt, loadedIn, SEARCH_TOOL, searchTool, toolTokens, type Deferrable } from "./defer.ts";
 import { describeServer, loadMcpConfig, McpClient, mcpCacheKey, McpToolCache, mcpTools, mcpTrustHash, type McpServerEntry } from "./mcp.ts";
 import { manageMcp, manageUsage } from "./install.ts";

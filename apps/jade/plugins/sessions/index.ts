@@ -9,7 +9,8 @@ import { access, appendFile, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import type { UserInput } from "uncarved";
 import { definePlugin, type Draft } from "@uncarved/jade-api";
-import type { Commands, SessionIndex, SessionSummary } from "@uncarved/jade-api/services";
+import type { Commands } from "../commands/types.ts";
+import type { SessionIndex, SessionSummary } from "./types.ts";
 
 const TITLE_CHARS = 80;
 /** 起的名字（用户的、模型的）最多这么多字 */

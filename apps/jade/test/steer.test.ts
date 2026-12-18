@@ -4,7 +4,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { appendFile, readFile } from "node:fs/promises";
 import path from "node:path";
-import type { Renderers, Steer } from "@uncarved/jade-api/services";
+import type { Renderers } from "../plugins/renderers/types.ts";
+import type { Steer } from "../plugins/steer/types.ts";
 import { MARKER } from "../plugins/steer/index.ts";
 import { cleanup, say, scriptedHost, textOf, use } from "./scripted-ui.ts";
 

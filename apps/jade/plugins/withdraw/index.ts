@@ -11,7 +11,8 @@
 
 import type { Message } from "uncarved";
 import { definePlugin, type Span } from "@uncarved/jade-api";
-import type { Renderers, Withdraw } from "@uncarved/jade-api/services";
+import type { Renderers } from "../renderers/types.ts";
+import type { Withdraw } from "./types.ts";
 
 const ID = "jade/withdraw";
 /** derived 里：撤回的消息在内核状态里的下标 */

@@ -8,7 +8,7 @@ import { realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { GatedToolCall, GateResult } from "uncarved";
-import type { ApprovalMode } from "@uncarved/jade-api/services";
+import type { ApprovalMode } from "./types.ts";
 import { validate } from "./schema.ts";
 
 /**

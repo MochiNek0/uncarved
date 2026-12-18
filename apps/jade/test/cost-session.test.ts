@@ -1,8 +1,8 @@
 // jade/cost：插件自己发的请求（没记模型名）按会话用的模型算钱，不按新会话的默认。
 
 import { expect, test } from "bun:test";
-import type { Models } from "@uncarved/jade-api/services";
-import { PLUGIN_REQUEST } from "@uncarved/jade-api/usage";
+import type { Models } from "../plugins/models/types.ts";
+import { PLUGIN_REQUEST } from "../plugins/cost/usage.ts";
 import { pricer } from "../plugins/cost/index.ts";
 
 test("a plugin request is priced at the model its session uses, not the default for new sessions", () => {

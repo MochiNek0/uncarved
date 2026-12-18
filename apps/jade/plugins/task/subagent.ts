@@ -7,7 +7,28 @@
 import type { Block, ChildRef, EventDataMap, Message, SessionRef, Tool, ToolResult, Usage } from "uncarved";
 import { ProviderError } from "uncarved";
 import type { ChildSession, Job, Text } from "@uncarved/jade-api";
-import { PLUGIN_REQUEST, usageTally } from "@uncarved/jade-api/usage";
+
+const PLUGIN_REQUEST = "";
+const USAGE_FIELDS = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const;
+function usageTally() {
+  const total: Required<Usage> = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  const byModel: Record<string, Usage> = {};
+  return {
+    total,
+    byModel,
+    add(model: string, u: Usage | undefined) {
+      if (!u) return;
+      const bucket = (byModel[model] ??= {});
+      for (const k of USAGE_FIELDS) {
+        const v = u[k];
+        if (typeof v === "number" && Number.isFinite(v)) {
+          total[k] += v;
+          bucket[k] = (bucket[k] ?? 0) + v;
+        }
+      }
+    },
+  };
+}
 
 /** ctx.progress 推送的内容 */
 export type TaskProgress =

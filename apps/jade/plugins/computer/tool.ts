@@ -19,6 +19,8 @@ import path from "node:path";
 import type { Block, Message, Tool, ToolResult } from "uncarved";
 import { StoppedError, stoppedText, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 import { HINTS, type Platform } from "./platform.ts";
+import { KEEP_READS, realtimeOf } from "./describe.ts";
+export { KEEP_READS, realtimeOf };
 import type { Heard, Speech } from "./speech.ts";
 import { MAX_LOG_CHARS, scriptRunner, type ScriptHost, type ScriptResult } from "./script.ts";
 import { Clock, timedDriver, type Timing } from "./timing.ts";
@@ -205,11 +207,6 @@ export function expanderNote(expanders: readonly { name: string; before: string;
 const PAGE_HEAD = "All the text of the page";
 /** read 结果里链接那段的开头 */
 const LINKS_HEAD = "Links on the page (title -> address): to open one, type its address into the address bar or click it; do not make up addresses:";
-/**
- * 子会话里 read 的整页文字只留最近这么多份，更早的省略（elideOldReads）。一份常有一两万字，读完一篇还一直留着，
- * 之后每轮重发：linux.sb 精选读了 7 页，子会话输入 73.6 万 token（2026-12-04）
- */
-export const KEEP_READS = 2;
 /**
  * 只做了一步的调用之后，附在结果里的提醒。主会话交任务时常写"一次点一个""每点一下页面可能会变""报告每一步之后的样子"，
  * deepseek 照任务原文做，压过系统提示词和任务末尾的 HOW_TO_WORK（评测台 numbers 6 次里 2 次一次点一个圆圈，12 轮）。
@@ -1016,19 +1013,6 @@ export function describeElement(e: Element, n: number, shot: Screen): string {
 
 /** 一个控件的说法：button "Save"、没有名字的 cell */
 const named = (e: Element) => `${e.role}${e.name.trim() ? ` ${JSON.stringify(e.name.trim().slice(0, 60))}` : ""}`;
-
-/**
- * 这次调用按 realtime 跑不跑：模型给了就照它的；没给时，一串里按住了键（key_down、带 ms 的 key）就按 realtime 跑，导出给 delegate 和测试。
- * 按住键是在玩动作游戏，每步之后等画面停下来、比较画面只会把动作拆散：一个子 agent 交接时没带上 realtime，
- * 16 步的 key 列表跑了 49 秒，上一个同样长的带 realtime 的 5 秒（造梦西游三，2026-12-05）。不看 code：脚本里写不写是模型的事
- */
-export function realtimeOf(input: unknown): boolean {
-  const i = (input ?? {}) as { realtime?: unknown; actions?: unknown; steps?: unknown; code?: unknown };
-  if (typeof i.realtime === "boolean") return i.realtime;
-  if (i.code !== undefined) return false;
-  const list = Array.isArray(i.actions) ? i.actions : Array.isArray(i.steps) ? i.steps : undefined;
-  return !!list?.some((s: Step | undefined) => s?.action === "key_down" || (s?.action === "key" && s.ms !== undefined));
-}
 
 /** 视频里的时间：m:ss（不到一小时）或 h:mm:ss；frac 时带一位小数 */
 export function clock(t: number, frac = false): string {

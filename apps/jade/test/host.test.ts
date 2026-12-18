@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { MemoryTrustStore } from "uncarved";
 import { FAULT_LIMIT, PluginError, PluginHost, pluginsCommand, ServiceUnavailable, StaleContext } from "../src/index.ts";
 import { info, world } from "./helpers.ts";
 
@@ -205,6 +206,28 @@ describe("cli@1", () => {
     expect(host.cliCommand("hello")).toBeUndefined();
     await host.close();
   });
+
+  test("user-layer cli subcommand overrides bundled and restores bundled on quarantine; project cannot override bundled", async () => {
+    const w = await world();
+    await w.plugin("bundled", { id: "b", optional: ["cli@1"] }, `export default { process(ctx) {
+      ctx.service("cli@1").register({ name: "demo", run: () => "bundled" });
+    } };`);
+    await w.plugin("user", { id: "u", optional: ["cli@1"] }, `export default { process(ctx) {
+      ctx.service("cli@1").register({ name: "demo", run: () => "user" });
+    } };`);
+    await w.plugin("project", { id: "p", optional: ["cli@1"] }, `export default { process(ctx) {
+      ctx.service("cli@1").register({ name: "demo", run: () => "project" });
+    } };`);
+    const host = await w.start({ trust: { trust: new MemoryTrustStore(), confirm: async () => true } });
+    try {
+      expect(host.cliCommand("demo")?.plugin).toBe("u");
+      expect(w.reports).toContain('"jade demo" from p was skipped: u already registered it');
+      await host.quarantine("u", "test");
+      expect(host.cliCommand("demo")?.plugin).toBe("b");
+    } finally {
+      await host.close();
+    }
+  });
 });
 
 describe("crash loops", () => {
@@ -293,5 +316,132 @@ describe("trust@1", () => {
     expect(await g.__trust!.b!.has("h2")).toBe(false);
     await host.close();
     delete g.__trust;
+  });
+});
+
+describe("jade@1 client & call", () => {
+  test("manifest client/replaces appear on jade@1.plugins(), and jade@1.call invokes only the plugin's own non-project service through the membrane", async () => {
+    const w = await world();
+    await w.plugin(
+      "bundled",
+      { id: "acme/svc", provides: ["svc@1"], exposes: { "svc@1": ["echo", "boom", "trap"] }, client: "./client.js" },
+      `export default { process(ctx) { ctx.provide("svc@1", { echo: (x) => "hi:" + x, boom: () => { throw new Error("nope"); }, get trap() { return () => "nope"; }, hidden: () => "no" }); } };`,
+    );
+    await w.plugin(
+      "bundled",
+      { id: "acme/internal", provides: ["internal@1"] },
+      `export default { process(ctx) { ctx.provide("internal@1", { secret: () => "no" }); } };`,
+    );
+    await w.plugin(
+      "bundled",
+      { id: "acme/plain", requires: ["jade@1"] },
+      `export default { process(ctx) { globalThis.__jadePlain = ctx.require("jade@1"); } };`,
+    );
+    await w.plugin(
+      "user",
+      { id: "acme/front", requires: ["jade@1"], replaces: ["jade/other"], client: "./ui.js", frontend: { name: "front", default: true } },
+      `export default { process(ctx) { globalThis.__jadeFront = ctx.require("jade@1"); } };`,
+    );
+    const host = await w.start();
+    const g = globalThis as {
+      __jadeFront?: { plugins(): { id?: string; client?: string; replaces?: string[] }[]; call(p: string, s: string, m: string, a?: unknown[]): Promise<unknown> };
+      __jadePlain?: { call(p: string, s: string, m: string, a?: unknown[]): Promise<unknown> };
+    };
+    try {
+      const ps = g.__jadeFront!.plugins();
+      expect(ps.find((p) => p.id === "acme/svc")).toMatchObject({ client: "./client.js" });
+      expect(ps.find((p) => p.id === "acme/front")).toMatchObject({ client: "./ui.js", replaces: ["jade/other"] });
+
+      expect(await g.__jadeFront!.call("acme/svc", "svc@1", "echo", ["world"])).toBe("hi:world");
+      // 经过膜，抛出的错误是 PluginError 且归属提供者
+      let caught: unknown;
+      try {
+        await g.__jadeFront!.call("acme/svc", "svc@1", "boom", []);
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(PluginError);
+      expect((caught as PluginError).plugin).toBe("acme/svc");
+      // 冒充别的插件、调核心服务、调无 client 的插件、调 getter、或由非前端插件调用均被拒
+      await expect(g.__jadeFront!.call("acme/other", "svc@1", "echo", ["x"])).rejects.toThrow("does not provide");
+      await expect(g.__jadeFront!.call("jade", "jade@1", "plugins", [])).rejects.toThrow("cannot be called");
+      await expect(g.__jadeFront!.call("acme/internal", "internal@1", "secret", [])).rejects.toThrow("does not expose internal@1.secret");
+      await expect(g.__jadeFront!.call("acme/svc", "svc@1", "hidden", [])).rejects.toThrow("does not expose svc@1.hidden");
+      await expect(g.__jadeFront!.call("acme/svc", "svc@1", "trap", [])).rejects.toThrow("has no method");
+      await expect(g.__jadePlain!.call("acme/svc", "svc@1", "echo", ["x"])).rejects.toThrow("only frontend plugins");
+    } finally {
+      await host.close();
+      delete g.__jadeFront;
+      delete g.__jadePlain;
+    }
+  });
+});
+
+describe("lightweight frontend & lazy activation", () => {
+  test("a frontend with sessions: false only activates itself and its dependencies, while jade@1.plugins() still reports planned clients", async () => {
+    const w = await world();
+    const g = globalThis as { __boot?: string[]; __webJade?: { plugins(): { id?: string; state: string; client?: string; clientPages?: unknown[] }[] } };
+    g.__boot = [];
+    await w.plugin(
+      "bundled",
+      { id: "acme/web", provides: ["frontend@1"], optional: ["jade@1"], frontend: { name: "web", flag: "--web", sessions: false } },
+      `export default { process(ctx) { globalThis.__boot.push("web"); globalThis.__webJade = ctx.service("jade@1"); ctx.provide("frontend@1", { run: async () => 0 }); } };`,
+    );
+    await w.plugin(
+      "bundled",
+      {
+        id: "acme/heavy",
+        client: "./client.js",
+        clientPages: [{ id: "heavy", where: "settings", title: { en: "Heavy", zh: "重插件" } }],
+      },
+      `export default { process() { globalThis.__boot.push("heavy"); } };`,
+    );
+    const host = await w.start({ flags: ["--web"] });
+    try {
+      expect(g.__boot).toEqual(["web"]);
+      const heavy = g.__webJade!.plugins().find((p) => p.id === "acme/heavy");
+      expect(heavy).toMatchObject({ state: "active", client: "./client.js", clientPages: [{ id: "heavy", where: "settings" }] });
+    } finally {
+      await host.close();
+      delete g.__boot;
+      delete g.__webJade;
+    }
+  });
+
+  test("activation: session defers import until prepareSession(), and on-demand defers until jade@1.call", async () => {
+    const w = await world();
+    const g = globalThis as { __lazy?: string[]; __lazyFront?: { call(p: string, s: string, m: string, a?: unknown[]): Promise<unknown>; services(): { service: string; provider: string }[] } };
+    g.__lazy = [];
+    await w.plugin(
+      "bundled",
+      { id: "acme/front", requires: ["jade@1"], frontend: { name: "front", default: true } },
+      `export default { process(ctx) { globalThis.__lazy.push("front"); globalThis.__lazyFront = ctx.require("jade@1"); } };`,
+    );
+    await w.plugin(
+      "bundled",
+      { id: "acme/sess", activation: "session" },
+      `export default { process() { globalThis.__lazy.push("sess"); }, session() {} };`,
+    );
+    await w.plugin(
+      "bundled",
+      { id: "acme/ondemand", activation: "on-demand", provides: ["od@1"], exposes: { "od@1": ["ping"] }, client: "./client.js" },
+      `export default { process(ctx) { globalThis.__lazy.push("ondemand"); ctx.provide("od@1", { ping: () => "pong" }); } };`,
+    );
+    const host = await w.start();
+    try {
+      expect(g.__lazy).toEqual(["front"]);
+      // 懒激活插件的服务在诊断列表里依然可见
+      expect(g.__lazyFront!.services().some((s) => s.service === "od@1" && s.provider === "acme/ondemand")).toBe(true);
+
+      await host.prepareSession();
+      expect(g.__lazy).toEqual(["front", "sess"]);
+
+      expect(await g.__lazyFront!.call("acme/ondemand", "od@1", "ping", [])).toBe("pong");
+      expect(g.__lazy).toEqual(["front", "sess", "ondemand"]);
+    } finally {
+      await host.close();
+      delete g.__lazy;
+      delete g.__lazyFront;
+    }
   });
 });

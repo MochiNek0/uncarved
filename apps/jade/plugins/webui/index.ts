@@ -1,0 +1,238 @@
+// jade/webui：jade --web，界面由 jade 自己经 127.0.0.1 上的 HTTP 服务提供，浏览器或桌面版的壳打开它（docs/design/web.md）。
+// 这个进程自己不开会话：每个工作区由界面经 /ws 起一个 jade --desktop，协议见 desktop.md。
+
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
+import { format, inspect, stripVTControlCharacters, type InspectOptions } from "node:util";
+import { fileURLToPath } from "node:url";
+import { definePlugin, type Frontend, type Jade, type PluginStatus, type UI } from "@uncarved/jade-api";
+import { readImage } from "./files.ts";
+import { startPreviewServer } from "./preview.ts";
+import { fetchRemoteImage, purgeRemoteImages } from "./remote-image.ts";
+import { type ClientPlugin, fileApi, startWebServer } from "./server.ts";
+import { listShells } from "./terminal.ts";
+
+const USAGE = `usage: jade --web [--port <n>] [--no-open] [folder]
+
+Serves Jade's window as a web page at 127.0.0.1 and opens it in the browser.
+Each folder you open in it runs its own jade --desktop. Runs until Ctrl+C (or until stdin closes when it is not a terminal).
+  --port <n>   listen on this port (default: the "port" setting of jade/webui, 4747; another one is picked when it is taken)
+  --no-open    do not open the browser
+  folder       select this folder at start (default: the working directory, unless it is your home directory)
+When stdout is not a terminal, the address is printed as one line of JSON, {"url": ...}, and the browser is not opened.`;
+
+/** 不能提问：问题都在各个工作区的 jade --desktop 里问 */
+const ui: UI = {
+  interactive: false,
+  notify(message, level = "info") {
+    process.stderr.write(`${level === "info" ? "" : `[${level}] `}${stripVTControlCharacters(String(message))}\n`);
+  },
+  select: async () => undefined,
+  input: async () => undefined,
+};
+
+const version = (() => {
+  try {
+    return (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version?: string }).version;
+  } catch {
+    return undefined;
+  }
+})();
+
+/** 用户加过的文件夹：记在 $JADE_HOME/state/web.json，浏览器和桌面版看到同一份（端口会变，浏览器的 localStorage 按 origin 分） */
+function folderStore(home: string) {
+  const file = path.join(home, "state", "web.json");
+  const read = async (): Promise<string[]> => {
+    try {
+      const data = JSON.parse(await readFile(file, "utf8")) as { folders?: unknown };
+      return Array.isArray(data.folders) ? data.folders.filter((f): f is string => typeof f === "string") : [];
+    } catch {
+      return [];
+    }
+  };
+  let writing = Promise.resolve();
+  const write = (folders: string[]) => {
+    const next = writing
+      .catch(() => {})
+      .then(async () => {
+        await mkdir(path.dirname(file), { recursive: true });
+        const tmp = `${file}.${process.pid}.tmp`;
+        await writeFile(tmp, `${JSON.stringify({ folders }, null, 2)}\n`);
+        await rename(tmp, file);
+      });
+    writing = next.catch(() => {});
+    return next;
+  };
+  return { read, write };
+}
+
+/** 起 jade --desktop 用的参数：原进程是 --safe 起的（安全模式）时，子进程也带 --safe，不加载用户层、项目层插件 */
+export function childJadeArgs(entry: string, safe: boolean, execArgv: readonly string[] = process.execArgv): string[] {
+  return [...execArgv, entry, ...(safe ? ["--safe"] : [])];
+}
+
+function openBrowser(url: string): void {
+  const [cmd, args] = process.platform === "win32" ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]] : process.platform === "darwin" ? ["open", [url]] : ["xdg-open", [url]];
+  const child = spawn(cmd, args, { stdio: "ignore", detached: true });
+  child.on("error", () => process.stderr.write(`jade: cannot open the browser; open ${url}\n`));
+  child.unref();
+}
+
+export default definePlugin({
+  process(ctx) {
+    ctx.provide("ui@1", ui);
+    const folders = folderStore(ctx.home);
+    const frontend: Frontend = {
+      async run({ argv, signal, safe }) {
+        if (argv.includes("-h") || argv.includes("--help")) {
+          process.stdout.write(`${USAGE}\n`);
+          return 0;
+        }
+        // 非 TTY 时 stdout 专用于输出 {"url": ...} JSON：之后插件或依赖经 console 打的、直接写 stdout 的都改到 stderr（壳把 stderr 记进日志），
+        // 自己的网址那一行用保存的原方法写。激活阶段（这之前）打到 stdout 的行壳会跳过，它一直读到网址那一行为止
+        const outWrite = process.stdout.write.bind(process.stdout);
+        if (!process.stdout.isTTY) {
+          const toErr = (...a: unknown[]) => void process.stderr.write(`${format(...a)}\n`);
+          console.log = toErr;
+          console.info = toErr;
+          console.debug = toErr;
+          console.dir = (item?: unknown, options?: unknown) => void process.stderr.write(`${inspect(item, options as InspectOptions)}\n`);
+          console.table = toErr;
+          const errWrite = process.stderr.write.bind(process.stderr);
+          process.stdout.write = ((chunk: unknown, encoding?: unknown, cb?: unknown) =>
+            typeof encoding === "function"
+              ? errWrite(chunk as never, encoding as never)
+              : errWrite(chunk as never, encoding as never, cb as never)) as typeof process.stdout.write;
+        }
+        const cfgPort = ctx.config.port;
+        let port = typeof cfgPort === "number" && Number.isInteger(cfgPort) && cfgPort >= 0 && cfgPort <= 65535 ? cfgPort : 4747;
+        let open = process.stdout.isTTY === true;
+        let shell = false;
+        let folder: string | undefined;
+        for (let i = 0; i < argv.length; i++) {
+          const a = argv[i]!;
+          if (a === "--web") continue;
+          if (a === "--no-open") open = false;
+          else if (a === "--shell") shell = true;
+          else if (a === "--port") {
+            const raw = argv[++i];
+            if (!raw || !/^\d+$/.test(raw)) {
+              process.stderr.write(`--port needs a port number\n\n${USAGE}\n`);
+              return 2;
+            }
+            port = Number(raw);
+            if (!Number.isInteger(port) || port < 0 || port > 65535) {
+              process.stderr.write(`--port needs a port number\n\n${USAGE}\n`);
+              return 2;
+            }
+          } else if (!a.startsWith("-") && folder === undefined) folder = path.resolve(ctx.cwd, a);
+          else {
+            process.stderr.write(`unknown argument ${a}\n\n${USAGE}\n`);
+            return 2;
+          }
+        }
+        const samePath = (a: string, b: string) =>
+          process.platform === "win32" ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
+        if (folder === undefined && !samePath(ctx.cwd, homedir())) folder = ctx.cwd;
+
+        const uiDir = process.env.JADE_WEB_UI || fileURLToPath(new URL("./ui/", import.meta.url));
+        if (!existsSync(path.join(uiDir, "web.html"))) {
+          process.stderr.write(`jade: the window's files are missing (${uiDir}); in the repository, build them with: bun run --cwd apps/jade build\n`);
+          return 1;
+        }
+        // 子进程和这个进程是同一个 jade：同一个 node、同样的参数，不找 PATH 里的 jade（界面和协议必须同一个版本）
+        const entry = process.argv[1];
+        if (!entry) {
+          process.stderr.write("jade: cannot tell how this jade was started\n");
+          return 1;
+        }
+        const jade = ctx.service<Jade>("jade@1");
+        // 项目层的插件不加载 client（web.md 6.1、W7）；--safe 时宿主只激活 bundled，自然也只有它们的 client
+        const plugins: ClientPlugin[] = (jade?.plugins() ?? [])
+          .filter((p): p is PluginStatus & { id: string; client: string; layer: "bundled" | "user" } => p.state === "active" && typeof p.id === "string" && typeof p.client === "string" && (p.layer === "bundled" || p.layer === "user"))
+          .map((p) => ({
+            id: p.id,
+            layer: p.layer,
+            dir: p.dir,
+            client: p.client,
+            ...(p.clientPages?.length ? { pages: p.clientPages } : {}),
+            ...(p.replaces?.length ? { replaces: p.replaces } : {}),
+          }));
+        const remoteImageCacheDir = path.join(ctx.home, "cache", "remote-images");
+        void purgeRemoteImages(remoteImageCacheDir).catch(() => {});
+        const preview = await startPreviewServer();
+        try {
+          const server = await startWebServer({
+            ui: uiDir,
+            port,
+            shell,
+            previewPort: preview.port,
+            ...(folder ? { prewarm: folder } : {}),
+            plugins,
+            jade: { command: process.execPath, args: childJadeArgs(entry, safe === true) },
+            api: {
+              ...fileApi,
+              shells: () => listShells(),
+              previewUrl: (p) => {
+                if (typeof p.cwd !== "string" || typeof p.path !== "string") throw new Error("cwd and path must be strings");
+                return preview.urlFor(p.cwd, p.path);
+              },
+              remoteImage: (p) => {
+                if (typeof p.url !== "string") throw new Error("url must be a string");
+                return fetchRemoteImage(p.url, { cacheDir: remoteImageCacheDir });
+              },
+              info: () => ({ home: homedir(), folder: folder ?? null, version: version ?? null }),
+              folders: () => folders.read(),
+              setFolders: async (p) => {
+                if (!Array.isArray(p.folders) || !p.folders.every((f) => typeof f === "string")) throw new Error("folders must be a list of paths");
+                await folders.write(p.folders);
+              },
+              image: (p) => {
+                if (typeof p.path !== "string") throw new Error("path must be a string");
+                return readImage(typeof p.cwd === "string" ? p.cwd : "", p.path);
+              },
+            },
+          });
+
+          if (process.stdout.isTTY) outWrite(`Jade is at ${server.url}\nPress Ctrl+C to stop.\n`);
+          else outWrite(`${JSON.stringify({ url: server.url })}\n`);
+          if (open) openBrowser(server.url);
+
+          await new Promise<void>((done) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener("abort", finish);
+              process.off("SIGINT", finish);
+              process.off("SIGTERM", finish);
+              if (process.platform !== "win32") process.off("SIGHUP", finish);
+              process.stdin.off("end", finish);
+              process.stdin.off("error", finish);
+              done();
+            };
+            if (signal.aborted) return finish();
+            signal.addEventListener("abort", finish, { once: true });
+            process.on("SIGINT", finish);
+            process.on("SIGTERM", finish);
+            if (process.platform !== "win32") process.on("SIGHUP", finish);
+            // 壳（桌面版）关掉 stdin = 壳没了
+            if (!process.stdin.isTTY) {
+              process.stdin.on("end", finish);
+              process.stdin.on("error", finish);
+              process.stdin.resume();
+            }
+          });
+          await server.close();
+          return 0;
+        } finally {
+          await preview.close();
+        }
+      },
+    };
+    ctx.provide("frontend@1", frontend);
+  },
+});

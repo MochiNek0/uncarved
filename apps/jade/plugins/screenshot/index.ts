@@ -3,7 +3,9 @@
 // 访问网络的 URL 由 jade/approval 的关卡决定要不要问用户（effect 是 read，本机之外的 URL 会问）。
 
 import { definePlugin } from "@uncarved/jade-api";
-import type { Models, Prompts, Renderers } from "@uncarved/jade-api/services";
+import type { Models } from "../models/types.ts";
+import type { Prompts } from "../prompts/types.ts";
+import type { Renderers } from "../renderers/types.ts";
 import { findBrowser, screenshotTool } from "./tool.ts";
 
 /** 提示词里的一段：有截图工具时才加 */

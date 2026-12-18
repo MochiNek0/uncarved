@@ -8,7 +8,7 @@
 
 import type { Tool } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
-import type { Tools } from "@uncarved/jade-api/services";
+import type { Tools } from "./types.ts";
 
 /** 登记的工具，按登记顺序 */
 const registry: { tool: Tool; plugin: string; when?: () => boolean }[] = [];

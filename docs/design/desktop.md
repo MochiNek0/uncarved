@@ -1,6 +1,6 @@
 # 设计：桌面版的协议（jade --desktop）
 
-> 状态：协议的第一版在 jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），卡片（4.3）、协议补齐、本轮改动（5.5）也做了。外壳（窗口）在 `apps/desktop`（Tauri 2 + SolidJS），第 6 步 6a–6e 都已做，加上几轮界面的修整（设置、轨迹、模型选择器、活动和状态栏，第 13 节）；第 7 步的内存基准还没做。第 13 节是实现时和草案不同的地方。
+> 状态：协议的第一版在 jade 这一侧已实现（`apps/jade/plugins/desktop`，2026-12-07），卡片（4.3）、协议补齐、本轮改动（5.5）也做了。外壳（窗口）在 `apps/desktop`（Tauri 2），主界面源码现已迁入 `apps/jade/webui`（[web.md](./web.md)），第 6 步 6a–6e 都已做，加上几轮界面的修整（设置、轨迹、模型选择器、活动和状态栏，第 13 节）；第 7 步的内存基准还没做。第 13 节是实现时和草案不同的地方。
 > 2026-12-07 修订（已随 6b–6e 实现）：界面以 deepseek-harness 的前端为参照——侧栏按"工作区 → 会话"、工具显示成卡片、每轮结束有"改了哪些文件"的卡片和 diff 审阅。为此加了多工作区（2.2）、卡片（4.3）、本轮改动（5.5）、附件、子 Agent 的对话、模型和模式的切换，改了 G4、G5
 >
 > 相关：[jade.md](./jade.md) 3.4（前端是插件）、4.3（插件的界面）；`apps/jade/plugins/serve`（无头、多会话，协议的起点）、`apps/jade/plugins/tui/frontend.ts`（终端界面用到的全部服务，协议要覆盖的范围）、`apps/jade/src/rpc.ts`（复用的 JSON-RPC）
@@ -41,7 +41,7 @@
 
 ### 2.3 找 jade
 
-第一版不内置 Node：外壳在 PATH 里找 `jade`（全局 npm 装的那份），版本不对由握手的 `protocol` 提示。找不到时窗口中间是装 jade 的页（`src/ui/Setup.tsx`，外壳的 `jade_status`、`jade_install`）：有 Node 22.18 以上和 npm 时一键 `npm install -g @uncarved/jade`，也给出命令自己装；没有 Node 或太旧时指去 Node 的下载页。"重新检查"重算 PATH（Windows 上也读注册表里现在的 PATH），找到了就起 jade。安装包不装 jade：那要用户来选，安装包里没有地方问。启动时的自动升级仍由 `jade/update` 负责；设置 → 关于里的手动检查、更新经 `update/check`、`update/install` 调用同一份核心 `update@1` 服务。
+第一版不内置 Node：外壳在 PATH 里找 `jade`（全局 npm 装的那份），版本不对由握手的 `protocol` 提示。找不到时窗口中间是装 jade 的页（`src/ui/Setup.tsx`，外壳的 `jade_status`、`jade_install`）：有 Node 22.18 以上和 npm 时一键 `npm install -g @uncarved/jade`，也给出命令自己装；没有 Node 或太旧时指去 Node 的下载页。"重新检查"重算 PATH（Windows 上也读注册表里现在的 PATH），找到了就起 jade。安装包不装 jade：那要用户来选，安装包里没有地方问。启动时的自动升级仍由 `jade/update` 负责；设置 → 关于里的手动检查、更新经 `plugin/call` 调用 `jade/update` 的 `updates@1`（`check`、`install`、`status`、`log`），原来的 `update/*` 已删掉。
 
 ## 3. 握手
 
@@ -131,7 +131,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
 | `workspaces/list` | `{ limit?, limits?: { [cwd]: number } }` | `{ workspaces: [{ cwd, sessions: SessionSummary[], more }] }` | 会话索引里全部目录的会话（2.2），每个目录最近的 `limit` 个（默认 30；`limits` 里有的目录按它的数目，键是这里返回过的 `cwd`），目录按最近用过排。外壳把它和自己记的文件夹列表合起来画侧栏 |
-| `activity` | `{}` | `{ messages, turns, interrupted, tokens, costs: { [货币]: { "YYYY-MM-DD": number } } }` | 空白页的方块图，全部目录的，按本机时区分天，外壳可以切换看哪个指标（默认正常完成的轮次）。`messages`：人工消息（`input.received` 的 `message` 里有人发的块，加上 `jade/steer/said`；插件自动续写、提醒不算）。`turns`：正常完成的轮次（`turn.ended` 的 `reason` 是 `end`）。`interrupted`：中断或报错的轮次。`tokens`：模型的输入加输出 Token（包含插件请求；缓存命中和写入算在输入里）。`costs`：带用量的事件按 `jade/cost` 的单价（按事件时间）折算的金额，不同货币分开；没有单价的模型只计 Token，不计费用。消息、轮次、用量和 Token 都来自 `$JADE_HOME/sessions` 的日志；子 Agent 的对话不计消息、轮次和用量。被输出上限截断（`max_tokens`）后由插件续写的轮次算同一个任务；截断后没有续写的算中断。认哪些事件的用量、怎么折算、金额怎么写在 `@uncarved/jade-api/usage`（`jade/cost` 用同一份）。每个日志文件按大小和修改时间缓存在 `cache/desktop-activity.json`，没变的不再读；用量按（半小时, 模型）合计后缓存，费用在取的时候按那个半小时开头的单价算。`initialize` 的 `services.activity` |
+| `activity` | `{}` | `{ messages, turns, interrupted, tokens, costs: { [货币]: { "YYYY-MM-DD": number } } }` | 空白页的方块图，全部目录的，按本机时区分天，外壳可以切换看哪个指标（默认正常完成的轮次）。`messages`：人工消息（`input.received` 的 `message` 里有人发的块，加上 `jade/steer/said`；插件自动续写、提醒不算）。`turns`：正常完成的轮次（`turn.ended` 的 `reason` 是 `end`）。`interrupted`：中断或报错的轮次。`tokens`：模型的输入加输出 Token（包含插件请求；缓存命中和写入算在输入里）。`costs`：带用量的事件按 `jade/cost` 的单价（按事件时间）折算的金额，不同货币分开；没有单价的模型只计 Token，不计费用。消息、轮次、用量和 Token 都来自 `$JADE_HOME/sessions` 的日志；子 Agent 的对话不计消息、轮次和用量。被输出上限截断（`max_tokens`）后由插件续写的轮次算同一个任务；截断后没有续写的算中断。认哪些事件的用量、怎么折算、金额怎么写由 `jade/cost`（`cost@1`）提供（旧版在 `@uncarved/jade-api/usage`）。每个日志文件按大小和修改时间缓存在 `cache/desktop-activity.json`，没变的不再读；用量按（半小时, 模型）合计后缓存，费用在取的时候按那个半小时开头的单价算。`initialize` 的 `services.activity` |
 | `session/list` | `{ limit? }` | `SessionSummary[]` | `sessions@1` 的 `list(cwd)`；没有这个服务时 `-32601` |
 | `session/open` | `{ resume?: id } \| { fork: { session, before } } \| {}` | `{ session, title?, model?, messages, held? }` | `sessions.start`。`held` 是插件清单变化（见 5.4）。`model` 是这个会话用的模型（同 `initialize` 的 `model`；恢复的会话是它原来用的，可能和默认不同） |
 | `session/close` | `{ session }` | `{}` | `StartedSession.close`，仍可恢复；超时规则同 `--serve` |
@@ -160,7 +160,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 | 方法 | 参数 | 结果 |
 |---|---|---|
-| `commands/list` | `{}` | `commands.list()` 加上前端自己的 `help`，全部列出；外壳显示成命令面板，自己有界面的（侧栏和新会话、模型选择、权限模式、复制、花费、建议、电脑操作、搜索、插件页：`resume`、`clear`、`model`、`mode`、`copy`、`cost`、`suggest`、`computer`、`search`、`plugins`）不列，打出来照样能用。名单在外壳里（`app.ts` 的 `WINDOW_HAS`）：哪些功能做成了窗口的界面只有外壳知道，jade/desktop 不认识别的插件的命令（2026-12-16 改，之前由 jade 去掉） |
+| `commands/list` | `{}` | `commands.list()` 加上前端自己的 `help`，全部列出；外壳显示成命令面板，自己有界面的（`app.ts` 的 `WINDOW_HAS`：`resume`、`clear`、`model`、`mode`、`copy`、`cost`，以及插件页通过 `page.commands` 声明替代的 `suggest`、`computer`、`search`、`plugins`、`schedule` 等）不列，打出来照样能用 |
 | `completions/list` | `{}` | `[{ trigger, label, hint? }]` |
 | `completions/candidates` | `{ trigger, dir? }` | `string[]` |
 | `keys/list` | `{}` | `keys.list()`：外壳把能对上的组合键绑上 |
@@ -168,35 +168,15 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `job/stop` | `{ job }` | `{}` |
 | `job/output` | `{ job }` | `{ output: Text }`，后台任务的完整输出（只按需取） |
 
-会话标题栏上有模型选择器和权限模式的切换（同 deepseek-harness），不用每次打命令：
+会话标题栏上有模型选择器和权限模式的切换（同 deepseek-harness），不用每次打命令。（2026-12-18 改，[web.md](./web.md) 第 9 节第 6 步：原来这里的 `model/*`、`mode/*`、`plugins/*`、`update/*` 共 16 个按功能开的方法已删掉。模型页、模型选择器归 `jade/models`（`models@1`），权限模式归 `jade/modes`（`modes@1.state`），插件页归 `jade/settings`（`settings@1`），Jade 更新归 `jade/update`（`updates@1`），都由界面或插件的浏览器一半经下面的 `plugin/call` 调用；`initialize` 返回 `providers`（服务 → 提供它的插件 id），内置插件被 `replaces` 时照样找得到活跃的提供者。`model`、`mode` 通知照旧发。下文第 13 节里提到这些方法的地方是当时的记录。）
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
-| `model/options` | `{ session? }` | `{ current?, saved: string[], groups?: ModelGroup[] }` | `models@1` 的 `current(session)`、`saved()`、`catalog(session)`，只读本地文件；外壳打开选择器时才取。给了 `session` 时 `current` 和 `groups` 里标的是那个会话用的模型，否则是新会话的默认。原来还有联网取的 `available`（`list()`，最多等 10 秒），选择器用不上，去掉了 |
-| `model/choose` | `{ group, name, effort?: string \| null, session? }` | `{}` | 不经对话框换成已保存的模型（`models@1` 的 `choose`），给了 `effort` 再设思考强度（`setEffort`，`null` 是回到默认）。换成的模型是新会话的默认；给了 `session` 时那个会话也从下一轮起改用它，别的会话（包括正在跑的）不变。窗口的选择器在会话里给 `session`，没开会话时（设置页、空白页）不给，只换默认。失败回 1006 |
-| `model/use` | `{ session, name? }` | `{}` | 在这个会话的标签页里执行 `/model <name>`：没配过的模型照样经 `ui/select`、`ui/input` 问服务和密钥。不给 `name` 就是 `/model`（添加模型）。换好后照常发 `model` 通知。窗口现在不用它（见下面的设置页） |
-| `model/services` | `{}` | `{ services: ModelService[] }` | `models@1` 的 `services()`：保存过的服务（`id`、`name?`、`label`、`kind`、`baseURL?`、`hasKey`、`current`、`models: [{ name, current?, contextWindow?, maxTokens?, vision? }]`）。密钥不给出 |
-| `model/save` | `{ service: { id?, name?, kind, baseURL?, apiKey?, models } }` | `{ id }` | `saveService`：没有 `id` 是新加；`apiKey` 不给时沿用保存过的，空字符串删掉；模型的 `price`（`ModelPrice`：币种、四项单价、按时间的规则）不给时沿用，`null` 删掉，给了的要整个写对（写错的规则不悄悄丢掉）。改的是正在用的服务时跟着换（模型删掉了就用它的第一个），还没配置模型时用它。不对时回 1006，什么都不改 |
-| `plugins/list` | `{}` | `{ plugins: [{ id?, version?, layer, dir, state, reason?, settings?: { title, description?, fields, actions, error? } }] }` | 设置里的"插件"页：`jade@1` 的每个插件和状态；用 `settings@1` 登记了设置的带上它现在的字段（`SettingField`：toggle、choice、text（secret 的不给值，只说 saved）、action、note）。`initialize` 的 `services.plugins` |
-| `plugins/set` | `{ plugin, key, value: boolean \| string }` | `{ message?, fields }` | 改一项，回插件的新字段；插件拒绝时 1007 带原因，什么都不改 |
-| `plugins/run` | `{ plugin, key }` | `{ message?, fields }` | 按一个 action；进度经 `plugins/progress { plugin, key, line }` 通知。失败 1007 |
-| `schedule/list` | `{}` | `{ tasks: ScheduledTask[] }` | 窗口的定时任务页：`schedule@1` 的全部任务（全部目录的，`id`、`title`、`prompt`、`cron`、`recurring`、`cwd`、`status`、`next?`、`lastRun?`、`createdAt`、`updatedAt`），和 `/schedule` 是同一份。`initialize` 的 `services.schedule`；没有 jade/schedule 时 `-32601` |
-| `schedule/create` | `{ prompt, cron, cwd, title?, recurring? }` | `{ task }` | 新建；cron 写错、永远不触发时 1008 |
-| `schedule/edit` | `{ id, action: "update" \| "pause" \| "resume" \| "delete", prompt?, cron?, title?, recurring? }` | `{ task? }` | 改、暂停、恢复、删除（删除时没有 `task`）；没有这个任务、cron 写错时 1008 |
-| `schedule/preview` | `{ cron, count? }` | `{ next: string[] }` | cron 从现在起的下几次（ISO，默认 3 次，最多 10）；写错时 1008 带原因，编辑时显示在 cron 下面 |
-| `schedule/message` | `{ id }` | `{ text }` | "立即运行"发的消息，和到点时发的一样；外壳在任务的文件夹里开新会话发出去，不移动下一次 |
-| `model/forget` | `{ id }` | `{}` | `deleteService`：连同密钥删掉；正在用的不能删（1006） |
-| `model/fetch` | `{ service: { id?, kind, baseURL?, apiKey? } }` | `{ models: string[], limits?: { [name]: { contextWindow?, maxTokens? } } }` | `listService`（没有时 `fetchModelList`）：问服务要模型列表，密钥不给时用 `id` 那个服务的。`limits` 是服务在列表里写了的上下文窗口、输出上限（例如 OpenRouter 的 `context_length`、vLLM 的 `max_model_len`）；没有内置的模型表，服务不写就没有。外壳 Update list 时把它们填进新加的和空着的格子，Apply 之前能改。取不到回 1006 |
-| `mode/list` | `{ session }` | `{ current, modes: [{ name, description }] }` | `modes@1`；没有这个服务时 `-32601` |
-| `mode/set` | `{ session, mode }` | `{}` | `modes.set`，从下一个工具调用起生效；变化经 `mode` 通知 |
-| `update/check` | `{ channel?: "stable" \| "prerelease" }` | `{ version, channel, install: "npm" \| "bun" \| "pnpm" \| "yarn" \| "dev", latest? }` | 设置里的 Jade 更新：核心 `update@1.newer(true, channel)`，绕过缓存和自动检查开关立即查 npm；稳定版取 `latest`（必须是正式版），预发布取 `latest` 和 `next` 里更新的那个（`next` 落后或没有时照样拿到正式版）。失败把原因作为 RPC 错误返回。`initialize` 的 `services.update` |
-| `update/install` | `{ latest }` | `{ status: "installed" } \| { status: "skipped", why: "busy" \| "failed-recently" \| "unsupported" \| "installed" } \| { status: "failed", log }` | 核心 `update@1.upgrade(latest, true)` 后台安装指定的确切版本；手动操作不受自动升级开关和失败重试冷却限制。安装完成后由用户点"重启工作区"：有回复或后台任务在跑时先确认；外壳关闭当前工作区的会话、等旧进程退出（最多 8 s，过了照样起新的）再启动新进程，再重新打开原来开着的会话，其他工作区不受影响 |
-| `update/status` | `{ channel?: "stable" \| "prerelease" }` | `{ busy, checkedAt?, attempt?: { version, at, ok }, logPath }` | 安装锁（比安装超时还旧的锁不算 busy）、这个通道的上次检查和最近一次完成记录；外壳在 busy 时每 3 秒再查一次；`attempt` 是持久记录，重开设置也能知道是否已有版本待重启 |
-| `update/log` | `{ lines?: number }` | `{ busy, checkedAt?, attempt?, logPath, lines: string[], truncated }` | 安全读取 `$JADE_HOME/update.log` 末尾（最多 80 行、64 KB），不接受调用方给出的路径 |
+| `plugin/call` | `{ plugin, service, method, args? }` | `{ result? }` | 插件的浏览器一半调用自己提供的服务（[web.md](./web.md) 6.3）：经 `jade@1.call` 过膜调用，只允许前端插件（带 `client`、非项目层），只放行 `plugin` 自己提供且非项目层的服务，`shell@1`/`approval@1`/`frontend@1`/`ui@1`/`provider@1` 不放行；方法必须在 `plugin.json` 的 `exposes[service]` 白名单里，原型方法和 getter 不放行（不存在/不放行 `-32601`，插件服务抛错 1007，返回值要能 JSON 序列化）。`initialize` 的 `services.pluginCall`。定时任务页已改为 `jade/schedule` 的 `client` 经此调用 `schedule@1`，原 `schedule/*` 删去 |
 
-模型是整个进程（工作区）共用的配置，模式按会话（`modes@1` 按调用方给实例）。
+模型和模式都是整个进程（工作区）共用的配置（`modes@1` 按进程记在 `approval@1` 上，通知不带 `session`）。
 
-设置里的"模型"页照 deepseek-harness 的 Settings → Models：服务一行一个（绿点是存了密钥，红点是没有），点开在原地改名字、协议（OpenAI-compatible、Anthropic、OpenAI）、地址、密钥、模型（上下文窗口、输出上限、能不能看图），"Fetch available models"取服务的列表勾选，Update list 才换进去；Apply 保存（出错时原因留在卡片上），Delete 在卡片上再确认一次。模型选择器只换保存过的模型，"Manage models…"打开这一页。`initialize` 的 `services.models` 说有没有这几个方法。
+设置里的"模型"页照 deepseek-harness 的 Settings → Models：服务一行一个（绿点是存了密钥，红点是没有），点开在原地改名字、协议（OpenAI-compatible、Anthropic、OpenAI）、地址、密钥、模型（上下文窗口、输出上限、能不能看图），"Fetch available models"取服务的列表勾选，Update list 才换进去；Apply 保存（出错时原因留在卡片上），Delete 在卡片上再确认一次。模型选择器只换保存过的模型，"Manage models…"打开这一页。这一页现在是 `jade/models` 的浏览器一半（`client.ts`，`web.page({ where: "settings" })`），经 `plugin/call` 调 `models@1`。
 
 ### 5.4 插件清单变化
 
@@ -250,7 +230,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `job/add` · `job/update` · `job/remove` | `{ job, session, kind, title, status?, done?, tail?: Text }` | `UI.job`。只发输出的末尾（最多 4 KB），完整的用 `job/output` 取 |
 | `model` | `{ session?, model? }` | `models.subscribe` 触发时发：不带 `session` 的一条是新会话的默认（`current()`，带 `effort`），每个打开的会话再发一条带 `session` 的（`current(session)`）。外壳把带 `session` 的记在那个会话上，选择器和上下文用量看它，没有时看默认。（2026-12-16 改）带 `session`、不带 `model` 的（`session/open`、`session/replaced` 没给 `model` 而工作区有默认的也一样）是那个会话记着的模型已经不在保存的模型里了：它的请求会失败，所以外壳不拿默认顶替，选择器写"模型不在了"（提示说请换一个），状态栏不显示上下文上限。子 Agent 的对话看打开它的会话的模型 |
 | `trace` | `{ session, steps: Step[] }` | 新的或变了的步骤（5.6），按 `id` 换掉或插入 |
-| `mode` | `{ session, mode }` | `modes.subscribe` 触发时发 |
+| `mode` | `{ mode }` | `modes.subscribe` 触发时发（整个进程共用，不带 `session`） |
 | `session/attention` | `{ session, waiting: boolean }` | 这个会话有对话框在等回答（`ui/select`、`ui/input` 发出、答完或撤回）。外壳据此在侧栏标"等你回答"，后台的标签页也能看到。子会话的问题算在顶层会话上 |
 | `copy` | `{ text }` | `UI.copy`：外壳写系统剪贴板。`copy` 立即返回 true |
 | `sessions/changed` | `{ session }` | 会话索引里这个会话变了（`sessions@1.subscribe`）：进了索引（第一条消息）、改了名、模型起了名。外壳过 100 ms 重新取一次 `workspaces/list`，开着的会话的标题跟着换 |
@@ -284,15 +264,13 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | 1003 | 没有这一项的详情（`item/details` 的 id 不对或已经不在了） |
 | 1004 | 带不了图片：模型看不了图，或者这一行是命令 |
 | 1005 | 没有这一轮，或这一轮没有这个文件的改动（`turn/diff`） |
-| 1006 | 换模型、改服务失败（`model/choose`：没保存这个模型、思考强度不对；`model/save`、`model/forget`、`model/fetch`：内容不对、在用、取不到列表） |
-| 1007 | 插件的设置改不了（`plugins/set`、`plugins/run`：插件拒绝或失败） |
-| 1008 | 定时任务改不了（`schedule/*`：cron 写错、没有这个任务、存储的锁拿不到） |
+| 1007 | 插件拒绝或失败（`plugin/call`：插件的服务抛错）。原来的 1006（`model/*` 失败）随 `model/*` 删掉，现在也是 1007 |
 
 `message` 是给人看的，外壳可以直接显示。经过膜的 `PluginError` 取 `cause` 的消息（同 `tui/frontend.ts` 的 `errorText`）。
 
 ## 9. 内存和流量
 
-- **外壳只保存看得见的内容：** 每个会话最多留 500 项（`apps/desktop/src/store.ts` 的 `MAX_ITEMS`），滚出去的丢掉，往回滚再用 `session/items` 取；没有用虚拟列表（[performance-optimization.md](../performance-optimization.md) 4.1）。详情、完整的工具输出、后台任务的完整输出都只在展开时取。
+- **外壳只保存看得见的内容：** 每个会话最多留 500 项（`apps/jade/webui/src/store.ts` 的 `MAX_ITEMS`），滚出去的丢掉，往回滚再用 `session/items` 取；没有用虚拟列表（[performance-optimization.md](../performance-optimization.md) 4.1）。详情、完整的工具输出、后台任务的完整输出都只在展开时取。
 - **jade 这一侧只存算好的对话项：** 从日志重放出的对话项按会话记着算到的 `seq`，之后的事件到了接着算，翻页、取展开内容不再重读日志；工具项的 diff 块按工具调用记着（`plugins/desktop/frontend.ts` 的 `replayed`、`withWritten`）。`plugins.changed` 时丢掉重算。见 [performance-optimization.md](../performance-optimization.md)。
 - **流式输出合批：** `delta` 每 30 ms 一条，后台任务的输出每 100 ms 一条（同 `tui` 的 `JOB_REDRAW_MS`）。
 - **截图：** computer use 的截图结果在 Item 里是 `image` 块，只放缩略图（最长边 256 px 的 data URL），原图用 `item/details` 取。
@@ -338,7 +316,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **`session/submit`** 在会话停在插件清单变化上时回 1002。
 - **job：** `job/add`、`job/update` 带 `canStop` 和输出的末尾 `tail`（4 KB，100 ms 合一次）；`job/output` 取完整的（最多 100 KB）；`job/stop` 回 `{ stopped }`。
 - **`keys/run`** 在后台执行，出错时发 `notify`（warning）。
-- **卡片（第 3 步）：** jade-api 里块的类型叫 `CardBlock`（`Block` 已经是消息内容块的名字），连同 `FileChange` 在 `@uncarved/jade-api/services`。`ToolRenderer.result` 的 `line` 改成可选：只给 `card` 时结果行照默认的显示，终端界面完全照旧（`bash`、`read_file`、`grep`、`glob` 就是这样，终端的显示不变）；桌面版这时用卡片代替默认的展开内容（完整的结果文字），所以这些工具的项没有 `more`，除非卡片被省略。
+- **卡片（第 3 步）：** jade-api 里块的类型叫 `CardBlock`（`Block` 已经是消息内容块的名字），连同 `FileChange` 原在 `@uncarved/jade-api/services`（1.x 冻结保留），现拆到 `@uncarved/jade/plugins/desktop/types`。`ToolRenderer.result` 的 `line` 改成可选：只给 `card` 时结果行照默认的显示，终端界面完全照旧（`bash`、`read_file`、`grep`、`glob` 就是这样，终端的显示不变）；桌面版这时用卡片代替默认的展开内容（完整的结果文字），所以这些工具的项没有 `more`，除非卡片被省略。
 - **省略的块**留下 `type`、`omitted: true` 和有的标题字段（`path`、`command`、`added`、`removed`、`exitCode`）。被省略或 `terminal` 被截到 200 行时，完整的卡片和 `details` 一起记着（同样最多 300 项），`item/details` 回 `{ details?, card? }`；`card` 里的长文字（`text`、`patch`、`output`）合起来超过 200 KB 时截断并注明，图片不截。
 - **`diff` 块的 `patch`** 是各段（`@@ -a,b +c,d @@` 开头），不带 `---`/`+++` 文件头（路径在 `path` 里）；最多 5000 行，多的最后一行写 `\ … N more lines`。写文件的工具结果有多的行（例如编辑后检查的输出）时，它们在 `diff` 前面成一个 `terminal` 块。
 - **图片：** 渲染器不管图片（`result` 只拿到文字）。`jade/desktop` 把任何工具结果里的图片（computer use、截图、`read_file` 读的图片、`web_fetch` 取的图片）换成卡片最后的 `image` 块，`width`、`height` 是原图的大小。缩略图在 jade 这一侧做（`plugins/desktop/thumb.ts`，用纯 JavaScript 的 `jpeg-js`、`pngjs`，经 `vendor.ts` 打进一个文件，只在 `--desktop` 时加载）：PNG 缩成 PNG，JPEG 缩成 JPEG，按面积平均；GIF、WebP 解不了，不超过 48 KB 的原样用，否则是 `{ type: "image", omitted: true }`。缩略图按调用记着（最多 200 张），往回翻页不用再解码；第一次打开图片很多的会话时要都解一遍，慢了再说。
@@ -359,7 +337,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **改动怎么算：** 命令改的文件取这一轮的工作区快照（第一次跑命令之前）到结束时的快照之间变了的，行数由 `git diff-tree --numstat` 算，不读内容；结束时的快照没有（进程中途退出）时和工作区现在的样子比。只有文件工具改的按最早一次写入前、最后一次写入后的内容算（`Checkpoint.after`，新存的）。第一次跑命令之前文件工具就写过的文件，开始前的内容取那次写入之前的。这之前存的快照没有 `after`：文件之后没再变时用现在的内容，变了就不列。被 `.gitignore` 忽略、只被命令改过的文件不在里面（同 `/undo`）。
 - **`turn` 项的 `changes` 晚一步到：** `turn` 项照旧在 `turn.ended` 时发出，`jade/undo` 补拍结束时的快照在这之后（event 的 observe），所以 `changes` 算好后经 `item/update` 补上；`session/items` 的页里直接带着。算过的按会话和轮次记着。子会话（`session/watch`）的 `turn` 项不带：子 Agent 的改动算在父会话那一轮里。
 - **`turn/diff`** 只收标签页里开着的会话。`patch` 同 `diff` 块的写法（各段，不带文件头），但不限 5000 行，超过 1 MB 个字符时只给 `tooLarge`；内容里有 NUL 的算二进制（`binary`，行数是 0）。
-- **外壳（6a）：** Rust 一侧只管进程（找 `jade`、按文件夹起 `jade --desktop`、逐行经 Tauri 的 `Channel` 交给窗口、stderr 写进日志），JSON-RPC 全在窗口的 TypeScript 里，用的就是 `@uncarved/jade-api/rpc` 的 `Rpc`。窗口的状态（`apps/desktop/src/store.ts`）是普通对象加上落通知的函数，不用窗口就能测；`app.test.ts` 让控制器对着真的 `jade --desktop` 跑一轮。开发时 `JADE_DESKTOP_JADE` 指向仓库里的 jade。（2026-12-16 补）Windows 上 npm 装的是 `jade.cmd`，直接起它时子进程是 cmd.exe、node 是孙子进程，结束 cmd.exe 会留下 node 一直跑；所以认得出 npm 的 .cmd（最后一行的 `"%dp0%\…\jade.js"`）时改成直接起 node 跑那个脚本（node 用 .cmd 旁边的 node.exe，没有就从 PATH 找），子进程就是 node，同 macOS、Linux；认不出的（pnpm、yarn 的 .cmd 写的是 `%~dp0\`，bun 的 `jade.exe` 加 `jade.bunx`，volta 的 `jade.exe`）照旧起它本身。（2026-12-16 又补）这些 shim 不再靠解析：Windows 上结束 jade（`lib.rs` 的 `kill`：jade_stop 过了 5 s、关窗口）时，子进程不是 node.exe、bun.exe 就先结束它直接起的进程（进程快照里父进程号是它、而且比它晚起的，就是 jade 本身），再结束它。实测没有控制台时（同 jade_start 的 `CREATE_NO_WINDOW`）结束 .cmd 的 cmd.exe 会留下 node 一直跑（`killing_a_cmd_shim_also_ends_the_program_it_runs` 在改之前失败），本机 bun 的 shim 被结束时 node 也跟着退出，但它的源码里没有 job，不靠它。只往下一层，不用 `taskkill /T`、也不把 jade 放进 KILL_ON_JOB_CLOSE 的 Job Object：jade 没 detached 的子进程随 node 一起结束（libuv 把它们放进自己的 KILL_ON_JOB_CLOSE 的 job），detached 的自动升级（`update.ts` 的 npm install）本来就要比 jade 活得久、不然包装了一半，而 node 的 detached 不 breakaway，整棵树或者 job 都会把它一起结束。这和 macOS、Linux 上只结束 node 一样（那边子进程就是 node：jade 是 `#!/usr/bin/env node` 的脚本或到它的链接，npm、pnpm 的 sh shim 用 `exec`），所以那边不变。依赖加了 `windows-sys`（tauri 已经带着的 0.61，只在 Windows 上）。jade 退出看进程本身（每 100 ms `try_wait`），不看管道读没读完：它起的进程继承了管道、活得比它久时以前要等它们也退出才报告；退出后最多再等 2 s 读完它最后的输出，之后的行不再交给窗口。关窗口时（`stop_jades`）关掉 stdin 等 5 s，还没退的结束它。Rust 依赖按 1.93 固定（`tauri` 2.12、`tauri-plugin-dialog` 2.8），npm 的 `@tauri-apps/*` 跟着它。
+- **外壳（6a）：** （2026-12-18 改，web.md 第 5 节：窗口现在打开 `jade --web` 给的页面，每个工作区的 `jade --desktop` 由 jade --web 起，经 WebSocket 交给页面；Rust 只起 jade --web，下面说的逐行转发、`jade_start`、`read_image`、`list_dir`、`read_text`、`open_file` 都搬进了 `apps/jade/plugins/webui`，shim 和结束进程的规则照旧用在 jade --web 上。）Rust 一侧只管进程（找 `jade`、按文件夹起 `jade --desktop`、逐行经 Tauri 的 `Channel` 交给窗口、stderr 写进日志），JSON-RPC 全在窗口的 TypeScript 里，用的就是 `@uncarved/jade-api/rpc` 的 `Rpc`。窗口的状态（`apps/desktop/src/store.ts`）是普通对象加上落通知的函数，不用窗口就能测；`app.test.ts` 让控制器对着真的 `jade --desktop` 跑一轮。开发时 `JADE_DESKTOP_JADE` 指向仓库里的 jade。（2026-12-16 补）Windows 上 npm 装的是 `jade.cmd`，直接起它时子进程是 cmd.exe、node 是孙子进程，结束 cmd.exe 会留下 node 一直跑；所以认得出 npm 的 .cmd（最后一行的 `"%dp0%\…\jade.js"`）时改成直接起 node 跑那个脚本（node 用 .cmd 旁边的 node.exe，没有就从 PATH 找），子进程就是 node，同 macOS、Linux；认不出的（pnpm、yarn 的 .cmd 写的是 `%~dp0\`，bun 的 `jade.exe` 加 `jade.bunx`，volta 的 `jade.exe`）照旧起它本身。（2026-12-16 又补）这些 shim 不再靠解析：Windows 上结束 jade（`lib.rs` 的 `kill`：jade_stop 过了 5 s、关窗口）时，子进程不是 node.exe、bun.exe 就先结束它直接起的进程（进程快照里父进程号是它、而且比它晚起的，就是 jade 本身），再结束它。实测没有控制台时（同 jade_start 的 `CREATE_NO_WINDOW`）结束 .cmd 的 cmd.exe 会留下 node 一直跑（`killing_a_cmd_shim_also_ends_the_program_it_runs` 在改之前失败），本机 bun 的 shim 被结束时 node 也跟着退出，但它的源码里没有 job，不靠它。只往下一层，不用 `taskkill /T`、也不把 jade 放进 KILL_ON_JOB_CLOSE 的 Job Object：jade 没 detached 的子进程随 node 一起结束（libuv 把它们放进自己的 KILL_ON_JOB_CLOSE 的 job），detached 的自动升级（`update.ts` 的 npm install）本来就要比 jade 活得久、不然包装了一半，而 node 的 detached 不 breakaway，整棵树或者 job 都会把它一起结束。这和 macOS、Linux 上只结束 node 一样（那边子进程就是 node：jade 是 `#!/usr/bin/env node` 的脚本或到它的链接，npm、pnpm 的 sh shim 用 `exec`），所以那边不变。依赖加了 `windows-sys`（tauri 已经带着的 0.61，只在 Windows 上）。jade 退出看进程本身（每 100 ms `try_wait`），不看管道读没读完：它起的进程继承了管道、活得比它久时以前要等它们也退出才报告；退出后最多再等 2 s 读完它最后的输出，之后的行不再交给窗口。关窗口时（`stop_jades`）关掉 stdin 等 5 s，还没退的结束它。Rust 依赖按 1.93 固定（`tauri` 2.12、`tauri-plugin-dialog` 2.8），npm 的 `@tauri-apps/*` 跟着它。
 - **卡片和 details：** 有卡片的工具项展开时只画卡片：`details` 里是终端界面画的同一份内容（写文件的 diff 文字），不再显示一遍。恢复的会话里写文件的卡片从 `undo@1` 补 diff：`undo@1` 加可选的 `written(session, toolUseId)`，给这一次写文件的调用写的文件（相对路径）和它写之前、之后的内容（按这次调用自己的快照，之后文件又改了也对；命令、读文件的调用和旧的没存写入后内容、文件又变了的快照给 undefined）。`session/items` 里做完的工具项、从日志重新算的 `item/details` 的完整卡片，没有 `diff` 块时 `jade/desktop` 用它补一块，和跑的时候写文件的渲染器给的一样。子 Agent 的对话（`session/watch`）不补。
 - **多工作区（6b）：** 工作区的键是路径去掉末尾的分隔符，Windows 的路径再统一成反斜杠、小写，所以用户选的写法和索引里记的写法算一个。用户加的文件夹记在窗口的 `localStorage`（在 Tauri 的 app data 目录里，jade 不知道），按加的顺序排在侧栏前面；只从索引来的目录排在后面，最近用过的在前。启动时起命令行给的文件夹的 jade，没给就起加过的第一个（不是"最近用的"：外壳不记每个文件夹的使用时间）；一个都没加过时在用户目录起一个（同 deepseek-harness 在用户目录起它的服务），不选中、不算用户加的，用户目录自己没有会话时侧栏不列它，闲够了照常结束，侧栏的其余部分由它的 `workspaces/list` 回答；之后每有一个 jade 握手完、每一轮结束都重新取一次。闲着的判断是这个工作区没有会话开着、也没有对话框在等（会话在跑时一定开着），每分钟查一次，闲够 10 分钟结束它的 jade，侧栏点它或在它里面开会话时再起。（2026-12-16 改）还没做完的 job、还没回来的请求（`plugins/run`、`update/install` 这些可能很久）也算不闲。jade 自己退出时它的会话从窗口里去掉，工作区显示原因和"重试"，不自动重启。（2026-12-16 补）jade 退出、被停掉（闲够了、拿掉文件夹）或重启工作区时，那个工作区的 job 去掉、等着回答的对话框（窗口自己问的也算）当取消收起、先收着的通知丢掉：新进程的 job 编号又从 1 开始，不和旧的混，重启时也不把死了的 job 当成在忙。（2026-12-16 又补）外壳让它退出（停掉、重启）的 jade 关掉 stdin 之后还会发一阵通知（关会话时的 `job/remove`、提示），以前照收：旧进程的 `job/remove 1` 会删掉已经起来的新进程的 job 1，`job/add` 把收掉的旧 job 又加回来，工作区一直不闲。现在这样的连接发来的通知不再认，提问当取消（`window/conceal` 照旧认，免得窗口一直藏着）。拿掉一个文件夹会关掉它的会话、结束它的 jade；索引里还有它的会话时它仍在侧栏，只是不再是用户加的。模型、模式和 job 都按工作区记（模式本来就是进程的，job 的编号每个进程各自从 1 开始）。
 - **diff 审阅（6c）：** 打开时把那一轮的 `changes` 抄进审阅（那个 `turn` 项之后可能被挤出对话），选中的文件才经 `turn/diff { path }` 取，取过的记着，审阅关掉就丢。审阅属于一个会话：看别的会话时收起来，关掉、换掉（`session/replaced`）那个会话或它的 jade 退出时关掉。unified / 并排和换行在窗口开着时记着，不存。并排时连着的删除和添加一行对一行，多出来的那边空着。"打开"由 Tauri 一侧的 `open_file { cwd, path }` 用系统的默认程序打开（Windows 上是 `explorer.exe`）；用默认程序打开就会执行的文件（`.exe`、`.bat`、`.cmd`、`.ps1`、`.js`、`.vbs`、`.lnk` 等）只在文件夹里选中，不打开。删除了的文件不能打开。

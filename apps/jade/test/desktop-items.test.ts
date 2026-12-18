@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { LogEvent } from "uncarved";
-import type { CardBlock, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+import type { CardBlock, Renderers, ToolRenderer } from "../plugins/renderers/types.ts";
 import { fitCard, type Item, Items, itemsOf, MAX_CARD_BYTES, replayOf, withThumbs } from "../plugins/desktop/items.ts";
 import { thumbnail } from "../plugins/desktop/thumb.ts";
 import { jpeg, PNG } from "../plugins/desktop/vendor.ts";

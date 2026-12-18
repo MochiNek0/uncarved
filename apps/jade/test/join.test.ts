@@ -1,7 +1,7 @@
 // 一轮进行中的用户消息（宪法 4.4）在 jade 里：Session.send 的 join，分叉、/rewind 不从它这里切。
 
 import { afterEach, describe, expect, test } from "bun:test";
-import type { CommandContext, Commands } from "@uncarved/jade-api/services";
+import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import type { UI } from "../src/index.ts";
 import { cleanup, say, scriptedHost, textOf, use, userText } from "./scripted-ui.ts";
 

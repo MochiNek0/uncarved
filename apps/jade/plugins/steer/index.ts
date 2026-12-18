@@ -10,7 +10,8 @@
 
 import type { Block, Message } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
-import type { Renderers, Steer } from "@uncarved/jade-api/services";
+import type { Renderers } from "../renderers/types.ts";
+import type { Steer } from "./types.ts";
 
 const ID = "jade/steer";
 /** 旧日志的 derived 里：消息的下标 → 附在它后面的话 */

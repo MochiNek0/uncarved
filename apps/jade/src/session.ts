@@ -69,6 +69,8 @@ export interface SessionHost {
   config(source: PluginSource): Readonly<Record<string, unknown>>;
   /** 当前激活的插件，按激活顺序 */
   active(): { source: PluginSource; module: PluginModule; owner: Owner; mark?: (p: Plugin) => Plugin }[];
+  /** 在加入会话前激活延迟到会话阶段的插件 */
+  prepareSession?(): Promise<void>;
   /** 以 owner 的身份取服务；核心自己取时 owner 是核心 */
   service<T extends object>(name: string, caller: Owner): T | undefined;
   /** 服务的提供者 id */
@@ -718,6 +720,7 @@ export class Sessions implements SessionManager {
         s.depth = await depthOf(store, s.id);
         if (s.depth > 0) throw new Error(`session ${opts.resume ?? opts.fork!.session} is a sub-agent's session and cannot be opened on its own; its log can still be read`);
       }
+      await host.prepareSession?.();
       for (const p of host.active()) if (p.module.session) await this.#join(s, p);
       const plugins = kernelPlugins();
       rt = opts.resume !== undefined || opts.fork
@@ -785,7 +788,7 @@ export class Sessions implements SessionManager {
     ]);
     clearTimeout(timer);
     if (stopped) return undefined;
-    const names = s.rt?.state.phase === "tools" ? [...new Set(s.rt.state.batch.filter((c) => c.decision === "allow" && !c.result).map((c) => c.name))] : [];
+    const names = s.rt?.phase === "tools" ? [...new Set(s.rt.state.batch.filter((c) => c.decision === "allow" && !c.result).map((c) => c.name))] : [];
     const blamed = names.map((name) => ({ name, plugin: s.parts.find((p) => p.tools.some((t) => t.name === name))?.source.manifest.id }));
     const who = blamed.length > 0 ? blamed.map((b) => `tool ${b.name}${b.plugin ? ` of plugin ${b.plugin}` : ""}`).join(", ") : "a tool or plugin";
     const why = `session ${s.id} did not stop within ${ms} ms of being closed (${who} ignored the abort signal); stopped waiting for it, it can be resumed later`;
@@ -869,6 +872,7 @@ export class Sessions implements SessionManager {
     const kernelPlugins = () => [core, ...s.parts.map((p) => p.kernel()), delegation];
     let rt: Runtime;
     try {
+      await host.prepareSession?.();
       for (const p of host.active()) if (p.module.session) await this.#join(s, p);
       rt = await Runtime.create({ store: s.runtimeStore(), provider, plugins: kernelPlugins(), sessionId: s.id, parent: child.ref });
     } catch (e) {
@@ -921,7 +925,7 @@ export class Sessions implements SessionManager {
       await this.#closeParts(s);
       s.child?.session.children.delete(s);
       s.onEnd?.();
-      return { sessionId: s.id, seq: s.rt.state.lastSeq };
+      return { sessionId: s.id, seq: s.rt.lastSeq };
     })();
     return s.ended;
   }
@@ -1403,6 +1407,7 @@ function statusSegment(s: string | StatusSegment | undefined): string | StatusSe
     ...(s.short !== undefined ? { short: String(s.short) } : {}),
     ...(tones.includes(s.tone as string) ? { tone: s.tone } : {}),
     ...(s.keep === true ? { keep: true } : {}),
+    ...(typeof s.role === "string" && s.role ? { role: s.role } : {}),
   };
 }
 

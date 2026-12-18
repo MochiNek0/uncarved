@@ -1,7 +1,20 @@
 // 工具结果里的图片在卡片里的缩略图（docs/design/desktop.md 4.3 的 image 块）：最长边 THUMB_SIDE 像素的 data URL，
 // 原图经 item/details 取。PNG 缩成 PNG（留着透明），JPEG 缩成 JPEG；别的格式（GIF、WebP）解不了，小的原样当缩略图。
 
-import { jpeg, PNG } from "./vendor.ts";
+import { createRequire } from "node:module";
+
+type Codecs = typeof import("./vendor.ts");
+
+let codecs: Codecs | undefined;
+/** 解码图片的库第一次真的缩图时才加载：启动时导入 vendor.js（约 110 KB）要十毫秒左右 */
+function imageCodecs(): Codecs {
+  if (!codecs) {
+    const require = createRequire(import.meta.url);
+    // 源码（Bun 的测试）导入 vendor.ts；构建后的 plugins-dist 导入打包好的 vendor.js（Node 22.18+ 可同步 require ESM）
+    codecs = require(import.meta.url.endsWith(".ts") ? "./vendor.ts" : "./vendor.js") as Codecs;
+  }
+  return codecs;
+}
 
 /** 缩略图的最长边（像素） */
 export const THUMB_SIDE = 256;
@@ -29,11 +42,12 @@ export const dataUrl = (mediaType: string, base64: string) => `data:${mediaType}
 export function thumbnail(mediaType: string, base64: string): Thumbnail | undefined {
   const small = base64.length <= SMALL ? { ref: dataUrl(mediaType, base64) } : undefined;
   try {
+    if (mediaType !== "image/png" && mediaType !== "image/jpeg") return small;
     const buf = Buffer.from(base64, "base64");
+    const { jpeg, PNG } = imageCodecs();
     let img: Bitmap;
     if (mediaType === "image/png") img = PNG.sync.read(buf);
-    else if (mediaType === "image/jpeg") img = jpeg.decode(buf, { useTArray: true, formatAsRGBA: true, maxResolutionInMP: MAX_PIXELS / 1e6 });
-    else return small;
+    else img = jpeg.decode(buf, { useTArray: true, formatAsRGBA: true, maxResolutionInMP: MAX_PIXELS / 1e6 });
     const { width, height } = img;
     const scale = Math.min(1, THUMB_SIDE / Math.max(width, height));
     if (scale === 1 && small) return { ...small, width, height };

@@ -37,11 +37,27 @@ fn endpoint(version: &str) -> Result<Url, String> {
 
 /// 下载 version 这个桌面版、验签名，放着等装。已经下好同一个版本时什么都不做
 #[tauri::command]
-pub async fn update_download(app: AppHandle, pending: State<'_, Pending>, version: String, on_progress: Channel<DownloadProgress>) -> Result<(), String> {
-    if pending.0.lock().unwrap().as_ref().is_some_and(|(u, _)| u.version == version) {
+pub async fn update_download(
+    app: AppHandle,
+    pending: State<'_, Pending>,
+    version: String,
+    on_progress: Channel<DownloadProgress>,
+) -> Result<(), String> {
+    if pending
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|(u, _)| u.version == version)
+    {
         return Ok(());
     }
-    let updater = app.updater_builder().endpoints(vec![endpoint(&version)?]).map_err(|e| e.to_string())?.build().map_err(|e| e.to_string())?;
+    let updater = app
+        .updater_builder()
+        .endpoints(vec![endpoint(&version)?])
+        .map_err(|e| e.to_string())?
+        .build()
+        .map_err(|e| e.to_string())?;
     let update = updater
         .check()
         .await
@@ -65,31 +81,50 @@ pub async fn update_download(app: AppHandle, pending: State<'_, Pending>, versio
 /// 已经下载好、验过签名的版本；重开设置也能显示“立即重启”
 #[tauri::command]
 pub fn update_pending(pending: State<'_, Pending>) -> Option<String> {
-    pending.0.lock().unwrap().as_ref().map(|(u, _)| u.version.clone())
+    pending
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|(u, _)| u.version.clone())
 }
 
 /// 装下载好的更新并重启。Windows 上安装包接手、这个进程马上退出；别的系统装好后重启
 #[tauri::command]
 pub fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Result<(), String> {
-    let (update, bytes) = pending.0.lock().unwrap().take().ok_or("no update has been downloaded")?;
+    let (update, bytes) = pending
+        .0
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or("no update has been downloaded")?;
     let version = update.version.clone();
     // Windows 上 install 启动安装包后直接 exit(0)，不经过 RunEvent::Exit：只能先让 jade 关好会话
-    // （没装上时窗口会把它们重新连上）。别的系统装好才停，装不上时 jade 照常在跑
+    // 别的系统装好才停，装不上时 jade 照常在跑
     #[cfg(windows)]
-    crate::stop_jades(&app);
+    {
+        crate::stop_jades(&app);
+    }
     if let Err(e) = update.install(&bytes) {
-        // 安装失败别丢掉已经验签的包，用户可以直接重试
+        // 安装失败别丢掉已经验签的包，用户可以直接重试；Windows 上 jade --web 已被停掉：回到启动页说原因，从那里重新启动
         *pending.0.lock().unwrap() = Some((update, bytes));
-        return Err(format!("cannot install desktop {version}: {e}"));
+        let why = format!("cannot install desktop {version}: {e}");
+        #[cfg(windows)]
+        crate::recover_after_failed_update(&app, &why);
+        return Err(why);
     }
     #[cfg(not(windows))]
-    crate::stop_jades(&app);
+    {
+        crate::stop_jades(&app);
+    }
     app.restart()
 }
 
 /// 窗口关掉时：下载好了还没装的这时装，装完不重启
 pub fn install_on_exit(pending: &Pending) {
-    let Some((update, bytes)) = pending.0.lock().unwrap().take() else { return };
+    let Some((update, bytes)) = pending.0.lock().unwrap().take() else {
+        return;
+    };
     let _ = update.restart_after_install(false).install(&bytes);
 }
 
@@ -99,9 +134,21 @@ mod tests {
 
     #[test]
     fn endpoint_is_the_release_of_that_version() {
-        assert_eq!(endpoint("0.2.0").unwrap().as_str(), "https://github.com/MochiNek0/uncarved/releases/download/desktop-v0.2.0/latest.json");
+        assert_eq!(
+            endpoint("0.2.0").unwrap().as_str(),
+            "https://github.com/MochiNek0/uncarved/releases/download/desktop-v0.2.0/latest.json"
+        );
         assert_eq!(endpoint("0.2.0-beta.1").unwrap().as_str(), "https://github.com/MochiNek0/uncarved/releases/download/desktop-v0.2.0-beta.1/latest.json");
-        for bad in ["", "v1.0.0", "1.0.0/../../x", "1.0.0?x=1", "1.0.0#", "1.0 .0", "1...", "1-"] {
+        for bad in [
+            "",
+            "v1.0.0",
+            "1.0.0/../../x",
+            "1.0.0?x=1",
+            "1.0.0#",
+            "1.0 .0",
+            "1...",
+            "1-",
+        ] {
             assert!(endpoint(bad).is_err(), "{bad}");
         }
     }

@@ -1,0 +1,393 @@
+// jade --web 提供的这一页的入口（docs/design/web.md 4.5、第 5 节）：和以前的 main.tsx 一样起 createApp 和 Shell，
+// 管道是到 jade --web 的 WebSocket（/ws，那边起 jade --desktop），宿主能力是 /api/<方法>。
+// 两种地方打开它：
+// - 浏览器：系统的选文件夹对话框、拖进来的文件的路径、桌面版的更新、网上的图片缓存都没有，或者换成简单的办法；
+// - 桌面版的窗口（Rust 起的 jade --web，有 __TAURI_INTERNALS__）：这些经 Tauri 的命令做，Rust 只给这一页的端口放行那几个（lib.rs 的 WEB_PERMISSIONS）
+// 终端（/api/shells、/ws/term，web.md 4.6）和 HTML 预览（/api/previewUrl 加另一个端口的只读服务，4.7）都在 jade 进程里，两边一样，不经过壳
+// 先取令牌（它会把 ?token= 从地址栏去掉），再读 #carry=
+import { authHeaders, webToken, wsProtocols } from "./auth.ts";
+import { carriedFolders } from "./carry.ts";
+import { getVersion } from "@tauri-apps/api/app";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import { createEffect, createRoot, on } from "solid-js";
+import { render } from "solid-js/web";
+import { createApp, type Storage } from "./app.ts";
+import { messages } from "./i18n.ts";
+import type { Spawn } from "./jade.ts";
+import type { PanelHost, TermHandle } from "./panel.ts";
+import { prefs } from "./prefs.ts";
+import { autoHideScrollbars } from "./scrollbars.ts";
+import { type ClientPluginDescriptor, loadClientPlugins } from "./slots.ts";
+import { base64, type Files } from "./ui/Composer.tsx";
+import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
+import { checkForUpdate, checkedAt } from "./updates.ts";
+import { lockWheelAxis } from "./wheel.ts";
+import "./styles.css";
+
+lockWheelAxis();
+autoHideScrollbars();
+
+/** 在桌面版的窗口里（Tauri 把它的脚本也注进了这一页） */
+const inShell = "__TAURI_INTERNALS__" in window;
+
+/** 调 jade --web 的一项宿主能力。二进制的结果（图片）给 Blob */
+async function api<T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs?: number): Promise<T> {
+  const res = await fetch(`/api/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify(params),
+    ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+  });
+  if (!res.ok) throw new Error(`${method}: ${res.status} ${await res.text()}`);
+  const type = res.headers.get("Content-Type") ?? "";
+  if (!type.startsWith("application/json")) return (await res.blob()) as T;
+  const body = (await res.json()) as { result?: T; error?: string };
+  if (body.error !== undefined) throw new Error(body.error);
+  return body.result as T;
+}
+
+/** 一根管道：/ws?cwd=…，那边在这个文件夹里起 jade --desktop，一条消息一行 */
+const wsSpawn: Spawn = (cwd, on) =>
+  new Promise((resolve) => {
+    const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?cwd=${encodeURIComponent(cwd)}`, wsProtocols());
+    /** 连上之前写的行 */
+    const early: string[] = [];
+    let exited = false;
+    const exit = (code: number | null, stderr: string) => {
+      if (exited) return;
+      exited = true;
+      on.exit(code, stderr);
+    };
+    ws.onopen = () => {
+      for (const line of early.splice(0)) ws.send(line);
+    };
+    ws.onmessage = (e) => {
+      const line = String(e.data);
+      // jade 的行都是 {"jsonrpc"…}；jade --web 自己的只有退出这一条
+      if (line.startsWith('{"$exit"')) {
+        try {
+          const m = JSON.parse(line) as { $exit: number | null; stderr?: string };
+          exit(m.$exit ?? null, m.stderr ?? "");
+        } catch {
+          exit(null, line);
+        }
+        return;
+      }
+      on.line(line);
+    };
+    ws.onclose = () => exit(null, "the connection to jade --web was lost");
+    resolve({
+      write(line) {
+        if (ws.readyState === WebSocket.OPEN) ws.send(line);
+        else if (ws.readyState === WebSocket.CONNECTING) early.push(line);
+      },
+      close: () => {
+      early.length = 0;
+      ws.close();
+    },
+    });
+  });
+
+type TermMsg =
+  | { type: "ready"; id?: string; reattached?: boolean }
+  | { type: "replay"; data: string }
+  | { type: "data"; data: string }
+  | { type: "exit"; code: number | null }
+  | { type: "error"; message?: string };
+
+/** 正在刷新/卸载页面时断开终端 WebSocket 不发 close，让服务端保留 PTY 以便刷新后重连恢复 */
+let unloading = false;
+window.addEventListener("beforeunload", () => {
+  unloading = true;
+});
+
+/** 一个终端：/ws/term 的一条连接，一条 JSON 消息一行；支持携带 id 重连并重放屏幕 */
+function startWebTerm(
+  cwd: string,
+  shell: string,
+  size: { cols: number; rows: number; id?: string },
+  on: { data: (d: string) => void; exit: (code: number | null) => void; ready?: (id: string, reattached: boolean) => void; replay?: (data: string) => void },
+): Promise<TermHandle> {
+  return new Promise((resolve, reject) => {
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const params: Record<string, string> = { cwd, shell, cols: String(size.cols), rows: String(size.rows) };
+    if (size.id) params.id = size.id;
+    const query = new URLSearchParams(params);
+    const ws = new WebSocket(`${proto}://${location.host}/ws/term?${query}`, wsProtocols());
+    let state: "connecting" | "open" | "closed" = "connecting";
+    const closeWith = (error: string) => {
+      if (state !== "connecting") return;
+      state = "closed";
+      try {
+        ws.close();
+      } catch {}
+      reject(new Error(error));
+    };
+    const handle: TermHandle = {
+      write: (data) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "data", data }));
+      },
+      resize: (cols, rows) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "resize", cols, rows }));
+      },
+      close: () => {
+        try {
+          if (!unloading && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "close" }));
+          ws.close();
+        } catch {}
+      },
+    };
+    ws.onmessage = (e) => {
+      let msg: TermMsg;
+      try {
+        msg = JSON.parse(String(e.data)) as TermMsg;
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== "object" || state === "closed") return;
+      if (msg.type === "ready") {
+        if (state !== "connecting") return;
+        state = "open";
+        if (typeof msg.id === "string") on.ready?.(msg.id, msg.reattached === true);
+        resolve(handle);
+      } else if (msg.type === "replay") {
+        if (typeof msg.data === "string") {
+          if (on.replay) on.replay(msg.data);
+          else on.data(msg.data);
+        }
+      } else if (msg.type === "data") {
+        if (typeof msg.data === "string") on.data(msg.data);
+      } else if (msg.type === "exit") {
+        if (state !== "open") {
+          closeWith("the terminal exited before it started");
+          return;
+        }
+        state = "closed";
+        on.exit(typeof msg.code === "number" ? msg.code : null);
+      } else if (msg.type === "error") {
+        closeWith(msg.message || "the terminal could not start");
+      }
+    };
+    ws.onerror = () => closeWith("could not connect to jade --web");
+    ws.onclose = () => {
+      if (state === "closed") return;
+      const wasOpen = state === "open";
+      state = "closed";
+      if (wasOpen) on.exit(null);
+      else reject(new Error("the terminal connection closed"));
+    };
+  });
+}
+
+const MEDIA: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
+
+const panel: PanelHost = {
+  listDir: (cwd, path, checkIgnored) => api("listDir", { cwd, path, checkIgnored }),
+  readText: (cwd, path) => api("readText", { cwd, path }),
+  async imageUrl(cwd, path) {
+    return URL.createObjectURL(await api<Blob>("image", { cwd, path }));
+  },
+  shells: () => api<{ id: string; label: string }[]>("shells"),
+  startTerm: (cwd, shell, size, on) => startWebTerm(cwd, shell, size, on),
+  previewUrl: (cwd, path) => api<string>("previewUrl", { cwd, path }),
+  async remoteImageUrl(url: string) {
+    return URL.createObjectURL(await api<Blob>("remoteImage", { url }));
+  },
+};
+
+const m = messages(
+  {
+    addFolder: "Add a folder",
+    folderPath: "Path of the folder to add",
+    attachImages: "Attach images",
+    images: "Images",
+    pluginLoadFailed: (id: string, err: string) => `Plugin ${id} failed to load: ${err}`,
+    infoFailed: "Could not reach jade --web; check that jade is running and reload.",
+    unauthorized: "Open the address that jade --web printed (the one with ?token=). Each start of jade --web uses a new one.",
+  },
+  {
+    addFolder: "添加文件夹",
+    folderPath: "要添加的文件夹的路径",
+    attachImages: "附加图片",
+    images: "图片",
+    pluginLoadFailed: (id, err) => `插件 ${id} 的界面加载失败：${err}`,
+    infoFailed: "连不上 jade --web；请确认 jade 正在运行并刷新页面。",
+    unauthorized: "请打开 jade --web 打印的网址（带 ?token= 的那个）。每次启动 jade --web 都会换一个。",
+  },
+);
+
+/** 启动画面最多等这么久：jade 起得慢、起不来时窗口照样能用。要大于下面启动时的请求（STARTUP_API_MS）加上插件加载（每个最多 10 s，模块并行取） */
+const SPLASH_MS = 20_000;
+/** 启动时问 jade --web 的几项（info、folders、plugins）各自最多等这么久，一起问 */
+const STARTUP_API_MS = 5_000;
+let splashGone = false;
+const hideSplash = () => {
+  if (splashGone) return;
+  splashGone = true;
+  const el = document.getElementById("splash");
+  if (!el) return;
+  el.classList.add("gone");
+  setTimeout(() => el.remove(), 300);
+};
+setTimeout(hideSplash, SPLASH_MS);
+
+let infoError: string | undefined;
+// Storage 是同步的：先取一份，改的时候本地先改、再存到 jade 那边。桌面版的启动页带来了以前存在窗口里的，并进去（只这一次）
+const [info, startFolders, clientPlugins, shellVersion] = await Promise.all([
+  api<{ home: string; folder: string | null; version: string | null }>("info", {}, STARTUP_API_MS).catch((e) => {
+    infoError = e instanceof Error ? e.message : String(e);
+    return { home: "", folder: null, version: null };
+  }),
+  api<string[]>("folders", {}, STARTUP_API_MS).catch(() => [] as string[]),
+  api<ClientPluginDescriptor[]>("plugins", {}, STARTUP_API_MS).catch(() => [] as ClientPluginDescriptor[]),
+  inShell ? getVersion().catch(() => undefined) : Promise.resolve(undefined),
+]);
+// 没有令牌或令牌过期（jade --web 重启过）：界面起来了也什么都做不了，直接说怎么办
+if (!webToken() || infoError?.startsWith("info: 401")) {
+  hideSplash();
+  const root = document.getElementById("root")!;
+  root.textContent = "";
+  const p = document.createElement("p");
+  p.className = "unauthorized";
+  p.textContent = m().unauthorized;
+  root.append(p);
+  await new Promise<never>(() => {}); // 不再往下起界面
+}
+let folders = startFolders;
+const added = carriedFolders.filter((f) => !folders.includes(f));
+if (added.length) {
+  folders = [...folders, ...added];
+  void api("setFolders", { folders }).catch(() => {});
+}
+const storage: Storage = {
+  folders: () => folders,
+  setFolders(next) {
+    folders = next;
+    void api("setFolders", { folders: next }).catch(() => {});
+  },
+};
+
+// 不出现在截图里：只在有 jade 操作电脑时（app.ts 的 window/conceal），且设置里开着
+let computerInUse = false;
+const protect = () => invoke<void>("plugin:window|set_content_protected", { label: "main", value: computerInUse && prefs.hideFromCapture() });
+/** 藏起窗口后再等这么久才让 jade 截图 */
+const CONCEAL_SETTLE_MS = 80;
+
+const client = inShell ? { name: "jade-desktop", version: shellVersion ?? info.version ?? "0" } : { name: "jade-web", version: info.version ?? "0" };
+const app = createApp(wsSpawn, {
+  storage,
+  client,
+  ...(inShell
+    ? {
+        conceal: async (hide: boolean) => {
+          computerInUse = hide;
+          await protect();
+          // 系统合成下一帧之后才真的不出现在截图里
+          if (hide && prefs.hideFromCapture()) await new Promise((r) => setTimeout(r, CONCEAL_SETTLE_MS));
+        },
+      }
+    : {}),
+});
+
+/** 读一张附件图片（选的、拖进来的，绝对路径）：jade 那边检查类型和大小，原样给字节 */
+async function readImage(path: string) {
+  const blob = await api<Blob>("image", { path });
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const mediaType = MEDIA[path.split(".").at(-1)!.toLowerCase()] ?? blob.type;
+  const name = path.split(/[\\/]/).at(-1)!;
+  return { data: base64(bytes), mediaType, name, url: URL.createObjectURL(new Blob([bytes], { type: mediaType })) };
+}
+
+const shellFiles: Files = {
+  async pickImages() {
+    const picked = await open({ multiple: true, title: m().attachImages, filters: [{ name: m().images, extensions: Object.keys(MEDIA) }] });
+    return Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
+  },
+  readImage,
+  onDrop(handler) {
+    let off: (() => void) | undefined;
+    let gone = false;
+    // 拖进窗口的文件：Tauri 的 drag-drop 事件
+    void listen<{ paths: string[] }>("tauri://drag-drop", (e) => {
+      if (e.payload.paths.length) handler(e.payload.paths);
+    }).then((f) => (gone ? f() : (off = f)));
+    return () => {
+      gone = true;
+      off?.();
+    };
+  },
+};
+
+const updates: Updates | undefined = shellVersion
+  ? {
+      version: shellVersion,
+      check: (force, channel) => checkForUpdate({ current: shellVersion, ...(channel ? { channel } : {}), ...(force ? { force } : {}) }),
+      lastChecked: (channel) => checkedAt(globalThis.localStorage, channel),
+      pending: () => invoke<string | null>("update_pending"),
+      open: (url) => invoke<void>("open_url", { url }),
+      download(v, onProgress) {
+        const progress = new Channel<{ downloaded: number; total?: number | null }>();
+        progress.onmessage = (p) => onProgress?.(p.total ? Math.min(1, p.downloaded / p.total) : undefined);
+        return invoke<void>("update_download", { version: v, onProgress: progress });
+      },
+      install: () => invoke<void>("update_install"),
+    }
+  : undefined;
+
+const openInBrowser = async (url: string) => {
+  window.open(url, "_blank", "noopener,noreferrer");
+};
+
+const host: Host = inShell
+  ? {
+      ...(updates ? { updates } : {}),
+      openUrl: (url) => invoke<void>("open_url", { url }),
+      openLink: (url) => invoke<void>("open_link", { url }),
+      async pickFolder() {
+        const dir = await open({ directory: true, multiple: false, title: m().addFolder });
+        return typeof dir === "string" ? dir : undefined;
+      },
+      openFile: (cwd, path) => api<void>("openFile", { cwd, path }),
+      panel,
+      files: shellFiles,
+      canConceal: true,
+    }
+  : {
+      // 浏览器拿不到文件夹的路径：先让用户输入
+      async pickFolder() {
+        const dir = window.prompt(m().folderPath)?.trim();
+        return dir || undefined;
+      },
+      openFile: (cwd, path) => api<void>("openFile", { cwd, path }),
+      panel,
+      openUrl: openInBrowser,
+      openLink: openInBrowser,
+      windowControls: false,
+    };
+
+// 插件的浏览器一半在 Shell 起来之前加载（docs/design/web.md 6.1）：一个插件抛错/超时只跳过它，界面照常
+const { failed: failedClientPlugins } = await loadClientPlugins(clientPlugins);
+
+render(() => <Shell app={app} host={host} />, document.getElementById("root")!);
+for (const f of failedClientPlugins) app.toast(m().pluginLoadFailed(f.id, f.error), "warning");
+if (infoError) app.toast(`${m().infoFailed} (${infoError})`, "error");
+
+// 操作电脑的中途改了设置：马上照着改
+if (inShell) createRoot(() => createEffect(on(prefs.hideFromCapture, () => void protect().catch(() => {}), { defer: true })));
+
+if (info.home) {
+  void app.boot(info.folder ?? undefined, info.home).finally(() =>
+    createRoot((dispose) =>
+      createEffect(() => {
+        if (app.state.listing) return;
+        hideSplash();
+        dispose();
+      }),
+    ),
+  );
+} else {
+  hideSplash();
+}
+window.addEventListener("beforeunload", () => app.shutdown());

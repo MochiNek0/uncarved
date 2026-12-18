@@ -5,7 +5,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Block } from "uncarved";
-import type { CommandContext, Commands } from "@uncarved/jade-api/services";
+import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import { deferBudget, loadedIn, searchTools, type Deferrable } from "../plugins/mcp/defer.ts";
 import { budgetOf } from "../plugins/mcp/index.ts";
 import { manageMcp } from "../plugins/mcp/install.ts";

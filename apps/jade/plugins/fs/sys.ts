@@ -1,7 +1,6 @@
 // 跨运行时的进程和 glob：只用 Node 的标准库，Bun 和 Node ≥22.18 下走同一套代码。
 
 import { spawn as nodeSpawn } from "node:child_process";
-import picomatch from "picomatch";
 
 type Stdio = "pipe" | "ignore";
 
@@ -74,8 +73,10 @@ export async function text(stream: AsyncIterable<Uint8Array>): Promise<string> {
 
 /**
  * 编译 glob，返回匹配函数。路径用正斜杠、相对于搜索根目录。
- * 和原先的 Bun.Glob#match 一致：* 也匹配点开头的文件，反斜杠是转义符而不是分隔符
+ * 和原先的 Bun.Glob#match 一致：* 也匹配点开头的文件，反斜杠是转义符而不是分隔符。
+ * picomatch 第一次用 glob 时才加载：启动时导入它要十毫秒左右
  */
-export function globMatcher(pattern: string): (rel: string) => boolean {
+export async function globMatcher(pattern: string): Promise<(rel: string) => boolean> {
+  const { default: picomatch } = await import("picomatch");
   return picomatch(pattern, { dot: true, windows: false });
 }

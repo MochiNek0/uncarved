@@ -1,5 +1,8 @@
-// 输入框里的补全（completions@1，例如 jade/mentions 的 @ 文件）：找出光标处正在输入的那一段、给候选排序。
-// 候选从登记的插件来，发送之后拿它做什么也归它；这里只认触发字符，不知道候选是什么。终端界面和桌面版用的是同一份。
+/**
+ * @deprecated 已随界面迁到 `apps/jade/webui/src/mentions.ts` 和 `apps/jade/plugins/tui/mentions.ts`（web.md 第 7 节）。
+ * `@uncarved/jade-api/frontend` 的重导出为 1.x 兼容保留，将在 2.0 删除。
+ */
+// 输入框里的补全（completions@1，例如 jade/mentions 的 @ 文件）：找出光标处正在输入的那一段、给候选排序（1.x 兼容保留）。
 
 /** 光标正在输入的补全：触发字符、它的下标和已经输入的部分；不在补全里时返回 undefined。triggers 是登记了的触发字符 */
 export function mentionAt(value: string, cursor: number, triggers: readonly string[]): { trigger: string; start: number; query: string } | undefined {

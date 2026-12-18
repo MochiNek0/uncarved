@@ -11,7 +11,11 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Tool } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
-import type { Approval, Commands, Keys, Modes, Prompts } from "@uncarved/jade-api/services";
+import type { Approval } from "../approval/types.ts";
+import type { Commands } from "../commands/types.ts";
+import type { Keys } from "../keys/types.ts";
+import type { Modes } from "./types.ts";
+import type { Prompts } from "../prompts/types.ts";
 
 export const DESCRIPTIONS: Record<string, string> = {
   ask: "ask before edits and commands",
@@ -125,7 +129,10 @@ export default definePlugin({
     const approval = ctx.require<Approval>("approval@1");
     modeFile = path.join(ctx.home, "mode.json");
     restored = false;
-    const set = (mode: string) => setMode(approval, mode);
+    const set = (mode: string) => {
+      if (typeof mode !== "string" || !Object.hasOwn(DESCRIPTIONS, mode)) throw new Error(`unknown mode ${String(mode)}`);
+      setMode(approval, mode);
+    };
     const cycle = () => {
       const next = CYCLE[(CYCLE.indexOf(approval.mode()) + 1) % CYCLE.length]!;
       set(next);
@@ -136,9 +143,11 @@ export default definePlugin({
     ctx.provide("modes@1", (caller): Modes => ({
       current: () => approval.mode(),
       list,
+      state: () => ({ current: approval.mode(), modes: list() }),
       set,
       cycle,
       subscribe(fn) {
+        if (typeof fn !== "function") throw new Error("subscribe listener must be a function");
         listeners.add(fn);
         const off = () => void listeners.delete(fn);
         caller.onDispose(off);
@@ -161,7 +170,7 @@ export default definePlugin({
           );
           if (!want) return;
         }
-        if (!(want in DESCRIPTIONS)) return `unknown mode ${want}; one of ${Object.keys(DESCRIPTIONS).join(", ")}`;
+        if (!Object.hasOwn(DESCRIPTIONS, want)) return `unknown mode ${want}; one of ${Object.keys(DESCRIPTIONS).join(", ")}`;
         set(want);
         return `mode: ${approval.mode()}`;
       },
@@ -203,7 +212,7 @@ export default definePlugin({
     const show = () => {
       const mode = approval.mode();
       const tone = mode === "yolo" ? "error" : mode === "auto" ? "warn" : mode === "plan" ? "accent" : "ok";
-      ctx.status?.({ text: `${mode} (shift+tab)`, short: mode, tone, keep: true });
+      ctx.status?.({ text: `${mode} (shift+tab)`, short: mode, tone, keep: true, role: "mode" });
     };
     sync();
     show();

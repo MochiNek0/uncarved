@@ -1,0 +1,209 @@
+// 终端：jade --web 的进程里用 node-pty 起伪终端（Windows 上是 ConPTY），经 /ws/term 接到界面现有的终端接口（web.md 4.6）。
+// 照 dsh 的做法：node-pty 放在 optionalDependencies 里、按需加载；装不上时 shells() 返回空，界面不显示"新建终端"，别的照常。
+
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+
+export interface ShellInfo {
+  id: string;
+  label: string;
+}
+
+interface ShellCmd {
+  info: ShellInfo;
+  program: string;
+  args: string[];
+}
+
+/** node-pty 的 IPty 里这里用到的部分（不 import node-pty 的类型：optional 依赖没装时也要能编译） */
+interface PtyProcess {
+  onData(cb: (data: string | Buffer) => void): { dispose(): void };
+  onExit(cb: (e: { exitCode: number; signal?: number }) => void): { dispose(): void };
+  write(data: string): void;
+  resize(cols: number, rows: number): void;
+  kill(): void;
+  pause(): void;
+  resume(): void;
+}
+
+interface PtyModule {
+  spawn(
+    file: string,
+    args: string[],
+    options: { name?: string; cols: number; rows: number; cwd: string; env: Record<string, string | undefined> },
+  ): PtyProcess;
+}
+
+const require = createRequire(import.meta.url);
+let ptyModule: PtyModule | null | undefined;
+
+/** 按需加载 node-pty；没装、原生模块起不来时返回 null */
+function loadPty(): PtyModule | null {
+  if (ptyModule !== undefined) return ptyModule;
+  try {
+    const mod = require("node-pty") as Partial<PtyModule> & { default?: Partial<PtyModule> };
+    const api = mod.spawn ? mod : mod.default;
+    ptyModule = typeof api?.spawn === "function" ? (api as PtyModule) : null;
+  } catch {
+    ptyModule = null;
+  }
+  return ptyModule;
+}
+
+const pathDirs = (): string[] => (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter).filter(Boolean);
+
+/** 在 PATH 里找一个程序（Windows 上按 PATHEXT 补扩展名；带路径分隔符时只检查那个文件） */
+function findExe(name: string, dirs = pathDirs()): string | undefined {
+  if (path.isAbsolute(name) || name.includes("/") || name.includes("\\")) return existsSync(name) ? name : undefined;
+  const exts = process.platform === "win32" ? ["", ...(process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)] : [""];
+  const lower = name.toLowerCase();
+  const list = process.platform === "win32" && exts.some((e) => e && lower.endsWith(e.toLowerCase())) ? ["", ...exts] : exts;
+  for (const dir of dirs) {
+    for (const ext of list) {
+      const candidate = path.join(dir, `${name}${ext}`);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+/** Git for Windows 的 bash：从 PATH 里的 git.exe 往上找（…\Git\cmd\git.exe → …\Git\bin\bash.exe），再找常见的安装位置。不用 System32 里的 bash.exe（那是 WSL） */
+function gitBash(dirs: string[]): string | undefined {
+  const git = findExe("git.exe", dirs);
+  if (git) {
+    let dir = path.dirname(git);
+    for (let i = 0; i < 3; i++) {
+      const candidate = path.join(dir, "bin", "bash.exe");
+      if (existsSync(candidate)) return candidate;
+      dir = path.dirname(dir);
+    }
+  }
+  const installed = [
+    process.env.ProgramFiles && path.join(process.env.ProgramFiles, "Git", "bin", "bash.exe"),
+    process.env.ProgramW6432 && path.join(process.env.ProgramW6432, "Git", "bin", "bash.exe"),
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", "Git", "bin", "bash.exe"),
+  ];
+  return installed.find((p): p is string => Boolean(p) && existsSync(p!));
+}
+
+/** 能起的 shell，第一个是默认的（和以前壳里 panel.rs 的列表一样） */
+function findShells(): ShellCmd[] {
+  const out: ShellCmd[] = [];
+  const add = (id: string, label: string, program: string, args: string[]) => out.push({ info: { id, label }, program, args });
+  if (process.platform === "win32") {
+    const system = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+    const dirs = pathDirs();
+    const ps = path.join(system, "WindowsPowerShell", "v1.0", "powershell.exe");
+    if (existsSync(ps)) add("powershell", "PowerShell", ps, ["-NoLogo"]);
+    const pwsh = findExe("pwsh.exe", dirs);
+    if (pwsh) add("pwsh", "PowerShell 7", pwsh, ["-NoLogo"]);
+    add("cmd", "Command Prompt", process.env.ComSpec ?? path.join(system, "cmd.exe"), []);
+    const bash = gitBash(dirs);
+    if (bash) add("gitbash", "Git Bash", bash, ["--login", "-i"]);
+  } else {
+    const sh = process.env.SHELL && existsSync(process.env.SHELL) ? process.env.SHELL : "/bin/sh";
+    add("login", path.basename(sh), sh, ["-l"]);
+  }
+  return out;
+}
+
+/** 能起的 shell；node-pty 不可用时是空列表 */
+export function listShells(): ShellInfo[] {
+  if (!loadPty()) return [];
+  return findShells().map((s) => s.info);
+}
+
+export interface TerminalSink {
+  data(data: string): void;
+  exit(code: number | null): void;
+}
+
+export interface TerminalHandle {
+  write(data: string): void;
+  resize(cols: number, rows: number): void;
+  pause(): void;
+  resume(): void;
+  close(): void;
+}
+
+export type OpenedTerminal = { ok: true; term: TerminalHandle } | { ok: false; error: string };
+
+/** 终端大小：至少 10×2（太小 xterm 会出问题），封个上限，免得异常请求把 pty 撑爆 */
+const clampCols = (n: number): number => Math.max(10, Math.min(1000, Math.floor(Number.isFinite(n) ? n : 80)));
+const clampRows = (n: number): number => Math.max(2, Math.min(500, Math.floor(Number.isFinite(n) ? n : 24)));
+
+/** 在 cwd 起一个终端：shell 是 listShells 里的 id */
+export function openTerminal(opts: { cwd: string; shell: string; cols: number; rows: number }, on: TerminalSink): OpenedTerminal {
+  const pty = loadPty();
+  if (!pty) return { ok: false, error: "terminals are not available (node-pty is not installed)" };
+  const sh = findShells().find((s) => s.info.id === opts.shell);
+  if (!sh) return { ok: false, error: `no shell ${opts.shell}` };
+  let child: PtyProcess;
+  try {
+    child = pty.spawn(sh.program, sh.args, {
+      name: "xterm-256color",
+      cols: clampCols(opts.cols),
+      rows: clampRows(opts.rows),
+      cwd: opts.cwd,
+      env: { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor", CHERE_INVOKING: "1" },
+    });
+  } catch (e) {
+    return { ok: false, error: `cannot start ${sh.program}: ${e instanceof Error ? e.message : String(e)}` };
+  }
+  let exited = false;
+  let dataSub: { dispose(): void } | undefined;
+  let exitSub: { dispose(): void } | undefined;
+  // Unix 上 node-pty 已经按 utf8 解成字符串；Windows 上给的是 Buffer，按 utf8 流式解码（一个汉字可能拆在两次读里）
+  const decoder = new StringDecoder("utf8");
+  dataSub = child.onData((data) => {
+    if (exited) return;
+    const text = typeof data === "string" ? data : decoder.write(data);
+    if (text) on.data(text);
+  });
+  exitSub = child.onExit(({ exitCode }) => {
+    if (exited) return;
+    exited = true;
+    dataSub?.dispose();
+    exitSub?.dispose();
+    const rest = decoder.end();
+    if (rest) on.data(rest);
+    on.exit(exitCode ?? null);
+  });
+  return {
+    ok: true,
+    term: {
+      write(data) {
+        if (exited) return;
+        try {
+          child.write(data);
+        } catch {}
+      },
+      resize(cols, rows) {
+        if (exited) return;
+        try {
+          child.resize(clampCols(cols), clampRows(rows));
+        } catch {}
+      },
+      pause() {
+        if (exited) return;
+        try {
+          child.pause();
+        } catch {}
+      },
+      resume() {
+        if (exited) return;
+        try {
+          child.resume();
+        } catch {}
+      },
+      close() {
+        if (exited) return;
+        try {
+          child.kill();
+        } catch {}
+      },
+    },
+  };
+}

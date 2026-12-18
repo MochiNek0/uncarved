@@ -22,14 +22,14 @@ jade 自带的功能全是插件，第三方插件和它们走同一套加载流
 }
 ```
 
-其他字段：`provides`（本插件提供的服务，如 `"notes@1"`）、`optional`（可选的服务，缺了照样激活）、`replaces`（代替另一个插件，例如换掉自带的 `jade/fs`）。全部字段见 [`Manifest`](https://github.com/MochiNek0/uncarved/blob/main/packages/jade-api/src/index.ts)。
+其他字段：`provides`（本插件提供的服务，如 `"notes@1"`）、`exposes`（浏览器一侧经 `plugin/call` 能调用的方法，按服务列出，如 `{ "notes@1": ["list"] }`；服务必须在 `provides` 里，没列出的方法一律拒绝）、`client`（浏览器里的 ES 模块，见下）、`optional`（可选的服务，缺了照样激活）、`replaces`（代替另一个插件，例如换掉自带的 `jade/fs`）。全部字段见 [`Manifest`](https://github.com/MochiNek0/uncarved/blob/main/packages/jade-api/src/index.ts)。
 
 ## TypeScript 插件
 
 ```ts
 // my-clock/index.ts
 import { definePlugin } from "@uncarved/jade-api";
-import type { Commands } from "@uncarved/jade-api/services";
+import type { Commands } from "@uncarved/jade/plugins/commands/types";
 
 const now = (timeZone?: string) => new Date().toLocaleString("sv-SE", { timeZone });
 
@@ -72,9 +72,10 @@ export default definePlugin({
 }
 ```
 
-- `@uncarved/jade-api` 主要是类型和 `definePlugin`（原样返回传给它的对象，只为了让编辑器知道 `ctx` 的类型），另有几个小工具（`plainText`，子路径 `/services`、`/frontend`、`/rpc`、`/diff`、`/usage`），都不依赖 jade 本身。要写进 `dependencies`，不能写进 `devDependencies`：`jade plugins add` 装依赖时不装开发依赖。
-- 别的插件提供的服务（`commands@1`、`prompts@1`、`approval@1`……）的类型在 `@uncarved/jade-api/services`。`ctx.require` 取 `requires` 里的服务，`ctx.service` 取 `optional` 里的，没有提供者时返回 `undefined`。
-- 不要 import `@uncarved/jade` 本身：那会在进程里加载第二份宿主。运行时要用的东西都从 `ctx` 拿。
+- `@uncarved/jade-api` 主要是类型和 `definePlugin`（原样返回传给它的对象，只为了让编辑器知道 `ctx` 的类型），另有几个小工具（`plainText`，子路径 `/frontend`、`/rpc`、`/web`；旧子路径 `/services`、`/diff`、`/usage` 已不推荐并在 1.x 冻结），都不依赖 jade 本身。要写进 `dependencies`，不能写进 `devDependencies`：`jade plugins add` 装依赖时不装开发依赖。
+- 别的插件提供的服务（`commands@1`、`prompts@1`、`approval@1`……）的类型在 `@uncarved/jade/plugins/<插件名>/types`（例如 `@uncarved/jade/plugins/commands/types`）。`ctx.require` 取 `requires` 里的服务，`ctx.service` 取 `optional` 里的，没有提供者时返回 `undefined`。
+- 若插件还提供浏览器界面（`manifest.client`），请把前端入口打成单文件 ESM 并使用 `@uncarved/jade-api/web` 的插槽类型；`ctx.call(service, method, args)` 能调用的服务方法要在 `plugin.json` 的 `exposes` 里列出来。
+- 不要 import `@uncarved/jade` 的运行时模块（仅限 `import type` 引入 `@uncarved/jade/plugins/*/types`）：加载运行时会引入第二份宿主。运行时要用的东西都从 `ctx` 拿。
 - 入口可以直接是 `.ts`，Node 22.18+ 和 Bun 都能加载，不用编译。在 Node 上只能用不需要转换就能去掉类型的语法（不能用 `enum`、`namespace`、参数属性），只导入类型时要写成 `import type`。
 - jade 抛给插件的错误（`PluginError`、`StaleContext`、`ServiceUnavailable`）按 `error.name` 判断，不要用 `instanceof`。
 

@@ -311,7 +311,7 @@ async function* ordered<T, R>(items: Iterable<T> | AsyncIterable<T>, n: number, 
 
 async function jsGrep(s: Search): Promise<Found> {
   // 和 ripgrep 的 --glob 一致：不含 / 的模式（"*.ts"）匹配任意深度的文件名
-  const filter = s.include ? globMatcher(s.include.includes("/") ? s.include : `**/${s.include}`) : undefined;
+  const filter = s.include ? await globMatcher(s.include.includes("/") ? s.include : `**/${s.include}`) : undefined;
   const files: FileHits[] = [];
   let matches = 0;
   const single = (await stat(s.root)).isFile();

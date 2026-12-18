@@ -13,7 +13,7 @@ import path from "node:path";
 import { nativePath } from "./policy.ts";
 import type { GatedToolCall, GateResult, Message, ModelRequest, Usage } from "uncarved";
 import type { ToolMeta } from "@uncarved/jade-api";
-import type { Models } from "@uncarved/jade-api/services";
+import type { Models } from "../models/types.ts";
 
 /** 审查的结论（allow 或 deny），加上这次审查用掉的 token（计入会话用量）；failed：审查本身没做成，不是判断有风险 */
 export type Review = GateResult & { usage?: Usage; failed?: true };
