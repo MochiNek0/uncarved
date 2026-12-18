@@ -257,3 +257,110 @@ bun test
 涉及内核和存储的改动，还要验证：崩溃恢复、写失败时状态不提前提交、事件 seq 连续、插件修改订阅到的对象不会污染状态、锁被正确接管和释放。
 
 测量脚本（不进仓库）：真实日志里事件间隔的统计按事件的 `at` 算；`at` 是轮到这个事件写入时才取的，所以排队等写入的事件会紧跟着上一条落盘的时间。
+
+## 8. 启动与首屏优化（2026-12-18）
+
+这一节记录 `jade --web`、`jade --desktop` 的启动和首屏基线、已经做的改动，以及还没有做的项。测量环境：Windows 11 10.0.22631、i5-1340P、31.7 GB RAM、Node 22.22.3、jade 0.9.2、Headless Chrome 159；干净的临时 `JADE_HOME` 和空工作区，测量脚本是临时的（未进仓库）。
+
+### 8.1 实测基线
+
+**启动时间（中位数，受机器负载有波动）：**
+
+| 阶段 | 时间 | 说明 |
+|---|---:|---|
+| `node -e ""` | 60 ms | 纯 Node 进程启动和退出 |
+| `jade --version` | 119 ms | Node + bin + `dist/main.js` 加载，不启动插件 |
+| `jade --web` 启动到打印 URL | 286–332 ms | 首次冷启动约 332 ms，重复运行约 286 ms |
+| `/ws` 连接 → `jade --desktop` `initialize` 回复 | 346–418 ms | 直接起 `jade --desktop` 约 310 ms，差约 35 ms 是 webui 和 WS 中继 |
+| 进程就绪后再发 `initialize` | 46 ms → 12 ms（优化后） | 原来主要等 `git rev-parse` |
+| 浏览器导航 → `load` | 102–126 ms | 新鲜浏览器缓存、首屏 JS/CSS 全部加载执行 |
+| 浏览器导航 → splash 消失、界面可用 | 608–767 ms | 包含第一个工作区的 `jade --desktop` 启动和握手 |
+| 完整：`jade --web` 启动 → 界面可用 | 约 0.97–1.16 s | 前端静态加载只占约 10%，主要成本是两个 jade 进程串行启动 |
+
+**优化前 `jade --desktop` 的内部拆解（310 ms 左右）：**
+
+| 阶段 | 时间 | 占比 |
+|---|---:|---:|
+| Node 启动到 `bin/jade.js` 入口 | 25 ms | 8% |
+| bin 入口 → `main()` 开始（bin + `dist/main.js` 及 core 依赖） | 59 ms | 19% |
+| `planPlugins`（43 个内置插件清单、配置、依赖解析） | 13 ms | 4% |
+| 插件激活（43 个插件） | 137 ms | 44% |
+| 其中模块加载/编译 / `process(ctx)` | 约 131 ms / 约 20 ms | 模块加载占绝大多数 |
+| `initialize` 里的 `gitBranch`（其中 `git rev-parse` 约 28 ms） | 31 ms | 10% |
+| 其他前端初始化 | <5 ms | — |
+| Windows 进程创建、管道和调度差额 | 约 35–40 ms | 12% |
+
+最慢的插件激活是 `jade/computer`（约 18 ms）、`jade/desktop`（约 15.5 ms）、`jade/fs`（约 13 ms）、`jade/web`（约 12 ms）、`jade/models`（约 9 ms）。`node --cpu-prof` 显示主要热点是 ESM `compileSourceTextModule`（68 ms self time，约 14%）、模块 loader/resolve 和文件 stat，不是插件 `process()` 执行本身。
+
+**内存（工作集 / 私有字节，MB；Windows 上工作集把共享内存整份计入）：**
+
+| 场景 | 工作集 | 私有字节 | 说明 |
+|---|---:|---:|---|
+| 仅 `jade --web` | 84.5 | 84.0 | Node 进程 73.9 / 78.7，另有 conhost 约 10.6 / 5.3 |
+| 1 个工作区 | 166.3 | 166.3 | `jade --web` 约 74 MB + `jade --desktop` 约 71 MB + 两个 conhost |
+| 2 个工作区 | 238.7 | 231.1 | 每多一个工作区约增加 71 MB 工作集 |
+| 页面 JS 堆 | — | — | JSHeapUsed 3.7 MB，JSHeapTotal 约 6.3 MB，DOM 约 1186 节点 |
+| Headless Chrome 整棵树 | 557 | 242 | 12 个进程；不代表 Tauri WebView2，外壳和 WebView2 还没测 |
+
+**Web 首屏产物（当前构建）：** 首屏 JS 500.3 KB（gzip 174.5 KB）+ CSS 81.3 KB（gzip 16.3 KB）；首屏最大的 chunk 是 `web`（250.3 KB / 82.1 KB gzip）、`markdown`（103.6 KB / 43.7 KB gzip）、`hljs`（63.4 KB / 21.0 KB gzip）、`icons`（46.5 KB / 16.9 KB gzip）、`semver`（26.6 KB / 8.3 KB gzip）。`Terminal`（334.2 KB / 84.4 KB gzip）和 `Temml`（204.5 KB / 60.7 KB gzip）已经延后加载。
+
+### 8.2 已完成
+
+- `apps/jade/webui`（提交 `ed4058d`、`50e5ee9`）：终端改成第一次开终端 tab 时才加载；拆分 vendor chunk；Temml 第一次渲染公式时才加载，加载完成后通过数学版本信号重渲染。
+- `jade/fs`：`picomatch` 不再顶层导入，改成第一次编译 glob 时才 `await import("picomatch")`；`globMatcher` 改为异步，`glob` 和 JS `grep` 调用点相应 await。
+- `jade/web`：`node:dns/promises` 不再顶层导入，改成第一次真正解析主机名时才加载；`htmlparser2` 原本就已在解析 HTML 时动态加载。
+- `jade/desktop`：`thumb.ts` 不再顶层导入 jpeg-js/pngjs 的 vendor，改成第一次缩 PNG/JPEG 时按需取打包好的 vendor（保留同步 `thumbnail` / `withThumbs` API）；`activity.ts` 等自身大模块仍按需评估。
+- `jade/computer`：拆出轻量的 `describe.ts`（`describeSteps`、`realtimeOf`、`KEEP_READS`、`USE_COMPUTER`），`delegate.ts` 不再静态依赖 `tool.ts`；`delegate`、`tool`、当前平台驱动、`browser`、`speech`、`lock` 全部改成在开启 computer use、进入会话、打开设置或真正执行时才加载。未开启 computer use 时，启动基本不加载 computer 的实现。
+- `jade/desktop` 的 `initialize`：`gitBranch` 改为同步读 `.git/HEAD`，支持普通仓库、子目录、worktree/子模块（`.git` 文件的 `gitdir:`）、`GIT_DIR` 和分离 HEAD；不再每次握手 spawn `git rev-parse`。进程就绪后 `initialize` 从约 46 ms 降到约 12 ms。空仓库（还没有 commit）现在也能从 HEAD 读到分支名，不再因为 `git rev-parse` 报错而返回 `undefined`。
+
+已做代码在提交 `49f49ab`。
+
+### 8.3 待做
+
+按目前收益和改动量排序：
+
+1. **`jade/models` 减静态模块**（约 2–4 ms，P2）
+   - `index.ts` 顶层静态导入 `configure.ts`（编译后 48.8 KB），而 `configurator` 只在 `/model` 命令和 `quiet()` / `catalog()` 等方法里使用；`groupOf`、`publicId` 还需要同步给 `current()` / `initialize`。
+   - 把 `groupOf`、`publicId` 这类小 helper 拆成独立模块，`configurator` 改成按需动态 import；`images.ts` 只在 `fit()` 处理图片时用，可进一步评估。
+   - provider SDK + jpeg-js/pngjs 的 953 KB `vendor.js` 已经是动态加载，不在启动路径。
+
+2. **`jade/desktop` 剩余自身模块**（P2/P3）
+   - `activity.ts`（约 9 KB）只在 `activity` 请求时用，可以动态 import。
+   - `frontend.ts` 自身的 `frontend`/`items`/`trace`/`ui`/`usage` 和 `@uncarved/jade-api/rpc`、`frontend` 仍在启动路径；后续按实际 profile 再拆，优先保留协议处理路径简单。
+   - `jade/desktop` 当前实测激活约 10 ms（优化前约 15.5 ms，含系统波动）。
+
+3. **`jade/web` 自身模块**（约几 ms，P3）
+   - `node:dns/promises` 和 `htmlparser2` 已延后，但 `web.ts`（编译后约 27 KB）仍在启动时加载；`webTools()` 只在打开会话时创建工具，可以考虑把 `SEARCH_PROVIDERS`、设置和命令所用的小元数据拆出，把 `webTools` 放进 `session()` 动态 import。
+
+4. **`jade/computer` 已开启路径**（P3）
+   - 未开启时已经基本不加载实现；开启后，子会话建立时仍会加载 `delegate.ts`、`tool.ts` 和当前平台驱动。可以再评估 `delegate` 的提示词/工具是否拆开，但收益已明显小于前面几项。
+
+5. **Node compile cache**（预计约 15 ms，P2）
+   - 实测 `NODE_COMPILE_CACHE` warm 后直接启动 `jade --desktop` 从约 310 ms 到 294 ms（约 16 ms / 5%）。
+   - 可在 `bin/jade.js` 最前面调用 `module.enableCompileCache()`，缓存放到 `$JADE_HOME/cache/...`（或用户缓存目录）；需要验证 Node 22.18 的可用性、缓存失效/升级处理和磁盘占用，再决定是否默认开启。
+   - 对 `jade --web` 和每个 `jade --desktop` 都生效。
+
+6. **启动顺序重叠 / 预热**（体验优化，P2）
+   - `jade --web` 启动后，浏览器页面加载约 100 ms，然后才发 `/ws` 启动第一个 `jade --desktop`；两者目前串行。
+   - `jade --web` 已知命令行给的文件夹时，可以提前预热第一个工作区进程，或者让壳/服务端并行启动，预计能把用户看到界面就绪的时间提前约 100 ms。需要处理未打开工作区时的生命周期和 `--safe` 语义。
+
+7. **插件懒激活**（P2/P3，核心改动）
+   - 现在每次 `jade --desktop` 仍会激活全部 43 个内置插件（当前系统负载下插件激活总量约 135 ms，虽然各插件明显缩短）。
+   - 可以让插件“先登记清单、真正需要时再激活”，或把不在当前任务/会话用到的插件延后；需要改 `PluginHost` 和服务/命令/工具注册契约，预计能再省几十毫秒，同时可能降低常驻内存。先拿 profile 证明哪些插件可以延后，不要一次性改全部。
+
+8. **Web 首屏继续减包**（P2/P3）
+   - `markdown`（103.6 KB / 43.7 KB gzip）和 `hljs`（63.4 KB / 21 KB gzip）在 Overview 首屏也加载；可以照 Temml 的异步就绪 + 重渲染方式，第一次打开会话/渲染 Markdown/代码块时再加载。需要处理 `Blocks`、`Conversation`、`Files` 里同步 `renderMarkdown()` 的调用。
+   - `web` 应用 chunk（250.3 KB / 82.1 KB gzip）仍包含设置、右栏文件树/预览、会话等组件；先用模块分析确认大头，再懒加载设置页、右栏和会话渲染组件。
+   - `semver`（26.6 KB / 8.3 KB gzip）只用于更新版本比较，可以懒加载或换成自己的小版本比较函数；Temml 的 `Temml-Local.css`（约 5.6 KB / 1.8 KB gzip）仍静态导入，可以随 Temml 一起按需加载。
+   - 插件浏览器代码（`models/client.js` ~52.5 KB、`schedule/client.js` ~27.6 KB、`settings/client.js` ~14.4 KB、`modes/client.js` ~4.4 KB）启动时加载，且当前 `jade --web` 的静态资源和插件 client 没有压缩，插件 client 还是 `Cache-Control: no-store`；可以加 gzip/brotli、ETag 或按内容哈希缓存，并评估非首屏插件 client 是否延迟加载。
+   - 在构建脚本或 CI 加一个首屏体积预算检查，避免后续回退（当前首屏 JS+CSS 约 582 KB 原始 / 191 KB gzip）。
+
+9. **运行时和长会话性能**（需要先 profile，P3）
+   - 长会话（数百项、很多工具卡片/代码块）的渲染和重渲染成本、流式长回复最后两块的重解析成本；没有 profiling 证据前不引入虚拟列表（已有 `MAX_ITEMS = 500` 上限）。
+   - 文件树展开目录时每个目录 spawn 一次 `git check-ignore`，大仓库可以缓存或合批。
+   - 终端 `scrollback: 5000` 多终端时的内存；`jade --web` 进程是否只激活前端需要的插件。
+   - 每个工作区 `jade --desktop` 常驻约 71 MB Node + conhost；如果内存成为目标，再按 `docs/design/desktop.md` 2.2 评估一个进程承载多个 `PluginHost` 的核心方案，不要为省几十 MB 破坏项目层插件隔离。
+
+10. **完整桌面基准还没做**（`docs/design/desktop.md` 第 11 节第 7 步）
+    - 本次只测了 `jade --web` + `jade --desktop` + Headless Chrome 页面；还没有在真实 Tauri 窗口里采样外壳 + WebView2 全部进程的内存和启动时间，也没有开 1 个工作区跑 N 轮、再开 3 个工作区的场景。
+    - 下一步用真实桌面窗口采样，对照 G4（外壳 < 150 MB，一个窗口一个会话），把结果记进 `apps/jade/docs/benchmarks.md`；最好把可复现的基准脚本也放进仓库。
