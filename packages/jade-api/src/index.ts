@@ -134,6 +134,11 @@ export interface StatusSegment {
   short?: string;
   tone?: "ok" | "warn" | "error" | "accent";
   keep?: boolean;
+  /**
+   * 语义角色（可选）：前端据此对同类状态做专属展示或折叠顺序，而不按插件 id 硬编码。
+   * 常见值：`"mode"`（权限模式，桌面/Web 已有独立控件时可隐藏）、`"compact"`（压缩阈值）、`"cost"`（花费，配合 short 本地化显示）
+   */
+  role?: string;
 }
 
 /** 会话里的一个工具：内核看到的信息，加上注册时给的 meta */

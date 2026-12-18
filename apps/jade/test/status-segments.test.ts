@@ -13,23 +13,23 @@ describe("plugins put their own status segments", () => {
     const { host, shared } = await scriptedHost();
     await host.sessions.open();
     // scriptedHost 配的是 yolo
-    expect(last(shared.statuses, "jade/modes")).toEqual({ text: "yolo (shift+tab)", short: "yolo", tone: "error", keep: true });
+    expect(last(shared.statuses, "jade/modes")).toEqual({ text: "yolo (shift+tab)", short: "yolo", tone: "error", keep: true, role: "mode" });
     host.service<Modes>("modes@1")!.set("plan");
-    expect(last(shared.statuses, "jade/modes")).toEqual({ text: "plan (shift+tab)", short: "plan", tone: "accent", keep: true });
+    expect(last(shared.statuses, "jade/modes")).toEqual({ text: "plan (shift+tab)", short: "plan", tone: "accent", keep: true, role: "mode" });
     host.service<Modes>("modes@1")!.set("ask");
-    expect(last(shared.statuses, "jade/modes")).toEqual({ text: "ask (shift+tab)", short: "ask", tone: "ok", keep: true });
+    expect(last(shared.statuses, "jade/modes")).toEqual({ text: "ask (shift+tab)", short: "ask", tone: "ok", keep: true, role: "mode" });
   });
 
   test("jade/compact shows where it compacts, and turns to a warning near it", async () => {
     const { host, shared, send } = await scriptedHost({ config: { "jade/compact": { thresholdTokens: 1000 } } });
     const s = await host.sessions.open();
-    expect(last(shared.statuses, "jade/compact")).toEqual({ text: "compacts at 1.0k" });
+    expect(last(shared.statuses, "jade/compact")).toEqual({ text: "compacts at 1.0k", role: "compact" });
     shared.script.push(say("short"));
     await send(s, "hi");
-    expect(last(shared.statuses, "jade/compact")).toEqual({ text: "compacts at 1.0k" });
+    expect(last(shared.statuses, "jade/compact")).toEqual({ text: "compacts at 1.0k", role: "compact" });
     // 投影快到阈值（85%）：变成警告
     shared.script.push(say("ok"));
     await send(s, "x".repeat(3500));
-    expect(last(shared.statuses, "jade/compact")).toEqual({ text: "compacts at 1.0k", tone: "warn" });
+    expect(last(shared.statuses, "jade/compact")).toEqual({ text: "compacts at 1.0k", role: "compact", tone: "warn" });
   });
 });

@@ -59,6 +59,18 @@ function Block(props: { app?: App; b: CardBlock; onMore?: () => void; onImage: (
           {omittedTitle(props.b)} · {m().omitted}
         </button>
       </Match>
+      {/* 插件通过 block 插槽注册的渲染器优先于内置画法，既可扩展新块类型，也可覆盖内置块（code/diff/markdown 等） */}
+      <Match when={custom()}>
+        {(r) => (
+          <SlotMount
+            class="b-plugin"
+            plugin={r().plugin}
+            key={`${r().plugin}:${JSON.stringify(props.b)}`}
+            context={() => createWebContext(props.app!, r().plugin)}
+            render={(el, ctx) => r().render(el, props.b as unknown as Record<string, unknown>, ctx)}
+          />
+        )}
+      </Match>
       <Match when={is(props.b, "text")}>{(b) => <div class="b-text"><Txt t={b().text} /></div>}</Match>
       <Match when={is(props.b, "markdown")}>{(b) => <div class="b-markdown md" innerHTML={renderMarkdown(b().text)} />}</Match>
       <Match when={is(props.b, "code")}>{(b) => <Code path={b().path} lang={b().lang} text={b().text} startLine={b().startLine} />}</Match>
@@ -78,18 +90,6 @@ function Block(props: { app?: App; b: CardBlock; onMore?: () => void; onImage: (
       </Match>
       <Match when={is(props.b, "files")}>{(b) => <Files files={b().files} />}</Match>
       <Match when={is(props.b, "table")}>{(b) => <Table columns={b().columns} rows={b().rows} />}</Match>
-      {/* 外壳不认识的块类型先问插件的 block 插槽，都没有再退回 text（web.md 6.2） */}
-      <Match when={custom()}>
-        {(r) => (
-          <SlotMount
-            class="b-plugin"
-            plugin={r().plugin}
-            key={`${r().plugin}:${JSON.stringify(props.b)}`}
-            context={() => createWebContext(props.app!, r().plugin)}
-            render={(el, ctx) => r().render(el, props.b as unknown as Record<string, unknown>, ctx)}
-          />
-        )}
-      </Match>
     </Switch>
   );
 }

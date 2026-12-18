@@ -1407,6 +1407,7 @@ function statusSegment(s: string | StatusSegment | undefined): string | StatusSe
     ...(s.short !== undefined ? { short: String(s.short) } : {}),
     ...(tones.includes(s.tone as string) ? { tone: s.tone } : {}),
     ...(s.keep === true ? { keep: true } : {}),
+    ...(typeof s.role === "string" && s.role ? { role: s.role } : {}),
   };
 }
 

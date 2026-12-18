@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { MemoryTrustStore } from "uncarved";
 import { FAULT_LIMIT, PluginError, PluginHost, pluginsCommand, ServiceUnavailable, StaleContext } from "../src/index.ts";
 import { info, world } from "./helpers.ts";
 
@@ -204,6 +205,28 @@ describe("cli@1", () => {
     await host.quarantine("a", "test");
     expect(host.cliCommand("hello")).toBeUndefined();
     await host.close();
+  });
+
+  test("user-layer cli subcommand overrides bundled and restores bundled on quarantine; project cannot override bundled", async () => {
+    const w = await world();
+    await w.plugin("bundled", { id: "b", optional: ["cli@1"] }, `export default { process(ctx) {
+      ctx.service("cli@1").register({ name: "demo", run: () => "bundled" });
+    } };`);
+    await w.plugin("user", { id: "u", optional: ["cli@1"] }, `export default { process(ctx) {
+      ctx.service("cli@1").register({ name: "demo", run: () => "user" });
+    } };`);
+    await w.plugin("project", { id: "p", optional: ["cli@1"] }, `export default { process(ctx) {
+      ctx.service("cli@1").register({ name: "demo", run: () => "project" });
+    } };`);
+    const host = await w.start({ trust: { trust: new MemoryTrustStore(), confirm: async () => true } });
+    try {
+      expect(host.cliCommand("demo")?.plugin).toBe("u");
+      expect(w.reports).toContain('"jade demo" from p was skipped: u already registered it');
+      await host.quarantine("u", "test");
+      expect(host.cliCommand("demo")?.plugin).toBe("b");
+    } finally {
+      await host.close();
+    }
   });
 });
 

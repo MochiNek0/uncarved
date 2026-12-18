@@ -145,7 +145,7 @@ export default definePlugin({
     /** 一轮已经结束、下一轮还没开始：这时到的用量（被中断的子 Agent 在 turn.ended 之后才记）马上记进 derived，不等下一轮 */
     let between = false;
     // short 只是金额：窄的时候用它，桌面版也拿它配上自己界面语言的"花费"
-    const show = () => ctx.status?.(spent && Object.keys(spent).length ? { text: `spent ${money(spent)}`, short: money(spent) } : undefined);
+    const show = () => ctx.status?.(spent && Object.keys(spent).length ? { text: `spent ${money(spent)}`, short: money(spent), role: "cost" } : undefined);
     ctx.kernel.hook({
       kind: "observe",
       point: "event",

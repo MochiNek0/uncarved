@@ -5,5 +5,5 @@
   "entry": "./index.ts",
   "activation": "session",
   "requires": ["ui@1"],
-  "optional": ["renderers@1"]
+  "optional": ["renderers@1", "approval@1"]
 }

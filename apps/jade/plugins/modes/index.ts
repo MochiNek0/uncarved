@@ -212,7 +212,7 @@ export default definePlugin({
     const show = () => {
       const mode = approval.mode();
       const tone = mode === "yolo" ? "error" : mode === "auto" ? "warn" : mode === "plan" ? "accent" : "ok";
-      ctx.status?.({ text: `${mode} (shift+tab)`, short: mode, tone, keep: true });
+      ctx.status?.({ text: `${mode} (shift+tab)`, short: mode, tone, keep: true, role: "mode" });
     };
     sync();
     show();

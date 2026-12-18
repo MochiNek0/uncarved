@@ -69,6 +69,54 @@ describe("slot registry", () => {
     expect(reg.locales()).toEqual([{ key: "ja", label: "日本語" }]);
   });
 
+  test("zoned slots (composer, status, overview, messageAction) resolve alignment, role, priority, order and rollback", async () => {
+    const reg = createSlotRegistry();
+    const bundled = { id: "jade/base", layer: "bundled" as const };
+    const user = { id: "acme/ext", layer: "user" as const };
+
+    reg.addComposer(bundled, { id: "voice", title: "Voice", order: 2, run: noop });
+    reg.addComposer(user, { id: "voice", title: "Better Voice", order: 2, run: noop });
+    reg.addComposer(user, { id: "preset", title: "Preset", align: "right", order: 1, render: noop });
+    reg.addComposer(user, { id: "first", title: "First", align: "left", order: 1, run: noop });
+
+    expect(reg.composer("left").map((c) => [c.id, c.plugin])).toEqual([
+      ["first", "acme/ext"],
+      ["voice", "acme/ext"],
+    ]);
+    expect(reg.composer("right").map((c) => c.id)).toEqual(["preset"]);
+    expect(() => reg.addComposer(user, { id: "bad", title: "Bad" })).toThrow("run or render");
+
+    reg.addStatus(user, { id: "sync", align: "left", render: noop });
+    reg.addStatus(user, { id: "quota", render: noop });
+    expect(reg.status("left").map((s) => s.id)).toEqual(["sync"]);
+    expect(reg.status("right").map((s) => s.id)).toEqual(["quota"]);
+
+    reg.addOverview(user, { id: "b", title: "B", order: 2, render: noop });
+    reg.addOverview(user, { id: "a", title: "A", order: 1, render: noop });
+    expect(reg.overview().map((o) => o.id)).toEqual(["a", "b"]);
+
+    reg.addMessageAction(user, { id: "copy", title: "Copy", role: "both", order: 1, run: noop });
+    reg.addMessageAction(user, { id: "fork", title: "Fork", order: 2, run: noop });
+    reg.addMessageAction(user, { id: "edit", title: "Edit", role: "user", order: 2, run: noop });
+    expect(reg.messageActions("assistant").map((a) => a.id)).toEqual(["copy", "fork"]);
+    expect(reg.messageActions("user").map((a) => a.id)).toEqual(["copy", "edit"]);
+
+    // 事务回滚：activate 中途抛错时撤销全部新插槽
+    await expect(
+      reg.activate(user, (web) => {
+        web.composer({ id: "tmp-c", title: "Tmp", run: noop });
+        web.status({ id: "tmp-s", render: noop });
+        web.overview({ id: "tmp-o", render: noop });
+        web.messageAction({ id: "tmp-m", title: "Tmp", run: noop });
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    expect(reg.composer().some((c) => c.id === "tmp-c")).toBe(false);
+    expect(reg.status().some((s) => s.id === "tmp-s")).toBe(false);
+    expect(reg.overview().some((o) => o.id === "tmp-o")).toBe(false);
+    expect(reg.messageActions().some((a) => a.id === "tmp-m")).toBe(false);
+  });
+
   test("theme variables reject non-custom-properties and CSS injection payloads", () => {
     expect(
       sanitizeThemeVars({

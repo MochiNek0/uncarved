@@ -39,4 +39,9 @@ export interface Approval {
    * 可选：approval@1 的提供者没有实现它时，调用方自己守只读（例如 jade/task 只放行 allows 认定为只读的调用）
    */
   readOnly?(session: string): () => void;
+  /**
+   * 登记用户在某个工具调用（例如 ask_user）里给出的回答，供 auto 模式的审查作为用户意图参考。
+   * 项目层插件不能调用（不能冒充用户回答来放宽审查）
+   */
+  recordAnswer?(session: string, toolUseId: string, answers: readonly string[]): void;
 }

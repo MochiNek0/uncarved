@@ -83,6 +83,7 @@ const CORE_SERVICES = [JADE_SERVICE, CLI_SERVICE, SOURCES_SERVICE, UPDATE_SERVIC
 /** main.ts 在启动宿主之前自己处理的第一个参数：插件注册了也轮不到，所以不让注册 */
 const CORE_WORDS: ReadonlySet<string> = new Set(["plugins", "update", "upgrade", "help", "list", "ls", "add", "install", "remove", "rm", "uninstall", "enable", "disable"]);
 const CLI_NAME = /^[a-z0-9][a-z0-9-]*$/;
+const LAYER_RANK: Record<Caller["layer"], number> = { project: 0, bundled: 1, core: 1, user: 2 };
 
 interface Active {
   source: PluginSource;
@@ -142,7 +143,7 @@ export class PluginHost {
   readonly #secrets: SecretsStore;
   #config: { user: ConfigFile; project: ConfigFile } = { user: {}, project: {} };
   readonly #pluginConfigs = new Map<string, Readonly<Record<string, unknown>>>();
-  readonly #cli = new Map<string, { command: CliCommand; plugin: string }>();
+  readonly #cli = new Map<string, { entry: { command: CliCommand; plugin: string }; layer: Caller["layer"] }[]>();
   #sessions: Sessions | undefined;
   #writing: Promise<void> = Promise.resolve();
 
@@ -204,16 +205,22 @@ export class PluginHost {
           if (typeof name !== "string" || !CLI_NAME.test(name)) throw new Error(`invalid jade subcommand name ${JSON.stringify(name)}`);
           if (CORE_WORDS.has(name)) throw new Error(`"jade ${name}" belongs to jade itself`);
           if (typeof command.run !== "function") throw new Error(`jade ${name} has no run function`);
-          // 重名时先注册的留下，后来的跳过并报告：抛错会让调用方整个激活失败
-          const taken = this.#cli.get(name);
-          if (taken) {
-            this.#report(`"jade ${name}" from ${caller.plugin} was skipped: ${taken.plugin} already registered it`);
+          // 高层（user > bundled）可覆盖低层并保留低层作备选；同层或低层（含 project）重名跳过并报告：抛错会让调用方整个激活失败
+          const taken = this.#cli.get(name)?.at(-1);
+          if (taken && LAYER_RANK[caller.layer] <= LAYER_RANK[taken.layer]) {
+            this.#report(`"jade ${name}" from ${caller.plugin} was skipped: ${taken.entry.plugin} already registered it`);
             return () => {};
           }
-          const entry = { command, plugin: caller.plugin };
-          this.#cli.set(name, entry);
+          const item = { entry: { command, plugin: caller.plugin }, layer: caller.layer };
+          let stack = this.#cli.get(name);
+          if (!stack) this.#cli.set(name, (stack = []));
+          stack.push(item);
           const revoke = () => {
-            if (this.#cli.get(name) === entry) this.#cli.delete(name);
+            const s = this.#cli.get(name);
+            if (!s) return;
+            const i = s.indexOf(item);
+            if (i !== -1) s.splice(i, 1);
+            if (s.length === 0) this.#cli.delete(name);
           };
           caller.onDispose(revoke);
           return revoke;
@@ -225,7 +232,7 @@ export class PluginHost {
 
   /** 插件注册的 jade <子命令>；main.ts 在交给前端之前查它 */
   cliCommand(name: string): { command: CliCommand; plugin: string } | undefined {
-    return this.#cli.get(name);
+    return this.#cli.get(name)?.at(-1)?.entry;
   }
 
   /** 解析并按顺序激活全部插件。单个插件失败不影响其他插件，不抛出 */

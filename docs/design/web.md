@@ -157,13 +157,17 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 | `sidebar` | 侧栏里的一节 |
 | `toolbar` | 会话工具栏上的按钮：`{ id, title, icon, run(ctx) }` |
 | `panel` | 右栏的 tab 种类 |
-| `block` | 卡片块的画法：`{ type, render(el, block, ctx) }`，外壳不认识的 `type` 先问它（desktop.md 4.3 说不认识的当 `text` 画，这里在那之前加一步） |
+| `block` | 卡片块的画法：`{ type, render(el, block, ctx) }`，优先于内置块画法匹配（既可扩展新类型，也可覆盖内置的 `code`/`diff`/`markdown` 等）；无插件接管且不认识时退回按 `text` 画 |
+| `composer` | 输入框底部操作栏（`.input-actions`）里的按钮或自定义控件：`{ id, title, icon, align, when, run / render }` |
+| `status` | 底部状态栏里的交互式自定义组件：`{ id, align, order, render(el, ctx) }`（纯文字状态段仍用服务端 `ctx.status`，可用 `role` 声明语义角色） |
+| `overview` | 概览页（未选中工作区时的首页）上的自定义卡片：`{ id, title, order, render(el, ctx) }` |
+| `messageAction` | 对话中每条用户/助手消息上的快捷操作按钮：`{ id, title, icon, role, when, run(message, ctx) }` |
 | `theme` | 一套 CSS 变量的值（`styles.css` 已经全部用变量）；只收变量值，不收任意 CSS，免得盖住或冒充审批对话框 |
 | `strings` | 界面文案和翻译 |
 
 - `render` 收到的是一个 DOM 元素，插件用什么框架都行；返回一个清理函数。
 - 审批、`ask` 的问题、插件清单变化这些对话框由界面自己画，不开插槽：插件不能遮挡或冒充它们。
-- 插槽的 `single` / 优先级规则照 dsh：同一个 `id` 的页、tab 只有一个，优先级高的（用户层 > bundled，同层按 `replaces`）胜，这样插件能换掉内置的某一页。
+- 插槽的 `single` / 优先级规则照 dsh：同一个 `id` 的页、tab、按钮、卡片或 `block.type` 只有一个，优先级高的（用户层 > bundled，同层按 `replaces`）胜，撤销胜者时低层备选自动恢复；服务端注册表（`commands@1`、`renderers@1`、`keys@1`、`cli@1`）也统一采用同样的 `user > bundled` 覆盖与回退语义（项目层永远不得覆盖 bundled/user）。
 
 ### 6.3 浏览器一半和自己的服务端一半说话
 

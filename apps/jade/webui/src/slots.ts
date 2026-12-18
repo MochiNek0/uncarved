@@ -9,11 +9,15 @@
 import type {
   WebAPI,
   WebBlockRenderer,
+  WebComposerAction,
   WebDisposer,
+  WebMessageAction,
+  WebOverviewCard,
   WebPage,
   WebPanelKind,
   WebPlugin,
   WebSidebarSection,
+  WebStatusItem,
   WebStrings,
   WebText,
   WebTheme,
@@ -116,6 +120,10 @@ export function createSlotRegistry() {
     const blocks: Entry<WebBlockRenderer>[] = [];
     const themes: Entry<WebTheme>[] = [];
     const strings: Entry<WebStrings>[] = [];
+    const composers: Entry<WebComposerAction>[] = [];
+    const statuses: Entry<WebStatusItem>[] = [];
+    const overviews: Entry<WebOverviewCard>[] = [];
+    const messageActions: Entry<WebMessageAction>[] = [];
 
     function push<T>(list: Entry<T>[], meta: PluginMeta, item: T): WebDisposer {
       // 保留稳定引用，避免无关插槽变动导致 SolidJS <For> 销毁重挂全部侧栏/工具栏插件
@@ -177,6 +185,26 @@ export function createSlotRegistry() {
         if (!spec.messages || typeof spec.messages !== "object") throw new Error(`strings ${spec.locale}: messages must be an object`);
         return push(strings, meta, spec);
       },
+      addComposer(meta: PluginMeta, spec: WebComposerAction): WebDisposer {
+        reqId(spec?.id, "composer");
+        if (typeof spec.run !== "function" && typeof spec.render !== "function") throw new Error(`composer ${spec.id}: run or render must be a function`);
+        return push(composers, meta, { ...spec, align: spec.align ?? "left" });
+      },
+      addStatus(meta: PluginMeta, spec: WebStatusItem): WebDisposer {
+        reqId(spec?.id, "status");
+        if (typeof spec.render !== "function") throw new Error(`status ${spec.id}: render must be a function`);
+        return push(statuses, meta, { ...spec, align: spec.align ?? "right" });
+      },
+      addOverview(meta: PluginMeta, spec: WebOverviewCard): WebDisposer {
+        reqId(spec?.id, "overview");
+        if (typeof spec.render !== "function") throw new Error(`overview ${spec.id}: render must be a function`);
+        return push(overviews, meta, spec);
+      },
+      addMessageAction(meta: PluginMeta, spec: WebMessageAction): WebDisposer {
+        reqId(spec?.id, "messageAction");
+        if (typeof spec.run !== "function") throw new Error(`messageAction ${spec.id}: run must be a function`);
+        return push(messageActions, meta, { ...spec, role: spec.role ?? "assistant" });
+      },
 
       /** 全部胜出的页（可选按 sidebar / settings 筛） */
       pages(where?: "sidebar" | "settings"): Registered<WebPage>[] {
@@ -212,6 +240,25 @@ export function createSlotRegistry() {
       },
       theme(id: string): Registered<WebTheme> | undefined {
         return registry.themes().find((t) => t.id === id);
+      },
+      composer(align?: "left" | "right"): Registered<WebComposerAction>[] {
+        ver();
+        const resolved = resolveSingle(composers, (c) => c.id);
+        return byOrder(align ? resolved.filter((e) => (e.item.align ?? "left") === align) : resolved);
+      },
+      status(align?: "left" | "right"): Registered<WebStatusItem>[] {
+        ver();
+        const resolved = resolveSingle(statuses, (s) => s.id);
+        return byOrder(align ? resolved.filter((e) => (e.item.align ?? "right") === align) : resolved);
+      },
+      overview(): Registered<WebOverviewCard>[] {
+        ver();
+        return byOrder(resolveSingle(overviews, (o) => o.id));
+      },
+      messageActions(role?: "user" | "assistant"): Registered<WebMessageAction>[] {
+        ver();
+        const resolved = resolveSingle(messageActions, (a) => a.id);
+        return byOrder(role ? resolved.filter((e) => (e.item.role ?? "assistant") === role || e.item.role === "both") : resolved);
       },
       /** 按 locale 查登记过的文案（高优先级插件的键胜） */
       string(loc: string, key: string): string | undefined {
@@ -270,6 +317,10 @@ export function createSlotRegistry() {
           block: (spec) => track(registry.addBlock(meta, spec)),
           theme: (spec) => track(registry.addTheme(meta, spec)),
           strings: (spec) => track(registry.addStrings(meta, spec)),
+          composer: (spec) => track(registry.addComposer(meta, spec)),
+          status: (spec) => track(registry.addStatus(meta, spec)),
+          overview: (spec) => track(registry.addOverview(meta, spec)),
+          messageAction: (spec) => track(registry.addMessageAction(meta, spec)),
         };
         try {
           const run = Promise.resolve().then(() => setup(api));
@@ -292,6 +343,10 @@ export function createSlotRegistry() {
         blocks.length = 0;
         themes.length = 0;
         strings.length = 0;
+        composers.length = 0;
+        statuses.length = 0;
+        overviews.length = 0;
+        messageActions.length = 0;
         bump();
       },
     };

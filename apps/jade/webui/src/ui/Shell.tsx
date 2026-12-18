@@ -1025,24 +1025,30 @@ function StatusBar(props: { app: App }) {
   const ws = () => s()?.ws ?? st.selected;
   const w = () => (ws() ? st.workspaces[ws()!] : undefined);
   const statusKeys = () => Object.keys(s()?.status ?? {});
-  const statusKey = (plugin: string) => (plugin === "jade/compact" ? "compact" : plugin === "jade/cost" ? "money" : `status:${plugin}`);
-  /** 花费那段：jade/cost 的 short 只是金额，前面的"花费"按界面语言写；没有 short（旧版本）时照它的原文 */
-  const statusText = (plugin: string, seg: StatusSegment) => (plugin === "jade/cost" && seg.short ? m().spentMoney(seg.short) : seg.text);
+  const compactPlugin = () => statusKeys().find((p) => s()?.status[p]?.role === "compact");
+  const costPlugin = () => statusKeys().find((p) => s()?.status[p]?.role === "cost");
+  const statusKey = (plugin: string) => (plugin === compactPlugin() ? "compact" : plugin === costPlugin() ? "money" : `status:${plugin}`);
+  /** 花费那段：role === "cost" 的 short 只是金额，前面的"花费"按界面语言写；没有 short 时照原文 */
+  const statusText = (seg: StatusSegment) => (seg.role === "cost" && seg.short ? m().spentMoney(seg.short) : seg.text);
   /** 一段现在文字是什么；没有这一段时 undefined（也用来判断该不该收起） */
   const part = (key: string): StatusPart | undefined => {
     const statusOf = (plugin: string): StatusPart | undefined => {
       const seg = s()?.status[plugin];
-      return seg ? { text: statusText(plugin, seg), ...(seg.tone ? { tone: seg.tone } : {}) } : undefined;
+      return seg ? { text: statusText(seg), ...(seg.tone ? { tone: seg.tone } : {}) } : undefined;
     };
     switch (key) {
       case "branch": {
         const b = w()?.info?.branch;
         return b ? { text: b } : undefined;
       }
-      case "compact":
-        return statusOf("jade/compact");
-      case "money":
-        return statusOf("jade/cost");
+      case "compact": {
+        const p = compactPlugin();
+        return p ? statusOf(p) : undefined;
+      }
+      case "money": {
+        const p = costPlugin();
+        return p ? statusOf(p) : undefined;
+      }
       case "tokens": {
         const v = s()?.usage.spent;
         return v ? { text: m().spent(tokens(v.input), tokens(v.output)) } : undefined;
@@ -1064,7 +1070,7 @@ function StatusBar(props: { app: App }) {
     const keys: string[] = [...COLLAPSE_KEYS];
     for (const plugin of statusKeys()) {
       const seg = s()?.status[plugin];
-      if (plugin === "jade/compact" || plugin === "jade/cost" || seg?.keep) continue;
+      if (plugin === compactPlugin() || plugin === costPlugin() || seg?.keep) continue;
       keys.push(`status:${plugin}`);
     }
     return keys.filter((key) => part(key) !== undefined);
@@ -1136,6 +1142,7 @@ function StatusBar(props: { app: App }) {
   };
   createEffect(() => {
     collapsible();
+    slots.version();
     void m().moreStatus;
     scheduleFit();
   });
@@ -1160,6 +1167,17 @@ function StatusBar(props: { app: App }) {
           </span>
         </Show>
         <Jobs app={props.app} session={st.current} />
+        <For each={slots.status("left")}>
+          {(it) => (
+            <SlotMount
+              class="status-slot"
+              plugin={it.plugin}
+              key={`${it.plugin}:${it.id}`}
+              context={() => createWebContext(props.app, it.plugin)}
+              render={(el, ctx) => it.render(el, ctx)}
+            />
+          )}
+        </For>
       </div>
       <Show when={s()}>{(x) => <UsageSegments u={x().usage} limit={modelOf(st, x().id, x().ws).model?.contextWindow} hidden={hidden} />}</Show>
       <For each={statusKeys()}>
@@ -1167,10 +1185,21 @@ function StatusBar(props: { app: App }) {
           <Show when={s()?.status[plugin]}>
             {(seg) => (
               <span class={seg().tone ? `t-${seg().tone}` : undefined} data-sk={statusKey(plugin)} classList={{ "status-hidden": hidden(statusKey(plugin)) }}>
-                {statusText(plugin, seg())}
+                {statusText(seg())}
               </span>
             )}
           </Show>
+        )}
+      </For>
+      <For each={slots.status("right")}>
+        {(it) => (
+          <SlotMount
+            class="status-slot"
+            plugin={it.plugin}
+            key={`${it.plugin}:${it.id}`}
+            context={() => createWebContext(props.app, it.plugin)}
+            render={(el, ctx) => it.render(el, ctx)}
+          />
         )}
       </For>
       <Show when={hiddenParts().length > 0}>

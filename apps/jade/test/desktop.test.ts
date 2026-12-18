@@ -222,13 +222,13 @@ describe("jade --desktop", () => {
     await d.call("session/submit", { session: s, text: "hello" });
     await d.turnEnded(s);
     await Bun.sleep(100);
-    expect(d.notes("status", s).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20", short: "$1.20" });
+    expect(d.notes("status", s).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20", short: "$1.20", role: "cost" });
     expect(d.notes("usage", s).at(-1)?.params).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
     await d.call("session/close", { session: s });
     const resumed = (await d.call("session/open", { resume: s })).session as string;
     await Bun.sleep(100);
     expect(d.notes("usage", resumed).at(-1)?.params).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
-    expect(d.notes("status", resumed).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20", short: "$1.20" });
+    expect(d.notes("status", resumed).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20", short: "$1.20", role: "cost" });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

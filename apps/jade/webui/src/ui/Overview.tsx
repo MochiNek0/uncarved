@@ -6,9 +6,11 @@ import { createEffect, createMemo, createSignal, For, onMount, Show } from "soli
 import type { App } from "../app.ts";
 import { ago, tokens as shortTokens } from "../format.ts";
 import { type ActivityData, costOn, type Metric, daysOf, heatmap, moneyText, stats } from "../activity.ts";
-import { intlLocale, messages } from "../i18n.ts";
+import { intlLocale, locale, messages } from "../i18n.ts";
+import { resolveText, slots } from "../slots.ts";
 import { shownWorkspaces } from "../store.ts";
 import { I } from "./icons.tsx";
+import { createWebContext, SlotMount } from "./Slots.tsx";
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg）
 import mascot from "../../../assets/logo.svg";
 
@@ -313,6 +315,25 @@ export function Overview(props: { app: App; choose: () => void }) {
             </div>
           </Show>
         </section>
+
+        {/* 插件注册的概览页自定义卡片（overview 插槽） */}
+        <For each={slots.overview()}>
+          {(card) => (
+            <section class="overview-card overview-slot">
+              <Show when={card.title}>
+                <div class="overview-card-head">
+                  <span class="set-title">{resolveText(card.title!, locale())}</span>
+                </div>
+              </Show>
+              <SlotMount
+                plugin={card.plugin}
+                key={`${card.plugin}:${card.id}`}
+                context={() => createWebContext(props.app, card.plugin)}
+                render={(el, ctx) => card.render(el, ctx)}
+              />
+            </section>
+          )}
+        </For>
       </div>
     </div>
   );

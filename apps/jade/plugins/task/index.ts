@@ -3,10 +3,11 @@
 // 子 Agent 是核心开的子会话（ctx.session.spawn）：工具就是会话里的工具，默认只留只读的（加上只放行只读命令的 bash），
 // 配置 write 为 true 时全部保留，写操作和主会话一样经过审批。子会话的日志存盘，父会话的工具结果带着它的引用。
 
-import type { Usage } from "uncarved";
+import type { SystemSegment, Usage } from "uncarved";
 import { definePlugin, type SessionContext, type UI } from "@uncarved/jade-api";
 import type { Approval } from "../approval/types.ts";
 import type { Models } from "../models/types.ts";
+import type { Prompts } from "../prompts/types.ts";
 import type { Renderers } from "../renderers/types.ts";
 import { CHARS_PER_TOKEN, DEFAULT_WRAP_UP_TOKENS, FALLBACK_WINDOW, fitToolResults, READ_ONLY_REASON, REPORT_TOOL_SHARE, stepsThisTurn, subagentPrompt, taskTool, WRAP_UP_AT, type Control, type TaskProgress } from "./subagent.ts";
 import { clip, dim, error, lines as joinLines } from "./style.ts";
@@ -184,13 +185,23 @@ function childHooks(ctx: SessionContext, control: () => Control | undefined, win
       return { decision: "deny", reason: READ_ONLY_REASON(call.name) };
     },
   });
-  // instructions: false：不给子 Agent 指令文件（jade/prompts 放进来的、带来源的那几段）
+  // instructions: false：不给子 Agent 指令文件（prompts@1 放进来的、带来源的那几段）
   if (ctx.config.instructions === false) {
     ctx.kernel.hook({
       kind: "transform",
       point: "context.build",
       order: 100,
-      fn: (req) => (control() ? { ...req, system: req.system.filter((seg) => !(seg.origin.by === "plugin" && seg.origin.id === "jade/prompts" && seg.origin.source)) } : req),
+      fn: (req) => {
+        if (!control()) return req;
+        const loaded = ctx.service<Prompts>("prompts@1")?.instructions?.(ctx.session.id);
+        const isInstruction = (seg: SystemSegment) => {
+          if (seg.origin.by !== "plugin" || !seg.origin.source) return false;
+          if (!loaded) return true;
+          const s = seg.origin.source;
+          return loaded.some((i) => i.source.layer === s.layer && i.source.path === s.path && i.source.hash === s.hash);
+        };
+        return { ...req, system: req.system.filter((seg) => !isInstruction(seg)) };
+      },
     });
   }
 }

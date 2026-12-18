@@ -2,18 +2,21 @@
 // 连着的工具调用、思考、插件事件收成一组（steps.ts）：一行摘要，点开一行一步，不带框；正在跑时摘要下面是当前那一步。
 // 要人看的工具项不收进组（出错、被拒、等审批、有 diff），但也不画框：和正文一样是一行，点开看块（4.3）。只有一轮改了的文件是卡片。
 
+import type { WebMessageInfo } from "@uncarved/jade-api/web";
 import { createContext, createEffect, createMemo, createSignal, For, Index, type JSX, Match, on, onCleanup, onMount, Show, Switch, useContext } from "solid-js";
 import type { App } from "../app.ts";
-import { intlLocale, messages } from "../i18n.ts";
+import { intlLocale, locale, messages } from "../i18n.ts";
 import { runTime } from "../format.ts";
 import { newStreamed, onCodeAction, renderMarkdown, streamMarkdown } from "../markdown.ts";
 import { fileExists, linkPath, type PanelHost } from "../panel.ts";
 import type { CardBlock, Item } from "../protocol.ts";
+import { resolveText, slots } from "../slots.ts";
 import { answersOf, doing, type Segment, segments, summary, userMessages } from "../steps.ts";
 import type { SessionState } from "../store.ts";
 import { Blocks, Files } from "./Blocks.tsx";
 import { I } from "./icons.tsx";
 import { Pulse } from "./Pulse.tsx";
+import { createWebContext, SlotIcon } from "./Slots.tsx";
 import { Txt } from "./Txt.tsx";
 
 type Of<K extends Item["kind"]> = Extract<Item, { kind: K }>;
@@ -454,10 +457,11 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
             <Show when={i().text}>
               <div class="bubble">{i().text}</div>
             </Show>
+            <MessageActions app={props.app} message={{ id: i().id, role: "user", text: i().text }} />
           </div>
         )}
       </Match>
-      <Match when={kind(props.item, "assistant")}>{(i) => <Reply text={i().text} />}</Match>
+      <Match when={kind(props.item, "assistant")}>{(i) => <Reply app={props.app} id={i().id} text={i().text} />}</Match>
       <Match when={kind(props.item, "thinking")}>
         {(i) => (
           <Fold id={i().id} title={m().thinking}>
@@ -684,6 +688,52 @@ function TurnEnd(props: { app: App; s: SessionState; item: Of<"turn"> }) {
 }
 
 /** 模型的一段回复 */
-function Reply(props: { text: string }) {
-  return <div class="msg assistant md" innerHTML={renderMarkdown(props.text)} />;
+function Reply(props: { app: App; id: string; text: string }) {
+  const hasActions = () => slots.messageActions("assistant").length > 0;
+  return (
+    <Show when={hasActions()} fallback={<div class="msg assistant md" innerHTML={renderMarkdown(props.text)} />}>
+      <div class="msg-entry assistant">
+        <div class="msg assistant md" innerHTML={renderMarkdown(props.text)} />
+        <MessageActions app={props.app} message={{ id: props.id, role: "assistant", text: props.text }} />
+      </div>
+    </Show>
+  );
+}
+
+/** 插件注册的消息快捷操作栏（messageAction 插槽）；未注册时不产生多余 DOM */
+function MessageActions(props: { app: App; message: WebMessageInfo }) {
+  const list = () => slots.messageActions(props.message.role);
+  return (
+    <Show when={list().length > 0}>
+      <div class="msg-actions">
+        <For each={list()}>
+          {(act) => {
+            const ctx = createWebContext(props.app, act.plugin);
+            onCleanup(() => ctx.disposeAll());
+            const visible = () => {
+              if (!act.when) return true;
+              try {
+                return act.when(props.message, ctx) !== false;
+              } catch (e) {
+                console.warn(`plugin ${act.plugin} messageAction.when failed:`, e);
+                return false;
+              }
+            };
+            const run = () => {
+              Promise.resolve()
+                .then(() => act.run(props.message, ctx))
+                .catch((e: unknown) => props.app.toast(e instanceof Error ? e.message : String(e)));
+            };
+            return (
+              <Show when={visible()}>
+                <button class="icon-button" title={resolveText(act.title, locale())} aria-label={resolveText(act.title, locale())} onClick={run}>
+                  <SlotIcon name={act.icon} size={13} />
+                </button>
+              </Show>
+            );
+          }}
+        </For>
+      </div>
+    </Show>
+  );
 }

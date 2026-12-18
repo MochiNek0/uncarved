@@ -5306,3 +5306,35 @@ button.brand-home {
   color: var(--fg);
   line-height: 1.6;
 }
+
+/* ---------- 区域化插件插槽（composer / status / messageAction） ---------- */
+.composer-action-slot,
+.status-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.msg-entry {
+  display: flex;
+  flex-direction: column;
+}
+.msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 4px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.msg.user:hover .msg-actions,
+.msg.user:focus-within .msg-actions,
+.msg-entry:hover .msg-actions,
+.msg-entry:focus-within .msg-actions {
+  opacity: 1;
+}
+.msg-actions .icon-button {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+}

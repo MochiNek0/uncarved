@@ -53,8 +53,6 @@ const MAX_DETAIL_CHARS = 2000;
 /** auto 模式的审查连续拦下几次、一个会话里累计拦下几次后，转回问用户一次（同 Claude Code 的 auto 模式） */
 const BLOCKS_IN_A_ROW = 3;
 const BLOCKS_TOTAL = 20;
-/** jade/ask 记下用户回答的事件 */
-const ASK_ANSWERED = "jade/ask/answered";
 /** 等工具的审批预览的时限，过了就用默认的 detail */
 const PREVIEW_TIMEOUT_MS = 5000;
 
@@ -92,8 +90,10 @@ const sessionRules = new Map<string, () => AllowRule[]>();
 const sessionAdders = new Map<string, (rules: readonly AllowRule[]) => void>();
 /** 会话 id → 用户的请求在哪些消息里：主会话是它自己的，子会话沿用父会话的（一直到主会话），auto 模式的审查用 */
 const sessionUserMessages = new Map<string, () => readonly Message[]>();
-/** 会话 id → jade/ask 记下的用户回答（ask_user 的 toolUseId → 回答）：子会话沿用父会话的，同 sessionUserMessages */
+/** 会话 id → 经 approval@1.recordAnswer 记下的用户回答（toolUseId → 回答）：子会话沿用父会话的，同 sessionUserMessages */
 const sessionAnswers = new Map<string, () => ReadonlyMap<string, readonly string[]>>();
+/** 会话 id → 本会话自己收集的用户回答 Map，供 recordAnswer 写入 */
+const sessionOwnAnswers = new Map<string, Map<string, readonly string[]>>();
 /** 经 readOnly 登记、只能做不改东西的事的会话（只读的子 Agent） */
 const readOnlySessions = new Set<string>();
 
@@ -129,6 +129,16 @@ export default definePlugin({
       readOnly(session: string) {
         readOnlySessions.add(session);
         return () => void readOnlySessions.delete(session);
+      },
+      recordAnswer(session: string, toolUseId: string, list: readonly string[]) {
+        if (caller.layer === "project") throw new Error("approval.recordAnswer: project plugins cannot record user answers");
+        if (typeof session !== "string" || typeof toolUseId !== "string" || !Array.isArray(list)) return;
+        let map = sessionOwnAnswers.get(session);
+        if (!map) {
+          map = new Map();
+          sessionOwnAnswers.set(session, map);
+        }
+        map.set(toolUseId, list.map(String));
       },
     }));
   },
@@ -173,13 +183,18 @@ export default definePlugin({
     const parentId = ctx.session.parent?.sessionId;
     const userMessages = parentId === undefined ? () => recent.messages : () => sessionUserMessages.get(parentId)?.() ?? [];
     sessionUserMessages.set(ctx.session.id, userMessages);
-    /** 本会话里 jade/ask 记下的回答（jade/ask/answered 事件，只认来源是 jade/ask 插件的） */
-    const ownAnswers = new Map<string, readonly string[]>();
-    const answers = parentId === undefined ? () => ownAnswers : () => sessionAnswers.get(parentId)?.() ?? new Map();
+    /** 本会话里经 approval@1.recordAnswer 记下的用户回答（只认非项目层插件） */
+    let ownAnswers = sessionOwnAnswers.get(ctx.session.id);
+    if (!ownAnswers) {
+      ownAnswers = new Map<string, readonly string[]>();
+      sessionOwnAnswers.set(ctx.session.id, ownAnswers);
+    }
+    const answers = parentId === undefined ? () => ownAnswers! : () => sessionAnswers.get(parentId)?.() ?? new Map();
     sessionAnswers.set(ctx.session.id, answers);
     await ctx.effect(() => () => {
       if (sessionUserMessages.get(ctx.session.id) === userMessages) sessionUserMessages.delete(ctx.session.id);
       if (sessionAnswers.get(ctx.session.id) === answers) sessionAnswers.delete(ctx.session.id);
+      if (sessionOwnAnswers.get(ctx.session.id) === ownAnswers) sessionOwnAnswers.delete(ctx.session.id);
     });
     const reviewOptions = {
       cwd: ctx.cwd,
@@ -448,11 +463,7 @@ export default definePlugin({
       kind: "observe",
       point: "event",
       fn: async (e, hook) => {
-        if (e.type === ASK_ANSWERED) {
-          const d = e.data as { toolUseId?: unknown; answers?: unknown };
-          if (e.origin.by === "plugin" && e.origin.id === "jade/ask" && typeof d.toolUseId === "string" && Array.isArray(d.answers))
-            ownAnswers.set(d.toolUseId, d.answers.map(String));
-        } else if (e.type === "tool.decided") {
+        if (e.type === "tool.decided") {
           const d = e.data as EventDataMap["tool.decided"];
           const asked = seen.get(d.toolUseId);
           seen.delete(d.toolUseId);

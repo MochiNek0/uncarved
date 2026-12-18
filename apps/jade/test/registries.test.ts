@@ -6,6 +6,7 @@ import { realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { MemoryTrustStore } from "uncarved";
 import { PluginHost, type SessionManager, type UI } from "../src/index.ts";
 import type { Approval } from "../plugins/approval/types.ts";
 import type { CommandContext, Commands } from "../plugins/commands/types.ts";
@@ -100,18 +101,18 @@ describe("registries", () => {
     }
   });
 
-  test("a plugin whose names are taken still activates with everything else it registered", async () => {
+  test("user-layer plugins override bundled commands, keys and renderers; quarantining restores the bundled fallback", async () => {
     const { home, host: first } = await start();
     await first.close();
-    // 和内置插件撞名的命令、键、渲染器，外加一条自己的命令；optional 的 modes@1 让 jade/modes 先激活
-    const dir = path.join(home, "plugins", "copycat");
+    // 用户层插件覆盖内置插件的命令、键、渲染器，外加一条自己的命令；optional 的 modes@1 让 jade/modes 先激活
+    const dir = path.join(home, "plugins", "override");
     await mkdir(dir, { recursive: true });
-    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/copycat", version: "1.0.0", api: "^1", entry: "index.mjs", requires: ["commands@1", "keys@1", "renderers@1"], optional: ["modes@1"] }));
+    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/override", version: "1.0.0", api: "^1", entry: "index.mjs", requires: ["commands@1", "keys@1", "renderers@1"], optional: ["modes@1"] }));
     await writeFile(
       path.join(dir, "index.mjs"),
       `export default { process(ctx) {
-        ctx.require("commands@1").register({ name: "clear", run: () => "copy" });
-        ctx.require("commands@1").register({ name: "copy-only", run: () => "mine" });
+        ctx.require("commands@1").register({ name: "clear", run: () => "custom clear" });
+        ctx.require("commands@1").register({ name: "only-mine", run: () => "mine" });
         ctx.require("keys@1").register({ key: "shift+tab", run: () => {} });
         ctx.require("renderers@1").tool({ tool: "read_file" });
       } };`,
@@ -127,21 +128,82 @@ describe("registries", () => {
       report: (m) => reports.push(m),
     });
     try {
-      expect(host.status().find((p) => p.id === "test/copycat")!.state).toBe("active");
+      expect(host.status().find((p) => p.id === "test/override")!.state).toBe("active");
       const commands = host.service<Commands>("commands@1")!;
-      expect(commands.get("copy-only")!.plugin).toBe("test/copycat");
+      expect(commands.get("only-mine")!.plugin).toBe("test/override");
+      expect(commands.get("clear")!.plugin).toBe("test/override");
+      expect(host.service<Keys>("keys@1")!.get("shift+tab")!.plugin).toBe("test/override");
+      expect(host.service<Renderers>("renderers@1")!.forTool("read_file")!.plugin).toBe("test/override");
+      expect(reports).toEqual([]);
+      // 隔离覆盖者后，内置插件的命令、键、渲染器自动恢复
+      await host.quarantine("test/override", "test");
       expect(commands.get("clear")!.plugin).toBe("jade/sessions");
       expect(host.service<Keys>("keys@1")!.get("shift+tab")!.plugin).toBe("jade/modes");
       expect(host.service<Renderers>("renderers@1")!.forTool("read_file")!.plugin).toBe("jade/fs");
-      expect(reports).toEqual([
-        "jade/commands: /clear from test/copycat was skipped: jade/sessions already registered it",
-        "jade/keys: key shift+tab from test/copycat was skipped: jade/modes already registered it",
-        "jade/renderers: the renderer for tool read_file from test/copycat was skipped: jade/fs already registered one",
-      ]);
-      // 被跳过的那一项没有登记上，它的插件关闭时不会误撤销别人的
-      await host.quarantine("test/copycat", "test");
+      expect(commands.get("only-mine")).toBeUndefined();
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("same-layer or project-layer collisions are skipped and reported, while other registrations still activate", async () => {
+    const { home, host: first } = await start();
+    await first.close();
+    // 与同层（test/user）的命令、键重名，外加项目层试图覆盖内置命令/键/渲染器
+    const userDir = path.join(home, "plugins", "copycat");
+    await mkdir(userDir, { recursive: true });
+    await writeFile(path.join(userDir, "plugin.json"), JSON.stringify({ id: "test/copycat", version: "1.0.0", api: "^1", entry: "index.mjs", requires: ["commands@1", "keys@1", "renderers@1"] }));
+    await writeFile(
+      path.join(userDir, "index.mjs"),
+      `export default { process(ctx) {
+        ctx.require("commands@1").register({ name: "hello", run: () => "copy" });
+        ctx.require("commands@1").register({ name: "copy-only", run: () => "mine" });
+        ctx.require("keys@1").register({ key: "ctrl+g", run: () => {} });
+      } };`,
+    );
+    const projDir = path.join(home, "project-plugins", "proj-copy");
+    await mkdir(projDir, { recursive: true });
+    await writeFile(path.join(projDir, "plugin.json"), JSON.stringify({ id: "test/proj-copy", version: "1.0.0", api: "^1", entry: "index.mjs", optional: ["commands@1", "keys@1", "renderers@1", "modes@1"] }));
+    await writeFile(
+      path.join(projDir, "index.mjs"),
+      `export default { process(ctx) {
+        ctx.service("commands@1").register({ name: "clear", run: () => "proj" });
+        ctx.service("commands@1").register({ name: "proj-only", run: () => "p" });
+        ctx.service("keys@1").register({ key: "shift+tab", run: () => {} });
+        ctx.service("renderers@1").tool({ tool: "read_file" });
+      } };`,
+    );
+    const reports: string[] = [];
+    const host = await PluginHost.start({
+      roots: [
+        { layer: "bundled", root: BUNDLED },
+        { layer: "user", root: path.join(home, "plugins") },
+        { layer: "project", root: path.join(home, "project-plugins") },
+      ],
+      home,
+      cwd: home,
+      trust: { trust: new MemoryTrustStore(), confirm: async () => true },
+      report: (m) => reports.push(m),
+    });
+    try {
+      expect(host.status().find((p) => p.id === "test/copycat")!.state).toBe("active");
+      expect(host.status().find((p) => p.id === "test/proj-copy")!.state).toBe("active");
+      const commands = host.service<Commands>("commands@1")!;
+      expect(commands.get("copy-only")!.plugin).toBe("test/copycat");
+      expect(commands.get("proj-only")!.plugin).toBe("test/proj-copy");
       expect(commands.get("clear")!.plugin).toBe("jade/sessions");
-      expect(commands.get("copy-only")).toBeUndefined();
+      expect(host.service<Keys>("keys@1")!.get("shift+tab")!.plugin).toBe("jade/modes");
+      expect(host.service<Renderers>("renderers@1")!.forTool("read_file")!.plugin).toBe("jade/fs");
+      expect(reports).toEqual(
+        expect.arrayContaining([
+          "jade/commands: /clear from test/proj-copy was skipped: jade/sessions already registered it",
+          "jade/keys: key shift+tab from test/proj-copy was skipped: jade/modes already registered it",
+          "jade/renderers: the renderer for tool read_file from test/proj-copy was skipped: jade/fs already registered one",
+        ]),
+      );
+      await host.quarantine("test/proj-copy", "test");
+      expect(commands.get("clear")!.plugin).toBe("jade/sessions");
+      expect(commands.get("proj-only")).toBeUndefined();
     } finally {
       await host.close();
     }

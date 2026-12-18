@@ -6,7 +6,7 @@
 // - render 收到的是一个 DOM 元素，插件用什么框架都行；返回一个清理函数。
 // - 审批、ask_user 的问题、插件清单变化这些对话框由界面自己画，不开插槽。
 // - single / 优先级：同一个 id（或 block.type）只留一个，用户层 > bundled，同层按 plugin.json 的 replaces，否则先登记的胜。
-// - 稳定性：`page` 已经由内置插件（schedule、models、settings、modes）在真实页面上验证；其余 6 类插槽目前标为 `@experimental`，
+// - 稳定性：`page` 已经由内置插件（schedule、models、settings、modes）在真实页面上验证；其余插槽目前标为 `@experimental`，
 //   在出现真实插件用法并冻结之前可能调整。
 
 /** 清理函数，卸载或撤销时调用 */
@@ -73,13 +73,79 @@ export interface WebPanelKind {
 }
 
 /**
- * 插槽：卡片块的画法（宿主不认识的 CardBlock.type 先问它，再退回按 text 画）
+ * 插槽：卡片块的画法。优先于宿主内置块画法（code、diff、markdown、terminal 等）匹配，
+ * 既可为新 CardBlock.type 提供渲染，也可覆盖内置块；不认识且无插件接管时退回按 text 画
  * @experimental 尚无内置插件验证，冻结前形状可能调整
  */
 export interface WebBlockRenderer {
   /** 要画的 CardBlock.type */
   type: string;
   render(el: HTMLElement, block: Record<string, unknown>, ctx: WebContext): WebCleanup;
+}
+
+/**
+ * 插槽：输入框底部操作栏（`.input-actions`）里的按钮或自定义控件
+ * @experimental 尚无内置插件验证，冻结前形状可能调整
+ */
+export interface WebComposerAction {
+  id: string;
+  title: WebText;
+  icon?: string;
+  order?: number;
+  /** 放在操作栏左侧（附件/模式旁，默认）还是右侧（模型选择器旁） */
+  align?: "left" | "right";
+  /** 返回 false 时隐藏 */
+  when?(ctx: WebContext): boolean;
+  /** 按钮模式：点一下执行；和 render 二选一 */
+  run?(ctx: WebContext): void | Promise<void>;
+  /** 自定义控件模式（如开关、弹出菜单）；给了 render 时按它画 */
+  render?(el: HTMLElement, ctx: WebContext): WebCleanup;
+}
+
+/**
+ * 插槽：底部状态栏里的交互式自定义组件（纯文字状态段仍请用服务端 `ctx.status`）
+ * @experimental 尚无内置插件验证，冻结前形状可能调整
+ */
+export interface WebStatusItem {
+  id: string;
+  order?: number;
+  /** 放在左侧（分支/后台任务旁）还是右侧（默认，用量/状态段旁） */
+  align?: "left" | "right";
+  render(el: HTMLElement, ctx: WebContext): WebCleanup;
+}
+
+/**
+ * 插槽：概览页（未选中工作区时的首页）上的自定义卡片
+ * @experimental 尚无内置插件验证，冻结前形状可能调整
+ */
+export interface WebOverviewCard {
+  id: string;
+  title?: WebText;
+  order?: number;
+  render(el: HTMLElement, ctx: WebContext): WebCleanup;
+}
+
+/** 传给 `messageAction` 的消息只读快照 */
+export interface WebMessageInfo {
+  readonly id: string;
+  readonly role: "user" | "assistant";
+  readonly text: string;
+}
+
+/**
+ * 插槽：对话里每条用户或助手消息上的快捷操作按钮
+ * @experimental 尚无内置插件验证，冻结前形状可能调整
+ */
+export interface WebMessageAction {
+  id: string;
+  title: WebText;
+  icon?: string;
+  order?: number;
+  /** 出现在哪种消息上（默认 "assistant"） */
+  role?: "user" | "assistant" | "both";
+  /** 返回 false 时在这条消息上隐藏 */
+  when?(message: WebMessageInfo, ctx: WebContext): boolean;
+  run(message: WebMessageInfo, ctx: WebContext): void | Promise<void>;
 }
 
 /**
@@ -161,6 +227,14 @@ export interface WebAPI {
   theme(spec: WebTheme): WebDisposer;
   /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   strings(spec: WebStrings): WebDisposer;
+  /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
+  composer(spec: WebComposerAction): WebDisposer;
+  /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
+  status(spec: WebStatusItem): WebDisposer;
+  /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
+  overview(spec: WebOverviewCard): WebDisposer;
+  /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
+  messageAction(spec: WebMessageAction): WebDisposer;
 }
 
 /** 插件浏览器入口模块默认导出的函数签名 */

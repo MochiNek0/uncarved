@@ -7,10 +7,11 @@
 import { createPathRanker, mentionAt, mentionDir, mentionText } from "../mentions.ts";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import type { App, Attachment } from "../app.ts";
-import { messages } from "../i18n.ts";
-import { slots } from "../slots.ts";
+import { locale, messages } from "../i18n.ts";
+import { resolveText, slots } from "../slots.ts";
 import type { SessionState } from "../store.ts";
 import { I } from "./icons.tsx";
+import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
 import { ModelPicker, ModeMenu } from "./Toolbar.tsx";
 import { Txt } from "./Txt.tsx";
 import { viewImage } from "./Viewer.tsx";
@@ -405,7 +406,9 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
             </button>
           </Show>
           <Show when={ws()}>{(k) => <ModeMenu app={props.app} ws={k()} />}</Show>
+          <ComposerSlots app={props.app} align="left" />
           <span class="spacer" />
+          <ComposerSlots app={props.app} align="right" />
           <Show when={ws()}>{(k) => <ModelPicker app={props.app} ws={k()} {...(props.s && !props.s.loading ? { session: props.s.id } : {})} />}</Show>
           <Show when={props.s?.busy}>
             <button class="round stop" onClick={() => props.app.abort(props.s!.id)} title={m().stop}>
@@ -418,5 +421,54 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
         </div>
       </div>
     </div>
+  );
+}
+
+/** 插件注册在输入框操作栏左侧/右侧的按钮或自定义控件（composer 插槽） */
+function ComposerSlots(props: { app: App; align: "left" | "right" }) {
+  return (
+    <For each={slots.composer(props.align)}>
+      {(act) => {
+        const ctx = createWebContext(props.app, act.plugin);
+        onCleanup(() => ctx.disposeAll());
+        const visible = () => {
+          if (!act.when) return true;
+          try {
+            return act.when(ctx) !== false;
+          } catch (e) {
+            console.warn(`plugin ${act.plugin} composer.when failed:`, e);
+            return false;
+          }
+        };
+        const run = () => {
+          if (!act.run) return;
+          Promise.resolve()
+            .then(() => act.run!(ctx))
+            .catch((e: unknown) => props.app.toast(e instanceof Error ? e.message : String(e)));
+        };
+        return (
+          <Show when={visible()}>
+            <Show
+              when={act.render}
+              fallback={
+                <button class="icon-button" title={resolveText(act.title, locale())} aria-label={resolveText(act.title, locale())} onClick={run}>
+                  <SlotIcon name={act.icon} size={15} />
+                </button>
+              }
+            >
+              {(render) => (
+                <SlotMount
+                  class="composer-action-slot"
+                  plugin={act.plugin}
+                  key={`${act.plugin}:${act.id}`}
+                  context={() => createWebContext(props.app, act.plugin)}
+                  render={(el, c) => render()(el, c)}
+                />
+              )}
+            </Show>
+          </Show>
+        );
+      }}
+    </For>
   );
 }
