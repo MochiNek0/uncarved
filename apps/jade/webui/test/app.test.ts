@@ -13,7 +13,7 @@ import { PROTOCOL } from "../src/protocol.ts";
 import { slots } from "../src/slots.ts";
 import { isNote, keyOf, shownWorkspaces } from "../src/store.ts";
 
-const BIN = path.resolve(import.meta.dir, "../../jade/bin/jade.js");
+const BIN = path.resolve(import.meta.dir, "../../bin/jade.js");
 
 const FAKE_MODEL = `import { readFileSync } from "node:fs";
 const script = JSON.parse(readFileSync(new URL("./script.json", import.meta.url), "utf8"));

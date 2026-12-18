@@ -7,7 +7,7 @@ import type { App } from "../app.ts";
 import { messages } from "../i18n.ts";
 import type { SetupState } from "../store.ts";
 import { I } from "./icons.tsx";
-import mascot from "../../../jade/assets/logo.svg";
+import mascot from "../../../assets/logo.svg";
 
 /** jade 要的 Node（apps/jade/package.json 的 engines） */
 const NODE_MIN = [22, 18] as const;

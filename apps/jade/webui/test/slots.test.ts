@@ -1,7 +1,7 @@
 // 浏览器一侧的插槽注册表和插件加载器（src/slots.ts，docs/design/web.md 第 6 节）
 
 import { describe, expect, test } from "bun:test";
-import scheduleClient from "../../jade/plugins/schedule/client.ts";
+import scheduleClient from "../../plugins/schedule/client.ts";
 import { createSlotRegistry, loadClientPlugins, resolveText, sanitizeThemeVars } from "../src/slots.ts";
 
 const noop = () => {};

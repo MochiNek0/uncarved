@@ -15,6 +15,6 @@
     "types": ["bun"],
     "customConditions": ["bun"]
   },
-  "exclude": ["apps/desktop"],
+  "exclude": ["apps/desktop", "apps/jade/webui"],
   "include": ["packages/*/src", "packages/*/test", "apps/*/src", "apps/*/test", "apps/*/plugins", "apps/*/examples", "examples"]
 }

@@ -32,7 +32,7 @@ import { Viewer } from "./Viewer.tsx";
 import { WindowControls } from "./Window.tsx";
 import { UpdateIndicator } from "./UpdateIndicator.tsx";
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg），应用图标也是从它画的
-import mascot from "../../../jade/assets/logo.svg";
+import mascot from "../../../assets/logo.svg";
 import { messages } from "../i18n.ts";
 import { createDesktopUpdates, type DesktopUpdateController, type Updates } from "../desktop-updates.ts";
 import { CHECK_EVERY_MS } from "../updates.ts";

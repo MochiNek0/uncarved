@@ -43,7 +43,8 @@
     "access": "public"
   },
   "scripts": {
-    "build": "node ../../scripts/clean-dist.mjs && tsc -p tsconfig.build.json && bun run --cwd ../desktop build:web && bun scripts/build-plugins.ts",
+    "build:web": "vite build --config webui/vite.config.ts",
+    "build": "node ../../scripts/clean-dist.mjs && tsc -p tsconfig.build.json && bun run build:web && bun scripts/build-plugins.ts",
     "prepublishOnly": "node ../../scripts/require-bun-publish.mjs && bun run build"
   },
   "dependencies": {
@@ -67,10 +68,23 @@
     "ws": "^8.23.3"
   },
   "devDependencies": {
+    "@tauri-apps/api": "~2.12.0",
+    "@tauri-apps/plugin-dialog": "~2.8.0",
+    "@types/markdown-it": "^14.2.0",
     "@types/picomatch": "^4.0.2",
     "@types/pngjs": "^6.0.5",
     "@types/react": "^19.2.0",
     "@types/semver": "^7.8.0",
-    "@types/ws": "^8.18.2"
+    "@types/ws": "^8.18.2",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "highlight.js": "^11.12.0",
+    "lucide-solid": "~1.88.0",
+    "markdown-it": "^15.0.3",
+    "markdown-it-cjk-friendly": "^3.0.0",
+    "solid-js": "^1.9.20",
+    "temml": "^0.14.1",
+    "vite": "^8.4.1",
+    "vite-plugin-solid": "^2.11.17"
   }
 }

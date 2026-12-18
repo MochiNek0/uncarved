@@ -3,21 +3,39 @@
 // 拿到网址后窗口打开它。jade --web 自己退出时 Rust 把窗口送回这一页，带着 ?exited=<原因>：这时说原因，可以重来、更新 jade。
 //
 // 窗口自己存的东西（设置、加过的文件夹、更新检查的时间）原来在这一页的 localStorage 里；网页换了 origin 拿不到，
-// 所以打开时带在网址的 # 后面（carry），网页那边只在自己还没有时收下（web.tsx）
+// 所以打开时带在网址的 # 后面（carry），网页那边只在自己还没有时收下（apps/jade/webui/src/carry.ts）
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { createSignal, Match, onMount, Switch } from "solid-js";
 import { createStore } from "solid-js/store";
 import { render } from "solid-js/web";
 import { messages } from "./i18n.ts";
-import type { SetupState } from "./store.ts";
-import { tauriSetup } from "./tauri.ts";
-import { I } from "./ui/icons.tsx";
-import { Setup } from "./ui/Setup.tsx";
-import { WindowControls } from "./ui/Window.tsx";
+import { I } from "./icons.tsx";
+import { Setup, type SetupState } from "./Setup.tsx";
+import { WindowControls } from "./Window.tsx";
 import "./styles.css";
 
-/** 带给网页的 localStorage 键（prefs.ts、updates.ts，和以前 main.tsx 记的文件夹） */
+interface JadeStatus {
+  jade: string | null;
+  node: string | null;
+  npm: string | null;
+}
+
+type JadeEvent = { type: "line"; line: string } | { type: "exit"; code: number | null; stderr: string };
+
+const tauriSetup = {
+  status: (refresh: boolean) => invoke<JadeStatus>("jade_status", { refresh }),
+  async install(line: (line: string) => void): Promise<number | null> {
+    const events = new Channel<JadeEvent>();
+    const done = new Promise<number | null>((resolve) => {
+      events.onmessage = (e) => (e.type === "line" ? line(e.line) : resolve(e.code));
+    });
+    await invoke("jade_install", { onEvent: events });
+    return done;
+  },
+};
+
+/** 带给网页的 localStorage 键（prefs.ts、updates.ts，和以前记的文件夹） */
 const CARRY = ["jade.prefs", "jade.updateCheck", "jade.folders", "jade.lastFolder"];
 /** 装 jade 的页留着 npm 输出的这么多行 */
 const SETUP_LOG = 200;

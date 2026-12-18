@@ -10,7 +10,7 @@ import { intlLocale, messages } from "../i18n.ts";
 import { shownWorkspaces } from "../store.ts";
 import { I } from "./icons.tsx";
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg）
-import mascot from "../../../jade/assets/logo.svg";
+import mascot from "../../../assets/logo.svg";
 
 /** 最近用过的文件夹列几个 */
 const RECENT = 6;

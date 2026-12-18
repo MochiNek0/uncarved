@@ -101,7 +101,7 @@ export default definePlugin({
 
         const uiDir = process.env.JADE_WEB_UI || fileURLToPath(new URL("./ui/", import.meta.url));
         if (!existsSync(path.join(uiDir, "web.html"))) {
-          process.stderr.write(`jade: the window's files are missing (${uiDir}); in the repository, build them with: bun run --cwd apps/desktop build:web\n`);
+          process.stderr.write(`jade: the window's files are missing (${uiDir}); in the repository, build them with: bun run --cwd apps/jade build:web\n`);
           return 1;
         }
         // 子进程和这个进程是同一个 jade：同一个 node、同样的参数，不找 PATH 里的 jade（界面和协议必须同一个版本）

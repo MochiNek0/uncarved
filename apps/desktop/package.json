@@ -2,35 +2,22 @@
   "name": "jade-desktop",
   "private": true,
   "version": "0.1.8",
-  "description": "The jade desktop app: a Tauri window that talks to jade --desktop",
+  "description": "The jade desktop shell: a Tauri window that starts jade --web and opens it",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc -p tsconfig.json",
     "installer-art": "bun scripts/installer-art.ts",
-    "tauri": "tauri",
-    "build:web": "vite build --config vite.web.config.ts"
+    "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "~2.12.0",
-    "@tauri-apps/plugin-dialog": "~2.8.0",
-    "@xterm/addon-fit": "^0.11.0",
-    "@xterm/xterm": "^6.0.0",
-    "highlight.js": "^11.12.0",
     "lucide-solid": "~1.88.0",
-    "markdown-it": "^15.0.3",
-    "markdown-it-cjk-friendly": "^3.0.0",
-    "semver": "^7.8.6",
-    "solid-js": "^1.9.20",
-    "temml": "^0.14.1"
+    "solid-js": "^1.9.20"
   },
   "devDependencies": {
     "@tauri-apps/cli": "~2.12.0",
-    "@types/markdown-it": "^14.2.0",
-    "@types/semver": "^7.8.0",
-    "@uncarved/jade-api": "workspace:*",
-    "uncarved": "workspace:*",
     "vite": "^8.4.1",
     "vite-plugin-solid": "^2.11.17"
   }
