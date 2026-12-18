@@ -41,7 +41,7 @@
 
 ### 2.3 找 jade
 
-第一版不内置 Node：外壳在 PATH 里找 `jade`（全局 npm 装的那份），版本不对由握手的 `protocol` 提示。找不到时窗口中间是装 jade 的页（`src/ui/Setup.tsx`，外壳的 `jade_status`、`jade_install`）：有 Node 22.18 以上和 npm 时一键 `npm install -g @uncarved/jade`，也给出命令自己装；没有 Node 或太旧时指去 Node 的下载页。"重新检查"重算 PATH（Windows 上也读注册表里现在的 PATH），找到了就起 jade。安装包不装 jade：那要用户来选，安装包里没有地方问。启动时的自动升级仍由 `jade/update` 负责；设置 → 关于里的手动检查、更新经 `update/check`、`update/install` 调用同一份核心 `update@1` 服务。
+第一版不内置 Node：外壳在 PATH 里找 `jade`（全局 npm 装的那份），版本不对由握手的 `protocol` 提示。找不到时窗口中间是装 jade 的页（`src/ui/Setup.tsx`，外壳的 `jade_status`、`jade_install`）：有 Node 22.18 以上和 npm 时一键 `npm install -g @uncarved/jade`，也给出命令自己装；没有 Node 或太旧时指去 Node 的下载页。"重新检查"重算 PATH（Windows 上也读注册表里现在的 PATH），找到了就起 jade。安装包不装 jade：那要用户来选，安装包里没有地方问。启动时的自动升级仍由 `jade/update` 负责；设置 → 关于里的手动检查、更新经 `plugin/call` 调用 `jade/update` 的 `updates@1`（`check`、`install`、`status`、`log`），原来的 `update/*` 已删掉。
 
 ## 3. 握手
 
@@ -168,31 +168,15 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `job/stop` | `{ job }` | `{}` |
 | `job/output` | `{ job }` | `{ output: Text }`，后台任务的完整输出（只按需取） |
 
-会话标题栏上有模型选择器和权限模式的切换（同 deepseek-harness），不用每次打命令：
+会话标题栏上有模型选择器和权限模式的切换（同 deepseek-harness），不用每次打命令。（2026-12-18 改，[web.md](./web.md) 第 9 节第 6 步：原来这里的 `model/*`、`mode/*`、`plugins/*`、`update/*` 共 16 个按功能开的方法已删掉。模型页、模型选择器归 `jade/models`（`models@1`），权限模式归 `jade/modes`（`modes@1.state`），插件页归 `jade/settings`（`settings@1`），Jade 更新归 `jade/update`（`updates@1`），都由界面或插件的浏览器一半经下面的 `plugin/call` 调用；`initialize` 返回 `providers`（服务 → 提供它的插件 id），内置插件被 `replaces` 时照样找得到活跃的提供者。`model`、`mode` 通知照旧发。下文第 13 节里提到这些方法的地方是当时的记录。）
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
-| `model/options` | `{ session? }` | `{ current?, saved: string[], groups?: ModelGroup[] }` | `models@1` 的 `current(session)`、`saved()`、`catalog(session)`，只读本地文件；外壳打开选择器时才取。给了 `session` 时 `current` 和 `groups` 里标的是那个会话用的模型，否则是新会话的默认。原来还有联网取的 `available`（`list()`，最多等 10 秒），选择器用不上，去掉了 |
-| `model/choose` | `{ group, name, effort?: string \| null, session? }` | `{}` | 不经对话框换成已保存的模型（`models@1` 的 `choose`），给了 `effort` 再设思考强度（`setEffort`，`null` 是回到默认）。换成的模型是新会话的默认；给了 `session` 时那个会话也从下一轮起改用它，别的会话（包括正在跑的）不变。窗口的选择器在会话里给 `session`，没开会话时（设置页、空白页）不给，只换默认。失败回 1006 |
-| `model/use` | `{ session, name? }` | `{}` | 在这个会话的标签页里执行 `/model <name>`：没配过的模型照样经 `ui/select`、`ui/input` 问服务和密钥。不给 `name` 就是 `/model`（添加模型）。换好后照常发 `model` 通知。窗口现在不用它（见下面的设置页） |
-| `model/services` | `{}` | `{ services: ModelService[] }` | `models@1` 的 `services()`：保存过的服务（`id`、`name?`、`label`、`kind`、`baseURL?`、`hasKey`、`current`、`models: [{ name, current?, contextWindow?, maxTokens?, vision? }]`）。密钥不给出 |
-| `model/save` | `{ service: { id?, name?, kind, baseURL?, apiKey?, models } }` | `{ id }` | `saveService`：没有 `id` 是新加；`apiKey` 不给时沿用保存过的，空字符串删掉；模型的 `price`（`ModelPrice`：币种、四项单价、按时间的规则）不给时沿用，`null` 删掉，给了的要整个写对（写错的规则不悄悄丢掉）。改的是正在用的服务时跟着换（模型删掉了就用它的第一个），还没配置模型时用它。不对时回 1006，什么都不改 |
-| `plugins/list` | `{}` | `{ plugins: [{ id?, version?, layer, dir, state, reason?, settings?: { title, description?, fields, actions, error? } }] }` | 设置里的"插件"页：`jade@1` 的每个插件和状态；用 `settings@1` 登记了设置的带上它现在的字段（`SettingField`：toggle、choice、text（secret 的不给值，只说 saved）、action、note）。`initialize` 的 `services.plugins` |
-| `plugins/set` | `{ plugin, key, value: boolean \| string }` | `{ message?, fields }` | 改一项，回插件的新字段；插件拒绝时 1007 带原因，什么都不改 |
-| `plugins/run` | `{ plugin, key }` | `{ message?, fields }` | 按一个 action；进度经 `plugins/progress { plugin, key, line }` 通知。失败 1007 |
 | `plugin/call` | `{ plugin, service, method, args? }` | `{ result? }` | 插件的浏览器一半调用自己提供的服务（[web.md](./web.md) 6.3）：经 `jade@1.call` 过膜调用，只放行 `plugin` 自己提供且非项目层的服务，核心服务和原型方法不放行（不存在/不放行 `-32601`，插件服务抛错 1007）。`initialize` 的 `services.pluginCall`。定时任务页已改为 `jade/schedule` 的 `client` 经此调用 `schedule@1`，原 `schedule/*` 删去 |
-| `model/forget` | `{ id }` | `{}` | `deleteService`：连同密钥删掉；正在用的不能删（1006） |
-| `model/fetch` | `{ service: { id?, kind, baseURL?, apiKey? } }` | `{ models: string[], limits?: { [name]: { contextWindow?, maxTokens? } } }` | `listService`（没有时 `fetchModelList`）：问服务要模型列表，密钥不给时用 `id` 那个服务的。`limits` 是服务在列表里写了的上下文窗口、输出上限（例如 OpenRouter 的 `context_length`、vLLM 的 `max_model_len`）；没有内置的模型表，服务不写就没有。外壳 Update list 时把它们填进新加的和空着的格子，Apply 之前能改。取不到回 1006 |
-| `mode/list` | `{ session }` | `{ current, modes: [{ name, description }] }` | `modes@1`；没有这个服务时 `-32601` |
-| `mode/set` | `{ session, mode }` | `{}` | `modes.set`，从下一个工具调用起生效；变化经 `mode` 通知 |
-| `update/check` | `{ channel?: "stable" \| "prerelease" }` | `{ version, channel, install: "npm" \| "bun" \| "pnpm" \| "yarn" \| "dev", latest? }` | 设置里的 Jade 更新：核心 `update@1.newer(true, channel)`，绕过缓存和自动检查开关立即查 npm；稳定版取 `latest`（必须是正式版），预发布取 `latest` 和 `next` 里更新的那个（`next` 落后或没有时照样拿到正式版）。失败把原因作为 RPC 错误返回。`initialize` 的 `services.update` |
-| `update/install` | `{ latest }` | `{ status: "installed" } \| { status: "skipped", why: "busy" \| "failed-recently" \| "unsupported" \| "installed" } \| { status: "failed", log }` | 核心 `update@1.upgrade(latest, true)` 后台安装指定的确切版本；手动操作不受自动升级开关和失败重试冷却限制。安装完成后由用户点"重启工作区"：有回复或后台任务在跑时先确认；外壳关闭当前工作区的会话、等旧进程退出（最多 8 s，过了照样起新的）再启动新进程，再重新打开原来开着的会话，其他工作区不受影响 |
-| `update/status` | `{ channel?: "stable" \| "prerelease" }` | `{ busy, checkedAt?, attempt?: { version, at, ok }, logPath }` | 安装锁（比安装超时还旧的锁不算 busy）、这个通道的上次检查和最近一次完成记录；外壳在 busy 时每 3 秒再查一次；`attempt` 是持久记录，重开设置也能知道是否已有版本待重启 |
-| `update/log` | `{ lines?: number }` | `{ busy, checkedAt?, attempt?, logPath, lines: string[], truncated }` | 安全读取 `$JADE_HOME/update.log` 末尾（最多 80 行、64 KB），不接受调用方给出的路径 |
 
 模型是整个进程（工作区）共用的配置，模式按会话（`modes@1` 按调用方给实例）。
 
-设置里的"模型"页照 deepseek-harness 的 Settings → Models：服务一行一个（绿点是存了密钥，红点是没有），点开在原地改名字、协议（OpenAI-compatible、Anthropic、OpenAI）、地址、密钥、模型（上下文窗口、输出上限、能不能看图），"Fetch available models"取服务的列表勾选，Update list 才换进去；Apply 保存（出错时原因留在卡片上），Delete 在卡片上再确认一次。模型选择器只换保存过的模型，"Manage models…"打开这一页。`initialize` 的 `services.models` 说有没有这几个方法。
+设置里的"模型"页照 deepseek-harness 的 Settings → Models：服务一行一个（绿点是存了密钥，红点是没有），点开在原地改名字、协议（OpenAI-compatible、Anthropic、OpenAI）、地址、密钥、模型（上下文窗口、输出上限、能不能看图），"Fetch available models"取服务的列表勾选，Update list 才换进去；Apply 保存（出错时原因留在卡片上），Delete 在卡片上再确认一次。模型选择器只换保存过的模型，"Manage models…"打开这一页。这一页现在是 `jade/models` 的浏览器一半（`client.ts`，`web.page({ where: "settings" })`），经 `plugin/call` 调 `models@1`。
 
 ### 5.4 插件清单变化
 
@@ -280,8 +264,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | 1003 | 没有这一项的详情（`item/details` 的 id 不对或已经不在了） |
 | 1004 | 带不了图片：模型看不了图，或者这一行是命令 |
 | 1005 | 没有这一轮，或这一轮没有这个文件的改动（`turn/diff`） |
-| 1006 | 换模型、改服务失败（`model/choose`：没保存这个模型、思考强度不对；`model/save`、`model/forget`、`model/fetch`：内容不对、在用、取不到列表） |
-| 1007 | 插件拒绝或失败（`plugins/set`、`plugins/run`、`plugin/call`） |
+| 1007 | 插件拒绝或失败（`plugin/call`：插件的服务抛错）。原来的 1006（`model/*` 失败）随 `model/*` 删掉，现在也是 1007 |
 
 `message` 是给人看的，外壳可以直接显示。经过膜的 `PluginError` 取 `cause` 的消息（同 `tui/frontend.ts` 的 `errorText`）。
 

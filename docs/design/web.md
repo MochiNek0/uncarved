@@ -96,7 +96,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 ### 4.5 界面的入口
 
-`apps/desktop` 多一个入口 `web.html` / `src/web.tsx`：和 `main.tsx` 一样调用 `createApp` 和 `Shell`，但 `Spawn`、`Host`、`Storage` 用 `/ws`、`/api` 实现；`setup` 不给（jade 显然在）；浏览器拿不到文件夹的路径，"添加文件夹"先让用户输入路径（壳以后经窄桥给系统的对话框）；窗口自己的标题栏按钮不画（`Host.windowControls: false`）；`updates`、`conceal` 由壳的窄桥给，浏览器里没有。构建产物放进 `apps/jade/plugins/webui/ui/`（jade 的 `build` 先构建它），开发时 `jade/webui` 也可以用 `JADE_WEB_UI` 指到 vite 的输出目录。
+（第 4 步之后：源码在 `apps/jade/webui/`，入口是 `webui/web.html` / `webui/src/web.tsx`，由 `apps/jade` 的 `build:web` 构建；`apps/desktop` 只剩壳和启动页。下面是第 1 步时的写法。）`apps/desktop` 多一个入口 `web.html` / `src/web.tsx`：和 `main.tsx` 一样调用 `createApp` 和 `Shell`，但 `Spawn`、`Host`、`Storage` 用 `/ws`、`/api` 实现；`setup` 不给（jade 显然在）；浏览器拿不到文件夹的路径，"添加文件夹"先让用户输入路径（壳以后经窄桥给系统的对话框）；窗口自己的标题栏按钮不画（`Host.windowControls: false`）；`updates`、`conceal` 由壳的窄桥给，浏览器里没有。构建产物放进 `apps/jade/plugins/webui/ui/`（jade 的 `build` 先构建它），开发时 `jade/webui` 也可以用 `JADE_WEB_UI` 指到 vite 的输出目录。
 
 界面的源码以后搬进 jade（第 9 节第 4 步）；第 1 步先不搬，减少一次改动的面。
 
@@ -174,4 +174,5 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 - 手机访问：dsh-desktop 的做法是壳自己在前面挂一个网关（配对、限时），jade/webui 仍只听 127.0.0.1。可以照搬。
 - 终端搬进 jade 这一侧要伪终端（node-pty 是原生模块，和"npm 装上就能跑"冲突）；也可以用 Bun 的 `Bun.spawn({ terminal })`，但 jade 也要在 Node 下跑。
 - `jade --safe` 起的 `jade --web`，子进程不是安全模式：核心把 `--safe` 从 argv 里去掉了，插件看不到。要么核心给前端一个本进程是安全模式的标记，要么界面的设置里能选
-- 第 6.2 节的插槽第一版够不够：先用定时任务页、模型页把它磨出来，再写进 jade-api。
+- 第 6.2 节的插槽第一版够不够：定时任务页、模型页、插件页、权限模式页已经用 `page` 磨过；`sidebar`、`toolbar`、`panel`、`block`、`theme`、`strings` 还没有内置插件用，冻结 `@uncarved/jade-api/web` 之前要么各找一个真实用法，要么先标成实验性的。
+- `jade/desktop` 还可选依赖 `models@1`、`modes@1`、`cost@1`、`undo@1` 等：用于会话卡片、`model`/`mode` 通知、活动图和 turn diff。要审一下哪些还算"让它认识我"，能挪到 `plugin/call` 或插槽的就挪。
