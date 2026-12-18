@@ -65,6 +65,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 - 清单：`"frontend": { "name": "webui", "flag": "--web" }`（插件叫 `jade/webui`：`jade/web` 已经是 `web_fetch`、`web_search` 的插件），提供 `frontend@1`、`ui@1`（只有 `notify`，打到 stderr；这个进程自己不开会话）。
 - `jade --web [--port <n>] [--no-open] [文件夹]`：在 127.0.0.1 上监听（默认端口是配置 `port`，4747；被占用时换一个随机端口：同一个端口能留住浏览器里按 origin 存的东西）。stdout 是终端时打印网址并用默认浏览器打开；不是终端时（壳）打印一行 JSON `{ "url": "http://127.0.0.1:<端口>/?token=<令牌>" }`、不开浏览器。Ctrl+C，或者 stdin 不是终端时 stdin 关闭，关掉全部子进程后退出。文件夹不给时用工作目录（是主目录时不选）。第 2 步给壳加 `--host-bridge`。
+- `jade --safe --web`：核心把“本进程是安全模式”经 `Frontend.run` 的 `safe` 告诉前端；`jade/webui` 起每个工作区的 `jade --desktop` 时把 `--safe` 传下去（`childJadeArgs`），子进程同样只有自带插件。安全模式下页面只看得到 bundled 插件，用户层、项目层插件和它们的 `client` 都不会加载。
 - 子进程：`process.execPath` 加上本进程的 `execArgv` 和入口脚本，参数 `--desktop`，工作目录是工作区。不找 PATH 里的 `jade`：子进程和界面必须是同一个版本。
 
 ### 4.2 鉴权
@@ -186,6 +187,5 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 - 终端、HTML 预览搬进 jade（2026-12-18 查了 dsh 的做法，计划见第 9 节第 7、8 步）：
   - **终端**：dsh 用 node-pty 1.2.0-beta（`dsh-subprocess-local`）。它带 win32/darwin/linux 的 x64、arm64 预编译二进制（Windows 用 conpty），安装脚本先用预编译的，没有才 `node-gyp rebuild`，常见平台不用编译；用 `createLazyRequire` 按需加载，加载失败只报"终端不可用"，别的照常。所以原来"原生模块和 npm 装上就能跑冲突"的顾虑基本不成立。代价是预编译包合计约 24 MB，npm 不按平台拆。服务端用 `@xterm/headless` + `addon-serialize` 存屏幕，断线、刷新后能恢复；浏览器是 `@xterm/xterm` + `addon-fit`，jade 的界面已经有了。
   - **预览**：dsh 不另开端口。文件预览里的 HTML，静态的是 `<iframe srcdoc sandbox="">`；交互的是先读出静态声明的本地 `<script src>`、`<link rel=stylesheet>`，打成引导页放进 Blob URL，再 `<iframe sandbox="allow-scripts">`。没有 `allow-same-origin`，origin 是不透明的，碰不到界面的令牌和 `/api`，iframe 也不能向宿主要文件。缺点是图片、`fetch` 相对路径、ES module 的 `import` 都不行。另外 Blob 文档继承父页面的 CSP，jade 的 CSP 会拦掉引导页的内联脚本，照搬要用 nonce/hash 或另想办法。dsh 侧栏的浏览器是可以关 sandbox 的 iframe，拒绝打开 dsh 自己的 origin。
-- `jade --safe` 起的 `jade --web`，子进程不是安全模式：核心把 `--safe` 从 argv 里去掉了，插件看不到。要么核心给前端一个本进程是安全模式的标记，要么界面的设置里能选
 - 第 6.2 节的插槽第一版够不够：定时任务页、模型页、插件页、权限模式页已经用 `page` 磨过；`sidebar`、`toolbar`、`panel`、`block`、`theme`、`strings` 还没有内置插件用，冻结 `@uncarved/jade-api/web` 之前要么各找一个真实用法，要么先标成实验性的。
 - `jade/desktop` 还可选依赖 `models@1`、`modes@1`、`cost@1`、`undo@1` 等：用于会话卡片、`model`/`mode` 通知、活动图和 turn diff。要审一下哪些还算"让它认识我"，能挪到 `plugin/call` 或插槽的就挪。

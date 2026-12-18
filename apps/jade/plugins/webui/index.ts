@@ -66,6 +66,11 @@ function folderStore(home: string) {
   return { read, write };
 }
 
+/** 起 jade --desktop 用的参数：原进程是 --safe 起的（安全模式）时，子进程也带 --safe，不加载用户层、项目层插件 */
+export function childJadeArgs(entry: string, safe: boolean, execArgv: readonly string[] = process.execArgv): string[] {
+  return [...execArgv, entry, ...(safe ? ["--safe"] : [])];
+}
+
 function openBrowser(url: string): void {
   const [cmd, args] = process.platform === "win32" ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]] : process.platform === "darwin" ? ["open", [url]] : ["xdg-open", [url]];
   const child = spawn(cmd, args, { stdio: "ignore", detached: true });
@@ -78,7 +83,7 @@ export default definePlugin({
     ctx.provide("ui@1", ui);
     const folders = folderStore(ctx.home);
     const frontend: Frontend = {
-      async run({ argv, signal }) {
+      async run({ argv, signal, safe }) {
         if (argv.includes("-h") || argv.includes("--help")) {
           process.stdout.write(`${USAGE}\n`);
           return 0;
@@ -151,7 +156,7 @@ export default definePlugin({
           port,
           shell,
           plugins,
-          jade: { command: process.execPath, args: [...process.execArgv, entry] },
+          jade: { command: process.execPath, args: childJadeArgs(entry, safe === true) },
           api: {
             ...fileApi,
             info: () => ({ home: homedir(), folder: folder ?? null, version: version ?? null }),

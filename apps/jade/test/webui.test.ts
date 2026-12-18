@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
 import { inside, listDir, readText, resolve, revealOnly, sniffText } from "../plugins/webui/files.ts";
+import { childJadeArgs } from "../plugins/webui/index.ts";
 import { fileApi, startWebServer, type WebServer } from "../plugins/webui/server.ts";
 
 let tmp: string[] = [];
@@ -120,6 +121,13 @@ async function start(): Promise<{ server: WebServer; base: string; auth: Record<
 
 const post = (base: string, method: string, body: unknown, headers: Record<string, string>) =>
   fetch(`${base}/api/${method}`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+
+test("jade --web starts each workspace's jade --desktop with --safe when this process is in safe mode", () => {
+  // 核心把 --safe 从前端 argv 里拿掉了，要经 Frontend.run 的 safe 传下来，再原样带给子进程
+  expect(childJadeArgs("/opt/jade/bin/jade.js", true, [])).toEqual(["/opt/jade/bin/jade.js", "--safe"]);
+  expect(childJadeArgs("/opt/jade/bin/jade.js", false, [])).toEqual(["/opt/jade/bin/jade.js"]);
+  expect(childJadeArgs("/opt/jade/bin/jade.js", true, ["--import", "tsx"])).toEqual(["--import", "tsx", "/opt/jade/bin/jade.js", "--safe"]);
+});
 
 describe("server", () => {
   test("the page is open, the api needs the bearer token, no cookie is set; only JSON posts reach the api", async () => {

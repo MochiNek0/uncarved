@@ -390,7 +390,11 @@ export interface StartedSession extends Session {
 
 /** frontend@1：核心启动后把控制权交给它，返回进程的退出码 */
 export interface Frontend {
-  run(opts: { argv: readonly string[]; sessions: SessionManager; signal: AbortSignal }): Promise<number | void>;
+  /**
+   * `safe` 为 true 表示这个进程是 `jade --safe` 起的：只有自带插件。前端再起子进程（例如 jade/webui 起 jade --desktop）时
+   * 要把 `--safe` 传下去，否则子进程会加载用户层、项目层的插件
+   */
+  run(opts: { argv: readonly string[]; sessions: SessionManager; signal: AbortSignal; safe?: boolean }): Promise<number | void>;
 }
 
 /**

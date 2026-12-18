@@ -163,7 +163,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     } else if (!frontend) {
       console.error(noFrontend(host, safe));
     } else {
-      code = (await frontend.run({ argv: rest, sessions: host.sessions, signal: ac.signal })) ?? 0;
+      code = (await frontend.run({ argv: rest, sessions: host.sessions, signal: ac.signal, safe })) ?? 0;
     }
   } catch (e) {
     console.error(`jade: ${e instanceof Error ? e.message : String(e)}`);
