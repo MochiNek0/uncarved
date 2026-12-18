@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import type { UI } from "../src/index.ts";
-import type { CommandContext, Commands } from "@uncarved/jade-api/services";
+import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Block, LogEvent, Message, ModelRequest } from "uncarved";

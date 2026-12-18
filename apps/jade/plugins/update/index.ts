@@ -3,7 +3,7 @@
 // 查询和升级经核心的 update@1 服务，和 jade update 是同一套；设置同时写到 JADE_HOME/config.json。
 
 import { definePlugin, type UI, type Updater, type UpdateChannel } from "@uncarved/jade-api";
-import type { Settings } from "@uncarved/jade-api/services";
+import type { Settings } from "../settings/types.ts";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 

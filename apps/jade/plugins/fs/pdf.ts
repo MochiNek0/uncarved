@@ -5,7 +5,7 @@
 // 而它一直留在历史里，之后每次请求都失败（会话 e84eaace，基元律动的 egg-alpha-004）。
 // 一次最多读 MAX_PDF_PAGES 页，大文件按页分几次读，不一次占满上下文。
 
-import type { Models } from "@uncarved/jade-api/services";
+import type { Models } from "../models/types.ts";
 import type { Block } from "uncarved";
 
 /** 能读的 PDF 文件大小上限 */

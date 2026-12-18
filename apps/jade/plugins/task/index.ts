@@ -5,7 +5,9 @@
 
 import type { Usage } from "uncarved";
 import { definePlugin, type SessionContext, type UI } from "@uncarved/jade-api";
-import type { Approval, Models, Renderers } from "@uncarved/jade-api/services";
+import type { Approval } from "../approval/types.ts";
+import type { Models } from "../models/types.ts";
+import type { Renderers } from "../renderers/types.ts";
 import { CHARS_PER_TOKEN, DEFAULT_WRAP_UP_TOKENS, FALLBACK_WINDOW, fitToolResults, READ_ONLY_REASON, REPORT_TOOL_SHARE, stepsThisTurn, subagentPrompt, taskTool, WRAP_UP_AT, type Control, type TaskProgress } from "./subagent.ts";
 import { clip, dim, error, lines as joinLines } from "./style.ts";
 

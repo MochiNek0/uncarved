@@ -3,7 +3,11 @@
 
 import type { LogEvent } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
-import type { Commands, Compact, Cost, Models, Renderers } from "@uncarved/jade-api/services";
+import type { Commands } from "../commands/types.ts";
+import type { Compact } from "./types.ts";
+import type { Cost } from "../cost/types.ts";
+import type { Models } from "../models/types.ts";
+import type { Renderers } from "../renderers/types.ts";
 import { compactor, compactThreshold, DEFAULT_CACHE, isContextOverflow, parsePercent, parseTokens, type CachePrice } from "./compact.ts";
 import { dim } from "./style.ts";
 

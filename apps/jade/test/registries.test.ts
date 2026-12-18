@@ -7,7 +7,13 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PluginHost, type SessionManager, type UI } from "../src/index.ts";
-import type { Approval, CommandContext, Commands, Completions, Keys, Modes, Renderers, Tools } from "@uncarved/jade-api/services";
+import type { Approval } from "../plugins/approval/types.ts";
+import type { CommandContext, Commands } from "../plugins/commands/types.ts";
+import type { Completions } from "../plugins/completions/types.ts";
+import type { Keys } from "../plugins/keys/types.ts";
+import type { Modes } from "../plugins/modes/types.ts";
+import type { Renderers } from "../plugins/renderers/types.ts";
+import type { Tools } from "../plugins/tools/types.ts";
 
 const BUNDLED = path.resolve(import.meta.dir, "../plugins");
 

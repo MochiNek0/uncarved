@@ -2,7 +2,10 @@
 // Text、卡片的块、FileChange 直接用 jade-api 的类型；Item 照 jade/desktop 的 items.ts 写一份（它不在 jade-api 里）。
 
 import type { AutoUpdateResult, Install, StatusSegment, Text, UpdateChannel, UpdateLog, UpdateStatus } from "@uncarved/jade-api";
-import type { CardBlock, FileChange, ModelPrice, PriceRule, SessionSummary, SettingField } from "@uncarved/jade-api/services";
+import type { ModelPrice, PriceRule } from "../../plugins/models/types.ts";
+import type { CardBlock, FileChange } from "../../plugins/renderers/types.ts";
+import type { SessionSummary } from "../../plugins/sessions/types.ts";
+import type { SettingField } from "../../plugins/settings/types.ts";
 import type { Usage } from "uncarved";
 
 export type { AutoUpdateResult, CardBlock, FileChange, Install, ModelPrice, PriceRule, SessionSummary, SettingField, StatusSegment, Text, UpdateChannel, UpdateLog, UpdateStatus, Usage };

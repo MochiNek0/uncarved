@@ -6,7 +6,7 @@
 import { open, readdir, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { Pdf } from "@uncarved/jade-api/services";
+import type { Pdf } from "../fs/types.ts";
 import type { Block } from "uncarved";
 
 /** @ 后面的路径：@"带 空格 的路径" 或者到空白为止 */

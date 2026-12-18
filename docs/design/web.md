@@ -1,6 +1,6 @@
 # 设计：jade/webui —— 界面由 jade 自己提供，桌面版只是壳
 
-> 状态：草案（2026-12-18）。第 1–4 步（第 9 节）已做：`jade --web` 在浏览器里能用（`apps/jade/plugins/webui`、`apps/jade/webui/src/web.tsx`，`test/webui.test.ts`）；桌面版的窗口改为打开它（第 5 节，`src-tauri/src/lib.rs` 的 `web_start`、`apps/desktop/src/main.tsx` 的启动页）；插件浏览器一半、7 类插槽（`@uncarved/jade-api/web`、`apps/jade/webui/src/slots.ts`、`ui/Slots.tsx`）和 `plugin/call` 已就位，定时任务页迁成 `jade/schedule` 的 `client.ts`；界面源码和测试已全部搬进 `apps/jade/webui/`，`apps/desktop` 只剩 Tauri 壳和启动页。
+> 状态：草案（2026-12-18）。第 1–5 步（第 9 节）已做：`jade --web` 在浏览器里能用（`apps/jade/plugins/webui`、`apps/jade/webui/src/web.tsx`，`test/webui.test.ts`）；桌面版的窗口改为打开它（第 5 节，`src-tauri/src/lib.rs` 的 `web_start`、`apps/desktop/src/main.tsx` 的启动页）；插件浏览器一半、7 类插槽（`@uncarved/jade-api/web`、`apps/jade/webui/src/slots.ts`、`ui/Slots.tsx`）和 `plugin/call` 已就位，定时任务页迁成 `jade/schedule` 的 `client.ts`；界面源码和测试已全部搬进 `apps/jade/webui/`，`apps/desktop` 只剩 Tauri 壳和启动页；`services.ts` 已拆成各内置插件目录的 `types.ts`（`@uncarved/jade/plugins/*/types`），`usage`/`diff`/`mentions` 迁出 `@uncarved/jade-api`（旧子路径标 `@deprecated` 为 1.x 保留）。
 >
 > 相关：[desktop.md](./desktop.md)（现在的桌面协议，本设计沿用它）、[jade.md](./jade.md) 3.3–3.5（服务、前端、API 包）、[jade-log.md](./jade-log.md)"架构挡了路"。
 >
@@ -166,7 +166,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 2. **壳改为加载网址**（第 5 节）：运行时的 capability，HTML 预览服务、终端、更新留在壳里。验证：桌面版功能和现在一样；`jade_status`、`web_start` 这些命令对网页不可用。（已做，2026-12-18：开发模式实测窗口打开 jade 的页面、标题栏按钮、终端列表、预览、版本可用，`jade_status`、`web_start`、没放行的窗口命令被拒；结束 jade --web 后窗口回到启动页说原因，重新启动后命令照样可用；关窗口后不留 jade 进程。）
 3. **浏览器一半和插槽**（第 6 节）、`plugin/call`。验证：把定时任务页改写成 `jade/schedule` 的 `client`，删掉协议里的 `schedule/*` 和 `jade/desktop` 对 `schedule@1` 的依赖。（已做，2026-12-18：`Manifest.client`、`jade@1.plugins()` 返回 `client`/`replaces`、`jade@1.call` 经膜调用非项目层插件自己的服务；`jade/webui` 提供 `/api/plugins` 和 `/plugins/<id>/client.js`（拒绝项目层与越界路径）；`@uncarved/jade-api/web` 导出 7 类插槽契约，`apps/desktop/src/slots.ts` 实现优先级裁决、主题变量过滤与事务回滚，接入 `Shell`/`Settings`/`Panel`/`Blocks`/`prefs`/`i18n`；`jade/schedule` 的 `client.ts` + `when.ts` 由 `build-plugins.ts` 打成浏览器 ESM `client.js`，`jade/desktop` 去掉 `schedule/*` 与 `schedule@1` 依赖。）
 4. **界面的源码搬进 jade**（`apps/jade/webui/`），`apps/desktop` 只剩壳。（已做，2026-12-18：`apps/desktop` 的主界面源码、`web.html`、`public/theme.js` 和全部 UI 测试迁至 `apps/jade/webui/`，`apps/jade` 的 `build:web` 自己用 `webui/vite.config.ts` 构建到 `plugins/webui/ui/`，不再跨包调用 `apps/desktop`；`apps/desktop` 只保留 Tauri 壳 `src-tauri/` 与极简启动页 `index.html` + `src/{main,Setup,Window,icons,i18n,styles}`，构建产物缩至 ~46 kB JS。）
-5. **拆 services.ts**（第 7 节）。
+5. **拆 services.ts**（第 7 节）。（已做，2026-12-18：19 个内置插件的服务类型全部拆到 `apps/jade/plugins/<name>/types.ts`，`apps/jade/package.json` 导出 `@uncarved/jade/plugins/*/types` 并由 `build-plugins.ts` 产出 `plugins-dist/*/types.{d.ts,js}`；全部内置插件、`webui` 与测试迁离 `@uncarved/jade-api/services`；`usage` 迁入 `jade/cost`（`cost@1` 新增 `usageIn`/`usagesIn`/`costOf`/`currencyOf`/`money`），`diff` 迁入 `jade/undo`（`undo@1.patch`）和 `jade/fs`，`mentions` 迁入 `webui/src/mentions.ts` 和 `plugins/tui/mentions.ts`；`@uncarved/jade-api/{services,usage,diff}` 及 `mentions` 标 `@deprecated` 保持 1.x 冻结兼容；`test/boundaries.test.ts` 改为校验跨插件只能 type-only import `types.ts`、所有 `types.ts` 纯类型且无已弃用子路径引用。）
 6. 模型页、设置页、插件页逐个迁成对应插件的 `client`，删掉剩下按功能开的协议方法。
 
 ## 10. 待定

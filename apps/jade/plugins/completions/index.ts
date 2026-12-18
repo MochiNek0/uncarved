@@ -2,7 +2,7 @@
 // 候选是什么、发送时拿它做什么归登记的插件（例如 jade/mentions 的 @ 文件）。只登记，不知道谁在用。
 
 import { definePlugin } from "@uncarved/jade-api";
-import type { Completion, Completions } from "@uncarved/jade-api/services";
+import type { Completion, Completions } from "./types.ts";
 
 const registry = new Map<string, { completion: Completion; plugin: string }>();
 

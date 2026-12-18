@@ -16,7 +16,10 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { EventDataMap, GatedToolCall, Message } from "uncarved";
 import { definePlugin, plainText, type Caller, type SelectRequest, type Text, type UI } from "@uncarved/jade-api";
-import type { Answer, Approval, Approver, Models, Renderers, Shell } from "@uncarved/jade-api/services";
+import type { Answer, Approval, Approver } from "./types.ts";
+import type { Models } from "../models/types.ts";
+import type { Renderers } from "../renderers/types.ts";
+import type { Shell } from "../shell/types.ts";
 import { describeRule, MODES, policy, type AllowRule, type Mode } from "./policy.ts";
 import { ASK_USER, commandFiles, commandOf, reviewer, type Review } from "./review.ts";
 

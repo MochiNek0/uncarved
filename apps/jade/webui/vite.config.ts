@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import solid from "vite-plugin-solid";
 
-// jade-api 的 rpc、frontend（补全的函数）、usage（金额的写法）是纯 TypeScript，直接用源码（不用先 build 出 dist）
+// jade-api 的 rpc 是纯 TypeScript 核心契约，直接用源码（不用先 build 出 dist）
 const src = (file: string) => fileURLToPath(new URL(`../../../packages/jade-api/src/${file}`, import.meta.url));
 
 // 启动画面（web.html）的 logo：写成 data URI，不依赖静态目录之外的路径
@@ -18,8 +18,6 @@ export default defineConfig({
   resolve: {
     alias: {
       "@uncarved/jade-api/rpc": src("rpc.ts"),
-      "@uncarved/jade-api/frontend": src("frontend.ts"),
-      "@uncarved/jade-api/usage": src("usage.ts"),
     },
   },
   clearScreen: false,

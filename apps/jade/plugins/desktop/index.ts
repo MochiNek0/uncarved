@@ -2,7 +2,18 @@
 // 命令、显示方式、补全、快捷键都来自注册表插件，这里不认识任何具体功能。
 
 import { definePlugin, type Jade, type Updater } from "@uncarved/jade-api";
-import type { Commands, Completions, Cost, Keys, Models, Modes, Prompts, Renderers, SessionIndex, Settings, Undo, Withdraw } from "@uncarved/jade-api/services";
+import type { Commands } from "../commands/types.ts";
+import type { Completions } from "../completions/types.ts";
+import type { Cost } from "../cost/types.ts";
+import type { Keys } from "../keys/types.ts";
+import type { Models } from "../models/types.ts";
+import type { Modes } from "../modes/types.ts";
+import type { Prompts } from "../prompts/types.ts";
+import type { Renderers } from "../renderers/types.ts";
+import type { SessionIndex } from "../sessions/types.ts";
+import type { Settings } from "../settings/types.ts";
+import type { Undo } from "../undo/types.ts";
+import type { Withdraw } from "../withdraw/types.ts";
 import { Children } from "./children.ts";
 import { desktopFrontend } from "./frontend.ts";
 import { SYSTEM_KEY, toSections } from "./system.ts";

@@ -14,7 +14,7 @@ import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, pars
 import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, videoFromEnv, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
 import { MODEL_SETTINGS, readSavedServices, updateEnvFile, writeSavedServices, type Env, type SavedModel, type SavedService } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
-import type { FetchedModel, ModelGroup, ModelService, ModelServiceEdit } from "@uncarved/jade-api/services";
+import type { FetchedModel, ModelGroup, ModelService, ModelServiceEdit } from "./types.ts";
 
 export interface ConfigureOptions {
   envFile: string;

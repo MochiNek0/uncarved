@@ -1,6 +1,9 @@
-// 内置插件提供的服务的类型：第三方插件用 ctx.require / ctx.service 取这些服务时，从这里 import 类型。
-// 只有类型，没有值。服务的形状仍由提供它的插件决定（jade.md 3.3）：这里是它们公开的那一份，
-// 内置插件自己也只从这里 import（test/boundaries.test.ts 守着），所以不会和实现走偏。
+/**
+ * @deprecated 已拆到各内置插件自己的 `types.ts`（web.md 第 7 节）：请改为
+ * `import type { ... } from "@uncarved/jade/plugins/<plugin>/types"`。
+ * 本子路径为 1.x 兼容保留（不再新增字段），将在 2.0 删除。
+ */
+// 内置插件提供的服务的类型：第三方插件用 ctx.require / ctx.service 取这些服务时，请改从 @uncarved/jade/plugins/<name>/types import 类型。
 // 核心不 import 这个文件：核心不认识任何功能（原则 1）。
 
 import type { Block, ContentSource, GatedToolCall, ModelRequest, ModelResponse, Tool } from "uncarved";

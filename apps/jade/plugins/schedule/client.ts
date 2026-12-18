@@ -2,7 +2,7 @@
 // 经 web.page 登记侧栏的"定时任务"页，经 ctx.call("schedule@1", …) 和服务端通信（无特权接口）。
 // 停用 jade/schedule 时这个入口和整页自然不存在。
 
-import type { ScheduledTask } from "@uncarved/jade-api/services";
+import type { ScheduledTask } from "./types.ts";
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
 import { defaultWhen, type Freq, fromCron, onceAt, toCron, type When } from "./when.ts";
 

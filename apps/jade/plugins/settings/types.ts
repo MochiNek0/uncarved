@@ -1,0 +1,36 @@
+// settings@1（jade/settings）的服务类型；只有类型，没有运行时值。
+
+/**
+ * 插件的设置在界面上的一项（桌面版设置里的"插件"页照着画，不认识具体插件）。key 在一个插件里唯一；
+ * disabled 是改不了的原因（例如这台机器不支持、被环境变量盖住）
+ */
+export type SettingField =
+  | { kind: "toggle"; key: string; label: string; hint?: string; value: boolean; disabled?: string }
+  | { kind: "choice"; key: string; label: string; hint?: string; value: string; options: { label: string; value: string; hint?: string }[]; disabled?: string }
+  /** secret：值不给出（value 是空的），saved 说有没有存着 */
+  | { kind: "text"; key: string; label: string; hint?: string; value: string; placeholder?: string; secret?: true; saved?: boolean; disabled?: string }
+  /** 一个按钮，按了调 run */
+  | { kind: "action"; key: string; label: string; hint?: string; button: string; disabled?: string }
+  /** 一段说明 */
+  | { kind: "note"; text: string; tone?: "ok" | "warn" | "error" };
+
+/** 一个插件的设置 */
+export interface SettingsPanel {
+  /** 标题，例如 "Prompt suggestions" */
+  title: string;
+  /** 一句话说它做什么 */
+  description?: string;
+  /** 现在的设置（每次打开设置页时取） */
+  fields(): SettingField[] | Promise<SettingField[]>;
+  /** 改一项（toggle 是 boolean，choice、text 是 string）：返回给人看的结果；值不对时抛出原因，什么都不改 */
+  set(key: string, value: boolean | string): Promise<string | void> | string | void;
+  /** 按了 action：progress 报进度；返回给人看的结果，失败时抛出原因 */
+  run?(key: string, opts: { signal: AbortSignal; progress(line: string): void }): Promise<string | void>;
+}
+
+/** settings@1：插件登记自己的设置，前端照着画。一个插件一份，再登记换掉旧的；调用方关闭时自动撤销 */
+export interface Settings {
+  register(panel: SettingsPanel): () => void;
+  /** 登记了的，按插件 id 排 */
+  list(): { plugin: string; panel: SettingsPanel }[];
+}

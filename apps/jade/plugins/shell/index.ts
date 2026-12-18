@@ -2,7 +2,10 @@
 // 后台命令自己结束时告诉用户，并给模型留一句说明（不用它一直轮询）；/shells 给用户看和停掉后台命令。
 
 import { definePlugin, type Job, type Span, type UI } from "@uncarved/jade-api";
-import type { Commands, Prompts, Renderers, Undo } from "@uncarved/jade-api/services";
+import type { Commands } from "../commands/types.ts";
+import type { Prompts } from "../prompts/types.ts";
+import type { Renderers } from "../renderers/types.ts";
+import type { Undo } from "../undo/types.ts";
 import { shellRenderers } from "./renderers.ts";
 import { shellService } from "./service.ts";
 import { shellTools, type ShellTools } from "./shell.ts";

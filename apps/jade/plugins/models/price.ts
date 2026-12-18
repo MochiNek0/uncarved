@@ -3,7 +3,7 @@
 // 基础价之外可以有按时间的规则（峰谷价、周末价、限时折扣）：从上往下第一条符合的算数，都不符合时用基础价。
 // 一条规则可以限定星期几、每天的时段（可以跨零点）、起止日期和时区，价格写成基础价的百分比，或者逐项写（没写的项用基础价）。
 
-import type { Price } from "@uncarved/jade-api/services";
+import type { Price } from "../cost/types.ts";
 
 export type Currency = "USD" | "CNY";
 export const CURRENCIES: Currency[] = ["USD", "CNY"];

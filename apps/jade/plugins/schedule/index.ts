@@ -6,7 +6,8 @@
 import path from "node:path";
 import type { Tool, UserInput } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
-import type { Commands, ScheduledTask, Schedules } from "@uncarved/jade-api/services";
+import type { Commands } from "../commands/types.ts";
+import type { ScheduledTask, Schedules } from "./types.ts";
 import { nextRun, parseCron } from "./cron.ts";
 import { claimDue, nextAt, sameDir, ScheduleStore, type Task, unclaim } from "./store.ts";
 

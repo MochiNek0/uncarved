@@ -10,7 +10,9 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Delta, Message, ModelRequest } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
-import type { Commands, Models, Settings as PluginSettings } from "@uncarved/jade-api/services";
+import type { Commands } from "../commands/types.ts";
+import type { Models } from "../models/types.ts";
+import type { Settings as PluginSettings } from "../settings/types.ts";
 
 export const SYSTEM = [
   "You predict the next message the USER will type to an AI coding assistant.",

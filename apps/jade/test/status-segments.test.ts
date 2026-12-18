@@ -1,7 +1,7 @@
 // 状态栏上的模式、压缩阈值是 jade/modes、jade/compact 自己的段落（ctx.status），前端不认识它们。
 
 import { afterEach, describe, expect, test } from "bun:test";
-import type { Modes } from "@uncarved/jade-api/services";
+import type { Modes } from "../plugins/modes/types.ts";
 import { cleanup, say, scriptedHost } from "./scripted-ui.ts";
 
 afterEach(cleanup);

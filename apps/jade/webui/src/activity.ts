@@ -1,7 +1,16 @@
 // 空白页的方块图（ui/Overview.tsx）怎么算：一格一天、一列一周，颜色分四档；过去一年的几个数。
 // activity 给的是日期 YYYY-MM-DD（本机时区）→ 那天的数（人工消息、完成的轮次、Token、费用），按选的指标切换
 
-import { money } from "@uncarved/jade-api/usage";
+const SYMBOLS: Record<string, string> = { USD: "$", CNY: "¥" };
+function money(amounts: Record<string, number>): string {
+  return Object.entries(amounts)
+    .filter(([, n]) => Number.isFinite(n) && n >= 0)
+    .map(([c, n]) => {
+      const shown = n > 0 && n < 0.01 ? n.toFixed(4) : n.toFixed(2);
+      return SYMBOLS[c] ? `${SYMBOLS[c]}${shown}` : `${shown} ${c}`;
+    })
+    .join(" + ");
+}
 
 /** 方块图画多少周（加上这一周） */
 const WEEKS = 52;

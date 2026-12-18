@@ -4,7 +4,8 @@
 import { expect, test } from "bun:test";
 import { plainText, type Session, type SessionManager, type Text, type UI, type UserInput } from "@uncarved/jade-api";
 import { commandName, InputController, type InputView } from "@uncarved/jade-api/frontend";
-import type { Command, Commands, Withdraw } from "@uncarved/jade-api/services";
+import type { Command, Commands } from "../plugins/commands/types.ts";
+import type { Withdraw } from "../plugins/withdraw/types.ts";
 
 function commandsOf(list: Command[]): Commands {
   return {

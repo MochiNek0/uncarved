@@ -135,7 +135,7 @@
 
 - 包 `@uncarved/jade-api`（`packages/jade-api`，2026-11-10 从 `apps/jade/src/api.ts` 拆出）：只有类型和 `definePlugin`，没有运行时依赖，版本就是插件 API 的版本。内置插件也只从它 import，不 import 核心的模块（`test/boundaries.test.ts` 守着）。核心的 `src/api.ts` 把它原样转出，另加只有核心用得到值的东西：`API_VERSION`、层级顺序、错误类。错误类不在包里：插件自己装的那份和核心的不是同一个模块，`instanceof` 不成立，插件按 `error.name` 判断。插件 `api` 字段按 `^` 规则匹配，不接受 `>=` 这类开放范围（dsh 的 `engines.dsh: ">=0.2.0"` 永远拒绝不了未来的破坏性版本）。
 - 插件运行时用到的一切都从 `ctx` 拿，不从宿主的包里 import 值，避免两份模块副本造成单例错乱（pi #4748、#8620）。
-- 内置插件提供的服务的类型（`Commands`、`Prompts`、`Models`、`Approval`……）在 `@uncarved/jade-api/services`（2026-11-10 从各插件目录搬过去）：只有类型，第三方插件 `import type` 就能用。形状仍由提供它的插件决定，那个文件是它们公开的一份；内置插件自己也只从那里 import，彼此之间不再按相对路径拿类型（`test/boundaries.test.ts` 守着），所以不会和实现走偏。它是包的一个子路径而不是主入口：核心转出的是主入口，核心里因此仍然不出现功能的名字（原则 1）。`ui@1`、`frontend@1` 的形状由 jade 定义，在主入口里。
+- 内置插件提供的服务的类型（`Commands`、`Prompts`、`Models`、`Approval`……）最初放在 `@uncarved/jade-api/services`，2026-12-18 按 [web.md](./web.md) 第 7 节拆回各内置插件自己的 `plugins/<name>/types.ts` 并经 `@uncarved/jade/plugins/<name>/types` 导出（只有类型，第三方插件 `import type` 用；内置插件之间也只允许 `import type` 对方的 `types.ts`，由 `test/boundaries.test.ts` 守着）。`@uncarved/jade-api/services` 为 1.x 兼容保留（标 `@deprecated`），不再随新功能修改。核心不引用任何插件的 `types.ts`，核心里因此仍然不出现功能的名字（原则 1）。`ui@1`、`frontend@1` 的形状由 jade 定义，在 `@uncarved/jade-api` 主入口里。
 
 ## 4. 作用域与生命周期
 

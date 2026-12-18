@@ -19,7 +19,7 @@ import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { Block, Tool } from "uncarved";
-import type { Pdf } from "@uncarved/jade-api/services";
+import type { Pdf } from "../fs/types.ts";
 import type { Env } from "./env.ts";
 
 /** 一次返回的最多字符数，更长的用 offset 分页 */

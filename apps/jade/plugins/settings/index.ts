@@ -2,7 +2,7 @@
 // 只登记，不保存：值存在哪里、怎么生效由插件自己管。一个插件一份；调用方关闭时它登记的自动撤销。
 
 import { definePlugin } from "@uncarved/jade-api";
-import type { Settings, SettingsPanel } from "@uncarved/jade-api/services";
+import type { Settings, SettingsPanel } from "./types.ts";
 
 const registry = new Map<string, SettingsPanel>();
 

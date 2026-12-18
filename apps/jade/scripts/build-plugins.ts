@@ -37,6 +37,13 @@ for (const entry of await readdir(src, { recursive: true, withFileTypes: true })
     (async () => {
       let target = path.join(out, rel);
       let data: string | Buffer = await readFile(from);
+      if (entry.name === "types.ts" && rel.split(path.sep).length === 2) {
+        // 纯类型文件：发一份 .d.ts 给外部插件（@uncarved/jade/plugins/<name>/types），另放一个空 .js
+        const dts = data.toString("utf8").replace(RELATIVE_TS, "$1$2$3.js$2");
+        await mkdir(path.dirname(target), { recursive: true });
+        await Promise.all([writeFile(target.slice(0, -3) + ".d.ts", dts), writeFile(target.slice(0, -3) + ".js", "export {};\n")]);
+        return;
+      }
       if (entry.name.endsWith(".ts") && !entry.name.endsWith(".d.ts")) {
         target = target.slice(0, -3) + ".js";
         data = transpiler.transformSync(data.toString("utf8")).replace(RELATIVE_TS, "$1$2$3.js$2");

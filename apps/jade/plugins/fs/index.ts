@@ -2,7 +2,9 @@
 // 以及 pdf@1：按页读 PDF（read_file 用的同一套，jade/web、jade/mentions 经它读）。
 
 import { definePlugin } from "@uncarved/jade-api";
-import type { Models, Pdf, Renderers } from "@uncarved/jade-api/services";
+import type { Pdf } from "./types.ts";
+import type { Models } from "../models/types.ts";
+import type { Renderers } from "../renderers/types.ts";
 import { fsTools, SeenFiles } from "./fs.ts";
 import { MAX_PDF_BYTES, pdfOverview, readPdf, readsPdf, readsVideo } from "./pdf.ts";
 import { fsRenderers } from "./renderers.ts";

@@ -9,7 +9,9 @@
 
 import type { Block, Message } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
-import type { Completions, Pdf, Renderers } from "@uncarved/jade-api/services";
+import type { Completions } from "../completions/types.ts";
+import type { Pdf } from "../fs/types.ts";
+import type { Renderers } from "../renderers/types.ts";
 import { attachMentions } from "./attach.ts";
 import { dirCandidates, mentionCandidates } from "./candidates.ts";
 import { clip, dim, lines as joinLines, warn } from "./style.ts";

@@ -14,12 +14,13 @@
 
 import type { Usage } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
-import type { Commands, Cost, Models, Price } from "@uncarved/jade-api/services";
-import { addUsage, costOf, currencyOf, money, PLUGIN_REQUEST, usagesIn } from "@uncarved/jade-api/usage";
+import type { Commands } from "../commands/types.ts";
+import type { Cost, Price } from "./types.ts";
+import type { Models } from "../models/types.ts";
+import { addUsage, costOf, currencyOf, money, PLUGIN_REQUEST, usageIn, usagesIn } from "./usage.ts";
 import { cacheReport, prefixWatcher } from "./cache.ts";
 
 export type { Price };
-// 折算和金额的写法在 jade-api（桌面版的方块图、状态栏也用）；这里转出，旧的测试和调用照旧
 export { costOf, money };
 type Totals = Record<string, Required<Usage>>;
 /** 货币 → 金额 */
@@ -88,8 +89,8 @@ export function pricer(config: Record<string, unknown>, models: () => Models | u
 export default definePlugin({
   process(ctx) {
     const { price, forLogged } = pricer(ctx.config, () => ctx.service<Models>("models@1"));
-    // jade/compact 按缓存价和原价的比例判断提前清理划不划算
-    ctx.provide("cost@1", { price } satisfies Cost);
+    // jade/compact 按缓存价和原价的比例判断提前清理划不划算；jade/desktop 的方块图和状态栏也经 cost@1 算用量与费用
+    ctx.provide("cost@1", { price, usageIn, usagesIn, costOf, currencyOf, money } satisfies Cost);
     ctx.service<Commands>("commands@1")?.register({
       name: "cost",
       description: "show this session's token usage per model, and what it cost at the configured prices",

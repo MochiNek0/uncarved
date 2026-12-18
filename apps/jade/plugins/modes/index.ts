@@ -11,7 +11,11 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Tool } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
-import type { Approval, Commands, Keys, Modes, Prompts } from "@uncarved/jade-api/services";
+import type { Approval } from "../approval/types.ts";
+import type { Commands } from "../commands/types.ts";
+import type { Keys } from "../keys/types.ts";
+import type { Modes } from "./types.ts";
+import type { Prompts } from "../prompts/types.ts";
 
 export const DESCRIPTIONS: Record<string, string> = {
   ask: "ask before edits and commands",

@@ -2,7 +2,7 @@
 // 每个调用方一个实例，调用方关闭（停用、被隔离、换会话时的会话作用域）时它注册的命令自动撤销。
 
 import { definePlugin } from "@uncarved/jade-api";
-import type { CommandEntry, Commands } from "@uncarved/jade-api/services";
+import type { CommandEntry, Commands } from "./types.ts";
 
 const NAME = /^[a-z0-9][a-z0-9_-]*$/i;
 const registry = new Map<string, CommandEntry>();

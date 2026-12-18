@@ -1,10 +1,12 @@
-// 没有特权接口（jade.md 原则 2、3.5）：内置插件不 import 核心的模块。类型和 definePlugin 来自 @uncarved/jade-api，
-// 运行时用到的都经 ctx 和服务拿。第三方插件拿不到 ../../src/，内置插件用了它，就是用了第三方没有的接口。
+// 没有特权接口（jade.md 原则 2、3.5；web.md 第 7 节）：内置插件不 import 核心的模块。类型和 definePlugin 来自 @uncarved/jade-api，
+// 别家服务的类型来自对方目录的 types.ts（第三方插件通过 @uncarved/jade/plugins/<name>/types 拿到同一份），运行时用到的都经 ctx 和服务拿。
 
 import { expect, test } from "bun:test";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { API_VERSION } from "../src/index.ts";
+
+const transpiler = new Bun.Transpiler({ loader: "ts" });
 
 test("bundled plugins import nothing from the core", async () => {
   const root = path.resolve(import.meta.dir, "../plugins");
@@ -19,17 +21,72 @@ test("bundled plugins import nothing from the core", async () => {
   expect(bad).toEqual([]);
 });
 
-// 服务的类型在 @uncarved/jade-api/services（3.5）：内置插件之间也不按相对路径拿对方的类型，和第三方走同一条路
-test("bundled plugins import nothing from each other", async () => {
+// 服务的类型在各自插件的 types.ts（web.md 第 7 节）：内置插件之间只允许 type-only import 别的插件的 types.ts，不允许任何运行时跨插件依赖
+test("bundled plugins only import types.ts from other bundled plugins", async () => {
   const root = path.resolve(import.meta.dir, "../plugins");
   const bad: string[] = [];
   for (const e of await readdir(root, { recursive: true, withFileTypes: true })) {
     if (!e.isFile() || !e.name.endsWith(".ts")) continue;
     const file = path.join(e.parentPath, e.name);
     const own = path.relative(root, file).split(path.sep)[0]!;
-    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*"(\.\.?\/[^"]*)"/g)) {
-      const target = path.relative(root, path.resolve(path.dirname(file), m[1]!)).split(path.sep)[0];
-      if (target !== own && !m[1]!.endsWith("package.json")) bad.push(`${path.relative(root, file)}: ${m[1]}`);
+    const src = await readFile(file, "utf8");
+    // 1. 任何保留到运行时的跨插件相对 import（含动态 import()、值 import / export）一律禁止
+    for (const imp of transpiler.scanImports(src)) {
+      const spec = imp.path;
+      if (!spec.startsWith("./") && !spec.startsWith("../")) continue;
+      if (spec.endsWith("package.json")) continue;
+      const rel = path.relative(root, path.resolve(path.dirname(file), spec)).split(path.sep);
+      if (rel[0] !== own) bad.push(`${path.relative(root, file)}: ${spec} (runtime import)`);
+    }
+    // 2. 连 type-only 的跨插件相对 import 也只能指向对方的 types.ts，不能碰对方的内部文件
+    for (const m of src.matchAll(/(?:from|import\()\s*"(\.\.?\/[^"]*)"/g)) {
+      const spec = m[1]!;
+      if (spec.endsWith("package.json")) continue;
+      const rel = path.relative(root, path.resolve(path.dirname(file), spec)).split(path.sep);
+      if (rel[0] === own) continue;
+      const isPluginTypes = rel.length === 2 && rel[0] !== ".." && rel[1] === "types.ts";
+      if (!isPluginTypes) bad.push(`${path.relative(root, file)}: ${spec}`);
+    }
+  }
+  expect(bad).toEqual([]);
+});
+
+test("plugins/*/types.ts are types-only", async () => {
+  const root = path.resolve(import.meta.dir, "../plugins");
+  const bad: string[] = [];
+  for (const e of await readdir(root, { withFileTypes: true })) {
+    if (!e.isDirectory()) continue;
+    const file = path.join(root, e.name, "types.ts");
+    let src: string;
+    try {
+      src = await readFile(file, "utf8");
+    } catch {
+      continue;
+    }
+    const out = transpiler.transformSync(src).trim();
+    if (out !== "" && out !== "export {};") {
+      bad.push(`${e.name}/types.ts emits runtime code: ${out.slice(0, 120)}`);
+    }
+  }
+  expect(bad).toEqual([]);
+});
+
+test("bundled plugins and webui do not import deprecated @uncarved/jade-api subpaths", async () => {
+  const pluginsRoot = path.resolve(import.meta.dir, "../plugins");
+  const webuiRoot = path.resolve(import.meta.dir, "../webui/src");
+  const bad: string[] = [];
+  for (const e of await readdir(pluginsRoot, { recursive: true, withFileTypes: true })) {
+    if (!e.isFile() || !e.name.endsWith(".ts")) continue;
+    const file = path.join(e.parentPath, e.name);
+    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*"(@uncarved\/jade-api\/(?:services|usage|diff))"/g)) {
+      bad.push(`plugins/${path.relative(pluginsRoot, file)}: ${m[1]}`);
+    }
+  }
+  for (const e of await readdir(webuiRoot, { recursive: true, withFileTypes: true })) {
+    if (!e.isFile() || (!e.name.endsWith(".ts") && !e.name.endsWith(".tsx"))) continue;
+    const file = path.join(e.parentPath, e.name);
+    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*"(@uncarved\/jade-api\/(?:services|usage|diff|frontend))"/g)) {
+      bad.push(`webui/src/${path.relative(webuiRoot, file)}: ${m[1]}`);
     }
   }
   expect(bad).toEqual([]);

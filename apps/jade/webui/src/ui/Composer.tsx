@@ -4,7 +4,7 @@
 // 拖进来的别的文件插入 "@路径"（由 jade/mentions 处理）。
 // 没发出去的字和图片按会话记着：换到别的会话再回来还在。平时三行，右上角的按钮把它放大，写长的要求时看得全
 
-import { createPathRanker, mentionAt, mentionDir, mentionText } from "@uncarved/jade-api/frontend";
+import { createPathRanker, mentionAt, mentionDir, mentionText } from "../mentions.ts";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import type { App, Attachment } from "../app.ts";
 import { messages } from "../i18n.ts";

@@ -6,7 +6,9 @@
 
 import path from "node:path";
 import { definePlugin, type Cli, type Sources, type Text, type UI } from "@uncarved/jade-api";
-import type { Approval, Commands, Prompts } from "@uncarved/jade-api/services";
+import type { Approval } from "../approval/types.ts";
+import type { Commands } from "../commands/types.ts";
+import type { Prompts } from "../prompts/types.ts";
 import type { Message } from "uncarved";
 import { addSkill, removeSkill, skillsRoot, updateSkills } from "./install.ts";
 import { bold, clip, dim, display, error, estimateTokens, lines as joinLines, plain, realPath, repoRoot, splitArgs } from "./project.ts";

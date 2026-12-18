@@ -7,7 +7,7 @@ import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
 import type { Span, Text } from "@uncarved/jade-api";
-import type { CardBlock, FileChange, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+import type { CardBlock, FileChange, Renderers, ToolRenderer } from "../renderers/types.ts";
 import { type SystemSection, SystemTracker } from "./system.ts";
 import { dataUrl, type Thumbnail, thumbnail } from "./thumb.ts";
 

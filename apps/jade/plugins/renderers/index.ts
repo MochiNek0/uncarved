@@ -5,7 +5,7 @@
 // 它们不能替用户说话。
 
 import { definePlugin } from "@uncarved/jade-api";
-import type { EventRenderer, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+import type { EventRenderer, Renderers, ToolRenderer } from "./types.ts";
 
 const tools = new Map<string, { renderer: ToolRenderer; plugin: string }>();
 const events = new Map<string, { renderer: EventRenderer; plugin: string }>();

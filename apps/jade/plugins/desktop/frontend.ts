@@ -11,8 +11,17 @@ import type { LogEvent, RuntimeNotice } from "uncarved";
 import type { Frontend, OpenOptions, Session, SessionManager, StartedSession, Text, UpdateChannel, Updater } from "@uncarved/jade-api";
 import { errorText, type ImageInput, InputController } from "@uncarved/jade-api/frontend";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
-import { diffLines, diffStats, unifiedPatch } from "@uncarved/jade-api/diff";
-import type { CardBlock, Commands, Completions, Cost, FileChange, Keys, Models, ModelServiceEdit, Modes, Renderers, SessionIndex, Settings, Undo, Withdraw } from "@uncarved/jade-api/services";
+import type { Commands } from "../commands/types.ts";
+import type { Completions } from "../completions/types.ts";
+import type { Cost } from "../cost/types.ts";
+import type { Keys } from "../keys/types.ts";
+import type { Models, ModelServiceEdit } from "../models/types.ts";
+import type { Modes } from "../modes/types.ts";
+import type { CardBlock, FileChange, Renderers } from "../renderers/types.ts";
+import type { SessionIndex } from "../sessions/types.ts";
+import type { Settings } from "../settings/types.ts";
+import type { Undo } from "../undo/types.ts";
+import type { Withdraw } from "../withdraw/types.ts";
 import type { Jade } from "@uncarved/jade-api";
 import { activity } from "./activity.ts";
 import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, type Replayed, replayOf, withThumbs } from "./items.ts";
@@ -330,7 +339,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
    * 已经有 diff 块的、没做完的不补
    */
   const withWritten = async (feed: Feed, s: Session, toolUseId: string, card: CardBlock[] | undefined): Promise<CardBlock[] | undefined> => {
-    if (!undo?.written || card?.some((b) => b.type === "diff")) return card;
+    if (!undo?.written || !undo.patch || card?.some((b) => b.type === "diff")) return card;
     // 每页的每个工具项都要查一次：记着，往上翻、再翻回来不再读快照、算 diff（执行完的调用写了什么不会再变）
     const written = (feed.written ??= new Map());
     let block = written.get(toolUseId);
@@ -340,9 +349,8 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         .catch(() => undefined)
         .then((w): CardBlock | undefined => {
           if (!w || w.before?.includes("\0") || w.after?.includes("\0")) return undefined;
-          const lines = diffLines(w.before ?? "", w.after ?? "");
-          const { added, removed } = diffStats(lines);
-          return { type: "diff", path: w.path, added, removed, patch: unifiedPatch(lines) };
+          const { added, removed, patch } = undo.patch!(w.before ?? "", w.after ?? "");
+          return { type: "diff", path: w.path, added, removed, patch };
         });
       written.set(toolUseId, block);
     }
@@ -961,7 +969,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       case "turn/diff": {
         const tab = tabOf(p);
         const turn = str(p, "turn");
-        if (!undo?.changes || !undo.diff) throw new RpcFailure(NOT_FOUND, "turn/diff needs the jade/undo plugin, which is not enabled");
+        if (!undo?.changes || !undo.diff || !undo.patch) throw new RpcFailure(NOT_FOUND, "turn/diff needs the jade/undo plugin, which is not enabled");
         const only = p.path === undefined ? undefined : str(p, "path");
         // 标签页的对话项只认识打开之后的轮次：更早的从日志重新算
         let items = tab.items;
@@ -978,7 +986,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
             files.push({ ...f, binary: true });
             continue;
           }
-          const patch = unifiedPatch(diffLines(d.before ?? "", d.after ?? ""), Infinity);
+          const { patch } = undo.patch(d.before ?? "", d.after ?? "", Infinity);
           files.push(patch.length > MAX_PATCH ? { ...f, tooLarge: true } : { ...f, patch });
         }
         return { files };

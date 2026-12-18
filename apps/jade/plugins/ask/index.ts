@@ -6,7 +6,7 @@
 
 import type { Tool } from "uncarved";
 import { definePlugin, type AskQuestion, type UI } from "@uncarved/jade-api";
-import type { Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+import type { Renderers, ToolRenderer } from "../renderers/types.ts";
 
 export interface Question {
   question: string;

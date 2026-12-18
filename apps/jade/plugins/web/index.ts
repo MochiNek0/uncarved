@@ -7,7 +7,11 @@
 import path from "node:path";
 import { definePlugin, type ScopeContext, type Span, type UI } from "@uncarved/jade-api";
 import os from "node:os";
-import type { Commands, Pdf, Prompts, Renderers, SettingField, Settings } from "@uncarved/jade-api/services";
+import type { Commands } from "../commands/types.ts";
+import type { Pdf } from "../fs/types.ts";
+import type { Prompts } from "../prompts/types.ts";
+import type { Renderers } from "../renderers/types.ts";
+import type { SettingField, Settings } from "../settings/types.ts";
 import { envWithFile, updateEnvFile, type Env } from "./env.ts";
 import { webRenderers } from "./renderers.ts";
 import { parseOrder, parseResults, SEARCH_PROVIDERS, webTools } from "./web.ts";
