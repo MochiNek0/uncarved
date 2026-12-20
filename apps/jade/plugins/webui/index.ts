@@ -198,7 +198,8 @@ export default definePlugin({
           });
 
           if (process.stdout.isTTY) outWrite(`Jade is at ${server.url}\nPress Ctrl+C to stop.\n`);
-          else outWrite(`${JSON.stringify({ url: server.url })}\n`);
+          // previewPort：桌面版的导航守卫只放行这两个端口（HTML 预览的 iframe 在 macOS、Linux 上也过它）
+          else outWrite(`${JSON.stringify({ url: server.url, previewPort: preview.port })}\n`);
           if (open) openBrowser(server.url);
 
           await new Promise<void>((done) => {
@@ -221,6 +222,8 @@ export default definePlugin({
             if (process.platform !== "win32") process.on("SIGHUP", finish);
             // 壳（桌面版）关掉 stdin = 壳没了
             if (!process.stdin.isTTY) {
+              // 启动期间 stdin 就已经关了（壳没了）：不会再有 end
+              if (process.stdin.readableEnded || process.stdin.destroyed) return finish();
               process.stdin.on("end", finish);
               process.stdin.on("error", finish);
               process.stdin.resume();

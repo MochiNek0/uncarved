@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, State, Url};
+use tauri::{AppHandle, Manager, State, Url};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// 发布的下载地址，后面接版本号（同 src/updates.ts 的 REPO、TAG_PREFIX）
@@ -89,9 +89,22 @@ pub fn update_pending(pending: State<'_, Pending>) -> Option<String> {
         .map(|(u, _)| u.version.clone())
 }
 
-/// 装下载好的更新并重启。Windows 上安装包接手、这个进程马上退出；别的系统装好后重启
+/// 装下载好的更新并重启。Windows 上安装包接手、这个进程马上退出；别的系统装好后重启。
+/// 停 jade 最多要等 STOP_GRACE、装包也要时间：不在主线程上做（同步的命令跑在主线程，窗口会卡住）
 #[tauri::command]
-pub fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Result<(), String> {
+pub async fn update_install(app: AppHandle) -> Result<(), String> {
+    let installer = app.clone();
+    tauri::async_runtime::spawn_blocking(move || install_now(&installer))
+        .await
+        .map_err(|e| e.to_string())??;
+    // 重启回到主线程上做
+    let restarter = app.clone();
+    app.run_on_main_thread(move || restarter.restart()).map_err(|e| e.to_string())
+}
+
+/// 停 jade、装更新；装好了返回 Ok，由调用的那边重启（Windows 上 install 自己就退出了，到不了那里）
+fn install_now(app: &AppHandle) -> Result<(), String> {
+    let pending = app.state::<Pending>();
     let (update, bytes) = pending
         .0
         .lock()
@@ -103,21 +116,21 @@ pub fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Result<(),
     // 别的系统装好才停，装不上时 jade 照常在跑
     #[cfg(windows)]
     {
-        crate::stop_jades(&app);
+        crate::stop_jades(app);
     }
     if let Err(e) = update.install(&bytes) {
         // 安装失败别丢掉已经验签的包，用户可以直接重试；Windows 上 jade --web 已被停掉：回到启动页说原因，从那里重新启动
         *pending.0.lock().unwrap() = Some((update, bytes));
         let why = format!("cannot install desktop {version}: {e}");
         #[cfg(windows)]
-        crate::recover_after_failed_update(&app, &why);
+        crate::recover_after_failed_update(app, &why);
         return Err(why);
     }
     #[cfg(not(windows))]
     {
-        crate::stop_jades(&app);
+        crate::stop_jades(app);
     }
-    app.restart()
+    Ok(())
 }
 
 /// 窗口关掉时：下载好了还没装的这时装，装完不重启

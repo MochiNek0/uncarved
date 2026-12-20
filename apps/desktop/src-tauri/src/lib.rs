@@ -2,9 +2,10 @@
 //
 // 这里只管：找 jade、装 jade（启动页：本地的 index.html），起一个 `jade --web`、读到它的网址、给那个端口一份窄的权限
 // （运行时加的 capability，只放行浏览器做不到的那几个命令），然后让窗口打开它。每个工作区的 `jade --desktop` 由 jade --web 起，
-// 文件面板、图片、"用默认程序打开"、终端（node-pty，web.md 4.6）和 HTML 预览（另一个端口的只读服务，4.7）也在 jade 那边。窗口自己的标题栏按钮、选文件夹、拖进来的文件、桌面版的更新、网上图片的缓存还在这里
+// 文件面板、图片、网上图片的缓存、"用默认程序打开"、终端（node-pty，web.md 4.6）和 HTML 预览（另一个端口的只读服务，4.7）也在 jade 那边。
+// 窗口自己的标题栏按钮、选文件夹、拖进来的文件、桌面版的更新还在这里
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -413,35 +414,46 @@ fn log_file(app: &AppHandle) -> Option<fs::File> {
     OpenOptions::new().create(true).append(true).open(dir.join("jade.log")).ok()
 }
 
-/// 起好的 jade --web
+/// 起好的、正在用的那个 jade --web
+#[derive(Clone)]
+struct Running {
+    /// Procs 里的编号：退出监听线程只收拾自己那个（停掉后又起了新的，不能误伤新的）
+    id: u32,
+    /// 它的网址（带令牌）
+    url: String,
+    /// 它的端口和 HTML 预览服务的端口：导航守卫只放行这两个
+    port: u16,
+    preview_port: Option<u16>,
+}
+
 #[derive(Default)]
 struct Web {
-    /// 它的网址（带令牌）；没起、已经退出时 None
-    url: Mutex<Option<String>>,
-    /// 当前活跃的端口（供导航守卫放行）
-    port: Mutex<Option<u16>>,
+    /// 正在用的 jade --web；没起、已经退出、已经让它停下时 None
+    running: Mutex<Option<Running>>,
     /// 启动页的 scheme、host、port（供导航守卫放行）。不比 origin：tauri://localhost 的 origin 是不透明的 "null"，
     /// 和 data:、file: 这些一样，比 origin 会把它们全放过去
     /// 装更新失败时也要回到这里
     launcher: Mutex<Option<tauri::Url>>,
     /// 串行化 start_web，防止并发拉起多个 jade --web
     start_lock: Mutex<()>,
-    /// 是我们让它退出的（关窗口、装更新）：退出后不当成出错，也不再跳回启动页
+    /// 是我们让它退出的（关窗口、装更新）：退出后不当成出错，也不再跳回启动页；这时也不再起新的
     stopping: AtomicBool,
-    /// 加过几份 capability：每份的名字要不一样
-    granted: Mutex<u32>,
+    /// 加过 capability 的端口：加上的收不回来，同一个端口不再加一份
+    granted: Mutex<HashSet<u16>>,
 }
 
 /// 等 jade --web 打印网址最多这么久（第一次启动、杀毒软件扫描时可能慢）
 const WEB_START: Duration = Duration::from_secs(60);
 
-/// jade --web 打印的第一行：{"url": "http://127.0.0.1:<端口>/?token=…"}。别的（旧的 jade 不认 --web，起了终端界面）都不算
-fn web_url(line: &str) -> Option<(String, u16)> {
+/// jade --web 打印的第一行：{"url": "http://127.0.0.1:<端口>/?token=…", "previewPort": <端口>}。
+/// 别的（旧的 jade 不认 --web，起了终端界面）都不算。返回网址、端口、预览服务的端口
+fn web_url(line: &str) -> Option<(String, u16, Option<u16>)> {
     let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
     let url = v.get("url")?.as_str()?;
     let parsed = tauri::Url::parse(url).ok()?;
     (parsed.scheme() == "http" && parsed.host_str() == Some("127.0.0.1")).then_some(())?;
-    Some((url.to_string(), parsed.port()?))
+    let preview = v.get("previewPort").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok()).filter(|p| *p != 0);
+    Some((url.to_string(), parsed.port()?, preview))
 }
 
 /// 网页（127.0.0.1:<端口> 上 jade 给的界面）能调用的命令：浏览器做不到的那几个。
@@ -481,15 +493,15 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 /// jade --web 自己退出时（不是我们让它退出的）窗口回到启动页，带着 ?exited= 和它 stderr 的最后几行
 #[tauri::command]
 async fn web_start(app: AppHandle, webview: tauri::Webview) -> Result<String, String> {
-    if let Some(url) = app.state::<Web>().url.lock().unwrap().clone() {
-        return Ok(url);
+    if let Some(r) = app.state::<Web>().running.lock().unwrap().as_ref() {
+        return Ok(r.url.clone());
     }
     let launcher = webview.url().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let web = app.state::<Web>();
         let _guard = web.start_lock.lock().unwrap();
-        if let Some(url) = web.url.lock().unwrap().clone() {
-            return Ok(url);
+        if let Some(r) = web.running.lock().unwrap().as_ref() {
+            return Ok(r.url.clone());
         }
         start_web(&app, launcher)
     })
@@ -524,7 +536,11 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
     };
     procs.map.lock().unwrap().insert(id, Proc { stdin, child });
     let web = app.state::<Web>();
-    web.stopping.store(false, Ordering::SeqCst);
+    // 先放进表、再看 stopping：stop_jades 先设 stopping 再清表，两边错开时总有一边会停掉它
+    if web.stopping.load(Ordering::SeqCst) {
+        stop(&procs.map, id);
+        return Err("jade desktop is closing".into());
+    }
     *web.launcher.lock().unwrap() = Some(launcher.clone());
 
     // stderr：记进日志，留着最后几行
@@ -550,7 +566,7 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
     let tail_text = |tail: &Arc<Mutex<VecDeque<String>>>| tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
 
     // stdout：持续扫描直到匹配 {"url": ...}（避免插件提前打日志误报"jade 太旧"），之后的照样读完防管道写满
-    let (found_tx, found_rx) = mpsc::channel::<(String, u16)>();
+    let (found_tx, found_rx) = mpsc::channel::<(String, u16, Option<u16>)>();
     let out_tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
     let out_tail_w = out_tail.clone();
     let mut out_log = log_file(app);
@@ -580,8 +596,9 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
                 }
             }
         }
-        drop(pending);
+        // 先等 stderr 读完再告诉启动等着的那边：没等到网址时要看 stderr 里说了什么（旧的 jade 把 "unknown option --web" 打在那里）
         let _ = err_thread.join();
+        drop(pending);
     });
 
     let fail = |why: String| {
@@ -593,33 +610,45 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
         let extra = [o, t].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
         Err(if extra.is_empty() { why } else { format!("{why}\n{extra}") })
     };
-    let (url, port) = match found_rx.recv_timeout(WEB_START) {
+    let (url, port, preview_port) = match found_rx.recv_timeout(WEB_START) {
         Ok(found) => found,
         Err(mpsc::RecvTimeoutError::Timeout) => return fail(format!("jade did not start its window within {} s", WEB_START.as_secs())),
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            let msg = if out_tail.lock().unwrap().is_empty() {
-                "jade exited before it started its window".into()
-            } else {
+            // 旧的 jade（没有 --web）：终端界面说 "unknown option --web"，或者 "…needs a terminal"（都在 stderr）；或者往 stdout 打了别的
+            let err = tail_text(&tail);
+            let too_old = !out_tail.lock().unwrap().is_empty() || err.contains("unknown option --web") || err.contains("needs a terminal");
+            let msg = if too_old {
                 "jade did not start its window: it may be too old for this app (it needs jade --web). Update jade, then try again.".into()
+            } else {
+                "jade exited before it started its window".into()
             };
             return fail(msg);
         }
     };
 
-    let n = {
-        let mut g = web.granted.lock().unwrap();
-        *g += 1;
-        *g
-    };
-    let grant = WEB_PERMISSIONS.iter().fold(
-        tauri::ipc::CapabilityBuilder::new(format!("jade-web-{n}")).remote(format!("http://127.0.0.1:{port}/*")).local(false).window("main"),
-        |c, p| c.permission(*p),
-    );
-    if let Err(e) = app.add_capability(grant) {
-        return fail(format!("cannot let the window use jade --web: {e}"));
+    {
+        let mut granted = web.granted.lock().unwrap();
+        if !granted.contains(&port) {
+            let grant = WEB_PERMISSIONS.iter().fold(
+                tauri::ipc::CapabilityBuilder::new(format!("jade-web-{port}")).remote(format!("http://127.0.0.1:{port}/*")).local(false).window("main"),
+                |c, p| c.permission(*p),
+            );
+            if let Err(e) = app.add_capability(grant) {
+                drop(granted);
+                return fail(format!("cannot let the window use jade --web: {e}"));
+            }
+            granted.insert(port);
+        }
     }
-    *web.port.lock().unwrap() = Some(port);
-    *web.url.lock().unwrap() = Some(url.clone());
+    {
+        // 拿着 running 的锁看 stopping：stop_jades 先设 stopping 再清 running，不会留下一个已经停了的网址
+        let mut running = web.running.lock().unwrap();
+        if web.stopping.load(Ordering::SeqCst) {
+            drop(running);
+            return fail("jade desktop is closing".into());
+        }
+        *running = Some(Running { id, url: url.clone(), port, preview_port });
+    }
 
     // 退出：看进程本身。主动停止（关窗口、装更新）不导航；意外退出时回启动页说原因
     let app = app.clone();
@@ -637,8 +666,14 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
         };
         map.lock().unwrap().remove(&id);
         let web = app.state::<Web>();
-        *web.url.lock().unwrap() = None;
-        *web.port.lock().unwrap() = None;
+        {
+            // 只收拾自己那个：stop_jades 已经清掉（主动停的），或者已经换成新起的了，就什么都不做
+            let mut running = web.running.lock().unwrap();
+            if running.as_ref().map(|r| r.id) != Some(id) {
+                return;
+            }
+            *running = None;
+        }
         if web.stopping.load(Ordering::SeqCst) {
             return;
         }
@@ -658,6 +693,8 @@ fn back_to_launcher(app: &AppHandle, launcher: &tauri::Url, why: &str) {
     let mut back = launcher.clone();
     back.query_pairs_mut().clear().append_pair("exited", truncate_utf8(why, 3000));
     if let Some(w) = app.get_webview_window("main") {
+        // 电脑操作中途 jade --web 退出时，页面来不及把截图排除关掉；回启动页时复位，用户的偏好由下次进入的页面重新设置
+        let _ = w.set_content_protected(false);
         let _ = w.navigate(back);
     }
 }
@@ -824,8 +861,16 @@ fn initial_folder() -> Option<String> {
     };
     let resolved = fs::canonicalize(&abs).unwrap_or(abs);
     // Windows 上 fs::canonicalize 带 \\?\ 前缀，去掉以便传给 Node / 前端显示
-    let s = resolved.to_string_lossy().into_owned();
-    Some(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
+    Some(strip_verbatim(&resolved.to_string_lossy()))
+}
+
+/// \\?\C:\a → C:\a，\\?\UNC\server\share → \\server\share
+fn strip_verbatim(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(s).to_string()
+    }
 }
 
 /// 桌面版的发布页：更新提示的"下载"只打开这下面的网址（src/updates.ts 的 RELEASES_PAGE）
@@ -915,20 +960,25 @@ pub fn run() {
     });
     let nav_guard = tauri::plugin::Builder::<tauri::Wry, ()>::new("nav-guard")
         .on_navigation(|webview, url| {
-            // 放行启动页（tauri://localhost / http://tauri.localhost / 开发时的 localhost:1420）和本机回环上的 http 页面。
-            // macOS、Linux 上 wry 对 iframe 的跳转也调这里（不分主框架），HTML 预览在另一个端口上，所以不能只认 jade --web 的端口；
-            // 别的本机端口拿不到 IPC：capability 只给 jade --web 那个端口
+            // 放行启动页（tauri://localhost / http://tauri.localhost / 开发时的 localhost:1420）和正在用的 jade --web 的两个端口：
+            // 它自己的，和 HTML 预览服务的（macOS、Linux 上 wry 对 iframe 的跳转也调这里，不分主框架）。
+            // 别的本机端口不放：窗口是无边框的，跳到别的页面就没有关闭按钮了
             let web = webview.app_handle().state::<Web>();
-            if url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost")) {
-                return true;
+            if url.scheme() == "http" && url.host_str() == Some("127.0.0.1") {
+                if let (Some(port), Some(r)) = (url.port(), web.running.lock().unwrap().as_ref()) {
+                    if port == r.port || Some(port) == r.preview_port {
+                        return true;
+                    }
+                }
             }
             if web.launcher.lock().unwrap().as_ref().map(url_key) == Some(url_key(url)) {
                 return true;
             }
-            // 启动页首次加载前 launcher 尚未写入：只允许启动页自己的网址（tauri://localhost、http://tauri.localhost；开发时的 localhost:1420 已由上面的回环规则放行）
+            // 启动页首次加载前 launcher 尚未写入：只允许启动页自己的网址（tauri://localhost、http://tauri.localhost；开发时的 localhost:1420）
             (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
                 || url.scheme() == "about"
                 || (url.scheme() == "http" && url.host_str() == Some("tauri.localhost"))
+                || (cfg!(debug_assertions) && url.scheme() == "http" && url.host_str() == Some("localhost") && url.port() == Some(1420))
         })
         .build();
     let app = tauri::Builder::default()
@@ -969,8 +1019,11 @@ pub fn run() {
 
 /// 让每个 jade 关好它的会话（关掉 stdin），直接轮询 try_wait 回收，最多等 STOP_GRACE
 fn stop_jades(app: &AppHandle) {
-    // 是我们让它退出的：退出后不再跳回启动页
-    app.state::<Web>().stopping.store(true, Ordering::SeqCst);
+    // 是我们让它退出的：退出后不再跳回启动页，也不再起新的（start_web 看 stopping）。
+    // 马上清掉 running：web_start 不会再给出已经停了的网址，退出监听线程看到不是自己的就不跳回启动页、不动新起的
+    let web = app.state::<Web>();
+    web.stopping.store(true, Ordering::SeqCst);
+    *web.running.lock().unwrap() = None;
     let procs = app.state::<Procs>();
     {
         let mut map = procs.map.lock().unwrap();
@@ -991,9 +1044,10 @@ fn stop_jades(app: &AppHandle) {
         thread::sleep(Duration::from_millis(100));
     }
     let leftovers: Vec<Proc> = procs.map.lock().unwrap().drain().map(|(_, p)| p).collect();
+    // 等它真的退出（放掉文件句柄）再返回：Windows 上接着就要起安装包覆盖文件
     for mut p in leftovers {
         kill(&mut p.child);
-        let _ = p.child.try_wait();
+        let _ = p.child.wait();
     }
 }
 
@@ -1167,6 +1221,23 @@ mod tests {
         assert!(child.wait().unwrap().success());
         let firsts: Vec<&str> = out.lines().filter(|l| !l.is_empty()).map(|l| l.split(' ').next().unwrap()).collect();
         assert_eq!(firsts, (0..n).map(|i| i.to_string()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_web_line_gives_the_url_and_both_ports() {
+        let line = r#"{"url":"http://127.0.0.1:4747/?token=ab","previewPort":5151}"#;
+        assert_eq!(web_url(line), Some(("http://127.0.0.1:4747/?token=ab".into(), 4747, Some(5151))));
+        assert_eq!(web_url(r#"{"url":"http://127.0.0.1:4747/"}"#).map(|f| f.2), Some(None));
+        assert_eq!(web_url(r#"{"url":"http://127.0.0.1:4747/","previewPort":70000}"#).map(|f| f.2), Some(None));
+        assert_eq!(web_url(r#"{"url":"http://example.com:4747/"}"#), None);
+        assert_eq!(web_url("jade is starting"), None);
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_removed() {
+        assert_eq!(strip_verbatim(r"\\?\C:\Users\a"), r"C:\Users\a");
+        assert_eq!(strip_verbatim(r"\\?\UNC\server\share\x"), r"\\server\share\x");
+        assert_eq!(strip_verbatim("/home/a"), "/home/a");
     }
 
     #[test]

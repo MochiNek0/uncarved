@@ -46,12 +46,14 @@ const m = messages(
     failed: "jade could not start the window.",
     again: "Start again",
     update: "Update jade",
+    installedNotFound: "npm says jade is installed, but it is still not found. Check that npm's global folder is on PATH, then Check again.",
   },
   {
     exited: "jade 停了。",
     failed: "jade 没能把窗口起来。",
     again: "重新启动",
     update: "更新 jade",
+    installedNotFound: "npm 说装好了，但还是找不到 jade。看看 npm 的全局目录在不在 PATH 里，然后点“重新检查”。",
   },
 );
 
@@ -78,14 +80,15 @@ function Launcher() {
   const [st, setSt] = createStore<{ setup?: SetupState; error?: string; exited?: boolean }>({});
   const [busy, setBusy] = createSignal(false);
 
-  /** 找 jade，找到了就起 jade --web、打开它 */
-  async function start(refresh: boolean) {
+  /** 找 jade，找到了就起 jade --web、打开它。justInstalled：刚装完还找不到时在日志里说一句 */
+  async function start(refresh: boolean, justInstalled = false) {
     if (busy()) return;
     setBusy(true);
     try {
       const found = await tauriSetup.status(refresh).catch(() => undefined);
       if (found && !found.jade) {
-        setSt({ error: undefined, setup: { phase: "missing", ...(found.node ? { node: found.node } : {}), npm: !!found.npm, log: st.setup?.log ?? [] } });
+        const log = st.setup?.log ?? [];
+        setSt({ error: undefined, setup: { phase: "missing", ...(found.node ? { node: found.node } : {}), npm: !!found.npm, log: justInstalled ? [...log, m().installedNotFound] : log } });
         hideSplash();
         return;
       }
@@ -105,9 +108,21 @@ function Launcher() {
     await start(true);
   }
 
+  /** 正在装：下面先 await 了一次 jade_status 才把 phase 设成 installing，连点两下不能起两个 npm */
+  let installing = false;
+
   /** npm install -g @uncarved/jade：没装时是装，装了旧的时是更新 */
   async function installJade() {
-    if (st.setup?.phase === "installing") return;
+    if (installing || st.setup?.phase === "installing") return;
+    installing = true;
+    try {
+      await install();
+    } finally {
+      installing = false;
+    }
+  }
+
+  async function install() {
     const found = await tauriSetup.status(false).catch(() => undefined);
     setSt({ error: undefined, setup: { phase: "installing", ...(found?.node ? { node: found.node } : {}), npm: !!found?.npm, log: [] } });
     let code: number | null;
@@ -124,7 +139,7 @@ function Launcher() {
       setSt("setup", "phase", "failed");
       return;
     }
-    await start(true);
+    await start(true, true);
   }
 
   onMount(() => {
