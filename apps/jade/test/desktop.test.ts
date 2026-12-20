@@ -135,7 +135,7 @@ async function desktop(script: Step[], childScript: Step[] = [], config?: Record
 
 /** 握手，开一个会话 */
 async function opened(d: Awaited<ReturnType<typeof desktop>>) {
-  await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
+  await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
   const { session } = await d.call("session/open");
   return session as string;
 }
@@ -144,8 +144,8 @@ describe("jade --desktop", () => {
   test("requests before initialize are refused; initialize describes this jade", async () => {
     const d = await desktop([]);
     expect(await d.call("session/list")).toEqual({ error: { code: -32002, message: "send initialize first" } });
-    const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
-    expect(info).toMatchObject({ protocol: 1, cwd: d.cwd, home: d.home, model: { kind: "scripted", model: "s1", contextWindow: 1000 }, services: { sessions: true, steer: true, withdraw: true, undo: true, rename: true, update: true } });
+    const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
+    expect(info).toMatchObject({ protocol: 2, cwd: d.cwd, home: d.home, model: { kind: "scripted", model: "s1", contextWindow: 1000 }, services: { sessions: true, steer: true, withdraw: true, undo: true, rename: true, update: true } });
     expect(typeof info.jade).toBe("string");
     // 仓库里运行的 dev 版不能自动安装；手动安装和启动时的自动检查经 jade/update 的 updates@1 走同一份核心服务
     const callUpdate = (method: string, args: unknown[] = []) => d.call("plugin/call", { plugin: "jade/update", service: "updates@1", method, args });
@@ -186,10 +186,10 @@ describe("jade --desktop", () => {
 
   test("a request sent just before stdin closes is still answered before jade exits", async () => {
     const d = await desktop([]);
-    d.write({ id: 1, method: "initialize", params: { protocol: 1 } });
+    d.write({ id: 1, method: "initialize", params: { protocol: 2 } });
     d.end();
     expect(await d.exited).toBe(0);
-    expect(d.got.find((m) => m.id === 1)).toMatchObject({ result: { protocol: 1 } });
+    expect(d.got.find((m) => m.id === 1)).toMatchObject({ result: { protocol: 2 } });
   }, 60_000);
 
   test("a message runs through: busy while it works, then the user's message, the reply and the end of the turn", async () => {
@@ -447,7 +447,7 @@ describe("jade --desktop", () => {
 
   test("the permission mode and the model can be read and changed via plugin/call; changes are notified", async () => {
     const d = await desktop([]);
-    const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
+    const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
     expect(info).toMatchObject({ mode: "ask", services: { modes: true }, providers: { "modes@1": "jade/modes", "models@1": "test/fake-model" } });
     // 旧的 mode/*、model/* 已从协议删掉
     expect(await d.call("mode/list")).toMatchObject({ error: { code: -32601 } });
@@ -643,7 +643,7 @@ describe("jade --desktop", () => {
 
   test("settings@1 via plugin/call gives every plugin's state and changes registered settings; old plugins/* methods are removed", async () => {
     const d = await desktop([]);
-    const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
+    const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
     expect(info.services).toMatchObject({ activity: true, plugins: true });
     // 旧的 plugins/* 已从协议删掉
     expect(await d.call("plugins/list")).toMatchObject({ error: { code: -32601 } });
@@ -679,7 +679,7 @@ describe("jade --desktop", () => {
 
   test("plugin/call invokes a plugin's own service through the membrane (schedule@1), and refuses other plugins' or core services", async () => {
     const d = await desktop([]);
-    const info = await d.call("initialize", { protocol: 1, client: { name: "test", version: "0" } });
+    const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
     expect(info.services.pluginCall).toBe(true);
     expect(info.services.schedule).toBeUndefined();
     // 旧的 schedule/* 已从协议删掉

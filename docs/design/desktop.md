@@ -49,10 +49,10 @@
 
 ```jsonc
 // → initialize
-{ "protocol": 1, "client": { "name": "jade-desktop", "version": "0.1.0" }, "features": ["ui/ask"] }  // features：外壳认识的可选请求（第 7 节），旧外壳不发
+{ "protocol": 2, "client": { "name": "jade-desktop", "version": "0.1.0" }, "features": ["ui/ask"] }  // features：外壳认识的可选请求（第 7 节），旧外壳不发
 // ← 结果
 {
-  "protocol": 1,                       // jade 这一侧用的版本；外壳不支持时自己退出并提示升级
+  "protocol": 2,                       // jade 这一侧用的版本；外壳不支持时自己退出并提示升级（2：删掉了 update/*、plugins/*、model/*、mode/*、schedule/*，改走 plugin/call）
   "jade": "0.7.0",
   "cwd": "D:\\work\\proj", "home": "C:\\Users\\me\\.jade",
   "branch": "main",                    // 不在仓库里没有

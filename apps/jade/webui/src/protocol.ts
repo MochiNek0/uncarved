@@ -110,4 +110,4 @@ export interface StepDetails {
 }
 
 /** 外壳支持的协议版本 */
-export const PROTOCOL = 1;
+export const PROTOCOL = 2;

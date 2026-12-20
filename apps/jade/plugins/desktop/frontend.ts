@@ -27,7 +27,8 @@ import { type UsageInfo, UsageMeter } from "./usage.ts";
 import type { Children } from "./children.ts";
 import type { DesktopUI } from "./ui.ts";
 
-export const PROTOCOL = 1;
+/** 2：模型、权限模式、插件、更新、定时任务的请求搬进各插件（走 plugin/call），旧外壳（<= 0.1.8）握手时就提示更新 */
+export const PROTOCOL = 2;
 
 /** 错误码（desktop.md 第 8 节） */
 export const NOT_FOUND = -32601;

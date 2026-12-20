@@ -160,7 +160,7 @@ test("a message runs through the window's state: the approval is a dialog, the w
   const ws = keyOf(cwd);
   const w = () => app.state.workspaces[ws]!;
   expect(w().process).toBe("ready");
-  expect(w().info).toMatchObject({ protocol: 1, cwd, services: { undo: true } });
+  expect(w().info).toMatchObject({ protocol: PROTOCOL, cwd, services: { undo: true } });
   expect(w().model?.model).toBe("s1");
 
   // 没有会话时发消息：先开一个
