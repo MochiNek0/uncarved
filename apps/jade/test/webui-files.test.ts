@@ -89,6 +89,20 @@ describe("server hardening", () => {
     expect(sh).toContain("ipc: http://ipc.localhost https://api.github.com");
   });
 
+  test("the page carries the theme jade --web has saved, and nothing that could break out of the attribute", async () => {
+    const ui = await dir();
+    await writeFile(path.join(ui, "web.html"), '<!doctype html>\n<html lang="en"><head></head></html>');
+    let theme: unknown = "dark";
+    const server = await startWebServer({ ui, port: 0, api: fileApi, jade: { command: process.execPath, args: [] }, pageTheme: async () => theme });
+    servers.push(server);
+    const page = async () => (await fetch(`${authed(server).base}/`)).text();
+    expect(await page()).toContain('<html data-saved-theme="dark" lang="en">');
+    theme = 'dark" onload="x';
+    expect(await page()).toContain('<html lang="en">');
+    theme = undefined;
+    expect(await page()).toContain('<html lang="en">');
+  });
+
   test("binary /api results carry a sandbox CSP", async () => {
     const ui = await dir();
     const server = await startWebServer({ ui, port: 0, api: { pic: () => ({ bytes: new TextEncoder().encode("<svg/>"), mediaType: "image/svg+xml" }) }, jade: { command: process.execPath, args: [] } });

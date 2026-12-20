@@ -113,6 +113,11 @@ export interface WebServerOptions {
   prewarmIdleMs?: number;
   /** 终端 WebSocket 断开后保留 PTY 等待重连的时长（毫秒，默认 60s） */
   termDetachMs?: number;
+  /**
+   * 记着的主题（web.json 里 prefs 的 theme）：给页面时写在 <html data-saved-theme> 上，theme.js 和 prefs.ts 先照它，
+   * 不照这个 origin 的 localStorage（换了端口就是空的，别的窗口改过就是旧的），启动画面的底色不会先错再变
+   */
+  pageTheme?: () => Promise<unknown>;
   /** 测试用：替换终端启动实现 */
   openTerminal?: typeof openTerminal;
   port: number;
@@ -190,6 +195,9 @@ function securityHeaders(res: ServerResponse, port: number, shell: boolean, prev
     ].join("; "),
   );
 }
+
+/** 写进 data-saved-theme 的主题名：system、light、dark 或插件的主题 id，不会带引号、尖括号 */
+const SAVED_THEME_RE = /^[\w./-]{1,64}$/;
 
 function send(res: ServerResponse, status: number, body: string | Buffer, type = "text/plain; charset=utf-8", extra?: Record<string, string>): void {
   res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store", ...extra });
@@ -738,6 +746,14 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     if (!realFull || !isWithin(realUiRoot, realFull)) return send(res, 404, "not found");
     const ext = path.extname(realFull).toLowerCase();
     const normRel = path.relative(realUiRoot, realFull).replaceAll("\\", "/");
+    if (normRel === "web.html" && o.pageTheme) {
+      const theme = await o.pageTheme().catch(() => undefined);
+      if (typeof theme === "string" && SAVED_THEME_RE.test(theme)) {
+        const html = await readFile(realFull, "utf8").catch(() => undefined);
+        if (html === undefined) return send(res, 404, "not found");
+        return send(res, 200, html.replace(/<html\b/i, `<html data-saved-theme="${theme}"`), "text/html; charset=utf-8");
+      }
+    }
     return sendAsset(
       req,
       res,

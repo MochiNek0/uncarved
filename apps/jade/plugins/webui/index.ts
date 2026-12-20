@@ -42,31 +42,61 @@ const version = (() => {
   }
 })();
 
-/** 用户加过的文件夹：记在 $JADE_HOME/state/web.json，浏览器和桌面版看到同一份（端口会变，浏览器的 localStorage 按 origin 分） */
-function folderStore(home: string) {
+/** 窗口的设置一次最多交这么多（prefs.ts 的 jade.prefs 只有十来项） */
+const PREFS_MAX_CHARS = 64 * 1024;
+
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * 用户加过的文件夹和窗口的设置（prefs.ts 的 jade.prefs）：记在 $JADE_HOME/state/web.json，浏览器和桌面版看到同一份
+ * （端口会变，浏览器的 localStorage 按 origin 分，换了端口就是另一份）
+ */
+export function webState(home: string) {
   const file = path.join(home, "state", "web.json");
-  const read = async (): Promise<string[]> => {
+  const load = async (): Promise<Record<string, unknown>> => {
     try {
-      const data = JSON.parse(await readFile(file, "utf8")) as { folders?: unknown };
-      return Array.isArray(data.folders) ? data.folders.filter((f): f is string => typeof f === "string") : [];
+      const data = JSON.parse(await readFile(file, "utf8")) as unknown;
+      return isRecord(data) ? data : {};
     } catch {
-      return [];
+      return {};
     }
   };
   let writing = Promise.resolve();
-  const write = (folders: string[]) => {
+  /** 读、改、写排成一队：文件夹和设置各改各的，不互相盖掉 */
+  const update = (change: (data: Record<string, unknown>) => void) => {
     const next = writing
       .catch(() => {})
       .then(async () => {
+        const data = await load();
+        change(data);
         await mkdir(path.dirname(file), { recursive: true });
         const tmp = `${file}.${process.pid}.tmp`;
-        await writeFile(tmp, `${JSON.stringify({ folders }, null, 2)}\n`);
+        await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`);
         await rename(tmp, file);
       });
     writing = next.catch(() => {});
     return next;
   };
-  return { read, write };
+  return {
+    async folders(): Promise<string[]> {
+      const { folders } = await load();
+      return Array.isArray(folders) ? folders.filter((f): f is string => typeof f === "string") : [];
+    },
+    setFolders: (folders: string[]) =>
+      update((data) => {
+        data.folders = folders;
+      }),
+    /** 记过的设置；从来没记过是 null（界面这时把自己 localStorage 里的交上来） */
+    async prefs(): Promise<Record<string, unknown> | null> {
+      const { prefs } = await load();
+      return isRecord(prefs) ? prefs : null;
+    },
+    /** 只改交上来的几项：别的窗口同时改了别的项，不被这一份旧的盖掉 */
+    patchPrefs: (patch: Record<string, unknown>) =>
+      update((data) => {
+        data.prefs = { ...(isRecord(data.prefs) ? data.prefs : {}), ...patch };
+      }),
+  };
 }
 
 /** 起 jade --desktop 用的参数：原进程是 --safe 起的（安全模式）时，子进程也带 --safe，不加载用户层、项目层插件 */
@@ -84,7 +114,7 @@ function openBrowser(url: string): void {
 export default definePlugin({
   process(ctx) {
     ctx.provide("ui@1", ui);
-    const folders = folderStore(ctx.home);
+    const state = webState(ctx.home);
     const frontend: Frontend = {
       async run({ argv, signal, safe }) {
         if (argv.includes("-h") || argv.includes("--help")) {
@@ -170,6 +200,7 @@ export default definePlugin({
             port,
             shell,
             previewPort: preview.port,
+            pageTheme: async () => (await state.prefs())?.theme,
             ...(folder ? { prewarm: folder } : {}),
             plugins,
             jade: { command: process.execPath, args: childJadeArgs(entry, safe === true) },
@@ -185,10 +216,16 @@ export default definePlugin({
                 return fetchRemoteImage(p.url, { cacheDir: remoteImageCacheDir });
               },
               info: () => ({ home: homedir(), folder: folder ?? null, version: version ?? null }),
-              folders: () => folders.read(),
+              folders: () => state.folders(),
               setFolders: async (p) => {
                 if (!Array.isArray(p.folders) || !p.folders.every((f) => typeof f === "string")) throw new Error("folders must be a list of paths");
-                await folders.write(p.folders);
+                await state.setFolders(p.folders);
+              },
+              prefs: () => state.prefs(),
+              setPrefs: async (p) => {
+                if (!isRecord(p.prefs)) throw new Error("prefs must be an object");
+                if (JSON.stringify(p.prefs).length > PREFS_MAX_CHARS) throw new Error("prefs are too large");
+                await state.patchPrefs(p.prefs);
               },
               image: (p) => {
                 if (typeof p.path !== "string") throw new Error("path must be a string");
