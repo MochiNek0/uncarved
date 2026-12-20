@@ -173,6 +173,11 @@ export function openTerminal(opts: { cwd: string; shell: string; cols: number; r
     return { ok: false, error: `cannot start ${sh.program}: ${e instanceof Error ? e.message : String(e)}` };
   }
   let exited = false;
+  /**
+   * 已经 close() 了：之后的写、改大小、再 close 都不再交给 node-pty。Windows 上对已经结束的 ConPTY 再 resize、kill，
+   * node 会直接以非 0 退出（没有异常可接），而 close 之后、onExit 之前还会有输出进来，调用方可能照常再调
+   */
+  let closed = false;
   let dataSub: { dispose(): void } | undefined;
   let exitSub: { dispose(): void } | undefined;
   // Unix 上 node-pty 已经按 utf8 解成字符串；Windows 上给的是 Buffer，按 utf8 流式解码（一个汉字可能拆在两次读里）
@@ -195,31 +200,32 @@ export function openTerminal(opts: { cwd: string; shell: string; cols: number; r
     ok: true,
     term: {
       write(data) {
-        if (exited) return;
+        if (exited || closed) return;
         try {
           child.write(data);
         } catch {}
       },
       resize(cols, rows) {
-        if (exited) return;
+        if (exited || closed) return;
         try {
           child.resize(clampCols(cols), clampRows(rows));
         } catch {}
       },
       pause() {
-        if (exited) return;
+        if (exited || closed) return;
         try {
           child.pause();
         } catch {}
       },
       resume() {
-        if (exited) return;
+        if (exited || closed) return;
         try {
           child.resume();
         } catch {}
       },
       close() {
-        if (exited) return;
+        if (exited || closed) return;
+        closed = true;
         try {
           child.kill();
         } catch {}
