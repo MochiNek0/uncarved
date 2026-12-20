@@ -5,6 +5,7 @@
 // - 只读。会执行代码的文件"打开"时只在文件夹里选中它
 
 import { spawn } from "node:child_process";
+import { constants } from "node:fs";
 import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
@@ -26,15 +27,24 @@ const within = (root: string, full: string) => {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 };
 
-/** 拒绝 Windows UNC 路径（\\server\share、//server/share，会触发出站 SMB/NTLMv2 认证）与设备路径（\\?\、\\.\） */
-export const isUnsafeHostPath = (p: string): boolean => p.includes("\0") || /^[\\/]{2}/.test(p);
-
 /** Windows NTFS Alternate Data Stream（驱动器前缀 C: 之后再出现冒号） */
 const hasNtfsAds = (p: string): boolean => process.platform === "win32" && p.replace(/^[a-z]:/i, "").includes(":");
 
+/**
+ * 拒绝 Windows UNC 路径（\\server\share、//server/share，会触发出站 SMB/NTLMv2 认证）、设备路径（\\?\、\\.\）
+ * 与 NTFS ADS（file.txt:stream）
+ */
+export const isUnsafeHostPath = (p: string): boolean => p.includes("\0") || /^[\\/]{2}/.test(p) || hasNtfsAds(p);
+
+/**
+ * 打开要读的文件：POSIX 上带 O_NONBLOCK，FIFO 没有写端时 open 也立即返回（随后 fstat 发现不是普通文件就拒绝），
+ * 不会卡住；普通文件不受 O_NONBLOCK 影响。Windows 没有 FIFO 这回事，照旧 "r"
+ */
+const READ_FLAGS = process.platform === "win32" ? "r" : constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOCTTY ?? 0);
+
 /** 仅允许读取普通文件，且严格按上限分块读（防 FIFO 阻塞、/dev/zero OOM 与 stat→readFile TOCTOU） */
 async function readBounded(full: string, maxBytes: number, label: string): Promise<{ bytes?: Buffer; tooLarge?: true }> {
-  const fh = await open(full, "r").catch((e) => {
+  const fh = await open(full, READ_FLAGS).catch((e) => {
     throw new Error(`cannot read ${label}: ${errMsg(e)}`);
   });
   try {
@@ -320,12 +330,12 @@ const RUNS_CODE = new Set(
 
 /** 只在文件夹里选中、不打开它：会执行代码的、带执行权限的、符号链接、NTFS ADS，和不在工作区里的 */
 export async function revealOnly(cwd: string, full: string): Promise<boolean> {
-  if (isUnsafeHostPath(cwd) || isUnsafeHostPath(full) || hasNtfsAds(full)) return true;
+  if (isUnsafeHostPath(cwd) || isUnsafeHostPath(full)) return true;
   if (RUNS_CODE.has(path.extname(full).slice(1).toLowerCase())) return true;
   const isLink = await lstat(full).then((s) => s.isSymbolicLink(), () => true);
   if (isLink) return true;
   const [root, file] = await Promise.all([realpath(cwd).catch(() => undefined), realpath(full).catch(() => undefined)]);
-  if (!root || !file || !within(root, file) || hasNtfsAds(file)) return true;
+  if (!root || !file || !within(root, file) || isUnsafeHostPath(file)) return true;
   if (RUNS_CODE.has(path.extname(file).slice(1).toLowerCase())) return true;
   if (process.platform === "win32") return false;
   return stat(file).then((s) => s.isFile() && (s.mode & 0o111) !== 0, () => false);

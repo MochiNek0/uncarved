@@ -200,11 +200,12 @@ function MarkdownPreview(props: { host: PanelHost; cwd: string; path: string; te
     tpl.innerHTML = renderMarkdownFile(props.text);
     sanitize(tpl.content);
     for (const img of tpl.content.querySelectorAll("img")) {
-      const src = img.getAttribute("src") ?? "";
+      const src = (img.getAttribute("src") ?? "").trim();
       const rel = resolveRel(props.path, src);
       if (rel !== undefined) img.dataset.rel = rel;
       else if (/^https?:\/\//i.test(src)) img.dataset.remote = src;
-      else continue;
+      // 内嵌的图片照常显示；别的（认不出的写法）不让浏览器自己去加载
+      else if (/^data:image\//i.test(src)) continue;
       img.removeAttribute("src");
     }
     return tpl.innerHTML;

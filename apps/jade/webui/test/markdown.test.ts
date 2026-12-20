@@ -75,6 +75,13 @@ test("sanitize 留下的属性：白名单里的；href、src 只要安全的网
   expect(keepAttr("src", "data:image/png;base64,AAAA")).toBe(true);
   expect(keepAttr("src", "data:image/svg+xml,<svg onload=x>")).toBe(false);
   expect(keepAttr("src", "file:///C:/secret.png")).toBe(false);
+  // 省了协议的网上地址（会绕过 remoteImage 直接加载）、网址里夹制表符、换行的
+  expect(keepAttr("src", "//evil.example/x.png")).toBe(false);
+  expect(keepAttr("src", " \\\\evil.example/x.png")).toBe(false);
+  expect(keepAttr("src", "/\t/evil.example/x.png")).toBe(false);
+  expect(keepAttr("href", "//evil.example/")).toBe(false);
+  expect(keepAttr("href", "java\tscript:alert(1)")).toBe(false);
+  expect(keepAttr("src", "/logo.png")).toBe(true);
 });
 
 const SAMPLE = [

@@ -1,7 +1,7 @@
 // 终端：jade --web 的进程里用 node-pty 起伪终端（Windows 上是 ConPTY），经 /ws/term 接到界面现有的终端接口（web.md 4.6）。
 // 照 dsh 的做法：node-pty 放在 optionalDependencies 里、按需加载；装不上时 shells() 返回空，界面不显示"新建终端"，别的照常。
 
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -23,7 +23,8 @@ interface PtyProcess {
   onExit(cb: (e: { exitCode: number; signal?: number }) => void): { dispose(): void };
   write(data: string): void;
   resize(cols: number, rows: number): void;
-  kill(): void;
+  /** Unix 上默认 SIGHUP；Windows 上不认信号（传了会抛错） */
+  kill(signal?: string): void;
   pause(): void;
   resume(): void;
 }
@@ -52,18 +53,34 @@ function loadPty(): PtyModule | null {
   return ptyModule;
 }
 
-const pathDirs = (): string[] => (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter).filter(Boolean);
+/** PATH 里的目录；Windows 上一项可能整个加了引号（"C:\Program Files\x"），去掉 */
+const pathDirs = (): string[] =>
+  (process.env.PATH ?? process.env.Path ?? "")
+    .split(path.delimiter)
+    .map((d) => (process.platform === "win32" ? d.trim().replace(/^"(.*)"$/, "$1") : d))
+    .filter(Boolean);
 
-/** 在 PATH 里找一个程序（Windows 上按 PATHEXT 补扩展名；带路径分隔符时只检查那个文件） */
+const isFile = (p: string): boolean => {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+
+/** 在 PATH 里找一个程序（Windows 上按 PATHEXT 补扩展名，名字本来带着其中一个扩展名时先试原名；带路径分隔符时只检查那个文件） */
 function findExe(name: string, dirs = pathDirs()): string | undefined {
-  if (path.isAbsolute(name) || name.includes("/") || name.includes("\\")) return existsSync(name) ? name : undefined;
-  const exts = process.platform === "win32" ? ["", ...(process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)] : [""];
-  const lower = name.toLowerCase();
-  const list = process.platform === "win32" && exts.some((e) => e && lower.endsWith(e.toLowerCase())) ? ["", ...exts] : exts;
+  if (path.isAbsolute(name) || name.includes("/") || name.includes("\\")) return isFile(name) ? name : undefined;
+  let list = [""];
+  if (process.platform === "win32") {
+    const exts = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean);
+    const lower = name.toLowerCase();
+    list = exts.some((e) => lower.endsWith(e.toLowerCase())) ? ["", ...exts] : exts;
+  }
   for (const dir of dirs) {
     for (const ext of list) {
       const candidate = path.join(dir, `${name}${ext}`);
-      if (existsSync(candidate)) return candidate;
+      if (isFile(candidate)) return candidate;
     }
   }
   return undefined;
@@ -129,6 +146,9 @@ export interface TerminalHandle {
 }
 
 export type OpenedTerminal = { ok: true; term: TerminalHandle } | { ok: false; error: string };
+
+/** close() 之后这么久 shell 还没退出（忽略了 SIGHUP）就 SIGKILL */
+const KILL_MS = 3000;
 
 /** 终端大小：至少 10×2（太小 xterm 会出问题），封个上限，免得异常请求把 pty 撑爆 */
 const clampCols = (n: number): number => Math.max(10, Math.min(1000, Math.floor(Number.isFinite(n) ? n : 80)));
@@ -203,6 +223,15 @@ export function openTerminal(opts: { cwd: string; shell: string; cols: number; r
         try {
           child.kill();
         } catch {}
+        // Windows 上 kill 是直接结束 ConPTY 里的进程，没有信号可升级
+        if (process.platform === "win32") return;
+        const timer = setTimeout(() => {
+          if (exited) return;
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+        }, KILL_MS);
+        timer.unref?.();
       },
     },
   };

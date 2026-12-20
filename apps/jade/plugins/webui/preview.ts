@@ -6,13 +6,14 @@
 // - 工作区 id 随机（每次启动、每个文件夹各一个），运行脚本的页面猜不到别的工作区的网址；
 // - 只给登记过的工作区里的文件（解开链接后也要在里面，同 files.ts 的 inside），.git 下的不给；只读，只认 GET、HEAD；单个文件最大 50 MB；
 // - 两种模式看 ?mode=run：static（默认）CSP 只许这个服务上的样式、图片、字体，脚本不跑；
-//   run 时页面带运行脚本的 iframe（sandbox="allow-scripts"，没有 allow-same-origin），网上的资源照常加载，
+//   run 时页面带运行脚本的 iframe（sandbox="allow-scripts"，没有 allow-same-origin），网上（https）的资源照常加载，
 //   能 fetch 同一个工作区里的文件（同本地起个静态服务器看）。两种都不许连 Tauri 的 ipc、不许嵌窗口自己、不许提交表单。
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { readFile, stat } from "node:fs/promises";
-import { randomBytes } from "node:crypto";
+import { open, realpath, stat } from "node:fs/promises";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { AddressInfo } from "node:net";
+import path from "node:path";
 import { inside } from "./files.ts";
 
 /** 一个文件最大 50 MB */
@@ -50,30 +51,45 @@ const MIME: Record<string, string> = {
   webm: "video/webm",
 };
 
-const mimeOf = (file: string): string => MIME[file.split(".").pop()?.toLowerCase() ?? ""] ?? "application/octet-stream";
+const mimeOf = (file: string): string => MIME[path.extname(file).slice(1).toLowerCase()] ?? "application/octet-stream";
+
+/**
+ * 路径里有没有 .git 这一段。Windows 上文件名不分大小写、末尾的点和空格会被去掉、"名字:流" 是同一个文件的数据流，
+ * 所以 .GIT、".git."、".git "、".git::$INDEX_ALLOCATION" 都是 .git；macOS 默认也不分大小写
+ */
+export function hasGitSegment(p: string): boolean {
+  return p.split(/[\\/]/).some((seg) => seg.toLowerCase().replace(/:.*$/, "").replace(/[. ]+$/, "") === ".git");
+}
 
 /** 页面的 CSP：不许连 Tauri 的 ipc（connect-src 里没有它）、不许嵌窗口自己（frame-src）、不许提交表单 */
 export function previewCsp(port: number, run: boolean): string {
   const me = `http://127.0.0.1:${port}`;
+  // run 时网上的资源只认 https（不写 *：不然 <img>、<script> 能打到本机别的端口上的服务）
   return run
-    ? `default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src https: wss: data: blob: ${me}; frame-src https: ${me}; form-action 'none'`
+    ? `default-src https: data: blob: ${me} 'unsafe-inline' 'unsafe-eval'; connect-src https: wss: data: blob: ${me}; frame-src https: ${me}; form-action 'none'`
     : `default-src 'none'; style-src ${me} 'unsafe-inline'; img-src ${me} data: blob:; font-src ${me} data:; media-src ${me}; form-action 'none'`;
 }
 
 interface Reply {
   status: number;
   mime: string;
-  body: Buffer;
+  /** HEAD 时不读文件，只有 size */
+  body?: Buffer;
+  size: number;
 }
 
-const text = (status: number, body: string): Reply => ({ status, mime: "text/plain; charset=utf-8", body: Buffer.from(body) });
+const text = (status: number, body: string): Reply => {
+  const buf = Buffer.from(body);
+  return { status, mime: "text/plain; charset=utf-8", body: buf, size: buf.length };
+};
 const notFound = (why: string): Reply => text(404, why);
 const errMsg = (e: unknown): string => (e instanceof Error ? e.message.replace(/^[A-Z]+: /, "") : String(e));
 
 /** 网址的路径（"/<令牌>/<id>/<相对路径>"，百分号编码）→ 文件的内容 */
-async function serve(token: string, roots: Map<string, string>, pathname: string): Promise<Reply> {
+async function serve(token: string, roots: Map<string, string>, pathname: string, head: boolean): Promise<Reply> {
   const rest = pathname.replace(/^\/+/, "");
-  if (!rest.startsWith(`${token}/`)) return notFound("not found");
+  const given = Buffer.from(rest.slice(0, token.length));
+  if (rest[token.length] !== "/" || given.length !== token.length || !timingSafeEqual(given, Buffer.from(token))) return notFound("not found");
   const afterToken = rest.slice(token.length + 1);
   const slash = afterToken.indexOf("/");
   const id = slash < 0 ? afterToken : afterToken.slice(0, slash);
@@ -86,7 +102,7 @@ async function serve(token: string, roots: Map<string, string>, pathname: string
   } catch {
     return notFound("bad path");
   }
-  if (rel.split(/[\\/]/).some((seg) => seg === ".git")) return notFound(`${rel} is not served`);
+  if (hasGitSegment(rel)) return notFound(`${rel} is not served`);
 
   let full: string;
   try {
@@ -106,9 +122,29 @@ async function serve(token: string, roots: Map<string, string>, pathname: string
     if (info instanceof Error) return notFound(`cannot read ${rel}: ${errMsg(info)}`);
   }
   if (!info.isFile()) return notFound(`cannot read ${rel}: not a regular file`);
+  // 链接解开后的真实路径里也不能有 .git（工作区里的 docs/g -> ../.git/config，Windows 的短名 GIT~1 也解成 .git）
+  const root = await realpath(cwd).catch(() => undefined);
+  if (!root || hasGitSegment(path.relative(root, full))) return notFound(`${rel} is not served`);
   if (info.size > MAX_BYTES) return notFound(`${rel} is larger than ${MAX_BYTES / 1024 / 1024} MB`);
+  if (head) return { status: 200, mime: mimeOf(full), size: info.size };
   try {
-    return { status: 200, mime: mimeOf(full), body: await readFile(full) };
+    // 读打开的那个文件，大小也以它为准（stat 之后换成别的文件、变大了都不多读）
+    const fh = await open(full, "r");
+    try {
+      const st = await fh.stat();
+      if (!st.isFile()) return notFound(`cannot read ${rel}: not a regular file`);
+      if (st.size > MAX_BYTES) return notFound(`${rel} is larger than ${MAX_BYTES / 1024 / 1024} MB`);
+      const body = Buffer.alloc(st.size);
+      let got = 0;
+      while (got < body.length) {
+        const { bytesRead } = await fh.read(body, got, body.length - got, got);
+        if (bytesRead === 0) break;
+        got += bytesRead;
+      }
+      return { status: 200, mime: mimeOf(full), body: body.subarray(0, got), size: got };
+    } finally {
+      await fh.close().catch(() => {});
+    }
   } catch (e) {
     return notFound(`cannot read ${rel}: ${errMsg(e)}`);
   }
@@ -126,16 +162,20 @@ async function answer(req: IncomingMessage, res: ServerResponse, port: number, t
       ? text(403, "forbidden")
       : method !== "GET" && method !== "HEAD"
         ? text(405, "read only")
-        : await serve(token, roots, pathname);
+        : await serve(token, roots, pathname, method === "HEAD");
   const run = query.split("&").some((kv) => kv === "mode=run");
   const reason = reply.status === 200 ? "OK" : reply.status === 403 ? "Forbidden" : reply.status === 405 ? "Method Not Allowed" : "Not Found";
   res.writeHead(reply.status, reason, {
     "Content-Type": reply.mime,
-    "Content-Length": String(reply.body.length),
+    "Content-Length": String(reply.size),
     "Content-Security-Policy": previewCsp(port, run),
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
-    "Access-Control-Allow-Origin": "*",
+    // 网址里有令牌：点出去的链接不带 Referer
+    "Referrer-Policy": "no-referrer",
+    // 预览的 iframe 没有 allow-same-origin，页面的 origin 是 "null"：它的 module 脚本、fetch、字体是跨源的，只对它放行，不对任意网站放行
+    ...(req.headers.origin === "null" ? { "Access-Control-Allow-Origin": "null" } : {}),
+    Vary: "Origin",
     Connection: "close",
   });
   res.end(method === "HEAD" ? undefined : reply.body);
@@ -156,7 +196,9 @@ export async function startPreviewServer(): Promise<PreviewServer> {
   let port = 0;
   const server = createServer((req, res) => {
     void answer(req, res, port, token, roots).catch(() => {
-      if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8", Connection: "close" });
+      // 头已经发了：再写一段文字会混进正文，直接断开
+      if (res.headersSent) return void res.destroy();
+      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8", Connection: "close" });
       res.end("internal error");
     });
   });
@@ -173,6 +215,8 @@ export async function startPreviewServer(): Promise<PreviewServer> {
   return {
     port,
     urlFor(cwd, relPath) {
+      // 同一个文件夹的不同写法（相对路径、末尾的 /、..）是同一个 id，不在 ids、roots 里攒多份
+      cwd = path.resolve(cwd);
       const key = process.platform === "win32" ? cwd.toLowerCase() : cwd;
       let id = ids.get(key);
       if (!id) {

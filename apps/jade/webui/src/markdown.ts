@@ -374,12 +374,16 @@ const ATTRS = new Set(
   ).split(" "),
 );
 
-/** 一个属性留不留：白名单里的，href 只要 http(s)、mailto、页内锚点或相对路径，src 只要 http(s)、相对路径或 data:image/（非 SVG） */
+/**
+ * 一个属性留不留：白名单里的，href 只要 http(s)、mailto、页内锚点或相对路径，src 只要 http(s)、相对路径或 data:image/（非 SVG）。
+ * 浏览器解析网址时会去掉制表符、换行（"java\tscript:"），"//host"、"\\host" 是省了协议的网上地址（图片会绕过 remoteImage 直接加载）：都按解析后的看
+ */
 export function keepAttr(name: string, value: string): boolean {
   const n = name.toLowerCase();
   if (!ATTRS.has(n)) return false;
-  const v = value.trim().toLowerCase();
+  const v = value.replace(/[\t\n\r]/g, "").trim().toLowerCase();
   const scheme = /^([a-z][a-z0-9+.-]*):/.exec(v)?.[1];
+  if ((n === "href" || n === "src") && /^[\\/]{2}/.test(v)) return false;
   if (n === "href") return !scheme || scheme === "http" || scheme === "https" || scheme === "mailto";
   if (n === "src") return !scheme || scheme === "http" || scheme === "https" || (scheme === "data" && v.startsWith("data:image/") && !v.startsWith("data:image/svg"));
   return true;

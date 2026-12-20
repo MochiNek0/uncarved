@@ -54,7 +54,10 @@ const MAX_PREWARM_LINES = 64;
 const MIN_GZIP_BYTES = 1024;
 /** 静态资源内存缓存上限（按真实路径） */
 const MAX_ASSET_CACHE = 128;
-const PLUGIN_ID_RE = /^[a-z0-9._-]+\/[a-z0-9._-]+$/i;
+/** 插件 id 的形状：同 src/manifest.ts 的 ID（插件不 import src，这里抄一份）。每段以字母数字开头，所以不会有 . / .. 段 */
+const PLUGIN_ID_RE = /^[a-z0-9][\w.-]*(\/[a-z0-9][\w.-]*)*$/i;
+/** 子进程 stdout 单行最大长度（字符）：超过的整行丢掉，免得无换行的巨行撑爆内存 */
+const MAX_LINE = 64 * 1024 * 1024;
 
 const normCwd = (p: string) => (process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p));
 const isCompressible = (type: string) => type.startsWith("text/") || type.startsWith("application/json") || type.startsWith("image/svg+xml");
@@ -100,7 +103,7 @@ export interface WebServerOptions {
   jade: { command: string; args: string[] };
   /** 要提供给页面的插件浏览器模块（/plugins/<id>/client.js） */
   plugins?: readonly ClientPlugin[];
-  /** 由桌面版壳启动时为 true：收紧 CSP img-src（对话不直接发外网图片请求，改由壳的 remote_image 代理预览） */
+  /** 由桌面版壳启动时为 true：CSP 的 connect-src 放行 Tauri 的 IPC 和桌面版自己的更新检查（GitHub 的 API） */
   shell?: boolean;
   /** HTML 预览服务（preview.ts）的端口：CSP 的 frame-src 只放行它 */
   previewPort?: number;
@@ -173,11 +176,11 @@ function securityHeaders(res: ServerResponse, port: number, shell: boolean, prev
       "script-src 'self'",
       // Solid 写 style 属性，启动画面有内联的 <style>
       "style-src 'self' 'unsafe-inline'",
-      // 桌面壳模式下收紧 img-src，防止对话里的 Markdown 图片静默外发请求；纯浏览器模式保留 https/http 供图片加载
-      shell ? "img-src 'self' data: blob:" : "img-src 'self' data: blob: https: http:",
+      // 不直接加载外网图片：对话里的远程图片改成了链接，右栏 Markdown 预览的经 /api/remoteImage 读成 blob:
+      "img-src 'self' data: blob:",
       "font-src 'self' data:",
-      // 在桌面版的窗口里：Tauri 的 IPC（ipc:、http://ipc.localhost），桌面版自己的更新检查（GitHub 的 API）
-      `connect-src 'self' ws://127.0.0.1:${port} ws://localhost:${port} ipc: http://ipc.localhost https://api.github.com`,
+      // 在桌面版的窗口里还有：Tauri 的 IPC（ipc:、http://ipc.localhost），桌面版自己的更新检查（GitHub 的 API）
+      `connect-src 'self' ws://127.0.0.1:${port} ws://localhost:${port}${shell ? " ipc: http://ipc.localhost https://api.github.com" : ""}`,
       // 右栏的 HTML 预览：127.0.0.1 上另一个端口的只读服务（preview.ts），iframe 带 sandbox
       previewPort ? `frame-src http://127.0.0.1:${previewPort}` : "frame-src 'none'",
       "object-src 'none'",
@@ -246,8 +249,17 @@ function spawnWorkspace(
     if (errRest.length > MAX_ERR_LINE) errRest = errRest.slice(0, MAX_ERR_LINE);
     for (const l of lines) pushErr(l.replace(/\r$/, ""));
   });
-  // 按 LF 切分（不用 readline：它会在 U+2028/2029 处切开）
-  let rest = "";
+  // 按 LF 切分（不用 readline：它会在 U+2028/2029 处切开）。没收完的一行分块存着，收到换行时才拼起来
+  // （一条大消息分成很多小块到达时不反复复制前面的部分，同 jade-api 的 rpc.ts）；超过 MAX_LINE 的整行丢掉
+  let parts: string[] = [];
+  let partsLen = 0;
+  let dropping = false;
+  const takeRest = (): string => {
+    const line = parts.length === 1 ? parts[0]! : parts.join("");
+    parts = [];
+    partsLen = 0;
+    return line;
+  };
   let resumeTimer: ReturnType<typeof setInterval> | undefined;
   const checkResume = () => {
     if (!ws || ws.readyState !== ws.OPEN || ws.bufferedAmount < WS_HIGH_WATER / 2) {
@@ -259,16 +271,39 @@ function spawnWorkspace(
     }
   };
   child.stdout.setEncoding("utf8");
+  const forward = (l: string) => {
+    const line = l.replace(/\r$/, "");
+    if (!line) return;
+    if (ws) {
+      if (ws.readyState === ws.OPEN) ws.send(line);
+    } else if (pendingLines.length < MAX_PREWARM_LINES) {
+      pendingLines.push(line);
+    }
+  };
   child.stdout.on("data", (d: string) => {
-    const lines = (rest + d).split("\n");
-    rest = lines.pop()!;
-    for (const l of lines) {
-      const line = l.replace(/\r$/, "");
-      if (!line) continue;
-      if (ws) {
-        if (ws.readyState === ws.OPEN) ws.send(line);
-      } else if (pendingLines.length < MAX_PREWARM_LINES) {
-        pendingLines.push(line);
+    // 只在新来的这块里找换行：之前的块里一定没有
+    let start = 0;
+    for (let i = d.indexOf("\n"); i !== -1; i = d.indexOf("\n", start)) {
+      const piece = d.slice(start, i);
+      start = i + 1;
+      if (dropping) {
+        dropping = false;
+        continue;
+      }
+      if (parts.length > 0) {
+        parts.push(piece);
+        forward(takeRest());
+      } else forward(piece);
+    }
+    if (start < d.length && !dropping) {
+      const piece = start === 0 ? d : d.slice(start);
+      parts.push(piece);
+      partsLen += piece.length;
+      if (partsLen > MAX_LINE) {
+        parts = [];
+        partsLen = 0;
+        dropping = true;
+        pushErr(`dropped a line of jade's output longer than ${MAX_LINE} characters`);
       }
     }
     if (ws && ws.readyState === ws.OPEN && ws.bufferedAmount > WS_HIGH_WATER && !resumeTimer) {
@@ -287,14 +322,7 @@ function spawnWorkspace(
       resumeTimer = undefined;
     }
     children.delete(child);
-    if (rest) {
-      const last = rest.replace(/\r$/, "");
-      if (last) {
-        if (ws && ws.readyState === ws.OPEN) ws.send(last);
-        else if (!ws && pendingLines.length < MAX_PREWARM_LINES) pendingLines.push(last);
-      }
-      rest = "";
-    }
+    if (parts.length > 0 && !dropping) forward(takeRest());
     if (errRest) {
       pushErr(errRest.replace(/\r$/, ""));
       errRest = "";
@@ -335,6 +363,11 @@ function spawnWorkspace(
       ws.on("message", (data, binary) => {
         if (binary || exited) return;
         const text = data.toString();
+        // 界面要换一个 jade（重启工作区）：照常关 stdin 让它退出，退出后照常发 $exit 再关连接，界面等到 $exit 才起新的
+        if (text.startsWith('{"$close"')) {
+          void stop(child);
+          return;
+        }
         child.stdin.write(text.endsWith("\n") ? text : `${text}\n`);
       });
       // 界面没了（关了、重新加载）：让 jade 退出（关 stdin = 外壳没了，desktop.md 2.1）
@@ -357,8 +390,10 @@ function pipe(ws: WebSocket, cwd: string, jade: WebServerOptions["jade"], childr
 interface TerminalSession {
   readonly id: string;
   readonly cwdKey: string;
-  readonly handle: TerminalHandle;
-  ring: string;
+  handle: TerminalHandle;
+  /** 最近的输出，分块存（满了从头整块丢），重连时拼起来重放：不在每次输出时复制整段历史 */
+  ring: string[];
+  ringLen: number;
   ws?: WebSocket;
   pauseTimer?: ReturnType<typeof setInterval>;
   detachTimer?: ReturnType<typeof setTimeout>;
@@ -366,6 +401,25 @@ interface TerminalSession {
   exitCode: number | null;
   destroyed: boolean;
   destroy(): void;
+}
+
+/** 记下终端的一段输出：超过 TERM_HISTORY_CHARS 时从头整块丢（最后一块总留着） */
+function pushRing(session: TerminalSession, data: string): void {
+  session.ring.push(data);
+  session.ringLen += data.length;
+  while (session.ring.length > 1 && session.ringLen - session.ring[0]!.length >= TERM_HISTORY_CHARS) session.ringLen -= session.ring.shift()!.length;
+}
+
+/** 重放用的最近输出：最多 TERM_HISTORY_CHARS 个字符，不从一个代理对中间切开 */
+function ringText(session: TerminalSession): string {
+  let text = session.ring.join("");
+  if (text.length > TERM_HISTORY_CHARS) {
+    let from = text.length - TERM_HISTORY_CHARS;
+    const c = text.charCodeAt(from);
+    if (c >= 0xdc00 && c <= 0xdfff) from++;
+    text = text.slice(from);
+  }
+  return text;
 }
 
 /** 将一条 WebSocket 绑定到某个终端会话（新建或重连）：支持输出环形缓冲重放与刷新重连 */
@@ -391,7 +445,8 @@ function attachTermSocket(session: TerminalSession, ws: WebSocket, reattached: b
     if (!session.destroyed && session.ws === ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
   };
   send({ type: "ready", id: session.id, reattached });
-  if (reattached && session.ring.length > 0) send({ type: "replay", data: session.ring });
+  // 重连：重放最近的输出。新开的终端在挂上之前（openTerminal 里同步）就有的输出照常当 data 发
+  if (session.ringLen > 0) send(reattached ? { type: "replay", data: ringText(session) } : { type: "data", data: ringText(session) });
   if (session.exited) {
     send({ type: "exit", code: session.exitCode });
     session.destroy();
@@ -460,12 +515,36 @@ function pipeTerm(
       return;
     }
   }
-  const id = randomBytes(8).toString("hex");
-  let session!: TerminalSession;
+  const id = randomBytes(16).toString("hex");
+  // 先建好会话再起终端：openTermImpl 里同步来的输出、退出也记得住（handle 起好后再填）
+  const session: TerminalSession = {
+    id,
+    cwdKey,
+    handle: undefined as unknown as TerminalHandle,
+    ring: [],
+    ringLen: 0,
+    exited: false,
+    exitCode: null,
+    destroyed: false,
+    destroy() {
+      if (session.destroyed) return;
+      session.destroyed = true;
+      if (session.pauseTimer) {
+        clearInterval(session.pauseTimer);
+        session.pauseTimer = undefined;
+      }
+      if (session.detachTimer) {
+        clearTimeout(session.detachTimer);
+        session.detachTimer = undefined;
+      }
+      terms.delete(id);
+      session.handle?.close();
+    },
+  };
   const opened = openTermImpl(o, {
     data: (data) => {
-      if (!session || session.destroyed) return;
-      session.ring = session.ring.length + data.length > TERM_HISTORY_CHARS ? (session.ring + data).slice(-TERM_HISTORY_CHARS) : session.ring + data;
+      if (session.destroyed) return;
+      pushRing(session, data);
       const cur = session.ws;
       if (cur && cur.readyState === cur.OPEN) {
         cur.send(JSON.stringify({ type: "data", data }));
@@ -485,7 +564,7 @@ function pipeTerm(
       }
     },
     exit: (code) => {
-      if (!session || session.destroyed) return;
+      if (session.destroyed) return;
       session.exited = true;
       session.exitCode = code;
       const cur = session.ws;
@@ -497,33 +576,12 @@ function pipeTerm(
     },
   });
   if (!opened.ok) {
+    session.destroyed = true;
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "error", message: opened.error }));
     ws.close();
     return;
   }
-  session = {
-    id,
-    cwdKey,
-    handle: opened.term,
-    ring: "",
-    exited: false,
-    exitCode: null,
-    destroyed: false,
-    destroy() {
-      if (session.destroyed) return;
-      session.destroyed = true;
-      if (session.pauseTimer) {
-        clearInterval(session.pauseTimer);
-        session.pauseTimer = undefined;
-      }
-      if (session.detachTimer) {
-        clearTimeout(session.detachTimer);
-        session.detachTimer = undefined;
-      }
-      terms.delete(id);
-      session.handle.close();
-    },
-  };
+  session.handle = opened.term;
   terms.set(id, session);
   attachTermSocket(session, ws, false, detachMs);
 }
@@ -726,10 +784,12 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       }
       // 二进制（图片）原样给，避免对 Buffer 再做整块拷贝
       const asBuf = (b: Uint8Array) => (Buffer.isBuffer(b) ? b : Buffer.from(b.buffer, b.byteOffset, b.byteLength));
-      if (result instanceof Uint8Array) return send(res, 200, asBuf(result), "application/octet-stream");
+      // 字节可能是网上来的（/api/remoteImage 的 SVG）：万一被直接当文档打开，也不执行、不加载任何东西
+      const inert = { "Content-Security-Policy": "default-src 'none'; sandbox" };
+      if (result instanceof Uint8Array) return send(res, 200, asBuf(result), "application/octet-stream", inert);
       if (result && typeof result === "object" && "bytes" in result && (result as { bytes: unknown }).bytes instanceof Uint8Array) {
         const r = result as { bytes: Uint8Array; mediaType?: string };
-        return send(res, 200, asBuf(r.bytes), r.mediaType ?? "application/octet-stream");
+        return send(res, 200, asBuf(r.bytes), r.mediaType ?? "application/octet-stream", inert);
       }
       return send(res, 200, JSON.stringify({ result: result ?? null }), "application/json; charset=utf-8");
     }

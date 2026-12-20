@@ -167,7 +167,7 @@ test("the preview server serves only registered workspace files, read-only, with
     expect(page.body).toBe("<h1>hi</h1>");
     expect(page.headers["content-type"]).toContain("text/html");
     expect(String(page.headers["content-security-policy"])).toContain("default-src 'none'");
-    expect(String(page.headers["access-control-allow-origin"])).toBe("*");
+    expect(page.headers["access-control-allow-origin"]).toBeUndefined();
     expect((await rawRequest(preview.port, "HEAD", u.pathname)).body).toBe("");
 
     // 文件夹给它的 index.html；名字里的空格是百分号编码的；资源能按相对路径取
