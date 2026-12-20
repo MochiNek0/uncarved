@@ -47,7 +47,8 @@ export interface ModelPrice extends Required<Pick<Rates, "input" | "output">> {
 const DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 const TIME = /^([01]?\d|2[0-3]):([0-5]\d)$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
-const OFFSET = /^(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?$/i;
+/** UTC 偏移：时 0–14、分 00–59（UTC+99:99 这类不算） */
+const OFFSET = /^(?:UTC|GMT)?([+-])(0?\d|1[0-4])(?::?([0-5]\d))?$/i;
 const RATE_KEYS = ["input", "output", "cacheRead", "cacheWrite"] as const;
 
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);

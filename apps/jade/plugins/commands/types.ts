@@ -60,7 +60,7 @@ export interface CommandEntry {
 }
 
 export interface Commands {
-  /** 注册一条命令，返回撤销函数。名字不合法时抛错；已被占用时先注册的留下，这一条跳过并报告给用户（返回的撤销函数什么也不做） */
+  /** 注册一条命令，返回撤销函数。名字不合法时抛错；已被同层（project 层：任何一层）占用时先注册的留下，这一条跳过并报告给用户（返回的撤销函数什么也不做）；高层的覆盖低层，低层的留作备选 */
   register(command: Command): () => void;
   /** 按名字找（不分大小写） */
   get(name: string): CommandEntry | undefined;

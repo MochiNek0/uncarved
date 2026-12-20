@@ -1385,7 +1385,8 @@ function renderModelsPage(root: HTMLElement, ctx: WebContext): () => void {
     const m = msg(ctx.locale);
 
     const head = h("div", { className: "set-head" }, h("div", undefined, h("div", { className: "set-title", text: m.providers }), h("div", { className: "set-row-hint", text: m.providersHint })));
-    if (openId !== "new") {
+    // 服务列表到手之前不给"添加"：打开编辑器后 load() 不再重绘，会一直停在加载中
+    if (openId !== "new" && services) {
       const addBtn = h("button", { className: "primary small" }, ctx.icon("new", { size: 14 }), ` ${m.addProvider}`);
       addBtn.addEventListener("click", () => {
         openId = "new";

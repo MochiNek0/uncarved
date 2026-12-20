@@ -1,5 +1,5 @@
 // jade/keys：快捷键的注册表。前端在输入框有焦点时按下自己不用的键，查这里找到插件的处理函数。
-// 层级覆盖规则（与前端插槽一致）：user > bundled，project 不得覆盖 bundled/user；撤销胜者时低层备选自动恢复。
+// 层级覆盖规则（与前端插槽一致）：user > bundled，与登记先后无关；project 不得覆盖 bundled/user；撤销胜者时低层备选自动恢复。
 
 import { definePlugin, type Caller } from "@uncarved/jade-api";
 import type { Key, Keys } from "./types.ts";
@@ -22,16 +22,17 @@ export default definePlugin({
         const spec = String(key?.key ?? "").toLowerCase();
         if (!KEY_SPEC.test(spec)) throw new Error(`invalid key ${JSON.stringify(key?.key)}: use ctrl+<letter>, alt+<letter or digit> or shift+tab`);
         if (RESERVED_KEYS.has(spec)) throw new Error(`key ${spec} is reserved by the frontend`);
-        // 高层（user > bundled）可覆盖低层并保留低层作备选；同层或低层（含 project）重名跳过并报告（同 commands@1）
-        const taken = registry.get(spec)?.at(-1);
-        if (taken && LAYER_RANK[caller.layer] <= LAYER_RANK[taken.layer]) {
+        // 同层重名、或 project 层遇上已登记的，跳过并报告；高层覆盖低层，晚到的低层（非 project）静默当备选（同 commands@1）
+        const stack = registry.get(spec) ?? [];
+        const taken = caller.layer === "project" ? stack.at(-1) : stack.find((s) => LAYER_RANK[s.layer] === LAYER_RANK[caller.layer]);
+        if (taken) {
           ctx.report(`key ${spec} from ${caller.plugin} was skipped: ${taken.entry.plugin} already registered it`);
           return () => {};
         }
         const item = { entry: { key, plugin: caller.plugin }, layer: caller.layer };
-        let stack = registry.get(spec);
-        if (!stack) registry.set(spec, (stack = []));
-        stack.push(item);
+        if (!registry.has(spec)) registry.set(spec, stack);
+        const at = stack.findIndex((s) => LAYER_RANK[s.layer] > LAYER_RANK[caller.layer]);
+        stack.splice(at === -1 ? stack.length : at, 0, item);
         const revoke = () => {
           const s = registry.get(spec);
           if (!s) return;

@@ -58,6 +58,8 @@ export async function main(argv: readonly string[]): Promise<number> {
   const safe = argv.includes("--safe");
   const rest = argv.filter((a) => a !== "--safe");
   const flags = rest.filter((a) => a.startsWith("-"));
+  /** 可能是插件注册的子命令：它后面的选项是给子命令的，宿主不能按它们挑精简启动的前端 */
+  const subcommand = rest[0] !== undefined && !rest[0].startsWith("-") ? rest[0] : undefined;
 
   if (rest[0] === "plugins") {
     try {
@@ -115,6 +117,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     home,
     cwd,
     flags,
+    ...(subcommand !== undefined ? { subcommand } : {}),
     safe,
     config: { project: path.join(cwd, ".jade", "config.json") },
     report,
@@ -146,7 +149,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   let code = 1;
   try {
     // 插件注册的 jade <子命令>（cli@1）：交给它，不进前端
-    const sub = rest[0] !== undefined && !rest[0].startsWith("-") ? host.cliCommand(rest[0]) : undefined;
+    const sub = subcommand !== undefined ? host.cliCommand(subcommand) : undefined;
     const frontend = sub ? undefined : host.service<Frontend>("frontend@1");
     if (sub) {
       cliMode = true;

@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { MemoryTrustStore } from "uncarved";
 import { FAULT_LIMIT, PluginError, PluginHost, pluginsCommand, ServiceUnavailable, StaleContext } from "../src/index.ts";
+import { Scope, wrap } from "../src/membrane.ts";
 import { info, world } from "./helpers.ts";
 
 // 一个注册表服务：别的插件往里注册回调，它负责调用；调用方关闭时撤销它注册的东西
@@ -444,4 +445,93 @@ describe("lightweight frontend & lazy activation", () => {
       delete g.__lazyFront;
     }
   });
+
+  test("a possible plugin subcommand turns off the sessions: false shortcut, so the plugin that registers it activates", async () => {
+    const w = await world();
+    await w.plugin("bundled", { id: "acme/web", provides: ["frontend@1"], frontend: { name: "web", flag: "--web", sessions: false } }, `export default { process(ctx) { ctx.provide("frontend@1", { run: async () => 0 }); } };`);
+    await w.plugin("bundled", { id: "acme/sub", optional: ["cli@1"] }, `export default { process(ctx) { ctx.service("cli@1").register({ name: "thing", run: () => "ran" }); } };`);
+    const light = await w.start({ flags: ["--web"] });
+    expect(light.cliCommand("thing")).toBeUndefined();
+    await light.close();
+    const host = await PluginHost.start({ roots: w.roots, home: w.home, flags: ["--web"], subcommand: "thing" });
+    try {
+      expect(host.cliCommand("thing")?.plugin).toBe("acme/sub");
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("a second concurrent prepareSession() waits for the activation the first one started", async () => {
+    const w = await world();
+    const g = globalThis as { __slow?: string[] };
+    g.__slow = [];
+    await w.plugin(
+      "bundled",
+      { id: "acme/slow", activation: "session" },
+      `export default { async process() { globalThis.__slow.push("start"); await new Promise((r) => setTimeout(r, 30)); globalThis.__slow.push("done"); } };`,
+    );
+    const host = await w.start();
+    try {
+      const first = host.prepareSession();
+      await host.prepareSession();
+      expect(g.__slow).toEqual(["start", "done"]);
+      await first;
+      expect(info(host, "acme/slow").state).toBe("active");
+    } finally {
+      await host.close();
+      delete g.__slow;
+    }
+  });
+
+  test("lazy plugins that depend on each other only optionally both activate", async () => {
+    const w = await world();
+    await w.plugin("bundled", { id: "acme/a", activation: "session", provides: ["a@1"], optional: ["b@1"] }, `export default { process(ctx) { ctx.provide("a@1", {}); } };`);
+    await w.plugin("bundled", { id: "acme/b", activation: "session", provides: ["b@1"], optional: ["a@1"] }, `export default { process(ctx) { ctx.provide("b@1", {}); } };`);
+    const host = await w.start();
+    try {
+      const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("prepareSession hung")), 1000));
+      await Promise.race([host.prepareSession(), timeout]);
+      expect(info(host, "acme/a").state).toBe("active");
+      expect(info(host, "acme/b").state).toBe("active");
+      expect(host.service("a@1")).toBeDefined();
+      expect(host.service("b@1")).toBeDefined();
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("jade@1.call checks exposes before it activates an on-demand plugin", async () => {
+    const w = await world();
+    const g = globalThis as { __od?: string[]; __odFront?: { call(p: string, s: string, m: string, a?: unknown[]): Promise<unknown> } };
+    g.__od = [];
+    await w.plugin(
+      "bundled",
+      { id: "acme/front", requires: ["jade@1"], frontend: { name: "front", default: true } },
+      `export default { process(ctx) { globalThis.__odFront = ctx.require("jade@1"); } };`,
+    );
+    await w.plugin(
+      "bundled",
+      { id: "acme/ondemand", activation: "on-demand", provides: ["od@1"], exposes: { "od@1": ["ping"] } },
+      `export default { process(ctx) { globalThis.__od.push("ondemand"); ctx.provide("od@1", { ping: () => "pong", secret: () => 1 }); } };`,
+    );
+    const host = await w.start();
+    try {
+      await expect(g.__odFront!.call("acme/ondemand", "od@1", "secret", [])).rejects.toThrow(/does not expose/);
+      await expect(g.__odFront!.call("acme/ondemand", "other@1", "ping", [])).rejects.toThrow();
+      expect(g.__od).toEqual([]);
+      expect(await g.__odFront!.call("acme/ondemand", "od@1", "ping", [])).toBe("pong");
+      expect(g.__od).toEqual(["ondemand"]);
+    } finally {
+      await host.close();
+      delete g.__od;
+      delete g.__odFront;
+    }
+  });
+});
+
+test("wrap() copies an own __proto__ key as data instead of changing the copy's prototype", () => {
+  const out = wrap(JSON.parse('{"__proto__": {"polluted": true}, "a": 1}'), { plugin: "x", scope: new Scope("x") }) as Record<string, unknown>;
+  expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+  expect((out as { polluted?: unknown }).polluted).toBeUndefined();
+  expect(Object.keys(out)).toEqual(["__proto__", "a"]);
 });

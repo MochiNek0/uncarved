@@ -75,7 +75,8 @@ export interface PriceDraft {
 export const SYMBOL: Record<Currency, string> = { USD: "$", CNY: "¥" };
 export const daysOfWeek = (loc = "en"): string[] => msg(loc).days.split(" ");
 const TIME = /^([01]?\d|2[0-3]):([0-5]\d)$/;
-const OFFSET = /^(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?$/i;
+/** UTC 偏移：时 0–14、分 00–59（UTC+99:99 这类不算） */
+const OFFSET = /^(?:UTC|GMT)?([+-])(0?\d|1[0-4])(?::?([0-5]\d))?$/i;
 
 function validTz(tz: string): boolean {
   if (OFFSET.test(tz)) return true;

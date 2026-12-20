@@ -48,3 +48,13 @@ test("a one-time task's year comes from its next run", () => {
   expect(fromCron("0 9 0 1 *", false).freq).toBe("custom");
   expect(fromCron("0 9 1 0 *", false).freq).toBe("custom");
 });
+
+test("a paused or finished one-time task on Feb 29 picks the next leap year; a date no calendar has is custom", () => {
+  const leap = fromCron("0 9 29 2 *", false);
+  expect(leap.freq).toBe("once");
+  const at = onceAt(leap)!;
+  expect(at).toBeDefined();
+  expect([at.getMonth(), at.getDate()]).toEqual([1, 29]);
+  expect(at.getTime()).toBeGreaterThan(Date.now());
+  expect(fromCron("0 9 31 4 *", false).freq).toBe("custom");
+});

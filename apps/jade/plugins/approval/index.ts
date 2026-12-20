@@ -133,12 +133,8 @@ export default definePlugin({
       recordAnswer(session: string, toolUseId: string, list: readonly string[]) {
         if (caller.layer === "project") throw new Error("approval.recordAnswer: project plugins cannot record user answers");
         if (typeof session !== "string" || typeof toolUseId !== "string" || !Array.isArray(list)) return;
-        let map = sessionOwnAnswers.get(session);
-        if (!map) {
-          map = new Map();
-          sessionOwnAnswers.set(session, map);
-        }
-        map.set(toolUseId, list.map(String));
+        // 只记进 session() 建好的会话：没有这个会话（已关闭、id 不对）时不新建，免得留下没人清理的条目
+        sessionOwnAnswers.get(session)?.set(toolUseId, list.map(String));
       },
     }));
   },

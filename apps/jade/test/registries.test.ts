@@ -89,13 +89,17 @@ describe("registries", () => {
       expect(commands.list().map((c) => c.name)).toEqual(expect.arrayContaining(["clear", "hello", "mode", "resume", "retry"]));
       expect(commands.list().find((c) => c.name === "hello")!.plugin).toBe("test/user");
       expect(await commands.get("HELLO")!.command.run("there", ctxFor(host.sessions))).toBe("hello there");
-      // 重名：先注册的留下，后来的跳过并报告，不抛错
-      commands.register({ name: "hello", run: () => {} })();
-      expect(reports).toEqual(["jade/commands: /hello from jade was skipped: test/user already registered it"]);
+      // 低层（jade 自己，同 bundled）晚于用户层登记同名命令：不报告，静默垫在下面当备选
+      const revokeFallback = commands.register({ name: "hello", run: () => "fallback" });
+      host.service<Keys>("keys@1")!.register({ key: "ctrl+g", run: () => {} });
+      expect(reports).toEqual([]);
+      expect(host.service<Keys>("keys@1")!.get("ctrl+g")!.plugin).toBe("test/user");
       expect(commands.get("hello")!.plugin).toBe("test/user");
       await host.quarantine("test/user", "test");
+      expect(commands.get("hello")!.plugin).toBe("jade");
+      revokeFallback();
       expect(commands.get("hello")).toBeUndefined();
-      expect(host.service<Keys>("keys@1")!.get("ctrl+g")).toBeUndefined();
+      expect(host.service<Keys>("keys@1")!.get("ctrl+g")!.plugin).toBe("jade");
     } finally {
       await host.close();
     }

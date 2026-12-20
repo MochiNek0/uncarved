@@ -107,9 +107,14 @@ export function fromCron(cron: string, recurring: boolean, next?: string): When 
     if (at && at.getMonth() + 1 === month && at.getDate() === day) {
       year = at.getFullYear();
     } else {
+      // 下一个有这一天、且还没过的年份：2 月 29 日要等到闰年；4 月 31 日这类日历里没有的认不出
       const now = new Date();
-      const cand = new Date(now.getFullYear(), month - 1, day, hour, minute);
-      year = cand.getTime() > now.getTime() ? now.getFullYear() : now.getFullYear() + 1;
+      year = now.getFullYear();
+      for (;;) {
+        const cand = new Date(year, month - 1, day, hour, minute);
+        if (cand.getMonth() === month - 1 && cand.getTime() > now.getTime()) break;
+        if (++year > now.getFullYear() + 8) return { ...base, freq: "custom" };
+      }
     }
     return { ...base, freq: "once", time, date: `${year}-${pad(month)}-${pad(day)}` };
   }

@@ -1,6 +1,6 @@
 // jade/commands：斜杠命令的注册表。只登记，不执行：前端解析输入、带着自己的上下文调用 run。
 // 每个调用方一个实例，调用方关闭（停用、被隔离、换会话时的会话作用域）时它注册的命令自动撤销。
-// 层级覆盖规则（与前端插槽一致）：user > bundled，project 不得覆盖 bundled/user；撤销胜者时低层备选自动恢复。
+// 层级覆盖规则（与前端插槽一致）：user > bundled，与登记先后无关；project 不得覆盖 bundled/user；撤销胜者时低层备选自动恢复。
 
 import { definePlugin, type Caller } from "@uncarved/jade-api";
 import type { CommandEntry, Commands } from "./types.ts";
@@ -17,6 +17,20 @@ interface StackedCommand {
 const registry = new Map<string, StackedCommand[]>();
 /** 简写字符 → 登记项栈（按层级从低到高） */
 const prefixes = new Map<string, { key: string; item: StackedCommand }[]>();
+
+/**
+ * 挡住新登记项的已有项：同层已有的；新来的是 project 层时，栈顶（任何一层已有的）。
+ * 与前端插槽（webui/src/slots.ts）一致，同层先到先得，高层胜，与登记先后无关
+ */
+function blocker<T extends { layer: Caller["layer"] }>(stack: readonly T[], layer: Caller["layer"]): T | undefined {
+  return layer === "project" ? stack.at(-1) : stack.find((s) => LAYER_RANK[s.layer] === LAYER_RANK[layer]);
+}
+
+/** 按层级插进栈（从低到高）：高层压在上面生效，晚到的低层垫在下面作备选 */
+function insertByLayer<T extends { layer: Caller["layer"] }>(stack: T[], item: T): void {
+  const i = stack.findIndex((s) => LAYER_RANK[s.layer] > LAYER_RANK[item.layer]);
+  stack.splice(i === -1 ? stack.length : i, 0, item);
+}
 
 const activeCommand = (key: string): StackedCommand | undefined => registry.get(key)?.at(-1);
 
@@ -37,9 +51,9 @@ export default definePlugin({
         if (typeof command?.name !== "string" || !NAME.test(command.name)) throw new Error(`invalid command name ${JSON.stringify(command?.name)}`);
         if (typeof command.run !== "function") throw new Error(`command /${command.name} has no run function`);
         const key = command.name.toLowerCase();
-        // 高层（user > bundled）可覆盖低层并保留低层作备选；同层或低层（含 project）重名则跳过并报告
-        const taken = activeCommand(key);
-        if (taken && LAYER_RANK[caller.layer] <= LAYER_RANK[taken.layer]) {
+        // 同层重名、或 project 层遇上已登记的，跳过并报告；高层覆盖低层；低层（非 project）晚到的静默当备选（插件懒激活时先后不定）
+        const taken = blocker(registry.get(key) ?? [], caller.layer);
+        if (taken) {
           ctx.report(`/${command.name} from ${caller.plugin} was skipped: ${taken.entry.plugin} already registered it`);
           return () => {};
         }
@@ -48,9 +62,10 @@ export default definePlugin({
         }
         let entry: CommandEntry = { command, plugin: caller.plugin };
         let prefix = command.prefix;
-        const owner = prefix === undefined ? undefined : activePrefix(prefix);
-        if (prefix !== undefined && owner !== undefined && LAYER_RANK[caller.layer] <= LAYER_RANK[owner.item.layer]) {
-          // 简写被同层或更高层占了：命令照常注册，只是没有简写
+        const owner =
+          prefix === undefined ? undefined : caller.layer === "project" ? activePrefix(prefix) : prefixes.get(prefix)?.find((p) => LAYER_RANK[p.item.layer] === LAYER_RANK[caller.layer]);
+        if (prefix !== undefined && owner !== undefined) {
+          // 简写被同层占了（project 层：被任何一层占了）：命令照常注册，只是没有简写
           ctx.report(`the ${prefix} shortcut for /${command.name} from ${caller.plugin} was skipped: /${owner.key} already uses it`);
           const { prefix: _, prefixHint: __, ...rest } = command;
           entry = { command: rest as typeof command, plugin: caller.plugin };
@@ -59,7 +74,7 @@ export default definePlugin({
         const item: StackedCommand = { entry, layer: caller.layer };
         let stack = registry.get(key);
         if (!stack) registry.set(key, (stack = []));
-        stack.push(item);
+        insertByLayer(stack, item);
         let pItem: { key: string; item: StackedCommand } | undefined;
         if (prefix !== undefined) {
           let pStack = prefixes.get(prefix);

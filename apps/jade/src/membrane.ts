@@ -176,7 +176,8 @@ export function wrap<T>(value: T, owner: Owner, depth = 0): T {
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) return value;
   const out: Record<string, unknown> = {};
-  for (const [k, x] of Object.entries(value)) out[k] = wrap(x, owner, depth + 1);
+  // defineProperty 而不是赋值：JSON.parse 出来的自有键 "__proto__" 赋值会改掉 out 的原型
+  for (const [k, x] of Object.entries(value)) Object.defineProperty(out, k, { value: wrap(x, owner, depth + 1), enumerable: true, writable: true, configurable: true });
   return out as T;
 }
 

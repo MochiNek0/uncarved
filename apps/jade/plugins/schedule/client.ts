@@ -165,8 +165,11 @@ function describe(t: ScheduledTask, loc: string, intl: string): string {
       return m.weekly(WEEK.filter((d) => w.days.includes(d)).map((d) => days[d]).join(m.daySep), w.time);
     case "hourly":
       return m.hourly(w.minute);
-    case "once":
-      return m.once(fullDate(onceAt(w)!, intl));
+    case "once": {
+      const at = onceAt(w);
+      // 认成了只一次却算不出时间点（不该发生）：当自定义显示，不让整页崩
+      return at ? m.once(fullDate(at, intl)) : m.custom(t.cron, !t.recurring);
+    }
     case "custom":
       return m.custom(t.cron, !t.recurring);
   }

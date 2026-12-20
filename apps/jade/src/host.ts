@@ -58,6 +58,11 @@ export interface HostOptions {
   /** 配置文件（第 8 节）：用户层默认 $JADE_HOME/config.json；项目层不写就没有 */
   config?: { user?: string; project?: string };
   flags?: readonly string[];
+  /**
+   * 命令行的第一个参数是个词（不是选项）：可能是插件注册的子命令（cli@1，例如 jade mcp add … --web 里的 --web 是给子命令的）。
+   * 这时不走无会话前端（sessions: false）的精简激活，否则注册子命令的插件不会激活
+   */
+  subcommand?: string;
   safe?: boolean;
   /** 项目层插件的确认（第 7 节）：确认记录和向用户提问的方式。不提供时不加载带代码的项目层插件 */
   trust?: TrustOptions;
@@ -205,16 +210,18 @@ export class PluginHost {
           if (typeof name !== "string" || !CLI_NAME.test(name)) throw new Error(`invalid jade subcommand name ${JSON.stringify(name)}`);
           if (CORE_WORDS.has(name)) throw new Error(`"jade ${name}" belongs to jade itself`);
           if (typeof command.run !== "function") throw new Error(`jade ${name} has no run function`);
-          // 高层（user > bundled）可覆盖低层并保留低层作备选；同层或低层（含 project）重名跳过并报告：抛错会让调用方整个激活失败
-          const taken = this.#cli.get(name)?.at(-1);
-          if (taken && LAYER_RANK[caller.layer] <= LAYER_RANK[taken.layer]) {
+          // 同层重名、或 project 层遇上已登记的，跳过并报告（抛错会让调用方整个激活失败）；
+          // 高层（user > bundled）覆盖低层，晚到的低层（非 project）静默当备选，与激活先后无关（同 commands@1）
+          const stack = this.#cli.get(name) ?? [];
+          const taken = caller.layer === "project" ? stack.at(-1) : stack.find((s) => LAYER_RANK[s.layer] === LAYER_RANK[caller.layer]);
+          if (taken) {
             this.#report(`"jade ${name}" from ${caller.plugin} was skipped: ${taken.entry.plugin} already registered it`);
             return () => {};
           }
           const item = { entry: { command, plugin: caller.plugin }, layer: caller.layer };
-          let stack = this.#cli.get(name);
-          if (!stack) this.#cli.set(name, (stack = []));
-          stack.push(item);
+          if (!this.#cli.has(name)) this.#cli.set(name, stack);
+          const at = stack.findIndex((s) => LAYER_RANK[s.layer] > LAYER_RANK[caller.layer]);
+          stack.splice(at === -1 ? stack.length : at, 0, item);
           const revoke = () => {
             const s = this.#cli.get(name);
             if (!s) return;
@@ -254,7 +261,7 @@ export class PluginHost {
     const frontend = plan.frontend ? byId.get(plan.frontend) : undefined;
     // 无会话前端（如 jade --web，manifest.frontend.sessions === false）：只激活前端自身及其依赖，
     // 跳过无关会话/工具插件；jade@1.plugins() 仍基于 plan.entries 返回完整清单（含 client 与 clientPages）
-    if (frontend?.manifest.frontend?.sessions === false) {
+    if (frontend?.manifest.frontend?.sessions === false && opts.subcommand === undefined) {
       const needed = host.#closure([frontend], byId);
       for (const source of plan.order) {
         if (needed.has(source.manifest.id)) await host.#activate(source);
@@ -291,35 +298,47 @@ export class PluginHost {
     return keep;
   }
 
-  /** 确保某个懒激活插件（及其尚未激活的依赖）已激活 */
-  async ensureActive(id: string): Promise<void> {
-    const pending = this.#pendingLazy.get(id);
-    if (!pending) return;
+  /**
+   * 确保某个懒激活插件（及其尚未激活的依赖）已激活。
+   * 一次把它和还没开始激活的依赖按 plan.order（拓扑序，optional 环已在 resolve 里放开）排成一批依次激活，
+   * 不递归互等：并发调用等正在进行的那批，不会重复激活，optional 互相依赖也不会互等
+   */
+  ensureActive(id: string): Promise<void> {
     const running = this.#activating.get(id);
     if (running) return running;
-    const task = (async () => {
-      for (const svc of [...(pending.manifest.requires ?? []), ...(pending.manifest.optional ?? [])]) {
+    const pending = this.#pendingLazy.get(id);
+    if (!pending) return Promise.resolve();
+    const waiting = new Map([...this.#pendingLazy].filter(([k]) => !this.#activating.has(k)));
+    const needed = this.#closure([pending], waiting);
+    const batch = this.plan.order.filter((s) => needed.has(s.manifest.id));
+    // 依赖里正由更早的调用激活着的：等那几批完成。更早的批次不会反过来等这一批，所以不会互等
+    const earlier = new Set<Promise<void>>();
+    for (const s of batch) {
+      for (const svc of [...(s.manifest.requires ?? []), ...(s.manifest.optional ?? [])]) {
         const providerId = this.plan.providers.get(svc);
-        if (providerId && providerId !== id && this.#pendingLazy.has(providerId)) {
-          await this.ensureActive(providerId);
-        }
+        const running = providerId ? this.#activating.get(providerId) : undefined;
+        if (running) earlier.add(running.catch(() => {}));
       }
-      if (!this.#pendingLazy.delete(id)) return;
-      await this.#activate(pending);
-      await this.#saveFaults();
-    })();
-    this.#activating.set(id, task);
-    try {
-      await task;
-    } finally {
-      this.#activating.delete(id);
     }
+    const task = Promise.all(earlier).then(async () => {
+      try {
+        for (const s of batch) {
+          // 激活前一刻才移出待激活表：激活中 jade@1.services() 仍能列出它的服务
+          this.#pendingLazy.delete(s.manifest.id);
+          await this.#activate(s);
+        }
+        await this.#saveFaults();
+      } finally {
+        for (const s of batch) if (this.#activating.get(s.manifest.id) === task) this.#activating.delete(s.manifest.id);
+      }
+    });
+    for (const s of batch) this.#activating.set(s.manifest.id, task);
+    return task;
   }
 
-  /** 在首次创建/打开会话前，按拓扑顺序激活全部声明为 activation: "session" 的懒激活插件 */
+  /** 在首次创建/打开会话前，按拓扑顺序激活全部声明为 activation: "session" 的懒激活插件（包括别的调用正在激活的） */
   async prepareSession(): Promise<void> {
-    if (this.#pendingLazy.size === 0) return;
-    const toLoad = this.plan.order.filter((s) => s.manifest.activation === "session" && this.#pendingLazy.has(s.manifest.id));
+    const toLoad = this.plan.order.filter((s) => s.manifest.activation === "session" && (this.#pendingLazy.has(s.manifest.id) || this.#activating.has(s.manifest.id)));
     for (const s of toLoad) await this.ensureActive(s.manifest.id);
   }
 
@@ -623,7 +642,18 @@ export class PluginHost {
     const callerActive = this.#active.find((a) => a.owner === owner);
     if (!callerActive?.source.manifest.frontend) throw notFound("only frontend plugins can use jade@1.call");
     if (PluginHost.#deniedPluginCallServices.has(service)) throw notFound(`${service} cannot be called via plugin/call`);
-    if (this.#pendingLazy.has(plugin)) await this.ensureActive(plugin);
+    // 懒激活的目标：先按清单做同样的检查，不放行的调用不触发激活
+    const lazy = this.#pendingLazy.get(plugin);
+    if (lazy || this.#activating.has(plugin)) {
+      if (lazy) {
+        if (lazy.layer === "project") throw notFound(`project plugin ${plugin} cannot be called via plugin/call`);
+        if (!lazy.manifest.provides?.includes(service) || this.plan.providers.get(service) !== plugin) throw notFound(`plugin ${plugin} does not provide ${service}`);
+        if (!lazy.manifest.exposes?.[service]?.includes(method)) {
+          throw notFound(`${plugin} does not expose ${service}.${method} to the browser (plugin.json "exposes")`);
+        }
+      }
+      await this.ensureActive(plugin);
+    }
     const entry = this.#services.get(service);
     if (!entry) throw notFound(`service ${service} is not available`);
     if (entry.provider === this.#core) throw notFound(`${service} is provided by jade itself and cannot be called via plugin/call`);

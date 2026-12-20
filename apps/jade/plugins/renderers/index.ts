@@ -3,7 +3,7 @@
 // 前端负责过滤掉字符串里颜色之外的控制序列。
 // 事件渲染器可以声明它的事件是用户说的话（as: "user"）：项目层插件的这个声明不算数，和 steer@1、withdraw@1 一样，
 // 它们不能替用户说话。
-// 层级覆盖规则（与前端插槽一致）：user > bundled，project 不得覆盖 bundled/user；撤销胜者时低层备选自动恢复。
+// 层级覆盖规则（与前端插槽一致）：user > bundled，与登记先后无关；project 不得覆盖 bundled/user；撤销胜者时低层备选自动恢复。
 
 import { definePlugin, type Caller } from "@uncarved/jade-api";
 import type { EventRenderer, Renderers, ToolRenderer } from "./types.ts";
@@ -26,16 +26,17 @@ function add<T>(
   what: string,
   report: (m: string) => void,
 ): () => void {
-  // 高层（user > bundled）可覆盖低层并保留低层作备选；同层或低层（含 project）重名跳过并报告（同 commands@1）
-  const taken = map.get(key)?.at(-1);
-  if (taken && LAYER_RANK[caller.layer] <= LAYER_RANK[taken.layer]) {
+  // 同层重名、或 project 层遇上已登记的，跳过并报告；高层覆盖低层，晚到的低层（非 project）静默当备选（同 commands@1）
+  const stack = map.get(key) ?? [];
+  const taken = caller.layer === "project" ? stack.at(-1) : stack.find((s) => LAYER_RANK[s.layer] === LAYER_RANK[caller.layer]);
+  if (taken) {
     report(`the renderer for ${what} ${key} from ${caller.plugin} was skipped: ${taken.entry.plugin} already registered one`);
     return () => {};
   }
   const item: Stacked<T> = { entry: { renderer, plugin: caller.plugin }, layer: caller.layer };
-  let stack = map.get(key);
-  if (!stack) map.set(key, (stack = []));
-  stack.push(item);
+  if (!map.has(key)) map.set(key, stack);
+  const at = stack.findIndex((s) => LAYER_RANK[s.layer] > LAYER_RANK[caller.layer]);
+  stack.splice(at === -1 ? stack.length : at, 0, item);
   const revoke = () => {
     const s = map.get(key);
     if (!s) return;
