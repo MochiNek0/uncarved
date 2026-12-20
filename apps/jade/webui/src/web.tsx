@@ -233,6 +233,8 @@ const m = messages(
 const SPLASH_MS = 20_000;
 /** 启动时问 jade --web 的几项（info、folders、plugins）各自最多等这么久，一起问 */
 const STARTUP_API_MS = 5_000;
+/** 设置改了以后攒这么久再交给 jade（和壳） */
+const PREFS_SAVE_MS = 400;
 let splashGone = false;
 const hideSplash = () => {
   if (splashGone) return;
@@ -246,13 +248,15 @@ setTimeout(hideSplash, SPLASH_MS);
 
 let infoError: string | undefined;
 // Storage 是同步的：先取一份，改的时候本地先改、再存到 jade 那边。桌面版的启动页带来了以前存在窗口里的，并进去（只这一次）
-const [info, startFolders, clientPlugins, shellVersion] = await Promise.all([
+const [info, startFolders, savedPrefs, clientPlugins, shellVersion] = await Promise.all([
   api<{ home: string; folder: string | null; version: string | null }>("info", {}, STARTUP_API_MS).catch((e) => {
     infoError = e instanceof Error ? e.message : String(e);
     return { home: "", folder: null, version: null };
   }),
   // 取不到是 undefined：和"一个都没有"分开，免得拿带来的盖掉 jade 那边记的
   api<string[]>("folders", {}, STARTUP_API_MS).catch(() => undefined),
+  // 同样：取不到是 undefined，从来没记过是 null（prefs.sync）
+  api<Record<string, unknown> | null>("prefs", {}, STARTUP_API_MS).catch(() => undefined),
   api<ClientPluginDescriptor[]>("plugins", {}, STARTUP_API_MS).catch(() => [] as ClientPluginDescriptor[]),
   inShell ? getVersion().catch(() => undefined) : Promise.resolve(undefined),
 ]);
@@ -285,6 +289,41 @@ if (startFolders && carriedFolders.length && localStorage.getItem(FOLDERS_CARRIE
     void api("setFolders", { folders }).then(done, () => {});
   } else done();
 }
+// 窗口的设置以 jade 那边记的为准（prefs.ts）。改的时候攒一会儿再交（拖侧栏宽度时一直在改），页面关掉时把攒着的交掉
+{
+  let pending: Record<string, unknown> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const flush = (keepalive = false) => {
+    if (timer) clearTimeout(timer);
+    timer = undefined;
+    if (!pending) return;
+    const body = JSON.stringify({ prefs: pending });
+    pending = undefined;
+    void fetch("/api/setPrefs", { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body, keepalive }).catch(() => {});
+  };
+  prefs.sync(savedPrefs, (patch) => {
+    pending = { ...pending, ...patch };
+    if (!timer) timer = setTimeout(flush, PREFS_SAVE_MS);
+  });
+  window.addEventListener("pagehide", () => flush(true));
+}
+// 桌面版：启动页是另一个 origin，读不到这里的设置；交给壳记一份，它下次打开时照着定主题和语言，不闪成别的颜色
+if (inShell) {
+  let last = "";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  createRoot(() =>
+    createEffect(() => {
+      const next = JSON.stringify(prefs.snapshot());
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (next === last) return;
+        last = next;
+        invoke("remember_prefs", { prefs: next }).catch(() => {});
+      }, PREFS_SAVE_MS);
+    }),
+  );
+}
+
 const storage: Storage = {
   folders: () => folders,
   setFolders(next) {
@@ -380,6 +419,7 @@ const host: Host = inShell
       panel,
       files: shellFiles,
       canConceal: true,
+      restartJade: () => invoke<void>("web_restart"),
     }
   : {
       // 浏览器拿不到文件夹的路径：先让用户输入

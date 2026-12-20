@@ -1,4 +1,6 @@
-// 窗口自己的设置：界面语言、主题、字号、侧栏收没收起和宽度，窗口要不要排除在截图之外（main.tsx 交给 Tauri）。记在 localStorage，改了马上用到 <html> 上。
+// 窗口自己的设置：界面语言、主题、字号、侧栏收没收起和宽度，窗口要不要排除在截图之外（main.tsx 交给 Tauri）。改了马上用到 <html> 上。
+// 以 jade 那边记的为准（$JADE_HOME/state/web.json，web.tsx 启动时取来交给 sync）：端口一变 localStorage 就是另一份，
+// 所以 localStorage 只是这个 origin 的缓存，让第一帧就是上次的样子
 // 这些只关窗口的样子，和 jade 无关（模型、权限模式是 jade 的，在设置里经协议改）
 
 import { createEffect, createRoot, createSignal } from "solid-js";
@@ -43,24 +45,32 @@ interface Saved {
 const DEFAULTS: Saved = { language: "system", theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520, previewNoWrap: false, hideFromCapture: true, checkUpdates: true };
 
 function load(): Saved {
+  let local: Saved = DEFAULTS;
   try {
     const v = JSON.parse(globalThis.localStorage?.getItem(KEY) ?? "null") as Partial<Saved> | null;
-    return { ...DEFAULTS, ...(v && typeof v === "object" ? v : {}) };
-  } catch {
-    return DEFAULTS;
-  }
+    local = { ...DEFAULTS, ...(v && typeof v === "object" ? v : {}) };
+  } catch {}
+  // jade --web 写在页面上的、它记着的主题（同 theme.js）：先照它，sync 之前也不会先画成 localStorage 里旧的那种
+  const saved = globalThis.document?.documentElement?.getAttribute("data-saved-theme");
+  return saved ? { ...local, theme: saved } : local;
 }
 
 export const prefs = createRoot(() => {
   const [saved, setSaved] = createSignal<Saved>(load());
-  const set = (patch: Partial<Saved>) => {
-    const next = { ...saved(), ...patch };
-    setSaved(next);
+  /** 改了的几项交给它（web.tsx：存到 jade 那边）；sync 之前没有 */
+  let save: ((patch: Partial<Saved>) => void) | undefined;
+  const cache = (next: Saved) => {
     try {
       globalThis.localStorage?.setItem(KEY, JSON.stringify(next));
     } catch {
       // 存不下也照常用
     }
+  };
+  const set = (patch: Partial<Saved>) => {
+    const next = { ...saved(), ...patch };
+    setSaved(next);
+    cache(next);
+    save?.(patch);
   };
   /** 上一次插件主题写到 :root 上的变量名，切走时清掉 */
   let appliedVars: string[] = [];
@@ -112,6 +122,21 @@ export const prefs = createRoot(() => {
       return c === "prerelease" || c === "stable" ? c : DEFAULT_CHANNEL;
     },
     setUpdateChannel: (updateChannel: UpdateChannel) => set({ updateChannel }),
+    /** 全部设置（桌面版把它交给壳，启动页照它定主题和语言） */
+    snapshot: (): Readonly<Saved> => saved(),
+    /**
+     * 接上 jade 那边记的。remote：记过的设置；null 是从来没记过（刚升级、刚从桌面版带过来），这时把这里的整份交上去；
+     * undefined 是没取到，照用这里的，之后改的照样交上去（只交改了的几项，不会拿这份可能过时的盖掉别的）
+     */
+    sync(remote: Record<string, unknown> | null | undefined, store: (patch: Partial<Saved>) => void) {
+      save = store;
+      if (remote === null) store(saved());
+      else if (remote) {
+        const next = { ...DEFAULTS, ...(remote as Partial<Saved>) };
+        setSaved(next);
+        cache(next);
+      }
+    },
   };
 });
 

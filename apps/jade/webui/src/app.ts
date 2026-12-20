@@ -29,6 +29,8 @@ const m = messages(
     deleteSession: "Delete this session?",
     deleteSessionDetail: "The conversation is deleted for good, with its sub-agents' conversations. Files it changed stay as they are.",
     restartBusy: "Restart this workspace now?",
+    restartAllBusy: "Restart Jade now?",
+    restartAllBusyDetail: "A reply or a background job is still running. Restarting Jade stops it and restarts every workspace.",
     restartBusyDetail: "A reply or a background job is still running here. Restarting stops it; the conversations reopen afterwards.",
     restart: "Restart",
     deleteFolderSessions: (n: number) => `Its ${n === 1 ? "session is" : `${n} sessions are`} deleted for good. The folder and its files are not touched.`,
@@ -56,6 +58,8 @@ const m = messages(
     deleteSession: "删除这个会话？",
     deleteSessionDetail: "这段对话会被永久删除，连同它的子 Agent 的对话。它改过的文件保持原样。",
     restartBusy: "现在重启这个工作区？",
+    restartAllBusy: "现在重启 Jade？",
+    restartAllBusyDetail: "还有回复或后台任务在运行。重启 Jade 会把它停掉，所有工作区都会重启。",
     restartBusyDetail: "这里还有回复或后台任务在运行，重启会把它停掉；对话之后会重新打开。",
     restart: "重启",
     deleteFolderSessions: (n) => `它的 ${n} 个会话会被永久删除。文件夹和里面的文件不会动。`,
@@ -487,6 +491,14 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
    * 安装好 Jade 后重启这个工作区：有回复或后台任务在跑时先问；关好会话、等旧进程退出，用新版本启动，再把原来开着的会话打开。
    * 用户取消时返回 false
    */
+  /** 重启整个 jade --web（桌面版装好 jade 的新版本后）之前：哪个工作区有会话在跑、有后台任务时先问 */
+  async function confirmRestartAll(ws: string): Promise<boolean> {
+    const busy = Object.values(state.sessions).some((s) => s.busy && !s.watch) || Object.values(state.jobs).some((j) => !j.done);
+    if (!busy) return true;
+    const answer = await ask(ws, "select", { title: m().restartAllBusy, detail: m().restartAllBusyDetail, options: [{ label: m().restart, value: "restart" }, { label: m().cancel, value: "cancel", current: true }] } as SelectParams & InputParams, undefined, { icon: "update" });
+    return answer === "restart";
+  }
+
   async function restartWorkspace(ws: string): Promise<boolean> {
     const c = conns.get(ws);
     if (!c) return (await connect(ws)) !== undefined;
@@ -1375,6 +1387,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     jadeUpdateStatus,
     jadeUpdateLog,
     restartWorkspace,
+    confirmRestartAll,
     reconnect,
     loadActivity,
     modelOptions,

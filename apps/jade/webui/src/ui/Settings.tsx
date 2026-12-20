@@ -48,6 +48,8 @@ const m = messages(
     restarting: "Restarting…",
     jadeInstalled: (v: string) => `Jade ${v} is installed. Restart this workspace to run its sessions on it; other workspaces will use it next time they start. This window (jade --web) keeps running the old version until you quit and reopen Jade Desktop, or restart jade --web.`,
     restartWorkspace: "Restart workspace",
+    jadeInstalledShell: (v: string) => `Jade ${v} is installed. Restart Jade to use it: the window reloads and every workspace restarts.`,
+    restartJade: "Restart Jade",
     jadeUpdateBusy: "Another jade is installing an update. Try again when it finishes.",
     jadeUpdateUnsupportedInstall: "This jade can't update itself: the package manager it was installed with wasn't found.",
     jadeUpdateFailedRecently: "This version failed to install recently.",
@@ -108,6 +110,8 @@ const m = messages(
     restarting: "正在重启…",
     jadeInstalled: (v) => `Jade ${v} 已安装。重启当前工作区后它的会话改用新版本；其他工作区下次启动时使用新版本。这个窗口本身（jade --web）仍在运行旧版本，退出并重新打开 Jade 桌面版（或重启 jade --web）后才完全生效。`,
     restartWorkspace: "重启工作区",
+    jadeInstalledShell: (v) => `Jade ${v} 已安装。重启 Jade 后生效：窗口会重新加载，所有工作区都会重启。`,
+    restartJade: "重启 Jade",
     jadeUpdateBusy: "另一个 Jade 正在安装更新，完成后再试。",
     jadeUpdateUnsupportedInstall: "这个 Jade 不能自动更新：找不到安装它的包管理器。",
     jadeUpdateFailedRecently: "这个版本最近安装失败过。",
@@ -286,7 +290,7 @@ function DesktopVersion(props: { app: App; ws: string | undefined; updates: Desk
 }
 
 /** Jade 本身的检查、后台安装和重启：安装记录持久化，重开设置也能看到待重启版本 */
-function JadeVersion(props: { app: App; ws: string; supported: boolean }) {
+function JadeVersion(props: { app: App; ws: string; supported: boolean; restartJade?: (() => Promise<void>) | undefined }) {
   type Status =
     | { kind: "idle" }
     | { kind: "checking" }
@@ -357,6 +361,16 @@ function JadeVersion(props: { app: App; ws: string; supported: boolean }) {
       setStatus({ kind: "failed", why: why(e) });
     }
   };
+  // 桌面版：连 jade --web 一起重启，窗口会换到启动页再回来；失败时（比如旧的壳没有这个命令）照旧可以只重启工作区
+  const restartAll = async (latest: string, restartJade: () => Promise<void>) => {
+    if (!(await props.app.confirmRestartAll(props.ws))) return;
+    setStatus({ kind: "restarting" });
+    try {
+      await restartJade();
+    } catch (e) {
+      setStatus({ kind: "failed", why: why(e), latest });
+    }
+  };
   const viewLog = async () => {
     if (log()) return setLog(undefined);
     setLogError(undefined);
@@ -382,7 +396,17 @@ function JadeVersion(props: { app: App; ws: string; supported: boolean }) {
         </>
       );
     if (s.kind === "installing") return m().updating;
-    if (s.kind === "installed")
+    if (s.kind === "installed") {
+      const restartJade = props.restartJade;
+      if (restartJade)
+        return (
+          <>
+            {m().jadeInstalledShell(s.latest)} ·{" "}
+            <button class="link" onClick={() => void restartAll(s.latest, restartJade)}>
+              {m().restartJade}
+            </button>
+          </>
+        );
       return (
         <>
           {m().jadeInstalled(s.latest)} ·{" "}
@@ -391,6 +415,7 @@ function JadeVersion(props: { app: App; ws: string; supported: boolean }) {
           </button>
         </>
       );
+    }
     if (s.kind === "restarting") return m().restarting;
     if (s.kind === "failed")
       return (
@@ -414,7 +439,7 @@ function JadeVersion(props: { app: App; ws: string; supported: boolean }) {
   );
 }
 
-export function Settings(props: { app: App; updates?: DesktopUpdateController | undefined; canConceal?: boolean }) {
+export function Settings(props: { app: App; updates?: DesktopUpdateController | undefined; canConceal?: boolean; restartJade?: (() => Promise<void>) | undefined }) {
   const st = props.app.state;
   const page = () => st.settings ?? "general";
   const setPage = (p: SettingsPage) => props.app.openSettings(p);
@@ -586,7 +611,7 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
                 <Show when={ws()} keyed fallback={<p class="t-dim">{m().openFolder}</p>}>
                   {(workspace) => (
                     <Ready>
-                      <JadeVersion app={props.app} ws={workspace} supported={w()?.info?.services.update === true} />
+                      <JadeVersion app={props.app} ws={workspace} supported={w()?.info?.services.update === true} restartJade={props.restartJade} />
                     </Ready>
                   )}
                 </Show>

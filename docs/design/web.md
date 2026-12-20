@@ -91,6 +91,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 |---|---|---|
 | `info` | `homeDir`、`initial_folder`、`getVersion` | 主目录、启动时给的文件夹、jade 的版本 |
 | `folders`、`setFolders` | 外壳的 `localStorage` | 用户加的文件夹记在 `$JADE_HOME/state/web.json`：端口会变，`localStorage` 按 origin 分，会丢；浏览器和桌面版看到同一份 |
+| `prefs`、`setPrefs` | 外壳的 `localStorage`（`jade.prefs`） | 窗口的设置也记在 `state/web.json` 的 `prefs` 里，以它为准，`localStorage` 只是这个 origin 的缓存（第一帧用）。`setPrefs` 只交改了的几项，jade 并进去；从来没记过时（`prefs` 给 `null`）界面把自己的整份交上来。`jade --web` 给页面时把记着的主题写在 `<html data-saved-theme>` 上，`theme.js` 和 `prefs.ts` 先照它，换了端口、别的窗口改过时启动画面的底色也不会先错再变 |
 | `listDir`、`readText` | `panel.rs` | 规则照搬：相对路径不能出工作区（解开链接后也是），绝对路径只读；目录最多 2000 项、`.git` 不列、按需问 `git check-ignore`；文本最大 1 MB，有 NUL 或不是 UTF-8 的算二进制 |
 | `image` | `read_image` | 只给 png、jpeg、gif、webp，限大小，原样返回字节 |
 | `remoteImage` | `fetch_image`（`remote_image.rs`） | Markdown 预览里网上的图片（PNG/JPEG/GIF/WebP/SVG，看魔数/内容，限 5 MB，15 s 超时），缓存在 `$JADE_HOME/cache/remote-images`（TTL 7 天，启动时后台清理过期），原样返回字节和 `Content-Type` |
@@ -129,7 +130,8 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 - **权限**：127.0.0.1 的页面对 Tauri 是远程网址，默认调不了命令。`web_start` 读到端口后在运行时加一份 capability（`CapabilityBuilder`，只对 `http://127.0.0.1:<这个端口>/*` 和主窗口），放行的是浏览器做不到的那几个（`lib.rs` 的 `WEB_PERMISSIONS`）：窗口的标题栏按钮、`set_content_protected`、选文件夹和图片的对话框、拖放事件、`open_url`、`open_link`、`update_*`、应用的版本。`jade_status`、`jade_install`、`web_start` 只给本地的启动页（`capabilities/default.json`）。HTML 预览的服务在另一个随机端口上（由 jade 起，4.7），这份权限管不到它的页面。自定义命令要能被 capability 点名，`build.rs` 列了命令清单（`AppManifest`）；有了清单，本地页面要用的也得在 default.json 里写上。
 - **没有另起一座桥**：页面里照常用 Tauri 自己的 `invoke`（有 `__TAURI_INTERNALS__` 就是在窗口里），`web.tsx` 在窗口里时补上 `pickFolder`（系统对话框）、附件的选图和拖放、`updates`、`conceal`、窗口按钮；浏览器里用浏览器的办法或不提供。工作区的文件、附件和远程预览图片的字节、"用默认程序打开"、终端、HTML 预览在两边都走 jade 的 `/api` / `/ws`。jade/webui 的 CSP 为此放行了 `ipc:`、`http://ipc.localhost`（Windows 上 Tauri 的 IPC）、`https://api.github.com`（桌面版的更新检查）和 `frame-src http://127.0.0.1:<预览端口>`（见 4.7）。
 - **令牌**放在网页自己的 `localStorage`（按 origin 含端口隔离）：启动页（`tauri.localhost` 或开发时的 `localhost:1420`）打开带令牌的网址时页面把 `?token=` 收起来并从地址栏去掉，之后的 `/api` 和 `/ws` 都带它；不设 Cookie，别的本地端口拿不到。`jade --web` 重启后令牌变了，旧页面会收到 401，提示用户重新打开壳或命令行给的网址。
-- **窗口里存的东西**（`jade.prefs`、更新检查的时间、加过的文件夹）原来在启动页那个 origin 的 localStorage 里。启动页打开网址时带在 `#carry=` 后面，网页（`src/carry.ts`，在 `prefs.ts` 读之前）只收自己还没有的键；文件夹并进 jade 记的 `state/web.json`。
+- **窗口里存的东西**（`jade.prefs`、更新检查的时间、加过的文件夹）原来在启动页那个 origin 的 localStorage 里。启动页打开网址时带在 `#carry=` 后面，网页（`src/carry.ts`，在 `prefs.ts` 读之前）只收自己还没有的键；文件夹并进 jade 记的 `state/web.json`（只并一次），设置在 jade 那边还没记过时交上去一次。之后设置由网页改：网页在桌面版里把整份交给壳（`remember_prefs`，壳的配置目录里的 `window-prefs.json`），启动页打开时先取来（`src/prefs.ts`，`remembered_prefs`）收进自己的 `localStorage`，主题和语言照它，不闪成别的颜色。
+- **重启 Jade**：设置 → 关于里装好 jade 的新版本后，桌面版给"重启 Jade"（壳的 `web_restart`）：停掉 `jade --web` 和它起的工作区，回启动页，启动页照常再起，窗口和各个工作区都用上新版本。浏览器里 `jade --web` 没法从页面重启，提示用户自己重启它。
 - **退出**：`jade --web` 自己退出时窗口回到启动页（`?exited=` 带退出码和 stderr 的最后几行）；关窗口、装更新时（`stop_jades`）关它的 stdin 等 5 s，还在就结束它（它关掉自己起的 `jade --desktop`）。重启后端口可能变，每次加一份新的 capability。
 - Rust 这一侧删掉了 `jade_start`、`jade_send`、`jade_stop`、`initial_folder`、`open_file`、`read_image`、`fetch_image`、`list_dir`、`read_text`、`term_*`、`preview_root`（都在 jade 那边了，`panel.rs`、`preview.rs`、`remote_image.rs` 及 `reqwest`/`rustls` 依赖也已删掉）；桌面版的更新留在壳里，终端、HTML 预览和远程图片缓存两边共用同一份。
 
