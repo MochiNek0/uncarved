@@ -472,6 +472,8 @@ const WEB_PERMISSIONS: &[&str] = &[
     "dialog:allow-open",
     "allow-open-url",
     "allow-open-link",
+    "allow-web-restart",
+    "allow-remember-prefs",
     "allow-update-pending",
     "allow-update-download",
     "allow-update-install",
@@ -709,6 +711,56 @@ pub(crate) fn recover_after_failed_update(app: &AppHandle, why: &str) {
     if let Some(launcher) = launcher {
         back_to_launcher(app, &launcher, why);
     }
+}
+
+/// 重启 jade --web（装好 jade 的新版本后，让窗口本身也用上它）：停掉它和它起的各个工作区，回到启动页，启动页照常再起。
+/// 是我们停的：退出监听线程看 running 已经清掉，不跳回启动页说"jade 停了"
+#[tauri::command]
+async fn web_restart(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let web = app.state::<Web>();
+        // 和 web_start 互斥：停的时候不会有一个正在起
+        let _guard = web.start_lock.lock().unwrap();
+        let launcher = web.launcher.lock().unwrap().clone().ok_or("the start page is not known")?;
+        stop_jades(&app);
+        web.stopping.store(false, Ordering::SeqCst);
+        let mut back = launcher;
+        back.set_query(None);
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.set_content_protected(false);
+            w.navigate(back).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 窗口的设置（jade.prefs）的一份副本，在壳的配置目录里。设置由网页（jade --web 那边）改，启动页是另一个 origin，
+/// 读不到网页的 localStorage：网页改了交给壳（remember_prefs），启动页打开时取（remembered_prefs），照它定主题和语言
+const PREFS_FILE: &str = "window-prefs.json";
+const PREFS_MAX: usize = 64 * 1024;
+
+fn prefs_ok(s: &str) -> bool {
+    s.len() <= PREFS_MAX && serde_json::from_str::<serde_json::Value>(s).is_ok_and(|v| v.is_object())
+}
+
+#[tauri::command]
+fn remember_prefs(app: AppHandle, prefs: String) -> Result<(), String> {
+    if !prefs_ok(&prefs) {
+        return Err("prefs must be a JSON object of at most 64 KB".into());
+    }
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!("{PREFS_FILE}.tmp"));
+    fs::write(&tmp, prefs).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, dir.join(PREFS_FILE)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn remembered_prefs(app: AppHandle) -> Option<String> {
+    let s = fs::read_to_string(app.path().app_config_dir().ok()?.join(PREFS_FILE)).ok()?;
+    prefs_ok(&s).then_some(s)
 }
 
 /// jade 的 stdin 的写线程：按顺序写收到的行；发送端都没了（stop）就写完排着的行、关掉 stdin。写失败（jade 退出了）就不再写
@@ -992,6 +1044,9 @@ pub fn run() {
             jade_status,
             jade_install,
             web_start,
+            web_restart,
+            remember_prefs,
+            remembered_prefs,
             open_url,
             open_link,
             update::update_download,

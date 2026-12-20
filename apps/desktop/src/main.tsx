@@ -5,6 +5,7 @@
 // 窗口自己存的东西（设置、加过的文件夹、更新检查的时间）原来在这一页的 localStorage 里；网页换了 origin 拿不到，
 // 所以打开时带在网址的 # 后面（carry），网页那边只在自己还没有时收下（apps/jade/webui/src/carry.ts）
 
+import "./prefs.ts";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { createSignal, Match, onMount, Switch } from "solid-js";
 import { createStore } from "solid-js/store";

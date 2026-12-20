@@ -15,6 +15,7 @@
     "allow-jade-status",
     "allow-jade-install",
     "allow-web-start",
+    "allow-remembered-prefs",
     "allow-open-url"
   ]
 }
