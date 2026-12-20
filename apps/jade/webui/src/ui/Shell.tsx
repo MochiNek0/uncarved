@@ -200,7 +200,8 @@ export function Shell(props: { app: App; host: Host }) {
       )
     : undefined;
   // 后台检查：启动画面淡出之后查一次，之后每次查完隔 CHECK_EVERY_MS 再查（比缓存的有效期稍长，必定联网）。
-  // 设置里打开、关掉自动更新马上生效。开发时（bunx tauri dev）不查
+  // 设置里打开、关掉自动更新马上生效。只有界面自己跑在 Vite 开发服务器上时不查；
+  // bunx tauri dev 的壳打开的是 jade --web 发的构建产物（webui/ui），DEV 恒为 false，照样会查
   const [restored, setRestored] = createSignal(false);
   onMount(() => void desktopUpdates?.restore().finally(() => setRestored(true)));
   createEffect(() => {
@@ -307,7 +308,8 @@ export function Shell(props: { app: App; host: Host }) {
   window.addEventListener("keydown", onKey);
   onCleanup(() => window.removeEventListener("keydown", onKey));
 
-  // Markdown 里的链接（对话、预览）：WebView 里 target=_blank 什么也不做，交给系统浏览器；别的写法（相对路径、#锚点）不跳走窗口
+  // Markdown 里的链接（对话、预览）：WebView 里 target=_blank 什么也不做，交给系统浏览器；别的写法（相对路径、#锚点）不跳走窗口。
+  // 看原样写的 href：界面跑在 http://127.0.0.1 上，link.href 会把相对路径、#锚点也解析成 http:// 的地址
   const openLink = props.host.openLink;
   if (openLink) {
     const onLink = (e: MouseEvent) => {
@@ -315,7 +317,8 @@ export function Shell(props: { app: App; host: Host }) {
       const link = e.target.closest<HTMLAnchorElement>("a[href]");
       if (!link?.closest(".md")) return;
       e.preventDefault();
-      if (/^(https?:|mailto:)/i.test(link.href)) openLink(link.href).catch((err) => console.warn(`cannot open ${link.href}`, err));
+      const raw = link.getAttribute("href")?.trim() ?? "";
+      if (/^(https?:|mailto:)/i.test(raw)) openLink(link.href).catch((err) => console.warn(`cannot open ${link.href}`, err));
     };
     window.addEventListener("click", onLink);
     onCleanup(() => window.removeEventListener("click", onLink));
@@ -509,8 +512,9 @@ function ToolbarButtons(props: { app: App }) {
         const visible = () => {
           if (!act.when) return true;
           try {
-            return act.when(ctx);
-          } catch {
+            return act.when(ctx) !== false;
+          } catch (e) {
+            console.warn(`plugin ${act.plugin} toolbar.when failed:`, e);
             return false;
           }
         };

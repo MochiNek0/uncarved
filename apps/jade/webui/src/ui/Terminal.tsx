@@ -111,6 +111,8 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
       (shown) => {
         if (shown)
           requestAnimationFrame(() => {
+            // 这一帧之前 tab 关了：xterm 已经 dispose
+            if (gone) return;
             refit();
             term.focus();
           });
@@ -119,7 +121,10 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
   );
   // 换主题（包括跟着系统换）时换颜色
   const dark = globalThis.matchMedia?.("(prefers-color-scheme: dark)");
-  const recolor = () => requestAnimationFrame(() => (term.options.theme = theme()));
+  const recolor = () =>
+    requestAnimationFrame(() => {
+      if (!gone) term.options.theme = theme();
+    });
   createEffect(on(prefs.theme, recolor, { defer: true }));
   dark?.addEventListener("change", recolor);
 

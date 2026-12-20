@@ -125,11 +125,15 @@ export function createSlotRegistry() {
     const overviews: Entry<WebOverviewCard>[] = [];
     const messageActions: Entry<WebMessageAction>[] = [];
 
-    function push<T>(list: Entry<T>[], meta: PluginMeta, item: T): WebDisposer {
+    /** loadClientPlugins 按清单登记的占位页；同一插件之后登记的同 id 真实页沿用它的 seq，换下占位页时在导航里的位置不变 */
+    const placeholders = new Set<Entry<WebPage>>();
+
+    function push<T>(list: Entry<T>[], meta: PluginMeta, item: T, onEntry?: (e: Entry<T>) => void, keepSeq?: number): WebDisposer {
       // 保留稳定引用，避免无关插槽变动导致 SolidJS <For> 销毁重挂全部侧栏/工具栏插件
       const registered: Registered<T> = { ...item, plugin: meta.id, layer: meta.layer };
-      const entry: Entry<T> = { meta, item, seq: ++seq, registered };
+      const entry: Entry<T> = { meta, item, seq: keepSeq ?? ++seq, registered };
       list.push(entry);
+      onEntry?.(entry);
       bump();
       let done = false;
       return () => {
@@ -143,6 +147,25 @@ export function createSlotRegistry() {
       };
     }
 
+    function addPage(meta: PluginMeta, spec: WebPage, placeholder = false): WebDisposer {
+      reqId(spec?.id, "page");
+      if (typeof spec.render !== "function") throw new Error(`page ${spec.id}: render must be a function`);
+      const where = spec.where ?? "sidebar";
+      if (!placeholder) {
+        const stub = [...placeholders].find((e) => e.meta.id === meta.id && e.item.id === spec.id && e.item.where === where);
+        return push(pages, meta, { ...spec, where }, undefined, stub?.seq);
+      }
+      const mine: Entry<WebPage>[] = [];
+      const dispose = push(pages, meta, { ...spec, where }, (e) => {
+        mine.push(e);
+        placeholders.add(e);
+      });
+      return () => {
+        for (const e of mine) placeholders.delete(e);
+        dispose();
+      };
+    }
+
     const reqId = (id: unknown, kind: string) => {
       if (typeof id !== "string" || !id.trim()) throw new Error(`${kind}: id must be a non-empty string`);
     };
@@ -150,9 +173,11 @@ export function createSlotRegistry() {
     const registry = {
       version: ver,
       addPage(meta: PluginMeta, spec: WebPage): WebDisposer {
-        reqId(spec?.id, "page");
-        if (typeof spec.render !== "function") throw new Error(`page ${spec.id}: render must be a function`);
-        return push(pages, meta, { ...spec, where: spec.where ?? "sidebar" });
+        return addPage(meta, spec);
+      },
+      /** loadClientPlugins 用：按清单登记占位页，等真实页接管 */
+      addPlaceholderPage(meta: PluginMeta, spec: WebPage): WebDisposer {
+        return addPage(meta, spec, true);
       },
       addSidebar(meta: PluginMeta, spec: WebSidebarSection): WebDisposer {
         reqId(spec?.id, "sidebar");
@@ -347,6 +372,7 @@ export function createSlotRegistry() {
         statuses.length = 0;
         overviews.length = 0;
         messageActions.length = 0;
+        placeholders.clear();
         bump();
       },
     };
@@ -425,7 +451,7 @@ export async function loadClientPlugins(
     };
     for (const page of p.pages!) {
       const where = page.where ?? "sidebar";
-      const d = registry.addPage(p, {
+      const d = registry.addPlaceholderPage(p, {
         id: page.id,
         where,
         title: titleOf(page.title),
@@ -445,6 +471,17 @@ export async function loadClientPlugins(
             note.textContent = ctx.locale.startsWith("zh") ? "正在加载…" : "Loading…";
             el.append(note);
           }, 120);
+          const fail = (e: unknown, what: string) => {
+            clearTimeout(spinTimer);
+            if (gone) return;
+            const err = e instanceof Error ? e.message : String(e);
+            el.textContent = "";
+            const box = el.ownerDocument.createElement("div");
+            box.className = "slot-error t-error";
+            box.textContent = `${p.id}: ${err}`;
+            el.append(box);
+            console.warn(`jade: browser client for plugin ${p.id} ${what}: ${err}`);
+          };
           void ensureLoaded().then(
             () => {
               clearTimeout(spinTimer);
@@ -452,23 +489,20 @@ export async function loadClientPlugins(
               el.textContent = "";
               const real = registry.page(page.id, where);
               if (!real || real.plugin !== p.id) return;
-              const c = real.render(el, ctx);
+              // 真实页的 render 同步抛错：和加载失败一样画 .slot-error（不然成了没人接的 rejection 和一块空白）
+              let c: ReturnType<typeof real.render>;
+              try {
+                c = real.render(el, ctx);
+              } catch (e) {
+                fail(e, `page ${page.id} failed to render`);
+                return;
+              }
               if (typeof c === "function") {
                 if (gone) c();
                 else realCleanup = c;
               }
             },
-            (e: unknown) => {
-              clearTimeout(spinTimer);
-              if (gone) return;
-              const err = e instanceof Error ? e.message : String(e);
-              el.textContent = "";
-              const box = el.ownerDocument.createElement("div");
-              box.className = "slot-error t-error";
-              box.textContent = `${p.id}: ${err}`;
-              el.append(box);
-              console.warn(`jade: browser client for plugin ${p.id} failed to load: ${err}`);
-            },
+            (e: unknown) => fail(e, "failed to load"),
           );
           return () => {
             gone = true;

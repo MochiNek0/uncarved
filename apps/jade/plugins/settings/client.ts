@@ -148,6 +148,8 @@ function renderPluginCard(
   let cardCleanups: (() => void)[] = [];
   let progressRow: HTMLElement | undefined;
   let progressSpan: HTMLElement | undefined;
+  /** 重画前焦点在哪个文本框：draw() 整张卡重建，保存时（Enter）那个框又被 disable，保存完再把焦点还回去 */
+  let focusKey: string | undefined;
 
   const clearCard = () => {
     for (const fn of cardCleanups) fn();
@@ -232,6 +234,8 @@ function renderPluginCard(
   };
 
   const draw = () => {
+    const active = card.ownerDocument.activeElement;
+    if (active instanceof HTMLInputElement && card.contains(active) && active.dataset.field) focusKey = active.dataset.field;
     clearCard();
     card.textContent = "";
     const m = msg(ctx.locale);
@@ -275,7 +279,9 @@ function renderPluginCard(
         const wrap = h("div", { className: "key-field" });
         const draft = drafts.get(f.key);
         const savedEl = h("span", { className: "key-saved" }, h("span", { className: "key-dot ok" }), ` ${m.saved}`);
-        const input = h("input", { type: f.secret ? "password" : "text", disabled: Boolean(f.disabled) });
+        // 保存中和别的控件一样不能改：不然保存时改的字和返回的结果对不上
+        const input = h("input", { type: f.secret ? "password" : "text", disabled: Boolean(f.disabled) || Boolean(busyKey) });
+        input.dataset.field = f.key;
         input.value = draft ?? (f.secret ? "" : f.value);
         input.placeholder = f.placeholder ?? "";
         input.autocomplete = "off";
@@ -336,6 +342,13 @@ function renderPluginCard(
       list.append(row);
     }
     card.append(list);
+    if (focusKey) {
+      const el = list.querySelector<HTMLInputElement>(`input[data-field="${CSS.escape(focusKey)}"]`);
+      if (el && !el.disabled) {
+        el.focus();
+        focusKey = undefined;
+      } else if (!busyKey) focusKey = undefined;
+    }
 
     progressSpan = h("span");
     progressRow = h("div", { className: "field-note" }, ctx.icon("busy", { size: 14, spin: true }), progressSpan);

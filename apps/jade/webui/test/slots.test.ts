@@ -317,4 +317,57 @@ describe("slot registry", () => {
     expect(imports).toBe(1);
     expect(rendered).toBe(2);
   });
+
+  test("a lazy page keeps its place among same-order pages when the real page takes over", async () => {
+    const reg = createSlotRegistry();
+    const noop = () => {};
+    await loadClientPlugins(
+      [{ id: "acme/lazy", layer: "bundled", url: "/lazy.js", pages: [{ id: "a", where: "settings", title: "A" }] }],
+      async () => ({ default: (web: { page(spec: unknown): unknown }) => void web.page({ id: "a", where: "settings", title: "A", render: noop }) }),
+      reg,
+    );
+    reg.addPage({ id: "acme/other", layer: "bundled" }, { id: "b", where: "settings", title: "B", render: noop });
+    expect(reg.pages("settings").map((p) => p.id)).toEqual(["a", "b"]);
+    const el = { textContent: "", ownerDocument: { createElement: () => ({}) }, append() {} } as unknown as HTMLElement;
+    reg.page("a", "settings")!.render(el, { locale: "en" } as never);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(reg.page("a", "settings")!.render).toBe(noop);
+    expect(reg.pages("settings").map((p) => p.id)).toEqual(["a", "b"]);
+  });
+
+  test("a lazy page whose real render throws shows the slot error instead of an unhandled rejection", async () => {
+    const reg = createSlotRegistry();
+    await loadClientPlugins(
+      [{ id: "acme/broken", layer: "bundled", url: "/broken.js", pages: [{ id: "x", where: "settings", title: "X" }] }],
+      async () => ({
+        default: (web: { page(spec: unknown): unknown }) =>
+          void web.page({
+            id: "x",
+            where: "settings",
+            title: "X",
+            render() {
+              throw new Error("boom");
+            },
+          }),
+      }),
+      reg,
+    );
+    const appended: { className: string; textContent: string }[] = [];
+    const el = {
+      textContent: "",
+      ownerDocument: { createElement: () => ({ className: "", textContent: "" }) },
+      append(n: { className: string; textContent: string }) {
+        appended.push(n);
+      },
+    } as unknown as HTMLElement;
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      reg.page("x", "settings")!.render(el, { locale: "en" } as never);
+      await new Promise((r) => setTimeout(r, 10));
+    } finally {
+      console.warn = warn;
+    }
+    expect(appended.map((n) => [n.className, n.textContent])).toEqual([["slot-error t-error", "acme/broken: boom"]]);
+  });
 });

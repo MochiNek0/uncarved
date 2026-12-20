@@ -1,12 +1,12 @@
 // jade --web 提供的这一页的入口（docs/design/web.md 4.5、第 5 节）：和以前的 main.tsx 一样起 createApp 和 Shell，
 // 管道是到 jade --web 的 WebSocket（/ws，那边起 jade --desktop），宿主能力是 /api/<方法>。
 // 两种地方打开它：
-// - 浏览器：系统的选文件夹对话框、拖进来的文件的路径、桌面版的更新、网上的图片缓存都没有，或者换成简单的办法；
+// - 浏览器：系统的选文件夹对话框、拖进来的文件的路径、桌面版的更新都没有，或者换成简单的办法（网上的图片两边都经 /api/remoteImage）；
 // - 桌面版的窗口（Rust 起的 jade --web，有 __TAURI_INTERNALS__）：这些经 Tauri 的命令做，Rust 只给这一页的端口放行那几个（lib.rs 的 WEB_PERMISSIONS）
 // 终端（/api/shells、/ws/term，web.md 4.6）和 HTML 预览（/api/previewUrl 加另一个端口的只读服务，4.7）都在 jade 进程里，两边一样，不经过壳
 // 先取令牌（它会把 ?token= 从地址栏去掉），再读 #carry=
 import { authHeaders, webToken, wsProtocols } from "./auth.ts";
-import { carriedFolders } from "./carry.ts";
+import { carriedFolders, FOLDERS_CARRIED } from "./carry.ts";
 import { getVersion } from "@tauri-apps/api/app";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -22,6 +22,7 @@ import { autoHideScrollbars } from "./scrollbars.ts";
 import { type ClientPluginDescriptor, loadClientPlugins } from "./slots.ts";
 import { base64, type Files } from "./ui/Composer.tsx";
 import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
+import { WindowControls } from "./ui/Window.tsx";
 import { checkForUpdate, checkedAt } from "./updates.ts";
 import { lockWheelAxis } from "./wheel.ts";
 import "./styles.css";
@@ -49,6 +50,9 @@ async function api<T = unknown>(method: string, params: Record<string, unknown> 
 }
 
 /** 一根管道：/ws?cwd=…，那边在这个文件夹里起 jade --desktop，一条消息一行 */
+/** 关工作区时等 jade 退出的上限：比服务端的 STOP_MS + KILL_MS 长一点 */
+const CLOSE_WAIT_MS = 7_000;
+
 const wsSpawn: Spawn = (cwd, on) =>
   new Promise((resolve) => {
     const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?cwd=${encodeURIComponent(cwd)}`, wsProtocols());
@@ -84,9 +88,16 @@ const wsSpawn: Spawn = (cwd, on) =>
         else if (ws.readyState === WebSocket.CONNECTING) early.push(line);
       },
       close: () => {
-      early.length = 0;
-      ws.close();
-    },
+        early.length = 0;
+        if (ws.readyState !== WebSocket.OPEN) {
+          ws.close();
+          return;
+        }
+        // 请 jade --web 停掉这个 jade，等它真的退出（$exit）再算关了，免得新起的 jade 和旧的抢会话；它卡住时过一会儿直接断开
+        ws.send('{"$close":true}');
+        const fallback = setTimeout(() => ws.close(), CLOSE_WAIT_MS);
+        ws.addEventListener("close", () => clearTimeout(fallback));
+      },
     });
   });
 
@@ -240,26 +251,39 @@ const [info, startFolders, clientPlugins, shellVersion] = await Promise.all([
     infoError = e instanceof Error ? e.message : String(e);
     return { home: "", folder: null, version: null };
   }),
-  api<string[]>("folders", {}, STARTUP_API_MS).catch(() => [] as string[]),
+  // 取不到是 undefined：和"一个都没有"分开，免得拿带来的盖掉 jade 那边记的
+  api<string[]>("folders", {}, STARTUP_API_MS).catch(() => undefined),
   api<ClientPluginDescriptor[]>("plugins", {}, STARTUP_API_MS).catch(() => [] as ClientPluginDescriptor[]),
   inShell ? getVersion().catch(() => undefined) : Promise.resolve(undefined),
 ]);
 // 没有令牌或令牌过期（jade --web 重启过）：界面起来了也什么都做不了，直接说怎么办
 if (!webToken() || infoError?.startsWith("info: 401")) {
   hideSplash();
-  const root = document.getElementById("root")!;
-  root.textContent = "";
-  const p = document.createElement("p");
-  p.className = "unauthorized";
-  p.textContent = m().unauthorized;
-  root.append(p);
+  // 桌面版的窗口没有系统标题栏：留一行能拖动、有关闭按钮的，不然关不掉
+  render(
+    () => (
+      <>
+        {inShell && (
+          <div class="window-bar" data-tauri-drag-region>
+            <WindowControls />
+          </div>
+        )}
+        <p class="unauthorized">{m().unauthorized}</p>
+      </>
+    ),
+    document.getElementById("root")!,
+  );
   await new Promise<never>(() => {}); // 不再往下起界面
 }
-let folders = startFolders;
-const added = carriedFolders.filter((f) => !folders.includes(f));
-if (added.length) {
-  folders = [...folders, ...added];
-  void api("setFolders", { folders }).catch(() => {});
+let folders = startFolders ?? [];
+// 带来的文件夹只并一次，而且要先知道 jade 那边记着哪些（取不到就下次再说）
+if (startFolders && carriedFolders.length && localStorage.getItem(FOLDERS_CARRIED) === null) {
+  const added = carriedFolders.filter((f) => !folders.includes(f));
+  const done = () => localStorage.setItem(FOLDERS_CARRIED, "1");
+  if (added.length) {
+    folders = [...folders, ...added];
+    void api("setFolders", { folders }).then(done, () => {});
+  } else done();
 }
 const storage: Storage = {
   folders: () => folders,
@@ -312,7 +336,10 @@ const shellFiles: Files = {
     // 拖进窗口的文件：Tauri 的 drag-drop 事件
     void listen<{ paths: string[] }>("tauri://drag-drop", (e) => {
       if (e.payload.paths.length) handler(e.payload.paths);
-    }).then((f) => (gone ? f() : (off = f)));
+    }).then(
+      (f) => (gone ? f() : (off = f)),
+      () => {},
+    );
     return () => {
       gone = true;
       off?.();
@@ -374,8 +401,12 @@ render(() => <Shell app={app} host={host} />, document.getElementById("root")!);
 for (const f of failedClientPlugins) app.toast(m().pluginLoadFailed(f.id, f.error), "warning");
 if (infoError) app.toast(`${m().infoFailed} (${infoError})`, "error");
 
-// 操作电脑的中途改了设置：马上照着改
-if (inShell) createRoot(() => createEffect(on(prefs.hideFromCapture, () => void protect().catch(() => {}), { defer: true })));
+if (inShell) {
+  // 上一页可能在操作电脑的中途刷新或停掉，窗口还藏着：先放出来
+  void protect().catch(() => {});
+  // 操作电脑的中途改了设置：马上照着改
+  createRoot(() => createEffect(on(prefs.hideFromCapture, () => void protect().catch(() => {}), { defer: true })));
+}
 
 if (info.home) {
   void app.boot(info.folder ?? undefined, info.home).finally(() =>

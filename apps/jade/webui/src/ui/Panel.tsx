@@ -205,7 +205,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
   let tabList!: HTMLDivElement;
   createEffect(
     on([active, () => props.shown], ([id, shown]) => {
-      if (id && shown) requestAnimationFrame(() => tabList.querySelector(`[data-tab="${id}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
+      if (id && shown) requestAnimationFrame(() => tabList.querySelector(`[data-tab="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
     }),
   );
   const wheel = (e: WheelEvent) => {

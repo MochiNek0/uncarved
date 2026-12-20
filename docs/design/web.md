@@ -39,7 +39,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 ```
 ┌──────────── Tauri 壳（apps/desktop/src-tauri）────────────┐
 │ 找 jade / 装 jade 的页（本地页面）                           │
-│ 起 jade --web --port 0 → 读到网址 → webview 打开它          │
+│ 起 jade --web（先试 4747）→ 读到网址 → webview 打开它        │
 │ 窄桥：选文件夹、系统通知、托盘、壳的更新、不出现在截图里        │
 └────────────────────────────┬──────────────────────────────┘
                              │ http://127.0.0.1:<端口>（令牌）
@@ -64,7 +64,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 ### 4.1 启动
 
 - 清单：`"frontend": { "name": "webui", "flag": "--web" }`（插件叫 `jade/webui`：`jade/web` 已经是 `web_fetch`、`web_search` 的插件），提供 `frontend@1`、`ui@1`（只有 `notify`，打到 stderr；这个进程自己不开会话）。
-- `jade --web [--port <n>] [--no-open] [文件夹]`：在 127.0.0.1 上监听（默认端口是配置 `port`，4747；被占用时换一个随机端口：同一个端口能留住浏览器里按 origin 存的东西）。stdout 是终端时打印网址并用默认浏览器打开；不是终端时（壳）打印一行 JSON `{ "url": "http://127.0.0.1:<端口>/?token=<令牌>" }`、不开浏览器。Ctrl+C，或者 stdin 不是终端时 stdin 关闭，关掉全部子进程后退出。文件夹不给时用工作目录（是主目录时不选）。第 2 步给壳加 `--host-bridge`。
+- `jade --web [--port <n>] [--no-open] [文件夹]`：在 127.0.0.1 上监听（默认端口是配置 `port`，4747；被占用时换一个随机端口：同一个端口能留住浏览器里按 origin 存的东西）。stdout 是终端时打印网址并用默认浏览器打开；不是终端时（壳）打印一行 JSON `{ "url": "http://127.0.0.1:<端口>/?token=<令牌>", "previewPort": <预览端口> }`（壳的 `nav_guard` 只放行这两个端口）、不开浏览器。Ctrl+C，或者 stdin 不是终端时 stdin 关闭，关掉全部子进程后退出。文件夹不给时用工作目录（是主目录时不选）。第 2 步给壳加 `--host-bridge`。
 - `jade --safe --web`：核心把“本进程是安全模式”经 `Frontend.run` 的 `safe` 告诉前端；`jade/webui` 起每个工作区的 `jade --desktop` 时把 `--safe` 传下去（`childJadeArgs`），子进程同样只有自带插件。安全模式下页面只看得到 bundled 插件，用户层、项目层插件和它们的 `client` 都不会加载。
 - 子进程：`process.execPath` 加上本进程的 `execArgv` 和入口脚本，参数 `--desktop`，工作目录是工作区。不找 PATH 里的 `jade`：子进程和界面必须是同一个版本。
 
