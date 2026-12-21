@@ -21,6 +21,13 @@ export interface PipeEvents {
 /** 在 cwd 里起一个 jade --desktop */
 export type Spawn = (cwd: string, on: PipeEvents) => Promise<Pipe>;
 
+/** stderr 最后一行有字的（以换行结尾、末尾有空行时不取空的那一行）；在途请求的错误里带上它 */
+export function lastLine(stderr: string): string | undefined {
+  const lines = stderr.split(/\r?\n/).map((l) => l.trim());
+  for (let i = lines.length - 1; i >= 0; i--) if (lines[i]) return lines[i];
+  return undefined;
+}
+
 export class Connection {
   readonly rpc: Rpc;
   readonly #pipe: Pipe;
@@ -46,7 +53,8 @@ export class Connection {
     pipe = await spawn(cwd, {
       line: (line) => (rpc ? rpc.feed(`${line}\n`) : early.push(line)),
       exit: (code, stderr) => {
-        const err = new Error(`jade exited${code === null ? "" : ` with code ${code}`}${stderr ? `: ${stderr.split("\n").at(-1)}` : ""}`);
+        const last = lastLine(stderr);
+        const err = new Error(`jade exited${code === null ? "" : ` with code ${code}`}${last ? `: ${last}` : ""}`);
         if (rpc) rpc.close(err);
         else gone = err;
         onExit({ code, stderr });
