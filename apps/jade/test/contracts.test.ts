@@ -37,6 +37,95 @@ const KITS: Record<string, { kit: string; providers: [plugin: string, flags?: st
       };
     },
   },
+  "completions@1": {
+    kit: "plugins/completions/contract.ts",
+    providers: [["jade/completions"]],
+    // 撤销函数什么也不做
+    broken: () => {
+      const all: { completion: { trigger: string }; plugin: string }[] = [];
+      return {
+        register: (c: { trigger: string }) => {
+          if ([...c.trigger].length !== 1) throw new Error("bad");
+          all.push({ completion: c, plugin: "x" });
+          return () => {};
+        },
+        list: () => all,
+      };
+    },
+  },
+  "keys@1": {
+    kit: "plugins/keys/contract.ts",
+    providers: [["jade/keys"]],
+    // 保留键也收
+    broken: () => ({ register: (k: { key: string }) => {
+      if (!/^(ctrl|alt)\+[a-z0-9]$/i.test(k.key)) throw new Error("bad");
+      return () => {};
+    }, get: () => undefined, list: () => [] }),
+  },
+  "steer@1": {
+    kit: "plugins/steer/contract.ts",
+    providers: [["jade/steer"]],
+    // 没有这个会话也说收下了
+    broken: () => ({ push: () => true, pending: () => [], take: () => [], subscribe: () => () => {} }),
+  },
+  "withdraw@1": {
+    kit: "plugins/withdraw/contract.ts",
+    providers: [["jade/withdraw"]],
+    broken: () => ({ arm: () => true }),
+  },
+  "tools@1": {
+    kit: "plugins/tools/contract.ts",
+    providers: [["jade/tools"]],
+    // 不管 when
+    broken: () => {
+      const all = new Map<string, unknown>();
+      return { register: (t: { name: string }) => (all.set(t.name, t), () => all.delete(t.name)), list: () => [...all.values()] };
+    },
+  },
+  "renderers@1": {
+    kit: "plugins/renderers/contract.ts",
+    providers: [["jade/renderers"]],
+    // 事件不按 "<插件>/<事件>" 查
+    broken: () => {
+      const tools = new Map<string, unknown>();
+      const events = new Map<string, unknown>();
+      return {
+        tool: (r: { tool: string }) => (tools.has(r.tool) ? () => {} : (tools.set(r.tool, r), () => tools.delete(r.tool))),
+        event: (r: { event: string }) => (events.set(r.event, r), () => events.delete(r.event)),
+        forTool: (t: string) => (tools.has(t) ? { renderer: tools.get(t), plugin: "x" } : undefined),
+        forEvent: (t: string) => (events.has(t) ? { renderer: events.get(t), plugin: "x" } : undefined),
+      };
+    },
+  },
+  "prompts@1": {
+    kit: "plugins/prompts/contract.ts",
+    providers: [["jade/prompts"]],
+    // add 不给撤销函数
+    broken: () => ({ add: () => undefined, note: () => {} }),
+  },
+  "sessions@1": {
+    kit: "plugins/sessions/contract.ts",
+    providers: [["jade/sessions"]],
+    // 不存在的目录也列出东西
+    broken: () => ({ list: async () => [{ id: "x", cwd: "/", title: "x", at: "2026-01-01T00:00:00Z" }] }),
+  },
+  "shell@1": {
+    kit: "plugins/shell/contract.ts",
+    providers: [["jade/shell"]],
+    // 退出码总是 0
+    broken: () => ({ executable: "sh", run: async () => ({ code: 0, output: "jade-contract-check", timedOut: false }), which: () => undefined }),
+  },
+  "compact@1": {
+    kit: "plugins/compact/contract.ts",
+    providers: [["jade/compact"]],
+    broken: () => ({ threshold: () => 0 }),
+  },
+  "pdf@1": {
+    kit: "plugins/fs/contract.ts",
+    providers: [["jade/fs"]],
+    // 坏文件也当成功
+    broken: () => ({ maxBytes: 1, read: async () => ({ content: "" }), overview: async () => ({ pages: 2, preview: "contract page 1" }) }),
+  },
 };
 
 for (const [service, { kit: file, providers, broken }] of Object.entries(KITS)) {
@@ -58,27 +147,16 @@ for (const [service, { kit: file, providers, broken }] of Object.entries(KITS)) 
 const PENDING = new Set<string>([
   "activity@1",
   "approval@1",
-  "compact@1",
-  "completions@1",
   "cost@1",
   "frontend@1",
-  "keys@1",
   "models@1",
   "modes@1",
-  "pdf@1",
-  "prompts@1",
   "provider@1",
-  "renderers@1",
   "schedule@1",
-  "sessions@1",
   "settings@1",
-  "shell@1",
-  "steer@1",
-  "tools@1",
   "trace@1",
   "undo@1",
   "updates@1",
-  "withdraw@1",
 ]);
 
 test("every service a bundled plugin provides has a contract check, or is listed as pending", () => {
