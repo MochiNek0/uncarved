@@ -64,16 +64,20 @@ export default definePlugin({
         }
         const about = (description ?? `send ${layer === "user" ? full : path.join(".jade", "commands", file)}`).replace(/\s+/g, " ");
         try {
-          commands.register({
-            name,
-            args: "[arguments]",
-            description: `${about.length > MAX_DESCRIPTION ? `${about.slice(0, MAX_DESCRIPTION)}…` : about} (${layer} command)`,
-            async run(args) {
-              const { body } = parseCommand(await readFile(full, "utf8"));
-              if (!body) return `${full} is empty.`;
-              return { prompt: fill(body, args) };
+          // fallback：插件的同名命令（例如 jade/sessions 的 /clear）不论谁先激活都优先，文件里的垫在下面
+          commands.register(
+            {
+              name,
+              args: "[arguments]",
+              description: `${about.length > MAX_DESCRIPTION ? `${about.slice(0, MAX_DESCRIPTION)}…` : about} (${layer} command)`,
+              async run(args) {
+                const { body } = parseCommand(await readFile(full, "utf8"));
+                if (!body) return `${full} is empty.`;
+                return { prompt: fill(body, args) };
+              },
             },
-          });
+            { fallback: true },
+          );
           seen.add(name.toLowerCase());
         } catch (e) {
           skipped.push(`/${name} (${e instanceof Error ? e.message : String(e)})`);

@@ -697,9 +697,19 @@ export interface CommandEntry {
   plugin: string;
 }
 
+/** Commands.register 的选项 */
+export interface RegisterOptions {
+  /**
+   * 备选（2026-12-21 加）：垫在同层的普通命令下面，不论谁先注册；同层已经有普通的同名命令时不跳过、不报告，
+   * 等它撤销后生效。用户自己写的命令（jade/custom-commands 的命令文件）用它，免得 commands/clear.md 抢走 /clear。
+   * 两个同层的 fallback 之间照旧先到先得。项目层的不算数
+   */
+  fallback?: boolean;
+}
+
 export interface Commands {
   /** 注册一条命令，返回撤销函数。名字不合法时抛错；已被同层（project 层：任何一层）占用时先注册的留下，这一条跳过并报告给用户（返回的撤销函数什么也不做）；高层的覆盖低层，低层的留作备选 */
-  register(command: Command): () => void;
+  register(command: Command, opts?: RegisterOptions): () => void;
   /** 按名字找（不分大小写） */
   get(name: string): CommandEntry | undefined;
   /** 全部命令，按名字排序 */

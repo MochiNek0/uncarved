@@ -49,8 +49,23 @@ export default async function checkCommands(commands: Commands): Promise<void> {
     assert.equal(typeof a.plugin, "string");
     assert.ok(names.includes("contract-check-b"));
 
+    // fallback：垫在同层的普通命令下面，不论先后；普通的撤销后它生效
+    const under = commands.register({ name: "contract-check-a", description: "fallback", run }, { fallback: true });
+    revokes.push(under);
+    assert.equal(commands.get("contract-check-a")?.command.description, "first", "a fallback does not take over a command of its layer");
+    const fb = commands.register({ name: "contract-check-c", description: "fallback first", run }, { fallback: true });
+    revokes.push(fb);
+    const over = commands.register({ name: "contract-check-c", description: "plain later", run });
+    revokes.push(over);
+    assert.equal(commands.get("contract-check-c")?.command.description, "plain later", "a plain command registered later goes over a fallback");
+    over();
+    assert.equal(commands.get("contract-check-c")?.command.description, "fallback first", "the fallback takes over when the plain command is revoked");
+    fb();
+
     // 撤销：get、byPrefix、list 都不再有它
     off();
+    assert.equal(commands.get("contract-check-a")?.command.description, "fallback", "a fallback under a revoked command takes over");
+    under();
     assert.equal(commands.get("contract-check-a"), undefined, "a revoked command is gone from get");
     assert.equal(commands.byPrefix("§"), undefined, "a revoked command's prefix is free");
     assert.ok(!commands.list().some((c) => c.name === "Contract-Check-A"), "a revoked command is gone from list");

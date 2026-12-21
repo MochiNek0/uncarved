@@ -12,7 +12,12 @@ const LAYER_RANK: Record<Caller["layer"], number> = { project: 0, bundled: 1, co
 interface StackedCommand {
   entry: CommandEntry;
   layer: Caller["layer"];
+  /** register 的 fallback：垫在同层的普通命令下面 */
+  fallback?: boolean;
 }
+
+/** 栈里的位置：先按层，同层里 fallback 的在普通的下面 */
+const rank = (s: { layer: Caller["layer"]; fallback?: boolean }) => LAYER_RANK[s.layer] * 2 + (s.fallback ? 0 : 1);
 
 /** 命令名（小写）→ 按层级从低到高排列的栈，栈顶为当前生效项 */
 const registry = new Map<string, StackedCommand[]>();
@@ -20,16 +25,16 @@ const registry = new Map<string, StackedCommand[]>();
 const prefixes = new Map<string, { key: string; item: StackedCommand }[]>();
 
 /**
- * 挡住新登记项的已有项：同层已有的；新来的是 project 层时，栈顶（任何一层已有的）。
- * 与前端插槽（webui/src/slots.ts）一致，同层先到先得，高层胜，与登记先后无关
+ * 挡住新登记项的已有项：同层（同是 fallback 或同不是）已有的；新来的是 project 层时，栈顶（任何一层已有的）。
+ * 与前端插槽（webui/src/slots.ts）一致，同层先到先得，高层胜，与登记先后无关；fallback 的垫在同层普通的下面，也与先后无关
  */
-function blocker<T extends { layer: Caller["layer"] }>(stack: readonly T[], layer: Caller["layer"]): T | undefined {
-  return layer === "project" ? stack.at(-1) : stack.find((s) => LAYER_RANK[s.layer] === LAYER_RANK[layer]);
+function blocker<T extends { layer: Caller["layer"]; fallback?: boolean }>(stack: readonly T[], item: { layer: Caller["layer"]; fallback?: boolean }): T | undefined {
+  return item.layer === "project" ? stack.at(-1) : stack.find((s) => rank(s) === rank(item));
 }
 
-/** 按层级插进栈（从低到高）：高层压在上面生效，晚到的低层垫在下面作备选 */
-function insertByLayer<T extends { layer: Caller["layer"] }>(stack: T[], item: T): void {
-  const i = stack.findIndex((s) => LAYER_RANK[s.layer] > LAYER_RANK[item.layer]);
+/** 按位置插进栈（从低到高）：高层压在上面生效，晚到的低层、fallback 垫在下面作备选 */
+function insertByLayer<T extends { layer: Caller["layer"]; fallback?: boolean }>(stack: T[], item: T): void {
+  const i = stack.findIndex((s) => rank(s) > rank(item));
   stack.splice(i === -1 ? stack.length : i, 0, item);
 }
 
@@ -49,12 +54,13 @@ export default definePlugin({
   process(ctx) {
     ctx.provide("commands@1", (caller): Commands => {
       const service: Commands = {
-        register(command) {
+        register(command, opts) {
           if (typeof command?.name !== "string" || !NAME.test(command.name)) throw new Error(`invalid command name ${JSON.stringify(command?.name)}`);
           if (typeof command.run !== "function") throw new Error(`command /${command.name} has no run function`);
           const key = command.name.toLowerCase();
           // 同层重名、或 project 层遇上已登记的，跳过并报告；高层覆盖低层；低层（非 project）晚到的静默当备选（插件懒激活时先后不定）
-          const taken = blocker(registry.get(key) ?? [], caller.layer);
+          const fallback = opts?.fallback === true && caller.layer !== "project";
+          const taken = blocker(registry.get(key) ?? [], { layer: caller.layer, fallback });
           if (taken) {
             ctx.report(`/${command.name} from ${caller.plugin} was skipped: ${taken.entry.plugin} already registered it`);
             return () => {};
@@ -73,7 +79,7 @@ export default definePlugin({
             entry = { command: rest as typeof command, plugin: caller.plugin };
             prefix = undefined;
           }
-          const item: StackedCommand = { entry, layer: caller.layer };
+          const item: StackedCommand = { entry, layer: caller.layer, ...(fallback ? { fallback } : {}) };
           let stack = registry.get(key);
           if (!stack) registry.set(key, (stack = []));
           insertByLayer(stack, item);
