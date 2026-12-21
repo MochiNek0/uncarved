@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { addUsage, costOf, money, PLUGIN_REQUEST, usageIn, usageOf, usagesIn, usageTally } from "../src/usage.ts";
+// jade/cost 的用量换算（plugins/cost/usage.ts，原来在 @uncarved/jade-api/usage）。
+
+import { addUsage, costOf, money, PLUGIN_REQUEST, usageIn, usageOf, usagesIn } from "../plugins/cost/usage.ts";
 
 test("usageIn: a model reply carries its model; a plugin's own request has none; other events and junk count nothing", () => {
   expect(usageIn({ type: "model.responded", origin: { by: "model", model: "m1" }, data: { usage: { inputTokens: 10, outputTokens: 2 } } })).toEqual({
@@ -29,12 +31,11 @@ test("usagesIn: a sub-agent's usage is split by the models it used; what byModel
   // 没有 byModel（旧日志、压缩）：同 usageIn
   expect(usagesIn(ev({ usage: { inputTokens: 5 } }))).toEqual([{ model: PLUGIN_REQUEST, usage: { inputTokens: 5 } }]);
   expect(usagesIn(ev({ usage: { inputTokens: 5 }, byModel: "x" }))).toEqual([{ model: PLUGIN_REQUEST, usage: { inputTokens: 5 } }]);
-  const t = usageTally();
-  t.add("cheap", { inputTokens: 100, outputTokens: 10 });
-  t.add("read", { inputTokens: 20 });
-  t.add("cheap", { inputTokens: 50, cacheReadTokens: 30 });
-  t.add("never", undefined);
-  expect(t.total).toEqual({ inputTokens: 170, outputTokens: 10, cacheReadTokens: 30, cacheWriteTokens: 0 });
+  // 子 Agent 的合计和按模型分的（jade/task、jade/computer 记的样子）
+  const t = {
+    total: { inputTokens: 170, outputTokens: 10, cacheReadTokens: 30, cacheWriteTokens: 0 },
+    byModel: { cheap: { inputTokens: 150, outputTokens: 10, cacheReadTokens: 30 }, read: { inputTokens: 20 } },
+  };
   expect(usagesIn(ev({ usage: t.total, byModel: t.byModel }))).toEqual([
     { model: "cheap", usage: { inputTokens: 150, outputTokens: 10, cacheReadTokens: 30 } },
     { model: "read", usage: { inputTokens: 20 } },

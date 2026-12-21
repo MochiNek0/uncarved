@@ -104,6 +104,12 @@ export interface ToolMeta {
  */
 export type Text = string | Span | readonly Text[];
 
+/** 给用户看的错误原因：经过膜的错误（name 是 PluginError）包着插件的名字，取它的 cause（原来在 @uncarved/jade-api/frontend） */
+export function errorText(e: unknown): string {
+  const cause = e instanceof Error && e.name === "PluginError" && e.cause instanceof Error ? e.cause : e;
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
 /** Text 里的文字，去掉样式和 ANSI 颜色：只能显示纯文字的地方（聊天渠道、日志）用它 */
 export function plainText(text: Text | undefined): string {
   if (text === undefined || text === null) return "";

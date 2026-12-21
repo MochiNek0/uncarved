@@ -1,18 +1,16 @@
 // jade --desktop 的前端：stdin/stdout 上一行一条 JSON-RPC，对面是桌面版的外壳。协议见 docs/design/desktop.md。
-// 会话用核心的 sessions.start 开，彼此并存，没有"当前会话"（同 --serve）。每个会话一个 InputController（和终端界面同一份输入处理），
+// 会话用核心的 sessions.start 开，彼此并存，没有"当前会话"（同 --serve）。每个会话一个 commands@1.input（和终端界面同一份输入处理），
 // 对话由 Items 换成对话项发给外壳。
 //
 // 外壳的一个标签页对应这里的一个 Tab：/clear、/resume、/rewind 在标签页里换会话，Tab 跟着换，外壳收到 session/replaced。
 
-import { isMethod, type Method, type Notification } from "./protocol.ts";
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { format } from "node:util";
 import type { LogEvent, RuntimeNotice } from "uncarved";
-import type { Frontend, Jade, OpenOptions, Session, SessionManager, StartedSession, Text } from "@uncarved/jade-api";
-import { errorText, type ImageInput, InputController } from "@uncarved/jade-api/frontend";
+import { errorText, type Frontend, type Jade, type OpenOptions, type Session, type SessionManager, type StartedSession, type Text } from "@uncarved/jade-api";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
-import type { Commands } from "../commands/types.ts";
+import type { Commands, ImageInput, Input } from "../commands/types.ts";
 import type { Completions } from "../completions/types.ts";
 import type { Keys } from "../keys/types.ts";
 import type { Models } from "../models/types.ts";
@@ -22,6 +20,7 @@ import type { Undo } from "../undo/types.ts";
 import type { Withdraw } from "../withdraw/types.ts";
 import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, type Replayed, replayOf, withThumbs } from "./items.ts";
 import type { Children } from "./children.ts";
+import { isMethod, type Method, type Notification } from "./protocol.ts";
 import type { DesktopUI } from "./ui.ts";
 
 /** 2：模型、权限模式、插件、更新、定时任务的请求搬进各插件（走 plugin/call），旧外壳（<= 0.1.8）握手时就提示更新 */
@@ -115,7 +114,7 @@ interface Replay {
 /** 外壳的一个标签页：里面的会话会因为 /clear、/resume 换掉 */
 interface Tab extends Feed {
   s: StartedSession;
-  input: InputController;
+  input: Input;
   off: () => void;
   busy: string | undefined;
   queued: readonly string[];
@@ -568,7 +567,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       },
       s,
       items: newItems(get),
-      input: undefined as unknown as InputController,
+      input: undefined as unknown as Input,
       off: () => {},
       busy: undefined,
       queued: [],
@@ -578,9 +577,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       lastSeq: s.state.lastSeq,
       closed: false,
     };
-    tab.input = new InputController({
-      commands,
-      ...(withdraw ? { withdraw } : {}),
+    tab.input = inputOf(commands)({
       // 命令弹的对话框属于这个标签页现在的会话（/clear 之后是新的那个）
       ui: ui.forCaller({
         get session() {
@@ -1045,4 +1042,10 @@ function gitBranch(cwd: string): string | undefined {
       return undefined;
     }
   }
+}
+
+/** 输入处理在 commands@1 里（jade/commands）；旧的提供者没有时前端起不来 */
+function inputOf(commands: Commands): NonNullable<Commands["input"]> {
+  if (typeof commands.input !== "function") throw new Error("the commands@1 provider has no input(); update it");
+  return commands.input.bind(commands);
 }

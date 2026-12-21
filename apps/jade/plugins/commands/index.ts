@@ -3,7 +3,8 @@
 // 层级覆盖规则（与前端插槽一致）：user > bundled，与登记先后无关；project 不得覆盖 bundled/user；撤销胜者时低层备选自动恢复。
 
 import { definePlugin, type Caller } from "@uncarved/jade-api";
-import type { CommandEntry, Commands } from "./types.ts";
+import { InputController } from "./input.ts";
+import type { CommandEntry, Commands, Withdraw } from "./types.ts";
 
 const NAME = /^[a-z0-9][a-z0-9_-]*$/i;
 const LAYER_RANK: Record<Caller["layer"], number> = { project: 0, bundled: 1, core: 1, user: 2 };
@@ -46,7 +47,8 @@ const activePrefix = (prefix: string): { key: string; item: StackedCommand } | u
 
 export default definePlugin({
   process(ctx) {
-    ctx.provide("commands@1", (caller): Commands => ({
+    ctx.provide("commands@1", (caller): Commands => {
+      const service: Commands = {
       register(command) {
         if (typeof command?.name !== "string" || !NAME.test(command.name)) throw new Error(`invalid command name ${JSON.stringify(command?.name)}`);
         if (typeof command.run !== "function") throw new Error(`command /${command.name} has no run function`);
@@ -104,6 +106,20 @@ export default definePlugin({
       },
       get: (name) => activeCommand(name.toLowerCase())?.entry,
       byPrefix: (prefix) => activePrefix(prefix)?.item.entry,
+      // 前端的输入处理：找命令用这里的注册表，撤回用 withdraw@1（每次中断时再取：它的提供者可能后激活、被停用）。
+      // 返回的是 class 实例，膜原样交给调用方；setup 里的 getter（例如 sessions.current）经膜仍是实时的
+      input: (setup) =>
+        new InputController(
+          Object.defineProperties(
+            {
+              commands: { get: service.get, byPrefix: service.byPrefix, list: service.list },
+            },
+            {
+              ...Object.getOwnPropertyDescriptors(setup),
+              withdraw: { get: () => ctx.service<Withdraw>("withdraw@1"), enumerable: true },
+            },
+          ) as ConstructorParameters<typeof InputController>[0],
+        ),
       list: () =>
         [...registry.values()]
           .map((stack) => {
@@ -122,6 +138,8 @@ export default definePlugin({
             };
           })
           .sort((a, b) => a.name.localeCompare(b.name)),
-    }));
+      };
+      return service;
+    });
   },
 });

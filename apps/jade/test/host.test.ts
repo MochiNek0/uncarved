@@ -535,3 +535,18 @@ test("wrap() copies an own __proto__ key as data instead of changing the copy's 
   expect((out as { polluted?: unknown }).polluted).toBeUndefined();
   expect(Object.keys(out)).toEqual(["__proto__", "a"]);
 });
+
+test("wrap() keeps getters live: each read asks the original object again, as its owner", () => {
+  const scope = new Scope("x");
+  let current = "s1";
+  const out = wrap({ get current() { return { id: current, run: () => current }; }, set current(v: { id: string; run(): string }) { current = v.id; } }, { plugin: "x", scope }) as { current: { id: string; run(): string } };
+  expect(out.current.id).toBe("s1");
+  current = "s2";
+  expect(out.current.id).toBe("s2");
+  expect(out.current.run()).toBe("s2");
+  out.current = { id: "s3", run: () => "" };
+  expect(current).toBe("s3");
+  // 主人关掉之后，读它的 getter 和调它的函数一样失效
+  scope.close();
+  expect(() => out.current).toThrow();
+});

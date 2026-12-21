@@ -1,0 +1,18 @@
+/**
+ * 某种情况下可以向用户提起的命令（Command.suggest）：名字和说明，按名字排。前端不认识命令的名字，只按情况问注册表（原则 1）。
+ * 注册表的提供者被隔离时当作没有
+ */
+export function suggested(commands: Pick<Commands, "list">, situation: CommandSituation): { name: string; text: string }[] {
+  try {
+    return commands.list().flatMap((c) => (c.suggest?.[situation] ? [{ name: c.name, text: c.suggest[situation] }] : []));
+  } catch {
+    return [];
+  }
+}
+
+/** 同 suggested，写成一句话，例如 "/clear (start a new session) or /resume (continue an earlier session)"；没有时 undefined */
+export function suggestion(commands: Pick<Commands, "list">, situation: CommandSituation): string | undefined {
+  const parts = suggested(commands, situation).map((c) => `/${c.name} (${c.text})`);
+  if (parts.length === 0) return undefined;
+  return parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(", ")} or ${parts.at(-1)}`;
+}

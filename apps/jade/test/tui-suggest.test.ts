@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
-import { suggested, suggestion } from "../src/frontend.ts";
-import type { Commands } from "../src/services.ts";
+// 终端界面按情况提起的命令（plugins/tui/frontend.ts 的 suggested、suggestion，原来在 @uncarved/jade-api/frontend）。
+
+import type { Commands } from "../plugins/commands/types.ts";
+import { suggested, suggestion } from "../plugins/tui/frontend.ts";
 
 const registry = (list: ReturnType<Commands["list"]>): Pick<Commands, "list"> => ({ list: () => list });
 

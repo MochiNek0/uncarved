@@ -10,14 +10,13 @@ import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Frontend, Job, JobRequest, OpenOptions, Session, SessionManager, SessionUI, StatusSegment, Text, UI } from "@uncarved/jade-api";
-import { errorText, InputController, suggested, suggestion } from "@uncarved/jade-api/frontend";
-import type { Commands } from "../commands/types.ts";
+import { errorText } from "@uncarved/jade-api";
+import type { Commands, CommandSituation } from "../commands/types.ts";
 import type { Completions } from "../completions/types.ts";
 import type { Keys } from "../keys/types.ts";
 import type { Models } from "../models/types.ts";
 import type { EventRenderer, Renderers, ToolRenderer } from "../renderers/types.ts";
 import type { SessionIndex } from "../sessions/types.ts";
-import type { Withdraw } from "../withdraw/types.ts";
 import { InputHistory } from "./history.ts";
 import { ansi, dim, red, safeScreen, yellow, type CommandInfo, type CompletionInfo, type JobInfo, type Screen } from "./screen.ts";
 import { transcript, type Transcript } from "./transcript.ts";
@@ -135,8 +134,6 @@ export interface FrontendServices {
   completions?: Completions;
   /** 会话索引（jade/sessions），--continue 用 */
   index?: SessionIndex;
-  /** 中断时模型还没有回复的消息撤回、放回输入框（jade/withdraw） */
-  withdraw?: Withdraw;
 }
 
 /** 状态栏上插件的一段最多显示这么多字符（超出的截断，换行并成空格） */
@@ -410,7 +407,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     return 2;
   }
 
-  const { cwd, home, commands, keys, renderers, models, completions, index, withdraw } = services;
+  const { cwd, home, commands, keys, renderers, models, completions, index } = services;
   const sessions = opts.sessions;
   // --continue：这个目录里最近用过的会话（索引由 jade/sessions 在收到第一条消息时写）
   if (args.cont && !index) {
@@ -530,7 +527,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   const onNotice = (n: Parameters<Transcript["onNotice"]>[0]) => {
     view.onNotice(n);
     // 插件在输入空闲时发起的一轮（例如 jade/schedule 到期的任务）：转圈由 transcript 按事件开始，没有人停。
-    // 输入发起的由 InputController 在做完之后停（那时插件排在这一轮之后的工作也做完了）
+    // 输入发起的由 commands@1.input 在做完之后停（那时插件排在这一轮之后的工作也做完了）
     if (n.type === "event" && n.event.type === "turn.ended" && !input.running) screen.busy(undefined);
   };
 
@@ -596,7 +593,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
 
   // ---------- 运行 ----------
 
-  // 输入怎么处理（简写、命令、运行中并进这一轮、排队、esc）在 jade-api 的 InputController 里，和桌面版共用；这里只管怎么显示
+  // 输入怎么处理（简写、命令、运行中并进这一轮、排队、esc）在 commands@1.input 里（jade/commands），和桌面版共用；这里只管怎么显示
   let quitting = false;
 
   /** 命令的临时显示：末尾几行，每行占进度区的一行 */
@@ -606,9 +603,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     for (let i = 0; i < LIVE_ROWS; i++) screen.progress(`command:${i}`, text !== undefined && i < lines.length ? dim(`  │ ${lines[i]}`) : undefined);
   };
 
-  const input = new InputController({
-    commands,
-    ...(withdraw ? { withdraw } : {}),
+  const input = inputOf(commands)({
     ui: bridge.ui,
     sessions: manager,
     session: () => current,
@@ -653,7 +648,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   }
   opts.signal.addEventListener("abort", () => void quit(130), { once: true });
 
-  /** 前端自己的命令：/help 和 /tasks（/exit 由 InputController 处理） */
+  /** 前端自己的命令：/help 和 /tasks（/exit 由 commands@1.input 处理） */
   function own(name: string): void {
     if (name === "tasks") {
       if (screen.showJobs) screen.showJobs();
@@ -718,4 +713,29 @@ function shortPath(p: string): string {
   const home = os.homedir();
   const rel = path.relative(home, p);
   return rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? `~${path.sep}${rel}` : p === home ? "~" : p;
+}
+
+/** 输入处理在 commands@1 里（jade/commands）；旧的提供者没有时前端起不来 */
+function inputOf(commands: Commands): NonNullable<Commands["input"]> {
+  if (typeof commands.input !== "function") throw new Error("the commands@1 provider has no input(); update it");
+  return commands.input.bind(commands);
+}
+
+/**
+ * 某种情况下可以向用户提起的命令（Command.suggest）：名字和说明，按名字排。前端不认识命令的名字，只按情况问注册表（原则 1）。
+ * 注册表的提供者被隔离时当作没有
+ */
+export function suggested(commands: Pick<Commands, "list">, situation: CommandSituation): { name: string; text: string }[] {
+  try {
+    return commands.list().flatMap((c) => (c.suggest?.[situation] ? [{ name: c.name, text: c.suggest[situation] }] : []));
+  } catch {
+    return [];
+  }
+}
+
+/** 同 suggested，写成一句话，例如 "/clear (start a new session) or /resume (continue an earlier session)"；没有时 undefined */
+export function suggestion(commands: Pick<Commands, "list">, situation: CommandSituation): string | undefined {
+  const parts = suggested(commands, situation).map((c) => `/${c.name} (${c.text})`);
+  if (parts.length === 0) return undefined;
+  return parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(", ")} or ${parts.at(-1)}`;
 }

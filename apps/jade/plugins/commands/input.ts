@@ -1,66 +1,19 @@
-// 给前端插件用的输入处理：用户提交的一行怎么办（命令的简写、斜杠命令、运行中并进正在跑的一轮、排队），
-// 中断（esc：中止命令、交给 jade/withdraw、中止这一轮，再按一次把排队的消息放回输入框），以及按顺序执行排队的输入。
-// 终端界面（jade/tui）和桌面版（jade/desktop）用的是同一份；第三方前端也可以用，和内置的走同一条路（3.5）。
+// 给前端插件用的输入处理（commands@1.input，原来在 @uncarved/jade-api/frontend）：用户提交的一行怎么办（命令的简写、斜杠命令、
+// 运行中并进正在跑的一轮、排队），中断（esc：中止命令、交给 jade/withdraw、中止这一轮，再按一次把排队的消息放回输入框），
+// 以及按顺序执行排队的输入。终端界面（jade/tui）和桌面版（jade/desktop）用的是同一份；第三方前端也经 commands@1.input 用，
+// 和内置的走同一条路（3.5）。
 //
-// 这里不画任何东西：要显示的经 InputView 交给前端，前端自己决定怎么画。和这个包的其余部分一样不带模块级的状态，
-// 状态都在 InputController 的实例里。
+// 这里不画任何东西：要显示的经 InputView 交给前端，前端自己决定怎么画。状态都在 InputController 的实例里。
 
 import type { Block } from "uncarved";
-import type { Session, SessionManager, Text, UI } from "./index.ts";
-import type { CommandContext, Commands, CommandSituation, Steer, Withdraw } from "./services.ts";
+import { errorText, type Text } from "@uncarved/jade-api";
+import type { CommandContext, CommandEntry, Commands, CommandSituation, Input, InputSetup, ImageInput, Submitted, Withdraw } from "./types.ts";
 
-/** 前端显示输入处理的结果的地方 */
-export interface InputView {
-  /** 忙的时候显示的字（Working 发消息、Running 跑命令、Interrupting 正在中断）；undefined 是不忙 */
-  busy(label: "Working" | "Running" | "Interrupting" | undefined): void;
-  /** 排着队、等正在做的事做完再发的消息（并进正在跑的一轮的不在这里：它们已经在对话里） */
-  queued(texts: readonly string[]): void;
-  /** 一条输入开始执行时，在对话里显示用户打的字 */
-  echo(text: string): void;
-  /** 输入处理自己的提示（排队的消息放回去了、命令出错、没有会话……），带 dim、warn、error 样式 */
-  log(text: Text): void;
-  /** 命令显示的文字（CommandContext.print、命令返回的文字）；details 是折叠起来的完整内容 */
-  print(text: Text, opts?: { details?: Text }): void;
-  /** 命令还在跑时的临时显示（CommandContext.progress）；undefined 去掉。没有时命令拿不到 progress */
-  progress?(text: Text | undefined): void;
-  /** 输入框：放回排队的消息要用它。没有输入框时排队的消息只能清掉 */
-  draft?: { text(): string; set(text: string): void };
-  /**
-   * 一次发给会话的工作（一条消息、继续没做完的工作……）开始和结束。failed 是它抛的错（没抛时没有）：
-   * 前端已经在对话里显示过原因（例如 turn.ended 带着错误）时不必再显示
-   */
-  turn?: { start(): void; end(failed?: { error: unknown }): void };
-}
-
-export interface InputOptions {
-  commands: Commands;
-  /** 过时，不再使用：运行中提交的消息经 Session.send 的 join 并进正在跑的一轮 */
-  steer?: Steer;
-  /** 中断时模型还没回复的消息撤回（jade/withdraw） */
+/** InputController 的全部参数：前端给的（InputSetup），加上 jade/commands 自己的注册表和 withdraw@1 */
+export interface InputOptions extends InputSetup {
+  commands: Pick<Commands, "get" | "byPrefix" | "list">;
+  /** 中断时模型还没回复的消息撤回（jade/withdraw）；每次用到时再取 */
   withdraw?: Withdraw;
-  /** 交给命令的 ui@1（CommandContext.ui） */
-  ui: UI;
-  /** 交给命令的会话管理器（CommandContext.sessions）：/clear、/resume 用它换会话，前端在里面跟着换显示 */
-  sessions: SessionManager;
-  /** 输入发给的会话：前端正在显示的那个；没有时提交的消息报错 */
-  session(): Session | undefined;
-  view: InputView;
-  /**
-   * 前端自己的命令（例如终端界面的 /help、/tasks）：不进 commands@1，模型工作时也立即执行。
-   * exit、quit 不用列：它们总是退出
-   */
-  own?: { names: readonly string[]; run(name: string, args: string): void | Promise<void> };
-  /** 用户要退出（/exit、/quit） */
-  exit(): void;
-}
-
-/** submit 怎么处理了这一行：joined 是并进了正在跑的一轮 */
-export type Submitted = "command" | "joined" | "queued" | "sent";
-
-/** 和消息一起发的图片（粘贴、拖进来的），base64 */
-export interface ImageInput {
-  data: string;
-  mediaType: string;
 }
 
 /** 排着队的一条输入 */
@@ -74,12 +27,6 @@ const SECOND_INTERRUPT_MS = 3000;
 /** stop 最多等正在做的事这么久 */
 const STOP_WAIT_MS = 3000;
 
-/** 经过膜的错误包着插件的名字；给用户看的是原因 */
-export function errorText(e: unknown): string {
-  const cause = e instanceof Error && e.name === "PluginError" && e.cause instanceof Error ? e.cause : e;
-  return cause instanceof Error ? cause.message : String(cause);
-}
-
 /** 命令返回的是"作为用户消息发给模型"（{ prompt }），不是要显示的文字 */
 const isPrompt = (r: unknown): r is { prompt: string } =>
   typeof r === "object" && r !== null && !Array.isArray(r) && typeof (r as { prompt?: unknown }).prompt === "string";
@@ -92,7 +39,7 @@ const warn = (text: string): Text => ({ text, style: "warn" });
 const error = (text: string): Text => ({ text, style: "error" });
 const plural = (n: number, one: string, many: string) => (n > 1 ? many : one);
 
-export class InputController {
+export class InputController implements Input {
   readonly #o: InputOptions;
   /** 等待执行的输入：运行中提交的消息和需要独占会话的命令排在这里，按顺序执行 */
   readonly #queue: Queued[] = [];
@@ -127,7 +74,7 @@ export class InputController {
    * 在 commands@1 里找命令。它的提供者出错被隔离后调用会抛 ServiceUnavailable（3.3）：
    * 当作没有这条命令，不让用户按的回车把前端的按键处理抛断
    */
-  #find(name: string): ReturnType<Commands["get"]> {
+  #find(name: string): CommandEntry | undefined {
     try {
       return this.#o.commands.get(name);
     } catch {
@@ -250,7 +197,7 @@ export class InputController {
     if (this.#stopping) return "queued";
     // 命令的简写（例如 jade/shell 的 !<命令> 就是 /sh <命令>）
     const short = [...text][0];
-    let byPrefix: ReturnType<Commands["byPrefix"]>;
+    let byPrefix: CommandEntry | undefined;
     try {
       byPrefix = short === undefined ? undefined : this.#o.commands.byPrefix(short);
     } catch {
@@ -396,23 +343,14 @@ function contentOf(text: string, images: readonly ImageInput[]): Block[] {
   ];
 }
 
-export { createPathRanker, mentionAt, mentionDir, mentionText } from "./mentions.ts";
-
-/**
- * 某种情况下可以向用户提起的命令（Command.suggest）：名字和说明，按名字排。前端不认识命令的名字，只按情况问注册表（原则 1）。
- * 注册表的提供者被隔离时当作没有
- */
-export function suggested(commands: Pick<Commands, "list">, situation: CommandSituation): { name: string; text: string }[] {
+/** 某种情况下可以向用户提起的命令（Command.suggest），写成一句话；注册表出错或没有时 undefined（jade/tui 有同样的一份） */
+function suggestion(commands: Pick<Commands, "list">, situation: CommandSituation): string | undefined {
+  let parts: string[];
   try {
-    return commands.list().flatMap((c) => (c.suggest?.[situation] ? [{ name: c.name, text: c.suggest[situation] }] : []));
+    parts = commands.list().flatMap((c) => (c.suggest?.[situation] ? [`/${c.name} (${c.suggest[situation]})`] : []));
   } catch {
-    return [];
+    return undefined;
   }
-}
-
-/** 同 suggested，写成一句话，例如 "/clear (start a new session) or /resume (continue an earlier session)"；没有时 undefined */
-export function suggestion(commands: Pick<Commands, "list">, situation: CommandSituation): string | undefined {
-  const parts = suggested(commands, situation).map((c) => `/${c.name} (${c.text})`);
   if (parts.length === 0) return undefined;
   return parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(", ")} or ${parts.at(-1)}`;
 }

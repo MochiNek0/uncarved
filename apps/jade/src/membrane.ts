@@ -176,8 +176,20 @@ export function wrap<T>(value: T, owner: Owner, depth = 0): T {
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) return value;
   const out: Record<string, unknown> = {};
-  // defineProperty 而不是赋值：JSON.parse 出来的自有键 "__proto__" 赋值会改掉 out 的原型
-  for (const [k, x] of Object.entries(value)) Object.defineProperty(out, k, { value: wrap(x, owner, depth + 1), enumerable: true, writable: true, configurable: true });
+  // defineProperty 而不是赋值：JSON.parse 出来的自有键 "__proto__" 赋值会改掉 out 的原型。
+  // getter 留成 getter，每次读都重新取（例如 SessionManager.current：/clear 换了会话之后要读到新的），以 owner 的身份执行
+  for (const k of Object.keys(value)) {
+    const d = Object.getOwnPropertyDescriptor(value, k)!;
+    if (d.get || d.set) {
+      const { get, set } = d;
+      Object.defineProperty(out, k, {
+        enumerable: true,
+        configurable: true,
+        ...(get ? { get: () => invoke(owner, `get ${k}`, () => get.call(value)) } : {}),
+        ...(set ? { set: (v: unknown) => void invoke(owner, `set ${k}`, () => set.call(value, v)) } : {}),
+      });
+    } else Object.defineProperty(out, k, { value: wrap(d.value, owner, depth + 1), enumerable: true, writable: true, configurable: true });
+  }
   return out as T;
 }
 

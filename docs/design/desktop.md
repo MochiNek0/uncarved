@@ -155,7 +155,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **附件：** 图片走 `images`；拖进来的文件（不是图片）外壳在输入框里插入 `@路径`，由 `jade/mentions` 照常处理，协议不另加。`InputController.submit` 要加一个可选的图片参数，排队和并进这一轮的消息也带着图片（jade-api 加可选参数）。
 - **@ 引用：** 输入框里打 `@` 用 `completions/candidates` 补全路径，和终端一样。
 
-"排队、并进这一轮、简写、命令、esc"这段逻辑在 `@uncarved/jade-api/frontend` 的 `InputController` 里（原来写在 `tui/frontend.ts` 的 `run` 里），tui 和 desktop 共用。放在 jade-api 而不是某个插件里，是因为内置插件之间不能互相 import（`test/boundaries.test.ts`），第三方前端也能用同一份。前端只实现 `InputView`（怎么显示忙、排队的消息、提示、命令的输出、输入框）。
+"排队、并进这一轮、简写、命令、esc"这段逻辑是 `commands@1.input(...)`（`jade/commands` 的 `InputController`，原来写在 `tui/frontend.ts` 的 `run` 里，后来放在 `@uncarved/jade-api/frontend`，2026-12-21 按 decoupling.md 4.1 搬进提供者），tui 和 desktop 共用。做成服务而不是共用模块，是因为内置插件之间只能 `import type`（`test/boundaries.test.ts`），第三方前端也经服务用同一份。前端只实现 `InputView`（怎么显示忙、排队的消息、提示、命令的输出、输入框）。
 
 ### 5.3 命令、补全、键、模型
 

@@ -184,7 +184,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 ## 7. 拆开 services.ts
 
 - 每个内置插件提供的服务的类型挪到它自己的目录（`plugins/<名字>/types.ts`），jade 的包导出 `@uncarved/jade/plugins/<名字>/types`（只有类型）。第三方插件 `import type` 用；`test/boundaries.test.ts` 改成"插件之间只能 import 别的插件的 `types.ts`"。
-- `@uncarved/jade-api/services` 留一个主版本，保持一份 1.x 冻结副本（避免 `jade-api` 反过来依赖 `@uncarved/jade`），标为不推荐，下一个主版本删掉。
+- `@uncarved/jade-api/services` 留一个主版本，保持一份 1.x 冻结副本（避免 `jade-api` 反过来依赖 `@uncarved/jade`），标为不推荐，下一个主版本删掉。（2026-12-21 删了，随这次的大版本一起发。）
 - `frontend.ts`（输入框的补全、提交逻辑）、`usage.ts`、`diff.ts`、`mentions.ts` 这些运行时代码：只有前端用的跟着界面走，几个插件共用的变成服务（例如 `usage` 由 `jade/cost` 提供）。
 - 之后 jade-api 只剩核心契约，改它就是改核心契约，加功能不碰它（W5）。
 

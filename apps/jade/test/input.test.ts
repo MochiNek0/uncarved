@@ -1,9 +1,10 @@
-// jade-api 的 InputController：终端界面和桌面版共用的输入处理。tui-frontend.test.ts 经终端界面测了一遍，
+// jade/commands 的输入处理（commands@1.input 背后的 InputController）：终端界面和桌面版共用。tui-frontend.test.ts 经终端界面测了一遍，
 // 这里不经过任何界面，直接看它把一行输入交给了谁、显示了什么。
 
 import { expect, test } from "bun:test";
 import { plainText, type Session, type SessionManager, type Text, type UI, type UserInput } from "@uncarved/jade-api";
-import { commandName, InputController, type InputView } from "@uncarved/jade-api/frontend";
+import { commandName, InputController } from "../plugins/commands/input.ts";
+import type { InputView } from "../plugins/commands/types.ts";
 import type { Command, Commands } from "../plugins/commands/types.ts";
 import type { Withdraw } from "../plugins/withdraw/types.ts";
 
