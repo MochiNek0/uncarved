@@ -227,6 +227,12 @@ export interface SessionControl {
   /** 会话现在的阶段，和 state().phase 相同，但不拷贝整段历史；什么时候能调用同 state() */
   phase(): State["phase"];
   /**
+   * 这个会话日志里的全部事件（从存储读，只读；恢复的会话包括恢复之前的）。给要从头重算、或迁移旧会话数据的插件用，
+   * 不用自己去读 $JADE_HOME/sessions 下的文件、依赖日志的存放格式。session() 里也能调用。
+   * 可选：旧版 jade 没有，调用前先检测
+   */
+  history?(): Promise<LogEvent[]>;
+  /**
    * 订阅运行时的通知（写进日志的事件、流式增量、工具进度、停下来等人工审批的 awaiting），和前端的 Session.subscribe 相同；
    * 返回取消订阅，作用域关闭时自动取消。可以在 session() 里订阅。回调要马上返回：它在内核运行的中途被调用。
    * 例如审批插件用 awaiting 知道有调用在等回答，包括恢复一个上次停在等审批的会话时

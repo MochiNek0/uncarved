@@ -79,6 +79,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 - **`status` 插槽能收起了**：插槽里带 `data-status-part` 的元素在一行放不下时一段段收进 ⋯ 菜单，`data-status-order` 定先后（宿主的压缩 10、分支 20、花费 40，插件文字段 100；用量段沿用原来的 30、50、60）。宿主只看插槽里的变化，且能收的段和文字都没变时不重算（⋯ 菜单自己的 DOM 也在状态栏里）。`status` 插槽因此有了真实用户，去掉了 `@experimental`。
 - **去掉了 `model` 通知**。模型选择器搬走以后界面已经不看它（附图由服务端检查，模型看不了图时 `session/submit` 回 1004，界面把文字和图片放回输入框），协议去掉了 `model` 通知、`initialize.model`、`session/open` 和 `session/replaced` 的 `model`；界面删掉了 `ModelInfo`、`modelOf`、`modelFields`、`SessionState.model`/`modelMissing`、`WorkspaceState.model`。要会话模型的插件经 `models@1`（`options(session)`，`ctx.on("models@1")`）取。
 - **Jade 更新迁进 `jade/update`**（`plugins/update/client.ts`，设置里的"更新"页）。原来是界面"关于"页里的一行（`Settings.tsx` 的 `JadeVersion`），自动检查、通道跟着桌面版自己的开关同步过去（`syncJadeUpdates`）；现在这一页自己改（`updates@1` 多了可选的 `state()`、`configure()`，和插件页的 Jade updates 共用一份逻辑），桌面版的开关只管桌面版。装好后重启经新的 `WebContext.restart()`：宿主定范围（`ctx.restarts`：桌面版是 `"app"`，连 jade --web 一起重启；浏览器里是 `"workspace"`），插件不再知道外壳。协议去掉了 `services.update`，`protocol.ts` 不再 import `plugins/update/types.ts`，"关于"页只剩 Jade 版本号、协议、主目录和桌面版的更新。这是一次机制改动：jade-api 的 `WebContext` 多了 `restart`、`restarts`，下次发版升 minor。
+- **`SessionControl.history()` 已加**（可选方法，缺口表那一项）：会话日志里的全部事件，从存储读，`session()` 里也能调用，离开了的会话的上下文 reject `StaleContext`。`jade/cost` 给没有快照的旧会话重算用量时改用它，不再读 `$JADE_HOME/sessions/<id>.jsonl`。机制改动：jade-api 只加了可选方法，下次发版升 minor。
 - **还没做**：用量段现在排在花费段之后（原来在前）；"通用"页（外观）和"关于"页仍是宿主自己的，它们只有窗口自己的设置，不打算迁；终端界面的用量（`tui/transcript.ts`）还是自己算，改用 `cost@1.usage` 只是插件之间去重，停用 jade/cost 时终端也会没了用量，暂不做。
 
 ### 4.3 核心只加通用扩展点，不加功能
@@ -115,7 +116,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 
 | 项 | 现状 | 倾向 |
 |---|---|---|
-| 会话日志的读取 | 插件拿不到会话的历史（`SessionControl` 没有 `history()`），`jade/cost` 给旧会话重算用量时直接读 `$JADE_HOME/sessions/*.jsonl`，和 `jade/desktop` 的方块图一样依赖日志的存放格式 | 给 `SessionControl` 加只读的 `history()`（机制改动，按宪法 1.3 判断） |
+| 全部会话日志的统计 | 一个会话的日志已经能经 `SessionControl.history()` 读（2026-12-21 加，`jade/cost` 给旧会话重算用量改用它）。`jade/desktop` 的方块图要的是所有会话、按文件增量读（缓存每个文件读到的位置），仍直接读 `$JADE_HOME/sessions/*.jsonl` | 等有第二个插件要同样的统计再加通用接口（例如 `sessions@1` 按会话给事件流和游标）；现在只有一个用户，不加 |
 
 ## 8. 不做的事
 

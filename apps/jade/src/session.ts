@@ -1075,6 +1075,10 @@ export class Sessions implements SessionManager {
           if (!s.rt) throw new Error(`plugin ${id}: the session's phase is not available while session() runs`);
           return s.rt.phase;
         },
+        history: () => {
+          if (scope.closed) return Promise.reject(new StaleContext(id));
+          return s.history();
+        },
         subscribe: (fn) => {
           if (scope.closed) throw new StaleContext(id);
           const off = s.watch(fn, owner);

@@ -13,8 +13,6 @@
 // 后者不知道用的是哪个模型，按会话当前的模型算；子 Agent 的用量带着按模型分的（byModel），按它自己用的模型算。状态栏的合计每轮结束时记进 derived，恢复会话后接着算；/cost 每次从整份日志重算。
 
 import type { Usage } from "uncarved";
-import { readFile } from "node:fs/promises";
-import path from "node:path";
 import { definePlugin, type SessionContext } from "@uncarved/jade-api";
 import type { LogEvent } from "uncarved";
 import type { Commands } from "../commands/types.ts";
@@ -254,21 +252,6 @@ export default definePlugin({
  * 一个会话的用量：跟着运行时通知算（增量估速度，回复到了换成准确值），每轮结束时把快照记进 derived，恢复会话时接着算。
  * 子 Agent 的会话也算：界面看子 Agent 的对话时状态栏显示它自己的
  */
-/** 读一个会话的 jsonl 日志；读不出的行跳过 */
-async function replayLog(file: string): Promise<LogEvent[]> {
-  const out: LogEvent[] = [];
-  for (const line of (await readFile(file, "utf8")).split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const e = JSON.parse(line) as LogEvent;
-      if (e && typeof e === "object" && typeof e.type === "string") out.push(e);
-    } catch {
-      // 写到一半的最后一行
-    }
-  }
-  return out;
-}
-
 function meter(ctx: SessionContext): void {
   const b = board;
   if (!b) return;
@@ -309,10 +292,11 @@ function meter(ctx: SessionContext): void {
     }
     const saved = state.derived[METER_KEY];
     if (saved !== undefined) return publish(b, id, { ...m.restore(saved), ...limit() });
-    // 没有快照、又说过话：这个改动之前记的会话。从日志文件重算一次（同 jade/desktop 的方块图读日志），下一轮结束时记下快照
-    if (state.messages.length === 0) return;
+    // 没有快照、又说过话：这个改动之前记的会话。从它的日志重算一次，下一轮结束时记下快照（旧版 jade 没有 history() 时不算）
+    if (state.messages.length === 0 || !ctx.session.history) return;
     replaying = [];
-    void replayLog(path.join(ctx.home, "sessions", `${id}.jsonl`))
+    void ctx.session
+      .history()
       .then((events) => {
         const info = m.replay(events);
         const last = events.at(-1)?.seq ?? -1;

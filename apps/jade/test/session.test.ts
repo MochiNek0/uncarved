@@ -194,6 +194,29 @@ describe("afterTurn and send", () => {
     await host.close();
   });
 
+  test("history() reads the session's log, including what came before it was resumed, even from session(); a closed context rejects", async () => {
+    const { host } = await setup((w) =>
+      w.plugin("bundled", { id: "reader" }, `export default { async session(ctx) {
+        const types = (h) => h.map((e) => e.type).filter((t) => t === "input.received" || t === "turn.ended").join(",");
+        globalThis.__log.push("joined " + types(await ctx.session.history()));
+        ctx.session.afterTurn(async () => { globalThis.__log.push("after " + types(await ctx.session.history())); });
+        globalThis.__ctx = ctx;
+      } };`),
+    );
+    g.__script!.push(say("hi"));
+    const s = await host.sessions.open();
+    await s.idle();
+    await s.send(msg("go"));
+    await s.idle();
+    const old = g.__ctx as unknown as { session: { history(): Promise<unknown[]> } };
+    await host.sessions.open({ resume: s.id }).then((r) => r.idle());
+    await Bun.sleep(20);
+    expect(g.__log!.filter((x) => x.startsWith("joined ") || x.startsWith("after "))).toEqual(["joined ", "after ", "joined input.received,turn.ended", "after input.received,turn.ended"]);
+    // 离开了的会话的上下文
+    await expect(old.session.history()).rejects.toBeInstanceOf(StaleContext);
+    await host.close();
+  });
+
   test("a plugin stops the running turn", async () => {
     const { host } = await setup((w) =>
       w.plugin("bundled", { id: "stopper" }, `export default { session(ctx) {
