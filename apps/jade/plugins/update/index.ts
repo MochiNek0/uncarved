@@ -4,7 +4,8 @@
 
 import { definePlugin, type UI, type Updater, type UpdateChannel } from "@uncarved/jade-api";
 import type { Settings } from "../settings/types.ts";
-import type { Updates } from "./types.ts";
+import type { Updates, UpdateSetting, UpdateState } from "./types.ts";
+import { gt, valid } from "semver";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -90,9 +91,25 @@ export default definePlugin({
     };
 
     const parseChannel = (v: unknown): UpdateChannel => {
-      if (v === undefined) return "stable";
+      if (v === undefined) return channel;
       if (v === "stable" || v === "prerelease") return v;
       throw new Error('"channel" must be "stable" or "prerelease"');
+    };
+
+    /** 插件页（settings@1）和设置里的"更新"页（updates@1.configure）共用 */
+    const configure = async (key: string, value: unknown) => {
+      if (key === "enabled" && typeof value === "boolean") {
+        await save({ enabled: value });
+        enabled = value;
+        schedule(value ? FIRST_MS : 0);
+      } else if (key === "auto" && typeof value === "boolean") {
+        await save({ auto: value });
+        autoEnabled = value;
+      } else if (key === "channel" && (value === "stable" || value === "prerelease")) {
+        await save({ channel: value });
+        channel = value;
+        schedule();
+      } else throw new Error(`unknown update setting ${key}`);
     };
 
     ctx.provide("updates@1", {
@@ -111,6 +128,23 @@ export default definePlugin({
       log(lines) {
         return update.log(typeof lines === "number" && Number.isFinite(lines) ? lines : undefined);
       },
+      async state(): Promise<UpdateState> {
+        const s = await update.status(channel);
+        const a = s.attempt;
+        const installed = a?.ok && valid(a.version) && valid(update.version) && gt(a.version, update.version) ? a.version : undefined;
+        return {
+          version: update.version,
+          install: update.install,
+          enabled,
+          auto: autoEnabled,
+          channel,
+          ...(s.checkedAt !== undefined ? { checkedAt: s.checkedAt } : {}),
+          busy: s.busy,
+          ...(installed ? { installed } : {}),
+          ...(a && !a.ok ? { failed: true as const } : {}),
+        };
+      },
+      configure: (key: UpdateSetting["key"], value: UpdateSetting["value"]) => configure(key, value),
     } satisfies Updates);
 
     ctx.service<Settings>("settings@1")?.register({
@@ -121,20 +155,7 @@ export default definePlugin({
         { kind: "toggle", key: "auto", label: "Install automatically", value: autoEnabled },
         { kind: "choice", key: "channel", label: "Release channel", value: channel, options: [{ label: "Stable", value: "stable" }, { label: "Prerelease (npm next)", value: "prerelease" }] },
       ],
-      async set(key, value) {
-        if (key === "enabled" && typeof value === "boolean") {
-          await save({ enabled: value });
-          enabled = value;
-          schedule(value ? FIRST_MS : 0);
-        } else if (key === "auto" && typeof value === "boolean") {
-          await save({ auto: value });
-          autoEnabled = value;
-        } else if (key === "channel" && (value === "stable" || value === "prerelease")) {
-          await save({ channel: value });
-          channel = value;
-          schedule();
-        } else throw new Error(`unknown update setting ${key}`);
-      },
+      set: configure,
     });
 
     await ctx.effect(() => {

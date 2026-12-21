@@ -161,7 +161,8 @@ test("a message runs through the window's state: the approval is a dialog, the w
   const w = () => app.state.workspaces[ws]!;
   expect(w().process).toBe("ready");
   expect(w().info).toMatchObject({ protocol: PROTOCOL, cwd, services: { undo: true } });
-  expect(w().model?.model).toBe("s1");
+  // 模型归 jade/models 的浏览器一半（经 plugin/call、plugin/event），握手不再带
+  expect(w().info).not.toHaveProperty("model");
 
   // 没有会话时发消息：先开一个
   await app.submit("write it");
@@ -416,8 +417,8 @@ test("the toolbar's model and mode, commands and completions, a sub-agent's conv
   await new Promise((r) => setTimeout(r, 100));
   await app.serviceCall(ws, "models@1", "choose", ["B", "s3"]);
   await app.serviceCall(ws, "models@1", "setEffort", ["B", "s3", "low"]);
-  await until(() => w().model?.model === "s3" && w().model?.effort === "low", "the model notification");
   await until(() => events >= 2, "the models@1 events");
+  expect(await app.serviceCall(ws, "models@1", "options")).toMatchObject({ current: "s3" });
   const rejected0 = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)));
   expect(await rejected0(app.serviceCall(ws, "models@1", "setEffort", ["B", "s3", "huge"]))).toContain("must be one of low, high");
   off();
@@ -425,9 +426,9 @@ test("the toolbar's model and mode, commands and completions, a sub-agent's conv
   await new Promise((r) => setTimeout(r, 100));
   const seen = events;
   await app.serviceCall(ws, "models@1", "setEffort", ["B", "s3"]);
-  await until(() => w().model?.effort === undefined, "the effort back to the default");
   await app.serviceCall(ws, "models@1", "choose", ["A", "s1"]);
-  await until(() => w().model?.model === "s1", "back to s1");
+  expect(await app.serviceCall(ws, "models@1", "options")).toMatchObject({ current: "s1" });
+  await new Promise((r) => setTimeout(r, 100));
   expect(events).toBe(seen);
   // 设置里的"模型"页（经 plugin/call 调 models@1）：加一个服务，取模型列表，删掉；出错时抛原因
   expect(w().info?.services.models).toBe(true);
@@ -760,7 +761,7 @@ test("the window is kept out of screen captures only while some jade is using th
   expect(calls).toEqual([true, false]);
 }, 20_000);
 
-test("jade updates use the settings workspace, and restart waits for the old process before starting the new version", async () => {
+test("jade/update's calls go to the settings workspace; WebContext.restart restarts that workspace, waiting for the old process, or the whole jade --web in the desktop app", async () => {
   const events: string[] = [];
   const requests: { cwd: string; method: string; params: Record<string, unknown> }[] = [];
   let generation = 0;
@@ -774,7 +775,7 @@ test("jade updates use the settings workspace, and restart waits for the old pro
         requests.push({ cwd, method: m.method, params: m.params });
         const p = m.params as { service?: string; method?: string } | undefined;
         const result = m.method === "initialize"
-          ? { protocol: PROTOCOL, jade: id === 1 ? "0.8.0" : "0.9.0", cwd, home: cwd, providers: { "updates@1": "jade/update" }, services: { update: true, pluginCall: true } }
+          ? { protocol: PROTOCOL, jade: id === 1 ? "0.8.0" : "0.9.0", cwd, home: cwd, providers: { "updates@1": "jade/update" }, services: { pluginCall: true } }
           : m.method === "plugin/call" && p?.service === "updates@1"
             ? {
                 result:
@@ -800,13 +801,27 @@ test("jade updates use the settings workspace, and restart waits for the old pro
   const app = createApp(spawn);
   await app.addFolder("C:/one");
   const ws = app.settingsWs()!;
-  expect(await app.checkJadeUpdate(ws)).toEqual({ version: "0.8.0", install: "npm", channel: "stable", latest: "0.9.0" });
-  expect(await app.installJadeUpdate(ws, "0.9.0")).toEqual({ status: "installed" });
-  expect(await app.jadeUpdateStatus(ws)).toMatchObject({ busy: false, checkedAt: 123 });
-  expect(await app.jadeUpdateLog(ws)).toMatchObject({ lines: ["done"] });
-  await app.restartWorkspace(ws);
+  const call = <T,>(method: string, args: unknown[] = []) => app.pluginCall<T>("jade/update", "updates@1", method, args);
+  expect(await call("check")).toEqual({ version: "0.8.0", install: "npm", channel: "stable", latest: "0.9.0" });
+  expect(await call("install", ["0.9.0"])).toEqual({ status: "installed" });
+  expect(await call("status")).toMatchObject({ busy: false, checkedAt: 123 });
+  expect(await call("log", [80])).toMatchObject({ lines: ["done"] });
+  // 浏览器里（没有 restartJade）：只重启这个工作区
+  expect(app.restarts).toBe("workspace");
+  expect(await app.restart(ws)).toBe(true);
   expect(events).toEqual(["start 1", "close 1", "start 2"]);
-  expect(await app.checkJadeUpdate(ws)).toEqual({ version: "0.9.0", install: "npm", channel: "stable" });
+  expect(await call("check")).toEqual({ version: "0.9.0", install: "npm", channel: "stable" });
   expect(requests.filter((r) => r.method === "plugin/call" && r.params.service === "updates@1").every((r) => r.cwd === app.state.workspaces[ws]!.cwd)).toBe(true);
   app.shutdown();
+
+  // 桌面版：交给壳重启 jade --web，不单独重启工作区
+  events.length = 0;
+  let restarted = 0;
+  const desktop = createApp(spawn, { restartJade: async () => void restarted++ });
+  await desktop.addFolder("C:/two");
+  expect(desktop.restarts).toBe("app");
+  expect(await desktop.restart(desktop.settingsWs()!)).toBe(true);
+  expect(restarted).toBe(1);
+  expect(events).toEqual(["start 3"]);
+  desktop.shutdown();
 });

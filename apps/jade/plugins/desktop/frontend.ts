@@ -150,9 +150,6 @@ export function desktopFrontend(services: DesktopServices): Frontend {
   return { run: (opts) => run(services, opts) };
 }
 
-/** initialize 和 model 通知里的模型：models@1 的 current() 里外壳用得到的那几项 */
-const modelInfo = (c: NonNullable<ReturnType<Models["current"]>>) => ({ kind: c.kind, model: c.model, contextWindow: c.contextWindow, ...(c.effort ? { effort: c.effort } : {}) });
-
 const obj = (p: unknown): Record<string, unknown> => (typeof p === "object" && p !== null && !Array.isArray(p) ? (p as Record<string, unknown>) : {});
 const str = (p: Record<string, unknown>, key: string): string => {
   const v = p[key];
@@ -558,12 +555,9 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         // 没有标题照样打开
       }
     }
-    // 会话用自己的模型（恢复的会话是它原来用的），可能和 initialize 的默认不同
-    const model = models?.current(s.id);
     return {
       session: s.id,
       ...(title ? { title } : {}),
-      ...(model ? { model: modelInfo(model) } : {}),
       messages: state.messages.length,
       ...(state.held ? { held: { plugins: state.held.plugins, resolution: state.held.resolution } } : {}),
     };
@@ -672,7 +666,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         initialized = true;
         // features：外壳认识的可选请求（现在只有 ui/ask）。旧外壳不发，jade 照旧只用 ui/select、ui/input
         ui.attach(rpc, Array.isArray(p.features) ? p.features.filter((f): f is string => typeof f === "string") : []);
-        const current = models?.current();
         const branch = gitBranch(cwd);
         const callablePlugins = new Set(
           (services.jade?.plugins() ?? [])
@@ -690,7 +683,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           cwd,
           home,
           ...(branch ? { branch } : {}),
-          ...(current ? { model: modelInfo(current) } : {}),
           ...(Object.keys(providers).length ? { providers } : {}),
           services: {
             sessions: index !== undefined,
@@ -704,7 +696,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
             models: models?.saveService !== undefined,
             activity: true,
             plugins: providers["settings@1"] !== undefined,
-            update: providers["updates@1"] !== undefined,
             pluginCall: services.jade?.call !== undefined,
             pluginEvents: services.jade?.subscribe !== undefined,
           },
@@ -1014,15 +1005,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     }
   }
 
-  // 默认模型（不带 session）和每个打开的会话用的模型（带 session）：哪个变了都一起发，外壳照着换
-  const offModel = models?.subscribe?.(() => {
-    const c = models.current();
-    rpc.notify("model", c ? { model: modelInfo(c) } : {});
-    for (const id of tabs.keys()) {
-      const m = models.current(id);
-      rpc.notify("model", { session: id, ...(m ? { model: modelInfo(m) } : {}) });
-    }
-  });
   // 会话进了索引、改了名、模型起了名：外壳重新取侧栏的列表
   const offIndex = index?.subscribe?.((id) => rpc.notify("sessions/changed", { session: id }));
 
@@ -1048,7 +1030,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     while (!interrupted && pending.size > 0) await Promise.allSettled([...pending]);
     rpc.close(new Error("the desktop app closed the connection"));
     ui.detach();
-    offModel?.();
     offIndex?.();
     for (const sub of pluginSubs.values()) {
       sub.cancelled = true;

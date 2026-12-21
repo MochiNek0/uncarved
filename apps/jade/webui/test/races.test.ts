@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 import { createApp } from "../src/app.ts";
 import type { Spawn } from "../src/jade.ts";
 import { PROTOCOL } from "../src/protocol.ts";
-import { jobsInSession, modelOf } from "../src/store.ts";
+import { jobsInSession } from "../src/store.ts";
 
 type Req = { id: number; method: string; params: Record<string, unknown>; reply: (result: unknown) => void; fail: (message: string) => void };
 
@@ -63,20 +63,19 @@ async function until(check: () => unknown, what: string) {
 
 const page = (n: number, more = false) => ({ items: Array.from({ length: n }, (_, i) => ({ kind: "user", id: `u${i}`, seq: i, text: `m${i}` })), more });
 
-test("session/replaced loads the new session's conversation, keeps its model and the notices that came first, and asks about held plugins", async () => {
+test("session/replaced loads the new session's conversation, keeps the notices that came first, and asks about held plugins", async () => {
   const j = fakeJade((r) => (r.method === "session/open" ? { session: "a", messages: 0 } : r.method === "session/items" ? page(r.params.session === "b" ? 3 : 0, r.params.session === "b") : {}));
   const app = createApp(j.spawn);
   await app.addFolder("C:/w");
   const a = (await app.newSession())!;
   // /resume b：jade 先发 b 的状态栏（插件加入时），再发 session/replaced
   j.notify("status", { session: "b", plugin: "p", segment: { text: "hi" } });
-  j.notify("session/replaced", { session: a, next: { session: "b", title: "B", model: { kind: "k", model: "old", contextWindow: 50 }, messages: 3, held: { plugins: [], resolution: "ask" } } });
+  j.notify("session/replaced", { session: a, next: { session: "b", title: "B", messages: 3, held: { plugins: [], resolution: "ask" } } });
   await until(() => app.state.sessions.b && !app.state.sessions.b.loading, "b loaded");
   const b = app.state.sessions.b!;
   expect(app.state.current).toBe("b");
   expect(b.items.map((i) => i.id)).toEqual(["u0", "u1", "u2"]);
   expect(b.more).toBe(true);
-  expect(b.model?.model).toBe("old");
   expect(b.status.p).toEqual({ text: "hi" });
   // 插件清单变了：同 session/open 一样问用户
   await until(() => app.state.dialogs.some((d) => d.session === "b"), "the plugins question");
@@ -212,24 +211,6 @@ test("each session's draft is sent even when the user switches sessions within t
     { session: "s1", text: "one" },
     { session: "s2", text: "two" },
   ]);
-  app.shutdown();
-});
-
-test("a session whose model is no longer saved shows that instead of the default, and a sub-agent shows its parent's model", async () => {
-  const j = fakeJade((r) => (r.method === "session/open" ? { session: "s", messages: 0, model: { kind: "k", model: "mine", contextWindow: 70 } } : r.method === "session/watch" ? page(0) : {}));
-  const app = createApp(j.spawn);
-  await app.addFolder("C:/w");
-  const ws = app.state.selected!;
-  await app.newSession();
-  await app.watch("s", "child");
-  expect(modelOf(app.state, "child", ws).model?.contextWindow).toBe(70);
-  j.notify("model", { session: "s" });
-  await until(() => app.state.sessions.s?.modelMissing, "model missing");
-  expect(modelOf(app.state, "s", ws)).toEqual({ missing: true });
-  expect(modelOf(app.state, undefined, ws).model?.model).toBe("default");
-  j.notify("model", { session: "s", model: { kind: "k", model: "other" } });
-  await until(() => app.state.sessions.s?.model?.model === "other", "model back");
-  expect(modelOf(app.state, "s", ws).missing).toBeUndefined();
   app.shutdown();
 });
 

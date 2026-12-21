@@ -150,8 +150,6 @@ export interface Host {
   windowControls?: false;
   /** true：外壳支持 set_content_protected（只在桌面版窗口里显示截图隐藏设置） */
   canConceal?: boolean;
-  /** 重启 jade --web 本身（桌面版的壳停掉它、回启动页再起）：装好 jade 的新版本后窗口也用上它。浏览器里没有 */
-  restartJade?: () => Promise<void>;
 }
 
 export type { Updates } from "../desktop-updates.ts";
@@ -401,7 +399,7 @@ export function Shell(props: { app: App; host: Host }) {
       </div>
       <Show when={st.settings}>
         <Suspense>
-          <Settings app={a} updates={desktopUpdates} canConceal={props.host.canConceal === true} restartJade={props.host.restartJade} />
+          <Settings app={a} updates={desktopUpdates} canConceal={props.host.canConceal === true} />
         </Suspense>
       </Show>
       <Dialogs app={a} />

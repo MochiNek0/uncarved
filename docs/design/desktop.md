@@ -56,7 +56,6 @@
   "jade": "0.7.0",
   "cwd": "D:\\work\\proj", "home": "C:\\Users\\me\\.jade",
   "branch": "main",                    // 不在仓库里没有
-  "model": { "kind": "anthropic", "model": "claude-...", "contextWindow": 200000 },  // models@1 的 current()，没配时没有
   "services": { "sessions": true, "steer": true, "withdraw": true, "completions": true, "undo": true, "modes": true }  // 可选服务有没有，外壳据此显示功能（steer 现在总是 true：工作中发的消息并进这一轮，宪法 4.4）
 }
 ```
@@ -133,7 +132,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `workspaces/list` | `{ limit?, limits?: { [cwd]: number } }` | `{ workspaces: [{ cwd, sessions: SessionSummary[], more }] }` | 会话索引里全部目录的会话（2.2），每个目录最近的 `limit` 个（默认 30；`limits` 里有的目录按它的数目，键是这里返回过的 `cwd`），目录按最近用过排。外壳把它和自己记的文件夹列表合起来画侧栏 |
 | `activity` | `{}` | `{ messages, turns, interrupted, tokens, costs: { [货币]: { "YYYY-MM-DD": number } } }` | 空白页的方块图，全部目录的，按本机时区分天，外壳可以切换看哪个指标（默认正常完成的轮次）。`messages`：人工消息（`input.received` 的 `message` 里有人发的块，加上 `jade/steer/said`；插件自动续写、提醒不算）。`turns`：正常完成的轮次（`turn.ended` 的 `reason` 是 `end`）。`interrupted`：中断或报错的轮次。`tokens`：模型的输入加输出 Token（包含插件请求；缓存命中和写入算在输入里）。`costs`：带用量的事件按 `jade/cost` 的单价（按事件时间）折算的金额，不同货币分开；没有单价的模型只计 Token，不计费用。消息、轮次、用量和 Token 都来自 `$JADE_HOME/sessions` 的日志；子 Agent 的对话不计消息、轮次和用量。被输出上限截断（`max_tokens`）后由插件续写的轮次算同一个任务；截断后没有续写的算中断。认哪些事件的用量、怎么折算、金额怎么写由 `jade/cost`（`cost@1`）提供（旧版在 `@uncarved/jade-api/usage`）。每个日志文件按大小和修改时间缓存在 `cache/desktop-activity.json`，没变的不再读；用量按（半小时, 模型）合计后缓存，费用在取的时候按那个半小时开头的单价算。`initialize` 的 `services.activity` |
 | `session/list` | `{ limit? }` | `SessionSummary[]` | `sessions@1` 的 `list(cwd)`；没有这个服务时 `-32601` |
-| `session/open` | `{ resume?: id } \| { fork: { session, before } } \| {}` | `{ session, title?, model?, messages, held? }` | `sessions.start`。`held` 是插件清单变化（见 5.4）。`model` 是这个会话用的模型（同 `initialize` 的 `model`；恢复的会话是它原来用的，可能和默认不同） |
+| `session/open` | `{ resume?: id } \| { fork: { session, before } } \| {}` | `{ session, title?, messages, held? }` | `sessions.start`。`held` 是插件清单变化（见 5.4）。（2026-12-21 改）原来的 `model` 去掉了：会话用的模型经 `models@1.options(session)` 问 |
 | `session/close` | `{ session }` | `{}` | `StartedSession.close`，仍可恢复；超时规则同 `--serve` |
 | `session/rename` | `{ session, title }` | `{}` | 给会话改名（`sessions@1.rename`），不改它在侧栏的顺序；空的 `title` 回到自动的标题（模型起的，或第一条消息的开头）。索引是全局的，哪个 jade 都能改，还没发过消息的会话也行（发了第一条后生效）。`initialize` 的 `services.rename` 说能不能改；之后发 `sessions/changed` |
 | `session/delete` | `{ sessions: id[] }` | `{ deleted: id[], kept: id[] }` | 删掉这些会话的日志，连同它们的子 Agent 的会话，恢复不了（`SessionManager.delete`）。开着的（这个 jade 的标签页里、别的 jade 里）不删，列在 `kept`；外壳先关掉自己开着的。`initialize` 的 `services.delete` 说能不能删 |
@@ -168,7 +167,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `job/stop` | `{ job }` | `{}` |
 | `job/output` | `{ job }` | `{ output: Text }`，后台任务的完整输出（只按需取） |
 
-会话标题栏上有模型选择器和权限模式的切换（同 deepseek-harness），不用每次打命令。（2026-12-18 改，[web.md](./web.md) 第 9 节第 6 步：原来这里的 `model/*`、`mode/*`、`plugins/*`、`update/*` 共 16 个按功能开的方法已删掉。模型页、模型选择器归 `jade/models`（`models@1`），权限模式归 `jade/modes`（`modes@1.state`），插件页归 `jade/settings`（`settings@1`），Jade 更新归 `jade/update`（`updates@1`），都由界面或插件的浏览器一半经下面的 `plugin/call` 调用；`initialize` 返回 `providers`（服务 → 提供它的插件 id），内置插件被 `replaces` 时照样找得到活跃的提供者。`model`、`mode` 通知照旧发。下文第 13 节里提到这些方法的地方是当时的记录。）
+会话标题栏上有模型选择器和权限模式的切换（同 deepseek-harness），不用每次打命令。（2026-12-18 改，[web.md](./web.md) 第 9 节第 6 步：原来这里的 `model/*`、`mode/*`、`plugins/*`、`update/*` 共 16 个按功能开的方法已删掉。模型页、模型选择器归 `jade/models`（`models@1`），权限模式归 `jade/modes`（`modes@1.state`），插件页归 `jade/settings`（`settings@1`），Jade 更新归 `jade/update`（`updates@1`），都由界面或插件的浏览器一半经下面的 `plugin/call` 调用；`initialize` 返回 `providers`（服务 → 提供它的插件 id），内置插件被 `replaces` 时照样找得到活跃的提供者。`model`、`mode` 通知当时照旧发，2026-12-21 随模型选择器、权限模式菜单搬进插件一起删掉（[decoupling.md](./decoupling.md) 4.2）；Jade 更新同时从"关于"页搬进 `jade/update` 自己的"更新"页，`services.update` 也删掉了。下文第 13 节里提到这些方法的地方是当时的记录。）
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
@@ -228,7 +227,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `notify` | `{ session?, message, level }` | 没有 `session` 的显示在当前窗口 |
 | `notice` | `{ id, session?, message, level }` | `UI.notice`：同一个 `id` 原地改写 |
 | `job/add` · `job/update` · `job/remove` | `{ job, session, kind, title, status?, done?, tail?: Text }` | `UI.job`。只发输出的末尾（最多 4 KB），完整的用 `job/output` 取 |
-| `model` | `{ session?, model? }` | `models.subscribe` 触发时发：不带 `session` 的一条是新会话的默认（`current()`，带 `effort`），每个打开的会话再发一条带 `session` 的（`current(session)`）。外壳把带 `session` 的记在那个会话上，选择器和上下文用量看它，没有时看默认。（2026-12-16 改）带 `session`、不带 `model` 的（`session/open`、`session/replaced` 没给 `model` 而工作区有默认的也一样）是那个会话记着的模型已经不在保存的模型里了：它的请求会失败，所以外壳不拿默认顶替，选择器写"模型不在了"（提示说请换一个），状态栏不显示上下文上限。子 Agent 的对话看打开它的会话的模型 |
+| ~~`model`~~ | — | （2026-12-21 删掉）原来在 `models.subscribe` 触发时发默认模型和每个打开的会话的模型，模型选择器和上下文用量看它。两者都搬进了插件（`jade/models` 的选择器经 `ctx.on("models@1")`，上下文上限由 `cost@1.usage` 的 `limit` 给），界面不再看它 |
 | `trace` | `{ session, steps: Step[] }` | 新的或变了的步骤（5.6），按 `id` 换掉或插入 |
 | `mode` | `{ mode }` | `modes.subscribe` 触发时发（整个进程共用，不带 `session`） |
 | `session/attention` | `{ session, waiting: boolean }` | 这个会话有对话框在等回答（`ui/select`、`ui/input` 发出、答完或撤回）。外壳据此在侧栏标"等你回答"，后台的标签页也能看到。子会话的问题算在顶层会话上 |

@@ -1,10 +1,20 @@
 {
   "id": "jade/update",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "api": "^1",
   "entry": "./index.ts",
+  "client": "./client.js",
+  "clientPages": [
+    {
+      "id": "updates",
+      "where": "settings",
+      "order": 90,
+      "icon": "update",
+      "title": { "en": "Updates", "zh": "更新" }
+    }
+  ],
   "provides": ["updates@1"],
-  "exposes": {"updates@1": ["check", "install", "status", "log"]},
+  "exposes": {"updates@1": ["check", "install", "status", "log", "state", "configure"]},
   "requires": ["update@1"],
   "optional": ["ui@1", "settings@1"],
   "config": {

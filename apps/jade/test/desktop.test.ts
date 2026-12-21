@@ -147,7 +147,7 @@ describe("jade --desktop", () => {
     const d = await desktop([]);
     expect(await d.call("session/list")).toEqual({ error: { code: -32002, message: "send initialize first" } });
     const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
-    expect(info).toMatchObject({ protocol: 2, cwd: d.cwd, home: d.home, model: { kind: "scripted", model: "s1", contextWindow: 1000 }, services: { sessions: true, steer: true, withdraw: true, undo: true, rename: true, update: true } });
+    expect(info).toMatchObject({ protocol: 2, cwd: d.cwd, home: d.home, services: { sessions: true, steer: true, withdraw: true, undo: true, rename: true } });
     expect(typeof info.jade).toBe("string");
     // 仓库里运行的 dev 版不能自动安装；手动安装和启动时的自动检查经 jade/update 的 updates@1 走同一份核心服务
     const callUpdate = (method: string, args: unknown[] = []) => d.call("plugin/call", { plugin: "jade/update", service: "updates@1", method, args });
@@ -156,6 +156,13 @@ describe("jade --desktop", () => {
     expect((await callUpdate("log", [2])).result).toMatchObject({ lines: [], truncated: false, busy: false });
     expect(await callUpdate("check", ["bad"])).toMatchObject({ error: { code: 1007 } });
     expect(await callUpdate("install")).toMatchObject({ error: { code: 1007 } });
+    // 设置里的"更新"页（jade/update 的浏览器一半）：一次取全状态，改设置写进 $JADE_HOME/config.json，之后的检查用新的通道
+    expect((await callUpdate("state")).result).toMatchObject({ install: "dev", enabled: true, auto: true, channel: "stable", busy: false });
+    expect(await callUpdate("configure", ["channel", "prerelease"])).not.toHaveProperty("error");
+    expect(await callUpdate("configure", ["auto", false])).not.toHaveProperty("error");
+    expect((await callUpdate("state")).result).toMatchObject({ auto: false, channel: "prerelease" });
+    expect(JSON.parse(await readFile(path.join(d.home, "config.json"), "utf8"))["jade/update"]).toEqual({ channel: "prerelease", auto: false });
+    expect(await callUpdate("configure", ["channel", "nightly"])).toMatchObject({ error: { code: 1007 } });
     // 旧的 update/* 已从协议删掉
     expect(await d.call("update/check")).toMatchObject({ error: { code: -32601 } });
     expect(await d.call("update/install", { latest: "99.0.0" })).toMatchObject({ error: { code: -32601 } });
@@ -503,13 +510,12 @@ describe("jade --desktop", () => {
     expect(d.notes("plugin/event")).toHaveLength(1);
     expect(await callModes("set", ["nope"])).toMatchObject({ error: { code: 1007 } });
     expect((await callModels("options")).result).toEqual({ current: "s1", saved: [], groups: [{ name: "g", models: [{ name: "s1", current: true }, { name: "s2" }] }] });
-    // 每个会话用自己的模型：session/open 说它用的，换一个会话的不影响另一个，带 session 的 model 通知说是哪个会话的
-    const one = (await d.call("session/open")) as { session: string; model?: { model: string } };
-    const two = (await d.call("session/open")) as { session: string; model?: { model: string } };
-    expect(one.model).toMatchObject({ model: "s1", contextWindow: 1000 });
+    // 每个会话用自己的模型，换一个会话的不影响另一个；模型只经 models@1 问（协议里没有 model 通知，session/open 也不带）
+    const one = (await d.call("session/open")) as { session: string };
+    const two = (await d.call("session/open")) as { session: string };
+    expect(one).not.toHaveProperty("model");
     expect(await callModels("choose", ["g", "s2", one.session])).toEqual({});
-    expect((await d.next((m) => m.method === "model" && m.params?.session === one.session)).params).toMatchObject({ model: { model: "s2" } });
-    expect((await d.next((m) => m.method === "model" && m.params?.session === two.session)).params).toMatchObject({ model: { model: "s1" } });
+    expect(d.notes("model")).toEqual([]);
     expect((await callModels("options", [one.session])).result).toMatchObject({ current: "s2", groups: [{ models: [{ name: "s1" }, { name: "s2", current: true }] }] });
     expect((await callModels("options", [two.session])).result).toMatchObject({ current: "s1" });
     expect(await callModels("choose", ["g", "s2", "nope"])).toMatchObject({ error: { code: 1007 } });

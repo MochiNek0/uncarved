@@ -6,7 +6,7 @@
 // - render 收到的是一个 DOM 元素，插件用什么框架都行；返回一个清理函数。
 // - 审批、ask_user 的问题、插件清单变化这些对话框由界面自己画，不开插槽。
 // - single / 优先级：同一个 id（或 block.type）只留一个，用户层 > bundled，同层按 plugin.json 的 replaces，否则先登记的胜。
-// - 稳定性：`page` 已经由内置插件（schedule、models、settings、modes）在真实页面上验证，`composer` 由 models（模型选择器）、modes（权限模式）验证，`status` 由 cost（用量段）验证；其余插槽目前标为 `@experimental`，
+// - 稳定性：`page` 已经由内置插件（schedule、models、settings、modes、update）在真实页面上验证，`composer` 由 models（模型选择器）、modes（权限模式）验证，`status` 由 cost（用量段）验证；其余插槽目前标为 `@experimental`，
 //   在出现真实插件用法并冻结之前可能调整。
 
 /** 清理函数，卸载或撤销时调用 */
@@ -224,6 +224,16 @@ export interface WebContext {
   t(key: string, fallback?: string): string;
   /** 创建宿主风格的内置图标 DOM 元素 */
   icon(name: string, opts?: { size?: number; spin?: boolean }): HTMLElement;
+  /**
+   * 重启 jade，让新装的版本生效（jade/update 的"更新"页用）。重启的范围由宿主定，见 `restarts`；
+   * 有回复或后台任务在跑时先问用户。用户取消或没有重启成时返回 false。重启后插槽随工作区重连重新挂上
+   */
+  restart(): Promise<boolean>;
+  /**
+   * `restart()` 重启什么："app" 是桌面版，连 jade --web 一起重启（窗口重新加载，所有工作区都重启）；
+   * "workspace" 只重启上下文的工作区的 jade（浏览器里打开的 jade --web 本身要用户自己重启）
+   */
+  readonly restarts: "app" | "workspace";
   /** 订阅上下文变化（文件夹、当前工作区、当前会话、语言、文案变化时触发）；返回取消订阅函数 */
   subscribe(fn: () => void): WebDisposer;
 }

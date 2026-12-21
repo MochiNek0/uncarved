@@ -8,12 +8,12 @@ import { batch, createSignal } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
-import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
+import { type AskParams, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
 import { metricsOf } from "./activity.ts";
 import { linkPath, panel } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { slots } from "./slots.ts";
-import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, modelFields, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
+import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
 
 const m = messages(
   {
@@ -95,7 +95,7 @@ const EARLY_MS = 60_000;
  * 不弹提示；会话没建成（中途关掉、换掉、jade 没了）时丢掉；一直没出现的会话的，到时照旧当提示显示，不丢。
  * job 不收着：按工作区记，带着 session，状态栏按 session 找，会话后来才建好也找得到
  */
-const SESSION_NOTICES = new Set(["item/add", "item/update", "delta", "progress", "command/progress", "session/phase", "status", "panel", "session/attention", "draft/set", "draft/insert", "draft/hint", "trace", "model", "notify", "notice"]);
+const SESSION_NOTICES = new Set(["item/add", "item/update", "delta", "progress", "command/progress", "session/phase", "status", "panel", "session/attention", "draft/set", "draft/insert", "draft/hint", "trace", "notify", "notice"]);
 /** 收着的会话一直没出现时，到时仍要显示的：提示 */
 const TOASTS = new Set(["notify", "notice"]);
 
@@ -119,6 +119,8 @@ export interface AppOptions {
   conceal?: (on: boolean) => Promise<void>;
   /** 找 jade、装 jade（窗口里是 Rust 那边的 jade_status、jade_install）。不给时（测试）不查，当 jade 在 */
   setup?: JadeSetup;
+  /** 重启 jade --web 本身（桌面版的壳停掉它、回启动页再起）：装好 jade 的新版本后窗口也用上它。浏览器里、测试里没有 */
+  restartJade?: () => Promise<void>;
 }
 
 /** 找到的 jade、node（node --version）、npm 的路径；没有的是 null */
@@ -420,7 +422,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       bumpConns();
       update((a) => {
         const w = a.workspaces[ws]!;
-        Object.assign(w, { process: "ready", info, model: info.model });
+        Object.assign(w, { process: "ready", info });
       });
       resubscribe(ws, c, info);
     } catch (e) {
@@ -488,10 +490,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
   };
 
-  /**
-   * 安装好 Jade 后重启这个工作区：有回复或后台任务在跑时先问；关好会话、等旧进程退出，用新版本启动，再把原来开着的会话打开。
-   * 用户取消时返回 false
-   */
   /** 重启整个 jade --web（桌面版装好 jade 的新版本后）之前：哪个工作区有会话在跑、有后台任务时先问 */
   async function confirmRestartAll(ws: string): Promise<boolean> {
     const busy = Object.values(state.sessions).some((s) => s.busy && !s.watch) || Object.values(state.jobs).some((j) => !j.done);
@@ -500,6 +498,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     return answer === "restart";
   }
 
+  /**
+   * 安装好 Jade 后重启这个工作区：有回复或后台任务在跑时先问；关好会话、等旧进程退出，用新版本启动，再把原来开着的会话打开。
+   * 用户取消时返回 false
+   */
   async function restartWorkspace(ws: string): Promise<boolean> {
     const c = conns.get(ws);
     if (!c) return (await connect(ws)) !== undefined;
@@ -530,6 +532,15 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     if (current) await openSession(ws, current);
     return true;
   }
+  /** WebContext.restart：桌面版连 jade --web 一起重启（失败时抛错），否则只重启这个工作区 */
+  const restarts: "app" | "workspace" = options.restartJade ? "app" : "workspace";
+  async function restart(ws: string): Promise<boolean> {
+    if (!options.restartJade) return restartWorkspace(ws);
+    if (!(await confirmRestartAll(ws))) return false;
+    await options.restartJade();
+    return true;
+  }
+
 
   /** 这个工作区的 jade 被外面停掉之后（装桌面版更新失败）：等它退出，最多等几秒，再连上 */
   async function reconnect(ws: string) {
@@ -871,7 +882,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     try {
       const opened = await request<Opened>(ws, "session/open");
       update((a) => {
-        a.sessions[opened.session] = { ...emptySession(opened.session, ws, opened.title), ...modelFields(opened.model, a.workspaces[ws]) };
+        a.sessions[opened.session] = emptySession(opened.session, ws, opened.title);
         if (a.current === before.current && a.selected === before.selected && a.page === before.page) {
           a.current = opened.session;
           a.selected = ws;
@@ -925,7 +936,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         }
         const t = a.sessions[opened.session]!;
         if (opened.title) t.title = opened.title;
-        Object.assign(t, modelFields(opened.model, a.workspaces[ws]));
       });
       flushEarly(opened.session);
       await loadItems(opened.session, false);
@@ -1150,11 +1160,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
   }
 
-  // 设置里的 Jade 更新（经 jade/update 的 updates@1）：检查立即联网；安装只作用于这次启动的进程，完成后由用户重启当前工作区
-  const checkJadeUpdate = (ws: string, channel: UpdateChannel = "stable") => serviceCall<JadeUpdateCheck>(ws, "updates@1", "check", [channel]);
-  const installJadeUpdate = (ws: string, latest: string) => serviceCall<AutoUpdateResult>(ws, "updates@1", "install", [latest]);
-  const jadeUpdateStatus = (ws: string, channel: UpdateChannel = "stable") => serviceCall<UpdateStatus>(ws, "updates@1", "status", [channel]);
-  const jadeUpdateLog = (ws: string) => serviceCall<UpdateLog>(ws, "updates@1", "log", [80]);
 
   // 插件的浏览器一半：打开/关闭侧栏页、经 plugin/call 调用本插件的服务、在指定工作区发消息（docs/design/web.md 第 6 节）
   const showPage = (id: string | undefined) => setState("page", id);
@@ -1397,12 +1402,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     unwatch,
     currentWs,
     settingsWs,
-    checkJadeUpdate,
-    installJadeUpdate,
-    jadeUpdateStatus,
-    jadeUpdateLog,
     restartWorkspace,
-    confirmRestartAll,
+    restart,
+    restarts,
     reconnect,
     loadActivity,
     openSettings,

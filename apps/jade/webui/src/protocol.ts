@@ -1,13 +1,12 @@
 // jade --desktop 的协议里外壳用到的数据形状（docs/design/desktop.md 第 4 节）。
 // Text、卡片的块、FileChange 直接用 jade-api 的类型；Item 照 jade/desktop 的 items.ts 写一份（它不在 jade-api 里）。
 
-import type { AutoUpdateResult, Install, StatusSegment, Text, UpdateChannel, UpdateLog, UpdateStatus } from "@uncarved/jade-api";
+import type { StatusSegment, Text, UpdateChannel } from "@uncarved/jade-api";
 import type { CardBlock, FileChange } from "../../plugins/renderers/types.ts";
 import type { SessionSummary } from "../../plugins/sessions/types.ts";
-import type { JadeUpdateCheck } from "../../plugins/update/types.ts";
 import type { Usage } from "uncarved";
 
-export type { AutoUpdateResult, CardBlock, FileChange, Install, JadeUpdateCheck, SessionSummary, StatusSegment, Text, UpdateChannel, UpdateLog, UpdateStatus, Usage };
+export type { CardBlock, FileChange, SessionSummary, StatusSegment, Text, UpdateChannel, Usage };
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
 
@@ -36,25 +35,14 @@ export interface InitializeResult {
   cwd: string;
   home: string;
   branch?: string;
-  model?: ModelInfo;
   /** 活跃服务到提供它的插件 id 的映射（给 plugin/call 找替换了内置插件的提供者用） */
   providers?: Record<string, string>;
-  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; undo?: boolean; delete?: boolean; rename?: boolean; models?: boolean; activity?: boolean; plugins?: boolean; update?: boolean; pluginCall?: boolean; pluginEvents?: boolean };
-}
-
-export interface ModelInfo {
-  kind: string;
-  model: string;
-  contextWindow?: number;
-  /** 设了的思考力度；没设时没有（用服务的默认值） */
-  effort?: string;
+  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; undo?: boolean; delete?: boolean; rename?: boolean; models?: boolean; activity?: boolean; plugins?: boolean; pluginCall?: boolean; pluginEvents?: boolean };
 }
 
 export interface Opened {
   session: string;
   title?: string;
-  /** 这个会话用的模型（恢复的会话是它原来用的），可能和 initialize 的默认不同 */
-  model?: ModelInfo;
   messages: number;
   held?: { plugins: unknown; resolution: string };
 }

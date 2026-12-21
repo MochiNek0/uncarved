@@ -199,6 +199,11 @@ export function createWebContext(app: App, plugin: string, ws?: string): HostWeb
     },
     t: (key, fallback) => slots.string(locale(), key) ?? slots.string("en", key) ?? fallback ?? key,
     icon: (name, opts) => iconElement(name, opts),
+    restart: async () => {
+      const target = ws ?? app.settingsWs();
+      return target ? app.restart(target) : false;
+    },
+    restarts: app.restarts,
     disposeAll() {
       for (const d of [...subs]) d();
       subs.clear();
@@ -214,11 +219,8 @@ export function createWebContext(app: App, plugin: string, ws?: string): HostWeb
           app.currentWs();
           void app.state.current;
           const sws = ws ?? app.settingsWs();
-          if (sws) {
-            void app.state.workspaces[sws]?.model;
-            // 工作区断开、重启、重连也通知
-            void app.state.workspaces[sws]?.process;
-          }
+          // 工作区断开、重启、重连也通知
+          if (sws) void app.state.workspaces[sws]?.process;
           slots.version();
           if (first) {
             first = false;

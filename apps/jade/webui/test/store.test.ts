@@ -78,18 +78,6 @@ describe("notifications", () => {
     return app;
   };
 
-  test("a model notification with a session is that session's model; without one it is the folder's default for new sessions", () => {
-    const app = opened();
-    app.workspaces.w = emptyWorkspace("w", false);
-    apply(app, "w", "model", { model: { kind: "k", model: "m1", contextWindow: 1 } });
-    apply(app, "w", "model", { session: "s", model: { kind: "k", model: "m2", contextWindow: 2 } });
-    expect(app.workspaces.w!.model?.model).toBe("m1");
-    expect(app.sessions.s!.model?.model).toBe("m2");
-    // 不在这个窗口里的会话：不改默认
-    apply(app, "w", "model", { session: "gone", model: { kind: "k", model: "m3", contextWindow: 3 } });
-    expect(app.workspaces.w!.model?.model).toBe("m1");
-  });
-
   test("deltas build up the streaming text and are dropped when the reply arrives or on reset", () => {
     const app = opened();
     apply(app, "w", "delta", { session: "s", kind: "text", text: "Hel" });
@@ -178,7 +166,7 @@ describe("notifications", () => {
     expect(app.toasts.map((t) => t.message)).toEqual(["careful"]);
   });
 
-  test("a notice is rewritten in place by its id; model and mode are the workspace's; jobs are kept per workspace", () => {
+  test("a notice is rewritten in place by its id; jobs are kept per workspace", () => {
     const app = opened();
     app.workspaces.w = emptyWorkspace("C:\\w", true);
     app.workspaces.v = emptyWorkspace("C:\\v", true);
@@ -189,9 +177,6 @@ describe("notifications", () => {
     // 另一个 jade 的 notice 编号也从 1 数：不改写这个工作区的
     apply(app, "v", "notice", { id: "n", message: "three", level: "info" });
     expect(app.toasts.map((t) => t.message)).toEqual(["two", "other", "three"]);
-    apply(app, "w", "model", { model: { kind: "k", model: "m" } });
-    expect(app.workspaces.w!.model).toEqual({ kind: "k", model: "m" });
-    expect(app.workspaces.v!.model).toBeUndefined();
     // 两个 jade 的 job 编号都从 1 开始
     apply(app, "w", "job/add", { job: 1, title: "build" });
     apply(app, "v", "job/add", { job: 1, title: "serve" });
