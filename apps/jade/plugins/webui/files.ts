@@ -225,7 +225,7 @@ function enqueueIgnoreBatch(gitRoot: string, relPrefix: string, names: string[])
           );
         }, GIT_IGNORE_BATCH_MS),
       };
-      created.timer.unref?.();
+      // 不 unref：等着这一批的请求只靠它往下走。unref 了之后没有别的事撑着事件循环时（测试里），Windows 上的 Bun 会一直睡下去，连测试超时都不触发
       pendingBatches.set(gitRoot, created);
       batch = created;
     }

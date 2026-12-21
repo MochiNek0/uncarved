@@ -552,6 +552,11 @@ export class Sessions implements SessionManager {
   #store: LogStore | undefined;
   /** 这个进程开着的会话（包括正在打开的）：清理时不删 */
   #live = new Set<string>();
+  /**
+   * 还没拿到锁、还没进 #live 的会话（#build 里取存储之前就登记）：第一次取存储会在后台开始清理，
+   * 清理在等锁期间看到的要恢复的会话不能删
+   */
+  #opening = new Set<string>();
   /** 后台在清理过期的日志：离开时等它结束 */
   #pruning: Promise<void> | undefined;
   /** 换会话串行进行 */
@@ -700,14 +705,20 @@ export class Sessions implements SessionManager {
     const host = this.#host;
     const provider = host.service<Provider>("provider@1", host.core);
     if (!provider) throw new ServiceUnavailable("provider@1", "(none): no active plugin provides a model");
-    const store = host.service<HostStore>("store@1", host.core) ?? (this.#store ??= this.#defaultStore());
-
     if (opts.fork && opts.resume !== undefined) throw new Error("sessions.open: resume and fork cannot be used together");
     const id = opts.resume ?? crypto.randomUUID();
-    // 别的 jade 进程开着这个会话时不能再开：两个进程写同一份日志，后写的那个会被存储拒绝，它的会话就断了
-    await this.#lock(id);
+    const key = id.toLowerCase();
+    this.#opening.add(key);
+    let store: HostStore;
+    try {
+      store = host.service<HostStore>("store@1", host.core) ?? (this.#store ??= this.#defaultStore());
+      // 别的 jade 进程开着这个会话时不能再开：两个进程写同一份日志，后写的那个会被存储拒绝，它的会话就断了
+      await this.#lock(id);
+      this.#live.add(key);
+    } finally {
+      this.#opening.delete(key);
+    }
     const s: LiveSession = new LiveSession(id, store, host.report, () => this.#guarded(s));
-    this.#live.add(s.id.toLowerCase());
     let rt: Runtime;
     const core = this.#corePlugin(s);
     const kernelPlugins = () => [core, ...s.parts.map((p) => p.kernel())];
@@ -760,7 +771,7 @@ export class Sessions implements SessionManager {
     // 先记下时间：同时启动的另一个进程不再重复清理
     await mkdir(path.dirname(mark), { recursive: true });
     await writeFile(mark, "");
-    await store.prune({ before: Date.now() - days * 24 * 60 * 60 * 1000, keep: (id) => this.#live.has(id) });
+    await store.prune({ before: Date.now() - days * 24 * 60 * 60 * 1000, keep: (id) => this.#live.has(id) || this.#opening.has(id) });
   }
 
   /** 子会话的上限（7.2）和离开会话时最多等多久：用户 config.json 的 "jade/core" */
