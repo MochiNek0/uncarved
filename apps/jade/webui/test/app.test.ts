@@ -111,7 +111,7 @@ async function setup(script: Step[], childScript: Step[] = []) {
   await writeFile(path.join(home, "config.json"), JSON.stringify({ "jade/prompts": { claudeInstructions: false } }));
   const dir = path.join(home, "plugins", "fake-model");
   await mkdir(dir, { recursive: true });
-  await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], exposes: { "models@1": ["options", "choose", "setEffort", "services", "saveService", "deleteService", "listService"] }, optional: ["ui@1"], replaces: ["jade/models"] }));
+  await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], exposes: { "models@1": ["options", "choose", "setEffort", "services", "saveService", "deleteService", "listService", "subscribe"] }, optional: ["ui@1"], replaces: ["jade/models"] }));
   await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
   await writeFile(path.join(dir, "script.json"), JSON.stringify(script));
   await writeFile(path.join(dir, "child.json"), JSON.stringify(childScript));
@@ -402,39 +402,57 @@ test("the toolbar's model and mode, commands and completions, a sub-agent's conv
   const ws = keyOf(cwd);
   const w = () => app.state.workspaces[ws]!;
 
-  // 握手后取的：命令、补全、权限模式
-  await until(() => w().commands && w().modes, "the commands and modes");
+  // 握手后取的：命令、补全（权限模式、模型选择器是 jade/modes、jade/models 的浏览器一半，界面不取）
+  await until(() => w().commands, "the commands");
   expect(w().commands!.map((c) => c.name)).toContain("compact");
   expect(w().completions).toContainEqual(expect.objectContaining({ trigger: "@" }));
   expect(await app.candidates(ws, "@")).toContain("notes.md");
-  expect(await app.modelOptions(ws)).toMatchObject({ current: "s1", saved: ["s1", "s3"], groups: [{ name: "A" }, { name: "B" }] });
-  // 保存过的模型直接换，思考力度一起改；不对的说原因
-  expect(await app.chooseModel(ws, "B", "s3", "low")).toBe(true);
+  const models = app.provider(ws, "models@1")!;
+  expect(await app.serviceCall(ws, "models@1", "options")).toMatchObject({ current: "s1", saved: ["s1", "s3"], groups: [{ name: "A" }, { name: "B" }] });
+  // 插件的浏览器一半订阅自己服务的事件（plugin/subscribe → plugin/event）：模型换了就收到，退订后不再收到
+  let events = 0;
+  const off = app.pluginSubscribe(ws, models, "models@1", () => events++);
+  const off2 = app.pluginSubscribe(ws, models, "models@1", () => {});
+  await new Promise((r) => setTimeout(r, 100));
+  await app.serviceCall(ws, "models@1", "choose", ["B", "s3"]);
+  await app.serviceCall(ws, "models@1", "setEffort", ["B", "s3", "low"]);
   await until(() => w().model?.model === "s3" && w().model?.effort === "low", "the model notification");
-  expect(await app.chooseModel(ws, "B", "s3", "huge")).toBe(false);
-  expect(app.state.toasts.at(-1)?.message).toContain("must be one of low, high");
-  expect(await app.chooseModel(ws, "B", "s3", null)).toBe(true);
+  await until(() => events >= 2, "the models@1 events");
+  const rejected0 = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)));
+  expect(await rejected0(app.serviceCall(ws, "models@1", "setEffort", ["B", "s3", "huge"]))).toContain("must be one of low, high");
+  off();
+  off2();
+  await new Promise((r) => setTimeout(r, 100));
+  const seen = events;
+  await app.serviceCall(ws, "models@1", "setEffort", ["B", "s3"]);
   await until(() => w().model?.effort === undefined, "the effort back to the default");
-  expect(await app.chooseModel(ws, "A", "s1")).toBe(true);
+  await app.serviceCall(ws, "models@1", "choose", ["A", "s1"]);
   await until(() => w().model?.model === "s1", "back to s1");
+  expect(events).toBe(seen);
   // 设置里的"模型"页（经 plugin/call 调 models@1）：加一个服务，取模型列表，删掉；出错时抛原因
   expect(w().info?.services.models).toBe(true);
   const toasts = app.state.toasts.length;
-  expect(await app.modelServices(ws)).toEqual([]);
+  expect(await app.serviceCall(ws, "models@1", "services")).toEqual([]);
   const saved = await app.serviceCall<string>(ws, "models@1", "saveService", [{ name: "D", kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k", models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
   expect(saved).toBe("svc1");
-  expect(await app.modelServices(ws)).toEqual([{ id: "svc1", name: "D", label: "D", kind: "openai-compat", baseURL: "https://d.example/v1", hasKey: true, current: false, models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
+  expect(await app.serviceCall(ws, "models@1", "services")).toEqual([{ id: "svc1", name: "D", label: "D", kind: "openai-compat", baseURL: "https://d.example/v1", hasKey: true, current: false, models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
   const rejected = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)));
   expect(await rejected(app.serviceCall(ws, "models@1", "saveService", [{ kind: "openai-compat", models: [] }]))).toContain("add at least one model");
   expect(await app.serviceCall(ws, "models@1", "listService", [{ kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k" }])).toEqual([{ name: "m1", contextWindow: 128000, maxTokens: 8192 }, { name: "m2" }]);
   expect(await rejected(app.serviceCall(ws, "models@1", "listService", [{ id: "svc1", kind: "openai-compat" }]))).toContain("could not fetch the model list: HTTP 401");
   await app.serviceCall(ws, "models@1", "deleteService", ["svc1"]);
-  expect(await app.modelServices(ws)).toEqual([]);
+  expect(await app.serviceCall(ws, "models@1", "services")).toEqual([]);
   expect(app.state.toasts.length).toBe(toasts);
 
-  const other = w().modes!.find((m) => m.name !== w().mode)!.name;
-  await app.setMode(ws, other);
-  await until(() => w().mode === other, "the mode notification");
+  // 权限模式：经 jade/modes 自己的服务换，换了由 plugin/event 告诉它的浏览器一半
+  const modeSeen: unknown[] = [];
+  const offMode = app.pluginSubscribe(ws, app.provider(ws, "modes@1")!, "modes@1", (d) => modeSeen.push(d));
+  const { current: was, modes } = await app.serviceCall<{ current: string; modes: { name: string }[] }>(ws, "modes@1", "state");
+  const other = modes.find((x) => x.name !== was)!.name;
+  await new Promise((r) => setTimeout(r, 100));
+  await app.serviceCall(ws, "modes@1", "set", [other]);
+  await until(() => modeSeen.includes(other), "the mode event");
+  offMode();
 
   // 子 Agent 的对话：从工具项的 child 打开，只读，回到打开它的会话
   await app.submit("go");

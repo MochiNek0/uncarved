@@ -456,6 +456,12 @@ export interface Jade {
    * `exposes[service]` 白名单里，且是服务对象自身的函数属性（拒绝原型方法和 getter）
    */
   call?(plugin: string, service: string, method: string, args?: readonly unknown[]): Promise<unknown>;
+  /**
+   * 订阅一个插件自己提供的服务推送的事件（decoupling.md 4.2 的 `plugin/event`）。检查同 `call`，方法固定是
+   * `subscribe`，也要在 `exposes[service]` 里：服务的 `subscribe(fn)` 每调用一次 `fn(data)`，`listener` 收到同一个 `data`
+   * （要能 JSON 序列化才能送到浏览器）。返回取消订阅的函数；调用方的作用域关闭时也自动取消
+   */
+  subscribe?(plugin: string, service: string, listener: (data: unknown) => void): Promise<() => void>;
 }
 
 /** 一个插件在这次启动里的状态（和 PluginState 一致，这里不 import 宿主） */

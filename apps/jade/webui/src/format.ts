@@ -64,21 +64,3 @@ export function ago(iso: string | undefined, now = Date.now()): string {
   return new Date(iso).toLocaleDateString(intlLocale());
 }
 
-/** 名字按查询排：开头就对上的在前，其次是包含的，再次是按顺序含有这些字母的 */
-export function rankModels<T extends { name: string }>(list: T[], query: string): T[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return list;
-  const score = (n: string) => {
-    const s = n.toLowerCase();
-    if (s.startsWith(q)) return 0;
-    if (s.includes(q)) return 1;
-    let i = 0;
-    for (const ch of s) if (ch === q[i]) i++;
-    return i === q.length ? 2 : -1;
-  };
-  return list
-    .map((item, i) => ({ item, i, sc: score(item.name) }))
-    .filter((x) => x.sc >= 0)
-    .sort((a, b) => a.sc - b.sc || a.i - b.i)
-    .map((x) => x.item);
-}

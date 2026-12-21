@@ -160,18 +160,16 @@ export interface WorkspaceState {
   /** 起不来、退出了：给用户看的原因 */
   failure?: string;
   model?: ModelInfo;
-  mode?: string;
   /** 会话索引里这个目录的会话，最近的在前 */
   sessions: SessionSummary[];
   /** 索引里还有更早的 */
   more: boolean;
   /** 用户加的文件夹（只从索引来的是 false） */
   pinned: boolean;
-  /** 握手后取的：命令（"/" 的列表）、补全的触发字符、插件的键、权限模式 */
+  /** 握手后取的：命令（"/" 的列表）、补全的触发字符、插件的键 */
   commands?: CommandInfo[];
   completions?: CompletionInfo[];
   keys?: string[];
-  modes?: { name: string; description: string }[];
 }
 
 export interface CommandInfo {
@@ -445,7 +443,7 @@ function note(s: SessionState, id: string, message: Text) {
 const leveled = (message: string, level: string | undefined): Text =>
   level === "warning" ? { text: message, style: "warn" } : level === "error" ? { text: message, style: "error" } : message;
 
-/** 落一条通知（ws 是发来它的那个 jade 的工作区）：带 session 的交给那个会话，不带 session 的模型和模式是这个工作区的，其余是整个窗口的 */
+/** 落一条通知（ws 是发来它的那个 jade 的工作区）：带 session 的交给那个会话，不带 session 的模型是这个工作区的，其余是整个窗口的 */
 export function apply(app: AppState, ws: string, method: string, params: unknown): void {
   const p = (params ?? {}) as Record<string, unknown>;
   const w = app.workspaces[ws];
@@ -459,9 +457,6 @@ export function apply(app: AppState, ws: string, method: string, params: unknown
       } else if (w && p.session === undefined) w.model = p.model as ModelInfo | undefined;
       return;
     }
-    case "mode":
-      if (w) w.mode = p.mode as string;
-      return;
     case "notify": {
       const s = typeof p.session === "string" ? app.sessions[p.session] : undefined;
       if (s && (p.level ?? "info") === "info") return note(s, `note:notify:${++toastKey}`, p.message as string);

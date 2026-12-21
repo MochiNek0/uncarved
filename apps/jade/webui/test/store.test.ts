@@ -4,10 +4,10 @@ import { describe, expect, test } from "bun:test";
 import { costOn, dayKey, daysOf, heatmap, metricsOf, moneyText, stats } from "../src/activity.ts";
 import { parsePatch, splitRows } from "../src/diff.ts";
 import { priceDraft, priceFromDraft } from "../../plugins/models/price-draft.ts";
-import { priceShort, priceSummary } from "../src/price.ts";
+import { pickerPrice as priceShort, pickerPriceSummary, rankModels } from "../../plugins/models/picker.ts";
 import { keySpec } from "../src/keys.ts";
 import type { Item, Step } from "../src/protocol.ts";
-import { ago, duration, rankModels, tokens } from "../src/format.ts";
+import { ago, duration, tokens } from "../src/format.ts";
 import { locale } from "../src/i18n.ts";
 import { prefs } from "../src/prefs.ts";
 import { apply, emptyApp, emptySession, emptyWorkspace, jobsInSession, keyOf, MAX_ITEMS, MAX_STEPS, putItem, putPage, putSteps, shownWorkspaces } from "../src/store.ts";
@@ -186,8 +186,7 @@ describe("notifications", () => {
     apply(app, "v", "notice", { id: "n", message: "three", level: "info" });
     expect(app.toasts.map((t) => t.message)).toEqual(["two", "other", "three"]);
     apply(app, "w", "model", { model: { kind: "k", model: "m" } });
-    apply(app, "w", "mode", { mode: "plan" });
-    expect([app.workspaces.w!.model, app.workspaces.w!.mode]).toEqual([{ kind: "k", model: "m" }, "plan"]);
+    expect(app.workspaces.w!.model).toEqual({ kind: "k", model: "m" });
     expect(app.workspaces.v!.model).toBeUndefined();
     // 两个 jade 的 job 编号都从 1 开始
     apply(app, "w", "job/add", { job: 1, title: "build" });
@@ -332,7 +331,7 @@ describe("the trace", () => {
       prefs.setLanguage("zh");
       expect(locale()).toBe("zh");
       expect(ages()).toEqual(["刚刚", "5 分钟", "3 小时", "2 天"]);
-      expect(priceSummary({ currency: "CNY", input: 2, output: 8 })).toBe("输入 ¥2 · 输出 ¥8");
+      expect(pickerPriceSummary({ currency: "CNY", input: 2, output: 8 }, locale())).toBe("输入 ¥2 · 输出 ¥8");
       prefs.setLanguage("en");
       expect(ages()).toEqual(["now", "5m", "3h", "2d"]);
     } finally {
@@ -398,7 +397,7 @@ describe("model prices in the Models page", () => {
     expect(priceFromDraft(priceDraft(undefined))).toBeUndefined();
     const price = { currency: "CNY" as const, input: 2, output: 8, cacheRead: 0.5, rules: [{ days: [0, 6], times: [{ from: "00:30", to: "08:30" }], tz: "UTC+8", scale: 0.5 }, { input: 1, since: "2026-12-01" }] };
     expect(priceFromDraft(priceDraft(price))).toEqual(price);
-    expect(priceSummary(price)).toBe("¥2 in · ¥8 out · 2 time-based prices");
+    expect(pickerPriceSummary(price)).toBe("¥2 in · ¥8 out · 2 time-based prices");
     expect(priceShort(price)).toBe("¥2 / ¥8+");
   });
   test("an off-peak rule from the form: times, a time zone, a share of the base price; to midnight with 24:00", () => {

@@ -1,6 +1,6 @@
 # 设计：插件彻底解耦——做功能不改 jade 本身
 
-> 状态：草案 · 2026-12-21。第 5 节第 1 条（逐个停用插件的测试）和第 4 节第 3 条的第一步（webui 去掉 `DEFAULT_PROVIDERS`）已在 `feat/webui` 上完成，其余未开始
+> 状态：进行中 · 2026-12-21。已完成：第 5 节第 1 条（逐个停用插件的测试）；4.2 的 `DEFAULT_PROVIDERS`、`plugin/event`、模型选择器和权限模式菜单迁成插槽（见 4.2 末尾的进度）。其余未开始
 >
 > 相关：[jade.md](./jade.md) 第 2 节（原则）、3.3–3.5（服务、核心消费的契约、API 包）、5.1（dsh 的问题）、第 10 节（uncarved 可能缺的）；[web.md](./web.md)（插槽、`plugin/call`）；[desktop.md](./desktop.md)（桌面协议）；宪法 1.3
 
@@ -70,6 +70,13 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 - 对话里的卡片继续由 `renderers@1` 决定，新工具不改前端也能显示。
 - 冻结 `jade-api/web` 之前，每类插槽都要至少有一个真实用户。
 
+进度（2026-12-21）：
+
+- **`plugin/event` 已做**。核心的 `jade@1` 多一个可选的 `subscribe(plugin, service, listener)`，检查和 `call` 共用（`host.ts` 的 `#pluginServiceMethod`），方法固定是 `subscribe`、也要列在 `exposes` 里。协议多了 `plugin/subscribe`、`plugin/unsubscribe` 两个请求和 `plugin/event` 通知，`initialize` 用 `services.pluginEvents` 报告；浏览器一侧是 `WebContext.on(service, fn)`，跟着上下文的工作区走，jade 重启后自动重订。这是一次机制改动：jade-api 只加了可选方法，下次发版升 minor。
+- **`WebContext.menu` 已加**：宿主风格的下拉面板（翻边、点外面和 Esc 收起），插件的 composer、status 控件不用各自再写一遍。`openPage` 也能打开设置里的页了。
+- **模型选择器迁进 `jade/models`**（`plugins/models/picker.ts`，`composer` 插槽，右侧），**权限模式菜单迁进 `jade/modes`**（`composer` 插槽，左侧）。webui 删掉了 `ModelPicker`、`ModeMenu`、`modelOptions`、`chooseModel`、`modelServices`、`setMode`、`price.ts`、`rankModels`，`protocol.ts` 不再 import `plugins/models/types.ts`；`jade/desktop` 不再依赖 `modes@1`，协议去掉了 `mode` 通知、`initialize.mode` 和 `services.modes`。`composer` 插槽因此有了两个真实用户。这两个插件的 `client.js` 改为启动时就加载（去掉了 `clientPages`），因为它们的控件在首屏。
+- **还没做**：状态栏里的用量段（上下文、Token、速度、费用）还是 `jade/desktop` 的 `usage` 通知加界面里的 `UsageSegments`，要迁成 `jade/cost` 的 `status` 插槽；`model` 通知（会话用的模型、上下文窗口、看不看得见图）仍在协议里，界面用它做用量条和附图检查；设置窗口的"通用""关于"两页是宿主自己的；`protocol.ts` 仍 import `plugins/update/types.ts`。
+
 ### 4.3 核心只加通用扩展点，不加功能
 
 - 每次因为某个功能要改核心时，先问：能不能换成一个通用扩展点，让这一类功能以后都不用改核心？
@@ -104,7 +111,8 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 
 | 项 | 现状 | 倾向 |
 |---|---|---|
-| （暂无） | | |
+| 状态栏的用量段 | `usage` 通知由 `jade/desktop` 算，`UsageSegments` 写在界面里 | 迁成 `jade/cost` 的 `status` 插槽，事件经 `plugin/event` |
+| 会话的模型信息 | `model` 通知和 `Opened.model` 在协议里，界面用它画上下文用量、判断能不能附图 | 跟着用量段一起迁；附图检查改成服务端拒绝时提示 |
 
 ## 8. 不做的事
 

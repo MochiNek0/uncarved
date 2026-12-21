@@ -1,9 +1,11 @@
 // jade/models 的浏览器一半（docs/design/web.md 第 6、9 节）：
-// 经 web.page 登记设置里的"模型"页，经 ctx.call("models@1", …) 切换默认模型、管理模型服务商与单价。
+// 经 web.page 登记设置里的"模型"页，经 ctx.call("models@1", …) 切换默认模型、管理模型服务商与单价；
+// 经 web.composer 登记输入框下面的模型选择器（picker.ts）。
 // 停用 jade/models 时这一页自然不存在。
 
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
 import { type Currency, daysOfWeek, offPeak, type PriceDraft, priceDraft, priceFromDraft, priceShort, priceSummary, type RuleDraft, SYMBOL } from "./price-draft.ts";
+import { renderModelPicker as renderComposerPicker } from "./picker.ts";
 import type { FetchedModel, ModelOptions, ModelPrice, ModelService, ModelServiceEdit } from "./types.ts";
 
 type ServiceKind = ModelService["kind"];
@@ -1501,5 +1503,14 @@ export default function (web: WebAPI) {
     title: (loc) => msg(loc).title,
     commands: ["model"],
     render: renderModelsPage,
+  });
+  // 输入框下面右侧的模型选择器（原来写在界面里，decoupling.md 4.2）
+  web.composer({
+    id: "model",
+    title: (loc) => msg(loc).model,
+    align: "right",
+    order: 100,
+    when: (ctx) => ctx.cwd !== undefined,
+    render: renderComposerPicker,
   });
 }

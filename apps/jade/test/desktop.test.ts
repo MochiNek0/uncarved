@@ -447,10 +447,13 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
-  test("the permission mode and the model can be read and changed via plugin/call; changes are notified", async () => {
+  test("the permission mode and the model can be read and changed via plugin/call; changes arrive as plugin/event", async () => {
     const d = await desktop([]);
     const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
-    expect(info).toMatchObject({ mode: "ask", services: { modes: true }, providers: { "modes@1": "jade/modes", "models@1": "test/fake-model" } });
+    expect(info).toMatchObject({ services: { pluginEvents: true }, providers: { "modes@1": "jade/modes", "models@1": "test/fake-model" } });
+    // 协议不再知道权限模式：界面的模式菜单是 jade/modes 的浏览器一半
+    expect(info.mode).toBeUndefined();
+    expect(info.services.modes).toBeUndefined();
     // 旧的 mode/*、model/* 已从协议删掉
     expect(await d.call("mode/list")).toMatchObject({ error: { code: -32601 } });
     expect(await d.call("mode/set", { mode: "auto" })).toMatchObject({ error: { code: -32601 } });
@@ -462,8 +465,18 @@ describe("jade --desktop", () => {
     const { modes, current } = (await callModes("state")).result;
     expect(current).toBe("ask");
     expect(modes.map((m: { name: string }) => m.name)).toContain("auto");
+    // 浏览器一半订阅自己服务的事件（exposes 里有 subscribe）；重复订阅只订一次
+    expect(await d.call("plugin/subscribe", { plugin: "jade/modes", service: "modes@1" })).toEqual({});
+    expect(await d.call("plugin/subscribe", { plugin: "jade/modes", service: "modes@1" })).toEqual({});
     expect(await callModes("set", ["auto"])).toEqual({});
-    expect((await d.next((m) => m.method === "mode")).params).toEqual({ mode: "auto" });
+    expect((await d.next((m) => m.method === "plugin/event")).params).toEqual({ plugin: "jade/modes", service: "modes@1", data: "auto" });
+    // 不是自己提供的服务、没在 exposes 里的不给订
+    expect(await d.call("plugin/subscribe", { plugin: "jade/modes", service: "models@1" })).toMatchObject({ error: { code: -32601 } });
+    expect(await d.call("plugin/subscribe", { plugin: "jade/desktop", service: "ui@1" })).toMatchObject({ error: { code: -32601 } });
+    // 退订之后不再收到
+    expect(await d.call("plugin/unsubscribe", { plugin: "jade/modes", service: "modes@1" })).toEqual({});
+    expect(await callModes("set", ["ask"])).toEqual({});
+    expect(d.notes("plugin/event")).toHaveLength(1);
     expect(await callModes("set", ["nope"])).toMatchObject({ error: { code: 1007 } });
     expect((await callModels("options")).result).toEqual({ current: "s1", saved: [], groups: [{ name: "g", models: [{ name: "s1", current: true }, { name: "s2" }] }] });
     // 每个会话用自己的模型：session/open 说它用的，换一个会话的不影响另一个，带 session 的 model 通知说是哪个会话的

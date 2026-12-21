@@ -7,7 +7,6 @@ import type { Completions } from "../completions/types.ts";
 import type { Cost } from "../cost/types.ts";
 import type { Keys } from "../keys/types.ts";
 import type { Models } from "../models/types.ts";
-import type { Modes } from "../modes/types.ts";
 import type { Prompts } from "../prompts/types.ts";
 import type { Renderers } from "../renderers/types.ts";
 import type { SessionIndex } from "../sessions/types.ts";
@@ -45,7 +44,6 @@ export default definePlugin({
         commands: ctx.require<Commands>("commands@1"),
         renderers: ctx.require<Renderers>("renderers@1"),
         models: () => ctx.service<Models>("models@1"),
-        modes: () => ctx.service<Modes>("modes@1"),
         ...optional("completions", ctx.service<Completions>("completions@1")),
         ...optional("keys", ctx.service<Keys>("keys@1")),
         ...optional("index", ctx.service<SessionIndex>("sessions@1")),

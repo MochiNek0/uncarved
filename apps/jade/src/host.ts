@@ -118,6 +118,8 @@ export async function planPlugins(opts: Pick<HostOptions, "roots" | "home" | "fl
 /** 还没写进 faults.json 的改动：新的故障、归不到插件的错误、要清零连续计数的插件 */
 type FaultChanges = { faults: { id: string; reason: string }[]; unattributed: Faults["unattributed"]; reset?: Set<string> };
 
+const pluginCallNotFound = (msg: string) => Object.assign(new Error(msg), { name: "PluginCallNotFound" });
+
 export class PluginHost {
   readonly plan: Plan;
   readonly #opts: HostOptions;
@@ -174,6 +176,7 @@ export class PluginHost {
           return [...all].map(([service, provider]) => ({ service, provider })).sort((a, b) => a.service.localeCompare(b.service));
         },
         call: (plugin, service, method, args = []) => this.#callPluginService(caller, plugin, service, method, args),
+        subscribe: (plugin, service, fn) => this.#subscribePluginService(caller, plugin, service, fn),
       }),
       provider: this.#core,
     });
@@ -624,17 +627,52 @@ export class PluginHost {
 
   static readonly #deniedPluginCallServices = new Set(["shell@1", "approval@1", "frontend@1", "ui@1", "provider@1"]);
 
+  /** 经膜调用一个插件自己提供的服务（web.md 6.3），检查见 #pluginServiceMethod */
+  async #callPluginService(caller: Caller, plugin: string, service: string, method: string, args: readonly unknown[]): Promise<unknown> {
+    if (!Array.isArray(args)) throw pluginCallNotFound("args must be an array");
+    const fn = await this.#pluginServiceMethod(caller, plugin, service, method);
+    return await fn(...args);
+  }
+
   /**
-   * 经膜调用一个插件自己提供的服务（web.md 6.3）：
+   * 订阅一个插件自己提供的服务推送的事件（decoupling.md 4.2 的 `plugin/event`）：检查和 #callPluginService 一样，
+   * 方法固定是 `subscribe`（也要在 exposes 里）。服务的 subscribe(fn) 每次调用 fn(data) 就把 data 交给 listener；
+   * 返回取消订阅的函数，调用方（前端插件）的作用域关闭时也自动取消
+   */
+  async #subscribePluginService(caller: Caller, plugin: string, service: string, listener: (data: unknown) => void): Promise<() => void> {
+    if (typeof listener !== "function") throw pluginCallNotFound("listener must be a function");
+    const subscribe = await this.#pluginServiceMethod(caller, plugin, service, "subscribe");
+    let off: unknown;
+    let done = false;
+    const unsubscribe = () => {
+      if (done) return;
+      done = true;
+      if (typeof off === "function") {
+        try {
+          (off as () => void)();
+        } catch {
+          // 提供者自己的取消失败了：它的作用域关闭时会清掉
+        }
+      }
+    };
+    off = await subscribe((data: unknown) => {
+      if (!done) listener(data);
+    });
+    caller.onDispose(unsubscribe);
+    return unsubscribe;
+  }
+
+  /**
+   * plugin/call 和 plugin/event 共用的检查（web.md 6.3）：
    * - 只允许非项目层的前端插件调用（防普通插件绕过 plugin.json 依赖声明）；
    * - 只放行 plugin 自己提供（provides）、正在激活、非核心、非项目层的服务，并拒绝高危基础设施服务；
    * - 方法必须在目标插件清单的 exposes[service] 里（白名单），且是服务对象自身的 own function 属性（拒绝原型链方法与 getter）；
    * - 经 #handle 取服务句柄，调用照常过膜（作用域、隔离、错误归属）
    */
-  async #callPluginService(caller: Caller, plugin: string, service: string, method: string, args: readonly unknown[]): Promise<unknown> {
-    const notFound = (msg: string) => Object.assign(new Error(msg), { name: "PluginCallNotFound" });
-    if (typeof plugin !== "string" || typeof service !== "string" || typeof method !== "string" || !Array.isArray(args)) {
-      throw notFound("plugin, service and method must be strings, and args must be an array");
+  async #pluginServiceMethod(caller: Caller, plugin: string, service: string, method: string): Promise<(...args: unknown[]) => unknown> {
+    const notFound = pluginCallNotFound;
+    if (typeof plugin !== "string" || typeof service !== "string" || typeof method !== "string") {
+      throw notFound("plugin, service and method must be strings");
     }
     if (caller.layer === "project") throw notFound("project plugins cannot call other plugins' services");
     const owner = this.#owners.get(caller);
@@ -671,7 +709,7 @@ export class PluginHost {
     if (!desc || typeof desc.value !== "function") throw notFound(`${service} has no method ${method}`);
     const fn = handle[method];
     if (typeof fn !== "function") throw notFound(`${service} has no method ${method}`);
-    return await (fn as (...a: unknown[]) => unknown)(...args);
+    return fn as (...a: unknown[]) => unknown;
   }
 
   get #cwd(): string {

@@ -16,7 +16,6 @@ import type { Completions } from "../completions/types.ts";
 import type { Cost } from "../cost/types.ts";
 import type { Keys } from "../keys/types.ts";
 import type { Models } from "../models/types.ts";
-import type { Modes } from "../modes/types.ts";
 import type { CardBlock, FileChange, Renderers } from "../renderers/types.ts";
 import type { SessionIndex } from "../sessions/types.ts";
 import type { Undo } from "../undo/types.ts";
@@ -90,15 +89,13 @@ export interface DesktopServices {
   renderers: Renderers;
   /** 取的时候再取：jade/models 可选地要 ui@1（desktop 提供），desktop 的 process() 里还拿不到 */
   models?: () => Models | undefined;
-  /** 取的时候再取：desktop、modes、approval 的可选依赖成环，desktop 的 process() 里还拿不到 */
-  modes?: () => Modes | undefined;
   completions?: Completions;
   keys?: Keys;
   index?: SessionIndex;
   withdraw?: Withdraw;
-  /** 同 modes：取的时候再取，desktop 的 process() 里还拿不到 */
+  /** 取的时候再取，desktop 的 process() 里还拿不到 */
   undo?: () => Undo | undefined;
-  /** 同 modes：取的时候再取。jade/cost 的单价，方块图按事件时间算每天的费用 */
+  /** 取的时候再取。jade/cost 的单价，方块图按事件时间算每天的费用 */
   cost?: () => Cost | undefined;
   /** 每个插件的状态、服务提供者列表和 plugin/call（jade@1） */
   jade?: Jade;
@@ -191,7 +188,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     }
   };
   const models = services.models?.();
-  const modes = services.modes?.();
   const undo = services.undo?.();
   const stdin: NodeJS.ReadableStream = streams.io?.stdin ?? process.stdin;
   const stdout = streams.io?.stdout ?? process.stdout;
@@ -691,6 +687,9 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     return tab;
   };
 
+  /** plugin/subscribe 订的事件："插件\0服务" → 取消订阅 */
+  const pluginSubs = new Map<string, { off?: () => void; cancelled?: boolean }>();
+
   async function handle(method: string, p: Record<string, unknown>, _signal: AbortSignal): Promise<unknown> {
     switch (method) {
       case "initialize": {
@@ -717,7 +716,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           home,
           ...(branch ? { branch } : {}),
           ...(current ? { model: modelInfo(current) } : {}),
-          ...(modes ? { mode: modes.current() } : {}),
           ...(Object.keys(providers).length ? { providers } : {}),
           services: {
             sessions: index !== undefined,
@@ -725,7 +723,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
             withdraw: withdraw !== undefined,
             completions: completions !== undefined,
             keys: keys !== undefined,
-            modes: modes !== undefined,
             undo: undo?.changes !== undefined && undo?.diff !== undefined && undo?.patch !== undefined,
             delete: opts.sessions.delete !== undefined && opts.sessions.canDelete?.() !== false,
             rename: index?.rename !== undefined,
@@ -734,6 +731,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
             plugins: providers["settings@1"] !== undefined,
             update: providers["updates@1"] !== undefined,
             pluginCall: services.jade?.call !== undefined,
+            pluginEvents: services.jade?.subscribe !== undefined,
           },
         };
       }
@@ -993,6 +991,49 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           throw new RpcFailure(code, reason(e));
         }
       }
+      // 插件的浏览器一半订阅自己服务推送的事件（decoupling.md 4.2）：之后每个事件是一条 plugin/event 通知。同一个 plugin、service 只订一次
+      case "plugin/subscribe": {
+        if (!services.jade?.subscribe) throw new RpcFailure(NOT_FOUND, "plugin/subscribe is not supported by this jade");
+        const plugin = str(p, "plugin");
+        const service = str(p, "service");
+        const key = `${plugin}\0${service}`;
+        if (pluginSubs.has(key)) return {};
+        const pending: { off?: () => void; cancelled?: boolean } = {};
+        pluginSubs.set(key, pending);
+        try {
+          const off = await services.jade.subscribe(plugin, service, (data) => {
+            let payload: Record<string, unknown> = { plugin, service };
+            if (data !== undefined) {
+              try {
+                JSON.stringify(data);
+                payload = { ...payload, data };
+              } catch {
+                // 送不过去的数据只说"有事件"，浏览器一半自己再来取
+              }
+            }
+            rpc.notify("plugin/event", payload);
+          });
+          if (pending.cancelled) off();
+          else pending.off = off;
+          return {};
+        } catch (e) {
+          pluginSubs.delete(key);
+          const causeName = e instanceof Error && e.cause instanceof Error ? e.cause.name : undefined;
+          const errName = e instanceof Error ? e.name : undefined;
+          const code = errName === "ServiceUnavailable" || errName === "PluginCallNotFound" || causeName === "PluginCallNotFound" ? NOT_FOUND : PLUGIN_FAILED;
+          throw new RpcFailure(code, reason(e));
+        }
+      }
+      case "plugin/unsubscribe": {
+        const key = `${str(p, "plugin")}\0${str(p, "service")}`;
+        const sub = pluginSubs.get(key);
+        pluginSubs.delete(key);
+        if (sub) {
+          sub.cancelled = true;
+          sub.off?.();
+        }
+        return {};
+      }
       default:
         throw new RpcFailure(NOT_FOUND, `unknown method ${method}`);
     }
@@ -1007,7 +1048,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       rpc.notify("model", { session: id, ...(m ? { model: modelInfo(m) } : {}) });
     }
   });
-  const offMode = modes?.subscribe((mode) => rpc.notify("mode", { mode }));
   // 会话进了索引、改了名、模型起了名：外壳重新取侧栏的列表
   const offIndex = index?.subscribe?.((id) => rpc.notify("sessions/changed", { session: id }));
 
@@ -1034,8 +1074,12 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     rpc.close(new Error("the desktop app closed the connection"));
     ui.detach();
     offModel?.();
-    offMode?.();
     offIndex?.();
+    for (const sub of pluginSubs.values()) {
+      sub.cancelled = true;
+      sub.off?.();
+    }
+    pluginSubs.clear();
     children.onOpen = children.onClose = undefined;
     for (const id of [...watches.keys()]) unwatch(id);
     for (const tab of [...tabs.values()]) await closeTab(tab).catch(() => {});

@@ -6,7 +6,7 @@
 // - render 收到的是一个 DOM 元素，插件用什么框架都行；返回一个清理函数。
 // - 审批、ask_user 的问题、插件清单变化这些对话框由界面自己画，不开插槽。
 // - single / 优先级：同一个 id（或 block.type）只留一个，用户层 > bundled，同层按 plugin.json 的 replaces，否则先登记的胜。
-// - 稳定性：`page` 已经由内置插件（schedule、models、settings、modes）在真实页面上验证；其余插槽目前标为 `@experimental`，
+// - 稳定性：`page` 已经由内置插件（schedule、models、settings、modes）在真实页面上验证，`composer` 由 models（模型选择器）、modes（权限模式）验证；其余插槽目前标为 `@experimental`，
 //   在出现真实插件用法并冻结之前可能调整。
 
 /** 清理函数，卸载或撤销时调用 */
@@ -83,10 +83,7 @@ export interface WebBlockRenderer {
   render(el: HTMLElement, block: Record<string, unknown>, ctx: WebContext): WebCleanup;
 }
 
-/**
- * 插槽：输入框底部操作栏（`.input-actions`）里的按钮或自定义控件
- * @experimental 尚无内置插件验证，冻结前形状可能调整
- */
+/** 插槽：输入框底部操作栏（`.input-actions`）里的按钮或自定义控件（jade/models 的模型选择器、jade/modes 的权限模式菜单用它） */
 export interface WebComposerAction {
   id: string;
   title: WebText;
@@ -193,13 +190,30 @@ export interface WebContext {
    */
   call<T = unknown>(service: string, method: string, args?: readonly unknown[], opts?: { cwd?: string }): Promise<T>;
   /**
+   * 订阅本插件自己的服务推送的事件（协议的 `plugin/subscribe` / `plugin/event`）：服务要有 `subscribe(fn)`，
+   * 并在 plugin.json 的 `exposes[service]` 里列出 `"subscribe"`。服务每调用一次 `fn(data)`，这里的 `fn` 收到同一个 `data`
+   * （不能 JSON 序列化时是 undefined）。跟着上下文的工作区走：换了工作区、工作区的 jade 重启后自动重订；
+   * 工作区的 jade 还没起时不会为此起它。返回取消订阅函数，插槽卸载时也自动取消
+   */
+  on<T = unknown>(service: string, fn: (data: T | undefined) => void): WebDisposer;
+  /**
+   * 在 `anchor` 旁边弹出宿主风格的下拉面板（和模型、权限模式菜单同一套样式），点外面或按 Esc 收起。
+   * `anchor` 会加上 `menu` 类（定位用），面板是它的子元素 `.menu-pop`；`render` 往面板里画，`close` 收起。
+   * `onEscape` 返回 true 时 Esc 只交给它（例如从下一层回到上一层），面板不收起。返回的函数也收起面板
+   */
+  menu(
+    anchor: HTMLElement,
+    render: (el: HTMLElement, close: () => void) => WebCleanup,
+    opts?: { align?: "left" | "right"; up?: boolean; class?: string; onEscape?: () => boolean; onClose?: () => void },
+  ): WebDisposer;
+  /**
    * 向会话发送一条消息。
    * `newSession: true` 时在 `cwd`（或当前工作区）打开新会话并发送；否则发给当前会话
    */
   send(text: string, opts?: { cwd?: string; newSession?: boolean }): Promise<void>;
   /** 显示一条提示 */
   toast(message: string, level?: "info" | "warning" | "error"): void;
-  /** 打开一个已登记的侧栏页（传 undefined 关掉当前页） */
+  /** 打开一个已登记的页：侧栏页占中间区域，设置页（`where: "settings"`）在设置窗口里打开；传 undefined 关掉当前侧栏页 */
   openPage(id: string | undefined): void;
   /** 在当前工作区的右栏打开一个已登记的 tab 种类 */
   openPanel(id: string): void;
@@ -227,7 +241,6 @@ export interface WebAPI {
   theme(spec: WebTheme): WebDisposer;
   /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   strings(spec: WebStrings): WebDisposer;
-  /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   composer(spec: WebComposerAction): WebDisposer;
   /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   status(spec: WebStatusItem): WebDisposer;

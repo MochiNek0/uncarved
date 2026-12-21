@@ -8,7 +8,7 @@ import { batch, createSignal } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
-import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelOptions, type ModelService, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
+import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
 import { metricsOf } from "./activity.ts";
 import { linkPath, panel } from "./panel.ts";
 import { prefs } from "./prefs.ts";
@@ -283,6 +283,14 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         void navigator.clipboard?.writeText((params as { text: string }).text).catch(() => {});
         return undefined;
       }
+      // 插件的服务推送的事件（plugin/subscribe 订的）：交给这个工作区里订了它的浏览器一半
+      if (method === "plugin/event") {
+        const p = params as { plugin?: unknown; service?: unknown; data?: unknown };
+        if (typeof p.plugin === "string" && typeof p.service === "string") {
+          for (const fn of [...(pluginListeners.get(ws)?.get(`${p.plugin}\0${p.service}`) ?? [])]) fn(p.data);
+        }
+        return undefined;
+      }
       // 会话进了索引、改了名、模型起了名（索引是全局的，哪个 jade 发的都一样）：侧栏重新取
       if (method === "sessions/changed") {
         soonRefresh();
@@ -412,8 +420,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       bumpConns();
       update((a) => {
         const w = a.workspaces[ws]!;
-        Object.assign(w, { process: "ready", info, model: info.model, mode: info.mode });
+        Object.assign(w, { process: "ready", info, model: info.model });
       });
+      resubscribe(ws, c, info);
     } catch (e) {
       c.close();
       return fail(e);
@@ -426,24 +435,17 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /**
    * 窗口里有自己界面的内置命令：输入框的 / 列表里不列，打出来照样能用。
    * 侧栏和新会话（resume、clear）、回复上的复制按钮（copy）、状态栏的花费（cost）；
-   * 插件页替代的命令（model、mode、plugins、suggest、computer、search、schedule……）由各插件自己的 page.commands 声明。
+   * 插件页、插件控件替代的命令（model、mode、plugins、suggest、computer、search、schedule……）由各插件自己的 page.commands 声明。
    */
-  const WINDOW_HAS = new Set(["resume", "clear", "model", "mode", "copy", "cost"]);
+  const WINDOW_HAS = new Set(["resume", "clear", "copy", "cost"]);
 
-  /** 握手后：命令、补全的触发字符、插件的键、权限模式（取不到的就没有） */
+  /** 握手后：命令、补全的触发字符、插件的键（取不到的就没有） */
   async function extras(ws: string, c: Connection, info: InitializeResult) {
     const get = <T>(method: string, ok: boolean) => (ok ? c.request<T>(method, {}).catch(() => undefined) : Promise.resolve(undefined));
-    const modesProvider = info.providers?.["modes@1"];
-    const [commands, completions, keys, modes] = await Promise.all([
+    const [commands, completions, keys] = await Promise.all([
       get<CommandInfo[]>("commands/list", true),
       get<CompletionInfo[]>("completions/list", info.services.completions),
       get<{ key: string }[]>("keys/list", info.services.keys),
-      info.services.modes && modesProvider
-        ? c
-            .request<{ result?: { modes: { name: string; description: string }[] } }>("plugin/call", { plugin: modesProvider, service: "modes@1", method: "state", args: [] })
-            .then((r) => r.result)
-            .catch(() => undefined)
-        : Promise.resolve(undefined),
     ]);
     // 连接已被替换（重连、重启）：旧连接的慢响应不覆盖新的
     if (conns.get(ws) !== c) return;
@@ -454,7 +456,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       w.commands = Array.isArray(commands) ? commands.filter((c) => !WINDOW_HAS.has(c.name)) : undefined;
       w.completions = completions;
       w.keys = keys?.map((k) => k.key.toLowerCase());
-      w.modes = modes?.modes;
     });
   }
 
@@ -1102,24 +1103,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     return r.result as T;
   }
 
-  /** 模型选择器打开时取：给了 session 时 current 是那个会话用的，否则是新会话的默认 */
-  const modelOptions = (ws: string, session?: string) => serviceCall<ModelOptions>(ws, "models@1", "options", session ? [session] : []);
-
-  /**
-   * 换成保存过的模型、改它的思考力度（effort 是 null 时回到默认）：不经对话框。成为新会话的默认；
-   * 给了 session 时那个会话也改用它，别的会话不变
-   */
-  async function chooseModel(ws: string, group: string, name: string, effort?: string | null, session?: string): Promise<boolean> {
-    try {
-      await serviceCall(ws, "models@1", "choose", session ? [group, name, session] : [group, name]);
-      if (effort !== undefined) await serviceCall(ws, "models@1", "setEffort", effort === null ? [group, name] : [group, name, effort]);
-      return true;
-    } catch (e) {
-      failed(e);
-      return false;
-    }
-  }
-
   /** 对话和轨迹之间切换；第一次看轨迹时取它，之后跟着 trace 通知 */
   async function showView(session: string, view: "chat" | "trace") {
     const s = state.sessions[session];
@@ -1167,9 +1150,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
   }
 
-  // 模型选择器用于显示单价提示
-  const modelServices = (ws: string) => serviceCall<ModelService[]>(ws, "models@1", "services");
-
   // 设置里的 Jade 更新（经 jade/update 的 updates@1）：检查立即联网；安装只作用于这次启动的进程，完成后由用户重启当前工作区
   const checkJadeUpdate = (ws: string, channel: UpdateChannel = "stable") => serviceCall<JadeUpdateCheck>(ws, "updates@1", "check", [channel]);
   const installJadeUpdate = (ws: string, latest: string) => serviceCall<AutoUpdateResult>(ws, "updates@1", "install", [latest]);
@@ -1184,6 +1164,46 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     if (!ws) throw new Error(m().notRunning);
     const r = await request<{ result?: T }>(ws, "plugin/call", { plugin, service, method, args: [...args] });
     return r.result as T;
+  }
+
+  /** 浏览器一半订的事件：工作区 → "插件\0服务" → 监听的函数。jade 那边每个工作区、每个插件和服务只订一次 */
+  const pluginListeners = new Map<string, Map<string, Set<(data: unknown) => void>>>();
+  const subscribeOn = (c: Connection, info: InitializeResult | undefined, key: string) => {
+    if (!info?.services.pluginEvents) return;
+    const [plugin, service] = key.split("\0") as [string, string];
+    c.request("plugin/subscribe", { plugin, service }).catch((e: unknown) => console.warn(`plugin ${plugin}: could not subscribe to ${service}:`, e));
+  };
+  /** 工作区的 jade 起好（第一次、重启、重连）：把订着的重新订上 */
+  function resubscribe(ws: string, c: Connection, info: InitializeResult) {
+    for (const key of pluginListeners.get(ws)?.keys() ?? []) subscribeOn(c, info, key);
+  }
+
+  /**
+   * 订阅一个工作区里某插件的服务推送的事件（WebContext.on 用）。工作区的 jade 没起时不为此起它：起好后自动订上。
+   * 返回取消订阅的函数；同一个插件和服务最后一个监听取消时，jade 那边也退订
+   */
+  function pluginSubscribe(ws: string, plugin: string, service: string, fn: (data: unknown) => void): () => void {
+    const key = `${plugin}\0${service}`;
+    let byKey = pluginListeners.get(ws);
+    if (!byKey) pluginListeners.set(ws, (byKey = new Map()));
+    let set = byKey.get(key);
+    const first = !set;
+    if (!set) byKey.set(key, (set = new Set()));
+    const own = (data: unknown) => fn(data);
+    set.add(own);
+    const c = conns.get(ws);
+    if (first && c) subscribeOn(c, state.workspaces[ws]?.info, key);
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      set.delete(own);
+      if (set.size || byKey.get(key) !== set) return;
+      byKey.delete(key);
+      if (!byKey.size) pluginListeners.delete(ws);
+      const conn = conns.get(ws);
+      if (conn && state.workspaces[ws]?.info?.services.pluginEvents) conn.request("plugin/unsubscribe", { plugin, service }).catch(() => {});
+    };
   }
 
   /** 插件向会话发送消息：newSession 为 true（或给了 cwd 且未打开会话）时在该目录开新会话并发送，否则发到当前会话 */
@@ -1206,11 +1226,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /** 打开设置，page 是哪一页；不给时停在上次那页 */
   const openSettings = (page?: SettingsPage) => setState("settings", page ?? state.settings ?? "general");
   const closeSettings = () => setState("settings", undefined);
-
-  /** 权限模式是整个进程的（desktop.md 第 13 节）：不带会话 */
-  async function setMode(ws: string, mode: string) {
-    await serviceCall(ws, "modes@1", "set", [mode]).catch(failed);
-  }
 
   /** 补全的候选（completions@1） */
   const candidates = (ws: string, trigger: string, dir?: string) =>
@@ -1390,19 +1405,16 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     confirmRestartAll,
     reconnect,
     loadActivity,
-    modelOptions,
-    chooseModel,
-    modelServices,
     openSettings,
     closeSettings,
     showPage,
     pluginCall,
+    pluginSubscribe,
     serviceCall,
     provider,
     sendIn,
     showView,
     selectStep,
-    setMode,
     candidates,
     runKey,
     stopJob,
