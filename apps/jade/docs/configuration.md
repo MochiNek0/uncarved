@@ -112,7 +112,7 @@
     schedules.json             # 定时任务
     suggest.json               # /suggest 的开关和模型（盖过 config.json）
   cache/
-    desktop-activity.json      # 桌面版空白页方块图的缓存
+    activity.json              # jade/activity 方块图的缓存（旧版叫 desktop-activity.json，可以删）
 ./.jade/                       # 项目层（随代码仓库分发）
   config.json                  # 项目层插件配置（只能设标了 project 的键）
   plugins/                     # 项目层插件（首次加载需确认）
