@@ -23,7 +23,7 @@ let listed = "";
 
 test.skipIf(!ROOT)("plugins built outside the repo from the packed packages replace the bundled ones and work over the protocol", async () => {
   const d = await desktop([{ tool: { name: "todo_write", input: { todos: [{ content: "write it", status: "completed" }] } } }, { say: "done" }], [], undefined, [], install);
-  const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
+  const info = await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
   expect(info.providers).toMatchObject({ "schedule@1": "oot/schedule" });
   const s = (await d.call("session/open")).session as string;
   // 两个都装在用户层、在用，内置的让位

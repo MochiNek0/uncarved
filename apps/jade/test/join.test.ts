@@ -14,7 +14,7 @@ afterEach(async () => {
 
 // hold 工具：执行时告诉测试，等测试放行
 const HELPER = {
-  "plugins/helper/plugin.json": JSON.stringify({ id: "test/helper", version: "1.0.0", api: "^1", entry: "index.mjs" }),
+  "plugins/helper/plugin.json": JSON.stringify({ id: "test/helper", version: "1.0.0", api: "^2", entry: "index.mjs" }),
   "plugins/helper/index.mjs": `export default { session(ctx) {
     ctx.kernel.tool({ name: "hold", effect: "read", description: "hold", inputSchema: { type: "object" }, concurrency: "safe", idempotent: true,
       async execute() { globalThis.__holding?.(); await globalThis.__release; return { content: "held" }; } });

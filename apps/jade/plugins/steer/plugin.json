@@ -1,7 +1,7 @@
 {
   "id": "jade/steer",
   "version": "0.1.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "provides": ["steer@1"],
   "optional": ["renderers@1"]

@@ -14,8 +14,8 @@ describe("jade --desktop", () => {
   test("requests before initialize are refused; initialize describes this jade", async () => {
     const d = await desktop([]);
     expect(await d.call("session/list")).toEqual({ error: { code: -32002, message: "send initialize first" } });
-    const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
-    expect(info).toMatchObject({ protocol: 2, cwd: d.cwd, home: d.home, services: { sessions: true, steer: true, withdraw: true, undo: true, rename: true } });
+    const info = await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
+    expect(info).toMatchObject({ protocol: 3, cwd: d.cwd, home: d.home, services: { sessions: true, steer: true, withdraw: true, undo: true, rename: true } });
     expect(typeof info.jade).toBe("string");
     // 仓库里运行的 dev 版不能自动安装；手动安装和启动时的自动检查经 jade/update 的 updates@1 走同一份核心服务
     const callUpdate = (method: string, args: unknown[] = []) => d.call("plugin/call", { plugin: "jade/update", service: "updates@1", method, args });
@@ -63,10 +63,10 @@ describe("jade --desktop", () => {
 
   test("a request sent just before stdin closes is still answered before jade exits", async () => {
     const d = await desktop([]);
-    d.write({ id: 1, method: "initialize", params: { protocol: 2 } });
+    d.write({ id: 1, method: "initialize", params: { protocol: 3 } });
     d.end();
     expect(await d.exited).toBe(0);
-    expect(d.got.find((m) => m.id === 1)).toMatchObject({ result: { protocol: 2 } });
+    expect(d.got.find((m) => m.id === 1)).toMatchObject({ result: { protocol: 3 } });
   }, 60_000);
 
   test("a message runs through: busy while it works, then the user's message, the reply and the end of the turn", async () => {
@@ -355,7 +355,7 @@ describe("jade --desktop", () => {
 
   test("the permission mode and the model can be read and changed via plugin/call; changes arrive as plugin/event", async () => {
     const d = await desktop([]);
-    const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
+    const info = await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
     expect(info).toMatchObject({ services: { pluginEvents: true }, providers: { "modes@1": "jade/modes", "models@1": "test/fake-model" } });
     // 协议不再知道权限模式：界面的模式菜单是 jade/modes 的浏览器一半
     expect(info.mode).toBeUndefined();
@@ -566,7 +566,7 @@ describe("jade --desktop", () => {
 
   test("settings@1 via plugin/call gives every plugin's state and changes registered settings; old plugins/* methods are removed", async () => {
     const d = await desktop([]);
-    const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
+    const info = await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
     expect(info.services).toMatchObject({ plugins: true });
     expect(info.services).not.toHaveProperty("activity");
     // 旧的 plugins/* 已从协议删掉
@@ -603,7 +603,7 @@ describe("jade --desktop", () => {
 
   test("plugin/call invokes a plugin's own service through the membrane (schedule@1), and refuses other plugins' or core services", async () => {
     const d = await desktop([]);
-    const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
+    const info = await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
     expect(info.services.pluginCall).toBe(true);
     expect(info.services.schedule).toBeUndefined();
     // 旧的 schedule/* 已从协议删掉
@@ -709,7 +709,7 @@ describe("jade --desktop with one bundled plugin disabled", () => {
     const one = async (id: string) => {
       const d = await desktop([{ say: "hi" }], [], undefined, [id]);
       try {
-        const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
+        const info = await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
         if (info?.error) throw new Error(`initialize: ${info.error.message}`);
         // 前端只经 initialize 报告的提供者调用别的插件：关掉的不能还被报告出来
         if (Object.values(info.providers ?? {}).includes(id)) throw new Error(`initialize still reports ${id} as a provider`);

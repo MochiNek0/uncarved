@@ -20,7 +20,7 @@ afterEach(async () => {
 // 测试用的插件：把 withdraw@1 交给测试；__hang 时请求模型之前（投影已经做完）停住，直到这一轮被中止；
 // wait 工具执行时同样停住；__say 时在投影开始时经 jade/steer 说一句话（并进这一轮：内核的收件箱）
 const HELPER = {
-  "plugins/helper/plugin.json": JSON.stringify({ id: "test/helper", version: "1.0.0", api: "^1", entry: "index.mjs", requires: ["withdraw@1", "steer@1"] }),
+  "plugins/helper/plugin.json": JSON.stringify({ id: "test/helper", version: "1.0.0", api: "^2", entry: "index.mjs", requires: ["withdraw@1", "steer@1"] }),
   "plugins/helper/index.mjs": `export default { session(ctx) {
     globalThis.__withdraw = ctx.require("withdraw@1");
     globalThis.__steer = ctx.require("steer@1");

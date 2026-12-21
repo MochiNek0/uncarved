@@ -1,7 +1,7 @@
 {
   "id": "jade/commands",
   "version": "0.2.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "provides": ["commands@1"],
   "optional": ["withdraw@1"]

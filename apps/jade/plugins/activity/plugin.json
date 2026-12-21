@@ -1,7 +1,7 @@
 {
   "id": "jade/activity",
   "version": "0.1.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "client": "./client.js",
   "provides": ["activity@1"],

@@ -117,7 +117,7 @@ async function run(sessions: number, opts: ReturnType<typeof args>) {
       mkdirSync(dir, { recursive: true });
       writeFileSync(
         path.join(dir, "plugin.json"),
-        JSON.stringify({ id: "bench/scripted-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], replaces: ["jade/models"] }),
+        JSON.stringify({ id: "bench/scripted-model", version: "1.0.0", api: "^2", entry: "index.mjs", provides: ["provider@1", "models@1"], replaces: ["jade/models"] }),
       );
       writeFileSync(path.join(dir, "index.mjs"), SCRIPTED);
     } else {

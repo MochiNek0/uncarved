@@ -79,7 +79,7 @@ async function setup() {
   await mkdir(cwd);
   const dir = path.join(home, "plugins", "fake-model");
   await mkdir(dir, { recursive: true });
-  await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], replaces: ["jade/models"] }));
+  await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^2", entry: "index.mjs", provides: ["provider@1", "models@1"], replaces: ["jade/models"] }));
   await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
   // 不读这台机器上的 ~/.claude/CLAUDE.md
   await writeFile(path.join(home, "config.json"), JSON.stringify({ "jade/prompts": { claudeInstructions: false } }));
@@ -186,7 +186,7 @@ test("↑ takes queued messages back into the input; esc twice interrupts and mo
   // 模型工作时打的消息会并进这一轮；要排队，前面得先排着一条命令。/note <文字> 把文字作为消息发给模型
   const note = path.join(home, "plugins", "note");
   await mkdir(note, { recursive: true });
-  await writeFile(path.join(note, "plugin.json"), JSON.stringify({ id: "test/note", version: "1.0.0", api: "^1", entry: "index.mjs", requires: ["commands@1"] }));
+  await writeFile(path.join(note, "plugin.json"), JSON.stringify({ id: "test/note", version: "1.0.0", api: "^2", entry: "index.mjs", requires: ["commands@1"] }));
   await writeFile(path.join(note, "index.mjs"), `export default { process(ctx) { ctx.require("commands@1").register({ name: "note", description: "send a note", run: (args) => ({ prompt: args }) }); } };`);
   let release!: () => void;
   g.__hold = new Promise((r) => (release = r));
@@ -334,7 +334,7 @@ test("a message, an approval dialog, slash commands and /exit through the termin
   await mkdir(cwd);
   const dir = path.join(home, "plugins", "fake-model");
   await mkdir(dir, { recursive: true });
-  await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], replaces: ["jade/models"] }));
+  await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^2", entry: "index.mjs", provides: ["provider@1", "models@1"], replaces: ["jade/models"] }));
   await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
   // 不读这台机器上的 ~/.claude/CLAUDE.md
   await writeFile(path.join(home, "config.json"), JSON.stringify({ "jade/prompts": { claudeInstructions: false } }));
@@ -407,7 +407,7 @@ test("without a model, the models plugin's hint shows on the first screen and th
   // 换成没有配置模型的模型插件，会话打开时自己提示
   await writeFile(
     path.join(home, "plugins", "fake-model", "plugin.json"),
-    JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], optional: ["ui@1"], replaces: ["jade/models"] }),
+    JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^2", entry: "index.mjs", provides: ["provider@1", "models@1"], optional: ["ui@1"], replaces: ["jade/models"] }),
   );
   await writeFile(
     path.join(home, "plugins", "fake-model", "index.mjs"),
@@ -565,7 +565,7 @@ test("a turn a plugin starts while the input is idle can be interrupted with esc
   // 像 jade/schedule 到期的任务：插件在空闲时自己给会话发一条消息，不经过输入框
   const kick = path.join(home, "plugins", "kick");
   await mkdir(kick, { recursive: true });
-  await writeFile(path.join(kick, "plugin.json"), JSON.stringify({ id: "test/kick", version: "1.0.0", api: "^1", entry: "index.mjs" }));
+  await writeFile(path.join(kick, "plugin.json"), JSON.stringify({ id: "test/kick", version: "1.0.0", api: "^2", entry: "index.mjs" }));
   await writeFile(path.join(kick, "index.mjs"), `export default { session(ctx) { globalThis.__kick = (text) => ctx.session.send({ kind: "message", content: [{ kind: "text", text, origin: { by: "plugin", id: "test/kick" }, trust: "trusted" }] }); } };`);
   g.__hold = new Promise(() => {});
   g.__script = [

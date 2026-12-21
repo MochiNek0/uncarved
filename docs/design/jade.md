@@ -78,7 +78,7 @@
 {
   "id": "jade/commands",
   "version": "1.0.0",
-  "api": "^1",                       // jade 插件 API 的版本范围
+  "api": "^2",                       // jade 插件 API 的版本范围
   "entry": "./index.ts",
   "provides": ["commands@1"],
   "requires": ["ui@1"],

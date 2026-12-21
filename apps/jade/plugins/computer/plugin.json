@@ -1,7 +1,7 @@
 {
   "id": "jade/computer",
   "version": "0.1.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "optional": ["renderers@1", "models@1", "commands@1", "ui@1", "settings@1"],
   "config": {

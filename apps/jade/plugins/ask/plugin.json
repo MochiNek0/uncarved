@@ -1,7 +1,7 @@
 {
   "id": "jade/ask",
   "version": "0.2.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "activation": "session",
   "requires": ["ui@1"],

@@ -82,7 +82,7 @@ export async function desktop(script: Step[], childScript: Step[] = [], config?:
   await mkdir(dir, { recursive: true });
   await writeFile(
     path.join(dir, "plugin.json"),
-    JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], exposes: { "models@1": ["options", "choose", "setEffort", "services", "saveService", "deleteService", "listService"] }, replaces: ["jade/models"] }),
+    JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^2", entry: "index.mjs", provides: ["provider@1", "models@1"], exposes: { "models@1": ["options", "choose", "setEffort", "services", "saveService", "deleteService", "listService"] }, replaces: ["jade/models"] }),
   );
   await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
   await writeFile(path.join(dir, "script.json"), JSON.stringify(script));
@@ -138,7 +138,7 @@ export async function desktop(script: Step[], childScript: Step[] = [], config?:
 
 /** 握手，开一个会话 */
 export async function opened(d: Awaited<ReturnType<typeof desktop>>) {
-  await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
+  await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
   const { session } = await d.call("session/open");
   return session as string;
 }

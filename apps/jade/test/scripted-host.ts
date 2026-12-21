@@ -82,12 +82,12 @@ export async function scripted(
   await mkdir(dir, { recursive: true });
   await writeFile(
     path.join(dir, "plugin.json"),
-    JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], replaces: ["jade/models"] }),
+    JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^2", entry: "index.mjs", provides: ["provider@1", "models@1"], replaces: ["jade/models"] }),
   );
   await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
   for (const [name, p] of Object.entries(opts.plugins ?? {})) {
     await mkdir(path.join(home, "plugins", name), { recursive: true });
-    await writeFile(path.join(home, "plugins", name, "plugin.json"), JSON.stringify({ version: "1.0.0", api: "^1", entry: "index.mjs", ...p.manifest }));
+    await writeFile(path.join(home, "plugins", name, "plugin.json"), JSON.stringify({ version: "1.0.0", api: "^2", entry: "index.mjs", ...p.manifest }));
     await writeFile(path.join(home, "plugins", name, "index.mjs"), p.code);
   }
   if (opts.config) await writeFile(path.join(home, "config.json"), JSON.stringify(opts.config));

@@ -76,6 +76,23 @@ async function snapshot(pkg, work) {
   const r = spawnSync(process.execPath, [tsc, "-p", path.join(repo, pkg.dir, "tsconfig.build.json"), "--emitDeclarationOnly", "--outDir", outDir, "--sourceMap", "false", "--declarationMap", "false"], { encoding: "utf8" });
   if (r.status !== 0) throw new Error(`tsc for ${pkg.name} failed:\n${r.stdout}${r.stderr}`);
   const entries = typeEntries(pkg.exports);
+  // 带 * 的、声明在 dist 里的入口（@uncarved/jade 的 ./contracts/*）：展开成输出目录里实际有的文件
+  for (const [key, value] of Object.entries(pkg.exports)) {
+    const types = typeof value === "string" ? value : value?.types;
+    if (!key.includes("*") || typeof types !== "string" || !types.startsWith("./dist/")) continue;
+    const pattern = types.replace(/^\.\/dist\//, "");
+    const dir = path.dirname(pattern);
+    let names = [];
+    try {
+      names = await readdir(path.join(outDir, dir));
+    } catch {
+      continue;
+    }
+    const [before, after] = path.basename(pattern).split("*");
+    for (const n of names.sort()) {
+      if (n.startsWith(before) && n.endsWith(after)) entries.push({ key: key.replace("*", n.slice(before.length, n.length - after.length)), types: `./dist/${dir}/${n}` });
+    }
+  }
   // dist/x.d.ts → 输出目录里的 x.d.ts（tsconfig.build.json 都是 rootDir src、outDir dist）
   const files = await reachable(outDir, entries.map((e) => path.join(outDir, e.types.replace(/^\.\/dist\//, ""))));
   let md = `# ${pkg.name} 的公开接口\n\n由 \`node scripts/public-api.mjs --update\` 生成，不要手改。入口：${entries.map((e) => `\`${e.key}\``).join("、")}。\n`;

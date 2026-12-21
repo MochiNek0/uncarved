@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { API_VERSION, resolve, type Manifest, type PluginLayer, type PluginSource } from "../src/index.ts";
 
 const src = (layer: PluginLayer, m: Partial<Manifest> & { id: string }): PluginSource => ({
-  manifest: { version: "1.0.0", api: "^1", entry: "index.js", ...m },
+  manifest: { version: "1.0.0", api: "^2", entry: "index.js", ...m },
   dir: `/${layer}/${m.id}`,
   layer,
 });
@@ -135,13 +135,19 @@ describe("frontends", () => {
 describe("filters", () => {
   test("disabled, safe mode, incompatible API and duplicate ids", () => {
     const p = plan(
-      [src("bundled", { id: "a" }), src("bundled", { id: "b", api: "^2" }), src("user", { id: "c" }), src("user", { id: "a" }), src("bundled", { id: "d" })],
+      [src("bundled", { id: "a" }), src("bundled", { id: "b", api: "^3" }), src("user", { id: "c" }), src("user", { id: "a" }), src("bundled", { id: "d" })],
       { safe: true, disabled: new Set(["d"]) },
     );
     expect(state(p, "a")[0]).toBe("active");
-    expect(state(p, "b")).toEqual(["incompatible", `requires plugin API ^2, running ${API_VERSION}`]);
+    expect(state(p, "b")).toEqual(["incompatible", `requires plugin API ^3, running ${API_VERSION}`]);
     expect(state(p, "c")).toEqual(["disabled", "safe mode"]);
     expect(p.entries[3]!.state).toBe("duplicate");
     expect(state(p, "d")[0]).toBe("disabled");
+  });
+
+  test("plugins written for API 1 do not load: 2.0 removed jade-api subpaths they may import", () => {
+    const p = plan([src("user", { id: "old", api: "^1" }), src("user", { id: "new", api: "^2" })]);
+    expect(state(p, "old")).toEqual(["incompatible", `requires plugin API ^1, running ${API_VERSION}`]);
+    expect(state(p, "new")[0]).toBe("active");
   });
 });

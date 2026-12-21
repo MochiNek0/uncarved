@@ -1,7 +1,7 @@
 {
   "id": "jade/mentions",
   "version": "0.2.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "optional": ["renderers@1", "completions@1", "pdf@1"]
 }

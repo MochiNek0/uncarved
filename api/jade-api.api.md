@@ -25,7 +25,7 @@ export type PluginActivation = "eager" | "session" | "on-demand";
 export interface Manifest {
     id: string;
     version: string;
-    /** 兼容的插件 API 版本，只接受 ^ 范围，如 "^1" */
+    /** 兼容的插件 API 版本，只接受 ^ 范围，如 "^2" */
     api: string;
     /** 进程内插件的入口模块，相对插件目录 */
     entry?: string;

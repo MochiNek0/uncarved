@@ -1,7 +1,7 @@
 {
   "id": "jade/update",
   "version": "0.3.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "client": "./client.js",
   "clientPages": [

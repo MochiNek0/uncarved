@@ -1,7 +1,7 @@
 {
   "id": "jade/undo",
   "version": "0.4.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "client": "./client.js",
   "provides": ["undo@1"],

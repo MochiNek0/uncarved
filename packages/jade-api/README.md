@@ -27,7 +27,7 @@ export default definePlugin({
 });
 ```
 
-`plugin.json` 的 `api` 字段写这个包的主版本，例如 `"^1"`。
+`plugin.json` 的 `api` 字段写这个包的主版本，例如 `"^2"`。
 
 运行时用到的一切都从 `ctx` 拿，不要 import jade 本身（`@uncarved/jade`）：那会在进程里加载第二份宿主。
 jade 抛给插件的错误（`PluginError`、`StaleContext`、`ServiceUnavailable`）按 `error.name` 判断。

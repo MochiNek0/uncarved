@@ -13,7 +13,7 @@ jade 自带的功能全是插件，第三方插件和它们走同一套加载流
 {
   "id": "my/clock",              // 唯一 id，习惯写成 "作者/名字"
   "version": "0.1.0",
-  "api": "^1",                   // 兼容的插件 API 主版本，只接受 ^ 范围
+  "api": "^2",                   // 兼容的插件 API 主版本，只接受 ^ 范围
   "entry": "./index.ts",         // 进程内插件的入口；进程外插件写 runtime，二选一
   "requires": ["commands@1"],    // 必需的服务：缺任何一项插件就不激活
   "config": {
@@ -68,7 +68,7 @@ export default definePlugin({
   "name": "jade-plugin-clock",
   "version": "0.1.0",
   "type": "module",
-  "dependencies": { "@uncarved/jade-api": "^1" }
+  "dependencies": { "@uncarved/jade-api": "^2" }
 }
 ```
 
@@ -105,7 +105,7 @@ export default definePlugin({
 {
   "id": "my/shout",
   "version": "0.1.0",
-  "api": "^1",
+  "api": "^2",
   "runtime": { "command": "python", "args": ["main.py"] }
 }
 ```

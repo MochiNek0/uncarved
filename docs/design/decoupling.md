@@ -127,7 +127,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 4. **4.2 收口**：方块图（`activity`）、`turn/diff`、轨迹（`session/trace`、`trace/details`）变成插件（三项都已做）的服务和插槽；加一条测试锁住协议的方法列表；清点 `webui/src/app.ts` 里还剩的功能。
 5. **4.1**：插件之间的约定（`ui@1`、`commands@1`、`frontend.ts` 的辅助函数等）搬到提供者插件的 `types.ts`，直接从 jade-api 删掉，不留废弃的别名；同时给这些服务写第 5 节的约定一致性测试。
 6. **第 5 节的故障注入测试。**（已做，2026-12-21）
-7. **发大版本的准备**：收窄 `@uncarved/jade` 的 `.` 入口（快照显示它导出了 `PluginHost`、`Sessions` 等核心内部的类，和第 8 节"不把内部模块暴露给插件"相反，要看清谁在用再定）；升各包版本、协议版本；树外验收改用 npm 上的包。发布由用户做。
+7. **发大版本的准备**（前两项已做，2026-12-21：`@uncarved/jade` 去掉了 `.` 入口，只剩 `./plugins/*/types`、`./plugins/*/contract`、`./contracts/*`；`@uncarved/jade-api` 2.0.0，核心只接受 `api: "^2"` 的插件；`@uncarved/jade` 0.10.0；桌面协议 3；没改动的包不升）：收窄 `@uncarved/jade` 的 `.` 入口（快照显示它导出了 `PluginHost`、`Sessions` 等核心内部的类，和第 8 节"不把内部模块暴露给插件"相反，要看清谁在用再定）；升各包版本、协议版本；树外验收改用 npm 上的包。发布由用户做。
 
 完成的标志：连续一个发版周期里，新功能的提交只改 `apps/jade/plugins`（或树外插件），`apps/jade/src`、`packages/jade-api`、`apps/jade/webui/src`、`apps/desktop` 只因为机制改动或 bug 修复而变。
 

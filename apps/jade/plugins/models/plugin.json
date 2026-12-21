@@ -1,7 +1,7 @@
 {
   "id": "jade/models",
   "version": "0.3.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "client": "./client.js",
   "provides": ["provider@1", "models@1"],

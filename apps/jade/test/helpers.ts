@@ -20,7 +20,7 @@ export async function world() {
   const plugin = async (layer: PluginLayer, m: Partial<Manifest> & { id: string }, code: string) => {
     const dir = path.join(home, "roots", layer, m.id.replaceAll("/", "__"));
     await mkdir(dir, { recursive: true });
-    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ version: "1.0.0", api: "^1", entry: "index.mjs", ...m }));
+    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ version: "1.0.0", api: "^2", entry: "index.mjs", ...m }));
     await writeFile(path.join(dir, "index.mjs"), code);
     return dir;
   };

@@ -1,7 +1,7 @@
 {
   "id": "jade/memory",
   "version": "0.4.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "optional": ["prompts@1", "commands@1", "renderers@1", "models@1", "ui@1"],
   "config": {

@@ -474,7 +474,7 @@ report: a.txt is x`);
 };`;
     const { cwd, host, shared, send } = await scriptedHost({
       files: {
-        "plugins/lite-approval/plugin.json": JSON.stringify({ id: "test/lite-approval", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["approval@1"], replaces: ["jade/approval"] }),
+        "plugins/lite-approval/plugin.json": JSON.stringify({ id: "test/lite-approval", version: "1.0.0", api: "^2", entry: "index.mjs", provides: ["approval@1"], replaces: ["jade/approval"] }),
         "plugins/lite-approval/index.mjs": approval,
       },
     });

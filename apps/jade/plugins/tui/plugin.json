@@ -1,7 +1,7 @@
 {
   "id": "jade/tui",
   "version": "0.2.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "provides": ["frontend@1", "ui@1"],
   "requires": ["commands@1", "keys@1", "renderers@1"],

@@ -1,7 +1,7 @@
 {
   "id": "jade/mcp",
   "version": "0.3.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "requires": ["trust@1"],
   "optional": ["ui@1", "commands@1", "prompts@1", "cli@1", "models@1"],

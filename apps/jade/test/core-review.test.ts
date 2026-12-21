@@ -136,7 +136,7 @@ describe("replaces", () => {
   const src = (id: string, extra: Partial<PluginSource["manifest"]> = {}): PluginSource => ({
     layer: "bundled",
     dir: `/p/${id}`,
-    manifest: { id, version: "1.0.0", api: "^1", entry: "index.mjs", ...extra },
+    manifest: { id, version: "1.0.0", api: "^2", entry: "index.mjs", ...extra },
   });
   test("a replacer that cannot activate leaves the plugin it replaces active", () => {
     const plan = resolve([src("old", { provides: ["x@1"] }), src("new", { provides: ["x@1"], replaces: ["old"], requires: ["missing@1"] })], { apiVersion: API_VERSION });
@@ -216,7 +216,7 @@ describe("jade plugins update --project", () => {
     const from = path.join(w.home, "src-plugin");
     await mkdir(from, { recursive: true });
     const write = async (v: string) => {
-      await writeFile(path.join(from, "plugin.json"), JSON.stringify({ id: "repo/p", version: v, api: "^1", entry: "index.mjs" }));
+      await writeFile(path.join(from, "plugin.json"), JSON.stringify({ id: "repo/p", version: v, api: "^2", entry: "index.mjs" }));
       await writeFile(path.join(from, "index.mjs"), `export const v = "${v}";\n`);
     };
     // 克隆来的仓库：插件目录和安装记录都在，用户没确认过

@@ -68,7 +68,7 @@ test("the protocol's names are frozen", () => {
 
 test("every listed method is answered, and names outside the list (including the removed ones) are not", async () => {
   const d = await desktop([]);
-  await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
+  await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
   for (const method of METHODS) {
     if (method === "initialize") continue;
     const r = await d.call(method, {});

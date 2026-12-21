@@ -251,7 +251,7 @@ export default { session(ctx) {
     const w = await scriptedHost();
     const dir = path.join(w.home, "plugins", "patcher");
     await mkdir(dir, { recursive: true });
-    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/patcher", version: "1.0.0", api: "^1", entry: "index.mjs" }));
+    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/patcher", version: "1.0.0", api: "^2", entry: "index.mjs" }));
     await writeFile(path.join(dir, "index.mjs"), PATCHER(meta));
     await w.host.close();
     const host = await w.restart();
