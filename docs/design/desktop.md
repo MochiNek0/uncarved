@@ -125,6 +125,8 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 ## 5. 外壳 → jade 的请求
 
+> 协议冻结（2026-12-21，decoupling.md 4.2）：全部名字在 `apps/jade/plugins/desktop/protocol.ts` 的三张表里（外壳的请求、jade 的通知、jade 的请求），`test/protocol.test.ts` 冻住它们。不在表里的请求回 `-32601`。新功能经 `plugin/call`、`plugin/subscribe`、`plugin/event` 和插槽做，不加名字；表要改就是协议改动，升 `PROTOCOL`。下面划掉的是已经删掉的。
+
 ### 5.1 会话
 
 | 方法 | 参数 | 结果 | 说明 |

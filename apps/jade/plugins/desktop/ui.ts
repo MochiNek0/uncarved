@@ -2,6 +2,7 @@
 // 按调用方给实例（ProcessContext.provide 的函数形式）：caller.session 就是发问的会话，外壳据此把对话框放进那个会话的标签页。
 // 子会话（子 Agent）的问题换成它的顶层会话；标题前标上子 Agent 的名字、整个进程排成一队是核心做的（session.ts 的 #childUI）。
 
+import type { Notification } from "./protocol.ts";
 import { format } from "node:util";
 import type { AskRequest, Caller, Job, JobRequest, SessionUI, StatusSegment, Text, UI } from "@uncarved/jade-api";
 import type { Rpc } from "@uncarved/jade-api/rpc";
@@ -42,7 +43,7 @@ export class DesktopUI {
   #rpc: Rpc | undefined;
   /** 外壳在 initialize 里说它认识的请求（features），例如 ui/ask */
   #features = new Set<string>();
-  #early: [string, unknown][] = [];
+  #early: [Notification, unknown][] = [];
   #closed = false;
   /** 子会话 → 父会话（desktop 插件在自己的 session() 里记下） */
   readonly #parents = new Map<string, string>();
@@ -70,7 +71,7 @@ export class DesktopUI {
     for (const j of this.#jobs.values()) clearTimeout(j.timer);
   }
 
-  #notify(method: string, params: unknown): void {
+  #notify(method: Notification, params: unknown): void {
     if (this.#rpc) this.#rpc.notify(method, params);
     else if (!this.#closed && this.#early.length < MAX_EARLY) this.#early.push([method, params]);
   }
@@ -241,7 +242,7 @@ export class DesktopUI {
     const token = {};
     plugins.set(plugin, token);
     const current = () => this.#scopes.get(session)?.get(plugin) === token;
-    const send = (method: string, params: Record<string, unknown>) => {
+    const send = (method: Notification, params: Record<string, unknown>) => {
       if (!gone && current()) this.#notify(method, { session, ...params });
     };
     let shownStatus = false;

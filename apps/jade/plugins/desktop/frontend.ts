@@ -4,6 +4,7 @@
 //
 // 外壳的一个标签页对应这里的一个 Tab：/clear、/resume、/rewind 在标签页里换会话，Tab 跟着换，外壳收到 session/replaced。
 
+import { isMethod, type Method, type Notification } from "./protocol.ts";
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { format } from "node:util";
@@ -178,6 +179,8 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
   const rpc = new Rpc(
     (line) => void stdout.write(line),
     async (method, params, signal) => {
+      // 协议冻结在 protocol.ts 的表上：不在表里的一律没有这个方法
+      if (!isMethod(method)) throw new RpcFailure(NOT_FOUND, `unknown method ${method}`);
       if (method !== "initialize" && !initialized) throw new RpcFailure(NOT_INITIALIZED, "send initialize first");
       const p = handle(method, obj(params), signal);
       pending.add(p);
@@ -186,6 +189,8 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     },
     { cancelled: "cancelled by the desktop app" },
   );
+  /** 发通知：只收 protocol.ts 里的名字 */
+  const notify = (method: Notification, params: unknown) => rpc.notify(method, params);
   rpc.onGarbage = (line) => process.stderr.write(`jade: ignored a line on stdin that is not a protocol message: ${line.slice(0, 200)}\n`);
 
   const tabOf = (p: Record<string, unknown>): Tab => {
@@ -199,21 +204,21 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     clearTimeout(feed.timer);
     feed.timer = undefined;
     if (!feed.delta) return;
-    rpc.notify("delta", { session: feed.id, kind: feed.delta.kind, text: feed.delta.text });
+    notify("delta", { session: feed.id, kind: feed.delta.kind, text: feed.delta.text });
     feed.delta = undefined;
   };
 
   // since：正在跑的这一轮从什么时候开始（外壳显示已经跑了多久）；刚提交、日志里还没有这一轮时没有，外壳从收到 busy 时算
   const phase = (tab: Tab) => {
     const since = tab.busy ? tab.items.turnStart : undefined;
-    rpc.notify("session/phase", { session: tab.s.id, ...(tab.busy ? { busy: tab.busy } : {}), ...(since !== undefined ? { since } : {}), queued: [...tab.queued] });
+    notify("session/phase", { session: tab.s.id, ...(tab.busy ? { busy: tab.busy } : {}), ...(since !== undefined ? { since } : {}), queued: [...tab.queued] });
   };
 
   const print = (tab: Tab, text: Text, details?: Text) => {
     const id = `p${++tab.printed}`;
     const more = tab.items.keep(id, details);
     const item: Item = { kind: "print", id, after: tab.lastSeq, text: clean(text), ...(more ? { more } : {}) };
-    rpc.notify("item/add", { session: tab.s.id, item });
+    notify("item/add", { session: tab.s.id, item });
   };
 
   /** 对话项发给外壳；模型的回复到了时以它为准，攒着的增量不要了 */
@@ -223,7 +228,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       feed.timer = undefined;
       feed.delta = undefined;
     }
-    rpc.notify(op === "add" ? "item/add" : "item/update", { session: feed.id, item });
+    notify(op === "add" ? "item/add" : "item/update", { session: feed.id, item });
   };
 
   // ---------- 本轮改动（desktop.md 5.5） ----------
@@ -337,7 +342,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const d = n.delta;
         if (d.kind === "reset") {
           flush(feed);
-          rpc.notify("delta", { session: feed.id, kind: "reset" });
+          notify("delta", { session: feed.id, kind: "reset" });
           return;
         }
         if (d.kind === "tool_input") return;
@@ -373,7 +378,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     } catch {
       return;
     }
-    if (hasText(line)) rpc.notify("progress", { session: feed.id, toolUseId, line: clean(line) });
+    if (hasText(line)) notify("progress", { session: feed.id, toolUseId, line: clean(line) });
   };
 
   // ---------- 子 Agent 的对话（session/watch） ----------
@@ -506,7 +511,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       t.written = undefined;
       t.off = listen(t);
       tabs.set(next.id, t);
-      rpc.notify("session/replaced", { session: prev.id, next: described });
+      notify("session/replaced", { session: prev.id, next: described });
       // 换下来的会话离开（仍可恢复）；它正在跑的命令就是换会话的这条，不等
       void prev.close().catch(() => {});
       if ((o?.resume !== undefined || o?.fork !== undefined) && !t.closed && t.s === next) await resumeWork(t);
@@ -599,12 +604,12 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         },
         log: (text) => print(tab, text),
         print: (text, o) => print(tab, text, o?.details),
-        progress: (text) => rpc.notify("command/progress", { session: tab.s.id, ...(text !== undefined ? { text: clean(text) } : {}) }),
+        progress: (text) => notify("command/progress", { session: tab.s.id, ...(text !== undefined ? { text: clean(text) } : {}) }),
         draft: {
           text: () => ui.draftText(tab.s.id),
           set: (text) => {
             ui.draft(tab.s.id, text);
-            rpc.notify("draft/set", { session: tab.s.id, text });
+            notify("draft/set", { session: tab.s.id, text });
           },
         },
         turn: {
@@ -620,7 +625,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       // /exit、/quit：关掉这个标签页的会话
       exit: () => {
         const t = tab;
-        void closeTab(t).then(() => rpc.notify("session/closed", { session: t.s.id }));
+        void closeTab(t).then(() => notify("session/closed", { session: t.s.id }));
       },
     });
     tab.off = listen(tab);
@@ -631,7 +636,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
   /** plugin/subscribe 订的事件："插件\0服务" → 取消订阅 */
   const pluginSubs = new Map<string, { off?: () => void; cancelled?: boolean }>();
 
-  async function handle(method: string, p: Record<string, unknown>, _signal: AbortSignal): Promise<unknown> {
+  async function handle(method: Method, p: Record<string, unknown>, _signal: AbortSignal): Promise<unknown> {
     switch (method) {
       case "initialize": {
         if (initialized) throw new RpcFailure(BAD_PARAMS, "already initialized");
@@ -889,7 +894,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
                 // 送不过去的数据只说"有事件"，浏览器一半自己再来取
               }
             }
-            rpc.notify("plugin/event", payload);
+            notify("plugin/event", payload);
           });
           if (pending.cancelled) off();
           else pending.off = off;
@@ -918,7 +923,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
   }
 
   // 会话进了索引、改了名、模型起了名：外壳重新取侧栏的列表
-  const offIndex = index?.subscribe?.((id) => rpc.notify("sessions/changed", { session: id }));
+  const offIndex = index?.subscribe?.((id) => notify("sessions/changed", { session: id }));
 
   let interrupted = false;
   const ended = new Promise<void>((resolve) => {
