@@ -155,6 +155,10 @@ async function until(check: () => unknown, what: string, ms = 20_000) {
   }
 }
 
+/** 经 plugin/call 调用一个工作区里提供 service 的插件（界面自己不按服务名调插件，只有测试这样找） */
+const serviceCall = <T = unknown>(app: ReturnType<typeof createApp>, ws: string, service: string, method: string, args: unknown[] = []) =>
+  app.pluginCall<T>(app.provider(ws, service)!, service, method, args, app.state.workspaces[ws]!.cwd);
+
 test("a message runs through the window's state: the approval is a dialog, the write a card, the turn lists its changes; the session resumes", async () => {
   const { cwd, spawn } = await setup([{ tool: { name: "write_file", input: { path: "a.txt", content: "one\ntwo\n" } } }, { say: "**written**" }]);
   const app = createApp(spawn, { client: { name: "test", version: "0" } });
@@ -416,49 +420,50 @@ test("the toolbar's model and mode, commands and completions, a sub-agent's conv
   expect(w().completions).toContainEqual(expect.objectContaining({ trigger: "@" }));
   expect(await app.candidates(ws, "@")).toContain("notes.md");
   const models = app.provider(ws, "models@1")!;
-  expect(await app.serviceCall(ws, "models@1", "options")).toMatchObject({ current: "s1", saved: ["s1", "s3"], groups: [{ name: "A" }, { name: "B" }] });
+  const call = (method: string, args: unknown[] = []) => app.pluginCall(models, "models@1", method, args, w().cwd);
+  expect(await call("options")).toMatchObject({ current: "s1", saved: ["s1", "s3"], groups: [{ name: "A" }, { name: "B" }] });
   // 插件的浏览器一半订阅自己服务的事件（plugin/subscribe → plugin/event）：模型换了就收到，退订后不再收到
   let events = 0;
   const off = app.pluginSubscribe(ws, models, "models@1", () => events++);
   const off2 = app.pluginSubscribe(ws, models, "models@1", () => {});
   await new Promise((r) => setTimeout(r, 100));
-  await app.serviceCall(ws, "models@1", "choose", ["B", "s3"]);
-  await app.serviceCall(ws, "models@1", "setEffort", ["B", "s3", "low"]);
+  await call("choose", ["B", "s3"]);
+  await call("setEffort", ["B", "s3", "low"]);
   await until(() => events >= 2, "the models@1 events");
-  expect(await app.serviceCall(ws, "models@1", "options")).toMatchObject({ current: "s3" });
+  expect(await call("options")).toMatchObject({ current: "s3" });
   const rejected0 = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)));
-  expect(await rejected0(app.serviceCall(ws, "models@1", "setEffort", ["B", "s3", "huge"]))).toContain("must be one of low, high");
+  expect(await rejected0(call("setEffort", ["B", "s3", "huge"]))).toContain("must be one of low, high");
   off();
   off2();
   await new Promise((r) => setTimeout(r, 100));
   const seen = events;
-  await app.serviceCall(ws, "models@1", "setEffort", ["B", "s3"]);
-  await app.serviceCall(ws, "models@1", "choose", ["A", "s1"]);
-  expect(await app.serviceCall(ws, "models@1", "options")).toMatchObject({ current: "s1" });
+  await call("setEffort", ["B", "s3"]);
+  await call("choose", ["A", "s1"]);
+  expect(await call("options")).toMatchObject({ current: "s1" });
   await new Promise((r) => setTimeout(r, 100));
   expect(events).toBe(seen);
   // 设置里的"模型"页（经 plugin/call 调 models@1）：加一个服务，取模型列表，删掉；出错时抛原因
   expect(w().info?.services.models).toBe(true);
   const toasts = app.state.toasts.length;
-  expect(await app.serviceCall(ws, "models@1", "services")).toEqual([]);
-  const saved = await app.serviceCall<string>(ws, "models@1", "saveService", [{ name: "D", kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k", models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
+  expect(await call("services")).toEqual([]);
+  const saved = await serviceCall<string>(app, ws, "models@1", "saveService", [{ name: "D", kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k", models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
   expect(saved).toBe("svc1");
-  expect(await app.serviceCall(ws, "models@1", "services")).toEqual([{ id: "svc1", name: "D", label: "D", kind: "openai-compat", baseURL: "https://d.example/v1", hasKey: true, current: false, models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
+  expect(await call("services")).toEqual([{ id: "svc1", name: "D", label: "D", kind: "openai-compat", baseURL: "https://d.example/v1", hasKey: true, current: false, models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
   const rejected = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)));
-  expect(await rejected(app.serviceCall(ws, "models@1", "saveService", [{ kind: "openai-compat", models: [] }]))).toContain("add at least one model");
-  expect(await app.serviceCall(ws, "models@1", "listService", [{ kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k" }])).toEqual([{ name: "m1", contextWindow: 128000, maxTokens: 8192 }, { name: "m2" }]);
-  expect(await rejected(app.serviceCall(ws, "models@1", "listService", [{ id: "svc1", kind: "openai-compat" }]))).toContain("could not fetch the model list: HTTP 401");
-  await app.serviceCall(ws, "models@1", "deleteService", ["svc1"]);
-  expect(await app.serviceCall(ws, "models@1", "services")).toEqual([]);
+  expect(await rejected(call("saveService", [{ kind: "openai-compat", models: [] }]))).toContain("add at least one model");
+  expect(await call("listService", [{ kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k" }])).toEqual([{ name: "m1", contextWindow: 128000, maxTokens: 8192 }, { name: "m2" }]);
+  expect(await rejected(call("listService", [{ id: "svc1", kind: "openai-compat" }]))).toContain("could not fetch the model list: HTTP 401");
+  await call("deleteService", ["svc1"]);
+  expect(await call("services")).toEqual([]);
   expect(app.state.toasts.length).toBe(toasts);
 
   // 权限模式：经 jade/modes 自己的服务换，换了由 plugin/event 告诉它的浏览器一半
   const modeSeen: unknown[] = [];
   const offMode = app.pluginSubscribe(ws, app.provider(ws, "modes@1")!, "modes@1", (d) => modeSeen.push(d));
-  const { current: was, modes } = await app.serviceCall<{ current: string; modes: { name: string }[] }>(ws, "modes@1", "state");
+  const { current: was, modes } = await serviceCall<{ current: string; modes: { name: string }[] }>(app, ws, "modes@1", "state");
   const other = modes.find((x) => x.name !== was)!.name;
   await new Promise((r) => setTimeout(r, 100));
-  await app.serviceCall(ws, "modes@1", "set", [other]);
+  await serviceCall(app, ws, "modes@1", "set", [other]);
   await until(() => modeSeen.includes(other), "the mode event");
   offMode();
 
@@ -566,28 +571,30 @@ test("the Plugins page lists every plugin via settings@1, changes settings and r
   const disposers = [
     slots.addPage({ id: "jade/settings", layer: "bundled" }, { id: "plugins", where: "settings", title: "Plugins", commands: ["plugins", "suggest", "computer", "search"], render: () => {} }),
     slots.addPage({ id: "jade/schedule", layer: "bundled" }, { id: "schedules", title: "Scheduled tasks", commands: ["schedule"], render: () => {} }),
+    slots.addStatus({ id: "jade/cost", layer: "bundled" }, { id: "usage", commands: ["cost"], render: () => {} }),
   ];
   const app = createApp(spawn);
   try {
     await app.addFolder(cwd);
     const ws = keyOf(cwd);
     expect(app.state.workspaces[ws]!.info?.services.plugins).toBe(true);
-    const plugins = await app.serviceCall<{ id?: string; settings?: { fields: { key?: string; value?: unknown }[] } }[]>(ws, "settings@1", "plugins");
+    const plugins = await serviceCall<{ id?: string; settings?: { fields: { key?: string; value?: unknown }[] } }[]>(app, ws, "settings@1", "plugins");
     const suggest = plugins.find((p) => p.id === "jade/suggest")!;
     expect(suggest.settings?.fields[0]).toMatchObject({ kind: "toggle", key: "enabled", value: false });
     expect(plugins.some((p) => p.id === "jade/commands" && !p.settings)).toBe(true);
-    const on = await app.serviceCall<{ message?: string; fields: { key?: string; value?: unknown }[] }>(ws, "settings@1", "set", ["jade/suggest", "enabled", true]);
+    const on = await serviceCall<{ message?: string; fields: { key?: string; value?: unknown }[] }>(app, ws, "settings@1", "set", ["jade/suggest", "enabled", true]);
     expect(on).toMatchObject({ message: expect.stringContaining("on"), fields: [{ key: "enabled", value: true }, {}] });
     expect(JSON.parse(await readFile(path.join(home, "state", "suggest.json"), "utf8")).enabled).toBe(true);
     const rejected = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)));
-    expect(await rejected(app.serviceCall(ws, "settings@1", "set", ["jade/suggest", "nope", true]))).toContain("unknown setting nope");
-    expect(await rejected(app.serviceCall(ws, "settings@1", "run", ["jade/suggest", "x"]))).toContain("no actions");
+    expect(await rejected(serviceCall(app, ws, "settings@1", "set", ["jade/suggest", "nope", true]))).toContain("unknown setting nope");
+    expect(await rejected(serviceCall(app, ws, "settings@1", "run", ["jade/suggest", "x"]))).toContain("no actions");
     await until(() => app.state.workspaces[ws]!.commands, "the commands");
     // 窗口自己有界面的（WINDOW_HAS）从状态里去掉；插件页藏起来的（hiddenCommands）留在状态里，输入框的 / 列表按它筛
     const names = app.state.workspaces[ws]!.commands!.map((c) => c.name);
-    for (const n of ["copy", "cost"]) expect(names).not.toContain(n);
+    expect(names).not.toContain("copy");
     const shown = names.filter((n) => !slots.hiddenCommands().has(n));
-    for (const n of ["suggest", "computer", "search", "plugins", "schedule"]) expect(shown).not.toContain(n);
+    // cost 由 jade/cost 的状态栏段声明（status.commands），其余由插件页声明（page.commands）
+    for (const n of ["suggest", "computer", "search", "plugins", "schedule", "cost"]) expect(shown).not.toContain(n);
   } finally {
     app.shutdown();
     for (const d of disposers) d();

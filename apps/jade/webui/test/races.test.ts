@@ -286,7 +286,7 @@ test("the / list leaves out commands the window has its own controls for; jade l
   await app.addFolder("C:/w");
   const ws = app.state.selected!;
   await until(() => app.state.workspaces[ws]?.commands, "commands/list");
-  // /model 由 jade/models 的页（page.commands）藏起来，界面自己不认识它（decoupling.md 4.2）
-  expect(app.state.workspaces[ws]!.commands!.map((c) => c.name)).toEqual(["compact", "model", "undo"]);
+  // /model、/cost 由 jade/models 的页、jade/cost 的状态栏段藏起来（page.commands、status.commands），界面自己不认识它们（decoupling.md 4.2）
+  expect(app.state.workspaces[ws]!.commands!.map((c) => c.name)).toEqual(["compact", "cost", "model", "undo"]);
   app.shutdown();
 });

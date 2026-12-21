@@ -437,10 +437,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /**
    * 窗口里有自己界面的内置命令：输入框的 / 列表里不列，打出来照样能用。
-   * 侧栏和新会话（resume、clear）、回复上的复制按钮（copy）、状态栏的花费（cost）；
-   * 插件页、插件控件替代的命令（model、mode、plugins、suggest、computer、search、schedule……）由各插件自己的 page.commands 声明。
+   * 侧栏和新会话（resume、clear）、回复上的复制按钮（copy）。
+   * 插件页、插件控件替代的命令（model、mode、plugins、suggest、computer、search、schedule、cost……）由各插件自己的
+   * page.commands、status.commands 声明（slots.hiddenCommands）。
    */
-  const WINDOW_HAS = new Set(["resume", "clear", "copy", "cost"]);
+  const WINDOW_HAS = new Set(["resume", "clear", "copy"]);
 
   /** 握手后：命令、补全的触发字符、插件的键（取不到的就没有） */
   async function extras(ws: string, c: Connection, info: InitializeResult) {
@@ -1094,16 +1095,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
    */
   const provider = (ws: string, service: string): string | undefined => state.workspaces[ws]?.info?.providers?.[service];
 
-  /** 经 plugin/call 调用某个工作区里提供 service 的活跃插件 */
-  async function serviceCall<T = unknown>(ws: string, service: string, method: string, args: readonly unknown[] = []): Promise<T> {
-    const c = await connect(ws);
-    if (!c) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
-    const plugin = provider(ws, service);
-    if (!plugin) throw new Error(`service ${service} is not available`);
-    const r = await request<{ result?: T }>(ws, "plugin/call", { plugin, service, method, args: [...args] });
-    return r.result as T;
-  }
-
   /** 对话和插件的会话视图（会话视图插槽，例如轨迹）之间切换；视图的内容由插件自己取 */
   function showView(session: string, view: string) {
     if (!state.sessions[session]) return;
@@ -1343,7 +1334,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     showPage,
     pluginCall,
     pluginSubscribe,
-    serviceCall,
     provider,
     sendIn,
     showView,

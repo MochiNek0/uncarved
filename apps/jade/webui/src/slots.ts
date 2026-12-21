@@ -330,6 +330,9 @@ export function createSlotRegistry() {
         for (const p of registry.pages()) {
           for (const c of p.commands ?? []) out.add(c);
         }
+        for (const x of registry.status()) {
+          for (const c of x.commands ?? []) out.add(c);
+        }
         return out;
       },
       /** 以事务方式激活一个插件的浏览器入口；抛错时回滚它已登记的全部插槽 */

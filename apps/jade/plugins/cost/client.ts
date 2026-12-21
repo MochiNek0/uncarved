@@ -131,5 +131,6 @@ function renderUsage(root: HTMLElement, ctx: WebContext): () => void {
 }
 
 export default function (web: WebAPI) {
-  web.status({ id: "usage", align: "right", order: 0, render: renderUsage });
+  // 状态栏的用量和花费代替 /cost：输入框的 / 列表里不列它
+  web.status({ id: "usage", align: "right", order: 0, commands: ["cost"], render: renderUsage });
 }

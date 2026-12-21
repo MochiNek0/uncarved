@@ -127,6 +127,8 @@ export interface WebStatusItem {
   order?: number;
   /** 放在左侧（分支/后台任务旁）还是右侧（默认，用量/状态段旁） */
   align?: "left" | "right";
+  /** 由这一段替代的斜杠命令名（输入框 "/" 补全里不列，打出来照样能用；同 WebPage.commands） */
+  commands?: readonly string[];
   render(el: HTMLElement, ctx: WebContext): WebCleanup;
 }
 
