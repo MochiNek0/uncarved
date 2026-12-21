@@ -1,10 +1,12 @@
 {
   "id": "jade/undo",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "api": "^1",
   "entry": "./index.ts",
+  "client": "./client.js",
   "provides": ["undo@1"],
-  "optional": ["commands@1", "prompts@1"],
+  "exposes": {"undo@1": ["turnDiff"]},
+  "optional": ["commands@1", "prompts@1", "jade@1"],
   "config": {
     "shell": {
       "default": true,

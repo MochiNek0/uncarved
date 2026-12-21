@@ -201,7 +201,7 @@ describe("notifications", () => {
     const app = opened();
     app.sessions.c = { ...emptySession("c", "w"), watch: { parent: "s" } };
     app.current = "c";
-    app.review = { session: "s", turn: "t1", changes: [], path: "a.txt", files: {} };
+    app.review = { session: "s", turn: "t1", changes: [], path: "a.txt" };
     apply(app, "w", "session/closed", { session: "s" });
     expect(app.sessions).toEqual({});
     expect(app.current).toBeUndefined();

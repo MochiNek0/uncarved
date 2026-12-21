@@ -197,14 +197,17 @@ test("a message runs through the window's state: the approval is a dialog, the w
   expect(w().sessions.find((x) => x.id === id)?.title).toBe("write it");
   expect(s().title).toBe("write it");
 
-  // 点改了的文件：右侧审阅取它这一轮的 diff
+  // 点改了的文件：没有看改动的插件 tab 时在右栏预览这个文件；有时（jade/undo 的 turnChanges）打开审阅，diff 由它经 undo@1.turnDiff 取
   const turn = items()[3]!.id;
-  await app.openReview(id, turn, "a.txt");
+  app.openReview(id, turn, "a.txt");
+  expect(app.state.review).toBeUndefined();
+  const off = slots.addPanel({ id: "jade/undo", layer: "bundled" }, { id: "changes", title: "Changes", turnChanges: true, render: () => {} });
+  app.openReview(id, turn, "a.txt");
   expect(app.state.review).toMatchObject({ session: id, turn, path: "a.txt", changes: [{ path: "a.txt" }] });
-  expect(app.state.review!.files["a.txt"]!.patch).toContain("+one\n+two");
-  // 这一轮没改的文件：说明原因
-  await app.reviewFile("nope.txt");
-  expect(app.state.review!.files["nope.txt"]!.error).toContain("did not change");
+  const turnDiff = (t: string, file?: string) => app.pluginCall<{ files: { patch?: string }[] }>("jade/undo", "undo@1", "turnDiff", [id, t, ...(file ? [file] : [])]);
+  expect((await turnDiff(turn, "a.txt")).files[0]!.patch).toContain("+one\n+two");
+  // 这一轮没改的文件：说明原因（不用 expect(...).rejects：Bun 在这里等不到它结束）
+  expect(await turnDiff(turn, "nope.txt").then(() => "resolved", (e: unknown) => String(e))).toContain("did not change");
 
   // 展开工具卡片：取来没随项发的内容（卡片本身是完整的，不再发）
   expect(items()[1]).toMatchObject({ more: true });
@@ -220,9 +223,11 @@ test("a message runs through the window's state: the approval is a dialog, the w
   // 加载说明（loaded instructions）是一行说明，不是提示
   expect(items().map((i) => i.kind)).toEqual(["user", "tool", "assistant", "turn"]);
   expect(items()[3]).toMatchObject({ changes: [{ path: "a.txt" }] });
-  // 恢复的会话也能审阅（jade 从日志重新算这一轮）
-  await app.openReview(id, items()[3]!.id, "a.txt");
-  expect(app.state.review!.files["a.txt"]!.patch).toContain("+one\n+two");
+  // 恢复的会话也能审阅（jade/undo 从日志找出这一轮的调用）
+  app.openReview(id, items()[3]!.id, "a.txt");
+  expect(app.state.review).toMatchObject({ path: "a.txt", changes: [{ path: "a.txt" }] });
+  expect((await turnDiff(items()[3]!.id, "a.txt")).files[0]!.patch).toContain("+one\n+two");
+  off();
   app.shutdown();
 }, 60_000);
 

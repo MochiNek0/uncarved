@@ -9,8 +9,13 @@ import { highlight, langOf, onCodeAction, renderMarkdownFile, sanitize } from ".
 import { absolute, type PanelHost, resolveRel } from "../panel.ts";
 import { prefs } from "../prefs.ts";
 import { I } from "./icons.tsx";
-import { parts } from "./Review.tsx";
 import { viewImage } from "./Viewer.tsx";
+
+/** 路径拆成目录和文件名：文件名是重点，目录淡一些 */
+export const parts = (path: string) => {
+  const i = path.lastIndexOf("/");
+  return { dir: i >= 0 ? path.slice(0, i + 1) : "", name: path.slice(i + 1) };
+};
 
 const m = messages(
   {

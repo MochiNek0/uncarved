@@ -273,7 +273,7 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
-  test("the turn item carries the files the turn changed and turn/diff gives their patch, also after resuming; untracked commands are noted", async () => {
+  test("the turn item carries the files the turn changed and jade/undo's undo@1.turnDiff gives their patch, also after resuming; untracked commands are noted", async () => {
     const d = await desktop([
       { tool: { name: "write_file", input: { path: "a.txt", content: "one\ntwo\n" } } },
       { say: "written" },
@@ -289,9 +289,12 @@ describe("jade --desktop", () => {
     const a = { path: "a.txt", status: "added", added: 2, removed: 0 };
     expect(turn).toMatchObject({ reason: "end", changes: [a] });
     expect(turn.untracked).toBeUndefined();
-    expect(await d.call("turn/diff", { session: s, turn: turn.id })).toEqual({ files: [{ ...a, patch: "@@ -0,0 +1,2 @@\n+one\n+two" }] });
-    expect(await d.call("turn/diff", { session: s, turn: turn.id, path: "b.txt" })).toMatchObject({ error: { code: 1005 } });
-    expect(await d.call("turn/diff", { session: s, turn: "t9999" })).toMatchObject({ error: { code: 1005 } });
+    // 协议里没有 turn/diff 了：diff 审阅归 jade/undo
+    const turnDiff = (...args: unknown[]) => d.call("plugin/call", { plugin: "jade/undo", service: "undo@1", method: "turnDiff", args });
+    expect(await d.call("turn/diff", { session: s, turn: turn.id })).toMatchObject({ error: { code: -32601 } });
+    expect(await turnDiff(s, turn.id)).toEqual({ result: { files: [{ ...a, patch: "@@ -0,0 +1,2 @@\n+one\n+two" }] } });
+    expect(await turnDiff(s, turn.id, "b.txt")).toMatchObject({ error: { message: expect.stringContaining("did not change b.txt") } });
+    expect(await turnDiff(s, "t9999")).toMatchObject({ error: { message: expect.stringContaining("no turn t9999") } });
     // 不在 git 仓库里：命令改了什么算不出来，turn 项注明（echo 不用审批）
     await d.call("session/submit", { session: s, text: "run it" });
     await d.next(() => d.items(s).some((i) => i.kind === "turn" && i.untracked));
@@ -302,7 +305,7 @@ describe("jade --desktop", () => {
     const page = await d.call("session/items", { session: s, limit: 100 });
     const turns = page.items.filter((i: { kind: string }) => i.kind === "turn");
     expect(turns).toMatchObject([{ id: turn.id, changes: [a] }, { untracked: true }]);
-    expect(await d.call("turn/diff", { session: s, turn: turn.id, path: "a.txt" })).toEqual({ files: [{ ...a, patch: "@@ -0,0 +1,2 @@\n+one\n+two" }] });
+    expect(await turnDiff(s, turn.id, "a.txt")).toEqual({ result: { files: [{ ...a, patch: "@@ -0,0 +1,2 @@\n+one\n+two" }] } });
     // 从日志重新算的写文件卡片没有执行前的内容：diff 从 undo@1 的 written 补上，和跑的时候的一样；命令的不补
     const tools = page.items.filter((i: { kind: string }) => i.kind === "tool");
     const live = d.items(s).find((i) => i.kind === "tool" && i.name === "write_file");

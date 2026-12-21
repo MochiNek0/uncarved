@@ -187,7 +187,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
-| `turn/diff` | `{ session, turn: id, path? }` | `{ files: [{ ...FileChange, patch?: string, binary?: true, tooLarge?: true }] }` | 这一轮的 diff；给 `path` 只取一个文件。单个文件的 patch 超过 1 MB 时只给 `tooLarge` |
+| ~~`turn/diff`~~ （2026-12-21 从协议删掉，搬进 `jade/undo` 的 `undo@1.turnDiff(session, turn, path?)`，经 `plugin/call`；返回值同下，没有这一轮或没改这个文件时 reject。审阅的界面是它在右栏插槽 `panel`（`turnChanges`）里画的 tab） | `{ session, turn: id, path? }` | `{ files: [{ ...FileChange, patch?: string, binary?: true, tooLarge?: true }] }` | 这一轮的 diff；给 `path` 只取一个文件。单个文件的 patch 超过 1 MB 时只给 `tooLarge` |
 
 **改动从哪来：** 不从工具结果里倒推（第 13 节说的 `before` 会丢），而是从 `jade/undo` 已经存着的东西来：它在写文件的工具执行前记下原来的内容（`Checkpoint.before`），shell 命令改的文件靠每轮前后的工作区快照。这些按会话存在磁盘上，恢复会话后还在。要补的：
 
@@ -262,7 +262,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | 1002 | 会话停在插件清单变化上，要先 `session/plugins` |
 | 1003 | 没有这一项的详情（`item/details` 的 id 不对或已经不在了） |
 | 1004 | 带不了图片：模型看不了图，或者这一行是命令 |
-| 1005 | 没有这一轮，或这一轮没有这个文件的改动（`turn/diff`） |
+| 1005 | （不再用：原来是 `turn/diff` 的没有这一轮、没有这个文件的改动） |
 | 1007 | 插件拒绝或失败（`plugin/call`：插件的服务抛错）。原来的 1006（`model/*` 失败）随 `model/*` 删掉，现在也是 1007 |
 
 `message` 是给人看的，外壳可以直接显示。经过膜的 `PluginError` 取 `cause` 的消息（同 `tui/frontend.ts` 的 `errorText`）。

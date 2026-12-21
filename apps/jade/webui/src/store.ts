@@ -132,23 +132,13 @@ export interface CompletionInfo {
   hint?: string;
 }
 
-/** diff 审阅里一个文件的 diff（turn/diff 取来的） */
-export interface ReviewFile {
-  loading?: true;
-  patch?: string;
-  binary?: true;
-  tooLarge?: true;
-  error?: string;
-}
-
-/** 右侧的 diff 审阅（desktop.md 5.5）：一个会话的一轮，选中的文件，取过的文件 */
+/** 右侧的 diff 审阅（desktop.md 5.5）：一个会话的一轮、选中的文件；diff 由声明了 turnChanges 的插件 tab（jade/undo）取、画 */
 export interface Review {
   session: string;
   turn: string;
   /** 这一轮改了的文件（打开时从 turn 项抄来：那一项之后可能被挤出对话） */
   changes: FileChange[];
   path: string;
-  files: Record<string, ReviewFile>;
 }
 
 export interface AppState {

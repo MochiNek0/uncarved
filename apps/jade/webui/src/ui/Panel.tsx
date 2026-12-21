@@ -8,10 +8,9 @@ import { locale, messages } from "../i18n.ts";
 import { DIFF, panel, type PanelHost, type Tab } from "../panel.ts";
 import { prefs } from "../prefs.ts";
 import { resolveText, slots } from "../slots.ts";
-import { FilePreview, FileTree } from "./Files.tsx";
+import { FilePreview, FileTree, parts } from "./Files.tsx";
 import { I } from "./icons.tsx";
 import { Menu } from "./Menu.tsx";
-import { Changes, parts } from "./Review.tsx";
 import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
 
 // xterm 是这个界面里最重的一块（约 330 kB）：只有真的开了终端 tab 才加载它和它的样式
@@ -73,8 +72,11 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
   const st = a.state;
   const ws = () => a.currentWs();
   const cwd = (w: string) => st.workspaces[w]?.cwd ?? "";
-  /** 改动 tab：只在看它那个会话时有 */
-  const review = () => (st.review && st.review.session === st.current ? st.review : undefined);
+  /** 改动 tab：只在看它那个会话时有，由声明了 turnChanges 的插件（jade/undo）画 */
+  const changesKind = () => slots.panels().find((k) => k.turnChanges);
+  const review = () => (st.review && st.review.session === st.current && changesKind() ? st.review : undefined);
+  /** "+"菜单和空白页上列的插件 tab：看一轮改动的那种只从对话里打开 */
+  const openable = () => slots.panels().filter((k) => !k.turnChanges);
   const [shells] = createResource(
     () => props.host,
     // 失败了不记着：下回打开右栏再问一遍，不然到重开窗口前一直没有终端
@@ -186,9 +188,9 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
             )}
           </For>
         </Show>
-        <Show when={slots.panels().length}>
+        <Show when={openable().length}>
           <div class="menu-group">{m().plugins}</div>
-          <For each={slots.panels()}>
+          <For each={openable()}>
             {(kind) => (
               <button class="menu-item" onClick={run(() => openPluginPanel(kind.id))}>
                 <SlotIcon name={kind.icon} size={15} />
@@ -222,7 +224,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
       <div class="panel-tabs">
         <div class="panel-tab-list" ref={tabList} onWheel={wheel}>
           <Show when={review()}>
-            {(r) => <TabButton id={DIFF} icon={<I.diff size={14} />} label={m().changes} title={`${m().changes} · ${r().path}`} onClose={() => a.closeReview()} />}
+            {(r) => <TabButton id={DIFF} icon={<SlotIcon name={changesKind()!.icon ?? "diff"} size={14} />} label={resolveText(changesKind()!.title, locale())} title={`${resolveText(changesKind()!.title, locale())} · ${r().path}`} onClose={() => a.closeReview()} />}
           </Show>
           <For each={panel.tabsOf(ws())}>{(t) => <TabButton id={t.id} icon={icon(t)} label={label(t)} loose={t.kind === "file" && !t.pinned} exited={t.kind === "term" && !!t.exited} {...(t.kind === "file" ? { title: t.path } : t.kind === "term" && t.dir ? { title: `${t.label} · ${t.dir}` } : {})} onClose={() => panel.close(t.id)} />}</For>
         </div>
@@ -279,7 +281,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
                   </button>
                 )}
               </Show>
-              <For each={slots.panels()}>
+              <For each={openable()}>
                 {(kind) => (
                   <button class="panel-start-entry" onClick={() => openPluginPanel(kind.id)}>
                     <span class="panel-start-icon">
@@ -297,7 +299,18 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
             </div>
           </Show>
         </Show>
-        <Show when={active() === DIFF && review()}>{(r) => <Changes app={a} r={r()} openFile={props.openFile} />}</Show>
+        {/* 改动：插件画（换了轮次、文件时重新挂载） */}
+        <Show when={active() === DIFF && review()}>
+          {(r) => (
+            <Show when={`${r().session}\0${r().turn}\0${r().path}`} keyed>
+              {(_key) => {
+                const kind = changesKind()!;
+                const args = { session: r().session, turn: r().turn, path: r().path, changes: r().changes.map((f) => ({ ...f })) };
+                return <SlotMount class="slot-page" plugin={kind.plugin} key={`${kind.plugin}:${kind.id}:${_key}`} context={() => createWebContext(a, kind.plugin, ws())} render={(el, ctx) => kind.render(el, ctx, args)} />;
+              }}
+            </Show>
+          )}
+        </Show>
         {/* 全部工作区的 tab 都挂着，只显示选中的：终端换 tab、换会话都不断，文件树记着展开到哪 */}
         <Show when={props.host}>
           {(host) => (
@@ -337,7 +350,11 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
                     </Match>
                     <Match when={t.kind === "plugin" && slots.panel(t.panelId)}>
                       {(kind) => {
-                        return <SlotMount class="slot-page" plugin={kind().plugin} key={`${t.id}:${kind().plugin}`} context={() => createWebContext(a, kind().plugin, t.ws)} render={(el, ctx) => kind().render(el, ctx)} />;
+                        return (
+                          <Show when={JSON.stringify((t as { args?: unknown }).args ?? null)} keyed>
+                            {(argsKey) => <SlotMount class="slot-page" plugin={kind().plugin} key={`${t.id}:${kind().plugin}:${argsKey}`} context={() => createWebContext(a, kind().plugin, t.ws)} render={(el, ctx) => kind().render(el, ctx, (t as { args?: unknown }).args)} />}
+                          </Show>
+                        );
                       }}
                     </Match>
                   </Switch>

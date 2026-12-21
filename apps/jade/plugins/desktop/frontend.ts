@@ -34,7 +34,7 @@ export const NO_SESSION = 1001;
 export const HELD = 1002;
 export const NO_DETAILS = 1003;
 export const NO_IMAGES = 1004;
-export const NO_CHANGES = 1005;
+// 1005（NO_CHANGES）原来是 turn/diff 的"这一轮没改文件"，turn/diff 搬进 jade/undo 后不再用；号码不再分给别的
 /** plugin/call 被插件拒绝或失败：message 是原因 */
 export const PLUGIN_FAILED = 1007;
 
@@ -45,8 +45,6 @@ const MAX_PAGE = 500;
 /** workspaces/list 默认每个目录给这么多个会话 */
 const WORKSPACE_SESSIONS = 30;
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
-/** turn/diff 里一个文件的 patch 超过这么多个字符时只给 tooLarge */
-const MAX_PATCH = 1024 * 1024;
 
 /** session/submit 的 images：[{ data, mediaType }]，base64 */
 function imagesOf(v: unknown): ImageInput[] {
@@ -784,32 +782,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         if (!live && found?.card && src.session) found = { ...found, card: await withWritten(src.feed, src.session, id, found.card) };
         if (found === undefined) throw new RpcFailure(NO_DETAILS, `no details for ${id}`);
         return { ...(found.details !== undefined ? { details: clip(found.details) } : {}), ...(found.card ? { card: clipCard(found.card) } : {}) };
-      }
-
-      case "turn/diff": {
-        const tab = tabOf(p);
-        const turn = str(p, "turn");
-        if (!undo?.changes || !undo.diff || !undo.patch) throw new RpcFailure(NOT_FOUND, "turn/diff needs the jade/undo plugin, which is not enabled");
-        const only = p.path === undefined ? undefined : str(p, "path");
-        // 标签页的对话项只认识打开之后的轮次：更早的从日志重新算
-        let items = tab.items;
-        if (!items.turnCalls(turn)) items = (await replayed(tab, () => tab.s.history(), false)).r.details;
-        const calls = items.turnCalls(turn);
-        const changes = (await changesOf(tab.s, items, turn))?.changes?.filter((f) => only === undefined || f.path === only) ?? [];
-        if (!calls || changes.length === 0) throw new RpcFailure(NO_CHANGES, only === undefined ? `turn ${turn} changed no files` : `turn ${turn} did not change ${only}`);
-        const ids = calls.map((c) => c.toolUseId);
-        const files = [];
-        for (const f of changes) {
-          const d = await undo.diff(tab.s.id, ids, f.path);
-          if (!d) continue;
-          if (d.before?.includes("\0") || d.after?.includes("\0")) {
-            files.push({ ...f, binary: true });
-            continue;
-          }
-          const { patch } = undo.patch(d.before ?? "", d.after ?? "", Infinity);
-          files.push(patch.length > MAX_PATCH ? { ...f, tooLarge: true } : { ...f, patch });
-        }
-        return { files };
       }
 
       case "session/submit": {

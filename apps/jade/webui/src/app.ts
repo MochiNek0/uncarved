@@ -120,6 +120,8 @@ export interface AppOptions {
   setup?: JadeSetup;
   /** 重启 jade --web 本身（桌面版的壳停掉它、回启动页再起）：装好 jade 的新版本后窗口也用上它。浏览器里、测试里没有 */
   restartJade?: () => Promise<void>;
+  /** 用系统的默认程序打开工作区里的一个文件（插件的 WebContext.openWithDefault）。测试里没有 */
+  openFile?: (cwd: string, path: string) => Promise<void>;
 }
 
 /** 找到的 jade、node（node --version）、npm 的路径；没有的是 null */
@@ -1242,13 +1244,22 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
   }
 
-  /** 打开一轮的 diff 审阅，看其中一个文件 */
-  async function openReview(session: string, turn: string, path: string) {
-    const item = state.sessions[session]?.items.find((i) => i.kind === "turn" && i.id === turn);
-    const changes = item?.kind === "turn" ? (item.changes ?? []) : [];
-    update((a) => void (a.review = { session, turn, changes, path, files: {} }));
-    await loadReviewFile(path);
+  /**
+   * 打开一轮的 diff 审阅，看其中一个文件：右栏里声明了 turnChanges 的插件 tab（jade/undo）画它。
+   * 没有这样的插件时在右栏预览这个文件。changes 不给时从对话里的 turn 项抄
+   */
+  function openReview(session: string, turn: string, path: string, changes?: FileChange[]) {
+    const s = state.sessions[session];
+    if (!s) return;
+    if (!slots.panels().some((k) => k.turnChanges)) return openFileAt(s.ws, path);
+    const item = s.items.find((i) => i.kind === "turn" && i.id === turn);
+    const listed = changes ?? (item?.kind === "turn" ? (item.changes ?? []) : (state.review?.session === session && state.review.turn === turn ? state.review.changes : []));
+    // 右栏切到改动的 tab、打开右栏：Shell 跟着 review 做
+    update((a) => void (a.review = { session, turn, changes: listed, path }));
   }
+
+  /** 用系统的默认程序打开工作区里的一个文件 */
+  const openWith = options.openFile ? (ws: string, path: string) => options.openFile!(state.workspaces[ws]?.cwd ?? "", path) : undefined;
 
   /**
    * 对话里点了文件链接：在右栏预览这个文件（打开右栏），有行号时跳到那一行。路径从会话的工作区算；工作区外的绝对路径也预览（只读），
@@ -1266,32 +1277,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /** 关掉改动的 tab */
   function closeReview() {
     update((a) => void (a.review = undefined));
-  }
-
-  /** 审阅里换一个文件 */
-  async function reviewFile(path: string) {
-    update((a) => void (a.review && (a.review.path = path)));
-    await loadReviewFile(path);
-  }
-
-  /** 取审阅里一个文件的 diff（一个一个地取，desktop.md 第 9 节）；取过的不再取 */
-  async function loadReviewFile(path: string) {
-    const r = state.review;
-    const ws = r && wsOf(r.session);
-    if (!r || !ws || r.files[path]) return;
-    const { session, turn } = r;
-    const put = (f: { loading?: true; patch?: string; binary?: true; tooLarge?: true; error?: string }) =>
-      update((a) => {
-        if (a.review?.session === session && a.review.turn === turn) a.review.files[path] = f;
-      });
-    put({ loading: true });
-    try {
-      const { files } = await request<{ files: (FileChange & { patch?: string; binary?: true; tooLarge?: true })[] }>(ws, "turn/diff", { session, turn, path });
-      const f = files[0];
-      put(f ? { ...(f.patch !== undefined ? { patch: f.patch } : {}), ...(f.binary ? { binary: true } : {}), ...(f.tooLarge ? { tooLarge: true } : {}) } : { error: m().earlierGone });
-    } catch (e) {
-      put({ error: e instanceof Error ? e.message : String(e) });
-    }
   }
 
   /** 回答一个对话框：选项的 value、输入的文字，或者 ask_user 每个问题的回答；不给就是取消 */
@@ -1375,7 +1360,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     openReview,
     openFileAt,
     closeReview,
-    reviewFile,
+    openWith,
     toast,
     answer,
     dismiss,

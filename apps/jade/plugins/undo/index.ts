@@ -15,12 +15,12 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import path from "node:path";
-import { definePlugin, type UI } from "@uncarved/jade-api";
+import { definePlugin, type Jade, type LogEvent, type UI } from "@uncarved/jade-api";
 import { diffLines, diffStats, unifiedPatch } from "./diff.ts";
 import type { Commands } from "../commands/types.ts";
 import type { Prompts } from "../prompts/types.ts";
 import type { FileChange } from "../renderers/types.ts";
-import type { Undo } from "./types.ts";
+import type { TurnDiffFile, Undo } from "./types.ts";
 import { Checkpoints, lastTurnChanges, safe, sha256, turnToolNames, type Checkpoint } from "./checkpoint.ts";
 import { packAt, REPO_FILE, snapshotsAt, type Change, type Changed, type Snapshot, type Snapshots } from "./snapshot.ts";
 import { dim, ok } from "./style.ts";
@@ -148,6 +148,9 @@ async function contentOf(file: string): Promise<string | null> {
   }
 }
 
+/** turnDiff 里一个文件的 patch 超过这么多个字符时只给 tooLarge */
+const MAX_PATCH = 1024 * 1024;
+
 export default definePlugin({
   process(ctx) {
     const checkpoints = new Checkpoints(path.join(ctx.home, "checkpoints"));
@@ -190,7 +193,43 @@ export default definePlugin({
       }
       return { files, snapshot: range !== undefined };
     };
-    ctx.provide("undo@1", {
+    /** 一轮（turn 项的 id 是 "t<turn.ended 的 seq>"）的工具调用：上一个 turn.ended 之后到这一个之间，模型回复里的 tool_use */
+    const turnCalls = (events: readonly LogEvent[], turn: string): string[] | undefined => {
+      const m = /^t(\d+)$/.exec(turn);
+      if (!m) return undefined;
+      const seq = Number(m[1]);
+      let calls: string[] = [];
+      for (const e of events) {
+        if (e.type === "model.responded") {
+          for (const b of (e.data as { content?: { kind: string; id?: string }[] }).content ?? []) if (b.kind === "tool_use" && b.id) calls.push(b.id);
+        } else if (e.type === "turn.ended") {
+          if (e.seq === seq) return calls;
+          calls = [];
+        }
+      }
+      return undefined;
+    };
+    const service: Undo = {
+      async turnDiff(session, turn, only) {
+        const history = ctx.service<Jade>("jade@1")?.history;
+        if (!history) throw new Error("this jade cannot read session logs (jade@1.history)");
+        const calls = turnCalls(await history(String(session)), String(turn));
+        if (!calls) throw new Error(`no turn ${turn} in session ${session}`);
+        const changes = calls.length ? (await service.changes!(session, calls)).files.filter((f) => only === undefined || f.path === only) : [];
+        if (changes.length === 0) throw new Error(only === undefined ? `turn ${turn} changed no files` : `turn ${turn} did not change ${only}`);
+        const files: TurnDiffFile[] = [];
+        for (const f of changes) {
+          const d = await service.diff!(session, calls, f.path);
+          if (!d) continue;
+          if (d.before?.includes("\0") || d.after?.includes("\0")) {
+            files.push({ ...f, binary: true });
+            continue;
+          }
+          const { patch } = service.patch!(d.before ?? "", d.after ?? "", Infinity);
+          files.push(patch.length > MAX_PATCH ? { ...f, tooLarge: true } : { ...f, patch });
+        }
+        return { files };
+      },
       async changes(session, toolUseIds) {
         const { files, snapshot } = await turnFiles(session, toolUseIds);
         const out: FileChange[] = [];
@@ -251,7 +290,8 @@ export default definePlugin({
           }
         }
       },
-    } satisfies Undo);
+    };
+    ctx.provide("undo@1", service);
     /** 文件的显示名：恢复前算好（恢复时会删掉新建的文件）。文件可能已经不在了：解析它所在的目录 */
     const shownName = (p: string) => display(cwd, path.join(realPath(path.dirname(p)), path.basename(p)));
     /** 撤销用户自己执行的命令（undo@1.track 记下的一步） */

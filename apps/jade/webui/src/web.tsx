@@ -342,6 +342,7 @@ const client = inShell ? { name: "jade-desktop", version: shellVersion ?? info.v
 const app = createApp(wsSpawn, {
   storage,
   client,
+  openFile: (cwd: string, path: string) => api<void>("openFile", { cwd, path }),
   ...(inShell
     ? {
         conceal: async (hide: boolean) => {

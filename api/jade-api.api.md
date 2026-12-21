@@ -1887,17 +1887,37 @@ export interface WebToolbarAction {
     run(ctx: WebContext): void | Promise<void>;
 }
 /**
- * 插槽：右栏的 tab 种类
- * @experimental 尚无内置插件验证，冻结前形状可能调整
+ * 插槽：右栏的 tab 种类（jade/undo 的 diff 审阅用它）。
+ * `openPanel(id, args)` 打开时 render 的第三个参数是 args（要能 JSON 序列化）；同一种 tab 已经开着时换成新的 args 重新挂载
  */
 export interface WebPanelKind {
     id: string;
     title: WebText;
-    /** 右栏空白页入口卡片的一行说明 */
+    /** 右栏空白页入口卡片的一行说明；不给时不列在空白页上（只经 openPanel 或 turnChanges 打开） */
     description?: WebText;
     icon?: string;
     order?: number;
-    render(el: HTMLElement, ctx: WebContext): WebCleanup;
+    /**
+     * 这种 tab 看一轮改了的文件（diff 审阅）：用户在对话里点一轮改了的某个文件时，宿主打开它，args 是 `WebTurnChanges`。
+     * 只跟着那个会话：换到别的会话时不显示。没有这样的 tab 种类时，点改了的文件是在右栏预览它
+     */
+    turnChanges?: boolean;
+    render(el: HTMLElement, ctx: WebContext, args?: unknown): WebCleanup;
+}
+/** `turnChanges` 的 tab 打开时收到的 args */
+export interface WebTurnChanges {
+    session: string;
+    /** 对话里 turn 项的 id */
+    turn: string;
+    /** 选中的文件（工作目录里的相对路径，正斜杠） */
+    path: string;
+    /** 这一轮改了的文件，同 turn 项的 changes */
+    changes: {
+        path: string;
+        status: "added" | "deleted" | "modified";
+        added: number;
+        removed: number;
+    }[];
 }
 /**
  * 插槽：卡片块的画法。优先于宿主内置块画法（code、diff、markdown、terminal 等）匹配，
@@ -2057,8 +2077,22 @@ export interface WebContext {
     toast(message: string, level?: "info" | "warning" | "error"): void;
     /** 打开一个已登记的页：侧栏页占中间区域，设置页（`where: "settings"`）在设置窗口里打开；传 undefined 关掉当前侧栏页 */
     openPage(id: string | undefined): void;
-    /** 在当前工作区的右栏打开一个已登记的 tab 种类 */
-    openPanel(id: string): void;
+    /** 在当前工作区的右栏打开一个已登记的 tab 种类；args 交给它的 render（见 WebPanelKind） */
+    openPanel(id: string, args?: unknown): void;
+    /**
+     * 用宿主的画法把一个卡片块（CardBlock：diff、code、markdown……）画进 el，返回卸载函数。
+     * `diff` 块认 opts：split（左右并排）、wrap（长行换行）、head（文件名那一行，默认有）
+     */
+    renderBlock(el: HTMLElement, block: {
+        type: string;
+        [key: string]: unknown;
+    }, opts?: {
+        split?: boolean;
+        wrap?: boolean;
+        head?: boolean;
+    }): WebDisposer;
+    /** 用系统的默认程序打开上下文工作区里的一个文件（path 是相对路径）；宿主做不到时没有这个方法 */
+    openWithDefault?(path: string): Promise<void>;
     /**
      * 看一个会话：开着的切过去；上下文的会话里开的子 Agent 会话（例如轨迹里一次 task 调用的 child）打开它只读的对话，
      * "返回"回到上下文的会话。别的不做
@@ -2092,7 +2126,6 @@ export interface WebAPI {
     sidebar(spec: WebSidebarSection): WebDisposer;
     /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
     toolbar(spec: WebToolbarAction): WebDisposer;
-    /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
     panel(spec: WebPanelKind): WebDisposer;
     /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
     block(spec: WebBlockRenderer): WebDisposer;

@@ -5,6 +5,7 @@ import type { WebCleanup, WebContext } from "@uncarved/jade-api/web";
 import { createEffect, createRoot, createSignal, type JSX, onCleanup, Show, untrack } from "solid-js";
 import { Dynamic, render as solidRender } from "solid-js/web";
 import type { App } from "../app.ts";
+import type { CardBlock, FileChange } from "../protocol.ts";
 import { intlLocale, locale } from "../i18n.ts";
 import { panel } from "../panel.ts";
 import { prefs } from "../prefs.ts";
@@ -156,12 +157,41 @@ export function createWebContext(app: App, plugin: string, ws?: string, session?
       const from = session ?? app.state.current;
       if (from) void app.watch(from, id);
     },
-    openPanel: (id) => {
+    openPanel: (id, args) => {
       const target = ws ?? app.currentWs();
-      if (!target || !slots.panel(id)) return;
-      panel.openPlugin(target, id);
+      const kind = slots.panel(id);
+      if (!target || !kind) return;
+      // 看一轮改动的 tab 跟着会话走（AppState.review），不是工作区的普通 tab
+      if (kind.turnChanges) {
+        const r = args as { session?: unknown; turn?: unknown; path?: unknown; changes?: unknown } | undefined;
+        if (typeof r?.session === "string" && typeof r.turn === "string" && typeof r.path === "string") app.openReview(r.session, r.turn, r.path, Array.isArray(r.changes) ? (r.changes as FileChange[]) : undefined);
+        return;
+      }
+      panel.openPlugin(target, id, args);
       prefs.setReviewOpen(true);
     },
+    // 块的画法（高亮、Markdown）不在首屏的包里：用到时才加载
+    renderBlock: (el, block, opts) => {
+      const b = block as CardBlock;
+      let dispose: (() => void) | undefined;
+      let gone = false;
+      void import("./Blocks.tsx").then(({ Blocks, Diff }) => {
+        if (gone) return;
+        dispose = solidRender(() => (b.type === "diff" ? <Diff path={b.path} added={b.added} removed={b.removed} patch={b.patch} split={opts?.split ?? false} wrap={opts?.wrap ?? false} head={opts?.head ?? true} /> : <Blocks app={app} blocks={[b]} />), el);
+      });
+      return () => {
+        gone = true;
+        dispose?.();
+      };
+    },
+    ...(app.openWith
+      ? {
+          openWithDefault: (path: string) => {
+            const target = ws ?? app.currentWs();
+            return target ? app.openWith!(target, path) : Promise.reject(new Error("no workspace"));
+          },
+        }
+      : {}),
     on: <T = unknown>(service: string, fn: (data: T | undefined) => void) => {
       let disposed = false;
       // 跟着上下文的工作区：固定的 ws，否则设置用的那个（当前工作区）；换了就退订旧的、订新的
