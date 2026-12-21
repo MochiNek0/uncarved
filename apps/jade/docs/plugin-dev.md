@@ -167,3 +167,21 @@ jade -p "现在几点？"                  # 模型会调用 current_time
 插件之间只通过声明过的**服务**协作（`commands@1`、`ui@1`、`provider@1`……），核心不设专门的贡献点。一个服务名同一时间只有一个提供者；依赖在启动时静态算好，运行期间不变。每次跨插件调用都经过核心的"膜"：归属、超时、取消、错误隔离。插件代码出错只隔离它自己，不拖累依赖它的插件。
 
 自带插件提供的服务和它们的用法，见设计文档的[第 9 节](https://github.com/MochiNek0/uncarved/blob/main/docs/design/jade.md#9-现有功能的去向)；读一个做类似事情的自带插件（[`apps/jade/plugins/`](https://github.com/MochiNek0/uncarved/tree/main/apps/jade/plugins)）通常是最快的入门方式，例如 [`scratch`](https://github.com/MochiNek0/uncarved/blob/main/apps/jade/plugins/scratch/index.ts) 只有几十行。
+
+自带插件提供的服务的类型从 `@uncarved/jade/plugins/<name>/types` 取（只有类型，`import type`）：
+
+```ts
+import type { Commands } from "@uncarved/jade/plugins/commands/types";
+```
+
+### 代替一个自带插件
+
+用 `replaces` 换掉一个自带插件时，你的插件要提供同样的服务，而且遵守同样的约定。每个服务都有一份约定检查，自带的提供者也用它测：核心定义的约定在 `@uncarved/jade/contracts/<name>`（`ui`、`frontend`、`provider`），插件的约定在 `@uncarved/jade/plugins/<name>/contract`。检查是一个普通的异步函数，参数是服务的句柄，违反约定时抛 `AssertionError`，用什么测试框架都行。例如代替 `jade/commands` 时：
+
+```ts
+import checkCommands from "@uncarved/jade/plugins/commands/contract";
+
+await checkCommands(myCommandsService);
+```
+
+检查不联网，但会注册、撤销一些东西（以 `contract-check` 开头），有的还会改设置再改回去（例如审批模式）：在一个临时的 `JADE_HOME` 里跑。

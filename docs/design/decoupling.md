@@ -111,7 +111,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 |---|---|---|
 | 逐个停用插件 | 停用任一内置插件（desktop、commands、renderers 除外），`jade --desktop` 都能握手、开会话、跑完一轮，stderr 没有错误 | 已加（`test/desktop.test.ts`）；首次运行就抓到了 `jade/desktop` 退出时用已关闭作用域的竞态，已修 |
 | 故障注入 | 每个 hook、每个服务方法依次抛错或超时，这一轮都能结束，进程不退出，只隔离出错的那个插件 | 待做 |
-| 约定一致性 | 每个服务一套测试，`replaces` 内置插件的第三方插件必须通过 | 待做 |
+| 约定一致性 | 每个服务一套测试，`replaces` 内置插件的第三方插件必须通过 | 已加（2026-12-21，`test/contracts.test.ts`）：内置插件提供的 25 个服务每个一份检查，核心的约定在 `src/contracts/`（`ui@1`、`frontend@1`、`provider@1`），插件的在 `plugins/<name>/contract.ts`；检查是不依赖测试框架的函数（违反时抛 `AssertionError`），经 `@uncarved/jade/contracts/*`、`@uncarved/jade/plugins/*/contract` 给第三方用。测试在真实宿主里用一个探针插件经膜调用服务；`ui@1`、`frontend@1` 对五个前端各跑一遍；每份检查还要认出一个故意违反约定的实现；新增服务没有检查时测试失败。检查不联网、不改用户配置，要真的跑一轮才看得到的行为（审批、撤回、轨迹内容）仍由各插件的端到端测试守着 |
 | 公开接口快照 | 核心和 jade-api 的导出不会悄悄改变 | 已加（`api/*.api.md`，`packages/jade-api/test/public-api.test.ts`） |
 | 层级信任 | 项目层插件替换不了审批插件，没有审批插件时兜底关卡拒绝写操作 | 已有（`test/distro.test.ts`） |
 

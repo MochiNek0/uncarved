@@ -12,7 +12,7 @@ const kit = (p: string) => path.join(ROOT, p);
 const check = async (p: string) => (await import(kit(p))).default as (svc: unknown) => Promise<void>;
 
 /** 服务 → 检查和要检查的内置提供者（flags 选前端） */
-const KITS: Record<string, { kit: string; providers: [plugin: string, flags?: string[]][]; broken: () => unknown }> = {
+const KITS: Record<string, { kit: string; providers: [plugin: string, flags?: string[]][]; broken: () => unknown; realModel?: true }> = {
   "ui@1": {
     kit: "src/contracts/ui.ts",
     providers: [["jade/tui"], ["jade/print", ["-p"]], ["jade/serve", ["--serve"]], ["jade/desktop", ["--desktop"]], ["jade/webui", ["--web"]]],
@@ -126,13 +126,93 @@ const KITS: Record<string, { kit: string; providers: [plugin: string, flags?: st
     // 坏文件也当成功
     broken: () => ({ maxBytes: 1, read: async () => ({ content: "" }), overview: async () => ({ pages: 2, preview: "contract page 1" }) }),
   },
+  "cost@1": {
+    kit: "plugins/cost/contract.ts",
+    providers: [["jade/cost"]],
+    // 单价按每千 token 算
+    broken: () => ({ price: () => undefined, costOf: (u: { inputTokens?: number; outputTokens?: number }, p: { input: number; output: number }) => ((u.inputTokens ?? 0) * p.input + (u.outputTokens ?? 0) * p.output) / 1000 }),
+  },
+  "modes@1": {
+    kit: "plugins/modes/contract.ts",
+    providers: [["jade/modes"]],
+    // 不认识的模式也收
+    broken: () => {
+      let m = "a";
+      return { current: () => m, list: () => [{ name: "a", description: "" }, { name: "b", description: "" }], set: (x: string) => void (m = x), cycle: () => (m = m === "a" ? "b" : "a"), subscribe: () => () => {} };
+    },
+  },
+  "settings@1": {
+    kit: "plugins/settings/contract.ts",
+    providers: [["jade/settings"]],
+    // 没有标题的面板也收
+    broken: () => ({ register: () => () => {}, list: () => [] }),
+  },
+  "approval@1": {
+    kit: "plugins/approval/contract.ts",
+    providers: [["jade/approval"]],
+    // 不存在的会话也放行
+    broken: () => {
+      let m = "ask";
+      return { mode: () => m, setMode: (x: string) => {
+        if (!["ask", "auto", "plan", "readonly", "yolo"].includes(x)) throw new Error("bad");
+        m = x;
+      }, allowRead: () => () => {}, allowWrite: () => () => {}, addApprover: () => () => {}, allows: () => true };
+    },
+  },
+  "undo@1": {
+    kit: "plugins/undo/contract.ts",
+    providers: [["jade/undo"]],
+    // track 吞掉 fn 的错误
+    broken: () => ({ track: async (_s: string, _l: string, fn: () => Promise<unknown>) => fn().catch(() => undefined) }),
+  },
+  "activity@1": {
+    kit: "plugins/activity/contract.ts",
+    providers: [["jade/activity"]],
+    broken: () => ({ summary: async () => ({ messages: { today: 1 }, turns: {}, interrupted: {}, tokens: {}, costs: {} }) }),
+  },
+  "trace@1": {
+    kit: "plugins/trace/contract.ts",
+    providers: [["jade/trace"]],
+    // 没有的步骤给个空的
+    broken: () => ({ steps: async () => ({ steps: [], more: false }), details: async () => ({}), subscribe: () => () => {} }),
+  },
+  "schedule@1": {
+    kit: "plugins/schedule/contract.ts",
+    providers: [["jade/schedule"]],
+    // 写错的 cron 不报错
+    broken: () => ({ list: async () => [], create: async () => ({}), edit: async () => undefined, preview: () => [], message: async () => "" }),
+  },
+  "frontend@1": {
+    kit: "src/contracts/frontend.ts",
+    providers: [["jade/tui"], ["jade/print", ["-p"]], ["jade/serve", ["--serve"]], ["jade/desktop", ["--desktop"]], ["jade/webui", ["--web"]]],
+    broken: () => ({ start: async () => 0 }),
+  },
+  "provider@1": {
+    kit: "src/contracts/provider.ts",
+    providers: [["jade/models"]],
+    realModel: true,
+    // 不管 signal
+    broken: () => ({ id: "x", complete: () => new Promise(() => {}) }),
+  },
+  "models@1": {
+    kit: "plugins/models/contract.ts",
+    providers: [["jade/models"]],
+    realModel: true,
+    broken: () => ({ current: () => ({ kind: "x", model: "m" }), complete: async () => ({}), list: async () => [] }),
+  },
+  "updates@1": {
+    kit: "plugins/update/contract.ts",
+    providers: [["jade/update"]],
+    // 不认识的渠道也去查
+    broken: () => ({ check: async () => ({}), install: async () => ({}), status: async () => ({ busy: false, logPath: "" }), log: async () => ({ lines: [], truncated: false }) }),
+  },
 };
 
-for (const [service, { kit: file, providers, broken }] of Object.entries(KITS)) {
+for (const [service, { kit: file, providers, broken, realModel }] of Object.entries(KITS)) {
   describe(`${service} (${file})`, () => {
     for (const [plugin, flags] of providers) {
       test(`${plugin} keeps the contract`, async () => {
-        const r = await conform(service, kit(file), flags ? { flags } : {});
+        const r = await conform(service, kit(file), { ...(flags ? { flags } : {}), ...(realModel ? { fakeModel: false } : {}) });
         expect(r.provider).toBe(plugin);
         expect(r.failure).toBeUndefined();
       }, 30_000);
@@ -143,23 +223,7 @@ for (const [service, { kit: file, providers, broken }] of Object.entries(KITS)) 
   });
 }
 
-/** 还没写检查的服务：写一个就从这里删掉一个，最后应当为空 */
-const PENDING = new Set<string>([
-  "activity@1",
-  "approval@1",
-  "cost@1",
-  "frontend@1",
-  "models@1",
-  "modes@1",
-  "provider@1",
-  "schedule@1",
-  "settings@1",
-  "trace@1",
-  "undo@1",
-  "updates@1",
-]);
-
-test("every service a bundled plugin provides has a contract check, or is listed as pending", () => {
+test("every service a bundled plugin provides has a contract check", () => {
   const plugins = path.join(ROOT, "plugins");
   const provided = new Set<string>();
   for (const d of readdirSync(plugins)) {
@@ -167,8 +231,5 @@ test("every service a bundled plugin provides has a contract check, or is listed
     if (!existsSync(m)) continue;
     for (const s of (JSON.parse(readFileSync(m, "utf8")) as { provides?: string[] }).provides ?? []) provided.add(s);
   }
-  const missing = [...provided].filter((s) => !KITS[s] && !PENDING.has(s)).sort();
-  expect(missing).toEqual([]);
-  // 写了检查的不再算待做
-  expect([...PENDING].filter((s) => KITS[s])).toEqual([]);
+  expect([...provided].filter((s) => !KITS[s]).sort()).toEqual([]);
 });
