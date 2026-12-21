@@ -45,7 +45,8 @@ let split = false;
 let wrap = false;
 
 type Got = { file?: TurnDiffFile; error?: string };
-/** 取过的 diff：会话\0轮\0文件 → 结果 */
+/** 取过的 diff：会话\0轮\0文件 → 结果（最多缓存 50 条，避免长时间使用占满内存） */
+const MAX_CACHE = 50;
 const cache = new Map<string, Promise<Got>>();
 
 function h<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, ...children: (Node | string | undefined | false)[]): HTMLElementTagNameMap[K] {
@@ -156,6 +157,7 @@ function renderChanges(root: HTMLElement, ctx: WebContext, raw: unknown): () => 
       (e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }),
     );
     cache.set(key, pending);
+    while (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value!);
     // 出错的不记着：下次再取
     void pending.then((g) => g.error && cache.delete(key));
   }

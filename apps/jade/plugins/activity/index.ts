@@ -18,7 +18,13 @@ export default definePlugin({
         const renderers = ctx.service<Renderers>("renderers@1");
         return activity(ctx.home, {
           cost: ctx.service<Cost>("cost@1"),
-          currentModel: () => models?.current()?.model ?? "",
+          currentModel: () => {
+            try {
+              return models?.current()?.model ?? "";
+            } catch {
+              return "";
+            }
+          },
           /** 渲染器说这种插件事件是用户说的话（as: "user"，例如旧版 jade/steer 的 said）：算人工消息 */
           userEvent: (type) => {
             try {

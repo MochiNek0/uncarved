@@ -490,7 +490,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   }
 
   // /model 换了配置、会话换了模型：状态栏跟着换（显示的是看着的会话用的模型）
-  const offModel = models?.subscribe?.(() => screen.status({ model: modelOf(current?.id)?.model ?? "(no model)" }));
+  const offModel = safely(() => models?.subscribe?.(() => screen.status({ model: modelOf(current?.id)?.model ?? "(no model)" })), undefined);
 
   // ---------- 用量（jade/cost） ----------
 

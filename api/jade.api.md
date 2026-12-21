@@ -1178,3 +1178,7 @@ export interface Withdraw {
   arm(session: string): boolean;
 }
 ```
+
+## plugins/*/contract
+
+每个导出默认函数 `(service: unknown) => Promise<void>`：`./plugins/activity/contract`、`./plugins/approval/contract`、`./plugins/commands/contract`、`./plugins/compact/contract`、`./plugins/completions/contract`、`./plugins/cost/contract`、`./plugins/fs/contract`、`./plugins/keys/contract`、`./plugins/models/contract`、`./plugins/modes/contract`、`./plugins/prompts/contract`、`./plugins/renderers/contract`、`./plugins/schedule/contract`、`./plugins/sessions/contract`、`./plugins/settings/contract`、`./plugins/shell/contract`、`./plugins/steer/contract`、`./plugins/tools/contract`、`./plugins/trace/contract`、`./plugins/undo/contract`、`./plugins/update/contract`、`./plugins/withdraw/contract`。

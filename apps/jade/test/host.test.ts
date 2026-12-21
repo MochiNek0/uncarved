@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { MemoryTrustStore } from "uncarved";
 import { FAULT_LIMIT, PluginError, PluginHost, pluginsCommand, ServiceUnavailable, StaleContext } from "../src/index.ts";
-import { Scope, wrap } from "../src/membrane.ts";
+import { Scope, serviceHandle, wrap } from "../src/membrane.ts";
 import { info, world } from "./helpers.ts";
 
 // 一个注册表服务：别的插件往里注册回调，它负责调用；调用方关闭时撤销它注册的东西
@@ -568,5 +568,29 @@ test("an optional service that throws while a plugin activates is withheld from 
   } finally {
     await host.close();
     delete (globalThis as { __withheld?: unknown }).__withheld;
+  }
+});
+
+test("wrap() passes a serviceHandle Proxy through untouched instead of stripping it to {}", () => {
+  const provider = { plugin: "prov", scope: new Scope("prov") };
+  const caller = { plugin: "call", scope: new Scope("call") };
+  const handle = serviceHandle<{ ping(): string }>("p@1", { ping: () => "pong" }, provider, caller, () => true);
+  const passed = wrap({ svc: handle }, caller) as { svc: { ping(): string } };
+  expect(passed.svc).toBe(handle);
+  expect(passed.svc.ping()).toBe("pong");
+  caller.scope.close();
+  provider.scope.close();
+});
+
+test("an optional per-caller service factory that throws during activation is also withheld", async () => {
+  const w = await world();
+  await w.plugin("bundled", { id: "t/fac", provides: ["acme.fac@1"] }, `export default { process(ctx) { ctx.provide("acme.fac@1", () => { throw new Error("factory boom"); }); } };`);
+  await w.plugin("bundled", { id: "t/use-fac", optional: ["acme.fac@1"], provides: ["u@1"] }, `export default { process(ctx) { ctx.service("acme.fac@1"); ctx.provide("u@1", {}); } };`);
+  const host = await w.start();
+  try {
+    expect(info(host, "t/use-fac").state).toBe("active");
+    expect(w.reports.some((m) => m.includes("t/use-fac runs without acme.fac@1"))).toBe(true);
+  } finally {
+    await host.close();
   }
 });

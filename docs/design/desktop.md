@@ -56,7 +56,8 @@
   "jade": "0.7.0",
   "cwd": "D:\\work\\proj", "home": "C:\\Users\\me\\.jade",
   "branch": "main",                    // 不在仓库里没有
-  "services": { "sessions": true, "steer": true, "withdraw": true, "completions": true, "undo": true, "modes": true }  // 可选服务有没有，外壳据此显示功能（steer 现在总是 true：工作中发的消息并进这一轮，宪法 4.4）
+  "services": { "sessions": true, "steer": true, "withdraw": true, "completions": true, "undo": true, "pluginCall": true, "pluginEvents": true },  // 可选能力有没有，外壳据此决定用哪些协议原语
+  "providers": { "models@1": "jade/models", "modes@1": "jade/modes", "cost@1": "jade/cost" }  // 服务名 → 当前活跃的提供者插件 id
 }
 ```
 
@@ -161,7 +162,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 | 方法 | 参数 | 结果 |
 |---|---|---|
-| `commands/list` | `{}` | `commands.list()` 加上前端自己的 `help`，全部列出；外壳显示成命令面板，自己有界面的（`app.ts` 的 `WINDOW_HAS`：`resume`、`clear`、`model`、`mode`、`copy`、`cost`，以及插件页通过 `page.commands` 声明替代的 `suggest`、`computer`、`search`、`plugins`、`schedule` 等）不列，打出来照样能用 |
+| `commands/list` | `{}` | `commands.list()` 加上前端自己的 `help`，全部列出；外壳显示成命令面板，自己有界面的（`app.ts` 的 `WINDOW_HAS`：`resume`、`clear`、`copy`，以及插件页/状态栏段通过 `page.commands` / `status.commands` 声明替代的 `model`、`mode`、`cost`、`suggest`、`computer`、`search`、`plugins`、`schedule` 等）不列，打出来照样能用 |
 | `completions/list` | `{}` | `[{ trigger, label, hint? }]` |
 | `completions/candidates` | `{ trigger, dir? }` | `string[]` |
 | `keys/list` | `{}` | `keys.list()`：外壳把能对上的组合键绑上 |
@@ -173,7 +174,9 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
-| `plugin/call` | `{ plugin, service, method, args? }` | `{ result? }` | 插件的浏览器一半调用自己提供的服务（[web.md](./web.md) 6.3）：经 `jade@1.call` 过膜调用，只允许前端插件（带 `client`、非项目层），只放行 `plugin` 自己提供且非项目层的服务，`shell@1`/`approval@1`/`frontend@1`/`ui@1`/`provider@1` 不放行；方法必须在 `plugin.json` 的 `exposes[service]` 白名单里，原型方法和 getter 不放行（不存在/不放行 `-32601`，插件服务抛错 1007，返回值要能 JSON 序列化）。`initialize` 的 `services.pluginCall`。定时任务页已改为 `jade/schedule` 的 `client` 经此调用 `schedule@1`，原 `schedule/*` 删去 |
+| `plugin/call` | `{ plugin, service, method, args? }` | `{ result? }` | 插件的浏览器一半调用自己提供的服务（[web.md](./web.md) 6.3）：经 `jade@1.call` 过膜调用，只允许前端插件（声明了 `frontend`、非项目层），只放行 `plugin` 自己提供且非项目层的服务，`shell@1`/`approval@1`/`frontend@1`/`ui@1`/`provider@1` 不放行；方法必须在 `plugin.json` 的 `exposes[service]` 白名单里，原型方法和 getter 不放行（不存在/不放行 `-32601`，插件服务抛错 1007，返回值要能 JSON 序列化）。`initialize` 的 `services.pluginCall`。定时任务页已改为 `jade/schedule` 的 `client` 经此调用 `schedule@1`，原 `schedule/*` 删去 |
+| `plugin/subscribe` | `{ plugin, service }` | `{}` | 订阅插件服务推送的事件（[decoupling.md](./decoupling.md) 4.2）：经 `jade@1.subscribe`，权限与 `plugin/call` 一致，方法固定为 `subscribe` 且须列在 `exposes[service]`；事件以 `plugin/event` 通知推送。`initialize` 的 `services.pluginEvents` |
+| `plugin/unsubscribe` | `{ plugin, service }` | `{}` | 取消 `plugin/subscribe` 建立的订阅 |
 
 模型和模式都是整个进程（工作区）共用的配置（`modes@1` 按进程记在 `approval@1` 上，通知不带 `session`）。
 
@@ -197,7 +200,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - `Checkpoint` 现在只存 after 的哈希，要再存 after 的内容（和 before 同样的存法），否则文件之后又被改过时这一轮的 diff 就不对了。磁盘多一倍，跟着会话日志一起清理（已有的 `keepSessionDays`）。
 - shell 命令改的文件：在 git 仓库里从两张快照算；不在仓库里时这一轮的 `changes` 只有写文件工具改的，卡片上注明"命令改的文件不在里面"（和 `/undo` 的 `SHELL_NOTE` 一致）。
 - 子 Agent 改的算在根会话的这一轮里（`Checkpoint.via`，同 `/undo`）。
-- 没有 `undo@1`（插件停用）时 `turn` 项不带 `changes`，`turn/diff` 回 `-32601`；写文件工具自己卡片里的 `diff` 块照样有。
+- 没有 `undo@1`（插件停用）时 `turn` 项不带 `changes`，`undo@1.turnDiff` 不可用（旧协议方法 `turn/diff` 始终回 `-32601`）；写文件工具自己卡片里的 `diff` 块照样有。
 
 ### 5.6 轨迹
 
@@ -223,7 +226,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `command/progress` | `{ session, text?: Text }` | 命令运行中的临时显示（`CommandContext.progress`） |
 | `session/phase` | `{ session, busy?: "Working" \| "Running" \| "Interrupting", since?: number, queued: string[] }` | 忙不忙、排着队等正在做的事做完再发的消息（并进这一轮的不在这里：它们已经是对话里的用户消息）。`since`：正在跑的这一轮从什么时候开始（毫秒时间戳，日志事件的时间）；刚提交、日志里还没有这一轮时不带，外壳从收到 busy 时算 |
 | `status` | `{ session, plugin, segment?: StatusSegment }` | 状态栏上插件的一段；没有就是去掉 |
-| `usage` | `{ session, context?, speed?, cache?, spent?: { input: number, output: number } }` | 状态栏的用量：最近上下文、输出速度、缓存命中率、本会话累计输入输出；没带的部分不变。恢复会话时从日志重算后先发一次 |
+| ~~`usage`~~ | `{ session, context?, speed?, cache?, spent?: { input: number, output: number } }` | （2026-12-21 删掉）状态栏用量迁入 `jade/cost`（`cost@1.usage` + `plugin/event`） |
 | `panel` | `{ session, plugin, text?: Text }` | 输入框上方插件的一块 |
 | `draft/set` · `draft/insert` · `draft/hint` | `{ session, text? }` | 插件改输入框（`withdraw`、`suggest`）。外壳改完后照常发 `draft/changed` |
 | `notify` | `{ session?, message, level }` | 没有 `session` 的显示在当前窗口 |
@@ -231,7 +234,11 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `job/add` · `job/update` · `job/remove` | `{ job, session, kind, title, status?, done?, tail?: Text }` | `UI.job`。只发输出的末尾（最多 4 KB），完整的用 `job/output` 取 |
 | ~~`model`~~ | — | （2026-12-21 删掉）原来在 `models.subscribe` 触发时发默认模型和每个打开的会话的模型，模型选择器和上下文用量看它。两者都搬进了插件（`jade/models` 的选择器经 `ctx.on("models@1")`，上下文上限由 `cost@1.usage` 的 `limit` 给），界面不再看它 |
 | ~~`trace`~~ | `{ session, steps: Step[] }` | 新的或变了的步骤（5.6），按 `id` 换掉或插入。2026-12-21 删掉：改由 `trace@1.subscribe` 经 `plugin/event` 推 |
-| `mode` | `{ mode }` | `modes.subscribe` 触发时发（整个进程共用，不带 `session`） |
+| ~~`mode`~~ | `{ mode }` | （2026-12-21 删掉）权限模式菜单迁入 `jade/modes`（`modes@1.state` + `plugin/event`） |
+| `plugin/event` | `{ plugin, service, data? }` | `plugin/subscribe` 订阅的插件服务主动推送的事件 |
+| `session/closed` | `{ session }` | 会话标签页由命令（如 `/exit`、`/quit`）关闭 |
+| `session/replaced` | `{ session, next, items }` | `/clear`、`/resume`、`/rewind` 等把当前标签页换成了另一个会话 |
+| `window/conceal` | `{ on: false }` | 截图结束后请外壳恢复窗口显示（配对 `window/conceal` 请求） |
 | `session/attention` | `{ session, waiting: boolean }` | 这个会话有对话框在等回答（`ui/select`、`ui/input` 发出、答完或撤回）。外壳据此在侧栏标"等你回答"，后台的标签页也能看到。子会话的问题算在顶层会话上 |
 | `copy` | `{ text }` | `UI.copy`：外壳写系统剪贴板。`copy` 立即返回 true |
 | `sessions/changed` | `{ session }` | 会话索引里这个会话变了（`sessions@1.subscribe`）：进了索引（第一条消息）、改了名、模型起了名。外壳过 100 ms 重新取一次 `workspaces/list`，开着的会话的标题跟着换 |

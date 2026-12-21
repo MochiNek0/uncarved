@@ -95,7 +95,7 @@ test("bundled plugins and webui do not import deprecated @uncarved/jade-api subp
   for (const e of await readdir(pluginsRoot, { recursive: true, withFileTypes: true })) {
     if (!e.isFile() || !e.name.endsWith(".ts")) continue;
     const file = path.join(e.parentPath, e.name);
-    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*(["'])(@uncarved\/jade-api\/(?:services|usage|diff))\1/g)) {
+    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*(["'])(@uncarved\/jade-api\/(?:services|usage|diff|frontend))\1/g)) {
       bad.push(`plugins/${path.relative(pluginsRoot, file)}: ${m[2]}`);
     }
   }
@@ -104,6 +104,19 @@ test("bundled plugins and webui do not import deprecated @uncarved/jade-api subp
     const file = path.join(e.parentPath, e.name);
     for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*(["'])(@uncarved\/jade-api\/(?:services|usage|diff|frontend))\1/g)) {
       bad.push(`webui/src/${path.relative(webuiRoot, file)}: ${m[2]}`);
+    }
+  }
+  expect(bad).toEqual([]);
+});
+
+test("the core imports nothing from bundled plugins", async () => {
+  const root = path.resolve(import.meta.dir, "../src");
+  const bad: string[] = [];
+  for (const e of await readdir(root, { recursive: true, withFileTypes: true })) {
+    if (!e.isFile() || !e.name.endsWith(".ts")) continue;
+    const file = path.join(e.parentPath, e.name);
+    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*(["'])((?:\.\.\/)+plugins\/[^"']*)\1/g)) {
+      bad.push(`src/${path.relative(root, file)}: ${m[2]}`);
     }
   }
   expect(bad).toEqual([]);

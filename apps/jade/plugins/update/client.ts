@@ -147,6 +147,9 @@ function renderPage(root: HTMLElement, ctx: WebContext): () => void {
     draw();
   };
 
+  let opSeq = 0;
+  let manualInstalling = false;
+
   const load = async () => {
     clearTimeout(poll);
     const mine = ++seq;
@@ -156,7 +159,7 @@ function renderPage(root: HTMLElement, ctx: WebContext): () => void {
       data = s;
       loadError = undefined;
       // 手动操作进行中时只更新数据，不改状态
-      if (status.kind === "idle" || status.kind === "installing") {
+      if (!manualInstalling && (status.kind === "idle" || status.kind === "installing")) {
         if (s.busy) {
           status = { kind: "installing" };
           poll = setTimeout(() => void load(), 3000);
@@ -171,40 +174,52 @@ function renderPage(root: HTMLElement, ctx: WebContext): () => void {
   };
 
   const check = async () => {
+    const mine = ++opSeq;
     set({ kind: "checking" });
     log = undefined;
     try {
       const r = await ctx.call<JadeUpdateCheck>("updates@1", "check");
-      if (disposed) return;
+      if (disposed || mine !== opSeq) return;
       set(r.latest ? { kind: "newer", latest: r.latest } : { kind: "current" });
       void load();
     } catch (e) {
-      if (!disposed) set({ kind: "failed", why: errMsg(e) });
+      if (!disposed && mine === opSeq) set({ kind: "failed", why: errMsg(e) });
     }
   };
 
   const install = async (latest: string) => {
     const m = msg(ctx.locale);
     if (data?.install === "dev") return set({ kind: "failed", why: m.dev, latest });
+    const mine = ++opSeq;
+    manualInstalling = true;
     set({ kind: "installing" });
     try {
       const r = await ctx.call<AutoUpdateResult>("updates@1", "install", [latest]);
-      if (disposed) return;
+      if (disposed || mine !== opSeq) return;
       if (r.status === "installed" || (r.status === "skipped" && r.why === "installed")) set({ kind: "installed", latest });
       else if (r.status === "failed") set({ kind: "failed", why: m.failedLog, latest, log: true });
       else set({ kind: "failed", why: r.why === "busy" ? m.busy : r.why === "unsupported" ? m.unsupportedInstall : m.failedRecently, latest });
     } catch (e) {
-      if (!disposed) set({ kind: "failed", why: errMsg(e), latest });
+      if (!disposed && mine === opSeq) set({ kind: "failed", why: errMsg(e), latest });
+    } finally {
+      if (mine === opSeq) manualInstalling = false;
     }
   };
 
-  // 只重启工作区时这一页会随工作区重连重新挂上，新的那份从 state() 读；桌面版窗口会重新加载
+  // 只重启工作区时这一页可能随工作区切换留着（浏览器多工作区），重置状态并重拉；桌面版窗口会重新加载
   const restart = async (latest: string) => {
+    const mine = ++opSeq;
     set({ kind: "restarting" });
     try {
-      if (!(await ctx.restart()) && !disposed) set({ kind: "installed", latest });
+      const ok = await ctx.restart();
+      if (disposed || mine !== opSeq) return;
+      if (!ok) set({ kind: "installed", latest });
+      else if (ctx.restarts === "workspace") {
+        set({ kind: "idle" });
+        void load();
+      }
     } catch (e) {
-      if (!disposed) set({ kind: "failed", why: errMsg(e), latest });
+      if (!disposed && mine === opSeq) set({ kind: "failed", why: errMsg(e), latest });
     }
   };
 
@@ -227,8 +242,11 @@ function renderPage(root: HTMLElement, ctx: WebContext): () => void {
       await ctx.call("updates@1", "configure", [key, value]);
       if (disposed) return;
       if (data) data = { ...data, [key]: value };
-      // 换了通道：上次检查时间是那个通道的，查到的新版本也不算了
-      if (key === "channel") status = { kind: "idle" };
+      // 换了通道：上次检查时间是那个通道的，查到的新版本也不算了（并作废进行中的 check）
+      if (key === "channel") {
+        ++opSeq;
+        status = { kind: "idle" };
+      }
       draw();
       if (key === "channel") void load();
     } catch (e) {

@@ -53,13 +53,15 @@ export default async function checkCommands(commands: Commands): Promise<void> {
     const under = commands.register({ name: "contract-check-a", description: "fallback", run }, { fallback: true });
     revokes.push(under);
     assert.equal(commands.get("contract-check-a")?.command.description, "first", "a fallback does not take over a command of its layer");
-    const fb = commands.register({ name: "contract-check-c", description: "fallback first", run }, { fallback: true });
+    const fb = commands.register({ name: "contract-check-c", description: "fallback first", prefix: "¤", run }, { fallback: true });
     revokes.push(fb);
-    const over = commands.register({ name: "contract-check-c", description: "plain later", run });
+    const over = commands.register({ name: "contract-check-c", description: "plain later", prefix: "¤", run });
     revokes.push(over);
     assert.equal(commands.get("contract-check-c")?.command.description, "plain later", "a plain command registered later goes over a fallback");
+    assert.equal(commands.byPrefix("¤")?.command.description, "plain later", "a plain command's prefix goes over a fallback's prefix");
     over();
     assert.equal(commands.get("contract-check-c")?.command.description, "fallback first", "the fallback takes over when the plain command is revoked");
+    assert.equal(commands.byPrefix("¤")?.command.description, "fallback first", "the fallback's prefix takes over when the plain command is revoked");
     fb();
 
     // 撤销：get、byPrefix、list 都不再有它

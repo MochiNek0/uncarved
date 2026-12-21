@@ -82,12 +82,19 @@ test("every listed method is answered, and names outside the list (including the
   expect(await d.exited).toBe(0);
 }, 60_000);
 
-test("jade/desktop asks the shell only the listed requests", async () => {
+test("jade/desktop asks the shell only the listed requests and sends only the listed notifications", async () => {
   const dir = path.join(import.meta.dir, "../plugins/desktop");
   const asked = new Set<string>();
+  const sent = new Set<string>();
   for (const f of await readdir(dir)) {
     if (!f.endsWith(".ts")) continue;
-    for (const m of (await readFile(path.join(dir, f), "utf8")).matchAll(/\.request\(\s*"([^"]+)"/g)) asked.add(m[1]!);
+    const text = await readFile(path.join(dir, f), "utf8");
+    for (const m of text.matchAll(/\.request\(\s*"([^"]+)"/g)) asked.add(m[1]!);
+    for (const m of text.matchAll(/(?:^|[^\w])(?:this\.#|\.)?notify\(\s*"([^"]+)"/gm)) sent.add(m[1]!);
   }
   expect([...asked].sort()).toEqual([...JADE_REQUESTS].sort());
+  const allowed = new Set<string>(NOTIFICATIONS);
+  // 部分通知按前缀模板发送（如 item/${change}、draft/${kind}、job/${kind}）；所有字面量调用必须在冻结表里
+  expect([...sent].filter((n) => !allowed.has(n))).toEqual([]);
+  expect(sent.size).toBeGreaterThan(0);
 });

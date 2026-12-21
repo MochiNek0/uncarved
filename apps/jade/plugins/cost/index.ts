@@ -56,7 +56,9 @@ function publish(b: Board, session: string, info: SessionUsage): void {
   if (!Object.keys(info).length) return;
   const prev = b.usage.get(session);
   b.usage.delete(session);
-  b.usage.set(session, { ...prev, ...info });
+  const merged: SessionUsage = { ...prev, ...info };
+  if ("limit" in info && !info.limit) delete merged.limit;
+  b.usage.set(session, merged);
   while (b.usage.size > MAX_SESSIONS) b.usage.delete(b.usage.keys().next().value!);
   const event = { session, ...info };
   for (const fn of [...b.listeners]) {
@@ -271,6 +273,8 @@ function meter(ctx: SessionContext): void {
   let restored = false;
   /** 上次记进 derived 之后又有了用量 */
   let dirty = false;
+  /** 一轮已经结束、下一轮还没开始：这时到的子 Agent 用量马上记进 derived，不等下一轮 */
+  let between = false;
   /** 正在从日志文件重算：这期间来的事件先收着，算完再接上 */
   let replaying: LogEvent[] | undefined;
   const count = (e: LogEvent) => {
@@ -298,6 +302,7 @@ function meter(ctx: SessionContext): void {
     void ctx.session
       .history()
       .then((events) => {
+        if (ctx.signal.aborted) return;
         const info = m.replay(events);
         const last = events.at(-1)?.seq ?? -1;
         const early = replaying ?? [];
@@ -307,6 +312,7 @@ function meter(ctx: SessionContext): void {
         for (const e of early) if (e.seq > last) count(e);
       })
       .catch(() => {
+        if (ctx.signal.aborted) return;
         const early = replaying ?? [];
         replaying = undefined;
         for (const e of early) count(e);
@@ -333,14 +339,28 @@ function meter(ctx: SessionContext): void {
     kind: "observe",
     point: "event",
     fn: async (e, hook) => {
-      if (e.type !== "turn.ended" || !dirty) return;
-      dirty = false;
-      await hook.record(METER_KEY, m.snapshot());
+      if (e.type === "input.received" || e.type === "model.requested") {
+        between = false;
+        return;
+      }
+      if (e.type === "turn.ended") {
+        between = true;
+        if (!dirty) return;
+        dirty = false;
+        await hook.record(METER_KEY, m.snapshot());
+      } else if (between && dirty && (e.type === "model.responded" || e.origin.by === "plugin")) {
+        dirty = false;
+        await hook.record(METER_KEY, m.snapshot());
+      }
     },
   });
-  // 模型换了：上下文窗口跟着变
+  // 模型换了：上下文窗口跟着变（带上已有的 context 供终端状态栏同步更新，未知窗口发 0 清掉旧值）
   const off = models()?.subscribe?.(() => {
-    if (b.usage.has(id)) publish(b, id, limit());
+    const prev = b.usage.get(id);
+    if (!prev) return;
+    const next = limit().limit;
+    if (next === prev.limit) return;
+    publish(b, id, { ...(prev.context !== undefined ? { context: prev.context } : {}), limit: next ?? 0 });
   });
   if (off) ctx.signal.addEventListener("abort", off, { once: true });
 }

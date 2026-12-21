@@ -37,14 +37,24 @@ const activeIds = (host: PluginHost) => new Set(host.status().flatMap((p) => (p.
 interface Run {
   first: "ended" | "aborted" | "stuck";
   second: "ended" | "aborted" | "stuck";
+  /** 关会话是否按时结束（session.end 故障在关会话时触发） */
+  closed: boolean;
   /** 干净的一轮之后还在、这次不在了的插件 */
   lost: string[];
   reports: string[];
 }
 
 /** 跑一个场景：注入（或者装上故障插件），发一条；去掉注入，再发一条 */
-async function scenario(opts: { inject?: HostOptions["inject"]; plugins?: NonNullable<Parameters<typeof scripted>[1]>["plugins"]; on: { value: boolean } }, baseline: Set<string>): Promise<Run> {
-  const { host, cwd, reports } = await scripted(SCRIPT, { ...(opts.inject ? { inject: opts.inject } : {}), ...(opts.plugins ? { plugins: opts.plugins } : {}) });
+async function scenario(
+  opts: {
+    inject?: HostOptions["inject"];
+    plugins?: NonNullable<Parameters<typeof scripted>[1]>["plugins"];
+    on: { value: boolean };
+    script?: typeof SCRIPT;
+  },
+  baseline: Set<string>,
+): Promise<Run> {
+  const { host, cwd, reports } = await scripted(opts.script ?? SCRIPT, { ...(opts.inject ? { inject: opts.inject } : {}), ...(opts.plugins ? { plugins: opts.plugins } : {}) });
   const uninstall = host.installProcessHandlers();
   try {
     await writeFile(path.join(cwd, "a.txt"), "hello\n");
@@ -57,7 +67,7 @@ async function scenario(opts: { inject?: HostOptions["inject"]; plugins?: NonNul
     s ??= await host.sessions.open();
     const second = await settle(s, "read it again");
     const now = activeIds(host);
-    return { first, second, lost: [...baseline].filter((id) => !now.has(id)).sort(), reports };
+    return { first, second, closed: true, lost: [...baseline].filter((id) => !now.has(id)).sort(), reports };
   } finally {
     opts.on.value = false;
     uninstall();
@@ -68,7 +78,6 @@ async function scenario(opts: { inject?: HostOptions["inject"]; plugins?: NonNul
 /** 干净地跑一轮：经过的服务方法（提供者、调用方、是不是异步的）和之后在运行的插件 */
 async function discover() {
   const calls = new Map<string, { service: string; method: string; provider: string; callers: Set<string>; async: boolean }>();
-  const on = { value: true };
   const { host, cwd } = await scripted(SCRIPT, {
     inject: (c) => (run) => {
       const r = run();
@@ -84,7 +93,6 @@ async function discover() {
     await writeFile(path.join(cwd, "a.txt"), "hello\n");
     const s = await host.sessions.open();
     expect(await settle(s, "read it")).toBe("ended");
-    on.value = false;
     return { calls: [...calls.values()].sort((a, b) => `${a.service}.${a.method}`.localeCompare(`${b.service}.${b.method}`)), baseline: activeIds(host) };
   } finally {
     await host.close();
@@ -106,17 +114,23 @@ describe("fault injection: a service method that throws or hangs", () => {
       if (fault === "hang" && !c.async) continue;
       test(`${c.service}.${c.method} ${fault === "throw" ? "throws" : "never settles"}`, async () => {
         const on = { value: true };
+        let fired = 0;
         const inject: HostOptions["inject"] = (call) =>
           on.value && call.service === c.service && call.method === c.method
             ? fault === "throw"
               ? () => {
+                  fired++;
                   throw new Error(`fault injected into ${c.service}.${c.method}`);
                 }
-              : () => new Promise(() => {})
+              : () => {
+                  fired++;
+                  return new Promise(() => {});
+                }
             : undefined;
         const r = await scenario({ inject, on }, found.baseline);
+        expect(fired).toBeGreaterThan(0);
         expect(r.first).not.toBe("stuck");
-        expect(r.second).not.toBe("stuck");
+        expect(r.second).toBe("ended");
         expect(r.reports.filter((m) => m.includes("not attributable"))).toEqual([]);
         // 受影响的只有这次调用的双方
         const parties = new Set([c.provider, ...c.callers]);
@@ -145,25 +159,35 @@ describe("fault injection: a plugin's hook that throws or times out", () => {
     for (const fault of ["throw", "hang"] as const) {
       test(`${h.point} (${h.kind}) ${fault === "throw" ? "throws" : "times out"}`, async () => {
         const on = { value: true };
-        const g = globalThis as { __jadeFaultOn?: { value: boolean } };
+        const fired = { count: 0 };
+        const g = globalThis as { __jadeFaultOn?: { value: boolean }; __jadeFaultFired?: { count: number } };
         g.__jadeFaultOn = on;
+        g.__jadeFaultFired = fired;
         // 挂住的 hook 不理会 signal：只能靠内核的超时
         const body = fault === "throw" ? `throw new Error("fault injected into ${h.point}")` : "await new Promise(() => {})";
         const code = `export default { session(ctx) {
           ctx.kernel.hook({ kind: ${JSON.stringify(h.kind)}, point: ${JSON.stringify(h.point)}, timeoutMs: 300, async fn() {
-            if (globalThis.__jadeFaultOn?.value) { ${body} }
+            if (globalThis.__jadeFaultOn?.value) { globalThis.__jadeFaultFired.count++; ${body} }
             ${h.ok}
           } });
         } };`;
         try {
-          const r = await scenario({ plugins: { faulty: { manifest: { id: "test/faulty" }, code } }, on }, found.baseline);
+          // 顶层会话离开时只 detach，不会触发 session.end；子会话（jade/task）结束时才走 Runtime.close() 触发 session.end
+          const childScript =
+            h.point === "session.end"
+              ? [use(["u1", "task", { description: "sub", prompt: "say hi" }]), say("sub done"), say("done"), ...SCRIPT]
+              : undefined;
+          const r = await scenario({ plugins: { faulty: { manifest: { id: "test/faulty" }, code } }, on, ...(childScript ? { script: childScript } : {}) }, found.baseline);
+          expect(fired.count).toBeGreaterThan(0);
+          expect(r.closed).toBe(true);
           expect(r.first).not.toBe("stuck");
-          expect(r.second).not.toBe("stuck");
+          expect(r.second).toBe("ended");
           expect(r.reports.filter((m) => m.includes("not attributable"))).toEqual([]);
           // 自带的插件一个都不受影响
           expect(r.lost).toEqual([]);
         } finally {
           delete g.__jadeFaultOn;
+          delete g.__jadeFaultFired;
         }
       }, 30_000);
     }

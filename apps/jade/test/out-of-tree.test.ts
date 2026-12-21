@@ -45,7 +45,8 @@ test.skipIf(!ROOT)("plugins built outside the repo from the packed packages repl
   await d.turnEnded(s);
   const tool = d.items(s).find((i) => i.kind === "tool" && i.name === "todo_write");
   expect(tool).toMatchObject({ state: "done" });
-  expect(JSON.stringify(tool.card ?? tool.call)).toContain("write it");
+  expect(tool.card).toBeDefined();
+  expect(JSON.stringify(tool.card)).toContain("write it");
 
   d.end();
   expect(await d.exited).toBe(0);

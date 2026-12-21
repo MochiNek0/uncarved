@@ -23,7 +23,7 @@ import type { Children } from "./children.ts";
 import { isMethod, type Method, type Notification } from "./protocol.ts";
 import type { DesktopUI } from "./ui.ts";
 
-/** 2：模型、权限模式、插件、更新、定时任务的请求搬进各插件（走 plugin/call），旧外壳（<= 0.1.8）握手时就提示更新 */
+/** 3：协议冻住，模型/模式/用量/更新/方块图/轨迹/diff 审阅全部迁入插件（走 plugin/call 与 plugin/event） */
 export const PROTOCOL = 3;
 
 /** 错误码（desktop.md 第 8 节） */
@@ -631,7 +631,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
   };
 
   /** plugin/subscribe 订的事件："插件\0服务" → 取消订阅 */
-  const pluginSubs = new Map<string, { off?: () => void; cancelled?: boolean }>();
+  const pluginSubs = new Map<string, { off?: () => void; cancelled?: boolean; ready?: Promise<void> }>();
 
   async function handle(method: Method, p: Record<string, unknown>, _signal: AbortSignal): Promise<unknown> {
     switch (method) {
@@ -877,32 +877,46 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const plugin = str(p, "plugin");
         const service = str(p, "service");
         const key = `${plugin}\0${service}`;
-        if (pluginSubs.has(key)) return {};
-        const pending: { off?: () => void; cancelled?: boolean } = {};
-        pluginSubs.set(key, pending);
-        try {
-          const off = await services.jade.subscribe(plugin, service, (data) => {
-            let payload: Record<string, unknown> = { plugin, service };
-            if (data !== undefined) {
-              try {
-                JSON.stringify(data);
-                payload = { ...payload, data };
-              } catch {
-                // 送不过去的数据只说"有事件"，浏览器一半自己再来取
-              }
-            }
-            notify("plugin/event", payload);
-          });
-          if (pending.cancelled) off();
-          else pending.off = off;
+        const existing = pluginSubs.get(key);
+        if (existing) {
+          if (existing.ready) await existing.ready;
           return {};
-        } catch (e) {
-          pluginSubs.delete(key);
-          const causeName = e instanceof Error && e.cause instanceof Error ? e.cause.name : undefined;
-          const errName = e instanceof Error ? e.name : undefined;
-          const code = errName === "ServiceUnavailable" || errName === "PluginCallNotFound" || causeName === "PluginCallNotFound" ? NOT_FOUND : PLUGIN_FAILED;
-          throw new RpcFailure(code, reason(e));
         }
+        const pending: { off?: () => void; cancelled?: boolean; ready?: Promise<void> } = {};
+        const ready = (async () => {
+          try {
+            const off = await services.jade!.subscribe!(plugin, service, (data) => {
+              if (pending.cancelled) return;
+              let payload: Record<string, unknown> = { plugin, service };
+              if (data !== undefined) {
+                try {
+                  JSON.stringify(data);
+                  payload = { ...payload, data };
+                } catch {
+                  // 送不过去的数据只说"有事件"，浏览器一半自己再来取
+                }
+              }
+              notify("plugin/event", payload);
+            });
+            if (pending.cancelled) {
+              try {
+                off();
+              } catch {}
+            } else pending.off = off;
+          } catch (e) {
+            if (pluginSubs.get(key) === pending) pluginSubs.delete(key);
+            const causeName = e instanceof Error && e.cause instanceof Error ? e.cause.name : undefined;
+            const errName = e instanceof Error ? e.name : undefined;
+            const code = errName === "ServiceUnavailable" || errName === "PluginCallNotFound" || causeName === "PluginCallNotFound" ? NOT_FOUND : PLUGIN_FAILED;
+            throw new RpcFailure(code, reason(e));
+          } finally {
+            pending.ready = undefined;
+          }
+        })();
+        pending.ready = ready;
+        pluginSubs.set(key, pending);
+        await ready;
+        return {};
       }
       case "plugin/unsubscribe": {
         const key = `${str(p, "plugin")}\0${str(p, "service")}`;
@@ -910,7 +924,9 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         pluginSubs.delete(key);
         if (sub) {
           sub.cancelled = true;
-          sub.off?.();
+          try {
+            sub.off?.();
+          } catch {}
         }
         return {};
       }
@@ -944,10 +960,14 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     while (!interrupted && pending.size > 0) await Promise.allSettled([...pending]);
     rpc.close(new Error("the desktop app closed the connection"));
     ui.detach();
-    offIndex?.();
+    try {
+      offIndex?.();
+    } catch {}
     for (const sub of pluginSubs.values()) {
       sub.cancelled = true;
-      sub.off?.();
+      try {
+        sub.off?.();
+      } catch {}
     }
     pluginSubs.clear();
     children.onOpen = children.onClose = undefined;

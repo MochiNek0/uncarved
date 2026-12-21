@@ -62,7 +62,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 ### 4.1 约定归提供者，jade-api 只放核心
 
 - jade-api 只保留：`definePlugin`、`ctx`、膜、核心自己消费的约定（jade.md 3.4）、RPC。
-- 其他约定都搬到提供者插件的 `types.ts`，版本跟着插件走，包括 `ui@1`、`commands@1`、插槽类型、`frontend.ts` 的辅助函数。第三方通过 `@uncarved/jade/plugins/<name>/types` 拿到同一份。
+- 其他插件间的约定都搬到提供者插件的 `types.ts`，版本跟着插件走（`commands@1`、`models@1`、`cost@1`、`undo@1` 等，以及 `frontend.ts` 的输入处理搬进 `jade/commands`）；`ui@1`、`frontend@1` 是核心自己消费的约定（jade.md 3.4），连同插槽契约 `@uncarved/jade-api/web` 留在 jade-api。第三方通过 `@uncarved/jade/plugins/<name>/types` 拿到插件约定。
 - 新增可选方法不再给整个包升版本：调用方按方法检测，靠 `exposes` 和 `svc.method?.()`。
 - 真正不兼容的改动开 `xxx@2`，和 `@1` 并存一个版本周期后再删掉 `@1`。
 
@@ -76,7 +76,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 - webui 的模型选择器、模式切换、状态栏段、设置分组，全部改成插件的 client 通过插槽提供；`app.ts` 只剩布局、连接管理和插槽宿主。
 - 前端只按 `initialize` 报告的 `providers` 调用插件，不猜内置插件的 id；没有提供者就把入口藏起来。第一步已在 `feat/webui` 完成（去掉 `DEFAULT_PROVIDERS`）。
 - 对话里的卡片继续由 `renderers@1` 决定，新工具不改前端也能显示。
-- 冻结 `jade-api/web` 之前，每类插槽都要至少有一个真实用户。
+- 冻结 `jade-api/web` 之前，已投入使用的插槽都要至少有一个真实用户；尚未验证的 6 类插槽（`sidebar`、`toolbar`、`block`、`messageAction`、`theme`、`strings`）在 2.0.0 中继续保留 `@experimental` 标记。
 
 进度（2026-12-21）：
 
@@ -126,7 +126,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 2026-12-21 定下：**整个设计做完之后统一发一次大版本**（每个包都升主版本，协议升到 3），中途不发版。所以不兼容的改动不用再留过渡期，前面写的"下次发版升 minor"都并进这次大版本。剩下的顺序：
 
 4. **4.2 收口**：方块图（`activity`）、`turn/diff`、轨迹（`session/trace`、`trace/details`）变成插件（三项都已做）的服务和插槽；加一条测试锁住协议的方法列表；清点 `webui/src/app.ts` 里还剩的功能。
-5. **4.1**：插件之间的约定（`ui@1`、`commands@1`、`frontend.ts` 的辅助函数等）搬到提供者插件的 `types.ts`，直接从 jade-api 删掉，不留废弃的别名；同时给这些服务写第 5 节的约定一致性测试。
+5. **4.1**：插件之间的约定（`commands@1`、`frontend.ts` 的输入处理等）搬到提供者插件，直接从 jade-api 删掉旧子路径（`ui@1`、`frontend@1` 属核心契约留在 jade-api）；同时给全部 25 个服务写第 5 节的约定一致性测试。
 6. **第 5 节的故障注入测试。**（已做，2026-12-21）
 7. **发大版本的准备**（前两项已做，2026-12-21：`@uncarved/jade` 去掉了 `.` 入口，只剩 `./plugins/*/types`、`./plugins/*/contract`、`./contracts/*`；`@uncarved/jade-api` 2.0.0，核心只接受 `api: "^2"` 的插件；`@uncarved/jade` 0.10.0；桌面协议 3；没改动的包不升）：剩下：用户发布之后，树外验收改用 npm 上的包。
 

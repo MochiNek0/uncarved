@@ -313,22 +313,33 @@ function renderTrace(root: HTMLElement, ctx: WebContext): () => void {
     box.append(inspector);
   };
 
-  /** 选中一步，取它完整的输入、输出（取过的不再取） */
-  const select = (id: string | undefined) => {
-    t.selected = id;
-    drawList();
-    drawInspector();
-    if (id === undefined || t.details[id]) return;
+  /** 拉取某一步的完整输入、输出（出错的结果不永久缓存；运行中步骤完成后会失效重取） */
+  const detailSeq = new Map<string, number>();
+  const fetchDetails = (id: string) => {
+    const seq = (detailSeq.get(id) ?? 0) + 1;
+    detailSeq.set(id, seq);
     ctx.call<StepDetails>("trace@1", "details", [session, id]).then(
       (d) => {
+        if (detailSeq.get(id) !== seq) return;
         t.details[id] = d;
         if (!disposed && t.selected === id) drawInspector();
       },
       (e: unknown) => {
+        if (detailSeq.get(id) !== seq) return;
         t.details[id] = { error: e instanceof Error ? e.message : String(e) };
         if (!disposed && t.selected === id) drawInspector();
       },
     );
+  };
+
+  /** 选中一步，取它完整的输入、输出（成功的缓存起来，出错的重选时再试） */
+  const select = (id: string | undefined) => {
+    t.selected = id;
+    if (id !== undefined && t.details[id] && "error" in t.details[id]!) delete t.details[id];
+    drawList();
+    drawInspector();
+    if (id === undefined || t.details[id]) return;
+    fetchDetails(id);
   };
 
   const onKey = (e: KeyboardEvent) => {
@@ -365,34 +376,53 @@ function renderTrace(root: HTMLElement, ctx: WebContext): () => void {
   }, 1000);
 
   // 先订阅再取：回复之前到的步骤也落得进来，回复里已经有更新版本的步骤不覆盖
+  let loadSeq = 0;
+  const loadSteps = () => {
+    const mine = ++loadSeq;
+    ctx.call<{ steps: Step[]; more: boolean }>("trace@1", "steps", [session]).then(
+      (r) => {
+        if (disposed || mine !== loadSeq) return;
+        const known = new Set(t.steps.map((x) => x.id));
+        putSteps(
+          t,
+          r.steps.filter((x) => !known.has(x.id)),
+        );
+        t.more ||= r.more;
+        error = undefined;
+        loaded = true;
+        changed();
+      },
+      (e: unknown) => {
+        if (disposed || mine !== loadSeq) return;
+        error = e instanceof Error ? e.message : String(e);
+        changed();
+      },
+    );
+  };
   const off = ctx.on<TraceUpdate>("trace@1", (u) => {
     if (!u || u.session !== session) return;
+    const prev = new Map(t.steps.map((x) => [x.id, x]));
     putSteps(t, u.steps);
+    for (const s of u.steps) {
+      const old = prev.get(s.id);
+      if (old && (old.state !== s.state || old.end !== s.end) && t.details[s.id]) {
+        delete t.details[s.id];
+        if (t.selected === s.id) fetchDetails(s.id);
+      }
+    }
     changed();
   });
-  ctx.call<{ steps: Step[]; more: boolean }>("trace@1", "steps", [session]).then(
-    (r) => {
-      const known = new Set(t.steps.map((x) => x.id));
-      putSteps(
-        t,
-        r.steps.filter((x) => !known.has(x.id)),
-      );
-      t.more ||= r.more;
-      loaded = true;
-      changed();
-    },
-    (e: unknown) => {
-      error = e instanceof Error ? e.message : String(e);
-      changed();
-    },
-  );
+  loadSteps();
 
-  // 换了语言时重画
+  // 换了语言时重画；工作区重启/重连时重新调 trace@1.steps 让新进程继续推送
   let lastLocale = ctx.locale;
   const unsub = ctx.subscribe(() => {
-    if (ctx.locale === lastLocale) return;
-    lastLocale = ctx.locale;
-    changed();
+    if (ctx.locale !== lastLocale) {
+      lastLocale = ctx.locale;
+      changed();
+    } else {
+      loadSteps();
+    }
   });
 
   drawBar();

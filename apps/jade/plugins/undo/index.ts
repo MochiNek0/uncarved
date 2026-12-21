@@ -79,6 +79,9 @@ function closeTurn(root: string): Promise<void> | undefined {
     .then((r) => r?.snapshots.close(r.toolUseId))
     .catch(() => {
       // 补拍不了：撤销时退回到和工作区现在的样子比
+    })
+    .finally(() => {
+      if (closing.get(root) === done) closing.delete(root);
     });
   closing.set(root, done);
   // 打包不用等：和其他操作排在同一个队里，/undo 自然排在它后面
@@ -215,19 +218,42 @@ export default definePlugin({
         if (!history) throw new Error("this jade cannot read session logs (jade@1.history)");
         const calls = turnCalls(await history(String(session)), String(turn));
         if (!calls) throw new Error(`no turn ${turn} in session ${session}`);
-        const changes = calls.length ? (await service.changes!(session, calls)).files.filter((f) => only === undefined || f.path === only) : [];
-        if (changes.length === 0) throw new Error(only === undefined ? `turn ${turn} changed no files` : `turn ${turn} did not change ${only}`);
+        const { files: rawFiles } = calls.length ? await turnFiles(session, calls) : { files: new Map() };
+        const matched: { shown: string; entry: (typeof rawFiles extends Map<string, infer V> ? V : never) }[] = [];
+        for (const entry of rawFiles.values()) {
+          const shown = shownName(entry.full);
+          if (path.isAbsolute(shown)) continue;
+          if (only !== undefined && shown !== only) continue;
+          matched.push({ shown, entry });
+        }
+        matched.sort((a, b) => a.shown.localeCompare(b.shown));
         const files: TurnDiffFile[] = [];
-        for (const f of changes) {
-          const d = await service.diff!(session, calls, f.path);
-          if (!d) continue;
-          if (d.before?.includes("\0") || d.after?.includes("\0")) {
-            files.push({ ...f, binary: true });
+        for (const { shown, entry } of matched) {
+          if (entry.counted?.binary) {
+            files.push({ path: shown, status: entry.counted.status, added: entry.counted.added, removed: entry.counted.removed, binary: true });
             continue;
           }
-          const { patch } = service.patch!(d.before ?? "", d.after ?? "", Infinity);
-          files.push(patch.length > MAX_PATCH ? { ...f, tooLarge: true } : { ...f, patch });
+          const [before, after] = [await entry.before(), await entry.after()];
+          if (after === undefined) continue;
+          if (before === after) {
+            if (entry.counted) files.push({ path: shown, status: entry.counted.status, added: entry.counted.added, removed: entry.counted.removed, patch: "" });
+            continue;
+          }
+          const meta: FileChange = entry.counted
+            ? { path: shown, status: entry.counted.status, added: entry.counted.added, removed: entry.counted.removed }
+            : (() => {
+                const binary = before?.includes("\0") || after?.includes("\0");
+                const { added, removed } = binary ? { added: 0, removed: 0 } : diffStats(diffLines(before ?? "", after ?? ""));
+                return { path: shown, status: before === null ? "added" : after === null ? "deleted" : "modified", added, removed };
+              })();
+          if (before?.includes("\0") || after?.includes("\0")) {
+            files.push({ ...meta, binary: true });
+            continue;
+          }
+          const { patch } = service.patch!(before ?? "", after ?? "", Infinity);
+          files.push(patch.length > MAX_PATCH ? { ...meta, tooLarge: true } : { ...meta, patch });
         }
+        if (files.length === 0) throw new Error(only === undefined ? `turn ${turn} changed no files` : `turn ${turn} did not change ${only}`);
         return { files };
       },
       async changes(session, toolUseIds) {

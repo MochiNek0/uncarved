@@ -5,6 +5,7 @@
 // 费用在取的时候按那个半小时开头的单价算，单价改了也跟着变（峰谷价按半小时切，整点、半点的分界都对得上）。
 // 用别的日志存储（store@1）时这个目录是空的，方块图也是空的。
 
+import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -314,7 +315,7 @@ export async function activity(home: string, options: ActivityOptions = {}): Pro
   if (changed) {
     try {
       await mkdir(path.dirname(cacheFile), { recursive: true });
-      const tmp = `${cacheFile}.${process.pid}.tmp`;
+      const tmp = `${cacheFile}.${process.pid}.${randomUUID()}.tmp`;
       await writeFile(tmp, JSON.stringify({ version: VERSION, logs: next }));
       await rename(tmp, cacheFile);
     } catch {

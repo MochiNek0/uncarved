@@ -70,16 +70,17 @@ export default definePlugin({
           }
           let entry: CommandEntry = { command, plugin: caller.plugin };
           let prefix = command.prefix;
+          const item: StackedCommand = { entry, layer: caller.layer, ...(fallback ? { fallback } : {}) };
           const owner =
-            prefix === undefined ? undefined : caller.layer === "project" ? activePrefix(prefix) : prefixes.get(prefix)?.find((p) => LAYER_RANK[p.item.layer] === LAYER_RANK[caller.layer]);
+            prefix === undefined ? undefined : caller.layer === "project" ? activePrefix(prefix) : prefixes.get(prefix)?.find((p) => rank(p.item) === rank(item));
           if (prefix !== undefined && owner !== undefined) {
-            // 简写被同层占了（project 层：被任何一层占了）：命令照常注册，只是没有简写
+            // 简写被同层同优先级占了（project 层：被任何一层占了）：命令照常注册，只是没有简写
             ctx.report(`the ${prefix} shortcut for /${command.name} from ${caller.plugin} was skipped: /${owner.key} already uses it`);
             const { prefix: _, prefixHint: __, ...rest } = command;
             entry = { command: rest as typeof command, plugin: caller.plugin };
+            item.entry = entry;
             prefix = undefined;
           }
-          const item: StackedCommand = { entry, layer: caller.layer, ...(fallback ? { fallback } : {}) };
           let stack = registry.get(key);
           if (!stack) registry.set(key, (stack = []));
           insertByLayer(stack, item);
@@ -89,7 +90,7 @@ export default definePlugin({
             if (!pStack) prefixes.set(prefix, (pStack = []));
             pItem = { key, item };
             pStack.push(pItem);
-            pStack.sort((a, b) => LAYER_RANK[a.item.layer] - LAYER_RANK[b.item.layer]);
+            pStack.sort((a, b) => rank(a.item) - rank(b.item));
           }
           const revoke = () => {
             const s = registry.get(key);
@@ -122,7 +123,7 @@ export default definePlugin({
               },
               {
                 ...Object.getOwnPropertyDescriptors(setup),
-                withdraw: { get: () => ctx.service<Withdraw>("withdraw@1"), enumerable: true },
+                withdraw: { get: () => (caller.layer === "project" ? undefined : ctx.service<Withdraw>("withdraw@1")), enumerable: true },
               },
             ) as ConstructorParameters<typeof InputController>[0],
           ),

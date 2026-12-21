@@ -152,6 +152,8 @@ export class PluginHost {
   readonly #perCaller = new WeakMap<Scope, Map<string, object>>();
   /** Caller → 它背后的 Owner（核心服务内部经膜转发调用用，例如 jade@1.call） */
   readonly #owners = new WeakMap<Caller, Owner>();
+  /** 调用方作用域里还开着的 jade@1.subscribe 退订函数（每个作用域只在 Scope 上挂一个清理函数，退订即移出，不随订阅次数增长） */
+  readonly #subCleanups = new WeakMap<Scope, Set<() => void>>();
   readonly #core: Owner = { plugin: CORE_ID, scope: new Scope(CORE_ID) };
   /** 每个插件自己的密钥；进程级和会话级 ctx 共享同一个实例 */
   readonly #secrets: SecretsStore;
@@ -187,7 +189,7 @@ export class PluginHost {
         history: async (session, from) => {
           if (caller.layer === "project") throw pluginCallNotFound("project plugins cannot read session logs");
           if (typeof session !== "string" || !session) throw new TypeError("session must be a non-empty string");
-          return this.sessions.history(session, typeof from === "number" ? from : undefined);
+          return this.sessions.history(session, typeof from === "number" && Number.isFinite(from) ? from : undefined);
         },
       }),
       provider: this.#core,
@@ -547,7 +549,7 @@ export class PluginHost {
   /** 激活失败的错误来自 manifest 的一个可选服务（还没对它隐藏过）时，返回这个服务 */
   #failedOptional(manifest: PluginSource["manifest"], e: unknown): string | undefined {
     if (!(e instanceof PluginError) || e.plugin === manifest.id) return undefined;
-    const service = /^([^\s.]+@\d+)\./.exec(e.where)?.[1];
+    const service = /^([^\s]+@\d+)(?:\.| |$)/.exec(e.where)?.[1];
     if (!service || !manifest.optional?.includes(service) || manifest.requires?.includes(service)) return undefined;
     if (this.plan.providers.get(service) !== e.plugin || this.#withheld.get(manifest.id)?.has(service)) return undefined;
     return service;
@@ -685,23 +687,50 @@ export class PluginHost {
   async #subscribePluginService(caller: Caller, plugin: string, service: string, listener: (data: unknown) => void): Promise<() => void> {
     if (typeof listener !== "function") throw pluginCallNotFound("listener must be a function");
     const subscribe = await this.#pluginServiceMethod(caller, plugin, service, "subscribe");
+    const owner = this.#owners.get(caller)!;
     let off: unknown;
+    let cb: ((data: unknown) => void) | undefined = listener;
     let done = false;
+    let tracked: Set<() => void> | undefined;
     const unsubscribe = () => {
       if (done) return;
       done = true;
-      if (typeof off === "function") {
+      tracked?.delete(unsubscribe);
+      const stop = off;
+      off = undefined;
+      cb = undefined;
+      if (typeof stop === "function") {
         try {
-          (off as () => void)();
+          (stop as () => void)();
         } catch {
           // 提供者自己的取消失败了：它的作用域关闭时会清掉
         }
       }
     };
     off = await subscribe((data: unknown) => {
-      if (!done) listener(data);
+      if (!done) cb?.(data);
     });
-    caller.onDispose(unsubscribe);
+    if (caller.signal.aborted) {
+      unsubscribe();
+      throw new StaleContext(caller.plugin);
+    }
+    let set = this.#subCleanups.get(owner.scope);
+    if (!set) {
+      set = new Set();
+      this.#subCleanups.set(owner.scope, set);
+      try {
+        caller.onDispose(() => {
+          for (const u of [...set!]) u();
+          set!.clear();
+        });
+      } catch (e) {
+        this.#subCleanups.delete(owner.scope);
+        unsubscribe();
+        throw e;
+      }
+    }
+    tracked = set;
+    set.add(unsubscribe);
     return unsubscribe;
   }
 

@@ -299,14 +299,14 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
             </div>
           </Show>
         </Show>
-        {/* 改动：插件画（换了轮次、文件时重新挂载） */}
-        <Show when={active() === DIFF && review()}>
+        {/* 改动：插件画（换了轮次、文件或替换了提供者插件时重新挂载） */}
+        <Show when={active() === DIFF && changesKind() && review()}>
           {(r) => (
-            <Show when={`${r().session}\0${r().turn}\0${r().path}`} keyed>
+            <Show when={changesKind() ? `${changesKind()!.plugin}:${changesKind()!.id}\0${r().session}\0${r().turn}\0${r().path}` : undefined} keyed>
               {(_key) => {
                 const kind = changesKind()!;
                 const args = { session: r().session, turn: r().turn, path: r().path, changes: r().changes.map((f) => ({ ...f })) };
-                return <SlotMount class="slot-page" plugin={kind.plugin} key={`${kind.plugin}:${kind.id}:${_key}`} context={() => createWebContext(a, kind.plugin, ws())} render={(el, ctx) => kind.render(el, ctx, args)} />;
+                return <SlotMount class="slot-page" plugin={kind.plugin} key={_key} context={() => createWebContext(a, kind.plugin, ws())} render={(el, ctx) => kind.render(el, ctx, args)} />;
               }}
             </Show>
           )}
@@ -350,8 +350,15 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
                     </Match>
                     <Match when={t.kind === "plugin" && slots.panel(t.panelId)}>
                       {(kind) => {
+                        const safeArgsKey = (v: unknown) => {
+                          try {
+                            return JSON.stringify(v ?? null) ?? "null";
+                          } catch {
+                            return String(v);
+                          }
+                        };
                         return (
-                          <Show when={JSON.stringify((t as { args?: unknown }).args ?? null)} keyed>
+                          <Show when={safeArgsKey((t as { args?: unknown }).args)} keyed>
                             {(argsKey) => <SlotMount class="slot-page" plugin={kind().plugin} key={`${t.id}:${kind().plugin}:${argsKey}`} context={() => createWebContext(a, kind().plugin, t.ws)} render={(el, ctx) => kind().render(el, ctx, (t as { args?: unknown }).args)} />}
                           </Show>
                         );

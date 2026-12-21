@@ -61,7 +61,6 @@ export default definePlugin({
       if (had?.trace) return Promise.resolve(had.trace);
       if (had?.loading) return had.loading;
       const k: Kept = { early: [], off: () => {} };
-      kept.set(session, k);
       k.off = subscribe((n) => {
         if (n.type !== "event") return;
         const e = n.event as LogEvent;
@@ -71,6 +70,7 @@ export default definePlugin({
           if (steps.length > 0) emit({ session, steps });
         }
       });
+      kept.set(session, k);
       k.loading = (async () => {
         try {
           const events = await read(session);
@@ -122,9 +122,10 @@ export default definePlugin({
 
   session(ctx) {
     const id = ctx.session.id;
-    live.set(id, (fn) => ctx.session.subscribe(fn));
+    const sub = (fn: (n: RuntimeNotice) => void) => ctx.session.subscribe(fn);
+    live.set(id, sub);
     ctx.signal.addEventListener("abort", () => {
-      live.delete(id);
+      if (live.get(id) === sub) live.delete(id);
       forget(id);
     });
   },

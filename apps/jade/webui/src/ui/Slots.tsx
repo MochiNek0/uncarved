@@ -2,7 +2,7 @@
 // 隔离插件的 render/cleanup 抛错，不让一个坏插件把整个界面弄崩。
 
 import type { WebCleanup, WebContext } from "@uncarved/jade-api/web";
-import { createEffect, createRoot, createSignal, type JSX, onCleanup, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createRoot, createSignal, type JSX, onCleanup, Show, untrack } from "solid-js";
 import { Dynamic, render as solidRender } from "solid-js/web";
 import type { App } from "../app.ts";
 import type { CardBlock, FileChange } from "../protocol.ts";
@@ -149,8 +149,12 @@ export function createWebContext(app: App, plugin: string, ws?: string, session?
       return app.sendIn(text, { ...opts, ...(cwd ? { cwd } : {}) });
     },
     toast: (message, level = "info") => app.toast(message, level),
-    // 设置里的页在设置窗口里打开，侧栏页占中间区域
-    openPage: (id) => (id !== undefined && !slots.page(id) && slots.page(id, "settings") ? app.openSettings(id) : app.showPage(id)),
+    // 设置里的页在设置窗口里打开，侧栏页占中间区域（同时收起设置窗口，免得盖住）
+    openPage: (id) => {
+      if (id !== undefined && !slots.page(id) && slots.page(id, "settings")) return app.openSettings(id);
+      if (id !== undefined) app.closeSettings();
+      app.showPage(id);
+    },
     openSession: (id) => {
       const open = app.state.sessions[id];
       if (open) return void app.openSession(open.ws, id);
@@ -175,14 +179,20 @@ export function createWebContext(app: App, plugin: string, ws?: string, session?
       const b = block as CardBlock;
       let dispose: (() => void) | undefined;
       let gone = false;
-      void import("./Blocks.tsx").then(({ Blocks, Diff }) => {
+      const off = () => {
         if (gone) return;
-        dispose = solidRender(() => (b.type === "diff" ? <Diff path={b.path} added={b.added} removed={b.removed} patch={b.patch} split={opts?.split ?? false} wrap={opts?.wrap ?? false} head={opts?.head ?? true} /> : <Blocks app={app} blocks={[b]} />), el);
-      });
-      return () => {
         gone = true;
+        subs.delete(off);
         dispose?.();
       };
+      subs.add(off);
+      void import("./Blocks.tsx")
+        .then(({ Blocks, Diff }) => {
+          if (gone) return;
+          dispose = solidRender(() => (b.type === "diff" ? <Diff path={b.path} added={b.added} removed={b.removed} patch={b.patch} split={opts?.split ?? false} wrap={opts?.wrap ?? false} head={opts?.head ?? true} /> : <Blocks app={app} blocks={[b]} />), el);
+        })
+        .catch((e) => console.warn(`plugin ${plugin} renderBlock failed:`, e));
+      return off;
     },
     ...(app.openWith
       ? {
@@ -194,13 +204,14 @@ export function createWebContext(app: App, plugin: string, ws?: string, session?
       : {}),
     on: <T = unknown>(service: string, fn: (data: T | undefined) => void) => {
       let disposed = false;
-      // 跟着上下文的工作区：固定的 ws，否则设置用的那个（当前工作区）；换了就退订旧的、订新的
+      // 跟着上下文的工作区：固定的 ws，否则设置用的那个（当前工作区）；memo 稳住工作区字符串，别的连接变动不重订
       const dispose = createRoot((d) => {
+        const target = createMemo(() => ws ?? app.settingsWs());
         createEffect(() => {
-          const target = ws ?? app.settingsWs();
-          if (!target) return;
+          const cur = target();
+          if (!cur) return;
           const off = untrack(() =>
-            app.pluginSubscribe(target, plugin, service, (data) => {
+            app.pluginSubscribe(cur, plugin, service, (data) => {
               try {
                 fn(data as T | undefined);
               } catch (e) {
@@ -223,15 +234,17 @@ export function createWebContext(app: App, plugin: string, ws?: string, session?
     },
     menu: (anchor, render, opts) => {
       let off = () => {};
+      let closed = false;
       const close = openMenu(plugin, anchor, render, {
         ...opts,
         onClose: () => {
+          closed = true;
           subs.delete(off);
           opts?.onClose?.();
         },
       });
       off = close;
-      subs.add(off);
+      if (!closed) subs.add(off);
       return close;
     },
     t: (key, fallback) => slots.string(locale(), key) ?? slots.string("en", key) ?? fallback ?? key,
@@ -254,7 +267,9 @@ export function createWebContext(app: App, plugin: string, ws?: string, session?
           locale();
           shownWorkspaces(app.state).map((k) => app.state.workspaces[k]?.cwd);
           app.currentWs();
-          void app.state.current;
+          const cur = app.state.current;
+          // 首次打开历史会话时先显示 loading，session/open 完成后 loading 消失，通知插件刷新该会话的模型、用量等
+          if (cur) void app.state.sessions[cur]?.loading;
           const sws = ws ?? app.settingsWs();
           // 工作区断开、重启、重连也通知
           if (sws) void app.state.workspaces[sws]?.process;

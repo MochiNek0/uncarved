@@ -463,7 +463,7 @@ export interface Jade {
   services(): { service: string; provider: string }[];
   /**
    * 经膜调用一个插件自己提供的服务（web.md 6.3 的 `plugin/call`）。
-   * 只允许前端插件（带 `client`、非项目层）调用；只放行 `plugin` 自己提供（`provides`）且非项目层的服务，
+   * 只允许前端插件（声明了 `frontend`、非项目层）调用；只放行 `plugin` 自己提供（`provides`）且非项目层的服务，
    * `shell@1`/`approval@1`/`frontend@1`/`ui@1`/`provider@1` 不放行；方法必须在目标插件清单的
    * `exposes[service]` 白名单里，且是服务对象自身的函数属性（拒绝原型方法和 getter）
    */

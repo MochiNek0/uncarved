@@ -34,6 +34,8 @@ let setup:
       endTurn(id: string): void;
       /** 日志里记了这个之后 */
       logged(id: string, ref: ModelRef): void;
+      /** 恢复的会话就绪后读一次日志里记的模型，若有记录则通知前端刷新 */
+      opened(id: string): void;
     }
   | undefined;
 /** 会话打开后过这么久提前建 provider：界面先画出来，用户还在打字时就加载完 */
@@ -308,6 +310,12 @@ export default definePlugin({
         const b = bindings.get(id);
         if (b) b.logged = ref;
       },
+      opened(id) {
+        const b = bindings.get(id);
+        if (!b || b.logged !== undefined) return;
+        const ref = refOf(id);
+        if (b.logged && !sameRef(ref, b.initial)) notify();
+      },
     };
 
     // 转发的 provider：会话创建时固定的是这个壳，/model 之后下一次请求就用新的配置
@@ -361,7 +369,7 @@ export default definePlugin({
       return [...new Set(names)];
     };
 
-    ctx.provide("models@1", {
+    ctx.provide("models@1", (caller) => ({
       current: currentModel,
       describe(name) {
         // 同步的：models.json 读按修改时间缓存的那份（同 price）
@@ -404,9 +412,11 @@ export default definePlugin({
       subscribe(fn: () => void) {
         if (typeof fn !== "function") throw new Error("subscribe listener must be a function");
         watchers.add(fn);
-        return () => void watchers.delete(fn);
+        const off = () => void watchers.delete(fn);
+        caller.onDispose(off);
+        return off;
       },
-    } satisfies Models);
+    }) satisfies Models);
 
     /** /model 写完配置之后：重新读 .env、换掉 provider；配置不完整时抛出，旧的配置和 provider 继续用 */
     const apply = async () => {
@@ -587,6 +597,8 @@ export default definePlugin({
           }
         }),
       );
+      // 恢复的历史会话在 Runtime.resume 完成后才读得到日志里的模型：就绪后通知前端刷新选择器与用量上下文窗口
+      ctx.session.afterTurn(() => setup?.opened(id));
       // ext[provider id] 由那个 provider 解释（4.7），这里的 provider 就是 jade/models，别的 provider 不看。
       // 用的模型先记进日志再发（I-5），恢复会话时接着用它
       ctx.kernel.hook({

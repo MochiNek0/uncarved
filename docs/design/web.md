@@ -163,6 +163,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 | `composer` | 输入框底部操作栏（`.input-actions`）里的按钮或自定义控件：`{ id, title, icon, align, when, run / render }` |
 | `status` | 底部状态栏里的交互式自定义组件：`{ id, align, order, render(el, ctx) }`（纯文字状态段仍用服务端 `ctx.status`，可用 `role` 声明语义角色；靠右、`order` 小于 0 的排在这些文字段前面） |
 | `overview` | 概览页（未选中工作区时的首页）上的自定义卡片：`{ id, title, order, render(el, ctx) }` |
+| `view` | 会话标题栏上的视图标签（如轨迹）：`{ id, title, description?, order?, render(el, ctx) }` |
 | `messageAction` | 对话中每条用户/助手消息上的快捷操作按钮：`{ id, title, icon, role, when, run(message, ctx) }` |
 | `theme` | 一套 CSS 变量的值（`styles.css` 已经全部用变量）；只收变量值，不收任意 CSS，免得盖住或冒充审批对话框 |
 | `strings` | 界面文案和翻译 |
@@ -173,8 +174,8 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 ### 6.3 浏览器一半和自己的服务端一半说话
 
-协议加一个通用的方法 `plugin/call { plugin, service, method, args }`：`jade/desktop` 经 `ctx.service(service)` 调用，`jade@1.call` 在宿主里检查：
-- 只有**前端插件**（带 `client`、非项目层）能调用；`jade@1.call` 也只对前端插件开放；
+协议提供通用原语 `plugin/call { plugin, service, method, args }` 与事件推送 `plugin/subscribe` / `plugin/unsubscribe` / `plugin/event`：`jade/desktop` 经 `jade@1.call` / `jade@1.subscribe` 在宿主里检查：
+- 只有**前端插件**（声明了 `frontend`、非项目层）能调用；`jade@1.call` / `jade@1.subscribe` 也只对前端插件开放；
 - **只许调用这个插件自己提供的服务**（`provides` 里有的），且非核心、非项目层；`shell@1`、`approval@1`、`frontend@1`、`ui@1`、`provider@1` 不放行；
 - 方法必须在该插件 `plugin.json` 的 `exposes[service]` 里（显式白名单），并且是服务对象自身的函数属性（拒绝原型链方法、getter，以及 `__proto__`/`Object.prototype` 上的名字）；
 - 调用照常过膜（作用域、隔离、错误归属）；服务的方法参数和返回值要能 JSON 序列化（和进程外插件的要求一样，jade.md 第 6 节）。
@@ -209,5 +210,5 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 ## 10. 待定
 
 - 手机访问：dsh-desktop 的做法是壳自己在前面挂一个网关（配对、限时），jade/webui 仍只听 127.0.0.1。可以照搬。
-- 第 6.2 节的插槽第一版稳定性（2026-12-18 已标注）：`page` 已经由定时任务页、模型页、插件设置页、权限模式页 4 个内置插件验证；`sidebar`、`toolbar`、`panel`、`block`、`theme`、`strings` 尚无内置插件使用，已在 `packages/jade-api/src/web.ts` 中标为 `@experimental`，待出现真实插件用法后再冻结。
-- `jade/desktop` 可选依赖审计（2026-12-18 复核结论）：当前剩余的 `models@1`、`modes@1`、`cost@1`、`undo@1` 均为协议核心推送/会话级聚合能力（`initialize`/会话卡片的模型与模式信息、`model`/`mode` 实时推送通知、图片提交前的 `vision` 检查、活动图费用聚合、`turn` 改动与 `turn/diff` 补算），不含按功能拆出的设置 CRUD，保留为可选依赖即可。
+- 第 6.2 节的插槽第一版稳定性（2026-12-21 更新）：`page`、`composer`、`status`、`overview`、`view`、`panel` 六类插槽均已有内置插件真实使用并去掉 `@experimental`；其余 `sidebar`、`toolbar`、`block`、`messageAction`、`theme`、`strings` 仍标为 `@experimental`，待出现真实插件用法后再冻结。
+- `jade/desktop` 可选依赖审计（2026-12-21 更新）：`modes@1`、`cost@1`、`activity`、`turn/diff`、`session/trace` 与 `model`/`mode`/`usage`/`trace` 通知已全部从 `jade/desktop` 迁入各自插件，仅保留会话期核心协作所需的可选依赖（`models@1` 仅作附图 `vision` 检查，`undo@1` 仅作 `turn` 卡片的改动文件摘要）。

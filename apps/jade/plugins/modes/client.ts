@@ -79,14 +79,14 @@ function renderPermissionsPage(root: HTMLElement, ctx: WebContext): () => void {
   const pick = async (name: string) => {
     if (busy || data?.current === name) return;
     busy = true;
-    ++loadSeq;
+    const mine = ++loadSeq;
     try {
       await ctx.call("modes@1", "set", [name]);
-      if (disposed) return;
+      if (disposed || mine !== loadSeq) return;
       if (data) data = { ...data, current: name };
       draw();
     } catch (e) {
-      if (!disposed) ctx.toast(errMsg(e), "error");
+      if (!disposed && mine === loadSeq) ctx.toast(errMsg(e), "error");
     } finally {
       busy = false;
     }
@@ -231,13 +231,14 @@ function renderModeMenu(root: HTMLElement, ctx: WebContext): () => void {
 
   const pick = async (name: string) => {
     if (data?.current === name) return;
-    ++seq;
+    const mine = ++seq;
     try {
       await ctx.call("modes@1", "set", [name]);
-      if (!disposed && data) data = { ...data, current: name };
-      if (!disposed) draw();
+      if (disposed || mine !== seq) return;
+      if (data) data = { ...data, current: name };
+      draw();
     } catch (e) {
-      if (!disposed) ctx.toast(errMsg(e), "error");
+      if (!disposed && mine === seq) ctx.toast(errMsg(e), "error");
     }
   };
 

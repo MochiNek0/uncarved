@@ -419,13 +419,13 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         c.close();
         return fail(m().protocolMismatch(info.jade, info.protocol, PROTOCOL));
       }
-      conns.set(ws, c);
-      bumpConns();
       update((a) => {
         const w = a.workspaces[ws]!;
         Object.assign(w, { process: "ready", info });
       });
+      conns.set(ws, c);
       resubscribe(ws, c, info);
+      bumpConns();
     } catch (e) {
       c.close();
       return fail(e);
@@ -1097,8 +1097,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   });
 
   const settingsWs = () => {
+    const cur = currentWs();
+    if (cur) return cur;
     connsVer();
-    return currentWs() ?? [...conns.keys()][0] ?? state.home;
+    return [...conns.keys()][0] ?? [...starting.keys()][0] ?? state.folders[0] ?? state.home;
   };
 
   /**

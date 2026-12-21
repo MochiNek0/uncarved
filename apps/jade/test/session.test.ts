@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { cp, mkdir, readdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { Block, ModelResponse, State } from "uncarved";
+import { MemoryTrustStore, type Block, type ModelResponse, type State } from "uncarved";
 import { NO_APPROVAL_REASON, NO_APPROVER_ERROR, ServiceUnavailable, StaleContext } from "../src/index.ts";
 import { bootTime } from "../src/session.ts";
 import { info, world } from "./helpers.ts";
@@ -233,7 +233,23 @@ describe("afterTurn and send", () => {
     const tail = await jade.history(id, 3);
     expect(tail.map((e) => e.seq)).toEqual(all.slice(2).map((e) => e.seq));
     expect(await jade.history("no-such-session")).toEqual([]);
+    // NaN / Infinity 视为不设 from
+    expect((await jade.history(id, Number.NaN)).length).toBe(all.length);
     await host.close();
+  });
+
+  test("jade@1.history rejects project-layer plugins", async () => {
+    const w = await world();
+    await w.plugin("project", { id: "proj-reader", optional: ["jade@1"] }, `export default { process(ctx) { globalThis.__projJade = ctx.service("jade@1"); } };`);
+    const host = await w.start({ trust: { trust: new MemoryTrustStore(), confirm: async () => true } });
+    try {
+      expect(info(host, "proj-reader")).toMatchObject({ state: "active" });
+      const jade = (g as Record<string, unknown>).__projJade as { history(session: string): Promise<unknown[]> };
+      await expect(jade.history("any")).rejects.toThrow("project plugins cannot read session logs");
+    } finally {
+      delete (g as Record<string, unknown>).__projJade;
+      await host.close();
+    }
   });
 
   test("a plugin stops the running turn", async () => {

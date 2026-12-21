@@ -91,8 +91,14 @@ function usageSegments(u: SessionUsage, locale: string): HTMLElement[] {
 
 function renderUsage(root: HTMLElement, ctx: WebContext): () => void {
   root.classList.add("usage-segments");
-  /** 会话 → 用量：切回看过的会话时先画记着的，再去取 */
+  /** 会话 → 用量：切回看过的会话时先画记着的，再去取（最多留 200 个，同服务端上限） */
+  const MAX_KNOWN = 200;
   const known = new Map<string, SessionUsage>();
+  const remember = (session: string, next: SessionUsage) => {
+    known.delete(session);
+    known.set(session, next);
+    while (known.size > MAX_KNOWN) known.delete(known.keys().next().value!);
+  };
   let disposed = false;
   let seq = 0;
   const draw = () => {
@@ -110,7 +116,9 @@ function renderUsage(root: HTMLElement, ctx: WebContext): () => void {
       .then((u) => {
         if (disposed || mine !== seq) return;
         // 取到的是 jade 那边现在的全部；之前推来的已经算在里面
-        known.set(s, { ...known.get(s), ...u });
+        const merged: SessionUsage = { ...known.get(s), ...u };
+        if (u && !u.limit) delete merged.limit;
+        remember(s, merged);
         draw();
       })
       .catch(() => {});
@@ -119,7 +127,9 @@ function renderUsage(root: HTMLElement, ctx: WebContext): () => void {
   const offEvents = ctx.on<SessionUsageEvent>("cost@1", (e) => {
     if (!e || typeof e.session !== "string") return;
     const { session, ...info } = e;
-    known.set(session, { ...known.get(session), ...info });
+    const merged: SessionUsage = { ...known.get(session), ...info };
+    if ("limit" in info && !info.limit) delete merged.limit;
+    remember(session, merged);
     if (session === ctx.session) draw();
   });
   load();

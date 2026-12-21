@@ -2539,11 +2539,25 @@ kbd {
 .shell.panel-switching .review {
   transition: width 0.2s ease, margin-right 0.2s ease, visibility 0s;
 }
-/* 窄窗口：右栏占满，对话被挤到 0；挤完才藏起来（拿不到焦点），右栏一关先显示出来 */
+/* 窄窗口：右栏像左侧抽屉一样盖在正文上滑入滑出，不挤窄中间正文；完全盖住后再隐藏 main（拿不到焦点），右栏一关先显示出来 */
 .shell.panel-full .review {
+  position: absolute;
+  inset: 0;
+  width: auto !important;
+  margin-right: 0;
+  z-index: 20;
   border-left: none;
+  transform: translateX(0);
+  transition: transform 0.2s ease, visibility 0s;
 }
-.shell.panel-full .review::before {
+.shell.panel-full .review:not(.open) {
+  margin-right: 0;
+  transform: translateX(100%);
+  visibility: hidden;
+  transition: transform 0.2s ease, visibility 0s 0.2s;
+}
+.shell.panel-full .review::before,
+.shell.panel-full .review .resize-handle {
   display: none;
 }
 .shell.panel-full.panel-open main {
@@ -3887,6 +3901,8 @@ dl.meta dd {
   }
   /* 右栏的过渡写在更具体的选择器上，这里也要一样具体才盖得住 */
   .review:not(.open),
+  .shell.panel-full .review,
+  .shell.panel-full .review:not(.open),
   .shell.panel-switching .review,
   .shell.panel-full.panel-open main {
     transition: none;
@@ -3996,6 +4012,10 @@ dl.meta dd {
     min-width: 36px;
     justify-content: center;
   }
+  button.round {
+    width: 36px;
+    height: 36px;
+  }
 }
 
 /* ---------- 没有会话时：标志、问句和输入框在中间 ---------- */
@@ -4050,6 +4070,8 @@ dl.meta dd {
   flex: 1;
   min-height: 0;
   display: flex;
+  position: relative;
+  overflow: hidden;
 }
 .window-controls {
   display: flex;

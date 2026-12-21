@@ -1,7 +1,7 @@
 {
   "name": "@uncarved/jade-api",
   "version": "2.0.0",
-  "description": "Types and definePlugin for writing jade plugins, and the input handling front ends share",
+  "description": "Types, definePlugin, RPC and web slot contracts for writing jade plugins",
   "license": "MIT",
   "repository": {
     "type": "git",

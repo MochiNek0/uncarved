@@ -110,6 +110,22 @@ async function snapshot(pkg, work) {
       md += `\n## plugins/${name}/types.ts\n\n\`\`\`ts\n${normalize(text)}\`\`\`\n`;
     }
   }
+  // @uncarved/jade/plugins/*/contract：每个内置插件服务的约定一致性检查（build-plugins.ts 生成同名 .d.ts）
+  if (Object.keys(pkg.exports).some((k) => k === "./plugins/*/contract")) {
+    const plugins = path.join(repo, pkg.dir, "plugins");
+    const contracts = [];
+    for (const name of (await readdir(plugins)).sort()) {
+      try {
+        await readFile(path.join(plugins, name, "contract.ts"), "utf8");
+        contracts.push(name);
+      } catch {
+        continue;
+      }
+    }
+    if (contracts.length) {
+      md += `\n## plugins/*/contract\n\n每个导出默认函数 \`(service: unknown) => Promise<void>\`：${contracts.map((n) => `\`./plugins/${n}/contract\``).join("、")}。\n`;
+    }
+  }
   return md;
 }
 

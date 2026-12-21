@@ -1145,7 +1145,7 @@ function StatusBar(props: { app: App }) {
         }
         current.delete(key);
       }
-      commit(new Set(current), before);
+      commit(new Set(current), collapsed());
     }
   };
   const scheduleFit = () => {
@@ -1176,20 +1176,29 @@ function StatusBar(props: { app: App }) {
     // 收起时自己加的 status-hidden 不算（只看那两个属性和内容），能收的段和文字都没变时也不算
     let pending = false;
     let seen = "";
-    const signature = () => slotEls().map((el) => `${slotKey(el)}\u0000${el.dataset.statusOrder ?? ""}\u0000${el.className.replace("status-hidden", "")}\u0000${el.textContent ?? ""}`).join("\u0001");
+    const cleanClass = (el: HTMLElement) => el.className.replace(/\bstatus-hidden\b/g, "").replace(/\s+/g, " ").trim();
+    const signature = () =>
+      slotEls()
+        .map((el) => `${slotKey(el)}\u0000${el.dataset.statusOrder ?? ""}\u0000${cleanClass(el)}\u0000${el.textContent ?? ""}`)
+        .join("\u0001") +
+      "\u0002" +
+      [...bar!.querySelectorAll<HTMLElement>(".status-slot")].map((s) => s.textContent ?? "").join("\u0001");
     const inSlot = (n: Node) => (n instanceof Element ? n : n.parentElement)?.closest(".status-slot") != null;
     const mo = new MutationObserver((records) => {
       if (pending || !records.some((r) => inSlot(r.target))) return;
       pending = true;
       queueMicrotask(() => {
         pending = false;
+        // 插件重画插槽（replaceChildren）时新节点还没有 status-hidden：就算文字没变也要先补回，免得已折叠的段弹出溢出
+        const c = collapsed();
+        for (const el of slotEls()) el.classList.toggle("status-hidden", c.has(slotKey(el)));
         const now = signature();
         if (now === seen) return;
         seen = now;
         setSlotVer((v) => v + 1);
       });
     });
-    mo.observe(bar!, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["data-status-part", "data-status-order"] });
+    mo.observe(bar!, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["data-status-part", "data-status-order", "class"] });
     scheduleFit();
     onCleanup(() => {
       mo.disconnect();

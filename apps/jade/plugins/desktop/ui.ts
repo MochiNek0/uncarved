@@ -300,7 +300,7 @@ export class DesktopUI {
     return () => {
       if (done) return;
       done = true;
-      this.#rpc?.notify("window/conceal", { on: false });
+      if (this.#rpc) this.#notify("window/conceal", { on: false });
     };
   }
 

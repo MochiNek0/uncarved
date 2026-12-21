@@ -160,6 +160,7 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
   const sessionArgs = () => (ctx.session ? [ctx.session] : []);
 
   const load = () => {
+    clearTimeout(prefetchTimer);
     const mine = ++seq;
     failed = undefined;
     clearTimeout(loadingTimer);
@@ -183,6 +184,7 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
       })
       .catch((e: unknown) => {
         if (disposed || mine !== seq) return;
+        options = undefined;
         failed = errText(e);
       })
       .finally(() => {
@@ -209,9 +211,11 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
     try {
       await ctx.call("models@1", "choose", [r.group, r.name, ...sessionArgs()]);
       pending = undefined;
+      if (disposed) return;
       pop?.close();
     } catch (e) {
       pending = undefined;
+      if (disposed) return;
       ctx.toast(errText(e), "error");
     }
     load();
@@ -225,9 +229,11 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
     try {
       await ctx.call("models@1", "setEffort", effort === undefined ? [r.group, r.name] : [r.group, r.name, effort]);
       pending = undefined;
+      if (disposed) return;
       pop?.close();
     } catch (e) {
       pending = undefined;
+      if (disposed) return;
       ctx.toast(errText(e), "error");
     }
     load();
@@ -257,7 +263,9 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
     scroll.replaceChildren();
     itemButtons = [];
     if (!options && !failed && showLoading) scroll.append(loadingNote());
-    if (options && !flat().length) {
+    const groups = shown();
+    const list = groups.flatMap((g) => g.rows);
+    if (options && !list.length) {
       const note = h("div", { className: "menu-note t-dim" });
       if (query) note.append(t().noMatch);
       else {
@@ -267,15 +275,16 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
       }
       scroll.append(note);
     }
-    const list = flat();
-    for (const g of shown()) {
+    if (hi < 0 || hi >= list.length) hi = 0;
+    const total = rows().length;
+    for (const g of groups) {
       scroll.append(h("div", { className: "menu-group sticky", text: g.name }));
       for (const r of g.rows) {
-        const i = list.indexOf(r);
+        const i = itemButtons.length;
         const price = prices.get(key(r));
         const b = h(
           "button",
-          { className: `menu-item ${r.current ? "on" : ""} ${i === hi && rows().length > 4 ? "hi" : ""}`, disabled: !!pending && pending !== key(r) },
+          { className: `menu-item ${r.current ? "on" : ""} ${i === hi && total > 4 ? "hi" : ""}`, disabled: !!pending && pending !== key(r) },
           check(!!r.current, pending === key(r)),
           h("span", { className: "menu-text", text: r.name }),
           effortOf(r) && r.effort ? h("span", { className: "hint", text: r.effort }) : undefined,
