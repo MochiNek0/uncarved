@@ -26,6 +26,16 @@
       "bun": "./plugins/*/types.ts",
       "types": "./plugins-dist/*/types.d.ts",
       "import": "./plugins-dist/*/types.js"
+    },
+    "./plugins/*/contract": {
+      "bun": "./plugins/*/contract.ts",
+      "types": "./plugins-dist/*/contract.d.ts",
+      "import": "./plugins-dist/*/contract.js"
+    },
+    "./contracts/*": {
+      "bun": "./src/contracts/*.ts",
+      "types": "./dist/contracts/*.d.ts",
+      "import": "./dist/contracts/*.js"
     }
   },
   "bin": {

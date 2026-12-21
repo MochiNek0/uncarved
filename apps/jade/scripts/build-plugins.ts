@@ -110,6 +110,15 @@ for (const entry of await readdir(src, { recursive: true, withFileTypes: true })
         await Promise.all([writeFile(target.slice(0, -3) + ".d.ts", dts), writeFile(target.slice(0, -3) + ".js", "export {};\n")]);
         return;
       }
+      if (entry.name === "contract.ts" && rel.split(path.sep).length === 2) {
+        // 约定一致性检查（@uncarved/jade/plugins/<name>/contract）：第三方插件拿来检查自己的实现，给一份声明
+        const service = path.basename(path.dirname(from));
+        await mkdir(path.dirname(target), { recursive: true });
+        await writeFile(
+          target.slice(0, -3) + ".d.ts",
+          `/** ${service} 插件提供的服务的约定一致性检查：违反约定时 reject（AssertionError）。参数是服务的句柄，例如 ctx.require(...) 的返回值 */\nexport default function check(service: unknown): Promise<void>;\n`,
+        );
+      }
       if (entry.name.endsWith(".ts") && !entry.name.endsWith(".d.ts")) {
         target = target.slice(0, -3) + ".js";
         data = transpiler.transformSync(data.toString("utf8")).replace(RELATIVE_TS, "$1$2$3.js$2");
