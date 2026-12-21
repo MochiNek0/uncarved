@@ -49,95 +49,95 @@ export default definePlugin({
   process(ctx) {
     ctx.provide("commands@1", (caller): Commands => {
       const service: Commands = {
-      register(command) {
-        if (typeof command?.name !== "string" || !NAME.test(command.name)) throw new Error(`invalid command name ${JSON.stringify(command?.name)}`);
-        if (typeof command.run !== "function") throw new Error(`command /${command.name} has no run function`);
-        const key = command.name.toLowerCase();
-        // 同层重名、或 project 层遇上已登记的，跳过并报告；高层覆盖低层；低层（非 project）晚到的静默当备选（插件懒激活时先后不定）
-        const taken = blocker(registry.get(key) ?? [], caller.layer);
-        if (taken) {
-          ctx.report(`/${command.name} from ${caller.plugin} was skipped: ${taken.entry.plugin} already registered it`);
-          return () => {};
-        }
-        if (command.prefix !== undefined && (typeof command.prefix !== "string" || [...command.prefix].length !== 1 || /[\p{L}\p{N}\s/]/u.test(command.prefix))) {
-          throw new Error(`command /${command.name}: prefix must be one character that is not a letter, digit, space or "/"`);
-        }
-        let entry: CommandEntry = { command, plugin: caller.plugin };
-        let prefix = command.prefix;
-        const owner =
-          prefix === undefined ? undefined : caller.layer === "project" ? activePrefix(prefix) : prefixes.get(prefix)?.find((p) => LAYER_RANK[p.item.layer] === LAYER_RANK[caller.layer]);
-        if (prefix !== undefined && owner !== undefined) {
-          // 简写被同层占了（project 层：被任何一层占了）：命令照常注册，只是没有简写
-          ctx.report(`the ${prefix} shortcut for /${command.name} from ${caller.plugin} was skipped: /${owner.key} already uses it`);
-          const { prefix: _, prefixHint: __, ...rest } = command;
-          entry = { command: rest as typeof command, plugin: caller.plugin };
-          prefix = undefined;
-        }
-        const item: StackedCommand = { entry, layer: caller.layer };
-        let stack = registry.get(key);
-        if (!stack) registry.set(key, (stack = []));
-        insertByLayer(stack, item);
-        let pItem: { key: string; item: StackedCommand } | undefined;
-        if (prefix !== undefined) {
-          let pStack = prefixes.get(prefix);
-          if (!pStack) prefixes.set(prefix, (pStack = []));
-          pItem = { key, item };
-          pStack.push(pItem);
-          pStack.sort((a, b) => LAYER_RANK[a.item.layer] - LAYER_RANK[b.item.layer]);
-        }
-        const revoke = () => {
-          const s = registry.get(key);
-          if (s) {
-            const i = s.indexOf(item);
-            if (i !== -1) s.splice(i, 1);
-            if (s.length === 0) registry.delete(key);
+        register(command) {
+          if (typeof command?.name !== "string" || !NAME.test(command.name)) throw new Error(`invalid command name ${JSON.stringify(command?.name)}`);
+          if (typeof command.run !== "function") throw new Error(`command /${command.name} has no run function`);
+          const key = command.name.toLowerCase();
+          // 同层重名、或 project 层遇上已登记的，跳过并报告；高层覆盖低层；低层（非 project）晚到的静默当备选（插件懒激活时先后不定）
+          const taken = blocker(registry.get(key) ?? [], caller.layer);
+          if (taken) {
+            ctx.report(`/${command.name} from ${caller.plugin} was skipped: ${taken.entry.plugin} already registered it`);
+            return () => {};
           }
-          if (prefix !== undefined && pItem) {
-            const ps = prefixes.get(prefix);
-            if (ps) {
-              const i = ps.indexOf(pItem);
-              if (i !== -1) ps.splice(i, 1);
-              if (ps.length === 0) prefixes.delete(prefix);
+          if (command.prefix !== undefined && (typeof command.prefix !== "string" || [...command.prefix].length !== 1 || /[\p{L}\p{N}\s/]/u.test(command.prefix))) {
+            throw new Error(`command /${command.name}: prefix must be one character that is not a letter, digit, space or "/"`);
+          }
+          let entry: CommandEntry = { command, plugin: caller.plugin };
+          let prefix = command.prefix;
+          const owner =
+            prefix === undefined ? undefined : caller.layer === "project" ? activePrefix(prefix) : prefixes.get(prefix)?.find((p) => LAYER_RANK[p.item.layer] === LAYER_RANK[caller.layer]);
+          if (prefix !== undefined && owner !== undefined) {
+            // 简写被同层占了（project 层：被任何一层占了）：命令照常注册，只是没有简写
+            ctx.report(`the ${prefix} shortcut for /${command.name} from ${caller.plugin} was skipped: /${owner.key} already uses it`);
+            const { prefix: _, prefixHint: __, ...rest } = command;
+            entry = { command: rest as typeof command, plugin: caller.plugin };
+            prefix = undefined;
+          }
+          const item: StackedCommand = { entry, layer: caller.layer };
+          let stack = registry.get(key);
+          if (!stack) registry.set(key, (stack = []));
+          insertByLayer(stack, item);
+          let pItem: { key: string; item: StackedCommand } | undefined;
+          if (prefix !== undefined) {
+            let pStack = prefixes.get(prefix);
+            if (!pStack) prefixes.set(prefix, (pStack = []));
+            pItem = { key, item };
+            pStack.push(pItem);
+            pStack.sort((a, b) => LAYER_RANK[a.item.layer] - LAYER_RANK[b.item.layer]);
+          }
+          const revoke = () => {
+            const s = registry.get(key);
+            if (s) {
+              const i = s.indexOf(item);
+              if (i !== -1) s.splice(i, 1);
+              if (s.length === 0) registry.delete(key);
             }
-          }
-        };
-        caller.onDispose(revoke);
-        return revoke;
-      },
-      get: (name) => activeCommand(name.toLowerCase())?.entry,
-      byPrefix: (prefix) => activePrefix(prefix)?.item.entry,
-      // 前端的输入处理：找命令用这里的注册表，撤回用 withdraw@1（每次中断时再取：它的提供者可能后激活、被停用）。
-      // 返回的是 class 实例，膜原样交给调用方；setup 里的 getter（例如 sessions.current）经膜仍是实时的
-      input: (setup) =>
-        new InputController(
-          Object.defineProperties(
-            {
-              commands: { get: service.get, byPrefix: service.byPrefix, list: service.list },
-            },
-            {
-              ...Object.getOwnPropertyDescriptors(setup),
-              withdraw: { get: () => ctx.service<Withdraw>("withdraw@1"), enumerable: true },
-            },
-          ) as ConstructorParameters<typeof InputController>[0],
-        ),
-      list: () =>
-        [...registry.values()]
-          .map((stack) => {
-            const item = stack.at(-1)!;
-            const { command: c, plugin } = item.entry;
-            const ownsPrefix = c.prefix !== undefined && activePrefix(c.prefix)?.item === item;
-            return {
-              name: c.name,
-              ...(c.args ? { args: c.args } : {}),
-              ...(c.description ? { description: c.description } : {}),
-              ...(c.instant ? { instant: true } : {}),
-              ...(ownsPrefix && c.prefix ? { prefix: c.prefix } : {}),
-              ...(ownsPrefix && c.prefixHint ? { prefixHint: c.prefixHint } : {}),
-              ...(c.suggest ? { suggest: { ...c.suggest } } : {}),
-              plugin,
-            };
-          })
-          .sort((a, b) => a.name.localeCompare(b.name)),
+            if (prefix !== undefined && pItem) {
+              const ps = prefixes.get(prefix);
+              if (ps) {
+                const i = ps.indexOf(pItem);
+                if (i !== -1) ps.splice(i, 1);
+                if (ps.length === 0) prefixes.delete(prefix);
+              }
+            }
+          };
+          caller.onDispose(revoke);
+          return revoke;
+        },
+        get: (name) => activeCommand(name.toLowerCase())?.entry,
+        byPrefix: (prefix) => activePrefix(prefix)?.item.entry,
+        // 前端的输入处理：找命令用这里的注册表，撤回用 withdraw@1（每次中断时再取：它的提供者可能后激活、被停用）。
+        // 返回的是 class 实例，膜原样交给调用方；setup 里的 getter（例如 sessions.current）经膜仍是实时的
+        input: (setup) =>
+          new InputController(
+            Object.defineProperties(
+              {
+                commands: { get: service.get, byPrefix: service.byPrefix, list: service.list },
+              },
+              {
+                ...Object.getOwnPropertyDescriptors(setup),
+                withdraw: { get: () => ctx.service<Withdraw>("withdraw@1"), enumerable: true },
+              },
+            ) as ConstructorParameters<typeof InputController>[0],
+          ),
+        list: () =>
+          [...registry.values()]
+            .map((stack) => {
+              const item = stack.at(-1)!;
+              const { command: c, plugin } = item.entry;
+              const ownsPrefix = c.prefix !== undefined && activePrefix(c.prefix)?.item === item;
+              return {
+                name: c.name,
+                ...(c.args ? { args: c.args } : {}),
+                ...(c.description ? { description: c.description } : {}),
+                ...(c.instant ? { instant: true } : {}),
+                ...(ownsPrefix && c.prefix ? { prefix: c.prefix } : {}),
+                ...(ownsPrefix && c.prefixHint ? { prefixHint: c.prefixHint } : {}),
+                ...(c.suggest ? { suggest: { ...c.suggest } } : {}),
+                plugin,
+              };
+            })
+            .sort((a, b) => a.name.localeCompare(b.name)),
       };
       return service;
     });
