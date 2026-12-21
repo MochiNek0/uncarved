@@ -342,7 +342,10 @@ test("each folder has its own jade; the sidebar comes from the session index; an
   // 一个文件夹都没加过：在用户目录起 jade，侧栏照样列出索引；用户目录自己没有会话，不列、不选中
   const home = await folder();
   const blank = createApp(spawn, { storage: { folders: () => [], setFolders: () => {} }, idleMs });
+  // 概览页的方块图在 boot 之前就挂载、调用（桌面版启动时）：等 boot 定下用哪个工作区，不报 jade 没在运行
+  const early = blank.pluginCall<{ turns: Record<string, number> }>("jade/activity", "activity@1", "summary");
   await blank.boot(undefined, home);
+  expect((await early).turns).toEqual({ [dayKey(new Date())]: 1 });
   expect(blank.running()).toEqual([keyOf(home)]);
   expect(blank.state.selected).toBeUndefined();
   await until(() => blank.state.workspaces[wa]?.sessions.length, "the index without a folder");

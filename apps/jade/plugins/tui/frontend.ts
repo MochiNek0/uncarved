@@ -13,6 +13,7 @@ import type { Frontend, Job, JobRequest, OpenOptions, Session, SessionManager, S
 import { errorText } from "@uncarved/jade-api";
 import type { Commands, CommandSituation } from "../commands/types.ts";
 import type { Completions } from "../completions/types.ts";
+import type { Cost, SessionUsage } from "../cost/types.ts";
 import type { Keys } from "../keys/types.ts";
 import type { Models } from "../models/types.ts";
 import type { EventRenderer, Renderers, ToolRenderer } from "../renderers/types.ts";
@@ -134,6 +135,8 @@ export interface FrontendServices {
   completions?: Completions;
   /** 会话索引（jade/sessions），--continue 用 */
   index?: SessionIndex;
+  /** 用量（jade/cost）：状态栏的上下文、缓存命中率、速度、累计输入输出；没有时状态栏不显示这些 */
+  cost?: Cost;
 }
 
 /** 状态栏上插件的一段最多显示这么多字符（超出的截断，换行并成空格） */
@@ -407,7 +410,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     return 2;
   }
 
-  const { cwd, home, commands, keys, renderers, models, completions, index } = services;
+  const { cwd, home, commands, keys, renderers, models, completions, index, cost } = services;
   const sessions = opts.sessions;
   // --continue：这个目录里最近用过的会话（索引由 jade/sessions 在收到第一条消息时写）
   if (args.cont && !index) {
@@ -489,6 +492,24 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   // /model 换了配置、会话换了模型：状态栏跟着换（显示的是看着的会话用的模型）
   const offModel = models?.subscribe?.(() => screen.status({ model: modelOf(current?.id)?.model ?? "(no model)" }));
 
+  // ---------- 用量（jade/cost） ----------
+
+  /** cost@1 给的用量（只有变了的几项）→ 状态栏；上下文窗口它不知道时用会话模型的 */
+  const showUsage = (u: SessionUsage) =>
+    screen.status({
+      ...(u.context !== undefined ? { context: { used: u.context, limit: u.limit ?? modelOf(current?.id)?.contextWindow ?? 0 } } : {}),
+      ...(u.cache !== undefined ? { cache: u.cache } : {}),
+      ...(u.spent !== undefined ? { spent: u.spent } : {}),
+      ...(u.speed !== undefined ? { speed: u.speed } : {}),
+    });
+  const offUsage = safely(
+    () =>
+      cost?.subscribe?.((e) => {
+        if (e.session === current?.id) showUsage(e);
+      }),
+    undefined,
+  );
+
   // ---------- 会话 ----------
 
   let current: Session | undefined;
@@ -511,7 +532,6 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   const view: Transcript = transcript({
     screen,
     cwd,
-    contextWindow: () => modelOf(current?.id)?.contextWindow ?? 0,
     maxTokens: () => modelOf(current?.id)?.maxTokens,
     retryHint,
     renderer: (tool) => {
@@ -541,7 +561,10 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     screen.status({ session: s.id, model: modelOf(s.id)?.model ?? "(no model)", context: undefined, cache: undefined, spent: undefined, speed: undefined });
     // 状态栏上插件自己的段落跟着换：新会话的显示出来，旧会话的留着（换回去还在）
     bridge.show(s.id);
-    if (resumed) await view.replay(await s.history(), true);
+    if (resumed) await view.replay(await s.history());
+    // 恢复的会话：jade/cost 从日志里接着算出来的用量
+    const usage = safely(() => cost?.usage?.(s.id), undefined);
+    if (usage) showUsage(usage);
     bridge.release();
     unsubscribe = s.subscribe(onNotice);
     if (!resumed) return;
@@ -639,6 +662,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     await input.stop();
     keyAbort.abort(new Error("exiting"));
     safely(() => offModel?.(), undefined);
+    safely(() => offUsage?.(), undefined);
     unsubscribe?.();
     await screen.close();
     bridge.detach();

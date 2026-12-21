@@ -1,10 +1,10 @@
 {
   "id": "jade/tui",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "api": "^2",
   "entry": "./index.ts",
   "provides": ["frontend@1", "ui@1"],
   "requires": ["commands@1", "keys@1", "renderers@1"],
-  "optional": ["models@1", "completions@1", "sessions@1"],
+  "optional": ["models@1", "completions@1", "sessions@1", "cost@1"],
   "frontend": { "name": "tui", "default": true }
 }

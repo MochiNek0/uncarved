@@ -72,7 +72,7 @@ async function until(check: () => boolean, ms = 5000) {
 }
 
 /** 一个 $JADE_HOME 和工作目录，带假模型插件 */
-async function setup() {
+async function setup(disabled: string[] = []) {
   const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-tui-")));
   tmp.push(home);
   const cwd = path.join(home, "work");
@@ -83,6 +83,7 @@ async function setup() {
   await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
   // 不读这台机器上的 ~/.claude/CLAUDE.md
   await writeFile(path.join(home, "config.json"), JSON.stringify({ "jade/prompts": { claudeInstructions: false } }));
+  if (disabled.length) await writeFile(path.join(home, "plugins.json"), JSON.stringify({ disabled }));
   const start = () =>
     PluginHost.start({
       roots: [
@@ -92,6 +93,7 @@ async function setup() {
       home,
       cwd,
       report: () => {},
+      ...(disabled.length ? { disabled } : {}),
     });
   return { home, cwd, start };
 }
@@ -696,5 +698,28 @@ test("an interrupted turn does not suggest /retry when no plugin provides that c
     await done;
   } finally {
     await host.close();
+  }
+});
+
+test("the status bar's usage (context, tokens in and out) comes from jade/cost, and is not there without it", async () => {
+  for (const withCost of [true, false]) {
+    const { start } = await setup(withCost ? [] : ["jade/cost"]);
+    g.__script = [{ content: [{ kind: "text", text: "answer", origin: MODEL, trust: "trusted" }], stopReason: "end", usage: { inputTokens: 300, outputTokens: 20 } }];
+    const t = fakeTerminal();
+    const host = await start();
+    try {
+      const done = host.service<Frontend>("frontend@1")!.run({ argv: ["hello"], sessions: host.sessions, signal: new AbortController().signal });
+      await until(() => t.output().includes("answer"));
+      if (withCost) await until(() => t.output().includes("300 in / 20 out"));
+      else {
+        await sleep(300);
+        expect(t.output()).not.toContain("300 in / 20 out");
+      }
+      await t.type("/exit");
+      await t.type("\r");
+      expect(await done).toBe(0);
+    } finally {
+      await host.close();
+    }
   }
 });

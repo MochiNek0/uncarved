@@ -1219,6 +1219,17 @@ function StatusBar(props: { app: App }) {
           )}
         </For>
       </div>
+      <For each={slots.status("right").filter((it) => (it.order ?? 0) < 0)}>
+        {(it) => (
+          <SlotMount
+            class="status-slot"
+            plugin={it.plugin}
+            key={`${it.plugin}:${it.id}`}
+            context={() => createWebContext(props.app, it.plugin)}
+            render={(el, ctx) => it.render(el, ctx)}
+          />
+        )}
+      </For>
       <For each={statusKeys()}>
         {(plugin) => (
           <Show when={s()?.status[plugin]}>
@@ -1230,7 +1241,7 @@ function StatusBar(props: { app: App }) {
           </Show>
         )}
       </For>
-      <For each={slots.status("right")}>
+      <For each={slots.status("right").filter((it) => (it.order ?? 0) >= 0)}>
         {(it) => (
           <SlotMount
             class="status-slot"

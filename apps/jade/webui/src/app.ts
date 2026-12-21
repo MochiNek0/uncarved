@@ -640,6 +640,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     for (const f of folders) ensureWorkspace(f, true);
     setState("folders", folders.map(keyOf));
     if (home) setState("home", ensureWorkspace(home, false));
+    // 起 jade 要的工作区有了：之前插件经 plugin/call 来的调用接着走（pluginCall）
+    bootReady();
     // 没装 jade：中间是装 jade 的页，装好了再起（findJade）
     if (options.setup && !(await findJade(false))) {
       if (first) pin(first);
@@ -1084,6 +1086,16 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
    * 设置里问哪个 jade（模型、权限模式、插件是整个 JADE_HOME 的，哪个都一样）：现在看的；没有时用起着的任意一个，
    * 都没起时用户目录的（设置页把它起起来）
    */
+  /** boot 定下了加过的文件夹和用户目录（pluginCall 等它） */
+  let booted = false;
+  let bootReady!: () => void;
+  const bootWait = new Promise<void>((r) => {
+    bootReady = () => {
+      booted = true;
+      r();
+    };
+  });
+
   const settingsWs = () => {
     connsVer();
     return currentWs() ?? [...conns.keys()][0] ?? state.home;
@@ -1105,7 +1117,13 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const showPage = (id: string | undefined) => setState("page", id);
 
   async function pluginCall<T = unknown>(plugin: string, service: string, method: string, args: readonly unknown[] = [], cwd?: string): Promise<T> {
-    const ws = cwd ? ensureWorkspace(cwd, false) : settingsWs();
+    let ws = cwd ? ensureWorkspace(cwd, false) : settingsWs();
+    // 界面刚起来、还不知道用哪个工作区（概览页的卡片挂载时 boot 还没走到）：等 boot 定下来再调用，不当作 jade 没在运行
+    if (!ws && !booted) {
+      // 没有 boot 的页（拿不到用户目录）不会等到：最多等一会儿
+      await Promise.race([bootWait, new Promise((r) => setTimeout(r, 10_000))]);
+      ws = settingsWs();
+    }
     if (!ws) throw new Error(m().notRunning);
     const r = await request<{ result?: T }>(ws, "plugin/call", { plugin, service, method, args: [...args] });
     return r.result as T;

@@ -53,3 +53,10 @@ test("usage: a snapshot brings back the totals, the context and the cache averag
   expect(n.responded(responded({ inputTokens: 1000, outputTokens: 0, cacheReadTokens: 0 }))?.cache).toEqual({ last: 0, avg: 0.25 });
   expect(n.restore({ nonsense: true })).toEqual({});
 });
+
+test("usage: a sub-agent's usage comes from the jade/task/subagent event", () => {
+  const m = new UsageMeter();
+  const subagent = { seq: 3, type: "jade/task/subagent", at: "", origin: { by: "plugin", id: "jade/task" }, data: { toolUseId: "t1", usage: { inputTokens: 40, outputTokens: 4 } } } as unknown as LogEvent;
+  const completed = { seq: 4, type: "tool.completed", at: "", origin: { by: "kernel" }, data: { toolUseId: "t1", content: [], child: { sessionId: "child-1" } } } as unknown as LogEvent;
+  expect(m.replay([completed, subagent])).toEqual({ spent: { input: 40, output: 4 } });
+});

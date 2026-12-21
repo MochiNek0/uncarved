@@ -3,7 +3,7 @@
 //
 // 只负责显示和统计，不驱动运行时；前端（frontend.ts）用 lastEnd、turnFailed 决定接下来做什么。
 
-import type { Block, EventDataMap, LogEvent, PendingCall, Runtime, TurnEndReason, Usage } from "uncarved";
+import type { Block, EventDataMap, LogEvent, PendingCall, Runtime, TurnEndReason } from "uncarved";
 import type { EventRenderer, ToolRenderer } from "../renderers/types.ts";
 import { clip, clipStyled, detailsOf, preview, summarize } from "./render.ts";
 import { bold, cyan, dim, green, red, yellow, type Screen } from "./screen.ts";
@@ -13,8 +13,6 @@ export type Notice = Parameters<Parameters<Runtime["subscribe"]>[0]>[0];
 export interface TranscriptOptions {
   screen: Screen;
   cwd: string;
-  /** 模型的上下文窗口（状态栏显示用） */
-  contextWindow(): number;
   /** 每次回复的输出上限（回复被截断时的提示用）；没有时说是服务的默认值 */
   maxTokens?(): number | undefined;
   /** 上一轮失败后怎样不加消息重新请求（一行提示）；不能时 undefined */
@@ -27,12 +25,10 @@ export interface TranscriptOptions {
 
 export interface Transcript {
   onNotice(n: Notice): void;
-  /** 恢复的会话里已有的内容：show 为 true 时重新显示对话，否则只统计用量 */
-  replay(events: LogEvent[], show: boolean): Promise<void>;
+  /** 恢复的会话里已有的内容：重新显示对话（用量、上下文、速度来自 jade/cost 的 cost@1，不在这里算） */
+  replay(events: LogEvent[]): Promise<void>;
   /** 把用户的输入回显到输出里 */
   echo(text: string): void;
-  /** 本会话的用量，包括子 Agent 和压缩 */
-  readonly usage: Readonly<Required<Usage>>;
   /** 最近一轮的结束原因；宿主开始新一轮前清掉 */
   lastEnd: TurnEndReason | undefined;
   /** 最近一轮以错误结束时的错误信息 */
@@ -55,92 +51,15 @@ const MAX_DETAIL_LINES = 2000;
 const MAX_ECHO_LINES = 12;
 const ECHO_HEAD_LINES = 6;
 
-/** 插件事件里的用量：只取数字字段 */
-function usageOf(u: unknown): Usage | undefined {
-  if (typeof u !== "object" || u === null) return undefined;
-  const out: Usage = {};
-  for (const k of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const) {
-    const v = (u as Record<string, unknown>)[k];
-    if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
-  }
-  return Object.keys(out).length ? out : undefined;
-}
-
 const textOf = (blocks: Block[]) => blocks.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("\n");
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export function transcript(opts: TranscriptOptions): Transcript {
   const { screen, cwd } = opts;
 
-  const usage: Required<Usage> = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
-  const addUsage = (u?: Usage) => {
-    for (const k of Object.keys(usage) as (keyof Usage)[]) usage[k] += u?.[k] ?? 0;
-    if (u) screen.status({ spent: { input: usage.inputTokens, output: usage.outputTokens } });
-  };
-  /**
-   * 一个事件带来的用量：模型回复；插件事件 data 里的 usage（压缩时的总结调用、auto 模式的审查这类插件自己发的请求，
-   * 还有 jade/task 记下的子 Agent 的用量）
-   */
-  function countUsage(e: LogEvent) {
-    if (e.type === "model.responded") addUsage((e as LogEvent<"model.responded">).data.usage);
-    else if (e.origin.by === "plugin") addUsage(usageOf((e.data as { usage?: unknown } | null)?.usage));
-  }
-
-  /**
-   * 报过缓存命中数的 provider/模型。有的服务只在命中时才带这个字段，报过一次之后没带就是没命中；
-   * 换了服务或模型要重新看，否则从报缓存的服务换到不报的，会一直显示 0%
-   */
-  let reportsCache: string | undefined;
-  /** reportsCache 那个模型在本会话里累计的输入和其中命中缓存的 token 数，算平均命中率；换模型时清零 */
-  const cached = { input: 0, read: 0 };
-  /** 上下文用量：最近一次回复的输入加输出，就是下一次请求的大致起点；以及这次输入的缓存命中率 */
-  function showContext(e: LogEvent<"model.responded">) {
-    const u = e.data.usage;
-    if (u?.inputTokens === undefined) return;
-    const by = e.origin.by === "model" ? `${e.origin.provider}/${e.origin.model}` : "";
-    if (u.cacheReadTokens !== undefined && reportsCache !== by) {
-      reportsCache = by;
-      cached.input = cached.read = 0;
-    }
-    let cache: { last: number; avg: number } | undefined;
-    if (reportsCache === by && u.inputTokens > 0) {
-      cached.input += u.inputTokens;
-      cached.read += u.cacheReadTokens ?? 0;
-      cache = { last: (u.cacheReadTokens ?? 0) / u.inputTokens, avg: cached.read / cached.input };
-    }
-    screen.status({ context: { used: u.inputTokens + (u.outputTokens ?? 0), limit: opts.contextWindow() }, cache });
-  }
-
-  /**
-   * 输出速度：从第一个增量开始计时（不算等待首个 token 的时间），输出中按字数估 token 数，每半秒更新一次状态栏；
-   * 回复结束后用服务端报的输出 token 数算准确值。工具参数的增量也算输出，只调用工具的回复同样从第一个增量开始计时。
-   * 一个增量都没收到的回复（不支持流式的服务）不更新速度：从发出请求开始算会把等待首个 token 的时间也算进去，数字偏低
-   */
-  const speed = { first: 0, estimate: 0, shown: 0 };
-  const startSpeed = () => {
-    speed.first = 0;
-    speed.estimate = 0;
-    toolChars = 0;
-  };
   /** 这次回复里工具参数已经生成的字数：写大文件时一写几分钟，显示出来才看得出不是卡住了 */
   let toolChars = 0;
   const toolLabel = () => (toolChars < 1000 ? "Writing" : `Writing (${Math.floor(toolChars / 1000)}k chars)`);
-  const trackSpeed = (text: string) => {
-    const now = Date.now();
-    if (!speed.first) speed.first = now;
-    const wide = text.match(/[^\x00-\x7f]/g)?.length ?? 0;
-    speed.estimate += (text.length - wide) / 4 + wide;
-    if (now - speed.shown < 500 || now - speed.first < 1000) return;
-    speed.shown = now;
-    screen.status({ speed: { tps: speed.estimate / ((now - speed.first) / 1000), live: true } });
-  };
-  const finishSpeed = (u: Usage | undefined) => {
-    const seconds = (Date.now() - speed.first) / 1000;
-    const tokens = u?.outputTokens ?? Math.round(speed.estimate);
-    if (speed.first && tokens > 0 && seconds >= 0.2) screen.status({ speed: { tps: tokens / seconds } });
-    speed.first = 0;
-    speed.estimate = 0;
-  };
 
   const toolNames = new Map<string, string>();
   /** 正在重新显示恢复的会话里已有的内容：只输出，不显示进行中的状态 */
@@ -206,7 +125,6 @@ export function transcript(opts: TranscriptOptions): Transcript {
   };
 
   const self: Transcript = {
-    usage,
     lastEnd: undefined,
     lastError: undefined,
     turnFailed: false,
@@ -234,9 +152,6 @@ export function transcript(opts: TranscriptOptions): Transcript {
       }
     },
     reset() {
-      for (const k of Object.keys(usage) as (keyof Usage)[]) usage[k] = 0;
-      reportsCache = undefined;
-      cached.input = cached.read = 0;
       toolNames.clear();
       for (const id of running) screen.progress(id, undefined);
       running.clear();
@@ -260,10 +175,9 @@ export function transcript(opts: TranscriptOptions): Transcript {
             screen.log(yellow("[output above discarded; retrying]"));
           }
           streamed = false;
-          startSpeed();
+          toolChars = 0;
           return;
         }
-        trackSpeed(n.delta.text);
         // 工具参数只用来计时，不显示；也不算已经输出了内容（重试时不用标记作废，回复结束时照常打印没流式输出的正文）
         if (n.delta.kind === "tool_input") {
           // 只在千位变了时更新，不让每个增量都重画
@@ -314,13 +228,10 @@ export function transcript(opts: TranscriptOptions): Transcript {
     switch (e.type) {
       case "model.requested":
         activity("Waiting for the model");
-        if (!replaying) startSpeed();
+        toolChars = 0;
         return;
       case "model.responded": {
         const d = e.data as EventDataMap["model.responded"];
-        countUsage(e);
-        showContext(e as LogEvent<"model.responded">);
-        if (!replaying) finishSpeed(d.usage);
         for (const b of d.content) if (b.kind === "tool_use") toolNames.set(b.id, b.name);
         // 不支持流式的 provider、重新显示历史：一次送出最终文本，和流式输出一样排版
         if (!streamed) {
@@ -443,12 +354,11 @@ export function transcript(opts: TranscriptOptions): Transcript {
   }
 
   /**
-   * 插件的事件：用量照常统计；插件为它注册了渲染器时由渲染器显示，
+   * 插件的事件：插件为它注册了渲染器时由渲染器显示，
    * 否则只有 ctx.emit("notice", { text, level? }) 写入的提示显示成 [插件 id] 文本
    */
   function renderPluginEvent(e: LogEvent) {
     if (e.origin.by !== "plugin") return;
-    countUsage(e);
     const found = opts.eventRenderer?.(e.type);
     if (!found) return renderPluginNotice(e);
     let shown: ReturnType<EventRenderer["render"]>;
@@ -472,14 +382,7 @@ export function transcript(opts: TranscriptOptions): Transcript {
     screen.log(d.level === "warning" ? yellow(line) : dim(line));
   }
 
-  async function replay(events: LogEvent[], show: boolean) {
-    if (!show) {
-      for (const e of events) {
-        countUsage(e);
-        if (e.type === "model.responded") showContext(e as LogEvent<"model.responded">);
-      }
-      return;
-    }
+  async function replay(events: LogEvent[]) {
     replaying = true;
     /** 等待用户审批的调用的参数，用户的决定记在之后的 input.received 里 */
     const asked = new Map<string, unknown>();

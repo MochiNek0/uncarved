@@ -21,7 +21,7 @@ Serves Jade's window as a web page at 127.0.0.1 and opens it in the browser.
 Each folder you open in it runs its own jade --desktop. Runs until Ctrl+C (or until stdin closes when it is not a terminal).
   --port <n>   listen on this port (default: the "port" setting of jade/webui, 4747; another one is picked when it is taken)
   --no-open    do not open the browser
-  folder       select this folder at start (default: the working directory, unless it is your home directory)
+  folder       select this folder at start (default: none, the start page; "." for the working directory)
 When stdout is not a terminal, the address is printed as one line of JSON, {"url": ...}, and the browser is not opened.`;
 
 /** 不能提问：问题都在各个工作区的 jade --desktop 里问 */
@@ -164,10 +164,6 @@ export default definePlugin({
             return 2;
           }
         }
-        const samePath = (a: string, b: string) =>
-          process.platform === "win32" ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
-        if (folder === undefined && !samePath(ctx.cwd, homedir())) folder = ctx.cwd;
-
         const uiDir = process.env.JADE_WEB_UI || fileURLToPath(new URL("./ui/", import.meta.url));
         if (!existsSync(path.join(uiDir, "web.html"))) {
           process.stderr.write(`jade: the window's files are missing (${uiDir}); in the repository, build them with: bun run --cwd apps/jade build\n`);

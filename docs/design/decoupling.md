@@ -1,6 +1,6 @@
 # 设计：插件彻底解耦——做功能不改 jade 本身
 
-> 状态：进行中 · 2026-12-21。已完成：第 5 节第 1 条（逐个停用插件的测试）和公开接口快照；4.2 的 `DEFAULT_PROVIDERS`、`plugin/event`、模型选择器、权限模式菜单、状态栏用量段和 Jade 更新迁成插槽，去掉 `model` 通知（见 4.2 末尾的进度）；`SessionControl.history()`；第 3 节的树外验收（先用本地打包的包，见第 3 节）。其余未开始
+> 状态：除第 3 节"用 npm 上的包跑树外验收"外都已做完 · 2026-12-21（分支 `feat/decoupling`，PR #14）。剩下的：发布后把树外验收换成 npm 上的包（第 3 节）；第 6 节末尾的完成标志要靠之后的发版周期检验；第 7 节缺口表的一项按"等第二个用的人"暂不做
 >
 > 相关：[jade.md](./jade.md) 第 2 节（原则）、3.3–3.5（服务、核心消费的契约、API 包）、5.1（dsh 的问题）、第 10 节（uncarved 可能缺的）；[web.md](./web.md)（插槽、`plugin/call`）；[desktop.md](./desktop.md)（桌面协议）；宪法 1.3
 
@@ -95,13 +95,14 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 - **`app.ts` 清点完了**：界面不再按服务名调插件（删掉 `serviceCall`，只剩测试自己的小函数）；`/cost` 不再写死在 `WINDOW_HAS` 里，改由 `jade/cost` 的状态栏段声明（`WebStatusItem.commands`，同 `WebPage.commands`），`WINDOW_HAS` 只剩窗口自己有界面的 `resume`、`clear`、`copy`。剩下的 `info.services.*` 是协议方法的能力开关（`completions`、`keys`、`rename`、`delete`、`pluginEvents`……），属于宿主。
 - **4.1 jade-api 只放核心**（2026-12-21）：删掉 `@uncarved/jade-api/services`、`/frontend`、`/usage`、`/diff`（和 `mentions.ts`）——类型早已拆到各插件的 `types.ts`，这里删的是 1.x 兼容副本，不留别名。`InputController` 是两个前端共用的运行时代码，按 web.md 第 7 节"几个插件共用的变成服务"，搬进 `jade/commands`，成了 `commands@1.input(setup)`（可选方法；撤回用的 `withdraw@1` 由 `jade/commands` 自己取，前端不再传）；类型（`InputView`、`InputSetup`、`Input`、`ImageInput`、`Submitted`）在 `plugins/commands/types.ts`。`suggested`、`suggestion` 只有终端界面用，跟着它走；`errorText` 认的是膜包出来的 `PluginError`，进了 jade-api 主入口。为此修了膜：普通对象里的 getter 经过膜原来会被当场取值冻住（`SessionManager.current` 在 `/clear` 之后就读不到新会话），现在留成 getter、每次读都以主人的身份重新取。`ui@1`、`frontend@1` 是核心自己用的（jade.md 3.4），留在 jade-api。
 - **命令的优先级不再看激活顺序**：`commands@1.register(command, { fallback: true })` 垫在同层的普通命令下面，不论先后。`jade/custom-commands` 的命令文件用它。原来同是 bundled 层、先注册的赢，`commands/clear.md` 能不能抢走 `/clear` 取决于两个插件谁先激活；`jade/commands` 多了一个可选依赖（`withdraw@1`）就改变了顺序，测试因此抓到。
-- **还没做**：用量段现在排在花费段之后（原来在前）；"通用"页（外观）和"关于"页仍是宿主自己的，它们只有窗口自己的设置，不打算迁；终端界面的用量（`tui/transcript.ts`）还是自己算，改用 `cost@1.usage` 只是插件之间去重，停用 jade/cost 时终端也会没了用量，暂不做。
+- **收尾**（2026-12-21）：用量段回到花费段之前——靠右的状态栏插槽项 `order` 小于 0 时排在插件的文字段（`ctx.status`）前面，`jade/cost` 的用量段用 -10。终端界面的用量（上下文、缓存命中率、速度、累计输入输出）不再自己算，改用 `cost@1.usage` 和 `subscribe`（`jade/tui` 的可选依赖），和桌面版同一份计算；停用 `jade/cost` 时两个界面都没有用量，功能跟着插件走。"通用"页（外观）和"关于"页仍是宿主自己的，它们只有窗口自己的设置，不迁
 
 ### 4.3 核心只加通用扩展点，不加功能
 
 - 每次因为某个功能要改核心时，先问：能不能换成一个通用扩展点，让这一类功能以后都不用改核心？
 - 例子一：不加"会话级系统提示词"这一个特例，而是让每个服务调用都带上它所在的会话。这一步已经做了（`Caller` 带 session）。
 - 例子二：要往日志里记新东西时，用带命名空间的 `derived` 事件配上投影 hook（宪法 3.2 已经允许），不再给核心加字段。
+- 清点（2026-12-21）：`apps/jade/src` 里没有点名任何插件、也没有某个功能的特例。留在核心的三样是有意的：没有审批插件时的兜底关卡（第 8 节，不交给插件）；子会话的委派说明 `DELEGATION`（说的是"子会话看不到父会话"这个机制本身，`jade/task`、`jade/computer` 共用）；`src/update.ts`（`jade update` 是插件坏了也要能用的救援路径，`jade/update` 经核心的 `update@1` 用它）。以后再出现"插件拿不到需要的东西"，按这一节先找通用扩展点，记进第 7 节
 - 核心和 jade-api 的公开接口做快照测试：任何对公开接口的改动都必须在 diff 里显式出现。已做（2026-12-21）：`scripts/public-api.mjs` 给每个发布的包（`uncarved`、`@uncarved/jade-api`、`@uncarved/jade`、store、provider、plugin-stdio）从 `exports` 的入口出发，用 `tsc` 只输出声明、顺着相对 import 收集用得到的 `.d.ts`，连同 `@uncarved/jade` 的 `plugins/*/types.ts`，写成 `api/<包>.api.md`；`packages/jade-api/test/public-api.test.ts` 比对，接口要改时 `bun run api:update` 连同快照一起提交。说明注释也在快照里，改公开接口的说明同样会出现在 diff 里。
 
 ## 5. 稳定性：用测试守住
@@ -127,7 +128,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 4. **4.2 收口**：方块图（`activity`）、`turn/diff`、轨迹（`session/trace`、`trace/details`）变成插件（三项都已做）的服务和插槽；加一条测试锁住协议的方法列表；清点 `webui/src/app.ts` 里还剩的功能。
 5. **4.1**：插件之间的约定（`ui@1`、`commands@1`、`frontend.ts` 的辅助函数等）搬到提供者插件的 `types.ts`，直接从 jade-api 删掉，不留废弃的别名；同时给这些服务写第 5 节的约定一致性测试。
 6. **第 5 节的故障注入测试。**（已做，2026-12-21）
-7. **发大版本的准备**（前两项已做，2026-12-21：`@uncarved/jade` 去掉了 `.` 入口，只剩 `./plugins/*/types`、`./plugins/*/contract`、`./contracts/*`；`@uncarved/jade-api` 2.0.0，核心只接受 `api: "^2"` 的插件；`@uncarved/jade` 0.10.0；桌面协议 3；没改动的包不升）：收窄 `@uncarved/jade` 的 `.` 入口（快照显示它导出了 `PluginHost`、`Sessions` 等核心内部的类，和第 8 节"不把内部模块暴露给插件"相反，要看清谁在用再定）；升各包版本、协议版本；树外验收改用 npm 上的包。发布由用户做。
+7. **发大版本的准备**（前两项已做，2026-12-21：`@uncarved/jade` 去掉了 `.` 入口，只剩 `./plugins/*/types`、`./plugins/*/contract`、`./contracts/*`；`@uncarved/jade-api` 2.0.0，核心只接受 `api: "^2"` 的插件；`@uncarved/jade` 0.10.0；桌面协议 3；没改动的包不升）：剩下：用户发布之后，树外验收改用 npm 上的包。
 
 完成的标志：连续一个发版周期里，新功能的提交只改 `apps/jade/plugins`（或树外插件），`apps/jade/src`、`packages/jade-api`、`apps/jade/webui/src`、`apps/desktop` 只因为机制改动或 bug 修复而变。
 

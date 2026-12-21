@@ -124,6 +124,7 @@ export interface WebComposerAction {
  */
 export interface WebStatusItem {
   id: string;
+  /** 同一侧按它排；靠右的小于 0 时排在插件的文字段（ctx.status，例如花费）前面，否则在后面 */
   order?: number;
   /** 放在左侧（分支/后台任务旁）还是右侧（默认，用量/状态段旁） */
   align?: "left" | "right";
