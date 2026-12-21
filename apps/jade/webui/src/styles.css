@@ -2580,6 +2580,10 @@ body.resizing .review {
   border-bottom: 1px solid var(--border);
   flex: none;
 }
+/* 还没有打开任何 tab 时藏掉底边线：避免和上面的窗口按钮行叠出两层空框，打开第一个 tab 再连成整条线 */
+.panel-tabs.empty {
+  border-bottom-color: transparent;
+}
 .panel-tab-list {
   flex: 1;
   min-width: 0;
@@ -4071,7 +4075,9 @@ dl.meta dd {
   min-height: 0;
   display: flex;
   position: relative;
-  overflow: hidden;
+  /* 只在水平方向裁掉滑到屏幕外的右栏（panel-full），纵向留 visible，让 .review::before 往上伸出的 32px 竖线能接到窗口顶 */
+  overflow-x: clip;
+  overflow-y: visible;
 }
 .window-controls {
   display: flex;

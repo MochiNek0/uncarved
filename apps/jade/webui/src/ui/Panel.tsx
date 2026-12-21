@@ -221,7 +221,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
   return (
     <aside ref={aside} class={`review ${isOpen() ? "open" : ""}`} style={{ width: `${props.width}px`, "--panel-w": `${props.width}px` }} inert={!props.shown} aria-hidden={!props.shown}>
       <div class="resize-handle left" onPointerDown={resize} title={m().dragResize} />
-      <div class="panel-tabs">
+      <div class={`panel-tabs ${active() ? "" : "empty"}`}>
         <div class="panel-tab-list" ref={tabList} onWheel={wheel}>
           <Show when={review()}>
             {(r) => <TabButton id={DIFF} icon={<SlotIcon name={changesKind()!.icon ?? "diff"} size={14} />} label={resolveText(changesKind()!.title, locale())} title={`${resolveText(changesKind()!.title, locale())} · ${r().path}`} onClose={() => a.closeReview()} />}
