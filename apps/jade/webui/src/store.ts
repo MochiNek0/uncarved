@@ -1,7 +1,6 @@
 // 外壳的状态：普通的对象，加上把 jade 的通知落进去的函数（desktop.md 第 6 节）。
 // 这些函数直接改传进来的对象，界面用 Solid 的 produce 调它们；测试直接拿普通对象测，不用窗口。
 
-import type { ActivityData } from "./activity.ts";
 import type { AskParams, CardBlock, FileChange, InitializeResult, InputParams, Item, SelectParams, SessionSummary, StatusSegment, Step, StepDetails, Text } from "./protocol.ts";
 
 /** 一个会话最多留这么多项，更早的丢掉，往上翻时再用 session/items 取（desktop.md 第 9 节） */
@@ -206,8 +205,6 @@ export interface AppState {
   settings?: SettingsPage;
   /** 中间显示的是插件注册的侧栏页（例如 jade/schedule 的定时任务页），盖住会话和空白页；选会话、文件夹、回方块图时关掉 */
   page?: string;
-  /** 空白页的方块图（activity）：几个指标各自按日期分组；还没取到时没有 */
-  activity?: ActivityData;
   /** 找不到 jade：中间是装 jade 的页（ui/Setup.tsx），装好、找到了就没有 */
   setup?: SetupState;
 }

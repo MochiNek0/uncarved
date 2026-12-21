@@ -1,6 +1,6 @@
-// 桌面版空白页的活跃度方块图（desktop.md 5.1 activity）：每天的人工消息、正常完成的轮次、Token 数和估算费用。
+// jade/activity 的统计（原来是 jade/desktop 的 activity 方法，decoupling.md 4.2）：每天的人工消息、正常完成的轮次、Token 数和估算费用。
 // 都从 $JADE_HOME/sessions 的日志里数。子 Agent 的对话不计消息、轮次和用量（它的用量由 jade/task 等插件记在根会话里）。
-// 日期按本机时区。日志只追加：每个文件按大小和修改时间记一份结果（$JADE_HOME/cache/desktop-activity.json），没变的不再读。
+// 日期按本机时区。日志只追加：每个文件按大小和修改时间记一份结果（$JADE_HOME/cache/activity.json），没变的不再读。
 // 用量按（半小时, 模型）合起来记，不是一条请求一条：缓存的大小跟着用过的时段走，不跟着请求数涨；
 // 费用在取的时候按那个半小时开头的单价算，单价改了也跟着变（峰谷价按半小时切，整点、半点的分界都对得上）。
 // 用别的日志存储（store@1）时这个目录是空的，方块图也是空的。
@@ -11,6 +11,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import type { Cost, Price, UsageSource } from "../cost/types.ts";
 import type { Usage } from "uncarved";
+import type { ActivityData } from "./types.ts";
 
 const PLUGIN_REQUEST = "";
 const USAGE_FIELDS = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const;
@@ -131,18 +132,7 @@ export interface ActivityOptions {
   userEvent?: (type: string) => boolean;
 }
 
-export interface ActivityResult {
-  /** 人工消息数（不含插件的自动续写、提醒，含一轮中途说的话） */
-  messages: Record<string, number>;
-  /** 正常完成的轮次 */
-  turns: Record<string, number>;
-  /** 中断或报错的轮次 */
-  interrupted: Record<string, number>;
-  /** 输入加输出的 Token 数（inputTokens 含缓存命中和写入的部分） */
-  tokens: Record<string, number>;
-  /** 货币 → 日期 → 金额；不同货币不换算。没有单价的模型只计 Token，不计费用 */
-  costs: Record<string, Record<string, number>>;
-}
+export type ActivityResult = ActivityData;
 
 /** 缓存的格式；改了数法时加一，旧的作废 */
 const VERSION = 10;
@@ -281,7 +271,7 @@ const memory = new Map<string, Record<string, LogCount>>();
 export async function activity(home: string, options: ActivityOptions = {}): Promise<ActivityResult> {
   const result: ActivityResult = { messages: {}, turns: {}, interrupted: {}, tokens: {}, costs: {} };
   const dir = path.join(home, "sessions");
-  const cacheFile = path.join(home, "cache", "desktop-activity.json");
+  const cacheFile = path.join(home, "cache", "activity.json");
   let names: string[];
   try {
     names = (await readdir(dir)).filter((n) => n.endsWith(".jsonl"));

@@ -4,7 +4,6 @@
 import { definePlugin, type Jade } from "@uncarved/jade-api";
 import type { Commands } from "../commands/types.ts";
 import type { Completions } from "../completions/types.ts";
-import type { Cost } from "../cost/types.ts";
 import type { Keys } from "../keys/types.ts";
 import type { Models } from "../models/types.ts";
 import type { Prompts } from "../prompts/types.ts";
@@ -49,7 +48,6 @@ export default definePlugin({
         ...optional("index", ctx.service<SessionIndex>("sessions@1")),
         ...optional("withdraw", ctx.service<Withdraw>("withdraw@1")),
         undo: () => ctx.service<Undo>("undo@1"),
-        cost: () => ctx.service<Cost>("cost@1"),
         ...optional("jade", ctx.service<Jade>("jade@1")),
       }),
     );

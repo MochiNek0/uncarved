@@ -6,7 +6,7 @@
 // - render 收到的是一个 DOM 元素，插件用什么框架都行；返回一个清理函数。
 // - 审批、ask_user 的问题、插件清单变化这些对话框由界面自己画，不开插槽。
 // - single / 优先级：同一个 id（或 block.type）只留一个，用户层 > bundled，同层按 plugin.json 的 replaces，否则先登记的胜。
-// - 稳定性：`page` 已经由内置插件（schedule、models、settings、modes、update）在真实页面上验证，`composer` 由 models（模型选择器）、modes（权限模式）验证，`status` 由 cost（用量段）验证；其余插槽目前标为 `@experimental`，
+// - 稳定性：`page` 已经由内置插件（schedule、models、settings、modes、update）在真实页面上验证，`composer` 由 models（模型选择器）、modes（权限模式）验证，`status` 由 cost（用量段）验证，`overview` 由 activity（方块图）验证；其余插槽目前标为 `@experimental`，
 //   在出现真实插件用法并冻结之前可能调整。
 
 /** 清理函数，卸载或撤销时调用 */
@@ -115,8 +115,8 @@ export interface WebStatusItem {
 }
 
 /**
- * 插槽：概览页（未选中工作区时的首页）上的自定义卡片
- * @experimental 尚无内置插件验证，冻结前形状可能调整
+ * 插槽：概览页（未选中工作区时的首页）上的卡片（jade/activity 的活跃度方块图用它），按 order 排在宿主的文件夹卡片前面。
+ * 宿主画卡片的边框；render 收到的元素是纵向排列、间距同宿主卡片的容器，没给 title 时插件自己画标题行（类 `overview-card-head`）
  */
 export interface WebOverviewCard {
   id: string;
@@ -256,7 +256,6 @@ export interface WebAPI {
   strings(spec: WebStrings): WebDisposer;
   composer(spec: WebComposerAction): WebDisposer;
   status(spec: WebStatusItem): WebDisposer;
-  /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   overview(spec: WebOverviewCard): WebDisposer;
   /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   messageAction(spec: WebMessageAction): WebDisposer;

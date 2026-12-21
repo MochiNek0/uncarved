@@ -1933,8 +1933,8 @@ export interface WebStatusItem {
     render(el: HTMLElement, ctx: WebContext): WebCleanup;
 }
 /**
- * 插槽：概览页（未选中工作区时的首页）上的自定义卡片
- * @experimental 尚无内置插件验证，冻结前形状可能调整
+ * 插槽：概览页（未选中工作区时的首页）上的卡片（jade/activity 的活跃度方块图用它），按 order 排在宿主的文件夹卡片前面。
+ * 宿主画卡片的边框；render 收到的元素是纵向排列、间距同宿主卡片的容器，没给 title 时插件自己画标题行（类 `overview-card-head`）
  */
 export interface WebOverviewCard {
     id: string;
@@ -2078,7 +2078,6 @@ export interface WebAPI {
     strings(spec: WebStrings): WebDisposer;
     composer(spec: WebComposerAction): WebDisposer;
     status(spec: WebStatusItem): WebDisposer;
-    /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
     overview(spec: WebOverviewCard): WebDisposer;
     /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
     messageAction(spec: WebMessageAction): WebDisposer;

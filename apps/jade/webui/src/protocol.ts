@@ -37,7 +37,7 @@ export interface InitializeResult {
   branch?: string;
   /** 活跃服务到提供它的插件 id 的映射（给 plugin/call 找替换了内置插件的提供者用） */
   providers?: Record<string, string>;
-  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; undo?: boolean; delete?: boolean; rename?: boolean; models?: boolean; activity?: boolean; plugins?: boolean; pluginCall?: boolean; pluginEvents?: boolean };
+  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; undo?: boolean; delete?: boolean; rename?: boolean; models?: boolean; plugins?: boolean; pluginCall?: boolean; pluginEvents?: boolean };
 }
 
 export interface Opened {

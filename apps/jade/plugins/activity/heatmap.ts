@@ -1,5 +1,9 @@
-// 空白页的方块图（ui/Overview.tsx）怎么算：一格一天、一列一周，颜色分四档；过去一年的几个数。
-// activity 给的是日期 YYYY-MM-DD（本机时区）→ 那天的数（人工消息、完成的轮次、Token、费用），按选的指标切换
+// 概览页的方块图（client.ts）怎么算：一格一天、一列一周，颜色分四档；过去一年的几个数。不碰 DOM，测试也用。
+// activity@1.summary 给的是日期 YYYY-MM-DD（本机时区）→ 那天的数（人工消息、完成的轮次、Token、费用），按选的指标切换
+
+import type { ActivityData } from "./types.ts";
+
+export type { ActivityData };
 
 const SYMBOLS: Record<string, string> = { USD: "$", CNY: "¥" };
 function money(amounts: Record<string, number>): string {
@@ -21,43 +25,16 @@ export function dayKey(d: Date): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-/** jade 的 activity 回的东西：几个指标各自按日期分组 */
-export interface ActivityData {
-  /** 人工消息（不含插件的自动续写、提醒，含一轮中途说的话） */
-  messages: Record<string, number>;
-  /** 正常完成的轮次 */
-  turns: Record<string, number>;
-  /** 中断或报错的轮次 */
-  interrupted: Record<string, number>;
-  /** 输入加输出的 Token 数 */
-  tokens: Record<string, number>;
-  /** 货币 → 日期 → 金额 */
-  costs: Record<string, Record<string, number>>;
-}
-
 /** 方块图与底下的数按哪个指标看 */
 export type Metric = "turns" | "messages" | "tokens" | "cost";
 
-/** 旧外壳只认的 activity 结果：日期 → 消息数（没有新指标时退回它） */
-export interface LegacyActivity {
-  days?: Record<string, number>;
-}
-
-/** 把 jade 回的东西换成各指标的日期 → 数；费用按货币分开 */
+/** 把 activity@1 回的东西整理成各指标的日期 → 数（缺的、不对的当作空）；费用按货币分开 */
 export function metricsOf(raw: unknown): ActivityData {
-  const r = (typeof raw === "object" && raw !== null ? raw : {}) as Partial<ActivityData> & LegacyActivity;
+  const r = (typeof raw === "object" && raw !== null ? raw : {}) as Partial<ActivityData>;
   const obj = (v: unknown) => (typeof v === "object" && v !== null ? (v as Record<string, number>) : {});
   const costs: Record<string, Record<string, number>> = {};
   for (const [currency, days] of Object.entries(obj(r.costs))) costs[currency] = obj(days);
-  const legacy = obj(r.days);
-  const data: ActivityData = {
-    messages: Object.keys(obj(r.messages)).length ? obj(r.messages) : legacy,
-    turns: obj(r.turns),
-    interrupted: obj(r.interrupted),
-    tokens: obj(r.tokens),
-    costs,
-  };
-  return data;
+  return { messages: obj(r.messages), turns: obj(r.turns), interrupted: obj(r.interrupted), tokens: obj(r.tokens), costs };
 }
 
 /**

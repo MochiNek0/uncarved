@@ -5050,6 +5050,13 @@ button.switch.on .switch-knob {
   flex-direction: column;
   gap: 12px;
 }
+/* 插件的卡片（overview 插槽）：插件画的内容和宿主自己的卡片同样排 */
+.overview-slot-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
 .overview-card-head {
   display: flex;
   align-items: center;

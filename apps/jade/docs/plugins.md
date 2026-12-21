@@ -25,6 +25,7 @@ jade 自带的功能全是 `apps/jade/plugins/` 下的普通插件，和第三�
 | `jade/screenshot` | 无头浏览器截图交给模型看 |
 | `jade/custom-commands` | 把 Markdown 文件变成斜杠命令 |
 | `jade/hooks` | 在配置里写 shell 命令，工具调用前后、一轮结束时运行 |
+| `jade/activity` | 概览页（没选文件夹时）的活跃度方块图：每天的人工消息、完成的轮次、Token 和费用，从全部会话的日志数（`activity@1`） |
 | `jade/cost` | 按单价把 token 用量换算成钱（`/model` 里给模型填的，可以分时段、美元或人民币；或者配置里的），`/cost`；`/cost` 还列出提示缓存的命中率、Jade 改变请求前缀的次数（压缩、系统提示词……）和前缀没变却没命中的次数 |
 | `jade/steer` | 过时：一轮中途的话现在由内核并进这一轮。只为恢复旧会话（把当时说的话放回原处）和旧的 `steer@1` 接口留着 |
 | `jade/withdraw` | 按 esc 时模型还没回复的消息撤回、放回输入框，会话不换 |

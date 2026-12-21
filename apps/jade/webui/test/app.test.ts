@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createApp, type Storage } from "../src/app.ts";
-import { dayKey } from "../src/activity.ts";
+import { dayKey } from "../../plugins/activity/heatmap.ts";
 import type { Spawn } from "../src/jade.ts";
 import { PROTOCOL } from "../src/protocol.ts";
 import { slots } from "../src/slots.ts";
@@ -315,9 +315,9 @@ test("each folder has its own jade; the sidebar comes from the session index; an
   expect(again.running()).toEqual([wb]);
   expect(again.state.selected).toBeUndefined();
   expect(again.currentWs()).toBeUndefined();
-  // 方块图：今天完成的那一轮
-  await until(() => again.state.activity, "the activity");
-  expect(again.state.activity!.turns).toEqual({ [dayKey(new Date())]: 1 });
+  // 方块图（jade/activity 的浏览器一半经 plugin/call 取）：今天完成的那一轮
+  const activity = await again.pluginCall<{ turns: Record<string, number> }>("jade/activity", "activity@1", "summary");
+  expect(activity.turns).toEqual({ [dayKey(new Date())]: 1 });
   // 没选文件夹时设置问起着的那个
   expect(again.settingsWs()).toBe(wb);
   // 命令行给的文件夹选中它

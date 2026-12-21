@@ -9,7 +9,6 @@ import { createStore, produce } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
 import { type AskParams, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
-import { metricsOf } from "./activity.ts";
 import { linkPath, panel } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { slots } from "./slots.ts";
@@ -653,7 +652,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     if (first || ws) setState("listing", true);
     const c = first ? await addFolder(first) : ws ? await connect(ws) : undefined;
     if (!c) setState("listing", false);
-    void loadActivity();
   }
 
   /**
@@ -722,16 +720,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   }
 
   /** 空白页的方块图：每天的人工消息、完成的轮次、Token 和费用，问任意一个起着、能数的 jade（全部目录的） */
-  async function loadActivity() {
-    const found = [...conns].find(([k]) => state.workspaces[k]?.info?.services.activity);
-    if (!found) return;
-    try {
-      const raw = await found[1].request<unknown>("activity", {});
-      setState("activity", metricsOf(raw));
-    } catch {
-      // 方块图照旧
-    }
-  }
+
 
   /** 加一个文件夹（已经有的就是选中它），起它的 jade */
   async function addFolder(cwd: string) {
@@ -1406,7 +1395,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     restart,
     restarts,
     reconnect,
-    loadActivity,
     openSettings,
     closeSettings,
     showPage,

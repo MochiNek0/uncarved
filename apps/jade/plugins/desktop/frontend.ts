@@ -13,7 +13,6 @@ import { errorText, type ImageInput, InputController } from "@uncarved/jade-api/
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
 import type { Commands } from "../commands/types.ts";
 import type { Completions } from "../completions/types.ts";
-import type { Cost } from "../cost/types.ts";
 import type { Keys } from "../keys/types.ts";
 import type { Models } from "../models/types.ts";
 import type { CardBlock, FileChange, Renderers } from "../renderers/types.ts";
@@ -94,8 +93,6 @@ export interface DesktopServices {
   withdraw?: Withdraw;
   /** 取的时候再取，desktop 的 process() 里还拿不到 */
   undo?: () => Undo | undefined;
-  /** 取的时候再取。jade/cost 的单价，方块图按事件时间算每天的费用 */
-  cost?: () => Cost | undefined;
   /** 每个插件的状态、服务提供者列表和 plugin/call（jade@1） */
   jade?: Jade;
 }
@@ -694,7 +691,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
             delete: opts.sessions.delete !== undefined && opts.sessions.canDelete?.() !== false,
             rename: index?.rename !== undefined,
             models: models?.saveService !== undefined,
-            activity: true,
             plugins: providers["settings@1"] !== undefined,
             pluginCall: services.jade?.call !== undefined,
             pluginEvents: services.jade?.subscribe !== undefined,
@@ -713,13 +709,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         };
         const workspaces = (await index.all()).map((w) => ({ cwd: w.cwd, sessions: w.sessions.slice(0, limitOf(w.cwd)), more: w.sessions.length > limitOf(w.cwd) }));
         return { workspaces };
-      }
-      // 空白页的方块图：每天的人工消息、完成的轮次、Token 和估算费用（全部目录的）
-      case "activity": {
-        const { activity } = await import("./activity.ts");
-        const result = await activity(home, { cost: services.cost?.(), currentModel: () => models?.current()?.model ?? "", userEvent });
-        // days：这次之前的外壳只认它（每天的消息数）
-        return { ...result, days: result.messages };
       }
       // 删掉会话（侧栏）：日志连同子 Agent 的会话，删了恢复不了。开着的（这个 jade 的标签页里、别的 jade 里）不删，外壳先关掉自己开着的
       case "session/delete": {

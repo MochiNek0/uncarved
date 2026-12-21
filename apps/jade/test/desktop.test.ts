@@ -486,7 +486,7 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
-  test("activity counts human messages, finished turns, changed files and cost per day across sessions, not a sub-agent's", async () => {
+  test("jade/activity (activity@1.summary) counts human messages, finished turns, changed files and cost per day across sessions, not a sub-agent's", async () => {
     const d = await desktop([{ say: "one" }, { say: "two" }], [], { "jade/cost": { prices: { s1: { input: 10, output: 20 } } } });
     // 子 Agent 的会话（session.started 带 parent）和别的种类的输入不算
     const sessions = path.join(d.home, "sessions");
@@ -531,7 +531,10 @@ describe("jade --desktop", () => {
       return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
     };
     const old = day(at);
-    const result = await d.call("activity");
+    const summary = async () => (await d.call("plugin/call", { plugin: "jade/activity", service: "activity@1", method: "summary" })).result;
+    // 协议里没有 activity 方法了：方块图归 jade/activity
+    expect(await d.call("activity")).toMatchObject({ error: { code: -32601 } });
+    const result = await summary();
     expect(result.messages).toEqual({ [old]: 6 });
     expect(result.turns).toEqual({ [old]: 2 });
     expect(result.interrupted).toEqual({ [old]: 2 });
@@ -543,11 +546,11 @@ describe("jade --desktop", () => {
     await d.call("session/submit", { session: s, text: "again" });
     await d.turnEnded(s, 2);
     const today = day(new Date().toISOString());
-    const again = await d.call("activity");
+    const again = await summary();
     expect(again.messages).toEqual({ [old]: 6, [today]: 2 });
     expect(again.turns).toEqual({ [old]: 2, [today]: 2 });
     // 结果按文件记在缓存里；用量按（半小时, 模型）合计，不是一条请求一条
-    const cached = JSON.parse(await readFile(path.join(d.home, "cache", "desktop-activity.json"), "utf8"));
+    const cached = JSON.parse(await readFile(path.join(d.home, "cache", "activity.json"), "utf8"));
     expect(cached.logs["old.jsonl"].usage).toHaveLength(2);
     expect(cached.logs["child.jsonl"].usage).toEqual([]);
     d.end();
@@ -557,7 +560,8 @@ describe("jade --desktop", () => {
   test("settings@1 via plugin/call gives every plugin's state and changes registered settings; old plugins/* methods are removed", async () => {
     const d = await desktop([]);
     const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
-    expect(info.services).toMatchObject({ activity: true, plugins: true });
+    expect(info.services).toMatchObject({ plugins: true });
+    expect(info.services).not.toHaveProperty("activity");
     // 旧的 plugins/* 已从协议删掉
     expect(await d.call("plugins/list")).toMatchObject({ error: { code: -32601 } });
     expect(await d.call("plugins/set", { plugin: "jade/suggest", key: "enabled", value: true })).toMatchObject({ error: { code: -32601 } });
