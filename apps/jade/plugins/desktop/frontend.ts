@@ -334,9 +334,14 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         if (op === "add" && item.kind === "turn" && undo?.changes) {
           const s = t.s;
           setTimeout(() => {
-            void withChanges(s, items, item).then((next) => {
-              if (next !== item && t.s === s && !t.closed) send(t, "update", next);
-            });
+            if (t.closed || t.s !== s) return;
+            // 一轮刚结束就退出（stdin 结束、换会话）：作用域已关闭，再用 undo 会抛 StaleContext，这时不用补了
+            withChanges(s, items, item).then(
+              (next) => {
+                if (next !== item && t.s === s && !t.closed) send(t, "update", next);
+              },
+              () => {},
+            );
           }, 0);
         }
       },

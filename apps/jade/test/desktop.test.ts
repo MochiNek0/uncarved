@@ -71,9 +71,11 @@ const opened = new Set();`;
 type Step = { say: string; delay?: number; usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number } } | { tool: { name: string; input: unknown }; delay?: number };
 type Message = { jsonrpc: "2.0"; id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { code: number; message: string } };
 
-async function desktop(script: Step[], childScript: Step[] = [], config?: Record<string, unknown>) {
+async function desktop(script: Step[], childScript: Step[] = [], config?: Record<string, unknown>, disabled: string[] = []) {
   const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-home-")));
   if (config) await writeFile(path.join(home, "config.json"), JSON.stringify(config));
+  // 和 jade plugins disable 写的是同一个文件（src/state.ts）
+  if (disabled.length) await writeFile(path.join(home, "plugins.json"), JSON.stringify({ disabled }));
   const cwd = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-cwd-")));
   tmp.push(home, cwd);
   const dir = path.join(home, "plugins", "fake-model");
@@ -761,4 +763,56 @@ describe("jade --desktop", () => {
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);
+});
+
+// 插件之间只经服务、按 plugin.json 的 requires / optional 相连：关掉任何一个内置插件（连同 requires 它的），
+// 窗口照样能握手、开会话、跑完一轮，jade 不报错。--desktop 自己要的三个（desktop、commands、renderers）除外；
+// jade/models 已被假模型替换掉
+describe("jade --desktop with one bundled plugin disabled", () => {
+  const KEEP = new Set(["jade/desktop", "jade/commands", "jade/renderers", "jade/models"]);
+  const bundled = async () => {
+    const root = path.resolve(import.meta.dir, "../plugins");
+    const ids: string[] = [];
+    for (const name of (await import("node:fs/promises").then((f) => f.readdir(root))).sort()) {
+      const file = path.join(root, name, "plugin.json");
+      if (existsSync(file)) ids.push((JSON.parse(await readFile(file, "utf8")) as { id: string }).id);
+    }
+    return ids.filter((id) => !KEEP.has(id));
+  };
+
+  test("every other bundled plugin can be disabled", async () => {
+    const ids = await bundled();
+    expect(ids.length).toBeGreaterThan(30);
+    const failures: string[] = [];
+    const one = async (id: string) => {
+      const d = await desktop([{ say: "hi" }], [], undefined, [id]);
+      try {
+        const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
+        if (info?.error) throw new Error(`initialize: ${info.error.message}`);
+        // 前端只经 initialize 报告的提供者调用别的插件：关掉的不能还被报告出来
+        if (Object.values(info.providers ?? {}).includes(id)) throw new Error(`initialize still reports ${id} as a provider`);
+        const opened = await d.call("session/open");
+        if (opened?.error) throw new Error(`session/open: ${opened.error.message}`);
+        const submitted = await d.call("session/submit", { session: opened.session, text: "hello" });
+        if (submitted?.error) throw new Error(`session/submit: ${submitted.error.message}`);
+        await d.turnEnded(opened.session);
+        const turn = d.items(opened.session).find((i) => i.kind === "turn");
+        if (turn?.reason !== undefined && turn.reason !== "end") throw new Error(`turn ended: ${JSON.stringify(turn)}`);
+        d.end();
+        const code = await d.exited;
+        if (code !== 0) throw new Error(`exit code ${code}`);
+        const err = d.stderr().split("\n").filter((l) => /error|failed|cannot|TypeError/i.test(l));
+        if (err.length) throw new Error(`stderr: ${err.slice(0, 3).join(" / ")}`);
+      } catch (e) {
+        d.end();
+        failures.push(`${id}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    };
+    // 每个都要起一次 jade：几个一起跑
+    const queue = [...ids];
+    await Promise.all(Array.from({ length: 4 }, async () => {
+      for (let id = queue.shift(); id !== undefined; id = queue.shift()) await one(id);
+    }));
+    expect(failures).toEqual([]);
+  }, 300_000);
 });

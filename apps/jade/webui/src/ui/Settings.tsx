@@ -206,7 +206,8 @@ async function syncJadeUpdates(app: App, ws: string | undefined, patch: Record<s
   const targets = new Set([...(ws ? [ws] : []), ...app.running()]);
   const [key, value] = Object.entries(patch)[0]!;
   for (const target of [...targets].filter((target) => app.state.workspaces[target]?.info?.services.plugins)) {
-    const updatePlugin = app.state.workspaces[target]?.info?.providers?.["updates@1"] ?? "jade/update";
+    const updatePlugin = app.provider(target, "updates@1");
+    if (!updatePlugin) continue;
     try {
       await app.serviceCall(target, "settings@1", "set", [updatePlugin, key, value]);
     } catch (e) {

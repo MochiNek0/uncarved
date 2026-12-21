@@ -433,12 +433,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /** 握手后：命令、补全的触发字符、插件的键、权限模式（取不到的就没有） */
   async function extras(ws: string, c: Connection, info: InitializeResult) {
     const get = <T>(method: string, ok: boolean) => (ok ? c.request<T>(method, {}).catch(() => undefined) : Promise.resolve(undefined));
-    const modesProvider = info.providers?.["modes@1"] ?? "jade/modes";
+    const modesProvider = info.providers?.["modes@1"];
     const [commands, completions, keys, modes] = await Promise.all([
       get<CommandInfo[]>("commands/list", true),
       get<CompletionInfo[]>("completions/list", info.services.completions),
       get<{ key: string }[]>("keys/list", info.services.keys),
-      info.services.modes
+      info.services.modes && modesProvider
         ? c
             .request<{ result?: { modes: { name: string; description: string }[] } }>("plugin/call", { plugin: modesProvider, service: "modes@1", method: "state", args: [] })
             .then((r) => r.result)
@@ -1086,17 +1086,17 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     return currentWs() ?? [...conns.keys()][0] ?? state.home;
   };
 
-  /** 经 plugin/call 调用某个工作区里提供 service 的活跃插件（优先用 initialize 报告的提供者，替换内置插件时照样成立） */
-  const DEFAULT_PROVIDERS: Record<string, string> = {
-    "models@1": "jade/models",
-    "modes@1": "jade/modes",
-    "settings@1": "jade/settings",
-    "updates@1": "jade/update",
-  };
+  /**
+   * 某个工作区里谁提供 service：只看 initialize 报告的 providers（关掉、换掉内置插件时照样对）。
+   * 不猜内置插件的 id：没有提供者就是没有这项功能，界面把对应的入口藏起来
+   */
+  const provider = (ws: string, service: string): string | undefined => state.workspaces[ws]?.info?.providers?.[service];
+
+  /** 经 plugin/call 调用某个工作区里提供 service 的活跃插件 */
   async function serviceCall<T = unknown>(ws: string, service: string, method: string, args: readonly unknown[] = []): Promise<T> {
     const c = await connect(ws);
     if (!c) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
-    const plugin = state.workspaces[ws]?.info?.providers?.[service] ?? DEFAULT_PROVIDERS[service];
+    const plugin = provider(ws, service);
     if (!plugin) throw new Error(`service ${service} is not available`);
     const r = await request<{ result?: T }>(ws, "plugin/call", { plugin, service, method, args: [...args] });
     return r.result as T;
@@ -1398,6 +1398,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     showPage,
     pluginCall,
     serviceCall,
+    provider,
     sendIn,
     showView,
     selectStep,

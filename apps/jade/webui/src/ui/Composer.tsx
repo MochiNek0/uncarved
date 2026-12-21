@@ -409,7 +409,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
           <ComposerSlots app={props.app} align="left" />
           <span class="spacer" />
           <ComposerSlots app={props.app} align="right" />
-          <Show when={ws()}>{(k) => <ModelPicker app={props.app} ws={k()} {...(props.s && !props.s.loading ? { session: props.s.id } : {})} />}</Show>
+          <Show when={ws() && (!w()?.info || props.app.provider(ws()!, "models@1")) ? ws() : undefined}>{(k) => <ModelPicker app={props.app} ws={k()} {...(props.s && !props.s.loading ? { session: props.s.id } : {})} />}</Show>
           <Show when={props.s?.busy}>
             <button class="round stop" onClick={() => props.app.abort(props.s!.id)} title={m().stop}>
               <I.stop size={13} />
