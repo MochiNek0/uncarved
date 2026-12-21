@@ -262,6 +262,41 @@ fn jade_command() -> Result<(PathBuf, Vec<String>), String> {
     Ok(direct_node(&found, &search_path()).unwrap_or((found, Vec::new())))
 }
 
+/// 旧的 jade 起不了窗口时的错误（启动页认这句话，显示成"jade 太旧"并把"更新 jade"作为主按钮，src/main.tsx）
+const JADE_TOO_OLD: &str = "jade is too old for this app (it needs jade --web). Update jade, then try again.";
+
+/// 要起的 jade 所在的 npm 包目录（里面的 package.json 是 @uncarved/jade）。认不出时 None（例如别的包装脚本）：这时不预先检查，
+/// 起了再看（start_web 里看 stderr）
+fn jade_package_dir(program: &Path, args: &[String]) -> Option<PathBuf> {
+    let is_jade = |dir: &Path| {
+        fs::read_to_string(dir.join("package.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .is_some_and(|v| v.get("name").and_then(|n| n.as_str()) == Some(JADE_PACKAGE))
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // node <…>/bin/jade.js：脚本是第一个以 .js 结尾的参数（direct_node、JADE_DESKTOP_JADE="bun …/bin/jade.js"）
+    if let Some(script) = args.iter().find(|a| a.ends_with(".js")) {
+        if let Some(dir) = Path::new(script).parent().and_then(Path::parent) {
+            candidates.push(dir.to_path_buf());
+        }
+    }
+    // macOS、Linux：PATH 里的 jade 是指向 <包>/bin/jade.js 的链接
+    if let Some(dir) = fs::canonicalize(program).ok().as_deref().and_then(Path::parent).and_then(Path::parent) {
+        candidates.push(dir.to_path_buf());
+    }
+    // Windows 上认不出的 .cmd：npm 把包放在 .cmd 旁边的 node_modules 里
+    if let Some(dir) = program.parent() {
+        candidates.push(JADE_PACKAGE.split('/').fold(dir.join("node_modules"), |p, c| p.join(c)));
+    }
+    candidates.into_iter().find(|d| is_jade(d))
+}
+
+/// 这个 jade 包有没有 --web：它由内置插件 jade/webui 提供
+fn has_web(package: &Path) -> bool {
+    package.join("plugins").join("webui").join("plugin.json").is_file()
+}
+
 /// Windows 上 npm 装的是 jade.cmd：直接起它的话子进程是 cmd.exe，node 是孙子进程，结束 cmd.exe（jade_stop 过了时间、关窗口时）
 /// 留下 node 一直跑。认得出 npm 的 .cmd（最后一行是 "%_prog%" "%dp0%\…\jade.js" %*）时改成直接起 node 跑那个脚本，
 /// 和 macOS、Linux 上一样子进程就是 node；node 用 .cmd 旁边的 node.exe（npm 这样找），没有就从 PATH 找。认不出时照旧起它，结束时连同它起的 jade 一起结束（见 kill）
@@ -513,6 +548,10 @@ async fn web_start(app: AppHandle, webview: tauri::Webview) -> Result<String, St
 
 fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
     let (program, args) = jade_command()?;
+    // 先看装的 jade 有没有 --web：旧的不认它，起了只会报一句看不懂的错
+    if jade_package_dir(&program, &args).is_some_and(|dir| !has_web(&dir)) {
+        return Err(JADE_TOO_OLD.into());
+    }
     let home = app.path().home_dir().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&program);
     cmd.args(&args)
@@ -620,7 +659,7 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
             let err = tail_text(&tail);
             let too_old = !out_tail.lock().unwrap().is_empty() || err.contains("unknown option --web") || err.contains("needs a terminal");
             let msg = if too_old {
-                "jade did not start its window: it may be too old for this app (it needs jade --web). Update jade, then try again.".into()
+                JADE_TOO_OLD.into()
             } else {
                 "jade exited before it started its window".into()
             };
@@ -1109,6 +1148,31 @@ fn stop_jades(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_installed_jade_without_the_webui_plugin_is_too_old() {
+        let root = std::env::temp_dir().join(format!("jade-pkg-{}", std::process::id()));
+        let pkg = root.join("node_modules").join("@uncarved").join("jade");
+        fs::create_dir_all(pkg.join("bin")).unwrap();
+        fs::write(pkg.join("package.json"), r#"{"name":"@uncarved/jade","version":"0.9.2"}"#).unwrap();
+        let script = pkg.join("bin").join("jade.js").to_string_lossy().into_owned();
+        let node = PathBuf::from("node");
+
+        // node <包>/bin/jade.js，和 npm 的 .cmd 旁边的 node_modules：都认得出包
+        let found = jade_package_dir(&node, &[script.clone()]).unwrap();
+        assert_eq!(fs::canonicalize(&found).unwrap(), fs::canonicalize(&pkg).unwrap());
+        assert!(jade_package_dir(&root.join("jade.cmd"), &[]).is_some());
+        assert!(!has_web(&found));
+
+        fs::create_dir_all(pkg.join("plugins").join("webui")).unwrap();
+        fs::write(pkg.join("plugins").join("webui").join("plugin.json"), "{}").unwrap();
+        assert!(has_web(&found));
+
+        // 别的包：认不出，不预先拦
+        fs::write(pkg.join("package.json"), r#"{"name":"something-else"}"#).unwrap();
+        assert!(jade_package_dir(&node, &[script]).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn an_npm_cmd_shim_runs_its_script_with_node_directly() {

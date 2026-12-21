@@ -45,6 +45,7 @@ const m = messages(
   {
     exited: "jade stopped.",
     failed: "jade could not start the window.",
+    tooOld: "This jade is too old for this app. Update jade, then it will start.",
     again: "Start again",
     update: "Update jade",
     installedNotFound: "npm says jade is installed, but it is still not found. Check that npm's global folder is on PATH, then Check again.",
@@ -52,6 +53,7 @@ const m = messages(
   {
     exited: "jade 停了。",
     failed: "jade 没能把窗口起来。",
+    tooOld: "装的 jade 太旧，这个版本的桌面版用不了。更新 jade 后就能启动。",
     again: "重新启动",
     update: "更新 jade",
     installedNotFound: "npm 说装好了，但还是找不到 jade。看看 npm 的全局目录在不在 PATH 里，然后点“重新检查”。",
@@ -69,6 +71,9 @@ function carry(): string {
 
 /** 没装 Node 时 Setup 指去的下载页：open_url 只放行它（和桌面版的发布页） */
 const openUrl = (url: string) => invoke<void>("open_url", { url });
+
+/** Rust 的 JADE_TOO_OLD（src-tauri/src/lib.rs）：装的 jade 没有 --web */
+const TOO_OLD = "jade is too old for this app";
 
 function hideSplash() {
   const el = document.getElementById("splash");
@@ -161,6 +166,21 @@ function Launcher() {
       </div>
       <Switch>
         <Match when={st.setup}>{(s) => <Setup app={{ installJade, recheck }} setup={s()} openUrl={openUrl} />}</Match>
+        <Match when={st.error !== undefined && st.error.includes(TOO_OLD)}>
+          <div class="setup launcher-error">
+            <h2>
+              <I.error size={18} /> {m().tooOld}
+            </h2>
+            <div class="row">
+              <button class="primary" disabled={busy()} onClick={() => void installJade()}>
+                <I.download size={14} /> {m().update}
+              </button>
+              <button disabled={busy()} onClick={() => void start(true)}>
+                {m().again}
+              </button>
+            </div>
+          </div>
+        </Match>
         <Match when={st.error !== undefined}>
           <div class="setup launcher-error">
             <h2>
