@@ -8,7 +8,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { ModelRequest } from "uncarved";
-import { PluginHost, type Session } from "../src/index.ts";
+import { PluginHost, type HostOptions, type Session } from "../src/index.ts";
 
 const BUNDLED = path.resolve(import.meta.dir, "../plugins");
 
@@ -62,7 +62,19 @@ const FAKE_MODEL = `export default { process(ctx) {
 } };`;
 
 /** config：$JADE_HOME/config.json 的内容；env：$JADE_HOME/.env 的内容；flags：选前端的命令行开关，例如 ["-p"] */
-export async function scripted(script: Step[], opts: { config?: unknown; env?: string; flags?: string[]; disabled?: string[] } = {}) {
+export async function scripted(
+  script: Step[],
+  opts: {
+    config?: unknown;
+    env?: string;
+    flags?: string[];
+    disabled?: string[];
+    /** 故障注入（HostOptions.inject） */
+    inject?: HostOptions["inject"];
+    /** 另外装的用户层插件：目录名 → plugin.json 和 index.mjs 的内容 */
+    plugins?: Record<string, { manifest: object; code: string }>;
+  } = {},
+) {
   const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-feat-home-")));
   const cwd = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-feat-cwd-")));
   tmp.push(home, cwd);
@@ -73,6 +85,11 @@ export async function scripted(script: Step[], opts: { config?: unknown; env?: s
     JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], replaces: ["jade/models"] }),
   );
   await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
+  for (const [name, p] of Object.entries(opts.plugins ?? {})) {
+    await mkdir(path.join(home, "plugins", name), { recursive: true });
+    await writeFile(path.join(home, "plugins", name, "plugin.json"), JSON.stringify({ version: "1.0.0", api: "^1", entry: "index.mjs", ...p.manifest }));
+    await writeFile(path.join(home, "plugins", name, "index.mjs"), p.code);
+  }
   if (opts.config) await writeFile(path.join(home, "config.json"), JSON.stringify(opts.config));
   if (opts.env !== undefined) await writeFile(path.join(home, ".env"), opts.env);
   if (opts.disabled?.length) await writeFile(path.join(home, "plugins.json"), JSON.stringify({ disabled: opts.disabled }));
@@ -89,6 +106,7 @@ export async function scripted(script: Step[], opts: { config?: unknown; env?: s
     cwd,
     report: (m) => reports.push(m),
     ...(opts.flags ? { flags: opts.flags } : {}),
+    ...(opts.inject ? { inject: opts.inject } : {}),
   });
   return { home, cwd, host, reports, requests: run.requests };
 }

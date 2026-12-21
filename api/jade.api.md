@@ -14,6 +14,8 @@ export declare const LAYERS: readonly PluginLayer[];
 /** 插件代码抛出的错误，标明归属 */
 export declare class PluginError extends Error {
     readonly plugin: string;
+    /** 出错的地方，例如 "renderers@1.tool"（服务方法）、"process"、"tool read_file" */
+    readonly where: string;
     constructor(plugin: string, where: string, cause: unknown);
 }
 /** 作用域已关闭之后还在用它的 ctx 或从它拿到的东西（4.1） */
@@ -61,6 +63,7 @@ export declare function treeHash(root: string): Promise<string>;
 import { type TrustOptions } from "uncarved";
 import { type CliCommand, type ClientPageManifest, type PluginLayer, type Secrets } from "./api.ts";
 import { type BrokenSource, type LayerRoot } from "./manifest.ts";
+import { type Inject } from "./membrane.ts";
 import { type Plan, type PlanState } from "./resolve.ts";
 import { Sessions } from "./session.ts";
 import { type Faults } from "./state.ts";
@@ -99,6 +102,11 @@ export interface HostOptions {
     trust?: TrustOptions;
     /** 要告诉用户的事（插件失败、被隔离、自动停用……），由前端或 CLI 显示 */
     report?: (message: string) => void;
+    /**
+     * 只给测试用：故障注入（decoupling.md 第 5 节）。每次经膜调用服务方法时问一次，返回的函数包住这次调用
+     * （例如不调用、直接抛错，或者返回一个永远不 resolve 的 Promise），出的错照常归提供者
+     */
+    inject?: Inject;
 }
 /** 核心自己提供的诊断服务（3.4），名字要和 api.ts 的 Jade 一致 */
 export declare const JADE_SERVICE = "jade@1";
@@ -347,7 +355,14 @@ export declare function wrap<T>(value: T, owner: Owner, depth?: number): T;
  * 调用方 caller 手里的服务句柄。每次访问检查：调用方没有过期、提供者仍然有效。
  * 方法以提供者身份执行，参数里的回调归调用方
  */
-export declare function serviceHandle<T extends object>(service: string, impl: object, provider: Owner, caller: Owner, isLive: () => boolean): T;
+/** 故障注入（测试用，decoupling.md 第 5 节）：包住一次服务方法调用，run 是真正的调用 */
+export type Inject = (call: {
+    service: string;
+    method: string;
+    provider: string;
+    caller: string;
+}) => ((run: () => unknown) => unknown) | undefined;
+export declare function serviceHandle<T extends object>(service: string, impl: object, provider: Owner, caller: Owner, isLive: () => boolean, inject?: Inject): T;
 ```
 
 ## rescue.d.ts

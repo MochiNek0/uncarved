@@ -169,7 +169,9 @@ export default definePlugin({
       return () => void watchers.delete(fn);
     };
     ctx.provide("sessions@1", { list, all, rename, subscribe } satisfies SessionIndex);
-    const commands = ctx.require<Commands>("commands@1");
+    // 命令是可选的：没有 commands@1（或者它出了错）时会话索引照样提供（桌面版侧栏、jade --continue），只是没有 /clear、/resume 这些命令
+    const commands = ctx.service<Commands>("commands@1");
+    if (!commands) return;
 
     commands.register({
       name: "rename",

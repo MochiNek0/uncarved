@@ -111,7 +111,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 | 测试 | 断言 | 状态 |
 |---|---|---|
 | 逐个停用插件 | 停用任一内置插件（desktop、commands、renderers 除外），`jade --desktop` 都能握手、开会话、跑完一轮，stderr 没有错误 | 已加（`test/desktop.test.ts`）；首次运行就抓到了 `jade/desktop` 退出时用已关闭作用域的竞态，已修 |
-| 故障注入 | 每个 hook、每个服务方法依次抛错或超时，这一轮都能结束，进程不退出，只隔离出错的那个插件 | 待做 |
+| 故障注入 | 每个 hook、每个服务方法依次抛错或超时，这一轮都能结束，进程不退出，只隔离出错的那个插件 | 已加（2026-12-21，`test/faults.test.ts`）：11 个 hook 点各让一个用户层插件的 hook 抛错、超时；先干净地跑一轮（读一个文件再回答），记下经过的服务方法（含启动、开会话），再经测试用的 `HostOptions.inject` 逐个让它抛错、让异步的永不返回。要求这一轮结束（挂住的按 esc 中止后结束）、之后再发一条也结束、没有归不到插件的错误、停掉的插件只有这次调用的双方。首次运行抓到两处：可选服务（`renderers@1`、`commands@1`）在激活时抛错会拖垮调用方，连带硬依赖它的插件——核心改为对调用方隐藏这个服务再激活一次（jade.md 5.3）；`jade/sessions` 把 `commands@1` 列为必需，命令出错时会话索引和 `jade/titles` 一起没了——改为可选 |
 | 约定一致性 | 每个服务一套测试，`replaces` 内置插件的第三方插件必须通过 | 已加（2026-12-21，`test/contracts.test.ts`）：内置插件提供的 25 个服务每个一份检查，核心的约定在 `src/contracts/`（`ui@1`、`frontend@1`、`provider@1`），插件的在 `plugins/<name>/contract.ts`；检查是不依赖测试框架的函数（违反时抛 `AssertionError`），经 `@uncarved/jade/contracts/*`、`@uncarved/jade/plugins/*/contract` 给第三方用。测试在真实宿主里用一个探针插件经膜调用服务；`ui@1`、`frontend@1` 对五个前端各跑一遍；每份检查还要认出一个故意违反约定的实现；新增服务没有检查时测试失败。检查不联网、不改用户配置，要真的跑一轮才看得到的行为（审批、撤回、轨迹内容）仍由各插件的端到端测试守着 |
 | 公开接口快照 | 核心和 jade-api 的导出不会悄悄改变 | 已加（`api/*.api.md`，`packages/jade-api/test/public-api.test.ts`） |
 | 层级信任 | 项目层插件替换不了审批插件，没有审批插件时兜底关卡拒绝写操作 | 已有（`test/distro.test.ts`） |
@@ -126,7 +126,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 
 4. **4.2 收口**：方块图（`activity`）、`turn/diff`、轨迹（`session/trace`、`trace/details`）变成插件（三项都已做）的服务和插槽；加一条测试锁住协议的方法列表；清点 `webui/src/app.ts` 里还剩的功能。
 5. **4.1**：插件之间的约定（`ui@1`、`commands@1`、`frontend.ts` 的辅助函数等）搬到提供者插件的 `types.ts`，直接从 jade-api 删掉，不留废弃的别名；同时给这些服务写第 5 节的约定一致性测试。
-6. **第 5 节的故障注入测试。**
+6. **第 5 节的故障注入测试。**（已做，2026-12-21）
 7. **发大版本的准备**：收窄 `@uncarved/jade` 的 `.` 入口（快照显示它导出了 `PluginHost`、`Sessions` 等核心内部的类，和第 8 节"不把内部模块暴露给插件"相反，要看清谁在用再定）；升各包版本、协议版本；树外验收改用 npm 上的包。发布由用户做。
 
 完成的标志：连续一个发版周期里，新功能的提交只改 `apps/jade/plugins`（或树外插件），`apps/jade/src`、`packages/jade-api`、`apps/jade/webui/src`、`apps/desktop` 只因为机制改动或 bug 修复而变。

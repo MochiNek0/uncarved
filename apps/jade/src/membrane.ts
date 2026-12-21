@@ -197,7 +197,10 @@ export function wrap<T>(value: T, owner: Owner, depth = 0): T {
  * 调用方 caller 手里的服务句柄。每次访问检查：调用方没有过期、提供者仍然有效。
  * 方法以提供者身份执行，参数里的回调归调用方
  */
-export function serviceHandle<T extends object>(service: string, impl: object, provider: Owner, caller: Owner, isLive: () => boolean): T {
+/** 故障注入（测试用，decoupling.md 第 5 节）：包住一次服务方法调用，run 是真正的调用 */
+export type Inject = (call: { service: string; method: string; provider: string; caller: string }) => ((run: () => unknown) => unknown) | undefined;
+
+export function serviceHandle<T extends object>(service: string, impl: object, provider: Owner, caller: Owner, isLive: () => boolean, inject?: Inject): T {
   return new Proxy(Object.create(null) as T, {
     get(_, prop) {
       if (caller.scope.closed) throw new StaleContext(caller.plugin);
@@ -209,7 +212,9 @@ export function serviceHandle<T extends object>(service: string, impl: object, p
         if (caller.scope.closed) throw new StaleContext(caller.plugin);
         if (!isLive()) throw new ServiceUnavailable(service, provider.plugin);
         const a = args.map((x) => wrap(x, caller));
-        return deliver(caller.plugin, () => invoke(provider, `${service}.${String(prop)}`, () => method.apply(impl, a)));
+        const call = () => method.apply(impl, a);
+        const around = inject?.({ service, method: String(prop), provider: provider.plugin, caller: caller.plugin });
+        return deliver(caller.plugin, () => invoke(provider, `${service}.${String(prop)}`, around ? () => around(call) : call));
       };
     },
     has(_, prop) {

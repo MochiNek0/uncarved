@@ -550,3 +550,23 @@ test("wrap() keeps getters live: each read asks the original object again, as it
   scope.close();
   expect(() => out.current).toThrow();
 });
+
+test("an optional service that throws while a plugin activates is withheld from that plugin, which activates without it; a required one still fails it", async () => {
+  const w = await world();
+  await w.plugin("bundled", { id: "t/broken", provides: ["x@1"] }, `export default { process(ctx) { ctx.provide("x@1", { add() { throw new Error("x is broken"); }, ok: () => 1 }); } };`);
+  const uses = `ctx.service("x@1")?.add(); globalThis.__withheld = ctx.service("x@1"); ctx.provide(%S, { hi: () => "hi" });`;
+  await w.plugin("bundled", { id: "t/soft", optional: ["x@1"], provides: ["soft@1"] }, `export default { process(ctx) { ${uses.replace("%S", '"soft@1"')} } };`);
+  await w.plugin("bundled", { id: "t/hard", requires: ["x@1"], provides: ["hard@1"] }, `export default { process(ctx) { ctx.require("x@1").add(); ctx.provide("hard@1", {}); } };`);
+  const host = await w.start();
+  try {
+    expect(info(host, "t/soft").state).toBe("active");
+    expect((globalThis as { __withheld?: unknown }).__withheld).toBeUndefined();
+    expect(w.reports.some((m) => m.includes("t/soft runs without x@1") && m.includes("x is broken"))).toBe(true);
+    expect(info(host, "t/hard")).toMatchObject({ state: "failed" });
+    // 提供者本身没被隔离，别的插件照样能用它
+    expect(info(host, "t/broken").state).toBe("active");
+  } finally {
+    await host.close();
+    delete (globalThis as { __withheld?: unknown }).__withheld;
+  }
+});

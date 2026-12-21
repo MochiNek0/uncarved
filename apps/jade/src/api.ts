@@ -15,10 +15,13 @@ export const LAYERS: readonly PluginLayer[] = ["bundled", "user", "project"];
 /** 插件代码抛出的错误，标明归属 */
 export class PluginError extends Error {
   readonly plugin: string;
+  /** 出错的地方，例如 "renderers@1.tool"（服务方法）、"process"、"tool read_file" */
+  readonly where: string;
   constructor(plugin: string, where: string, cause: unknown) {
     super(`plugin ${plugin} (${where}): ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
     this.name = "PluginError";
     this.plugin = plugin;
+    this.where = where;
   }
 }
 
