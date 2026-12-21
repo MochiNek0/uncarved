@@ -1,6 +1,6 @@
 # 设计：插件彻底解耦——做功能不改 jade 本身
 
-> 状态：进行中 · 2026-12-21。已完成：第 5 节第 1 条（逐个停用插件的测试）；4.2 的 `DEFAULT_PROVIDERS`、`plugin/event`、模型选择器、权限模式菜单、状态栏用量段和 Jade 更新迁成插槽，去掉 `model` 通知（见 4.2 末尾的进度）。其余未开始
+> 状态：进行中 · 2026-12-21。已完成：第 5 节第 1 条（逐个停用插件的测试）；4.2 的 `DEFAULT_PROVIDERS`、`plugin/event`、模型选择器、权限模式菜单、状态栏用量段和 Jade 更新迁成插槽，去掉 `model` 通知（见 4.2 末尾的进度）；`SessionControl.history()`；第 3 节的树外验收（先用本地打包的包，见第 3 节）。其余未开始
 >
 > 相关：[jade.md](./jade.md) 第 2 节（原则）、3.3–3.5（服务、核心消费的契约、API 包）、5.1（dsh 的问题）、第 10 节（uncarved 可能缺的）；[web.md](./web.md)（插槽、`plugin/call`）；[desktop.md](./desktop.md)（桌面协议）；宪法 1.3
 
@@ -46,6 +46,14 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 - 从 `apps/jade/plugins` 搬一两个真实功能到仓库外，例如 `jade/schedule` 和 `jade/todo`。
 - 它们只能依赖**已经发布到 npm** 的 `@uncarved/jade-api` 和 `@uncarved/jade/plugins/*/types`，不能走 workspace 引用。
 - CI 里安装它们，跑端到端测试。
+
+做法（2026-12-21）：`scripts/out-of-tree.mjs`（`bun run test:out-of-tree`，CI 在 `bun run build` 之后跑）。
+
+- schedule、todo 的源码只有一份，仍然内置；它们引别家服务类型时写包名（`@uncarved/jade/plugins/commands/types`、`.../renderers/types`），不写 `../commands/types.ts`。`test/boundaries.test.ts` 允许内置插件 type-only 地引这一种写法，别的 `@uncarved/jade` 路径照旧不行。
+- 脚本用 `bun pm pack` 打出 `uncarved`、`@uncarved/jade-api`、`@uncarved/jade`，把两个插件复制到临时目录，id 改成 `oot/schedule`、`oot/todo`，加上 `replaces` 顶替内置的；依赖只装打出来的包（`file:`），`@uncarved/jade` 只解开来给类型用（相当于 `npm i -D`），然后在仓库外用 `tsc` 检查。
+- 最后跑 `test/out-of-tree.test.ts`：用 `jade plugins add` 装进一个 JADE_HOME，`jade plugins list` 显示它们在用、内置的让位，经 `jade --desktop` 的协议建定时任务、跑一轮用 `todo_write` 的对话。
+- **还不是"已经发布到 npm"**：npm 上的 jade-api 1.15.0、jade 0.9.2 早于 PR13，没有 `jade-api/web` 和 `plugins/*/types` 导出，现在拿它们跑一定失败。发布是公开的、撤不回，所以先用本地打包（内容和发布的一样，只走 `exports`）；哪天本来就要发版，发完把 `file:` 换成 npm 上的版本即可。
+- 跑出来的一个坑：插件目录里有 npm 写的 `package-lock.json`、依赖是 `file:` 相对路径时，`jade plugins add` 复制到暂存目录后按冻结的 lock 文件装会失败。只影响本地 `file:` 依赖，脚本里不写 lock 文件绕过。
 
 规则：做任何功能之前，先问能不能写成树外插件。做不了，缺的就是一个扩展点，记进第 7 节的缺口表，再按宪法 1.3 决定补不补。
 
@@ -104,7 +112,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 ## 6. 实施顺序
 
 1. **PR13 合并后马上做 4.2**：PR13 已经搭好插槽和 `plugin/call`，接着把模型、模式、状态栏迁成插槽。这一步消掉的耦合最多，也让桌面版以后基本不用跟着 jade 发版。
-2. **做第 3 节的树外验收**，把标准固定进 CI。
+2. **做第 3 节的树外验收**，把标准固定进 CI。已做，先用本地打包的包（第 3 节）；下次发版后换成 npm 上的。
 3. **4.1 放到 jade-api 2.0 一起做**：要从 jade-api 删东西，是不兼容改动。
 4. **4.3 和第 5 节的其余测试持续做**，每遇到一个缺口就补一个通用扩展点或一条测试。
 

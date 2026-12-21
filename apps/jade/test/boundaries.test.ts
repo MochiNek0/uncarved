@@ -8,6 +8,9 @@ import { API_VERSION } from "../src/index.ts";
 
 const transpiler = new Bun.Transpiler({ loader: "ts" });
 
+/** @uncarved/jade 里插件能用的只有这个：别家插件的 types（package.json 的 exports） */
+const PUBLIC_TYPES = /^@uncarved\/jade\/plugins\/[a-z0-9-]+\/types$/;
+
 test("bundled plugins import nothing from the core", async () => {
   const root = path.resolve(import.meta.dir, "../plugins");
   const bad: string[] = [];
@@ -16,6 +19,8 @@ test("bundled plugins import nothing from the core", async () => {
     const file = path.join(e.parentPath, e.name);
     const src = await readFile(file, "utf8");
     for (const m of src.matchAll(/(?:from|import\()\s*(["'])((?:\.\.\/)+(?:src|dist)\/[^"']*|@uncarved\/jade(?:\/[^"']*)?)\1/g)) {
+      // 第三方插件拿别家服务类型的公开出口（type-only，下面的 scanImports 查运行时 import）：树外验收的插件就这样写
+      if (PUBLIC_TYPES.test(m[2]!)) continue;
       bad.push(`${path.relative(root, file)}: ${m[2]}`);
     }
     for (const imp of transpiler.scanImports(src)) {

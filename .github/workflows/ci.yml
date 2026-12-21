@@ -31,3 +31,5 @@ jobs:
       - run: bun run build
       # 发布产物在纯 Node 下能导入、能跑
       - run: bun run smoke:node
+      # 树外插件验收（docs/design/decoupling.md 第 3 节）：schedule、todo 搬到仓库外，只靠打包出来的包装依赖、做类型检查、跑端到端
+      - run: bun run test:out-of-tree
