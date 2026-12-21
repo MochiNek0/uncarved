@@ -217,19 +217,43 @@ describe("jade --desktop", () => {
   }, 60_000);
 
   test("the status bar reports the session's token usage and the cost at the configured price", async () => {
-    const d = await desktop([{ say: "one", usage: { inputTokens: 100_000, outputTokens: 10_000 } }], [], {
+    const d = await desktop([{ say: "one", usage: { inputTokens: 100_000, outputTokens: 10_000 } }, { say: "two" }], [], {
       "jade/cost": { prices: { s1: { input: 10, output: 20 } } },
     });
     const s = await opened(d);
+    // 用量段是 jade/cost 的浏览器一半：数据经 cost@1.usage 取，变化经 plugin/event 推（协议不再有 usage 通知）
+    expect(await d.call("plugin/subscribe", { plugin: "jade/cost", service: "cost@1" })).toEqual({});
     await d.call("session/submit", { session: s, text: "hello" });
     await d.turnEnded(s);
     await Bun.sleep(100);
     expect(d.notes("status", s).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20", short: "$1.20", role: "cost" });
-    expect(d.notes("usage", s).at(-1)?.params).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
+    expect(d.notes("usage")).toEqual([]);
+    expect(d.notes("plugin/event").map((m) => m.params?.data as { session?: string; spent?: unknown } | undefined).find((e) => e?.session === s && e.spent)).toMatchObject({ spent: { input: 100_000, output: 10_000 }, context: 110_000, limit: 1000 });
+    const usage = (session: string) => d.call("plugin/call", { plugin: "jade/cost", service: "cost@1", method: "usage", args: [session] });
+    expect((await usage(s)).result).toMatchObject({ spent: { input: 100_000, output: 10_000 }, context: 110_000 });
+    expect((await usage("nope")).result).toBeUndefined();
+    // 每轮结束时快照记进日志的 derived，恢复的会话从它接着算
+    expect(await readFile(path.join(d.home, "sessions", `${s}.jsonl`), "utf8")).toContain('"jade/cost/meter"');
     await d.call("session/close", { session: s });
     const resumed = (await d.call("session/open", { resume: s })).session as string;
     await Bun.sleep(100);
-    expect(d.notes("usage", resumed).at(-1)?.params).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
+    expect((await usage(resumed)).result).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
+    // 分叉出来的是新的会话：没在这个进程里算过，用量从日志里第一轮记下的快照恢复
+    await d.call("session/submit", { session: s, text: "again" });
+    await d.turnEnded(s, 2);
+    const second = d.items(s).filter((i) => i.kind === "user").at(-1)!.seq as number;
+    const forked = (await d.call("session/open", { fork: { session: s, before: second } })).session as string;
+    expect(forked).not.toBe(s);
+    expect((await usage(forked)).result).toMatchObject({ spent: { input: 100_000, output: 10_000 }, context: 110_000 });
+    // 这个改动之前记的会话没有快照：从日志文件重算一次（把快照的键改个名，事件的编号不变）
+    await d.call("session/close", { session: s });
+    const file = path.join(d.home, "sessions", `${s}.jsonl`);
+    await writeFile(file, (await readFile(file, "utf8")).replaceAll('"jade/cost/meter"', '"jade/cost/meter-gone"'));
+    const old = (await d.call("session/open", { fork: { session: s, before: second } })).session as string;
+    expect(old).not.toBe(forked);
+    await usage(old);
+    await d.next(() => d.notes("plugin/event").some((m) => (m.params?.data as { session?: string } | undefined)?.session === old));
+    expect((await usage(old)).result).toMatchObject({ spent: { input: 100_000, output: 10_000 }, context: 110_000 });
     expect(d.notes("status", resumed).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20", short: "$1.20", role: "cost" });
     d.end();
     expect(await d.exited).toBe(0);

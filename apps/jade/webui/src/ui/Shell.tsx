@@ -6,8 +6,8 @@
 
 import { createEffect, createMemo, createSignal, For, type JSX, lazy, Match, on, onCleanup, onMount, Show, Suspense, Switch } from "solid-js";
 import type { App } from "../app.ts";
-import { ago, tokens } from "../format.ts";
-import { inlineDialog, modelOf, type SessionState, shownWorkspaces, type UsageInfo, type WorkspaceState } from "../store.ts";
+import { ago } from "../format.ts";
+import { inlineDialog, type SessionState, shownWorkspaces, type WorkspaceState } from "../store.ts";
 import { Composer, type Files } from "./Composer.tsx";
 import { Ask } from "./Ask.tsx";
 import { DecideInput, DecideSelect } from "./Decide.tsx";
@@ -83,16 +83,8 @@ const m = messages(
     noSessions: "No sessions yet",
     showMore: "Show more",
     gitBranch: "Git branch",
-    contextHint: "Context: the last reply's input plus output, roughly where the next request starts, out of the model's context window",
-    spentHint: "Session token usage, including sub-agents and compaction",
-    spent: (input: string, output: string) => `tokens ${input} in / ${output} out`,
     spentMoney: (amount: string) => `spent ${amount}`,
     moreStatus: "More status",
-    ctx: "ctx",
-    speedLive: "Output speed, estimated while the reply streams",
-    speedLast: "Output speed of the last reply",
-    cacheHint: "Prompt cache hit rate: the last request's, and the average for this model in this session",
-    cache: (last: string, avg: string) => `cache ${last} (avg ${avg})`,
   },
   {
     showSidebar: "显示侧栏 (Ctrl+B)",
@@ -136,16 +128,8 @@ const m = messages(
     noSessions: "还没有会话",
     showMore: "显示更多",
     gitBranch: "Git 分支",
-    contextHint: "上下文：上一次回复的输入加输出，大致是下一次请求的起点，占模型上下文窗口的多少",
-    spentHint: "本会话累计消耗的 Token，包含子 Agent 和压缩",
-    spent: (input, output) => `Token ${input} 输入 / ${output} 输出`,
     spentMoney: (amount) => `花费 ${amount}`,
     moreStatus: "更多状态",
-    ctx: "上下文",
-    speedLive: "输出速度，回复生成时的估计值",
-    speedLast: "上一次回复的输出速度",
-    cacheHint: "提示词缓存命中率：上一次请求的，和这个会话里这个模型的平均值",
-    cache: (last, avg) => `缓存 ${last}（平均 ${avg}）`,
   },
 );
 
@@ -1017,8 +1001,16 @@ function Workspace(props: { app: App; ws: string }) {
   );
 }
 
-/** 状态栏放不下时先收起来的顺序：压缩、分支、输入输出、花费、tps、缓存；插件要求 keep 的不收 */
-const COLLAPSE_KEYS = ["compact", "branch", "tokens", "money", "speed", "cache"] as const;
+/**
+ * 状态栏放不下时先收起来的顺序（小的先收）：压缩 10、分支 20、花费 40，别的插件的文字段 100（要求 keep 的不收）；
+ * 插件的 status 插槽里带 data-status-part 的元素按它的 data-status-order（默认 100），例如 jade/cost 的输入输出 30、速度 50、缓存 60
+ */
+const HOST_ORDER: Record<string, number> = { compact: 10, branch: 20, money: 40 };
+const TEXT_ORDER = 100;
+/** 状态栏插槽里可以收起的元素 */
+const SLOT_PARTS = ".status-slot [data-status-part]";
+const slotKey = (el: HTMLElement) => `part:${el.dataset.statusPart}`;
+const TONES = ["ok", "warn", "error", "accent"] as const;
 
 /** 放回来时留的余量：速度、token 的文字宽一点窄一点时不至于收起来又放回去 */
 const SLACK = 8;
@@ -1055,31 +1047,42 @@ function StatusBar(props: { app: App }) {
         const p = costPlugin();
         return p ? statusOf(p) : undefined;
       }
-      case "tokens": {
-        const v = s()?.usage.spent;
-        return v ? { text: m().spent(tokens(v.input), tokens(v.output)) } : undefined;
+      default: {
+        if (key.startsWith("status:")) return statusOf(key.slice(7));
+        if (!key.startsWith("part:")) return undefined;
+        slotVer();
+        const el = slotEls().find((x) => slotKey(x) === key);
+        const text = el?.textContent?.trim();
+        if (!el || !text) return undefined;
+        const tone = TONES.find((t) => el.classList.contains(`t-${t}`));
+        return { text, ...(tone ? { tone } : {}) };
       }
-      case "speed": {
-        const v = s()?.usage.speed;
-        return v ? { text: speedText(v) } : undefined;
-      }
-      case "cache": {
-        const c = s()?.usage.cache;
-        return c ? { text: cacheText(c) } : undefined;
-      }
-      default:
-        return key.startsWith("status:") ? statusOf(key.slice(7)) : undefined;
     }
   };
-  /** 可以收起的段，先收的在前；别的插件的状态排在这六个之后 */
+  let bar: HTMLElement | undefined;
+  /** 插件插槽里的元素变了（重画、换文字）：重新量 */
+  const [slotVer, setSlotVer] = createSignal(0);
+  const slotEls = (): HTMLElement[] => (bar ? [...bar.querySelectorAll<HTMLElement>(SLOT_PARTS)] : []);
+  /** 可以收起的段，先收的在前（同样的顺序值按出现的先后） */
   const collapsible = () => {
-    const keys: string[] = [...COLLAPSE_KEYS];
+    const keys: { key: string; order: number }[] = Object.entries(HOST_ORDER).map(([key, order]) => ({ key, order }));
     for (const plugin of statusKeys()) {
       const seg = s()?.status[plugin];
       if (plugin === compactPlugin() || plugin === costPlugin() || seg?.keep) continue;
-      keys.push(`status:${plugin}`);
+      keys.push({ key: `status:${plugin}`, order: TEXT_ORDER });
     }
-    return keys.filter((key) => part(key) !== undefined);
+    slotVer();
+    for (const el of slotEls()) {
+      const key = slotKey(el);
+      if (keys.some((k) => k.key === key)) continue;
+      const order = Number(el.dataset.statusOrder);
+      keys.push({ key, order: Number.isFinite(order) ? order : TEXT_ORDER });
+    }
+    return keys
+      .map((k, i) => ({ ...k, i }))
+      .sort((a, b) => a.order - b.order || a.i - b.i)
+      .map((k) => k.key)
+      .filter((key) => part(key) !== undefined);
   };
   const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(new Set());
   const hidden = (key: string) => collapsed().has(key);
@@ -1090,7 +1093,6 @@ function StatusBar(props: { app: App }) {
     }),
   );
   /** 一行放不下就按 collapsible 的顺序一段一段收起来，收下的放进 ⋯ 的菜单 */
-  let bar!: HTMLElement;
   let raf = 0;
   const over = (slack = 0) => {
     if (!bar || !bar.clientWidth) return false;
@@ -1103,7 +1105,7 @@ function StatusBar(props: { app: App }) {
     return widths.reduce((a, b) => a + b, 0) + gap * Math.max(0, widths.length - 1) > room - slack + 0.5;
   };
   /** 一段的元素（按 data-sk）；收起时也留在 DOM 里 */
-  const elsOf = (key: string) => [...bar.querySelectorAll<HTMLElement>("[data-sk]")].filter((el) => el.dataset.sk === key);
+  const elsOf = (key: string) => [...(bar?.querySelectorAll<HTMLElement>("[data-sk]") ?? [])].filter((el) => el.dataset.sk === key).concat(slotEls().filter((el) => slotKey(el) === key));
   /** 集合没变就不写：每个 rAF 都写一次会让“更多状态”的菜单跟着重新算 */
   const commit = (next: ReadonlySet<string>, was: ReadonlySet<string>) => {
     if (next.size === was.size && [...next].every((key) => was.has(key))) return;
@@ -1152,13 +1154,38 @@ function StatusBar(props: { app: App }) {
     void m().moreStatus;
     scheduleFit();
   });
+  // 插件插槽里收起的元素：宿主画的段由 classList 跟着 collapsed，插件画的在这里跟（插件重画了也照样）
+  createEffect(() => {
+    slotVer();
+    const c = collapsed();
+    for (const el of slotEls()) el.classList.toggle("status-hidden", c.has(slotKey(el)));
+  });
   onMount(() => {
     // 第一次先同步量一次，避免先画出一行溢出的再收起来
     fit();
     const ro = new ResizeObserver(scheduleFit);
-    ro.observe(bar);
+    ro.observe(bar!);
+    // 插件画的段变了：重新认一遍哪些能收、文字是什么。只看插件插槽里的变化（⋯ 菜单自己的 DOM 也在状态栏里，算进来会和它互相触发、停不下来），
+    // 收起时自己加的 status-hidden 不算（只看那两个属性和内容），能收的段和文字都没变时也不算
+    let pending = false;
+    let seen = "";
+    const signature = () => slotEls().map((el) => `${slotKey(el)}\u0000${el.dataset.statusOrder ?? ""}\u0000${el.className.replace("status-hidden", "")}\u0000${el.textContent ?? ""}`).join("\u0001");
+    const inSlot = (n: Node) => (n instanceof Element ? n : n.parentElement)?.closest(".status-slot") != null;
+    const mo = new MutationObserver((records) => {
+      if (pending || !records.some((r) => inSlot(r.target))) return;
+      pending = true;
+      queueMicrotask(() => {
+        pending = false;
+        const now = signature();
+        if (now === seen) return;
+        seen = now;
+        setSlotVer((v) => v + 1);
+      });
+    });
+    mo.observe(bar!, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["data-status-part", "data-status-order"] });
     scheduleFit();
     onCleanup(() => {
+      mo.disconnect();
       ro.disconnect();
       cancelAnimationFrame(raf);
       raf = 0;
@@ -1185,7 +1212,6 @@ function StatusBar(props: { app: App }) {
           )}
         </For>
       </div>
-      <Show when={s()}>{(x) => <UsageSegments u={x().usage} limit={modelOf(st, x().id, x().ws).model?.contextWindow} hidden={hidden} />}</Show>
       <For each={statusKeys()}>
         {(plugin) => (
           <Show when={s()?.status[plugin]}>
@@ -1220,62 +1246,6 @@ function StatusBar(props: { app: App }) {
         </Menu>
       </Show>
     </footer>
-  );
-}
-
-/** 0.952 → 95.2%（最多一位小数） */
-const percent = (r: number) => `${Math.round(r * 1000) / 10}%`;
-
-const speedText = (v: { tps: number; live?: true }) => `${v.live ? "~" : ""}${v.tps >= 100 ? Math.round(v.tps) : v.tps.toFixed(1)} tok/s`;
-
-const cacheText = (c: { last: number; avg: number }) => m().cache(percent(c.last), percent(c.avg));
-
-/** 状态栏的用量：上下文、输出速度、缓存命中率（同终端界面） */
-function UsageSegments(props: { u: UsageInfo; limit?: number; hidden?: (key: string) => boolean }) {
-  /** 占上下文窗口的百分比；不知道窗口多大时 undefined */
-  const pct = () => (props.u.context !== undefined && props.limit ? Math.round((props.u.context / props.limit) * 100) : undefined);
-  const speed = () => props.u.speed;
-  const cache = () => props.u.cache;
-  // 这一次命中不到一半、又比平均低：缓存多半断了或过期了
-  const cacheLow = () => {
-    const c = cache();
-    return c !== undefined && c.last < 0.5 && c.last < c.avg;
-  };
-  return (
-    <>
-      <Show when={props.u.spent}>
-        {(v) => (
-          <span class="usage-spent" data-sk="tokens" classList={{ "status-hidden": props.hidden?.("tokens") }} title={m().spentHint}>
-            {m().spent(tokens(v().input), tokens(v().output))}
-          </span>
-        )}
-      </Show>
-      <Show when={props.u.context !== undefined}>
-        <span
-          class={(pct() ?? 0) >= 80 ? "t-warn" : ""}
-          title={m().contextHint}
-        >
-          {m().ctx} {tokens(props.u.context)}
-          <Show when={pct() !== undefined}>
-            /{tokens(props.limit)} ({pct()}%)
-          </Show>
-        </span>
-      </Show>
-      <Show when={speed()}>
-        {(v) => (
-          <span class="usage-speed" data-sk="speed" classList={{ "status-hidden": props.hidden?.("speed") }} title={v().live ? m().speedLive : m().speedLast}>
-            {speedText(v())}
-          </span>
-        )}
-      </Show>
-      <Show when={cache()}>
-        {(c) => (
-          <span class={cacheLow() ? "t-warn" : undefined} data-sk="cache" classList={{ "status-hidden": props.hidden?.("cache") }} title={m().cacheHint}>
-            {cacheText(c())}
-          </span>
-        )}
-      </Show>
-    </>
   );
 }
 

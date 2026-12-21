@@ -1,6 +1,6 @@
 # 设计：插件彻底解耦——做功能不改 jade 本身
 
-> 状态：进行中 · 2026-12-21。已完成：第 5 节第 1 条（逐个停用插件的测试）；4.2 的 `DEFAULT_PROVIDERS`、`plugin/event`、模型选择器和权限模式菜单迁成插槽（见 4.2 末尾的进度）。其余未开始
+> 状态：进行中 · 2026-12-21。已完成：第 5 节第 1 条（逐个停用插件的测试）；4.2 的 `DEFAULT_PROVIDERS`、`plugin/event`、模型选择器、权限模式菜单和状态栏用量段迁成插槽（见 4.2 末尾的进度）。其余未开始
 >
 > 相关：[jade.md](./jade.md) 第 2 节（原则）、3.3–3.5（服务、核心消费的契约、API 包）、5.1（dsh 的问题）、第 10 节（uncarved 可能缺的）；[web.md](./web.md)（插槽、`plugin/call`）；[desktop.md](./desktop.md)（桌面协议）；宪法 1.3
 
@@ -75,7 +75,9 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 - **`plugin/event` 已做**。核心的 `jade@1` 多一个可选的 `subscribe(plugin, service, listener)`，检查和 `call` 共用（`host.ts` 的 `#pluginServiceMethod`），方法固定是 `subscribe`、也要列在 `exposes` 里。协议多了 `plugin/subscribe`、`plugin/unsubscribe` 两个请求和 `plugin/event` 通知，`initialize` 用 `services.pluginEvents` 报告；浏览器一侧是 `WebContext.on(service, fn)`，跟着上下文的工作区走，jade 重启后自动重订。这是一次机制改动：jade-api 只加了可选方法，下次发版升 minor。
 - **`WebContext.menu` 已加**：宿主风格的下拉面板（翻边、点外面和 Esc 收起），插件的 composer、status 控件不用各自再写一遍。`openPage` 也能打开设置里的页了。
 - **模型选择器迁进 `jade/models`**（`plugins/models/picker.ts`，`composer` 插槽，右侧），**权限模式菜单迁进 `jade/modes`**（`composer` 插槽，左侧）。webui 删掉了 `ModelPicker`、`ModeMenu`、`modelOptions`、`chooseModel`、`modelServices`、`setMode`、`price.ts`、`rankModels`，`protocol.ts` 不再 import `plugins/models/types.ts`；`jade/desktop` 不再依赖 `modes@1`，协议去掉了 `mode` 通知、`initialize.mode` 和 `services.modes`。`composer` 插槽因此有了两个真实用户。这两个插件的 `client.js` 改为启动时就加载（去掉了 `clientPages`），因为它们的控件在首屏。
-- **还没做**：状态栏里的用量段（上下文、Token、速度、费用）还是 `jade/desktop` 的 `usage` 通知加界面里的 `UsageSegments`，要迁成 `jade/cost` 的 `status` 插槽；`model` 通知（会话用的模型、上下文窗口、看不看得见图）仍在协议里，界面用它做用量条和附图检查；设置窗口的"通用""关于"两页是宿主自己的；`protocol.ts` 仍 import `plugins/update/types.ts`。
+- **状态栏用量段迁进 `jade/cost`**。用量表（`plugins/cost/meter.ts`，原来是 `jade/desktop/usage.ts`）在 `jade/cost` 的 `session()` 里跟着运行时通知算，子 Agent 的会话也算；`cost@1` 多了 `usage(session)` 和 `subscribe`（经 `plugin/event` 推给浏览器），带上会话所用模型的上下文窗口（`limit`）。每轮结束时快照记进 derived（`jade/cost/meter`），恢复、分叉出来的会话从它接着算；这个改动之前的会话没有快照，第一次问它的用量时从 `$JADE_HOME/sessions/<id>.jsonl` 重算一次。浏览器一半（`plugins/cost/client.ts`）用 `status` 插槽画输入输出、上下文、速度、缓存四段。协议去掉了 `usage` 通知，`jade/desktop` 不再算用量，界面删掉了 `UsageSegments` 和 `SessionState.usage`。
+- **`status` 插槽能收起了**：插槽里带 `data-status-part` 的元素在一行放不下时一段段收进 ⋯ 菜单，`data-status-order` 定先后（宿主的压缩 10、分支 20、花费 40，插件文字段 100；用量段沿用原来的 30、50、60）。宿主只看插槽里的变化，且能收的段和文字都没变时不重算（⋯ 菜单自己的 DOM 也在状态栏里）。`status` 插槽因此有了真实用户，去掉了 `@experimental`。
+- **还没做**：`model` 通知（会话用的模型）仍在协议里，界面用它判断能不能附图；用量段现在排在花费段之后（原来在前）；设置窗口的"通用""关于"两页是宿主自己的；`protocol.ts` 仍 import `plugins/update/types.ts`；终端界面的用量（`tui/transcript.ts`）还是自己算，可以改用 `cost@1.usage`。
 
 ### 4.3 核心只加通用扩展点，不加功能
 
@@ -111,8 +113,8 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 
 | 项 | 现状 | 倾向 |
 |---|---|---|
-| 状态栏的用量段 | `usage` 通知由 `jade/desktop` 算，`UsageSegments` 写在界面里 | 迁成 `jade/cost` 的 `status` 插槽，事件经 `plugin/event` |
-| 会话的模型信息 | `model` 通知和 `Opened.model` 在协议里，界面用它画上下文用量、判断能不能附图 | 跟着用量段一起迁；附图检查改成服务端拒绝时提示 |
+| 会话的模型信息 | `model` 通知和 `Opened.model` 在协议里，界面用它判断能不能附图（上下文窗口已经由 `cost@1.usage` 的 `limit` 给） | 附图检查改成服务端拒绝时提示，之后去掉 `model` 通知 |
+| 会话日志的读取 | 插件拿不到会话的历史（`SessionControl` 没有 `history()`），`jade/cost` 给旧会话重算用量时直接读 `$JADE_HOME/sessions/*.jsonl`，和 `jade/desktop` 的方块图一样依赖日志的存放格式 | 给 `SessionControl` 加只读的 `history()`（机制改动，按宪法 1.3 判断） |
 
 ## 8. 不做的事
 

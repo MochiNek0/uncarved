@@ -95,7 +95,7 @@ const EARLY_MS = 60_000;
  * 不弹提示；会话没建成（中途关掉、换掉、jade 没了）时丢掉；一直没出现的会话的，到时照旧当提示显示，不丢。
  * job 不收着：按工作区记，带着 session，状态栏按 session 找，会话后来才建好也找得到
  */
-const SESSION_NOTICES = new Set(["item/add", "item/update", "delta", "progress", "command/progress", "session/phase", "status", "usage", "panel", "session/attention", "draft/set", "draft/insert", "draft/hint", "trace", "model", "notify", "notice"]);
+const SESSION_NOTICES = new Set(["item/add", "item/update", "delta", "progress", "command/progress", "session/phase", "status", "panel", "session/attention", "draft/set", "draft/insert", "draft/hint", "trace", "model", "notify", "notice"]);
 /** 收着的会话一直没出现时，到时仍要显示的：提示 */
 const TOASTS = new Set(["notify", "notice"]);
 

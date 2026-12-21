@@ -5,6 +5,7 @@ import { costOn, dayKey, daysOf, heatmap, metricsOf, moneyText, stats } from "..
 import { parsePatch, splitRows } from "../src/diff.ts";
 import { priceDraft, priceFromDraft } from "../../plugins/models/price-draft.ts";
 import { pickerPrice as priceShort, pickerPriceSummary, rankModels } from "../../plugins/models/picker.ts";
+import { usageParts } from "../../plugins/cost/client.ts";
 import { keySpec } from "../src/keys.ts";
 import type { Item, Step } from "../src/protocol.ts";
 import { ago, duration, tokens } from "../src/format.ts";
@@ -144,11 +145,14 @@ describe("notifications", () => {
     expect(s.busySince).toBeUndefined();
   });
 
-  test("usage notifications keep the parts that were not sent, including the session total", () => {
-    const app = opened();
-    apply(app, "w", "usage", { session: "s", context: 1200, spent: { input: 1000, output: 200 } });
-    apply(app, "w", "usage", { session: "s", speed: { tps: 42 } });
-    expect(app.sessions.s!.usage).toEqual({ context: 1200, spent: { input: 1000, output: 200 }, speed: { tps: 42 } });
+  test("the usage segments (jade/cost's status slot): what shows, which can collapse, when they warn", () => {
+    expect(usageParts({}, "en")).toEqual([]);
+    const parts = usageParts({ spent: { input: 1000, output: 200 }, context: 170_000, limit: 200_000, speed: { tps: 42, live: true }, cache: { last: 0.2, avg: 0.6 } }, "en");
+    expect(parts.map((p) => p.text)).toEqual(["tokens 1.0K in / 200 out", "ctx 170K/200K (85%)", "~42.0 tok/s", "cache 20% (avg 60%)"]);
+    expect(parts.map((p) => p.part)).toEqual(["tokens", undefined, "speed", "cache"]);
+    expect(parts.map((p) => p.warn)).toEqual([undefined, true, undefined, true]);
+    // 不知道上下文窗口：只写用了多少
+    expect(usageParts({ context: 1200 }, "zh")).toEqual([expect.objectContaining({ text: "上下文 1.2K" })]);
   });
 
   test("a session's notice of any level is one line in its conversation, rewritten in place (a model retry's countdown), coloured by level", () => {

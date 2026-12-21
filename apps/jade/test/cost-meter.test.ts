@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { LogEvent, Usage } from "uncarved";
-import { UsageMeter } from "../plugins/desktop/usage.ts";
+import { UsageMeter } from "../plugins/cost/meter.ts";
 
 const responded = (usage: Usage | undefined, model = "m1"): LogEvent =>
   ({ seq: 1, type: "model.responded", at: "", origin: { by: "model", provider: "p", model }, data: { content: [], usage } }) as unknown as LogEvent;
@@ -41,4 +41,15 @@ test("usage: speed counts from the first delta, the exact one uses the reported 
   m.delta("x");
   m.reset();
   expect(m.responded(responded({ inputTokens: 10, outputTokens: 50 }))?.speed).toBeUndefined();
+});
+
+test("usage: a snapshot brings back the totals, the context and the cache average, not the speed", () => {
+  const m = new UsageMeter();
+  m.responded(responded({ inputTokens: 1000, outputTokens: 200, cacheReadTokens: 500 }));
+  const saved = JSON.parse(JSON.stringify(m.snapshot()));
+  const n = new UsageMeter();
+  expect(n.restore(saved)).toEqual({ context: 1200, cache: { last: 0.5, avg: 0.5 }, spent: { input: 1000, output: 200 } });
+  // 接着算：缓存平均值接着上次的
+  expect(n.responded(responded({ inputTokens: 1000, outputTokens: 0, cacheReadTokens: 0 }))?.cache).toEqual({ last: 0, avg: 0.25 });
+  expect(n.restore({ nonsense: true })).toEqual({});
 });

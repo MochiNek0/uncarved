@@ -22,7 +22,6 @@ import type { Undo } from "../undo/types.ts";
 import type { Withdraw } from "../withdraw/types.ts";
 import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, type Replayed, replayOf, withThumbs } from "./items.ts";
 import { Trace, traceOf } from "./trace.ts";
-import { type UsageInfo, UsageMeter } from "./usage.ts";
 import type { Children } from "./children.ts";
 import type { DesktopUI } from "./ui.ts";
 
@@ -114,8 +113,6 @@ interface Feed {
   trace?: Trace;
   /** session/trace 正在读日志：这期间到的事件先放这里 */
   traceEarly?: LogEvent[];
-  /** 状态栏的用量：速度、缓存命中率、上下文、累计输入输出（usage 通知） */
-  usage: UsageMeter;
   /** 从日志算出的对话项（replayed），记着算到了哪个 seq；之后的事件到了接着算（notice），翻页、取展开内容不再读日志重放 */
   replay?: Replay;
   /** 工具调用写文件的 diff 块（withWritten），按 toolUseId；没写文件的是 undefined */
@@ -228,10 +225,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     if (!feed.delta) return;
     rpc.notify("delta", { session: feed.id, kind: feed.delta.kind, text: feed.delta.text });
     feed.delta = undefined;
-  };
-
-  const usage = (feed: Feed, info: UsageInfo | undefined) => {
-    if (info) rpc.notify("usage", { session: feed.id, ...info });
   };
 
   // since：正在跑的这一轮从什么时候开始（外壳显示已经跑了多久）；刚提交、日志里还没有这一轮时没有，外壳从收到 busy 时算
@@ -363,7 +356,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
             feed.replay.seq = n.event.seq;
           } else if (n.event.seq > feed.replay.seq) feed.replay = undefined;
         }
-        if (n.event.type === "model.responded" || n.event.origin.by === "plugin") usage(feed, feed.usage.event(n.event as LogEvent));
         if (feed.traceEarly) feed.traceEarly.push(n.event as LogEvent);
         else if (feed.trace) {
           const steps = feed.trace.add(n.event as LogEvent);
@@ -373,12 +365,10 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       case "delta": {
         const d = n.delta;
         if (d.kind === "reset") {
-          feed.usage.reset();
           flush(feed);
           rpc.notify("delta", { session: feed.id, kind: "reset" });
           return;
         }
-        usage(feed, feed.usage.delta(d.text));
         if (d.kind === "tool_input") return;
         if (feed.delta && feed.delta.kind !== d.kind) flush(feed);
         feed.delta = { kind: d.kind, text: (feed.delta?.text ?? "") + d.text };
@@ -455,20 +445,16 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       items: new Items(options),
       delta: undefined,
       timer: undefined,
-      usage: new UsageMeter(),
       lastSeq: -1,
       off: () => {},
     };
     const early: RuntimeNotice[] = [];
     w.off = live ? live.subscribe((n) => (ready ? notice(w, n) : early.push(n))) : () => {};
     watches.set(id, w);
-    let info: UsageInfo | undefined;
     try {
       for (const e of await readLog!(id)) {
         w.items.event(e);
         w.lastSeq = e.seq;
-        const next = w.usage.event(e);
-        if (next) info = { ...info, ...next };
       }
     } catch (e) {
       w.off();
@@ -478,7 +464,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     // 之后的是正在发生的：调用 renderer.before（例如按执行前的文件算 diff）
     options.live = true;
     ready = true;
-    if (info && Object.keys(info).length) usage(w, info);
     for (const n of early) if (n.type !== "event" || n.event.seq > w.lastSeq) notice(w, n);
     return w;
   };
@@ -547,7 +532,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       t.items = newItems(tab);
       t.trace = undefined;
       t.traceEarly = undefined;
-      t.usage = new UsageMeter();
       t.lastSeq = next.state.lastSeq;
       t.replay = undefined;
       t.written = undefined;
@@ -556,10 +540,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       rpc.notify("session/replaced", { session: prev.id, next: described });
       // 换下来的会话离开（仍可恢复）；它正在跑的命令就是换会话的这条，不等
       void prev.close().catch(() => {});
-      if (o?.resume !== undefined || o?.fork !== undefined) {
-        const info = t.usage.replay(await next.history());
-        if (Object.keys(info).length && !t.closed && t.s === next) usage(t, info);
-      }
       if ((o?.resume !== undefined || o?.fork !== undefined) && !t.closed && t.s === next) await resumeWork(t);
       return next;
     },
@@ -623,7 +603,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       queued: [],
       delta: undefined,
       timer: undefined,
-      usage: new UsageMeter(),
       printed: 0,
       lastSeq: s.state.lastSeq,
       closed: false,
@@ -680,10 +659,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     });
     tab.off = listen(tab);
     tabs.set(s.id, tab);
-    if ((o.resume !== undefined || o.fork !== undefined) && s.state.lastSeq >= 0) {
-      const info = tab.usage.replay(await s.history());
-      if (Object.keys(info).length) usage(tab, info);
-    }
     return tab;
   };
 

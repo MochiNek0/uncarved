@@ -6,7 +6,7 @@
 // - render 收到的是一个 DOM 元素，插件用什么框架都行；返回一个清理函数。
 // - 审批、ask_user 的问题、插件清单变化这些对话框由界面自己画，不开插槽。
 // - single / 优先级：同一个 id（或 block.type）只留一个，用户层 > bundled，同层按 plugin.json 的 replaces，否则先登记的胜。
-// - 稳定性：`page` 已经由内置插件（schedule、models、settings、modes）在真实页面上验证，`composer` 由 models（模型选择器）、modes（权限模式）验证；其余插槽目前标为 `@experimental`，
+// - 稳定性：`page` 已经由内置插件（schedule、models、settings、modes）在真实页面上验证，`composer` 由 models（模型选择器）、modes（权限模式）验证，`status` 由 cost（用量段）验证；其余插槽目前标为 `@experimental`，
 //   在出现真实插件用法并冻结之前可能调整。
 
 /** 清理函数，卸载或撤销时调用 */
@@ -100,8 +100,11 @@ export interface WebComposerAction {
 }
 
 /**
- * 插槽：底部状态栏里的交互式自定义组件（纯文字状态段仍请用服务端 `ctx.status`）
- * @experimental 尚无内置插件验证，冻结前形状可能调整
+ * 插槽：底部状态栏里的自定义组件（jade/cost 的用量段用它）。终端界面也要显示的纯文字状态仍请用服务端 `ctx.status`。
+ *
+ * 状态栏一行放不下时一段段收起来、放进 ⋯ 菜单：render 画的元素里带 `data-status-part="名字"` 的可以收，
+ * `data-status-order` 是收的先后（小的先收，默认 100；宿主自己的压缩 10、分支 20、花费 40，别的插件的文字段 100）。
+ * 收起时宿主给元素加 `status-hidden` 类，⋯ 菜单里的文字是元素的 textContent，`t-warn` 等类当作语气。没标的元素不收
  */
 export interface WebStatusItem {
   id: string;
@@ -242,7 +245,6 @@ export interface WebAPI {
   /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   strings(spec: WebStrings): WebDisposer;
   composer(spec: WebComposerAction): WebDisposer;
-  /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   status(spec: WebStatusItem): WebDisposer;
   /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   overview(spec: WebOverviewCard): WebDisposer;

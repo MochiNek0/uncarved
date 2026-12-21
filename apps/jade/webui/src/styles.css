@@ -1551,6 +1551,10 @@ header.title .back {
   align-items: center;
 }
 /* 收起来的段：留在 DOM 里量宽度，只是不占地方 */
+/* 插件的 status 插槽里画的几段和宿主自己的段一样隔开 */
+.statusbar .status-slot {
+  gap: 16px;
+}
 .statusbar .status-hidden {
   display: none;
 }
