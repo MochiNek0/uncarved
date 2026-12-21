@@ -8,7 +8,7 @@ import path from "node:path";
 import type { Tool } from "uncarved";
 import type { ToolMeta } from "@uncarved/jade-api";
 import { runSync, spawn as spawnProc, which, type Proc } from "./sys.ts";
-import type { RunCommand, RunResult } from "@uncarved/jade-api/services";
+import type { RunCommand, RunResult } from "./types.ts";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;

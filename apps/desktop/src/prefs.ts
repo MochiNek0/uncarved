@@ -1,109 +1,22 @@
-// 窗口自己的设置：界面语言、主题、字号、侧栏收没收起和宽度，窗口要不要排除在截图之外（main.tsx 交给 Tauri）。记在 localStorage，改了马上用到 <html> 上。
-// 这些只关窗口的样子，和 jade 无关（模型、权限模式是 jade 的，在设置里经协议改）
+// 窗口的设置（jade.prefs）由网页那边改，这一页是另一个 origin，读不到；网页改了交给壳记一份（lib.rs 的 remember_prefs），
+// 这里在别的模块读 localStorage 之前取来、收进这一页的 localStorage：i18n.ts 照它选语言，theme.js 下次打开时第一帧就对。
+// main.tsx 第一个 import 它（顶层 await：等它取完，别的模块才执行）
 
-import { createEffect, createRoot, createSignal } from "solid-js";
-import type { UpdateChannel } from "@uncarved/jade-api";
-import { DEFAULT_CHANNEL } from "./updates.ts";
-
-export type Theme = "system" | "light" | "dark";
-export type FontSize = "small" | "default" | "large";
-/** 界面语言：跟系统，或者定死一种（i18n.ts） */
-export type Language = "system" | "en" | "zh";
+import { invoke } from "@tauri-apps/api/core";
 
 const KEY = "jade.prefs";
-const FONT_PX: Record<FontSize, number> = { small: 13, default: 14, large: 15.5 };
-export const SIDEBAR_MIN = 200;
-export const SIDEBAR_MAX = 420;
-export const REVIEW_MIN = 320;
-export const REVIEW_MAX = 960;
+/** 壳没回话（旧的壳没有这个命令也会很快报错）最多等这么久，不耽误起 jade */
+const WAIT_MS = 300;
 
-interface Saved {
-  language: Language;
-  theme: Theme;
-  fontSize: FontSize;
-  sidebarCollapsed: boolean;
-  sidebarWidth: number;
-  /** 右边的改动栏开着没有、多宽 */
-  reviewOpen: boolean;
-  reviewWidth: number;
-  /**
-   * 右栏预览文件时长行不换行（默认换行，同 dsh）。以前存的是 previewWrap（默认不换行），换了名字：
-   * 旧的 false 是当时的默认，不是用户选的，不再照它
-   */
-  previewNoWrap: boolean;
-  /** 有 jade 在操作电脑时窗口不出现在截图、录屏、共享屏幕里（computer use 的截图看不见 jade 自己，desktop.md 10）；别的时候照常 */
-  hideFromCapture: boolean;
-  /** 自动检查 Jade 和 Jade Desktop 更新（在设置里改时也写到 jade/update.enabled） */
-  checkUpdates: boolean;
-  /** 稳定版或预发布通道；用户没选过时不存，跟着 DEFAULT_CHANNEL 走（updates.ts） */
-  updateChannel?: UpdateChannel;
-}
-
-const DEFAULTS: Saved = { language: "system", theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520, previewNoWrap: false, hideFromCapture: true, checkUpdates: true };
-
-function load(): Saved {
-  try {
-    const v = JSON.parse(globalThis.localStorage?.getItem(KEY) ?? "null") as Partial<Saved> | null;
-    return { ...DEFAULTS, ...(v && typeof v === "object" ? v : {}) };
-  } catch {
-    return DEFAULTS;
+try {
+  const saved = await Promise.race([invoke<string | null>("remembered_prefs"), new Promise<null>((r) => setTimeout(() => r(null), WAIT_MS))]);
+  if (saved && saved !== localStorage.getItem(KEY)) {
+    localStorage.setItem(KEY, saved);
+    // 这一次 theme.js 已经照旧的定过了：再定一次
+    const theme = (JSON.parse(saved) as { theme?: unknown }).theme;
+    if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+    else delete document.documentElement.dataset.theme;
   }
+} catch {
+  // 取不到就照这一页自己存的
 }
-
-export const prefs = createRoot(() => {
-  const [saved, setSaved] = createSignal<Saved>(load());
-  const set = (patch: Partial<Saved>) => {
-    const next = { ...saved(), ...patch };
-    setSaved(next);
-    try {
-      globalThis.localStorage?.setItem(KEY, JSON.stringify(next));
-    } catch {
-      // 存不下也照常用
-    }
-  };
-  createEffect(() => {
-    const root = globalThis.document?.documentElement;
-    if (!root) return;
-    const s = saved();
-    if (s.theme === "system") delete root.dataset.theme;
-    else root.dataset.theme = s.theme;
-    root.style.setProperty("--font-size", `${FONT_PX[s.fontSize] ?? 14}px`);
-  });
-  return {
-    language: () => saved().language,
-    setLanguage: (language: Language) => set({ language }),
-    theme: () => saved().theme,
-    fontSize: () => saved().fontSize,
-    sidebarCollapsed: () => saved().sidebarCollapsed,
-    sidebarWidth: () => Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, saved().sidebarWidth)),
-    setTheme: (theme: Theme) => set({ theme }),
-    setFontSize: (fontSize: FontSize) => set({ fontSize }),
-    setSidebarCollapsed: (sidebarCollapsed: boolean) => set({ sidebarCollapsed }),
-    setSidebarWidth: (w: number) => set({ sidebarWidth: Math.round(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, w))) }),
-    reviewOpen: () => saved().reviewOpen,
-    reviewWidth: () => Math.min(REVIEW_MAX, Math.max(REVIEW_MIN, saved().reviewWidth)),
-    setReviewOpen: (reviewOpen: boolean) => set({ reviewOpen }),
-    setReviewWidth: (w: number) => set({ reviewWidth: Math.round(Math.min(REVIEW_MAX, Math.max(REVIEW_MIN, w))) }),
-    previewWrap: () => !saved().previewNoWrap,
-    setPreviewWrap: (wrap: boolean) => set({ previewNoWrap: !wrap }),
-    hideFromCapture: () => saved().hideFromCapture,
-    setHideFromCapture: (hideFromCapture: boolean) => set({ hideFromCapture }),
-    checkUpdates: () => saved().checkUpdates,
-    setCheckUpdates: (checkUpdates: boolean) => set({ checkUpdates }),
-    updateChannel: (): UpdateChannel => {
-      const c = saved().updateChannel;
-      return c === "prerelease" || c === "stable" ? c : DEFAULT_CHANNEL;
-    },
-    setUpdateChannel: (updateChannel: UpdateChannel) => set({ updateChannel }),
-  };
-});
-
-/** 窄窗口（手机、分屏）：侧栏变成盖在上面的抽屉 */
-export const NARROW = "(max-width: 720px)";
-
-export const narrow = createRoot(() => {
-  const mq = globalThis.matchMedia?.(NARROW);
-  const [is, setIs] = createSignal(mq?.matches ?? false);
-  mq?.addEventListener("change", (e) => setIs(e.matches));
-  return is;
-});

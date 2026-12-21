@@ -6,7 +6,7 @@
 
 import { capture, findShell, shellEnv } from "./shell.ts";
 import { which } from "./sys.ts";
-import type { RunCommand, RunResult, Shell } from "@uncarved/jade-api/services";
+import type { RunCommand, RunResult, Shell } from "./types.ts";
 
 /** 默认的 shell：JADE_SHELL，否则 bash（Windows 上是 Git Bash） */
 export const shellName = (configured: unknown): string => (typeof configured === "string" && configured.trim() ? configured : (process.env.JADE_SHELL ?? "bash"));

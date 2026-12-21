@@ -154,12 +154,35 @@ export class Rpc {
     if (id !== undefined) this.#incoming.set(id, ctrl);
     try {
       const result = await this.#handle(method, params, ctrl.signal);
-      if (id !== undefined) this.#send({ jsonrpc: "2.0", id, result: result ?? null });
+      if (id !== undefined) {
+        const msg = { jsonrpc: "2.0", id, result: result ?? null };
+        // 先校验可序列化，避免不可序列化返回值导致 #send 关掉整条连接
+        let serialized: string;
+        try {
+          serialized = JSON.stringify(msg);
+        } catch (se) {
+          this.#send({ jsonrpc: "2.0", id, error: { code: -32000, message: se instanceof Error ? se.message : String(se) } });
+          return;
+        }
+        if (!this.#closed) {
+          try {
+            this.#write(`${serialized}\n`);
+          } catch (we) {
+            this.close(we instanceof Error ? we : new Error(String(we)));
+          }
+        }
+      }
     } catch (e) {
       if (id === undefined) return;
       const code = typeof (e as { code?: unknown } | null)?.code === "number" && Number.isInteger((e as { code: number }).code) ? (e as { code: number }).code : -32000;
       const data = e instanceof RpcFailure && e.data !== undefined ? { data: e.data } : {};
-      this.#send({ jsonrpc: "2.0", id, error: { code, message: e instanceof Error ? e.message : String(e), ...data } });
+      let msg: object = { jsonrpc: "2.0", id, error: { code, message: e instanceof Error ? e.message : String(e), ...data } };
+      try {
+        JSON.stringify(msg);
+      } catch {
+        msg = { jsonrpc: "2.0", id, error: { code, message: e instanceof Error ? e.message : String(e) } };
+      }
+      this.#send(msg);
     } finally {
       if (id !== undefined) this.#incoming.delete(id);
     }

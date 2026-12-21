@@ -6,7 +6,8 @@
 import path from "node:path";
 import type { Tool, UserInput } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
-import type { Commands, ScheduledTask, Schedules } from "@uncarved/jade-api/services";
+import type { Commands } from "../commands/types.ts";
+import type { ScheduledTask, Schedules } from "./types.ts";
 import { nextRun, parseCron } from "./cron.ts";
 import { claimDue, nextAt, sameDir, ScheduleStore, type Task, unclaim } from "./store.ts";
 
@@ -122,23 +123,51 @@ function publicTask(t: Task): ScheduledTask {
 /** cron 从 from 起的下几次触发时间 */
 export function preview(cron: string, count = 3, from = new Date()): string[] {
   const c = parseCron(cron);
+  const limit = Number.isFinite(count) ? Math.min(Math.max(Math.floor(count), 1), 10) : 3;
   const out: string[] = [];
-  for (let d = nextRun(c, from); d && out.length < Math.min(Math.max(count, 1), 10); d = nextRun(c, d)) out.push(d.toISOString());
+  for (let d = nextRun(c, from); d && out.length < limit; d = nextRun(c, d)) out.push(d.toISOString());
   return out;
 }
 
 function schedules(store: ScheduleStore): Schedules {
+  const reqStr = (v: unknown, name: string): string => {
+    if (typeof v !== "string") throw new Error(`"${name}" must be a string`);
+    return v;
+  };
   return {
     list: async () => (await store.list()).map(publicTask),
-    create: async (opts) => publicTask(await createTask(store, opts)),
+    create: async (opts) => {
+      if (!opts || typeof opts !== "object") throw new Error("options must be an object");
+      return publicTask(
+        await createTask(store, {
+          prompt: reqStr(opts.prompt, "prompt"),
+          cron: reqStr(opts.cron, "cron"),
+          cwd: reqStr(opts.cwd, "cwd"),
+          ...(opts.title !== undefined ? { title: reqStr(opts.title, "title") } : {}),
+          ...(opts.recurring !== undefined ? { recurring: Boolean(opts.recurring) } : {}),
+        }),
+      );
+    },
     edit: async (id, action, patch) => {
-      const t = await editTask(store, id, action, patch);
+      let cleanPatch: { prompt?: string; cron?: string; title?: string; recurring?: boolean } | undefined;
+      if (patch !== undefined) {
+        if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw new Error('"patch" must be an object');
+        const p = patch as Record<string, unknown>;
+        cleanPatch = {
+          ...(p.prompt !== undefined ? { prompt: reqStr(p.prompt, "prompt") } : {}),
+          ...(p.cron !== undefined ? { cron: reqStr(p.cron, "cron") } : {}),
+          ...(p.title !== undefined ? { title: reqStr(p.title, "title") } : {}),
+          ...(p.recurring !== undefined ? { recurring: Boolean(p.recurring) } : {}),
+        };
+      }
+      const t = await editTask(store, reqStr(id, "id"), reqStr(action, "action") as EditAction, cleanPatch);
       return t && publicTask(t);
     },
-    preview: (cron, count) => preview(cron, count),
+    preview: (cron, count) => preview(reqStr(cron, "cron"), count),
     message: async (id) => {
-      const t = (await store.list()).find((x) => x.id === id);
-      if (!t) throw new Error(`no scheduled task ${id}`);
+      const target = reqStr(id, "id");
+      const t = (await store.list()).find((x) => x.id === target);
+      if (!t) throw new Error(`no scheduled task ${target}`);
       return messageText(t);
     },
   };

@@ -3,6 +3,8 @@
   "version": "0.2.0",
   "api": "^1",
   "entry": "./index.ts",
+  "provides": ["updates@1"],
+  "exposes": {"updates@1": ["check", "install", "status", "log"]},
   "requires": ["update@1"],
   "optional": ["ui@1", "settings@1"],
   "config": {

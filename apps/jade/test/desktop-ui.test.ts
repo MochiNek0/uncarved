@@ -99,10 +99,10 @@ test("notices before the app connects are sent once it does; styles survive and 
   own.dispose();
   expect(sent.slice(-2).map((m) => m.method)).toEqual(["status", "panel"]);
 
-  // 权限模式在窗口里有自己的菜单：它的状态段不发
-  const modes = u.session!({ session: "s", plugin: "jade/modes" })!;
+  // 权限模式在窗口里有自己的菜单：按语义 role === "mode" 不发，不硬编码插件 id
+  const modes = u.session!({ session: "s", plugin: "my/modes" })!;
   const before = sent.length;
-  modes.status!("auto (shift+tab)");
+  modes.status!({ text: "auto (shift+tab)", short: "auto", tone: "warn", keep: true, role: "mode" });
   expect(sent.length).toBe(before);
 });
 

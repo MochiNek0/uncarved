@@ -8,7 +8,7 @@ import type { ToolContext } from "uncarved";
 import { shellService } from "../plugins/shell/service.ts";
 import { shellTool, shellTools } from "../plugins/shell/shell.ts";
 import type { UI } from "../src/index.ts";
-import type { CommandContext, Commands } from "@uncarved/jade-api/services";
+import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import { cleanup, say, scriptedHost, textOf, use } from "./scripted-ui.ts";
 import { plain as plainText } from "../plugins/tui/screen.ts";
 import type { Text } from "@uncarved/jade-api";

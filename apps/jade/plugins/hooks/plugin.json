@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "api": "^1",
   "entry": "./index.ts",
+  "activation": "session",
   "requires": ["shell@1"],
   "optional": ["ui@1", "prompts@1"],
   "config": {

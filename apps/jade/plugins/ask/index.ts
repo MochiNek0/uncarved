@@ -6,7 +6,8 @@
 
 import type { Tool } from "uncarved";
 import { definePlugin, type AskQuestion, type UI } from "@uncarved/jade-api";
-import type { Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+import type { Approval } from "../approval/types.ts";
+import type { Renderers, ToolRenderer } from "../renderers/types.ts";
 
 export interface Question {
   question: string;
@@ -220,6 +221,7 @@ export default definePlugin({
         const got = answers.get(out.call.toolUseId);
         if (got === undefined) return out;
         answers.delete(out.call.toolUseId);
+        ctx.service<Approval>("approval@1")?.recordAnswer?.(ctx.session.id, out.call.toolUseId, got);
         await hook.emit("answered", { toolUseId: out.call.toolUseId, answers: got });
         return out;
       },

@@ -5,7 +5,7 @@ import { PDFDocument } from "pdf-lib";
 import type { Block } from "uncarved";
 import { parsePages, pdfOverview, readPdf, readsPdf } from "../plugins/fs/pdf.ts";
 import { makePdf } from "./pdf-fixture.ts";
-import type { Pdf } from "@uncarved/jade-api/services";
+import type { Pdf } from "../plugins/fs/types.ts";
 import fsPlugin from "../plugins/fs/index.ts";
 
 const origin = { by: "tool" as const, name: "read_file" };

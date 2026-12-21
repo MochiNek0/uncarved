@@ -6,7 +6,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { GatedToolCall, ModelResponse } from "uncarved";
-import type { Models } from "@uncarved/jade-api/services";
+import type { Models } from "../plugins/models/types.ts";
 import { parseVerdict, reviewer } from "../plugins/approval/review.ts";
 import { scratchDir } from "../plugins/scratch/index.ts";
 import { cleanup, say, scriptedHost, use } from "./scripted-ui.ts";

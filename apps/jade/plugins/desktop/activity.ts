@@ -9,9 +9,87 @@ import { createReadStream } from "node:fs";
 import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import type { Cost, Price } from "@uncarved/jade-api/services";
-import { addUsage, costOf, currencyOf, PLUGIN_REQUEST, usagesIn } from "@uncarved/jade-api/usage";
+import type { Cost, Price, UsageSource } from "../cost/types.ts";
 import type { Usage } from "uncarved";
+
+const PLUGIN_REQUEST = "";
+const USAGE_FIELDS = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const;
+
+function addUsage(to: Usage, u: Usage): Usage {
+  for (const k of USAGE_FIELDS) {
+    const v = u[k];
+    if (typeof v === "number" && Number.isFinite(v)) to[k] = (to[k] ?? 0) + v;
+  }
+  return to;
+}
+
+function usageOf(value: unknown): Usage | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const out: Usage = {};
+  for (const k of USAGE_FIELDS) {
+    const v = (value as Record<string, unknown>)[k];
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0) out[k] = v;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** 读日志事件里的用量；优先用 cost@1.usagesIn，jade/cost 未启用时只数 token */
+function extractUsages(e: UsageSource, cost?: Cost): { model: string; usage: Usage }[] {
+  if (cost?.usagesIn) {
+    try {
+      return cost.usagesIn(e);
+    } catch {}
+  }
+  const usage = usageOf((e.data as { usage?: unknown } | null | undefined)?.usage);
+  if (!usage) return [];
+  const one = e.type === "model.responded" ? { model: e.origin?.by === "model" ? (e.origin.model ?? PLUGIN_REQUEST) : PLUGIN_REQUEST, usage } : e.origin?.by === "plugin" ? { model: PLUGIN_REQUEST, usage } : undefined;
+  if (!one) return [];
+  const raw = e.type === "model.responded" ? undefined : (e.data as { byModel?: unknown } | null | undefined)?.byModel;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return [one];
+  const out: { model: string; usage: Usage }[] = [];
+  const left: Usage = { ...one.usage };
+  for (const [model, value] of Object.entries(raw)) {
+    const u = usageOf(value);
+    if (!u) continue;
+    const part: Usage = {};
+    for (const k of USAGE_FIELDS) {
+      const n = Math.min(u[k] ?? 0, left[k] ?? 0);
+      if (n > 0) {
+        part[k] = n;
+        left[k] = (left[k] ?? 0) - n;
+      }
+    }
+    if (Object.keys(part).length) out.push({ model, usage: part });
+  }
+  const rest: Usage = {};
+  for (const k of USAGE_FIELDS) if ((left[k] ?? 0) > 0) rest[k] = left[k];
+  if (Object.keys(rest).length) out.push({ model: PLUGIN_REQUEST, usage: rest });
+  return out.length ? out : [one];
+}
+
+function calcCost(u: Usage, p: Price, cost: Cost): number {
+  if (cost.costOf) {
+    try {
+      return cost.costOf(u, p);
+    } catch {
+      // 单价服务异常时退回本地计算，不崩整个活跃度统计
+    }
+  }
+  const n = (v: number | undefined) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  const read = n(u.cacheReadTokens);
+  const write = n(u.cacheWriteTokens);
+  const plain = Math.max(0, n(u.inputTokens) - read - write);
+  return (plain * p.input + read * (p.cacheRead ?? p.input) + write * (p.cacheWrite ?? p.input) + n(u.outputTokens) * p.output) / 1_000_000;
+}
+
+function currencyOf(p: Price, cost: Cost): string {
+  if (cost.currencyOf) {
+    try {
+      return cost.currencyOf(p);
+    } catch {}
+  }
+  return (p.currency ?? "USD").toUpperCase();
+}
 
 /** 用量合在一起的时段：半小时 */
 const SLOT_MS = 30 * 60 * 1000;
@@ -98,7 +176,7 @@ interface LogLine {
 }
 
 /** 一个日志文件里的各项统计 */
-async function countLog(file: string): Promise<Counts> {
+async function countLog(file: string, cost?: Cost): Promise<Counts> {
   const counts = emptyCounts();
   const lines = createInterface({ input: createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity });
   let first = true;
@@ -178,8 +256,8 @@ async function countLog(file: string): Promise<Counts> {
         else bump(e.data?.reason === "end" ? counts.turns : counts.interrupted, day);
         continue;
       }
-      // 子 Agent 的用量按它自己用的模型分开（usagesIn），各按各的单价
-      for (const used of usagesIn(e)) {
+      // 子 Agent 的用量按它自己用的模型分开（cost@1.usagesIn），各按各的单价
+      for (const used of extractUsages(e, cost)) {
         const slot = Math.floor(at.getTime() / SLOT_MS) * SLOT_MS;
         const key = `${slot} ${used.model}`;
         let s = slots.get(key);
@@ -235,7 +313,7 @@ export async function activity(home: string, options: ActivityOptions = {}): Pro
       continue;
     }
     try {
-      next[name] = { size: st.size, mtime: st.mtimeMs, ...(await countLog(file)) };
+      next[name] = { size: st.size, mtime: st.mtimeMs, ...(await countLog(file, options.cost)) };
       changed = true;
     } catch {
       // 读不了的跳过，下次再试
@@ -293,7 +371,7 @@ export async function activity(home: string, options: ActivityOptions = {}): Pro
       // 单价服务出错：这项不计钱，Token 仍在
     }
     if (!rate) continue;
-    bump((result.costs[currencyOf(rate)] ??= {}), day, costOf(u.usage, rate));
+    bump((result.costs[currencyOf(rate, options.cost)] ??= {}), day, calcCost(u.usage, rate, options.cost));
   }
   return result;
 }

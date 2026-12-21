@@ -1,0 +1,182 @@
+// 浏览器插槽的 SolidJS 挂载组件和 WebContext 构造（docs/design/web.md 6.2）。
+// 隔离插件的 render/cleanup 抛错，不让一个坏插件把整个界面弄崩。
+
+import type { WebCleanup, WebContext } from "@uncarved/jade-api/web";
+import { createEffect, createRoot, createSignal, type JSX, onCleanup, Show, untrack } from "solid-js";
+import { Dynamic, render as solidRender } from "solid-js/web";
+import type { App } from "../app.ts";
+import { intlLocale, locale } from "../i18n.ts";
+import { panel } from "../panel.ts";
+import { prefs } from "../prefs.ts";
+import { slots } from "../slots.ts";
+import { shownWorkspaces } from "../store.ts";
+import { I } from "./icons.tsx";
+
+const ICONS = I as Record<string, (props: { size?: number; class?: string; spin?: boolean; title?: string }) => JSX.Element>;
+
+/** 按名字画宿主内置图标，不认识的用拼图图标兜底 */
+export function SlotIcon(props: { name?: string; size?: number; spin?: boolean; class?: string }) {
+  const Comp = () => (props.name && Object.hasOwn(ICONS, props.name) ? ICONS[props.name]! : I.plugin);
+  return (
+    <Dynamic
+      component={Comp()}
+      {...(props.size !== undefined ? { size: props.size } : {})}
+      {...(props.spin ? { spin: true } : {})}
+      {...(props.class ? { class: props.class } : {})}
+    />
+  );
+}
+
+/** 给非 SolidJS 插件（DOM 渲染）创建一份宿主风格的图标元素 */
+export function iconElement(name: string, opts?: { size?: number; spin?: boolean }): HTMLElement {
+  const tmp = document.createElement("span");
+  const Comp = Object.hasOwn(ICONS, name) ? ICONS[name]! : I.plugin;
+  const dispose = solidRender(() => <Comp {...(opts?.size !== undefined ? { size: opts.size } : {})} {...(opts?.spin ? { spin: true } : {})} />, tmp);
+  const el = tmp.firstElementChild?.cloneNode(true) as HTMLElement | undefined;
+  dispose();
+  return el ?? document.createElement("span");
+}
+
+/** WebContext 带上它创建的 subscribe 的清理函数，SlotMount 卸载时一并清掉（插件忘了 unsub 也不泄漏） */
+export interface HostWebContext extends WebContext {
+  disposeAll(): void;
+}
+
+/**
+ * 为某个插件构造它专属的 WebContext（call 自动带上本插件 id）。
+ * 给了 ws 时（右栏里某个工作区的 tab）cwd、call、send 固定在那个工作区，不跟着当前工作区变
+ */
+export function createWebContext(app: App, plugin: string, ws?: string): HostWebContext {
+  const subs = new Set<() => void>();
+  const pinnedCwd = () => (ws ? app.state.workspaces[ws]?.cwd : undefined);
+  const ctx: HostWebContext = {
+    plugin,
+    get locale() {
+      return locale();
+    },
+    get intlLocale() {
+      return intlLocale();
+    },
+    get folders() {
+      return shownWorkspaces(app.state).map((k) => app.state.workspaces[k]!.cwd);
+    },
+    get cwd() {
+      if (ws) return pinnedCwd();
+      const cur = app.currentWs();
+      return cur ? app.state.workspaces[cur]?.cwd : undefined;
+    },
+    get session() {
+      return app.state.current;
+    },
+    call: <T = unknown>(service: string, method: string, args: readonly unknown[] = [], opts?: { cwd?: string }) =>
+      app.pluginCall<T>(plugin, service, method, args, opts?.cwd ?? pinnedCwd()),
+    send: (text, opts) => {
+      const cwd = opts?.cwd ?? pinnedCwd();
+      return app.sendIn(text, { ...opts, ...(cwd ? { cwd } : {}) });
+    },
+    toast: (message, level = "info") => app.toast(message, level),
+    openPage: (id) => app.showPage(id),
+    openPanel: (id) => {
+      const target = ws ?? app.currentWs();
+      if (!target || !slots.panel(id)) return;
+      panel.openPlugin(target, id);
+      prefs.setReviewOpen(true);
+    },
+    t: (key, fallback) => slots.string(locale(), key) ?? slots.string("en", key) ?? fallback ?? key,
+    icon: (name, opts) => iconElement(name, opts),
+    disposeAll() {
+      for (const d of [...subs]) d();
+      subs.clear();
+    },
+    subscribe(fn) {
+      let disposed = false;
+      const dispose = createRoot((d) => {
+        let first = true;
+        createEffect(() => {
+          // 订阅上下文的几个响应源
+          locale();
+          shownWorkspaces(app.state).map((k) => app.state.workspaces[k]?.cwd);
+          app.currentWs();
+          void app.state.current;
+          const sws = ws ?? app.settingsWs();
+          if (sws) {
+            void app.state.workspaces[sws]?.model;
+            void app.state.workspaces[sws]?.mode;
+            // 工作区断开、重启、重连也通知
+            void app.state.workspaces[sws]?.process;
+          }
+          slots.version();
+          if (first) {
+            first = false;
+            return;
+          }
+          try {
+            untrack(fn);
+          } catch (e) {
+            console.warn(`plugin ${plugin} subscriber failed:`, e);
+          }
+        });
+        return d;
+      });
+      const off = () => {
+        if (disposed) return;
+        disposed = true;
+        subs.delete(off);
+        dispose();
+      };
+      subs.add(off);
+      return off;
+    },
+  };
+  return ctx;
+}
+
+/**
+ * 把插件的 render(el, ctx) 挂进一个 DOM 容器，抛错时只显示错误不崩整个界面。
+ * render 在 untrack 里跑：插件读 ctx.locale / ctx.cwd 等不会让后台状态变化把整页重挂（丢掉未保存的表单）；
+ * 只有 key 变了才重挂。ctx 给了时卸载顺带清掉它的全部 subscribe
+ */
+/**
+ * 挂一个插件画的元素。context 在每次挂载时调用、卸载时 disposeAll：同一个位置换成别的插件（key 变了）时
+ * 拿到的是新插件自己的 WebContext，不会沿用上一个插件的（否则 ctx.call 会以上一个插件的名义发出去）
+ */
+export function SlotMount(props: { class?: string; plugin: string; key?: unknown; context: () => HostWebContext; render: (el: HTMLElement, ctx: HostWebContext) => WebCleanup }) {
+  let host!: HTMLDivElement;
+  const [error, setError] = createSignal<string>();
+  createEffect(() => {
+    void props.key;
+    if (!host) return;
+    untrack(() => {
+      host.textContent = "";
+      setError(undefined);
+    });
+    const fn = untrack(() => props.render);
+    const ctx = untrack(() => props.context());
+    let cleanup: WebCleanup;
+    try {
+      cleanup = untrack(() => fn(host, ctx));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      console.warn(`plugin ${props.plugin} render failed:`, e);
+    }
+    onCleanup(() => {
+      try {
+        if (typeof cleanup === "function") cleanup();
+      } catch (e) {
+        console.warn(`plugin ${props.plugin} cleanup failed:`, e);
+      }
+      ctx.disposeAll();
+      host.textContent = "";
+    });
+  });
+  return (
+    <>
+      <Show when={error()}>
+        <div class="slot-error t-error">
+          {props.plugin}: {error()}
+        </div>
+      </Show>
+      <div class={props.class} ref={host} style={error() ? { display: "none" } : undefined} />
+    </>
+  );
+}

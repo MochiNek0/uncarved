@@ -69,6 +69,8 @@ export interface SessionHost {
   config(source: PluginSource): Readonly<Record<string, unknown>>;
   /** 当前激活的插件，按激活顺序 */
   active(): { source: PluginSource; module: PluginModule; owner: Owner; mark?: (p: Plugin) => Plugin }[];
+  /** 在加入会话前激活延迟到会话阶段的插件 */
+  prepareSession?(): Promise<void>;
   /** 以 owner 的身份取服务；核心自己取时 owner 是核心 */
   service<T extends object>(name: string, caller: Owner): T | undefined;
   /** 服务的提供者 id */
@@ -550,6 +552,11 @@ export class Sessions implements SessionManager {
   #store: LogStore | undefined;
   /** 这个进程开着的会话（包括正在打开的）：清理时不删 */
   #live = new Set<string>();
+  /**
+   * 还没拿到锁、还没进 #live 的会话（#build 里取存储之前就登记）：第一次取存储会在后台开始清理，
+   * 清理在等锁期间看到的要恢复的会话不能删
+   */
+  #opening = new Set<string>();
   /** 后台在清理过期的日志：离开时等它结束 */
   #pruning: Promise<void> | undefined;
   /** 换会话串行进行 */
@@ -698,14 +705,20 @@ export class Sessions implements SessionManager {
     const host = this.#host;
     const provider = host.service<Provider>("provider@1", host.core);
     if (!provider) throw new ServiceUnavailable("provider@1", "(none): no active plugin provides a model");
-    const store = host.service<HostStore>("store@1", host.core) ?? (this.#store ??= this.#defaultStore());
-
     if (opts.fork && opts.resume !== undefined) throw new Error("sessions.open: resume and fork cannot be used together");
     const id = opts.resume ?? crypto.randomUUID();
-    // 别的 jade 进程开着这个会话时不能再开：两个进程写同一份日志，后写的那个会被存储拒绝，它的会话就断了
-    await this.#lock(id);
+    const key = id.toLowerCase();
+    this.#opening.add(key);
+    let store: HostStore;
+    try {
+      store = host.service<HostStore>("store@1", host.core) ?? (this.#store ??= this.#defaultStore());
+      // 别的 jade 进程开着这个会话时不能再开：两个进程写同一份日志，后写的那个会被存储拒绝，它的会话就断了
+      await this.#lock(id);
+      this.#live.add(key);
+    } finally {
+      this.#opening.delete(key);
+    }
     const s: LiveSession = new LiveSession(id, store, host.report, () => this.#guarded(s));
-    this.#live.add(s.id.toLowerCase());
     let rt: Runtime;
     const core = this.#corePlugin(s);
     const kernelPlugins = () => [core, ...s.parts.map((p) => p.kernel())];
@@ -718,6 +731,7 @@ export class Sessions implements SessionManager {
         s.depth = await depthOf(store, s.id);
         if (s.depth > 0) throw new Error(`session ${opts.resume ?? opts.fork!.session} is a sub-agent's session and cannot be opened on its own; its log can still be read`);
       }
+      await host.prepareSession?.();
       for (const p of host.active()) if (p.module.session) await this.#join(s, p);
       const plugins = kernelPlugins();
       rt = opts.resume !== undefined || opts.fork
@@ -757,7 +771,7 @@ export class Sessions implements SessionManager {
     // 先记下时间：同时启动的另一个进程不再重复清理
     await mkdir(path.dirname(mark), { recursive: true });
     await writeFile(mark, "");
-    await store.prune({ before: Date.now() - days * 24 * 60 * 60 * 1000, keep: (id) => this.#live.has(id) });
+    await store.prune({ before: Date.now() - days * 24 * 60 * 60 * 1000, keep: (id) => this.#live.has(id) || this.#opening.has(id) });
   }
 
   /** 子会话的上限（7.2）和离开会话时最多等多久：用户 config.json 的 "jade/core" */
@@ -785,7 +799,7 @@ export class Sessions implements SessionManager {
     ]);
     clearTimeout(timer);
     if (stopped) return undefined;
-    const names = s.rt?.state.phase === "tools" ? [...new Set(s.rt.state.batch.filter((c) => c.decision === "allow" && !c.result).map((c) => c.name))] : [];
+    const names = s.rt?.phase === "tools" ? [...new Set(s.rt.state.batch.filter((c) => c.decision === "allow" && !c.result).map((c) => c.name))] : [];
     const blamed = names.map((name) => ({ name, plugin: s.parts.find((p) => p.tools.some((t) => t.name === name))?.source.manifest.id }));
     const who = blamed.length > 0 ? blamed.map((b) => `tool ${b.name}${b.plugin ? ` of plugin ${b.plugin}` : ""}`).join(", ") : "a tool or plugin";
     const why = `session ${s.id} did not stop within ${ms} ms of being closed (${who} ignored the abort signal); stopped waiting for it, it can be resumed later`;
@@ -869,6 +883,7 @@ export class Sessions implements SessionManager {
     const kernelPlugins = () => [core, ...s.parts.map((p) => p.kernel()), delegation];
     let rt: Runtime;
     try {
+      await host.prepareSession?.();
       for (const p of host.active()) if (p.module.session) await this.#join(s, p);
       rt = await Runtime.create({ store: s.runtimeStore(), provider, plugins: kernelPlugins(), sessionId: s.id, parent: child.ref });
     } catch (e) {
@@ -921,7 +936,7 @@ export class Sessions implements SessionManager {
       await this.#closeParts(s);
       s.child?.session.children.delete(s);
       s.onEnd?.();
-      return { sessionId: s.id, seq: s.rt.state.lastSeq };
+      return { sessionId: s.id, seq: s.rt.lastSeq };
     })();
     return s.ended;
   }
@@ -1403,6 +1418,7 @@ function statusSegment(s: string | StatusSegment | undefined): string | StatusSe
     ...(s.short !== undefined ? { short: String(s.short) } : {}),
     ...(tones.includes(s.tone as string) ? { tone: s.tone } : {}),
     ...(s.keep === true ? { keep: true } : {}),
+    ...(typeof s.role === "string" && s.role ? { role: s.role } : {}),
   };
 }
 

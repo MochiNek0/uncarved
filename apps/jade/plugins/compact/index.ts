@@ -3,8 +3,12 @@
 
 import type { LogEvent } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
-import type { Commands, Compact, Cost, Models, Renderers } from "@uncarved/jade-api/services";
-import { compactor, compactThreshold, DEFAULT_CACHE, isContextOverflow, parsePercent, parseTokens, type CachePrice } from "./compact.ts";
+import type { Commands } from "../commands/types.ts";
+import type { Compact } from "./types.ts";
+import type { Cost } from "../cost/types.ts";
+import type { Models } from "../models/types.ts";
+import type { Renderers } from "../renderers/types.ts";
+import { compactor, compactThreshold, DEFAULT_CACHE, DERIVED_KEY, isContextOverflow, parsePercent, parseTokens, type CachePrice } from "./compact.ts";
 import { dim } from "./style.ts";
 
 /** 认不出窗口时的阈值 */
@@ -53,7 +57,7 @@ const requested = new Map<string, string>();
 
 export default definePlugin({
   process(ctx) {
-    ctx.provide("compact@1", { threshold: thresholdFor(ctx.config, ctx.require<Models>("models@1")) } satisfies Compact);
+    ctx.provide("compact@1", { threshold: thresholdFor(ctx.config, ctx.require<Models>("models@1")), derivedKey: DERIVED_KEY } satisfies Compact);
     const commands = ctx.service<Commands>("commands@1");
     commands?.register({
       name: "compact",
@@ -95,7 +99,7 @@ export default definePlugin({
     const show = (projected?: number) => {
       const at = threshold();
       if (!at) return ctx.status?.(undefined);
-      ctx.status?.({ text: `compacts at ${tokens(at)}`, ...(projected !== undefined && projected >= at * 0.85 ? { tone: "warn" as const } : {}) });
+      ctx.status?.({ text: `compacts at ${tokens(at)}`, role: "compact", ...(projected !== undefined && projected >= at * 0.85 ? { tone: "warn" as const } : {}) });
     };
     show();
     // 换了模型，窗口和阈值跟着变

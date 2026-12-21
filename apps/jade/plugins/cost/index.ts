@@ -14,12 +14,13 @@
 
 import type { Usage } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
-import type { Commands, Cost, Models, Price } from "@uncarved/jade-api/services";
-import { addUsage, costOf, currencyOf, money, PLUGIN_REQUEST, usagesIn } from "@uncarved/jade-api/usage";
+import type { Commands } from "../commands/types.ts";
+import type { Cost, Price } from "./types.ts";
+import type { Models } from "../models/types.ts";
+import { addUsage, costOf, currencyOf, money, PLUGIN_REQUEST, usageIn, usagesIn } from "./usage.ts";
 import { cacheReport, prefixWatcher } from "./cache.ts";
 
 export type { Price };
-// 折算和金额的写法在 jade-api（桌面版的方块图、状态栏也用）；这里转出，旧的测试和调用照旧
 export { costOf, money };
 type Totals = Record<string, Required<Usage>>;
 /** 货币 → 金额 */
@@ -88,8 +89,8 @@ export function pricer(config: Record<string, unknown>, models: () => Models | u
 export default definePlugin({
   process(ctx) {
     const { price, forLogged } = pricer(ctx.config, () => ctx.service<Models>("models@1"));
-    // jade/compact 按缓存价和原价的比例判断提前清理划不划算
-    ctx.provide("cost@1", { price } satisfies Cost);
+    // jade/compact 按缓存价和原价的比例判断提前清理划不划算；jade/desktop 的方块图和状态栏也经 cost@1 算用量与费用
+    ctx.provide("cost@1", { price, usageIn, usagesIn, costOf, currencyOf, money } satisfies Cost);
     ctx.service<Commands>("commands@1")?.register({
       name: "cost",
       description: "show this session's token usage per model, and what it cost at the configured prices",
@@ -144,7 +145,7 @@ export default definePlugin({
     /** 一轮已经结束、下一轮还没开始：这时到的用量（被中断的子 Agent 在 turn.ended 之后才记）马上记进 derived，不等下一轮 */
     let between = false;
     // short 只是金额：窄的时候用它，桌面版也拿它配上自己界面语言的"花费"
-    const show = () => ctx.status?.(spent && Object.keys(spent).length ? { text: `spent ${money(spent)}`, short: money(spent) } : undefined);
+    const show = () => ctx.status?.(spent && Object.keys(spent).length ? { text: `spent ${money(spent)}`, short: money(spent), role: "cost" } : undefined);
     ctx.kernel.hook({
       kind: "observe",
       point: "event",

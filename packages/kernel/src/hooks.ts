@@ -138,6 +138,7 @@ const GATE_RANK: Record<GateDecision, number> = { deny: 3, ask: 2, allow: 1, abs
 
 export class HookBus {
   #hooks: Registered[] = [];
+  #byPoint = new Map<string, Registered[]>();
   #onError: (info: HookErrorInfo) => void;
   #pending = new Set<Promise<void>>();
 
@@ -147,19 +148,30 @@ export class HookBus {
 
   /** 进程外 hook 须先通过 checkRemoteHook（见 checkCompat），这里转成等价的进程内 hook */
   add(plugin: string, layer: Layer, spec: HookSpec): void {
-    this.#hooks.push({ plugin, layer, index: this.#hooks.length, spec: isRemote(spec) ? toLocalHook(spec) : spec });
+    const local = isRemote(spec) ? toLocalHook(spec) : spec;
+    this.#hooks.push({ plugin, layer, index: this.#hooks.length, spec: local });
+    this.#byPoint.delete(local.point);
+  }
+
+  #ordered(point: string): readonly Registered[] {
+    let cached = this.#byPoint.get(point);
+    if (!cached) {
+      cached = this.#hooks
+        .filter((h) => h.spec.point === point)
+        .sort(
+          (a, b) =>
+            (a.spec.order ?? 0) - (b.spec.order ?? 0) ||
+            LAYERS.indexOf(a.layer) - LAYERS.indexOf(b.layer) ||
+            a.index - b.index,
+        );
+      this.#byPoint.set(point, cached);
+    }
+    return cached;
   }
 
   /** 某个扩展点上的实际执行顺序（5.3） */
   ordered(point: string): Registered[] {
-    return this.#hooks
-      .filter((h) => h.spec.point === point)
-      .sort(
-        (a, b) =>
-          (a.spec.order ?? 0) - (b.spec.order ?? 0) ||
-          LAYERS.indexOf(a.layer) - LAYERS.indexOf(b.layer) ||
-          a.index - b.index,
-      );
+    return [...this.#ordered(point)];
   }
 
   async transform<P extends TransformPoint>(
@@ -174,7 +186,7 @@ export class HookBus {
     // hook 的输出立即冻结：超时后仍在运行、或留着引用的 hook 同样改不到它；输出不是普通数据时算作这个 hook 出错。
     // 冻结跳过已冻结的部分，所以每个 hook 只多走一遍它新造的部分，而不是像拷贝那样走一遍整段历史
     value = deepFreeze(value);
-    for (const h of this.ordered(point)) {
+    for (const h of this.#ordered(point)) {
       if (h.spec.kind !== "transform") continue;
       try {
         const out = await invoke(h.spec.fn as AnyFn, value, ctx(h.plugin), h.spec.timeoutMs);
@@ -198,7 +210,7 @@ export class HookBus {
     payload: GatePayloads[P],
     ctx: HookContextFor,
   ): Promise<GateResult & { by?: string }> {
-    const hooks = this.ordered(point).filter((h) => h.spec.kind === "gate");
+    const hooks = this.#ordered(point).filter((h) => h.spec.kind === "gate");
     // 冻结后所有 gate 共享同一份：并发执行时，一个 gate 改不了其他 gate 看到的内容
     deepFreeze(payload);
     const results = await Promise.all(
@@ -226,7 +238,7 @@ export class HookBus {
   observe<P extends ObservePoint>(point: P, payload: ObservePayloads[P], ctx: HookContextFor): Promise<void> {
     deepFreeze(payload);
     const started: Promise<void>[] = [];
-    for (const h of this.ordered(point)) {
+    for (const h of this.#ordered(point)) {
       if (h.spec.kind !== "observe") continue;
       const p = invoke(h.spec.fn as AnyFn, payload, ctx(h.plugin), h.spec.timeoutMs).then(
         () => {},

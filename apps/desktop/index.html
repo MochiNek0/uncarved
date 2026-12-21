@@ -12,7 +12,7 @@
       @media (prefers-color-scheme: dark) {
         html:not([data-theme="light"]), html:not([data-theme="light"]) body { background: #151718; }
       }
-      #splash { position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px; background: inherit; transition: opacity 0.24s ease; }
+      #splash { position: fixed; top: 32px; right: 0; bottom: 0; left: 0; z-index: 30; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px; background: inherit; transition: opacity 0.24s ease; }
       #splash.gone { opacity: 0; pointer-events: none; }
       #splash img { width: 72px; height: 72px; image-rendering: pixelated; animation: splash-bob 1.6s ease-in-out infinite; }
       #splash .dots { display: flex; gap: 6px; }

@@ -11,7 +11,10 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { definePlugin, type SessionContext, type Text, type Trust, type UI } from "@uncarved/jade-api";
-import type { Approval, Commands, EventRenderer, Renderers, Shell } from "@uncarved/jade-api/services";
+import type { Approval } from "../approval/types.ts";
+import type { Commands } from "../commands/types.ts";
+import type { EventRenderer, Renderers } from "../renderers/types.ts";
+import type { Shell } from "../shell/types.ts";
 import { changedFiles, checks, type Check, type Checks } from "./checks.ts";
 import { bold, dim, display, lines as joinLines, realPath, repoRoot, warn, withLegacyTrust } from "./project.ts";
 

@@ -3,7 +3,7 @@
 // 基础价之外可以有按时间的规则（峰谷价、周末价、限时折扣）：从上往下第一条符合的算数，都不符合时用基础价。
 // 一条规则可以限定星期几、每天的时段（可以跨零点）、起止日期和时区，价格写成基础价的百分比，或者逐项写（没写的项用基础价）。
 
-import type { Price } from "@uncarved/jade-api/services";
+import type { Price } from "../cost/types.ts";
 
 export type Currency = "USD" | "CNY";
 export const CURRENCIES: Currency[] = ["USD", "CNY"];
@@ -47,7 +47,8 @@ export interface ModelPrice extends Required<Pick<Rates, "input" | "output">> {
 const DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 const TIME = /^([01]?\d|2[0-3]):([0-5]\d)$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
-const OFFSET = /^(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?$/i;
+/** UTC 偏移：时 0–14、分 00–59（UTC+99:99 这类不算） */
+const OFFSET = /^(?:UTC|GMT)?([+-])(0?\d|1[0-4])(?::?([0-5]\d))?$/i;
 const RATE_KEYS = ["input", "output", "cacheRead", "cacheWrite"] as const;
 
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);

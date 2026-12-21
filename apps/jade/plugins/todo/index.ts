@@ -14,7 +14,7 @@
 
 import type { Block, LocalHookSpec, LogEvent, Message, Tool, UserInput } from "uncarved";
 import { definePlugin, type SessionContext, type Span, type Text, type UI } from "@uncarved/jade-api";
-import type { CardBlock, Renderers, ToolRenderer } from "@uncarved/jade-api/services";
+import type { CardBlock, Renderers, ToolRenderer } from "../renderers/types.ts";
 
 export type TodoStatus = "pending" | "in_progress" | "completed";
 

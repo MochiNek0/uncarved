@@ -3,5 +3,18 @@
   "version": "0.1.0",
   "api": "^1",
   "entry": "./index.ts",
-  "provides": ["settings@1"]
+  "client": "./client.js",
+  "clientPages": [
+    {
+      "id": "plugins",
+      "where": "settings",
+      "order": 20,
+      "icon": "plugin",
+      "title": { "en": "Plugins", "zh": "插件" },
+      "commands": ["plugins", "suggest", "computer", "search"]
+    }
+  ],
+  "provides": ["settings@1"],
+  "exposes": {"settings@1": ["plugins", "set", "run", "progress"]},
+  "optional": ["jade@1"]
 }

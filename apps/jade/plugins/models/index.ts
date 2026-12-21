@@ -7,13 +7,14 @@
 
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import type { ModelRequest, ModelResponse, Provider } from "uncarved";
+import type { Block, ModelRequest, Provider } from "uncarved";
 import { definePlugin, type Notice, type UI, type Updater } from "@uncarved/jade-api";
-import type { Commands, Models } from "@uncarved/jade-api/services";
+import type { Commands } from "../commands/types.ts";
+import type { Models } from "./types.ts";
 import { contextWindow } from "./context.ts";
 import { envWithFile, hasProvider, parseTokens } from "./config.ts";
-import { configurator, groupOf, publicId, type ModelRef } from "./configure.ts";
-import { type Codec, fitRequest, hasMediaIn } from "./images.ts";
+import type { Codec } from "./images.ts";
+import { groupOf, publicId, type ModelRef } from "./ref.ts";
 import { isBuiltinKind, KEY_KEY, listModels, MODEL_KEY, providerFromEnv, providerInfo, providerKind, RateGate, pdfFromEnv, rpmFromEnv, videoFromEnv, visionFromEnv, withRetry, type RetriedResponse, type RetryingProvider, type RetryOptions, withSessionHeader } from "./provider.ts";
 import { priceAt } from "./price.ts";
 import { MODEL_SETTINGS, parseSavedServices, readSavedServices, type Env, type SavedService } from "./saved.ts";
@@ -69,10 +70,14 @@ const retryShows = new Map<string, (info: RetryInfo) => void>();
 /** 重试的提示；next 是接下来做什么（"retrying in 5s"） */
 const retryText = ({ attempt, retries, error }: RetryInfo, next: string) => `model request failed (${error.message}); ${next} (retry ${attempt}, at most ${retries})`;
 
-/** 请求里有图片时才加载解码的库（和 provider 在同一个 vendor 文件里，发请求前已经加载过）；video 是发给的模型能不能看视频 */
+const hasMediaBlocks = (blocks: Block[]): boolean =>
+  blocks.some((b) => b.kind === "image" || b.kind === "document" || b.kind === "video" || (b.kind === "tool_result" && hasMediaBlocks(b.content)));
+const hasMediaInRequest = (request: ModelRequest): boolean => request.messages.some((m) => hasMediaBlocks(m.content));
+
+/** 请求里有图片、PDF、视频时才加载图片缩放与解码模块（vendor.ts 和 provider 共用，发请求前已加载） */
 async function fit(request: ModelRequest, video: boolean): Promise<ModelRequest> {
-  if (!hasMediaIn(request)) return request;
-  const { jpeg, PNG } = await import("./vendor.ts");
+  if (!hasMediaInRequest(request)) return request;
+  const [{ fitRequest }, { jpeg, PNG }] = await Promise.all([import("./images.ts"), import("./vendor.ts")]);
   return fitRequest(request, { jpeg, PNG } as unknown as Codec, { video });
 }
 
@@ -343,15 +348,21 @@ export default definePlugin({
       };
     };
 
+    const currentModel: Models["current"] = (session) => {
+      if (session === undefined) return hasProvider(env) ? describe(env) : undefined;
+      // 一轮在跑时是这一轮发给的模型：压缩的阈值、PDF/图片能不能直接发都要按它，中途换的从下一轮起才算
+      const ref = activeOf(session);
+      const found = ref ? envOfRef(ref) : undefined;
+      // 会话用的模型删掉了：说不出它是什么样的，请求时会报错
+      return found === "current" ? describe(env) : found ? describe(found) : undefined;
+    };
+    const savedNames = async () => {
+      const names = (await readSavedServices(modelsFile)).flatMap((s) => (isBuiltinKind(providerKind(s.env)) ? s.models.map((m) => m.name) : []));
+      return [...new Set(names)];
+    };
+
     ctx.provide("models@1", {
-      current(session) {
-        if (session === undefined) return hasProvider(env) ? describe(env) : undefined;
-        // 一轮在跑时是这一轮发给的模型：压缩的阈值、PDF/图片能不能直接发都要按它，中途换的从下一轮起才算
-        const ref = activeOf(session);
-        const found = ref ? envOfRef(ref) : undefined;
-        // 会话用的模型删掉了：说不出它是什么样的，请求时会报错
-        return found === "current" ? describe(env) : found ? describe(found) : undefined;
-      },
+      current: currentModel,
       describe(name) {
         // 同步的：models.json 读按修改时间缓存的那份（同 price）
         const found = resolve(name, savedNow());
@@ -361,27 +372,37 @@ export default definePlugin({
       complete,
       price,
       list: () => listModels(env),
-      async saved() {
-        const names = (await readSavedServices(modelsFile)).flatMap((s) => (isBuiltinKind(providerKind(s.env)) ? s.models.map((m) => m.name) : []));
-        return [...new Set(names)];
+      saved: savedNames,
+      async options(session) {
+        if (session !== undefined && !bindings.has(session)) throw new Error(`no open session ${session}`);
+        const [savedList, groups] = await Promise.all([
+          savedNames().catch(() => []),
+          quiet()
+            .then((c) => c.catalog(session === undefined ? undefined : refOf(session)))
+            .catch(() => undefined),
+        ]);
+        const cur = currentModel(session);
+        return { ...(cur ? { current: cur.model } : {}), saved: savedList, ...(groups ? { groups } : {}) };
       },
-      catalog: (session) => quiet().catalog(session === undefined ? undefined : refOf(session)),
+      catalog: async (session) => (await quiet()).catalog(session === undefined ? undefined : refOf(session)),
       async choose(group, name, session) {
-        await quiet().choose(group, name);
+        if (session !== undefined && !bindings.has(session)) throw new Error(`no open session ${session}`);
+        await (await quiet()).choose(group, name);
         // 换成了 .env 里的当前模型（选的本来就是它时什么都没改）：给了会话时这个会话也改用它
         if (session !== undefined) pickFor(session, defaultRef());
       },
       async setEffort(group, name, effort) {
-        await quiet().setEffort(group, name, effort);
+        await (await quiet()).setEffort(group, name, effort ?? undefined);
         // 改的可能是某个会话正在用、但不是 .env 里当前的模型：前端要重新取
         notify();
       },
-      services: () => quiet().services(),
-      saveService: (edit) => quiet().saveService(edit),
-      deleteService: (id) => quiet().deleteService(id),
-      fetchModelList: (service) => quiet().fetchModelList(service),
-      listService: (service) => quiet().listService(service),
+      services: async () => (await quiet()).services(),
+      saveService: async (edit) => (await quiet()).saveService(edit),
+      deleteService: async (id) => (await quiet()).deleteService(id),
+      fetchModelList: async (service) => (await quiet()).fetchModelList(service),
+      listService: async (service) => (await quiet()).listService(service),
       subscribe(fn: () => void) {
+        if (typeof fn !== "function") throw new Error("subscribe listener must be a function");
         watchers.add(fn);
         return () => void watchers.delete(fn);
       },
@@ -403,9 +424,10 @@ export default definePlugin({
       notify();
     };
 
-    /** 不问人的配置（models@1 的 catalog、choose、setEffort）：这几个方法不用 ui，出错时抛出说过的原因 */
-    const quiet = () =>
-      configurator({
+    /** 不问人的配置（models@1 的 catalog、choose、setEffort）：按需加载 configure.ts，出错时抛出说过的原因 */
+    const quiet = async () => {
+      const { configurator } = await import("./configure.ts");
+      return configurator({
         envFile,
         modelsFile,
         env: () => env,
@@ -414,6 +436,7 @@ export default definePlugin({
         ui: { select: () => Promise.resolve(undefined), input: () => Promise.resolve(undefined) } as unknown as UI,
         signal: new AbortController().signal,
       });
+    };
 
     const commands = ctx.service<Commands>("commands@1");
     setup.command = commands !== undefined;
@@ -424,6 +447,7 @@ export default definePlugin({
       // 只改配置，不碰会话：模型工作时也立即执行
       instant: true,
       async run(args, c) {
+        const { configurator } = await import("./configure.ts");
         const configure = configurator({
           envFile,
           modelsFile,

@@ -8,7 +8,8 @@ import { MemoryLogStore, readAll, Runtime, type Block, type ModelRequest, type P
 import { checks, CHECKS_KEY, parseProblems, type Check, type Checks } from "../plugins/checks/checks.ts";
 import { checksRenderers } from "../plugins/checks/index.ts";
 import { shellTools } from "../plugins/shell/shell.ts";
-import type { CommandContext, Commands, RunCommand } from "@uncarved/jade-api/services";
+import type { CommandContext, Commands } from "../plugins/commands/types.ts";
+import type { RunCommand } from "../plugins/shell/types.ts";
 import { fsTools } from "../plugins/fs/fs.ts";
 import type { SessionManager, UI } from "../src/index.ts";
 import { featureHost, msg, reply, tempDir, textOf, use, type Step } from "./feature-host.ts";

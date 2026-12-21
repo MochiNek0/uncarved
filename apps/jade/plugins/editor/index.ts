@@ -8,7 +8,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { definePlugin, type Draft, type UI } from "@uncarved/jade-api";
-import type { Key, Keys } from "@uncarved/jade-api/services";
+import type { Key, Keys } from "../keys/types.ts";
 
 const DEFAULT_KEY = "ctrl+g";
 

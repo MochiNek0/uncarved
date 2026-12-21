@@ -3,7 +3,19 @@
   "version": "0.2.0",
   "api": "^1",
   "entry": "./index.ts",
+  "client": "./client.js",
+  "clientPages": [
+    {
+      "id": "permissions",
+      "where": "settings",
+      "order": 30,
+      "icon": "mode",
+      "title": { "en": "Permissions", "zh": "权限" },
+      "commands": ["mode"]
+    }
+  ],
   "provides": ["modes@1"],
+  "exposes": {"modes@1": ["state", "set"]},
   "requires": ["approval@1"],
   "optional": ["keys@1", "commands@1", "prompts@1", "ui@1"]
 }

@@ -16,8 +16,8 @@ const MAX_JOB_OUTPUT = 100_000;
 const JOB_FLUSH_MS = 100;
 /** 请窗口不出现在截图里时最多等它这么久 */
 const CONCEAL_MS = 3000;
-/** 窗口里有自己控件的状态段：不发。权限模式在输入框下面有菜单，状态栏上再写一遍（还是警告的黄色）像出了问题 */
-const WINDOW_SHOWS = new Set(["jade/modes"]);
+/** 窗口里有自己控件的状态段角色：不发。权限模式在输入框下面有菜单，状态栏上再写一遍（还是警告的黄色）像出了问题 */
+const WINDOW_SHOWS_ROLES = new Set(["mode"]);
 
 type Level = "info" | "warning" | "error";
 
@@ -244,9 +244,18 @@ export class DesktopUI {
     const send = (method: string, params: Record<string, unknown>) => {
       if (!gone && current()) this.#notify(method, { session, ...params });
     };
+    let shownStatus = false;
     return {
       status: (text) => {
-        if (!WINDOW_SHOWS.has(plugin)) send("status", { plugin, ...(text !== undefined ? { segment: segment(text) } : {}) });
+        if (text !== undefined && typeof text !== "string" && text.role && WINDOW_SHOWS_ROLES.has(text.role)) {
+          if (shownStatus) {
+            shownStatus = false;
+            send("status", { plugin });
+          }
+          return;
+        }
+        shownStatus = text !== undefined;
+        send("status", { plugin, ...(text !== undefined ? { segment: segment(text) } : {}) });
       },
       panel: (text) => send("panel", { plugin, ...(text !== undefined ? { text: clean(text) } : {}) }),
       draft: {
@@ -350,5 +359,6 @@ function segment(text: string | StatusSegment): StatusSegment {
     ...(text.short !== undefined ? { short: plain(clean(text.short)) } : {}),
     ...(text.tone ? { tone: text.tone } : {}),
     ...(text.keep ? { keep: true } : {}),
+    ...(text.role ? { role: String(text.role) } : {}),
   };
 }

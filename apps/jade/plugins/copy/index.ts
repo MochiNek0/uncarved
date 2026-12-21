@@ -3,7 +3,7 @@
 
 import type { Block } from "uncarved";
 import { definePlugin, type Span, type TextStyle } from "@uncarved/jade-api";
-import type { Commands } from "@uncarved/jade-api/services";
+import type { Commands } from "../commands/types.ts";
 
 const styled = (style: TextStyle) => (text: string): Span => ({ text, style });
 const dim = styled("dim");

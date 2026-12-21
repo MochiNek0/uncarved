@@ -16,8 +16,11 @@ import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { definePlugin, type UI } from "@uncarved/jade-api";
-import { diffLines, diffStats } from "@uncarved/jade-api/diff";
-import type { Commands, FileChange, Prompts, Undo } from "@uncarved/jade-api/services";
+import { diffLines, diffStats, unifiedPatch } from "./diff.ts";
+import type { Commands } from "../commands/types.ts";
+import type { Prompts } from "../prompts/types.ts";
+import type { FileChange } from "../renderers/types.ts";
+import type { Undo } from "./types.ts";
 import { Checkpoints, lastTurnChanges, safe, sha256, turnToolNames, type Checkpoint } from "./checkpoint.ts";
 import { packAt, REPO_FILE, snapshotsAt, type Change, type Changed, type Snapshot, type Snapshots } from "./snapshot.ts";
 import { dim, ok } from "./style.ts";
@@ -220,6 +223,10 @@ export default definePlugin({
         if (!cp) return undefined;
         const after = cp.after !== undefined ? cp.after : (await checkpoints.unchangedSince(cp)) ? await contentOf(cp.path) : undefined;
         return after === undefined || cp.before === after ? undefined : { path: shownName(cp.path), before: cp.before, after };
+      },
+      patch(before, after, maxLines) {
+        const lines = diffLines(before, after);
+        return { ...diffStats(lines), patch: unifiedPatch(lines, maxLines) };
       },
       async track(session, label, fn) {
         if (ctx.config.shell === false) return fn();

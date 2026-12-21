@@ -1,7 +1,9 @@
 // jade/withdraw：中断时模型还没有回复的消息撤回：不再交给模型，文字放回输入框，会话还是这一个。
 
 import { afterEach, describe, expect, test } from "bun:test";
-import type { CommandContext, Commands, Steer, Withdraw } from "@uncarved/jade-api/services";
+import type { CommandContext, Commands } from "../plugins/commands/types.ts";
+import type { Steer } from "../plugins/steer/types.ts";
+import type { Withdraw } from "../plugins/withdraw/types.ts";
 import type { Session, UI } from "../src/index.ts";
 import { cleanup, say, scriptedHost, textOf, use, userText } from "./scripted-ui.ts";
 

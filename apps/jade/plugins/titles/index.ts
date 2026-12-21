@@ -13,7 +13,9 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Message, ModelRequest, Usage } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
-import type { Models, SessionIndex, Settings as PluginSettings } from "@uncarved/jade-api/services";
+import type { Models } from "../models/types.ts";
+import type { SessionIndex } from "../sessions/types.ts";
+import type { Settings as PluginSettings } from "../settings/types.ts";
 
 export const SYSTEM = [
   "You write a short title for a conversation between a user and an AI assistant. It names the conversation in a list of past sessions.",

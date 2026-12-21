@@ -8,11 +8,32 @@
 
 import type { Block, ChildRef, EventDataMap, Message, SessionRef, Tool, ToolResult, Usage } from "uncarved";
 import type { ChildSession } from "@uncarved/jade-api";
-import { PLUGIN_REQUEST, usageTally } from "@uncarved/jade-api/usage";
 import { HINTS, type Platform } from "./platform.ts";
-import { KEEP_READS, realtimeOf } from "./tool.ts";
+import { KEEP_READS, USE_COMPUTER } from "./describe.ts";
+export { describeSteps } from "./describe.ts";
+export { USE_COMPUTER };
 
-export const USE_COMPUTER = "use_computer";
+const PLUGIN_REQUEST = "";
+const USAGE_FIELDS = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const;
+function usageTally() {
+  const total: Required<Usage> = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  const byModel: Record<string, Usage> = {};
+  return {
+    total,
+    byModel,
+    add(model: string, u: Usage | undefined) {
+      if (!u) return;
+      const bucket = (byModel[model] ??= {});
+      for (const k of USAGE_FIELDS) {
+        const v = u[k];
+        if (typeof v === "number" && Number.isFinite(v)) {
+          total[k] += v;
+          bucket[k] = (bucket[k] ?? 0) + v;
+        }
+      }
+    },
+  };
+}
 
 /**
  * 子会话最多回复这么多次（一次回复可以是一串动作）。是防止打转的保险，不是用来压轮数的：
@@ -135,46 +156,6 @@ export const SYSTEM = systemPrompt("windows");
 
 /** ctx.progress 推送的内容 */
 export type ComputerProgress = { kind: "computer-wait"; pid?: number } | { kind: "computer-start" } | { kind: "computer-model" } | { kind: "computer-step"; input: unknown; decision: string };
-
-type Step = {
-  action?: string;
-  x?: number;
-  y?: number;
-  element?: number;
-  to_x?: number;
-  to_y?: number;
-  to_element?: number;
-  text?: string;
-  keys?: string;
-  amount?: number;
-  to?: string;
-  ms?: number;
-  option?: string;
-};
-
-/** 一次 computer 调用的一行描述：click [3] → type "hi" → key enter */
-export function describeSteps(input: unknown): string {
-  const one = (i: Step) => {
-    const at = (element?: number, x?: number, y?: number) => (element !== undefined ? `[${element}]` : `${x}, ${y}`);
-    if (i.action === "drag") return `drag ${at(i.element, i.x, i.y)} to ${at(i.to_element, i.to_x, i.to_y)}`;
-    if (i.action === "select") return `select ${at(i.element, i.x, i.y)} ${JSON.stringify(i.option ?? "")}`;
-    if (i.action === "click" && i.ms) return `hold ${at(i.element, i.x, i.y)} ${i.ms}ms`;
-    if (i.action === "scroll" && i.to && i.element === undefined && i.x === undefined) return `scroll to ${JSON.stringify(i.to)}`;
-    if (i.action === "click" || i.action === "scroll" || i.action === "move") return `${i.action} ${at(i.element, i.x, i.y)}${i.amount ? ` ${i.amount}` : ""}${i.to ? ` to ${i.to}` : ""}`;
-    if (i.action === "type") return `type ${JSON.stringify(i.text ?? "")}`;
-    if (i.action === "key") return `key ${i.keys ?? ""}${i.ms ? ` ${i.ms}ms` : ""}`;
-    if (i.action === "key_down") return `hold ${i.keys ?? ""}`;
-    if (i.action === "key_up") return `release ${i.keys ?? ""}`;
-    if (i.action === "wait") return `wait ${i.ms}ms`;
-    if (i.action === "window") return `window ${(i as { window?: number }).window ?? ""}`;
-    return String(i.action ?? "");
-  };
-  const i = (input ?? {}) as Step & { actions?: Step[]; steps?: Step[]; code?: unknown; title?: unknown };
-  if (typeof i.code === "string") return `script${typeof i.title === "string" && i.title ? ` ${JSON.stringify(i.title.slice(0, 60))}` : ""}`;
-  const list = Array.isArray(i.actions) ? i.actions : Array.isArray(i.steps) ? i.steps : undefined;
-  const realtime = realtimeOf(i) ? " (realtime)" : "";
-  return (list ? list.map(one).join(" → ") : one(i)) + realtime;
-}
 
 export interface UseComputerOptions {
   /** 开子会话（ctx.session.spawn）；index.ts 在开之前记下 parent，子会话据此知道自己是 computer 模式 */

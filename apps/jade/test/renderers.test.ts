@@ -1,7 +1,7 @@
 // jade/renderers：事件渲染器说"这是用户说的话"（as: "user"）只有不是项目层的插件才算数。
 
 import { expect, test } from "bun:test";
-import type { Renderers } from "@uncarved/jade-api/services";
+import type { Renderers } from "../plugins/renderers/types.ts";
 import plugin from "../plugins/renderers/index.ts";
 
 function registry() {

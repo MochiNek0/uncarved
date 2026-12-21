@@ -1,5 +1,8 @@
-// 日志里的用量怎么认、怎么按单价折算、金额怎么写：jade/cost、桌面版的方块图和状态栏共用这一份，算法不会各自走偏。
-// 纯函数，不依赖运行时；外壳（apps/desktop）也直接用源码。
+/**
+ * @deprecated 已迁到 `jade/cost`（`cost@1` 服务提供 `usageIn`、`usagesIn`、`costOf`、`currencyOf`、`money`，web.md 第 7 节）。
+ * 本子路径为 1.x 兼容保留，将在 2.0 删除。
+ */
+// 日志里的用量怎么认、怎么按单价折算、金额怎么写（1.x 兼容保留）。
 
 import type { Usage } from "uncarved";
 import type { Price } from "./services.ts";
