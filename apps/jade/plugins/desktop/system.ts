@@ -27,7 +27,7 @@ export function toSections(system: readonly SystemSegment[]): SystemSection[] {
 
 /**
  * 按日志顺序跟着系统提示词：derived.recorded 记下新的，紧接着的 model.requested 取走；
- * 取到的带上之前那份（第一次没有）。对话项（items.ts）和轨迹（trace.ts）各用一个
+ * 取到的带上之前那份（第一次没有）。对话项（items.ts）用；jade/trace 有一份同样的（plugins/trace/system.ts）
  */
 export class SystemTracker {
   #last: SystemSection[] | undefined;

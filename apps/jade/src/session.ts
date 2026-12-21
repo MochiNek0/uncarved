@@ -641,11 +641,14 @@ export class Sessions implements SessionManager {
     return handle;
   }
 
-  /** 一个会话的日志，只读，不打开它（前端显示子 Agent 的对话）；没有这个会话时是空的 */
-  async history(session: string): Promise<LogEvent[]> {
+  /** 一个会话的日志，只读，不打开它（前端显示子 Agent 的对话、jade@1.history）；没有这个会话时是空的。from：只要 seq 不小于它的 */
+  async history(session: string, from?: number): Promise<LogEvent[]> {
     const store = this.#host.service<HostStore>("store@1", this.#host.core) ?? (this.#store ??= this.#defaultStore());
     try {
-      return await readAll(store, session);
+      if (from === undefined) return await readAll(store, session);
+      const out: LogEvent[] = [];
+      for await (const e of store.read(session, from)) out.push(e);
+      return out;
     } catch {
       return [];
     }

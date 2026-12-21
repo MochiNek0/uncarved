@@ -89,6 +89,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 - **Jade 更新迁进 `jade/update`**（`plugins/update/client.ts`，设置里的"更新"页）。原来是界面"关于"页里的一行（`Settings.tsx` 的 `JadeVersion`），自动检查、通道跟着桌面版自己的开关同步过去（`syncJadeUpdates`）；现在这一页自己改（`updates@1` 多了可选的 `state()`、`configure()`，和插件页的 Jade updates 共用一份逻辑），桌面版的开关只管桌面版。装好后重启经新的 `WebContext.restart()`：宿主定范围（`ctx.restarts`：桌面版是 `"app"`，连 jade --web 一起重启；浏览器里是 `"workspace"`），插件不再知道外壳。协议去掉了 `services.update`，`protocol.ts` 不再 import `plugins/update/types.ts`，"关于"页只剩 Jade 版本号、协议、主目录和桌面版的更新。这是一次机制改动：jade-api 的 `WebContext` 多了 `restart`、`restarts`，下次发版升 minor。
 - **`SessionControl.history()` 已加**（可选方法，缺口表那一项）：会话日志里的全部事件，从存储读，`session()` 里也能调用，离开了的会话的上下文 reject `StaleContext`。`jade/cost` 给没有快照的旧会话重算用量时改用它，不再读 `$JADE_HOME/sessions/<id>.jsonl`。机制改动：jade-api 只加了可选方法，下次发版升 minor。
 - **方块图迁进新插件 `jade/activity`**：统计（原来的 `jade/desktop/activity.ts`）成了 `activity@1.summary()`，画图（原来 `Overview.tsx` 里的一张卡片和 `webui/src/activity.ts`）成了它的浏览器一半，用 `overview` 插槽；插槽卡片改为排在宿主的文件夹卡片前面（原来方块图就在那里），`overview` 插槽因此有了真实用户，去掉了 `@experimental`。协议去掉了 `activity` 方法和 `services.activity`，`jade/desktop` 不再要 `cost@1`，界面删掉了 `loadActivity` 和 `AppState.activity`。停用 `jade/activity` 时概览页只有文件夹。
+- **轨迹迁进新插件 `jade/trace`**，为此加了两个机制。`jade@1` 多了可选的 `history(session, from?)`：读任意会话的日志（包括结束了的子 Agent 会话），不打开它，项目层插件不能用。jade-api/web 多了会话视图插槽 `view`（标题栏里"对话"后面的标签，选中时代替对话、收起输入框，上下文的 `session` 固定是那个会话）和 `WebContext.openSession(id)`（切到开着的会话，或打开上下文会话里的子 Agent 会话）。`trace.ts` 从 `jade/desktop` 搬过去，成了 `trace@1.steps`、`details`，开着的会话的新步骤经 `subscribe`（`plugin/event`）推送；`Trace.tsx` 改写成插件的 DOM 版本（`plugins/trace/client.ts`），样式沿用宿主的 `trace-*`。系统提示词那一步读 `jade/desktop` 记在日志里的 `jade/desktop/system`，停用 `jade/desktop` 时没有这一步。协议去掉了 `session/trace`、`trace/details` 和 `trace` 通知，界面删掉了 `Trace.tsx`、`TraceState`、`selectStep`，`SessionState.view` 变成插槽 id。没有插件视图时标题栏不显示"对话"标签。
 - **还没做**：用量段现在排在花费段之后（原来在前）；"通用"页（外观）和"关于"页仍是宿主自己的，它们只有窗口自己的设置，不打算迁；终端界面的用量（`tui/transcript.ts`）还是自己算，改用 `cost@1.usage` 只是插件之间去重，停用 jade/cost 时终端也会没了用量，暂不做。
 
 ### 4.3 核心只加通用扩展点，不加功能
@@ -118,7 +119,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 
 2026-12-21 定下：**整个设计做完之后统一发一次大版本**（每个包都升主版本，协议升到 3），中途不发版。所以不兼容的改动不用再留过渡期，前面写的"下次发版升 minor"都并进这次大版本。剩下的顺序：
 
-4. **4.2 收口**：方块图（`activity`，已做）、`turn/diff`、轨迹（`session/trace`、`trace/details`）变成插件的服务和插槽；加一条测试锁住协议的方法列表；清点 `webui/src/app.ts` 里还剩的功能。
+4. **4.2 收口**：方块图（`activity`，已做）、`turn/diff`、轨迹（`session/trace`、`trace/details`，已做）变成插件的服务和插槽；加一条测试锁住协议的方法列表；清点 `webui/src/app.ts` 里还剩的功能。
 5. **4.1**：插件之间的约定（`ui@1`、`commands@1`、`frontend.ts` 的辅助函数等）搬到提供者插件的 `types.ts`，直接从 jade-api 删掉，不留废弃的别名；同时给这些服务写第 5 节的约定一致性测试。
 6. **第 5 节的故障注入测试。**
 7. **发大版本的准备**：收窄 `@uncarved/jade` 的 `.` 入口（快照显示它导出了 `PluginHost`、`Sessions` 等核心内部的类，和第 8 节"不把内部模块暴露给插件"相反，要看清谁在用再定）；升各包版本、协议版本；树外验收改用 npm 上的包。发布由用户做。
@@ -131,7 +132,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 
 | 项 | 现状 | 倾向 |
 |---|---|---|
-| 全部会话日志的统计 | 一个会话的日志已经能经 `SessionControl.history()` 读（2026-12-21 加，`jade/cost` 给旧会话重算用量改用它）。方块图（现在是 `jade/activity`）要的是所有会话、按文件增量读（缓存每个文件读到的位置），仍直接读 `$JADE_HOME/sessions/*.jsonl` | 等有第二个插件要同样的统计再加通用接口（例如 `sessions@1` 按会话给事件流和游标）；现在只有一个用户，不加 |
+| 全部会话日志的统计 | 一个会话的日志已经能经 `SessionControl.history()` 读（2026-12-21 加，`jade/cost` 给旧会话重算用量改用它），任意会话的经 `jade@1.history(session, from?)` 读（同日加，`jade/trace` 用它）。方块图（现在是 `jade/activity`）要的是所有会话、按文件增量读（缓存每个文件读到的位置），仍直接读 `$JADE_HOME/sessions/*.jsonl` | 等有第二个插件要同样的统计再加通用接口（例如 `sessions@1` 按会话给事件流和游标）；现在只有一个用户，不加 |
 
 ## 8. 不做的事
 

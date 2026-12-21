@@ -107,7 +107,7 @@
 | `frontend@1` | 启动后把控制权交给它：`run({ argv, sessions, signal })` | `jade/tui`（`-p` 时 `jade/print`，`--serve` 时 `jade/serve`，`--desktop` 时 `jade/desktop`） |
 | `provider@1` | 新建或恢复会话时取一个 uncarved `Provider` | `jade/models` |
 | `store@1`（可选） | 会话日志存储（内核的 `LogStore`，可以多一个可选的 `release(sessionId)`：会话离开时核心调用，存储可以丢掉为它缓存的状态，之后再写也必须照常工作）；没有提供者时用核心自带的 jsonl | — |
-| `jade@1` | 核心自己提供（不是插件）：每个插件的状态和原因、服务的提供者。`/plugins` 用它；插件可以在 `requires` 里写，但没有插件能提供它 | 核心 |
+| `jade@1` | 核心自己提供（不是插件）：每个插件的状态和原因、服务的提供者，前端插件的 `call`/`subscribe`，读任意会话日志的 `history(session, from?)`（项目层插件不能用；`jade/trace` 用它）。`/plugins` 用它；插件可以在 `requires` 里写，但没有插件能提供它 | 核心 |
 | `cli@1` | 核心自己提供（不是插件）：插件注册的 `jade <子命令>`。命令行的第一个参数是注册过的名字时，核心启动宿主后把剩下的参数交给它，不进前端 | 核心 |
 | `sources@1` | 核心自己提供（不是插件）：核心装插件用的下载器（`parse` 识别来源、`fetch` 下载到 staging、`hash` 算内容哈希）。`jade/skills` 装 skill 用它 | 核心 |
 | `update@1` | 核心自己提供（不是插件）：jade 本身的版本和升级（`version`、`install`、`newer`、`autoEnabled`、`upgrade`），和 `jade update` 同一套代码。`jade/update` 用它 | 核心 |

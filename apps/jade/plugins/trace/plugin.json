@@ -1,0 +1,11 @@
+{
+  "id": "jade/trace",
+  "version": "0.1.0",
+  "api": "^1",
+  "entry": "./index.ts",
+  "client": "./client.js",
+  "provides": ["trace@1"],
+  "exposes": {"trace@1": ["steps", "details", "subscribe"]},
+  "requires": ["jade@1"],
+  "optional": ["renderers@1"]
+}

@@ -6,11 +6,11 @@ import { priceDraft, priceFromDraft } from "../../plugins/models/price-draft.ts"
 import { pickerPrice as priceShort, pickerPriceSummary, rankModels } from "../../plugins/models/picker.ts";
 import { usageParts } from "../../plugins/cost/client.ts";
 import { keySpec } from "../src/keys.ts";
-import type { Item, Step } from "../src/protocol.ts";
+import type { Item } from "../src/protocol.ts";
 import { ago, duration, tokens } from "../src/format.ts";
 import { locale } from "../src/i18n.ts";
 import { prefs } from "../src/prefs.ts";
-import { apply, emptyApp, emptySession, emptyWorkspace, jobsInSession, keyOf, MAX_ITEMS, MAX_STEPS, putItem, putPage, putSteps, shownWorkspaces } from "../src/store.ts";
+import { apply, emptyApp, emptySession, emptyWorkspace, jobsInSession, keyOf, MAX_ITEMS, putItem, putPage, shownWorkspaces } from "../src/store.ts";
 
 const say = (seq: number, text = `a${seq}`): Item => ({ kind: "assistant", id: `a${seq}`, seq, text });
 const print = (id: string, after: number): Item => ({ kind: "print", id, after, text: id });
@@ -276,34 +276,7 @@ test("the sidebar lists added folders first, then folders from the index by rece
   expect(shownWorkspaces(a)).toContain("home");
 });
 
-describe("the trace", () => {
-  const step = (id: string, seq: number, extra: Partial<Step> = {}): Step => ({ id, seq, turn: 1, kind: "tool", at: "2026-12-07T10:00:00.000Z", title: id, ...extra });
-
-  test("steps from trace notifications replace the ones with the same id and go in seq order", () => {
-    const app = emptyApp();
-    app.workspaces.w = emptyWorkspace("C:\w", true);
-    app.sessions.s = emptySession("s", "w");
-    // 还没看过轨迹：通知不落
-    apply(app, "w", "trace", { session: "s", steps: [step("a", 1)] });
-    expect(app.sessions.s!.trace).toBeUndefined();
-    app.sessions.s!.trace = { steps: [], more: false, details: {} };
-    apply(app, "w", "trace", { session: "s", steps: [step("c", 5), step("a", 1, { state: "running" })] });
-    apply(app, "w", "trace", { session: "s", steps: [step("b", 3), step("a", 1, { state: "done" })] });
-    expect(app.sessions.s!.trace!.steps.map((x) => [x.id, x.state])).toEqual([
-      ["a", "done"],
-      ["b", undefined],
-      ["c", undefined],
-    ]);
-  });
-
-  test("past MAX_STEPS the oldest steps are dropped and more says the trace is not whole", () => {
-    const t = { steps: [] as Step[], more: false, details: {} };
-    putSteps(t, Array.from({ length: MAX_STEPS + 2 }, (_, i) => step(`s${i}`, i)));
-    expect(t.steps.length).toBe(MAX_STEPS);
-    expect(t.steps[0]!.id).toBe("s2");
-    expect(t.more).toBe(true);
-  });
-
+describe("formatting and language", () => {
   test("durations, token counts and how long ago read short", () => {
     expect([duration(320), duration(12_340), duration(100_000), duration(7_200_000)]).toEqual(["320 ms", "12.3 s", "1m 40s", "2h 0m"]);
     expect([tokens(850), tokens(1234), tokens(56_789), tokens(2_500_000)]).toEqual(["850", "1.2K", "57K", "2.5M"]);

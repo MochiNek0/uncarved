@@ -70,30 +70,5 @@ export interface InputParams {
   mask?: boolean;
 }
 
-/** 轨迹的一步（session/trace、trace 通知；jade/desktop 的 trace.ts） */
-export interface Step {
-  id: string;
-  seq: number;
-  turn: number;
-  kind: "input" | "request" | "system" | "thinking" | "text" | "tool" | "event" | "turn" | "session";
-  at: string;
-  end?: string;
-  title: string;
-  preview?: string;
-  state?: "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
-  parent?: string;
-  model?: string;
-  usage?: Usage;
-  stopReason?: string;
-  decidedBy?: string;
-  child?: string;
-}
-
-/** trace/details */
-export interface StepDetails {
-  input?: string;
-  output?: string;
-}
-
 /** 外壳支持的协议版本 */
 export const PROTOCOL = 2;

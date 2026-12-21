@@ -118,7 +118,8 @@ export interface HostWebContext extends WebContext {
  * 为某个插件构造它专属的 WebContext（call 自动带上本插件 id）。
  * 给了 ws 时（右栏里某个工作区的 tab）cwd、call、send 固定在那个工作区，不跟着当前工作区变
  */
-export function createWebContext(app: App, plugin: string, ws?: string): HostWebContext {
+/** ws：固定的工作区（右栏 tab）；session：固定的会话（会话视图） */
+export function createWebContext(app: App, plugin: string, ws?: string, session?: string): HostWebContext {
   const subs = new Set<() => void>();
   const pinnedCwd = () => (ws ? app.state.workspaces[ws]?.cwd : undefined);
   const ctx: HostWebContext = {
@@ -138,7 +139,7 @@ export function createWebContext(app: App, plugin: string, ws?: string): HostWeb
       return cur ? app.state.workspaces[cur]?.cwd : undefined;
     },
     get session() {
-      return app.state.current;
+      return session ?? app.state.current;
     },
     call: <T = unknown>(service: string, method: string, args: readonly unknown[] = [], opts?: { cwd?: string }) =>
       app.pluginCall<T>(plugin, service, method, args, opts?.cwd ?? pinnedCwd()),
@@ -149,6 +150,12 @@ export function createWebContext(app: App, plugin: string, ws?: string): HostWeb
     toast: (message, level = "info") => app.toast(message, level),
     // 设置里的页在设置窗口里打开，侧栏页占中间区域
     openPage: (id) => (id !== undefined && !slots.page(id) && slots.page(id, "settings") ? app.openSettings(id) : app.showPage(id)),
+    openSession: (id) => {
+      const open = app.state.sessions[id];
+      if (open) return void app.openSession(open.ws, id);
+      const from = session ?? app.state.current;
+      if (from) void app.watch(from, id);
+    },
     openPanel: (id) => {
       const target = ws ?? app.currentWs();
       if (!target || !slots.panel(id)) return;

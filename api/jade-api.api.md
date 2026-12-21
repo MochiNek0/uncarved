@@ -602,6 +602,12 @@ export interface Jade {
      * （要能 JSON 序列化才能送到浏览器）。返回取消订阅的函数；调用方的作用域关闭时也自动取消
      */
     subscribe?(plugin: string, service: string, listener: (data: unknown) => void): Promise<() => void>;
+    /**
+     * 读一个会话的日志，只读，不打开它（decoupling.md 4.2：jade/trace 的轨迹、jade/undo 的 diff 审阅用它读别的会话，
+     * 包括已经结束的子 Agent 会话）。`from` 给了时只要 seq 不小于它的事件（增量读）。没有这个会话时是空的。
+     * 项目层插件不能用（reject）；读得到全部会话，用的插件自己负责不把内容送到不该去的地方
+     */
+    history?(session: string, from?: number): Promise<LogEvent[]>;
 }
 /** 一个插件在这次启动里的状态（和 PluginState 一致，这里不 import 宿主） */
 export interface PluginStatus {
@@ -1942,6 +1948,19 @@ export interface WebOverviewCard {
     order?: number;
     render(el: HTMLElement, ctx: WebContext): WebCleanup;
 }
+/**
+ * 插槽：会话的另一种看法（jade/trace 的"轨迹"用它）。标题栏里"对话"后面多一个标签，选中时代替对话占满会话的区域，
+ * 输入框收起。render 收到的上下文的 `session` 固定是这个会话（子 Agent 的会话也是）；换了会话重新挂载
+ */
+export interface WebSessionView {
+    id: string;
+    title: WebText;
+    /** 标签上的提示 */
+    description?: WebText;
+    /** 排序，小的在前（默认 0） */
+    order?: number;
+    render(el: HTMLElement, ctx: WebContext): WebCleanup;
+}
 /** 传给 `messageAction` 的消息只读快照 */
 export interface WebMessageInfo {
     readonly id: string;
@@ -2040,6 +2059,11 @@ export interface WebContext {
     openPage(id: string | undefined): void;
     /** 在当前工作区的右栏打开一个已登记的 tab 种类 */
     openPanel(id: string): void;
+    /**
+     * 看一个会话：开着的切过去；上下文的会话里开的子 Agent 会话（例如轨迹里一次 task 调用的 child）打开它只读的对话，
+     * "返回"回到上下文的会话。别的不做
+     */
+    openSession(id: string): void;
     /** 按当前语言查 `strings` 插槽登记的文案；找不到时用 fallback 或 key */
     t(key: string, fallback?: string): string;
     /** 创建宿主风格的内置图标 DOM 元素 */
@@ -2079,6 +2103,7 @@ export interface WebAPI {
     composer(spec: WebComposerAction): WebDisposer;
     status(spec: WebStatusItem): WebDisposer;
     overview(spec: WebOverviewCard): WebDisposer;
+    view(spec: WebSessionView): WebDisposer;
     /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
     messageAction(spec: WebMessageAction): WebDisposer;
 }

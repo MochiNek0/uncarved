@@ -3473,7 +3473,16 @@ button.round.stop {
   font-weight: 500;
 }
 
-/* ---------- 轨迹 ---------- */
+/* ---------- 插件的会话视图（会话视图插槽）：代替对话占满会话的区域 ---------- */
+
+.session-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ---------- 轨迹（jade/trace 画的，类名沿用） ---------- */
 
 .trace {
   flex: 1;

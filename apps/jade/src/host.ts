@@ -177,6 +177,11 @@ export class PluginHost {
         },
         call: (plugin, service, method, args = []) => this.#callPluginService(caller, plugin, service, method, args),
         subscribe: (plugin, service, fn) => this.#subscribePluginService(caller, plugin, service, fn),
+        history: async (session, from) => {
+          if (caller.layer === "project") throw pluginCallNotFound("project plugins cannot read session logs");
+          if (typeof session !== "string" || !session) throw new TypeError("session must be a non-empty string");
+          return this.sessions.history(session, typeof from === "number" ? from : undefined);
+        },
       }),
       provider: this.#core,
     });

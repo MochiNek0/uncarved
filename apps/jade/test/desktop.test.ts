@@ -155,11 +155,15 @@ describe("jade --desktop", () => {
     const changed = d.items(s).filter((i) => i.kind === "system");
     expect(changed).toHaveLength(2);
     expect(changed[1].changed).toBe(true);
-    const { steps } = await d.call("session/trace", { session: s });
+    // 轨迹归 jade/trace（trace@1，经 plugin/call）；协议里没有 session/trace、trace/details 了
+    const trace = async (method: string, ...args: unknown[]) => (await d.call("plugin/call", { plugin: "jade/trace", service: "trace@1", method, args })).result;
+    expect(await d.call("session/trace", { session: s })).toMatchObject({ error: { code: -32601 } });
+    expect(await d.call("trace/details", { session: s, id: "x" })).toMatchObject({ error: { code: -32601 } });
+    const { steps } = await trace("steps", s);
     const sys = steps.filter((x: { kind: string }) => x.kind === "system");
     expect(sys.map((x: { title: string }) => x.title)).toEqual(["System prompt", "System prompt changed"]);
     expect(sys[1].preview).toContain("+ jade/modes");
-    expect(await d.call("trace/details", { session: s, id: sys[1].id })).toMatchObject({ output: expect.stringContaining("Added:") });
+    expect(await trace("details", s, sys[1].id)).toMatchObject({ output: expect.stringContaining("Added:") });
     // 系统提示词记在日志里：关掉再恢复，对话的页和轨迹里都还在
     await d.call("session/close", { session: s });
     await d.call("session/open", { resume: s });
@@ -167,9 +171,9 @@ describe("jade --desktop", () => {
     const kept = page.items.filter((i: { kind: string }) => i.kind === "system");
     expect(kept.map((i: { id: string; changed?: true }) => [i.id, i.changed])).toEqual(changed.map((i) => [i.id, i.changed]));
     expect(page.items.map((i: { kind: string }) => i.kind).slice(0, 3)).toEqual(["user", "system", "assistant"]);
-    const again = (await d.call("session/trace", { session: s })).steps.filter((x: { kind: string }) => x.kind === "system");
+    const again = (await trace("steps", s)).steps.filter((x: { kind: string }) => x.kind === "system");
     expect(again.map((x: { title: string; preview: string }) => [x.title, x.preview])).toEqual(sys.map((x: { title: string; preview: string }) => [x.title, x.preview]));
-    expect(await d.call("trace/details", { session: s, id: again[0].id })).toMatchObject({ input: expect.stringContaining("jade/prompts") });
+    expect(await trace("details", s, again[0].id)).toMatchObject({ input: expect.stringContaining("jade/prompts") });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

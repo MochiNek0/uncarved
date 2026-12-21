@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { LogEvent } from "uncarved";
-import { Trace, traceOf } from "../plugins/desktop/trace.ts";
+import { Trace, traceOf } from "../plugins/trace/trace.ts";
 
 const MODEL = { by: "model", provider: "p", model: "m1" } as const;
 let seq = 0;

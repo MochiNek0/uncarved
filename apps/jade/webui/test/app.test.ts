@@ -8,6 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { createApp, type Storage } from "../src/app.ts";
 import { dayKey } from "../../plugins/activity/heatmap.ts";
+import { putSteps, type TraceState } from "../../plugins/trace/steps.ts";
+import type { Step as TraceStep, StepDetails, TraceUpdate } from "../../plugins/trace/types.ts";
 import type { Spawn } from "../src/jade.ts";
 import { PROTOCOL } from "../src/protocol.ts";
 import { slots } from "../src/slots.ts";
@@ -491,7 +493,7 @@ test("the toolbar's model and mode, commands and completions, a sub-agent's conv
   app.shutdown();
 }, 60_000);
 
-test("the trace lists every step with its times and tokens, follows the session as it runs, and gives a step's input and output", async () => {
+test("the trace (jade/trace via trace@1) lists every step with its times and tokens, follows the session as it runs, and gives a step's input and output", async () => {
   const { cwd, spawn } = await setup([{ tool: { name: "read_file", input: { path: "a.txt" } } }, { say: "it says hi" }, { tool: { name: "read_file", input: { path: "a.txt" } }, delay: 300 }, { say: "still hi" }]);
   await writeFile(path.join(cwd, "a.txt"), "hi\n");
   const app = createApp(spawn);
@@ -501,9 +503,17 @@ test("the trace lists every step with its times and tokens, follows the session 
   const s = () => app.state.sessions[id]!;
   await until(() => s().items.some((i) => i.kind === "turn"), "the first turn");
 
-  await app.showView(id, "trace");
+  // 浏览器一半（会话视图）经 plugin/call、plugin/event 取：先订阅再取
+  app.showView(id, "trace");
   expect(s().view).toBe("trace");
-  const t = () => s().trace!;
+  const tr: TraceState = { steps: [], more: false, details: {} };
+  app.pluginSubscribe(s().ws, "jade/trace", "trace@1", (u) => {
+    const x = u as TraceUpdate;
+    if (x.session === id) putSteps(tr, x.steps);
+  });
+  putSteps(tr, (await app.pluginCall<{ steps: TraceStep[] }>("jade/trace", "trace@1", "steps", [id])).steps);
+  const t = () => tr;
+  const details = (step: string) => app.pluginCall<StepDetails>("jade/trace", "trace@1", "details", [id, step]);
   expect(t().steps.map((x) => [x.kind, x.title, x.state])).toEqual([
     ["session", "session.started", undefined],
     ["input", "User", undefined],
@@ -517,22 +527,19 @@ test("the trace lists every step with its times and tokens, follows the session 
   ]);
   const system = t().steps[3]!;
   expect(system).toMatchObject({ parent: t().steps[2]!.id, preview: expect.stringMatching(/^\d+ sections · [\d,]+ characters$/) });
-  await app.selectStep(id, system.id);
-  expect(t().details[system.id]).toMatchObject({ input: expect.stringContaining("## jade/prompts") });
+  expect(await details(system.id)).toMatchObject({ input: expect.stringContaining("## jade/prompts") });
   const tool = t().steps[4]!;
   // 预览是实际执行的参数（路径已经换成绝对的）
   expect(tool).toMatchObject({ turn: 1, parent: t().steps[2]!.id, decidedBy: "jade/approval", preview: expect.stringContaining("a.txt") });
   expect(Date.parse(tool.end!)).toBeGreaterThanOrEqual(Date.parse(tool.at));
 
   // 完整的输入、输出
-  await app.selectStep(id, tool.id);
-  expect(t().selected).toBe(tool.id);
-  expect(t().details[tool.id]).toMatchObject({ input: expect.stringMatching(/^\{\n  "path": ".*a\.txt"\n\}$/), output: expect.stringContaining("hi") });
-  await app.selectStep(id, "nope");
-  expect(t().details.nope).toMatchObject({ error: expect.stringContaining("no step") });
+  expect(await details(tool.id)).toMatchObject({ input: expect.stringMatching(/^\{\n  "path": ".*a\.txt"\n\}$/), output: expect.stringContaining("hi") });
+  // 没有这一步：reject（不用 expect(...).rejects：Bun 在这里等不到它结束）
+  expect(await details("nope").then(() => "resolved", (e: unknown) => String(e))).toContain("no step");
 
-  // 之后的步骤经 trace 通知到：在跑的请求先是 running
-  await app.showView(id, "chat");
+  // 之后的步骤经 trace@1 的事件到
+  app.showView(id, "chat");
   expect(await app.submit("again")).toBe(true);
   await until(() => t().steps.some((x) => x.title === "Request 3"), "the next request");
   await until(() => s().items.filter((i) => i.kind === "turn").length === 2, "the second turn");

@@ -1,11 +1,9 @@
-// 会话日志换成轨迹（docs/design/desktop.md 5.6）：每一步做了什么、什么时候、花了多久、用了多少 token。
+// jade/trace：会话日志换成轨迹（docs/design/desktop.md 5.6，原来在 jade/desktop）：每一步做了什么、什么时候、花了多久、用了多少 token。
 // 对话（items.ts）只给人看结果；轨迹照日志的顺序列出每次请求、请求回来的思考、文字和工具调用，以及插件记的事件。
-// 每一步只带一行预览，完整的输入、输出经 trace/details 取。
+// 每一步只带一行预览，完整的输入、输出经 trace@1.details 取。
 
 import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
 import { type SystemSection, SystemTracker } from "./system.ts";
-
-export type StepKind = "input" | "request" | "system" | "thinking" | "text" | "tool" | "event" | "turn" | "session";
 
 /** 一次请求发出的系统提示词（第一次和变了时才记进日志，见 system.ts），按请求的 seq 放进轨迹 */
 export interface SystemSnapshot {
@@ -13,43 +11,12 @@ export interface SystemSnapshot {
   /** 上一次记的；第一次没有 */
   previous?: SystemSection[];
 }
-export type StepState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
+import type { Step, StepDetails, StepKind, StepState } from "./types.ts";
 
-export interface Step {
-  /** 请求、事件是 e<seq>；回复里的块是 e<seq>.<序号>；工具调用是 t<toolUseId> */
-  id: string;
-  /** 开始它的那个事件 */
-  seq: number;
-  /** 第几轮（从 1 开始）；第一条消息之前的是 0 */
-  turn: number;
-  kind: StepKind;
-  /** 开始、结束的时间（ISO）；还没结束的没有 end */
-  at: string;
-  end?: string;
-  /** 工具名、插件事件的类型、"Request 3" 这样的 */
-  title: string;
-  /** 一行，最多 PREVIEW 个字符 */
-  preview?: string;
-  state?: StepState;
-  /** 回复里的块、工具调用：是哪次请求（那一步的 id） */
-  parent?: string;
-  /** 请求：模型、用量、为什么停 */
-  model?: string;
-  usage?: Usage;
-  stopReason?: string;
-  /** 工具：谁决定的放行或拒绝，子 Agent 的会话 */
-  decidedBy?: string;
-  child?: string;
-}
-
-/** 一步展开后的内容（trace/details） */
-export interface StepDetails {
-  input?: string;
-  output?: string;
-}
+export type { Step, StepDetails, StepKind, StepState };
 
 const PREVIEW = 200;
-/** trace/details 每一段最多这么多字符 */
+/** details 每一段最多这么多字符 */
 export const MAX_STEP_DETAILS = 200_000;
 
 const oneLine = (s: string) => {

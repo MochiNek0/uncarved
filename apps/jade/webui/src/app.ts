@@ -8,11 +8,11 @@ import { batch, createSignal } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
-import { type AskParams, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text } from "./protocol.ts";
+import { type AskParams, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Text } from "./protocol.ts";
 import { linkPath, panel } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { slots } from "./slots.ts";
-import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
+import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, type SettingsPage, type Toast } from "./store.ts";
 
 const m = messages(
   {
@@ -94,7 +94,7 @@ const EARLY_MS = 60_000;
  * 不弹提示；会话没建成（中途关掉、换掉、jade 没了）时丢掉；一直没出现的会话的，到时照旧当提示显示，不丢。
  * job 不收着：按工作区记，带着 session，状态栏按 session 找，会话后来才建好也找得到
  */
-const SESSION_NOTICES = new Set(["item/add", "item/update", "delta", "progress", "command/progress", "session/phase", "status", "panel", "session/attention", "draft/set", "draft/insert", "draft/hint", "trace", "notify", "notice"]);
+const SESSION_NOTICES = new Set(["item/add", "item/update", "delta", "progress", "command/progress", "session/phase", "status", "panel", "session/attention", "draft/set", "draft/insert", "draft/hint", "notify", "notice"]);
 /** 收着的会话一直没出现时，到时仍要显示的：提示 */
 const TOASTS = new Set(["notify", "notice"]);
 
@@ -1102,53 +1102,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     return r.result as T;
   }
 
-  /** 对话和轨迹之间切换；第一次看轨迹时取它，之后跟着 trace 通知 */
-  async function showView(session: string, view: "chat" | "trace") {
-    const s = state.sessions[session];
-    if (!s) return;
+  /** 对话和插件的会话视图（会话视图插槽，例如轨迹）之间切换；视图的内容由插件自己取 */
+  function showView(session: string, view: string) {
+    if (!state.sessions[session]) return;
     update((a) => void (a.sessions[session]!.view = view));
-    if (view !== "trace" || s.trace) return;
-    const ws = s.ws;
-    // 先建好：回复之前到的通知也落得进来
-    update((a) => void (a.sessions[session]!.trace = { steps: [], more: false, details: {} }));
-    try {
-      const r = await request<{ steps: Step[]; more: boolean }>(ws, "session/trace", { session });
-      update((a) => {
-        const t = a.sessions[session]?.trace;
-        if (!t) return;
-        const known = new Set(t.steps.map((x) => x.id));
-        putSteps(t, r.steps.filter((x) => !known.has(x.id)));
-        t.more = r.more;
-      });
-    } catch (e) {
-      update((a) => {
-        const x = a.sessions[session];
-        if (x) x.trace = undefined;
-      });
-      failed(e);
-    }
   }
-
-  /** 选中轨迹的一步，取它完整的输入、输出（取过的不再取） */
-  async function selectStep(session: string, id: string | undefined) {
-    const s = state.sessions[session];
-    if (!s?.trace) return;
-    update((a) => void (a.sessions[session]!.trace!.selected = id));
-    if (id === undefined || s.trace.details[id]) return;
-    try {
-      const d = await request<StepDetails>(s.ws, "trace/details", { session, id });
-      update((a) => {
-        const t = a.sessions[session]?.trace;
-        if (t) t.details[id] = d;
-      });
-    } catch (e) {
-      update((a) => {
-        const t = a.sessions[session]?.trace;
-        if (t) t.details[id] = { error: e instanceof Error ? e.message : String(e) };
-      });
-    }
-  }
-
 
   // 插件的浏览器一半：打开/关闭侧栏页、经 plugin/call 调用本插件的服务、在指定工作区发消息（docs/design/web.md 第 6 节）
   const showPage = (id: string | undefined) => setState("page", id);
@@ -1404,7 +1362,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     provider,
     sendIn,
     showView,
-    selectStep,
     candidates,
     runKey,
     stopJob,

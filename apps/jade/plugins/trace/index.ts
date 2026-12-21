@@ -1,0 +1,131 @@
+// jade/trace：会话的轨迹（desktop.md 5.6；decoupling.md 4.2，原来是 jade/desktop 的 session/trace、trace/details 和 trace 通知）。
+// 服务端照日志算每一步（trace.ts），浏览器一半（client.ts）在会话视图插槽里画"轨迹"。
+// 开着的会话：第一次问它的轨迹时读一遍日志，之后跟着它的运行时通知接着算，变了的步骤经 trace@1.subscribe 推出去；
+// 会话离开时丢掉。没开着的（旧会话、结束了的子 Agent 会话）每次从日志重新算，不记着。日志经 jade@1.history 读。
+
+import { definePlugin, type Jade, type LogEvent, type RuntimeNotice } from "@uncarved/jade-api";
+import type { Renderers } from "../renderers/types.ts";
+import { type Trace, traceOf } from "./trace.ts";
+import type { TraceService, TraceUpdate } from "./types.ts";
+
+/** steps 最多回这么多步（最近的） */
+const MAX = 5000;
+
+/** 正开着的会话（session() 里记下）：订阅它的运行时通知 */
+const live = new Map<string, (fn: (n: RuntimeNotice) => void) => () => void>();
+
+/** 开着、问过轨迹的会话 */
+interface Kept {
+  trace?: Trace;
+  /** 正在读日志：这期间到的事件先放这里 */
+  early?: LogEvent[];
+  loading?: Promise<Trace>;
+  off: () => void;
+}
+const kept = new Map<string, Kept>();
+const listeners = new Set<(u: TraceUpdate) => void>();
+
+const forget = (session: string) => {
+  kept.get(session)?.off();
+  kept.delete(session);
+};
+
+export default definePlugin({
+  process(ctx) {
+    const jade = ctx.require<Jade>("jade@1");
+    const read = (session: string): Promise<LogEvent[]> => {
+      if (!jade.history) return Promise.reject(new Error("this jade cannot read session logs (jade@1.history)"));
+      return jade.history(session);
+    };
+    /** 这种插件事件记的是用户说的话（渲染器声明了 as: "user"）：轨迹里算作输入 */
+    const userEvent = (type: string) => {
+      try {
+        return ctx.service<Renderers>("renderers@1")?.forEvent(type)?.renderer.as === "user";
+      } catch {
+        return false;
+      }
+    };
+    const emit = (u: TraceUpdate) => {
+      for (const fn of listeners) {
+        try {
+          fn(u);
+        } catch {
+          // 一个订阅方出错不影响别的
+        }
+      }
+    };
+
+    /** 开着的会话的轨迹：先订阅，再读日志，读日志期间到的事件接在后面 */
+    const keep = (session: string, subscribe: (fn: (n: RuntimeNotice) => void) => () => void): Promise<Trace> => {
+      const had = kept.get(session);
+      if (had?.trace) return Promise.resolve(had.trace);
+      if (had?.loading) return had.loading;
+      const k: Kept = { early: [], off: () => {} };
+      kept.set(session, k);
+      k.off = subscribe((n) => {
+        if (n.type !== "event") return;
+        const e = n.event as LogEvent;
+        if (k.early) k.early.push(e);
+        else if (k.trace) {
+          const steps = k.trace.add(e);
+          if (steps.length > 0) emit({ session, steps });
+        }
+      });
+      k.loading = (async () => {
+        try {
+          const events = await read(session);
+          const t = traceOf(events, userEvent);
+          const last = events.at(-1)?.seq ?? -1;
+          for (const e of k.early ?? []) if (e.seq > last) t.add(e);
+          k.early = undefined;
+          k.trace = t;
+          return t;
+        } catch (e) {
+          if (kept.get(session) === k) forget(session);
+          throw e;
+        } finally {
+          k.loading = undefined;
+        }
+      })();
+      return k.loading;
+    };
+
+    const traceFor = async (session: string): Promise<Trace> => {
+      if (typeof session !== "string" || !session) throw new Error("session must be a non-empty string");
+      const subscribe = live.get(session);
+      return subscribe ? keep(session, subscribe) : traceOf(await read(session), userEvent);
+    };
+
+    ctx.provide("trace@1", (caller) => ({
+      async steps(session) {
+        const steps = (await traceFor(session)).steps;
+        return { steps: steps.slice(-MAX), more: steps.length > MAX };
+      },
+      async details(session, id) {
+        const found = (await traceFor(session)).details(String(id));
+        if (found === undefined) throw new Error(`no step ${id}`);
+        return found;
+      },
+      subscribe(fn) {
+        if (typeof fn !== "function") throw new Error("subscribe listener must be a function");
+        listeners.add(fn);
+        const off = () => void listeners.delete(fn);
+        caller.onDispose(off);
+        return off;
+      },
+    }) satisfies TraceService);
+    ctx.signal.addEventListener("abort", () => {
+      for (const id of [...kept.keys()]) forget(id);
+      listeners.clear();
+    });
+  },
+
+  session(ctx) {
+    const id = ctx.session.id;
+    live.set(id, (fn) => ctx.session.subscribe(fn));
+    ctx.signal.addEventListener("abort", () => {
+      live.delete(id);
+      forget(id);
+    });
+  },
+});

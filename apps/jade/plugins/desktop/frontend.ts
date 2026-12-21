@@ -20,7 +20,6 @@ import type { SessionIndex } from "../sessions/types.ts";
 import type { Undo } from "../undo/types.ts";
 import type { Withdraw } from "../withdraw/types.ts";
 import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, type Replayed, replayOf, withThumbs } from "./items.ts";
-import { Trace, traceOf } from "./trace.ts";
 import type { Children } from "./children.ts";
 import type { DesktopUI } from "./ui.ts";
 
@@ -38,9 +37,6 @@ export const NO_IMAGES = 1004;
 export const NO_CHANGES = 1005;
 /** plugin/call 被插件拒绝或失败：message 是原因 */
 export const PLUGIN_FAILED = 1007;
-
-/** session/trace 最多回这么多步（最近的） */
-const MAX_TRACE = 5000;
 
 /** 流式输出攒这么久发一次 */
 const DELTA_FLUSH_MS = 30;
@@ -106,10 +102,6 @@ interface Feed {
   timer: ReturnType<typeof setTimeout> | undefined;
   /** 最后一个日志事件的 seq：命令的输出（print）记着它，外壳据此放在对的位置 */
   lastSeq: number;
-  /** 外壳要过轨迹（session/trace）之后才有，之后的事件改动了哪几步就发 trace 通知 */
-  trace?: Trace;
-  /** session/trace 正在读日志：这期间到的事件先放这里 */
-  traceEarly?: LogEvent[];
   /** 从日志算出的对话项（replayed），记着算到了哪个 seq；之后的事件到了接着算（notice），翻页、取展开内容不再读日志重放 */
   replay?: Replay;
   /** 工具调用写文件的 diff 块（withWritten），按 toolUseId；没写文件的是 undefined */
@@ -170,14 +162,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     return 1;
   }
   const { cwd, home, ui, children, commands, renderers, completions, keys, index, withdraw } = services;
-  /** 渲染器说这种插件事件是用户说的话（as: "user"，例如旧版 jade/steer 的 said）：轨迹里是 User */
-  const userEvent = (type: string): boolean => {
-    try {
-      return renderers.forEvent(type)?.renderer.as === "user";
-    } catch {
-      return false;
-    }
-  };
   const models = services.models?.();
   const undo = services.undo?.();
   const stdin: NodeJS.ReadableStream = streams.io?.stdin ?? process.stdin;
@@ -350,11 +334,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
             feed.replay.seq = n.event.seq;
           } else if (n.event.seq > feed.replay.seq) feed.replay = undefined;
         }
-        if (feed.traceEarly) feed.traceEarly.push(n.event as LogEvent);
-        else if (feed.trace) {
-          const steps = feed.trace.add(n.event as LogEvent);
-          if (steps.length > 0) rpc.notify("trace", { session: feed.id, steps });
-        }
         return;
       case "delta": {
         const d = n.delta;
@@ -524,8 +503,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       ui.forget(prev.id);
       t.s = next;
       t.items = newItems(tab);
-      t.trace = undefined;
-      t.traceEarly = undefined;
       t.lastSeq = next.state.lastSeq;
       t.replay = undefined;
       t.written = undefined;
@@ -793,32 +770,6 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         // 子会话的改动算在父会话那一轮里，它自己的 turn 项不带
         const s = src.session;
         return { items: s ? await Promise.all(page.map(async (i) => withWrittenItem(src.feed, s, await withChanges(s, details, i)))) : page, more: older.length > limit };
-      }
-      case "session/trace": {
-        const src = sourceOf(p);
-        const feed = src.feed;
-        if (!feed.trace) {
-          if (feed.traceEarly) throw new RpcFailure(BAD_PARAMS, "session/trace is already being read for this session");
-          const early: LogEvent[] = (feed.traceEarly = []);
-          try {
-            const events = await src.history();
-            const t = traceOf(events, userEvent);
-            const last = events.at(-1)?.seq ?? -1;
-            for (const e of early) if (e.seq > last) t.add(e);
-            feed.trace = t;
-          } finally {
-            feed.traceEarly = undefined;
-          }
-        }
-        const steps = feed.trace.steps;
-        return { steps: steps.slice(-MAX_TRACE), more: steps.length > MAX_TRACE };
-      }
-      case "trace/details": {
-        const src = sourceOf(p);
-        const id = str(p, "id");
-        const found = src.feed.trace?.details(id) ?? traceOf(await src.history(), userEvent).details(id);
-        if (found === undefined) throw new RpcFailure(NO_DETAILS, `no step ${id}`);
-        return found;
       }
       case "item/details": {
         const src = sourceOf(p);

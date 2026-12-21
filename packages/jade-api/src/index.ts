@@ -468,6 +468,12 @@ export interface Jade {
    * （要能 JSON 序列化才能送到浏览器）。返回取消订阅的函数；调用方的作用域关闭时也自动取消
    */
   subscribe?(plugin: string, service: string, listener: (data: unknown) => void): Promise<() => void>;
+  /**
+   * 读一个会话的日志，只读，不打开它（decoupling.md 4.2：jade/trace 的轨迹、jade/undo 的 diff 审阅用它读别的会话，
+   * 包括已经结束的子 Agent 会话）。`from` 给了时只要 seq 不小于它的事件（增量读）。没有这个会话时是空的。
+   * 项目层插件不能用（reject）；读得到全部会话，用的插件自己负责不把内容送到不该去的地方
+   */
+  history?(session: string, from?: number): Promise<LogEvent[]>;
 }
 
 /** 一个插件在这次启动里的状态（和 PluginState 一致，这里不 import 宿主） */

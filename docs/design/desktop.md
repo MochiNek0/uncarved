@@ -203,10 +203,10 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
-| `session/trace` | `{ session }` | `{ steps: Step[], more: boolean }` | 整个会话的轨迹，最多最近的 5000 步（`more` 说前面还有）；之后的经 `trace` 通知来 |
-| `trace/details` | `{ session, id }` | `{ input?, output? }` | 一步完整的输入、输出（每段最多 200 KB）；没有这一步回 1003 |
+| ~~`session/trace`~~ | `{ session }` | `{ steps: Step[], more: boolean }` | 整个会话的轨迹，最多最近的 5000 步（`more` 说前面还有）；之后的经 `trace` 通知来（2026-12-21 从协议删掉，搬进 `jade/trace`：`trace@1.steps(session)`、`details(session, id)` 经 `plugin/call`，新的步骤经 `plugin/event`（`trace@1.subscribe`，`{ session, steps }`）；浏览器一半用会话视图插槽画） |
+| ~~`trace/details`~~ | `{ session, id }` | `{ input?, output? }` | 一步完整的输入、输出（每段最多 200 KB）；没有这一步回 1003 |
 
-`Step` 是 `{ id, seq, turn, kind, at, end?, title, preview?, state?, parent?, model?, usage?, stopReason?, decidedBy?, child? }`（`apps/jade/plugins/desktop/trace.ts`）。`kind` 是 input、request、system、thinking、text、tool、event、turn、session；回复里的块、工具调用和 system 的 `parent` 是那次请求。工具的用时从放行（或用户批准）算起，等审批的时间不算。system 是这次请求发出的系统提示词，只在第一次和变了时有（同对话里的 `system` 项，4.2）：预览是段数和字数，或者加了、去掉了哪个插件的段落（"+ jade/modes"）；`trace/details` 的 `input` 是整份，`output` 是和上一次比加了、去掉了的段落。和对话项一样从日志里的 `derived.recorded`（4.2）算，重启、恢复后仍在。一轮进行中收到的消息（宪法 4.4）是这一轮里的 `User` 步骤，不开新的一轮（`turn` 不加）。渲染器声明了 `as: "user"` 的插件事件（旧版 `jade/steer` 的 `said`）也按 `User` 输入步骤显示，不显示插件事件类型；事件 `data` 里自己写的 `as` 不算。
+`Step` 是 `{ id, seq, turn, kind, at, end?, title, preview?, state?, parent?, model?, usage?, stopReason?, decidedBy?, child? }`（`apps/jade/plugins/trace/types.ts`）。`kind` 是 input、request、system、thinking、text、tool、event、turn、session；回复里的块、工具调用和 system 的 `parent` 是那次请求。工具的用时从放行（或用户批准）算起，等审批的时间不算。system 是这次请求发出的系统提示词，只在第一次和变了时有（同对话里的 `system` 项，4.2）：预览是段数和字数，或者加了、去掉了哪个插件的段落（"+ jade/modes"）；`trace/details` 的 `input` 是整份，`output` 是和上一次比加了、去掉了的段落。和对话项一样从日志里的 `derived.recorded`（4.2）算，重启、恢复后仍在。一轮进行中收到的消息（宪法 4.4）是这一轮里的 `User` 步骤，不开新的一轮（`turn` 不加）。渲染器声明了 `as: "user"` 的插件事件（旧版 `jade/steer` 的 `said`）也按 `User` 输入步骤显示，不显示插件事件类型；事件 `data` 里自己写的 `as` 不算。
 
 ## 6. jade → 外壳的通知
 
@@ -228,7 +228,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `notice` | `{ id, session?, message, level }` | `UI.notice`：同一个 `id` 原地改写 |
 | `job/add` · `job/update` · `job/remove` | `{ job, session, kind, title, status?, done?, tail?: Text }` | `UI.job`。只发输出的末尾（最多 4 KB），完整的用 `job/output` 取 |
 | ~~`model`~~ | — | （2026-12-21 删掉）原来在 `models.subscribe` 触发时发默认模型和每个打开的会话的模型，模型选择器和上下文用量看它。两者都搬进了插件（`jade/models` 的选择器经 `ctx.on("models@1")`，上下文上限由 `cost@1.usage` 的 `limit` 给），界面不再看它 |
-| `trace` | `{ session, steps: Step[] }` | 新的或变了的步骤（5.6），按 `id` 换掉或插入 |
+| ~~`trace`~~ | `{ session, steps: Step[] }` | 新的或变了的步骤（5.6），按 `id` 换掉或插入。2026-12-21 删掉：改由 `trace@1.subscribe` 经 `plugin/event` 推 |
 | `mode` | `{ mode }` | `modes.subscribe` 触发时发（整个进程共用，不带 `session`） |
 | `session/attention` | `{ session, waiting: boolean }` | 这个会话有对话框在等回答（`ui/select`、`ui/input` 发出、答完或撤回）。外壳据此在侧栏标"等你回答"，后台的标签页也能看到。子会话的问题算在顶层会话上 |
 | `copy` | `{ text }` | `UI.copy`：外壳写系统剪贴板。`copy` 立即返回 true |

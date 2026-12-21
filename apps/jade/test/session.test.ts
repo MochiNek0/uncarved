@@ -217,6 +217,25 @@ describe("afterTurn and send", () => {
     await host.close();
   });
 
+  test("jade@1.history reads any session's log without opening it, also after it closed, from a seq on", async () => {
+    const { host } = await setup((w) => w.plugin("bundled", { id: "reader", requires: ["jade@1"] }, `export default { process(ctx) { globalThis.__jade = ctx.require("jade@1"); } };`));
+    g.__script!.push(say("hi"));
+    const s = await host.sessions.open();
+    await s.send(msg("go"));
+    await s.idle();
+    const id = s.id;
+    await host.sessions.close();
+    type Reader = { history(session: string, from?: number): Promise<{ seq: number; type: string }[]> };
+    const jade = (g as Record<string, unknown>).__jade as Reader;
+    const all = await jade.history(id);
+    expect(all.map((e) => e.type)).toContain("turn.ended");
+    expect(all.map((e) => e.seq)).toEqual(all.map((_, i) => i + 1));
+    const tail = await jade.history(id, 3);
+    expect(tail.map((e) => e.seq)).toEqual(all.slice(2).map((e) => e.seq));
+    expect(await jade.history("no-such-session")).toEqual([]);
+    await host.close();
+  });
+
   test("a plugin stops the running turn", async () => {
     const { host } = await setup((w) =>
       w.plugin("bundled", { id: "stopper" }, `export default { session(ctx) {

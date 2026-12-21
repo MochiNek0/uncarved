@@ -32,7 +32,6 @@ import { UpdateIndicator } from "./UpdateIndicator.tsx";
 const Conversation = lazy(() => import("./Conversation.tsx").then((m) => ({ default: m.Conversation })));
 const Panel = lazy(() => import("./Panel.tsx").then((m) => ({ default: m.Panel })));
 const Settings = lazy(() => import("./Settings.tsx").then((m) => ({ default: m.Settings })));
-const Trace = lazy(() => import("./Trace.tsx").then((m) => ({ default: m.Trace })));
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg），应用图标也是从它画的
 import mascot from "../../../assets/logo.svg";
 import { messages } from "../i18n.ts";
@@ -48,8 +47,6 @@ const m = messages(
     showChanges: "Show the panel: changes, files, terminals",
     conversation: "Conversation",
     chat: "Chat",
-    traceHint: "Every step jade took: requests, tool calls, timings and tokens",
-    trace: "Trace",
     newSession: "New session",
     back: "Back",
     subagent: "Sub-agent",
@@ -93,8 +90,6 @@ const m = messages(
     showChanges: "显示右栏：改动、文件、终端",
     conversation: "对话",
     chat: "对话",
-    traceHint: "jade 走的每一步：请求、工具调用、耗时和 token",
-    trace: "轨迹",
     newSession: "新会话",
     back: "返回",
     subagent: "子 Agent",
@@ -361,11 +356,19 @@ export function Shell(props: { app: App; host: Host }) {
                     fallback={
                       <>
                         <Suspense>
-                          <Show when={s().view === "trace"} fallback={<Conversation app={a} s={s()} files={props.host.panel} />}>
-                            <Trace app={a} s={s()} />
+                          <Show when={viewOf(s())} keyed fallback={<Conversation app={a} s={s()} files={props.host.panel} />}>
+                            {(v) => (
+                              <SlotMount
+                                class="session-view"
+                                plugin={v.plugin}
+                                key={`${v.plugin}:${v.id}:${s().id}`}
+                                context={() => createWebContext(a, v.plugin, s().ws, s().id)}
+                                render={(el, ctx) => v.render(el, ctx)}
+                              />
+                            )}
                           </Show>
                         </Suspense>
-                        <Bottom app={a} s={s()} composer={!s().watch && s().view !== "trace"} files={props.host.files} />
+                        <Bottom app={a} s={s()} composer={!s().watch && !viewOf(s())} files={props.host.files} />
                       </>
                     }
                   >
@@ -541,18 +544,24 @@ function CopyId(props: { id: string }) {
   );
 }
 
-/** 对话和轨迹的切换：标题栏里的两个标签，选中的下面一道线 */
+/** 会话现在看的插件视图（会话视图插槽，例如 jade/trace 的轨迹）；看对话、或那个视图的插件没了时 undefined */
+const viewOf = (s: SessionState) => (s.view && s.view !== "chat" ? slots.view(s.view) : undefined);
+
+/** 对话和插件的会话视图（例如轨迹）的切换：标题栏里的标签，选中的下面一道线；没有插件视图时不显示 */
 function Views(props: { app: App; s: SessionState }) {
-  const view = () => props.s.view ?? "chat";
+  const view = () => viewOf(props.s)?.id ?? "chat";
+  const tab = (id: string, label: string, title: string | undefined) => (
+    <button role="tab" aria-selected={view() === id} class={view() === id ? "on" : ""} title={title} onClick={() => props.app.showView(props.s.id, id)}>
+      {label}
+    </button>
+  );
   return (
-    <nav class="view-tabs" role="tablist">
-      <button role="tab" aria-selected={view() === "chat"} class={view() === "chat" ? "on" : ""} title={m().conversation} onClick={() => void props.app.showView(props.s.id, "chat")}>
-        {m().chat}
-      </button>
-      <button role="tab" aria-selected={view() === "trace"} class={view() === "trace" ? "on" : ""} title={m().traceHint} onClick={() => void props.app.showView(props.s.id, "trace")}>
-        {m().trace}
-      </button>
-    </nav>
+    <Show when={slots.views().length}>
+      <nav class="view-tabs" role="tablist">
+        {tab("chat", m().chat, m().conversation)}
+        <For each={slots.views()}>{(v) => tab(v.id, resolveText(v.title, locale()), v.description ? resolveText(v.description, locale()) : undefined)}</For>
+      </nav>
+    </Show>
   );
 }
 
@@ -627,7 +636,7 @@ function Failure(props: { app: App; ws: string; w: WorkspaceState }) {
 
 /** 会话里还什么都没有：没在加载、没在跑、没有更早的项，看的是对话 */
 const blank = (s: SessionState) =>
-  !s.loading && !s.watch && !s.more && !s.busy && !s.delta && s.view !== "trace" && s.items.length === 0 && s.queued.length === 0;
+  !s.loading && !s.watch && !s.more && !s.busy && !s.delta && !viewOf(s) && s.items.length === 0 && s.queued.length === 0;
 
 /** 照 deepseek-harness：标志、问句和输入框一起在中间 */
 function Stage(props: { cwd: string; children: JSX.Element }) {

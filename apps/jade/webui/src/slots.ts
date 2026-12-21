@@ -16,6 +16,7 @@ import type {
   WebPage,
   WebPanelKind,
   WebPlugin,
+  WebSessionView,
   WebSidebarSection,
   WebStatusItem,
   WebStrings,
@@ -123,6 +124,7 @@ export function createSlotRegistry() {
     const composers: Entry<WebComposerAction>[] = [];
     const statuses: Entry<WebStatusItem>[] = [];
     const overviews: Entry<WebOverviewCard>[] = [];
+    const views: Entry<WebSessionView>[] = [];
     const messageActions: Entry<WebMessageAction>[] = [];
 
     /** loadClientPlugins 按清单登记的占位页；同一插件之后登记的同 id 真实页沿用它的 seq，换下占位页时在导航里的位置不变 */
@@ -225,6 +227,12 @@ export function createSlotRegistry() {
         if (typeof spec.render !== "function") throw new Error(`overview ${spec.id}: render must be a function`);
         return push(overviews, meta, spec);
       },
+      addView(meta: PluginMeta, spec: WebSessionView): WebDisposer {
+        reqId(spec?.id, "view");
+        if (spec.id === "chat") throw new Error(`view chat: the id "chat" is the conversation itself`);
+        if (typeof spec.render !== "function") throw new Error(`view ${spec.id}: render must be a function`);
+        return push(views, meta, spec);
+      },
       addMessageAction(meta: PluginMeta, spec: WebMessageAction): WebDisposer {
         reqId(spec?.id, "messageAction");
         if (typeof spec.run !== "function") throw new Error(`messageAction ${spec.id}: run must be a function`);
@@ -279,6 +287,13 @@ export function createSlotRegistry() {
       overview(): Registered<WebOverviewCard>[] {
         ver();
         return byOrder(resolveSingle(overviews, (o) => o.id));
+      },
+      views(): Registered<WebSessionView>[] {
+        ver();
+        return byOrder(resolveSingle(views, (v) => v.id));
+      },
+      view(id: string): Registered<WebSessionView> | undefined {
+        return registry.views().find((v) => v.id === id);
       },
       messageActions(role?: "user" | "assistant"): Registered<WebMessageAction>[] {
         ver();
@@ -345,6 +360,7 @@ export function createSlotRegistry() {
           composer: (spec) => track(registry.addComposer(meta, spec)),
           status: (spec) => track(registry.addStatus(meta, spec)),
           overview: (spec) => track(registry.addOverview(meta, spec)),
+          view: (spec) => track(registry.addView(meta, spec)),
           messageAction: (spec) => track(registry.addMessageAction(meta, spec)),
         };
         try {
@@ -371,6 +387,7 @@ export function createSlotRegistry() {
         composers.length = 0;
         statuses.length = 0;
         overviews.length = 0;
+        views.length = 0;
         messageActions.length = 0;
         placeholders.clear();
         bump();

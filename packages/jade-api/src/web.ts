@@ -6,7 +6,7 @@
 // - render 收到的是一个 DOM 元素，插件用什么框架都行；返回一个清理函数。
 // - 审批、ask_user 的问题、插件清单变化这些对话框由界面自己画，不开插槽。
 // - single / 优先级：同一个 id（或 block.type）只留一个，用户层 > bundled，同层按 plugin.json 的 replaces，否则先登记的胜。
-// - 稳定性：`page` 已经由内置插件（schedule、models、settings、modes、update）在真实页面上验证，`composer` 由 models（模型选择器）、modes（权限模式）验证，`status` 由 cost（用量段）验证，`overview` 由 activity（方块图）验证；其余插槽目前标为 `@experimental`，
+// - 稳定性：`page` 已经由内置插件（schedule、models、settings、modes、update）在真实页面上验证，`composer` 由 models（模型选择器）、modes（权限模式）验证，`status` 由 cost（用量段）验证，`overview` 由 activity（方块图）验证，`view` 由 trace（轨迹）验证；其余插槽目前标为 `@experimental`，
 //   在出现真实插件用法并冻结之前可能调整。
 
 /** 清理函数，卸载或撤销时调用 */
@@ -125,6 +125,20 @@ export interface WebOverviewCard {
   render(el: HTMLElement, ctx: WebContext): WebCleanup;
 }
 
+/**
+ * 插槽：会话的另一种看法（jade/trace 的"轨迹"用它）。标题栏里"对话"后面多一个标签，选中时代替对话占满会话的区域，
+ * 输入框收起。render 收到的上下文的 `session` 固定是这个会话（子 Agent 的会话也是）；换了会话重新挂载
+ */
+export interface WebSessionView {
+  id: string;
+  title: WebText;
+  /** 标签上的提示 */
+  description?: WebText;
+  /** 排序，小的在前（默认 0） */
+  order?: number;
+  render(el: HTMLElement, ctx: WebContext): WebCleanup;
+}
+
 /** 传给 `messageAction` 的消息只读快照 */
 export interface WebMessageInfo {
   readonly id: string;
@@ -220,6 +234,11 @@ export interface WebContext {
   openPage(id: string | undefined): void;
   /** 在当前工作区的右栏打开一个已登记的 tab 种类 */
   openPanel(id: string): void;
+  /**
+   * 看一个会话：开着的切过去；上下文的会话里开的子 Agent 会话（例如轨迹里一次 task 调用的 child）打开它只读的对话，
+   * "返回"回到上下文的会话。别的不做
+   */
+  openSession(id: string): void;
   /** 按当前语言查 `strings` 插槽登记的文案；找不到时用 fallback 或 key */
   t(key: string, fallback?: string): string;
   /** 创建宿主风格的内置图标 DOM 元素 */
@@ -257,6 +276,7 @@ export interface WebAPI {
   composer(spec: WebComposerAction): WebDisposer;
   status(spec: WebStatusItem): WebDisposer;
   overview(spec: WebOverviewCard): WebDisposer;
+  view(spec: WebSessionView): WebDisposer;
   /** @experimental 尚无内置插件验证，冻结前形状可能调整 */
   messageAction(spec: WebMessageAction): WebDisposer;
 }
