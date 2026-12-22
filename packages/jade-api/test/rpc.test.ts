@@ -44,13 +44,17 @@ test("an unfinished line waits for its newline", () => {
 });
 
 test("a large message in small chunks takes linear time", () => {
-  const { rpc, got } = receiver();
   const big = note(1, "a".repeat(16 * 1024 * 1024));
-  const t0 = performance.now();
-  for (let i = 0; i < big.length; i += 16 * 1024) rpc.feed(big.slice(i, i + 16 * 1024));
-  const ms = performance.now() - t0;
+  const feed = (size: number) => {
+    const { rpc, got } = receiver();
+    const t0 = performance.now();
+    for (let i = 0; i < big.length; i += size) rpc.feed(big.slice(i, i + size));
+    return { got, ms: performance.now() - t0 };
+  };
+  const { got, ms } = feed(16 * 1024);
   expect(got).toHaveLength(1);
   expect((got[0]![1] as { text: string }).text.length).toBe(16 * 1024 * 1024);
-  // 原来的做法（整个缓冲区反复拼接、从头找换行）约 1 s
-  expect(ms).toBeLessThan(400);
+  // 和同一台机器上分成大块（1 MB）的比，不只看绝对时间：CI 的机器有时慢几十倍。
+  // 原来的做法（整个缓冲区反复拼接、从头找换行）小块是大块的 30 多倍，现在差不多一样快
+  if (ms >= 400) expect(ms).toBeLessThan(10 * feed(1024 * 1024).ms);
 });

@@ -187,9 +187,10 @@ describe("withRetry", () => {
     gate.limited(30);
     const waits: { delayMs: number; request: unknown }[] = [];
     await withRetry(inner, { gate, onWait: (w) => waits.push(w) }).complete(request, { signal: new AbortController().signal });
-    expect(waits).toHaveLength(1);
+    // 定时器可能比时钟早到不到 1 ms，这时还会再等（再告诉）一次
+    expect(waits.length).toBeGreaterThanOrEqual(1);
     expect(waits[0]!.delayMs).toBeGreaterThan(0);
-    expect(waits[0]!.request).toBe(request);
+    for (const w of waits) expect(w.request).toBe(request);
   });
 });
 

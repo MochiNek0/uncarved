@@ -627,7 +627,7 @@ describe("sessions started side by side", () => {
     const t0 = Date.now();
     await a.close();
     // 没有总期限时要等 2 × 5 秒
-    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(Date.now() - t0).toBeLessThan(5000);
     expect(g.__log!.sort()).toEqual(["dispose slow1", "dispose slow2", `tools closed ${a.id}`].sort());
     expect(w.reports.filter((r) => r.includes("dispose did not finish before the close deadline"))).toHaveLength(2);
     await host.close();

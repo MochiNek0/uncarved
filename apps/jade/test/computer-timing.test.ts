@@ -4,36 +4,61 @@ import { describe, expect, test } from "bun:test";
 import type { Driver } from "../plugins/computer/driver.ts";
 import { Clock, timedDriver } from "../plugins/computer/timing.ts";
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** 假的时钟：时间只在 sleep 里走，断言可以写准确的毫秒数，和机器快慢无关 */
+function fakeTime() {
+  let at = 0;
+  const pending: { at: number; done: () => void }[] = [];
+  return {
+    now: () => at,
+    sleep: (ms: number) => new Promise<void>((done) => void pending.push({ at: at + ms, done })),
+    /** 往前走 ms，到点的按先后叫醒 */
+    async advance(ms: number) {
+      const end = at + ms;
+      for (;;) {
+        await new Promise((r) => setImmediate(r));
+        const next = pending.filter((p) => p.at <= end).sort((a, b) => a.at - b.at)[0];
+        if (!next) break;
+        pending.splice(pending.indexOf(next), 1);
+        at = next.at;
+        next.done();
+      }
+      at = end;
+    },
+  };
+}
 
 describe("timing", () => {
   test("calls of one bucket running at the same time count once (the union), different buckets separately", async () => {
-    const c = new Clock();
-    await Promise.all([c.span("ocr", () => sleep(40)), c.span("ocr", () => sleep(40)), c.span("read", () => sleep(40))]);
-    const t = c.done();
-    expect(t.ocr).toBeGreaterThanOrEqual(35);
-    expect(t.ocr).toBeLessThan(70);
-    expect(t.read).toBeGreaterThanOrEqual(35);
-    expect(t.act).toBe(0);
-    expect(t.ms).toBeGreaterThanOrEqual(t.ocr);
+    const { now, sleep, advance } = fakeTime();
+    const c = new Clock(now);
+    const all = [c.span("ocr", () => sleep(40)), c.span("read", () => sleep(40))];
+    await advance(10);
+    all.push(c.span("ocr", () => sleep(40)));
+    await advance(100);
+    await Promise.all(all);
+    expect(c.done()).toMatchObject({ ocr: 50, read: 40, act: 0, ms: 110 });
   });
 
   test("a span still running is counted up to now", async () => {
-    const c = new Clock();
+    const { now, sleep, advance } = fakeTime();
+    const c = new Clock(now);
     const p = c.span("act", () => sleep(60));
-    await sleep(20);
-    expect(c.done().act).toBeGreaterThanOrEqual(15);
+    await advance(20);
+    expect(c.done().act).toBe(20);
+    await advance(60);
     await p;
+    expect(c.done().act).toBe(60);
   });
 
   test("the timed driver counts commands into the clock of the moment, and leaves the rest of the driver alone", async () => {
+    let at = 0;
     const calls: string[] = [];
     const close = () => {};
     const d = {
       marks: true,
       async click() {
         calls.push("click");
-        await sleep(20);
+        at += 20;
       },
       async screenshot() {
         calls.push("shot");
@@ -44,7 +69,7 @@ describe("timing", () => {
       },
       close,
     } as unknown as Driver;
-    let clock = new Clock();
+    let clock = new Clock(() => at);
     const t = timedDriver(d, () => clock);
     expect(t.marks).toBe(true);
     expect(t.close).toBe(close);
@@ -54,7 +79,7 @@ describe("timing", () => {
     await t.screenshot(1280, new AbortController().signal);
     const first = clock.done();
     expect(first.commands).toBe(2);
-    expect(first.act).toBeGreaterThanOrEqual(15);
+    expect(first.act).toBe(20);
     clock = new Clock();
     await t.idle!(new AbortController().signal);
     expect(clock.done().commands).toBe(0);
@@ -65,15 +90,16 @@ describe("timing", () => {
 describe("settle kinds", () => {
   test("waiting after a step, a requested wait and the extra wait when nothing changed go to separate buckets", async () => {
     const seen: unknown[][] = [];
+    let at = 0;
     const d = {
       async settle(...a: unknown[]) {
         seen.push(a);
-        await sleep(15);
+        at += 15;
         return { ms: 15, stable: true, changed: false };
       },
       async baseline() {},
     } as unknown as Driver;
-    const clock = new Clock();
+    const clock = new Clock(() => at);
     const t = timedDriver(d, () => clock);
     const s = new AbortController().signal;
     await t.settle(300, 1500, false, s);
@@ -84,10 +110,6 @@ describe("settle kinds", () => {
     await t.settle(0, 2000, "seen", s, 0);
     await t.baseline!(s);
     const r = clock.done();
-    expect(r.settle).toBeGreaterThanOrEqual(10);
-    expect(r.wait).toBeGreaterThanOrEqual(40);
-    expect(r.unchanged).toBeGreaterThanOrEqual(10);
-    expect(r.unchanged).toBeLessThan(30);
-    expect(r.commands).toBe(6);
+    expect(r).toMatchObject({ settle: 15, wait: 45, unchanged: 15, commands: 6 });
   });
 });

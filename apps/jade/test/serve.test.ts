@@ -79,19 +79,19 @@ async function serve(script: { say: string; delay?: number }[], dirs?: { home: s
 
 describe("jade --serve", () => {
   test("runs several sessions at once, each keeping its own conversation across turns", async () => {
-    const s = await serve([{ say: "one", delay: 300 }, { say: "two" }]);
+    const s = await serve([{ say: "one", delay: 1500 }, { say: "two" }]);
     s.send({ type: "open", id: "a" });
     s.send({ type: "open", id: "b" });
     const a = (await s.reply("a")).session as string;
     const b = (await s.reply("b")).session as string;
     expect(a).not.toBe(b);
 
-    // 两个会话同时跑：a 的第一轮慢，b 的不等它
+    // 两个会话同时跑：各等 1.5 秒，一个接一个的话至少 3 秒
     const t0 = Date.now();
     s.send({ type: "send", id: "a1", session: a, text: "hello a" });
     s.send({ type: "send", id: "b1", session: b, text: "hello b" });
     await Promise.all([s.reply("a1"), s.reply("b1")]);
-    expect(Date.now() - t0).toBeLessThan(550);
+    expect(Date.now() - t0).toBeLessThan(2900);
 
     s.send({ type: "send", id: "a2", session: a, text: "again a" });
     expect(await s.reply("a2")).toEqual({ type: "done", id: "a2", session: a, reason: "end" });

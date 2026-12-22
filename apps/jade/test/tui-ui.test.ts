@@ -9,9 +9,15 @@ import type { Screen } from "../plugins/tui/screen.ts";
 import { fitSegments, statusSegments, Store, tail, tuiScreen, type TuiHandlers } from "../plugins/tui/tui.ts";
 import { visibleWidth } from "../plugins/tui/width.ts";
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/**
+ * 分成每次 15 ms 的小段等：机器忙时事件循环卡住一下，单独一个 80 ms 的定时器一恢复就到点，界面自己的定时器还没轮到，断言就看到旧画面；
+ * 分段等时卡住的只算掉一段，后面每段都给界面留出处理按键、画下一帧的机会
+ */
+const sleep = async (ms: number) => {
+  for (let left = ms; left > 0; left -= 15) await new Promise((r) => setTimeout(r, Math.min(15, left)));
+};
 /** 等到输出里出现 text（或匹配正则），最多 ms 毫秒：界面按定时器刷新，机器忙时固定等一小段时间不一定够 */
-async function until(output: () => string, text: string | RegExp, ms = 2000) {
+async function until(output: () => string, text: string | RegExp, ms = 10_000) {
   const found = () => (typeof text === "string" ? output().includes(text) : text.test(output()));
   for (const end = Date.now() + ms; !found() && Date.now() < end; ) await sleep(10);
   if (typeof text === "string") expect(output()).toContain(text);
@@ -164,7 +170,7 @@ describe("transcript rows", () => {
     const row = before.length - 5;
     const text = before[row];
     const stable = row - store.front;
-    await sleep(100);
+    for (const end = Date.now() + 10_000; store.lines(50, 30).length < 3000 && Date.now() < end; ) await sleep(10);
     const after = store.lines(50, 30);
     expect(after.length).toBe(3000);
     expect(after[stable + store.front]).toBe(text);
@@ -402,7 +408,7 @@ describe("terminal UI", () => {
   test("typing / lists matching commands; arrows select and enter runs the selection", async () => {
     const { calls, type, output } = setup();
     await type("/mo");
-    expect(output()).toContain("/mode [ask|yolo]");
+    await until(output, "/mode [ask|yolo]");
     expect(output()).toContain("/model");
     await type("\x1b[B");
     await type("\r");
@@ -479,9 +485,9 @@ describe("terminal UI", () => {
     const pasted = Array.from({ length: 30 }, (_, i) => `row\t${i}\t` + "x\t".repeat(30) + "\x1b[31m").join("\n");
     const { calls, type, raw } = setup([pasted, "newest"]);
     for (let i = 0; i < 40; i++) await type("\x1b[A");
+    await until(raw, "row 29 x x");
     expect(raw()).not.toContain("\t");
     expect(raw()).not.toContain("\x1b[31m");
-    expect(raw()).toContain("row 29 x x");
     // 发出去的还是原文
     await type("\r");
     expect(calls.submit).toEqual([pasted]);
@@ -701,19 +707,39 @@ describe("terminal UI", () => {
   });
 
   test("a dialog that pops up while the user is typing ignores the keys typed through it", async () => {
-    const { screen, type, output } = setup();
-    await type("fix 2 thin");
-    let answer: string | undefined = "pending";
-    void screen.select("Allow bash(rm x)?", [
-      { label: "Yes", value: "yes" },
-      { label: "No", value: "no" },
-    ]).then((v) => (answer = v));
-    await sleep(80);
-    expect(output()).toContain("Allow bash(rm x)?");
-    // 接着打出来的数字和回车不算回答
-    await type("2");
-    await type("\r");
-    expect(answer).toBe("pending");
+    const { screen, type, output, clear } = setup();
+    let answer: string | undefined;
+    // 两次按键隔了半秒（TYPING_GRACE）以上就算"停一下之后"：机器卡住时测试自己会超过它，这一遍不算，重来
+    for (let attempt = 0; ; attempt++) {
+      clear();
+      answer = "pending";
+      const ac = new AbortController();
+      let last = Date.now();
+      let gap = 0;
+      const step = async (done: Promise<unknown>) => {
+        await done;
+        gap = Math.max(gap, Date.now() - last);
+        last = Date.now();
+      };
+      await step(type("fix 2 thin"));
+      void screen.select("Allow bash(rm x)?", [
+        { label: "Yes", value: "yes" },
+        { label: "No", value: "no" },
+      ], { signal: ac.signal }).then((v) => (answer = v));
+      await sleep(80);
+      const shown = output().includes("Allow bash(rm x)?");
+      // 接着打出来的数字和回车不算回答
+      await step(type("2"));
+      await step(type("\r"));
+      if (attempt < 5 && (gap >= 400 || !shown)) {
+        ac.abort();
+        await sleep(80);
+        continue;
+      }
+      expect(shown).toBe(true);
+      expect(answer).toBe("pending");
+      break;
+    }
     // 停一下之后才算
     await sleep(700);
     await type("\r");
@@ -792,13 +818,12 @@ describe("terminal UI", () => {
       "Choose a model",
       Array.from({ length: 30 }, (_, i) => ({ label: `model-${i}`, value: i })),
     );
-    await sleep(80);
-    expect(output()).toContain("model-9");
+    await until(output, "model-9");
     expect(output()).not.toContain("model-10");
     expect(output()).toContain("↓ 20 more");
     clear();
     await type("\x1b[6~");
-    expect(output()).toContain("model-10");
+    await until(output, "model-10");
     expect(output()).toContain("↑");
     await type("\r");
     expect(await picked).toBe(10);
@@ -1120,7 +1145,7 @@ describe("terminal UI", () => {
     const seen = () => [...output().matchAll(/line-(\d+)/g)].map((m) => Number(m[1]));
     const hold = async (enough: () => boolean) => {
       await sleep(600);
-      for (const end = Date.now() + 3000; !enough() && Date.now() < end; ) await sleep(20);
+      for (const end = Date.now() + 10_000; !enough() && Date.now() < end; ) await sleep(20);
     };
     // 往上：按在对话区第 5 行，拖到标题上停住不动，终端不再发事件也要接着滚
     const top = Math.min(...seen());
@@ -1286,11 +1311,14 @@ describe("terminal UI", () => {
   test("esc clears the input only when pressed twice, and the cleared text can be recalled", async () => {
     const { type, output, calls } = setup();
     await type("a long draft");
-    await type("\x1b");
-    await sleep(50);
-    await until(output, "Press Esc again to clear");
-    await type("\x1b");
-    await sleep(50);
+    // 两次 esc 隔了 1.5 秒以上就不算连按：机器卡住时测试自己会超过它，这时后一次算新的第一次，再按
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await type("\x1b");
+      await until(output, "Press Esc again to clear");
+      const first = Date.now();
+      await type("\x1b");
+      if (Date.now() - first < 1000) break;
+    }
     await type("\r");
     expect(calls.submit).toEqual([]);
     await type("\x1b[A");

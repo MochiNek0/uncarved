@@ -476,7 +476,7 @@ test("空闲超时：流到一半不再发数据时中断，抛出可重试的 P
   const err = await provider.complete({ system: [], tools: [], messages: [] }, { signal: new AbortController().signal }).catch((e) => e);
   expect(err).toBeInstanceOf(ProviderError);
   expect(err).toMatchObject({ retryable: true, message: expect.stringContaining("no data from the server") });
-  expect(Date.now() - started).toBeLessThan(2000);
+  expect(Date.now() - started).toBeLessThan(10_000);
 });
 
 test("空闲超时：一直不给响应头时中断请求，抛出可重试的 ProviderError", async () => {

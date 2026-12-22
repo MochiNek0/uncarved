@@ -663,7 +663,8 @@ describe("computer tool", () => {
     expect(r.isError).toBeFalsy();
     // 第二个 wait 只认 type 之前的前台窗口（77）以外的：打字没换窗口，照旧等新窗口
     expect(settles).toEqual(["200 1500 false", "0 2000 seen avoid 42", "200 1500 false", "0 3000 true avoid 77"]);
-    expect(firstText(r)).toContain("pressed win+r, waited 500 ms (a new window had appeared and settled), typed 7 characters, waited 500 ms (until a new window appeared and settled)");
+    // 第一个 wait 还加上了查浏览器是不是加载完的实际用时（几毫秒，机器忙时更多）
+    expect(firstText(r)).toMatch(/pressed win\+r, waited 5\d\d ms \(a new window had appeared and settled\), typed 7 characters, waited 500 ms \(until a new window appeared and settled\)/);
   });
 
   test("a wait after a step that changed its window only waits for the screen to settle; nothing changed yet waits for a change", async () => {

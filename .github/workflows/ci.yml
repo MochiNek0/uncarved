@@ -6,11 +6,19 @@ on:
 
 jobs:
   test:
+    name: test (${{ matrix.os }}, ${{ matrix.shard }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # 测试分给几台机器各跑一份，不在一台上多开进程：macOS、Windows 的机器核少，同时起几个 jade 子进程会一起超时
+        os: [macos-latest, windows-latest]
+        shard: [1/4, 2/4, 3/4, 4/4]
+        jobs: [1]
+        include:
+          - { os: ubuntu-latest, shard: 1/2, jobs: 2 }
+          - { os: ubuntu-latest, shard: 2/2, jobs: 2 }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
@@ -20,20 +28,24 @@ jobs:
         with:
           node-version: 22.18
       - run: bun install --frozen-lockfile
-      - run: bun run typecheck
+      - if: startsWith(matrix.shard, '1/')
+        run: bun run typecheck
       - run: bun run build
-      # 失败时整套再跑一次：Bun 1.3.9 偶尔自己崩溃（panic / segfault），单个测试的重试挡不住，
-      # 另外也挡掉偶发的时序抖动。重跑也失败才算失败
-      - name: bun test (retry once on failure)
-        shell: bash
-        # 每个测试默认最多 30 秒（bun 默认 5 秒）：macOS、Linux 的 CI 机器有时整体慢很多，5 秒会让一片测试一起超时。
-        # 只能用命令行的 --timeout：bunfig 的 [test] timeout 不认，预加载里的 setDefaultTimeout 只管第一个测试文件
-        # bun run test 是 scripts/test.mjs：测试文件分几份并行跑。Ubuntu 上 2 份（312 s → 约 170 s）；
-        # Windows 的机器核少，2 份同时起 jade 子进程时 jade --serve、终端这类测试会超时（一次重跑里 9 个失败），macOS 本来就常常很慢，这两个都一份跑完
+      # scripts/test.mjs：按用时分份。失败的文件再跑一次（不是整套）：Bun 1.3.9 偶尔自己崩溃（panic / segfault），另外也挡掉偶发的时序抖动；
+      # 重跑才过的会作为警告列在这次运行的页面上，要去修
+      - name: bun test (failed files run once more)
         env:
-          JADE_TEST_JOBS: ${{ matrix.os == 'ubuntu-latest' && '2' || '1' }}
-        run: bun run test || { echo "::warning::bun test failed, retrying once"; bun run test; }
+          JADE_TEST_SHARD: ${{ matrix.shard }}
+          JADE_TEST_JOBS: ${{ matrix.jobs }}
+          JADE_TEST_RETRY: "1"
+        run: bun run test
+      # macOS 上有时起进程慢几十倍，原因还没确认：留下当时占 CPU 最多的进程
+      - name: busiest processes
+        if: always() && runner.os == 'macOS'
+        run: ps -Ao pcpu,etime,comm -r | head -15
       # 发布产物在纯 Node 下能导入、能跑
-      - run: bun run smoke:node
+      - if: startsWith(matrix.shard, '1/')
+        run: bun run smoke:node
       # 树外插件验收（docs/design/decoupling.md 第 3 节）：schedule、todo 搬到仓库外，只靠打包出来的包装依赖、做类型检查、跑端到端
-      - run: bun run test:out-of-tree
+      - if: startsWith(matrix.shard, '1/')
+        run: bun run test:out-of-tree

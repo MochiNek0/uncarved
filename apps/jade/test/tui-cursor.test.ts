@@ -2,10 +2,16 @@ import { expect, test } from "bun:test";
 import { PassThrough, Writable } from "node:stream";
 import { tuiScreen } from "../plugins/tui/tui.ts";
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/**
+ * 分成每次 15 ms 的小段等：机器忙时事件循环卡住一下，单独一个 80 ms 的定时器一恢复就到点，界面自己的定时器还没轮到，断言就看到旧画面；
+ * 分段等时卡住的只算掉一段，后面每段都给界面留出处理按键、画下一帧的机会
+ */
+const sleep = async (ms: number) => {
+  for (let left = ms; left > 0; left -= 15) await new Promise((r) => setTimeout(r, Math.min(15, left)));
+};
 
 /** 反复试一个条件直到成立或者超时：后台分批做的事（重新折行）在负载下不一定按固定的时间做完 */
-async function until(check: () => boolean, ms = 5000) {
+async function until(check: () => boolean, ms = 20_000) {
   const end = Date.now() + ms;
   while (!check()) {
     if (Date.now() > end) throw new Error("timed out waiting for a condition");
@@ -131,6 +137,7 @@ test("the terminal cursor stays on the input line after the window is resized", 
     stdin.write("hello");
     // 启动后 100ms 也有一帧整帧重画
     await sleep(400);
+    await until(() => at().input === 36 && at().cursor === 36).catch(() => {});
     expect(at()).toEqual({ input: 36, cursor: 36, col: 9, shown: true });
     for (const [c, r] of [
       [100, 30],
@@ -144,6 +151,7 @@ test("the terminal cursor stays on the input line after the window is resized", 
       await sleep(30);
     }
     await sleep(400);
+    await until(() => at().input === 36 && at().cursor === 36).catch(() => {});
     expect(at()).toEqual({ input: 36, cursor: 36, col: 9, shown: true });
   } finally {
     await screen.close();
@@ -191,14 +199,16 @@ test("dragging the window repaints at the new size now and then, not on every ev
     await sleep(300);
     writes.length = 0;
     // 20 个事件、每 10ms 一个
+    const t0 = Date.now();
     for (let i = 0; i < 20; i++) {
       resize(100 - i, 40 - Math.floor(i / 2));
       await sleep(10);
     }
     const during = writes.join("").split("\x1b[2J").length - 1;
     expect(during).toBeGreaterThan(0);
-    // 每次整帧重画最多两次清屏（重画那帧和恢复那帧），远少于事件数
-    expect(during).toBeLessThanOrEqual(8);
+    // 每次整帧重画最多两次清屏（重画那帧和恢复那帧）；正常时远少于事件数。
+    // 重画按时间来（每 200ms 一次，停 100ms 也算停下）：机器忙、这一串拖得更久时，该画的次数跟着变多
+    expect(during).toBeLessThanOrEqual(Math.max(8, 2 * Math.ceil((Date.now() - t0) / 100)));
     await sleep(400);
     const input = vt.lines.findIndex((l) => l.includes("› hello"));
     expect(input).toBeGreaterThan(-1);

@@ -38,7 +38,13 @@ const FAKE_MODEL = `export default { process(ctx) {
   ctx.provide("models@1", { current: () => ({ kind: "scripted", model: "s1-model", via: "a script", contextWindow: 1000 }), complete: provider.complete, list: async () => [] });
 } };`;
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/**
+ * 分成每次 15 ms 的小段等：机器忙时事件循环卡住一下，单独一个 80 ms 的定时器一恢复就到点，界面自己的定时器还没轮到，断言就看到旧画面；
+ * 分段等时卡住的只算掉一段，后面每段都给界面留出处理按键、画下一帧的机会
+ */
+const sleep = async (ms: number) => {
+  for (let left = ms; left > 0; left -= 15) await new Promise((r) => setTimeout(r, Math.min(15, left)));
+};
 
 function fakeTerminal() {
   const stdin = Object.assign(new PassThrough(), { isTTY: true, setRawMode: () => {}, ref: () => {}, unref: () => {} });
@@ -63,7 +69,7 @@ function fakeTerminal() {
   };
 }
 
-async function until(check: () => boolean, ms = 5000) {
+async function until(check: () => boolean, ms = 20_000) {
   const end = Date.now() + ms;
   while (!check()) {
     if (Date.now() > end) throw new Error("timed out waiting");

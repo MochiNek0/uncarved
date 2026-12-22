@@ -62,19 +62,26 @@ const OF: Partial<Record<keyof Driver, Bucket | ((args: unknown[]) => Bucket)>> 
 export type Timing = Record<Bucket, number> & { ms: number; commands: number };
 
 export class Clock {
-  readonly #start = performance.now();
+  readonly #now: () => number;
+  readonly #start: number;
   readonly #ms = Object.fromEntries(BUCKETS.map((b) => [b, 0])) as Record<Bucket, number>;
   /** 每段正在跑的个数、这一批从什么时候开始（并集：从 0 变 1 时开始算，回到 0 时加上） */
   readonly #open = Object.fromEntries(BUCKETS.map((b) => [b, { n: 0, since: 0 }])) as Record<Bucket, { n: number; since: number }>;
   #commands = 0;
 
+  /** now：测试里换成假的时钟 */
+  constructor(now: () => number = () => performance.now()) {
+    this.#now = now;
+    this.#start = now();
+  }
+
   async span<T>(bucket: Bucket, f: () => Promise<T>): Promise<T> {
     const o = this.#open[bucket];
-    if (o.n++ === 0) o.since = performance.now();
+    if (o.n++ === 0) o.since = this.#now();
     try {
       return await f();
     } finally {
-      if (--o.n === 0) this.#ms[bucket] += performance.now() - o.since;
+      if (--o.n === 0) this.#ms[bucket] += this.#now() - o.since;
     }
   }
 
@@ -84,7 +91,7 @@ export class Clock {
 
   /** 到现在为止的；还没结束的段算到现在 */
   done(): Timing {
-    const now = performance.now();
+    const now = this.#now();
     const out = { ms: Math.round(now - this.#start), commands: this.#commands } as Timing;
     for (const b of BUCKETS) {
       const o = this.#open[b];

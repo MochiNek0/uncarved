@@ -162,7 +162,7 @@ test("追加持有锁：别人持锁时等待，持锁进程已退出时接管�
   expect(await readFile(lock, "utf8")).toStartWith(`${process.pid}:`);
   await store.append("s1", [ev(2)]);
   expect(await Bun.file(lock).exists()).toBe(true);
-  await Bun.sleep(300);
+  for (const end = Date.now() + 10_000; (await Bun.file(lock).exists()) && Date.now() < end; ) await Bun.sleep(20);
   expect(await Bun.file(lock).exists()).toBe(false);
 
   // 已退出的进程留下的锁：直接接管

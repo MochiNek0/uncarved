@@ -125,7 +125,7 @@ describe("jade/undo in a session", () => {
     expect(plain(await undo.run("", c))).toContain("Undid 1 change from the last turn:\n  restore a.txt");
     expect(await readFile(a, "utf8")).toBe("before\n");
     expect(plain(await undo.run("", c))).toBe("Nothing to undo.");
-  }, 30_000);
+  }, 90_000);
 
   test("/undo restores the files of the last turn, then the turn before, and tells the model", async () => {
     const { cwd, host, shared, send, run } = await setup();
@@ -221,7 +221,7 @@ describe("jade/undo in a session", () => {
     // 项目自己的 git 没动过：暂存区和提交都是原样
     expect(git("status", "--porcelain")).toBe(status);
     expect(plain(await run())).toBe("Nothing to undo.");
-  }, 30_000);
+  }, 90_000);
 
   test("failed and denied writes leave nothing to undo", async () => {
     const { host, shared, send, run } = await setup();
@@ -314,7 +314,7 @@ describe("jade/undo with shell commands from the turn's end, sub-agents and /sh"
     expect(await readFile(file("kept.txt"), "utf8")).toBe("original\n");
     expect(existsSync(file("other.txt"))).toBe(false);
     expect(await readFile(file("notes.txt"), "utf8")).toBe("mine");
-  }, 30_000);
+  }, 90_000);
 
   test("undo@1 gives a turn's changed files and their content before and after it, even when they changed since", async () => {
     const { host, shared, send, file } = await repo();
@@ -353,7 +353,7 @@ describe("jade/undo with shell commands from the turn's end, sub-agents and /sh"
     expect(await undo.written!(s.id, "u4")).toEqual({ path: "made.txt", before: "by tool\nx\n", after: "by tool\ny\n" });
     expect(await undo.written!(s.id, "u2")).toBeUndefined();
     expect(await undo.written!(s.id, "u3")).toBeUndefined();
-  }, 30_000);
+  }, 90_000);
 
   test("undo@1 leaves out what switching to another branch changed and files outside the working directory; a commit of the turn's edits still counts", async () => {
     const { host, shared, send, file, cwd } = await repo();
@@ -383,7 +383,7 @@ describe("jade/undo with shell commands from the turn's end, sub-agents and /sh"
     await send(s, "edit it");
     expect(await undo.changes!(s.id, ["u1", "u2", "u3"])).toEqual({ files: [{ path: "made.txt", status: "added", added: 1, removed: 0 }], snapshot: true });
     expect(await undo.changes!(s.id, ["u4"])).toEqual({ files: [{ path: "kept.txt", status: "modified", added: 1, removed: 1 }], snapshot: true });
-  }, 30_000);
+  }, 90_000);
 
   test("/sh is a step of its own, undone in time order with the agent's turns", async () => {
     const { host, shared, send, undo, sh, file } = await repo();
@@ -415,7 +415,7 @@ describe("jade/undo with shell commands from the turn's end, sub-agents and /sh"
     shared.script.push(say("ok"));
     await send(s, "and now?");
     expect(textOf(shared.requests.at(-1)!.messages.at(-1)!.content)).toContain("The user undid what their own shell command $ printf first > first.txt changed: deleted first.txt (the command had created it)");
-  }, 30_000);
+  }, 90_000);
 
   test("shell commands of parallel sub-agents count as the turn that started them: one snapshot, one /undo", async () => {
     const { host, home, shared, send, undo, file } = await repo({ config: { "jade/task": { write: true } } });
@@ -443,7 +443,7 @@ describe("jade/undo with shell commands from the turn's end, sub-agents and /sh"
     expect(existsSync(file("b.txt"))).toBe(false);
     expect(await readFile(file("kept.txt"), "utf8")).toBe("original\n");
     expect(plain(await undo())).toBe("Nothing to undo.");
-  }, 60_000);
+  }, 90_000);
 });
 
 describe("jade/undo keeps its checkpoints small", () => {
@@ -470,7 +470,7 @@ describe("jade/undo keeps its checkpoints small", () => {
     const count = Bun.spawnSync(["git", "count-objects", "-v"], { env: { ...process.env, GIT_DIR: shadow } }).stdout.toString();
     expect(Number(/^count: (\d+)$/m.exec(count)![1])).toBeLessThan(100);
     expect(Number(/^packs: (\d+)$/m.exec(count)![1])).toBe(1);
-  }, 60_000);
+  }, 90_000);
 
   test("checkpoints of sessions whose log is gone are removed at startup, at most once a day", async () => {
     const w = await scriptedHost({ files: { "checkpoints/gone/a.json": "{}", "checkpoints/kept/a.json": "{}", "sessions/kept.jsonl": "" } });
@@ -542,7 +542,7 @@ describe("jade/undo shares one shadow repository per project", () => {
     expect(plain(await undo())).toContain("Undid the last turn (1 file):");
     expect(existsSync(file("other.txt"))).toBe(false);
     expect(await readFile(file("kept.txt"), "utf8")).toBe("one");
-  }, 30_000);
+  }, 90_000);
 
   test("after ROTATE_MS a new session starts a new shadow repository; sessions that used the old one keep it", async () => {
     const { host, shared, send, undo, shadows, repoOf, file } = await repo();
@@ -566,5 +566,5 @@ describe("jade/undo shares one shadow repository per project", () => {
     shared.answers.push("yes");
     expect(plain(await undo())).toContain("Undid the last turn (1 file):");
     expect(await readFile(file("kept.txt"), "utf8")).toBe("original\n");
-  }, 30_000);
+  }, 90_000);
 });

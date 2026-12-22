@@ -353,9 +353,8 @@ describe("server", () => {
       setTimeout(() => term.write("echo JADE_TERM_OK\\r\\n"), 150);
     `;
     const r = spawnSync("node", ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
-    expect(r.stderr).toBe("");
-    expect(r.status).toBe(0);
-    expect(r.stdout).toContain("ok");
+    // 一起比：偶尔失败时看得出是超时、起不来还是崩溃
+    expect({ status: r.status, signal: r.signal, error: r.error?.message, stdout: r.stdout, stderr: r.stderr }).toEqual({ status: 0, signal: null, error: undefined, stdout: expect.stringContaining("ok"), stderr: "" });
   }, 20000);
 
   test.skipIf(termShells.length === 0)("an unknown shell id is refused", () => {
