@@ -8,7 +8,7 @@ import { locale, messages } from "../i18n.ts";
 import { DIFF, panel, type PanelHost, type Tab } from "../panel.ts";
 import { prefs } from "../prefs.ts";
 import { resolveText, slots } from "../slots.ts";
-import { FilePreview, FileTree, parts } from "./Files.tsx";
+import { FilePreview, FileTree, parts, settled } from "./Files.tsx";
 import { I } from "./icons.tsx";
 import { Menu } from "./Menu.tsx";
 import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
@@ -77,7 +77,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
   const review = () => (st.review && st.review.session === st.current && changesKind() ? st.review : undefined);
   /** "+"菜单和空白页上列的插件 tab：看一轮改动的那种只从对话里打开 */
   const openable = () => slots.panels().filter((k) => !k.turnChanges);
-  const [shells] = createResource(
+  const [shellsRes] = createResource(
     () => props.host,
     // 失败了不记着：下回打开右栏再问一遍，不然到重开窗口前一直没有终端
     (h) =>
@@ -86,6 +86,8 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
         return [];
       })),
   );
+  /** 不挂起右栏外面的 Suspense（见 settled） */
+  const shells = () => settled(shellsRes);
   const ids = () => [...(review() ? [DIFF] : []), ...panel.tabsOf(ws()).map((t) => t.id)];
   /** 选中的 tab：记着的那个还在就是它，不然是最后一个 */
   const active = () => {
