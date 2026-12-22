@@ -40,6 +40,12 @@ try {
 const weight = (f) => times[f] ?? 2;
 
 const jobs = Math.min(files.length, Math.max(1, Math.min(8, Number(process.env.JADE_TEST_JOBS) || Math.max(2, Math.floor(availableParallelism() / 2)))));
+// 只跑一份：和直接 bun test 一样，输出边跑边打印（CI 上一份要跑半个小时，不能到最后才看到）
+if (jobs === 1 && !record) {
+  const r = spawnSync(BUN, [...BASE, ...files], { cwd: repo, stdio: "inherit" });
+  process.exit(r.status ?? 1);
+}
+
 // 最长的先分，每次给当前最轻的那份
 const shards = Array.from({ length: jobs }, () => ({ files: [], load: 0 }));
 for (const f of [...files].sort((a, b) => weight(b) - weight(a))) {
