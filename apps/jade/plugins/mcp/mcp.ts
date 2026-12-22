@@ -251,6 +251,11 @@ export class McpToolCache {
     });
     return this.#writing;
   }
+
+  /** 等排着队的写盘做完（失败的不报） */
+  flush(): Promise<void> {
+    return this.#writing;
+  }
 }
 
 /** 给用户看的启动方式 */

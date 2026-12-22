@@ -63,6 +63,9 @@ describe("jade/compact helpers", () => {
     expect(isContextOverflow('anthropic HTTP 413: 413 {"type":"error","error":{"type":"invalid_request_error","message":"请求体超过允许上限"}}')).toBe(true);
     expect(isContextOverflow('{"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum allowed number of bytes."}}')).toBe(true);
     expect(isContextOverflow("413 Payload Too Large")).toBe(true);
+    // 只有状态码、正文没说原因的也算；别的数字里的 413 不算
+    expect(isContextOverflow("openai-compat HTTP 413: Bad Request")).toBe(true);
+    expect(isContextOverflow("openai-compat HTTP 4130: Bad Request")).toBe(false);
     expect(isContextOverflow("Request Entity Too Large")).toBe(true);
     expect(isContextOverflow("anthropic HTTP 500: upstream took 4130ms")).toBe(false);
     expect(isContextOverflow("Rate limit reached: too many tokens per minute")).toBe(false);
