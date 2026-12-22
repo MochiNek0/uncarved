@@ -454,10 +454,11 @@ describe("terminal UI", () => {
   test("@../ lists the parent directory and follows into subdirectories", async () => {
     const { calls, type, output } = setup();
     await type("see @../");
-    expect(output()).toContain("../notes.md");
+    // 列目录是异步的：机器忙（几个测试同时跑）时要等一会儿才出来
+    await until(output, "../notes.md");
     await type("li");
     await type("\t");
-    expect(output()).toContain("../lib/x.ts");
+    await until(output, "../lib/x.ts");
     await type("\t");
     await type("\r");
     expect(calls.submit).toEqual(["see @../lib/x.ts"]);

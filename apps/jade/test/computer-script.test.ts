@@ -73,6 +73,8 @@ describe("script runner", () => {
   test("a timeout stops the act in progress after its current step, skips the queued ones, and returns after that", async () => {
     const { host, log, ends } = fakeHost();
     const r = scriptRunner();
+    // 先把 worker 起好：机器忙的时候光起 worker 就可能超过 150 ms，那样一步都还没做就到点了
+    await r.run(`return 1;`, host, 5000, new AbortController().signal);
     const res = await r.run(`await Promise.all([act({n: 1, steps: [100, 100, 100, 100, 100, 100]}), act({n: 2}), act({n: 3})]);`, host, 150, new AbortController().signal);
     // 返回的时候正在做的那个已经停下了（手上那一步做完），后面的没开始：调用方接着松开按住的键、截最后一张图，不会和它交错
     const at = [...log];
@@ -90,6 +92,7 @@ describe("script runner", () => {
   test("a cancelled run returns only after the act in progress has stopped", async () => {
     const { host, log } = fakeHost();
     const r = scriptRunner();
+    await r.run(`return 1;`, host, 5000, new AbortController().signal);
     const ac = new AbortController();
     const p = r.run(`await act({n: 1, steps: [100, 100, 100, 100]}); await act({n: 2});`, host, 5000, ac.signal);
     await wait(150);

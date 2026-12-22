@@ -8,7 +8,7 @@
   ],
   "scripts": {
     "build": "bun run --filter uncarved build && bun run --filter '@uncarved/*' build",
-    "test": "bun test --timeout 30000",
+    "test": "node scripts/test.mjs",
     "smoke:node": "node scripts/smoke-node.mjs",
     "test:out-of-tree": "node scripts/out-of-tree.mjs",
     "test:out-of-tree:npm": "node scripts/out-of-tree.mjs --npm",

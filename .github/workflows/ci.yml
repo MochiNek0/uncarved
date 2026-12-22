@@ -28,6 +28,7 @@ jobs:
         shell: bash
         # 每个测试默认最多 30 秒（bun 默认 5 秒）：macOS、Linux 的 CI 机器有时整体慢很多，5 秒会让一片测试一起超时。
         # 只能用命令行的 --timeout：bunfig 的 [test] timeout 不认，预加载里的 setDefaultTimeout 只管第一个测试文件
+        # bun run test 是 scripts/test.mjs：测试文件分几份并行跑（CI 机器上默认 2 份）
         run: bun run test || { echo "::warning::bun test failed, retrying once"; bun run test; }
       # 发布产物在纯 Node 下能导入、能跑
       - run: bun run smoke:node
