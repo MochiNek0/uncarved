@@ -25,7 +25,7 @@ import { pluginConfig, readConfigFile, type ConfigFile } from "./config.ts";
 import { fetchSource } from "./fetch.ts";
 import { treeHash } from "./hash.ts";
 import { discover, type BrokenSource, type LayerRoot } from "./manifest.ts";
-import { ambient, deliveredError, invoke, runEffect, Scope, serviceHandle, type Owner } from "./membrane.ts";
+import { ambient, deliveredError, invoke, runEffect, Scope, serviceHandle, type Inject, type Owner } from "./membrane.ts";
 import { startRemote } from "./remote.ts";
 import { resolve, type Plan, type PlanState } from "./resolve.ts";
 import { scopedSecrets, SecretsStore } from "./secrets.ts";
@@ -68,6 +68,11 @@ export interface HostOptions {
   trust?: TrustOptions;
   /** 要告诉用户的事（插件失败、被隔离、自动停用……），由前端或 CLI 显示 */
   report?: (message: string) => void;
+  /**
+   * 只给测试用：故障注入（decoupling.md 第 5 节）。每次经膜调用服务方法时问一次，返回的函数包住这次调用
+   * （例如不调用、直接抛错，或者返回一个永远不 resolve 的 Promise），出的错照常归提供者
+   */
+  inject?: Inject;
 }
 
 /** 核心自己的身份：核心通过服务句柄调用插件（例如 frontend@1）时的调用方 */
@@ -118,6 +123,8 @@ export async function planPlugins(opts: Pick<HostOptions, "roots" | "home" | "fl
 /** 还没写进 faults.json 的改动：新的故障、归不到插件的错误、要清零连续计数的插件 */
 type FaultChanges = { faults: { id: string; reason: string }[]; unattributed: Faults["unattributed"]; reset?: Set<string> };
 
+const pluginCallNotFound = (msg: string) => Object.assign(new Error(msg), { name: "PluginCallNotFound" });
+
 export class PluginHost {
   readonly plan: Plan;
   readonly #opts: HostOptions;
@@ -125,6 +132,11 @@ export class PluginHost {
   readonly #faults: Faults;
   /** 本次启动里已经记过故障的插件 */
   readonly #faulted = new Set<string>();
+  /**
+   * 插件 → 这次激活里对它隐藏的可选服务：激活时这些服务在它用的时候抛了错（#activate）。
+   * 只管这一次激活：激活结束（成功或失败）就撤掉，之后它再取、经它转发的 plugin/call 照常拿到服务
+   */
+  readonly #withheld = new Map<string, Set<string>>();
   /**
    * 还没写进 faults.json 的改动。写的时候读出文件现在的内容再改（read-modify-write），
    * 不拿启动时读的那份整个盖回去：运行期间 `jade plugins enable`、别的 jade 进程写的记录不会丢（5.4）
@@ -143,6 +155,8 @@ export class PluginHost {
   readonly #perCaller = new WeakMap<Scope, Map<string, object>>();
   /** Caller → 它背后的 Owner（核心服务内部经膜转发调用用，例如 jade@1.call） */
   readonly #owners = new WeakMap<Caller, Owner>();
+  /** 调用方作用域里还开着的 jade@1.subscribe 退订函数（每个作用域只在 Scope 上挂一个清理函数，退订即移出，不随订阅次数增长） */
+  readonly #subCleanups = new WeakMap<Scope, Set<() => void>>();
   readonly #core: Owner = { plugin: CORE_ID, scope: new Scope(CORE_ID) };
   /** 每个插件自己的密钥；进程级和会话级 ctx 共享同一个实例 */
   readonly #secrets: SecretsStore;
@@ -174,6 +188,16 @@ export class PluginHost {
           return [...all].map(([service, provider]) => ({ service, provider })).sort((a, b) => a.service.localeCompare(b.service));
         },
         call: (plugin, service, method, args = []) => this.#callPluginService(caller, plugin, service, method, args),
+        subscribe: (plugin, service, fn) => this.#subscribePluginService(caller, plugin, service, fn),
+        history: async (session, from) => {
+          if (caller.layer === "project") throw pluginCallNotFound("project plugins cannot read session logs");
+          if (typeof session !== "string" || !session) throw new TypeError("session must be a non-empty string");
+          return this.sessions.history(session, typeof from === "number" && Number.isFinite(from) ? from : undefined);
+        },
+        logs: async () => {
+          if (caller.layer === "project") throw pluginCallNotFound("project plugins cannot read session logs");
+          return this.sessions.logs();
+        },
       }),
       provider: this.#core,
     });
@@ -500,24 +524,64 @@ export class PluginHost {
         return;
       }
     }
-    const scope = new Scope(id);
-    const owner: Owner = { plugin: id, scope };
+    // 对它隐藏的服务只在这次激活里有效（可能是一时的错，提供者之后能用）
+    const hidden = new Set<string>();
+    this.#withheld.set(id, hidden);
     try {
-      const { module, mark } = await this.#load(source, owner);
-      if (module.process) await invoke(owner, "process", () => module.process!(this.#processContext(source, owner)));
-      const missing = (manifest.provides ?? []).filter((s) => this.#services.get(s)?.provider !== owner);
-      if (missing.length > 0) throw new Error(`declares ${missing.join(", ")} in provides but did not provide it`);
-      this.#active.push({ source, module, owner, sessions: new Set(), ...(mark ? { mark } : {}) });
-    } catch (e) {
-      // 事务性：已经做的注册全部撤销（4.1）
-      await scope.close();
-      const reason = e instanceof PluginError && e.plugin === id ? String((e.cause as Error)?.message ?? e.message) : e instanceof Error ? e.message : String(e);
-      // 用户没有确认不是插件的故障，不计入连续崩溃
-      const untrusted = e instanceof UntrustedPlugin;
-      this.#status.set(dir, { state: untrusted ? "untrusted" : "failed", reason });
-      this.#report(`plugin ${id} ${untrusted ? "was not loaded" : "failed to activate"}: ${reason}`);
-      if (!untrusted) this.#fault(id, reason);
+      await this.#activateOnce(source, hidden);
+    } finally {
+      if (this.#withheld.get(id) === hidden) this.#withheld.delete(id);
     }
+  }
+
+  async #activateOnce(source: PluginSource, hidden: Set<string>): Promise<void> {
+    const { manifest } = source;
+    const id = manifest.id;
+    for (;;) {
+      const scope = new Scope(id);
+      const owner: Owner = { plugin: id, scope };
+      try {
+        const { module, mark } = await this.#load(source, owner);
+        if (module.process) await invoke(owner, "process", () => module.process!(this.#processContext(source, owner)));
+        const missing = (manifest.provides ?? []).filter((s) => this.#services.get(s)?.provider !== owner);
+        if (missing.length > 0) throw new Error(`declares ${missing.join(", ")} in provides but did not provide it`);
+        this.#active.push({ source, module, owner, sessions: new Set(), ...(mark ? { mark } : {}) });
+        return;
+      } catch (e) {
+        // 事务性：已经做的注册全部撤销（4.1）
+        await scope.close();
+        // 一个可选服务在这个插件用它时抛了错（错误归它的提供者）：不让它拖垮这个插件，
+        // 对这个插件隐藏这个服务，重新激活一次，像没有这个服务一样（decoupling.md 第 5 节，故障注入）
+        const optional = this.#failedOptional(manifest, e);
+        if (optional) {
+          hidden.add(optional);
+          this.#report(`plugin ${id} runs without ${optional}: ${e instanceof Error ? e.message : String(e)}`);
+          continue;
+        }
+        this.#failed(source, e);
+        return;
+      }
+    }
+  }
+
+  /** 激活失败的错误来自 manifest 的一个可选服务（还没对它隐藏过）时，返回这个服务 */
+  #failedOptional(manifest: PluginSource["manifest"], e: unknown): string | undefined {
+    if (!(e instanceof PluginError) || e.plugin === manifest.id) return undefined;
+    const service = /^([^\s]+@\d+)(?:\.| |$)/.exec(e.where)?.[1];
+    if (!service || !manifest.optional?.includes(service) || manifest.requires?.includes(service)) return undefined;
+    if (this.plan.providers.get(service) !== e.plugin || this.#withheld.get(manifest.id)?.has(service)) return undefined;
+    return service;
+  }
+
+  #failed(source: PluginSource, e: unknown): void {
+    const { manifest, dir } = source;
+    const id = manifest.id;
+    const reason = e instanceof PluginError && e.plugin === id ? String((e.cause as Error)?.message ?? e.message) : e instanceof Error ? e.message : String(e);
+    // 用户没有确认不是插件的故障，不计入连续崩溃
+    const untrusted = e instanceof UntrustedPlugin;
+    this.#status.set(dir, { state: untrusted ? "untrusted" : "failed", reason });
+    this.#report(`plugin ${id} ${untrusted ? "was not loaded" : "failed to activate"}: ${reason}`);
+    if (!untrusted) this.#fault(id, reason);
   }
 
   async #load(source: PluginSource, owner: Owner): Promise<{ module: PluginModule; mark?: (p: Plugin) => Plugin }> {
@@ -593,11 +657,13 @@ export class PluginHost {
   }
 
   #handle<T extends object>(name: string, caller: Owner): T | undefined {
+    // 这次激活里这个服务让它失败过：激活结束前对它隐藏（#activate）
+    if (this.#withheld.get(caller.plugin)?.has(name)) return undefined;
     const entry = this.#services.get(name);
     if (!entry) return undefined;
     const { impl, provider } = entry;
     const isLive = () => this.#services.get(name)?.provider === provider && !provider.scope.closed;
-    if (typeof impl !== "function") return serviceHandle<T>(name, impl, provider, caller, isLive);
+    if (typeof impl !== "function") return serviceHandle<T>(name, impl, provider, caller, isLive, this.#opts.inject);
 
     let mine = this.#perCaller.get(caller.scope);
     if (!mine) this.#perCaller.set(caller.scope, (mine = new Map()));
@@ -619,22 +685,84 @@ export class PluginHost {
       if (typeof instance !== "object" || instance === null) throw new PluginError(provider.plugin, name, new Error("the service factory must return an object"));
       mine.set(name, instance);
     }
-    return serviceHandle<T>(name, instance, provider, caller, isLive);
+    return serviceHandle<T>(name, instance, provider, caller, isLive, this.#opts.inject);
   }
 
   static readonly #deniedPluginCallServices = new Set(["shell@1", "approval@1", "frontend@1", "ui@1", "provider@1"]);
 
+  /** 经膜调用一个插件自己提供的服务（web.md 6.3），检查见 #pluginServiceMethod */
+  async #callPluginService(caller: Caller, plugin: string, service: string, method: string, args: readonly unknown[]): Promise<unknown> {
+    if (!Array.isArray(args)) throw pluginCallNotFound("args must be an array");
+    const fn = await this.#pluginServiceMethod(caller, plugin, service, method);
+    return await fn(...args);
+  }
+
   /**
-   * 经膜调用一个插件自己提供的服务（web.md 6.3）：
+   * 订阅一个插件自己提供的服务推送的事件（decoupling.md 4.2 的 `plugin/event`）：检查和 #callPluginService 一样，
+   * 方法固定是 `subscribe`（也要在 exposes 里）。服务的 subscribe(fn) 每次调用 fn(data) 就把 data 交给 listener；
+   * 返回取消订阅的函数，调用方（前端插件）的作用域关闭时也自动取消
+   */
+  async #subscribePluginService(caller: Caller, plugin: string, service: string, listener: (data: unknown) => void): Promise<() => void> {
+    if (typeof listener !== "function") throw pluginCallNotFound("listener must be a function");
+    const subscribe = await this.#pluginServiceMethod(caller, plugin, service, "subscribe");
+    const owner = this.#owners.get(caller)!;
+    let off: unknown;
+    let cb: ((data: unknown) => void) | undefined = listener;
+    let done = false;
+    let tracked: Set<() => void> | undefined;
+    const unsubscribe = () => {
+      if (done) return;
+      done = true;
+      tracked?.delete(unsubscribe);
+      const stop = off;
+      off = undefined;
+      cb = undefined;
+      if (typeof stop === "function") {
+        try {
+          (stop as () => void)();
+        } catch {
+          // 提供者自己的取消失败了：它的作用域关闭时会清掉
+        }
+      }
+    };
+    off = await subscribe((data: unknown) => {
+      if (!done) cb?.(data);
+    });
+    if (caller.signal.aborted) {
+      unsubscribe();
+      throw new StaleContext(caller.plugin);
+    }
+    let set = this.#subCleanups.get(owner.scope);
+    if (!set) {
+      set = new Set();
+      this.#subCleanups.set(owner.scope, set);
+      try {
+        caller.onDispose(() => {
+          for (const u of [...set!]) u();
+          set!.clear();
+        });
+      } catch (e) {
+        this.#subCleanups.delete(owner.scope);
+        unsubscribe();
+        throw e;
+      }
+    }
+    tracked = set;
+    set.add(unsubscribe);
+    return unsubscribe;
+  }
+
+  /**
+   * plugin/call 和 plugin/event 共用的检查（web.md 6.3）：
    * - 只允许非项目层的前端插件调用（防普通插件绕过 plugin.json 依赖声明）；
    * - 只放行 plugin 自己提供（provides）、正在激活、非核心、非项目层的服务，并拒绝高危基础设施服务；
    * - 方法必须在目标插件清单的 exposes[service] 里（白名单），且是服务对象自身的 own function 属性（拒绝原型链方法与 getter）；
    * - 经 #handle 取服务句柄，调用照常过膜（作用域、隔离、错误归属）
    */
-  async #callPluginService(caller: Caller, plugin: string, service: string, method: string, args: readonly unknown[]): Promise<unknown> {
-    const notFound = (msg: string) => Object.assign(new Error(msg), { name: "PluginCallNotFound" });
-    if (typeof plugin !== "string" || typeof service !== "string" || typeof method !== "string" || !Array.isArray(args)) {
-      throw notFound("plugin, service and method must be strings, and args must be an array");
+  async #pluginServiceMethod(caller: Caller, plugin: string, service: string, method: string): Promise<(...args: unknown[]) => unknown> {
+    const notFound = pluginCallNotFound;
+    if (typeof plugin !== "string" || typeof service !== "string" || typeof method !== "string") {
+      throw notFound("plugin, service and method must be strings");
     }
     if (caller.layer === "project") throw notFound("project plugins cannot call other plugins' services");
     const owner = this.#owners.get(caller);
@@ -671,7 +799,7 @@ export class PluginHost {
     if (!desc || typeof desc.value !== "function") throw notFound(`${service} has no method ${method}`);
     const fn = handle[method];
     if (typeof fn !== "function") throw notFound(`${service} has no method ${method}`);
-    return await (fn as (...a: unknown[]) => unknown)(...args);
+    return fn as (...a: unknown[]) => unknown;
   }
 
   get #cwd(): string {

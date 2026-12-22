@@ -78,7 +78,7 @@
 {
   "id": "jade/commands",
   "version": "1.0.0",
-  "api": "^1",                       // jade 插件 API 的版本范围
+  "api": "^2",                       // jade 插件 API 的版本范围
   "entry": "./index.ts",
   "provides": ["commands@1"],
   "requires": ["ui@1"],
@@ -107,7 +107,7 @@
 | `frontend@1` | 启动后把控制权交给它：`run({ argv, sessions, signal })` | `jade/tui`（`-p` 时 `jade/print`，`--serve` 时 `jade/serve`，`--desktop` 时 `jade/desktop`） |
 | `provider@1` | 新建或恢复会话时取一个 uncarved `Provider` | `jade/models` |
 | `store@1`（可选） | 会话日志存储（内核的 `LogStore`，可以多一个可选的 `release(sessionId)`：会话离开时核心调用，存储可以丢掉为它缓存的状态，之后再写也必须照常工作）；没有提供者时用核心自带的 jsonl | — |
-| `jade@1` | 核心自己提供（不是插件）：每个插件的状态和原因、服务的提供者。`/plugins` 用它；插件可以在 `requires` 里写，但没有插件能提供它 | 核心 |
+| `jade@1` | 核心自己提供（不是插件）：每个插件的状态和原因、服务的提供者，前端插件的 `call`/`subscribe`，读任意会话日志的 `history(session, from?)`（项目层插件不能用；`jade/trace` 用它）。`/plugins` 用它；插件可以在 `requires` 里写，但没有插件能提供它 | 核心 |
 | `cli@1` | 核心自己提供（不是插件）：插件注册的 `jade <子命令>`。命令行的第一个参数是注册过的名字时，核心启动宿主后把剩下的参数交给它，不进前端 | 核心 |
 | `sources@1` | 核心自己提供（不是插件）：核心装插件用的下载器（`parse` 识别来源、`fetch` 下载到 staging、`hash` 算内容哈希）。`jade/skills` 装 skill 用它 | 核心 |
 | `update@1` | 核心自己提供（不是插件）：jade 本身的版本和升级（`version`、`install`、`newer`、`autoEnabled`、`upgrade`），和 `jade update` 同一套代码。`jade/update` 用它 | 核心 |
@@ -135,7 +135,7 @@
 
 - 包 `@uncarved/jade-api`（`packages/jade-api`，2026-11-10 从 `apps/jade/src/api.ts` 拆出）：只有类型和 `definePlugin`，没有运行时依赖，版本就是插件 API 的版本。内置插件也只从它 import，不 import 核心的模块（`test/boundaries.test.ts` 守着）。核心的 `src/api.ts` 把它原样转出，另加只有核心用得到值的东西：`API_VERSION`、层级顺序、错误类。错误类不在包里：插件自己装的那份和核心的不是同一个模块，`instanceof` 不成立，插件按 `error.name` 判断。插件 `api` 字段按 `^` 规则匹配，不接受 `>=` 这类开放范围（dsh 的 `engines.dsh: ">=0.2.0"` 永远拒绝不了未来的破坏性版本）。
 - 插件运行时用到的一切都从 `ctx` 拿，不从宿主的包里 import 值，避免两份模块副本造成单例错乱（pi #4748、#8620）。
-- 内置插件提供的服务的类型（`Commands`、`Prompts`、`Models`、`Approval`……）最初放在 `@uncarved/jade-api/services`，2026-12-18 按 [web.md](./web.md) 第 7 节拆回各内置插件自己的 `plugins/<name>/types.ts` 并经 `@uncarved/jade/plugins/<name>/types` 导出（只有类型，第三方插件 `import type` 用；内置插件之间也只允许 `import type` 对方的 `types.ts`，由 `test/boundaries.test.ts` 守着）。`@uncarved/jade-api/services` 为 1.x 兼容保留（标 `@deprecated`），不再随新功能修改。核心不引用任何插件的 `types.ts`，核心里因此仍然不出现功能的名字（原则 1）。`ui@1`、`frontend@1` 的形状由 jade 定义，在 `@uncarved/jade-api` 主入口里。
+- 内置插件提供的服务的类型（`Commands`、`Prompts`、`Models`、`Approval`……）最初放在 `@uncarved/jade-api/services`，2026-12-18 按 [web.md](./web.md) 第 7 节拆回各内置插件自己的 `plugins/<name>/types.ts` 并经 `@uncarved/jade/plugins/<name>/types` 导出（只有类型，第三方插件 `import type` 用；内置插件之间也只允许 `import type` 对方的 `types.ts`，由 `test/boundaries.test.ts` 守着）。`@uncarved/jade-api/services` 曾为 1.x 兼容保留，2026-12-21 连同 `frontend`、`usage`、`diff` 子路径一起删掉（decoupling.md 4.1：jade-api 只放核心；前端的输入处理成了 `commands@1.input`，`errorText` 进了主入口）。核心不引用任何插件的 `types.ts`，核心里因此仍然不出现功能的名字（原则 1）。`ui@1`、`frontend@1` 的形状由 jade 定义，在 `@uncarved/jade-api` 主入口里。
 
 ## 4. 作用域与生命周期
 
@@ -197,7 +197,7 @@ pi 后来才补上"agent 停下来之后再执行"和延迟 reload。jade 从一
 
 - `session.afterTurn(fn)`：本轮完全结束（`turn.ended` 已落盘、没有在途工具）后执行一次。续写、溢出重试、建议提示都用它，不再需要旧 jade 只给内置插件的 `TurnParticipant`。
 - 插件想发起新一轮：`session.send(input)`。如果当前正在跑，排到本轮之后。想停下正在跑的这一轮（例如用户在聊天机器人里喊停）：`session.abort(reason?)`。两者都只有用户层插件能用；项目层插件不能替用户说话、不能替用户喊停（第 7 节）。
-- 看会话：`session.state()` 是会话现在的状态（阶段、消息、还没做完的工具调用、derived）的一份拷贝，`session.subscribe(fn)` 订阅运行时的通知（事件、增量、工具进度、停下来等人工审批的 `awaiting`），和前端拿到的 `Session.state`、`Session.subscribe` 是同一份东西（2026-11-10 加：原来只有前端有）。只要阶段时用 `session.phase()`，不拷贝整段历史（2026-11-24 加）。只读，项目层插件也能用。`session()` 执行期间可以订阅，但还读不到状态（Runtime 在全部插件加入之后才建）。
+- 看会话：`session.state()` 是会话现在的状态（阶段、消息、还没做完的工具调用、derived）的一份拷贝，`session.subscribe(fn)` 订阅运行时的通知（事件、增量、工具进度、停下来等人工审批的 `awaiting`），和前端拿到的 `Session.state`、`Session.subscribe` 是同一份东西（2026-11-10 加：原来只有前端有）。只要阶段时用 `session.phase()`，不拷贝整段历史（2026-11-24 加）。要日志里的全部事件（例如给旧会话重算插件自己的数据）用 `session.history()`，从存储读，`session()` 里也能用，不用自己读 `$JADE_HOME/sessions` 下的文件（2026-12-21 加，可选方法）。只读，项目层插件也能用。`session()` 执行期间可以订阅，但还读不到状态（Runtime 在全部插件加入之后才建）。
 - 给用户看的文字：`print`、`progress`、命令的结果、`renderers@1` 的显示、`ctx.panel`、审批对话框的 `detail` 都是 jade-api 的 `Text`：普通字符串，或者带语义样式的片段（`{ text, style }`，style 是 dim、bold、ok、warn、error、accent、code、added、removed），可以嵌套成数组。插件只说这段是什么，怎么画由前端决定：jade/tui 画成颜色，`-p` 只取文字并去掉控制序列。插件里不再各自判断 `isTTY`、拼 ANSI 码（2026-11-12 改；字符串里带 ANSI 的旧写法终端里照常显示）。前端换成网页时只要再写一个把 `Text` 画出来的函数。还没拆开的：命令分发、排队和"日志转成对话显示"仍在 jade/tui 里，等真有第二个前端时再看怎么切。
 - 认工具：`session.tool(name)`（前端是 `Session.tool`）返回会话里这个工具的声明和注册时给的 `meta`。`meta` 说明工具做什么，值是输入里的字段名：`{ writes: "path" }` 写一个文件，`{ shell: "command" }` 执行一条 shell 命令（jade/fs 的 write_file、edit_file、multi_edit 和 jade/shell 的 bash 都这样声明）。/undo、jade/checks、jade/compact、jade/approval（命令规则、审查）、jade/repeats 按 `meta` 判断，不认工具名，所以换掉 jade/fs、jade/shell 不会让它们悄悄失效（2026-11-12 加）。`meta` 写错（不是对象、字段名不是字符串）时这个插件加入不了会话。只描述现在有人用的两种；按名字认的还剩几处，是本来就针对那个工具的：jade/repeats 对 `edit_file` 来回改同一处、`read_file` 读回刚写的文件的提醒，jade/approval 对 `glob` 的 pattern 越界检查，jade/compact 和 jade/todo 读 `todo_write`，jade/prompts 按工具在不在决定写哪几条提示。
 - 会话里的界面：`ctx.status(text)` 在状态栏上占一段（也可以给 `{ text, short?, tone?, keep? }`：`tone` 是语义颜色 ok/warn/error/accent，`keep` 的段落窄的时候也不去掉、放不下换成 `short`；jade/modes 的当前模式就是这样），`ctx.panel(text)` 在输入框上方占一块（可以多行），`ctx.input` 改输入框（读、插入、整段替换、灰色提示）。两者来自前端 `ui@1.session`（3.4），每个插件一份，作用域关闭时自动收掉；前端不提供时都是 `undefined`。
@@ -244,6 +244,7 @@ jade 对每一条的回答：5.2–5.4、3.3、3.5、第 6 节。
 - **能归到插件**的，隔离这个插件，进程继续。
 - "隔离"指：关闭这个插件的全部作用域（逆序撤销它的注册），它提供的服务变成已失效，界面上提示一次。它在当前会话里的内核 hook 也随之撤销，但内核的 gate 和日志规则不变：撤销的是"这个插件"，审批的拒绝优先不受影响。
 - 内核 hook 的出错规则保持宪法的规定：transform、observe 出错按内核规则处理，gate 出错按拒绝处理。
+- **可选服务不拖垮用它的插件**（2026-12-21 加，故障注入测出来的）：插件激活时，它在 `optional` 里声明的服务抛了错（错误归那个服务的提供者，例如 `renderers@1.tool`），核心撤销这次激活，对这个插件隐藏这个服务，再激活一次；插件像没有这个服务一样激活完，核心提示一次"runs without"；隐藏只管这一次激活，激活完以后它再取（以及经它转发的 `plugin/call`）照常拿到服务，一时的错不会让它在整个进程里都没有这个服务。原来管显示的 `jade/renderers` 一出错，`jade/fs`、`jade/shell` 就激活失败，硬依赖 `shell@1` 的 `jade/hooks`、`jade/checks` 也跟着不加载。提供者不隔离（抛错也可能是调用方传错了参数），必需的服务照旧让插件激活失败。
 
 ### 5.4 救援
 
@@ -310,8 +311,8 @@ jade 对每一条的回答：5.2–5.4、3.3、3.5、第 6 节。
 | `jade/print` | `frontend@1`（`-p`）、`ui@1` | — | `-p` 模式 |
 | `jade/serve` | `frontend@1`（`--serve`）、`ui@1`：无头常驻，stdin/stdout 一行一个 JSON，用 `sessions.start` 同时跑多个会话 | — | 新增（2026-11-25） |
 | `jade/desktop` | `frontend@1`（`--desktop`）、`ui@1`（按调用方给，问题带着会话）：桌面版外壳的前端，stdin/stdout 上的 JSON-RPC，多会话、能交互，协议见 [desktop.md](./desktop.md) | `commands@1`、`renderers@1`；可选的里有 `jade@1`（`plugin/call`）、`prompts@1`（顶层会话的提示词里加一条：提到的文件写成 Markdown 链接，窗口在右栏预览、跳到那一行） | 新增（2026-12-07） |
-| `jade/webui` | `frontend@1`（`--web`）、`ui@1`（只有 `notify`）：在 127.0.0.1 上提供桌面版的界面（令牌换 Cookie、只认本机的 Host 和 Origin），列出并托管非项目层激活插件的浏览器一半（`/api/plugins`、`/plugins/<id>/client.js`），每个打开的文件夹经 WebSocket 接一个 `jade --desktop` 子进程；原来在桌面版 Rust 里的文件面板、图片、打开文件搬到这里。设计见 [web.md](./web.md) | 可选 `jade@1` | 新增（2026-12-18） |
-| `jade/commands` | `commands@1`：`register`、`get`、`list`、`byPrefix`。只登记不执行，前端带着 `{ signal, ui, sessions, print }` 调用 `run`。命令可以带一个字符的简写 `prefix`（jade/shell 的 `/sh` 是 `!`）和输入框里的说明 `prefixHint`；简写被占了时命令照常注册、没有简写。`suggest`（2026-12-16 加）：在哪些情况下前端可以向用户提起这条命令、怎么说（`turn-failed` 上一轮失败、`no-session` 没有打开的会话、`session-held` 插件要求会话停下），前端经 jade-api 的 `suggested`/`suggestion` 按情况问注册表，不认识 `/retry`、`/clear`、`/resume` 这些名字（原则 1）；jade/sessions 给这三条命令填了它 | — | 插件命令（`PluginCommand`）。自定义命令（Markdown 文件）以后由单独的插件注册进来 |
+| `jade/webui` | `frontend@1`（`--web`）、`ui@1`（只有 `notify`）：在 127.0.0.1 上提供桌面版的界面（URL `#token=` 鉴权，不放 Cookie，只认本机的 Host 和 Origin），列出并托管非项目层激活插件的浏览器一半（`/api/plugins`、`/plugins/<id>/client.js`），每个打开的文件夹经 WebSocket 接一个 `jade --desktop` 子进程；原来在桌面版 Rust 里的文件面板、图片、打开文件搬到这里。设计见 [web.md](./web.md) | 可选 `jade@1` | 新增（2026-12-18） |
+| `jade/commands` | `commands@1`：`register`、`get`、`list`、`byPrefix`、`input`。只登记不执行，前端带着 `{ signal, ui, sessions, print }` 调用 `run`（前端共享的输入处理在 `commands@1.input(...)`）。命令可以带一个字符的简写 `prefix`（jade/shell 的 `/sh` 是 `!`）和输入框里的说明 `prefixHint`；简写被占了时命令照常注册、没有简写。`suggest`（2026-12-16 加）：在哪些情况下前端可以向用户提起这条命令、怎么说（`turn-failed` 上一轮失败、`no-session` 没有打开的会话、`session-held` 插件要求会话停下），终端前端（`jade/tui`）按情况问注册表，不认识 `/retry`、`/clear`、`/resume` 这些名字（原则 1）；jade/sessions 给这三条命令填了它 | 可选 `withdraw@1` | 插件命令（`PluginCommand`）。自定义命令（Markdown 文件）由 `jade/custom-commands` 注册进来 |
 | `jade/keys` | `keys@1`：`register`、`get`、`list`；`shift+tab` 也可以注册 | — | 快捷键 |
 | `jade/completions` | `completions@1`：`register`、`list`。输入框补全的注册表：触发字符、占位提示里的说明、候选菜单下的说明、候选（像路径一样用 / 分层）。前端只管列、排序、插入 | — | 原来写死在 jade/tui 里的 `@` 补全（2026-11-12 拆出） |
 | `jade/renderers` | `renderers@1`：`tool`、`event`、`forTool`、`forEvent` | — | `ToolRenderer`、`EventRenderer`。`jade/fs`、`jade/shell` 为自己的工具登记，`jade/approval` 用工具的 `preview` 作审批对话框的内容 |
@@ -319,7 +320,7 @@ jade 对每一条的回答：5.2–5.4、3.3、3.5、第 6 节。
 | `jade/approval` | `approval@1`（`mode`、`setMode`、`allowRead`：登记不用问就能读的目录；`allowWrite`：登记和工作目录同样对待的目录；`addApprover`：登记审批渠道（例如聊天机器人），要问时问题同时交给终端和渠道，先回答的算数、其余的经 signal 中止，渠道不回答或出错不算拒绝，有渠道时 `-p` 也会问；这三项和 `setMode` 项目层插件都不能用；`readOnly`（可选）：登记只能做不改东西的事的会话，只读的子 Agent 用）、gate；auto 模式下判断不了的调用先由模型审查（`review.ts`） | `ui@1`、`models@1`（都可选：没有 `ui@1` 时，要问的调用一律拒绝；没有 `models@1` 或 `review: false` 时不审查） | `plugins/policy.ts`、`plugins/review.ts` |
 | `jade/modes` | `modes@1`（`current`、`set`、`cycle`、`subscribe`），Shift+Tab、`/mode`；计划模式：往系统提示词里加"先给计划"的段落，`propose_plan` 工具（只在计划模式、能问用户时发给模型）问"执行这个计划？"，批准了就换模式，工具结果让模型开始做 | `approval@1`；可选 `keys@1`、`commands@1`、`prompts@1`、`ui@1` | Shift+Tab、`/mode`、计划模式的批准流程（`test/modes.test.ts`） |
 | `jade/plugins` | `/plugins [id]`：每个插件的状态和原因、每个服务的提供者（来自核心的 `jade@1`） | `commands@1`、`jade@1` | — |
-| `jade/sessions` | 命令 `/clear` `/resume` `/rewind` `/retry` `/rename`；会话索引 `$JADE_HOME/state/sessions.jsonl`（`sessions@1`：`list`、`all`，1.14 加 `rename`、`subscribe`；标题是用户起的名字，否则模型起的，否则第一条消息的开头，`SessionSummary.titledBy` 说是哪种） | `commands@1` | `plugins/sessions.ts`、`session-lifecycle.ts` |
+| `jade/sessions` | 命令 `/clear` `/resume` `/rewind` `/retry` `/rename`；会话索引 `$JADE_HOME/state/sessions.jsonl`（`sessions@1`：`list`、`all`，1.14 加 `rename`、`subscribe`；标题是用户起的名字，否则模型起的，否则第一条消息的开头，`SessionSummary.titledBy` 说是哪种） | 可选 `commands@1` | `plugins/sessions.ts`、`session-lifecycle.ts` |
 | `jade/titles` | 会话第一轮结束后让模型起一个短标题，经 `sessions@1.rename(id, title, { by: "model" })` 记下；用户起过名字的不起。默认关着（`enabled`），`model` 不设时用会话的模型；桌面版设置页改的记在 `$JADE_HOME/state/titles.json`，盖过 `config.json`。用量记成 `titled` 事件（`usage`、`byModel`），下一轮结束或会话离开时写 | `sessions@1`、`models@1`；可选 `settings@1` | 2026-12-16 加；和 `jade/sessions` 分开，免得 `jade/sessions` 进可选依赖的环、激活顺序变了 |
 | `jade/prompts` | `prompts@1`（`add`：其他插件往系统提示词里加段落；在 session() 里取的服务加的段落只进那个会话的提示词（按 `Caller.session`，2026-12-05），process() 里的进所有会话的；项目层插件加的、或标了 `untrusted` 的段落为不可信。`note(会话, 文字)`：给模型留一句说明，下一次请求时以 `[Note from jade]` 附在最后一条用户消息后面并记进日志，不发起新的一轮。`instructions(会话)`：这个会话读到的指令文件，给自己另起模型对话的插件用） | `models@1`（可选，写上当前模型） | `plugins/prompts.ts` |
 | `jade/fs`、`jade/shell` | 工具；fs 还提供 `pdf@1`（`read`、`overview`、`maxBytes`：按页读 PDF，和 `read_file` 同一套；模型能直接读 PDF（`models@1` 的 `pdf`，`JADE_PDF`）时拆出要读的页作为 document 块，否则在本地取文字，见 `plugins/fs/pdf.ts`）；shell 还提供 `shell@1`（`executable`、`unavailable`、`run(command, { cwd, timeoutMs, signal })`、`which`）：其他插件执行命令的入口，找 shell、补 Git Bash 的 PATH、连子进程一起杀只有这一份 | `renderers@1`、`prompts@1`（可选）；fs 可选 `models@1`；fs、shell 可选 `tools@1`（fs 把只读工具、shell 把不能在后台跑的 `bash` 另建一套登记给嵌套 Agent） | `tools/*` |

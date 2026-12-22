@@ -8,12 +8,11 @@ import { batch, createSignal } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, type Spawn } from "./jade.ts";
-import { type AskParams, type AutoUpdateResult, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type JadeUpdateCheck, type ModelOptions, type ModelService, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Step, type StepDetails, type Text, type UpdateChannel, type UpdateLog, type UpdateStatus } from "./protocol.ts";
-import { metricsOf } from "./activity.ts";
+import { type AskParams, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Text } from "./protocol.ts";
 import { linkPath, panel } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { slots } from "./slots.ts";
-import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, modelFields, putPage, putSteps, type SettingsPage, type Toast } from "./store.ts";
+import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, type SettingsPage, type Toast } from "./store.ts";
 
 const m = messages(
   {
@@ -95,7 +94,7 @@ const EARLY_MS = 60_000;
  * 不弹提示；会话没建成（中途关掉、换掉、jade 没了）时丢掉；一直没出现的会话的，到时照旧当提示显示，不丢。
  * job 不收着：按工作区记，带着 session，状态栏按 session 找，会话后来才建好也找得到
  */
-const SESSION_NOTICES = new Set(["item/add", "item/update", "delta", "progress", "command/progress", "session/phase", "status", "usage", "panel", "session/attention", "draft/set", "draft/insert", "draft/hint", "trace", "model", "notify", "notice"]);
+const SESSION_NOTICES = new Set(["item/add", "item/update", "delta", "progress", "command/progress", "session/phase", "status", "panel", "session/attention", "draft/set", "draft/insert", "draft/hint", "notify", "notice"]);
 /** 收着的会话一直没出现时，到时仍要显示的：提示 */
 const TOASTS = new Set(["notify", "notice"]);
 
@@ -119,6 +118,10 @@ export interface AppOptions {
   conceal?: (on: boolean) => Promise<void>;
   /** 找 jade、装 jade（窗口里是 Rust 那边的 jade_status、jade_install）。不给时（测试）不查，当 jade 在 */
   setup?: JadeSetup;
+  /** 重启 jade --web 本身（桌面版的壳停掉它、回启动页再起）：装好 jade 的新版本后窗口也用上它。浏览器里、测试里没有 */
+  restartJade?: () => Promise<void>;
+  /** 用系统的默认程序打开工作区里的一个文件（插件的 WebContext.openWithDefault）。测试里没有 */
+  openFile?: (cwd: string, path: string) => Promise<void>;
 }
 
 /** 找到的 jade、node（node --version）、npm 的路径；没有的是 null */
@@ -283,6 +286,14 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         void navigator.clipboard?.writeText((params as { text: string }).text).catch(() => {});
         return undefined;
       }
+      // 插件的服务推送的事件（plugin/subscribe 订的）：交给这个工作区里订了它的浏览器一半
+      if (method === "plugin/event") {
+        const p = params as { plugin?: unknown; service?: unknown; data?: unknown };
+        if (typeof p.plugin === "string" && typeof p.service === "string") {
+          for (const fn of [...(pluginListeners.get(ws)?.get(`${p.plugin}\0${p.service}`) ?? [])]) fn(p.data);
+        }
+        return undefined;
+      }
       // 会话进了索引、改了名、模型起了名（索引是全局的，哪个 jade 发的都一样）：侧栏重新取
       if (method === "sessions/changed") {
         soonRefresh();
@@ -408,12 +419,13 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         c.close();
         return fail(m().protocolMismatch(info.jade, info.protocol, PROTOCOL));
       }
-      conns.set(ws, c);
-      bumpConns();
       update((a) => {
         const w = a.workspaces[ws]!;
-        Object.assign(w, { process: "ready", info, model: info.model, mode: info.mode });
+        Object.assign(w, { process: "ready", info });
       });
+      conns.set(ws, c);
+      resubscribe(ws, c, info);
+      bumpConns();
     } catch (e) {
       c.close();
       return fail(e);
@@ -425,25 +437,19 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /**
    * 窗口里有自己界面的内置命令：输入框的 / 列表里不列，打出来照样能用。
-   * 侧栏和新会话（resume、clear）、回复上的复制按钮（copy）、状态栏的花费（cost）；
-   * 插件页替代的命令（model、mode、plugins、suggest、computer、search、schedule……）由各插件自己的 page.commands 声明。
+   * 侧栏和新会话（resume、clear）、回复上的复制按钮（copy）。
+   * 插件页、插件控件替代的命令（model、mode、plugins、suggest、computer、search、schedule、cost……）由各插件自己的
+   * page.commands、status.commands 声明（slots.hiddenCommands）。
    */
-  const WINDOW_HAS = new Set(["resume", "clear", "model", "mode", "copy", "cost"]);
+  const WINDOW_HAS = new Set(["resume", "clear", "copy"]);
 
-  /** 握手后：命令、补全的触发字符、插件的键、权限模式（取不到的就没有） */
+  /** 握手后：命令、补全的触发字符、插件的键（取不到的就没有） */
   async function extras(ws: string, c: Connection, info: InitializeResult) {
     const get = <T>(method: string, ok: boolean) => (ok ? c.request<T>(method, {}).catch(() => undefined) : Promise.resolve(undefined));
-    const modesProvider = info.providers?.["modes@1"];
-    const [commands, completions, keys, modes] = await Promise.all([
+    const [commands, completions, keys] = await Promise.all([
       get<CommandInfo[]>("commands/list", true),
       get<CompletionInfo[]>("completions/list", info.services.completions),
       get<{ key: string }[]>("keys/list", info.services.keys),
-      info.services.modes && modesProvider
-        ? c
-            .request<{ result?: { modes: { name: string; description: string }[] } }>("plugin/call", { plugin: modesProvider, service: "modes@1", method: "state", args: [] })
-            .then((r) => r.result)
-            .catch(() => undefined)
-        : Promise.resolve(undefined),
     ]);
     // 连接已被替换（重连、重启）：旧连接的慢响应不覆盖新的
     if (conns.get(ws) !== c) return;
@@ -454,7 +460,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       w.commands = Array.isArray(commands) ? commands.filter((c) => !WINDOW_HAS.has(c.name)) : undefined;
       w.completions = completions;
       w.keys = keys?.map((k) => k.key.toLowerCase());
-      w.modes = modes?.modes;
     });
   }
 
@@ -487,10 +492,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
   };
 
-  /**
-   * 安装好 Jade 后重启这个工作区：有回复或后台任务在跑时先问；关好会话、等旧进程退出，用新版本启动，再把原来开着的会话打开。
-   * 用户取消时返回 false
-   */
   /** 重启整个 jade --web（桌面版装好 jade 的新版本后）之前：哪个工作区有会话在跑、有后台任务时先问 */
   async function confirmRestartAll(ws: string): Promise<boolean> {
     const busy = Object.values(state.sessions).some((s) => s.busy && !s.watch) || Object.values(state.jobs).some((j) => !j.done);
@@ -499,6 +500,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     return answer === "restart";
   }
 
+  /**
+   * 安装好 Jade 后重启这个工作区：有回复或后台任务在跑时先问；关好会话、等旧进程退出，用新版本启动，再把原来开着的会话打开。
+   * 用户取消时返回 false
+   */
   async function restartWorkspace(ws: string): Promise<boolean> {
     const c = conns.get(ws);
     if (!c) return (await connect(ws)) !== undefined;
@@ -529,6 +534,15 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     if (current) await openSession(ws, current);
     return true;
   }
+  /** WebContext.restart：桌面版连 jade --web 一起重启（失败时抛错），否则只重启这个工作区 */
+  const restarts: "app" | "workspace" = options.restartJade ? "app" : "workspace";
+  async function restart(ws: string): Promise<boolean> {
+    if (!options.restartJade) return restartWorkspace(ws);
+    if (!(await confirmRestartAll(ws))) return false;
+    await options.restartJade();
+    return true;
+  }
+
 
   /** 这个工作区的 jade 被外面停掉之后（装桌面版更新失败）：等它退出，最多等几秒，再连上 */
   async function reconnect(ws: string) {
@@ -626,6 +640,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     for (const f of folders) ensureWorkspace(f, true);
     setState("folders", folders.map(keyOf));
     if (home) setState("home", ensureWorkspace(home, false));
+    // 起 jade 要的工作区有了：之前插件经 plugin/call 来的调用接着走（pluginCall）
+    bootReady();
     // 没装 jade：中间是装 jade 的页，装好了再起（findJade）
     if (options.setup && !(await findJade(false))) {
       if (first) pin(first);
@@ -641,7 +657,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     if (first || ws) setState("listing", true);
     const c = first ? await addFolder(first) : ws ? await connect(ws) : undefined;
     if (!c) setState("listing", false);
-    void loadActivity();
   }
 
   /**
@@ -710,16 +725,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   }
 
   /** 空白页的方块图：每天的人工消息、完成的轮次、Token 和费用，问任意一个起着、能数的 jade（全部目录的） */
-  async function loadActivity() {
-    const found = [...conns].find(([k]) => state.workspaces[k]?.info?.services.activity);
-    if (!found) return;
-    try {
-      const raw = await found[1].request<unknown>("activity", {});
-      setState("activity", metricsOf(raw));
-    } catch {
-      // 方块图照旧
-    }
-  }
+
 
   /** 加一个文件夹（已经有的就是选中它），起它的 jade */
   async function addFolder(cwd: string) {
@@ -870,7 +876,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     try {
       const opened = await request<Opened>(ws, "session/open");
       update((a) => {
-        a.sessions[opened.session] = { ...emptySession(opened.session, ws, opened.title), ...modelFields(opened.model, a.workspaces[ws]) };
+        a.sessions[opened.session] = emptySession(opened.session, ws, opened.title);
         if (a.current === before.current && a.selected === before.selected && a.page === before.page) {
           a.current = opened.session;
           a.selected = ws;
@@ -924,7 +930,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         }
         const t = a.sessions[opened.session]!;
         if (opened.title) t.title = opened.title;
-        Object.assign(t, modelFields(opened.model, a.workspaces[ws]));
       });
       flushEarly(opened.session);
       await loadItems(opened.session, false);
@@ -1081,9 +1086,21 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
    * 设置里问哪个 jade（模型、权限模式、插件是整个 JADE_HOME 的，哪个都一样）：现在看的；没有时用起着的任意一个，
    * 都没起时用户目录的（设置页把它起起来）
    */
+  /** boot 定下了加过的文件夹和用户目录（pluginCall 等它） */
+  let booted = false;
+  let bootReady!: () => void;
+  const bootWait = new Promise<void>((r) => {
+    bootReady = () => {
+      booted = true;
+      r();
+    };
+  });
+
   const settingsWs = () => {
+    const cur = currentWs();
+    if (cur) return cur;
     connsVer();
-    return currentWs() ?? [...conns.keys()][0] ?? state.home;
+    return [...conns.keys()][0] ?? [...starting.keys()][0] ?? state.folders[0] ?? state.home;
   };
 
   /**
@@ -1092,98 +1109,68 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
    */
   const provider = (ws: string, service: string): string | undefined => state.workspaces[ws]?.info?.providers?.[service];
 
-  /** 经 plugin/call 调用某个工作区里提供 service 的活跃插件 */
-  async function serviceCall<T = unknown>(ws: string, service: string, method: string, args: readonly unknown[] = []): Promise<T> {
-    const c = await connect(ws);
-    if (!c) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
-    const plugin = provider(ws, service);
-    if (!plugin) throw new Error(`service ${service} is not available`);
-    const r = await request<{ result?: T }>(ws, "plugin/call", { plugin, service, method, args: [...args] });
-    return r.result as T;
-  }
-
-  /** 模型选择器打开时取：给了 session 时 current 是那个会话用的，否则是新会话的默认 */
-  const modelOptions = (ws: string, session?: string) => serviceCall<ModelOptions>(ws, "models@1", "options", session ? [session] : []);
-
-  /**
-   * 换成保存过的模型、改它的思考力度（effort 是 null 时回到默认）：不经对话框。成为新会话的默认；
-   * 给了 session 时那个会话也改用它，别的会话不变
-   */
-  async function chooseModel(ws: string, group: string, name: string, effort?: string | null, session?: string): Promise<boolean> {
-    try {
-      await serviceCall(ws, "models@1", "choose", session ? [group, name, session] : [group, name]);
-      if (effort !== undefined) await serviceCall(ws, "models@1", "setEffort", effort === null ? [group, name] : [group, name, effort]);
-      return true;
-    } catch (e) {
-      failed(e);
-      return false;
-    }
-  }
-
-  /** 对话和轨迹之间切换；第一次看轨迹时取它，之后跟着 trace 通知 */
-  async function showView(session: string, view: "chat" | "trace") {
-    const s = state.sessions[session];
-    if (!s) return;
+  /** 对话和插件的会话视图（会话视图插槽，例如轨迹）之间切换；视图的内容由插件自己取 */
+  function showView(session: string, view: string) {
+    if (!state.sessions[session]) return;
     update((a) => void (a.sessions[session]!.view = view));
-    if (view !== "trace" || s.trace) return;
-    const ws = s.ws;
-    // 先建好：回复之前到的通知也落得进来
-    update((a) => void (a.sessions[session]!.trace = { steps: [], more: false, details: {} }));
-    try {
-      const r = await request<{ steps: Step[]; more: boolean }>(ws, "session/trace", { session });
-      update((a) => {
-        const t = a.sessions[session]?.trace;
-        if (!t) return;
-        const known = new Set(t.steps.map((x) => x.id));
-        putSteps(t, r.steps.filter((x) => !known.has(x.id)));
-        t.more = r.more;
-      });
-    } catch (e) {
-      update((a) => {
-        const x = a.sessions[session];
-        if (x) x.trace = undefined;
-      });
-      failed(e);
-    }
   }
-
-  /** 选中轨迹的一步，取它完整的输入、输出（取过的不再取） */
-  async function selectStep(session: string, id: string | undefined) {
-    const s = state.sessions[session];
-    if (!s?.trace) return;
-    update((a) => void (a.sessions[session]!.trace!.selected = id));
-    if (id === undefined || s.trace.details[id]) return;
-    try {
-      const d = await request<StepDetails>(s.ws, "trace/details", { session, id });
-      update((a) => {
-        const t = a.sessions[session]?.trace;
-        if (t) t.details[id] = d;
-      });
-    } catch (e) {
-      update((a) => {
-        const t = a.sessions[session]?.trace;
-        if (t) t.details[id] = { error: e instanceof Error ? e.message : String(e) };
-      });
-    }
-  }
-
-  // 模型选择器用于显示单价提示
-  const modelServices = (ws: string) => serviceCall<ModelService[]>(ws, "models@1", "services");
-
-  // 设置里的 Jade 更新（经 jade/update 的 updates@1）：检查立即联网；安装只作用于这次启动的进程，完成后由用户重启当前工作区
-  const checkJadeUpdate = (ws: string, channel: UpdateChannel = "stable") => serviceCall<JadeUpdateCheck>(ws, "updates@1", "check", [channel]);
-  const installJadeUpdate = (ws: string, latest: string) => serviceCall<AutoUpdateResult>(ws, "updates@1", "install", [latest]);
-  const jadeUpdateStatus = (ws: string, channel: UpdateChannel = "stable") => serviceCall<UpdateStatus>(ws, "updates@1", "status", [channel]);
-  const jadeUpdateLog = (ws: string) => serviceCall<UpdateLog>(ws, "updates@1", "log", [80]);
 
   // 插件的浏览器一半：打开/关闭侧栏页、经 plugin/call 调用本插件的服务、在指定工作区发消息（docs/design/web.md 第 6 节）
   const showPage = (id: string | undefined) => setState("page", id);
 
-  async function pluginCall<T = unknown>(plugin: string, service: string, method: string, args: readonly unknown[] = [], cwd?: string): Promise<T> {
-    const ws = cwd ? ensureWorkspace(cwd, false) : settingsWs();
+  /** start 为 false：工作区的 jade 没在运行也没在起时不为这次调用起它（WebContext.call 的 start） */
+  async function pluginCall<T = unknown>(plugin: string, service: string, method: string, args: readonly unknown[] = [], cwd?: string, start = true): Promise<T> {
+    let ws = cwd ? ensureWorkspace(cwd, false) : settingsWs();
+    // 界面刚起来、还不知道用哪个工作区（概览页的卡片挂载时 boot 还没走到）：等 boot 定下来再调用，不当作 jade 没在运行
+    if (!ws && !booted) {
+      // 没有 boot 的页（拿不到用户目录）不会等到：最多等一会儿
+      await Promise.race([bootWait, new Promise((r) => setTimeout(r, 10_000))]);
+      ws = settingsWs();
+    }
     if (!ws) throw new Error(m().notRunning);
+    if (!start && !conns.has(ws) && !starting.has(ws)) throw new Error(m().notRunning);
     const r = await request<{ result?: T }>(ws, "plugin/call", { plugin, service, method, args: [...args] });
     return r.result as T;
+  }
+
+  /** 浏览器一半订的事件：工作区 → "插件\0服务" → 监听的函数。jade 那边每个工作区、每个插件和服务只订一次 */
+  const pluginListeners = new Map<string, Map<string, Set<(data: unknown) => void>>>();
+  const subscribeOn = (c: Connection, info: InitializeResult | undefined, key: string) => {
+    if (!info?.services.pluginEvents) return;
+    const [plugin, service] = key.split("\0") as [string, string];
+    c.request("plugin/subscribe", { plugin, service }).catch((e: unknown) => console.warn(`plugin ${plugin}: could not subscribe to ${service}:`, e));
+  };
+  /** 工作区的 jade 起好（第一次、重启、重连）：把订着的重新订上 */
+  function resubscribe(ws: string, c: Connection, info: InitializeResult) {
+    for (const key of pluginListeners.get(ws)?.keys() ?? []) subscribeOn(c, info, key);
+  }
+
+  /**
+   * 订阅一个工作区里某插件的服务推送的事件（WebContext.on 用）。工作区的 jade 没起时不为此起它：起好后自动订上。
+   * 返回取消订阅的函数；同一个插件和服务最后一个监听取消时，jade 那边也退订
+   */
+  function pluginSubscribe(ws: string, plugin: string, service: string, fn: (data: unknown) => void): () => void {
+    const key = `${plugin}\0${service}`;
+    let byKey = pluginListeners.get(ws);
+    if (!byKey) pluginListeners.set(ws, (byKey = new Map()));
+    let set = byKey.get(key);
+    const first = !set;
+    if (!set) byKey.set(key, (set = new Set()));
+    const own = (data: unknown) => fn(data);
+    set.add(own);
+    const c = conns.get(ws);
+    if (first && c) subscribeOn(c, state.workspaces[ws]?.info, key);
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      set.delete(own);
+      if (set.size || byKey.get(key) !== set) return;
+      byKey.delete(key);
+      if (!byKey.size) pluginListeners.delete(ws);
+      const conn = conns.get(ws);
+      if (conn && state.workspaces[ws]?.info?.services.pluginEvents) conn.request("plugin/unsubscribe", { plugin, service }).catch(() => {});
+    };
   }
 
   /** 插件向会话发送消息：newSession 为 true（或给了 cwd 且未打开会话）时在该目录开新会话并发送，否则发到当前会话 */
@@ -1206,11 +1193,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /** 打开设置，page 是哪一页；不给时停在上次那页 */
   const openSettings = (page?: SettingsPage) => setState("settings", page ?? state.settings ?? "general");
   const closeSettings = () => setState("settings", undefined);
-
-  /** 权限模式是整个进程的（desktop.md 第 13 节）：不带会话 */
-  async function setMode(ws: string, mode: string) {
-    await serviceCall(ws, "modes@1", "set", [mode]).catch(failed);
-  }
 
   /** 补全的候选（completions@1） */
   const candidates = (ws: string, trigger: string, dir?: string) =>
@@ -1275,13 +1257,22 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
   }
 
-  /** 打开一轮的 diff 审阅，看其中一个文件 */
-  async function openReview(session: string, turn: string, path: string) {
-    const item = state.sessions[session]?.items.find((i) => i.kind === "turn" && i.id === turn);
-    const changes = item?.kind === "turn" ? (item.changes ?? []) : [];
-    update((a) => void (a.review = { session, turn, changes, path, files: {} }));
-    await loadReviewFile(path);
+  /**
+   * 打开一轮的 diff 审阅，看其中一个文件：右栏里声明了 turnChanges 的插件 tab（jade/undo）画它。
+   * 没有这样的插件时在右栏预览这个文件。changes 不给时从对话里的 turn 项抄
+   */
+  function openReview(session: string, turn: string, path: string, changes?: FileChange[]) {
+    const s = state.sessions[session];
+    if (!s) return;
+    if (!slots.panels().some((k) => k.turnChanges)) return openFileAt(s.ws, path);
+    const item = s.items.find((i) => i.kind === "turn" && i.id === turn);
+    const listed = changes ?? (item?.kind === "turn" ? (item.changes ?? []) : (state.review?.session === session && state.review.turn === turn ? state.review.changes : []));
+    // 右栏切到改动的 tab、打开右栏：Shell 跟着 review 做
+    update((a) => void (a.review = { session, turn, changes: listed, path }));
   }
+
+  /** 用系统的默认程序打开工作区里的一个文件 */
+  const openWith = options.openFile ? (ws: string, path: string) => options.openFile!(state.workspaces[ws]?.cwd ?? "", path) : undefined;
 
   /**
    * 对话里点了文件链接：在右栏预览这个文件（打开右栏），有行号时跳到那一行。路径从会话的工作区算；工作区外的绝对路径也预览（只读），
@@ -1299,32 +1290,6 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /** 关掉改动的 tab */
   function closeReview() {
     update((a) => void (a.review = undefined));
-  }
-
-  /** 审阅里换一个文件 */
-  async function reviewFile(path: string) {
-    update((a) => void (a.review && (a.review.path = path)));
-    await loadReviewFile(path);
-  }
-
-  /** 取审阅里一个文件的 diff（一个一个地取，desktop.md 第 9 节）；取过的不再取 */
-  async function loadReviewFile(path: string) {
-    const r = state.review;
-    const ws = r && wsOf(r.session);
-    if (!r || !ws || r.files[path]) return;
-    const { session, turn } = r;
-    const put = (f: { loading?: true; patch?: string; binary?: true; tooLarge?: true; error?: string }) =>
-      update((a) => {
-        if (a.review?.session === session && a.review.turn === turn) a.review.files[path] = f;
-      });
-    put({ loading: true });
-    try {
-      const { files } = await request<{ files: (FileChange & { patch?: string; binary?: true; tooLarge?: true })[] }>(ws, "turn/diff", { session, turn, path });
-      const f = files[0];
-      put(f ? { ...(f.patch !== undefined ? { patch: f.patch } : {}), ...(f.binary ? { binary: true } : {}), ...(f.tooLarge ? { tooLarge: true } : {}) } : { error: m().earlierGone });
-    } catch (e) {
-      put({ error: e instanceof Error ? e.message : String(e) });
-    }
   }
 
   /** 回答一个对话框：选项的 value、输入的文字，或者 ask_user 每个问题的回答；不给就是取消 */
@@ -1382,27 +1347,18 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     unwatch,
     currentWs,
     settingsWs,
-    checkJadeUpdate,
-    installJadeUpdate,
-    jadeUpdateStatus,
-    jadeUpdateLog,
     restartWorkspace,
-    confirmRestartAll,
+    restart,
+    restarts,
     reconnect,
-    loadActivity,
-    modelOptions,
-    chooseModel,
-    modelServices,
     openSettings,
     closeSettings,
     showPage,
     pluginCall,
-    serviceCall,
+    pluginSubscribe,
     provider,
     sendIn,
     showView,
-    selectStep,
-    setMode,
     candidates,
     runKey,
     stopJob,
@@ -1416,7 +1372,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     openReview,
     openFileAt,
     closeReview,
-    reviewFile,
+    openWith,
     toast,
     answer,
     dismiss,

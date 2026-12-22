@@ -1,14 +1,12 @@
 import { expect, test } from "bun:test";
 import type { LogEvent } from "uncarved";
 import type { EventRenderer, ToolRenderer } from "../plugins/renderers/types.ts";
-import type { Screen, StatusInfo } from "../plugins/tui/screen.ts";
+import type { Screen } from "../plugins/tui/screen.ts";
 import { transcript, type TranscriptOptions } from "../plugins/tui/transcript.ts";
 import { clipStyled } from "../plugins/tui/render.ts";
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function setup() {
-  const speeds: NonNullable<StatusInfo["speed"]>[] = [];
   const streamed: string[] = [];
   const noop = () => {};
   const screen = {
@@ -19,29 +17,17 @@ function setup() {
     stream: (_kind: string, text: string) => streamed.push(text),
     endStream: noop,
     busy: noop,
-    status: (s: Partial<StatusInfo>) => s.speed && speeds.push(s.speed),
+    status: noop,
     queued: noop,
     select: async () => undefined,
     input: async () => undefined,
     clear: noop,
     close: async () => {},
   } as unknown as Screen;
-  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, retryHint: () => undefined });
+  const t = transcript({ screen, cwd: "/", retryHint: () => undefined });
   const event = (type: string, data: unknown) => t.onNotice({ type: "event", event: { type, data, origin: { by: "kernel" } } as unknown as LogEvent });
-  return { t, event, speeds, streamed };
+  return { t, event, streamed };
 }
-
-test("output speed counts from the first delta, including tool input, not from the request", async () => {
-  const { t, event, speeds, streamed } = setup();
-  event("model.requested", {});
-  await sleep(300);
-  t.onNotice({ type: "delta", delta: { kind: "tool_input", text: '{"path":' } });
-  await sleep(300);
-  event("model.responded", { content: [], usage: { outputTokens: 30 } });
-  // 30 token 在第一个增量之后的约 0.3 秒里输出；从发请求算会只有一半左右
-  expect(speeds.at(-1)!.tps).toBeGreaterThan(70);
-  expect(streamed).toEqual([]);
-});
 
 test("after switching sessions, a reply that was not streamed is still shown even if the old turn stopped mid-stream", () => {
   const { t, event, streamed } = setup();
@@ -50,47 +36,6 @@ test("after switching sessions, a reply that was not streamed is still shown eve
   t.reset();
   event("model.responded", { content: [{ kind: "text", text: "answer", origin: { by: "model" }, trust: "trusted" }] });
   expect(streamed).toEqual(["partial", "answer"]);
-});
-
-test("a reply with no deltas at all does not update the speed", async () => {
-  const { event, speeds } = setup();
-  event("model.requested", {});
-  await sleep(250);
-  event("model.responded", { content: [], usage: { outputTokens: 30 } });
-  expect(speeds).toEqual([]);
-});
-
-test("cache hit rate: a missing field after a report means 0%, but a different model has to report on its own", () => {
-  const caches: ({ last: number; avg: number } | undefined)[] = [];
-  const noop = () => {};
-  const screen = { busy: noop, stream: noop, endStream: noop, status: (s: Partial<StatusInfo>) => "cache" in s && caches.push(s.cache) } as unknown as Screen;
-  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, retryHint: () => undefined });
-  const reply = (model: string, usage: object) =>
-    t.onNotice({ type: "event", event: { type: "model.responded", data: { content: [], usage }, origin: { by: "model", provider: "p", model } } as unknown as LogEvent });
-  reply("a", { inputTokens: 100, cacheReadTokens: 80 });
-  reply("a", { inputTokens: 100 });
-  reply("b", { inputTokens: 100 });
-  expect(caches).toEqual([{ last: 0.8, avg: 0.8 }, { last: 0, avg: 0.4 }, undefined]);
-});
-
-test("cache hit rate: the average covers this session's requests to the model, and starts over on another model", () => {
-  const caches: ({ last: number; avg: number } | undefined)[] = [];
-  const noop = () => {};
-  const screen = { busy: noop, stream: noop, endStream: noop, status: (s: Partial<StatusInfo>) => "cache" in s && caches.push(s.cache) } as unknown as Screen;
-  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, retryHint: () => undefined });
-  const reply = (model: string, usage: object) =>
-    t.onNotice({ type: "event", event: { type: "model.responded", data: { content: [], usage }, origin: { by: "model", provider: "p", model } } as unknown as LogEvent });
-  reply("a", { inputTokens: 100, cacheReadTokens: 0 });
-  reply("a", { inputTokens: 300, cacheReadTokens: 300 });
-  reply("b", { inputTokens: 200, cacheReadTokens: 100 });
-  t.reset();
-  reply("b", { inputTokens: 100, cacheReadTokens: 90 });
-  expect(caches).toEqual([
-    { last: 0, avg: 0 },
-    { last: 1, avg: 0.75 },
-    { last: 0.5, avg: 0.5 },
-    { last: 0.9, avg: 0.9 },
-  ]);
 });
 
 /** 像 jade/shell 的 bash：摘要是命令的第一行（截断），完整的命令在 details 里 */
@@ -149,7 +94,6 @@ function recording(cwd = "/", renderer?: TranscriptOptions["renderer"], eventRen
   const t = transcript({
     screen,
     cwd,
-    contextWindow: () => 100_000,
     retryHint: () => undefined,
     renderer: (tool) => renderer?.(tool) ?? own.get(tool),
     eventRenderer: (type) => eventRenderer?.(type) ?? events.get(type),
@@ -204,7 +148,7 @@ test("a renderer's call replaces the call line and shows the rest unfolded; a nu
   expect(lines.get("w2")!.text).toBe("● Todos ⎿ todos must be an array");
 });
 
-test("plugin events show through the plugin's event renderer; their usage counts whether or not they are shown", () => {
+test("plugin events show through the plugin's event renderer", () => {
   let broken = false;
   const deploy: EventRenderer = {
     event: "deployed",
@@ -217,10 +161,9 @@ test("plugin events show through the plugin's event renderer; their usage counts
   const emit = (type: string, data: unknown, id = "x/deploy") => t.onNotice({ type: "event", event: { type, data, origin: { by: "plugin", id } } } as never);
   emit("x/deploy/deployed", { env: "prod" });
   emit("jade/compact/compacted", { from: 0, upTo: 12, before: 9000, usage: { inputTokens: 900, outputTokens: 100 } }, "jade/compact");
-  // 没有渲染器的事件不显示，只统计用量；usage 里不是数字的字段不算
+  // 没有渲染器的事件不显示（用量由 jade/cost 统计）
   emit("x/deploy/billed", { usage: { inputTokens: 5, outputTokens: "lots" } });
   expect(logged).toEqual(["deployed prod", "[compacted 12 messages, ~9000 tokens before]"]);
-  expect(t.usage).toMatchObject({ inputTokens: 905, outputTokens: 100 });
   broken = true;
   emit("x/deploy/deployed", { env: "qa" });
   emit("x/deploy/deployed", { env: "qa" });
@@ -237,7 +180,6 @@ test("a plugin event rendered as user input uses the normal message layout and f
   const t = transcript({
     screen,
     cwd: "/",
-    contextWindow: () => 100_000,
     retryHint: () => undefined,
     eventRenderer: (type) => (type === "jade/steer/said" ? { plugin: "jade/steer", renderer: said } : undefined),
   });
@@ -298,7 +240,7 @@ test("a plugin's colored result line is clipped by visible characters, never ins
   const screen = { interactive: false, log: noop, amend: (_id: string, text: string) => amended.push(text), progress: noop, stream: noop, endStream: noop, busy: noop, status: noop } as unknown as Screen;
   const g = (s: string) => `\x1b[32m${s}\x1b[39m`;
   const renderer: ToolRenderer = { tool: "deploy", result: () => ({ line: "x".repeat(198) + g("hello") }) };
-  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, retryHint: () => undefined, renderer: (tool) => (tool === "deploy" ? { plugin: "x/deploy", renderer } : undefined) });
+  const t = transcript({ screen, cwd: "/", retryHint: () => undefined, renderer: (tool) => (tool === "deploy" ? { plugin: "x/deploy", renderer } : undefined) });
   const event = (type: string, data: unknown) => t.onNotice({ type: "event", event: { type, data, origin: { by: "kernel" } } as unknown as LogEvent });
   event("model.responded", { content: [{ kind: "tool_use", id: "d1", name: "deploy", input: {} }], usage: {} });
   event("tool.decided", { toolUseId: "d1", input: {}, decision: "allow", decidedBy: "policy" });
@@ -306,25 +248,11 @@ test("a plugin's colored result line is clipped by visible characters, never ins
   expect(amended.at(-1)).toContain(`${"x".repeat(198)}\x1b[32mhe…\x1b[0m`);
 });
 
-test("a sub-agent's usage comes from the jade/task/subagent event, not from the tool result", async () => {
-  const noop = () => {};
-  const screen = { interactive: false, log: noop, amend: noop, progress: noop, stream: noop, endStream: noop, busy: noop, status: noop } as unknown as Screen;
-  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, retryHint: () => undefined });
-  await t.replay(
-    [
-      { type: "tool.completed", data: { toolUseId: "t1", content: [], child: { sessionId: "child-1" } }, origin: { by: "kernel" } } as unknown as LogEvent,
-      { type: "jade/task/subagent", data: { toolUseId: "t1", usage: { inputTokens: 40, outputTokens: 4 } }, origin: { by: "plugin", id: "jade/task" } } as unknown as LogEvent,
-    ],
-    false,
-  );
-  expect(t.usage).toMatchObject({ inputTokens: 40, outputTokens: 4 });
-});
-
 test("a long user message is echoed as its first lines, the rest folded under them", () => {
   const logged: { text: string; details?: string }[] = [];
   const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
   const screen = { log: (text: string, o?: { details?: string }) => logged.push({ text: plain(text), ...(o?.details ? { details: plain(o.details) } : {}) }) } as unknown as Screen;
-  const t = transcript({ screen, cwd: "/", contextWindow: () => 100_000, retryHint: () => undefined });
+  const t = transcript({ screen, cwd: "/", retryHint: () => undefined });
   t.echo("short\nmessage");
   t.echo(Array.from({ length: 30 }, (_, i) => `line-${i}`).join("\n"));
   // 前后空不空行由界面按 kind 定

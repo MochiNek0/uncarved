@@ -28,7 +28,7 @@ export type PluginActivation = "eager" | "session" | "on-demand";
 export interface Manifest {
   id: string;
   version: string;
-  /** 兼容的插件 API 版本，只接受 ^ 范围，如 "^1" */
+  /** 兼容的插件 API 版本，只接受 ^ 范围，如 "^2" */
   api: string;
   /** 进程内插件的入口模块，相对插件目录 */
   entry?: string;
@@ -36,7 +36,11 @@ export interface Manifest {
   runtime?: { command: string; args?: string[] };
   /** 浏览器里跑的 ES 模块（相对插件目录），由 jade/webui 加载（web.md 第 6 节）；项目层插件不加载 */
   client?: string;
-  /** 浏览器页的静态元数据：声明后首屏不加载 client.js，打开对应页面时再按需加载 */
+  /**
+   * 浏览器页的静态元数据：声明后首屏不加载 client.js，打开对应页面时再按需加载。
+   * 所以只给只登记 `page` 的插件用：在首屏就要出现的插槽（composer、status、overview、view、panel、block……）里登记东西的插件
+   * 不要声明它，否则那些控件要等用户打开这一页才出现（jade/models、jade/modes 因此不声明）
+   */
   clientPages?: ClientPageManifest[];
   /**
    * 浏览器一侧（插件自己的 client、宿主界面）经 plugin/call / jade@1.call 能调用的方法，按服务列出：
@@ -104,12 +108,63 @@ export interface ToolMeta {
  */
 export type Text = string | Span | readonly Text[];
 
+/** 给用户看的错误原因：经过膜的错误（name 是 PluginError）包着插件的名字，取它的 cause（原来在 @uncarved/jade-api/frontend） */
+export function errorText(e: unknown): string {
+  const cause = e instanceof Error && e.name === "PluginError" && e.cause instanceof Error ? e.cause : e;
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
 /** Text 里的文字，去掉样式和 ANSI 颜色：只能显示纯文字的地方（聊天渠道、日志）用它 */
 export function plainText(text: Text | undefined): string {
   if (text === undefined || text === null) return "";
   if (typeof text === "string") return stripVTControlCharacters(text);
   if (Array.isArray(text)) return (text as readonly Text[]).map(plainText).join("");
   return stripVTControlCharacters(String((text as Span).text ?? ""));
+}
+
+/**
+ * 发给模型的系统提示词里的一段。`model.requested` 只记 `requestHash`，所以核心在每个会话里挂一个排在最后的
+ * `model.before` hook，把发出的系统提示词记进日志（`derived.recorded`，键 `SYSTEM_KEY`，整值是全部段落，
+ * 和上次记的不一样时才记）。它排在那次的 `model.requested` 之前；对话项、轨迹都从日志读，用 `SystemTracker` 跟着它
+ */
+export interface SystemSection {
+  /** 加这一段的插件（`origin.id`），工具加的是工具名，其余是 origin.by */
+  plugin: string;
+  /** 来自哪个文件（插件给的 `origin.source.path`） */
+  source?: string;
+  text: string;
+  trusted: boolean;
+  stable: boolean;
+}
+
+/** 日志里记系统提示词的键（核心的命名空间） */
+export const SYSTEM_KEY = "jade/core/system";
+
+/** 旧版 jade（0.9 及以前）由 jade/desktop 记的键：读旧日志时照样认 */
+const LEGACY_SYSTEM_KEYS: readonly string[] = ["jade/desktop/system"];
+
+/**
+ * 按日志顺序跟着系统提示词：`derived.recorded` 交给 recorded，紧接着的 `model.requested` 调 take 取走；
+ * 取到的带上之前那份（第一次没有）
+ */
+export class SystemTracker {
+  #last: SystemSection[] | undefined;
+  #pending: { sections: SystemSection[]; previous?: SystemSection[] } | undefined;
+
+  /** derived.recorded：是系统提示词的就记下 */
+  recorded(key: string, value: unknown): void {
+    if ((key !== SYSTEM_KEY && !LEGACY_SYSTEM_KEYS.includes(key)) || !Array.isArray(value)) return;
+    const sections = value as SystemSection[];
+    this.#pending = { sections, ...(this.#last ? { previous: this.#last } : {}) };
+    this.#last = sections;
+  }
+
+  /** model.requested：这次请求前新记的系统提示词，没有时 undefined */
+  take(): { sections: SystemSection[]; previous?: SystemSection[] } | undefined {
+    const p = this.#pending;
+    this.#pending = undefined;
+    return p;
+  }
 }
 
 /** 一段带样式的文字 */
@@ -226,6 +281,12 @@ export interface SessionControl {
   state(): State;
   /** 会话现在的阶段，和 state().phase 相同，但不拷贝整段历史；什么时候能调用同 state() */
   phase(): State["phase"];
+  /**
+   * 这个会话日志里的全部事件（从存储读，只读；恢复的会话包括恢复之前的）。给要从头重算、或迁移旧会话数据的插件用，
+   * 不用自己去读 $JADE_HOME/sessions 下的文件、依赖日志的存放格式。session() 里也能调用。
+   * 可选：旧版 jade 没有，调用前先检测
+   */
+  history?(): Promise<LogEvent[]>;
   /**
    * 订阅运行时的通知（写进日志的事件、流式增量、工具进度、停下来等人工审批的 awaiting），和前端的 Session.subscribe 相同；
    * 返回取消订阅，作用域关闭时自动取消。可以在 session() 里订阅。回调要马上返回：它在内核运行的中途被调用。
@@ -451,11 +512,29 @@ export interface Jade {
   services(): { service: string; provider: string }[];
   /**
    * 经膜调用一个插件自己提供的服务（web.md 6.3 的 `plugin/call`）。
-   * 只允许前端插件（带 `client`、非项目层）调用；只放行 `plugin` 自己提供（`provides`）且非项目层的服务，
+   * 只允许前端插件（声明了 `frontend`、非项目层）调用；只放行 `plugin` 自己提供（`provides`）且非项目层的服务，
    * `shell@1`/`approval@1`/`frontend@1`/`ui@1`/`provider@1` 不放行；方法必须在目标插件清单的
    * `exposes[service]` 白名单里，且是服务对象自身的函数属性（拒绝原型方法和 getter）
    */
   call?(plugin: string, service: string, method: string, args?: readonly unknown[]): Promise<unknown>;
+  /**
+   * 订阅一个插件自己提供的服务推送的事件（decoupling.md 4.2 的 `plugin/event`）。检查同 `call`，方法固定是
+   * `subscribe`，也要在 `exposes[service]` 里：服务的 `subscribe(fn)` 每调用一次 `fn(data)`，`listener` 收到同一个 `data`
+   * （要能 JSON 序列化才能送到浏览器）。返回取消订阅的函数；调用方的作用域关闭时也自动取消
+   */
+  subscribe?(plugin: string, service: string, listener: (data: unknown) => void): Promise<() => void>;
+  /**
+   * 读一个会话的日志，只读，不打开它（decoupling.md 4.2：jade/trace 的轨迹、jade/undo 的 diff 审阅用它读别的会话，
+   * 包括已经结束的子 Agent 会话）。`from` 给了时只要 seq 不小于它的事件（增量读）。没有这个会话时是空的。
+   * 项目层插件不能用（reject）；读得到全部会话，用的插件自己负责不把内容送到不该去的地方
+   */
+  history?(session: string, from?: number): Promise<LogEvent[]>;
+  /**
+   * 全部会话的日志：会话 ID 和版本号，日志变了版本号就变（统计全部会话的插件按它增量读，版本没变的不用再读，
+   * 变了的用 `history(session, from)` 只读新的部分）。日志存储（store@1）列不出来时是 undefined。
+   * 项目层插件不能用（reject）
+   */
+  logs?(): Promise<{ session: string; version: string }[] | undefined>;
 }
 
 /** 一个插件在这次启动里的状态（和 PluginState 一致，这里不 import 宿主） */

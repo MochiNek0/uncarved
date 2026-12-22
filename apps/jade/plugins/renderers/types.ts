@@ -1,6 +1,10 @@
 // renderers@1（jade/renderers）的服务类型；只有类型，没有运行时值。
 
 import type { Text } from "@uncarved/jade-api";
+import type { CardBlock } from "@uncarved/jade-api/web";
+
+// 卡片的块是宿主的画法（jade-api/web），renderers@1 只是产出它们的地方
+export type { CardBlock, FileChange } from "@uncarved/jade-api/web";
 
 export interface ToolRenderer {
   tool: string;
@@ -47,38 +51,6 @@ export interface EventRenderer {
   /** line 显示成一行，details 是展开后的内容，card 是桌面版卡片里的内容（同 ToolRenderer.result）；返回 undefined 时不显示 */
   render(data: unknown): { line: Text; details?: Text; card?: CardBlock[] } | undefined;
 }
-
-/** 一个改了的文件：卡片里的文件列表、桌面版"这一轮改了哪些文件" */
-export interface FileChange {
-  path: string;
-  status: "added" | "modified" | "deleted";
-  added: number;
-  removed: number;
-}
-
-/**
- * 桌面版卡片里的一块（docs/design/desktop.md 4.3）。外壳只认这几种，每种有固定的画法；
- * 不认识的 type 先问浏览器的 block 插槽，都没有再当 text 画，所以以后加种类不用改协议。路径用工作目录里的相对路径（正斜杠），其余用绝对路径
- */
-export type CardBlock =
-  /** 带样式的文字，退路 */
-  | { type: "text"; text: Text }
-  | { type: "markdown"; text: string }
-  /** 代码：高亮、行号从 startLine 开始（默认 1） */
-  | { type: "code"; lang?: string; path?: string; text: string; startLine?: number }
-  /** unified diff 的各段（"@@ … @@" 开头，不带 ---/+++ 文件头） */
-  | { type: "diff"; path: string; added: number; removed: number; patch: string }
-  /** 命令的输出，等宽显示；ANSI 颜色由 jade 这一侧去掉 */
-  | { type: "terminal"; command?: string; output: string; exitCode?: number }
-  /** ref 是缩略图的 data URL（最长边 256 px） */
-  | { type: "image"; ref: string; width?: number; height?: number; alt?: string }
-  | { type: "files"; files: FileChange[] }
-  | { type: "table"; columns: string[]; rows: Text[][] }
-  /**
-   * 用户对一组问题的回答（ask_user）：桌面版画成用户那一边的气泡，问题淡色、回答在下面；没有 answer 的是跳过了。
-   * text 是同样内容的纯文字，不认识这一种的前端画它
-   */
-  | { type: "answers"; text: string; answers: { question: string; header?: string; answer?: string }[] };
 
 export interface Renderers {
   /** 为一个工具登记显示方式，返回撤销函数。同一个工具已有登记时跳过并报告（同 Commands.register） */

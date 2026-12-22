@@ -55,13 +55,19 @@ try {
   assert.equal(jade.status, 0, jade.stderr);
   assert.doesNotMatch(jade.stderr, /failed to activate|no frontend plugin/, jade.stderr);
 
-  // Node 下发布产物必须带上 webui 页面、插件浏览器模块与 @uncarved/jade/plugins/*/types
+  // Node 下发布产物必须带上 webui 页面、插件浏览器模块、@uncarved/jade/plugins/*/types 与契约检查
   await access(path.join(repo, "apps", "jade", "plugins-dist", "webui", "ui", "web.html"));
-  for (const p of ["models", "modes", "schedule", "settings"]) {
+  for (const p of ["activity", "cost", "models", "modes", "schedule", "settings", "trace", "undo", "update"]) {
     await access(path.join(repo, "apps", "jade", "plugins-dist", p, "client.js"));
   }
   await access(path.join(repo, "apps", "jade", "plugins-dist", "models", "types.d.ts"));
   await import(pathToFileURL(path.join(repo, "apps", "jade", "plugins-dist", "models", "types.js")).href);
+  await access(path.join(repo, "apps", "jade", "dist", "contracts", "ui.d.ts"));
+  const uiContract = await import(pathToFileURL(path.join(repo, "apps", "jade", "dist", "contracts", "ui.js")).href);
+  assert.equal(typeof uiContract.default, "function");
+  await access(path.join(repo, "apps", "jade", "plugins-dist", "commands", "contract.d.ts"));
+  const cmdContract = await import(pathToFileURL(path.join(repo, "apps", "jade", "plugins-dist", "commands", "contract.js")).href);
+  assert.equal(typeof cmdContract.default, "function");
 } finally {
   await rm(tmp, { recursive: true, force: true });
   await rm(pluginDir, { recursive: true, force: true });

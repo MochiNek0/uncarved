@@ -10,6 +10,8 @@
     "build": "bun run --filter uncarved build && bun run --filter '@uncarved/*' build",
     "test": "bun test --timeout 30000",
     "smoke:node": "node scripts/smoke-node.mjs",
+    "test:out-of-tree": "node scripts/out-of-tree.mjs",
+    "api:update": "node scripts/public-api.mjs --update",
     "typecheck": "tsc -p tsconfig.json && tsc -p apps/jade/webui/tsconfig.json && tsc -p apps/desktop/tsconfig.json"
   },
   "devDependencies": {

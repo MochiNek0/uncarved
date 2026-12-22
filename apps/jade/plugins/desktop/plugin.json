@@ -1,10 +1,10 @@
 {
   "id": "jade/desktop",
   "version": "0.1.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "provides": ["frontend@1", "ui@1"],
   "requires": ["commands@1", "renderers@1"],
-  "optional": ["models@1", "modes@1", "completions@1", "keys@1", "sessions@1", "withdraw@1", "undo@1", "cost@1", "jade@1", "prompts@1"],
+  "optional": ["models@1", "completions@1", "keys@1", "sessions@1", "withdraw@1", "undo@1", "jade@1", "prompts@1"],
   "frontend": { "name": "desktop", "flag": "--desktop" }
 }

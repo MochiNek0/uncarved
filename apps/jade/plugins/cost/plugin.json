@@ -1,10 +1,12 @@
 {
   "id": "jade/cost",
   "version": "0.2.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
+  "client": "./client.js",
   "provides": ["cost@1"],
-  "optional": ["commands@1", "models@1"],
+  "exposes": {"cost@1": ["usage", "subscribe"]},
+  "optional": ["commands@1", "models@1", "jade@1"],
   "config": {
     "prices": {
       "default": {},

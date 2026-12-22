@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { MemoryTrustStore } from "uncarved";
 import { FAULT_LIMIT, PluginError, PluginHost, pluginsCommand, ServiceUnavailable, StaleContext } from "../src/index.ts";
-import { Scope, wrap } from "../src/membrane.ts";
+import { Scope, serviceHandle, wrap } from "../src/membrane.ts";
 import { info, world } from "./helpers.ts";
 
 // 一个注册表服务：别的插件往里注册回调，它负责调用；调用方关闭时撤销它注册的东西
@@ -534,4 +534,82 @@ test("wrap() copies an own __proto__ key as data instead of changing the copy's 
   expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
   expect((out as { polluted?: unknown }).polluted).toBeUndefined();
   expect(Object.keys(out)).toEqual(["__proto__", "a"]);
+});
+
+test("wrap() keeps getters live: each read asks the original object again, as its owner", () => {
+  const scope = new Scope("x");
+  let current = "s1";
+  const out = wrap({ get current() { return { id: current, run: () => current }; }, set current(v: { id: string; run(): string }) { current = v.id; } }, { plugin: "x", scope }) as { current: { id: string; run(): string } };
+  expect(out.current.id).toBe("s1");
+  current = "s2";
+  expect(out.current.id).toBe("s2");
+  expect(out.current.run()).toBe("s2");
+  out.current = { id: "s3", run: () => "" };
+  expect(current).toBe("s3");
+  // 主人关掉之后，读它的 getter 和调它的函数一样失效
+  scope.close();
+  expect(() => out.current).toThrow();
+});
+
+test("an optional service that throws while a plugin activates is withheld from that plugin, which activates without it; a required one still fails it", async () => {
+  const w = await world();
+  await w.plugin("bundled", { id: "t/broken", provides: ["x@1"] }, `export default { process(ctx) { ctx.provide("x@1", { add() { throw new Error("x is broken"); }, ok: () => 1 }); } };`);
+  const uses = `ctx.service("x@1")?.add(); globalThis.__withheld = ctx.service("x@1"); ctx.provide(%S, { hi: () => "hi" });`;
+  await w.plugin("bundled", { id: "t/soft", optional: ["x@1"], provides: ["soft@1"] }, `export default { process(ctx) { ${uses.replace("%S", '"soft@1"')} } };`);
+  await w.plugin("bundled", { id: "t/hard", requires: ["x@1"], provides: ["hard@1"] }, `export default { process(ctx) { ctx.require("x@1").add(); ctx.provide("hard@1", {}); } };`);
+  const host = await w.start();
+  try {
+    expect(info(host, "t/soft").state).toBe("active");
+    expect((globalThis as { __withheld?: unknown }).__withheld).toBeUndefined();
+    expect(w.reports.some((m) => m.includes("t/soft runs without x@1") && m.includes("x is broken"))).toBe(true);
+    expect(info(host, "t/hard")).toMatchObject({ state: "failed" });
+    // 提供者本身没被隔离，别的插件照样能用它
+    expect(info(host, "t/broken").state).toBe("active");
+  } finally {
+    await host.close();
+    delete (globalThis as { __withheld?: unknown }).__withheld;
+  }
+});
+
+test("wrap() passes a serviceHandle Proxy through untouched instead of stripping it to {}", () => {
+  const provider = { plugin: "prov", scope: new Scope("prov") };
+  const caller = { plugin: "call", scope: new Scope("call") };
+  const handle = serviceHandle<{ ping(): string }>("p@1", { ping: () => "pong" }, provider, caller, () => true);
+  const passed = wrap({ svc: handle }, caller) as { svc: { ping(): string } };
+  expect(passed.svc).toBe(handle);
+  expect(passed.svc.ping()).toBe("pong");
+  caller.scope.close();
+  provider.scope.close();
+});
+
+test("a service withheld during activation is only hidden for that activation: the plugin gets it afterwards", async () => {
+  const w = await world();
+  await w.plugin("bundled", { id: "t/flaky", provides: ["x@1"] }, `export default { process(ctx) { let n = 0; ctx.provide("x@1", { add() { if (n++ === 0) throw new Error("once"); return 2; } }); } };`);
+  await w.plugin(
+    "bundled",
+    { id: "t/later", optional: ["x@1"], provides: ["later@1"] },
+    `export default { process(ctx) { ctx.service("x@1")?.add(); ctx.provide("later@1", { get: () => ctx.service("x@1")?.add() ?? "none" }); } };`,
+  );
+  const host = await w.start();
+  try {
+    expect(info(host, "t/later").state).toBe("active");
+    expect(w.reports.some((m) => m.includes("t/later runs without x@1"))).toBe(true);
+    const later = host.service<{ get(): unknown }>("later@1")!;
+    expect(later.get()).toBe(2);
+  } finally {
+    await host.close();
+  }
+});
+
+test("an optional per-caller service factory that throws during activation is also withheld", async () => {
+  const w = await world();
+  await w.plugin("bundled", { id: "t/fac", provides: ["acme.fac@1"] }, `export default { process(ctx) { ctx.provide("acme.fac@1", () => { throw new Error("factory boom"); }); } };`);
+  await w.plugin("bundled", { id: "t/use-fac", optional: ["acme.fac@1"], provides: ["u@1"] }, `export default { process(ctx) { ctx.service("acme.fac@1"); ctx.provide("u@1", {}); } };`);
+  const host = await w.start();
+  try {
+    expect(info(host, "t/use-fac").state).toBe("active");
+    expect(w.reports.some((m) => m.includes("t/use-fac runs without acme.fac@1"))).toBe(true);
+  } finally {
+    await host.close();
+  }
 });

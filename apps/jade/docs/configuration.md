@@ -26,7 +26,7 @@
 | `JADE_SHELL` | shell | shell 工具用的 shell，默认 bash（Windows 上是 Git Bash） |
 | `JADE_BROWSER` | shell | screenshot 工具用的浏览器（Chrome / Edge / Chromium） |
 | `JADE_AUTO_UPDATE` | shell | 设为 `off` 关闭后台自动升级 |
-| `JADE_UPDATE_CHECK` | shell | 设为 `off` 不检查更新。桌面版“关于”页的手动检查不受它限制 |
+| `JADE_UPDATE_CHECK` | shell | 设为 `off` 不检查更新。桌面版“更新”页的手动检查不受它限制 |
 | `JADE_CHECKS` | shell | 设为 `off` 关闭改文件后的项目检查（`jade/checks`） |
 | `JADE_NOTIFY` | shell | 设为 `off` 关闭终端的桌面通知（iTerm2、WezTerm、Ghostty） |
 | `JADE_TITLE` | shell | 设为 `off` 不让终端标签页标题跟着 jade 的状态变 |
@@ -112,7 +112,7 @@
     schedules.json             # 定时任务
     suggest.json               # /suggest 的开关和模型（盖过 config.json）
   cache/
-    desktop-activity.json      # 桌面版空白页方块图的缓存
+    activity.json              # jade/activity 方块图的缓存（旧版叫 desktop-activity.json，可以删）
 ./.jade/                       # 项目层（随代码仓库分发）
   config.json                  # 项目层插件配置（只能设标了 project 的键）
   plugins/                     # 项目层插件（首次加载需确认）

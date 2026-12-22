@@ -1,7 +1,7 @@
 {
   "name": "@uncarved/jade-api",
-  "version": "1.15.0",
-  "description": "Types and definePlugin for writing jade plugins, and the input handling front ends share",
+  "version": "2.0.0",
+  "description": "Types, definePlugin, RPC and web slot contracts for writing jade plugins",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -15,30 +15,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./services": {
-      "bun": "./src/services.ts",
-      "types": "./dist/services.d.ts",
-      "import": "./dist/services.js"
-    },
-    "./frontend": {
-      "bun": "./src/frontend.ts",
-      "types": "./dist/frontend.d.ts",
-      "import": "./dist/frontend.js"
-    },
     "./rpc": {
       "bun": "./src/rpc.ts",
       "types": "./dist/rpc.d.ts",
       "import": "./dist/rpc.js"
-    },
-    "./diff": {
-      "bun": "./src/diff.ts",
-      "types": "./dist/diff.d.ts",
-      "import": "./dist/diff.js"
-    },
-    "./usage": {
-      "bun": "./src/usage.ts",
-      "types": "./dist/usage.d.ts",
-      "import": "./dist/usage.js"
     },
     "./web": {
       "bun": "./src/web.ts",

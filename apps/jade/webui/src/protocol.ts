@@ -1,14 +1,24 @@
 // jade --desktop 的协议里外壳用到的数据形状（docs/design/desktop.md 第 4 节）。
-// Text、卡片的块、FileChange 直接用 jade-api 的类型；Item 照 jade/desktop 的 items.ts 写一份（它不在 jade-api 里）。
+// Text、卡片的块、FileChange 直接用 jade-api 的类型；Item、SessionSummary 是协议里的形状，照 jade/desktop 写一份：
+// 界面不 import 插件（test/boundaries.test.ts），协议的形状由 PROTOCOL 管着。
 
-import type { AutoUpdateResult, Install, StatusSegment, Text, UpdateChannel, UpdateLog, UpdateStatus } from "@uncarved/jade-api";
-import type { ModelGroup, ModelOptions, ModelPrice, ModelService, PriceRule } from "../../plugins/models/types.ts";
-import type { CardBlock, FileChange } from "../../plugins/renderers/types.ts";
-import type { SessionSummary } from "../../plugins/sessions/types.ts";
-import type { JadeUpdateCheck } from "../../plugins/update/types.ts";
+import type { StatusSegment, Text, UpdateChannel } from "@uncarved/jade-api";
+import type { CardBlock, FileChange } from "@uncarved/jade-api/web";
 import type { Usage } from "uncarved";
 
-export type { AutoUpdateResult, CardBlock, FileChange, Install, JadeUpdateCheck, ModelGroup, ModelOptions, ModelPrice, ModelService, PriceRule, SessionSummary, StatusSegment, Text, UpdateChannel, UpdateLog, UpdateStatus, Usage };
+/** workspaces/list 里的一个会话（jade/sessions 的 SessionSummary） */
+export interface SessionSummary {
+  id: string;
+  cwd: string;
+  /** 标题：用户起的名字，否则模型起的，否则第一条消息的开头 */
+  title: string;
+  /** 标题是谁起的：user 是用户改的名字，model 是模型总结的；没有时是第一条消息的开头 */
+  titledBy?: "user" | "model";
+  /** 最近一次使用的时间（ISO） */
+  at: string;
+}
+
+export type { CardBlock, FileChange, StatusSegment, Text, UpdateChannel, Usage };
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
 
@@ -37,26 +47,14 @@ export interface InitializeResult {
   cwd: string;
   home: string;
   branch?: string;
-  model?: ModelInfo;
-  mode?: string;
   /** 活跃服务到提供它的插件 id 的映射（给 plugin/call 找替换了内置插件的提供者用） */
   providers?: Record<string, string>;
-  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; modes: boolean; undo?: boolean; delete?: boolean; rename?: boolean; models?: boolean; activity?: boolean; plugins?: boolean; update?: boolean; pluginCall?: boolean };
-}
-
-export interface ModelInfo {
-  kind: string;
-  model: string;
-  contextWindow?: number;
-  /** 设了的思考力度；没设时没有（用服务的默认值） */
-  effort?: string;
+  services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; undo?: boolean; delete?: boolean; rename?: boolean; models?: boolean; plugins?: boolean; pluginCall?: boolean; pluginEvents?: boolean };
 }
 
 export interface Opened {
   session: string;
   title?: string;
-  /** 这个会话用的模型（恢复的会话是它原来用的），可能和 initialize 的默认不同 */
-  model?: ModelInfo;
   messages: number;
   held?: { plugins: unknown; resolution: string };
 }
@@ -84,30 +82,5 @@ export interface InputParams {
   mask?: boolean;
 }
 
-/** 轨迹的一步（session/trace、trace 通知；jade/desktop 的 trace.ts） */
-export interface Step {
-  id: string;
-  seq: number;
-  turn: number;
-  kind: "input" | "request" | "system" | "thinking" | "text" | "tool" | "event" | "turn" | "session";
-  at: string;
-  end?: string;
-  title: string;
-  preview?: string;
-  state?: "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
-  parent?: string;
-  model?: string;
-  usage?: Usage;
-  stopReason?: string;
-  decidedBy?: string;
-  child?: string;
-}
-
-/** trace/details */
-export interface StepDetails {
-  input?: string;
-  output?: string;
-}
-
 /** 外壳支持的协议版本 */
-export const PROTOCOL = 2;
+export const PROTOCOL = 3;

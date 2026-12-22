@@ -19,7 +19,7 @@ afterEach(async () => {
 
 // 测试用的插件：把 steer@1 和 renderers@1 交给测试；hold 工具执行时说一句话
 const HELPER = {
-  "plugins/helper/plugin.json": JSON.stringify({ id: "test/helper", version: "1.0.0", api: "^1", entry: "index.mjs", requires: ["steer@1", "renderers@1"] }),
+  "plugins/helper/plugin.json": JSON.stringify({ id: "test/helper", version: "1.0.0", api: "^2", entry: "index.mjs", requires: ["steer@1", "renderers@1"] }),
   "plugins/helper/index.mjs": `export default {
   process(ctx) { globalThis.__renderers = ctx.require("renderers@1"); },
   session(ctx) {

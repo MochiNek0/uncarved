@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { cp, mkdir, readdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { Block, ModelResponse, State } from "uncarved";
-import { NO_APPROVAL_REASON, NO_APPROVER_ERROR, ServiceUnavailable, StaleContext } from "../src/index.ts";
+import { MemoryTrustStore, type Block, type ModelResponse, type State } from "uncarved";
+import { NO_APPROVAL_REASON, NO_APPROVER_ERROR, ServiceUnavailable, StaleContext, SYSTEM_KEY } from "../src/index.ts";
 import { bootTime } from "../src/session.ts";
 import { info, world } from "./helpers.ts";
 
@@ -192,6 +192,103 @@ describe("afterTurn and send", () => {
     await resumed.idle();
     expect(g.__log!.filter((x) => x.startsWith("messages "))).toEqual(["messages 0", "messages 2"]);
     await host.close();
+  });
+
+  test("history() reads the session's log, including what came before it was resumed, even from session(); a closed context rejects", async () => {
+    const { host } = await setup((w) =>
+      w.plugin("bundled", { id: "reader" }, `export default { async session(ctx) {
+        const types = (h) => h.map((e) => e.type).filter((t) => t === "input.received" || t === "turn.ended").join(",");
+        globalThis.__log.push("joined " + types(await ctx.session.history()));
+        ctx.session.afterTurn(async () => { globalThis.__log.push("after " + types(await ctx.session.history())); });
+        globalThis.__ctx = ctx;
+      } };`),
+    );
+    g.__script!.push(say("hi"));
+    const s = await host.sessions.open();
+    await s.idle();
+    await s.send(msg("go"));
+    await s.idle();
+    const old = g.__ctx as unknown as { session: { history(): Promise<unknown[]> } };
+    await host.sessions.open({ resume: s.id }).then((r) => r.idle());
+    await Bun.sleep(20);
+    expect(g.__log!.filter((x) => x.startsWith("joined ") || x.startsWith("after "))).toEqual(["joined ", "after ", "joined input.received,turn.ended", "after input.received,turn.ended"]);
+    // 离开了的会话的上下文
+    await expect(old.session.history()).rejects.toBeInstanceOf(StaleContext);
+    await host.close();
+  });
+
+  test("jade@1.history reads any session's log without opening it, also after it closed, from a seq on", async () => {
+    const { host } = await setup((w) => w.plugin("bundled", { id: "reader", requires: ["jade@1"] }, `export default { process(ctx) { globalThis.__jade = ctx.require("jade@1"); } };`));
+    g.__script!.push(say("hi"));
+    const s = await host.sessions.open();
+    await s.send(msg("go"));
+    await s.idle();
+    const id = s.id;
+    await host.sessions.close();
+    type Reader = { history(session: string, from?: number): Promise<{ seq: number; type: string }[]> };
+    const jade = (g as Record<string, unknown>).__jade as Reader;
+    const all = await jade.history(id);
+    expect(all.map((e) => e.type)).toContain("turn.ended");
+    expect(all.map((e) => e.seq)).toEqual(all.map((_, i) => i + 1));
+    const tail = await jade.history(id, 3);
+    expect(tail.map((e) => e.seq)).toEqual(all.slice(2).map((e) => e.seq));
+    expect(await jade.history("no-such-session")).toEqual([]);
+    // NaN / Infinity 视为不设 from
+    expect((await jade.history(id, Number.NaN)).length).toBe(all.length);
+    await host.close();
+  });
+
+  test("the core records the system prompt it sends in the log (SYSTEM_KEY), once per change, whichever frontend runs", async () => {
+    const { host } = await setup((w) =>
+      w.plugin("bundled", { id: "prompter", requires: ["jade@1"] }, `export default { process(ctx) { globalThis.__jade = ctx.require("jade@1"); }, session(ctx) {
+        ctx.kernel.hook({ kind: "transform", point: "context.build", fn: (req) => ({ ...req, system: [{ text: "be brief", stability: "stable", origin: { by: "plugin", id: "prompter" }, trust: "trusted" }, ...req.system] }) });
+      } };`),
+    );
+    g.__script!.push(say("one"), say("two"));
+    const s = await host.sessions.open();
+    await s.send(msg("a"));
+    await s.idle();
+    await s.send(msg("b"));
+    await s.idle();
+    const jade = (g as Record<string, unknown>).__jade as { history(session: string): Promise<{ type: string; data: { key?: string; value?: unknown } }[]> };
+    const recorded = (await jade.history(s.id)).filter((e) => e.type === "derived.recorded" && e.data.key === SYSTEM_KEY);
+    // 两次请求的系统提示词一样：只记一次，排在第一次 model.requested 之前
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]!.data.value).toEqual([expect.objectContaining({ plugin: "prompter", text: "be brief", trusted: true, stable: true })]);
+    const types = (await jade.history(s.id)).map((e) => (e.type === "derived.recorded" ? `${e.type}:${e.data.key}` : e.type));
+    expect(types.indexOf(`derived.recorded:${SYSTEM_KEY}`)).toBeLessThan(types.indexOf("model.requested"));
+    await host.close();
+  });
+
+  test("jade@1.logs lists every session's log with a version that changes when the log grows", async () => {
+    const { host } = await setup((w) => w.plugin("bundled", { id: "lister", requires: ["jade@1"] }, `export default { process(ctx) { globalThis.__jade = ctx.require("jade@1"); } };`));
+    type Lister = { logs(): Promise<{ session: string; version: string }[] | undefined> };
+    const jade = (g as Record<string, unknown>).__jade as Lister;
+    g.__script!.push(say("one"), say("two"));
+    const s = await host.sessions.open();
+    await s.send(msg("a"));
+    await s.idle();
+    const before = (await jade.logs())!.find((l) => l.session === s.id.toLowerCase());
+    expect(before).toBeDefined();
+    await s.send(msg("b"));
+    await s.idle();
+    const after = (await jade.logs())!.find((l) => l.session === s.id.toLowerCase());
+    expect(after!.version).not.toBe(before!.version);
+    await host.close();
+  });
+
+  test("jade@1.history rejects project-layer plugins", async () => {
+    const w = await world();
+    await w.plugin("project", { id: "proj-reader", optional: ["jade@1"] }, `export default { process(ctx) { globalThis.__projJade = ctx.service("jade@1"); } };`);
+    const host = await w.start({ trust: { trust: new MemoryTrustStore(), confirm: async () => true } });
+    try {
+      expect(info(host, "proj-reader")).toMatchObject({ state: "active" });
+      const jade = (g as Record<string, unknown>).__projJade as { history(session: string): Promise<unknown[]> };
+      await expect(jade.history("any")).rejects.toThrow("project plugins cannot read session logs");
+    } finally {
+      delete (g as Record<string, unknown>).__projJade;
+      await host.close();
+    }
   });
 
   test("a plugin stops the running turn", async () => {

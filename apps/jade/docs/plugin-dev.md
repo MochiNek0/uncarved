@@ -13,7 +13,7 @@ jade 自带的功能全是插件，第三方插件和它们走同一套加载流
 {
   "id": "my/clock",              // 唯一 id，习惯写成 "作者/名字"
   "version": "0.1.0",
-  "api": "^1",                   // 兼容的插件 API 主版本，只接受 ^ 范围
+  "api": "^2",                   // 兼容的插件 API 主版本，只接受 ^ 范围
   "entry": "./index.ts",         // 进程内插件的入口；进程外插件写 runtime，二选一
   "requires": ["commands@1"],    // 必需的服务：缺任何一项插件就不激活
   "config": {
@@ -68,13 +68,13 @@ export default definePlugin({
   "name": "jade-plugin-clock",
   "version": "0.1.0",
   "type": "module",
-  "dependencies": { "@uncarved/jade-api": "^1" }
+  "dependencies": { "@uncarved/jade-api": "^2" }
 }
 ```
 
-- `@uncarved/jade-api` 主要是类型和 `definePlugin`（原样返回传给它的对象，只为了让编辑器知道 `ctx` 的类型），另有几个小工具（`plainText`，子路径 `/frontend`、`/rpc`、`/web`；旧子路径 `/services`、`/diff`、`/usage` 已不推荐并在 1.x 冻结），都不依赖 jade 本身。要写进 `dependencies`，不能写进 `devDependencies`：`jade plugins add` 装依赖时不装开发依赖。
+- `@uncarved/jade-api` 主要是类型和 `definePlugin`（原样返回传给它的对象，只为了让编辑器知道 `ctx` 的类型），另有几个小工具（主入口的 `plainText`、`errorText`，子路径 `/rpc`、`/web`；旧子路径 `/services`、`/frontend`、`/diff`、`/usage` 已在 2.0 移除），都不依赖 jade 本身。要写进 `dependencies`，不能写进 `devDependencies`：`jade plugins add` 装依赖时不装开发依赖。
 - 别的插件提供的服务（`commands@1`、`prompts@1`、`approval@1`……）的类型在 `@uncarved/jade/plugins/<插件名>/types`（例如 `@uncarved/jade/plugins/commands/types`）。`ctx.require` 取 `requires` 里的服务，`ctx.service` 取 `optional` 里的，没有提供者时返回 `undefined`。
-- 若插件还提供浏览器界面（`manifest.client`），请把前端入口打成单文件 ESM 并使用 `@uncarved/jade-api/web` 的插槽类型；`ctx.call(service, method, args)` 能调用的服务方法要在 `plugin.json` 的 `exposes` 里列出来。
+- 若插件还提供浏览器界面（`manifest.client`），请把前端入口打成单文件 ESM 并使用 `@uncarved/jade-api/web` 的插槽类型；`ctx.call(service, method, args)` 能调用的服务方法要在 `plugin.json` 的 `exposes` 里列出来。只登记设置页、侧栏页的插件可以声明 `clientPages`，让 `client.js` 等打开那一页再加载；在输入框、状态栏、概览页、会话视图、右栏这些首屏插槽里登记东西的插件不要声明它，否则控件要等打开那一页才出现。
 - 不要 import `@uncarved/jade` 的运行时模块（仅限 `import type` 引入 `@uncarved/jade/plugins/*/types`）：加载运行时会引入第二份宿主。运行时要用的东西都从 `ctx` 拿。
 - 入口可以直接是 `.ts`，Node 22.18+ 和 Bun 都能加载，不用编译。在 Node 上只能用不需要转换就能去掉类型的语法（不能用 `enum`、`namespace`、参数属性），只导入类型时要写成 `import type`。
 - jade 抛给插件的错误（`PluginError`、`StaleContext`、`ServiceUnavailable`）按 `error.name` 判断，不要用 `instanceof`。
@@ -105,7 +105,7 @@ export default definePlugin({
 {
   "id": "my/shout",
   "version": "0.1.0",
-  "api": "^1",
+  "api": "^2",
   "runtime": { "command": "python", "args": ["main.py"] }
 }
 ```
@@ -167,3 +167,21 @@ jade -p "现在几点？"                  # 模型会调用 current_time
 插件之间只通过声明过的**服务**协作（`commands@1`、`ui@1`、`provider@1`……），核心不设专门的贡献点。一个服务名同一时间只有一个提供者；依赖在启动时静态算好，运行期间不变。每次跨插件调用都经过核心的"膜"：归属、超时、取消、错误隔离。插件代码出错只隔离它自己，不拖累依赖它的插件。
 
 自带插件提供的服务和它们的用法，见设计文档的[第 9 节](https://github.com/MochiNek0/uncarved/blob/main/docs/design/jade.md#9-现有功能的去向)；读一个做类似事情的自带插件（[`apps/jade/plugins/`](https://github.com/MochiNek0/uncarved/tree/main/apps/jade/plugins)）通常是最快的入门方式，例如 [`scratch`](https://github.com/MochiNek0/uncarved/blob/main/apps/jade/plugins/scratch/index.ts) 只有几十行。
+
+自带插件提供的服务的类型从 `@uncarved/jade/plugins/<name>/types` 取（只有类型，`import type`）：
+
+```ts
+import type { Commands } from "@uncarved/jade/plugins/commands/types";
+```
+
+### 代替一个自带插件
+
+用 `replaces` 换掉一个自带插件时，你的插件要提供同样的服务，而且遵守同样的约定。每个服务都有一份约定检查，自带的提供者也用它测：核心定义的约定在 `@uncarved/jade/contracts/<name>`（`ui`、`frontend`、`provider`），插件的约定在 `@uncarved/jade/plugins/<name>/contract`。检查是一个普通的异步函数，参数是服务的句柄，违反约定时抛 `AssertionError`，用什么测试框架都行。例如代替 `jade/commands` 时：
+
+```ts
+import checkCommands from "@uncarved/jade/plugins/commands/contract";
+
+await checkCommands(myCommandsService);
+```
+
+检查不联网，但会注册、撤销一些东西（以 `contract-check` 开头），有的还会改设置再改回去（例如审批模式）：在一个临时的 `JADE_HOME` 里跑。

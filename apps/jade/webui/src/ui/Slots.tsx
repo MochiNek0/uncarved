@@ -2,9 +2,10 @@
 // 隔离插件的 render/cleanup 抛错，不让一个坏插件把整个界面弄崩。
 
 import type { WebCleanup, WebContext } from "@uncarved/jade-api/web";
-import { createEffect, createRoot, createSignal, type JSX, onCleanup, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createRoot, createSignal, type JSX, onCleanup, Show, untrack } from "solid-js";
 import { Dynamic, render as solidRender } from "solid-js/web";
 import type { App } from "../app.ts";
+import type { CardBlock, FileChange } from "../protocol.ts";
 import { intlLocale, locale } from "../i18n.ts";
 import { panel } from "../panel.ts";
 import { prefs } from "../prefs.ts";
@@ -37,6 +38,78 @@ export function iconElement(name: string, opts?: { size?: number; spin?: boolean
   return el ?? document.createElement("span");
 }
 
+/** 弹出的面板会被裁掉的那一层：最近的不让内容溢出的祖先，没有就是窗口（同 Menu.tsx） */
+function clipOf(el: HTMLElement): DOMRect {
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    const o = getComputedStyle(p);
+    if (o.overflowX !== "visible" || o.overflowY !== "visible") return p.getBoundingClientRect();
+  }
+  return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+}
+
+/** WebContext.menu：宿主风格的下拉面板（和 Menu.tsx 同样的类、翻边、点外面和 Esc 收起），插件的 render 抛错时不弹出 */
+function openMenu(
+  plugin: string,
+  anchor: HTMLElement,
+  render: (el: HTMLElement, close: () => void) => WebCleanup,
+  opts: { align?: "left" | "right"; up?: boolean; class?: string; onEscape?: () => boolean; onClose?: () => void } = {},
+): () => void {
+  anchor.classList.add("menu");
+  const pop = document.createElement("div");
+  const right = opts.align === "right";
+  pop.className = ["menu-pop", right ? "right" : "", opts.up ? "up" : "", opts.class ?? ""].filter(Boolean).join(" ");
+  pop.style.visibility = "hidden";
+  anchor.append(pop);
+  let closed = false;
+  let cleanup: WebCleanup;
+  const outside = (e: MouseEvent) => {
+    if (!anchor.contains(e.target as Node)) close();
+  };
+  const esc = (e: KeyboardEvent) => {
+    if (e.key !== "Escape") return;
+    e.stopPropagation();
+    let handled = false;
+    try {
+      handled = opts.onEscape?.() === true;
+    } catch (err) {
+      console.warn(`plugin ${plugin} menu onEscape failed:`, err);
+    }
+    if (!handled) close();
+  };
+  function close() {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener("mousedown", outside);
+    document.removeEventListener("keydown", esc, true);
+    try {
+      if (typeof cleanup === "function") cleanup();
+    } catch (err) {
+      console.warn(`plugin ${plugin} menu cleanup failed:`, err);
+    }
+    pop.remove();
+    try {
+      opts.onClose?.();
+    } catch (err) {
+      console.warn(`plugin ${plugin} menu onClose failed:`, err);
+    }
+  }
+  try {
+    cleanup = render(pop, close);
+  } catch (err) {
+    close();
+    throw err;
+  }
+  if (closed) return close;
+  // 照 align 摆会被裁掉时换到另一边；量完再显示，第一帧不在错位上闪一下
+  const r = pop.getBoundingClientRect();
+  const clip = clipOf(anchor);
+  if (r.right > clip.right - 4 || r.left < clip.left + 4) pop.classList.toggle("right", !right);
+  pop.style.visibility = "";
+  document.addEventListener("mousedown", outside);
+  document.addEventListener("keydown", esc, true);
+  return close;
+}
+
 /** WebContext 带上它创建的 subscribe 的清理函数，SlotMount 卸载时一并清掉（插件忘了 unsub 也不泄漏） */
 export interface HostWebContext extends WebContext {
   disposeAll(): void;
@@ -46,7 +119,8 @@ export interface HostWebContext extends WebContext {
  * 为某个插件构造它专属的 WebContext（call 自动带上本插件 id）。
  * 给了 ws 时（右栏里某个工作区的 tab）cwd、call、send 固定在那个工作区，不跟着当前工作区变
  */
-export function createWebContext(app: App, plugin: string, ws?: string): HostWebContext {
+/** ws：固定的工作区（右栏 tab）；session：固定的会话（会话视图） */
+export function createWebContext(app: App, plugin: string, ws?: string, session?: string): HostWebContext {
   const subs = new Set<() => void>();
   const pinnedCwd = () => (ws ? app.state.workspaces[ws]?.cwd : undefined);
   const ctx: HostWebContext = {
@@ -66,24 +140,120 @@ export function createWebContext(app: App, plugin: string, ws?: string): HostWeb
       return cur ? app.state.workspaces[cur]?.cwd : undefined;
     },
     get session() {
-      return app.state.current;
+      return session ?? app.state.current;
     },
-    call: <T = unknown>(service: string, method: string, args: readonly unknown[] = [], opts?: { cwd?: string }) =>
-      app.pluginCall<T>(plugin, service, method, args, opts?.cwd ?? pinnedCwd()),
+    call: <T = unknown>(service: string, method: string, args: readonly unknown[] = [], opts?: { cwd?: string; start?: boolean }) =>
+      app.pluginCall<T>(plugin, service, method, args, opts?.cwd ?? pinnedCwd(), opts?.start !== false),
     send: (text, opts) => {
       const cwd = opts?.cwd ?? pinnedCwd();
       return app.sendIn(text, { ...opts, ...(cwd ? { cwd } : {}) });
     },
     toast: (message, level = "info") => app.toast(message, level),
-    openPage: (id) => app.showPage(id),
-    openPanel: (id) => {
+    // 设置里的页在设置窗口里打开，侧栏页占中间区域（同时收起设置窗口，免得盖住）
+    openPage: (id) => {
+      if (id !== undefined && !slots.page(id) && slots.page(id, "settings")) return app.openSettings(id);
+      if (id !== undefined) app.closeSettings();
+      app.showPage(id);
+    },
+    openSession: (id) => {
+      const open = app.state.sessions[id];
+      if (open) return void app.openSession(open.ws, id);
+      const from = session ?? app.state.current;
+      if (from) void app.watch(from, id);
+    },
+    openPanel: (id, args) => {
       const target = ws ?? app.currentWs();
-      if (!target || !slots.panel(id)) return;
-      panel.openPlugin(target, id);
+      const kind = slots.panel(id);
+      if (!target || !kind) return;
+      // 看一轮改动的 tab 跟着会话走（AppState.review），不是工作区的普通 tab
+      if (kind.turnChanges) {
+        const r = args as { session?: unknown; turn?: unknown; path?: unknown; changes?: unknown } | undefined;
+        if (typeof r?.session === "string" && typeof r.turn === "string" && typeof r.path === "string") app.openReview(r.session, r.turn, r.path, Array.isArray(r.changes) ? (r.changes as FileChange[]) : undefined);
+        return;
+      }
+      panel.openPlugin(target, id, args);
       prefs.setReviewOpen(true);
+    },
+    // 块的画法（高亮、Markdown）不在首屏的包里：用到时才加载
+    renderBlock: (el, block, opts) => {
+      const b = block as CardBlock;
+      let dispose: (() => void) | undefined;
+      let gone = false;
+      const off = () => {
+        if (gone) return;
+        gone = true;
+        subs.delete(off);
+        dispose?.();
+      };
+      subs.add(off);
+      void import("./Blocks.tsx")
+        .then(({ Blocks, Diff }) => {
+          if (gone) return;
+          dispose = solidRender(() => (b.type === "diff" ? <Diff path={b.path} added={b.added} removed={b.removed} patch={b.patch} split={opts?.split ?? false} wrap={opts?.wrap ?? false} head={opts?.head ?? true} /> : <Blocks app={app} blocks={[b]} />), el);
+        })
+        .catch((e) => console.warn(`plugin ${plugin} renderBlock failed:`, e));
+      return off;
+    },
+    ...(app.openWith
+      ? {
+          openWithDefault: (path: string) => {
+            const target = ws ?? app.currentWs();
+            return target ? app.openWith!(target, path) : Promise.reject(new Error("no workspace"));
+          },
+        }
+      : {}),
+    on: <T = unknown>(service: string, fn: (data: T | undefined) => void) => {
+      let disposed = false;
+      // 跟着上下文的工作区：固定的 ws，否则设置用的那个（当前工作区）；memo 稳住工作区字符串，别的连接变动不重订
+      const dispose = createRoot((d) => {
+        const target = createMemo(() => ws ?? app.settingsWs());
+        createEffect(() => {
+          const cur = target();
+          if (!cur) return;
+          const off = untrack(() =>
+            app.pluginSubscribe(cur, plugin, service, (data) => {
+              try {
+                fn(data as T | undefined);
+              } catch (e) {
+                console.warn(`plugin ${plugin} ${service} event listener failed:`, e);
+              }
+            }),
+          );
+          onCleanup(off);
+        });
+        return d;
+      });
+      const off = () => {
+        if (disposed) return;
+        disposed = true;
+        subs.delete(off);
+        dispose();
+      };
+      subs.add(off);
+      return off;
+    },
+    menu: (anchor, render, opts) => {
+      let off = () => {};
+      let closed = false;
+      const close = openMenu(plugin, anchor, render, {
+        ...opts,
+        onClose: () => {
+          closed = true;
+          subs.delete(off);
+          opts?.onClose?.();
+        },
+      });
+      off = close;
+      if (!closed) subs.add(off);
+      return close;
     },
     t: (key, fallback) => slots.string(locale(), key) ?? slots.string("en", key) ?? fallback ?? key,
     icon: (name, opts) => iconElement(name, opts),
+    restart: async () => {
+      const target = ws ?? app.settingsWs();
+      return target ? app.restart(target) : false;
+    },
+    restarts: app.restarts,
     disposeAll() {
       for (const d of [...subs]) d();
       subs.clear();
@@ -97,14 +267,12 @@ export function createWebContext(app: App, plugin: string, ws?: string): HostWeb
           locale();
           shownWorkspaces(app.state).map((k) => app.state.workspaces[k]?.cwd);
           app.currentWs();
-          void app.state.current;
+          const cur = app.state.current;
+          // 首次打开历史会话时先显示 loading，session/open 完成后 loading 消失，通知插件刷新该会话的模型、用量等
+          if (cur) void app.state.sessions[cur]?.loading;
           const sws = ws ?? app.settingsWs();
-          if (sws) {
-            void app.state.workspaces[sws]?.model;
-            void app.state.workspaces[sws]?.mode;
-            // 工作区断开、重启、重连也通知
-            void app.state.workspaces[sws]?.process;
-          }
+          // 工作区断开、重启、重连也通知
+          if (sws) void app.state.workspaces[sws]?.process;
           slots.version();
           if (first) {
             first = false;

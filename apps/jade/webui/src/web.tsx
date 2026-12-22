@@ -342,6 +342,7 @@ const client = inShell ? { name: "jade-desktop", version: shellVersion ?? info.v
 const app = createApp(wsSpawn, {
   storage,
   client,
+  openFile: (cwd: string, path: string) => api<void>("openFile", { cwd, path }),
   ...(inShell
     ? {
         conceal: async (hide: boolean) => {
@@ -350,6 +351,7 @@ const app = createApp(wsSpawn, {
           // 系统合成下一帧之后才真的不出现在截图里
           if (hide && prefs.hideFromCapture()) await new Promise((r) => setTimeout(r, CONCEAL_SETTLE_MS));
         },
+        restartJade: () => invoke<void>("web_restart"),
       }
     : {}),
 });
@@ -419,7 +421,6 @@ const host: Host = inShell
       panel,
       files: shellFiles,
       canConceal: true,
-      restartJade: () => invoke<void>("web_restart"),
     }
   : {
       // 浏览器拿不到文件夹的路径：先让用户输入

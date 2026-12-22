@@ -1,153 +1,21 @@
-// jade --desktop 的端到端测试：真的启动 jade，像桌面版的外壳那样经 stdin/stdout 说 JSON-RPC，模型换成按脚本回复的用户层插件。
+// jade --desktop 的端到端测试：真的启动 jade，像桌面版的外壳那样经 stdin/stdout 说 JSON-RPC，模型换成按脚本回复的用户层插件（desktop-harness.ts）。
 // 协议见 docs/design/desktop.md。
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawn } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { existsSync } from "node:fs";
+import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { createInterface } from "node:readline";
 import { PNG } from "pngjs";
+import { cleanup, desktop, opened } from "./desktop-harness.ts";
 
-const BIN = path.resolve(import.meta.dir, "../bin/jade.js");
-
-let tmp: string[] = [];
-afterEach(async () => {
-  for (const d of tmp) await rm(d, { recursive: true, force: true });
-  tmp = [];
-});
-
-// 按这个会话里已有的回复数取脚本的下一条：{ say } 回一段话（带上收到的最后一句），{ tool } 调用一个工具
-const FAKE_MODEL = `import { readFileSync } from "node:fs";
-const script = JSON.parse(readFileSync(new URL("./script.json", import.meta.url), "utf8"));
-// 子 Agent（prompt 里有 [child] 的会话）按 child.json 回复
-const childScript = JSON.parse(readFileSync(new URL("./child.json", import.meta.url), "utf8"));
-const origin = { by: "model", provider: "scripted", model: "s1" };
-const provider = {
-  id: "scripted",
-  async complete(req) {
-    const n = req.messages.filter((m) => m.role === "assistant").length;
-    const first = (req.messages[0]?.content ?? []).map((b) => b.text ?? "").join("");
-    const next = (first.includes("[child]") ? childScript : script)[n];
-    if (!next) throw new Error("script exhausted");
-    await new Promise((r) => setTimeout(r, next.delay ?? 0));
-    if (next.tool) return { model: "s1", stopReason: "tool_use", content: [{ kind: "tool_use", id: "call" + n, name: next.tool.name, input: next.tool.input, origin, trust: "trusted" }] };
-    const heard = req.messages.at(-1).content.map((b) => b.text ?? "").join("");
-    return { model: "s1", stopReason: "end", content: [{ kind: "text", text: next.say + " <" + heard + ">", origin, trust: "trusted" }], ...(next.usage ? { usage: next.usage } : {}) };
-  },
-};
-export default { process(ctx) {
-  ctx.provide("provider@1", provider);
-  // 每个会话用自己的模型：choose 给了会话时只换那个会话的（这里不管默认）
-  const picked = new Map();
-  const watchers = new Set();
-  const modelOf = (s) => (s && picked.get(s)) || "s1";
-  ctx.provide("models@1", {
-    current: (s) => ({ kind: "scripted", model: modelOf(s), via: "a script", contextWindow: 1000, vision: true }),
-    complete: provider.complete,
-    list: async () => [],
-    saved: async () => [],
-    options: async (s) => ({
-      current: modelOf(s),
-      saved: [],
-      groups: [{ name: "g", models: ["s1", "s2"].map((name) => ({ name, ...(name === modelOf(s) ? { current: true } : {}) })) }],
-    }),
-    catalog: async (s) => [{ name: "g", models: ["s1", "s2"].map((name) => ({ name, ...(name === modelOf(s) ? { current: true } : {}) })) }],
-    choose: async (group, name, s) => {
-      if (s !== undefined && s !== "ok" && !opened.has(s)) throw new Error("no open session " + s);
-      if (s) picked.set(s, name);
-      for (const fn of watchers) fn();
-    },
-    setEffort: async () => {},
-    subscribe: (fn) => (watchers.add(fn), () => watchers.delete(fn)),
-  });
-}, session(ctx) {
-  opened.add(ctx.session.id);
-  ctx.signal.addEventListener("abort", () => opened.delete(ctx.session.id), { once: true });
-} };
-const opened = new Set();`;
-
-type Step = { say: string; delay?: number; usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number } } | { tool: { name: string; input: unknown }; delay?: number };
-type Message = { jsonrpc: "2.0"; id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { code: number; message: string } };
-
-async function desktop(script: Step[], childScript: Step[] = [], config?: Record<string, unknown>, disabled: string[] = []) {
-  const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-home-")));
-  if (config) await writeFile(path.join(home, "config.json"), JSON.stringify(config));
-  // 和 jade plugins disable 写的是同一个文件（src/state.ts）
-  if (disabled.length) await writeFile(path.join(home, "plugins.json"), JSON.stringify({ disabled }));
-  const cwd = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-cwd-")));
-  tmp.push(home, cwd);
-  const dir = path.join(home, "plugins", "fake-model");
-  await mkdir(dir, { recursive: true });
-  await writeFile(
-    path.join(dir, "plugin.json"),
-    JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], exposes: { "models@1": ["options", "choose", "setEffort", "services", "saveService", "deleteService", "listService"] }, replaces: ["jade/models"] }),
-  );
-  await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
-  await writeFile(path.join(dir, "script.json"), JSON.stringify(script));
-  await writeFile(path.join(dir, "child.json"), JSON.stringify(childScript));
-
-  // bun test 自己按 UTC 跑，起的 jade 不设 TZ 时按本机时区：给它同一个时区，按天数的（activity）两边才对得上
-  const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const child = spawn(process.execPath, [BIN, "--desktop"], { cwd, env: { ...process.env, TZ, JADE_HOME: home }, stdio: ["pipe", "pipe", "pipe"] });
-  let stderr = "";
-  child.stderr.on("data", (d) => (stderr += d));
-  /** jade 发来的全部消息：回复、通知、请求 */
-  const got: Message[] = [];
-  const lines: string[] = [];
-  const waiters: { match: (m: Message) => boolean; resolve: (m: Message) => void }[] = [];
-  createInterface({ input: child.stdout }).on("line", (line) => {
-    lines.push(line);
-    const m = JSON.parse(line) as Message;
-    got.push(m);
-    for (const w of [...waiters]) {
-      if (!w.match(m)) continue;
-      waiters.splice(waiters.indexOf(w), 1);
-      w.resolve(m);
-    }
-  });
-  const exited = new Promise<number | null>((r) => child.on("exit", (code) => r(code)));
-  const write = (m: object) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`);
-  /** 等第一条符合的消息（已经到了的也算） */
-  const next = (match: (m: Message) => boolean) =>
-    new Promise<Message>((resolve) => {
-      const seen = got.find(match);
-      if (seen) return resolve(seen);
-      waiters.push({ match, resolve });
-    });
-  let nextId = 1;
-  /** 发请求，等回复：成功时返回 result，失败时返回 { error } */
-  const call = async (method: string, params: Record<string, unknown> = {}): Promise<any> => {
-    const id = nextId++;
-    write({ id, method, params });
-    const reply = await next((m) => m.id === id && m.method === undefined);
-    return reply.error ? { error: reply.error } : reply.result;
-  };
-  const notify = (method: string, params: Record<string, unknown>) => write({ method, params });
-  const notes = (method: string, session?: string) => got.filter((m) => m.method === method && m.id === undefined && (session === undefined || m.params?.session === session));
-  const items = (session: string) => {
-    const byId = new Map<string, any>();
-    for (const m of got) if ((m.method === "item/add" || m.method === "item/update") && m.params?.session === session) byId.set((m.params.item as { id: string }).id, m.params.item);
-    return [...byId.values()];
-  };
-  const turnEnded = (session: string, nth = 1) => next(() => items(session).filter((i) => i.kind === "turn").length >= nth);
-  return { home, cwd, call, notify, write, next, got, lines, notes, items, turnEnded, exited, end: () => child.stdin.end(), stderr: () => stderr };
-}
-
-/** 握手，开一个会话 */
-async function opened(d: Awaited<ReturnType<typeof desktop>>) {
-  await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
-  const { session } = await d.call("session/open");
-  return session as string;
-}
+afterEach(cleanup);
 
 describe("jade --desktop", () => {
   test("requests before initialize are refused; initialize describes this jade", async () => {
     const d = await desktop([]);
     expect(await d.call("session/list")).toEqual({ error: { code: -32002, message: "send initialize first" } });
-    const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
-    expect(info).toMatchObject({ protocol: 2, cwd: d.cwd, home: d.home, model: { kind: "scripted", model: "s1", contextWindow: 1000 }, services: { sessions: true, steer: true, withdraw: true, undo: true, rename: true, update: true } });
+    const info = await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
+    expect(info).toMatchObject({ protocol: 3, cwd: d.cwd, home: d.home, services: { sessions: true, steer: true, withdraw: true, undo: true, rename: true } });
     expect(typeof info.jade).toBe("string");
     // 仓库里运行的 dev 版不能自动安装；手动安装和启动时的自动检查经 jade/update 的 updates@1 走同一份核心服务
     const callUpdate = (method: string, args: unknown[] = []) => d.call("plugin/call", { plugin: "jade/update", service: "updates@1", method, args });
@@ -156,6 +24,13 @@ describe("jade --desktop", () => {
     expect((await callUpdate("log", [2])).result).toMatchObject({ lines: [], truncated: false, busy: false });
     expect(await callUpdate("check", ["bad"])).toMatchObject({ error: { code: 1007 } });
     expect(await callUpdate("install")).toMatchObject({ error: { code: 1007 } });
+    // 设置里的"更新"页（jade/update 的浏览器一半）：一次取全状态，改设置写进 $JADE_HOME/config.json，之后的检查用新的通道
+    expect((await callUpdate("state")).result).toMatchObject({ install: "dev", enabled: true, auto: true, channel: "stable", busy: false });
+    expect(await callUpdate("configure", ["channel", "prerelease"])).not.toHaveProperty("error");
+    expect(await callUpdate("configure", ["auto", false])).not.toHaveProperty("error");
+    expect((await callUpdate("state")).result).toMatchObject({ auto: false, channel: "prerelease" });
+    expect(JSON.parse(await readFile(path.join(d.home, "config.json"), "utf8"))["jade/update"]).toEqual({ channel: "prerelease", auto: false });
+    expect(await callUpdate("configure", ["channel", "nightly"])).toMatchObject({ error: { code: 1007 } });
     // 旧的 update/* 已从协议删掉
     expect(await d.call("update/check")).toMatchObject({ error: { code: -32601 } });
     expect(await d.call("update/install", { latest: "99.0.0" })).toMatchObject({ error: { code: -32601 } });
@@ -188,10 +63,10 @@ describe("jade --desktop", () => {
 
   test("a request sent just before stdin closes is still answered before jade exits", async () => {
     const d = await desktop([]);
-    d.write({ id: 1, method: "initialize", params: { protocol: 2 } });
+    d.write({ id: 1, method: "initialize", params: { protocol: 3 } });
     d.end();
     expect(await d.exited).toBe(0);
-    expect(d.got.find((m) => m.id === 1)).toMatchObject({ result: { protocol: 2 } });
+    expect(d.got.find((m) => m.id === 1)).toMatchObject({ result: { protocol: 3 } });
   }, 60_000);
 
   test("a message runs through: busy while it works, then the user's message, the reply and the end of the turn", async () => {
@@ -217,20 +92,50 @@ describe("jade --desktop", () => {
   }, 60_000);
 
   test("the status bar reports the session's token usage and the cost at the configured price", async () => {
-    const d = await desktop([{ say: "one", usage: { inputTokens: 100_000, outputTokens: 10_000 } }], [], {
+    const d = await desktop([{ say: "one", usage: { inputTokens: 100_000, outputTokens: 10_000 } }, { say: "two" }], [], {
       "jade/cost": { prices: { s1: { input: 10, output: 20 } } },
     });
     const s = await opened(d);
+    // 用量段是 jade/cost 的浏览器一半：数据经 cost@1.usage 取，变化经 plugin/event 推（协议不再有 usage 通知）
+    expect(await d.call("plugin/subscribe", { plugin: "jade/cost", service: "cost@1" })).toEqual({});
     await d.call("session/submit", { session: s, text: "hello" });
     await d.turnEnded(s);
     await Bun.sleep(100);
     expect(d.notes("status", s).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20", short: "$1.20", role: "cost" });
-    expect(d.notes("usage", s).at(-1)?.params).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
+    expect(d.notes("usage")).toEqual([]);
+    expect(d.notes("plugin/event").map((m) => m.params?.data as { session?: string; spent?: unknown } | undefined).find((e) => e?.session === s && e.spent)).toMatchObject({ spent: { input: 100_000, output: 10_000 }, context: 110_000, limit: 1000 });
+    const usage = (session: string) => d.call("plugin/call", { plugin: "jade/cost", service: "cost@1", method: "usage", args: [session] });
+    expect((await usage(s)).result).toMatchObject({ spent: { input: 100_000, output: 10_000 }, context: 110_000 });
+    expect((await usage("nope")).result).toBeUndefined();
+    // 每轮结束时快照记进日志的 derived，恢复的会话从它接着算
+    expect(await readFile(path.join(d.home, "sessions", `${s}.jsonl`), "utf8")).toContain('"jade/cost/meter"');
     await d.call("session/close", { session: s });
     const resumed = (await d.call("session/open", { resume: s })).session as string;
     await Bun.sleep(100);
-    expect(d.notes("usage", resumed).at(-1)?.params).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
+    expect((await usage(resumed)).result).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
+    // 分叉出来的是新的会话：没在这个进程里算过，用量从日志里第一轮记下的快照恢复
+    await d.call("session/submit", { session: s, text: "again" });
+    await d.turnEnded(s, 2);
+    const second = d.items(s).filter((i) => i.kind === "user").at(-1)!.seq as number;
+    const forked = (await d.call("session/open", { fork: { session: s, before: second } })).session as string;
+    expect(forked).not.toBe(s);
+    expect((await usage(forked)).result).toMatchObject({ spent: { input: 100_000, output: 10_000 }, context: 110_000 });
+    // 这个改动之前记的会话没有快照：从日志文件重算一次（把快照的键改个名，事件的编号不变）
+    await d.call("session/close", { session: s });
+    const file = path.join(d.home, "sessions", `${s}.jsonl`);
+    await writeFile(file, (await readFile(file, "utf8")).replaceAll('"jade/cost/meter"', '"jade/cost/meter-gone"'));
+    const old = (await d.call("session/open", { fork: { session: s, before: second } })).session as string;
+    expect(old).not.toBe(forked);
+    await usage(old);
+    await d.next(() => d.notes("plugin/event").some((m) => (m.params?.data as { session?: string } | undefined)?.session === old));
+    expect((await usage(old)).result).toMatchObject({ spent: { input: 100_000, output: 10_000 }, context: 110_000 });
     expect(d.notes("status", resumed).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20", short: "$1.20", role: "cost" });
+    // 这个进程里没开过的会话（例如重启后看一个结束了的子 Agent）：先是 undefined，从日志算好后推出来
+    const closed = "closed-elsewhere";
+    await writeFile(path.join(d.home, "sessions", `${closed}.jsonl`), (await readFile(file, "utf8")).replaceAll(s, closed));
+    expect((await usage(closed)).result).toBeUndefined();
+    await d.next(() => d.notes("plugin/event").some((m) => (m.params?.data as { session?: string } | undefined)?.session === closed));
+    expect((await usage(closed)).result).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);
@@ -256,11 +161,15 @@ describe("jade --desktop", () => {
     const changed = d.items(s).filter((i) => i.kind === "system");
     expect(changed).toHaveLength(2);
     expect(changed[1].changed).toBe(true);
-    const { steps } = await d.call("session/trace", { session: s });
+    // 轨迹归 jade/trace（trace@1，经 plugin/call）；协议里没有 session/trace、trace/details 了
+    const trace = async (method: string, ...args: unknown[]) => (await d.call("plugin/call", { plugin: "jade/trace", service: "trace@1", method, args })).result;
+    expect(await d.call("session/trace", { session: s })).toMatchObject({ error: { code: -32601 } });
+    expect(await d.call("trace/details", { session: s, id: "x" })).toMatchObject({ error: { code: -32601 } });
+    const { steps } = await trace("steps", s);
     const sys = steps.filter((x: { kind: string }) => x.kind === "system");
     expect(sys.map((x: { title: string }) => x.title)).toEqual(["System prompt", "System prompt changed"]);
     expect(sys[1].preview).toContain("+ jade/modes");
-    expect(await d.call("trace/details", { session: s, id: sys[1].id })).toMatchObject({ output: expect.stringContaining("Added:") });
+    expect(await trace("details", s, sys[1].id)).toMatchObject({ output: expect.stringContaining("Added:") });
     // 系统提示词记在日志里：关掉再恢复，对话的页和轨迹里都还在
     await d.call("session/close", { session: s });
     await d.call("session/open", { resume: s });
@@ -268,9 +177,9 @@ describe("jade --desktop", () => {
     const kept = page.items.filter((i: { kind: string }) => i.kind === "system");
     expect(kept.map((i: { id: string; changed?: true }) => [i.id, i.changed])).toEqual(changed.map((i) => [i.id, i.changed]));
     expect(page.items.map((i: { kind: string }) => i.kind).slice(0, 3)).toEqual(["user", "system", "assistant"]);
-    const again = (await d.call("session/trace", { session: s })).steps.filter((x: { kind: string }) => x.kind === "system");
+    const again = (await trace("steps", s)).steps.filter((x: { kind: string }) => x.kind === "system");
     expect(again.map((x: { title: string; preview: string }) => [x.title, x.preview])).toEqual(sys.map((x: { title: string; preview: string }) => [x.title, x.preview]));
-    expect(await d.call("trace/details", { session: s, id: again[0].id })).toMatchObject({ input: expect.stringContaining("jade/prompts") });
+    expect(await trace("details", s, again[0].id)).toMatchObject({ input: expect.stringContaining("jade/prompts") });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);
@@ -370,7 +279,7 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
-  test("the turn item carries the files the turn changed and turn/diff gives their patch, also after resuming; untracked commands are noted", async () => {
+  test("the turn item carries the files the turn changed and jade/undo's undo@1.turnDiff gives their patch, also after resuming; untracked commands are noted", async () => {
     const d = await desktop([
       { tool: { name: "write_file", input: { path: "a.txt", content: "one\ntwo\n" } } },
       { say: "written" },
@@ -386,9 +295,12 @@ describe("jade --desktop", () => {
     const a = { path: "a.txt", status: "added", added: 2, removed: 0 };
     expect(turn).toMatchObject({ reason: "end", changes: [a] });
     expect(turn.untracked).toBeUndefined();
-    expect(await d.call("turn/diff", { session: s, turn: turn.id })).toEqual({ files: [{ ...a, patch: "@@ -0,0 +1,2 @@\n+one\n+two" }] });
-    expect(await d.call("turn/diff", { session: s, turn: turn.id, path: "b.txt" })).toMatchObject({ error: { code: 1005 } });
-    expect(await d.call("turn/diff", { session: s, turn: "t9999" })).toMatchObject({ error: { code: 1005 } });
+    // 协议里没有 turn/diff 了：diff 审阅归 jade/undo
+    const turnDiff = (...args: unknown[]) => d.call("plugin/call", { plugin: "jade/undo", service: "undo@1", method: "turnDiff", args });
+    expect(await d.call("turn/diff", { session: s, turn: turn.id })).toMatchObject({ error: { code: -32601 } });
+    expect(await turnDiff(s, turn.id)).toEqual({ result: { files: [{ ...a, patch: "@@ -0,0 +1,2 @@\n+one\n+two" }] } });
+    expect(await turnDiff(s, turn.id, "b.txt")).toMatchObject({ error: { message: expect.stringContaining("did not change b.txt") } });
+    expect(await turnDiff(s, "t9999")).toMatchObject({ error: { message: expect.stringContaining("no turn t9999") } });
     // 不在 git 仓库里：命令改了什么算不出来，turn 项注明（echo 不用审批）
     await d.call("session/submit", { session: s, text: "run it" });
     await d.next(() => d.items(s).some((i) => i.kind === "turn" && i.untracked));
@@ -399,7 +311,7 @@ describe("jade --desktop", () => {
     const page = await d.call("session/items", { session: s, limit: 100 });
     const turns = page.items.filter((i: { kind: string }) => i.kind === "turn");
     expect(turns).toMatchObject([{ id: turn.id, changes: [a] }, { untracked: true }]);
-    expect(await d.call("turn/diff", { session: s, turn: turn.id, path: "a.txt" })).toEqual({ files: [{ ...a, patch: "@@ -0,0 +1,2 @@\n+one\n+two" }] });
+    expect(await turnDiff(s, turn.id, "a.txt")).toEqual({ result: { files: [{ ...a, patch: "@@ -0,0 +1,2 @@\n+one\n+two" }] } });
     // 从日志重新算的写文件卡片没有执行前的内容：diff 从 undo@1 的 written 补上，和跑的时候的一样；命令的不补
     const tools = page.items.filter((i: { kind: string }) => i.kind === "tool");
     const live = d.items(s).find((i) => i.kind === "tool" && i.name === "write_file");
@@ -447,10 +359,13 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
-  test("the permission mode and the model can be read and changed via plugin/call; changes are notified", async () => {
+  test("the permission mode and the model can be read and changed via plugin/call; changes arrive as plugin/event", async () => {
     const d = await desktop([]);
-    const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
-    expect(info).toMatchObject({ mode: "ask", services: { modes: true }, providers: { "modes@1": "jade/modes", "models@1": "test/fake-model" } });
+    const info = await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
+    expect(info).toMatchObject({ services: { pluginEvents: true }, providers: { "modes@1": "jade/modes", "models@1": "test/fake-model" } });
+    // 协议不再知道权限模式：界面的模式菜单是 jade/modes 的浏览器一半
+    expect(info.mode).toBeUndefined();
+    expect(info.services.modes).toBeUndefined();
     // 旧的 mode/*、model/* 已从协议删掉
     expect(await d.call("mode/list")).toMatchObject({ error: { code: -32601 } });
     expect(await d.call("mode/set", { mode: "auto" })).toMatchObject({ error: { code: -32601 } });
@@ -462,17 +377,26 @@ describe("jade --desktop", () => {
     const { modes, current } = (await callModes("state")).result;
     expect(current).toBe("ask");
     expect(modes.map((m: { name: string }) => m.name)).toContain("auto");
+    // 浏览器一半订阅自己服务的事件（exposes 里有 subscribe）；重复订阅只订一次
+    expect(await d.call("plugin/subscribe", { plugin: "jade/modes", service: "modes@1" })).toEqual({});
+    expect(await d.call("plugin/subscribe", { plugin: "jade/modes", service: "modes@1" })).toEqual({});
     expect(await callModes("set", ["auto"])).toEqual({});
-    expect((await d.next((m) => m.method === "mode")).params).toEqual({ mode: "auto" });
+    expect((await d.next((m) => m.method === "plugin/event")).params).toEqual({ plugin: "jade/modes", service: "modes@1", data: "auto" });
+    // 不是自己提供的服务、没在 exposes 里的不给订
+    expect(await d.call("plugin/subscribe", { plugin: "jade/modes", service: "models@1" })).toMatchObject({ error: { code: -32601 } });
+    expect(await d.call("plugin/subscribe", { plugin: "jade/desktop", service: "ui@1" })).toMatchObject({ error: { code: -32601 } });
+    // 退订之后不再收到
+    expect(await d.call("plugin/unsubscribe", { plugin: "jade/modes", service: "modes@1" })).toEqual({});
+    expect(await callModes("set", ["ask"])).toEqual({});
+    expect(d.notes("plugin/event")).toHaveLength(1);
     expect(await callModes("set", ["nope"])).toMatchObject({ error: { code: 1007 } });
     expect((await callModels("options")).result).toEqual({ current: "s1", saved: [], groups: [{ name: "g", models: [{ name: "s1", current: true }, { name: "s2" }] }] });
-    // 每个会话用自己的模型：session/open 说它用的，换一个会话的不影响另一个，带 session 的 model 通知说是哪个会话的
-    const one = (await d.call("session/open")) as { session: string; model?: { model: string } };
-    const two = (await d.call("session/open")) as { session: string; model?: { model: string } };
-    expect(one.model).toMatchObject({ model: "s1", contextWindow: 1000 });
+    // 每个会话用自己的模型，换一个会话的不影响另一个；模型只经 models@1 问（协议里没有 model 通知，session/open 也不带）
+    const one = (await d.call("session/open")) as { session: string };
+    const two = (await d.call("session/open")) as { session: string };
+    expect(one).not.toHaveProperty("model");
     expect(await callModels("choose", ["g", "s2", one.session])).toEqual({});
-    expect((await d.next((m) => m.method === "model" && m.params?.session === one.session)).params).toMatchObject({ model: { model: "s2" } });
-    expect((await d.next((m) => m.method === "model" && m.params?.session === two.session)).params).toMatchObject({ model: { model: "s1" } });
+    expect(d.notes("model")).toEqual([]);
     expect((await callModels("options", [one.session])).result).toMatchObject({ current: "s2", groups: [{ models: [{ name: "s1" }, { name: "s2", current: true }] }] });
     expect((await callModels("options", [two.session])).result).toMatchObject({ current: "s1" });
     expect(await callModels("choose", ["g", "s2", "nope"])).toMatchObject({ error: { code: 1007 } });
@@ -575,7 +499,7 @@ describe("jade --desktop", () => {
     expect(await d.exited).toBe(0);
   }, 60_000);
 
-  test("activity counts human messages, finished turns, changed files and cost per day across sessions, not a sub-agent's", async () => {
+  test("jade/activity (activity@1.summary) counts human messages, finished turns, changed files and cost per day across sessions, not a sub-agent's", async () => {
     const d = await desktop([{ say: "one" }, { say: "two" }], [], { "jade/cost": { prices: { s1: { input: 10, output: 20 } } } });
     // 子 Agent 的会话（session.started 带 parent）和别的种类的输入不算
     const sessions = path.join(d.home, "sessions");
@@ -620,7 +544,10 @@ describe("jade --desktop", () => {
       return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
     };
     const old = day(at);
-    const result = await d.call("activity");
+    const summary = async () => (await d.call("plugin/call", { plugin: "jade/activity", service: "activity@1", method: "summary" })).result;
+    // 协议里没有 activity 方法了：方块图归 jade/activity
+    expect(await d.call("activity")).toMatchObject({ error: { code: -32601 } });
+    const result = await summary();
     expect(result.messages).toEqual({ [old]: 6 });
     expect(result.turns).toEqual({ [old]: 2 });
     expect(result.interrupted).toEqual({ [old]: 2 });
@@ -632,21 +559,34 @@ describe("jade --desktop", () => {
     await d.call("session/submit", { session: s, text: "again" });
     await d.turnEnded(s, 2);
     const today = day(new Date().toISOString());
-    const again = await d.call("activity");
+    const again = await summary();
     expect(again.messages).toEqual({ [old]: 6, [today]: 2 });
     expect(again.turns).toEqual({ [old]: 2, [today]: 2 });
-    // 结果按文件记在缓存里；用量按（半小时, 模型）合计，不是一条请求一条
-    const cached = JSON.parse(await readFile(path.join(d.home, "cache", "desktop-activity.json"), "utf8"));
-    expect(cached.logs["old.jsonl"].usage).toHaveLength(2);
-    expect(cached.logs["child.jsonl"].usage).toEqual([]);
+    // 结果按会话记在缓存里；用量按（半小时, 模型）合计，不是一条请求一条
+    const cached = JSON.parse(await readFile(path.join(d.home, "cache", "activity.json"), "utf8"));
+    expect(cached.logs["old"].usage).toHaveLength(2);
+    expect(cached.logs["child"]).toMatchObject({ child: true, usage: [] });
+    // 日志接着写：从上次数到的地方接着数（核心的 history(session, from)），截断后的续写把中断改成完成的一轮
+    const next = (seq: number, type: string, data: unknown, origin: unknown = { by: "runtime" }) => JSON.stringify({ v: 1, id: `n${seq}`, seq, at, type, data, origin });
+    await writeFile(
+      path.join(sessions, "grow.jsonl"),
+      [next(1, "session.started", { plugins: [] }), next(2, "input.received", { kind: "message", content: [text("user")] }), next(3, "turn.ended", { reason: "max_tokens" })].join("\n") + "\n",
+    );
+    expect((await summary()).interrupted).toEqual({ [old]: 3 });
+    await appendFile(path.join(sessions, "grow.jsonl"), [next(4, "input.received", { kind: "message", content: [text("plugin")] }), next(5, "turn.ended", { reason: "end" })].join("\n") + "\n");
+    const grown = await summary();
+    expect(grown.interrupted).toEqual({ [old]: 2 });
+    expect(grown.turns).toEqual({ [old]: 3, [today]: 2 });
+    expect(JSON.parse(await readFile(path.join(d.home, "cache", "activity.json"), "utf8")).logs["grow"].last).toBe(5);
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);
 
   test("settings@1 via plugin/call gives every plugin's state and changes registered settings; old plugins/* methods are removed", async () => {
     const d = await desktop([]);
-    const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
-    expect(info.services).toMatchObject({ activity: true, plugins: true });
+    const info = await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
+    expect(info.services).toMatchObject({ plugins: true });
+    expect(info.services).not.toHaveProperty("activity");
     // 旧的 plugins/* 已从协议删掉
     expect(await d.call("plugins/list")).toMatchObject({ error: { code: -32601 } });
     expect(await d.call("plugins/set", { plugin: "jade/suggest", key: "enabled", value: true })).toMatchObject({ error: { code: -32601 } });
@@ -681,7 +621,7 @@ describe("jade --desktop", () => {
 
   test("plugin/call invokes a plugin's own service through the membrane (schedule@1), and refuses other plugins' or core services", async () => {
     const d = await desktop([]);
-    const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
+    const info = await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
     expect(info.services.pluginCall).toBe(true);
     expect(info.services.schedule).toBeUndefined();
     // 旧的 schedule/* 已从协议删掉
@@ -787,7 +727,7 @@ describe("jade --desktop with one bundled plugin disabled", () => {
     const one = async (id: string) => {
       const d = await desktop([{ say: "hi" }], [], undefined, [id]);
       try {
-        const info = await d.call("initialize", { protocol: 2, client: { name: "test", version: "0" } });
+        const info = await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
         if (info?.error) throw new Error(`initialize: ${info.error.message}`);
         // 前端只经 initialize 报告的提供者调用别的插件：关掉的不能还被报告出来
         if (Object.values(info.providers ?? {}).includes(id)) throw new Error(`initialize still reports ${id} as a provider`);

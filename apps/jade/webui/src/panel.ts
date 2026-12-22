@@ -17,7 +17,7 @@ export type Tab = { id: string; ws: string } & (
   | { kind: "files" }
   | { kind: "file"; path: string; pinned: boolean; line?: number; jump?: number }
   | { kind: "term"; shell: string; label: string; dir?: string; exited?: boolean; termId?: string }
-  | { kind: "plugin"; panelId: string }
+  | { kind: "plugin"; panelId: string; args?: unknown }
 );
 
 /** Tauri 一侧给右栏的（src-tauri/src/panel.rs）；测试里没有 */
@@ -242,11 +242,19 @@ export const panel = createRoot(() => {
       if (had) activate(ws, had.id);
       else add({ id: `t${++next}`, ws, kind: "files" });
     },
-    /** 插件注册的右栏 tab（web.md 6.2）：每个工作区、每种 panelId 一个，已经开着就切过去 */
-    openPlugin(ws: string, panelId: string) {
+    /** 插件注册的右栏 tab（web.md 6.2）：每个工作区、每种 panelId 一个，已经开着就切过去；args 给了时换成新的（tab 重新挂载） */
+    openPlugin(ws: string, panelId: string, args?: unknown) {
       const had = st.tabs.find((t) => t.ws === ws && t.kind === "plugin" && t.panelId === panelId);
-      if (had) activate(ws, had.id);
-      else add({ id: `t${++next}`, ws, kind: "plugin", panelId });
+      if (had) {
+        if (args !== undefined)
+          set(
+            produce((s) => {
+              const t = s.tabs.find((x) => x.id === had.id);
+              if (t?.kind === "plugin") t.args = args;
+            }),
+          );
+        activate(ws, had.id);
+      } else add({ id: `t${++next}`, ws, kind: "plugin", panelId, ...(args !== undefined ? { args } : {}) });
     },
     /**
      * 预览一个文件：同一个文件只开一个 tab。不固定（pin 为 false）时换掉这个工作区没固定的那个预览 tab，在原来的位置；

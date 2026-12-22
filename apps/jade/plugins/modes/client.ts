@@ -1,5 +1,6 @@
 // jade/modes 的浏览器一半（docs/design/web.md 第 6、9 节）：
-// 经 web.page 登记设置里的"权限"页，经 ctx.call("modes@1", …) 读写当前权限模式。
+// 经 web.page 登记设置里的"权限"页，经 web.composer 登记输入框下面的权限模式菜单（原来写在界面里，decoupling.md 4.2），
+// 经 ctx.call("modes@1", …) 读写当前权限模式，经 ctx.on("modes@1") 跟着别处的切换（/mode、Shift+Tab）。
 // 停用 jade/modes 时这一页自然不存在。
 
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
@@ -9,6 +10,7 @@ const EN = {
   permissionMode: "Permission mode",
   permissionModeHint: "What jade may do without asking. The same choice is under the message box.",
   noModes: "This jade has no permission modes.",
+  mode: "mode",
   loading: "Loading",
   retry: "Retry",
 };
@@ -18,6 +20,7 @@ const ZH: typeof EN = {
   permissionMode: "权限模式",
   permissionModeHint: "jade 不用问就能做哪些事。输入框下面也能选。",
   noModes: "这个 jade 没有权限模式。",
+  mode: "模式",
   loading: "加载中",
   retry: "重试",
 };
@@ -76,14 +79,14 @@ function renderPermissionsPage(root: HTMLElement, ctx: WebContext): () => void {
   const pick = async (name: string) => {
     if (busy || data?.current === name) return;
     busy = true;
-    ++loadSeq;
+    const mine = ++loadSeq;
     try {
       await ctx.call("modes@1", "set", [name]);
-      if (disposed) return;
+      if (disposed || mine !== loadSeq) return;
       if (data) data = { ...data, current: name };
       draw();
     } catch (e) {
-      if (!disposed) ctx.toast(errMsg(e), "error");
+      if (!disposed && mine === loadSeq) ctx.toast(errMsg(e), "error");
     } finally {
       busy = false;
     }
@@ -151,12 +154,110 @@ function renderPermissionsPage(root: HTMLElement, ctx: WebContext): () => void {
     void load();
   });
 
+  // 别处换了模式（输入框下面的菜单、/mode、Shift+Tab）
+  const offEvents = ctx.on("modes@1", () => {
+    if (!disposed && !busy) void load();
+  });
+
   draw();
   void load();
 
   return () => {
     disposed = true;
     unsub();
+    offEvents();
+  };
+}
+
+/** 输入框下面的权限模式菜单：整个进程（工作区）一个；没有模式时不显示 */
+function renderModeMenu(root: HTMLElement, ctx: WebContext): () => void {
+  root.classList.add("mode-menu");
+  let data: ModesState | undefined;
+  let disposed = false;
+  let seq = 0;
+  let close: (() => void) | undefined;
+
+  const button = h("button", { className: "menu-button" });
+  button.addEventListener("click", () => {
+    if (close) return close();
+    if (!data) return;
+    close = ctx.menu(
+      root,
+      (el, done) => {
+        const list = h("div", { className: "menu-list modes" });
+        for (const md of data?.modes ?? []) {
+          const on = md.name === data?.current;
+          const item = h(
+            "button",
+            { className: `menu-item ${on ? "on" : ""}` },
+            h("span", { className: "check" }, on ? ctx.icon("done") : undefined),
+            h("span", { className: "menu-text" }, h("span", { text: md.name }), h("span", { className: "hint", text: md.description })),
+          );
+          item.addEventListener("click", () => {
+            done();
+            void pick(md.name);
+          });
+          list.append(item);
+        }
+        el.append(list);
+      },
+      { up: true, onClose: () => (close = undefined) },
+    );
+  });
+  root.append(button);
+
+  const draw = () => {
+    const m = msg(ctx.locale);
+    root.style.display = data?.modes.length ? "" : "none";
+    button.title = m.permissionMode;
+    button.replaceChildren(ctx.icon("mode"), " ", h("span", { className: "label", text: data?.current ?? m.mode }), " ", ctx.icon("menu", { size: 13 }));
+  };
+
+  const load = () => {
+    const mine = ++seq;
+    ctx
+      .call<ModesState>("modes@1", "state")
+      .then((s) => {
+        if (disposed || mine !== seq) return;
+        data = s;
+        draw();
+      })
+      .catch(() => {
+        if (disposed || mine !== seq) return;
+        data = undefined;
+        draw();
+      });
+  };
+
+  const pick = async (name: string) => {
+    if (data?.current === name) return;
+    const mine = ++seq;
+    try {
+      await ctx.call("modes@1", "set", [name]);
+      if (disposed || mine !== seq) return;
+      if (data) data = { ...data, current: name };
+      draw();
+    } catch (e) {
+      if (!disposed && mine === seq) ctx.toast(errMsg(e), "error");
+    }
+  };
+
+  // 换了工作区、工作区的 jade 重启：重新取；别处换了模式：事件带着新的模式名
+  const offCtx = ctx.subscribe(load);
+  const offEvents = ctx.on<string>("modes@1", (mode) => {
+    if (typeof mode === "string" && data) {
+      ++seq;
+      data = { ...data, current: mode };
+      draw();
+    } else load();
+  });
+  draw();
+  load();
+  return () => {
+    disposed = true;
+    offCtx();
+    offEvents();
+    close?.();
   };
 }
 
@@ -169,5 +270,13 @@ export default function (web: WebAPI) {
     title: (loc) => msg(loc).title,
     commands: ["mode"],
     render: renderPermissionsPage,
+  });
+  web.composer({
+    id: "mode",
+    title: (loc) => msg(loc).permissionMode,
+    align: "left",
+    order: 0,
+    when: (ctx) => ctx.cwd !== undefined,
+    render: renderModeMenu,
   });
 }

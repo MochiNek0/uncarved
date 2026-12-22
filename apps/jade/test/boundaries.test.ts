@@ -8,6 +8,9 @@ import { API_VERSION } from "../src/index.ts";
 
 const transpiler = new Bun.Transpiler({ loader: "ts" });
 
+/** @uncarved/jade 里插件能用的只有这个：别家插件的 types（package.json 的 exports） */
+const PUBLIC_TYPES = /^@uncarved\/jade\/plugins\/[a-z0-9-]+\/types$/;
+
 test("bundled plugins import nothing from the core", async () => {
   const root = path.resolve(import.meta.dir, "../plugins");
   const bad: string[] = [];
@@ -16,6 +19,8 @@ test("bundled plugins import nothing from the core", async () => {
     const file = path.join(e.parentPath, e.name);
     const src = await readFile(file, "utf8");
     for (const m of src.matchAll(/(?:from|import\()\s*(["'])((?:\.\.\/)+(?:src|dist)\/[^"']*|@uncarved\/jade(?:\/[^"']*)?)\1/g)) {
+      // 第三方插件拿别家服务类型的公开出口（type-only，下面的 scanImports 查运行时 import）：树外验收的插件就这样写
+      if (PUBLIC_TYPES.test(m[2]!)) continue;
       bad.push(`${path.relative(root, file)}: ${m[2]}`);
     }
     for (const imp of transpiler.scanImports(src)) {
@@ -90,7 +95,7 @@ test("bundled plugins and webui do not import deprecated @uncarved/jade-api subp
   for (const e of await readdir(pluginsRoot, { recursive: true, withFileTypes: true })) {
     if (!e.isFile() || !e.name.endsWith(".ts")) continue;
     const file = path.join(e.parentPath, e.name);
-    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*(["'])(@uncarved\/jade-api\/(?:services|usage|diff))\1/g)) {
+    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*(["'])(@uncarved\/jade-api\/(?:services|usage|diff|frontend))\1/g)) {
       bad.push(`plugins/${path.relative(pluginsRoot, file)}: ${m[2]}`);
     }
   }
@@ -99,6 +104,33 @@ test("bundled plugins and webui do not import deprecated @uncarved/jade-api subp
     const file = path.join(e.parentPath, e.name);
     for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*(["'])(@uncarved\/jade-api\/(?:services|usage|diff|frontend))\1/g)) {
       bad.push(`webui/src/${path.relative(webuiRoot, file)}: ${m[2]}`);
+    }
+  }
+  expect(bad).toEqual([]);
+});
+
+test("the core imports nothing from bundled plugins", async () => {
+  const root = path.resolve(import.meta.dir, "../src");
+  const bad: string[] = [];
+  for (const e of await readdir(root, { recursive: true, withFileTypes: true })) {
+    if (!e.isFile() || !e.name.endsWith(".ts")) continue;
+    const file = path.join(e.parentPath, e.name);
+    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*(["'])((?:\.\.\/)+plugins\/[^"']*)\1/g)) {
+      bad.push(`src/${path.relative(root, file)}: ${m[2]}`);
+    }
+  }
+  expect(bad).toEqual([]);
+});
+
+// 界面只负责画，不知道有哪些功能（decoupling.md 4.2）：连插件的类型也不 import，协议里的形状自己写一份
+test("the web interface imports nothing from bundled plugins", async () => {
+  const root = path.resolve(import.meta.dir, "../webui/src");
+  const bad: string[] = [];
+  for (const e of await readdir(root, { recursive: true, withFileTypes: true })) {
+    if (!e.isFile() || !/\.tsx?$/.test(e.name)) continue;
+    const file = path.join(e.parentPath, e.name);
+    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*(["'])((?:\.\.\/)+plugins\/[^"']*|@uncarved\/jade\/plugins\/[^"']*)\1/g)) {
+      bad.push(`webui/src/${path.relative(root, file).replaceAll("\\", "/")}: ${m[2]}`);
     }
   }
   expect(bad).toEqual([]);

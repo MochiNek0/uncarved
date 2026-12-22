@@ -142,7 +142,7 @@ async function setup(env: string = ENV_A, keep: string[] = [], config?: object) 
   const plugin = async (name: string, manifest: object, code: string) => {
     const dir = path.join(home, "plugins", name);
     await mkdir(dir, { recursive: true });
-    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ version: "1.0.0", api: "^1", entry: "index.mjs", ...manifest }));
+    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ version: "1.0.0", api: "^2", entry: "index.mjs", ...manifest }));
     await writeFile(path.join(dir, "index.mjs"), code);
   };
   await plugin("fake-ui", { id: "test/fake-ui", provides: ["ui@1"] }, FAKE_UI);
@@ -1078,6 +1078,11 @@ describe("each session uses its own model", () => {
       // 它的服务删掉了：说清楚，不悄悄换成默认的
       await writeFile(path.join(home, "models.json"), JSON.stringify({ services: [SERVICES.services[0]] }));
       expect(models.current(resumed.id)).toBeUndefined();
+      // 前端的选择器据此提示"模型不在了"，不显示默认的
+      const opts = await models.options!(resumed.id);
+      expect(opts.current).toBeUndefined();
+      expect(opts.missing).toBe("m2");
+      expect((await models.options!()).missing).toBeUndefined();
       const before = sent().length;
       await expect(resumed.send(hi)).rejects.toThrow("this session uses m2 (openai-compat · b.example), which is no longer saved");
       expect(sent().length).toBe(before);

@@ -5,7 +5,7 @@ import type { PluginLayer } from "@uncarved/jade-api";
 export * from "@uncarved/jade-api";
 
 /** 插件 API 的版本，插件在 plugin.json 的 api 字段里用 ^ 范围声明。和 @uncarved/jade-api 的版本一致 */
-export const API_VERSION = "1.15.0";
+export const API_VERSION = "2.0.0";
 
 /** 来源层级，后面的层级更高（3.3） */
 export const LAYERS: readonly PluginLayer[] = ["bundled", "user", "project"];
@@ -15,10 +15,13 @@ export const LAYERS: readonly PluginLayer[] = ["bundled", "user", "project"];
 /** 插件代码抛出的错误，标明归属 */
 export class PluginError extends Error {
   readonly plugin: string;
+  /** 出错的地方，例如 "renderers@1.tool"（服务方法）、"process"、"tool read_file" */
+  readonly where: string;
   constructor(plugin: string, where: string, cause: unknown) {
     super(`plugin ${plugin} (${where}): ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
     this.name = "PluginError";
     this.plugin = plugin;
+    this.where = where;
   }
 }
 

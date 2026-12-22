@@ -105,8 +105,8 @@ export function cleanName(title: string): string {
   return one.length > NAME_CHARS ? `${one.slice(0, NAME_CHARS - 1)}…` : one;
 }
 
-/** 最近打开的会话的输入框（/rewind 把消息放回去）；前端没有输入框时为 undefined */
-let input: Draft | undefined;
+/** 打开着的顶层会话 → 输入框（/rewind 把消息放回去）；前端没有输入框时不记录 */
+const inputs = new Map<string, Draft>();
 
 /** 标题变了的通知（sessions@1.subscribe） */
 const watchers = new Set<(id: string) => void>();
@@ -164,12 +164,21 @@ export default definePlugin({
       }
       await appendName(file, id, "user", name);
     };
-    const subscribe = (fn: (id: string) => void) => {
-      watchers.add(fn);
-      return () => void watchers.delete(fn);
-    };
-    ctx.provide("sessions@1", { list, all, rename, subscribe } satisfies SessionIndex);
-    const commands = ctx.require<Commands>("commands@1");
+    ctx.provide("sessions@1", (caller) => ({
+      list,
+      all,
+      rename,
+      subscribe(fn) {
+        watchers.add(fn);
+        const off = () => void watchers.delete(fn);
+        caller.onDispose(off);
+        return off;
+      },
+    }) satisfies SessionIndex);
+    ctx.signal.addEventListener("abort", () => watchers.clear(), { once: true });
+    // 命令是可选的：没有 commands@1（或者它出了错）时会话索引照样提供（桌面版侧栏、jade --continue），只是没有 /clear、/resume 这些命令
+    const commands = ctx.service<Commands>("commands@1");
+    if (!commands) return;
 
     commands.register({
       name: "rename",
@@ -258,10 +267,11 @@ export default definePlugin({
         const to = recent.find((m) => String(m.seq) === picked);
         if (!to) return;
         // 原会话不动：复制出它在这条消息之前的部分，作为新会话打开。前端在会话换掉之后重新显示它的对话
-        await c.sessions.open({ fork: { session: s.id, before: to.seq } });
+        const next = await c.sessions.open({ fork: { session: s.id, before: to.seq } });
         // 那条消息放回输入框，改一改再发
-        input?.set(to.text);
-        return `Rewound to before that message${input ? "; it is back in the input" : ""}. Files were not changed; to restore them, run /undo in the session before rewinding: jade --resume ${s.id}`;
+        const draft = inputs.get(next.id);
+        draft?.set(to.text);
+        return `Rewound to before that message${draft ? "; it is back in the input" : ""}. Files were not changed; to restore them, run /undo in the session before rewinding: jade --resume ${s.id}`;
       },
     });
 
@@ -285,7 +295,14 @@ export default definePlugin({
   session(ctx) {
     // 子会话（子 Agent）不进 /resume 的列表，也没有输入框
     if (ctx.session.parent) return;
-    input = ctx.input;
+    if (ctx.input) {
+      const id = ctx.session.id;
+      const draft = ctx.input;
+      inputs.set(id, draft);
+      ctx.signal.addEventListener("abort", () => {
+        if (inputs.get(id) === draft) inputs.delete(id);
+      }, { once: true });
+    }
     const file = path.join(ctx.home, "state", "sessions.jsonl");
     let indexed = false;
     ctx.kernel.hook({

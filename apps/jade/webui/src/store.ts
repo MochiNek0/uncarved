@@ -1,13 +1,10 @@
 // 外壳的状态：普通的对象，加上把 jade 的通知落进去的函数（desktop.md 第 6 节）。
 // 这些函数直接改传进来的对象，界面用 Solid 的 produce 调它们；测试直接拿普通对象测，不用窗口。
 
-import type { ActivityData } from "./activity.ts";
-import type { AskParams, CardBlock, FileChange, InitializeResult, InputParams, Item, ModelInfo, SelectParams, SessionSummary, StatusSegment, Step, StepDetails, Text } from "./protocol.ts";
+import type { AskParams, CardBlock, FileChange, InitializeResult, InputParams, Item, SelectParams, SessionSummary, StatusSegment, Text } from "./protocol.ts";
 
 /** 一个会话最多留这么多项，更早的丢掉，往上翻时再用 session/items 取（desktop.md 第 9 节） */
 export const MAX_ITEMS = 500;
-/** 轨迹最多留这么多步（同 jade 的 session/trace 一次给的），更早的丢掉 */
-export const MAX_STEPS = 5000;
 
 export interface SessionState {
   id: string;
@@ -33,15 +30,6 @@ export interface SessionState {
   commandProgress?: Text;
   /** 状态栏：插件 → 它的一段 */
   status: Record<string, StatusSegment>;
-  /** 状态栏的用量（usage 通知）：上下文、输出速度、缓存命中率、累计输入输出 */
-  usage: UsageInfo;
-  /** 这个会话用的模型（session/open 的 model，之后跟着带 session 的 model 通知）；没有时看工作区的默认 */
-  model?: ModelInfo;
-  /**
-   * 这个会话记着的模型已经不在保存的模型里了（jade 发来带 session、不带 model 的 model 通知，或者 session/open 没给 model）：
-   * 它的请求会失败，界面显示"模型不在了"，不拿工作区的默认顶替
-   */
-  modelMissing?: boolean;
   /** 输入框上方：插件 → 它的一块 */
   panels: Record<string, Text>;
   /** 有对话框在等回答 */
@@ -53,49 +41,8 @@ export interface SessionState {
   details: Record<string, { details?: Text; card?: CardBlock[] }>;
   /** 子 Agent 的对话（session/watch，只读）：从哪个会话打开的 */
   watch?: { parent: string };
-  /** 看的是对话还是轨迹 */
-  view?: "chat" | "trace";
-  /** 轨迹：第一次切过去时取（session/trace），之后跟着 trace 通知 */
-  trace?: TraceState;
-}
-
-/** usage 通知（jade/desktop 的 usage.ts）：没带的部分不变 */
-export interface UsageInfo {
-  /** 最近一次回复的输入加输出 */
-  context?: number;
-  /** token/s；live 是还在输出、按字数估的 */
-  speed?: { tps: number; live?: true };
-  /** 缓存命中率 0–1：这一次的、本会话当前模型累计的 */
-  cache?: { last: number; avg: number };
-  /** 本会话累计的输入和输出（含插件请求、子 Agent 和压缩） */
-  spent?: { input: number; output: number };
-}
-
-export interface TraceState {
-  steps: Step[];
-  /** 更早的步骤没取（太长的会话只给最近的） */
-  more: boolean;
-  /** 选中的一步，和取来的展开内容 */
-  selected?: string;
-  details: Record<string, StepDetails | { error: string }>;
-}
-
-/** 轨迹的几步到了：已有的换掉，新的按 seq 放进去 */
-export function putSteps(t: TraceState, steps: Step[]): void {
-  for (const step of steps) {
-    const at = t.steps.findIndex((x) => x.id === step.id);
-    if (at !== -1) {
-      t.steps[at] = step;
-      continue;
-    }
-    let i = t.steps.length;
-    while (i > 0 && t.steps[i - 1]!.seq > step.seq) i--;
-    t.steps.splice(i, 0, step);
-  }
-  if (t.steps.length > MAX_STEPS) {
-    t.steps.splice(0, t.steps.length - MAX_STEPS);
-    t.more = true;
-  }
+  /** 看的是对话（"chat"，默认）还是插件的会话视图（会话视图插槽的 id，例如 jade/trace 的 "trace"） */
+  view?: string;
 }
 
 /**
@@ -159,19 +106,16 @@ export interface WorkspaceState {
   info?: InitializeResult;
   /** 起不来、退出了：给用户看的原因 */
   failure?: string;
-  model?: ModelInfo;
-  mode?: string;
   /** 会话索引里这个目录的会话，最近的在前 */
   sessions: SessionSummary[];
   /** 索引里还有更早的 */
   more: boolean;
   /** 用户加的文件夹（只从索引来的是 false） */
   pinned: boolean;
-  /** 握手后取的：命令（"/" 的列表）、补全的触发字符、插件的键、权限模式 */
+  /** 握手后取的：命令（"/" 的列表）、补全的触发字符、插件的键 */
   commands?: CommandInfo[];
   completions?: CompletionInfo[];
   keys?: string[];
-  modes?: { name: string; description: string }[];
 }
 
 export interface CommandInfo {
@@ -188,23 +132,13 @@ export interface CompletionInfo {
   hint?: string;
 }
 
-/** diff 审阅里一个文件的 diff（turn/diff 取来的） */
-export interface ReviewFile {
-  loading?: true;
-  patch?: string;
-  binary?: true;
-  tooLarge?: true;
-  error?: string;
-}
-
-/** 右侧的 diff 审阅（desktop.md 5.5）：一个会话的一轮，选中的文件，取过的文件 */
+/** 右侧的 diff 审阅（desktop.md 5.5）：一个会话的一轮、选中的文件；diff 由声明了 turnChanges 的插件 tab（jade/undo）取、画 */
 export interface Review {
   session: string;
   turn: string;
   /** 这一轮改了的文件（打开时从 turn 项抄来：那一项之后可能被挤出对话） */
   changes: FileChange[];
   path: string;
-  files: Record<string, ReviewFile>;
 }
 
 export interface AppState {
@@ -230,8 +164,6 @@ export interface AppState {
   settings?: SettingsPage;
   /** 中间显示的是插件注册的侧栏页（例如 jade/schedule 的定时任务页），盖住会话和空白页；选会话、文件夹、回方块图时关掉 */
   page?: string;
-  /** 空白页的方块图（activity）：几个指标各自按日期分组；还没取到时没有 */
-  activity?: ActivityData;
   /** 找不到 jade：中间是装 jade 的页（ui/Setup.tsx），装好、找到了就没有 */
   setup?: SetupState;
 }
@@ -288,7 +220,6 @@ export const emptySession = (id: string, ws: string, title?: string): SessionSta
   queued: [],
   progress: {},
   status: {},
-  usage: {},
   panels: {},
   attention: false,
   draft: { text: "", version: 0 },
@@ -368,11 +299,6 @@ export function applySession(s: SessionState, method: string, p: Record<string, 
       else s.status[plugin] = p.segment as StatusSegment;
       return;
     }
-    case "usage": {
-      const { session: _, ...info } = p as unknown as UsageInfo & { session: string };
-      s.usage = { ...s.usage, ...info };
-      return;
-    }
     case "panel": {
       const plugin = p.plugin as string;
       if (p.text === undefined) delete s.panels[plugin];
@@ -391,28 +317,9 @@ export function applySession(s: SessionState, method: string, p: Record<string, 
     case "draft/hint":
       s.hint = p.text as string | undefined;
       return;
-    case "trace":
-      if (s.trace) putSteps(s.trace, p.steps as Step[]);
-      return;
     default:
       return;
   }
-}
-
-/** session/open、session/replaced 给的模型：没给而工作区有默认模型时是会话记着的模型不在了（jade 不拿默认顶替） */
-export const modelFields = (model: ModelInfo | undefined, w: WorkspaceState | undefined): Pick<SessionState, "model" | "modelMissing"> =>
-  model ? { model } : w?.model ? { modelMissing: true } : {};
-
-/**
- * 界面上显示的一个会话的模型：它自己的；子 Agent 的对话（watch）用打开它的会话的（子 Agent 用父会话那一轮的模型）；
- * 不知道会话的模型时用工作区的默认。missing：会话记着的模型不在了，不显示默认
- */
-export function modelOf(a: AppState, session: string | undefined, ws: string): { model?: ModelInfo; missing?: true } {
-  let s = session === undefined ? undefined : a.sessions[session];
-  for (let i = 0; s?.watch && i < 10; i++) s = a.sessions[s.watch.parent];
-  if (s?.modelMissing) return { missing: true };
-  const model = s?.model ?? a.workspaces[ws]?.model;
-  return model ? { model } : {};
 }
 
 /** 一个会话从窗口里去掉：连同从它打开的子 Agent 的对话、它的审阅；正看着的换成"没有会话" */
@@ -445,23 +352,11 @@ function note(s: SessionState, id: string, message: Text) {
 const leveled = (message: string, level: string | undefined): Text =>
   level === "warning" ? { text: message, style: "warn" } : level === "error" ? { text: message, style: "error" } : message;
 
-/** 落一条通知（ws 是发来它的那个 jade 的工作区）：带 session 的交给那个会话，不带 session 的模型和模式是这个工作区的，其余是整个窗口的 */
+/** 落一条通知（ws 是发来它的那个 jade 的工作区）：带 session 的交给那个会话，不带 session 的模型是这个工作区的，其余是整个窗口的 */
 export function apply(app: AppState, ws: string, method: string, params: unknown): void {
   const p = (params ?? {}) as Record<string, unknown>;
   const w = app.workspaces[ws];
   switch (method) {
-    case "model": {
-      // 带 session 的是那个会话用的模型，不带的是这个工作区新会话的默认
-      const s = typeof p.session === "string" ? app.sessions[p.session] : undefined;
-      if (s) {
-        s.model = p.model as ModelInfo | undefined;
-        s.modelMissing = p.model === undefined ? true : undefined;
-      } else if (w && p.session === undefined) w.model = p.model as ModelInfo | undefined;
-      return;
-    }
-    case "mode":
-      if (w) w.mode = p.mode as string;
-      return;
     case "notify": {
       const s = typeof p.session === "string" ? app.sessions[p.session] : undefined;
       if (s && (p.level ?? "info") === "info") return note(s, `note:notify:${++toastKey}`, p.message as string);
@@ -489,13 +384,12 @@ export function apply(app: AppState, ws: string, method: string, params: unknown
       delete app.jobs[`${ws}#${p.job as number}`];
       return;
     case "session/replaced": {
-      // /clear、/resume、/rewind：标签页里换了会话。新会话的对话由外壳接着取（app.ts 的 session/replaced），这之前是"加载中"；
-      // 它用自己的模型（恢复的是它原来用的）
+      // /clear、/resume、/rewind：标签页里换了会话。新会话的对话由外壳接着取（app.ts 的 session/replaced），这之前是"加载中"
       const old = p.session as string;
-      const next = p.next as { session: string; title?: string; model?: ModelInfo };
+      const next = p.next as { session: string; title?: string };
       const current = app.current === old;
       dropSession(app, old);
-      app.sessions[next.session] = { ...emptySession(next.session, ws, next.title), loading: true, ...modelFields(next.model, w) };
+      app.sessions[next.session] = { ...emptySession(next.session, ws, next.title), loading: true };
       if (current) app.current = next.session;
       return;
     }

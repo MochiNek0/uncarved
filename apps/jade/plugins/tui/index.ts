@@ -7,7 +7,7 @@ import type { Keys } from "../keys/types.ts";
 import type { Models } from "../models/types.ts";
 import type { Renderers } from "../renderers/types.ts";
 import type { SessionIndex } from "../sessions/types.ts";
-import type { Withdraw } from "../withdraw/types.ts";
+import type { Cost } from "../cost/types.ts";
 import { ScreenBridge, tuiFrontend } from "./frontend.ts";
 
 export default definePlugin({
@@ -26,7 +26,7 @@ export default definePlugin({
           ...optional("models", ctx.service<Models>("models@1")),
           ...optional("completions", ctx.service<Completions>("completions@1")),
           ...optional("index", ctx.service<SessionIndex>("sessions@1")),
-          ...optional("withdraw", ctx.service<Withdraw>("withdraw@1")),
+          ...optional("cost", ctx.service<Cost>("cost@1")),
         },
         bridge,
       ),

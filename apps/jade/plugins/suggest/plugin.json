@@ -1,7 +1,7 @@
 {
   "id": "jade/suggest",
   "version": "0.1.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "requires": ["models@1"],
   "optional": ["ui@1", "commands@1", "settings@1"],

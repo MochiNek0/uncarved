@@ -101,7 +101,7 @@ export function parseManifest(raw: unknown): Manifest {
   if (!ID.test(id)) throw new Error(`plugin.json: invalid id "${id}"`);
   if (reservedId(id)) throw new Error(`plugin.json: id "${id}" is reserved for the core`);
   const manifest: Manifest = { id, version: str("version"), api: str("api") };
-  if (parseCaret(manifest.api) === undefined) throw new Error(`plugin.json: "api" must be a ^ range like "^1", got "${manifest.api}"`);
+  if (parseCaret(manifest.api) === undefined) throw new Error(`plugin.json: "api" must be a ^ range like "^2", got "${manifest.api}"`);
 
   if ((m.entry === undefined) === (m.runtime === undefined)) throw new Error(`plugin.json: exactly one of "entry" and "runtime" is required`);
   if (m.entry !== undefined) manifest.entry = str("entry");

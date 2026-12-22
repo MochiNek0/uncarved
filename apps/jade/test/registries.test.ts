@@ -47,7 +47,7 @@ async function start() {
   const plugin = async (name: string, manifest: object, code: string) => {
     const dir = path.join(home, "plugins", name);
     await mkdir(dir, { recursive: true });
-    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ version: "1.0.0", api: "^1", entry: "index.mjs", ...manifest }));
+    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ version: "1.0.0", api: "^2", entry: "index.mjs", ...manifest }));
     await writeFile(path.join(dir, "index.mjs"), code);
   };
   await plugin("fake-model", { id: "test/fake-model", provides: ["provider@1", "models@1"], replaces: ["jade/models"] }, FAKE_MODEL);
@@ -111,7 +111,7 @@ describe("registries", () => {
     // 用户层插件覆盖内置插件的命令、键、渲染器，外加一条自己的命令；optional 的 modes@1 让 jade/modes 先激活
     const dir = path.join(home, "plugins", "override");
     await mkdir(dir, { recursive: true });
-    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/override", version: "1.0.0", api: "^1", entry: "index.mjs", requires: ["commands@1", "keys@1", "renderers@1"], optional: ["modes@1"] }));
+    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/override", version: "1.0.0", api: "^2", entry: "index.mjs", requires: ["commands@1", "keys@1", "renderers@1"], optional: ["modes@1"] }));
     await writeFile(
       path.join(dir, "index.mjs"),
       `export default { process(ctx) {
@@ -156,7 +156,7 @@ describe("registries", () => {
     // 与同层（test/user）的命令、键重名，外加项目层试图覆盖内置命令/键/渲染器
     const userDir = path.join(home, "plugins", "copycat");
     await mkdir(userDir, { recursive: true });
-    await writeFile(path.join(userDir, "plugin.json"), JSON.stringify({ id: "test/copycat", version: "1.0.0", api: "^1", entry: "index.mjs", requires: ["commands@1", "keys@1", "renderers@1"] }));
+    await writeFile(path.join(userDir, "plugin.json"), JSON.stringify({ id: "test/copycat", version: "1.0.0", api: "^2", entry: "index.mjs", requires: ["commands@1", "keys@1", "renderers@1"] }));
     await writeFile(
       path.join(userDir, "index.mjs"),
       `export default { process(ctx) {
@@ -167,7 +167,7 @@ describe("registries", () => {
     );
     const projDir = path.join(home, "project-plugins", "proj-copy");
     await mkdir(projDir, { recursive: true });
-    await writeFile(path.join(projDir, "plugin.json"), JSON.stringify({ id: "test/proj-copy", version: "1.0.0", api: "^1", entry: "index.mjs", optional: ["commands@1", "keys@1", "renderers@1", "modes@1"] }));
+    await writeFile(path.join(projDir, "plugin.json"), JSON.stringify({ id: "test/proj-copy", version: "1.0.0", api: "^2", entry: "index.mjs", optional: ["commands@1", "keys@1", "renderers@1", "modes@1"] }));
     await writeFile(
       path.join(projDir, "index.mjs"),
       `export default { process(ctx) {

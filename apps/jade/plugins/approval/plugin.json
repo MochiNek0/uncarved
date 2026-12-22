@@ -1,7 +1,7 @@
 {
   "id": "jade/approval",
   "version": "0.6.0",
-  "api": "^1",
+  "api": "^2",
   "entry": "./index.ts",
   "provides": ["approval@1"],
   "optional": ["ui@1", "renderers@1", "models@1", "shell@1"],

@@ -7,7 +7,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createApp, type Storage } from "../src/app.ts";
-import { dayKey } from "../src/activity.ts";
+import { dayKey } from "../../plugins/activity/heatmap.ts";
+import { putSteps, type TraceState } from "../../plugins/trace/steps.ts";
+import type { Step as TraceStep, StepDetails, TraceUpdate } from "../../plugins/trace/types.ts";
 import type { Spawn } from "../src/jade.ts";
 import { PROTOCOL } from "../src/protocol.ts";
 import { slots } from "../src/slots.ts";
@@ -111,7 +113,7 @@ async function setup(script: Step[], childScript: Step[] = []) {
   await writeFile(path.join(home, "config.json"), JSON.stringify({ "jade/prompts": { claudeInstructions: false } }));
   const dir = path.join(home, "plugins", "fake-model");
   await mkdir(dir, { recursive: true });
-  await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^1", entry: "index.mjs", provides: ["provider@1", "models@1"], exposes: { "models@1": ["options", "choose", "setEffort", "services", "saveService", "deleteService", "listService"] }, optional: ["ui@1"], replaces: ["jade/models"] }));
+  await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/fake-model", version: "1.0.0", api: "^2", entry: "index.mjs", provides: ["provider@1", "models@1"], exposes: { "models@1": ["options", "choose", "setEffort", "services", "saveService", "deleteService", "listService", "subscribe"] }, optional: ["ui@1"], replaces: ["jade/models"] }));
   await writeFile(path.join(dir, "index.mjs"), FAKE_MODEL);
   await writeFile(path.join(dir, "script.json"), JSON.stringify(script));
   await writeFile(path.join(dir, "child.json"), JSON.stringify(childScript));
@@ -153,6 +155,10 @@ async function until(check: () => unknown, what: string, ms = 20_000) {
   }
 }
 
+/** 经 plugin/call 调用一个工作区里提供 service 的插件（界面自己不按服务名调插件，只有测试这样找） */
+const serviceCall = <T = unknown>(app: ReturnType<typeof createApp>, ws: string, service: string, method: string, args: unknown[] = []) =>
+  app.pluginCall<T>(app.provider(ws, service)!, service, method, args, app.state.workspaces[ws]!.cwd);
+
 test("a message runs through the window's state: the approval is a dialog, the write a card, the turn lists its changes; the session resumes", async () => {
   const { cwd, spawn } = await setup([{ tool: { name: "write_file", input: { path: "a.txt", content: "one\ntwo\n" } } }, { say: "**written**" }]);
   const app = createApp(spawn, { client: { name: "test", version: "0" } });
@@ -161,7 +167,8 @@ test("a message runs through the window's state: the approval is a dialog, the w
   const w = () => app.state.workspaces[ws]!;
   expect(w().process).toBe("ready");
   expect(w().info).toMatchObject({ protocol: PROTOCOL, cwd, services: { undo: true } });
-  expect(w().model?.model).toBe("s1");
+  // 模型归 jade/models 的浏览器一半（经 plugin/call、plugin/event），握手不再带
+  expect(w().info).not.toHaveProperty("model");
 
   // 没有会话时发消息：先开一个
   await app.submit("write it");
@@ -194,14 +201,17 @@ test("a message runs through the window's state: the approval is a dialog, the w
   expect(w().sessions.find((x) => x.id === id)?.title).toBe("write it");
   expect(s().title).toBe("write it");
 
-  // 点改了的文件：右侧审阅取它这一轮的 diff
+  // 点改了的文件：没有看改动的插件 tab 时在右栏预览这个文件；有时（jade/undo 的 turnChanges）打开审阅，diff 由它经 undo@1.turnDiff 取
   const turn = items()[3]!.id;
-  await app.openReview(id, turn, "a.txt");
+  app.openReview(id, turn, "a.txt");
+  expect(app.state.review).toBeUndefined();
+  const off = slots.addPanel({ id: "jade/undo", layer: "bundled" }, { id: "changes", title: "Changes", turnChanges: true, render: () => {} });
+  app.openReview(id, turn, "a.txt");
   expect(app.state.review).toMatchObject({ session: id, turn, path: "a.txt", changes: [{ path: "a.txt" }] });
-  expect(app.state.review!.files["a.txt"]!.patch).toContain("+one\n+two");
-  // 这一轮没改的文件：说明原因
-  await app.reviewFile("nope.txt");
-  expect(app.state.review!.files["nope.txt"]!.error).toContain("did not change");
+  const turnDiff = (t: string, file?: string) => app.pluginCall<{ files: { patch?: string }[] }>("jade/undo", "undo@1", "turnDiff", [id, t, ...(file ? [file] : [])]);
+  expect((await turnDiff(turn, "a.txt")).files[0]!.patch).toContain("+one\n+two");
+  // 这一轮没改的文件：说明原因（不用 expect(...).rejects：Bun 在这里等不到它结束）
+  expect(await turnDiff(turn, "nope.txt").then(() => "resolved", (e: unknown) => String(e))).toContain("did not change");
 
   // 展开工具卡片：取来没随项发的内容（卡片本身是完整的，不再发）
   expect(items()[1]).toMatchObject({ more: true });
@@ -217,9 +227,11 @@ test("a message runs through the window's state: the approval is a dialog, the w
   // 加载说明（loaded instructions）是一行说明，不是提示
   expect(items().map((i) => i.kind)).toEqual(["user", "tool", "assistant", "turn"]);
   expect(items()[3]).toMatchObject({ changes: [{ path: "a.txt" }] });
-  // 恢复的会话也能审阅（jade 从日志重新算这一轮）
-  await app.openReview(id, items()[3]!.id, "a.txt");
-  expect(app.state.review!.files["a.txt"]!.patch).toContain("+one\n+two");
+  // 恢复的会话也能审阅（jade/undo 从日志找出这一轮的调用）
+  app.openReview(id, items()[3]!.id, "a.txt");
+  expect(app.state.review).toMatchObject({ path: "a.txt", changes: [{ path: "a.txt" }] });
+  expect((await turnDiff(items()[3]!.id, "a.txt")).files[0]!.patch).toContain("+one\n+two");
+  off();
   app.shutdown();
 }, 60_000);
 
@@ -314,9 +326,9 @@ test("each folder has its own jade; the sidebar comes from the session index; an
   expect(again.running()).toEqual([wb]);
   expect(again.state.selected).toBeUndefined();
   expect(again.currentWs()).toBeUndefined();
-  // 方块图：今天完成的那一轮
-  await until(() => again.state.activity, "the activity");
-  expect(again.state.activity!.turns).toEqual({ [dayKey(new Date())]: 1 });
+  // 方块图（jade/activity 的浏览器一半经 plugin/call 取）：今天完成的那一轮
+  const activity = await again.pluginCall<{ turns: Record<string, number> }>("jade/activity", "activity@1", "summary");
+  expect(activity.turns).toEqual({ [dayKey(new Date())]: 1 });
   // 没选文件夹时设置问起着的那个
   expect(again.settingsWs()).toBe(wb);
   // 命令行给的文件夹选中它
@@ -330,7 +342,10 @@ test("each folder has its own jade; the sidebar comes from the session index; an
   // 一个文件夹都没加过：在用户目录起 jade，侧栏照样列出索引；用户目录自己没有会话，不列、不选中
   const home = await folder();
   const blank = createApp(spawn, { storage: { folders: () => [], setFolders: () => {} }, idleMs });
+  // 概览页的方块图在 boot 之前就挂载、调用（桌面版启动时）：等 boot 定下用哪个工作区，不报 jade 没在运行
+  const early = blank.pluginCall<{ turns: Record<string, number> }>("jade/activity", "activity@1", "summary");
   await blank.boot(undefined, home);
+  expect((await early).turns).toEqual({ [dayKey(new Date())]: 1 });
   expect(blank.running()).toEqual([keyOf(home)]);
   expect(blank.state.selected).toBeUndefined();
   await until(() => blank.state.workspaces[wa]?.sessions.length, "the index without a folder");
@@ -402,39 +417,58 @@ test("the toolbar's model and mode, commands and completions, a sub-agent's conv
   const ws = keyOf(cwd);
   const w = () => app.state.workspaces[ws]!;
 
-  // 握手后取的：命令、补全、权限模式
-  await until(() => w().commands && w().modes, "the commands and modes");
+  // 握手后取的：命令、补全（权限模式、模型选择器是 jade/modes、jade/models 的浏览器一半，界面不取）
+  await until(() => w().commands, "the commands");
   expect(w().commands!.map((c) => c.name)).toContain("compact");
   expect(w().completions).toContainEqual(expect.objectContaining({ trigger: "@" }));
   expect(await app.candidates(ws, "@")).toContain("notes.md");
-  expect(await app.modelOptions(ws)).toMatchObject({ current: "s1", saved: ["s1", "s3"], groups: [{ name: "A" }, { name: "B" }] });
-  // 保存过的模型直接换，思考力度一起改；不对的说原因
-  expect(await app.chooseModel(ws, "B", "s3", "low")).toBe(true);
-  await until(() => w().model?.model === "s3" && w().model?.effort === "low", "the model notification");
-  expect(await app.chooseModel(ws, "B", "s3", "huge")).toBe(false);
-  expect(app.state.toasts.at(-1)?.message).toContain("must be one of low, high");
-  expect(await app.chooseModel(ws, "B", "s3", null)).toBe(true);
-  await until(() => w().model?.effort === undefined, "the effort back to the default");
-  expect(await app.chooseModel(ws, "A", "s1")).toBe(true);
-  await until(() => w().model?.model === "s1", "back to s1");
+  const models = app.provider(ws, "models@1")!;
+  const call = (method: string, args: unknown[] = []) => app.pluginCall(models, "models@1", method, args, w().cwd);
+  expect(await call("options")).toMatchObject({ current: "s1", saved: ["s1", "s3"], groups: [{ name: "A" }, { name: "B" }] });
+  // 插件的浏览器一半订阅自己服务的事件（plugin/subscribe → plugin/event）：模型换了就收到，退订后不再收到
+  let events = 0;
+  const off = app.pluginSubscribe(ws, models, "models@1", () => events++);
+  const off2 = app.pluginSubscribe(ws, models, "models@1", () => {});
+  await new Promise((r) => setTimeout(r, 100));
+  await call("choose", ["B", "s3"]);
+  await call("setEffort", ["B", "s3", "low"]);
+  await until(() => events >= 2, "the models@1 events");
+  expect(await call("options")).toMatchObject({ current: "s3" });
+  const rejected0 = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)));
+  expect(await rejected0(call("setEffort", ["B", "s3", "huge"]))).toContain("must be one of low, high");
+  off();
+  off2();
+  await new Promise((r) => setTimeout(r, 100));
+  const seen = events;
+  await call("setEffort", ["B", "s3"]);
+  await call("choose", ["A", "s1"]);
+  expect(await call("options")).toMatchObject({ current: "s1" });
+  await new Promise((r) => setTimeout(r, 100));
+  expect(events).toBe(seen);
   // 设置里的"模型"页（经 plugin/call 调 models@1）：加一个服务，取模型列表，删掉；出错时抛原因
   expect(w().info?.services.models).toBe(true);
   const toasts = app.state.toasts.length;
-  expect(await app.modelServices(ws)).toEqual([]);
-  const saved = await app.serviceCall<string>(ws, "models@1", "saveService", [{ name: "D", kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k", models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
+  expect(await call("services")).toEqual([]);
+  const saved = await serviceCall<string>(app, ws, "models@1", "saveService", [{ name: "D", kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k", models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
   expect(saved).toBe("svc1");
-  expect(await app.modelServices(ws)).toEqual([{ id: "svc1", name: "D", label: "D", kind: "openai-compat", baseURL: "https://d.example/v1", hasKey: true, current: false, models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
+  expect(await call("services")).toEqual([{ id: "svc1", name: "D", label: "D", kind: "openai-compat", baseURL: "https://d.example/v1", hasKey: true, current: false, models: [{ name: "d1", contextWindow: "128K", vision: true }] }]);
   const rejected = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)));
-  expect(await rejected(app.serviceCall(ws, "models@1", "saveService", [{ kind: "openai-compat", models: [] }]))).toContain("add at least one model");
-  expect(await app.serviceCall(ws, "models@1", "listService", [{ kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k" }])).toEqual([{ name: "m1", contextWindow: 128000, maxTokens: 8192 }, { name: "m2" }]);
-  expect(await rejected(app.serviceCall(ws, "models@1", "listService", [{ id: "svc1", kind: "openai-compat" }]))).toContain("could not fetch the model list: HTTP 401");
-  await app.serviceCall(ws, "models@1", "deleteService", ["svc1"]);
-  expect(await app.modelServices(ws)).toEqual([]);
+  expect(await rejected(call("saveService", [{ kind: "openai-compat", models: [] }]))).toContain("add at least one model");
+  expect(await call("listService", [{ kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "k" }])).toEqual([{ name: "m1", contextWindow: 128000, maxTokens: 8192 }, { name: "m2" }]);
+  expect(await rejected(call("listService", [{ id: "svc1", kind: "openai-compat" }]))).toContain("could not fetch the model list: HTTP 401");
+  await call("deleteService", ["svc1"]);
+  expect(await call("services")).toEqual([]);
   expect(app.state.toasts.length).toBe(toasts);
 
-  const other = w().modes!.find((m) => m.name !== w().mode)!.name;
-  await app.setMode(ws, other);
-  await until(() => w().mode === other, "the mode notification");
+  // 权限模式：经 jade/modes 自己的服务换，换了由 plugin/event 告诉它的浏览器一半
+  const modeSeen: unknown[] = [];
+  const offMode = app.pluginSubscribe(ws, app.provider(ws, "modes@1")!, "modes@1", (d) => modeSeen.push(d));
+  const { current: was, modes } = await serviceCall<{ current: string; modes: { name: string }[] }>(app, ws, "modes@1", "state");
+  const other = modes.find((x) => x.name !== was)!.name;
+  await new Promise((r) => setTimeout(r, 100));
+  await serviceCall(app, ws, "modes@1", "set", [other]);
+  await until(() => modeSeen.includes(other), "the mode event");
+  offMode();
 
   // 子 Agent 的对话：从工具项的 child 打开，只读，回到打开它的会话
   await app.submit("go");
@@ -472,7 +506,7 @@ test("the toolbar's model and mode, commands and completions, a sub-agent's conv
   app.shutdown();
 }, 60_000);
 
-test("the trace lists every step with its times and tokens, follows the session as it runs, and gives a step's input and output", async () => {
+test("the trace (jade/trace via trace@1) lists every step with its times and tokens, follows the session as it runs, and gives a step's input and output", async () => {
   const { cwd, spawn } = await setup([{ tool: { name: "read_file", input: { path: "a.txt" } } }, { say: "it says hi" }, { tool: { name: "read_file", input: { path: "a.txt" } }, delay: 300 }, { say: "still hi" }]);
   await writeFile(path.join(cwd, "a.txt"), "hi\n");
   const app = createApp(spawn);
@@ -482,9 +516,17 @@ test("the trace lists every step with its times and tokens, follows the session 
   const s = () => app.state.sessions[id]!;
   await until(() => s().items.some((i) => i.kind === "turn"), "the first turn");
 
-  await app.showView(id, "trace");
+  // 浏览器一半（会话视图）经 plugin/call、plugin/event 取：先订阅再取
+  app.showView(id, "trace");
   expect(s().view).toBe("trace");
-  const t = () => s().trace!;
+  const tr: TraceState = { steps: [], more: false, details: {} };
+  app.pluginSubscribe(s().ws, "jade/trace", "trace@1", (u) => {
+    const x = u as TraceUpdate;
+    if (x.session === id) putSteps(tr, x.steps);
+  });
+  putSteps(tr, (await app.pluginCall<{ steps: TraceStep[] }>("jade/trace", "trace@1", "steps", [id])).steps);
+  const t = () => tr;
+  const details = (step: string) => app.pluginCall<StepDetails>("jade/trace", "trace@1", "details", [id, step]);
   expect(t().steps.map((x) => [x.kind, x.title, x.state])).toEqual([
     ["session", "session.started", undefined],
     ["input", "User", undefined],
@@ -498,22 +540,19 @@ test("the trace lists every step with its times and tokens, follows the session 
   ]);
   const system = t().steps[3]!;
   expect(system).toMatchObject({ parent: t().steps[2]!.id, preview: expect.stringMatching(/^\d+ sections · [\d,]+ characters$/) });
-  await app.selectStep(id, system.id);
-  expect(t().details[system.id]).toMatchObject({ input: expect.stringContaining("## jade/prompts") });
+  expect(await details(system.id)).toMatchObject({ input: expect.stringContaining("## jade/prompts") });
   const tool = t().steps[4]!;
   // 预览是实际执行的参数（路径已经换成绝对的）
   expect(tool).toMatchObject({ turn: 1, parent: t().steps[2]!.id, decidedBy: "jade/approval", preview: expect.stringContaining("a.txt") });
   expect(Date.parse(tool.end!)).toBeGreaterThanOrEqual(Date.parse(tool.at));
 
   // 完整的输入、输出
-  await app.selectStep(id, tool.id);
-  expect(t().selected).toBe(tool.id);
-  expect(t().details[tool.id]).toMatchObject({ input: expect.stringMatching(/^\{\n  "path": ".*a\.txt"\n\}$/), output: expect.stringContaining("hi") });
-  await app.selectStep(id, "nope");
-  expect(t().details.nope).toMatchObject({ error: expect.stringContaining("no step") });
+  expect(await details(tool.id)).toMatchObject({ input: expect.stringMatching(/^\{\n  "path": ".*a\.txt"\n\}$/), output: expect.stringContaining("hi") });
+  // 没有这一步：reject（不用 expect(...).rejects：Bun 在这里等不到它结束）
+  expect(await details("nope").then(() => "resolved", (e: unknown) => String(e))).toContain("no step");
 
-  // 之后的步骤经 trace 通知到：在跑的请求先是 running
-  await app.showView(id, "chat");
+  // 之后的步骤经 trace@1 的事件到
+  app.showView(id, "chat");
   expect(await app.submit("again")).toBe(true);
   await until(() => t().steps.some((x) => x.title === "Request 3"), "the next request");
   await until(() => s().items.filter((i) => i.kind === "turn").length === 2, "the second turn");
@@ -535,28 +574,30 @@ test("the Plugins page lists every plugin via settings@1, changes settings and r
   const disposers = [
     slots.addPage({ id: "jade/settings", layer: "bundled" }, { id: "plugins", where: "settings", title: "Plugins", commands: ["plugins", "suggest", "computer", "search"], render: () => {} }),
     slots.addPage({ id: "jade/schedule", layer: "bundled" }, { id: "schedules", title: "Scheduled tasks", commands: ["schedule"], render: () => {} }),
+    slots.addStatus({ id: "jade/cost", layer: "bundled" }, { id: "usage", commands: ["cost"], render: () => {} }),
   ];
   const app = createApp(spawn);
   try {
     await app.addFolder(cwd);
     const ws = keyOf(cwd);
     expect(app.state.workspaces[ws]!.info?.services.plugins).toBe(true);
-    const plugins = await app.serviceCall<{ id?: string; settings?: { fields: { key?: string; value?: unknown }[] } }[]>(ws, "settings@1", "plugins");
+    const plugins = await serviceCall<{ id?: string; settings?: { fields: { key?: string; value?: unknown }[] } }[]>(app, ws, "settings@1", "plugins");
     const suggest = plugins.find((p) => p.id === "jade/suggest")!;
     expect(suggest.settings?.fields[0]).toMatchObject({ kind: "toggle", key: "enabled", value: false });
     expect(plugins.some((p) => p.id === "jade/commands" && !p.settings)).toBe(true);
-    const on = await app.serviceCall<{ message?: string; fields: { key?: string; value?: unknown }[] }>(ws, "settings@1", "set", ["jade/suggest", "enabled", true]);
+    const on = await serviceCall<{ message?: string; fields: { key?: string; value?: unknown }[] }>(app, ws, "settings@1", "set", ["jade/suggest", "enabled", true]);
     expect(on).toMatchObject({ message: expect.stringContaining("on"), fields: [{ key: "enabled", value: true }, {}] });
     expect(JSON.parse(await readFile(path.join(home, "state", "suggest.json"), "utf8")).enabled).toBe(true);
     const rejected = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => (e instanceof Error ? e.message : String(e)));
-    expect(await rejected(app.serviceCall(ws, "settings@1", "set", ["jade/suggest", "nope", true]))).toContain("unknown setting nope");
-    expect(await rejected(app.serviceCall(ws, "settings@1", "run", ["jade/suggest", "x"]))).toContain("no actions");
+    expect(await rejected(serviceCall(app, ws, "settings@1", "set", ["jade/suggest", "nope", true]))).toContain("unknown setting nope");
+    expect(await rejected(serviceCall(app, ws, "settings@1", "run", ["jade/suggest", "x"]))).toContain("no actions");
     await until(() => app.state.workspaces[ws]!.commands, "the commands");
     // 窗口自己有界面的（WINDOW_HAS）从状态里去掉；插件页藏起来的（hiddenCommands）留在状态里，输入框的 / 列表按它筛
     const names = app.state.workspaces[ws]!.commands!.map((c) => c.name);
-    for (const n of ["copy", "cost"]) expect(names).not.toContain(n);
+    expect(names).not.toContain("copy");
     const shown = names.filter((n) => !slots.hiddenCommands().has(n));
-    for (const n of ["suggest", "computer", "search", "plugins", "schedule"]) expect(shown).not.toContain(n);
+    // cost 由 jade/cost 的状态栏段声明（status.commands），其余由插件页声明（page.commands）
+    for (const n of ["suggest", "computer", "search", "plugins", "schedule", "cost"]) expect(shown).not.toContain(n);
   } finally {
     app.shutdown();
     for (const d of disposers) d();
@@ -742,7 +783,7 @@ test("the window is kept out of screen captures only while some jade is using th
   expect(calls).toEqual([true, false]);
 }, 20_000);
 
-test("jade updates use the settings workspace, and restart waits for the old process before starting the new version", async () => {
+test("jade/update's calls go to the settings workspace; WebContext.restart restarts that workspace, waiting for the old process, or the whole jade --web in the desktop app", async () => {
   const events: string[] = [];
   const requests: { cwd: string; method: string; params: Record<string, unknown> }[] = [];
   let generation = 0;
@@ -756,7 +797,7 @@ test("jade updates use the settings workspace, and restart waits for the old pro
         requests.push({ cwd, method: m.method, params: m.params });
         const p = m.params as { service?: string; method?: string } | undefined;
         const result = m.method === "initialize"
-          ? { protocol: PROTOCOL, jade: id === 1 ? "0.8.0" : "0.9.0", cwd, home: cwd, providers: { "updates@1": "jade/update" }, services: { update: true, pluginCall: true } }
+          ? { protocol: PROTOCOL, jade: id === 1 ? "0.8.0" : "0.9.0", cwd, home: cwd, providers: { "updates@1": "jade/update" }, services: { pluginCall: true } }
           : m.method === "plugin/call" && p?.service === "updates@1"
             ? {
                 result:
@@ -782,13 +823,27 @@ test("jade updates use the settings workspace, and restart waits for the old pro
   const app = createApp(spawn);
   await app.addFolder("C:/one");
   const ws = app.settingsWs()!;
-  expect(await app.checkJadeUpdate(ws)).toEqual({ version: "0.8.0", install: "npm", channel: "stable", latest: "0.9.0" });
-  expect(await app.installJadeUpdate(ws, "0.9.0")).toEqual({ status: "installed" });
-  expect(await app.jadeUpdateStatus(ws)).toMatchObject({ busy: false, checkedAt: 123 });
-  expect(await app.jadeUpdateLog(ws)).toMatchObject({ lines: ["done"] });
-  await app.restartWorkspace(ws);
+  const call = <T,>(method: string, args: unknown[] = []) => app.pluginCall<T>("jade/update", "updates@1", method, args);
+  expect(await call("check")).toEqual({ version: "0.8.0", install: "npm", channel: "stable", latest: "0.9.0" });
+  expect(await call("install", ["0.9.0"])).toEqual({ status: "installed" });
+  expect(await call("status")).toMatchObject({ busy: false, checkedAt: 123 });
+  expect(await call("log", [80])).toMatchObject({ lines: ["done"] });
+  // 浏览器里（没有 restartJade）：只重启这个工作区
+  expect(app.restarts).toBe("workspace");
+  expect(await app.restart(ws)).toBe(true);
   expect(events).toEqual(["start 1", "close 1", "start 2"]);
-  expect(await app.checkJadeUpdate(ws)).toEqual({ version: "0.9.0", install: "npm", channel: "stable" });
+  expect(await call("check")).toEqual({ version: "0.9.0", install: "npm", channel: "stable" });
   expect(requests.filter((r) => r.method === "plugin/call" && r.params.service === "updates@1").every((r) => r.cwd === app.state.workspaces[ws]!.cwd)).toBe(true);
   app.shutdown();
+
+  // 桌面版：交给壳重启 jade --web，不单独重启工作区
+  events.length = 0;
+  let restarted = 0;
+  const desktop = createApp(spawn, { restartJade: async () => void restarted++ });
+  await desktop.addFolder("C:/two");
+  expect(desktop.restarts).toBe("app");
+  expect(await desktop.restart(desktop.settingsWs()!)).toBe(true);
+  expect(restarted).toBe(1);
+  expect(events).toEqual(["start 3"]);
+  desktop.shutdown();
 });

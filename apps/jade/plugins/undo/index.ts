@@ -15,12 +15,12 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import path from "node:path";
-import { definePlugin, type UI } from "@uncarved/jade-api";
+import { definePlugin, type Jade, type LogEvent, type UI } from "@uncarved/jade-api";
 import { diffLines, diffStats, unifiedPatch } from "./diff.ts";
 import type { Commands } from "../commands/types.ts";
 import type { Prompts } from "../prompts/types.ts";
 import type { FileChange } from "../renderers/types.ts";
-import type { Undo } from "./types.ts";
+import type { TurnDiffFile, Undo } from "./types.ts";
 import { Checkpoints, lastTurnChanges, safe, sha256, turnToolNames, type Checkpoint } from "./checkpoint.ts";
 import { packAt, REPO_FILE, snapshotsAt, type Change, type Changed, type Snapshot, type Snapshots } from "./snapshot.ts";
 import { dim, ok } from "./style.ts";
@@ -79,6 +79,9 @@ function closeTurn(root: string): Promise<void> | undefined {
     .then((r) => r?.snapshots.close(r.toolUseId))
     .catch(() => {
       // 补拍不了：撤销时退回到和工作区现在的样子比
+    })
+    .finally(() => {
+      if (closing.get(root) === done) closing.delete(root);
     });
   closing.set(root, done);
   // 打包不用等：和其他操作排在同一个队里，/undo 自然排在它后面
@@ -148,6 +151,9 @@ async function contentOf(file: string): Promise<string | null> {
   }
 }
 
+/** turnDiff 里一个文件的 patch 超过这么多个字符时只给 tooLarge */
+const MAX_PATCH = 1024 * 1024;
+
 export default definePlugin({
   process(ctx) {
     const checkpoints = new Checkpoints(path.join(ctx.home, "checkpoints"));
@@ -190,7 +196,82 @@ export default definePlugin({
       }
       return { files, snapshot: range !== undefined };
     };
-    ctx.provide("undo@1", {
+    /**
+     * 每个会话里各轮（turn 项的 id 是 "t<turn.ended 的 seq>"）的工具调用：上一个 turn.ended 之后到这一个之间，模型回复里的 tool_use。
+     * 结束了的轮不会再变：按会话记下读到哪、各轮的调用，审阅里每点一个文件不用再读整份日志，新的轮从上次读到的地方接着读
+     */
+    const turnIndex = new Map<string, { last: number; calls: string[]; turns: Map<number, string[]> }>();
+    const turnCalls = async (history: NonNullable<Jade["history"]>, session: string, turn: string): Promise<string[] | undefined> => {
+      const m = /^t(\d+)$/.exec(turn);
+      if (!m) return undefined;
+      const seq = Number(m[1]);
+      let index = turnIndex.get(session);
+      if (index) turnIndex.delete(session); // 挪到最后：最近用的留着
+      if (!index?.turns.has(seq) && !(index && seq <= index.last)) {
+        let events = index ? await history(session, index.last + 1) : [];
+        // 日志不是接着上次的（被改写了）：从头读
+        if (index && events.length > 0 && events[0]!.seq !== index.last + 1) index = undefined;
+        if (!index) events = await history(session);
+        const next = index ?? { last: 0, calls: [], turns: new Map<number, string[]>() };
+        for (const e of events) {
+          next.last = Math.max(next.last, e.seq);
+          if (e.type === "model.responded") {
+            for (const b of (e.data as { content?: { kind: string; id?: string }[] }).content ?? []) if (b.kind === "tool_use" && b.id) next.calls.push(b.id);
+          } else if (e.type === "turn.ended") {
+            next.turns.set(e.seq, next.calls);
+            next.calls = [];
+          }
+        }
+        index = next;
+      }
+      turnIndex.set(session, index);
+      while (turnIndex.size > 8) turnIndex.delete(turnIndex.keys().next().value!);
+      return index.turns.get(seq);
+    };
+    const service: Undo = {
+      async turnDiff(session, turn, only) {
+        const history = ctx.service<Jade>("jade@1")?.history;
+        if (!history) throw new Error("this jade cannot read session logs (jade@1.history)");
+        const calls = await turnCalls(history, String(session), String(turn));
+        if (!calls) throw new Error(`no turn ${turn} in session ${session}`);
+        const { files: rawFiles } = calls.length ? await turnFiles(session, calls) : { files: new Map() };
+        const matched: { shown: string; entry: (typeof rawFiles extends Map<string, infer V> ? V : never) }[] = [];
+        for (const entry of rawFiles.values()) {
+          const shown = shownName(entry.full);
+          if (path.isAbsolute(shown)) continue;
+          if (only !== undefined && shown !== only) continue;
+          matched.push({ shown, entry });
+        }
+        matched.sort((a, b) => a.shown.localeCompare(b.shown));
+        const files: TurnDiffFile[] = [];
+        for (const { shown, entry } of matched) {
+          if (entry.counted?.binary) {
+            files.push({ path: shown, status: entry.counted.status, added: entry.counted.added, removed: entry.counted.removed, binary: true });
+            continue;
+          }
+          const [before, after] = [await entry.before(), await entry.after()];
+          if (after === undefined) continue;
+          if (before === after) {
+            if (entry.counted) files.push({ path: shown, status: entry.counted.status, added: entry.counted.added, removed: entry.counted.removed, patch: "" });
+            continue;
+          }
+          const meta: FileChange = entry.counted
+            ? { path: shown, status: entry.counted.status, added: entry.counted.added, removed: entry.counted.removed }
+            : (() => {
+                const binary = before?.includes("\0") || after?.includes("\0");
+                const { added, removed } = binary ? { added: 0, removed: 0 } : diffStats(diffLines(before ?? "", after ?? ""));
+                return { path: shown, status: before === null ? "added" : after === null ? "deleted" : "modified", added, removed };
+              })();
+          if (before?.includes("\0") || after?.includes("\0")) {
+            files.push({ ...meta, binary: true });
+            continue;
+          }
+          const { patch } = service.patch!(before ?? "", after ?? "", Infinity);
+          files.push(patch.length > MAX_PATCH ? { ...meta, tooLarge: true } : { ...meta, patch });
+        }
+        if (files.length === 0) throw new Error(only === undefined ? `turn ${turn} changed no files` : `turn ${turn} did not change ${only}`);
+        return { files };
+      },
       async changes(session, toolUseIds) {
         const { files, snapshot } = await turnFiles(session, toolUseIds);
         const out: FileChange[] = [];
@@ -251,7 +332,8 @@ export default definePlugin({
           }
         }
       },
-    } satisfies Undo);
+    };
+    ctx.provide("undo@1", service);
     /** 文件的显示名：恢复前算好（恢复时会删掉新建的文件）。文件可能已经不在了：解析它所在的目录 */
     const shownName = (p: string) => display(cwd, path.join(realPath(path.dirname(p)), path.basename(p)));
     /** 撤销用户自己执行的命令（undo@1.track 记下的一步） */

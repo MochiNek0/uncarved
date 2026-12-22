@@ -13,6 +13,11 @@ export interface ModelGroup {
 /** models@1.options() 返回的当前模型、保存过的模型名和按服务分组的列表 */
 export interface ModelOptions {
   current?: string;
+  /**
+   * 给了会话、而它记着的模型已经不在保存的模型里时，那个模型的名字（这时没有 current）：
+   * 它的请求会失败，前端提示换一个，不拿默认顶替
+   */
+  missing?: string;
   saved: string[];
   groups?: ModelGroup[];
 }

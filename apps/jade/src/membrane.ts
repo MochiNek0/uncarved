@@ -176,8 +176,47 @@ export function wrap<T>(value: T, owner: Owner, depth = 0): T {
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) return value;
   const out: Record<string, unknown> = {};
-  // defineProperty 而不是赋值：JSON.parse 出来的自有键 "__proto__" 赋值会改掉 out 的原型
-  for (const [k, x] of Object.entries(value)) Object.defineProperty(out, k, { value: wrap(x, owner, depth + 1), enumerable: true, writable: true, configurable: true });
+  // defineProperty 而不是赋值：JSON.parse 出来的自有键 "__proto__" 赋值会改掉 out 的原型。
+  // getter 留成 getter，每次读都重新取（例如 SessionManager.current：/clear 换了会话之后要读到新的），以 owner 的身份执行
+  for (const k of Object.keys(value)) {
+    const d = Object.getOwnPropertyDescriptor(value, k)!;
+    if (d.get || d.set) {
+      const { get, set } = d;
+      const wrappedGet = get
+        ? wrapped.has(get)
+          ? get
+          : (() => {
+              const fn = () => {
+                const caller = ambient.getStore();
+                const run = () => invoke(owner, `get ${k}`, () => get.call(value));
+                return caller ? deliver(caller.plugin, run) : run();
+              };
+              wrapped.add(fn);
+              return fn;
+            })()
+        : undefined;
+      const wrappedSet = set
+        ? wrapped.has(set)
+          ? set
+          : (() => {
+              const fn = (v: unknown) => {
+                const caller = ambient.getStore();
+                const arg = caller ? wrap(v, caller) : v;
+                const run = () => void invoke(owner, `set ${k}`, () => set.call(value, arg));
+                return caller ? deliver(caller.plugin, run) : run();
+              };
+              wrapped.add(fn);
+              return fn;
+            })()
+        : undefined;
+      Object.defineProperty(out, k, {
+        enumerable: true,
+        configurable: true,
+        ...(wrappedGet ? { get: wrappedGet } : {}),
+        ...(wrappedSet ? { set: wrappedSet } : {}),
+      });
+    } else Object.defineProperty(out, k, { value: wrap(d.value, owner, depth + 1), enumerable: true, writable: true, configurable: true });
+  }
   return out as T;
 }
 
@@ -185,19 +224,30 @@ export function wrap<T>(value: T, owner: Owner, depth = 0): T {
  * 调用方 caller 手里的服务句柄。每次访问检查：调用方没有过期、提供者仍然有效。
  * 方法以提供者身份执行，参数里的回调归调用方
  */
-export function serviceHandle<T extends object>(service: string, impl: object, provider: Owner, caller: Owner, isLive: () => boolean): T {
-  return new Proxy(Object.create(null) as T, {
+/** 故障注入（测试用，decoupling.md 第 5 节）：包住一次服务方法调用，run 是真正的调用 */
+export type Inject = (call: { service: string; method: string; provider: string; caller: string }) => ((run: () => unknown) => unknown) | undefined;
+
+export function serviceHandle<T extends object>(service: string, impl: object, provider: Owner, caller: Owner, isLive: () => boolean, inject?: Inject): T {
+  const handle = new Proxy(Object.create(null) as T, {
     get(_, prop) {
       if (caller.scope.closed) throw new StaleContext(caller.plugin);
       if (!isLive()) throw new ServiceUnavailable(service, provider.plugin);
-      const v = (impl as Record<string | symbol, unknown>)[prop];
+      const v = deliver(caller.plugin, () => {
+        try {
+          return ambient.run(provider, () => (impl as Record<string | symbol, unknown>)[prop]);
+        } catch (e) {
+          throw PASS_THROUGH(e) ? e : new PluginError(provider.plugin, `${service}.${String(prop)}`, e);
+        }
+      });
       if (typeof v !== "function") return wrap(v, provider);
       const method = v as (...args: unknown[]) => unknown;
       return (...args: unknown[]) => {
         if (caller.scope.closed) throw new StaleContext(caller.plugin);
         if (!isLive()) throw new ServiceUnavailable(service, provider.plugin);
         const a = args.map((x) => wrap(x, caller));
-        return deliver(caller.plugin, () => invoke(provider, `${service}.${String(prop)}`, () => method.apply(impl, a)));
+        const call = () => method.apply(impl, a);
+        const around = inject?.({ service, method: String(prop), provider: provider.plugin, caller: caller.plugin });
+        return deliver(caller.plugin, () => invoke(provider, `${service}.${String(prop)}`, around ? () => around(call) : call));
       };
     },
     has(_, prop) {
@@ -207,4 +257,6 @@ export function serviceHandle<T extends object>(service: string, impl: object, p
       throw new TypeError(`service ${service} is read-only`);
     },
   });
+  wrapped.add(handle);
+  return handle;
 }

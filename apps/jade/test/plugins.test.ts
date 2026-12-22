@@ -25,7 +25,7 @@ test("/plugins lists every plugin's state, why it is not active, and who provide
   const plugin = async (name: string, manifest: object, code: string) => {
     const dir = path.join(home, "plugins", name);
     await mkdir(dir, { recursive: true });
-    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ version: "1.0.0", api: "^1", entry: "index.mjs", ...manifest }));
+    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ version: "1.0.0", api: "^2", entry: "index.mjs", ...manifest }));
     await writeFile(path.join(dir, "index.mjs"), code);
   };
   await plugin("bad", { id: "test/bad" }, `export default { process() { throw new Error("oops"); } };`);

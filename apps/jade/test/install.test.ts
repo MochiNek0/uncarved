@@ -46,7 +46,7 @@ async function world() {
   const plugin = async (dir: string, manifest: object = {}, code = "export default {};") => {
     const target = path.join(src, dir);
     await mkdir(target, { recursive: true });
-    await writeFile(path.join(target, "plugin.json"), JSON.stringify({ version: "1.0.0", api: "^1", entry: "index.mjs", ...manifest }));
+    await writeFile(path.join(target, "plugin.json"), JSON.stringify({ version: "1.0.0", api: "^2", entry: "index.mjs", ...manifest }));
     await writeFile(path.join(target, "index.mjs"), code);
     return target;
   };
@@ -140,7 +140,7 @@ describe("jade plugins add: local directories", () => {
     const installed = path.join(home, "plugins", "test__mono");
     expect(await readRecords(path.join(home, "plugins"))).toMatchObject({ "test/mono": { subdir: "packages/hello" } });
 
-    await writeFile(path.join(src, "mono", "packages", "hello", "plugin.json"), JSON.stringify({ id: "test/mono", version: "1.1.0", api: "^1", entry: "index.mjs" }));
+    await writeFile(path.join(src, "mono", "packages", "hello", "plugin.json"), JSON.stringify({ id: "test/mono", version: "1.1.0", api: "^2", entry: "index.mjs" }));
     await writeFile(path.join(src, "mono", "packages", "hello", "index.mjs"), "export const n = 2;\n");
     expect(await pluginsCommand(["update"], opts)).toContain("updated test/mono 1.0.0 → 1.1.0");
     expect(await readFile(path.join(installed, "index.mjs"), "utf8")).toBe("export const n = 2;\n");
@@ -162,7 +162,7 @@ describe("jade plugins update: local directories", () => {
     expect(await pluginsCommand(["update"], opts)).toBe("current test/local-update (1.0.0)");
 
     await writeFile(path.join(from, "index.mjs"), "export const n = 2;\n");
-    await writeFile(path.join(from, "plugin.json"), JSON.stringify({ id: "test/local-update", version: "1.1.0", api: "^1", entry: "index.mjs" }));
+    await writeFile(path.join(from, "plugin.json"), JSON.stringify({ id: "test/local-update", version: "1.1.0", api: "^2", entry: "index.mjs" }));
     const table = await pluginsCommand(["update", "test/local-update"], opts);
     expect(table).toContain("updated test/local-update 1.0.0 → 1.1.0");
     expect(table).toContain("restart jade");
@@ -193,7 +193,7 @@ describe("jade plugins update: local directories", () => {
     const { home, opts } = await world();
     const dir = path.join(home, "plugins", "test__manual");
     await mkdir(dir, { recursive: true });
-    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/manual", version: "1.0.0", api: "^1", entry: "index.mjs" }));
+    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/manual", version: "1.0.0", api: "^2", entry: "index.mjs" }));
     await writeFile(path.join(dir, "index.mjs"), "export default {};");
     expect(await pluginsCommand(["update", "test/manual"], opts)).toContain('not installed with "jade plugins add"');
   });
@@ -254,7 +254,7 @@ describe("jade plugins add --project", () => {
     const dir = path.join(home, "project", "test__project-update");
     const before = (await hashDir(dir)).hash;
 
-    await writeFile(path.join(from, "plugin.json"), JSON.stringify({ id: "test/project-update", version: "1.1.0", api: "^1", entry: "index.mjs" }));
+    await writeFile(path.join(from, "plugin.json"), JSON.stringify({ id: "test/project-update", version: "1.1.0", api: "^2", entry: "index.mjs" }));
     await writeFile(path.join(from, "index.mjs"), "export const n = 2;\n");
     expect(await pluginsCommand(["update", "test/project-update", "--project"], opts)).toContain("updated test/project-update 1.0.0 → 1.1.0");
 
@@ -274,7 +274,7 @@ describe("jade plugins add: git", () => {
     git("init", "-q");
     git("config", "user.email", "test@example.com");
     git("config", "user.name", "Test");
-    await writeFile(path.join(repo, "plugin.json"), JSON.stringify({ id: "test/git", version: "1.0.0", api: "^1", entry: "index.mjs" }));
+    await writeFile(path.join(repo, "plugin.json"), JSON.stringify({ id: "test/git", version: "1.0.0", api: "^2", entry: "index.mjs" }));
     await writeFile(path.join(repo, "index.mjs"), "export const n = 1;\n");
     git("add", "-A");
     git("commit", "-qm", "one");
@@ -289,7 +289,7 @@ describe("jade plugins add: git", () => {
 
     expect(await pluginsCommand(["update", "test/git"], opts)).toContain("current test/git");
 
-    await writeFile(path.join(repo, "plugin.json"), JSON.stringify({ id: "test/git", version: "1.1.0", api: "^1", entry: "index.mjs" }));
+    await writeFile(path.join(repo, "plugin.json"), JSON.stringify({ id: "test/git", version: "1.1.0", api: "^2", entry: "index.mjs" }));
     await writeFile(path.join(repo, "index.mjs"), "export const n = 2;\n");
     git("add", "-A");
     git("commit", "-qm", "two");
@@ -310,7 +310,7 @@ describe("jade plugins add: npm", () => {
     await mkdir(pkg, { recursive: true });
     const writePackage = async (version: string, n: number) => {
       await writeFile(path.join(pkg, "package.json"), JSON.stringify({ name: "jade-test-plugin", version, type: "module" }));
-      await writeFile(path.join(pkg, "plugin.json"), JSON.stringify({ id: "test/npm", version, api: "^1", entry: "index.mjs" }));
+      await writeFile(path.join(pkg, "plugin.json"), JSON.stringify({ id: "test/npm", version, api: "^2", entry: "index.mjs" }));
       await writeFile(path.join(pkg, "index.mjs"), `export const n = ${n};\n`);
     };
     const tarball = path.join(home, "plugin.tgz");
@@ -345,7 +345,7 @@ describe("jade plugins add: npm", () => {
     const pkg = path.join(home, "stage", "package");
     await mkdir(pkg, { recursive: true });
     await writeFile(path.join(pkg, "package.json"), JSON.stringify({ name: "jade-test-plugin", version: "1.0.0", type: "module" }));
-    await writeFile(path.join(pkg, "plugin.json"), JSON.stringify({ id: "test/npm", version: "1.0.0", api: "^1", entry: "index.mjs" }));
+    await writeFile(path.join(pkg, "plugin.json"), JSON.stringify({ id: "test/npm", version: "1.0.0", api: "^2", entry: "index.mjs" }));
     await writeFile(path.join(pkg, "index.mjs"), "export const n = 1;\n");
     execFileSync("tar", ["-czf", "plugin.tgz", "-C", "stage", "package"], { cwd: home, stdio: "ignore" });
 

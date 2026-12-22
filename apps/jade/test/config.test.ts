@@ -5,7 +5,7 @@ import path from "node:path";
 import { parseManifest, pluginConfig, readConfigFile, type PluginLayer, type PluginSource } from "../src/index.ts";
 
 const source = (layer: PluginLayer, config?: unknown): PluginSource => ({
-  manifest: parseManifest({ id: "x/p", version: "1.0.0", api: "^1", entry: "i.mjs", ...(config ? { config } : {}) }),
+  manifest: parseManifest({ id: "x/p", version: "1.0.0", api: "^2", entry: "i.mjs", ...(config ? { config } : {}) }),
   dir: "/p",
   layer,
 });
@@ -53,7 +53,7 @@ describe("plugin config", () => {
 });
 
 describe("plugin.json exposes", () => {
-  const base = { id: "x/p", version: "1.0.0", api: "^1", entry: "i.mjs", provides: ["svc@1"] };
+  const base = { id: "x/p", version: "1.0.0", api: "^2", entry: "i.mjs", provides: ["svc@1"] };
   test("lists methods of the plugin's own services", () => {
     expect(parseManifest({ ...base, exposes: { "svc@1": ["list", "set"] } }).exposes).toEqual({ "svc@1": ["list", "set"] });
   });

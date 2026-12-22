@@ -2,15 +2,20 @@
 // 文件树展开到哪一层才读那一层（jade 那边的 listDir）；点文件在新 tab 里预览：文本高亮、Markdown 可以渲染、四种图片直接看，
 // 二进制和太大的只给"用默认程序打开"。都是只读的，读的是磁盘上现在的内容，"刷新"或这个工作区一轮改了文件时重读
 
-import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, type Resource, Show, Switch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { messages } from "../i18n.ts";
 import { highlight, langOf, onCodeAction, renderMarkdownFile, sanitize } from "../markdown.ts";
 import { absolute, type PanelHost, resolveRel } from "../panel.ts";
 import { prefs } from "../prefs.ts";
 import { I } from "./icons.tsx";
-import { parts } from "./Review.tsx";
 import { viewImage } from "./Viewer.tsx";
+
+/** 路径拆成目录和文件名：文件名是重点，目录淡一些 */
+export const parts = (path: string) => {
+  const i = path.lastIndexOf("/");
+  return { dir: i >= 0 ? path.slice(0, i + 1) : "", name: path.slice(i + 1) };
+};
 
 const m = messages(
   {
@@ -56,6 +61,12 @@ const m = messages(
 const IMAGES = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
 const extOf = (path: string) => path.match(/\.([A-Za-z0-9]+)$/)?.[1]?.toLowerCase() ?? "";
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/**
+ * 读一个 resource，不挂起外面的 Suspense：右栏整块在 Shell 的 <Suspense> 里，直接读还没读到的 resource 会让整个右栏
+ * 被拿掉再放回来（对话那一栏跟着变宽又变窄，整页闪一下）。没读到过是 undefined（各处自己显示"正在加载"），重读时照旧给上回的
+ */
+export const settled = <T,>(r: Resource<T>): T | undefined => (r.state === "ready" || r.state === "refreshing" ? r.latest : undefined);
 
 type Dir = { entries?: { name: string; dir: boolean; ignored?: true }[]; more?: true; error?: string };
 
@@ -364,7 +375,10 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
     }),
   );
   const open = () => props.openFile(props.cwd, props.path).catch((e: unknown) => props.toast(errText(e)));
-  const t = () => text() as ({ text?: string; binary?: true; tooLarge?: true; error?: string } | undefined);
+  // 都经 settled 读：见它的说明
+  const t = () => settled(text) as { text?: string; binary?: true; tooLarge?: true; error?: string } | undefined;
+  const frame = () => settled(frameUrl);
+  const src = () => settled(url);
 
   return (
     <div class="files">
@@ -420,22 +434,22 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
         <Switch>
           <Match when={image}>
             <Switch>
-              <Match when={url.loading && !url()}>
+              <Match when={!src()}>
                 <p class="t-dim">{m().loading}</p>
               </Match>
-              <Match when={typeof url() === "object" && (url() as { error: string }).error}>{(e) => <p class="t-error">{e()}</p>}</Match>
-              <Match when={typeof url() === "string" && (url() as string)}>
+              <Match when={typeof src() === "object" && (src() as { error: string }).error}>{(e) => <p class="t-error">{e()}</p>}</Match>
+              <Match when={typeof src() === "string" && (src() as string)}>
                 {(src) => <img class="preview-image" src={src()} alt={props.path} onClick={() => viewImage(src(), props.path)} />}
               </Match>
             </Switch>
           </Match>
           <Match when={page && rendered()}>
             <Switch>
-              <Match when={!frameUrl()}>
+              <Match when={!frame()}>
                 <p class="t-dim">{m().loading}</p>
               </Match>
-              <Match when={typeof frameUrl() === "object" && (frameUrl() as { error: string }).error}>{(e) => <p class="t-error">{e()}</p>}</Match>
-              <Match when={props.shown && typeof frameUrl() === "string" && (frameUrl() as string)}>
+              <Match when={typeof frame() === "object" && (frame() as { error: string }).error}>{(e) => <p class="t-error">{e()}</p>}</Match>
+              <Match when={props.shown && typeof frame() === "string" && (frame() as string)}>
                 {/* 两个模式是两个 iframe 元素：只改 sandbox 属性要等下一次导航才生效 */}
                 {(src) => (
                   <Show when={run()} fallback={<iframe class="preview-frame" title={props.path} sandbox="" src={`${src()}?v=${reloads()}`} />}>
