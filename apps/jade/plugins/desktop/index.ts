@@ -20,8 +20,8 @@ import { DesktopUI } from "./ui.ts";
  * 所以请模型把提到的文件写成链接，不写纯文本的 path:line（同 DeepSeek Harness 的提示词）。工作区外的文件（依赖包的源码）右栏也只读地预览
  */
 export const FILE_LINKS =
-  "- The user reads your replies in Jade Desktop, which renders Markdown and opens links to local files in a side preview at the given line. " +
-  "So instead of plain path:line, outside code blocks and commands, link every mention of an existing local file, repeats and tables included: " +
+  "- Your replies are shown in Jade Desktop, which opens links to local files in a preview. " +
+  "So instead of plain path:line, link every mention of an existing local file outside code blocks and commands, repeats and tables included: " +
   "[app.ts:42](</absolute/path/to/app.ts#L42>), with #L42-L50 for a range and no line part when none applies. " +
   "Label a link with the file name (add parent directories only to tell files apart) and keep the full absolute path in the target.";
 

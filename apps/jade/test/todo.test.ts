@@ -72,14 +72,13 @@ describe("todo_write", () => {
     expect(seen).toEqual([[{ content: "one", status: "pending" }]]);
   });
 
-  test("runs in a session without asking, and the prompt mentions it", async () => {
+  test("runs in a session without asking", async () => {
     const todos = [{ content: "one", status: "pending" }];
     const { host, requests } = await scripted([use(["u1", "todo_write", { todos }]), say("done")], { config: NO_FINISH });
     try {
       const s = await host.sessions.open();
       await turn(s, msg("plan it"));
       expect(requests[0]!.tools.map((t) => t.name)).toContain("todo_write");
-      expect(requests[0]!.system.map((x) => x.text).join("\n")).toContain("keep a todo list with todo_write");
       expect(resultText(requests[1]!.messages.at(-1)!.content[0])).toBe("Todo list updated:\n[ ] one");
     } finally {
       await host.close();

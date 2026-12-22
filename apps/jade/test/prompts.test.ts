@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Block, LogEvent, Message, Origin } from "uncarved";
-import { allInstructions } from "../plugins/prompts/prompts.ts";
+import { allInstructions, mainPrompt } from "../plugins/prompts/prompts.ts";
 import { explainEmptyResults, whyEmpty } from "../plugins/prompts/results.ts";
 import { featureHost, msg, reply, results, tempDir, textOf, use } from "./feature-host.ts";
 
@@ -180,3 +180,19 @@ test("a section added in a session goes only into that session's system prompt; 
     await host.close();
   }
 }, 30_000);
+
+describe("mainPrompt", () => {
+  const all = ["ask_user", "grep", "glob", "list_dir", "read_file", "edit_file", "write_file", "bash", "task", "web_fetch", "web_search", "todo_write"];
+
+  test("only mentions tools the request has", () => {
+    const none = mainPrompt(new Set());
+    for (const t of all.filter((t) => t !== "bash" && t !== "task")) expect(none).not.toContain(t);
+    expect(none).toContain("There is no shell in this session");
+    expect(mainPrompt(new Set(all))).not.toContain("There is no shell in this session");
+  });
+
+  // 每次请求都带着它：加一条之前先看能不能并进已有的，或者写在那个工具自己的说明里
+  test("stays short", () => {
+    expect(mainPrompt(new Set(all)).length).toBeLessThan(3000);
+  });
+});

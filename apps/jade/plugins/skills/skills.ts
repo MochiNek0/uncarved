@@ -147,9 +147,8 @@ export function shortDescription(description: string): string {
 export type ListTier = "full" | "short" | "names";
 
 const HEADER =
-  "Skills are packaged instructions for specific kinds of tasks, installed by the user or shipped with the repository. " +
-  "When a task matches a skill's description, call the skill tool with its name before starting, then follow the instructions it returns. " +
-  "Files a skill refers to are relative to its directory, which the skill tool tells you.";
+  "Instructions for specific kinds of tasks. When a task matches a description, call the skill tool with the skill's name before starting, then follow what it returns. " +
+  "Files a skill refers to are relative to its directory, which the tool tells you.";
 
 /**
  * 系统提示词里的 skill 列表；没有要列的 skill 时为 undefined。
@@ -227,12 +226,11 @@ export function skillTool(
   return {
     name: "skill",
     description:
-      'Load the instructions of a skill listed in the system prompt under "# Skills" (give `name`), then follow them. Call it when a task matches the skill\'s description. ' +
-      "When the list there is shortened, give `query` instead to search the skills' full descriptions. " +
-      "To install a new skill, run `jade skills add <source>` in the shell (<source>: a git repository such as user/repo or a URL, an npm package, or a local directory; " +
-      "add `--path <dir>` for one skill inside a repository with several). It installs into " +
-      `${install.user}; add \`--project\` to install into ${install.project} for this project only. ` +
-      "Do not copy skills into .claude/skills. A newly installed skill can be used right away.",
+      'Load the instructions of a skill listed in the system prompt under "# Skills" (give `name`), then follow them. ' +
+      "When the list there is shortened, give `query` instead to search the full descriptions. " +
+      "To install a skill, run `jade skills add <source>` in the shell (a git repository such as user/repo or a URL, an npm package, or a local directory; " +
+      "`--path <dir>` picks one skill of several). It goes into " +
+      `${install.user}, or with \`--project\` into ${install.project}, and can be used right away. Do not copy skills into .claude/skills.`,
     inputSchema: {
       type: "object",
       properties: {

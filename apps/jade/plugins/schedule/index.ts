@@ -231,7 +231,7 @@ function tools(store: ScheduleStore, cwd: string): Tool[] {
     },
     {
       name: "schedule_list",
-      description: `List all scheduled tasks with their id, cron, next run time and title. ${where}`,
+      description: "List all scheduled tasks with their id, cron, next run time and title.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
       effect: "read",
       concurrency: "safe",
