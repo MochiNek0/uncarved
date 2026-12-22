@@ -115,6 +115,8 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
   root.append(button);
 
   let options: ModelOptions | undefined;
+  /** options 是哪个工作区、会话的（ctxKey）：换了会话还没取回来时不拿旧的当真 */
+  let optionsFor: string | undefined;
   let failed: string | undefined;
   let prices = new Map<string, ModelPrice>();
   let pane: "root" | "model" | "effort" = "root";
@@ -147,8 +149,13 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
   };
   const flat = () => shown().flatMap((g) => g.rows);
 
-  /** 按钮上：模型名，有思考力度时加上 */
+  const ctxKey = () => `${ctx.cwd ?? ""}\u0000${ctx.session ?? ""}`;
+  /** options 是现在这个会话的 */
+  const fresh = () => options !== undefined && optionsFor === ctxKey();
+
+  /** 按钮上：模型名，有思考力度时加上。还没取到这个会话的时显示省略号，不说"没有模型"，也不留着上一个会话的 */
   const label = () => {
+    if (!fresh() && !failed) return "…";
     const cur = options?.current;
     if (!cur) return options?.missing ? t().modelMissing(options.missing) : t().noModel;
     const e = effortOf(current());
@@ -156,7 +163,7 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
   };
 
   const drawButton = () => {
-    const missing = !options?.current && !!options?.missing;
+    const missing = fresh() && !options?.current && !!options?.missing;
     button.title = missing ? t().modelMissingHint : t().model;
     button.replaceChildren(h("span", { className: missing ? "label t-warn" : "label", text: label() }), pending ? ctx.icon("busy", { size: 13, spin: true }) : ctx.icon("menu", { size: 13 }));
   };
@@ -179,6 +186,7 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
       }, 150);
     }
     const session = sessionArgs();
+    const forKey = ctxKey();
     ctx
       .call<ModelOptions>("models@1", "options", session)
       // 会话刚关、还没在 jade 里打开：先看新会话的默认
@@ -186,6 +194,7 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
       .then((res) => {
         if (disposed || mine !== seq) return;
         options = res;
+        optionsFor = forKey;
       })
       .catch((e: unknown) => {
         if (disposed || mine !== seq) return;
@@ -209,7 +218,8 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
   };
 
   const choose = async (r: Row) => {
-    if (pending) return;
+    // 列出来的还是上一个会话的：r.current 不作数，等这个会话的取回来
+    if (pending || !fresh()) return;
     if (r.current) return pop?.close();
     pending = key(r);
     draw();
@@ -436,13 +446,22 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
   };
 
   drawButton();
-  // 换了工作区、会话、语言，或者工作区的 jade 重启了：重新取；模型换了（别处换的、/model、一轮结束时）由 models@1 的事件告诉
+  // 换了工作区、会话：马上重新取（按钮先显示省略号）；语言变了、工作区的 jade 重启了：稍等一下合在一起取。
+  // 模型换了（别处换的、/model、一轮结束时）由 models@1 的事件告诉
+  let lastKey = ctxKey();
   const offCtx = ctx.subscribe(() => {
     clearTimeout(prefetchTimer);
+    if (ctxKey() !== lastKey) {
+      lastKey = ctxKey();
+      draw();
+      load();
+      return;
+    }
+    drawButton();
     prefetchTimer = setTimeout(load, 150);
   });
   const offEvents = ctx.on("models@1", () => load());
-  prefetchTimer = setTimeout(load, 150);
+  load();
 
   return () => {
     disposed = true;

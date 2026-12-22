@@ -13,7 +13,7 @@
 // 后者不知道用的是哪个模型，按会话当前的模型算；子 Agent 的用量带着按模型分的（byModel），按它自己用的模型算。状态栏的合计每轮结束时记进 derived，恢复会话后接着算；/cost 每次从整份日志重算。
 
 import type { Usage } from "uncarved";
-import { definePlugin, type SessionContext } from "@uncarved/jade-api";
+import { definePlugin, type Jade, type SessionContext } from "@uncarved/jade-api";
 import type { LogEvent } from "uncarved";
 import type { Commands } from "../commands/types.ts";
 import type { Cost, Price, SessionUsage, SessionUsageEvent } from "./types.ts";
@@ -59,7 +59,13 @@ function publish(b: Board, session: string, info: SessionUsage): void {
   const merged: SessionUsage = { ...prev, ...info };
   if ("limit" in info && !info.limit) delete merged.limit;
   b.usage.set(session, merged);
-  while (b.usage.size > MAX_SESSIONS) b.usage.delete(b.usage.keys().next().value!);
+  // 挤掉最早的，开着的会话（b.restore 里有）不挤：它们的用量只在通知到时才更新，挤掉了就一直是空的
+  if (b.usage.size > MAX_SESSIONS) {
+    for (const k of [...b.usage.keys()]) {
+      if (b.usage.size <= MAX_SESSIONS) break;
+      if (!b.restore.has(k)) b.usage.delete(k);
+    }
+  }
   const event = { session, ...info };
   for (const fn of [...b.listeners]) {
     try {
@@ -131,6 +137,39 @@ export default definePlugin({
     ctx.signal.addEventListener("abort", () => {
       if (board === b) board = undefined;
     });
+    /** 正在从日志算的、算过但没有用量的会话（这个进程里没开过的：重启后点进一个结束了的子 Agent） */
+    const loading = new Set<string>();
+    const empty = new Set<string>();
+    /** 没开着、也没记着的会话：从日志（jade@1.history）算一次，算好经 subscribe 推给订阅的人 */
+    const load = (id: string) => {
+      const history = ctx.service<Jade>("jade@1")?.history;
+      if (!history || loading.has(id) || empty.has(id)) return;
+      loading.add(id);
+      void history(id)
+        .then((events) => {
+          if (ctx.signal.aborted || b.usage.has(id) || b.restore.has(id)) return;
+          const info: SessionUsage = new UsageMeter().replay(events);
+          // 上下文窗口：日志里最后一次回复用的模型
+          const last = events.findLast((e) => e.type === "model.responded" && e.origin?.by === "model");
+          const model = last?.origin?.by === "model" ? last.origin.model : undefined;
+          try {
+            const window = model ? ctx.service<Models>("models@1")?.describe?.(model)?.contextWindow : undefined;
+            if (window) info.limit = window;
+          } catch {
+            // 没有模型的信息：不显示上下文占比
+          }
+          if (Object.keys(info).length === 0) {
+            if (empty.size >= MAX_SESSIONS) empty.clear();
+            empty.add(id);
+            return;
+          }
+          publish(b, id, info);
+        })
+        .catch(() => {
+          // 读不了日志：当作没有用量
+        })
+        .finally(() => loading.delete(id));
+    };
     ctx.provide("cost@1", (caller) => ({
       price,
       usageIn,
@@ -139,8 +178,10 @@ export default definePlugin({
       currencyOf,
       money,
       usage: (session: string) => {
-        b.restore.get(String(session))?.();
-        const u = b.usage.get(String(session));
+        const id = String(session);
+        b.restore.get(id)?.();
+        const u = b.usage.get(id);
+        if (!u && !b.restore.has(id)) load(id);
         return u ? { ...u } : undefined;
       },
       subscribe(fn: (e: SessionUsageEvent) => void) {

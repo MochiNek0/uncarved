@@ -81,6 +81,8 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, ..
 function renderCard(root: HTMLElement, ctx: WebContext): () => void {
   let data: ActivityData | undefined;
   let error: string | undefined;
+  /** 正在取：subscribe 来的重取不叠在一起 */
+  let loading = false;
   let metric: Metric = "turns";
   let disposed = false;
   let tip: HTMLElement | undefined;
@@ -96,14 +98,19 @@ function renderCard(root: HTMLElement, ctx: WebContext): () => void {
 
   const load = async () => {
     error = undefined;
+    loading = true;
     draw();
     try {
-      const raw = await ctx.call("activity@1", "summary");
+      // 不为画这张卡片起 jade：概览页随时会挂载，闲置时结束了的 jade 不该因此又起来；jade 起来时（subscribe）再取
+      const raw = await ctx.call("activity@1", "summary", [], { start: false });
       if (disposed) return;
       data = metricsOf(raw);
     } catch (e) {
       if (disposed) return;
-      error = e instanceof Error ? e.message : String(e);
+      // 取过的留着照旧画
+      if (data === undefined) error = e instanceof Error ? e.message : String(e);
+    } finally {
+      loading = false;
     }
     draw();
   };
@@ -216,9 +223,13 @@ function renderCard(root: HTMLElement, ctx: WebContext): () => void {
     root.append(h("div", "heatmap-foot", statsRow, legend));
   };
 
-  // 换了语言时重画（数据不用重取）
+  // 换了语言时重画（数据不用重取）；还没取到时（jade 没在运行）jade 起来、重连时再取
   let lastLocale = ctx.locale;
   const unsub = ctx.subscribe(() => {
+    if (data === undefined && !loading) {
+      void load();
+      return;
+    }
     if (ctx.locale === lastLocale) return;
     lastLocale = ctx.locale;
     draw();

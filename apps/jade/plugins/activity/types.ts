@@ -16,6 +16,6 @@ export interface ActivityData {
 
 /** activity@1：概览页的方块图经 plugin/call 取 */
 export interface Activity {
-  /** 从 $JADE_HOME/sessions 的日志数；没变的日志用缓存，不再读 */
+  /** 从全部会话的日志数（jade@1.logs、history）；没变的日志用缓存，不再读 */
   summary(): Promise<ActivityData>;
 }

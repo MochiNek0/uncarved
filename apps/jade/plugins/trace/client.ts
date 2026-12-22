@@ -124,15 +124,33 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, ..
   return el;
 }
 
+/**
+ * 切回对话再切回来时视图会重新挂载：按会话记着最近几个视图的步骤、选中的一步、取来的详情、筛选和滚动位置，
+ * 重新挂载时接着用（步骤再从 trace@1.steps 对一遍）
+ */
+interface Kept {
+  t: TraceState;
+  filter: Filter;
+  query: string;
+  follow: boolean;
+  scroll: number;
+}
+const views = new Map<string, Kept>();
+const VIEWS_KEPT = 8;
+
 function renderTrace(root: HTMLElement, ctx: WebContext): () => void {
   const session = ctx.session;
   if (!session) return () => {};
-  const t: TraceState = { steps: [], more: false, details: {} };
-  let loaded = false;
+  const had = views.get(session);
+  views.delete(session);
+  const t: TraceState = had?.t ?? { steps: [], more: false, details: {} };
+  let loaded = had !== undefined;
   let error: string | undefined;
-  let filter: Filter = "all";
-  let query = "";
-  let follow = true;
+  let filter: Filter = had?.filter ?? "all";
+  let query = had?.query ?? "";
+  let follow = had?.follow ?? true;
+  /** 挂载之后经 trace@1 的事件更新过的步骤：比 steps 的回复新，回复里的不盖掉它们 */
+  const pushed = new Set<string>();
   let disposed = false;
   let frame = 0;
   const m = () => (ctx.locale === "zh" ? ZH : EN);
@@ -152,6 +170,7 @@ function renderTrace(root: HTMLElement, ctx: WebContext): () => void {
   box.append(main);
   root.append(box);
   let inspector: HTMLElement | undefined;
+  search.value = query;
 
   search.addEventListener("input", () => {
     query = search.value;
@@ -375,18 +394,28 @@ function renderTrace(root: HTMLElement, ctx: WebContext): () => void {
     for (const el of list.querySelectorAll<HTMLElement>("[data-running]")) el.textContent = duration(Math.max(0, Date.now() - Date.parse(el.dataset.running!)));
   }, 1000);
 
-  // 先订阅再取：回复之前到的步骤也落得进来，回复里已经有更新版本的步骤不覆盖
+  /** 步骤换成新版本：状态、结束时间变了的，记着的详情作废（选中的马上重取） */
+  const update = (steps: readonly Step[]) => {
+    const prev = new Map(t.steps.map((x) => [x.id, x]));
+    putSteps(t, steps);
+    for (const s of steps) {
+      const old = prev.get(s.id);
+      if (old && (old.state !== s.state || old.end !== s.end) && t.details[s.id]) {
+        delete t.details[s.id];
+        if (t.selected === s.id) fetchDetails(s.id);
+      }
+    }
+  };
+
+  // 先订阅再取：回复之前到的步骤也落得进来，挂载后经事件更新过的步骤不拿回复里的盖掉；
+  // 重新挂载时记着的步骤可能旧了，用回复里的换掉
   let loadSeq = 0;
   const loadSteps = () => {
     const mine = ++loadSeq;
     ctx.call<{ steps: Step[]; more: boolean }>("trace@1", "steps", [session]).then(
       (r) => {
         if (disposed || mine !== loadSeq) return;
-        const known = new Set(t.steps.map((x) => x.id));
-        putSteps(
-          t,
-          r.steps.filter((x) => !known.has(x.id)),
-        );
+        update(r.steps.filter((x) => !pushed.has(x.id)));
         t.more ||= r.more;
         error = undefined;
         loaded = true;
@@ -401,34 +430,37 @@ function renderTrace(root: HTMLElement, ctx: WebContext): () => void {
   };
   const off = ctx.on<TraceUpdate>("trace@1", (u) => {
     if (!u || u.session !== session) return;
-    const prev = new Map(t.steps.map((x) => [x.id, x]));
-    putSteps(t, u.steps);
-    for (const s of u.steps) {
-      const old = prev.get(s.id);
-      if (old && (old.state !== s.state || old.end !== s.end) && t.details[s.id]) {
-        delete t.details[s.id];
-        if (t.selected === s.id) fetchDetails(s.id);
-      }
-    }
+    for (const s of u.steps) pushed.add(s.id);
+    update(u.steps);
     changed();
   });
   loadSteps();
 
-  // 换了语言时重画；工作区重启/重连时重新调 trace@1.steps 让新进程继续推送
+  // 换了语言时重画；别的变化（工作区重启、重连，插件加载完……）合在一起，稍后重新调 trace@1.steps 对一遍
   let lastLocale = ctx.locale;
+  let reload: ReturnType<typeof setTimeout> | undefined;
   const unsub = ctx.subscribe(() => {
     if (ctx.locale !== lastLocale) {
       lastLocale = ctx.locale;
       changed();
-    } else {
-      loadSteps();
+      return;
     }
+    clearTimeout(reload);
+    reload = setTimeout(loadSteps, 300);
   });
 
   drawBar();
   drawList();
+  if (had && !had.follow) list.scrollTop = had.scroll;
+  if (t.selected) {
+    if (!t.details[t.selected] || "error" in t.details[t.selected]!) fetchDetails(t.selected);
+    drawInspector();
+  }
   return () => {
     disposed = true;
+    clearTimeout(reload);
+    views.set(session, { t, filter, query, follow, scroll: list.scrollTop });
+    while (views.size > VIEWS_KEPT) views.delete(views.keys().next().value!);
     if (frame) cancelAnimationFrame(frame);
     clearInterval(tick);
     document.removeEventListener("keydown", onKey);

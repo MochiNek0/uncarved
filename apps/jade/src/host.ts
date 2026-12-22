@@ -194,6 +194,10 @@ export class PluginHost {
           if (typeof session !== "string" || !session) throw new TypeError("session must be a non-empty string");
           return this.sessions.history(session, typeof from === "number" && Number.isFinite(from) ? from : undefined);
         },
+        logs: async () => {
+          if (caller.layer === "project") throw pluginCallNotFound("project plugins cannot read session logs");
+          return this.sessions.logs();
+        },
       }),
       provider: this.#core,
     });

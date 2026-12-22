@@ -81,7 +81,8 @@ try {
             allowImportingTsExtensions: true,
             verbatimModuleSyntax: true,
             noUncheckedIndexedAccess: true,
-            skipLibCheck: true,
+            // 发布出去的 .d.ts 也检查：types.d.ts 里有解析不到的 import 时不能悄悄变成 any
+            skipLibCheck: false,
             typeRoots: [path.dirname(nodeTypes)],
             types: ["node"],
           },

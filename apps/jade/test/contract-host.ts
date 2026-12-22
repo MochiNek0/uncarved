@@ -59,6 +59,8 @@ export async function conform(service: string, kit: string, opts: { flags?: stri
       savedEnv.set(k, process.env[k]);
       delete process.env[k];
     }
+    // 不联网：真的 jade/models 列模型、发请求时连到本机一个没人听的端口，马上被拒，不去 api.anthropic.com 等超时
+    process.env.ANTHROPIC_BASE_URL = "http://127.0.0.1:9";
   }
   const user = path.join(home, "plugins");
   const plugin = async (name: string, manifest: object, code: string) => {

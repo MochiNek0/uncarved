@@ -9,6 +9,40 @@
 // - 稳定性：`page` 已经由内置插件（schedule、models、settings、modes、update）在真实页面上验证，`composer` 由 models（模型选择器）、modes（权限模式）验证，`status` 由 cost（用量段）验证，`overview` 由 activity（方块图）验证，`view` 由 trace（轨迹）验证，`panel` 由 undo（diff 审阅）验证；其余插槽目前标为 `@experimental`，
 //   在出现真实插件用法并冻结之前可能调整。
 
+import type { Text } from "./index.ts";
+
+/** 一个改了的文件：卡片里的文件列表、桌面版"这一轮改了哪些文件" */
+export interface FileChange {
+  path: string;
+  status: "added" | "modified" | "deleted";
+  added: number;
+  removed: number;
+}
+
+/**
+ * 卡片里的一块（docs/design/desktop.md 4.3）：宿主的画法，renderers@1 的渲染器、`WebContext.renderBlock` 用的都是它。外壳只认这几种，每种有固定的画法；
+ * 不认识的 type 先问浏览器的 block 插槽，都没有再当 text 画，所以以后加种类不用改协议。路径用工作目录里的相对路径（正斜杠），其余用绝对路径
+ */
+export type CardBlock =
+  /** 带样式的文字，退路 */
+  | { type: "text"; text: Text }
+  | { type: "markdown"; text: string }
+  /** 代码：高亮、行号从 startLine 开始（默认 1） */
+  | { type: "code"; lang?: string; path?: string; text: string; startLine?: number }
+  /** unified diff 的各段（"@@ … @@" 开头，不带 ---/+++ 文件头） */
+  | { type: "diff"; path: string; added: number; removed: number; patch: string }
+  /** 命令的输出，等宽显示；ANSI 颜色由 jade 这一侧去掉 */
+  | { type: "terminal"; command?: string; output: string; exitCode?: number }
+  /** ref 是缩略图的 data URL（最长边 256 px） */
+  | { type: "image"; ref: string; width?: number; height?: number; alt?: string }
+  | { type: "files"; files: FileChange[] }
+  | { type: "table"; columns: string[]; rows: Text[][] }
+  /**
+   * 用户对一组问题的回答（ask_user）：桌面版画成用户那一边的气泡，问题淡色、回答在下面；没有 answer 的是跳过了。
+   * text 是同样内容的纯文字，不认识这一种的前端画它
+   */
+  | { type: "answers"; text: string; answers: { question: string; header?: string; answer?: string }[] };
+
 /** 清理函数，卸载或撤销时调用 */
 export type WebCleanup = void | (() => void);
 
@@ -60,7 +94,7 @@ export interface WebToolbarAction {
 
 /**
  * 插槽：右栏的 tab 种类（jade/undo 的 diff 审阅用它）。
- * `openPanel(id, args)` 打开时 render 的第三个参数是 args（要能 JSON 序列化）；同一种 tab 已经开着时换成新的 args 重新挂载
+ * `openPanel(id, args)` 打开时 render 的第三个参数是 args（要能 JSON 序列化）；同一种 tab 已经开着时：给了 args 就换成新的 args 重新挂载，不给只是切过去（照旧用原来的 args）
  */
 export interface WebPanelKind {
   id: string;
@@ -222,9 +256,11 @@ export interface WebContext {
   readonly session: string | undefined;
   /**
    * 经协议的 `plugin/call` 调用本插件自己在服务端提供的服务（只在 plugin.json 的 `provides` 里的服务被放行，调用照常过膜）。
-   * 参数和返回值必须能 JSON 序列化
+   * 参数和返回值必须能 JSON 序列化。
+   * `start: false`：那个工作区的 jade 没在运行（也没在起）时不为这次调用起它，直接 reject（概览页这类随时会挂载的卡片用，
+   * 不把闲置时结束了的 jade 又拉起来）；默认会起
    */
-  call<T = unknown>(service: string, method: string, args?: readonly unknown[], opts?: { cwd?: string }): Promise<T>;
+  call<T = unknown>(service: string, method: string, args?: readonly unknown[], opts?: { cwd?: string; start?: boolean }): Promise<T>;
   /**
    * 订阅本插件自己的服务推送的事件（协议的 `plugin/subscribe` / `plugin/event`）：服务要有 `subscribe(fn)`，
    * 并在 plugin.json 的 `exposes[service]` 里列出 `"subscribe"`。服务每调用一次 `fn(data)`，这里的 `fn` 收到同一个 `data`

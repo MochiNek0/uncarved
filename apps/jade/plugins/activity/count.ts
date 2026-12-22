@@ -1,17 +1,17 @@
 // jade/activity 的统计（原来是 jade/desktop 的 activity 方法，decoupling.md 4.2）：每天的人工消息、正常完成的轮次、Token 数和估算费用。
-// 都从 $JADE_HOME/sessions 的日志里数。子 Agent 的对话不计消息、轮次和用量（它的用量由 jade/task 等插件记在根会话里）。
-// 日期按本机时区。日志只追加：每个文件按大小和修改时间记一份结果（$JADE_HOME/cache/activity.json），没变的不再读。
+// 都从会话日志里数，经核心的 jade@1.logs（全部会话和版本号）、jade@1.history（读一个会话，可以只读新的部分），
+// 不认日志存在哪、什么格式。子 Agent 的对话不计消息、轮次和用量（它的用量由 jade/task 等插件记在根会话里）。
+// 日期按本机时区。日志只追加：每个会话记一份结果和数到的位置（$JADE_HOME/cache/activity.json），版本没变的不再读，
+// 变了的从上次数到的地方接着数。
 // 用量按（半小时, 模型）合起来记，不是一条请求一条：缓存的大小跟着用过的时段走，不跟着请求数涨；
 // 费用在取的时候按那个半小时开头的单价算，单价改了也跟着变（峰谷价按半小时切，整点、半点的分界都对得上）。
-// 用别的日志存储（store@1）时这个目录是空的，方块图也是空的。
+// 日志存储列不出全部会话时（store@1 没有 list），方块图是空的。
 
 import { randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { createInterface } from "node:readline";
 import type { Cost, Price, UsageSource } from "../cost/types.ts";
-import type { Usage } from "uncarved";
+import type { LogEvent, Usage } from "uncarved";
 import type { ActivityData } from "./types.ts";
 
 const PLUGIN_REQUEST = "";
@@ -118,10 +118,30 @@ interface Counts {
   events: Record<string, Record<string, number>>;
 }
 
-/** 缓存里一个日志文件的结果 */
-interface LogCount extends Counts {
-  size: number;
-  mtime: number;
+/** 数到一半的状态：一轮跨过两次读时接着用 */
+interface Progress {
+  /** 子 Agent 的对话：什么都不计 */
+  child: boolean;
+  /** 有一轮正在跑：这时收到的消息是并进这一轮的（宪法 4.4），不开新的一轮 */
+  open: boolean;
+  /** 正在跑的这一轮是人发起的，或者人中途说了话（插件的自动续写、提醒引出的轮次不是） */
+  human: boolean;
+  /** 人发起的一轮被输出上限截断了（max_tokens）的那天：插件接着续写的轮次仍算它的；没有续写就算中断 */
+  cut?: string;
+}
+
+/** 缓存里一个会话的结果 */
+interface LogCount extends Counts, Progress {
+  /** jade@1.logs 给的版本号 */
+  version: string;
+  /** 数到的最后一个事件的 seq */
+  last: number;
+}
+
+/** 读日志：jade@1 的 logs、history */
+export interface LogSource {
+  logs(): Promise<{ session: string; version: string }[] | undefined>;
+  history(session: string, from?: number): Promise<LogEvent[]>;
 }
 
 export interface ActivityOptions {
@@ -136,7 +156,7 @@ export interface ActivityOptions {
 export type ActivityResult = ActivityData;
 
 /** 缓存的格式；改了数法时加一，旧的作废 */
-const VERSION = 10;
+const VERSION = 11;
 
 /** 本机时区的日期 YYYY-MM-DD */
 export function localDay(at: Date): string {
@@ -146,139 +166,109 @@ export function localDay(at: Date): string {
 
 const emptyCounts = (): Counts => ({ messages: {}, turns: {}, interrupted: {}, usage: [], events: {} });
 
-/** 一行里事件的类型和时间：插件事件很多，只为数条数不整行解析。日志的每行按 v、id、seq、at、type 的顺序开头 */
-const HEAD = /^\{"v":\d+,"id":"[^"]*","seq":\d+,"at":"([^"]+)","type":"([^"]+)"/;
-
 function bump(days: Record<string, number>, day: string, n = 1): void {
   days[day] = (days[day] ?? 0) + n;
 }
 
-interface LogLine {
-  type?: string;
-  at?: string;
-  origin?: { by?: string; model?: string };
-  data?: {
-    kind?: string;
-    content?: { origin?: { by?: string } }[];
-    reason?: string;
-    usage?: unknown;
-    parent?: unknown;
-  };
+interface EventData {
+  kind?: string;
+  content?: { origin?: { by?: string } }[];
+  reason?: string;
+  usage?: unknown;
+  parent?: unknown;
 }
 
-/** 一个日志文件里的各项统计 */
-async function countLog(file: string, cost?: Cost): Promise<Counts> {
-  const counts = emptyCounts();
-  const lines = createInterface({ input: createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity });
-  let first = true;
-  let child = false;
-  /** 有一轮正在跑：这时收到的消息是并进这一轮的（宪法 4.4），不开新的一轮 */
-  let open = false;
-  /** 正在跑的这一轮是人发起的，或者人中途说了话（插件的自动续写、提醒引出的轮次不是） */
-  let human = false;
-  /** 人发起的一轮被输出上限截断了（max_tokens）的那天：插件接着续写的轮次仍算它的；没有续写就算中断 */
-  let cut: string | undefined;
-  const slots = new Map<string, UsageSlot>();
-  try {
-    for await (const line of lines) {
-      if (first) {
-        first = false;
-        // 第一行是 session.started：子 Agent 的对话不计消息、轮次和用量
-        if (line.includes('"session.started"') && line.includes('"parent"')) {
-          try {
-            const e = JSON.parse(line) as LogLine;
-            if (e.type === "session.started" && e.data?.parent) child = true;
-          } catch {}
-        }
-        // 子 Agent 的对话什么都不计：不用往下读
-        if (child) break;
-      }
-      // 插件事件只数条数（不解析）；带用量的还要往下走
-      const head = HEAD.exec(line);
-      if (head && head[2]!.includes("/")) {
-        const at = new Date(head[1]!);
-        if (!Number.isNaN(at.getTime())) bump((counts.events[head[2]!] ??= {}), localDay(at));
-      }
-      // 先按字面筛：绝大多数行是模型的回复和工具结果，不解析
-      if (!line.includes('"input.received"') && !line.includes('"turn.ended"') && !line.includes('"usage"')) continue;
-      let e: LogLine;
-      try {
-        e = JSON.parse(line) as LogLine;
-      } catch {
-        continue; // 写到一半的行
-      }
-      if (typeof e.at !== "string") continue;
-      const at = new Date(e.at);
-      if (Number.isNaN(at.getTime())) continue;
-      const day = localDay(at);
+const fresh = (): LogCount => ({ ...emptyCounts(), child: false, open: false, human: false, version: "", last: 0 });
 
-      // /retry 也开始一轮（只在空闲时收）：之后中途说的话并进它，不另算一轮
-      if (e.type === "input.received" && e.data?.kind === "retry") {
-        open = true;
-        continue;
-      }
-      if (e.type === "input.received" && e.data?.kind === "message") {
-        const content = e.data.content;
-        // 内核把所有 input.received 的 origin 都写成 user；真正的人工消息看内容块的 origin。
-        // 空 content 是旧日志里的简写，退回事件的 origin。
-        const fromUser = Array.isArray(content) && (content.length === 0 ? e.origin?.by === "user" : content.some((b) => b?.origin?.by === "user"));
-        if (fromUser) bump(counts.messages, day);
-        // 一轮进行中收到的：并进这一轮，人说了话这一轮就算人的
-        if (open) {
-          if (fromUser) human = true;
-          continue;
-        }
-        open = true;
-        if (cut !== undefined && !fromUser) {
-          human = true; // jade/continue 的续写：还是那个人的任务
-        } else {
-          if (cut !== undefined) bump(counts.interrupted, cut);
-          human = fromUser;
-        }
-        cut = undefined;
-        continue;
-      }
-      if (e.type === "turn.ended") {
-        open = false;
-        // 插件自动续写、待办提醒引出的轮次不算；被截断的先记下，看下一条输入是不是续写
-        if (!human) continue;
-        human = false;
-        if (e.data?.reason === "max_tokens") cut = day;
-        else bump(e.data?.reason === "end" ? counts.turns : counts.interrupted, day);
-        continue;
-      }
-      // 子 Agent 的用量按它自己用的模型分开（cost@1.usagesIn），各按各的单价
-      for (const used of extractUsages(e, cost)) {
-        const slot = Math.floor(at.getTime() / SLOT_MS) * SLOT_MS;
-        const key = `${slot} ${used.model}`;
-        let s = slots.get(key);
-        if (!s) slots.set(key, (s = { at: slot, model: used.model, usage: {} }));
-        addUsage(s.usage, used.usage);
-      }
+/** 接着数一个会话的事件（按 seq 顺序），改的是 c */
+function countEvents(c: LogCount, events: readonly LogEvent[], cost?: Cost): void {
+  const slots = new Map<string, UsageSlot>(c.usage.map((u) => [`${u.at} ${u.model}`, u]));
+  for (const e of events) {
+    c.last = Math.max(c.last, e.seq);
+    // 第一条是 session.started：子 Agent 的对话不计消息、轮次和用量
+    if (e.type === "session.started" && (e.data as EventData | undefined)?.parent) c.child = true;
+    if (c.child) continue;
+    const at = new Date(e.at);
+    if (Number.isNaN(at.getTime())) continue;
+    const day = localDay(at);
+    const data = (typeof e.data === "object" && e.data !== null ? e.data : {}) as EventData;
+    // 插件事件数条数：取的时候问渲染器哪些是用户说的话
+    if (e.type.includes("/")) bump((c.events[e.type] ??= {}), day);
+
+    // /retry 也开始一轮（只在空闲时收）：之后中途说的话并进它，不另算一轮
+    if (e.type === "input.received" && data.kind === "retry") {
+      c.open = true;
+      continue;
     }
-  } finally {
-    lines.close();
+    if (e.type === "input.received" && data.kind === "message") {
+      const content = data.content;
+      // 内核把所有 input.received 的 origin 都写成 user；真正的人工消息看内容块的 origin。
+      // 空 content 是旧日志里的简写，退回事件的 origin。
+      const fromUser = Array.isArray(content) && (content.length === 0 ? e.origin?.by === "user" : content.some((b) => b?.origin?.by === "user"));
+      if (fromUser) bump(c.messages, day);
+      // 一轮进行中收到的：并进这一轮，人说了话这一轮就算人的
+      if (c.open) {
+        if (fromUser) c.human = true;
+        continue;
+      }
+      c.open = true;
+      if (c.cut !== undefined && !fromUser) {
+        c.human = true; // jade/continue 的续写：还是那个人的任务
+      } else {
+        if (c.cut !== undefined) bump(c.interrupted, c.cut);
+        c.human = fromUser;
+      }
+      delete c.cut;
+      continue;
+    }
+    if (e.type === "turn.ended") {
+      c.open = false;
+      // 插件自动续写、待办提醒引出的轮次不算；被截断的先记下，看下一条输入是不是续写
+      if (!c.human) continue;
+      c.human = false;
+      if (data.reason === "max_tokens") c.cut = day;
+      else bump(data.reason === "end" ? c.turns : c.interrupted, day);
+      continue;
+    }
+    // 带用量的事件（模型的回复、插件记的用量）：子 Agent 的用量按它自己用的模型分开（cost@1.usagesIn），各按各的单价
+    if (data.usage === undefined) continue;
+    for (const used of extractUsages(e as UsageSource, cost)) {
+      const slot = Math.floor(at.getTime() / SLOT_MS) * SLOT_MS;
+      const key = `${slot} ${used.model}`;
+      let s = slots.get(key);
+      if (!s) slots.set(key, (s = { at: slot, model: used.model, usage: {} }));
+      addUsage(s.usage, used.usage);
+    }
   }
-  // 截断之后日志就结束了：没有续写，算中断（日志再长出来时整份重数）
-  if (cut !== undefined) bump(counts.interrupted, cut);
-  counts.usage = [...slots.values()];
-  return counts;
+  c.usage = [...slots.values()];
+}
+
+/** 读一个会话变了的部分接着数；日志不是接着上次的（被改写了）就整份重数 */
+async function recount(source: LogSource, session: string, version: string, old: LogCount | undefined, cost?: Cost): Promise<LogCount> {
+  if (old && old.last > 0) {
+    const events = await source.history(session, old.last + 1);
+    if (events.length === 0 || events[0]!.seq === old.last + 1) {
+      const next: LogCount = structuredClone(old);
+      countEvents(next, events, cost);
+      next.version = version;
+      return next;
+    }
+  }
+  const next = fresh();
+  countEvents(next, await source.history(session), cost);
+  next.version = version;
+  return next;
 }
 
 /** 进程里的那份（按 home）：同一个 jade 里第二次取不用再读缓存文件 */
 const memory = new Map<string, Record<string, LogCount>>();
 
-/** 全部会话每天的活跃度；sessions 目录不存在时是空的 */
-export async function activity(home: string, options: ActivityOptions = {}): Promise<ActivityResult> {
+/** 全部会话每天的活跃度；列不出会话时是空的 */
+export async function activity(source: LogSource, home: string, options: ActivityOptions = {}): Promise<ActivityResult> {
   const result: ActivityResult = { messages: {}, turns: {}, interrupted: {}, tokens: {}, costs: {} };
-  const dir = path.join(home, "sessions");
   const cacheFile = path.join(home, "cache", "activity.json");
-  let names: string[];
-  try {
-    names = (await readdir(dir)).filter((n) => n.endsWith(".jsonl"));
-  } catch {
-    return result;
-  }
+  const logs = await source.logs();
+  if (!logs) return result;
   let cache = memory.get(home);
   if (!cache) {
     try {
@@ -290,24 +280,24 @@ export async function activity(home: string, options: ActivityOptions = {}): Pro
   }
   const next: Record<string, LogCount> = {};
   let changed = false;
-  for (const name of names) {
-    const file = path.join(dir, name);
-    let st;
-    try {
-      st = await stat(file);
-    } catch {
-      continue; // 刚被删掉
+  for (const { session, version } of logs) {
+    const old = cache[session];
+    if (old && old.version === version) {
+      next[session] = old;
+      continue;
     }
-    const old = cache[name];
-    if (old && old.size === st.size && old.mtime === st.mtimeMs) {
-      next[name] = old;
+    // 子 Agent 的对话什么都不计：变了也不用读
+    if (old?.child) {
+      next[session] = { ...old, version };
+      changed = true;
       continue;
     }
     try {
-      next[name] = { size: st.size, mtime: st.mtimeMs, ...(await countLog(file, options.cost)) };
+      next[session] = await recount(source, session, version, old, options.cost);
       changed = true;
     } catch {
       // 读不了的跳过，下次再试
+      if (old) next[session] = old;
     }
   }
   if (Object.keys(cache).some((n) => !next[n])) changed = true;
@@ -341,6 +331,8 @@ export async function activity(home: string, options: ActivityOptions = {}): Pro
     for (const [day, n] of Object.entries(f.messages)) bump(result.messages, day, n);
     for (const [day, n] of Object.entries(f.turns)) bump(result.turns, day, n);
     for (const [day, n] of Object.entries(f.interrupted)) bump(result.interrupted, day, n);
+    // 截断之后日志就结束了（还没有续写）：先算中断，续写来了再数时改过来
+    if (f.cut !== undefined && !f.child) bump(result.interrupted, f.cut);
     for (const [type, days] of Object.entries(f.events)) {
       if (!userEvent(type)) continue;
       for (const [day, n] of Object.entries(days)) bump(result.messages, day, n);

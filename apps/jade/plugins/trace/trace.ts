@@ -3,7 +3,7 @@
 // 每一步只带一行预览，完整的输入、输出经 trace@1.details 取。
 
 import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
-import { type SystemSection, SystemTracker } from "./system.ts";
+import { type SystemSection, SystemTracker } from "@uncarved/jade-api";
 
 /** 一次请求发出的系统提示词（第一次和变了时才记进日志，见 system.ts），按请求的 seq 放进轨迹 */
 export interface SystemSnapshot {

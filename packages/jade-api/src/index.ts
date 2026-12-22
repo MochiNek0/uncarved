@@ -36,7 +36,11 @@ export interface Manifest {
   runtime?: { command: string; args?: string[] };
   /** 浏览器里跑的 ES 模块（相对插件目录），由 jade/webui 加载（web.md 第 6 节）；项目层插件不加载 */
   client?: string;
-  /** 浏览器页的静态元数据：声明后首屏不加载 client.js，打开对应页面时再按需加载 */
+  /**
+   * 浏览器页的静态元数据：声明后首屏不加载 client.js，打开对应页面时再按需加载。
+   * 所以只给只登记 `page` 的插件用：在首屏就要出现的插槽（composer、status、overview、view、panel、block……）里登记东西的插件
+   * 不要声明它，否则那些控件要等用户打开这一页才出现（jade/models、jade/modes 因此不声明）
+   */
   clientPages?: ClientPageManifest[];
   /**
    * 浏览器一侧（插件自己的 client、宿主界面）经 plugin/call / jade@1.call 能调用的方法，按服务列出：
@@ -116,6 +120,51 @@ export function plainText(text: Text | undefined): string {
   if (typeof text === "string") return stripVTControlCharacters(text);
   if (Array.isArray(text)) return (text as readonly Text[]).map(plainText).join("");
   return stripVTControlCharacters(String((text as Span).text ?? ""));
+}
+
+/**
+ * 发给模型的系统提示词里的一段。`model.requested` 只记 `requestHash`，所以核心在每个会话里挂一个排在最后的
+ * `model.before` hook，把发出的系统提示词记进日志（`derived.recorded`，键 `SYSTEM_KEY`，整值是全部段落，
+ * 和上次记的不一样时才记）。它排在那次的 `model.requested` 之前；对话项、轨迹都从日志读，用 `SystemTracker` 跟着它
+ */
+export interface SystemSection {
+  /** 加这一段的插件（`origin.id`），工具加的是工具名，其余是 origin.by */
+  plugin: string;
+  /** 来自哪个文件（插件给的 `origin.source.path`） */
+  source?: string;
+  text: string;
+  trusted: boolean;
+  stable: boolean;
+}
+
+/** 日志里记系统提示词的键（核心的命名空间） */
+export const SYSTEM_KEY = "jade/core/system";
+
+/** 旧版 jade（0.9 及以前）由 jade/desktop 记的键：读旧日志时照样认 */
+const LEGACY_SYSTEM_KEYS: readonly string[] = ["jade/desktop/system"];
+
+/**
+ * 按日志顺序跟着系统提示词：`derived.recorded` 交给 recorded，紧接着的 `model.requested` 调 take 取走；
+ * 取到的带上之前那份（第一次没有）
+ */
+export class SystemTracker {
+  #last: SystemSection[] | undefined;
+  #pending: { sections: SystemSection[]; previous?: SystemSection[] } | undefined;
+
+  /** derived.recorded：是系统提示词的就记下 */
+  recorded(key: string, value: unknown): void {
+    if ((key !== SYSTEM_KEY && !LEGACY_SYSTEM_KEYS.includes(key)) || !Array.isArray(value)) return;
+    const sections = value as SystemSection[];
+    this.#pending = { sections, ...(this.#last ? { previous: this.#last } : {}) };
+    this.#last = sections;
+  }
+
+  /** model.requested：这次请求前新记的系统提示词，没有时 undefined */
+  take(): { sections: SystemSection[]; previous?: SystemSection[] } | undefined {
+    const p = this.#pending;
+    this.#pending = undefined;
+    return p;
+  }
 }
 
 /** 一段带样式的文字 */
@@ -480,6 +529,12 @@ export interface Jade {
    * 项目层插件不能用（reject）；读得到全部会话，用的插件自己负责不把内容送到不该去的地方
    */
   history?(session: string, from?: number): Promise<LogEvent[]>;
+  /**
+   * 全部会话的日志：会话 ID 和版本号，日志变了版本号就变（统计全部会话的插件按它增量读，版本没变的不用再读，
+   * 变了的用 `history(session, from)` 只读新的部分）。日志存储（store@1）列不出来时是 undefined。
+   * 项目层插件不能用（reject）
+   */
+  logs?(): Promise<{ session: string; version: string }[] | undefined>;
 }
 
 /** 一个插件在这次启动里的状态（和 PluginState 一致，这里不 import 宿主） */

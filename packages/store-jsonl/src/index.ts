@@ -88,6 +88,8 @@ const BLOB_EXT: Record<string, string> = {
   "video/quicktime": "mov",
 };
 const BLOB_NAME = /^[0-9a-f]{64}\.[a-z0-9]+$/;
+/** 一行日志的开头：v、id、seq 按这个顺序写（LogEvent 的键序），增量读时不解析就能跳过 */
+const SEQ_HEAD = /^\{"v":\d+,"id":"[^"\\]*","seq":(\d+)[,}]/;
 
 export class JsonlLogStore implements LogStore {
   readonly dir: string;
@@ -295,6 +297,11 @@ export class JsonlLogStore implements LogStore {
           pending.length = 0;
           start = nl + 1;
           line++;
+          // 增量读：行首就有 seq（v、id、seq 的顺序），比 fromSeq 小的不解析
+          if (fromSeq > 1) {
+            const head = SEQ_HEAD.exec(text);
+            if (head && Number(head[1]) < fromSeq) continue;
+          }
           let e: LogEvent;
           // 指向单独存放的内容的地方（只在行里出现过 "$blob" 时才找）
           const refs: Record<string, unknown>[] = [];
@@ -312,6 +319,31 @@ export class JsonlLogStore implements LogStore {
     } finally {
       await fh.close();
     }
+  }
+
+  /**
+   * 全部会话的日志：ID（小写，同文件名）和一个版本号，日志变了版本号就变（大小和修改时间）。
+   * 只读目录、不读内容；目录不存在时是空的。统计全部会话的插件（jade/activity）经 jade@1.logs 用它，版本没变的不用再读
+   */
+  async list(): Promise<{ sessionId: string; version: string }[]> {
+    let names: string[];
+    try {
+      names = await readdir(this.dir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
+    const out: { sessionId: string; version: string }[] = [];
+    for (const name of names) {
+      if (!name.endsWith(".jsonl")) continue;
+      try {
+        const st = await stat(path.join(this.dir, name));
+        out.push({ sessionId: name.slice(0, -".jsonl".length), version: `${st.size}:${st.mtimeMs}` });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; // 刚被删掉的跳过
+      }
+    }
+    return out.sort((a, b) => a.sessionId.localeCompare(b.sessionId));
   }
 
   /**

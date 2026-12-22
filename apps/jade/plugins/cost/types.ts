@@ -53,7 +53,10 @@ export interface Cost {
   currencyOf?(p: Price): string;
   /** 货币 → 金额写成一句："$0.12 + ¥0.80" */
   money?(amounts: Record<string, number>): string;
-  /** 这个进程里一个会话（含子 Agent 的会话）现在的用量；没见过这个会话时 undefined */
+  /**
+   * 一个会话（含子 Agent 的会话）现在的用量。这个进程里没开过的会话（例如重启后看一个结束了的子 Agent）先返回 undefined，
+   * 同时从它的日志算一次（jade@1.history），算好经 subscribe 推出来
+   */
   usage?(session: string): SessionUsage | undefined;
   /** 用量变了时调用（回复输出中大约每 500 ms 一次）；返回取消订阅。浏览器一半经 plugin/event 收到同样的内容 */
   subscribe?(fn: (e: SessionUsageEvent) => void): () => void;

@@ -1118,7 +1118,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   // 插件的浏览器一半：打开/关闭侧栏页、经 plugin/call 调用本插件的服务、在指定工作区发消息（docs/design/web.md 第 6 节）
   const showPage = (id: string | undefined) => setState("page", id);
 
-  async function pluginCall<T = unknown>(plugin: string, service: string, method: string, args: readonly unknown[] = [], cwd?: string): Promise<T> {
+  /** start 为 false：工作区的 jade 没在运行也没在起时不为这次调用起它（WebContext.call 的 start） */
+  async function pluginCall<T = unknown>(plugin: string, service: string, method: string, args: readonly unknown[] = [], cwd?: string, start = true): Promise<T> {
     let ws = cwd ? ensureWorkspace(cwd, false) : settingsWs();
     // 界面刚起来、还不知道用哪个工作区（概览页的卡片挂载时 boot 还没走到）：等 boot 定下来再调用，不当作 jade 没在运行
     if (!ws && !booted) {
@@ -1127,6 +1128,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       ws = settingsWs();
     }
     if (!ws) throw new Error(m().notRunning);
+    if (!start && !conns.has(ws) && !starting.has(ws)) throw new Error(m().notRunning);
     const r = await request<{ result?: T }>(ws, "plugin/call", { plugin, service, method, args: [...args] });
     return r.result as T;
   }

@@ -1,12 +1,24 @@
 // jade --desktop 的协议里外壳用到的数据形状（docs/design/desktop.md 第 4 节）。
-// Text、卡片的块、FileChange 直接用 jade-api 的类型；Item 照 jade/desktop 的 items.ts 写一份（它不在 jade-api 里）。
+// Text、卡片的块、FileChange 直接用 jade-api 的类型；Item、SessionSummary 是协议里的形状，照 jade/desktop 写一份：
+// 界面不 import 插件（test/boundaries.test.ts），协议的形状由 PROTOCOL 管着。
 
 import type { StatusSegment, Text, UpdateChannel } from "@uncarved/jade-api";
-import type { CardBlock, FileChange } from "../../plugins/renderers/types.ts";
-import type { SessionSummary } from "../../plugins/sessions/types.ts";
+import type { CardBlock, FileChange } from "@uncarved/jade-api/web";
 import type { Usage } from "uncarved";
 
-export type { CardBlock, FileChange, SessionSummary, StatusSegment, Text, UpdateChannel, Usage };
+/** workspaces/list 里的一个会话（jade/sessions 的 SessionSummary） */
+export interface SessionSummary {
+  id: string;
+  cwd: string;
+  /** 标题：用户起的名字，否则模型起的，否则第一条消息的开头 */
+  title: string;
+  /** 标题是谁起的：user 是用户改的名字，model 是模型总结的；没有时是第一条消息的开头 */
+  titledBy?: "user" | "model";
+  /** 最近一次使用的时间（ISO） */
+  at: string;
+}
+
+export type { CardBlock, FileChange, StatusSegment, Text, UpdateChannel, Usage };
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
 

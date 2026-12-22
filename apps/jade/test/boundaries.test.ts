@@ -122,6 +122,20 @@ test("the core imports nothing from bundled plugins", async () => {
   expect(bad).toEqual([]);
 });
 
+// 界面只负责画，不知道有哪些功能（decoupling.md 4.2）：连插件的类型也不 import，协议里的形状自己写一份
+test("the web interface imports nothing from bundled plugins", async () => {
+  const root = path.resolve(import.meta.dir, "../webui/src");
+  const bad: string[] = [];
+  for (const e of await readdir(root, { recursive: true, withFileTypes: true })) {
+    if (!e.isFile() || !/\.tsx?$/.test(e.name)) continue;
+    const file = path.join(e.parentPath, e.name);
+    for (const m of (await readFile(file, "utf8")).matchAll(/(?:from|import\()\s*(["'])((?:\.\.\/)+plugins\/[^"']*|@uncarved\/jade\/plugins\/[^"']*)\1/g)) {
+      bad.push(`webui/src/${path.relative(root, file).replaceAll("\\", "/")}: ${m[2]}`);
+    }
+  }
+  expect(bad).toEqual([]);
+});
+
 test("the API version the core checks plugins against is the version of @uncarved/jade-api", async () => {
   const pkg = JSON.parse(await readFile(path.resolve(import.meta.dir, "../../../packages/jade-api/package.json"), "utf8"));
   expect(pkg.version).toBe(API_VERSION);

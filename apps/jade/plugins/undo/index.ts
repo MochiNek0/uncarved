@@ -196,27 +196,43 @@ export default definePlugin({
       }
       return { files, snapshot: range !== undefined };
     };
-    /** 一轮（turn 项的 id 是 "t<turn.ended 的 seq>"）的工具调用：上一个 turn.ended 之后到这一个之间，模型回复里的 tool_use */
-    const turnCalls = (events: readonly LogEvent[], turn: string): string[] | undefined => {
+    /**
+     * 每个会话里各轮（turn 项的 id 是 "t<turn.ended 的 seq>"）的工具调用：上一个 turn.ended 之后到这一个之间，模型回复里的 tool_use。
+     * 结束了的轮不会再变：按会话记下读到哪、各轮的调用，审阅里每点一个文件不用再读整份日志，新的轮从上次读到的地方接着读
+     */
+    const turnIndex = new Map<string, { last: number; calls: string[]; turns: Map<number, string[]> }>();
+    const turnCalls = async (history: NonNullable<Jade["history"]>, session: string, turn: string): Promise<string[] | undefined> => {
       const m = /^t(\d+)$/.exec(turn);
       if (!m) return undefined;
       const seq = Number(m[1]);
-      let calls: string[] = [];
-      for (const e of events) {
-        if (e.type === "model.responded") {
-          for (const b of (e.data as { content?: { kind: string; id?: string }[] }).content ?? []) if (b.kind === "tool_use" && b.id) calls.push(b.id);
-        } else if (e.type === "turn.ended") {
-          if (e.seq === seq) return calls;
-          calls = [];
+      let index = turnIndex.get(session);
+      if (index) turnIndex.delete(session); // 挪到最后：最近用的留着
+      if (!index?.turns.has(seq) && !(index && seq <= index.last)) {
+        let events = index ? await history(session, index.last + 1) : [];
+        // 日志不是接着上次的（被改写了）：从头读
+        if (index && events.length > 0 && events[0]!.seq !== index.last + 1) index = undefined;
+        if (!index) events = await history(session);
+        const next = index ?? { last: 0, calls: [], turns: new Map<number, string[]>() };
+        for (const e of events) {
+          next.last = Math.max(next.last, e.seq);
+          if (e.type === "model.responded") {
+            for (const b of (e.data as { content?: { kind: string; id?: string }[] }).content ?? []) if (b.kind === "tool_use" && b.id) next.calls.push(b.id);
+          } else if (e.type === "turn.ended") {
+            next.turns.set(e.seq, next.calls);
+            next.calls = [];
+          }
         }
+        index = next;
       }
-      return undefined;
+      turnIndex.set(session, index);
+      while (turnIndex.size > 8) turnIndex.delete(turnIndex.keys().next().value!);
+      return index.turns.get(seq);
     };
     const service: Undo = {
       async turnDiff(session, turn, only) {
         const history = ctx.service<Jade>("jade@1")?.history;
         if (!history) throw new Error("this jade cannot read session logs (jade@1.history)");
-        const calls = turnCalls(await history(String(session)), String(turn));
+        const calls = await turnCalls(history, String(session), String(turn));
         if (!calls) throw new Error(`no turn ${turn} in session ${session}`);
         const { files: rawFiles } = calls.length ? await turnFiles(session, calls) : { files: new Map() };
         const matched: { shown: string; entry: (typeof rawFiles extends Map<string, infer V> ? V : never) }[] = [];

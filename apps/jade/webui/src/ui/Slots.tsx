@@ -142,8 +142,8 @@ export function createWebContext(app: App, plugin: string, ws?: string, session?
     get session() {
       return session ?? app.state.current;
     },
-    call: <T = unknown>(service: string, method: string, args: readonly unknown[] = [], opts?: { cwd?: string }) =>
-      app.pluginCall<T>(plugin, service, method, args, opts?.cwd ?? pinnedCwd()),
+    call: <T = unknown>(service: string, method: string, args: readonly unknown[] = [], opts?: { cwd?: string; start?: boolean }) =>
+      app.pluginCall<T>(plugin, service, method, args, opts?.cwd ?? pinnedCwd(), opts?.start !== false),
     send: (text, opts) => {
       const cwd = opts?.cwd ?? pinnedCwd();
       return app.sendIn(text, { ...opts, ...(cwd ? { cwd } : {}) });

@@ -6,5 +6,6 @@
   "client": "./client.js",
   "provides": ["activity@1"],
   "exposes": {"activity@1": ["summary"]},
+  "requires": ["jade@1"],
   "optional": ["cost@1", "models@1", "renderers@1"]
 }

@@ -73,7 +73,7 @@ function typeEntries(exportsField) {
 
 async function snapshot(pkg, work) {
   const outDir = path.join(work, pkg.name.replaceAll("/", "__"));
-  const r = spawnSync(process.execPath, [tsc, "-p", path.join(repo, pkg.dir, "tsconfig.build.json"), "--emitDeclarationOnly", "--outDir", outDir, "--sourceMap", "false", "--declarationMap", "false"], { encoding: "utf8" });
+  const r = spawnSync(process.execPath, [tsc, "-p", path.join(repo, pkg.dir, "tsconfig.build.json"), "--emitDeclarationOnly", "--customConditions", "bun", "--outDir", outDir, "--sourceMap", "false", "--declarationMap", "false"], { encoding: "utf8" });
   if (r.status !== 0) throw new Error(`tsc for ${pkg.name} failed:\n${r.stdout}${r.stderr}`);
   const entries = typeEntries(pkg.exports);
   // 带 * 的、声明在 dist 里的入口（@uncarved/jade 的 ./contracts/*）：展开成输出目录里实际有的文件

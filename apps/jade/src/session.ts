@@ -23,6 +23,7 @@ import {
   type RuntimeNotice,
   type SessionRef,
   type State,
+  type SystemSegment,
   type Tool,
   type UserInput,
 } from "uncarved";
@@ -31,6 +32,7 @@ import {
   PluginError,
   ServiceUnavailable,
   StaleContext,
+  SYSTEM_KEY,
   type OpenOptions,
   type PluginModule,
   type PluginSource,
@@ -45,6 +47,7 @@ import {
   type SessionUI,
   type SpawnOptions,
   type StatusSegment,
+  type SystemSection,
   type Text,
   type ToolMeta,
   type UI,
@@ -140,7 +143,11 @@ export const DEFAULT_CLOSE_TIMEOUT_MS = 10_000;
  * store@1 的契约：内核的 LogStore，加一个可选的 release（宿主离开会话时调用），存储可以丢掉为它缓存的状态，
  * 之后再写也必须照常工作。这是 jade 和存储之间的约定，不属于内核（宪法 4.3）
  */
-export type HostStore = LogStore & { release?(sessionId: string): void | Promise<void> };
+export type HostStore = LogStore & {
+  release?(sessionId: string): void | Promise<void>;
+  /** 全部会话的日志：ID 和版本号（日志变了版本号就变）。可选：没有它时 jade@1.logs 返回 undefined */
+  list?(): Promise<{ sessionId: string; version: string }[]>;
+};
 
 type Job = { run: () => Promise<void>; resolve: () => void; reject: (e: unknown) => void };
 
@@ -549,7 +556,7 @@ export class Sessions implements SessionManager {
   #started = new Map<LiveSession, StartedSession>();
   /** start 开的、正在离开的会话：小写的 id → 离开完 */
   #leaving = new Map<string, Promise<void>>();
-  #store: LogStore | undefined;
+  #store: HostStore | undefined;
   /** 这个进程开着的会话（包括正在打开的）：清理时不删 */
   #live = new Set<string>();
   /**
@@ -652,6 +659,14 @@ export class Sessions implements SessionManager {
     } catch {
       return [];
     }
+  }
+
+  /** 全部会话的日志和版本号（jade@1.logs）；存储列不出来时 undefined */
+  async logs(): Promise<{ session: string; version: string }[] | undefined> {
+    const store = this.#host.service<HostStore>("store@1", this.#host.core) ?? (this.#store ??= this.#defaultStore());
+    if (typeof store.list !== "function") return undefined;
+    const all = await store.list();
+    return all.map((l) => ({ session: String(l.sessionId), version: String(l.version) }));
   }
 
   /** delete 能不能用：会话存在插件给的存储（store@1）里时不能 */
@@ -1209,7 +1224,21 @@ export class Sessions implements SessionManager {
   #corePlugin(s: LiveSession): Plugin {
     const gate = (call: { tool: { effect: string } }): GateResult =>
       this.#guarded(s) || call.tool.effect === "read" ? { decision: "abstain" } : { decision: "deny", reason: NO_APPROVAL_REASON };
-    return kernelPlugin({ id: CORE_PLUGIN_ID, version: API_VERSION, layer: "distro", hooks: [{ kind: "gate", point: "tool.gate", fn: gate }] });
+    // 发出的系统提示词：排在最后，看到的是别的插件都加完了的；和日志里上次记的不一样时写进日志（jade-api 的 SYSTEM_KEY）
+    const system = async (req: { system: readonly SystemSegment[] }, hook: { derived: Readonly<Record<string, unknown>>; record(key: string, value: unknown): Promise<void> }) => {
+      const sections = systemSections(req.system);
+      if (JSON.stringify(hook.derived[SYSTEM_KEY]) !== JSON.stringify(sections)) await hook.record(SYSTEM_KEY, sections);
+    };
+    return kernelPlugin({
+      id: CORE_PLUGIN_ID,
+      version: API_VERSION,
+      layer: "distro",
+      needs: ["log:record"],
+      hooks: [
+        { kind: "gate", point: "tool.gate", fn: gate },
+        { kind: "transform", point: "model.before", order: Number.MAX_SAFE_INTEGER, optional: true, fn: system },
+      ],
+    });
   }
 
   /**
@@ -1396,6 +1425,16 @@ function alive(pid: number): boolean {
  * 恢复的会话等着批准插件变化，而变的只有前端插件（终端界面换成桌面版之类）：前端不进会话的状态，换了不用问人。
  * 加进来的前端插件也不能交给内核工具或 hook，否则照常问
  */
+/** 发给模型的系统提示词 → 记进日志的段落（jade-api 的 SystemSection） */
+function systemSections(system: readonly SystemSegment[]): SystemSection[] {
+  return system.map((s) => {
+    const o = s.origin;
+    const plugin = o.by === "plugin" ? o.id : o.by === "tool" ? o.name : o.by;
+    const source = o.by === "plugin" ? o.source?.path : undefined;
+    return { plugin, ...(source ? { source } : {}), text: s.text, trusted: s.trust === "trusted", stable: s.stability === "stable" };
+  });
+}
+
 function frontendsOnly(state: State, frontends: ReadonlySet<string> | undefined, plugins: Plugin[]): boolean {
   if (!frontends || state.held?.resolution !== "ask") return false;
   const was = new Map(state.plugins.map((p) => [p.id, p.version]));

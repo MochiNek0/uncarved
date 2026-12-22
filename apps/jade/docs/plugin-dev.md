@@ -74,7 +74,7 @@ export default definePlugin({
 
 - `@uncarved/jade-api` 主要是类型和 `definePlugin`（原样返回传给它的对象，只为了让编辑器知道 `ctx` 的类型），另有几个小工具（主入口的 `plainText`、`errorText`，子路径 `/rpc`、`/web`；旧子路径 `/services`、`/frontend`、`/diff`、`/usage` 已在 2.0 移除），都不依赖 jade 本身。要写进 `dependencies`，不能写进 `devDependencies`：`jade plugins add` 装依赖时不装开发依赖。
 - 别的插件提供的服务（`commands@1`、`prompts@1`、`approval@1`……）的类型在 `@uncarved/jade/plugins/<插件名>/types`（例如 `@uncarved/jade/plugins/commands/types`）。`ctx.require` 取 `requires` 里的服务，`ctx.service` 取 `optional` 里的，没有提供者时返回 `undefined`。
-- 若插件还提供浏览器界面（`manifest.client`），请把前端入口打成单文件 ESM 并使用 `@uncarved/jade-api/web` 的插槽类型；`ctx.call(service, method, args)` 能调用的服务方法要在 `plugin.json` 的 `exposes` 里列出来。
+- 若插件还提供浏览器界面（`manifest.client`），请把前端入口打成单文件 ESM 并使用 `@uncarved/jade-api/web` 的插槽类型；`ctx.call(service, method, args)` 能调用的服务方法要在 `plugin.json` 的 `exposes` 里列出来。只登记设置页、侧栏页的插件可以声明 `clientPages`，让 `client.js` 等打开那一页再加载；在输入框、状态栏、概览页、会话视图、右栏这些首屏插槽里登记东西的插件不要声明它，否则控件要等打开那一页才出现。
 - 不要 import `@uncarved/jade` 的运行时模块（仅限 `import type` 引入 `@uncarved/jade/plugins/*/types`）：加载运行时会引入第二份宿主。运行时要用的东西都从 `ctx` 拿。
 - 入口可以直接是 `.ts`，Node 22.18+ 和 Bun 都能加载，不用编译。在 Node 上只能用不需要转换就能去掉类型的语法（不能用 `enum`、`namespace`、参数属性），只导入类型时要写成 `import type`。
 - jade 抛给插件的错误（`PluginError`、`StaleContext`、`ServiceUnavailable`）按 `error.name` 判断，不要用 `instanceof`。

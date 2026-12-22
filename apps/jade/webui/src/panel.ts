@@ -242,8 +242,7 @@ export const panel = createRoot(() => {
       if (had) activate(ws, had.id);
       else add({ id: `t${++next}`, ws, kind: "files" });
     },
-    /** 插件注册的右栏 tab（web.md 6.2）：每个工作区、每种 panelId 一个，已经开着就切过去 */
-    /** 插件的 tab：同一种只开一个；args 给了时换成新的（tab 重新挂载） */
+    /** 插件注册的右栏 tab（web.md 6.2）：每个工作区、每种 panelId 一个，已经开着就切过去；args 给了时换成新的（tab 重新挂载） */
     openPlugin(ws: string, panelId: string, args?: unknown) {
       const had = st.tabs.find((t) => t.ws === ws && t.kind === "plugin" && t.panelId === panelId);
       if (had) {

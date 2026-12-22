@@ -23,6 +23,8 @@ interface Kept {
   off: () => void;
 }
 const kept = new Map<string, Kept>();
+/** 没开着的会话的轨迹最多记这么多个 */
+const CLOSED_KEPT = 8;
 const listeners = new Set<(u: TraceUpdate) => void>();
 
 const forget = (session: string) => {
@@ -33,9 +35,9 @@ const forget = (session: string) => {
 export default definePlugin({
   process(ctx) {
     const jade = ctx.require<Jade>("jade@1");
-    const read = (session: string): Promise<LogEvent[]> => {
+    const read = (session: string, from?: number): Promise<LogEvent[]> => {
       if (!jade.history) return Promise.reject(new Error("this jade cannot read session logs (jade@1.history)"));
-      return jade.history(session);
+      return jade.history(session, from);
     };
     /** 这种插件事件记的是用户说的话（渲染器声明了 as: "user"）：轨迹里算作输入 */
     const userEvent = (type: string) => {
@@ -90,10 +92,41 @@ export default definePlugin({
       return k.loading;
     };
 
+    /**
+     * 没开着的会话（结束了的子 Agent、别的进程里的）：轨迹记着最近几个，下次只读新的部分接上，
+     * 每点一步看详情不用再读整份日志
+     */
+    const closed = new Map<string, { trace: Trace; last: number }>();
+    const closedTrace = async (session: string): Promise<Trace> => {
+      const had = closed.get(session);
+      closed.delete(session);
+      let entry = had;
+      if (had) {
+        const events = await read(session, had.last + 1);
+        // 日志不是接着上次的（被改写了）：重新算
+        if (events.length > 0 && events[0]!.seq !== had.last + 1) entry = undefined;
+        else for (const e of events) {
+          had.trace.add(e);
+          had.last = e.seq;
+        }
+      }
+      if (!entry) {
+        const events = await read(session);
+        entry = { trace: traceOf(events, userEvent), last: events.at(-1)?.seq ?? 0 };
+      }
+      closed.set(session, entry);
+      while (closed.size > CLOSED_KEPT) closed.delete(closed.keys().next().value!);
+      return entry.trace;
+    };
+
     const traceFor = async (session: string): Promise<Trace> => {
       if (typeof session !== "string" || !session) throw new Error("session must be a non-empty string");
       const subscribe = live.get(session);
-      return subscribe ? keep(session, subscribe) : traceOf(await read(session), userEvent);
+      if (subscribe) {
+        closed.delete(session);
+        return keep(session, subscribe);
+      }
+      return closedTrace(session);
     };
 
     ctx.provide("trace@1", (caller) => ({

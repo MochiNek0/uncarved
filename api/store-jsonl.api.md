@@ -49,6 +49,14 @@ export declare class JsonlLogStore implements LogStore {
     /** 分块读取，内存占用与日志长度无关 */
     read(sessionId: string, fromSeq?: number): AsyncIterable<LogEvent>;
     /**
+     * 全部会话的日志：ID（小写，同文件名）和一个版本号，日志变了版本号就变（大小和修改时间）。
+     * 只读目录、不读内容；目录不存在时是空的。统计全部会话的插件（jade/activity）经 jade@1.logs 用它，版本没变的不用再读
+     */
+    list(): Promise<{
+        sessionId: string;
+        version: string;
+    }[]>;
+    /**
      * 删掉过期的日志，返回删掉的会话 ID。过期的是：最后写入早于 before 的，以及没收到过输入、已经离开的空会话。
      * 互相引用的会话（session.started 的 parent、tool.completed 的 child，3.4）算一组，整组都过期才删，引用总能解析到。
      * 正在写（有锁文件）的会话那一组不删。删完再删掉不再被任何日志引用的内容文件（blobs/）。

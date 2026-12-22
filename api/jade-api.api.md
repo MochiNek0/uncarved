@@ -36,7 +36,11 @@ export interface Manifest {
     };
     /** 浏览器里跑的 ES 模块（相对插件目录），由 jade/webui 加载（web.md 第 6 节）；项目层插件不加载 */
     client?: string;
-    /** 浏览器页的静态元数据：声明后首屏不加载 client.js，打开对应页面时再按需加载 */
+    /**
+     * 浏览器页的静态元数据：声明后首屏不加载 client.js，打开对应页面时再按需加载。
+     * 所以只给只登记 `page` 的插件用：在首屏就要出现的插槽（composer、status、overview、view、panel、block……）里登记东西的插件
+     * 不要声明它，否则那些控件要等用户打开这一页才出现（jade/models、jade/modes 因此不声明）
+     */
     clientPages?: ClientPageManifest[];
     /**
      * 浏览器一侧（插件自己的 client、宿主界面）经 plugin/call / jade@1.call 能调用的方法，按服务列出：
@@ -106,6 +110,36 @@ export type Text = string | Span | readonly Text[];
 export declare function errorText(e: unknown): string;
 /** Text 里的文字，去掉样式和 ANSI 颜色：只能显示纯文字的地方（聊天渠道、日志）用它 */
 export declare function plainText(text: Text | undefined): string;
+/**
+ * 发给模型的系统提示词里的一段。`model.requested` 只记 `requestHash`，所以核心在每个会话里挂一个排在最后的
+ * `model.before` hook，把发出的系统提示词记进日志（`derived.recorded`，键 `SYSTEM_KEY`，整值是全部段落，
+ * 和上次记的不一样时才记）。它排在那次的 `model.requested` 之前；对话项、轨迹都从日志读，用 `SystemTracker` 跟着它
+ */
+export interface SystemSection {
+    /** 加这一段的插件（`origin.id`），工具加的是工具名，其余是 origin.by */
+    plugin: string;
+    /** 来自哪个文件（插件给的 `origin.source.path`） */
+    source?: string;
+    text: string;
+    trusted: boolean;
+    stable: boolean;
+}
+/** 日志里记系统提示词的键（核心的命名空间） */
+export declare const SYSTEM_KEY = "jade/core/system";
+/**
+ * 按日志顺序跟着系统提示词：`derived.recorded` 交给 recorded，紧接着的 `model.requested` 调 take 取走；
+ * 取到的带上之前那份（第一次没有）
+ */
+export declare class SystemTracker {
+    #private;
+    /** derived.recorded：是系统提示词的就记下 */
+    recorded(key: string, value: unknown): void;
+    /** model.requested：这次请求前新记的系统提示词，没有时 undefined */
+    take(): {
+        sections: SystemSection[];
+        previous?: SystemSection[];
+    } | undefined;
+}
 /** 一段带样式的文字 */
 export interface Span {
     text: string;
@@ -464,6 +498,15 @@ export interface Jade {
      * 项目层插件不能用（reject）；读得到全部会话，用的插件自己负责不把内容送到不该去的地方
      */
     history?(session: string, from?: number): Promise<LogEvent[]>;
+    /**
+     * 全部会话的日志：会话 ID 和版本号，日志变了版本号就变（统计全部会话的插件按它增量读，版本没变的不用再读，
+     * 变了的用 `history(session, from)` 只读新的部分）。日志存储（store@1）列不出来时是 undefined。
+     * 项目层插件不能用（reject）
+     */
+    logs?(): Promise<{
+        session: string;
+        version: string;
+    }[] | undefined>;
 }
 /** 一个插件在这次启动里的状态（和 PluginState 一致，这里不 import 宿主） */
 export interface PluginStatus {
@@ -763,6 +806,78 @@ export declare class RemoteError extends Error {
 ## web.d.ts
 
 ```ts
+import type { Text } from "./index.ts";
+/** 一个改了的文件：卡片里的文件列表、桌面版"这一轮改了哪些文件" */
+export interface FileChange {
+    path: string;
+    status: "added" | "modified" | "deleted";
+    added: number;
+    removed: number;
+}
+/**
+ * 卡片里的一块（docs/design/desktop.md 4.3）：宿主的画法，renderers@1 的渲染器、`WebContext.renderBlock` 用的都是它。外壳只认这几种，每种有固定的画法；
+ * 不认识的 type 先问浏览器的 block 插槽，都没有再当 text 画，所以以后加种类不用改协议。路径用工作目录里的相对路径（正斜杠），其余用绝对路径
+ */
+export type CardBlock = 
+/** 带样式的文字，退路 */
+{
+    type: "text";
+    text: Text;
+} | {
+    type: "markdown";
+    text: string;
+}
+/** 代码：高亮、行号从 startLine 开始（默认 1） */
+ | {
+    type: "code";
+    lang?: string;
+    path?: string;
+    text: string;
+    startLine?: number;
+}
+/** unified diff 的各段（"@@ … @@" 开头，不带 ---/+++ 文件头） */
+ | {
+    type: "diff";
+    path: string;
+    added: number;
+    removed: number;
+    patch: string;
+}
+/** 命令的输出，等宽显示；ANSI 颜色由 jade 这一侧去掉 */
+ | {
+    type: "terminal";
+    command?: string;
+    output: string;
+    exitCode?: number;
+}
+/** ref 是缩略图的 data URL（最长边 256 px） */
+ | {
+    type: "image";
+    ref: string;
+    width?: number;
+    height?: number;
+    alt?: string;
+} | {
+    type: "files";
+    files: FileChange[];
+} | {
+    type: "table";
+    columns: string[];
+    rows: Text[][];
+}
+/**
+ * 用户对一组问题的回答（ask_user）：桌面版画成用户那一边的气泡，问题淡色、回答在下面；没有 answer 的是跳过了。
+ * text 是同样内容的纯文字，不认识这一种的前端画它
+ */
+ | {
+    type: "answers";
+    text: string;
+    answers: {
+        question: string;
+        header?: string;
+        answer?: string;
+    }[];
+};
 /** 清理函数，卸载或撤销时调用 */
 export type WebCleanup = void | (() => void);
 /** 撤销一次插槽登记 */
@@ -808,7 +923,7 @@ export interface WebToolbarAction {
 }
 /**
  * 插槽：右栏的 tab 种类（jade/undo 的 diff 审阅用它）。
- * `openPanel(id, args)` 打开时 render 的第三个参数是 args（要能 JSON 序列化）；同一种 tab 已经开着时换成新的 args 重新挂载
+ * `openPanel(id, args)` 打开时 render 的第三个参数是 args（要能 JSON 序列化）；同一种 tab 已经开着时：给了 args 就换成新的 args 重新挂载，不给只是切过去（照旧用原来的 args）
  */
 export interface WebPanelKind {
     id: string;
@@ -964,10 +1079,13 @@ export interface WebContext {
     readonly session: string | undefined;
     /**
      * 经协议的 `plugin/call` 调用本插件自己在服务端提供的服务（只在 plugin.json 的 `provides` 里的服务被放行，调用照常过膜）。
-     * 参数和返回值必须能 JSON 序列化
+     * 参数和返回值必须能 JSON 序列化。
+     * `start: false`：那个工作区的 jade 没在运行（也没在起）时不为这次调用起它，直接 reject（概览页这类随时会挂载的卡片用，
+     * 不把闲置时结束了的 jade 又拉起来）；默认会起
      */
     call<T = unknown>(service: string, method: string, args?: readonly unknown[], opts?: {
         cwd?: string;
+        start?: boolean;
     }): Promise<T>;
     /**
      * 订阅本插件自己的服务推送的事件（协议的 `plugin/subscribe` / `plugin/event`）：服务要有 `subscribe(fn)`，

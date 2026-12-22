@@ -8,7 +8,7 @@ import { stripVTControlCharacters } from "node:util";
 import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
 import type { Span, Text } from "@uncarved/jade-api";
 import type { CardBlock, FileChange, Renderers, ToolRenderer } from "../renderers/types.ts";
-import { type SystemSection, SystemTracker } from "./system.ts";
+import { type SystemSection, SystemTracker } from "@uncarved/jade-api";
 import { dataUrl, type Thumbnail, thumbnail } from "./thumb.ts";
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";

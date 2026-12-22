@@ -1,6 +1,6 @@
 # 设计：插件彻底解耦——做功能不改 jade 本身
 
-> 状态：除第 3 节"用 npm 上的包跑树外验收"外都已做完 · 2026-12-21（分支 `feat/decoupling`，PR #14）。剩下的：发布后把树外验收换成 npm 上的包（第 3 节）；第 6 节末尾的完成标志要靠之后的发版周期检验；第 7 节缺口表的一项按"等第二个用的人"暂不做
+> 状态：除第 3 节"用 npm 上的包跑树外验收"外都已做完 · 2026-12-22（分支 `feat/decoupling`，PR #14）。剩下的：发布后把树外验收换成 npm 上的包（第 3 节）；第 6 节末尾的完成标志要靠之后的发版周期检验。第 7 节缺口表已清空
 >
 > 相关：[jade.md](./jade.md) 第 2 节（原则）、3.3–3.5（服务、核心消费的契约、API 包）、5.1（dsh 的问题）、第 10 节（uncarved 可能缺的）；[web.md](./web.md)（插槽、`plugin/call`）；[desktop.md](./desktop.md)（桌面协议）；宪法 1.3
 
@@ -89,7 +89,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 - **Jade 更新迁进 `jade/update`**（`plugins/update/client.ts`，设置里的"更新"页）。原来是界面"关于"页里的一行（`Settings.tsx` 的 `JadeVersion`），自动检查、通道跟着桌面版自己的开关同步过去（`syncJadeUpdates`）；现在这一页自己改（`updates@1` 多了可选的 `state()`、`configure()`，和插件页的 Jade updates 共用一份逻辑），桌面版的开关只管桌面版。装好后重启经新的 `WebContext.restart()`：宿主定范围（`ctx.restarts`：桌面版是 `"app"`，连 jade --web 一起重启；浏览器里是 `"workspace"`），插件不再知道外壳。协议去掉了 `services.update`，`protocol.ts` 不再 import `plugins/update/types.ts`，"关于"页只剩 Jade 版本号、协议、主目录和桌面版的更新。这是一次机制改动：jade-api 的 `WebContext` 多了 `restart`、`restarts`，下次发版升 minor。
 - **`SessionControl.history()` 已加**（可选方法，缺口表那一项）：会话日志里的全部事件，从存储读，`session()` 里也能调用，离开了的会话的上下文 reject `StaleContext`。`jade/cost` 给没有快照的旧会话重算用量时改用它，不再读 `$JADE_HOME/sessions/<id>.jsonl`。机制改动：jade-api 只加了可选方法，下次发版升 minor。
 - **方块图迁进新插件 `jade/activity`**：统计（原来的 `jade/desktop/activity.ts`）成了 `activity@1.summary()`，画图（原来 `Overview.tsx` 里的一张卡片和 `webui/src/activity.ts`）成了它的浏览器一半，用 `overview` 插槽；插槽卡片改为排在宿主的文件夹卡片前面（原来方块图就在那里），`overview` 插槽因此有了真实用户，去掉了 `@experimental`。协议去掉了 `activity` 方法和 `services.activity`，`jade/desktop` 不再要 `cost@1`，界面删掉了 `loadActivity` 和 `AppState.activity`。停用 `jade/activity` 时概览页只有文件夹。
-- **轨迹迁进新插件 `jade/trace`**，为此加了两个机制。`jade@1` 多了可选的 `history(session, from?)`：读任意会话的日志（包括结束了的子 Agent 会话），不打开它，项目层插件不能用。jade-api/web 多了会话视图插槽 `view`（标题栏里"对话"后面的标签，选中时代替对话、收起输入框，上下文的 `session` 固定是那个会话）和 `WebContext.openSession(id)`（切到开着的会话，或打开上下文会话里的子 Agent 会话）。`trace.ts` 从 `jade/desktop` 搬过去，成了 `trace@1.steps`、`details`，开着的会话的新步骤经 `subscribe`（`plugin/event`）推送；`Trace.tsx` 改写成插件的 DOM 版本（`plugins/trace/client.ts`），样式沿用宿主的 `trace-*`。系统提示词那一步读 `jade/desktop` 记在日志里的 `jade/desktop/system`，停用 `jade/desktop` 时没有这一步。协议去掉了 `session/trace`、`trace/details` 和 `trace` 通知，界面删掉了 `Trace.tsx`、`TraceState`、`selectStep`，`SessionState.view` 变成插槽 id。没有插件视图时标题栏不显示"对话"标签。
+- **轨迹迁进新插件 `jade/trace`**，为此加了两个机制。`jade@1` 多了可选的 `history(session, from?)`：读任意会话的日志（包括结束了的子 Agent 会话），不打开它，项目层插件不能用。jade-api/web 多了会话视图插槽 `view`（标题栏里"对话"后面的标签，选中时代替对话、收起输入框，上下文的 `session` 固定是那个会话）和 `WebContext.openSession(id)`（切到开着的会话，或打开上下文会话里的子 Agent 会话）。`trace.ts` 从 `jade/desktop` 搬过去，成了 `trace@1.steps`、`details`，开着的会话的新步骤经 `subscribe`（`plugin/event`）推送；`Trace.tsx` 改写成插件的 DOM 版本（`plugins/trace/client.ts`），样式沿用宿主的 `trace-*`。系统提示词那一步原来读 `jade/desktop` 记在日志里的 `jade/desktop/system`，停用 `jade/desktop` 就没有；现在由核心记（4.3 的清点）。协议去掉了 `session/trace`、`trace/details` 和 `trace` 通知，界面删掉了 `Trace.tsx`、`TraceState`、`selectStep`，`SessionState.view` 变成插槽 id。没有插件视图时标题栏不显示"对话"标签。
 - **diff 审阅迁进 `jade/undo`**。`undo@1` 多了 `turnDiff(session, turn, path?)`：从会话日志（`jade@1.history`）找出这一轮的工具调用，再按 `changes`、`diff` 算，二进制、超过 1 MB 的照旧只标出来。右栏插槽 `panel` 有了真实用户（去掉 `@experimental`），多了 `turnChanges`（用户在对话里点一轮改了的文件时宿主打开这种 tab，`render` 的第三个参数是 `WebTurnChanges`）和 `openPanel(id, args)`；`WebContext` 多了 `renderBlock`（用宿主的画法画卡片块，diff 认并排、换行；画法的代码用到时才加载）和 `openWithDefault`。`Review.tsx` 改写成 `plugins/undo/client.ts`，换文件经 `openPanel` 交回宿主，对话里那一轮的卡片照旧标出选中的文件。协议去掉了 `turn/diff`（错误码 1005 不再用），界面删掉了 `Review.tsx`、`ReviewFile`、`reviewFile`、`loadReviewFile`；`AppState.review` 只剩会话、轮、选中的文件和改动列表。停用 `jade/undo` 时没有改动列表；有改动列表但没有 `turnChanges` 的 tab 时，点文件是在右栏预览它。
 - **协议方法列表锁住了**：名字集中在 `plugins/desktop/protocol.ts`（`METHODS`、`NOTIFICATIONS`、`JADE_REQUESTS`），分派只认 `METHODS`（别的回 `-32601`），发通知的函数只收 `NOTIFICATIONS` 里的名字（类型检查，`switch` 的分支同理）。`test/protocol.test.ts` 冻住三张表，逐个确认表里的方法都有人接、删掉的旧方法（`activity`、`turn/diff`、`session/trace`……）都回 `-32601`，jade 向外壳发的请求不出表。
 - **`app.ts` 清点完了**：界面不再按服务名调插件（删掉 `serviceCall`，只剩测试自己的小函数）；`/cost` 不再写死在 `WINDOW_HAS` 里，改由 `jade/cost` 的状态栏段声明（`WebStatusItem.commands`，同 `WebPage.commands`），`WINDOW_HAS` 只剩窗口自己有界面的 `resume`、`clear`、`copy`。剩下的 `info.services.*` 是协议方法的能力开关（`completions`、`keys`、`rename`、`delete`、`pluginEvents`……），属于宿主。
@@ -103,6 +103,10 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 - 例子一：不加"会话级系统提示词"这一个特例，而是让每个服务调用都带上它所在的会话。这一步已经做了（`Caller` 带 session）。
 - 例子二：要往日志里记新东西时，用带命名空间的 `derived` 事件配上投影 hook（宪法 3.2 已经允许），不再给核心加字段。
 - 清点（2026-12-21）：`apps/jade/src` 里没有点名任何插件、也没有某个功能的特例。留在核心的三样是有意的：没有审批插件时的兜底关卡（第 8 节，不交给插件）；子会话的委派说明 `DELEGATION`（说的是"子会话看不到父会话"这个机制本身，`jade/task`、`jade/computer` 共用）；`src/update.ts`（`jade update` 是插件坏了也要能用的救援路径，`jade/update` 经核心的 `update@1` 用它）。以后再出现"插件拿不到需要的东西"，按这一节先找通用扩展点，记进第 7 节
+- 收口（2026-12-22）：插件之间最后几处隐性的依赖换成了核心的通用扩展点。
+  - **系统提示词进日志归核心**：原来是 `jade/desktop` 在 `model.before` 里把发出的系统提示词记成 `jade/desktop/system`，`jade/trace` 读同一个键，停用 `jade/desktop` 时轨迹里就少一步，`SystemTracker` 也有两份。"发给模型的是什么"是循环本身的事，改由核心的兜底插件在每个会话里记（`derived` 的 `jade/core/system`），格式和读它的 `SystemTracker`、`SYSTEM_KEY` 在 jade-api；旧日志里的 `jade/desktop/system` 照样认。哪个前端跑的会话都有记录。
+  - **全部会话的日志**：`jade@1.logs()` 列出全部会话和版本号（日志变了就变），配上 `history(session, from)` 增量读；store@1 多了可选的 `list()`（`JsonlLogStore` 实现），`read(session, fromSeq)` 跳过前面的行不再逐行解析。`jade/activity` 改用它们，按会话记下数到的位置，不再直接读 `$JADE_HOME/sessions/*.jsonl`，也不认日志的文件格式。
+  - **界面不 import 插件**：`CardBlock`、`FileChange` 是宿主的画法，搬进 `@uncarved/jade-api/web`（`renderers/types` 照样导出）；`SessionSummary` 是协议里的形状，界面的 `protocol.ts` 自己写一份。`test/boundaries.test.ts` 加了一条：`webui/src` 不 import 任何插件，连类型也不。
 - 核心和 jade-api 的公开接口做快照测试：任何对公开接口的改动都必须在 diff 里显式出现。已做（2026-12-21）：`scripts/public-api.mjs` 给每个发布的包（`uncarved`、`@uncarved/jade-api`、`@uncarved/jade`、store、provider、plugin-stdio）从 `exports` 的入口出发，用 `tsc` 只输出声明、顺着相对 import 收集用得到的 `.d.ts`，连同 `@uncarved/jade` 的 `plugins/*/types.ts`，写成 `api/<包>.api.md`；`packages/jade-api/test/public-api.test.ts` 比对，接口要改时 `bun run api:update` 连同快照一起提交。说明注释也在快照里，改公开接口的说明同样会出现在 diff 里。
 
 ## 5. 稳定性：用测试守住
@@ -138,7 +142,11 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 
 | 项 | 现状 | 倾向 |
 |---|---|---|
-| 全部会话日志的统计 | 一个会话的日志已经能经 `SessionControl.history()` 读（2026-12-21 加，`jade/cost` 给旧会话重算用量改用它），任意会话的经 `jade@1.history(session, from?)` 读（同日加，`jade/trace` 用它）。方块图（现在是 `jade/activity`）要的是所有会话、按文件增量读（缓存每个文件读到的位置），仍直接读 `$JADE_HOME/sessions/*.jsonl` | 等有第二个插件要同样的统计再加通用接口（例如 `sessions@1` 按会话给事件流和游标）；现在只有一个用户，不加 |
+| （空） | | |
+
+已补上的：
+
+- 全部会话日志的统计（2026-12-22）：`jade@1.logs()` 给全部会话和版本号，`history(session, from)` 增量读；`jade/activity` 不再直接读日志文件（4.3 的收口）。
 
 ## 8. 不做的事
 

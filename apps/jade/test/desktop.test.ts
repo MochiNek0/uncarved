@@ -3,7 +3,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { PNG } from "pngjs";
 import { cleanup, desktop, opened } from "./desktop-harness.ts";
@@ -130,6 +130,12 @@ describe("jade --desktop", () => {
     await d.next(() => d.notes("plugin/event").some((m) => (m.params?.data as { session?: string } | undefined)?.session === old));
     expect((await usage(old)).result).toMatchObject({ spent: { input: 100_000, output: 10_000 }, context: 110_000 });
     expect(d.notes("status", resumed).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20", short: "$1.20", role: "cost" });
+    // 这个进程里没开过的会话（例如重启后看一个结束了的子 Agent）：先是 undefined，从日志算好后推出来
+    const closed = "closed-elsewhere";
+    await writeFile(path.join(d.home, "sessions", `${closed}.jsonl`), (await readFile(file, "utf8")).replaceAll(s, closed));
+    expect((await usage(closed)).result).toBeUndefined();
+    await d.next(() => d.notes("plugin/event").some((m) => (m.params?.data as { session?: string } | undefined)?.session === closed));
+    expect((await usage(closed)).result).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);
@@ -556,10 +562,22 @@ describe("jade --desktop", () => {
     const again = await summary();
     expect(again.messages).toEqual({ [old]: 6, [today]: 2 });
     expect(again.turns).toEqual({ [old]: 2, [today]: 2 });
-    // 结果按文件记在缓存里；用量按（半小时, 模型）合计，不是一条请求一条
+    // 结果按会话记在缓存里；用量按（半小时, 模型）合计，不是一条请求一条
     const cached = JSON.parse(await readFile(path.join(d.home, "cache", "activity.json"), "utf8"));
-    expect(cached.logs["old.jsonl"].usage).toHaveLength(2);
-    expect(cached.logs["child.jsonl"].usage).toEqual([]);
+    expect(cached.logs["old"].usage).toHaveLength(2);
+    expect(cached.logs["child"]).toMatchObject({ child: true, usage: [] });
+    // 日志接着写：从上次数到的地方接着数（核心的 history(session, from)），截断后的续写把中断改成完成的一轮
+    const next = (seq: number, type: string, data: unknown, origin: unknown = { by: "runtime" }) => JSON.stringify({ v: 1, id: `n${seq}`, seq, at, type, data, origin });
+    await writeFile(
+      path.join(sessions, "grow.jsonl"),
+      [next(1, "session.started", { plugins: [] }), next(2, "input.received", { kind: "message", content: [text("user")] }), next(3, "turn.ended", { reason: "max_tokens" })].join("\n") + "\n",
+    );
+    expect((await summary()).interrupted).toEqual({ [old]: 3 });
+    await appendFile(path.join(sessions, "grow.jsonl"), [next(4, "input.received", { kind: "message", content: [text("plugin")] }), next(5, "turn.ended", { reason: "end" })].join("\n") + "\n");
+    const grown = await summary();
+    expect(grown.interrupted).toEqual({ [old]: 2 });
+    expect(grown.turns).toEqual({ [old]: 3, [today]: 2 });
+    expect(JSON.parse(await readFile(path.join(d.home, "cache", "activity.json"), "utf8")).logs["grow"].last).toBe(5);
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);
