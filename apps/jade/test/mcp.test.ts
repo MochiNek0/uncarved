@@ -38,7 +38,7 @@ type Host = Awaited<ReturnType<typeof featureHost>>["host"];
 /** 执行 /mcp */
 const mcp = (host: Host, args: string) => host.service<Commands>("commands@1")!.get("mcp")!.command.run(args, ctxFor(host.sessions));
 /** /mcp 显示有服务连上了 */
-const mcpConnected = async (host: Host) => /connected/.test(shown(await mcp(host, "")));
+const mcpConnected = async (host: Host) => /\bconnected\b/.test(shown(await mcp(host, "")));
 
 describe("MCP config", () => {
   test("user, .mcp.json and .jade/mcp.json are merged with nearer files winning; ${VAR} is expanded", async () => {
@@ -145,23 +145,29 @@ describe("MCP stdio client", () => {
     const home = await tempDir("jade-mcp-home-");
     await writeFile(path.join(home, "mcp.json"), JSON.stringify({ mcpServers: { fake: fakeServer } }));
     const at = async () => {
-      const raw = JSON.parse(await readFile(path.join(home, "state", "mcp-tools.json"), "utf8")) as { servers: Record<string, { at: number }> };
-      return Object.values(raw.servers)[0]!.at;
+      try {
+        const raw = JSON.parse(await readFile(path.join(home, "state", "mcp-tools.json"), "utf8")) as { servers: Record<string, { at: number }> };
+        return Object.values(raw.servers)[0]?.at ?? 0;
+      } catch {
+        return 0;
+      }
     };
-    const connectOnce = async () => {
+    // 连上之后服务才列出工具，列完才记进缓存：等缓存里的时间变了再关
+    const connectOnce = async (before: number) => {
       const { host, state } = await featureHost({ home });
       try {
         state.script.push(reply("ok"));
         await (await host.sessions.open()).send(msg("hi"));
-        for (let i = 0; i < 50 && !(await mcpConnected(host)); i++) await new Promise((r) => setTimeout(r, 100));
+        for (let i = 0; i < 50 && !((await at()) > before); i++) await new Promise((r) => setTimeout(r, 100));
       } finally {
         await host.close();
       }
     };
-    await connectOnce();
+    await connectOnce(0);
     const first = await at();
+    expect(first).toBeGreaterThan(0);
     await new Promise((r) => setTimeout(r, 20));
-    await connectOnce();
+    await connectOnce(first);
     expect(await at()).toBeGreaterThan(first);
   }, 60_000);
 

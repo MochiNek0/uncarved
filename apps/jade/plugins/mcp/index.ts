@@ -192,6 +192,8 @@ class Servers {
   async close(): Promise<void> {
     this.#closing = true;
     await Promise.all(this.clients.map((c) => c.close().catch(() => {})));
+    // 刚连上时记的工具还在排队写盘：等它写完，jade 紧接着退出也不丢
+    await this.#setup?.cache.flush();
   }
 }
 
