@@ -4,6 +4,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync } from "node:fs";
 import path from "node:path";
 import { BIN, cleanup, desktop } from "./desktop-harness.ts";
 
@@ -14,7 +15,10 @@ afterEach(cleanup);
 /** 照用户的做法装：jade plugins add <目录> */
 async function install(home: string) {
   for (const name of ["schedule", "todo"]) {
-    const r = spawnSync(process.execPath, [BIN, "plugins", "add", path.join(ROOT!, name)], { env: { ...process.env, JADE_HOME: home, JADE_UPDATE_CHECK: "off" }, encoding: "utf8", timeout: 120_000 });
+    // 每次安装用空的 bun 缓存：要发的 uncarved 新版本还不在 npm 上时，前一次安装缓存的 uncarved 清单里没有它，
+    // bun 按这份缓存解析 jade-api 的 peer（^新版本）会一直卡住，不报错
+    const cache = mkdtempSync(path.join(home, "bun-cache-"));
+    const r = spawnSync(process.execPath, [BIN, "plugins", "add", path.join(ROOT!, name)], { env: { ...process.env, JADE_HOME: home, JADE_UPDATE_CHECK: "off", BUN_INSTALL_CACHE_DIR: cache }, encoding: "utf8", timeout: 120_000 });
     if (r.status !== 0) throw new Error(`jade plugins add ${name} failed:\n${r.stdout}\n${r.stderr}`);
   }
   listed = spawnSync(process.execPath, [BIN, "plugins", "list"], { env: { ...process.env, JADE_HOME: home, JADE_UPDATE_CHECK: "off" }, encoding: "utf8", timeout: 60_000 }).stdout;
