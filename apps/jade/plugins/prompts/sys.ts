@@ -1,6 +1,7 @@
 // 跨运行时的进程：只用 Node 的标准库，Bun 和 Node ≥22.18 下走同一套代码。
 
 import { spawn as nodeSpawn } from "node:child_process";
+import type { Readable } from "node:stream";
 
 type Stdio = "pipe" | "ignore";
 
@@ -27,6 +28,58 @@ export interface SpawnOptions {
 const EMPTY: AsyncIterable<Uint8Array> = { async *[Symbol.asyncIterator]() {} };
 
 /**
+ * 进程一启动就开始读它的输出，先放进队列，调用方什么时候开始读都行。
+ * child_process 在进程退出时会把没人在读的 stdout、stderr resume 掉，里面的数据就丢了（Node 的 flushStdio，Bun 照做）；
+ * 机器很慢时，进程可能在调用方开始读之前就退出了，结果只剩退出码、输出是空的（macOS CI 上 hook、bash 工具都出现过）。
+ * 一直在读也就没有背压：调用方都是边读边处理或截断，不会攒着不读
+ */
+function buffered(stream: Readable): AsyncIterable<Uint8Array> {
+  const queue: Uint8Array[] = [];
+  let done = false;
+  let failed: unknown;
+  let wake: (() => void) | undefined;
+  const poke = () => {
+    const w = wake;
+    wake = undefined;
+    w?.();
+  };
+  stream.on("data", (chunk: Uint8Array) => {
+    queue.push(chunk);
+    poke();
+  });
+  stream.once("end", () => ((done = true), poke()));
+  stream.once("close", () => ((done = true), poke()));
+  stream.once("error", (e) => ((failed = e), (done = true), poke()));
+  // 不读了（读完、出错、调用方提前 return）：关掉管道。手写迭代器而不用 async generator：
+  // generator 停在 await 上时 return() 要等它醒来才生效，进程杀掉后管道还被别的进程占着时就一直关不掉
+  const finish = (): IteratorResult<Uint8Array> => {
+    done = true;
+    queue.length = 0;
+    stream.destroy();
+    poke();
+    return { done: true, value: undefined };
+  };
+  const iterator: AsyncIterator<Uint8Array> = {
+    async next() {
+      for (;;) {
+        if (queue.length > 0) return { done: false, value: queue.shift()! };
+        if (failed) {
+          const e = failed;
+          finish();
+          throw e;
+        }
+        if (done) return finish();
+        await new Promise<void>((resolve) => (wake = resolve));
+      }
+    },
+    async return() {
+      return finish();
+    },
+  };
+  return { [Symbol.asyncIterator]: () => iterator };
+}
+
+/**
  * 启动进程，等到确实启动了才返回。程序不存在（ENOENT）等启动错误会 reject，
  * 调用方用 try/catch 判断"没装"，和 Bun.spawn 同步抛错的用法一致
  */
@@ -39,6 +92,9 @@ export function spawn(cmd: string[], opts: SpawnOptions = {}): Promise<Proc> {
     // Windows 上不弹出控制台窗口
     windowsHide: true,
   });
+  // 同步地马上开始读：见 buffered
+  const stdout = child.stdout ? buffered(child.stdout) : EMPTY;
+  const stderr = child.stderr ? buffered(child.stderr) : EMPTY;
   const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
   return new Promise((resolve, reject) => {
     child.once("error", reject);
@@ -48,8 +104,8 @@ export function spawn(cmd: string[], opts: SpawnOptions = {}): Promise<Proc> {
       child.on("error", () => {});
       resolve({
         pid: child.pid!,
-        stdout: child.stdout ?? EMPTY,
-        stderr: child.stderr ?? EMPTY,
+        stdout,
+        stderr,
         exited,
         kill: () => void child.kill(),
       });

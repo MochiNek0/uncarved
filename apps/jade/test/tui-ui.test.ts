@@ -1116,10 +1116,17 @@ describe("terminal UI", () => {
     await sleep(80);
     const copied = () => [...raw().matchAll(/\x1b\]52;c;([A-Za-z0-9+/=]*)\x07/g)].map((m) => Buffer.from(m[1]!, "base64").toString("utf8"));
     const numbers = (text: string) => text.split("\n").map((l) => Number(/^line-(\d+)$/.exec(l)?.[1]));
+    // 屏幕上出现过的 line-N：自动滚动靠定时器，机器忙时滚得慢，等滚够了再松开，而不是只等固定的时间
+    const seen = () => [...output().matchAll(/line-(\d+)/g)].map((m) => Number(m[1]));
+    const hold = async (enough: () => boolean) => {
+      await sleep(600);
+      for (const end = Date.now() + 3000; !enough() && Date.now() < end; ) await sleep(20);
+    };
     // 往上：按在对话区第 5 行，拖到标题上停住不动，终端不再发事件也要接着滚
+    const top = Math.min(...seen());
     await type("\x1b[<0;80;10M");
     await type("\x1b[<32;2;2M");
-    await sleep(600);
+    await hold(() => Math.min(...seen()) <= top - 50);
     await type("\x1b[<0;2;2m");
     const up = numbers(copied()[0]!);
     expect(up.every((n, i) => i === 0 || n === up[i - 1]! + 1)).toBe(true);
@@ -1129,7 +1136,7 @@ describe("terminal UI", () => {
     clear();
     await type("\x1b[<0;2;6M");
     await type("\x1b[<32;80;39M");
-    await sleep(600);
+    await hold(() => Math.max(...seen()) >= up[0]! + 50);
     await type("\x1b[<0;80;39m");
     const down = numbers(copied()[0]!);
     expect(down[0]).toBe(up[0]);
