@@ -3,7 +3,9 @@
 // 装依赖、做类型检查，再用 jade plugins add 装进 jade、经协议跑端到端测试（apps/jade/test/out-of-tree.test.ts）。
 //
 // 先 bun run build，再 node scripts/out-of-tree.mjs。做不了的功能说明缺一个扩展点，记进 decoupling.md 第 7 节。
-// 以后发版了，可以把 file: 换成 npm 上的版本，检查的东西不变。
+//
+// --npm：发版之后的验收。三个包都从 npm 取仓库里写的这个版本（要已经发布），端到端也用从 npm 装的 jade，
+// 不打包、不用仓库里的 jade；检查的东西不变。CI 每次提交跑的是默认的本地打包，检查的是将要发布的代码。
 
 import { spawnSync } from "node:child_process";
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -15,6 +17,7 @@ import { fileURLToPath } from "node:url";
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const PLUGINS = ["schedule", "todo"];
 const PACKAGES = { uncarved: "packages/kernel", "@uncarved/jade-api": "packages/jade-api", "@uncarved/jade": "apps/jade" };
+const NPM = process.argv.includes("--npm");
 
 function run(cmd, args, cwd, env = {}) {
   console.log(`$ ${cmd} ${args.join(" ")}   (${path.relative(repo, cwd) || "."})`);
@@ -26,16 +29,27 @@ function run(cmd, args, cwd, env = {}) {
 const work = await mkdtemp(path.join(tmpdir(), "jade-out-of-tree-"));
 let ok = false;
 try {
-  // 1. 打包：bun pm pack 把 workspace:* 换成真实版本，内容和 bun publish 发的一样
+  // 1. 打包：bun pm pack 把 workspace:* 换成真实版本，内容和 bun publish 发的一样。
+  //    --npm 时只从 npm 下载 @uncarved/jade 的包（给类型用），另外两个直接按版本号装
   const packs = path.join(work, "packs");
   await mkdir(packs);
   const tarball = {};
+  /** 插件 package.json 里写的依赖：本地打包时是 file:，--npm 时是 npm 上的确切版本 */
+  const dep = {};
   for (const [name, dir] of Object.entries(PACKAGES)) {
     const before = new Set(await readdir(packs));
-    run(process.versions.bun ? process.execPath : "bun", ["pm", "pack", "--destination", packs, "--ignore-scripts", "--quiet"], path.join(repo, dir));
+    if (NPM) {
+      const { version } = JSON.parse(await readFile(path.join(repo, dir, "package.json"), "utf8"));
+      dep[name] = version;
+      if (name !== "@uncarved/jade") continue;
+      run("npm", ["pack", `${name}@${version}`, "--pack-destination", packs, "--loglevel=error"], packs);
+    } else {
+      run(process.versions.bun ? process.execPath : "bun", ["pm", "pack", "--destination", packs, "--ignore-scripts", "--quiet"], path.join(repo, dir));
+    }
     const made = (await readdir(packs)).filter((f) => !before.has(f) && f.endsWith(".tgz"));
     if (made.length !== 1) throw new Error(`packing ${name} made ${made.join(", ") || "nothing"}`);
     tarball[name] = path.join(packs, made[0]);
+    dep[name] ??= `file:${tarball[name]}`;
   }
 
   // @types/node：仓库里经 @types/bun → bun-types 装着，第三方插件的作者自己会有一份
@@ -54,7 +68,7 @@ try {
     await writeFile(path.join(dir, "plugin.json"), JSON.stringify(manifest, null, 2) + "\n");
     await writeFile(
       path.join(dir, "package.json"),
-      JSON.stringify({ name: `oot-${name}`, private: true, type: "module", dependencies: { "@uncarved/jade-api": `file:${tarball["@uncarved/jade-api"]}`, uncarved: `file:${tarball.uncarved}` } }, null, 2) + "\n",
+      JSON.stringify({ name: `oot-${name}`, private: true, type: "module", dependencies: { "@uncarved/jade-api": dep["@uncarved/jade-api"], uncarved: dep.uncarved } }, null, 2) + "\n",
     );
 
     // 3. 装依赖：只有打出来的包，不碰工作区
@@ -95,10 +109,18 @@ try {
     run(process.execPath, [tsc, "-p", dir], dir);
   }
 
-  // 5. 端到端：jade plugins add 装进一个 JADE_HOME，经 jade --desktop 的协议用
-  run(process.versions.bun ? process.execPath : "bun", ["test", "--timeout", "60000", "apps/jade/test/out-of-tree.test.ts"], repo, { JADE_OUT_OF_TREE: work });
+  // 5. 端到端：jade plugins add 装进一个 JADE_HOME，经 jade --desktop 的协议用。--npm 时用从 npm 装的 jade
+  const env = { JADE_OUT_OF_TREE: work };
+  if (NPM) {
+    const host = path.join(work, "jade");
+    await mkdir(host);
+    await writeFile(path.join(host, "package.json"), JSON.stringify({ name: "oot-host", private: true }) + "\n");
+    run("npm", ["install", "--no-audit", "--no-fund", "--no-package-lock", "--loglevel=error", `@uncarved/jade@${dep["@uncarved/jade"]}`], host);
+    env.JADE_TEST_BIN = path.join(host, "node_modules", "@uncarved", "jade", "bin", "jade.js");
+  }
+  run(process.versions.bun ? process.execPath : "bun", ["test", "--timeout", "60000", "apps/jade/test/out-of-tree.test.ts"], repo, env);
   ok = true;
-  console.log(`out-of-tree plugins OK: ${PLUGINS.map((n) => `oot/${n}`).join(", ")}`);
+  console.log(`out-of-tree plugins OK${NPM ? ` (from npm: ${Object.entries(dep).map(([n, v]) => `${n}@${v}`).join(", ")})` : ""}: ${PLUGINS.map((n) => `oot/${n}`).join(", ")}`);
 } finally {
   if (ok || !process.env.KEEP) await rm(work, { recursive: true, force: true });
   else console.log(`kept ${work}`);
