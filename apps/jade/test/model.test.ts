@@ -1078,6 +1078,11 @@ describe("each session uses its own model", () => {
       // 它的服务删掉了：说清楚，不悄悄换成默认的
       await writeFile(path.join(home, "models.json"), JSON.stringify({ services: [SERVICES.services[0]] }));
       expect(models.current(resumed.id)).toBeUndefined();
+      // 前端的选择器据此提示"模型不在了"，不显示默认的
+      const opts = await models.options!(resumed.id);
+      expect(opts.current).toBeUndefined();
+      expect(opts.missing).toBe("m2");
+      expect((await models.options!()).missing).toBeUndefined();
       const before = sent().length;
       await expect(resumed.send(hi)).rejects.toThrow("this session uses m2 (openai-compat · b.example), which is no longer saved");
       expect(sent().length).toBe(before);

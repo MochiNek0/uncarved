@@ -390,7 +390,9 @@ export default definePlugin({
             .catch(() => undefined),
         ]);
         const cur = currentModel(session);
-        return { ...(cur ? { current: cur.model } : {}), saved: savedList, ...(groups ? { groups } : {}) };
+        // 会话记着的模型删掉了：说出是哪个，前端提示（不拿默认顶替）
+        const lost = !cur && session !== undefined ? activeOf(session)?.model : undefined;
+        return { ...(cur ? { current: cur.model } : {}), ...(lost ? { missing: lost } : {}), saved: savedList, ...(groups ? { groups } : {}) };
       },
       catalog: async (session) => (await quiet()).catalog(session === undefined ? undefined : refOf(session)),
       async choose(group, name, session) {

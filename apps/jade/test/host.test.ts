@@ -582,6 +582,25 @@ test("wrap() passes a serviceHandle Proxy through untouched instead of stripping
   provider.scope.close();
 });
 
+test("a service withheld during activation is only hidden for that activation: the plugin gets it afterwards", async () => {
+  const w = await world();
+  await w.plugin("bundled", { id: "t/flaky", provides: ["x@1"] }, `export default { process(ctx) { let n = 0; ctx.provide("x@1", { add() { if (n++ === 0) throw new Error("once"); return 2; } }); } };`);
+  await w.plugin(
+    "bundled",
+    { id: "t/later", optional: ["x@1"], provides: ["later@1"] },
+    `export default { process(ctx) { ctx.service("x@1")?.add(); ctx.provide("later@1", { get: () => ctx.service("x@1")?.add() ?? "none" }); } };`,
+  );
+  const host = await w.start();
+  try {
+    expect(info(host, "t/later").state).toBe("active");
+    expect(w.reports.some((m) => m.includes("t/later runs without x@1"))).toBe(true);
+    const later = host.service<{ get(): unknown }>("later@1")!;
+    expect(later.get()).toBe(2);
+  } finally {
+    await host.close();
+  }
+});
+
 test("an optional per-caller service factory that throws during activation is also withheld", async () => {
   const w = await world();
   await w.plugin("bundled", { id: "t/fac", provides: ["acme.fac@1"] }, `export default { process(ctx) { ctx.provide("acme.fac@1", () => { throw new Error("factory boom"); }); } };`);

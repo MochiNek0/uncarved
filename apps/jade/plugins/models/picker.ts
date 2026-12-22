@@ -11,6 +11,8 @@ import type { ModelOptions, ModelPrice, ModelService } from "./types.ts";
 const EN = {
   model: "Model",
   noModel: "No model",
+  modelMissing: (name: string) => `${name} (missing)`,
+  modelMissingHint: "This session's model is no longer saved, so its requests fail. Choose another model.",
   default: "default",
   retry: "Retry",
   effort: "Reasoning effort",
@@ -30,6 +32,8 @@ const EN = {
 const ZH: typeof EN = {
   model: "模型",
   noModel: "没有模型",
+  modelMissing: (name) => `${name}（不在了）`,
+  modelMissingHint: "这个会话用的模型已经不在保存的模型里，它的请求会失败。请换一个模型。",
   default: "默认",
   retry: "重试",
   effort: "思考力度",
@@ -146,14 +150,15 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
   /** 按钮上：模型名，有思考力度时加上 */
   const label = () => {
     const cur = options?.current;
-    if (!cur) return t().noModel;
+    if (!cur) return options?.missing ? t().modelMissing(options.missing) : t().noModel;
     const e = effortOf(current());
     return e ? `${cur} · ${e}` : cur;
   };
 
   const drawButton = () => {
-    button.title = t().model;
-    button.replaceChildren(h("span", { className: "label", text: label() }), pending ? ctx.icon("busy", { size: 13, spin: true }) : ctx.icon("menu", { size: 13 }));
+    const missing = !options?.current && !!options?.missing;
+    button.title = missing ? t().modelMissingHint : t().model;
+    button.replaceChildren(h("span", { className: missing ? "label t-warn" : "label", text: label() }), pending ? ctx.icon("busy", { size: 13, spin: true }) : ctx.icon("menu", { size: 13 }));
   };
 
   /** 当前的会话：有会话时 options、choose 都带上它 */
@@ -314,7 +319,9 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
     }
     const cur = current();
     if (pane === "root") {
-      const model = h("button", { className: "menu-item drill" }, h("span", { className: "menu-key", text: t().model }), h("span", { className: "menu-value", text: options?.current ?? t().none }), ctx.icon("collapsed", { size: 14 }));
+      const model = h("button", { className: "menu-item drill" }, h("span", { className: "menu-key", text: t().model }), options?.current || !options?.missing
+          ? h("span", { className: "menu-value", text: options?.current ?? t().none })
+          : h("span", { className: "menu-value t-warn", text: t().modelMissing(options.missing), title: t().modelMissingHint }), ctx.icon("collapsed", { size: 14 }));
       model.onclick = () => drill("model");
       list.append(model);
       if (cur?.efforts) {

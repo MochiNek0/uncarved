@@ -132,7 +132,10 @@ export class PluginHost {
   readonly #faults: Faults;
   /** 本次启动里已经记过故障的插件 */
   readonly #faulted = new Set<string>();
-  /** 插件 → 对它隐藏的可选服务：激活时这些服务在它用的时候抛了错（#activate） */
+  /**
+   * 插件 → 这次激活里对它隐藏的可选服务：激活时这些服务在它用的时候抛了错（#activate）。
+   * 只管这一次激活：激活结束（成功或失败）就撤掉，之后它再取、经它转发的 plugin/call 照常拿到服务
+   */
   readonly #withheld = new Map<string, Set<string>>();
   /**
    * 还没写进 faults.json 的改动。写的时候读出文件现在的内容再改（read-modify-write），
@@ -517,6 +520,19 @@ export class PluginHost {
         return;
       }
     }
+    // 对它隐藏的服务只在这次激活里有效（可能是一时的错，提供者之后能用）
+    const hidden = new Set<string>();
+    this.#withheld.set(id, hidden);
+    try {
+      await this.#activateOnce(source, hidden);
+    } finally {
+      if (this.#withheld.get(id) === hidden) this.#withheld.delete(id);
+    }
+  }
+
+  async #activateOnce(source: PluginSource, hidden: Set<string>): Promise<void> {
+    const { manifest } = source;
+    const id = manifest.id;
     for (;;) {
       const scope = new Scope(id);
       const owner: Owner = { plugin: id, scope };
@@ -534,8 +550,6 @@ export class PluginHost {
         // 对这个插件隐藏这个服务，重新激活一次，像没有这个服务一样（decoupling.md 第 5 节，故障注入）
         const optional = this.#failedOptional(manifest, e);
         if (optional) {
-          let hidden = this.#withheld.get(id);
-          if (!hidden) this.#withheld.set(id, (hidden = new Set()));
           hidden.add(optional);
           this.#report(`plugin ${id} runs without ${optional}: ${e instanceof Error ? e.message : String(e)}`);
           continue;
@@ -639,7 +653,7 @@ export class PluginHost {
   }
 
   #handle<T extends object>(name: string, caller: Owner): T | undefined {
-    // 激活时这个服务让它失败过：对它隐藏（#activate）
+    // 这次激活里这个服务让它失败过：激活结束前对它隐藏（#activate）
     if (this.#withheld.get(caller.plugin)?.has(name)) return undefined;
     const entry = this.#services.get(name);
     if (!entry) return undefined;
