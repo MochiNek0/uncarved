@@ -8,7 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
-export const BIN = path.resolve(import.meta.dir, "../bin/jade.js");
+/** 要测的 jade：默认是仓库里的；scripts/out-of-tree.mjs --npm 设 JADE_TEST_BIN 换成从 npm 装的 */
+export const BIN = process.env.JADE_TEST_BIN ?? path.resolve(import.meta.dir, "../bin/jade.js");
 
 let tmp: string[] = [];
 /** 删掉 desktop() 建的临时目录：测试文件在 afterEach 里调用 */

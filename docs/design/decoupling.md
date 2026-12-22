@@ -1,6 +1,6 @@
 # 设计：插件彻底解耦——做功能不改 jade 本身
 
-> 状态：除第 3 节"用 npm 上的包跑树外验收"外都已做完 · 2026-12-22（分支 `feat/decoupling`，PR #14）。剩下的：发布后把树外验收换成 npm 上的包（第 3 节）；第 6 节末尾的完成标志要靠之后的发版周期检验。第 7 节缺口表已清空
+> 状态：都已做完 · 2026-12-22（PR #14，jade 0.10.0、jade-api 2.0.0 已发布，树外验收用 npm 上的包通过）。第 6 节末尾的完成标志要靠之后的发版周期检验。第 7 节缺口表已清空
 >
 > 相关：[jade.md](./jade.md) 第 2 节（原则）、3.3–3.5（服务、核心消费的契约、API 包）、5.1（dsh 的问题）、第 10 节（uncarved 可能缺的）；[web.md](./web.md)（插槽、`plugin/call`）；[desktop.md](./desktop.md)（桌面协议）；宪法 1.3
 
@@ -52,7 +52,8 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 - schedule、todo 的源码只有一份，仍然内置；它们引别家服务类型时写包名（`@uncarved/jade/plugins/commands/types`、`.../renderers/types`），不写 `../commands/types.ts`。`test/boundaries.test.ts` 允许内置插件 type-only 地引这一种写法，别的 `@uncarved/jade` 路径照旧不行。
 - 脚本用 `bun pm pack` 打出 `uncarved`、`@uncarved/jade-api`、`@uncarved/jade`，把两个插件复制到临时目录，id 改成 `oot/schedule`、`oot/todo`，加上 `replaces` 顶替内置的；依赖只装打出来的包（`file:`），`@uncarved/jade` 只解开来给类型用（相当于 `npm i -D`），然后在仓库外用 `tsc` 检查。
 - 最后跑 `test/out-of-tree.test.ts`：用 `jade plugins add` 装进一个 JADE_HOME，`jade plugins list` 显示它们在用、内置的让位，经 `jade --desktop` 的协议建定时任务、跑一轮用 `todo_write` 的对话。
-- **还不是"已经发布到 npm"**：npm 上的 jade-api 1.15.0、jade 0.9.2 早于 PR13，没有 `jade-api/web` 和 `plugins/*/types` 导出，现在拿它们跑一定失败。发布是公开的、撤不回，所以先用本地打包（内容和发布的一样，只走 `exports`）；哪天本来就要发版，发完把 `file:` 换成 npm 上的版本即可。
+- **用 npm 上的包**（2026-12-22）：`bun run test:out-of-tree:npm`（脚本加 `--npm`）三个包都从 npm 取仓库里写的版本，端到端也用从 npm 装的 jade（`JADE_TEST_BIN`）。jade 0.10.0 发布后用它跑通：`uncarved@0.2.1`、`@uncarved/jade-api@2.0.0`、`@uncarved/jade@0.10.0`。它是发版后的验收（见 `docs/release.md`）；CI 每次提交仍跑本地打包，检查的是将要发布的代码，只用 npm 的话就只能检查上一次发布的东西。
+- 跑出来的第二个坑：要发的 `uncarved` 新版本还不在 npm 上时，前一次 `jade plugins add` 让 bun 缓存了 npm 上的 `uncarved` 清单，下一次按它解析 jade-api 的 peer 会一直卡住不报错。测试里每次安装用一份空的 bun 缓存（`BUN_INSTALL_CACHE_DIR`）。
 - 跑出来的一个坑：插件目录里有 npm 写的 `package-lock.json`、依赖是 `file:` 相对路径时，`jade plugins add` 复制到暂存目录后按冻结的 lock 文件装会失败。只影响本地 `file:` 依赖，脚本里不写 lock 文件绕过。
 
 规则：做任何功能之前，先问能不能写成树外插件。做不了，缺的就是一个扩展点，记进第 7 节的缺口表，再按宪法 1.3 决定补不补。
@@ -132,7 +133,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 4. **4.2 收口**：方块图（`activity`）、`turn/diff`、轨迹（`session/trace`、`trace/details`）变成插件（三项都已做）的服务和插槽；加一条测试锁住协议的方法列表；清点 `webui/src/app.ts` 里还剩的功能。
 5. **4.1**：插件之间的约定（`commands@1`、`frontend.ts` 的输入处理等）搬到提供者插件，直接从 jade-api 删掉旧子路径（`ui@1`、`frontend@1` 属核心契约留在 jade-api）；同时给全部 25 个服务写第 5 节的约定一致性测试。
 6. **第 5 节的故障注入测试。**（已做，2026-12-21）
-7. **发大版本的准备**（前两项已做，2026-12-21：`@uncarved/jade` 去掉了 `.` 入口，只剩 `./plugins/*/types`、`./plugins/*/contract`、`./contracts/*`；`@uncarved/jade-api` 2.0.0，核心只接受 `api: "^2"` 的插件；`@uncarved/jade` 0.10.0；桌面协议 3；没改动的包不升）：剩下：用户发布之后，树外验收改用 npm 上的包。
+7. **发大版本的准备**（前两项已做，2026-12-21：`@uncarved/jade` 去掉了 `.` 入口，只剩 `./plugins/*/types`、`./plugins/*/contract`、`./contracts/*`；`@uncarved/jade-api` 2.0.0，核心只接受 `api: "^2"` 的插件；`@uncarved/jade` 0.10.0；桌面协议 3；没改动的包不升）：用户发布之后树外验收已改用 npm 上的包跑通（第 3 节）。
 
 完成的标志：连续一个发版周期里，新功能的提交只改 `apps/jade/plugins`（或树外插件），`apps/jade/src`、`packages/jade-api`、`apps/jade/webui/src`、`apps/desktop` 只因为机制改动或 bug 修复而变。
 
