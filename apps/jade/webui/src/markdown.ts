@@ -281,6 +281,10 @@ function create(html: boolean) {
     );
   };
 
+  // 外面套两层：外层横着滚，内层定宽度（styles.css 的 .table-scroll）
+  md.renderer.rules.table_open = (tokens, idx, options, _env, self) => `<div class="table-scroll"><div>${self.renderToken(tokens, idx, options)}`;
+  md.renderer.rules.table_close = (tokens, idx, options, _env, self) => `${self.renderToken(tokens, idx, options)}</div></div>`;
+
   // 链接在系统浏览器里打开，不在窗口里跳走。对话里（不认 HTML 的这份）目标是本地文件的链接在右栏预览，带行号的跳到那行
   const defaultLink = md.renderer.rules.link_open ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
   const defaultClose = md.renderer.rules.link_close ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));

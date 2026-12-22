@@ -151,7 +151,7 @@ describe("notifications", () => {
     expect(app.toasts).toEqual([]);
   });
 
-  test("a session's info notices go into its conversation as a line, not a toast; warnings still pop up", () => {
+  test("a session's info notices go into its conversation as a line, not a toast; so do warnings, and only errors pop up", () => {
     const app = opened();
     const s = app.sessions.s!;
     apply(app, "w", "notify", { session: "s", message: "loaded instructions: AGENTS.md", level: "info" });
@@ -161,8 +161,22 @@ describe("notifications", () => {
     apply(app, "w", "notice", { id: "n", session: "s", message: "indexing 1/2", level: "info" });
     apply(app, "w", "notice", { id: "n", session: "s", message: "indexing 2/2", level: "info" });
     apply(app, "w", "notify", { session: "s", message: "careful", level: "warning" });
-    expect(s.items.map((i) => (i.kind === "print" ? i.text : i.kind))).toEqual(["loaded instructions: AGENTS.md", "assistant", "assistant", "indexing 2/2"]);
-    expect(app.toasts.map((t) => t.message)).toEqual(["careful"]);
+    // 紧接着又来一条一样的：不重复
+    apply(app, "w", "notify", { session: "s", message: "careful", level: "warning" });
+    apply(app, "w", "notify", { session: "s", message: "broken", level: "error" });
+    expect(s.items.map((i) => (i.kind === "print" ? i.text : i.kind))).toEqual(["loaded instructions: AGENTS.md", "assistant", "assistant", "indexing 2/2", { text: "careful", style: "warn" }]);
+    expect(app.toasts.map((t) => t.message)).toEqual(["broken"]);
+  });
+
+  test("the same toast does not pop up again for a while; an error does once the last one is gone", () => {
+    const app = opened();
+    for (const ws of ["w", "v"]) apply(app, ws, "notify", { message: "update available", level: "info" });
+    for (const ws of ["w", "v"]) apply(app, ws, "notify", { message: "broken", level: "error" });
+    expect(app.toasts.map((t) => t.message)).toEqual(["update available", "broken"]);
+    app.toasts = [];
+    apply(app, "w", "notify", { message: "update available", level: "info" });
+    apply(app, "w", "notify", { message: "broken", level: "error" });
+    expect(app.toasts.map((t) => t.message)).toEqual(["broken"]);
   });
 
   test("a notice is rewritten in place by its id; jobs are kept per workspace", () => {

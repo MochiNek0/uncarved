@@ -385,7 +385,7 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
       <div class="review-bar">
         <span class="review-path" title={props.path}>
           <span class="file-dir">{parts(props.path).dir}</span>
-          {parts(props.path).name}
+          <span class="review-name">{parts(props.path).name}</span>
         </span>
         <span class="spacer" />
         {/* HTML 是三选一：静态预览、运行脚本、源码；Markdown 是预览、源码 */}

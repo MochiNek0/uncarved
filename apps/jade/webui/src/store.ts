@@ -153,6 +153,8 @@ export interface AppState {
   current?: string;
   dialogs: Dialog[];
   toasts: Toast[];
+  /** 最近弹过的提示（级别 + 文字）和时间：同一条不反复弹，见 REPEAT_MS */
+  toasted: Record<string, number>;
   /** 键是 "工作区键#job"：每个 jade 的 job 编号各自从 1 开始 */
   jobs: Record<string, Job>;
   review?: Review;
@@ -182,7 +184,7 @@ export interface SetupState {
 
 export type SettingsPage = "general" | "about" | (string & {});
 
-export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, dialogs: [], toasts: [], jobs: {} });
+export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, dialogs: [], toasts: [], toasted: {}, jobs: {} });
 
 /** 工作区的键：同一个目录的不同写法（大小写、斜杠、末尾的分隔符）算一个 */
 export function keyOf(cwd: string): string {
@@ -331,6 +333,8 @@ export function dropSession(app: AppState, id: string): void {
 }
 
 let toastKey = 0;
+/** 同一条提示（不是错误）这么久之内只弹一次：每个文件夹的 jade 启动时会各说一遍同样的话 */
+const REPEAT_MS = 10 * 60_000;
 
 /** 不在日志里的项：窗口自己加的说明行（会话的 info 通知，例如"loaded instructions"）和系统提示词，翻页时不算 */
 export const isNote = (i: Item) => i.id.startsWith("note:") || i.kind === "system";
@@ -359,8 +363,21 @@ export function apply(app: AppState, ws: string, method: string, params: unknown
   switch (method) {
     case "notify": {
       const s = typeof p.session === "string" ? app.sessions[p.session] : undefined;
-      if (s && (p.level ?? "info") === "info") return note(s, `note:notify:${++toastKey}`, p.message as string);
-      app.toasts.push({ key: ++toastKey, message: p.message as string, level: (p.level as string) ?? "info" });
+      const message = p.message as string;
+      const level = (p.level as string) ?? "info";
+      // 会话里的提示和警告是对话里的一行，不弹出来；只有错误才弹（出错的会话可能不是正看着的）
+      if (s && level !== "error") {
+        const text = leveled(message, level);
+        const last = s.items.at(-1);
+        const same = last?.kind === "print" && last.id.startsWith("note:") && JSON.stringify(last.text) === JSON.stringify(text);
+        return same ? undefined : note(s, `note:notify:${++toastKey}`, text);
+      }
+      if (app.toasts.some((t) => t.message === message && t.level === level)) return;
+      const key = `${level}:${message}`;
+      const now = Date.now();
+      if (level !== "error" && now - (app.toasted[key] ?? -Infinity) < REPEAT_MS) return;
+      app.toasted[key] = now;
+      app.toasts.push({ key: ++toastKey, message, level });
       return;
     }
     case "notice": {

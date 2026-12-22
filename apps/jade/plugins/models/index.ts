@@ -131,15 +131,13 @@ export default definePlugin({
     // 用创建时的这份配置：之后换了配置，新的一份自己建 provider
     const build = (snapshot: Env): Promise<RetryingProvider> => {
       return (async () => {
-        const gate = new RateGate({ rpm: rpmFromEnv(snapshot), onLearn: (rpm) => ui()?.notify(`rate limited: spacing requests to ${rpm} per minute from now on`, "warning") });
+        // 学到新的上限不提示：它会一降再降，每次一条；真要等的时候状态栏有倒计时
+        const gate = new RateGate({ rpm: rpmFromEnv(snapshot) });
         return withRetry(await providerFromEnv(snapshot, { "user-agent": userAgent() }), {
           gate,
           onWait: ({ delayMs, request }) => countdowns.get(sessionOf(request) ?? "")?.(delayMs, "rate limited, sending in"),
-          onRetry: (info) => {
-            const show = retryShows.get(sessionOf(info.request) ?? "");
-            if (show) show(info);
-            else ui()?.notify(retryText(info, `retrying in ${Math.round(info.delayMs / 1000)}s`), "warning");
-          },
+          // 不属于哪个会话的（后台的请求）不提示：最后还是失败时发起它的插件会说
+          onRetry: (info) => retryShows.get(sessionOf(info.request) ?? "")?.(info),
         });
       })();
     };

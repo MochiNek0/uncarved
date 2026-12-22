@@ -270,7 +270,7 @@ export function Files(props: { files: readonly FileChange[]; onOpen?: (f: FileCh
 
 function Table(props: { columns: readonly string[]; rows: readonly (readonly Text[])[] }) {
   return (
-    <table class="b-table">
+    <div class="table-scroll"><div><table class="b-table">
       <thead>
         <tr>
           <For each={props.columns}>{(c) => <th>{c}</th>}</For>
@@ -291,6 +291,6 @@ function Table(props: { columns: readonly string[]; rows: readonly (readonly Tex
           )}
         </For>
       </tbody>
-    </table>
+    </table></div></div>
   );
 }

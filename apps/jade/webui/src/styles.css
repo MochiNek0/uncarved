@@ -838,7 +838,7 @@ header.title .back {
 .md.streaming > pre:last-child::after,
 .md.streaming > ul:last-child::after,
 .md.streaming > ol:last-child::after,
-.md.streaming > table:last-child::after {
+.md.streaming > .table-scroll:last-child::after {
   display: none;
 }
 @keyframes caret-blink {
@@ -1282,12 +1282,23 @@ header.title .back {
 .s-modified {
   color: var(--warn);
 }
-/* 表格比框宽时在框里横着滚 */
-.b-table,
+/* 表格：内容少就按内容宽；内容多时最宽到正文的宽，但正文窄于 640px 时不再跟着缩（缩下去会一个字一行），在框里横着滚 */
+.table-scroll {
+  overflow-x: auto;
+}
+.table-scroll > div {
+  width: max-content;
+  max-width: max(100%, 640px);
+}
+/* README 里原样写的 <table> 没有外面那两层 */
 .md table {
   display: block;
   max-width: 100%;
   overflow-x: auto;
+}
+.md .table-scroll table {
+  display: table;
+  max-width: none;
 }
 .b-table {
   border-collapse: collapse;
@@ -2490,6 +2501,20 @@ kbd {
 .review-path .file-dir {
   font-weight: 400;
 }
+/* 文件预览的路径：放不下时先省略目录，文件名留着 */
+.review-path:has(> .review-name) {
+  display: flex;
+}
+.review-path:has(> .review-name) > span {
+  direction: ltr;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.review-path > .review-name {
+  flex: none;
+  max-width: 100%;
+}
 /* 右栏里的 diff 铺满整块，用内容的白底，不像对话里那样是一张灰卡片 */
 .review-body .b-diff .diff {
   background: var(--bg);
@@ -2498,10 +2523,14 @@ kbd {
 .review-body .diff tr > td:first-child {
   padding-left: 16px;
 }
+/* 按钮不跟着压窄：路径长时只压路径 */
 .review-bar .segmented {
+  flex: none;
   margin-right: 4px;
+  white-space: nowrap;
 }
 .review-bar .icon-button {
+  flex: none;
   width: 28px;
   height: 28px;
   justify-content: center;
