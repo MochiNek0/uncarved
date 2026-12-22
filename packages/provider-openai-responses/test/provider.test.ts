@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { MemoryLogStore, ProviderError, Runtime, type Block, type Tool } from "uncarved";
+import { describe, expect, test } from "bun:test";
+import { MemoryLogStore, ProviderError, Runtime, type Block, type Message, type Tool } from "uncarved";
 import { openaiResponsesProvider, PROVIDER_ID } from "../src/index.ts";
 
 // 假的服务端：按顺序返回 SSE 事件，并记录请求体
@@ -512,6 +512,96 @@ test("有的兼容服务端把思考放在 reasoning 的 content 里（summary �
   expect(deltas).toEqual(["thinking:raw ", "thinking:thought"]);
   expect(res.content.map((b) => b.kind)).toEqual(["thinking", "text"]);
   expect(res.content[0]).toMatchObject({ kind: "thinking", text: "raw thought" });
+});
+
+describe("replayReasoning", () => {
+  const signal = new AbortController().signal;
+  const user = (text: string): Message => ({ role: "user", content: userSays(text).content });
+  const origin = { by: "model" as const, provider: PROVIDER_ID, model: "m" };
+  const thought = (text: string, encrypted: string | null = null): Block => ({
+    kind: "thinking", text, origin, trust: "trusted",
+    ext: { [PROVIDER_ID]: { item: { type: "reasoning", id: "rs", summary: [{ type: "summary_text", text }], encrypted_content: encrypted } } },
+  });
+  const step = (id: string, t: Block): Message[] => [
+    { role: "assistant", content: [t, { kind: "tool_use", id, name: "echo", input: {}, origin, trust: "trusted" }] },
+    { role: "user", content: [{ kind: "tool_result", toolUseId: id, content: [], isError: false, origin: { by: "tool", name: "echo" }, trust: "untrusted" }] },
+  ];
+  const sent = (body: Record<string, any>) => body.input.filter((i: any) => i.type === "reasoning").map((i: any) => i.summary[0].text);
+  const reply = () => [created, itemDone(0, message("msg_1", "ok")), completed()];
+
+  test("没加密的只发这一轮的，中途插的话不算新的一轮，空的不发；加密的总是发；默认不发没加密的", async () => {
+    const messages: Message[] = [
+      user("a"),
+      ...step("c1", thought("old")),
+      ...step("c2", thought("old encrypted", "ENC")),
+      { role: "assistant", content: [{ kind: "text", text: "done", origin, trust: "trusted" }] },
+      user("b"),
+      ...step("c3", thought("one")),
+      user("by the way"),
+      ...step("c4", thought("")),
+      ...step("c5", thought("two")),
+    ];
+    const { fetchFn, bodies } = fakeServer([reply(), reply()]);
+    for (const replayReasoning of [true, undefined]) {
+      await openaiResponsesProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn, replayReasoning }).complete({ system: [], tools: [], messages }, { signal });
+    }
+    expect(sent(bodies[0]!)).toEqual(["old encrypted", "one", "two"]);
+    expect(bodies[0]!.input.find((i: any) => i.summary?.[0].text === "one")).not.toHaveProperty("id");
+    expect(sent(bodies[1]!)).toEqual(["old encrypted"]);
+  });
+
+  test("服务端因此拒绝：去掉没加密的重发，之后不再发；别的 400 照样报错，不重发", async () => {
+    const bodies: Record<string, any>[] = [];
+    let complaint = "reasoning item requires encrypted_content";
+    const fetchFn = (async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string);
+      bodies.push(body);
+      if (sent(body).includes("hmm")) return new Response(complaint, { status: 400 });
+      return new Response(reply().map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), { status: 200 });
+    }) as unknown as typeof fetch;
+    const make = () => openaiResponsesProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn, replayReasoning: true });
+    const req = { system: [], tools: [], messages: [user("a"), ...step("c1", thought("kept", "ENC")), ...step("c2", thought("hmm"))] };
+    const provider = make();
+    expect((await provider.complete(req, { signal })).content).toMatchObject([{ kind: "text", text: "ok" }]);
+    await provider.complete(req, { signal });
+    expect(bodies.map(sent)).toEqual([["kept", "hmm"], ["kept"], ["kept"]]);
+
+    complaint = "input too long";
+    await expect(make().complete(req, { signal })).rejects.toThrow("input too long");
+    expect(bodies).toHaveLength(4);
+  });
+
+  test("没说原因的拒绝也去掉重发；500 第二次才停发；去掉也不行时报原来的错，之后照样发", async () => {
+    let status = 400;
+    let always = false;
+    const seen: boolean[] = [];
+    const respond = (has: boolean) => {
+      seen.push(has);
+      return has || always ? new Response(always && !has ? "second" : "Bad Request", { status }) : undefined;
+    };
+    const fetchFn = (async (_url: string, init: RequestInit) =>
+      respond(sent(JSON.parse(init.body as string)).includes("hmm")) ??
+      new Response(reply().map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), { status: 200 })) as unknown as typeof fetch;
+    const make = () => openaiResponsesProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn, replayReasoning: true });
+    const req = { system: [], tools: [], messages: [user("a"), ...step("c1", thought("hmm"))] };
+    const once = make();
+    await once.complete(req, { signal });
+    await once.complete(req, { signal });
+    expect(seen.splice(0)).toEqual([true, false, false]);
+
+    status = 500;
+    const twice = make();
+    for (let i = 0; i < 3; i++) await twice.complete(req, { signal });
+    expect(seen.splice(0)).toEqual([true, false, true, false, false]);
+
+    status = 400;
+    always = true;
+    const other = make();
+    await expect(other.complete(req, { signal })).rejects.toThrow("Bad Request");
+    always = false;
+    await other.complete(req, { signal });
+    expect(seen).toEqual([true, false, true, false]);
+  });
 });
 
 test("api.openai.com 上每个 provider 实例用固定的 prompt_cache_key；其他地址不发，除非指定", async () => {

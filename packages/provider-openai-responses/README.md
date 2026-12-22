@@ -35,6 +35,7 @@ const provider = openaiResponsesProvider({
 | `idleTimeoutMs` | 多久没收到任何数据（等响应头、流中两段数据之间）就中断，抛出可重试的 `ProviderError`；默认 90000，`0` 表示不限 |
 | `toolResultImages` | 默认 `false`。为 `true` 时把工具结果里的图片（读取的图片文件、截图）放在紧跟工具结果的 user 消息里发给模型。不支持图片的模型收到图片会拒绝整个请求，而图片会一直留在历史里，所以默认不发 |
 | `promptCacheKey` | 请求带的 `prompt_cache_key`，提高缓存命中率。不给时，`baseURL` 是 `api.openai.com` 的每个实例用一个随机 key，其他地址不发；`null` 表示不发 |
+| `replayReasoning` | 默认 `false`。为 `true` 时，没有 `encrypted_content` 的推理 item 也把原文发回给模型，只发这一轮的。有的兼容服务不给加密内容，不发回时模型会反复重做同样的分析。服务端拒绝请求（400、422、500，不管说没说原因）时去掉思考重发，重发成功的话这个实例之后不再发 |
 | `fetch` | 替换 `fetch` 实现，便于测试或走代理 |
 
 单次请求可以通过 `ModelRequest.ext["openai-responses"]` 覆盖：`{ body?, headers? }`。

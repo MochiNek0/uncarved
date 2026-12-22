@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import Anthropic from "@anthropic-ai/sdk";
-import { ProviderError, type Block, type ModelRequest } from "uncarved";
+import { ProviderError, type Block, type Message, type ModelRequest } from "uncarved";
 import { anthropicProvider, PROVIDER_ID } from "../src/index.ts";
 
 // 假的 SDK client：记录请求参数，按脚本回放流式事件和最终消息；final 是函数时可以抛错
@@ -303,6 +303,105 @@ test("流读取中出现的非 SDK 错误：转成可重试的 ProviderError", a
     .catch((e) => e);
   expect(err).toBeInstanceOf(ProviderError);
   expect(err).toMatchObject({ retryable: true, message: expect.stringContaining("terminated") });
+});
+
+describe("replayReasoning", () => {
+  const signal = new AbortController().signal;
+  const model = { by: "model" as const, provider: PROVIDER_ID, model: "m" };
+  const says = (text: string): Message => ({ role: "user", content: [{ kind: "text", text, origin: user, trust: "trusted" }] });
+  const step = (id: string, thinking: string, signature?: string): Message[] => [
+    {
+      role: "assistant",
+      content: [
+        { kind: "thinking", text: thinking, origin: model, trust: "trusted", ext: { [PROVIDER_ID]: { type: "thinking", thinking, ...(signature === undefined ? {} : { signature }) } } },
+        { kind: "tool_use", id, name: "echo", input: {}, origin: model, trust: "trusted" },
+      ],
+    },
+    { role: "user", content: [{ kind: "tool_result", toolUseId: id, content: [], isError: false, origin: { by: "tool", name: "echo" }, trust: "untrusted" }] },
+  ];
+  const reply = { model: "m", content: [], stop_reason: "end_turn", usage: { input_tokens: 0, output_tokens: 0 } };
+  const sent = (call: any) => call.messages.flatMap((m: any) => (Array.isArray(m.content) ? m.content : [])).filter((b: any) => b.type === "thinking").map((b: any) => [b.thinking, b.signature]);
+
+  const ok = () => {
+    const events = [
+      { type: "message_start", message: { ...reply, id: "msg", type: "message", role: "assistant", stop_reason: null } },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+      { type: "message_stop" },
+    ];
+    return new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+  };
+
+  test("没签名的只发这一轮的，签名为空，中途插的话不算新的一轮；有签名的总是发；默认不发没签名的", async () => {
+    const messages: Message[] = [
+      says("a"),
+      ...step("c1", "old"),
+      ...step("c2", "old signed", "sig"),
+      { role: "assistant", content: [{ kind: "text", text: "done", origin: model, trust: "trusted" }] },
+      says("b"),
+      ...step("c3", "one"),
+      says("by the way"),
+      ...step("c4", "two", ""),
+    ];
+    const { client, calls } = fakeClient(reply);
+    await anthropicProvider({ client, replayReasoning: true }).complete({ system: [], tools: [], messages }, { signal });
+    await anthropicProvider({ client }).complete({ system: [], tools: [], messages }, { signal });
+    expect(sent(calls[0])).toEqual([["old signed", "sig"], ["one", ""], ["two", ""]]);
+    expect(sent(calls[1])).toEqual([["old signed", "sig"]]);
+  });
+
+  test("服务端因此拒绝：去掉没签名的重发，之后不再发；别的 400 照样报错，不重发", async () => {
+    const seen: unknown[] = [];
+    let complaint = "messages.1.content.0: Invalid `signature` in `thinking` block";
+    const fetchFn = (async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(init.body as string);
+      seen.push(sent(body).map((t: string[]) => t[0]));
+      if (sent(body).some((t: string[]) => !t[1])) return Response.json({ type: "error", error: { type: "invalid_request_error", message: complaint } }, { status: 400 });
+      return ok();
+    }) as unknown as typeof fetch;
+    const make = () => anthropicProvider({ client: new Anthropic({ apiKey: "k", baseURL: "https://example.test", maxRetries: 0, fetch: fetchFn }), replayReasoning: true });
+    const req = { system: [], tools: [], messages: [says("a"), ...step("c1", "kept", "sig"), ...step("c2", "hmm")] };
+    const provider = make();
+    expect((await provider.complete(req, { signal })).content).toMatchObject([{ kind: "text", text: "ok" }]);
+    await provider.complete(req, { signal });
+    expect(seen).toEqual([["kept", "hmm"], ["kept"], ["kept"]]);
+
+    complaint = "prompt is too long";
+    await expect(make().complete(req, { signal })).rejects.toThrow("prompt is too long");
+    expect(seen).toHaveLength(4);
+  });
+
+  test("没说原因的拒绝也去掉重发；500 第二次才停发；去掉也不行时报原来的错，之后照样发", async () => {
+    let status = 400;
+    let always = false;
+    const seen: boolean[] = [];
+    const respond = (has: boolean) => {
+      seen.push(has);
+      return has || always ? new Response(always && !has ? "second" : "Bad Request", { status }) : undefined;
+    };
+    const fetchFn = (async (_url: unknown, init: RequestInit) => respond(sent(JSON.parse(init.body as string)).length > 0) ?? ok()) as unknown as typeof fetch;
+    const make = () => anthropicProvider({ client: new Anthropic({ apiKey: "k", baseURL: "https://example.test", maxRetries: 0, fetch: fetchFn }), replayReasoning: true });
+    const req = { system: [], tools: [], messages: [says("a"), ...step("c1", "hmm")] };
+    const once = make();
+    await once.complete(req, { signal });
+    await once.complete(req, { signal });
+    expect(seen.splice(0)).toEqual([true, false, false]);
+
+    status = 500;
+    const twice = make();
+    for (let i = 0; i < 3; i++) await twice.complete(req, { signal });
+    expect(seen.splice(0)).toEqual([true, false, true, false, false]);
+
+    status = 400;
+    always = true;
+    const other = make();
+    await expect(other.complete(req, { signal })).rejects.toThrow("Bad Request");
+    always = false;
+    await other.complete(req, { signal });
+    expect(seen).toEqual([true, false, true, false]);
+  });
 });
 
 test("被截断的回复里空的 text 块、没有签名的 thinking 块不回传；完整的照原样", async () => {

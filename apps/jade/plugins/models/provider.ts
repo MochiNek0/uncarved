@@ -353,6 +353,19 @@ export function visionFromEnv(env: Env = process.env): boolean {
 }
 
 /**
+ * JADE_REPLAY_REASONING：把模型这一轮里的思考原文发回给它，默认发。Responses 有加密内容的、Anthropic 有签名的总是发回，不归它管；
+ * Anthropic 官方地址总是不发没签名的（会被拒绝）。不发时，只思考、不写正文的模型每次工具调用之后都从头再分析一遍
+ * （2026-12-22，sensenova-6.9-flash 评审一个 PR 这样转了 68 分钟）。服务端因此拒绝请求时 provider 自己会去掉重发、之后停发；
+ * 设成 off 给收到后表现变差的服务用
+ */
+export function replayReasoningFromEnv(env: Env = process.env): boolean {
+  const text = env.JADE_REPLAY_REASONING?.trim().toLowerCase();
+  if (!text || ["1", "true", "on", "yes"].includes(text)) return true;
+  if (["0", "false", "off", "no"].includes(text)) return false;
+  throw new Error(`JADE_REPLAY_REASONING must be on or off, got ${JSON.stringify(env.JADE_REPLAY_REASONING)}`);
+}
+
+/**
  * JADE_VIDEO：模型能不能直接看视频（read_file 读到的视频按 video_url 原样发给它）。只对 OpenAI 兼容服务有效：
  * Claude 和 OpenAI Responses 不收视频，总是算不能看。不设时算不能看：不支持的服务收到视频会拒绝整个请求。
  * 不能看时 read_file 在本地用 ffmpeg 抽帧，发的是带时间的图片
@@ -464,6 +477,7 @@ export function providerInfo(env: Env = process.env): ProviderInfo {
  * JADE_VIDEO 是模型能不能直接看视频，见 videoFromEnv（不能看的在 images.ts 里发出前换成说明）
  * JADE_FALLBACKS 是 Claude 被安全策略拒绝时要不要服务端换模型重试，见 fallbacksFromEnv
  * JADE_THINKING 是 Anthropic 格式的请求里带不带 thinking，见 thinkingFromEnv
+ * JADE_REPLAY_REASONING 是发不发回没有加密、没有签名的思考，见 replayReasoningFromEnv
  * 用到时才导入 provider（经 ./vendor.ts，构建后连同 SDK 是一个文件）：不在启动时加载。
  * headers 合并进每次请求（User-Agent 标明是 jade：有的服务按它在用量里区分客户端）
  */
@@ -492,6 +506,7 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
       reasoning: effort ? { effort: effort as "minimal" | "low" | "medium" | "high", summary: "auto" } : undefined,
       idleTimeoutMs,
       toolResultImages,
+      replayReasoning: replayReasoningFromEnv(env),
       headers,
     });
   }
@@ -507,6 +522,7 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
       extraBody: env.OPENAI_COMPAT_EXTRA_BODY ? jsonObject("OPENAI_COMPAT_EXTRA_BODY", env.OPENAI_COMPAT_EXTRA_BODY) : undefined,
       idleTimeoutMs,
       toolResultImages,
+      replayReasoning: replayReasoningFromEnv(env),
       headers,
     });
   }
@@ -522,6 +538,7 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
     fallbacks: fallbacksFromEnv(env),
     thinking: thinkingFromEnv(env),
     documents,
+    replayReasoning: !isOfficialAnthropic(env.ANTHROPIC_BASE_URL) && replayReasoningFromEnv(env),
     headers,
   });
 }

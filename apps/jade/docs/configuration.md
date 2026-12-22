@@ -21,6 +21,7 @@
 | `JADE_VISION` | `.env` | 模型能不能看图片（工具读到的图片、截图）。不设时 Claude 和 OpenAI 算能看，OpenAI 兼容服务算不能看（不支持图片的模型收到图片会拒绝整个请求）。可在 `/model` 的模型设置里按模型改 |
 | `JADE_IDLE_TIMEOUT` | `.env` | 多少秒没收到模型服务的任何数据就中断并重试，`0` 表示不限；默认 90。只对 OpenAI 和 OpenAI 兼容服务有效 |
 | `OPENAI_COMPAT_EXTRA_BODY` | `.env` | OpenAI 兼容服务每次请求合并进请求体的 JSON，例如 `{"enable_thinking":true}`；这类服务没有统一的思考力度字段，`JADE_EFFORT` 对它无效，在这里设 |
+| `JADE_REPLAY_REASONING` | `.env` | 把模型这一轮里的思考发回给它，默认发（有签名、有加密内容的总是发；Anthropic 官方地址不发没签名的）；不发时有的模型会反复重做同样的分析。服务因此拒绝请求时自动去掉重发、之后停发；设成 `off` 关掉 |
 | `JADE_SEARCH` | `.env` | 搜索服务顺序，逗号分隔 |
 | `JADE_SEARCH_RESULTS` | `.env` | 每次搜索返回条数，默认 10 |
 | `JADE_SHELL` | shell | shell 工具用的 shell，默认 bash（Windows 上是 Git Bash） |

@@ -43,6 +43,13 @@ export interface OpenAIResponsesOptions {
      * 它们不一定认这个参数。传 null 表示不发
      */
     promptCacheKey?: string | null;
+    /**
+     * 不在服务端保存（store: false）时，没有 encrypted_content 的推理 item 也把原文发回去，只发这一轮的（最近一条不带工具调用的回复之后的）。
+     * 有的兼容服务不给加密内容，不发时模型每次工具调用之后都看不到自己想过什么，会把同样的分析从头再做一遍。
+     * 服务端拒绝请求（400、422、500，除非说的是请求太长）时去掉它们重发，重发成功就说明是它们的问题，这个实例之后不再发。有加密内容的总是发回，不受这个选项影响。
+     * 默认 false：不是每个服务都接受
+     */
+    replayReasoning?: boolean;
     /** 可替换，便于测试 */
     fetch?: typeof fetch;
 }

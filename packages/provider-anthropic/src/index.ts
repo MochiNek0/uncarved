@@ -48,6 +48,13 @@ export interface AnthropicProviderOptions {
    * 有的 Anthropic 格式的服务（例如基元律动的 egg-alpha-004）见到 document 块就拒绝整个请求，而它一直留在历史里，之后每次请求都失败
    */
   documents?: boolean;
+  /**
+   * 没有签名的 thinking 块也发回去（签名为空），只发这一轮的（最近一条不带工具调用的回复之后的）。
+   * 有的 Anthropic 格式的服务不给签名，不发时模型每次工具调用之后都看不到自己想过什么，会把同样的分析从头再做一遍。
+   * 服务端拒绝请求（400、422、500，除非说的是请求太长）时去掉它们重发，重发成功就说明是它们的问题，这个实例之后不再发。有签名的总是发回，不受这个选项影响。
+   * 默认 false：官方 API 拒绝没有签名的 thinking 块
+   */
+  replayReasoning?: boolean;
   /** 每次请求都合并进请求参数，ext 中的 body 覆盖它 */
   extraBody?: Record<string, unknown>;
   /** 每次请求都合并进请求头，ext 中的 headers 覆盖它 */
@@ -59,6 +66,9 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
   // SDK 遇到 429 自己重试也绕开了包装者的限流
   const client = opts.client ?? new Anthropic({ apiKey: opts.apiKey, baseURL: opts.baseURL, maxRetries: 0 });
   const model = opts.model ?? "claude-opus-5-5";
+  let replay = opts.replayReasoning ?? false;
+  /** 带着没签名的 thinking 块时返回 500、去掉就成功的次数 */
+  let faults = 0;
 
   return {
     id: PROVIDER_ID,
@@ -69,7 +79,7 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
       if (reserved) throw new Error(`${PROVIDER_ID}: extra body must not set "${reserved}"`);
 
       const system = toSystem(req.system);
-      const stream = client.beta.messages.stream(
+      const open = (messages: MessageParam[]) => client.beta.messages.stream(
         {
           model,
           max_tokens: opts.maxTokens ?? 64000,
@@ -92,22 +102,37 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
                 })),
               }
             : {}),
-          messages: req.messages.flatMap((m) => toParam(m, opts.documents !== false)),
+          messages,
         },
         { signal, headers: { ...opts.headers, ...ext.headers } },
       );
 
-      let msg: Anthropic.Beta.BetaMessage;
-      try {
+      const receive = async (messages: MessageParam[]): Promise<Anthropic.Beta.BetaMessage> => {
+        const stream = open(messages);
         for await (const ev of stream) {
           if (ev.type !== "content_block_delta") continue;
           if (ev.delta.type === "text_delta") onDelta?.({ kind: "text", text: ev.delta.text });
           else if (ev.delta.type === "thinking_delta") onDelta?.({ kind: "thinking", text: ev.delta.thinking });
           else if (ev.delta.type === "input_json_delta") onDelta?.({ kind: "tool_input", text: ev.delta.partial_json });
         }
-        msg = await stream.finalMessage();
+        return stream.finalMessage();
+      };
+      const fail = (err: unknown) => toProviderError(err, signal, (client as { baseURL?: string }).baseURL);
+      const messages = toMessages(req.messages, opts.documents !== false, replay);
+      const replayed = messages.some((m) => Array.isArray(m.content) && m.content.some((b) => b.type === "thinking" && !b.signature));
+      let msg: Anthropic.Beta.BetaMessage;
+      try {
+        msg = await receive(messages);
       } catch (err) {
-        throw toProviderError(err, signal, (client as { baseURL?: string }).baseURL);
+        const failure = fail(err);
+        if (!replayed || !mayRejectThinking(failure)) throw failure;
+        try {
+          msg = await receive(toMessages(req.messages, opts.documents !== false, false));
+        } catch (again) {
+          throw resendFailure(failure, fail(again));
+        }
+        // 去掉就好了：之后不再发。500 也可能只是碰巧出错，第二次才算数
+        if (failure.status !== 500 || ++faults > 1) replay = false;
       }
 
       // 响应必须标明实际的模型（4.7）。有的兼容服务的 message_start 里没有 model，退回请求的模型
@@ -209,19 +234,44 @@ function fromBlock(b: ContentBlock, origin: Origin): Block {
   }
 }
 
+/** 说的是请求太长：不是思考的问题，照原样报出去，由调用方压缩历史 */
+const TOO_LONG = /context.?(length|window)|too (long|large)|token/i;
+
+/**
+ * 服务端可能是因为没有签名的 thinking 块而拒绝。很多服务不说原因（只回 "Bad Request"，或者把参数错误报成 500），
+ * 所以没说原因的也算：去掉再发一次就知道了
+ */
+function mayRejectThinking(err: unknown): err is ProviderError {
+  if (!(err instanceof ProviderError) || ![400, 422, 500].includes(err.status ?? 0)) return false;
+  return /thinking|signature/i.test(err.message) || !TOO_LONG.test(err.message);
+}
+
+/** 去掉思考重发也失败时报哪个错：重发的能重试（限流等）或者是取消，报它；否则报原来的，问题不在思考上 */
+function resendFailure(original: ProviderError, again: unknown): unknown {
+  return !(again instanceof ProviderError) || again.retryable ? again : original;
+}
+
+function toMessages(messages: Message[], documents: boolean, replay: boolean): MessageParam[] {
+  // 不带工具调用的回复结束一轮，它之后的才是这一轮。被输出上限截断在思考阶段的回复也不带工具调用，它的半截思考不会发回去
+  const ended = messages.findLastIndex((m) => m.role === "assistant" && !m.content.some((b) => b.kind === "tool_use"));
+  return messages.flatMap((m, i) => toParam(m, documents, replay && i > ended));
+}
+
 /** 没有可发送内容的消息整条省略：API 拒绝空的 content，相邻的同角色消息会被合并成一轮 */
-function toParam(m: Message, documents: boolean): MessageParam[] {
-  const content = m.content.flatMap((b) => toBlockParam(b, documents));
+function toParam(m: Message, documents: boolean, replay: boolean): MessageParam[] {
+  const content = m.content.flatMap((b) => toBlockParam(b, documents, replay));
   return content.length > 0 ? [{ role: m.role, content }] : [];
 }
 
-function toBlockParam(b: Block, documents: boolean): ContentBlockParam[] {
+function toBlockParam(b: Block, documents: boolean, replay = false): ContentBlockParam[] {
   const raw = b.ext?.[PROVIDER_ID] as ContentBlockParam | undefined;
   if (raw) {
     // 被输出上限截断的回复里可能有空的 text 块、还没收到签名的 thinking 块。原样回传会被拒绝，
     // 而它们一直留在历史里，之后每次请求都失败。截断在思考阶段时同一条回复里不会有 tool_use，省略 thinking 不影响工具调用
     if (raw.type === "text" && !raw.text.trim()) return [];
-    if (raw.type === "thinking" && !raw.signature) return [];
+    // 有的兼容服务从来不给签名（没有这个字段，或者是空串）：replayReasoning 时照样发回
+    // （2026-12-22 实测：基元律动的 hy4 接受，下一步从 41 s、1869 token 降到 5 s、217 token）
+    if (raw.type === "thinking" && !raw.signature) return replay && raw.thinking?.trim() ? [{ ...raw, signature: "" }] : [];
     return [raw];
   }
 

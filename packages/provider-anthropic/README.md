@@ -33,6 +33,7 @@ const rt = await Runtime.create({
 | `thinkingDisplay` | `summarized` | 流式输出时是否显示思考摘要，`omitted` 关闭 |
 | `thinking` | `true` | 请求里带不带自适应思考。`false` 时不带，没给 `effort` 时 `output_config` 也不带；有的 Anthropic 格式的服务见到 `thinking` 字段就拒绝整个请求 |
 | `documents` | `true` | 发不发 `document` 块（PDF）。`false` 时换成一行说明，给不认 `document` 块的服务用 |
+| `replayReasoning` | 默认 `false`。为 `true` 时，没有签名的 thinking 块也发回给模型（签名为空），只发这一轮的。有的 Anthropic 格式的服务不给签名，不发回时模型会反复重做同样的分析；官方 API 会拒绝，不要开。服务端拒绝请求（400、422、500，不管说没说原因）时去掉思考重发，重发成功的话这个实例之后不再发 |
 | `fallbacks` | `true` | 模型因安全策略拒绝时由服务端换模型重试 |
 | `extraBody` | | 每次请求合并进请求参数 |
 | `headers` | | 每次请求合并进请求头 |

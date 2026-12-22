@@ -46,6 +46,13 @@ export interface OpenAIResponsesOptions {
    * 它们不一定认这个参数。传 null 表示不发
    */
   promptCacheKey?: string | null;
+  /**
+   * 不在服务端保存（store: false）时，没有 encrypted_content 的推理 item 也把原文发回去，只发这一轮的（最近一条不带工具调用的回复之后的）。
+   * 有的兼容服务不给加密内容，不发时模型每次工具调用之后都看不到自己想过什么，会把同样的分析从头再做一遍。
+   * 服务端拒绝请求（400、422、500，除非说的是请求太长）时去掉它们重发，重发成功就说明是它们的问题，这个实例之后不再发。有加密内容的总是发回，不受这个选项影响。
+   * 默认 false：不是每个服务都接受
+   */
+  replayReasoning?: boolean;
   /** 可替换，便于测试 */
   fetch?: typeof fetch;
 }
@@ -84,6 +91,9 @@ export function openaiResponsesProvider(opts: OpenAIResponsesOptions): Provider 
   const url = `${opts.baseURL.replace(/\/$/, "")}/responses`;
   const store = opts.store ?? false;
   const cacheKey = opts.promptCacheKey === undefined ? (isOpenAI(opts.baseURL) ? crypto.randomUUID() : undefined) : (opts.promptCacheKey ?? undefined);
+  let replay = opts.replayReasoning ?? false;
+  /** 带着没加密的推理时返回 500、去掉就成功的次数 */
+  let faults = 0;
 
   return {
     id: PROVIDER_ID,
@@ -96,7 +106,7 @@ export function openaiResponsesProvider(opts: OpenAIResponsesOptions): Provider 
       const instructions = req.system.map((s) => s.text).join("\n\n");
       const idle = idleTimer(signal, opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS);
       try {
-        const res = await send(doFetch, url, signal, {
+        const request = (input: Item[]): RequestInit => ({
           method: "POST",
           signal: idle.signal,
           headers: {
@@ -116,7 +126,7 @@ export function openaiResponsesProvider(opts: OpenAIResponsesOptions): Provider 
             ...(opts.reasoning ? { reasoning: opts.reasoning } : {}),
             ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
             ...extra,
-            input: toInput(req, store, opts.toolResultImages ?? false),
+            input,
             ...(req.tools.length > 0
               ? {
                   tools: req.tools.map((t) => ({
@@ -130,6 +140,19 @@ export function openaiResponsesProvider(opts: OpenAIResponsesOptions): Provider 
                 }
               : {}),
           }),
+        });
+        const toolImages = opts.toolResultImages ?? false;
+        const input = toInput(req, store, toolImages, replay);
+        const replayed = !store && input.some((i) => i.type === "reasoning" && !i.encrypted_content);
+        const res = await send(doFetch, url, signal, request(input)).catch(async (err: unknown) => {
+          if (!replayed || !mayRejectReasoning(err)) throw err;
+          idle.touch();
+          const again = await send(doFetch, url, signal, request(toInput(req, store, toolImages, false))).catch((e: unknown) => {
+            throw resendFailure(err, e);
+          });
+          // 去掉就好了：之后不再发。500 也可能只是碰巧出错，第二次才算数
+          if (err.status !== 500 || ++faults > 1) replay = false;
+          return again;
         });
 
         let model = (extra.model as string | undefined) ?? opts.model;
@@ -364,13 +387,32 @@ function toStopReason(final: NonNullable<StreamEvent["response"]>, content: Bloc
 
 // ---------- 历史 → input ----------
 
-function toInput(req: ModelRequest, store: boolean, toolImages: boolean): Item[] {
+/** 说的是请求太长：不是思考的问题，照原样报出去，由调用方压缩历史 */
+const TOO_LONG = /context.?(length|window)|too (long|large)|token/i;
+
+/**
+ * 服务端可能是因为请求里带了没加密的推理 item而拒绝。很多服务不说原因（只回 "Bad Request"，或者把参数错误报成 500），
+ * 所以没说原因的也算：去掉再发一次就知道了
+ */
+function mayRejectReasoning(err: unknown): err is ProviderError {
+  if (!(err instanceof ProviderError) || ![400, 422, 500].includes(err.status ?? 0)) return false;
+  return /reasoning|encrypted_content/i.test(err.message) || !TOO_LONG.test(err.message);
+}
+
+/** 去掉思考重发也失败时报哪个错：重发的能重试（限流等）或者是取消，报它；否则报原来的，问题不在思考上 */
+function resendFailure(original: ProviderError, again: unknown): unknown {
+  return !(again instanceof ProviderError) || again.retryable ? again : original;
+}
+
+function toInput(req: ModelRequest, store: boolean, toolImages: boolean, replay: boolean): Item[] {
   const out: Item[] = [];
-  for (const m of req.messages) out.push(...(m.role === "assistant" ? fromAssistant(m, store) : fromUser(m, toolImages)));
+  // 不带工具调用的回复结束一轮，它之后的才是这一轮。不按 user 消息分：一轮中途插的话也是单独的 user 消息
+  const ended = req.messages.findLastIndex((m) => m.role === "assistant" && !m.content.some((b) => b.kind === "tool_use"));
+  req.messages.forEach((m, i) => out.push(...(m.role === "assistant" ? fromAssistant(m, store, replay && i > ended) : fromUser(m, toolImages))));
   return out;
 }
 
-function fromAssistant(m: Message, store: boolean): Item[] {
+function fromAssistant(m: Message, store: boolean, replay: boolean): Item[] {
   const out: Item[] = [];
   for (const b of m.content) {
     const item = ownItem(b);
@@ -383,8 +425,9 @@ function fromAssistant(m: Message, store: boolean): Item[] {
         out.push(item);
       } else {
         const { id: _id, ...rest } = item;
-        // 没有加密内容的推理 item 无法在无状态模式下回传
-        if (rest.type !== "reasoning" || rest.encrypted_content) out.push(rest);
+        // 没有加密内容的推理 item，按规范无法在无状态模式下回传；replayReasoning 时发原文
+        // （2026-12-22 实测：teleai 的 xing4.1-preview 只给 summary、encrypted_content 是 null，去掉 id 原样发回照样接受，模型看得到）
+        if (rest.type !== "reasoning" || rest.encrypted_content || (replay && b.kind === "thinking" && b.text.trim())) out.push(rest);
       }
       continue;
     }

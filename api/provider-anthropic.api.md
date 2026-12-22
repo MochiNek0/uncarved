@@ -41,6 +41,13 @@ export interface AnthropicProviderOptions {
      * 有的 Anthropic 格式的服务（例如基元律动的 egg-alpha-004）见到 document 块就拒绝整个请求，而它一直留在历史里，之后每次请求都失败
      */
     documents?: boolean;
+    /**
+     * 没有签名的 thinking 块也发回去（签名为空），只发这一轮的（最近一条不带工具调用的回复之后的）。
+     * 有的 Anthropic 格式的服务不给签名，不发时模型每次工具调用之后都看不到自己想过什么，会把同样的分析从头再做一遍。
+     * 服务端拒绝请求（400、422、500，除非说的是请求太长）时去掉它们重发，重发成功就说明是它们的问题，这个实例之后不再发。有签名的总是发回，不受这个选项影响。
+     * 默认 false：官方 API 拒绝没有签名的 thinking 块
+     */
+    replayReasoning?: boolean;
     /** 每次请求都合并进请求参数，ext 中的 body 覆盖它 */
     extraBody?: Record<string, unknown>;
     /** 每次请求都合并进请求头，ext 中的 headers 覆盖它 */

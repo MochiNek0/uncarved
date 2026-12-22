@@ -38,6 +38,13 @@ export interface OpenAICompatOptions {
    * 它们不一定认这个参数。传 null 表示不发
    */
   promptCacheKey?: string | null;
+  /**
+   * 把模型这一轮里的思考发回给它，放在收到时的那个字段（reasoning_content、reasoning 或 reasoning_text）。
+   * 不发时，只思考、不写正文的模型每次工具调用之后都看不到自己想过什么，会把同样的分析从头再做一遍。
+   * 只发最近一条不带工具调用的回复之后的：更早的轮次已经有结论了。服务端拒绝请求（400、422、500，除非说的是请求太长）时去掉它重发，重发成功就说明是它的问题，这个实例之后不再发。
+   * 默认 false：不是每个服务都接受
+   */
+  replayReasoning?: boolean;
   /** 可替换，便于测试 */
   fetch?: typeof fetch;
 }
@@ -49,7 +56,14 @@ interface ChatMessage {
   content: string | ContentPart[] | null;
   tool_calls?: Array<{ id: string; type: "function"; function: { name: string; arguments: string } }>;
   tool_call_id?: string;
+  reasoning_content?: string;
+  reasoning?: string;
+  reasoning_text?: string;
 }
+
+/** 各家放思考的字段，按读取时的优先顺序 */
+const REASONING_FIELDS = ["reasoning_content", "reasoning", "reasoning_text"] as const;
+type ReasoningField = (typeof REASONING_FIELDS)[number];
 
 interface StreamChunk {
   model?: string;
@@ -84,6 +98,9 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
   const doFetch = opts.fetch ?? fetch;
   const url = `${opts.baseURL.replace(/\/$/, "")}/chat/completions`;
   const cacheKey = opts.promptCacheKey === undefined ? (isOpenAI(opts.baseURL) ? crypto.randomUUID() : undefined) : (opts.promptCacheKey ?? undefined);
+  let replay = opts.replayReasoning ?? false;
+  /** 带着思考时返回 500、去掉就成功的次数 */
+  let faults = 0;
 
   return {
     id: PROVIDER_ID,
@@ -95,7 +112,7 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
 
       const idle = idleTimer(signal, opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS);
       try {
-        const res = await send(doFetch, url, signal, {
+        const request = (messages: ChatMessage[]): RequestInit => ({
           method: "POST",
           signal: idle.signal,
           headers: {
@@ -111,7 +128,7 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
             ...(opts.maxTokens ? { max_tokens: opts.maxTokens } : {}),
             ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
             ...extra,
-            messages: toMessages(req, opts.toolResultImages ?? false),
+            messages,
             ...(req.tools.length > 0
               ? {
                   tools: req.tools.map((t) => ({
@@ -122,10 +139,24 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
               : {}),
           }),
         });
+        const toolImages = opts.toolResultImages ?? false;
+        const messages = toMessages(req, toolImages, replay);
+        const replayed = messages.some((m) => REASONING_FIELDS.some((f) => m[f] !== undefined));
+        const res = await send(doFetch, url, signal, request(messages)).catch(async (err: unknown) => {
+          if (!replayed || !mayRejectReasoning(err)) throw err;
+          idle.touch();
+          const again = await send(doFetch, url, signal, request(toMessages(req, toolImages, false))).catch((e: unknown) => {
+            throw resendFailure(err, e);
+          });
+          // 去掉就好了：之后不再发。500 也可能只是碰巧出错，第二次才算数
+          if (err.status !== 500 || ++faults > 1) replay = false;
+          return again;
+        });
 
         let model = (extra.model as string | undefined) ?? opts.model;
         let text = "";
         let reasoning = "";
+        let reasoningField: ReasoningField | undefined;
         let finish: string | null = null;
         let usage: StreamChunk["usage"] = null;
         const calls: Array<{ id: string; name: string; arguments: string }> = [];
@@ -156,8 +187,10 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
             }
             // 思考放在哪个字段各家不一样：DeepSeek、Qwen、llama.cpp 用 reasoning_content，OpenRouter、Ollama、
             // 新版 vLLM 用 reasoning，也有用 reasoning_text 的。有的服务把同一段同时放进两个字段，只取第一个非空的
-            const thought = d.reasoning_content || d.reasoning || d.reasoning_text;
+            const field = REASONING_FIELDS.find((f) => d[f]);
+            const thought = field && d[field];
             if (thought) {
+              reasoningField ??= field;
               reasoning += thought;
               onDelta?.({ kind: "thinking", text: thought });
             }
@@ -192,7 +225,7 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
 
         const origin: Origin = { by: "model", provider: PROVIDER_ID, model };
         const content: Block[] = [];
-        if (reasoning) content.push({ kind: "thinking", text: reasoning, origin, trust: "trusted" });
+        if (reasoning) content.push({ kind: "thinking", text: reasoning, origin, trust: "trusted", ext: { [PROVIDER_ID]: { field: reasoningField } } });
         // 有的模型在工具调用前只输出几个换行，这种文本没有内容，存下来只会在之后每次请求里重复发送
         if (text.trim() || (text && !calls.some(Boolean))) content.push({ kind: "text", text, origin, trust: "trusted" });
         const seen = new Set<string>();
@@ -344,14 +377,35 @@ function retryAfter(v: string | null): number | undefined {
   return Number.isNaN(at) ? undefined : Math.max(0, at - Date.now());
 }
 
-function toMessages(req: ModelRequest, toolImages: boolean): ChatMessage[] {
+/** 说的是请求太长：不是思考的问题，照原样报出去，由调用方压缩历史 */
+const TOO_LONG = /context.?(length|window)|too (long|large)|token/i;
+
+/**
+ * 服务端可能是因为请求里带了思考而拒绝。很多服务不说原因（只回 "Bad Request"，或者把参数错误报成 500），
+ * 所以没说原因的也算：去掉再发一次就知道了
+ */
+function mayRejectReasoning(err: unknown): err is ProviderError {
+  if (!(err instanceof ProviderError) || ![400, 422, 500].includes(err.status ?? 0)) return false;
+  return /reasoning/i.test(err.message) || !TOO_LONG.test(err.message);
+}
+
+/** 去掉思考重发也失败时报哪个错：重发的能重试（限流等）或者是取消，报它；否则报原来的，问题不在思考上 */
+function resendFailure(original: ProviderError, again: unknown): unknown {
+  return !(again instanceof ProviderError) || again.retryable ? again : original;
+}
+
+function toMessages(req: ModelRequest, toolImages: boolean, replay: boolean): ChatMessage[] {
   const out: ChatMessage[] = [];
   if (req.system.length > 0) out.push({ role: "system", content: req.system.map((s) => s.text).join("\n\n") });
-  for (const m of req.messages) out.push(...(m.role === "assistant" ? fromAssistant(m) : fromUser(m, toolImages)));
+  // 不带工具调用的回复结束一轮，它之后的才是这一轮。不按 user 消息分：一轮中途插的话也是单独的 user 消息。
+  // 更早轮次的去掉会让上一轮那段历史的缓存失效一次，但一直留着并不更省（2026-12-22 按 48 个真实会话估算，和完全不发比：缓存价是原价 1/20 时输入多 27% 对 24%，
+  // 1/4 时 12% 对 24%，没有缓存时 9% 对 24%），而且错的思考会一直影响后面的轮次
+  const ended = req.messages.findLastIndex((m) => m.role === "assistant" && !m.content.some((b) => b.kind === "tool_use"));
+  req.messages.forEach((m, i) => out.push(...(m.role === "assistant" ? fromAssistant(m, replay && i > ended) : fromUser(m, toolImages))));
   return out;
 }
 
-function fromAssistant(m: Message): ChatMessage[] {
+function fromAssistant(m: Message, replay: boolean): ChatMessage[] {
   const text = m.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("");
   const toolCalls = m.content.flatMap((b) =>
     b.kind === "tool_use"
@@ -364,11 +418,22 @@ function fromAssistant(m: Message): ChatMessage[] {
         ]
       : [],
   );
-  // 思考块和 opaque 块在这个格式里无法回传，省略；省略后什么都不剩时整条省略，内容为空的 assistant 消息会被拒绝
+  // opaque 块在这个格式里无法回传，省略；思考块只在 replayReasoning 时发回这一轮的。省略后什么都不剩时整条省略，内容为空的 assistant 消息会被拒绝
   // （2026-12-16 实测：直连 DeepSeek 的 deepseek-v4.1-flash-1214 开着思考、工具调用之后不发回 reasoning_content 照样接受，发回也接受；
-  // 据 DeepSeek 文档，旧的 deepseek-reasoner 见到它会拒绝（没实测）。所以不发回。同一个服务的 Anthropic 格式则必须带回带签名的 thinking 块，那边原样回传）
+  // 据 DeepSeek 文档，旧的 deepseek-reasoner 见到它会拒绝（没实测）。所以默认不发回。
+  // 2026-12-22 实测：sensenova-6.9-flash 接受 reasoning_content 和 reasoning，两个都算进 prompt_tokens，模型看得到。同一个服务的 Anthropic 格式则必须带回带签名的 thinking 块，那边原样回传）
   if (!text && toolCalls.length === 0) return [];
-  return [{ role: "assistant", content: text || null, ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}) }];
+  return [{ role: "assistant", content: text || null, ...(replay ? reasoningOf(m) : {}), ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}) }];
+}
+
+/** 这条回复的思考，放回收到时的字段。只发这个 provider 自己收到的：别的 provider 的思考可能只是摘要 */
+function reasoningOf(m: Message): Partial<Record<ReasoningField, string>> {
+  const own = m.content.filter((b) => b.kind === "thinking" && b.origin.by === "model" && b.origin.provider === PROVIDER_ID);
+  const text = own.map((b) => (b.kind === "thinking" ? b.text : "")).join("");
+  if (!text) return {};
+  // 旧日志里没记字段
+  const saved = (own[0]!.ext?.[PROVIDER_ID] as { field?: unknown } | undefined)?.field;
+  return { [REASONING_FIELDS.find((f) => f === saved) ?? "reasoning_content"]: text };
 }
 
 function fromUser(m: Message, toolImages: boolean): ChatMessage[] {

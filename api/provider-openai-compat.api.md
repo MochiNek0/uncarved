@@ -37,6 +37,13 @@ export interface OpenAICompatOptions {
      * 它们不一定认这个参数。传 null 表示不发
      */
     promptCacheKey?: string | null;
+    /**
+     * 把模型这一轮里的思考发回给它，放在收到时的那个字段（reasoning_content、reasoning 或 reasoning_text）。
+     * 不发时，只思考、不写正文的模型每次工具调用之后都看不到自己想过什么，会把同样的分析从头再做一遍。
+     * 只发最近一条不带工具调用的回复之后的：更早的轮次已经有结论了。服务端拒绝请求（400、422、500，除非说的是请求太长）时去掉它重发，重发成功就说明是它的问题，这个实例之后不再发。
+     * 默认 false：不是每个服务都接受
+     */
+    replayReasoning?: boolean;
     /** 可替换，便于测试 */
     fetch?: typeof fetch;
 }
