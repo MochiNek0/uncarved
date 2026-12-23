@@ -6,7 +6,7 @@ import { definePlugin, type Jade } from "@uncarved/jade-api";
 import type { Cost } from "../cost/types.ts";
 import type { Models } from "../models/types.ts";
 import type { Renderers } from "../renderers/types.ts";
-import { activity } from "./count.ts";
+import { activity, archiveActivity } from "./count.ts";
 import type { Activity } from "./types.ts";
 
 export default definePlugin({
@@ -17,6 +17,8 @@ export default definePlugin({
       logs: async () => (jade.logs && jade.history ? jade.logs() : undefined),
       history: (session: string, from?: number) => jade.history!(session, from),
     };
+    // 日志删了就数不到了：删之前先数完存下来。旧版 jade 没有 beforeDelete，只能存下上次数过的
+    jade.beforeDelete?.(() => archiveActivity(source, ctx.home, ctx.service<Cost>("cost@1")));
     ctx.provide("activity@1", {
       summary() {
         // 每次取的时候再拿服务：jade/models、jade/cost 可能晚于这里激活

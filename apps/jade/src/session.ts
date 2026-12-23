@@ -104,6 +104,8 @@ const BLOB_MIN_CHARS = 4096;
 export const DEFAULT_KEEP_SESSION_DAYS = 30;
 /** 两次清理之间至少隔多久（清理要读一遍全部日志），记在 state/sessions-pruned 的修改时间上 */
 const PRUNE_EVERY_MS = 24 * 60 * 60 * 1000;
+/** 删日志之前最多等插件（jade@1.beforeDelete）多久：一个卡住的插件不能让清理、退出一直等 */
+const BEFORE_DELETE_MS = 30_000;
 
 interface Part {
   source: PluginSource;
@@ -566,6 +568,8 @@ export class Sessions implements SessionManager {
   #opening = new Set<string>();
   /** 后台在清理过期的日志：离开时等它结束 */
   #pruning: Promise<void> | undefined;
+  /** 删日志之前要调用的（jade@1.beforeDelete） */
+  #beforeDelete = new Set<() => Promise<void>>();
   /** 换会话串行进行 */
   #switching: Promise<unknown> = Promise.resolve();
   /** 正在运行的子会话数，和等着开的 */
@@ -669,6 +673,32 @@ export class Sessions implements SessionManager {
     return all.map((l) => ({ session: String(l.sessionId), version: String(l.version) }));
   }
 
+  /** 删日志之前调用 fn 并等它做完（jade@1.beforeDelete）；返回取消登记 */
+  beforeDelete(fn: () => Promise<void>): () => void {
+    const entry = () => fn();
+    this.#beforeDelete.add(entry);
+    return () => void this.#beforeDelete.delete(entry);
+  }
+
+  /** 要删日志了：让登记过的插件先读完。出错、超时的只报告，照样删 */
+  async #announceDelete(): Promise<void> {
+    await Promise.all(
+      [...this.#beforeDelete].map(async (fn) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const late = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`a plugin did not finish within ${BEFORE_DELETE_MS / 1000}s before session logs were deleted`)), BEFORE_DELETE_MS);
+        });
+        try {
+          await Promise.race([fn(), late]);
+        } catch (e) {
+          this.#host.report(e instanceof Error ? e.message : String(e));
+        } finally {
+          clearTimeout(timer);
+        }
+      }),
+    );
+  }
+
   /** delete 能不能用：会话存在插件给的存储（store@1）里时不能 */
   canDelete(): boolean {
     return !this.#host.service<HostStore>("store@1", this.#host.core);
@@ -683,6 +713,7 @@ export class Sessions implements SessionManager {
     const store = (this.#store ??= this.#defaultStore()) as JsonlLogStore;
     // 等后台的清理做完：两边同时删同一批文件没有意义
     await this.#pruning;
+    await this.#announceDelete();
     const dir = path.dirname(this.#lockFile("x"));
     const elsewhere = new Set<string>();
     for (const name of await readdir(dir).catch(() => [] as string[])) {
@@ -789,6 +820,7 @@ export class Sessions implements SessionManager {
     // 先记下时间：同时启动的另一个进程不再重复清理
     await mkdir(path.dirname(mark), { recursive: true });
     await writeFile(mark, "");
+    await this.#announceDelete();
     await store.prune({ before: Date.now() - days * 24 * 60 * 60 * 1000, keep: (id) => this.#live.has(id) || this.#opening.has(id) });
   }
 

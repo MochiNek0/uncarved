@@ -198,6 +198,16 @@ export class PluginHost {
           if (caller.layer === "project") throw pluginCallNotFound("project plugins cannot read session logs");
           return this.sessions.logs();
         },
+        beforeDelete: (fn) => {
+          if (caller.layer === "project") throw pluginCallNotFound("project plugins cannot read session logs");
+          if (typeof fn !== "function") throw new TypeError("beforeDelete needs a function");
+          const owner = this.#owners.get(caller)!;
+          const off = this.sessions.beforeDelete(async () => {
+            if (!owner.scope.closed) await invoke(owner, "beforeDelete", fn);
+          });
+          caller.onDispose(off);
+          return off;
+        },
       }),
       provider: this.#core,
     });

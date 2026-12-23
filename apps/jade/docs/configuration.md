@@ -76,7 +76,7 @@
   // MCP 工具定义合计超过它时延迟加载，模型用 mcp_search 按需加载：token 数、"10%"（会话所用模型上下文窗口的比例，默认）、true 或 0 总是、false 从不；每加载一次工具整段提示缓存重写一次
   "jade/mcp": { "deferTokens": "10%" },
   // 会话日志保留多少天（默认 30，0 不清理）：启动后在后台删掉这么久没用过的会话和没发过消息的空会话，一天最多一次；
-  // 有父子关系的会话（子 Agent）整组都过期才删，正开着的不删。只读用户层的 config.json
+  // 有父子关系的会话（子 Agent）整组都过期才删，正开着的不删。概览页的方块图不受影响（数字另外存着）。只读用户层的 config.json
   "jade/core": { "keepSessionDays": 30 }
 }
 ```
@@ -107,6 +107,7 @@
     sessions.jsonl             # 会话索引
     sessions-pruned            # 上次清理会话日志的时间（修改时间）
     checkpoints-pruned         # 上次整理 checkpoints/ 的时间（修改时间）
+    activity-archive.jsonl     # 方块图里已删会话的每日数字（没有对话内容）；不是缓存，删了找不回来
     trust.json                 # 项目层插件的确认记录（按内容哈希）
     secrets/<id>.json          # 各插件的密钥，0600
     faults.json                # 连续崩溃记录

@@ -1301,6 +1301,28 @@ describe("session log retention", () => {
     expect(await ids(w.home)).toContain("old2");
   });
 
+  test("jade@1.beforeDelete runs, and is waited for, before logs are cleaned up or deleted; a failing one does not stop it", async () => {
+    const { w, host } = await setup(async (w) => {
+      await log(w.home, "old", ["session.started", "input.received", "session.detached"], 31);
+      await log(w.home, "recent", ["session.started", "input.received", "session.detached"], 1);
+      await w.plugin("bundled", { id: "counter", requires: ["jade@1"] }, `export default { process(ctx) {
+        const jade = ctx.require("jade@1");
+        jade.beforeDelete(async () => {
+          await new Promise((r) => setTimeout(r, 50));
+          globalThis.__log.push("before: " + (await jade.logs()).map((l) => l.session).filter((s) => s === "old" || s === "recent").sort().join());
+        });
+        jade.beforeDelete(() => { throw new Error("counter broke"); });
+        jade.beforeDelete(() => globalThis.__log.push("cancelled"))();
+      } };`);
+    });
+    await host.sessions.open();
+    expect(await host.sessions.delete(["recent"])).toEqual(["recent"]);
+    expect(g.__log).toEqual(["before: old,recent", "before: recent"]);
+    expect(w.reports.filter((r) => r.includes("counter broke"))).toHaveLength(2);
+    expect(await ids(w.home)).not.toContain("old");
+    await host.close();
+  });
+
   test("keepSessionDays 0 keeps everything", async () => {
     const { w, host } = await setup(async (w) => {
       await log(w.home, "old", ["session.started", "input.received", "session.detached"], 400);

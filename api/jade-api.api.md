@@ -507,6 +507,12 @@ export interface Jade {
         session: string;
         version: string;
     }[] | undefined>;
+    /**
+     * 核心要删会话日志之前（清理过期的、用户删会话）调用 fn，等它做完再删：从日志里统计东西的插件在这里把还没数的数完，
+     * 删了就再也读不到。只说要删了，不说删哪些；之后也可能一个都没删。fn 出错或太久没做完时照样删。
+     * 返回取消登记的函数，调用方的作用域关闭时自动取消。项目层插件不能用（抛错）。可选：旧版 jade 没有，调用前先检测
+     */
+    beforeDelete?(fn: () => void | Promise<void>): () => void;
 }
 /** 一个插件在这次启动里的状态（和 PluginState 一致，这里不 import 宿主） */
 export interface PluginStatus {

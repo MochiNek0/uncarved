@@ -5,10 +5,12 @@
 // 变了的从上次数到的地方接着数。
 // 用量按（半小时, 模型）合起来记，不是一条请求一条：缓存的大小跟着用过的时段走，不跟着请求数涨；
 // 费用在取的时候按那个半小时开头的单价算，单价改了也跟着变（峰谷价按半小时切，整点、半点的分界都对得上）。
+// 会话日志会被删（过期清理、用户删会话），数过的数字不能跟着没：删之前（jade@1.beforeDelete）和发现会话不见了时，
+// 把它的数字（没有对话内容）追加进 $JADE_HOME/state/activity-archive.jsonl，之后一直算进去。它不是缓存，删了找不回来。
 // 日志存储列不出全部会话时（store@1 没有 list），方块图是空的。
 
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Cost, Price, UsageSource } from "../cost/types.ts";
 import type { LogEvent, Usage } from "uncarved";
@@ -158,6 +160,55 @@ export type ActivityResult = ActivityData;
 /** 缓存的格式；改了数法时加一，旧的作废 */
 const VERSION = 11;
 
+/** 存档里一行：一个会话的数字。同一个会话可以有几行（归档后又接着用过），取数得最多的那行 */
+interface Archived extends Counts {
+  /** 行的格式。存档没法重算，改格式时旧的行也要能读，不像缓存那样作废 */
+  v: 1;
+  session: string;
+  last: number;
+}
+
+const archiveFile = (home: string) => path.join(home, "state", "activity-archive.jsonl");
+
+/** 读存档：会话 → 它的数字；坏的行（写到一半断电）跳过 */
+async function readArchive(home: string): Promise<Map<string, Archived>> {
+  const out = new Map<string, Archived>();
+  const text = await readFile(archiveFile(home), "utf8").catch((e: NodeJS.ErrnoException) => {
+    if (e.code === "ENOENT") return "";
+    throw e;
+  });
+  const obj = (v: unknown) => typeof v === "object" && v !== null;
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const a = JSON.parse(line) as Archived;
+      if (a.v !== 1 || typeof a.session !== "string" || typeof a.last !== "number") continue;
+      if (![a.messages, a.turns, a.interrupted, a.events].every(obj) || !Array.isArray(a.usage)) continue;
+      if (a.last >= (out.get(a.session)?.last ?? 0)) out.set(a.session, a);
+    } catch {}
+  }
+  return out;
+}
+
+/** 把这些会话的数字追加进存档（也放进 archive）；没有数字的、存档里已经数到这里的不写 */
+async function addToArchive(home: string, archive: Map<string, Archived>, logs: Record<string, LogCount>): Promise<void> {
+  const lines: string[] = [];
+  for (const [session, c] of Object.entries(logs)) {
+    if (c.child || c.last <= (archive.get(session)?.last ?? 0)) continue;
+    const interrupted = { ...c.interrupted };
+    // 截断之后没有续写：算中断（同下面的合计）
+    if (c.cut !== undefined) bump(interrupted, c.cut);
+    const a: Archived = { v: 1, session, last: c.last, messages: c.messages, turns: c.turns, interrupted, usage: c.usage, events: c.events };
+    if (![a.messages, a.turns, a.interrupted, a.events].some((o) => Object.keys(o).length) && a.usage.length === 0) continue;
+    archive.set(session, a);
+    lines.push(JSON.stringify(a));
+  }
+  if (lines.length === 0) return;
+  await mkdir(path.dirname(archiveFile(home)), { recursive: true });
+  // 前面的换行：上次写到一半断了的那行不会和这次的连在一起
+  await appendFile(archiveFile(home), `\n${lines.join("\n")}\n`);
+}
+
 /** 本机时区的日期 YYYY-MM-DD */
 export function localDay(at: Date): string {
   const p = (n: number) => String(n).padStart(2, "0");
@@ -263,12 +314,14 @@ async function recount(source: LogSource, session: string, version: string, old:
 /** 进程里的那份（按 home）：同一个 jade 里第二次取不用再读缓存文件 */
 const memory = new Map<string, Record<string, LogCount>>();
 
-/** 全部会话每天的活跃度；列不出会话时是空的 */
-export async function activity(source: LogSource, home: string, options: ActivityOptions = {}): Promise<ActivityResult> {
-  const result: ActivityResult = { messages: {}, turns: {}, interrupted: {}, tokens: {}, costs: {} };
+/**
+ * 把全部会话数到最新，返回还在的会话的数字和存档；列不出会话时 undefined。
+ * all：还在的会话也写进存档（日志马上要被删了）；平时只存已经不见了的
+ */
+async function count(source: LogSource, home: string, cost: Cost | undefined, all: boolean): Promise<{ live: Record<string, LogCount>; archive: Map<string, Archived> } | undefined> {
   const cacheFile = path.join(home, "cache", "activity.json");
   const logs = await source.logs();
-  if (!logs) return result;
+  if (!logs) return undefined;
   let cache = memory.get(home);
   if (!cache) {
     try {
@@ -293,25 +346,51 @@ export async function activity(source: LogSource, home: string, options: Activit
       continue;
     }
     try {
-      next[session] = await recount(source, session, version, old, options.cost);
+      next[session] = await recount(source, session, version, old, cost);
       changed = true;
     } catch {
       // 读不了的跳过，下次再试
       if (old) next[session] = old;
     }
   }
-  if (Object.keys(cache).some((n) => !next[n])) changed = true;
-  memory.set(home, next);
+  const gone = Object.fromEntries(Object.entries(cache).filter(([n]) => !next[n]));
+  if (Object.keys(gone).length) changed = true;
+  let archive = new Map<string, Archived>();
+  let kept = next;
+  try {
+    archive = await readArchive(home);
+    await addToArchive(home, archive, all ? { ...gone, ...next } : gone);
+  } catch {
+    // 存档读不了、写不了：不见了的先留在缓存里，下次再存
+    kept = { ...gone, ...next };
+  }
+  memory.set(home, kept);
   if (changed) {
     try {
       await mkdir(path.dirname(cacheFile), { recursive: true });
       const tmp = `${cacheFile}.${process.pid}.${randomUUID()}.tmp`;
-      await writeFile(tmp, JSON.stringify({ version: VERSION, logs: next }));
+      await writeFile(tmp, JSON.stringify({ version: VERSION, logs: kept }));
       await rename(tmp, cacheFile);
     } catch {
       // 缓存写不了：下次再数一遍
     }
   }
+  return { live: kept, archive };
+}
+
+/** 日志马上要被删了：数到最新，全部记进存档 */
+export async function archiveActivity(source: LogSource, home: string, cost?: Cost): Promise<void> {
+  await count(source, home, cost, true);
+}
+
+/** 全部会话每天的活跃度，包括日志已经删掉的（存档）；列不出会话时是空的 */
+export async function activity(source: LogSource, home: string, options: ActivityOptions = {}): Promise<ActivityResult> {
+  const result: ActivityResult = { messages: {}, turns: {}, interrupted: {}, tokens: {}, costs: {} };
+  const counted = await count(source, home, options.cost, false);
+  if (!counted) return result;
+  const { live, archive } = counted;
+  // 还在的会话以日志为准，存档里的那份不重复算
+  const sessions: (Counts & Partial<Progress>)[] = [...Object.values(live), ...[...archive].filter(([session]) => !live[session]).map(([, a]) => a)];
 
   const answers = new Map<string, boolean>();
   const userEvent = (type: string): boolean => {
@@ -327,7 +406,7 @@ export async function activity(source: LogSource, home: string, options: Activit
     return user;
   };
   const usage: UsageSlot[] = [];
-  for (const f of Object.values(next)) {
+  for (const f of sessions) {
     for (const [day, n] of Object.entries(f.messages)) bump(result.messages, day, n);
     for (const [day, n] of Object.entries(f.turns)) bump(result.turns, day, n);
     for (const [day, n] of Object.entries(f.interrupted)) bump(result.interrupted, day, n);

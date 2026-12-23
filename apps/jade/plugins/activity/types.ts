@@ -16,6 +16,6 @@ export interface ActivityData {
 
 /** activity@1：概览页的方块图经 plugin/call 取 */
 export interface Activity {
-  /** 从全部会话的日志数（jade@1.logs、history）；没变的日志用缓存，不再读 */
+  /** 从全部会话的日志数（jade@1.logs、history）；没变的日志用缓存，不再读。日志已经删掉的会话也算在内（删之前存下的数字） */
   summary(): Promise<ActivityData>;
 }

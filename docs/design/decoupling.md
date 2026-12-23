@@ -148,6 +148,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 已补上的：
 
 - 全部会话日志的统计（2026-12-22）：`jade@1.logs()` 给全部会话和版本号，`history(session, from)` 增量读；`jade/activity` 不再直接读日志文件（4.3 的收口）。
+- 删日志之前的通知（2026-12-23）：`jade@1.beforeDelete(fn)`，核心清理过期会话、用户删会话之前等 `fn` 做完（最多 30 秒，出错照样删）。`jade/activity` 用它把还没数的数完，存进 `state/activity-archive.jsonl`，方块图不再随会话清理变空。
 
 ## 8. 不做的事
 
