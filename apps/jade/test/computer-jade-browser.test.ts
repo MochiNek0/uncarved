@@ -219,7 +219,8 @@ describe.skipIf(!exe)("jade's own browser", () => {
     await jb.evaluate(`document.body.insertAdjacentHTML("afterbegin", '<a href="/scroll" target="_blank" style="position:fixed;top:0;left:0;z-index:9">Ad</a>')`);
     await d.click(...center(await find("hyperlink", "Ad")), "left", 1, signal);
     expect(await at()).toBe("/scroll");
-    await expect(d.key(["alt", "left"], signal)).rejects.toThrow("ctrl+w closes it");
+    // 不用 expect().rejects：Bun 1.3.9 等它的时候不收 WebSocket 消息，浏览器的回复到不了
+    expect(await d.key(["alt", "left"], signal).then(() => "", String)).toContain("ctrl+w closes it");
     await d.key(["ctrl", "w"], signal);
     expect(await at()).toBe("/chat");
   });

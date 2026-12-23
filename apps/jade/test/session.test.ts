@@ -1323,6 +1323,21 @@ describe("session log retention", () => {
     await host.close();
   });
 
+  test("a plugin stuck in jade@1.beforeDelete does not hold up closing; the logs stay for the next launch to clean up", async () => {
+    const { w, host } = await setup(async (w) => {
+      await log(w.home, "old", ["session.started", "input.received", "session.detached"], 31);
+      await w.plugin("bundled", { id: "stuck", requires: ["jade@1"] }, `export default { process(ctx) {
+        ctx.require("jade@1").beforeDelete(() => new Promise(() => {}));
+      } };`);
+    });
+    await host.sessions.open();
+    const t0 = Date.now();
+    await host.close();
+    expect(Date.now() - t0).toBeLessThan(10_000);
+    expect(await ids(w.home)).toContain("old");
+    expect(await Bun.file(path.join(w.home, "state", "sessions-pruned")).exists()).toBe(false);
+  });
+
   test("keepSessionDays 0 keeps everything", async () => {
     const { w, host } = await setup(async (w) => {
       await log(w.home, "old", ["session.started", "input.received", "session.detached"], 400);

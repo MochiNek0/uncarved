@@ -71,7 +71,8 @@ async function scenario(
   } finally {
     opts.on.value = false;
     uninstall();
-    await within(host.close(), 10_000);
+    // 关不掉的宿主会把命令留在进程里，后面的测试文件用到的是它的
+    expect(await within(host.close(), 10_000)).toBe(true);
   }
 }
 

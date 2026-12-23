@@ -106,6 +106,8 @@ export const DEFAULT_KEEP_SESSION_DAYS = 30;
 const PRUNE_EVERY_MS = 24 * 60 * 60 * 1000;
 /** 删日志之前最多等插件（jade@1.beforeDelete）多久：一个卡住的插件不能让清理、退出一直等 */
 const BEFORE_DELETE_MS = 30_000;
+/** 后台清理时要退出了：再等插件这么久，等不到这次就不删，下次启动再清理。用户不该为清理等着退出 */
+const BEFORE_DELETE_CLOSING_MS = 2000;
 
 interface Part {
   source: PluginSource;
@@ -568,6 +570,8 @@ export class Sessions implements SessionManager {
   #opening = new Set<string>();
   /** 后台在清理过期的日志：离开时等它结束 */
   #pruning: Promise<void> | undefined;
+  /** 后台的清理不再等插件（离开时调用） */
+  #quitPruning: () => void = () => {};
   /** 删日志之前要调用的（jade@1.beforeDelete） */
   #beforeDelete = new Set<() => Promise<void>>();
   /** 换会话串行进行 */
@@ -602,7 +606,11 @@ export class Sessions implements SessionManager {
   /** 当前会话离开（detach，仍可恢复）；start 开的会话一并离开 */
   async close(): Promise<void> {
     await this.#switching;
-    await this.#pruning;
+    if (this.#pruning) {
+      const timer = setTimeout(() => this.#quitPruning(), BEFORE_DELETE_CLOSING_MS);
+      await this.#pruning;
+      clearTimeout(timer);
+    }
     const old = this.#current;
     this.#current = undefined;
     if (old) await this.#leave(old);
@@ -680,8 +688,10 @@ export class Sessions implements SessionManager {
     return () => void this.#beforeDelete.delete(entry);
   }
 
-  /** 要删日志了：让登记过的插件先读完。出错、超时的只报告，照样删 */
-  async #announceDelete(): Promise<void> {
+  /** 要删日志了：让登记过的插件先读完。出错、超时的只报告，照样删。quit 结束时不再等，返回 false */
+  async #announceDelete(quit?: Promise<void>): Promise<boolean> {
+    let done = true;
+    const gone = quit?.then(() => void (done = false));
     await Promise.all(
       [...this.#beforeDelete].map(async (fn) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -689,7 +699,7 @@ export class Sessions implements SessionManager {
           timer = setTimeout(() => reject(new Error(`a plugin did not finish within ${BEFORE_DELETE_MS / 1000}s before session logs were deleted`)), BEFORE_DELETE_MS);
         });
         try {
-          await Promise.race([fn(), late]);
+          await Promise.race([fn(), late, ...(gone ? [gone] : [])]);
         } catch (e) {
           this.#host.report(e instanceof Error ? e.message : String(e));
         } finally {
@@ -697,6 +707,7 @@ export class Sessions implements SessionManager {
         }
       }),
     );
+    return done;
   }
 
   /** delete 能不能用：会话存在插件给的存储（store@1）里时不能 */
@@ -820,7 +831,12 @@ export class Sessions implements SessionManager {
     // 先记下时间：同时启动的另一个进程不再重复清理
     await mkdir(path.dirname(mark), { recursive: true });
     await writeFile(mark, "");
-    await this.#announceDelete();
+    const quit = new Promise<void>((resolve) => (this.#quitPruning = resolve));
+    if (!(await this.#announceDelete(quit))) {
+      // 插件没读完就要退出了：不删，也不算清理过
+      await rm(mark, { force: true });
+      return;
+    }
     await store.prune({ before: Date.now() - days * 24 * 60 * 60 * 1000, keep: (id) => this.#live.has(id) || this.#opening.has(id) });
   }
 
