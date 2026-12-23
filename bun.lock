@@ -31,7 +31,7 @@
     },
     "apps/jade": {
       "name": "@uncarved/jade",
-      "version": "0.10.0",
+      "version": "0.11.0",
       "bin": {
         "jade": "./bin/jade.js",
       },
@@ -81,7 +81,7 @@
     },
     "packages/jade-api": {
       "name": "@uncarved/jade-api",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "peerDependencies": {
         "uncarved": "workspace:^",
       },
@@ -99,7 +99,7 @@
     },
     "packages/provider-anthropic": {
       "name": "@uncarved/provider-anthropic",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "dependencies": {
         "@anthropic-ai/sdk": "^1.3.0",
       },
@@ -109,14 +109,14 @@
     },
     "packages/provider-openai-compat": {
       "name": "@uncarved/provider-openai-compat",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "peerDependencies": {
         "uncarved": "workspace:^",
       },
     },
     "packages/provider-openai-responses": {
       "name": "@uncarved/provider-openai-responses",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "peerDependencies": {
         "uncarved": "workspace:^",
       },
