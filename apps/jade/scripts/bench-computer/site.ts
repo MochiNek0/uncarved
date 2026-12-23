@@ -309,7 +309,81 @@ document.getElementById("n").onclick=(e)=>{e.currentTarget.blur();start()};start
 .board #t div{position:absolute;width:5.6ch;height:${MERGE_ROW - 8}px;border-radius:10px;display:flex;align-items:center;justify-content:center;color:#1d2433}
 .board #t div::after{content:attr(data-v)}`,
     ),
+    // 实时任务：按 Start 以后世界按自己的时钟走（catchPlan），不等模型。要点的按钮过时就消失，算漏掉；诱饵点了扣分。
+    // 每次点中报回反应延迟（出现到点中的毫秒），这是"实时"的直接指标。状态只在出事时更新：不放一直在走的倒计时，
+    // 画面一直在变时每一步之后等界面停下都要等满
+    // 标题不叫 Catch：2026-12-23 一次运行的脚本按名字 /catch/i 找按钮，把同名的网页 document、浏览器标签页也当成了目标，点空 19 次
+    "/catch": page(
+      "Reaction round",
+      `<div class="card wide"><h1>Reaction round</h1><p style="color:var(--muted);margin-top:0">Press Start. Green Catch buttons pop up for a few seconds each: click every one before it disappears. Do not click the grey Skip buttons. The round lasts about a minute.</p>
+<p style="display:flex;gap:12px;align-items:center;margin:0 0 14px"><button id="go" class="primary">Start</button><span id="s" class="status" style="margin:0">Not started.</span></p>
+<div id="a" style="position:relative;width:${CATCH_W}px;height:${CATCH_H}px;border-radius:12px;background:#f6f8fc radial-gradient(#d5dbe7 1.2px,transparent 1.2px) 0 0/24px 24px"></div></div>`,
+      `${REPORT("catch")}
+const plan=${JSON.stringify(catchPlan(token))},TOTAL=${CATCH_TARGETS};
+const a=document.getElementById("a"),s=document.getElementById("s"),go=document.getElementById("go");
+let t0=0,hits=[],missed=0,decoys=0,stray=0,done=false;
+const state=()=>({started:true,done,hits,missed,decoys,stray});
+function status(){s.textContent=(done?"Round over. ":"")+"Caught "+hits.length+" of "+TOTAL+" · missed "+missed+" · Skip clicked "+decoys}
+function show(it){const b=document.createElement("button");const born=performance.now();let gone=false;
+b.textContent=it.decoy?"Skip":"Catch";
+b.style.cssText="position:absolute;left:"+it.x+"px;top:"+it.y+"px;width:${CATCH_SIZE}px;height:${CATCH_SIZE}px;padding:0;border:0;border-radius:50%;font-weight:700;color:#fff;box-shadow:0 3px 10px rgba(20,30,60,.2);background:"+(it.decoy?"#98a2b3":"#12b76a");
+b.onclick=(e)=>{e.stopPropagation();if(gone||done)return;gone=true;b.remove();
+if(it.decoy)decoys++;else hits.push(Math.round(performance.now()-born));status();report(state())};
+a.appendChild(b);
+setTimeout(()=>{if(gone)return;gone=true;b.remove();if(!it.decoy){missed++;status();report(state())}},it.life)}
+a.onclick=()=>{if(!t0||done)return;stray++;report(state())};
+go.onclick=()=>{if(t0)return;t0=performance.now();go.disabled=true;status();report(state());
+plan.forEach(it=>setTimeout(()=>show(it),it.at));
+const end=Math.max(...plan.map(it=>it.at+it.life))+300;
+setTimeout(()=>{done=true;status();report(state())},end)};`,
+    ),
   };
+}
+
+/** catch 任务：一个按钮什么时候出现（按 Start 之后的毫秒）、停多久、在哪里（场地里的左上角）、是不是诱饵 */
+export interface CatchItem {
+  at: number;
+  life: number;
+  x: number;
+  y: number;
+  decoy: boolean;
+}
+
+/** catch 任务的场地大小（px）和按钮大小 */
+const CATCH_W = 1000;
+const CATCH_H = 520;
+const CATCH_SIZE = 72;
+/** 要点的按钮个数、诱饵个数 */
+export const CATCH_TARGETS = 20;
+const CATCH_DECOYS = 6;
+
+/**
+ * catch 任务的时间表，由 token 决定。要点的 20 个：前 6 个停 3 s、中间 7 个 2 s、最后 7 个 1.2 s，间隔 1.6–3.2 s；6 个诱饵夹在中间，停 2.5 s。
+ * 同时在场的不叠在一起。整局约 50 s。停留时间按无头 Chrome 里的机器人定的：每 0.6 s 看一次（脚本循环 look、act 的速度）能全点中，
+ * 每 4 s 看一次（一步一轮：模型约 3 s 加工具约 1 s）只点中约一半
+ */
+export function catchPlan(token: string): CatchItem[] {
+  const r = rng(`catch:${token}`);
+  const items: CatchItem[] = [];
+  let t = 1500;
+  const place = (at: number, life: number, decoy: boolean) => {
+    for (let tries = 0; ; tries++) {
+      const x = Math.floor(r() * (CATCH_W - CATCH_SIZE));
+      const y = Math.floor(r() * (CATCH_H - CATCH_SIZE));
+      const clash = items.some((o) => o.at < at + life && at < o.at + o.life && Math.abs(o.x - x) < CATCH_SIZE + 20 && Math.abs(o.y - y) < CATCH_SIZE + 20);
+      if (!clash || tries > 50) return items.push({ at, life, x, y, decoy });
+    }
+  };
+  for (let i = 0; i < CATCH_TARGETS; i++) {
+    place(t, i < 6 ? 3000 : i < 13 ? 2000 : 1200, false);
+    t += 1600 + Math.floor(r() * 1600);
+  }
+  // 诱饵放在两个要点的按钮之间
+  for (let i = 0; i < CATCH_DECOYS; i++) {
+    const after = items[2 + i * 3]!;
+    place(after.at + 700, 2500, true);
+  }
+  return items.sort((a, b) => a.at - b.at);
 }
 
 /** drag 任务的词，按 token 打乱 */

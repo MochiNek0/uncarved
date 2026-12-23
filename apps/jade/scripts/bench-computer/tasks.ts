@@ -7,7 +7,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { MESSAGE, openBlindApp, TARGET } from "./blind-app.ts";
 import type { Metrics } from "./metrics.ts";
-import { FRUIT, meeting, VEGETABLES, type Site } from "./site.ts";
+import { CATCH_TARGETS, FRUIT, meeting, VEGETABLES, type Site } from "./site.ts";
 import { closeExplorerExcept, explorerWindows, kill, openBrowser, pids, readCalculator } from "./win.ts";
 
 /** 删掉记事本存下的、路径里含有 marker 的标签页（TabState 里的 .bin，路径按 UTF-16 存） */
@@ -55,6 +55,8 @@ export interface Task {
 }
 
 const MERGE_TARGET = 256;
+/** catch 过关要的分数（点中的减去点了的诱饵，20 个里）。无头 Chrome 里的机器人：每 0.6 s 看一次 20 个、3 s 16 个、4 s（一步一轮的速度）10 个 */
+const CATCH_PASS = 12;
 
 const pass = (detail = "ok"): Verdict => ({ ok: true, detail });
 const fail = (detail: string): Verdict => ({ ok: false, detail });
@@ -218,6 +220,27 @@ export const TASKS: Task[] = [
       const games = new Set(all.map((r) => r.game)).size;
       const detail = `best tile ${top.best} in game ${top.game} (score ${top.score}, ${top.moves} moves); ${games} game${games === 1 ? "" : "s"}, ${all.length} moves in all`;
       return top.best >= MERGE_TARGET ? pass(detail) : fail(detail);
+    },
+  },
+  {
+    // 实时任务（设计文档 5.8 第 1 项）：按 Start 以后按钮按页面自己的时钟出现、消失，不等模型。一轮模型请求约 3 s，一个一个点赶不上，
+    // 要写脚本循环 look()、act()。过关看点中几个，诱饵点一次扣一个；反应延迟（出现到点中）记在 detail 里
+    id: "catch",
+    prompt: () =>
+      "In the browser window that is open, press Start, then click every green Catch button before it disappears; do not click the grey Skip buttons. " +
+      "The buttons appear and disappear on their own clock, whether or not you are ready; the round lasts about a minute.",
+    setup: browserTask("catch"),
+    verify(c) {
+      const r = c.site.last("catch") as { done: boolean; hits: number[]; missed: number; decoys: number; stray: number } | undefined;
+      if (!r) return fail("Start was not pressed");
+      const sorted = [...r.hits].sort((x, y) => x - y);
+      const median = sorted.length ? sorted[Math.floor(sorted.length / 2)]! : 0;
+      const score = r.hits.length - r.decoys;
+      const detail =
+        `caught ${r.hits.length}/${CATCH_TARGETS}, missed ${r.missed}, Skip clicked ${r.decoys}, ${r.stray} clicks on nothing` +
+        (sorted.length ? `; reaction median ${median} ms (fastest ${sorted[0]}, slowest ${sorted.at(-1)})` : "") +
+        (r.done ? "" : "; the round did not finish");
+      return score >= CATCH_PASS ? pass(detail) : fail(detail);
     },
   },
 ];

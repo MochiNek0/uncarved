@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { childSessions, metrics, parseLog, summarize, table, timeTable, type RunResult } from "../scripts/bench-computer/metrics.ts";
-import { circles, startSite } from "../scripts/bench-computer/site.ts";
+import { CATCH_TARGETS, catchPlan, circles, startSite } from "../scripts/bench-computer/site.ts";
 
 const line = (type: string, data: unknown, origin: unknown = { by: "runtime" }) => JSON.stringify({ v: 1, id: "x", seq: 1, at: "", type, data, origin });
 const model = { by: "model", provider: "p", model: "m1" };
@@ -140,6 +140,23 @@ describe("metrics", () => {
 });
 
 describe("site", () => {
+  test("the catch round is the same for a token: 20 targets and 6 decoys over about a minute, none on top of another", () => {
+    for (const token of ["abc123", "x", "8f2e91"]) {
+      const plan = catchPlan(token);
+      expect(catchPlan(token)).toEqual(plan);
+      expect(plan.filter((p) => !p.decoy)).toHaveLength(CATCH_TARGETS);
+      expect(plan.filter((p) => p.decoy)).toHaveLength(6);
+      const end = Math.max(...plan.map((p) => p.at + p.life));
+      expect(end).toBeGreaterThan(35_000);
+      expect(end).toBeLessThan(75_000);
+      // 同时在场的两个不叠在一起
+      for (const [i, p] of plan.entries())
+        for (const q of plan.slice(i + 1))
+          if (p.at < q.at + q.life && q.at < p.at + p.life) expect(Math.abs(p.x - q.x) >= 72 || Math.abs(p.y - q.y) >= 72).toBe(true);
+    }
+    expect(catchPlan("other")).not.toEqual(catchPlan("abc123"));
+  });
+
   test("circles are deterministic per token and do not overlap", () => {
     const c = circles("abc123");
     expect(circles("abc123")).toEqual(c);
