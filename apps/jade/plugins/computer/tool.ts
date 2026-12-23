@@ -19,7 +19,7 @@ import path from "node:path";
 import type { Block, Message, Tool, ToolResult } from "uncarved";
 import { StoppedError, stoppedText, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Playback, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 import { HINTS, type Platform } from "./platform.ts";
-import { KEEP_READS, realtimeOf } from "./describe.ts";
+import { KEEP_READS, realtimeOf, TEXT_ONLY } from "./describe.ts";
 export { KEEP_READS, realtimeOf };
 import type { Heard, Speech } from "./speech.ts";
 import { MAX_LOG_CHARS, scriptRunner, type ScriptHost, type ScriptResult } from "./script.ts";
@@ -260,6 +260,10 @@ export interface ComputerOptions {
   driver: () => Driver;
   /** 当前的模型能不能看图片 */
   available?: () => boolean;
+  /**
+   * 模型看不到图片：只在 jade 的浏览器里做（那里的控件、文字是准的），不碰桌面；截图、视频的画面不交给它，也不许它按坐标点
+   */
+  textOnly?: boolean;
   /** 提示词里的例子按哪个系统写（默认 Windows） */
   platform?: Platform;
   /**
@@ -392,6 +396,13 @@ export function relocate(old: Element, now: readonly Element[]): Element | undef
   return nearest(now.filter((e) => e.role === old.role && dist(e) <= near && closeText(e.name.trim(), name)));
 }
 
+/** 还在原地、名字只是数字变了的（"15 人正在看"、点赞数、播放时间）：当作同一个 */
+export function recounted(old: Element, now: readonly Element[]): Element | undefined {
+  const words = (e: Element) => e.name.replace(/[\d.,:]+/g, "#").trim();
+  const near = (a: number, b: number) => Math.abs(a - b) <= 4;
+  return now.find((e) => e.role === old.role && words(e) === words(old) && near(e.x, old.x) && near(e.y, old.y) && near(e.height, old.height));
+}
+
 /** 两段字只差一点：编辑距离不超过 1，长的（8 个字以上）不超过四分之一 */
 export function closeText(a: string, b: string): boolean {
   const x = [...a];
@@ -421,7 +432,7 @@ interface Point {
 /** 最近一次截图，连同那时前台窗口的标题和控件 */
 /** ocr：列表里有从屏幕上读的字，system 是系统的 OCR 读的，model 是模型看图读的 */
 /** labeled：编号画在了截图上 */
-export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect & { hidden?: true; own?: true }; labeled?: true; full?: true };
+export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect & { hidden?: true; own?: true }; labeled?: true; full?: true; away?: true };
 
 /**
  * 前台窗口在截图里的范围（截图坐标，裁到截图以内）；窗口差不多铺满截图（最大化，只空出任务栏）或者不知道时 undefined。
@@ -435,6 +446,19 @@ export function windowInShot(l: Pick<Look, "window" | "width" | "height" | "shot
   const r = { x1: sx(w.x), y1: sy(w.y), x2: sx(w.x + w.width), y2: sy(w.y + w.height) };
   if (r.x2 <= r.x1 || r.y2 <= r.y1) return undefined;
   return (r.x2 - r.x1) * (r.y2 - r.y1) >= 0.9 * l.shotWidth * l.shotHeight ? undefined : r;
+}
+
+/** 看不到图的模型，jade 的浏览器里没有网页在前面：桌面不读、不截图 */
+export const NO_PAGE =
+  "No web page of yours is open, and you cannot see images, so the desktop is not shown and nothing can be done on it: open a page with action open and url.";
+
+/** 看不到图的模型做不了的步骤：返回原因。看得见才说得准的（坐标、放大）和别的窗口 */
+function needsSight(s: Step, wins: readonly WindowInfo[] | undefined, page: number | undefined): string | undefined {
+  if (s.action === "window" && wins?.[(s.window ?? 0) - 1]?.id !== page) return "you cannot see images, so you can work only on web pages: open one with action open and url";
+  if ((s.action === "click" || s.action === "move" || s.action === "drag") && (s.x !== undefined || s.y !== undefined || s.to_x !== undefined || s.to_y !== undefined)) {
+    return `you cannot see images, so ${s.action} needs element (a number from the list), not coordinates: a guessed place can be a link to another page`;
+  }
+  return undefined;
 }
 
 /** 列表开头一句：窗口只占截图的这一块 */
@@ -1059,6 +1083,9 @@ export function clock(t: number, frac = false): string {
 /** computerTool 里 clock 是计时器，那里用这个名字 */
 const videoTime = (seconds: number): string => clock(seconds);
 
+/** 听声音时，接着看的一段从上一段停的地方往回这么多秒 */
+const WATCH_OVERLAP = 1;
+
 /** 离结尾这么近就算看完了（秒） */
 const WATCH_END = 1;
 
@@ -1097,9 +1124,12 @@ export function watchReport(
   sound?: { speech: readonly Speech[]; music?: boolean; source?: string; dropped?: number } | { note: string },
   /** jade 自己放、停的视频（驱动的 playback）：停在哪里、总长、到现在看过的各段 */
   played?: { to: number; duration: number; seen: readonly (readonly [number, number])[] },
+  /** 模型看不到图片：不说图的事 */
+  textOnly = false,
 ): string {
   const n = sheet.times.length;
   const lines = [
+    textOnly ? `Watched ${what} for ${secs} s. You cannot see its pictures: below is what was said and the text shown over it. Nothing was clicked or typed.` :
     `Watched ${what} for ${secs} s: ${n} pictures, one every ${(every / 1000).toFixed(1)} s, in one image of ${sheet.cols} × ${sheet.rows}, ` +
       "in order left to right, then top to bottom; each is labelled with its number and the seconds since the start. Nothing was clicked or typed.",
   ];
@@ -1132,7 +1162,7 @@ export function watchReport(
     ? "paused the whole time, so the pictures show one still frame: start it playing and watch again"
     : z.ended
       ? "it reached the end"
-      : samples.some((x) => x.m.paused)
+      : !played && samples.some((x) => x.m.paused)
         ? "it was paused part of the time"
         : "playing";
   const done = !!played && played.to >= played.duration - WATCH_END;
@@ -1150,7 +1180,7 @@ export function watchReport(
   }
   if (!a.live) {
     const at = sheet.times.map((ms, i) => `${i + 1} ${clock(timeAt(ms), true)}`);
-    lines.push(`Video time of each picture: ${at.join(", ")}.`);
+    if (!textOnly) lines.push(`Video time of each picture: ${at.join(", ")}.`);
     const back = samples.findIndex((x, i) => i > 0 && x.m.time + 1 < samples[i - 1]!.m.time);
     if (back > 0) lines.push(`The video started over (or jumped back) at about +${(samples[back]!.at / 1000).toFixed(1)} s.`);
   }
@@ -1194,7 +1224,7 @@ export function explainSteps(input: unknown, view: Look | undefined, wins?: read
           ? `[${i.element}] ${named(view.elements[i.element - 1]!)}`
           : `element [${i.element}]`
         : `the video playing in the page (in jade's browser), or else the active window${view?.title ? ` ${JSON.stringify(view.title.slice(0, 80))}` : ""}`;
-    const ears = hearing ? " It also records the sound of the program in front meanwhile (all the computer's sound if that is not possible) and turns it into text on this computer; only the text is sent." : "";
+    const ears = hearing ? " It also records the sound of the video (outside jade's browser, of the program in front, or all the computer's sound if that is not possible) meanwhile and turns it into text on this computer; only the text is sent." : "";
     return `Watch ${what} for ${secs} s: take a picture of it about every second and send them to the model provider. A video in jade's browser is played for that long and then paused.${ears} Nothing is clicked or typed.`;
   }
   if (i.action === "read") {
@@ -1436,6 +1466,8 @@ async function settle(d: Driver, min: number, max: number, change: boolean | "se
 
 /** 一串步骤跑的时候屏幕的状态；脚本里跨几次 act 留着 */
 interface RunState {
+  /** 模型看不到图片：离开 jade 的浏览器（标签页关了）就不再往下做 */
+  textOnly?: true;
   /**
    * 编号所在的那张截图之后屏幕有没有可能变过。变过时按编号点击先重读控件、找回同一个控件点它现在的位置，不在了就停下：
    * 模型不敢把看得见的几次点击放进一个列表，怕点了一个之后别的挪了位置（numbers 一个圆圈一次调用）
@@ -1544,11 +1576,15 @@ async function perform(
       const was = screen!.elements[s.element - 1]!;
       let e = was;
       const label = `on [${s.element}] ${was.role}${was.name ? ` ${JSON.stringify(was.name.slice(0, 60))}` : ""}`;
-      if (state.moved) {
+      // jade 的标签页里读一遍只要几十毫秒：模型想的那几秒里页面自己也会变，点之前总是重读（B 站"从头播放"的提示过几秒就收起来，
+      // 按旧位置点到了视频上，把它暂停了，2026-12-23）。实时的不读：慢几十毫秒就晚了
+      const idle = !state.moved && !was.ocr && !state.realtime && d.rereads?.() === true;
+      if (state.moved || idle) {
         // OCR 读到的行不在 elements() 里：再读一次屏幕找它（读过的块模型不用再读）
         const now = was.ocr ? await reread(signal).catch(() => undefined) : await d.elements(MAX_ELEMENTS, signal).catch(() => undefined);
         if (now) {
-          const found = relocate(was, now);
+          const found = relocate(was, now) ?? (idle ? recounted(was, now) : undefined);
+          if (!found && idle) throw new StepFailed(`[${s.element}] ${was.role}${was.name ? ` ${JSON.stringify(was.name.slice(0, 60))}` : ""} is no longer on the page (it changed by itself since you looked), so it was not clicked. ${state.relook}`);
           if (!found) throw new StepFailed(`[${s.element}] ${was.role}${was.name ? ` ${JSON.stringify(was.name.slice(0, 60))}` : ""} is no longer in the active window after the earlier steps, so it was not clicked`);
           e = found;
         }
@@ -1570,6 +1606,7 @@ async function perform(
   for (const [i, op] of ops.entries()) {
     ended?.throwIfAborted();
     const action = steps[i]!.action ?? "";
+    if (state.textOnly && action !== "open" && action !== "window" && action !== "wait" && !d.web?.().active) throw new StepFailed(NO_PAGE.replace(/\.$/, ""));
     // 用户看得见 jade 在做什么（jade 的窗口在用户的 Chrome 里时，页面角上、标签组的标题上）：和审批看到的同一种说法
     if (d.status) d.status(explainSteps(steps[i] as Input, screen).split("\n").slice(1, -1).join(" "));
     // 实时：wait 就是等这么久（不等新窗口），之后也不等界面停下
@@ -1915,6 +1952,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
    * 沿用它的尺寸、位置，不再截（截一张约 95 ms，其中抓屏约 65 ms；merge 一局两三百次 look()）。图还是 reuse 的旧图，脚本结束时会重新截
    */
   async function look(d: Driver, signal: AbortSignal, mark?: { x: number; y: number }, draw = true, reuse?: Look, askModel = true): Promise<Look> {
+    if (opts.textOnly && !d.web?.().active) return { data: Buffer.alloc(0), mediaType: "image/jpeg", width: 0, height: 0, shotWidth: 0, shotHeight: 0, elements: [], away: true };
     let screen: Screen;
     let elements: Element[] = [];
     let title: string | undefined;
@@ -1981,7 +2019,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     }
     // 编号画在截图上：模型看着图挑框，不用把列表的坐标和图上的东西对起来。画在同一张图上（驱动留着），不重新截
     let labeled = false;
-    if (draw && opts.labels !== false && d.labels && elements.length) {
+    if (draw && !opts.textOnly && opts.labels !== false && d.labels && elements.length) {
       try {
         const data = await d.labels(elements.map((e, i) => ({ x: e.x, y: e.y, width: e.width, height: e.height, n: i + 1 })), JPEG_QUALITY, signal);
         if (data.length) {
@@ -2061,8 +2099,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
    * 看一段：每秒左右现截一次视频（网页里正在放的那个；给了 element 时是它；都没有时是前台窗口），拼成一张故事板交回，
    * 同时每隔 WATCH_POLL_MS 读一次视频的进度、字幕和弹幕。不点、不按，不改 last
    */
-  /** 每个视频（网页标题加总长）看过的各段 */
-  const seenParts = new Map<string, [number, number][]>();
+  /** 每个视频看过的各段。认标题和总长：放到结尾时网站报的总长会变一点（B 站 126 → 125.9 s），差不到 2 秒算同一个 */
+  const seenParts: { title: string; duration: number; seen: [number, number][] }[] = [];
 
   async function watchIt(input: Input, signal: AbortSignal): Promise<ToolResult> {
     const d = driverOf();
@@ -2093,7 +2131,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       const about = (r: Rect, m: Media) => m.x + m.width / 2 >= r.x && m.x + m.width / 2 < r.x + r.width && m.y + m.height / 2 >= r.y && m.y + m.height / 2 < r.y + r.height;
       if (first && d.playback && (!region || about(region, first))) {
         playing = true;
-        start = await d.playback({ play: true, ...(input.from !== undefined ? { from: input.from } : {}) }, signal);
+        start = await d.playback({ play: true, ...(input.from !== undefined ? { from: input.from } : {}), ...(opts.speech?.ready() ? { back: WATCH_OVERLAP } : {}) }, signal);
         if (start) {
           const left = (start.duration - start.time) / start.rate;
           if (left <= 0.5) return { content: `The video is at its end (${videoTime(start.duration)}) and paused: there is nothing more to watch. To see a part again, give from (seconds).` };
@@ -2155,21 +2193,24 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         const stopped = start ? await d.playback!({ play: false }, signal) : undefined;
         playing = false;
         if (start && stopped) {
-          const key = `${await d.title(signal).catch(() => "")}\n${Math.round(stopped.duration)}`;
+          const title = await d.title(signal).catch(() => "");
+          let part = seenParts.find((p) => p.title === title && Math.abs(p.duration - stopped.duration) < 2);
+          if (!part) seenParts.push((part = { title, duration: stopped.duration, seen: [] }));
           const to = stopped.time >= stopped.duration - WATCH_END ? stopped.duration : stopped.time;
-          const seen = to > start.time ? addSeen(seenParts.get(key) ?? [], start.time, to) : (seenParts.get(key) ?? []);
-          seenParts.set(key, seen);
-          played = { to, duration: stopped.duration, seen };
+          if (to > start.time) part.seen = addSeen(part.seen, start.time, to);
+          played = { to, duration: stopped.duration, seen: part.seen };
         }
         const muted = first?.muted === true;
         if (hear && wav) {
           const got = sheet.sound;
           if (!got) sound = { note: "The sound was not recorded: this computer's driver cannot record it." };
           else if ("error" in got) sound = { note: `The sound could not be recorded: ${got.error}.` };
-          else if (got.peak < WATCH_SILENT) sound = { note: muted ? "No sound: the video is muted." : "No sound was playing on the computer meanwhile (the video may be muted or silent, or the volume of its tab turned off)." };
+          else if (got.peak < WATCH_SILENT) sound = { note: muted && !got.video ? "No sound: the video is muted." : got.video ? "The video made no sound meanwhile." : "No sound was playing on the computer meanwhile (the video may be muted or silent, or the volume of its tab turned off)." };
           else {
             // 录的是谁：前台那个程序（连同它的子进程），或者按程序录不了时整台电脑的
-            const source = got.program
+            const source = got.video
+              ? "the sound of the video itself"
+              : got.program
               ? `the sound of ${got.program.name}, the program in front, and its child processes`
               : `all the sound playing on this computer, so other programs' sound may be in it${got.fallback ? ` (recording only the program in front failed: ${got.fallback})` : ""}`;
             try {
@@ -2191,7 +2232,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       }
       return {
         content: [
-          text(watchReport(what, secs, sheet, every, samples, sound, played)),
+          text(watchReport(what, secs, sheet, every, samples, sound, played, opts.textOnly)),
           { kind: "image", source: { type: "base64", media_type: sheet.mediaType, data: sheet.data.toString("base64") }, origin: { by: "tool", name: "computer" }, trust: "untrusted" },
         ],
       };
@@ -2206,6 +2247,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
 
   /** 交给模型的截图和控件列表 */
   const shown = (intro: string, l: Look): Block[] => {
+    if (l.away) return [text(`${intro} ${NO_PAGE}`)];
     const list = l.elements.map((e, i) => describeElement(e, i + 1, l)).join("\n");
     // 文字和列表放在同一块里：旧的随列表一起省略
     const texts = l.texts?.length ? `${list ? "\n\n" : ""}${TEXT_HEAD}\n${l.texts.join("\n")}` : "";
@@ -2351,11 +2393,14 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     return { content: [text, ...shown("The area was scrolled while reading, so the element numbers changed.", last)] };
   }
 
+  /** check，加上看不到图的模型做不了的 */
+  const checked = (d: Driver, s: Step): Op | string => (opts.textOnly ? needsSight(s, wins, d.web?.().id) : undefined) ?? check(s, wins);
+
   async function runCode(code: string, signal: AbortSignal, realtime = false): Promise<ToolResult> {
     const d = driverOf();
     // 脚本里的编号先按模型看的截图算，look() 以后按最新的
     let view = tracking ? seen : last;
-    const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers", held: new Set(), ...(realtime ? { realtime } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
+    const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers", held: new Set(), ...(opts.textOnly ? { textOnly: true as const } : {}), ...(realtime ? { realtime } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
     const done: string[] = [];
     const host: ScriptHost = {
       // ended：脚本结束了（急停、超时、worker 没了），正在做的 act 做完这一步就停
@@ -2371,7 +2416,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         if (done.length + steps.length > MAX_SCRIPT_STEPS) throw new Error(`a script can do at most ${MAX_SCRIPT_STEPS} steps`);
         const ops: Op[] = [];
         for (const [i, s] of steps.entries()) {
-          const op = s !== null && typeof s === "object" ? check(s, wins) : "a step is an object like {action: \"click\", element: 3}";
+          const op = s !== null && typeof s === "object" ? checked(d, s) : "a step is an object like {action: \"click\", element: 3}";
           if (typeof op === "string") throw new Error(steps.length > 1 ? `step ${i + 1}: ${op}` : op);
           ops.push(op);
         }
@@ -2441,6 +2486,13 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       const d = driverOf();
       // 交了新任务：用户又开口了，清掉上一次双击 Esc 记下的停
       await d.resume?.(signal);
+      if (opts.textOnly) {
+        // 上一件事留下的网页接着看；没有就只说一句，不看桌面
+        const web = d.web?.();
+        if (web?.open) await d.activate?.(web.id, signal);
+        last = await look(d, signal);
+        return withoutImages(shown("The page when the task was handed over.", last));
+      }
       // 不请模型读字：交任务时前台常是和任务无关的窗口（用户的编辑器），读一屏要几秒到几十秒，内容也不该发给模型。
       // 系统 OCR 照读；子会话要用那个窗口时再看一眼就会请模型读（2026-12-23 --web jade 的 form：前台是 Zed，第一眼花了 47 s）
       last = await look(d, signal, undefined, true, undefined, false);
@@ -2456,6 +2508,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     },
     name: "computer",
     description:
+      (opts.textOnly ? `${TEXT_ONLY} ` : "") +
       "Look at and operate the user's screen (the display with the active window): take a screenshot, click, type text, press keys, scroll, move the mouse, drag, wait. " +
       "Coordinates are pixels in the most recent screenshot, (0,0) at its top-left. Every call returns one fresh screenshot at the end, " +
       "with a numbered list of the buttons, fields, checkboxes and other controls in the active window. " +
@@ -2464,13 +2517,13 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       ((opts.platform ?? "windows") !== "windows"
         ? ""
         : (opts.labels !== false ? "Each element's number is also drawn on the screenshot, on a small colored tag at its top-left corner. " : "") +
-          "Before clicking by coordinates something small, or something the list does not have (an icon in a game, a spot in a picture), give action zoom with x and y (or element) at it: " +
+          (opts.textOnly ? "" : "Before clicking by coordinates something small, or something the list does not have (an icon in a game, a spot in a picture), give action zoom with x and y (or element) at it: " +
           "it returns that part of the screen enlarged, with grid lines labelled in coordinates of the latest screenshot, so you can read off exact x and y; it clicks nothing. " +
-          `To compare several things (names that look alike, icons), give them all in one zoom as regions (up to ${ZOOM_MAX_REGIONS}), not one zoom each. ` +
+          `To compare several things (names that look alike, icons), give them all in one zoom as regions (up to ${ZOOM_MAX_REGIONS}), not one zoom each. `) +
           "To see what a video shows (or anything that moves over time), start it playing and give action watch with seconds (how long, default " + WATCH_SECONDS + ", at most " + WATCH_MAX_SECONDS + "): " +
           "it takes a picture about every second of the video playing in the page when you are in jade's browser (with its progress, captions and on-screen comments), " +
           "otherwise of element (give the video's element) or of the active window, and returns them in one picture, numbered in order" +
-          (opts.speech?.ready() ? ", and what is said (the sound playing on the computer, turned into text)" : "") +
+          (opts.speech?.ready() ? ", and what is said (the sound of the video, or outside jade's browser the sound playing on the computer, turned into text)" : "") +
           "; it clicks nothing. In jade's browser watch plays the video itself, from its beginning the first time, and pauses it after those seconds; the next watch goes on from there. " +
           "So to see a whole video call watch again and again (about 30 seconds each) until it says the end was reached, note what each part showed, and do not go back over parts you have seen; from (seconds into the video) jumps to a part. " +
           "A single screenshot shows only one moment of a video. ") +
@@ -2612,6 +2665,10 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         return runCode(input.code, signal, realtimeOf(input));
       }
       if ((input.action === undefined) === (input.actions === undefined)) return { content: "give exactly one of action, actions or code", isError: true };
+      if (opts.textOnly) {
+        if (input.action === "zoom" || input.action === "windows") return { content: `You cannot see images and can work only on web pages, so ${input.action} is of no use: use the element list, read and watch.`, isError: true };
+        if ((input.action === "read" || input.action === "watch") && !driverOf().web?.().active) return { content: NO_PAGE, isError: true };
+      }
       if (input.action === "read") return readPage(input, signal);
       if (input.action === "zoom") return zoomIn(input, signal);
       if (input.action === "watch") return watchIt(input, signal);
@@ -2647,7 +2704,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       // 先把每一步的参数检查完，再碰屏幕
       const ops: Op[] = [];
       for (const [i, s] of steps.entries()) {
-        const op = check(s, wins);
+        const op = checked(driverOf(), s);
         // 一串里有一步不对，整串都没做：说清楚，不然模型以为前面的（打开网址）做了，读到的还是原来的页面（linux.sb，2026-12-04）
         if (typeof op === "string") return { content: steps.length > 1 ? `step ${i + 1}: ${op}. Nothing in this list was done.` : op, isError: true };
         ops.push(op);
@@ -2657,7 +2714,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       const done: string[] = [];
       const view = tracking ? seen : last;
       // 模型看的截图之后屏幕有没有可能变过：同一次回复里前面的调用已经跑过（last 换了）
-      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below", held: new Set(), ...(realtimeOf(input) ? { realtime: true } : {}), ...(opts.ring === false ? { noRing: true as const } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
+      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below", held: new Set(), ...(opts.textOnly ? { textOnly: true as const } : {}), ...(realtimeOf(input) ? { realtime: true } : {}), ...(opts.ring === false ? { noRing: true as const } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
       try {
         if (ops.some((o) => o.needsPoint)) {
           if (!view) {
@@ -2706,6 +2763,10 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     clock = new Clock();
     timing = undefined;
     try {
+      if (opts.textOnly) {
+        const r = await run(raw, ctx);
+        return typeof r.content === "string" ? r : { ...r, content: withoutImages(r.content) };
+      }
       return await (opts.restoreMouse !== false && movesInput(raw) ? withMouseBack(ctx.signal, endsHovering(raw), () => run(raw, ctx)) : run(raw, ctx));
     } finally {
       timing = clock.done();
@@ -2748,6 +2809,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
   }
   return tool;
 }
+
+const withoutImages = (content: readonly Block[]): Block[] => content.filter((b) => b.kind !== "image");
 
 /** 只看、只读的动作：不动键鼠 */
 const LOOK_ONLY = new Set(["screenshot", "read", "zoom", "watch", "windows", "wait"]);

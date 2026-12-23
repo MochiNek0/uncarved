@@ -2660,11 +2660,22 @@ describe("computer tool: watch", () => {
     expect(clock(65)).toBe("1:05");
   });
 
+  test("for a model that cannot see images the report has no word about pictures", () => {
+    const sheet = { cols: 4, rows: 1, times: [0, 1000, 2000, 3000] };
+    const samples = [{ at: 0, m: video(5, { captions: ["你好"] }) }, { at: 3000, m: video(8) }];
+    const t = watchReport("the video in the page", 4, sheet, 1000, samples, undefined, { to: 8, duration: 45, seen: [[0, 8]] }, true);
+    expect(t).toContain("You cannot see its pictures");
+    expect(t).not.toContain("one image of");
+    expect(t).not.toContain("Video time of each picture");
+    expect(t).toContain("[0:05] 你好");
+    expect(t).toContain("not yet: 0:08–0:45");
+  });
+
   test("the approval text for watch says what it watches and for how long", () => {
     expect(explainSteps({ action: "watch", seconds: 20 }, undefined)).toContain("Watch the video playing in the page (in jade's browser), or else the active window for 20 s");
     expect(explainSteps({ action: "watch" }, undefined)).toContain("for 10 s");
     expect(explainSteps({ action: "watch" }, undefined)).not.toContain("sound");
-    expect(explainSteps({ action: "watch" }, undefined, undefined, true)).toContain("records the sound of the program in front meanwhile (all the computer's sound if that is not possible) and turns it into text on this computer; only the text is sent");
+    expect(explainSteps({ action: "watch" }, undefined, undefined, true)).toContain("records the sound of the video (outside jade's browser, of the program in front, or all the computer's sound if that is not possible) meanwhile and turns it into text on this computer; only the text is sent");
   });
 
   test("with speech recognition installed it records the sound and reports what is said at its video time", async () => {

@@ -9,7 +9,8 @@ import path from "node:path";
 import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import type { UI } from "../src/index.ts";
 import type { Block, Message, RuntimeNotice } from "uncarved";
-import { CONTINUE_NOTE, describeSteps, earlierText, effortBody, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
+import { CONTINUE_NOTE, describeSteps, earlierText, effortBody, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, systemPrompt, TEXT_ONLY_USE, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
+import { findBrowser } from "../plugins/computer/find-browser.ts";
 import { lockFile } from "../plugins/computer/lock.ts";
 import { DELEGATION } from "../src/session.ts";
 import { cleanup, MODEL, say, scriptedHost, type Step, textOf, use } from "./scripted-ui.ts";
@@ -31,6 +32,23 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
   afterEach(() => {
     if (before === undefined) delete process.env.JADE_COMPUTER;
     else process.env.JADE_COMPUTER = before;
+  });
+
+  test("a model that cannot see images gets use_computer for web pages, and its child gets no picture of the desktop", async () => {
+    const { host, shared, send } = await scriptedHost(NO_READ);
+    shared.current = { ...shared.current!, vision: false };
+    shared.script.push(use("u1", "use_computer", { goal: "read a page" }), say("Read it."), say("done"));
+    const s = await host.sessions.open();
+    await send(s, "read a page for me");
+    const [main, child] = shared.requests;
+    const tool = main!.tools.find((t) => t.name === "use_computer");
+    // 没有 Chrome / Edge 的机器上不给
+    if (!findBrowser(process.env)) return expect(tool).toBeUndefined();
+    expect(tool!.description).toStartWith(TEXT_ONLY_USE);
+    expect(child!.system.at(-1)!.text).toBe(systemPrompt("windows", undefined, true));
+    expect(child!.tools[0]!.description).toStartWith("You cannot see images");
+    expect(child!.messages[0]!.content.some((b) => b.kind === "image")).toBe(false);
+    expect(textOf(child!.messages[0]!.content)).toContain("No web page of yours is open");
   });
 
   test("the main session hands the task to a child that has only the computer tool and a short system prompt", async () => {

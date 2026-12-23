@@ -6,7 +6,7 @@
 // computer 模式（delegate.ts）：主会话只有 use_computer，把任务交给一个子会话；子会话只有 computer 工具（tool.ts），
 // 系统提示词只剩核心的委派说明和 delegate.ts 的 SYSTEM，每轮重发的固定部分从约 7k token 降到约 1k。
 // 只有 use_computer 开的子会话有 computer：别的插件开的子会话（例如 jade/task 配置了 write 的）没有。
-// 模型不能看图片时（models@1 的 vision）请求里不给 use_computer；配置了子会话的模型（model）时不看这个。
+// 模型不能看图片时（models@1 的 vision）use_computer 只做网页（tool.ts 的 textOnly），没有 Chrome、Edge 时不给；配置了子会话的模型（model）时不看这个。
 // 读不到控件的窗口（微信 4.x）里，系统 OCR 找到的字块拼成图交给模型读（tool.ts 的 readText）：readModel 选读字的模型（默认同子会话），read: false 只用系统 OCR。
 
 import { randomBytes } from "node:crypto";
@@ -222,15 +222,22 @@ async function openUserChrome(signal: AbortSignal): Promise<void> {
   if (!(await until(Date.now() + LAUNCH_MS))) launchFailedAt = Date.now();
 }
 
+let loadingJade: Promise<void> | undefined;
 /** 找 Chrome / Edge（JADE_BROWSER 可以指定），找到就准备好 jade 的浏览器（用的时候才起） */
 async function loadJadeBrowser(): Promise<void> {
   if (jadeModule || !home) return;
+  // 预热和 context.build 可能同时来：只准备一个
+  await (loadingJade ??= prepareJadeBrowser(home).finally(() => void (loadingJade = undefined)));
+}
+async function prepareJadeBrowser(home: string): Promise<void> {
   const { findBrowser } = await import("./find-browser.ts");
   const exe = findBrowser(process.env);
   if (!exe) return;
-  jadeModule = await import("./jade-browser.ts");
-  jadeBrowser = new jadeModule.JadeBrowser({ exe, profile: jadeModule.browserProfile(home), headless: !browserWindow });
+  const mod = await import("./jade-browser.ts");
   if (platform === "windows" && userChrome) chromeTab = new (await import("./chrome-tab.ts")).ChromeTab(() => bridge, shippedVersion());
+  jadeBrowser = new mod.JadeBrowser({ exe, profile: mod.browserProfile(home), headless: !browserWindow });
+  // 最后才记：别处看到它有了就当都准备好了
+  jadeModule = mod;
 }
 
 /** /computer 里说浏览器扩展接上了没有 */
@@ -420,12 +427,14 @@ export default definePlugin({
 
   async session(ctx) {
     if (!enabled()) return;
-    const { effortBody, elideBatch, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, useComputerTool } = await import("./delegate.ts");
+    const { effortBody, elideBatch, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, TEXT_ONLY_USE, useComputerTool } = await import("./delegate.ts");
     const models = ctx.service<Models>("models@1");
     // 子会话用的模型（配置 model）：/model 保存过的名字，或当前服务上的另一个模型；不设时用会话的模型。
     // 配了就当它能看图片：models@1 只知道会话模型的 vision，配置的模型是用户特意为看屏幕选的
     const model = typeof ctx.config.model === "string" && ctx.config.model.trim() ? ctx.config.model.trim() : undefined;
-    const available = () => model !== undefined || models?.current(ctx.session.id)?.vision !== false;
+    const sees = () => model !== undefined || models?.current(ctx.session.id)?.vision !== false;
+    // 看不到图片的模型也能做网页上的事：jade 的浏览器里控件、文字、视频里说的话都读得到（会话 e8ee8058：交了截图它也看不到，反复截图）
+    const available = () => sees() || jadeBrowser !== undefined;
     const provider =
       model && models
         ? { id: ctx.plugin, complete: (req: Parameters<Models["complete"]>[0], o: Parameters<Models["complete"]>[1]) => models.complete(req, { ...o, model }) }
@@ -480,7 +489,8 @@ export default definePlugin({
       const off = (v: unknown) => v === false || v === "false";
       const tool = computerTool({
         driver: () => (driver ??= newDriver()),
-        available,
+        available: () => control.textOnly === true || sees(),
+        ...(control.textOnly ? { textOnly: true } : {}),
         platform,
         ...(read ? { read } : {}),
         ...(speech ? { speech } : {}),
@@ -544,9 +554,10 @@ export default definePlugin({
             const note = (await import("./linux.ts")).linuxNotes();
             if (note) ctx.service<UI>("ui@1")?.notify(note.trim(), "warning");
           }
+          control.textOnly = !sees();
           opening.set(ref.eventId, control);
           try {
-            return await ctx.session.spawn({ parent: ref, signal, label: "computer", system: systemPrompt(platform, elideBatch(ctx.config)), tools: (t) => t.name === "computer", ...(provider ? { provider, model } : {}) });
+            return await ctx.session.spawn({ parent: ref, signal, label: "computer", system: systemPrompt(platform, elideBatch(ctx.config), control.textOnly), tools: (t) => t.name === "computer", ...(provider ? { provider, model } : {}) });
           } finally {
             opening.delete(ref.eventId);
           }
@@ -612,7 +623,14 @@ export default definePlugin({
     ctx.kernel.hook({
       kind: "transform",
       point: "context.build",
-      fn: (req) => (available() ? req : { ...req, tools: req.tools.filter((t) => t.name !== USE_COMPUTER) }),
+      fn: async (req) => {
+        if (sees()) return req;
+        await loadJadeBrowser().catch(() => undefined);
+        return {
+          ...req,
+          tools: available() ? req.tools.map((t) => (t.name === USE_COMPUTER ? { ...t, description: TEXT_ONLY_USE + t.description } : t)) : req.tools.filter((t) => t.name !== USE_COMPUTER),
+        };
+      },
     });
   },
 });

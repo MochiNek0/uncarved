@@ -3,13 +3,14 @@
 // 没有 Chrome / Edge 的机器上跳过。
 
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
 import { JADE_BROWSER_ID, JadeBrowser, jadeBrowserDriver, keyDef } from "../plugins/computer/jade-browser.ts";
 import { addSeen, computerTool, unseen } from "../plugins/computer/tool.ts";
+import { decodeWav } from "../plugins/computer/speech.ts";
 import { findBrowser } from "../plugins/screenshot/tool.ts";
 import { startSite, type Site } from "../scripts/bench-computer/site.ts";
 
@@ -224,8 +225,10 @@ describe.skipIf(!exe)("jade's own browser", () => {
   });
 
   test("watch plays a video from the beginning, holds it between watches and stops it at the end", async () => {
-    // 一段 6 秒的无声 WAV 放在 <video> 里：有总长、能放能跳，不用带视频文件
+    // 一段 6 秒的 WAV 放在 <video> 里：有总长、能放能跳，不用带视频文件
     const wav = Buffer.alloc(44 + 6 * 8000, 128);
+    // 第 3 到 6 秒有声音，前面没有
+    for (let i = 3 * 8000; i < 6 * 8000; i++) wav[44 + i] = 128 + Math.round(60 * Math.sin((i * 2 * Math.PI * 440) / 8000));
     wav.write("RIFF", 0);
     wav.writeUInt32LE(wav.length - 8, 4);
     wav.write("WAVEfmt ", 8);
@@ -240,8 +243,27 @@ describe.skipIf(!exe)("jade's own browser", () => {
     const desk = desktop();
     const board = async () => ({ data: Buffer.from("x"), width: 10, height: 10, cols: 4, rows: 1 });
     const w = jadeBrowserDriver({ ...desk.base, board, frames: async () => { throw new Error("desktop frames must not be used"); } }, { jade: jb });
-    const { tool } = { tool: computerTool({ driver: () => w, watch: false } as never) };
+    // 放到结尾时网站报的总长变短一点（B 站 126 → 125.9）：还算同一个视频
+    const real = w.playback!.bind(w);
+    let stops = 0;
+    w.playback = async (a, s) => {
+      const r = await real(a, s);
+      return r && !a.play && ++stops > 1 ? { ...r, duration: r.duration - 0.6 } : r;
+    };
+    // 转写换成假的：看录到的是什么
+    let heard: { seconds: number; loud: number }[] = [];
+    const speech = {
+      ready: () => true,
+      install: "",
+      transcribe: async (file: string) => {
+        const x = decodeWav(readFileSync(file));
+        heard.push({ seconds: x.length / 16000, loud: x.filter((v) => Math.abs(v) > 0.1).length / 16000 });
+        return { speech: [{ start: 0.5, end: 1, text: "你好" }] };
+      },
+    };
+    const { tool } = { tool: computerTool({ driver: () => w, watch: false, speech } as never) };
     const watch = async (args: object) => {
+      heard = [];
       const r = await tool.execute({ action: "watch", ...args }, { signal } as never);
       return typeof r.content === "string" ? r.content : r.content.map((b) => (b.kind === "text" ? b.text : "")).join("");
     };
@@ -252,6 +274,9 @@ describe.skipIf(!exe)("jade's own browser", () => {
       const one = await watch({ seconds: 2 });
       expect(one).toMatch(/Video: 0:00 → 0:0[12] of 0:06/);
       expect(one).toContain("the next watch goes on from there");
+      expect(one).not.toContain("paused part of the time");
+      // 前三秒没有声音
+      expect(one).toContain("The video made no sound meanwhile");
       const held = await jb.evaluate<number>("v.currentTime");
       expect(held).toBeGreaterThan(1.6);
       await new Promise((r) => setTimeout(r, 1000));
@@ -260,10 +285,21 @@ describe.skipIf(!exe)("jade's own browser", () => {
       const two = await watch({ seconds: 20 });
       expect(two).toContain("That is the end of the video");
       expect(two).toContain("which is all of it");
+      // 静音放也录得到视频自己的声音，长短对得上
+      expect(two).toContain("the sound of the video itself");
+      expect(two).toContain("你好");
+      expect(heard).toHaveLength(1);
+      expect(heard[0]!.seconds).toBeGreaterThan(4);
+      expect(heard[0]!.loud).toBeGreaterThan(2);
       expect(await jb.evaluate<string>("document.title")).toBe("clip");
       expect(await watch({ seconds: 5 })).toContain("nothing more to watch");
       expect(await watch({ seconds: 1, from: 3 })).toMatch(/Video: 0:03 → 0:0[34]/);
       expect(await jb.evaluate<boolean>("v.paused")).toBe(true);
+      // 不是 watch 放的（模型自己点了播放）：到结尾也停住
+      await jb.evaluate("v.currentTime = 4.5, void v.play()");
+      await new Promise((r) => setTimeout(r, 2500));
+      expect(await jb.evaluate<boolean>("v.paused && !v.ended && v.currentTime > 5")).toBe(true);
+      expect(await jb.evaluate<string>("document.title")).toBe("clip");
     } finally {
       http.closeAllConnections();
       http.close();
@@ -285,6 +321,44 @@ describe.skipIf(!exe)("jade's own browser", () => {
       http.closeAllConnections();
       http.close();
     }
+  });
+
+  test("a model that cannot see images works on web pages only, and gets no pictures", async () => {
+    const desk = desktop();
+    const w = jadeBrowserDriver(desk.base, { jade: jb });
+    const tool = computerTool({ driver: () => w, textOnly: true, background: true } as never);
+    const run = async (input: object) => {
+      const r = await tool.execute(input, { signal } as never);
+      const blocks = typeof r.content === "string" ? [] : r.content;
+      expect(blocks.some((b) => b.kind === "image")).toBe(false);
+      return { error: !!r.isError, text: typeof r.content === "string" ? r.content : blocks.map((b) => (b.kind === "text" ? b.text : "")).join("\n") };
+    };
+    expect(tool.description).toContain("You cannot see images");
+    expect(tool.description).not.toContain("give action zoom");
+    // 还没有网页：桌面不截、不读（desktop() 的这些方法会报错）
+    await w.activate!(42, signal);
+    desk.calls.length = 0;
+    expect((await run({ action: "screenshot" })).text).toContain("No web page of yours is open");
+    expect(await run({ action: "read" })).toMatchObject({ error: true, text: expect.stringContaining("No web page") });
+    expect((await run({ action: "key", keys: "enter" })).text).toContain("No web page");
+    expect((await run({ code: "return (await look()).elements.length" })).text).toContain("It returned: 0");
+    expect((await run({ code: "await act({action: 'type', text: 'x'})" })).text).toContain("No web page");
+    expect(desk.calls.filter((c) => c !== "check")).toEqual([]);
+
+    site.reset("t9");
+    const page = await run({ action: "open", url: site.url("/form") });
+    expect(page.error).toBe(false);
+    expect(page.text).toMatch(/\[\d+\] edit/);
+    expect(await run({ action: "click", x: 100, y: 100 })).toMatchObject({ error: true, text: expect.stringContaining("needs element") });
+    expect((await run({ code: "await look(); await act({action: 'click', x: 5, y: 5})" })).text).toContain("needs element");
+    expect(await run({ action: "zoom", x: 1, y: 1 })).toMatchObject({ error: true });
+    expect(await run({ action: "window", window: 1 })).toMatchObject({ error: true });
+    const n = Number(/\[(\d+)\] edit/.exec(page.text)![1]);
+    expect((await run({ actions: [{ action: "click", element: n }, { action: "type", text: "hello" }] })).text).toContain("hello");
+    // 接着做下一件事：还开着的网页直接交过去
+    const first = await tool.firstLook(signal);
+    expect(first.some((b) => b.kind === "image")).toBe(false);
+    expect(first.map((b) => (b.kind === "text" ? b.text : "")).join("")).toContain("hello");
   });
 
   test("switching to another window goes back to the desktop driver; a new task starts on the desktop", async () => {
@@ -313,9 +387,30 @@ describe.skipIf(!exe)("jade's own browser", () => {
     expect(got!.n).toBe(4);
     expect(got!.crop).toEqual({ x: 100, y: 50, width: 400, height: 300 });
     expect(got!.times[3]!).toBeGreaterThanOrEqual(440);
-    expect(r).toMatchObject({ cols: 2, rows: 2, times: got!.times, sound: { error: expect.stringContaining("not recorded") } });
+    expect(r).toMatchObject({ cols: 2, rows: 2, times: got!.times, sound: { error: expect.stringContaining("no video on the page") } });
     // 页面里没有视频
     expect(await w.media!(signal)).toBeUndefined();
+  });
+
+  test("an element that went away while the model was thinking is not clicked; one that only counts on is", async () => {
+    await d.open(site.url("/form"), signal);
+    // 过几秒就收起来的提示，底下是点了会暂停的视频
+    await jb.evaluate(`document.body.insertAdjacentHTML("afterbegin", '<div id=under onclick="window.hit=(window.hit||0)+1" style="position:fixed;inset:0 auto auto 0;width:300px;height:200px;z-index:8"></div><button id=toast style="position:fixed;top:20px;left:20px;z-index:9">Play from the start</button><button id=n onclick="window.liked=1" style="position:fixed;top:120px;left:20px;z-index:9">15 watching</button>')`);
+    const tool = computerTool({ driver: () => d } as never);
+    const run = async (args: object) => {
+      const r = await tool.execute(args, { signal } as never);
+      return typeof r.content === "string" ? r.content : r.content.map((b) => (b.kind === "text" ? b.text : "")).join("");
+    };
+    const list = await run({ action: "screenshot" });
+    const n = (name: string) => Number(new RegExp(`\\[(\\d+)\\] button "${name}"`).exec(list)![1]);
+    await jb.evaluate("toast.remove(), n.textContent = '16 watching', 0");
+    expect(await run({ action: "click", element: n("Play from the start") })).toContain("is no longer on the page");
+    expect(await jb.evaluate<number>("window.hit || 0")).toBe(0);
+    await run({ action: "screenshot" }).then((l) => expect(l).toContain("16 watching"));
+    const again = await run({ action: "screenshot" });
+    await jb.evaluate("n.textContent = '17 watching', 0");
+    await run({ action: "click", element: Number(/\[(\d+)\] button "16 watching"/.exec(again)![1]) });
+    expect(await jb.evaluate<number>("window.liked || 0")).toBe(1);
   });
 
   test("the parts of a video seen so far are joined, and what is left is listed", () => {

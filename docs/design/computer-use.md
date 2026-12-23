@@ -24,7 +24,7 @@
 | `macos.ts` | 一段 Swift，第一次用时 `swiftc` 编译，按源码哈希存在 `~/Library/Caches/jade/computer/`。见 5.6 第 15 项 |
 | `linux.ts` | 常驻的 Python 进程（X11）：GDK 截图、libXtst 发键鼠、AT-SPI 读控件。见 5.6 第 15 项 |
 | `platform.ts` | 提示词里和系统有关的例子（开应用、存文件、快捷键用 ctrl 还是 cmd） |
-| `index.ts` | Beta，默认关闭：配置 `"jade/computer": {"enabled": true}`（`/computer on|off` 改它，下一个会话生效）或设 `JADE_COMPUTER=1`，且在 Windows、macOS、Linux 上才注册，按系统选驱动和提示词。主会话只有 `use_computer`，它开的子会话只有 `computer`；模型不能看图片时（`models@1` 的 `vision`）请求里不给 `use_computer` |
+| `index.ts` | Beta，默认关闭：配置 `"jade/computer": {"enabled": true}`（`/computer on|off` 改它，下一个会话生效）或设 `JADE_COMPUTER=1`，且在 Windows、macOS、Linux 上才注册，按系统选驱动和提示词。主会话只有 `use_computer`，它开的子会话只有 `computer`；模型不能看图片时（`models@1` 的 `vision`）`use_computer` 只做网页（5.9 第 12 项），没有 Chrome、Edge 时请求里不给它 |
 
 - `effect: "external"`：每次调用都经过 jade/approval。截图也是，它会把屏幕内容发给模型提供方。
 - 急停：每个键鼠动作之前看鼠标是不是在它所在显示器的左上角，或者用户刚双击过 Esc（见 5.7 第 2 项），是就不执行，告诉模型停下。等待的时候（realtime 的 wait、脚本的 sleep、key 带 ms 的按住）没有键鼠动作，这时每 250 ms 发一条只查急停的 `check`（Windows），按着的键照样松开（2026-12-06：以前要等这段等完，按住键的游戏里人物一直跑）。
@@ -488,5 +488,12 @@ OpenAI 12-14 发布的 Skydive（ChatGPT 的 macOS 桌面版里，Pro 和 Busine
    - 去掉标签组和 `tabGroups` 权限：Chrome 自动保存标签组，关掉窗口以后还留着，扩展没有接口删已经存下的，用户只能打开再一个个关。在做什么只剩页面角上的那行字。标签栏上看哪个标签页是 jade 在用的：图标换成 jade 的（`OVERLAY` 的 `mark`，页面自己的图标先改掉 `rel`；换回时先换成普通的地球，不然原来的图标加载不出来时 Chrome 一直留着 jade 的；CSP 不许 data: 图片的网站换不了，改在标题前面加“🟢 jade · ”，读标题时去掉），做完、跟着链接去了别的标签页、jade 退出（扩展的 `leave`）时换回来。
    - 一个 2:08 的视频看了十几次 `watch`、用完 30 轮：模型想的几秒里视频照常放，每次漏一截；放完网站自动跳下一集；补漏时又点到广告。现在 jade 的浏览器里 `watch` 自己放、自己停（驱动的 `playback`，`dom.js`）：第一次从头，之后接着上次停的地方，离结尾 0.3 s 停住不跳下一个；`from` 跳到某一秒；说明里写看过哪几段、还差哪几段、看完了就不要再看。直播、读不到总长的照旧。
    - `alt+left`、`alt+right`、`f5`、`ctrl+w` 是浏览器界面的快捷键，经 DevTools 发给网页没反应：由驱动做（后退、前进、刷新、关标签页），`ctrl+l`、`ctrl+t` 报错说用 `open`。
+11. **看不到图的模型讲不出视频**（同一天，会话 59a48a2c：deepseek 经 Anthropic 兼容的服务，截图发了，模型说看不到，输入 token 也没涨；jade 对这类服务默认当作能看图）：
+   - `watch` 在 jade 的标签页里也录声音了：页面里 `captureStream` + `MediaRecorder` 录那个视频自己的（`dom.js` 的 `listen`、`heard`），解码成 16 kHz 单声道交回来，走原来的本地转写。按进程录的话会混进用户别的标签页的声音，所以以前不录。不改变用户听到的，静音放也录得到；有版权保护的、跨站直接放又没有 CORS 的浏览器不许取，报原因。先暂停再收，下一段往回 1 s，交界处的话不会切掉。同一个 B 站视频（无头、没登录）头 29 s 的话都转出来了，和画面上的字幕对得上。
+   - 按编号点之前先重读一次控件（驱动的 `rereads`，只在 jade 的标签页里，几十毫秒）：模型想的时候“从头播放”的提示收起来了，按旧位置点多半点到了视频上，把它暂停了，之后的脚本对着停住的画面跑了 140 s。不在了就不点，说明原因；还在原地、只是名字里的数字变了的照常点。实时模式不重读。
+12. **看完了还在找画面**（同一天，会话 e8ee8058：同一个模型，3 分半看完、听完一个 2:06 的视频，又花 5 分半截图、放大、重放收字幕，用完 30 轮）：
+   - 模型设成不能看图片时，`use_computer` 照样给，只做网页（要有 Chrome 或 Edge；没有时照旧不给）：`computerTool` 的 `textOnly`。不交图；桌面不截、不读、不操作（驱动的 `web()` 说现在是不是在 jade 的浏览器里，每一步之前都看，标签页关了就停下）；`zoom`、换到别的窗口、按坐标点都拒绝（那次按坐标点画面，点进了另一个视频）；描述和子会话的系统提示词最前面写明看不到图、有文字和语音就是全部、报告里说画面没看到（`TEXT_ONLY`）。jade 不会自己发现模型看不到图：要在 `/model` 里设。
+   - 看完最后一段却说前面都没看：记录按标题和取整的总长认，放到结尾时总长变了一点。现在差不到 2 秒算同一个。
+   - 模型自己点播放的那一遍，放到结尾没停住：每次 `watch` 收尾都把守着结尾的定时器清掉了。现在 `watch` 之后也守着（`dom.js` 的 `keepFromEnd`），重放换了来源也认；jade 三分钟没读这一页就不管了，留给用户自己看。
    - 测试：`computer-chrome-tab.test.ts`（指示的那行字和圈的位置、不进控件列表和文字、不算页面变化、截图时藏着、做完去掉），`computer-jade-browser.test.ts`（`frames` 按时间截、裁剪区域、声音那句）。标签组的标题没有自动测（要读扩展里的 `chrome.tabGroups`），等用户在真机上看。
 

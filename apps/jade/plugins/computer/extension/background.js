@@ -6,7 +6,7 @@
 
 // 这份脚本的版本，和 manifest.json 的一样（测试核对）。不能只报 getManifest().version：文件换了以后重开浏览器，
 // Chrome 读的是新的 manifest，跑的却还是缓存着的旧脚本，报出来的版本是新的（2026-12-23 用户那里：manifest 0.7.0、脚本 0.5）
-const CODE = "0.7.2";
+const CODE = "0.7.4";
 const SERVER = "ws://127.0.0.1:47615/jade";
 let ws;
 /** 对方证明了自己是 jade 的连接：推事件用 */

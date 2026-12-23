@@ -234,6 +234,7 @@ globalThis.__jade = (() => {
    * 控件列表要的：本 frame 视口里能操作、点得到的元素（按文档顺序），能上下滚的区域，iframe 的位置，主 frame 还有看得见的文字
    */
   function snapshot(args) {
+    touched = Date.now();
     const vw = innerWidth, vh = innerHeight;
     const style = styles();
     const elements = [];
@@ -503,11 +504,37 @@ globalThis.__jade = (() => {
   const JUST_STARTED = 30;
   /** 上次 watch 停住的视频：同一个元素、同一个来源就接着放 */
   let held;
-  let guard;
+  /** jade 上一次读这一页是什么时候 */
+  let touched = 0;
+  /** jade 这么久没读这一页（毫秒）就不再管结尾：标签页留给用户了，他自己看时该怎么放就怎么放 */
+  const LEFT_ALONE = 180000;
+  let unguard = () => {};
+
+  /**
+   * jade 放过的视频，快到结尾就停住。两次 watch 之间也守着：模型会自己点播放，那一遍放完一样会跳到下一个视频。
+   * 重放时来源可能换成新的，总长差不多就还是它；差得多的（片头广告放完换成正片）不管
+   */
+  function keepFromEnd(v) {
+    unguard();
+    const src = v.currentSrc, length = v.duration;
+    const check = () => {
+      if (!v.isConnected || Date.now() - touched > LEFT_ALONE) return unguard();
+      if (v.currentSrc !== src && !(Math.abs(v.duration - length) < 2)) return;
+      if (v.duration - v.currentTime < TAIL && !v.paused) v.pause();
+    };
+    // 后台标签页里定时器可能一秒才跑一次，timeupdate 不受限
+    const timer = setInterval(check, 40);
+    v.addEventListener("timeupdate", check);
+    unguard = () => {
+      clearInterval(timer);
+      v.removeEventListener("timeupdate", check);
+      unguard = () => {};
+    };
+  }
 
   /** 放（从 from 秒，或者接着上次的）、停 media 说的那个视频。读不到总长的（直播）返回 null */
-  async function playback({ play, from }) {
-    clearInterval(guard);
+  async function playback({ play, from, back = 0 }) {
+    touched = Date.now();
     const v = (!play && held && held.v.isConnected ? held.v : videos()[0]?.v) || null;
     if (!v || !Number.isFinite(v.duration) || !(v.duration > 0)) return null;
     const now = () => ({ time: v.currentTime, duration: v.duration, rate: v.playbackRate });
@@ -516,8 +543,11 @@ globalThis.__jade = (() => {
       return now();
     }
     const same = held && held.v === v && held.src === v.currentSrc;
-    const to = from !== undefined ? from : same || v.currentTime >= JUST_STARTED ? v.currentTime : 0;
+    // back：接着放时往回一点，两段交界处的话不会切掉半句。已经到结尾的不退
+    const on = v.currentTime >= v.duration - TAIL * 2 ? v.currentTime : Math.max(0, v.currentTime - back);
+    const to = from !== undefined ? from : same ? on : v.currentTime >= JUST_STARTED ? v.currentTime : 0;
     held = { v, src: v.currentSrc };
+    keepFromEnd(v);
     if (to >= v.duration - TAIL * 2) {
       v.pause();
       return { ...now(), time: v.duration };
@@ -535,15 +565,80 @@ globalThis.__jade = (() => {
       v.muted = true;
       await v.play().catch(() => {});
     }
-    const src = v.currentSrc;
-    guard = setInterval(() => {
-      if (v.currentSrc !== src || !v.isConnected) clearInterval(guard);
-      else if (v.duration - v.currentTime < TAIL) v.pause();
-    }, 40);
     return { ...now(), time: to };
   }
 
+  /** 正在录的声音：recorder 和收到的数据 */
+  let ears;
+
+  /**
+   * 录 media 说的那个视频自己的声音（captureStream：不改变用户听到的，静音放也录得到，别的标签页的声音不会混进来）。
+   * 开始录了返回 ""，录不了返回原因。有版权保护的、跨站直接放的（没有 CORS）浏览器不许取
+   */
+  async function listen() {
+    if (ears) hush();
+    const v = videos()[0]?.v;
+    if (!v) return "there is no video on the page to take the sound from";
+    if (!v.captureStream || !globalThis.MediaRecorder) return "this browser cannot take the sound of a video";
+    let tracks;
+    try {
+      const s = v.captureStream();
+      for (let i = 0; i < 6 && !s.getAudioTracks().length; i++) await new Promise((r) => setTimeout(r, 50));
+      tracks = s.getAudioTracks();
+    } catch (e) {
+      return "the site does not let the sound of its video be taken (" + ((e && e.message) || e) + ")";
+    }
+    if (!tracks.length) return "the video has no sound track";
+    try {
+      const rec = new MediaRecorder(new MediaStream(tracks), { audioBitsPerSecond: 96000 });
+      const mine = { rec, chunks: [], tracks };
+      rec.ondataavailable = (e) => { if (e.data.size) mine.chunks.push(e.data); };
+      await new Promise((ok, no) => { rec.onstart = ok; rec.onerror = () => no(new Error("recording did not start")); rec.start(); setTimeout(ok, 1000); });
+      ears = mine;
+      return "";
+    } catch (e) {
+      return String((e && e.message) || e);
+    }
+  }
+
+  /** 不要了：停下、扔掉 */
+  function hush() {
+    const e = ears;
+    ears = undefined;
+    if (!e) return;
+    try { if (e.rec.state !== "inactive") e.rec.stop(); } catch {}
+    for (const t of e.tracks) t.stop();
+  }
+
+  /** 停下，交回录到的：16 kHz 单声道 16 位的 PCM（base64） */
+  async function heard() {
+    const e = ears;
+    if (!e) return { error: "the page was reloaded or changed while the sound was recorded" };
+    // jade 自己放起来的：先停住再收，不然收、解码的工夫里放过去的就没录到
+    if (held && held.v.isConnected) held.v.pause();
+    if (e.rec.state !== "inactive") await new Promise((r) => { e.rec.onstop = r; e.rec.stop(); setTimeout(r, 3000); });
+    hush();
+    if (!e.chunks.length) return { pcm: "" };
+    try {
+      const b = await new OfflineAudioContext(1, 1, 16000).decodeAudioData(await new Blob(e.chunks).arrayBuffer());
+      const out = new Int16Array(b.length);
+      const ch = Array.from({ length: b.numberOfChannels }, (_, i) => b.getChannelData(i));
+      for (let i = 0; i < out.length; i++) {
+        let x = 0;
+        for (const c of ch) x += c[i];
+        out[i] = Math.max(-1, Math.min(1, x / ch.length)) * 32767;
+      }
+      const bytes = new Uint8Array(out.buffer);
+      let s = "";
+      for (let i = 0; i < bytes.length; i += 32768) s += String.fromCharCode(...bytes.subarray(i, i + 32768));
+      return { pcm: btoa(s) };
+    } catch (err) {
+      return { error: String((err && err.message) || err) };
+    }
+  }
+
   function media() {
+    touched = Date.now();
     const vw = innerWidth, vh = innerHeight;
     const vids = videos();
     if (!vids.length) return { vw, vh, dpr: devicePixelRatio || 1, video: null };
@@ -597,5 +692,5 @@ globalThis.__jade = (() => {
   const DANMAKU_CLASS = /danmaku|danmu|barrage|bullet-?(item|chat|comment)|(^|[-_\s])dm([-_\s]|$)|dm-?item/i;
   const MEDIA_TEXTS = 20;
 
-  return { snapshot, page, reveal, choose, probe, media, playback };
+  return { snapshot, page, reveal, choose, probe, media, playback, listen, heard, hush };
 })();

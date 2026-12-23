@@ -177,6 +177,8 @@ export interface Driver {
    * wav 给了就同时录声音，存成这个 16 kHz 单声道 wav，时间零点和第一张相同：只录前台窗口那个程序（连同子进程）的，
    * 系统不支持时录整台电脑的。sound 是录下的秒数、峰值（0..1，几乎为 0 就是没声音）和录的是谁，录不了时是 error
    */
+  /** 现在读控件列表很便宜（jade 的标签页，几十毫秒）：按编号点之前先重读，控件已经不在了就不点 */
+  rereads?(): boolean;
   frames?(
     region: Rect,
     count: number,
@@ -222,10 +224,15 @@ export interface Driver {
    */
   board?(images: readonly Buffer[], crop: Rect, times: readonly number[], maxSide: number, quality: number, signal: AbortSignal): Promise<{ data: Buffer; width: number; height: number; cols: number; rows: number }>;
   /**
-   * watch 用：放、停网页里的视频（media 说的那个）。play：从 from 秒起放；没给时接着上次停的地方，第一次看、才放了不到半分钟的从头放；
+   * jade 的浏览器：active 是接下来的步骤做在它里面，open 是有打开着的网页（id 给 activate 用）。桌面驱动没有这一项。
+   * 看不到图的模型只许在它里面做（tool.ts 的 textOnly）
+   */
+  web?(): { active: boolean; open: boolean; id: number };
+  /**
+   * watch 用：放、停网页里的视频（media 说的那个）。play：从 from 秒起放；没给时接着上次停的地方（往回 back 秒），第一次看、才放了不到半分钟的从头放；
    * 快到结尾时页面自己停住，不让网站跳到下一个视频。没有视频、是直播、不在 jade 的浏览器里时 undefined
    */
-  playback?(a: { play: boolean; from?: number }, signal: AbortSignal): Promise<Playback | undefined>;
+  playback?(a: { play: boolean; from?: number; back?: number }, signal: AbortSignal): Promise<Playback | undefined>;
   /**
    * 告诉驱动这一步在做什么（"click [3] button \"Submit\""）：jade 的标签页在用户的浏览器里时，显示在页面角上，
    * 用户看得出 jade 在干什么（jade-browser.ts）。只是给人看的，不等、不出错
@@ -325,9 +332,9 @@ export interface Driver {
 /** media() 读到的视频；位置单位同点击的坐标 */
 /**
  * frames 录下的声音：秒数、峰值，录的是哪个程序（program：进程号和程序名，连同子进程；没有时是整台电脑的声音，
- * fallback 是按程序录不了的原因），或者录不了的原因
+ * fallback 是按程序录不了的原因；video：只有网页里那个视频自己的声音），或者录不了的原因
  */
-export type Sound = { seconds: number; peak: number; program?: { pid: number; name: string }; fallback?: string } | { error: string };
+export type Sound = { seconds: number; peak: number; video?: true; program?: { pid: number; name: string }; fallback?: string } | { error: string };
 
 /** 视频现在的时间、总长、放的速度（秒） */
 export interface Playback {

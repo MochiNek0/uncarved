@@ -10,11 +10,12 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
 import { loadMore, mediaOnScreen, toScreen, type DomMedia, type Snapshot } from "./browser.ts";
-import { StoppedError, type Driver, type Element, type Playback, type Page, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
+import { StoppedError, type Driver, type Element, type Playback, type Sound, type Page, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 
 /** 窗口列表里 jade 的浏览器的编号：真窗口的句柄都是正数 */
 export const JADE_BROWSER_ID = -7;
@@ -290,6 +291,20 @@ const overlaySource = () => (overlayCache ??= `(() => {
     return true;
   };
 })()`);
+
+/** 页面里录到的声音（16 kHz 单声道 16 位的 PCM，base64）存成 wav */
+async function saveSound(pcm: string, wav: string): Promise<Sound> {
+  const raw = Buffer.from(pcm, "base64");
+  const samples = new Float32Array(raw.length >> 1);
+  let peak = 0;
+  for (let i = 0; i < samples.length; i++) {
+    samples[i] = raw.readInt16LE(i * 2) / 32768;
+    peak = Math.max(peak, Math.abs(samples[i]!));
+  }
+  const { encodeWav } = await import("./speech.ts");
+  await writeFile(wav, encodeWav(samples));
+  return { seconds: samples.length / 16000, peak, video: true };
+}
 
 /** jade 换上的标签页图标（<link>）的 id */
 const ICON_ID = "__jade_icon";
@@ -1121,7 +1136,7 @@ export function jadeBrowserDriver(
     async frames(region, count, intervalMs, maxSide, quality, signal, wav) {
       if (!on()) return base.frames!(region, count, intervalMs, maxSide, quality, signal, wav);
       // jade 的窗口里看视频：每隔 intervalMs 经 DevTools 截一张视口，交给桌面驱动的 board 裁出 region、拼成故事板（同 frames）。
-      // 窗口在别的窗口后面也截得到。声音录不了：jade 的窗口和用户自己的标签页是同一个浏览器进程，分不开
+      // 窗口在别的窗口后面也截得到。声音在页面里录（dom.js 的 listen）：按进程录的话，用户别的标签页的声音会混进来
       if (!base.board) throw new Error("watch is not available in jade's browser here");
       await t().ready(signal);
       if (t().dialog) throw new DialogOpen(t().dialog!);
@@ -1130,8 +1145,10 @@ export function jadeBrowserDriver(
       const images: Buffer[] = [];
       const times: number[] = [];
       const n = Math.max(1, Math.round(count));
-      const t0 = Date.now();
       await t().overlay({ veil: true });
+      const deaf = wav ? await t().dom<string>("listen", {}, true).catch((e: unknown) => (e instanceof Error ? e.message : String(e))) : undefined;
+      let sound: Sound | undefined = deaf ? { error: deaf } : undefined;
+      const t0 = Date.now();
       try {
         for (let i = 0; i < n; i++) {
           const wait = i * intervalMs - (Date.now() - t0);
@@ -1139,7 +1156,18 @@ export function jadeBrowserDriver(
           times.push(Date.now() - t0);
           images.push(await t().capture(quality));
         }
+        if (wav && !sound) {
+          // 最后一张也有一格那么久
+          const rest = n * intervalMs - (Date.now() - t0);
+          if (rest > 0) await sleep(rest, signal);
+          sound = await t()
+            .dom<{ pcm?: string; error?: string }>("heard", {})
+            .then((r) => (r.pcm === undefined ? { error: r.error ?? "nothing came back" } : saveSound(r.pcm, wav)))
+            .catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }));
+        }
       } finally {
+        // 取消、出错时不再录
+        if (wav && !sound) void t().dom("hush", {}).catch(() => undefined);
         await t().overlay({ veil: false });
       }
       const crop = { x: Math.round(region.x * k), y: Math.round(region.y * k), width: Math.round(region.width * k), height: Math.round(region.height * k) };
@@ -1148,7 +1176,7 @@ export function jadeBrowserDriver(
         ...r,
         mediaType: "image/jpeg" as const,
         times,
-        ...(wav ? { sound: { error: "the sound is not recorded in jade's tab (it shares the browser with the user's own tabs)" } } : {}),
+        ...(sound ? { sound } : {}),
       };
     },
     async media(signal, again) {
@@ -1161,6 +1189,8 @@ export function jadeBrowserDriver(
         return undefined;
       }
     },
+    web: () => ({ active: on(), open: !!cur?.isOpen, id: JADE_BROWSER_ID }),
+    rereads: () => on() || !!base.rereads?.(),
     async playback(a, signal) {
       if (!on()) return undefined;
       // 暂停总是做：急停时更该停

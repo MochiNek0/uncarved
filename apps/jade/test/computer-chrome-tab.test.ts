@@ -354,6 +354,31 @@ describe.skipIf(!exe)("jade's tab in the user's browser, through the extension",
     expect(await tab.evaluate<boolean>("!!document.getElementById('__jade_overlay')")).toBe(false);
   });
 
+  test("the sound of a video comes back through the extension, a minute of it too", async () => {
+    await d.open(site.url("/form"), signal);
+    // 3 秒 440 Hz 的 WAV，页面里现做
+    await tab.evaluate(`(async () => {
+      const n = 3 * 8000, b = new DataView(new ArrayBuffer(44 + n)), s = (o, t) => [...t].forEach((c, i) => b.setUint8(o + i, c.charCodeAt(0)));
+      s(0, "RIFF"); b.setUint32(4, 36 + n, true); s(8, "WAVEfmt "); b.setUint32(16, 16, true); b.setUint16(20, 1, true); b.setUint16(22, 1, true);
+      b.setUint32(24, 8000, true); b.setUint32(28, 8000, true); b.setUint16(32, 1, true); b.setUint16(34, 8, true); s(36, "data"); b.setUint32(40, n, true);
+      for (let i = 0; i < n; i++) b.setUint8(44 + i, 128 + 60 * Math.sin((i * 2 * Math.PI * 440) / 8000));
+      const v = document.createElement("video"); v.id = "v"; v.muted = true; v.style.cssText = "position:fixed;top:0;left:0;width:300px;height:200px;background:#000";
+      v.src = URL.createObjectURL(new Blob([b.buffer], { type: "audio/wav" })); document.body.append(v); await new Promise((r) => (v.oncanplay = r));
+    })()`);
+    expect(await tab.dom<object>("playback", { play: true }, true)).toMatchObject({ time: 0, duration: 3 });
+    expect(await tab.dom<string>("listen", {}, true)).toBe("");
+    await new Promise((r) => setTimeout(r, 1500));
+    const { pcm } = await tab.dom<{ pcm: string }>("heard", {});
+    const raw = Buffer.from(pcm, "base64");
+    expect(raw.length / 32000).toBeGreaterThan(1);
+    expect(Math.max(...Array.from({ length: 2000 }, (_, i) => Math.abs(raw.readInt16LE(16000 + i * 2))))).toBeGreaterThan(5000);
+    // 60 秒的声音有这么大
+    expect((await tab.evaluate<string>("'A'.repeat(2_600_000)")).length).toBe(2_600_000);
+    // 没有视频的页面：说出原因
+    await tab.evaluate("v.remove(), 0");
+    expect(await tab.dom<string>("listen", {}, true)).toContain("no video on the page");
+  });
+
   test("the tab strip shows which tab jade is using: its icon is jade's until jade is done, moves on or goes away", async () => {
     const png = (n: number) => `data:image/png;base64,${readFileSync(fileURLToPath(new URL(`../plugins/computer/extension/icons/icon${n}.png`, import.meta.url))).toString("base64")}`;
     const icons = async () => {

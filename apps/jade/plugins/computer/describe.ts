@@ -57,3 +57,10 @@ export function describeSteps(input: unknown): string {
   const realtime = realtimeOf(i) ? " (realtime)" : "";
   return (list ? list.map(one).join(" → ") : one(i)) + realtime;
 }
+
+/** 看不到图的模型：写在 computer 工具的描述和子会话的系统提示词最前面 */
+export const TEXT_ONLY =
+  "You cannot see images: no screenshot or picture is sent to you, whatever the text below says about looking at one. " +
+  "You work only on web pages in jade's browser, by their element list, their text (read), and the speech and captions of videos (watch); the desktop and other programs are out of reach. " +
+  "Do not try to see something in another way: no zoom, no repeated screenshots, no playing a video again. " +
+  "Once you have the text and speech, that is all there is to get: report it, and say that the pictures were not seen. Never describe what a picture might show.";
