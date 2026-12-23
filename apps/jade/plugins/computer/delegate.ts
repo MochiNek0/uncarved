@@ -52,9 +52,6 @@ export const KEEP_LOOKS = 2;
  */
 export const ELIDE_BATCH = 4;
 
-/** 子会话的思考强度（配置 effort）：off 是不思考；default 是不加，按服务的默认（jade 对 Anthropic 格式默认给 high） */
-export const EFFORTS = ["off", "low", "medium", "high", "xhigh", "max"] as const;
-
 /**
  * 没配 effort 时子会话用的。2026-12-23 deepseek 全量（ds-effort-low，和 ds-style-b4 比）：33/33 → 33/33，每次运行 54 → 42 s（-23%），
  * 子会话的模型时间 22.2 → 15.7 s，轮数 -2%：低强度没有把一串动作拆碎
@@ -62,17 +59,13 @@ export const EFFORTS = ["off", "low", "medium", "high", "xhigh", "max"] as const
 export const DEFAULT_EFFORT = "low";
 
 /**
- * 配置 effort 给子会话每次请求加的请求体（Anthropic 格式的服务，经 ext.anthropic.body）；default 和不认识的值不加。
- * 没配时用 DEFAULT_EFFORT，但用户给这个模型设过思考力度（JADE_EFFORT）时照用户的，关了 thinking（JADE_THINKING=off）时也不加：
- * 那种服务带了 effort 可能就不思考了（egg-alpha-004）。model 是子会话用的模型（models@1 的 current / describe）。
+ * 子会话每次请求的思考强度（配置 effort：off、low……max，default 是按服务的默认），交给 models@1.withEffort 写进请求。
+ * 没配时用 DEFAULT_EFFORT，但用户给这个模型定过思考时照用户的（unlessSet）。
  * 子会话的输出八成是思考（2026-12-23 的 ds-style-b4：每次请求平均 600 token，81% 是思考），而大多数步骤只是照列表点、打字；
  * deepseek 同一张表单 high 1.9–3.2 s、low 1.0–2.1 s、不思考 0.7–1.1 s（不思考时常把一串动作截短）
  */
-export function effortBody(config: Record<string, unknown>, model?: { effort?: string; thinking?: false }): Record<string, unknown> | undefined {
-  if (typeof config.effort !== "string" && (model?.effort !== undefined || model?.thinking === false)) return undefined;
-  const e = typeof config.effort === "string" ? config.effort.trim().toLowerCase() : DEFAULT_EFFORT;
-  if (!(EFFORTS as readonly string[]).includes(e)) return undefined;
-  return e === "off" ? { thinking: { type: "disabled" }, output_config: undefined } : { output_config: { effort: e } };
+export function childEffort(config: Record<string, unknown>): { effort: string; unlessSet: boolean } {
+  return typeof config.effort === "string" ? { effort: config.effort.trim().toLowerCase(), unlessSet: false } : { effort: DEFAULT_EFFORT, unlessSet: true };
 }
 
 /** 配置里的 elideBatch，不是正整数时用 ELIDE_BATCH */

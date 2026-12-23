@@ -92,7 +92,7 @@ const FAKE_MODEL = `export default { process(ctx) {
     for (const b of res.content) if (b.kind === "text") opts.onDelta?.({ kind: "text", text: b.text });
     if (opts.signal?.aborted) throw new Error("aborted");
     return res;
-  }, list: async () => g().listed, describe: (name) => g().described?.[name], saved: async () => g().saved, price: (model, at) => g().price?.(model, at) });
+  }, list: async () => g().listed, describe: (name) => g().described?.[name], withEffort: (req, effort, options) => ({ ...req, ext: { ...req.ext, asked: { effort, ...options } } }), saved: async () => g().saved, price: (model, at) => g().price?.(model, at) });
 } };`;
 
 const FAKE_FRONTEND = `const plain = (t) => (typeof t === "string" ? t : Array.isArray(t) ? t.map(plain).join("") : (t?.text ?? ""));

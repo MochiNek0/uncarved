@@ -11,6 +11,7 @@ import { PluginHost } from "../src/index.ts";
 import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import type { Models } from "../plugins/models/types.ts";
 import { parseEnv } from "../plugins/models/config.ts";
+import { effortIsSet } from "../plugins/models/provider.ts";
 import { plain } from "../plugins/tui/screen.ts";
 import { updateEnvFile } from "../plugins/models/saved.ts";
 import type { ModelRequest, UserInput } from "uncarved";
@@ -278,6 +279,23 @@ describe("/model", () => {
     } finally {
       await host.close();
     }
+  });
+
+  test("withEffort sets the effort of one request, and leaves the user's own setting alone when asked to", async () => {
+    const { host, models } = await setup();
+    try {
+      const request: ModelRequest = { system: [], messages: [], tools: [], ext: { anthropic: { headers: { a: "b" }, body: { top_k: 1 } } } };
+      const anthropic = (r: ModelRequest) => r.ext!.anthropic;
+      expect(anthropic(models.withEffort!(request, "low", { unlessSet: true }))).toEqual({ headers: { a: "b" }, body: { top_k: 1, output_config: { effort: "low" } } });
+      expect(anthropic(models.withEffort!(request, "off"))).toEqual({ headers: { a: "b" }, body: { top_k: 1, thinking: { type: "disabled" }, output_config: undefined } });
+      expect(models.withEffort!(request, "default")).toEqual(request);
+    } finally {
+      await host.close();
+    }
+    expect(effortIsSet({})).toBe(false);
+    expect(effortIsSet({ JADE_EFFORT: "high" })).toBe(true);
+    expect(effortIsSet({ JADE_THINKING: "off" })).toBe(true);
+    expect(effortIsSet({ JADE_THINKING: "nonsense" })).toBe(false);
   });
 
   test("saved lists the model names complete accepts", async () => {

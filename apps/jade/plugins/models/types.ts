@@ -133,8 +133,6 @@ export interface Models {
     maxTokens?: number;
     /** 设了的思考力度（JADE_EFFORT）；没设时没有 */
     effort?: string;
-    /** 请求里不带 thinking（JADE_THINKING=off）时是 false；带时没有 */
-    thinking?: false;
   } | undefined;
   /**
    * 完成一次请求，带重试和限速。默认用当前配置的模型（限速和会话共用），给了 session 时用那个会话用的模型（一轮进行中是这一轮在用的，和 current(session) 一样）；
@@ -162,6 +160,13 @@ export interface Models {
    * 按 complete 选模型的规则：/model 保存过的优先，其次是当前服务上的这个名字
    */
   describe?(model: string): ReturnType<Models["current"]>;
+  /**
+   * 给这一个请求设思考力度，返回改好的请求（不改传进来的）：怎么写进各家的请求体由这里管，调用方不用知道。
+   * effort 是 off（不思考）或 low、medium、high、xhigh、max；别的值、服务没有对应的写法时（现在只有 Anthropic 格式的有）不起作用。
+   * unlessSet：用户给那个模型设过思考力度（JADE_EFFORT）、关了 thinking（JADE_THINKING=off）时照用户的，原样返回；
+   * 看的是 model（同 complete 的 model），没给时是 session 这个会话用的模型
+   */
+  withEffort?(request: ModelRequest, effort: string, options?: { unlessSet?: boolean; model?: string; session?: string }): ModelRequest;
   /** 服务提供的模型列表；不支持或出错时为空 */
   list(): Promise<string[]>;
   /** 给这个名字的模型填过的单价在 at 这一刻是多少（当前服务上的优先）；没填时 undefined */

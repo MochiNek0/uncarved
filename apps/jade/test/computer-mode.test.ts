@@ -9,7 +9,7 @@ import path from "node:path";
 import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import type { UI } from "../src/index.ts";
 import type { Block, Message, RuntimeNotice } from "uncarved";
-import { CONTINUE_NOTE, describeSteps, earlierText, effortBody, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, systemPrompt, TEXT_ONLY_USE, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
+import { CONTINUE_NOTE, describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, systemPrompt, TEXT_ONLY_USE, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
 import { findBrowser } from "../plugins/computer/find-browser.ts";
 import { lockFile } from "../plugins/computer/lock.ts";
 import { DELEGATION } from "../src/session.ts";
@@ -95,32 +95,18 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     expect(timing).toHaveLength(1);
     expect(timing[0]).toMatchObject({ toolUseId: "c1", commands: 0, act: 0 });
     // 没配 effort：子会话用默认的 low，主会话不带
-    expect((child!.ext?.anthropic as { body: unknown }).body).toEqual({ output_config: { effort: "low" } });
-    expect(main!.ext?.anthropic).toBeUndefined();
+    expect(child!.ext?.asked).toEqual({ effort: "low", unlessSet: true, session: childId });
+    expect(main!.ext?.asked).toBeUndefined();
   });
 
   test("the effort setting goes into every request of the child, and only the child", async () => {
-    for (const [effort, body] of [
-      ["low", { output_config: { effort: "low" } }],
-      ["off", { thinking: { type: "disabled" }, output_config: undefined }],
-      ["default", undefined],
-    ] as const) {
-      const { host, shared, send } = await scriptedHost({ config: { "jade/computer": { read: false, effort } } });
-      shared.script.push(use("u1", "use_computer", { goal: "open notepad" }), use("c1", "computer", { action: "wait", ms: 20_000 }), say("Opened."), say("done"));
-      await send(await host.sessions.open(), "open notepad for me");
-      const [main, child, child2] = shared.requests;
-      expect(main!.ext?.anthropic).toBeUndefined();
-      for (const req of [child!, child2!]) expect((req.ext?.anthropic as { body: unknown } | undefined)?.body).toEqual(body);
-    }
-  });
-
-  test("without an effort setting, the user's own reasoning effort or thinking off is left alone", () => {
-    expect(effortBody({})).toEqual({ output_config: { effort: "low" } });
-    expect(effortBody({}, {})).toEqual({ output_config: { effort: "low" } });
-    expect(effortBody({}, { effort: "high" })).toBeUndefined();
-    expect(effortBody({}, { thinking: false })).toBeUndefined();
-    // 明确配置了的照配置
-    expect(effortBody({ effort: "medium" }, { effort: "high", thinking: false })).toEqual({ output_config: { effort: "medium" } });
+    const { host, shared, send } = await scriptedHost({ config: { "jade/computer": { read: false, effort: " Medium " } } });
+    shared.script.push(use("u1", "use_computer", { goal: "open notepad" }), use("c1", "computer", { action: "wait", ms: 20_000 }), say("Opened."), say("done"));
+    await send(await host.sessions.open(), "open notepad for me");
+    const [main, child, child2] = shared.requests;
+    expect(main!.ext?.asked).toBeUndefined();
+    // 明确配置了的不看用户给模型设的
+    for (const req of [child!, child2!]) expect(req.ext?.asked).toMatchObject({ effort: "medium", unlessSet: false });
   });
 
   test("use_computer waits while another jade holds the screen and goes on once it lets go", async () => {

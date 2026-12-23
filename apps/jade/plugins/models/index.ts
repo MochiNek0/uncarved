@@ -15,7 +15,7 @@ import { contextWindow } from "./context.ts";
 import { envWithFile, hasProvider, parseTokens } from "./config.ts";
 import type { Codec } from "./images.ts";
 import { groupOf, publicId, type ModelRef } from "./ref.ts";
-import { isBuiltinKind, KEY_KEY, listModels, MODEL_KEY, providerFromEnv, providerInfo, providerKind, RateGate, pdfFromEnv, rpmFromEnv, thinkingFromEnv, videoFromEnv, visionFromEnv, withRetry, type RetriedResponse, type RetryingProvider, type RetryOptions, withSessionHeader } from "./provider.ts";
+import { isBuiltinKind, KEY_KEY, listModels, MODEL_KEY, providerFromEnv, providerInfo, providerKind, RateGate, pdfFromEnv, rpmFromEnv, effortIsSet, videoFromEnv, visionFromEnv, withEffort, withRetry, type RetriedResponse, type RetryingProvider, type RetryOptions, withSessionHeader } from "./provider.ts";
 import { priceAt } from "./price.ts";
 import { MODEL_SETTINGS, parseSavedServices, readSavedServices, type Env, type SavedService } from "./saved.ts";
 
@@ -341,12 +341,6 @@ export default definePlugin({
       } catch {
         // 写错的在创建 provider 时报错
       }
-      let thinking = true;
-      try {
-        thinking = thinkingFromEnv(snapshot);
-      } catch {
-        // 写错的 JADE_THINKING 在创建 provider 时报错
-      }
       return {
         kind: info.kind,
         model: info.model,
@@ -357,7 +351,6 @@ export default definePlugin({
         video: seesVideo(snapshot),
         ...(maxTokens === undefined ? {} : { maxTokens }),
         ...(snapshot.JADE_EFFORT ? { effort: snapshot.JADE_EFFORT } : {}),
-        ...(thinking ? {} : { thinking: false as const }),
       };
     };
 
@@ -381,6 +374,14 @@ export default definePlugin({
         const found = resolve(name, savedNow());
         if (found === "current") return describe(env);
         return found ? describe(found) : undefined;
+      },
+      withEffort(request, effort, { unlessSet, model, session } = {}) {
+        if (unlessSet) {
+          const ref = model === undefined && session !== undefined ? activeOf(session) : undefined;
+          const found = model !== undefined ? resolve(model, savedNow()) : ref ? envOfRef(ref) : "current";
+          if (found && effortIsSet(found === "current" ? env : found)) return request;
+        }
+        return withEffort(request, effort);
       },
       complete,
       price,

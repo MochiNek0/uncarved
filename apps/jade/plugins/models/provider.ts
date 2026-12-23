@@ -559,6 +559,25 @@ export function withSessionHeader(request: ModelRequest, sessionId: string): Mod
   return { ...request, ext };
 }
 
+/** 请求自己的思考力度（models@1.withEffort）：合进 Anthropic 的 ext 分组，别的 provider 不看它；off 是不思考，不认识的值不加 */
+export function withEffort(request: ModelRequest, effort: string): ModelRequest {
+  if (effort !== "off" && !EFFORTS.anthropic!.includes(effort)) return request;
+  const group = (request.ext?.anthropic ?? {}) as { body?: Record<string, unknown> };
+  const body = effort === "off" ? { thinking: { type: "disabled" }, output_config: undefined } : { output_config: { effort } };
+  return { ...request, ext: { ...request.ext, anthropic: { ...group, body: { ...group.body, ...body } } } };
+}
+
+/** 用户给这份配置的模型定过思考：设了力度，或者关了 thinking（带了 effort 有的服务就不思考了，例如 egg-alpha-004） */
+export function effortIsSet(env: Env): boolean {
+  if (env.JADE_EFFORT) return true;
+  try {
+    return !thinkingFromEnv(env);
+  } catch {
+    // 写错的 JADE_THINKING 在创建 provider 时报错
+    return false;
+  }
+}
+
 /** 服务提供的模型列表；不支持或出错时返回空数组 */
 export async function listModels(env: Env = process.env, fetchImpl: typeof fetch = fetch): Promise<string[]> {
   return (await fetchModels(env, fetchImpl)).models.map((m) => m.name);

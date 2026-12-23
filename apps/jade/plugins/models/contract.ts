@@ -11,7 +11,7 @@ const isModel = (m: unknown) => {
 
 export default async function checkModels(models: Models): Promise<void> {
   for (const m of ["current", "complete", "list"] as const) assert.equal(typeof models[m], "function", `models.${m} is a function`);
-  const optional = ["describe", "price", "saved", "options", "catalog", "choose", "setEffort", "services", "saveService", "deleteService", "fetchModelList", "listService", "subscribe"] as const;
+  const optional = ["describe", "withEffort", "price", "saved", "options", "catalog", "choose", "setEffort", "services", "saveService", "deleteService", "fetchModelList", "listService", "subscribe"] as const;
   for (const m of optional) assert.ok(models[m] === undefined || typeof models[m] === "function", `models.${m} is a function when present`);
 
   const current = models.current();
@@ -21,6 +21,12 @@ export default async function checkModels(models: Models): Promise<void> {
   if (models.describe) {
     const d = models.describe("jade-contract-check/no-such-model");
     if (d !== undefined) assert.ok(isModel(d), "describe has the same shape as current");
+  }
+  if (models.withEffort) {
+    const req = { system: [], messages: [], tools: [] };
+    const out = models.withEffort(req, "low", { unlessSet: true });
+    assert.ok(Array.isArray(out.messages) && Array.isArray(out.tools), "withEffort returns a request");
+    assert.deepEqual(req, { system: [], messages: [], tools: [] }, "withEffort does not change the request it is given");
   }
   if (models.price) assert.equal(models.price("jade-contract-check/no-such-model", new Date()), undefined, "a model nobody priced has no price");
   if (models.saved) {

@@ -427,7 +427,7 @@ export default definePlugin({
 
   async session(ctx) {
     if (!enabled()) return;
-    const { effortBody, elideBatch, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, TEXT_ONLY_USE, useComputerTool } = await import("./delegate.ts");
+    const { childEffort, elideBatch, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, TEXT_ONLY_USE, useComputerTool } = await import("./delegate.ts");
     const models = ctx.service<Models>("models@1");
     // 子会话用的模型（配置 model）：/model 保存过的名字，或当前服务上的另一个模型；不设时用会话的模型。
     // 配了就当它能看图片：models@1 只知道会话模型的 vision，配置的模型是用户特意为看屏幕选的
@@ -456,17 +456,14 @@ export default definePlugin({
       const read = models && ctx.config.read !== false && ctx.config.read !== "false"
         ? async (content: Block[], signal: AbortSignal) => {
             const origin = { by: "plugin" as const, id: ctx.plugin };
-            // 照抄字不用想：Anthropic 格式的请求要低 effort。2026-12-02 egg-alpha-004 的 blind-chat：低 effort 0/3、34 s，默认 0/3、149 s，
+            // 照抄字不用想：要低 effort。2026-12-02 egg-alpha-004 的 blind-chat：低 effort 0/3、34 s，默认 0/3、149 s，
             // 两边都把"寇/蔻"读乱（设计文档 5.4 第 10a 项）；准确率一样差，要快的
-            const res = await models.complete(
-              {
-                system: [{ text: "You read text from screenshot pieces.", stability: "stable", origin, trust: "trusted" }],
-                messages: [{ role: "user", content }],
-                tools: [],
-                ext: { anthropic: { body: { output_config: { effort: "low" } } } },
-              },
-              { signal, ...(readModel ? { model: readModel } : {}) },
-            );
+            const request: Parameters<Models["complete"]>[0] = {
+              system: [{ text: "You read text from screenshot pieces.", stability: "stable", origin, trust: "trusted" }],
+              messages: [{ role: "user", content }],
+              tools: [],
+            };
+            const res = await models.complete(models.withEffort?.(request, "low") ?? request, { signal, ...(readModel ? { model: readModel } : {}) });
             // 按回复它的模型算钱（同主会话的回复）
             if (res.usage) control.addUsage?.(res.usage, res.model);
             return res.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("");
@@ -530,11 +527,9 @@ export default definePlugin({
         order: 100,
         fn: (req) => {
           tool.viewed();
-          // 配置 effort：子会话自己的思考强度（Anthropic 格式的服务），合进已有的 ext
-          const body = effortBody(ctx.config, model !== undefined ? models?.describe?.(model) : models?.current(ctx.session.id));
-          if (!body) return { ...req, system: [] };
-          const anthropic = (req.ext?.anthropic ?? {}) as { body?: Record<string, unknown> };
-          return { ...req, system: [], ext: { ...req.ext, anthropic: { ...anthropic, body: { ...anthropic.body, ...body } } } };
+          const bare = { ...req, system: [] };
+          const { effort, unlessSet } = childEffort(ctx.config);
+          return models?.withEffort?.(bare, effort, { unlessSet, ...(model !== undefined ? { model } : { session: ctx.session.id }) }) ?? bare;
         },
       });
       ctx.kernel.hook({ kind: "transform", point: "context.project", fn: (messages) => elideOldReads(elideOldLooks(messages, KEEP_LOOKS, KEEP_TEXTS, elideBatch(ctx.config)), KEEP_READS) });
