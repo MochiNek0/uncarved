@@ -401,8 +401,10 @@ export default definePlugin({
         ...(speech ? { speech } : {}),
         ...(off(ctx.config.labels) ? { labels: false } : {}),
         ...(off(ctx.config.ring) ? { ring: false } : {}),
-        // 后台模式：配置 background: true 时按编号的点击、打字、select 改调控件自己的接口
-        ...(ctx.config.background === true || ctx.config.background === "true" ? { background: true } : {}),
+        // 后台模式：按编号的点击、打字、select 改调控件自己的接口，不动用户的鼠标键盘。默认开（2026-12-23），配置 background: false 关
+        ...(off(ctx.config.background) ? {} : { background: true }),
+        // 会动键鼠的调用做完把鼠标放回原处（用户这期间没动过时）；配置 restoreMouse: false 不放
+        ...(off(ctx.config.restoreMouse) ? { restoreMouse: false } : {}),
       });
       ctx.kernel.tool(tool);
       active = tool;

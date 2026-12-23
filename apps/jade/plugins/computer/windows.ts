@@ -2096,6 +2096,8 @@ public static class JadeComputer {
     }
     // 交下一个任务时清掉双击 Esc 记下的停
     if (a[0] == "resume") { Interlocked.Exchange(ref escStop, 0); return "OK"; }
+    // 鼠标在哪：只读，不看急停
+    if (a[0] == "cursor") { POINT cp; if (!GetCursorPos(out cp)) return "ERR GetCursorPos failed"; return "OK " + cp.X + " " + cp.Y; }
     // 急停：双击过 Esc，或者鼠标在它所在显示器的左上角
     string stopped = Stopped();
     if (stopped != null) return stopped;
@@ -2112,6 +2114,9 @@ public static class JadeComputer {
       case "fill": return Fill(Encoding.UTF8.GetString(Convert.FromBase64String(a[1])).Replace("\r", ""));
       case "pick": return Pick(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), a[5], a[6] == "1", Encoding.UTF8.GetString(Convert.FromBase64String(a[7])));
       case "activate": return Activate(long.Parse(a[1]));
+      // 把鼠标还给用户：只在用户一直没动时由 tool.ts 发，不等用户停手；急停时上面已经返回了（左上角急停，挪开就解除了）。
+      // CursorTo（SetCursorPos）：钩子在之后 150 ms 里看到的移动不算用户的
+      case "warp": CursorTo(int.Parse(a[1]), int.Parse(a[2])); return "OK";
       case "click": {
         if (Own(RootAt(int.Parse(a[1]), int.Parse(a[2])))) return OWN_POINT;
         CursorTo(int.Parse(a[1]), int.Parse(a[2]));
@@ -2375,6 +2380,7 @@ export function windowsDriver(): Driver {
     idle: true,
     esc: true,
     uia: true,
+    cursor: true,
     async start() {
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "Invoke-Expression $env:JADE_COMPUTER_PS"], {
         stdio: ["pipe", "pipe", "pipe"],

@@ -356,6 +356,10 @@ bun scripts/bench-computer.ts [--tasks notepad,form] [--runs 3] [--mode yolo|aut
      - 验证：只能在 CI 上跑（`.github/workflows/computer-drivers.yml`，冒烟测试的 `userGuard`）。查 `idle` 的 `via`（macOS `eventtap`、X11 `xinput2`、GNOME `mutter`）；连着挪四次鼠标不等，`idle` 仍从挪之前算起，`seen` 说监听收到了这几次；X11 上另一个进程用 XTest 挪鼠标，监听收到了、不算用户的。CI 上没有真的键鼠，等和拒绝靠只给测试用的 `JADE_COMPUTER_TEST_BUSY_MS`（辅助进程第一次看用户动没动之后这么多毫秒里当用户一直在动）：1.5 s 时 `move` 等过才做，60 s 时 5 s 后拒绝，错误就是 `USER_BUSY`。Python 的等待逻辑另在单元测试里配假时钟跑过（等、拒绝、急停、`idle` 的回复）。
    - 真机验证（用户动鼠标，脚本只挪鼠标）：钩子装上（键盘、鼠标都有）；用户动的时候 idle 2–3 ms；jade 自己挪两次都不等，之后 idle 4.2 s（自己的移动不算）；用户先动约 2 s 再停，jade 等了 1.1 s 才挪；一直动，5039 ms 后拒绝。没跑评测：评测时没人碰电脑，每步只多一次判断。
    - 代价：辅助进程活着的时候（jade 开着 computer），全机的键鼠事件都经过这个钩子，回调只记一个时间。没做 deepseek-harness 的另一半：用户动过 jade 刚用过的窗口时，下一次请求提醒"重新看一遍"。
+   - **后台模式默认打开、归还鼠标**（2026-12-23）：用户觉得 computer use 老占着键鼠。按 `ds-fast2` 的日志数子会话动键鼠的步骤：按编号点击 47%、往空输入框打字 18%、网页下拉框 1%（这三类后台模式能做），按键 22%、按坐标点、拖、滚、悬停 12%（只能真键鼠）。
+     - 后台模式（5.7 第 3 项）改成默认开，配置 `background: false` 关。
+     - 归还鼠标（`tool.ts` 的 `withMouseBack`，配置 `restoreMouse: false` 关）：一次会动键鼠的调用（`actions`、`code`、不是只看的那一步）开始时记下鼠标的位置（驱动新加的 `cursor`），做完鼠标被挪了、用户的空闲时间比这次调用还长（这期间没碰过键鼠）、最后一步不是悬停（悬停打开的菜单挪开就没了）时，用 `warp`（`SetCursorPos`，钩子当成 jade 自己的移动）放回去。急停时不放（左上角急停，挪开就解除了）。前台窗口不还：下一次按编号点的时候目标窗口不在前台，真键鼠的步骤会落到用户的窗口上。只有 Windows 的辅助进程有 `cursor`、`warp`，macOS、Linux 没有时不还。
+     - 评测（`ds-bg-default`，和 `ds-fast2` 比，加上 catch 共 12 个任务各 3 次）：36/36（之前 32/33）。161 步经 UI Automation 做（invoke 126、set 20、focus 12、toggle 3），键鼠时间 -31%；用得上的任务变快：calculator -54%、chat -41%、notepad -32%；catch 反应延迟中位数 177–193 → 125–168 ms（invoke 不用挪鼠标）。不算 catch 每次运行 46.2 → 49.0 s（+6%），涨在 blind-chat（Pigeon 没有控件，用不上后台模式）、merge（只按方向键），是这两个任务的波动。
 
 ### 5.7 对照 Skydive：改造方案（2026-12-16）
 

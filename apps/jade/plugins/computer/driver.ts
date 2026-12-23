@@ -216,6 +216,13 @@ export interface Driver {
    * 键鼠动作之前驱动自己等用户停手（USER_QUIET_MS），这个只读、查问题用。三个平台的辅助进程都有
    */
   idle?(signal: AbortSignal): Promise<Idle>;
+  /** 鼠标现在在哪（屏幕的物理像素）。只读，不看急停 */
+  cursor?(signal: AbortSignal): Promise<{ x: number; y: number }>;
+  /**
+   * 把鼠标直接放到这一点（不是一次鼠标移动，程序收不到移动的过程），用来把鼠标还给用户。急停时不做（左上角急停：挪开就解除了），
+   * 不等用户停手：只在用户一直没动的时候调用
+   */
+  warp?(x: number, y: number, signal: AbortSignal): Promise<void>;
   /** notches > 0 往下滚 */
   scroll(x: number, y: number, notches: number, signal: AbortSignal): Promise<void>;
   /**
@@ -474,6 +481,8 @@ export interface HelperOptions {
   esc?: boolean;
   /** 辅助进程认得 press、fill、pick 命令（后台模式） */
   uia?: boolean;
+  /** 辅助进程认得 cursor、warp 命令（把鼠标还给用户） */
+  cursor?: boolean;
 }
 
 const COMMAND_MS = 15_000;
@@ -649,6 +658,17 @@ export function helperDriver(opts: HelperOptions): Driver {
       ? {
           async idle(signal: AbortSignal) {
             return parseIdle(await run("idle", signal));
+          },
+        }
+      : {}),
+    ...(opts.cursor
+      ? {
+          async cursor(signal: AbortSignal) {
+            const [, x, y] = (await run("cursor", signal)).split(" ");
+            return { x: +x!, y: +y! };
+          },
+          async warp(x: number, y: number, signal: AbortSignal) {
+            await run(`warp ${Math.round(x)} ${Math.round(y)}`, signal);
           },
         }
       : {}),

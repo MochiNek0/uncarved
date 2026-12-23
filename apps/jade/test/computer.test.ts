@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, sameRect, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, REPEAT_LIMIT, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
+import { blind, endsHovering, movesInput, sameRect, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, REPEAT_LIMIT, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
 import { ESC_TWICE_MS, StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
 import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
 import { CSHARP, virtualKey, windowsDriver } from "../plugins/computer/windows.ts";
@@ -855,6 +855,65 @@ describe("computer tool", () => {
     const { calls, run } = setup({ available: false });
     expect((await run({ action: "screenshot" })).isError).toBe(true);
     expect(calls).toEqual([]);
+  });
+});
+
+describe("mouse back", () => {
+  /** 假驱动加上鼠标位置：点击、悬停挪鼠标，idle 报 userIdle 毫秒（用户多久没动） */
+  function mouse(userIdle: number, extra: Opts = {}) {
+    const { calls, driver } = fakeDriver({ elements: FORM, ...extra });
+    let at = { x: 7, y: 9 };
+    const d: Driver = {
+      ...driver,
+      async click(x, y, ...rest) {
+        at = { x, y };
+        return driver.click(x, y, ...rest);
+      },
+      async move(x, y, signal) {
+        at = { x, y };
+        return driver.move(x, y, signal);
+      },
+      async cursor() {
+        return at;
+      },
+      async warp(x, y) {
+        calls.push(`warp ${x} ${y}`);
+        at = { x, y };
+      },
+      async idle() {
+        return { ms: userIdle, hooked: 3, error: 0 };
+      },
+    };
+    const tool = computerTool({ driver: () => d });
+    const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never);
+    return { calls, run, at: () => at };
+  }
+
+  test("after clicking, the pointer goes back to where the user left it, if the user did not touch anything meanwhile", async () => {
+    const m = mouse(60_000);
+    await m.run({ action: "screenshot" });
+    await m.run({ action: "click", element: 3 });
+    expect(m.calls).toContain("warp 7 9");
+    expect(m.at()).toEqual({ x: 7, y: 9 });
+  });
+
+  test("not when the user moved the mouse or typed during the call, after a hover, or for a look", async () => {
+    const busy = mouse(0);
+    await busy.run({ action: "screenshot" });
+    await busy.run({ action: "click", element: 3 });
+    expect(busy.calls.some((c) => c.startsWith("warp"))).toBe(false);
+    const hover = mouse(60_000);
+    await hover.run({ action: "screenshot" });
+    await hover.run({ actions: [{ action: "click", element: 3 }, { action: "move", element: 1 }] });
+    expect(hover.calls.some((c) => c.startsWith("warp"))).toBe(false);
+    const look = mouse(60_000);
+    await look.run({ action: "screenshot" });
+    expect(look.calls.some((c) => c.startsWith("warp"))).toBe(false);
+    expect(movesInput({ action: "zoom", x: 1, y: 1 })).toBe(false);
+    expect(movesInput({ actions: [{ action: "wait", ms: 10 }] })).toBe(false);
+    expect(movesInput({ action: "actions", steps: [{ action: "key", keys: "enter" }] })).toBe(true);
+    expect(movesInput({ code: "await look()" })).toBe(true);
+    expect(endsHovering({ steps: [{ action: "move", x: 1, y: 1 }] })).toBe(true);
   });
 });
 

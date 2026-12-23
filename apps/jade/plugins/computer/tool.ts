@@ -271,10 +271,15 @@ export interface ComputerOptions {
   /** 在点击之后的截图上画红圈，标出点在了哪里（驱动有 marks 时）；默认画 */
   ring?: boolean;
   /**
-   * 后台模式（配置 background: true）：按编号的点击、空输入框里打字、select 改调控件自己的接口（驱动的 press、fill、pick），
-   * 不挪真鼠标、不等用户停手；没有合适接口的照旧真键鼠。默认关
+   * 后台模式（index.ts 默认开，配置 background: false 关）：按编号的点击、空输入框里打字、select 改调控件自己的接口（驱动的 press、fill、pick），
+   * 不挪真鼠标、不等用户停手；没有合适接口的照旧真键鼠。这里不给时是关的
    */
   background?: boolean;
+  /**
+   * 把鼠标还给用户（驱动有 cursor、warp 时）：一次会动键鼠的调用做完，鼠标被挪了、这期间用户没碰过键鼠、最后一步不是悬停（move）时，
+   * 放回调用开始时的位置。默认还；false 不还（index.ts 的配置 restoreMouse: false）
+   */
+  restoreMouse?: boolean;
   /**
    * watch 时听声音（index.ts 用 speech.ts）：ready 为 true 时同时录电脑正在放的声音，录完交给 transcribe 转成文字；
    * 为 false（还没下载转写程序）时不录，报告里告诉模型用户可以用 /computer speech 装上。没有时不提声音
@@ -2584,10 +2589,66 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     clock = new Clock();
     timing = undefined;
     try {
-      return await run(raw, ctx);
+      return await (opts.restoreMouse !== false && movesInput(raw) ? withMouseBack(ctx.signal, endsHovering(raw), () => run(raw, ctx)) : run(raw, ctx));
     } finally {
       timing = clock.done();
     }
   };
+
+  /**
+   * 做 fn，做完把鼠标放回开始时的位置：鼠标被挪了、这期间用户一直没动键鼠（idle 比这次调用长）、最后一步不是悬停时。
+   * 用户动过就不碰：他在用电脑，鼠标该在他放的地方。读不到位置、急停、出错都只是不还。
+   * 不在计时里：cursor、idle 各约 0.2 ms
+   */
+  async function withMouseBack(signal: AbortSignal, hovering: boolean, fn: () => Promise<ToolResult>): Promise<ToolResult> {
+    let d: Driver;
+    try {
+      d = driverOf();
+    } catch {
+      return fn();
+    }
+    if (hovering || !d.cursor || !d.warp || !d.idle) return fn();
+    let home: { x: number; y: number };
+    try {
+      home = await d.cursor(signal);
+    } catch {
+      return fn();
+    }
+    const started = Date.now();
+    try {
+      return await fn();
+    } finally {
+      if (!signal.aborted) {
+        try {
+          const now = await d.cursor(signal);
+          if (now.x !== home.x || now.y !== home.y) {
+            const idle = await d.idle(signal);
+            if (idle.ms >= 0 && idle.ms > Date.now() - started) await d.warp(home.x, home.y, signal);
+          }
+        } catch {}
+      }
+    }
+  }
   return tool;
+}
+
+/** 只看、只读的动作：不动键鼠 */
+const LOOK_ONLY = new Set(["screenshot", "read", "zoom", "watch", "windows", "wait"]);
+
+/** 这次调用会不会动键鼠：一段脚本、一串动作，或者不是只看的那一步 */
+export function movesInput(raw: unknown): boolean {
+  const i = (raw ?? {}) as { code?: unknown; actions?: unknown; steps?: unknown; action?: unknown };
+  if (i.code !== undefined) return true;
+  const list = Array.isArray(i.actions) ? i.actions : Array.isArray(i.steps) ? i.steps : undefined;
+  if (list) return list.some((s) => !LOOK_ONLY.has((s as { action?: string } | null)?.action ?? ""));
+  return typeof i.action === "string" && !LOOK_ONLY.has(i.action);
+}
+
+/** 最后一步是悬停（move）：悬停打开的菜单、提示，鼠标一挪开就没了，这时不还鼠标 */
+export function endsHovering(raw: unknown): boolean {
+  const i = (raw ?? {}) as { code?: unknown; actions?: unknown; steps?: unknown; action?: unknown };
+  if (i.code !== undefined) return false;
+  const list = Array.isArray(i.actions) ? i.actions : Array.isArray(i.steps) ? i.steps : undefined;
+  const last = (list ? list.at(-1) : i) as { action?: string } | undefined;
+  return last?.action === "move";
 }
