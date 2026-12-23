@@ -136,6 +136,10 @@ describe.skipIf(!exe)("jade's tab in the user's browser, through the extension",
     const src = readFileSync(bg, "utf8");
     expect(src).toContain(`127.0.0.1:${BRIDGE_PORT}/`);
     writeFileSync(bg, src.replace(`127.0.0.1:${BRIDGE_PORT}/`, `127.0.0.1:${freePort}/`).replace("async function handle(cmd, args) {", '$&\n  if (cmd === "test.tabs") return chrome.tabs.query({});\n  if (cmd === "test.new") return chrome.tabs.create({ url: "about:blank", active: false });'));
+    // 测试要看标签栏上的图标（favIconUrl），jade 自己用不着这个权限
+    const mf = path.join(ext, "manifest.json");
+    const manifest = JSON.parse(readFileSync(mf, "utf8")) as { permissions: string[] };
+    writeFileSync(mf, JSON.stringify({ ...manifest, permissions: [...manifest.permissions, "tabs"] }));
     bridge = startBridge({ key, port: freePort });
     chrome = spawn(
       exe!,
@@ -183,7 +187,8 @@ describe.skipIf(!exe)("jade's tab in the user's browser, through the extension",
     chrome?.kill();
     await site?.close();
     await new Promise((r) => setTimeout(r, 1000));
-    rmSync(dir, { recursive: true, force: true });
+    // Edge 退出得慢时文件还占着
+    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   });
 
   test("the extension is new enough, and the window list says jade's browser is a tab in the user's browser", async () => {
@@ -249,6 +254,20 @@ describe.skipIf(!exe)("jade's tab in the user's browser, through the extension",
     expect(site.all("chat")).toEqual([{ to: "Mei Chen", text: "下午三点" }]);
     // 桌面驱动只被问过急停
     expect(calls.filter((c) => c !== "check")).toEqual([]);
+  });
+
+  test("an older extension reloads itself once jade has put newer files in its folder", async () => {
+    // 只换脚本、不动 manifest：jade 要看脚本自己报的 code。用户那里 manifest 早就是新的，跑的还是缓存着的旧脚本，只看 version 就漏了
+    const file = path.join(dir, "extension", "background.js");
+    const js = readFileSync(file, "utf8");
+    const { version } = JSON.parse(readFileSync(path.join(dir, "extension", "manifest.json"), "utf8")) as { version: string };
+    expect(js).toContain(`const CODE = "${version}";`);
+    writeFileSync(file, js.replace(`const CODE = "${version}";`, 'const CODE = "99.0.0";'));
+    const next = new ChromeTab(() => bridge, "99.0.0");
+    const w = jadeBrowserDriver(base, { jade: spare, chrome: next });
+    expect(await w.open(site.url("/form"), signal)).toContain("jade's tab in the user's browser");
+    expect(bridge.conns().map((c) => c.hello?.code)).toEqual(["99.0.0"]);
+    expect(await next.evaluate<string>("location.pathname")).toBe("/form");
   });
 
   test("a pop-up that closes itself (signing in, paying): jade goes back to the page that opened it", async () => {
@@ -333,5 +352,66 @@ describe.skipIf(!exe)("jade's tab in the user's browser, through the extension",
     d.rest!();
     await new Promise((r) => setTimeout(r, 300));
     expect(await tab.evaluate<boolean>("!!document.getElementById('__jade_overlay')")).toBe(false);
+  });
+
+  test("the tab strip shows which tab jade is using: its icon is jade's until jade is done, moves on or goes away", async () => {
+    const png = (n: number) => `data:image/png;base64,${readFileSync(fileURLToPath(new URL(`../plugins/computer/extension/icons/icon${n}.png`, import.meta.url))).toString("base64")}`;
+    const icons = async () => {
+      await new Promise((r) => setTimeout(r, 1200));
+      const all = await bridge.conns()[0]!.request<{ url: string; favIconUrl?: string }[]>("test.tabs", {}, signal);
+      return Object.fromEntries(all.map((t) => [t.url.startsWith("http") ? new URL(t.url).pathname + new URL(t.url).hash : t.url, t.favIconUrl === png(32) ? "jade" : [png(128), png(48)].includes(t.favIconUrl ?? "") ? "own" : t.favIconUrl?.startsWith("data:image/svg") ? "plain" : (t.favIconUrl ?? "")]));
+    };
+    // 前面的测试留下了同网址的标签页：用 #strip 分开
+    await d.open(site.url("/scroll"), signal);
+    await d.open(site.url("/form") + "#strip", signal);
+    await tab.evaluate(`document.head.insertAdjacentHTML("beforeend", '<link rel="shortcut icon" href="${png(128)}">')`);
+    await new Promise((r) => setTimeout(r, 300));
+    const before = await tab.changes();
+    d.status!("click");
+    expect((await icons())["/form#strip"]).toBe("jade");
+    // 页面中途换图标：下一步又是 jade 的
+    await tab.evaluate(`document.head.insertAdjacentHTML("beforeend", '<link rel="icon" href="${png(48)}">')`);
+    d.status!("type");
+    expect((await icons())["/form#strip"]).toBe("jade");
+    expect((await tab.changes()).key).toBe(before.key);
+    d.rest!();
+    expect((await icons())["/form#strip"]).toBe("own");
+    expect(await tab.evaluate<string[]>("[...document.querySelectorAll('link')].filter((l) => /icon/.test(l.rel) || l.id || l.dataset.jadeRel).map((l) => l.outerHTML)")).toEqual([`<link rel="shortcut icon" href="${png(128)}">`, `<link rel="icon" href="${png(48)}">`]);
+
+    // 页面没写图标、网站也没有 /favicon.ico 的：是普通的地球，不会一直留着 jade 的。跟着链接去了新标签页：标识跟过去，原来的去掉
+    await d.open(site.url("/chat") + "#strip", signal);
+    await tab.evaluate(`document.body.insertAdjacentHTML("afterbegin", '<a href="/scroll#strip" target="_blank" style="position:fixed;top:0;left:0;z-index:9">More</a>')`);
+    d.status!("click");
+    expect((await icons())["/chat#strip"]).toBe("jade");
+    await d.click(...center(await find("hyperlink", "More")), "left", 1, signal);
+    await new Promise((r) => setTimeout(r, 800));
+    await d.screenshot(1280, signal, 80);
+    d.status!("look");
+    const now = await icons();
+    expect(now["/scroll#strip"]).toBe("jade");
+    expect(now["/chat#strip"]).toBe("plain");
+
+    // jade 突然没了（被强行关掉）：扩展自己去掉
+    const port = freePort, keyNow = readFileSync(path.join(dir, "extension", "key.txt"), "utf8");
+    bridge.close();
+    await new Promise((r) => setTimeout(r, 1500));
+    bridge = startBridge({ key: keyNow, port });
+    for (let i = 0; i < 400 && !bridge.conns().some((c) => c.hello); i++) await new Promise((r) => setTimeout(r, 100));
+    expect((await icons())["/scroll#strip"]).toBe("plain");
+
+    // 内容策略不许 data: 图片的网站换不了图标：标题前面写上，模型读到的还是原来的标题
+    await d.open(site.url("/form") + "#csp", signal);
+    await tab.evaluate(`document.head.insertAdjacentHTML("beforeend", '<meta http-equiv="Content-Security-Policy" content="img-src https:">')`);
+    d.rest!();
+    await new Promise((r) => setTimeout(r, 1200));
+    const title = await tab.evaluate<string>("document.title");
+    d.status!("look");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(await tab.evaluate<string>("document.title")).toBe(`🟢 jade · ${title}`);
+    expect(await d.title(signal)).toBe(`${title} - jade browser`);
+    expect(JSON.stringify([await d.elements(200, signal), await d.page!(20000, signal)])).not.toContain("jade ·");
+    d.rest!();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(await tab.evaluate<string>("document.title")).toBe(title);
   });
 });

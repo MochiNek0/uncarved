@@ -483,7 +483,7 @@ globalThis.__jade = (() => {
    * 网页里正在放的视频：看得见的 <video> 里最大的那个（正在放的优先），它的位置（视口的 CSS 像素）、播到哪里，
    * 此刻的字幕（<track> 里正在显示的、视频上面类名像字幕的元素）和弹幕。没有看得见的视频时 video 是 null
    */
-  function media() {
+  function videos() {
     const vw = innerWidth, vh = innerHeight;
     const vids = [];
     for (const v of document.querySelectorAll("video")) {
@@ -494,8 +494,59 @@ globalThis.__jade = (() => {
       if (st.visibility === "hidden" || st.display === "none" || Number(st.opacity) === 0) continue;
       vids.push({ v, r, area: (x2 - x1) * (y2 - y1), playing: !v.paused && !v.ended && v.readyState > 2 });
     }
+    return vids.sort((a, b) => Number(b.playing) - Number(a.playing) || b.area - a.area);
+  }
+
+  /** 离结尾这么近就停住（秒）：放完了很多网站会自动跳到下一个视频 */
+  const TAIL = 0.3;
+  /** 第一次看时已经自己放了不到这么久（秒）：从头看 */
+  const JUST_STARTED = 30;
+  /** 上次 watch 停住的视频：同一个元素、同一个来源就接着放 */
+  let held;
+  let guard;
+
+  /** 放（从 from 秒，或者接着上次的）、停 media 说的那个视频。读不到总长的（直播）返回 null */
+  async function playback({ play, from }) {
+    clearInterval(guard);
+    const v = (!play && held && held.v.isConnected ? held.v : videos()[0]?.v) || null;
+    if (!v || !Number.isFinite(v.duration) || !(v.duration > 0)) return null;
+    const now = () => ({ time: v.currentTime, duration: v.duration, rate: v.playbackRate });
+    if (!play) {
+      v.pause();
+      return now();
+    }
+    const same = held && held.v === v && held.src === v.currentSrc;
+    const to = from !== undefined ? from : same || v.currentTime >= JUST_STARTED ? v.currentTime : 0;
+    held = { v, src: v.currentSrc };
+    if (to >= v.duration - TAIL * 2) {
+      v.pause();
+      return { ...now(), time: v.duration };
+    }
+    if (Math.abs(v.currentTime - to) > 0.2) {
+      v.pause();
+      const sought = new Promise((r) => { v.addEventListener("seeked", r, { once: true }); setTimeout(r, 5000); });
+      v.currentTime = to;
+      await sought;
+    }
+    try {
+      await Promise.race([v.play(), new Promise((r) => setTimeout(r, 5000))]);
+    } catch {
+      // 网站不让自动放有声音的：静音再试
+      v.muted = true;
+      await v.play().catch(() => {});
+    }
+    const src = v.currentSrc;
+    guard = setInterval(() => {
+      if (v.currentSrc !== src || !v.isConnected) clearInterval(guard);
+      else if (v.duration - v.currentTime < TAIL) v.pause();
+    }, 40);
+    return { ...now(), time: to };
+  }
+
+  function media() {
+    const vw = innerWidth, vh = innerHeight;
+    const vids = videos();
     if (!vids.length) return { vw, vh, dpr: devicePixelRatio || 1, video: null };
-    vids.sort((a, b) => Number(b.playing) - Number(a.playing) || b.area - a.area);
     const { v, r } = vids[0];
     // 压在视频上、此刻看得见的：弹幕播放器把放完的弹幕留在元素池里藏起来，不能当成正在显示的
     const over = (el) => {
@@ -546,5 +597,5 @@ globalThis.__jade = (() => {
   const DANMAKU_CLASS = /danmaku|danmu|barrage|bullet-?(item|chat|comment)|(^|[-_\s])dm([-_\s]|$)|dm-?item/i;
   const MEDIA_TEXTS = 20;
 
-  return { snapshot, page, reveal, choose, probe, media };
+  return { snapshot, page, reveal, choose, probe, media, playback };
 })();

@@ -22,6 +22,7 @@ import type { Renderers } from "../renderers/types.ts";
 import type { SettingField, Settings } from "../settings/types.ts";
 import type { Bridge } from "./browser.ts";
 import type { Control, ComputerProgress } from "./delegate.ts";
+import { older as olderVersion } from "./version.ts";
 import { describeSteps, KEEP_READS, USE_COMPUTER } from "./describe.ts";
 import type { Driver } from "./driver.ts";
 import { currentPlatform } from "./platform.ts";
@@ -172,6 +173,15 @@ function prepareExtension(h: string): string {
   } catch {}
   return k;
 }
+/** jade 带的扩展的版本 */
+function shippedVersion(): string | undefined {
+  try {
+    return (JSON.parse(readFileSync(path.join(EXTENSION_SOURCE, "manifest.json"), "utf8")) as { version?: string }).version;
+  } catch {
+    return undefined;
+  }
+}
+
 const newDriver = (): Driver => {
   const d = driverFactory!();
   void startBrowser();
@@ -220,7 +230,7 @@ async function loadJadeBrowser(): Promise<void> {
   if (!exe) return;
   jadeModule = await import("./jade-browser.ts");
   jadeBrowser = new jadeModule.JadeBrowser({ exe, profile: jadeModule.browserProfile(home), headless: !browserWindow });
-  if (platform === "windows" && userChrome) chromeTab = new (await import("./chrome-tab.ts")).ChromeTab(() => bridge);
+  if (platform === "windows" && userChrome) chromeTab = new (await import("./chrome-tab.ts")).ChromeTab(() => bridge, shippedVersion());
 }
 
 /** /computer 里说浏览器扩展接上了没有 */
@@ -230,9 +240,9 @@ function browserStatus(): string {
   if (conns.length) {
     const agents = conns.map((c) => /(Edg|Chrome)\/[\d.]+/.exec(c.hello?.agent ?? "")?.[0] ?? "a browser").join(", ");
     const old = conns.some((c) => !(c.hello?.version && /^(0\.([3-9]|\d{2,})|[1-9])/.test(c.hello.version)) || c.hello?.cdp === false);
-    // 0.3–0.5：能用，但还是单独开窗口，也回答不了对话框
-    if (!old && conns.some((c) => !/^(0\.([6-9]|\d{2,})|[1-9])/.test(c.hello!.version!))) {
-      return `Browser extension: connected (${agents}), but an older version: reload it in chrome://extensions, so that web tasks open as a tab in your window instead of a new window, and dialogs on pages can be answered.\n`;
+    const shipped = shippedVersion();
+    if (!old && shipped && conns.some((c) => olderVersion(c.hello?.code, shipped))) {
+      return `Browser extension: connected (${agents}), an older version: jade updates it (to ${shipped}) when the next web task starts. If it stays old, reload it in chrome://extensions.\n`;
     }
     return old
       ? `Browser extension: connected (${agents}), but an older version: reload it in chrome://extensions (it asks for the debugger permission). Until then web tasks run in jade's own browser.\n`

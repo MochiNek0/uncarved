@@ -14,7 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
 import { loadMore, mediaOnScreen, toScreen, type DomMedia, type Snapshot } from "./browser.ts";
-import { StoppedError, type Driver, type Element, type Page, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
+import { StoppedError, type Driver, type Element, type Playback, type Page, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 
 /** 窗口列表里 jade 的浏览器的编号：真窗口的句柄都是正数 */
 export const JADE_BROWSER_ID = -7;
@@ -207,9 +207,12 @@ export const OVERLAY_ID = "__jade_overlay";
 /**
  * 用户的 Chrome 里 jade 的窗口上的指示（2026-12-23，用户说完全看不出扩展在干什么）：视口一圈细框表示 jade 在操作、一个移到要点的地方的圈、
  * 左下角一行字说在做什么（字是 ::after 的 content，不在 DOM 文字里，innerText、dom.js 都读不到）。pointer-events: none，不挡点击。
+ * 标签栏上看哪个标签页是 jade 在用的：图标换成 jade 的，去掉时换回来（不用标签组：Chrome 会把它存下来，扩展删不掉）。
+ * 颜色是吉祥物的玉色（plugins/tui/mascot.ts）：主色 #00a86b，白字的底用深一级的 #00744c，小字才看得清。
  * 截图前藏起来（veil），模型看到的是页面本身。__jadeOverlay({ text, x, y }) 更新，{ veil: true / false } 藏 / 显，{ clear: true } 去掉
  */
-const OVERLAY = `(() => {
+let overlayCache: string | undefined;
+const overlaySource = () => (overlayCache ??= `(() => {
   if (globalThis.__jadeOverlay) return;
   const ID = "${OVERLAY_ID}";
   const make = () => {
@@ -218,22 +221,61 @@ const OVERLAY = `(() => {
     o = document.createElement("div");
     o.id = ID;
     o.setAttribute("aria-hidden", "true");
-    o.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;border:3px solid rgba(61,90,254,.6);box-sizing:border-box;margin:0;padding:0;";
+    o.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;border:3px solid rgba(0,168,107,.7);box-sizing:border-box;margin:0;padding:0;";
     const st = document.createElement("style");
     st.textContent = "#" + ID + " .t::after{content:attr(data-text)}";
     const p = document.createElement("div");
     p.className = "p";
-    p.style.cssText = "position:fixed;left:0;top:0;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;border:3px solid #3d5afe;background:rgba(61,90,254,.22);box-shadow:0 0 0 4px rgba(255,255,255,.75);transition:transform .25s ease;display:none;box-sizing:border-box;";
+    p.style.cssText = "position:fixed;left:0;top:0;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;border:3px solid #00a86b;background:rgba(0,168,107,.22);box-shadow:0 0 0 4px rgba(255,255,255,.75);transition:transform .25s ease;display:none;box-sizing:border-box;";
     const t = document.createElement("div");
     t.className = "t";
-    t.style.cssText = "position:fixed;left:12px;bottom:12px;max-width:70%;padding:4px 12px;border-radius:999px;background:#3d5afe;color:#fff;font:600 12px/18px system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 2px 8px rgba(0,0,0,.25);";
+    t.style.cssText = "position:fixed;left:12px;bottom:12px;max-width:70%;padding:4px 12px;border-radius:999px;background:#00744c;color:#fff;font:600 12px/18px system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 2px 8px rgba(0,0,0,.25);";
     o.append(st, p, t);
     (document.documentElement || document).appendChild(o);
     return o;
   };
+  const MARK = "${ICON_ID}", KEPT = "data-jade-rel";
+  const JADE = "data:image/png;base64,${iconData()}", PLAIN = "${PLAIN_ICON}";
+  const NAME = "${TITLE_MARK}";
+  let back, blocked = false;
+  // 页面自己的图标改掉 rel，不然 Chrome 会按大小挑，不一定用 jade 的。每一步都看一遍：页面中途可能换图标
+  const mark = () => {
+    if (!document.head) return;
+    clearTimeout(back);
+    for (const l of document.querySelectorAll("link[rel~=icon]")) if (l.id !== MARK) { l.setAttribute(KEPT, l.getAttribute("rel")); l.setAttribute("rel", "jade-kept"); }
+    const had = document.getElementById(MARK);
+    if (had) { if (had.getAttribute("href") !== JADE) had.href = JADE; entitle(); return; }
+    const l = document.createElement("link");
+    l.id = MARK;
+    l.rel = "icon";
+    l.href = JADE;
+    document.head.append(l);
+    // 内容策略（CSP 的 img-src）不许 data: 图片的网站换不了图标：改在标题前面写。用一张图试，拦不拦和图标一样
+    const probe = new Image();
+    probe.onerror = () => { if (document.getElementById(MARK) === l && l.getAttribute("href") === JADE) { blocked = true; entitle(); } };
+    probe.src = JADE;
+  };
+  // 页面中途改标题（未读数）：每一步补上
+  const entitle = () => { if (blocked && !document.title.startsWith(NAME)) document.title = NAME + document.title; };
+  const unmark = () => {
+    blocked = false;
+    if (document.title.startsWith(NAME)) document.title = document.title.slice(NAME.length);
+    const mine = document.getElementById(MARK);
+    if (!mine) return;
+    // 页面原来的图标加载不出来（很多网站没有 /favicon.ico）时 Chrome 一直留着上一个：先换成普通的地球，再换回去
+    mine.href = PLAIN;
+    clearTimeout(back);
+    back = setTimeout(() => {
+      const kept = document.querySelectorAll("link[" + KEPT + "]");
+      // 页面没写图标时 Chrome 用的是 /favicon.ico。先删自己的再换回：Chrome 只在加图标时重新挑，删的时候不挑
+      if (kept.length) mine.remove(); else { mine.removeAttribute("id"); mine.href = "/favicon.ico"; }
+      for (const l of kept) { l.setAttribute("rel", l.getAttribute(KEPT)); l.removeAttribute(KEPT); }
+    }, 400);
+  };
   globalThis.__jadeOverlay = (a) => {
-    if (a.clear) { const o = document.getElementById(ID); if (o) o.remove(); return true; }
+    if (a.clear) { const o = document.getElementById(ID); if (o) o.remove(); unmark(); return true; }
     const o = make();
+    mark();
     if (a.veil !== undefined) {
       o.style.visibility = a.veil ? "hidden" : "visible";
       // 藏起来以后等画面重画（两帧；后台的窗口不跑 requestAnimationFrame，最多等 100 ms）再截图
@@ -247,7 +289,17 @@ const OVERLAY = `(() => {
     }
     return true;
   };
-})()`;
+})()`);
+
+/** jade 换上的标签页图标（<link>）的 id */
+const ICON_ID = "__jade_icon";
+/** 换不了图标的网站上，标签页标题前面加的；dom.js、title() 读标题时去掉 */
+const TITLE_MARK = "🟢 jade · ";
+/** 换回页面的图标之前先换上的：灰色的地球 */
+const PLAIN_ICON =
+  "data:image/svg+xml," +
+  encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#5f6368" stroke-width="1.3"><circle cx="8" cy="8" r="6.5"/><ellipse cx="8" cy="8" rx="3" ry="6.5"/><path d="M1.5 8h13"/></svg>');
+const iconData = () => readFileSync(fileURLToPath(new URL("./extension/icons/icon32.png", import.meta.url))).toString("base64");
 
 /**
  * 记页面的变化：DOM 改了（增删节点、属性、文字）、滚动、尺寸变了、在加载就算一次，记下次数和时刻。jade 据此等界面停下（CdpTab.changes），
@@ -258,7 +310,8 @@ const MUTATIONS = `(() => {
   const m = (globalThis.__jadeMut = { n: 0, t: performance.now() });
   const bump = () => { m.n++; m.t = performance.now(); };
   // jade 自己的指示层（OVERLAY）的变化不算：不然每动一下指针都像页面变了
-  const own = (n) => !!n && (n.id === "${OVERLAY_ID}" || !!(n.closest && n.closest("#${OVERLAY_ID}")) || !!(n.parentElement && n.parentElement.closest("#${OVERLAY_ID}")));
+  // 标签页的图标（jade 换上、换回，或者页面自己换）、标题也不算
+  const own = (n) => !!n && ((n.localName === "link" && /icon|jade-kept/.test(n.rel)) || n.localName === "title" || (n.parentElement && n.parentElement.localName === "title") || n.id === "${OVERLAY_ID}" || !!(n.closest && n.closest("#${OVERLAY_ID}")) || !!(n.parentElement && n.parentElement.closest("#${OVERLAY_ID}")));
   const seen = (list) => { for (const r of list) if (!own(r.target) && ![...r.addedNodes, ...r.removedNodes].every(own)) return bump(); if (list.some((r) => r.type !== "childList" && !own(r.target))) bump(); };
   const watch = () => new MutationObserver(seen).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
   if (document.documentElement) watch(); else document.addEventListener("DOMContentLoaded", watch, { once: true });
@@ -307,7 +360,7 @@ export abstract class CdpTab {
     // 以前的版本在用户的 Chrome 里也固定过：debugger 一直接着时它还在，清掉
     else await send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
     await send("Page.enable");
-    for (const source of [domSource(), MUTATIONS, ...(this.emulate ? [] : [OVERLAY])]) {
+    for (const source of [domSource(), MUTATIONS, ...(this.emulate ? [] : [overlaySource()])]) {
       await send("Page.addScriptToEvaluateOnNewDocument", { source });
       await send("Runtime.evaluate", { expression: source }).catch(() => undefined);
     }
@@ -357,9 +410,6 @@ export abstract class CdpTab {
     await this.evaluate(`globalThis.__jadeOverlay ? __jadeOverlay(${JSON.stringify(a)}) : false`).catch(() => undefined);
   }
 
-  /** 在浏览器的界面上（标签组的标题）说 jade 在做什么；没有这样的地方时什么都不做 */
-  async status(_text: string): Promise<void> {}
-
   /** 视口：CSS 像素的宽高和 devicePixelRatio（无头时固定的；用户的 Chrome 里是窗口现在的） */
   async viewport(): Promise<{ w: number; h: number; dpr: number }> {
     if (this.emulate) return { w: VIEW_W, h: VIEW_H, dpr: 1 };
@@ -396,23 +446,32 @@ export abstract class CdpTab {
     });
   }
 
-  async evaluate<T>(expression: string): Promise<T> {
+  /** 关掉当前标签页：下一次用时回到打开它的那个（没有就开新的）。页面可能先问要不要离开（对话框） */
+  async closePage(): Promise<void> {
+    void this.page("Page.close").catch(() => undefined);
+    const end = Date.now() + 3000;
+    while (this.isOpen && !this.dialog && Date.now() < end) await sleep(50);
+  }
+
+  /** gesture：当作用户的操作（开始放视频要） */
+  async evaluate<T>(expression: string, gesture = false): Promise<T> {
     const r = await this.page<{ result: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>("Runtime.evaluate", {
       expression,
       returnByValue: true,
       awaitPromise: true,
+      ...(gesture ? { userGesture: true } : {}),
     });
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description?.split("\n")[0] ?? r.exceptionDetails.text ?? "the page threw an error");
     return r.result.value as T;
   }
 
   /** 调页面里 dom.js 的一个函数；页面换了、脚本还没注入时先注入 */
-  async dom<T>(fn: string, args: object): Promise<T> {
+  async dom<T>(fn: string, args: object, gesture = false): Promise<T> {
     const call = `globalThis.__jade ? globalThis.__jade.${fn}(${JSON.stringify(args)}) : "__no_jade__"`;
-    let r = await this.evaluate<T | "__no_jade__">(call);
+    let r = await this.evaluate<T | "__no_jade__">(call, gesture);
     if (r === "__no_jade__") {
       await this.evaluate(domSource());
-      r = await this.evaluate<T | "__no_jade__">(call);
+      r = await this.evaluate<T | "__no_jade__">(call, gesture);
     }
     return r as T;
   }
@@ -425,8 +484,10 @@ export abstract class CdpTab {
       if (method === "Page.loadEventFired") loaded = true;
     });
     try {
-      const { errorText } = await this.page<{ errorText?: string }>("Page.navigate", { url });
+      const { errorText, loaderId } = await this.page<{ errorText?: string; loaderId?: string }>("Page.navigate", { url });
       if (errorText) return { loaded: false, error: errorText };
+      // 还是同一页，只是 # 后面变了：没有新的加载，load 不会再来
+      if (!loaderId && !this.dialog) return { loaded: true };
       const t0 = Date.now();
       while (!loaded && !this.dialog && Date.now() - t0 < LOAD_MS) await sleep(100, signal);
       return { loaded };
@@ -656,7 +717,8 @@ export function jadeBrowserDriver(
   base: Driver,
   tabs: {
     jade: JadeBrowser;
-    chrome?: { readonly available: boolean } & CdpTab;
+    /** update：连着的扩展旧了就让它换成 jade 带的版本 */
+    chrome?: { readonly available: boolean; update?(signal: AbortSignal): Promise<void> } & CdpTab;
     /** 扩展没连着时：把装了扩展的浏览器开起来、等它连上（index.ts 的 openUserChrome）；没有这样的浏览器时什么都不做 */
     launch?(signal: AbortSignal): Promise<void>;
   },
@@ -673,6 +735,7 @@ export function jadeBrowserDriver(
       await tabs.launch(signal);
       if (front !== undefined && base.activate && (await base.foreground(signal).catch(() => front)) !== front) await base.activate(front, signal).catch(() => undefined);
     }
+    if (tabs.chrome?.available) await tabs.chrome.update?.(signal);
     return pick();
   };
   let recent: { at: number; texts?: string[] } | undefined;
@@ -683,7 +746,7 @@ export function jadeBrowserDriver(
   /** 按着的键（keyDown 以后还没 keyUp）：修饰键的位 */
   let held = 0;
   const on = () => active === "browser";
-  /** 这一步在做什么（tool.ts 每一步之前给的 status）：指示层的那行字、标签组的标题 */
+  /** 这一步在做什么（tool.ts 每一步之前给的 status）：指示层的那行字 */
   let doing = "";
   /** 动网页之前查一次急停（桌面驱动的 check：双击 Esc、鼠标在左上角），在用户看得见的窗口里把指示移到要动的地方 */
   const guard = async (signal: AbortSignal, at?: { x: number; y: number }) => {
@@ -712,7 +775,7 @@ export function jadeBrowserDriver(
       return { key: `navigating ${++navs}`, quietMs: 0 };
     }
   };
-  const title = async () => (t().dialog ? "a dialog is open" : ((await t().evaluate<string>("document.title")) ?? ""));
+  const title = async () => (t().dialog ? "a dialog is open" : ((await t().evaluate<string>("document.title")) ?? "").replace(TITLE_MARK, ""));
   const viewport = async () => {
     try {
       return (view = await t().viewport());
@@ -841,7 +904,8 @@ export function jadeBrowserDriver(
       // 网页 document 本身：网址、标题、滚到了哪里（同 UI Automation 里的网页 document）
       const info = await t().evaluate<{ title: string; url: string; percent: number; view: number }>(
         "(() => { const s = document.scrollingElement || document.documentElement; const range = s.scrollHeight - s.clientHeight; " +
-          "return { title: document.title, url: location.href, percent: range > 0 ? (s.scrollTop / range) * 100 : 0, view: Math.min(100, (s.clientHeight / Math.max(1, s.scrollHeight)) * 100) }; })()",
+          `return { title: document.title.replace(${JSON.stringify(TITLE_MARK)}, ""),` +
+          " url: location.href, percent: range > 0 ? (s.scrollTop / range) * 100 : 0, view: Math.min(100, (s.clientHeight / Math.max(1, s.scrollHeight)) * 100) }; })()",
       );
       const v = await t().viewport();
       const doc: Element = { role: "document", name: info.title, value: info.url, x: 0, y: 0, width: v.w, height: v.h, scroll: { percent: info.percent, view: info.view } };
@@ -993,6 +1057,7 @@ export function jadeBrowserDriver(
         throw new DialogOpen(x0);
       }
       await guard(signal);
+      if (await browserKey(keys)) return;
       const mods = keys.filter((k) => MODIFIERS[k]);
       const main = keys.filter((k) => !MODIFIERS[k]);
       let bits = held;
@@ -1096,19 +1161,23 @@ export function jadeBrowserDriver(
         return undefined;
       }
     },
+    async playback(a, signal) {
+      if (!on()) return undefined;
+      // 暂停总是做：急停时更该停
+      if (a.play) await guard(signal);
+      return (await t().dom<Playback | null>("playback", a, true)) ?? undefined;
+    },
     status(text) {
-      // tool.ts 每一步之前给：标签组的标题、指示层的那行字。只是给用户看的，出错不管
+      // tool.ts 每一步之前给：指示层的那行字。只是给用户看的，出错不管
       doing = text;
       if (!on()) return;
-      void t().status(text).catch(() => undefined);
       void t().overlay({ text }).catch(() => undefined);
     },
     rest() {
-      // use_computer 做完了：去掉指示、标签组的标题回到 "jade"
+      // use_computer 做完了：去掉指示
       doing = "";
       if (!cur?.isOpen) return;
       void cur.overlay({ clear: true }).catch(() => undefined);
-      void cur.status("").catch(() => undefined);
       void cur.rest().catch(() => undefined);
     },
     async windows(signal) {
@@ -1146,6 +1215,30 @@ export function jadeBrowserDriver(
   // 浏览器自己做得了的（baseline、keyDown、读整页、下拉框……）留着，桌面没有时在桌面模式下报错或给空的结果
   for (const k of ["labels", "ocr", "press", "fill", "pick", "at", "zoom", "frames"] as const) {
     if (!(k in base)) delete (d as Partial<Driver>)[k];
+  }
+
+  /**
+   * 浏览器自己的快捷键：发给网页的按键到不了浏览器的界面，按了没反应（模型误点广告后 alt+left、ctrl+w 都没用，绕了好几步）。
+   * 后退、前进、刷新、关标签页在这里做；返回 false 的照常发给网页
+   */
+  async function browserKey(keys: readonly string[]): Promise<boolean> {
+    const combo = [...keys].sort().join("+");
+    if (combo === "alt+left" || combo === "alt+right") {
+      const back = combo === "alt+left";
+      const went = await t().evaluate<boolean>(back ? "navigation.canGoBack && (setTimeout(() => history.back()), true)" : "navigation.canGoForward && (setTimeout(() => history.forward()), true)");
+      if (!went) throw new Error(back ? "there is no earlier page in this tab: if it was opened by another page, ctrl+w closes it and goes back to that page" : "there is no later page in this tab");
+      return true;
+    }
+    if (combo === "f5" || combo === "ctrl+r") {
+      await t().evaluate("void setTimeout(() => location.reload())");
+      return true;
+    }
+    if (combo === "ctrl+w") {
+      await t().closePage();
+      return true;
+    }
+    if (["ctrl+t", "ctrl+l", "alt+d", "ctrl+n"].includes(combo)) throw new Error("there is no address bar here: use action open with url to go to a page");
+    return false;
   }
 
   async function keyEvent(type: string, def: KeyDef, modifiers: number): Promise<void> {

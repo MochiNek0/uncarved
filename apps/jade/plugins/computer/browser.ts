@@ -38,8 +38,8 @@ const MAX_PENDING = 8;
 
 /** 一条连接（一个装了扩展的浏览器个人资料） */
 export interface Conn {
-  /** 扩展连上时报的：版本、浏览器的 userAgent */
-  hello?: { version?: string; agent?: string; cdp?: boolean };
+  /** 扩展连上时报的：manifest 的版本、脚本自己的版本（0.7.1 起；没有就是旧脚本，哪怕 version 是新的）、浏览器的 userAgent */
+  hello?: { version?: string; code?: string; agent?: string; cdp?: boolean };
   request<T>(cmd: string, args: object, signal: AbortSignal, ms?: number): Promise<T>;
   /** 扩展推过来的事件（0.3 起：jade 的标签页上的 CDP 事件，chrome-tab.ts）；返回取消函数 */
   onEvent(fn: (e: { name: string; data: Record<string, unknown> }) => void): () => void;

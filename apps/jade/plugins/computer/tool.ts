@@ -17,7 +17,7 @@ import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Block, Message, Tool, ToolResult } from "uncarved";
-import { StoppedError, stoppedText, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
+import { StoppedError, stoppedText, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Playback, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 import { HINTS, type Platform } from "./platform.ts";
 import { KEEP_READS, realtimeOf } from "./describe.ts";
 export { KEEP_READS, realtimeOf };
@@ -328,6 +328,8 @@ interface Input extends Step {
   height?: number;
   /** zoom：一次看几块，每块同 element / x、y、width、height */
   regions?: ZoomRegion[];
+  /** watch：从视频的第几秒看起 */
+  from?: number;
   /** watch：看几秒 */
   seconds?: number;
 }
@@ -1054,6 +1056,34 @@ export function clock(t: number, frac = false): string {
   return `${neg}${h ? `${h}:${String(m).padStart(2, "0")}` : m}:${ss}`;
 }
 
+/** computerTool 里 clock 是计时器，那里用这个名字 */
+const videoTime = (seconds: number): string => clock(seconds);
+
+/** 离结尾这么近就算看完了（秒） */
+const WATCH_END = 1;
+
+/** 把 [a, b] 并进看过的各段（按先后排好、不重叠；隔不到 1.5 秒的连起来）。导出给测试 */
+export function addSeen(seen: readonly (readonly [number, number])[], a: number, b: number): [number, number][] {
+  const out: [number, number][] = [];
+  for (const [x, y] of [...seen, [a, b] as const].sort((p, q) => p[0] - q[0])) {
+    const z = out.at(-1);
+    if (z && x <= z[1] + 1.5) z[1] = Math.max(z[1], y);
+    else out.push([x, y]);
+  }
+  return out;
+}
+
+/** 还没看过的各段；不到 2 秒的不算 */
+export function unseen(seen: readonly (readonly [number, number])[], duration: number): [number, number][] {
+  const out: [number, number][] = [];
+  let at = 0;
+  for (const [x, y] of [...seen, [duration, duration] as const]) {
+    if (x - at >= 2) out.push([at, x]);
+    at = Math.max(at, y);
+  }
+  return out;
+}
+
 /**
  * watch 交给模型的说明：看的是什么、几张、视频从哪里播到哪里、每张是视频的第几秒、期间出现的字幕和弹幕。
  * samples：截图期间读到的视频状态，at 是离开始的毫秒数（没有视频时是空的）。导出给测试
@@ -1065,6 +1095,8 @@ export function watchReport(
   every: number,
   samples: readonly { at: number; m: Media }[],
   sound?: { speech: readonly Speech[]; music?: boolean; source?: string; dropped?: number } | { note: string },
+  /** jade 自己放、停的视频（驱动的 playback）：停在哪里、总长、到现在看过的各段 */
+  played?: { to: number; duration: number; seen: readonly (readonly [number, number])[] },
 ): string {
   const n = sheet.times.length;
   const lines = [
@@ -1103,8 +1135,19 @@ export function watchReport(
       : samples.some((x) => x.m.paused)
         ? "it was paused part of the time"
         : "playing";
+  const done = !!played && played.to >= played.duration - WATCH_END;
   const speed = a.rate !== 1 ? `, at ${a.rate}x` : "";
-  lines.push(`Video: ${clock(a.time)} → ${clock(z.time)}${total ? ` ${total}` : ""}, ${state}${speed}${a.muted ? ", muted" : ""}.`);
+  lines.push(`Video: ${clock(a.time)} → ${clock(z.time)}${total ? ` ${total}` : ""}, ${done ? "it reached the end" : state}${speed}${a.muted ? ", muted" : ""}.`);
+  if (played) {
+    const seen = played.seen.map(([x, y]) => `${clock(x)}–${clock(y)}`).join(", ");
+    const gaps = unseen(played.seen, played.duration).map(([x, y]) => `${clock(x)}–${clock(y)}`);
+    lines.push(
+      (done
+        ? "That is the end of the video. It is paused there, so the page does not go on to the next one. "
+        : `The video is paused at ${clock(played.to)} and waits for you; the next watch goes on from there, so nothing is missed in between. `) +
+        `Watched so far: ${seen}${gaps.length ? `; not yet: ${gaps.join(", ")}` : ", which is all of it: do not watch it again, report what you saw"}.`,
+    );
+  }
   if (!a.live) {
     const at = sheet.times.map((ms, i) => `${i + 1} ${clock(timeAt(ms), true)}`);
     lines.push(`Video time of each picture: ${at.join(", ")}.`);
@@ -1152,7 +1195,7 @@ export function explainSteps(input: unknown, view: Look | undefined, wins?: read
           : `element [${i.element}]`
         : `the video playing in the page (in jade's browser), or else the active window${view?.title ? ` ${JSON.stringify(view.title.slice(0, 80))}` : ""}`;
     const ears = hearing ? " It also records the sound of the program in front meanwhile (all the computer's sound if that is not possible) and turns it into text on this computer; only the text is sent." : "";
-    return `Watch ${what} for ${secs} s: take a picture of it about every second and send them to the model provider.${ears} Nothing is clicked or typed.`;
+    return `Watch ${what} for ${secs} s: take a picture of it about every second and send them to the model provider. A video in jade's browser is played for that long and then paused.${ears} Nothing is clicked or typed.`;
   }
   if (i.action === "read") {
     const where = view?.title ? ` in the window ${JSON.stringify(view.title.slice(0, 80))}` : " in the active window";
@@ -2018,10 +2061,14 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
    * 看一段：每秒左右现截一次视频（网页里正在放的那个；给了 element 时是它；都没有时是前台窗口），拼成一张故事板交回，
    * 同时每隔 WATCH_POLL_MS 读一次视频的进度、字幕和弹幕。不点、不按，不改 last
    */
+  /** 每个视频（网页标题加总长）看过的各段 */
+  const seenParts = new Map<string, [number, number][]>();
+
   async function watchIt(input: Input, signal: AbortSignal): Promise<ToolResult> {
     const d = driverOf();
     if (!d.frames) return { content: "watch is not available here", isError: true };
-    const secs = input.seconds ?? WATCH_SECONDS;
+    let secs = input.seconds ?? WATCH_SECONDS;
+    if (input.from !== undefined && !(typeof input.from === "number" && input.from >= 0)) return { content: "watch from must be a time in the video in seconds, 0 or more", isError: true };
     if (typeof secs !== "number" || !(secs >= 1 && secs <= WATCH_MAX_SECONDS)) return { content: `watch seconds must be a number from 1 to ${WATCH_MAX_SECONDS}`, isError: true };
     if (input.x !== undefined || input.y !== undefined) return { content: "watch takes element (or nothing, for the video in the page), not x and y", isError: true };
     const view = tracking ? seen : last;
@@ -2037,8 +2084,24 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       region = { x: e.x, y: e.y, width: e.width, height: e.height };
       what = `[${input.element}] ${named(e)}`;
     }
+    /** 视频是 jade 放起来的：做完（出错、取消也是）停住它 */
+    let playing = false;
     try {
-      const first = d.media ? await d.media(signal) : undefined;
+      let first = d.media ? await d.media(signal) : undefined;
+      // jade 的浏览器里：从该看的地方放起来，看完这一段停住。模型想下一步的几秒里视频不往前跑，放完也不会跳到下一个视频
+      let start: Playback | undefined;
+      const about = (r: Rect, m: Media) => m.x + m.width / 2 >= r.x && m.x + m.width / 2 < r.x + r.width && m.y + m.height / 2 >= r.y && m.y + m.height / 2 < r.y + r.height;
+      if (first && d.playback && (!region || about(region, first))) {
+        playing = true;
+        start = await d.playback({ play: true, ...(input.from !== undefined ? { from: input.from } : {}) }, signal);
+        if (start) {
+          const left = (start.duration - start.time) / start.rate;
+          if (left <= 0.5) return { content: `The video is at its end (${videoTime(start.duration)}) and paused: there is nothing more to watch. To see a part again, give from (seconds).` };
+          secs = Math.max(1, Math.min(secs, Math.ceil(left)));
+          first = (await d.media!(signal, true)) ?? first;
+        }
+      }
+      if (input.from !== undefined && !start) return { content: "watch from works only for a video (not a live one) on a page in jade's browser", isError: true };
       if (!region && first) {
         region = { x: first.x, y: first.y, width: first.width, height: first.height };
         what = "the video in the page";
@@ -2071,11 +2134,15 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       // 声音：装了转写程序就同时录下来；没装时只在看的是没静音的视频时提一句
       const hear = opts.speech?.ready() ? opts.speech : undefined;
       const wav = hear ? path.join(os.tmpdir(), `jade-watch-${process.pid}-${Date.now()}.wav`) : undefined;
+      let played: { to: number; duration: number; seen: [number, number][] } | undefined;
       let sheet: Awaited<ReturnType<NonNullable<Driver["frames"]>>>;
       let sound: { speech: Speech[]; music?: boolean; source?: string; dropped?: number } | { note: string } | undefined;
       try {
         try {
           sheet = await d.frames(region, count, every, WATCH_SIDE, WATCH_QUALITY, signal, wav);
+          // 最后一张在到时间之前一格：放满再停，下一次从那里接着，间隔和图之间一样；到结尾时也真的放到结尾
+          const rest = start ? started + secs * 1000 - Date.now() : 0;
+          if (rest > 0) await pause(d, rest, signal);
         } finally {
           polling = false;
           await poll;
@@ -2084,6 +2151,15 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         if (first && d.media) {
           const m = await d.media(signal, true).catch(() => undefined);
           if (m) samples.push({ at: Date.now() - started, m });
+        }
+        const stopped = start ? await d.playback!({ play: false }, signal) : undefined;
+        playing = false;
+        if (start && stopped) {
+          const key = `${await d.title(signal).catch(() => "")}\n${Math.round(stopped.duration)}`;
+          const to = stopped.time >= stopped.duration - WATCH_END ? stopped.duration : stopped.time;
+          const seen = to > start.time ? addSeen(seenParts.get(key) ?? [], start.time, to) : (seenParts.get(key) ?? []);
+          seenParts.set(key, seen);
+          played = { to, duration: stopped.duration, seen };
         }
         const muted = first?.muted === true;
         if (hear && wav) {
@@ -2115,7 +2191,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       }
       return {
         content: [
-          text(watchReport(what, secs, sheet, every, samples, sound)),
+          text(watchReport(what, secs, sheet, every, samples, sound, played)),
           { kind: "image", source: { type: "base64", media_type: sheet.mediaType, data: sheet.data.toString("base64") }, origin: { by: "tool", name: "computer" }, trust: "untrusted" },
         ],
       };
@@ -2123,6 +2199,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       if (err instanceof StoppedError) throw err;
       signal.throwIfAborted();
       return { content: `could not watch: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+    } finally {
+      if (playing) await d.playback?.({ play: false }, new AbortController().signal).catch(() => undefined);
     }
   }
 
@@ -2393,7 +2471,9 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           "it takes a picture about every second of the video playing in the page when you are in jade's browser (with its progress, captions and on-screen comments), " +
           "otherwise of element (give the video's element) or of the active window, and returns them in one picture, numbered in order" +
           (opts.speech?.ready() ? ", and what is said (the sound playing on the computer, turned into text)" : "") +
-          "; it clicks nothing. A single screenshot shows only one moment of a video. ") +
+          "; it clicks nothing. In jade's browser watch plays the video itself, from its beginning the first time, and pauses it after those seconds; the next watch goes on from there. " +
+          "So to see a whole video call watch again and again (about 30 seconds each) until it says the end was reached, note what each part showed, and do not go back over parts you have seen; from (seconds into the video) jumps to a part. " +
+          "A single screenshot shows only one moment of a video. ") +
       (opts.jadeBrowser
         ? "For a task on a website, open the page with action open and url: it opens in jade's own browser, which runs in the background, " +
           "so the user can go on using the mouse and keyboard; every later step (screenshots, clicks, typing, keys, scrolling) happens inside it until you bring another window to the front. " +
@@ -2482,6 +2562,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
             additionalProperties: false,
           },
         },
+        from: { type: "number", description: "watch, for a video on a page in jade's browser: start at this many seconds into the video; without it, it goes on where the last watch stopped" },
         seconds: { type: "number", description: `watch: how long to watch, default ${WATCH_SECONDS}, at most ${WATCH_MAX_SECONDS}` },
         actions: {
           type: "array",

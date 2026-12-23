@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
 import { JADE_BROWSER_ID, JadeBrowser, jadeBrowserDriver, keyDef } from "../plugins/computer/jade-browser.ts";
+import { addSeen, computerTool, unseen } from "../plugins/computer/tool.ts";
 import { findBrowser } from "../plugins/screenshot/tool.ts";
 import { startSite, type Site } from "../scripts/bench-computer/site.ts";
 
@@ -69,7 +70,7 @@ describe.skipIf(!exe)("jade's own browser", () => {
   afterAll(async () => {
     await jb.shutdown();
     await site.close();
-    rmSync(profile, { recursive: true, force: true });
+    rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   });
 
   test("the window list has jade's browser; opening a page makes it the active window, and everything runs in the page", async () => {
@@ -199,6 +200,76 @@ describe.skipIf(!exe)("jade's own browser", () => {
     expect(await d.title(signal)).toBe("Sign up - jade browser");
   });
 
+  test("the browser's own shortcuts work in jade's tab: back, forward, close; no address bar", async () => {
+    await d.open(site.url("/form"), signal);
+    // 同一页只换 # 后面的：没有新的加载，不等到超时
+    const t0 = Date.now();
+    await d.open(site.url("/form") + "#part", signal);
+    expect(Date.now() - t0).toBeLessThan(5000);
+    await d.open(site.url("/form"), signal);
+    await d.open(site.url("/chat"), signal);
+    const at = async () => (await new Promise((r) => setTimeout(r, 600)), await d.title(signal), jb.evaluate<string>("location.pathname"));
+    await d.key(["alt", "left"], signal);
+    expect(await at()).toBe("/form");
+    await d.key(["alt", "right"], signal);
+    expect(await at()).toBe("/chat");
+    await expect(d.key(["ctrl", "l"], signal)).rejects.toThrow("use action open");
+    // 链接开出来的新标签页（点到广告）：没有上一页，关掉就回到原来的
+    await jb.evaluate(`document.body.insertAdjacentHTML("afterbegin", '<a href="/scroll" target="_blank" style="position:fixed;top:0;left:0;z-index:9">Ad</a>')`);
+    await d.click(...center(await find("hyperlink", "Ad")), "left", 1, signal);
+    expect(await at()).toBe("/scroll");
+    await expect(d.key(["alt", "left"], signal)).rejects.toThrow("ctrl+w closes it");
+    await d.key(["ctrl", "w"], signal);
+    expect(await at()).toBe("/chat");
+  });
+
+  test("watch plays a video from the beginning, holds it between watches and stops it at the end", async () => {
+    // 一段 6 秒的无声 WAV 放在 <video> 里：有总长、能放能跳，不用带视频文件
+    const wav = Buffer.alloc(44 + 6 * 8000, 128);
+    wav.write("RIFF", 0);
+    wav.writeUInt32LE(wav.length - 8, 4);
+    wav.write("WAVEfmt ", 8);
+    for (const [at, v] of [[16, 16], [24, 8000], [28, 8000]] as const) wav.writeUInt32LE(v, at);
+    for (const [at, v] of [[20, 1], [22, 1], [32, 1], [34, 8]] as const) wav.writeUInt16LE(v, at);
+    wav.write("data", 36);
+    wav.writeUInt32LE(6 * 8000, 40);
+    const html = `<title>clip</title><video id=v autoplay muted loop style="width:400px;height:300px" src="data:audio/wav;base64,${wav.toString("base64")}"></video>
+      <script>v.onended = () => document.title = "went on to the next video"</script>`;
+    const http = createServer((_, res) => void res.setHeader("content-type", "text/html").end(html.replace(" loop", "")));
+    await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
+    const desk = desktop();
+    const board = async () => ({ data: Buffer.from("x"), width: 10, height: 10, cols: 4, rows: 1 });
+    const w = jadeBrowserDriver({ ...desk.base, board, frames: async () => { throw new Error("desktop frames must not be used"); } }, { jade: jb });
+    const { tool } = { tool: computerTool({ driver: () => w, watch: false } as never) };
+    const watch = async (args: object) => {
+      const r = await tool.execute({ action: "watch", ...args }, { signal } as never);
+      return typeof r.content === "string" ? r.content : r.content.map((b) => (b.kind === "text" ? b.text : "")).join("");
+    };
+    try {
+      await w.open(`http://127.0.0.1:${(http.address() as { port: number }).port}/`, signal);
+      // 模型想的时候它自己放着
+      await new Promise((r) => setTimeout(r, 1500));
+      const one = await watch({ seconds: 2 });
+      expect(one).toMatch(/Video: 0:00 → 0:0[12] of 0:06/);
+      expect(one).toContain("the next watch goes on from there");
+      const held = await jb.evaluate<number>("v.currentTime");
+      expect(held).toBeGreaterThan(1.6);
+      await new Promise((r) => setTimeout(r, 1000));
+      expect(await jb.evaluate<number>("v.currentTime")).toBe(held);
+      // 接着看到结尾：停在那里，网站没机会跳到下一个
+      const two = await watch({ seconds: 20 });
+      expect(two).toContain("That is the end of the video");
+      expect(two).toContain("which is all of it");
+      expect(await jb.evaluate<string>("document.title")).toBe("clip");
+      expect(await watch({ seconds: 5 })).toContain("nothing more to watch");
+      expect(await watch({ seconds: 1, from: 3 })).toMatch(/Video: 0:03 → 0:0[34]/);
+      expect(await jb.evaluate<boolean>("v.paused")).toBe(true);
+    } finally {
+      http.closeAllConnections();
+      http.close();
+    }
+  });
+
   test("a page that shows a dialog as it loads: open says so, and there is still a picture", async () => {
     const own = jadeBrowserDriver(desktop().base, { jade: jb });
     const http = createServer((_, res) => void res.setHeader("content-type", "text/html").end("<title>hi</title><script>alert('Welcome')</script>"));
@@ -245,6 +316,14 @@ describe.skipIf(!exe)("jade's own browser", () => {
     expect(r).toMatchObject({ cols: 2, rows: 2, times: got!.times, sound: { error: expect.stringContaining("not recorded") } });
     // 页面里没有视频
     expect(await w.media!(signal)).toBeUndefined();
+  });
+
+  test("the parts of a video seen so far are joined, and what is left is listed", () => {
+    expect(addSeen(addSeen([], 0, 30), 31, 60)).toEqual([[0, 60]]);
+    const parts = addSeen(addSeen([], 40, 60), 0, 20);
+    expect(parts).toEqual([[0, 20], [40, 60]]);
+    expect(unseen(parts, 128)).toEqual([[20, 40], [60, 128]]);
+    expect(unseen([[0, 127]], 128)).toEqual([]);
   });
 
   test("key names map to DevTools key events", () => {

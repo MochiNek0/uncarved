@@ -1,6 +1,7 @@
 // jade/computer 的浏览器这一层（browser.ts、extension/）：WebSocket 服务、frame 拼位置、两份列表合并、包了一层的驱动，
 // 以及 dom.js 本身（在无头 Chrome 里打开一个本地页面直接执行，不经过扩展；没装 Chrome 时跳过）。
 
+import { createServer } from "node:net";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -25,7 +26,15 @@ describe("extension", () => {
 });
 
 /** 一个随机的高端口：几个测试同时跑时不撞 */
-const port = () => 40000 + Math.floor(Math.random() * 20000);
+/** 一个空着的端口：随机抽的会撞上系统正在用的 */
+const port = () =>
+  new Promise<number>((resolve) => {
+    const s = createServer();
+    s.listen(0, "127.0.0.1", () => {
+      const p = (s.address() as { port: number }).port;
+      s.close(() => resolve(p));
+    });
+  });
 
 /**
  * 当扩展用的 WebSocket 客户端，在另一个 Node 进程里跑（Bun 的客户端和服务端在同一个进程里时，客户端关掉连接以后整个进程卡住）。
@@ -91,7 +100,7 @@ async function until(f: () => boolean, ms = 5000) {
 
 describe("bridge", () => {
   test("answers requests from the extension, long messages included, and fails what is waiting when it goes away", async () => {
-    const p = port();
+    const p = await port();
     const bridge = startBridge({ port: p, key: KEY, allow: () => true });
     const ext = await fakeExtension(p);
     try {
@@ -111,7 +120,7 @@ describe("bridge", () => {
   });
 
   test("only the extension's origin may connect", async () => {
-    const p = port();
+    const p = await port();
     const bridge = startBridge({ port: p, key: KEY });
     try {
       expect((await fakeExtension(p)).state).toBe("error");
@@ -122,7 +131,7 @@ describe("bridge", () => {
   });
 
   test("a client that does not know the key is dropped and never listed", async () => {
-    const p = port();
+    const p = await port();
     const bridge = startBridge({ port: p, key: KEY, allow: () => true });
     try {
       expect((await fakeExtension(p, "cd".repeat(32))).state).toBe("closed");
@@ -137,7 +146,7 @@ describe("bridge", () => {
   });
 
   test("a request with a signal that has already stopped fails at once", async () => {
-    const p = port();
+    const p = await port();
     const bridge = startBridge({ port: p, key: KEY, allow: () => true });
     const ext = await fakeExtension(p);
     try {
@@ -154,7 +163,7 @@ describe("bridge", () => {
   });
 
   test("a second bridge on the same port says the port is taken", async () => {
-    const p = port();
+    const p = await port();
     const a = startBridge({ port: p, key: KEY, allow: () => true });
     const b = startBridge({ port: p, key: KEY, allow: () => true });
     try {

@@ -470,7 +470,7 @@ OpenAI 12-14 发布的 Skydive（ChatGPT 的 macOS 桌面版里，Pro 和 Busine
    - 留着以后用：`compose`（拼 iframe）、`dom.js` 的 `media`（jade 的窗口里的 `watch`）。
 7. **看得出 jade 在干什么、在 jade 的窗口里看视频**（同一天）：用户说 jade 的窗口看起来像另开了一个浏览器（其实是同一个 Chrome 进程里的一个窗口、同一个账号），而且完全看不出扩展在干什么。
    - 扩展 0.5（加 `tabGroups` 权限）：jade 的标签页放进一个叫 jade 的蓝色标签组，跟过去的新标签页也放进去；标签组的标题写着这一步在做什么（`cdp.status`，"jade · click [5] button "Submit""，一次 `use_computer` 做完回到 "jade"）。
-   - 页面里的指示（`jade-browser.ts` 的 `OVERLAY`，只在用户的 Chrome 里画）：视口一圈蓝色细框、一个移到要点的地方的圈（CSS 过渡，看得见移过去）、左下角一行字。字是 `::after` 的 content，不在 DOM 文字里；`dom.js` 读控件、文字时跳过它；`MUTATIONS` 不把它的变化算成页面变了；截图前 `visibility: hidden`、等两帧（后台的窗口最多 100 ms），截完再显示，模型看到的是页面本身。`pointer-events: none`，不挡点击。
+   - 页面里的指示（`jade-browser.ts` 的 `OVERLAY`，只在用户的 Chrome 里画）：视口一圈玉色细框（颜色取自吉祥物）、一个移到要点的地方的圈（CSS 过渡，看得见移过去）、左下角一行字。字是 `::after` 的 content，不在 DOM 文字里；`dom.js` 读控件、文字时跳过它；`MUTATIONS` 不把它的变化算成页面变了；截图前 `visibility: hidden`、等两帧（后台的窗口最多 100 ms），截完再显示，模型看到的是页面本身。`pointer-events: none`，不挡点击。
    - 说的话从哪里来：`tool.ts` 的 `perform` 每一步之前把审批看到的那种说法（`explainSteps`，带控件的名字）交给驱动新加的 `status`；`use_computer` 做完调 `rest` 去掉指示。
    - 看视频：jade 的窗口里 `media` 调 `dom.js` 的 `media`（视频的位置、进度、字幕、弹幕，`mediaOnScreen` 找回来），`frames` 每隔一段时间经 DevTools 截一张视口（窗口在后面也截得到，截的时候藏起指示），交给 Windows 辅助进程新加的 `board` 命令裁出视频那一块、照 `Frames` 的排法拼成故事板（真机上三张约 70 ms）。声音录不了（jade 的窗口和用户的标签页是同一个浏览器进程），结果里说一句。
 8. **review 后修的**（同一天）：
@@ -482,5 +482,11 @@ OpenAI 12-14 发布的 Skydive（ChatGPT 的 macOS 桌面版里，Pro 和 Busine
    - 扩展 0.6：在用户最近用的窗口里开一个后台标签页（`active: false`，不切过去；放进 jade 标签组），没有窗口时才开窗口。jade 退出后标签页留着，下一个 jade 接着用。
    - 第 1 项说后台标签页截图要 1–3 s，所以当时单独开窗口。重测（Edge，有窗口）：第一张约 0.7 s，之后开了焦点模拟是 117–194 ms，再开一路很小的截屏流（`Page.startScreencast`，画面扔掉）是 60–91 ms，和前台标签页（68–112 ms）一样。`CdpTab.awake` 开它，`use_computer` 做完关掉。最小化的窗口没重测，有别的窗口时不挑它。
    - jade 的标签页在后台时，它开的新标签页（`window.open`、`target=_blank`）Chrome 会切过去，`openerTabId` 还记成用户正在看的那个。所以按 `Page.windowOpen` 认，认出后切回用户的标签页。带尺寸的 `window.open` 开的是单独的小窗口，会到前面来，没处理。
+10. **用户试了第 9 项以后修的**（同一天，会话 3db30e96）：
+   - 还是单独开窗口、没开着时开两个：用户的 Chrome 一直跑扩展 0.5。文件早换成 0.6 了，但 Chrome 的 ScriptCache 里还是旧脚本，重开浏览器也没换，要在 chrome://extensions 点重新加载。现在 jade 用网页之前看扩展的版本，旧了就让它重新加载自己（`ChromeTab.update`）：0.7 起有 `reload` 命令，以前的在 jade 的标签页里打开扩展自己的 `manifest.json`，在那里调 `chrome.runtime.reload`（Edge 上 0.5 → 0.7 约 2.4 s，不多申请权限）。旧不旧看脚本自己报的 `code`（`background.js` 的 `CODE`，和 manifest 的版本一起改），不看 `getManifest().version`：换了文件再重开 Chrome，manifest 是新的、脚本还是缓存着的旧的，0.7.0 只看 version，就没有更新，用户那里还是开两个窗口。
+   - 浏览器刚开、第一个窗口还没出来扩展就可能连上，这时也会多开一个：最多等 3 s 再决定开窗口。
+   - 去掉标签组和 `tabGroups` 权限：Chrome 自动保存标签组，关掉窗口以后还留着，扩展没有接口删已经存下的，用户只能打开再一个个关。在做什么只剩页面角上的那行字。标签栏上看哪个标签页是 jade 在用的：图标换成 jade 的（`OVERLAY` 的 `mark`，页面自己的图标先改掉 `rel`；换回时先换成普通的地球，不然原来的图标加载不出来时 Chrome 一直留着 jade 的；CSP 不许 data: 图片的网站换不了，改在标题前面加“🟢 jade · ”，读标题时去掉），做完、跟着链接去了别的标签页、jade 退出（扩展的 `leave`）时换回来。
+   - 一个 2:08 的视频看了十几次 `watch`、用完 30 轮：模型想的几秒里视频照常放，每次漏一截；放完网站自动跳下一集；补漏时又点到广告。现在 jade 的浏览器里 `watch` 自己放、自己停（驱动的 `playback`，`dom.js`）：第一次从头，之后接着上次停的地方，离结尾 0.3 s 停住不跳下一个；`from` 跳到某一秒；说明里写看过哪几段、还差哪几段、看完了就不要再看。直播、读不到总长的照旧。
+   - `alt+left`、`alt+right`、`f5`、`ctrl+w` 是浏览器界面的快捷键，经 DevTools 发给网页没反应：由驱动做（后退、前进、刷新、关标签页），`ctrl+l`、`ctrl+t` 报错说用 `open`。
    - 测试：`computer-chrome-tab.test.ts`（指示的那行字和圈的位置、不进控件列表和文字、不算页面变化、截图时藏着、做完去掉），`computer-jade-browser.test.ts`（`frames` 按时间截、裁剪区域、声音那句）。标签组的标题没有自动测（要读扩展里的 `chrome.tabGroups`），等用户在真机上看。
 
