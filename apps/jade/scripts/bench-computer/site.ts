@@ -107,14 +107,50 @@ function chats(token: string): { name: string; unread: number; messages: { from:
   ];
 }
 
-const STYLE = `body{font:18px system-ui,sans-serif;margin:24px;color:#222;background:#fff}h1{font-size:26px}
-input,select,button{font:inherit;padding:6px 10px}label{display:block;margin:14px 0}`;
+// 样式只改外观：控件的名字、角色、页面上的文字都不变（评测和模型都靠它们），不加过渡、动画、悬停效果——
+// 画面自己在动会让每步之后等界面停下等得更久，悬停变色会让"点了以后画面没变"的判断失灵
+const STYLE = `:root{--bg:#eef1f6;--card:#fff;--ink:#1d2433;--muted:#667085;--line:#dde2ea;--accent:#3d5afe;--accent-ink:#fff;--soft:#e8edff}
+*{box-sizing:border-box}
+body{font:18px "Segoe UI",system-ui,sans-serif;margin:0;padding:28px;color:var(--ink);background:var(--bg)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:0 6px 24px rgba(20,30,60,.08);padding:24px 32px;max-width:760px;margin:0 auto}
+.wide{max-width:1160px}
+h1{font-size:26px;margin:0 0 6px;letter-spacing:-.01em}h2{font-size:20px;margin:0 0 12px}
+p{line-height:1.5}
+input,select,textarea,button{font:inherit;color:inherit}
+input,select,textarea{padding:9px 12px;border:1.5px solid #c9d1de;border-radius:10px;background:#fbfcfe}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(61,90,254,.18)}
+button{padding:9px 20px;border:1.5px solid #c9d1de;border-radius:10px;background:#fff;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:600}
+label{display:block;margin:16px 0;font-weight:600}
+label input,label select{display:block;width:100%;margin-top:6px;font-weight:400}
+label.check{display:flex;align-items:center;gap:10px;font-weight:400}
+label.check input{display:inline;width:20px;height:20px;margin:0;accent-color:var(--accent)}
+.status{display:inline-block;margin:6px 0 14px;padding:4px 14px;border-radius:999px;background:var(--soft);color:#2a3eb1;font-weight:600}`;
 
 const REPORT = (task: string) => `function report(data){fetch("/report/${task}",{method:"POST",body:JSON.stringify(data)})}`;
 
-function page(title: string, body: string, script = ""): string {
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><style>${STYLE}</style></head><body>${body}<script>${script}</script></body></html>`;
+function page(title: string, body: string, script = "", css = ""): string {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><style>${STYLE}${css}</style></head><body>${body}<script>${script}</script></body></html>`;
 }
+
+/** merge 棋盘一行的高度（px） */
+const MERGE_ROW = 104;
+
+/** merge 每种块的底色；字是棋盘那一整块文字，只能一种颜色，所以底色都取浅的 */
+const TILE: Record<number, string> = {
+  2: "#e4ebf7",
+  4: "#cddcf5",
+  8: "#b7e6da",
+  16: "#8fdcc5",
+  32: "#ffe49a",
+  64: "#ffcb78",
+  128: "#ffad8f",
+  256: "#f8a0c2",
+  512: "#d6b8fa",
+  1024: "#aebfff",
+  2048: "#8ee6ff",
+};
 
 function pages(token: string): Record<string, string> {
   const word = WORDS[Math.floor(rng(`scroll:${token}`)() * WORDS.length)]!;
@@ -125,12 +161,12 @@ function pages(token: string): Record<string, string> {
   return {
     "/form": page(
       "Sign up",
-      `<h1>Sign up</h1><form id="f">
+      `<div class="card" style="max-width:520px"><h1>Sign up</h1><form id="f">
 <label>Full name<br><input name="name" size="30"></label>
 <label>Email<br><input name="email" size="30"></label>
 <label>Plan<br><select name="plan"><option value="">Choose…</option><option value="free">Free</option><option value="pro">Pro</option><option value="team">Team</option></select></label>
-<label><input type="checkbox" name="agree"> I agree to the terms</label>
-<button>Submit</button></form><p id="done"></p>`,
+<label class="check"><input type="checkbox" name="agree"> I agree to the terms</label>
+<button class="primary" style="width:100%;margin-top:8px">Submit</button></form><p id="done" style="color:#127a4a;font-weight:600;margin:14px 0 0"></p></div>`,
       `${REPORT("form")}
 document.getElementById("f").onsubmit=(e)=>{e.preventDefault();const f=e.target;
 report({name:f.name.value,email:f.email.value,plan:f.plan.value,agree:f.agree.checked});
@@ -138,35 +174,45 @@ document.getElementById("done").textContent="Thanks, the form was submitted."}`,
     ),
     "/numbers": page(
       "Numbers",
-      `<h1>Click the circles in order: 1, 2, 3 … 9</h1><p id="s">Next: 1</p><div id="a" style="position:relative;height:640px"></div>`,
+      `<div class="card wide"><h1>Click the circles in order: 1, 2, 3 … 9</h1><p id="s" class="status">Next: 1</p>
+<div id="a" style="position:relative;height:640px;border-radius:12px;background:#f6f8fc radial-gradient(#d5dbe7 1.2px,transparent 1.2px) 0 0/24px 24px"></div></div>`,
       `${REPORT("numbers")}
 const pos=${JSON.stringify(circles(token))};let next=1,misses=0;const a=document.getElementById("a");
 pos.forEach(([x,y],i)=>{const b=document.createElement("button");b.textContent=i+1;
-b.style.cssText="position:absolute;left:"+x+"px;top:"+(y-120)+"px;width:44px;height:44px;border-radius:50%;padding:0;border:2px solid #345;background:#def";
-b.onclick=(e)=>{e.stopPropagation();if(i+1===next){next++;b.style.background="#9d9";b.disabled=true}else misses++;
+b.style.cssText="position:absolute;left:"+x+"px;top:"+(y-120)+"px;width:44px;height:44px;border-radius:50%;padding:0;border:2px solid #3d5afe;background:#fff;color:#2a3eb1;font-weight:700;box-shadow:0 2px 6px rgba(61,90,254,.25)";
+b.onclick=(e)=>{e.stopPropagation();if(i+1===next){next++;b.style.background="#22a06b";b.style.borderColor="#22a06b";b.style.color="#fff";b.disabled=true;b.style.opacity="1"}else misses++;
 document.getElementById("s").textContent=next>9?"All done!":"Next: "+next;report({next,misses})};a.appendChild(b)});
 a.onclick=()=>{misses++;report({next,misses})};`,
     ),
     "/scroll": page(
       "Secret word",
-      `<h1>Find the secret word</h1><p><input id="w" placeholder="secret word"> <button id="c">Check</button> <span id="r"></span></p>${filler}
-<p><b>The secret word is ${word}.</b></p>${filler.slice(0, 600)}`,
+      `<article class="card"><h1>Find the secret word</h1><p style="display:flex;gap:10px;align-items:center"><input id="w" placeholder="secret word"> <button id="c" class="primary">Check</button> <span id="r" style="color:#127a4a;font-weight:600"></span></p>
+<div style="color:#475467">${filler}</div>
+<p style="padding:12px 16px;border-left:4px solid var(--accent);background:var(--soft);border-radius:8px"><b>The secret word is ${word}.</b></p><div style="color:#475467">${filler.slice(0, 600)}</div></article>`,
       `${REPORT("scroll")}
 document.getElementById("c").onclick=()=>{const w=document.getElementById("w").value;report({word:w});document.getElementById("r").textContent="Checked."};`,
     ),
     "/drag": page(
       "Sort",
-      `<h1>Sort the words</h1><p>Drag each word into the right box.</p>
-<ul id="items" aria-label="Words" style="display:flex;gap:12px;list-style:none;padding:0;min-height:60px">${drag(token)
-        .map((w) => `<li draggable="true" id="${w}" style="padding:10px 16px;border:2px solid #345;border-radius:8px;background:#def;cursor:grab">${w}</li>`)
-        .join("")}</ul>
-<div style="display:flex;gap:40px;margin-top:40px">${["Fruit", "Vegetables"]
+      `<div class="card" style="max-width:820px"><h1>Sort the words</h1><p style="color:var(--muted);margin-top:0">Drag each word into the right box.</p>
+<ul id="items" aria-label="Words" style="display:flex;flex-wrap:wrap;gap:12px;list-style:none;padding:14px;margin:0;min-height:72px;border-radius:12px;background:#f6f8fc">${drag(token)
         .map(
-          (b) =>
-            `<section><h2>${b}</h2><ul class="box" data-box="${b.toLowerCase()}" aria-label="${b}" style="width:320px;min-height:240px;border:3px dashed #888;list-style:none;padding:10px">` +
-            `<li class="hint" style="color:#888">Drop ${b.toLowerCase()} here</li></ul></section>`,
+          (w) =>
+            `<li draggable="true" id="${w}" style="padding:10px 18px;border:1.5px solid #c9d1de;border-radius:999px;background:#fff;box-shadow:0 2px 6px rgba(20,30,60,.08);font-weight:600;cursor:grab">${w}</li>`,
         )
-        .join("")}</div>`,
+        .join("")}</ul>
+<div style="display:flex;gap:28px;margin-top:28px">${(
+        [
+          ["Fruit", "#fff4e5", "#f79009"],
+          ["Vegetables", "#ebf9f1", "#12b76a"],
+        ] as const
+      )
+        .map(
+          ([b, bg, edge]) =>
+            `<section style="flex:1"><h2 style="color:${edge}">${b}</h2><ul class="box" data-box="${b.toLowerCase()}" aria-label="${b}" style="display:flex;flex-direction:column;gap:10px;align-items:flex-start;min-height:240px;margin:0;border:2.5px dashed ${edge};border-radius:14px;background:${bg};list-style:none;padding:14px">` +
+            `<li class="hint" style="color:var(--muted)">Drop ${b.toLowerCase()} here</li></ul></section>`,
+        )
+        .join("")}</div></div>`,
       `${REPORT("drag")}
 document.querySelectorAll("[draggable]").forEach(li=>li.ondragstart=(e)=>e.dataTransfer.setData("text/plain",li.id));
 document.querySelectorAll("ul").forEach(ul=>{ul.ondragover=(e)=>e.preventDefault();
@@ -176,23 +222,27 @@ report({fruit:box("fruit"),vegetables:box("vegetables")})}});`,
     ),
     "/chat": page(
       "Chats",
-      `<div style="display:flex;height:calc(100vh - 48px);border:1px solid #ccc">
-<nav style="width:300px;border-right:1px solid #ccc;overflow:auto"><ul id="list" aria-label="Chats" style="list-style:none;margin:0;padding:0"></ul></nav>
-<main style="flex:1;display:flex;flex-direction:column"><h2 id="title" style="margin:0;padding:12px 16px;border-bottom:1px solid #ccc">Select a chat</h2>
-<div id="log" role="log" aria-label="Messages" style="flex:1;overflow:auto;padding:12px 16px"></div>
-<div style="display:flex;gap:8px;padding:12px;border-top:1px solid #ccc"><textarea id="box" aria-label="Message" rows="2" style="flex:1;font:inherit" disabled></textarea>
-<button id="send" disabled>Send</button></div></main></div>`,
+      `<div style="display:flex;height:calc(100vh - 56px);background:#fff;border:1px solid var(--line);border-radius:16px;overflow:hidden;box-shadow:0 6px 24px rgba(20,30,60,.08)">
+<nav style="width:320px;border-right:1px solid var(--line);overflow:auto;background:#f8f9fc"><ul id="list" aria-label="Chats" style="list-style:none;margin:0;padding:8px"></ul></nav>
+<main style="flex:1;display:flex;flex-direction:column;min-width:0"><h2 id="title" style="margin:0;padding:16px 22px;border-bottom:1px solid var(--line)">Select a chat</h2>
+<div id="log" role="log" aria-label="Messages" style="flex:1;overflow:auto;padding:16px 22px;background:#f3f5fa"></div>
+<div style="display:flex;gap:10px;align-items:flex-end;padding:14px 16px;border-top:1px solid var(--line)"><textarea id="box" aria-label="Message" rows="2" style="flex:1;resize:none" disabled></textarea>
+<button id="send" class="primary" disabled>Send</button></div></main></div>`,
       `${REPORT("chat")}
 const chats=${JSON.stringify(chats(token))};let open=null;
 const list=document.getElementById("list"),log=document.getElementById("log"),box=document.getElementById("box"),send=document.getElementById("send");
+[226,12,160,280,340,40].forEach((h,i)=>chats[i].hue=h);
 function drawList(){list.innerHTML="";chats.forEach(c=>{const li=document.createElement("li");const b=document.createElement("button");
-const last=c.messages[c.messages.length-1];
-b.style.cssText="display:block;width:100%;text-align:left;border:0;border-bottom:1px solid #eee;padding:10px 12px;background:"+(c===open?"#dde8f5":"#fff");
-b.innerHTML="<b></b>"+(c.unread?" <span style='background:#d33;color:#fff;border-radius:10px;padding:0 7px;font-size:14px'>"+c.unread+"</span>":"")+"<br><small style='color:#666'></small>";
+const last=c.messages[c.messages.length-1],hue=c.hue;
+b.style.cssText="display:flex;gap:12px;align-items:center;width:100%;text-align:left;border:0;border-radius:12px;margin:2px 0;padding:10px 12px;background:"+(c===open?"#e3e9ff":"transparent");
+b.innerHTML="<span aria-hidden='true' style='flex:none;width:40px;height:40px;border-radius:50%;background:linear-gradient(135deg,hsl("+hue+" 80% 70%),hsl("+hue+" 70% 50%))'></span>"+
+"<span style='flex:1;min-width:0'><b></b>"+(c.unread?" <span style='background:#e5484d;color:#fff;border-radius:10px;padding:0 7px;font-size:13px;font-weight:700'>"+c.unread+"</span>":"")+
+"<br><small style='display:block;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis'></small></span>";
 b.querySelector("b").textContent=c.name;b.querySelector("small").textContent=(last.from===c.name?"":last.from+": ")+last.text.slice(0,32);
 b.onclick=()=>{open=c;c.unread=0;drawList();drawLog();box.disabled=send.disabled=false;box.focus()};li.appendChild(b);list.appendChild(li)})}
-function drawLog(){document.getElementById("title").textContent=open.name;log.innerHTML="";open.messages.forEach(m=>{const p=document.createElement("p");
-p.style.cssText="margin:8px 0;"+(m.from==="You"?"text-align:right":"");p.textContent=(m.from==="You"?"":m.from+": ")+m.text+"  ("+m.time+")";log.appendChild(p)});
+function drawLog(){document.getElementById("title").textContent=open.name;log.innerHTML="";open.messages.forEach(m=>{const p=document.createElement("p");const me=m.from==="You";
+p.style.cssText="width:fit-content;max-width:70%;margin:10px 0;padding:9px 14px;border-radius:16px;line-height:1.4;"+(me?"margin-left:auto;background:var(--accent);color:#fff;border-bottom-right-radius:4px":"background:#fff;border:1px solid var(--line);border-bottom-left-radius:4px");
+p.textContent=(me?"":m.from+": ")+m.text+"  ("+m.time+")";log.appendChild(p)});
 log.scrollTop=log.scrollHeight}
 function submit(){const text=box.value.trim();if(!open||!text)return;box.value="";const c=open;c.messages.push({from:"You",text,time:"now"});
 chats.splice(chats.indexOf(c),1);chats.unshift(c);drawList();drawLog();report({to:c.name,text})}
@@ -200,8 +250,9 @@ send.onclick=submit;box.onkeydown=(e)=>{if(e.key==="Enter"&&!e.shiftKey){e.preve
     ),
     "/tictactoe": page(
       "Tic-tac-toe",
-      `<h1>Tic-tac-toe: you are X</h1><p id="s">Your move.</p><div id="g" style="display:grid;grid-template-columns:repeat(3,120px);gap:6px"></div>
-<p><button id="n">New game</button></p>`,
+      `<div class="card" style="max-width:460px;text-align:center"><h1>Tic-tac-toe: you are X</h1><p id="s" class="status">Your move.</p>
+<div id="g" style="display:grid;grid-template-columns:repeat(3,120px);gap:8px;justify-content:center;padding:12px;margin:0 auto;width:fit-content;border-radius:16px;background:#dfe5f0"></div>
+<p style="margin-bottom:0"><button id="n">New game</button></p></div>`,
       `${REPORT("tictactoe")}
 let seed=${JSON.stringify(token)},game=0,board,over;
 function rnd(){let h=2166136261;for(const c of seed+":"+game+":"+board.join(""))h=Math.imul(h^c.charCodeAt(0),16777619);return (h>>>0)/4294967296}
@@ -209,7 +260,8 @@ const L=[[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
 const win=(p)=>L.some(l=>l.every(i=>board[i]===p));
 const g=document.getElementById("g"),s=document.getElementById("s");
 function draw(){g.innerHTML="";board.forEach((v,i)=>{const b=document.createElement("button");b.textContent=v||"";
-b.style.cssText="width:120px;height:120px;font-size:56px;padding:0";b.onclick=()=>move(i);g.appendChild(b)})}
+b.style.cssText="width:120px;height:120px;font-size:56px;font-weight:700;padding:0;border:0;border-radius:12px;background:#fff;box-shadow:0 2px 4px rgba(20,30,60,.1);color:"+(v==="X"?"#3d5afe":"#f04438");
+b.onclick=()=>move(i);g.appendChild(b)})}
 function end(result,text){over=true;s.textContent=text+" Press New game to play again.";report({result})}
 function move(i){if(over||board[i])return;board[i]="X";draw();
 if(win("X"))return end("x","You win!");if(board.every(Boolean))return end("draw","Draw.");
@@ -220,13 +272,14 @@ function start(){game++;board=Array(9).fill("");over=false;s.textContent="Your m
 document.getElementById("n").onclick=start;start();`,
     ),
     // 滑块合并：方向键把所有块推到一边，相同的两块相遇合成它们的和。新块出在哪、是 2 还是 4 由 token 决定，New game 接着同一个随机序列（每局不同）。
-    // 棋盘是一整块文字（空格是 "."）：一格一个文字控件时，控件列表后面的文字会把相邻的相同数字去重（tool.ts 的 visibleText），读不出棋盘。
+    // 棋盘是一整块文字（每格 6 个字符、数字居中，空格是 "."）：一格一个文字控件时，控件列表后面的文字会把相邻的相同数字去重（tool.ts 的 visibleText），读不出棋盘。
+    // 看得见的彩色块和数字画在文字下面一层（aria-hidden），文字本身透明，只给读的。
     // 分数这一行在棋盘下面：放在上面时 "Moves: 5" 紧挨着棋盘，egg 的脚本把文字拼起来找连续 16 个数，从 5 开始，整个棋盘错一格
     "/merge": page(
       "Merge tiles",
-      `<h1>Merge tiles</h1><p>Arrow keys slide every tile as far as it goes. Two equal tiles that meet merge into one tile with their sum. A new 2 or 4 appears after each move.</p>
-<pre id="b" aria-label="Board" style="font:bold 34px/1.5 Consolas,monospace;border:3px solid #345;display:inline-block;padding:10px 24px 10px 0;margin:0;background:#f6f3ea"></pre>
-<p id="s"></p><p><button id="n">New game</button></p>`,
+      `<div class="card" style="max-width:640px"><h1>Merge tiles</h1><p style="color:var(--muted);margin-top:0">Arrow keys slide every tile as far as it goes. Two equal tiles that meet merge into one tile with their sum. A new 2 or 4 appears after each move.</p>
+<div class="board"><div id="t" aria-hidden="true"></div><pre id="b" aria-label="Board"></pre></div>
+<p id="s" class="status"></p><p style="margin:0"><button id="n">New game</button></p></div>`,
       `${REPORT("merge")}
 let h=2166136261;for(const c of ${JSON.stringify(`merge:${token}`)})h=Math.imul(h^c.charCodeAt(0),16777619);
 function rnd(){h=(h+0x6d2b79f5)|0;let t=Math.imul(h^(h>>>15),1|h);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296}
@@ -236,13 +289,25 @@ function spawn(){const e=b.flatMap((v,i)=>v?[]:[i]);if(e.length)b[e[Math.floor(r
 function slide(d){const n=b.slice();let g=0;for(const line of L[d]){const v=line.map(i=>b[i]).filter(Boolean),o=[];
 for(let i=0;i<v.length;i++)if(v[i]===v[i+1]){o.push(v[i]*2);g+=v[i]*2;i++}else o.push(v[i]);line.forEach((x,k)=>n[x]=o[k]||0)}
 return{n,g,moved:n.some((x,i)=>x!==b[i])}}
-function draw(){document.getElementById("b").textContent=R.map(r=>R.map(c=>String(b[r*4+c]||".").padStart(6)).join("")).join("\\n");
+const TILE=${JSON.stringify(TILE)},t=document.getElementById("t");
+for(let i=0;i<16;i++){const d=document.createElement("div");d.style.left=(i%4*6+.2)+"ch";d.style.top=(Math.floor(i/4)*${MERGE_ROW}+4)+"px";t.appendChild(d)}
+const cell=(v)=>{const s=String(v||"."),l=Math.floor((6-s.length)/2);return " ".repeat(l)+s+" ".repeat(6-l-s.length)};
+function draw(){document.getElementById("b").textContent=R.map(r=>R.map(c=>cell(b[r*4+c])).join("")).join("\\n");
+b.forEach((v,i)=>{const d=t.children[i];d.style.background=v?TILE[Math.min(v,2048)]:"rgba(255,255,255,.07)";d.dataset.v=v||""});
 document.getElementById("s").textContent="Game "+game+" · Score: "+score+" · Best tile: "+Math.max(...b)+" · Moves: "+moves+(over?" · No moves left: game over. Press New game to play again.":"")}
 const K={ArrowLeft:"left",ArrowRight:"right",ArrowUp:"up",ArrowDown:"down"};
 document.addEventListener("keydown",(e)=>{const d=K[e.key];if(!d)return;e.preventDefault();if(over)return;const s=slide(d);if(!s.moved)return;
 b=s.n;score+=s.g;moves++;spawn();over=!Object.keys(L).some(x=>slide(x).moved);draw();report({game,best:Math.max(...b),score,moves,over})});
 function start(){game++;b=Array(16).fill(0);score=0;moves=0;over=false;spawn();spawn();draw()}
 document.getElementById("n").onclick=(e)=>{e.currentTarget.blur();start()};start();`,
+      // 块是棋盘文字下面一层的方块，和文字用同一种字体，按 ch 对齐每格 6 个字符。看得见的数字是块的 ::after（不是文字节点，dom.js 读不到；
+      // 外层 aria-hidden，UI Automation 也读不到），棋盘文字本身透明：用空格居中时奇数位、偶数位的数字差半个字符，对不齐块
+      `.board{position:relative;width:fit-content;margin:8px 0 4px;padding:12px;border-radius:16px;background:#2c3a4f}
+.board pre,.board #t{font:bold 32px/${MERGE_ROW}px Consolas,monospace}
+.board pre{position:relative;margin:0;color:transparent;white-space:pre}
+.board #t{position:absolute;inset:12px}
+.board #t div{position:absolute;width:5.6ch;height:${MERGE_ROW - 8}px;border-radius:10px;display:flex;align-items:center;justify-content:center;color:#1d2433}
+.board #t div::after{content:attr(data-v)}`,
     ),
   };
 }

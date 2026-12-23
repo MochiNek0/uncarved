@@ -335,7 +335,7 @@ export default definePlugin({
 
   async session(ctx) {
     if (!enabled()) return;
-    const { KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, useComputerTool } = await import("./delegate.ts");
+    const { effortBody, elideBatch, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, useComputerTool } = await import("./delegate.ts");
     const models = ctx.service<Models>("models@1");
     // 子会话用的模型（配置 model）：/model 保存过的名字，或当前服务上的另一个模型；不设时用会话的模型。
     // 配了就当它能看图片：models@1 只知道会话模型的 vision，配置的模型是用户特意为看屏幕选的
@@ -431,10 +431,14 @@ export default definePlugin({
         order: 100,
         fn: (req) => {
           tool.viewed();
-          return { ...req, system: [] };
+          // 配置 effort：子会话自己的思考强度（Anthropic 格式的服务），合进已有的 ext
+          const body = effortBody(ctx.config, model !== undefined ? models?.describe?.(model) : models?.current(ctx.session.id));
+          if (!body) return { ...req, system: [] };
+          const anthropic = (req.ext?.anthropic ?? {}) as { body?: Record<string, unknown> };
+          return { ...req, system: [], ext: { ...req.ext, anthropic: { ...anthropic, body: { ...anthropic.body, ...body } } } };
         },
       });
-      ctx.kernel.hook({ kind: "transform", point: "context.project", fn: (messages) => elideOldReads(elideOldLooks(messages, KEEP_LOOKS, KEEP_TEXTS), KEEP_READS) });
+      ctx.kernel.hook({ kind: "transform", point: "context.project", fn: (messages) => elideOldReads(elideOldLooks(messages, KEEP_LOOKS, KEEP_TEXTS, elideBatch(ctx.config)), KEEP_READS) });
       return;
     }
 
@@ -453,7 +457,7 @@ export default definePlugin({
           }
           opening.set(ref.eventId, control);
           try {
-            return await ctx.session.spawn({ parent: ref, signal, label: "computer", system: systemPrompt(platform), tools: (t) => t.name === "computer", ...(provider ? { provider, model } : {}) });
+            return await ctx.session.spawn({ parent: ref, signal, label: "computer", system: systemPrompt(platform, elideBatch(ctx.config)), tools: (t) => t.name === "computer", ...(provider ? { provider, model } : {}) });
           } finally {
             opening.delete(ref.eventId);
           }
@@ -501,6 +505,10 @@ export default definePlugin({
       },
     });
     ctx.kernel.hook({ kind: "observe", point: "event", fn: async (e, hook) => {
+        // 预热：用户开口时在后台把驱动起好（Windows 起 PowerShell、编译 C# 约 2 s），藏在主会话第一次请求模型的时间里，
+        // 不然这段算在交任务时的第一眼上。只发只读的 idle：不截图、不动键鼠。
+        // 只有 Windows：Wayland 上辅助进程一起来就要开远程桌面会话（GNOME 顶栏出现共享图标，KDE 弹窗问用户），没用到 computer 时不该有
+        if (platform === "windows" && e.type === "input.received" && available()) void prewarm();
         if (e.type !== "turn.ended") return;
         // 前面子会话的前情只带给同一轮里的下一个：下一轮是用户的新请求，屏幕也可能变了
         useComputer.newTurn();
@@ -517,6 +525,16 @@ export default definePlugin({
     });
   },
 });
+
+/** 让驱动的辅助进程先起来；起不来不管，用的时候照常报错 */
+async function prewarm(): Promise<void> {
+  try {
+    await loadDriver();
+    if (!driverFactory) return;
+    const d = (driver ??= newDriver());
+    await d.idle?.(new AbortController().signal);
+  } catch {}
+}
 
 /** 改 config.json 里的 "jade/computer".enabled，别的配置原样留下；先写临时文件再改名 */
 async function setEnabled(file: string, value: boolean): Promise<void> {

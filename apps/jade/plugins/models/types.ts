@@ -133,6 +133,8 @@ export interface Models {
     maxTokens?: number;
     /** 设了的思考力度（JADE_EFFORT）；没设时没有 */
     effort?: string;
+    /** 请求里不带 thinking（JADE_THINKING=off）时是 false；带时没有 */
+    thinking?: false;
   } | undefined;
   /**
    * 完成一次请求，带重试和限速。默认用当前配置的模型（限速和会话共用），给了 session 时用那个会话用的模型（一轮进行中是这一轮在用的，和 current(session) 一样）；

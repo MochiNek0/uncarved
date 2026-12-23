@@ -2228,9 +2228,12 @@ public static class JadeComputer {
 }
 `;
 
-// C# 源码经环境变量交给 PowerShell：放进 -EncodedCommand 会超过 Windows 命令行 32767 个字符的上限
+// C# 源码经环境变量交给 PowerShell：放进 -EncodedCommand 会超过 Windows 命令行 32767 个字符的上限。
+// 这段脚本也经环境变量传（JADE_COMPUTER_PS），命令行只有一句 Invoke-Expression：长命令行（原来的 -EncodedCommand，一万多字）
+// 让每个 jade 进程第一次起辅助进程时 spawn 同步卡 0.5–0.85 s（2026-12-23 实测，环境变量传时约 30 ms），整个事件循环跟着停
 const SCRIPT = `
 $ErrorActionPreference = 'Stop'
+Remove-Item Env:JADE_COMPUTER_PS
 # 先拿出来再删掉：Add-Type 起编译器时把整个环境带过去，环境超过 65535 字节就报错（源码本身就有六万多字）
 $jadeCs = $env:JADE_COMPUTER_CS
 Remove-Item Env:JADE_COMPUTER_CS
@@ -2373,11 +2376,10 @@ export function windowsDriver(): Driver {
     esc: true,
     uia: true,
     async start() {
-      const encoded = Buffer.from(SCRIPT, "utf16le").toString("base64");
-      return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
+      return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "Invoke-Expression $env:JADE_COMPUTER_PS"], {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
-        env: { ...process.env, JADE_COMPUTER_CS: CSHARP, JADE_COMPUTER_PID: String(process.pid), JADE_COMPUTER_SEEN: seen },
+        env: { ...process.env, JADE_COMPUTER_PS: SCRIPT, JADE_COMPUTER_CS: CSHARP, JADE_COMPUTER_PID: String(process.pid), JADE_COMPUTER_SEEN: seen },
       });
     },
     keyArgs: (keys) => keys.map((k) => String(virtualKey(k))),

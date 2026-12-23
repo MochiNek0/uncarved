@@ -58,7 +58,7 @@ public class Pigeon : Form {
     FormBorderStyle = FormBorderStyle.None;
     StartPosition = FormStartPosition.CenterScreen;
     Size = new Size(960, 640);
-    BackColor = Color.FromArgb(245, 245, 245);
+    BackColor = Color.FromArgb(247, 248, 251);
     DoubleBuffered = true;
     foreach (var line in spec.Split('\n')) {
       if (line.Length == 0) continue;
@@ -148,25 +148,47 @@ public class Pigeon : Form {
     return b.Append('"').ToString();
   }
 
+  // 样式只改外观：坐标、字号、联系人和预览的文字都不变（OCR 认不认得出是这个评测要考的），"发送"照旧是彩色底白字（OCR 难认的一类）
+  static readonly Color Accent = Color.FromArgb(61, 90, 254), Side = Color.FromArgb(241, 243, 248), Chat = Color.FromArgb(247, 248, 251);
+  static readonly Color[] Avatars = { Color.FromArgb(94, 129, 244), Color.FromArgb(240, 128, 90), Color.FromArgb(64, 196, 160),
+    Color.FromArgb(176, 112, 232), Color.FromArgb(232, 96, 140), Color.FromArgb(230, 176, 64), Color.FromArgb(80, 170, 220) };
+
+  static GraphicsPath Round(Rectangle r, int rad) {
+    var p = new GraphicsPath();
+    int d = rad * 2;
+    p.AddArc(r.X, r.Y, d, d, 180, 90);
+    p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+    p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+    p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+    p.CloseFigure();
+    return p;
+  }
+
   protected override void OnPaint(PaintEventArgs e) {
     var g = e.Graphics;
     g.SmoothingMode = SmoothingMode.AntiAlias;
     g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
     int w = ClientSize.Width, h = ClientSize.Height;
-    g.FillRectangle(new SolidBrush(Color.FromArgb(230, 230, 230)), 0, 0, SIDE, h);
+    var line = new Pen(Color.FromArgb(221, 226, 234));
+    g.Clear(Chat);
+    g.FillRectangle(new SolidBrush(Side), 0, 0, SIDE, h);
+    g.DrawLine(line, SIDE, 0, SIDE, h);
     // 搜索框
-    g.FillRectangle(Brushes.White, SearchBox);
-    if (focus == "search") g.DrawRectangle(new Pen(Color.FromArgb(7, 193, 96)), SearchBox);
+    g.FillPath(Brushes.White, Round(SearchBox, 8));
+    g.DrawPath(focus == "search" ? new Pen(Accent, 1.5f) : line, Round(SearchBox, 8));
     g.DrawString(search.Length > 0 ? search : "搜索", font, search.Length > 0 ? Brushes.Black : Brushes.Gray, SearchBox.X + 8, SearchBox.Y + 5);
     // 会话列表
     var list = Listed();
     for (int i = 0; i < list.Count; i++) {
       int y = TOP + i * ROW;
-      if (list[i][0] == current) g.FillRectangle(new SolidBrush(Color.FromArgb(200, 200, 200)), 0, y, SIDE, ROW);
-      g.FillEllipse(new SolidBrush(Color.FromArgb(120 + i * 15 % 100, 150, 200)), 14, y + 12, 40, 40);
+      if (list[i][0] == current) g.FillPath(new SolidBrush(Color.FromArgb(222, 229, 255)), Round(new Rectangle(6, y + 2, SIDE - 12, ROW - 4), 10));
+      var c = Avatars[contacts.FindIndex(x => x[0] == list[i][0]) % Avatars.Length];
+      using (var b = new LinearGradientBrush(new Rectangle(14, y + 12, 40, 40), ControlPaint.Light(c, 0.4f), c, 45f)) g.FillEllipse(b, 14, y + 12, 40, 40);
       g.DrawString(list[i][0], font, Brushes.Black, 64, y + 10);
       g.DrawString(list[i][1], small, Brushes.Gray, 64, y + 36);
     }
+    // 聊天的标题栏（先画，关闭按钮在它上面）
+    if (current != null) g.FillRectangle(Brushes.White, SIDE + 1, 0, w - SIDE - 1, TOP);
     // 关闭按钮
     g.DrawString("✕", font, Brushes.DimGray, CloseButton.X + 14, 6);
     if (current == null) {
@@ -175,21 +197,23 @@ public class Pigeon : Form {
     }
     // 聊天标题、消息、输入框
     g.DrawString(current, head, Brushes.Black, SIDE + 20, 18);
-    g.DrawLine(Pens.Gainsboro, SIDE, TOP, w, TOP);
+    g.DrawLine(line, SIDE, TOP, w, TOP);
     int my = TOP + 20;
     foreach (var m in chats[current]) {
       var size = g.MeasureString(m[1], font);
       int bw = (int)size.Width + 20, bh = (int)size.Height + 12;
       int bx = m[0] == "me" ? w - 30 - bw : SIDE + 30;
-      g.FillRectangle(new SolidBrush(m[0] == "me" ? Color.FromArgb(149, 236, 105) : Color.White), bx, my, bw, bh);
+      var bubble = Round(new Rectangle(bx, my, bw, bh), 12);
+      if (m[0] == "me") g.FillPath(new SolidBrush(Color.FromArgb(214, 223, 255)), bubble);
+      else { g.FillPath(Brushes.White, bubble); g.DrawPath(line, bubble); }
       g.DrawString(m[1], font, Brushes.Black, bx + 10, my + 6);
       my += bh + 14;
     }
     var ib = InputBox;
     g.FillRectangle(Brushes.White, ib);
-    g.DrawLine(Pens.Gainsboro, ib.X, ib.Y, ib.Right, ib.Y);
+    g.DrawLine(line, ib.X, ib.Y, ib.Right, ib.Y);
     g.DrawString(input + (focus == "input" ? "|" : ""), font, Brushes.Black, ib.X + 16, ib.Y + 14);
-    g.FillRectangle(new SolidBrush(Color.FromArgb(7, 193, 96)), SendButton);
+    g.FillPath(new SolidBrush(Accent), Round(SendButton, 8));
     g.DrawString("发送", font, Brushes.White, SendButton.X + 27, SendButton.Y + 6);
   }
 }

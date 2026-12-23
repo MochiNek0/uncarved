@@ -1220,9 +1220,11 @@ const OMITTED_KEEP_TEXT = "(older screenshot and element list removed; the text 
  * 投影（I-4）：只有最近 keep 次回复的 computer 结果带截图和控件列表（还有单步之后的提醒），更早的换成一句话，"Done: …" 这类文字留着。
  * 旧截图上的东西已经变了，旧列表的编号也已经作废，每轮重发它们只是花钱：子会话轮数多的任务（资源管理器）这部分是输入的大头。
  * 一次回复里调用了几次 computer 时（模型常把填一张表单拆成几次调用），只有最后一次的截图留着：前面几次的截图模型本来就没看过。
+ * batch 大于 1 时成批省略：看得见的在 keep 到 keep + batch - 1 个之间，攒够 batch 个才一起省。每省一次，被省的那条消息往后的前缀都和上一轮不同，
+ * 读不到缓存；一个一个省就是每轮都这样（设计文档 5.3 第 5 项），成批省是每 batch 轮一次。留文字的范围（keepTexts）也跟着成批挪。
  * 只动工具结果里本工具产生的块，模型的输出不碰（I-6）。没有要省的时原样返回同一个数组。
  */
-export function elideOldLooks(messages: readonly Message[], keep: number, keepTexts = 0): Message[] {
+export function elideOldLooks(messages: readonly Message[], keep: number, keepTexts = 0, batch = 1): Message[] {
   const isLook = (b: Block) =>
     b.origin.by === "tool" &&
     b.origin.name === "computer" &&
@@ -1246,14 +1248,18 @@ export function elideOldLooks(messages: readonly Message[], keep: number, keepTe
     if (m.content.some(isLook)) at.push([i, -1]);
     m.content.forEach((b, j) => void (b.kind === "tool_result" && b.content.some(isLook) && at.push([i, j])));
   });
-  // 每条消息（一次回复的全部结果）只有最后一个算数；这些里面再留最近 keep 个
+  // 每条消息（一次回复的全部结果）只有最后一个算数；这些里面省掉最早的 dropped 个（batch 的整数倍），留下的至少 keep 个
   const lastOf = at.filter(([i], n) => at[n + 1]?.[0] !== i);
-  const kept = new Set(lastOf.slice(Math.max(0, lastOf.length - keep)));
+  const step = Math.max(1, Math.floor(batch));
+  const dropped = Math.floor(Math.max(0, lastOf.length - keep) / step) * step;
+  const kept = new Set(lastOf.slice(dropped));
   const drop = at.filter((p) => !kept.has(p));
   if (!drop.length) return messages as Message[];
+  // 留不留文字按所在消息在 lastOf 里的位置算（同一条消息里前面几次调用跟着最后一次），只随 dropped 变：dropped 不变时每轮的结果一样
+  const rank = new Map(lastOf.map(([i], n) => [i, n]));
   const out = [...messages];
-  drop.forEach(([i, j], n) => {
-    const withText = n >= drop.length - keepTexts;
+  drop.forEach(([i, j]) => {
+    const withText = rank.get(i)! >= dropped - keepTexts;
     if (j < 0) {
       const all = out[i]!.content;
       out[i] = { ...out[i]!, content: [...all.filter((c) => !isLook(c)), ...replace(all, withText)] };
@@ -1298,6 +1304,11 @@ export function elideOldReads(messages: readonly Message[], keep: number): Messa
 
 /** 等待期间多久查一次急停 */
 const STOP_POLL_MS = 250;
+
+/** 两个窗口范围一样（脚本的 look() 据此沿用上一次截图的尺寸）；任一个没有时不算一样 */
+export function sameRect(a: Rect | undefined, b: Rect | undefined): boolean {
+  return !!a && !!b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
 
 /**
  * 等 ms，期间每 STOP_POLL_MS 查一次急停（驱动有 check 时）：急停是辅助进程收到命令时查的，wait、sleep、按住键的时候没有命令，
@@ -1823,8 +1834,12 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
   };
 
   /** 截图，再读前台窗口的控件；读不到控件不影响截图，只是这次没有列表 */
-  /** mark：在截图上标出上一次点在哪里（屏幕坐标）；draw：编号画在截图上（脚本的 look() 不交图，不画） */
-  async function look(d: Driver, signal: AbortSignal, mark?: { x: number; y: number }, draw = true): Promise<Look> {
+  /**
+   * mark：在截图上标出上一次点在哪里（屏幕坐标）；draw：编号画在截图上（脚本的 look() 不交图，不画）。
+   * reuse：脚本的 look() 不交图，截图只为了知道截的是哪块显示器、怎么换算坐标。前台窗口的位置大小和 reuse 那次一样时显示器也一样，
+   * 沿用它的尺寸、位置，不再截（截一张约 95 ms，其中抓屏约 65 ms；merge 一局两三百次 look()）。图还是 reuse 的旧图，脚本结束时会重新截
+   */
+  async function look(d: Driver, signal: AbortSignal, mark?: { x: number; y: number }, draw = true, reuse?: Look): Promise<Look> {
     let screen: Screen;
     let elements: Element[] = [];
     let title: string | undefined;
@@ -1833,14 +1848,29 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     const started = Date.now();
     let window: (Rect & { hidden?: true; own?: true }) | undefined;
     for (;;) {
-      screen = await d.screenshot(MAX_SIDE, signal, JPEG_QUALITY, mark);
+      let same = false;
+      if (reuse?.window && d.window) {
+        try {
+          window = await d.window(signal);
+          same = sameRect(window, reuse.window);
+        } catch (err) {
+          if (err instanceof StoppedError) throw err;
+          signal.throwIfAborted();
+        }
+      }
       elements = [];
       full = false;
-      try {
-        window = d.window ? await d.window(signal) : undefined;
-      } catch (err) {
-        if (err instanceof StoppedError) throw err;
-        signal.throwIfAborted();
+      if (same) {
+        const { data, mediaType, width, height, left, top, shotWidth, shotHeight } = reuse!;
+        screen = { data, mediaType, width, height, ...(left !== undefined ? { left } : {}), ...(top !== undefined ? { top } : {}), shotWidth, shotHeight };
+      } else {
+        screen = await d.screenshot(MAX_SIDE, signal, JPEG_QUALITY, mark);
+        try {
+          window = d.window ? await d.window(signal) : undefined;
+        } catch (err) {
+          if (err instanceof StoppedError) throw err;
+          signal.throwIfAborted();
+        }
       }
       // jade 自己的窗口：控件、文字、OCR 都不读（OWN_NOTE）
       if (window?.own) break;
@@ -2220,7 +2250,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     const host: ScriptHost = {
       // ended：脚本结束了（急停、超时、worker 没了），正在做的 act 做完这一步就停
       async look() {
-        view = last = await look(d, signal, undefined, false);
+        view = last = await look(d, signal, undefined, false, last);
         state.moved = false;
         state.scrolled = false;
         return lookData(view);

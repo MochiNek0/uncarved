@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, REPEAT_LIMIT, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
+import { blind, sameRect, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, REPEAT_LIMIT, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
 import { ESC_TWICE_MS, StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
 import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
 import { CSHARP, virtualKey, windowsDriver } from "../plugins/computer/windows.ts";
@@ -943,6 +943,31 @@ describe("elideOldLooks", () => {
     const before = await history(2);
     expect(elideOldLooks(before, 2)).toBe(before);
   });
+
+  test("in batches, older screenshots stay until a whole batch can go, so the prefix only changes once a batch", async () => {
+    const h = await history(9, undefined, ["Tom: Lunch on Friday?"]);
+    const shown = (n: number) =>
+      elideOldLooks(h.slice(0, 2 * n), 2, 1, 4)
+        .filter((m) => m.role === "user")
+        .map(kinds)
+        .map((k) => (k.includes("image") ? "look" : (k.at(-1) ?? "")));
+    // 2 到 5 张之间都留着；第 6 张来时一起省掉最早的 4 张
+    expect(shown(5)).toEqual(["look", "look", "look", "look", "look"]);
+    expect(shown(6)).toEqual(["(older", "(older", "(older", "(older", "look", "look"]);
+    expect(shown(9)).toEqual(["(older", "(older", "(older", "(older", "look", "look", "look", "look", "look"]);
+    // 留文字的是省掉的里面最近的那一屏（keepTexts = 1），之后几轮都不变
+    const texts = (n: number) =>
+      elideOldLooks(h.slice(0, 2 * n), 2, 1, 4)
+        .filter((m) => m.role === "user")
+        .slice(0, 4)
+        .map((m) => ((m.content[0] as { content: Block[] }).content.at(-1) as { text: string }).text.includes("the text that screen showed"));
+    expect(texts(6)).toEqual([false, false, false, true]);
+    expect(texts(9)).toEqual(texts(6));
+    // 前 6 张时省出来的消息，到第 9 张时逐字一样：前缀没变，缓存读得到
+    expect(elideOldLooks(h.slice(0, 18), 2, 1, 4).slice(0, 12)).toEqual(elideOldLooks(h.slice(0, 12), 2, 1, 4));
+    // batch 1 和不给一样
+    expect(elideOldLooks(h, 2, 1, 1)).toEqual(elideOldLooks(h, 2, 1));
+  });
 });
 
 describe("visible text", () => {
@@ -1701,6 +1726,23 @@ return l.text.find((t) => t.startsWith("The word"));`,
     expect(calls.filter((c) => !c.startsWith("shot"))).toEqual(["click 63 534 left 1", "type hi"]);
     // look() 不发图，最后截一张
     expect((r.content as Block[]).filter((b) => b.kind === "image")).toHaveLength(1);
+  });
+
+  test("look() in a script takes no new screenshot while the active window stays where it was", async () => {
+    const shots = async (o: Opts) => {
+      const { calls, run } = setup({ elements: FORM, ...o });
+      const r = await run({ code: "for (let i = 0; i < 3; i++) await look(); const l = await look(); return l.elements[2].x;" });
+      // 坐标照样按截图换算
+      expect(allText(r)).toContain("It returned: 50");
+      return calls.filter((c) => c.startsWith("shot")).length;
+    };
+    // 第一次 look() 截一张，后面三次沿用，脚本结束时再截一张
+    expect(await shots({ window: { x: 0, y: 0, width: 2560, height: 1440 } })).toBe(2);
+    // 驱动报不出窗口范围时每次都截
+    expect(await shots({})).toBe(5);
+    expect(sameRect({ x: 0, y: 0, width: 10, height: 10 }, { x: 0, y: 0, width: 10, height: 10 })).toBe(true);
+    expect(sameRect({ x: 0, y: 0, width: 10, height: 10 }, { x: 1, y: 0, width: 10, height: 10 })).toBe(false);
+    expect(sameRect(undefined, { x: 0, y: 0, width: 10, height: 10 })).toBe(false);
   });
 
   test("look() gives screenshot coordinates of element centers", async () => {
