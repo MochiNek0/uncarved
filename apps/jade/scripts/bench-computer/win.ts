@@ -1,6 +1,8 @@
 // 评测台在 Windows 上要做的杂事：查进程、关进程、开浏览器、关资源管理器窗口、读计算器的显示。都经 PowerShell。
 
 import { execFile, spawn } from "node:child_process";
+import { existsSync, rmSync } from "node:fs";
+import path from "node:path";
 import { findBrowser } from "../../plugins/screenshot/tool.ts";
 
 export function ps(script: string, timeoutMs = 30_000): Promise<string> {
@@ -53,6 +55,35 @@ export async function openBrowser(url: string, profile: string, cleanup: (fn: ()
   // 新进程不一定能抢到前台（用户刚在别的窗口里操作过时 Windows 不让）。没抢到时子会话先看到别的窗口，
   // 会去任务栏上找浏览器，点开用户自己的 Chrome（个人资料选择窗口），后面几次运行都被它挡着：这一次不算，报出来
   if (!(await focusProfile(profile))) throw new Error("the bench browser could not be brought to the front; another window kept focus");
+}
+
+/**
+ * 在 jade 自己的浏览器里打开（--web jade）：用这次运行的 jade 的用户目录起一个无头的浏览器，带调试端口，jade 起来以后接上它（jade-browser.ts 的 running）。
+ * 没有窗口，不抢前台；等它写出 DevToolsActivePort 再返回，不然 jade 会自己另起一个空白的
+ */
+export async function openJadeBrowser(url: string, profile: string, cleanup: (fn: () => Promise<void>) => void): Promise<void> {
+  const exe = findBrowser();
+  if (!exe) throw new Error("no Chrome or Edge found (set JADE_BROWSER)");
+  rmSync(path.join(profile, "DevToolsActivePort"), { force: true });
+  const child = spawn(
+    exe,
+    ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--window-size=1280,800", url],
+    { detached: true, stdio: "ignore" },
+  );
+  child.unref();
+  cleanup(async () => {
+    await ps(
+      `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like ${quote(`*--user-data-dir=${profile}*`)} } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+    ).catch(() => {});
+  });
+  for (let i = 0; i < 150; i++) {
+    if (existsSync(path.join(profile, "DevToolsActivePort"))) {
+      await new Promise((r) => setTimeout(r, 1500));
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error("jade's browser did not start");
 }
 
 /**

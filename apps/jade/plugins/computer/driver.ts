@@ -295,6 +295,11 @@ export interface Driver {
    * 子会话只看得见前台窗口，要去别的窗口时原来只能按 alt+tab、点任务栏去碰运气（两个 Chrome 时进了另一个，2026-12-04）。目前只有 Windows 的驱动有
    */
   windows?(signal: AbortSignal): Promise<WindowInfo[]>;
+  /**
+   * 在 jade 自己的浏览器里打开网址，并把它当作前台窗口（jade-browser.ts）：之后截图、点击、打字都在那个浏览器里，经 DevTools 协议，
+   * 不动用户的鼠标键盘、不换系统的前台窗口。返回一句做了什么；找不到 Chrome / Edge 时没有这个方法
+   */
+  open?(url: string, signal: AbortSignal): Promise<string>;
   /** 把 windows() 里的一个窗口换到前台（最小化的先还原）；不在了、换不过去时报错 */
   activate?(id: number, signal: AbortSignal): Promise<void>;
   close(): void;

@@ -1231,7 +1231,7 @@ describe("OCR regions read by the model", () => {
     const asked: Block[][] = [];
     const read = async (content: Block[]) => (asked.push(content), "1: 蔻依小猪包\n2: 发送\n3:");
     const tool = computerTool({ driver: () => driver, read });
-    const list = listOf(await tool.firstLook(new AbortController().signal));
+    const list = listOf((await tool.execute({ action: "screenshot" }, { signal: new AbortController().signal } as never)).content as Block[]);
     expect(list).toContain(READ_NOTE);
     expect(list).toContain('[1] text "蔻依小猪包"');
     expect(list).toContain('[2] text "发送"');
@@ -1256,7 +1256,7 @@ describe("OCR regions read by the model", () => {
         throw new Error("500 QuotaExceeded");
       },
     });
-    const list = listOf(await tool.firstLook(new AbortController().signal));
+    const list = listOf((await tool.execute({ action: "screenshot" }, { signal: new AbortController().signal } as never)).content as Block[]);
     expect(list).toContain(OCR_NOTE);
     expect(list).toContain('[1] text "寇依小猪包"');
     expect(list).not.toContain("[2]");
@@ -1266,6 +1266,17 @@ describe("OCR regions read by the model", () => {
     }
     expect(asked).toBe(2);
     expect(calls.filter((c) => c.startsWith("crops"))).toHaveLength(2);
+  });
+
+  test("the look handed over with the task does not ask the model: the window in front is often not the one the task is about", async () => {
+    const { calls, driver } = fakeDriver({ elements: [], ocr, crops: true });
+    let asked = 0;
+    const tool = computerTool({ driver: () => driver, read: async () => (asked++, "1: x") });
+    const list = listOf(await tool.firstLook(new AbortController().signal));
+    expect(list).toContain(OCR_NOTE);
+    expect(list).toContain('[1] text "寇依小猪包"');
+    expect(asked).toBe(0);
+    expect(calls.some((c) => c.startsWith("crops"))).toBe(false);
   });
 
   test("many pieces are read in batches at the same time; a batch that fails falls back to the OCR text alone", async () => {
@@ -1280,7 +1291,7 @@ describe("OCR regions read by the model", () => {
         return Array.from({ length: 16 }, (_, i) => `${i + 1}: 第${i + 1}行`).join("\n");
       },
     });
-    const list = listOf(await tool.firstLook(new AbortController().signal));
+    const list = listOf((await tool.execute({ action: "screenshot" }, { signal: new AbortController().signal } as never)).content as Block[]);
     expect(calls.filter((c) => c.startsWith("crops"))).toEqual([`crops ${Array.from({ length: 16 }, (_, i) => i + 1).join(",")}`, "crops 1,2,3,4"]);
     expect(list).toContain('[16] text "第16行"');
     expect(list).toContain('[17] text "行 17"');

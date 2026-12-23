@@ -3,7 +3,7 @@
 //
 //   bun scripts/bench-computer.ts [--tasks notepad,form] [--runs 3] [--mode yolo|auto] [--label <name>]
 //                                 [--timeout <minutes>] [--baseline <report.json>] [--keep] [--list]
-//                                 [--computer labels=false,ring=false]
+//                                 [--computer labels=false,ring=false] [--web window|jade]
 //
 // 它真的会操作这台电脑：运行期间别碰键鼠，鼠标移到屏幕左上角能停下当前任务（computer 工具的急停）。
 // 每次运行用 jade -p --json，JADE_COMPUTER=1，临时 JADE_HOME（从 ~/.jade 或 $JADE_HOME 复制 .env、models.json、config.json，
@@ -19,6 +19,7 @@ import { childSessions, metrics, parseLog, summarize, table, timeTable, type Rep
 import { startSite } from "./bench-computer/site.ts";
 import { TASKS, type Ctx, type Task } from "./bench-computer/tasks.ts";
 import { kill, killTree, pids } from "./bench-computer/win.ts";
+import { browserProfile } from "../plugins/computer/jade-browser.ts";
 
 const SUFFIX = "\n\nUse the use_computer tool for this task, and no other tool.";
 
@@ -54,7 +55,14 @@ function args() {
     ) as Record<string, unknown>,
     keep: a.includes("--keep"),
     list: a.includes("--list"),
+    // 网页任务在哪里开：window 是一个看得见的浏览器窗口（以前的做法），jade 是 jade 自己的无头浏览器（jade-browser.ts）
+    web: web(get("--web") ?? "window"),
   };
+}
+
+function web(v: string): "window" | "jade" {
+  if (v !== "window" && v !== "jade") throw new Error("--web must be window or jade");
+  return v;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -164,7 +172,7 @@ async function runOnce(task: Task, run: number, o: ReturnType<typeof args>, home
 
   const dir = mkdtempSync(path.join(os.tmpdir(), `jade-bench-${task.id}-`));
   const cleanups: (() => void | Promise<void>)[] = [];
-  const ctx: Ctx = { dir, token: randomBytes(3).toString("hex"), site, cleanup: (fn) => cleanups.push(fn) };
+  const ctx: Ctx = { dir, token: randomBytes(3).toString("hex"), site, cleanup: (fn) => cleanups.push(fn), ...(o.web === "jade" ? { jadeProfile: browserProfile(home) } : {}) };
   try {
     await task.setup?.(ctx);
     const started = Date.now();
@@ -224,7 +232,8 @@ async function main() {
   const configFile = path.join(home, "config.json");
   const config = existsSync(configFile) ? (JSON.parse(readFileSync(configFile, "utf8")) as Record<string, Record<string, unknown>>) : {};
   config["jade/approval"] = { ...config["jade/approval"], mode: o.mode };
-  config["jade/computer"] = { ...config["jade/computer"], ...o.computer };
+  // --web jade：网页在评测台先起的 jade 的浏览器里；用户自己的 Chrome 里装着扩展时也不去用它
+  config["jade/computer"] = { ...config["jade/computer"], ...(o.web === "jade" ? { userChrome: false } : {}), ...o.computer };
   writeFileSync(configFile, JSON.stringify(config, null, 2));
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);

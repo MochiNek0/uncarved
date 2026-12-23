@@ -34,6 +34,15 @@ const opening = new Map<string, Control>();
 let driver: Driver | undefined;
 let driverFactory: (() => Driver) | undefined;
 let browserModule: typeof import("./browser.ts") | undefined;
+/** jade 自己的浏览器（jade-browser.ts）：找到 Chrome / Edge 时才有；整个进程共用，同驱动 */
+let jadeModule: typeof import("./jade-browser.ts") | undefined;
+let jadeBrowser: import("./jade-browser.ts").JadeBrowser | undefined;
+/** 用户的 Chrome 里 jade 的窗口（chrome-tab.ts，经扩展）：扩展连着时优先用它，jade 的浏览器是后备。只有 Windows（扩展只在 Windows 上接） */
+let chromeTab: import("./chrome-tab.ts").ChromeTab | undefined;
+/** 配置 browserWindow: true：jade 的浏览器开成看得见的窗口（默认无头） */
+let browserWindow = false;
+/** 配置 userChrome: false：不在用户的 Chrome 里开 jade 的窗口，只用 jade 自己的浏览器（评测台 --web jade） */
+let userChrome = true;
 let browserLoading: Promise<typeof import("./browser.ts")> | undefined;
 
 /**
@@ -51,6 +60,7 @@ let warnedLinux = false;
 /** 当前系统的驱动和浏览器扩展模块都按需加载：默认关闭 computer use 时启动不加载它们 */
 async function loadDriver(): Promise<void> {
   if (driverFactory || !platform) return;
+  await loadJadeBrowser();
   if (platform === "windows") {
     driverFactory = (await import("./windows.ts")).windowsDriver;
     await loadBrowser();
@@ -171,8 +181,20 @@ function prepareExtension(h: string): string {
 const newDriver = (): Driver => {
   const d = driverFactory!();
   void startBrowser();
-  return platform === "windows" ? browserModule!.browserDriver(d, liveBridge) : d;
+  const desk = platform === "windows" ? browserModule!.browserDriver(d, liveBridge) : d;
+  return jadeModule && jadeBrowser ? jadeModule.jadeBrowserDriver(desk, { jade: jadeBrowser, ...(chromeTab ? { chrome: chromeTab } : {}) }) : desk;
 };
+
+/** 找 Chrome / Edge（JADE_BROWSER 可以指定），找到就准备好 jade 的浏览器（用的时候才起） */
+async function loadJadeBrowser(): Promise<void> {
+  if (jadeModule || !home) return;
+  const { findBrowser } = await import("./find-browser.ts");
+  const exe = findBrowser(process.env);
+  if (!exe) return;
+  jadeModule = await import("./jade-browser.ts");
+  jadeBrowser = new jadeModule.JadeBrowser({ exe, profile: jadeModule.browserProfile(home), headless: !browserWindow });
+  if (platform === "windows" && userChrome) chromeTab = new (await import("./chrome-tab.ts")).ChromeTab(() => bridge);
+}
 
 /** /computer 里说浏览器扩展接上了没有 */
 function browserStatus(): string {
@@ -180,7 +202,13 @@ function browserStatus(): string {
   const conns = bridge?.conns() ?? [];
   if (conns.length) {
     const agents = conns.map((c) => /(Edg|Chrome)\/[\d.]+/.exec(c.hello?.agent ?? "")?.[0] ?? "a browser").join(", ");
-    return `Browser extension: connected (${agents}). In that browser, pages are read from the page itself.\n`;
+    const old = conns.some((c) => !(c.hello?.version && /^(0\.([3-9]|\d{2,})|[1-9])/.test(c.hello.version)));
+    return (
+      `Browser extension: connected (${agents}). In that browser, pages are read from the page itself` +
+      (old
+        ? ". It is an older version: reload it in chrome://extensions (it asks for the debugger permission) so that web tasks run in a window of jade's own in this browser, without your mouse and keyboard.\n"
+        : `, and web tasks run in a window of jade's own there through the debugger, without your mouse and keyboard (Chrome shows a "started debugging" bar meanwhile).\n`)
+    );
   }
   const why = extensionError ?? bridge?.error() ?? bridge?.rejected();
   const dir = home ? extensionDir(home) : "the browser-extension folder in jade's home";
@@ -196,6 +224,8 @@ export default definePlugin({
   async process(ctx) {
     on = ctx.config.enabled === true || process.env.JADE_COMPUTER === "1";
     home = ctx.home;
+    browserWindow = ctx.config.browserWindow === true || ctx.config.browserWindow === "true";
+    userChrome = !(ctx.config.userChrome === false || ctx.config.userChrome === "false");
     await startBrowser();
     const configFile = path.join(ctx.home, "config.json");
     /** 开、关（/computer on|off 和设置页）：从下一个会话起 */
@@ -257,13 +287,30 @@ export default definePlugin({
 
     ctx.service<Commands>("commands@1")?.register({
       name: "computer",
-      args: "[on|off|speech]",
+      args: "[on|off|speech|browser [hide]]",
       description: "computer use (beta): the model sees the screen and uses the mouse and keyboard",
       instant: true,
       async run(args, cmd) {
         const arg = args.trim();
-        if (arg !== "" && arg !== "on" && arg !== "off" && arg !== "speech") return "usage: /computer [on|off|speech]";
+        if (arg !== "" && arg !== "on" && arg !== "off" && arg !== "speech" && arg !== "browser" && arg !== "browser hide") return "usage: /computer [on|off|speech|browser [hide]]";
         if (platform === undefined) return `Computer use (beta) is not available on ${process.platform}.`;
+        if (arg === "browser" || arg === "browser hide") {
+          // jade 自己的浏览器开成看得见的窗口，用户在里面登录要用的网站（登录状态存在它的用户目录里）；hide 回到无头
+          await loadJadeBrowser();
+          if (!jadeBrowser || !jadeModule) return "jade's own browser needs Chrome or Edge (or JADE_BROWSER pointing to one), and none was found.";
+          const show = arg === "browser";
+          try {
+            await jadeBrowser.reopen(!show);
+            if (show) await jadeBrowser.ready(cmd.signal);
+          } catch (e) {
+            return `Could not open jade's browser: ${e instanceof Error ? e.message : String(e)}`;
+          }
+          const profile = jadeModule.browserProfile(ctx.home);
+          return show
+            ? `jade's browser is open as a window (its own profile in ${profile}). Sign in there to the sites computer use should use; it remembers them. ` +
+                "Computer use keeps working in this window while it is open; /computer browser hide closes it and goes back to working without a window."
+            : "jade's browser closed its window; from the next use it runs without a window again.";
+        }
         if (arg === "speech") {
           // watch 听声音用的本地转写程序和模型：用户要了才下载
           if (platform !== "windows") return "Hearing the sound in watch is only available on Windows.";
@@ -403,6 +450,8 @@ export default definePlugin({
         ...(off(ctx.config.ring) ? { ring: false } : {}),
         // 后台模式：按编号的点击、打字、select 改调控件自己的接口，不动用户的鼠标键盘。默认开（2026-12-23），配置 background: false 关
         ...(off(ctx.config.background) ? {} : { background: true }),
+        // jade 自己的浏览器：找到 Chrome / Edge 时工具描述里说怎么用（open）
+        ...(jadeBrowser ? { jadeBrowser: true } : {}),
         // 会动键鼠的调用做完把鼠标放回原处（用户这期间没动过时）；配置 restoreMouse: false 不放
         ...(off(ctx.config.restoreMouse) ? { restoreMouse: false } : {}),
       });

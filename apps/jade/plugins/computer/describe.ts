@@ -48,6 +48,7 @@ export function describeSteps(input: unknown): string {
     if (i.action === "key_up") return `release ${i.keys ?? ""}`;
     if (i.action === "wait") return `wait ${i.ms}ms`;
     if (i.action === "window") return `window ${(i as { window?: number }).window ?? ""}`;
+    if (i.action === "open") return `open ${(i as { url?: string }).url ?? ""}`;
     return String(i.action ?? "");
   };
   const i = (input ?? {}) as Step & { actions?: Step[]; steps?: Step[]; code?: unknown; title?: unknown };

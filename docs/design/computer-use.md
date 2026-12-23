@@ -443,3 +443,20 @@ OpenAI 12-14 发布的 Skydive（ChatGPT 的 macOS 桌面版里，Pro 和 Busine
    - 基线（`ds-catch2`，deepseek，默认设置，3 次）：3/3，点中 20 / 19 / 18，诱饵 0，点空 0，反应延迟中位数 190 / 177 / 193 ms；三次都写了一个脚本循环 look()、按按钮名字和角色找、act 点。脚本里时间的大头是 look() 读控件（一次 60 s 的脚本里 ui 20–49 s），每步等界面停下约 0.2 s。
    - 下一步：模型思考期间继续记录画面（MiniSkydive 的做法）在这个任务上测不出来（全靠脚本）；要测一步一轮时的实时，得有脚本写不了的任务（要看图判断的）。
 
+### 5.9 网页不占用户的鼠标键盘（2026-12-23）
+
+后台模式（5.6 第 16 项）之后仍有约三分之一的步骤要真键鼠（按键、按坐标点、拖、滚），截图也要目标窗口在前台。网页这一块改成整个经 DevTools 协议（CDP）：截图、读控件、点击、打字、按键、滚动、拖放都发给网页，不经过系统的键鼠，也不换系统的前台窗口。
+
+1. **jade 的浏览器**（`jade-browser.ts`）：`jadeBrowserDriver` 包在桌面驱动外面，窗口列表里多一个 `jade browser`；换到它（`window` 步骤）或者新的 `open` 动作（`{"action": "open", "url": …}`，打开网址并把它当作前台窗口）以后，驱动的方法都转给浏览器，换到别的窗口就回到桌面。这个模式下"屏幕"就是视口（1280×800 CSS 像素，`Emulation.setDeviceMetricsOverride`，deviceScaleFactor 1）。控件、文字、整页读、滚到某段文字、`<select>` 用扩展的 `dom.js`（`Page.addScriptToEvaluateOnNewDocument` 注入）；点击、按键 `Input.dispatchMouseEvent` / `dispatchKeyEvent`，打字 `Input.insertText`（中文不经过输入法），HTML5 拖放 `Input.setInterceptDrags` 加 `dispatchDragEvent`；等界面停下比较缩到 8% 的小截图，`baseline` 也一样。急停照旧：每次动网页之前问一次桌面驱动的 `check`（双击 Esc、左上角）。新交的任务先回到桌面（第一眼看用户的屏幕）。用不上的（OCR、编号画在图上、UIA 的后台接口、`at`）给空的结果，`zoom`、`watch` 报"还不能用"。只读主 frame。
+   - 背后有两种浏览器，`CdpTab` 是对一个标签页做的事，命令怎么送到浏览器由子类定：
+     - `JadeBrowser`：jade 自己的用户目录（`$JADE_HOME/computer-browser`）起的 Chrome / Edge，默认无头（完全不打扰），`/computer browser` 开成窗口去登录，`hide` 收回。已经开着时（上一次的 jade、评测台先起的）接上它。新标签页（`target=_blank`）自动跟过去。
+     - `ChromeTab`（`chrome-tab.ts`）：用户自己的 Chrome，经浏览器扩展 0.3（新加 `debugger`、`storage` 权限）。扩展在用户的 Chrome 里开一个不抢焦点的窗口，用 `chrome.debugger` 接上它的标签页，jade 的 CDP 命令经已有的 WebSocket（`browser.ts` 的 Bridge，新加了扩展往 jade 推的事件）转给它；登录状态是用户的。接着的时候 Chrome 顶上有"正在调试"的提示条（用户接受了），关掉就断开，下一次用时重新接。扩展只转发白名单里的命令（`CDP_ALLOWED`：Page、Runtime.evaluate、Input、两条 Emulation），读整个浏览器 cookie 这类一律拒绝，而且只对 jade 的那个标签页。
+     - 挑哪个：换到 jade 浏览器、`open` 时，扩展连着（0.3 起）就用用户的 Chrome，不然用 jade 自己的浏览器。配置 `userChrome: false` 只用后者（评测台 `--web jade`）。
+   - 放在哪个窗口（`bg-render` 实验，有窗口的 Chrome 经 CDP）：标签页不在前台时点击都送得到、截图都是新画面，差别在定时器和截图速度——后台标签页定时器停（焦点模拟后恢复，但截图 1–3 s），最小化的窗口截图约 3 s，被别的窗口挡住的单独窗口截图 44–68 ms、定时器有时停、开了焦点模拟（`Emulation.setFocusEmulationEnabled`）以后正常。所以是单独的窗口、不抢焦点，接上时开焦点模拟（两种浏览器都开）。
+   - 测试：`computer-jade-browser.test.ts`（真的无头 Chrome）、`computer-chrome-tab.test.ts`（无头 Edge 加载扩展：Chrome 159 不再认 `--load-extension`，加了 `DisableLoadExtensionCommandLineSwitch` 也不认；Edge 还认，ID 也对）。都用假的桌面驱动，跑完核对它只被问过急停：表单（含下拉框、勾选）、HTML5 拖放、中文加回车、ctrl+a、滚动、新标签页、换回桌面。
+   - `dom.js` 加了可拖动的元素（`draggable`，列表项是 listitem，别的叫 draggable）和有名字的列表（`ul`/`ol` 带 aria-label，常是放下去的地方），同 UI Automation；扩展读用户前台的 Chrome 时也受益。
+2. **交任务时的第一眼不请模型读字**（`firstLook`）：`--web jade` 冒烟时前台是用户的编辑器（Zed），UI Automation 读不到，OCR 之后请模型读拼图，第一眼花了 47 s，读的东西和任务无关、还发给了模型。现在第一眼只用系统 OCR，子会话要用那个窗口时再看一眼才请模型。
+3. **评测**：评测台 `--web jade`：网页任务先用这次运行的 jade 的用户目录起一个无头浏览器打开页面（`win.ts` 的 `openJadeBrowser`），jade 接上它，不开看得见的浏览器窗口。`ds-jade-web`（form、numbers、scroll、drag、chat、tictactoe、merge、catch 各 3 次，和 `ds-bg-default` 的看得见的窗口比）：23/24（merge 一次 5 分钟到时，最好的 128），catch 反应延迟中位数 104–116 ms（之前 125–168 ms）；轮数 +26%，多的是页面开在 jade 的浏览器里、前台是别的窗口，模型先要一步换过去（真用时模型直接 `open`，没有这一步）。用户的 Chrome 那条路评测台测不了（要用户的 Chrome 连到评测的 jade），只有上面的集成测试。
+   - 试过、撤掉了：网页任务并行跑（用户觉得没必要，只跑改动涉及的任务）。
+4. 没做：iframe、`zoom`、`watch` 在 jade 的浏览器里；无头 Chrome 的 User-Agent 带 HeadlessChrome，反爬的网站可能拦（用户的 Chrome 那条路没有这个问题）；桌面程序的 PostMessage（不占键鼠的另一半）。
+

@@ -223,7 +223,7 @@ const LIST_HEAD = "Elements in the active window";
 /** 控件列表满了（MAX_ELEMENTS 个）时接在列表后面 */
 const FULL_NOTE = `(the list stops at ${MAX_ELEMENTS} elements, so the window may have more that are not listed: to act on one, click it by its position in the screenshot, or scroll it into view)`;
 
-const STEPS = ["click", "select", "type", "key", "key_down", "key_up", "scroll", "move", "drag", "wait", "window"] as const;
+const STEPS = ["click", "select", "type", "key", "key_down", "key_up", "scroll", "move", "drag", "wait", "window", "open"] as const;
 type StepAction = (typeof STEPS)[number];
 
 /** 按键的别名 -> driver.ts 的键名。win、cmd、super 都是 meta：Windows 键、Command 键、徽标键 */
@@ -280,6 +280,8 @@ export interface ComputerOptions {
    * 放回调用开始时的位置。默认还；false 不还（index.ts 的配置 restoreMouse: false）
    */
   restoreMouse?: boolean;
+  /** 有 jade 自己的浏览器（驱动有 open）：工具描述里说怎么用 */
+  jadeBrowser?: boolean;
   /**
    * watch 时听声音（index.ts 用 speech.ts）：ready 为 true 时同时录电脑正在放的声音，录完交给 transcribe 转成文字；
    * 为 false（还没下载转写程序）时不录，报告里告诉模型用户可以用 /computer speech 装上。没有时不提声音
@@ -307,6 +309,8 @@ interface Step {
   option?: string;
   /** window：窗口列表里的编号 */
   window?: number;
+  /** open：在 jade 自己的浏览器里打开的网址 */
+  url?: string;
 }
 
 interface Input extends Step {
@@ -698,6 +702,7 @@ const STEP_PROPERTIES = {
     description: `wait: milliseconds, up to ${MAX_WAIT_MS}; click: hold the button down this long (long press), up to ${MAX_HOLD_MS}; key: hold the keys down this long, up to ${MAX_HOLD_MS}`,
   },
   window: { type: "integer", description: "window: the number of a window in the latest window list, to bring to the front" },
+  url: { type: "string", description: "open: the web address to open in jade's own browser (http, https or file)" },
 };
 
 /** 检查一步的参数；不对时返回错误说明。wins：最近一次的窗口列表（window 用） */
@@ -730,6 +735,24 @@ function check(s: Step, wins?: readonly WindowInfo[]): Op | string {
           return w.concealed
             ? `showed window ${n} ${JSON.stringify(w.title.slice(0, 60))} again (the program had hidden it) and brought it to the front`
             : `brought window ${n} ${JSON.stringify(w.title.slice(0, 60))} to the front`;
+        },
+      };
+    }
+    // jade 自己的浏览器（jade-browser.ts）：打开网址，并把它当作前台窗口；之后的步骤都在这个浏览器里做，不动用户的鼠标键盘
+    case "open": {
+      const url = typeof s.url === "string" ? s.url.trim() : "";
+      if (!/^(https?|file):\/\/\S+$/i.test(url)) return "open needs url: a full web address starting with http://, https:// or file://";
+      return {
+        needsPoint: false,
+        switches: true,
+        run: async (d, _, signal) => {
+          if (!d.open) throw new StepFailed("jade's own browser is not available here (no Chrome or Edge was found)");
+          try {
+            return await d.open(url, signal);
+          } catch (err) {
+            if (err instanceof StoppedError || signal.aborted) throw err;
+            throw new StepFailed(err instanceof Error ? err.message : String(err));
+          }
         },
       };
     }
@@ -1189,6 +1212,8 @@ export function explainSteps(input: unknown, view: Look | undefined, wins?: read
         return `release ${s.keys ?? "?"}`;
       case "wait":
         return realtime ? `wait ${s.ms} ms` : `wait up to ${s.ms} ms`;
+      case "open":
+        return `open ${clip(s.url ?? "", 200)} in jade's own browser (a separate browser profile; it does not use the user's mouse or keyboard)`;
       case "window": {
         const w = s.window !== undefined ? wins?.[s.window - 1] : undefined;
         if (!w) return `bring window ${s.window} to the front`;
@@ -1798,7 +1823,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
    * 一次交 54 块（jade 自己的终端），egg-alpha-004 想了 45 s 还没回。读不了（没有 read、出错、超时）的块用系统 OCR 的字
    */
   /** screenshot：这是一张新截图（不是 perform 里为找回元素重读），读字失败的计数只按截图算 */
-  async function readText(d: Driver, signal: AbortSignal, window: Rect | undefined, screenshot: boolean): Promise<{ elements: Element[]; by: "system" | "model" }> {
+  async function readText(d: Driver, signal: AbortSignal, window: Rect | undefined, screenshot: boolean, askModel = true): Promise<{ elements: Element[]; by: "system" | "model" }> {
     // 中心在前台窗口外面的行是别的窗口的字（后面露出来的 jade 终端），点不到也不该点：不列，也不请模型读
     const inside = (l: OcrLine) => {
       if (!window) return true;
@@ -1806,7 +1831,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       return cx >= window.x && cx < window.x + window.width && cy >= window.y && cy < window.y + window.height;
     };
     const lines = (await d.ocr!(MAX_TEXT_CHARS, signal)).filter(inside);
-    if (!opts.read || !d.crops || readFailures >= MAX_READ_FAILURES || !lines.length) return { elements: ocrElements(lines), by: "system" };
+    if (!askModel || !opts.read || !d.crops || readFailures >= MAX_READ_FAILURES || !lines.length) return { elements: ocrElements(lines), by: "system" };
     const pending = lines.filter((l) => !l.hash || !readCache.has(l.hash)).slice(0, MAX_READ);
     const batches: OcrLine[][] = [];
     for (let k = 0; k < pending.length; k += READ_BATCH) batches.push(pending.slice(k, k + READ_BATCH));
@@ -1844,7 +1869,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
    * reuse：脚本的 look() 不交图，截图只为了知道截的是哪块显示器、怎么换算坐标。前台窗口的位置大小和 reuse 那次一样时显示器也一样，
    * 沿用它的尺寸、位置，不再截（截一张约 95 ms，其中抓屏约 65 ms；merge 一局两三百次 look()）。图还是 reuse 的旧图，脚本结束时会重新截
    */
-  async function look(d: Driver, signal: AbortSignal, mark?: { x: number; y: number }, draw = true, reuse?: Look): Promise<Look> {
+  async function look(d: Driver, signal: AbortSignal, mark?: { x: number; y: number }, draw = true, reuse?: Look, askModel = true): Promise<Look> {
     let screen: Screen;
     let elements: Element[] = [];
     let title: string | undefined;
@@ -1899,7 +1924,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       if (d.texts) texts = fitText(visibleText(await d.texts(MAX_TEXT_CHARS * 4, signal), elements), MAX_TEXT_CHARS);
       // UI Automation 在这个窗口里读不到东西（微信 4.x、游戏）：用 OCR 从屏幕上读字，每行作为 text 加进列表，按编号点
       if (d.ocr && blind(elements, texts)) {
-        const read = await readText(d, signal, window, true);
+        const read = await readText(d, signal, window, true, askModel);
         if (read.elements.length) {
           elements = [...elements, ...read.elements];
           ocr = read.by;
@@ -2336,7 +2361,9 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       const d = driverOf();
       // 交了新任务：用户又开口了，清掉上一次双击 Esc 记下的停
       await d.resume?.(signal);
-      last = await look(d, signal);
+      // 不请模型读字：交任务时前台常是和任务无关的窗口（用户的编辑器），读一屏要几秒到几十秒，内容也不该发给模型。
+      // 系统 OCR 照读；子会话要用那个窗口时再看一眼就会请模型读（2026-12-23 --web jade 的 form：前台是 Zed，第一眼花了 47 s）
+      last = await look(d, signal, undefined, true, undefined, false);
       // 窗口列表：要去的窗口不在前台时（jade 的终端在前面），子会话按编号换过去，不用 alt+tab、点任务栏碰运气
       let list: Block | undefined;
       try {
@@ -2365,6 +2392,13 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           "with the video's progress and the captions and on-screen comments shown meanwhile" +
           (opts.speech?.ready() ? ", and what is said (the sound playing on the computer, turned into text)" : "") +
           "; it clicks nothing. A single screenshot shows only one moment of a video. ") +
+      (opts.jadeBrowser
+        ? "For a task on a website, open the page with action open and url: it opens in jade's own browser, which runs in the background, " +
+          "so the user can go on using the mouse and keyboard; every later step (screenshots, clicks, typing, keys, scrolling) happens inside it until you bring another window to the front. " +
+          "It appears in the window list as \"jade browser\" (a window of its own in the user's Chrome when the browser extension is connected, so the user's sign-ins are there; otherwise a separate browser). " +
+          "If a site there asks to sign in, stop and report it instead of signing in yourself (in the separate browser the user signs in once with /computer browser). " +
+          "Work in the user's own browser windows only when the task is about a page already open there. "
+        : "") +
       "Give either action (one step) or actions (a list of steps run in order, then one screenshot). " +
       "Each round trip is expensive, so put steps whose outcome you can predict into one actions list, " +
       `e.g. ${hints.example}; ` +

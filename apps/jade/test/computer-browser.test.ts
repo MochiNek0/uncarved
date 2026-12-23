@@ -280,6 +280,7 @@ function fakeBase(title: string, uia: Element[]): Driver & { asked: string[] } {
 function fakeBridge(answer: (cmd: string, args: { fn?: string; args?: Record<string, unknown> }) => unknown): Bridge & { calls: string[] } {
   const calls: string[] = [];
   const conn: Conn = {
+    onEvent: () => () => {},
     async request<T>(cmd: string, args: object) {
       const a = args as { fn?: string };
       calls.push(a.fn ? `${cmd} ${a.fn}` : cmd);

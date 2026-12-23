@@ -89,6 +89,9 @@ globalThis.__jade = (() => {
     if (tag === "IFRAME" || tag === "FRAME" || tag === "HTML" || tag === "BODY") return null;
     if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) return "edit";
     if (el.hasAttribute("onclick") || (el.hasAttribute("tabindex") && el.tabIndex >= 0)) return "clickable";
+    // 拖得动的（HTML5 拖放，指针常是 grab 不是手形）和有名字的列表（常是放下去的地方）：UI Automation 里是 listitem、list，按编号拖
+    if (el.draggable === true && tag !== "A" && tag !== "IMG") return tag === "LI" ? "listitem" : "draggable";
+    if ((tag === "UL" || tag === "OL") && (el.getAttribute("aria-label") || "").trim()) return "list";
     // 手形指针、父元素不是：网页自己做的按钮、下拉选项、规格选项（淘宝的"从低到高"）。里面继承了手形的不再算
     if (style(el).cursor === "pointer") {
       const p = up(el);

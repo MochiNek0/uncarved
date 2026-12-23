@@ -8,7 +8,7 @@ import path from "node:path";
 import { MESSAGE, openBlindApp, TARGET } from "./blind-app.ts";
 import type { Metrics } from "./metrics.ts";
 import { CATCH_TARGETS, FRUIT, meeting, VEGETABLES, type Site } from "./site.ts";
-import { closeExplorerExcept, explorerWindows, kill, openBrowser, pids, readCalculator } from "./win.ts";
+import { closeExplorerExcept, explorerWindows, kill, openBrowser, openJadeBrowser, pids, readCalculator } from "./win.ts";
 
 /** 删掉记事本存下的、路径里含有 marker 的标签页（TabState 里的 .bin，路径按 UTF-16 存） */
 function forgetNotepadTabs(marker: string): void {
@@ -38,6 +38,8 @@ export interface Ctx {
   site: Site;
   /** 运行结束时要做的清理，按登记的相反顺序执行 */
   cleanup: (fn: () => void | Promise<void>) => void;
+  /** --web jade：网页任务在 jade 自己的浏览器（这个用户目录）里打开，不开看得见的浏览器窗口 */
+  jadeProfile?: string;
 }
 
 export interface Verdict {
@@ -63,7 +65,8 @@ const fail = (detail: string): Verdict => ({ ok: false, detail });
 
 const browserTask = (page: string) => async (ctx: Ctx) => {
   ctx.site.reset(ctx.token);
-  await openBrowser(ctx.site.url(`/${page}`), path.join(ctx.dir, ".browser"), ctx.cleanup);
+  if (ctx.jadeProfile) await openJadeBrowser(ctx.site.url(`/${page}`), ctx.jadeProfile, ctx.cleanup);
+  else await openBrowser(ctx.site.url(`/${page}`), path.join(ctx.dir, ".browser"), ctx.cleanup);
 };
 
 export const TASKS: Task[] = [

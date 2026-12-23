@@ -44,6 +44,8 @@ export interface Conn {
   /** 扩展连上时报的：版本、浏览器的 userAgent */
   hello?: { version?: string; agent?: string };
   request<T>(cmd: string, args: object, signal: AbortSignal, ms?: number): Promise<T>;
+  /** 扩展推过来的事件（0.3 起：jade 的标签页上的 CDP 事件，chrome-tab.ts）；返回取消函数 */
+  onEvent(fn: (e: { name: string; data: Record<string, unknown> }) => void): () => void;
 }
 
 export interface Bridge {
@@ -234,8 +236,13 @@ export function startBridge(opts: BridgeOptions): Bridge {
     let next = 0;
     let ended = false;
     const waiting = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+    const listeners = new Set<(e: { name: string; data: Record<string, unknown> }) => void>();
     const conn: Conn & { wire: Wire } = {
       wire,
+      onEvent(fn) {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
       request<T>(cmd: string, args: object, signal: AbortSignal, ms = REQUEST_MS): Promise<T> {
         return new Promise<T>((resolve, reject) => {
           if (ended) return reject(new Error("the browser extension disconnected"));
@@ -296,7 +303,7 @@ export function startBridge(opts: BridgeOptions): Bridge {
     }
     return {
       message(text) {
-        let m: { id?: number; ok?: boolean; result?: unknown; error?: string; hello?: Conn["hello"]; nonce?: unknown; proof?: unknown };
+        let m: { id?: number; ok?: boolean; result?: unknown; error?: string; hello?: Conn["hello"]; nonce?: unknown; proof?: unknown; event?: { name?: unknown; data?: unknown } };
         try {
           m = JSON.parse(text);
         } catch {
@@ -314,6 +321,11 @@ export function startBridge(opts: BridgeOptions): Bridge {
           if (m.hello) conn.hello = m.hello;
           live.add(conn);
           wire.send(JSON.stringify({ welcome: proof(key, "jade", m.nonce) }));
+          return;
+        }
+        if (m.event && typeof m.event.name === "string") {
+          const e = { name: m.event.name, data: (m.event.data ?? {}) as Record<string, unknown> };
+          for (const l of listeners) l(e);
           return;
         }
         if (m.id === undefined) return;
@@ -573,7 +585,7 @@ interface Attached {
  * read 时页面没滚到底：滚到底，看它会不会加载出更多（高度变了、稳住），会就再读一遍交回更长的，不会就说没有更多（below: false），
  * 最后滚回原来的位置。原来只说"没滚到底，要的话自己滚了再读"：linux.sb 一次全给出来，子会话照做两次，读回来一字不差（2026-12-04）
  */
-async function loadMore(
+export async function loadMore(
   run: <T>(fn: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<T | undefined>,
   p: Page,
   maxChars: number,

@@ -1,9 +1,14 @@
 // jade 的浏览器扩展（设计文档 5.4 第 10 项）：jade 的 computer use 在 127.0.0.1 上开一个 WebSocket 服务（browser.ts），这里去连；
-// 收到命令就在最近聚焦的窗口的活动标签页里跑 dom.js 的一个函数，把结果交回。
-// 只读页面、找位置、滚动、设 <select> 的选项；点击、打字由 jade 用系统的鼠标键盘做。没有执行任意脚本的命令：fn 只能是 dom.js 里的函数。
+// 收到命令就在最近聚焦的窗口的活动标签页里跑 dom.js 的一个函数，把结果交回（只读页面、找位置、滚动、设 <select> 的选项，没有执行任意脚本的命令）。
+//
+// 0.3 起还有 jade 的窗口（设计文档 5.9）：jade 在这个 Chrome 里开一个自己的窗口（不抢焦点），用 chrome.debugger 接上它的标签页，
+// 截图、点击、打字都经 DevTools 协议发给那个标签页，不碰用户的鼠标键盘、不碰用户的标签页。接着的时候 Chrome 顶上显示"正在调试"的提示条，
+// 用户关掉提示条就断开了。cdp 命令只对 jade 的那个标签页有效。
 
 const SERVER = "ws://127.0.0.1:47615/jade";
 let ws;
+/** 对方证明了自己是 jade 的连接：推事件用 */
+let trustedWs;
 
 // 连过来的是不是 jade：本机别的程序也能在 jade 没开时占住这个端口。jade 把密钥写在这个文件夹的 key.txt 里
 // （jade 把扩展复制到 $JADE_HOME/browser-extension 并写下密钥，要从那里加载），两边各证明一次自己知道它（见 browser.ts 开头）
@@ -63,6 +68,7 @@ function connect() {
       }
       if (typeof m.welcome === "string" && expected !== undefined && m.welcome === expected) {
         trusted = true;
+        trustedWs = sock;
         showConnected(true);
         return;
       }
@@ -81,6 +87,7 @@ function connect() {
     if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify(reply));
   };
   sock.onclose = () => {
+    if (trustedWs === sock) trustedWs = undefined;
     if (ws === sock) {
       ws = undefined;
       if (trusted) showConnected(false);
@@ -138,8 +145,109 @@ async function handle(cmd, args) {
       ...(r.result?.error ? { error: r.result.error } : {}),
     }));
   }
+  if (cmd === "cdp.open") return openJadeTab();
+  if (cmd === "cdp.follow") return followTab(args.tab);
+  if (cmd === "cdp") {
+    // 只放行 jade 用到的命令（jade-browser.ts 的 CdpTab）：别的（例如读整个浏览器的 cookie）一律拒绝
+    if (!CDP_ALLOWED.has(args.method)) throw new Error(`${args.method} is not allowed`);
+    const tab = await jadeTab();
+    if (tab === undefined || args.tab !== tab) throw new Error("that is not jade's tab");
+    return chrome.debugger.sendCommand({ tabId: tab }, String(args.method), args.params || {});
+  }
+  if (cmd === "cdp.close") {
+    const tab = await jadeTab();
+    if (tab !== undefined) await chrome.debugger.detach({ tabId: tab }).catch(() => {});
+    await setJadeTab(undefined);
+    return true;
+  }
   throw new Error(`unknown command ${cmd}`);
 }
+
+// —— jade 的窗口 ——
+
+/** jade 能在自己的标签页上用的 DevTools 命令 */
+const CDP_ALLOWED = new Set([
+  "Page.enable", "Page.navigate", "Page.captureScreenshot", "Page.getLayoutMetrics", "Page.addScriptToEvaluateOnNewDocument",
+  "Runtime.evaluate",
+  "Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Input.insertText", "Input.setInterceptDrags", "Input.dispatchDragEvent",
+  "Emulation.setDeviceMetricsOverride", "Emulation.setFocusEmulationEnabled",
+]);
+// 标签页的编号存在 storage.session 里：service worker 被停掉再起来时还认得它
+
+async function jadeTab() {
+  const { jadeTab: id } = await chrome.storage.session.get("jadeTab");
+  if (id === undefined) return undefined;
+  try {
+    await chrome.tabs.get(id);
+    return id;
+  } catch {
+    await setJadeTab(undefined);
+    return undefined;
+  }
+}
+
+async function setJadeTab(id) {
+  if (id === undefined) await chrome.storage.session.remove("jadeTab");
+  else await chrome.storage.session.set({ jadeTab: id });
+}
+
+/** 接上 debugger；已经接着时 Chrome 报错，当作接着 */
+async function attach(tabId) {
+  try {
+    await chrome.debugger.attach({ tabId }, "1.3");
+    return true;
+  } catch (e) {
+    if (/already attached/i.test(String((e && e.message) || e))) return false;
+    throw e;
+  }
+}
+
+/** 有 jade 的窗口就用它，没有就开一个（不抢焦点）；fresh：刚接上，jade 要重新设一遍视口、注入脚本 */
+async function openJadeTab() {
+  let tab = await jadeTab();
+  if (tab === undefined) {
+    const w = await chrome.windows.create({ url: "about:blank", focused: false, width: 1300, height: 960, type: "normal" });
+    tab = w.tabs[0].id;
+    await setJadeTab(tab);
+  }
+  const fresh = await attach(tab);
+  return { tab, fresh };
+}
+
+/** jade 的页面开了新标签页（target=_blank）：jade 换过去 */
+async function followTab(tab) {
+  const now = await jadeTab();
+  if (typeof tab !== "number") throw new Error("no tab");
+  const t = await chrome.tabs.get(tab);
+  if (now === undefined || t.openerTabId !== now) throw new Error("that tab was not opened by jade's tab");
+  if (now !== undefined) await chrome.debugger.detach({ tabId: now }).catch(() => {});
+  await setJadeTab(tab);
+  const fresh = await attach(tab);
+  return { tab, fresh };
+}
+
+function push(name, data) {
+  if (trustedWs && trustedWs.readyState === WebSocket.OPEN) trustedWs.send(JSON.stringify({ event: { name, data } }));
+}
+
+chrome.debugger.onEvent.addListener(async (src, method, params) => {
+  if (src.tabId !== undefined && src.tabId === (await jadeTab())) push("cdp", { tab: src.tabId, method, params: params || {} });
+});
+// 用户关掉了提示条、关掉了窗口：jade 下一次用时重新开、重新接
+chrome.debugger.onDetach.addListener(async (src, reason) => {
+  if (src.tabId !== undefined) push("detached", { tab: src.tabId, reason });
+});
+chrome.tabs.onCreated.addListener(async (t) => {
+  const now = await jadeTab();
+  if (now !== undefined && t.openerTabId === now) push("opened", { tab: t.id, opener: now });
+});
+chrome.tabs.onRemoved.addListener(async (id) => {
+  const { jadeTab: was } = await chrome.storage.session.get("jadeTab");
+  if (was === id) {
+    await setJadeTab(undefined);
+    push("detached", { tab: id, reason: "closed" });
+  }
+});
 
 // jade 没开着时连不上：每 30 s（alarms 的下限）再试；切标签页、切窗口时也试，用户切到浏览器时很快接上
 chrome.alarms.create("connect", { periodInMinutes: 0.5 });
