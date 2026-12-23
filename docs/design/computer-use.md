@@ -459,4 +459,23 @@ OpenAI 12-14 发布的 Skydive（ChatGPT 的 macOS 桌面版里，Pro 和 Busine
 3. **评测**：评测台 `--web jade`：网页任务先用这次运行的 jade 的用户目录起一个无头浏览器打开页面（`win.ts` 的 `openJadeBrowser`），jade 接上它，不开看得见的浏览器窗口。`ds-jade-web`（form、numbers、scroll、drag、chat、tictactoe、merge、catch 各 3 次，和 `ds-bg-default` 的看得见的窗口比）：23/24（merge 一次 5 分钟到时，最好的 128），catch 反应延迟中位数 104–116 ms（之前 125–168 ms）；轮数 +26%，多的是页面开在 jade 的浏览器里、前台是别的窗口，模型先要一步换过去（真用时模型直接 `open`，没有这一步）。用户的 Chrome 那条路评测台测不了（要用户的 Chrome 连到评测的 jade），只有上面的集成测试。
    - 试过、撤掉了：网页任务并行跑（用户觉得没必要，只跑改动涉及的任务）。
 4. 没做：iframe、`zoom`、`watch` 在 jade 的浏览器里；无头 Chrome 的 User-Agent 带 HeadlessChrome，反爬的网站可能拦（用户的 Chrome 那条路没有这个问题）；桌面程序的 PostMessage（不占键鼠的另一半）。
+5. **用户试用后修的**（同一天）：
+   - 页面不跟着窗口大小、页面缩放走：用户的 Chrome 里也固定了 1280×800 的视口。现在只有 jade 自己的无头浏览器固定（`CdpTab.emulate`），用户的 Chrome 里按窗口现在的大小截图、换算坐标（图是视口 × devicePixelRatio，不缩），接上时清掉以前固定过的。
+   - 打开以后一直在闪：等界面停下每 100 ms 截一张缩小的图，带缩放的截图要 Chrome 按小尺寸重画，有窗口时看得见。现在不截图：注入一段记页面变化的脚本（`MUTATIONS`：DOM 变化、滚动、尺寸、load），问它最近一次变化离现在多久（`CdpTab.changes`）；`baseline` 也按它。只画在 canvas 上的动画看不出来。
+   - 扩展的文件换成 0.3、用户还没在 chrome://extensions 里重新加载时没有 `debugger`、`storage` 权限，新代码一开头就出错，扩展连不上（读页面也没了）。现在缺权限时只是不提供 jade 的窗口（hello 里报 `cdp: false`），jade 退回自己的浏览器，`/computer` 提醒重新加载。
+   - 主会话只用 `web_fetch`，评论区"登录后可见"就放弃了：`use_computer` 的描述加一句，网页在子会话自己的窗口里做、不占键鼠、有扩展时带着用户的登录，要登录、点击、填写的页面交给它。
+6. **网页收成一条路**（同一天，用户定的）：去掉扩展在用户前台的标签页里读页面的那条（`browserDriver`：控件列表里网页的部分换成 DOM 读的、`read`、`scroll to`、`<select>`、操作前画绿框、`watch` 读视频的进度和字幕；点击、打字仍是真键鼠）。网页都在 jade 的窗口里做（用户的 Chrome 里经扩展，没有时 jade 自己的浏览器）；任务说的是用户已经开着的页面时，在 jade 的窗口里开同一个网址（登录状态是同一份）。
+   - 删掉的：`browser.ts` 的 `browserDriver`、`merge`、`sameWindow`、`sameUrl`、视频的换算；扩展的 `tab`、`run` 命令和 `scripting`、`webNavigation`、`tabs`、`<all_urls>` 权限（扩展 0.4 只剩 `alarms`、`debugger`、`storage`，集成测试在 Edge 上照样接得上、操作得了）；`dom.js` 的 `mark`、`unmark`。
+   - 少了的：用户自己的 Chrome 窗口里 `watch` 不再有视频的进度、字幕、弹幕（只截图，说明跟着改成看控件或前台窗口）；UI Automation 读用户的 Chrome 照旧（Windows 驱动不动），只是没有 DOM 补充的"手形"控件。
+   - 留着以后用：`compose`（拼 iframe）、`dom.js` 的 `media`（jade 的窗口里的 `watch`）。
+7. **看得出 jade 在干什么、在 jade 的窗口里看视频**（同一天）：用户说 jade 的窗口看起来像另开了一个浏览器（其实是同一个 Chrome 进程里的一个窗口、同一个账号），而且完全看不出扩展在干什么。
+   - 扩展 0.5（加 `tabGroups` 权限）：jade 的标签页放进一个叫 jade 的蓝色标签组，跟过去的新标签页也放进去；标签组的标题写着这一步在做什么（`cdp.status`，"jade · click [5] button "Submit""，一次 `use_computer` 做完回到 "jade"）。
+   - 页面里的指示（`jade-browser.ts` 的 `OVERLAY`，只在用户的 Chrome 里画）：视口一圈蓝色细框、一个移到要点的地方的圈（CSS 过渡，看得见移过去）、左下角一行字。字是 `::after` 的 content，不在 DOM 文字里；`dom.js` 读控件、文字时跳过它；`MUTATIONS` 不把它的变化算成页面变了；截图前 `visibility: hidden`、等两帧（后台的窗口最多 100 ms），截完再显示，模型看到的是页面本身。`pointer-events: none`，不挡点击。
+   - 说的话从哪里来：`tool.ts` 的 `perform` 每一步之前把审批看到的那种说法（`explainSteps`，带控件的名字）交给驱动新加的 `status`；`use_computer` 做完调 `rest` 去掉指示。
+   - 看视频：jade 的窗口里 `media` 调 `dom.js` 的 `media`（视频的位置、进度、字幕、弹幕，`mediaOnScreen` 找回来），`frames` 每隔一段时间经 DevTools 截一张视口（窗口在后面也截得到，截的时候藏起指示），交给 Windows 辅助进程新加的 `board` 命令裁出视频那一块、照 `Frames` 的排法拼成故事板（真机上三张约 70 ms）。声音录不了（jade 的窗口和用户的标签页是同一个浏览器进程），结果里说一句。
+8. **review 后修的**（同一天）：
+   - 页面弹出 `alert`、`confirm`、`prompt`、离开确认时卡死：`Page.enable` 以后对话框归 DevTools 管，不回答时点击、执行脚本、截图都没有回音，每条等满 20 s。现在 `CdpTab` 记着开着的对话框：等着的命令立刻放手，驱动把它当作几个控件列出来（说明、`prompt` 的输入框、OK / Cancel 或 Leave / Stay），按编号点、回车、Esc 都行，审批看到的也是"点 OK"；截图给弹出来之前的那张。不替模型自动确定：可能是"删除？"。
+   - 弹窗（登录、支付）自己关掉以后原来的页面丢了、另开了一个空窗口：扩展记着一串标签页（`jadeTabs`），现在的关掉就回到打开它的那个。
+   - 高分屏、大窗口的截图超过 1280：截原样的，交给 Windows 辅助进程的 `board` 缩（时间给负数就不写标签），不用 Chrome 缩（会闪）。
+   - 测试：`computer-chrome-tab.test.ts`（指示的那行字和圈的位置、不进控件列表和文字、不算页面变化、截图时藏着、做完去掉），`computer-jade-browser.test.ts`（`frames` 按时间截、裁剪区域、声音那句）。标签组的标题没有自动测（要读扩展里的 `chrome.tabGroups`），等用户在真机上看。
 

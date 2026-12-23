@@ -216,6 +216,18 @@ export interface Driver {
    * 键鼠动作之前驱动自己等用户停手（USER_QUIET_MS），这个只读、查问题用。三个平台的辅助进程都有
    */
   idle?(signal: AbortSignal): Promise<Idle>;
+  /**
+   * 把别处截下的几张图（JPEG / PNG）各裁出 crop（图的像素）拼成一张故事板，排法、每格的标签同 frames；times 是每张离开始的毫秒数（负数时不写标签）。
+   * jade 的窗口里看视频、把高分屏上的截图缩小用（jade-browser.ts：截图经 DevTools 拿到）。目前只有 Windows 的驱动有
+   */
+  board?(images: readonly Buffer[], crop: Rect, times: readonly number[], maxSide: number, quality: number, signal: AbortSignal): Promise<{ data: Buffer; width: number; height: number; cols: number; rows: number }>;
+  /**
+   * 告诉驱动这一步在做什么（"click [3] button \"Submit\""）：jade 的窗口在用户的 Chrome 里时，显示在页面角上和标签组的标题上，
+   * 用户看得出 jade 在干什么（jade-browser.ts）。只是给人看的，不等、不出错
+   */
+  status?(text: string): void;
+  /** 一次 use_computer 做完：去掉 status 留下的指示 */
+  rest?(): void;
   /** 鼠标现在在哪（屏幕的物理像素）。只读，不看急停 */
   cursor?(signal: AbortSignal): Promise<{ x: number; y: number }>;
   /**
@@ -488,6 +500,8 @@ export interface HelperOptions {
   uia?: boolean;
   /** 辅助进程认得 cursor、warp 命令（把鼠标还给用户） */
   cursor?: boolean;
+  /** 辅助进程认得 board 命令（把别处截的图拼成故事板） */
+  board?: boolean;
 }
 
 const COMMAND_MS = 15_000;
@@ -663,6 +677,16 @@ export function helperDriver(opts: HelperOptions): Driver {
       ? {
           async idle(signal: AbortSignal) {
             return parseIdle(await run("idle", signal));
+          },
+        }
+      : {}),
+    ...(opts.board
+      ? {
+          async board(images: readonly Buffer[], crop: Rect, times: readonly number[], maxSide: number, quality: number, signal: AbortSignal) {
+            const r = [crop.x, crop.y, crop.width, crop.height].map(Math.round).join(" ");
+            const cmd = `board ${r} ${Math.round(maxSide)} ${Math.round(quality)} ${times.map(Math.round).join(",")} ${images.map((b) => b.toString("base64")).join(",")}`;
+            const [, w, h, cols, rows, data] = (await run(cmd, signal)).split(" ");
+            return { data: Buffer.from(data ?? "", "base64"), width: +w!, height: +h!, cols: +cols!, rows: +rows! };
           },
         }
       : {}),

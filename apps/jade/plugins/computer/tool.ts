@@ -1150,9 +1150,9 @@ export function explainSteps(input: unknown, view: Look | undefined, wins?: read
         ? view?.elements[i.element - 1]
           ? `[${i.element}] ${named(view.elements[i.element - 1]!)}`
           : `element [${i.element}]`
-        : `the video playing in the page${view?.title ? ` ${JSON.stringify(view.title.slice(0, 80))}` : ""} (or the active window if there is none)`;
+        : `the video playing in the page (in jade's browser), or else the active window${view?.title ? ` ${JSON.stringify(view.title.slice(0, 80))}` : ""}`;
     const ears = hearing ? " It also records the sound of the program in front meanwhile (all the computer's sound if that is not possible) and turns it into text on this computer; only the text is sent." : "";
-    return `Watch ${what} for ${secs} s: take a picture of it about every second and send them to the model provider, with the video's progress, captions and on-screen comments.${ears} Nothing is clicked or typed.`;
+    return `Watch ${what} for ${secs} s: take a picture of it about every second and send them to the model provider.${ears} Nothing is clicked or typed.`;
   }
   if (i.action === "read") {
     const where = view?.title ? ` in the window ${JSON.stringify(view.title.slice(0, 80))}` : " in the active window";
@@ -1527,6 +1527,8 @@ async function perform(
   for (const [i, op] of ops.entries()) {
     ended?.throwIfAborted();
     const action = steps[i]!.action ?? "";
+    // 用户看得见 jade 在做什么（jade 的窗口在用户的 Chrome 里时，页面角上、标签组的标题上）：和审批看到的同一种说法
+    if (d.status) d.status(explainSteps(steps[i] as Input, screen).split("\n").slice(1, -1).join(" "));
     // 实时：wait 就是等这么久（不等新窗口），之后也不等界面停下
     if (state.realtime && action === "wait") {
       await pause(d, steps[i]!.ms!, signal);
@@ -2388,8 +2390,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           "it returns that part of the screen enlarged, with grid lines labelled in coordinates of the latest screenshot, so you can read off exact x and y; it clicks nothing. " +
           `To compare several things (names that look alike, icons), give them all in one zoom as regions (up to ${ZOOM_MAX_REGIONS}), not one zoom each. ` +
           "To see what a video shows (or anything that moves over time), start it playing and give action watch with seconds (how long, default " + WATCH_SECONDS + ", at most " + WATCH_MAX_SECONDS + "): " +
-          "it takes a picture about every second of the video playing in the page (or of element, or of the active window when there is no video) and returns them in one picture, numbered in order, " +
-          "with the video's progress and the captions and on-screen comments shown meanwhile" +
+          "it takes a picture about every second of the video playing in the page when you are in jade's browser (with its progress, captions and on-screen comments), " +
+          "otherwise of element (give the video's element) or of the active window, and returns them in one picture, numbered in order" +
           (opts.speech?.ready() ? ", and what is said (the sound playing on the computer, turned into text)" : "") +
           "; it clicks nothing. A single screenshot shows only one moment of a video. ") +
       (opts.jadeBrowser

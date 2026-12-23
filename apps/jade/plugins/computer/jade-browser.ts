@@ -12,7 +12,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadMore, toScreen, type Snapshot } from "./browser.ts";
+import { crc32, deflateSync } from "node:zlib";
+import { loadMore, mediaOnScreen, toScreen, type DomMedia, type Snapshot } from "./browser.ts";
 import { StoppedError, type Driver, type Element, type Page, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 
 /** 窗口列表里 jade 的浏览器的编号：真窗口的句柄都是正数 */
@@ -34,8 +35,6 @@ const TEXTS_FRESH_MS = 3000;
 const DRAG_STEPS = 10;
 /** 滚一格（mouseWheel 的 deltaY） */
 const WHEEL_PX = 100;
-/** settle 用的小截图：缩到这个比例比较 */
-const SETTLE_SCALE = 0.08;
 
 export interface JadeBrowserOptions {
   /** Chrome / Edge 的可执行文件 */
@@ -183,6 +182,91 @@ export interface Wire {
   on(fn: (method: string, params: Record<string, unknown>) => void): () => void;
 }
 
+/** 页面弹出的对话框：alert、confirm、prompt，离开页面前的确认（beforeunload） */
+export interface Dialog {
+  type: string;
+  message: string;
+  /** prompt 输入框里的字 */
+  text: string;
+}
+
+/** 说是什么对话框 */
+const aboutDialog = (x: Dialog) =>
+  x.type === "beforeunload" ? "The page asks whether to leave it: changes may not be saved" : `The page shows ${x.type === "alert" ? "an" : "a"} ${x.type} dialog: ${JSON.stringify(x.message.slice(0, 1000))}`;
+
+/** 对话框开着时页面不回话：要先回答它 */
+export class DialogOpen extends Error {
+  constructor(x: Dialog) {
+    super(`${aboutDialog(x)}. The page does nothing until it is answered: look again and click one of its buttons in the element list`);
+  }
+}
+
+/** jade 在页面里画的指示层（OVERLAY）的 id：dom.js 读控件、文字时跳过它，MUTATIONS 不把它的变化算进去 */
+export const OVERLAY_ID = "__jade_overlay";
+
+/**
+ * 用户的 Chrome 里 jade 的窗口上的指示（2026-12-23，用户说完全看不出扩展在干什么）：视口一圈细框表示 jade 在操作、一个移到要点的地方的圈、
+ * 左下角一行字说在做什么（字是 ::after 的 content，不在 DOM 文字里，innerText、dom.js 都读不到）。pointer-events: none，不挡点击。
+ * 截图前藏起来（veil），模型看到的是页面本身。__jadeOverlay({ text, x, y }) 更新，{ veil: true / false } 藏 / 显，{ clear: true } 去掉
+ */
+const OVERLAY = `(() => {
+  if (globalThis.__jadeOverlay) return;
+  const ID = "${OVERLAY_ID}";
+  const make = () => {
+    let o = document.getElementById(ID);
+    if (o) return o;
+    o = document.createElement("div");
+    o.id = ID;
+    o.setAttribute("aria-hidden", "true");
+    o.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;border:3px solid rgba(61,90,254,.6);box-sizing:border-box;margin:0;padding:0;";
+    const st = document.createElement("style");
+    st.textContent = "#" + ID + " .t::after{content:attr(data-text)}";
+    const p = document.createElement("div");
+    p.className = "p";
+    p.style.cssText = "position:fixed;left:0;top:0;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;border:3px solid #3d5afe;background:rgba(61,90,254,.22);box-shadow:0 0 0 4px rgba(255,255,255,.75);transition:transform .25s ease;display:none;box-sizing:border-box;";
+    const t = document.createElement("div");
+    t.className = "t";
+    t.style.cssText = "position:fixed;left:12px;bottom:12px;max-width:70%;padding:4px 12px;border-radius:999px;background:#3d5afe;color:#fff;font:600 12px/18px system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 2px 8px rgba(0,0,0,.25);";
+    o.append(st, p, t);
+    (document.documentElement || document).appendChild(o);
+    return o;
+  };
+  globalThis.__jadeOverlay = (a) => {
+    if (a.clear) { const o = document.getElementById(ID); if (o) o.remove(); return true; }
+    const o = make();
+    if (a.veil !== undefined) {
+      o.style.visibility = a.veil ? "hidden" : "visible";
+      // 藏起来以后等画面重画（两帧；后台的窗口不跑 requestAnimationFrame，最多等 100 ms）再截图
+      return a.veil ? new Promise((done) => { requestAnimationFrame(() => requestAnimationFrame(() => done(true))); setTimeout(() => done(true), 100); }) : true;
+    }
+    if (typeof a.text === "string") o.querySelector(".t").setAttribute("data-text", "jade · " + a.text.slice(0, 160));
+    if (typeof a.x === "number" && typeof a.y === "number") {
+      const p = o.querySelector(".p");
+      p.style.display = "block";
+      p.style.transform = "translate(" + a.x + "px," + a.y + "px)";
+    }
+    return true;
+  };
+})()`;
+
+/**
+ * 记页面的变化：DOM 改了（增删节点、属性、文字）、滚动、尺寸变了、在加载就算一次，记下次数和时刻。jade 据此等界面停下（CdpTab.changes），
+ * 不用截图比较。画在 canvas 上的动画看不出来
+ */
+const MUTATIONS = `(() => {
+  if (globalThis.__jadeMut) return;
+  const m = (globalThis.__jadeMut = { n: 0, t: performance.now() });
+  const bump = () => { m.n++; m.t = performance.now(); };
+  // jade 自己的指示层（OVERLAY）的变化不算：不然每动一下指针都像页面变了
+  const own = (n) => !!n && (n.id === "${OVERLAY_ID}" || !!(n.closest && n.closest("#${OVERLAY_ID}")) || !!(n.parentElement && n.parentElement.closest("#${OVERLAY_ID}")));
+  const seen = (list) => { for (const r of list) if (!own(r.target) && ![...r.addedNodes, ...r.removedNodes].every(own)) return bump(); if (list.some((r) => r.type !== "childList" && !own(r.target))) bump(); };
+  const watch = () => new MutationObserver(seen).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  if (document.documentElement) watch(); else document.addEventListener("DOMContentLoaded", watch, { once: true });
+  addEventListener("scroll", bump, true);
+  addEventListener("resize", bump);
+  addEventListener("load", bump);
+})()`;
+
 /** dom.js 的源码：注入到页面里 */
 let domCache: string | undefined;
 const domSource = () => (domCache ??= readFileSync(fileURLToPath(new URL("./extension/dom.js", import.meta.url)), "utf8"));
@@ -199,27 +283,96 @@ export abstract class CdpTab {
   protected abstract wire(): Wire | undefined;
   abstract get isOpen(): boolean;
   abstract close(): void;
+  /** 开着的对话框。Page.enable 以后对话框归 DevTools 管，不回答页面就一直停着，发给页面的命令都没有回音 */
+  dialog?: Dialog;
+  private onDialog = new Set<() => void>();
   /** 拖动时浏览器截下的拖放数据（Input.dragIntercepted） */
   private dragData?: unknown;
   private dragOff?: () => void;
 
   /**
-   * 刚接上一个标签页时做一次：视口固定（截图、坐标都按它）、注入 dom.js、焦点模拟（窗口在后面时 Chrome 会节流定时器，
+   * 固定视口（Emulation.setDeviceMetricsOverride）：只给 jade 自己的无头浏览器（没有窗口，截图、坐标按它）。
+   * 用户的 Chrome 里不固定：固定了页面就不跟着窗口大小、页面缩放走（用户试的时候放大缩小都不变，2026-12-23）
+   */
+  protected abstract readonly emulate: boolean;
+
+  /**
+   * 刚接上一个标签页时做一次：（无头时）固定视口、注入 dom.js 和记页面变化的脚本（MUTATIONS）、焦点模拟（窗口在后面时 Chrome 会节流定时器，
    * 2026-12-23 实测被挡住的窗口里 setInterval 有时停住，开了以后正常）
    */
   protected async prepare(send: Wire["send"]): Promise<void> {
-    await send("Emulation.setDeviceMetricsOverride", { width: VIEW_W, height: VIEW_H, deviceScaleFactor: 1, mobile: false });
+    if (this.emulate) await send("Emulation.setDeviceMetricsOverride", { width: VIEW_W, height: VIEW_H, deviceScaleFactor: 1, mobile: false });
+    // 以前的版本在用户的 Chrome 里也固定过：debugger 一直接着时它还在，清掉
+    else await send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
     await send("Page.enable");
-    await send("Page.addScriptToEvaluateOnNewDocument", { source: domSource() });
-    await send("Runtime.evaluate", { expression: domSource() }).catch(() => undefined);
+    for (const source of [domSource(), MUTATIONS, ...(this.emulate ? [] : [OVERLAY])]) {
+      await send("Page.addScriptToEvaluateOnNewDocument", { source });
+      await send("Runtime.evaluate", { expression: source }).catch(() => undefined);
+    }
     await send("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => undefined);
   }
 
-  /** 当前标签页里的一条命令 */
+  /** 当前标签页的每个事件都经过这里（子类转来）：记下对话框开了、关了（用户自己在窗口里点掉的也算） */
+  protected event(method: string, params: Record<string, unknown>): void {
+    if (method === "Page.javascriptDialogOpening") {
+      this.dialog = { type: String(params.type), message: String(params.message ?? ""), text: String(params.defaultPrompt ?? "") };
+      for (const fn of [...this.onDialog]) fn();
+    } else if (method === "Page.javascriptDialogClosed") {
+      this.dialog = undefined;
+    }
+  }
+
+  /** 回答开着的对话框：确定（prompt 带上 text）或取消 */
+  async answer(accept: boolean): Promise<void> {
+    const x = this.dialog;
+    if (!x) return;
+    await this.page("Page.handleJavaScriptDialog", { accept, ...(x.type === "prompt" && accept ? { promptText: x.text } : {}) });
+    if (this.dialog === x) this.dialog = undefined;
+  }
+
+  /** 更新页面里的指示（OVERLAY）；只有用户看得见的窗口（不固定视口的）画。出错（页面正在换）不管 */
+  async overlay(a: { text?: string; x?: number; y?: number; veil?: boolean; clear?: boolean }): Promise<void> {
+    if (this.emulate) return;
+    await this.evaluate(`globalThis.__jadeOverlay ? __jadeOverlay(${JSON.stringify(a)}) : false`).catch(() => undefined);
+  }
+
+  /** 在浏览器的界面上（标签组的标题）说 jade 在做什么；没有这样的地方时什么都不做 */
+  async status(_text: string): Promise<void> {}
+
+  /** 视口：CSS 像素的宽高和 devicePixelRatio（无头时固定的；用户的 Chrome 里是窗口现在的） */
+  async viewport(): Promise<{ w: number; h: number; dpr: number }> {
+    if (this.emulate) return { w: VIEW_W, h: VIEW_H, dpr: 1 };
+    const [w, h, dpr] = await this.evaluate<[number, number, number]>("[innerWidth, innerHeight, devicePixelRatio]");
+    return { w, h, dpr: dpr || 1 };
+  }
+
+  /**
+   * 页面变了几次、最近一次变化离现在多少毫秒（MUTATIONS 记的；换了页面时从 0 重新数，url 跟着变）。
+   * 等界面停下用它，不截图：在有窗口的浏览器里每 100 ms 截一张缩小的图，Chrome 每次都要按缩小的尺寸重新画，页面一直在闪（2026-12-23）
+   */
+  async changes(): Promise<{ key: string; quietMs: number }> {
+    const r = await this.evaluate<[number, number, string] | null>("globalThis.__jadeMut ? [__jadeMut.n, performance.now() - __jadeMut.t, location.href] : null");
+    if (!r) return { key: "", quietMs: 0 };
+    return { key: `${r[2]}#${r[0]}`, quietMs: r[1] };
+  }
+
+  /**
+   * 当前标签页里的一条命令。对话框开着（或者等回音时弹出来）就不等了：点击、按键已经送到，当作做完；别的报 DialogOpen
+   */
   async page<T = unknown>(method: string, params?: object): Promise<T> {
     const w = this.wire();
     if (!w) throw new Error(this.kind === "jade" ? "jade's browser is not open" : "jade's window in Chrome is not open");
-    return w.send<T>(method, params);
+    if (method === "Page.handleJavaScriptDialog") return w.send<T>(method, params);
+    return new Promise<T>((resolve, reject) => {
+      const stop = () => {
+        this.onDialog.delete(stop);
+        if (method.startsWith("Input.")) resolve(undefined as T);
+        else reject(new DialogOpen(this.dialog!));
+      };
+      if (this.dialog) return stop();
+      this.onDialog.add(stop);
+      w.send<T>(method, params).then(resolve, reject).finally(() => this.onDialog.delete(stop));
+    });
   }
 
   async evaluate<T>(expression: string): Promise<T> {
@@ -254,7 +407,7 @@ export abstract class CdpTab {
       const { errorText } = await this.page<{ errorText?: string }>("Page.navigate", { url });
       if (errorText) return { loaded: false, error: errorText };
       const t0 = Date.now();
-      while (!loaded && Date.now() - t0 < LOAD_MS) await sleep(100, signal);
+      while (!loaded && !this.dialog && Date.now() - t0 < LOAD_MS) await sleep(100, signal);
       return { loaded };
     } finally {
       off();
@@ -297,6 +450,8 @@ export abstract class CdpTab {
 /** jade 的浏览器：起、连、跟着新开的标签页走，在当前标签页里执行 */
 export class JadeBrowser extends CdpTab {
   readonly kind = "jade" as const;
+  // 无头时固定视口；开成窗口（登录用）时也固定，截图和坐标一致
+  protected readonly emulate = true;
   private cdp?: Cdp;
   private proc?: ChildProcess;
   private starting?: Promise<void>;
@@ -350,6 +505,7 @@ export class JadeBrowser extends CdpTab {
   private async start(): Promise<void> {
     this.cdp?.close();
     this.cdp = undefined;
+    this.dialog = undefined;
     this.session = this.target = undefined;
     this.pages = [];
     mkdirSync(this.opts.profile, { recursive: true });
@@ -379,7 +535,8 @@ export class JadeBrowser extends CdpTab {
     }
     const cdp = await connect(url);
     this.cdp = cdp;
-    cdp.on((method, params) => {
+    cdp.on((method, params, sid) => {
+      if (sid !== undefined && sid === this.session) this.event(method, params);
       if (method === "Target.targetCreated" || method === "Target.targetInfoChanged") {
         const info = params.targetInfo as { targetId: string; type: string; url: string; openerId?: string };
         if (info.type !== "page" || info.url.startsWith("devtools://")) return;
@@ -391,6 +548,7 @@ export class JadeBrowser extends CdpTab {
         const id = params.targetId as string;
         this.pages = this.pages.filter((p) => p !== id);
         if (id === this.target) {
+          this.dialog = undefined;
           this.session = this.target = undefined;
           this.follow = this.pages.at(-1);
         }
@@ -434,6 +592,7 @@ export class JadeBrowser extends CdpTab {
     const { sessionId } = await cdp.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
     await this.prepare((m, p) => cdp.send(m, p, sessionId));
     await cdp.send("Target.activateTarget", { targetId }).catch(() => undefined);
+    this.dialog = undefined;
     this.session = sessionId;
     this.target = targetId;
   }
@@ -480,18 +639,68 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
   const t = () => cur ?? pick();
   let recent: { at: number; texts?: string[] } | undefined;
   let baseline: string | undefined;
+  /** 最近一张截图和视口：对话框开着时页面截不了图、问不到大小，用它们 */
+  let shot: Screen | undefined;
+  let view = { w: VIEW_W, h: VIEW_H, dpr: 1 };
   /** 按着的键（keyDown 以后还没 keyUp）：修饰键的位 */
   let held = 0;
   const on = () => active === "browser";
-  /** 动网页之前查一次急停（桌面驱动的 check：双击 Esc、鼠标在左上角） */
-  const guard = async (signal: AbortSignal) => {
+  /** 这一步在做什么（tool.ts 每一步之前给的 status）：指示层的那行字、标签组的标题 */
+  let doing = "";
+  /** 动网页之前查一次急停（桌面驱动的 check：双击 Esc、鼠标在左上角），在用户看得见的窗口里把指示移到要动的地方 */
+  const guard = async (signal: AbortSignal, at?: { x: number; y: number }) => {
     // 要动网页了：上一次读到的文字作废
     recent = undefined;
     await t().ready(signal);
     if (base.check) await base.check(signal);
+    if (t().dialog) throw new DialogOpen(t().dialog!);
+    await t().overlay({ ...(doing ? { text: doing } : {}), ...(at ? { x: at.x, y: at.y } : {}) });
   };
-  const tiny = async () => (await t().capture(30, SETTLE_SCALE)).toString("base64");
-  const title = async () => (await t().evaluate<string>("document.title")) ?? "";
+  /** 截图时藏起指示层：模型看到的是页面本身 */
+  const veiled = async <T>(fn: () => Promise<T>): Promise<T> => {
+    await t().overlay({ veil: true });
+    try {
+      return await fn();
+    } finally {
+      await t().overlay({ veil: false });
+    }
+  };
+  /** 页面变化的记数（CdpTab.changes）；页面正在换（导航中，执行上下文没了）时当作刚变过 */
+  let navs = 0;
+  const changes = async () => {
+    try {
+      return await t().changes();
+    } catch {
+      return { key: `navigating ${++navs}`, quietMs: 0 };
+    }
+  };
+  const title = async () => (t().dialog ? "a dialog is open" : ((await t().evaluate<string>("document.title")) ?? ""));
+  const viewport = async () => {
+    try {
+      return (view = await t().viewport());
+    } catch (e) {
+      if (e instanceof DialogOpen) return view;
+      throw e;
+    }
+  };
+  /** 对话框当作视口顶上的几个控件：说明、输入框（prompt）、按钮。按编号点，审批看到的也是"点 OK" */
+  const dialogElements = (x: Dialog): (Element & { accept?: boolean })[] => {
+    const left = Math.max(0, Math.round(view.w / 2) - 200);
+    const leave = x.type === "beforeunload";
+    return [
+      { role: "text", name: aboutDialog(x), x: left, y: 10, width: 400, height: 40 },
+      ...(x.type === "prompt" ? [{ role: "edit", name: "dialog answer", value: x.text, x: left, y: 55, width: 400, height: 30 }] : []),
+      { role: "button", name: leave ? "Leave" : "OK", x: left, y: 90, width: 190, height: 30, accept: true },
+      ...(x.type === "alert" ? [] : [{ role: "button", name: leave ? "Stay" : "Cancel", x: left + 210, y: 90, width: 190, height: 30, accept: false }]),
+    ];
+  };
+  /** 要动对话框：先查急停 */
+  const answering = async (signal: AbortSignal): Promise<Dialog | undefined> => {
+    await t().ready(signal);
+    const x = t().dialog;
+    if (x && base.check) await base.check(signal);
+    return x;
+  };
   const snapshot = async (): Promise<Snapshot | undefined> => {
     try {
       return await t().dom<Snapshot>("snapshot", { texts: 6000 });
@@ -507,7 +716,16 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
       await t().ready(signal);
       if (base.check) await base.check(signal);
       active = "browser";
-      const r = await t().open(url, signal);
+      // 上一页的对话框还开着：取消它，不然哪儿也去不了
+      await t().answer(false);
+      let r: { loaded: boolean; error?: string } = { loaded: false };
+      try {
+        r = await t().open(url, signal);
+      } catch (e) {
+        if (!(e instanceof DialogOpen)) throw e;
+      }
+      const x = t().dialog;
+      if (x) return `${x.type === "beforeunload" ? `not opened yet: ${url}` : `opened ${url}`}. ${aboutDialog(x)}; answer it with its buttons in the element list`;
       if (r.error) throw new Error(`could not open ${url}: ${r.error}`);
       const where = t().kind === "chrome" ? "jade's window in the user's Chrome" : "jade's browser";
       return r.loaded ? `opened ${url} in ${where}` : `opened ${url} in ${where} (it had not finished loading after ${LOAD_MS / 1000} s)`;
@@ -515,49 +733,52 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
     async screenshot(maxSide, signal, quality, mark) {
       if (!on()) return base.screenshot(maxSide, signal, quality, mark);
       await t().ready(signal);
-      const s = Math.min(1, maxSide / Math.max(VIEW_W, VIEW_H));
-      const data = await t().capture(quality, s);
-      const out: Screen = {
-        data,
-        mediaType: quality ? "image/jpeg" : "image/png",
-        width: VIEW_W,
-        height: VIEW_H,
-        left: 0,
-        top: 0,
-        shotWidth: Math.round(VIEW_W * s),
-        shotHeight: Math.round(VIEW_H * s),
-        via: "cdp",
-      };
-      return out;
+      const v = await viewport();
+      const at = { width: v.w, height: v.h, left: 0, top: 0, via: "cdp" };
+      // 截图的像素：视口的 devicePixelRatio 倍，长边超过 maxSide 就要缩（高分屏、大窗口：图贵，服务端自己缩了坐标还会偏）
+      const pw = Math.round(v.w * v.dpr);
+      const ph = Math.round(v.h * v.dpr);
+      const s = Math.min(1, maxSide / Math.max(pw, ph));
+      try {
+        // 用户的 Chrome 里先截原样的、交给桌面驱动的 board 缩：带缩放的截图要 Chrome 按小尺寸重画一遍，有窗口时看得见在闪
+        if (s < 1 && t().kind === "chrome" && base.board) {
+          const full = await veiled(() => t().capture(90));
+          const r = await base.board([full], { x: 0, y: 0, width: pw, height: ph }, [-1], maxSide, quality ?? 90, signal);
+          return (shot = { ...at, data: r.data, mediaType: "image/jpeg", shotWidth: r.width, shotHeight: r.height });
+        }
+        const data = await veiled(() => t().capture(quality, s));
+        return (shot = { ...at, data, mediaType: quality ? "image/jpeg" : "image/png", shotWidth: Math.round(pw * s), shotHeight: Math.round(ph * s) });
+      } catch (e) {
+        if (!(e instanceof DialogOpen)) throw e;
+        // 对话框开着截不了图：给它弹出来之前的那张，没有就给一张灰的
+        return shot ?? { ...at, data: greyPng(v.w, v.h), mediaType: "image/png", shotWidth: v.w, shotHeight: v.h };
+      }
     },
     async settle(minMs, maxMs, change, signal, avoid) {
       if (!on()) return base.settle(minMs, maxMs, change, signal, avoid);
       await t().ready(signal);
+      // 不截图：问页面最近一次变化离现在多久（CdpTab.changes）。不等变化时 150 ms 没变就算停下；等变化、"seen" 时要约 0.5 s 不变
       const t0 = Date.now();
-      let prev = await tiny();
-      let lastDiff = t0;
+      const start = (await changes()).key;
       let changed = false;
-      // 不等变化时连着两次一样就算停下（同桌面的 100 ms 一次）；等变化、"seen" 时要约 0.5 s 不变
-      const quietMs = change === false ? 100 : 500;
+      const quietMs = change === false ? 150 : 500;
       for (;;) {
         await sleep(100, signal);
-        const cur = await tiny();
+        // 弹出了对话框：页面停住了，不用再等
+        if (t().dialog) return { ms: Date.now() - t0, stable: true, changed: true, ...(baseline !== undefined ? { sinceBaseline: true } : {}) };
+        const c = await changes();
         const now = Date.now();
-        if (cur !== prev) {
-          changed = true;
-          lastDiff = now;
-          prev = cur;
-        }
-        const out = (stable: boolean): Settled => ({ ms: now - t0, stable, changed: changed || change === "seen", ...(baseline !== undefined ? { sinceBaseline: cur !== baseline } : {}) });
+        if (c.key !== start) changed = true;
+        const out = (stable: boolean): Settled => ({ ms: now - t0, stable, changed: changed || change === "seen", ...(baseline !== undefined ? { sinceBaseline: c.key !== baseline } : {}) });
         if (now - t0 >= maxMs) return out(false);
         if (now - t0 < minMs) continue;
         if (change === true && !changed) continue;
-        if (now - lastDiff >= quietMs) return out(true);
+        if (c.quietMs >= quietMs) return out(true);
       }
     },
     async baseline(signal, off) {
       if (!on()) return base.baseline?.(signal, off);
-      baseline = off ? undefined : await tiny();
+      baseline = off ? undefined : (await changes()).key;
     },
     async foreground(signal) {
       return on() ? JADE_BROWSER_ID : base.foreground(signal);
@@ -569,11 +790,14 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
     },
     async window(signal) {
       if (!on()) return base.window?.(signal);
-      return { x: 0, y: 0, width: VIEW_W, height: VIEW_H };
+      await t().ready(signal);
+      const v = await viewport();
+      return { x: 0, y: 0, width: v.w, height: v.h };
     },
     async elements(max, signal, web) {
       if (!on()) return base.elements(max, signal, web);
       await t().ready(signal);
+      if (t().dialog) return dialogElements(t().dialog!).map(({ accept: _, ...e }) => e);
       const snap = await snapshot();
       recent = { at: Date.now(), ...(snap?.texts ? { texts: snap.texts } : {}) };
       // 网页 document 本身：网址、标题、滚到了哪里（同 UI Automation 里的网页 document）
@@ -581,7 +805,8 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
         "(() => { const s = document.scrollingElement || document.documentElement; const range = s.scrollHeight - s.clientHeight; " +
           "return { title: document.title, url: location.href, percent: range > 0 ? (s.scrollTop / range) * 100 : 0, view: Math.min(100, (s.clientHeight / Math.max(1, s.scrollHeight)) * 100) }; })()",
       );
-      const doc: Element = { role: "document", name: info.title, value: info.url, x: 0, y: 0, width: VIEW_W, height: VIEW_H, scroll: { percent: info.percent, view: info.view } };
+      const v = await t().viewport();
+      const doc: Element = { role: "document", name: info.title, value: info.url, x: 0, y: 0, width: v.w, height: v.h, scroll: { percent: info.percent, view: info.view } };
       const els = (snap?.elements ?? []).map((e) => {
         const { fresh: _, ...rest } = toScreen(e, { x: 0, y: 0, scale: 1 }) as Element & { fresh?: true };
         return rest;
@@ -590,6 +815,7 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
     },
     async texts(maxChars, signal) {
       if (!on()) return base.texts ? base.texts(maxChars, signal) : [];
+      if (t().dialog) return [];
       let texts = recent && Date.now() - recent.at < TEXTS_FRESH_MS ? recent.texts : undefined;
       if (!texts) {
         await t().ready(signal);
@@ -607,6 +833,7 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
     async page(maxChars, signal) {
       if (!on()) return base.page ? base.page(maxChars, signal) : undefined;
       await t().ready(signal);
+      if (t().dialog) throw new DialogOpen(t().dialog!);
       const run = async <T>(fn: string, args: Record<string, unknown>) => {
         try {
           return await t().dom<T>(fn, args);
@@ -628,14 +855,14 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
     },
     async choose(x, y, option, signal) {
       if (!on()) return base.choose ? base.choose(x, y, option, signal) : { handled: false };
-      await guard(signal);
+      await guard(signal, { x, y });
       const r = await t().dom<{ handled: boolean; name?: string; error?: string }>("choose", { x, y, option });
       if (!r?.handled) return { handled: false };
       return { handled: true, ...(r.name !== undefined ? { name: r.name } : {}), ...(r.error !== undefined ? { error: r.error } : {}) };
     },
     async scrollTo(x, y, to, signal) {
       if (!on()) return base.scrollTo(x, y, to, signal);
-      await guard(signal);
+      await guard(signal, { x, y });
       return t().evaluate<number>(
         `(() => { const can = (e) => { const s = getComputedStyle(e); return /(auto|scroll)/.test(s.overflowY) && e.scrollHeight > e.clientHeight + 1; };
           let el = document.elementFromPoint(${x}, ${y});
@@ -648,7 +875,14 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
     },
     async click(x, y, button, count, signal, holdMs) {
       if (!on()) return base.click(x, y, button, count, signal, holdMs);
-      await guard(signal);
+      const x0 = await answering(signal);
+      if (x0) {
+        const hit = dialogElements(x0).find((e) => x >= e.x && x < e.x + e.width && y >= e.y && y < e.y + e.height);
+        if (hit?.accept !== undefined) await t().answer(hit.accept);
+        else if (hit?.role !== "edit") throw new DialogOpen(x0);
+        return;
+      }
+      await guard(signal, { x, y });
       const b = { button, buttons: BUTTONS[button], modifiers: held };
       await t().mouse("mouseMoved", x, y, { modifiers: held });
       if (holdMs) {
@@ -663,12 +897,12 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
     },
     async move(x, y, signal) {
       if (!on()) return base.move(x, y, signal);
-      await guard(signal);
+      await guard(signal, { x, y });
       await t().mouse("mouseMoved", x, y, { modifiers: held });
     },
     async drag(x1, y1, x2, y2, button, signal) {
       if (!on()) return base.drag(x1, y1, x2, y2, button, signal);
-      await guard(signal);
+      await guard(signal, { x: x1, y: y1 });
       // 网页的 HTML5 拖放：浏览器把拖起来的数据交给 CDP（setInterceptDrags），再在终点按 dragEnter、dragOver、drop 放下；
       // 没有拖放数据时（拖滑块、画线）就是按住、移动、松开
       await t().dragStart();
@@ -690,11 +924,19 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
     },
     async scroll(x, y, notches, signal) {
       if (!on()) return base.scroll(x, y, notches, signal);
-      await guard(signal);
+      await guard(signal, { x, y });
       await t().mouse("mouseWheel", x, y, { deltaX: 0, deltaY: notches * WHEEL_PX });
     },
     async type(text, signal) {
       if (!on()) return base.type(text, signal);
+      const x0 = await answering(signal);
+      if (x0?.type === "prompt") {
+        // 换行是确定，后面的字不要了：对话框已经关了，打下去会进页面
+        const [line, ...more] = text.replace(/\r/g, "").split("\n");
+        x0.text += line;
+        if (more.length) await t().answer(true);
+        return;
+      }
       await guard(signal);
       // 换行按回车、制表符按 tab，其余一段一段插进去（中文、表情都行，不经过输入法）
       const parts = text.replace(/\r/g, "").split(/(\n|\t)/);
@@ -705,6 +947,13 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
     },
     async key(keys, signal) {
       if (!on()) return base.key(keys, signal);
+      const x0 = await answering(signal);
+      if (x0) {
+        if (keys.length === 1 && (keys[0] === "enter" || keys[0] === "esc")) return t().answer(keys[0] === "enter");
+        // 全选输入框里的字，接着打字换掉
+        if (x0.type === "prompt" && keys.length === 2 && keys[1] === "a") return void (x0.text = "");
+        throw new DialogOpen(x0);
+      }
       await guard(signal);
       const mods = keys.filter((k) => MODIFIERS[k]);
       const main = keys.filter((k) => !MODIFIERS[k]);
@@ -767,11 +1016,61 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
       return base.zoom!(region, maxSide, quality, map, boxes, signal);
     },
     async frames(region, count, intervalMs, maxSide, quality, signal, wav) {
-      if (on()) throw new Error("watch is not available in jade's browser yet");
-      return base.frames!(region, count, intervalMs, maxSide, quality, signal, wav);
+      if (!on()) return base.frames!(region, count, intervalMs, maxSide, quality, signal, wav);
+      // jade 的窗口里看视频：每隔 intervalMs 经 DevTools 截一张视口，交给桌面驱动的 board 裁出 region、拼成故事板（同 frames）。
+      // 窗口在别的窗口后面也截得到。声音录不了：jade 的窗口和用户自己的标签页是同一个浏览器进程，分不开
+      if (!base.board) throw new Error("watch is not available in jade's browser here");
+      await t().ready(signal);
+      if (t().dialog) throw new DialogOpen(t().dialog!);
+      const v = await t().viewport();
+      const k = t().kind === "chrome" ? v.dpr : 1;
+      const images: Buffer[] = [];
+      const times: number[] = [];
+      const n = Math.max(1, Math.round(count));
+      const t0 = Date.now();
+      await t().overlay({ veil: true });
+      try {
+        for (let i = 0; i < n; i++) {
+          const wait = i * intervalMs - (Date.now() - t0);
+          if (wait > 0) await sleep(wait, signal);
+          times.push(Date.now() - t0);
+          images.push(await t().capture(quality));
+        }
+      } finally {
+        await t().overlay({ veil: false });
+      }
+      const crop = { x: Math.round(region.x * k), y: Math.round(region.y * k), width: Math.round(region.width * k), height: Math.round(region.height * k) };
+      const r = await base.board(images, crop, times, maxSide, quality, signal);
+      return {
+        ...r,
+        mediaType: "image/jpeg" as const,
+        times,
+        ...(wav ? { sound: { error: "the sound is not recorded in jade's browser window (it shares the browser with the user's own tabs)" } } : {}),
+      };
     },
     async media(signal, again) {
-      return on() ? undefined : base.media?.(signal, again);
+      if (!on()) return base.media?.(signal, again);
+      // 视频在页面里的位置、播到哪里、字幕和弹幕（dom.js 的 media），换成"屏幕"（视口的 CSS 像素）坐标
+      try {
+        const m = await t().dom<DomMedia>("media", {});
+        return m ? mediaOnScreen(m, { x: 0, y: 0, scale: 1 }) : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    status(text) {
+      // tool.ts 每一步之前给：标签组的标题、指示层的那行字。只是给用户看的，出错不管
+      doing = text;
+      if (!on()) return;
+      void t().status(text).catch(() => undefined);
+      void t().overlay({ text }).catch(() => undefined);
+    },
+    rest() {
+      // use_computer 做完了：去掉指示、标签组的标题回到 "jade"
+      doing = "";
+      if (!cur?.isOpen) return;
+      void cur.overlay({ clear: true }).catch(() => undefined);
+      void cur.status("").catch(() => undefined);
     },
     async windows(signal) {
       const list = base.windows ? await base.windows(signal) : [];
@@ -806,7 +1105,7 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
   };
   // 只有桌面那边才有的可选方法：桌面驱动没有时不要凭空出现（tool.ts 按有没有这个方法决定走哪条路）。
   // 浏览器自己做得了的（baseline、keyDown、读整页、下拉框……）留着，桌面没有时在桌面模式下报错或给空的结果
-  for (const k of ["labels", "ocr", "press", "fill", "pick", "at", "zoom", "frames", "media"] as const) {
+  for (const k of ["labels", "ocr", "press", "fill", "pick", "at", "zoom", "frames"] as const) {
     if (!(k in base)) delete (d as Partial<Driver>)[k];
   }
 
@@ -829,6 +1128,26 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
     await keyEvent("keyUp", def, bits);
   }
   return d;
+}
+
+/** 一张全灰的 PNG：还没截过图、页面一打开就弹了对话框时用 */
+export function greyPng(width: number, height: number): Buffer {
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const out = Buffer.alloc(body.length + 8);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(crc32(body), body.length + 4);
+    return out;
+  };
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(width, 0);
+  head.writeUInt32BE(height, 4);
+  // 每像素 8 位、灰度；每行前面一个字节的过滤方式 0
+  head[8] = 8;
+  const rows = Buffer.alloc((width + 1) * height, 0xdd);
+  for (let y = 0; y < height; y++) rows[y * (width + 1)] = 0;
+  return Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", head), chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0))]);
 }
 
 /** $JADE_HOME 下 jade 的浏览器的用户目录 */

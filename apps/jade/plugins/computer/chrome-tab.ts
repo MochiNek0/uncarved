@@ -21,6 +21,8 @@ type Listener = (method: string, params: Record<string, unknown>) => void;
 
 export class ChromeTab extends CdpTab {
   readonly kind = "chrome" as const;
+  // 用户的 Chrome：不固定视口，页面跟着窗口大小、页面缩放走
+  protected readonly emulate = false;
   private conn?: Conn;
   private tab?: number;
   /** jade 的标签页开出来的新标签页：下一次用时换过去 */
@@ -36,7 +38,8 @@ export class ChromeTab extends CdpTab {
 
   /** 接上了够新的扩展 */
   private pick(): Conn | undefined {
-    return this.bridge()?.conns().find((c) => canDrive(c.hello?.version));
+    // cdp 是 false：0.3 的文件换上了，扩展却还没重新加载，没有 debugger 权限
+    return this.bridge()?.conns().find((c) => canDrive(c.hello?.version) && c.hello?.cdp !== false);
   }
 
   /** 现在能用（扩展连着、够新） */
@@ -54,15 +57,16 @@ export class ChromeTab extends CdpTab {
     if (conn !== this.conn) {
       this.offEvents?.();
       this.conn = conn;
-      this.tab = this.follow = undefined;
+      this.tab = this.follow = this.dialog = undefined;
       this.offEvents = conn.onEvent((e) => {
         const tab = e.data.tab;
         if (e.name === "cdp" && tab === this.tab) {
+          this.event(String(e.data.method), (e.data.params ?? {}) as Record<string, unknown>);
           for (const l of this.listeners) l(String(e.data.method), (e.data.params ?? {}) as Record<string, unknown>);
         } else if (e.name === "opened" && e.data.opener === this.tab && typeof tab === "number") {
           this.follow = tab;
         } else if (e.name === "detached" && tab === this.tab) {
-          this.tab = undefined;
+          this.tab = this.dialog = undefined;
         }
       });
     }
@@ -72,6 +76,7 @@ export class ChromeTab extends CdpTab {
       try {
         const r = await conn.request<{ tab: number; fresh: boolean }>("cdp.follow", { tab: to }, signal, OPEN_MS);
         this.tab = r.tab;
+        this.dialog = undefined;
         if (r.fresh) await this.prepare(this.send(conn, r.tab));
         return;
       } catch {
@@ -102,13 +107,20 @@ export class ChromeTab extends CdpTab {
     };
   }
 
+  /** 标签组的标题写上在做什么（"jade · click …"）；空的时候只写 jade */
+  override async status(text: string): Promise<void> {
+    const conn = this.conn;
+    if (!conn || this.tab === undefined) return;
+    await conn.request("cdp.status", { tab: this.tab, text: text.slice(0, 80) }, AbortSignal.timeout(3000), 3000);
+  }
+
   /** 断开 debugger（提示条消失）；窗口留着，下一次用时接上 */
   close(): void {
     const conn = this.conn;
     this.offEvents?.();
     this.offEvents = undefined;
     this.conn = undefined;
-    this.tab = this.follow = undefined;
+    this.tab = this.follow = this.dialog = undefined;
     if (conn) void conn.request("cdp.close", {}, AbortSignal.timeout(3000), 3000).catch(() => undefined);
   }
 }

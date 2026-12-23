@@ -1,6 +1,7 @@
-// 浏览器这一层（设计文档 5.4 第 10 项）：jade 的浏览器扩展（extension/）连到这里开的 WebSocket 服务，
-// browserDriver 包在系统的驱动外面：前台窗口是接上了扩展的浏览器时，控件列表里网页的部分、窗口里的文字、read、scroll to、
-// 网页 <select> 的选择改从网页本身（DOM）读和做；点击、打字照旧用系统的鼠标键盘。接不上时一切照旧（UI Automation）。
+// 和 jade 的浏览器扩展（extension/）的连接（设计文档 5.4 第 10 项、5.9）：jade 在 127.0.0.1 上开一个 WebSocket 服务，扩展去连。
+// 扩展（0.3 起）在用户的 Chrome 里开 jade 自己的窗口，jade 经这条连接发 DevTools 命令、收那个标签页的事件（chrome-tab.ts）。
+// 2026-12-23 以前扩展还在用户前台的标签页里读页面（browserDriver：控件列表里网页的部分、文字、read 改从 DOM 读），点击、打字仍是真键鼠；
+// 网页收成一条路以后去掉了：网页都在 jade 的窗口里做。
 //
 // WebSocket 在 node:net 上手写（握手和帧），Node 和 Bun 走同一套，不加依赖。只听 127.0.0.1，只接受 Origin 是本扩展的连接：
 // 网页连不上来。同时开着几个 jade 时只有先占到端口的那个能用扩展。
@@ -12,7 +13,7 @@
 
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
-import { StoppedError, type Driver, type Element, type Media, type Page, type Revealed } from "./driver.ts";
+import type { Element, Media, Page } from "./driver.ts";
 
 export const BRIDGE_PORT = 47615;
 /** extension/manifest.json 的 key 算出来的 ID（测试核对） */
@@ -23,12 +24,8 @@ const REQUEST_MS = 8000;
 const PING_MS = 20_000;
 /** 一条消息最大的字节数（整页文字 2 万字约 60 KB） */
 const MAX_MESSAGE = 16 * 1024 * 1024;
-/** 包一层时 UI Automation 多读一些控件：网页里的会被换掉，剩下的（标签栏、Chrome 的气泡）不该被名额挤掉 */
-const UIA_MAX = 400;
-/** 一次 elements() 读到的文字给紧接着的 texts() 用，过了这么久就重读 */
-const TEXTS_FRESH_MS = 3000;
-/** 高亮框（mark、unmark）最多等扩展这么久：只是给用户看的，慢了就不画，不耽误操作 */
-const MARK_MS = 1000;
+/** 读完整页以后滚回原处最多等这么久：取消以后照样要滚回去，页面不回也不一直等 */
+const RESTORE_MS = 2000;
 /** read 时滚到底以后最多等这么久看页面有没有变长（加载更多），每这么久看一次高度 */
 const PROBE_MS = 2000;
 const PROBE_POLL_MS = 250;
@@ -42,7 +39,7 @@ const MAX_PENDING = 8;
 /** 一条连接（一个装了扩展的浏览器个人资料） */
 export interface Conn {
   /** 扩展连上时报的：版本、浏览器的 userAgent */
-  hello?: { version?: string; agent?: string };
+  hello?: { version?: string; agent?: string; cdp?: boolean };
   request<T>(cmd: string, args: object, signal: AbortSignal, ms?: number): Promise<T>;
   /** 扩展推过来的事件（0.3 起：jade 的标签页上的 CDP 事件，chrome-tab.ts）；返回取消函数 */
   onEvent(fn: (e: { name: string; data: Record<string, unknown> }) => void): () => void;
@@ -388,7 +385,7 @@ export interface DomMedia {
   } | null;
 }
 
-/** media 读到的视频换到屏幕坐标，裁到视口里露出来的部分；导出给测试 */
+/** media 读到的视频换到屏幕坐标（jade 的窗口里就是视口的 CSS 像素），裁到视口里露出来的部分；导出给测试 */
 export function mediaOnScreen(m: DomMedia, v: Viewport): Media | undefined {
   const d = m.video;
   if (!d) return undefined;
@@ -508,19 +505,6 @@ export function compose(frames: readonly FrameResult<Snapshot>[]): DomElement[] 
   return build(top, 0, 0, { x1: 0, y1: 0, x2: top.result.vw, y2: top.result.vh });
 }
 
-/** 网址比较：解码后比前 150 个字符（UI Automation 给的截到 200） */
-export function sameUrl(a: string | undefined, b: string | undefined): boolean {
-  if (!a || !b) return false;
-  const norm = (s: string) => {
-    let t = s;
-    try {
-      t = decodeURI(s);
-    } catch {}
-    return t.replace(/\/$/, "").slice(0, 150);
-  };
-  return norm(a) === norm(b);
-}
-
 /** 屏幕上的网页：UI Automation 里那个网页 document（原点）和 CSS 像素到屏幕物理像素的比例 */
 export interface Viewport {
   x: number;
@@ -540,51 +524,6 @@ export function toScreen(e: DomElement, v: Viewport): Element {
   };
 }
 
-/**
- * 合起来的控件列表：UI Automation 里不在网页里的（标签栏、地址栏、Chrome 的气泡和菜单，网页 document 本身）在前，
- * 网页里的换成 DOM 读到的，接在后面。超出上限时网页里先留 fresh 的（刚点开的菜单常在 DOM 的最后，
- * 淘宝的"从低到高"曾被侧栏挤出前 80 个），再按页面顺序补满；留下的仍按页面顺序。导出给测试
- */
-export function merge(uia: readonly Element[], dom: readonly (Element & { fresh?: true })[], max: number): Element[] {
-  const browser = uia.filter((e) => !e.web).slice(0, max);
-  let room = max - browser.length;
-  const keep = new Set<number>();
-  for (const pass of [true, false])
-    dom.forEach((e, i) => {
-      if (room > 0 && !!e.fresh === pass) {
-        keep.add(i);
-        room--;
-      }
-    });
-  return [...browser, ...dom.flatMap(({ fresh: _, ...e }, i) => (keep.has(i) ? [e] : []))];
-}
-
-/** 窗口的标题以标签页的标题开头（"淘宝 - Google Chrome"）；标签页没有标题时只看网址 */
-export function sameWindow(windowTitle: string, tabTitle: string): boolean {
-  const t = tabTitle.trim();
-  return !t || windowTitle.trim().startsWith(t);
-}
-
-interface Tab {
-  id: number;
-  url: string;
-  title: string;
-  /** 它的窗口此刻有系统的焦点（旧版扩展没有这一项） */
-  focused?: boolean;
-}
-
-/** 接上了的浏览器窗口：哪条连接、哪个标签页、网页在屏幕上的位置 */
-interface Attached {
-  conn: Conn;
-  tab: Tab;
-  uia: Element[];
-  view?: Viewport;
-}
-
-/**
- * read 时页面没滚到底：滚到底，看它会不会加载出更多（高度变了、稳住），会就再读一遍交回更长的，不会就说没有更多（below: false），
- * 最后滚回原来的位置。原来只说"没滚到底，要的话自己滚了再读"：linux.sb 一次全给出来，子会话照做两次，读回来一字不差（2026-12-04）
- */
 export async function loadMore(
   run: <T>(fn: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<T | undefined>,
   p: Page,
@@ -616,171 +555,6 @@ export async function loadMore(
     return { ...p, below: false };
   } finally {
     // 自己的时限：取消以后 signal 已经停了，照样要滚回去，也不能因为扩展不回就一直等
-    await run("probe", { restore: start.top }, AbortSignal.timeout(MARK_MS * 2));
+    await run("probe", { restore: start.top }, AbortSignal.timeout(RESTORE_MS));
   }
-}
-
-export function browserDriver(base: Driver, bridge: Bridge): Driver {
-  /** 最近一次 elements() 读到的文字和网页位置：texts()、choose() 用 */
-  let recent: { at: number; texts?: string[]; conn: Conn; tab: Tab; view: Viewport; vw: number; vh: number } | undefined;
-  /** 画着高亮框的标签页：截图前去掉 */
-  let marked: { conn: Conn; tab: Tab } | undefined;
-  /** 最近一次 media() 读的标签页和网页在屏幕上的原点：media(signal, true) 接着读它 */
-  let watched: { conn: Conn; tab: Tab; origin: { x: number; y: number } } | undefined;
-
-  /** 在要操作的地方（屏幕坐标；没有时是有焦点的输入框）画框、写上 label；不在接上的网页里时不画 */
-  async function markAt(label: string, signal: AbortSignal, x?: number, y?: number): Promise<void> {
-    const r = recent;
-    if (!r) return;
-    const args: Record<string, unknown> = { label };
-    if (x !== undefined && y !== undefined) {
-      const cx = (x - r.view.x) / r.view.scale, cy = (y - r.view.y) / r.view.scale;
-      if (cx < 0 || cy < 0 || cx >= r.vw || cy >= r.vh) return;
-      args.x = cx;
-      args.y = cy;
-    }
-    const got = await quiet(r.conn.request<FrameResult<boolean>[]>("run", { tab: r.tab.id, fn: "mark", args }, signal, MARK_MS), signal);
-    if (got?.[0]?.result) marked = { conn: r.conn, tab: r.tab };
-  }
-  async function unmark(signal: AbortSignal): Promise<void> {
-    const m = marked;
-    if (!m) return;
-    marked = undefined;
-    await quiet(m.conn.request("run", { tab: m.tab.id, fn: "unmark", args: {} }, signal, MARK_MS), signal);
-  }
-
-  /** 前台窗口是不是接上了扩展的浏览器（标题对得上、UI Automation 里有这个网址的网页）；是就给出连接、标签页和网页 document */
-  async function attach(signal: AbortSignal, uia?: Element[]): Promise<(Attached & { doc?: Element }) | undefined> {
-    const conns = bridge.conns();
-    if (!conns.length) return undefined;
-    const title = await base.title(signal);
-    if (!title) return undefined;
-    const tabs = await Promise.all(conns.map((c) => c.request<Tab>("tab", {}, signal).then((t) => ({ c, t }), () => undefined)));
-    // 前台的得是扩展那边有焦点的窗口：标题一样（两个个人资料开着同一页）也不会把另一个窗口的网页当成前台的
-    const hit = tabs.find((x) => x && x.t.focused !== false && sameWindow(title, x.t.title));
-    if (!hit) return undefined;
-    const list = uia ?? (await base.elements(UIA_MAX, signal, true));
-    const docs = list.filter((e) => e.role === "document" && !e.web && /^(https?|file):/.test(e.value ?? ""));
-    const doc = docs.find((d) => sameUrl(d.value, hit.t.url)) ?? (docs.length === 1 ? docs[0] : undefined);
-    if (!doc) return undefined;
-    return { conn: hit.c, tab: hit.t, uia: list, doc };
-  }
-
-  /** 扩展出错（chrome:// 页面、应用商店、PDF 不让注入）时当作没接上 */
-  const quiet = async <T>(p: Promise<T>, signal: AbortSignal): Promise<T | undefined> => {
-    try {
-      return await p;
-    } catch (err) {
-      if (err instanceof StoppedError || signal.aborted) throw err;
-      return undefined;
-    }
-  };
-
-  const wrapped: Driver = {
-    ...base,
-    async elements(max, signal, web) {
-      recent = undefined;
-      if (!bridge.conns().length) return base.elements(max, signal, web);
-      const uia = await base.elements(UIA_MAX, signal, true);
-      const a = await quiet(attach(signal, uia), signal);
-      if (!a?.doc) return uia.slice(0, max);
-      const frames = await quiet(a.conn.request<FrameResult<Snapshot>[]>("run", { tab: a.tab.id, fn: "snapshot", allFrames: true, args: { texts: 6000 } }, signal), signal);
-      const top = frames?.find((f) => f.frameId === 0)?.result;
-      if (!frames || !top) return uia.slice(0, max);
-      const view: Viewport = { x: a.doc.x, y: a.doc.y, scale: top.dpr || 1 };
-      recent = { at: Date.now(), ...(top.texts ? { texts: top.texts } : {}), conn: a.conn, tab: a.tab, view, vw: top.vw, vh: top.vh };
-      return merge(uia, compose(frames).map((e) => toScreen(e, view)), max);
-    },
-    async texts(maxChars, signal) {
-      if (recent?.texts && Date.now() - recent.at < TEXTS_FRESH_MS) {
-        // 缓存是按 6000 字读的：照调用方要的上限截
-        const out: string[] = [];
-        let n = 0;
-        for (const t of recent.texts) {
-          if (n + t.length > maxChars) break;
-          out.push(t);
-          n += t.length;
-        }
-        return out;
-      }
-      return base.texts ? base.texts(maxChars, signal) : [];
-    },
-    async page(maxChars, signal) {
-      const a = await quiet(attach(signal), signal);
-      if (a) {
-        const run = async <T>(fn: string, args: Record<string, unknown>, s = signal) =>
-          (await quiet(a.conn.request<FrameResult<T>[]>("run", { tab: a.tab.id, fn, args }, s), s))?.[0]?.result ?? undefined;
-        const p = await run<Page>("page", { maxChars });
-        if (p) return p.below && !p.truncated ? await loadMore(run, p, maxChars, signal) : p;
-      }
-      return base.page ? base.page(maxChars, signal) : undefined;
-    },
-    // 操作前在网页上画框（用户看得出 jade 在点哪里），截图前去掉
-    async click(x, y, button, count, signal, holdMs) {
-      await markAt(holdMs ? "hold" : count === 2 ? "double-click" : button === "right" ? "right-click" : "click", signal, x, y);
-      return base.click(x, y, button, count, signal, holdMs);
-    },
-    async move(x, y, signal) {
-      await markAt("hover", signal, x, y);
-      return base.move(x, y, signal);
-    },
-    async drag(x1, y1, x2, y2, button, signal) {
-      await markAt("drag", signal, x1, y1);
-      return base.drag(x1, y1, x2, y2, button, signal);
-    },
-    async scroll(x, y, notches, signal) {
-      await markAt("scroll", signal, x, y);
-      return base.scroll(x, y, notches, signal);
-    },
-    async type(text, signal) {
-      await markAt("typing", signal);
-      return base.type(text, signal);
-    },
-    // 按键不画框：画框要等扩展两个来回（最多 MARK_MS），连着按的键（浏览器里的游戏）会被拖慢；按住、松开也不画
-
-    async screenshot(maxSide, signal, quality, mark) {
-      await unmark(signal);
-      return base.screenshot(maxSide, signal, quality, mark);
-    },
-    async media(signal, again) {
-      // again：接着上一次读（watch 截图时每隔一会儿读一次进度和字幕）：不再找窗口、不读 UI Automation，
-      // 辅助进程这时正忙着截图，找窗口要排在它后面
-      let a = again ? watched : undefined;
-      if (!a) {
-        const got = await quiet(attach(signal), signal);
-        if (!got?.doc) return undefined;
-        a = watched = { conn: got.conn, tab: got.tab, origin: { x: got.doc.x, y: got.doc.y } };
-      }
-      const r = await quiet(a.conn.request<FrameResult<DomMedia>[]>("run", { tab: a.tab.id, fn: "media", args: {} }, signal), signal);
-      const m = r?.[0]?.result;
-      return m ? mediaOnScreen(m, { ...a.origin, scale: m.dpr || 1 }) : undefined;
-    },
-    async reveal(text, after, signal) {
-      const a = await quiet(attach(signal), signal);
-      if (!a) {
-        if (!base.reveal) throw new Error("scrolling to a text is not available here");
-        return base.reveal(text, after, signal);
-      }
-      // 找不到时的错误照样交回（不退回 UI Automation：它读的是同一个网页）
-      const r = await a.conn.request<FrameResult<Revealed>[]>("run", { tab: a.tab.id, fn: "reveal", args: { text, after } }, signal);
-      if (r[0]?.error) throw new Error(r[0].error);
-      const got = r[0]?.result;
-      if (!got) throw new Error("the page did not answer");
-      return got;
-    },
-    async choose(x, y, option, signal) {
-      const r = recent;
-      if (!r) return { handled: false };
-      const cx = (x - r.view.x) / r.view.scale, cy = (y - r.view.y) / r.view.scale;
-      if (cx < 0 || cy < 0 || cx >= r.vw || cy >= r.vh) return { handled: false };
-      // recent 可能是切到别的程序之前读的：前台的还得是那个浏览器窗口的那个标签页，否则会改掉后台网页里的下拉框
-      const now = await quiet(r.conn.request<Tab>("tab", {}, signal), signal);
-      if (!now || now.id !== r.tab.id || now.focused === false) return { handled: false };
-      const got = await quiet(r.conn.request<FrameResult<{ handled: boolean; name?: string; error?: string }>[]>("run", { tab: r.tab.id, fn: "choose", args: { x: cx, y: cy, option } }, signal), signal);
-      const res = got?.[0]?.result;
-      if (!res?.handled) return { handled: false };
-      return { handled: true, ...(res.name !== undefined ? { name: res.name } : {}), ...(res.error !== undefined ? { error: res.error } : {}) };
-    },
-  };
-  return wrapped;
 }

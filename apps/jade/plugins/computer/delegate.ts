@@ -292,6 +292,10 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
       "Hand a task on the user's screen (the display with the active window) to a sub-agent that sees the screen and uses the mouse and keyboard " +
       "(it starts from a screenshot, which is sent to the model provider): " +
       "open apps, click through windows and web pages, fill in forms, read what is shown. It replies with a report of what it did and what the screen shows. " +
+      // 2026-12-23 用户说"打开一下 linux.sb，查一下有意思的技术帖"：主会话只用 web_fetch，评论区"登录后可见"就放弃了。
+      // 主会话不知道网页在子会话自己的窗口里做、不占用户的键鼠，也不知道带着用户的登录
+      "Web pages are worked on in a browser window of the sub-agent's own, without the user's mouse and keyboard (in the user's Chrome with their sign-ins when the browser extension is connected), " +
+      "so hand over pages that need signing in, clicking or filling in instead of giving up on them. " +
       "It sees nothing of this conversation, so the task must say everything it needs (names, text to type, where to save, what to report back). " +
       "It has no other tools: do file and command work yourself. Give one whole task per call rather than single clicks; " +
       "say what to achieve and pass on every detail the user gave, but do not prescribe how to do it step by step, " +

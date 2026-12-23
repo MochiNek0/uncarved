@@ -2661,7 +2661,7 @@ describe("computer tool: watch", () => {
   });
 
   test("the approval text for watch says what it watches and for how long", () => {
-    expect(explainSteps({ action: "watch", seconds: 20 }, undefined)).toContain("Watch the video playing in the page (or the active window if there is none) for 20 s");
+    expect(explainSteps({ action: "watch", seconds: 20 }, undefined)).toContain("Watch the video playing in the page (in jade's browser), or else the active window for 20 s");
     expect(explainSteps({ action: "watch" }, undefined)).toContain("for 10 s");
     expect(explainSteps({ action: "watch" }, undefined)).not.toContain("sound");
     expect(explainSteps({ action: "watch" }, undefined, undefined, true)).toContain("records the sound of the program in front meanwhile (all the computer's sound if that is not possible) and turns it into text on this computer; only the text is sent");

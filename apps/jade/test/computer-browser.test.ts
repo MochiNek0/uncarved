@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { browserDriver, compose, mediaOnScreen, EXTENSION_ID, frame, merge, sameUrl, sameWindow, startBridge, toScreen, type Bridge, type Conn, type FrameResult, type Snapshot } from "../plugins/computer/browser.ts";
+import { compose, EXTENSION_ID, frame, loadMore, startBridge, toScreen, type FrameResult, type Snapshot } from "../plugins/computer/browser.ts";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
 
 const EXT = path.join(import.meta.dir, "../plugins/computer/extension");
@@ -207,236 +207,39 @@ describe("compose", () => {
 });
 
 describe("helpers", () => {
-  test("sameUrl decodes and ignores a trailing slash", () => {
-    expect(sameUrl("https://s.taobao.com/search?q=%E7%AC%94%E8%AE%B0", "https://s.taobao.com/search?q=笔记")).toBe(true);
-    expect(sameUrl("https://a.com/", "https://a.com")).toBe(true);
-    expect(sameUrl("https://a.com/x", "https://a.com/y")).toBe(false);
-  });
-
-  test("sameWindow: the window title starts with the tab title", () => {
-    expect(sameWindow("淘宝 - Google Chrome", "淘宝")).toBe(true);
-    expect(sameWindow("jade · agent", "淘宝")).toBe(false);
-  });
-
   test("toScreen scales CSS pixels from the page's corner on screen", () => {
     expect(toScreen({ role: "clickable", name: "从低到高", x: 100, y: 50, w: 40, h: 20 }, { x: 192, y: 180, scale: 1.5 })).toEqual({ role: "clickable", name: "从低到高", x: 342, y: 255, width: 60, height: 30 });
   });
-
-  test("merge keeps the browser's own controls and swaps the page's for the DOM's", () => {
-    const uia: Element[] = [
-      { role: "tabitem", name: "淘宝", x: 0, y: 0, width: 10, height: 10 },
-      { role: "document", name: "", value: "https://a.com/", x: 0, y: 100, width: 1000, height: 800 },
-      { role: "button", name: "价格", x: 5, y: 150, width: 10, height: 10, web: true },
-      { role: "button", name: "保存密码", x: 800, y: 110, width: 10, height: 10 },
-    ];
-    const dom: Element[] = [{ role: "clickable", name: "从低到高", x: 5, y: 170, width: 10, height: 10 }];
-    expect(merge(uia, dom, 80).map((e) => e.name)).toEqual(["淘宝", "", "保存密码", "从低到高"]);
-    expect(merge(uia, dom, 2)).toHaveLength(2);
-  });
-
-  test("over the limit, merge keeps what just appeared (a menu at the end of the page) and drops the rest from the end", () => {
-    const at = (name: string, fresh?: true): Element & { fresh?: true } => ({ role: "clickable", name, x: 0, y: 0, width: 10, height: 10, ...(fresh ? { fresh } : {}) });
-    const uia: Element[] = [{ role: "tabitem", name: "淘宝", x: 0, y: 0, width: 10, height: 10 }];
-    const dom = [at("侧栏1"), at("侧栏2"), at("侧栏3"), at("从低到高", true), at("从高到低", true)];
-    expect(merge(uia, dom, 4).map((e) => e.name)).toEqual(["淘宝", "侧栏1", "从低到高", "从高到低"]);
-    expect(merge(uia, dom, 4).some((e) => "fresh" in e)).toBe(false);
-    expect(merge(uia, dom, 80)).toHaveLength(6);
-  });
 });
 
-/** 只实现 browserDriver 用到的几样 */
-function fakeBase(title: string, uia: Element[]): Driver & { asked: string[] } {
-  const asked: string[] = [];
-  return {
-    asked,
-    async title() {
-      return title;
-    },
-    async elements(max: number, _s: AbortSignal, web?: boolean) {
-      asked.push(`elements ${max}${web ? " web" : ""}`);
-      return uia.slice(0, max);
-    },
-    async texts() {
-      asked.push("texts");
-      return ["uia text"];
-    },
-    async page() {
-      asked.push("page");
-      return { text: "uia page", truncated: false };
-    },
-    async click(x: number, y: number) {
-      asked.push(`click ${x} ${y}`);
-    },
-    async type() {
-      asked.push("type");
-    },
-    async screenshot() {
-      asked.push("screenshot");
-      return { data: Buffer.from(""), mediaType: "image/jpeg", width: 10, height: 10, shotWidth: 10, shotHeight: 10 };
-    },
-  } as unknown as Driver & { asked: string[] };
-}
-
-function fakeBridge(answer: (cmd: string, args: { fn?: string; args?: Record<string, unknown> }) => unknown): Bridge & { calls: string[] } {
-  const calls: string[] = [];
-  const conn: Conn = {
-    onEvent: () => () => {},
-    async request<T>(cmd: string, args: object) {
-      const a = args as { fn?: string };
-      calls.push(a.fn ? `${cmd} ${a.fn}` : cmd);
-      return answer(cmd, args) as T;
-    },
-  };
-  return { calls, conns: () => [conn], error: () => undefined, rejected: () => undefined, close() {} };
-}
-
-const UIA: Element[] = [
-  { role: "edit", name: "地址和搜索栏", value: "s.taobao.com/search", x: 300, y: 130, width: 600, height: 20 },
-  { role: "document", name: "", value: "https://s.taobao.com/search?q=ddr4", x: 192, y: 180, width: 1500, height: 900 },
-  { role: "tabitem", name: "价格", x: 500, y: 400, width: 40, height: 20, web: true },
-];
-
-describe("browserDriver", () => {
-  const tab = { id: 7, url: "https://s.taobao.com/search?q=ddr4", title: "笔记本内存条_淘宝搜索" };
-  const answer = (cmd: string, a: { fn?: string; args?: Record<string, unknown> }) => {
-    if (cmd === "tab") return tab;
-    if (a.fn === "snapshot") return [{ frameId: 0, parentFrameId: -1, url: tab.url, result: snap({ dpr: 1.5, elements: [el("从低到高", 100, 120, 40, 20)], texts: ["DDR4 8G ¥158.85"] }) }];
-    if (a.fn === "page") return [{ frameId: 0, parentFrameId: -1, url: tab.url, result: { text: "dom page", truncated: false, images: 0, expanders: [], links: [], pictures: [], below: false } }];
-    if (a.fn === "choose") return [{ frameId: 0, parentFrameId: -1, url: tab.url, result: { handled: true, name: `at ${a.args!.x},${a.args!.y}` } }];
-    throw new Error(`unexpected ${cmd}`);
+describe("loadMore (read in jade's browser)", () => {
+  /** page、probe 的回答：probe 先回滚到底之前的位置和高度，之后每次回高度 */
+  const fake = (pages: { text: string; truncated: boolean; below: boolean }[], heights: number[]) => {
+    const asked: unknown[] = [];
+    const run = async <T>(fn: string, args: Record<string, unknown>): Promise<T | undefined> => {
+      asked.push({ fn, ...args });
+      if (fn === "page") return pages.shift() as T;
+      if (fn === "probe") return (args.to === "bottom" ? { top: 120, height: heights[0] } : { height: heights.shift() ?? heights.at(-1) }) as T;
+      throw new Error(`unexpected ${fn}`);
+    };
+    return { run, asked };
   };
 
-  test("lists the browser's controls and the page's from the DOM, on screen", async () => {
-    const base = fakeBase("笔记本内存条_淘宝搜索 - Google Chrome", UIA);
-    const d = browserDriver(base, fakeBridge(answer));
-    const got = await d.elements(80, AbortSignal.timeout(1000));
-    expect(got.map((e) => e.name)).toEqual(["地址和搜索栏", "", "从低到高"]);
-    expect(got[2]).toMatchObject({ role: "button", x: 192 + 150, y: 180 + 180, width: 60, height: 30 });
-    // 紧接着的文字用同一次读到的
-    expect(await d.texts!(1000, AbortSignal.timeout(1000))).toEqual(["DDR4 8G ¥158.85"]);
-    expect(base.asked).toEqual(["elements 400 web"]);
-    expect((await d.page!(100, AbortSignal.timeout(1000)))?.text).toBe("dom page");
-    // select：屏幕坐标换回 CSS 像素
-    expect(await d.choose!(192 + 150, 180 + 300, "从低到高", AbortSignal.timeout(1000))).toEqual({ handled: true, name: "at 100,200" });
-  });
-
-  test("another window in front: everything comes from UI Automation", async () => {
-    const base = fakeBase("jade · agent", UIA);
-    const bridge = fakeBridge(answer);
-    const d = browserDriver(base, bridge);
-    expect((await d.elements(80, AbortSignal.timeout(1000))).map((e) => e.name)).toEqual(["地址和搜索栏", "", "价格"]);
-    expect(await d.texts!(1000, AbortSignal.timeout(1000))).toEqual(["uia text"]);
-    expect((await d.page!(100, AbortSignal.timeout(1000)))?.text).toBe("uia page");
-    expect(await d.choose!(300, 400, "x", AbortSignal.timeout(1000))).toEqual({ handled: false });
-    expect(bridge.calls.every((c) => c === "tab")).toBe(true);
-  });
-
-  test("a page the extension cannot read (chrome://, the web store) falls back to UI Automation", async () => {
-    const base = fakeBase("笔记本内存条_淘宝搜索 - Google Chrome", UIA);
-    const d = browserDriver(base, fakeBridge((cmd, a) => (cmd === "tab" ? tab : a.fn ? Promise.reject(new Error("Cannot access contents of the page")) : undefined)));
-    expect((await d.elements(80, AbortSignal.timeout(1000))).map((e) => e.name)).toEqual(["地址和搜索栏", "", "价格"]);
-  });
-
-  test("a window with the same page in front that is not the extension's (another profile) is read with UI Automation", async () => {
-    const base = fakeBase("笔记本内存条_淘宝搜索 - Google Chrome", UIA);
-    const bridge = fakeBridge((cmd, a) => (cmd === "tab" ? { ...tab, focused: false } : answer(cmd, a)));
-    const d = browserDriver(base, bridge);
-    expect((await d.elements(80, AbortSignal.timeout(1000))).map((e) => e.name)).toEqual(["地址和搜索栏", "", "价格"]);
-    expect(bridge.calls.every((c) => c === "tab")).toBe(true);
-  });
-
-  test("read scrolls to the bottom when the page goes on: if it loads more, that text comes back; then it scrolls back", async () => {
-    const heights = [1000, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500];
-    const args: unknown[] = [];
-    let pages = 0;
-    const d = browserDriver(
-      fakeBase("笔记本内存条_淘宝搜索 - Google Chrome", UIA),
-      fakeBridge((cmd, a) => {
-        if (cmd === "tab") return tab;
-        const one = (result: unknown) => [{ frameId: 0, parentFrameId: -1, url: tab.url, result }];
-        if (a.fn === "page") return one(pages++ ? { text: "回复 1 回复 2 回复 3", truncated: false, below: false } : { text: "回复 1", truncated: false, below: true });
-        if (a.fn === "probe") {
-          args.push(a.args);
-          return one(a.args?.to === "bottom" ? { top: 120, height: 1000 } : { height: heights.shift() ?? 1500 });
-        }
-        throw new Error(`unexpected ${cmd} ${a.fn}`);
-      }),
-    );
-    const p = await d.page!(20000, AbortSignal.timeout(5000));
+  test("when the page goes on after scrolling to the bottom, the longer text comes back; then it scrolls back", async () => {
+    const f = fake([{ text: "回复 1 回复 2 回复 3", truncated: false, below: false }], [1000, 1000, 1500, 1500, 1500, 1500, 1500]);
+    const p = await loadMore(f.run, { text: "回复 1", truncated: false, below: true }, 20000, AbortSignal.timeout(5000));
     expect(p).toMatchObject({ text: "回复 1 回复 2 回复 3", below: false, loaded: true });
-    expect(args.at(-1)).toEqual({ restore: 120 });
+    expect(f.asked.at(-1)).toEqual({ fn: "probe", restore: 120 });
   });
 
-  test("read on a page that loads nothing more when scrolled says there is nothing below, and reads once", async () => {
-    let pages = 0;
-    const bridge = fakeBridge((cmd, a) => {
-      if (cmd === "tab") return tab;
-      const one = (result: unknown) => [{ frameId: 0, parentFrameId: -1, url: tab.url, result }];
-      if (a.fn === "page") return pages++, one({ text: "全部回复", truncated: false, below: true });
-      if (a.fn === "probe") return one(a.args?.to === "bottom" ? { top: 0, height: 3000 } : { height: 3000 });
-      throw new Error(`unexpected ${cmd} ${a.fn}`);
-    });
-    const p = await browserDriver(fakeBase("笔记本内存条_淘宝搜索 - Google Chrome", UIA), bridge).page!(20000, AbortSignal.timeout(5000));
+  test("a page that loads nothing more says there is nothing below and is read once", async () => {
+    const f = fake([], [3000]);
+    const p = await loadMore(f.run, { text: "全部回复", truncated: false, below: true }, 20000, AbortSignal.timeout(5000));
     expect(p).toMatchObject({ text: "全部回复", below: false });
-    expect(p?.loaded).toBeUndefined();
-    expect(pages).toBe(1);
-  });
-
-  test("before a click on the page it marks the spot, and the mark is gone before the next screenshot", async () => {
-    const base = fakeBase("笔记本内存条_淘宝搜索 - Google Chrome", UIA);
-    const order: string[] = [];
-    const bridge = fakeBridge((cmd, a) => {
-      if (a.fn === "mark" || a.fn === "unmark") {
-        order.push(`${a.fn}${a.args?.x !== undefined ? ` ${a.args.x},${a.args.y} ${a.args.label}` : ""}`);
-        return [{ frameId: 0, parentFrameId: -1, url: tab.url, result: true }];
-      }
-      return answer(cmd, a);
-    });
-    const d = browserDriver(base, bridge);
-    await d.elements(80, AbortSignal.timeout(1000));
-    const mark = (s: string) => (order.push(s), s);
-    base.asked.length = 0;
-    // 网页里的一点（CSS 100,200）：先画框再点；网页外（标签栏）不画
-    await d.click(192 + 150, 180 + 300, "left", 1, AbortSignal.timeout(1000));
-    mark(base.asked.at(-1)!);
-    await d.click(300, 130, "left", 1, AbortSignal.timeout(1000));
-    mark(base.asked.at(-1)!);
-    await d.screenshot(1280, AbortSignal.timeout(1000));
-    mark(base.asked.at(-1)!);
-    expect(order).toEqual(["mark 100,200 click", "click 342 480", "click 300 130", "unmark", "screenshot"]);
-  });
-
-  test("scroll to: a text the page does not have says so, in the page's own words", async () => {
-    const base = fakeBase("笔记本内存条_淘宝搜索 - Google Chrome", UIA);
-    const d = browserDriver(base, fakeBridge((cmd) => (cmd === "tab" ? tab : [{ frameId: 0, parentFrameId: -1, url: tab.url, result: null, error: "nothing with that name in the active window" }])));
-    expect(await failure(d.reveal!("浩诚科技", undefined, AbortSignal.timeout(1000)))).toContain("nothing with that name");
+    expect(p.loaded).toBeUndefined();
+    expect(f.asked.filter((x) => (x as { fn: string }).fn === "page")).toHaveLength(0);
   });
 });
-
-describe("browserDriver: media", () => {
-  const tab = { id: 7, url: "https://www.douyin.com/video/1", title: "抖音" };
-  const uia: Element[] = [{ role: "document", name: "", value: tab.url, x: 192, y: 180, width: 1500, height: 900 }];
-  const dom = { vw: 1000, vh: 600, dpr: 1.5, video: { x: 100, y: -20, w: 300, h: 700, time: 3, duration: 20, live: false, paused: false, ended: false, muted: true, rate: 1, captions: ["字幕"], danmaku: ["弹幕"], others: 1 } };
-
-  test("the video's rect goes on screen, clipped to the viewport; again reads the same tab without UI Automation", async () => {
-    const base = fakeBase("抖音 - Google Chrome", uia);
-    const bridge = fakeBridge((cmd, a) => (cmd === "tab" ? tab : a.fn === "media" ? [{ frameId: 0, parentFrameId: -1, url: tab.url, result: dom }] : undefined));
-    const d = browserDriver(base, bridge);
-    const m = await d.media!(AbortSignal.timeout(1000));
-    expect(m).toMatchObject({ x: 192 + 150, y: 180, width: 450, height: 900, time: 3, duration: 20, muted: true, captions: ["字幕"], danmaku: ["弹幕"], others: 1 });
-    const asked = base.asked.length;
-    expect((await d.media!(AbortSignal.timeout(1000), true))?.time).toBe(3);
-    expect(base.asked.length).toBe(asked);
-    expect(mediaOnScreen({ ...dom, video: null }, { x: 0, y: 0, scale: 1 })).toBeUndefined();
-  });
-
-  test("no browser in front: no video", async () => {
-    const d = browserDriver(fakeBase("jade · agent", uia), fakeBridge((cmd) => (cmd === "tab" ? tab : undefined)));
-    expect(await d.media!(AbortSignal.timeout(1000))).toBeUndefined();
-  });
-});
-
-// —— dom.js 在真的 Chrome 里 ——
 
 function findChrome(): string | undefined {
   const list =
@@ -609,16 +412,6 @@ describe.skipIf(!CHROME)("dom.js in Chrome", () => {
       expect(await page.evaluate<string[]>("window.changed")).toEqual(["8G"]);
       expect(await page.evaluate<{ handled: boolean; error?: string }>(`__jade.choose({ x: ${box.x}, y: ${box.y}, option: "32G" })`)).toMatchObject({ handled: true, error: expect.stringContaining('"16G"') });
       expect(await page.evaluate(`__jade.choose({ x: 5, y: 5, option: "8G" })`)).toEqual({ handled: false });
-
-      // mark：框在那一点的元素上，写着在做什么；不挡点击，不进控件列表和文字；unmark 去掉
-      expect(await page.evaluate(`__jade.mark({ x: ${box.x}, y: ${box.y}, label: "click" })`)).toBe(true);
-      expect(await page.evaluate<string>('document.getElementById("__jade_mark").textContent')).toBe("jade · click");
-      expect(await page.evaluate<string>(`document.elementFromPoint(${box.x}, ${box.y}).id`)).toBe("sel");
-      const marked = await page.evaluate<Snap>("__jade.snapshot({ texts: 3000 })");
-      expect(JSON.stringify(marked)).not.toContain("jade ·");
-      expect((await page.evaluate<{ text: string }>("__jade.page({ maxChars: 20000 })")).text).not.toContain("jade ·");
-      expect(await page.evaluate("__jade.unmark()")).toBe(true);
-      expect(await page.evaluate("!!document.getElementById('__jade_mark')")).toBe(false);
 
       // probe：滚到底、报回原来的位置，restore 滚回去
       const pr = await page.evaluate<{ top: number; height: number }>('__jade.probe({ to: "bottom" })');

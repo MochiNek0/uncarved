@@ -127,15 +127,6 @@ const stopBrowser = () => {
   bridge?.close();
   bridge = undefined;
 };
-/**
- * 驱动拿的是它，不是某一个服务：服务重开、关掉以后，已经建好的驱动跟着用现在的（关掉时没有连接，照旧走 UI Automation）
- */
-const liveBridge: Bridge = {
-  conns: () => bridge?.conns() ?? [],
-  error: () => bridge?.error(),
-  rejected: () => bridge?.rejected(),
-  close: () => {},
-};
 /** 随 jade 发布的扩展文件 */
 const EXTENSION_SOURCE = fileURLToPath(new URL("./extension", import.meta.url));
 /**
@@ -181,8 +172,8 @@ function prepareExtension(h: string): string {
 const newDriver = (): Driver => {
   const d = driverFactory!();
   void startBrowser();
-  const desk = platform === "windows" ? browserModule!.browserDriver(d, liveBridge) : d;
-  return jadeModule && jadeBrowser ? jadeModule.jadeBrowserDriver(desk, { jade: jadeBrowser, ...(chromeTab ? { chrome: chromeTab } : {}) }) : desk;
+  // 网页只有一条路：jade 的窗口（用户的 Chrome 里经扩展，或者 jade 自己的浏览器）。桌面驱动不再拼扩展读到的网页（2026-12-23 去掉）
+  return jadeModule && jadeBrowser ? jadeModule.jadeBrowserDriver(d, { jade: jadeBrowser, ...(chromeTab ? { chrome: chromeTab } : {}) }) : d;
 };
 
 /** 找 Chrome / Edge（JADE_BROWSER 可以指定），找到就准备好 jade 的浏览器（用的时候才起） */
@@ -202,18 +193,15 @@ function browserStatus(): string {
   const conns = bridge?.conns() ?? [];
   if (conns.length) {
     const agents = conns.map((c) => /(Edg|Chrome)\/[\d.]+/.exec(c.hello?.agent ?? "")?.[0] ?? "a browser").join(", ");
-    const old = conns.some((c) => !(c.hello?.version && /^(0\.([3-9]|\d{2,})|[1-9])/.test(c.hello.version)));
-    return (
-      `Browser extension: connected (${agents}). In that browser, pages are read from the page itself` +
-      (old
-        ? ". It is an older version: reload it in chrome://extensions (it asks for the debugger permission) so that web tasks run in a window of jade's own in this browser, without your mouse and keyboard.\n"
-        : `, and web tasks run in a window of jade's own there through the debugger, without your mouse and keyboard (Chrome shows a "started debugging" bar meanwhile).\n`)
-    );
+    const old = conns.some((c) => !(c.hello?.version && /^(0\.([3-9]|\d{2,})|[1-9])/.test(c.hello.version)) || c.hello?.cdp === false);
+    return old
+      ? `Browser extension: connected (${agents}), but an older version: reload it in chrome://extensions (it asks for the debugger permission). Until then web tasks run in jade's own browser.\n`
+      : `Browser extension: connected (${agents}). Web tasks run in a window of jade's own in this browser, with your sign-ins, through the debugger, without your mouse and keyboard (Chrome shows a "started debugging" bar meanwhile).\n`;
   }
   const why = extensionError ?? bridge?.error() ?? bridge?.rejected();
   const dir = home ? extensionDir(home) : "the browser-extension folder in jade's home";
   return (
-    `Browser extension: not connected${why ? ` (${why})` : ""}. To let computer use read pages in Chrome or Edge from the page itself, ` +
+    `Browser extension: not connected${why ? ` (${why})` : ""}, so web tasks run in jade's own browser (its own profile). To run them in a window of jade's own in your Chrome or Edge, with your sign-ins, ` +
     `open chrome://extensions in the browser profile it should use, turn on developer mode, click "Load unpacked" and pick ${dir} ` +
     "(remove a jade extension loaded from another folder first: it has no key and is refused); " +
     "it connects within 30 s while computer use is on.\n"
@@ -533,6 +521,8 @@ export default definePlugin({
                 return await useComputer.execute(input, tctx);
               } finally {
                 reveal();
+                // jade 的窗口上的指示（"jade · click …"）去掉
+                driver?.rest?.();
               }
             },
           );

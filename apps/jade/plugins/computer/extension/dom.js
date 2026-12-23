@@ -11,8 +11,6 @@ globalThis.__jade = (() => {
    * 这种按钮后面的内容一定不在页面里，不按前面的文字判断（linux.sb 两帖 8 条回复没读到，2026-12-04）
    */
   const MORE = /^((展开|查看|显示|加载)(剩余|全部|更多|其余|其他)?\s*\d*\s*条?(回复|评论|楼层?|讨论|答案)|(点击)?加载更多(回复|评论|内容)?|load more( \w+)?|(show|view|see|load) (\d+ )?(more |all |previous |earlier |older |remaining )?(\d+ )?(replies|comments|answers|messages)|\d+ more (replies|comments|answers))\W*$/i;
-  /** jade 正在操作的地方的高亮框（mark） */
-  const MARK_ID = "__jade_mark";
   /** ARIA 角色 -> 控件列表里的叫法（同 UI Automation） */
   const ROLES = {
     button: "button", link: "hyperlink", checkbox: "checkbox", switch: "checkbox", radio: "radiobutton", tab: "tabitem",
@@ -21,6 +19,10 @@ globalThis.__jade = (() => {
   };
   const INPUTS = { checkbox: "checkbox", radio: "radiobutton", submit: "button", button: "button", reset: "button", image: "button", file: "button", range: "slider", number: "spinner" };
   const SKIP = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HEAD", "META", "LINK", "TITLE"]);
+  /** jade 在自己的窗口里画的指示层（jade-browser.ts 的 OVERLAY）：不是页面的内容 */
+  const OVERLAY = "__jade_overlay";
+  /** 在指示层里 */
+  const inOverlay = (n) => !!(n && n.closest && n.closest("#" + OVERLAY));
   const IMAGE_MIN_W = 120;
   const IMAGE_MIN_H = 80;
   const EXPANDERS_LISTED = 10;
@@ -67,7 +69,7 @@ globalThis.__jade = (() => {
   /** 按文档顺序走所有元素，进到打开的 shadow root 里；fn 返回 false 不进它里面 */
   function walk(root, fn) {
     for (let el = root.firstElementChild; el; el = el.nextElementSibling) {
-      if (SKIP.has(el.tagName) || el.id === MARK_ID) continue;
+      if (SKIP.has(el.tagName) || el.id === OVERLAY) continue;
       if (fn(el) === false) continue;
       if (el.shadowRoot) walk(el.shadowRoot, fn);
       walk(el, fn);
@@ -203,7 +205,7 @@ globalThis.__jade = (() => {
     const root = document.body || document.documentElement;
     if (!root) return out;
     const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-      acceptNode: (n) => (n.parentElement && SKIP.has(n.parentElement.tagName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+      acceptNode: (n) => (n.parentElement && (SKIP.has(n.parentElement.tagName) || inOverlay(n.parentElement)) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
     });
     const range = document.createRange();
     for (let n = w.nextNode(); n && total < maxChars; n = w.nextNode()) {
@@ -320,7 +322,7 @@ globalThis.__jade = (() => {
     let lastText = "";
     let lastExpander = "";
     const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-      acceptNode: (n) => (n.nodeType === 1 && SKIP.has(n.tagName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+      acceptNode: (n) => (n.nodeType === 1 && (SKIP.has(n.tagName) || n.id === OVERLAY) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
     });
     for (let n = w.nextNode(); n; n = w.nextNode()) {
       if (n.nodeType === 3) {
@@ -387,7 +389,7 @@ globalThis.__jade = (() => {
     const vis = seen();
     const root = document.body || document.documentElement;
     const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-      acceptNode: (n) => (n.nodeType === 1 && SKIP.has(n.tagName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+      acceptNode: (n) => (n.nodeType === 1 && (SKIP.has(n.tagName) || n.id === OVERLAY) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
     });
     for (let n = w.nextNode(); n; n = w.nextNode()) {
       let name, target, operable;
@@ -478,59 +480,6 @@ globalThis.__jade = (() => {
   }
 
   /**
-   * 在 jade 要点、要打字、要滚的地方画一个框，写上在做什么，用户看得出扩展在起作用、jade 在动哪里。
-   * 不挡点击（pointer-events: none，elementFromPoint 也穿过它），jade 截图前 unmark 去掉，模型看不到它
-   */
-  function mark(args) {
-    const old = document.getElementById(MARK_ID);
-    if (old) old.remove();
-    let el = null;
-    if (typeof args.x === "number" && typeof args.y === "number") el = document.elementFromPoint(args.x, args.y);
-    else {
-      el = document.activeElement;
-      if (el === document.body || el === document.documentElement) el = null;
-    }
-    if (!el) return false;
-    const r = el.getBoundingClientRect();
-    const box = document.createElement("div");
-    box.id = MARK_ID;
-    box.setAttribute("aria-hidden", "true");
-    const pad = 3;
-    box.style.cssText =
-      `position:fixed;left:${r.left - pad}px;top:${r.top - pad}px;width:${r.width + pad * 2}px;height:${r.height + pad * 2}px;` +
-      "box-sizing:border-box;border:2px solid #00a86b;border-radius:6px;background:rgba(0,168,107,0.12);" +
-      "box-shadow:0 0 0 4px rgba(0,168,107,0.25);pointer-events:none;z-index:2147483647;margin:0;padding:0;";
-    const tag = document.createElement("div");
-    tag.textContent = `jade · ${String(args.label || "").slice(0, 20)}`;
-    const above = r.top - pad >= 20;
-    tag.style.cssText =
-      `position:absolute;left:-2px;${above ? "bottom:100%;margin-bottom:2px" : "top:100%;margin-top:2px"};` +
-      "background:#00a86b;color:#fff;font:600 11px/16px system-ui,sans-serif;padding:0 6px;border-radius:4px;white-space:nowrap;pointer-events:none;";
-    box.appendChild(tag);
-    document.documentElement.appendChild(box);
-    // jade 没来得及去掉时（出错、被中断）自己消失
-    setTimeout(() => box.remove(), 5000);
-    return true;
-  }
-
-  /** 去掉框，等画面重画完（两帧）再回：jade 紧接着截图，不能截到框 */
-  function unmark() {
-    const old = document.getElementById(MARK_ID);
-    if (!old) return true;
-    old.remove();
-    return new Promise((done) => {
-      requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
-      // 后台标签页不跑 requestAnimationFrame
-      setTimeout(() => done(true), 100);
-    });
-  }
-
-  /** 视频上面的字幕、弹幕元素：按类名认（各站自己画的，不在 <track> 里） */
-  const CAPTION_CLASS = /subtitle|caption|(^|[-_\s])cue([-_\s]|$)/i;
-  const DANMAKU_CLASS = /danmaku|danmu|barrage|bullet-?(item|chat|comment)|(^|[-_\s])dm([-_\s]|$)|dm-?item/i;
-  const MEDIA_TEXTS = 20;
-
-  /**
    * 网页里正在放的视频：看得见的 <video> 里最大的那个（正在放的优先），它的位置（视口的 CSS 像素）、播到哪里，
    * 此刻的字幕（<track> 里正在显示的、视频上面类名像字幕的元素）和弹幕。没有看得见的视频时 video 是 null
    */
@@ -592,5 +541,10 @@ globalThis.__jade = (() => {
     };
   }
 
-  return { snapshot, page, reveal, choose, probe, mark, unmark, media };
+  /** 视频上面的字幕、弹幕元素：按类名认（各站自己画的，不在 <track> 里） */
+  const CAPTION_CLASS = /subtitle|caption|(^|[-_\s])cue([-_\s]|$)/i;
+  const DANMAKU_CLASS = /danmaku|danmu|barrage|bullet-?(item|chat|comment)|(^|[-_\s])dm([-_\s]|$)|dm-?item/i;
+  const MEDIA_TEXTS = 20;
+
+  return { snapshot, page, reveal, choose, probe, media };
 })();

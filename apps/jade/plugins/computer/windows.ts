@@ -492,6 +492,45 @@ public static class JadeComputer {
     }
   }
 
+  // jade 的窗口里看视频（jade-browser.ts 的 frames）：截图经 DevTools 拿到、交给这里只拼。每张裁出 (x, y, w, h)（图的像素），
+  // 排法、每格的标签同 Frames；times 是每张离开始的毫秒数（逗号隔开；负数是不写标签，只缩一张截图时用），images 是 base64 的图（逗号隔开）
+  static string Board(int x, int y, int w, int h, int outMax, int quality, string timesCsv, string images) {
+    var parts = images.Split(',');
+    var times = timesCsv.Split(',');
+    int n = parts.Length;
+    if (w < 8 || h < 8 || n < 1 || times.Length != n) return "ERR nothing to put together";
+    const int GAP = 2;
+    int cols = 1, rows = n; double best = 0;
+    for (int c = 1; c <= n; c++) {
+      int r = (n + c - 1) / c;
+      double s = Math.Min(1.0, Math.Min((double)(outMax - (c - 1) * GAP) / (c * w), (double)(outMax - (r - 1) * GAP) / (r * h)));
+      if (s > best * 1.0001 || (Math.Abs(s - best) <= best * 0.0001 && c * r < cols * rows)) { best = s; cols = c; rows = r; }
+    }
+    int cw = Math.Max(1, (int)Math.Floor(w * best)), ch = Math.Max(1, (int)Math.Floor(h * best));
+    int sw = cols * cw + (cols - 1) * GAP, sh = rows * ch + (rows - 1) * GAP;
+    using (var sheet = new Bitmap(sw, sh, PixelFormat.Format24bppRgb))
+    using (var gs = Graphics.FromImage(sheet))
+    using (var font = new Font("Arial", 12f, FontStyle.Bold, GraphicsUnit.Pixel))
+    using (var bg = new SolidBrush(Color.FromArgb(200, 0, 0, 0))) {
+      gs.Clear(Color.FromArgb(40, 40, 40));
+      gs.InterpolationMode = InterpolationMode.HighQualityBicubic;
+      gs.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+      for (int i = 0; i < n; i++) {
+        int cx = (i % cols) * (cw + GAP), cy = (i / cols) * (ch + GAP);
+        using (var ms = new MemoryStream(Convert.FromBase64String(parts[i])))
+        using (var img = Image.FromStream(ms))
+          gs.DrawImage(img, new Rectangle(cx, cy, cw, ch), new Rectangle(x, y, w, h), GraphicsUnit.Pixel);
+        long at = long.Parse(times[i]);
+        if (at < 0) continue;
+        var label = (i + 1) + "  +" + (at / 1000.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "s";
+        var size = gs.MeasureString(label, font, PointF.Empty, StringFormat.GenericTypographic);
+        gs.FillRectangle(bg, cx, cy, size.Width + 6, size.Height + 4);
+        gs.DrawString(label, font, Brushes.White, cx + 3, cy + 2, StringFormat.GenericTypographic);
+      }
+      return "OK " + sw + " " + sh + " " + cols + " " + rows + " " + Encode(sheet, quality);
+    }
+  }
+
   // ---------- 录电脑正在放的声音：WASAPI loopback（默认播放设备，所有程序混在一起的那一路） ----------
   [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorCo {}
   [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -2064,6 +2103,8 @@ public static class JadeComputer {
       return Zoom(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), int.Parse(a[5]), int.Parse(a[6]),
         double.Parse(a[7], ic), double.Parse(a[8], ic), double.Parse(a[9], ic), a.Length > 10 ? a[10] : "");
     }
+    // 只拼图，不碰屏幕：不看急停、不等用户
+    if (a[0] == "board") return Board(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), int.Parse(a[5]), int.Parse(a[6]), a[7], a[8]);
     if (a[0] == "frames") return Frames(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4]), int.Parse(a[5]), int.Parse(a[6]), int.Parse(a[7]), int.Parse(a[8]), a.Length > 9 ? a[9] : "-", a.Length > 10 ? a[10] : "fg");
     if (a[0] == "baseline") return Baseline(a.Length > 1 && a[1] == "off");
     if (a[0] == "at") return At(int.Parse(a[1]), int.Parse(a[2]));
@@ -2381,6 +2422,7 @@ export function windowsDriver(): Driver {
     esc: true,
     uia: true,
     cursor: true,
+    board: true,
     async start() {
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "Invoke-Expression $env:JADE_COMPUTER_PS"], {
         stdio: ["pipe", "pipe", "pipe"],

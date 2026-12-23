@@ -4,6 +4,7 @@
 
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
@@ -158,6 +159,63 @@ describe.skipIf(!exe)("jade's own browser", () => {
     expect(await d.title(signal)).toBe("Sign up - jade browser");
   });
 
+  test("a dialog the page shows is listed with its buttons and answered by them, instead of blocking everything", async () => {
+    const html = `<title>del</title><style>button{position:fixed;top:300px;width:100px;height:40px}</style>
+      <button style="left:0" onclick="document.title=confirm('Delete 3 files?')?'deleted':'kept'">Delete</button>
+      <button style="left:200px" onclick="document.title='name '+prompt('Your name?','Bob')">Name</button>
+      <button style="left:400px" onclick="alert('Saved');document.title='saved'">Save</button>`;
+    await jb.open(`data:text/html,${encodeURIComponent(html)}`, signal);
+    await d.activate!(JADE_BROWSER_ID, signal);
+    const names = async () => (await d.elements(50, signal)).map((e) => `${e.role} ${e.name}`);
+    const before = await d.screenshot(1280, signal, 80);
+    const t0 = Date.now();
+    await d.click(...center(await find("button", "Delete")), "left", 1, signal);
+    expect(await names()).toEqual(['text The page shows a confirm dialog: "Delete 3 files?"', "button OK", "button Cancel"]);
+    // 页面停住了：等界面停下不等满，截图是弹出来之前的那张，读页面、点别处说清楚原因
+    expect(await d.settle(100, 5000, false, signal)).toMatchObject({ stable: true, changed: true });
+    expect((await d.screenshot(1280, signal, 80)).data.equals(before.data)).toBe(true);
+    await expect(d.page!(1000, signal)).rejects.toThrow("Delete 3 files?");
+    await expect(d.click(50, 320, "left", 1, signal)).rejects.toThrow("click one of its buttons");
+    await d.click(...center(await find("button", "Cancel")), "left", 1, signal);
+    expect(await d.title(signal)).toBe("kept - jade browser");
+    await d.click(...center(await find("button", "Delete")), "left", 1, signal);
+    await d.key(["enter"], signal);
+    expect(await d.title(signal)).toBe("deleted - jade browser");
+    // prompt：全选、打字、确定
+    await d.click(...center(await find("button", "Name")), "left", 1, signal);
+    expect((await find("edit", "dialog answer")).value).toBe("Bob");
+    await d.key(["ctrl", "a"], signal);
+    await d.type("小明", signal);
+    await d.click(...center(await find("button", "OK")), "left", 1, signal);
+    expect(await d.title(signal)).toBe("name 小明 - jade browser");
+    await d.click(...center(await find("button", "Save")), "left", 1, signal);
+    expect(await names()).toEqual(['text The page shows an alert dialog: "Saved"', "button OK"]);
+    await d.key(["esc"], signal);
+    expect(await d.title(signal)).toBe("saved - jade browser");
+    expect(Date.now() - t0).toBeLessThan(15_000);
+    // 对话框开着时打开别的网址：先取消它
+    await d.click(...center(await find("button", "Save")), "left", 1, signal);
+    expect(await d.open(site.url("/form"), signal)).toContain("opened");
+    expect(await d.title(signal)).toBe("Sign up - jade browser");
+  });
+
+  test("a page that shows a dialog as it loads: open says so, and there is still a picture", async () => {
+    const own = jadeBrowserDriver(desktop().base, { jade: jb });
+    const http = createServer((_, res) => void res.setHeader("content-type", "text/html").end("<title>hi</title><script>alert('Welcome')</script>"));
+    await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
+    try {
+      expect(await own.open(`http://127.0.0.1:${(http.address() as { port: number }).port}/`, signal)).toContain('alert dialog: "Welcome"');
+      const shot = await own.screenshot(1280, signal, 80);
+      expect(shot).toMatchObject({ mediaType: "image/png", shotWidth: 1280, shotHeight: 800 });
+      expect(shot.data.subarray(1, 4).toString()).toBe("PNG");
+      await own.key(["enter"], signal);
+      expect(await own.title(signal)).toBe("hi - jade browser");
+    } finally {
+      http.closeAllConnections();
+      http.close();
+    }
+  });
+
   test("switching to another window goes back to the desktop driver; a new task starts on the desktop", async () => {
     await d.activate!(42, signal);
     expect(await d.foreground(signal)).toBe(42);
@@ -166,6 +224,27 @@ describe.skipIf(!exe)("jade's own browser", () => {
     expect(await d.foreground(signal)).toBe(JADE_BROWSER_ID);
     await d.resume!(signal);
     expect(await d.foreground(signal)).toBe(42);
+  });
+
+  test("watch in jade's browser: screenshots at the interval, cropped to the region by the desktop driver's board", async () => {
+    site.reset("t5");
+    await d.open(site.url("/form"), signal);
+    let got: { n: number; crop: unknown; times: readonly number[] } | undefined;
+    const board = async (images: readonly Buffer[], crop: unknown, times: readonly number[]) => {
+      got = { n: images.length, crop, times };
+      expect(images.every((b) => b.subarray(0, 2).toString("hex") === "ffd8")).toBe(true);
+      return { data: Buffer.from("x"), width: 10, height: 10, cols: 2, rows: 2 };
+    };
+    const desk = desktop();
+    const w = jadeBrowserDriver({ ...desk.base, board, frames: async () => { throw new Error("desktop frames must not be used"); } }, { jade: jb });
+    await w.activate!(JADE_BROWSER_ID, signal);
+    const r = await w.frames!({ x: 100, y: 50, width: 400, height: 300 }, 4, 150, 1536, 70, signal, "x.wav");
+    expect(got!.n).toBe(4);
+    expect(got!.crop).toEqual({ x: 100, y: 50, width: 400, height: 300 });
+    expect(got!.times[3]!).toBeGreaterThanOrEqual(440);
+    expect(r).toMatchObject({ cols: 2, rows: 2, times: got!.times, sound: { error: expect.stringContaining("not recorded") } });
+    // 页面里没有视频
+    expect(await w.media!(signal)).toBeUndefined();
   });
 
   test("key names map to DevTools key events", () => {
