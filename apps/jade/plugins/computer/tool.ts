@@ -1213,7 +1213,7 @@ export function explainSteps(input: unknown, view: Look | undefined, wins?: read
       case "wait":
         return realtime ? `wait ${s.ms} ms` : `wait up to ${s.ms} ms`;
       case "open":
-        return `open ${clip(s.url ?? "", 200)} in jade's own browser (a separate browser profile; it does not use the user's mouse or keyboard)`;
+        return `open ${clip(s.url ?? "", 200)} in jade's own tab or browser (it does not use the user's mouse or keyboard)`;
       case "window": {
         const w = s.window !== undefined ? wins?.[s.window - 1] : undefined;
         if (!w) return `bring window ${s.window} to the front`;
@@ -2397,7 +2397,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       (opts.jadeBrowser
         ? "For a task on a website, open the page with action open and url: it opens in jade's own browser, which runs in the background, " +
           "so the user can go on using the mouse and keyboard; every later step (screenshots, clicks, typing, keys, scrolling) happens inside it until you bring another window to the front. " +
-          "It appears in the window list as \"jade browser\" (a window of its own in the user's Chrome when the browser extension is connected, so the user's sign-ins are there; otherwise a separate browser). " +
+          "It appears in the window list as \"jade browser\" (a tab of its own in the user's browser when the browser extension is installed there, so the user's sign-ins are there; otherwise a separate browser). " +
           "If a site there asks to sign in, stop and report it instead of signing in yourself (in the separate browser the user signs in once with /computer browser). " +
           "Work in the user's own browser windows only when the task is about a page already open there. "
         : "") +

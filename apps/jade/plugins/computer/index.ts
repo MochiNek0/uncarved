@@ -33,6 +33,8 @@ const opening = new Map<string, Control>();
 /** 驱动（常驻的辅助进程）整个进程共用：每个子会话各起一个要多等一两秒（Windows 编译 C#）。use_computer 持有屏幕锁（lock.ts），同一时间只有一个子会话在用 */
 let driver: Driver | undefined;
 let driverFactory: (() => Driver) | undefined;
+/** 服务开起来的时刻：扩展连不上时每 30 s 试一次，刚开时要等它 */
+let bridgeSince = 0;
 let browserModule: typeof import("./browser.ts") | undefined;
 /** jade 自己的浏览器（jade-browser.ts）：找到 Chrome / Edge 时才有；整个进程共用，同驱动 */
 let jadeModule: typeof import("./jade-browser.ts") | undefined;
@@ -111,6 +113,7 @@ const startBrowser = async () => {
       const { startBridge } = await loadBrowser();
       if (!enabled() || !home || bridge) return;
       bridge = startBridge({ key: prepareExtension(home) });
+      bridgeSince = Date.now();
       extensionError = undefined;
     } catch (e) {
       extensionError = `could not prepare ${extensionDir(home)}: ${e instanceof Error ? e.message : String(e)}`;
@@ -173,8 +176,41 @@ const newDriver = (): Driver => {
   const d = driverFactory!();
   void startBrowser();
   // 网页只有一条路：jade 的窗口（用户的 Chrome 里经扩展，或者 jade 自己的浏览器）。桌面驱动不再拼扩展读到的网页（2026-12-23 去掉）
-  return jadeModule && jadeBrowser ? jadeModule.jadeBrowserDriver(d, { jade: jadeBrowser, ...(chromeTab ? { chrome: chromeTab } : {}) }) : d;
+  return jadeModule && jadeBrowser ? jadeModule.jadeBrowserDriver(d, { jade: jadeBrowser, ...(chromeTab ? { chrome: chromeTab, launch: openUserChrome } : {}) }) : d;
 };
+
+/** 浏览器开着时扩展最迟这么久连上来（每 30 s 试一次） */
+const EXTENSION_RETRY_MS = 32_000;
+/** 开起浏览器以后最多等扩展这么久（实测 2–3 s，标签页多的慢一些） */
+const LAUNCH_MS = 20_000;
+/** 开了还是没连上：这么久以内不再试，直接用 jade 自己的浏览器 */
+const LAUNCH_AGAIN_MS = 5 * 60_000;
+let launchFailedAt = 0;
+
+/**
+ * 扩展没连着时：找装了它的浏览器和个人资料，开起来，等扩展连上（jadeBrowserDriver 用网页之前调）。
+ * 没装、端口被另一个 jade 占着（扩展连的是它）时什么都不做，用 jade 自己的浏览器
+ */
+async function openUserChrome(signal: AbortSignal): Promise<void> {
+  const tab = chromeTab;
+  if (!tab || !home || Date.now() - launchFailedAt < LAUNCH_AGAIN_MS) return;
+  await startBrowser();
+  if (!bridge || bridge.error()) return;
+  const { findUserBrowser, isRunning, openUserBrowser } = await import("./user-browser.ts");
+  const found = await findUserBrowser(extensionDir(home));
+  if (!found) return;
+  const until = async (end: number) => {
+    while (!tab.available && Date.now() < end) {
+      await new Promise((r) => setTimeout(r, 100));
+      signal.throwIfAborted();
+    }
+    return tab.available;
+  };
+  // 浏览器开着、jade 刚起来：扩展正要连，不多开一个窗口
+  if (isRunning(found) && (await until(bridgeSince + EXTENSION_RETRY_MS))) return;
+  openUserBrowser(found);
+  if (!(await until(Date.now() + LAUNCH_MS))) launchFailedAt = Date.now();
+}
 
 /** 找 Chrome / Edge（JADE_BROWSER 可以指定），找到就准备好 jade 的浏览器（用的时候才起） */
 async function loadJadeBrowser(): Promise<void> {
@@ -194,14 +230,18 @@ function browserStatus(): string {
   if (conns.length) {
     const agents = conns.map((c) => /(Edg|Chrome)\/[\d.]+/.exec(c.hello?.agent ?? "")?.[0] ?? "a browser").join(", ");
     const old = conns.some((c) => !(c.hello?.version && /^(0\.([3-9]|\d{2,})|[1-9])/.test(c.hello.version)) || c.hello?.cdp === false);
+    // 0.3–0.5：能用，但还是单独开窗口，也回答不了对话框
+    if (!old && conns.some((c) => !/^(0\.([6-9]|\d{2,})|[1-9])/.test(c.hello!.version!))) {
+      return `Browser extension: connected (${agents}), but an older version: reload it in chrome://extensions, so that web tasks open as a tab in your window instead of a new window, and dialogs on pages can be answered.\n`;
+    }
     return old
       ? `Browser extension: connected (${agents}), but an older version: reload it in chrome://extensions (it asks for the debugger permission). Until then web tasks run in jade's own browser.\n`
-      : `Browser extension: connected (${agents}). Web tasks run in a window of jade's own in this browser, with your sign-ins, through the debugger, without your mouse and keyboard (Chrome shows a "started debugging" bar meanwhile).\n`;
+      : `Browser extension: connected (${agents}). Web tasks run in a tab of jade's own in this browser, with your sign-ins, through the debugger, without your mouse and keyboard (Chrome shows a "started debugging" bar meanwhile).\n`;
   }
   const why = extensionError ?? bridge?.error() ?? bridge?.rejected();
   const dir = home ? extensionDir(home) : "the browser-extension folder in jade's home";
   return (
-    `Browser extension: not connected${why ? ` (${why})` : ""}, so web tasks run in jade's own browser (its own profile). To run them in a window of jade's own in your Chrome or Edge, with your sign-ins, ` +
+    `Browser extension: not connected${why ? ` (${why})` : ""}. If a browser on this computer has it, jade opens that browser when a web task needs it; otherwise web tasks run in jade's own browser (its own profile). To run them in a tab in your Chrome or Edge, with your sign-ins, ` +
     `open chrome://extensions in the browser profile it should use, turn on developer mode, click "Load unpacked" and pick ${dir} ` +
     "(remove a jade extension loaded from another folder first: it has no key and is refused); " +
     "it connects within 30 s while computer use is on.\n"

@@ -1,5 +1,5 @@
 // 用户的 Chrome 里 jade 的窗口（设计文档 5.9）：经浏览器扩展（0.3 起）的 chrome.debugger 操作，不另开浏览器。
-// 扩展在用户的 Chrome 里开一个不抢焦点的窗口，jade 的 CDP 命令经已有的 WebSocket（browser.ts 的 Bridge）发给它转给那个标签页，
+// 扩展在用户开着的窗口里开一个后台的标签页（0.6 起；以前是单独的窗口），jade 的 CDP 命令经已有的 WebSocket（browser.ts 的 Bridge）发给它转给那个标签页，
 // 标签页上的事件（加载完、拖放数据）、新开的标签页、被断开（用户关掉了"正在调试"的提示条或窗口）推回来。
 // 用的是用户自己的个人资料：登录状态都在。扩展没连上、版本太旧时不用它，退回 jade 自己的浏览器（jade-browser.ts）。
 
@@ -83,7 +83,7 @@ export class ChromeTab extends CdpTab {
         // 新标签页已经关了：留在原来的
       }
     }
-    if (this.tab !== undefined) return;
+    if (this.tab !== undefined) return this.awake();
     const r = await conn.request<{ tab: number; fresh: boolean }>("cdp.open", {}, signal, OPEN_MS);
     this.tab = r.tab;
     // 扩展被重新加载过、标签页还在、debugger 还接着时 fresh 是 false：照样设一遍，便宜
@@ -114,7 +114,7 @@ export class ChromeTab extends CdpTab {
     await conn.request("cdp.status", { tab: this.tab, text: text.slice(0, 80) }, AbortSignal.timeout(3000), 3000);
   }
 
-  /** 断开 debugger（提示条消失）；窗口留着，下一次用时接上 */
+  /** 断开 debugger（提示条消失）；标签页留着，下一次用时接上 */
   close(): void {
     const conn = this.conn;
     this.offEvents?.();

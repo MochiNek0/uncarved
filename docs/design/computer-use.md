@@ -477,5 +477,10 @@ OpenAI 12-14 发布的 Skydive（ChatGPT 的 macOS 桌面版里，Pro 和 Busine
    - 页面弹出 `alert`、`confirm`、`prompt`、离开确认时卡死：`Page.enable` 以后对话框归 DevTools 管，不回答时点击、执行脚本、截图都没有回音，每条等满 20 s。现在 `CdpTab` 记着开着的对话框：等着的命令立刻放手，驱动把它当作几个控件列出来（说明、`prompt` 的输入框、OK / Cancel 或 Leave / Stay），按编号点、回车、Esc 都行，审批看到的也是"点 OK"；截图给弹出来之前的那张。不替模型自动确定：可能是"删除？"。
    - 弹窗（登录、支付）自己关掉以后原来的页面丢了、另开了一个空窗口：扩展记着一串标签页（`jadeTabs`），现在的关掉就回到打开它的那个。
    - 高分屏、大窗口的截图超过 1280：截原样的，交给 Windows 辅助进程的 `board` 缩（时间给负数就不写标签），不用 Chrome 缩（会闪）。
+9. **用户装了扩展的浏览器优先、开标签页不开窗口**（同一天，用户要的）：
+   - 扩展没连着时以前直接用无头的 jade 浏览器。现在先找装了扩展的浏览器和个人资料（`user-browser.ts`：读 Chrome、Edge、Brave、Chromium 各个人资料的 `Secure Preferences`，扩展 ID 对、是从 `$JADE_HOME/browser-extension` 加载的、没停用；先正开着的，再按上次用的个人资料），用 `--profile-directory` 开起来，等扩展连上（最多 20 s，实测 2–3 s），再把原来的前台窗口换回去。浏览器开着、jade 刚起来时先等扩展自己连（每 30 s 一次），不多开窗口。没装、端口被另一个 jade 占着、5 分钟内开过没连上时，才用 jade 自己的浏览器。`userChrome: false` 时都不做。
+   - 扩展 0.6：在用户最近用的窗口里开一个后台标签页（`active: false`，不切过去；放进 jade 标签组），没有窗口时才开窗口。jade 退出后标签页留着，下一个 jade 接着用。
+   - 第 1 项说后台标签页截图要 1–3 s，所以当时单独开窗口。重测（Edge，有窗口）：第一张约 0.7 s，之后开了焦点模拟是 117–194 ms，再开一路很小的截屏流（`Page.startScreencast`，画面扔掉）是 60–91 ms，和前台标签页（68–112 ms）一样。`CdpTab.awake` 开它，`use_computer` 做完关掉。最小化的窗口没重测，有别的窗口时不挑它。
+   - jade 的标签页在后台时，它开的新标签页（`window.open`、`target=_blank`）Chrome 会切过去，`openerTabId` 还记成用户正在看的那个。所以按 `Page.windowOpen` 认，认出后切回用户的标签页。带尺寸的 `window.open` 开的是单独的小窗口，会到前面来，没处理。
    - 测试：`computer-chrome-tab.test.ts`（指示的那行字和圈的位置、不进控件列表和文字、不算页面变化、截图时藏着、做完去掉），`computer-jade-browser.test.ts`（`frames` 按时间截、裁剪区域、声音那句）。标签组的标题没有自动测（要读扩展里的 `chrome.tabGroups`），等用户在真机上看。
 

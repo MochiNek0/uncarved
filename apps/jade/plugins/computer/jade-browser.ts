@@ -283,6 +283,8 @@ export abstract class CdpTab {
   protected abstract wire(): Wire | undefined;
   abstract get isOpen(): boolean;
   abstract close(): void;
+  /** 截屏流开着（awake） */
+  private casting = false;
   /** 开着的对话框。Page.enable 以后对话框归 DevTools 管，不回答页面就一直停着，发给页面的命令都没有回音 */
   dialog?: Dialog;
   private onDialog = new Set<() => void>();
@@ -310,6 +312,25 @@ export abstract class CdpTab {
       await send("Runtime.evaluate", { expression: source }).catch(() => undefined);
     }
     await send("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => undefined);
+    this.casting = false;
+    await this.awake(send);
+  }
+
+  /**
+   * 让后台的标签页照常画：开一路很小的截屏流（画面不要）。jade 的标签页在用户窗口的后台，光有焦点模拟时截图 120–190 ms，
+   * 开着它约 70 ms，和前台一样（2026-12-23 实测）。rest 关掉，下一次用时再开。0.5 以前的扩展不放行，照旧慢一点
+   */
+  protected async awake(send: Wire["send"] = (m, p) => this.page(m, p)): Promise<void> {
+    if (this.emulate || this.casting) return;
+    this.casting = true;
+    await send("Page.startScreencast", { format: "jpeg", quality: 10, maxWidth: 160, maxHeight: 160 }).catch(() => undefined);
+  }
+
+  /** 一次 use_computer 做完：后台的标签页不再一直画 */
+  async rest(): Promise<void> {
+    if (!this.casting) return;
+    this.casting = false;
+    await this.page("Page.stopScreencast").catch(() => undefined);
   }
 
   /** 当前标签页的每个事件都经过这里（子类转来）：记下对话框开了、关了（用户自己在窗口里点掉的也算） */
@@ -361,7 +382,7 @@ export abstract class CdpTab {
    */
   async page<T = unknown>(method: string, params?: object): Promise<T> {
     const w = this.wire();
-    if (!w) throw new Error(this.kind === "jade" ? "jade's browser is not open" : "jade's window in Chrome is not open");
+    if (!w) throw new Error(this.kind === "jade" ? "jade's browser is not open" : "jade's tab in the user's browser is not open");
     if (method === "Page.handleJavaScriptDialog") return w.send<T>(method, params);
     return new Promise<T>((resolve, reject) => {
       const stop = () => {
@@ -631,12 +652,29 @@ export class JadeBrowser extends CdpTab {
  * 桌面驱动外面再包一层：active 是 "browser" 时驱动的方法都转给 jade 的浏览器。
  * 浏览器那边用不上的（OCR、编号画在图上、后台模式的 UIA 接口、watch）给出空的结果或者报错，tool.ts 照常退回别的办法
  */
-export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrome?: { readonly available: boolean } & CdpTab }): Driver & { open(url: string, signal: AbortSignal): Promise<string> } {
+export function jadeBrowserDriver(
+  base: Driver,
+  tabs: {
+    jade: JadeBrowser;
+    chrome?: { readonly available: boolean } & CdpTab;
+    /** 扩展没连着时：把装了扩展的浏览器开起来、等它连上（index.ts 的 openUserChrome）；没有这样的浏览器时什么都不做 */
+    launch?(signal: AbortSignal): Promise<void>;
+  },
+): Driver & { open(url: string, signal: AbortSignal): Promise<string> } {
   let active: "desktop" | "browser" = "desktop";
-  /** 这次用的标签页：换到 jade 的浏览器、open 时挑——扩展连着就在用户的 Chrome 里开 jade 的窗口，不然用 jade 自己的浏览器 */
+  /** 这次用的标签页：换到 jade 的浏览器、open 时挑（choose）——扩展连着就在用户的 Chrome 里开标签页，不然用 jade 自己的浏览器 */
   let cur: CdpTab | undefined;
   const pick = () => (cur = tabs.chrome?.available ? tabs.chrome : tabs.jade);
   const t = () => cur ?? pick();
+  /** 扩展没连着时先试着把用户装了扩展的浏览器开起来，再挑。新开的浏览器窗口会到前面来：把原来的窗口换回去，用户可能正在打字 */
+  const choose = async (signal: AbortSignal) => {
+    if (tabs.launch && tabs.chrome && !tabs.chrome.available) {
+      const front = await base.foreground(signal).catch(() => undefined);
+      await tabs.launch(signal);
+      if (front !== undefined && base.activate && (await base.foreground(signal).catch(() => front)) !== front) await base.activate(front, signal).catch(() => undefined);
+    }
+    return pick();
+  };
   let recent: { at: number; texts?: string[] } | undefined;
   let baseline: string | undefined;
   /** 最近一张截图和视口：对话框开着时页面截不了图、问不到大小，用它们 */
@@ -712,7 +750,7 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
   const d: Driver & { open(url: string, signal: AbortSignal): Promise<string> } = {
     ...base,
     async open(url, signal) {
-      pick();
+      await choose(signal);
       await t().ready(signal);
       if (base.check) await base.check(signal);
       active = "browser";
@@ -727,7 +765,7 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
       const x = t().dialog;
       if (x) return `${x.type === "beforeunload" ? `not opened yet: ${url}` : `opened ${url}`}. ${aboutDialog(x)}; answer it with its buttons in the element list`;
       if (r.error) throw new Error(`could not open ${url}: ${r.error}`);
-      const where = t().kind === "chrome" ? "jade's window in the user's Chrome" : "jade's browser";
+      const where = t().kind === "chrome" ? "jade's tab in the user's browser" : "jade's browser";
       return r.loaded ? `opened ${url} in ${where}` : `opened ${url} in ${where} (it had not finished loading after ${LOAD_MS / 1000} s)`;
     },
     async screenshot(maxSide, signal, quality, mark) {
@@ -1045,7 +1083,7 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
         ...r,
         mediaType: "image/jpeg" as const,
         times,
-        ...(wav ? { sound: { error: "the sound is not recorded in jade's browser window (it shares the browser with the user's own tabs)" } } : {}),
+        ...(wav ? { sound: { error: "the sound is not recorded in jade's tab (it shares the browser with the user's own tabs)" } } : {}),
       };
     },
     async media(signal, again) {
@@ -1071,18 +1109,19 @@ export function jadeBrowserDriver(base: Driver, tabs: { jade: JadeBrowser; chrom
       if (!cur?.isOpen) return;
       void cur.overlay({ clear: true }).catch(() => undefined);
       void cur.status("").catch(() => undefined);
+      void cur.rest().catch(() => undefined);
     },
     async windows(signal) {
       const list = base.windows ? await base.windows(signal) : [];
       const t = !!cur?.isOpen ? await title().catch(() => "") : "";
       // 用户的 Chrome 里的那个窗口也叫 jade browser，标题后面说在哪里（模型据此知道登录状态是用户的）
-      const name = (cur ?? (tabs.chrome?.available ? tabs.chrome : tabs.jade)).kind === "chrome" ? `${JADE_BROWSER_APP} (a window in the user's Chrome)` : JADE_BROWSER_APP;
+      const name = (cur ?? (tabs.chrome?.available ? tabs.chrome : tabs.jade)).kind === "chrome" ? `${JADE_BROWSER_APP} (a tab in the user's browser)` : JADE_BROWSER_APP;
       const own: WindowInfo = { id: JADE_BROWSER_ID, title: t ? `${t} - ${name}` : name, app: JADE_BROWSER_APP, minimized: false, active: on() };
       return [...(on() ? [own] : []), ...list.map((w) => (on() ? { ...w, active: false } : w)), ...(on() ? [] : [own])];
     },
     async activate(id, signal) {
       if (id === JADE_BROWSER_ID) {
-        pick();
+        await choose(signal);
         await t().ready(signal);
         active = "browser";
         return;

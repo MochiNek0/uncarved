@@ -1,20 +1,21 @@
-// 用户的 Chrome 里 jade 的窗口（chrome-tab.ts）：真的浏览器加载 jade 的扩展（无头，--load-extension），扩展连到 jade 的服务，
-// jade 经扩展的 chrome.debugger 在它开的窗口里填表、拖放、聊天。桌面驱动是假的，绝不碰真键鼠。
+// 用户的浏览器里 jade 的标签页（chrome-tab.ts）：真的浏览器加载 jade 的扩展（无头，--load-extension），扩展连到 jade 的服务，
+// jade 经扩展的 chrome.debugger 在它开的标签页里填表、拖放、聊天。桌面驱动是假的，绝不碰真键鼠。
 // 用 Edge：Chrome 159 不再认 --load-extension（加了 DisableLoadExtensionCommandLineSwitch 也不认），Edge 还认。
 // 复制出来的扩展改连一个空着的端口：另一个 jade 开着 computer use 占着扩展的固定端口时照样能跑。没有 Edge 时跳过。
 
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { BRIDGE_PORT, startBridge, type Bridge } from "../plugins/computer/browser.ts";
+import { BRIDGE_PORT, EXTENSION_ID, startBridge, type Bridge } from "../plugins/computer/browser.ts";
 import { canDrive, ChromeTab } from "../plugins/computer/chrome-tab.ts";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
 import { JADE_BROWSER_ID, JadeBrowser, jadeBrowserDriver } from "../plugins/computer/jade-browser.ts";
+import { findUserBrowser } from "../plugins/computer/user-browser.ts";
 import { findBrowser } from "../plugins/screenshot/tool.ts";
 import { startSite, type Site } from "../scripts/bench-computer/site.ts";
 
@@ -37,6 +38,67 @@ const freePort = await new Promise<number>((resolve) => {
   });
 });
 
+describe("finding and opening the browser that has the extension", () => {
+  const folder = path.join(os.tmpdir(), "jade-home", "browser-extension");
+  const programs = { Chrome: "Google/Chrome/Application/chrome.exe", Edge: "Microsoft/Edge/Application/msedge.exe" };
+  const datas = { Chrome: "Google/Chrome/User Data", Edge: "Microsoft/Edge/User Data" };
+  const write = (file: string, data: unknown) => {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, typeof data === "string" ? data : JSON.stringify(data));
+  };
+  const prefs = (e: object) => ({ extensions: { settings: { [EXTENSION_ID]: e } } });
+
+  test.skipIf(process.platform !== "win32")("the profile used last wins, disabled or foreign copies do not count, and a running browser goes first", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "jade-user-browser-"));
+    try {
+      const env = { LOCALAPPDATA: root, ProgramFiles: path.join(root, "pf"), "ProgramFiles(x86)": path.join(root, "pf86") };
+      for (const p of Object.values(programs)) write(path.join(root, "pf", p), "");
+      const data = path.join(root, datas.Chrome);
+      write(path.join(data, "Local State"), { profile: { last_used: "Profile 3" } });
+      write(path.join(data, "Default/Secure Preferences"), prefs({ path: folder, disable_reasons: [1] }));
+      write(path.join(data, "Profile 1/Secure Preferences"), prefs({ path: path.join(root, "elsewhere") }));
+      expect(await findUserBrowser(folder, env)).toBeUndefined();
+      write(path.join(data, "Profile 2/Preferences"), prefs({ path: folder }));
+      expect(await findUserBrowser(folder, env)).toMatchObject({ name: "Chrome", profile: "Profile 2" });
+      write(path.join(data, "Profile 3/Secure Preferences"), prefs({ path: folder.toUpperCase() }));
+      expect(await findUserBrowser(folder, env)).toMatchObject({ name: "Chrome", profile: "Profile 3", data });
+      write(path.join(root, datas.Edge, "Default/Secure Preferences"), prefs({ path: folder }));
+      expect((await findUserBrowser(folder, env))!.name).toBe("Chrome");
+      write(path.join(root, datas.Edge, "lockfile"), "");
+      expect(await findUserBrowser(folder, env)).toMatchObject({ name: "Edge", profile: "Default" });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a web task opens that browser when the extension is not connected, and gives the front window back", async () => {
+    const log: string[] = [];
+    let front = 42;
+    const fake = (kind: "jade" | "chrome") => ({
+      kind, available: kind === "jade", isOpen: true, dialog: undefined,
+      ready: async () => {}, answer: async () => {}, overlay: async () => {}, status: async () => {}, rest: async () => {}, close: () => {},
+      open: async (url: string) => (log.push(`${kind} ${url}`), { loaded: true }),
+    });
+    const chrome = fake("chrome");
+    const desk = { foreground: async () => front, activate: async (id: number) => void (log.push(`front ${id}`), (front = id)) } as unknown as Driver;
+    let works = true;
+    const w = jadeBrowserDriver(desk, {
+      jade: fake("jade") as unknown as JadeBrowser,
+      chrome: chrome as unknown as ChromeTab,
+      launch: async () => void (log.push("launch"), works && ((chrome.available = true), (front = 7))),
+    });
+    const s = new AbortController().signal;
+    await w.open("https://a.test", s);
+    await w.open("https://b.test", s);
+    expect(log).toEqual(["launch", "front 42", "chrome https://a.test", "chrome https://b.test"]);
+    // 没有装了扩展的浏览器：用 jade 自己的
+    log.length = 0;
+    works = chrome.available = false;
+    await w.open("https://c.test", s);
+    expect(log).toEqual(["launch", "jade https://c.test"]);
+  });
+});
+
 test("an extension older than 0.3 cannot drive a tab", () => {
   expect(canDrive("0.2.0")).toBe(false);
   expect(canDrive(undefined)).toBe(false);
@@ -44,7 +106,7 @@ test("an extension older than 0.3 cannot drive a tab", () => {
   expect(canDrive("1.0.0")).toBe(true);
 });
 
-describe.skipIf(!exe)("jade's window in the user's Chrome, through the extension", () => {
+describe.skipIf(!exe)("jade's tab in the user's browser, through the extension", () => {
   let site: Site;
   let bridge: Bridge;
   let chrome: ChildProcess;
@@ -73,7 +135,7 @@ describe.skipIf(!exe)("jade's window in the user's Chrome, through the extension
     const bg = path.join(ext, "background.js");
     const src = readFileSync(bg, "utf8");
     expect(src).toContain(`127.0.0.1:${BRIDGE_PORT}/`);
-    writeFileSync(bg, src.replace(`127.0.0.1:${BRIDGE_PORT}/`, `127.0.0.1:${freePort}/`));
+    writeFileSync(bg, src.replace(`127.0.0.1:${BRIDGE_PORT}/`, `127.0.0.1:${freePort}/`).replace("async function handle(cmd, args) {", '$&\n  if (cmd === "test.tabs") return chrome.tabs.query({});\n  if (cmd === "test.new") return chrome.tabs.create({ url: "about:blank", active: false });'));
     bridge = startBridge({ key, port: freePort });
     chrome = spawn(
       exe!,
@@ -124,15 +186,37 @@ describe.skipIf(!exe)("jade's window in the user's Chrome, through the extension
     rmSync(dir, { recursive: true, force: true });
   });
 
-  test("the extension is new enough, and the window list says jade's browser is a window in the user's Chrome", async () => {
+  test("the extension is new enough, and the window list says jade's browser is a tab in the user's browser", async () => {
     expect(tab.available).toBe(true);
     const list = await d.windows!(signal);
-    expect(list.at(-1)).toMatchObject({ id: JADE_BROWSER_ID, app: "jade browser", title: "jade browser (a window in the user's Chrome)" });
+    expect(list.at(-1)).toMatchObject({ id: JADE_BROWSER_ID, app: "jade browser", title: "jade browser (a tab in the user's browser)" });
+  });
+
+  test("jade's tab opens in the window the user already has, behind their tab, and is used again by the next jade", async () => {
+    type Tab = { id: number; windowId: number; active: boolean; url: string };
+    const tabs = () => bridge.conns()[0]!.request<Tab[]>("test.tabs", {}, signal);
+    const before = await tabs();
+    await d.open(site.url("/form"), signal);
+    const after = await tabs();
+    const added = after.filter((t) => !before.some((b) => b.id === t.id));
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({ windowId: before[0]!.windowId, active: false });
+    expect(after.find((t) => t.active)!.id).toBe(before.find((t) => t.active)!.id);
+    // jade 退出（断开 debugger）再来：还是那个标签页
+    tab.close();
+    await new Promise((r) => setTimeout(r, 300));
+    await d.open(site.url("/chat"), signal);
+    expect((await tabs()).map((t) => t.id)).toEqual(after.map((t) => t.id));
+    // 后台的标签页也截得快（截屏流开着）：第一张以后远不到一秒
+    await d.screenshot(1280, signal, 80);
+    const t0 = Date.now();
+    for (let i = 0; i < 3; i++) await d.screenshot(1280, signal, 80);
+    expect((Date.now() - t0) / 3).toBeLessThan(700);
   });
 
   test("filling a form, dragging, and typing Chinese in a chat all go through chrome.debugger", async () => {
     site.reset("c1");
-    expect(await d.open(site.url("/form"), signal)).toContain("jade's window in the user's Chrome");
+    expect(await d.open(site.url("/form"), signal)).toContain("jade's tab in the user's browser");
     // 用户的 Chrome 里不固定视口：截图是窗口那时的大小，不缩（图的像素 = 视口 × devicePixelRatio）。
     // 新开的窗口头几百毫秒还在变大小，不和另读一次的视口比
     const shot = await d.screenshot(1280, signal, 80);
@@ -170,16 +254,32 @@ describe.skipIf(!exe)("jade's window in the user's Chrome, through the extension
   test("a pop-up that closes itself (signing in, paying): jade goes back to the page that opened it", async () => {
     await d.open(site.url("/form"), signal);
     const first = await tab.evaluate<string>("location.href");
+    const watching = async () => (await bridge.conns()[0]!.request<{ id: number; active: boolean }[]>("test.tabs", {}, signal)).find((t) => t.active)!.id;
+    const users = await watching();
     await tab.evaluate(`document.body.insertAdjacentHTML("afterbegin", '<button id=pop onclick="window.open(\\'/chat\\')">Sign in</button>'), window.mark = "same page"`);
     await d.click(...center(await find("button", "Sign in")), "left", 1, signal);
     await new Promise((r) => setTimeout(r, 1000));
     expect(await d.title(signal)).toContain("jade browser");
     expect(await tab.evaluate<string>("location.pathname")).toBe("/chat");
+    // 用户还看着自己的标签页，没有被弹窗切走
+    expect(await watching()).toBe(users);
     await tab.evaluate("void setTimeout(() => window.close(), 50)");
     await new Promise((r) => setTimeout(r, 1000));
     await d.title(signal);
     expect(await tab.evaluate<string>("location.href")).toBe(first);
     expect(await tab.evaluate<string>("window.mark")).toBe("same page");
+    // target=_blank 的链接也一样
+    await tab.evaluate(`document.body.insertAdjacentHTML("afterbegin", '<a href="/scroll" target="_blank">More</a>')`);
+    await d.click(...center(await find("hyperlink", "More")), "left", 1, signal);
+    await new Promise((r) => setTimeout(r, 1000));
+    await d.title(signal);
+    expect(await tab.evaluate<string>("location.pathname")).toBe("/scroll");
+    expect(await watching()).toBe(users);
+    // 用户自己开的标签页不跟
+    await bridge.conns()[0]!.request("test.new", {}, signal);
+    await new Promise((r) => setTimeout(r, 500));
+    await d.title(signal);
+    expect(await tab.evaluate<string>("location.pathname")).toBe("/scroll");
   });
 
   test("a dialog in the page is answered through the extension too", async () => {
