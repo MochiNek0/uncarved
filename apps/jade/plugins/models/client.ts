@@ -70,6 +70,7 @@ const EN = {
   idRules: "Letters, digits and hyphens; cannot be changed later",
   idRequired: "Give the provider an ID, for example deepseek",
   idInvalid: "The ID can only have letters, digits and single hyphens, for example my-service",
+  idTaken: (id: string) => `The ID ${id} is already used by another provider`,
   name: "Display name",
   namePlaceholder: "optional, e.g. DeepSeek",
   protocol: "Protocol",
@@ -173,6 +174,7 @@ const ZH: typeof EN = {
   idRules: "字母、数字和连字符，保存后不能更改",
   idRequired: "请填写服务商的 ID，例如 deepseek",
   idInvalid: "ID 只能有字母、数字和单个连字符，例如 my-service",
+  idTaken: (id) => `ID ${id} 已经被别的服务商用了`,
   name: "显示名称",
   namePlaceholder: "可选，例如 DeepSeek",
   protocol: "协议",
@@ -874,6 +876,8 @@ function renderPriceEditor(draft: PriceDraft, ctx: WebContext, onChange: (next: 
 function renderServiceEditor(
   ctx: WebContext,
   existing: ModelService | undefined,
+  /** 保存过的服务的 ID（现在的：编辑时列表可能更新） */
+  usedIds: () => string[],
   done: () => void,
   cancel: () => void,
   pageCleanups: (() => void)[],
@@ -911,10 +915,11 @@ function renderServiceEditor(
 
   const card = h("div", { className: "provider-card" });
 
-  /** 保存时 ID 不对：在改好之前一直说明 */
+  /** 保存时 ID 没填或写错：在改好之前一直说明（和别的服务重复是一输入就说明） */
   let idChecked = false;
   const cleanId = () => id.trim().toLowerCase();
   const validId = () => /^[a-z0-9]+(-[a-z0-9]+)*$/.test(cleanId());
+  const takenId = () => !existing && usedIds().includes(cleanId());
 
   const servicePayload = (): Omit<ModelServiceEdit, "models"> => ({
     ...(existing ? { id: existing.id } : { newId: cleanId() }),
@@ -925,7 +930,7 @@ function renderServiceEditor(
   });
 
   const save = async () => {
-    if (!validId()) {
+    if (!validId() || takenId()) {
       // 说明写在 ID 框下面：卡片底部的错误在焦点回到这里时看不见
       idChecked = true;
       error = undefined;
@@ -1066,8 +1071,9 @@ function renderServiceEditor(
     const idHint = h("span", { className: "set-row-hint" });
     // 原位更新，不重绘，输入时不丢焦点
     const syncIdHint = () => {
-      const bad = idChecked && !validId();
-      idHint.textContent = validId() ? (existing ? m.idFixed : m.idHint)(`${cleanId().toUpperCase().replaceAll("-", "_")}_API_KEY`) : bad ? (cleanId() ? m.idInvalid : m.idRequired) : m.idRules;
+      const taken = takenId();
+      const bad = taken || (idChecked && !validId());
+      idHint.textContent = taken ? m.idTaken(cleanId()) : validId() ? (existing ? m.idFixed : m.idHint)(`${cleanId().toUpperCase().replaceAll("-", "_")}_API_KEY`) : bad ? (cleanId() ? m.idInvalid : m.idRequired) : m.idRules;
       idHint.style.color = bad ? "var(--error)" : "";
       idInp.setAttribute("aria-invalid", String(bad));
       // 显示名不填就是 ID
@@ -1415,6 +1421,8 @@ function renderModelsPage(root: HTMLElement, ctx: WebContext): () => void {
       });
   };
 
+  const usedIds = () => (services ?? []).map((s) => s.id);
+
   const done = () => {
     openId = undefined;
     drawProviders();
@@ -1470,6 +1478,7 @@ function renderModelsPage(root: HTMLElement, ctx: WebContext): () => void {
         renderServiceEditor(
           ctx,
           undefined,
+          usedIds,
           done,
           () => {
             openId = undefined;
@@ -1494,6 +1503,7 @@ function renderModelsPage(root: HTMLElement, ctx: WebContext): () => void {
           renderServiceEditor(
             ctx,
             s,
+            usedIds,
             done,
             () => {
               openId = undefined;
