@@ -8,7 +8,9 @@ export default async function checkVoice(voice: Voice): Promise<void> {
   assert.equal(typeof s.supported, "boolean", "state().supported is a boolean");
   assert.equal(typeof s.installed, "boolean", "state().installed is a boolean");
   assert.ok(Number.isFinite(s.downloadMB), "state().downloadMB is a number");
-  await assert.rejects(async () => voice.dictate("s", 1 as never), "dictate refuses a recording that is not a string");
+  await assert.rejects(async () => voice.hear("no such recording", ""), "hear refuses a recording that was not started");
+  await assert.rejects(async () => voice.finish("no such recording", null), "finish refuses a recording that was not started");
+  assert.doesNotThrow(() => voice.cancel("no such recording"), "cancel of what is not there does nothing");
   assert.throws(() => voice.subscribe(1 as never), "subscribe refuses something that is not a function");
   const off = voice.subscribe(() => {});
   assert.equal(typeof off, "function", "subscribe returns a function");

@@ -14,6 +14,6 @@ export default async function checkSpeech(speech: SpeechService): Promise<void> 
   if (s.installed) return;
   const { signal } = new AbortController();
   // 没装时说出来，不当作没听到话
-  await assert.rejects(async () => speech.dictate(new Uint8Array(3200), signal), "dictate rejects when it is not installed");
+  await assert.rejects(async () => speech.listen(16_000), "listen refuses when it is not installed");
   await assert.rejects(async () => speech.transcribe("missing.wav", signal), "transcribe rejects when it is not installed");
 }

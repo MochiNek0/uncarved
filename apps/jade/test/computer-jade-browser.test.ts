@@ -10,7 +10,7 @@ import path from "node:path";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
 import { JADE_BROWSER_ID, JadeBrowser, jadeBrowserDriver, keyDef } from "../plugins/computer/jade-browser.ts";
 import { addSeen, computerTool, unseen } from "../plugins/computer/tool.ts";
-import { decodeWav } from "../plugins/speech/recognize.ts";
+import { decodeWav } from "../plugins/speech/wav.ts";
 import { findBrowser } from "../plugins/screenshot/tool.ts";
 import { startSite, type Site } from "../scripts/bench-computer/site.ts";
 

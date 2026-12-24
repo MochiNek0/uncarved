@@ -1,0 +1,43 @@
+name: speech
+
+# jade/speech 的识别组件每个系统一份，开发机是 Windows，macOS、Linux 的只能在这里跑：真的下载（约 280 MB）、真的识别一段中文。
+# 分支上改了它时推送就跑，也可以在 Actions 页面手动触发（流程文件要先在默认分支上）
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "**"
+    paths:
+      - apps/jade/plugins/speech/**
+      - apps/jade/scripts/speech-smoke.ts
+      - apps/desktop/src-tauri/src/lib.rs
+      - apps/desktop/src-tauri/Cargo.lock
+      - .github/workflows/speech.yml
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+      - run: bun install --frozen-lockfile
+      - run: bun apps/jade/scripts/speech-smoke.ts speech-home
+
+  # 桌面壳里打开麦克风的那段只在 Linux 上编译
+  desktop-linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      # 只看编译过不过：前端的 dist 放个空的
+      - run: mkdir -p ../dist && echo "<!doctype html>" > ../dist/index.html && cargo check --locked
+        working-directory: apps/desktop/src-tauri

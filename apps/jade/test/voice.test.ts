@@ -5,57 +5,89 @@ import type { Block, Message } from "uncarved";
 import { langOf, pcm16, pickVoice, speakable, toBase64 } from "../plugins/voice/audio.ts";
 import { lastReply } from "../plugins/voice/index.ts";
 import type { Voice, VoiceEvent } from "../plugins/voice/types.ts";
-import { dictate, joinTexts } from "../plugins/speech/recognize.ts";
+import { filesFor } from "../plugins/speech/files.ts";
+import { listen } from "../plugins/speech/recognize.ts";
+import { joinTexts, plain, punctuate, withPauses } from "../plugins/speech/text.ts";
 import { cleanup, MODEL, say, scriptedHost, use } from "./scripted-ui.ts";
 
-const g = globalThis as { __voice?: Voice; __heard?: string; __pcm?: number };
+const g = globalThis as { __voice?: Voice; __heard?: string; __pcm?: number; __closed?: number };
 afterEach(async () => {
   await cleanup();
   delete g.__voice;
   delete g.__heard;
   delete g.__pcm;
+  delete g.__closed;
 });
 
 const FILES = {
   "plugins/ears/plugin.json": JSON.stringify({ id: "test/ears", version: "1.0.0", api: "^2", entry: "index.mjs", provides: ["speech@1"], replaces: ["jade/speech"] }),
   "plugins/ears/index.mjs": `export default { process(ctx) { ctx.provide("speech@1", {
     state: () => ({ supported: true, installed: true, downloadMB: 7, dir: "x" }),
-    install: async (signal, say) => say("half"),
+    install: async (signal, say) => say("half", 50),
     transcribe: async () => ({ speech: [], music: false }),
-    dictate: async (pcm) => { globalThis.__pcm = pcm.byteLength; return globalThis.__heard ?? ""; },
+    listen: (rate) => {
+      let n = 0;
+      return { write: (pcm) => void (n += pcm.byteLength), finish: async () => { globalThis.__pcm = n; return globalThis.__heard ?? ""; }, close: () => void (globalThis.__closed = (globalThis.__closed ?? 0) + 1) };
+    },
   }); } };`,
   // 拿到 voice@1 的句柄（经过膜）
   "plugins/probe/plugin.json": JSON.stringify({ id: "test/probe", version: "1.0.0", api: "^2", entry: "index.mjs", requires: ["voice@1"] }),
   "plugins/probe/index.mjs": `export default { process(ctx) { globalThis.__voice = ctx.require("voice@1"); } };`,
 };
 const PCM = Buffer.alloc(3200).toString("base64");
+/** 录两段，说完 */
+async function dictate(session: string | null) {
+  const id = await g.__voice!.listen(48_000);
+  await g.__voice!.hear(id, PCM);
+  await g.__voice!.hear(id, PCM);
+  return g.__voice!.finish(id, session);
+}
 
 describe("jade/voice", () => {
   test("what was said goes into the message box of the session it was recorded in, and is not sent", async () => {
     const { host, shared } = await scriptedHost({ files: FILES });
     const s = await host.sessions.open();
     g.__heard = " 打开记事本。 ";
-    expect(await g.__voice!.dictate(s.id, PCM)).toEqual({ text: "打开记事本。", inserted: true });
-    expect(g.__pcm).toBe(3200);
+    expect(await dictate(s.id)).toEqual({ text: "打开记事本。", inserted: true });
+    expect(g.__pcm).toBe(6400);
     expect(shared.inserts).toEqual(["打开记事本。"]);
     expect(shared.requests).toHaveLength(0);
     // 英文接在字后面隔一个空格，中文不用
     shared.typed = "open";
     g.__heard = "the page";
-    await g.__voice!.dictate(s.id, PCM);
+    await dictate(s.id);
     g.__heard = "设置";
-    await g.__voice!.dictate(s.id, PCM);
+    await dictate(s.id);
     expect(shared.inserts.slice(1)).toEqual([" the page", "设置"]);
+  });
+
+  test("before a session is open the words are only given back, for the page to put in its box", async () => {
+    const { shared } = await scriptedHost({ files: FILES });
+    g.__heard = "hello";
+    expect(await dictate(null)).toEqual({ text: "hello", inserted: false });
+    expect(shared.inserts).toEqual([]);
   });
 
   test("nothing heard, or a session that is not open: nothing is put anywhere", async () => {
     const { host, shared } = await scriptedHost({ files: FILES });
     const s = await host.sessions.open();
-    expect(await g.__voice!.dictate(s.id, PCM)).toEqual({ text: "", inserted: false });
+    expect(await dictate(s.id)).toEqual({ text: "", inserted: false });
     g.__heard = "hello";
-    expect(await g.__voice!.dictate("another", PCM)).toEqual({ text: "hello", inserted: false });
+    expect(await dictate("another")).toEqual({ text: "hello", inserted: false });
     expect(shared.inserts).toEqual([]);
-    await expect(g.__voice!.dictate(s.id, "A".repeat(7_000_000))).rejects.toThrow("longer than");
+  });
+
+  test("a recording that is dropped, or goes on too long, is closed and cannot be finished", async () => {
+    await scriptedHost({ files: FILES });
+    const v = g.__voice!;
+    const a = await v.listen(16_000);
+    await v.cancel(a);
+    expect(g.__closed).toBe(1);
+    await expect((async () => v.finish(a, null))()).rejects.toThrow("over");
+    const b = await v.listen(8_000);
+    await expect((async () => v.hear(b, "A".repeat(16_000_000)))()).rejects.toThrow("longer than");
+    expect(g.__closed).toBe(2);
+    await expect((async () => v.hear(b, PCM))()).rejects.toThrow("over");
   });
 
   test("the last words of a finished turn are given out to be read; a new message and the install progress too", async () => {
@@ -66,7 +98,7 @@ describe("jade/voice", () => {
     shared.script.push(use("u1", "nothing", {}), say("All **done**."));
     await send(s, "go");
     await g.__voice!.install();
-    expect(events).toEqual([{ kind: "input", session: s.id }, { kind: "reply", session: s.id, text: "All **done**." }, { kind: "install", line: "half" }]);
+    expect(events).toEqual([{ kind: "input", session: s.id }, { kind: "reply", session: s.id, text: "All **done**." }, { kind: "install", percent: 50 }]);
     off();
     await g.__voice!.install();
     expect(events).toHaveLength(3);
@@ -77,7 +109,7 @@ describe("jade/voice", () => {
     const { host, shared, send } = await scriptedHost({ files: { ...rest, "plugins.json": JSON.stringify({ disabled: ["jade/speech"] }) } });
     const s = await host.sessions.open();
     expect(g.__voice!.state()).toEqual({ supported: false, installed: false, downloadMB: 0 });
-    await expect(g.__voice!.dictate(s.id, PCM)).rejects.toThrow("jade/speech");
+    await expect(dictate(s.id)).rejects.toThrow("jade/speech");
     shared.script.push(say("ok"));
     await send(s, "hi");
     expect(shared.requests).toHaveLength(1);
@@ -126,6 +158,45 @@ test("dictated sentences are joined without spaces between Chinese or Japanese",
   expect(joinTexts([])).toBe("");
 });
 
-test("dictate says so when speech recognition is not installed", async () => {
-  await expect(dictate("no-such-home", new Uint8Array(100), new AbortController().signal)).rejects.toThrow("not installed");
+test("listen says so when speech recognition is not installed", () => {
+  expect(() => listen("no-such-home", 16_000)).toThrow("not installed");
+});
+
+test("a pause between Chinese words becomes a comma; an even pace, English and rewritten numbers do not", () => {
+  const even = (n: number, step: number) => Array.from({ length: n }, (_, i) => i * step);
+  expect(withPauses({ text: "打开记事本写一句你好", tokens: [..."打开记事本写一句你好"], timestamps: [0.12, 0.36, 0.6, 0.78, 0.96, 1.56, 1.86, 2.04, 2.22, 2.46] })).toBe("打开记事本，写一句你好");
+  // 说得慢：每个字都隔 0.6 s，不是停顿
+  expect(withPauses({ text: "慢慢说话", tokens: [..."慢慢说话"], timestamps: even(4, 0.6) })).toBe("慢慢说话");
+  expect(withPauses({ text: "open it now", tokens: ["open", " it", " now"], timestamps: [0, 0.2, 1.5] })).toBe("open it now");
+  expect(withPauses({ text: "等5分钟。好", tokens: [..."等五分钟。好"], timestamps: [0, 0.2, 0.4, 0.6, 0.8, 1.9] })).toBe("等5分钟。好");
+  expect(plain({ text: "<|nospeech|>" })).toBe("");
+});
+
+test("punctuation: the model's marks, the words as they were, and the pauses it did not mark", () => {
+  // 模型改空格、拆数字（实测的输出）
+  const model = (out: string) => (given: string) => {
+    expect(given).not.toMatch(/[，。？]/);
+    return out;
+  };
+  expect(punctuate("帮我打开 VS Code，然后看看3.5版本过不过", model("帮我打开VS Code，然后看看3 . 5版本过不过？"))).toBe("帮我打开 VS Code，然后看看3.5版本过不过？");
+  expect(punctuate("不是这个，点左边那个", model("不是这个点左边那个。"))).toBe("不是这个，点左边那个。");
+  expect(punctuate("你好，在吗", model("你好。在吗？"))).toBe("你好。在吗？");
+  // 字变了就不用它的
+  expect(punctuate("你好，在吗", model("您好。在吗？"))).toBe("你好，在吗");
+  const never = () => {
+    throw new Error("not for this language");
+  };
+  expect([punctuate("Open it now.", never), punctuate("今天の天気は", never), punctuate("", never)]).toEqual(["Open it now.", "今天の天気は", ""]);
+});
+
+test("every system has its program, and the same models", () => {
+  for (const [os, lib] of [["win32", "onnxruntime.dll"], ["darwin", "libonnxruntime.dylib"], ["linux", "libonnxruntime.so"]] as const) {
+    for (const arch of ["x64", "arm64"]) {
+      const files = filesFor(os, arch)!;
+      expect(files).toHaveLength(5);
+      expect(files[0]!.url).toContain(`sherpa-onnx-${os === "win32" ? "win" : os}-${arch}`);
+      expect(Object.keys(files[0]!.keep)).toContain(`package/${lib}`);
+    }
+  }
+  expect(filesFor("linux", "ia32")).toBeUndefined();
 });

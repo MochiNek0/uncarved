@@ -30,7 +30,7 @@ jade 自带的功能全是 `apps/jade/plugins/` 下的普通插件，和第三�
 | `jade/cost` | 按单价把 token 用量换算成钱（`/model` 里给模型填的，可以分时段、美元或人民币；或者配置里的），`/cost`；`/cost` 还列出提示缓存的命中率、Jade 改变请求前缀的次数（压缩、系统提示词……）和前缀没变却没命中的次数 |
 | `jade/steer` | 过时：一轮中途的话现在由内核并进这一轮。只为恢复旧会话（把当时说的话放回原处）和旧的 `steer@1` 接口留着 |
 | `jade/withdraw` | 按 esc 时模型还没回复的消息撤回、放回输入框，会话不换 |
-| `jade/speech` | 在本机把语音转成文字，不联网（`speech@1`，现在只有 Windows）；程序和模型约 233 MB，第一次用时下载到 `$JADE_HOME/speech` |
+| `jade/speech` | 在本机把语音转成文字，不联网（`speech@1`，Windows、macOS、Linux）；程序和模型约 276 MB，第一次用时下载到 `$JADE_HOME/speech` |
 | `jade/voice` | 网页和桌面版输入框下面的麦克风按钮：说的话变成字放进输入框，不自动发送；喇叭按钮：朗读回复，默认关，只用本机的声音（`voice@1`） |
 | `jade/halt` | jade 做事时发一条只有"停"（"别动"、"stop"……）的消息，马上中止这一轮；`words` 可以加词 |
 | `jade/editor` | Ctrl+G 用 `$EDITOR` 编辑输入 |

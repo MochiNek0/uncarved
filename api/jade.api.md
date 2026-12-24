@@ -959,25 +959,36 @@ export interface Heard {
 }
 
 export interface SpeechState {
-  /** 这台电脑能不能用（现在只有 Windows） */
+  /** 有没有给这个系统的识别程序（Windows、macOS、Linux 的 x64 和 arm64） */
   supported: boolean;
   /** 程序和模型都在了；没有时要先 install */
   installed: boolean;
-  /** 要下载多少 MB */
+  /** 还要下载多少 MB */
   downloadMB: number;
   /** 装在哪个文件夹 */
   dir: string;
+  /** 正在下载：全部加起来下了百分之几 */
+  installing?: number;
+}
+
+/** 一次听写：边录边给声音，边识别；说完 finish，不要了 close */
+export interface Listening {
+  /** 单声道、16 位小端的 PCM，按录的顺序给 */
+  write(pcm: Uint8Array): void;
+  /** 说完了：一段带标点的文字，没听到话时是空的。只能叫一次 */
+  finish(signal: AbortSignal): Promise<string>;
+  close(): void;
 }
 
 /** speech@1：在本机把语音转成文字，不联网（install 除外）。谁在说、从哪录的它不管 */
 export interface SpeechService {
   state(): SpeechState;
-  /** 下载程序和模型，say 收到给人看的进度；已经装好时什么都不做。同时来的几次合成一次，跟着第一次的 signal 停 */
-  install(signal: AbortSignal, say: (line: string) => void): Promise<void>;
+  /** 下载程序和模型，say 收到给人看的进度和全部加起来的百分比；已经装好时什么都不做。同时来的几次合成一次，跟着第一次的 signal 停 */
+  install(signal: AbortSignal, say: (line: string, percent?: number) => void): Promise<void>;
   /** 转写一个 wav 文件，每句带时间；底下垫着音乐时先分出人声（电脑正在放的声音用它）。没装时 reject */
   transcribe(wav: string, signal: AbortSignal): Promise<Heard>;
-  /** 听写：对着麦克风说的一段话（16 kHz 单声道、16 位小端的 PCM）变成一段文字，没听到话时是空的。没装时 reject */
-  dictate(pcm: Uint8Array, signal: AbortSignal): Promise<string>;
+  /** 开始听写对着麦克风说的话，rate 是采样率（Hz）。马上返回，趁用户说话加载模型；没装时抛错 */
+  listen(rate: number): Listening;
 }
 ```
 
@@ -1204,6 +1215,8 @@ export interface VoiceState {
   supported: boolean;
   installed: boolean;
   downloadMB: number;
+  /** 正在下载：下了百分之几 */
+  installing?: number;
 }
 
 export type VoiceEvent =
@@ -1212,17 +1225,22 @@ export type VoiceEvent =
   /** 用户又说了话：正在念的停下 */
   | { kind: "input"; session: string }
   /** 下载识别程序的进度 */
-  | { kind: "install"; line: string };
+  | { kind: "install"; percent: number };
 
 export interface Voice {
   state(): VoiceState;
   /** 下载识别程序，进度经 subscribe */
   install(): Promise<void>;
+  /** 开始录音了，rate 是采样率；返回这一次的编号。一边录一边用 hear 给声音，说完 finish，不要了 cancel */
+  listen(rate: number): string;
+  /** 接着的一段录音：单声道、16 位小端的 PCM，base64 */
+  hear(id: string, pcm: string): void;
   /**
-   * 把录音（16 kHz 单声道、16 位小端的 PCM，base64）变成文字，放进 session 的输入框，不发送。
-   * inserted 是 false：没听到话，或者那个会话已经关了
+   * 说完了：变成文字，放进 session 的输入框，不发送。
+   * inserted 是 false：没听到话，那个会话已经关了，或者 session 是 null（还没开会话，由界面那边放）
    */
-  dictate(session: string, pcm: string): Promise<{ text: string; inserted: boolean }>;
+  finish(id: string, session: string | null): Promise<{ text: string; inserted: boolean }>;
+  cancel(id: string): void;
   subscribe(fn: (e: VoiceEvent) => void): () => void;
 }
 ```

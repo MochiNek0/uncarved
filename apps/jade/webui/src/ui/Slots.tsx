@@ -148,6 +148,7 @@ export function createWebContext(app: App, plugin: string, ws?: string, session?
       const cwd = opts?.cwd ?? pinnedCwd();
       return app.sendIn(text, { ...opts, ...(cwd ? { cwd } : {}) });
     },
+    insertDraft: (text) => app.insertDraft(text),
     toast: (message, level = "info") => app.toast(message, level),
     // 设置里的页在设置窗口里打开，侧栏页占中间区域（同时收起设置窗口，免得盖住）
     openPage: (id) => {

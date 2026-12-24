@@ -1228,6 +1228,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const unqueue = (id: string) => sessionRequest(id, "session/unqueue");
 
   /** 每个会话各自节流：200 ms 内换到别的会话，前一个会话最后的输入照样发出去 */
+  /** 插件要在当前输入框里插的字（WebContext.insertDraft）：每次是新的对象，同样的字插两次也认得出来 */
+  const [draftInsert, setDraftInsert] = createSignal<{ text: string }>();
   const draftTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** 输入框变了：节流后告诉 jade（插件的 Draft.text() 读这份） */
   function draftChanged(id: string, text: string) {
@@ -1368,6 +1370,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     abort,
     unqueue,
     draftChanged,
+    draftInsert,
+    insertDraft: (text: string) => void setDraftInsert({ text }),
     details,
     openReview,
     openFileAt,

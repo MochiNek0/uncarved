@@ -4,12 +4,13 @@
 
 import { definePlugin } from "@uncarved/jade-api";
 import type { Message } from "uncarved";
-import type { SpeechService } from "../speech/types.ts";
+import type { Listening, SpeechService } from "../speech/types.ts";
 import type { Voice, VoiceEvent } from "./types.ts";
 
-/** 一次最多这么长（秒）；client.ts 到 2 分钟就自己停，这里多留一点 */
-const MAX_SECONDS = 150;
-const MAX_BASE64 = Math.ceil((MAX_SECONDS * 32_000) / 3) * 4;
+/** 一次最多这么长（秒）；client.ts 到 10 分钟就自己停，这里多留一点 */
+const MAX_SECONDS = 660;
+/** 这么久没有新的声音：页面关了、断了，不等了 */
+const QUIET_MS = 30_000;
 
 interface Draft {
   text(): string;
@@ -30,24 +31,58 @@ export function lastReply(messages: readonly Message[]): string {
 }
 
 export default definePlugin({
-  process(ctx) {
+  async process(ctx) {
     const speech = () => ctx.service<SpeechService>("speech@1");
     const need = () => {
       const s = speech();
       if (!s) throw new Error("speech recognition comes from the jade/speech plugin, which is not on");
       return s;
     };
+    const recordings = new Map<string, { it: Listening; left: number; quiet: ReturnType<typeof setTimeout> }>();
+    let last = 0;
+    const take = (id: string) => {
+      const r = recordings.get(id);
+      recordings.delete(id);
+      clearTimeout(r?.quiet);
+      return r?.it;
+    };
+    const cancel = (id: string) => take(id)?.close();
+    await ctx.effect(() => () => {
+      for (const id of [...recordings.keys()]) cancel(id);
+    });
     ctx.provide("voice@1", {
       state() {
         const s = speech()?.state();
-        return { supported: s?.supported ?? false, installed: s?.installed ?? false, downloadMB: s?.downloadMB ?? 0 };
+        return { supported: s?.supported ?? false, installed: s?.installed ?? false, downloadMB: s?.downloadMB ?? 0, ...(s?.installing !== undefined ? { installing: s.installing } : {}) };
       },
-      install: async () => need().install(ctx.signal, (line) => emit({ kind: "install", line })),
-      async dictate(session, pcm) {
-        if (typeof session !== "string" || typeof pcm !== "string") throw new Error("dictate needs a session and a recording");
-        if (pcm.length > MAX_BASE64) throw new Error(`the recording is longer than ${MAX_SECONDS} s`);
-        const text = (await need().dictate(Buffer.from(pcm, "base64"), ctx.signal)).trim();
-        const draft = drafts.get(session);
+      install: async () => need().install(ctx.signal, (_line, percent) => percent !== undefined && emit({ kind: "install", percent })),
+      listen(rate) {
+        const it = need().listen(rate);
+        const id = String(++last);
+        const quiet = setTimeout(() => cancel(id), QUIET_MS);
+        quiet.unref?.();
+        recordings.set(id, { it, left: rate * 2 * MAX_SECONDS, quiet });
+        return id;
+      },
+      hear(id, pcm) {
+        const r = recordings.get(id);
+        if (!r) throw new Error("that recording is over");
+        if (typeof pcm !== "string") throw new Error("hear needs a piece of the recording");
+        const bytes = Buffer.from(pcm, "base64");
+        r.left -= bytes.length;
+        if (r.left < 0) {
+          cancel(id);
+          throw new Error(`the recording is longer than ${MAX_SECONDS} s`);
+        }
+        r.quiet.refresh();
+        r.it.write(bytes);
+      },
+      cancel,
+      async finish(id, session) {
+        const it = take(id);
+        if (!it) throw new Error("that recording is over");
+        const text = (await it.finish(ctx.signal)).trim();
+        const draft = session === null ? undefined : drafts.get(session);
         if (!text || !draft) return { text, inserted: false };
         // 接在英文、数字后面时隔一个空格
         const gap = /[\p{Script=Latin}\d.,!?]$/u.test(draft.text()) && /^[\p{Script=Latin}\d]/u.test(text) ? " " : "";

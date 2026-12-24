@@ -1072,7 +1072,10 @@ pub fn run() {
                 || (cfg!(debug_assertions) && url.scheme() == "http" && url.host_str() == Some("localhost") && url.port() == Some(1420))
         })
         .build();
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "linux")]
+    let builder = mic(builder);
+    let app = builder
         .plugin(nav_guard)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1109,6 +1112,27 @@ pub fn run() {
             update::install_on_exit(&app.state::<update::Pending>());
         }
     });
+}
+
+/// 语音输入的麦克风：WebKitGTK 默认可能不开 mediaDevices，要权限时没有人答应就是拒绝。窗口只去 jade 自己的页面（nav-guard）。
+/// Windows 由 WebView2 自己问用户；macOS 由系统问，那句话在 Info.plist
+#[cfg(target_os = "linux")]
+fn mic(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    use tauri::webview::{PermissionKind, PermissionResponse};
+    let on = tauri::plugin::Builder::<tauri::Wry, ()>::new("mic")
+        .on_webview_ready(|webview| {
+            let _ = webview.with_webview(|w| {
+                use webkit2gtk::{SettingsExt, WebViewExt};
+                if let Some(settings) = WebViewExt::settings(&w.inner()) {
+                    settings.set_enable_media_stream(true);
+                }
+            });
+        })
+        .build();
+    builder.plugin(on).on_permission_request(|_, kind| match kind {
+        PermissionKind::Microphone => PermissionResponse::Allow,
+        _ => PermissionResponse::Default,
+    })
 }
 
 /// 让每个 jade 关好它的会话（关掉 stdin），直接轮询 try_wait 回收，最多等 STOP_GRACE

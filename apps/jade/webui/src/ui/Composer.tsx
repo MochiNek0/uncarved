@@ -122,6 +122,11 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     setImages(d?.images ?? []);
   };
 
+  /** 在光标处插入 */
+  const insert = (more: string) => {
+    const c = area.selectionStart ?? text().length;
+    set(text().slice(0, c) + more + text().slice(c), c + more.length);
+  };
   // jade 改输入框
   createEffect(
     on(
@@ -130,10 +135,19 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
         const d = props.s?.draft;
         if (!d || d.version === 0) return;
         if (!d.insert) set(d.text);
-        else {
-          const c = area.selectionStart ?? text().length;
-          set(text().slice(0, c) + d.text + text().slice(c), c + d.text.length);
-        }
+        else insert(d.text);
+        area.focus();
+      },
+      { defer: true },
+    ),
+  );
+  // 插件的浏览器一半要插字（WebContext.insertDraft）
+  createEffect(
+    on(
+      () => props.app.draftInsert(),
+      (d) => {
+        if (!d) return;
+        insert(d.text);
         area.focus();
       },
       { defer: true },

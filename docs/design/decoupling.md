@@ -143,12 +143,13 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 
 | 项 | 现状 | 倾向 |
 |---|---|---|
-| 没开会话时往输入框里放字（2026-12-24，`jade/voice`） | 服务端的 `ctx.input` 跟着会话走，浏览器一侧的 `WebContext` 只有直接发送的 `send`。选了文件夹、还没点"新会话"时，插件没法往那个输入框里放字，所以麦克风按钮是灰的 | `WebContext` 加 `insertDraft(text)`：在当前的输入框光标处插入，有没有会话都行 |
+| （空） | | |
 
 已补上的：
 
 - 全部会话日志的统计（2026-12-22）：`jade@1.logs()` 给全部会话和版本号，`history(session, from)` 增量读；`jade/activity` 不再直接读日志文件（4.3 的收口）。
 - 删日志之前的通知（2026-12-23）：`jade@1.beforeDelete(fn)`，核心清理过期会话、用户删会话之前等 `fn` 做完（最多 30 秒，出错照样删）。`jade/activity` 用它把还没数的数完，存进 `state/activity-archive.jsonl`，方块图不再随会话清理变空。
+- 没开会话时往输入框里放字（2026-12-24）：`WebContext.insertDraft(text)` 在当前显示的输入框光标处插入，不发送；知道是哪个会话时仍用服务端的 `ctx.input`。`jade/voice` 用它在点"新会话"之前听写。
 - 给一个请求设思考力度（2026-12-23）：`models@1.withEffort(request, effort, { unlessSet })`，各家的请求体怎么写、`JADE_EFFORT`、`JADE_THINKING` 怎么算都留在 `jade/models` 里；`jade/computer` 不再自己拼 Anthropic 的 `output_config`。
 
 ## 8. 不做的事

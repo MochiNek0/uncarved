@@ -1120,6 +1120,11 @@ export interface WebContext {
         cwd?: string;
         newSession?: boolean;
     }): Promise<void>;
+    /**
+     * 在当前显示的输入框的光标处插入一段文字，不发送；还没开会话（选了文件夹、空着的输入框）时也行。没有输入框时什么都不做。
+     * 知道是哪个会话时用服务端的 `ctx.input`：它不怕这时候换了会话。旧版界面没有这个方法
+     */
+    insertDraft?(text: string): void;
     /** 显示一条提示 */
     toast(message: string, level?: "info" | "warning" | "error"): void;
     /** 打开一个已登记的页：侧栏页占中间区域，设置页（`where: "settings"`）在设置窗口里打开；传 undefined 关掉当前侧栏页 */

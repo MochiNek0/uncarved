@@ -1,7 +1,7 @@
 // jade/voice 的浏览器一半：输入框下面的麦克风按钮（听写）和喇叭按钮（朗读回复，默认关）。
 //
-// 听写：点一下开始录，再点一下停；整段录音交给服务端识别，字放进录音开始时那个会话的输入框，不自动发送。
-// 用 MediaRecorder 而不是 AudioWorklet：界面的 CSP 只许 'self' 的脚本，worklet 要多发一个文件；decodeAudioData 会顺便重采样到 16 kHz。
+// 听写：点一下开始录，再点一下停；一边录一边把声音交给服务端识别，停下后字放进录音开始时那个会话的输入框，不自动发送。
+// 界面的 CSP 只许 'self' 的脚本，所以录音用的 AudioWorklet 就是这个文件自己：在 worklet 里加载时只登记下面的 Capture。
 // 朗读：用系统的声音（speechSynthesis），只用本机的，联网的会把回复发给别人。开始录音、用户又发了话就停。
 
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
@@ -16,17 +16,17 @@ const EN = {
   noSession: "Voice input: click New session first",
   nothing: "No speech was heard.",
   closed: (text: string) => `That session is closed. You said: ${text}`,
-  denied: "jade may not use the microphone. Allow it in the browser or in Windows Settings → Privacy & security → Microphone.",
+  denied: "jade may not use the microphone. Allow it in the browser, or in the system settings (privacy → microphone).",
   noMic: "No microphone was found.",
   failed: (why: string) => `Voice input failed: ${why}`,
   installTitle: "Voice input needs speech recognition",
   installText: (mb: number) => `It runs on this computer: what you say is not sent anywhere. The program and model are downloaded once, about ${mb} MB.`,
   install: "Download",
-  installing: "Downloading…",
+  installing: (n: number) => (n >= 99 ? "Unpacking…" : `Downloading… ${n}%`),
   installed: "Voice input is ready.",
   readOn: "Replies are read aloud. Click to stop",
   readOff: "Read replies aloud",
-  noVoice: "This computer has no voice of its own for this language. Add one in Windows Settings → Time & language → Speech.",
+  noVoice: "This computer has no voice of its own for this language. Add one in the system settings, under speech.",
 };
 const ZH: typeof EN = {
   dictate: "语音输入",
@@ -36,26 +36,25 @@ const ZH: typeof EN = {
   noSession: "语音输入：先点“新会话”",
   nothing: "没有听到说话。",
   closed: (text: string) => `那个会话已经关了。你说的是：${text}`,
-  denied: "jade 用不了麦克风。请在浏览器里允许，或者到 Windows 设置 → 隐私和安全性 → 麦克风里打开。",
+  denied: "jade 用不了麦克风。请在浏览器里允许，或者到系统设置的“隐私 → 麦克风”里打开。",
   noMic: "没有找到麦克风。",
   failed: (why: string) => `语音输入失败：${why}`,
   installTitle: "语音输入要先装语音识别",
   installText: (mb: number) => `在这台电脑上识别，说的话不会发出去。程序和模型只下载一次，约 ${mb} MB。`,
   install: "下载",
-  installing: "正在下载…",
+  installing: (n: number) => (n >= 99 ? "下完了，正在解压…" : `正在下载… ${n}%`),
   installed: "语音输入可以用了。",
   readOn: "正在朗读回复，点一下关掉",
   readOff: "朗读回复",
-  noVoice: "这台电脑没有这种语言的本机声音。可以在 Windows 设置 → 时间和语言 → 语音里添加。",
+  noVoice: "这台电脑没有这种语言的本机声音。可以在系统设置的“语音”里添加。",
 };
 const msg = (loc: string) => (loc === "zh" ? ZH : EN);
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** 录音最多这么久，到了自己停、照常识别 */
-const MAX_MS = 120_000;
+const MAX_MS = 600_000;
 /** 比这还短的当作点错了 */
 const MIN_SECONDS = 0.3;
-const RATE = 16_000;
 const READ_KEY = "jade.voice.read";
 
 // Lucide 的 mic、volume-2、volume-x（界面的图标表里没有这几个）
@@ -91,17 +90,98 @@ const hush = () => globalThis.speechSynthesis?.cancel();
 
 // ---------- 听写 ----------
 
-/** 录下来的整段（webm、mp4……浏览器给什么是什么）解成 16 kHz 的 PCM */
-async function decode(chunks: Blob[]): Promise<Uint8Array> {
-  const data = await new Blob(chunks, chunks[0] ? { type: chunks[0].type } : {}).arrayBuffer();
-  const audio = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(data);
-  return pcm16(Array.from({ length: audio.numberOfChannels }, (_, i) => audio.getChannelData(i)));
+const CAPTURE = "jade-voice-capture";
+/** 攒这么多个采样交出来一次（48 kHz 时约 0.17 秒） */
+const BLOCK = 8192;
+
+interface WorkletScope {
+  AudioWorkletProcessor: new () => { port: MessagePort };
+  registerProcessor(name: string, it: unknown): void;
+}
+const worklet = globalThis as unknown as Partial<WorkletScope>;
+if (worklet.registerProcessor && worklet.AudioWorkletProcessor) {
+  worklet.registerProcessor(
+    CAPTURE,
+    class extends worklet.AudioWorkletProcessor {
+      #block = new Float32Array(BLOCK);
+      #n = 0;
+      #on = true;
+      constructor() {
+        super();
+        // 停了：没攒满的也交出来，再回一个 null
+        this.port.onmessage = () => {
+          this.#on = false;
+          this.port.postMessage(this.#block.slice(0, this.#n));
+          this.port.postMessage(null);
+        };
+      }
+      process(inputs: Float32Array[][]): boolean {
+        const x = inputs[0]?.[0];
+        if (x && this.#on) {
+          if (this.#n + x.length > BLOCK) {
+            this.port.postMessage(this.#block.slice(0, this.#n));
+            this.#n = 0;
+          }
+          this.#block.set(x, this.#n);
+          this.#n += x.length;
+        }
+        return this.#on;
+      }
+    },
+  );
+}
+
+/** 一次录音 */
+interface Recording {
+  /** 停，把最后一点也交出来；录了多少秒 */
+  stop(): Promise<number>;
+  /** 不要了 */
+  drop(): void;
+}
+
+function release(audio: AudioContext, stream?: MediaStream): void {
+  for (const t of stream?.getTracks() ?? []) t.stop();
+  if (audio.state !== "closed") audio.close().catch(() => {});
+}
+
+async function record(audio: AudioContext, stream: MediaStream, give: (samples: Float32Array) => void, ended: () => void): Promise<Recording> {
+  await audio.audioWorklet.addModule(import.meta.url);
+  await audio.resume();
+  const node = new AudioWorkletNode(audio, CAPTURE, { numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit" });
+  let n = 0;
+  let last: (() => void) | undefined;
+  node.port.onmessage = (e: MessageEvent<Float32Array | null>) => {
+    if (!e.data) return last?.();
+    n += e.data.length;
+    if (e.data.length) give(e.data);
+  };
+  audio.createMediaStreamSource(stream).connect(node);
+  // 麦克风拔了
+  for (const t of stream.getTracks()) t.addEventListener("ended", ended);
+  const drop = () => {
+    node.port.onmessage = null;
+    release(audio, stream);
+  };
+  return {
+    async stop() {
+      await new Promise<void>((ok) => {
+        last = ok;
+        setTimeout(ok, 500);
+        node.port.postMessage(null);
+      });
+      drop();
+      return n / audio.sampleRate;
+    },
+    drop,
+  };
 }
 
 function renderMic(root: HTMLElement, ctx: WebContext): () => void {
   let state: VoiceState | undefined;
   let phase: "idle" | "asking" | "recording" | "thinking" = "idle";
-  let recorder: MediaRecorder | undefined;
+  /** 正在录的 */
+  let stop: (() => void) | undefined;
+  let drop: (() => void) | undefined;
   let disposed = false;
   let seq = 0;
   let closeMenu: (() => void) | undefined;
@@ -110,16 +190,18 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
   box.style.display = "inline-flex";
   box.append(b);
 
+  // 还没开会话时字由界面放进输入框；旧版的界面没有这个方法
+  const usable = () => ctx.session !== undefined || ctx.insertDraft !== undefined;
   const draw = () => {
     const m = msg(ctx.locale);
     root.textContent = "";
-    if (!state?.supported || !navigator.mediaDevices?.getUserMedia) return;
+    if (!state?.supported || !navigator.mediaDevices?.getUserMedia || !("AudioWorkletNode" in globalThis)) return;
     const on = phase === "recording";
     b.replaceChildren(phase === "thinking" ? ctx.icon("busy", { spin: true, size: 15 }) : svg(MIC));
-    label(b, phase === "thinking" ? m.thinking : on ? m.stop : ctx.session ? m.dictateHint : m.noSession);
+    label(b, phase === "thinking" ? m.thinking : on ? m.stop : usable() ? m.dictateHint : m.noSession);
     b.setAttribute("aria-pressed", String(on));
     b.style.color = on ? "var(--error)" : "";
-    b.disabled = phase === "thinking" || phase === "asking" || (!on && !ctx.session);
+    b.disabled = phase === "thinking" || phase === "asking" || (!on && !usable());
     root.append(box);
   };
   const go = (p: typeof phase) => {
@@ -127,18 +209,19 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
     if (!disposed) draw();
   };
 
-  const load = () => {
+  const refresh = async () => {
     const mine = ++seq;
-    // 不为一个按钮把闲着的 jade 叫起来
-    ctx.call<VoiceState>("voice@1", "state", [], { start: false }).then(
-      (s) => {
-        if (disposed || mine !== seq) return;
-        state = s;
-        draw();
-      },
-      () => {},
-    );
+    try {
+      // 不为一个按钮把闲着的 jade 叫起来
+      const s = await ctx.call<VoiceState>("voice@1", "state", [], { start: false });
+      if (disposed || mine !== seq) return;
+      state = s;
+      draw();
+    } catch {
+      // jade 没在运行：按钮先不出来
+    }
   };
+  const load = () => void refresh();
 
   const install = () => {
     const m = msg(ctx.locale);
@@ -155,14 +238,15 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
         const go = document.createElement("button");
         go.className = "primary";
         go.textContent = m.install;
-        const off = ctx.on<VoiceEvent>("voice@1", (e) => {
-          if (e?.kind !== "install") return;
+        const busy = (percent: number) => {
           go.disabled = true;
-          text.textContent = e.line.trim();
-        });
+          go.textContent = m.installing(percent);
+        };
+        // 收起过菜单、别的窗口点的：接着显示下到哪了，不像要重来
+        if (state?.installing !== undefined) busy(state.installing);
+        const off = ctx.on<VoiceEvent>("voice@1", (e) => e?.kind === "install" && busy(e.percent));
         go.addEventListener("click", () => {
-          go.disabled = true;
-          go.textContent = m.installing;
+          busy(0);
           // 收起菜单也接着下
           ctx.call("voice@1", "install").then(
             () => {
@@ -184,67 +268,100 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
     );
   };
 
-  const finish = async (chunks: Blob[], session: string) => {
-    const m = msg(ctx.locale);
-    go("thinking");
-    try {
-      const pcm = chunks.length ? await decode(chunks) : new Uint8Array();
-      if (pcm.length < MIN_SECONDS * RATE * 2) return ctx.toast(m.nothing);
-      const r = await ctx.call<{ text: string; inserted: boolean }>("voice@1", "dictate", [session, toBase64(pcm)]);
-      if (!r.text) ctx.toast(m.nothing);
-      else if (!r.inserted) ctx.toast(m.closed(r.text), "warning");
-    } catch (e) {
-      ctx.toast(m.failed(errMsg(e)), "error");
-    } finally {
-      go("idle");
-    }
-  };
-
   const start = async () => {
     const m = msg(ctx.locale);
-    const session = ctx.session;
-    if (!session) return;
+    const { session, cwd } = ctx;
+    if (!usable()) return;
     hush();
     go("asking");
-    let stream: MediaStream;
+    let audio: AudioContext;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+      audio = new AudioContext();
     } catch (e) {
-      const name = (e as { name?: string }).name;
-      ctx.toast(name === "NotAllowedError" ? m.denied : name === "NotFoundError" ? m.noMic : m.failed(errMsg(e)), "error");
+      ctx.toast(m.failed(errMsg(e)), "error");
       return go("idle");
     }
-    const release = () => {
-      for (const t of stream.getTracks()) t.stop();
+    // 模型趁问权限、说话的时候加载。声音一段接一段地给：前一段到了再给下一段，顺序不会乱
+    const id = ctx.call<string>("voice@1", "listen", [audio.sampleRate]);
+    let sending: Promise<unknown> = id;
+    const give = (samples: Float32Array) => {
+      const pcm = toBase64(pcm16([samples]));
+      sending = sending.then(async () => ctx.call("voice@1", "hear", [await id, pcm]));
+      // 出了错在停下时说
+      sending.catch(() => {});
     };
-    if (disposed) return release();
+    sending.catch(() => {});
+    const cancel = () => void id.then((x) => ctx.call("voice@1", "cancel", [x])).catch(() => {});
+
+    let stream: MediaStream | undefined;
+    let rec: Recording;
+    let over = false;
+    drop = () => {
+      over = true;
+      release(audio, stream);
+      cancel();
+    };
     try {
-      const chunks: Blob[] = [];
-      const rec = new MediaRecorder(stream);
-      const timer = setTimeout(() => rec.state !== "inactive" && rec.stop(), MAX_MS);
-      rec.ondataavailable = (e) => void (e.data.size && chunks.push(e.data));
-      rec.onstop = () => {
-        clearTimeout(timer);
-        release();
-        recorder = undefined;
-        // 按钮没了（换了会话、关了窗口）：用户没有说"好了"，不要这段录音
-        if (!disposed) void finish(chunks, session);
-      };
-      rec.start();
-      recorder = rec;
-      go("recording");
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+      if (over) return release(audio, stream);
+      rec = await record(audio, stream, give, () => stop?.());
+      if (over) return rec.drop();
     } catch (e) {
-      release();
-      ctx.toast(m.failed(errMsg(e)), "error");
-      go("idle");
+      if (over) return;
+      release(audio, stream);
+      cancel();
+      const name = (e as { name?: string }).name;
+      ctx.toast(name === "NotAllowedError" ? m.denied : name === "NotFoundError" ? m.noMic : m.failed(errMsg(e)), "error");
+      drop = undefined;
+      return go("idle");
     }
+    const timer = setTimeout(() => stop?.(), MAX_MS);
+    drop = () => {
+      clearTimeout(timer);
+      rec.drop();
+      cancel();
+    };
+    stop = () => {
+      clearTimeout(timer);
+      stop = drop = undefined;
+      void finish();
+    };
+    go("recording");
+
+    const finish = async () => {
+      go("thinking");
+      try {
+        const seconds = await rec.stop();
+        await sending;
+        if (seconds < MIN_SECONDS) {
+          cancel();
+          return ctx.toast(m.nothing);
+        }
+        const r = await ctx.call<{ text: string; inserted: boolean }>("voice@1", "finish", [await id, session ?? null]);
+        if (!r.text) ctx.toast(m.nothing);
+        // 识别的时候开了会话、换了文件夹：不是原来那个输入框了
+        else if (session === undefined && ctx.session === undefined && ctx.cwd === cwd && ctx.insertDraft) ctx.insertDraft(r.text);
+        else if (!r.inserted) ctx.toast(m.closed(r.text), "warning");
+      } catch (e) {
+        cancel();
+        ctx.toast(m.failed(errMsg(e)), "error");
+      } finally {
+        go("idle");
+      }
+    };
+  };
+  /** 用户没有说"好了"（换了会话、关了窗口）：这段录音不要 */
+  const abandon = () => {
+    drop?.();
+    stop = drop = undefined;
   };
 
   b.addEventListener("click", () => {
-    if (phase === "recording") recorder?.stop();
+    if (phase === "recording") stop?.();
     else if (phase === "idle") {
       if (state?.installed) void start();
-      else install();
+      // 先问一次：可能正在下，或者刚装好
+      else void refresh().then(() => (state?.installed ? void start() : install()));
     }
   });
 
@@ -253,10 +370,8 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
     // 换了会话：在录的那段不要了，免得字进了看不见的输入框
     if (ctx.session !== session) {
       session = ctx.session;
-      if (recorder) {
-        recorder.onstop = null;
-        for (const t of recorder.stream.getTracks()) t.stop();
-        recorder = undefined;
+      if (drop) {
+        abandon();
         phase = "idle";
       }
     }
@@ -268,7 +383,7 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
     disposed = true;
     off();
     closeMenu?.();
-    if (recorder && recorder.state !== "inactive") recorder.stop();
+    abandon();
   };
 }
 

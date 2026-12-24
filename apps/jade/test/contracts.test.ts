@@ -72,13 +72,13 @@ const KITS: Record<string, { kit: string; providers: [plugin: string, flags?: st
     kit: "plugins/speech/contract.ts",
     providers: [["jade/speech"]],
     // 没装时当作没听到话
-    broken: () => ({ state: () => ({ supported: true, installed: false, downloadMB: 1, dir: "x" }), install: async () => {}, transcribe: async () => ({ speech: [], music: false }), dictate: async () => "" }),
+    broken: () => ({ state: () => ({ supported: true, installed: false, downloadMB: 1, dir: "x" }), install: async () => {}, transcribe: async () => ({ speech: [], music: false }), listen: () => ({ write: () => {}, finish: async () => "", close: () => {} }) }),
   },
   "voice@1": {
     kit: "plugins/voice/contract.ts",
     providers: [["jade/voice"]],
     // 什么都收
-    broken: () => ({ state: () => ({ supported: false, installed: false, downloadMB: 0 }), install: async () => {}, dictate: async () => ({ text: "", inserted: false }), subscribe: () => () => {} }),
+    broken: () => ({ state: () => ({ supported: false, installed: false, downloadMB: 0 }), install: async () => {}, listen: () => "1", hear: () => {}, finish: async () => ({ text: "", inserted: false }), cancel: () => {}, subscribe: () => () => {} }),
   },
   "withdraw@1": {
     kit: "plugins/withdraw/contract.ts",

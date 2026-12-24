@@ -5,7 +5,8 @@ import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
 import { blind, movesInput, sameRect, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, REPEAT_LIMIT, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
 import { ESC_TWICE_MS, StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
-import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/speech/recognize.ts";
+import { mergeSegments } from "../plugins/speech/engine.ts";
+import { decodeWav, encodeWav } from "../plugins/speech/wav.ts";
 import { changedShare } from "../plugins/computer/changed.ts";
 import { jpeg } from "../plugins/computer/vendor.ts";
 import { MouseKeeper } from "../plugins/computer/mouse.ts";
@@ -2794,16 +2795,12 @@ describe("computer tool: watch", () => {
 });
 
 describe("computer: speech", () => {
-  test("parses the helper's sound field and the recognizer's output", () => {
+  test("parses the helper's sound field", () => {
     expect(parseSound("8.94,0.884,p:24680:msedge")).toEqual({ seconds: 8.94, peak: 0.884, program: { pid: 24680, name: "msedge" } });
     expect(parseSound("8.94,0.884,all")).toEqual({ seconds: 8.94, peak: 0.884 });
     expect(parseSound("1.00,0.100,all:opening%20failed")).toEqual({ seconds: 1, peak: 0.1, fallback: "opening failed" });
     expect(parseSound("!finding%20the%20speakers%20failed")).toEqual({ error: "finding the speakers failed" });
     expect(parseSound("")).toEqual({ error: "the sound could not be recorded" });
-    const vad = ["Started", "1.126 -- 4.268", "4.998 -- 8.620", "Saved to vad-out.wav"].join(String.fromCharCode(13, 10));
-    expect(parseSegments(vad)).toEqual([{ start: 1.126, end: 4.268 }, { start: 4.998, end: 8.62 }]);
-    const asr = ['{"lang": "<|zh|>", "text": "家人们这款收纳盒真的太好用了", "tokens": []}', "not json", '{"text": "<|nospeech|>"}'].join(String.fromCharCode(10));
-    expect(parseTexts(asr)).toEqual(["家人们这款收纳盒真的太好用了", ""]);
   });
 
   test("joins pieces split at short pauses back into sentences, up to 6 s", () => {

@@ -397,7 +397,7 @@ export default definePlugin({
         const speech = ctx.service<SpeechService>("speech@1");
         if (!speech) throw new Error(NO_SPEECH);
         if (speech.state().installed) return "Speech recognition is already installed.";
-        await speech.install(o.signal, o.progress);
+        await speech.install(o.signal, (line) => o.progress(line));
         return "Speech recognition is installed: watch now also turns what is said into text.";
       },
     });
