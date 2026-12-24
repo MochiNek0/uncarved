@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { realpathSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Provider } from "uncarved";
@@ -13,7 +13,8 @@ import type { Models } from "../plugins/models/types.ts";
 import { parseEnv } from "../plugins/models/config.ts";
 import { effortIsSet } from "../plugins/models/provider.ts";
 import { plain } from "../plugins/tui/screen.ts";
-import { updateEnvFile } from "../plugins/models/saved.ts";
+import { parseSavedServices, updateEnvFile, updateSavedServices } from "../plugins/models/saved.ts";
+import { updateEnvFile as updateWebEnvFile } from "../plugins/web/env.ts";
 import type { ModelRequest, UserInput } from "uncarved";
 
 const BUNDLED = path.resolve(import.meta.dir, "../plugins");
@@ -1481,5 +1482,115 @@ describe("prices and service names in /model", () => {
     } finally {
       await host.close();
     }
+  });
+});
+
+describe("several jades changing models.json at once", () => {
+  const service = (i: number) => ({
+    name: `svc${i}`,
+    env: { JADE_PROVIDER: "openai-compat", OPENAI_COMPAT_BASE_URL: `https://s${i}.example/v1`, OPENAI_COMPAT_API_KEY: `k${i}` },
+    models: [{ name: "m0", settings: { JADE_CONTEXT_WINDOW: "1M" } }],
+  });
+  const temp = async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "jade-models-race-"));
+    tmp.push(home);
+    return home;
+  };
+
+  test("no service is lost and every read sees a complete file", async () => {
+    const home = await temp();
+    const file = path.join(home, "models.json");
+    await writeFile(file, JSON.stringify({ services: [0, 1, 2, 3, 4, 5, 6].map(service) }));
+    const script = path.join(home, "worker.ts");
+    const saved = path.resolve(import.meta.dir, "../plugins/models/saved.ts");
+    // 每个进程加自己的服务，每次都改写整个文件（和 /model 记下当前的模型一样，把一个服务挪到最前）
+    await writeFile(
+      script,
+      `import { updateSavedServices } from ${JSON.stringify(saved)};
+const [file, id] = process.argv.slice(2);
+for (let n = 0; n < 25; n++) await updateSavedServices(file, (all) => {
+  all.unshift(all.pop());
+  all.push({ name: id + "-" + n, env: { JADE_PROVIDER: "openai", OPENAI_API_KEY: id + n }, models: [{ name: "x", settings: {} }] });
+});`,
+    );
+    const workers = ["a", "b", "c"].map((id) => Bun.spawn([process.execPath, script, file, id], { stdout: "ignore", stderr: "pipe" }));
+    let running = true;
+    const done = Promise.all(workers.map(async (w) => ({ code: await w.exited, err: await new Response(w.stderr).text() }))).finally(() => (running = false));
+    let torn = 0;
+    while (running) {
+      const text = await readFile(file, "utf8").catch(() => undefined);
+      if (text !== undefined && parseSavedServices(text).length < 7) torn++;
+      await Bun.sleep(1);
+    }
+    expect(await done).toEqual(workers.map(() => ({ code: 0, err: "" })));
+    expect(torn).toBe(0);
+    const names = parseSavedServices(await readFile(file, "utf8")).map((s) => s.name!);
+    const expected = [0, 1, 2, 3, 4, 5, 6].map((i) => `svc${i}`).concat(["a", "b", "c"].flatMap((id) => Array.from({ length: 25 }, (_, n) => `${id}-${n}`)));
+    expect(names.sort()).toEqual(expected.sort());
+    // 锁和临时文件都收拾掉了
+    expect((await readdir(home)).sort()).toEqual(["models.json", "worker.ts"]);
+  });
+
+  test("a models.json that cannot be understood is left alone, not replaced by the current model", async () => {
+    const { home, host, ctx, command, models, printed } = await setup();
+    try {
+      const file = path.join(home, "models.json");
+      for (const broken of ["", '{"services": [{"name": "half']) {
+        await writeFile(file, broken);
+        await models.services!();
+        expect(await readFile(file, "utf8")).toBe(broken);
+        await command.run("m9", ctx);
+        expect(await readFile(file, "utf8")).toBe(broken);
+        expect(printed.join("\n")).toContain("is not a valid model list");
+      }
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("a lock left behind by a jade that died is taken over", async () => {
+    const home = await temp();
+    const file = path.join(home, "models.json");
+    await writeFile(`${file}.lock`, "gone");
+    const old = new Date(Date.now() - 60_000);
+    await utimes(`${file}.lock`, old, old);
+    await updateSavedServices(file, (all) => void all.push(service(1)));
+    expect(parseSavedServices(await readFile(file, "utf8"))).toEqual([service(1)]);
+    expect(await readdir(home)).toEqual(["models.json"]);
+  });
+
+  test.skipIf(process.platform !== "win32")("files open in an editor that blocks replacing them are still saved", async () => {
+    const home = await temp();
+    const env = path.join(home, ".env");
+    const file = path.join(home, "models.json");
+    await writeFile(env, "A=1\nLONG=" + "x".repeat(500) + "\n");
+    await writeFile(file, JSON.stringify({ services: [service(1), service(2)] }));
+    // 和 Zed 一样：别人能读能写，但不能删、不能改名替换
+    const hold = `$h = @('${env}','${file}') | ForEach-Object { [IO.File]::Open($_, 'Open', 'Read', 'ReadWrite') }; 'ready'; [Console]::In.ReadLine() | Out-Null`;
+    const editor = Bun.spawn(["powershell.exe", "-NoProfile", "-Command", hold], { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+    try {
+      const { value } = await editor.stdout.getReader().read();
+      expect(new TextDecoder().decode(value)).toContain("ready");
+      await expect(rename(env, `${env}.moved`)).rejects.toThrow();
+      await updateEnvFile(env, { LONG: undefined, B: "2" }, {});
+      expect(await readFile(env, "utf8")).toBe("A=1\nB=2\n");
+      await updateWebEnvFile(env, { B: undefined }, {});
+      expect(await readFile(env, "utf8")).toBe("A=1\n");
+      await updateSavedServices(file, (all) => void all.pop());
+      expect(parseSavedServices(await readFile(file, "utf8"))).toEqual([service(1)]);
+      expect((await readdir(home)).sort()).toEqual([".env", "models.json"]);
+    } finally {
+      editor.kill();
+      await editor.exited;
+    }
+  });
+
+  test(".env that cannot be read is not rewritten without its other lines", async () => {
+    const home = await temp();
+    // 读一个目录：不是"文件不存在"的读取错误
+    const file = path.join(home, ".env");
+    await mkdir(file);
+    await expect(updateEnvFile(file, { JADE_EFFORT: "high" }, {})).rejects.toThrow();
+    await expect(updateWebEnvFile(file, { TAVILY_API_KEY: "k" }, {})).rejects.toThrow();
   });
 });
