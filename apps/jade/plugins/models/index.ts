@@ -1,11 +1,10 @@
-// jade/models：按 $JADE_HOME/.env 和环境变量选模型服务（和旧 jade 的变量相同），外面包一层重试和限速。
+// jade/models：按 $JADE_HOME/models.json 里当前的模型和环境变量选模型服务（变量和旧 jade 的相同），外面包一层重试和限速。
 // provider@1 给核心建会话用；models@1 给其他插件（压缩、子 Agent、提示词）调用模型、查看当前配置。
 //
-// 每个会话用自己的模型：建会话时取 .env 里当时的模型（子会话取父会话的），记进会话日志（derived），恢复时照旧用它。
-// 在会话里换模型（/model、桌面版的选择器）只换这个会话的，同时成为新会话的默认（写进 .env）；别的会话、正在跑的不受影响。
+// 每个会话用自己的模型：建会话时取当时的当前模型（子会话取父会话的），记进会话日志（derived），恢复时照旧用它。
+// 在会话里换模型（/model、桌面版的选择器）只换这个会话的，同时成为新会话的默认（当前的模型）；别的会话、正在跑的不受影响。
 // provider@1 给核心的是一个转发的壳（设计第 10 节）：请求上带着会话用的模型，壳按它找 provider。
 
-import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Block, ModelRequest, Provider } from "uncarved";
 import { definePlugin, type Notice, type UI, type Updater } from "@uncarved/jade-api";
@@ -14,10 +13,11 @@ import type { Models } from "./types.ts";
 import { contextWindow } from "./context.ts";
 import { envWithFile, hasProvider, parseTokens } from "./config.ts";
 import type { Codec } from "./images.ts";
-import { groupOf, publicId, type ModelRef } from "./ref.ts";
+import { GENERAL, importEnvFile } from "./import.ts";
+import { groupOf, publicId, serviceId, type ModelRef } from "./ref.ts";
 import { isBuiltinKind, KEY_KEY, listModels, MODEL_KEY, providerFromEnv, providerInfo, providerKind, RateGate, pdfFromEnv, rpmFromEnv, effortIsSet, videoFromEnv, visionFromEnv, withEffort, withRetry, type RetriedResponse, type RetryingProvider, type RetryOptions, withSessionHeader } from "./provider.ts";
 import { priceAt } from "./price.ts";
-import { MODEL_SETTINGS, parseSavedServices, readSavedServices, type Env, type SavedService } from "./saved.ts";
+import { currentEnv, MODEL_SETTINGS, SavedStore, type Env, type SavedService } from "./saved.ts";
 
 /** 进程级的配置交给会话里的提示用：有没有配好模型、有没有 /model、.env 在哪；warm 提前建好 provider */
 let setup:
@@ -66,6 +66,8 @@ const isRef = (v: unknown): v is ModelRef => {
   const r = v as Partial<ModelRef> | undefined;
   return typeof r?.service === "string" && typeof r.group === "string" && typeof r.model === "string";
 };
+/** 只要 GENERAL 里的那几个变量 */
+const pickGeneral = (env: Env): Env => Object.fromEntries(Object.keys(GENERAL).flatMap((k) => (env[k] === undefined ? [] : [[k, env[k]]])));
 type RetryInfo = Parameters<NonNullable<RetryOptions["onRetry"]>>[0];
 /** 重试前在会话里怎么显示：会话 id → 显示这一次重试。找不到会话的（子会话、-p）直接 notify */
 const retryShows = new Map<string, (info: RetryInfo) => void>();
@@ -96,8 +98,41 @@ export default definePlugin({
   async process(ctx) {
     const envFile = path.join(ctx.home, ".env");
     const modelsFile = path.join(ctx.home, "models.json");
-    // 当前的模型配置。改配置时整份换掉（updateEnvFile 改的是这一份，apply 再从文件读一遍）
-    let env = await envWithFile(envFile);
+    const store = new SavedStore(modelsFile, ctx.secrets, () => notify());
+    let moved: Env = {};
+    try {
+      moved = await importEnvFile(envFile, path.join(ctx.home, "config.json"), store);
+    } catch (e) {
+      ctx.report(`could not move the model settings to models.json and .credentials.json, they stay where they are: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    /** shell 里设的优先 */
+    const withShell = (base: Env): Env => ({ ...base, ...Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== undefined)) });
+    /** 不跟着模型走的设置（config.json 的 "jade/models"），以变量的样子；写成 true、false 的是 on、off */
+    const general: Env = withShell({
+      ...moved,
+      ...Object.fromEntries(
+        Object.entries(GENERAL).flatMap(([k, name]) => {
+          const v = ctx.config[name];
+          return v === undefined || v === null ? [] : [[k, typeof v === "boolean" ? (v ? "on" : "off") : String(v)]];
+        }),
+      ),
+    });
+    /** 启动时的模型配置：models.json 里当前的模型；还没有时是 .env 里没能导入的（例如密钥在 shell 里） */
+    const initialEnv = async (): Promise<Env> => {
+      const services = await store.read();
+      const current = currentEnv(services);
+      if (!current) return envWithFile(envFile);
+      const next = withShell(current);
+      // shell 换掉了模型，而且那个模型保存过：用它自己的设置
+      const model = providerInfo(next).model;
+      if (serviceId(next) === serviceId(current) && model === providerInfo(current).model) return next;
+      const m = services.find((s) => serviceId(s.env) === serviceId(next))?.models.find((x) => x.name === model);
+      if (!m) return next;
+      for (const k of MODEL_SETTINGS) delete current[k];
+      return withShell({ ...current, ...m.settings });
+    };
+    // 当前的模型配置。改配置时整份换掉
+    let env = await initialEnv();
     hinted = false;
     /** 会话 id → 它用的模型 */
     const bindings = new Map<string, Binding>();
@@ -133,7 +168,7 @@ export default definePlugin({
       return (async () => {
         // 学到新的上限不提示：它会一降再降，每次一条；真要等的时候状态栏有倒计时
         const gate = new RateGate({ rpm: rpmFromEnv(snapshot) });
-        return withRetry(await providerFromEnv(snapshot, { "user-agent": userAgent() }), {
+        return withRetry(await providerFromEnv({ ...pickGeneral(general), ...snapshot }, { "user-agent": userAgent() }), {
           gate,
           onWait: ({ delayMs, request }) => countdowns.get(sessionOf(request) ?? "")?.(delayMs, "rate limited, sending in"),
           // 不属于哪个会话的（后台的请求）不提示：最后还是失败时发起它的插件会说
@@ -148,7 +183,7 @@ export default definePlugin({
       if (made) return made;
       const p = build(env);
       made = p;
-      // 创建失败时下次重试（例如密钥刚写进 .env）
+      // 创建失败时下次重试（例如密钥刚填上）
       p.catch(() => {
         if (made === p) made = undefined;
       });
@@ -168,7 +203,7 @@ export default definePlugin({
       return p;
     };
     /**
-     * 名字是 name 的模型用哪份配置：保存过的优先；"current" 是 .env 里的当前模型本身；
+     * 名字是 name 的模型用哪份配置：保存过的优先；"current" 是 当前的模型本身；
      * 都不是时为 undefined（没配模型，或当前服务不是内置的那几种）
      */
     const resolve = (name: string, services: SavedService[]): Env | "current" | undefined => {
@@ -179,7 +214,7 @@ export default definePlugin({
         return { ...s.env, ...m.settings, JADE_PROVIDER: kind, [MODEL_KEY[kind]]: m.name };
       }
       if (!hasProvider(env)) return undefined;
-      // 只写在 .env 里、没保存过的当前模型
+      // 没保存过的当前模型（例如只在 shell 里设了）
       if (providerInfo(env).model === name) return "current";
       // 当前服务上的另一个模型（没保存过）：用这个服务的地址和密钥，不带当前模型自己的设置，用服务的默认值
       const kind = providerKind(env);
@@ -189,25 +224,15 @@ export default definePlugin({
       return snapshot;
     };
     const saved = async (name: string): Promise<RetryingProvider> => {
-      const found = resolve(name, await readSavedServices(modelsFile));
+      const found = resolve(name, await store.read());
       if (found === "current") return provider();
       if (found) return cachedBuild(found);
       if (!hasProvider(env)) throw notConfigured();
       throw new Error(`model ${JSON.stringify(name)} is not one of the models saved by /model (${modelsFile})`);
     };
 
-    // models.json 里填的单价：jade/cost 每个回复都要查，是同步的，按文件的修改时间缓存（别的会话、手改文件也看得到）
-    let priced: { mtime: number; services: SavedService[] } | undefined;
-    const savedNow = (): SavedService[] => {
-      let mtime: number;
-      try {
-        mtime = statSync(modelsFile).mtimeMs;
-      } catch {
-        return [];
-      }
-      if (priced?.mtime !== mtime) priced = { mtime, services: parseSavedServices(readFileSync(modelsFile, "utf8")) };
-      return priced.services;
-    };
+    // 同步的：jade/cost 每个回复都要查单价
+    const savedNow = () => store.now();
     const price: NonNullable<Models["price"]> = (name, at) => {
       const services = savedNow();
       // 当前服务上的同名模型优先（不同服务上同一个模型可以不同价）
@@ -216,7 +241,7 @@ export default definePlugin({
       return m?.price ? priceAt(m.price, at) : undefined;
     };
 
-    /** .env 里的当前模型（新会话用的默认）；没配模型或者不是内置的服务时 undefined */
+    /** 当前的模型（新会话用的默认）；没配模型或者不是内置的服务时 undefined */
     const defaultRef = (): ModelRef | undefined => {
       if (!hasProvider(env) || !isBuiltinKind(providerKind(env))) return undefined;
       const service = publicId(env);
@@ -245,7 +270,7 @@ export default definePlugin({
       notify();
     };
     /**
-     * ref 这个模型用哪份配置："current" 是 .env 里的当前模型；否则是保存过的（按服务 id 找，找不到时按服务的名字，例如换了密钥）。
+     * ref 这个模型用哪份配置："current" 是 当前的模型；否则是保存过的（按服务 id 找，找不到时按服务的名字，例如换了密钥）。
      * 都找不到时 undefined（服务或模型删掉了）
      */
     const envOfRef = (ref: ModelRef): Env | "current" | undefined => {
@@ -257,8 +282,9 @@ export default definePlugin({
       if (!s || !m || !kind || !isBuiltinKind(kind)) return undefined;
       return { ...s.env, ...m.settings, JADE_PROVIDER: kind, [MODEL_KEY[kind]]: m.name };
     };
-    /** 发给 ref 这个模型（没有时是 .env 里的当前模型） */
+    /** 发给 ref 这个模型（没有时是 当前的模型） */
     const send = async (request: ModelRequest, ref: ModelRef | undefined, options: Parameters<RetryingProvider["complete"]>[1]) => {
+      await store.ready();
       const found = ref ? envOfRef(ref) : "current";
       if (!found) throw new Error(`this session uses ${ref!.model} (${ref!.group}), which is no longer saved in ${modelsFile}; choose another model for this session with /model`);
       const p = found === "current" ? await provider() : await cachedBuild(found);
@@ -363,7 +389,7 @@ export default definePlugin({
       return found === "current" ? describe(env) : found ? describe(found) : undefined;
     };
     const savedNames = async () => {
-      const names = (await readSavedServices(modelsFile)).flatMap((s) => (isBuiltinKind(providerKind(s.env)) ? s.models.map((m) => m.name) : []));
+      const names = (await store.read()).flatMap((s) => (isBuiltinKind(providerKind(s.env)) ? s.models.map((m) => m.name) : []));
       return [...new Set(names)];
     };
 
@@ -404,12 +430,12 @@ export default definePlugin({
       async choose(group, name, session) {
         if (session !== undefined && !bindings.has(session)) throw new Error(`no open session ${session}`);
         await (await quiet()).choose(group, name);
-        // 换成了 .env 里的当前模型（选的本来就是它时什么都没改）：给了会话时这个会话也改用它
+        // 换成了 当前的模型（选的本来就是它时什么都没改）：给了会话时这个会话也改用它
         if (session !== undefined) pickFor(session, defaultRef());
       },
       async setEffort(group, name, effort) {
         await (await quiet()).setEffort(group, name, effort ?? undefined);
-        // 改的可能是某个会话正在用、但不是 .env 里当前的模型：前端要重新取
+        // 改的可能是某个会话正在用、但不是 当前的模型：前端要重新取
         notify();
       },
       services: async () => (await quiet()).services(),
@@ -426,9 +452,9 @@ export default definePlugin({
       },
     }) satisfies Models);
 
-    /** /model 写完配置之后：重新读 .env、换掉 provider；配置不完整时抛出，旧的配置和 provider 继续用 */
-    const apply = async () => {
-      const next = await envWithFile(envFile);
+    /** /model 改了配置：换掉 provider；配置不完整时抛出，旧的配置和 provider 继续用 */
+    const apply = async (config: Env) => {
+      const next = withShell(config);
       const before = { env, provider: made };
       env = next;
       made = undefined;
@@ -446,8 +472,7 @@ export default definePlugin({
     const quiet = async () => {
       const { configurator } = await import("./configure.ts");
       return configurator({
-        envFile,
-        modelsFile,
+        store,
         env: () => env,
         apply,
         report: () => {},
@@ -467,14 +492,13 @@ export default definePlugin({
       async run(args, c) {
         const { configurator } = await import("./configure.ts");
         const configure = configurator({
-          envFile,
-          modelsFile,
+          store,
           env: () => env,
           apply,
           report: (text) => c.print(text),
           ui: c.ui,
           signal: c.signal,
-          // 选定的模型给打这条命令的会话用（.env 已经换成了它，新会话也用它）
+          // 选定的模型给打这条命令的会话用（当前的模型已经换成了它，新会话也用它）
           onUse: () => pickFor(c.sessions.current?.id, defaultRef()),
           // 菜单里标的是这个会话用的模型
           current: () => {

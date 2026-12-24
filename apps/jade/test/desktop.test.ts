@@ -610,11 +610,11 @@ describe("jade --desktop", () => {
     expect(await callSettings("set", ["jade/suggest", "enabled", "yes"])).toMatchObject({ error: { code: 1007, message: "unknown setting enabled" } });
     expect(JSON.parse(await readFile(path.join(d.home, "state", "suggest.json"), "utf8"))).toMatchObject({ enabled: true });
     expect(await callSettings("set", ["test/fake-model", "x", true])).toMatchObject({ error: { code: -32601 } });
-    // 搜索服务的密钥：不给出，只说存着；写进 .env
+    // 搜索服务的密钥：不给出，只说存着；写进 .credentials.json
     expect((await callSettings("set", ["jade/web", "tavily", "tvly-123"])).result).toMatchObject({ message: "Web search is on with Tavily." });
     const web = (await list()).find((p) => p.id === "jade/web")!.settings!.fields.find((f) => f.key === "tavily");
     expect(web).toMatchObject({ kind: "text", value: "", secret: true, saved: true });
-    expect(await readFile(path.join(d.home, ".env"), "utf8")).toContain("TAVILY_API_KEY=tvly-123");
+    expect(await readFile(path.join(d.home, ".credentials.json"), "utf8")).toContain("tvly-123");
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

@@ -1,30 +1,28 @@
 // /model：选服务、填地址和密钥、选模型、改输出上限、思考力度、上下文窗口、限速、能不能看图和单价。
-// 配置写进 $JADE_HOME/.env；用过的服务和模型记在 $JADE_HOME/models.json 里（saved.ts），可以直接切回去。
+// 用过的服务和模型、当前的是哪一个都记在 $JADE_HOME/models.json 里（saved.ts），可以直接切回去；密钥在 .credentials.json。
 //
 // 主菜单按服务分组列出全部模型，回车就切换；设置、单价、服务的名字、删除在 "Manage models…" 里。
 // 新加的模型一律从默认设置开始，不沿用当前模型的。
 //
 // 从旧 jade 的 ui/configure.ts 移植。省掉了旧 jade 的"插件提供的模型服务"（新的 jade 还没有这种服务）。
 
-import { rm } from "node:fs/promises";
 import { hasProvider, parseTokens } from "./config.ts";
 import { contextWindow } from "./context.ts";
 import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, parseRulePrices, parseWhen, priceSummary, readPrice, symbol, type Currency, type ModelPrice, type PriceRule } from "./price.ts";
 import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, videoFromEnv, providerKind, rpmFromEnv, thinkingFromEnv, toolImagesFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
 import { describeService, groupOf, publicId, serviceId, type ModelRef } from "./ref.ts";
-import { MODEL_SETTINGS, readSavedServices, readText, updateEnvFile, updateSavedServices, writeAtomic, type Env, type SavedModel, type SavedService } from "./saved.ts";
+import { MODEL_SETTINGS, MODEL_VARS, pick, rememberModel, serviceKeys, type Env, type SavedModel, type SavedService, type SavedStore } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
 import type { FetchedModel, ModelGroup, ModelService, ModelServiceEdit } from "./types.ts";
 
 export { groupOf, publicId, type ModelRef };
 
 export interface ConfigureOptions {
-  envFile: string;
-  modelsFile: string;
-  /** 当前的模型配置；updateEnvFile 会改它，apply 之后要用新的那个 */
+  store: SavedStore;
+  /** 当前的模型配置（shell 里设的变量优先）；apply 之后要用新的那个 */
   env(): Env;
-  /** 按新的环境变量换上 provider；配置不完整时抛出 */
-  apply(): Promise<void>;
+  /** 按 next 换上 provider（shell 里设的变量优先）；配置不完整时抛出，旧的继续用。不保存 */
+  apply(next: Env): Promise<void>;
   /** 在对话里显示一段文字 */
   report(text: string): void;
   ui: UI;
@@ -32,9 +30,9 @@ export interface ConfigureOptions {
   signal: AbortSignal;
   /** 测试用：列模型时的 fetch */
   fetch?: typeof fetch;
-  /** /model 里用户选定了一个模型来用（换成了它，或者选的就是 .env 里的当前模型）之后调用：会话改用 .env 里现在的模型 */
+  /** /model 里用户选定了一个模型来用（换成了它，或者选的就是当前的模型）之后调用：会话改用现在的当前模型 */
   onUse?(): void;
-  /** 菜单里标成"现在用着"的模型：打 /model 的那个会话用的。不给时是 .env 里的当前模型 */
+  /** 菜单里标成"现在用着"的模型：打 /model 的那个会话用的。不给时是 当前的模型 */
   current?(): ModelRef | undefined;
 }
 
@@ -43,7 +41,7 @@ export interface Configure {
   provider(): Promise<boolean>;
   /** /model [name] */
   model(arg: string | undefined): Promise<void>;
-  /** models@1 的 catalog、choose、setEffort：不问人，出错时抛出。catalog 的 current 不给时是 .env 里的当前模型 */
+  /** models@1 的 catalog、choose、setEffort：不问人，出错时抛出。catalog 的 current 不给时是 当前的模型 */
   catalog(current?: ModelRef): Promise<ModelGroup[]>;
   choose(group: string, name: string): Promise<void>;
   setEffort(group: string, name: string, effort: string | undefined): Promise<void>;
@@ -156,15 +154,6 @@ function imagesInMessage(env: Env): boolean {
   }
 }
 
-/** 一个服务包含的变量（不含模型名） */
-const serviceKeys = (kind: ProviderKind) => ["JADE_PROVIDER", URL_KEY[kind], KEY_KEY[kind]];
-
-const pick = (env: Env, keys: string[]) => {
-  const out: Record<string, string> = {};
-  for (const k of keys) if (env[k] !== undefined) out[k] = env[k]!;
-  return out;
-};
-
 /** keys 里明确清掉（设成默认）的那些：空字符串表示"不设"，写进 models.json 时删掉；env 里没提到的不算 */
 const blank = (env: Env, keys: string[]) => {
   const out: Record<string, string> = {};
@@ -180,12 +169,12 @@ const sortedServices = (services: SavedService[]) => [...services].sort((a, b) =
 interface Entry {
   service: SavedService;
   model: SavedModel;
-  /** .env 里的当前模型：设置读写 .env，不能删 */
+  /** 当前的模型：不能删 */
   current: boolean;
 }
 
 /**
- * 列表里哪一项标成"现在用着"：给了 ref（某个会话用的模型）时是它（按服务 id 找，找不到按服务的名字），否则是 .env 里的当前模型
+ * 列表里哪一项标成"现在用着"：给了 ref（某个会话用的模型）时是它（按服务 id 找，找不到按服务的名字），否则是 当前的模型
  */
 function markedBy(list: Entry[], ref: ModelRef | undefined): (e: Entry) => boolean {
   if (!ref) return (e) => e.current;
@@ -227,7 +216,8 @@ function settingsSummary(settings: Env, kind: string, window: number): string {
 }
 
 export function configurator(opts: ConfigureOptions): Configure {
-  const { ui, envFile, modelsFile } = opts;
+  const { ui, store } = opts;
+  const modelsFile = store.file;
   /** 最后说的一句：catalog 之外的几个方法失败时拿它当错误（useSaved、applyConfig 失败时都先说过原因） */
   let lastReport: string | undefined;
   const report = (text: string) => {
@@ -236,7 +226,7 @@ export function configurator(opts: ConfigureOptions): Configure {
   };
 
   /** 保存过的、有效的服务，最近用过的在前 */
-  const savedServices = async () => (await readSavedServices(modelsFile)).filter((s) => serviceId(s.env) !== undefined);
+  const savedServices = async () => (await store.read()).filter((s) => serviceId(s.env) !== undefined);
 
   /** 输入的 token 数：空表示不设；写错时报告并返回 false */
   const tokensInput = (name: string, text: string): boolean => {
@@ -250,56 +240,40 @@ export function configurator(opts: ConfigureOptions): Configure {
     }
   };
 
-  /**
-   * 把当前的服务和模型记下来，都放到最前面。
-   * replacing：换了密钥的那个服务原来的 id，它下面的模型归到新的密钥下
-   */
-  async function remember(replacing?: string) {
+  /** 把正在用的服务和模型记下来（例如只在 shell 里设了的）；不改哪个是当前的模型 */
+  async function remember() {
     const env = opts.env();
-    if (!hasProvider(env)) return;
-    const id = serviceId(env);
-    const model = providerInfo(env).model;
-    const kind = providerKind(env);
-    if (!id || !model || !isBuiltinKind(kind)) return;
-    await updateSavedServices(modelsFile, (all) => {
-      // 写回时保留现在认不出的服务，不然它和它的密钥就丢了
-      const old = all.filter((s) => {
-        const sid = serviceId(s.env);
-        return sid !== undefined && (sid === id || (replacing !== undefined && sid === replacing));
-      });
-      const models = old.flatMap((s) => s.models).filter((m, i, list) => m.name !== model && list.findIndex((x) => x.name === m.name) === i);
-      // 单价和服务的名字不在 .env 里：从原来那份带过来
-      const price = old.flatMap((s) => s.models).find((m) => m.name === model)?.price;
-      const name = old.find((s) => s.name)?.name;
-      const service: SavedService = {
-        ...(name ? { name } : {}),
-        env: { ...pick(env, serviceKeys(kind)), JADE_PROVIDER: kind },
-        models: [{ name: model, settings: pick(env, MODEL_SETTINGS), ...(price ? { price } : {}) }, ...models],
-      };
-      all.splice(0, all.length, service, ...all.filter((s) => !old.includes(s)));
-    });
+    if (hasProvider(env)) await store.update((all) => rememberModel(all, env));
   }
 
-  /** 保存配置并换上新的 provider；失败时报告原因，旧的配置和 provider 继续用 */
+  /** 换上新的 provider 并保存配置；配置不完整时报告原因，旧的配置和 provider 继续用。replacing 见 rememberModel */
   async function applyConfig(updates: Env, replacing?: string): Promise<boolean> {
-    const before = await readText(envFile);
-    // 传一份拷贝：apply 成功之前插件用的还是旧的那份（失败时状态栏显示的就是实际在用的）
-    await updateEnvFile(envFile, updates, { ...opts.env() });
+    // updates 里有模型名：换模型，这时它是完整的一份；否则是改正在用的模型的设置
+    const switching = Object.values(MODEL_KEY).some((k) => updates[k] !== undefined);
+    const next: Env = { ...opts.env() };
+    if (switching) for (const k of MODEL_VARS) delete next[k];
+    for (const [k, v] of Object.entries(updates)) {
+      if (v === undefined) delete next[k];
+      else next[k] = v;
+    }
     try {
-      await opts.apply();
+      await opts.apply(next);
     } catch (err) {
-      // 放回原来的 .env：不然这次会话还用旧的，下次启动却读到这份用不了的配置
-      await (before === undefined ? rm(envFile, { force: true }) : writeAtomic(envFile, before)).catch(() => {});
       report(`Not saved: the configuration is incomplete: ${errorText(err)}`);
       return false;
     }
     const info = providerInfo(opts.env());
-    await remember(replacing).catch((err) => report(`Could not save the model list to ${modelsFile}: ${errorText(err)}`));
-    report(`Model: ${info.model} (${info.kind}${info.baseURL ? `, ${info.baseURL}` : ""}). Saved to ${envFile}.`);
+    const text = `Model: ${info.model} (${info.kind}${info.baseURL ? `, ${info.baseURL}` : ""}).`;
+    try {
+      await store.update((all) => rememberModel(all, next, { use: switching ? true : "if-none", ...(replacing !== undefined ? { replacing } : {}) }));
+      report(`${text} Saved to ${modelsFile}.`);
+    } catch (err) {
+      report(`${text} Could not save it to ${modelsFile}: ${errorText(err)}`);
+    }
     return true;
   }
 
-  /** 换成保存过的服务 s 上的模型 m：服务的变量和模型的设置写进 .env，模型没设的设置删掉 */
+  /** 换成保存过的服务 s 上的模型 m：服务的变量和模型的设置整份换掉 */
   function useSaved(s: SavedService, m: SavedModel, replacing?: string): Promise<boolean> {
     const kind = providerKind(s.env);
     if (!isBuiltinKind(kind)) {
@@ -338,7 +312,7 @@ export function configurator(opts: ConfigureOptions): Configure {
     const env = opts.env();
     const kind = providerKind(env);
     if (!isBuiltinKind(kind)) {
-      report(`JADE_PROVIDER must be one of ${PROVIDERS.map((p) => p.kind).join(", ")}; set the model in ${envFile}.`);
+      report(`JADE_PROVIDER must be one of ${PROVIDERS.map((p) => p.kind).join(", ")}; choose a service with /model.`);
       return false;
     }
     const id = serviceId(env);
@@ -656,7 +630,7 @@ export function configurator(opts: ConfigureOptions): Configure {
    */
   async function editSaved(service: SavedService, fn: (s: SavedService) => SavedService): Promise<boolean> {
     const id = serviceId(service.env);
-    const found = await updateSavedServices(modelsFile, (all) => {
+    const found = await store.update((all) => {
       const i = id === undefined ? -1 : all.findIndex((s) => serviceId(s.env) === id);
       if (i !== -1) all[i] = fn(all[i]!);
       return i !== -1;
@@ -673,7 +647,7 @@ export function configurator(opts: ConfigureOptions): Configure {
       return { ...s, models: i === -1 ? [next, ...s.models] : [...s.models.slice(0, i), next, ...s.models.slice(i + 1)] };
     });
 
-  /** 把模型的设置写进 models.json 里那一个模型；.env 不变（当前用的还是原来的模型）。改回默认值的设置从 settings 里删掉 */
+  /** 把模型的设置写进 models.json 里那一个模型；当前用的还是原来的模型。改回默认值的设置从 settings 里删掉 */
   async function writeSavedModel(service: SavedService, model: SavedModel, settings: Env): Promise<boolean> {
     const ok = await editSavedModel(service, model, (m) => {
       const merged: Env = { ...m.settings, ...pick(settings, MODEL_SETTINGS), ...blank(settings, MODEL_SETTINGS) };
@@ -693,7 +667,7 @@ export function configurator(opts: ConfigureOptions): Configure {
   /** 保存过的模型在 models.json 里现在的样子；找不到时用 fallback 那份 */
   async function savedModel(service: SavedService, fallback: SavedModel): Promise<SavedModel> {
     const id = serviceId(service.env);
-    const mine = id === undefined ? undefined : (await readSavedServices(modelsFile)).find((s) => serviceId(s.env) === id);
+    const mine = id === undefined ? undefined : (await store.read()).find((s) => serviceId(s.env) === id);
     return mine?.models.find((m) => m.name === fallback.name) ?? fallback;
   }
 
@@ -832,7 +806,7 @@ export function configurator(opts: ConfigureOptions): Configure {
   async function forgetModel(service: SavedService, model: SavedModel): Promise<void> {
     const id = serviceId(service.env);
     if (!id) return;
-    await updateSavedServices(modelsFile, (all) => {
+    await store.update((all) => {
       const rest = all
         .map((s) => (serviceId(s.env) === id ? { ...s, models: s.models.filter((m) => m.name !== model.name) } : s))
         .filter((s) => s.models.length > 0);
@@ -857,7 +831,7 @@ export function configurator(opts: ConfigureOptions): Configure {
     return { label: e.model.name, value, hint: parts.filter(Boolean).join(" · "), group: groupOf(e.service), ...(marked ? { current: true } : {}) };
   }
 
-  /** 全部模型（当前的那个的设置以 .env 为准） */
+  /** 全部模型（当前的那个的设置以正在用的配置为准） */
   async function entries(): Promise<Entry[]> {
     const env = opts.env();
     const kind = providerKind(env);
@@ -871,7 +845,7 @@ export function configurator(opts: ConfigureOptions): Configure {
 
   /** 模型 e 的设置菜单读写哪里 */
   function settingsTarget(e: Entry): SettingsTarget {
-    // 当前的模型改 .env 就好——applyConfig 里的 remember 会把改完的 .env 写回 models.json；
+    // 当前的模型经 applyConfig 改，provider 也跟着换；
     // 其他保存过的模型只改 models.json 里的那一个。单价都只在 models.json 里
     const saved = serviceId(e.service.env) !== undefined && e.service.models.length > 0;
     return {
@@ -947,7 +921,7 @@ export function configurator(opts: ConfigureOptions): Configure {
       if (await configureProvider()) opts.onUse?.();
       return;
     }
-    // 之前只有 .env 时配置的模型也记下来，之后换了不会丢
+    // 只在 shell 里设的模型也记下来，之后换了不会丢
     await remember().catch(() => {});
     if (arg) {
       // 保存过的模型按名字切换（当前服务的优先），否则换当前服务的模型
@@ -976,7 +950,7 @@ export function configurator(opts: ConfigureOptions): Configure {
       if (action === undefined) return; // Esc：整个 /model 结束
       if (action.startsWith("model:")) {
         const e = list[Number(action.slice(6))];
-        // 选的就是 .env 里的当前模型时不用改配置，但这个会话可能用着别的，也换过来
+        // 选的就是 当前的模型时不用改配置，但这个会话可能用着别的，也换过来
         if (e && (e.current || (await useSaved(e.service, e.model)))) opts.onUse?.();
         return;
       }
@@ -1022,7 +996,7 @@ export function configurator(opts: ConfigureOptions): Configure {
   async function choose(group: string, name: string): Promise<void> {
     const e = await entryOf(group, name);
     if (e.current) return;
-    // 同 /model：只写在 .env 里的当前模型先记下，不然换掉之后还在用它的会话就找不到它了
+    // 同 /model：只在 shell 里设的当前模型先记下，不然换掉之后还在用它的会话就找不到它了
     await remember().catch(() => {});
     lastReport = undefined;
     if (!(await useSaved(e.service, e.model))) throw failing(`could not switch to ${name}`);
@@ -1042,7 +1016,7 @@ export function configurator(opts: ConfigureOptions): Configure {
 
   /** 给外面的服务 id：类型、地址、密钥的哈希，不让密钥出去 */
   async function services(): Promise<ModelService[]> {
-    // 正在用的模型还没记下（例如只写了 .env）：先记下，它的服务才在列表里
+    // 正在用的模型还没记下（例如只在 shell 里设了）：先记下，它的服务才在列表里
     await remember().catch(() => {});
     const env = opts.env();
     const currentId = hasProvider(env) ? serviceId(env) : undefined;
@@ -1130,7 +1104,7 @@ export function configurator(opts: ConfigureOptions): Configure {
     if (edit.id !== undefined && typeof edit.id !== "string") throw new Error("id must be a string");
     if (edit.name !== undefined && typeof edit.name !== "string") throw new Error("name must be a string");
     if (!Array.isArray(edit.models)) throw new Error("models must be an array");
-    const { old, models, next } = await updateSavedServices(modelsFile, (all) => {
+    const { old, models, next } = await store.update((all) => {
       const old = edit.id === undefined ? undefined : all.find((s) => serviceId(s.env) !== undefined && publicId(s.env) === edit.id);
       if (edit.id !== undefined && !old) throw new Error("this service is no longer saved; open the list again");
       const env = editEnv(edit, old);
@@ -1160,7 +1134,7 @@ export function configurator(opts: ConfigureOptions): Configure {
         return { name, settings, ...(price ? { price } : {}) };
       });
       const name = edit.name?.trim();
-      const next: SavedService = { ...(name ? { name } : {}), env, models };
+      const next: SavedService = { ...(name ? { name } : {}), ...(old?.current ? { current: old.current } : {}), env, models };
       const clash = all.find((s) => s !== old && serviceId(s.env) === serviceId(env));
       if (clash) throw new Error(`the same service (protocol, address and key) is already saved as ${groupOf(clash)}`);
       const i = old ? all.indexOf(old) : -1;
@@ -1168,7 +1142,7 @@ export function configurator(opts: ConfigureOptions): Configure {
       else all[i] = next;
       return { old, models, next };
     });
-    // 改的是正在用的服务：.env 跟着改，模型还在就接着用它；还没配置模型时用这个服务
+    // 改的是正在用的服务：当前的配置跟着改，模型还在就接着用它；还没配置模型时用这个服务
     const current = opts.env();
     const wasCurrent = old !== undefined && hasProvider(current) && serviceId(old.env) === serviceId(current);
     if (wasCurrent || !hasProvider(current)) {
@@ -1184,7 +1158,7 @@ export function configurator(opts: ConfigureOptions): Configure {
     const env = opts.env();
     if (hasProvider(env) && serviceId(s.env) === serviceId(env)) throw new Error(`${groupOf(s)} is in use; switch to a model of another service first`);
     const sid = serviceId(s.env);
-    await updateSavedServices(modelsFile, (all) => void all.splice(0, all.length, ...all.filter((x) => serviceId(x.env) !== sid)));
+    await store.update((all) => void all.splice(0, all.length, ...all.filter((x) => serviceId(x.env) !== sid)));
   }
 
   /** 服务的模型列表，带上服务在列表里写了的上下文窗口和输出上限 */

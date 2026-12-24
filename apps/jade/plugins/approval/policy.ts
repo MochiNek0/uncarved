@@ -53,7 +53,7 @@ export interface PolicyOptions {
   writeRoots?: string[];
   /** 执行 shell 命令的工具把命令放在输入的哪个字段（工具的 meta.shell，例如 bash 的 command）；别的工具返回 undefined */
   shell(tool: string): string | undefined;
-  /** auto 模式下读工作目录之外时也要审查的目录（例如 $JADE_HOME：里面有 .env 和会话日志） */
+  /** auto 模式下读工作目录之外时也要审查的目录（例如 $JADE_HOME：里面有密钥和会话日志） */
   secretRoots?: readonly string[];
   /** 用户的主目录，默认 os.homedir()；测试用 */
   homeDir?: string;

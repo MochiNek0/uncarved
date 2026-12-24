@@ -129,7 +129,7 @@ export interface Models {
     pdf?: boolean;
     /** 模型能不能直接看视频（JADE_VIDEO，只对 OpenAI 兼容服务有效；不设时不能）。不能看时工具在本地抽帧 */
     video?: boolean;
-    /** 每次回复的输出上限（JADE_MAX_TOKENS，含 .env 里的）；不设或写错时没有，用服务的默认值 */
+    /** 每次回复的输出上限（JADE_MAX_TOKENS）；不设或写错时没有，用服务的默认值 */
     maxTokens?: number;
     /** 设了的思考力度（JADE_EFFORT）；没设时没有 */
     effort?: string;
@@ -193,7 +193,7 @@ export interface Models {
   /** 保存过的服务，按名字排；正在用的模型还没保存时先记下它 */
   services?(): Promise<ModelService[]>;
   /**
-   * 保存一个服务（新加或者改），返回它的 id。改的是正在用的服务时 .env 跟着改（模型删掉了就换成它的第一个）；
+   * 保存一个服务（新加或者改），返回它的 id。改的是正在用的服务时当前的模型跟着改（模型删掉了就换成它的第一个）；
    * 还没配置任何模型时换成它的第一个模型。内容不对时抛出，什么都不改
    */
   saveService?(edit: ModelServiceEdit): Promise<string>;

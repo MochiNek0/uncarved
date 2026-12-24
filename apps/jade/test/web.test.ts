@@ -370,7 +370,7 @@ describe("jade/web plugin", () => {
       const search = host.service<Commands>("commands@1")!.get("search")!.command;
       const c: CommandContext = { signal: new AbortController().signal, ui: scriptedUi(["tavily"], " tvly-secret "), sessions: host.sessions, print: () => {} };
       expect(shown(await search.run("", c))).toContain("Web search is on with tavily");
-      expect(await readFile(path.join(home, ".env"), "utf8")).toBe("TAVILY_API_KEY=tvly-secret\n");
+      expect(JSON.parse(await readFile(path.join(home, ".credentials.json"), "utf8"))).toEqual({ "jade/web": { TAVILY_API_KEY: "tvly-secret" } });
 
       // 当前会话立即用上，不用重开
       await turn(s, msg("again"));
@@ -380,7 +380,7 @@ describe("jade/web plugin", () => {
       // 去掉 key
       const off: CommandContext = { ...c, ui: scriptedUi(["tavily", "off"], undefined) };
       expect(shown(await search.run("", off))).toContain("Web search is off");
-      expect(await readFile(path.join(home, ".env"), "utf8")).toBe("\n");
+      expect(JSON.parse(await readFile(path.join(home, ".credentials.json"), "utf8"))).toEqual({});
       await turn(s, msg("once more"));
       expect(tools(2)).not.toContain("web_search");
       // 其他插件（例如正在移植的）的报告不管
@@ -398,7 +398,7 @@ describe("jade/web plugin", () => {
       const search = host.service<Commands>("commands@1")!.get("search")!.command;
       const c: CommandContext = { signal: new AbortController().signal, ui: scriptedUi(["tavily", "set"], "new"), sessions: host.sessions, print: () => {} };
       expect(shown(await search.run("", c))).toContain("TAVILY_API_KEY is set in your shell environment");
-      await expect(readFile(path.join(home, ".env"), "utf8")).rejects.toThrow();
+      await expect(readFile(path.join(home, ".credentials.json"), "utf8")).rejects.toThrow();
     } finally {
       if (before === undefined) delete process.env.TAVILY_API_KEY;
       else process.env.TAVILY_API_KEY = before;
@@ -407,11 +407,15 @@ describe("jade/web plugin", () => {
   });
 
   test("keys in $JADE_HOME/.env turn search on; a bad search order falls back to the default order", async () => {
-    const { host, requests } = await scripted([say("one")], { env: "EXA_API_KEY=e\n", config: { "jade/web": { search: "bing" } } });
+    const { home, host, requests } = await scripted([say("one")], { env: "EXA_API_KEY=e\nJADE_SEARCH=exa\nJADE_SEARCH_RESULTS=5\n", config: { "jade/web": { search: "bing" } } });
     try {
       const s = await host.sessions.open();
       await turn(s, msg("hi"));
       expect(requests[0]!.tools.map((t) => t.name)).toContain("web_search");
+      // .env 里的搬走了；config.json 里已经设了的不动
+      expect(JSON.parse(await readFile(path.join(home, ".credentials.json"), "utf8"))).toEqual({ "jade/web": { EXA_API_KEY: "e" } });
+      expect(JSON.parse(await readFile(path.join(home, "config.json"), "utf8"))).toMatchObject({ "jade/web": { search: "bing", results: "5" } });
+      await expect(readFile(path.join(home, ".env"))).rejects.toThrow();
     } finally {
       await host.close();
     }

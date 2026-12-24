@@ -1,11 +1,18 @@
 // 保存过的模型：$JADE_HOME/models.json。同一个服务（类型、地址、密钥都相同）只存一份，下面是在它上面用过的模型，
-// 每个模型带自己的设置（输出上限、思考力度、上下文窗口、openai-compat 的额外请求参数等）。.env 里始终是当前用的那一个，这里记着用过的全部，
-// /model 可以切回去。
+// 每个模型带自己的设置（输出上限、思考力度、上下文窗口、openai-compat 的额外请求参数等）。用过的全部记在这里，/model 可以切回去；
+// 当前的模型（新会话的默认）是写着 current 的那个服务上的那个模型。
+//
+// 密钥不在这个文件里：服务的 key 是它在 .credentials.json（ctx.secrets）里的名字，读出来时填进 env，写回时再拿出来。
+// 手写在 env 里的密钥也认，启动时、写这个文件时搬过去。
 
 import { randomBytes } from "node:crypto";
-import { mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
-import path from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import type { Secrets } from "@uncarved/jade-api";
+import { locked, readText, writeAtomic } from "./home-files.ts";
 import { readPrice, type ModelPrice } from "./price.ts";
+import { isBuiltinKind, KEY_KEY, MODEL_KEY, providerInfo, providerKind, URL_KEY, type ProviderKind } from "./provider.ts";
+import { serviceId } from "./ref.ts";
 
 export type Env = Record<string, string | undefined>;
 
@@ -23,8 +30,12 @@ export interface SavedModel {
 export interface SavedService {
   /** 用户给服务起的名字，/model 里按它分组；没有时显示地址的主机名 */
   name?: string;
+  /** 当前的模型在这个服务上时，它的名字；最多一个服务有 */
+  current?: string;
   /** 服务的变量：JADE_PROVIDER、地址、密钥等 */
   env: Record<string, string>;
+  /** 密钥在 ctx.secrets 里的名字：只在那里没有这个密钥时才留着，有时密钥已经填进 env */
+  key?: string;
   /** 最近用过的在前 */
   models: SavedModel[];
 }
@@ -32,22 +43,13 @@ export interface SavedService {
 const strings = (v: unknown): Record<string, string> =>
   typeof v === "object" && v !== null ? (Object.fromEntries(Object.entries(v).filter(([, x]) => typeof x === "string")) as Record<string, string>) : {};
 
-/** 只用来看：读不了或格式不对时返回空数组。要改它时用 updateSavedServices，不要把这里读到的写回去 */
-export async function readSavedServices(file: string): Promise<SavedService[]> {
-  try {
-    return parseSavedServices(await readFile(file, "utf8"));
-  } catch {
-    return [];
-  }
-}
-
-/** models.json 的内容；格式不对时返回空数组 */
+/** models.json 的内容，密钥还没填进去；格式不对时返回空数组 */
 export function parseSavedServices(text: string): SavedService[] {
   try {
     const data = JSON.parse(text) as { services?: unknown };
     if (!Array.isArray(data.services)) return [];
     return data.services.flatMap((raw: unknown) => {
-      const s = raw as { name?: unknown; env?: unknown; models?: unknown } | null;
+      const s = raw as { name?: unknown; current?: unknown; key?: unknown; env?: unknown; models?: unknown } | null;
       if (!s || !Array.isArray(s.models)) return [];
       // 以前额外请求参数存在服务上：分给它下面没有自己那份的模型
       const { OPENAI_COMPAT_EXTRA_BODY: extraBody, ...env } = strings(s.env);
@@ -59,27 +61,13 @@ export function parseSavedServices(text: string): SavedService[] {
         return typeof name === "string" && name ? [{ name, settings, ...(price ? { price } : {}) }] : [];
       });
       const label = typeof s.name === "string" && s.name.trim() ? { name: s.name.trim() } : {};
-      return models.length ? [{ ...label, env, models }] : [];
+      const current = typeof s.current === "string" && s.current ? { current: s.current } : {};
+      const key = typeof s.key === "string" && s.key ? { key: s.key } : {};
+      return models.length ? [{ ...label, ...current, env, ...key, models }] : [];
     });
   } catch {
     return [];
   }
-}
-
-/**
- * 在锁里读出保存过的服务交给 fn，fn 直接改这个数组，改了就写回；返回 fn 的返回值，fn 抛错时不写。
- * 文件读不了或者不是这个格式时抛出、不动文件：当成空的写回去，用户保存过的服务和密钥就全没了
- */
-export function updateSavedServices<T>(file: string, fn: (services: SavedService[]) => T): Promise<T> {
-  return locked(`${file}.lock`, async () => {
-    const text = await readText(file);
-    if (text !== undefined && !isSavedServices(text)) throw new Error(`${file} is not a valid model list; fix it, or delete it to start over`);
-    const services = text === undefined ? [] : parseSavedServices(text);
-    const before = JSON.stringify(services);
-    const out = fn(services);
-    if (JSON.stringify(services) !== before) await writeAtomic(file, JSON.stringify({ services }, null, 2) + "\n");
-    return out;
-  });
 }
 
 function isSavedServices(text: string): boolean {
@@ -90,121 +78,205 @@ function isSavedServices(text: string): boolean {
   }
 }
 
-/** 锁超过这么久没释放，当作持有它的进程已经不在了（正常只持有几毫秒） */
-const STALE_MS = 10_000;
-const WAIT_MS = 15_000;
+/** 服务的密钥是哪个变量；不认识的服务没有 */
+const keyVar = (s: SavedService): string | undefined => {
+  const kind = providerKind(s.env);
+  return isBuiltinKind(kind) ? KEY_KEY[kind] : undefined;
+};
 
-/** 几个 jade 进程（终端、桌面版）会同时改同一个文件：读、改、写在一把锁文件里做，不互相盖掉 */
-async function locked<T>(lock: string, fn: () => Promise<T>): Promise<T> {
-  await mkdir(path.dirname(lock), { recursive: true });
-  const deadline = Date.now() + WAIT_MS;
-  // 释放时只删自己的锁：持有太久被别人当成过期删掉、重新上了锁时，不去删别人的
-  const mine = randomBytes(8).toString("hex");
-  for (;;) {
+/** 按名字填上密钥；env 里已经有的（手写的）以它为准，找不到的留着名字 */
+function fillKey(s: SavedService, value: string | undefined): void {
+  const k = keyVar(s);
+  if (!s.key || !k) return;
+  if (!s.env[k]) {
+    if (!value) return;
+    s.env[k] = value;
+  }
+  delete s.key;
+}
+
+export class SavedStore {
+  readonly file: string;
+  readonly #secrets: Secrets;
+  readonly #onKeys: (() => void) | undefined;
+  /** 读到过的密钥：名字 → 值。改密钥时总是换新的名字，所以不会过时 */
+  readonly #keys = new Map<string, string>();
+  #seen: { mtime: number; services: SavedService[]; missing: boolean } | undefined;
+  #loading: Promise<void> | undefined;
+
+  /** onKeys：now() 当时还缺的密钥后来读到了 */
+  constructor(file: string, secrets: Secrets, onKeys?: () => void) {
+    this.file = file;
+    this.#secrets = secrets;
+    this.#onKeys = onKeys;
+  }
+
+  /** 只用来看：读不了或格式不对时返回空数组，读不到密钥的服务没有密钥。要改时用 update，不要把这里读到的写回去 */
+  async read(): Promise<SavedService[]> {
+    const services = parseSavedServices(await readFile(this.file, "utf8").catch(() => ""));
+    await Promise.all(services.map(async (s) => s.key && fillKey(s, await this.#key(s.key).catch(() => undefined))));
+    return services;
+  }
+
+  /**
+   * 同 read，同步的：按文件的修改时间缓存（别的进程、手改文件也看得到）。别的进程刚加的服务，密钥要等一下才读到（见 ready）
+   */
+  now(): SavedService[] {
+    let mtime: number;
     try {
-      await writeFile(lock, mine, { flag: "wx" });
-      break;
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code ?? "";
-      // Windows 上锁文件正在被删掉时是 EPERM 这几个，不是 EEXIST
-      if (code !== "EEXIST" && !(process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(code))) throw e;
-      if (Date.now() > deadline) throw code === "EEXIST" ? new Error(`${lock} is held by another jade; remove it if no jade is running`) : e;
-      const age = await stat(lock).then((s) => Date.now() - s.mtimeMs, () => 0);
-      if (age > STALE_MS) await rm(lock, { force: true }).catch(() => {});
-      else await new Promise((r) => setTimeout(r, 10 + Math.random() * 20));
-    }
-  }
-  try {
-    return await fn();
-  } finally {
-    const owner = await readFile(lock, "utf8").catch(() => undefined);
-    if (owner === mine) await rm(lock, { force: true, maxRetries: 5 }).catch(() => {});
-  }
-}
-
-/** 文件的内容；文件不存在时是 undefined。其他的读取错误照样抛出：当成空的，写回时里面的密钥就没了 */
-export async function readText(file: string): Promise<string | undefined> {
-  try {
-    return await readFile(file, "utf8");
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw e;
-  }
-}
-
-/**
- * 先写临时文件再改名：别的 jade 进程任何时候读到的都是完整的旧内容或新内容（直接写会先清空文件）。
- * 文件是符号链接时换掉它指向的那个，已有的权限保留；新文件只有自己能读（里面有密钥）
- */
-export async function writeAtomic(file: string, text: string): Promise<void> {
-  await mkdir(path.dirname(file), { recursive: true });
-  const target = await realpath(file).catch(() => file);
-  const mode = await stat(target).then((s) => s.mode & 0o777, () => 0o600);
-  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  try {
-    await writeFile(tmp, text, { mode });
-    for (let attempt = 1; ; attempt++) {
-      try {
-        await rename(tmp, target);
-        return;
-      } catch (e) {
-        // Windows 上别的程序（另一个 jade、杀毒软件）正开着这个文件时改不了名，多半等一下就好
-        if (!["EPERM", "EACCES", "EBUSY"].includes((e as NodeJS.ErrnoException).code ?? "")) throw e;
-        if (attempt >= 8) break;
-        await new Promise((r) => setTimeout(r, 10 * attempt));
+      mtime = statSync(this.file).mtimeMs;
+      if (this.#seen?.mtime !== mtime) {
+        const services = parseSavedServices(readFileSync(this.file, "utf8"));
+        for (const s of services) if (s.key) fillKey(s, this.#keys.get(s.key));
+        const missing = services.some((s) => s.key);
+        this.#seen = { mtime, services, missing };
+        if (missing) this.#load();
       }
+    } catch {
+      return [];
     }
-    // 一直开着（例如在 Zed 里打开着 .env）：原地写
-    await overwrite(target, text);
-  } finally {
-    await rm(tmp, { force: true }).catch(() => {});
+    return this.#seen!.services;
+  }
+
+  /** now() 缺的密钥读完（发请求之前等一下） */
+  async ready(): Promise<void> {
+    this.now();
+    await this.#loading;
+  }
+
+  #load(): void {
+    const known = this.#keys.size;
+    this.#loading ??= this.read().then(() => {
+      this.#loading = undefined;
+      if (this.#keys.size === known) return;
+      this.#seen = undefined;
+      this.#onKeys?.();
+    });
+  }
+
+  async #key(name: string): Promise<string | undefined> {
+    const value = await this.#secrets.get(name);
+    if (value) this.#keys.set(name, value);
+    return value;
+  }
+
+  /** 把手写在 models.json 里的密钥搬进 ctx.secrets；没有时不碰文件 */
+  async moveKeys(): Promise<void> {
+    const services = parseSavedServices((await readText(this.file)) ?? "");
+    if (services.some((s) => s.env[keyVar(s) ?? ""])) await this.update(() => {});
+  }
+
+  /**
+   * 在锁里读出保存过的服务交给 fn，fn 直接改这个数组，改了就写回；返回 fn 的返回值，fn 抛错时不写。
+   * models.json 或密钥读不了、不是这个格式时抛出、不动文件：当成空的写回去，用户保存过的服务和密钥就全没了。
+   * 先存新的密钥，再写 models.json，最后删没人用的密钥：中途退出时不会有服务找不到密钥
+   */
+  update<T>(fn: (services: SavedService[]) => T): Promise<T> {
+    return locked(`${this.file}.lock`, async () => {
+      const text = await readText(this.file);
+      if (text !== undefined && !isSavedServices(text)) throw new Error(`${this.file} is not a valid model list; fix it, or delete it to start over`);
+      const services = text === undefined ? [] : parseSavedServices(text);
+      // 密钥 → 它现在的名字
+      const names = new Map<string, string>();
+      // 手写在 env 里的密钥：没有别的改动也要写回，搬走它
+      const inline = services.some((s) => s.env[keyVar(s) ?? ""]);
+      for (const s of services) {
+        if (!s.key) continue;
+        const value = await this.#key(s.key);
+        if (value) names.set(value, s.key);
+        fillKey(s, value);
+      }
+      const before = JSON.stringify(services);
+      const out = fn(services);
+      if (!inline && JSON.stringify(services) === before) return out;
+
+      const added: string[] = [];
+      const used = new Set<string>();
+      try {
+        const saved: object[] = [];
+        for (const { name, current, env, key: lost, models } of services) {
+          const k = keyVar({ env, models });
+          const { [k ?? ""]: value, ...rest } = env;
+          let key = value ? names.get(value) : lost;
+          if (value && !key) {
+            key = newKeyName(env);
+            added.push(key);
+            await this.#secrets.set(key, value);
+            if ((await this.#key(key)) !== value) throw new Error("an API key could not be saved");
+            names.set(value, key);
+          }
+          if (key) used.add(key);
+          saved.push({ ...(name ? { name } : {}), ...(current ? { current } : {}), env: rest, ...(key ? { key } : {}), models });
+        }
+        await writeAtomic(this.file, JSON.stringify({ services: saved }, null, 2) + "\n");
+      } catch (e) {
+        for (const key of added) await this.#secrets.set(key, undefined).catch(() => {});
+        throw e;
+      }
+      this.#seen = undefined;
+      for (const key of names.values()) if (!used.has(key)) await this.#secrets.set(key, undefined).catch(() => {});
+      return out;
+    });
   }
 }
 
-/** 原地写：先写新内容再截短，不像 writeFile 那样先清空，别的进程不会读到空文件 */
-async function overwrite(file: string, text: string): Promise<void> {
-  const data = Buffer.from(text);
-  const f = await open(file, "r+");
+/** 新密钥的名字：主机名，好认；后面的随机数让每个密钥的名字都不同 */
+function newKeyName(env: Env): string {
+  const i = providerInfo(env);
+  let host = i.kind === "anthropic" ? "api.anthropic.com" : "service";
   try {
-    for (let at = 0; at < data.length; ) at += (await f.write(data, at, data.length - at, at)).bytesWritten;
-    await f.truncate(data.length);
-  } finally {
-    await f.close();
-  }
+    if (i.baseURL) host = new URL(i.baseURL).host;
+  } catch {}
+  return `${host}-${randomBytes(4).toString("hex")}`;
+}
+
+/** 一个服务包含的变量（不含模型名） */
+export const serviceKeys = (kind: ProviderKind) => ["JADE_PROVIDER", URL_KEY[kind], KEY_KEY[kind]];
+
+export const pick = (env: Env, keys: string[]) => {
+  const out: Record<string, string> = {};
+  for (const k of keys) if (env[k] !== undefined) out[k] = env[k]!;
+  return out;
+};
+
+/** 描述一个模型的全部变量：三种服务的地址、密钥、模型名，和模型的设置 */
+export const MODEL_VARS = ["JADE_PROVIDER", ...(["anthropic", "openai", "openai-compat"] as const).flatMap((k) => [URL_KEY[k], KEY_KEY[k], MODEL_KEY[k]]), ...MODEL_SETTINGS];
+
+/** 当前的模型（新会话的默认）的变量；还没有时 undefined */
+export function currentEnv(services: SavedService[]): Record<string, string> | undefined {
+  const s = services.find((x) => x.current);
+  const kind = s && providerKind(s.env);
+  if (!s || !kind || !isBuiltinKind(kind)) return undefined;
+  const m = s.models.find((x) => x.name === s.current) ?? s.models[0]!;
+  return { ...s.env, ...m.settings, JADE_PROVIDER: kind, [MODEL_KEY[kind]]: m.name };
 }
 
 /**
- * 改写配置文件里的变量：已有的行原地替换，没有的追加在末尾，值为 undefined 的删除；注释和其他行保持不变。
- * 同时更新 env，让改动在本次运行中生效
+ * 把 env 里的服务和模型记进 all，都放到最前面，保留它原来的名字和单价。
+ * replacing：换了密钥的那个服务原来的 id，它下面的模型归到新的密钥下。
+ * use：记成当前的模型；"if-none" 是还没有当前的模型时才记
  */
-export async function updateEnvFile(file: string, updates: Env, env: Env): Promise<void> {
-  const text = (await readText(file)) ?? "";
-  const lines = text ? text.replace(/\r?\n$/, "").split(/\r?\n/) : [];
-  const out: string[] = [];
-  const written = new Set<string>();
-  for (const raw of lines) {
-    const key = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(raw)?.[1];
-    if (!key || !(key in updates)) {
-      out.push(raw);
-      continue;
-    }
-    // 同一个键出现多次时只保留第一处
-    const value = updates[key];
-    if (value !== undefined && !written.has(key)) out.push(format(key, value));
-    written.add(key);
-  }
-  for (const [key, value] of Object.entries(updates)) {
-    if (value !== undefined && !written.has(key)) out.push(format(key, value));
-  }
-  await writeAtomic(file, out.join("\n") + "\n");
-  for (const [key, value] of Object.entries(updates)) {
-    if (value === undefined) delete env[key];
-    else env[key] = value;
-  }
-}
-
-function format(key: string, value: string): string {
-  if (!/[\s#"']/.test(value)) return `${key}=${value}`;
-  // 单引号里的内容原样读回（引号、反斜杠都不转义）；只有换行要用双引号里的 \n
-  return value.includes("\n") ? `${key}="${value.replaceAll("\n", "\\n")}"` : `${key}='${value}'`;
+export function rememberModel(all: SavedService[], env: Env, { replacing, use }: { replacing?: string; use?: true | "if-none" } = {}): void {
+  const id = serviceId(env);
+  const model = providerInfo(env).model;
+  const kind = providerKind(env);
+  if (!id || !model || !isBuiltinKind(kind)) return;
+  const old = all.filter((s) => {
+    const sid = serviceId(s.env);
+    return sid !== undefined && (sid === id || (replacing !== undefined && sid === replacing));
+  });
+  const models = old.flatMap((s) => s.models).filter((m, i, list) => m.name !== model && list.findIndex((x) => x.name === m.name) === i);
+  const price = old.flatMap((s) => s.models).find((m) => m.name === model)?.price;
+  const name = old.find((s) => s.name)?.name;
+  const becomes = use === true || (use === "if-none" && !all.some((s) => s.current));
+  const current = becomes ? model : old.find((s) => s.current)?.current;
+  if (becomes) for (const s of all) delete s.current;
+  const service: SavedService = {
+    ...(name ? { name } : {}),
+    ...(current ? { current } : {}),
+    env: { ...pick(env, serviceKeys(kind)), JADE_PROVIDER: kind },
+    models: [{ name: model, settings: pick(env, MODEL_SETTINGS), ...(price ? { price } : {}) }, ...models],
+  };
+  // 其他的原样留着，认不出的服务也是，不然它和它的密钥就丢了
+  all.splice(0, all.length, service, ...all.filter((s) => !old.includes(s)));
 }

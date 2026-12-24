@@ -4,7 +4,7 @@
 //
 //   bun scripts/bench-serve-memory.ts [--sessions 1,2,4,8] [--turns 5] [--cwd <dir>] [--runtime bun|node] [--scripted] [--out <file.json>]
 //
-// 默认用真实模型：临时 JADE_HOME，从 ~/.jade（或 $JADE_HOME）复制 .env、models.json、config.json（只读使用，结束时连同临时目录删掉）。
+// 默认用真实模型：临时 JADE_HOME，从 ~/.jade（或 $JADE_HOME）复制 .env、.credentials.json、models.json、config.json（只读使用，结束时连同临时目录删掉）。
 // --scripted 换成不联网、立刻回复的假模型，只测 jade 自己的占用。--runtime node 要先 bun run build。
 // 采样：Windows 是工作集（Working Set）和私有字节（Private Bytes），Linux 是 PSS（/proc/<pid>/smaps_rollup，和 jcode 相同）。
 
@@ -121,7 +121,7 @@ async function run(sessions: number, opts: ReturnType<typeof args>) {
       );
       writeFileSync(path.join(dir, "index.mjs"), SCRIPTED);
     } else {
-      for (const f of [".env", "models.json", "config.json"]) if (existsSync(path.join(realHome, f))) copyFileSync(path.join(realHome, f), path.join(home, f));
+      for (const f of [".env", ".credentials.json", "models.json", "config.json"]) if (existsSync(path.join(realHome, f))) copyFileSync(path.join(realHome, f), path.join(home, f));
     }
     const bin = path.resolve(import.meta.dir, "../bin/jade.js");
     const exe = opts.runtime === "node" ? "node" : process.execPath;

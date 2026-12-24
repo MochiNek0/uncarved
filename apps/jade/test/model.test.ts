@@ -13,8 +13,10 @@ import type { Models } from "../plugins/models/types.ts";
 import { parseEnv } from "../plugins/models/config.ts";
 import { effortIsSet } from "../plugins/models/provider.ts";
 import { plain } from "../plugins/tui/screen.ts";
-import { parseSavedServices, updateEnvFile, updateSavedServices } from "../plugins/models/saved.ts";
-import { updateEnvFile as updateWebEnvFile } from "../plugins/web/env.ts";
+import { currentEnv, parseSavedServices, SavedStore } from "../plugins/models/saved.ts";
+import { takeFromEnvFile, writeAtomic } from "../plugins/models/home-files.ts";
+import { SecretsStore } from "../src/secrets.ts";
+import { importEnvFile } from "../plugins/models/import.ts";
 import type { ModelRequest, UserInput } from "uncarved";
 
 const BUNDLED = path.resolve(import.meta.dir, "../plugins");
@@ -178,7 +180,19 @@ async function setup(env: string = ENV_A, keep: string[] = [], config?: object) 
   return { home, cwd, host, shared, reports, printed, ctx, command: model.command, models };
 }
 
-const readEnvFile = async (home: string) => readFile(path.join(home, ".env"), "utf8");
+const storeOf = (home: string) => new SavedStore(path.join(home, "models.json"), new SecretsStore(home).for("jade/models"));
+/** 存下来的当前模型（models.json 和 .credentials.json），写成 KEY=value 一行一个，和 ENV_A 的顺序相同 */
+const readCurrent = async (home: string) => {
+  const env = currentEnv(await storeOf(home).read()) ?? {};
+  const order = Object.keys(parseEnv(ENV_A));
+  const rank = (k: string) => (order.includes(k) ? order.indexOf(k) : order.length);
+  return Object.entries(env)
+    .sort(([a], [b]) => rank(a) - rank(b))
+    .map(([k, v]) => `${k}=${/[\s#"']/.test(v) ? `'${v}'` : v}\n`)
+    .join("");
+};
+/** 保存过的服务，密钥已经填好 */
+const readServices = async (home: string) => ({ services: await storeOf(home).read() });
 
 /** 管理菜单里模型子菜单的标题 */
 const M1 = "m1 (openai-compat · a.example)";
@@ -191,7 +205,7 @@ describe("/model", () => {
       expect(models.current()!.model).toBe("m1");
       await command.run("m2", ctx);
 
-      const env = await readEnvFile(home);
+      const env = await readCurrent(home);
       expect(env).toContain("OPENAI_COMPAT_BASE_URL=https://b.example/v1");
       expect(env).toContain("OPENAI_COMPAT_MODEL=m2");
       expect(env).toContain("JADE_MAX_TOKENS=64000");
@@ -199,13 +213,13 @@ describe("/model", () => {
       expect(models.current()!.model).toBe("m2");
 
       // 两个服务都还在：切回去还是好的
-      const saved = JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as { services: { env: Record<string, string>; models: { name: string; settings: Record<string, string> }[] }[] };
+      const saved = (await readServices(home)) as unknown as { services: { env: Record<string, string>; models: { name: string; settings: Record<string, string> }[] }[] };
       expect(saved.services.map((s) => s.models.map((m) => m.name))).toEqual([["m2"], ["m1"]]);
       expect(saved.services[0]!.models[0]!.settings).toEqual({ JADE_MAX_TOKENS: "64000" });
 
       await command.run("m1", ctx);
       expect(models.current()!.model).toBe("m1");
-      expect(await readEnvFile(home)).not.toContain("JADE_MAX_TOKENS");
+      expect(await readCurrent(home)).not.toContain("JADE_MAX_TOKENS");
     } finally {
       await host.close();
     }
@@ -328,14 +342,14 @@ describe("/model", () => {
       // 改正在用的服务：不给密钥沿用原来的；正在用的模型删掉了，换成它的第一个
       await models.saveService!({ id: a!.id, kind: "openai-compat", baseURL: "https://a.example/v1", models: [{ name: "m9", maxTokens: "32K" }] });
       expect(models.current()!.model).toBe("m9");
-      const env = await readEnvFile(home);
+      const env = await readCurrent(home);
       expect(env).toContain("OPENAI_COMPAT_API_KEY=ka");
       expect(env).toContain("JADE_MAX_TOKENS=32K");
 
       // 地址换到别的站点又不给密钥：拒绝，保存的密钥不跟着发出去（经 saveService 存下或经 listService 立刻发）
       await expect(models.saveService!({ id: a!.id, kind: "openai-compat", baseURL: "https://evil.example/v1", models: [{ name: "m9" }] })).rejects.toThrow("enter the API key again");
       await expect(models.listService!({ id: a!.id, kind: "openai-compat", baseURL: "https://evil.example/v1" })).rejects.toThrow("enter the API key again");
-      expect(await readEnvFile(home)).toContain("https://a.example/v1");
+      expect(await readCurrent(home)).toContain("https://a.example/v1");
 
       // 内容不对时什么都不改
       await expect(models.saveService!({ kind: "openai-compat", models: [{ name: "x" }] })).rejects.toThrow("a base URL is required");
@@ -403,7 +417,7 @@ describe("/model", () => {
       expect(models.current()).toBeUndefined();
       await models.saveService!({ kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "kd", models: [{ name: "d1" }] });
       expect(models.current()!.model).toBe("d1");
-      expect(await readEnvFile(home)).toContain("OPENAI_COMPAT_MODEL=d1");
+      expect(await readCurrent(home)).toContain("OPENAI_COMPAT_MODEL=d1");
     } finally {
       await host.close();
     }
@@ -423,11 +437,11 @@ describe("/model", () => {
       await models.choose!(C, "c1");
       expect(models.current()!.model).toBe("c1");
       await models.setEffort!(C, "c1", "max");
-      expect(await readEnvFile(home)).toContain("JADE_EFFORT=max");
+      expect(await readCurrent(home)).toContain("JADE_EFFORT=max");
       expect((await models.catalog!())[0]!.models[0]).toMatchObject({ current: true, effort: "max" });
       // 回到默认；不是当前的模型改在 models.json 里
       await models.setEffort!(C, "c1", undefined);
-      expect(await readEnvFile(home)).not.toContain("JADE_EFFORT");
+      expect(await readCurrent(home)).not.toContain("JADE_EFFORT");
       await expect(models.setEffort!(C, "c1", "huge")).rejects.toThrow("must be one of low, medium, high, xhigh, max");
       await expect(models.setEffort!("openai-compat · b.example", "m2", "low")).rejects.toThrow("no reasoning effort setting");
       await expect(models.choose!(C, "nope")).rejects.toThrow("no saved model nope");
@@ -447,10 +461,10 @@ describe("/model", () => {
       await command.run("", ctx);
       expect(shared.asked).toEqual(["Switch model", "Manage models", M1, "Settings for m1", "Settings for m1", M1, "Manage models", "Switch model"]);
       expect(shared.inputsAsked).toEqual(["Output limit per reply in tokens, e.g. 32000, 64K (empty for the service default)"]);
-      expect(await readEnvFile(home)).toContain("JADE_MAX_TOKENS=64000");
+      expect(await readCurrent(home)).toContain("JADE_MAX_TOKENS=64000");
       expect(models.current()!.model).toBe("m1");
       // 记进这个模型自己的设置
-      const saved = JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as { services: { models: { name: string; settings: Record<string, string> }[] }[] };
+      const saved = (await readServices(home)) as unknown as { services: { models: { name: string; settings: Record<string, string> }[] }[] };
       expect(saved.services[0]!.models[0]).toEqual({ name: "m1", settings: { JADE_MAX_TOKENS: "64000" } });
     } finally {
       await host.close();
@@ -465,7 +479,7 @@ describe("/model", () => {
       shared.inputs.push("32000", "20");
       await command.run("", ctx);
       expect(shared.asked).toEqual(["Switch model", "Manage models", M2, "Settings for m2", "Settings for m2", "Settings for m2", M2, "Manage models", "Switch model"]);
-      const saved = JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as { services: { models: { name: string; settings: Record<string, string> }[] }[] };
+      const saved = (await readServices(home)) as unknown as { services: { models: { name: string; settings: Record<string, string> }[] }[] };
       expect(saved.services[1]!.models[0]).toEqual({ name: "m2", settings: { JADE_MAX_TOKENS: "32000", JADE_RPM: "20" } });
     } finally {
       await host.close();
@@ -479,7 +493,7 @@ describe("/model", () => {
       shared.inputs.push(undefined);
       await command.run("", ctx);
       expect(shared.asked).toEqual(["Switch model", "Manage models", M2, "Settings for m2", "Settings for m2", M2, "Manage models", "Switch model"]);
-      const saved = JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as { services: { models: { name: string; settings: Record<string, string> }[] }[] };
+      const saved = (await readServices(home)) as unknown as { services: { models: { name: string; settings: Record<string, string> }[] }[] };
       expect(saved.services[1]!.models[0]!.settings).toEqual({ JADE_MAX_TOKENS: "64000" });
     } finally {
       await host.close();
@@ -495,7 +509,7 @@ describe("/model", () => {
       await command.run("", ctx);
       expect(shared.asked).toEqual(["Switch model", "Manage models", M2, "Settings for m2", "Settings for m2", M2, "Manage models", "Switch model"]);
       expect(models.current()!.model).toBe("m2");
-      expect(await readEnvFile(home)).toContain("JADE_MAX_TOKENS=32000");
+      expect(await readCurrent(home)).toContain("JADE_MAX_TOKENS=32000");
     } finally {
       await host.close();
     }
@@ -509,9 +523,9 @@ describe("/model", () => {
       shared.inputs.push("32000");
       await command.run("", ctx);
       expect(shared.asked).toEqual(["Switch model", "Manage models", M2, "Settings for m2", "Settings for m2", M2, "Manage models", "Switch model"]);
-      expect(await readEnvFile(home)).not.toContain("JADE_MAX_TOKENS");
+      expect(await readCurrent(home)).not.toContain("JADE_MAX_TOKENS");
       expect(models.current()!.model).toBe("m1");
-      const saved = JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as { services: { models: { name: string; settings: Record<string, string> }[] }[] };
+      const saved = (await readServices(home)) as unknown as { services: { models: { name: string; settings: Record<string, string> }[] }[] };
       expect(saved.services.flatMap((s) => s.models.map((m) => ({ name: m.name, settings: m.settings })))).toEqual([
         { name: "m1", settings: {} },
         { name: "m2", settings: { JADE_MAX_TOKENS: "32000" } },
@@ -529,7 +543,7 @@ describe("/model", () => {
       shared.inputs.push("");
       await command.run("", ctx);
       expect(shared.asked).toEqual(["Switch model", "Manage models", M2, "Settings for m2", "Settings for m2", M2, "Manage models", "Switch model"]);
-      const saved = JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as { services: { models: { name: string; settings: Record<string, string> }[] }[] };
+      const saved = (await readServices(home)) as unknown as { services: { models: { name: string; settings: Record<string, string> }[] }[] };
       expect(saved.services.flatMap((s) => s.models.map((m) => ({ name: m.name, settings: m.settings })))).toEqual([
         { name: "m1", settings: {} },
         { name: "m2", settings: {} },
@@ -548,7 +562,7 @@ describe("/model", () => {
       await command.run("", ctx);
       expect(shared.asked).toEqual(["Switch model", "Manage models", M2, "Manage models", "Switch model"]);
       expect(models.current()!.model).toBe("m1");
-      const saved = JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as { services: { models: { name: string; settings: Record<string, string> }[] }[] };
+      const saved = (await readServices(home)) as unknown as { services: { models: { name: string; settings: Record<string, string> }[] }[] };
       expect(saved.services.flatMap((s) => s.models.map((m) => m.name))).toEqual(["m1", "m2"]);
     } finally {
       await host.close();
@@ -566,7 +580,7 @@ describe("/model", () => {
       expect(shared.groups[0]).toEqual(["openai-compat · a.example", "openai-compat · b.example", undefined, undefined]);
       expect(shared.currents[0]).toEqual(["model:0"]);
       expect(models.current()!.model).toBe("m2");
-      expect(await readEnvFile(home)).toContain("OPENAI_COMPAT_MODEL=m2");
+      expect(await readCurrent(home)).toContain("OPENAI_COMPAT_MODEL=m2");
     } finally {
       await host.close();
     }
@@ -580,7 +594,7 @@ describe("/model", () => {
       expect(shared.asked).toEqual(["Switch model", "Manage models", M1, "Manage models", M2, "Manage models", "Switch model"]);
       expect(shared.offered[2]).toEqual(["settings", "rename", "back"]);
       expect(shared.offered[4]).toEqual(["settings", "rename", "forget", "back"]);
-      const saved = JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as { services: { models: { name: string }[] }[] };
+      const saved = (await readServices(home)) as unknown as { services: { models: { name: string }[] }[] };
       expect(saved.services.flatMap((s) => s.models.map((m) => m.name))).toEqual(["m1"]);
     } finally {
       await host.close();
@@ -608,7 +622,7 @@ describe("/model", () => {
       shared.selects.push("manage", "model:1", "settings", "max", undefined, undefined, undefined, undefined);
       shared.inputs.push("32000");
       await command.run("", ctx);
-      const saved = JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as { services: { models: { name: string; settings: Record<string, string> }[] }[] };
+      const saved = (await readServices(home)) as unknown as { services: { models: { name: string; settings: Record<string, string> }[] }[] };
       expect(saved.services[1]!.models[0]!.settings).toEqual({ JADE_MAX_TOKENS: "32000", JADE_RPM: "20", JADE_VISION: "off" });
     } finally {
       await host.close();
@@ -621,7 +635,7 @@ describe("/model", () => {
       shared.selects.push("manage", "model:0", "settings", "vision", "\0default", undefined, undefined, undefined, undefined);
       await command.run("", ctx);
       expect(shared.asked).toEqual(["Switch model", "Manage models", M1, "Settings for m1", "Can this model see images (screenshots, image files)?", "Settings for m1", M1, "Manage models", "Switch model"]);
-      expect(await readEnvFile(home)).not.toContain("JADE_VISION");
+      expect(await readCurrent(home)).not.toContain("JADE_VISION");
       // openai-compat 默认不发图
       expect(printed.join("\n")).toContain("Images will be replaced with a note.");
     } finally {
@@ -631,7 +645,7 @@ describe("/model", () => {
 
   describe("extra request body (openai-compat, per model)", () => {
     type Saved = { services: { env: Record<string, string>; models: { name: string; settings: Record<string, string> }[] }[] };
-    const readSaved = async (home: string) => JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as Saved;
+    const readSaved = async (home: string) => (await readServices(home)) as unknown as Saved;
     const bodies = (saved: Saved) => Object.fromEntries(saved.services.flatMap((s) => s.models.map((m) => [m.name, m.settings.OPENAI_COMPAT_EXTRA_BODY])));
     const BODY = '{"enable_thinking":true}';
 
@@ -642,7 +656,7 @@ describe("/model", () => {
         shared.inputs.push(BODY);
         await command.run("", ctx);
         expect(shared.offered[3]).toContain("extra");
-        expect(parseEnv(await readEnvFile(home)).OPENAI_COMPAT_EXTRA_BODY).toBe(BODY);
+        expect(parseEnv(await readCurrent(home)).OPENAI_COMPAT_EXTRA_BODY).toBe(BODY);
         const saved = await readSaved(home);
         expect(bodies(saved)).toEqual({ m1: BODY, m2: undefined });
         expect(saved.services.every((s) => s.env.OPENAI_COMPAT_EXTRA_BODY === undefined)).toBe(true);
@@ -657,7 +671,7 @@ describe("/model", () => {
         shared.selects.push("manage", "model:1", "settings", "extra", undefined, undefined, undefined, undefined);
         shared.inputs.push(BODY);
         await command.run("", ctx);
-        expect(await readEnvFile(home)).toBe(ENV_A);
+        expect(await readCurrent(home)).toBe(ENV_A);
         expect(models.current()!.model).toBe("m1");
         expect(bodies(await readSaved(home))).toEqual({ m1: undefined, m2: BODY });
       } finally {
@@ -673,9 +687,9 @@ describe("/model", () => {
         await writeFile(path.join(home, "models.json"), JSON.stringify(services));
         // m1（没设）→ m3（自己的）→ 回 m1：.env 里跟着换
         await command.run("m3", ctx);
-        expect(parseEnv(await readEnvFile(home)).OPENAI_COMPAT_EXTRA_BODY).toBe('{"thinking":"off"}');
+        expect(parseEnv(await readCurrent(home)).OPENAI_COMPAT_EXTRA_BODY).toBe('{"thinking":"off"}');
         await command.run("m1", ctx);
-        expect(parseEnv(await readEnvFile(home)).OPENAI_COMPAT_EXTRA_BODY).toBeUndefined();
+        expect(parseEnv(await readCurrent(home)).OPENAI_COMPAT_EXTRA_BODY).toBeUndefined();
         expect(bodies(await readSaved(home))).toEqual({ m1: undefined, m3: '{"thinking":"off"}', m2: undefined });
         expect(shared.asked).toEqual([]);
       } finally {
@@ -690,7 +704,7 @@ describe("/model", () => {
         services.services[1]!.env.OPENAI_COMPAT_EXTRA_BODY = BODY;
         await writeFile(path.join(home, "models.json"), JSON.stringify(services));
         await command.run("m2", ctx);
-        expect(parseEnv(await readEnvFile(home)).OPENAI_COMPAT_EXTRA_BODY).toBe(BODY);
+        expect(parseEnv(await readCurrent(home)).OPENAI_COMPAT_EXTRA_BODY).toBe(BODY);
         const saved = await readSaved(home);
         expect(bodies(saved)).toEqual({ m2: BODY, m1: undefined });
         expect(saved.services.every((s) => s.env.OPENAI_COMPAT_EXTRA_BODY === undefined)).toBe(true);
@@ -706,7 +720,7 @@ describe("/model", () => {
         shared.selects.push("add", "provider", "openai-compat", undefined);
         shared.inputs.push("https://c.example/v1", "kc", "m9", "");
         await command.run("", ctx);
-        const env = parseEnv(await readEnvFile(home));
+        const env = parseEnv(await readCurrent(home));
         expect(env.OPENAI_COMPAT_MODEL).toBe("m9");
         expect(env.OPENAI_COMPAT_EXTRA_BODY).toBeUndefined();
         expect(bodies(await readSaved(home))).toEqual({ m9: undefined, m1: BODY, m2: undefined });
@@ -758,13 +772,13 @@ describe("/model", () => {
       shared.inputs.push("", "sk-ant-test", "claude-sonnet-4");
       await command.run("", ctx);
       expect(shared.inputsAsked).toEqual(["Base URL", "API key", "Model name"]);
-      const env = await readEnvFile(home);
+      const env = await readCurrent(home);
       expect(env).toContain("JADE_PROVIDER=anthropic");
       expect(env).not.toContain("ANTHROPIC_BASE_URL");
       expect(env).toContain("ANTHROPIC_MODEL=claude-sonnet-4");
       expect(env).toContain("ANTHROPIC_API_KEY=sk-ant-test");
       expect(models.current()).toMatchObject({ kind: "anthropic", model: "claude-sonnet-4" });
-      const saved = JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as { services: { models: { name: string }[] }[] };
+      const saved = (await readServices(home)) as unknown as { services: { models: { name: string }[] }[] };
       expect(saved.services.map((s) => s.models[0]!.name)).toEqual(["claude-sonnet-4", "m1", "m2"]);
     } finally {
       await host.close();
@@ -777,7 +791,7 @@ describe("/model", () => {
       shared.selects.push("add", "provider", "anthropic");
       shared.inputs.push("https://proxy.example", "sk-ant-test", "claude-sonnet-4");
       await command.run("", ctx);
-      const env = parseEnv(await readEnvFile(home));
+      const env = parseEnv(await readCurrent(home));
       expect(env.ANTHROPIC_BASE_URL).toBe("https://proxy.example");
     } finally {
       await host.close();
@@ -795,7 +809,7 @@ describe("/model", () => {
         await command.run("", ctx);
         // Claude 不问输出上限（默认 64000）
         expect(shared.inputsAsked).toEqual(["Base URL", "API key", "Model name"]);
-        const env = parseEnv(await readEnvFile(home));
+        const env = parseEnv(await readCurrent(home));
         expect(env.ANTHROPIC_MODEL).toBe("claude-sonnet-4");
         expect([env.JADE_MAX_TOKENS, env.JADE_RPM, env.JADE_VISION]).toEqual([undefined, undefined, undefined]);
       } finally {
@@ -811,7 +825,7 @@ describe("/model", () => {
         shared.inputs.push("https://c.example/v1", "kc", "m9", "16K", "128K");
         await command.run("", ctx);
         expect(shared.asked).toContain("Settings for m9");
-        const env = parseEnv(await readEnvFile(home));
+        const env = parseEnv(await readCurrent(home));
         expect([env.OPENAI_COMPAT_MODEL, env.JADE_MAX_TOKENS, env.JADE_CONTEXT_WINDOW, env.JADE_RPM, env.JADE_VISION]).toEqual(["m9", "16K", "128K", undefined, undefined]);
       } finally {
         await host.close();
@@ -828,7 +842,7 @@ describe("/model", () => {
         expect(shared.offered[1]).toEqual(["service:0", "service:1", "provider", "back"]);
         expect(shared.inputsAsked).toEqual(["Model name"]);
         expect(shared.asked.at(-1)).toBe("Settings for m5");
-        const env = parseEnv(await readEnvFile(home));
+        const env = parseEnv(await readCurrent(home));
         expect([env.OPENAI_COMPAT_MODEL, env.OPENAI_COMPAT_BASE_URL, env.JADE_MAX_TOKENS, env.JADE_RPM, env.JADE_VISION]).toEqual(["m5", "https://a.example/v1", "32K", undefined, undefined]);
       } finally {
         await host.close();
@@ -841,7 +855,7 @@ describe("/model", () => {
         shared.selects.push("add", "service:1", "max", undefined);
         shared.inputs.push("m7", "16K");
         await command.run("", ctx);
-        const env = parseEnv(await readEnvFile(home));
+        const env = parseEnv(await readCurrent(home));
         expect([env.OPENAI_COMPAT_MODEL, env.OPENAI_COMPAT_BASE_URL, env.OPENAI_COMPAT_API_KEY, env.JADE_MAX_TOKENS, env.JADE_RPM]).toEqual(["m7", "https://b.example/v1", "kb", "16K", undefined]);
         expect(models.current()!.model).toBe("m7");
       } finally {
@@ -856,10 +870,10 @@ describe("/model", () => {
         shared.inputs.push("https://a.example/v1", "ka2", "m1");
         await command.run("", ctx);
         expect(shared.inputsAsked).toEqual(["Base URL", "API key", "Model name"]);
-        const env = parseEnv(await readEnvFile(home));
+        const env = parseEnv(await readCurrent(home));
         expect([env.OPENAI_COMPAT_MODEL, env.OPENAI_COMPAT_API_KEY, env.JADE_MAX_TOKENS, env.JADE_RPM, env.JADE_VISION]).toEqual(["m1", "ka2", "48000", "20", "off"]);
         // 原来那个密钥的服务归到新的密钥下，不留两份
-        const saved = JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as { services: { env: Record<string, string> }[] };
+        const saved = (await readServices(home)) as unknown as { services: { env: Record<string, string> }[] };
         expect(saved.services.map((s) => s.env.OPENAI_COMPAT_API_KEY)).toEqual(["ka2", "kb"]);
       } finally {
         await host.close();
@@ -884,10 +898,10 @@ describe("/model", () => {
         shared.selects.push("manage", "model:0", "settings", "thinking", "off", undefined, undefined, undefined, undefined);
         await command.run("", ctx);
         expect(shared.asked).toContain("Send thinking and effort settings with each request?");
-        expect(await readEnvFile(home)).toContain("JADE_THINKING=off");
+        expect(await readCurrent(home)).toContain("JADE_THINKING=off");
         shared.selects.push("manage", "model:0", "settings", "thinking", "on", undefined, undefined, undefined, undefined);
         await command.run("", ctx);
-        expect(await readEnvFile(home)).not.toContain("JADE_THINKING");
+        expect(await readCurrent(home)).not.toContain("JADE_THINKING");
       } finally {
         await host.close();
       }
@@ -899,10 +913,10 @@ describe("/model", () => {
         shared.selects.push("manage", "model:0", "settings", "tool-images", "message", undefined, undefined, undefined, undefined);
         await command.run("", ctx);
         expect(shared.asked).toContain("Where should images returned by tools go?");
-        expect(await readEnvFile(home)).toContain("JADE_TOOL_IMAGES=message");
+        expect(await readCurrent(home)).toContain("JADE_TOOL_IMAGES=message");
         shared.selects.push("manage", "model:0", "settings", "tool-images", "result", undefined, undefined, undefined, undefined);
         await command.run("", ctx);
-        expect(await readEnvFile(home)).not.toContain("JADE_TOOL_IMAGES");
+        expect(await readCurrent(home)).not.toContain("JADE_TOOL_IMAGES");
       } finally {
         await host.close();
       }
@@ -917,7 +931,7 @@ describe("/model", () => {
       await command.run("", ctx);
       expect(shared.asked).toEqual(["Switch model", "Add a model from", "Switch model"]);
       expect(models.current()!.model).toBe("m1");
-      expect(await readEnvFile(home)).toBe(ENV_A);
+      expect(await readCurrent(home)).toBe(ENV_A);
 
       // 主菜单 → 加一个模型 → 当前的服务 → 模型名那级按 Esc → 主菜单 → Esc
       // 当前服务不提供模型列表（fetch 返回 404），所以没有 "Choose a model" 选择，直接问模型名
@@ -927,7 +941,7 @@ describe("/model", () => {
       expect(shared.asked).toEqual(["Switch model", "Add a model from", "Switch model"]);
       expect(shared.inputsAsked.at(-1)).toBe("Model name");
       expect(models.current()!.model).toBe("m1");
-      expect(await readEnvFile(home)).toBe(ENV_A);
+      expect(await readCurrent(home)).toBe(ENV_A);
     } finally {
       await host.close();
     }
@@ -1000,7 +1014,7 @@ describe("/model", () => {
       });
       await writeFile(file, JSON.stringify(saved));
       await command.run("m3", ctx);
-      expect(await readEnvFile(home)).toBe(ENV_A);
+      expect(await readCurrent(home)).toBe(ENV_A);
     } finally {
       await host.close();
     }
@@ -1164,7 +1178,7 @@ describe("each session uses its own model", () => {
       shared.selects = [1];
       await command.run("", ctx);
       expect(models.current(s.id)!.model).toBe("m2");
-      expect(await readEnvFile(home)).toContain("OPENAI_COMPAT_MODEL=m2");
+      expect(await readCurrent(home)).toContain("OPENAI_COMPAT_MODEL=m2");
       await other.close();
     } finally {
       await host.close();
@@ -1181,7 +1195,7 @@ describe("each session uses its own model", () => {
       expect(models.current(one.id)?.model).toBe("m3");
       await one.send(hi);
       expect(sent()).toEqual(["c.example m3"]);
-      const saved = JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as { services: { models: { name: string }[] }[] };
+      const saved = (await readServices(home)) as unknown as { services: { models: { name: string }[] }[] };
       expect(saved.services.flatMap((s) => s.models.map((m) => m.name))).toContain("m3");
       await Promise.all([one.close(), two.close()]);
     } finally {
@@ -1235,17 +1249,6 @@ describe("each session uses its own model", () => {
       await host.close();
     }
   }, 20_000);
-});
-
-describe(".env values", () => {
-  test("quotes and backslashes survive a write and a read", async () => {
-    const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-model-")));
-    tmp.push(home);
-    const file = path.join(home, ".env");
-    const values = { A: '{"enable_thinking": true}', B: '{"stop": ["\\n"]}', C: "C:\\new dir", D: "two\nlines" };
-    await updateEnvFile(file, values, {});
-    expect(parseEnv(await readFile(file, "utf8"))).toEqual(values);
-  });
 });
 
 describe("retries", () => {
@@ -1386,7 +1389,7 @@ describe("the no-model hint", () => {
 
 describe("prices and service names in /model", () => {
   type Saved = { services: { name?: string; env: Record<string, string>; models: { name: string; settings: Record<string, string>; price?: unknown }[] }[] };
-  const readSaved = async (home: string) => JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as Saved;
+  const readSaved = async (home: string) => (await readServices(home)) as unknown as Saved;
   const PRICE_TITLE = "Price of m2 per million tokens";
 
   test("a saved model gets a base price in CNY and an off-peak rule; models@1.price follows the time of day", async () => {
@@ -1506,14 +1509,16 @@ describe("several jades changing models.json at once", () => {
     // 每个进程加自己的服务，每次都改写整个文件（和 /model 记下当前的模型一样，把一个服务挪到最前）
     await writeFile(
       script,
-      `import { updateSavedServices } from ${JSON.stringify(saved)};
-const [file, id] = process.argv.slice(2);
-for (let n = 0; n < 25; n++) await updateSavedServices(file, (all) => {
+      `import { SavedStore } from ${JSON.stringify(saved)};
+import { SecretsStore } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/secrets.ts"))};
+const [file, id, home] = process.argv.slice(2);
+const store = new SavedStore(file, new SecretsStore(home).for("jade/models"));
+for (let n = 0; n < 10; n++) await store.update((all) => {
   all.unshift(all.pop());
   all.push({ name: id + "-" + n, env: { JADE_PROVIDER: "openai", OPENAI_API_KEY: id + n }, models: [{ name: "x", settings: {} }] });
 });`,
     );
-    const workers = ["a", "b", "c"].map((id) => Bun.spawn([process.execPath, script, file, id], { stdout: "ignore", stderr: "pipe" }));
+    const workers = ["a", "b", "c"].map((id) => Bun.spawn([process.execPath, script, file, id, home], { stdout: "ignore", stderr: "pipe" }));
     let running = true;
     const done = Promise.all(workers.map(async (w) => ({ code: await w.exited, err: await new Response(w.stderr).text() }))).finally(() => (running = false));
     let torn = 0;
@@ -1524,11 +1529,14 @@ for (let n = 0; n < 25; n++) await updateSavedServices(file, (all) => {
     }
     expect(await done).toEqual(workers.map(() => ({ code: 0, err: "" })));
     expect(torn).toBe(0);
-    const names = parseSavedServices(await readFile(file, "utf8")).map((s) => s.name!);
-    const expected = [0, 1, 2, 3, 4, 5, 6].map((i) => `svc${i}`).concat(["a", "b", "c"].flatMap((id) => Array.from({ length: 25 }, (_, n) => `${id}-${n}`)));
+    const services = await storeOf(home).read();
+    const names = services.map((s) => s.name!);
+    const expected = [0, 1, 2, 3, 4, 5, 6].map((i) => `svc${i}`).concat(["a", "b", "c"].flatMap((id) => Array.from({ length: 10 }, (_, n) => `${id}-${n}`)));
     expect(names.sort()).toEqual(expected.sort());
+    // 每个服务的密钥还是它自己的
+    for (const s of services) expect(s.env.OPENAI_COMPAT_API_KEY ?? s.env.OPENAI_API_KEY).toBe(s.name!.startsWith("svc") ? s.name!.replace("svc", "k") : s.name!.replace("-", ""));
     // 锁和临时文件都收拾掉了
-    expect((await readdir(home)).sort()).toEqual(["models.json", "worker.ts"]);
+    expect((await readdir(home)).sort()).toEqual([".credentials.json", "models.json", "worker.ts"]);
   });
 
   test("a models.json that cannot be understood is left alone, not replaced by the current model", async () => {
@@ -1554,9 +1562,9 @@ for (let n = 0; n < 25; n++) await updateSavedServices(file, (all) => {
     await writeFile(`${file}.lock`, "gone");
     const old = new Date(Date.now() - 60_000);
     await utimes(`${file}.lock`, old, old);
-    await updateSavedServices(file, (all) => void all.push(service(1)));
-    expect(parseSavedServices(await readFile(file, "utf8"))).toEqual([service(1)]);
-    expect(await readdir(home)).toEqual(["models.json"]);
+    await storeOf(home).update((all) => void all.push(service(1)));
+    expect(await storeOf(home).read()).toEqual([service(1)]);
+    expect((await readdir(home)).sort()).toEqual([".credentials.json", "models.json"]);
   });
 
   test.skipIf(process.platform !== "win32")("files open in an editor that blocks replacing them are still saved", async () => {
@@ -1572,25 +1580,125 @@ for (let n = 0; n < 25; n++) await updateSavedServices(file, (all) => {
       const { value } = await editor.stdout.getReader().read();
       expect(new TextDecoder().decode(value)).toContain("ready");
       await expect(rename(env, `${env}.moved`)).rejects.toThrow();
-      await updateEnvFile(env, { LONG: undefined, B: "2" }, {});
+      await writeAtomic(env, "A=1\nB=2\n");
       expect(await readFile(env, "utf8")).toBe("A=1\nB=2\n");
-      await updateWebEnvFile(env, { B: undefined }, {});
+      await takeFromEnvFile(env, async () => ["B"]);
       expect(await readFile(env, "utf8")).toBe("A=1\n");
-      await updateSavedServices(file, (all) => void all.pop());
-      expect(parseSavedServices(await readFile(file, "utf8"))).toEqual([service(1)]);
-      expect((await readdir(home)).sort()).toEqual([".env", "models.json"]);
+      // 删不掉时清空：里面的密钥不留着
+      await takeFromEnvFile(env, async () => ["A"]);
+      expect(await readFile(env, "utf8")).toBe("");
+      await storeOf(home).update((all) => void all.pop());
+      expect(await storeOf(home).read()).toEqual([service(1)]);
+      expect((await readdir(home)).sort()).toEqual([".credentials.json", ".env", "models.json"]);
     } finally {
       editor.kill();
       await editor.exited;
     }
   });
+});
 
-  test(".env that cannot be read is not rewritten without its other lines", async () => {
-    const home = await temp();
-    // 读一个目录：不是"文件不存在"的读取错误
-    const file = path.join(home, ".env");
-    await mkdir(file);
-    await expect(updateEnvFile(file, { JADE_EFFORT: "high" }, {})).rejects.toThrow();
-    await expect(updateWebEnvFile(file, { TAVILY_API_KEY: "k" }, {})).rejects.toThrow();
+describe("API keys and the current model", () => {
+  const raw = async (home: string) => JSON.parse(await readFile(path.join(home, "models.json"), "utf8")) as { services: { current?: string; key?: string; env: Record<string, string>; models: { name: string; settings: Record<string, string> }[] }[] };
+  const credentials = async (home: string) => (JSON.parse(await readFile(path.join(home, ".credentials.json"), "utf8")) as Record<string, Record<string, string>>)["jade/models"]!;
+  const exists = (file: string) => readFile(file).then(() => true, () => false);
+
+  test("starting jade moves .env and the keys in models.json to their new places", async () => {
+    const { home, host, models, reports } = await setup(`${ENV_A}JADE_MAX_TOKENS=64K\nOPENAI_API_KEY=ko\nOPENAI_MODEL=o1\nJADE_IDLE_TIMEOUT=30\n`);
+    try {
+      expect(models.current()!.model).toBe("m1");
+      const file = await raw(home);
+      const text = JSON.stringify(file);
+      const keys = await credentials(home);
+      expect(Object.values(keys).sort()).toEqual(["ka", "kb", "ko"]);
+      expect(text).not.toMatch(/"k[abo]"/);
+      // 每个服务指着自己的密钥；.env 里以前用过的另一个服务也记下来了
+      const by = Object.fromEntries(file.services.map((s) => [s.models[0]!.name, s]));
+      expect([keys[by.m1!.key!], keys[by.m2!.key!], keys[by.o1!.key!]]).toEqual(["ka", "kb", "ko"]);
+      expect(file.services.filter((s) => s.current).map((s) => s.current)).toEqual(["m1"]);
+      expect(by.m1!.models[0]!.settings).toEqual({ JADE_MAX_TOKENS: "64K" });
+      expect(JSON.parse(await readFile(path.join(home, "config.json"), "utf8"))).toEqual({ "jade/models": { idleTimeout: "30" } });
+      expect(await exists(path.join(home, ".env"))).toBe(false);
+      expect(reports.filter((r) => r.includes("jade/models"))).toEqual([]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("lines of .env that are not jade's, and comments, stay", async () => {
+    const { home, host } = await setup(`# mine\n${ENV_A}OTHER=1\n`);
+    try {
+      expect(await readFile(path.join(home, ".env"), "utf8")).toBe("# mine\nOTHER=1\n");
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("a .env whose key is in the shell still works and is left alone", async () => {
+    process.env.OPENAI_COMPAT_API_KEY = "from-shell";
+    const env = "JADE_PROVIDER=openai-compat\nOPENAI_COMPAT_BASE_URL=https://z.example/v1\nOPENAI_COMPAT_MODEL=z1\n";
+    const { home, host, models } = await setup(env);
+    try {
+      expect(models.current()!.model).toBe("z1");
+      expect(await readFile(path.join(home, ".env"), "utf8")).toBe(env);
+      expect(await readFile(path.join(home, ".credentials.json"), "utf8")).not.toContain("from-shell");
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("when .credentials.json cannot be read, .env and models.json are not touched", async () => {
+    const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-model-")));
+    tmp.push(home);
+    await writeFile(path.join(home, ".credentials.json"), "{ broken");
+    await writeFile(path.join(home, ".env"), ENV_A);
+    await writeFile(path.join(home, "models.json"), JSON.stringify(SERVICES));
+    await expect(importEnvFile(path.join(home, ".env"), path.join(home, "config.json"), storeOf(home), {})).rejects.toThrow("secrets for jade/models");
+    expect(await readFile(path.join(home, ".env"), "utf8")).toBe(ENV_A);
+    expect(await readFile(path.join(home, "models.json"), "utf8")).toBe(JSON.stringify(SERVICES));
+    expect(await readFile(path.join(home, ".credentials.json"), "utf8")).toBe("{ broken");
+  });
+
+  test("the model chosen with /model is the current one after a restart; removing a service removes its key", async () => {
+    const { home, host, ctx, command, models } = await setup();
+    try {
+      await command.run("m2", ctx);
+      const file = await raw(home);
+      expect(file.services.filter((s) => s.current).map((s) => s.current)).toEqual(["m2"]);
+      expect(await readCurrent(home)).toContain("OPENAI_COMPAT_API_KEY=kb");
+      const a = (await models.services!()).find((s) => s.baseURL === "https://a.example/v1")!;
+      await models.deleteService!(a.id);
+      expect(Object.values(await credentials(home))).toEqual(["kb"]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("a model set in the shell wins but does not become the saved one", async () => {
+    process.env.OPENAI_COMPAT_MODEL = "tmp-model";
+    const { home, host, ctx, command, shared, models } = await setup();
+    try {
+      expect(models.current()!.model).toBe("tmp-model");
+      shared.selects.push(undefined);
+      await command.run("", ctx);
+      expect((await raw(home)).services.filter((s) => s.current).map((s) => s.current)).toEqual(["m1"]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("a service added by another jade can be used without a restart, with its key", async () => {
+    const { home, host, models } = await setup();
+    try {
+      await storeOf(home).update((all) => void all.push({ env: { JADE_PROVIDER: "openai-compat", OPENAI_COMPAT_BASE_URL: "https://n.example/v1", OPENAI_COMPAT_API_KEY: "kn" }, models: [{ name: "n1", settings: {} }] }));
+      let auth: string | null = null;
+      respond = (_url, init) => {
+        auth = new Headers(init.headers).get("authorization");
+        return new Response("no", { status: 400 });
+      };
+      await models.complete({ system: [], messages: [{ role: "user", content: [{ kind: "text", text: "hi", origin: { by: "user" }, trust: "trusted" }] }], tools: [] } as unknown as ModelRequest, { model: "n1", signal: new AbortController().signal }).catch(() => {});
+      expect(auth as string | null).toBe("Bearer kn");
+    } finally {
+      await host.close();
+    }
   });
 });

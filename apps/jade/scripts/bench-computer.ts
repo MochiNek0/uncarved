@@ -6,7 +6,7 @@
 //                                 [--computer labels=false,ring=false] [--web window|jade]
 //
 // 它真的会操作这台电脑：运行期间别碰键鼠，鼠标移到屏幕左上角能停下当前任务（computer 工具的急停）。
-// 每次运行用 jade -p --json，JADE_COMPUTER=1，临时 JADE_HOME（从 ~/.jade 或 $JADE_HOME 复制 .env、models.json、config.json，
+// 每次运行用 jade -p --json，JADE_COMPUTER=1，临时 JADE_HOME（从 ~/.jade 或 $JADE_HOME 复制 .env、.credentials.json、models.json、config.json，
 // 审批模式由 --mode 决定），工作目录是一个新的空目录。模型就是 models.json 里当前的那个。
 // 结果写到 <JADE_HOME>/bench/computer/<时间>-<label>/：report.json 和每次运行的会话日志。
 
@@ -228,7 +228,7 @@ async function main() {
 
   const realHome = process.env.JADE_HOME || path.join(os.homedir(), ".jade");
   const home = mkdtempSync(path.join(os.tmpdir(), "jade-bench-home-"));
-  for (const f of [".env", "models.json", "config.json"]) if (existsSync(path.join(realHome, f))) copyFileSync(path.join(realHome, f), path.join(home, f));
+  for (const f of [".env", ".credentials.json", "models.json", "config.json"]) if (existsSync(path.join(realHome, f))) copyFileSync(path.join(realHome, f), path.join(home, f));
   const configFile = path.join(home, "config.json");
   const config = existsSync(configFile) ? (JSON.parse(readFileSync(configFile, "utf8")) as Record<string, Record<string, unknown>>) : {};
   config["jade/approval"] = { ...config["jade/approval"], mode: o.mode };
