@@ -496,4 +496,17 @@ OpenAI 12-14 发布的 Skydive（ChatGPT 的 macOS 桌面版里，Pro 和 Busine
    - 看完最后一段却说前面都没看：记录按标题和取整的总长认，放到结尾时总长变了一点。现在差不到 2 秒算同一个。
    - 模型自己点播放的那一遍，放到结尾没停住：每次 `watch` 收尾都把守着结尾的定时器清掉了。现在 `watch` 之后也守着（`dom.js` 的 `keepFromEnd`），重放换了来源也认；jade 三分钟没读这一页就不管了，留给用户自己看。
    - 测试：`computer-chrome-tab.test.ts`（指示的那行字和圈的位置、不进控件列表和文字、不算页面变化、截图时藏着、做完去掉），`computer-jade-browser.test.ts`（`frames` 按时间截、裁剪区域、声音那句）。标签组的标题没有自动测（要读扩展里的 `chrome.tabGroups`），等用户在真机上看。
+13. **指定浏览器个人资料、一轮里不换账户**（2026-12-24，用户问几个个人资料都装了扩展时会怎样）：
+   - 以前用最先连上的那个；它断开了就换到下一个，任务做到一半可能换了账户。
+   - 扩展 0.8 给每个个人资料随机生成一个编号，存在 `storage.local`，连上时报（`hello.profile`）。扩展不知道自己在哪个个人资料，jade 在各个人资料的 `Local Extension Settings/<扩展 ID>` 里找这串字（`user-browser.ts` 的 `profileOf`，浏览器开着也读得到），不用多要权限。
+   - 指定：`/computer profile`、设置页，存成配置 `browserProfile`（`Chrome/Profile 3`）。没连着时开的也是它；连不上就用 jade 自己的浏览器并说明原因，不用别的个人资料。
+   - 没指定：用户最近在用的那个（扩展报 `focused`，窗口切到前面时推 `focus` 事件）。
+   - 主会话的一轮里（`WebTask`）第一次用网页时挑定，之后的 `use_computer` 都用它。断开了等 5 s，不回来就报错，不换；下一轮重新挑。挑定的是 jade 自己的浏览器时也不换。
+   - 几个旧版扩展都连着时一起更新：旧的不报编号，认不出是不是指定的那个。
+14. **jade 没开时扩展页上不再有错误**（同一天，用户说的）：WebSocket 连不上时浏览器自己记一条 `ERR_CONNECTION_REFUSED`，代码拦不住，扩展每 30 s 试一次就一直有。0.8.1 先用 `fetch`（`no-cors`）问一声，有回音才开 WebSocket；`fetch` 连不上不记。没有改用 native messaging（要多一个权限，还要给每个浏览器在注册表里登记程序）。
+15. **看得出是哪个标签页**（同一天，用户说不如 Claude in Chrome 明显）：
+   - 扩展 0.9 又用标签组（`tabGroups` 权限）：jade 干活时它的标签页在绿色的 jade 组里，一次 `use_computer` 做完、jade 退出时解散（`cdp.mark`）。0.5 的问题是组一直留着，Chrome 存了下来；把标签页都移出来，存的那份也删了（真的 Chrome 159 上看 `Sync Data/LevelDB`：解散的有删除记录，不解散的留着）。干活时浏览器被关掉的话还会留下一个。用户自己的组不动；扩展中途重新加载过，按名字和颜色认出自己的组。
+   - 页面里：边框加粗、加一圈光晕，那行字放到底下中间。光晕不动：无限循环的动画会让后台标签页的 `Page.captureScreenshot` 偶尔没有回音，等满 20 s（八次里四次有，去掉以后四次都没有），截图时暂停也不行。
+   - 那行字的样式改用 `adoptedStyleSheets`：`<style>` 在内容策略严的网站（GitHub）上会被拦，字出不来。
+   - 一次 `use_computer` 做完就断开 debugger（`ChromeTab.rest`，扩展的 `cdp.close`），提示条不再一直挂到 jade 退出；标签页留着，下次接上同一个。对话框开着时不断开：重新接上以后 DevTools 不再报它。提示条上写的是扩展的名字，改成 Jade（0.9.1）。
 

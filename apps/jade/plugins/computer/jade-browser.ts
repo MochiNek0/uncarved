@@ -15,6 +15,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
 import { loadMore, mediaOnScreen, toScreen, type DomMedia, type Snapshot } from "./browser.ts";
+import type { ProfileId } from "./chrome-tab.ts";
 import { StoppedError, type Driver, type Element, type Playback, type Sound, type Page, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 
 /** 窗口列表里 jade 的浏览器的编号：真窗口的句柄都是正数 */
@@ -206,9 +207,9 @@ export class DialogOpen extends Error {
 export const OVERLAY_ID = "__jade_overlay";
 
 /**
- * 用户的 Chrome 里 jade 的窗口上的指示（2026-12-23，用户说完全看不出扩展在干什么）：视口一圈细框表示 jade 在操作、一个移到要点的地方的圈、
- * 左下角一行字说在做什么（字是 ::after 的 content，不在 DOM 文字里，innerText、dom.js 都读不到）。pointer-events: none，不挡点击。
- * 标签栏上看哪个标签页是 jade 在用的：图标换成 jade 的，去掉时换回来（不用标签组：Chrome 会把它存下来，扩展删不掉）。
+ * 用户的 Chrome 里 jade 的窗口上的指示（2026-12-23，用户说完全看不出扩展在干什么）：视口一圈边框和光晕表示 jade 在操作、一个移到要点的地方的圈、
+ * 底下中间一行字说在做什么（字是 ::after 的 content，不在 DOM 文字里，innerText、dom.js 都读不到）。pointer-events: none，不挡点击。
+ * 标签栏上看哪个标签页是 jade 在用的：图标换成 jade 的，去掉时换回来；扩展还把它放进 jade 标签组（background.js 的 mark），做完解散。
  * 颜色是吉祥物的玉色（plugins/tui/mascot.ts）：主色 #00a86b，白字的底用深一级的 #00744c，小字才看得清。
  * 截图前藏起来（veil），模型看到的是页面本身。__jadeOverlay({ text, x, y }) 更新，{ veil: true / false } 藏 / 显，{ clear: true } 去掉
  */
@@ -216,22 +217,30 @@ let overlayCache: string | undefined;
 const overlaySource = () => (overlayCache ??= `(() => {
   if (globalThis.__jadeOverlay) return;
   const ID = "${OVERLAY_ID}";
+  // 那行字的 ::after：用构造的样式表，内容策略管不到（<style> 在 GitHub 这类网站上被拦，字出不来）。页面可能整个换掉列表：每一步补上
+  let sheet;
+  const styled = () => {
+    if (!sheet) { sheet = new CSSStyleSheet(); sheet.replaceSync("#" + ID + " .t::after{content:attr(data-text)}"); }
+    if (!document.adoptedStyleSheets.includes(sheet)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  };
   const make = () => {
     let o = document.getElementById(ID);
     if (o) return o;
     o = document.createElement("div");
     o.id = ID;
     o.setAttribute("aria-hidden", "true");
-    o.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;border:3px solid rgba(0,168,107,.7);box-sizing:border-box;margin:0;padding:0;";
-    const st = document.createElement("style");
-    st.textContent = "#" + ID + " .t::after{content:attr(data-text)}";
+    o.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;border:4px solid #00a86b;box-sizing:border-box;margin:0;padding:0;";
+    // 光晕不做一明一暗的动画：一直在动的动画会让后台标签页的截图偶尔卡满 20 s，截图时暂停它也一样（2026-12-24）
+    const g = document.createElement("div");
+    g.className = "g";
+    g.style.cssText = "position:absolute;inset:0;box-shadow:inset 0 0 36px 10px rgba(0,168,107,.8);opacity:.9;";
     const p = document.createElement("div");
     p.className = "p";
     p.style.cssText = "position:fixed;left:0;top:0;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;border:3px solid #00a86b;background:rgba(0,168,107,.22);box-shadow:0 0 0 4px rgba(255,255,255,.75);transition:transform .25s ease;display:none;box-sizing:border-box;";
     const t = document.createElement("div");
     t.className = "t";
-    t.style.cssText = "position:fixed;left:12px;bottom:12px;max-width:70%;padding:4px 12px;border-radius:999px;background:#00744c;color:#fff;font:600 12px/18px system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 2px 8px rgba(0,0,0,.25);";
-    o.append(st, p, t);
+    t.style.cssText = "position:fixed;left:50%;bottom:20px;transform:translateX(-50%);max-width:70%;padding:7px 16px;border-radius:999px;background:#00744c;color:#fff;font:600 13px/20px system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 2px 12px rgba(0,0,0,.35);";
+    o.append(g, p, t);
     (document.documentElement || document).appendChild(o);
     return o;
   };
@@ -276,6 +285,7 @@ const overlaySource = () => (overlayCache ??= `(() => {
   globalThis.__jadeOverlay = (a) => {
     if (a.clear) { const o = document.getElementById(ID); if (o) o.remove(); unmark(); return true; }
     const o = make();
+    styled();
     mark();
     if (a.veil !== undefined) {
       o.style.visibility = a.veil ? "hidden" : "visible";
@@ -353,6 +363,8 @@ export abstract class CdpTab {
   abstract close(): void;
   /** 截屏流开着（awake） */
   private casting = false;
+  /** 做完一次、断开了（ChromeTab.rest）时那一页的标题：标签页还在，窗口列表里照样写。接着时 undefined */
+  restTitle?: string;
   /** 开着的对话框。Page.enable 以后对话框归 DevTools 管，不回答页面就一直停着，发给页面的命令都没有回音 */
   dialog?: Dialog;
   private onDialog = new Set<() => void>();
@@ -724,6 +736,22 @@ export class JadeBrowser extends CdpTab {
   }
 }
 
+/** 主会话的一轮（index.ts）：里面的 use_computer 都用同一个浏览器、同一个个人资料。第一次用网页时记下挑了哪个 */
+export interface WebTask {
+  choice?: { tab: CdpTab; profile?: ProfileId };
+}
+
+/** 用户的浏览器里的标签页（chrome-tab.ts 的 ChromeTab） */
+type UserTab = CdpTab & {
+  readonly available: boolean;
+  /** 连着的扩展旧了就让它换成 jade 带的版本 */
+  update?(signal: AbortSignal): Promise<void>;
+  refresh?(): Promise<void>;
+  select?(): ProfileId | undefined;
+  pin?(id: ProfileId): void;
+  readonly where?: string;
+};
+
 /**
  * 桌面驱动外面再包一层：active 是 "browser" 时驱动的方法都转给 jade 的浏览器。
  * 浏览器那边用不上的（OCR、编号画在图上、后台模式的 UIA 接口、watch）给出空的结果或者报错，tool.ts 照常退回别的办法
@@ -732,10 +760,13 @@ export function jadeBrowserDriver(
   base: Driver,
   tabs: {
     jade: JadeBrowser;
-    /** update：连着的扩展旧了就让它换成 jade 带的版本 */
-    chrome?: { readonly available: boolean; update?(signal: AbortSignal): Promise<void> } & CdpTab;
+    chrome?: UserTab;
     /** 扩展没连着时：把装了扩展的浏览器开起来、等它连上（index.ts 的 openUserChrome）；没有这样的浏览器时什么都不做 */
     launch?(signal: AbortSignal): Promise<void>;
+    /** 现在是哪一轮；不给时每次 open 都重新挑 */
+    task?(): WebTask | undefined;
+    /** 用户指定的个人资料：连不上、用了 jade 自己的浏览器时告诉模型 */
+    wanted?(): string | undefined;
   },
 ): Driver & { open(url: string, signal: AbortSignal): Promise<string> } {
   let active: "desktop" | "browser" = "desktop";
@@ -745,13 +776,25 @@ export function jadeBrowserDriver(
   const t = () => cur ?? pick();
   /** 扩展没连着时先试着把用户装了扩展的浏览器开起来，再挑。新开的浏览器窗口会到前面来：把原来的窗口换回去，用户可能正在打字 */
   const choose = async (signal: AbortSignal) => {
+    const task = tabs.task?.();
+    if (task?.choice) {
+      // 这一轮里挑过了：不换。那个个人资料断开了由 ready 报错，不换到别的账户
+      if (task.choice.profile !== undefined) tabs.chrome?.pin?.(task.choice.profile);
+      return (cur = task.choice.tab);
+    }
+    await tabs.chrome?.update?.(signal);
+    await tabs.chrome?.refresh?.();
     if (tabs.launch && tabs.chrome && !tabs.chrome.available) {
       const front = await base.foreground(signal).catch(() => undefined);
       await tabs.launch(signal);
       if (front !== undefined && base.activate && (await base.foreground(signal).catch(() => front)) !== front) await base.activate(front, signal).catch(() => undefined);
     }
     if (tabs.chrome?.available) await tabs.chrome.update?.(signal);
-    return pick();
+    await tabs.chrome?.refresh?.();
+    const tab = pick();
+    const profile = tab === tabs.chrome ? tabs.chrome.select?.() : undefined;
+    if (task) task.choice = { tab, ...(profile !== undefined ? { profile } : {}) };
+    return tab;
   };
   let recent: { at: number; texts?: string[] } | undefined;
   let baseline: string | undefined;
@@ -843,7 +886,7 @@ export function jadeBrowserDriver(
       const x = t().dialog;
       if (x) return `${x.type === "beforeunload" ? `not opened yet: ${url}` : `opened ${url}`}. ${aboutDialog(x)}; answer it with its buttons in the element list`;
       if (r.error) throw new Error(`could not open ${url}: ${r.error}`);
-      const where = t().kind === "chrome" ? "jade's tab in the user's browser" : "jade's browser";
+      const where = t().kind === "chrome" ? `jade's tab in the user's browser${tabs.chrome?.where ? ` (${tabs.chrome.where})` : ""}` : `jade's browser${tabs.wanted?.() ? ` (without the user's sign-ins: the browser profile they chose, ${tabs.wanted()}, is not connected)` : ""}`;
       return r.loaded ? `opened ${url} in ${where}` : `opened ${url} in ${where} (it had not finished loading after ${LOAD_MS / 1000} s)`;
     },
     async screenshot(maxSide, signal, quality, mark) {
@@ -1206,13 +1249,15 @@ export function jadeBrowserDriver(
     rest() {
       // use_computer 做完了：去掉指示
       doing = "";
-      if (!cur?.isOpen) return;
-      void cur.overlay({ clear: true }).catch(() => undefined);
+      if (!cur) return;
+      const open = cur.isOpen;
       void cur.rest().catch(() => undefined);
+      // 用户的浏览器里 rest 自己先去掉指示再断开
+      if (open && cur.kind === "jade") void cur.overlay({ clear: true }).catch(() => undefined);
     },
     async windows(signal) {
       const list = base.windows ? await base.windows(signal) : [];
-      const t = !!cur?.isOpen ? await title().catch(() => "") : "";
+      const t = cur?.isOpen ? (cur.restTitle ?? (await title().catch(() => ""))) : "";
       // 用户的 Chrome 里的那个窗口也叫 jade browser，标题后面说在哪里（模型据此知道登录状态是用户的）
       const name = (cur ?? (tabs.chrome?.available ? tabs.chrome : tabs.jade)).kind === "chrome" ? `${JADE_BROWSER_APP} (a tab in the user's browser)` : JADE_BROWSER_APP;
       const own: WindowInfo = { id: JADE_BROWSER_ID, title: t ? `${t} - ${name}` : name, app: JADE_BROWSER_APP, minimized: false, active: on() };

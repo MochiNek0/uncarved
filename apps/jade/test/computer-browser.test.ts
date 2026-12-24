@@ -21,7 +21,7 @@ describe("extension", () => {
   });
 
   test("background.js connects to the bridge's port", () => {
-    expect(readFileSync(path.join(EXT, "background.js"), "utf8")).toContain("ws://127.0.0.1:47615/jade");
+    expect(readFileSync(path.join(EXT, "background.js"), "utf8")).toContain('"127.0.0.1:47615/jade"');
   });
 });
 

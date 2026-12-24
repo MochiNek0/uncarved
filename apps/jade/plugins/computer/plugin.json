@@ -20,6 +20,9 @@
       "default": true,
       "description": "(Windows) in watch, record the sound playing on the computer and turn what is said into text on this computer, once /computer speech has installed speech recognition; false: never record"
     },
+    "browserProfile": {
+      "description": "(Windows) the browser profile with jade's extension that web tasks use, e.g. \"Chrome/Profile 3\"; /computer profile sets it; default: the one you used last"
+    },
     "readModel": {
       "description": "the model that reads those close-ups (it must see images); default: the computer sub-agent's model"
     }

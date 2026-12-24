@@ -38,8 +38,11 @@ const MAX_PENDING = 8;
 
 /** 一条连接（一个装了扩展的浏览器个人资料） */
 export interface Conn {
-  /** 扩展连上时报的：manifest 的版本、脚本自己的版本（0.7.1 起；没有就是旧脚本，哪怕 version 是新的）、浏览器的 userAgent */
-  hello?: { version?: string; code?: string; agent?: string; cdp?: boolean };
+  /**
+   * profile（0.8 起）：这个个人资料的编号，重连、重新加载以后不变。focused（0.8 起）：用户最近一次用它的窗口的时刻，之后的 focus 事件接着更新。
+   * 扩展连上时报的：manifest 的版本、脚本自己的版本（0.7.1 起；没有就是旧脚本，哪怕 version 是新的）、浏览器的 userAgent
+   */
+  hello?: { version?: string; code?: string; agent?: string; cdp?: boolean; profile?: string; focused?: number };
   request<T>(cmd: string, args: object, signal: AbortSignal, ms?: number): Promise<T>;
   /** 扩展推过来的事件（0.3 起：jade 的标签页上的 CDP 事件，chrome-tab.ts）；返回取消函数 */
   onEvent(fn: (e: { name: string; data: Record<string, unknown> }) => void): () => void;
@@ -322,6 +325,7 @@ export function startBridge(opts: BridgeOptions): Bridge {
         }
         if (m.event && typeof m.event.name === "string") {
           const e = { name: m.event.name, data: (m.event.data ?? {}) as Record<string, unknown> };
+          if (e.name === "focus" && typeof e.data.at === "number") conn.hello = { ...conn.hello, focused: e.data.at };
           for (const l of listeners) l(e);
           return;
         }

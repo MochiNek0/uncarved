@@ -63,7 +63,8 @@
   ] },
   // 不读 ~/.claude/CLAUDE.md（默认在 $JADE_HOME 里没有 AGENTS.md / CLAUDE.md 时用它作用户指令）
   "jade/prompts": { "claudeInstructions": false },
-  // computer use（Beta）：/computer on|off 改的就是 enabled；model 是子会话用的模型（要能看图片），不写时用会话的模型
+  // computer use（Beta）：/computer on|off 改的就是 enabled；model 是子会话用的模型（要能看图片），不写时用会话的模型。
+  // browserProfile（Windows）是网页任务用哪个浏览器个人资料（"Chrome/Profile 3"），/computer profile 改它，不写时用你最近在用的那个
   "jade/computer": { "enabled": true, "model": "claude-sonnet-5-5" },
   // 自动更新：enabled 控制启动和每 6 小时的检查，auto 控制是否后台安装，channel 是 stable（npm latest）或 prerelease（npm latest 和 next 里更新的那个）
   "jade/update": { "enabled": true, "auto": true, "channel": "stable" },

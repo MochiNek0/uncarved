@@ -46,6 +46,10 @@ let chromeTab: import("./chrome-tab.ts").ChromeTab | undefined;
 let browserWindow = false;
 /** 配置 userChrome: false：不在用户的 Chrome 里开 jade 的窗口，只用 jade 自己的浏览器（评测台 --web jade） */
 let userChrome = true;
+/** 配置 browserProfile（/computer profile 改它）：用哪个个人资料（user-browser.ts 的 profileKey，例如 Chrome/Profile 3）；不设时用用户最近在用的 */
+let browserProfile: string | undefined;
+/** 正在做的 use_computer 是哪一轮的：一轮里不换个人资料（jade-browser.ts 的 WebTask） */
+let webTask: import("./jade-browser.ts").WebTask | undefined;
 let browserLoading: Promise<typeof import("./browser.ts")> | undefined;
 
 /**
@@ -186,7 +190,7 @@ const newDriver = (): Driver => {
   const d = driverFactory!();
   void startBrowser();
   // 网页只有一条路：jade 的窗口（用户的 Chrome 里经扩展，或者 jade 自己的浏览器）。桌面驱动不再拼扩展读到的网页（2026-12-23 去掉）
-  return jadeModule && jadeBrowser ? jadeModule.jadeBrowserDriver(d, { jade: jadeBrowser, ...(chromeTab ? { chrome: chromeTab, launch: openUserChrome } : {}) }) : d;
+  return jadeModule && jadeBrowser ? jadeModule.jadeBrowserDriver(d, { jade: jadeBrowser, ...(chromeTab ? { chrome: chromeTab, launch: openUserChrome, task: () => webTask, wanted: () => browserProfile } : {}) }) : d;
 };
 
 /** 浏览器开着时扩展最迟这么久连上来（每 30 s 试一次） */
@@ -207,12 +211,13 @@ async function openUserChrome(signal: AbortSignal): Promise<void> {
   await startBrowser();
   if (!bridge || bridge.error()) return;
   const { findUserBrowser, isRunning, openUserBrowser } = await import("./user-browser.ts");
-  const found = await findUserBrowser(extensionDir(home));
+  const found = await findUserBrowser(extensionDir(home), process.env, browserProfile);
   if (!found) return;
   const until = async (end: number) => {
     while (!tab.available && Date.now() < end) {
       await new Promise((r) => setTimeout(r, 100));
       signal.throwIfAborted();
+      await tab.refresh();
     }
     return tab.available;
   };
@@ -234,10 +239,43 @@ async function prepareJadeBrowser(home: string): Promise<void> {
   const exe = findBrowser(process.env);
   if (!exe) return;
   const mod = await import("./jade-browser.ts");
-  if (platform === "windows" && userChrome) chromeTab = new (await import("./chrome-tab.ts")).ChromeTab(() => bridge, shippedVersion());
+  if (platform === "windows" && userChrome) chromeTab = new (await import("./chrome-tab.ts")).ChromeTab(() => bridge, shippedVersion(), {
+    wanted: () => browserProfile,
+    async of(id) {
+      const { listUserBrowsers, profileKey, profileOf } = await import("./user-browser.ts");
+      const b = await profileOf(id, await listUserBrowsers(extensionDir(home)));
+      return b && profileKey(b);
+    },
+  });
   jadeBrowser = new mod.JadeBrowser({ exe, profile: mod.browserProfile(home), headless: !browserWindow });
   // 最后才记：别处看到它有了就当都准备好了
   jadeModule = mod;
+}
+
+/** 装了扩展的个人资料，连着的打上标记；指定的那个现在没装时也列出来 */
+async function profileChoices(): Promise<{ key: string; label: string; connected: boolean }[]> {
+  if (platform !== "windows" || !home) return [];
+  const { listUserBrowsers, profileKey, profileLabel, profileOf } = await import("./user-browser.ts");
+  const list = await listUserBrowsers(extensionDir(home));
+  const live = new Set<string>();
+  for (const c of bridge?.conns() ?? []) {
+    const b = c.hello?.profile ? await profileOf(c.hello.profile, list) : undefined;
+    if (b) live.add(profileKey(b));
+  }
+  const out = list.map((b) => ({ key: profileKey(b), label: profileLabel(b), connected: live.has(profileKey(b)) }));
+  if (browserProfile && !out.some((x) => x.key === browserProfile)) out.push({ key: browserProfile, label: `${browserProfile} (jade's extension is not installed there)`, connected: false });
+  return out;
+}
+
+/** /computer、/computer profile 里的个人资料一段 */
+async function profileStatus(): Promise<string> {
+  const all = await profileChoices();
+  if (!all.length) return "";
+  return (
+    `Browser profile for web tasks: ${browserProfile ? all.find((x) => x.key === browserProfile)!.label : "auto (the one you used last)"}. A task stays in the profile it started in.\n` +
+    all.map((x, i) => `  ${i + 1}. ${x.label}${x.connected ? ", connected" : ""}${x.key === browserProfile ? ", chosen" : ""}\n`).join("") +
+    "/computer profile <number> chooses one, /computer profile auto goes back.\n"
+  );
 }
 
 /** /computer 里说浏览器扩展接上了没有 */
@@ -253,7 +291,7 @@ function browserStatus(): string {
     }
     return old
       ? `Browser extension: connected (${agents}), but an older version: reload it in chrome://extensions (it asks for the debugger permission). Until then web tasks run in jade's own browser.\n`
-      : `Browser extension: connected (${agents}). Web tasks run in a tab of jade's own in this browser, with your sign-ins, through the debugger, without your mouse and keyboard (Chrome shows a "started debugging" bar meanwhile).\n`;
+      : `Browser extension: connected (${agents}). Web tasks run in a tab of jade's own in this browser, with your sign-ins, through the debugger, without your mouse and keyboard (the browser shows a "Jade started debugging" bar while it works).\n`;
   }
   const why = extensionError ?? bridge?.error() ?? bridge?.rejected();
   const dir = home ? extensionDir(home) : "the browser-extension folder in jade's home";
@@ -271,13 +309,20 @@ export default definePlugin({
     home = ctx.home;
     browserWindow = ctx.config.browserWindow === true || ctx.config.browserWindow === "true";
     userChrome = !(ctx.config.userChrome === false || ctx.config.userChrome === "false");
+    browserProfile = typeof ctx.config.browserProfile === "string" && ctx.config.browserProfile.trim() ? ctx.config.browserProfile.trim() : undefined;
     await startBrowser();
     const configFile = path.join(ctx.home, "config.json");
     /** 开、关（/computer on|off 和设置页）：从下一个会话起 */
     const turn = async (value: boolean) => {
-      await setEnabled(configFile, value);
+      await setConfig(configFile, { enabled: value });
       on = value || process.env.JADE_COMPUTER === "1";
       await startBrowser();
+    };
+    /** 换个人资料：从下一轮起。undefined：用户最近在用的 */
+    const chooseProfile = async (key: string | undefined) => {
+      await setConfig(configFile, { browserProfile: key });
+      browserProfile = key;
+      launchFailedAt = 0;
     };
 
     // 桌面版设置里的"插件"页：和 /computer 改的是同一份
@@ -300,6 +345,17 @@ export default definePlugin({
         if (platform === "windows") {
           const status = browserStatus().trim();
           if (on && status) fields.push({ kind: "note", text: status, tone: (bridge?.conns().length ?? 0) > 0 ? "ok" : "warn" });
+          const profiles = on && userChrome ? await profileChoices() : [];
+          if (profiles.length) {
+            fields.push({
+              kind: "choice",
+              key: "browserProfile",
+              label: "Browser profile for web tasks",
+              hint: "Which browser profile, with its sign-ins, jade opens its tab in. A task stays in the profile it started in.",
+              value: browserProfile ?? "",
+              options: [{ label: "Auto (the one you used last)", value: "" }, ...profiles.map((p) => ({ label: p.connected ? `${p.label}, connected` : p.label, value: p.key }))],
+            });
+          }
           const speech = await import("./speech.ts");
           const installed = speech.speechInstalled(ctx.home);
           fields.push({
@@ -316,6 +372,11 @@ export default definePlugin({
         return fields;
       },
       async set(key, value) {
+        if (key === "browserProfile" && typeof value === "string") {
+          if (value && !(await profileChoices()).some((p) => p.key === value)) throw new Error(`jade's extension is not installed in ${value}`);
+          await chooseProfile(value || undefined);
+          return value ? `Web tasks use ${value} from the next request.` : "Web tasks use the browser profile you used last.";
+        }
         if (key !== "enabled" || typeof value !== "boolean") throw new Error(`unknown setting ${key}`);
         if (platform === undefined) throw new Error(`computer use is not available on ${process.platform}`);
         await turn(value);
@@ -332,13 +393,29 @@ export default definePlugin({
 
     ctx.service<Commands>("commands@1")?.register({
       name: "computer",
-      args: "[on|off|speech|browser [hide]]",
+      args: "[on|off|speech|browser [hide]|profile [number|auto]]",
       description: "computer use (beta): the model sees the screen and uses the mouse and keyboard",
       instant: true,
       async run(args, cmd) {
         const arg = args.trim();
-        if (arg !== "" && arg !== "on" && arg !== "off" && arg !== "speech" && arg !== "browser" && arg !== "browser hide") return "usage: /computer [on|off|speech|browser [hide]]";
+        if (arg !== "" && arg !== "on" && arg !== "off" && arg !== "speech" && arg !== "browser" && arg !== "browser hide" && !/^profile(\s|$)/.test(arg)) return "usage: /computer [on|off|speech|browser [hide]|profile [number|auto]]";
         if (platform === undefined) return `Computer use (beta) is not available on ${process.platform}.`;
+        if (/^profile(\s|$)/.test(arg)) {
+          if (platform !== "windows") return "Working in your own browser through the extension is only available on Windows.";
+          const pick = arg.slice("profile".length).trim();
+          const all = await profileChoices();
+          if (!pick) return (await profileStatus()) || browserStatus();
+          const found = pick === "auto" ? undefined : (/^\d+$/.test(pick) ? all[Number(pick) - 1] : all.find((p) => p.key.toLowerCase() === pick.toLowerCase()));
+          if (pick !== "auto" && !found) return `There is no browser profile "${pick}" with jade's extension.\n${(await profileStatus()) || browserStatus()}`;
+          try {
+            await chooseProfile(found?.key);
+          } catch (e) {
+            return `Could not update ${configFile}: ${e instanceof Error ? e.message : String(e)}`;
+          }
+          return found
+            ? `Web tasks use ${found.label} from your next request; jade opens it when it is not running. If it cannot be reached, they run in jade's own browser, never in another profile.`
+            : "Web tasks use the browser profile you used last, from your next request.";
+        }
         if (arg === "browser" || arg === "browser hide") {
           // jade 自己的浏览器开成看得见的窗口，用户在里面登录要用的网站（登录状态存在它的用户目录里）；hide 回到无头
           await loadJadeBrowser();
@@ -384,6 +461,7 @@ export default definePlugin({
             "When on, the model hands screen work to a sub-agent (use_computer) that sees screenshots and clicks and types; each action goes through approval like other tools.\n" +
             linux +
             (on ? browserStatus() : "") +
+            (on && userChrome ? await profileStatus() : "") +
             speech +
             `${platform === "windows" ? "" : `The ${platform === "macos" ? "macOS" : "Linux"} driver has only run in CI so far. `}/computer on|off turns it on or off from the next session.`
           );
@@ -537,6 +615,8 @@ export default definePlugin({
     }
 
     if (!ctx.session.canSpawn) return;
+    /** 这一轮的网页在哪个个人资料里做（WebTask） */
+    let web: import("./jade-browser.ts").WebTask = {};
     /** 跑完、还没记进日志的子会话用量，按 use_computer 调用的 toolUseId */
     const usage = new Map<string, { usage: Usage; byModel: Record<string, Usage> }>();
     const useComputer = useComputerTool({
@@ -573,9 +653,11 @@ export default definePlugin({
             async () => {
               // 操作屏幕期间桌面版的窗口不出现在截图里（看不到、也点不到 jade 自己）；别的时候用户截图照常有它
               const reveal = (await ctx.service<UI>("ui@1")?.conceal?.()) ?? (() => {});
+              webTask = web;
               try {
                 return await useComputer.execute(input, tctx);
               } finally {
+                webTask = undefined;
                 reveal();
                 // jade 的窗口上的指示（"jade · click …"）去掉
                 driver?.rest?.();
@@ -609,6 +691,7 @@ export default definePlugin({
         if (e.type !== "turn.ended") return;
         // 前面子会话的前情只带给同一轮里的下一个：下一轮是用户的新请求，屏幕也可能变了
         useComputer.newTurn();
+        web = {};
         // 同 jade/task：被中断的调用不经过 tool.after，还没记的用量在一轮结束时记上（宽限期之后才到的下一轮结束时记）
         const left = [...usage];
         usage.clear();
@@ -640,8 +723,8 @@ async function prewarm(): Promise<void> {
   } catch {}
 }
 
-/** 改 config.json 里的 "jade/computer".enabled，别的配置原样留下；先写临时文件再改名 */
-async function setEnabled(file: string, value: boolean): Promise<void> {
+/** 改 config.json 里 "jade/computer" 的几项（undefined：去掉那项），别的配置原样留下；先写临时文件再改名 */
+async function setConfig(file: string, change: Record<string, unknown>): Promise<void> {
   let raw: Record<string, unknown> = {};
   try {
     raw = JSON.parse(await readFile(file, "utf8"));
@@ -650,7 +733,7 @@ async function setEnabled(file: string, value: boolean): Promise<void> {
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("expected an object of plugin ids");
   const section = raw["jade/computer"];
-  raw["jade/computer"] = { ...(typeof section === "object" && section !== null && !Array.isArray(section) ? section : {}), enabled: value };
+  raw["jade/computer"] = { ...(typeof section === "object" && section !== null && !Array.isArray(section) ? section : {}), ...change };
   await mkdir(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   await writeFile(tmp, JSON.stringify(raw, null, 2) + "\n");

@@ -6,8 +6,8 @@
 
 // 这份脚本的版本，和 manifest.json 的一样（测试核对）。不能只报 getManifest().version：文件换了以后重开浏览器，
 // Chrome 读的是新的 manifest，跑的却还是缓存着的旧脚本，报出来的版本是新的（2026-12-23 用户那里：manifest 0.7.0、脚本 0.5）
-const CODE = "0.7.4";
-const SERVER = "ws://127.0.0.1:47615/jade";
+const CODE = "0.9.1";
+const HOST = "127.0.0.1:47615/jade";
 let ws;
 /** 对方证明了自己是 jade 的连接：推事件用 */
 let trustedWs;
@@ -31,11 +31,51 @@ async function proof(key, who, nonce) {
   return [...sig].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function connect() {
-  if (ws && ws.readyState <= WebSocket.OPEN) return;
+/**
+ * 这个个人资料的编号：第一次用时随机生成，存在扩展自己的 storage.local 里。扩展不知道自己在哪个个人资料，
+ * jade 按编号在各个人资料的文件夹里找（user-browser.ts 的 profileOf），这样能指定用哪个，不用多要权限
+ */
+let profileLoading;
+function profileId() {
+  return (profileLoading ??= (async () => {
+    if (!CAN_DRIVE) return undefined;
+    const { profile } = await chrome.storage.local.get("profile");
+    if (typeof profile === "string" && /^[0-9a-f]{32}$/.test(profile)) return profile;
+    const id = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    await chrome.storage.local.set({ profile: id });
+    return id;
+  })().catch(() => {
+    profileLoading = undefined;
+    return undefined;
+  }));
+}
+
+/** 用户最近一次用这个个人资料的窗口的时刻：几个个人资料都连着、没指定用哪个时，jade 用最近的 */
+async function focusedAt() {
+  if (!CAN_DRIVE) return 0;
+  const w = await chrome.windows.getLastFocused().catch(() => undefined);
+  if (w && w.focused) await chrome.storage.session.set({ focusedAt: Date.now() });
+  return (await chrome.storage.session.get("focusedAt")).focusedAt || 0;
+}
+
+/**
+ * jade 开着没有：先用 fetch 问一声再开 WebSocket。jade 没开时 WebSocket 连不上，浏览器自己往扩展的"错误"里记一条，
+ * 代码里拦不住，每 30 s 一次；fetch 连不上不记（2026-12-24 在 Edge 上量过）。jade 对它回 403，读不到内容也没关系，有回音就行
+ */
+let probing = false;
+async function connect() {
+  if (probing || (ws && ws.readyState <= WebSocket.OPEN)) return;
+  probing = true;
+  try {
+    await fetch(`http://${HOST}`, { mode: "no-cors", cache: "no-store", signal: AbortSignal.timeout(5000) });
+  } catch {
+    return;
+  } finally {
+    probing = false;
+  }
   let sock;
   try {
-    sock = new WebSocket(SERVER);
+    sock = new WebSocket(`ws://${HOST}`);
   } catch {
     return;
   }
@@ -64,9 +104,10 @@ function connect() {
         const mine = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
         const answer = await proof(key, "extension", m.challenge);
         expected = await proof(key, "jade", mine);
+        const [profile, focused] = await Promise.all([profileId(), focusedAt().catch(() => 0)]);
         nonce = mine;
         // cdp：有 debugger、storage 权限（0.3 的文件换上了、扩展却还没在 chrome://extensions 里重新加载时没有）
-        if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify({ hello: { version: chrome.runtime.getManifest().version, code: CODE, agent: navigator.userAgent, cdp: CAN_DRIVE }, nonce: mine, proof: answer }));
+        if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify({ hello: { version: chrome.runtime.getManifest().version, code: CODE, agent: navigator.userAgent, cdp: CAN_DRIVE, profile, focused }, nonce: mine, proof: answer }));
         return;
       }
       if (typeof m.welcome === "string" && expected !== undefined && m.welcome === expected) {
@@ -103,7 +144,7 @@ function connect() {
 
 // 工具栏图标的提示文字说接上 jade 没有（不加角标：会盖住吉祥物）
 function showConnected(on, why) {
-  chrome.action.setTitle({ title: on ? "jade computer use: connected to jade" : `jade computer use: ${why || "jade is not running"}` }).catch(() => {});
+  chrome.action.setTitle({ title: on ? "Jade: connected" : `Jade: ${why || "jade is not running"}` }).catch(() => {});
 }
 
 async function handle(cmd, args) {
@@ -122,10 +163,12 @@ async function handle(cmd, args) {
     if (tab === undefined || args.tab !== tab) throw new Error("that is not jade's tab");
     return chrome.debugger.sendCommand({ tabId: tab }, String(args.method), args.params || {});
   }
+  if (cmd === "cdp.mark") return mark(args.on === true);
   if (cmd === "cdp.close") {
+    await mark(false);
     const tab = await jadeTab();
     if (tab !== undefined) await chrome.debugger.detach({ tabId: tab }).catch(() => {});
-    // 标签页留着，下一个 jade 接着用它，不越开越多
+    // 一次 use_computer 做完、jade 退出时：断开以后"正在调试"的提示条才会消失。标签页留着，下一次接着用它，不越开越多
     return true;
   }
   throw new Error(`unknown command ${cmd}`);
@@ -166,9 +209,49 @@ async function jadeTab() {
   return left.at(-1);
 }
 
+// —— 标签栏上看得出是哪个：jade 干活时它的标签页在一个叫 jade 的绿色标签组里，做完就解散 ——
+// Chrome 会把标签组存下来，关掉窗口以后还留着，扩展删不掉存下的（0.5 一直留着组，所以 0.7 去掉了）；把里面的标签页都移出来，存的那份也跟着没了
+
+const GROUP = { title: "jade", color: "green" };
+/** 一个一个做：刚开始标、马上又去掉时不会乱 */
+let marking = Promise.resolve();
+function mark(on) {
+  // 没有 tabGroups 权限（还没重新加载）、弹窗里的标签页不能进组：只是给人看的，不管
+  return (marking = marking.then(() => (chrome.tabGroups ? (on ? group() : ungroup()) : undefined)).catch(() => {}).then(() => true));
+}
+
+async function group() {
+  const tab = await jadeTab();
+  if (tab === undefined) return;
+  const t = await chrome.tabs.get(tab);
+  let { jadeGroup } = await chrome.storage.session.get("jadeGroup");
+  const g = jadeGroup === undefined ? undefined : await chrome.tabGroups.get(jadeGroup).catch(() => undefined);
+  if (!g || g.windowId !== t.windowId) jadeGroup = undefined;
+  if (t.groupId !== -1) {
+    if (t.groupId === jadeGroup) return;
+    // 扩展重新加载过、记的编号没了：认出自己的组。用户自己的组不动
+    const own = await chrome.tabGroups.get(t.groupId);
+    if (own.title === GROUP.title && own.color === GROUP.color) await chrome.storage.session.set({ jadeGroup: t.groupId });
+    return;
+  }
+  const id = await chrome.tabs.group(jadeGroup === undefined ? { tabIds: [tab], createProperties: { windowId: t.windowId } } : { tabIds: [tab], groupId: jadeGroup });
+  await chrome.storage.session.set({ jadeGroup: id });
+  await chrome.tabGroups.update(id, { ...GROUP, collapsed: false });
+}
+
+/** 按名字和颜色找，不只看记着的编号：扩展在 jade 干活时重新加载过的话，以前的编号没了，组还在 */
+async function ungroup() {
+  await chrome.storage.session.remove("jadeGroup");
+  for (const g of await chrome.tabGroups.query(GROUP)) {
+    const tabs = await chrome.tabs.query({ groupId: g.id });
+    if (tabs.length) await chrome.tabs.ungroup(tabs.map((t) => t.id));
+  }
+}
+
 /** jade 走了（退出、被强行关掉）：去掉它在标签页上的标识（图标、指示层），断开 debugger */
 async function leave() {
   if (!CAN_DRIVE) return;
+  await mark(false);
   const tab = await jadeTab();
   if (tab === undefined) return;
   const clear = chrome.debugger.sendCommand({ tabId: tab }, "Runtime.evaluate", { expression: "globalThis.__jadeOverlay && __jadeOverlay({ clear: true })" });
@@ -296,5 +379,12 @@ chrome.alarms.onAlarm.addListener(connect);
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
 chrome.tabs.onActivated.addListener(connect);
-chrome.windows.onFocusChanged.addListener(connect);
+chrome.windows.onFocusChanged.addListener(async (id) => {
+  connect();
+  // 只有这个个人资料的窗口；离开时是 WINDOW_ID_NONE
+  if (id === chrome.windows.WINDOW_ID_NONE || !CAN_DRIVE) return;
+  const at = Date.now();
+  await chrome.storage.session.set({ focusedAt: at });
+  push("focus", { at });
+});
 connect();

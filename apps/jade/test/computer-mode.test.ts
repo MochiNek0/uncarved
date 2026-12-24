@@ -4,12 +4,14 @@
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import type { UI } from "../src/index.ts";
 import type { Block, Message, RuntimeNotice } from "uncarved";
 import { CONTINUE_NOTE, describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, systemPrompt, TEXT_ONLY_USE, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
+import { EXTENSION_ID } from "../plugins/computer/browser.ts";
 import { findBrowser } from "../plugins/computer/find-browser.ts";
 import { lockFile } from "../plugins/computer/lock.ts";
 import { DELEGATION } from "../src/session.ts";
@@ -240,7 +242,7 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     const config = async () => JSON.parse(await readFile(path.join(home, "config.json"), "utf8"));
 
     expect(String(await computer(""))).toContain("Computer use (beta) is off.");
-    expect(String(await computer("maybe"))).toBe("usage: /computer [on|off|speech|browser [hide]]");
+    expect(String(await computer("maybe"))).toBe("usage: /computer [on|off|speech|browser [hide]|profile [number|auto]]");
     expect(await computer("on")).toBe("Computer use (beta) is on from the next session (/clear or restart).");
     // 别的配置原样留下
     expect(await config()).toMatchObject({ "jade/approval": { mode: "yolo" }, "jade/computer": { model: "seeing", enabled: true } });
@@ -252,6 +254,39 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     expect((await config())["jade/computer"]).toEqual({ model: "seeing", enabled: false });
     await send(await host.sessions.open(), "go");
     expect(names(shared.requests[1]!)).not.toContain("use_computer");
+  });
+
+  test("/computer profile chooses the browser profile and keeps the other settings", async () => {
+    delete process.env.JADE_COMPUTER;
+    const root = await mkdtemp(path.join(tmpdir(), "jade-profiles-"));
+    const saved = { LOCALAPPDATA: process.env.LOCALAPPDATA, ProgramFiles: process.env.ProgramFiles };
+    try {
+      const { host, home } = await scriptedHost({ config: { "jade/computer": { model: "seeing" } } });
+      const c: CommandContext = { signal: new AbortController().signal, ui: host.service<UI>("ui@1")!, sessions: host.sessions, print: () => {} };
+      const computer = async (args: string) => String(await host.service<Commands>("commands@1")!.get("computer")!.command.run(args, c));
+      const section = async () => JSON.parse(await readFile(path.join(home, "config.json"), "utf8"))["jade/computer"];
+      const write = async (file: string, data: unknown) => {
+        await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+        await writeFile(path.join(root, file), JSON.stringify(data));
+      };
+      const data = "Google/Chrome/User Data";
+      await write("pf/Google/Chrome/Application/chrome.exe", "");
+      await write(`${data}/Local State`, { profile: { last_used: "Default", info_cache: { "Profile 1": { name: "Work" } } } });
+      for (const p of ["Default", "Profile 1"]) await write(`${data}/${p}/Secure Preferences`, { extensions: { settings: { [EXTENSION_ID]: { path: path.join(home, "browser-extension") } } } });
+      process.env.LOCALAPPDATA = root;
+      process.env.ProgramFiles = path.join(root, "pf");
+
+      expect(await computer("profile")).toContain('  2. Chrome "Work" (Profile 1)\n');
+      expect(await computer("profile 3")).toContain('There is no browser profile "3"');
+      expect(await computer("profile 2")).toContain('Web tasks use Chrome "Work" (Profile 1)');
+      expect(await section()).toEqual({ model: "seeing", browserProfile: "Chrome/Profile 1" });
+      expect(await computer("profile")).toContain('  2. Chrome "Work" (Profile 1), chosen\n');
+      await computer("profile auto");
+      expect(await section()).toEqual({ model: "seeing" });
+    } finally {
+      for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
 

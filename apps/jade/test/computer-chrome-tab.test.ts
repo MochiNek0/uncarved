@@ -11,11 +11,11 @@ import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { BRIDGE_PORT, EXTENSION_ID, startBridge, type Bridge } from "../plugins/computer/browser.ts";
+import { BRIDGE_PORT, EXTENSION_ID, startBridge, type Bridge, type Conn } from "../plugins/computer/browser.ts";
 import { canDrive, ChromeTab } from "../plugins/computer/chrome-tab.ts";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
-import { JADE_BROWSER_ID, JadeBrowser, jadeBrowserDriver } from "../plugins/computer/jade-browser.ts";
-import { findUserBrowser } from "../plugins/computer/user-browser.ts";
+import { JADE_BROWSER_ID, JadeBrowser, jadeBrowserDriver, type WebTask } from "../plugins/computer/jade-browser.ts";
+import { findUserBrowser, listUserBrowsers, profileKey, profileLabel, profileOf } from "../plugins/computer/user-browser.ts";
 import { findBrowser } from "../plugins/screenshot/tool.ts";
 import { startSite, type Site } from "../scripts/bench-computer/site.ts";
 
@@ -66,6 +66,17 @@ describe("finding and opening the browser that has the extension", () => {
       expect((await findUserBrowser(folder, env))!.name).toBe("Chrome");
       write(path.join(root, datas.Edge, "lockfile"), "");
       expect(await findUserBrowser(folder, env)).toMatchObject({ name: "Edge", profile: "Default" });
+      // 指定了就只要那个，没开着也是它；没装扩展的不行
+      expect(await findUserBrowser(folder, env, "Chrome/Profile 2")).toMatchObject({ name: "Chrome", profile: "Profile 2" });
+      expect(await findUserBrowser(folder, env, "Chrome/Default")).toBeUndefined();
+      write(path.join(data, "Local State"), { profile: { last_used: "Profile 3", info_cache: { "Profile 2": { name: "Work" } } } });
+      const all = await listUserBrowsers(folder, env);
+      expect(all.map(profileKey)).toEqual(["Chrome/Profile 3", "Chrome/Profile 2", "Edge/Default"]);
+      expect(all.map(profileLabel)).toEqual(["Chrome (Profile 3)", 'Chrome "Work" (Profile 2)', "Edge (Default)"]);
+      const id = "0123456789abcdef".repeat(2);
+      write(path.join(data, "Profile 2/Local Extension Settings", EXTENSION_ID, "000003.log"), `\u0001profile"${id}"`);
+      expect((await profileOf(id, all))?.profile).toBe("Profile 2");
+      expect(await profileOf("f".repeat(32), all)).toBeUndefined();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -96,6 +107,63 @@ describe("finding and opening the browser that has the extension", () => {
     works = chrome.available = false;
     await w.open("https://c.test", s);
     expect(log).toEqual(["launch", "jade https://c.test"]);
+  });
+});
+
+describe("several browser profiles have the extension", () => {
+  const signal = new AbortController().signal;
+  const conn = (profile: string, focused: number): Conn => ({
+    hello: { version: "0.8.0", code: "0.8.0", cdp: true, profile, focused },
+    request: async <T>(cmd: string) => (cmd === "cdp.open" ? { tab: 1, fresh: true } : {}) as T,
+    onEvent: () => () => {},
+  });
+  const setup = (conns: Conn[], wanted?: string) => {
+    const s = { conns, wanted, task: {} as WebTask | undefined, launched: 0 };
+    const tab = new ChromeTab(() => ({ conns: () => s.conns }) as unknown as Bridge, "0.8.0", { wanted: () => s.wanted, of: async (id) => `Chrome/${id}` });
+    // 只看挑了哪个：不真的打开网页
+    tab.open = async () => ({ loaded: true });
+    tab.answer = async () => undefined as never;
+    const jade = { kind: "jade", isOpen: true, ready: async () => {}, answer: async () => {}, open: async () => ({ loaded: true }) } as unknown as JadeBrowser;
+    const d = jadeBrowserDriver({ foreground: async () => 1 } as unknown as Driver, { jade, chrome: tab, launch: async () => void s.launched++, task: () => s.task, wanted: () => s.wanted });
+    return { s, open: () => d.open("https://a.test", signal) };
+  };
+
+  test("the one used last is picked, and the task stays there when the user moves to another", async () => {
+    const a = conn("A", 1), b = conn("B", 2);
+    const { s, open } = setup([a, b]);
+    expect(await open()).toContain("(Chrome/B)");
+    a.hello!.focused = 3;
+    expect(await open()).toContain("(Chrome/B)");
+    s.task = {};
+    expect(await open()).toContain("(Chrome/A)");
+  });
+
+  test("a chosen profile is used even when another was used last; when it is not connected no other profile is", async () => {
+    const { s, open } = setup([conn("A", 1), conn("B", 2)], "Chrome/A");
+    expect(await open()).toContain("(Chrome/A)");
+    s.task = {};
+    s.wanted = "Chrome/C";
+    const said = await open();
+    expect(s.launched).toBe(1);
+    expect(said).toContain("jade's browser (without the user's sign-ins");
+    expect(said).toContain("Chrome/C");
+    // 中途连上了也不换
+    s.conns.push(conn("C", 0));
+    expect(await open()).toContain("jade's browser (");
+    s.task = {};
+    expect(await open()).toContain("(Chrome/C)");
+  });
+
+  test("a profile that goes away in the middle of a task is an error, not a move to another; one that comes back is used again", async () => {
+    const b = conn("B", 2);
+    const { s, open } = setup([conn("A", 1), b]);
+    await open();
+    s.conns = [s.conns[0]!];
+    const why = await open().then(() => "(it succeeded)", (e: Error) => e.message);
+    expect(why).toContain("(Chrome/B) is no longer connected");
+    expect(s.launched).toBe(0);
+    setTimeout(() => s.conns.push(conn("B", 0)), 200);
+    expect(await open()).toContain("(Chrome/B)");
   });
 });
 
@@ -136,7 +204,7 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
     const bg = path.join(ext, "background.js");
     const src = readFileSync(bg, "utf8");
     expect(src).toContain(`127.0.0.1:${BRIDGE_PORT}/`);
-    writeFileSync(bg, src.replace(`127.0.0.1:${BRIDGE_PORT}/`, `127.0.0.1:${freePort}/`).replace("async function handle(cmd, args) {", '$&\n  if (cmd === "test.tabs") return chrome.tabs.query({});\n  if (cmd === "test.new") return chrome.tabs.create({ url: "about:blank", active: false });'));
+    writeFileSync(bg, src.replace(`127.0.0.1:${BRIDGE_PORT}/`, `127.0.0.1:${freePort}/`).replace("async function handle(cmd, args) {", '$&\n  if (cmd === "test.tabs") return chrome.tabs.query({});\n  if (cmd === "test.groups") return chrome.tabGroups.query({});\n  if (cmd === "test.debugged") return (await chrome.debugger.getTargets()).filter((t) => t.attached && t.tabId !== undefined).map((t) => t.tabId);\n  if (cmd === "test.new") return chrome.tabs.create({ url: "about:blank", active: false });'));
     // 测试要看标签栏上的图标（favIconUrl），jade 自己用不着这个权限
     const mf = path.join(ext, "manifest.json");
     const manifest = JSON.parse(readFileSync(mf, "utf8")) as { permissions: string[] };
@@ -201,6 +269,13 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
     expect(tab.available).toBe(true);
     const list = await d.windows!(signal);
     expect(list.at(-1)).toMatchObject({ id: JADE_BROWSER_ID, app: "jade browser", title: "jade browser (a tab in the user's browser)" });
+  });
+
+  test("the extension says which profile it is in, and that profile's folder is found while the browser runs", async () => {
+    const id = bridge.conns()[0]!.hello!.profile!;
+    expect(id).toMatch(/^[0-9a-f]{32}$/);
+    const b = { name: "Edge", exe: exe!, data: path.join(dir, "profile"), profile: "Default" };
+    expect(await profileOf(id, [{ ...b, profile: "Profile 1" }, b])).toEqual(b);
   });
 
   test("jade's tab opens in the window the user already has, behind their tab, and is used again by the next jade", async () => {
@@ -356,8 +431,61 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
     expect(await tab.evaluate<string>("document.getElementById('__jade_overlay').style.visibility")).toBe("visible");
     // 做完了：去掉
     d.rest!();
-    await new Promise((r) => setTimeout(r, 300));
+    await tab.ready(signal);
     expect(await tab.evaluate<boolean>("!!document.getElementById('__jade_overlay')")).toBe(false);
+  });
+
+  test("jade's tab is in a green jade group only while jade works, and the user's own groups are left alone", async () => {
+    type Tab = { id: number; groupId: number; active: boolean };
+    const ask = <T>(cmd: string) => bridge.conns()[0]!.request<T>(cmd, {}, signal);
+    const groups = () => ask<{ id: number; title: string; color: string }[]>("test.groups");
+    const until = async (n: number) => {
+      for (let i = 0; i < 40 && (await groups()).length !== n; i++) await new Promise((r) => setTimeout(r, 50));
+      return groups();
+    };
+    await d.open(site.url("/form"), signal);
+    const [g] = await until(1);
+    expect(g).toMatchObject({ title: "jade", color: "green" });
+    const inside = (await ask<Tab[]>("test.tabs")).filter((t) => t.groupId === g!.id);
+    expect(inside).toHaveLength(1);
+    expect(inside[0]!.active).toBe(false);
+    d.rest!();
+    expect(await until(0)).toEqual([]);
+    expect((await ask<Tab[]>("test.tabs")).some((t) => t.id === inside[0]!.id)).toBe(true);
+    // 接着做：又标上；jade 退出也解散
+    await d.title(signal);
+    await d.open(site.url("/chat"), signal);
+    expect(await until(1)).toHaveLength(1);
+    tab.close();
+    expect(await until(0)).toEqual([]);
+  });
+
+  test("when a task is done jade lets go of the tab (the debugging bar goes away) and takes the same one again next time", async () => {
+    const debugged = () => bridge.conns()[0]!.request<number[]>("test.debugged", {}, signal);
+    await d.open(site.url("/form"), signal);
+    const [id, ...more] = await debugged();
+    expect(id).toBeNumber();
+    expect(more).toEqual([]);
+    await tab.evaluate("void (window.mark = 'kept')");
+    const page = await tab.evaluate<string>("document.title");
+    d.rest!();
+    await tab.rest();
+    expect(await debugged()).toEqual([]);
+    // 标签页还在：窗口列表里照样写着它的标题
+    expect((await d.windows!(signal)).find((w) => w.id === JADE_BROWSER_ID)!.title).toStartWith(`${page} - jade browser`);
+    // 刚收尾就接着做：等断开完再接，还是那一页，读得到、点得了
+    await d.activate!(JADE_BROWSER_ID, signal);
+    d.rest!();
+    await d.activate!(JADE_BROWSER_ID, signal);
+    expect(await debugged()).toEqual([id!]);
+    expect(await tab.evaluate<string>("window.mark")).toBe("kept");
+    expect(await find("button", "Submit")).toBeDefined();
+    // 对话框开着时不放手，不然没法回答
+    await tab.evaluate("void setTimeout(() => alert('hi'))");
+    for (let i = 0; i < 40 && !tab.dialog; i++) await new Promise((r) => setTimeout(r, 50));
+    await tab.rest();
+    expect(await debugged()).toEqual([id!]);
+    await tab.answer(true);
   });
 
   test("the sound of a video comes back through the extension, a minute of it too", async () => {
@@ -407,6 +535,7 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
     expect((await tab.changes()).key).toBe(before.key);
     d.rest!();
     expect((await icons())["/form#strip"]).toBe("own");
+    await tab.ready(signal);
     expect(await tab.evaluate<string[]>("[...document.querySelectorAll('link')].filter((l) => /icon/.test(l.rel) || l.id || l.dataset.jadeRel).map((l) => l.outerHTML)")).toEqual([`<link rel="shortcut icon" href="${png(128)}">`, `<link rel="icon" href="${png(48)}">`]);
 
     // 页面没写图标、网站也没有 /favicon.ico 的：是普通的地球，不会一直留着 jade 的。跟着链接去了新标签页：标识跟过去，原来的去掉
@@ -437,6 +566,7 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
     await tab.evaluate(`document.head.insertAdjacentHTML("beforeend", '<meta http-equiv="Content-Security-Policy" content="img-src https:">')`);
     d.rest!();
     await new Promise((r) => setTimeout(r, 1200));
+    await tab.ready(signal);
     const title = await tab.evaluate<string>("document.title");
     d.status!("look");
     // 机器忙时换标题要等一会儿
@@ -448,6 +578,7 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
     expect(await d.title(signal)).toBe(`${title} - jade browser`);
     expect(JSON.stringify([await d.elements(200, signal), await d.page!(20000, signal)])).not.toContain("jade ·");
     d.rest!();
+    await tab.ready(signal);
     await until(title);
   });
 });
