@@ -12,6 +12,9 @@
     "model": {
       "description": "the model the computer sub-agent uses: a model saved by /model, or another model of the current service (it must see images); default: the session's model"
     },
+    "effort": {
+      "description": "how hard the computer sub-agent's model thinks before each step: off, low, medium, high, xhigh, max, or default (the service's own); default: low, unless you set the model's effort in /model"
+    },
     "read": {
       "default": true,
       "description": "in windows UI Automation cannot read (WeChat 4.x, games), have a model read the text pieces Windows OCR finds from close-ups; false: use Windows OCR alone (faster, free, misreads more)"

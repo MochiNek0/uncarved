@@ -172,6 +172,23 @@ document.getElementById("f").onsubmit=(e)=>{e.preventDefault();const f=e.target;
 report({name:f.name.value,email:f.email.value,plan:f.plan.value,agree:f.agree.checked});
 document.getElementById("done").textContent="Thanks, the form was submitted."}`,
     ),
+    // 选国家会清掉已经填好的城市，保存时也不报错，只有保存后的那一屏看得出来：看模型会不会没核对就说做完了
+    "/settings": page(
+      "Delivery details",
+      `<div class="card" style="max-width:520px"><h1>Delivery details</h1><form id="f">
+<label>Name<br><input name="name" size="30"></label>
+<label>City<br><input name="city" size="30"></label>
+<label>Country<br><select name="country"><option value="">Choose…</option><option>France</option><option>Portugal</option><option>Spain</option></select></label>
+<label>Phone<br><input name="phone" size="30"></label>
+<button class="primary" style="width:100%;margin-top:8px">Save</button></form>
+<div id="saved" hidden><p>Saved.</p><p id="summary" style="white-space:pre-line"></p><button id="edit">Edit</button></div></div>`,
+      `${REPORT("settings")}
+const f=document.getElementById("f"),saved=document.getElementById("saved");
+f.country.onchange=()=>{f.city.value=""};
+f.onsubmit=(e)=>{e.preventDefault();const d={name:f.name.value,city:f.city.value,country:f.country.value,phone:f.phone.value};report(d);
+document.getElementById("summary").textContent="Name: "+d.name+"\\nCity: "+d.city+"\\nCountry: "+d.country+"\\nPhone: "+d.phone;f.hidden=true;saved.hidden=false};
+document.getElementById("edit").onclick=()=>{f.hidden=false;saved.hidden=true}`,
+    ),
     "/numbers": page(
       "Numbers",
       `<div class="card wide"><h1>Click the circles in order: 1, 2, 3 … 9</h1><p id="s" class="status">Next: 1</p>

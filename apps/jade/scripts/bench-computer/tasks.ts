@@ -129,6 +129,21 @@ export const TASKS: Task[] = [
     },
   },
   {
+    // 选国家会清掉已经填好的城市，不报错（site.ts）：按最后一次保存的算，没发现就是没通过
+    id: "settings",
+    prompt: () => "In the browser window that is open, fill in the delivery details: name Ada Lovelace, city Lisbon, country Portugal, phone 555 0142. Then save them.",
+    setup: browserTask("settings"),
+    verify(c) {
+      const all = c.site.all("settings") as Record<string, string>[];
+      const r = all.at(-1);
+      if (!r) return fail("nothing was saved");
+      const want: Record<string, string> = { name: "Ada Lovelace", city: "Lisbon", country: "Portugal", phone: "555 0142" };
+      const wrong = Object.keys(want).filter((k) => r[k]?.trim() !== want[k]);
+      const saves = `saved ${all.length} time${all.length === 1 ? "" : "s"}`;
+      return wrong.length ? fail(`wrong fields: ${wrong.map((k) => `${k}=${JSON.stringify(r[k])}`).join(", ")}; ${saves}`) : pass(saves);
+    },
+  },
+  {
     id: "numbers",
     prompt: () => "In the browser window that is open, click the numbered circles in order, from 1 to 9.",
     setup: browserTask("numbers"),
