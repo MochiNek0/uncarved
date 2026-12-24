@@ -43,7 +43,7 @@
 
 ## 插件配置
 
-权限模式和压缩阈值是插件配置，写在 `$JADE_HOME/config.json`，例如 `{"jade/approval": {"mode": "auto"}, "jade/compact": {"thresholdTokens": "120k"}}`；阈值也可以写成当前模型上下文窗口的比例，如 `"70%"`，换模型时跟着变。会话里用 Shift+Tab 或 `/mode` 选的模式记在 `mode.json`，比配置优先。
+权限模式和压缩阈值是插件配置，写在 `$JADE_HOME/config.json`，例如 `{"jade/approval": {"mode": "auto"}, "jade/compact": {"thresholdTokens": "120k"}}`；阈值也可以写成当前模型上下文窗口的比例，如 `"70%"`，换模型时跟着变。会话里用 Shift+Tab 或 `/mode` 选的模式记在 `state/mode.json`，比配置优先。
 
 历史超过 100k token 时（远在压缩阈值之前）会先清理较早的大段工具输出，只留最近的一段；清理会让提示缓存失效，所以只在大约 10 次请求内能回本时清理：缓存价按 `jade/cost` 的单价（`/model` 里填的或配置里的）算，没有时按原价的 1/20。100k 这个起点可用 `{"jade/compact": {"trimTokens": "200k"}}` 调整，`false` 关掉。
 
@@ -98,7 +98,6 @@
   mcp.json                     # 用户层 MCP 服务
   checks.json                  # 用户层的项目检查命令
   history.jsonl                # 输入框的历史（按工作目录）
-  mode.json                    # 当前权限模式
   MEMORY.md                    # 用户层记忆（MEMORY.archive.md 是归档）
   projects/<key>/MEMORY.md     # 各项目的记忆
   plugins/                     # 用户层插件
@@ -115,7 +114,7 @@
     checkpoints-pruned         # 上次整理 checkpoints/ 的时间（修改时间）
     activity-archive.jsonl     # 方块图里已删会话的每日数字（没有对话内容）；不是缓存，删了找不回来
     trust.json                 # 项目层插件的确认记录（按内容哈希）
-    secrets/<id>.json          # 各插件的密钥，0600
+    mode.json                  # 上次用 Shift+Tab 或 /mode 选的权限模式
     faults.json                # 连续崩溃记录
     schedules.json             # 定时任务
     suggest.json               # /suggest 的开关和模型（盖过 config.json）

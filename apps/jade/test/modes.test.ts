@@ -1,6 +1,7 @@
 // jade/modes：计划模式的告知和 propose_plan 的"执行这个计划？"。模式本身在 jade/approval；这里用真实的 bundled 插件、假模型和假界面。
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { access, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { APPROVED_NOTE, NOT_APPROVED } from "../plugins/modes/index.ts";
 import { PluginHost } from "../src/index.ts";
@@ -39,6 +40,20 @@ describe("the remembered mode", () => {
     modes.set("plan");
     await host.close();
     expect(await restart(home, cwd)).toBe("auto");
+  });
+
+  test("the mode an older jade saved in mode.json moves to state/mode.json; a newer choice there wins", async () => {
+    const { home, cwd, host } = await scriptedHost({ config: { "jade/approval": { mode: "ask" } } });
+    await host.close();
+    const old = path.join(home, "mode.json");
+    await writeFile(old, '{"mode":"auto"}\n');
+    expect(await restart(home, cwd)).toBe("auto");
+    expect(JSON.parse(await readFile(path.join(home, "state", "mode.json"), "utf8"))).toEqual({ mode: "auto" });
+    await expect(access(old)).rejects.toThrow();
+
+    await writeFile(old, '{"mode":"ask"}\n');
+    expect(await restart(home, cwd)).toBe("auto");
+    await expect(access(old)).rejects.toThrow();
   });
 
   test("a run that cannot ask the user keeps the configured mode", async () => {

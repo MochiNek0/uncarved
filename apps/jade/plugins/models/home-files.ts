@@ -1,5 +1,5 @@
 // 读写 $JADE_HOME 里几个 jade 进程共用的文件：完整地替换、加锁地改，和从旧的 .env 里取走变量。
-// 插件之间不共享代码：jade/models 和 jade/web 各有一份 home-files.ts，内容必须一样（test/home-files.test.ts 检查）。
+// 插件之间不共享代码：用到的插件各有一份 home-files.ts，内容必须一样（test/home-files.test.ts 检查）。
 
 import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -127,14 +127,13 @@ export async function takeFromEnvFile(file: string, fn: (vars: Record<string, st
   });
 }
 
-/** 在 config.json 里给插件 id 填上还没设的配置项；已经设了的不动 */
-export async function fillConfig(file: string, id: string, values: Record<string, unknown>): Promise<void> {
-  if (Object.keys(values).length === 0) return;
+/** 改 config.json 里插件 id 的配置：fn 拿到现在的，返回改好的（值为 undefined 的去掉），别的插件的原样留下 */
+export async function changeConfig(file: string, id: string, fn: (section: Record<string, unknown>) => Record<string, unknown>): Promise<void> {
   await locked(`${file}.lock`, async () => {
     const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
     const raw: unknown = JSON.parse((await readText(file)) ?? "{}");
     if (!isObject(raw) || (raw[id] !== undefined && !isObject(raw[id]))) throw new Error(`${file}: expected an object of plugin ids`);
-    raw[id] = { ...values, ...(raw[id] as Record<string, unknown> | undefined) };
+    raw[id] = fn((raw[id] as Record<string, unknown> | undefined) ?? {});
     await writeAtomic(file, JSON.stringify(raw, null, 2) + "\n");
   });
 }

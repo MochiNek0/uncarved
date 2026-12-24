@@ -3,7 +3,7 @@
 
 import path from "node:path";
 import type { ScopeContext } from "@uncarved/jade-api";
-import { fillConfig, parseEnv, readText, takeFromEnvFile } from "./home-files.ts";
+import { changeConfig, parseEnv, readText, takeFromEnvFile } from "./home-files.ts";
 import { SEARCH_PROVIDER_META } from "./providers.ts";
 
 export type Env = Record<string, string | undefined>;
@@ -21,7 +21,8 @@ export async function loadKeys(ctx: ScopeContext): Promise<Env> {
     await takeFromEnvFile(file, async (vars) => {
       const settings = Object.entries(SETTINGS).filter(([k]) => vars[k] !== undefined);
       const values = settings.filter(([k]) => vars[k] !== "");
-      await fillConfig(path.join(ctx.home, "config.json"), "jade/web", Object.fromEntries(values.map(([k, name]) => [name, vars[k]])));
+      // config.json 里已经设了的不动
+      if (values.length > 0) await changeConfig(path.join(ctx.home, "config.json"), "jade/web", (now) => ({ ...Object.fromEntries(values.map(([k, name]) => [name, vars[k]])), ...now }));
       for (const [k] of values) moved[k] = vars[k];
       const keys = KEYS.filter((k) => vars[k] !== undefined);
       for (const k of keys) if (vars[k]) await ctx.secrets.set(k, vars[k]);

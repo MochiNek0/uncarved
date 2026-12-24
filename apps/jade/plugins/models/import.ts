@@ -1,7 +1,7 @@
 // 把旧的 $JADE_HOME/.env 导入：模型记进 models.json（密钥进 .credentials.json），其他两项进 config.json，然后从 .env 里删掉。
 // 每次启动都看一下：手放一个 .env 也是配置模型的办法。写得不全的（例如密钥在 shell 里）不动，由 index.ts 照旧当最低一层读。
 
-import { fillConfig, takeFromEnvFile } from "./home-files.ts";
+import { changeConfig, takeFromEnvFile } from "./home-files.ts";
 import { hasProvider } from "./config.ts";
 import { isBuiltinKind, KEY_KEY, MODEL_KEY, providerInfo, providerKind, URL_KEY, type ProviderKind } from "./provider.ts";
 import { serviceId } from "./ref.ts";
@@ -19,7 +19,8 @@ export async function importEnvFile(envFile: string, configFile: string, store: 
     const taken: string[] = [];
 
     const general = Object.entries(GENERAL).filter(([k]) => env[k] !== undefined);
-    await fillConfig(configFile, "jade/models", Object.fromEntries(general.map(([k, name]) => [name, env[k]])));
+    // config.json 里已经设了的不动
+    if (general.length > 0) await changeConfig(configFile, "jade/models", (now) => ({ ...Object.fromEntries(general.map(([k, name]) => [name, env[k]])), ...now }));
     for (const [k, v] of general) moved[k] = v;
     taken.push(...general.map(([k]) => k));
 

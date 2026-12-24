@@ -6,8 +6,8 @@ import { definePlugin, type UI, type Updater, type UpdateChannel } from "@uncarv
 import type { Settings } from "../settings/types.ts";
 import type { Updates, UpdateSetting, UpdateState } from "./types.ts";
 import { gt, valid } from "semver";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { changeConfig } from "./home-files.ts";
 
 export interface CheckOptions {
   /** 核心的 update@1 */
@@ -36,23 +36,6 @@ const EVERY_MS = 6 * 60 * 60 * 1000;
 const FIRST_MS = 5000;
 const channelOf = (v: unknown): UpdateChannel => (v === "prerelease" ? "prerelease" : "stable");
 
-/** 原子更新用户级配置，别的插件和别的键原样留下 */
-async function saveConfig(file: string, patch: Record<string, boolean | string>): Promise<void> {
-  let raw: Record<string, unknown> = {};
-  try {
-    raw = JSON.parse(await readFile(file, "utf8"));
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-  }
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("expected an object of plugin ids");
-  const section = raw["jade/update"];
-  raw["jade/update"] = { ...(typeof section === "object" && section !== null && !Array.isArray(section) ? section : {}), ...patch };
-  await mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  await writeFile(tmp, JSON.stringify(raw, null, 2) + "\n");
-  await rename(tmp, file);
-}
-
 export default definePlugin({
   async process(ctx) {
     const ui = ctx.service<UI>("ui@1");
@@ -66,7 +49,7 @@ export default definePlugin({
     // 设置页可能同时同步 enabled 和 channel：读改写配置必须串行，避免互相覆盖
     let writing = Promise.resolve();
     const save = (patch: Record<string, boolean | string>) => {
-      const next = writing.then(() => saveConfig(path.join(ctx.home, "config.json"), patch));
+      const next = writing.then(() => changeConfig(path.join(ctx.home, "config.json"), "jade/update", (now) => ({ ...now, ...patch })));
       writing = next.catch(() => {});
       return next;
     };

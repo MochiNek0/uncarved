@@ -11,7 +11,6 @@
 
 import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Block, Usage, UserInput } from "uncarved";
@@ -24,6 +23,7 @@ import type { SpeechService } from "../speech/types.ts";
 import type { Bridge } from "./browser.ts";
 import type { Control, ComputerProgress } from "./delegate.ts";
 import { older as olderVersion } from "./version.ts";
+import { changeConfig } from "./home-files.ts";
 import { describeSteps, KEEP_READS, USE_COMPUTER } from "./describe.ts";
 import type { Driver } from "./driver.ts";
 import { MouseKeeper } from "./mouse.ts";
@@ -324,13 +324,13 @@ export default definePlugin({
     const configFile = path.join(ctx.home, "config.json");
     /** 开、关（/computer on|off 和设置页）：从下一个会话起 */
     const turn = async (value: boolean) => {
-      await setConfig(configFile, { enabled: value });
+      await changeConfig(configFile, "jade/computer", (now) => ({ ...now, enabled: value }));
       on = value || process.env.JADE_COMPUTER === "1";
       await startBrowser();
     };
     /** 换个人资料：从下一轮起。undefined：用户最近在用的 */
     const chooseProfile = async (key: string | undefined) => {
-      await setConfig(configFile, { browserProfile: key });
+      await changeConfig(configFile, "jade/computer", (now) => ({ ...now, browserProfile: key }));
       browserProfile = key;
       launchFailedAt = 0;
     };
@@ -774,21 +774,4 @@ async function prewarm(): Promise<void> {
     const d = (driver ??= newDriver());
     await d.idle?.(new AbortController().signal);
   } catch {}
-}
-
-/** 改 config.json 里 "jade/computer" 的几项（undefined：去掉那项），别的配置原样留下；先写临时文件再改名 */
-async function setConfig(file: string, change: Record<string, unknown>): Promise<void> {
-  let raw: Record<string, unknown> = {};
-  try {
-    raw = JSON.parse(await readFile(file, "utf8"));
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-  }
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("expected an object of plugin ids");
-  const section = raw["jade/computer"];
-  raw["jade/computer"] = { ...(typeof section === "object" && section !== null && !Array.isArray(section) ? section : {}), ...change };
-  await mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  await writeFile(tmp, JSON.stringify(raw, null, 2) + "\n");
-  await rename(tmp, file);
 }
