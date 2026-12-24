@@ -12,6 +12,7 @@ import {
   isConcurrencyLimit,
   isRateLimit,
   pdfFromEnv,
+  toolImagesFromEnv,
   providerFromEnv,
   providerInfo,
   providerKind,
@@ -333,6 +334,14 @@ describe("model configuration", () => {
     expect(thinkingFromEnv({ JADE_THINKING: " OFF " })).toBe(false);
     expect(thinkingFromEnv({ JADE_THINKING: "on" })).toBe(true);
     expect(() => thinkingFromEnv({ JADE_THINKING: "maybe" })).toThrow("JADE_THINKING");
+  });
+
+  test("JADE_TOOL_IMAGES: in the tool result unless set, at any address", () => {
+    expect(toolImagesFromEnv({})).toBe("result");
+    expect(toolImagesFromEnv({ ANTHROPIC_BASE_URL: "https://relay.example" })).toBe("result");
+    expect(toolImagesFromEnv({ JADE_TOOL_IMAGES: "result" })).toBe("result");
+    expect(toolImagesFromEnv({ JADE_TOOL_IMAGES: " Message " })).toBe("message");
+    expect(() => toolImagesFromEnv({ JADE_TOOL_IMAGES: "on" })).toThrow("JADE_TOOL_IMAGES");
   });
 
   test("JADE_VISION: on by default for Claude and OpenAI, off for compatible services", () => {

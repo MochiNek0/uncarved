@@ -177,6 +177,48 @@ test("documents: false 时 PDF 换成一行说明，工具结果里的也是", a
   expect(sentOff[0]!.content).toEqual([note]);
 });
 
+test("toolImagesInMessage: 有图片的工具结果消息拆成两条，图片在后一条；默认不动，没有图片的不拆", async () => {
+  const image = (data: string): Block => ({ kind: "image", source: { type: "base64", media_type: "image/png", data }, origin: { by: "tool", name: "computer" }, trust: "untrusted" });
+  const text = (t: string): Block => ({ kind: "text", text: t, origin: user, trust: "trusted" });
+  const call = (id: string): Block => ({ kind: "tool_use", id, name: "computer", input: {}, origin: { by: "model", provider: "other", model: "x" }, trust: "trusted" });
+  const result = (id: string, content: Block[]): Block => ({ kind: "tool_result", toolUseId: id, isError: false, content, origin: { by: "runtime" }, trust: "trusted" });
+  const request: ModelRequest = {
+    system: [],
+    tools: [],
+    messages: [
+      { role: "assistant", content: [call("a"), call("b")] },
+      { role: "user", content: [result("a", [text("one"), image("AAAA")]), result("b", [image("BBBB")]), text("go on"), image("CCCC")] },
+    ],
+  };
+  const final = { model: "m", content: [], stop_reason: "end_turn", usage: { input_tokens: 0, output_tokens: 0 } };
+  const sent = async (toolImagesInMessage?: boolean) => {
+    const f = fakeClient(final);
+    await anthropicProvider({ client: f.client, toolImagesInMessage }).complete(request, { signal: new AbortController().signal });
+    return (f.calls[0]!.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>).slice(1);
+  };
+  const img = (data: string) => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
+  const t = (s: string) => ({ type: "text", text: s });
+  const plain = await sent();
+  expect(plain).toHaveLength(1);
+  expect(plain[0]!.content[0]!.content).toEqual([t("one"), img("AAAA")]);
+  const split = await sent(true);
+  expect(split.map((m) => m.role)).toEqual(["user", "user"]);
+  expect(split[0]!.content).toEqual([
+    { type: "tool_result", tool_use_id: "a", is_error: false, content: [t("one"), t("[image 1: attached in the next user message]")] },
+    { type: "tool_result", tool_use_id: "b", is_error: false, content: [t("[image 2: attached in the next user message]")] },
+  ]);
+  expect(split[1]!.content).toEqual([
+    t("[image 1, returned by tool call a]"),
+    img("AAAA"),
+    t("[image 2, returned by tool call b]"),
+    img("BBBB"),
+    t("go on"),
+    img("CCCC"),
+  ]);
+  request.messages[1] = { role: "user", content: [result("a", [text("one")]), result("b", []), text("go on")] };
+  expect(await sent(true)).toEqual(await sent());
+});
+
 const hi: ModelRequest = {
   system: [],
   tools: [],

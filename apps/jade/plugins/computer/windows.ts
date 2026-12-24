@@ -2090,6 +2090,141 @@ public static class JadeComputer {
   const string USER_TYPED = "ERR ${USER_TYPED}";
   static bool UserSince(long since) { return LastUser() > since; }
 
+  // 屏幕上的指示（mark）：jade 在操作桌面时，前台窗口所在的显示器一圈玉色边框和光晕，底下中间一行字说在做什么，做完说一声再消失。样子同网页里的
+  // （jade-browser.ts 的 OVERLAY）。两个窗口（边框只在换显示器时重画，字每一步重画）在自己的线程上：鼠标穿透、不抢焦点、不进任务栏和 alt+tab，
+  // WDA_EXCLUDEFROMCAPTURE 让截图里没有它（模型看到的、判断画面变没变的都是原来的屏幕）；系统不支持（Windows 10 2004 以前）时整个不显示
+  [StructLayout(LayoutKind.Sequential)] struct SIZE { public int W, H; }
+  [StructLayout(LayoutKind.Sequential, Pack = 1)] struct BLEND { public byte Op, Flags, Alpha, Format; }
+  [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h, uint affinity);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool SetProp(IntPtr h, string name, IntPtr v);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint flags);
+  [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, ref POINT at, ref SIZE size, IntPtr src, ref POINT from, uint key, ref BLEND blend, uint flags);
+  [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+  [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+  [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+  [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+  [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+  [DllImport("user32.dll")] static extern bool PostThreadMessage(uint thread, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern IntPtr DispatchMessage(ref HookMsg m);
+  [DllImport("user32.dll")] static extern IntPtr SetTimer(IntPtr h, IntPtr id, uint ms, IntPtr f);
+  [DllImport("user32.dll")] static extern bool KillTimer(IntPtr h, IntPtr id);
+  [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr m, int type, out uint x, out uint y);
+  const string MARK_DONE = "jade \u00b7 done";
+  const int MARK_DONE_MS = 2500;
+  static readonly object markLock = new object();
+  // 要显示的字：null 是藏起来；markWorking 时有边框
+  static string markText;
+  static bool markWorking;
+  static IntPtr markMonitor;
+  static uint markThread;
+  static bool markStarted, markFailed;
+  static string Mark(string[] a) {
+    lock (markLock) {
+      // 没在显示时不用说做完了（只看了看、在网页里做的）
+      if (a[1] != "on" && !markWorking) return "OK";
+      markWorking = a[1] == "on";
+      markText = markWorking ? "jade \u00b7 " + Encoding.UTF8.GetString(Convert.FromBase64String(a.Length > 2 ? a[2] : "")) : a[1] == "done" ? MARK_DONE : null;
+      if (markWorking) markMonitor = MonitorFromWindow(GetForegroundWindow(), 1);
+      if (markFailed) return "OK";
+      if (!markStarted) {
+        markStarted = true;
+        var t = new Thread(MarkLoop);
+        t.IsBackground = true;
+        t.Start();
+      } else if (markThread != 0) PostThreadMessage(markThread, 0x8001, IntPtr.Zero, IntPtr.Zero);
+    }
+    return "OK";
+  }
+  static IntPtr MarkWindow() {
+    // WS_EX_LAYERED | TRANSPARENT | TOPMOST | TOOLWINDOW | NOACTIVATE，WS_POPUP
+    IntPtr h = CreateWindowEx(0x80000 | 0x20 | 0x8 | 0x80 | 0x8000000, "STATIC", "", 0x80000000, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+    if (h == IntPtr.Zero || !SetWindowDisplayAffinity(h, 0x11)) return IntPtr.Zero;
+    // 盖满显示器的窗口别被任务栏当成全屏程序
+    SetProp(h, "NonRudeHWND", new IntPtr(1));
+    return h;
+  }
+  static void MarkLoop() {
+    try {
+      IntPtr frame = MarkWindow(), line = MarkWindow();
+      if (frame == IntPtr.Zero || line == IntPtr.Zero) { lock (markLock) markFailed = true; return; }
+      HookMsg m;
+      IntPtr timer = IntPtr.Zero, framed = IntPtr.Zero;
+      // 记下线程号以后来的才发得过来，之前改的在这里第一次画时看到
+      lock (markLock) markThread = GetCurrentThreadId();
+      for (bool draw = true; ; ) {
+        if (draw) {
+          string text; bool working; IntPtr mon;
+          lock (markLock) { text = markText; working = markWorking; mon = markMonitor; }
+          if (timer != IntPtr.Zero) { KillTimer(IntPtr.Zero, timer); timer = IntPtr.Zero; }
+          uint dx, dy;
+          float k = GetDpiForMonitor(mon, 0, out dx, out dy) == 0 ? dx / 96f : 1f;
+          if (working && framed != mon) { DrawFrame(frame, MonitorRect(mon), k); framed = mon; }
+          if (text != null) DrawLine(line, mon, k, text);
+          // SWP_NOSIZE | NOMOVE | NOACTIVATE，加 SHOWWINDOW 或 HIDEWINDOW；每一步都放到最上面：别的置顶窗口可能后来才开
+          SetWindowPos(frame, new IntPtr(-1), 0, 0, 0, 0, 0x13u | (working ? 0x40u : 0x80u));
+          SetWindowPos(line, new IntPtr(-1), 0, 0, 0, 0, 0x13u | (text != null ? 0x40u : 0x80u));
+          if (!working && text != null) timer = SetTimer(IntPtr.Zero, IntPtr.Zero, MARK_DONE_MS, IntPtr.Zero);
+        }
+        if (GetMessage(out m, IntPtr.Zero, 0, 0) <= 0) return;
+        draw = m.hwnd == IntPtr.Zero && m.message == 0x8001;
+        if (m.hwnd == IntPtr.Zero && m.message == 0x113 && m.wParam == timer) {
+          lock (markLock) if (!markWorking) { markText = null; draw = true; }
+        }
+        if (!draw) DispatchMessage(ref m);
+      }
+    } catch (Exception) { lock (markLock) markFailed = true; }
+  }
+  // 把带透明度的图放到窗口上（位置是虚拟桌面的物理像素）
+  static void Layer(IntPtr h, Bitmap b, int x, int y) {
+    IntPtr screen = GetDC(IntPtr.Zero), dc = CreateCompatibleDC(screen), bmp = b.GetHbitmap(Color.FromArgb(0)), old = SelectObject(dc, bmp);
+    try {
+      var at = new POINT { X = x, Y = y };
+      var from = new POINT();
+      var size = new SIZE { W = b.Width, H = b.Height };
+      var blend = new BLEND { Alpha = 255, Format = 1 };
+      UpdateLayeredWindow(h, screen, ref at, ref size, dc, ref from, 0, ref blend, 2);
+    } finally { SelectObject(dc, old); DeleteObject(bmp); DeleteDC(dc); ReleaseDC(IntPtr.Zero, screen); }
+  }
+  static void DrawFrame(IntPtr h, RECT r, float k) {
+    int w = r.Right - r.Left, hh = r.Bottom - r.Top, edge = Math.Max(2, (int)Math.Round(4 * k)), glow = (int)Math.Round(30 * k);
+    using (var b = new Bitmap(w, hh, PixelFormat.Format32bppPArgb)) {
+      using (var g = Graphics.FromImage(b))
+        for (int i = 0; i < edge + glow; i++) {
+          double fade = 1 - (double)(i - edge) / glow;
+          using (var pen = new Pen(Color.FromArgb(i < edge ? 255 : (int)(170 * fade * fade), 0, 168, 107))) g.DrawRectangle(pen, i, i, w - 1 - 2 * i, hh - 1 - 2 * i);
+        }
+      Layer(h, b, r.Left, r.Top);
+    }
+  }
+  static void DrawLine(IntPtr h, IntPtr mon, float k, string text) {
+    var info = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+    // 不挡任务栏：按工作区放
+    RECT r = GetMonitorInfo(mon, ref info) ? info.rcWork : MonitorRect(mon);
+    using (var font = new Font("Segoe UI", 13 * k, FontStyle.Bold, GraphicsUnit.Pixel))
+    using (var one = new Bitmap(1, 1))
+    using (var f = new StringFormat(StringFormatFlags.NoWrap) { Trimming = StringTrimming.EllipsisCharacter, LineAlignment = StringAlignment.Center, Alignment = StringAlignment.Center }) {
+      text = text.Replace('\r', ' ').Replace('\n', ' ');
+      float need;
+      using (var g = Graphics.FromImage(one)) need = g.MeasureString(text, font, int.MaxValue, f).Width;
+      int pad = (int)(14 * k), w = Math.Min((int)Math.Ceiling(need) + 2 * pad, (int)((r.Right - r.Left) * 0.7)), hh = (int)(34 * k);
+      using (var b = new Bitmap(w, hh, PixelFormat.Format32bppPArgb)) {
+        using (var g = Graphics.FromImage(b))
+        using (var pill = new GraphicsPath())
+        using (var fill = new SolidBrush(Color.FromArgb(0, 116, 76))) {
+          g.SmoothingMode = SmoothingMode.AntiAlias;
+          g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+          pill.AddArc(0, 0, hh - 1, hh - 1, 90, 180);
+          pill.AddArc(w - hh, 0, hh - 1, hh - 1, 270, 180);
+          pill.CloseFigure();
+          g.FillPath(fill, pill);
+          g.DrawString(text, font, Brushes.White, new RectangleF(pad, 0, w - 2 * pad, hh), f);
+        }
+        Layer(h, b, r.Left + (r.Right - r.Left - w) / 2, r.Bottom - hh - (int)(20 * k));
+      }
+    }
+  }
+
   public static string Run(string line) {
     StartHooks();
     var a = line.Split(' ');
@@ -2137,6 +2272,8 @@ public static class JadeComputer {
     }
     // 交下一个任务时清掉双击 Esc 记下的停
     if (a[0] == "resume") { Interlocked.Exchange(ref escStop, 0); return "OK"; }
+    // 屏幕上的指示：不动键鼠，急停时也要去得掉
+    if (a[0] == "mark") return Mark(a);
     // 鼠标在哪：只读，不看急停
     if (a[0] == "cursor") { POINT cp; if (!GetCursorPos(out cp)) return "ERR GetCursorPos failed"; return "OK " + cp.X + " " + cp.Y; }
     // 急停：双击过 Esc，或者鼠标在它所在显示器的左上角
@@ -2423,6 +2560,7 @@ export function windowsDriver(): Driver {
     uia: true,
     cursor: true,
     board: true,
+    mark: true,
     async start() {
       return spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "Invoke-Expression $env:JADE_COMPUTER_PS"], {
         stdio: ["pipe", "pipe", "pipe"],

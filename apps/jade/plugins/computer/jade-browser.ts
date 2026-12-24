@@ -875,6 +875,7 @@ export function jadeBrowserDriver(
       await t().ready(signal);
       if (base.check) await base.check(signal);
       active = "browser";
+      base.rest?.(true);
       // 上一页的对话框还开着：取消它，不然哪儿也去不了
       await t().answer(false);
       let r: { loaded: boolean; error?: string } = { loaded: false };
@@ -1240,15 +1241,20 @@ export function jadeBrowserDriver(
       if (a.play) await guard(signal);
       return (await t().dom<Playback | null>("playback", a, true)) ?? undefined;
     },
-    status(text) {
+    status(text, web) {
       // tool.ts 每一步之前给：指示层的那行字。只是给用户看的，出错不管
       doing = text;
-      if (!on()) return;
+      if (!on()) {
+        // 在桌面上做：桌面驱动自己显示；要去开网页的那一步不在桌面上闪一下
+        if (!web) base.status?.(text);
+        return;
+      }
       void t().overlay({ text }).catch(() => undefined);
     },
-    rest() {
+    rest(quiet) {
       // use_computer 做完了：去掉指示
       doing = "";
+      base.rest?.(quiet);
       if (!cur) return;
       const open = cur.isOpen;
       void cur.rest().catch(() => undefined);
@@ -1268,8 +1274,10 @@ export function jadeBrowserDriver(
         await choose(signal);
         await t().ready(signal);
         active = "browser";
+        base.rest?.(true);
         return;
       }
+      if (on() && doing) base.status?.(doing);
       active = "desktop";
       if (!base.activate) throw new Error("switching windows is not available here");
       return base.activate(id, signal);

@@ -82,6 +82,26 @@ describe("finding and opening the browser that has the extension", () => {
     }
   });
 
+  test("the desktop shows what jade does only while it works on the desktop, not while it works in a page", async () => {
+    const log: string[] = [];
+    const desk = {
+      foreground: async () => 1, activate: async () => {},
+      status: (t: string) => void log.push(t), rest: (quiet?: boolean) => void log.push(quiet ? "off" : "done"),
+    } as unknown as Driver;
+    const page = { kind: "jade", available: true, isOpen: true, dialog: undefined, ready: async () => {}, answer: async () => {}, overlay: async () => {}, rest: async () => {}, close: () => {}, open: async () => ({ loaded: true }) };
+    const w = jadeBrowserDriver(desk, { jade: page as unknown as JadeBrowser });
+    const s = new AbortController().signal;
+    w.status!("click [1]");
+    // 要去开网页的那一步：桌面上不说
+    w.status!("open https://a.test", true);
+    await w.open("https://a.test", s);
+    w.status!("click [2]");
+    w.status!("bring Notepad to the front");
+    await w.activate!(5, s);
+    w.rest!();
+    expect(log).toEqual(["click [1]", "off", "bring Notepad to the front", "done"]);
+  });
+
   test("a web task opens that browser when the extension is not connected, and gives the front window back", async () => {
     const log: string[] = [];
     let front = 42;

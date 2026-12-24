@@ -234,12 +234,12 @@ export interface Driver {
    */
   playback?(a: { play: boolean; from?: number; back?: number }, signal: AbortSignal): Promise<Playback | undefined>;
   /**
-   * 告诉驱动这一步在做什么（"click [3] button \"Submit\""）：jade 的标签页在用户的浏览器里时，显示在页面角上，
-   * 用户看得出 jade 在干什么（jade-browser.ts）。只是给人看的，不等、不出错
+   * 告诉驱动这一步在做什么（"click [3] button \"Submit\""），用户看得出 jade 在干什么：jade 的标签页在用户的浏览器里时显示在页面里（jade-browser.ts），
+   * 操作桌面时显示在屏幕上（windows.ts 的 mark，截图里没有）。web：这一步要去网页里做（open），桌面上不显示。只是给人看的，不等、不出错
    */
-  status?(text: string): void;
-  /** 一次 use_computer 做完：去掉 status 留下的指示 */
-  rest?(): void;
+  status?(text: string, web?: boolean): void;
+  /** 一次 use_computer 做完：去掉 status 留下的指示，桌面上说一声做完了。quiet：只是换到网页里去做了，不说 */
+  rest?(quiet?: boolean): void;
   /** 鼠标现在在哪（屏幕的物理像素）。只读，不看急停 */
   cursor?(signal: AbortSignal): Promise<{ x: number; y: number }>;
   /**
@@ -521,9 +521,13 @@ export interface HelperOptions {
   cursor?: boolean;
   /** 辅助进程认得 board 命令（把别处截的图拼成故事板） */
   board?: boolean;
+  /** 辅助进程认得 mark 命令（屏幕上的指示：jade 在操作、在做什么、做完了） */
+  mark?: boolean;
 }
 
 const COMMAND_MS = 15_000;
+/** 指示的那行字最多这么长（同 jade-browser.ts 的 OVERLAY），显示不下的再由辅助进程截短 */
+const MARK_CHARS = 160;
 /**
  * type 每个字再多等这么久：Windows 一个字一个字地发，一千多字的正文要十几秒，原来 15 s 一到就结束进程，
  * 打到一半停下（还以为失败了重来）
@@ -565,6 +569,7 @@ const PASTE_MS = 1_500;
  *   press x y 宽 高 类型 网页(1|0) → OK 用了什么 | OK -（后台模式点一下，见 Driver.press；只有 HelperOptions.uia 时才发）
  *   fill base64              → OK 1|0（后台模式打字，见 Driver.fill）
  *   pick x y 宽 高 类型 网页(1|0) base64(选项) → OK base64(名字) | OK -（后台模式的 select，见 Driver.pick）
+ *   mark on base64(在做什么) | mark done | mark off → OK（屏幕上的指示，见 Driver.status、rest；只有 HelperOptions.mark 时才发）
  * 键鼠命令之前辅助进程先等用户停手（见 USER_QUIET_MS），用户一直在动时回 ERR USER_BUSY，type 途中用户动了回 ERR USER_TYPED
  */
 export function helperDriver(opts: HelperOptions): Driver {
@@ -647,8 +652,23 @@ export function helperDriver(opts: HelperOptions): Driver {
     return r;
   }
 
+  /** 屏幕上的指示：只给人看，不为它起辅助进程（被取消时进程已经结束，指示跟着没了），出错不管 */
+  const mark = (what: string) => {
+    if (proc) void run(`mark ${what}`, new AbortController().signal).catch(() => undefined);
+  };
+
   return {
     ...(opts.probe ? { marks: true } : {}),
+    ...(opts.mark
+      ? {
+          status(text: string) {
+            mark(`on ${Buffer.from(text.slice(0, MARK_CHARS), "utf8").toString("base64")}`);
+          },
+          rest(quiet?: boolean) {
+            mark(quiet ? "off" : "done");
+          },
+        }
+      : {}),
     async screenshot(maxSide, signal, quality, mark) {
       const q = quality ? Math.min(100, Math.max(1, Math.round(quality))) : 0;
       const at = opts.probe && mark ? ` ${Math.round(mark.x)} ${Math.round(mark.y)}` : "";

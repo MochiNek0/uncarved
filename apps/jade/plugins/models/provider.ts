@@ -427,6 +427,18 @@ export function thinkingFromEnv(env: Env = process.env): boolean {
   throw new Error(`JADE_THINKING must be on or off, got ${JSON.stringify(env.JADE_THINKING)}`);
 }
 
+/**
+ * JADE_TOOL_IMAGES：Anthropic 格式的请求里，工具结果里的图片（截图、read_file 读到的图）放在哪。
+ * 不设或 result 时在工具结果里（标准做法）；message 时另起一条 user 消息，给会丢掉和工具结果在同一条消息里的图片的服务用：
+ * 基元律动的 deepseek 时有时无，而且不报错，模型只会说看不到截图
+ */
+export function toolImagesFromEnv(env: Env = process.env): "result" | "message" {
+  const text = env.JADE_TOOL_IMAGES?.trim().toLowerCase();
+  if (!text || text === "result") return "result";
+  if (text === "message") return "message";
+  throw new Error(`JADE_TOOL_IMAGES must be result or message, got ${JSON.stringify(env.JADE_TOOL_IMAGES)}`);
+}
+
 /** JADE_EFFORT；不设时 Claude 用 high，OpenAI 用服务端默认值 */
 export function effortFromEnv(env: Env = process.env): string | undefined {
   const effort = env.JADE_EFFORT;
@@ -477,6 +489,7 @@ export function providerInfo(env: Env = process.env): ProviderInfo {
  * JADE_VIDEO 是模型能不能直接看视频，见 videoFromEnv（不能看的在 images.ts 里发出前换成说明）
  * JADE_FALLBACKS 是 Claude 被安全策略拒绝时要不要服务端换模型重试，见 fallbacksFromEnv
  * JADE_THINKING 是 Anthropic 格式的请求里带不带 thinking，见 thinkingFromEnv
+ * JADE_TOOL_IMAGES 是 Anthropic 格式的请求里工具结果的图片放在哪，见 toolImagesFromEnv
  * JADE_REPLAY_REASONING 是发不发回没有加密、没有签名的思考，见 replayReasoningFromEnv
  * 用到时才导入 provider（经 ./vendor.ts，构建后连同 SDK 是一个文件）：不在启动时加载。
  * headers 合并进每次请求（User-Agent 标明是 jade：有的服务按它在用量里区分客户端）
@@ -538,6 +551,7 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
     fallbacks: fallbacksFromEnv(env),
     thinking: thinkingFromEnv(env),
     documents,
+    toolImagesInMessage: toolImagesFromEnv(env) === "message",
     replayReasoning: !isOfficialAnthropic(env.ANTHROPIC_BASE_URL) && replayReasoningFromEnv(env),
     headers,
   });

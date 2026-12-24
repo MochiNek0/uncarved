@@ -3,9 +3,10 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
-import { blind, endsHovering, movesInput, sameRect, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, REPEAT_LIMIT, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
+import { blind, movesInput, sameRect, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, REPEAT_LIMIT, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
 import { ESC_TWICE_MS, StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
 import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
+import { MouseKeeper } from "../plugins/computer/mouse.ts";
 import { CSHARP, virtualKey, windowsDriver } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
 import { describeSteps } from "../plugins/computer/delegate.ts";
@@ -884,36 +885,58 @@ describe("mouse back", () => {
         return { ms: userIdle, hooked: 3, error: 0 };
       },
     };
-    const tool = computerTool({ driver: () => d });
-    const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never);
-    return { calls, run, at: () => at };
+    const keeper = new MouseKeeper(() => d);
+    const tool = computerTool({ driver: () => d, mouse: keeper });
+    const signal = new AbortController().signal;
+    const run = (input: unknown) => tool.execute(input, { signal } as never);
+    return { calls, run, at: () => at, put: (x: number, y: number) => void (at = { x, y }), back: () => keeper.giveBack(signal) };
   }
+  const warps = (m: { calls: string[] }) => m.calls.filter((c) => c.startsWith("warp"));
 
-  test("after clicking, the pointer goes back to where the user left it, if the user did not touch anything meanwhile", async () => {
+  test("the pointer stays where jade works between calls, and goes back once when the whole task is done", async () => {
     const m = mouse(60_000);
     await m.run({ action: "screenshot" });
     await m.run({ action: "click", element: 3 });
-    expect(m.calls).toContain("warp 7 9");
-    expect(m.at()).toEqual({ x: 7, y: 9 });
+    const working = m.at();
+    expect(working).not.toEqual({ x: 7, y: 9 });
+    await m.run({ action: "click", element: 1 });
+    expect(warps(m)).toEqual([]);
+    await m.back();
+    expect(warps(m)).toEqual(["warp 7 9"]);
+    // 下一次 use_computer 从头记
+    await m.back();
+    expect(warps(m)).toHaveLength(1);
   });
 
-  test("not when the user moved the mouse or typed during the call, after a hover, or for a look", async () => {
+  test("a pointer the user moved between calls goes back to where they put it last, or stays if they moved it after the last call", async () => {
+    const m = mouse(60_000);
+    await m.run({ action: "screenshot" });
+    await m.run({ action: "click", element: 3 });
+    m.put(500, 600);
+    await m.run({ action: "click", element: 1 });
+    await m.back();
+    expect(warps(m)).toEqual(["warp 500 600"]);
+    await m.run({ action: "click", element: 3 });
+    m.put(1, 2);
+    await m.back();
+    expect(warps(m)).toHaveLength(1);
+    expect(m.at()).toEqual({ x: 1, y: 2 });
+  });
+
+  test("not when the user moved the mouse or typed during a call, or for a look", async () => {
     const busy = mouse(0);
     await busy.run({ action: "screenshot" });
     await busy.run({ action: "click", element: 3 });
-    expect(busy.calls.some((c) => c.startsWith("warp"))).toBe(false);
-    const hover = mouse(60_000);
-    await hover.run({ action: "screenshot" });
-    await hover.run({ actions: [{ action: "click", element: 3 }, { action: "move", element: 1 }] });
-    expect(hover.calls.some((c) => c.startsWith("warp"))).toBe(false);
+    await busy.back();
+    expect(warps(busy)).toEqual([]);
     const look = mouse(60_000);
     await look.run({ action: "screenshot" });
-    expect(look.calls.some((c) => c.startsWith("warp"))).toBe(false);
+    await look.back();
+    expect(warps(look)).toEqual([]);
     expect(movesInput({ action: "zoom", x: 1, y: 1 })).toBe(false);
     expect(movesInput({ actions: [{ action: "wait", ms: 10 }] })).toBe(false);
     expect(movesInput({ action: "actions", steps: [{ action: "key", keys: "enter" }] })).toBe(true);
     expect(movesInput({ code: "await look()" })).toBe(true);
-    expect(endsHovering({ steps: [{ action: "move", x: 1, y: 1 }] })).toBe(true);
   });
 });
 
@@ -1266,6 +1289,36 @@ describe("OCR regions read by the model", () => {
     }
     expect(asked).toBe(2);
     expect(calls.filter((c) => c.startsWith("crops"))).toHaveLength(2);
+  });
+
+  test("pieces the model took too long over are not asked about again, and scrolled reads count towards giving up", async () => {
+    const { driver } = fakeDriver({ elements: [], ocr, crops: true });
+    let asked = 0;
+    const tool = computerTool({
+      driver: () => driver,
+      readMs: 20,
+      read: (_, signal) => {
+        asked++;
+        // AbortSignal.timeout 不让进程等着它：真实的请求有连接在，这里用一个定时器代替
+        const connection = setInterval(() => {}, 5);
+        return new Promise((_, no) => signal.addEventListener("abort", () => (clearInterval(connection), no(signal.reason))));
+      },
+    });
+    const shot = async () => {
+      tool.viewed();
+      return listOf((await tool.execute({ action: "screenshot" }, { signal: new AbortController().signal } as never)).content as Block[]);
+    };
+    expect(await shot()).toContain('[1] text "寇依小猪包"');
+    await shot();
+    expect(asked).toBe(1);
+    // 换了一屏还是超时：两次了，之后不再请
+    const page = (n: number): OcrLine[] => [{ text: `第 ${n} 屏`, x: 700, y: 500, width: 200, height: 30, hash: `page${n}` }];
+    driver.ocr = async () => page(1);
+    await shot();
+    expect(asked).toBe(2);
+    driver.ocr = async () => page(2);
+    expect(await shot()).toContain('text "第 2 屏"');
+    expect(asked).toBe(2);
   });
 
   test("the look handed over with the task does not ask the model: the window in front is often not the one the task is about", async () => {

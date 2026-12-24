@@ -7,6 +7,7 @@
 // 所以 use_computer 是 external 的（经过审批）：它一开始就把屏幕发给模型提供方。之后子会话里的每个 computer 调用照常各自经过审批。
 
 import type { Block, ChildRef, EventDataMap, Message, SessionRef, Tool, ToolResult, Usage } from "uncarved";
+import type { Models } from "../models/types.ts";
 import type { ChildSession } from "@uncarved/jade-api";
 import { HINTS, type Platform } from "./platform.ts";
 import { KEEP_READS, TEXT_ONLY, USE_COMPUTER } from "./describe.ts";
@@ -66,6 +67,27 @@ export const DEFAULT_EFFORT = "low";
  */
 export function childEffort(config: Record<string, unknown>): { effort: string; unlessSet: boolean } {
   return typeof config.effort === "string" ? { effort: config.effort.trim().toLowerCase(), unlessSet: false } : { effort: DEFAULT_EFFORT, unlessSet: true };
+}
+
+/**
+ * 看图读字的请求：照抄字不用想，关掉思考。2026-12-24 deepseek 合成的拼图（16 块一张，两种各 6 次）：低强度 3.9–6.9 s、419–899 token，
+ * 不思考 1.6–2.2 s、130–141 token，都全对。有的服务见到 thinking 字段就拒绝请求（400、422，例如 egg-alpha-004）：退回低强度，之后都用低强度
+ */
+export function textReader(models: Pick<Models, "complete" | "withEffort">): Models["complete"] {
+  let effort = "off";
+  return async (request, options) => {
+    const used = effort;
+    const send = (e: string) => models.complete(models.withEffort?.(request, e) ?? request, options);
+    try {
+      return await send(used);
+    } catch (err) {
+      const status = (err as { status?: number } | undefined)?.status;
+      if (used !== "off" || !models.withEffort || (status !== 400 && status !== 422)) throw err;
+      const res = await send("low");
+      effort = "low";
+      return res;
+    }
+  };
 }
 
 /** 配置里的 elideBatch，不是正整数时用 ELIDE_BATCH */

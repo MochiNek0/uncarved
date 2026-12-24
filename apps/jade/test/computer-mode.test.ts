@@ -9,8 +9,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import type { UI } from "../src/index.ts";
-import type { Block, Message, RuntimeNotice } from "uncarved";
-import { CONTINUE_NOTE, describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, systemPrompt, TEXT_ONLY_USE, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
+import { ProviderError, type Block, type Message, type RuntimeNotice } from "uncarved";
+import { CONTINUE_NOTE, describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, systemPrompt, TEXT_ONLY_USE, textReader, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
 import { EXTENSION_ID } from "../plugins/computer/browser.ts";
 import { findBrowser } from "../plugins/computer/find-browser.ts";
 import { lockFile } from "../plugins/computer/lock.ts";
@@ -99,6 +99,29 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     // 没配 effort：子会话用默认的 low，主会话不带
     expect(child!.ext?.asked).toEqual({ effort: "low", unlessSet: true, session: childId });
     expect(main!.ext?.asked).toBeUndefined();
+  });
+
+  test("text is read without thinking; a service that rejects that is asked with low effort from then on", async () => {
+    const run = async (reject: number | undefined) => {
+      const efforts: string[] = [];
+      const read = textReader({
+        withEffort: (r, effort) => ({ ...r, ext: { effort } }),
+        complete: async (r) => {
+          efforts.push(r.ext!.effort as string);
+          if (reject && r.ext!.effort === "off") throw new ProviderError("no", { retryable: false, status: reject });
+          return { content: [], stopReason: "end", model: "m" } as never;
+        },
+      });
+      const request = { system: [], messages: [], tools: [] };
+      const signal = new AbortController().signal;
+      await read(request, { signal }).catch(() => efforts.push("failed"));
+      await read(request, { signal }).catch(() => efforts.push("failed"));
+      return efforts;
+    };
+    expect(await run(undefined)).toEqual(["off", "off"]);
+    expect(await run(400)).toEqual(["off", "low", "low"]);
+    // 别的错误不是因为关了思考
+    expect(await run(401)).toEqual(["off", "failed", "off", "failed"]);
   });
 
   test("the effort setting goes into every request of the child, and only the child", async () => {

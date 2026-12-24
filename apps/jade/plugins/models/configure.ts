@@ -10,7 +10,7 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { hasProvider, parseTokens } from "./config.ts";
 import { contextWindow } from "./context.ts";
 import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, parseRulePrices, parseWhen, priceSummary, readPrice, symbol, type Currency, type ModelPrice, type PriceRule } from "./price.ts";
-import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, videoFromEnv, providerKind, rpmFromEnv, thinkingFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
+import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, videoFromEnv, providerKind, rpmFromEnv, thinkingFromEnv, toolImagesFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
 import { describeService, groupOf, publicId, serviceId, type ModelRef } from "./ref.ts";
 import { MODEL_SETTINGS, readSavedServices, updateEnvFile, writeSavedServices, type Env, type SavedModel, type SavedService } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
@@ -144,6 +144,15 @@ function thinkingSetting(env: Env): boolean | undefined {
     return thinkingFromEnv({ JADE_THINKING: env.JADE_THINKING });
   } catch {
     return undefined;
+  }
+}
+
+/** JADE_TOOL_IMAGES 设成了 message；没设或写错时 false */
+function imagesInMessage(env: Env): boolean {
+  try {
+    return toolImagesFromEnv(env) === "message";
+  } catch {
+    return false;
   }
 }
 
@@ -486,6 +495,7 @@ export function configurator(opts: ConfigureOptions): Configure {
             ...(kind === "openai-compat" ? [{ label: "Can watch videos", value: "video", hint: videoSetting(env) ? "yes" : `no${videoSetting(env) === undefined ? " (default)" : ""}` }] : []),
             ...(kind === "anthropic" ? [{ label: "Server-side fallback", value: "fallbacks", hint: fallbacksHint(env, baseURL) }] : []),
             ...(kind === "anthropic" ? [{ label: "Send thinking settings", value: "thinking", hint: thinkingSetting(env) === false ? "off" : `on${env.JADE_THINKING ? "" : " (default)"}` }] : []),
+            ...(kind === "anthropic" ? [{ label: "Images from tools", value: "tool-images", hint: imagesInMessage(env) ? "in a message of their own" : "in the tool result (default)" }] : []),
             ...(kind === "openai-compat" ? [{ label: "Extra request body", value: "extra", hint: env.OPENAI_COMPAT_EXTRA_BODY ? shorten(env.OPENAI_COMPAT_EXTRA_BODY) : "none" }] : []),
             { label: "Price", value: "price", hint: priceSummary(await target.readPrice()) },
             { label: "Back", value: "back" },
@@ -604,6 +614,19 @@ export function configurator(opts: ConfigureOptions): Configure {
           opts.signal,
         );
         if (choice !== undefined) await target.update({ JADE_THINKING: choice === "on" ? undefined : choice });
+      } else if (action === "tool-images" && kind === "anthropic") {
+        const moved = imagesInMessage(env);
+        const choice = await ui.select(
+          {
+            title: "Where should images returned by tools go?",
+            options: [
+              { label: "In the tool result", value: "result", hint: moved ? "the standard place" : "current" },
+              { label: "In a message of their own", value: "message", hint: moved ? "current" : "for services that lose images in tool results: the model says it cannot see screenshots" },
+            ],
+          },
+          opts.signal,
+        );
+        if (choice !== undefined) await target.update({ JADE_TOOL_IMAGES: choice === "result" ? undefined : choice });
       } else if (action === "window") {
         const n = await ui.input({ title: "Context window in tokens, e.g. 128000, 512K, 1M (empty to infer it from the model name, or 256K if unknown)", initial: env.JADE_CONTEXT_WINDOW ?? "" }, opts.signal);
         if (n !== undefined && tokensInput("Context window", n)) await target.update({ JADE_CONTEXT_WINDOW: n || undefined });

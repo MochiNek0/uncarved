@@ -25,6 +25,7 @@ import type { Control, ComputerProgress } from "./delegate.ts";
 import { older as olderVersion } from "./version.ts";
 import { describeSteps, KEEP_READS, USE_COMPUTER } from "./describe.ts";
 import type { Driver } from "./driver.ts";
+import { MouseKeeper } from "./mouse.ts";
 import { currentPlatform } from "./platform.ts";
 import type { ComputerTool } from "./tool.ts";
 
@@ -37,6 +38,11 @@ let driverFactory: (() => Driver) | undefined;
 /** 服务开起来的时刻：扩展连不上时每 30 s 试一次，刚开时要等它 */
 let bridgeSince = 0;
 let browserModule: typeof import("./browser.ts") | undefined;
+/** 用户把鼠标放在哪：use_computer 做完时放回去。同驱动，整个进程一个 */
+const mouse = new MouseKeeper(() => (driver ??= newDriver()));
+/** 放回鼠标最多等这么久 */
+const GIVE_BACK_MS = 5000;
+
 /** jade 自己的浏览器（jade-browser.ts）：找到 Chrome / Edge 时才有；整个进程共用，同驱动 */
 let jadeModule: typeof import("./jade-browser.ts") | undefined;
 let jadeBrowser: import("./jade-browser.ts").JadeBrowser | undefined;
@@ -505,7 +511,7 @@ export default definePlugin({
 
   async session(ctx) {
     if (!enabled()) return;
-    const { childEffort, elideBatch, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, TEXT_ONLY_USE, useComputerTool } = await import("./delegate.ts");
+    const { childEffort, elideBatch, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, TEXT_ONLY_USE, textReader, useComputerTool } = await import("./delegate.ts");
     const models = ctx.service<Models>("models@1");
     // 子会话用的模型（配置 model）：/model 保存过的名字，或当前服务上的另一个模型；不设时用会话的模型。
     // 配了就当它能看图片：models@1 只知道会话模型的 vision，配置的模型是用户特意为看屏幕选的
@@ -531,17 +537,16 @@ export default definePlugin({
       // computer 模式的子会话：computer 工具，系统提示词里别的插件的段落全部去掉（核心的委派说明和 SYSTEM 在这之后才加，见 spawn 的 system）
       // 读不到控件的窗口里，OCR 找到的块交给子会话的模型（或配置的 readModel）看图读字；用量算进子会话。配置 "read": false 时只用系统的 OCR（快、不花钱，认字差）
       const readModel = typeof ctx.config.readModel === "string" && ctx.config.readModel.trim() ? ctx.config.readModel.trim() : model;
-      const read = models && ctx.config.read !== false && ctx.config.read !== "false"
+      const complete = models && textReader(models);
+      const read = complete && ctx.config.read !== false && ctx.config.read !== "false"
         ? async (content: Block[], signal: AbortSignal) => {
             const origin = { by: "plugin" as const, id: ctx.plugin };
-            // 照抄字不用想：要低 effort。2026-12-02 egg-alpha-004 的 blind-chat：低 effort 0/3、34 s，默认 0/3、149 s，
-            // 两边都把"寇/蔻"读乱（设计文档 5.4 第 10a 项）；准确率一样差，要快的
             const request: Parameters<Models["complete"]>[0] = {
               system: [{ text: "You read text from screenshot pieces.", stability: "stable", origin, trust: "trusted" }],
               messages: [{ role: "user", content }],
               tools: [],
             };
-            const res = await models.complete(models.withEffort?.(request, "low") ?? request, { signal, ...(readModel ? { model: readModel } : {}) });
+            const res = await complete(request, { signal, ...(readModel ? { model: readModel } : {}) });
             // 按回复它的模型算钱（同主会话的回复）
             if (res.usage) control.addUsage?.(res.usage, res.model);
             return res.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("");
@@ -575,8 +580,8 @@ export default definePlugin({
         ...(off(ctx.config.background) ? {} : { background: true }),
         // jade 自己的浏览器：找到 Chrome / Edge 时工具描述里说怎么用（open）
         ...(jadeBrowser ? { jadeBrowser: true } : {}),
-        // 会动键鼠的调用做完把鼠标放回原处（用户这期间没动过时）；配置 restoreMouse: false 不放
-        ...(off(ctx.config.restoreMouse) ? { restoreMouse: false } : {}),
+        // 整个 use_computer 做完把鼠标放回原处（用户这期间没动过时）；配置 restoreMouse: false 不放
+        ...(off(ctx.config.restoreMouse) ? {} : { mouse }),
       });
       ctx.kernel.tool(tool);
       active = tool;
@@ -659,7 +664,10 @@ export default definePlugin({
               } finally {
                 webTask = undefined;
                 reveal();
-                // jade 的窗口上的指示（"jade · click …"）去掉
+                // 被取消时不放：辅助进程多半已经结束，用户也正在用电脑
+                if (tctx.signal.aborted) mouse.forget();
+                else await mouse.giveBack(AbortSignal.timeout(GIVE_BACK_MS));
+                // 指示（"jade · click …"）去掉，桌面上说一声做完了
                 driver?.rest?.();
               }
             },

@@ -891,6 +891,21 @@ describe("/model", () => {
         await host.close();
       }
     });
+
+    test("images from tools can be sent in a message of their own for a model, and back", async () => {
+      const { home, shared, host, ctx, command } = await setup("JADE_PROVIDER=anthropic\nANTHROPIC_API_KEY=k\nANTHROPIC_MODEL=claude-x\n");
+      try {
+        shared.selects.push("manage", "model:0", "settings", "tool-images", "message", undefined, undefined, undefined, undefined);
+        await command.run("", ctx);
+        expect(shared.asked).toContain("Where should images returned by tools go?");
+        expect(await readEnvFile(home)).toContain("JADE_TOOL_IMAGES=message");
+        shared.selects.push("manage", "model:0", "settings", "tool-images", "result", undefined, undefined, undefined, undefined);
+        await command.run("", ctx);
+        expect(await readEnvFile(home)).not.toContain("JADE_TOOL_IMAGES");
+      } finally {
+        await host.close();
+      }
+    });
   });
 
   test("adding a model can back out at each step without changing anything", async () => {

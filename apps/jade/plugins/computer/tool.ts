@@ -18,6 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Block, Message, Tool, ToolResult } from "uncarved";
 import { StoppedError, stoppedText, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Playback, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
+import type { MouseKeeper } from "./mouse.ts";
 import { HINTS, type Platform } from "./platform.ts";
 import { KEEP_READS, realtimeOf, TEXT_ONLY } from "./describe.ts";
 export { KEEP_READS, realtimeOf };
@@ -270,6 +271,8 @@ export interface ComputerOptions {
    * 请模型看图回答（index.ts 用子会话的模型）：OCR 找到的块拼成图交给它读，见 readRegions。没有时只用系统的 OCR
    */
   read?: (content: Block[], signal: AbortSignal) => Promise<string>;
+  /** 读一批最多等多少毫秒；默认 READ_MS（测试用短的） */
+  readMs?: number;
   /** 把控件编号画在截图上（驱动有 labels 时）；默认画 */
   labels?: boolean;
   /** 在点击之后的截图上画红圈，标出点在了哪里（驱动有 marks 时）；默认画 */
@@ -279,11 +282,8 @@ export interface ComputerOptions {
    * 不挪真鼠标、不等用户停手；没有合适接口的照旧真键鼠。这里不给时是关的
    */
   background?: boolean;
-  /**
-   * 把鼠标还给用户（驱动有 cursor、warp 时）：一次会动键鼠的调用做完，鼠标被挪了、这期间用户没碰过键鼠、最后一步不是悬停（move）时，
-   * 放回调用开始时的位置。默认还；false 不还（index.ts 的配置 restoreMouse: false）
-   */
-  restoreMouse?: boolean;
+  /** 记下用户把鼠标放在哪，整个 use_computer 做完时由 index.ts 放回去（mouse.ts）。没有时不还（配置 restoreMouse: false） */
+  mouse?: MouseKeeper;
   /** 有 jade 自己的浏览器（驱动有 open）：工具描述里说怎么用 */
   jadeBrowser?: boolean;
   /**
@@ -666,8 +666,8 @@ const MAX_READ = 80;
 const READ_BATCH = 16;
 /** 连着这么多张截图读字都有失败的，就不再请 */
 const MAX_READ_FAILURES = 2;
-/** 读字连同排队、重试最多等这么久：服务出错时会一直重试 */
-const READ_MS = 45_000;
+/** 读字连同排队、重试最多等这么久：不思考时一批约 2 s，慢的模型 5–9 s；再久不如先用系统 OCR 的字 */
+const READ_MS = 20_000;
 /** 记住读过的块（按像素的指纹）最多这么多个 */
 const MAX_CACHE = 2000;
 
@@ -1607,8 +1607,8 @@ async function perform(
     ended?.throwIfAborted();
     const action = steps[i]!.action ?? "";
     if (state.textOnly && action !== "open" && action !== "window" && action !== "wait" && !d.web?.().active) throw new StepFailed(NO_PAGE.replace(/\.$/, ""));
-    // 用户看得见 jade 在做什么（jade 的窗口在用户的 Chrome 里时，页面角上、标签组的标题上）：和审批看到的同一种说法
-    if (d.status) d.status(explainSteps(steps[i] as Input, screen).split("\n").slice(1, -1).join(" "));
+    // 用户看得见 jade 在做什么（jade 的标签页里，或者桌面上）：和审批看到的同一种说法
+    if (d.status) d.status(explainSteps(steps[i] as Input, screen).split("\n").slice(1, -1).join(" "), action === "open");
     // 实时：wait 就是等这么久（不等新窗口），之后也不等界面停下
     if (state.realtime && action === "wait") {
       await pause(d, steps[i]!.ms!, signal);
@@ -1867,12 +1867,14 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
   const readCache = new Map<string, string>();
   /** 连着几张截图请模型读字都有失败的（服务出错、超时）；到 MAX_READ_FAILURES 就这个子会话里不再请，免得每张截图都多等 */
   let readFailures = 0;
+  /** 请模型读、等到超时的块（像素的指纹）：这个子会话里不再请，用系统 OCR 的字，免得同一屏每次都等满 */
+  const timedOut = new Set<string>();
 
   /**
    * 请模型读一批块（编号从 1 起）。读不了时：failed 是模型那边的问题（出错、超时、回复不是这个格式、编号错位），
-   * 算进 readFailures；skipped 是没有可交的图（块都太小），不算
+   * 算进 readFailures；timeout 是其中等满了 READ_MS 的；skipped 是没有可交的图（块都太小），不算
    */
-  async function readBatch(d: Driver, batch: readonly OcrLine[], signal: AbortSignal): Promise<Map<number, string> | "failed" | "skipped"> {
+  async function readBatch(d: Driver, batch: readonly OcrLine[], signal: AbortSignal): Promise<Map<number, string> | "failed" | "timeout" | "skipped"> {
     let sheets: Buffer[];
     try {
       sheets = await d.crops!(batch.map((l, i) => ({ x: l.x, y: l.y, width: l.width, height: l.height, label: i + 1 })), signal);
@@ -1882,19 +1884,20 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       return "skipped";
     }
     if (!sheets.length) return "skipped";
+    const limit = AbortSignal.timeout(opts.readMs ?? READ_MS);
     try {
       const origin = { by: "tool" as const, name: "computer" };
       const blocks: Block[] = [
         { kind: "text", text: READ_PROMPT, origin, trust: "trusted" },
         ...sheets.map((data): Block => ({ kind: "image", source: { type: "base64", media_type: "image/png", data: data.toString("base64") }, origin, trust: "untrusted" })),
       ];
-      const got = parseRead(await clock.span("read", () => opts.read!(blocks, AbortSignal.any([signal, AbortSignal.timeout(READ_MS)]))));
+      const got = parseRead(await clock.span("read", () => opts.read!(blocks, AbortSignal.any([signal, limit]))));
       // 一个编号都没对上（回复不是这个格式）、编号错位：当作读不了
       return batch.some((_, i) => got.has(i + 1)) && !misnumbered(batch, got) ? got : "failed";
     } catch (err) {
       if (err instanceof StoppedError) throw err;
       signal.throwIfAborted();
-      return "failed";
+      return limit.aborted ? "timeout" : "failed";
     }
   }
 
@@ -1914,7 +1917,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     };
     const lines = (await d.ocr!(MAX_TEXT_CHARS, signal)).filter(inside);
     if (!askModel || !opts.read || !d.crops || readFailures >= MAX_READ_FAILURES || !lines.length) return { elements: ocrElements(lines), by: "system" };
-    const pending = lines.filter((l) => !l.hash || !readCache.has(l.hash)).slice(0, MAX_READ);
+    const pending = lines.filter((l) => !l.hash || (!readCache.has(l.hash) && !timedOut.has(l.hash))).slice(0, MAX_READ);
     const batches: OcrLine[][] = [];
     for (let k = 0; k < pending.length; k += READ_BATCH) batches.push(pending.slice(k, k + READ_BATCH));
     // 拼图要一张一张截（驱动一次一条命令，driver.ts 里排队），请模型同时请
@@ -1929,9 +1932,12 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         if (l.hash) readCache.set(l.hash, t);
       }),
     );
+    batches.forEach((b, k) => outcomes[k] === "timeout" && b.forEach((l) => l.hash && timedOut.add(l.hash)));
     while (readCache.size > MAX_CACHE) readCache.delete(readCache.keys().next().value!);
     // 连着几张截图都有失败的批才停：全都读过（没有要请的批）、只有跳过的批的截图不算数，不清零也不加一
-    if (screenshot && outcomes.some((r) => r !== "skipped")) readFailures = outcomes.includes("failed") ? readFailures + 1 : 0;
+    // 超时的在哪里读都算（滚着读一次能读好几屏，每屏都等满就是几分钟）
+    if (outcomes.includes("timeout")) readFailures++;
+    else if (screenshot && outcomes.some((r) => r !== "skipped")) readFailures = outcomes.includes("failed") ? readFailures + 1 : 0;
     // 模型读过的用它读的（读出来没有字的，ocrElements 去掉），没读到的用系统 OCR 的
     const cached = (l: OcrLine) => fresh.get(l) ?? (l.hash ? readCache.get(l.hash) : undefined);
     if (!lines.some((l) => cached(l) !== undefined)) return { elements: ocrElements(lines), by: "system" };
@@ -2767,46 +2773,12 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         const r = await run(raw, ctx);
         return typeof r.content === "string" ? r : { ...r, content: withoutImages(r.content) };
       }
-      return await (opts.restoreMouse !== false && movesInput(raw) ? withMouseBack(ctx.signal, endsHovering(raw), () => run(raw, ctx)) : run(raw, ctx));
+      return await (opts.mouse && movesInput(raw) ? opts.mouse.around(ctx.signal, () => run(raw, ctx)) : run(raw, ctx));
     } finally {
       timing = clock.done();
     }
   };
 
-  /**
-   * 做 fn，做完把鼠标放回开始时的位置：鼠标被挪了、这期间用户一直没动键鼠（idle 比这次调用长）、最后一步不是悬停时。
-   * 用户动过就不碰：他在用电脑，鼠标该在他放的地方。读不到位置、急停、出错都只是不还。
-   * 不在计时里：cursor、idle 各约 0.2 ms
-   */
-  async function withMouseBack(signal: AbortSignal, hovering: boolean, fn: () => Promise<ToolResult>): Promise<ToolResult> {
-    let d: Driver;
-    try {
-      d = driverOf();
-    } catch {
-      return fn();
-    }
-    if (hovering || !d.cursor || !d.warp || !d.idle) return fn();
-    let home: { x: number; y: number };
-    try {
-      home = await d.cursor(signal);
-    } catch {
-      return fn();
-    }
-    const started = Date.now();
-    try {
-      return await fn();
-    } finally {
-      if (!signal.aborted) {
-        try {
-          const now = await d.cursor(signal);
-          if (now.x !== home.x || now.y !== home.y) {
-            const idle = await d.idle(signal);
-            if (idle.ms >= 0 && idle.ms > Date.now() - started) await d.warp(home.x, home.y, signal);
-          }
-        } catch {}
-      }
-    }
-  }
   return tool;
 }
 
@@ -2822,13 +2794,4 @@ export function movesInput(raw: unknown): boolean {
   const list = Array.isArray(i.actions) ? i.actions : Array.isArray(i.steps) ? i.steps : undefined;
   if (list) return list.some((s) => !LOOK_ONLY.has((s as { action?: string } | null)?.action ?? ""));
   return typeof i.action === "string" && !LOOK_ONLY.has(i.action);
-}
-
-/** 最后一步是悬停（move）：悬停打开的菜单、提示，鼠标一挪开就没了，这时不还鼠标 */
-export function endsHovering(raw: unknown): boolean {
-  const i = (raw ?? {}) as { code?: unknown; actions?: unknown; steps?: unknown; action?: unknown };
-  if (i.code !== undefined) return false;
-  const list = Array.isArray(i.actions) ? i.actions : Array.isArray(i.steps) ? i.steps : undefined;
-  const last = (list ? list.at(-1) : i) as { action?: string } | undefined;
-  return last?.action === "move";
 }

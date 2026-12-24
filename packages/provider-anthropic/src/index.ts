@@ -49,6 +49,11 @@ export interface AnthropicProviderOptions {
    */
   documents?: boolean;
   /**
+   * 工具结果里的图片另起一条 user 消息发，紧跟在工具结果那条后面，原处留一句说明。默认 false：放在工具结果里。
+   * 有的 Anthropic 格式的服务会丢掉和工具结果在同一条消息里的图片（基元律动的 deepseek 时有时无），模型说看不到截图；单独一条的收得到
+   */
+  toolImagesInMessage?: boolean;
+  /**
    * 没有签名的 thinking 块也发回去（签名为空），只发这一轮的（最近一条不带工具调用的回复之后的）。
    * 有的 Anthropic 格式的服务不给签名，不发时模型每次工具调用之后都看不到自己想过什么，会把同样的分析从头再做一遍。
    * 服务端拒绝请求（400、422、500，除非说的是请求太长）时去掉它们重发，重发成功就说明是它们的问题，这个实例之后不再发。有签名的总是发回，不受这个选项影响。
@@ -118,7 +123,11 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
         return stream.finalMessage();
       };
       const fail = (err: unknown) => toProviderError(err, signal, (client as { baseURL?: string }).baseURL);
-      const messages = toMessages(req.messages, opts.documents !== false, replay);
+      const toParams = (withReplay: boolean) => {
+        const params = toMessages(req.messages, opts.documents !== false, withReplay);
+        return opts.toolImagesInMessage ? params.flatMap(splitImages) : params;
+      };
+      const messages = toParams(replay);
       const replayed = messages.some((m) => Array.isArray(m.content) && m.content.some((b) => b.type === "thinking" && !b.signature));
       let msg: Anthropic.Beta.BetaMessage;
       try {
@@ -127,7 +136,7 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
         const failure = fail(err);
         if (!replayed || !mayRejectThinking(failure)) throw failure;
         try {
-          msg = await receive(toMessages(req.messages, opts.documents !== false, false));
+          msg = await receive(toParams(false));
         } catch (again) {
           throw resendFailure(failure, fail(again));
         }
@@ -255,6 +264,35 @@ function toMessages(messages: Message[], documents: boolean, replay: boolean): M
   // 不带工具调用的回复结束一轮，它之后的才是这一轮。被输出上限截断在思考阶段的回复也不带工具调用，它的半截思考不会发回去
   const ended = messages.findLastIndex((m) => m.role === "assistant" && !m.content.some((b) => b.kind === "tool_use"));
   return messages.flatMap((m, i) => toParam(m, documents, replay && i > ended));
+}
+
+/** 有图片的工具结果消息拆成两条 user 消息：先是只有文字的工具结果，再是图片和其余的块，见 toolImagesInMessage */
+function splitImages(m: MessageParam): MessageParam[] {
+  if (m.role !== "user" || !Array.isArray(m.content)) return [m];
+  const results: ContentBlockParam[] = [];
+  const images: ContentBlockParam[] = [];
+  const rest: ContentBlockParam[] = [];
+  let n = 0;
+  for (const b of m.content) {
+    if (b.type !== "tool_result") {
+      rest.push(b);
+      continue;
+    }
+    if (!Array.isArray(b.content)) {
+      results.push(b);
+      continue;
+    }
+    const inner = b.content.map((c) => {
+      if (c.type !== "image") return c;
+      n++;
+      images.push({ type: "text", text: `[image ${n}, returned by tool call ${b.tool_use_id}]` }, c);
+      return { type: "text" as const, text: `[image ${n}: attached in the next user message]` };
+    });
+    results.push({ ...b, content: inner });
+  }
+  // 用户自己附的图片和工具结果在同一条消息里时也会丢
+  if (!results.length || (!n && !rest.some((b) => b.type === "image"))) return [m];
+  return [{ ...m, content: results }, { role: "user", content: [...images, ...rest] }];
 }
 
 /** 没有可发送内容的消息整条省略：API 拒绝空的 content，相邻的同角色消息会被合并成一轮 */
