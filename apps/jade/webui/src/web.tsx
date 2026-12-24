@@ -30,6 +30,23 @@ import "./styles.css";
 lockWheelAxis();
 autoHideScrollbars();
 
+const net = messages(
+  {
+    lost: "the connection to jade --web was lost",
+    noConnect: "could not connect to jade --web",
+    termEarly: "the terminal exited before it started",
+    termFailed: "the terminal could not start",
+    termClosed: "the terminal connection closed",
+  },
+  {
+    lost: "和 jade --web 的连接断了",
+    noConnect: "连不上 jade --web",
+    termEarly: "终端还没开始就退出了",
+    termFailed: "终端启动不了",
+    termClosed: "终端的连接断了",
+  },
+);
+
 /** 在桌面版的窗口里（Tauri 把它的脚本也注进了这一页） */
 const inShell = "__TAURI_INTERNALS__" in window;
 
@@ -81,7 +98,7 @@ const wsSpawn: Spawn = (cwd, on) =>
       }
       on.line(line);
     };
-    ws.onclose = () => exit(null, "the connection to jade --web was lost");
+    ws.onclose = () => exit(null, net().lost);
     resolve({
       write(line) {
         if (ws.readyState === WebSocket.OPEN) ws.send(line);
@@ -172,22 +189,22 @@ function startWebTerm(
         if (typeof msg.data === "string") on.data(msg.data);
       } else if (msg.type === "exit") {
         if (state !== "open") {
-          closeWith("the terminal exited before it started");
+          closeWith(net().termEarly);
           return;
         }
         state = "closed";
         on.exit(typeof msg.code === "number" ? msg.code : null);
       } else if (msg.type === "error") {
-        closeWith(msg.message || "the terminal could not start");
+        closeWith(msg.message || net().termFailed);
       }
     };
-    ws.onerror = () => closeWith("could not connect to jade --web");
+    ws.onerror = () => closeWith(net().noConnect);
     ws.onclose = () => {
       if (state === "closed") return;
       const wasOpen = state === "open";
       state = "closed";
       if (wasOpen) on.exit(null);
-      else reject(new Error("the terminal connection closed"));
+      else reject(new Error(net().termClosed));
     };
   });
 }

@@ -7,6 +7,7 @@
 import { createPathRanker, mentionAt, mentionDir, mentionText } from "../mentions.ts";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import type { App, Attachment } from "../app.ts";
+import { hostText } from "../host-text.ts";
 import { locale, messages } from "../i18n.ts";
 import { resolveText, slots } from "../slots.ts";
 import type { SessionState } from "../store.ts";
@@ -180,7 +181,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     const contains = all.filter((c) => !c.name.toLowerCase().startsWith(q) && c.name.toLowerCase().includes(q));
     return [...starts, ...contains].slice(0, SHOWN).map((c) => ({
       label: `/${c.name}${c.args ? ` ${c.args}` : ""}`,
-      hint: c.description,
+      hint: c.description && hostText(c.description),
       insert: `/${c.name}${c.args ? " " : ""}`,
       run: !c.args,
     }));
@@ -215,7 +216,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   });
   const completionHint = () => {
     const m = mention();
-    return m ? w()?.completions?.find((c) => c.trigger === m.trigger)?.hint : undefined;
+    const hint = m && w()?.completions?.find((c) => c.trigger === m.trigger)?.hint;
+    return hint ? hostText(hint) : undefined;
   };
 
   const picks = () => (hidden() ? [] : commandPicks().length ? commandPicks() : mentionPicks());
@@ -344,7 +346,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
 
   const placeholder = () => {
     if (hinting()) return props.s!.hint!;
-    const extra = (w()?.completions ?? []).map((c) => m().triggerFor(c.trigger, c.label)).join(m().sep);
+    const extra = (w()?.completions ?? []).map((c) => m().triggerFor(c.trigger, hostText(c.label))).join(m().sep);
     return m().placeholder(extra);
   };
 

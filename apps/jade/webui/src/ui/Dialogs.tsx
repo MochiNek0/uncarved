@@ -9,6 +9,7 @@ import type { AskParams, InputParams, SelectParams } from "../protocol.ts";
 import { type Confirm, type Dialog, inlineDialog, shownDialog } from "../store.ts";
 import { Ask } from "./Ask.tsx";
 import { I } from "./icons.tsx";
+import { hostDetail, hostText } from "../host-text.ts";
 import { messages } from "../i18n.ts";
 import { Txt } from "./Txt.tsx";
 
@@ -113,10 +114,10 @@ function SelectDialog(props: { app: App; key: number; p: SelectParams }) {
   onCleanup(() => window.removeEventListener("keydown", onKey));
   return (
     <>
-      <div class="dialog-title">{props.p.title}</div>
+      <div class="dialog-title">{hostText(props.p.title)}</div>
       <Show when={props.p.detail !== undefined}>
         <pre class="dialog-detail">
-          <Txt t={props.p.detail} />
+          <Txt t={hostDetail(props.p.detail)} />
         </pre>
       </Show>
       <div class="options">
@@ -127,9 +128,9 @@ function SelectDialog(props: { app: App; key: number; p: SelectParams }) {
                 <div class="group">{o.group}</div>
               </Show>
               <button class={`option ${i() === at() ? "selected" : ""}`} onMouseEnter={() => setAt(i())} onClick={() => pick(o.value)}>
-                <span>{o.label}</span>
+                <span>{hostText(o.label)}</span>
                 <Show when={o.hint}>
-                  <span class="hint">{o.hint}</span>
+                  <span class="hint">{hostText(o.hint!)}</span>
                 </Show>
               </button>
             </>
@@ -150,12 +151,12 @@ function InputDialog(props: { app: App; key: number; p: InputParams }) {
   const done = (v?: string) => props.app.answer(props.key, v);
   return (
     <>
-      <div class="dialog-title">{props.p.title}</div>
+      <div class="dialog-title">{hostText(props.p.title)}</div>
       <input
         ref={input}
         type={props.p.mask ? "password" : "text"}
         value={value()}
-        placeholder={props.p.placeholder ?? ""}
+        placeholder={hostText(props.p.placeholder ?? "")}
         onInput={(e) => setValue(e.currentTarget.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter") done(value());

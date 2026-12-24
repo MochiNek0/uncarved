@@ -13,6 +13,8 @@ const EN = {
   mode: "mode",
   loading: "Loading",
   retry: "Retry",
+  /** 内置模式的说明，按英文原文查；查不到（别的插件的模式）照原样显示 */
+  about: {} as Record<string, string>,
 };
 
 const ZH: typeof EN = {
@@ -23,6 +25,12 @@ const ZH: typeof EN = {
   mode: "模式",
   loading: "加载中",
   retry: "重试",
+  about: {
+    "ask before edits and commands": "改文件、运行命令前先问",
+    "never asks: edits in this directory and harmless commands run; a model reviews the rest and blocks risky ones": "从不问你：这个目录里的改动和无害的命令直接执行，其余的由模型审查，拦下有风险的",
+    "change nothing: research read-only and propose a plan": "什么都不改：只读地调查，给出计划",
+    "never ask": "从不询问，全部直接执行",
+  },
 };
 
 const msg = (loc: string) => (loc === "zh" ? ZH : EN);
@@ -128,7 +136,7 @@ function renderPermissionsPage(root: HTMLElement, ctx: WebContext): () => void {
         "button",
         { className: `set-item option ${on ? "on" : ""}`, role: "radio", ariaChecked: String(on) },
         h("span", { className: "radio" }),
-        h("span", { className: "set-row-text" }, h("span", { className: "set-row-title", text: item.name }), h("span", { className: "set-row-hint", text: item.description })),
+        h("span", { className: "set-row-text" }, h("span", { className: "set-row-title", text: item.name }), h("span", { className: "set-row-hint", text: m.about[item.description] ?? item.description })),
       );
       btn.addEventListener("click", () => void pick(item.name));
       btn.addEventListener("keydown", (e) => {
@@ -191,7 +199,7 @@ function renderModeMenu(root: HTMLElement, ctx: WebContext): () => void {
             "button",
             { className: `menu-item ${on ? "on" : ""}` },
             h("span", { className: "check" }, on ? ctx.icon("done") : undefined),
-            h("span", { className: "menu-text" }, h("span", { text: md.name }), h("span", { className: "hint", text: md.description })),
+            h("span", { className: "menu-text" }, h("span", { text: md.name }), h("span", { className: "hint", text: msg(ctx.locale).about[md.description] ?? md.description })),
           );
           item.addEventListener("click", () => {
             done();

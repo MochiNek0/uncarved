@@ -4,6 +4,7 @@
 
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
 import type { PluginSettingEntry, SettingActionResult, SettingField } from "./types.ts";
+import { settingField, settingText } from "./zh.ts";
 
 const EN = {
   title: "Plugins",
@@ -19,6 +20,8 @@ const EN = {
   saved: "saved",
   remove: "Remove",
   save: "Save",
+  layers: {} as Record<string, string>,
+  states: {} as Record<string, string>,
 };
 
 const ZH: typeof EN = {
@@ -35,6 +38,8 @@ const ZH: typeof EN = {
   saved: "已保存",
   remove: "删除",
   save: "保存",
+  layers: { user: "用户", project: "项目" },
+  states: { disabled: "已停用", duplicate: "重复", incompatible: "不兼容", replaced: "被替换", conflict: "冲突", skipped: "已跳过", broken: "损坏", failed: "启动失败", untrusted: "未信任", quarantined: "已隔离" },
 };
 
 const msg = (loc: string) => (loc === "zh" ? ZH : EN);
@@ -174,7 +179,7 @@ function renderPluginCard(
     error = undefined;
     fields = r.fields;
     onUpdate(r.fields);
-    if (r.message) ctx.toast(r.message, "info");
+    if (r.message) ctx.toast(settingText(ctx.locale, r.message), "info");
   };
 
   const setVal = async (key: string, value: boolean | string) => {
@@ -241,12 +246,13 @@ function renderPluginCard(
     const m = msg(ctx.locale);
 
     card.append(
-      h("div", { className: "plugin-card-head" }, ctx.icon("plugin", { size: 16 }), h("span", { className: "plugin-card-title", text: meta.title }), h("span", { className: "tag mono", text: id })),
+      h("div", { className: "plugin-card-head" }, ctx.icon("plugin", { size: 16 }), h("span", { className: "plugin-card-title", text: settingText(ctx.locale, meta.title) }), h("span", { className: "tag mono", text: id })),
     );
-    if (meta.description) card.append(h("div", { className: "set-row-hint plugin-card-desc", text: meta.description }));
+    if (meta.description) card.append(h("div", { className: "set-row-hint plugin-card-desc", text: settingText(ctx.locale, meta.description) }));
 
     const list = h("div", { className: "plugin-fields" });
-    for (const f of fields) {
+    for (const raw of fields) {
+      const f = settingField(ctx.locale, raw);
       if (f.kind === "note") {
         const iconName = f.tone === "ok" ? "done" : f.tone ? "warning" : "info";
         list.append(h("div", { className: `field-note ${f.tone ?? ""}` }, ctx.icon(iconName, { size: 14 }), h("span", { text: f.text })));
@@ -355,7 +361,7 @@ function renderPluginCard(
     syncProgress();
     card.append(progressRow);
     if (error) {
-      card.append(h("div", { className: "form-error" }, ctx.icon("error", { size: 14 }), " ", h("span", { text: error })));
+      card.append(h("div", { className: "form-error" }, ctx.icon("error", { size: 14 }), " ", h("span", { text: settingText(ctx.locale, error) })));
     }
   };
 
@@ -412,8 +418,8 @@ function renderPluginsPage(root: HTMLElement, ctx: WebContext): () => void {
             h("span", { className: "plugin-name mono", text: nameOf(p) }),
             p.reason ? h("span", { className: "set-row-hint", text: p.reason }) : undefined,
           ),
-          p.layer !== "bundled" ? h("span", { className: "tag", text: p.layer }) : undefined,
-          p.state !== "active" ? h("span", { className: "tag warn", text: p.state }) : undefined,
+          p.layer !== "bundled" ? h("span", { className: "tag", text: m.layers[p.layer] ?? p.layer }) : undefined,
+          p.state !== "active" ? h("span", { className: "tag warn", text: m.states[p.state] ?? p.state }) : undefined,
           h("span", { className: "t-dim plugin-version", text: p.version ? `v${p.version}` : "" }),
         ),
       );

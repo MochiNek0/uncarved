@@ -5,6 +5,7 @@
 
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
 import { type Currency, daysOfWeek, offPeak, type PriceDraft, priceDraft, priceFromDraft, priceShort, priceSummary, type RuleDraft, SYMBOL } from "./price-draft.ts";
+import { modelsError } from "./zh.ts";
 import { renderModelPicker as renderComposerPicker } from "./picker.ts";
 import type { FetchedModel, ModelOptions, ModelPrice, ModelService, ModelServiceEdit } from "./types.ts";
 
@@ -233,6 +234,8 @@ const ZH: typeof EN = {
 
 const msg = (loc: string) => (loc === "zh" ? ZH : EN);
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** jade 报的错，按界面语言显示 */
+const errText = (locale: string, e: unknown) => modelsError(locale, errMsg(e));
 
 const KINDS: { key: ServiceKind; label: (m: typeof EN) => string; url: (m: typeof EN) => string }[] = [
   { key: "openai-compat", label: (m) => m.openaiCompat, url: () => "https://example.com/v1" },
@@ -444,7 +447,7 @@ function renderModelPicker(
       })
       .catch((e: unknown) => {
         if (disposed || mine !== loadSeq) return;
-        failed = errMsg(e);
+        failed = errText(ctx.locale, e);
         if (popContainer) drawPop();
       });
   };
@@ -465,7 +468,7 @@ function renderModelPicker(
     } catch (e) {
       if (disposed) return;
       pending = undefined;
-      ctx.toast(errMsg(e), "error");
+      ctx.toast(errText(ctx.locale, e), "error");
       updateButton();
       if (popContainer) drawPop();
     }
@@ -488,7 +491,7 @@ function renderModelPicker(
     } catch (e) {
       if (disposed) return;
       pending = undefined;
-      ctx.toast(errMsg(e), "error");
+      ctx.toast(errText(ctx.locale, e), "error");
       updateButton();
       if (popContainer) drawPop();
     }
@@ -963,7 +966,7 @@ function renderServiceEditor(
         });
     } catch (e) {
       busy = undefined;
-      error = errMsg(e);
+      error = errText(ctx.locale, e);
       draw();
       return;
     }
@@ -975,7 +978,7 @@ function renderServiceEditor(
     } catch (e) {
       if (disposed) return;
       busy = undefined;
-      error = errMsg(e);
+      error = errText(ctx.locale, e);
       draw();
     }
   };
@@ -994,7 +997,7 @@ function renderServiceEditor(
       if (disposed) return;
       busy = undefined;
       confirmDelete = false;
-      error = errMsg(e);
+      error = errText(ctx.locale, e);
       draw();
     }
   };
@@ -1017,7 +1020,7 @@ function renderServiceEditor(
     } catch (e) {
       if (disposed) return;
       busy = undefined;
-      error = errMsg(e);
+      error = errText(ctx.locale, e);
       draw();
     }
   };
@@ -1416,7 +1419,7 @@ function renderModelsPage(root: HTMLElement, ctx: WebContext): () => void {
       })
       .catch((e: unknown) => {
         if (disposed || mine !== loadSeq) return;
-        failed = errMsg(e);
+        failed = errText(ctx.locale, e);
         if (!openId) drawProviders();
       });
   };

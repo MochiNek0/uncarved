@@ -4,6 +4,7 @@
 
 import type { ScheduledTask } from "./types.ts";
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
+import { scheduleError } from "./zh.ts";
 import { defaultWhen, type Freq, fromCron, onceAt, toCron, type When } from "./when.ts";
 
 /** 开着这页时多久重新取一次：到点的任务会推进下一次、记下上次 */
@@ -130,6 +131,9 @@ const ZH: typeof EN = {
 
 const msg = (loc: string) => (loc === "zh" ? ZH : EN);
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** jade 报的错，按界面语言显示 */
+const errText = (locale: string, e: unknown) => scheduleError(locale, errMsg(e));
 const baseName = (cwd: string) => cwd.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || cwd;
 const folderKey = (cwd: string) => (/^[A-Za-z]:/.test(cwd) ? cwd.toLowerCase() : cwd).replace(/[\\/]+$/, "");
 
@@ -257,7 +261,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
       if (disposed) return;
       await ctx.send(text, { cwd: t.cwd, newSession: true });
     } catch (e) {
-      if (!disposed) ctx.toast(errMsg(e), "error");
+      if (!disposed) ctx.toast(errText(ctx.locale, e), "error");
     } finally {
       if (!disposed) {
         runningId = undefined;
@@ -370,7 +374,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
         }
         return c;
       } catch (e) {
-        return { error: m.bad(errMsg(e)) || errMsg(e) };
+        return { error: m.bad(errMsg(e)) || errText(ctx.locale, e) };
       }
     };
 
@@ -398,7 +402,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
           (e: unknown) => {
             if (disposed || mine !== previewSeq) return;
             upcomingBox.textContent = "";
-            upcomingBox.append(h("span", { className: "t-error", text: errMsg(e) }));
+            upcomingBox.append(h("span", { className: "t-error", text: errText(ctx.locale, e) }));
           },
         );
       }, 300);
@@ -529,7 +533,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
         draw();
       } catch (e) {
         if (disposed || closed) return;
-        setErr(errMsg(e));
+        setErr(errText(ctx.locale, e));
       } finally {
         if (!disposed && !closed) {
           saving = false;

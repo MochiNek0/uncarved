@@ -2,6 +2,12 @@
 // 管道怎么来由 Spawn 决定：窗口里是 Tauri 起的子进程（tauri.ts），测试里是 Node 的子进程。
 
 import { Rpc, type RpcHandler } from "@uncarved/jade-api/rpc";
+import { messages } from "./i18n.ts";
+
+const m = messages(
+  { exited: (code: number | null, last?: string) => `jade exited${code === null ? "" : ` with code ${code}`}${last ? `: ${last}` : ""}`, closed: "connection closed" },
+  { exited: (code, last) => `jade 退出了${code === null ? "" : `，退出码 ${code}`}${last ? `：${last}` : ""}`, closed: "连接已关闭" },
+);
 
 /** 一根到 jade 的管道 */
 export interface Pipe {
@@ -54,7 +60,7 @@ export class Connection {
       line: (line) => (rpc ? rpc.feed(`${line}\n`) : early.push(line)),
       exit: (code, stderr) => {
         const last = lastLine(stderr);
-        const err = new Error(`jade exited${code === null ? "" : ` with code ${code}`}${last ? `: ${last}` : ""}`);
+        const err = new Error(m().exited(code, last));
         if (rpc) rpc.close(err);
         else gone = err;
         onExit({ code, stderr });
@@ -77,6 +83,6 @@ export class Connection {
 
   close(): void {
     this.#pipe.close();
-    this.rpc.close(new Error("connection closed"));
+    this.rpc.close(new Error(m().closed));
   }
 }

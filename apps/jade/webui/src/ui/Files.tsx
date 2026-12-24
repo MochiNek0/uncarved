@@ -36,6 +36,7 @@ const m = messages(
     terminalHere: "Open a terminal here",
     copyPath: "Copy relative path",
     copied: (path: string) => `Copied ${path}`,
+    noClipboard: "The clipboard is not available",
   },
   {
     refresh: "刷新",
@@ -55,6 +56,7 @@ const m = messages(
     terminalHere: "在这里开终端",
     copyPath: "复制相对路径",
     copied: (path: string) => `已复制 ${path}`,
+    noClipboard: "剪贴板用不了",
   },
 );
 
@@ -104,7 +106,7 @@ export function FileTree(props: { host: PanelHost; cwd: string; changed: number;
   };
   createEffect(on(() => props.changed, refresh, { defer: true }));
   const copy = (path: string) =>
-    (navigator.clipboard?.writeText(path) ?? Promise.reject(new Error("clipboard unavailable"))).then(
+    (navigator.clipboard?.writeText(path) ?? Promise.reject(new Error(m().noClipboard))).then(
       () => props.toast(m().copied(path)),
       (e: unknown) => props.toast(errText(e)),
     );
