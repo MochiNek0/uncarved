@@ -284,6 +284,8 @@ export interface ComputerOptions {
   background?: boolean;
   /** 记下用户把鼠标放在哪，整个 use_computer 做完时由 index.ts 放回去（mouse.ts）。没有时不还（配置 restoreMouse: false） */
   mouse?: MouseKeeper;
+  /** 每一步之前问一次：返回原因时剩下的步骤不做，截图交回（用户刚说了话，模型还没读到） */
+  interrupted?: () => string | undefined;
   /** 有 jade 自己的浏览器（驱动有 open）：工具描述里说怎么用 */
   jadeBrowser?: boolean;
   /**
@@ -1466,6 +1468,8 @@ async function settle(d: Driver, min: number, max: number, change: boolean | "se
 
 /** 一串步骤跑的时候屏幕的状态；脚本里跨几次 act 留着 */
 interface RunState {
+  /** 见 ComputerOptions.interrupted */
+  interrupted?: () => string | undefined;
   /** 模型看不到图片：离开 jade 的浏览器（标签页关了）就不再往下做 */
   textOnly?: true;
   /**
@@ -1605,6 +1609,8 @@ async function perform(
   let known: number | undefined;
   for (const [i, op] of ops.entries()) {
     ended?.throwIfAborted();
+    const why = state.interrupted?.();
+    if (why) throw new StepFailed(why);
     const action = steps[i]!.action ?? "";
     if (state.textOnly && action !== "open" && action !== "window" && action !== "wait" && !d.web?.().active) throw new StepFailed(NO_PAGE.replace(/\.$/, ""));
     // 用户看得见 jade 在做什么（jade 的标签页里，或者桌面上）：和审批看到的同一种说法
@@ -2406,7 +2412,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     const d = driverOf();
     // 脚本里的编号先按模型看的截图算，look() 以后按最新的
     let view = tracking ? seen : last;
-    const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers", held: new Set(), ...(opts.textOnly ? { textOnly: true as const } : {}), ...(realtime ? { realtime } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
+    const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers", held: new Set(), ...(opts.interrupted ? { interrupted: opts.interrupted } : {}), ...(opts.textOnly ? { textOnly: true as const } : {}), ...(realtime ? { realtime } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
     const done: string[] = [];
     const host: ScriptHost = {
       // ended：脚本结束了（急停、超时、worker 没了），正在做的 act 做完这一步就停
@@ -2720,7 +2726,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       const done: string[] = [];
       const view = tracking ? seen : last;
       // 模型看的截图之后屏幕有没有可能变过：同一次回复里前面的调用已经跑过（last 换了）
-      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below", held: new Set(), ...(opts.textOnly ? { textOnly: true as const } : {}), ...(realtimeOf(input) ? { realtime: true } : {}), ...(opts.ring === false ? { noRing: true as const } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
+      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below", held: new Set(), ...(opts.interrupted ? { interrupted: opts.interrupted } : {}), ...(opts.textOnly ? { textOnly: true as const } : {}), ...(realtimeOf(input) ? { realtime: true } : {}), ...(opts.ring === false ? { noRing: true as const } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
       try {
         if (ops.some((o) => o.needsPoint)) {
           if (!view) {

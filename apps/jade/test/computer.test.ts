@@ -258,6 +258,22 @@ describe("computer tool", () => {
     expect(tool.concurrency).toBe("exclusive");
   });
 
+  test("once interrupted, the rest of a list or a script is not done, and the screen is shown", async () => {
+    for (const code of [false, true]) {
+      const { calls, driver } = fakeDriver({ elements: FORM });
+      const why = () => (calls.some((c) => c.startsWith("click")) ? "the user spoke" : undefined);
+      const tool = computerTool({ driver: () => driver, interrupted: why });
+      const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never) as Promise<ToolResult>;
+      await run({ action: "screenshot" });
+      const actions = [{ action: "click", element: 2 }, { action: "click", element: 3 }, { action: "type", text: "x" }];
+      const r = await run(code ? { code: `await look(); await act(${JSON.stringify(actions)});` } : { actions });
+      expect(r.isError).toBe(true);
+      expect(allText(r)).toContain("the user spoke");
+      expect(calls.filter((c) => /^(click|type)/.test(c))).toHaveLength(1);
+      tool.close();
+    }
+  });
+
   test("screenshot returns the downscaled image as a JPEG", async () => {
     const { calls, run } = setup();
     const r = await run({ action: "screenshot" });

@@ -14,7 +14,7 @@ import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Block, Usage } from "uncarved";
+import type { Block, Usage, UserInput } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
 import type { Commands } from "../commands/types.ts";
 import type { Models } from "../models/types.ts";
@@ -503,6 +503,7 @@ export default definePlugin({
         if (p?.kind === "computer-wait") return `  ↳ waiting: another session${p.pid ? ` (process ${p.pid})` : ""} is using the screen`;
         if (p?.kind === "computer-start") return "  ↳ starting";
         if (p?.kind === "computer-model") return "  ↳ thinking";
+        if (p?.kind === "computer-said") return "  ↳ passed on what you said";
         if (p?.kind === "computer-step") return `  ↳ ${p.decision === "deny" ? "✗ " : ""}${describeSteps(p.input)}`;
         return undefined;
       },
@@ -511,7 +512,7 @@ export default definePlugin({
 
   async session(ctx) {
     if (!enabled()) return;
-    const { childEffort, elideBatch, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, TEXT_ONLY_USE, textReader, useComputerTool } = await import("./delegate.ts");
+    const { childEffort, elideBatch, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, SAID_STOP, systemPrompt, TEXT_ONLY_USE, textReader, useComputerTool } = await import("./delegate.ts");
     const models = ctx.service<Models>("models@1");
     // 子会话用的模型（配置 model）：/model 保存过的名字，或当前服务上的另一个模型；不设时用会话的模型。
     // 配了就当它能看图片：models@1 只知道会话模型的 vision，配置的模型是用户特意为看屏幕选的
@@ -552,6 +553,15 @@ export default definePlugin({
             return res.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("");
           }
         : undefined;
+      /**
+       * 有没有转来、模型还没读到的话。sent：发出去了、还没进日志；inbox：进了，读到没有看收件箱
+       * （state() 要拷贝整段历史，没转来过话时不查）
+       */
+      let said: "sent" | "inbox" | undefined;
+      const unread = () => {
+        if (said === "inbox" && ctx.session.state().inbox.length === 0) said = undefined;
+        return said !== undefined;
+      };
       const { computerTool, elideOldLooks, elideOldReads, KEEP_TEXTS } = await import("./tool.ts");
       await loadDriver();
       // watch 听声音：Windows 才能录；配置 hear: false 时不录也不提
@@ -582,8 +592,30 @@ export default definePlugin({
         ...(jadeBrowser ? { jadeBrowser: true } : {}),
         // 整个 use_computer 做完把鼠标放回原处（用户这期间没动过时）；配置 restoreMouse: false 不放
         ...(off(ctx.config.restoreMouse) ? {} : { mouse }),
+        interrupted: () => (unread() ? SAID_STOP : undefined),
       });
       ctx.kernel.tool(tool);
+      // 用户中途说的话（主会话那边转来）并进这一轮，在下一批工具结果之后交给模型（宪法 4.4）
+      control.steer = (content) => {
+        const phase = ctx.session.phase();
+        if (phase === "new" || phase === "idle" || phase === "ended") return false;
+        said = "sent";
+        void ctx.session.send({ kind: "message", content }, { join: true }).catch((e) => {
+          said = undefined;
+          ctx.report(`could not pass on what the user said: ${e instanceof Error ? e.message : String(e)}`);
+        });
+        return true;
+      };
+      ctx.kernel.hook({ kind: "observe", point: "event", fn: (e) => {
+          if (e.type === "input.received" && said === "sent") said = "inbox";
+        },
+      });
+      // 话到的时候模型可能已经想好了下一步：那是没听到这句话时的打算，不做
+      ctx.kernel.hook({
+        kind: "gate",
+        point: "tool.gate",
+        fn: () => (unread() ? { decision: "deny", reason: SAID_STOP } : { decision: "abstain" }),
+      });
       active = tool;
       await ctx.effect(() => () => {
         if (active === tool) active = undefined;
@@ -649,6 +681,8 @@ export default definePlugin({
     ctx.kernel.tool({
       ...useComputer,
       execute: async (input, tctx) => {
+        // 从排队等屏幕起就收用户中途说的话
+        const deaf = useComputer.listen();
         const { withScreen, ScreenBusy } = await import("./lock.ts");
         try {
           return await withScreen(
@@ -675,6 +709,8 @@ export default definePlugin({
         } catch (e) {
           if (e instanceof ScreenBusy) return { content: `${e.message}. Tell the user, or try again later.`, isError: true };
           throw e;
+        } finally {
+          deaf();
         }
       },
     });
@@ -696,6 +732,11 @@ export default definePlugin({
         // 不然这段算在交任务时的第一眼上。只发只读的 idle：不截图、不动键鼠。
         // 只有 Windows：Wayland 上辅助进程一起来就要开远程桌面会话（GNOME 顶栏出现共享图标，KDE 弹窗问用户），没用到 computer 时不该有
         if (platform === "windows" && e.type === "input.received" && available()) void prewarm();
+        // 正在操作电脑时用户说的话：主会话要等 use_computer 做完才看得到，先转给子会话。话从哪来的（打字、别的插件）都一样
+        if (e.type === "input.received") {
+          const input = e.data as UserInput;
+          if (input.kind === "message") useComputer.said(input.content.filter((b) => b.origin.by === "user"));
+        }
         if (e.type !== "turn.ended") return;
         // 前面子会话的前情只带给同一轮里的下一个：下一轮是用户的新请求，屏幕也可能变了
         useComputer.newTurn();

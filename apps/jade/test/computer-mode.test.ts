@@ -10,12 +10,12 @@ import path from "node:path";
 import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import type { UI } from "../src/index.ts";
 import { ProviderError, type Block, type Message, type RuntimeNotice } from "uncarved";
-import { CONTINUE_NOTE, describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SYSTEM, systemPrompt, TEXT_ONLY_USE, textReader, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
+import { CONTINUE_NOTE, describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SAID_NOTE, SAID_STOP, saidBlocks, SYSTEM, systemPrompt, TEXT_ONLY_USE, textReader, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
 import { EXTENSION_ID } from "../plugins/computer/browser.ts";
 import { findBrowser } from "../plugins/computer/find-browser.ts";
 import { lockFile } from "../plugins/computer/lock.ts";
 import { DELEGATION } from "../src/session.ts";
-import { cleanup, MODEL, say, scriptedHost, type Step, textOf, use } from "./scripted-ui.ts";
+import { cleanup, MODEL, say, scriptedHost, type Step, textOf, use, userText } from "./scripted-ui.ts";
 
 afterEach(cleanup);
 setDefaultTimeout(30_000);
@@ -152,6 +152,104 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
     } finally {
       other.kill();
     }
+  });
+
+  // 子会话每次请求模型之前交给测试：这时说的话，这次请求里没有
+  const BEFORE_CHILD = {
+    "plugins/before/plugin.json": JSON.stringify({ id: "test/before", version: "1.0.0", api: "^2", entry: "index.mjs" }),
+    "plugins/before/index.mjs": `export default { session(ctx) {
+      if (!ctx.session.parent) return;
+      let n = 0;
+      ctx.kernel.hook({ kind: "transform", point: "context.build", order: 200, fn: async (req) => { await globalThis.__beforeChild?.(++n); return req; } });
+    } };`,
+  };
+  const g = globalThis as { __beforeChild?: (n: number) => Promise<void> };
+  afterEach(() => void delete g.__beforeChild);
+
+  test("what the user says while the child works reaches it in the same turn, before it does anything else", async () => {
+    const { host, home, shared, send, reports } = await scriptedHost({ ...NO_READ, files: BEFORE_CHILD });
+    shared.script.push(
+      use("u1", "use_computer", { goal: "click the right one" }),
+      // 想好这一步的时候还没听到用户的话：不做
+      use("c1", "computer", { action: "wait", ms: 20_000 }),
+      use("c2", "computer", { action: "wait", ms: 20_000 }),
+      say("Clicked the left one, as the user said."),
+      say("done"),
+    );
+    const s = await host.sessions.open();
+    const progress: { kind: string }[] = [];
+    s.subscribe((n: RuntimeNotice) => void (n.type === "tool-progress" && progress.push(n.update as { kind: string })));
+    g.__beforeChild = async (n) => {
+      if (n !== 1) return;
+      await s.send({ kind: "message", content: userText("no, the left one") }, { join: true });
+      await new Promise((r) => setTimeout(r, 100));
+    };
+    await send(s, "click it");
+
+    const [, first, second, third, after] = shared.requests;
+    expect(first!.messages).toHaveLength(1);
+    // c1 被拦下，用户的话跟在它的结果后面，标明是用户说的
+    expect(second!.messages).toHaveLength(4);
+    expect(textOf(second!.messages[2]!.content)).toContain(SAID_STOP);
+    expect(second!.messages[3]!.content).toEqual(saidBlocks(userText("no, the left one")));
+    // 读到以后照常做事
+    const c2 = textOf(third!.messages.at(-1)!.content);
+    expect(c2).not.toContain(SAID_STOP);
+    expect(progress.filter((p) => p.kind === "computer-said")).toHaveLength(1);
+    // 主会话照样看得到，在结果后面
+    expect(after!.messages.slice(-2).map((m) => textOf(m.content))).toEqual(["Clicked the left one, as the user said.", "no, the left one"]);
+    const childId = (await s.history()).flatMap((e) => (e.type === "tool.completed" ? [(e.data as { child?: { sessionId: string } }).child?.sessionId] : [])).find(Boolean)!;
+    const kid = (await readFile(path.join(home, "sessions", `${childId}.jsonl`), "utf8")).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    expect(kid.filter((e) => e.type === "input.received")).toHaveLength(2);
+    expect(reports).toEqual([]);
+  });
+
+  test("what the user says before the child starts is handed over with the task; nothing carries over to the next call", async () => {
+    const { host, home, shared, send } = await scriptedHost(NO_READ);
+    const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+    try {
+      await mkdir(path.dirname(lockFile(home)), { recursive: true });
+      await writeFile(lockFile(home), String(other.pid));
+      shared.script.push(use("u1", "use_computer", { goal: "open notepad" }), say("Opened."), use("u2", "use_computer", { goal: "close it" }), say("Closed."), say("done"));
+      const s = await host.sessions.open();
+      s.subscribe((n: RuntimeNotice) => {
+        if (n.type !== "tool-progress" || (n.update as { kind: string }).kind !== "computer-wait") return;
+        void s.send({ kind: "message", content: userText("the new one") }, { join: true }).then(() => rm(lockFile(home), { force: true }));
+      });
+      await send(s, "open notepad for me");
+      const [, first, , second] = shared.requests;
+      expect(first!.messages[0]!.content.slice(1, 3)).toEqual(saidBlocks(userText("the new one")));
+      expect(textOf(second!.messages.at(-1)!.content)).not.toContain(SAID_NOTE);
+    } finally {
+      other.kill();
+    }
+  });
+
+  test("stopping by word stops the child too", async () => {
+    const { host, shared, send } = await scriptedHost({ ...NO_READ, files: BEFORE_CHILD });
+    shared.script.push(use("u1", "use_computer", { goal: "x" }), use("c1", "computer", { action: "wait", ms: 20_000 }), say("never"), say("never"));
+    const s = await host.sessions.open();
+    g.__beforeChild = async () => {
+      await s.send({ kind: "message", content: userText("停") }, { join: true });
+      await new Promise((r) => setTimeout(r, 100));
+    };
+    await send(s, "go");
+    expect(shared.requests.length).toBeLessThanOrEqual(2);
+    expect((await s.history()).filter((e) => e.type === "turn.ended").map((e) => (e.data as { reason: string }).reason)).toEqual(["aborted"]);
+  });
+
+  test("without jade/halt what the user says still reaches the child", async () => {
+    const { host, shared, send } = await scriptedHost({ ...NO_READ, files: { ...BEFORE_CHILD, "plugins.json": JSON.stringify({ disabled: ["jade/halt"] }) } });
+    shared.script.push(use("u1", "use_computer", { goal: "x" }), say("a"), say("b"), say("done"));
+    const s = await host.sessions.open();
+    g.__beforeChild = async (n) => {
+      if (n !== 1) return;
+      await s.send({ kind: "message", content: userText("停") }, { join: true });
+      await new Promise((r) => setTimeout(r, 100));
+    };
+    await send(s, "go");
+    expect(textOf(shared.requests[2]!.messages.at(-1)!.content)).toContain("停");
+    expect((await s.history()).filter((e) => e.type === "turn.ended").map((e) => (e.data as { reason: string }).reason)).toEqual(["end"]);
   });
 
   test("calling use_computer again in the same turn continues the same child; the next turn opens a new one", async () => {
@@ -310,6 +408,15 @@ describe.skipIf(process.platform !== "win32")("computer mode", () => {
       for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
       await rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("saidBlocks", () => {
+  test("a model that cannot see images gets the words only", () => {
+    const image = { kind: "image", source: { type: "base64", mediaType: "image/png", data: "" }, origin: { by: "user" }, trust: "trusted" } as unknown as Block;
+    const content = [...userText("like this"), image];
+    expect(saidBlocks(content)).toHaveLength(3);
+    expect(saidBlocks(content, true).map((b) => b.kind)).toEqual(["text", "text"]);
   });
 });
 
