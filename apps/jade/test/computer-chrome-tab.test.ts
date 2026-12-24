@@ -536,9 +536,14 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
   test("the tab strip shows which tab jade is using: its icon is jade's until jade is done, moves on or goes away", async () => {
     const png = (n: number) => `data:image/png;base64,${readFileSync(fileURLToPath(new URL(`../plugins/computer/extension/icons/icon${n}.png`, import.meta.url))).toString("base64")}`;
     const icons = async () => {
-      await new Promise((r) => setTimeout(r, 1200));
       const all = await bridge.conns()[0]!.request<{ url: string; favIconUrl?: string }[]>("test.tabs", {}, signal);
       return Object.fromEntries(all.map((t) => [t.url.startsWith("http") ? new URL(t.url).pathname + new URL(t.url).hash : t.url, t.favIconUrl === png(32) ? "jade" : [png(128), png(48)].includes(t.favIconUrl ?? "") ? "own" : t.favIconUrl?.startsWith("data:image/svg") ? "plain" : (t.favIconUrl ?? "")]));
+    };
+    // 先等一会儿，免得读到的是换之前的；Chrome 换图标快慢不定（换回页面自己的实测 0.5～1.35 s，机器忙时更久），没到就接着看
+    const icon = async (at: string, want: string) => {
+      await new Promise((r) => setTimeout(r, 1200));
+      for (let i = 0; i < 80 && (await icons())[at] !== want; i++) await new Promise((r) => setTimeout(r, 100));
+      expect((await icons())[at]).toBe(want);
     };
     // 前面的测试留下了同网址的标签页：用 #strip 分开
     await d.open(site.url("/scroll"), signal);
@@ -547,14 +552,14 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
     await new Promise((r) => setTimeout(r, 300));
     const before = await tab.changes();
     d.status!("click");
-    expect((await icons())["/form#strip"]).toBe("jade");
+    await icon("/form#strip", "jade");
     // 页面中途换图标：下一步又是 jade 的
     await tab.evaluate(`document.head.insertAdjacentHTML("beforeend", '<link rel="icon" href="${png(48)}">')`);
     d.status!("type");
-    expect((await icons())["/form#strip"]).toBe("jade");
+    await icon("/form#strip", "jade");
     expect((await tab.changes()).key).toBe(before.key);
     d.rest!();
-    expect((await icons())["/form#strip"]).toBe("own");
+    await icon("/form#strip", "own");
     await tab.ready(signal);
     expect(await tab.evaluate<string[]>("[...document.querySelectorAll('link')].filter((l) => /icon/.test(l.rel) || l.id || l.dataset.jadeRel).map((l) => l.outerHTML)")).toEqual([`<link rel="shortcut icon" href="${png(128)}">`, `<link rel="icon" href="${png(48)}">`]);
 
@@ -562,14 +567,13 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
     await d.open(site.url("/chat") + "#strip", signal);
     await tab.evaluate(`document.body.insertAdjacentHTML("afterbegin", '<a href="/scroll#strip" target="_blank" style="position:fixed;top:0;left:0;z-index:9">More</a>')`);
     d.status!("click");
-    expect((await icons())["/chat#strip"]).toBe("jade");
+    await icon("/chat#strip", "jade");
     await d.click(...center(await find("hyperlink", "More")), "left", 1, signal);
     await new Promise((r) => setTimeout(r, 800));
     await d.screenshot(1280, signal, 80);
     d.status!("look");
-    const now = await icons();
-    expect(now["/scroll#strip"]).toBe("jade");
-    expect(now["/chat#strip"]).toBe("plain");
+    await icon("/scroll#strip", "jade");
+    await icon("/chat#strip", "plain");
 
     // jade 突然没了（被强行关掉）：扩展自己去掉。Bun 1.3.9 在 Windows 上重开同一个端口后收不到连接（1.4、Node 没有这个问题），跳过
     if (Bun.semver.satisfies(Bun.version, ">=1.4.0")) {
@@ -578,7 +582,7 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
       await new Promise((r) => setTimeout(r, 1500));
       bridge = startBridge({ key: keyNow, port });
       for (let i = 0; i < 400 && !bridge.conns().some((c) => c.hello); i++) await new Promise((r) => setTimeout(r, 100));
-      expect((await icons())["/scroll#strip"]).toBe("plain");
+      await icon("/scroll#strip", "plain");
     }
 
     // 内容策略不许 data: 图片的网站换不了图标：标题前面写上，模型读到的还是原来的标题
