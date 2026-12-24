@@ -225,10 +225,6 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
     const src = readFileSync(bg, "utf8");
     expect(src).toContain(`127.0.0.1:${BRIDGE_PORT}/`);
     writeFileSync(bg, src.replace(`127.0.0.1:${BRIDGE_PORT}/`, `127.0.0.1:${freePort}/`).replace("async function handle(cmd, args) {", '$&\n  if (cmd === "test.tabs") return chrome.tabs.query({});\n  if (cmd === "test.groups") return chrome.tabGroups.query({});\n  if (cmd === "test.debugged") return (await chrome.debugger.getTargets()).filter((t) => t.attached && t.tabId !== undefined).map((t) => t.tabId);\n  if (cmd === "test.new") return chrome.tabs.create({ url: "about:blank", active: false });'));
-    // 测试要看标签栏上的图标（favIconUrl），jade 自己用不着这个权限
-    const mf = path.join(ext, "manifest.json");
-    const manifest = JSON.parse(readFileSync(mf, "utf8")) as { permissions: string[] };
-    writeFileSync(mf, JSON.stringify({ ...manifest, permissions: [...manifest.permissions, "tabs"] }));
     bridge = startBridge({ key, port: freePort });
     chrome = spawn(
       exe!,
@@ -430,6 +426,9 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
     const submit = await find("button", "Submit");
     await new Promise((r) => setTimeout(r, 300));
     const before = await tab.changes();
+    // 页面自己的图标、标题不动
+    const head = () => tab.evaluate<string>("document.title + document.head.innerHTML");
+    const own = await head();
     d.status!('click [5] button "Submit"');
     await d.move(...center(submit), signal);
     // 指示层新建、改字、挪指针都不算页面变了（读整页时滚到底再滚回来就算：那是页面真的动了）
@@ -448,6 +447,7 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
     await d.screenshot(1280, signal, 80);
     tab.capture = shot;
     expect(seen).toBe("hidden");
+    expect(await head()).toBe(own);
     expect(await tab.evaluate<string>("document.getElementById('__jade_overlay').style.visibility")).toBe("visible");
     // 做完了：去掉
     d.rest!();
@@ -476,6 +476,15 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
     await d.title(signal);
     await d.open(site.url("/chat"), signal);
     expect(await until(1)).toHaveLength(1);
+    // 跟着链接去了新标签页：新的也进同一个组
+    await tab.evaluate(`document.body.insertAdjacentHTML("afterbegin", '<a href="/scroll" target="_blank" style="position:fixed;top:0;left:0;z-index:9">More</a>')`);
+    await d.click(...center(await find("hyperlink", "More")), "left", 1, signal);
+    for (let i = 0; i < 100 && (await tab.evaluate<string>("location.pathname")) !== "/scroll"; i++) await new Promise((r) => setTimeout(r, 50));
+    await d.screenshot(1280, signal, 80);
+    const grouped = async () => (await ask<Tab[]>("test.tabs")).filter((t) => t.groupId !== -1).length;
+    for (let i = 0; i < 100 && (await grouped()) !== 2; i++) await new Promise((r) => setTimeout(r, 50));
+    expect(await grouped()).toBe(2);
+    expect(await groups()).toHaveLength(1);
     tab.close();
     expect(await until(0)).toEqual([]);
   });
@@ -531,78 +540,5 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
     // 没有视频的页面：说出原因
     await tab.evaluate("v.remove(), 0");
     expect(await tab.dom<string>("listen", {}, true)).toContain("no video on the page");
-  });
-
-  test("the tab strip shows which tab jade is using: its icon is jade's until jade is done, moves on or goes away", async () => {
-    const png = (n: number) => `data:image/png;base64,${readFileSync(fileURLToPath(new URL(`../plugins/computer/extension/icons/icon${n}.png`, import.meta.url))).toString("base64")}`;
-    const icons = async () => {
-      const all = await bridge.conns()[0]!.request<{ url: string; favIconUrl?: string }[]>("test.tabs", {}, signal);
-      return Object.fromEntries(all.map((t) => [t.url.startsWith("http") ? new URL(t.url).pathname + new URL(t.url).hash : t.url, t.favIconUrl === png(32) ? "jade" : [png(128), png(48)].includes(t.favIconUrl ?? "") ? "own" : t.favIconUrl?.startsWith("data:image/svg") ? "plain" : (t.favIconUrl ?? "")]));
-    };
-    // 先等一会儿，免得读到的是换之前的；Chrome 换图标快慢不定（换回页面自己的实测 0.5～1.35 s，机器忙时更久），没到就接着看
-    const icon = async (at: string, want: string) => {
-      await new Promise((r) => setTimeout(r, 1200));
-      for (let i = 0; i < 80 && (await icons())[at] !== want; i++) await new Promise((r) => setTimeout(r, 100));
-      expect((await icons())[at]).toBe(want);
-    };
-    // 前面的测试留下了同网址的标签页：用 #strip 分开
-    await d.open(site.url("/scroll"), signal);
-    await d.open(site.url("/form") + "#strip", signal);
-    await tab.evaluate(`document.head.insertAdjacentHTML("beforeend", '<link rel="shortcut icon" href="${png(128)}">')`);
-    await new Promise((r) => setTimeout(r, 300));
-    const before = await tab.changes();
-    d.status!("click");
-    await icon("/form#strip", "jade");
-    // 页面中途换图标：下一步又是 jade 的
-    await tab.evaluate(`document.head.insertAdjacentHTML("beforeend", '<link rel="icon" href="${png(48)}">')`);
-    d.status!("type");
-    await icon("/form#strip", "jade");
-    expect((await tab.changes()).key).toBe(before.key);
-    d.rest!();
-    await icon("/form#strip", "own");
-    await tab.ready(signal);
-    expect(await tab.evaluate<string[]>("[...document.querySelectorAll('link')].filter((l) => /icon/.test(l.rel) || l.id || l.dataset.jadeRel).map((l) => l.outerHTML)")).toEqual([`<link rel="shortcut icon" href="${png(128)}">`, `<link rel="icon" href="${png(48)}">`]);
-
-    // 页面没写图标、网站也没有 /favicon.ico 的：是普通的地球，不会一直留着 jade 的。跟着链接去了新标签页：标识跟过去，原来的去掉
-    await d.open(site.url("/chat") + "#strip", signal);
-    await tab.evaluate(`document.body.insertAdjacentHTML("afterbegin", '<a href="/scroll#strip" target="_blank" style="position:fixed;top:0;left:0;z-index:9">More</a>')`);
-    d.status!("click");
-    await icon("/chat#strip", "jade");
-    await d.click(...center(await find("hyperlink", "More")), "left", 1, signal);
-    await new Promise((r) => setTimeout(r, 800));
-    await d.screenshot(1280, signal, 80);
-    d.status!("look");
-    await icon("/scroll#strip", "jade");
-    await icon("/chat#strip", "plain");
-
-    // jade 突然没了（被强行关掉）：扩展自己去掉。Bun 1.3.9 在 Windows 上重开同一个端口后收不到连接（1.4、Node 没有这个问题），跳过
-    if (Bun.semver.satisfies(Bun.version, ">=1.4.0")) {
-      const port = freePort, keyNow = readFileSync(path.join(dir, "extension", "key.txt"), "utf8");
-      bridge.close();
-      await new Promise((r) => setTimeout(r, 1500));
-      bridge = startBridge({ key: keyNow, port });
-      for (let i = 0; i < 400 && !bridge.conns().some((c) => c.hello); i++) await new Promise((r) => setTimeout(r, 100));
-      await icon("/scroll#strip", "plain");
-    }
-
-    // 内容策略不许 data: 图片的网站换不了图标：标题前面写上，模型读到的还是原来的标题
-    await d.open(site.url("/form") + "#csp", signal);
-    await tab.evaluate(`document.head.insertAdjacentHTML("beforeend", '<meta http-equiv="Content-Security-Policy" content="img-src https:">')`);
-    d.rest!();
-    await new Promise((r) => setTimeout(r, 1200));
-    await tab.ready(signal);
-    const title = await tab.evaluate<string>("document.title");
-    d.status!("look");
-    // 机器忙时换标题要等一会儿
-    const until = async (want: string) => {
-      for (let i = 0; i < 50 && (await tab.evaluate<string>("document.title")) !== want; i++) await new Promise((r) => setTimeout(r, 100));
-      expect(await tab.evaluate<string>("document.title")).toBe(want);
-    };
-    await until(`🟢 jade · ${title}`.trim());
-    expect(await d.title(signal)).toBe(`${title} - jade browser`);
-    expect(JSON.stringify([await d.elements(200, signal), await d.page!(20000, signal)])).not.toContain("jade ·");
-    d.rest!();
-    await tab.ready(signal);
-    await until(title);
   });
 });

@@ -506,6 +506,7 @@ OpenAI 12-14 发布的 Skydive（ChatGPT 的 macOS 桌面版里，Pro 和 Busine
 14. **jade 没开时扩展页上不再有错误**（同一天，用户说的）：WebSocket 连不上时浏览器自己记一条 `ERR_CONNECTION_REFUSED`，代码拦不住，扩展每 30 s 试一次就一直有。0.8.1 先用 `fetch`（`no-cors`）问一声，有回音才开 WebSocket；`fetch` 连不上不记。没有改用 native messaging（要多一个权限，还要给每个浏览器在注册表里登记程序）。
 15. **看得出是哪个标签页**（同一天，用户说不如 Claude in Chrome 明显）：
    - 扩展 0.9 又用标签组（`tabGroups` 权限）：jade 干活时它的标签页在绿色的 jade 组里，一次 `use_computer` 做完、jade 退出时解散（`cdp.mark`）。0.5 的问题是组一直留着，Chrome 存了下来；把标签页都移出来，存的那份也删了（真的 Chrome 159 上看 `Sync Data/LevelDB`：解散的有删除记录，不解散的留着）。干活时浏览器被关掉的话还会留下一个。用户自己的组不动；扩展中途重新加载过，按名字和颜色认出自己的组。
+   - 不再把标签页的图标换成 jade 的、不在标题前面加“🟢 jade · ”（第 10 条的做法，2026-12-24 去掉）：有了标签组就重复了，还要改页面自己的 `<link>` 再改回来。标签页在用户自己的组里或在弹窗里时进不了 jade 组，那时只看页面里的边框和那行字。
    - 页面里：边框加粗、加一圈光晕，那行字放到底下中间。光晕不动：无限循环的动画会让后台标签页的 `Page.captureScreenshot` 偶尔没有回音，等满 20 s（八次里四次有，去掉以后四次都没有），截图时暂停也不行。
    - 那行字的样式改用 `adoptedStyleSheets`：`<style>` 在内容策略严的网站（GitHub）上会被拦，字出不来。
    - 一次 `use_computer` 做完就断开 debugger（`ChromeTab.rest`，扩展的 `cdp.close`），提示条不再一直挂到 jade 退出；标签页留着，下次接上同一个。对话框开着时不断开：重新接上以后 DevTools 不再报它。提示条上写的是扩展的名字，改成 Jade（0.9.1）。
