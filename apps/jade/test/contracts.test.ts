@@ -68,6 +68,18 @@ const KITS: Record<string, { kit: string; providers: [plugin: string, flags?: st
     // 没有这个会话也说收下了
     broken: () => ({ push: () => true, pending: () => [], take: () => [], subscribe: () => () => {} }),
   },
+  "speech@1": {
+    kit: "plugins/speech/contract.ts",
+    providers: [["jade/speech"]],
+    // 没装时当作没听到话
+    broken: () => ({ state: () => ({ supported: true, installed: false, downloadMB: 1, dir: "x" }), install: async () => {}, transcribe: async () => ({ speech: [], music: false }), dictate: async () => "" }),
+  },
+  "voice@1": {
+    kit: "plugins/voice/contract.ts",
+    providers: [["jade/voice"]],
+    // 什么都收
+    broken: () => ({ state: () => ({ supported: false, installed: false, downloadMB: 0 }), install: async () => {}, dictate: async () => ({ text: "", inserted: false }), subscribe: () => () => {} }),
+  },
   "withdraw@1": {
     kit: "plugins/withdraw/contract.ts",
     providers: [["jade/withdraw"]],

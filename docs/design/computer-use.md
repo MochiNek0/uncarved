@@ -19,7 +19,7 @@
 | `tool.ts` | `computer` 工具：`screenshot / click / select / type / key / key_down / key_up / scroll / move / drag / wait / window`，另有只看不动的 `read`、`windows`、`zoom`、`watch`，或者一段代码（`code`，见 5.5 第 13a 项）。`action` 是一个动作，`actions` 是一串（最多 20 个），整串做完才截一张图。截图长边缩到 1280，坐标按最近一次截图的比例换回屏幕坐标。每张截图附一份前台窗口的控件列表，`click`、`select`、`scroll`、`move`、`drag` 可以给 `element`（列表里的编号）代替 `x`、`y`。参数全部检查完才碰屏幕 |
 | `script.ts` | 在 worker 线程的 vm 上下文里跑 `code` 的脚本，只和外面交换字符串 |
 | `timing.ts` | 一次 `computer` 调用里截图、读控件、OCR、模型读字、键鼠动作、等界面各花多少毫秒（见 5.7 第 1 项） |
-| `speech.ts` | `watch` 听声音（只有 Windows）：`/computer speech` 下载的 sherpa-onnx + SenseVoice、silero VAD、spleeter，录下的声音在本机转成带时间的文字（见 5.4 第 10d 项） |
+| `../speech/recognize.ts`（`jade/speech`，2026-12-24 从这里搬出去，经 `speech@1` 用） | `watch` 听声音（只有 Windows）：`/computer speech` 下载的 sherpa-onnx + SenseVoice、silero VAD、spleeter，录下的声音在本机转成带时间的文字（见 5.4 第 10d 项） |
 | `delegate.ts` | `use_computer` 工具（computer 模式，见 5.2 第 3 项）：主会话把任务交给一个子会话，收回它的报告 |
 | `macos.ts` | 一段 Swift，第一次用时 `swiftc` 编译，按源码哈希存在 `~/Library/Caches/jade/computer/`。见 5.6 第 15 项 |
 | `linux.ts` | 常驻的 Python 进程（X11）：GDK 截图、libXtst 发键鼠、AT-SPI 读控件。见 5.6 第 15 项 |

@@ -5,7 +5,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
 import { blind, movesInput, sameRect, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, REPEAT_LIMIT, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
 import { ESC_TWICE_MS, StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
-import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
+import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/speech/recognize.ts";
 import { changedShare } from "../plugins/computer/changed.ts";
 import { jpeg } from "../plugins/computer/vendor.ts";
 import { MouseKeeper } from "../plugins/computer/mouse.ts";

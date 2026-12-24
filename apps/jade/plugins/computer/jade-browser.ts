@@ -305,15 +305,24 @@ const overlaySource = () => (overlayCache ??= `(() => {
 /** 页面里录到的声音（16 kHz 单声道 16 位的 PCM，base64）存成 wav */
 async function saveSound(pcm: string, wav: string): Promise<Sound> {
   const raw = Buffer.from(pcm, "base64");
-  const samples = new Float32Array(raw.length >> 1);
+  const n = raw.length >> 1;
   let peak = 0;
-  for (let i = 0; i < samples.length; i++) {
-    samples[i] = raw.readInt16LE(i * 2) / 32768;
-    peak = Math.max(peak, Math.abs(samples[i]!));
-  }
-  const { encodeWav } = await import("./speech.ts");
-  await writeFile(wav, encodeWav(samples));
-  return { seconds: samples.length / 16000, peak, video: true };
+  for (let i = 0; i < n; i++) peak = Math.max(peak, Math.abs(raw.readInt16LE(i * 2)) / 32768);
+  const head = Buffer.alloc(44);
+  head.write("RIFF", 0, "ascii");
+  head.writeUInt32LE(36 + n * 2, 4);
+  head.write("WAVEfmt ", 8, "ascii");
+  head.writeUInt32LE(16, 16);
+  head.writeUInt16LE(1, 20); // PCM
+  head.writeUInt16LE(1, 22); // 单声道
+  head.writeUInt32LE(16_000, 24);
+  head.writeUInt32LE(32_000, 28);
+  head.writeUInt16LE(2, 32);
+  head.writeUInt16LE(16, 34);
+  head.write("data", 36, "ascii");
+  head.writeUInt32LE(n * 2, 40);
+  await writeFile(wav, Buffer.concat([head, raw.subarray(0, n * 2)]));
+  return { seconds: n / 16_000, peak, video: true };
 }
 
 /** jade 换上的标签页图标（<link>）的 id */

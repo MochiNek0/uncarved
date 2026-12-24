@@ -1,5 +1,5 @@
-// watch 时把录下的声音转成文字：在本机跑 sherpa-onnx 的 SenseVoice（中、英、日、韩、粤语）。不联网、不花钱，只有转出来的文字交给模型。
-// Windows 才有（录音在 windows.ts 的 Loopback）。
+// 把录下的声音转成文字：在本机跑 sherpa-onnx 的 SenseVoice（中、英、日、韩、粤语）。不联网、不花钱，只有转出来的文字交给模型。
+// 现在只有 Windows 的程序。视频的声音用 transcribe，对着麦克风说的用 dictate。
 //
 // 带货视频底下几乎都垫着背景音乐。实测（一段 16 s 的中文口播，垫一首歌的伴奏）：音乐比人声低 6 到 12 dB 时 SenseVoice 照样认得全对，
 // 但切句子的 silero VAD 把音乐也当成在说话，整段并成一句，每句话说在第几秒就没了；先用 spleeter 分出人声再识别，
@@ -8,6 +8,7 @@
 //   2. 有一段长过 MUSIC_SEGMENT 秒，就当底下有音乐：分出人声（sherpa-onnx-offline-source-separation + spleeter，十几秒的录音一两秒），
 //      在人声上重新找段落；
 //   3. 按这些段落把原始录音切开，一次交给 sherpa-onnx-offline 逐段识别（模型只加载一次）。
+// 听写没有第 2 步：麦克风里就是人声，一口气说得长不等于有音乐。
 //
 // 程序和模型不随 jade 发布（约 230 MB）：用户输入 /computer speech 时下载到 $JADE_HOME/speech，校验 sha256 后解开，只留用得到的文件；
 // 已经有的那一组不再下载。下不动 GitHub 时，可以照 FILES 自己下载，把解开后的文件放进那个目录。
@@ -18,6 +19,7 @@ import { createWriteStream, existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { Heard } from "./types.ts";
 
 const SHERPA = "v2.0.3";
 const SHERPA_DIR = `sherpa-onnx-${SHERPA}-win-x64-shared-MT-Release-no-tts`;
@@ -86,21 +88,6 @@ export const speechDir = (home: string) => path.join(home, "speech");
 
 /** 程序和模型都在 */
 export const speechInstalled = (home: string) => NEEDED.every((f) => existsSync(path.join(speechDir(home), f)));
-
-/** 一段话：离录音开始的秒数和文字 */
-export interface Speech {
-  start: number;
-  end: number;
-  text: string;
-}
-
-/** transcribe 的结果：说的话，以及底下是不是垫着音乐（是的话先分出了人声再找段落） */
-export interface Heard {
-  speech: Speech[];
-  music: boolean;
-  /** 段落超过 MAX_SEGMENTS 时没有转写的段数 */
-  dropped?: number;
-}
 
 /** VAD 输出里 "1.126 -- 4.268" 那样的行。导出给测试 */
 export function parseSegments(out: string): { start: number; end: number }[] {
@@ -275,16 +262,44 @@ export function mergeSegments(segs: readonly { start: number; end: number }[], g
  * 返回的秒数从录音开始算
  */
 export async function transcribe(home: string, wav: string, signal: AbortSignal): Promise<Heard> {
+  // 先看装了没有，再读文件
+  checkInstalled(home);
+  return recognize(home, decodeWav(await readFile(wav)), signal, true);
+}
+
+/** 听写：16 kHz 单声道、16 位小端的 PCM 变成一段文字 */
+export async function dictate(home: string, pcm: Uint8Array, signal: AbortSignal): Promise<string> {
+  checkInstalled(home);
+  const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+  const sound = new Float32Array(pcm.byteLength >> 1);
+  for (let i = 0; i < sound.length; i++) sound[i] = view.getInt16(i * 2, true) / 32768;
+  if (!sound.length) return "";
+  return joinTexts((await recognize(home, sound, signal, false)).speech.map((s) => s.text));
+}
+
+/** 几句拼成一段：中文、日文之间不加空格，两句之间没有标点时补个逗号（这个模型常常不给标点）；别的语言隔一个空格。导出给测试 */
+export function joinTexts(texts: readonly string[]): string {
+  const tight = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\u3000-\u303f\uff00-\uffef]/u;
+  return texts.reduce((all, t) => {
+    if (!all || !t) return all + t;
+    if (!tight.test(all.at(-1)!) && !tight.test(t[0]!)) return `${all} ${t}`;
+    return /\p{P}$/u.test(all) || /^\p{P}/u.test(t) ? all + t : `${all}，${t}`;
+  }, "");
+}
+
+function checkInstalled(home: string): void {
+  if (!speechInstalled(home)) throw new Error("speech recognition is not installed");
+}
+
+/** sound 是 16 kHz 的单声道；separate：段落长得像底下有音乐时先分出人声 */
+async function recognize(home: string, sound: Float32Array, signal: AbortSignal, separate: boolean): Promise<Heard> {
   const dir = speechDir(home);
-  if (!speechInstalled(home)) throw new Error("speech recognition is not installed (/computer speech)");
   const tmp = await mkdtemp(path.join(os.tmpdir(), "jade-speech-"));
   try {
-    // VAD 只收 16 kHz 单声道：别的格式先转好（录音本来就是这个格式，转一遍也不费事）
-    const sound = decodeWav(await readFile(wav));
     const input = path.join(tmp, "input.wav");
     await writeFile(input, encodeWav(sound));
     let segs = await findSegments(dir, input, tmp, signal);
-    const music = segs.some((s) => s.end - s.start > MUSIC_SEGMENT);
+    const music = separate && segs.some((s) => s.end - s.start > MUSIC_SEGMENT);
     if (music) {
       // 分出人声，在人声上重新找段落；分离失败或人声里找不到段落时用原来的
       try {

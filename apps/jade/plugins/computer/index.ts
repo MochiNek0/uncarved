@@ -20,6 +20,7 @@ import type { Commands } from "../commands/types.ts";
 import type { Models } from "../models/types.ts";
 import type { Renderers } from "../renderers/types.ts";
 import type { SettingField, Settings } from "../settings/types.ts";
+import type { SpeechService } from "../speech/types.ts";
 import type { Bridge } from "./browser.ts";
 import type { Control, ComputerProgress } from "./delegate.ts";
 import { older as olderVersion } from "./version.ts";
@@ -309,6 +310,9 @@ function browserStatus(): string {
   );
 }
 
+/** 没有 speech@1（jade/speech 停用了） */
+const NO_SPEECH = "Speech recognition comes from the jade/speech plugin, which is not on.";
+
 export default definePlugin({
   async process(ctx) {
     on = ctx.config.enabled === true || process.env.JADE_COMPUTER === "1";
@@ -362,15 +366,15 @@ export default definePlugin({
               options: [{ label: "Auto (the one you used last)", value: "" }, ...profiles.map((p) => ({ label: p.connected ? `${p.label}, connected` : p.label, value: p.key }))],
             });
           }
-          const speech = await import("./speech.ts");
-          const installed = speech.speechInstalled(ctx.home);
-          fields.push({
+          const speech = ctx.service<SpeechService>("speech@1")?.state();
+          const installed = speech?.installed;
+          if (speech) fields.push({
             kind: "action",
             key: "speech",
             label: "Speech recognition",
             hint: installed
-              ? `Installed in ${speech.speechDir(ctx.home)}: watch turns what is said into text on this computer.`
-              : `Lets watch hear the sound playing and turn speech into text, on this computer (downloads about ${speech.DOWNLOAD_MB} MB).`,
+              ? `Installed in ${speech.dir}: watch turns what is said into text on this computer.`
+              : `Lets watch hear the sound playing and turn speech into text, on this computer (downloads about ${speech.downloadMB} MB).`,
             button: installed ? "Installed" : "Install",
             ...(installed ? { disabled: "Already installed." } : {}),
           });
@@ -390,9 +394,10 @@ export default definePlugin({
       },
       async run(key, o) {
         if (key !== "speech" || platform !== "windows") throw new Error(`unknown action ${key}`);
-        const speech = await import("./speech.ts");
-        if (speech.speechInstalled(ctx.home)) return "Speech recognition is already installed.";
-        await speech.installSpeech(ctx.home, o.signal, o.progress);
+        const speech = ctx.service<SpeechService>("speech@1");
+        if (!speech) throw new Error(NO_SPEECH);
+        if (speech.state().installed) return "Speech recognition is already installed.";
+        await speech.install(o.signal, o.progress);
         return "Speech recognition is installed: watch now also turns what is said into text.";
       },
     });
@@ -442,26 +447,25 @@ export default definePlugin({
         if (arg === "speech") {
           // watch 听声音用的本地转写程序和模型：用户要了才下载
           if (platform !== "windows") return "Hearing the sound in watch is only available on Windows.";
-          const speech = await import("./speech.ts");
-          if (speech.speechInstalled(ctx.home)) return `Speech recognition is installed in ${speech.speechDir(ctx.home)}: watch turns what is said into text on this computer.`;
+          const speech = ctx.service<SpeechService>("speech@1");
+          if (!speech) return NO_SPEECH;
+          if (speech.state().installed) return `Speech recognition is installed in ${speech.state().dir}: watch turns what is said into text on this computer.`;
           try {
-            await speech.installSpeech(ctx.home, cmd.signal, (line) => (cmd.progress ? cmd.progress(line) : cmd.print(line)));
+            await speech.install(cmd.signal, (line) => (cmd.progress ? cmd.progress(line) : cmd.print(line)));
           } catch (e) {
             return `Could not install speech recognition: ${e instanceof Error ? e.message : String(e)}`;
           }
-          return `Speech recognition is installed in ${speech.speechDir(ctx.home)}. From now on, watch also records the sound playing on the computer and turns what is said into text, on this computer.`;
+          return `Speech recognition is installed in ${speech.state().dir}. From now on, watch also records the sound playing on the computer and turns what is said into text, on this computer.`;
         }
         const env = process.env.JADE_COMPUTER === "1" ? " JADE_COMPUTER=1 keeps it on whatever config.json says." : "";
         if (!arg) {
           const linux = platform === "linux" ? (await import("./linux.ts")).linuxNotes() : "";
-          const speech =
-            on && platform === "windows"
-              ? await import("./speech.ts").then((m) =>
-                  m.speechInstalled(ctx.home)
-                    ? "Speech: installed; watch turns what is said into text on this computer.\n"
-                    : `Speech: not installed, so watch does not hear the sound. /computer speech downloads local speech recognition (about ${m.DOWNLOAD_MB} MB).\n`,
-                )
-              : "";
+          const heard = on && platform === "windows" ? ctx.service<SpeechService>("speech@1")?.state() : undefined;
+          const speech = !heard
+            ? ""
+            : heard.installed
+              ? "Speech: installed; watch turns what is said into text on this computer.\n"
+              : `Speech: not installed, so watch does not hear the sound. /computer speech downloads local speech recognition (about ${heard.downloadMB} MB).\n`;
           return (
             `Computer use (beta) is ${on ? "on" : "off"}.${env}\n` +
             "When on, the model hands screen work to a sub-agent (use_computer) that sees screenshots and clicks and types; each action goes through approval like other tools.\n" +
@@ -565,14 +569,12 @@ export default definePlugin({
       const { computerTool, elideOldLooks, elideOldReads, KEEP_TEXTS } = await import("./tool.ts");
       await loadDriver();
       // watch 听声音：Windows 才能录；配置 hear: false 时不录也不提
-      const home = ctx.home;
-      const speechMod =
-        platform === "windows" && ctx.config.hear !== false && ctx.config.hear !== "false" ? await import("./speech.ts") : undefined;
-      const speech = speechMod
+      const ears = platform === "windows" && ctx.config.hear !== false && ctx.config.hear !== "false" ? ctx.service<SpeechService>("speech@1") : undefined;
+      const speech = ears
         ? {
-            ready: () => speechMod.speechInstalled(home),
-            transcribe: (wav: string, signal: AbortSignal) => speechMod.transcribe(home, wav, signal),
-            install: `/computer speech (it downloads about ${speechMod.DOWNLOAD_MB} MB)`,
+            ready: () => ears.state().installed,
+            transcribe: (wav: string, signal: AbortSignal) => ears.transcribe(wav, signal),
+            install: `/computer speech (it downloads about ${ears.state().downloadMB} MB)`,
           }
         : undefined;
       // 截图上的编号、点击处的红圈：配置 labels: false、ring: false 时不画（评测台比较有没有它们）

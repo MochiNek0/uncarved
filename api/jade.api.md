@@ -938,6 +938,49 @@ export interface Shell {
 }
 ```
 
+## plugins/speech/types.ts
+
+```ts
+// speech@1（jade/speech）的服务类型；只有类型，没有运行时值。
+
+/** 一段话：离录音开始的秒数和文字 */
+export interface Speech {
+  start: number;
+  end: number;
+  text: string;
+}
+
+/** transcribe 的结果：说的话，以及底下是不是垫着音乐（是的话先分出了人声再找段落） */
+export interface Heard {
+  speech: Speech[];
+  music: boolean;
+  /** 段落太多时没有转写的段数 */
+  dropped?: number;
+}
+
+export interface SpeechState {
+  /** 这台电脑能不能用（现在只有 Windows） */
+  supported: boolean;
+  /** 程序和模型都在了；没有时要先 install */
+  installed: boolean;
+  /** 要下载多少 MB */
+  downloadMB: number;
+  /** 装在哪个文件夹 */
+  dir: string;
+}
+
+/** speech@1：在本机把语音转成文字，不联网（install 除外）。谁在说、从哪录的它不管 */
+export interface SpeechService {
+  state(): SpeechState;
+  /** 下载程序和模型，say 收到给人看的进度；已经装好时什么都不做。同时来的几次合成一次，跟着第一次的 signal 停 */
+  install(signal: AbortSignal, say: (line: string) => void): Promise<void>;
+  /** 转写一个 wav 文件，每句带时间；底下垫着音乐时先分出人声（电脑正在放的声音用它）。没装时 reject */
+  transcribe(wav: string, signal: AbortSignal): Promise<Heard>;
+  /** 听写：对着麦克风说的一段话（16 kHz 单声道、16 位小端的 PCM）变成一段文字，没听到话时是空的。没装时 reject */
+  dictate(pcm: Uint8Array, signal: AbortSignal): Promise<string>;
+}
+```
+
 ## plugins/steer/types.ts
 
 ```ts
@@ -1151,6 +1194,39 @@ export interface Updates {
 }
 ```
 
+## plugins/voice/types.ts
+
+```ts
+// voice@1（jade/voice）的服务类型；只有类型，没有运行时值。插件自己的浏览器一半经 plugin/call 用。
+
+export interface VoiceState {
+  /** 能不能听写：有 speech@1，而且这台电脑支持 */
+  supported: boolean;
+  installed: boolean;
+  downloadMB: number;
+}
+
+export type VoiceEvent =
+  /** 一轮正常结束，模型最后说的话（markdown） */
+  | { kind: "reply"; session: string; text: string }
+  /** 用户又说了话：正在念的停下 */
+  | { kind: "input"; session: string }
+  /** 下载识别程序的进度 */
+  | { kind: "install"; line: string };
+
+export interface Voice {
+  state(): VoiceState;
+  /** 下载识别程序，进度经 subscribe */
+  install(): Promise<void>;
+  /**
+   * 把录音（16 kHz 单声道、16 位小端的 PCM，base64）变成文字，放进 session 的输入框，不发送。
+   * inserted 是 false：没听到话，或者那个会话已经关了
+   */
+  dictate(session: string, pcm: string): Promise<{ text: string; inserted: boolean }>;
+  subscribe(fn: (e: VoiceEvent) => void): () => void;
+}
+```
+
 ## plugins/withdraw/types.ts
 
 ```ts
@@ -1168,4 +1244,4 @@ export interface Withdraw {
 
 ## plugins/*/contract
 
-每个导出默认函数 `(service: unknown) => Promise<void>`：`./plugins/activity/contract`、`./plugins/approval/contract`、`./plugins/commands/contract`、`./plugins/compact/contract`、`./plugins/completions/contract`、`./plugins/cost/contract`、`./plugins/fs/contract`、`./plugins/keys/contract`、`./plugins/models/contract`、`./plugins/modes/contract`、`./plugins/prompts/contract`、`./plugins/renderers/contract`、`./plugins/schedule/contract`、`./plugins/sessions/contract`、`./plugins/settings/contract`、`./plugins/shell/contract`、`./plugins/steer/contract`、`./plugins/tools/contract`、`./plugins/trace/contract`、`./plugins/undo/contract`、`./plugins/update/contract`、`./plugins/withdraw/contract`。
+每个导出默认函数 `(service: unknown) => Promise<void>`：`./plugins/activity/contract`、`./plugins/approval/contract`、`./plugins/commands/contract`、`./plugins/compact/contract`、`./plugins/completions/contract`、`./plugins/cost/contract`、`./plugins/fs/contract`、`./plugins/keys/contract`、`./plugins/models/contract`、`./plugins/modes/contract`、`./plugins/prompts/contract`、`./plugins/renderers/contract`、`./plugins/schedule/contract`、`./plugins/sessions/contract`、`./plugins/settings/contract`、`./plugins/shell/contract`、`./plugins/speech/contract`、`./plugins/steer/contract`、`./plugins/tools/contract`、`./plugins/trace/contract`、`./plugins/undo/contract`、`./plugins/update/contract`、`./plugins/voice/contract`、`./plugins/withdraw/contract`。

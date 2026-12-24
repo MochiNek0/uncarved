@@ -23,7 +23,7 @@ import { HINTS, type Platform } from "./platform.ts";
 import { KEEP_READS, realtimeOf, TEXT_ONLY } from "./describe.ts";
 export { KEEP_READS, realtimeOf };
 import { changed } from "./changed.ts";
-import type { Heard, Speech } from "./speech.ts";
+import type { Heard, Speech } from "../speech/types.ts";
 import { MAX_LOG_CHARS, scriptRunner, type ScriptHost, type ScriptResult } from "./script.ts";
 import { Clock, timedDriver, type Timing } from "./timing.ts";
 
@@ -292,7 +292,7 @@ export interface ComputerOptions {
   /** 有 jade 自己的浏览器（驱动有 open）：工具描述里说怎么用 */
   jadeBrowser?: boolean;
   /**
-   * watch 时听声音（index.ts 用 speech.ts）：ready 为 true 时同时录电脑正在放的声音，录完交给 transcribe 转成文字；
+   * watch 时听声音（index.ts 用 speech@1）：ready 为 true 时同时录电脑正在放的声音，录完交给 transcribe 转成文字；
    * 为 false（还没下载转写程序）时不录，报告里告诉模型用户可以用 /computer speech 装上。没有时不提声音
    */
   speech?: { ready: () => boolean; transcribe: (wav: string, signal: AbortSignal) => Promise<Heard>; install: string };
