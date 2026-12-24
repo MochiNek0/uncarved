@@ -6,6 +6,8 @@ import type { Block, Message, ToolResult } from "uncarved";
 import { blind, movesInput, sameRect, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, REPEAT_LIMIT, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
 import { ESC_TWICE_MS, StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
 import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
+import { changedShare } from "../plugins/computer/changed.ts";
+import { jpeg } from "../plugins/computer/vendor.ts";
 import { MouseKeeper } from "../plugins/computer/mouse.ts";
 import { CSHARP, virtualKey, windowsDriver } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
@@ -2834,5 +2836,105 @@ describe("computer: speech", () => {
     expect(down.length).toBe(1600);
     expect(down[800]!).toBeCloseTo(0.5, 5);
     expect(() => decodeWav(Buffer.from("nope"))).toThrow("not a wav file");
+  });
+});
+
+describe("looking again before a click", () => {
+  /** 白底，box（截图坐标）里涂黑 */
+  const picture = (...boxes: [number, number, number, number][]) => {
+    const data = Buffer.alloc(1280 * 720 * 4, 255);
+    for (const [x, y, w, h] of boxes) for (let j = y; j < y + h; j++) data.fill(0, (j * 1280 + x) * 4, (j * 1280 + x + w) * 4);
+    return Buffer.from(jpeg.encode({ data, width: 1280, height: 720 }, 80).data);
+  };
+  const blank = picture();
+
+  /** 模型看过 before，过了 later 毫秒屏幕成了 after（控件成了 list） */
+  async function scene(after: Buffer, o: { list?: Element[]; later?: number; recheck?: boolean; playing?: boolean } = {}) {
+    const { calls, driver } = fakeDriver({ elements: FORM });
+    let data: Buffer = blank;
+    let flip = false;
+    let list = FORM;
+    const shot = driver.screenshot.bind(driver);
+    driver.screenshot = async (...a) => ({ ...(await shot(...a)), data: o.playing && data !== blank && (flip = !flip) ? blank : data });
+    let reads = 0;
+    driver.elements = async () => (reads++, list);
+    const tool = computerTool({ driver: () => driver, ...(o.recheck === false ? { recheck: false } : {}) });
+    const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never) as Promise<ToolResult>;
+    const real = Date.now;
+    await run({ action: "screenshot" });
+    data = after;
+    list = o.list ?? FORM;
+    reads = 0;
+    flip = true;
+    calls.length = 0;
+    const late = o.later ?? 3000;
+    const click = async (input: object) => {
+      Date.now = () => real() + late;
+      try {
+        return await run({ action: "click", ...input });
+      } finally {
+        Date.now = real;
+      }
+    };
+    return { calls, click, reads: () => reads, clicks: () => calls.filter((c) => c.startsWith("click")) };
+  }
+  // Submit 在截图的 (20..80, 280..320)
+  const OVER: [number, number, number, number] = [0, 250, 200, 100];
+
+  test("a screen that did not change, or changed elsewhere, is clicked without reading the controls again", async () => {
+    for (const after of [blank, picture([900, 100, 200, 200])]) {
+      const s = await scene(after);
+      const r = await s.click({ element: 3 });
+      expect(r.isError).toBeFalsy();
+      // 点完以后的那一次
+      expect(s.reads()).toBe(1);
+      expect(s.clicks()).toEqual(["click 100 600 left 1"]);
+    }
+  });
+
+  test("an element is found again where it is now, or not clicked when it is gone", async () => {
+    const moved = await scene(picture(OVER), { list: FORM.map((e) => (e.name === "Submit" ? { ...e, y: e.y + 200 } : e)) });
+    await moved.click({ element: 3 });
+    expect(moved.clicks()).toEqual(["click 100 800 left 1"]);
+
+    const gone = await scene(picture(OVER), { list: FORM.slice(0, 2) });
+    const r = await gone.click({ element: 3 });
+    expect(r.isError).toBe(true);
+    expect(allText(r)).toContain("is no longer there (it changed by itself since you looked)");
+    expect(gone.clicks()).toEqual([]);
+  });
+
+  test("coordinates whose place changed are refused once, then taken at the model's word", async () => {
+    // 在放动画：每截一次都不一样
+    const s = await scene(picture([590, 190, 60, 60]), { playing: true });
+    const r = await s.click({ x: 600, y: 200 });
+    expect(r.isError).toBe(true);
+    expect(allText(r)).toContain("changed by itself since the screenshot you used");
+    expect(s.clicks()).toEqual([]);
+    // 这次给的坐标按拒绝时交回的截图（又是另一帧）：还是变了，照点
+    expect((await s.click({ x: 602, y: 201 })).isError).toBeFalsy();
+    expect(s.clicks()).toHaveLength(1);
+  });
+
+  test("coordinates on a control that is still there are clicked although it looks different", async () => {
+    const s = await scene(picture(OVER));
+    expect((await s.click({ x: 50, y: 300 })).isError).toBeFalsy();
+    expect(s.clicks()).toEqual(["click 100 600 left 1"]);
+  });
+
+  test("right after the look, or turned off, nothing is compared", async () => {
+    for (const o of [{ later: 0 }, { recheck: false }]) {
+      const s = await scene(picture(OVER), { ...o, list: FORM.slice(0, 2) });
+      expect((await s.click({ element: 3 })).isError).toBeFalsy();
+      expect(s.clicks()).toHaveLength(1);
+    }
+  });
+
+  test("a blinking caret is not a change, a button with another word is", () => {
+    const img = (...b: [number, number, number, number][]) => jpeg.decode(picture(...b), { useTArray: true });
+    const box = { x: 600, y: 300, width: 120, height: 40 };
+    expect(changedShare(img(), img([610, 310, 2, 20]), box)).toBeLessThan(0.03);
+    expect(changedShare(img(), img([630, 310, 40, 14]), box)).toBeGreaterThan(0.1);
+    expect(changedShare(img(), img(), { x: 5000, y: 0, width: 5, height: 5 })).toBe(0);
   });
 });

@@ -592,6 +592,8 @@ export default definePlugin({
         ...(jadeBrowser ? { jadeBrowser: true } : {}),
         // 整个 use_computer 做完把鼠标放回原处（用户这期间没动过时）；配置 restoreMouse: false 不放
         ...(off(ctx.config.restoreMouse) ? {} : { mouse }),
+        // 点之前看目标附近的画面变了没有；配置 recheck: false 不看（评测台比较用）
+        ...(off(ctx.config.recheck) ? { recheck: false } : {}),
         interrupted: () => (unread() ? SAID_STOP : undefined),
       });
       ctx.kernel.tool(tool);
