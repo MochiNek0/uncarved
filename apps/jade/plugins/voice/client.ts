@@ -11,6 +11,11 @@ import type { VoiceEvent, VoiceState } from "./types.ts";
 const EN = {
   dictate: "Voice input",
   dictateHint: "Voice input: what you say is put in the message box",
+  holdHint: "In any window, hold the right Ctrl key and speak: it is sent when you let go",
+  listening: "Listening… let go to send",
+  sent: (text: string) => `Sent to jade: ${text}`,
+  notSent: (text: string) => `Not sent, another session is open now. You said: ${text}`,
+  holdInstall: "Voice input is not installed yet: click the microphone under jade's message box",
   stop: "Stop recording and turn it into text",
   thinking: "Turning it into text…",
   noSession: "Voice input: click New session first",
@@ -31,6 +36,11 @@ const EN = {
 const ZH: typeof EN = {
   dictate: "语音输入",
   dictateHint: "语音输入：说的话变成字，放进输入框",
+  holdHint: "在任何窗口里按住右 Ctrl 说话，松开就发出去",
+  listening: "正在听… 松开发送",
+  sent: (text: string) => `已发给 jade：${text}`,
+  notSent: (text: string) => `没有发：现在打开的是另一个会话。你说的是：${text}`,
+  holdInstall: "语音输入还没装：点一下 jade 输入框下面的麦克风",
   stop: "停止录音，转成文字",
   thinking: "正在转成文字…",
   noSession: "语音输入：先点“新会话”",
@@ -179,6 +189,15 @@ async function record(audio: AudioContext, stream: MediaStream, give: (samples: 
 function renderMic(root: HTMLElement, ctx: WebContext): () => void {
   let state: VoiceState | undefined;
   let phase: "idle" | "asking" | "recording" | "thinking" = "idle";
+  /** 取消"按住说话" */
+  let holdOff: (() => void) | undefined;
+  let noteTimer: ReturnType<typeof setTimeout> | undefined;
+  /** 用户多半在别的窗口里：字显示在屏幕底部，ms 之后收起 */
+  const note = (text: string | undefined, ms?: number) => {
+    clearTimeout(noteTimer);
+    ctx.screenNote?.(text);
+    if (ms) noteTimer = setTimeout(() => ctx.screenNote?.(undefined), ms);
+  };
   /** 正在录的 */
   let stop: (() => void) | undefined;
   let drop: (() => void) | undefined;
@@ -198,7 +217,7 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
     if (!state?.supported || !navigator.mediaDevices?.getUserMedia || !("AudioWorkletNode" in globalThis)) return;
     const on = phase === "recording";
     b.replaceChildren(phase === "thinking" ? ctx.icon("busy", { spin: true, size: 15 }) : svg(MIC));
-    label(b, phase === "thinking" ? m.thinking : on ? m.stop : usable() ? m.dictateHint : m.noSession);
+    label(b, phase === "thinking" ? m.thinking : on ? m.stop : usable() ? (holdOff ? `${m.dictateHint}\n${m.holdHint}` : m.dictateHint) : m.noSession);
     b.setAttribute("aria-pressed", String(on));
     b.style.color = on ? "var(--error)" : "";
     b.disabled = phase === "thinking" || phase === "asking" || (!on && !usable());
@@ -216,6 +235,7 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
       const s = await ctx.call<VoiceState>("voice@1", "state", [], { start: false });
       if (disposed || mine !== seq) return;
       state = s;
+      watchHold();
       draw();
     } catch {
       // jade 没在运行：按钮先不出来
@@ -268,17 +288,26 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
     );
   };
 
-  const start = async () => {
+  /**
+   * hold：按住说话。用户在别的窗口里、多半是 jade 正在操作电脑，看不到也点不了输入框，所以松开就发出去；
+   * 听错了可以再按住改口、说"停"（jade/halt）。正在做的任务怎么收到这句话是会话的事，这里不管
+   */
+  const start = async (hold = false) => {
     const m = msg(ctx.locale);
     const { session, cwd } = ctx;
     if (!usable()) return;
     hush();
+    const fail = (text: string) => {
+      ctx.toast(text, "error");
+      if (hold) note(text, 5000);
+    };
+    if (hold) note(m.listening);
     go("asking");
     let audio: AudioContext;
     try {
       audio = new AudioContext();
     } catch (e) {
-      ctx.toast(m.failed(errMsg(e)), "error");
+      fail(m.failed(errMsg(e)));
       return go("idle");
     }
     // 模型趁问权限、说话的时候加载。声音一段接一段地给：前一段到了再给下一段，顺序不会乱
@@ -311,7 +340,7 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
       release(audio, stream);
       cancel();
       const name = (e as { name?: string }).name;
-      ctx.toast(name === "NotAllowedError" ? m.denied : name === "NotFoundError" ? m.noMic : m.failed(errMsg(e)), "error");
+      fail(name === "NotAllowedError" ? m.denied : name === "NotFoundError" ? m.noMic : m.failed(errMsg(e)));
       drop = undefined;
       return go("idle");
     }
@@ -330,12 +359,24 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
 
     const finish = async () => {
       go("thinking");
+      if (hold) note(m.thinking);
       try {
         const seconds = await rec.stop();
         await sending;
         if (seconds < MIN_SECONDS) {
           cancel();
-          return ctx.toast(m.nothing);
+          return hold ? note(undefined) : ctx.toast(m.nothing);
+        }
+        if (hold) {
+          const { text } = await ctx.call<{ text: string }>("voice@1", "finish", [await id, null]);
+          if (!text) return note(m.nothing, 2000);
+          // ctx.send 发给打开着的会话：识别的时候换了就不发，免得交错了人
+          if (disposed || ctx.session !== session || ctx.cwd !== cwd) {
+            ctx.toast(m.notSent(text), "warning");
+            return note(m.notSent(text), 6000);
+          }
+          await ctx.send(text);
+          return note(m.sent(text), 4000);
         }
         const r = await ctx.call<{ text: string; inserted: boolean }>("voice@1", "finish", [await id, session ?? null]);
         if (!r.text) ctx.toast(m.nothing);
@@ -344,7 +385,7 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
         else if (!r.inserted) ctx.toast(m.closed(r.text), "warning");
       } catch (e) {
         cancel();
-        ctx.toast(m.failed(errMsg(e)), "error");
+        fail(m.failed(errMsg(e)));
       } finally {
         go("idle");
       }
@@ -354,6 +395,29 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
   const abandon = () => {
     drop?.();
     stop = drop = undefined;
+  };
+
+  let held = false;
+  const watchHold = () => {
+    if (holdOff || !ctx.onHoldKey || !state?.supported || !state.hold) return;
+    holdOff = ctx.onHoldKey("ControlRight", (e) => {
+      if (e === "down") {
+        // 已经在用按钮录，或者上一句还没识别完
+        if (phase !== "idle" || !usable()) return;
+        if (!state?.installed) return note(msg(ctx.locale).holdInstall, 5000);
+        held = true;
+        void start(true);
+      } else if (held) {
+        held = false;
+        if (e === "up" && phase === "recording") return stop?.();
+        // 录到了上限，已经在识别
+        if (phase === "thinking") return;
+        // 松得太快麦克风还没开，或者那是快捷键：不要了
+        abandon();
+        go("idle");
+        note(undefined);
+      }
+    });
   };
 
   b.addEventListener("click", () => {
@@ -373,6 +437,8 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
       if (drop) {
         abandon();
         phase = "idle";
+        if (held) note(undefined);
+        held = false;
       }
     }
     draw();
@@ -383,6 +449,8 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
     disposed = true;
     off();
     closeMenu?.();
+    if (held) note(undefined);
+    holdOff?.();
     abandon();
   };
 }

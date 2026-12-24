@@ -21,6 +21,7 @@ use tauri::ipc::Channel;
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, RunEvent};
 
+mod hold;
 mod update;
 
 /// 关掉 stdin 之后等 jade 自己退出这么久，过了就结束它（严格大于 jade --web 的 STOP_MS + KILL_MS + server.close）
@@ -512,6 +513,8 @@ const WEB_PERMISSIONS: &[&str] = &[
     "allow-update-pending",
     "allow-update-download",
     "allow-update-install",
+    "allow-watch-key",
+    "allow-screen-note",
 ];
 
 /// 按 UTF-8 字节上限截断，避免多字节 stderr 经百分号编码撑爆 HTTP 请求头（HTTP 431）
@@ -1072,10 +1075,10 @@ pub fn run() {
                 || (cfg!(debug_assertions) && url.scheme() == "http" && url.host_str() == Some("localhost") && url.port() == Some(1420))
         })
         .build();
-    let builder = tauri::Builder::default();
-    #[cfg(target_os = "linux")]
-    let builder = mic(builder);
+    let builder = mic(tauri::Builder::default());
     let app = builder
+        // 不要原始的键盘、鼠标输入（没用到）：登记了它，jade 自己的窗口在前面时，hold.rs 的键盘钩子收不到键（2026-12-24 实测）
+        .device_event_filter(tauri::DeviceEventFilter::Always)
         .plugin(nav_guard)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1093,15 +1096,23 @@ pub fn run() {
             open_link,
             update::update_download,
             update::update_pending,
-            update::update_install
+            update::update_install,
+            hold::watch_key,
+            hold::screen_note
         ])
         // 窗口先不显示（tauri.conf.json 的 visible: false），页面加载完再显示：WebView 准备好之前不出现一块白的，
         // 一出现就是 index.html 里的启动画面
         .on_page_load(|webview, payload| match payload.event() {
-            PageLoadEvent::Finished => {
+            PageLoadEvent::Finished if webview.label() == "main" => {
                 let _ = webview.window().show();
             }
             _ => {}
+        })
+        // 屏幕底部那行字是另一个窗口：主窗口关了它也关，不然程序不退出
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                hold::close_note(window.app_handle());
+            }
         })
         .build(tauri::generate_context!())
         .expect("error while building the jade desktop app");
@@ -1114,22 +1125,30 @@ pub fn run() {
     });
 }
 
-/// 语音输入的麦克风：WebKitGTK 默认可能不开 mediaDevices，要权限时没有人答应就是拒绝。窗口只去 jade 自己的页面（nav-guard）。
-/// Windows 由 WebView2 自己问用户；macOS 由系统问，那句话在 Info.plist
-#[cfg(target_os = "linux")]
+/// 语音输入的麦克风：窗口只去 jade 自己的页面（nav-guard），麦克风直接答应，用户按了话筒或按住说话才会要。
+/// Windows 上不答应时 WebView2 按网址问，端口每次不同就每次都问，而且问在 jade 的窗口里，按住说话时用户看不到。
+/// Linux 的 WebKitGTK 默认可能不开 mediaDevices，没有人答应就是拒绝。macOS 由系统问，那句话在 Info.plist
+#[cfg(target_os = "macos")]
+fn mic(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    builder
+}
+#[cfg(not(target_os = "macos"))]
 fn mic(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     use tauri::webview::{PermissionKind, PermissionResponse};
-    let on = tauri::plugin::Builder::<tauri::Wry, ()>::new("mic")
-        .on_webview_ready(|webview| {
-            let _ = webview.with_webview(|w| {
-                use webkit2gtk::{SettingsExt, WebViewExt};
-                if let Some(settings) = WebViewExt::settings(&w.inner()) {
-                    settings.set_enable_media_stream(true);
-                }
-            });
-        })
-        .build();
-    builder.plugin(on).on_permission_request(|_, kind| match kind {
+    #[cfg(target_os = "linux")]
+    let builder = builder.plugin(
+        tauri::plugin::Builder::<tauri::Wry, ()>::new("mic")
+            .on_webview_ready(|webview| {
+                let _ = webview.with_webview(|w| {
+                    use webkit2gtk::{SettingsExt, WebViewExt};
+                    if let Some(settings) = WebViewExt::settings(&w.inner()) {
+                        settings.set_enable_media_stream(true);
+                    }
+                });
+            })
+            .build(),
+    );
+    builder.on_permission_request(|_, kind| match kind {
         PermissionKind::Microphone => PermissionResponse::Allow,
         _ => PermissionResponse::Default,
     })

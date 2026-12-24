@@ -1215,6 +1215,8 @@ export interface VoiceState {
   supported: boolean;
   installed: boolean;
   downloadMB: number;
+  /** 按住说话开着没有（配置 hold: false 关） */
+  hold: boolean;
   /** 正在下载：下了百分之几 */
   installing?: number;
 }

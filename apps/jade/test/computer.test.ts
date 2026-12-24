@@ -2836,6 +2836,42 @@ describe("computer: speech", () => {
   });
 });
 
+describe("while the user holds a key", () => {
+  function scene(holding: () => boolean, interrupted?: () => string | undefined) {
+    const { calls, driver } = fakeDriver({ elements: FORM });
+    let asked = 0;
+    driver.holding = async () => (asked++, holding());
+    const tool = computerTool({ driver: () => driver, ...(interrupted ? { interrupted } : {}) });
+    const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never) as Promise<ToolResult>;
+    return { run, asked: () => asked, clicks: () => calls.filter((c) => c.startsWith("click")) };
+  }
+
+  test("the next step waits until it is let go", async () => {
+    let left = 3;
+    const s = scene(() => left-- > 0);
+    await s.run({ action: "screenshot" });
+    left = 3;
+    expect((await s.run({ action: "click", element: 3 })).isError).toBeFalsy();
+    expect(s.clicks()).toHaveLength(1);
+    expect(s.asked()).toBeGreaterThanOrEqual(4);
+  });
+
+  test("what the user said meanwhile stops the step that was waiting", async () => {
+    let said: string | undefined;
+    let polls = 0;
+    const s = scene(() => {
+      if (++polls === 2) said = "the user has just said something";
+      return true;
+    }, () => said);
+    await s.run({ action: "screenshot" });
+    polls = 0;
+    said = undefined;
+    const r = await s.run({ actions: [{ action: "click", x: 50, y: 300 }] });
+    expect(firstText(r)).toContain("the user has just said something");
+    expect(s.clicks()).toHaveLength(0);
+  });
+});
+
 describe("looking again before a click", () => {
   /** 白底，box（截图坐标）里涂黑 */
   const picture = (...boxes: [number, number, number, number][]) => {

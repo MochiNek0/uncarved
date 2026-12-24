@@ -12,6 +12,8 @@ const COMMANDS: &[&str] = &[
     "update_download",
     "update_pending",
     "update_install",
+    "watch_key",
+    "screen_note",
 ];
 
 fn main() {

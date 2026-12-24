@@ -1,0 +1,19 @@
+<!doctype html>
+<!-- 屏幕底部的一行字（src-tauri/src/hold.rs 的 screen_note）。样子同 jade 操作桌面时的那一行（computer/windows.ts 的 DrawLine） -->
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>jade</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+      body { display: flex; align-items: center; justify-content: center; }
+      #t {
+        box-sizing: border-box; max-width: 100%; padding: 0 16px; height: 36px; line-height: 36px; border-radius: 18px;
+        background: rgb(0, 116, 76); color: #fff; font: 600 14px/36px "Segoe UI", "Microsoft YaHei UI", sans-serif;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+      #t:empty { display: none; }
+    </style>
+  </head>
+  <body><div id="t"></div></body>
+</html>

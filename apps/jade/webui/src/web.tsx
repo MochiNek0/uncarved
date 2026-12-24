@@ -338,6 +338,27 @@ const protect = () => invoke<void>("plugin:window|set_content_protected", { labe
 /** 藏起窗口后再等这么久才让 jade 截图 */
 const CONCEAL_SETTLE_MS = 80;
 
+/** 在任何窗口里按住一个键：壳认，经事件告诉这一页。没人听了就叫它别看键盘 */
+const holds = new Set<{ key: string; fn: (state: "down" | "up" | "cancel") => void }>();
+// 一条做完再发下一条：同时发的几条先后不定，换会话时先关后开，"关"后到就再也按不出来了
+let watching: Promise<unknown> = Promise.resolve();
+const watchKeys = () => (watching = watching.then(() => invoke<void>("watch_key", { on: holds.size > 0 })).catch(() => {}));
+const onHoldKey = (key: string, fn: (state: "down" | "up" | "cancel") => void) => {
+  const h = { key, fn };
+  holds.add(h);
+  if (holds.size === 1) void watchKeys();
+  return () => {
+    if (holds.delete(h) && !holds.size) void watchKeys();
+  };
+};
+const holdable = inShell && /Windows/.test(navigator.userAgent);
+if (holdable) {
+  void watchKeys();
+  void listen<{ key: string; state: "down" | "up" | "cancel" }>("hold-key", (e) => {
+    for (const h of [...holds]) if (h.key === e.payload.key) h.fn(e.payload.state);
+  }).catch(() => {});
+}
+
 const client = inShell ? { name: "jade-desktop", version: shellVersion ?? info.version ?? "0" } : { name: "jade-web", version: info.version ?? "0" };
 const app = createApp(wsSpawn, {
   storage,
@@ -354,6 +375,7 @@ const app = createApp(wsSpawn, {
         restartJade: () => invoke<void>("web_restart"),
       }
     : {}),
+  ...(holdable ? { onHoldKey, screenNote: (text: string | undefined) => void invoke<void>("screen_note", { text: text ?? null }).catch(() => {}) } : {}),
 });
 
 /** 读一张附件图片（选的、拖进来的，绝对路径）：jade 那边检查类型和大小，原样给字节 */

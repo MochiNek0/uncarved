@@ -108,7 +108,7 @@ describe("jade/voice", () => {
     const { "plugins/ears/plugin.json": _, "plugins/ears/index.mjs": __, ...rest } = FILES;
     const { host, shared, send } = await scriptedHost({ files: { ...rest, "plugins.json": JSON.stringify({ disabled: ["jade/speech"] }) } });
     const s = await host.sessions.open();
-    expect(g.__voice!.state()).toEqual({ supported: false, installed: false, downloadMB: 0 });
+    expect(g.__voice!.state()).toEqual({ supported: false, installed: false, downloadMB: 0, hold: true });
     await expect(dictate(s.id)).rejects.toThrow("jade/speech");
     shared.script.push(say("ok"));
     await send(s, "hi");

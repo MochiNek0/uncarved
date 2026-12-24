@@ -17,7 +17,7 @@ import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Block, Message, Tool, ToolResult } from "uncarved";
-import { StoppedError, stoppedText, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Playback, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
+import { HOLD_WAIT_MS, StoppedError, stoppedText, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Playback, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 import type { MouseKeeper } from "./mouse.ts";
 import { HINTS, type Platform } from "./platform.ts";
 import { KEEP_READS, realtimeOf, TEXT_ONLY } from "./describe.ts";
@@ -1557,6 +1557,9 @@ function checkPoints(steps: readonly Step[], ops: readonly Op[], view: Look, lis
 
 /** 跑检查过的步骤，每做完一步把说法放进 done；编号和坐标按 screen 算（有要点的步骤时一定有） */
 /** reread：再读一次屏幕上的字（OCR、模型看图），找列表里从屏幕上读的行 */
+/** 用户按着键时每隔这么久看一次 */
+const HOLD_POLL_MS = 100;
+
 async function perform(
   d: Driver,
   steps: readonly Step[],
@@ -1659,6 +1662,14 @@ async function perform(
   let known: number | undefined;
   for (const [i, op] of ops.entries()) {
     ended?.throwIfAborted();
+    // 用户按着键不放（在说话）：等他说完，话到了就不做这一步
+    if (d.holding && !state.realtime && !d.web?.().active) {
+      const until = Date.now() + HOLD_WAIT_MS;
+      while (!state.interrupted?.() && Date.now() < until && (await d.holding(signal))) {
+        await new Promise((r) => setTimeout(r, HOLD_POLL_MS));
+        ended?.throwIfAborted();
+      }
+    }
     const why = state.interrupted?.();
     if (why) throw new StepFailed(why);
     const action = (doing = steps[i]!.action ?? "");

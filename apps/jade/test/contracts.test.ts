@@ -78,7 +78,7 @@ const KITS: Record<string, { kit: string; providers: [plugin: string, flags?: st
     kit: "plugins/voice/contract.ts",
     providers: [["jade/voice"]],
     // 什么都收
-    broken: () => ({ state: () => ({ supported: false, installed: false, downloadMB: 0 }), install: async () => {}, listen: () => "1", hear: () => {}, finish: async () => ({ text: "", inserted: false }), cancel: () => {}, subscribe: () => () => {} }),
+    broken: () => ({ state: () => ({ supported: false, installed: false, downloadMB: 0, hold: true }), install: async () => {}, listen: () => "1", hear: () => {}, finish: async () => ({ text: "", inserted: false }), cancel: () => {}, subscribe: () => () => {} }),
   },
   "withdraw@1": {
     kit: "plugins/withdraw/contract.ts",

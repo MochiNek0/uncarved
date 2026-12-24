@@ -122,6 +122,9 @@ export interface AppOptions {
   restartJade?: () => Promise<void>;
   /** 用系统的默认程序打开工作区里的一个文件（插件的 WebContext.openWithDefault）。测试里没有 */
   openFile?: (cwd: string, path: string) => Promise<void>;
+  /** 见 WebContext.onHoldKey、screenNote：桌面版的壳做，浏览器里、测试里没有 */
+  onHoldKey?: (key: string, fn: (state: "down" | "up" | "cancel") => void) => () => void;
+  screenNote?: (text: string | undefined) => void;
 }
 
 /** 找到的 jade、node（node --version）、npm 的路径；没有的是 null */
@@ -1370,6 +1373,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     abort,
     unqueue,
     draftChanged,
+    ...(options.onHoldKey ? { onHoldKey: options.onHoldKey } : {}),
+    ...(options.screenNote ? { screenNote: options.screenNote } : {}),
     draftInsert,
     insertDraft: (text: string) => void setDraftInsert({ text }),
     details,

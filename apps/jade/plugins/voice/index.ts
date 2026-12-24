@@ -53,7 +53,7 @@ export default definePlugin({
     ctx.provide("voice@1", {
       state() {
         const s = speech()?.state();
-        return { supported: s?.supported ?? false, installed: s?.installed ?? false, downloadMB: s?.downloadMB ?? 0, ...(s?.installing !== undefined ? { installing: s.installing } : {}) };
+        return { supported: s?.supported ?? false, installed: s?.installed ?? false, downloadMB: s?.downloadMB ?? 0, hold: ctx.config.hold !== false && ctx.config.hold !== "false", ...(s?.installing !== undefined ? { installing: s.installing } : {}) };
       },
       install: async () => need().install(ctx.signal, (_line, percent) => percent !== undefined && emit({ kind: "install", percent })),
       listen(rate) {

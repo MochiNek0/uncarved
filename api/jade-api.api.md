@@ -1125,6 +1125,17 @@ export interface WebContext {
      * 知道是哪个会话时用服务端的 `ctx.input`：它不怕这时候换了会话。旧版界面没有这个方法
      */
     insertDraft?(text: string): void;
+    /**
+     * 用户在任何窗口里按住一个键（不只是界面自己的窗口）：按住一小会儿后 "down"，松开 "up"；
+     * 按着时又按了别的键（那是快捷键）是 "cancel"。能用的键由宿主定死，别的键插件看不到。
+     * 只有桌面版有，现在只有 Windows 的右 Ctrl；没有时没有这个方法。插槽卸载时自动取消
+     */
+    onHoldKey?(key: "ControlRight", fn: (state: "down" | "up" | "cancel") => void): WebDisposer;
+    /**
+     * 在所有窗口上面、屏幕底部显示一行字，不抢焦点、点得穿、不出现在截图里；undefined 收起。
+     * 给用户正在别的窗口里时看的；同时只有一行，后来的盖掉前面的。只有桌面版有
+     */
+    screenNote?(text: string | undefined): void;
     /** 显示一条提示 */
     toast(message: string, level?: "info" | "warning" | "error"): void;
     /** 打开一个已登记的页：侧栏页占中间区域，设置页（`where: "settings"`）在设置窗口里打开；传 undefined 关掉当前侧栏页 */
