@@ -65,8 +65,9 @@ const EN = {
   close: "Close",
   id: "ID",
   idPlaceholder: "required, e.g. deepseek",
-  idHint: (key: string) => `The API key is saved as ${key}`,
-  idRules: "Letters, digits and hyphens",
+  idHint: (key: string) => `Cannot be changed later. The API key is saved as ${key}`,
+  idFixed: (key: string) => `Cannot be changed. The API key is saved as ${key}`,
+  idRules: "Letters, digits and hyphens; cannot be changed later",
   idRequired: "Give the provider an ID, for example deepseek",
   idInvalid: "The ID can only have letters, digits and single hyphens, for example my-service",
   name: "Display name",
@@ -167,8 +168,9 @@ const ZH: typeof EN = {
   close: "关闭",
   id: "ID",
   idPlaceholder: "必填，例如 deepseek",
-  idHint: (key) => `API 密钥存成 ${key}`,
-  idRules: "字母、数字和连字符",
+  idHint: (key) => `保存后不能更改。API 密钥存成 ${key}`,
+  idFixed: (key) => `不能更改。API 密钥存成 ${key}`,
+  idRules: "字母、数字和连字符，保存后不能更改",
   idRequired: "请填写服务商的 ID，例如 deepseek",
   idInvalid: "ID 只能有字母、数字和单个连字符，例如 my-service",
   name: "显示名称",
@@ -915,8 +917,7 @@ function renderServiceEditor(
   const validId = () => /^[a-z0-9]+(-[a-z0-9]+)*$/.test(cleanId());
 
   const servicePayload = (): Omit<ModelServiceEdit, "models"> => ({
-    ...(existing ? { id: existing.id } : {}),
-    newId: cleanId(),
+    ...(existing ? { id: existing.id } : { newId: cleanId() }),
     ...(name.trim() ? { name: name.trim() } : {}),
     kind,
     ...(url.trim() ? { baseURL: url.trim() } : {}),
@@ -1057,23 +1058,29 @@ function renderServiceEditor(
     idInp.placeholder = m.idPlaceholder;
     idInp.spellcheck = false;
     idInp.required = true;
+    // 保存过的服务的 ID 不能改；只读而不是禁用，还能选中复制
+    if (existing) {
+      idInp.readOnly = true;
+      idInp.style.opacity = "0.6";
+    }
     const idHint = h("span", { className: "set-row-hint" });
     // 原位更新，不重绘，输入时不丢焦点
     const syncIdHint = () => {
       const bad = idChecked && !validId();
-      idHint.textContent = validId() ? m.idHint(`${cleanId().toUpperCase().replaceAll("-", "_")}_API_KEY`) : bad ? (cleanId() ? m.idInvalid : m.idRequired) : m.idRules;
+      idHint.textContent = validId() ? (existing ? m.idFixed : m.idHint)(`${cleanId().toUpperCase().replaceAll("-", "_")}_API_KEY`) : bad ? (cleanId() ? m.idInvalid : m.idRequired) : m.idRules;
       idHint.style.color = bad ? "var(--error)" : "";
       idInp.setAttribute("aria-invalid", String(bad));
+      // 显示名不填就是 ID
+      nameInp.placeholder = cleanId() || m.namePlaceholder;
     };
     idInp.addEventListener("input", () => {
       id = idInp.value;
       syncIdHint();
     });
-    syncIdHint();
 
     const nameInp = h("input");
     nameInp.value = name;
-    nameInp.placeholder = m.namePlaceholder;
+    syncIdHint();
     nameInp.addEventListener("input", () => (name = nameInp.value));
 
     const kindSeg = h("div", { className: "segmented fill" });

@@ -11,7 +11,7 @@ import { contextWindow } from "./context.ts";
 import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, parseRulePrices, parseWhen, priceSummary, readPrice, symbol, type Currency, type ModelPrice, type PriceRule } from "./price.ts";
 import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, videoFromEnv, providerKind, rpmFromEnv, thinkingFromEnv, toolImagesFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
 import { describeService, groupOf, publicId, serviceId, type ModelRef } from "./ref.ts";
-import { idProblem, keyName, MODEL_SETTINGS, MODEL_VARS, pick, rememberModel, serviceKeys, type Env, type SavedModel, type SavedService, type SavedStore, suggestId } from "./saved.ts";
+import { idProblem, MODEL_SETTINGS, MODEL_VARS, pick, rememberModel, serviceKeys, type Env, type SavedModel, type SavedService, type SavedStore, suggestId } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
 import type { FetchedModel, ModelGroup, ModelService, ModelServiceEdit } from "./types.ts";
 
@@ -355,10 +355,10 @@ export function configurator(opts: ConfigureOptions): Configure {
     return (await ui.input({ title: "Model name", ...(current ? { initial: current } : {}) }, opts.signal)) || undefined;
   }
 
-  /** 问服务的 ID，写错或重复时说明原因再问；取消时 undefined。others 是别的服务 */
+  /** 问新加的服务的 ID（之后不能改），写错或重复时说明原因再问；取消时 undefined。others 是别的服务 */
   async function askId(initial: string, others: SavedService[]): Promise<string | undefined> {
     while (true) {
-      const text = await ui.input({ title: "Service ID (letters, digits and hyphens; the API key is saved as <ID>_API_KEY)", initial, placeholder: "deepseek" }, opts.signal);
+      const text = await ui.input({ title: "Service ID (letters, digits and hyphens; cannot be changed later; the API key is saved as <ID>_API_KEY)", initial, placeholder: "deepseek" }, opts.signal);
       if (text === undefined) return undefined;
       const id = text.trim().toLowerCase();
       const problem = idProblem(id, others.map((s) => s.id));
@@ -839,17 +839,6 @@ export function configurator(opts: ConfigureOptions): Configure {
     if (await editSaved(service, ({ name: _old, ...s }) => (name ? { name, ...s } : s))) report(name ? `Renamed ${service.id} to ${name}.` : `${service.id} has no display name now.`);
   }
 
-  /** 换服务的 ID，密钥跟着改名 */
-  async function changeId(service: SavedService): Promise<void> {
-    const id = await askId(service.id, (await store.read()).filter((s) => s.id !== service.id));
-    if (id === undefined || id === service.id) return;
-    try {
-      if (await editSaved(service, (s) => ({ ...s, id }))) report(`The ID of ${service.id} is ${id} now${service.env[KEY_KEY[providerKind(service.env) as ProviderKind]] ? `; its API key is saved as ${keyName(id)}` : ""}.`);
-    } catch (err) {
-      report(`Not saved: ${errorText(err)}`);
-    }
-  }
-
   /** 主菜单和管理菜单里一个模型的选项：分组是它的服务 */
   function entryOption(e: Entry, value: string, env: Env, marked: boolean) {
     const settings = e.current ? pick(env, MODEL_SETTINGS) : e.model.settings;
@@ -888,7 +877,7 @@ export function configurator(opts: ConfigureOptions): Configure {
   }
 
   /**
-   * 管理菜单里选中一个模型后：设置（含单价）、服务的 ID 和显示名、删掉它。当前的模型不能删（删掉了下次进 /model 又会被记回来）。
+   * 管理菜单里选中一个模型后：设置（含单价）、服务的显示名、删掉它。当前的模型不能删（删掉了下次进 /model 又会被记回来）。
    * 从设置里出来回到这个菜单；删除、Back 或 Esc 回到管理菜单
    */
   async function pickModelAction(e: Entry): Promise<void> {
@@ -906,7 +895,6 @@ export function configurator(opts: ConfigureOptions): Configure {
           options: [
             { label: "Settings…", value: "settings", hint: [settingsSummary(settings, kind, contextWindow(e.model.name, settings)), model.price ? priceSummary(model.price) : ""].filter(Boolean).join(" · ") },
             ...(saved ? [
-                  { label: "Service ID…", value: "id", hint: service.id },
                   { label: "Service name…", value: "rename", hint: service.name ?? `not set (shown as ${service.id})` },
                 ] : []),
             ...(e.current ? [] : [{ label: "Remove", value: "forget" }]),
@@ -917,10 +905,6 @@ export function configurator(opts: ConfigureOptions): Configure {
       );
       if (action === "settings") {
         await configureSettings(target);
-        continue;
-      }
-      if (action === "id") {
-        await changeId(service);
         continue;
       }
       if (action === "rename") {
@@ -976,7 +960,7 @@ export function configurator(opts: ConfigureOptions): Configure {
           options: [
             ...list.map((e, i) => entryOption(e, `model:${i}`, env, marked(e))),
             { label: "Add a model…", value: "add", hint: "from a saved service or a new one" },
-            { label: "Manage models…", value: "manage", hint: "settings, prices, service IDs and names, remove" },
+            { label: "Manage models…", value: "manage", hint: "settings, prices, service names, remove" },
           ],
         },
         opts.signal,
@@ -1141,8 +1125,10 @@ export function configurator(opts: ConfigureOptions): Configure {
     const { old, models, next } = await store.update((all) => {
       const old = edit.id === undefined ? undefined : all.find((s) => serviceId(s.env) !== undefined && s.id === edit.id);
       if (edit.id !== undefined && !old) throw new Error("this service is no longer saved; open the list again");
-      const id = edit.newId === undefined && old ? old.id : (edit.newId ?? "").trim().toLowerCase();
-      const problem = idProblem(id, all.filter((s) => s !== old).map((s) => s.id));
+      const newId = edit.newId?.trim().toLowerCase();
+      if (old && newId !== undefined && newId !== old.id) throw new Error(`the ID of a service cannot be changed (it is ${old.id}); change its display name instead`);
+      const id = old?.id ?? newId ?? "";
+      const problem = old ? undefined : idProblem(id, all.map((s) => s.id));
       if (problem) throw new Error(problem);
       const env = editEnv(edit, old);
       const names = edit.models.map((m) => {

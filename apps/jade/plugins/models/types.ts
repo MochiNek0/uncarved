@@ -24,7 +24,7 @@ export interface ModelOptions {
 
 /** models@1 的 services() 里一个保存过的服务（桌面版设置里的"模型"页）；密钥不给出，只说有没有 */
 export interface ModelService {
-  /** 用户给的 ID（小写字母、数字和连字符），不重复；密钥存成 <大写的 ID>_API_KEY */
+  /** 新加时用户给的 ID（小写字母、数字和连字符），不重复，之后不变；密钥存成 <大写的 ID>_API_KEY */
   id: string;
   /** 显示名 */
   name?: string;
@@ -62,7 +62,7 @@ export interface FetchedModel {
 /** saveService 的参数：id 是要改的服务，没有时新加一个 */
 export interface ModelServiceEdit {
   id?: string;
-  /** 新加的服务的 ID，必须给；改服务时给了就换成它（密钥跟着改名） */
+  /** 新加的服务的 ID，必须给，之后不能改：改服务时不用给，给了别的会抛出 */
   newId?: string;
   name?: string;
   kind: ModelService["kind"];

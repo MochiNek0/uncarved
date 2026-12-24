@@ -194,7 +194,7 @@ const readCurrent = async (home: string) => {
 /** 保存过的服务，密钥已经填好 */
 const readServices = async (home: string) => ({ services: await storeOf(home).read() });
 
-const ID_TITLE = "Service ID (letters, digits and hyphens; the API key is saved as <ID>_API_KEY)";
+const ID_TITLE = "Service ID (letters, digits and hyphens; cannot be changed later; the API key is saved as <ID>_API_KEY)";
 /** 管理菜单里模型子菜单的标题 */
 const M1 = "m1 (a)";
 const M2 = "m2 (b)";
@@ -364,7 +364,7 @@ describe("/model", () => {
       await expect(models.saveService!(ok)).rejects.toThrow("needs an ID");
       await expect(models.saveService!({ ...ok, newId: "my service" })).rejects.toThrow("is not valid");
       await expect(models.saveService!({ ...ok, newId: "B" })).rejects.toThrow("already used by another service");
-      await expect(models.saveService!({ ...ok, id: "claude", newId: "b", apiKey: "kx" })).rejects.toThrow("already used by another service");
+      await expect(models.saveService!({ ...ok, id: "claude", newId: "other", apiKey: "kx" })).rejects.toThrow("cannot be changed");
       expect((await models.services!()).length).toBe(3);
 
       // 列模型：密钥不给时用保存过的
@@ -599,8 +599,8 @@ describe("/model", () => {
       shared.selects.push("manage", "model:0", "back", "model:1", "forget", undefined, undefined);
       await command.run("", ctx);
       expect(shared.asked).toEqual(["Switch model", "Manage models", M1, "Manage models", M2, "Manage models", "Switch model"]);
-      expect(shared.offered[2]).toEqual(["settings", "id", "rename", "back"]);
-      expect(shared.offered[4]).toEqual(["settings", "id", "rename", "forget", "back"]);
+      expect(shared.offered[2]).toEqual(["settings", "rename", "back"]);
+      expect(shared.offered[4]).toEqual(["settings", "rename", "forget", "back"]);
       const saved = (await readServices(home)) as unknown as { services: { models: { name: string }[] }[] };
       expect(saved.services.flatMap((s) => s.models.map((m) => m.name))).toEqual(["m1"]);
     } finally {
@@ -1716,7 +1716,7 @@ describe("API keys and the current model", () => {
     expect((await store.read())[0]!.env.OPENAI_API_KEY).toBe("old");
   });
 
-  test("/model asks for the ID of a new service until it is a good one, and can change it later", async () => {
+  test("/model asks for the ID of a new service until it is a good one; it cannot be changed later, only the display name", async () => {
     const { home, shared, host, ctx, command, printed, models } = await setup();
     try {
       shared.selects.push("add", "provider", "openai-compat", undefined);
@@ -1727,18 +1727,20 @@ describe("API keys and the current model", () => {
       expect(printed.join("\n")).toContain("The ID b is already used by another service");
       expect(await credentials(home)).toEqual({ A_API_KEY: "ka", B_API_KEY: "kb", MY_SERVICE_API_KEY: "kc" });
 
-      // 改正在用的服务的 ID：密钥跟着改名，还是当前的模型
+      // 之后只能改显示名：菜单里没有 ID，密钥的名字不变，清空显示名又回到 ID
       const at = (await models.catalog!()).flatMap((g) => g.models.map((m) => m.name)).indexOf("m9");
-      shared.selects.push("manage", `model:${at}`, "id", undefined, undefined, undefined);
-      shared.inputs.push("relay");
+      shared.selects.push("manage", `model:${at}`, "rename", "rename", undefined, undefined, undefined);
+      shared.inputs.push("Relay", "");
       await command.run("", ctx);
-      expect(await credentials(home)).toEqual({ A_API_KEY: "ka", B_API_KEY: "kb", RELAY_API_KEY: "kc" });
-      expect(models.current()!.model).toBe("m9");
-      expect(await readCurrent(home)).toContain("OPENAI_COMPAT_API_KEY=kc");
+      expect(printed.join("\n")).toContain("Renamed my-service to Relay.");
+      expect((await models.services!()).find((s) => s.id === "my-service")).toMatchObject({ label: "my-service", current: true });
 
-      // 设置页也能改
-      await models.saveService!({ id: "b", newId: "beta", kind: "openai-compat", baseURL: "https://b.example/v1", models: [{ name: "m2" }] });
-      expect(await credentials(home)).toEqual({ A_API_KEY: "ka", BETA_API_KEY: "kb", RELAY_API_KEY: "kc" });
+      // 设置页也一样；给了原来的 ID 不算改
+      const b = { id: "b", name: "Beta", kind: "openai-compat" as const, baseURL: "https://b.example/v1", models: [{ name: "m2" }] };
+      await expect(models.saveService!({ ...b, newId: "beta" })).rejects.toThrow("cannot be changed");
+      expect(await models.saveService!({ ...b, newId: "b" })).toBe("b");
+      expect((await models.services!()).find((s) => s.id === "b")!.label).toBe("Beta");
+      expect(await credentials(home)).toEqual({ A_API_KEY: "ka", B_API_KEY: "kb", MY_SERVICE_API_KEY: "kc" });
     } finally {
       await host.close();
     }
