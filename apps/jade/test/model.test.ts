@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { realpathSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Provider } from "uncarved";
@@ -194,9 +194,10 @@ const readCurrent = async (home: string) => {
 /** 保存过的服务，密钥已经填好 */
 const readServices = async (home: string) => ({ services: await storeOf(home).read() });
 
+const ID_TITLE = "Service ID (letters, digits and hyphens; the API key is saved as <ID>_API_KEY)";
 /** 管理菜单里模型子菜单的标题 */
-const M1 = "m1 (openai-compat · a.example)";
-const M2 = "m2 (openai-compat · b.example)";
+const M1 = "m1 (a)";
+const M2 = "m2 (b)";
 
 describe("/model", () => {
   test("switches to a saved model on another service, keeping both in models.json", async () => {
@@ -327,16 +328,17 @@ describe("/model", () => {
     try {
       const list = await models.services!();
       expect(list.map((s) => [s.label, s.kind, s.baseURL, s.hasKey, s.current, s.models])).toEqual([
-        ["openai-compat · a.example", "openai-compat", "https://a.example/v1", true, true, [{ name: "m1", current: true }]],
-        ["openai-compat · b.example", "openai-compat", "https://b.example/v1", true, false, [{ name: "m2", maxTokens: "64000" }]],
+        ["a", "openai-compat", "https://a.example/v1", true, true, [{ name: "m1", current: true }]],
+        ["b", "openai-compat", "https://b.example/v1", true, false, [{ name: "m2", maxTokens: "64000" }]],
       ]);
       expect(JSON.stringify(list)).not.toContain("ka");
       const [a, b] = list;
 
       // 新加一个：密钥、模型和它们的设置；不是正在用的，.env 不变
-      const id = await models.saveService!({ name: "Claude", kind: "anthropic", baseURL: "https://c.example", apiKey: "kc", models: [{ name: "c1", contextWindow: "200K", vision: false }, { name: "c2" }] });
+      const id = await models.saveService!({ newId: "Claude", name: "Claude AI", kind: "anthropic", baseURL: "https://c.example", apiKey: "kc", models: [{ name: "c1", contextWindow: "200K", vision: false }, { name: "c2" }] });
       const c = (await models.services!()).find((s) => s.id === id)!;
-      expect(c).toMatchObject({ label: "Claude", kind: "anthropic", hasKey: true, current: false, models: [{ name: "c1", contextWindow: "200K", vision: false }, { name: "c2" }] });
+      expect(id).toBe("claude");
+      expect(c).toMatchObject({ label: "Claude AI", kind: "anthropic", hasKey: true, current: false, models: [{ name: "c1", contextWindow: "200K", vision: false }, { name: "c2" }] });
       expect(models.current()!.model).toBe("m1");
 
       // 改正在用的服务：不给密钥沿用原来的；正在用的模型删掉了，换成它的第一个
@@ -352,12 +354,17 @@ describe("/model", () => {
       expect(await readCurrent(home)).toContain("https://a.example/v1");
 
       // 内容不对时什么都不改
-      await expect(models.saveService!({ kind: "openai-compat", models: [{ name: "x" }] })).rejects.toThrow("a base URL is required");
-      await expect(models.saveService!({ kind: "openai-compat", baseURL: "ftp://x", models: [{ name: "x" }] })).rejects.toThrow("http:// or https://");
-      await expect(models.saveService!({ kind: "openai-compat", baseURL: "https://x.example", models: [] })).rejects.toThrow("at least one model");
-      await expect(models.saveService!({ kind: "openai-compat", baseURL: "https://x.example", models: [{ name: "x" }, { name: "x" }] })).rejects.toThrow("listed twice");
-      await expect(models.saveService!({ kind: "openai-compat", baseURL: "https://x.example", models: [{ name: "x", contextWindow: "lots" }] })).rejects.toThrow("number of tokens");
-      await expect(models.saveService!({ kind: "openai-compat", baseURL: "https://b.example/v1", apiKey: "kb", models: [{ name: "x" }] })).rejects.toThrow("already saved as openai-compat · b.example");
+      await expect(models.saveService!({ newId: "x", kind: "openai-compat", models: [{ name: "x" }] })).rejects.toThrow("a base URL is required");
+      await expect(models.saveService!({ newId: "x", kind: "openai-compat", baseURL: "ftp://x", models: [{ name: "x" }] })).rejects.toThrow("http:// or https://");
+      await expect(models.saveService!({ newId: "x", kind: "openai-compat", baseURL: "https://x.example", models: [] })).rejects.toThrow("at least one model");
+      await expect(models.saveService!({ newId: "x", kind: "openai-compat", baseURL: "https://x.example", models: [{ name: "x" }, { name: "x" }] })).rejects.toThrow("listed twice");
+      await expect(models.saveService!({ newId: "x", kind: "openai-compat", baseURL: "https://x.example", models: [{ name: "x", contextWindow: "lots" }] })).rejects.toThrow("number of tokens");
+      await expect(models.saveService!({ newId: "x", kind: "openai-compat", baseURL: "https://b.example/v1", apiKey: "kb", models: [{ name: "x" }] })).rejects.toThrow("already saved as b");
+      const ok = { kind: "openai-compat" as const, baseURL: "https://x.example", models: [{ name: "x" }] };
+      await expect(models.saveService!(ok)).rejects.toThrow("needs an ID");
+      await expect(models.saveService!({ ...ok, newId: "my service" })).rejects.toThrow("is not valid");
+      await expect(models.saveService!({ ...ok, newId: "B" })).rejects.toThrow("already used by another service");
+      await expect(models.saveService!({ ...ok, id: "claude", newId: "b", apiKey: "kx" })).rejects.toThrow("already used by another service");
       expect((await models.services!()).length).toBe(3);
 
       // 列模型：密钥不给时用保存过的
@@ -375,7 +382,7 @@ describe("/model", () => {
       await models.deleteService!(b!.id);
       const saved = await readFile(path.join(home, "models.json"), "utf8");
       expect(saved).not.toContain("kb");
-      expect((await models.services!()).map((s) => s.label)).toEqual(["Claude", "openai-compat · a.example"]);
+      expect((await models.services!()).map((s) => s.label)).toEqual(["a", "Claude AI"]);
       expect(shared.asked).toEqual([]);
     } finally {
       await host.close();
@@ -415,7 +422,7 @@ describe("/model", () => {
     const { home, host, models } = await setup("");
     try {
       expect(models.current()).toBeUndefined();
-      await models.saveService!({ kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "kd", models: [{ name: "d1" }] });
+      await models.saveService!({ newId: "x", kind: "openai-compat", baseURL: "https://d.example/v1", apiKey: "kd", models: [{ name: "d1" }] });
       expect(models.current()!.model).toBe("d1");
       expect(await readCurrent(home)).toContain("OPENAI_COMPAT_MODEL=d1");
     } finally {
@@ -428,22 +435,22 @@ describe("/model", () => {
     try {
       const services = { services: [...SERVICES.services, { env: { JADE_PROVIDER: "anthropic", ANTHROPIC_BASE_URL: "https://c.example", ANTHROPIC_API_KEY: "kc" }, models: [{ name: "c1", settings: {} }] }] };
       await writeFile(path.join(home, "models.json"), JSON.stringify(services));
-      const C = "anthropic · c.example";
+      const C = "c";
       expect(await models.catalog!()).toEqual([
+        { name: "a", models: [{ name: "m1", current: true }] },
+        { name: "b", models: [{ name: "m2" }] },
         { name: C, models: [{ name: "c1", efforts: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "high" }] },
-        { name: "openai-compat · a.example", models: [{ name: "m1", current: true }] },
-        { name: "openai-compat · b.example", models: [{ name: "m2" }] },
       ]);
       await models.choose!(C, "c1");
       expect(models.current()!.model).toBe("c1");
       await models.setEffort!(C, "c1", "max");
       expect(await readCurrent(home)).toContain("JADE_EFFORT=max");
-      expect((await models.catalog!())[0]!.models[0]).toMatchObject({ current: true, effort: "max" });
+      expect((await models.catalog!())[2]!.models[0]).toMatchObject({ current: true, effort: "max" });
       // 回到默认；不是当前的模型改在 models.json 里
       await models.setEffort!(C, "c1", undefined);
       expect(await readCurrent(home)).not.toContain("JADE_EFFORT");
       await expect(models.setEffort!(C, "c1", "huge")).rejects.toThrow("must be one of low, medium, high, xhigh, max");
-      await expect(models.setEffort!("openai-compat · b.example", "m2", "low")).rejects.toThrow("no reasoning effort setting");
+      await expect(models.setEffort!("b", "m2", "low")).rejects.toThrow("no reasoning effort setting");
       await expect(models.choose!(C, "nope")).rejects.toThrow("no saved model nope");
       // 不问人
       expect(shared.asked).toEqual([]);
@@ -577,7 +584,7 @@ describe("/model", () => {
       expect(shared.asked).toEqual(["Switch model"]);
       expect(shared.offered[0]).toEqual(["model:0", "model:1", "add", "manage"]);
       // 每个服务一组，组的标题是服务
-      expect(shared.groups[0]).toEqual(["openai-compat · a.example", "openai-compat · b.example", undefined, undefined]);
+      expect(shared.groups[0]).toEqual(["a", "b", undefined, undefined]);
       expect(shared.currents[0]).toEqual(["model:0"]);
       expect(models.current()!.model).toBe("m2");
       expect(await readCurrent(home)).toContain("OPENAI_COMPAT_MODEL=m2");
@@ -592,8 +599,8 @@ describe("/model", () => {
       shared.selects.push("manage", "model:0", "back", "model:1", "forget", undefined, undefined);
       await command.run("", ctx);
       expect(shared.asked).toEqual(["Switch model", "Manage models", M1, "Manage models", M2, "Manage models", "Switch model"]);
-      expect(shared.offered[2]).toEqual(["settings", "rename", "back"]);
-      expect(shared.offered[4]).toEqual(["settings", "rename", "forget", "back"]);
+      expect(shared.offered[2]).toEqual(["settings", "id", "rename", "back"]);
+      expect(shared.offered[4]).toEqual(["settings", "id", "rename", "forget", "back"]);
       const saved = (await readServices(home)) as unknown as { services: { models: { name: string }[] }[] };
       expect(saved.services.flatMap((s) => s.models.map((m) => m.name))).toEqual(["m1"]);
     } finally {
@@ -718,7 +725,7 @@ describe("/model", () => {
       try {
         // 主菜单 → 加一个模型 → 另一个服务 → openai-compat → 地址 → 密钥 → 模型名 → 输出上限
         shared.selects.push("add", "provider", "openai-compat", undefined);
-        shared.inputs.push("https://c.example/v1", "kc", "m9", "");
+        shared.inputs.push("https://c.example/v1", "kc", "c", "m9", "");
         await command.run("", ctx);
         const env = parseEnv(await readCurrent(home));
         expect(env.OPENAI_COMPAT_MODEL).toBe("m9");
@@ -754,7 +761,7 @@ describe("/model", () => {
     test("other services have no such setting", async () => {
       const { shared, host, ctx, command } = await setup("JADE_PROVIDER=openai\nOPENAI_API_KEY=k\nOPENAI_MODEL=gpt-x\n");
       try {
-        shared.selects.push("manage", "model:0", "settings", undefined, undefined, undefined);
+        shared.selects.push("manage", "model:2", "settings", undefined, undefined, undefined);
         await command.run("", ctx);
         expect(shared.asked[3]).toBe("Settings for gpt-x");
         expect(shared.offered[3]).not.toContain("extra");
@@ -769,9 +776,9 @@ describe("/model", () => {
     try {
       // 主菜单 → 加一个模型 → 另一个服务 → Anthropic → 地址（留空用官方的）→ 密钥 → 模型名
       shared.selects.push("add", "provider", "anthropic");
-      shared.inputs.push("", "sk-ant-test", "claude-sonnet-4");
+      shared.inputs.push("", "sk-ant-test", "anthropic", "claude-sonnet-4");
       await command.run("", ctx);
-      expect(shared.inputsAsked).toEqual(["Base URL", "API key", "Model name"]);
+      expect(shared.inputsAsked).toEqual(["Base URL", "API key", ID_TITLE, "Model name"]);
       const env = await readCurrent(home);
       expect(env).toContain("JADE_PROVIDER=anthropic");
       expect(env).not.toContain("ANTHROPIC_BASE_URL");
@@ -789,7 +796,7 @@ describe("/model", () => {
     const { home, shared, host, ctx, command } = await setup();
     try {
       shared.selects.push("add", "provider", "anthropic");
-      shared.inputs.push("https://proxy.example", "sk-ant-test", "claude-sonnet-4");
+      shared.inputs.push("https://proxy.example", "sk-ant-test", "proxy", "claude-sonnet-4");
       await command.run("", ctx);
       const env = parseEnv(await readCurrent(home));
       expect(env.ANTHROPIC_BASE_URL).toBe("https://proxy.example");
@@ -805,10 +812,10 @@ describe("/model", () => {
       const { home, shared, host, ctx, command } = await setup(ENV_A + SETTINGS);
       try {
         shared.selects.push("add", "provider", "anthropic");
-        shared.inputs.push("", "sk-ant-test", "claude-sonnet-4");
+        shared.inputs.push("", "sk-ant-test", "anthropic", "claude-sonnet-4");
         await command.run("", ctx);
         // Claude 不问输出上限（默认 64000）
-        expect(shared.inputsAsked).toEqual(["Base URL", "API key", "Model name"]);
+        expect(shared.inputsAsked).toEqual(["Base URL", "API key", ID_TITLE, "Model name"]);
         const env = parseEnv(await readCurrent(home));
         expect(env.ANTHROPIC_MODEL).toBe("claude-sonnet-4");
         expect([env.JADE_MAX_TOKENS, env.JADE_RPM, env.JADE_VISION]).toEqual([undefined, undefined, undefined]);
@@ -822,7 +829,7 @@ describe("/model", () => {
       try {
         // 加好之后直接进设置菜单：改输出上限、上下文窗口，再 Esc 离开
         shared.selects.push("add", "provider", "openai-compat", "max", "window", undefined);
-        shared.inputs.push("https://c.example/v1", "kc", "m9", "16K", "128K");
+        shared.inputs.push("https://c.example/v1", "kc", "c", "m9", "16K", "128K");
         await command.run("", ctx);
         expect(shared.asked).toContain("Settings for m9");
         const env = parseEnv(await readCurrent(home));
@@ -883,7 +890,7 @@ describe("/model", () => {
     test("Claude's settings show its default output limit", async () => {
       const { shared, host, ctx, command } = await setup("JADE_PROVIDER=anthropic\nANTHROPIC_API_KEY=k\nANTHROPIC_MODEL=claude-x\n");
       try {
-        shared.selects.push("manage", "model:0", "settings");
+        shared.selects.push("manage", "model:1", "settings");
         await command.run("", ctx);
         expect(shared.asked[3]).toBe("Settings for claude-x");
         expect(shared.hints[3]![0]).toBe("64000 tokens (default)");
@@ -895,11 +902,11 @@ describe("/model", () => {
     test("thinking settings can be turned off for a model and back on", async () => {
       const { home, shared, host, ctx, command } = await setup("JADE_PROVIDER=anthropic\nANTHROPIC_API_KEY=k\nANTHROPIC_MODEL=claude-x\n");
       try {
-        shared.selects.push("manage", "model:0", "settings", "thinking", "off", undefined, undefined, undefined, undefined);
+        shared.selects.push("manage", "model:1", "settings", "thinking", "off", undefined, undefined, undefined, undefined);
         await command.run("", ctx);
         expect(shared.asked).toContain("Send thinking and effort settings with each request?");
         expect(await readCurrent(home)).toContain("JADE_THINKING=off");
-        shared.selects.push("manage", "model:0", "settings", "thinking", "on", undefined, undefined, undefined, undefined);
+        shared.selects.push("manage", "model:1", "settings", "thinking", "on", undefined, undefined, undefined, undefined);
         await command.run("", ctx);
         expect(await readCurrent(home)).not.toContain("JADE_THINKING");
       } finally {
@@ -910,11 +917,11 @@ describe("/model", () => {
     test("images from tools can be sent in a message of their own for a model, and back", async () => {
       const { home, shared, host, ctx, command } = await setup("JADE_PROVIDER=anthropic\nANTHROPIC_API_KEY=k\nANTHROPIC_MODEL=claude-x\n");
       try {
-        shared.selects.push("manage", "model:0", "settings", "tool-images", "message", undefined, undefined, undefined, undefined);
+        shared.selects.push("manage", "model:1", "settings", "tool-images", "message", undefined, undefined, undefined, undefined);
         await command.run("", ctx);
         expect(shared.asked).toContain("Where should images returned by tools go?");
         expect(await readCurrent(home)).toContain("JADE_TOOL_IMAGES=message");
-        shared.selects.push("manage", "model:0", "settings", "tool-images", "result", undefined, undefined, undefined, undefined);
+        shared.selects.push("manage", "model:1", "settings", "tool-images", "result", undefined, undefined, undefined, undefined);
         await command.run("", ctx);
         expect(await readCurrent(home)).not.toContain("JADE_TOOL_IMAGES");
       } finally {
@@ -1033,8 +1040,8 @@ describe("/model", () => {
 
 // 每个会话用自己的模型：在一个会话里换模型不影响别的会话和正在跑的这一轮，恢复的会话接着用它原来的
 describe("each session uses its own model", () => {
-  const A = "openai-compat · a.example";
-  const B = "openai-compat · b.example";
+  const A = "a";
+  const B = "b";
   const sse = (delta: object, finish: string) =>
     new Response(
       [
@@ -1132,7 +1139,7 @@ describe("each session uses its own model", () => {
       expect(opts.missing).toBe("m2");
       expect((await models.options!()).missing).toBeUndefined();
       const before = sent().length;
-      await expect(resumed.send(hi)).rejects.toThrow("this session uses m2 (openai-compat · b.example), which is no longer saved");
+      await expect(resumed.send(hi)).rejects.toThrow("this session uses m2 (b), which is no longer saved");
       expect(sent().length).toBe(before);
     } finally {
       await host.close();
@@ -1469,19 +1476,19 @@ describe("prices and service names in /model", () => {
   test("a service can be named; the main menu groups and sorts by that name", async () => {
     const { home, shared, host, ctx, command } = await setup();
     try {
-      // 给 b.example 起名 "Alpha"：排到 a.example 前面
+      // 给 b.example 起名 "1st"：排到 a.example 前面
       shared.selects.push("manage", "model:1", "rename", undefined, undefined, undefined);
-      shared.inputs.push("Alpha");
+      shared.inputs.push("1st");
       await command.run("", ctx);
-      expect((await readSaved(home)).services[1]!.name).toBe("Alpha");
+      expect((await readSaved(home)).services[1]!.name).toBe("1st");
       shared.selects.push(undefined);
       await command.run("", ctx);
       expect(shared.offered.at(-1)).toEqual(["model:0", "model:1", "add", "manage"]);
-      expect(shared.groups.at(-1)).toEqual(["Alpha", "openai-compat · a.example", undefined, undefined]);
+      expect(shared.groups.at(-1)).toEqual(["1st", "a", undefined, undefined]);
       expect(shared.currents.at(-1)).toEqual(["model:1"]);
       // 切换、改设置之后名字还在
       await command.run("m2", ctx);
-      expect((await readSaved(home)).services.find((s) => s.env.OPENAI_COMPAT_BASE_URL === "https://b.example/v1")!.name).toBe("Alpha");
+      expect((await readSaved(home)).services.find((s) => s.env.OPENAI_COMPAT_BASE_URL === "https://b.example/v1")!.name).toBe("1st");
     } finally {
       await host.close();
     }
@@ -1490,7 +1497,7 @@ describe("prices and service names in /model", () => {
 
 describe("several jades changing models.json at once", () => {
   const service = (i: number) => ({
-    name: `svc${i}`,
+    id: `svc${i}`,
     env: { JADE_PROVIDER: "openai-compat", OPENAI_COMPAT_BASE_URL: `https://s${i}.example/v1`, OPENAI_COMPAT_API_KEY: `k${i}` },
     models: [{ name: "m0", settings: { JADE_CONTEXT_WINDOW: "1M" } }],
   });
@@ -1515,7 +1522,7 @@ const [file, id, home] = process.argv.slice(2);
 const store = new SavedStore(file, new SecretsStore(home).for("jade/models"));
 for (let n = 0; n < 10; n++) await store.update((all) => {
   all.unshift(all.pop());
-  all.push({ name: id + "-" + n, env: { JADE_PROVIDER: "openai", OPENAI_API_KEY: id + n }, models: [{ name: "x", settings: {} }] });
+  all.push({ id: id + "-" + n, env: { JADE_PROVIDER: "openai", OPENAI_API_KEY: id + n }, models: [{ name: "x", settings: {} }] });
 });`,
     );
     const workers = ["a", "b", "c"].map((id) => Bun.spawn([process.execPath, script, file, id, home], { stdout: "ignore", stderr: "pipe" }));
@@ -1530,11 +1537,11 @@ for (let n = 0; n < 10; n++) await store.update((all) => {
     expect(await done).toEqual(workers.map(() => ({ code: 0, err: "" })));
     expect(torn).toBe(0);
     const services = await storeOf(home).read();
-    const names = services.map((s) => s.name!);
+    const names = services.map((s) => s.id);
     const expected = [0, 1, 2, 3, 4, 5, 6].map((i) => `svc${i}`).concat(["a", "b", "c"].flatMap((id) => Array.from({ length: 10 }, (_, n) => `${id}-${n}`)));
     expect(names.sort()).toEqual(expected.sort());
     // 每个服务的密钥还是它自己的
-    for (const s of services) expect(s.env.OPENAI_COMPAT_API_KEY ?? s.env.OPENAI_API_KEY).toBe(s.name!.startsWith("svc") ? s.name!.replace("svc", "k") : s.name!.replace("-", ""));
+    for (const s of services) expect(s.env.OPENAI_COMPAT_API_KEY ?? s.env.OPENAI_API_KEY).toBe(s.id.startsWith("svc") ? s.id.replace("svc", "k") : s.id.replace("-", ""));
     // 锁和临时文件都收拾掉了
     expect((await readdir(home)).sort()).toEqual([".credentials.json", "models.json", "worker.ts"]);
   });
@@ -1609,7 +1616,7 @@ describe("API keys and the current model", () => {
       const file = await raw(home);
       const text = JSON.stringify(file);
       const keys = await credentials(home);
-      expect(Object.values(keys).sort()).toEqual(["ka", "kb", "ko"]);
+      expect(keys).toEqual({ A_API_KEY: "ka", B_API_KEY: "kb", OPENAI_API_KEY: "ko" });
       expect(text).not.toMatch(/"k[abo]"/);
       // 每个服务指着自己的密钥；.env 里以前用过的另一个服务也记下来了
       const by = Object.fromEntries(file.services.map((s) => [s.models[0]!.name, s]));
@@ -1619,6 +1626,119 @@ describe("API keys and the current model", () => {
       expect(JSON.parse(await readFile(path.join(home, "config.json"), "utf8"))).toEqual({ "jade/models": { idleTimeout: "30" } });
       expect(await exists(path.join(home, ".env"))).toBe(false);
       expect(reports.filter((r) => r.includes("jade/models"))).toEqual([]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  const openai = (id: string, key: string | undefined, host = id) => ({ id, env: { JADE_PROVIDER: "openai", OPENAI_BASE_URL: `https://${host}.example/v1`, ...(key ? { OPENAI_API_KEY: key } : {}) }, models: [{ name: "m", settings: {} }] });
+  const empty = async () => {
+    const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-model-")));
+    tmp.push(home);
+    return home;
+  };
+
+  test("services saved without an ID get one, and their keys are renamed after it", async () => {
+    const home = await empty();
+    const secrets = new SecretsStore(home).for("jade/models");
+    await secrets.set("api.deepseek.com-1a2b3c4d", "k1");
+    await secrets.set("x-9", "k2");
+    const of = (name: string | undefined, url: string, key?: string) => ({ ...(name ? { name } : {}), env: { JADE_PROVIDER: "openai", OPENAI_BASE_URL: url }, ...(key ? { key } : {}), models: [{ name: "m", settings: {} }] });
+    const list = [
+      of(undefined, "https://api.deepseek.com/v1", "api.deepseek.com-1a2b3c4d"),
+      of("tokenrhythm", "https://t.example", "x-9"),
+      of("My Relay", "https://r.example"),
+      of("深度求索", "https://api-maas.teleai.com.cn/v1"),
+      of("DeepSeek", "https://d.example"),
+      of(undefined, "http://127.0.0.1:8080/v1"),
+    ];
+    await writeFile(path.join(home, "models.json"), JSON.stringify({ services: list }));
+    await storeOf(home).moveKeys();
+    const file = (await raw(home)).services as unknown as { id: string; name?: string; key?: string }[];
+    expect(file.map((s) => [s.id, s.name, s.key])).toEqual([
+      ["deepseek", undefined, "DEEPSEEK_API_KEY"],
+      ["tokenrhythm", undefined, "TOKENRHYTHM_API_KEY"],
+      ["my-relay", "My Relay", undefined],
+      ["teleai", "深度求索", undefined],
+      ["deepseek-2", "DeepSeek", undefined],
+      ["127-0-0-1", undefined, undefined],
+    ]);
+    expect(await credentials(home)).toEqual({ DEEPSEEK_API_KEY: "k1", TOKENRHYTHM_API_KEY: "k2" });
+    // 已经是新的写法：不再改写
+    const before = await stat(path.join(home, "models.json"));
+    await storeOf(home).moveKeys();
+    expect((await stat(path.join(home, "models.json"))).mtimeMs).toBe(before.mtimeMs);
+  });
+
+  test("two services never share an ID, and swapping IDs swaps their keys", async () => {
+    const home = await empty();
+    const store = storeOf(home);
+    await store.update((all) => void all.push(openai("a", "ka"), openai("b", "kb")));
+    await expect(store.update((all) => void (all[1]!.id = "a"))).rejects.toThrow("already used");
+    expect(await credentials(home)).toEqual({ A_API_KEY: "ka", B_API_KEY: "kb" });
+    await store.update((all) => {
+      all[0]!.id = "b";
+      all[1]!.id = "a";
+    });
+    expect(await credentials(home)).toEqual({ A_API_KEY: "kb", B_API_KEY: "ka" });
+    expect((await store.read()).map((s) => [s.id, s.env.OPENAI_API_KEY])).toEqual([["b", "ka"], ["a", "kb"]]);
+  });
+
+  test("a key replaced by another jade is used from then on", async () => {
+    const home = await empty();
+    const mine = storeOf(home);
+    await mine.update((all) => void all.push(openai("a", "old")));
+    await mine.ready();
+    expect(mine.now()[0]!.env.OPENAI_API_KEY).toBe("old");
+    await Bun.sleep(5);
+    await storeOf(home).update((all) => void (all[0]!.env.OPENAI_API_KEY = "new"));
+    await mine.ready();
+    expect(mine.now()[0]!.env.OPENAI_API_KEY).toBe("new");
+    expect(await credentials(home)).toEqual({ A_API_KEY: "new" });
+  });
+
+  test("when models.json cannot be written, a replaced key goes back to what it was", async () => {
+    const home = await empty();
+    const kept = new SecretsStore(home).for("jade/models");
+    await storeOf(home).update((all) => void all.push(openai("a", "old")));
+    // 第二个密钥存不进去：第一个已经换掉了，要放回去
+    const secrets = { get: (k: string) => kept.get(k), set: (k: string, v: string | undefined) => (k === "B_API_KEY" && v ? Promise.reject(new Error("disk full")) : kept.set(k, v)) };
+    const store = new SavedStore(path.join(home, "models.json"), secrets);
+    const before = await readFile(path.join(home, "models.json"), "utf8");
+    await expect(
+      store.update((all) => {
+        all[0]!.env.OPENAI_API_KEY = "new";
+        all.push(openai("b", "kb"));
+      }),
+    ).rejects.toThrow("disk full");
+    expect(await credentials(home)).toEqual({ A_API_KEY: "old" });
+    expect(await readFile(path.join(home, "models.json"), "utf8")).toBe(before);
+    expect((await store.read())[0]!.env.OPENAI_API_KEY).toBe("old");
+  });
+
+  test("/model asks for the ID of a new service until it is a good one, and can change it later", async () => {
+    const { home, shared, host, ctx, command, printed, models } = await setup();
+    try {
+      shared.selects.push("add", "provider", "openai-compat", undefined);
+      shared.inputs.push("https://c.example/v1", "kc", "", "my service", "B", "My-Service", "m9");
+      await command.run("", ctx);
+      expect(shared.inputsAsked).toEqual(["Base URL", "API key", ID_TITLE, ID_TITLE, ID_TITLE, ID_TITLE, "Model name"]);
+      expect(printed.join("\n")).toContain("The service needs an ID");
+      expect(printed.join("\n")).toContain("The ID b is already used by another service");
+      expect(await credentials(home)).toEqual({ A_API_KEY: "ka", B_API_KEY: "kb", MY_SERVICE_API_KEY: "kc" });
+
+      // 改正在用的服务的 ID：密钥跟着改名，还是当前的模型
+      const at = (await models.catalog!()).flatMap((g) => g.models.map((m) => m.name)).indexOf("m9");
+      shared.selects.push("manage", `model:${at}`, "id", undefined, undefined, undefined);
+      shared.inputs.push("relay");
+      await command.run("", ctx);
+      expect(await credentials(home)).toEqual({ A_API_KEY: "ka", B_API_KEY: "kb", RELAY_API_KEY: "kc" });
+      expect(models.current()!.model).toBe("m9");
+      expect(await readCurrent(home)).toContain("OPENAI_COMPAT_API_KEY=kc");
+
+      // 设置页也能改
+      await models.saveService!({ id: "b", newId: "beta", kind: "openai-compat", baseURL: "https://b.example/v1", models: [{ name: "m2" }] });
+      expect(await credentials(home)).toEqual({ A_API_KEY: "ka", BETA_API_KEY: "kb", RELAY_API_KEY: "kc" });
     } finally {
       await host.close();
     }
@@ -1667,7 +1787,7 @@ describe("API keys and the current model", () => {
       expect(await readCurrent(home)).toContain("OPENAI_COMPAT_API_KEY=kb");
       const a = (await models.services!()).find((s) => s.baseURL === "https://a.example/v1")!;
       await models.deleteService!(a.id);
-      expect(Object.values(await credentials(home))).toEqual(["kb"]);
+      expect(await credentials(home)).toEqual({ B_API_KEY: "kb" });
     } finally {
       await host.close();
     }
@@ -1689,7 +1809,7 @@ describe("API keys and the current model", () => {
   test("a service added by another jade can be used without a restart, with its key", async () => {
     const { home, host, models } = await setup();
     try {
-      await storeOf(home).update((all) => void all.push({ env: { JADE_PROVIDER: "openai-compat", OPENAI_COMPAT_BASE_URL: "https://n.example/v1", OPENAI_COMPAT_API_KEY: "kn" }, models: [{ name: "n1", settings: {} }] }));
+      await storeOf(home).update((all) => void all.push({ id: "n", env: { JADE_PROVIDER: "openai-compat", OPENAI_COMPAT_BASE_URL: "https://n.example/v1", OPENAI_COMPAT_API_KEY: "kn" }, models: [{ name: "n1", settings: {} }] }));
       let auth: string | null = null;
       respond = (_url, init) => {
         auth = new Headers(init.headers).get("authorization");

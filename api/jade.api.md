@@ -437,7 +437,7 @@ import type { Price } from "../cost/types.ts";
 
 /** models@1 的 catalog() 里的一个服务 */
 export interface ModelGroup {
-  /** 服务的名字：用户起的，否则类型和主机名（/model 里分组的标题） */
+  /** 服务的显示名，没有时是它的 ID（/model 里分组的标题） */
   name: string;
   models: { name: string; current?: true; efforts?: string[]; effort?: string; defaultEffort?: string }[];
 }
@@ -456,11 +456,11 @@ export interface ModelOptions {
 
 /** models@1 的 services() 里一个保存过的服务（桌面版设置里的"模型"页）；密钥不给出，只说有没有 */
 export interface ModelService {
-  /** 服务的类型、地址、密钥没变时不变；改了之后是新的 id */
+  /** 用户给的 ID（小写字母、数字和连字符），不重复；密钥存成 <大写的 ID>_API_KEY */
   id: string;
-  /** 用户起的名字 */
+  /** 显示名 */
   name?: string;
-  /** 分组的标题：name，否则类型和主机名（同 ModelGroup.name） */
+  /** 分组的标题：name，否则 id（同 ModelGroup.name） */
   label: string;
   kind: "openai-compat" | "openai" | "anthropic";
   baseURL?: string;
@@ -494,6 +494,8 @@ export interface FetchedModel {
 /** saveService 的参数：id 是要改的服务，没有时新加一个 */
 export interface ModelServiceEdit {
   id?: string;
+  /** 新加的服务的 ID，必须给；改服务时给了就换成它（密钥跟着改名） */
+  newId?: string;
   name?: string;
   kind: ModelService["kind"];
   baseURL?: string;

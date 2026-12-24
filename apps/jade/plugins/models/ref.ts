@@ -15,7 +15,7 @@ export function serviceId(env: Env): string | undefined {
   }
 }
 
-/** 设置页、会话记录里用的服务 id：类型、地址、密钥的散列，不带密钥本身 */
+/** 会话记录里用的服务 id：类型、地址、密钥的散列，不带密钥本身 */
 export const publicId = (env: Env): string => createHash("sha256").update(serviceId(env) ?? "").digest("hex").slice(0, 12);
 
 /** 一个会话用的模型：服务（publicId）、当时服务的名字（找不到 id 时按名字找，例如换了密钥）、模型名 */
@@ -35,5 +35,5 @@ export function describeService(service: SavedService): string {
   return [i.kind, host].filter(Boolean).join(" · ");
 }
 
-/** 分组的标题：用户起的名字，否则类型和主机名 */
-export const groupOf = (s: SavedService) => s.name ?? describeService(s);
+/** 分组的标题：用户起的显示名，否则服务的 ID；还没保存的服务（没有 ID）是类型和主机名 */
+export const groupOf = (s: SavedService) => s.name ?? (s.id || describeService(s));

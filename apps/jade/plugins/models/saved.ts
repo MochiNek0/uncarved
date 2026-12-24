@@ -2,10 +2,10 @@
 // 每个模型带自己的设置（输出上限、思考力度、上下文窗口、openai-compat 的额外请求参数等）。用过的全部记在这里，/model 可以切回去；
 // 当前的模型（新会话的默认）是写着 current 的那个服务上的那个模型。
 //
-// 密钥不在这个文件里：服务的 key 是它在 .credentials.json（ctx.secrets）里的名字，读出来时填进 env，写回时再拿出来。
-// 手写在 env 里的密钥也认，启动时、写这个文件时搬过去。
+// 每个服务有一个 ID（不重复）。密钥不在这个文件里：服务的 key 是它在 .credentials.json（ctx.secrets）里的名字，
+// 总是 <大写的 ID>_API_KEY（见 keyName），读出来时填进 env，写回时再拿出来。
+// 手写在 env 里的密钥、没有 ID 的服务、别的密钥名也认，启动时、写这个文件时改成上面的样子。
 
-import { randomBytes } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import type { Secrets } from "@uncarved/jade-api";
@@ -28,7 +28,9 @@ export interface SavedModel {
 }
 
 export interface SavedService {
-  /** 用户给服务起的名字，/model 里按它分组；没有时显示地址的主机名 */
+  /** 服务的 ID：小写字母、数字和连字符，不重复；只有没保存的服务是空的 */
+  id: string;
+  /** 显示名，/model 里按它分组；没有时显示 ID */
   name?: string;
   /** 当前的模型在这个服务上时，它的名字；最多一个服务有 */
   current?: string;
@@ -43,13 +45,77 @@ export interface SavedService {
 const strings = (v: unknown): Record<string, string> =>
   typeof v === "object" && v !== null ? (Object.fromEntries(Object.entries(v).filter(([, x]) => typeof x === "string")) as Record<string, string>) : {};
 
+const ID = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+
+/** 服务的密钥在 ctx.secrets 里的名字：ID 只有小写字母、数字和连字符，所以不同的 ID 名字一定不同 */
+export const keyName = (id: string): string => `${id.toUpperCase().replaceAll("-", "_")}_API_KEY`;
+
+/** ID 哪里不对（taken 是别的服务用着的），没问题时 undefined */
+export function idProblem(id: string, taken: readonly string[]): string | undefined {
+  if (!id) return "the service needs an ID, for example deepseek";
+  if (!ID.test(id)) return `the ID ${JSON.stringify(id)} is not valid: use letters, digits and single hyphens, for example my-service`;
+  return taken.includes(id) ? `the ID ${id} is already used by another service` : undefined;
+}
+
+const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+
+/** 没有 ID 的服务用什么：显示名，不行时是地址里的域名（api.deepseek.com 是 deepseek），再不行是类型；和 taken 重复时加上序号 */
+export function suggestId(env: Env, taken: readonly string[], name = ""): string {
+  let base = slug(name);
+  if (!base) {
+    let host = "";
+    try {
+      host = new URL(providerInfo(env).baseURL ?? "").hostname;
+    } catch {}
+    const labels = host.split(".");
+    if (labels.length > 1 && !/^[\d.]+$/.test(host)) {
+      labels.pop();
+      if (labels.length > 1 && /^(com|net|org|co|gov|edu|ac)$/.test(labels.at(-1)!)) labels.pop();
+      host = labels.at(-1)!;
+    }
+    base = slug(host) || slug(env.JADE_PROVIDER ?? "") || "service";
+  }
+  let id = base;
+  for (let n = 2; taken.includes(id); n++) id = `${base}-${n}`;
+  return id;
+}
+
 /** models.json 的内容，密钥还没填进去；格式不对时返回空数组 */
-export function parseSavedServices(text: string): SavedService[] {
+export const parseSavedServices = (text: string): SavedService[] => parse(text).services;
+
+/** tidy：文件里已经是现在的写法（都有 ID、密钥名对、密钥不在里面），不用改写 */
+function parse(text: string): { services: SavedService[]; tidy: boolean } {
+  const services = parseServices(text);
+  let tidy = true;
+  const taken: string[] = [];
+  const missing: SavedService[] = [];
+  for (const s of services) {
+    if (idProblem(s.id, taken)) missing.push(s);
+    else taken.push(s.id);
+  }
+  // 写着的 ID 先占住，再给没有的补上
+  for (const s of missing) {
+    s.id = suggestId(s.env, taken, s.name);
+    taken.push(s.id);
+    tidy = false;
+  }
+  for (const s of services) {
+    if (s.name === s.id) {
+      delete s.name;
+      tidy = false;
+    }
+    const k = keyVar(s);
+    if (k && (s.env[k] || (s.key && s.key !== keyName(s.id)))) tidy = false;
+  }
+  return { services, tidy };
+}
+
+function parseServices(text: string): SavedService[] {
   try {
     const data = JSON.parse(text) as { services?: unknown };
     if (!Array.isArray(data.services)) return [];
     return data.services.flatMap((raw: unknown) => {
-      const s = raw as { name?: unknown; current?: unknown; key?: unknown; env?: unknown; models?: unknown } | null;
+      const s = raw as { id?: unknown; name?: unknown; current?: unknown; key?: unknown; env?: unknown; models?: unknown } | null;
       if (!s || !Array.isArray(s.models)) return [];
       // 以前额外请求参数存在服务上：分给它下面没有自己那份的模型
       const { OPENAI_COMPAT_EXTRA_BODY: extraBody, ...env } = strings(s.env);
@@ -63,7 +129,7 @@ export function parseSavedServices(text: string): SavedService[] {
       const label = typeof s.name === "string" && s.name.trim() ? { name: s.name.trim() } : {};
       const current = typeof s.current === "string" && s.current ? { current: s.current } : {};
       const key = typeof s.key === "string" && s.key ? { key: s.key } : {};
-      return models.length ? [{ ...label, ...current, env, ...key, models }] : [];
+      return models.length ? [{ id: typeof s.id === "string" ? s.id : "", ...label, ...current, env, ...key, models }] : [];
     });
   } catch {
     return [];
@@ -99,12 +165,14 @@ export class SavedStore {
   readonly file: string;
   readonly #secrets: Secrets;
   readonly #onKeys: (() => void) | undefined;
-  /** 读到过的密钥：名字 → 值。改密钥时总是换新的名字，所以不会过时 */
+  /** 读到过的密钥：名字 → 值。换了密钥名字不变，所以 models.json 变了就要重读（改密钥的一定也改写 models.json） */
   readonly #keys = new Map<string, string>();
-  #seen: { mtime: number; services: SavedService[]; missing: boolean } | undefined;
+  /** #keys 每变一次加一 */
+  #version = 0;
+  #seen: { mtime: number; version: number; services: SavedService[] } | undefined;
   #loading: Promise<void> | undefined;
 
-  /** onKeys：now() 当时还缺的密钥后来读到了 */
+  /** onKeys：now() 当时还缺的、或者过时了的密钥后来读到了 */
   constructor(file: string, secrets: Secrets, onKeys?: () => void) {
     this.file = file;
     this.#secrets = secrets;
@@ -119,18 +187,19 @@ export class SavedStore {
   }
 
   /**
-   * 同 read，同步的：按文件的修改时间缓存（别的进程、手改文件也看得到）。别的进程刚加的服务，密钥要等一下才读到（见 ready）
+   * 同 read，同步的：按文件的修改时间缓存（别的进程、手改文件也看得到）。别的进程刚加的服务、刚换的密钥，要等一下才读到（见 ready）
    */
   now(): SavedService[] {
     let mtime: number;
     try {
       mtime = statSync(this.file).mtimeMs;
-      if (this.#seen?.mtime !== mtime) {
+      if (this.#seen?.mtime !== mtime || this.#seen.version !== this.#version) {
+        const changed = this.#seen?.mtime !== mtime;
         const services = parseSavedServices(readFileSync(this.file, "utf8"));
+        const keyed = services.some((s) => s.key);
         for (const s of services) if (s.key) fillKey(s, this.#keys.get(s.key));
-        const missing = services.some((s) => s.key);
-        this.#seen = { mtime, services, missing };
-        if (missing) this.#load();
+        this.#seen = { mtime, version: this.#version, services };
+        if (changed && keyed) this.#load();
       }
     } catch {
       return [];
@@ -138,96 +207,96 @@ export class SavedStore {
     return this.#seen!.services;
   }
 
-  /** now() 缺的密钥读完（发请求之前等一下） */
+  /** now() 的密钥读完（发请求之前等一下） */
   async ready(): Promise<void> {
     this.now();
     await this.#loading;
   }
 
   #load(): void {
-    const known = this.#keys.size;
-    this.#loading ??= this.read().then(() => {
-      this.#loading = undefined;
-      if (this.#keys.size === known) return;
-      this.#seen = undefined;
-      this.#onKeys?.();
+    // 正在读的可能是文件变之前的密钥：排在它后面再读一次
+    const mine: Promise<void> = (this.#loading ?? Promise.resolve()).then(async () => {
+      const before = this.#version;
+      await this.read();
+      if (this.#loading === mine) this.#loading = undefined;
+      if (this.#version !== before) this.#onKeys?.();
     });
+    this.#loading = mine;
   }
 
   async #key(name: string): Promise<string | undefined> {
     const value = await this.#secrets.get(name);
-    if (value) this.#keys.set(name, value);
+    if (this.#keys.get(name) !== value) {
+      if (value) this.#keys.set(name, value);
+      else this.#keys.delete(name);
+      this.#version++;
+    }
     return value;
   }
 
-  /** 把手写在 models.json 里的密钥搬进 ctx.secrets；没有时不碰文件 */
+  /** 把 models.json 改成现在的写法：补上 ID，手写在里面的密钥搬进 ctx.secrets，密钥名按 ID 来；已经是时不碰文件 */
   async moveKeys(): Promise<void> {
-    const services = parseSavedServices((await readText(this.file)) ?? "");
-    if (services.some((s) => s.env[keyVar(s) ?? ""])) await this.update(() => {});
+    if (!parse((await readText(this.file)) ?? "").tidy) await this.update(() => {});
   }
 
   /**
    * 在锁里读出保存过的服务交给 fn，fn 直接改这个数组，改了就写回；返回 fn 的返回值，fn 抛错时不写。
    * models.json 或密钥读不了、不是这个格式时抛出、不动文件：当成空的写回去，用户保存过的服务和密钥就全没了。
+   * ID 不对或重复时也抛出：密钥的名字从它来，重复了会互相盖掉。
    * 先存新的密钥，再写 models.json，最后删没人用的密钥：中途退出时不会有服务找不到密钥
    */
   update<T>(fn: (services: SavedService[]) => T): Promise<T> {
     return locked(`${this.file}.lock`, async () => {
       const text = await readText(this.file);
       if (text !== undefined && !isSavedServices(text)) throw new Error(`${this.file} is not a valid model list; fix it, or delete it to start over`);
-      const services = text === undefined ? [] : parseSavedServices(text);
-      // 密钥 → 它现在的名字
-      const names = new Map<string, string>();
-      // 手写在 env 里的密钥：没有别的改动也要写回，搬走它
-      const inline = services.some((s) => s.env[keyVar(s) ?? ""]);
+      const { services, tidy } = parse(text ?? "");
+      // 这些服务现在存着的密钥：名字 → 值
+      const held = new Map<string, string>();
       for (const s of services) {
         if (!s.key) continue;
         const value = await this.#key(s.key);
-        if (value) names.set(value, s.key);
+        if (value) held.set(s.key, value);
         fillKey(s, value);
       }
       const before = JSON.stringify(services);
       const out = fn(services);
-      if (!inline && JSON.stringify(services) === before) return out;
+      if ((tidy || text === undefined) && JSON.stringify(services) === before) return out;
+      for (const [i, s] of services.entries()) {
+        const problem = idProblem(s.id, services.slice(0, i).map((x) => x.id));
+        if (problem) throw new Error(problem);
+      }
 
-      const added: string[] = [];
+      /** 改过的密钥原来的值：没存成时放回去 */
+      const undo = new Map<string, string | undefined>();
       const used = new Set<string>();
       try {
         const saved: object[] = [];
-        for (const { name, current, env, key: lost, models } of services) {
-          const k = keyVar({ env, models });
+        for (const { id, name, current, env, key: lost, models } of services) {
+          const k = keyVar({ id, env, models });
           const { [k ?? ""]: value, ...rest } = env;
-          let key = value ? names.get(value) : lost;
-          if (value && !key) {
-            key = newKeyName(env);
-            added.push(key);
+          // 不认识的服务的 key 原样留着；认识的、但密钥丢了的，也指向它该在的名字
+          const key = k ? (value || lost ? keyName(id) : undefined) : lost;
+          if (key) used.add(key);
+          if (key && value && held.get(key) !== value) {
+            undo.set(key, await this.#secrets.get(key));
             await this.#secrets.set(key, value);
             if ((await this.#key(key)) !== value) throw new Error("an API key could not be saved");
-            names.set(value, key);
           }
-          if (key) used.add(key);
-          saved.push({ ...(name ? { name } : {}), ...(current ? { current } : {}), env: rest, ...(key ? { key } : {}), models });
+          saved.push({ id, ...(name ? { name } : {}), ...(current ? { current } : {}), env: rest, ...(key ? { key } : {}), models });
         }
         await writeAtomic(this.file, JSON.stringify({ services: saved }, null, 2) + "\n");
       } catch (e) {
-        for (const key of added) await this.#secrets.set(key, undefined).catch(() => {});
+        for (const [key, value] of undo) {
+          await this.#secrets.set(key, value).catch(() => {});
+          await this.#key(key).catch(() => {});
+        }
         throw e;
       }
       this.#seen = undefined;
-      for (const key of names.values()) if (!used.has(key)) await this.#secrets.set(key, undefined).catch(() => {});
+      for (const key of held.keys()) if (!used.has(key)) await this.#secrets.set(key, undefined).catch(() => {});
       return out;
     });
   }
-}
-
-/** 新密钥的名字：主机名，好认；后面的随机数让每个密钥的名字都不同 */
-function newKeyName(env: Env): string {
-  const i = providerInfo(env);
-  let host = i.kind === "anthropic" ? "api.anthropic.com" : "service";
-  try {
-    if (i.baseURL) host = new URL(i.baseURL).host;
-  } catch {}
-  return `${host}-${randomBytes(4).toString("hex")}`;
 }
 
 /** 一个服务包含的变量（不含模型名） */
@@ -254,9 +323,10 @@ export function currentEnv(services: SavedService[]): Record<string, string> | u
 /**
  * 把 env 里的服务和模型记进 all，都放到最前面，保留它原来的名字和单价。
  * replacing：换了密钥的那个服务原来的 id，它下面的模型归到新的密钥下。
+ * id：新的服务的 ID，不给时按地址取一个；保存过的服务的 ID 不变。
  * use：记成当前的模型；"if-none" 是还没有当前的模型时才记
  */
-export function rememberModel(all: SavedService[], env: Env, { replacing, use }: { replacing?: string; use?: true | "if-none" } = {}): void {
+export function rememberModel(all: SavedService[], env: Env, { replacing, id: newId, use }: { replacing?: string; id?: string; use?: true | "if-none" } = {}): void {
   const id = serviceId(env);
   const model = providerInfo(env).model;
   const kind = providerKind(env);
@@ -272,6 +342,7 @@ export function rememberModel(all: SavedService[], env: Env, { replacing, use }:
   const current = becomes ? model : old.find((s) => s.current)?.current;
   if (becomes) for (const s of all) delete s.current;
   const service: SavedService = {
+    id: old[0]?.id ?? newId ?? suggestId(env, all.map((s) => s.id)),
     ...(name ? { name } : {}),
     ...(current ? { current } : {}),
     env: { ...pick(env, serviceKeys(kind)), JADE_PROVIDER: kind },

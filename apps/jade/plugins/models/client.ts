@@ -63,7 +63,13 @@ const EN = {
   visionTitle: "Can the model see images",
   newProvider: "New model provider",
   close: "Close",
-  name: "Name",
+  id: "ID",
+  idPlaceholder: "required, e.g. deepseek",
+  idHint: (key: string) => `The API key is saved as ${key}`,
+  idRules: "Letters, digits and hyphens",
+  idRequired: "Give the provider an ID, for example deepseek",
+  idInvalid: "The ID can only have letters, digits and single hyphens, for example my-service",
+  name: "Display name",
   namePlaceholder: "optional, e.g. DeepSeek",
   protocol: "Protocol",
   baseURL: "Base URL",
@@ -159,7 +165,13 @@ const ZH: typeof EN = {
   visionTitle: "模型能不能看图",
   newProvider: "新的模型服务商",
   close: "关闭",
-  name: "名称",
+  id: "ID",
+  idPlaceholder: "必填，例如 deepseek",
+  idHint: (key) => `API 密钥存成 ${key}`,
+  idRules: "字母、数字和连字符",
+  idRequired: "请填写服务商的 ID，例如 deepseek",
+  idInvalid: "ID 只能有字母、数字和单个连字符，例如 my-service",
+  name: "显示名称",
   namePlaceholder: "可选，例如 DeepSeek",
   protocol: "协议",
   baseURL: "Base URL",
@@ -864,6 +876,7 @@ function renderServiceEditor(
   cancel: () => void,
   pageCleanups: (() => void)[],
 ): HTMLElement {
+  let id = existing?.id ?? "";
   let name = existing?.name ?? "";
   let kind: ServiceKind = existing?.kind ?? "openai-compat";
   let url = existing?.baseURL ?? "";
@@ -896,8 +909,14 @@ function renderServiceEditor(
 
   const card = h("div", { className: "provider-card" });
 
+  /** 保存时 ID 不对：在改好之前一直说明 */
+  let idChecked = false;
+  const cleanId = () => id.trim().toLowerCase();
+  const validId = () => /^[a-z0-9]+(-[a-z0-9]+)*$/.test(cleanId());
+
   const servicePayload = (): Omit<ModelServiceEdit, "models"> => ({
     ...(existing ? { id: existing.id } : {}),
+    newId: cleanId(),
     ...(name.trim() ? { name: name.trim() } : {}),
     kind,
     ...(url.trim() ? { baseURL: url.trim() } : {}),
@@ -905,6 +924,14 @@ function renderServiceEditor(
   });
 
   const save = async () => {
+    if (!validId()) {
+      // 说明写在 ID 框下面：卡片底部的错误在焦点回到这里时看不见
+      idChecked = true;
+      error = undefined;
+      draw();
+      card.querySelector<HTMLInputElement>(".form-grid input")?.focus();
+      return;
+    }
     busy = "save";
     error = undefined;
     draw();
@@ -1024,7 +1051,26 @@ function renderServiceEditor(
       ),
     );
 
-    // 名称、协议、Base URL、API Key
+    // ID、显示名、协议、Base URL、API Key
+    const idInp = h("input");
+    idInp.value = id;
+    idInp.placeholder = m.idPlaceholder;
+    idInp.spellcheck = false;
+    idInp.required = true;
+    const idHint = h("span", { className: "set-row-hint" });
+    // 原位更新，不重绘，输入时不丢焦点
+    const syncIdHint = () => {
+      const bad = idChecked && !validId();
+      idHint.textContent = validId() ? m.idHint(`${cleanId().toUpperCase().replaceAll("-", "_")}_API_KEY`) : bad ? (cleanId() ? m.idInvalid : m.idRequired) : m.idRules;
+      idHint.style.color = bad ? "var(--error)" : "";
+      idInp.setAttribute("aria-invalid", String(bad));
+    };
+    idInp.addEventListener("input", () => {
+      id = idInp.value;
+      syncIdHint();
+    });
+    syncIdHint();
+
     const nameInp = h("input");
     nameInp.value = name;
     nameInp.placeholder = m.namePlaceholder;
@@ -1091,8 +1137,9 @@ function renderServiceEditor(
       h(
         "div",
         { className: "form-grid" },
+        h("label", { className: "form-field" }, h("span", { className: "form-label", text: m.id }), idInp, idHint),
         h("label", { className: "form-field" }, h("span", { className: "form-label", text: m.name }), nameInp),
-        h("div", { className: "form-field" }, h("span", { className: "form-label", text: m.protocol }), kindSeg),
+        h("div", { className: "form-field wide" }, h("span", { className: "form-label", text: m.protocol }), kindSeg),
         h("label", { className: "form-field wide" }, h("span", { className: "form-label", text: m.baseURL }), urlInp),
         h("div", { className: "form-field wide" }, keyLabel, keyField),
       ),

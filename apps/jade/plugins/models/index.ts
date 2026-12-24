@@ -246,7 +246,7 @@ export default definePlugin({
       if (!hasProvider(env) || !isBuiltinKind(providerKind(env))) return undefined;
       const service = publicId(env);
       const s = savedNow().find((x) => publicId(x.env) === service);
-      return { service, group: groupOf(s ?? { env: env as Record<string, string>, models: [] }), model: providerInfo(env).model };
+      return { service, group: groupOf(s ?? { id: "", env: env as Record<string, string>, models: [] }), model: providerInfo(env).model };
     };
     /** 会话用的模型：在这个进程里换过的，日志里记的，建会话时的默认，都没有时是现在的默认 */
     const refOf = (id: string): ModelRef | undefined => {
