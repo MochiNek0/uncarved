@@ -33,16 +33,21 @@ export function pickLan(all: Interfaces, routed?: string): LanChoice[] {
   return out.sort((a, b) => Number(b.address === routed) - Number(a.address === routed));
 }
 
+/** 查路由最多等这么久：查不出来只是不知道哪个该排在前面 */
+const ROUTE_MS = 1000;
+
 /** 上网走哪个地址：UDP 的 connect 只查路由，不发包（192.0.2.1 是文档专用的地址） */
 function routedAddress(): Promise<string | undefined> {
   return new Promise((done) => {
     const s = createSocket("udp4");
     const finish = (address?: string) => {
+      clearTimeout(timer);
       try {
         s.close();
       } catch {}
       done(address);
     };
+    const timer = setTimeout(finish, ROUTE_MS);
     s.once("error", () => finish());
     s.connect(53, "192.0.2.1", () => finish(s.address().address));
   });

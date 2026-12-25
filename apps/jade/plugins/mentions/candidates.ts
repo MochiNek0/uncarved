@@ -10,11 +10,24 @@ import { display } from "./attach.ts";
 /** 候选（文件加目录）最多这么多，再多也只是拖慢补全 */
 const MAX_CANDIDATES = 20_000;
 
+/** 正在列的目录：列完就去掉，下一次重新列（文件可能已经变了） */
+const listing = new Map<string, Promise<string[]>>();
+
 /**
  * 工作目录里的文件和它们所在的目录，目录以 / 结尾。
- * 5 秒还没列完就先给已经找到的（大仓库第一次列得慢，不该让输入框卡住）
+ * 上一次还没列完时用同一次的结果：大仓库里 git 要跑好几秒，删了 @ 再打、连着打几个 @ 不会叠起几个 git
  */
-export async function mentionCandidates(cwd: string, signal: AbortSignal = AbortSignal.timeout(5000)): Promise<string[]> {
+export function mentionCandidates(cwd: string): Promise<string[]> {
+  let running = listing.get(cwd);
+  if (!running) {
+    running = list(cwd).finally(() => listing.delete(cwd));
+    listing.set(cwd, running);
+  }
+  return running;
+}
+
+/** 不是 git 仓库时，5 秒还没列完就先给已经找到的（目录很大时不该让输入框一直没有候选） */
+async function list(cwd: string, signal: AbortSignal = AbortSignal.timeout(5000)): Promise<string[]> {
   const files: string[] = [];
   const dirs = new Set<string>();
   try {

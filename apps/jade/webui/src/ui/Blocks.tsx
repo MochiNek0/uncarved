@@ -121,7 +121,17 @@ export function Code(props: { path?: string; lang?: string; text: string; startL
 export function Diff(props: { path: string; added: number; removed: number; patch: string; split?: boolean; wrap?: boolean; head?: boolean }) {
   const rows = createMemo(() => parsePatch(props.patch));
   const lang = () => (rows().length <= MAX_DIFF_HIGHLIGHT ? langOf(props.path) : undefined);
-  const src = (r: DiffRow) => <code innerHTML={highlight(r.text, lang())} />;
+  /** 每行高亮过的：并排时上下文两边各画一次、单栏和并排之间切换时，都不重新高亮 */
+  const lit = createMemo(() => {
+    const l = lang();
+    const done = new Map<DiffRow, string>();
+    return (r: DiffRow) => {
+      const html = done.get(r) ?? highlight(r.text, l);
+      done.set(r, html);
+      return html;
+    };
+  });
+  const src = (r: DiffRow) => <code innerHTML={lit()(r)} />;
   return (
     <div class={`b-diff ${props.wrap ? "wrap" : ""}`}>
       <Show when={props.head !== false}>
@@ -165,20 +175,29 @@ function SplitDiff(props: { rows: DiffRow[]; src: (r: DiffRow) => JSX.Element; w
   let bar: HTMLDivElement | undefined;
   /** 最长的一行比一栏宽出多少（px）；0 时不用滚 */
   const [over, setOver] = createSignal(0);
-  const measure = () => {
+  /** 最长的一行多宽。量它要看每一行，不换行时它不随栏宽变：高度没变（只是拖宽窄）就用上次的 */
+  let widest = 0;
+  let height = -1;
+  const measure = (again: boolean) => {
     const cell = props.wrap ? null : table.querySelector<HTMLElement>("td.src.half");
-    if (!cell) return setOver(0);
+    if (!cell) {
+      height = -1;
+      return setOver(0);
+    }
     const s = getComputedStyle(cell);
     const room = cell.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight);
-    let widest = 0;
-    for (const c of table.querySelectorAll<HTMLElement>("td.src.half > code")) widest = Math.max(widest, c.offsetWidth);
+    if (again || table.offsetHeight !== height) {
+      height = table.offsetHeight;
+      widest = 0;
+      for (const c of table.querySelectorAll<HTMLElement>("td.src.half > code")) widest = Math.max(widest, c.offsetWidth);
+    }
     setOver(Math.max(0, Math.ceil(widest - room)));
   };
   const shift = (x: number) => table.style.setProperty("--sx", `${x}px`);
-  createEffect(on([() => props.rows, () => props.wrap], () => requestAnimationFrame(measure)));
+  createEffect(on([() => props.rows, () => props.wrap], () => requestAnimationFrame(() => measure(true))));
   createEffect(() => over() === 0 && shift(0));
   onMount(() => {
-    const ro = new ResizeObserver(measure);
+    const ro = new ResizeObserver(() => measure(false));
     ro.observe(table);
     // 横着的滚轮（触控板左右划、Shift+滚轮）交给下面的滚动条，两栏一起移
     const wheel = (e: WheelEvent) => {

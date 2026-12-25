@@ -5,10 +5,10 @@
 
 import type { RpcHandler } from "@uncarved/jade-api/rpc";
 import { batch, createSignal } from "solid-js";
-import { createStore, produce } from "solid-js/store";
+import { createStore, produce, unwrap } from "solid-js/store";
 import { messages } from "./i18n.ts";
 import { Connection, Lost, type Spawn } from "./jade.ts";
-import { type AskParams, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Text } from "./protocol.ts";
+import { type AskParams, type CardBlock, digest, type FileChange, type InitializeResult, type InputParams, type Item, type Opened, PROTOCOL, type Same, type SelectParams, type SessionSummary, type Text } from "./protocol.ts";
 import { linkPath, panel } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { slots } from "./slots.ts";
@@ -124,6 +124,8 @@ export interface AppOptions {
   storage?: Storage;
   /** 重连不上时问一次：再试也没用（jade --web 重启过，令牌变了）就给出原因，否则 undefined */
   refused?: () => Promise<string | undefined>;
+  /** 现在别重连（手机上的页面在后台：没人看，一直试只是费电）；回到前台时要叫 wake */
+  idle?: () => boolean;
   /** 重连的第一次间隔（默认 1 s，测试用得短） */
   retryMs?: number;
   /**
@@ -413,6 +415,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /** again：断线后重连，界面照旧，不成时抛错（recover 决定怎么办） */
   async function start(ws: string, again = false): Promise<Connection | undefined> {
     const cwd = state.workspaces[ws]!.cwd;
+    const before = state.workspaces[ws]!.info?.hub;
     if (!again)
       update((a) => {
         const w = a.workspaces[ws]!;
@@ -474,8 +477,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       c.close();
       return fail(e);
     }
-    void refreshList();
-    void extras(ws, c, info);
+    // 重连的由 reopen 最后取
+    if (!again) void refreshList();
+    // 接回同一个 jade 进程：命令这些还是原来那份
+    const w = state.workspaces[ws]!;
+    const had = w.commands && (w.completions || !info.services.completions) && (w.keys || !info.services.keys);
+    if (!again || !before || before !== info.hub || !had) void extras(ws, c, info);
     return c;
   }
 
@@ -516,9 +523,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     const base = options.retryMs ?? RETRY_MS;
     try {
       for (let n = 0; mine(); n++) {
-        if (n && !soon)
+        const idle = options.idle?.() === true;
+        if ((n || idle) && !soon)
           await new Promise<void>((r) => {
-            const t = setTimeout(r, Math.min(RETRY_MAX_MS, base * 2 ** (n - 1)));
+            const t = idle ? undefined : setTimeout(r, Math.min(RETRY_MAX_MS, base * 2 ** (n - 1)));
             rouse = () => {
               clearTimeout(t);
               r();
@@ -540,7 +548,13 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
           if (conns.get(ws) === c) return;
         } catch (e) {
           if (!mine()) return;
-          const why = e instanceof Lost ? await options.refused?.().catch(() => undefined) : e instanceof Error ? e.message : String(e);
+          let why: string | undefined;
+          if (!(e instanceof Lost)) why = e instanceof Error ? e.message : String(e);
+          // 一直没连上的不用问：令牌不对时对面马上就拒绝。问的时候被叫醒就不等了，马上再试
+          else if (!e.timedOut && !soon) {
+            const woken = new Promise<undefined>((r) => (rouse = () => r(undefined)));
+            why = await Promise.race([options.refused?.().catch(() => undefined), woken]);
+          }
           if (why && mine()) {
             const c = conns.get(ws);
             conns.delete(ws);
@@ -559,23 +573,21 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /** 重连上了：开着的会话重新打开、取最近的一页，其余的状态 jade --web 补发。又断了时抛 Lost */
   async function reopen(ws: string, c: Connection, closed: string[]) {
     const open = Object.values(state.sessions).filter((s) => s.ws === ws && !s.loading);
-    // 先开会话，再看它们的子 Agent
-    open.sort((a, b) => Number(!!a.watch) - Number(!!b.watch));
-    for (const { id, watch: watched } of open) {
-      if (!state.sessions[id]) continue;
+    const one = async (id: string, watched: boolean) => {
+      if (!state.sessions[id]) return;
       update((a) => void (a.sessions[id] && resetLive(a.sessions[id])));
       let page: { items: Item[]; more: boolean };
       let opened: Opened | undefined;
       try {
-        if (watched) page = await c.request("session/watch", { session: id, limit: PAGE });
+        if (watched) page = await latest(c, "session/watch", id);
         else {
           opened = await c.request<Opened>("session/open", { resume: id });
-          page = await c.request("session/items", { session: id, limit: PAGE });
+          page = await latest(c, "session/items", id);
         }
       } catch (e) {
         if (e instanceof Lost) throw e;
         await replaceLost(ws, c, id, e);
-        continue;
+        return;
       }
       update((a) => {
         const s = a.sessions[id];
@@ -584,6 +596,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         refreshPage(s, page.items, page.more);
       });
       if (opened?.held && state.sessions[id]) void afterRecovery(ws, () => adopt(ws, opened));
+    };
+    // 几个会话一起接，不一个等一个；先开会话，再看它们的子 Agent。都有了结果才往下走：又断了时不留半截的和下一次重连混在一起
+    for (const watched of [false, true]) {
+      const done = await Promise.allSettled(open.filter((s) => !!s.watch === watched).map((s) => one(s.id, watched)));
+      for (const r of done) if (r.status === "rejected") throw r.reason;
     }
     for (const id of closed) {
       await c.request("session/close", { session: id }).catch((e) => {
@@ -592,6 +609,14 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
     // 断着的时候别的设备可能开了新会话、改了标题
     void refreshList();
+  }
+
+  /** 重连后最近的一页：带上手里这些项的摘要，jade 只发变了的，没变的用手里的（protocol.ts 的 digest） */
+  async function latest(c: Connection, method: "session/items" | "session/watch", id: string): Promise<{ items: Item[]; more: boolean }> {
+    const have = new Map(unwrap(state.sessions[id]?.items ?? []).filter((i) => i.kind !== "print").slice(-PAGE).map((i) => [i.id, i]));
+    const known = Object.fromEntries([...have].map(([k, i]) => [k, digest(i)]));
+    const page = await c.request<{ items: (Item | Same)[]; more: boolean }>(method, { session: id, limit: PAGE, ...(have.size ? { known } : {}) });
+    return { items: page.items.map((i) => ("same" in i ? have.get(i.id)! : i)), more: page.more };
   }
 
   /** 重连后打不开的会话：还没说过话的（日志里没有它）换一个新的，写了一半的字带过去；别的关掉，说明原因 */

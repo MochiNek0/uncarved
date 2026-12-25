@@ -79,6 +79,13 @@ const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 /** 每个会话没发出去的字和图片（没开会话时按工作区记）：换会话、输入框换了位置（空会话在中间）都还在 */
 const drafts = new Map<string, { text: string; images: Attachment[]; files: Upload[] }>();
 
+/** 会话删掉了：它的草稿不会再用 */
+export function dropDraft(key: string): void {
+  for (const i of drafts.get(key)?.images ?? []) URL.revokeObjectURL(i.url);
+  drafts.delete(key);
+  saveDraft(key, "");
+}
+
 /** 浏览器里的图片（粘贴的）转成附件 */
 export async function attachmentOf(file: Blob, name: string): Promise<Attachment> {
   const bytes = new Uint8Array(await file.arrayBuffer());
@@ -308,7 +315,10 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     const files = [...(e.clipboardData?.files ?? [])].filter((f) => /^image\/(png|jpeg|gif|webp)$/.test(f.type));
     if (!files.length) return;
     e.preventDefault();
-    void Promise.all(files.map((f, i) => attachmentOf(f, f.name || `pasted-${i + 1}.${f.type.slice(6)}`))).then(addImages);
+    // 和选来的一样先缩小：高分屏的截图原样有十几 MB
+    void Promise.all(files.map(async (f, i) => attachmentOf((await sendableImage(f)) ?? f, f.name || `pasted-${i + 1}.${f.type.slice(6)}`))).then(addImages, (e: unknown) =>
+      props.app.toast(e instanceof Error ? e.message : String(e)),
+    );
   };
   // 拖进窗口：图片当附件，别的文件插入 "@路径"
   if (props.files?.onDrop) {

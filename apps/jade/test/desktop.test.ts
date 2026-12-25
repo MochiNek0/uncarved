@@ -1,6 +1,7 @@
 // jade --desktop 的端到端测试：真的启动 jade，像桌面版的外壳那样经 stdin/stdout 说 JSON-RPC，模型换成按脚本回复的用户层插件（desktop-harness.ts）。
 // 协议见 docs/design/desktop.md。
 
+import { digest } from "../plugins/desktop/protocol.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
@@ -257,6 +258,12 @@ describe("jade --desktop", () => {
     const last = await d.call("session/items", { session: s, limit: 4 });
     expect(last.items.map((i: { kind: string }) => i.kind)).toEqual(["user", "event", "assistant", "turn"]);
     expect(last.more).toBe(true);
+    // 重连：带上已有的项的摘要，一样的不再发整项；不一样的、摘要不对的照发
+    const known = Object.fromEntries(last.items.map((i: { id: string }) => [i.id, digest(i)]));
+    known[last.items[2].id] = digest({ ...last.items[2], text: "older" });
+    const again = await d.call("session/items", { session: s, limit: 4, known });
+    expect(again).toEqual({ items: last.items.map((i: { id: string }, n: number) => (n === 2 ? i : { id: i.id, same: true })), more: true });
+    expect(await d.call("session/items", { session: s, limit: 4, known: "junk" })).toEqual(last);
     const older = await d.call("session/items", { session: s, before: last.items[0].seq, limit: 100 });
     expect(older.more).toBe(false);
     const tool = older.items.find((i: { kind: string }) => i.kind === "tool");

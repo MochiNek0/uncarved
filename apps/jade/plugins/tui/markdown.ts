@@ -29,6 +29,7 @@ export function markdownStream(): MarkdownStream {
   let fence: string | undefined;
   /** 带 | 的一行：下一行是分隔行时它是表头，否则是普通的一行 */
   let candidate: string | undefined;
+  /** rows 是排好行内格式的单元格：流式输出时每来一行都要整张重画，格式只排一次 */
   let table: { align: Align[]; rows: string[][] } | undefined;
 
   const endTable = (): MdLine[] => {
@@ -52,7 +53,7 @@ export function markdownStream(): MarkdownStream {
     }
     if (table) {
       if (line.includes("|") && line.trim()) {
-        table.rows.push(cells(line));
+        table.rows.push(cells(line).map(inline));
         return [];
       }
       return [...endTable(), ...push(line)];
@@ -62,7 +63,7 @@ export function markdownStream(): MarkdownStream {
         const header = cells(candidate);
         const align = cells(line).map((c): Align => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : "left"));
         while (align.length < header.length) align.push("left");
-        table = { align, rows: [header] };
+        table = { align, rows: [header.map((c) => bold(inline(c)))] };
         candidate = undefined;
         return [];
       }
@@ -253,9 +254,23 @@ function cells(line: string): string[] {
   return parts.map((c) => c.trim());
 }
 
+/** rows 现在有的行画成的表格；之后再往 rows 里加的不算 */
 function tableLine(rows: string[][], align: Align[]): MdLine {
-  const shown = rows.map((r, i) => r.map((c) => (i === 0 ? bold(inline(c)) : inline(c))));
-  return { render: (width) => renderTable(shown, align, width) };
+  const shown = [...rows];
+  // 还没结束的表格每一帧都要画（运行中的动画），内容和宽度没变时用上次画好的
+  let last: { width: number; out: string[] } | undefined;
+  return {
+    render(width) {
+      if (last?.width !== width) last = { width, out: renderTable(shown, align, width) };
+      return last.out;
+    },
+  };
+}
+
+/** 单元格折行，首尾的空格不要。放得下、首尾没有空格的（绝大多数）折出来就是它自己，不用经过 wrap-ansi */
+function wrapCell(text: string, width: number): string[] {
+  if (visibleWidth(text) <= width && !/^(?:\x1b\[[\d;]*m)*\s|\s(?:\x1b\[[\d;]*m)*$|[\r\n\t]/.test(text)) return [text];
+  return wrapAnsi(text, width, { hard: true, trim: true }).split("\n");
 }
 
 /**
@@ -271,7 +286,7 @@ function renderTable(rows: string[][], align: Align[], width: number): string[] 
     const [head, ...body] = grid;
     return body.flatMap((r, k) => [
       ...(k ? [""] : []),
-      ...r.flatMap((c, i) => wrapAnsi(`${head![i]}${dim(":")} ${c}`, Math.max(1, width), { hard: true }).split("\n")),
+      ...r.flatMap((c, i) => wrapCell(`${head![i]}${dim(":")} ${c}`, Math.max(1, width))),
     ]);
   }
   // 从最窄的列开始，能放下的列按原宽，放不下的平分剩下的宽度
@@ -294,7 +309,7 @@ function renderTable(rows: string[][], align: Align[], width: number): string[] 
   };
   const border = (l: string, m: string, r: string) => dim(l + widths.map((w) => "─".repeat(w + 2)).join(m) + r);
   const row = (r: string[]) => {
-    const parts = r.map((c, i) => wrapAnsi(c, widths[i]!, { hard: true, trim: true }).split("\n"));
+    const parts = r.map((c, i) => wrapCell(c, widths[i]!));
     const height = Math.max(...parts.map((p) => p.length));
     return Array.from({ length: height }, (_, k) =>
       dim("│ ") + parts.map((p, i) => pad(p[k] ?? "", widths[i]!, align[i] ?? "left")).join(dim(" │ ")) + dim(" │"),

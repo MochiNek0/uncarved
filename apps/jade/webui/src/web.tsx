@@ -107,8 +107,9 @@ const { spawn: wsSpawn, probe } = sockets({
   lost: () => net().lost,
 });
 
+/** at：接下来的第一个字符是这个 shell 输出的第几个 */
 type TermMsg =
-  | { type: "ready"; id?: string; reattached?: boolean }
+  | { type: "ready"; id?: string; reattached?: boolean; at?: number }
   | { type: "replay"; data: string }
   | { type: "data"; data: string }
   | { type: "pong" }
@@ -125,19 +126,35 @@ window.addEventListener("beforeunload", () => {
 const termProbes = new Set<() => void>();
 const TERM_PONG_MS = 5_000;
 
-/** 一个终端：/ws/term 的一条连接，一条 JSON 消息一行；支持携带 id 重连并重放屏幕 */
+/** 终端 → 这一页收到了它的第几个字符：断线后接着同一个屏幕（resume）时只要后面的 */
+const termSeen = new Map<string, number>();
+
+/** 一个终端：/ws/term 的一条连接，输出是二进制帧，其余一条 JSON 消息一行；支持携带 id 重连并重放屏幕 */
 function startWebTerm(
   cwd: string,
   shell: string,
-  size: { cols: number; rows: number; id?: string },
+  size: { cols: number; rows: number; id?: string; resume?: boolean },
   on: { data: (d: string) => void; exit: (code: number | null) => void; ready?: (id: string, reattached: boolean) => void; replay?: (data: string) => void; lost?: () => void },
 ): Promise<TermHandle> {
   return new Promise((resolve, reject) => {
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    const params: Record<string, string> = { cwd, shell, cols: String(size.cols), rows: String(size.rows) };
+    const params: Record<string, string> = { cwd, shell, cols: String(size.cols), rows: String(size.rows), bin: "1" };
     if (size.id) params.id = size.id;
+    const seen = size.id && size.resume ? termSeen.get(size.id) : undefined;
+    if (seen !== undefined) params.after = String(seen);
     const query = new URLSearchParams(params);
     const ws = new WebSocket(`${proto}://${location.host}/ws/term?${query}`, wsProtocols());
+    ws.binaryType = "arraybuffer";
+    // ignoreBOM：开头的 U+FEFF 也算一个字符，数目才和那边对得上
+    const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
+    let id: string | undefined;
+    /** 数着收到了多少；at 没给时（旧的 jade --web）不数，下次整个重放 */
+    const got = (n: number) => {
+      const was = id === undefined ? undefined : termSeen.get(id);
+      if (was !== undefined) termSeen.set(id!, was + n);
+    };
+    /** shell 没了、不要了：不用再记 */
+    const forget = () => void (id !== undefined && termSeen.delete(id));
     let state: "connecting" | "open" | "closed" = "connecting";
     const closeWith = (error: string) => {
       if (state !== "connecting") return;
@@ -179,6 +196,7 @@ function startWebTerm(
       },
       close: () => {
         left = true;
+        forget();
         try {
           if (!unloading && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "close" }));
           ws.close();
@@ -188,6 +206,13 @@ function startWebTerm(
     ws.onmessage = (e) => {
       clearTimeout(pong);
       pong = undefined;
+      if (typeof e.data !== "string") {
+        if (state === "closed") return;
+        const text = utf8.decode(e.data as ArrayBuffer);
+        got(text.length);
+        on.data(text);
+        return;
+      }
       let msg: TermMsg;
       try {
         msg = JSON.parse(String(e.data)) as TermMsg;
@@ -198,21 +223,31 @@ function startWebTerm(
       if (msg.type === "ready") {
         if (state !== "connecting") return;
         state = "open";
-        if (typeof msg.id === "string") on.ready?.(msg.id, msg.reattached === true);
+        if (typeof msg.id === "string") {
+          id = msg.id;
+          if (typeof msg.at === "number") termSeen.set(id, msg.at);
+          else forget();
+          on.ready?.(id, msg.reattached === true);
+        }
         resolve(handle);
       } else if (msg.type === "replay") {
         if (typeof msg.data === "string") {
+          got(msg.data.length);
           if (on.replay) on.replay(msg.data);
           else on.data(msg.data);
         }
       } else if (msg.type === "data") {
-        if (typeof msg.data === "string") on.data(msg.data);
+        if (typeof msg.data === "string") {
+          got(msg.data.length);
+          on.data(msg.data);
+        }
       } else if (msg.type === "exit") {
         if (state !== "open") {
           closeWith(net().termEarly);
           return;
         }
         state = "closed";
+        forget();
         on.exit(typeof msg.code === "number" ? msg.code : null);
       } else if (msg.type === "error") {
         closeWith(msg.message || net().termFailed);
@@ -416,6 +451,8 @@ const app = createApp(wsSpawn, {
     const res = await fetch("/api/info", { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: "{}", signal: AbortSignal.timeout(INFO_MS) });
     return res.status === 401 ? (isRemote ? m().unpaired : m().unauthorized) : undefined;
   },
+  // 手机上切到别的应用、锁屏以后：断了就等回来再连（下面的 check），在后台一直试只是费电。本机的照常，连自己不花什么
+  ...(isRemote ? { idle: () => document.visibilityState !== "visible" } : {}),
   storage,
   client,
   ...(isRemote ? {} : { openFile: (cwd: string, path: string) => api<void>("openFile", { cwd, path }) }),
@@ -523,6 +560,13 @@ const host: Host = inShell
       windowControls: false,
     };
 
+// 这个标签页上次看着的对话（resume.ts）：先取出来，下面的 effect 会改它。启动时给了文件夹也照样：新开的标签页没有它
+const place = inShell || !info.home ? undefined : savedPlace();
+// 起 jade、接回对话不等插件的界面加载：在手机上两件事各要好几个来回
+const booting = info.home ? app.boot(info.folder ?? undefined, info.home) : undefined;
+// boot 里同步地列好了文件夹；上次的对话在哪个工作区就连哪个，不等第一个文件夹的
+const reopening = place && app.state.workspaces[place.ws] ? app.openSession(place.ws, place.session) : undefined;
+
 // 插件的浏览器一半在 Shell 起来之前加载（docs/design/web.md 6.1）：一个插件抛错/超时只跳过它，界面照常
 const { failed: failedClientPlugins } = await loadClientPlugins(clientPlugins);
 
@@ -557,11 +601,10 @@ if (inShell) {
   createRoot(() => createEffect(on(prefs.hideFromCapture, () => void protect().catch(() => {}), { defer: true })));
 }
 
-if (info.home) {
-  // 这个标签页上次看着的对话（resume.ts）：先取出来，下面的 effect 会改它。启动时给了文件夹也照样：新开的标签页没有它
-  const place = inShell ? undefined : savedPlace();
-  void app.boot(info.folder ?? undefined, info.home).finally(() => {
-    if (place && !app.state.current && !app.state.page) void app.openSession(place.ws, place.session);
+if (booting) {
+  void booting.finally(() => {
+    // 工作区只从会话索引来的（不是加过的文件夹）：列表到了才认识它
+    if (place && !reopening && !app.state.current && !app.state.page) void app.openSession(place.ws, place.session);
     if (!inShell) {
       createRoot(() =>
         createEffect(() => {

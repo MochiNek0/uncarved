@@ -4,8 +4,8 @@
 import { describe, expect, test } from "bun:test";
 import type { LogEvent } from "uncarved";
 import type { CardBlock, Renderers, ToolRenderer } from "../plugins/renderers/types.ts";
-import { fitCard, type Item, Items, itemsOf, MAX_CARD_BYTES, replayOf, withThumbs } from "../plugins/desktop/items.ts";
-import { thumbnail } from "../plugins/desktop/thumb.ts";
+import { fitCard, type Item, Items, itemsOf, MAX_CARD_BYTES, replayOf, warmThumbs, withOriginals, withThumbs } from "../plugins/desktop/items.ts";
+import { thumbnail, thumbnailLater } from "../plugins/desktop/thumb.ts";
 import { jpeg, PNG } from "../plugins/desktop/vendor.ts";
 
 const origin = { by: "model", provider: "p", model: "m" } as const;
@@ -136,6 +136,20 @@ describe("thumbnail", () => {
     expect(thumbnail("image/webp", "x".repeat(100_000))).toBeUndefined();
     expect(thumbnail("image/png", "x".repeat(100_000))).toBeUndefined();
   });
+
+  test("a PNG whose header says it is huge is not decoded", () => {
+    const bytes = Buffer.from(picture("png", 40, 20), "base64");
+    bytes.writeUInt32BE(100_000, 16);
+    bytes.writeUInt32BE(100_000, 20);
+    // 小的原样用，没有宽高（没解码）
+    expect(thumbnail("image/png", bytes.toString("base64"))).toEqual({ ref: `data:image/png;base64,${bytes.toString("base64")}` });
+    expect(thumbnail("image/png", Buffer.concat([bytes, Buffer.alloc(100_000)]).toString("base64"))).toBeUndefined();
+  });
+
+  test("thumbnailLater gives the same, also for several at once and ones that cannot be decoded", async () => {
+    const pics = [["image/png", picture("png", 1000, 500)], ["image/jpeg", picture("jpeg", 700, 900)], ["image/webp", "x".repeat(100_000)]] as const;
+    expect(await Promise.all(pics.map(([type, data]) => thumbnailLater(type, data)))).toEqual(pics.map(([type, data]) => thumbnail(type, data)));
+  }, 30_000);
 });
 
 describe("images in tool results", () => {
@@ -186,6 +200,27 @@ describe("images in tool results", () => {
     const again = itemsOf(events.map((e) => ({ origin: { by: "host" }, ...e }) as unknown as LogEvent), { cwd: process.cwd(), renderers, warn: () => {} });
     expect(again.items.find((i) => i.id === tools[1]!.id)).toMatchObject({ card: [{ type: "image", width: 400 }] });
   });
+
+  test("warmThumbs decodes ahead what withThumbs will send, and withOriginals finds the pictures in the log", async () => {
+    const pic = picture("png", 420, 300);
+    const typed = picture("png", 440, 300);
+    const events = [
+      { seq: 5, type: "input.received", data: { kind: "message", content: [{ kind: "text", text: "look", origin: { by: "user" }, trust: "trusted" }, { ...image(typed), origin: { by: "user" } }] } },
+      { seq: 10, type: "model.responded", data: { content: [{ kind: "tool_use", id: "warm1", name: "screenshot", input: {}, origin, trust: "trusted" }] } },
+      { seq: 11, type: "tool.decided", data: { toolUseId: "warm1", decision: "allow", input: {} } },
+      { seq: 12, type: "tool.completed", data: { toolUseId: "warm1", content: [image(pic)] } },
+    ].map((e) => ({ origin: { by: "host" }, at: new Date(0).toISOString(), ...e }) as unknown as LogEvent);
+    const renderers = { forTool: () => ({ plugin: "p", renderer: { result: () => ({ line: "shot", card: [{ type: "code", text: "x" }] }) } }), forEvent: () => undefined } as unknown as Renderers;
+    const { items, details } = itemsOf(events, { cwd: process.cwd(), renderers, warn: () => {} });
+    const [user, tool] = items as Extract<Item, { kind: "tool" }>[];
+    await warmThumbs(items);
+    const start = performance.now();
+    expect(withThumbs(tool!).card![1]).toMatchObject({ type: "image", width: 420 });
+    expect(performance.now() - start).toBeLessThan(5);
+    expect(withOriginals("warm1", withThumbs(details.details("warm1")!), events)!.card).toEqual([{ type: "code", text: "x" }, { type: "image", ref: `data:image/png;base64,${pic}` }]);
+    expect(withOriginals(user!.id, details.details(user!.id)!, events)!.card).toEqual([{ type: "image", ref: `data:image/png;base64,${typed}` }]);
+    expect(withOriginals("other", details.details("warm1")!, events)).toBeUndefined();
+  }, 30_000);
 
   test("an image that cannot be shown small is an omitted image block", () => {
     const { item } = shot([image("x".repeat(100_000), "image/webp")]);

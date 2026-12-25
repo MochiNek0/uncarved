@@ -43,7 +43,8 @@ export class InputHistory {
       await writeFile(this.file, entries.slice(-FILE_LIMIT / 2).map((e) => JSON.stringify(e) + "\n").join("")).catch(() => {});
     }
     const mine = entries.filter((e) => samePath(e.cwd, this.cwd)).map((e) => e.text);
-    return mine.filter((t, i) => mine.lastIndexOf(t) === i).slice(-HISTORY_LIMIT);
+    // Set 按第一次加入的顺序排，所以倒着去重再倒回来，留下的就是每条最后一次的位置
+    return [...new Set(mine.reverse())].slice(0, HISTORY_LIMIT).reverse();
   }
 
   async add(text: string): Promise<void> {

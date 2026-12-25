@@ -4,6 +4,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createServer, type AddressInfo } from "node:net";
 import { fileApi, startWebServer, type WebServer } from "../../plugins/webui/server.ts";
 import { BIN, cleanup, desktop, type Step } from "../../test/desktop-harness.ts";
 import { type AppOptions, createApp } from "../src/app.ts";
@@ -50,13 +51,14 @@ async function web(script: Step[], idleMs?: number) {
   const ws = keyOf(d.cwd);
   /** 一个页面。online = false 时连不上；drop 断掉开着的连接；mute 是一条连接：发出去的都丢了，看上去还开着 */
   const page = (options: AppOptions = {}) => {
-    const net = { online: true, tries: 0, mute: undefined as WebSocket | undefined, sent: [] as string[], open: [] as WebSocket[] };
+    const net = { online: true, stuck: undefined as string | undefined, heard: undefined as ((line: string) => void) | undefined, tries: 0, mute: undefined as WebSocket | undefined, sent: [] as string[], open: [] as WebSocket[] };
     const { spawn, probe } = sockets({
       lost: () => "lost",
       pongMs: 200,
+      staleMs: 100,
       open(cwd) {
         net.tries++;
-        const base = `127.0.0.1:${net.online ? server.port : 1}`;
+        const base = net.stuck ?? `127.0.0.1:${net.online ? server.port : 1}`;
         // 浏览器自己带 Origin；Bun 的要给
         const Socket = WebSocket as unknown as new (url: string, o: object) => WebSocket;
         const s = new Socket(`ws://${base}/ws?cwd=${encodeURIComponent(cwd)}`, { protocols: ["jade", `bearer.${token}`], headers: { Origin: `http://${base}` } });
@@ -65,6 +67,7 @@ async function web(script: Step[], idleMs?: number) {
           net.sent.push(data);
           if (net.mute !== s) send(data);
         };
+        s.addEventListener("message", (e) => net.heard?.(String(e.data)));
         net.open.push(s);
         return s;
       },
@@ -295,4 +298,71 @@ test("a session opened, run and closed on one device is marked the same on the o
   // 恢复旧会话：标题跟着来，列表里没有它也列得出来
   await phone.app.openSession(keyOf(cwd), id);
   await until(() => seen()?.title === "hello", "the resumed session with its title");
+}, 30_000);
+
+test("reconnecting sends again only the items that changed, and the conversation is the same as before", async () => {
+  const { cwd, page } = await web([{ say: "first" }, { say: "second" }]);
+  const p = page();
+  await p.app.addFolder(cwd);
+  await p.app.submit("one");
+  await until(() => texts(p.s().items, "turn") === 1 && !p.s().busy, "the first turn");
+  // 第一次：手里的是通知来的；之后手里的就是日志算出来的
+  for (let i = 0; i < 2; i++) {
+    const { tries } = p.net;
+    p.drop();
+    // 重连可能比看一眼的间隔还快：数连了几次
+    await until(() => p.net.tries > tries && !p.w().lost, "the reconnection");
+  }
+  const before = JSON.stringify(p.s().items);
+  const sent = p.net.sent.length;
+  let got = "";
+  p.net.heard = (line) => (got += line);
+  const { tries } = p.net;
+  p.drop();
+  await until(() => p.net.tries > tries && !p.w().lost, "the reconnection");
+  const asked = p.net.sent.slice(sent).map((l) => JSON.parse(l)).find((m) => m.method === "session/items");
+  expect(Object.keys(asked.params.known).length).toBeGreaterThanOrEqual(3);
+  expect(got).toContain('"same":true');
+  expect(got).not.toContain('"text":"first');
+  expect(JSON.stringify(p.s().items)).toBe(before);
+}, 30_000);
+
+test("in the background it waits instead of trying, and starts at once when it is back", async () => {
+  const { cwd, page } = await web([]);
+  let hidden = false;
+  const p = page({ idle: () => hidden });
+  await p.app.addFolder(cwd);
+  hidden = true;
+  const { tries } = p.net;
+  p.drop();
+  await until(() => p.w().lost, "the lost connection");
+  await sleep(400);
+  expect(p.net.tries).toBe(tries);
+  hidden = false;
+  p.app.wake();
+  await until(() => !p.w().lost, "the reconnection", 5_000);
+}, 30_000);
+
+test("an attempt that hangs is given up when the page is back, without asking whether the token is still good", async () => {
+  const { cwd, page } = await web([]);
+  let asked = 0;
+  const p = page({ refused: async () => void asked++ });
+  await p.app.addFolder(cwd);
+  // 收下连接、什么也不回
+  const hole = createServer(() => {});
+  await new Promise<void>((r) => hole.listen(0, "127.0.0.1", r));
+  try {
+    p.net.stuck = `127.0.0.1:${(hole.address() as AddressInfo).port}`;
+    const { tries } = p.net;
+    p.drop();
+    await until(() => p.net.tries > tries, "the hanging attempt");
+    await sleep(200);
+    p.net.stuck = undefined;
+    p.app.wake();
+    p.probe();
+    await until(() => !p.w().lost, "the reconnection", 5_000);
+    expect(asked).toBe(0);
+  } finally {
+    hole.close();
+  }
 }, 30_000);

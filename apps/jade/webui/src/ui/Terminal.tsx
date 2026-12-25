@@ -21,6 +21,9 @@ const m = messages(
 const RETRY_MS = [300, 1000, 2000, 5000, 10_000];
 const RETRIES = 12;
 
+/** 大小停下来这么久再量：手机的键盘弹出来、收起来时一路都在变，每变一下 shell 都要重画 */
+const RESIZE_MS = 80;
+
 /** 照着窗口现在的主题取颜色 */
 function theme(): ITheme {
   const css = getComputedStyle(document.documentElement);
@@ -36,8 +39,10 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
     fontSize: 13,
     // xterm 6 用 canvas 量字高，取整后比 Cascadia Code 真正的上下沿矮零点几像素，g、j、y 的尾巴正好贴底，行一裁就缺一截：留一点行距
     lineHeight: 1.1,
-    cursorBlink: true,
-    scrollback: 5000,
+    // 藏着的不闪（下面跟着 shown 变）
+    cursorBlink: props.shown,
+    // 手机内存小，键盘弹出来时每行都要重新折
+    scrollback: touch() ? 1500 : 5000,
     theme: theme(),
   });
   const fit = new FitAddon();
@@ -82,9 +87,16 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
   onMount(() => {
     term.open(box);
     refit();
-    const ro = new ResizeObserver(refit);
+    let resizing: ReturnType<typeof setTimeout> | undefined;
+    const ro = new ResizeObserver(() => {
+      clearTimeout(resizing);
+      resizing = setTimeout(refit, RESIZE_MS);
+    });
     ro.observe(box);
-    onCleanup(() => ro.disconnect());
+    onCleanup(() => {
+      clearTimeout(resizing);
+      ro.disconnect();
+    });
     term.onData((d) => {
       if (exited) {
         if (d === "\r") start();
@@ -131,6 +143,8 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
     term.write(`${text}\r\n\x1b[2m${m().restart}\x1b[0m\r\n`);
   };
   let termId: string | undefined;
+  /** 断线了：盖在终端上说，不写进屏幕——接上后只补错过的输出，写进去的字会把 vim 这类全屏程序的画面弄乱 */
+  const [offline, setOffline] = createSignal(false);
   let retry: { timer: ReturnType<typeof setTimeout>; go: () => void } | undefined;
   /** 过一会儿带着原来的 id 再接。看不见时不试：手机在后台时网络本来就不通，回来时马上接 */
   function again(tries: number) {
@@ -153,21 +167,24 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
   /** 起 shell：第一次（可携带 termId 重连恢复屏幕）和退出后按回车时 */
   function start(reattachId?: string, tries = 0) {
     const mine = ++run;
+    // 同一个屏幕接着用：只要断线以后的输出
+    const resume = tries > 0 && reattachId !== undefined;
     if (exited) term.write("\r\n");
     exited = false;
     props.onExit(false);
     props.host
-      .startTerm(props.cwd, props.shell, { cols: term.cols, rows: term.rows, ...(reattachId ? { id: reattachId } : {}) }, {
+      .startTerm(props.cwd, props.shell, { cols: term.cols, rows: term.rows, ...(reattachId ? { id: reattachId, resume } : {}) }, {
         ready: (id, reattached) => {
           if (mine !== run) return;
           termId = id;
+          setOffline(false);
           if (tries && !reattached) term.write(`\r\n\x1b[2m${m().fresh}\x1b[0m\r\n`);
           props.onTermId?.(id);
         },
         lost: () => {
           if (mine !== run || gone) return;
           handle = undefined;
-          term.write(`\r\n\x1b[2m${m().lost}\x1b[0m`);
+          setOffline(true);
           again(1);
         },
         replay: (d) => {
@@ -188,6 +205,7 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
       .catch((e: unknown) => {
         if (mine !== run || gone) return;
         if (tries && tries < RETRIES) return again(tries + 1);
+        setOffline(false);
         ended(`\x1b[31m${m().failed(e instanceof Error ? e.message : String(e))}\x1b[0m`);
       });
   }
@@ -197,6 +215,7 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
     on(
       () => props.shown,
       (shown) => {
+        term.options.cursorBlink = shown;
         if (shown)
           requestAnimationFrame(() => {
             // 这一帧之前 tab 关了：xterm 已经 dispose
@@ -226,8 +245,13 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
   // 留白在外层：FitAddon 按 xterm 父元素的宽高算行列，父元素带 padding 时（border-box）会多算，右边和最下面一行被裁掉。
   // class 不叫 terminal：xterm 给它自己的根元素加的就是 "terminal xterm"，同名的样式会再套一遍到 xterm 上
   return (
-    <div class="panel-term">
+    <div class="panel-term" style={{ position: "relative" }}>
       <div class="panel-term-screen" ref={box} />
+      <Show when={offline()}>
+        <div role="status" style={{ position: "absolute", top: "8px", right: "16px", "z-index": 1, padding: "2px 8px", "border-radius": "var(--radius-sm)", background: "var(--bg-hover)", color: "var(--fg)", "font-size": "var(--text-sm)" }}>
+          {m().lost}
+        </div>
+      </Show>
       <Show when={touch()}>
         <div class="panel-term-keys">
           <For each={KEYS}>

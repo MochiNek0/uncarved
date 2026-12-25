@@ -20,15 +20,18 @@ export interface Pipe {
 export interface PipeEvents {
   /** jade 的一行输出（不带换行） */
   line(line: string): void;
-  /** jade 退出了；stderr 是它最后几行日志。lost：只是连接断了（或者别的页面重启了它），可以再连；这时 stderr 是给人看的原因 */
-  exit(code: number | null, stderr: string, lost?: boolean): void;
+  /** jade 退出了；stderr 是它最后几行日志。lost：只是连接断了（或者别的页面重启了它），可以再连；这时 stderr 是给人看的原因。"timeout"：一直没连上，对面没有回话 */
+  exit(code: number | null, stderr: string, lost?: boolean | "timeout"): void;
 }
 
 /** 在 cwd 里起一个 jade --desktop */
 export type Spawn = (cwd: string, on: PipeEvents) => Promise<Pipe>;
 
 /** 连接断了，不是 jade 退出：没回来的请求以它拒绝 */
-export class Lost extends Error {}
+export class Lost extends Error {
+  /** 是等久了自己断的，不是对面拒绝 */
+  timedOut = false;
+}
 
 /** stderr 最后一行有字的（以换行结尾、末尾有空行时不取空的那一行）；在途请求的错误里带上它 */
 export function lastLine(stderr: string): string | undefined {
@@ -63,10 +66,10 @@ export class Connection {
       line: (line) => (rpc ? rpc.feed(`${line}\n`) : early.push(line)),
       exit: (code, stderr, lost) => {
         const last = lastLine(stderr);
-        const err = lost ? new Lost(last) : new Error(m().exited(code, last));
+        const err = lost ? Object.assign(new Lost(last), { timedOut: lost === "timeout" }) : new Error(m().exited(code, last));
         if (rpc) rpc.close(err);
         else gone = err;
-        onExit({ code, stderr, ...(lost ? { lost } : {}) });
+        onExit({ code, stderr, ...(lost ? { lost: true } : {}) });
       },
     });
     const p = pipe;

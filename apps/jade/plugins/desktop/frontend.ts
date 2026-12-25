@@ -19,9 +19,9 @@ import type { SessionIndex } from "../sessions/types.ts";
 import { sweepUploads, uploadsOf } from "./uploads.ts";
 import type { Undo } from "../undo/types.ts";
 import type { Withdraw } from "../withdraw/types.ts";
-import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, type Replayed, replayOf, withThumbs } from "./items.ts";
+import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, type Replayed, replayOf, warmThumbs, withOriginals, withThumbs } from "./items.ts";
 import type { Children } from "./children.ts";
-import { isMethod, type Method, type Notification } from "./protocol.ts";
+import { digest, isMethod, type Method, type Notification } from "./protocol.ts";
 import type { DesktopUI } from "./ui.ts";
 
 /** 3：协议冻住，模型/模式/用量/更新/方块图/轨迹/diff 审阅全部迁入插件（走 plugin/call 与 plugin/event） */
@@ -43,6 +43,8 @@ export const PLUGIN_FAILED = 1007;
 const DELTA_FLUSH_MS = 30;
 /** session/items 一页最多这么多项 */
 const MAX_PAGE = 500;
+/** 一个会话最多记着这么多次写文件的 diff（Feed.written），最久没用的先丢 */
+const MAX_WRITTEN = 500;
 /** workspaces/list 默认每个目录给这么多个会话 */
 const WORKSPACE_SESSIONS = 30;
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -106,6 +108,8 @@ interface Feed {
   /** 工具调用写文件的 diff 块（withWritten），按 toolUseId；没写文件的是 undefined */
   written?: Map<string, Promise<CardBlock | undefined>>;
 }
+
+type TurnChanges = Promise<{ changes?: FileChange[]; untracked?: true } | undefined>;
 
 interface Replay {
   seq: number;
@@ -233,15 +237,16 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
 
   // ---------- 本轮改动（desktop.md 5.5） ----------
 
-  /** 算过的本轮改动：会话 id:turn 项的 id → 改了的文件，命令改的有没有算进去 */
-  const turnChanges = new Map<string, Promise<{ changes?: FileChange[]; untracked?: true } | undefined>>();
+  /** 算过的本轮改动：会话 → turn 项的 id → 改了的文件，命令改的有没有算进去。会话离开标签页时去掉 */
+  const turnChanges = new Map<string, Map<string, TurnChanges>>();
 
   /** 一轮的改动（items 是认识这一轮的那份对话项）；没有 undo@1 或这一轮没有工具调用时 undefined */
   const changesOf = (s: Session, items: Items, turnId: string) => {
     const calls = items.turnCalls(turnId);
     if (!undo?.changes || !calls?.length) return undefined;
-    const key = `${s.id}:${turnId}`;
-    let found = turnChanges.get(key);
+    // 会话已经不在标签页里了（算到一半关掉的）：算，但不记
+    const known = tabs.has(s.id) ? (turnChanges.get(s.id) ?? new Map<string, TurnChanges>()) : undefined;
+    let found = known?.get(turnId);
     if (!found) {
       found = undo
         .changes(s.id, calls.map((c) => c.toolUseId))
@@ -251,7 +256,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           return { ...(files.length ? { changes: files } : {}), ...(untracked ? { untracked: true as const } : {}) };
         })
         .catch(() => undefined);
-      turnChanges.set(key, found);
+      if (known) turnChanges.set(s.id, known.set(turnId, found));
     }
     return found;
   };
@@ -281,8 +286,9 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           return { type: "diff", path: w.path, added, removed, patch };
         })
         .catch(() => undefined);
-      written.set(toolUseId, block);
-    }
+    } else written.delete(toolUseId);
+    written.set(toolUseId, block);
+    while (written.size > MAX_WRITTEN) written.delete(written.keys().next().value!);
     const b = await block;
     return b ? [...(card ?? []), b] : card;
   };
@@ -428,10 +434,13 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     w.off = live ? live.subscribe((n) => (ready ? notice(w, n) : early.push(n))) : () => {};
     watches.set(id, w);
     try {
-      for (const e of await readLog!(id)) {
+      const events = await readLog!(id);
+      for (const e of events) {
         w.items.event(e);
         w.lastSeq = e.seq;
       }
+      // 第一页（session/watch）也从这一份算，不再读一遍日志
+      if (events.length) w.replay = replayOfLog(events, w.lastSeq, true);
     } catch (e) {
       w.off();
       watches.delete(id);
@@ -443,6 +452,8 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     for (const n of early) if (n.type !== "event" || n.event.seq > w.lastSeq) notice(w, n);
     return w;
   };
+
+  const replayOfLog = (events: LogEvent[], seq: number, child: boolean): Replay => ({ seq, r: replayOf(events, { cwd, renderers, child, warn: () => {} }) });
 
   const unwatch = (id: string) => {
     const w = watches.get(id);
@@ -460,10 +471,30 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     if (feed.replay && feed.replay.seq >= feed.lastSeq) return feed.replay;
     const before = feed.lastSeq;
     const events = await history();
-    const r: Replay = { seq: events.at(-1)?.seq ?? before, r: replayOf(events, { cwd, renderers, child, warn: () => {} }) };
+    const r = replayOfLog(events, events.at(-1)?.seq ?? before, child);
     // 读完日志、回到这里之前又到了事件：它们已经过了 notice，没算进来。不记，下次重算
     if (r.seq >= feed.lastSeq) feed.replay = r;
     return r;
+  };
+
+  /**
+   * 一页对话项：pick 从全部的项里挑。页里没解码过的图先在 worker 里解好；等的时候又来了事件，所以解完再挑一次，
+   * 发出去的不比已经发了的通知旧
+   */
+  const pageOf = async (feed: Feed, history: () => Promise<LogEvent[]>, child: boolean, pick: (all: Item[]) => Item[]) => {
+    await warmThumbs(pick((await replayed(feed, history, child)).r.items()));
+    const { r } = await replayed(feed, history, child);
+    const all = r.items();
+    return { items: pick(all).map(withThumbs), all, details: r.details };
+  };
+
+  /**
+   * 外壳重连时带着它已有的项的摘要（known：id → digest）：没变的只回 { id, same: true }。比的是内容，
+   * 不管它的那份是什么时候、从哪个 jade 进程来的，都不会留下旧的
+   */
+  const unsent = (items: Item[], known: unknown): (Item | { id: string; same: true })[] => {
+    const have = obj(known);
+    return items.map((i) => (typeof have[i.id] === "string" && have[i.id] === digest(i) ? { id: i.id, same: true } : i));
   };
 
   /** session/items、item/details 的会话：开着的标签页，或者被 watch 的子会话 */
@@ -503,6 +534,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       flush(t);
       t.off();
       tabs.delete(prev.id);
+      turnChanges.delete(prev.id);
       ui.forget(prev.id);
       t.s = next;
       t.items = newItems(tab);
@@ -554,6 +586,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     flush(tab);
     await tab.input.stop();
     tab.off();
+    turnChanges.delete(id);
     ui.forget(id);
     await tab.s.close();
   };
@@ -745,8 +778,9 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const id = str(p, "session");
         if (tabs.has(id)) throw new RpcFailure(BAD_PARAMS, `${id} is open in a tab; session/watch is for sub-agents`);
         if (!readLog) throw new RpcFailure(NOT_FOUND, "this jade cannot read another session's log");
-        if (!watches.has(id)) {
-          const w = await watch(id);
+        let w = watches.get(id);
+        if (!w) {
+          w = await watch(id);
           // 子会话刚开、日志还没写的时候也能看：之后的事件经订阅来
           if (w.lastSeq < 0 && !children.get(id)) {
             unwatch(id);
@@ -754,8 +788,8 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           }
         }
         const limit = typeof p.limit === "number" && p.limit > 0 ? Math.min(Math.floor(p.limit), MAX_PAGE) : 100;
-        const items = (await replayed(watches.get(id)!, () => readLog(id), true)).r.items();
-        return { items: items.slice(-limit).map(withThumbs), more: items.length > limit };
+        const { items, all } = await pageOf(w, () => readLog(id), true, (x) => x.slice(-limit));
+        return { items: unsent(items, p.known), more: all.length > limit };
       }
       case "session/unwatch": {
         unwatch(str(p, "session"));
@@ -765,15 +799,13 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const src = sourceOf(p);
         const limit = typeof p.limit === "number" && p.limit > 0 ? Math.min(Math.floor(p.limit), MAX_PAGE) : 100;
         const before = typeof p.before === "number" ? p.before : Infinity;
-        const { r } = await replayed(src.feed, src.history, src.child);
-        const items = r.items();
-        const details = r.details;
         // system 项没有 seq，按它那次请求的 seq 算
-        const older = items.filter((i) => ("seq" in i ? i.seq : i.after) < before);
-        const page = older.slice(-limit).map(withThumbs);
+        const older = (x: Item[]) => x.filter((i) => ("seq" in i ? i.seq : i.after) < before);
+        const { items: page, all, details } = await pageOf(src.feed, src.history, src.child, (x) => older(x).slice(-limit));
         // 子会话的改动算在父会话那一轮里，它自己的 turn 项不带
         const s = src.session;
-        return { items: s ? await Promise.all(page.map(async (i) => withWrittenItem(src.feed, s, await withChanges(s, details, i)))) : page, more: older.length > limit };
+        const items = s ? await Promise.all(page.map(async (i) => withWrittenItem(src.feed, s, await withChanges(s, details, i)))) : page;
+        return { items: unsent(items, p.known), more: older(all).length > limit };
       }
       case "item/details": {
         const src = sourceOf(p);
@@ -781,8 +813,11 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         // 丢了（或者是恢复之前的）：从日志重新算
         const live = src.feed.items.details(id);
         let found = live ?? (await replayed(src.feed, src.history, src.child)).r.details.details(id);
-        // 结果里的图片：原图不记着，从日志重新算这一项
-        if (found?.images) found = itemsOf(await src.history(), { cwd, renderers, child: src.child, warn: () => {}, originals: true }).details.details(id) ?? found;
+        // 结果里的图片：原图不记着，从日志里取
+        if (found?.images) {
+          const events = await src.history();
+          found = withOriginals(id, found, events) ?? itemsOf(events, { cwd, renderers, child: src.child, warn: () => {}, originals: true }).details.details(id) ?? found;
+        }
         if (found) found = withThumbs(found);
         // 从日志重新算的完整卡片代替对话项里的，也补上 diff（同 session/items）
         if (!live && found?.card && src.session) found = { ...found, card: await withWritten(src.feed, src.session, id, found.card) };

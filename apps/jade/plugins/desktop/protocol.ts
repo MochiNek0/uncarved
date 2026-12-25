@@ -67,5 +67,23 @@ export type Method = (typeof METHODS)[number];
 export type Notification = (typeof NOTIFICATIONS)[number];
 export type JadeRequest = (typeof JADE_REQUESTS)[number];
 
+/**
+ * session/items、session/watch 的 known 里一项的摘要（53 位）：和这边算出来的一样时只回 { id, same: true }，不再发整项。
+ * 算的是这一项的 JSON。界面不 import 插件，那边照抄了一份（webui/src/protocol.ts，test/protocol.test.ts 比对）
+ */
+export function digest(item: unknown): string {
+  const s = JSON.stringify(item);
+  let a = 0xdeadbeef;
+  let b = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    a = Math.imul(a ^ c, 2654435761);
+    b = Math.imul(b ^ c, 1597334677);
+  }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+}
+
 const methods: ReadonlySet<string> = new Set(METHODS);
 export const isMethod = (m: string): m is Method => methods.has(m);

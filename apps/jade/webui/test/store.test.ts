@@ -40,6 +40,10 @@ describe("items", () => {
     expect(s.items.length).toBe(MAX_ITEMS);
     expect(s.items[0]!.id).toBe("a4");
     expect(s.more).toBe(true);
+    // 丢掉的项取来过的完整内容一起丢掉
+    s.details = { a4: { details: "x" }, a5: { details: "y" } };
+    putItem(s, say(MAX_ITEMS + 4));
+    expect(Object.keys(s.details)).toEqual(["a5"]);
   });
 
   test("past MAX_ITEMS an older page is kept, and items arriving afterwards do not push it out", () => {

@@ -46,6 +46,17 @@ describe("mentionCandidates", () => {
   });
 });
 
+describe("listing twice", () => {
+  test("a listing still running is shared; once it is done the next one sees new files", async () => {
+    const cwd = await dir();
+    await writeFile(path.join(cwd, "a.ts"), "");
+    const [one, two] = await Promise.all([mentionCandidates(cwd), mentionCandidates(cwd)]);
+    expect(two).toBe(one!);
+    await writeFile(path.join(cwd, "b.ts"), "");
+    expect(await mentionCandidates(cwd)).toContain("b.ts");
+  });
+});
+
 describe("paths outside the working directory", () => {
   test("mentionDir gives the directory being typed for ../, ./, ~/, absolute and drive paths", () => {
     expect(mentionDir("../")).toBe("../");

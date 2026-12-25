@@ -254,7 +254,8 @@ export function putItem(s: SessionState, item: Item): void {
   s.items.splice(i, 0, item);
   const cap = s.cap ?? MAX_ITEMS;
   if (s.items.length > cap) {
-    s.items.splice(0, s.items.length - cap);
+    // 取来的完整内容（可能有原图）一起丢掉，再翻回来、点开时重新取
+    for (const old of s.items.splice(0, s.items.length - cap)) delete s.details[old.id];
     s.more = true;
   }
 }
@@ -420,6 +421,8 @@ export function apply(app: AppState, ws: string, method: string, params: unknown
       const key = `${level}:${message}`;
       const now = Date.now();
       if (level !== "error" && now - (app.toasted[key] ?? -Infinity) < REPEAT_MS) return;
+      // 过了时间的不用再记
+      for (const [k, at] of Object.entries(app.toasted)) if (now - at >= REPEAT_MS) delete app.toasted[k];
       app.toasted[key] = now;
       app.toasts.push({ key: ++toastKey, message, level });
       return;

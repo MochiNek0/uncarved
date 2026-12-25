@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { savedDraft, savedPlace, saveDraft, savePlace } from "../src/resume.ts";
+import { flushDrafts, savedDraft, savedPlace, saveDraft, savePlace } from "../src/resume.ts";
 
 const g = globalThis as { sessionStorage?: unknown };
 const before = g.sessionStorage;
@@ -18,18 +18,24 @@ test("the conversation and the unsent text survive a reload, and are forgotten o
   saveDraft("s", "half a sen");
   saveDraft("ws:w", "other");
   expect(savedDraft("s")).toBe("half a sen");
+  // 停下来、切到后台时才写
+  const stored = () => (g.sessionStorage as { getItem(k: string): string | null }).getItem("jade.drafts");
+  expect(stored()).toBeNull();
+  flushDrafts();
+  expect(JSON.parse(stored()!)).toEqual({ s: "half a sen", "ws:w": "other" });
   saveDraft("s", "");
   expect(savedDraft("s")).toBeUndefined();
   expect(savedDraft("ws:w")).toBe("other");
   saveDraft("ws:w", "");
   savePlace(undefined);
+  flushDrafts();
   expect((g.sessionStorage as { length: number }).length).toBe(0);
 });
 
 test("without storage nothing breaks", () => {
   g.sessionStorage = { getItem: () => { throw new Error("denied"); }, setItem: () => { throw new Error("denied"); }, removeItem: () => {} };
   saveDraft("s", "x");
+  flushDrafts();
   savePlace({ ws: "w", session: "s" });
-  expect(savedDraft("s")).toBeUndefined();
   expect(savedPlace()).toBeUndefined();
 });

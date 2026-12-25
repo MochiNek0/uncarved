@@ -8,6 +8,8 @@ const CLOSE_WAIT_MS = 7_000;
 const CONNECT_MS = 10_000;
 /** 问连接还通不通，这么久没有任何回音就当断了 */
 const PONG_MS = 5_000;
+/** 回到前台时，已经连了这么久还没连上的不等了：多半是在后台时发出去的，网络换过 */
+const STALE_MS = 1_500;
 
 export interface SocketOptions {
   open(cwd: string): WebSocket;
@@ -15,9 +17,10 @@ export interface SocketOptions {
   lost(): string;
   connectMs?: number;
   pongMs?: number;
+  staleMs?: number;
 }
 
-/** probe：问一遍开着的连接还通不通。手机从后台回来、换了网络时，断了的连接看上去还开着 */
+/** probe：问一遍开着的连接还通不通，连了一会儿还没连上的断掉（断了的由 app.ts 马上再连）。手机从后台回来、换了网络时，断了的连接看上去还开着 */
 export function sockets(o: SocketOptions): { spawn: Spawn; probe: () => void } {
   const probes = new Set<() => void>();
   const spawn: Spawn = async (cwd, on) => {
@@ -26,7 +29,7 @@ export function sockets(o: SocketOptions): { spawn: Spawn; probe: () => void } {
     const early: string[] = [];
     let exited = false;
     let pong: ReturnType<typeof setTimeout> | undefined;
-    const exit = (code: number | null, stderr: string, lost = false) => {
+    const exit = (code: number | null, stderr: string, lost: boolean | "timeout" = false) => {
       if (exited) return;
       exited = true;
       clearTimeout(slow);
@@ -36,11 +39,13 @@ export function sockets(o: SocketOptions): { spawn: Spawn; probe: () => void } {
     };
     // 断了的连接 close() 之后很久才有 onclose：不等它
     const cut = () => {
-      exit(null, o.lost(), true);
+      exit(null, o.lost(), ws.readyState === WebSocket.CONNECTING ? "timeout" : true);
       ws.close();
     };
+    const began = Date.now();
     const slow = setTimeout(cut, o.connectMs ?? CONNECT_MS);
     const probe = () => {
+      if (ws.readyState === WebSocket.CONNECTING && Date.now() - began >= (o.staleMs ?? STALE_MS)) return cut();
       if (pong || ws.readyState !== WebSocket.OPEN) return;
       ws.send('{"$ping":true}');
       pong = setTimeout(cut, o.pongMs ?? PONG_MS);

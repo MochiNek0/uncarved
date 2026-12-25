@@ -46,3 +46,25 @@ test("when the logs cannot be read nothing is deleted", async () => {
   await expect(sweepUploads(home, new Set([A]))).rejects.toThrow();
   expect(await readdir(path.join(home, "uploads"))).toEqual([A]);
 });
+
+test("a name split across two reads of a big log still counts; files no conversation mentions are looked for once a day", async () => {
+  home = await mkdtemp(path.join(os.tmpdir(), "jade-sweep-"));
+  await mkdir(path.join(home, "sessions"));
+  const old = new Date(Date.now() - 8 * 86_400_000);
+  const add = async (x: string) => {
+    await mkdir(path.join(home, "uploads", x), { recursive: true });
+    await utimes(path.join(home, "uploads", x), old, old);
+  };
+  await add(A);
+  await add(B);
+  // 名字正好跨在 1 MB 的边上
+  await writeFile(path.join(home, "sessions", "big.jsonl"), `${"中".repeat(349_520)}${" ".repeat(6)}${A} and more`);
+  expect([...(await uploadsOf(home, ["big"]))]).toEqual([A]);
+  expect(await sweepUploads(home, new Set())).toEqual([B]);
+  await add(B);
+  await add(C);
+  // 当天不再找没人提到的，删掉的对话提到过的照删
+  expect(await sweepUploads(home, new Set([C]))).toEqual([C]);
+  expect(await sweepUploads(home, new Set(), Date.now() + 86_400_000 + 1000)).toEqual([B]);
+  expect(await readdir(path.join(home, "uploads"))).toEqual([A]);
+});

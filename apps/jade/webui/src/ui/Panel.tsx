@@ -325,6 +325,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
                         host={host()}
                         cwd={cwd(t.ws)}
                         changed={panel.changed(t.ws)}
+                        shown={props.shown && t.ws === ws() && active() === t.id}
                         onOpen={(path, pin) => panel.openFile(t.ws, path, pin)}
                         {...(shells()?.length ? { onTerminal: (dir: string) => openTerm(undefined, dir) } : {})}
                         toast={(msg) => a.toast(msg)}

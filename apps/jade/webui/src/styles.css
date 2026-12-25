@@ -1,5 +1,17 @@
 /* 布局照 deepseek-harness：侧栏、对话一栏居中、卡片；颜色、圆角、输入框和消息参考 assistant-ui（中性的锌灰）。亮色和暗色跟着系统 */
 
+/* 侧栏、右栏的宽度：只写在用它的元素上，不往下传。不然拖宽窄时每动一下，里面（整个窗口）的每个元素都要重算样式 */
+@property --side-w {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 260px;
+}
+@property --panel-w {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 520px;
+}
+
 :root {
   --bg: #ffffff;
   --bg-side: #fafafa;
@@ -369,10 +381,23 @@ code {
   border-radius: 50%;
   background: var(--ok);
 }
-.session.current::before {
+.session.current::before,
+.session.current::after {
   display: none;
 }
 .session.open.busy::before {
+  background: var(--ok);
+}
+/* 点外面的一圈：盖在点上的另一个点，变大、变淡。只动 transform 和 opacity，由合成线程画；动 box-shadow 每帧都要主线程重画 */
+.session.open.busy::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 50%;
   background: var(--ok);
   animation: live-pulse 1.4s ease-in-out infinite;
 }
@@ -385,15 +410,17 @@ code {
 @keyframes live-pulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 55%, transparent);
+    transform: scale(1);
+    opacity: 0.55;
   }
   50% {
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 0%, transparent);
+    transform: scale(2);
+    opacity: 0;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .session.open.busy::before,
-  .badge.busy-dot {
+  .session.open.busy::after,
+  .badge.busy-dot::after {
     animation: none;
   }
 }
@@ -432,6 +459,14 @@ code {
   width: 6px;
   height: 6px;
   margin: 0 4px;
+  border-radius: 50%;
+  background: var(--ok);
+  position: relative;
+}
+.badge.busy-dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
   border-radius: 50%;
   background: var(--ok);
   animation: live-pulse 1.4s ease-in-out infinite;
@@ -886,10 +921,11 @@ header.title .back {
 }
 @keyframes sweep {
   from {
-    left: 0;
+    transform: translateX(0);
   }
+  /* 轨道剩下的 55%，按它自己的宽（45%）算 */
   to {
-    left: 55%;
+    transform: translateX(122.2%);
   }
 }
 /* 等你回答：琥珀色的点，外面一圈往外扩 */
@@ -4512,6 +4548,12 @@ dl.meta dd {
 /* 收着的抽屉移到窗口外，阴影还会在左边缘露出一道 */
 .shell.side-drawer.side-hidden .sidebar {
   box-shadow: none;
+}
+/* 看不见的动画停下 */
+.shell.side-hidden .sidebar *,
+.shell.side-hidden .sidebar *::before,
+.shell.side-hidden .sidebar *::after {
+  animation-play-state: paused;
 }
 .shell.side-drawer .sidebar .resize-handle {
   display: none;

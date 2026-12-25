@@ -74,12 +74,15 @@ export function Menu(props: {
       if (!props.onEscape?.()) close();
     }
   };
-  // pointerdown：iOS 上点在不能点的地方没有 mousedown
-  document.addEventListener("pointerdown", outside);
-  document.addEventListener("keydown", esc, true);
-  onCleanup(() => {
-    document.removeEventListener("pointerdown", outside);
-    document.removeEventListener("keydown", esc, true);
+  // 开着时才听（触屏上侧栏每一行都有一个菜单）。pointerdown：iOS 上点在不能点的地方没有 mousedown
+  createEffect(() => {
+    if (!open()) return;
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", esc, true);
+    onCleanup(() => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", esc, true);
+    });
   });
   return (
     <div class={`menu ${props.class ?? ""}`} ref={box}>

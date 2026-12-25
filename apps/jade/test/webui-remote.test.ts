@@ -387,3 +387,21 @@ test("uploads: names a file system refuses are changed, and a file that is too l
   await expect(saveUpload(d, "big", Readable.from([Buffer.alloc(8), Buffer.alloc(8)]), 10)).rejects.toThrow(UploadTooLarge);
   expect(await readdir(d)).toEqual([]);
 });
+
+test("big /api results are compressed for other devices only, and never the ones with a token", async () => {
+  const big = "line\n".repeat(2000);
+  const { http, token, pair, server } = await serve({ api: { text: () => big, tiny: () => "x", svg: () => ({ bytes: Buffer.from(`<svg>${big}</svg>`), mediaType: "image/svg+xml" }), png: () => ({ bytes: Buffer.alloc(5000), mediaType: "image/png" }) } });
+  const device = await pair();
+  const encoding = async (name: string, remote = true, accept = "gzip") => {
+    const headers = { "Content-Type": "application/json", "Accept-Encoding": accept, ...(remote ? { Host: HOST, Origin: ORIGIN, Authorization: `Bearer ${device}` } : { Host: `127.0.0.1:${server.port}`, Authorization: `Bearer ${token}` }) };
+    const r = await http(`/api/${name}`, "POST", headers, "{}");
+    expect(r.status).toBe(200);
+    return r.headers["content-encoding"];
+  };
+  expect(await encoding("text")).toBe("gzip");
+  expect(await encoding("svg")).toBe("gzip");
+  expect(await encoding("text", true, "br")).toBeUndefined();
+  expect(await encoding("tiny")).toBeUndefined();
+  expect(await encoding("png")).toBeUndefined();
+  expect(await encoding("text", false)).toBeUndefined();
+});

@@ -112,8 +112,8 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 照 dsh 的做法，伪终端在 `jade --web` 的进程里（`apps/jade/plugins/webui/terminal.ts`）：
 
 - node-pty（1.2.0-beta）放在 `apps/jade` 的 `optionalDependencies` 里，按需用 `createRequire` 加载；装不上或原生模块起不来时 `shells` 返回空，界面不显示"新建终端"，别的照常。Windows 上 node-pty 给的是 Buffer，按 utf8 流式解码；Unix 上是字符串。
-- `/api/shells` 列 shell；启动一个终端是 `/ws/term?cwd=<工作区>&shell=<id>&cols=<列>&rows=<行>`，鉴权、Host、Origin 和 `/ws` 一样（子协议 `jade` + `bearer.<令牌>`）。一条 WebSocket 就是一个终端：服务端先说 `{"type":"ready"}` 或 `{"type":"error","message":…}`，之后 `{"type":"data","data":…}` / `{"type":"exit","code":…}` 下行，`{"type":"data","data":…}` / `{"type":"resize","cols":…,"rows":…}` 上行；发送缓冲超过高水位时暂停 node-pty。
-- 连接断了（刷新页面、网络抖动）时服务端保留 PTY 与最近 256 KB 输出环形缓冲（默认宽限 60 s），页面通过 `sessionStorage` 记着终端 `id` 重连 `/ws/term?id=…` 后收到 `reattached: true` 与 `replay` 恢复屏幕；用户主动关掉终端 tab 时先发 `{"type":"close"}` 立即结束对应 shell；`jade --web` 退出时结束全部终端。最多同时 32 个。
+- `/api/shells` 列 shell；启动一个终端是 `/ws/term?cwd=<工作区>&shell=<id>&cols=<列>&rows=<行>`，鉴权、Host、Origin 和 `/ws` 一样（子协议 `jade` + `bearer.<令牌>`）。一条 WebSocket 就是一个终端：服务端先说 `{"type":"ready"}` 或 `{"type":"error","message":…}`，之后 `{"type":"data","data":…}` / `{"type":"exit","code":…}` 下行，`{"type":"data","data":…}` / `{"type":"resize","cols":…,"rows":…}` 上行；发送缓冲超过高水位时暂停 node-pty。网址带 `bin=1` 时输出改用二进制帧（整帧就是 UTF-8），`ready` 里多一个 `at`：接下来的第一个字符是这个 shell 输出的第几个。输出攒 10 ms 或 32 K 个字符发一次，停了一会儿之后的第一块马上发。服务端每 30 s ping 一次，两次没有回应就当断了。
+- 连接断了（刷新页面、网络抖动）时服务端保留 PTY 与最近 256 KB 输出环形缓冲（默认宽限 60 s），页面通过 `sessionStorage` 记着终端 `id` 重连 `/ws/term?id=…` 后收到 `reattached: true` 与 `replay` 恢复屏幕；只是断线、屏幕还在时再带上 `after=<收到了第几个字符>`，还都记着的话只补错过的输出，不重放；用户主动关掉终端 tab 时先发 `{"type":"close"}` 立即结束对应 shell；`jade --web` 退出时结束全部终端。最多同时 32 个。
 - 界面的 `PanelHost.shells` / `startTerm` 在浏览器和桌面版里都走这里（`web.tsx` 的 `/api/shells` 和 `/ws/term`），不再经过 Tauri；壳里的 `term_*` 命令、`panel.rs` 的 portable-pty 已删掉。
 
 ### 4.7 HTML 预览

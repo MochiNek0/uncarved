@@ -116,22 +116,23 @@ fn compute_search_path(fresh: bool) -> OsString {
     merge_paths(login_shell_path(), &own, home.as_deref())
 }
 
-/// 注册表里现在的 PATH（系统的接用户的，%USERPROFILE% 这些已经展开）。没有可用的 API 不引新依赖，问 PowerShell
+/// 注册表里现在的 PATH（系统的接用户的，%USERPROFILE% 这些已经展开）
 #[cfg(windows)]
 fn registry_path() -> Option<OsString> {
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')",
-    ])
-    .stdin(Stdio::null())
-    .stderr(Stdio::null());
-    no_window(&mut cmd);
-    let out = cmd.output().ok().filter(|o| o.status.success())?;
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!path.trim_matches(';').is_empty()).then(|| OsString::from(path))
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let dirs: Vec<PathBuf> = [
+        win::registry_string(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "Path"),
+        win::registry_string(HKEY_CURRENT_USER, "Environment", "Path"),
+    ]
+    .iter()
+    .flatten()
+    .flat_map(std::env::split_paths)
+    .filter(|d| !d.as_os_str().is_empty())
+    .collect();
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
 }
 
 #[cfg(not(windows))]
@@ -444,6 +445,17 @@ async fn jade_install(on_event: Channel<JadeEvent>) -> Result<(), String> {
     Ok(())
 }
 
+/// jade.log 到这么大就换一个新的，旧的留一份（jade.log.old）
+const LOG_MAX: u64 = 5 * 1024 * 1024;
+
+/// 起 jade 之前看一次：不然这个文件只增不减
+fn rotate_log(dir: &Path) {
+    let log = dir.join("jade.log");
+    if fs::metadata(&log).is_ok_and(|m| m.len() > LOG_MAX) {
+        let _ = fs::rename(&log, dir.join("jade.log.old"));
+    }
+}
+
 fn log_file(app: &AppHandle) -> Option<fs::File> {
     let dir = app.path().app_log_dir().ok()?;
     fs::create_dir_all(&dir).ok()?;
@@ -472,6 +484,8 @@ struct Web {
     launcher: Mutex<Option<tauri::Url>>,
     /// 串行化 start_web，防止并发拉起多个 jade --web
     start_lock: Mutex<()>,
+    /// 预先起的那次（prestart）没起来的原因，交给第一次 web_start：不为同一个错再等一遍
+    early_error: Mutex<Option<String>>,
     /// 是我们让它退出的（关窗口、装更新）：退出后不当成出错，也不再跳回启动页；这时也不再起新的
     stopping: AtomicBool,
     /// 加过 capability 的端口：加上的收不回来，同一个端口不再加一份
@@ -517,6 +531,9 @@ const WEB_PERMISSIONS: &[&str] = &[
     "allow-screen-note",
 ];
 
+/// jade --web 的 stdout 还开着时，隔这么久看一次它退出没有
+const EXIT_CHECK: Duration = Duration::from_secs(5);
+
 /// 按 UTF-8 字节上限截断，避免多字节 stderr 经百分号编码撑爆 HTTP 请求头（HTTP 431）
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -533,23 +550,42 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 /// jade --web 自己退出时（不是我们让它退出的）窗口回到启动页，带着 ?exited= 和它 stderr 的最后几行
 #[tauri::command]
 async fn web_start(app: AppHandle, webview: tauri::Webview) -> Result<String, String> {
+    let launcher = webview.url().map_err(|e| e.to_string())?;
+    *app.state::<Web>().launcher.lock().unwrap() = Some(launcher);
     if let Some(r) = app.state::<Web>().running.lock().unwrap().as_ref() {
         return Ok(r.url.clone());
     }
-    let launcher = webview.url().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let web = app.state::<Web>();
         let _guard = web.start_lock.lock().unwrap();
         if let Some(r) = web.running.lock().unwrap().as_ref() {
             return Ok(r.url.clone());
         }
-        start_web(&app, launcher)
+        // 正在预先起的话上面那把锁等的就是它：它没起来，原因就是这次的结果，重试时才真的再起
+        if let Some(why) = web.early_error.lock().unwrap().take() {
+            return Err(why);
+        }
+        start_web(&app)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
+/// 程序一打开就起 jade --web，不等 WebView 准备好、启动页加载完来要（web_start）：两边都要几百毫秒以上，同时进行。
+/// 启动页来要时不管起好了没有，都由 start_lock 和 running 保证只有这一个
+fn prestart(app: &AppHandle) {
+    let web = app.state::<Web>();
+    let _guard = web.start_lock.lock().unwrap();
+    // 启动页反而先来要过了
+    if web.launcher.lock().unwrap().is_some() {
+        return;
+    }
+    if let Err(why) = start_web(app) {
+        *web.early_error.lock().unwrap() = Some(why);
+    }
+}
+
+fn start_web(app: &AppHandle) -> Result<String, String> {
     let (program, args) = jade_command()?;
     // 先看装的 jade 有没有 --web：旧的不认它，起了只会报一句看不懂的错
     if jade_package_dir(&program, &args).is_some_and(|dir| !has_web(&dir)) {
@@ -585,8 +621,10 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
         stop(&procs.map, id);
         return Err("jade desktop is closing".into());
     }
-    *web.launcher.lock().unwrap() = Some(launcher.clone());
 
+    if let Ok(dir) = app.path().app_log_dir() {
+        rotate_log(&dir);
+    }
     // stderr：记进日志，留着最后几行
     let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
     let err_tail = tail.clone();
@@ -614,6 +652,8 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
     let out_tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
     let out_tail_w = out_tail.clone();
     let mut out_log = log_file(app);
+    // stdout 读到头时关掉：退出监听线程靠它醒来
+    let (open_tx, open_rx) = mpsc::channel::<()>();
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::new();
@@ -640,6 +680,7 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
                 }
             }
         }
+        drop(open_tx);
         // 先等 stderr 读完再告诉启动等着的那边：没等到网址时要看 stderr 里说了什么（旧的 jade 把 "unknown option --web" 打在那里）
         let _ = err_thread.join();
         drop(pending);
@@ -695,9 +736,11 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
     }
 
     // 退出：看进程本身。主动停止（关窗口、装更新）不导航；意外退出时回启动页说原因
+    // stdout 关了多半就是退出了，马上看；它起的进程也可能拿着 stdout 不放，所以隔几秒也看一次
     let app = app.clone();
     thread::spawn(move || {
         let map = app.state::<Procs>().map.clone();
+        let mut closed = false;
         let code = loop {
             if let Some(p) = map.lock().unwrap().get_mut(&id) {
                 if let Ok(Some(status)) = p.child.try_wait() {
@@ -706,18 +749,25 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
             } else {
                 break None;
             }
-            thread::sleep(Duration::from_millis(200));
+            if closed {
+                thread::sleep(Duration::from_millis(200));
+            } else {
+                closed = matches!(open_rx.recv_timeout(EXIT_CHECK), Err(mpsc::RecvTimeoutError::Disconnected));
+            }
         };
         map.lock().unwrap().remove(&id);
         let web = app.state::<Web>();
-        {
+        let launcher = {
             // 只收拾自己那个：stop_jades 已经清掉（主动停的），或者已经换成新起的了，就什么都不做
             let mut running = web.running.lock().unwrap();
             if running.as_ref().map(|r| r.id) != Some(id) {
                 return;
             }
             *running = None;
-        }
+            // 现在就取：预先起的还没人来要就退出了时没有启动页可回，它来要时会再起一个，不能过一会儿又把它带到"jade 停了"
+            web.launcher.lock().unwrap().clone()
+        };
+        let Some(launcher) = launcher else { return };
         if web.stopping.load(Ordering::SeqCst) {
             return;
         }
@@ -801,8 +851,9 @@ fn remember_prefs(app: AppHandle, prefs: String) -> Result<(), String> {
     fs::rename(&tmp, dir.join(PREFS_FILE)).map_err(|e| e.to_string())
 }
 
+/// async：不排在主线程上（这时它正忙着建窗口），启动页等着它
 #[tauri::command]
-fn remembered_prefs(app: AppHandle) -> Option<String> {
+async fn remembered_prefs(app: AppHandle) -> Option<String> {
     let s = fs::read_to_string(app.path().app_config_dir().ok()?.join(PREFS_FILE)).ok()?;
     prefs_ok(&s).then_some(s)
 }
@@ -872,11 +923,14 @@ fn kill(child: &mut Child) {
 
 #[cfg(windows)]
 mod win {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY, RRF_RT_REG_SZ};
     use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
 
     /// 进程快照里的一项：进程号、父进程号、程序名（node.exe）
@@ -889,6 +943,27 @@ mod win {
     /// jade 本身跑在的程序：子进程是它们时没有 shim
     fn runtime(name: &str) -> bool {
         ["node.exe", "bun.exe"].iter().any(|n| name.eq_ignore_ascii_case(n))
+    }
+
+    /// 注册表里的一个字符串，REG_EXPAND_SZ 里的 %…% 已经展开；没有、不是字符串时 None
+    pub fn registry_string(root: HKEY, key: &str, name: &str) -> Option<OsString> {
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (key, name) = (wide(key), wide(name));
+        let mut buf = vec![0u16; 4096];
+        // 展开后的长度可能和先问来的不一样：放不下就加倍再读
+        while buf.len() <= 1 << 20 {
+            let mut bytes = (buf.len() * 2) as u32;
+            let code = unsafe { RegGetValueW(root, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut bytes) };
+            match code {
+                ERROR_SUCCESS => {
+                    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    return Some(OsString::from_wide(&buf[..len]));
+                }
+                ERROR_MORE_DATA => buf = vec![0; buf.len() * 2],
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// 要结束的、shim 起的进程：子进程 pid 不是 node、bun 时它直接起的那些（jade 本身，可能还有 conhost）
@@ -1050,10 +1125,6 @@ fn url_key(url: &tauri::Url) -> (String, Option<String>, Option<u16>) {
 }
 
 pub fn run() {
-    // 登录 shell 可能要一两秒：先在后台算好，第一个 jade 起的时候多半已经有了
-    thread::spawn(|| {
-        search_path();
-    });
     let nav_guard = tauri::plugin::Builder::<tauri::Wry, ()>::new("nav-guard")
         .on_navigation(|webview, url| {
             // 放行启动页（tauri://localhost / http://tauri.localhost / 开发时的 localhost:1420）和正在用的 jade --web 的两个端口：
@@ -1118,6 +1189,9 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building the jade desktop app");
+    // 窗口在 run 里才建：先把 jade 起上（要的 PATH 也在里面算，macOS、Linux 上问登录 shell 可能要一两秒）
+    let handle = app.handle().clone();
+    thread::spawn(move || prestart(&handle));
     app.run(|app, event| {
         // 窗口关了：让每个 jade 关好它的会话再退出（会话之后还能恢复）；下载好的更新这时装
         if let RunEvent::Exit = event {
@@ -1316,6 +1390,31 @@ mod tests {
         if let Some(node) = find("node", &fresh) {
             assert!(first_line(&node, &["--version"], &fresh).is_some_and(|v| v.starts_with('v')));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_registry_path_is_read_with_its_variables_expanded() {
+        let started = std::time::Instant::now();
+        let path = registry_path().unwrap();
+        println!("registry PATH read in {:?}", started.elapsed());
+        // 系统的 PATH 里是 %SystemRoot%\system32
+        assert!(find("cmd", &path).is_some());
+        assert_eq!(win::registry_string(windows_sys::Win32::System::Registry::HKEY_CURRENT_USER, "Environment", "surely-no-such-value"), None);
+    }
+
+    #[test]
+    fn a_log_that_grew_too_big_is_put_aside() {
+        let dir = std::env::temp_dir().join(format!("jade-log-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("jade.log");
+        fs::write(&log, "short").unwrap();
+        rotate_log(&dir);
+        assert!(log.is_file());
+        fs::File::create(&log).unwrap().set_len(LOG_MAX + 1).unwrap();
+        rotate_log(&dir);
+        assert!(!log.exists() && dir.join("jade.log.old").is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

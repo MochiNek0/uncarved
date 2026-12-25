@@ -60,7 +60,15 @@ const TERM_ID_RE = /^[a-f0-9]{16,32}$/i;
 const WS_HIGH_WATER = 4 * 1024 * 1024;
 /** 预热的首个工作区子进程在浏览器一直没连上时，这么久后自动释放 */
 const DEFAULT_PREWARM_IDLE_MS = 15_000;
-/** 静态资源 / 插件 client 超过这么大才做 gzip 压缩 */
+/** 终端的输出攒这么久、这么多个字符发一次；停了一会儿之后来的第一块马上发，打字的回显不晚 */
+const TERM_FLUSH_MS = 10;
+const TERM_FLUSH_CHARS = 32 * 1024;
+/** 输出历史里小块并成这么大一块 */
+const RING_CHUNK = 4 * 1024;
+/** 隔这么久 ping 一次终端的页面，连着这么多次没有回应就当断了（同 hub.ts）：手机没了网络时 TCP 自己很久才发现，那时输出一直压着、shell 停住 */
+const TERM_PING_MS = 30_000;
+const TERM_MAX_MISSED = 2;
+/** 静态资源 / 插件 client / 给别的设备的 /api 结果超过这么大才做 gzip 压缩 */
 const MIN_GZIP_BYTES = 1024;
 /** 静态资源内存缓存上限（按真实路径） */
 const MAX_ASSET_CACHE = 128;
@@ -123,6 +131,8 @@ export interface WebServerOptions {
   idleMs?: number;
   /** 终端 WebSocket 断开后保留 PTY 等待重连的时长（毫秒，默认 60s） */
   termDetachMs?: number;
+  /** 测试用：隔多久 ping 一次终端的页面 */
+  termPingMs?: number;
   /**
    * 记着的主题（web.json 里 prefs 的 theme）：给页面时写在 <html data-saved-theme> 上，theme.js 和 prefs.ts 先照它，
    * 不照这个 origin 的 localStorage（换了端口就是空的，别的窗口改过就是旧的），启动画面的底色不会先错再变
@@ -230,6 +240,10 @@ function send(res: ServerResponse, status: number, body: string | Buffer, type =
   res.end(body);
 }
 
+const takesGzip = (req: IncomingMessage) => /\bgzip\b/i.test(String(req.headers["accept-encoding"] ?? ""));
+/** 内容的摘要：ETag、网址里的版本 */
+const hashOf = (b: Buffer) => createHash("sha256").update(b).digest("base64url").slice(0, 16);
+
 class PayloadTooLargeError extends Error {
   constructor() {
     super("request too large");
@@ -256,6 +270,10 @@ interface TerminalSession {
   /** 最近的输出，分块存（满了从头整块丢），重连时拼起来重放：不在每次输出时复制整段历史 */
   ring: string[];
   ringLen: number;
+  /** 从开始到现在一共输出了多少个字符：页面断开后带着它收到了哪，只补后面的 */
+  total: number;
+  /** 接着的页面怎么收：binary 是输出用二进制帧（页面说了它认识）；held 是攒着还没发的，lastSent 是上次发的时间 */
+  out?: { binary: boolean; held: string; lastSent: number; timer?: ReturnType<typeof setTimeout> };
   ws?: WebSocket;
   pauseTimer?: ReturnType<typeof setInterval>;
   detachTimer?: ReturnType<typeof setTimeout>;
@@ -267,8 +285,12 @@ interface TerminalSession {
 
 /** 记下终端的一段输出：超过 TERM_HISTORY_CHARS 时从头整块丢（最后一块总留着） */
 function pushRing(session: TerminalSession, data: string): void {
-  session.ring.push(data);
+  // 小块接在上一块后面：一次几个字符的输出多了，从头丢的时候不用一块一块地挪
+  const last = session.ring.length - 1;
+  if (last >= 0 && session.ring[last]!.length + data.length <= RING_CHUNK) session.ring[last] += data;
+  else session.ring.push(data);
   session.ringLen += data.length;
+  session.total += data.length;
   while (session.ring.length > 1 && session.ringLen - session.ring[0]!.length >= TERM_HISTORY_CHARS) session.ringLen -= session.ring.shift()!.length;
 }
 
@@ -284,8 +306,47 @@ function ringText(session: TerminalSession): string {
   return text;
 }
 
+/** 页面收到了第 after 个字符：之后的输出。不在历史里了（或者对不上）时 undefined，要整个重放 */
+function ringAfter(session: TerminalSession, after: number | undefined): string | undefined {
+  if (after === undefined || after > session.total || session.total - after > Math.min(session.ringLen, TERM_HISTORY_CHARS)) return undefined;
+  return after === session.total ? "" : session.ring.join("").slice(after - session.total);
+}
+
+/** 发终端的输出：攒一会儿的合成一条（flush 是马上全发出去） */
+function sendTerm(session: TerminalSession, data: string, flush = false): void {
+  const { ws, out } = session;
+  if (!ws || !out || ws.readyState !== ws.OPEN) return;
+  out.held += data;
+  if (!flush && out.held.length < TERM_FLUSH_CHARS && Date.now() - out.lastSent < TERM_FLUSH_MS) {
+    out.timer ??= setTimeout(() => sendTerm(session, "", true), TERM_FLUSH_MS);
+    return;
+  }
+  clearTimeout(out.timer);
+  out.timer = undefined;
+  let text = out.held;
+  out.held = "";
+  // 一个字（代理对）只到了前一半：留着和后一半一起发，单独的一半编不成 UTF-8
+  const c = text.charCodeAt(text.length - 1);
+  if (!session.exited && c >= 0xd800 && c <= 0xdbff) {
+    out.held = text.slice(-1);
+    text = text.slice(0, -1);
+  }
+  if (!text) return;
+  out.lastSent = Date.now();
+  // 二进制帧整个是输出的 UTF-8：写成 JSON 时每个 ESC 是六个字节
+  if (out.binary) ws.send(Buffer.from(text, "utf8"));
+  else ws.send(JSON.stringify({ type: "data", data: text }));
+}
+
+/** 页面怎么接终端：after 是它的屏幕上已经有到第几个字符的输出（从网址来） */
+interface TermClient {
+  binary: boolean;
+  after?: number;
+  pingMs: number;
+}
+
 /** 将一条 WebSocket 绑定到某个终端会话（新建或重连）：支持输出环形缓冲重放与刷新重连 */
-function attachTermSocket(session: TerminalSession, ws: WebSocket, reattached: boolean, detachMs: number): void {
+function attachTermSocket(session: TerminalSession, ws: WebSocket, reattached: boolean, detachMs: number, client: TermClient): void {
   if (session.detachTimer) {
     clearTimeout(session.detachTimer);
     session.detachTimer = undefined;
@@ -303,12 +364,18 @@ function attachTermSocket(session: TerminalSession, ws: WebSocket, reattached: b
     session.handle.resume();
   }
   session.ws = ws;
+  clearTimeout(session.out?.timer);
+  session.out = { binary: client.binary, held: "", lastSent: 0 };
   const send = (message: object) => {
     if (!session.destroyed && session.ws === ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
   };
-  send({ type: "ready", id: session.id, reattached });
-  // 重连：重放最近的输出。新开的终端在挂上之前（openTerminal 里同步）就有的输出照常当 data 发
-  if (session.ringLen > 0) send(reattached ? { type: "replay", data: ringText(session) } : { type: "data", data: ringText(session) });
+  // 重连：页面的屏幕还在、错过的都还记着时只补后面的，否则重放最近的输出。
+  // 新开的终端在挂上之前（openTerminal 里同步）就有的输出照常当 data 发
+  const missed = reattached ? ringAfter(session, client.after) : ringText(session);
+  // at：接下来的第一个字符是第几个，页面从它数起（只给认识它的页面）
+  send({ type: "ready", id: session.id, reattached, ...(client.binary ? { at: session.total - (missed ?? ringText(session)).length } : {}) });
+  if (missed === undefined) send({ type: "replay", data: ringText(session) });
+  else if (missed) sendTerm(session, missed, true);
   if (session.exited) {
     send({ type: "exit", code: session.exitCode });
     session.destroy();
@@ -316,9 +383,24 @@ function attachTermSocket(session: TerminalSession, ws: WebSocket, reattached: b
     return;
   }
 
+  let unanswered = 0;
+  const pinger = setInterval(() => {
+    if (unanswered++ >= TERM_MAX_MISSED) return ws.terminate();
+    try {
+      ws.ping();
+    } catch {}
+  }, client.pingMs);
+  pinger.unref?.();
+  ws.on("pong", () => {
+    unanswered = 0;
+  });
+
   const detach = () => {
+    clearInterval(pinger);
     if (session.ws !== ws) return;
     session.ws = undefined;
+    clearTimeout(session.out?.timer);
+    session.out = undefined;
     if (session.pauseTimer) {
       clearInterval(session.pauseTimer);
       session.pauseTimer = undefined;
@@ -336,6 +418,7 @@ function attachTermSocket(session: TerminalSession, ws: WebSocket, reattached: b
   };
 
   ws.on("message", (raw, binary) => {
+    unanswered = 0;
     if (binary || session.destroyed || session.ws !== ws) return;
     let msg: { type?: unknown; data?: unknown; cols?: unknown; rows?: unknown };
     try {
@@ -368,13 +451,14 @@ function pipeTerm(
   terms: Map<string, TerminalSession>,
   detachMs: number,
   openTermImpl: typeof openTerminal,
+  client: TermClient,
 ): void {
   const cwdKey = normCwd(o.cwd);
   if (o.id) {
     const existing = terms.get(o.id);
     if (existing && !existing.destroyed && existing.cwdKey === cwdKey) {
       existing.handle.resize(o.cols, o.rows);
-      attachTermSocket(existing, ws, true, detachMs);
+      attachTermSocket(existing, ws, true, detachMs, client);
       return;
     }
   }
@@ -386,6 +470,7 @@ function pipeTerm(
     handle: undefined as unknown as TerminalHandle,
     ring: [],
     ringLen: 0,
+    total: 0,
     exited: false,
     exitCode: null,
     destroyed: false,
@@ -400,6 +485,7 @@ function pipeTerm(
         clearTimeout(session.detachTimer);
         session.detachTimer = undefined;
       }
+      clearTimeout(session.out?.timer);
       terms.delete(id);
       session.handle?.close();
     },
@@ -410,7 +496,7 @@ function pipeTerm(
       pushRing(session, data);
       const cur = session.ws;
       if (cur && cur.readyState === cur.OPEN) {
-        cur.send(JSON.stringify({ type: "data", data }));
+        sendTerm(session, data);
         if (!session.pauseTimer && cur.bufferedAmount > WS_HIGH_WATER) {
           session.handle.pause();
           session.pauseTimer = setInterval(() => {
@@ -432,6 +518,8 @@ function pipeTerm(
       session.exitCode = code;
       const cur = session.ws;
       if (cur && cur.readyState === cur.OPEN) {
+        // 攒着的先发完
+        sendTerm(session, "", true);
         cur.send(JSON.stringify({ type: "exit", code }));
         session.destroy();
         cur.close();
@@ -446,7 +534,7 @@ function pipeTerm(
   }
   session.handle = opened.term;
   terms.set(id, session);
-  attachTermSocket(session, ws, false, detachMs);
+  attachTermSocket(session, ws, false, detachMs, client);
 }
 
 export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
@@ -638,6 +726,35 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
 
 
   const assetCache = new Map<string, { mtimeMs: number; size: number; etag: string; raw: Buffer; gz?: Buffer }>();
+  /** 写好主题、压缩过的页面（只留最近的一份）：文件和主题没变时不用再做一遍 */
+  let pageCache: { key: string; raw: Buffer; gz: Buffer } | undefined;
+  /**
+   * 给页面：写上记着的主题；theme.js 挡着第一帧，网址带上它的摘要，就能像 assets/ 一样一直缓存，刷新时不用再等一个来回
+   */
+  async function sendPage(req: IncomingMessage, res: ServerResponse, file: string): Promise<void> {
+    const wanted = await o.pageTheme?.().catch(() => undefined);
+    const theme = typeof wanted === "string" && SAVED_THEME_RE.test(wanted) ? wanted : "";
+    const script = path.join(realUiRoot, "theme.js");
+    const [info, js] = await Promise.all([stat(file).catch(() => undefined), stat(script).catch(() => undefined)]);
+    if (!info?.isFile()) return send(res, 404, "not found");
+    const key = [theme, info.mtimeMs, info.size, js?.mtimeMs, js?.size].join(":");
+    if (pageCache?.key !== key) {
+      let html = await readFile(file, "utf8");
+      if (theme) html = html.replace(/<html\b/i, `<html data-saved-theme="${theme}"`);
+      const code = js ? await readFile(script).catch(() => undefined) : undefined;
+      if (code) html = html.replace('src="/theme.js"', `src="/theme.js?v=${hashOf(code)}"`);
+      const raw = Buffer.from(html, "utf8");
+      pageCache = { key, raw, gz: await gzip(raw, { level: 6 }) };
+    }
+    // 页面本身不缓存，jade 更新后马上用新的界面
+    const headers: Record<string, string> = { "Cache-Control": "no-store", Vary: "Accept-Encoding" };
+    const zip = pageCache.raw.length >= MIN_GZIP_BYTES && takesGzip(req);
+    if (zip) headers["Content-Encoding"] = "gzip";
+    const body = zip ? pageCache.gz : pageCache.raw;
+    headers["Content-Length"] = String(body.length);
+    res.writeHead(200, { "Content-Type": MIME[".html"]!, ...headers });
+    res.end(req.method === "HEAD" ? undefined : body);
+  }
   const matchesEtag = (header: string | undefined, etag: string): boolean => {
     if (!header) return false;
     return header
@@ -651,7 +768,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     let cached = assetCache.get(realFile);
     if (!cached || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
       const raw = await readFile(realFile);
-      const etag = `"${createHash("sha256").update(raw).digest("base64url").slice(0, 16)}"`;
+      const etag = `"${hashOf(raw)}"`;
       let gz: Buffer | undefined;
       if (isCompressible(contentType) && raw.length >= MIN_GZIP_BYTES) {
         const compressed = await gzip(raw, { level: 6 });
@@ -674,8 +791,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
         return;
       }
     }
-    const acceptGzip = /\bgzip\b/i.test(String(req.headers["accept-encoding"] ?? ""));
-    const body = acceptGzip && cached.gz ? cached.gz : cached.raw;
+    const body = takesGzip(req) && cached.gz ? cached.gz : cached.raw;
     if (body === cached.gz) headers["Content-Encoding"] = "gzip";
     headers["Content-Length"] = String(body.length);
     res.writeHead(200, headers);
@@ -694,7 +810,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     return sendAsset(req, res, realFile, "text/javascript; charset=utf-8", "private, no-cache");
   }
 
-  async function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
+  async function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string, version: string | null): Promise<void> {
     let decoded: string;
     try {
       decoded = pathname === "/" ? "web.html" : decodeURIComponent(pathname).replace(/^\/+/, "");
@@ -707,21 +823,16 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     if (!realFull || !isWithin(realUiRoot, realFull)) return send(res, 404, "not found");
     const ext = path.extname(realFull).toLowerCase();
     const normRel = path.relative(realUiRoot, realFull).replaceAll("\\", "/");
-    if (normRel === "web.html" && o.pageTheme) {
-      const theme = await o.pageTheme().catch(() => undefined);
-      if (typeof theme === "string" && SAVED_THEME_RE.test(theme)) {
-        const html = await readFile(realFull, "utf8").catch(() => undefined);
-        if (html === undefined) return send(res, 404, "not found");
-        return send(res, 200, html.replace(/<html\b/i, `<html data-saved-theme="${theme}"`), "text/html; charset=utf-8");
-      }
-    }
+    if (normRel === "web.html") return sendPage(req, res, realFull);
+    // 带着摘要来的 theme.js（sendPage 写的网址）：内容对得上才让浏览器一直留着
+    const versioned = normRel === "theme.js" && version !== null && version === (await readFile(realFull).then(hashOf, () => undefined));
     return sendAsset(
       req,
       res,
       realFull,
       MIME[ext] ?? "application/octet-stream",
-      // 带哈希的资源可以缓存；页面本身不缓存，jade 更新后马上用新的界面
-      normRel.startsWith("assets/") ? "private, max-age=31536000, immutable" : "no-store",
+      // 带哈希的资源可以缓存
+      versioned || normRel.startsWith("assets/") ? "private, max-age=31536000, immutable" : "no-store",
     );
   }
 
@@ -776,6 +887,12 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
         if (e instanceof PayloadTooLargeError) return send(res, 413, "request too large", "text/plain; charset=utf-8", { Connection: "close" });
         return send(res, 200, JSON.stringify({ error: e instanceof Error ? e.message : String(e) }), "application/json; charset=utf-8");
       }
+      // 给别的设备的压缩一下（同 WebSocket：本机的没有必要花这个时间）。配对的回复里是令牌，不压
+      const reply = async (body: string | Buffer, type: string, extra?: Record<string, string>) => {
+        if (!caller.remote || pairing || !isCompressible(type) || Buffer.byteLength(body) < MIN_GZIP_BYTES || !takesGzip(req)) return send(res, 200, body, type, extra);
+        const small = await gzip(body);
+        send(res, 200, small, type, { ...extra, "Content-Encoding": "gzip", Vary: "Accept-Encoding" });
+      };
       // 二进制（图片）原样给，避免对 Buffer 再做整块拷贝
       const asBuf = (b: Uint8Array) => (Buffer.isBuffer(b) ? b : Buffer.from(b.buffer, b.byteOffset, b.byteLength));
       // 字节可能是网上来的（/api/remoteImage 的 SVG）：万一被直接当文档打开，也不执行、不加载任何东西
@@ -783,13 +900,13 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       if (result instanceof Uint8Array) return send(res, 200, asBuf(result), "application/octet-stream", inert);
       if (result && typeof result === "object" && "bytes" in result && (result as { bytes: unknown }).bytes instanceof Uint8Array) {
         const r = result as { bytes: Uint8Array; mediaType?: string };
-        return send(res, 200, asBuf(r.bytes), r.mediaType ?? "application/octet-stream", inert);
+        return reply(asBuf(r.bytes), r.mediaType ?? "application/octet-stream", inert);
       }
-      return send(res, 200, JSON.stringify({ result: result ?? null }), "application/json; charset=utf-8");
+      return reply(JSON.stringify({ result: result ?? null }), "application/json; charset=utf-8");
     }
     if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, "GET only");
     if (url.pathname.startsWith("/plugins/")) return servePluginClient(req, res, url.pathname);
-    return serveStatic(req, res, url.pathname);
+    return serveStatic(req, res, url.pathname, url.searchParams.get("v"));
   }
 
   function respond(req: IncomingMessage, res: ServerResponse, viaLan: boolean): void {
@@ -888,7 +1005,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       if (isTerm && caller.remote && !o.remote?.terminal) return reject("403 Forbidden");
       const cwd = url.searchParams.get("cwd");
       if (!cwd || !path.isAbsolute(cwd) || isUnsafeHostPath(cwd)) return reject("400 Bad Request");
-      let term: { shell: string; cols: number; rows: number; id?: string } | undefined;
+      let term: { shell: string; cols: number; rows: number; id?: string; client: TermClient } | undefined;
       if (isTerm) {
         const shellId = url.searchParams.get("shell") ?? "";
         const cols = Number(url.searchParams.get("cols"));
@@ -896,9 +1013,10 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
         const rawId = url.searchParams.get("id") ?? undefined;
         const id = rawId && TERM_ID_RE.test(rawId) ? rawId : undefined;
         if (!shellId || shellId.length > 64 || !Number.isInteger(cols) || !Number.isInteger(rows) || cols < 1 || rows < 1) return reject("400 Bad Request");
+        const after = Number(url.searchParams.get("after") ?? Number.NaN);
         const canReattach = Boolean(id && terms.get(id)?.cwdKey === normCwd(cwd));
         if (!canReattach && terms.size >= MAX_TERMINALS) return reject("503 Service Unavailable");
-        term = { shell: shellId, cols, rows, ...(id ? { id } : {}) };
+        term = { shell: shellId, cols, rows, ...(id ? { id } : {}), client: { binary: url.searchParams.get("bin") === "1", ...(Number.isSafeInteger(after) && after >= 0 ? { after } : {}), pingMs: o.termPingMs ?? TERM_PING_MS } };
       } else if (!hubs.has(normCwd(cwd)) && hubs.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
       void stat(cwd).then(
         (s) => {
@@ -924,7 +1042,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
               ws.close(1001, "server closing");
               return;
             }
-            if (term) pipeTerm(ws, { cwd, ...term }, terms, caller.remote ? (o.termDetachMs ?? REMOTE_TERM_DETACH_MS) : termDetachMs, openTermImpl);
+            if (term) pipeTerm(ws, { cwd, ...term }, terms, caller.remote ? (o.termDetachMs ?? REMOTE_TERM_DETACH_MS) : termDetachMs, openTermImpl, term.client);
             else void join(ws, cwd);
           });
         },

@@ -8,7 +8,7 @@ import { createEffect, createMemo, createSignal, For, type JSX, lazy, Match, on,
 import type { App } from "../app.ts";
 import { ago } from "../format.ts";
 import { inlineDialog, type SessionState, shownWorkspaces, type WorkspaceState, type Phase } from "../store.ts";
-import { Composer, type Files } from "./Composer.tsx";
+import { Composer, dropDraft, type Files } from "./Composer.tsx";
 import { Ask } from "./Ask.tsx";
 import { DecideInput, DecideSelect } from "./Decide.tsx";
 import { Dialogs } from "./Dialogs.tsx";
@@ -341,7 +341,7 @@ export function Shell(props: { app: App; host: Host }) {
   }
 
   return (
-    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""} ${props.host.windowControls === false ? "no-controls" : ""} ${drawerMode() ? "side-drawer" : ""} panel-${layout().mode} ${changes.shown() ? "panel-open" : ""} ${switching() ? "panel-switching" : ""}`} style={{ "--side-w": `${prefs.sidebarWidth()}px` }}>
+    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""} ${props.host.windowControls === false ? "no-controls" : ""} ${drawerMode() ? "side-drawer" : ""} panel-${layout().mode} ${changes.shown() ? "panel-open" : ""} ${switching() ? "panel-switching" : ""}`}>
       <Sidebar app={a} choose={choose} side={side} openSettings={() => {
         setDrawer(false);
         a.openSettings();
@@ -765,7 +765,7 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
     window.addEventListener("pointerup", up);
   };
   return (
-    <aside class="sidebar" aria-hidden={!props.side.shown()}>
+    <aside class="sidebar" style={{ "--side-w": `${prefs.sidebarWidth()}px` }} aria-hidden={!props.side.shown()}>
       {/* 最上面一行和右边的窗口按钮同高：拖动窗口用，有桌面版更新时放更新的入口 */}
       <div class="side-top" data-tauri-drag-region>
         <Show when={props.updates}>{(u) => <UpdateIndicator updates={u()} onDetails={() => props.app.openSettings("about")} />}</Show>
@@ -875,6 +875,8 @@ function RenameInput(props: { initial: string; placeholder: string; onDone: (val
     props.onDone(value);
   };
   onMount(() => {
+    // 只在出现时填：列表换新时 initial 会再算一次，不能盖掉正在打的字
+    el.value = props.initial;
     el.focus();
     el.select();
   });
@@ -882,7 +884,6 @@ function RenameInput(props: { initial: string; placeholder: string; onDone: (val
     <input
       ref={el}
       class="session-rename"
-      value={props.initial}
       placeholder={props.placeholder}
       title={m().renameHint}
       maxLength={200}
@@ -928,6 +929,9 @@ function Workspace(props: { app: App; ws: string }) {
     const others = unlisted().map((x) => ({ ...x, at: undefined, titledBy: undefined }));
     return [...fresh, ...others, ...w().sessions.map((x) => ({ id: x.id, title: x.title, at: x.at, titledBy: x.titledBy }))];
   });
+  type Row = ReturnType<typeof rows>[number];
+  const rowIds = createMemo(() => rows().map((r) => r.id));
+  const byId = createMemo(() => new Map(rows().map((r) => [r.id, r])));
   /** 有哪个起着的 jade 能改名（会话索引是全局的，用哪个都行） */
   const canRename = () => Object.values(st.workspaces).some((x) => x.info?.services.rename);
   /** 正看着的会话：子 Agent 的对话算在打开它的会话上 */
@@ -980,38 +984,46 @@ function Workspace(props: { app: App; ws: string }) {
       </div>
       <Show when={open()}>
         <div class="sessions">
-          <For each={rows()}>
-            {(r) => {
-              const s = () => st.sessions[r.id];
+          {/* 按 id 画：每轮结束侧栏的列表整份换新，行留着（正在改名的输入框也还在） */}
+          <For each={rowIds()}>
+            {(id) => {
+              /** 这一行拿掉的那一刻还可能被读一次：用最后一次的 */
+              const r = createMemo<Row>((was) => byId().get(id) ?? was!);
+              const s = () => st.sessions[id];
               /** 开着时在哪一步：自己开的看自己的，别的设备开的看 jade --web 报告的 */
-              const phase = () => (s() ? phaseOf(s()!) : st.live[r.id]?.phase);
-              const title = () => s()?.title ?? r.title;
+              const phase = () => (s() ? phaseOf(s()!) : st.live[id]?.phase);
+              const title = () => s()?.title ?? r().title;
               // 改名：标题换成输入框，回车或点到别处保存，Esc 取消；用户起过名字时框里是它，否则空着（占位文字是现在的标题）
               const [editing, setEditing] = createSignal(false);
               const rename = () => {
                 if (canRename()) setEditing(true);
               };
+              const remove = () =>
+                void props.app.deleteSession(props.ws, id).then(() => {
+                  // 真的删了（没点取消、没被留下）：没发出去的字和图片也扔掉
+                  if (!st.sessions[id] && !st.workspaces[props.ws]?.sessions.some((x) => x.id === id)) dropDraft(id);
+                });
               return (
                 <div
-                  class={`session ${viewing() === r.id ? "current" : ""} ${phase() ? `open ${phase()}` : ""} ${editing() ? "editing" : ""}`}
+                  class={`session ${viewing() === id ? "current" : ""} ${phase() ? `open ${phase()}` : ""} ${editing() ? "editing" : ""}`}
                   title={editing() ? undefined : phase() ? phaseTitle(phase()!) : undefined}
                   onClick={() => {
-                    if (!editing()) void props.app.openSession(props.ws, r.id);
+                    if (!editing()) void props.app.openSession(props.ws, id);
                   }}
                 >
                   <Show when={editing()} fallback={<span class="session-title" onDblClick={(e) => (e.stopPropagation(), rename())}>{title()}</span>}>
                     <RenameInput
-                      initial={r.titledBy === "user" ? title() : ""}
+                      initial={r().titledBy === "user" ? title() : ""}
                       placeholder={title()}
                       onDone={(value) => {
                         setEditing(false);
-                        if (value !== undefined && value.trim() !== (r.titledBy === "user" ? title() : "")) void props.app.renameSession(props.ws, r.id, value);
+                        if (value !== undefined && value.trim() !== (r().titledBy === "user" ? title() : "")) void props.app.renameSession(props.ws, id, value);
                       }}
                     />
                   </Show>
                   <Show when={!editing()}>
                   <Show when={phase() !== "attention" && phase() !== "busy"}>
-                    <span class="when t-dim">{ago(r.at)}</span>
+                    <span class="when t-dim">{ago(r().at)}</span>
                   </Show>
                   {/* 在跑：左边的点在闪，不再加转圈 */}
                   <Marks attention={phase() === "attention"} />
@@ -1036,9 +1048,9 @@ function Workspace(props: { app: App; ws: string }) {
                             return (
                               <div class="menu-list">
                                 <Show when={canRename()}>{item(<I.pencil size={14} />, m().rename, rename)}</Show>
-                                {item(<I.id size={14} />, m().copyIdShort, () => void navigator.clipboard?.writeText(r.id).then(() => props.app.toast(m().idCopied, "info")).catch(() => {}))}
-                                <Show when={s()}>{item(<I.close size={14} />, m().closeSession, () => void props.app.closeSession(r.id))}</Show>
-                                {item(<I.remove size={14} />, m().deleteSession, () => void props.app.deleteSession(props.ws, r.id))}
+                                {item(<I.id size={14} />, m().copyIdShort, () => void navigator.clipboard?.writeText(id).then(() => props.app.toast(m().idCopied, "info")).catch(() => {}))}
+                                <Show when={s()}>{item(<I.close size={14} />, m().closeSession, () => void props.app.closeSession(id))}</Show>
+                                {item(<I.remove size={14} />, m().deleteSession, remove)}
                               </div>
                             );
                           }}
@@ -1058,13 +1070,13 @@ function Workspace(props: { app: App; ws: string }) {
                       <I.pencil />
                     </button>
                   </Show>
-                  <CopyId id={r.id} />
+                  <CopyId id={id} />
                   <button
                     class="icon-button"
                     title={m().deleteSession}
                     onClick={(e) => {
                       e.stopPropagation();
-                      void props.app.deleteSession(props.ws, r.id);
+                      remove();
                     }}
                   >
                     <I.remove />
@@ -1075,7 +1087,7 @@ function Workspace(props: { app: App; ws: string }) {
                       title={m().closeSession}
                       onClick={(e) => {
                         e.stopPropagation();
-                        void props.app.closeSession(r.id);
+                        void props.app.closeSession(id);
                       }}
                     >
                       <I.close />
@@ -1400,7 +1412,7 @@ function Toasts(props: { app: App; updates?: Updates | undefined }) {
   );
   onCleanup(() => timers.forEach(clearTimeout));
   return (
-    <div class="toasts" onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
+    <div class="toasts" style={{ "--side-w": `${prefs.sidebarWidth()}px` }} onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
       <For each={props.app.state.toasts.slice(-3)}>
         {(t) => (
           <div class={`toast ${t.level}`} role={t.level === "error" ? "alert" : "status"} onClick={() => props.app.dismiss(t.key)}>

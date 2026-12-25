@@ -9,7 +9,7 @@ import type { Block, EventDataMap, LogEvent, Usage } from "uncarved";
 import type { Span, Text } from "@uncarved/jade-api";
 import type { CardBlock, FileChange, Renderers, ToolRenderer } from "../renderers/types.ts";
 import { type SystemSection, SystemTracker } from "@uncarved/jade-api";
-import { dataUrl, type Thumbnail, thumbnail } from "./thumb.ts";
+import { dataUrl, type Thumbnail, thumbnail, thumbnailLater } from "./thumb.ts";
 
 export type ToolState = "running" | "awaiting" | "done" | "error" | "denied" | "interrupted";
 
@@ -103,13 +103,17 @@ export function fitCard(card: CardBlock[]): { shown: CardBlock[]; cut: boolean }
     return { ...b, output: lines.slice(-MAX_TERMINAL_LINES).join("\n") };
   });
   // 缩略图的大小有上限（thumb.ts），不算在里面：省略的只是文字一类的块
-  const size = () => Buffer.byteLength(JSON.stringify(shown, (k, v) => (k === "ref" ? "" : v)));
-  for (let i = shown.length - 1; i >= 0 && size() > MAX_CARD_BYTES; i--) {
+  const sizeOf = (b: unknown) => Buffer.byteLength(JSON.stringify(b, (k, v) => (k === "ref" ? "" : v)));
+  // 每块只序列化一次：整张的大小是各块加上逗号和方括号
+  const sizes = shown.map(sizeOf);
+  let size = sizes.reduce((n, x) => n + x + 1, 1);
+  for (let i = shown.length - 1; i >= 0 && size > MAX_CARD_BYTES; i--) {
     const b = shown[i] as Record<string, unknown>;
     if (b.type === "image") continue;
     const stub: Record<string, unknown> = { type: b.type, omitted: true };
     for (const k of TITLE_FIELDS) if (b[k] !== undefined) stub[k] = b[k];
     shown[i] = stub as unknown as CardBlock;
+    size += sizeOf(stub) - sizes[i]!;
     cut = true;
   }
   return { shown, cut };
@@ -155,8 +159,17 @@ type Pending = { key: string; mediaType: string; data: string };
 
 /** 一张缩略图：记着的直接用，否则解码后记下 */
 function thumbOf({ key, mediaType, data }: Pending): Thumbnail | undefined {
-  if (thumbs.has(key)) return thumbs.get(key);
-  const thumb = thumbnail(mediaType, data);
+  if (thumbs.has(key)) {
+    // 用过的挪到最后：先丢最久没用的
+    const thumb = thumbs.get(key);
+    thumbs.delete(key);
+    thumbs.set(key, thumb);
+    return thumb;
+  }
+  return keepThumb(key, thumbnail(mediaType, data));
+}
+
+function keepThumb(key: string, thumb: Thumbnail | undefined): Thumbnail | undefined {
   thumbs.set(key, thumb);
   while (thumbs.size > MAX_THUMBS) thumbs.delete(thumbs.keys().next().value!);
   return thumb;
@@ -173,6 +186,56 @@ export function withThumbs<T extends object>(x: T): T {
   const card = (x as { card?: CardBlock[] }).card;
   if (!card?.some((b) => PENDING in b)) return x;
   return { ...x, card: card.map((b) => (PENDING in b ? imageBlock(thumbOf((b as { [PENDING]: Pending })[PENDING])) : b)) };
+}
+
+/**
+ * 要发出去的这些项里没解码的图先在 worker 里解好、记下，接着的 withThumbs 直接用，不卡住主线程。
+ * 一次最多解 MAX_THUMBS 张：再多就把前面解好的挤掉了，多出来的由 withThumbs 当场解
+ */
+export async function warmThumbs(items: readonly object[]): Promise<void> {
+  const todo = new Map<string, Pending>();
+  for (const x of items)
+    for (const b of (x as { card?: CardBlock[] }).card ?? []) {
+      if (!(PENDING in b)) continue;
+      const p = (b as { [PENDING]: Pending })[PENDING];
+      if (!thumbs.has(p.key) && todo.size < MAX_THUMBS) todo.set(p.key, p);
+    }
+  await Promise.all([...todo.values()].map(async (p) => void keepThumb(p.key, await thumbnailLater(p.mediaType, p.data))));
+}
+
+/** 一块 base64 的图片；别的块 undefined */
+function imageSource(b: Block): { mediaType: string; data: string } | undefined {
+  if (b.kind !== "image") return undefined;
+  const source = b.source as { type?: unknown; media_type?: unknown; data?: unknown } | null;
+  return source?.type === "base64" && typeof source.media_type === "string" && typeof source.data === "string" ? { mediaType: source.media_type, data: source.data } : undefined;
+}
+
+/** 用户的消息里要显示的图片所在的块 */
+const userPictures = (content: Block[]) => content.filter((b) => b.origin.by === "user");
+
+/**
+ * 展开内容（有 images 的）里的缩略图换成原图：只在日志里找到那一项的那条事件，不用整段重放。
+ * 图片总是卡片的最后几块；对不上时 undefined
+ */
+export function withOriginals(id: string, x: Expanded, events: readonly LogEvent[]): Expanded | undefined {
+  let content: Block[] | undefined;
+  for (let i = events.length - 1; i >= 0 && !content; i--) {
+    const e = events[i]!;
+    if (e.type === "tool.completed") {
+      const d = e.data as EventDataMap["tool.completed"];
+      if (d.toolUseId === id) content = d.content;
+    } else if (e.type === "input.received" && id === `u${e.seq}`) {
+      const d = e.data as EventDataMap["input.received"];
+      if (d.kind === "message") content = userPictures(d.content);
+    }
+  }
+  const pictures = (content ?? []).flatMap((b): CardBlock[] => {
+    const s = imageSource(b);
+    return s ? [{ type: "image", ref: dataUrl(s.mediaType, s.data) }] : [];
+  });
+  const at = (x.card?.length ?? 0) - pictures.length;
+  if (!pictures.length || at < 0 || !x.card!.slice(at).every((b) => b.type === "image")) return undefined;
+  return { ...x, card: [...x.card!.slice(0, at), ...pictures] };
 }
 
 export class Items {
@@ -363,14 +426,13 @@ export class Items {
   #pictures(toolUseId: string, content: Block[]): CardBlock[] {
     const out: CardBlock[] = [];
     for (const [i, b] of content.entries()) {
-      if (b.kind !== "image") continue;
-      const source = b.source as { type?: unknown; media_type?: unknown; data?: unknown } | null;
-      if (source?.type !== "base64" || typeof source.media_type !== "string" || typeof source.data !== "string") continue;
+      const source = imageSource(b);
+      if (!source) continue;
       if (this.#o.originals) {
-        out.push({ type: "image", ref: dataUrl(source.media_type, source.data) });
+        out.push({ type: "image", ref: dataUrl(source.mediaType, source.data) });
         continue;
       }
-      const pending: Pending = { key: `${toolUseId}:${i}:${source.data.length}`, mediaType: source.media_type, data: source.data };
+      const pending: Pending = { key: `${toolUseId}:${i}:${source.data.length}`, ...source };
       if (this.#o.lazy && !thumbs.has(pending.key)) out.push({ type: "image", [PENDING]: pending } as unknown as CardBlock);
       else out.push(imageBlock(thumbOf(pending)));
     }
@@ -424,7 +486,7 @@ export class Items {
           const text = d.content.flatMap((b) => (b.kind === "text" && (b.origin.by === "user" || (this.#o.child === true && b.origin.by === "runtime")) ? [b.text] : [])).join("\n");
           // 用户贴进来的图片：缩略图，原图经 item/details
           const id = `u${e.seq}`;
-          const pictures = this.#pictures(id, d.content.filter((b) => b.origin.by === "user"));
+          const pictures = this.#pictures(id, userPictures(d.content));
           if (text || pictures.length) this.#o.emit("add", { kind: "user", id, seq: e.seq, text, ...(pictures.length ? this.#expand(id, undefined, pictures, true) : {}) });
         } else if (d.kind === "approval") {
           // 对等待审批的调用的回答：和关卡直接决定的一样

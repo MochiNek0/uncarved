@@ -4,6 +4,7 @@
 // 这些只关窗口的样子，和 jade 无关（模型、权限模式是 jade 的，在设置里经协议改）
 
 import { createEffect, createRoot, createSignal } from "solid-js";
+import { createStore, reconcile } from "solid-js/store";
 import type { UpdateChannel } from "@uncarved/jade-api";
 import { slots } from "./slots.ts";
 import { DEFAULT_CHANNEL } from "./updates.ts";
@@ -59,21 +60,34 @@ function load(): Saved {
   return saved ? { ...local, theme: saved } : local;
 }
 
+/** 存到 localStorage 前等这么久：拖侧栏、右栏时宽度每动一下都在变 */
+const CACHE_MS = 300;
+
 export const prefs = createRoot(() => {
-  const [saved, setSaved] = createSignal<Saved>(load());
+  // 一项一项地订阅（store）：拖宽窄时只有用到宽度的地方跟着动，主题、终端、截图保护这些不重做
+  const [saved, setSaved] = createStore<Saved>(load());
   /** 改了的几项交给它（web.tsx：存到 jade 那边）；sync 之前没有 */
   let save: ((patch: Partial<Saved>) => void) | undefined;
-  const cache = (next: Saved) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const flush = () => {
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    timer = undefined;
     try {
-      globalThis.localStorage?.setItem(KEY, JSON.stringify(next));
+      globalThis.localStorage?.setItem(KEY, JSON.stringify(saved));
     } catch {
       // 存不下也照常用
     }
   };
+  const cache = () => {
+    if (!globalThis.localStorage) return;
+    clearTimeout(timer);
+    timer = setTimeout(flush, CACHE_MS);
+  };
+  globalThis.window?.addEventListener?.("pagehide", flush);
   const set = (patch: Partial<Saved>) => {
-    const next = { ...saved(), ...patch };
-    setSaved(next);
-    cache(next);
+    setSaved(patch);
+    cache();
     save?.(patch);
   };
   /** 上一次插件主题写到 :root 上的变量名，切走时清掉 */
@@ -81,13 +95,13 @@ export const prefs = createRoot(() => {
   createEffect(() => {
     const root = globalThis.document?.documentElement;
     if (!root) return;
-    const s = saved();
+    const theme = saved.theme;
     for (const k of appliedVars) root.style.removeProperty(k);
     appliedVars = [];
-    if (s.theme === "system") delete root.dataset.theme;
-    else if (s.theme === "light" || s.theme === "dark") root.dataset.theme = s.theme;
+    if (theme === "system") delete root.dataset.theme;
+    else if (theme === "light" || theme === "dark") root.dataset.theme = theme;
     else {
-      const custom = slots.theme(s.theme);
+      const custom = slots.theme(theme);
       if (custom) {
         root.dataset.theme = custom.scheme;
         for (const [k, v] of Object.entries(custom.vars)) {
@@ -98,36 +112,38 @@ export const prefs = createRoot(() => {
         delete root.dataset.theme;
       }
     }
-    root.style.setProperty("--font-size", `${FONT_PX[s.fontSize] ?? 14}px`);
+  });
+  createEffect(() => {
+    globalThis.document?.documentElement?.style.setProperty("--font-size", `${FONT_PX[saved.fontSize] ?? 14}px`);
   });
   return {
-    language: () => saved().language,
+    language: () => saved.language,
     setLanguage: (language: Language) => set({ language }),
-    theme: () => saved().theme,
-    fontSize: () => saved().fontSize,
-    sidebarCollapsed: () => saved().sidebarCollapsed,
-    sidebarWidth: () => Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, saved().sidebarWidth)),
+    theme: () => saved.theme,
+    fontSize: () => saved.fontSize,
+    sidebarCollapsed: () => saved.sidebarCollapsed,
+    sidebarWidth: () => Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, saved.sidebarWidth)),
     setTheme: (theme: Theme) => set({ theme }),
     setFontSize: (fontSize: FontSize) => set({ fontSize }),
     setSidebarCollapsed: (sidebarCollapsed: boolean) => set({ sidebarCollapsed }),
     setSidebarWidth: (w: number) => set({ sidebarWidth: Math.round(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, w))) }),
-    reviewOpen: () => saved().reviewOpen,
-    reviewWidth: () => Math.min(REVIEW_MAX, Math.max(REVIEW_MIN, saved().reviewWidth)),
+    reviewOpen: () => saved.reviewOpen,
+    reviewWidth: () => Math.min(REVIEW_MAX, Math.max(REVIEW_MIN, saved.reviewWidth)),
     setReviewOpen: (reviewOpen: boolean) => set({ reviewOpen }),
     setReviewWidth: (w: number) => set({ reviewWidth: Math.round(Math.min(REVIEW_MAX, Math.max(REVIEW_MIN, w))) }),
-    previewWrap: () => !saved().previewNoWrap,
+    previewWrap: () => !saved.previewNoWrap,
     setPreviewWrap: (wrap: boolean) => set({ previewNoWrap: !wrap }),
-    hideFromCapture: () => saved().hideFromCapture,
+    hideFromCapture: () => saved.hideFromCapture,
     setHideFromCapture: (hideFromCapture: boolean) => set({ hideFromCapture }),
-    checkUpdates: () => saved().checkUpdates,
+    checkUpdates: () => saved.checkUpdates,
     setCheckUpdates: (checkUpdates: boolean) => set({ checkUpdates }),
     updateChannel: (): UpdateChannel => {
-      const c = saved().updateChannel;
+      const c = saved.updateChannel;
       return c === "prerelease" || c === "stable" ? c : DEFAULT_CHANNEL;
     },
     setUpdateChannel: (updateChannel: UpdateChannel) => set({ updateChannel }),
     /** 全部设置（桌面版把它交给壳，启动页照它定主题和语言） */
-    snapshot: (): Readonly<Saved> => saved(),
+    snapshot: (): Readonly<Saved> => ({ ...saved }),
     /**
      * 接上 jade 那边记的。remote：记过的设置；null 是从来没记过（刚升级、刚从桌面版带过来），这时把这里的整份交上去；
      * undefined 是没取到，照用这里的，之后改的照样交上去（只交改了的几项，不会拿这份可能过时的盖掉别的）。
@@ -140,11 +156,12 @@ export const prefs = createRoot(() => {
             if (Object.keys(rest).length) store(rest);
           }
         : store;
-      if (remote === null) save(saved());
+      if (remote === null) save({ ...saved });
       else if (remote) {
-        const next = own ? { ...saved(), ...without({ ...DEFAULTS, ...(remote as Partial<Saved>) }) } : { ...DEFAULTS, ...(remote as Partial<Saved>) };
-        setSaved(next);
-        cache(next);
+        const next = own ? { ...saved, ...without({ ...DEFAULTS, ...(remote as Partial<Saved>) }) } : { ...DEFAULTS, ...(remote as Partial<Saved>) };
+        // 整份换成它的（没有的项也去掉），没变的项不惊动
+        setSaved(reconcile(next));
+        cache();
       }
     },
   };
@@ -165,3 +182,11 @@ const media = (query: string) =>
   });
 export const narrow = media(NARROW);
 export const touch = media(TOUCH);
+
+/** 页面看得见：切到后台、最小化时，只给人看的计时和轮询停下来 */
+export const visible = createRoot(() => {
+  const now = () => globalThis.document?.visibilityState !== "hidden";
+  const [is, setIs] = createSignal(now());
+  globalThis.document?.addEventListener?.("visibilitychange", () => setIs(now()));
+  return is;
+});

@@ -4,6 +4,7 @@
 import { createMemo, createSignal, For, type JSX, onCleanup, Show } from "solid-js";
 import { intlLocale, messages } from "../i18n.ts";
 import { qr } from "../qr.ts";
+import { visible } from "../prefs.ts";
 import { I } from "./icons.tsx";
 import { Toggle } from "./Settings.tsx";
 
@@ -151,7 +152,8 @@ export function RemotePage(props: { host: RemoteHost; toast: (message: string) =
     if (c && (next.devices.length > c.devices || Date.now() > expires)) setCode(undefined);
   };
   const loop = async () => {
-    await refresh();
+    // 切到后台时不问
+    if (visible()) await refresh();
     if (!gone) timer = setTimeout(() => void loop(), POLL_MS);
   };
   void loop();

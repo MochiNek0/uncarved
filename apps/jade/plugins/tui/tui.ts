@@ -19,6 +19,7 @@ import {
   createElement as h,
   useContext,
   useEffect,
+  useMemo,
   useReducer,
   useRef,
   useState,
@@ -217,15 +218,12 @@ const elapsed = (t: Thinking) =>
 export function tail(text: string, cols: number): string {
   if (visibleWidth(text) <= cols) return text;
   const chars = [...text];
-  let out = "";
-  let w = 1;
-  for (let i = chars.length - 1; i >= 0; i--) {
-    const cw = visibleWidth(chars[i]!);
-    if (w + cw > cols) break;
-    out = chars[i] + out;
-    w += cw;
+  let from = chars.length;
+  for (let w = 1; from > 0; from--) {
+    w += visibleWidth(chars[from - 1]!);
+    if (w > cols) break;
   }
-  return `…${out}`;
+  return `…${chars.slice(from).join("")}`;
 }
 
 /** 思考的标题：思考中是呼吸的 ● 加"Thinking 12s"（和运行中的工具调用一样），结束后是灰色的 ● 加"Thought for 12s" */
@@ -439,9 +437,11 @@ export class Store {
       this.update({ version: this.state.version + 1 });
       return true;
     }
-    const first = this.#owners.indexOf(line);
-    let count = 0;
-    while (first >= 0 && this.#owners[first + count] === line) count++;
+    // 要改的几乎总在末尾：从后往前找，长对话里不用每次从头扫
+    const end = this.#owners.lastIndexOf(line);
+    let first = end;
+    while (first > 0 && this.#owners[first - 1] === line) first--;
+    const count = end < 0 ? 0 : end - first + 1;
     const rows = wrapLine(line, this.#width);
     let scroll = this.state.scroll;
     if (first >= 0) {
@@ -1991,7 +1991,6 @@ function Prompt({
   const usageOf = (c: CommandInfo) => `/${c.name}${c.args ? ` ${c.args}` : ""}`;
   const completions = handlers.completions?.() ?? [];
   const triggers = completions.map((c) => c.trigger);
-  const column = Math.max(...commands().map((c) => usageOf(c).length)) + 2;
 
   /** 由最新的输入算出补全菜单和搜索结果；渲染和按键处理都用它 */
   const derive = () => {
@@ -2005,9 +2004,11 @@ function Prompt({
         history.current[history.current.length - 1 - browsing.current];
     const naming =
       !recalled && state.value.startsWith("/") && !/\s/.test(state.value);
-    const matches = naming
-      ? commands().filter((c) => `/${c.name}`.startsWith(state.value))
-      : [];
+    // 命令表要经过服务边界整张拷贝，每一帧都会渲染：只在菜单要用时取
+    const all = naming ? commands() : [];
+    const matches = all.filter((c) => `/${c.name}`.startsWith(state.value));
+    /** 菜单里命令那一列的宽度：按全部命令算，筛选时列不跳 */
+    const column = Math.max(0, ...all.map((c) => usageOf(c).length)) + 2;
     const pick = matches[Math.min(selected, matches.length - 1)];
     // @ 引用：光标处正在输入的路径和补全候选
     const mention =
@@ -2037,6 +2038,7 @@ function Prompt({
       selected,
       search,
       matches,
+      column,
       pick,
       mention,
       found,
@@ -2046,7 +2048,7 @@ function Prompt({
       hit,
     };
   };
-  const { state, search, matches, pick, mention, found, file, results, hit } =
+  const { state, search, matches, column, pick, mention, found, file, results, hit } =
     derive();
   const notice = getNotice();
 
@@ -2343,7 +2345,7 @@ function Prompt({
       : undefined;
 
   // 以命令的简写开头（例如 jade/shell 的 !）：这一行是那条命令，边框换个颜色、上边框的右边写一行说明
-  const prefixed = search ? undefined : commands().find((c) => c.prefix !== undefined && state.value.startsWith(c.prefix));
+  const prefixed = search || !state.value ? undefined : commands().find((c) => c.prefix !== undefined && state.value.startsWith(c.prefix));
   const bang = prefixed !== undefined;
   const prefixLabel = (() => {
     if (!prefixed) return "";
@@ -2541,7 +2543,8 @@ function SelectDialog({
   const visible = roomFor(rows, VISIBLE);
   // 预览（例如要写入的文件）过长时截断：整个界面高过终端时 Ink 会每帧清屏重画，底部的选项和提示也会被裁掉。
   // 按折行后的屏幕行数截断（一行长代码会占好几行），每一行单独显示、不再折行
-  const lines = !dialog.body ? [] : wrap(dialog.body, Math.max(1, columns - 4)).map(visibleRow);
+  // 运行中每一帧都会渲染到这里，长的 diff 不能每帧重新折行
+  const lines = useMemo(() => (dialog.body ? wrap(dialog.body, Math.max(1, columns - 4)).map(visibleRow) : []), [dialog.body, columns]);
   const room = Math.max(3, rows - Math.min(n, visible) - 16);
   // 放不下时 PgUp/PgDn 翻看预览（批准之前要能看完整个 diff），最后一行说明还有多少
   const page = room - 1;
@@ -2733,7 +2736,9 @@ function JobsDialog({ dialog, jobs }: { dialog: Extract<Dialog, { kind: "jobs" }
   const selected = Math.min(getSelected(), Math.max(0, jobs.length - 1));
   const room = Math.max(3, rows - 14);
   // 输出折好行，只显示末尾 room 行（往上翻了 back 行）
-  const lines = viewing ? jobRows(viewing, width, getOpen()) : [];
+  // 输出和挂着的内容变了时 jobs 里换成新的一项（frontend.ts 的 update），所以按这一项记着折好的行
+  const open = getOpen();
+  const lines = useMemo(() => (viewing ? jobRows(viewing, width, open) : []), [viewing, width, open]);
   const maxBack = Math.max(0, lines.length - room);
   const back = Math.min(getBack(), maxBack);
   const shown = lines.slice(lines.length - room - back, lines.length - back);

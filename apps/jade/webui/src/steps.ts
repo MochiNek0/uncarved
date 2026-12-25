@@ -55,6 +55,25 @@ export function userMessages(items: readonly Item[]): { id: string; text: string
   return out;
 }
 
+/**
+ * 重新算出来的一列里，和上次一样的项用回上次的对象，全都一样时整列用回上次的：
+ * 界面按引用看变没变，改了一项时别的项不跟着重画
+ */
+export function reuse<T>(prev: readonly T[], next: T[], key: (t: T) => string, same: (a: T, b: T) => boolean): T[] {
+  const old = new Map(prev.map((t) => [key(t), t]));
+  const out = next.map((t) => {
+    const was = old.get(key(t));
+    return was !== undefined && same(was, t) ? was : t;
+  });
+  return out.length === prev.length && out.every((t, i) => t === prev[i]) ? (prev as T[]) : out;
+}
+
+/** 两段画出来一样：同样的项（项更新时是换成新的对象，见 store.ts 的 putItem）、都在跑或都不在跑 */
+export function sameSegment(a: Segment, b: Segment): boolean {
+  if ("steps" in a) return "steps" in b && a.live === b.live && a.steps.length === b.steps.length && a.steps.every((x, i) => x === b.steps[i]);
+  return !("steps" in b) && a.item === b.item;
+}
+
 /** 按顺序切成段：key 稳定（组用它第一项的 id），往后加项时组还是那个组。busy：会话在跑，最后一组算正在进行 */
 export function segments(items: readonly Item[], busy: boolean): Segment[] {
   const out: Segment[] = [];

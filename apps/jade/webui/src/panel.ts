@@ -39,7 +39,7 @@ export interface PanelHost {
   startTerm(
     cwd: string,
     shell: string,
-    size: { cols: number; rows: number; id?: string },
+    size: { cols: number; rows: number; id?: string; /** 只是连接断了、屏幕还在：只补断着时的输出 */ resume?: boolean },
     on: { data: (d: string) => void; exit: (code: number | null) => void; ready?: (id: string, reattached: boolean) => void; replay?: (data: string) => void; /** 连接断了，shell 还在：可以带着 id 再接上 */ lost?: () => void },
   ): Promise<TermHandle>;
 }
@@ -152,6 +152,8 @@ export function fileExists(host: Pick<PanelHost, "listDir">, cwd: string, rel: s
         () => new Set<string>(),
       ),
     };
+    // 过期的扔掉：不然看过的文件夹越攒越多
+    for (const [k, d] of dirs) if (now - d.at > 5000) dirs.delete(k);
     dirs.set(key, c);
   }
   return c.names.then((n) => n === "unknown" || n.has(fold(rel.slice(i + 1))));

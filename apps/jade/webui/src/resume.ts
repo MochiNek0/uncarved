@@ -30,15 +30,35 @@ export const savedPlace = (): Place | undefined => {
   return typeof p?.ws === "string" && typeof p.session === "string" ? p : undefined;
 };
 
+/** 打字时每个键都来一次：先记在内存里，停这么久再写 */
+const SAVE_MS = 300;
+let drafts: Record<string, string> | undefined;
+let timer: ReturnType<typeof setTimeout> | undefined;
+
+/** 记着的草稿都写下去。手机收掉后台的页面时不一定有 pagehide，切到后台（hidden）时就写 */
+export function flushDrafts(): void {
+  if (timer === undefined) return;
+  clearTimeout(timer);
+  timer = undefined;
+  put(DRAFTS, drafts && Object.keys(drafts).length ? drafts : undefined);
+}
+globalThis.window?.addEventListener?.("pagehide", flushDrafts);
+globalThis.document?.addEventListener?.("visibilitychange", () => {
+  if (document.visibilityState === "hidden") flushDrafts();
+});
+
+const all = () => (drafts ??= get<Record<string, string>>(DRAFTS) ?? {});
+
 /** 输入框里的字；key 同 Composer 的草稿 */
 export function saveDraft(key: string, text: string): void {
-  const all = get<Record<string, string>>(DRAFTS) ?? {};
-  if ((all[key] ?? "") === text) return;
-  if (text) all[key] = text;
-  else delete all[key];
-  put(DRAFTS, Object.keys(all).length ? all : undefined);
+  const d = all();
+  if ((d[key] ?? "") === text) return;
+  if (text) d[key] = text;
+  else delete d[key];
+  clearTimeout(timer);
+  timer = setTimeout(flushDrafts, SAVE_MS);
 }
 export const savedDraft = (key: string): string | undefined => {
-  const t = get<Record<string, unknown>>(DRAFTS)?.[key];
+  const t: unknown = all()[key];
   return typeof t === "string" ? t : undefined;
 };

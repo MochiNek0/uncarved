@@ -235,3 +235,41 @@ test("对话里的远程图片改成外链，不静默外发请求；文件预�
   expect(renderMarkdown("![x](data:image/png;base64,AAAA)")).toContain("<img");
   expect(renderMarkdownFile("![pic](https://example.com/a.png)")).toContain('<img src="https://example.com/a.png"');
 });
+
+test("没写完的长代码块一截一截地接：字一个不差，前面的不再给出来；写完了和整段渲染的一样", () => {
+  const line = 'const s = `a <b> ${1}`; // x & y\n';
+  const plain = (html: string) => html.replace(/<[^>]*>/g, "").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&").replaceAll("&quot;", '"').replaceAll("&#39;", "'").replaceAll("&#x27;", "'");
+  for (const [open, close, nl] of [["```ts", "```", "\n"], ["~~~~", "~~~~~", "\r\n"], ["```ts", "```", "\r\n"]] as const) {
+    const code = `${line.repeat(120)}\n  \`\`\`x 不是收尾\n${line.repeat(80)}`;
+    const text = `前面一段\n\n第二段\n\n${open}\n${code}${close}\n\n后面 **一段**`.replaceAll("\n", nl);
+    const st = newStreamed();
+    let frozen = "";
+    let tail = "";
+    let body = "";
+    let largest = 0;
+    let steps = 0;
+    for (let n = 37; ; n += 37) {
+      const now = text.slice(0, n);
+      const r = streamMarkdown(st, now);
+      expect(r.reset && frozen !== "").toBe(false);
+      if (r.code && !r.tail) {
+        steps++;
+        largest = Math.max(largest, r.code.append.length + r.code.tail.length);
+      } else {
+        frozen += r.append;
+        tail = r.tail;
+        body = "";
+      }
+      if (r.code) {
+        body += r.code.append;
+        // 页面上的样子：接在最后一个代码块的 code 里
+        const whole = frozen + tail.replace(/<\/code><\/pre>\s*<\/div>\s*$/, "") + body + r.code.tail;
+        expect(plain(whole).trimEnd()).toBe(plain(renderMarkdown(now)).trimEnd());
+      } else expect(frozen + tail).toBe(renderMarkdown(now));
+      if (n >= text.length) break;
+    }
+    expect(steps).toBeGreaterThan(100);
+    // 每次只有一截，不是整块（这里整块高亮后有几万个字符）
+    expect(largest).toBeLessThan(12_000);
+  }
+});
