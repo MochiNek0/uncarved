@@ -67,7 +67,7 @@ const EN = {
   id: "ID",
   idPlaceholder: "required, e.g. deepseek",
   idHint: (key: string) => `Cannot be changed later. The API key is saved as ${key}`,
-  idFixed: (key: string) => `Cannot be changed. The API key is saved as ${key}`,
+  savedAs: (key: string) => `Saved as ${key}`,
   idRules: "Letters, digits and hyphens; cannot be changed later",
   idRequired: "Give the provider an ID, for example deepseek",
   idInvalid: "The ID can only have letters, digits and single hyphens, for example my-service",
@@ -171,7 +171,7 @@ const ZH: typeof EN = {
   id: "ID",
   idPlaceholder: "必填，例如 deepseek",
   idHint: (key) => `保存后不能更改。API 密钥存成 ${key}`,
-  idFixed: (key) => `不能更改。API 密钥存成 ${key}`,
+  savedAs: (key) => `存成 ${key}`,
   idRules: "字母、数字和连字符，保存后不能更改",
   idRequired: "请填写服务商的 ID，例如 deepseek",
   idInvalid: "ID 只能有字母、数字和单个连字符，例如 my-service",
@@ -1054,6 +1054,8 @@ function renderServiceEditor(
         "div",
         { className: "provider-card-head" },
         h("span", { className: "provider-name", text: existing ? existing.label : m.newProvider }),
+        // 保存过的 ID 不能改：写在标题旁边，下面不放输入框（同 dsh）。名字就是 ID 时不重复写
+        existing && existing.label !== existing.id ? h("span", { className: "provider-meta", text: `${m.id}: ${existing.id}` }) : undefined,
         existing?.current ? h("span", { className: "tag", text: m.inUse }) : undefined,
         h("span", { className: "spacer" }),
         closeBtn,
@@ -1066,17 +1068,13 @@ function renderServiceEditor(
     idInp.placeholder = m.idPlaceholder;
     idInp.spellcheck = false;
     idInp.required = true;
-    // 保存过的服务的 ID 不能改；只读而不是禁用，还能选中复制
-    if (existing) {
-      idInp.readOnly = true;
-      idInp.style.opacity = "0.6";
-    }
     const idHint = h("span", { className: "set-row-hint" });
+    const keyName = () => `${cleanId().toUpperCase().replaceAll("-", "_")}_API_KEY`;
     // 原位更新，不重绘，输入时不丢焦点
     const syncIdHint = () => {
       const taken = takenId();
       const bad = taken || (idChecked && !validId());
-      idHint.textContent = taken ? m.idTaken(cleanId()) : validId() ? (existing ? m.idFixed : m.idHint)(`${cleanId().toUpperCase().replaceAll("-", "_")}_API_KEY`) : bad ? (cleanId() ? m.idInvalid : m.idRequired) : m.idRules;
+      idHint.textContent = taken ? m.idTaken(cleanId()) : validId() ? m.idHint(keyName()) : bad ? (cleanId() ? m.idInvalid : m.idRequired) : m.idRules;
       idHint.style.color = bad ? "var(--error)" : "";
       idInp.setAttribute("aria-invalid", String(bad));
       // 显示名不填就是 ID
@@ -1153,11 +1151,11 @@ function renderServiceEditor(
       h(
         "div",
         { className: "form-grid" },
-        h("label", { className: "form-field" }, h("span", { className: "form-label", text: m.id }), idInp, idHint),
-        h("label", { className: "form-field" }, h("span", { className: "form-label", text: m.name }), nameInp),
+        existing ? undefined : h("label", { className: "form-field" }, h("span", { className: "form-label", text: m.id }), idInp, idHint),
+        h("label", { className: `form-field ${existing ? "wide" : ""}` }, h("span", { className: "form-label", text: m.name }), nameInp),
         h("div", { className: "form-field wide" }, h("span", { className: "form-label", text: m.protocol }), kindSeg),
         h("label", { className: "form-field wide" }, h("span", { className: "form-label", text: m.baseURL }), urlInp),
-        h("div", { className: "form-field wide" }, keyLabel, keyField),
+        h("div", { className: "form-field wide" }, keyLabel, keyField, existing ? h("span", { className: "set-row-hint", text: m.savedAs(keyName()) }) : undefined),
       ),
     );
 

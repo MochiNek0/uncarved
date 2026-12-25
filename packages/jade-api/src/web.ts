@@ -139,8 +139,11 @@ export interface WebComposerAction {
   title: WebText;
   icon?: string;
   order?: number;
-  /** 放在操作栏左侧（附件/模式旁，默认）还是右侧（模型选择器旁） */
-  align?: "left" | "right";
+  /**
+   * 放在操作栏左侧（附件/模式旁，默认）还是右侧（模型选择器旁）。
+   * "above"：操作栏上面自己占一行（要给 render），没画东西时不占地方；正在进行的事用它（jade/voice 录音时的波形和听到的字）
+   */
+  align?: "left" | "right" | "above";
   /** 返回 false 时隐藏 */
   when?(ctx: WebContext): boolean;
   /** 按钮模式：点一下执行；和 render 二选一 */

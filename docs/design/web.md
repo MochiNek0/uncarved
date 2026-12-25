@@ -160,7 +160,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 | `toolbar` | 会话工具栏上的按钮：`{ id, title, icon, run(ctx) }` |
 | `panel` | 右栏的 tab 种类 |
 | `block` | 卡片块的画法：`{ type, render(el, block, ctx) }`，优先于内置块画法匹配（既可扩展新类型，也可覆盖内置的 `code`/`diff`/`markdown` 等）；无插件接管且不认识时退回按 `text` 画 |
-| `composer` | 输入框底部操作栏（`.input-actions`）里的按钮或自定义控件：`{ id, title, icon, align, when, run / render }` |
+| `composer` | 输入框底部操作栏（`.input-actions`）里的按钮或自定义控件，`align: "above"` 时在它上面自己占一行：`{ id, title, icon, align, when, run / render }` |
 | `status` | 底部状态栏里的交互式自定义组件：`{ id, align, order, render(el, ctx) }`（纯文字状态段仍用服务端 `ctx.status`，可用 `role` 声明语义角色；靠右、`order` 小于 0 的排在这些文字段前面） |
 | `overview` | 概览页（未选中工作区时的首页）上的自定义卡片：`{ id, title, order, render(el, ctx) }` |
 | `view` | 会话标题栏上的视图标签（如轨迹）：`{ id, title, description?, order?, render(el, ctx) }` |

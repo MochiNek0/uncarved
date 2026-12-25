@@ -416,6 +416,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
           </span>
         </Show>
         <textarea ref={area} rows={3} value={text()} placeholder={placeholder()} onInput={(e) => (set(e.currentTarget.value, e.currentTarget.selectionStart ?? 0), track(e))} onKeyDown={onKey} onKeyUp={track} onClick={track} onPaste={onPaste} />
+        <ComposerSlots app={props.app} align="above" />
         <div class="input-actions">
           <Show when={props.files}>
             <button class="icon-button" title={m().attach} onClick={() => void attach()}>
@@ -439,8 +440,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   );
 }
 
-/** 插件注册在输入框操作栏左侧/右侧的按钮或自定义控件（composer 插槽） */
-function ComposerSlots(props: { app: App; align: "left" | "right" }) {
+/** 插件注册在输入框操作栏左侧/右侧的按钮或自定义控件，操作栏上面的一行（composer 插槽） */
+function ComposerSlots(props: { app: App; align: "left" | "right" | "above" }) {
   return (
     <For each={slots.composer(props.align)}>
       {(act) => {
@@ -473,7 +474,7 @@ function ComposerSlots(props: { app: App; align: "left" | "right" }) {
             >
               {(render) => (
                 <SlotMount
-                  class="composer-action-slot"
+                  class={props.align === "above" ? "composer-row-slot" : "composer-action-slot"}
                   plugin={act.plugin}
                   key={`${act.plugin}:${act.id}`}
                   context={() => createWebContext(props.app, act.plugin)}

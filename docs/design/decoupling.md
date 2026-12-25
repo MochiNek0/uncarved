@@ -150,6 +150,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 - 全部会话日志的统计（2026-12-22）：`jade@1.logs()` 给全部会话和版本号，`history(session, from)` 增量读；`jade/activity` 不再直接读日志文件（4.3 的收口）。
 - 删日志之前的通知（2026-12-23）：`jade@1.beforeDelete(fn)`，核心清理过期会话、用户删会话之前等 `fn` 做完（最多 30 秒，出错照样删）。`jade/activity` 用它把还没数的数完，存进 `state/activity-archive.jsonl`，方块图不再随会话清理变空。
 - 没开会话时往输入框里放字（2026-12-24）：`WebContext.insertDraft(text)` 在当前显示的输入框光标处插入，不发送；知道是哪个会话时仍用服务端的 `ctx.input`。`jade/voice` 用它在点"新会话"之前听写。
+- 输入框里单独一行（2026-12-25）：`composer` 插槽的 `align: "above"`，在操作栏上面，没画东西时不占地方。`jade/voice` 用它显示录音时的波形和听到的字。
 - 窗口不在前面时的按键和提示（2026-12-24）：`WebContext.onHoldKey("ControlRight", fn)` 在任何窗口里按住一个键，`WebContext.screenNote(text)` 在屏幕底部显示一行字，桌面版的外壳做。能用的键由外壳定死，插件看不到别的键。`jade/voice` 的按住说话用它们。
 - 给一个请求设思考力度（2026-12-23）：`models@1.withEffort(request, effort, { unlessSet })`，各家的请求体怎么写、`JADE_EFFORT`、`JADE_THINKING` 怎么算都留在 `jade/models` 里；`jade/computer` 不再自己拼 Anthropic 的 `output_config`。
 

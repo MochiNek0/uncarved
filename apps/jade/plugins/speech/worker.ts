@@ -6,10 +6,23 @@ import type { Heard } from "./types.ts";
 import { decodeWav } from "./wav.ts";
 
 export type ToWorker = { kind: "transcribe"; wav: string } | { kind: "listen"; rate: number } | { kind: "sound"; pcm: Uint8Array } | { kind: "finish" };
-export type FromWorker = { ok: true; heard?: Heard; text?: string } | { ok: false; error: string };
+export type FromWorker = { ok: true; heard?: Heard; text?: string } | { ok: false; error: string } | { partial: string };
+
+/** 边说边认的隔多久一次：至少这么久，也至少是上一次用时的三倍，免得声音越排越多、停下时要等 */
+const PARTIAL_MS = 500;
 
 const reply = (m: FromWorker) => process.send!(m, () => process.exit(0));
 let live: Live | undefined;
+let timer: ReturnType<typeof setTimeout> | undefined;
+let wait = PARTIAL_MS;
+let shown = "";
+const partial = () => {
+  timer = undefined;
+  const t = performance.now();
+  const text = live!.partial();
+  wait = Math.max(PARTIAL_MS, (performance.now() - t) * 3);
+  if (text && text !== shown) process.send!({ partial: (shown = text) } satisfies FromWorker);
+};
 
 async function on(m: ToWorker): Promise<void> {
   const dir = process.argv[2]!;
@@ -25,7 +38,11 @@ async function on(m: ToWorker): Promise<void> {
     // 传过来的字节不一定从偶数位置开始
     const bytes = Uint8Array.from(m.pcm);
     live!.write(new Int16Array(bytes.buffer, 0, bytes.length >> 1));
-  } else reply({ ok: true, text: live!.finish() });
+    timer ??= setTimeout(partial, wait);
+  } else {
+    clearTimeout(timer);
+    reply({ ok: true, text: live!.finish() });
+  }
 }
 
 process.on("message", (m) => void on(m as ToWorker).catch((e: unknown) => reply({ ok: false, error: e instanceof Error ? e.message : String(e) })));

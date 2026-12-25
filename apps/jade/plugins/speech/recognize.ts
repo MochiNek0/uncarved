@@ -16,19 +16,20 @@ const TIMEOUT_MS = 120_000;
 
 interface Job {
   send(m: ToWorker): void;
-  result(signal: AbortSignal): Promise<FromWorker & { ok: true }>;
+  result(signal: AbortSignal): Promise<Extract<FromWorker, { ok: true }>>;
   close(): void;
 }
 
-function startWorker(home: string): Job {
+function startWorker(home: string, onText?: (text: string) => void): Job {
   if (!speechInstalled(home)) throw new Error("speech recognition is not installed");
   const p: ChildProcess = fork(WORKER, [speechDir(home)], { execArgv: [], serialization: "advanced", stdio: ["ignore", "ignore", "pipe", "ipc"], windowsHide: true } as Parameters<typeof fork>[2]);
   let err = "";
   p.stderr?.on("data", (d: Buffer) => (err = (err + d.toString("utf8")).slice(-4000)));
-  const done = new Promise<FromWorker & { ok: true }>((resolve, reject) => {
+  const done = new Promise<Extract<FromWorker, { ok: true }>>((resolve, reject) => {
     p.on("message", (m) => {
       const r = m as FromWorker;
-      if (r.ok) resolve(r);
+      if ("partial" in r) onText?.(r.partial);
+      else if (r.ok) resolve(r);
       else reject(new Error(r.error));
     });
     p.on("error", reject);
@@ -66,9 +67,9 @@ export async function transcribe(home: string, wav: string, signal: AbortSignal)
   return (await job.result(signal)).heard!;
 }
 
-/** 开始听写，声音一边录一边给；没装时抛错 */
-export function listen(home: string, rate: number): Listening {
-  const job = startWorker(home);
+/** 开始听写，声音一边录一边给；onText 收到到现在听到的字。没装时抛错 */
+export function listen(home: string, rate: number, onText?: (text: string) => void): Listening {
+  const job = startWorker(home, onText);
   job.send({ kind: "listen", rate });
   return {
     write: (pcm) => job.send({ kind: "sound", pcm }),

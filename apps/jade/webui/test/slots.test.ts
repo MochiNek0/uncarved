@@ -84,6 +84,9 @@ describe("slot registry", () => {
       ["voice", "acme/ext"],
     ]);
     expect(reg.composer("right").map((c) => c.id)).toEqual(["preset"]);
+    reg.addComposer(user, { id: "row", title: "Row", align: "above", render: noop });
+    expect(reg.composer("above").map((c) => c.id)).toEqual(["row"]);
+    expect([...reg.composer("left"), ...reg.composer("right")].map((c) => c.id)).not.toContain("row");
     expect(() => reg.addComposer(user, { id: "bad", title: "Bad" })).toThrow("run or render");
 
     reg.addStatus(user, { id: "sync", align: "left", render: noop });

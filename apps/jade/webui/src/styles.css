@@ -1396,6 +1396,10 @@ header.title .back {
   align-items: center;
   gap: 6px;
 }
+/* 操作栏上面插件的一行：没画东西时不占地方 */
+.composer-row-slot:empty {
+  display: none;
+}
 .input-actions .spacer {
   flex: 1;
 }

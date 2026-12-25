@@ -52,6 +52,8 @@ interface Addon {
   createVoiceActivityDetector(config: object, seconds: number): Handle;
   voiceActivityDetectorAcceptWaveform(vad: Handle, samples: Float32Array): void;
   voiceActivityDetectorIsEmpty(vad: Handle): boolean;
+  /** 这会儿有人在说话 */
+  voiceActivityDetectorIsDetected(vad: Handle): boolean;
   /** 最后一个参数是 false：复制出来，不共用原生的内存 */
   voiceActivityDetectorFront(vad: Handle, external: boolean): { start: number; samples: Float32Array };
   voiceActivityDetectorPop(vad: Handle): void;
@@ -62,6 +64,13 @@ interface Addon {
   offlineSourceSeparationProcess(separation: Handle, sound: { samples: Float32Array[]; sampleRate: number }): { sampleRate: number; stems: Float32Array[][] };
   createLinearResampler(from: number, to: number): Handle;
   resampleLinear(resampler: Handle, samples: Float32Array, flush: number): Float32Array;
+}
+
+/** 找段落：声音一段段给，last 是最后一次 */
+interface Segmenter {
+  push(samples: Float32Array, last?: boolean): Segment[];
+  /** 一段话说了开头、还没断开 */
+  speaking(): boolean;
 }
 
 export interface Segment {
@@ -131,12 +140,12 @@ export class Engine {
    * 找说话的段落：声音一段段给，返回这时断好的。一次只喂它 WINDOW 个：它每次调用只判断一回"有没有人在说"，
    * 一次给一秒时一秒以内的停顿全看不见，几句并成一句，开头的字还会丢（实测）
    */
-  segmenter(maxSpeech: number): (samples: Float32Array, last?: boolean) => Segment[] {
+  segmenter(maxSpeech: number): Segmenter {
     const { addon } = this;
     const silero = { model: this.#file(VAD_MODEL), threshold: 0.5, minSilenceDuration: MIN_SILENCE, minSpeechDuration: 0.25, windowSize: WINDOW, maxSpeechDuration: maxSpeech };
     const vad = addon.createVoiceActivityDetector({ sileroVad: silero, sampleRate: RATE, numThreads: 1, provider: "cpu", debug: 0 }, 60);
     let rest = new Float32Array(0);
-    return (samples, last = false) => {
+    const push = (samples: Float32Array, last = false) => {
       const x = new Float32Array(rest.length + samples.length);
       x.set(rest);
       x.set(samples, rest.length);
@@ -160,10 +169,11 @@ export class Engine {
       }
       return out;
     };
+    return { push, speaking: () => addon.voiceActivityDetectorIsDetected(vad) };
   }
 
   #segments(sound: Float32Array): Segment[] {
-    return mergeSegments(this.segmenter(20)(sound, true));
+    return mergeSegments(this.segmenter(20).push(sound, true));
   }
 
   #vocals(sound: Float32Array): Float32Array {
@@ -200,7 +210,7 @@ const slice = (sound: Float32Array, from: number, to: number) => sound.slice(Mat
 /** 边录边识别的一段听写 */
 export class Live {
   readonly #engine: Engine;
-  readonly #segments: (samples: Float32Array, last?: boolean) => Segment[];
+  readonly #segments: Segmenter;
   readonly #resampler: Handle | undefined;
   /** 录到现在的全部声音（16 kHz），后面有空位 */
   #sound = new Float32Array(RATE * 60);
@@ -208,6 +218,8 @@ export class Live {
   #pending: Segment | undefined;
   /** 上一次识别到第几秒 */
   #done = 0;
+  /** 正在说、还没断开的那一段大约从第几秒开始 */
+  #onset: number | undefined;
   readonly #texts: string[] = [];
 
   constructor(engine: Engine, rate: number) {
@@ -219,6 +231,14 @@ export class Live {
   /** 16 位的单声道 */
   write(pcm: Int16Array): void {
     this.#push(Float32Array.from(pcm, (v) => v / 32768), false);
+  }
+
+  /** 到现在听到的字，给说话的人看：没断开的那一段也先认一遍，之后可能会变。没有新的话时是 undefined */
+  partial(): string | undefined {
+    const from = this.#pending?.start ?? this.#onset;
+    if (from === undefined) return undefined;
+    const tail = withPauses(this.#engine.recognize(slice(this.#sound.subarray(0, this.#length), Math.max(this.#done, from - PAD), this.#length / RATE)));
+    return joinTexts([...this.#texts, tail]);
   }
 
   finish(): string {
@@ -236,7 +256,13 @@ export class Live {
     }
     this.#sound.set(x, this.#length);
     this.#length += x.length;
-    for (const s of this.#segments(x, last)) this.#add(s);
+    for (const s of this.#segments.push(x, last)) {
+      this.#onset = undefined;
+      this.#add(s);
+    }
+    // 听出有人在说时已经说了一小会儿；说得太长被断开的接着算
+    if (this.#segments.speaking()) this.#onset ??= Math.max(this.#pending?.end ?? this.#done, this.#length / RATE - 0.7);
+    else this.#onset = undefined;
   }
 
   #add(s: Segment): void {

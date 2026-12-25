@@ -31,9 +31,9 @@ const FILES = {
     state: () => ({ supported: true, installed: true, downloadMB: 7, dir: "x" }),
     install: async (signal, say) => say("half", 50),
     transcribe: async () => ({ speech: [], music: false }),
-    listen: (rate) => {
+    listen: (rate, onText) => {
       let n = 0;
-      return { write: (pcm) => void (n += pcm.byteLength), finish: async () => { globalThis.__pcm = n; return globalThis.__heard ?? ""; }, close: () => void (globalThis.__closed = (globalThis.__closed ?? 0) + 1) };
+      return { write: (pcm) => { n += pcm.byteLength; onText?.("heard " + n); }, finish: async () => { globalThis.__pcm = n; return globalThis.__heard ?? ""; }, close: () => void (globalThis.__closed = (globalThis.__closed ?? 0) + 1) };
     },
   }); } };`,
   // 拿到 voice@1 的句柄（经过膜）
@@ -65,6 +65,13 @@ describe("jade/voice", () => {
     g.__heard = "设置";
     await dictate(s.id);
     expect(shared.inserts.slice(1)).toEqual([" the page", "设置"]);
+  });
+
+  test("while recording, each piece of sound gives back the words heard so far", async () => {
+    await scriptedHost({ files: FILES });
+    const v = g.__voice!;
+    const [a, b] = [await v.listen(16_000), await v.listen(16_000)];
+    expect([await v.hear(a, PCM), await v.hear(a, PCM), await v.hear(b, PCM)]).toEqual(["heard 3200", "heard 6400", "heard 3200"]);
   });
 
   test("before a session is open the words are only given back, for the page to put in its box", async () => {
@@ -164,13 +171,148 @@ describe("jade/voice", () => {
   });
 });
 
+/** 够录音那一行用的假页面：元素记着孩子、事件和属性 */
+interface Fake {
+  tag: string;
+  style: Record<string, string>;
+  kids: Fake[];
+  attrs: Record<string, string>;
+  on: Record<string, (e: unknown) => void>;
+  textContent: string;
+  [k: string]: unknown;
+}
+function fakeElement(tag = "div"): Fake {
+  const el: Fake = {
+    tag, style: {}, kids: [], attrs: {}, on: {}, textContent: "",
+    append: (...k: Fake[]) => void el.kids.push(...k),
+    replaceChildren: (...k: Fake[]) => void (el.kids = k),
+    setAttribute: (k: string, v: string) => void (el.attrs[k] = v),
+    addEventListener: (k: string, fn: (e: unknown) => void) => void (el.on[k] = fn),
+  };
+  return el;
+}
+
 describe("the browser half", () => {
+  test("while recording a row shows the level, the words so far and when nothing is heard; Esc cancels only the recording", async () => {
+    const keys = new Set<(e: unknown) => void>();
+    let port: { onmessage?: (e: { data: Float32Array | null }) => void; postMessage(): void } | undefined;
+    let level = 0;
+    const node = { connect() {} };
+    const fakes: Record<string, unknown> = {
+      document: { createElement: fakeElement, createElementNS: (_: string, tag: string) => fakeElement(tag), addEventListener: (_: string, fn: (e: unknown) => void) => void keys.add(fn), removeEventListener: (_: string, fn: (e: unknown) => void) => void keys.delete(fn) },
+      navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop() {}, addEventListener() {} }], getAudioTracks: () => [{ label: "USB Mic" }] }) } },
+      AudioWorkletNode: class {
+        port = (port = { postMessage: () => port!.onmessage!({ data: null }) });
+      },
+      AudioContext: class {
+        sampleRate = 48_000;
+        state = "running";
+        audioWorklet = { addModule: async () => {} };
+        resume = async () => {};
+        close = async () => {};
+        createMediaStreamSource = () => node;
+        createAnalyser = () => ({ fftSize: 0, getFloatTimeDomainData: (x: Float32Array) => void x.fill(level) });
+      },
+    };
+    const before = Object.keys(fakes).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
+    for (const [k, value] of Object.entries(fakes)) Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
+    const offs: (() => void)[] = [];
+    jest.useFakeTimers();
+    const settle = async () => {
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+    };
+    try {
+      let key: ((e: "down" | "up" | "cancel") => void) | undefined;
+      const calls: string[] = [];
+      const notes: (string | undefined)[] = [];
+      let words = "";
+      const ctx = {
+        locale: "en", session: "s", cwd: "/w",
+        call: async (_service: string, method: string) => {
+          if (method === "state") return { supported: true, installed: true, downloadMB: 0, hold: true };
+          calls.push(method);
+          return method === "hear" ? words : method === "finish" ? { text: words, inserted: true } : "1";
+        },
+        on: () => () => {}, onHoldKey: (_: string, fn: typeof key) => ((key = fn), () => {}),
+        subscribe: () => () => {}, send: async () => {}, icon: (name: string) => fakeElement(name), toast() {}, screenNote: (t: string | undefined) => void notes.push(t),
+      } as unknown as WebContext;
+      const roots: Record<string, Fake> = {};
+      voiceWeb({
+        composer: (slot: { id: string; render(root: unknown, ctx: WebContext): () => void }) => {
+          if (slot.id !== "read") offs.push(slot.render((roots[slot.id] = fakeElement()), ctx));
+        },
+      } as unknown as WebAPI);
+      await settle();
+      const row = () => roots.capture!.kids[0]!;
+      const text = () => row().kids[1]!.textContent;
+      const mic = roots.dictate!.kids.at(-1)!.kids[0]!;
+      const sound = async (v: number) => {
+        port!.onmessage!({ data: new Float32Array(100).fill(v) });
+        await settle();
+      };
+      expect(roots.capture!.kids).toEqual([]);
+      mic.on.click!({});
+      expect(text()).toBe("Turning on the microphone…");
+      await settle();
+      expect(text()).toContain("speak now");
+      // 静音的麦克风：说出来是哪个；有了声音就不说了
+      await sound(0);
+      jest.advanceTimersByTime(2_600);
+      expect(text()).toContain("No sound yet from “USB Mic”");
+      level = 0.1;
+      await sound(0.3);
+      expect(text()).toContain("speak now");
+      jest.advanceTimersByTime(100);
+      const heights = row().kids[0]!.kids.map((b) => b.style.height);
+      expect([heights[0], heights.at(-1)]).toEqual(["2px", "13px"]);
+      expect(row().kids[2]!.textContent).toBe("0:02");
+      words = "open the";
+      await sound(0.3);
+      expect(text()).toBe("open the");
+
+      // Esc：只取消录音，不传到输入框（那里的 Esc 会停下 jade）
+      const swallowed: string[] = [];
+      for (const fn of [...keys]) fn({ key: "Escape", preventDefault: () => swallowed.push("default"), stopPropagation: () => swallowed.push("propagation") });
+      await settle();
+      expect(swallowed).toEqual(["default", "propagation"]);
+      expect([calls.at(-1), roots.capture!.kids.length, keys.size]).toEqual(["cancel", 0, 0]);
+
+      // 完成按钮：和再点一次麦克风一样
+      mic.on.click!({});
+      await settle();
+      await sound(0.3);
+      jest.advanceTimersByTime(1_000);
+      for (let i = 0; i < 200; i++) await sound(0.3);
+      row().kids[4]!.on.click!({});
+      expect(text()).toBe("open the");
+      await settle();
+      expect([calls.at(-1), roots.capture!.kids.length]).toEqual(["finish", 0]);
+
+      // 按住说话：屏幕底部也写着听到的字，没有按钮
+      key!("down");
+      await settle();
+      words = "stop it";
+      await sound(0.3);
+      expect(notes.at(-1)).toBe("stop it  · let go to send");
+      expect([row().kids[3]!.style.display, row().kids[4]!.style.display]).toEqual(["none", "none"]);
+      key!("cancel");
+      expect([notes.at(-1), roots.capture!.kids.length]).toEqual([undefined, 0]);
+    } finally {
+      jest.useRealTimers();
+      for (const off of offs) off();
+      for (const [k, d] of before) {
+        if (d) Object.defineProperty(globalThis, k, d);
+        else delete (globalThis as Record<string, unknown>)[k];
+      }
+    }
+  });
+
   test("while the microphone is on no reply is read aloud; a recording stays with the folder it was started in and ends when that changes", async () => {
     const clicks: (() => void)[] = [];
     const element = () => ({ style: {}, append() {}, replaceChildren() {}, setAttribute() {}, addEventListener: (_: string, fn: () => void) => void clicks.push(fn) });
     const spoken: string[] = [];
     const fakes: Record<string, unknown> = {
-      document: { createElement: element, createElementNS: element },
+      document: { createElement: element, createElementNS: element, addEventListener() {}, removeEventListener() {} },
       // 一直等着用户回答能不能用麦克风
       navigator: { mediaDevices: { getUserMedia: () => new Promise(() => {}) } },
       AudioWorkletNode: class {},
@@ -211,6 +353,7 @@ describe("the browser half", () => {
         icon: element, toast() {}, screenNote() {},
       } as unknown as WebContext;
       voiceWeb({ composer: (slot: { render(root: HTMLElement, ctx: WebContext): () => void }) => void offs.push(slot.render(element() as unknown as HTMLElement, ctx)) } as unknown as WebAPI);
+      const micAt = clicks.length - 1;
       await Bun.sleep(1);
       const reply = (text: string) => event!({ kind: "reply", session: "s", text });
       reply("one");
@@ -227,7 +370,7 @@ describe("the browser half", () => {
       const update = () => changed.forEach((fn) => fn());
       page.session = undefined;
       update();
-      const mic = clicks.at(-1)!;
+      const mic = clicks[micAt]!;
       mic();
       // 又点一下、同时按住右 Ctrl：还是只录一段
       mic();

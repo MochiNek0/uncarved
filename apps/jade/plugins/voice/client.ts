@@ -1,6 +1,7 @@
 // jade/voice 的浏览器一半：输入框下面的麦克风按钮（听写）和喇叭按钮（朗读回复，默认关）。
 //
 // 听写：点一下开始录，再点一下停；一边录一边把声音交给服务端识别，停下后字放进录音开始时那个会话的输入框，不自动发送。
+// 录着时输入框里多一行：跟着麦克风音量走的波形、到现在听到的字、录了多久、取消和完成。没有它就不知道录进去没有、听对了没有。
 // 界面的 CSP 只许 'self' 的脚本，所以录音用的 AudioWorklet 就是这个文件自己：在 worklet 里加载时只登记下面的 Capture。
 // 朗读：用系统的声音（speechSynthesis），只用本机的，联网的会把回复发给别人。开始录音、用户又发了话就停。
 
@@ -12,7 +13,14 @@ const EN = {
   dictate: "Voice input",
   dictateHint: "Voice input: what you say is put in the message box",
   holdHint: "In any window, hold the right Ctrl key and speak: it is sent when you let go",
+  opening: "Turning on the microphone…",
+  speak: "Listening, speak now…",
+  silent: (mic: string) => `No sound yet${mic ? ` from “${mic}”` : ""}. If you are speaking, check that the microphone is not muted and is the right one.`,
+  cancel: "Cancel (Esc)",
+  level: "Microphone level",
   listening: "Listening… let go to send",
+  hearing: (text: string) => `${text}  · let go to send`,
+  holdSilent: "No sound from the microphone yet",
   sent: (text: string) => `Sent to jade: ${text}`,
   notSent: (text: string) => `Not sent, another session is open now. You said: ${text}`,
   holdInstall: "Voice input is not installed yet: click the microphone under jade's message box",
@@ -37,7 +45,14 @@ const ZH: typeof EN = {
   dictate: "语音输入",
   dictateHint: "语音输入：说的话变成字，放进输入框",
   holdHint: "在任何窗口里按住右 Ctrl 说话，松开就发出去",
+  opening: "正在打开麦克风…",
+  speak: "正在听，请说话…",
+  silent: (mic: string) => `还没有听到声音${mic ? `（正在用“${mic}”）` : ""}。如果你在说话，看看麦克风是不是静音了、选对了没有。`,
+  cancel: "取消（Esc）",
+  level: "麦克风的音量",
   listening: "正在听… 松开发送",
+  hearing: (text: string) => `${text}  · 松开发送`,
+  holdSilent: "麦克风还没有声音",
   sent: (text: string) => `已发给 jade：${text}`,
   notSent: (text: string) => `没有发：现在打开的是另一个会话。你说的是：${text}`,
   holdInstall: "语音输入还没装：点一下 jade 输入框下面的麦克风",
@@ -63,6 +78,10 @@ const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** 录音最多这么久，到了自己停、照常识别 */
 const MAX_MS = 600_000;
+/** 录了这么久一点声音都没有：说出来 */
+const SILENT_MS = 2500;
+/** 声音的峰值不到这么大算没有声音（静音的麦克风全是 0，安静的房间约 0.002） */
+const SOUND = 0.01;
 /** 比这还短的当作点错了 */
 const MIN_SECONDS = 0.3;
 const READ_KEY = "jade.voice.read";
@@ -99,6 +118,129 @@ function label(b: HTMLButtonElement, text: string): void {
 const hush = () => globalThis.speechSynthesis?.cancel();
 /** 开着麦克风的（听写按钮）：这时不朗读，不然念的话也录进去了 */
 const listening = new Set<object>();
+
+// ---------- 录着的时候给用户看的那一行 ----------
+
+/** 正在录的一段。按钮和那一行是两个插槽，从这里通气；同时只录一段 */
+interface Capture {
+  phase: "asking" | "recording" | "thinking";
+  /** 到现在听到的字 */
+  text: string;
+  /** 开始录的时刻；还没开始时没有 */
+  since?: number;
+  /** 录了一会儿一点声音都没有 */
+  silent: boolean;
+  /** 麦克风的名字 */
+  mic: string;
+  /** 按住说话：松开就停，不用按钮 */
+  hold: boolean;
+  /** 这会儿的音量，0 到 1 */
+  level(): number;
+  stop(): void;
+  cancel(): void;
+}
+let capture: Capture | undefined;
+const watchers = new Set<() => void>();
+const show = (c: Capture | undefined) => {
+  capture = c;
+  for (const fn of [...watchers]) fn();
+};
+
+const BARS = 28;
+const clock = (ms: number) => {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+
+function renderCapture(root: HTMLElement, ctx: WebContext): () => void {
+  /** 画着的那一段；换了一段才重画，字和波形原地改 */
+  let drawn: { of: Capture; update(): void; close(): void } | undefined;
+  const open = (c: Capture) => {
+    const m = msg(ctx.locale);
+    const row = document.createElement("div");
+    Object.assign(row.style, { display: "flex", alignItems: "center", gap: "10px", padding: "6px 0", fontSize: "var(--text-sm)" });
+    const wave = document.createElement("span");
+    wave.setAttribute("role", "img");
+    wave.setAttribute("aria-label", m.level);
+    Object.assign(wave.style, { display: "inline-flex", alignItems: "center", gap: "2px", height: "24px", flex: "none", color: "var(--error)" });
+    const bars = Array.from({ length: BARS }, () => {
+      const bar = document.createElement("span");
+      Object.assign(bar.style, { width: "2px", height: "2px", borderRadius: "1px", background: "currentColor" });
+      return bar;
+    });
+    wave.append(...bars);
+    const text = document.createElement("div");
+    text.setAttribute("aria-live", "polite");
+    // 字多了只留最后三行：刚说的在下面
+    Object.assign(text.style, { flex: "1", minWidth: "0", lineHeight: "20px", maxHeight: "60px", overflow: "hidden", overflowWrap: "anywhere" });
+    const time = document.createElement("span");
+    time.className = "t-dim";
+    Object.assign(time.style, { flex: "none", fontVariantNumeric: "tabular-nums" });
+    const act = (icon: string, title: string, run: () => void) => {
+      const b = button();
+      b.append(ctx.icon(icon, { size: 15 }));
+      label(b, title);
+      // 光标留在输入框里
+      b.addEventListener("mousedown", (e) => e.preventDefault());
+      b.addEventListener("click", run);
+      return b;
+    };
+    const cancel = act("close", m.cancel, () => c.cancel());
+    const done = act("done", m.stop, () => c.stop());
+    row.append(wave, text, time, cancel, done);
+    root.replaceChildren(row);
+
+    const levels = bars.map(() => 0);
+    const tick = () => {
+      if (c.phase !== "recording") return;
+      levels.shift();
+      levels.push(Math.min(1, c.level() * 5));
+      bars.forEach((bar, i) => (bar.style.height = `${2 + Math.round(levels[i]! * 22)}px`));
+      time.textContent = clock(Date.now() - (c.since ?? Date.now()));
+    };
+    const timer = setInterval(tick, 50);
+    // 输入框里的 Esc 是停下 jade 正在做的事：录着时先只取消录音
+    const esc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.isComposing || c.hold || c.phase === "thinking") return;
+      e.preventDefault();
+      e.stopPropagation();
+      c.cancel();
+    };
+    document.addEventListener("keydown", esc, true);
+    const update = () => {
+      const waiting = c.phase === "asking" ? m.opening : c.phase === "thinking" ? m.thinking : c.silent ? m.silent(c.mic) : m.speak;
+      text.textContent = c.text || waiting;
+      text.className = c.text ? "" : c.silent && c.phase === "recording" ? "t-warn" : "t-dim";
+      text.scrollTop = text.scrollHeight;
+      wave.style.opacity = c.phase === "recording" ? "1" : "0.4";
+      cancel.style.display = c.hold || c.phase === "thinking" ? "none" : "";
+      done.style.display = c.hold || c.phase !== "recording" ? "none" : "";
+    };
+    drawn = {
+      of: c,
+      update,
+      close() {
+        clearInterval(timer);
+        document.removeEventListener("keydown", esc, true);
+        root.replaceChildren();
+      },
+    };
+  };
+  const draw = () => {
+    if (drawn && drawn.of !== capture) {
+      drawn.close();
+      drawn = undefined;
+    }
+    if (capture && !drawn) open(capture);
+    drawn?.update();
+  };
+  watchers.add(draw);
+  draw();
+  return () => {
+    watchers.delete(draw);
+    drawn?.close();
+  };
+}
 
 // ---------- 听写 ----------
 
@@ -149,6 +291,8 @@ interface Recording {
   stop(): Promise<number>;
   /** 不要了 */
   drop(): void;
+  /** 这会儿的音量，0 到 1 */
+  level(): number;
 }
 
 function release(audio: AudioContext, stream?: MediaStream): void {
@@ -167,7 +311,12 @@ async function record(audio: AudioContext, stream: MediaStream, give: (samples: 
     n += e.data.length;
     if (e.data.length) give(e.data);
   };
-  audio.createMediaStreamSource(stream).connect(node);
+  const source = audio.createMediaStreamSource(stream);
+  source.connect(node);
+  const meter = audio.createAnalyser();
+  meter.fftSize = 1024;
+  source.connect(meter);
+  const wave = new Float32Array(meter.fftSize);
   // 麦克风拔了
   for (const t of stream.getTracks()) t.addEventListener("ended", ended);
   const drop = () => {
@@ -185,6 +334,10 @@ async function record(audio: AudioContext, stream: MediaStream, give: (samples: 
       return n / audio.sampleRate;
     },
     drop,
+    level() {
+      meter.getFloatTimeDomainData(wave);
+      return Math.sqrt(wave.reduce((sum, v) => sum + v * v, 0) / wave.length);
+    },
   };
 }
 
@@ -200,6 +353,8 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
     ctx.screenNote?.(text);
     if (ms) noteTimer = setTimeout(() => ctx.screenNote?.(undefined), ms);
   };
+  /** 这个按钮在录的，显示在那一行里 */
+  let mine: Capture | undefined;
   /** 正在录的 */
   let stop: (() => void) | undefined;
   let drop: (() => void) | undefined;
@@ -225,10 +380,16 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
     b.disabled = phase === "thinking" || phase === "asking" || (!on && !usable());
     root.append(box);
   };
+  const clear = () => {
+    // 换了会话，新的按钮可能已经在录了：它的不动
+    if (mine && capture === mine) show(undefined);
+    mine = undefined;
+  };
   const go = (p: typeof phase) => {
     phase = p;
     if (p === "asking" || p === "recording") listening.add(b);
     else listening.delete(b);
+    if (p === "idle") clear();
     if (!disposed) draw();
   };
 
@@ -309,7 +470,17 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
       if (hold) note(text, 5000);
     };
     if (hold) note(m.listening);
+    const it: Capture = (mine = { phase: "asking", text: "", silent: false, mic: "", hold, level: () => 0, stop: () => stop?.(), cancel: () => dismiss() });
+    /** 有变化：那一行和屏幕底部的字都换 */
+    const tell = () => {
+      if (capture !== it) return;
+      show(it);
+      // 屏幕底部只有一行：留最后说的
+      if (hold && it.phase === "recording") note(it.text ? m.hearing(it.text.length > 30 ? `…${it.text.slice(-30)}` : it.text) : it.silent ? m.holdSilent : m.listening);
+    };
     go("asking");
+    show(it);
+    let sound = false;
     let audio: AudioContext;
     try {
       audio = new AudioContext();
@@ -321,8 +492,20 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
     const id = ctx.call<string>("voice@1", "listen", [audio.sampleRate], at);
     let sending: Promise<unknown> = id;
     const give = (samples: Float32Array) => {
+      if (!sound && samples.some((v) => Math.abs(v) >= SOUND)) {
+        sound = true;
+        if (it.silent) {
+          it.silent = false;
+          tell();
+        }
+      }
       const pcm = toBase64(pcm16([samples]));
-      sending = sending.then(async () => ctx.call("voice@1", "hear", [await id, pcm], at));
+      sending = sending.then(async () => {
+        const text = await ctx.call<string | null>("voice@1", "hear", [await id, pcm], at);
+        if (typeof text !== "string" || !text || text === it.text) return;
+        it.text = text;
+        tell();
+      });
       // 出了错在停下时说
       sending.catch(() => {});
     };
@@ -352,20 +535,31 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
       return go("idle");
     }
     const timer = setTimeout(() => stop?.(), MAX_MS);
+    const quiet = setTimeout(() => {
+      if (sound) return;
+      it.silent = true;
+      tell();
+    }, SILENT_MS);
     drop = () => {
       clearTimeout(timer);
+      clearTimeout(quiet);
       rec.drop();
       cancel();
     };
     stop = () => {
       clearTimeout(timer);
+      clearTimeout(quiet);
       stop = drop = undefined;
       void finish();
     };
+    Object.assign(it, { phase: "recording", since: Date.now(), mic: stream.getAudioTracks()[0]?.label ?? "", level: rec.level });
     go("recording");
+    tell();
 
     const finish = async () => {
       go("thinking");
+      it.phase = "thinking";
+      tell();
       if (hold) note(m.thinking);
       try {
         const seconds = await rec.stop();
@@ -403,6 +597,13 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
     drop?.();
     stop = drop = undefined;
     listening.delete(b);
+    clear();
+  };
+  /** 用户点了取消、按了 Esc */
+  const dismiss = () => {
+    if (phase !== "asking" && phase !== "recording") return;
+    abandon();
+    go("idle");
   };
 
   let held = false;
@@ -538,6 +739,7 @@ function renderReader(root: HTMLElement, ctx: WebContext): () => void {
 
 export default function (web: WebAPI) {
   const when = (ctx: WebContext) => ctx.cwd !== undefined;
+  web.composer({ id: "capture", title: (loc) => msg(loc).dictate, align: "above", when, render: renderCapture });
   web.composer({ id: "read", title: (loc) => msg(loc).readOff, align: "right", order: 90, when, render: renderReader });
   web.composer({ id: "dictate", title: (loc) => msg(loc).dictate, align: "right", order: 100, when, render: renderMic });
 }

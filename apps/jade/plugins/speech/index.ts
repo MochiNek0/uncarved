@@ -40,9 +40,15 @@ export default definePlugin({
         }
       },
       transcribe: (wav, signal) => transcribe(ctx.home, wav, signal),
-      listen(rate) {
+      listen(rate, onText) {
         if (!Number.isInteger(rate) || rate < 8000 || rate > 192_000) throw new Error(`cannot listen at ${rate} Hz`);
-        const it = listen(ctx.home, rate);
+        const it = listen(ctx.home, rate, (text) => {
+          try {
+            onText?.(text);
+          } catch {
+            // 看字的出错不连累听写
+          }
+        });
         const mine: Listening = {
           write: (pcm) => it.write(pcm),
           finish: (signal) => it.finish(signal).finally(() => open.delete(mine)),

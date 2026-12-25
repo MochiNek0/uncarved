@@ -44,6 +44,9 @@ export interface SpeechService {
   install(signal: AbortSignal, say: (line: string, percent?: number) => void): Promise<void>;
   /** 转写一个 wav 文件，每句带时间；底下垫着音乐时先分出人声（电脑正在放的声音用它）。没装时 reject */
   transcribe(wav: string, signal: AbortSignal): Promise<Heard>;
-  /** 开始听写对着麦克风说的话，rate 是采样率（Hz）。马上返回，趁用户说话加载模型；没装时抛错 */
-  listen(rate: number): Listening;
+  /**
+   * 开始听写对着麦克风说的话，rate 是采样率（Hz）。马上返回，趁用户说话加载模型；没装时抛错。
+   * onText：说着的时候隔一会儿收到一次到现在听到的全部的字，给说话的人看听对了没有；还会变，以 finish 的为准
+   */
+  listen(rate: number, onText?: (text: string) => void): Listening;
 }

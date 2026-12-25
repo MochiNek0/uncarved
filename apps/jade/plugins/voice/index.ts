@@ -48,7 +48,7 @@ export default definePlugin({
       if (!s) throw new Error("speech recognition comes from the jade/speech plugin, which is not on");
       return s;
     };
-    const recordings = new Map<string, { it: Listening; left: number; quiet: ReturnType<typeof setTimeout> }>();
+    const recordings = new Map<string, { it: Listening; text: string; left: number; quiet: ReturnType<typeof setTimeout> }>();
     let last = 0;
     const take = (id: string) => {
       const r = recordings.get(id);
@@ -73,9 +73,12 @@ export default definePlugin({
       install: async () => need().install(ctx.signal, (_line, percent) => percent !== undefined && emit({ kind: "install", percent })),
       listen(rate) {
         if (recordings.size >= MAX_RECORDINGS) throw new Error("too many recordings are going on at once; stop one of them first");
-        const it = need().listen(rate);
         const id = String(++last);
-        recordings.set(id, { it, left: rate * 2 * MAX_SECONDS, quiet: after(id, FIRST_MS) });
+        const it = need().listen(rate, (text) => {
+          const r = recordings.get(id);
+          if (r) r.text = text;
+        });
+        recordings.set(id, { it, text: "", left: rate * 2 * MAX_SECONDS, quiet: after(id, FIRST_MS) });
         return id;
       },
       hear(id, pcm) {
@@ -91,6 +94,7 @@ export default definePlugin({
         clearTimeout(r.quiet);
         r.quiet = after(id, QUIET_MS);
         r.it.write(bytes);
+        return r.text;
       },
       cancel,
       async finish(id, session) {
