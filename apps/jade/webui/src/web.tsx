@@ -17,6 +17,7 @@ import { createApp, type Storage } from "./app.ts";
 import { installClipboard } from "./clipboard.ts";
 import { messages } from "./i18n.ts";
 import { pickFiles } from "./images.ts";
+import { savedPlace, savePlace } from "./resume.ts";
 import type { SendFile } from "./uploads.ts";
 import type { PanelHost, TermHandle } from "./panel.ts";
 import { prefs } from "./prefs.ts";
@@ -557,15 +558,28 @@ if (inShell) {
 }
 
 if (info.home) {
-  void app.boot(info.folder ?? undefined, info.home).finally(() =>
+  // 这个标签页上次看着的对话（resume.ts）：先取出来，下面的 effect 会改它。启动时给了文件夹也照样：新开的标签页没有它
+  const place = inShell ? undefined : savedPlace();
+  void app.boot(info.folder ?? undefined, info.home).finally(() => {
+    if (place && !app.state.current && !app.state.page) void app.openSession(place.ws, place.session);
+    if (!inShell) {
+      createRoot(() =>
+        createEffect(() => {
+          const s = app.state.current ? app.state.sessions[app.state.current] : undefined;
+          // 还没说过话的不记：重新加载时它已经没了
+          if (!s) savePlace(undefined);
+          else if (!s.watch && !s.loading && s.items.length) savePlace({ ws: s.ws, session: s.id });
+        }),
+      );
+    }
     createRoot((dispose) =>
       createEffect(() => {
         if (app.state.listing) return;
         hideSplash();
         dispose();
       }),
-    ),
-  );
+    );
+  });
 } else {
   hideSplash();
 }

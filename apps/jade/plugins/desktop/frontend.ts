@@ -16,6 +16,7 @@ import type { Keys } from "../keys/types.ts";
 import type { Models } from "../models/types.ts";
 import type { CardBlock, FileChange, Renderers } from "../renderers/types.ts";
 import type { SessionIndex } from "../sessions/types.ts";
+import { sweepUploads, uploadsOf } from "./uploads.ts";
 import type { Undo } from "../undo/types.ts";
 import type { Withdraw } from "../withdraw/types.ts";
 import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, type Replayed, replayOf, withThumbs } from "./items.ts";
@@ -692,7 +693,10 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         if (!opts.sessions.delete || opts.sessions.canDelete?.() === false) throw new RpcFailure(NOT_FOUND, "this jade cannot delete sessions");
         const ids = p.sessions;
         if (!Array.isArray(ids) || !ids.every((x) => typeof x === "string" && x)) throw new RpcFailure(BAD_PARAMS, '"sessions" must be a list of session ids');
+        // 传上来的文件跟着对话删（uploads.ts）；看不了、删不掉只是多留着，不影响删对话
+        const uploads = await uploadsOf(home, ids as string[]).catch(() => undefined);
         const deleted = new Set((await opts.sessions.delete(ids as string[])).map((x) => x.toLowerCase()));
+        if (uploads && deleted.size) void sweepUploads(home, uploads).catch((e: unknown) => process.stderr.write(`jade: cleaning up uploaded files failed: ${e instanceof Error ? e.message : String(e)}\n`));
         // 返回调用方给的写法；删不掉的（还开着）单列
         return { deleted: (ids as string[]).filter((x) => deleted.has(x.toLowerCase())), kept: (ids as string[]).filter((x) => !deleted.has(x.toLowerCase())) };
       }

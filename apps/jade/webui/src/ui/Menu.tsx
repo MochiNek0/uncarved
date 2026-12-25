@@ -74,10 +74,11 @@ export function Menu(props: {
       if (!props.onEscape?.()) close();
     }
   };
-  document.addEventListener("mousedown", outside);
+  // pointerdown：iOS 上点在不能点的地方没有 mousedown
+  document.addEventListener("pointerdown", outside);
   document.addEventListener("keydown", esc, true);
   onCleanup(() => {
-    document.removeEventListener("mousedown", outside);
+    document.removeEventListener("pointerdown", outside);
     document.removeEventListener("keydown", esc, true);
   });
   return (

@@ -15,7 +15,7 @@ import { Dialogs } from "./Dialogs.tsx";
 import { keySpec } from "../keys.ts";
 import { backCloses } from "../back.ts";
 import { I } from "./icons.tsx";
-import { narrow, prefs } from "../prefs.ts";
+import { narrow, prefs, touch } from "../prefs.ts";
 import { DIFF, panel, panelLayout, type PanelHost } from "../panel.ts";
 import { Overview } from "./Overview.tsx";
 import { Setup } from "./Setup.tsx";
@@ -76,6 +76,9 @@ const m = messages(
     newInFolder: "New session in this folder",
     deleteFolder: "Delete this folder's sessions and remove it from the list",
     deleteSession: "Delete this session",
+    sessionActions: "More actions",
+    rename: "Rename",
+    copyIdShort: "Copy session ID",
     renameSession: "Rename (double-click the title too)",
     renameHint: "Enter saves · Esc cancels · empty for the automatic title",
     copyId: (id: string) => `Copy the session ID (${id})`,
@@ -121,6 +124,9 @@ const m = messages(
     newInFolder: "在这个文件夹里新建会话",
     deleteFolder: "删除这个文件夹的会话，并把它从列表中移除",
     deleteSession: "删除这个会话",
+    sessionActions: "更多操作",
+    rename: "重命名",
+    copyIdShort: "复制会话 ID",
     renameSession: "重命名（也可以双击标题）",
     renameHint: "回车保存 · Esc 取消 · 留空恢复自动标题",
     copyId: (id) => `复制会话 ID（${id}）`,
@@ -283,14 +289,18 @@ export function Shell(props: { app: App; host: Host }) {
   window.addEventListener("click", onMenu);
   onCleanup(() => window.removeEventListener("click", onMenu));
 
-  // 手机上盖满屏幕的三样，从上到下：设置、侧栏、右栏
-  const covered = createMemo(() => narrow() && (!!st.settings || drawer() || changes.shown()));
+  // 手机上返回键先收起的，从上到下：设置、侧栏、右栏、插件的页（定时任务）、子 Agent 的对话、轨迹
+  const shown = () => (st.current ? st.sessions[st.current] : undefined);
+  const covered = createMemo(() => narrow() && (!!st.settings || drawer() || changes.shown() || !!st.page || !!shown()?.watch || (!!shown() && !!viewOf(shown()!))));
   const layers = backCloses({
     open: covered,
     close: () => {
       if (st.settings) a.closeSettings();
       else if (drawer()) setDrawer(false);
-      else prefs.setReviewOpen(false);
+      else if (changes.shown()) prefs.setReviewOpen(false);
+      else if (st.page) a.showPage(undefined);
+      else if (shown()?.watch) void a.unwatch(st.current!);
+      else if (st.current) a.showView(st.current, "chat");
     },
   });
   createEffect(on(covered, layers.changed));
@@ -1005,6 +1015,37 @@ function Workspace(props: { app: App; ws: string }) {
                   </Show>
                   {/* 在跑：左边的点在闪，不再加转圈 */}
                   <Marks attention={phase() === "attention"} />
+                  <Show
+                    when={!touch()}
+                    fallback={
+                      /* 触屏：几个按钮收进一个菜单，标题才放得下，也不容易按错。点它不算点这一行 */
+                      <span class="session-menu-box" onClick={(e) => e.stopPropagation()}>
+                        <Menu
+                          class="session-menu"
+                          align="right"
+                          title={m().sessionActions}
+                          button={<I.more size={16} />}
+                          onOpen={() => setTimeout(() => document.querySelector(".session-menu .menu-pop")?.scrollIntoView({ block: "nearest" }))}
+                        >
+                          {(close) => {
+                            const item = (icon: JSX.Element, label: string, run: () => void) => (
+                              <button class="menu-item" onClick={() => (close(), run())}>
+                                {icon} {label}
+                              </button>
+                            );
+                            return (
+                              <div class="menu-list">
+                                <Show when={canRename()}>{item(<I.pencil size={14} />, m().rename, rename)}</Show>
+                                {item(<I.id size={14} />, m().copyIdShort, () => void navigator.clipboard?.writeText(r.id).then(() => props.app.toast(m().idCopied, "info")).catch(() => {}))}
+                                <Show when={s()}>{item(<I.close size={14} />, m().closeSession, () => void props.app.closeSession(r.id))}</Show>
+                                {item(<I.remove size={14} />, m().deleteSession, () => void props.app.deleteSession(props.ws, r.id))}
+                              </div>
+                            );
+                          }}
+                        </Menu>
+                      </span>
+                    }
+                  >
                   <Show when={canRename()}>
                     <button
                       class="icon-button"
@@ -1039,6 +1080,7 @@ function Workspace(props: { app: App; ws: string }) {
                     >
                       <I.close />
                     </button>
+                  </Show>
                   </Show>
                   </Show>
                 </div>

@@ -1,5 +1,5 @@
 // 页面传上来的文件（docs/design/remote.md 4.6）：手机上的文件不在这台电脑上，原样存到 $JADE_HOME/uploads 下，
-// 路径写进消息里，由模型按需读。每个文件一个目录，名字不变；不自动删，恢复会话后还读得到。读它不用问：jade/scratch 登记了这个目录
+// 路径写进消息里，由模型按需读。每个文件一个目录，名字不变；恢复会话后还读得到，删对话时一起删（plugins/desktop/uploads.ts）。读它不用问：jade/scratch 登记了这个目录
 
 import { randomBytes } from "node:crypto";
 import { createWriteStream } from "node:fs";

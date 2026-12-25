@@ -3523,6 +3523,27 @@ header.title.bare {
 .input-actions .model-picker .label {
   max-width: 260px;
 }
+/* 放不下时缩的是模型名（省略号），按钮都不缩，发送总在里面 */
+.input-actions > button,
+.input-actions .menu-button > svg,
+.input-actions .menu-button > :not(.label) {
+  flex: none;
+}
+.input-actions .model-picker,
+.input-actions .composer-action-slot:has(.model-picker) {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.input-actions .model-picker .menu-button {
+  min-width: 0;
+  max-width: 100%;
+}
+.input-actions .model-picker .label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 button.round {
   width: 30px;
   height: 30px;
@@ -3883,6 +3904,10 @@ dl.meta dd {
   font-weight: 600;
   padding: 2px 8px 12px;
 }
+/* 只在手机上自己是一行 */
+.settings-tabs {
+  display: contents;
+}
 .settings-page {
   flex: 1;
   min-width: 0;
@@ -4082,14 +4107,84 @@ dl.meta dd {
   .composer {
     padding: 0 8px 8px;
   }
-  .input-actions .model-picker .label {
-    max-width: 130px;
+  .input-box {
+    padding: 14px 10px 8px;
+    gap: 10px;
   }
-  .input-actions .mode-menu .label {
+  .input-box textarea {
+    padding: 0 6px;
+  }
+  .input-box .grow ~ textarea {
+    padding-right: 30px;
+  }
+  /* 左边一组图标（附件、权限模式、朗读），右边模型和发送；下拉的箭头不画，留出空来 */
+  .input-actions {
+    gap: 0;
+  }
+  /* 一样大：图标 15（同电脑上），能点的范围 30×36；发送、停止是 28 的圆 */
+  .input-actions .icon-button,
+  .input-actions .mode-menu .menu-button,
+  .input-actions .composer-action-slot:not(.model-picker, .mode-menu, :has(.menu)) button {
+    width: 30px;
+    height: 36px;
+    min-width: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+  .input-actions .icon-button > svg,
+  .input-actions .mode-menu .menu-button > svg,
+  .input-actions .composer-action-slot:not(.model-picker, .mode-menu, :has(.menu)) button > svg {
+    width: 15px;
+    height: 15px;
+  }
+  .input-actions button.round {
+    width: 28px;
+    height: 28px;
+    min-height: 28px;
+  }
+  .input-actions button.round.send > svg {
+    width: 15px;
+    height: 15px;
+  }
+  /* 图标的左边和上面的字对齐 */
+  .input-actions > .icon-button:first-child {
+    margin-left: -1px;
+  }
+  .input-actions > .icon-button:first-child,
+  .input-actions .mode-menu {
+    order: -2;
+  }
+  .input-actions .voice-read {
+    order: -1;
+  }
+  .input-actions .mode-menu .label,
+  .input-actions .mode-menu .label ~ svg,
+  .input-actions .mode-menu .label ~ .icon,
+  .input-actions .model-picker .menu-button > :not(.label) {
     display: none;
+  }
+  .input-actions .model-picker .label {
+    font-size: var(--text-sm);
+  }
+  .input-actions .round {
+    margin-left: 4px;
   }
   .menu-pop {
     max-width: calc(100vw - 16px);
+  }
+  /* 选项多时（定时任务的时间）缩一点，还放不下就横着滑 */
+  div.segmented.fill {
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  div.segmented.fill button {
+    flex: none;
+    padding: 0 10px;
+  }
+  /* 标题的地方本来就窄；要复制 ID，侧栏里那一行的菜单里有 */
+  header.title .copy-id {
+    display: none;
   }
   .inspector {
     position: fixed;
@@ -4125,26 +4220,68 @@ dl.meta dd {
     width: 100vw;
     height: 100%;
     max-height: none;
+    border: none;
     border-radius: 0;
+    position: relative;
   }
+  /* 上面一行"设置"和关闭，下面一行页名：和标题栏的"对话 / 轨迹"（.view-tabs）一个样子 */
   .settings-nav {
     width: auto;
-    flex-direction: row;
-    overflow-x: auto;
-    scrollbar-width: none;
+    gap: 0;
+    background: none;
     border-right: none;
     border-bottom: 1px solid var(--border);
-    padding: 8px;
-  }
-  .settings-nav .nav-item {
-    width: auto;
-    white-space: nowrap;
+    padding: 0;
   }
   .settings-title {
+    padding: 0 16px;
+    line-height: 48px;
+    font-size: var(--text-lg);
+  }
+  .settings-close {
+    top: 6px;
+    right: 8px;
+  }
+  .settings-tabs {
+    display: flex;
+    gap: 20px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 0 16px;
+    margin-bottom: -1px;
+    /* 两头淡出：看得出还能滑 */
+    mask-image: linear-gradient(to right, transparent, #000 16px, #000 calc(100% - 16px), transparent);
+  }
+  .settings-tabs .nav-item,
+  .settings-tabs .nav-item:hover:not(:disabled) {
+    flex: none;
+    width: auto;
+    min-height: 40px;
+    padding: 0;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    background: none;
+    color: var(--fg-dim);
+    white-space: nowrap;
+  }
+  .settings-tabs .nav-item.on,
+  .settings-tabs .nav-item.on:hover:not(:disabled) {
+    color: var(--fg);
+    font-weight: 500;
+    border-bottom-color: var(--fg);
+  }
+  .settings-tabs .nav-item svg {
     display: none;
   }
   .settings-page {
     padding: 16px 16px;
+    /* 关闭按钮照 .settings 放，不跟着页滚走 */
+    position: static;
+  }
+  /* 选中的页名就在上面 */
+  .settings-page h2 {
+    display: none;
   }
   .toasts {
     bottom: 120px;
@@ -4232,14 +4369,22 @@ dl.meta dd {
   .workspace-row .icon-button {
     visibility: visible;
   }
-  .session.current .icon-button {
-    display: inline-flex;
+  /* 会话的操作在 ⋯ 菜单里（Shell.tsx） */
+  .session-menu-box {
+    flex: none;
+    margin-right: -8px;
   }
-  .session.current .when {
-    display: none;
+  .session-menu .menu-button {
+    min-width: 32px;
+    justify-content: center;
+    color: var(--fg-dim);
+    border: none;
+    background: none;
   }
-  .session.current .icon-button {
-    min-width: 30px;
+  .session-menu .menu-item {
+    align-items: center;
+    padding: 8px 10px;
+    white-space: nowrap;
   }
   .panel-term-screen {
     touch-action: none;
@@ -4260,6 +4405,14 @@ dl.meta dd {
 }
 .shell.narrow.no-controls .side-top {
   margin-bottom: 0;
+}
+/* 手机横过来、平板：没有窄到 720，也不留 */
+@media (hover: none) and (pointer: coarse) {
+  .shell.no-controls .window-bar,
+  .shell.no-controls .side-top {
+    height: 0;
+    margin-bottom: 0;
+  }
 }
 
 /* ---------- 没有会话时：标志、问句和输入框在中间 ---------- */
@@ -5190,6 +5343,53 @@ button.switch.on .switch-knob {
 .state-dot.off {
   background: var(--fg-dim);
   opacity: 0.5;
+}
+
+/* 手机上：说明用整行的宽度，下拉框、搜索框在它下面自己一行；插件的编号下面的列表里有 */
+@media (max-width: 720px) {
+  .plugin-card-head .tag {
+    display: none;
+  }
+  .plugin-card-desc {
+    margin-left: 0;
+  }
+  .plugin-field:has(> .select-menu) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .plugin-field .select-menu > .menu-button {
+    width: 100%;
+    max-width: none;
+    justify-content: space-between;
+  }
+  .plugin-field .select-menu .menu-pop {
+    left: 0;
+    right: 0;
+    max-width: none;
+  }
+  .plugin-field > button.small {
+    white-space: nowrap;
+    flex: none;
+  }
+  .plugin-card input {
+    height: 40px;
+  }
+  .set-row-hint {
+    overflow-wrap: anywhere;
+  }
+  .set-head:has(> .search-field) {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .search-field {
+    height: 40px;
+  }
+  .search-field input {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
 }
 
 /* ---------- 模型的单价（"模型"页，模型的齿轮里） ---------- */

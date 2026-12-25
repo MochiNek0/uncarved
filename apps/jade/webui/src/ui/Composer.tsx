@@ -10,6 +10,7 @@ import type { App, Attachment } from "../app.ts";
 import { hostText } from "../host-text.ts";
 import { locale, messages } from "../i18n.ts";
 import { sendableImage } from "../images.ts";
+import { savedDraft, saveDraft } from "../resume.ts";
 import { sizeText, startUpload, withFiles, type SendFile, type Upload } from "../uploads.ts";
 import { touch } from "../prefs.ts";
 import { resolveText, slots } from "../slots.ts";
@@ -114,6 +115,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   const [hidden, setHidden] = createSignal(false);
   /** 放大了：写长的要求时看得全；发出去后还原 */
   const [big, setBig] = createSignal(false);
+  /** 触屏上字多了才有放大的按钮：平时输入框一行，跟着内容长高 */
+  const growable = () => !touch() || big() || text().length > 80 || text().split("\n").length > 3;
   let area!: HTMLTextAreaElement;
 
   const ws = () => (props.s ? props.s.ws : props.app.currentWs());
@@ -125,6 +128,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     setText(value);
     setCursor(caret);
     setHidden(false);
+    saveDraft(draftKey(), value);
     if (props.s) props.app.draftChanged(props.s.id, value);
   };
 
@@ -138,9 +142,11 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     const was = props.s?.was;
     const d = drafts.get(key) ?? (was === undefined ? undefined : drafts.get(was));
     if (was !== undefined) drafts.delete(was);
+    // 页面重新加载过：上次没发出的字
+    const kept = d ? undefined : savedDraft(key);
     // 两边都是空的：什么都不用做（也不用告诉 jade）
-    if (!d && !text() && !images().length && !files().length) return;
-    set(d?.text ?? "");
+    if (!d && !kept && !text() && !images().length && !files().length) return;
+    set(d?.text ?? kept ?? "");
     setImages(d?.images ?? []);
     setFiles(d?.files ?? []);
   };
@@ -186,7 +192,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
       if (prev !== undefined) save(prev);
       currentKey = key;
       load(key);
-      queueMicrotask(() => area?.focus({ preventScroll: true }));
+      // 触屏上不自己弹出键盘，盖住对话
+      if (!touch()) queueMicrotask(() => area?.focus({ preventScroll: true }));
     }),
   );
   // 输入框换了位置（空会话的中间 → 下面）、整个卸掉时：草稿留着
@@ -410,11 +417,13 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
         </div>
       </Show>
       <div class={`input-box ${big() ? "big" : ""}`}>
-        <button class="icon-button grow" title={big() ? m().shrink : m().grow} aria-label={big() ? m().shrink : m().grow} aria-pressed={big()} onClick={() => (setBig(!big()), area.focus())}>
-          <Show when={big()} fallback={<I.grow size={13} />}>
-            <I.shrink size={13} />
-          </Show>
-        </button>
+        <Show when={growable()}>
+          <button class="icon-button grow" title={big() ? m().shrink : m().grow} aria-label={big() ? m().shrink : m().grow} aria-pressed={big()} onClick={() => (setBig(!big()), area.focus())}>
+            <Show when={big()} fallback={<I.grow size={13} />}>
+              <I.shrink size={13} />
+            </Show>
+          </button>
+        </Show>
         <Show when={picks().length}>
           <div class="picks" role="listbox">
             <For each={picks()}>
@@ -490,9 +499,12 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
               <I.stop size={13} />
             </button>
           </Show>
-          <button class="round send" disabled={empty() || !allSent()} onClick={send} title={props.s?.busy ? m().sendBusy : m().send}>
-            <I.send />
-          </button>
+          {/* 触屏上在运行、又没写东西时只有停止：发送反正按不了，不并排放两个圆 */}
+          <Show when={!(touch() && props.s?.busy && empty())}>
+            <button class="round send" disabled={empty() || !allSent()} onClick={send} title={props.s?.busy ? m().sendBusy : m().send}>
+              <I.send />
+            </button>
+          </Show>
         </div>
       </div>
     </div>

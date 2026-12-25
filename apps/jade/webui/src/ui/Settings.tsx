@@ -321,21 +321,30 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
     );
   };
 
+  let tabs!: HTMLDivElement;
+  // 手机上页名排成一行，放不下时横着滑：选中的总看得到
+  createEffect(() => {
+    activePage();
+    if (narrow()) queueMicrotask(() => tabs.querySelector(".on")?.scrollIntoView({ inline: "center", block: "nearest" }));
+  });
+
   return (
     <div class="overlay" onMouseDown={(e) => e.target === e.currentTarget && close()}>
       <div class="settings" role="dialog" aria-label={m().settings}>
         <nav class="settings-nav">
           <div class="settings-title">{m().settings}</div>
-          {navHost(HOST_PAGES[0]!)}
-          <For each={extraPages()}>
-            {(p) => (
-              <button class={`nav-item ${activePage() === p.id ? "on" : ""}`} onClick={() => setPage(p.id)}>
-                <SlotIcon name={p.icon} /> <span>{resolveText(p.title, locale())}</span>
-              </button>
-            )}
-          </For>
-          <Show when={props.remote}>{navHost(REMOTE_PAGE)}</Show>
-          {navHost(HOST_PAGES[1]!)}
+          <div class="settings-tabs" ref={tabs}>
+            {navHost(HOST_PAGES[0]!)}
+            <For each={extraPages()}>
+              {(p) => (
+                <button class={`nav-item ${activePage() === p.id ? "on" : ""}`} onClick={() => setPage(p.id)}>
+                  <SlotIcon name={p.icon} /> <span>{resolveText(p.title, locale())}</span>
+                </button>
+              )}
+            </For>
+            <Show when={props.remote}>{navHost(REMOTE_PAGE)}</Show>
+            {navHost(HOST_PAGES[1]!)}
+          </div>
         </nav>
         <div class="settings-page">
           <button class="icon-button settings-close" title={m().close} onClick={close}>

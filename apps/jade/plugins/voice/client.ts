@@ -684,6 +684,8 @@ function renderReader(root: HTMLElement, ctx: WebContext): () => void {
   if (!("speechSynthesis" in globalThis)) return () => {};
   let on = reading();
   const b = button();
+  // 手机上界面把它排到左边那一组（webui 的 styles.css）
+  root.classList.add("voice-read");
   root.append(b);
   const draw = () => {
     const m = msg(ctx.locale);
