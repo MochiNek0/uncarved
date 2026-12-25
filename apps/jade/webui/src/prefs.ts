@@ -42,6 +42,10 @@ interface Saved {
   updateChannel?: UpdateChannel;
 }
 
+/** 只关这块屏幕怎么摆的：手机、别的电脑各记各的（sync 的 own），在手机上收起侧栏不动电脑上的 */
+const LAYOUT = ["fontSize", "sidebarCollapsed", "sidebarWidth", "reviewOpen", "reviewWidth"] as const satisfies readonly (keyof Saved)[];
+const without = (v: Partial<Saved>): Partial<Saved> => Object.fromEntries(Object.entries(v).filter(([k]) => !(LAYOUT as readonly string[]).includes(k)));
+
 const DEFAULTS: Saved = { language: "system", theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520, previewNoWrap: false, hideFromCapture: true, checkUpdates: true };
 
 function load(): Saved {
@@ -126,13 +130,19 @@ export const prefs = createRoot(() => {
     snapshot: (): Readonly<Saved> => saved(),
     /**
      * 接上 jade 那边记的。remote：记过的设置；null 是从来没记过（刚升级、刚从桌面版带过来），这时把这里的整份交上去；
-     * undefined 是没取到，照用这里的，之后改的照样交上去（只交改了的几项，不会拿这份可能过时的盖掉别的）
+     * undefined 是没取到，照用这里的，之后改的照样交上去（只交改了的几项，不会拿这份可能过时的盖掉别的）。
+     * own：在别的设备上，LAYOUT 的几项只存在这个浏览器里
      */
-    sync(remote: Record<string, unknown> | null | undefined, store: (patch: Partial<Saved>) => void) {
-      save = store;
-      if (remote === null) store(saved());
+    sync(remote: Record<string, unknown> | null | undefined, store: (patch: Partial<Saved>) => void, own = false) {
+      save = own
+        ? (patch) => {
+            const rest = without(patch);
+            if (Object.keys(rest).length) store(rest);
+          }
+        : store;
+      if (remote === null) save(saved());
       else if (remote) {
-        const next = { ...DEFAULTS, ...(remote as Partial<Saved>) };
+        const next = own ? { ...saved(), ...without({ ...DEFAULTS, ...(remote as Partial<Saved>) }) } : { ...DEFAULTS, ...(remote as Partial<Saved>) };
         setSaved(next);
         cache(next);
       }

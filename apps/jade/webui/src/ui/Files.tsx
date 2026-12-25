@@ -309,12 +309,12 @@ function revealLine(scroller: HTMLElement, code: HTMLElement, line: number) {
  * 页面的脚本、动画不在后台跑，切回来重新加载。刷新、一轮改了文件时也重新加载。
  * line、jump：对话里点了带行号的文件链接（jump 每点一次加一）：切到源码，滚到那一行放在顶上，那一行闪一下（同 dsh 的 markLine）
  */
-export function FilePreview(props: { host: PanelHost; cwd: string; path: string; line?: number | undefined; jump: number; changed: number; shown: boolean; openFile: (cwd: string, path: string) => Promise<void>; toast: (message: string) => void }) {
+export function FilePreview(props: { host: PanelHost; cwd: string; path: string; line?: number | undefined; jump: number; changed: number; shown: boolean; openFile?: ((cwd: string, path: string) => Promise<void>) | undefined; toast: (message: string) => void }) {
   const ext = extOf(props.path);
   const image = IMAGES.has(ext);
   const markdown = ext === "md" || ext === "markdown";
-  // 工作区外的文件（对话里的链接）：HTML 预览服务只给工作区里的，看源码
-  const page = (ext === "html" || ext === "htm") && !absolute(props.path);
+  // 工作区外的文件（对话里的链接）：HTML 预览服务只给工作区里的，看源码；远程时没有这个服务，也看源码
+  const page = (ext === "html" || ext === "htm") && !absolute(props.path) && props.host.previewUrl !== undefined;
   const [rendered, setRendered] = createSignal(true);
   /** HTML 预览运行页面的脚本：每次打开都从静态预览开始 */
   const [run, setRun] = createSignal(false);
@@ -334,7 +334,7 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
   createEffect(on(() => props.changed, refresh, { defer: true }));
   const [frameUrl] = createResource(
     () => page || undefined,
-    () => props.host.previewUrl(props.cwd, props.path).catch((e: unknown) => ({ error: errText(e) })),
+    () => props.host.previewUrl!(props.cwd, props.path).catch((e: unknown) => ({ error: errText(e) })),
   );
   /** 现在显示的图片的 blob: 网址：换了新的、关了 tab 时 revoke */
   let shownUrl: string | undefined;
@@ -376,7 +376,7 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
       queueMicrotask(() => revealLine(scroller, code, line));
     }),
   );
-  const open = () => props.openFile(props.cwd, props.path).catch((e: unknown) => props.toast(errText(e)));
+  const open = () => props.openFile?.(props.cwd, props.path).catch((e: unknown) => props.toast(errText(e)));
   // 都经 settled 读：见它的说明
   const t = () => settled(text) as { text?: string; binary?: true; tooLarge?: true; error?: string } | undefined;
   const frame = () => settled(frameUrl);
@@ -428,9 +428,11 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
             <I.update size={14} />
           </button>
         </Show>
-        <button class="icon-button" onClick={() => void open()} title={m().openDefault}>
-          <I.open size={14} />
-        </button>
+        <Show when={props.openFile}>
+          <button class="icon-button" onClick={() => void open()} title={m().openDefault}>
+            <I.open size={14} />
+          </button>
+        </Show>
       </div>
       <div class="preview" ref={scroller}>
         <Switch>

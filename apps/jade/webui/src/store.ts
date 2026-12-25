@@ -186,7 +186,7 @@ export interface SetupState {
   log: string[];
 }
 
-export type SettingsPage = "general" | "about" | (string & {});
+export type SettingsPage = "general" | "remote" | "about" | (string & {});
 
 export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, dialogs: [], toasts: [], toasted: {}, jobs: {} });
 

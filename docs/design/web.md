@@ -70,6 +70,8 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 ### 4.2 鉴权
 
+（2026-12-25 加：配了 `remoteOrigin` 时另外认那一个 https 来源，用设备令牌，见 [remote.md](./remote.md) 第 4 节；下面是本机来源的规则，没有变。）
+
 照 preview.rs 的做法：
 
 - 只听 127.0.0.1；只认 `Host` 是 `127.0.0.1:<端口>` 或 `localhost:<端口>` 的请求（防 DNS rebinding）。
@@ -101,7 +103,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 ### 4.5 界面的入口
 
-（第 4 步之后：源码在 `apps/jade/webui/`，入口是 `webui/web.html` / `webui/src/web.tsx`，由 `apps/jade` 的 `build:web` 构建；`apps/desktop` 只剩壳和启动页。下面是第 1 步时的写法。）`apps/desktop` 多一个入口 `web.html` / `src/web.tsx`：和 `main.tsx` 一样调用 `createApp` 和 `Shell`，但 `Spawn`、`Host`、`Storage` 用 `/ws`、`/api` 实现；`setup` 不给（jade 显然在）；浏览器拿不到文件夹的路径，"添加文件夹"先让用户输入路径（壳以后经窄桥给系统的对话框）；窗口自己的标题栏按钮不画（`Host.windowControls: false`）；`updates`、`conceal` 由壳的窄桥给，浏览器里没有。构建产物放进 `apps/jade/plugins/webui/ui/`（jade 的 `build` 先构建它），开发时 `jade/webui` 也可以用 `JADE_WEB_UI` 指到 vite 的输出目录。
+（第 4 步之后：源码在 `apps/jade/webui/`，入口是 `webui/web.html` / `webui/src/web.tsx`，由 `apps/jade` 的 `build:web` 构建；`apps/desktop` 只剩壳和启动页。下面是第 1 步时的写法。）`apps/desktop` 多一个入口 `web.html` / `src/web.tsx`：和 `main.tsx` 一样调用 `createApp` 和 `Shell`，但 `Spawn`、`Host`、`Storage` 用 `/ws`、`/api` 实现；`setup` 不给（jade 显然在）；浏览器拿不到文件夹的路径，"添加文件夹"经 `/api/browse` 一层一层选（桌面版用系统的对话框）；窗口自己的标题栏按钮不画（`Host.windowControls: false`）；`updates`、`conceal` 由壳的窄桥给，浏览器里没有。构建产物放进 `apps/jade/plugins/webui/ui/`（jade 的 `build` 先构建它），开发时 `jade/webui` 也可以用 `JADE_WEB_UI` 指到 vite 的输出目录。
 
 界面的源码以后搬进 jade（第 9 节第 4 步）；第 1 步先不搬，减少一次改动的面。
 
@@ -210,6 +212,6 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 ## 10. 待定
 
-- 手机访问：设计见 [remote.md](./remote.md)（第 1 步已做，2026-12-25）。
+- 手机访问：设计见 [remote.md](./remote.md)（第 1 到 3 步已做，2026-12-25）。
 - 第 6.2 节的插槽第一版稳定性（2026-12-21 更新）：`page`、`composer`、`status`、`overview`、`view`、`panel` 六类插槽均已有内置插件真实使用并去掉 `@experimental`；其余 `sidebar`、`toolbar`、`block`、`messageAction`、`theme`、`strings` 仍标为 `@experimental`，待出现真实插件用法后再冻结。
 - `jade/desktop` 可选依赖审计（2026-12-21 更新）：`modes@1`、`cost@1`、`activity`、`turn/diff`、`session/trace` 与 `model`/`mode`/`usage`/`trace` 通知已全部从 `jade/desktop` 迁入各自插件，仅保留会话期核心协作所需的可选依赖（`models@1` 仅作附图 `vision` 检查，`undo@1` 仅作 `turn` 卡片的改动文件摘要）。

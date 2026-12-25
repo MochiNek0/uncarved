@@ -32,15 +32,15 @@ export interface PanelHost {
   imageUrl(cwd: string, path: string): Promise<string>;
   /** 下载一张网上的图片（Markdown 预览里的 logo、徽章；有缓存，见 plugins/webui/remote-image.ts），给一个 blob: 网址（用完 revoke） */
   remoteImageUrl(url: string): Promise<string>;
-  /** 预览一个 HTML 文件的网址（127.0.0.1 上的预览服务，见 jade 的 plugins/webui/preview.ts）：页面里相对路径的资源照常加载；后面加 ?mode=run 时页面带运行脚本的 CSP */
-  previewUrl(cwd: string, path: string): Promise<string>;
+  /** 预览一个 HTML 文件的网址（127.0.0.1 上的预览服务，见 jade 的 plugins/webui/preview.ts）：页面里相对路径的资源照常加载；后面加 ?mode=run 时页面带运行脚本的 CSP。远程时没有：那个服务只在电脑本机上 */
+  previewUrl?(cwd: string, path: string): Promise<string>;
   /** 能起的 shell，第一个是默认的 */
   shells(): Promise<{ id: string; label: string }[]>;
   startTerm(
     cwd: string,
     shell: string,
     size: { cols: number; rows: number; id?: string },
-    on: { data: (d: string) => void; exit: (code: number | null) => void; ready?: (id: string, reattached: boolean) => void; replay?: (data: string) => void },
+    on: { data: (d: string) => void; exit: (code: number | null) => void; ready?: (id: string, reattached: boolean) => void; replay?: (data: string) => void; /** 连接断了，shell 还在：可以带着 id 再接上 */ lost?: () => void },
   ): Promise<TermHandle>;
 }
 

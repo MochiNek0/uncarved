@@ -4,10 +4,13 @@
 // - /ws?cwd=<工作区>：接到那个工作区的 jade --desktop（协议见 desktop.md），没起就起。几条连接共用一个，断了也不马上结束（hub.ts）；
 // - /ws/term?cwd=<工作区>&shell=<id>&cols=<列>&rows=<行>：一条 WebSocket 是一个终端（node-pty 起的伪终端，见 terminal.ts、web.md 4.6）。
 //
-// 鉴权：只听 127.0.0.1；只认 Host 是本服务的请求（DNS rebinding）。令牌不放 Cookie：Cookie 只按主机隔离、不按端口，
+// 鉴权：默认只听 127.0.0.1；只认 Host 是本服务的请求（DNS rebinding）。令牌不放 Cookie：Cookie 只按主机隔离、不按端口，
 // 会被浏览器发给本机任何端口上的服务（例如克隆来的仓库起的 dev server）。页面从 ?token= 取出令牌存进 localStorage
 // （按 origin 隔离，含端口），之后 /api 带 Authorization: Bearer，/ws 用 WebSocket 子协议 "jade" 加 "bearer.<令牌>"
 // （浏览器的 WebSocket 设不了请求头）。/ws、/api 还要 Origin 是本服务；/api 只收 application/json。
+// 配了 remoteOrigin 时另外认那一个 https 来源（反向代理转进来的，docs/design/remote.md 第 4 节）：按 Host 分本机和远程，
+// 本机令牌只在本机来源上有效，设备令牌（devices.ts）只在远程来源上有效，远程时少给几项能力。
+// 局域网直连（lan.ts，remote.md 4.5）另外听一个局域网地址：从那里来的都算远程，只认那个地址的 Host。
 // 静态文件（界面、插件的 client.js）不要令牌，里面没有用户的数据；Cross-Origin-Resource-Policy 不许别的网站把它们当脚本、图片加载
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
@@ -15,12 +18,15 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import path from "node:path";
+import type { Duplex } from "node:stream";
 import { promisify } from "node:util";
 import { gzip as gzipCb } from "node:zlib";
 import type { ClientPageManifest } from "@uncarved/jade-api";
 import type { WebSocket } from "ws";
-import { isUnsafeHostPath, listDir, openFile, readImage, readText } from "./files.ts";
+import type { Devices } from "./devices.ts";
+import { browse, isUnsafeHostPath, listDir, openFile, readImage, readText } from "./files.ts";
 import { Hub } from "./hub.ts";
+import { type LanChoice, type LanSetting, lanChoices, netOf } from "./lan.ts";
 import { openTerminal, type TerminalHandle } from "./terminal.ts";
 import { WebSocketServer } from "./vendor.ts";
 
@@ -28,12 +34,22 @@ const gzip = promisify(gzipCb);
 
 /** /api 的请求体最大这么大 */
 const MAX_BODY = 1024 * 1024;
+/** 还没配对的设备能发的请求体最大这么大 */
+const MAX_PAIR_BODY = 4 * 1024;
+/** 只有本机能用的：在电脑上打开程序、另一个端口上的预览、管理设备 */
+const LOCAL_ONLY = new Set(["openFile", "previewUrl", "remote", "remoteCode", "remoteCancelCode", "remoteDecide", "remoteRevoke", "remoteLan"]);
+/** 隔这么久看一次局域网的地址变了没有 */
+const LAN_CHECK_MS = 10_000;
+/** 局域网那边最多同时这么多连接 */
+const LAN_CONNECTIONS = 200;
 /** 单个 webui 进程最多同时挂起的 jade --desktop 子进程数 */
 const MAX_CHILDREN = 32;
 /** 单个 webui 进程最多同时开着的终端数 */
 const MAX_TERMINALS = 32;
 /** 终端断连后（如刷新页面）服务端保留 PTY 等待重连的宽限时间 */
 const DEFAULT_TERM_DETACH_MS = 60_000;
+/** 远程的终端断开后留更久：手机锁屏、切到别的应用时连接就断了 */
+const REMOTE_TERM_DETACH_MS = 10 * 60_000;
 /** 每个终端保留用于重连恢复的最近输出字符数（约 256 KB） */
 const TERM_HISTORY_CHARS = 256 * 1024;
 const TERM_ID_RE = /^[a-f0-9]{16,32}$/i;
@@ -109,6 +125,16 @@ export interface WebServerOptions {
    * 不照这个 origin 的 localStorage（换了端口就是空的，别的窗口改过就是旧的），启动画面的底色不会先错再变
    */
   pageTheme?: () => Promise<unknown>;
+  /** 从别的设备用：配对过的设备，经反向代理的那一个来源（origin），局域网直连（lan） */
+  remote?: {
+    devices: Devices;
+    origin?: string;
+    /** 远程能不能开终端 */
+    terminal?: boolean;
+    lan?: { load(): Promise<LanSetting>; save(v: LanSetting): Promise<void>; /** 测试用 */ choices?: () => Promise<LanChoice[]>; /** 测试用 */ checkMs?: number };
+  };
+  /** 配了远程但配置不对：给设置页看的原因 */
+  remoteProblem?: string;
   /** 测试用：替换终端启动实现 */
   openTerminal?: typeof openTerminal;
   port: number;
@@ -118,6 +144,8 @@ export interface WebServer {
   /** 带令牌的网址：第一次打开它 */
   url: string;
   port: number;
+  /** 远程开起来了没有：端口被占、换了别的端口时没有（代理转到的不是它） */
+  remote: boolean;
   close(): Promise<void>;
 }
 
@@ -130,6 +158,7 @@ const str = (v: unknown, name: string): string => {
 export const fileApi: Api = {
   listDir: (p) => listDir(str(p.cwd, "cwd"), str(p.path, "path"), p.checkIgnored === true),
   readText: (p) => readText(str(p.cwd, "cwd"), str(p.path, "path")),
+  browse: (p) => browse(typeof p.path === "string" ? p.path : undefined),
   openFile: (p) => openFile(str(p.cwd, "cwd"), str(p.path, "path")),
 };
 
@@ -160,7 +189,8 @@ const isWithin = (root: string, full: string): boolean => {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 };
 
-function securityHeaders(res: ServerResponse, port: number, shell: boolean, previewPort?: number): void {
+/** remote：远程来源的 WebSocket 地址，这时没有预览，也没有 Tauri */
+function securityHeaders(res: ServerResponse, port: number, shell: boolean, previewPort?: number, remote?: string): void {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-Frame-Options", "DENY");
@@ -176,9 +206,9 @@ function securityHeaders(res: ServerResponse, port: number, shell: boolean, prev
       "img-src 'self' data: blob:",
       "font-src 'self' data:",
       // 在桌面版的窗口里还有：Tauri 的 IPC（ipc:、http://ipc.localhost），桌面版自己的更新检查（GitHub 的 API）
-      `connect-src 'self' ws://127.0.0.1:${port} ws://localhost:${port}${shell ? " ipc: http://ipc.localhost https://api.github.com" : ""}`,
+      remote ? `connect-src 'self' ${remote}` : `connect-src 'self' ws://127.0.0.1:${port} ws://localhost:${port}${shell ? " ipc: http://ipc.localhost https://api.github.com" : ""}`,
       // 右栏的 HTML 预览：127.0.0.1 上另一个端口的只读服务（preview.ts），iframe 带 sandbox
-      previewPort ? `frame-src http://127.0.0.1:${previewPort}` : "frame-src 'none'",
+      previewPort && !remote ? `frame-src http://127.0.0.1:${previewPort}` : "frame-src 'none'",
       "object-src 'none'",
       "base-uri 'none'",
       "form-action 'none'",
@@ -201,14 +231,14 @@ class PayloadTooLargeError extends Error {
   }
 }
 
-async function readBody(req: IncomingMessage): Promise<string> {
+async function readBody(req: IncomingMessage, max = MAX_BODY): Promise<string> {
   const declared = Number(req.headers["content-length"]);
-  if (Number.isFinite(declared) && declared > MAX_BODY) throw new PayloadTooLargeError();
+  if (Number.isFinite(declared) && declared > max) throw new PayloadTooLargeError();
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const c of req as AsyncIterable<Buffer>) {
     size += c.length;
-    if (size > MAX_BODY) throw new PayloadTooLargeError();
+    if (size > max) throw new PayloadTooLargeError();
     chunks.push(c);
   }
   return Buffer.concat(chunks).toString("utf8");
@@ -309,7 +339,8 @@ function attachTermSocket(session: TerminalSession, ws: WebSocket, reattached: b
       return;
     }
     if (!msg || typeof msg !== "object") return;
-    if (msg.type === "data" && typeof msg.data === "string") session.handle.write(msg.data);
+    if (msg.type === "ping") send({ type: "pong" });
+    else if (msg.type === "data" && typeof msg.data === "string") session.handle.write(msg.data);
     else if (msg.type === "resize" && typeof msg.cols === "number" && typeof msg.rows === "number" && Number.isFinite(msg.cols) && Number.isFinite(msg.rows)) {
       session.handle.resize(Math.round(msg.cols), Math.round(msg.rows));
     } else if (msg.type === "close") {
@@ -457,9 +488,147 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     else pluginEntries.push(entry);
     pluginByUrl.set(url, entry);
   }
+  const remoteOrigin = o.remote?.origin;
+  const remoteHost = remoteOrigin === undefined ? undefined : new URL(remoteOrigin).host;
+  /** 听着配置的端口：被占了换了别的时，代理、别的设备记着的网址都连不到这里，两种远程都不开 */
+  let portOk = true;
+  const proxyUp = () => o.remote !== undefined && remoteOrigin !== undefined && portOk;
+  /** 设备 → 它开着的连接：撤销时马上断开 */
+  const deviceSockets = new Map<string, Set<WebSocket>>();
+
+  let closing = false;
+  /** 局域网那边听着的；host 是 "地址:端口" */
+  let lan: { server: Server; host: string; iface: string; address: string; sockets: Set<Socket> } | undefined;
+  let lanSetting: LanSetting = { on: false };
+  let lanProblem: string | undefined;
+
+  /** 从哪边来的、是谁：Host 不认识是 undefined；who 是 undefined 时令牌不对。viaLan 看从哪个地址接进来的，不看它自己说的 */
+  type Caller = { remote: boolean; lan: boolean; origin?: string; who?: string };
+  const callerOf = (req: IncomingMessage, given: string | undefined, viaLan: boolean): Caller | undefined => {
+    const host = (req.headers.host ?? "").toLowerCase();
+    if (!viaLan && hosts.has(host)) return { remote: false, lan: false, ...(same(given, token) ? { who: "local" } : {}) };
+    const origin = viaLan ? (lan && host === lan.host ? `http://${host}` : undefined) : proxyUp() && host === remoteHost ? remoteOrigin : undefined;
+    if (origin === undefined) return undefined;
+    const device = o.remote!.devices.check(given, viaLan);
+    return { remote: true, lan: viaLan, origin, ...(device ? { who: device.id } : {}) };
+  };
+  const originOk = (origin: string | undefined, c: Caller) => origin !== undefined && (c.remote ? origin.toLowerCase() === c.origin : allowedOrigins.has(origin.toLowerCase()));
+
+  const devices = (): Devices => {
+    if (!o.remote || (!proxyUp() && !lan)) throw new Error("remote access is not on");
+    return o.remote.devices;
+  };
+  const choices = async () => (await (o.remote?.lan?.choices ?? lanChoices)().catch(() => [])) as LanChoice[];
+  const closeLan = () => {
+    const cur = lan;
+    lan = undefined;
+    cur?.server.close();
+    cur?.server.closeAllConnections();
+    for (const s of cur?.sockets ?? []) s.destroy();
+  };
+  /** 照开关和现在的网络开、关、换地址；一个一个来 */
+  let lanWork: Promise<void> = Promise.resolve();
+  const syncLan = () =>
+    (lanWork = lanWork.then(async () => {
+      lanProblem = undefined;
+      if (closing || !lanSetting.on) return closeLan();
+      if (!portOk) {
+        lanProblem = "port";
+        return closeLan();
+      }
+      const list = await choices();
+      const at = list.find((c) => c.iface === lanSetting.iface);
+      // 换了网络（带到别处的 Wi-Fi）：不加密，不自动对那里的人开放，要用户再开一次
+      if (!at || netOf(at.address) !== lanSetting.net) {
+        lanProblem = at || list.length ? "network" : "none";
+        return closeLan();
+      }
+      if (lan?.address === at.address) return;
+      closeLan();
+      const side = createServer((req, res) => respond(req, res, true));
+      const open = new Set<Socket>();
+      side.maxConnections = LAN_CONNECTIONS;
+      side.on("connection", (socket: Socket) => {
+        open.add(socket);
+        socket.once("close", () => open.delete(socket));
+      });
+      side.on("upgrade", (req, socket, head) => upgrade(req, socket, head, true));
+      try {
+        await new Promise<void>((done, fail) => {
+          side.once("error", fail);
+          side.listen(port, at.address, () => {
+            side.off("error", fail);
+            done();
+          });
+        });
+        side.on("error", () => {});
+        if (closing) return void side.close();
+        lan = { server: side, host: `${at.address}:${port}`, iface: at.iface, address: at.address, sockets: open };
+      } catch (e) {
+        lanProblem = e instanceof Error ? e.message : String(e);
+      }
+    }));
+
+  const status = async () => {
+    const up = proxyUp() || lan !== undefined;
+    return {
+      port,
+      portOk,
+      up: proxyUp(),
+      ...(remoteOrigin !== undefined ? { origin: remoteOrigin } : {}),
+      ...(o.remoteProblem !== undefined ? { problem: o.remoteProblem } : {}),
+      ...(o.remote?.lan
+        ? { lan: { on: lanSetting.on, ...(lan ? { origin: `http://${lan.host}`, iface: lan.iface } : {}), ...(lanProblem !== undefined ? { problem: lanProblem } : {}), choices: await choices() } }
+        : {}),
+      devices: up ? devices().list().map((d) => ({ ...d, online: Boolean(deviceSockets.get(d.id)?.size) })) : [],
+      requests: up ? devices().requests() : [],
+    };
+  };
+  const remoteApi: Api = {
+    /** 设置页要的全部：两种办法各自开没开、没开的原因、设备、等着批准的申请 */
+    remote: status,
+    remoteLan: async (p) => {
+      const store = o.remote?.lan;
+      if (!store) throw new Error("remote access is not available");
+      let next: LanSetting = { ...lanSetting, on: false };
+      if (p.on === true) {
+        const list = await choices();
+        const at = typeof p.iface === "string" ? list.find((c) => c.iface === p.iface) : list[0];
+        if (!at) throw new Error("this computer is not in a local network");
+        next = { on: true, iface: at.iface, net: netOf(at.address) };
+      }
+      await store.save(next);
+      lanSetting = next;
+      await syncLan();
+      return status();
+    },
+    remoteCode: (p) => {
+      const origin = p.lan === true ? lan && `http://${lan.host}` : proxyUp() ? remoteOrigin : undefined;
+      if (origin === undefined) throw new Error("remote access is not on");
+      const { code, expiresAt } = devices().newCode();
+      // 码在 # 后面：浏览器不把它发给代理，不会进日志
+      return { url: `${origin}/#pair=${code}`, expiresAt };
+    },
+    remoteCancelCode: () => devices().cancelCode(),
+    remoteDecide: (p) => devices().decide(str(p.id, "id"), p.approve === true),
+    remoteRevoke: (p) => {
+      const id = str(p.id, "id");
+      const done = devices().revoke(id);
+      for (const ws of deviceSockets.get(id) ?? []) ws.terminate();
+      return done;
+    },
+  };
+  /** 还没配对的设备能调的，只在远程来源上 */
+  const pairApi: Record<string, (p: Record<string, unknown>, viaLan: boolean) => unknown> = {
+    "pair/claim": (p, viaLan) => ({ token: devices().claim(p.code, p.name, viaLan) ?? null }),
+    "pair/request": (p, viaLan) => devices().request(p.token, p.name, viaLan) ?? null,
+    "pair/outcome": (p, viaLan) => devices().outcome(p.token, viaLan),
+  };
+
   const api: Api = {
     plugins: () => pluginEntries.map(({ id, layer, url, pages, replaces }) => ({ id, layer, url, ...(pages ? { pages } : {}), ...(replaces ? { replaces } : {}) })),
     ...o.api,
+    ...remoteApi,
   };
 
 
@@ -551,9 +720,10 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     );
   }
 
-  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    securityHeaders(res, port, shell, previewPort);
-    if (!hosts.has((req.headers.host ?? "").toLowerCase())) return send(res, 403, "wrong host");
+  async function handle(req: IncomingMessage, res: ServerResponse, viaLan: boolean): Promise<void> {
+    const caller = callerOf(req, bearerOf(req), viaLan);
+    securityHeaders(res, port, shell, previewPort, caller?.origin?.replace(/^http/, "ws"));
+    if (!caller) return send(res, 403, "wrong host");
     let url: URL;
     try {
       url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
@@ -562,23 +732,27 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     }
     // 带错令牌打开时直接说（页面自己从网址取令牌；对的就照常给页面）
     const given = url.searchParams.get("token");
-    if (req.method === "GET" && url.pathname === "/" && given !== null && !same(given, token)) {
+    if (req.method === "GET" && url.pathname === "/" && given !== null && (caller.remote || !same(given, token))) {
       return send(res, 403, "wrong token: open the address that jade --web printed");
     }
 
     if (url.pathname.startsWith("/api/")) {
-      if (!same(bearerOf(req), token)) return send(res, 401, "open the address that jade --web printed");
+      const name = url.pathname.slice(5);
+      const pairing = caller.remote && Object.hasOwn(pairApi, name);
+      if (!caller.who && !pairing) return send(res, 401, caller.remote ? "this device is not paired" : "open the address that jade --web printed");
       if (req.method !== "POST") return send(res, 405, "POST only");
       const origin = req.headers.origin;
-      if (origin !== undefined && !allowedOrigins.has(origin.toLowerCase())) return send(res, 403, "wrong origin");
+      // 远程的一定要带：浏览器的 POST 都带
+      if ((origin !== undefined || caller.remote) && !originOk(origin, caller)) return send(res, 403, "wrong origin");
       const mediaType = (req.headers["content-type"] ?? "").split(";", 1)[0]!.trim().toLowerCase();
       if (mediaType !== "application/json") return send(res, 415, "application/json only");
-      const name = url.pathname.slice(5);
-      const fn = Object.hasOwn(api, name) ? api[name] : undefined;
+      if (caller.remote && LOCAL_ONLY.has(name)) return send(res, 403, "only on the computer that runs jade");
+      // 远程不给终端：当作没有 shell，界面就没有它的入口
+      const fn = pairing ? (p: Record<string, unknown>) => pairApi[name]!(p, caller.lan) : caller.remote && name === "shells" && !o.remote?.terminal ? () => [] : Object.hasOwn(api, name) ? api[name] : undefined;
       if (!fn) return send(res, 404, `no method ${name}`);
       let result: unknown;
       try {
-        const params = JSON.parse((await readBody(req)) || "{}") as unknown;
+        const params = JSON.parse((await readBody(req, pairing ? MAX_PAIR_BODY : MAX_BODY)) || "{}") as unknown;
         if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("params must be an object");
         result = await fn(params as Record<string, unknown>);
       } catch (e) {
@@ -601,12 +775,13 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     return serveStatic(req, res, url.pathname);
   }
 
-  const server: Server = createServer((req, res) => {
-    handle(req, res).catch((e: unknown) => {
+  function respond(req: IncomingMessage, res: ServerResponse, viaLan: boolean): void {
+    handle(req, res, viaLan).catch((e: unknown) => {
       if (!res.headersSent) send(res, 500, e instanceof Error ? e.message : String(e));
       else res.destroy();
     });
-  });
+  }
+  const server: Server = createServer((req, res) => respond(req, res, false));
 
   // 全部连接，包括升级成 WebSocket 的：关服务时一起断掉（closeAllConnections 不管升级了的）
   const sockets = new Set<Socket>();
@@ -615,7 +790,6 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     socket.once("close", () => sockets.delete(socket));
   });
 
-  let closing = false;
   /** 起一个工作区的 jade；起不来时抛错 */
   const startHub = (cwd: string, firstMs?: number): Hub => {
     const key = normCwd(cwd);
@@ -662,22 +836,23 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     hub.attach(ws, early);
   };
   // 子协议回 "jade"：页面给了子协议，服务一个不选的话浏览器会断开（令牌那一项不回，免得回显进响应头）
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024, handleProtocols: (protocols: Set<string>) => (protocols.has("jade") ? "jade" : false) });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024, perMessageDeflate: { threshold: 1024 }, handleProtocols: (protocols: Set<string>) => (protocols.has("jade") ? "jade" : false) });
   wss.on("error", () => {});
-  server.on("upgrade", (req, socket, head) => {
+  function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, viaLan: boolean): void {
     socket.on("error", () => {});
     const reject = (status: string) => {
       if (!socket.destroyed) socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
     };
     try {
       if (closing) return reject("503 Service Unavailable");
-      if (!hosts.has((req.headers.host ?? "").toLowerCase())) return reject("403 Forbidden");
-      const origin = req.headers.origin;
-      if (!origin || !allowedOrigins.has(origin.toLowerCase())) return reject("403 Forbidden");
-      if (!same(wsTokenOf(req), token)) return reject("401 Unauthorized");
+      const caller = callerOf(req, wsTokenOf(req), viaLan);
+      if (!caller) return reject("403 Forbidden");
+      if (!originOk(req.headers.origin, caller)) return reject("403 Forbidden");
+      if (!caller.who) return reject("401 Unauthorized");
       const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
       const isTerm = url.pathname === "/ws/term";
       if (!isTerm && url.pathname !== "/ws") return reject("400 Bad Request");
+      if (isTerm && caller.remote && !o.remote?.terminal) return reject("403 Forbidden");
       const cwd = url.searchParams.get("cwd");
       if (!cwd || !path.isAbsolute(cwd) || isUnsafeHostPath(cwd)) return reject("400 Bad Request");
       let term: { shell: string; cols: number; rows: number; id?: string } | undefined;
@@ -698,12 +873,25 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
           const readyReattach = Boolean(term?.id && terms.get(term.id)?.cwdKey === normCwd(cwd));
           if (term ? !readyReattach && terms.size >= MAX_TERMINALS : !hubs.has(normCwd(cwd)) && hubs.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
           if (!s.isDirectory()) return reject("404 Not Found");
+          // 这期间可能撤销了
+          if (caller.remote && !callerOf(req, wsTokenOf(req), viaLan)?.who) return reject("401 Unauthorized");
+          // 压缩只给远程的：本机的没有必要花这个时间
+          if (!caller.remote) delete req.headers["sec-websocket-extensions"];
           wss.handleUpgrade(req, socket, head, (ws) => {
+            if (caller.remote) {
+              const id = caller.who!;
+              const set = deviceSockets.get(id) ?? new Set();
+              deviceSockets.set(id, set.add(ws));
+              ws.once("close", () => {
+                set.delete(ws);
+                if (!set.size && deviceSockets.get(id) === set) deviceSockets.delete(id);
+              });
+            }
             if (closing) {
               ws.close(1001, "server closing");
               return;
             }
-            if (term) pipeTerm(ws, { cwd, ...term }, terms, termDetachMs, openTermImpl);
+            if (term) pipeTerm(ws, { cwd, ...term }, terms, caller.remote ? (o.termDetachMs ?? REMOTE_TERM_DETACH_MS) : termDetachMs, openTermImpl);
             else void join(ws, cwd);
           });
         },
@@ -712,7 +900,8 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     } catch {
       reject("400 Bad Request");
     }
-  });
+  }
+  server.on("upgrade", (req, socket, head) => upgrade(req, socket, head, false));
 
   const listen = (p: number) =>
     new Promise<void>((done, fail) => {
@@ -734,7 +923,19 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   } catch (e) {
     // 端口被占了：换一个随机端口（同一个端口能留住浏览器里按 origin 存的设置，所以先试配置的）
     if ((e as NodeJS.ErrnoException).code !== "EADDRINUSE" || o.port === 0) throw e;
+    // 代理、别的设备记着的是配置的那个端口：现在在别人手里，远程不开
+    portOk = false;
     await listen(0);
+  }
+
+  let lanTimer: ReturnType<typeof setInterval> | undefined;
+  if (o.remote?.lan) {
+    lanSetting = await o.remote.lan.load().catch(() => ({ on: false }));
+    // 不等它：本机的页面不该因为网卡慢而晚打开
+    void syncLan();
+    // 地址变了（换了 Wi-Fi、路由器重新分配）就跟着换
+    lanTimer = setInterval(() => lanSetting.on && void syncLan(), o.remote.lan.checkMs ?? LAN_CHECK_MS);
+    lanTimer.unref?.();
   }
 
   // 监听就绪后立即在后台预热首个工作区的 jade --desktop，不阻塞返回 URL
@@ -757,13 +958,17 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   return {
     url: `http://127.0.0.1:${port}/?token=${token}`,
     port,
+    remote: proxyUp(),
     close() {
       if (closePromise) return closePromise;
       closing = true;
+      clearInterval(lanTimer);
       closePromise = (async () => {
         for (const t of [...terms.values()]) t.destroy();
         await Promise.all([...hubs.values()].map((h) => h.stop()));
         for (const c of wss.clients) c.terminate();
+        await lanWork;
+        closeLan();
         wss.close();
         // Bun 下升级过的连接断了之后 close 的回调也不来（Node 下会来）：最多等一秒
         await new Promise<void>((done) => {

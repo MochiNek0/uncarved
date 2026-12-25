@@ -25,6 +25,7 @@ import { Jobs } from "./Toolbar.tsx";
 import { Menu } from "./Menu.tsx";
 import { Txt } from "./Txt.tsx";
 import { Viewer } from "./Viewer.tsx";
+import type { RemoteHost } from "./Remote.tsx";
 import { WindowControls } from "./Window.tsx";
 import { UpdateIndicator } from "./UpdateIndicator.tsx";
 
@@ -135,7 +136,10 @@ const m = messages(
 /** 外壳（Tauri 一侧）给窗口的：选文件夹、打开文件、图片附件 */
 export interface Host {
   pickFolder(): Promise<string | undefined>;
-  openFile(cwd: string, path: string): Promise<void>;
+  /** 用默认程序打开文件；远程时没有（会在电脑上打开） */
+  openFile?(cwd: string, path: string): Promise<void>;
+  /** 设置里的“远程”页；只在运行 jade 的电脑上有 */
+  remote?: RemoteHost;
   files?: Files;
   /** 右栏的工作区文件和终端；测试里没有 */
   panel?: PanelHost;
@@ -407,7 +411,7 @@ export function Shell(props: { app: App; host: Host }) {
       </div>
       <Show when={st.settings}>
         <Suspense>
-          <Settings app={a} updates={desktopUpdates} canConceal={props.host.canConceal === true} />
+          <Settings app={a} updates={desktopUpdates} canConceal={props.host.canConceal === true} remote={props.host.remote} />
         </Suspense>
       </Show>
       <Dialogs app={a} />

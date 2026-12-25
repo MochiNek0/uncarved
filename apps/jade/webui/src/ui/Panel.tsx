@@ -58,7 +58,7 @@ let shellList: Promise<{ id: string; label: string }[]> | undefined;
  * @param props.width 摆出来的宽（Shell 按 panelLayout 算，不一定是用户拖的那个）
  * @param props.overlay 盖满窗口（窄窗口）：标题栏上的开关被盖住了，右栏自己给一个隐藏按钮
  */
-export function Panel(props: { app: App; host?: PanelHost; shown: boolean; animateOnMount?: boolean; width: number; overlay: boolean; openFile: (cwd: string, path: string) => Promise<void>; onClose: () => void }) {
+export function Panel(props: { app: App; host?: PanelHost; shown: boolean; animateOnMount?: boolean; width: number; overlay: boolean; openFile?: ((cwd: string, path: string) => Promise<void>) | undefined; onClose: () => void }) {
   const [entered, setEntered] = createSignal(!(props.animateOnMount && props.shown));
   let aside!: HTMLElement;
   onMount(() => {

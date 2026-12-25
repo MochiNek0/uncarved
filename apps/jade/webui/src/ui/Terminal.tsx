@@ -12,9 +12,13 @@ import type { PanelHost, TermHandle } from "../panel.ts";
 import { prefs } from "../prefs.ts";
 
 const m = messages(
-  { exited: (code: string) => `[The process exited${code}]`, failed: (e: string) => `Cannot start the terminal: ${e}`, restart: "Press Enter to start it again." },
-  { exited: (code: string) => `[进程已退出${code}]`, failed: (e: string) => `终端起不来：${e}`, restart: "按回车重新启动。" },
+  { exited: (code: string) => `[The process exited${code}]`, failed: (e: string) => `Cannot start the terminal: ${e}`, restart: "Press Enter to start it again.", lost: "Connection lost. Reconnecting…", fresh: "The earlier shell has ended. This is a new one." },
+  { exited: (code: string) => `[进程已退出${code}]`, failed: (e: string) => `终端起不来：${e}`, restart: "按回车重新启动。", lost: "连接断了，正在重连…", fresh: "原来的 shell 已经结束，这是新开的。" },
 );
+
+/** 断线后隔这么久再接，最后一个用到底；看得见时试这么多次还不成就算了 */
+const RETRY_MS = [300, 1000, 2000, 5000, 10_000];
+const RETRIES = 12;
 
 /** 照着窗口现在的主题取颜色 */
 function theme(): ITheme {
@@ -77,15 +81,46 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
     props.onExit(true);
     term.write(`${text}\r\n\x1b[2m${m().restart}\x1b[0m\r\n`);
   };
+  let termId: string | undefined;
+  let retry: { timer: ReturnType<typeof setTimeout>; go: () => void } | undefined;
+  /** 过一会儿带着原来的 id 再接。看不见时不试：手机在后台时网络本来就不通，回来时马上接 */
+  function again(tries: number) {
+    const go = () => {
+      if (document.visibilityState !== "visible" || !retry) return;
+      clearTimeout(retry.timer);
+      retry = undefined;
+      if (!gone) start(termId, tries);
+    };
+    retry = { go, timer: setTimeout(go, RETRY_MS[Math.min(tries, RETRY_MS.length) - 1]) };
+  }
+  const wake = () => retry?.go();
+  document.addEventListener("visibilitychange", wake);
+  window.addEventListener("online", wake);
+  onCleanup(() => {
+    document.removeEventListener("visibilitychange", wake);
+    window.removeEventListener("online", wake);
+    clearTimeout(retry?.timer);
+  });
   /** 起 shell：第一次（可携带 termId 重连恢复屏幕）和退出后按回车时 */
-  function start(reattachId?: string) {
+  function start(reattachId?: string, tries = 0) {
     const mine = ++run;
     if (exited) term.write("\r\n");
     exited = false;
     props.onExit(false);
     props.host
       .startTerm(props.cwd, props.shell, { cols: term.cols, rows: term.rows, ...(reattachId ? { id: reattachId } : {}) }, {
-        ready: (id) => mine === run && props.onTermId?.(id),
+        ready: (id, reattached) => {
+          if (mine !== run) return;
+          termId = id;
+          if (tries && !reattached) term.write(`\r\n\x1b[2m${m().fresh}\x1b[0m\r\n`);
+          props.onTermId?.(id);
+        },
+        lost: () => {
+          if (mine !== run || gone) return;
+          handle = undefined;
+          term.write(`\r\n\x1b[2m${m().lost}\x1b[0m`);
+          again(1);
+        },
         replay: (d) => {
           if (mine !== run) return;
           term.reset();
@@ -101,7 +136,11 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
         // 起 shell 期间大小可能变了
         h.resize(term.cols, term.rows);
       })
-      .catch((e: unknown) => mine === run && ended(`\x1b[31m${m().failed(e instanceof Error ? e.message : String(e))}\x1b[0m`));
+      .catch((e: unknown) => {
+        if (mine !== run || gone) return;
+        if (tries && tries < RETRIES) return again(tries + 1);
+        ended(`\x1b[31m${m().failed(e instanceof Error ? e.message : String(e))}\x1b[0m`);
+      });
   }
 
   // 选中时量大小、拿到焦点

@@ -9,7 +9,9 @@ import path from "node:path";
 import { format, inspect, stripVTControlCharacters, type InspectOptions } from "node:util";
 import { fileURLToPath } from "node:url";
 import { definePlugin, type Frontend, type Jade, type PluginStatus, type UI } from "@uncarved/jade-api";
+import { Devices, parseRemoteOrigin } from "./devices.ts";
 import { readImage } from "./files.ts";
+import type { LanSetting } from "./lan.ts";
 import { startPreviewServer } from "./preview.ts";
 import { fetchRemoteImage, purgeRemoteImages } from "./remote-image.ts";
 import { type ClientPlugin, fileApi, startWebServer } from "./server.ts";
@@ -91,6 +93,16 @@ export function webState(home: string) {
       const { prefs } = await load();
       return isRecord(prefs) ? prefs : null;
     },
+    /** 局域网直连的开关（lan.ts） */
+    async lan(): Promise<LanSetting> {
+      const { lan } = await load();
+      if (!isRecord(lan) || lan.on !== true || typeof lan.iface !== "string" || typeof lan.net !== "string") return { on: false };
+      return { on: true, iface: lan.iface, net: lan.net };
+    },
+    setLan: (lan: LanSetting) =>
+      update((data) => {
+        data.lan = lan;
+      }),
     /** 只改交上来的几项：别的窗口同时改了别的项，不被这一份旧的盖掉 */
     patchPrefs: (patch: Record<string, unknown>) =>
       update((data) => {
@@ -189,6 +201,8 @@ export default definePlugin({
           }));
         const remoteImageCacheDir = path.join(ctx.home, "cache", "remote-images");
         void purgeRemoteImages(remoteImageCacheDir).catch(() => {});
+        const remote = parseRemoteOrigin(ctx.config.remoteOrigin);
+        if (remote && "error" in remote) process.stderr.write(`jade: remote access is off: ${remote.error}\n`);
         const preview = await startPreviewServer();
         try {
           const server = await startWebServer({
@@ -199,6 +213,13 @@ export default definePlugin({
             pageTheme: async () => (await state.prefs())?.theme,
             ...(folder ? { prewarm: folder } : {}),
             plugins,
+            remote: {
+              devices: new Devices(ctx.home),
+              ...(remote && "origin" in remote ? { origin: remote.origin } : {}),
+              terminal: ctx.config.remoteTerminal !== false,
+              lan: { load: () => state.lan(), save: (v) => state.setLan(v) },
+            },
+            ...(remote && "error" in remote ? { remoteProblem: remote.error } : {}),
             jade: { command: process.execPath, args: childJadeArgs(entry, safe === true) },
             api: {
               ...fileApi,
@@ -230,6 +251,7 @@ export default definePlugin({
             },
           });
 
+          if (remote && "origin" in remote && !server.remote) process.stderr.write(`jade: remote access is off: port ${port} is in use, so ${remote.origin} does not lead to this jade\n`);
           if (process.stdout.isTTY) outWrite(`Jade is at ${server.url}\nPress Ctrl+C to stop.\n`);
           // previewPort：桌面版的导航守卫只放行这两个端口（HTML 预览的 iframe 在 macOS、Linux 上也过它）
           else outWrite(`${JSON.stringify({ url: server.url, previewPort: preview.port })}\n`);

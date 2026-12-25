@@ -2116,7 +2116,8 @@ header.title .back {
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 10;
+  /* 在抽屉（30）上面，窗口的按钮（40）下面 */
+  z-index: 35;
 }
 .dialog {
   background: var(--bg);
@@ -2188,6 +2189,63 @@ header.title .back {
 .dialog input:focus {
   border-color: var(--accent);
 }
+.dialog.folders {
+  display: flex;
+  flex-direction: column;
+  width: min(520px, 94vw);
+  height: min(560px, 80vh);
+  outline: none;
+}
+.folders-path {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.folders-path input {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+.folders-path .icon-button:disabled {
+  opacity: 0.35;
+}
+.folders-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.folders-list.busy {
+  opacity: 0.6;
+}
+.folders-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 0;
+  background: none;
+  text-align: left;
+}
+.folders-item span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.folders-item:hover {
+  background: var(--bg-hover);
+}
+.folders-none {
+  padding: 12px;
+}
 .dialog-actions {
   display: flex;
   justify-content: flex-end;
@@ -2222,7 +2280,7 @@ kbd {
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  z-index: 20;
+  z-index: 36;
   pointer-events: none;
   width: max-content;
   max-width: min(560px, calc(100vw - 32px));
@@ -5389,6 +5447,111 @@ button.brand-home {
 }
 
 /* 没有令牌时的说明（web.tsx） */
+/* 远程设备的配对页（Pair.tsx）和设置里的“远程”页（Remote.tsx） */
+.pair {
+  max-width: 28em;
+  margin: 12vh auto 0;
+  padding: 0 24px;
+  line-height: 1.6;
+}
+.pair h1 {
+  font-size: 20px;
+  margin: 0 0 8px;
+}
+.pair form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-top: 16px;
+}
+.pair label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+/* 16px：再小 iOS 会在点进去时放大整页 */
+.pair input {
+  font-size: 16px;
+  padding: 8px 12px;
+}
+.pair form button {
+  padding: 10px 12px;
+  text-align: center;
+  justify-content: center;
+}
+.pair-wait {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pair-code,
+.remote-short {
+  font-family: var(--mono);
+  letter-spacing: 0.2em;
+  user-select: all;
+}
+.pair-code {
+  font-size: 32px;
+  text-align: center;
+  padding: 16px 0;
+}
+.remote-short {
+  font-size: 18px;
+}
+.remote-intro {
+  margin: 0 0 16px;
+}
+.remote-note {
+  margin: 8px 0 0;
+  line-height: 1.5;
+}
+.remote-problem {
+  margin-bottom: 16px;
+}
+.remote-how summary {
+  cursor: pointer;
+  font-size: var(--text-sm);
+  margin-bottom: 8px;
+}
+.remote-steps {
+  margin: 0;
+  padding-left: 20px;
+  line-height: 1.6;
+}
+.remote-steps pre {
+  margin: 8px 0 12px;
+  padding: 8px 12px;
+  background: var(--bg-code);
+  border-radius: var(--radius-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.remote-url {
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.remote-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  padding: 16px;
+}
+.remote-add > div {
+  flex: 1 1 200px;
+}
+.remote-qr {
+  width: 200px;
+  height: 200px;
+  flex: none;
+  border-radius: var(--radius-sm);
+}
+.remote-actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}
 .unauthorized {
   max-width: 36em;
   margin: 20vh auto 0;

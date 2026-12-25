@@ -55,6 +55,7 @@ import Compass from "lucide-solid/icons/compass";
 import FolderOpen from "lucide-solid/icons/folder-open";
 import Search from "lucide-solid/icons/search";
 import Settings from "lucide-solid/icons/settings";
+import Smartphone from "lucide-solid/icons/smartphone";
 import Shield from "lucide-solid/icons/shield";
 import Square from "lucide-solid/icons/square";
 import SquarePen from "lucide-solid/icons/square-pen";
@@ -91,6 +92,7 @@ export const I = {
   /** 系统提示词 */
   prompt: make(ScrollText),
   settings: make(Settings),
+  remote: make(Smartphone),
   sidebar: make(PanelLeft),
   /** 右边的改动（diff 审阅） */
   changes: make(PanelRight),
