@@ -11,6 +11,12 @@
   inherits: false;
   initial-value: 520px;
 }
+/* 右栏收起了多少：0 开着，1 全在窗口外面。开关时过渡的是它，不是 margin-right */
+@property --panel-out {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
 
 :root {
   --bg: #ffffff;
@@ -1391,7 +1397,8 @@ header.title .back {
   gap: 6px;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  padding: 12px 12px 8px 14px;
+  /* 下面一行按钮离左、右、下三条边一样远：左边第一个按钮往外移了 5（.input-actions） */
+  padding: 12px 9px 9px 14px;
   background: var(--bg);
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.04), 0 4px 16px rgb(0 0 0 / 0.04);
 }
@@ -1399,7 +1406,11 @@ header.title .back {
 .hint-keys {
   position: absolute;
   top: 10px;
-  right: 40px;
+  right: 43px;
+  height: 29px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
   font-size: var(--text-xs);
   pointer-events: none;
 }
@@ -1419,14 +1430,17 @@ header.title .back {
   color: inherit;
   font: inherit;
   /* 右上角是放大的按钮 */
-  padding-right: 24px;
+  padding-right: 32px;
 }
-/* 放大、还原输入框：右上角一个小按钮，指到输入框上才看得清 */
+/* 放大、还原输入框：右上角一个小按钮，指到输入框上才看得清。和第一行字同高，和下面的发送在一条竖线上 */
 .input-box .grow {
   position: absolute;
-  top: 8px;
-  right: 8px;
-  padding: 3px;
+  top: 10px;
+  right: 9px;
+  width: 29px;
+  height: 29px;
+  padding: 0;
+  justify-content: center;
   color: var(--fg-dim);
   opacity: 0.45;
   transition: opacity 0.12s;
@@ -2693,14 +2707,18 @@ kbd {
   color: var(--fg);
 }
 /* 开关是滑进滑出，和侧栏一样（0.2s）：关着时右边距是负的自己的宽，整块移到窗口右边外面，对话跟着一起变宽；
-   滑完才 visibility: hidden，滑回来时先显示 */
+   滑完才 visibility: hidden，滑回来时先显示。
+   过渡的是 --panel-out：关着时收起侧栏、改窗口宽度会改右栏的宽，直接过渡 margin-right 会慢半拍，
+   把对话和标题栏的按钮挤开再弹回来 */
 .review {
-  transition: margin-right 0.2s ease, visibility 0s;
+  --panel-out: 0;
+  margin-right: calc(-1 * var(--panel-w) * var(--panel-out));
+  transition: --panel-out 0.2s ease, visibility 0s;
 }
 .review:not(.open) {
-  margin-right: calc(-1 * var(--panel-w, 520px));
+  --panel-out: 1;
   visibility: hidden;
-  transition: margin-right 0.2s ease, visibility 0s 0.2s;
+  transition: --panel-out 0.2s ease, visibility 0s 0.2s;
 }
 /* 左边线往上接到窗口顶（窗口按钮那一行是透明的），和侧栏的右边线一样通到顶。画在右栏自己身上，
    改窗口宽度、开关、拖宽时都和右栏的边一起走；侧栏抽屉的遮罩也盖得住它 */
@@ -2716,8 +2734,8 @@ kbd {
 }
 /* 换档（panel.ts 的 panelLayout：并排 ↔ 盖满）的那一下宽度也过渡，对话像侧栏收起那样被挤掉、再挤回来。
    只在换档时（Shell 的 panel-switching），平时改窗口宽度右栏要立刻跟上 */
-.shell.panel-switching .review {
-  transition: width 0.2s ease, margin-right 0.2s ease, visibility 0s;
+.shell.panel-switching .review.open {
+  transition: width 0.2s ease, --panel-out 0.2s ease, visibility 0s;
 }
 /* 窄窗口：右栏像左侧抽屉一样盖在正文上滑入滑出，不挤窄中间正文；完全盖住后再隐藏 main（拿不到焦点），右栏一关先显示出来 */
 .shell.panel-full .review {
@@ -3545,13 +3563,35 @@ header.title.bare {
 
 /* ---------- 输入框下面一行：附件、权限模式 …… 模型、发送（照 deepseek-harness） ---------- */
 
+/* 这一行的按钮一样高：29 是奇数，15 的图标放在正中间不落在半个像素上 */
+.input-actions {
+  gap: 2px;
+}
 .input-actions .menu-button {
   border: none;
   background: none;
   color: var(--fg-dim);
-  padding: 4px 6px;
+  height: 29px;
+  padding: 0 7px;
   border-radius: var(--radius-sm);
 }
+.input-actions .icon-button {
+  width: 29px;
+  height: 29px;
+  padding: 0;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+}
+/* 图标的左边和上面的字对齐：按钮里图标左边空 7，字左边空 2 */
+.input-actions > .icon-button:first-child {
+  margin-left: -5px;
+}
+.input-actions button.round {
+  width: 29px;
+  height: 29px;
+  margin-left: 4px;
+}
+.input-actions .icon-button:hover,
 .input-actions .menu-button:hover {
   background: var(--bg-hover);
   color: var(--fg);
@@ -4112,7 +4152,7 @@ dl.meta dd {
   .review:not(.open),
   .shell.panel-full .review,
   .shell.panel-full .review:not(.open),
-  .shell.panel-switching .review,
+  .shell.panel-switching .review.open,
   .shell.panel-full.panel-open main {
     transition: none;
   }
@@ -4152,6 +4192,11 @@ dl.meta dd {
   }
   .input-box .grow ~ textarea {
     padding-right: 30px;
+  }
+  /* 触屏的按钮至少 36 宽，中心仍和第一行字、下面的发送对齐 */
+  .input-box .grow {
+    top: 7px;
+    right: 6px;
   }
   /* 左边一组图标（附件、权限模式、朗读），右边模型和发送；下拉的箭头不画，留出空来 */
   .input-actions {
