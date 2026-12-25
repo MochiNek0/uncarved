@@ -232,19 +232,20 @@ export class Hub {
     try {
       msg = JSON.parse(text);
     } catch {
-      return this.#write(text);
+      return;
     }
-    if (!isRecord(msg)) return this.#write(text);
+    if (!isRecord(msg)) return;
     const id = msg.id as number | string | undefined;
     const p = isRecord(msg.params) ? msg.params : {};
-    if (typeof msg.method !== "string") return this.#answer(c, id, text);
+    if (typeof msg.method !== "string") return this.#answer(c, id, msg);
     if (msg.method === "$/cancel") {
       const mine = c.calls.get(p.id as number | string);
       if (mine !== undefined) this.#write(note("$/cancel", { id: mine }));
       return;
     }
     this.#touch(c, msg.method, p);
-    if (id === undefined || id === null) return this.#write(text);
+    // 重新写成一行：页面发来的里面可能有换行，原样转会变成几条
+    if (id === undefined || id === null) return this.#write(JSON.stringify(msg));
     this.#request(c, id, msg.method, p);
   }
 
@@ -465,13 +466,13 @@ export class Hub {
   }
 
   /** 页面回答 jade 的提问：第一个算数（window/conceal 要等全部） */
-  #answer(c: Client, id: number | string | undefined, text: string): void {
+  #answer(c: Client, id: number | string | undefined, msg: Json): void {
     const a = id === undefined ? undefined : this.#asks.get(id);
     if (!a || !a.sent.delete(c)) return;
     if (a.all && a.sent.size) return;
     this.#asks.delete(a.id);
     for (const other of a.sent) this.#send(other, note("$/cancel", { id: a.id }));
-    this.#write(text);
+    this.#write(JSON.stringify(msg));
     this.#settle();
   }
 

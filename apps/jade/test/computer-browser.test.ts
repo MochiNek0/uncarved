@@ -1,7 +1,7 @@
 // jade/computer 的浏览器这一层（browser.ts、extension/）：WebSocket 服务、frame 拼位置、两份列表合并、包了一层的驱动，
 // 以及 dom.js 本身（在无头 Chrome 里打开一个本地页面直接执行，不经过扩展；没装 Chrome 时跳过）。
 
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -22,6 +22,43 @@ describe("extension", () => {
 
   test("background.js connects to the bridge's port", () => {
     expect(readFileSync(path.join(EXT, "background.js"), "utf8")).toContain('"127.0.0.1:47615/jade"');
+  });
+
+  test("a jade that opens the tab while the last one's leftovers are being cleared keeps the debugger", async () => {
+    const calls: string[] = [];
+    let attached = false;
+    const session: Record<string, unknown> = { jadeTabs: [7] };
+    const event = { addListener() {} };
+    const chrome = {
+      debugger: {
+        onEvent: event,
+        onDetach: event,
+        attach: async () => {
+          if (attached) throw new Error("Another debugger is already attached");
+          attached = true;
+          calls.push("attach");
+        },
+        detach: async () => {
+          attached = false;
+          calls.push("detach");
+        },
+        // 页面过一会儿才有回音
+        sendCommand: () => new Promise((r) => setTimeout(r, 50)),
+      },
+      storage: { session: { get: async (k: string) => ({ [k]: session[k] }), set: async (v: object) => void Object.assign(session, v), remove: async () => {} } },
+      tabs: { get: async (id: number) => ({ id }), onCreated: event, onRemoved: event, onActivated: event },
+      windows: { onFocusChanged: event },
+      alarms: { create() {}, onAlarm: event },
+      runtime: { onStartup: event, onInstalled: event },
+      action: { setTitle: async () => {} },
+    };
+    const source = readFileSync(path.join(EXT, "background.js"), "utf8");
+    const handle = new Function("chrome", "fetch", `${source}\nreturn handle;`)(chrome, async () => Promise.reject(new Error("off"))) as (cmd: string, args: object) => Promise<unknown>;
+    await handle("cdp.open", {});
+    const [, opened] = await Promise.all([handle("cdp.leave", {}), handle("cdp.open", {})]);
+    expect(opened).toEqual({ tab: 7, fresh: true });
+    expect(attached).toBe(true);
+    expect(calls).toEqual(["attach", "detach", "attach"]);
   });
 });
 
@@ -158,6 +195,27 @@ describe("bridge", () => {
       expect(Date.now() - started).toBeLessThan(1000);
     } finally {
       ext.kill();
+      bridge.close();
+    }
+  });
+
+  test("a proof that is not ASCII is refused, and jade goes on", async () => {
+    const p = await port();
+    const bridge = startBridge({ port: p, key: KEY, allow: () => true });
+    try {
+      await bridge.ready();
+      await new Promise<void>((done, fail) => {
+        const s = connect(p, "127.0.0.1", () => s.write("GET /peer HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: jade\r\nConnection: Upgrade\r\n\r\n"));
+        s.once("data", () => s.write(`${JSON.stringify({ proof: "中".repeat(64), nonce: "0".repeat(32) })}\n`));
+        s.once("close", () => done());
+        s.once("error", fail);
+        setTimeout(() => fail(new Error("not closed")), 3000);
+      });
+      expect(bridge.error()).toBeUndefined();
+      const ext = await fakeExtension(p);
+      expect(ext.state).toBe("open");
+      ext.kill();
+    } finally {
       bridge.close();
     }
   });

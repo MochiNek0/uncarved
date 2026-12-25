@@ -134,7 +134,7 @@ function Launcher() {
 
   /** npm install -g @uncarved/jade：没装时是装，装了旧的时是更新 */
   async function installJade() {
-    if (installing || st.setup?.phase === "installing") return;
+    if (installing || busy() || st.setup?.phase === "installing") return;
     installing = true;
     try {
       await install();
@@ -144,7 +144,10 @@ function Launcher() {
   }
 
   async function install() {
+    // 问的时候还是出错的那一页：按钮不能点，不然一边装一边又起 jade
+    setBusy(true);
     const found = await tauriSetup.status(false).catch(() => undefined);
+    setBusy(false);
     setSt({ error: undefined, setup: { phase: "installing", ...(found?.node ? { node: found.node } : {}), npm: !!found?.npm, log: [] } });
     let code: number | null;
     try {

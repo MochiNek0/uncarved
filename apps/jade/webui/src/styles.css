@@ -2237,7 +2237,8 @@ header.title .back {
   border-radius: var(--radius-lg);
   padding: 20px 20px 16px;
   width: min(480px, 90vw);
-  max-height: 80vh;
+  /* %：看的是现在露出来的高度，手机的地址栏、键盘占着时也放得下 */
+  max-height: 80%;
   overflow: auto;
   box-shadow: 0 12px 40px rgb(0 0 0 / 0.25);
   animation: pop-in 0.14s ease-out;
@@ -2305,7 +2306,7 @@ header.title .back {
   display: flex;
   flex-direction: column;
   width: min(520px, 94vw);
-  height: min(560px, 80vh);
+  height: min(560px, 80%);
   outline: none;
 }
 .folders-path {
@@ -5901,8 +5902,12 @@ button.brand-home {
 /* 远程设备的配对页（Pair.tsx）和设置里的“远程”页（Remote.tsx） */
 .pair {
   max-width: 28em;
-  margin: 12vh auto 0;
-  padding: 0 24px;
+  /* 键盘弹出来时放不下：#root 不滚，这里自己滚 */
+  box-sizing: border-box;
+  max-height: 100%;
+  overflow-y: auto;
+  margin: 0 auto;
+  padding: 12vh 24px 24px;
   line-height: 1.6;
 }
 .pair h1 {

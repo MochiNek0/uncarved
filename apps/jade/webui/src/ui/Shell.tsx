@@ -893,7 +893,9 @@ function RenameInput(props: { initial: string; placeholder: string; onDone: (val
       onDblClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
         e.stopPropagation();
-        if (e.key === "Enter" && !e.isComposing) {
+        // 输入法正在选字
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === "Enter") {
           e.preventDefault();
           finish(el.value);
         } else if (e.key === "Escape") {
@@ -951,6 +953,24 @@ function Workspace(props: { app: App; ws: string }) {
     const s = st.current ? st.sessions[st.current] : undefined;
     return s?.watch ? s.watch.parent : st.current;
   };
+  /** 列出会话、问用户都要一会儿：这期间再点一下不能又问一遍 */
+  let asking = false;
+  const removeFolder = async () => {
+    if (asking) return;
+    asking = true;
+    const ws = props.ws;
+    const { app } = props;
+    const ids = rowIds();
+    try {
+      await app.deleteFolder(ws);
+    } finally {
+      asking = false;
+    }
+    // 真的删了的：没发出去的字、图片、正在传的文件也扔掉
+    const left = st.workspaces[ws];
+    for (const id of ids) if (!st.sessions[id] && !left?.sessions.some((x) => x.id === id)) dropDraft(id);
+    if (!left) dropDraft(`ws:${ws}`);
+  };
   return (
     <div class="workspace">
       <div class={`workspace-row ${st.selected === props.ws && !st.current ? "current" : ""}`} title={w().cwd} onClick={() => setChosen(!open())}>
@@ -989,7 +1009,7 @@ function Workspace(props: { app: App; ws: string }) {
           title={m().deleteFolder}
           onClick={(e) => {
             e.stopPropagation();
-            void props.app.deleteFolder(props.ws);
+            void removeFolder();
           }}
         >
           <I.remove />

@@ -2,12 +2,14 @@
 
 import { afterEach, expect, test } from "bun:test";
 import { type Draft, drafts, giveBack, type Taker, takers } from "../src/drafts.ts";
-import { savedDraft, saveDraft } from "../src/resume.ts";
+import { flushDrafts, savedDraft, saveDraft } from "../src/resume.ts";
 
 afterEach(() => {
   drafts.clear();
   takers.clear();
   for (const k of ["a", "b"]) saveDraft(k, "");
+  // 不留着定时器：不然写到后面的测试里去
+  flushDrafts();
 });
 const draft = (text: string, image?: string): Draft => ({ text, images: image ? [{ data: "", mediaType: "image/png", name: image, url: "" }] : [], files: [] });
 

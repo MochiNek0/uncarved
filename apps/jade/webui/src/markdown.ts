@@ -400,7 +400,9 @@ const ATTRS = new Set(
 export function keepAttr(name: string, value: string): boolean {
   const n = name.toLowerCase();
   if (!ATTRS.has(n)) return false;
-  const v = value.replace(/[\t\n\r]/g, "").trim().toLowerCase();
+  // 开头的控制字符浏览器也去掉
+  // eslint-disable-next-line no-control-regex
+  const v = value.replace(/[\t\n\r]/g, "").replace(/^[\u0000-\u0020]+/, "").trim().toLowerCase();
   const scheme = /^([a-z][a-z0-9+.-]*):/.exec(v)?.[1];
   if ((n === "href" || n === "src") && /^[\\/]{2}/.test(v)) return false;
   if (n === "href") return !scheme || scheme === "http" || scheme === "https" || scheme === "mailto";
@@ -423,7 +425,11 @@ export function sanitize(root: DocumentFragment | Element): void {
       el.replaceWith(...el.childNodes);
       continue;
     }
-    for (const a of [...el.attributes]) if (!keepAttr(a.name, a.value)) el.removeAttribute(a.name);
+    for (const a of [...el.attributes]) {
+      const n = a.name.toLowerCase();
+      // href 只给 <a>：有的浏览器里 MathML 的任何标签带上它都是链接，点了整个窗口跳走
+      if (!keepAttr(n, a.value) || (n === "href" && tag !== "a") || (n === "src" && tag !== "img")) el.removeAttribute(a.name);
+    }
     // 链接都在系统浏览器里打开（同 link_open 规则）
     if (tag === "a") {
       el.setAttribute("target", "_blank");

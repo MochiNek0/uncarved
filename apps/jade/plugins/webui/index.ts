@@ -55,9 +55,17 @@ const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
  */
 export function webState(home: string) {
   const file = path.join(home, "state", "web.json");
+  /** 一时读不了（Windows 上被杀毒、备份软件占着）时抛错：当成空的话，接着写回去就把记着的全丢了 */
   const load = async (): Promise<Record<string, unknown>> => {
+    let text: string;
     try {
-      const data = JSON.parse(await readFile(file, "utf8")) as unknown;
+      text = await readFile(file, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
+      throw e;
+    }
+    try {
+      const data = JSON.parse(text) as unknown;
       return isRecord(data) ? data : {};
     } catch {
       return {};

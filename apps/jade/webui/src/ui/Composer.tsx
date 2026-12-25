@@ -79,7 +79,9 @@ const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 
 /** 会话删掉了：它的草稿不会再用 */
 export function dropDraft(key: string): void {
-  for (const i of drafts.get(key)?.images ?? []) URL.revokeObjectURL(i.url);
+  const d = drafts.get(key);
+  for (const i of d?.images ?? []) URL.revokeObjectURL(i.url);
+  for (const f of d?.files ?? []) f.cancel();
   drafts.delete(key);
   saveDraft(key, "");
 }
@@ -146,7 +148,10 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   const load = (key: string) => {
     const was = props.s?.was;
     const d = drafts.get(key) ?? (was === undefined ? undefined : drafts.get(was));
-    if (was !== undefined) drafts.delete(was);
+    if (was !== undefined) {
+      drafts.delete(was);
+      saveDraft(was, "");
+    }
     // 页面重新加载过：上次没发出的字
     const kept = d ? undefined : savedDraft(key);
     // 两边都是空的：什么都不用做（也不用告诉 jade）
@@ -215,6 +220,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   onCleanup(() => {
     takers.delete(take);
     if (currentKey !== undefined) save(currentKey);
+    currentKey = undefined;
   });
 
   // ---------- "/" 命令 ----------
@@ -289,14 +295,27 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   };
 
   // ---------- 图片 ----------
-  const addImages = (list: Attachment[]) => setImages([...images(), ...list]);
+  /** 读图片、缩小都要一会儿，这期间可能换了会话：先记住加给哪个，返回的函数把东西加到那里 */
+  const adder = () => {
+    const key = draftKey();
+    const ws0 = ws();
+    const { app } = props;
+    return (add: { images?: Attachment[]; files?: Upload[] }) => {
+      const { images: imgs = [], files: ups = [] } = add;
+      if (!imgs.length && !ups.length) return;
+      if (key !== currentKey) return giveBack(app.draftHome(key, ws0), { text: "", images: imgs, files: ups });
+      setImages([...images(), ...imgs]);
+      setFiles([...files(), ...ups]);
+    };
+  };
   const removeImage = (i: number) => {
     const img = images()[i];
     if (img) URL.revokeObjectURL(img.url);
     setImages(images().filter((_, n) => n !== i));
   };
-  const readPaths = async (paths: (string | File)[]) => {
+  const readPaths = async (paths: (string | File)[], add = adder()) => {
     const host = props.files;
+    const { app } = props;
     if (!host) return;
     const out: Attachment[] = [];
     for (const p of paths) {
@@ -307,16 +326,17 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
         }
         const image = await sendableImage(p);
         if (image) out.push(await attachmentOf(image, p.name || "image"));
-        else if (host.upload) setFiles([...files(), startUpload(p, host.upload)]);
+        else if (host.upload) add({ files: [startUpload(p, host.upload)] });
       } catch (e) {
-        props.app.toast(e instanceof Error ? e.message : String(e));
+        app.toast(e instanceof Error ? e.message : String(e));
       }
     }
-    addImages(out);
+    add({ images: out });
   };
   const attach = async () => {
+    const add = adder();
     const paths = (await props.files?.pick()) ?? [];
-    await readPaths(paths);
+    await readPaths(paths, add);
     // 手机上不弹键盘：看得见刚加的图片
     if (!touch()) area.focus();
   };
@@ -324,9 +344,11 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     const files = [...(e.clipboardData?.files ?? [])].filter((f) => /^image\/(png|jpeg|gif|webp)$/.test(f.type));
     if (!files.length) return;
     e.preventDefault();
+    const add = adder();
+    const { app } = props;
     // 和选来的一样先缩小：高分屏的截图原样有十几 MB
-    void Promise.all(files.map(async (f, i) => attachmentOf((await sendableImage(f)) ?? f, f.name || `pasted-${i + 1}.${f.type.slice(6)}`))).then(addImages, (e: unknown) =>
-      props.app.toast(e instanceof Error ? e.message : String(e)),
+    void Promise.all(files.map(async (f, i) => attachmentOf((await sendableImage(f)) ?? f, f.name || `pasted-${i + 1}.${f.type.slice(6)}`))).then((images) => add({ images }), (e: unknown) =>
+      app.toast(e instanceof Error ? e.message : String(e)),
     );
   };
   // 拖进窗口：图片当附件，别的文件插入 "@路径"
@@ -371,7 +393,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   const hinting = () => !!props.s?.hint && !props.s.busy && text() === "" && !images().length && !files().length;
 
   const onKey = (e: KeyboardEvent) => {
-    if (e.isComposing) return;
+    // 229：Safari 里选字的那一下回车，isComposing 已经是 false
+    if (e.isComposing || e.keyCode === 229) return;
     if (((e.key === "Tab" && !e.shiftKey) || e.key === "ArrowRight") && hinting()) {
       e.preventDefault();
       set(props.s!.hint!);

@@ -195,6 +195,7 @@ mod keys {
                         // 松开的那一下没看到（锁屏、切到管理员权限的窗口）。先看这个：刚按下就这样的不算按住
                         if hold.phase != Phase::Idle && unsafe { GetAsyncKeyState(VK_RCONTROL as i32) } >= 0 {
                             say(hold.key(Key::Up, Instant::now()));
+                            QUIET.store(true, Ordering::Relaxed);
                         } else {
                             say(hold.tick(Instant::now()));
                         }

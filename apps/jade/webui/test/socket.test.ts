@@ -6,7 +6,7 @@ import { sockets } from "../src/socket.ts";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function link() {
-  const ws = { readyState: WebSocket.OPEN as number, bufferedAmount: 0, sent: [] as string[], closed: false, send: (l: string) => void ws.sent.push(l), close: () => void (ws.closed = true), addEventListener() {} } as any;
+  const ws = { readyState: WebSocket.OPEN as number, bufferedAmount: 0, sent: [] as string[], closed: false, send: (l: string) => void (ws.sent.push(l), (ws.bufferedAmount += l.length)), close: () => void (ws.closed = true), addEventListener() {} } as any;
   let lost = false;
   const { spawn, probe } = sockets({ open: () => ws, lost: () => "lost", pongMs: 40 });
   const child = await spawn("/w", { line() {}, exit: () => void (lost = true) } as never);
@@ -15,8 +15,10 @@ async function link() {
 }
 
 test("a silent connection is given up after one wait", async () => {
-  const { probe, lost } = await link();
+  const { ws, probe, lost } = await link();
   probe();
+  // 断了的连接上系统照样把 $ping 收走：不算有进展
+  ws.bufferedAmount = 0;
   await sleep(100);
   expect(lost()).toBe(true);
 });

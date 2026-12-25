@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
 import { Devices, parseRemoteOrigin } from "../plugins/webui/devices.ts";
-import { mergeFolders } from "../plugins/webui/index.ts";
+import { mergeFolders, webState } from "../plugins/webui/index.ts";
 import { pickLan } from "../plugins/webui/lan.ts";
 import { saveUpload, UploadTooLarge, uploadName } from "../plugins/webui/uploads.ts";
 import { browse } from "../plugins/webui/files.ts";
@@ -236,6 +236,10 @@ test("codes and requests expire, wrong codes use the code up, and waiting reques
   const key = (i: number) => i.toString(16).padStart(64, "0");
   for (let i = 0; i < 32; i++) expect(d.request(key(i), "x")).toBeDefined();
   expect(d.request(key(99), "x")).toBeUndefined();
+  // 拒绝了的不占名额，对方还问得到结果
+  expect(d.decide(d.requests()[1]!.id, false)).toBe(true);
+  expect(d.request(key(98), "x")).toBeDefined();
+  expect(d.outcome(key(1))).toBe("denied");
   expect(d.request("short", "x")).toBeUndefined();
   now += 5 * 60_000;
   expect(d.outcome(key(0))).toBe("gone");
@@ -290,7 +294,11 @@ test.skipIf(process.platform === "darwin")("the local network: off until turned 
 
   const { result } = await s.api("local", "remoteCode", { lan: true });
   expect(result.url).toStartWith(`http://${at("127.0.0.2")}/#pair=`);
+  // 局域网里的码可能被截到：拿到代理那边换不了令牌
+  expect((await s.api("remote", "pair/claim", { code: result.url.split("=")[1], name: "thief" })).result.token).toBeNull();
+  expect((await s.api("local", "remote")).result.codeExpires).toBe(result.expiresAt);
   const token = (await call("127.0.0.2", "pair/claim", { code: result.url.split("=")[1], name: "phone" })).result.token;
+  expect((await s.api("local", "remote")).result.codeExpires).toBeUndefined();
   expect((await call("127.0.0.2", "info", {}, token)).result).toBe("info");
   expect((await call("127.0.0.2", "openFile", {}, token)).status).toBe(403);
   expect((await call("127.0.0.2", "remoteLan", { on: false }, token)).status).toBe(403);
@@ -315,7 +323,8 @@ test.skipIf(process.platform === "darwin")("the local network: off until turned 
   expect((await s.api("local", "remoteLan", { on: false })).result.lan).toEqual({ on: false, choices: nets });
   expect((await call("127.0.0.2", "info", {}, token)).status).toBe(0);
   expect(saved.on).toBe(false);
-});
+  // Windows 上连一个没人听的 127.x 要约 2 s 才被拒绝
+}, 60_000);
 
 test("the address offered is a private one of a real adapter, the one used for the internet first", () => {
   const v4 = (address: string, internal = false) => [{ address, family: "IPv4", internal }];
@@ -404,6 +413,10 @@ test("big /api results are compressed for other devices only, and never the ones
   expect(await encoding("tiny")).toBeUndefined();
   expect(await encoding("png")).toBeUndefined();
   expect(await encoding("text", false)).toBeUndefined();
+  const { result } = JSON.parse((await http("/api/remoteCode", "POST", { "Content-Type": "application/json", Host: `127.0.0.1:${server.port}`, Authorization: `Bearer ${token}` }, "{}")).text);
+  const claimed = await http("/api/pair/claim", "POST", { "Content-Type": "application/json", "Accept-Encoding": "gzip", Host: HOST, Origin: ORIGIN }, JSON.stringify({ code: result.url.split("=")[1], name: "x" }));
+  expect(claimed.headers["content-encoding"]).toBeUndefined();
+  expect(JSON.parse(claimed.text).result.token).toBeString();
 });
 
 test("devices.json that cannot be read or written for a moment: no device is lost, and a failed change changes nothing", async () => {
@@ -458,4 +471,96 @@ test("a paired device can be removed while remote access is off", async () => {
   expect(devices.check(token)).toBeUndefined();
   // 没开时照旧不能配对新的
   expect((await api("local", "remoteCode")).result).toBeUndefined();
+});
+
+test("devices.json with a hash that is not ASCII does not break the others", async () => {
+  const home = await dir();
+  const token = new Devices(home).claim(undefined, "x");
+  expect(token).toBeUndefined();
+  const d = new Devices(home);
+  const good = d.claim(d.newCode().code, "good")!;
+  const file = path.join(home, "state", "devices.json");
+  const saved = JSON.parse(await readFile(file, "utf8"));
+  saved.devices.unshift({ ...saved.devices[0], id: "bad", hash: "中".repeat(64) });
+  await writeFile(file, JSON.stringify(saved));
+  expect(new Devices(home).check(good)).toMatchObject({ name: "good" });
+});
+
+test("removing a device ends its terminals and the file it is sending; other terminals stay", async () => {
+  const ended: string[] = [];
+  const opened: string[] = [];
+  const uploads = path.join(await dir(), "uploads");
+  const s = await serve({
+    uploads,
+    terminal: true,
+    openTerminal: ((o: { shell: string }) => (opened.push(o.shell), { ok: true, term: { write() {}, resize() {}, pause() {}, resume() {}, close: () => void ended.push(o.shell) } })) as never,
+  });
+  const t = await s.pair();
+  const phone = (await s.socket("remote", t, "/ws/term?shell=phone&cols=80&rows=24")) as WebSocket;
+  await s.socket("local", s.token, "/ws/term?shell=desk&cols=80&rows=24");
+  phone.terminate();
+  // 传到一半
+  const sending = request({ host: "127.0.0.1", port: s.server.port, path: "/api/upload?name=a.bin", method: "POST", headers: { Host: HOST, Origin: ORIGIN, "Content-Type": "application/octet-stream", Authorization: `Bearer ${t}`, "Content-Length": 1000 } });
+  const cut = new Promise((r) => sending.once("error", r).once("close", r));
+  sending.write("half");
+  for (let i = 0; i < 100 && !(await readdir(uploads).catch(() => [])).length; i++) await new Promise((r) => setTimeout(r, 20));
+  expect(await readdir(uploads)).toHaveLength(1);
+  await s.api("local", "remoteRevoke", { id: (await s.api("local", "remote")).result.devices[0].id });
+  await cut;
+  expect(opened).toContain("desk");
+  expect(ended).toContain("phone");
+  expect(ended.filter((x) => x === "desk").length).toBeLessThan(opened.filter((x) => x === "desk").length);
+  for (let i = 0; i < 100 && (await readdir(uploads)).length; i++) await new Promise((r) => setTimeout(r, 20));
+  expect(await readdir(uploads)).toEqual([]);
+});
+
+test("a request body that never finishes does not hold the connection; a file being sent may take longer", async () => {
+  const uploads = path.join(await dir(), "uploads");
+  const { server, token } = await serve({ uploads, bodyMs: 200 });
+  const slow = (head: string) =>
+    new Promise<"closed" | "open">((done) => {
+      const raw = connect(server.port, "127.0.0.1", () => raw.write(`${head}Content-Length: 1000\r\n\r\nx`));
+      raw.on("error", () => {});
+      raw.on("data", () => {});
+      raw.once("close", () => done("closed"));
+      setTimeout(() => (done("open"), raw.destroy()), 1000);
+    });
+  const [pairing, page, upload] = await Promise.all([
+    slow(`POST /api/pair/claim HTTP/1.1\r\nHost: ${HOST}\r\nOrigin: ${ORIGIN}\r\nContent-Type: application/json\r\n`),
+    slow(`POST /api/info HTTP/1.1\r\nHost: ${HOST}\r\nOrigin: ${ORIGIN}\r\nContent-Type: application/json\r\n`),
+    slow(`POST /api/upload?name=a HTTP/1.1\r\nHost: 127.0.0.1:${server.port}\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/octet-stream\r\n`),
+  ]);
+  expect({ pairing, page, upload }).toEqual({ pairing: "closed", page: "closed", upload: "open" });
+});
+
+test("turning the local network off right after turning it on leaves it off", async () => {
+  let saved = { on: false };
+  const choices = async () => {
+    await new Promise((r) => setTimeout(r, 50));
+    return [{ iface: "wifi", address: "127.0.0.1" }];
+  };
+  const s = await serve({ remote: { devices: new Devices(await dir()), lan: { load: async () => saved, save: async (v) => void (saved = v), choices, checkMs: 60_000 } } });
+  const on = s.api("local", "remoteLan", { on: true });
+  await new Promise((r) => setTimeout(r, 10));
+  await Promise.all([on, s.api("local", "remoteLan", { on: false })]);
+  expect(saved.on).toBe(false);
+  expect((await s.api("local", "remote")).result.lan.on).toBe(false);
+});
+
+test("web.json that cannot be read for a moment is not written over", async () => {
+  const home = await dir();
+  const file = path.join(home, "state", "web.json");
+  const state = webState(home);
+  expect(await state.prefs()).toBeNull();
+  await state.setFolders(["/a"]);
+  const text = await readFile(file, "utf8");
+  // 读不了：换成同名的文件夹
+  await rm(file);
+  await mkdir(file);
+  await expect(state.patchPrefs({ theme: "dark" })).rejects.toThrow();
+  await expect(state.prefs()).rejects.toThrow();
+  await rm(file, { recursive: true });
+  await writeFile(file, text);
+  await state.patchPrefs({ theme: "dark" });
+  expect(await state.folders()).toEqual(["/a"]);
 });

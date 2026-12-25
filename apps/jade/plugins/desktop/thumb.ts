@@ -219,7 +219,8 @@ export function thumbnailLater(mediaType: string, base64: string): Promise<Thumb
       worker ??= startWorker();
       const id = nextJob++;
       jobs.set(id, job);
-      watchWorker();
+      // 已经在等着解的那张不重新计时：一直有新的来时，卡死的也要看得出来
+      if (jobs.size === 1) watchWorker();
       worker.postMessage({ id, mediaType, base64 });
     } catch {
       broken = true;

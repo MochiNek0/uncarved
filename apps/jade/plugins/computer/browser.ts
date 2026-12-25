@@ -79,8 +79,10 @@ export function proof(key: string, who: "extension" | "jade" | "peer" | "owner",
 }
 
 function sameProof(a: unknown, b: string): boolean {
-  if (typeof a !== "string" || a.length !== b.length) return false;
-  return timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  if (typeof a !== "string") return false;
+  // 比字节数，不比字符数：对方给的可能不是 ASCII，两边字节数不一样时 timingSafeEqual 会抛错
+  const x = Buffer.from(a), y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
 }
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -418,8 +420,8 @@ export function startBridge(opts: BridgeOptions): Bridge {
         if (m.event && typeof m.event.name === "string") {
           const e = { name: m.event.name, data: (m.event.data ?? {}) as Record<string, unknown> };
           if (e.name === "focus" && typeof e.data.at === "number") conn.hello = { ...conn.hello, focused: e.data.at };
-          for (const l of listeners) l(e);
-          // 页面上的事件多：只给正在用标签页的那个
+          // 页面上的事件只给正在用标签页的那个：几个 jade 用的是同一个标签页，别人的对话框不能算成自己的
+          if (e.name !== "cdp" || conn.user === LOCAL) for (const l of listeners) l(e);
           for (const [sock, send] of peers) if (e.name !== "cdp" || conn.user === sock) send({ c: conn.id, event: e });
           return;
         }
@@ -508,6 +510,7 @@ function connectPeer(opts: BridgeOptions, lost: () => void): Bridge & { refused(
   let joined = false;
   let closing = false;
   let refused = false;
+  let late = false;
   let settled = () => {};
   const ready = new Promise<void>((r) => (settled = r));
   const nonce = randomBytes(16).toString("hex");
@@ -517,6 +520,7 @@ function connectPeer(opts: BridgeOptions, lost: () => void): Bridge & { refused(
 
   const sock = connect(port, "127.0.0.1");
   const timer = setTimeout(() => {
+    late = true;
     if (!joined) sock.destroy();
   }, HANDSHAKE_MS);
   let send: (m: object) => void = () => {};
@@ -596,6 +600,8 @@ function connectPeer(opts: BridgeOptions, lost: () => void): Bridge & { refused(
   });
   sock.on("close", () => {
     clearTimeout(timer);
+    // 一个字节都没回就关了：同样是正在退出
+    if (!late && !head.length) refused = true;
     update([]);
     if (joined) {
       if (!closing) lost();
@@ -623,7 +629,17 @@ export function joinBridge(opts: BridgeOptions): Bridge {
   let closed = false;
   let failed: string | undefined;
   let started = Date.now();
+  /** 正在占端口、连过去的那一次还没有结果：这时的失败不算数，还会再试 */
+  let trying = 0;
   const start = async () => {
+    trying++;
+    try {
+      await take();
+    } finally {
+      trying--;
+    }
+  };
+  const take = async () => {
     now = undefined;
     started = Date.now();
     for (let i = 0; i < TAKE_OVER_TRIES && !closed; i++) {
@@ -646,7 +662,7 @@ export function joinBridge(opts: BridgeOptions): Bridge {
   let ready = start();
   return {
     conns: () => now?.conns() ?? [],
-    error: () => now?.error() && failed,
+    error: () => (trying ? undefined : now?.error() && failed),
     rejected: () => now?.rejected(),
     ready: () => ready,
     since: () => now?.since() ?? started,

@@ -96,7 +96,7 @@ describe("files", () => {
   });
 });
 
-/** 代替 jade --desktop：每收到一行回一行 echo:<行>；收到 quit 时退出码 3 */
+/** 代替 jade --desktop：每收到一行回一行 echo:<行>；收到带 quit 的时退出码 3 */
 const ECHO = `process.stderr.write("started\\n");
 let rest = "";
 process.stdin.setEncoding("utf8");
@@ -104,7 +104,7 @@ process.stdin.on("data", (d) => {
   const lines = (rest + d).split("\\n");
   rest = lines.pop();
   for (const l of lines) {
-    if (l === "quit") process.exit(3);
+    if (l.includes("quit")) process.exit(3);
     process.stdout.write("echo:" + l + "\\n");
   }
 });
@@ -384,15 +384,15 @@ describe("server", () => {
       // jade --web 自己发的，不是从管道来的
       if (String(d).includes('"sessions/open"')) return;
       got.push(String(d));
-      if (got.length === 2) ws.send("quit");
+      if (got.length === 2) ws.send('{"method":"quit"}');
       if (String(d).startsWith('{"$exit"')) exited();
     });
     // 子进程起来之前写的也不丢；没带换行的补上
-    ws.send("one\n");
-    ws.send("two");
+    ws.send('{"method":"one"}\n');
+    ws.send('{"method":"two"}');
     await closed;
-    expect(got[0]).toBe("echo:one");
-    expect(got[1]).toBe("echo:two");
+    expect(got[0]).toBe('echo:{"method":"one"}');
+    expect(got[1]).toBe('echo:{"method":"two"}');
     const exit = JSON.parse(got[2]!) as { $exit: number; stderr: string };
     expect(exit.$exit).toBe(3);
     expect(exit.stderr).toContain("started");
@@ -518,7 +518,7 @@ process.stdin.on("data", (d) => {
   const lines = (rest + d).split("\\n");
   rest = lines.pop();
   for (const l of lines) {
-    if (l === "ping") process.stdout.write("pong:" + process.pid + "\\n");
+    if (l.includes("ping")) process.stdout.write("pong:" + process.pid + "\\n");
   }
 });
 process.stdin.on("end", () => process.exit(0));`,
@@ -554,7 +554,7 @@ process.stdin.on("end", () => process.exit(0));`,
     const ws = (await connect(`${base.replace("http", "ws")}/ws?cwd=${encodeURIComponent(cwd)}`, { Origin: base }, ["jade", `bearer.${token}`])) as WebSocket;
     const reply = await new Promise<string>((resolve) => {
       ws.on("message", (d) => !String(d).includes('"sessions/open"') && resolve(String(d)));
-      ws.send("ping");
+      ws.send('{"method":"ping"}');
     });
     expect(reply).toBe(`pong:${prewarmPid}`);
     expect((await waitLog(1)).length).toBe(1);

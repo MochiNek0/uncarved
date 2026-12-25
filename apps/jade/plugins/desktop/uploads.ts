@@ -68,7 +68,10 @@ export async function sweepUploads(home: string, gone: ReadonlySet<string>, now 
   for (const name of names) {
     if (!WHOLE.test(name)) continue;
     if (gone.has(name)) left.add(name);
-    else if (orphans && now - (await stat(path.join(root, name))).mtimeMs > ORPHAN_MS) {
+    else if (orphans) {
+      // 别的 jade 可能刚好也在清：没有了、看不了的跳过
+      const at = await stat(path.join(root, name)).then((s) => s.mtimeMs, () => now);
+      if (now - at <= ORPHAN_MS) continue;
       left.add(name);
       old = true;
     }
@@ -83,7 +86,8 @@ export async function sweepUploads(home: string, gone: ReadonlySet<string>, now 
     });
     if (!left.size) break;
   }
-  for (const name of left) await rm(path.join(root, name), { recursive: true, force: true });
+  // 一个被占着删不掉时，别的照删
+  for (const name of left) await rm(path.join(root, name), { recursive: true, force: true }).catch(() => left.delete(name));
   // 记不下只是下次再找一遍
   if (old) {
     const stamp = path.join(home, SWEPT);

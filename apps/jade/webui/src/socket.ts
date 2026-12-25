@@ -58,7 +58,7 @@ export function sockets(o: SocketOptions): { spawn: Spawn; probe: () => void } {
     const wait = (left: number, tries: number) => {
       pong = setTimeout(() => {
         const now = ws.bufferedAmount;
-        if (now < left) wait(now, BIG_TRIES);
+        if (now < left) wait(now, big ? BIG_TRIES : 1);
         else if (tries > 1) wait(now, tries - 1);
         else cut();
       }, o.pongMs ?? PONG_MS);
@@ -66,8 +66,10 @@ export function sockets(o: SocketOptions): { spawn: Spawn; probe: () => void } {
     const probe = () => {
       if (ws.readyState === WebSocket.CONNECTING && Date.now() - began >= (o.staleMs ?? STALE_MS)) return cut();
       if (pong || ws.readyState !== WebSocket.OPEN) return;
+      // 在发之前看：$ping 自己也算在 bufferedAmount 里，断了的连接上系统照样把它收走，看着就像有进展
+      const left = ws.bufferedAmount;
       ws.send('{"$ping":true}');
-      wait(ws.bufferedAmount, big ? BIG_TRIES : 1);
+      wait(left, big ? BIG_TRIES : 1);
     };
     probes.add(probe);
     ws.onopen = () => {

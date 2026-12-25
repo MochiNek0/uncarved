@@ -37,6 +37,8 @@ const gzip = promisify(gzipCb);
 const MAX_BODY = 1024 * 1024;
 /** 收完一个请求最多等多久：Node 默认 5 分钟，用慢的网传大文件会断在一半 */
 const REQUEST_MS = 60 * 60_000;
+/** 除了传文件，请求体要在这么久以内收完：不然没配对的也能慢慢发，把局域网的连接数占满 */
+const BODY_MS = 60_000;
 /** 还没配对的设备能发的请求体最大这么大 */
 const MAX_PAIR_BODY = 4 * 1024;
 /** 只有本机能用的：在电脑上打开程序、另一个端口上的预览、管理设备 */
@@ -131,6 +133,8 @@ export interface WebServerOptions {
   idleMs?: number;
   /** 终端 WebSocket 断开后保留 PTY 等待重连的时长（毫秒，默认 60s） */
   termDetachMs?: number;
+  /** 测试用：请求体最多收多久（传文件的不算） */
+  bodyMs?: number;
   /** 测试用：隔多久 ping 一次终端的页面 */
   termPingMs?: number;
   /**
@@ -266,6 +270,8 @@ async function readBody(req: IncomingMessage, max = MAX_BODY): Promise<string> {
 interface TerminalSession {
   readonly id: string;
   readonly cwdKey: string;
+  /** 最后接着它的远程设备：撤销时一起结束 */
+  device?: string | undefined;
   handle: TerminalHandle;
   /** 最近的输出，分块存（满了从头整块丢），重连时拼起来重放：不在每次输出时复制整段历史 */
   ring: string[];
@@ -340,6 +346,7 @@ function sendTerm(session: TerminalSession, data: string, flush = false): void {
 
 /** 页面怎么接终端：after 是它的屏幕上已经有到第几个字符的输出（从网址来） */
 interface TermClient {
+  device?: string;
   binary: boolean;
   after?: number;
   pingMs: number;
@@ -364,6 +371,7 @@ function attachTermSocket(session: TerminalSession, ws: WebSocket, reattached: b
     session.handle.resume();
   }
   session.ws = ws;
+  session.device = client.device;
   clearTimeout(session.out?.timer);
   session.out = { binary: client.binary, held: "", lastSent: 0 };
   const send = (message: object) => {
@@ -588,6 +596,8 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   const proxyUp = () => o.remote !== undefined && remoteOrigin !== undefined && portOk;
   /** 设备 → 它开着的连接：撤销时马上断开 */
   const deviceSockets = new Map<string, Set<WebSocket>>();
+  /** 正在传的文件 → 哪个设备传的（本机的是 "local"） */
+  const uploading = new Map<IncomingMessage, string>();
 
   let closing = false;
   /** 局域网那边听着的；host 是 "地址:端口" */
@@ -656,7 +666,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
         });
         side.on("error", () => {});
         if (closing) return void side.close();
-        lan = { server: side, host: `${at.address}:${port}`, iface: at.iface, address: at.address, sockets: open };
+        lan = { server: side, host: port === 80 ? at.address : `${at.address}:${port}`, iface: at.iface, address: at.address, sockets: open };
       } catch (e) {
         lanProblem = e instanceof Error ? e.message : String(e);
       }
@@ -664,6 +674,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
 
   const status = async () => {
     const up = proxyUp() || lan !== undefined;
+    const codeExpires = o.remote?.devices.codeExpires();
     return {
       port,
       portOk,
@@ -673,10 +684,25 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       ...(o.remote?.lan
         ? { lan: { on: lanSetting.on, ...(lan ? { origin: `http://${lan.host}`, iface: lan.iface } : {}), ...(lanProblem !== undefined ? { problem: lanProblem } : {}), choices: await choices() } }
         : {}),
+      ...(codeExpires !== undefined ? { codeExpires } : {}),
       // 都没开时也列：丢了的设备要能马上移除，不然以后再打开它又能用
       devices: o.remote ? o.remote.devices.list().map((d) => ({ ...d, online: Boolean(deviceSockets.get(d.id)?.size) })) : [],
       requests: up ? devices().requests() : [],
     };
+  };
+  /** 开关一个一个来：后点的"关"不能被先点的"开"（在等网卡列表）盖掉 */
+  let lanSwitch: Promise<unknown> = Promise.resolve();
+  const setLan = async (store: { save(v: LanSetting): Promise<void> }, p: Record<string, unknown>) => {
+    let next: LanSetting = { ...lanSetting, on: false };
+    if (p.on === true) {
+      const list = await choices();
+      const at = typeof p.iface === "string" ? list.find((c) => c.iface === p.iface) : list[0];
+      if (!at) throw new Error("this computer is not in a local network");
+      next = { on: true, iface: at.iface, net: netOf(at.address) };
+    }
+    await store.save(next);
+    lanSetting = next;
+    await syncLan();
   };
   const remoteApi: Api = {
     /** 设置页要的全部：两种办法各自开没开、没开的原因、设备、等着批准的申请 */
@@ -684,22 +710,15 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     remoteLan: async (p) => {
       const store = o.remote?.lan;
       if (!store) throw new Error("remote access is not available");
-      let next: LanSetting = { ...lanSetting, on: false };
-      if (p.on === true) {
-        const list = await choices();
-        const at = typeof p.iface === "string" ? list.find((c) => c.iface === p.iface) : list[0];
-        if (!at) throw new Error("this computer is not in a local network");
-        next = { on: true, iface: at.iface, net: netOf(at.address) };
-      }
-      await store.save(next);
-      lanSetting = next;
-      await syncLan();
+      const mine = lanSwitch.then(() => setLan(store, p));
+      lanSwitch = mine.catch(() => {});
+      await mine;
       return status();
     },
     remoteCode: (p) => {
       const origin = p.lan === true ? lan && `http://${lan.host}` : proxyUp() ? remoteOrigin : undefined;
       if (origin === undefined) throw new Error("remote access is not on");
-      const { code, expiresAt } = devices().newCode();
+      const { code, expiresAt } = devices().newCode(p.lan === true);
       // 码在 # 后面：浏览器不把它发给代理，不会进日志
       return { url: `${origin}/#pair=${code}`, expiresAt };
     },
@@ -711,8 +730,10 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       try {
         return o.remote.devices.revoke(id);
       } finally {
-        // 没写成时报错、它还在列表里，但是开着的连接照样断开
+        // 没写成时报错、它还在列表里，但是开着的连接照样断开。它的终端不留着等重连，没传完的文件不收了
         for (const ws of deviceSockets.get(id) ?? []) ws.terminate();
+        for (const t of [...terms.values()]) if (t.device === id) t.destroy();
+        for (const [req, who] of uploading) if (who === id) req.destroy();
       }
     },
   };
@@ -870,12 +891,15 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
         // 请求体就是文件本身，边收边写
         if (mediaType !== "application/octet-stream") return send(res, 415, "application/octet-stream only");
         const reply = (v: object) => send(res, 200, JSON.stringify(v), "application/json; charset=utf-8");
+        uploading.set(req, caller.who);
         try {
           if (Number(req.headers["content-length"]) > MAX_UPLOAD) throw new UploadTooLarge(MAX_UPLOAD);
           return reply({ result: await saveUpload(o.uploads, url.searchParams.get("name") ?? "", req) });
         } catch (e) {
           if (e instanceof UploadTooLarge) return send(res, 413, e.message, "text/plain; charset=utf-8", { Connection: "close" });
           return res.destroyed ? undefined : reply({ error: e instanceof Error ? e.message : String(e) });
+        } finally {
+          uploading.delete(req);
         }
       }
       if (mediaType !== "application/json") return send(res, 415, "application/json only");
@@ -915,6 +939,12 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   }
 
   function respond(req: IncomingMessage, res: ServerResponse, viaLan: boolean): void {
+    // 拒绝了的、不读请求体的也算：回复完了，没发完的请求体还占着连接
+    const slow = setTimeout(() => {
+      if (!req.complete && !uploading.has(req)) req.socket.destroy();
+    }, o.bodyMs ?? BODY_MS);
+    slow.unref?.();
+    req.once("close", () => clearTimeout(slow));
     handle(req, res, viaLan).catch((e: unknown) => {
       if (!res.headersSent) send(res, 500, e instanceof Error ? e.message : String(e));
       else res.destroy();
@@ -1022,7 +1052,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
         const after = Number(url.searchParams.get("after") ?? Number.NaN);
         const canReattach = Boolean(id && terms.get(id)?.cwdKey === normCwd(cwd));
         if (!canReattach && terms.size >= MAX_TERMINALS) return reject("503 Service Unavailable");
-        term = { shell: shellId, cols, rows, ...(id ? { id } : {}), client: { binary: url.searchParams.get("bin") === "1", ...(Number.isSafeInteger(after) && after >= 0 ? { after } : {}), pingMs: o.termPingMs ?? TERM_PING_MS } };
+        term = { shell: shellId, cols, rows, ...(id ? { id } : {}), client: { ...(caller.remote ? { device: caller.who } : {}), binary: url.searchParams.get("bin") === "1", ...(Number.isSafeInteger(after) && after >= 0 ? { after } : {}), pingMs: o.termPingMs ?? TERM_PING_MS } };
       } else if (!hubs.has(normCwd(cwd)) && hubs.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
       void stat(cwd).then(
         (s) => {

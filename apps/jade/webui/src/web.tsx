@@ -11,7 +11,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { createEffect, createRoot, createSignal, on, Show } from "solid-js";
+import { createEffect, createRoot, createSignal, on, Show, untrack } from "solid-js";
 import { render } from "solid-js/web";
 import { createApp, type Storage } from "./app.ts";
 import { installClipboard } from "./clipboard.ts";
@@ -125,6 +125,9 @@ window.addEventListener("beforeunload", () => {
 /** 开着的终端：问一遍连接还通不通（同 socket.ts 的 probe） */
 const termProbes = new Set<() => void>();
 const TERM_PONG_MS = 5_000;
+/** 终端这么久还没连上就不等了；回到前台时，已经连了一会儿的也不等：多半是在后台时发出去的（同 socket.ts） */
+const TERM_CONNECT_MS = 10_000;
+const TERM_STALE_MS = 1_500;
 
 /** 终端 → 这一页收到了它的第几个字符：断线后接着同一个屏幕（resume）时只要后面的 */
 const termSeen = new Map<string, number>();
@@ -165,9 +168,17 @@ function startWebTerm(
       reject(new Error(error));
     };
     let pong: ReturnType<typeof setTimeout> | undefined;
+    const began = Date.now();
+    const slow = setTimeout(() => ws.readyState === WebSocket.CONNECTING && giveUp(), TERM_CONNECT_MS);
+    /** 不等 onclose：断了的连接 close() 之后很久才有 */
+    const giveUp = () => {
+      dropped();
+      ws.close();
+    };
     /** 连接没了。以前接上过、不是被别的页面接走的：shell 还在，交给界面再接 */
     const dropped = (taken = false) => {
       clearTimeout(pong);
+      clearTimeout(slow);
       termProbes.delete(ask);
       if (state === "closed") return;
       const wasOpen = state === "open";
@@ -177,12 +188,10 @@ function startWebTerm(
       else on.exit(null);
     };
     const ask = () => {
+      if (ws.readyState === WebSocket.CONNECTING && Date.now() - began >= TERM_STALE_MS) return giveUp();
       if (pong || ws.readyState !== WebSocket.OPEN) return;
       ws.send('{"type":"ping"}');
-      pong = setTimeout(() => {
-        dropped();
-        ws.close();
-      }, TERM_PONG_MS);
+      pong = setTimeout(giveUp, TERM_PONG_MS);
     };
     termProbes.add(ask);
     /** 自己关的 */
@@ -603,9 +612,7 @@ if (inShell) {
 
 if (booting) {
   void booting.finally(() => {
-    // 工作区只从会话索引来的（不是加过的文件夹）：列表到了才认识它
-    if (place && !reopening && !app.state.current && !app.state.page) void app.openSession(place.ws, place.session);
-    if (!inShell) {
+    const rememberPlace = () =>
       createRoot(() =>
         createEffect(() => {
           const s = app.state.current ? app.state.sessions[app.state.current] : undefined;
@@ -614,12 +621,17 @@ if (booting) {
           else if (!s.watch && !s.loading && s.items.length) savePlace({ ws: s.ws, session: s.id });
         }),
       );
-    }
     createRoot((dispose) =>
       createEffect(() => {
         if (app.state.listing) return;
-        hideSplash();
         dispose();
+        untrack(() => {
+          hideSplash();
+          // 工作区只从会话索引来的（不是加过的文件夹）：列表到了才认识它。那里的会话都删掉了的就不认识了
+          if (place && !reopening && app.state.workspaces[place.ws] && !app.state.current && !app.state.page) void app.openSession(place.ws, place.session);
+          // 回到原处之后才开始记，不然先被"什么都没开"盖掉
+          if (!inShell) rememberPlace();
+        });
       }),
     );
   });

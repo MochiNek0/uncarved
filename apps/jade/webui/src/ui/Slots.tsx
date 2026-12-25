@@ -79,7 +79,7 @@ function openMenu(
   function close() {
     if (closed) return;
     closed = true;
-    document.removeEventListener("mousedown", outside);
+    document.removeEventListener("pointerdown", outside);
     document.removeEventListener("keydown", esc, true);
     try {
       if (typeof cleanup === "function") cleanup();
@@ -105,7 +105,8 @@ function openMenu(
   const clip = clipOf(anchor);
   if (r.right > clip.right - 4 || r.left < clip.left + 4) pop.classList.toggle("right", !right);
   pop.style.visibility = "";
-  document.addEventListener("mousedown", outside);
+  // pointerdown：iOS 上点在不能点的地方没有 mousedown（同 Menu.tsx）
+  document.addEventListener("pointerdown", outside);
   document.addEventListener("keydown", esc, true);
   return close;
 }

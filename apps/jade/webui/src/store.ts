@@ -1,6 +1,7 @@
 // 外壳的状态：普通的对象，加上把 jade 的通知落进去的函数（desktop.md 第 6 节）。
 // 这些函数直接改传进来的对象，界面用 Solid 的 produce 调它们；测试直接拿普通对象测，不用窗口。
 
+import { unwrap } from "solid-js/store";
 import type { AskParams, CardBlock, FileChange, InitializeResult, InputParams, Item, SelectParams, SessionSummary, StatusSegment, Text } from "./protocol.ts";
 
 /** 一个会话最多留这么多项，更早的丢掉，往上翻时再用 session/items 取（desktop.md 第 9 节） */
@@ -247,6 +248,9 @@ const position = (i: Item) => ("seq" in i ? i.seq : i.after + 0.5);
 export function putItem(s: SessionState, item: Item): void {
   const at = s.items.findIndex((i) => i.id === item.id);
   if (at !== -1) {
+    const old = s.items[at]!;
+    // 还在跑的时候取的完整内容，跑完就旧了：展开着的会重新取
+    if (old.kind === "tool" && item.kind === "tool" && old.state !== item.state) delete s.details[item.id];
     s.items[at] = item;
     return;
   }
@@ -295,6 +299,7 @@ export function refreshPage(s: SessionState, items: Item[], more: boolean): void
   const first = Math.min(...real.map(position));
   const last = Math.max(...real.map(position));
   const joined = s.items.some((i) => !isNote(i) && ids.has(i.id));
+  const had = new Map(s.items.map((i) => [i.id, unwrap(i)]));
   s.items = s.items.filter((i) => {
     if (ids.has(i.id)) return false;
     const p = position(i);
@@ -302,7 +307,14 @@ export function refreshPage(s: SessionState, items: Item[], more: boolean): void
     return p < first ? joined : i.kind === "print";
   });
   if (!joined) s.more = more;
-  for (const item of items) putItem(s, item);
+  for (const item of items) {
+    // 断着的时候变了的：以前取的完整内容旧了
+    if (had.get(item.id) !== unwrap(item)) delete s.details[item.id];
+    putItem(s, item);
+  }
+  // 不再留着的那些，完整内容也不留
+  const kept = new Set(s.items.map((i) => i.id));
+  for (const id of had.keys()) if (!kept.has(id)) delete s.details[id];
 }
 
 /** 落一条和会话有关的通知；不认识的忽略（desktop.md 3：双方都要忽略不认识的通知） */

@@ -220,6 +220,8 @@ async function openUserChrome(signal: AbortSignal): Promise<void> {
   const found = await findUserBrowser(extensionDir(home), process.env, browserProfile);
   if (!found) return;
   const until = async (end: number) => {
+    // 扩展可能早就连着（经另一个 jade）：先认一遍，不然过了时间就一次都没看
+    await tab.refresh();
     while (!tab.available && Date.now() < end) {
       await new Promise((r) => setTimeout(r, 100));
       signal.throwIfAborted();

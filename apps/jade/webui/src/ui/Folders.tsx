@@ -61,7 +61,8 @@ export function Folders(props: { start?: string | undefined; browse(path?: strin
       list.scrollTop = 0;
       return true;
     } catch (e) {
-      if (mine === run) setError(e instanceof Error ? e.message : String(e));
+      if (mine !== run) return true;
+      setError(e instanceof Error ? e.message : String(e));
       return false;
     } finally {
       if (mine === run) setBusy(false);
@@ -99,7 +100,7 @@ export function Folders(props: { start?: string | undefined; browse(path?: strin
             <I.back size={16} />
           </button>
           <input value={typed()} placeholder={at()?.path === "" ? m().drives : m().path} aria-label={m().path} autocapitalize="off" autocomplete="off" spellcheck={false} onInput={(e) => setTyped(e.currentTarget.value)} />
-          <Show when={at() && typed().trim() !== at()!.path}>
+          <Show when={typed().trim() !== (at()?.path ?? "")}>
             <button class="small">{m().go}</button>
           </Show>
         </form>

@@ -329,7 +329,8 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
   });
 
   return (
-    <div class="overlay" onMouseDown={(e) => e.target === e.currentTarget && close()}>
+    // on: 直接听在这个元素上，iOS 才当它能点；Solid 的 onMouseDown 听在 document 上，那里收不到
+    <div class="overlay" on:mousedown={(e: MouseEvent) => e.target === e.currentTarget && close()}>
       <div class="settings" role="dialog" aria-label={m().settings}>
         <nav class="settings-nav">
           <div class="settings-title">{m().settings}</div>

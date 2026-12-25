@@ -322,3 +322,17 @@ test("jade stays while a session is busy and nobody is connected, and ends once 
   for (let i = 0; i < 60 && !(await lines()).includes("end"); i++) await sleep(50);
   expect(await lines()).toContain("end");
 });
+
+test("what a page sends reaches jade as one line, and what is not a message does not reach it", async () => {
+  const { page, lines } = await fake();
+  const a = await page();
+  await a.init();
+  a.ws.send("not json");
+  a.ws.send("[1]");
+  // 夹着换行的：转过去还是一条
+  a.ws.send(JSON.stringify({ jsonrpc: "2.0", method: "draft/changed", params: { text: "x" } }, null, 2));
+  a.ws.send('{"jsonrpc":"2.0","id":1,"method":"session/list"}\n{"jsonrpc":"2.0","id":2,"method":"evil"}');
+  await a.call("ping");
+  const sent = (await lines()).slice(1);
+  expect(sent.map((l) => (JSON.parse(l) as { method: string }).method)).toEqual(["initialize", "draft/changed", "ping"]);
+});

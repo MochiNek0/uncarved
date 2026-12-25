@@ -773,7 +773,8 @@ fn start_web(app: &AppHandle) -> Result<String, String> {
         }
         // 等 stderr 读完末尾几行再跳回启动页
         thread::sleep(Duration::from_millis(300));
-        if web.stopping.load(Ordering::SeqCst) {
+        // 这期间又起了一个的话，窗口归它
+        if web.stopping.load(Ordering::SeqCst) || web.running.lock().unwrap().is_some() {
             return;
         }
         let why = format!("jade exited{}\n{}", code.map(|c| format!(" with code {c}")).unwrap_or_default(), tail_text(&tail));

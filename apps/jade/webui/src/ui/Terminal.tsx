@@ -237,6 +237,7 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
 
   onCleanup(() => {
     gone = true;
+    run++;
     dark?.removeEventListener("change", recolor);
     handle?.close();
     term.dispose();

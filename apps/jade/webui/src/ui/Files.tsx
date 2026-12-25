@@ -347,16 +347,26 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
   );
   /** 现在显示的图片的 blob: 网址：换了新的、关了 tab 时 revoke */
   let shownUrl: string | undefined;
+  /** 第几次取：换得快时晚到的旧的、关了 tab 以后才到的，都不留 */
+  let loads = 0;
   const [url] = createResource(
     () => image && changed() + 1,
     async () => {
+      const mine = ++loads;
       const u = await props.host.imageUrl(props.cwd, props.path).catch((e: unknown) => ({ error: errText(e) }));
+      if (mine !== loads) {
+        if (typeof u === "string") URL.revokeObjectURL(u);
+        return u;
+      }
       if (shownUrl) URL.revokeObjectURL(shownUrl);
       shownUrl = typeof u === "string" ? u : undefined;
       return u;
     },
   );
-  onCleanup(() => shownUrl && URL.revokeObjectURL(shownUrl));
+  onCleanup(() => {
+    loads++;
+    if (shownUrl) URL.revokeObjectURL(shownUrl);
+  });
   const wrap = prefs.previewWrap;
   let scroller!: HTMLDivElement;
   // 要跳到某一行：Markdown、HTML 先切到源码（行号是源码的）

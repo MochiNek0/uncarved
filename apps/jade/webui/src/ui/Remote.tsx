@@ -2,6 +2,7 @@
 // 经 Tailscale、添加设备、批准申请、撤销
 
 import { createMemo, createSignal, For, type JSX, onCleanup, Show } from "solid-js";
+import { createStore, reconcile } from "solid-js/store";
 import { intlLocale, messages } from "../i18n.ts";
 import { qr } from "../qr.ts";
 import { visible } from "../prefs.ts";
@@ -103,6 +104,8 @@ export interface RemoteStatus {
   /** origin 有就是开着；problem：port、network（换了网络）、none（不在局域网里），或者系统报的错 */
   lan?: { on: boolean; origin?: string; iface?: string; problem?: string; choices: { iface: string; address: string }[] };
   devices: { id: string; name: string; pairedAt: number; lastSeen: number; online: boolean; lan?: boolean }[];
+  /** 现在还能用的一次性码什么时候过期；用掉了、作废了就没有 */
+  codeExpires?: number;
   requests: { id: string; name: string; short: string; expiresAt: number; lan?: boolean }[];
 }
 export interface RemoteHost {
@@ -118,7 +121,14 @@ const POLL_MS = 2_000;
 const when = (at: number) => new Date(at).toLocaleString(intlLocale(), { dateStyle: "medium", timeStyle: "short" });
 
 function Qr(props: { text: string }) {
-  const grid = createMemo(() => qr(props.text));
+  const grid = createMemo(() => {
+    try {
+      return qr(props.text);
+    } catch {
+      // 网址太长，画不下：还能复制链接
+      return [];
+    }
+  });
   // 四周留 4 格空白；不管什么主题都是白底黑格，相机才认得准
   const size = () => grid().length + 8;
   const path = () =>
@@ -126,30 +136,37 @@ function Qr(props: { text: string }) {
       .flatMap((row, y) => row.map((dark, x) => (dark ? `M${x + 4} ${y + 4}h1v1h-1z` : "")))
       .join("");
   return (
-    <svg class="remote-qr" viewBox={`0 0 ${size()} ${size()}`} shape-rendering="crispEdges" role="img" aria-label={m().addDevice}>
-      <rect width="100%" height="100%" fill="#fff" />
-      <path d={path()} fill="#000" />
-    </svg>
+    <Show when={grid().length}>
+      <svg class="remote-qr" viewBox={`0 0 ${size()} ${size()}`} shape-rendering="crispEdges" role="img" aria-label={m().addDevice}>
+        <rect width="100%" height="100%" fill="#fff" />
+        <path d={path()} fill="#000" />
+      </svg>
+    </Show>
   );
 }
 
 export function RemotePage(props: { host: RemoteHost; toast: (message: string) => void }) {
-  const [st, setSt] = createSignal<RemoteStatus>();
-  const [code, setCode] = createSignal<{ url: string; lan: boolean; devices: number }>();
+  const [box, setBox] = createStore<{ st?: RemoteStatus }>({});
+  const st = () => box.st;
+  // 只改变了的：每次都换成新的话，两秒一次把各行、下拉框重画一遍，正要点的按钮就没了
+  const setSt = (next: RemoteStatus) => setBox("st", reconcile(next, { key: "id" }));
+  const [code, setCode] = createSignal<{ url: string; lan: boolean; expiresAt: number }>();
   const [busy, setBusy] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
   let gone = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const failed = (e: unknown) => props.toast(e instanceof Error ? e.message : String(e));
-  let expires = 0;
+  /** 自己改过几次：改之前问的，回来晚了不算数 */
+  let changes = 0;
 
   const refresh = async () => {
+    const mine = changes;
     const next = await props.host.status().catch(() => undefined);
-    if (gone || !next) return;
+    if (gone || !next || mine !== changes) return;
     setSt(next);
     const c = code();
-    // 配上了、过期了：码收起来
-    if (c && (next.devices.length > c.devices || Date.now() > expires)) setCode(undefined);
+    // 用掉了、过期了、在别的窗口里换了：码收起来
+    if (c && next.codeExpires !== c.expiresAt) setCode(undefined);
   };
   const loop = async () => {
     // 切到后台时不问
@@ -164,14 +181,21 @@ export function RemotePage(props: { host: RemoteHost; toast: (message: string) =
     if (code()) void props.host.cancelCode().catch(() => {});
   });
 
+  const [adding, setAdding] = createSignal(false);
   const add = async (lan: boolean) => {
+    if (adding()) return;
+    setAdding(true);
     try {
       const { url, expiresAt } = await props.host.newCode(lan);
-      expires = expiresAt;
+      // 等的时候离开了这一页：没人看得到它
+      if (gone) return void props.host.cancelCode().catch(() => {});
+      changes++;
       setCopied(false);
-      setCode({ url, lan, devices: st()?.devices.length ?? 0 });
+      setCode({ url, lan, expiresAt });
     } catch (e) {
       failed(e);
+    } finally {
+      setAdding(false);
     }
   };
   const hide = () => {
@@ -183,6 +207,7 @@ export function RemotePage(props: { host: RemoteHost; toast: (message: string) =
     if (code()?.lan) hide();
     try {
       const next = await props.host.setLan(on, iface);
+      changes++;
       if (!gone) setSt(next);
     } catch (e) {
       failed(e);
@@ -207,7 +232,7 @@ export function RemotePage(props: { host: RemoteHost; toast: (message: string) =
           <div class="set-row-title">{m().address}</div>
           <div class="set-row-hint remote-url">{p.origin}</div>
         </div>
-        <button class="small" onClick={() => void add(p.lan)}>
+        <button class="small" disabled={adding()} onClick={() => void add(p.lan)}>
           {code()?.lan === p.lan ? m().another : m().addDevice}
         </button>
       </div>

@@ -81,6 +81,8 @@ test("sanitize 留下的属性：白名单里的；href、src 只要安全的网
   expect(keepAttr("src", "/\t/evil.example/x.png")).toBe(false);
   expect(keepAttr("href", "//evil.example/")).toBe(false);
   expect(keepAttr("href", "java\tscript:alert(1)")).toBe(false);
+  expect(keepAttr("href", "\u0001javascript:alert(1)")).toBe(false);
+  expect(keepAttr("src", "\u0001//evil.example/x.png")).toBe(false);
   expect(keepAttr("src", "/logo.png")).toBe(true);
 });
 

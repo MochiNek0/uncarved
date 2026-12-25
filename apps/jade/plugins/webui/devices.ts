@@ -41,7 +41,11 @@ export interface PairRequest {
 type Pending = PairRequest & { hash: string; denied?: boolean };
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
-const same = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+const same = (a: string, b: string) => {
+  // 比字节数：devices.json 里的可能被改坏了，不是 ASCII
+  const x = Buffer.from(a), y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+};
 /** 别人起的名字：去掉控制字符和改变书写方向的字符，不能伪装成别的样子 */
 const cleanName = (v: unknown) =>
   (typeof v === "string" ? v : "")
@@ -55,7 +59,7 @@ export class Devices {
   readonly #now: () => number;
   #list: Stored[] = [];
   #stamp = "";
-  #code: { hash: string; expiresAt: number; wrong: number } | undefined;
+  #code: { hash: string; expiresAt: number; wrong: number; lan: boolean } | undefined;
   readonly #pending = new Map<string, Pending>();
 
   constructor(home: string, now: () => number = Date.now) {
@@ -148,16 +152,21 @@ export class Devices {
     return true;
   }
 
-  /** 换一个新的一次性码，之前的作废 */
-  newCode(): { code: string; expiresAt: number } {
+  /** 换一个新的一次性码，之前的作废。lan：给局域网的地址用的，那里不加密，码可能被截到，只能在那里换令牌；反过来也一样 */
+  newCode(lan = false): { code: string; expiresAt: number } {
     const code = randomBytes(16).toString("hex");
     const expiresAt = this.#now() + CODE_MS;
-    this.#code = { hash: sha(code), expiresAt, wrong: 0 };
+    this.#code = { hash: sha(code), expiresAt, wrong: 0, lan };
     return { code, expiresAt };
   }
 
   cancelCode(): void {
     this.#code = undefined;
+  }
+
+  /** 现在还能用的码什么时候过期；用掉了、作废了、没有时 undefined */
+  codeExpires(): number | undefined {
+    return this.#code && this.#code.expiresAt > this.#now() ? this.#code.expiresAt : undefined;
   }
 
   /** 用码换令牌；码不对、过期、用过时 undefined */
@@ -167,7 +176,7 @@ export class Devices {
       this.#code = undefined;
       return undefined;
     }
-    if (typeof code !== "string" || !same(sha(code), c.hash)) {
+    if (typeof code !== "string" || c.lan !== lan || !same(sha(code), c.hash)) {
       if (++c.wrong >= MAX_WRONG) this.#code = undefined;
       return undefined;
     }
@@ -187,8 +196,10 @@ export class Devices {
     if (typeof token !== "string" || !TOKEN.test(token)) return undefined;
     this.#prune();
     const hash = sha(token);
-    if (this.check(token, lan) || [...this.#pending.values()].some((r) => same(r.hash, hash)) || this.#pending.size >= MAX_REQUESTS) return undefined;
-    const taken = new Set([...this.#pending.values()].map((r) => r.short));
+    const all = [...this.#pending.values()];
+    // 拒绝了的还留着（对方要问得到结果），不占名额
+    if (this.check(token, lan) || all.some((r) => same(r.hash, hash)) || all.filter((r) => !r.denied).length >= MAX_REQUESTS) return undefined;
+    const taken = new Set(all.map((r) => r.short));
     let short: string;
     do short = Array.from({ length: 6 }, () => SHORT[randomInt(SHORT.length)]).join("");
     while (taken.has(short));

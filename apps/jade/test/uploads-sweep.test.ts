@@ -7,7 +7,7 @@ import path from "node:path";
 import { sweepUploads, uploadsOf } from "../plugins/desktop/uploads.ts";
 
 let home = "";
-afterEach(() => rm(home, { recursive: true, force: true }));
+afterEach(() => (home ? rm(home, { recursive: true, force: true }) : undefined));
 
 const A = "2026-01-01-aaaaaaaaaaaa";
 const B = "2026-01-02-bbbbbbbbbbbb";

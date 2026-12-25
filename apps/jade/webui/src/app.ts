@@ -425,7 +425,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /** again：断线后重连，界面照旧，不成时抛错（recover 决定怎么办） */
   async function start(ws: string, again = false): Promise<Connection | undefined> {
-    const cwd = state.workspaces[ws]!.cwd;
+    const cwd = state.workspaces[ws]?.cwd;
+    // 已经从侧栏去掉了
+    if (cwd === undefined) return undefined;
     const before = state.workspaces[ws]!.info?.hub;
     if (!again)
       update((a) => {
@@ -436,7 +438,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     const fail = (why: unknown) => {
       if (again) throw why instanceof Error ? why : new Error(String(why));
       update((a) => {
-        const w = a.workspaces[ws]!;
+        const w = a.workspaces[ws];
+        if (!w) return;
         w.process = "failed";
         w.failure = why instanceof Error ? why.message : String(why);
       });
@@ -478,10 +481,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         c.close();
         return fail(m().protocolMismatch(info.jade, info.protocol, PROTOCOL));
       }
-      update((a) => {
-        const w = a.workspaces[ws]!;
-        Object.assign(w, { process: "ready", info });
-      });
+      // 等的时候文件夹从侧栏去掉了：不要它了
+      if (!state.workspaces[ws]) {
+        c.close();
+        return undefined;
+      }
+      update((a) => void Object.assign(a.workspaces[ws]!, { process: "ready", info }));
       conns.set(ws, c);
       resubscribe(ws, c, info);
       bumpConns();
@@ -832,8 +837,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }, 100);
   }
 
+  /** 一个连着的 jade 都没有，这个工作区的正在重连：要问 jade 的事直接说，不等（可能很久） */
+  const offline = (ws: string) => !conns.size && recovering.has(ws);
+
   /** 侧栏里给会话改名：空的回到自动的标题。改名记在全局的会话索引里，用哪个起着的 jade 都行 */
   async function renameSession(ws: string, id: string, title: string) {
+    if (offline(ws)) return void toast(m().reconnecting);
     const name = title.replace(/\s+/g, " ").trim();
     const before = state.sessions[id]?.title;
     // 先显示新名字，不等 jade；失败时放回去
@@ -996,6 +1005,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /** 用来删会话的 jade：已经起着、能删的任意一个（日志是全局的），没有就起这个工作区的 */
   async function remover(ws: string): Promise<Connection> {
+    if (offline(ws)) throw new Error(m().reconnecting);
     const running = [...conns].find(([k]) => state.workspaces[k]?.info?.services.delete);
     const c = running?.[1] ?? (await connect(ws));
     if (!c) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
@@ -1020,9 +1030,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const removeSessions = (ws: string, ids: string[]) => whileRemoving(ids, () => deleteLogs(ws, ids));
 
   async function deleteLogs(ws: string, ids: string[]) {
-    for (const id of ids) if (state.sessions[id]) await closeSession(id);
     try {
-      const { deleted, kept } = await (await remover(ws)).request<{ deleted: string[]; kept: string[] }>("session/delete", { sessions: ids });
+      // 删不了时（正在重连）窗口里开着的不关
+      const c = await remover(ws);
+      for (const id of ids) if (state.sessions[id]) await closeSession(id);
+      const { deleted, kept } = await c.request<{ deleted: string[]; kept: string[] }>("session/delete", { sessions: ids });
       // 下面重取列表失败时，删了的也不再列出来
       const gone = new Set(deleted);
       update((a) => {

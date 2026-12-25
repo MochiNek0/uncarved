@@ -130,9 +130,10 @@ test("a question is asked again after reconnecting, and its answer counts", asyn
   await p.app.addFolder(cwd);
   await p.app.submit("go");
   await until(() => p.app.state.dialogs.length === 1, "the question");
+  // 几毫秒就重新问了，等不到"收起来了"的那一刻：看是不是换了一个
+  const { key } = p.app.state.dialogs[0]!;
   p.drop();
-  await until(() => p.app.state.dialogs.length === 0, "the question to close");
-  await until(() => p.app.state.dialogs.length === 1 && !p.w().lost, "the question again");
+  await until(() => p.app.state.dialogs.length === 1 && p.app.state.dialogs[0]!.key !== key && !p.w().lost, "the question again");
   p.app.answer(p.app.state.dialogs[0]!.key, ["blue"]);
   await until(() => texts(p.s().items, "turn") === 1, "the end of the turn");
   expect(JSON.stringify(p.s().items)).toContain("blue");
@@ -205,7 +206,7 @@ test("an empty session that ended meanwhile is replaced by a new one that takes 
   expect(p.w().info!.hub).not.toBe(hub);
   const now = p.s();
   expect(now).toBeDefined();
-  if (now.id !== id) expect(now.was).toBe(id);
+  expect(now.id === id ? id : now.was).toBe(id);
   expect(await p.app.submit("one")).toBe(true);
   await until(() => texts(p.s().items, "turn") === 1, "the turn");
 }, 30_000);
@@ -252,8 +253,12 @@ test("the latest page after reconnecting: it wins where it overlaps, and a gap i
   putPage(s, [say(1), say(2), say(3)], false, false);
   // 3 改了，4 是新的；5 是取这一页时刚到的
   putPage(s, [say(5)], false, false);
-  refreshPage(s, [say(2), say(3, "new"), say(4)], true);
+  // 变了的（a3）取过的完整内容旧了，没变的留着
+  const same = s.items.find((i) => i.id === "a2")!;
+  for (const id of ["a1", "a2", "a3"]) s.details[id] = {} as never;
+  refreshPage(s, [same, say(3, "new"), say(4)], true);
   expect(ids(s.items)).toEqual(["a1", "a2", "a3", "a4", "a5"]);
+  expect(Object.keys(s.details)).toEqual(["a1", "a2"]);
   expect(s.items[2]).toMatchObject({ text: "new" });
   expect(s.more).toBe(false);
   // 接不上：更早的不留，往上翻再取
