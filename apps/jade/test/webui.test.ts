@@ -1,7 +1,7 @@
 // jade/webui（jade --web）：文件面板的路径规则、HTTP 服务的鉴权，和 /ws 管道（子进程换成回声脚本）。docs/design/web.md
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { request as httpRequest } from "node:http";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -326,7 +326,7 @@ describe("server", () => {
     });
   });
 
-  test.skipIf(termShells.length === 0 || !Bun.which("node"))("node-pty terminals run a shell in the Node runtime that jade uses", () => {
+  test.skipIf(termShells.length === 0 || !Bun.which("node"))("node-pty terminals run a shell in the Node runtime that jade uses", async () => {
     // bun test 里的 node-pty 写端在 Windows 上会报 Socket is closed；jade --web 跑在 Node 下，这里用 node 起一遍终端模块
     const mod = pathToFileURL(path.resolve(import.meta.dir, "../plugins/webui/terminal.ts")).href;
     const script = `
@@ -352,9 +352,18 @@ describe("server", () => {
       term = opened.term;
       setTimeout(() => term.write("echo JADE_TERM_OK\\r\\n"), 150);
     `;
-    const r = spawnSync("node", ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
+    // 不用 spawnSync：Bun 1.3.9 的超时从事件循环上次记下的时间算起，前面的测试等得久时它一起来就算超时
+    const r = await new Promise<{ status: number | null; signal: string | null; error?: string; stdout: string; stderr: string }>((done) => {
+      const child = spawn("node", ["--input-type=module", "-e", script], { timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d));
+      child.stderr.on("data", (d) => (stderr += d));
+      child.on("error", (e) => done({ status: null, signal: null, error: e.message, stdout, stderr }));
+      child.on("close", (status, signal) => done({ status, signal, stdout, stderr }));
+    });
     // 一起比：偶尔失败时看得出是超时、起不来还是崩溃
-    expect({ status: r.status, signal: r.signal, error: r.error?.message, stdout: r.stdout, stderr: r.stderr }).toEqual({ status: 0, signal: null, error: undefined, stdout: expect.stringContaining("ok"), stderr: "" });
+    expect(r).toEqual({ status: 0, signal: null, stdout: expect.stringContaining("ok"), stderr: "" });
   }, 20000);
 
   test.skipIf(termShells.length === 0)("an unknown shell id is refused", () => {
