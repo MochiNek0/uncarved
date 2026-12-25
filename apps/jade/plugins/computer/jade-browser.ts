@@ -725,8 +725,10 @@ export function jadeBrowserDriver(
     launch?(signal: AbortSignal): Promise<void>;
     /** 现在是哪一轮；不给时每次 open 都重新挑 */
     task?(): WebTask | undefined;
-    /** 用户指定的个人资料：连不上、用了 jade 自己的浏览器时告诉模型 */
+    /** 用户指定的个人资料：连不上时报错，不换成没登录的浏览器 */
     wanted?(): string | undefined;
+    /** 扩展用不了的原因 */
+    why?(): string | undefined;
   },
 ): Driver & { open(url: string, signal: AbortSignal): Promise<string> } {
   let active: "desktop" | "browser" = "desktop";
@@ -735,8 +737,13 @@ export function jadeBrowserDriver(
   const pick = () => (cur = tabs.chrome?.available ? tabs.chrome : tabs.jade);
   const t = () => cur ?? pick();
   /** 扩展没连着时先试着把用户装了扩展的浏览器开起来，再挑。新开的浏览器窗口会到前面来：把原来的窗口换回去，用户可能正在打字 */
-  const choose = async (signal: AbortSignal) => {
+  const choose = async (signal: AbortSignal, opening = false) => {
     const task = tabs.task?.();
+    // 挑的是 jade 自己的浏览器（没有用户的登录状态）、用户的浏览器后来连上了：打开下一个网址时换过去
+    if (opening && task?.choice?.tab === tabs.jade) {
+      await tabs.chrome?.refresh?.();
+      if (tabs.chrome?.available) task.choice = undefined;
+    }
     if (task?.choice) {
       // 这一轮里挑过了：不换。那个个人资料断开了由 ready 报错，不换到别的账户
       if (task.choice.profile !== undefined) tabs.chrome?.pin?.(task.choice.profile);
@@ -751,6 +758,15 @@ export function jadeBrowserDriver(
     }
     if (tabs.chrome?.available) await tabs.chrome.update?.(signal);
     await tabs.chrome?.refresh?.();
+    const wanted = tabs.wanted?.();
+    if (wanted !== undefined && tabs.chrome && !tabs.chrome.available) {
+      const why = tabs.why?.();
+      throw new Error(
+        `the browser profile the user chose for web tasks, ${wanted}, is not connected${why ? ` (${why})` : ""}. The page was not opened. Stop here and report this to the user: ` +
+          "do not go on in their browser windows with the mouse and keyboard instead. They can open that profile and check that the Jade extension is on there (it connects within 30 s), " +
+          "or choose another with /computer profile",
+      );
+    }
     const tab = pick();
     const profile = tab === tabs.chrome ? tabs.chrome.select?.() : undefined;
     if (task) task.choice = { tab, ...(profile !== undefined ? { profile } : {}) };
@@ -831,7 +847,7 @@ export function jadeBrowserDriver(
   const d: Driver & { open(url: string, signal: AbortSignal): Promise<string> } = {
     ...base,
     async open(url, signal) {
-      await choose(signal);
+      await choose(signal, true);
       await t().ready(signal);
       if (base.check) await base.check(signal);
       active = "browser";
@@ -847,7 +863,7 @@ export function jadeBrowserDriver(
       const x = t().dialog;
       if (x) return `${x.type === "beforeunload" ? `not opened yet: ${url}` : `opened ${url}`}. ${aboutDialog(x)}; answer it with its buttons in the element list`;
       if (r.error) throw new Error(`could not open ${url}: ${r.error}`);
-      const where = t().kind === "chrome" ? `jade's tab in the user's browser${tabs.chrome?.where ? ` (${tabs.chrome.where})` : ""}` : `jade's browser${tabs.wanted?.() ? ` (without the user's sign-ins: the browser profile they chose, ${tabs.wanted()}, is not connected)` : ""}`;
+      const where = t().kind === "chrome" ? `jade's tab in the user's browser${tabs.chrome?.where ? ` (${tabs.chrome.where})` : ""}` : "jade's browser (a separate one, without the user's sign-ins)";
       return r.loaded ? `opened ${url} in ${where}` : `opened ${url} in ${where} (it had not finished loading after ${LOAD_MS / 1000} s)`;
     },
     async screenshot(maxSide, signal, quality, mark) {

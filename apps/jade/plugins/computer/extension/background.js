@@ -6,7 +6,7 @@
 
 // 这份脚本的版本，和 manifest.json 的一样（测试核对）。不能只报 getManifest().version：文件换了以后重开浏览器，
 // Chrome 读的是新的 manifest，跑的却还是缓存着的旧脚本，报出来的版本是新的（2026-12-23 用户那里：manifest 0.7.0、脚本 0.5）
-const CODE = "0.9.1";
+const CODE = "0.9.2";
 const HOST = "127.0.0.1:47615/jade";
 let ws;
 /** 对方证明了自己是 jade 的连接：推事件用 */
@@ -137,6 +137,8 @@ async function connect() {
       if (trusted) {
         showConnected(false);
         void leave();
+        // 几个 jade 共用这条连接，断了多半是占着端口的那个退出、别的马上接上：先快快地试几次，不等 30 s 一次的 alarms
+        for (const ms of [300, 1000, 2500, 5000]) setTimeout(connect, ms);
       }
     }
   };
@@ -171,6 +173,8 @@ async function handle(cmd, args) {
     // 一次 use_computer 做完、jade 退出时：断开以后"正在调试"的提示条才会消失。标签页留着，下一次接着用它，不越开越多
     return true;
   }
+  // 正在用标签页的 jade 没收尾就没了，连接还在（别的 jade 占着端口）
+  if (cmd === "cdp.leave") return leave(true);
   throw new Error(`unknown command ${cmd}`);
 }
 
@@ -249,7 +253,7 @@ async function ungroup() {
 }
 
 /** jade 走了（退出、被强行关掉）：去掉它在标签页上的标识（标签组、指示层），断开 debugger */
-async function leave() {
+async function leave(stay) {
   if (!CAN_DRIVE) return;
   await mark(false);
   const tab = await jadeTab();
@@ -258,7 +262,7 @@ async function leave() {
   // 页面卡着、开着对话框时没有回音
   await Promise.race([clear.catch(() => {}), new Promise((r) => setTimeout(r, 1000))]);
   // 这期间又连上了一个 jade：标签页归它了
-  if (!trustedWs) await chrome.debugger.detach({ tabId: tab }).catch(() => {});
+  if (stay || !trustedWs) await chrome.debugger.detach({ tabId: tab }).catch(() => {});
 }
 
 /** 从现在起用这个标签页 */

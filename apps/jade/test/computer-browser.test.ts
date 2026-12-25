@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { compose, EXTENSION_ID, frame, loadMore, startBridge, toScreen, type FrameResult, type Snapshot } from "../plugins/computer/browser.ts";
+import { compose, EXTENSION_ID, frame, joinBridge, loadMore, startBridge, toScreen, type FrameResult, type Snapshot } from "../plugins/computer/browser.ts";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
 
 const EXT = path.join(import.meta.dir, "../plugins/computer/extension");
@@ -174,6 +174,63 @@ describe("bridge", () => {
       a.close();
       b.close();
     }
+  });
+
+  test("jades share the extension: the later one works through the first, and takes over when it goes", async () => {
+    const p = await port();
+    const opts = { port: p, key: KEY, allow: () => true };
+    const a = joinBridge(opts);
+    await a.ready();
+    const b = joinBridge(opts);
+    await b.ready();
+    expect([a.error(), b.error()]).toEqual([undefined, undefined]);
+    let ext = await fakeExtension(p);
+    try {
+      await until(() => a.conns().length === 1 && b.conns().length === 1);
+      const c = b.conns()[0]!;
+      expect(c.hello).toEqual(a.conns()[0]!.hello!);
+      expect(await c.request("tab", { a: 1 }, AbortSignal.timeout(3000))).toEqual({ cmd: "tab", args: { a: 1 } });
+      expect(await c.request<string>("big", {}, AbortSignal.timeout(3000))).toHaveLength(70_000);
+      expect(await failure(c.request("fail", {}, AbortSignal.timeout(3000)))).toBe("nope");
+      // b 在用标签页：a 晚到的收尾不发给扩展，b 自己的发
+      await c.request("cdp.open", {}, AbortSignal.timeout(3000));
+      expect(await a.conns()[0]!.request<unknown>("cdp.close", {}, AbortSignal.timeout(3000))).toBe(true);
+      expect(await c.request("cdp.close", {}, AbortSignal.timeout(3000))).toEqual({ cmd: "cdp.close", args: {} });
+      // a 退出：b 占到端口，扩展连回来
+      a.close();
+      await until(() => b.conns().length === 0);
+      expect(await failure(c.request("tab", {}, AbortSignal.timeout(3000)))).toContain("disconnected");
+      ext.kill();
+      await b.ready();
+      expect(b.error()).toBeUndefined();
+      ext = await fakeExtension(p);
+      expect(ext.state).toBe("open");
+      await until(() => b.conns().length === 1);
+    } finally {
+      ext.kill();
+      a.close();
+      b.close();
+    }
+  });
+
+  test("a jade with another key, or a port held by another program, is reported once ready", async () => {
+    const p = await port();
+    const a = joinBridge({ port: p, key: KEY });
+    await a.ready();
+    const b = joinBridge({ port: p, key: "cd".repeat(32) });
+    await b.ready();
+    expect(b.error()).toContain("in use");
+    expect(b.conns()).toHaveLength(0);
+    a.close();
+    b.close();
+    const q = await port();
+    const other = createServer((s) => void (s.on("error", () => {}), s.end("HTTP/1.1 403 Forbidden\r\n\r\n")));
+    await new Promise<void>((r) => other.listen(q, "127.0.0.1", r));
+    const c = joinBridge({ port: q, key: KEY });
+    await c.ready();
+    expect(c.error()).toContain("in use");
+    c.close();
+    other.close();
   });
 
   test("frames use the short, 16-bit and 64-bit lengths", () => {
