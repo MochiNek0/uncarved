@@ -673,7 +673,8 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       ...(o.remote?.lan
         ? { lan: { on: lanSetting.on, ...(lan ? { origin: `http://${lan.host}`, iface: lan.iface } : {}), ...(lanProblem !== undefined ? { problem: lanProblem } : {}), choices: await choices() } }
         : {}),
-      devices: up ? devices().list().map((d) => ({ ...d, online: Boolean(deviceSockets.get(d.id)?.size) })) : [],
+      // 都没开时也列：丢了的设备要能马上移除，不然以后再打开它又能用
+      devices: o.remote ? o.remote.devices.list().map((d) => ({ ...d, online: Boolean(deviceSockets.get(d.id)?.size) })) : [],
       requests: up ? devices().requests() : [],
     };
   };
@@ -706,9 +707,13 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     remoteDecide: (p) => devices().decide(str(p.id, "id"), p.approve === true),
     remoteRevoke: (p) => {
       const id = str(p.id, "id");
-      const done = devices().revoke(id);
-      for (const ws of deviceSockets.get(id) ?? []) ws.terminate();
-      return done;
+      if (!o.remote) throw new Error("remote access is not available");
+      try {
+        return o.remote.devices.revoke(id);
+      } finally {
+        // 没写成时报错、它还在列表里，但是开着的连接照样断开
+        for (const ws of deviceSockets.get(id) ?? []) ws.terminate();
+      }
     },
   };
   /** 还没配对的设备能调的，只在远程来源上 */
@@ -950,12 +955,13 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       onIndex: (line) => {
         for (const h of hubs.values()) if (h !== hub) h.announce(line);
       },
+      onDelete: (sessions) => Promise.all([...hubs.values()].filter((h) => h !== hub).map((h) => h.release(sessions))),
     });
     hubs.set(key, hub);
     return hub;
   };
   /** 一条 /ws 接到工作区的 jade。它正在结束时等它退出再起新的：两个不能抢同一个会话；这期间页面发来的先收着 */
-  const join = async (ws: WebSocket, cwd: string): Promise<void> => {
+  const join = async (ws: WebSocket, cwd: string, received: () => number): Promise<void> => {
     const key = normCwd(cwd);
     let hub = hubs.get(key);
     const early: string[] = [];
@@ -982,7 +988,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       ws.close();
       return;
     }
-    hub.attach(ws, early);
+    hub.attach(ws, early, received);
     if (ws.readyState === ws.OPEN) ws.send(openNow());
   };
   // 子协议回 "jade"：页面给了子协议，服务一个不选的话浏览器会断开（令牌那一项不回，免得回显进响应头）
@@ -1043,7 +1049,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
               return;
             }
             if (term) pipeTerm(ws, { cwd, ...term }, terms, caller.remote ? (o.termDetachMs ?? REMOTE_TERM_DETACH_MS) : termDetachMs, openTermImpl, term.client);
-            else void join(ws, cwd);
+            else void join(ws, cwd, () => (socket as Socket).bytesRead ?? 0);
           });
         },
         () => reject("404 Not Found"),

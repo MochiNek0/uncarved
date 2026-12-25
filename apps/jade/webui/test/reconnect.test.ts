@@ -49,9 +49,9 @@ async function web(script: Step[], idleMs?: number) {
   servers.push(server);
   const token = new URL(server.url).searchParams.get("token")!;
   const ws = keyOf(d.cwd);
-  /** 一个页面。online = false 时连不上；drop 断掉开着的连接；mute 是一条连接：发出去的都丢了，看上去还开着 */
+  /** 一个页面。online = false 时连不上；drop 断掉开着的连接；cut：发带这几个字的就断开；mute 是一条连接：发出去的都丢了，看上去还开着 */
   const page = (options: AppOptions = {}) => {
-    const net = { online: true, stuck: undefined as string | undefined, heard: undefined as ((line: string) => void) | undefined, tries: 0, mute: undefined as WebSocket | undefined, sent: [] as string[], open: [] as WebSocket[] };
+    const net = { online: true, stuck: undefined as string | undefined, heard: undefined as ((line: string) => void) | undefined, tries: 0, mute: undefined as WebSocket | undefined, cut: undefined as string | undefined, sent: [] as string[], open: [] as WebSocket[] };
     const { spawn, probe } = sockets({
       lost: () => "lost",
       pongMs: 200,
@@ -65,6 +65,8 @@ async function web(script: Step[], idleMs?: number) {
         const send = s.send.bind(s);
         s.send = (data: string) => {
           net.sent.push(data);
+          // 发这一条时断了，对面没有收到
+          if (net.cut && data.includes(net.cut)) return (s as unknown as { terminate(): void }).terminate();
           if (net.mute !== s) send(data);
         };
         s.addEventListener("message", (e) => net.heard?.(String(e.data)));
@@ -365,4 +367,76 @@ test("an attempt that hangs is given up when the page is back, without asking wh
   } finally {
     hole.close();
   }
+}, 30_000);
+
+test("a message that breaks the connection every time is not sent forever, and says which session it was for", async () => {
+  const { cwd, page } = await web([{ say: "first" }]);
+  const p = page();
+  await p.app.addFolder(cwd);
+  await p.app.submit("one");
+  await until(() => texts(p.s().items, "turn") === 1, "the first turn");
+  const id = p.app.state.current!;
+  p.net.cut = '"two"';
+  let to: string | undefined;
+  expect(await p.app.submit("two", [], (s) => (to = s))).toBe(false);
+  expect(to).toBe(id);
+  expect(p.net.sent.filter((l) => l.includes('"two"'))).toHaveLength(3);
+  expect(p.app.draftHome(id, undefined)).toBe(id);
+}, 30_000);
+
+test("restarting asks first when another device has work running in the same workspace", async () => {
+  const { cwd, ws, page } = await web([{ tool: { name: "ask_user", input: { questions: [{ question: "Which one?", options: [{ label: "red" }, { label: "blue" }] }] } } }]);
+  const phone = page();
+  await phone.app.addFolder(cwd);
+  const pc = page();
+  await pc.app.addFolder(cwd);
+  await phone.app.submit("go");
+  const id = phone.app.state.current!;
+  await until(() => pc.app.state.live[id]?.phase === "attention", "the other device's session");
+  expect(pc.app.state.sessions[id]).toBeUndefined();
+  const hub = pc.w().info!.hub;
+  const restarting = pc.app.restartWorkspace(ws);
+  await until(() => pc.app.state.dialogs.length === 1, "the question before restarting");
+  pc.app.answer(pc.app.state.dialogs[0]!.key, "cancel");
+  expect(await restarting).toBe(false);
+  expect(pc.w().info!.hub).toBe(hub);
+}, 30_000);
+
+test("a session left open by a page that is gone can be deleted through another workspace's jade", async () => {
+  const { cwd, ws, page } = await web([{ say: "first" }]);
+  const other = await mkdtemp(path.join(os.tmpdir(), "jade-other-"));
+  tmp.push(other);
+  const phone = page();
+  const pc = page();
+  await pc.app.addFolder(other);
+  await phone.app.addFolder(cwd);
+  await phone.app.submit("hello");
+  const id = phone.app.state.current!;
+  await until(() => texts(phone.s().items, "turn") === 1 && !phone.s().busy, "the turn");
+  phone.net.online = false;
+  phone.drop();
+  await until(() => pc.w()?.sessions.some((s) => s.id === id), "the session in the list");
+  expect(pc.app.state.live[id]?.phase).toBe("idle");
+  const deleting = pc.app.deleteSession(ws, id);
+  await until(() => pc.app.state.dialogs.length === 1, "the confirmation");
+  pc.app.answer(pc.app.state.dialogs[0]!.key, "delete");
+  await deleting;
+  expect(pc.app.state.toasts).toEqual([]);
+  // 文件夹里没有别的会话了：整个不再列
+  expect(pc.w()?.sessions.some((s) => s.id === id) ?? false).toBe(false);
+}, 30_000);
+
+test("a page that let go of its last jade does not keep marking other devices' sessions", async () => {
+  const { cwd, page } = await web([{ say: "first" }]);
+  const other = await mkdtemp(path.join(os.tmpdir(), "jade-other-"));
+  tmp.push(other);
+  const phone = page();
+  await phone.app.addFolder(cwd);
+  await phone.app.submit("hello");
+  const id = phone.app.state.current!;
+  const pc = page({ idleMs: 500 });
+  await pc.app.addFolder(other);
+  await until(() => pc.app.state.live[id], "the open session");
+  await until(() => !pc.app.running().length, "the idle page to let go");
+  expect(pc.app.state.live).toEqual({});
 }, 30_000);

@@ -405,3 +405,57 @@ test("big /api results are compressed for other devices only, and never the ones
   expect(await encoding("png")).toBeUndefined();
   expect(await encoding("text", false)).toBeUndefined();
 });
+
+test("devices.json that cannot be read or written for a moment: no device is lost, and a failed change changes nothing", async () => {
+  const home = await dir();
+  const file = path.join(home, "state", "devices.json");
+  const d = new Devices(home);
+  const a = d.claim(d.newCode().code, "a")!;
+  // 读不了：换成同名的文件夹，stat 得到，读不出来
+  const text = await readFile(file, "utf8");
+  await rm(file);
+  await mkdir(file);
+  expect(d.check(a)).toBeDefined();
+  const { code } = d.newCode();
+  expect(() => d.claim(code, "b")).toThrow();
+  expect(() => new Devices(home).claim("", "x")).not.toThrow();
+  await rm(file, { recursive: true });
+  await writeFile(file, text);
+  // 能读了：同一个码还能用，原来的设备还在
+  expect(d.claim(code, "b")).toBeString();
+  expect(new Devices(home).list().map((x) => x.name)).toEqual(["a", "b"]);
+
+  // 写不了：还在列表里，能再移除一次
+  const blocked = `${file}.${process.pid}.tmp`;
+  await mkdir(blocked);
+  const { id } = d.list()[0]!;
+  expect(() => d.revoke(id)).toThrow();
+  expect(d.list().map((x) => x.name)).toEqual(["a", "b"]);
+  await rm(blocked, { recursive: true });
+  expect(d.revoke(id)).toBe(true);
+  expect(new Devices(home).check(a)).toBeUndefined();
+});
+
+test("removing a device ends its connections even when that could not be written down", async () => {
+  const { home, api, socket, pair } = await serve();
+  const ws = (await socket("remote", await pair())) as WebSocket;
+  const closed = new Promise((r) => ws.once("close", r));
+  const blocked = path.join(home, "state", `devices.json.${process.pid}.tmp`);
+  await mkdir(blocked);
+  const { id } = (await api("local", "remote")).result.devices[0];
+  expect((await api("local", "remoteRevoke", { id })).result).toBeUndefined();
+  await closed;
+  expect((await api("local", "remote")).result.devices).toHaveLength(1);
+});
+
+test("a paired device can be removed while remote access is off", async () => {
+  const devices = new Devices(await dir());
+  const token = devices.claim(devices.newCode().code, "lost phone")!;
+  const { api } = await serve({ remote: { devices } });
+  const { result } = await api("local", "remote");
+  expect(result).toMatchObject({ up: false, devices: [{ name: "lost phone", online: false }] });
+  expect((await api("local", "remoteRevoke", { id: result.devices[0].id })).result).toBe(true);
+  expect(devices.check(token)).toBeUndefined();
+  // 没开时照旧不能配对新的
+  expect((await api("local", "remoteCode")).result).toBeUndefined();
+});

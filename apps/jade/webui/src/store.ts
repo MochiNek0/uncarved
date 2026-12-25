@@ -158,7 +158,7 @@ export interface AppState {
   /** 打开着的会话（全部工作区的） */
   sessions: Record<string, SessionState>;
   /** jade --web 报告的全部开着的会话（sessions/open），包括别的设备开的：会话 → 工作区、状态 */
-  live: Record<string, { ws: string; phase: Phase; title?: string }>;
+  live: Record<string, { ws: string; phase: Phase; title?: string; jobs?: true }>;
   /** 点了删除、jade 还没删完的会话和文件夹（键是会话 ID、工作区）：侧栏那一行写着"正在删除" */
   removing: Record<string, true>;
   current?: string;

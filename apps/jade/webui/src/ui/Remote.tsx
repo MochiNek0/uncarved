@@ -354,7 +354,7 @@ export function RemotePage(props: { host: RemoteHost; toast: (message: string) =
                 )}
               </Show>
             </section>
-            <Show when={s().up || s().lan?.origin}>
+            <Show when={s().up || s().lan?.origin || s().devices.length}>
               <section class="set-section">
                 <div class="set-head">
                   <div>

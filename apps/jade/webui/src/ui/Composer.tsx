@@ -7,6 +7,7 @@
 import { createPathRanker, mentionAt, mentionDir, mentionText } from "../mentions.ts";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import type { App, Attachment } from "../app.ts";
+import { type Draft, drafts, giveBack, type Taker, takers } from "../drafts.ts";
 import { hostText } from "../host-text.ts";
 import { locale, messages } from "../i18n.ts";
 import { sendableImage } from "../images.ts";
@@ -75,9 +76,6 @@ export interface Files {
 }
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
-
-/** 每个会话没发出去的字和图片（没开会话时按工作区记）：换会话、输入框换了位置（空会话在中间）都还在 */
-const drafts = new Map<string, { text: string; images: Attachment[]; files: Upload[] }>();
 
 /** 会话删掉了：它的草稿不会再用 */
 export function dropDraft(key: string): void {
@@ -203,8 +201,19 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
       if (!touch()) queueMicrotask(() => area?.focus({ preventScroll: true }));
     }),
   );
+  // 没发出去的还回来（giveBack）
+  const take: Taker = (key, add) => {
+    if (key !== currentKey) return false;
+    const d: Draft = add({ text: text(), images: images(), files: files() });
+    set(d.text);
+    setImages(d.images);
+    setFiles(d.files);
+    return true;
+  };
+  takers.add(take);
   // 输入框换了位置（空会话的中间 → 下面）、整个卸掉时：草稿留着
   onCleanup(() => {
+    takers.delete(take);
     if (currentKey !== undefined) save(currentKey);
   });
 
@@ -342,19 +351,19 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     const ups = files();
     if (empty()) return;
     if (!allSent()) return void props.app.toast(m().notUploaded);
+    const ws0 = ws();
     set("");
     setImages([]);
     setFiles([]);
     setBig(false);
-    drafts.delete(draftKey());
-    void props.app.submit(withFiles(t, ups.map((f) => ({ name: f.name, size: f.size, path: f.path()! }))), imgs).then((ok) => {
+    let key = draftKey();
+    drafts.delete(key);
+    const { app } = props;
+    // 等的时候可能换到别的会话、这个输入框可能卸掉了：记住发给哪个会话（没开会话时发送会先开一个）
+    void app.submit(withFiles(t, ups.map((f) => ({ name: f.name, size: f.size, path: f.path()! }))), imgs, (session) => (key = session)).then((ok) => {
       if (ok) for (const i of imgs) URL.revokeObjectURL(i.url);
       // 没发出去（例如模型看不了图）：放回来
-      else if (empty()) {
-        set(t);
-        setImages(imgs);
-        setFiles(ups);
-      }
+      else giveBack(app.draftHome(key, ws0), { text: t, images: imgs, files: ups });
     });
   };
 

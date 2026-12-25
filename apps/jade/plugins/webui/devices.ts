@@ -63,38 +63,58 @@ export class Devices {
     this.#now = now;
   }
 
-  /** 别的 jade --web 可能改过文件（撤销了设备）：变了就重读 */
-  #load(): void {
-    let stamp = "";
+  /**
+   * 别的 jade --web 可能改过文件（撤销了设备）：变了就重读。
+   * 一时读不了（Windows 上被杀毒、备份软件占着）时返回原因，手里的列表照旧，下次再读
+   */
+  #load(): unknown {
+    let stamp: string;
+    let text: string;
     try {
       const s = statSync(this.#file, { bigint: true });
       stamp = `${s.mtimeNs}:${s.size}:${s.ino}`;
-      if (stamp === this.#stamp) return;
-      const data = JSON.parse(readFileSync(this.#file, "utf8")) as { devices?: unknown };
-      this.#list = (Array.isArray(data.devices) ? data.devices : []).filter(
-        (d): d is Stored => !!d && typeof d.id === "string" && typeof d.name === "string" && typeof d.hash === "string" && typeof d.pairedAt === "number" && typeof d.lastSeen === "number",
-      );
-    } catch {
-      // 没有文件、读坏了：谁都不认
+      if (stamp === this.#stamp) return undefined;
+      text = readFileSync(this.#file, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") return e;
       this.#list = [];
+      this.#stamp = "";
+      return undefined;
     }
+    let devices: unknown;
+    try {
+      devices = (JSON.parse(text) as { devices?: unknown } | null)?.devices;
+    } catch {
+      // 内容坏了：谁都不认
+    }
+    this.#list = (Array.isArray(devices) ? devices : []).filter(
+      (d): d is Stored => !!d && typeof d.id === "string" && typeof d.name === "string" && typeof d.hash === "string" && typeof d.pairedAt === "number" && typeof d.lastSeen === "number",
+    );
     this.#stamp = stamp;
+    return undefined;
   }
 
-  #save(): void {
+  /** 要改列表之前：读不了就抛错，不然写回去的会少了文件里别的设备 */
+  #loadToChange(): void {
+    const why = this.#load();
+    if (why) throw why;
+  }
+
+  /** 写成了才换掉手里的列表：没写成的不能看着像改了 */
+  #save(list: Stored[]): void {
     mkdirSync(path.dirname(this.#file), { recursive: true });
     const tmp = `${this.#file}.${process.pid}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify({ devices: this.#list }, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(tmp, `${JSON.stringify({ devices: list }, null, 2)}\n`, { mode: 0o600 });
     renameSync(tmp, this.#file);
+    this.#list = list;
     this.#stamp = "";
   }
 
   #add(name: string, hash: string, lan: boolean): Device {
-    this.#load();
+    this.#loadToChange();
     const at = this.#now();
     const d: Stored = { id: randomBytes(8).toString("hex"), name, hash, pairedAt: at, lastSeen: at, ...(lan ? { lan } : {}) };
-    this.#list.push(d);
-    this.#save();
+    this.#save([...this.#list, d]);
     return d;
   }
 
@@ -106,13 +126,13 @@ export class Devices {
   /** 这个令牌是哪个设备的；lan：从局域网的地址来的 */
   check(token: string | undefined, lan = false): Device | undefined {
     if (!token || !TOKEN.test(token)) return undefined;
-    this.#load();
+    const unread = this.#load();
     const hash = sha(token);
     const d = this.#list.find((x) => (x.lan === true) === lan && same(x.hash, hash));
-    if (d && this.#now() - d.lastSeen > SEEN_MS) {
+    if (d && !unread && this.#now() - d.lastSeen > SEEN_MS) {
       d.lastSeen = this.#now();
       try {
-        this.#save();
+        this.#save(this.#list);
       } catch {
         // 只是最近使用时间：下次再写
       }
@@ -121,11 +141,10 @@ export class Devices {
   }
 
   revoke(id: string): boolean {
-    this.#load();
+    this.#loadToChange();
     const left = this.#list.filter((d) => d.id !== id);
     if (left.length === this.#list.length) return false;
-    this.#list = left;
-    this.#save();
+    this.#save(left);
     return true;
   }
 
@@ -152,9 +171,10 @@ export class Devices {
       if (++c.wrong >= MAX_WRONG) this.#code = undefined;
       return undefined;
     }
-    this.#code = undefined;
     const token = randomBytes(32).toString("hex");
     this.#add(cleanName(name), sha(token), lan);
+    // 记下了才作废：没写成时能用同一个码再试
+    this.#code = undefined;
     return token;
   }
 

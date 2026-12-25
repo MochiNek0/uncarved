@@ -48,6 +48,9 @@ interface Client {
   opening: number;
   /** 连着几次 ping 没有回应 */
   missed: number;
+  /** 从它收到了多少字节；bytes 是上次 ping 时的 */
+  readonly received?: () => number;
+  bytes: number;
   gone: boolean;
 }
 
@@ -102,6 +105,8 @@ export interface HubOptions {
   onIndex?: (line: string) => void;
   /** 开着的会话、它们的状态可能变了（openSessions）：由 server.ts 合起来告诉全部页面 */
   onOpen?: () => void;
+  /** 删会话之前：别的工作区的 jade 也可能还占着没人看的，先放开（release） */
+  onDelete?: (sessions: string[]) => Promise<unknown>;
 }
 
 /** 一个开着的会话，给别的设备的侧栏标上：在跑、在等回答、上一轮失败了、空闲 */
@@ -111,6 +116,8 @@ export interface OpenSession {
   phase: "attention" | "busy" | "failed" | "idle";
   /** 打开时的标题；还没说过话的没有 */
   title?: string;
+  /** 有后台任务在跑（phase 不管它们）：别的设备重启之前要问 */
+  jobs?: true;
 }
 
 const isRecord = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -140,6 +147,8 @@ export class Hub {
   readonly #pinger: ReturnType<typeof setInterval>;
   #stopping: Promise<void> | undefined;
   #exited = false;
+  #ended!: () => void;
+  readonly #over = new Promise<void>((r) => (this.#ended = r));
   readonly #tail: string[] = [];
   /** 要求重启的那个页面：它自己会再连，别的页面的 $exit 里说明是重启 */
   #restarter: Client | undefined;
@@ -169,9 +178,9 @@ export class Hub {
     return (this.#stopping ??= stopChild(this.#child));
   }
 
-  /** 接上一个页面；early 是接上之前它已经发来的 */
-  attach(ws: WebSocket, early: readonly string[] = []): void {
-    const c: Client = { ws, calls: new Map(), subs: new Set(), opening: 0, missed: 0, gone: false };
+  /** 接上一个页面；early 是接上之前它已经发来的，received 是这条连接收到的字节数 */
+  attach(ws: WebSocket, early: readonly string[] = [], received?: () => number): void {
+    const c: Client = { ws, calls: new Map(), subs: new Set(), opening: 0, missed: 0, ...(received ? { received } : {}), bytes: received?.() ?? 0, gone: false };
     this.#clients.add(c);
     this.#graceMs = this.#o.idleMs ?? IDLE_MS;
     ws.on("message", (data, binary) => {
@@ -297,14 +306,9 @@ export class Hub {
         return;
       }
       case "session/delete": {
-        // 没人看着、只是还没到时间关的：先关掉，不然 jade 说它开着、不删
-        if (Array.isArray(p.sessions)) {
-          for (const s of p.sessions) {
-            const st = this.#sessions.get(String(s));
-            if (st?.open && !st.closing && !st.viewers.size && !this.#busy(st)) this.#end(st);
-          }
-        }
-        return this.#afterClosing(Array.isArray(p.sessions) ? p.sessions.map(String) : [], () => this.#forward(c, id, method, p));
+        const ids = Array.isArray(p.sessions) ? p.sessions.map(String) : [];
+        void Promise.all([this.release(ids), this.#o.onDelete?.(ids)]).then(() => this.#forward(c, id, method, p));
+        return;
       }
       case "session/watch": {
         // 回复之前就会有它的通知：先记上
@@ -443,6 +447,16 @@ export class Hub {
     list.push(() => this.#afterClosing(ids, fn));
   }
 
+  /** 这些会话里没人看着、只是还没到时间关的：现在就关，不然 jade 占着它、删不了。都关好了（或者 jade 退出了）才算完 */
+  release(ids: string[]): Promise<void> {
+    if (this.stopping) return this.stop();
+    for (const id of ids) {
+      const st = this.#sessions.get(id);
+      if (st?.open && !st.closing && !st.viewers.size && !this.#busy(st)) this.#end(st);
+    }
+    return Promise.race([new Promise<void>((done) => this.#afterClosing(ids, done)), this.#over]);
+  }
+
   #unwatch(c: Client, session: string): void {
     const set = this.#watchers.get(session);
     if (!set?.delete(c) || set.size) return;
@@ -516,6 +530,7 @@ export class Hub {
         cwd: this.#o.cwd,
         phase: st.waiting ? "attention" : st.busy ? "busy" : st.failed ? "failed" : "idle",
         ...(st.title ? { title: st.title } : {}),
+        ...([...st.jobs.values()].some((j) => !j.done) ? { jobs: true as const } : {}),
       }));
   }
 
@@ -754,6 +769,10 @@ export class Hub {
 
   #ping(): void {
     for (const c of [...this.#clients]) {
+      // 正在传一条大的（网慢时发图片）：回应排在它后面，字节还在来就没有断
+      const bytes = c.received?.() ?? 0;
+      if (bytes !== c.bytes) c.missed = 0;
+      c.bytes = bytes;
       if (c.missed >= MAX_MISSED) {
         this.#drop(c);
         continue;
@@ -830,6 +849,7 @@ export class Hub {
       if (this.#exited) return;
       if (parts.length > 0 && !dropping) forward(takeRest());
       this.#exited = true;
+      this.#ended();
       clearInterval(this.#pinger);
       clearInterval(this.#resume);
       clearTimeout(this.#timer);

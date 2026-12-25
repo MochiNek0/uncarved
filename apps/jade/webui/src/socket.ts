@@ -8,6 +8,10 @@ const CLOSE_WAIT_MS = 7_000;
 const CONNECT_MS = 10_000;
 /** 问连接还通不通，这么久没有任何回音就当断了 */
 const PONG_MS = 5_000;
+/** 比这大的一条（带图片的消息）网慢时要传很久，排在它后面的 $ping 也要等 */
+const BIG_LINE = 64 * 1024;
+/** 传大的时候，这么多次 PONG_MS 里都没有进展才当断了 */
+const BIG_TRIES = 4;
 /** 回到前台时，已经连了这么久还没连上的不等了：多半是在后台时发出去的，网络换过 */
 const STALE_MS = 1_500;
 
@@ -29,6 +33,12 @@ export function sockets(o: SocketOptions): { spawn: Spawn; probe: () => void } {
     const early: string[] = [];
     let exited = false;
     let pong: ReturnType<typeof setTimeout> | undefined;
+    /** 发过大的，还没有等到排在它后面的 $pong */
+    let big = false;
+    const put = (line: string) => {
+      if (line.length > BIG_LINE) big = true;
+      ws.send(line);
+    };
     const exit = (code: number | null, stderr: string, lost: boolean | "timeout" = false) => {
       if (exited) return;
       exited = true;
@@ -44,23 +54,35 @@ export function sockets(o: SocketOptions): { spawn: Spawn; probe: () => void } {
     };
     const began = Date.now();
     const slow = setTimeout(cut, o.connectMs ?? CONNECT_MS);
+    // 到时间没有回音：还在往外传的接着等
+    const wait = (left: number, tries: number) => {
+      pong = setTimeout(() => {
+        const now = ws.bufferedAmount;
+        if (now < left) wait(now, BIG_TRIES);
+        else if (tries > 1) wait(now, tries - 1);
+        else cut();
+      }, o.pongMs ?? PONG_MS);
+    };
     const probe = () => {
       if (ws.readyState === WebSocket.CONNECTING && Date.now() - began >= (o.staleMs ?? STALE_MS)) return cut();
       if (pong || ws.readyState !== WebSocket.OPEN) return;
       ws.send('{"$ping":true}');
-      pong = setTimeout(cut, o.pongMs ?? PONG_MS);
+      wait(ws.bufferedAmount, big ? BIG_TRIES : 1);
     };
     probes.add(probe);
     ws.onopen = () => {
       clearTimeout(slow);
-      for (const line of early.splice(0)) ws.send(line);
+      for (const line of early.splice(0)) put(line);
     };
     ws.onmessage = (e) => {
       if (exited) return;
       clearTimeout(pong);
       pong = undefined;
       const line = String(e.data);
-      if (line.startsWith('{"$pong"')) return;
+      if (line.startsWith('{"$pong"')) {
+        big = false;
+        return;
+      }
       // jade 的行都是 {"jsonrpc"…}；jade --web 自己的只有 $pong 和退出
       if (line.startsWith('{"$exit"')) {
         try {
@@ -78,7 +100,7 @@ export function sockets(o: SocketOptions): { spawn: Spawn; probe: () => void } {
     ws.onclose = () => exit(null, o.lost(), true);
     return {
       write(line) {
-        if (ws.readyState === WebSocket.OPEN) ws.send(line);
+        if (ws.readyState === WebSocket.OPEN) put(line);
         else if (ws.readyState === WebSocket.CONNECTING) early.push(line);
       },
       close: (restart) => {
