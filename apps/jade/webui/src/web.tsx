@@ -104,14 +104,15 @@ const wsSpawn: Spawn = (cwd, on) =>
         if (ws.readyState === WebSocket.OPEN) ws.send(line);
         else if (ws.readyState === WebSocket.CONNECTING) early.push(line);
       },
-      close: () => {
+      close: (restart) => {
         early.length = 0;
         if (ws.readyState !== WebSocket.OPEN) {
           ws.close();
           return;
         }
-        // 请 jade --web 停掉这个 jade，等它真的退出（$exit）再算关了，免得新起的 jade 和旧的抢会话；它卡住时过一会儿直接断开
-        ws.send('{"$close":true}');
+        // 告诉 jade --web 不用了，等它说退出（$exit）再算关了；别的设备还在用时 jade 留着，只是这一页走了（hub.ts）。
+        // 要换一个 jade 时（restart）它真的结束。卡住时过一会儿直接断开
+        ws.send(restart ? '{"$close":"restart"}' : '{"$close":true}');
         const fallback = setTimeout(() => ws.close(), CLOSE_WAIT_MS);
         ws.addEventListener("close", () => clearTimeout(fallback));
       },

@@ -13,8 +13,8 @@ const m = messages(
 export interface Pipe {
   /** 写一行（已经带着换行） */
   write(line: string): void;
-  /** 让 jade 退出（关掉它的 stdin） */
-  close(): void;
+  /** 不用这个 jade 了：没有别的页面在用、也没有事在做时它退出。restart：要换一个，谁在用都让它退出 */
+  close(restart?: boolean): void;
 }
 
 export interface PipeEvents {
@@ -81,8 +81,8 @@ export class Connection {
     this.rpc.notify(method, params);
   }
 
-  close(): void {
-    this.#pipe.close();
+  close(restart = false): void {
+    this.#pipe.close(restart);
     this.rpc.close(new Error(m().closed));
   }
 }

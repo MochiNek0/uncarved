@@ -81,7 +81,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 ### 4.3 /ws
 
-一条 WebSocket 是一根管道：`/ws?cwd=<工作区>` 起一个 `jade --desktop`，子进程 stdout 的每一行作为一条文本消息发给页面，页面发来的每条消息写进 stdin；子进程退出时发 `{"$exit": code, "stderr": 最后几行}` 后关闭连接，连接断了就关子进程的 stdin。和 `tauri.ts` 的 `tauriSpawn` 一一对应。
+（2026-12-25 改：同一个工作区的几条连接共用一个 `jade --desktop`，断了也不马上结束，见 [remote.md](./remote.md) 第 3 节；下面是只有一条连接时的样子。）`/ws?cwd=<工作区>` 起一个 `jade --desktop`，子进程 stdout 的每一行作为一条文本消息发给页面，页面发来的每条消息写进 stdin；子进程退出时发 `{"$exit": code, "stderr": 最后几行}` 后关闭连接。和 `tauri.ts` 的 `tauriSpawn` 一一对应。
 
 ### 4.4 /api：宿主能力
 
@@ -210,6 +210,6 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 ## 10. 待定
 
-- 手机访问：dsh-desktop 的做法是壳自己在前面挂一个网关（配对、限时），jade/webui 仍只听 127.0.0.1。可以照搬。
+- 手机访问：设计见 [remote.md](./remote.md)（第 1 步已做，2026-12-25）。
 - 第 6.2 节的插槽第一版稳定性（2026-12-21 更新）：`page`、`composer`、`status`、`overview`、`view`、`panel` 六类插槽均已有内置插件真实使用并去掉 `@experimental`；其余 `sidebar`、`toolbar`、`block`、`messageAction`、`theme`、`strings` 仍标为 `@experimental`，待出现真实插件用法后再冻结。
 - `jade/desktop` 可选依赖审计（2026-12-21 更新）：`modes@1`、`cost@1`、`activity`、`turn/diff`、`session/trace` 与 `model`/`mode`/`usage`/`trace` 通知已全部从 `jade/desktop` 迁入各自插件，仅保留会话期核心协作所需的可选依赖（`models@1` 仅作附图 `vision` 检查，`undo@1` 仅作 `turn` 卡片的改动文件摘要）。

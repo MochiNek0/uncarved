@@ -1,0 +1,312 @@
+// 一个工作区一个 jade，几个页面共用（plugins/webui/hub.ts，docs/design/remote.md 第 3 节）。
+// 前一半是真的 jade --desktop 加按脚本回复的模型；后一半的子进程是一个假的，查编号、分发和什么时候结束。
+
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import WebSocket from "ws";
+import { fileApi, startWebServer, type WebServer } from "../plugins/webui/server.ts";
+import { BIN, cleanup, desktop, type Message, type Step } from "./desktop-harness.ts";
+
+let tmp: string[] = [];
+let servers: WebServer[] = [];
+const HOME = process.env.JADE_HOME;
+afterEach(async () => {
+  for (const s of servers) await s.close();
+  servers = [];
+  if (HOME === undefined) delete process.env.JADE_HOME;
+  else process.env.JADE_HOME = HOME;
+  for (const d of tmp) await rm(d, { recursive: true, force: true });
+  tmp = [];
+  await cleanup();
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function serve(args: string[], cwd: string, idleMs?: number) {
+  const ui = await mkdtemp(path.join(os.tmpdir(), "jade-hub-"));
+  tmp.push(ui);
+  await writeFile(path.join(ui, "web.html"), "<!doctype html>");
+  const server = await startWebServer({ ui, port: 0, api: fileApi, jade: { command: process.execPath, args }, ...(idleMs !== undefined ? { idleMs } : {}) });
+  servers.push(server);
+  const base = `http://127.0.0.1:${server.port}`;
+  const token = new URL(server.url).searchParams.get("token")!;
+  /** 一个页面：和 webui 一样从 1 数请求编号 */
+  return async () => {
+    const ws = new WebSocket(`${base.replace("http", "ws")}/ws?cwd=${encodeURIComponent(cwd)}`, ["jade", `bearer.${token}`], { headers: { Origin: base } });
+    const got: (Message & { $exit?: number | null })[] = [];
+    let wake: (() => void)[] = [];
+    ws.on("message", (d) => {
+      got.push(JSON.parse(String(d)) as Message);
+      for (const fn of wake.splice(0)) fn();
+    });
+    await new Promise<void>((done, fail) => {
+      ws.once("open", () => done());
+      ws.once("error", fail);
+    });
+    const next = async (match: (m: Message & { $exit?: number | null }) => boolean, what = "a message") => {
+      const end = Date.now() + 20_000;
+      for (;;) {
+        const m = got.find(match);
+        if (m) return m;
+        if (Date.now() > end) throw new Error(`timed out waiting for ${what}; got ${JSON.stringify(got.slice(-8)).slice(0, 2000)}`);
+        await Promise.race([new Promise<void>((r) => wake.push(r)), sleep(200)]);
+      }
+    };
+    const send = (m: object) => ws.send(JSON.stringify({ jsonrpc: "2.0", ...m }));
+    let id = 0;
+    const call = async (method: string, params: Record<string, unknown> = {}): Promise<any> => {
+      const mine = ++id;
+      send({ id: mine, method, params });
+      const r = await next((m) => m.id === mine && m.method === undefined, `the reply to ${method}`);
+      return r.error ? { error: r.error } : r.result;
+    };
+    const items = () => {
+      const byId = new Map<string, any>();
+      for (const m of got) if (m.method === "item/add" || m.method === "item/update") byId.set((m.params!.item as { id: string }).id, m.params!.item);
+      return [...byId.values()];
+    };
+    return { ws, got, next, send, call, items, init: () => call("initialize", { protocol: 3, client: { name: "test", version: "0" }, features: ["ui/ask"] }), drop: () => ws.terminate() };
+  };
+}
+
+/** 真的 jade：借 desktop() 建好带假模型的 JADE_HOME，它自己起的那个马上关掉 */
+async function real(script: Step[], idleMs?: number) {
+  const d = await desktop(script);
+  d.end();
+  await d.exited;
+  process.env.JADE_HOME = d.home;
+  return serve([BIN], d.cwd, idleMs);
+}
+
+const ASK: Step = { tool: { name: "ask_user", input: { questions: [{ question: "Which one?", options: [{ label: "red" }, { label: "blue" }] }] } } };
+
+test("a question outlives the page that was asked; two pages see the same session and the first answer counts", async () => {
+  const page = await real([ASK, { say: "done" }]);
+  const a = await page();
+  await a.init();
+  const { session } = await a.call("session/open");
+  await a.call("session/submit", { session, text: "go" });
+  await a.next((m) => m.method === "ui/ask", "the question");
+  // 手机锁屏：没有回答，也没有说再见
+  a.drop();
+  await sleep(300);
+
+  const b = await page();
+  expect((await b.init()).protocol).toBe(3);
+  expect(await b.call("session/open", { resume: session })).toMatchObject({ session });
+  const asked = await b.next((m) => m.method === "ui/ask", "the question again");
+  // 还在忙、在等回答：照原来的通知补上
+  expect((await b.next((m) => m.method === "session/phase")).params).toMatchObject({ session, busy: expect.any(String) });
+  expect((await b.next((m) => m.method === "session/attention")).params).toMatchObject({ waiting: true });
+  const { items } = await b.call("session/items", { session, limit: 50 });
+  expect(items.find((i: any) => i.kind === "user")).toMatchObject({ text: "go" });
+
+  // 第二个页面也开着它
+  const c = await page();
+  await c.init();
+  await c.call("session/open", { resume: session });
+  const alsoAsked = await c.next((m) => m.method === "ui/ask", "the question on the second page");
+  expect(alsoAsked.id).toBe(asked.id!);
+  c.send({ id: alsoAsked.id, result: { answers: ["blue"] } });
+  await b.next((m) => m.method === "$/cancel" && (m.params as any).id === asked.id, "the dialog closing on the other page");
+  // 晚了一步的回答不算
+  b.send({ id: asked.id, result: { answers: ["red"] } });
+  for (const p of [b, c]) {
+    await p.next((m) => m.method === "item/add" && (m.params!.item as any).kind === "turn", "the end of the turn");
+    const asking = JSON.stringify(p.items().find((i) => i.kind === "tool" && i.state === "done"));
+    expect(asking).toContain("blue");
+    expect(asking).not.toContain('"answer":"red"');
+  }
+
+  // 一个页面关掉它，另一个照样能用
+  expect(await b.call("session/close", { session })).toEqual({});
+  expect((await c.call("session/items", { session, limit: 5 })).items.length).toBeGreaterThan(0);
+}, 60_000);
+
+test("a turn goes on while no page is connected; then the session is closed and jade ends", async () => {
+  const page = await real([{ say: "slow answer", delay: 1500 }], 700);
+  const a = await page();
+  await a.init();
+  const { session } = await a.call("session/open");
+  await a.call("session/submit", { session, text: "go" });
+  a.drop();
+  // 比 idleMs 长：在跑的不结束
+  await sleep(1000);
+  const b = await page();
+  await b.init();
+  await b.call("session/open", { resume: session });
+  await b.next((m) => m.method === "item/add" && (m.params!.item as any).kind === "turn", "the end of the turn");
+  expect(JSON.stringify(b.items())).toContain("slow answer");
+  const pid = await readFile(path.join(process.env.JADE_HOME!, "state", "locks", session), "utf8");
+  expect(pid).not.toBe("");
+  b.drop();
+  // 没有事做了：会话锁放开，别的 jade 能开它
+  for (let i = 0; i < 100; i++) {
+    if (!(await Bun.file(path.join(process.env.JADE_HOME!, "state", "locks", session)).exists())) return;
+    await sleep(100);
+  }
+  throw new Error("the session was never closed");
+}, 60_000);
+
+/** 假的 jade --desktop：收到的每行记进日志；emit 请求让它原样发出一行 */
+const FAKE = (log: string) => `const fs = require("node:fs");
+const log = (x) => fs.appendFileSync(${JSON.stringify(log)}, x + "\\n");
+log("start " + process.pid);
+const out = (m) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\\n");
+let n = 0, rest = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (d) => {
+  const lines = (rest + d).split("\\n");
+  rest = lines.pop();
+  for (const l of lines) {
+    log(l);
+    const m = JSON.parse(l);
+    if (!m.method || m.id === undefined) continue;
+    if (m.method === "emit") out(m.params);
+    if (m.method === "slow") { setTimeout(() => out({ id: m.id, result: { echo: m.params } }), 200); continue; }
+    if (m.method === "session/open") { out({ id: m.id, result: { session: m.params.resume ?? "s" + ++n, messages: 0 } }); continue; }
+    out({ id: m.id, result: m.method === "initialize" ? { protocol: 3 } : { echo: m.params } });
+  }
+});
+process.stdin.on("end", () => { log("end"); process.exit(0); });`;
+
+async function fake(idleMs?: number) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "jade-hub-"));
+  tmp.push(dir);
+  const log = path.join(dir, "log");
+  await writeFile(path.join(dir, "fake.cjs"), FAKE(log));
+  const page = await serve([path.join(dir, "fake.cjs")], dir, idleMs);
+  const lines = async () => (await readFile(log, "utf8")).trim().split("\n");
+  const methods = async () => (await lines()).filter((l) => l.startsWith("{")).map((l) => (JSON.parse(l) as Message).method);
+  const starts = async () => (await lines()).filter((l) => l.startsWith("start")).length;
+  return { page, lines, methods, starts };
+}
+
+test("requests from two pages with the same ids get their own replies; jade is initialized once", async () => {
+  const { page, methods, starts } = await fake();
+  const [a, b] = [await page(), await page()];
+  expect(await Promise.all([a.init(), b.init()])).toEqual([{ protocol: 3 }, { protocol: 3 }]);
+  const [x, y] = await Promise.all([a.call("slow", { from: "a" }), b.call("slow", { from: "b" })]);
+  expect(x).toEqual({ echo: { from: "a" } });
+  expect(y).toEqual({ echo: { from: "b" } });
+  expect((await methods()).filter((m) => m === "initialize")).toHaveLength(1);
+  expect(await starts()).toBe(1);
+});
+
+test("a session's notices reach only the pages that have it open; its state is sent to a page that joins", async () => {
+  const { page } = await fake();
+  const [a, b] = [await page(), await page()];
+  await a.init();
+  await b.init();
+  const { session } = await a.call("session/open");
+  const emit = (method: string, params: object) => a.call("emit", { method, params: { session, ...params } });
+  await emit("status", { plugin: "p", segment: { text: "one" } });
+  await emit("status", { plugin: "gone", segment: { text: "x" } });
+  await emit("status", { plugin: "gone" });
+  await emit("job/add", { job: 1, title: "build", done: false });
+  await emit("delta", { kind: "text", text: "hel" });
+  await emit("delta", { kind: "text", text: "lo" });
+  await b.call("ping");
+  expect(b.got.filter((m) => m.method)).toEqual([]);
+
+  await b.call("session/open", { resume: session });
+  await b.call("ping");
+  const caught = b.got.filter((m) => m.method).map((m) => [m.method, m.params]);
+  expect(caught).toEqual([
+    ["status", { session, plugin: "p", segment: { text: "one" } }],
+    ["job/add", { session, job: 1, title: "build", done: false }],
+    ["delta", { session, kind: "text", text: "hello" }],
+  ]);
+
+  // 放回输入框的字只给最后动手的那一页
+  await b.call("session/submit", { session, text: "hi" });
+  await emit("draft/set", { text: "back" });
+  await b.next((m) => m.method === "draft/set");
+  await a.call("ping");
+  expect(a.got.some((m) => m.method === "draft/set")).toBe(false);
+
+  // /clear 换会话：两页都换过去，新会话之前到的状态两页都有
+  await a.call("emit", { method: "status", params: { session: "new", plugin: "p", segment: { text: "two" } } });
+  await a.call("emit", { method: "session/replaced", params: { session, next: { session: "new", messages: 0 } } });
+  for (const p of [a, b]) {
+    await p.next((m) => m.method === "session/replaced");
+    await p.next((m) => m.method === "status" && m.params!.session === "new", "the new session's status");
+  }
+});
+
+test("plugin events go to subscribers, and jade is unsubscribed only by the last one", async () => {
+  const { page, methods } = await fake();
+  const [a, b] = [await page(), await page()];
+  const sub = { plugin: "p", service: "s@1" };
+  await a.call("plugin/subscribe", sub);
+  await a.call("emit", { method: "plugin/event", params: { ...sub, data: 1 } });
+  await a.next((m) => m.method === "plugin/event");
+  await b.call("plugin/subscribe", sub);
+  expect(b.got.some((m) => m.method === "plugin/event")).toBe(false);
+  await a.call("plugin/unsubscribe", sub);
+  expect(await methods()).not.toContain("plugin/unsubscribe");
+  await a.call("emit", { method: "plugin/event", params: { ...sub, data: 2 } });
+  await b.next((m) => m.method === "plugin/event");
+  // 断了的也算退订
+  b.drop();
+  for (let i = 0; i < 50 && !(await methods()).includes("plugin/unsubscribe"); i++) await sleep(50);
+  expect(await methods()).toContain("plugin/unsubscribe");
+});
+
+test("window/conceal waits for every page, and a page that leaves does not block it", async () => {
+  const { page, lines } = await fake();
+  const [a, b] = [await page(), await page()];
+  await b.call("ping");
+  const answered = async () => (await lines()).some((l) => l.includes('"id":77') && l.includes('"result"'));
+  await a.call("emit", { id: 77, method: "window/conceal", params: { on: true } });
+  await b.next((m) => m.id === 77);
+  a.send({ id: 77, result: {} });
+  await a.call("ping");
+  expect(await answered()).toBe(false);
+  b.drop();
+  for (let i = 0; i < 50 && !(await answered()); i++) await sleep(50);
+  expect(await answered()).toBe(true);
+});
+
+test("$close from one page leaves jade to the others; a restart ends it for all, and a page that comes back waits for the old one", async () => {
+  const { page, starts, lines } = await fake();
+  const [a, b] = [await page(), await page()];
+  await a.call("ping");
+  await b.call("ping");
+  a.ws.send('{"$close":true}');
+  expect((await a.next((m) => m.$exit !== undefined)).$exit).toBe(0);
+  await b.call("still here");
+  expect(await starts()).toBe(1);
+
+  const c = await page();
+  c.ws.send('{"$close":"restart"}');
+  // 旧的还在退出时就连上来、马上发请求
+  const d = await page();
+  expect(await d.call("early", { x: 1 })).toEqual({ echo: { x: 1 } });
+  await b.next((m) => m.$exit !== undefined, "$exit on the other page");
+  const log = (await lines()).filter((l) => !l.startsWith("{")).map((l) => l.split(" ")[0]);
+  expect(log).toEqual(["start", "end", "start"]);
+
+  // 只剩它一个、没有事在做：真的结束
+  d.ws.send('{"$close":true}');
+  await d.next((m) => m.$exit !== undefined);
+  expect((await lines()).at(-1)).toBe("end");
+});
+
+test("jade stays while a session is busy and nobody is connected, and ends once it is idle", async () => {
+  const { page, lines } = await fake(300);
+  const a = await page();
+  const { session } = await a.call("session/open");
+  await a.call("emit", { method: "session/phase", params: { session, busy: "Working", queued: [] } });
+  a.drop();
+  await sleep(900);
+  expect(await lines()).not.toContain("end");
+  const b = await page();
+  await b.call("session/open", { resume: session });
+  await b.call("emit", { method: "session/phase", params: { session, queued: [] } });
+  b.drop();
+  for (let i = 0; i < 60 && !(await lines()).includes("end"); i++) await sleep(50);
+  expect(await lines()).toContain("end");
+});

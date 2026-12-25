@@ -1,7 +1,7 @@
 // jade --web 的 HTTP 服务（docs/design/web.md 第 4 节）：
 // - 静态文件：界面（SolidJS 的构建产物，ui/）；
 // - /api/<方法>：原来由桌面版 Rust 提供的宿主能力（文件、图片、打开文件、加过的文件夹……），POST + JSON；
-// - /ws?cwd=<工作区>：一条 WebSocket 是一根管道，接到在那个工作区里起的 jade --desktop（协议见 desktop.md），逐行转发；
+// - /ws?cwd=<工作区>：接到那个工作区的 jade --desktop（协议见 desktop.md），没起就起。几条连接共用一个，断了也不马上结束（hub.ts）；
 // - /ws/term?cwd=<工作区>&shell=<id>&cols=<列>&rows=<行>：一条 WebSocket 是一个终端（node-pty 起的伪终端，见 terminal.ts、web.md 4.6）。
 //
 // 鉴权：只听 127.0.0.1；只认 Host 是本服务的请求（DNS rebinding）。令牌不放 Cookie：Cookie 只按主机隔离、不按端口，
@@ -10,7 +10,6 @@
 // （浏览器的 WebSocket 设不了请求头）。/ws、/api 还要 Origin 是本服务；/api 只收 application/json。
 // 静态文件（界面、插件的 client.js）不要令牌，里面没有用户的数据；Cross-Origin-Resource-Policy 不许别的网站把它们当脚本、图片加载
 
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -21,6 +20,7 @@ import { gzip as gzipCb } from "node:zlib";
 import type { ClientPageManifest } from "@uncarved/jade-api";
 import type { WebSocket } from "ws";
 import { isUnsafeHostPath, listDir, openFile, readImage, readText } from "./files.ts";
+import { Hub } from "./hub.ts";
 import { openTerminal, type TerminalHandle } from "./terminal.ts";
 import { WebSocketServer } from "./vendor.ts";
 
@@ -28,13 +28,6 @@ const gzip = promisify(gzipCb);
 
 /** /api 的请求体最大这么大 */
 const MAX_BODY = 1024 * 1024;
-/** 子进程的 stderr 留最后这么多行，退出时交给界面 */
-const STDERR_TAIL = 20;
-/** stderr 单行最大留存长度，防止无换行巨行撑爆内存 */
-const MAX_ERR_LINE = 8192;
-/** 关子进程：先关 stdin，这么久还没退出就发 SIGTERM，再等一会儿仍未退出就 SIGKILL（严格小于桌面壳的 STOP_GRACE） */
-const STOP_MS = 3500;
-const KILL_MS = 1500;
 /** 单个 webui 进程最多同时挂起的 jade --desktop 子进程数 */
 const MAX_CHILDREN = 32;
 /** 单个 webui 进程最多同时开着的终端数 */
@@ -44,20 +37,16 @@ const DEFAULT_TERM_DETACH_MS = 60_000;
 /** 每个终端保留用于重连恢复的最近输出字符数（约 256 KB） */
 const TERM_HISTORY_CHARS = 256 * 1024;
 const TERM_ID_RE = /^[a-f0-9]{16,32}$/i;
-/** ws 发送缓冲区高水位：超过时暂停读子进程 stdout */
+/** 终端的 ws 发送缓冲区高水位：超过时暂停 PTY */
 const WS_HIGH_WATER = 4 * 1024 * 1024;
 /** 预热的首个工作区子进程在浏览器一直没连上时，这么久后自动释放 */
 const DEFAULT_PREWARM_IDLE_MS = 15_000;
-/** 预热子进程在挂上 WebSocket 之前最多缓存这么多行 stdout */
-const MAX_PREWARM_LINES = 64;
 /** 静态资源 / 插件 client 超过这么大才做 gzip 压缩 */
 const MIN_GZIP_BYTES = 1024;
 /** 静态资源内存缓存上限（按真实路径） */
 const MAX_ASSET_CACHE = 128;
 /** 插件 id 的形状：同 src/manifest.ts 的 ID（插件不 import src，这里抄一份）。每段以字母数字开头，所以不会有 . / .. 段 */
 const PLUGIN_ID_RE = /^[a-z0-9][\w.-]*(\/[a-z0-9][\w.-]*)*$/i;
-/** 子进程 stdout 单行最大长度（字符）：超过的整行丢掉，免得无换行的巨行撑爆内存 */
-const MAX_LINE = 64 * 1024 * 1024;
 
 const normCwd = (p: string) => (process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p));
 const isCompressible = (type: string) => type.startsWith("text/") || type.startsWith("application/json") || type.startsWith("image/svg+xml");
@@ -111,6 +100,8 @@ export interface WebServerOptions {
   prewarm?: string;
   /** 预热子进程无人认领时的存活时长（毫秒，默认 15s） */
   prewarmIdleMs?: number;
+  /** 页面都断了、jade 也没有事在做时，留它多久（毫秒，默认 60s，hub.ts） */
+  idleMs?: number;
   /** 终端 WebSocket 断开后保留 PTY 等待重连的时长（毫秒，默认 60s） */
   termDetachMs?: number;
   /**
@@ -221,178 +212,6 @@ async function readBody(req: IncomingMessage): Promise<string> {
     chunks.push(c);
   }
   return Buffer.concat(chunks).toString("utf8");
-}
-
-interface ManagedChild {
-  readonly child: ChildProcessWithoutNullStreams;
-  attach(ws: WebSocket): void;
-}
-
-/** 启动一个工作区的 jade --desktop；可立即挂上 WebSocket，或先预热等待首个匹配的 /ws 认领 */
-function spawnWorkspace(
-  cwd: string,
-  jade: WebServerOptions["jade"],
-  children: Set<ChildProcessWithoutNullStreams>,
-  onEarlyExit?: () => void,
-): ManagedChild | { error: string } {
-  let child: ChildProcessWithoutNullStreams;
-  try {
-    child = spawn(jade.command, [...jade.args, "--desktop"], { cwd, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-  } catch (e) {
-    return { error: e instanceof Error ? e.message : String(e) };
-  }
-  children.add(child);
-  let ws: WebSocket | undefined;
-  const pendingLines: string[] = [];
-  const tail: string[] = [];
-  let errRest = "";
-  const pushErr = (line: string) => {
-    tail.push(line.length > MAX_ERR_LINE ? `${line.slice(0, MAX_ERR_LINE)}…` : line);
-    if (tail.length > STDERR_TAIL) tail.shift();
-  };
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (d: string) => {
-    const lines = (errRest + d).split("\n");
-    errRest = lines.pop()!;
-    if (errRest.length > MAX_ERR_LINE) errRest = errRest.slice(0, MAX_ERR_LINE);
-    for (const l of lines) pushErr(l.replace(/\r$/, ""));
-  });
-  // 按 LF 切分（不用 readline：它会在 U+2028/2029 处切开）。没收完的一行分块存着，收到换行时才拼起来
-  // （一条大消息分成很多小块到达时不反复复制前面的部分，同 jade-api 的 rpc.ts）；超过 MAX_LINE 的整行丢掉
-  let parts: string[] = [];
-  let partsLen = 0;
-  let dropping = false;
-  const takeRest = (): string => {
-    const line = parts.length === 1 ? parts[0]! : parts.join("");
-    parts = [];
-    partsLen = 0;
-    return line;
-  };
-  let resumeTimer: ReturnType<typeof setInterval> | undefined;
-  const checkResume = () => {
-    if (!ws || ws.readyState !== ws.OPEN || ws.bufferedAmount < WS_HIGH_WATER / 2) {
-      if (resumeTimer) {
-        clearInterval(resumeTimer);
-        resumeTimer = undefined;
-      }
-      child.stdout.resume();
-    }
-  };
-  child.stdout.setEncoding("utf8");
-  const forward = (l: string) => {
-    const line = l.replace(/\r$/, "");
-    if (!line) return;
-    if (ws) {
-      if (ws.readyState === ws.OPEN) ws.send(line);
-    } else if (pendingLines.length < MAX_PREWARM_LINES) {
-      pendingLines.push(line);
-    }
-  };
-  child.stdout.on("data", (d: string) => {
-    // 只在新来的这块里找换行：之前的块里一定没有
-    let start = 0;
-    for (let i = d.indexOf("\n"); i !== -1; i = d.indexOf("\n", start)) {
-      const piece = d.slice(start, i);
-      start = i + 1;
-      if (dropping) {
-        dropping = false;
-        continue;
-      }
-      if (parts.length > 0) {
-        parts.push(piece);
-        forward(takeRest());
-      } else forward(piece);
-    }
-    if (start < d.length && !dropping) {
-      const piece = start === 0 ? d : d.slice(start);
-      parts.push(piece);
-      partsLen += piece.length;
-      if (partsLen > MAX_LINE) {
-        parts = [];
-        partsLen = 0;
-        dropping = true;
-        pushErr(`dropped a line of jade's output longer than ${MAX_LINE} characters`);
-      }
-    }
-    if (ws && ws.readyState === ws.OPEN && ws.bufferedAmount > WS_HIGH_WATER && !resumeTimer) {
-      child.stdout.pause();
-      resumeTimer = setInterval(checkResume, 50);
-      resumeTimer.unref?.();
-    }
-  });
-  let exited = false;
-  let exitPayload: { code: number | null; stderr: string } | undefined;
-  const report = (code: number | null, extra?: string) => {
-    if (exited) return;
-    exited = true;
-    if (resumeTimer) {
-      clearInterval(resumeTimer);
-      resumeTimer = undefined;
-    }
-    children.delete(child);
-    if (parts.length > 0 && !dropping) forward(takeRest());
-    if (errRest) {
-      pushErr(errRest.replace(/\r$/, ""));
-      errRest = "";
-    }
-    if (extra) pushErr(extra);
-    exitPayload = { code, stderr: tail.join("\n") };
-    if (ws) {
-      if (ws.readyState === ws.OPEN) {
-        ws.send(JSON.stringify({ $exit: exitPayload.code, stderr: exitPayload.stderr }));
-        ws.close();
-      }
-    } else {
-      onEarlyExit?.();
-    }
-  };
-  child.on("error", (e) => report(null, `cannot start jade: ${e.message}`));
-  child.on("close", (code) => report(code));
-  child.stdin.on("error", () => {});
-
-  return {
-    child,
-    attach(socket: WebSocket) {
-      ws = socket;
-      for (const line of pendingLines.splice(0)) {
-        if (ws.readyState === ws.OPEN) ws.send(line);
-      }
-      if (exited && exitPayload) {
-        if (ws.readyState === ws.OPEN) {
-          ws.send(JSON.stringify({ $exit: exitPayload.code, stderr: exitPayload.stderr }));
-          ws.close();
-        }
-        return;
-      }
-      ws.on("error", () => {
-        ws!.terminate();
-        void stop(child);
-      });
-      ws.on("message", (data, binary) => {
-        if (binary || exited) return;
-        const text = data.toString();
-        // 界面要换一个 jade（重启工作区）：照常关 stdin 让它退出，退出后照常发 $exit 再关连接，界面等到 $exit 才起新的
-        if (text.startsWith('{"$close"')) {
-          void stop(child);
-          return;
-        }
-        child.stdin.write(text.endsWith("\n") ? text : `${text}\n`);
-      });
-      // 界面没了（关了、重新加载）：让 jade 退出（关 stdin = 外壳没了，desktop.md 2.1）
-      ws.on("close", () => void stop(child));
-    },
-  };
-}
-
-/** 一根管道：一个工作区里的 jade --desktop，接在一条 WebSocket 上 */
-function pipe(ws: WebSocket, cwd: string, jade: WebServerOptions["jade"], children: Set<ChildProcessWithoutNullStreams>): void {
-  const started = spawnWorkspace(cwd, jade, children);
-  if ("error" in started) {
-    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ $exit: null, stderr: started.error }));
-    ws.close();
-    return;
-  }
-  started.attach(ws);
 }
 
 interface TerminalSession {
@@ -594,42 +413,10 @@ function pipeTerm(
   attachTermSocket(session, ws, false, detachMs);
 }
 
-function stop(child: ChildProcessWithoutNullStreams): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return Promise.resolve();
-  return new Promise((done) => {
-    let finished = false;
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
-    let giveUpTimer: ReturnType<typeof setTimeout> | undefined;
-    const finish = () => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(termTimer);
-      if (killTimer) clearTimeout(killTimer);
-      if (giveUpTimer) clearTimeout(giveUpTimer);
-      done();
-    };
-    const termTimer = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {}
-      killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {}
-        giveUpTimer = setTimeout(finish, 500);
-      }, KILL_MS);
-    }, STOP_MS);
-    child.once("close", finish);
-    child.once("error", finish);
-    try {
-      child.stdin.end();
-    } catch {}
-  });
-}
-
 export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   const token = randomBytes(16).toString("hex");
-  const children = new Set<ChildProcessWithoutNullStreams>();
+  /** 工作区（normCwd）→ 它的 jade */
+  const hubs = new Map<string, Hub>();
   const terms = new Map<string, TerminalSession>();
   const termDetachMs = Math.max(0, o.termDetachMs ?? DEFAULT_TERM_DETACH_MS);
   const openTermImpl = o.openTerminal ?? openTerminal;
@@ -829,23 +616,50 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   });
 
   let closing = false;
-  let prewarmWanted = o.prewarm && path.isAbsolute(o.prewarm) && !isUnsafeHostPath(o.prewarm) ? normCwd(o.prewarm) : undefined;
-  let prewarmed: { key: string; managed: ManagedChild; timer: ReturnType<typeof setTimeout> } | undefined;
-  const dropPrewarmed = (stopChild: boolean) => {
-    const p = prewarmed;
-    if (!p) return;
-    prewarmed = undefined;
-    clearTimeout(p.timer);
-    if (stopChild) void stop(p.managed.child);
-  };
-  const claimPrewarmed = (cwd: string): ManagedChild | undefined => {
+  /** 起一个工作区的 jade；起不来时抛错 */
+  const startHub = (cwd: string, firstMs?: number): Hub => {
     const key = normCwd(cwd);
-    if (prewarmWanted === key) prewarmWanted = undefined;
-    if (!prewarmed || prewarmed.key !== key) return undefined;
-    const { managed, timer } = prewarmed;
-    prewarmed = undefined;
-    clearTimeout(timer);
-    return managed;
+    const hub: Hub = new Hub({
+      cwd,
+      jade: o.jade,
+      ...(o.idleMs !== undefined ? { idleMs: o.idleMs } : {}),
+      ...(firstMs !== undefined ? { firstMs } : {}),
+      onExit: () => {
+        if (hubs.get(key) === hub) hubs.delete(key);
+      },
+    });
+    hubs.set(key, hub);
+    return hub;
+  };
+  /** 一条 /ws 接到工作区的 jade。它正在结束时等它退出再起新的：两个不能抢同一个会话；这期间页面发来的先收着 */
+  const join = async (ws: WebSocket, cwd: string): Promise<void> => {
+    const key = normCwd(cwd);
+    let hub = hubs.get(key);
+    const early: string[] = [];
+    if (hub?.stopping) {
+      const hold = (data: { toString(): string }, binary: boolean) => {
+        if (!binary) early.push(data.toString());
+      };
+      const ignore = () => {};
+      ws.on("message", hold);
+      ws.on("error", ignore);
+      while ((hub = hubs.get(key))?.stopping) {
+        await hub.stop();
+        // 强行结束也没等到它退出：不再等它
+        if (hubs.get(key) === hub) hubs.delete(key);
+      }
+      ws.off("message", hold);
+      ws.off("error", ignore);
+      if (closing || ws.readyState !== ws.OPEN) return ws.close();
+    }
+    try {
+      hub ??= startHub(cwd);
+    } catch (e) {
+      if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ $exit: null, stderr: e instanceof Error ? e.message : String(e) }));
+      ws.close();
+      return;
+    }
+    hub.attach(ws, early);
   };
   // 子协议回 "jade"：页面给了子协议，服务一个不选的话浏览器会断开（令牌那一项不回，免得回显进响应头）
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024, handleProtocols: (protocols: Set<string>) => (protocols.has("jade") ? "jade" : false) });
@@ -867,7 +681,6 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       const cwd = url.searchParams.get("cwd");
       if (!cwd || !path.isAbsolute(cwd) || isUnsafeHostPath(cwd)) return reject("400 Bad Request");
       let term: { shell: string; cols: number; rows: number; id?: string } | undefined;
-      const canClaimPrewarm = !isTerm && prewarmed?.key === normCwd(cwd);
       if (isTerm) {
         const shellId = url.searchParams.get("shell") ?? "";
         const cols = Number(url.searchParams.get("cols"));
@@ -878,13 +691,12 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
         const canReattach = Boolean(id && terms.get(id)?.cwdKey === normCwd(cwd));
         if (!canReattach && terms.size >= MAX_TERMINALS) return reject("503 Service Unavailable");
         term = { shell: shellId, cols, rows, ...(id ? { id } : {}) };
-      } else if (!canClaimPrewarm && children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
+      } else if (!hubs.has(normCwd(cwd)) && hubs.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
       void stat(cwd).then(
         (s) => {
           if (closing || socket.destroyed) return reject("503 Service Unavailable");
-          const readyPrewarm = !term && prewarmed?.key === normCwd(cwd);
           const readyReattach = Boolean(term?.id && terms.get(term.id)?.cwdKey === normCwd(cwd));
-          if (term ? !readyReattach && terms.size >= MAX_TERMINALS : !readyPrewarm && children.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
+          if (term ? !readyReattach && terms.size >= MAX_TERMINALS : !hubs.has(normCwd(cwd)) && hubs.size >= MAX_CHILDREN) return reject("503 Service Unavailable");
           if (!s.isDirectory()) return reject("404 Not Found");
           wss.handleUpgrade(req, socket, head, (ws) => {
             if (closing) {
@@ -892,11 +704,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
               return;
             }
             if (term) pipeTerm(ws, { cwd, ...term }, terms, termDetachMs, openTermImpl);
-            else {
-              const claimed = claimPrewarmed(cwd);
-              if (claimed) claimed.attach(ws);
-              else pipe(ws, cwd, o.jade, children);
-            }
+            else void join(ws, cwd);
           });
         },
         () => reject("404 Not Found"),
@@ -930,23 +738,16 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
   }
 
   // 监听就绪后立即在后台预热首个工作区的 jade --desktop，不阻塞返回 URL
-  if (o.prewarm && prewarmWanted) {
-    const targetCwd = o.prewarm;
-    const targetKey = prewarmWanted;
-    const idleMs = Math.max(0, o.prewarmIdleMs ?? DEFAULT_PREWARM_IDLE_MS);
-    void stat(targetCwd).then(
+  if (o.prewarm && path.isAbsolute(o.prewarm) && !isUnsafeHostPath(o.prewarm)) {
+    const cwd = o.prewarm;
+    void stat(cwd).then(
       (s) => {
-        if (closing || prewarmWanted !== targetKey || !s.isDirectory() || children.size >= MAX_CHILDREN) return;
-        const started = spawnWorkspace(targetCwd, o.jade, children, () => {
-          // 认领前就意外退出：丢弃预热槽位，等真正连上 /ws 时正常重起并展示真实错误
-          if (prewarmed?.key === targetKey) dropPrewarmed(false);
-        });
-        if ("error" in started) return;
-        const timer = setTimeout(() => {
-          if (prewarmed?.managed === started) dropPrewarmed(true);
-        }, idleMs);
-        timer.unref?.();
-        prewarmed = { key: targetKey, managed: started, timer };
+        if (closing || !s.isDirectory() || hubs.has(normCwd(cwd)) || hubs.size >= MAX_CHILDREN) return;
+        try {
+          startHub(cwd, Math.max(0, o.prewarmIdleMs ?? DEFAULT_PREWARM_IDLE_MS));
+        } catch {
+          // 真正连上 /ws 时再起，那时告诉页面原因
+        }
       },
       () => {},
     );
@@ -959,11 +760,9 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     close() {
       if (closePromise) return closePromise;
       closing = true;
-      prewarmWanted = undefined;
-      dropPrewarmed(false);
       closePromise = (async () => {
         for (const t of [...terms.values()]) t.destroy();
-        await Promise.all([...children].map(stop));
+        await Promise.all([...hubs.values()].map((h) => h.stop()));
         for (const c of wss.clients) c.terminate();
         wss.close();
         // Bun 下升级过的连接断了之后 close 的回调也不来（Node 下会来）：最多等一秒

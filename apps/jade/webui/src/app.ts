@@ -209,10 +209,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
    * 不然它的 job/add、job/remove 落在同一个工作区键下，和已经起来的新进程的 job 1 混在一起（forgetWs 收掉的又回来）
    */
   const retired = new WeakSet<object>();
-  const retire = (c: Connection) => {
+  const retire = (c: Connection, restart = false) => {
     const proc = procOf.get(c);
     if (proc) retired.add(proc);
-    c.close();
+    c.close(restart);
   };
 
   /** 收着一条还不认识的会话的通知 */
@@ -530,7 +530,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       const w = a.workspaces[ws];
       if (w) w.process = "starting";
     });
-    retire(c);
+    retire(c, true);
     forgetWs(ws);
     // 旧进程一直不退（Windows 上 jade.cmd 起的 node 之类）也不一直等
     await Promise.race([exited, new Promise((r) => setTimeout(r, EXIT_WAIT_MS))]);
