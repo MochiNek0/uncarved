@@ -7,7 +7,7 @@ import { MODELS_ZH, modelsError } from "../../plugins/models/zh.ts";
 import { DESCRIPTIONS } from "../../plugins/modes/index.ts";
 import { SCHEDULE_ZH, scheduleError } from "../../plugins/schedule/zh.ts";
 import { settingField, settingText, SETTINGS_ZH } from "../../plugins/settings/zh.ts";
-import { HOST_ZH, hostDetail, hostText, translate } from "../src/host-text.ts";
+import { HOST_ZH, hostDetail, hostText, optionText, translate } from "../src/host-text.ts";
 import { prefs } from "../src/prefs.ts";
 
 const was = prefs.language();
@@ -64,6 +64,19 @@ describe("Chinese for text jade sends", () => {
     prefs.setLanguage("en");
     expect(hostText("Allow bash?")).toBe("Allow bash?");
     expect(modelsError("en", "a base URL is required")).toBe("a base URL is required");
+  });
+
+  test("the user's own titles, messages and memories in a list of options are not translated", () => {
+    prefs.setLanguage("zh");
+    expect(optionText("Rewind to before which message?", "No")).toBe("No");
+    expect(optionText("Resume which session?", "files")).toBe("files");
+    expect(optionText("Resume which session?", "(untitled)")).toBe("（没有标题）");
+    const memory = "Memory: choose an entry to remove or restore it, or add one";
+    expect([optionText(memory, "Deny"), optionText(memory, "Add a memory…")]).toEqual(["Deny", "添加一条记忆…"]);
+    expect(optionText("Allow bash?", "Deny")).toBe("拒绝");
+    // 标题要和插件里的一样，不然认不出来
+    const source = corpus();
+    for (const t of ["Rewind to before which message?", "Resume which session?", memory]) expect([t, source.includes(t)]).toEqual([t, true]);
   });
 
   test("of an approval's detail only the leading note on what is covered changes, never what is being approved", () => {

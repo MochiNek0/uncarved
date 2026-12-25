@@ -173,6 +173,8 @@ async function answer(req: IncomingMessage, res: ServerResponse, port: number, t
     "X-Content-Type-Options": "nosniff",
     // 网址里有令牌：点出去的链接不带 Referer
     "Referrer-Policy": "no-referrer",
+    // 预览的页面不是 jade 自己的：用不着麦克风、摄像头、位置
+    "Permissions-Policy": "microphone=(), camera=(), geolocation=()",
     // 预览的 iframe 没有 allow-same-origin，页面的 origin 是 "null"：它的 module 脚本、fetch、字体是跨源的，只对它放行，不对任意网站放行
     ...(req.headers.origin === "null" ? { "Access-Control-Allow-Origin": "null" } : {}),
     Vary: "Origin",

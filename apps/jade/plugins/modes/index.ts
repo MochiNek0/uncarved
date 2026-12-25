@@ -7,7 +7,7 @@
 //   由模型声明"这是要执行的计划"，追问、回答问题、只要计划本身（比如健身计划）的回复不会被当成计划去问。
 //   用户的选择在工具结果里，会话日志里看得到
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Tool } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
@@ -105,7 +105,8 @@ function moveOld(old: string, file: string): void {
   if (!existsSync(old)) return;
   try {
     mkdirSync(path.dirname(file), { recursive: true });
-    if (!existsSync(file)) copyFileSync(old, file);
+    // 另一个 jade 可能同时在搬，或者刚记下了新的：已经有了就不盖掉
+    if (!existsSync(file)) copyFileSync(old, file, constants.COPYFILE_EXCL);
     rmSync(old);
   } catch {
     // 删不掉（例如在编辑器里开着）：下次启动再删
@@ -117,7 +118,17 @@ function remember(mode: string): void {
   try {
     // 同步写：连按几次 Shift+Tab 时，文件里留下的一定是最后一次
     mkdirSync(path.dirname(modeFile), { recursive: true });
-    writeFileSync(modeFile, `${JSON.stringify({ mode })}\n`);
+    const text = `${JSON.stringify({ mode })}\n`;
+    // 先写临时文件再改名：别的 jade 正好启动时读不到写了一半的
+    const tmp = `${modeFile}.${process.pid}.tmp`;
+    try {
+      writeFileSync(tmp, text);
+      renameSync(tmp, modeFile);
+    } catch {
+      // Windows 上别的程序正开着它时改不了名：直接写
+      rmSync(tmp, { force: true });
+      writeFileSync(modeFile, text);
+    }
   } catch {
     // 记不下只是下次从配置的模式开始
   }

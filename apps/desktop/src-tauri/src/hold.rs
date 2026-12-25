@@ -2,6 +2,7 @@
 //
 // 只看 KEY 这一个键，别的键只知道"按了别的"，不记、不传给网页。没有插件要时不装键盘钩子。现在只有 Windows。
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
@@ -183,10 +184,11 @@ mod keys {
                 match rx.recv_timeout(hold.wait(Instant::now())) {
                     Ok(key) => say(hold.key(key, Instant::now())),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        say(hold.tick(Instant::now()));
-                        // 松开的那一下没看到（锁屏、切到管理员权限的窗口）
-                        if matches!(hold.phase, Phase::Held | Phase::Spoiled) && unsafe { GetAsyncKeyState(VK_RCONTROL as i32) } >= 0 {
+                        // 松开的那一下没看到（锁屏、切到管理员权限的窗口）。先看这个：刚按下就这样的不算按住
+                        if hold.phase != Phase::Idle && unsafe { GetAsyncKeyState(VK_RCONTROL as i32) } >= 0 {
                             say(hold.key(Key::Up, Instant::now()));
+                        } else {
+                            say(hold.tick(Instant::now()));
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -198,6 +200,8 @@ mod keys {
 }
 
 const NOTE: &str = "note";
+/// 一次只做一件：第一次要建窗口，这时来的"收起"看不到它，它就一直留在屏幕上
+static NOTING: Mutex<()> = Mutex::new(());
 /// 窗口的大小（逻辑像素）：字居中放在里面，其余透明、点得穿
 const NOTE_SIZE: (f64, f64) = (760.0, 48.0);
 /// 离任务栏多远：jade 操作桌面时底下还有它自己的一行字，放在那上面
@@ -209,10 +213,39 @@ pub async fn screen_note(app: AppHandle, text: Option<String>) -> Result<(), Str
     show_note(&app, text).map_err(|e| e.to_string())
 }
 
+/// 页面要换掉了（回启动页）：叫它收起、不再看键盘的那个页面没有了。另起一个线程：等别的先做完时不能占着主线程，建窗口要用它
+pub fn reset(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        let _ = keys::watch(app.clone(), false);
+        let _ = show_note(&app, None);
+    });
+}
+
+/// 显示、收起，不动焦点。Windows 上 tao 的 show() 会激活窗口（只有建好时那一次不会）：jade 自己的窗口在前面时，输入框就没了焦点。
+/// 收起也要自己来：tao 不知道它显示着，hide() 什么都不做
+#[cfg(windows)]
+fn set_shown(window: &tauri::WebviewWindow, shown: bool) -> tauri::Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE};
+    let hwnd = window.hwnd()?;
+    unsafe { ShowWindow(hwnd.0 as _, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+    Ok(())
+}
+#[cfg(not(windows))]
+fn set_shown(window: &tauri::WebviewWindow, shown: bool) -> tauri::Result<()> {
+    if shown {
+        window.show()
+    } else {
+        window.hide()
+    }
+}
+
 fn show_note(app: &AppHandle, text: Option<String>) -> tauri::Result<()> {
+    let _one = NOTING.lock().unwrap_or_else(|e| e.into_inner());
     let window = app.get_webview_window(NOTE);
-    let Some(text) = text else {
-        return window.map_or(Ok(()), |w| w.hide());
+    let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
+        return window.map_or(Ok(()), |w| set_shown(&w, false));
     };
     // 页面还没加载好时写在网址里，好了以后改字
     let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
@@ -248,7 +281,7 @@ fn show_note(app: &AppHandle, text: Option<String>) -> tauri::Result<()> {
         let (w, h) = ((NOTE_SIZE.0 * k) as i32, (NOTE_SIZE.1 * k) as i32);
         window.set_position(tauri::PhysicalPosition::new(r.position.x + (r.size.width as i32 - w) / 2, r.position.y + r.size.height as i32 - h - (NOTE_BOTTOM * k) as i32))?;
     }
-    window.show()
+    set_shown(&window, true)
 }
 
 pub fn close_note(app: &AppHandle) {

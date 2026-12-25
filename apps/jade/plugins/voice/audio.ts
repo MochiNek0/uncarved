@@ -22,7 +22,7 @@ export function toBase64(bytes: Uint8Array): string {
 /** 一条回复里念得出来的部分：代码、表格、网址不念，markdown 的记号去掉；一段一条 */
 export function speakable(markdown: string): string[] {
   return markdown
-    .replace(/^ {0,3}(```|~~~)[^\n]*\n[\s\S]*?(?:^ {0,3}\1[^\n]*$|$(?![\s\S]))/gm, "\n")
+    .replace(/^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[^\n]*$|$(?![\s\S]))/gm, "\n")
     .split("\n")
     .filter((l) => !/^\s*\|/.test(l) && !/^\s*([-*_]\s*){3,}$/.test(l))
     .map((l) =>

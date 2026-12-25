@@ -10,7 +10,7 @@ import path from "node:path";
 import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import type { UI } from "../src/index.ts";
 import { ProviderError, type Block, type Message, type RuntimeNotice } from "uncarved";
-import { CONTINUE_NOTE, describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SAID_NOTE, SAID_STOP, saidBlocks, SYSTEM, systemPrompt, TEXT_ONLY_USE, textReader, useComputerTool, WRAP_UP } from "../plugins/computer/delegate.ts";
+import { CONTINUE_NOTE, describeSteps, earlierText, HOW_TO_WORK, LIMIT_NOTE, MAX_EARLIER_CHARS, MAX_ROUNDS, notedLines, SAID_NOTE, SAID_STOP, saidBlocks, SYSTEM, systemPrompt, TEXT_ONLY_USE, textReader, useComputerTool, WRAP_UP, type Control } from "../plugins/computer/delegate.ts";
 import { EXTENSION_ID } from "../plugins/computer/browser.ts";
 import { findBrowser } from "../plugins/computer/find-browser.ts";
 import { lockFile } from "../plugins/computer/lock.ts";
@@ -417,6 +417,8 @@ describe("saidBlocks", () => {
     const content = [...userText("like this"), image];
     expect(saidBlocks(content)).toHaveLength(3);
     expect(saidBlocks(content, true).map((b) => b.kind)).toEqual(["text", "text"]);
+    // 只有图：没有可交的，不发一句空的说明
+    expect(saidBlocks([image], true)).toEqual([]);
   });
 });
 
@@ -438,10 +440,11 @@ describe("use_computer", () => {
   });
 
   /** 假的子会话：收到的消息记下来，每次回一段 reply 的文字（"!" 开头的当作出错）；记下开了几个、关了几个 */
-  function fakeSpawn(replies: string[]) {
+  function fakeSpawn(replies: string[], during?: (n: number, event: (type: string) => void, control: Control) => void | Promise<void>) {
     const sent: Block[][] = [];
     const counts = { spawned: 0, closed: 0 };
-    const spawn = async () => {
+    const spawn = async (_ref?: unknown, _signal?: unknown, control?: Control) => {
+      let listener: ((n: unknown) => void) | undefined;
       const messages: Message[] = [];
       const id = `c${++counts.spawned}`;
       return {
@@ -455,12 +458,13 @@ describe("use_computer", () => {
         async send(input: { kind: string; content?: Block[] }) {
           sent.push(input.content ?? []);
           messages.push({ role: "user", content: input.content ?? [] } as Message);
+          await during?.(sent.length, (type) => listener?.({ type: "event", event: { type, data: {}, origin: { by: "runtime" } } }), control!);
           const reply = replies.shift() ?? "done";
           const text = reply.replace(/^!/, "");
           messages.push({ role: "assistant", content: [{ kind: "text", text, origin: { by: "model" }, trust: "untrusted" }] } as Message);
           if (reply.startsWith("!")) throw new Error("boom");
         },
-        subscribe: () => () => {},
+        subscribe: (fn: typeof listener) => ((listener = fn), () => {}),
         abort() {},
         close: async () => {
           counts.closed++;
@@ -471,6 +475,30 @@ describe("use_computer", () => {
     return { sent, spawn, counts };
   }
   const texts = (blocks: Block[]) => blocks.flatMap((b) => (b.kind === "text" ? [b.text] : []));
+
+  test("words that come while the sub-agent is just starting, or before it is asked for a report, are passed on later", async () => {
+    let ready = false;
+    const steered: string[][] = [];
+    let tool: ReturnType<typeof useComputerTool>;
+    // 第一次什么都没回：会再要一次报告
+    const { sent, spawn } = fakeSpawn(["", "report"], async (n, event, control) => {
+      if (n !== 1) return;
+      control.steer = (content) => ready && steered.push(texts(content)) > 0;
+      tool.said(userText("early"));
+      expect(steered).toEqual([]);
+      ready = true;
+      event("model.requested");
+      await Bun.sleep(1);
+      expect(steered).toEqual([[SAID_NOTE, "early"]]);
+      ready = false;
+      tool.said(userText("late"));
+    });
+    tool = useComputerTool({ spawn });
+    const stop = tool.listen();
+    expect(await run(tool, { goal: "x" })).toMatchObject({ content: expect.stringContaining("report") });
+    stop();
+    expect(texts(sent[1]!)).toEqual([WRAP_UP, SAID_NOTE, "late"]);
+  });
 
   test("a second call in the same turn continues the same sub-agent; a new turn closes it and starts clean", async () => {
     const found = "Noted: Falcon group moved the review to 3:10 PM.\nI found the time; nothing sent.";

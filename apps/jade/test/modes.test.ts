@@ -1,7 +1,7 @@
 // jade/modes：计划模式的告知和 propose_plan 的"执行这个计划？"。模式本身在 jade/approval；这里用真实的 bundled 插件、假模型和假界面。
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { access, readFile, writeFile } from "node:fs/promises";
+import { access, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { APPROVED_NOTE, NOT_APPROVED } from "../plugins/modes/index.ts";
 import { PluginHost } from "../src/index.ts";
@@ -39,6 +39,8 @@ describe("the remembered mode", () => {
     modes.set("auto");
     modes.set("plan");
     await host.close();
+    // 先写临时文件再改名，不留下它
+    expect(await readdir(path.join(home, "state")).then((l) => l.filter((f) => f.startsWith("mode")))).toEqual(["mode.json"]);
     expect(await restart(home, cwd)).toBe("auto");
   });
 

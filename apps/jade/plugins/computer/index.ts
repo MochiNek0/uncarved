@@ -558,14 +558,31 @@ export default definePlugin({
           }
         : undefined;
       /**
-       * 有没有转来、模型还没读到的话。sent：发出去了、还没进日志；inbox：进了，读到没有看收件箱
+       * 转来、模型还没读到的话。sending：发出去了、还没进日志的有几条；inbox：进了，读到没有看收件箱
        * （state() 要拷贝整段历史，没转来过话时不查）
        */
-      let said: "sent" | "inbox" | undefined;
+      let sending = 0;
+      let inbox = false;
       const unread = () => {
-        if (said === "inbox" && ctx.session.state().inbox.length === 0) said = undefined;
-        return said !== undefined;
+        if (inbox && sending === 0 && ctx.session.state().inbox.length === 0) inbox = false;
+        return sending > 0 || inbox;
       };
+      /**
+       * 内核在驱动这一轮：从第一次请求模型到这一轮结束。刚开始的那一小段（任务记下了、还没请求）和收尾时，
+       * join 会把话排成另外的一轮：这一轮里一直等不到它，之后又没有屏幕锁、没人看着就动起来
+       */
+      let driving = false;
+      ctx.session.subscribe((n) => {
+        if (n.type !== "event") return;
+        if (n.event.type === "model.requested") driving = true;
+        else if (n.event.type === "turn.ended") {
+          driving = false;
+          sending = 0;
+        } else if (n.event.type === "input.received" && sending > 0 && (n.event.data as UserInput).kind === "message") {
+          sending--;
+          inbox = true;
+        }
+      });
       const { computerTool, elideOldLooks, elideOldReads, KEEP_TEXTS } = await import("./tool.ts");
       await loadDriver();
       // watch 听声音：Windows 才能录；配置 hear: false 时不录也不提
@@ -601,19 +618,14 @@ export default definePlugin({
       ctx.kernel.tool(tool);
       // 用户中途说的话（主会话那边转来）并进这一轮，在下一批工具结果之后交给模型（宪法 4.4）
       control.steer = (content) => {
-        const phase = ctx.session.phase();
-        if (phase === "new" || phase === "idle" || phase === "ended") return false;
-        said = "sent";
+        if (!driving) return false;
+        sending++;
         void ctx.session.send({ kind: "message", content }, { join: true }).catch((e) => {
-          said = undefined;
+          sending = Math.max(0, sending - 1);
           ctx.report(`could not pass on what the user said: ${e instanceof Error ? e.message : String(e)}`);
         });
         return true;
       };
-      ctx.kernel.hook({ kind: "observe", point: "event", fn: (e) => {
-          if (e.type === "input.received" && said === "sent") said = "inbox";
-        },
-      });
       // 话到的时候模型可能已经想好了下一步：那是没听到这句话时的打算，不做
       ctx.kernel.hook({
         kind: "gate",

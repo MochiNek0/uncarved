@@ -1474,7 +1474,7 @@ async function settle(d: Driver, min: number, max: number, change: boolean | "se
 interface RunState {
   /** 见 ComputerOptions.interrupted */
   interrupted?: () => string | undefined;
-  /** 点之前看画面变没变。refused：刚因为这一点变了没点（截图坐标）；还要点同一处就照点，在放视频、动画的地方不会永远点不了。几次调用之间留着 */
+  /** 点之前看画面变没变。refused：刚因为这一点变了没点（截图坐标）；接着还要点同一处就照点，在放视频、动画的地方不会永远点不了。几次调用之间留着，做了别的就不算了 */
   recheck?: { refused?: { x: number; y: number } };
   /** 模型看不到图片：离开 jade 的浏览器（标签页关了）就不再往下做 */
   textOnly?: true;
@@ -1607,6 +1607,13 @@ async function perform(
       return false;
     }
   };
+  /** 读不到时是 undefined；用户急停、中断照样抛出 */
+  const soft = <T,>(p: Promise<T>): Promise<T | undefined> =>
+    p.catch((err) => {
+      if (err instanceof StoppedError) throw err;
+      signal.throwIfAborted();
+      return undefined;
+    });
   const locate = async (s: Step): Promise<Point> => {
     if (s.element !== undefined && state.switched) {
       throw new StepFailed(`another window was brought to the front after the element list you used, so element [${s.element}] is not in it; it was not clicked. ${state.relook}`);
@@ -1625,7 +1632,9 @@ async function perform(
       const differs = !idle && (await altered(aroundElement(was, screen!)));
       if (state.moved || idle || differs) {
         // OCR 读到的行不在 elements() 里：再读一次屏幕找它（读过的块模型不用再读）
-        const now = was.ocr ? await reread(signal).catch(() => undefined) : await d.elements(MAX_ELEMENTS, signal).catch(() => undefined);
+        const now = await soft(was.ocr ? reread(signal) : d.elements(MAX_ELEMENTS, signal));
+        // 看得出那里变了、又读不到控件（弹出了别的窗口）：不按旧位置点
+        if (!now && differs) throw new StepFailed(`what is at [${s.element}] ${was.role}${was.name ? ` ${JSON.stringify(was.name.slice(0, 60))}` : ""} changed by itself since you looked and the window could not be read again, so it was not clicked. ${state.relook}`);
         if (now) {
           const found = relocate(was, now) ?? (idle || differs ? recounted(was, now) : undefined);
           if (!found && (idle || differs)) throw new StepFailed(`[${s.element}] ${was.role}${was.name ? ` ${JSON.stringify(was.name.slice(0, 60))}` : ""} is no longer ${idle ? "on the page" : "there"} (it changed by itself since you looked), so it was not clicked. ${state.relook}`);
@@ -1644,7 +1653,7 @@ async function perform(
       .sort((a, b) => a.width * a.height - b.width * b.height)[0];
     if (await altered({ x: s.x! - 16, y: s.y! - 16, width: 32, height: 32 })) {
       // 只是样子变了（高亮、数字跳了）、控件还在这一点上的照点
-      const list = under ? await d.elements(MAX_ELEMENTS, signal).catch(() => undefined) : undefined;
+      const list = under ? await soft(d.elements(MAX_ELEMENTS, signal)) : undefined;
       const e = under && list && (relocate(under, list) ?? recounted(under, list));
       const still = e && e.x <= x && x < e.x + e.width && e.y <= y && y < e.y + e.height;
       const last = state.recheck!.refused;
@@ -1666,7 +1675,8 @@ async function perform(
     if (d.holding && !state.realtime && !d.web?.().active) {
       const until = Date.now() + HOLD_WAIT_MS;
       while (!state.interrupted?.() && Date.now() < until && (await d.holding(signal))) {
-        await new Promise((r) => setTimeout(r, HOLD_POLL_MS));
+        // 等的时候也看用户有没有急停
+        await pause(d, HOLD_POLL_MS, signal);
         ended?.throwIfAborted();
       }
     }
@@ -1713,6 +1723,8 @@ async function perform(
       if (outside) throw new StepFailed(`${err.message}. ${outside}`);
       throw err;
     }
+    // 做成了别的：之前没点的那一处不再算数，那里之后可能弹出别的东西
+    if (state.recheck && action !== "wait") state.recheck.refused = undefined;
     // 不看画面的步骤（滚动、换窗口、没记 baseline 的……）：重新数；wait 不算，按 End、等一下、再按 End 还是同一件事
     if (state.repeat && action !== "wait" && (key === undefined || !watch)) {
       state.repeat.key = undefined;

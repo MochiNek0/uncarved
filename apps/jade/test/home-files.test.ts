@@ -1,10 +1,11 @@
 // 读写 $JADE_HOME 里共用文件的小工具：插件之间不共享代码，各有一份，这里保证几份不走样。
 
 import { expect, test } from "bun:test";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { changeConfig as fromComputer } from "../plugins/computer/home-files.ts";
+import { locked } from "../src/home-files.ts";
 import { changeConfig as fromUpdate } from "../plugins/update/home-files.ts";
 
 const text = (p: string) => readFile(path.resolve(import.meta.dir, "..", p), "utf8");
@@ -17,6 +18,38 @@ test("the copies of home-files.ts are the same code", async () => {
   const body = core.slice(core.indexOf("/** 文件的内容"));
   expect(body.length).toBeGreaterThan(1000);
   expect(models).toContain(body.trimEnd());
+});
+
+test("a lock left behind is taken over by one at a time; a lock in use is kept fresh", async () => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "jade-lock-"));
+  const lock = path.join(home, "x.lock");
+  try {
+    for (let round = 0; round < 5; round++) {
+      await writeFile(lock, "dead");
+      const old = new Date(Date.now() - 60_000);
+      await utimes(lock, old, old);
+      let inside = 0;
+      let most = 0;
+      await Promise.all(
+        Array.from({ length: 12 }, () =>
+          locked(lock, async () => {
+            most = Math.max(most, ++inside);
+            await Bun.sleep(3);
+            inside--;
+          }),
+        ),
+      );
+      expect(most).toBe(1);
+    }
+    expect(await readdir(home)).toEqual([]);
+    await locked(lock, async () => {
+      const at = (await stat(lock)).mtimeMs;
+      await Bun.sleep(2_800);
+      expect((await stat(lock)).mtimeMs).toBeGreaterThan(at);
+    });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
 test("plugins changing config.json at the same time keep each other's settings", async () => {

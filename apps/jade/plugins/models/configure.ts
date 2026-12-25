@@ -306,7 +306,9 @@ export function configurator(opts: ConfigureOptions): Configure {
     const updates: Env = { ...pick(serviceEnv, serviceKeys(kind)), JADE_PROVIDER: kind, [MODEL_KEY[kind]]: model };
     for (const k of MODEL_SETTINGS) updates[k] = undefined;
     if (kind !== "anthropic" && ui.interactive) updates.JADE_MAX_TOKENS = "32K";
-    if (!(await applyConfig(updates, replacing, id))) return false;
+    // 没存下来时原因说过了：不接着问设置，再存一次会丢掉用户给的 ID
+    const applied = await applyConfig(updates, replacing, id);
+    if (applied !== true) return applied;
     const added = ui.interactive ? (await entries()).find((e) => e.current) : undefined;
     if (added) await configureSettings(settingsTarget(added));
     return true;
@@ -1079,10 +1081,11 @@ export function configurator(opts: ConfigureOptions): Configure {
     });
   }
 
+  const NOT_SAVED = "this service is no longer saved; open the list again";
   /** id 对应的保存过的服务；没有时抛出（列表打开之后别处改过） */
   const savedById = async (id: string) => {
     const s = (await savedServices()).find((x) => x.id === id);
-    if (!s) throw new Error("this service is no longer saved; open the list again");
+    if (!s) throw new Error(NOT_SAVED);
     return s;
   };
 
@@ -1133,7 +1136,7 @@ export function configurator(opts: ConfigureOptions): Configure {
     if (!Array.isArray(edit.models)) throw new Error("models must be an array");
     const { old, models, next } = await store.update((all) => {
       const old = edit.id === undefined ? undefined : all.find((s) => serviceId(s.env) !== undefined && s.id === edit.id);
-      if (edit.id !== undefined && !old) throw new Error("this service is no longer saved; open the list again");
+      if (edit.id !== undefined && !old) throw new Error(NOT_SAVED);
       const newId = edit.newId?.trim().toLowerCase();
       if (old && newId !== undefined && newId !== old.id) throw new Error(`the ID of a service cannot be changed (it is ${old.id}); change its display name instead`);
       const id = old?.id ?? newId ?? "";
@@ -1166,7 +1169,7 @@ export function configurator(opts: ConfigureOptions): Configure {
         return { name, settings, ...(price ? { price } : {}) };
       });
       const name = edit.name?.trim();
-      const next: SavedService = { id, ...(name ? { name } : {}), ...(old?.current ? { current: old.current } : {}), env, models };
+      const next: SavedService = { id, ...(name ? { name } : {}), ...(old?.current ? { current: names.includes(old.current) ? old.current : names[0]! } : {}), env, models };
       const clash = all.find((s) => s !== old && serviceId(s.env) === serviceId(env));
       if (clash) throw new Error(`the same service (protocol, address and key) is already saved as ${groupOf(clash)}`);
       const i = old ? all.indexOf(old) : -1;
@@ -1186,11 +1189,14 @@ export function configurator(opts: ConfigureOptions): Configure {
   }
 
   async function deleteService(id: string): Promise<void> {
-    const s = await savedById(id);
     const env = opts.env();
-    if (hasProvider(env) && serviceId(s.env) === serviceId(env)) throw new Error(`${groupOf(s)} is in use; switch to a model of another service first`);
-    const sid = serviceId(s.env);
-    await store.update((all) => void removeModels(all, (x) => (serviceId(x.env) === sid ? [] : x.models), env));
+    // 在锁里按 ID 找：别的 jade 可能刚换了它的密钥
+    await store.update((all) => {
+      const s = all.find((x) => x.id === id && serviceId(x.env) !== undefined);
+      if (!s) throw new Error(NOT_SAVED);
+      if (hasProvider(env) && serviceId(s.env) === serviceId(env)) throw new Error(`${groupOf(s)} is in use; switch to a model of another service first`);
+      removeModels(all, (x) => (x === s ? [] : x.models), env);
+    });
   }
 
   /** 服务的模型列表，带上服务在列表里写了的上下文窗口和输出上限 */

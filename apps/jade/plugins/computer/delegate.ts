@@ -133,12 +133,10 @@ export interface Control {
   steer?: (content: Block[]) => boolean;
 }
 
-/** 交给子会话的样子：说明加上用户的原话；看不了图的模型只交文字 */
+/** 交给子会话的样子：说明加上用户的原话；看不了图的模型只交文字。没有可交的（只发了图）时是空的 */
 export function saidBlocks(content: readonly Block[], textOnly = false): Block[] {
-  return [
-    { kind: "text", text: SAID_NOTE, origin: { by: "runtime" }, trust: "trusted" },
-    ...content.filter((b) => !textOnly || b.kind === "text"),
-  ];
+  const said = content.filter((b) => !textOnly || b.kind === "text");
+  return said.length ? [{ kind: "text", text: SAID_NOTE, origin: { by: "runtime" }, trust: "trusted" }, ...said] : [];
 }
 
 /** 本轮（最近一条用户输入之后）模型已经回复了几次 */
@@ -431,7 +429,11 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
       const unsubscribe = child.subscribe((n) => {
         if (n.type !== "event") return;
         const e = n.event;
-        if (e.type === "model.requested") ctx.progress({ kind: "computer-model" } satisfies ComputerProgress);
+        if (e.type === "model.requested") {
+          ctx.progress({ kind: "computer-model" } satisfies ComputerProgress);
+          // 任务刚交出去、还并不进去的那一小段里说的，现在交（回调里不直接发：内核正在记这个事件）
+          if (heard?.length) queueMicrotask(pass);
+        }
         else if (e.type === "model.responded") {
           used.add(e.origin.by === "model" ? e.origin.model : PLUGIN_REQUEST, (e.data as EventDataMap["model.responded"]).usage);
         } else if (e.type === "tool.decided") {
@@ -442,6 +444,11 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
       const forward = () => child.abort(String(ctx.signal.reason ?? "aborted"));
       if (ctx.signal.aborted) forward();
       else ctx.signal.addEventListener("abort", forward, { once: true });
+      /** 还没交出去的话再交一次 */
+      const pass = () => {
+        const waiting = heard?.splice(0) ?? [];
+        if (waiting.length && !deliver?.(waiting)) heard?.unshift(...waiting);
+      };
       let failure: unknown;
       let report = "";
       let ref: ChildRef | undefined;
@@ -464,7 +471,10 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
         // 交任务之前（等屏幕、截第一张图的时候）用户说的话和任务一起交，之后说的并进这一轮
         const early = heard?.splice(0) ?? [];
         const steer = (content: Block[]) => {
-          const ok = control.steer?.(saidBlocks(content, control.textOnly)) ?? false;
+          const blocks = saidBlocks(content, control.textOnly);
+          // 只有它看不了的图：不打断它，主会话之后看得到
+          if (!blocks.length) return true;
+          const ok = control.steer?.(blocks) ?? false;
           if (ok) ctx.progress({ kind: "computer-said" } satisfies ComputerProgress);
           return ok;
         };
@@ -474,7 +484,7 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
           content: [
             ...before,
             { kind: "text", text: task, origin: { by: "runtime" }, trust: "trusted" },
-            ...(early.length ? saidBlocks(early, control.textOnly) : []),
+            ...saidBlocks(early, control.textOnly),
             ...look,
             { kind: "text", text: howToWork(opts.platform), origin: { by: "runtime" }, trust: "trusted" },
           ],
@@ -482,7 +492,7 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
         // 轮数用完时最后一条回复通常只有工具调用：再要一次报告，否则主会话什么也拿不到
         if (!ctx.signal.aborted && !lastText(child, start)) {
           control.wrapUp = true;
-          await turn(WRAP_UP);
+          await turn(WRAP_UP, saidBlocks(heard?.splice(0) ?? [], control.textOnly));
         }
       } catch (e) {
         failure = e;

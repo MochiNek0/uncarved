@@ -2856,6 +2856,23 @@ describe("while the user holds a key", () => {
     expect(s.asked()).toBeGreaterThanOrEqual(4);
   });
 
+  test("stopping jade while it waits for the key stops at once", async () => {
+    const { calls, driver } = fakeDriver({ elements: FORM });
+    let holding = false;
+    driver.holding = async () => holding;
+    driver.check = async () => {
+      if (holding) throw new StoppedError("esc");
+    };
+    const tool = computerTool({ driver: () => driver });
+    const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never) as Promise<ToolResult>;
+    await run({ action: "screenshot" });
+    holding = true;
+    const at = Date.now();
+    await run({ action: "click", element: 3 }).catch(() => undefined);
+    expect(Date.now() - at).toBeLessThan(5_000);
+    expect(calls.filter((c) => c.startsWith("click"))).toEqual([]);
+  });
+
   test("what the user said meanwhile stops the step that was waiting", async () => {
     let said: string | undefined;
     let polls = 0;
@@ -2882,26 +2899,35 @@ describe("looking again before a click", () => {
   const blank = picture();
 
   /** 模型看过 before，过了 later 毫秒屏幕成了 after（控件成了 list） */
-  async function scene(after: Buffer, o: { list?: Element[]; later?: number; recheck?: boolean; playing?: boolean } = {}) {
+  async function scene(after: Buffer, o: { list?: Element[]; later?: number; recheck?: boolean; playing?: boolean; fail?: Error } = {}) {
     const { calls, driver } = fakeDriver({ elements: FORM });
     let data: Buffer = blank;
-    let flip = false;
+    // 在放动画：三帧轮着来，隔一张也不一样
+    let frame = 0;
+    const frames = [blank, after, picture([600, 190, 20, 60])];
     let list = FORM;
     const shot = driver.screenshot.bind(driver);
-    driver.screenshot = async (...a) => ({ ...(await shot(...a)), data: o.playing && data !== blank && (flip = !flip) ? blank : data });
+    driver.screenshot = async (...a) => ({ ...(await shot(...a)), data: o.playing && data !== blank ? frames[++frame % 3]! : data });
     let reads = 0;
-    driver.elements = async () => (reads++, list);
+    let fail: Error | undefined;
+    driver.elements = async () => {
+      reads++;
+      if (fail) throw fail;
+      return list;
+    };
     const tool = computerTool({ driver: () => driver, ...(o.recheck === false ? { recheck: false } : {}) });
     const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never) as Promise<ToolResult>;
     const real = Date.now;
     await run({ action: "screenshot" });
     data = after;
     list = o.list ?? FORM;
+    fail = o.fail;
     reads = 0;
-    flip = true;
     calls.length = 0;
-    const late = o.later ?? 3000;
+    // 每次点之前模型都想了这么久
+    let late = 0;
     const click = async (input: object) => {
+      late += o.later ?? 3000;
       Date.now = () => real() + late;
       try {
         return await run({ action: "click", ...input });
@@ -2935,6 +2961,24 @@ describe("looking again before a click", () => {
     expect(r.isError).toBe(true);
     expect(allText(r)).toContain("is no longer there (it changed by itself since you looked)");
     expect(gone.clicks()).toEqual([]);
+  });
+
+  test("when the place changed and the controls cannot be read, an element is not clicked where it was; a stop is a stop", async () => {
+    for (const [fail, said] of [[new Error("no window"), "could not be read again"], [new StoppedError("esc"), "stopped"]] as const) {
+      const s = await scene(picture(OVER), { fail });
+      const r = await s.click({ element: 3 }).catch((e: Error) => ({ isError: true, content: e.message }) as ToolResult);
+      expect(r.isError).toBe(true);
+      expect((typeof r.content === "string" ? r.content : allText(r)).toLowerCase()).toContain(said);
+      expect(s.clicks()).toEqual([]);
+    }
+  });
+
+  test("after doing something else, a place that was refused is refused again when it changes", async () => {
+    const s = await scene(picture([590, 190, 60, 60]), { playing: true });
+    expect((await s.click({ x: 600, y: 200 })).isError).toBe(true);
+    expect((await s.click({ x: 900, y: 600 })).isError).toBeFalsy();
+    expect((await s.click({ x: 600, y: 200 })).isError).toBe(true);
+    expect(s.clicks()).toHaveLength(1);
   });
 
   test("coordinates whose place changed are refused once, then taken at the model's word", async () => {

@@ -127,6 +127,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   const insert = (more: string) => {
     const c = area.selectionStart ?? text().length;
     set(text().slice(0, c) + more + text().slice(c), c + more.length);
+    // 改了内容以后浏览器把光标放到最后：放回插进去的字后面，接着说的才接在那里
+    queueMicrotask(() => area.setSelectionRange(cursor(), cursor()));
   };
   // jade 改输入框
   createEffect(

@@ -24,7 +24,13 @@ export default definePlugin({
         try {
           await (installing ??= installSpeech(ctx.home, AbortSignal.any([signal, ctx.signal]), (line, p) => {
             percent = p ?? percent;
-            for (const f of listeners) f(line, p);
+            for (const f of listeners) {
+              try {
+                f(line, p);
+              } catch {
+                // 听进度的出错不连累下载
+              }
+            }
           }).finally(() => {
             installing = undefined;
             percent = 0;

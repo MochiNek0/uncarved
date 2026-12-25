@@ -299,7 +299,10 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
   const start = async (hold = false) => {
     const m = msg(ctx.locale);
     const { session, cwd } = ctx;
-    if (!usable()) return;
+    // 按钮和按住说话可能一起来，等装没装好的时候也可能又点了一下
+    if (disposed || phase !== "idle" || !usable()) return;
+    // 录的时候换了文件夹也还是交给原来那个 jade
+    const at = cwd === undefined ? {} : { cwd };
     hush();
     const fail = (text: string) => {
       ctx.toast(text, "error");
@@ -315,16 +318,16 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
       return go("idle");
     }
     // 模型趁问权限、说话的时候加载。声音一段接一段地给：前一段到了再给下一段，顺序不会乱
-    const id = ctx.call<string>("voice@1", "listen", [audio.sampleRate]);
+    const id = ctx.call<string>("voice@1", "listen", [audio.sampleRate], at);
     let sending: Promise<unknown> = id;
     const give = (samples: Float32Array) => {
       const pcm = toBase64(pcm16([samples]));
-      sending = sending.then(async () => ctx.call("voice@1", "hear", [await id, pcm]));
+      sending = sending.then(async () => ctx.call("voice@1", "hear", [await id, pcm], at));
       // 出了错在停下时说
       sending.catch(() => {});
     };
     sending.catch(() => {});
-    const cancel = () => void id.then((x) => ctx.call("voice@1", "cancel", [x])).catch(() => {});
+    const cancel = () => void id.then((x) => ctx.call("voice@1", "cancel", [x], at)).catch(() => {});
 
     let stream: MediaStream | undefined;
     let rec: Recording;
@@ -372,7 +375,7 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
           return hold ? note(undefined) : ctx.toast(m.nothing);
         }
         if (hold) {
-          const { text } = await ctx.call<{ text: string }>("voice@1", "finish", [await id, null]);
+          const { text } = await ctx.call<{ text: string }>("voice@1", "finish", [await id, null], at);
           if (!text) return note(m.nothing, 2000);
           // ctx.send 发给打开着的会话：识别的时候换了就不发，免得交错了人
           if (disposed || ctx.session !== session || ctx.cwd !== cwd) {
@@ -382,7 +385,7 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
           await ctx.send(text);
           return note(m.sent(text), 4000);
         }
-        const r = await ctx.call<{ text: string; inserted: boolean }>("voice@1", "finish", [await id, session ?? null]);
+        const r = await ctx.call<{ text: string; inserted: boolean }>("voice@1", "finish", [await id, session ?? null], at);
         if (!r.text) ctx.toast(m.nothing);
         // 识别的时候开了会话、换了文件夹：不是原来那个输入框了
         else if (session === undefined && ctx.session === undefined && ctx.cwd === cwd && ctx.insertDraft) ctx.insertDraft(r.text);
@@ -404,7 +407,13 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
 
   let held = false;
   const watchHold = () => {
-    if (holdOff || !ctx.onHoldKey || !state?.supported || !state.hold) return;
+    if (!state?.supported || !state.hold) {
+      // 换到了没开按住说话的工作区
+      holdOff?.();
+      holdOff = undefined;
+      return;
+    }
+    if (holdOff || !ctx.onHoldKey) return;
     holdOff = ctx.onHoldKey("ControlRight", (e) => {
       if (e === "down") {
         // 已经在用按钮录，或者上一句还没识别完
@@ -434,11 +443,11 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
     }
   });
 
-  let session = ctx.session;
+  let { session, cwd } = ctx;
   const off = ctx.subscribe(() => {
-    // 换了会话：在录的那段不要了，免得字进了看不见的输入框
-    if (ctx.session !== session) {
-      session = ctx.session;
+    // 换了会话、文件夹（还没开会话时）：在录的那段不要了，免得字进了看不见的输入框
+    if (ctx.session !== session || ctx.cwd !== cwd) {
+      ({ session, cwd } = ctx);
       if (drop) {
         abandon();
         phase = "idle";

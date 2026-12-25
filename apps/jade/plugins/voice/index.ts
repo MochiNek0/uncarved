@@ -9,6 +9,8 @@ import type { Voice, VoiceEvent } from "./types.ts";
 
 /** 一次最多这么长（秒）；client.ts 到 10 分钟就自己停，这里多留一点 */
 const MAX_SECONDS = 660;
+/** 同时最多录几段：每段一个识别进程，几百 MB 内存。几个窗口各录一段够用 */
+const MAX_RECORDINGS = 4;
 /** 这么久没有新的声音：页面关了、断了，不等了 */
 const QUIET_MS = 30_000;
 /** 第一段声音最多等这么久：录音在问用户能不能用麦克风之前就开了（趁这时候加载模型），用户可能过一会才回答 */
@@ -22,7 +24,13 @@ interface Draft {
 const drafts = new Map<string, Draft>();
 const listeners = new Set<(e: VoiceEvent) => void>();
 const emit = (e: VoiceEvent) => {
-  for (const fn of [...listeners]) fn(e);
+  for (const fn of [...listeners]) {
+    try {
+      fn(e);
+    } catch {
+      // 一个出错不连累别的
+    }
+  }
 };
 
 /** 模型最后一条不调用工具的回复里的话；没有时是空的。导出给测试 */
@@ -64,6 +72,7 @@ export default definePlugin({
       },
       install: async () => need().install(ctx.signal, (_line, percent) => percent !== undefined && emit({ kind: "install", percent })),
       listen(rate) {
+        if (recordings.size >= MAX_RECORDINGS) throw new Error("too many recordings are going on at once; stop one of them first");
         const it = need().listen(rate);
         const id = String(++last);
         recordings.set(id, { it, left: rate * 2 * MAX_SECONDS, quiet: after(id, FIRST_MS) });

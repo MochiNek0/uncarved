@@ -1,7 +1,7 @@
 // 读写 $JADE_HOME 里几个 jade 进程共用的文件：完整地替换、加锁地改。插件里的那份是 plugins/models/home-files.ts。
 
 import { randomBytes } from "node:crypto";
-import { mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 /** 文件的内容；文件不存在时是 undefined。其他的读取错误照样抛出：当成空的，写回时里面的密钥就没了 */
@@ -55,9 +55,32 @@ async function overwrite(file: string, text: string): Promise<void> {
   }
 }
 
-/** 锁超过这么久没释放，当作持有它的进程已经不在了（正常只持有几毫秒） */
+/** 锁文件超过这么久没更新，当作持有它的进程已经不在了：持有的时候隔一会儿更新一次（里面再等别的锁时可能要好几秒） */
 const STALE_MS = 10_000;
 const WAIT_MS = 15_000;
+
+/** 文件多久没更新了；不在了是 0 */
+const ageOf = (file: string) => stat(file).then((s) => Date.now() - s.mtimeMs, () => 0);
+
+/**
+ * 删掉过期的锁。看和删之间别的进程可能已经删掉它、重新上了锁，直接删会删掉那把新的：
+ * 所以一次只让一个进程删（再上一把锁），上了以后再看一遍是不是真的过期
+ */
+async function removeStale(lock: string): Promise<void> {
+  const guard = `${lock}.stale`;
+  try {
+    await writeFile(guard, "", { flag: "wx" });
+  } catch {
+    // 别的进程正在删；它删到一半退出了的，也会过期
+    if ((await ageOf(guard)) > STALE_MS) await rm(guard, { force: true }).catch(() => {});
+    return;
+  }
+  try {
+    if ((await ageOf(lock)) > STALE_MS) await rm(lock, { force: true }).catch(() => {});
+  } finally {
+    await rm(guard, { force: true, maxRetries: 5 }).catch(() => {});
+  }
+}
 
 /** 几个 jade 进程（终端、桌面版）会同时改同一个文件：读、改、写在一把锁文件里做，不互相盖掉 */
 export async function locked<T>(lock: string, fn: () => Promise<T>): Promise<T> {
@@ -74,14 +97,16 @@ export async function locked<T>(lock: string, fn: () => Promise<T>): Promise<T> 
       // Windows 上锁文件正在被删掉时是 EPERM 这几个，不是 EEXIST
       if (code !== "EEXIST" && !(process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(code))) throw e;
       if (Date.now() > deadline) throw code === "EEXIST" ? new Error(`${lock} is held by another jade; remove it if no jade is running`) : e;
-      const age = await stat(lock).then((s) => Date.now() - s.mtimeMs, () => 0);
-      if (age > STALE_MS) await rm(lock, { force: true }).catch(() => {});
-      else await new Promise((r) => setTimeout(r, 10 + Math.random() * 20));
+      if ((await ageOf(lock)) > STALE_MS) await removeStale(lock);
+      await new Promise((r) => setTimeout(r, 10 + Math.random() * 20));
     }
   }
+  const alive = setInterval(() => void utimes(lock, new Date(), new Date()).catch(() => {}), STALE_MS / 4);
+  alive.unref?.();
   try {
     return await fn();
   } finally {
+    clearInterval(alive);
     const owner = await readFile(lock, "utf8").catch(() => undefined);
     if (owner === mine) await rm(lock, { force: true, maxRetries: 5 }).catch(() => {});
   }

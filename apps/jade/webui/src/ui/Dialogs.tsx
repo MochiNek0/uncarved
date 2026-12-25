@@ -9,7 +9,7 @@ import type { AskParams, InputParams, SelectParams } from "../protocol.ts";
 import { type Confirm, type Dialog, inlineDialog, shownDialog } from "../store.ts";
 import { Ask } from "./Ask.tsx";
 import { I } from "./icons.tsx";
-import { hostDetail, hostText } from "../host-text.ts";
+import { hostDetail, hostText, optionText } from "../host-text.ts";
 import { messages } from "../i18n.ts";
 import { Txt } from "./Txt.tsx";
 
@@ -128,7 +128,7 @@ function SelectDialog(props: { app: App; key: number; p: SelectParams }) {
                 <div class="group">{o.group}</div>
               </Show>
               <button class={`option ${i() === at() ? "selected" : ""}`} onMouseEnter={() => setAt(i())} onClick={() => pick(o.value)}>
-                <span>{hostText(o.label)}</span>
+                <span>{optionText(props.p.title, o.label)}</span>
                 <Show when={o.hint}>
                   <span class="hint">{hostText(o.hint!)}</span>
                 </Show>

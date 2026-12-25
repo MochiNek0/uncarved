@@ -23,11 +23,12 @@ function commas(text: string, tokens: readonly string[], times: readonly number[
   const cjk = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
   const gaps = times.slice(1).map((t, i) => t - times[i]!);
   const usual = [...gaps].sort((a, b) => a - b)[gaps.length >> 1] ?? 0;
+  const found = align(text, tokens.map((t) => (cjk.test(t) ? t : "")));
   let out = "";
   let pos = 0;
   for (let i = 0; i < tokens.length; i++) {
     // 数字之类改写过的字在文字里找不到：跳过
-    const k = cjk.test(tokens[i]!) ? text.indexOf(tokens[i]!, pos) : -1;
+    const k = found[i]!;
     if (k < 0) continue;
     const pause = i > 0 && gaps[i - 1]! >= Math.max(PAUSE, usual * 2) && cjk.test(tokens[i - 1]!);
     out += text.slice(pos, k) + (pause && k === pos ? "，" : "") + tokens[i]!;
@@ -36,12 +37,44 @@ function commas(text: string, tokens: readonly string[], times: readonly number[
   return out + text.slice(pos);
 }
 
+/**
+ * 每个 token 在文字里的位置，没有的是 -1；空的 token 不找。对上的越多越好（最长公共子序列）：一个一个往后找时，
+ * "一" 改写成了 "1"，会对到后面别的"一"上，中间的停顿就全错了
+ */
+function align(text: string, tokens: readonly string[]): number[] {
+  const width = text.length + 1;
+  // best[i * width + j]：第 i 个 token 起、文字第 j 个位置起，最多对上几个
+  const best = new Uint16Array((tokens.length + 1) * width);
+  const hit = (i: number, j: number) => tokens[i] !== "" && text.startsWith(tokens[i]!, j);
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    for (let j = text.length - 1; j >= 0; j--) {
+      const skip = Math.max(best[(i + 1) * width + j]!, best[i * width + j + 1]!);
+      best[i * width + j] = hit(i, j) ? Math.max(skip, 1 + best[(i + 1) * width + j + tokens[i]!.length]!) : skip;
+    }
+  }
+  const out: number[] = [];
+  let j = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const want = best[i * width + j]!;
+    // 这个 token 不要也不少对上：它对不上
+    if (want === best[(i + 1) * width + j]!) {
+      out.push(-1);
+      continue;
+    }
+    while (!hit(i, j) || 1 + best[(i + 1) * width + j + tokens[i]!.length]! !== want) j++;
+    out.push(j);
+    j += tokens[i]!.length;
+  }
+  return out;
+}
+
 /** 几句拼成一段：中文、日文之间不加空格，两句之间没有标点时补个逗号（这个模型常常不给标点）；别的语言隔一个空格。导出给测试 */
 export function joinTexts(texts: readonly string[]): string {
-  const tight = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\u3000-\u303f\uff00-\uffef]/u;
+  const tight = "[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\u3000-\\u303f\\uff00-\\uffef]";
+  const [ends, starts] = [new RegExp(`${tight}$`, "u"), new RegExp(`^${tight}`, "u")];
   return texts.reduce((all, t) => {
     if (!all || !t) return all + t;
-    if (!tight.test(all.at(-1)!) && !tight.test(t[0]!)) return `${all} ${t}`;
+    if (!ends.test(all) && !starts.test(t)) return `${all} ${t}`;
     return /\p{P}$/u.test(all) || /^\p{P}/u.test(t) ? all + t : `${all}，${t}`;
   }, "");
 }

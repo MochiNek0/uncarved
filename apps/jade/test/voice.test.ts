@@ -9,6 +9,10 @@ import { lastReply } from "../plugins/voice/index.ts";
 import type { Voice, VoiceEvent } from "../plugins/voice/types.ts";
 import { filesFor } from "../plugins/speech/files.ts";
 import { listen } from "../plugins/speech/recognize.ts";
+import { dropLeftovers } from "../plugins/speech/install.ts";
+import { mkdir, mkdtemp, readdir, rm, utimes } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { joinTexts, plain, punctuate, withPauses } from "../plugins/speech/text.ts";
 import { cleanup, MODEL, say, scriptedHost, use } from "./scripted-ui.ts";
 
@@ -116,6 +120,15 @@ describe("jade/voice", () => {
     }
   });
 
+  test("only a few recordings go on at once", async () => {
+    await scriptedHost({ files: FILES });
+    const v = g.__voice!;
+    const ids = await Promise.all([1, 2, 3, 4].map(() => v.listen(16_000)));
+    await expect((async () => v.listen(16_000))()).rejects.toThrow("too many recordings");
+    await v.cancel(ids[0]!);
+    await v.listen(16_000);
+  });
+
   test("the last words of a finished turn are given out to be read; a new message and the install progress too", async () => {
     const { host, shared, send } = await scriptedHost({ files: FILES });
     const s = await host.sessions.open();
@@ -152,8 +165,9 @@ describe("jade/voice", () => {
 });
 
 describe("the browser half", () => {
-  test("a reply that comes while the microphone is on is not read aloud", async () => {
-    const element = () => ({ style: {}, append() {}, replaceChildren() {}, setAttribute() {}, addEventListener() {} });
+  test("while the microphone is on no reply is read aloud; a recording stays with the folder it was started in and ends when that changes", async () => {
+    const clicks: (() => void)[] = [];
+    const element = () => ({ style: {}, append() {}, replaceChildren() {}, setAttribute() {}, addEventListener: (_: string, fn: () => void) => void clicks.push(fn) });
     const spoken: string[] = [];
     const fakes: Record<string, unknown> = {
       document: { createElement: element, createElementNS: element },
@@ -180,12 +194,20 @@ describe("the browser half", () => {
     try {
       let key: ((e: "down" | "up" | "cancel") => void) | undefined;
       let event: ((e: VoiceEvent) => void) | undefined;
+      let hold = true;
+      const changed: (() => void)[] = [];
+      let released = 0;
+      const calls: string[] = [];
       const ctx = {
-        locale: "en", session: "s", cwd: "/w",
-        call: async (_service: string, method: string) => (method === "state" ? { supported: true, installed: true, downloadMB: 0, hold: true } : "1"),
+        locale: "en", session: "s" as string | undefined, cwd: "/w", insertDraft() {},
+        call: async (_service: string, method: string, _args: unknown, opts?: { cwd?: string }) => {
+          if (method === "state") return { supported: true, installed: true, downloadMB: 0, hold };
+          calls.push(`${method} ${opts?.cwd}`);
+          return "1";
+        },
         on: (_service: string, fn: typeof event) => ((event = fn), () => {}),
-        onHoldKey: (_key: string, fn: typeof key) => ((key = fn), () => {}),
-        subscribe: () => () => {},
+        onHoldKey: (_key: string, fn: typeof key) => ((key = fn), () => void released++),
+        subscribe: (fn: () => void) => (changed.push(fn), () => {}),
         icon: element, toast() {}, screenNote() {},
       } as unknown as WebContext;
       voiceWeb({ composer: (slot: { render(root: HTMLElement, ctx: WebContext): () => void }) => void offs.push(slot.render(element() as unknown as HTMLElement, ctx)) } as unknown as WebAPI);
@@ -197,6 +219,29 @@ describe("the browser half", () => {
       key!("up");
       reply("three");
       expect(spoken).toEqual(["one", "three"]);
+      await Bun.sleep(1);
+      expect(calls.splice(0)).toEqual(["listen /w", "cancel /w"]);
+
+      // 还没开会话时换文件夹：不录了，告诉的是原来那个文件夹的 jade
+      const page = ctx as unknown as { session?: string; cwd: string };
+      const update = () => changed.forEach((fn) => fn());
+      page.session = undefined;
+      update();
+      const mic = clicks.at(-1)!;
+      mic();
+      // 又点一下、同时按住右 Ctrl：还是只录一段
+      mic();
+      key!("down");
+      page.cwd = "/other";
+      update();
+      await Bun.sleep(1);
+      expect(calls).toEqual(["listen /w", "cancel /w"]);
+      // 这个文件夹没开按住说话
+      expect(released).toBe(0);
+      hold = false;
+      update();
+      await Bun.sleep(1);
+      expect(released).toBe(1);
     } finally {
       for (const off of offs) off();
       for (const [k, d] of before) {
@@ -220,6 +265,8 @@ describe("the browser half", () => {
     expect(speakable(md)).toEqual(["结果", "改好了 两处，见 说明。", "用 foo 代替", "Done"]);
     // 没写完的代码块
     expect(speakable("看这段：\n```\nrm -rf x")).toEqual(["看这段："]);
+    // 四个反引号里面的三个不算结束
+    expect(speakable("看\n````\n```\nrm\n```\n````\n完")).toEqual(["看", "完"]);
   });
 
   test("only voices of this computer are used", () => {
@@ -235,7 +282,21 @@ test("dictated sentences are joined without spaces between Chinese or Japanese",
   expect(joinTexts(["你好。", "打开设置", "", "ok"])).toBe("你好。打开设置，ok");
   expect(joinTexts(["打开记事本", "写一句你好"])).toBe("打开记事本，写一句你好");
   expect(joinTexts(["Hello there.", "Open it."])).toBe("Hello there. Open it.");
+  expect(joinTexts(["𠮷", "𠮷野"])).toBe("𠮷，𠮷野");
   expect(joinTexts([])).toBe("");
+});
+
+test("half a download left by a jade that died is removed, one that may still be going on is not", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "jade-speech-"));
+  try {
+    for (const d of ["download-old", "download-new", "models"]) await mkdir(path.join(dir, d));
+    const old = new Date(Date.now() - 2 * 86_400_000);
+    for (const d of ["download-old", "models"]) await utimes(path.join(dir, d), old, old);
+    await dropLeftovers(dir);
+    expect((await readdir(dir)).sort()).toEqual(["download-new", "models"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("listen says so when speech recognition is not installed", () => {
@@ -249,6 +310,8 @@ test("a pause between Chinese words becomes a comma; an even pace, English and r
   expect(withPauses({ text: "慢慢说话", tokens: [..."慢慢说话"], timestamps: even(4, 0.6) })).toBe("慢慢说话");
   expect(withPauses({ text: "open it now", tokens: ["open", " it", " now"], timestamps: [0, 0.2, 1.5] })).toBe("open it now");
   expect(withPauses({ text: "等5分钟。好", tokens: [..."等五分钟。好"], timestamps: [0, 0.2, 0.4, 0.6, 0.8, 1.9] })).toBe("等5分钟。好");
+  // "一" 写成了 "1"：不能对到后面那个"一"上
+  expect(withPauses({ text: "买1个苹果和一个梨", tokens: [..."买一个苹果和一个梨"], timestamps: [0, 0.2, 0.4, 0.6, 0.8, 2, 2.2, 2.4, 2.6] })).toBe("买1个苹果，和一个梨");
   expect(plain({ text: "<|nospeech|>" })).toBe("");
 });
 

@@ -734,6 +734,7 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
 
 /// 主窗口回到启动页，`?exited=` 带上原因（启动页显示它，可以重新启动 jade）
 fn back_to_launcher(app: &AppHandle, launcher: &tauri::Url, why: &str) {
+    hold::reset(app);
     let mut back = launcher.clone();
     back.query_pairs_mut().clear().append_pair("exited", truncate_utf8(why, 3000));
     if let Some(w) = app.get_webview_window("main") {
@@ -765,6 +766,7 @@ async fn web_restart(app: AppHandle) -> Result<(), String> {
         let _guard = web.start_lock.lock().unwrap();
         let launcher = web.launcher.lock().unwrap().clone().ok_or("the start page is not known")?;
         stop_jades(&app);
+        hold::reset(&app);
         web.stopping.store(false, Ordering::SeqCst);
         let mut back = launcher;
         back.set_query(None);
@@ -1127,18 +1129,18 @@ pub fn run() {
 
 /// 语音输入的麦克风：窗口只去 jade 自己的页面（nav-guard），麦克风直接答应，用户按了话筒或按住说话才会要。
 /// Windows 上不答应时 WebView2 按网址问，端口每次不同就每次都问，而且问在 jade 的窗口里，按住说话时用户看不到。
-/// Linux 的 WebKitGTK 默认可能不开 mediaDevices，没有人答应就是拒绝。macOS 由系统问，那句话在 Info.plist
-#[cfg(target_os = "macos")]
-fn mic(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
-    builder
-}
-#[cfg(not(target_os = "macos"))]
+/// Linux 的 WebKitGTK 默认可能不开 mediaDevices，没有人答应就是拒绝。macOS 另外由系统问，那句话在 Info.plist；
+/// 不在这里管时 wry 在那里什么页面、摄像头也答应。
+/// 只答应主窗口。嵌在里面的 HTML 预览要不到：iframe 没有 allow="microphone"，预览服务的 Permissions-Policy 也不许
 fn mic(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     use tauri::webview::{PermissionKind, PermissionResponse};
     #[cfg(target_os = "linux")]
     let builder = builder.plugin(
         tauri::plugin::Builder::<tauri::Wry, ()>::new("mic")
             .on_webview_ready(|webview| {
+                if webview.label() != "main" {
+                    return;
+                }
                 let _ = webview.with_webview(|w| {
                     use webkit2gtk::{SettingsExt, WebViewExt};
                     if let Some(settings) = WebViewExt::settings(&w.inner()) {
@@ -1148,8 +1150,9 @@ fn mic(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
             })
             .build(),
     );
-    builder.on_permission_request(|_, kind| match kind {
-        PermissionKind::Microphone => PermissionResponse::Allow,
+    builder.on_permission_request(|webview, kind| match kind {
+        PermissionKind::Microphone if webview.label() == "main" => PermissionResponse::Allow,
+        PermissionKind::Microphone | PermissionKind::Camera | PermissionKind::DisplayCapture => PermissionResponse::Deny,
         _ => PermissionResponse::Default,
     })
 }

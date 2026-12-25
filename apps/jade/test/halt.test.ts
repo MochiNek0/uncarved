@@ -40,10 +40,12 @@ async function during(text: string, config: Record<string, Record<string, unknow
 
 describe("isStop", () => {
   test("only a message that is nothing but a stop word counts", () => {
-    for (const t of ["停", "停！", "停停停", "停，停", "快停下", "别动了", "请停下来吧", "Stop.", "STOP stop", "ok stop", "please stop now", "取消"]) expect([t, isStop(t)]).toEqual([t, true]);
+    for (const t of ["停", "停！", "停停停", "停，停", "快停下", "别动了", "请停下来吧", "Stop.", "STOP stop", "ok stop", "please stop now", "取消", "okay stop", "hey jade stop", "ok please stop", "请先停", "快停停停", "停停停吧", "please stop stop", "jade停下"]) expect([t, isStop(t)]).toEqual([t, true]);
     for (const t of ["", "?", "停止服务器", "stop the server", "停在第三页", "取消订单", "don't stop", "别停", "好", "停".repeat(100)]) expect([t.slice(0, 20), isStop(t)]).toEqual([t.slice(0, 20), false]);
     expect(isStop("enough")).toBe(false);
     expect(isStop("Enough!", ["enough"])).toBe(true);
+    // 英文的客气话要是一整个词
+    for (const [t, w] of [["okapi", "api"], ["jaded", "d"], ["unknow", "unk"]] as const) expect([t, isStop(t, [w])]).toEqual([t, false]);
   });
 });
 

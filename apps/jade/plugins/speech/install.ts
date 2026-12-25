@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createWriteStream, existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { filesFor, type Download } from "./files.ts";
 
@@ -58,6 +58,15 @@ function untar(archive: string, into: string, signal: AbortSignal): Promise<void
   });
 }
 
+/** 下载到一半退出了的留下的临时目录（几百 MB）删掉；一天以内的可能是另一个 jade 正在下。导出给测试 */
+export async function dropLeftovers(dir: string): Promise<void> {
+  for (const f of await readdir(dir).catch(() => [] as string[])) {
+    if (!f.startsWith("download-")) continue;
+    const old = await stat(path.join(dir, f)).then((s) => Date.now() - s.mtimeMs > 86_400_000, () => false);
+    if (old) await rm(path.join(dir, f), { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 /**
  * 下载、校验、解开，只留用得到的文件；文件都已经在的那一组跳过。几组同时下，say 收到的是全部加起来的进度
  * （以前一组一组下、各报各的 0 到 100%，看着像重来了好几遍）。
@@ -67,6 +76,7 @@ export async function installSpeech(home: string, signal: AbortSignal, say: (lin
   const files = need();
   const dir = speechDir(home);
   await mkdir(dir, { recursive: true });
+  await dropLeftovers(dir);
   const tmp = await mkdtemp(path.join(dir, "download-"));
   const missing = files.filter((f) => !here(dir, f));
   const total = missing.reduce((n, f) => n + f.size, 0);

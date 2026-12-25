@@ -126,10 +126,11 @@ export default definePlugin({
       // shell 换掉了模型，而且那个模型保存过：用它自己的设置
       const model = providerInfo(next).model;
       if (serviceId(next) === serviceId(current) && model === providerInfo(current).model) return next;
-      const m = services.find((s) => serviceId(s.env) === serviceId(next))?.models.find((x) => x.name === model);
-      if (!m) return next;
+      const id = serviceId(next);
+      const m = id === undefined ? undefined : services.find((s) => serviceId(s.env) === id)?.models.find((x) => x.name === model);
+      // 没保存过的从默认设置开始：原来那个模型的（思考力度、额外请求参数）新的不一定认
       for (const k of MODEL_SETTINGS) delete current[k];
-      return withShell({ ...current, ...m.settings });
+      return withShell({ ...current, ...m?.settings });
     };
     // 当前的模型配置。改配置时整份换掉
     let env = await initialEnv();

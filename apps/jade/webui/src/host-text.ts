@@ -107,6 +107,19 @@ export function translate(table: Readonly<Record<string, string>>, text: string)
 /** 按界面语言显示的一句话 */
 export const hostText = (text: string): string => (locale() === "zh" ? translate(HOST_ZH, text) : text);
 
+/** 选项是用户自己的内容的（会话的标题、发过的消息、记忆）：只有这几个固定的选项是 jade 的话，别的不译（消息 "No" 不是"不"） */
+const OWN_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+  "Resume which session?": ["(untitled)"],
+  "Rewind to before which message?": [],
+  "Memory: choose an entry to remove or restore it, or add one": ["Add a memory…"],
+};
+
+/** 标题是 title 的选择里，一个选项显示的字 */
+export const optionText = (title: string, label: string): string => {
+  const own = Object.hasOwn(OWN_OPTIONS, title) ? OWN_OPTIONS[title]! : undefined;
+  return own && !own.includes(label) ? label : hostText(label);
+};
+
 const COVERS = '"Always allow" covers: ';
 const EXACT = ", this exact command only\n\n";
 

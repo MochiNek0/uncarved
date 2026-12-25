@@ -368,11 +368,22 @@ const onHoldKey = (key: string, fn: (state: "down" | "up" | "cancel") => void) =
     if (holds.delete(h) && !holds.size) void watchKeys();
   };
 };
+/** 屏幕底部的一行字。也一条做完再发下一条：第一次要建窗口，后发的"收起"先到就再也收不掉了 */
+let noting: Promise<unknown> = Promise.resolve();
+const screenNote = (text: string | undefined) => void (noting = noting.then(() => invoke<void>("screen_note", { text: text ?? null })).catch(() => {}));
 const holdable = inShell && /Windows/.test(navigator.userAgent);
 if (holdable) {
   void watchKeys();
+  // 上一次的页面没来得及收起的
+  screenNote(undefined);
   void listen<{ key: string; state: "down" | "up" | "cancel" }>("hold-key", (e) => {
-    for (const h of [...holds]) if (h.key === e.payload.key) h.fn(e.payload.state);
+    for (const h of [...holds]) {
+      try {
+        if (h.key === e.payload.key) h.fn(e.payload.state);
+      } catch (err) {
+        console.warn("a hold-key listener failed:", err);
+      }
+    }
   }).catch(() => {});
 }
 
@@ -392,7 +403,7 @@ const app = createApp(wsSpawn, {
         restartJade: () => invoke<void>("web_restart"),
       }
     : {}),
-  ...(holdable ? { onHoldKey, screenNote: (text: string | undefined) => void invoke<void>("screen_note", { text: text ?? null }).catch(() => {}) } : {}),
+  ...(holdable ? { onHoldKey, screenNote } : {}),
 });
 
 /** 读一张附件图片（选的、拖进来的，绝对路径）：jade 那边检查类型和大小，原样给字节 */

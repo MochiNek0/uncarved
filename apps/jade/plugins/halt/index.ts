@@ -16,20 +16,27 @@ const WORDS = [
 const normal = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[\p{P}\p{S}]+/gu, " ").replace(/\s+/g, " ").trim();
 
 /** 前后的客气话和语气词，不影响意思 */
-const LEAD = /^(?:please|hey|ok|okay|jade|快|请|先|喂)\s*/;
-const TRAIL = /\s*(?:please|jade|now|吧|啊|呀|了)$/;
+const LEAD = /^(?:(?:please|hey|okay|ok|jade)(?![a-z0-9])|快|请|先|喂)\s*/;
+const TRAIL = /\s*(?:(?<![a-z0-9])(?:please|jade|now)|吧|啊|呀|了)$/;
 
 /** 整条消息是不是在喊停；extra 是配置里加的词 */
 export function isStop(text: string, extra: readonly string[] = []): boolean {
   const words = new Set([...WORDS, ...extra].map(normal).filter(Boolean));
-  const s = normal(text);
+  let s = normal(text);
   // 很长的不会是喊停，不用细看
-  if (!s || s.length > 60) return false;
-  const bare = s.replace(LEAD, "").replace(TRAIL, "").trim();
-  if (words.has(s) || words.has(bare)) return true;
-  // "停停停"、"stop stop"、"停，停"
-  const again = /^(.+?)(?:\s*\1)+$/u.exec(s)?.[1];
-  return again !== undefined && words.has(again.trim());
+  if (s.length > 60) return false;
+  // 一次去掉一个，先去前面的："hey jade stop"、"快停停停吧"
+  while (s) {
+    if (words.has(s)) return true;
+    // "停停停"、"stop stop"、"停，停"
+    const again = /^(.+?)(?:\s*\1)+$/u.exec(s)?.[1];
+    if (again !== undefined && words.has(again.trim())) return true;
+    const next = s.replace(LEAD, "");
+    const bare = next === s ? s.replace(TRAIL, "") : next;
+    if (bare === s) return false;
+    s = bare;
+  }
+  return false;
 }
 
 /** 用户自己写的字；带着图片或别的东西的不是喊停 */

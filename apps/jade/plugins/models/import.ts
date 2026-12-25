@@ -21,7 +21,7 @@ export async function importEnvFile(envFile: string, configFile: string, store: 
     const general = Object.entries(GENERAL).filter(([k]) => env[k] !== undefined);
     // config.json 里已经设了的不动
     if (general.length > 0) await changeConfig(configFile, "jade/models", (now) => ({ ...Object.fromEntries(general.map(([k, name]) => [name, env[k]])), ...now }));
-    for (const [k, v] of general) moved[k] = v;
+    for (const [k] of general) moved[k] = env[k];
     taken.push(...general.map(([k]) => k));
 
     // 没说用哪个服务，又已经有当前的模型：没有密钥的 openai-compat 多半是上次导入时密钥在 shell 里、留下来的，不是要换成它

@@ -6,7 +6,7 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import type { App } from "../app.ts";
 import type { InputParams, SelectParams } from "../protocol.ts";
-import { hostDetail, hostText } from "../host-text.ts";
+import { hostDetail, hostText, optionText } from "../host-text.ts";
 import { messages } from "../i18n.ts";
 import { I } from "./icons.tsx";
 import { Txt } from "./Txt.tsx";
@@ -94,7 +94,7 @@ export function DecideSelect(props: { app: App; key: number; p: SelectParams }) 
                   <span class="ask-number">{i() < 9 ? i() + 1 : ""}</span>
                   <span class="ask-copy">
                     <span class="ask-line">
-                      <span class="ask-label">{hostText(o.label)}</span>
+                      <span class="ask-label">{optionText(props.p.title, o.label)}</span>
                     </span>
                     <Show when={o.hint}>
                       <span class="ask-desc">{hostText(o.hint!)}</span>

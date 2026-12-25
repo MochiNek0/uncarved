@@ -1880,6 +1880,46 @@ describe("API keys and the current model", () => {
     expect(await readCurrent(home)).toContain("OPENAI_COMPAT_MODEL=m2");
   });
 
+  test("settings moved out of .env work in the same run, with their values", async () => {
+    const home = await empty();
+    const file = path.join(home, ".env");
+    await writeFile(file, "JADE_IDLE_TIMEOUT=30\nJADE_REPLAY_REASONING=off\n");
+    expect(await importEnvFile(file, path.join(home, "config.json"), storeOf(home), {})).toEqual({ JADE_IDLE_TIMEOUT: "30", JADE_REPLAY_REASONING: "off" });
+  });
+
+  test("a model in the shell that is not saved starts from its defaults, not with the saved model's settings", async () => {
+    process.env.OPENAI_COMPAT_MODEL = "tmp-model";
+    const { host, models } = await setup(`${ENV_A}JADE_CONTEXT_WINDOW=32K\n`);
+    try {
+      const { model, contextWindow } = models.current()!;
+      expect(model).toBe("tmp-model");
+      expect(contextWindow).not.toBe(32_000);
+      expect(contextWindow).not.toBe(32_768);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("a service whose key another jade has just replaced is still deleted; saving without the default model picks another", async () => {
+    const { home, host, models } = await setup();
+    try {
+      await models.saveService!({ id: "b", kind: "openai-compat", baseURL: "https://b.example/v1", models: [{ name: "m2" }, { name: "m3" }] });
+      await storeOf(home).update((all) => {
+        for (const s of all) delete s.current;
+        all.find((s) => s.id === "b")!.current = "m2";
+      });
+      await models.saveService!({ id: "b", kind: "openai-compat", baseURL: "https://b.example/v1", models: [{ name: "m3" }] });
+      expect((await readServices(home)).services.find((s) => s.id === "b")!.current).toBe("m3");
+      const gone = models.deleteService!("b");
+      await storeOf(home).update((all) => void (all.find((s) => s.id === "b") && (all.find((s) => s.id === "b")!.env.OPENAI_COMPAT_API_KEY = "newer")));
+      await gone;
+      expect((await readServices(home)).services.map((s) => s.id)).toEqual(["a"]);
+      await expect(models.deleteService!("b")).rejects.toThrow("no longer saved");
+    } finally {
+      await host.close();
+    }
+  });
+
   test("choose and setEffort throw when the change cannot be saved, and the model in use stays as it was", async () => {
     const { home, host, models } = await setup("ANTHROPIC_API_KEY=kc\nANTHROPIC_MODEL=c1\n");
     try {
