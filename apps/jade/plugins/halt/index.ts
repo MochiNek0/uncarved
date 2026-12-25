@@ -46,6 +46,14 @@ export default definePlugin({
     const extra = Array.isArray(raw) ? raw.filter((w): w is string => typeof w === "string") : [];
     /** 有一轮正在跑：这时收到的消息是并进这一轮的（宪法 4.4） */
     let open = false;
+    /**
+     * 恢复的会话接着跑上次没跑完的一轮时，没有开始它的那条消息，open 还是 false。看刚收到的消息去了哪里：
+     * 并进一轮的在收件箱里（刚要结束时已经并入，phase 是 continuing），开始一轮的不是
+     */
+    const joined = () => {
+      const s = ctx.session.state();
+      return s.inbox.length > 0 || s.phase === "continuing";
+    };
     ctx.kernel.hook({
       kind: "observe",
       point: "event",
@@ -54,13 +62,11 @@ export default definePlugin({
         if (e.type !== "input.received") return;
         const input = e.data as UserInput;
         if (input.kind !== "message" && input.kind !== "retry") return;
-        if (!open) {
-          open = true;
-          return;
-        }
+        const running = open;
+        open = true;
         if (input.kind !== "message") return;
         const text = saidByUser(input.content);
-        if (text !== undefined && isStop(text, extra)) ctx.session.abort("the user said stop");
+        if (text !== undefined && isStop(text, extra) && (running || joined())) ctx.session.abort("the user said stop");
       },
     });
   },

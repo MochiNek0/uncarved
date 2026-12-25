@@ -13,7 +13,7 @@ import type { Models } from "../plugins/models/types.ts";
 import { parseEnv } from "../plugins/models/config.ts";
 import { effortIsSet } from "../plugins/models/provider.ts";
 import { plain } from "../plugins/tui/screen.ts";
-import { currentEnv, parseSavedServices, SavedStore } from "../plugins/models/saved.ts";
+import { currentEnv, parseSavedServices, removeModels, SavedStore } from "../plugins/models/saved.ts";
 import { takeFromEnvFile, writeAtomic } from "../plugins/models/home-files.ts";
 import { SecretsStore } from "../src/secrets.ts";
 import { importEnvFile } from "../plugins/models/import.ts";
@@ -1146,6 +1146,39 @@ describe("each session uses its own model", () => {
     }
   }, 20_000);
 
+  test("a session logged before services had IDs finds its service after the API key was replaced", async () => {
+    const { home, host, models } = await setup();
+    respond = () => sse({ content: "ok" }, "stop");
+    try {
+      const first = await host.sessions.open();
+      await models.choose!(B, "m2", first.id);
+      await first.send(hi);
+      const other = await host.sessions.open();
+      await models.choose!(A, "m1", other.id);
+      // 旧日志里服务的名字是类型和主机名
+      const dir = path.join(home, "sessions");
+      let changed = 0;
+      for (const f of await readdir(dir, { recursive: true })) {
+        if (!f.includes(first.id) || !f.endsWith(".jsonl")) continue;
+        const text = await readFile(path.join(dir, f), "utf8");
+        const old = text.replaceAll('"group":"b"', '"group":"openai-compat · b.example"');
+        if (old !== text) changed++;
+        await writeFile(path.join(dir, f), old);
+      }
+      expect(changed).toBe(1);
+      await models.saveService!({ id: "b", kind: "openai-compat", baseURL: "https://b.example/v1", apiKey: "new", models: [{ name: "m2" }] });
+      const resumed = await host.sessions.open({ resume: first.id });
+      expect(models.current(resumed.id)!.model).toBe("m2");
+      // 选择列表里也标着它
+      const marked = (await models.catalog!(resumed.id)).flatMap((x) => x.models.filter((m) => m.current).map((m) => m.name));
+      expect(marked).toEqual(["m2"]);
+      await resumed.send(hi);
+      expect(sent().at(-1)).toBe("b.example m2");
+    } finally {
+      await host.close();
+    }
+  }, 20_000);
+
   test("/model in a session switches that session; picking the default model brings a session back to it", async () => {
     const { host, ctx, command, models } = await setup();
     respond = () => sse({ content: "ok" }, "stop");
@@ -1790,6 +1823,79 @@ describe("API keys and the current model", () => {
       const a = (await models.services!()).find((s) => s.baseURL === "https://a.example/v1")!;
       await models.deleteService!(a.id);
       expect(await credentials(home)).toEqual({ B_API_KEY: "kb" });
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("removing the service or model that another jade made the default leaves a default", async () => {
+    const { home, host, ctx, command, shared, models } = await setup();
+    const makeCurrent = (id: string, model: string) =>
+      storeOf(home).update((all) => {
+        for (const s of all) delete s.current;
+        all.find((s) => s.id === id)!.current = model;
+      });
+    try {
+      // 这个 jade 用着 m1，另一个把默认换成了 m2
+      await makeCurrent("b", "m2");
+      await models.deleteService!("b");
+      expect(await readCurrent(home)).toContain("OPENAI_COMPAT_MODEL=m1");
+      // /model 里删掉服务的最后一个模型也一样
+      await models.saveService!({ newId: "n", kind: "openai-compat", baseURL: "https://n.example/v1", models: [{ name: "n1" }] });
+      await makeCurrent("n", "n1");
+      shared.selects.push("manage", 1, "forget", "back", undefined);
+      await command.run("", ctx);
+      expect((await readServices(home)).services.map((s) => [s.id, s.current])).toEqual([["a", "m1"]]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("removeModels: the default moves to the model in use, else to the first one left; otherwise it stays", () => {
+    const list = () => [{ ...openai("a", "ka"), models: [{ name: "a1", settings: {} }, { name: "a2", settings: {} }] }, openai("b", "kb"), { ...openai("c", "kc"), current: "m" }];
+    const run = (gone: string, env: Record<string, string>) => {
+      const all = list();
+      removeModels(all, (s) => (s.id === gone ? [] : s.models), env);
+      return all.map((s) => [s.id, (s as { current?: string }).current]);
+    };
+    expect(run("c", { ...openai("b", "kb").env, OPENAI_MODEL: "m" })).toEqual([["a", undefined], ["b", "m"]]);
+    expect(run("c", {})).toEqual([["a", "a1"], ["b", undefined]]);
+    expect(run("b", {})).toEqual([["a", undefined], ["c", "m"]]);
+  });
+
+  test("lines of a service left in .env because its key was in the shell do not replace the default later", async () => {
+    const home = await empty();
+    const file = path.join(home, ".env");
+    const left = "OPENAI_COMPAT_BASE_URL=https://z.example/v1\nOPENAI_COMPAT_MODEL=m2\n";
+    await writeFile(file, `JADE_PROVIDER=anthropic\nANTHROPIC_API_KEY=ka\nANTHROPIC_MODEL=m1\n${left}`);
+    const load = (shell: Record<string, string>) => importEnvFile(file, path.join(home, "config.json"), storeOf(home), shell);
+    await load({ OPENAI_COMPAT_API_KEY: "from-shell" });
+    expect(await readFile(file, "utf8")).toBe(left);
+    await load({});
+    expect(await readCurrent(home)).toContain("ANTHROPIC_MODEL=m1");
+    expect(await readFile(file, "utf8")).toBe(left);
+    // 明说用它的照样导入
+    await writeFile(file, `JADE_PROVIDER=openai-compat\n${left}`);
+    await load({});
+    expect(await readCurrent(home)).toContain("OPENAI_COMPAT_MODEL=m2");
+  });
+
+  test("choose and setEffort throw when the change cannot be saved, and the model in use stays as it was", async () => {
+    const { home, host, models } = await setup("ANTHROPIC_API_KEY=kc\nANTHROPIC_MODEL=c1\n");
+    try {
+      const group = (await models.catalog!()).find((x) => x.models.some((m) => m.name === "c1"))!.name;
+      // 密钥读不了时 models.json 一律不写
+      const secrets = path.join(home, ".credentials.json");
+      const kept = await readFile(secrets, "utf8");
+      await writeFile(secrets, "{ broken");
+      await expect(models.setEffort!(group, "c1", "max")).rejects.toThrow("could not save it to");
+      expect(models.current()).toMatchObject({ model: "c1" });
+      expect(models.current()!.effort).toBeUndefined();
+      await expect(models.choose!("b", "m2")).rejects.toThrow("could not save it to");
+      expect(models.current()!.model).toBe("c1");
+      await writeFile(secrets, kept);
+      await models.choose!("b", "m2");
+      expect(models.current()!.model).toBe("m2");
     } finally {
       await host.close();
     }

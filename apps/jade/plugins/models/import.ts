@@ -24,8 +24,10 @@ export async function importEnvFile(envFile: string, configFile: string, store: 
     for (const [k, v] of general) moved[k] = v;
     taken.push(...general.map(([k]) => k));
 
+    // 没说用哪个服务，又已经有当前的模型：没有密钥的 openai-compat 多半是上次导入时密钥在 shell 里、留下来的，不是要换成它
+    const leftover = env.JADE_PROVIDER === undefined && (await store.read()).some((s) => s.current);
     /** 这个服务在 .env 里写全了：缺的那一半可能在 shell 里，那时不能导入 */
-    const complete = (k: ProviderKind) => (k === "openai-compat" ? Boolean(env[URL_KEY[k]] && env[MODEL_KEY[k]]) && (env[KEY_KEY[k]] !== undefined || !shell[KEY_KEY[k]]) : env[KEY_KEY[k]] !== undefined);
+    const complete = (k: ProviderKind) => (k === "openai-compat" ? Boolean(env[URL_KEY[k]] && env[MODEL_KEY[k]]) && (env[KEY_KEY[k]] !== undefined || (!shell[KEY_KEY[k]] && !leftover)) : env[KEY_KEY[k]] !== undefined);
     const main = hasProvider(env) ? providerKind(env) : undefined;
     if (main !== undefined && isBuiltinKind(main) && complete(main)) {
       const kinds = KINDS.filter((k) => k === main || complete(k));

@@ -321,6 +321,28 @@ export function currentEnv(services: SavedService[]): Record<string, string> | u
 }
 
 /**
+ * 每个服务只留下 keep 给出的模型，没有模型了的服务删掉。删掉的是当前的模型时（别的 jade 换过去的，这个进程不知道）
+ * 换一个当前的：env 里正在用的，没保存时是剩下的第一个；不然下次启动就没有模型了
+ */
+export function removeModels(all: SavedService[], keep: (s: SavedService) => SavedModel[], env: Env): void {
+  const had = all.some((s) => s.current);
+  const rest = all.flatMap((s) => {
+    const models = keep(s);
+    if (models.length === s.models.length) return [s];
+    const { current, ...other } = s;
+    return models.length ? [{ ...other, ...(current && models.some((m) => m.name === current) ? { current } : {}), models }] : [];
+  });
+  if (had && !rest.some((s) => s.current)) {
+    const id = serviceId(env);
+    const model = id === undefined ? undefined : providerInfo(env).model;
+    const mine = rest.find((s) => id !== undefined && serviceId(s.env) === id && s.models.some((m) => m.name === model));
+    const next = mine ?? rest.find((s) => serviceId(s.env) !== undefined);
+    if (next) next.current = mine ? model! : next.models[0]!.name;
+  }
+  all.splice(0, all.length, ...rest);
+}
+
+/**
  * 把 env 里的服务和模型记进 all，都放到最前面，保留它原来的名字和单价。
  * replacing：换了密钥的那个服务原来的 id，它下面的模型归到新的密钥下。
  * id：新的服务的 ID，不给时按地址取一个；保存过的服务的 ID 不变。

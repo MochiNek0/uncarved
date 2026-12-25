@@ -10,8 +10,8 @@ import { hasProvider, parseTokens } from "./config.ts";
 import { contextWindow } from "./context.ts";
 import { CURRENCIES, formatRates, formatRulePrices, formatWhen, parseRates, parseRulePrices, parseWhen, priceSummary, readPrice, symbol, type Currency, type ModelPrice, type PriceRule } from "./price.ts";
 import { EFFORTS, fallbacksFromEnv, isBuiltinKind, isOfficialAnthropic, fetchModels, jsonObject, KEY_KEY, MODEL_KEY, pdfFromEnv, providerInfo, videoFromEnv, providerKind, rpmFromEnv, thinkingFromEnv, toolImagesFromEnv, URL_KEY, visionFromEnv, type ProviderKind } from "./provider.ts";
-import { describeService, groupOf, publicId, serviceId, type ModelRef } from "./ref.ts";
-import { idProblem, MODEL_SETTINGS, MODEL_VARS, pick, rememberModel, serviceKeys, type Env, type SavedModel, type SavedService, type SavedStore, suggestId } from "./saved.ts";
+import { describeService, groupOf, publicId, serviceId, serviceOfRef, type ModelRef } from "./ref.ts";
+import { idProblem, MODEL_SETTINGS, MODEL_VARS, pick, rememberModel, removeModels, serviceKeys, type Env, type SavedModel, type SavedService, type SavedStore, suggestId } from "./saved.ts";
 import type { UI } from "@uncarved/jade-api";
 import type { FetchedModel, ModelGroup, ModelService, ModelServiceEdit } from "./types.ts";
 
@@ -178,8 +178,8 @@ interface Entry {
  */
 function markedBy(list: Entry[], ref: ModelRef | undefined): (e: Entry) => boolean {
   if (!ref) return (e) => e.current;
-  const byId = list.some((e) => publicId(e.service.env) === ref.service && e.model.name === ref.model);
-  return (e) => e.model.name === ref.model && (byId ? publicId(e.service.env) === ref.service : groupOf(e.service) === ref.group);
+  const service = serviceOfRef(list.flatMap((e) => (e.model.name === ref.model ? [e.service] : [])), ref);
+  return (e) => e.model.name === ref.model && e.service === service;
 }
 
 /**
@@ -215,6 +215,9 @@ function settingsSummary(settings: Env, kind: string, window: number): string {
     .join(" · ");
 }
 
+/** 换上了新的配置没有。unsaved：换上了，但没能存下来（原因），重启后就没了；说过了，不问人的几个方法要抛出 */
+type Applied = boolean | { unsaved: string };
+
 export function configurator(opts: ConfigureOptions): Configure {
   const { ui, store } = opts;
   const modelsFile = store.file;
@@ -247,7 +250,7 @@ export function configurator(opts: ConfigureOptions): Configure {
   }
 
   /** 换上新的 provider 并保存配置；配置不完整时报告原因，旧的配置和 provider 继续用。replacing、id 见 rememberModel */
-  async function applyConfig(updates: Env, replacing?: string, id?: string): Promise<boolean> {
+  async function applyConfig(updates: Env, replacing?: string, id?: string): Promise<Applied> {
     // updates 里有模型名：换模型，这时它是完整的一份；否则是改正在用的模型的设置
     const switching = Object.values(MODEL_KEY).some((k) => updates[k] !== undefined);
     const next: Env = { ...opts.env() };
@@ -268,13 +271,15 @@ export function configurator(opts: ConfigureOptions): Configure {
       await store.update((all) => rememberModel(all, next, { use: switching ? true : "if-none", ...(replacing !== undefined ? { replacing } : {}), ...(id !== undefined ? { id } : {}) }));
       report(`${text} Saved to ${modelsFile}.`);
     } catch (err) {
-      report(`${text} Could not save it to ${modelsFile}: ${errorText(err)}`);
+      const unsaved = `could not save it to ${modelsFile}: ${errorText(err)}`;
+      report(`${text} C${unsaved.slice(1)}`);
+      return { unsaved };
     }
     return true;
   }
 
   /** 换成保存过的服务 s 上的模型 m：服务的变量和模型的设置整份换掉 */
-  function useSaved(s: SavedService, m: SavedModel, replacing?: string): Promise<boolean> {
+  function useSaved(s: SavedService, m: SavedModel, replacing?: string): Promise<Applied> {
     const kind = providerKind(s.env);
     if (!isBuiltinKind(kind)) {
       report(`The saved service ${describeService(s)} is not one of the built-in providers.`);
@@ -295,7 +300,7 @@ export function configurator(opts: ConfigureOptions): Configure {
    * 能提问时，换上之后直接进这个模型的设置菜单（输出上限、上下文窗口、思考力度……），不用再从 Manage models 进去改。
    * replacing：换了密钥的那个服务原来的 id。id：新的服务的 ID
    */
-  async function useModel(serviceEnv: Env, kind: ProviderKind, model: string, from?: SavedService, replacing?: string, id?: string): Promise<boolean> {
+  async function useModel(serviceEnv: Env, kind: ProviderKind, model: string, from?: SavedService, replacing?: string, id?: string): Promise<Applied> {
     const saved = from?.models.find((m) => m.name === model);
     if (from && saved) return useSaved({ ...from, env: { ...from.env, ...pick(serviceEnv, serviceKeys(kind)) } }, saved, replacing);
     const updates: Env = { ...pick(serviceEnv, serviceKeys(kind)), JADE_PROVIDER: kind, [MODEL_KEY[kind]]: model };
@@ -308,7 +313,7 @@ export function configurator(opts: ConfigureOptions): Configure {
   }
 
   /** 在当前的服务上换成 model（/model <name>，名字不是保存过的模型） */
-  async function switchModel(model: string): Promise<boolean> {
+  async function switchModel(model: string): Promise<Applied> {
     const env = opts.env();
     const kind = providerKind(env);
     if (!isBuiltinKind(kind)) {
@@ -368,7 +373,7 @@ export function configurator(opts: ConfigureOptions): Configure {
     }
   }
 
-  async function configureProvider(): Promise<boolean> {
+  async function configureProvider(): Promise<Applied> {
     const env = opts.env();
     const current = hasProvider(env) ? providerInfo(env) : undefined;
     const currentId = hasProvider(env) ? serviceId(env) : undefined;
@@ -427,7 +432,7 @@ export function configurator(opts: ConfigureOptions): Configure {
   }
 
   /** 加一个模型：选一个保存过的服务（或者新的服务），再选模型。加好了（成了当前的模型）返回 true */
-  async function addModel(): Promise<boolean> {
+  async function addModel(): Promise<Applied> {
     const currentId = serviceId(opts.env());
     const services = sortedServices(await savedServices());
     const where = await ui.select(
@@ -458,7 +463,7 @@ export function configurator(opts: ConfigureOptions): Configure {
     /** 服务地址：Claude 的服务端回退默认开不开看它 */
     baseURL: string | undefined;
     read(): Promise<Env>;
-    update(settings: Env): Promise<boolean>;
+    update(settings: Env): Promise<Applied>;
     /** 单价只存在 models.json 里，当前的模型也一样 */
     readPrice(): Promise<ModelPrice | undefined>;
     writePrice(price: ModelPrice | undefined): Promise<boolean>;
@@ -822,12 +827,7 @@ export function configurator(opts: ConfigureOptions): Configure {
   async function forgetModel(service: SavedService, model: SavedModel): Promise<void> {
     const id = serviceId(service.env);
     if (!id) return;
-    await store.update((all) => {
-      const rest = all
-        .map((s) => (serviceId(s.env) === id ? { ...s, models: s.models.filter((m) => m.name !== model.name) } : s))
-        .filter((s) => s.models.length > 0);
-      all.splice(0, all.length, ...rest);
-    });
+    await store.update((all) => removeModels(all, (s) => (serviceId(s.env) === id ? s.models.filter((m) => m.name !== model.name) : s.models), opts.env()));
     report(`Removed ${model.name} (${groupOf(service)}).`);
   }
 
@@ -1011,13 +1011,23 @@ export function configurator(opts: ConfigureOptions): Configure {
 
   const failing = (what: string) => new Error(lastReport ?? what);
 
+  /** 不问人地换配置：没换上、没存下来都抛出。没存下来时换回原来的，不然看着像成功了，重启后又没了 */
+  async function mustApply(run: () => Promise<Applied>, what: string): Promise<void> {
+    const before = opts.env();
+    lastReport = undefined;
+    const done = await run();
+    if (done === true) return;
+    if (!done) throw failing(what);
+    await opts.apply(before).catch(() => {});
+    throw new Error(`${what}: ${done.unsaved}`);
+  }
+
   async function choose(group: string, name: string): Promise<void> {
     const e = await entryOf(group, name);
     if (e.current) return;
     // 同 /model：只在 shell 里设的当前模型先记下，不然换掉之后还在用它的会话就找不到它了
     await remember().catch(() => {});
-    lastReport = undefined;
-    if (!(await useSaved(e.service, e.model))) throw failing(`could not switch to ${name}`);
+    await mustApply(() => useSaved(e.service, e.model), `could not switch to ${name}`);
   }
 
   async function setEffort(group: string, name: string, effort: string | undefined): Promise<void> {
@@ -1026,8 +1036,7 @@ export function configurator(opts: ConfigureOptions): Configure {
     const efforts = isBuiltinKind(kind) ? EFFORTS[kind] : undefined;
     if (!efforts) throw new Error(`${name} (${group}) has no reasoning effort setting`);
     if (effort !== undefined && !efforts.includes(effort)) throw new Error(`reasoning effort must be one of ${efforts.join(", ")}, got ${JSON.stringify(effort)}`);
-    lastReport = undefined;
-    if (!(await settingsTarget(e).update({ JADE_EFFORT: effort }))) throw failing(`could not set the reasoning effort of ${name}`);
+    await mustApply(() => settingsTarget(e).update({ JADE_EFFORT: effort }), `could not set the reasoning effort of ${name}`);
   }
 
   // ---------- 桌面版设置里的"模型"页（照 deepseek-harness：服务一行一个，点开改地址、密钥、模型） ----------
@@ -1171,7 +1180,7 @@ export function configurator(opts: ConfigureOptions): Configure {
     if (wasCurrent || !hasProvider(current)) {
       const model = (wasCurrent ? models.find((m) => m.name === providerInfo(current).model) : undefined) ?? models[0]!;
       lastReport = undefined;
-      if (!(await useSaved(next, model, wasCurrent ? serviceId(old.env) : undefined))) throw failing(`saved, but could not use ${model.name}`);
+      if ((await useSaved(next, model, wasCurrent ? serviceId(old.env) : undefined)) !== true) throw failing(`saved, but could not use ${model.name}`);
     }
     return next.id;
   }
@@ -1181,7 +1190,7 @@ export function configurator(opts: ConfigureOptions): Configure {
     const env = opts.env();
     if (hasProvider(env) && serviceId(s.env) === serviceId(env)) throw new Error(`${groupOf(s)} is in use; switch to a model of another service first`);
     const sid = serviceId(s.env);
-    await store.update((all) => void all.splice(0, all.length, ...all.filter((x) => serviceId(x.env) !== sid)));
+    await store.update((all) => void removeModels(all, (x) => (serviceId(x.env) === sid ? [] : x.models), env));
   }
 
   /** 服务的模型列表，带上服务在列表里写了的上下文窗口和输出上限 */
@@ -1197,5 +1206,5 @@ export function configurator(opts: ConfigureOptions): Configure {
 
   const fetchModelList = async (service: Pick<ModelServiceEdit, "id" | "kind" | "baseURL" | "apiKey">) => (await listService(service)).map((m) => m.name);
 
-  return { provider: configureProvider, model: configureModel, catalog, choose, setEffort, services, saveService, deleteService, fetchModelList, listService };
+  return { provider: async () => Boolean(await configureProvider()), model: configureModel, catalog, choose, setEffort, services, saveService, deleteService, fetchModelList, listService };
 }

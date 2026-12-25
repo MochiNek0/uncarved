@@ -11,6 +11,8 @@ import type { Voice, VoiceEvent } from "./types.ts";
 const MAX_SECONDS = 660;
 /** 这么久没有新的声音：页面关了、断了，不等了 */
 const QUIET_MS = 30_000;
+/** 第一段声音最多等这么久：录音在问用户能不能用麦克风之前就开了（趁这时候加载模型），用户可能过一会才回答 */
+const FIRST_MS = 5 * 60_000;
 
 interface Draft {
   text(): string;
@@ -47,6 +49,11 @@ export default definePlugin({
       return r?.it;
     };
     const cancel = (id: string) => take(id)?.close();
+    const after = (id: string, ms: number) => {
+      const t = setTimeout(() => cancel(id), ms);
+      t.unref?.();
+      return t;
+    };
     await ctx.effect(() => () => {
       for (const id of [...recordings.keys()]) cancel(id);
     });
@@ -59,9 +66,7 @@ export default definePlugin({
       listen(rate) {
         const it = need().listen(rate);
         const id = String(++last);
-        const quiet = setTimeout(() => cancel(id), QUIET_MS);
-        quiet.unref?.();
-        recordings.set(id, { it, left: rate * 2 * MAX_SECONDS, quiet });
+        recordings.set(id, { it, left: rate * 2 * MAX_SECONDS, quiet: after(id, FIRST_MS) });
         return id;
       },
       hear(id, pcm) {
@@ -74,7 +79,8 @@ export default definePlugin({
           cancel(id);
           throw new Error(`the recording is longer than ${MAX_SECONDS} s`);
         }
-        r.quiet.refresh();
+        clearTimeout(r.quiet);
+        r.quiet = after(id, QUIET_MS);
         r.it.write(bytes);
       },
       cancel,

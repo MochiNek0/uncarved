@@ -1,8 +1,10 @@
 // jade/voice（听写、朗读）和 jade/speech 的服务。识别程序不在测试里跑：用一个 replaces 了 jade/speech 的假插件。
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import type { Block, Message } from "uncarved";
 import { langOf, pcm16, pickVoice, speakable, toBase64 } from "../plugins/voice/audio.ts";
+import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
+import voiceWeb from "../plugins/voice/client.ts";
 import { lastReply } from "../plugins/voice/index.ts";
 import type { Voice, VoiceEvent } from "../plugins/voice/types.ts";
 import { filesFor } from "../plugins/speech/files.ts";
@@ -90,6 +92,30 @@ describe("jade/voice", () => {
     await expect((async () => v.hear(b, PCM))()).rejects.toThrow("over");
   });
 
+  test("a recording waits minutes for its first sound (the microphone prompt), then only 30 s for the next one", async () => {
+    await scriptedHost({ files: FILES });
+    const v = g.__voice!;
+    g.__heard = "hello";
+    jest.useFakeTimers();
+    try {
+      const a = v.listen(16_000) as unknown as string;
+      jest.advanceTimersByTime(120_000);
+      v.hear(a, PCM);
+      jest.advanceTimersByTime(29_000);
+      v.hear(a, PCM);
+      jest.advanceTimersByTime(29_000);
+      expect(g.__closed).toBeUndefined();
+      jest.advanceTimersByTime(2_000);
+      expect(g.__closed).toBe(1);
+      // 一直没有声音的也不会永远留着
+      v.listen(16_000);
+      jest.advanceTimersByTime(301_000);
+      expect(g.__closed).toBe(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   test("the last words of a finished turn are given out to be read; a new message and the install progress too", async () => {
     const { host, shared, send } = await scriptedHost({ files: FILES });
     const s = await host.sessions.open();
@@ -126,6 +152,60 @@ describe("jade/voice", () => {
 });
 
 describe("the browser half", () => {
+  test("a reply that comes while the microphone is on is not read aloud", async () => {
+    const element = () => ({ style: {}, append() {}, replaceChildren() {}, setAttribute() {}, addEventListener() {} });
+    const spoken: string[] = [];
+    const fakes: Record<string, unknown> = {
+      document: { createElement: element, createElementNS: element },
+      // 一直等着用户回答能不能用麦克风
+      navigator: { mediaDevices: { getUserMedia: () => new Promise(() => {}) } },
+      AudioWorkletNode: class {},
+      AudioContext: class {
+        sampleRate = 48_000;
+        state = "running";
+        close = async () => {};
+      },
+      localStorage: { getItem: () => "1", setItem() {} },
+      speechSynthesis: { cancel() {}, getVoices: () => [{ lang: "en-US", localService: true, default: true }], speak: (u: { text: string }) => void spoken.push(u.text) },
+      SpeechSynthesisUtterance: class {
+        text: string;
+        constructor(text: string) {
+          this.text = text;
+        }
+      },
+    };
+    const before = Object.keys(fakes).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
+    for (const [k, value] of Object.entries(fakes)) Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
+    const offs: (() => void)[] = [];
+    try {
+      let key: ((e: "down" | "up" | "cancel") => void) | undefined;
+      let event: ((e: VoiceEvent) => void) | undefined;
+      const ctx = {
+        locale: "en", session: "s", cwd: "/w",
+        call: async (_service: string, method: string) => (method === "state" ? { supported: true, installed: true, downloadMB: 0, hold: true } : "1"),
+        on: (_service: string, fn: typeof event) => ((event = fn), () => {}),
+        onHoldKey: (_key: string, fn: typeof key) => ((key = fn), () => {}),
+        subscribe: () => () => {},
+        icon: element, toast() {}, screenNote() {},
+      } as unknown as WebContext;
+      voiceWeb({ composer: (slot: { render(root: HTMLElement, ctx: WebContext): () => void }) => void offs.push(slot.render(element() as unknown as HTMLElement, ctx)) } as unknown as WebAPI);
+      await Bun.sleep(1);
+      const reply = (text: string) => event!({ kind: "reply", session: "s", text });
+      reply("one");
+      key!("down");
+      reply("two");
+      key!("up");
+      reply("three");
+      expect(spoken).toEqual(["one", "three"]);
+    } finally {
+      for (const off of offs) off();
+      for (const [k, d] of before) {
+        if (d) Object.defineProperty(globalThis, k, d);
+        else delete (globalThis as Record<string, unknown>)[k];
+      }
+    }
+  });
+
   test("pcm16 mixes the channels and does not overflow; base64 of a long recording", () => {
     const at = (b: Uint8Array) => [...new Int16Array(b.buffer)];
     expect(at(pcm16([new Float32Array([0, 1, -1, 2])]))).toEqual([0, 32767, -32767, 32767]);

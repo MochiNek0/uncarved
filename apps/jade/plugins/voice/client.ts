@@ -97,6 +97,8 @@ function label(b: HTMLButtonElement, text: string): void {
 }
 
 const hush = () => globalThis.speechSynthesis?.cancel();
+/** 开着麦克风的（听写按钮）：这时不朗读，不然念的话也录进去了 */
+const listening = new Set<object>();
 
 // ---------- 听写 ----------
 
@@ -225,6 +227,8 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
   };
   const go = (p: typeof phase) => {
     phase = p;
+    if (p === "asking" || p === "recording") listening.add(b);
+    else listening.delete(b);
     if (!disposed) draw();
   };
 
@@ -395,6 +399,7 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
   const abandon = () => {
     drop?.();
     stop = drop = undefined;
+    listening.delete(b);
   };
 
   let held = false;
@@ -506,7 +511,7 @@ function renderReader(root: HTMLElement, ctx: WebContext): () => void {
   const offEvents = ctx.on<VoiceEvent>("voice@1", (e) => {
     if (!on || !e || e.kind === "install" || e.session !== ctx.session) return;
     if (e.kind === "input") hush();
-    else say(e.text);
+    else if (!listening.size) say(e.text);
   });
   let session = ctx.session;
   const off = ctx.subscribe(() => {

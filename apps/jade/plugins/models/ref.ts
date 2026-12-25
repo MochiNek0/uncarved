@@ -37,3 +37,7 @@ export function describeService(service: SavedService): string {
 
 /** 分组的标题：用户起的显示名，否则服务的 ID；还没保存的服务（没有 ID）是类型和主机名 */
 export const groupOf = (s: SavedService) => s.name ?? (s.id || describeService(s));
+
+/** ref 用的是 services 里的哪个：按 id 找，找不到时（例如换了密钥）按名字。服务还没有 ID 的时候，日志里记的名字是类型和主机名 */
+export const serviceOfRef = (services: SavedService[], ref: ModelRef): SavedService | undefined =>
+  services.find((s) => publicId(s.env) === ref.service) ?? services.find((s) => groupOf(s) === ref.group) ?? services.find((s) => describeService(s) === ref.group);

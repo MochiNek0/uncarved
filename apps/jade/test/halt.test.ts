@@ -1,6 +1,8 @@
 // jade/halt：一轮进行中整条消息是"停"就中止这一轮；空闲时、不是整条时照常交给模型。
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { cpSync, renameSync, rmSync } from "node:fs";
+import path from "node:path";
 import type { Session } from "../src/index.ts";
 import { isStop } from "../plugins/halt/index.ts";
 import { cleanup, say, scriptedHost, textOf, use, userText } from "./scripted-ui.ts";
@@ -58,6 +60,31 @@ describe("jade/halt", () => {
     const { s, shared } = await during("停止服务器");
     expect(await reasons(s)).toEqual(["end"]);
     expect(textOf(shared.requests[1]!.messages.at(-1)!.content)).toBe("停止服务器");
+  });
+
+  test("the first stop word also stops a turn that a resumed session is finishing", async () => {
+    const h = await scriptedHost({ files: HOLD });
+    h.shared.script.push(use("u1", "hold", {}), say("ok"), say("not running"));
+    const logs = path.join(h.home, "sessions");
+    const s = await h.host.sessions.open();
+    // 进程在工具跑着的时候被杀：留下那时的日志
+    g.__holding = () => cpSync(logs, `${logs}.killed`, { recursive: true });
+    await h.send(s, "start");
+    await h.host.close();
+    rmSync(logs, { recursive: true });
+    renameSync(`${logs}.killed`, logs);
+    const asked = h.shared.requests.length;
+
+    const b = await h.restart();
+    const r = await b.sessions.open({ resume: s.id });
+    g.__holding = () => void r.send({ kind: "message", content: userText("停") }, { join: true }).catch(() => {});
+    await r.recover().catch(() => {});
+    await r.idle();
+    expect(await reasons(r)).toEqual(["aborted"]);
+    expect(h.shared.requests).toHaveLength(asked);
+    // 恢复的会话空闲时，它照常是一条消息
+    await h.send(r, "stop");
+    expect(await reasons(r)).toEqual(["aborted", "end"]);
   });
 
   test("words from the config count too", async () => {

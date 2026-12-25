@@ -14,7 +14,7 @@ import { contextWindow } from "./context.ts";
 import { envWithFile, hasProvider, parseTokens } from "./config.ts";
 import type { Codec } from "./images.ts";
 import { GENERAL, importEnvFile } from "./import.ts";
-import { groupOf, publicId, serviceId, type ModelRef } from "./ref.ts";
+import { groupOf, publicId, serviceId, serviceOfRef, type ModelRef } from "./ref.ts";
 import { isBuiltinKind, KEY_KEY, listModels, MODEL_KEY, providerFromEnv, providerInfo, providerKind, RateGate, pdfFromEnv, rpmFromEnv, effortIsSet, videoFromEnv, visionFromEnv, withEffort, withRetry, type RetriedResponse, type RetryingProvider, type RetryOptions, withSessionHeader } from "./provider.ts";
 import { priceAt } from "./price.ts";
 import { currentEnv, MODEL_SETTINGS, SavedStore, type Env, type SavedService } from "./saved.ts";
@@ -276,7 +276,7 @@ export default definePlugin({
     const envOfRef = (ref: ModelRef): Env | "current" | undefined => {
       if (hasProvider(env) && isBuiltinKind(providerKind(env)) && publicId(env) === ref.service && providerInfo(env).model === ref.model) return "current";
       const services = savedNow().filter((x) => isBuiltinKind(providerKind(x.env)) && x.models.some((m) => m.name === ref.model));
-      const s = services.find((x) => publicId(x.env) === ref.service) ?? services.find((x) => groupOf(x) === ref.group);
+      const s = serviceOfRef(services, ref);
       const m = s?.models.find((x) => x.name === ref.model);
       const kind = s && providerKind(s.env);
       if (!s || !m || !kind || !isBuiltinKind(kind)) return undefined;
