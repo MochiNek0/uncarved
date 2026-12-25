@@ -521,6 +521,15 @@ header.title .back {
   align-self: center;
 }
 
+/* 断线了，正在重连：状态栏上面的一行 */
+.lost {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 12px;
+  color: var(--warn);
+}
 .failure {
   margin: auto;
   text-align: center;

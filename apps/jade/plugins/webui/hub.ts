@@ -7,6 +7,7 @@
 // - 页面都断了：有会话在跑、在等回答、有后台任务时 jade 一直留着，都没有时过 idleMs 才结束。
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import type { WebSocket } from "ws";
 
 /** 子进程的 stderr 留最后这么多行，退出时交给界面 */
@@ -29,6 +30,8 @@ const PING_MS = 30_000;
 const MAX_MISSED = 2;
 /** 页面都断了、也没有事在做，这么久后结束 jade */
 const IDLE_MS = 60_000;
+/** 记着最近这么多次 session/submit 的回复：页面断线后带同一个 requestId 再发时，收过的不再交给 jade */
+const MAX_SUBMITS = 200;
 
 /** 回复那一行去掉编号之后的部分（`"result":…}`）：换编号时不用把整个结果解析再序列化一遍 */
 const REPLY = /^\{"jsonrpc":"2\.0","id":(\d+),(?="(?:result|error)":)/;
@@ -122,6 +125,12 @@ export class Hub {
   #stopping: Promise<void> | undefined;
   #exited = false;
   readonly #tail: string[] = [];
+  /** 要求重启的那个页面：它自己会再连，别的页面的 $exit 里说明是重启 */
+  #restarter: Client | undefined;
+  /** 这个 jade 进程的编号，随 initialize 的结果给页面：重连后还是同一个，才知道没回复的提交收没收到 */
+  readonly #hubId = randomBytes(8).toString("hex");
+  /** requestId → 回复；还没回复时是等着它的 */
+  readonly #submits = new Map<string, { tail?: string; waiters: ((tail: string) => void)[] }>();
 
   /** 起不来时抛错 */
   constructor(o: HubOptions) {
@@ -180,13 +189,18 @@ export class Hub {
 
   #fromClient(c: Client, text: string): void {
     if (this.#exited || c.gone) return;
+    // 页面问连接还通不通（手机从后台回来）
+    if (text.startsWith('{"$ping"')) return this.#send(c, '{"$pong":true}');
     // 页面用完了（true）：别的页面还在用、还有事在做时只是它走；"restart"：要换一个 jade，谁在用都结束
     if (text.startsWith('{"$close"')) {
       if (!text.includes('"restart"') && (this.#clients.size > 1 || this.#alive())) {
         this.#send(c, JSON.stringify({ $exit: 0, stderr: "" }));
         c.ws.close();
         this.#leave(c);
-      } else void this.stop();
+      } else {
+        this.#restarter = c;
+        void this.stop();
+      }
       return;
     }
     let msg: unknown;
@@ -251,6 +265,21 @@ export class Hub {
           const st = this.#sessions.get(session);
           if (ok && p.approved === true && st) delete st.result.held;
         });
+      case "session/submit": {
+        const { requestId, ...rest } = p;
+        if (typeof requestId !== "string") return this.#forward(c, id, method, p);
+        const done = (tail: string) => this.#reply(c, id, tail);
+        const known = this.#submits.get(requestId);
+        if (known) return void (known.tail === undefined ? known.waiters.push(done) : done(known.tail));
+        const entry: { tail?: string; waiters: ((tail: string) => void)[] } = { waiters: [done] };
+        this.#submits.set(requestId, entry);
+        if (this.#submits.size > MAX_SUBMITS) this.#submits.delete(this.#submits.keys().next().value!);
+        this.#call(method, rest, (tail) => {
+          entry.tail = tail;
+          for (const fn of entry.waiters.splice(0)) fn(tail);
+        });
+        return;
+      }
       case "session/delete": {
         // 没人看着、只是还没到时间关的：先关掉，不然 jade 说它开着、不删
         if (Array.isArray(p.sessions)) {
@@ -306,8 +335,12 @@ export class Hub {
     if (this.#init !== undefined) return done(this.#init);
     if (this.#initWaiters) return void this.#initWaiters.push(done);
     const waiters = (this.#initWaiters = [done]);
-    this.#call("initialize", p, (tail) => {
-      if (tail.startsWith('"result"')) this.#init = tail;
+    this.#call("initialize", p, (reply) => {
+      let tail = reply;
+      if (reply.startsWith('"result"')) {
+        const { result } = JSON.parse(`{${reply}`) as { result: Json };
+        this.#init = tail = JSON.stringify({ result: { ...result, hub: this.#hubId } }).slice(1);
+      }
       this.#initWaiters = undefined;
       for (const fn of waiters) fn(tail);
     });
@@ -761,9 +794,10 @@ export class Hub {
       if (errRest) this.#err(errRest.replace(/\r$/, ""));
       if (extra) this.#err(extra);
       this.#o.onExit();
-      const exit = JSON.stringify({ $exit: code, stderr: this.#tail.join("\n") });
+      const exit = { $exit: code, stderr: this.#tail.join("\n") };
       for (const c of [...this.#clients]) {
-        this.#send(c, exit);
+        // 别的页面要求重启的：说明一声，它们自己连到新的
+        this.#send(c, JSON.stringify(this.#restarter && this.#restarter !== c ? { ...exit, restart: true } : exit));
         c.ws.close();
       }
     };

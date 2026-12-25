@@ -187,10 +187,19 @@ async function fake(idleMs?: number) {
 test("requests from two pages with the same ids get their own replies; jade is initialized once", async () => {
   const { page, methods, starts } = await fake();
   const [a, b] = [await page(), await page()];
-  expect(await Promise.all([a.init(), b.init()])).toEqual([{ protocol: 3 }, { protocol: 3 }]);
+  // hub：这个 jade 进程的编号，两个页面拿到的一样
+  const [one, two] = await Promise.all([a.init(), b.init()]);
+  expect(one).toEqual({ protocol: 3, hub: expect.any(String) });
+  expect(two).toEqual(one);
   const [x, y] = await Promise.all([a.call("slow", { from: "a" }), b.call("slow", { from: "b" })]);
   expect(x).toEqual({ echo: { from: "a" } });
   expect(y).toEqual({ echo: { from: "b" } });
+  // 带着同一个 requestId 的提交只给 jade 一次，两次都有回复；编号不给 jade
+  const submit = { session: "s", text: "go", requestId: "r1" };
+  const replies = [await a.call("session/submit", submit), await b.call("session/submit", submit)];
+  expect(replies[0]).toEqual({ echo: { session: "s", text: "go" } });
+  expect(replies[1]).toEqual(replies[0]);
+  expect((await methods()).filter((m) => m === "session/submit")).toHaveLength(1);
   expect((await methods()).filter((m) => m === "initialize")).toHaveLength(1);
   expect(await starts()).toBe(1);
 });

@@ -15,11 +15,11 @@ import { createEffect, createRoot, on } from "solid-js";
 import { render } from "solid-js/web";
 import { createApp, type Storage } from "./app.ts";
 import { messages } from "./i18n.ts";
-import type { Spawn } from "./jade.ts";
 import type { PanelHost, TermHandle } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { autoHideScrollbars } from "./scrollbars.ts";
 import { type ClientPluginDescriptor, loadClientPlugins } from "./slots.ts";
+import { sockets } from "./socket.ts";
 import { base64, type Files } from "./ui/Composer.tsx";
 import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
 import { WindowControls } from "./ui/Window.tsx";
@@ -66,58 +66,16 @@ async function api<T = unknown>(method: string, params: Record<string, unknown> 
   return body.result as T;
 }
 
-/** 一根管道：/ws?cwd=…，那边在这个文件夹里起 jade --desktop，一条消息一行 */
-/** 关工作区时等 jade 退出的上限：比服务端的 STOP_MS + KILL_MS 长一点 */
-const CLOSE_WAIT_MS = 7_000;
+/** 页面看得见时每隔这么久问一次连接还通不通 */
+const PING_EVERY_MS = 30_000;
+/** 问令牌还认不认，最多等这么久 */
+const INFO_MS = 10_000;
 
-const wsSpawn: Spawn = (cwd, on) =>
-  new Promise((resolve) => {
-    const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?cwd=${encodeURIComponent(cwd)}`, wsProtocols());
-    /** 连上之前写的行 */
-    const early: string[] = [];
-    let exited = false;
-    const exit = (code: number | null, stderr: string) => {
-      if (exited) return;
-      exited = true;
-      on.exit(code, stderr);
-    };
-    ws.onopen = () => {
-      for (const line of early.splice(0)) ws.send(line);
-    };
-    ws.onmessage = (e) => {
-      const line = String(e.data);
-      // jade 的行都是 {"jsonrpc"…}；jade --web 自己的只有退出这一条
-      if (line.startsWith('{"$exit"')) {
-        try {
-          const m = JSON.parse(line) as { $exit: number | null; stderr?: string };
-          exit(m.$exit ?? null, m.stderr ?? "");
-        } catch {
-          exit(null, line);
-        }
-        return;
-      }
-      on.line(line);
-    };
-    ws.onclose = () => exit(null, net().lost);
-    resolve({
-      write(line) {
-        if (ws.readyState === WebSocket.OPEN) ws.send(line);
-        else if (ws.readyState === WebSocket.CONNECTING) early.push(line);
-      },
-      close: (restart) => {
-        early.length = 0;
-        if (ws.readyState !== WebSocket.OPEN) {
-          ws.close();
-          return;
-        }
-        // 告诉 jade --web 不用了，等它说退出（$exit）再算关了；别的设备还在用时 jade 留着，只是这一页走了（hub.ts）。
-        // 要换一个 jade 时（restart）它真的结束。卡住时过一会儿直接断开
-        ws.send(restart ? '{"$close":"restart"}' : '{"$close":true}');
-        const fallback = setTimeout(() => ws.close(), CLOSE_WAIT_MS);
-        ws.addEventListener("close", () => clearTimeout(fallback));
-      },
-    });
-  });
+/** 一根管道：/ws?cwd=…，那边在这个文件夹里起 jade --desktop，一条消息一行 */
+const { spawn: wsSpawn, probe } = sockets({
+  open: (cwd) => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?cwd=${encodeURIComponent(cwd)}`, wsProtocols()),
+  lost: () => net().lost,
+});
 
 type TermMsg =
   | { type: "ready"; id?: string; reattached?: boolean }
@@ -390,6 +348,11 @@ if (holdable) {
 
 const client = inShell ? { name: "jade-desktop", version: shellVersion ?? info.version ?? "0" } : { name: "jade-web", version: info.version ?? "0" };
 const app = createApp(wsSpawn, {
+  // jade --web 重启过：令牌变了，再试也连不上
+  refused: async () => {
+    const res = await fetch("/api/info", { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: "{}", signal: AbortSignal.timeout(INFO_MS) });
+    return res.status === 401 ? m().unauthorized : undefined;
+  },
   storage,
   client,
   openFile: (cwd: string, path: string) => api<void>("openFile", { cwd, path }),
@@ -513,4 +476,16 @@ if (info.home) {
 } else {
   hideSplash();
 }
+// 回到前台、网络回来：正在重连的马上再试，看上去还开着的问一下通不通
+const check = () => {
+  if (document.visibilityState !== "visible") return;
+  app.wake();
+  probe();
+};
+document.addEventListener("visibilitychange", check);
+window.addEventListener("online", check);
+window.addEventListener("pageshow", check);
+setInterval(() => {
+  if (document.visibilityState === "visible") probe();
+}, PING_EVERY_MS);
 window.addEventListener("beforeunload", () => app.shutdown());

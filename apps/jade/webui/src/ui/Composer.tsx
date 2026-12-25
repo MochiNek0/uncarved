@@ -116,7 +116,9 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   };
   /** 换成 key 的草稿（没有就是空的） */
   const load = (key: string) => {
-    const d = drafts.get(key);
+    const was = props.s?.was;
+    const d = drafts.get(key) ?? (was === undefined ? undefined : drafts.get(was));
+    if (was !== undefined) drafts.delete(was);
     // 两边都是空的：什么都不用做（也不用告诉 jade）
     if (!d && !text() && !images().length) return;
     set(d?.text ?? "");

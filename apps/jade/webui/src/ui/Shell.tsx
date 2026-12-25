@@ -54,6 +54,8 @@ const m = messages(
     working: "Working",
     notRunningIn: (folder: string) => `jade is not running in ${folder}`,
     tryAgain: "Try again",
+    lost: "Disconnected from jade. Reconnecting…",
+    retryNow: "Retry now",
     ask: (folder: string) => `What should jade do in ${folder}?`,
     starting: "Starting jade…",
     overview: "Overview",
@@ -97,6 +99,8 @@ const m = messages(
     working: "运行中",
     notRunningIn: (folder) => `jade 没有在 ${folder} 中运行`,
     tryAgain: "重试",
+    lost: "和 jade 的连接断了，正在重连……",
+    retryNow: "马上重试",
     ask: (folder) => `要 jade 在 ${folder} 里做什么？`,
     starting: "正在启动 jade…",
     overview: "概览",
@@ -390,6 +394,7 @@ export function Shell(props: { app: App; host: Host }) {
                 );
               }}
             </Show>
+            <Lost app={a} />
             <StatusBar app={a} />
           </main>
           {/* 右栏：改动、工作区文件、终端的 tab。首次打开或已有 tab 时才挂载，之后一直挂着，藏起来时 tab 都还在，终端不断 */}
@@ -617,6 +622,20 @@ function Header(props: { app: App; s: SessionState; side: Side; changes: Side })
         }}
       </Show>
     </header>
+  );
+}
+
+/** 和 jade --web 的连接断了：说一声，正在自己重连 */
+function Lost(props: { app: App }) {
+  const ws = () => props.app.currentWs();
+  return (
+    <Show when={ws() && props.app.state.workspaces[ws()!]?.lost}>
+      <div class="lost" role="status">
+        <I.busy spin size={13} />
+        <span>{m().lost}</span>
+        <button onClick={() => props.app.retry(ws()!)}>{m().retryNow}</button>
+      </div>
+    </Show>
   );
 }
 

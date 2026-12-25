@@ -286,7 +286,7 @@ export function createWebContext(app: App, plugin: string, ws?: string, session?
           if (cur) void app.state.sessions[cur]?.loading;
           const sws = ws ?? app.settingsWs();
           // 工作区断开、重启、重连也通知
-          if (sws) void app.state.workspaces[sws]?.process;
+          if (sws) void [app.state.workspaces[sws]?.process, app.state.workspaces[sws]?.lost];
           slots.version();
           if (first) {
             first = false;

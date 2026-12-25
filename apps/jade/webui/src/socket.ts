@@ -1,0 +1,99 @@
+// 经 WebSocket 连到 jade --web 的 jade（plugins/webui/hub.ts）：连接断了和 jade 退出分开报（docs/design/remote.md 3.2）
+
+import type { Spawn } from "./jade.ts";
+
+/** 断开这么久以后还没有 $exit 就不等了：jade --web 关掉 jade 最多花 5 s */
+const CLOSE_WAIT_MS = 7_000;
+/** 连接这么久还没建立就当连不上（没网时浏览器自己要等很久） */
+const CONNECT_MS = 10_000;
+/** 问连接还通不通，这么久没有任何回音就当断了 */
+const PONG_MS = 5_000;
+
+export interface SocketOptions {
+  open(cwd: string): WebSocket;
+  /** 连接断了时给人看的原因 */
+  lost(): string;
+  connectMs?: number;
+  pongMs?: number;
+}
+
+/** probe：问一遍开着的连接还通不通。手机从后台回来、换了网络时，断了的连接看上去还开着 */
+export function sockets(o: SocketOptions): { spawn: Spawn; probe: () => void } {
+  const probes = new Set<() => void>();
+  const spawn: Spawn = async (cwd, on) => {
+    const ws = o.open(cwd);
+    /** 连上之前写的行 */
+    const early: string[] = [];
+    let exited = false;
+    let pong: ReturnType<typeof setTimeout> | undefined;
+    const exit = (code: number | null, stderr: string, lost = false) => {
+      if (exited) return;
+      exited = true;
+      clearTimeout(slow);
+      clearTimeout(pong);
+      probes.delete(probe);
+      on.exit(code, stderr, lost);
+    };
+    // 断了的连接 close() 之后很久才有 onclose：不等它
+    const cut = () => {
+      exit(null, o.lost(), true);
+      ws.close();
+    };
+    const slow = setTimeout(cut, o.connectMs ?? CONNECT_MS);
+    const probe = () => {
+      if (pong || ws.readyState !== WebSocket.OPEN) return;
+      ws.send('{"$ping":true}');
+      pong = setTimeout(cut, o.pongMs ?? PONG_MS);
+    };
+    probes.add(probe);
+    ws.onopen = () => {
+      clearTimeout(slow);
+      for (const line of early.splice(0)) ws.send(line);
+    };
+    ws.onmessage = (e) => {
+      if (exited) return;
+      clearTimeout(pong);
+      pong = undefined;
+      const line = String(e.data);
+      if (line.startsWith('{"$pong"')) return;
+      // jade 的行都是 {"jsonrpc"…}；jade --web 自己的只有 $pong 和退出
+      if (line.startsWith('{"$exit"')) {
+        try {
+          const m = JSON.parse(line) as { $exit: number | null; stderr?: string; restart?: boolean };
+          // 别的页面重启了它：当断线，连到新的
+          if (m.restart) exit(null, o.lost(), true);
+          else exit(m.$exit ?? null, m.stderr ?? "");
+        } catch {
+          exit(null, line);
+        }
+        return;
+      }
+      on.line(line);
+    };
+    ws.onclose = () => exit(null, o.lost(), true);
+    return {
+      write(line) {
+        if (ws.readyState === WebSocket.OPEN) ws.send(line);
+        else if (ws.readyState === WebSocket.CONNECTING) early.push(line);
+      },
+      close: (restart) => {
+        early.length = 0;
+        if (ws.readyState !== WebSocket.OPEN) {
+          ws.close();
+          return;
+        }
+        // 告诉 jade --web 不用了，等它说退出（$exit）再算关了；别的设备还在用时 jade 留着，只是这一页走了（hub.ts）。
+        // 要换一个 jade 时（restart）它真的结束。卡住时过一会儿直接断开
+        ws.send(restart ? '{"$close":"restart"}' : '{"$close":true}');
+        const fallback = setTimeout(() => ws.close(), CLOSE_WAIT_MS);
+        ws.addEventListener("close", () => clearTimeout(fallback));
+      },
+    };
+  };
+  return {
+    spawn,
+    probe: () => {
+      for (const p of [...probes]) p();
+    },
+  };
+}

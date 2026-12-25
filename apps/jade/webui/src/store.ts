@@ -36,6 +36,8 @@ export interface SessionState {
   attention: boolean;
   /** jade 要改输入框（draft/set、draft/insert）：每次改 version 加一，输入框据此照着改 */
   draft: { text: string; version: number; insert?: boolean };
+  /** 重连后代替了哪个还没说过话的会话：输入框把它的草稿接过来 */
+  was?: string;
   hint?: string;
   /** 展开过的项：item/details 取来的完整内容 */
   details: Record<string, { details?: Text; card?: CardBlock[] }>;
@@ -104,6 +106,8 @@ export interface WorkspaceState {
   cwd: string;
   process: "stopped" | "starting" | "ready" | "failed";
   info?: InitializeResult;
+  /** 和 jade --web 的连接断了，正在重连（app.ts 的 recover）：会话和草稿都留着 */
+  lost?: boolean;
   /** 起不来、退出了：给用户看的原因 */
   failure?: string;
   /** 会话索引里这个目录的会话，最近的在前 */
@@ -256,6 +260,40 @@ export function putPage(s: SessionState, items: Item[], more: boolean, older: bo
   for (const item of items) putItem(s, item);
   // 往上翻的一页决定还有没有更早的；打开时的第一页也是（窗口自己加的说明行不算）
   if (older || s.items.filter((i) => !isNote(i)).length === items.filter((i) => !isNote(i)).length) s.more = more;
+}
+
+/** 重连之前：只经通知来的状态清掉，接上时 jade --web 会补发现在的（hub.ts）；断着的时候变没了的不会有通知 */
+export function resetLive(s: SessionState): void {
+  s.delta = undefined;
+  s.busy = undefined;
+  s.busySince = undefined;
+  s.commandProgress = undefined;
+  s.queued = [];
+  s.progress = {};
+  s.status = {};
+  s.panels = {};
+  s.attention = false;
+}
+
+/**
+ * 重连后最近的一页：断着的时候错过了更新，这一页盖住的范围以它为准（窗口里的输出和说明行不在日志里，留着；
+ * 比这一页还新的是刚到的通知，也留着）。和已有的接不上（错过的比一页还多）时更早的不要了，往上翻再取，免得中间缺一段
+ */
+export function refreshPage(s: SessionState, items: Item[], more: boolean): void {
+  const real = items.filter((i) => !isNote(i));
+  if (!real.length) return putPage(s, items, more, false);
+  const ids = new Set(items.map((i) => i.id));
+  const first = Math.min(...real.map(position));
+  const last = Math.max(...real.map(position));
+  const joined = s.items.some((i) => !isNote(i) && ids.has(i.id));
+  s.items = s.items.filter((i) => {
+    if (ids.has(i.id)) return false;
+    const p = position(i);
+    if (p > last) return true;
+    return p < first ? joined : i.kind === "print";
+  });
+  if (!joined) s.more = more;
+  for (const item of items) putItem(s, item);
 }
 
 /** 落一条和会话有关的通知；不认识的忽略（desktop.md 3：双方都要忽略不认识的通知） */

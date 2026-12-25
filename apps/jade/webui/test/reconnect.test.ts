@@ -1,0 +1,258 @@
+// 和 jade --web 的连接断了以后（docs/design/remote.md 3.2）：真的 jade --web、真的 jade，窗口的状态（app.ts）经 socket.ts 连上去
+
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileApi, startWebServer, type WebServer } from "../../plugins/webui/server.ts";
+import { BIN, cleanup, desktop, type Step } from "../../test/desktop-harness.ts";
+import { type AppOptions, createApp } from "../src/app.ts";
+import type { Item } from "../src/protocol.ts";
+import { sockets } from "../src/socket.ts";
+import { emptySession, isNote, keyOf, putPage, refreshPage } from "../src/store.ts";
+
+const HOME = process.env.JADE_HOME;
+let tmp: string[] = [];
+let servers: WebServer[] = [];
+let apps: ReturnType<typeof createApp>[] = [];
+afterEach(async () => {
+  for (const a of apps) a.shutdown();
+  apps = [];
+  for (const s of servers) await s.close();
+  servers = [];
+  if (HOME === undefined) delete process.env.JADE_HOME;
+  else process.env.JADE_HOME = HOME;
+  for (const d of tmp) await rm(d, { recursive: true, force: true });
+  tmp = [];
+  await cleanup();
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until(check: () => unknown, what: string, ms = 10_000) {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await sleep(20);
+  }
+}
+
+async function web(script: Step[], idleMs?: number) {
+  const d = await desktop(script);
+  d.end();
+  await d.exited;
+  process.env.JADE_HOME = d.home;
+  const ui = await mkdtemp(path.join(os.tmpdir(), "jade-reconnect-"));
+  tmp.push(ui);
+  await writeFile(path.join(ui, "web.html"), "<!doctype html>");
+  const server = await startWebServer({ ui, port: 0, api: fileApi, jade: { command: process.execPath, args: [BIN] }, ...(idleMs !== undefined ? { idleMs } : {}) });
+  servers.push(server);
+  const token = new URL(server.url).searchParams.get("token")!;
+  const ws = keyOf(d.cwd);
+  /** 一个页面。online = false 时连不上；drop 断掉开着的连接；mute 是一条连接：发出去的都丢了，看上去还开着 */
+  const page = (options: AppOptions = {}) => {
+    const net = { online: true, tries: 0, mute: undefined as WebSocket | undefined, sent: [] as string[], open: [] as WebSocket[] };
+    const { spawn, probe } = sockets({
+      lost: () => "lost",
+      pongMs: 200,
+      open(cwd) {
+        net.tries++;
+        const base = `127.0.0.1:${net.online ? server.port : 1}`;
+        // 浏览器自己带 Origin；Bun 的要给
+        const Socket = WebSocket as unknown as new (url: string, o: object) => WebSocket;
+        const s = new Socket(`ws://${base}/ws?cwd=${encodeURIComponent(cwd)}`, { protocols: ["jade", `bearer.${token}`], headers: { Origin: `http://${base}` } });
+        const send = s.send.bind(s);
+        s.send = (data: string) => {
+          net.sent.push(data);
+          if (net.mute !== s) send(data);
+        };
+        net.open.push(s);
+        return s;
+      },
+    });
+    const app = createApp(spawn, { client: { name: "test", version: "0" }, retryMs: 50, ...options });
+    apps.push(app);
+    const drop = () => {
+      for (const s of net.open.splice(0)) (s as unknown as { terminate(): void }).terminate();
+    };
+    return { app, net, drop, probe, w: () => app.state.workspaces[ws]!, s: () => app.state.sessions[app.state.current!]! };
+  };
+  return { cwd: d.cwd, ws, page };
+}
+
+const texts = (items: readonly Item[], kind: string) => items.filter((i) => i.kind === kind).length;
+const ids = (items: readonly Item[]) => items.filter((i) => !isNote(i)).map((i) => i.id);
+
+test("a lost connection keeps the session, and what happened meanwhile is there after it reconnects, once each", async () => {
+  const { cwd, ws, page } = await web([{ say: "first" }, { say: "second", delay: 600 }]);
+  const p = page();
+  await p.app.addFolder(cwd);
+  await p.app.submit("one");
+  await until(() => texts(p.s().items, "turn") === 1, "the first turn");
+  const id = p.app.state.current!;
+
+  await p.app.submit("two");
+  await until(() => p.s().busy, "the second turn to run");
+  p.net.online = false;
+  p.drop();
+  await until(() => p.w().lost, "the lost connection");
+  expect(p.app.state.current).toBe(id);
+  expect(p.w().process).toBe("ready");
+  // 断着的时候不能发，说明白；发的字由输入框留着
+  expect(await p.app.submit("three")).toBe(false);
+  expect(p.app.state.toasts.at(-1)!.message).toContain("reconnects by itself");
+  // 第二轮在断线时跑完
+  await sleep(1200);
+  expect(p.net.tries).toBeGreaterThan(2);
+  p.net.online = true;
+  p.app.wake();
+  await until(() => !p.w().lost, "the reconnection");
+  expect(p.app.state.current).toBe(id);
+  await until(() => texts(p.s().items, "turn") === 2 && !p.s().busy, "the turn that ended meanwhile");
+  expect(p.s().delta).toBeUndefined();
+  const now = ids(p.s().items);
+  expect(new Set(now).size).toBe(now.length);
+
+  // 和重新打开的一样：不缺、不多、顺序对
+  const other = page();
+  await other.app.addFolder(cwd);
+  await other.app.openSession(ws, id);
+  expect(now).toEqual(ids(other.s().items));
+}, 30_000);
+
+test("a question is asked again after reconnecting, and its answer counts", async () => {
+  const { cwd, page } = await web([{ tool: { name: "ask_user", input: { questions: [{ question: "Which one?", options: [{ label: "red" }, { label: "blue" }] }] } } }, { say: "done" }]);
+  const p = page();
+  await p.app.addFolder(cwd);
+  await p.app.submit("go");
+  await until(() => p.app.state.dialogs.length === 1, "the question");
+  p.drop();
+  await until(() => p.app.state.dialogs.length === 0, "the question to close");
+  await until(() => p.app.state.dialogs.length === 1 && !p.w().lost, "the question again");
+  p.app.answer(p.app.state.dialogs[0]!.key, ["blue"]);
+  await until(() => texts(p.s().items, "turn") === 1, "the end of the turn");
+  expect(JSON.stringify(p.s().items)).toContain("blue");
+}, 30_000);
+
+test("a message whose reply was lost is sent again with the same id, and jade runs it once", async () => {
+  const { cwd, page } = await web([{ say: "first" }, { say: "second" }, { say: "third" }]);
+  const p = page();
+  await p.app.addFolder(cwd);
+  await p.app.submit("one");
+  await until(() => texts(p.s().items, "turn") === 1, "the first turn");
+  // jade 收到了，回复没到
+  p.net.open[0]!.onmessage = null;
+  const sending = p.app.submit("two");
+  await sleep(500);
+  p.drop();
+  expect(await sending).toBe(true);
+  const submits = p.net.sent.filter((l) => l.includes('"session/submit"') && l.includes('"two"')).map((l) => JSON.parse(l).params.requestId);
+  expect(submits).toHaveLength(2);
+  expect(new Set(submits).size).toBe(1);
+  await until(() => texts(p.s().items, "turn") === 2, "the second turn");
+  await sleep(300);
+  expect(texts(p.s().items, "user")).toBe(2);
+
+  // 没到 jade 的（连接已经断了、看上去还开着）：重连后送到，也只有一次
+  p.net.mute = p.net.open.at(-1);
+  const next = p.app.submit("three");
+  await sleep(100);
+  p.probe();
+  await until(() => p.net.open.length > 1, "the probe to notice");
+  expect(await next).toBe(true);
+  await until(() => texts(p.s().items, "turn") === 3, "the third turn");
+  expect(texts(p.s().items, "user")).toBe(3);
+}, 30_000);
+
+test("restarting the workspace on one page: the other one reconnects to the new jade by itself", async () => {
+  const { cwd, ws, page } = await web([{ say: "first" }, { say: "second" }]);
+  const a = page();
+  await a.app.addFolder(cwd);
+  await a.app.submit("one");
+  await until(() => texts(a.s().items, "turn") === 1, "the first turn");
+  const id = a.app.state.current!;
+  const b = page();
+  await b.app.addFolder(cwd);
+  await b.app.openSession(ws, id);
+  const hub = b.w().info!.hub;
+  expect(hub).toBeString();
+  expect(await a.app.restartWorkspace(ws)).toBe(true);
+  await until(() => b.w().info!.hub !== hub && !b.w().lost, "the other page to reconnect");
+  expect(b.app.state.current).toBe(id);
+  expect(texts(b.s().items, "turn")).toBe(1);
+  await b.app.submit("two");
+  await until(() => texts(a.s().items, "turn") === 2, "the turn on the first page");
+}, 30_000);
+
+test("an empty session that ended meanwhile is replaced by a new one that takes over its draft", async () => {
+  const { cwd, ws, page } = await web([{ say: "first" }], 200);
+  const p = page();
+  await p.app.addFolder(cwd);
+  await p.app.newSession(ws);
+  const id = p.app.state.current!;
+  const hub = p.w().info!.hub;
+  p.net.online = false;
+  p.drop();
+  // jade 没事做，结束了
+  await sleep(1500);
+  p.net.online = true;
+  p.app.wake();
+  await until(() => p.w().lost === undefined, "the reconnection");
+  expect(p.w().info!.hub).not.toBe(hub);
+  const now = p.s();
+  expect(now).toBeDefined();
+  if (now.id !== id) expect(now.was).toBe(id);
+  expect(await p.app.submit("one")).toBe(true);
+  await until(() => texts(p.s().items, "turn") === 1, "the turn");
+}, 30_000);
+
+test("when the token is no longer valid it stops trying and says why; leaving a folder stops it too", async () => {
+  const { cwd, ws, page } = await web([]);
+  const p = page({ refused: async () => "open the new address" });
+  await p.app.addFolder(cwd);
+  p.net.online = false;
+  p.drop();
+  await until(() => p.w().process === "failed", "it to give up");
+  expect(p.w()).toMatchObject({ failure: "open the new address" });
+  expect(p.w().lost).toBeUndefined();
+
+  const q = page();
+  await q.app.addFolder(cwd);
+  q.net.online = false;
+  q.drop();
+  await until(() => q.w().lost, "the lost connection");
+  q.app.shutdown();
+  await sleep(100);
+  const { tries } = q.net;
+  await sleep(500);
+  expect(q.net.tries).toBe(tries);
+  expect(q.app.state.workspaces[ws]?.lost).toBeUndefined();
+}, 30_000);
+
+test("asking to retry while an attempt is under way: the next one follows at once", async () => {
+  const { cwd, page } = await web([]);
+  const p = page({ retryMs: 20_000 });
+  await p.app.addFolder(cwd);
+  const { tries } = p.net;
+  p.net.online = false;
+  p.drop();
+  await until(() => p.net.tries === tries + 1, "the first attempt");
+  p.net.online = true;
+  p.app.wake();
+  await until(() => !p.w().lost, "the reconnection", 8_000);
+}, 30_000);
+
+test("the latest page after reconnecting: it wins where it overlaps, and a gap is not hidden", () => {
+  const say = (seq: number, text = `${seq}`) => ({ id: `a${seq}`, kind: "assistant", seq, text }) as unknown as Item;
+  const s = emptySession("s", "w");
+  putPage(s, [say(1), say(2), say(3)], false, false);
+  // 3 改了，4 是新的；5 是取这一页时刚到的
+  putPage(s, [say(5)], false, false);
+  refreshPage(s, [say(2), say(3, "new"), say(4)], true);
+  expect(ids(s.items)).toEqual(["a1", "a2", "a3", "a4", "a5"]);
+  expect(s.items[2]).toMatchObject({ text: "new" });
+  expect(s.more).toBe(false);
+  // 接不上：更早的不留，往上翻再取
+  refreshPage(s, [say(80), say(81)], true);
+  expect(ids(s.items)).toEqual(["a80", "a81"]);
+  expect(s.more).toBe(true);
+});
