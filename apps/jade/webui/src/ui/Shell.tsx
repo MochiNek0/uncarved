@@ -76,6 +76,7 @@ const m = messages(
     newInFolder: "New session in this folder",
     deleteFolder: "Delete this folder's sessions and remove it from the list",
     deleteSession: "Delete this session",
+    deleting: "Deleting…",
     sessionActions: "More actions",
     rename: "Rename",
     copyIdShort: "Copy session ID",
@@ -124,6 +125,7 @@ const m = messages(
     newInFolder: "在这个文件夹里新建会话",
     deleteFolder: "删除这个文件夹的会话，并把它从列表中移除",
     deleteSession: "删除这个会话",
+    deleting: "正在删除",
     sessionActions: "更多操作",
     rename: "重命名",
     copyIdShort: "复制会话 ID",
@@ -904,6 +906,16 @@ function RenameInput(props: { initial: string; placeholder: string; onDone: (val
   );
 }
 
+/** 侧栏一行的右边：点了删除、jade 还没删完 */
+function Deleting() {
+  return (
+    <span class="deleting t-dim" role="status">
+      <I.busy spin size={13} />
+      {m().deleting}
+    </span>
+  );
+}
+
 function Workspace(props: { app: App; ws: string }) {
   const st = props.app.state;
   const w = () => st.workspaces[props.ws]!;
@@ -961,6 +973,7 @@ function Workspace(props: { app: App; ws: string }) {
             <I.error size={13} />
           </span>
         </Show>
+        <Show when={!st.removing[props.ws]} fallback={<Deleting />}>
         <button
           class="icon-button"
           title={m().newInFolder}
@@ -981,6 +994,7 @@ function Workspace(props: { app: App; ws: string }) {
         >
           <I.remove />
         </button>
+        </Show>
       </div>
       <Show when={open()}>
         <div class="sessions">
@@ -990,8 +1004,10 @@ function Workspace(props: { app: App; ws: string }) {
               /** 这一行拿掉的那一刻还可能被读一次：用最后一次的 */
               const r = createMemo<Row>((was) => byId().get(id) ?? was!);
               const s = () => st.sessions[id];
+              /** 点了删除、jade 还没删完：这一行变淡，不能点 */
+              const removing = () => !!st.removing[id];
               /** 开着时在哪一步：自己开的看自己的，别的设备开的看 jade --web 报告的 */
-              const phase = () => (s() ? phaseOf(s()!) : st.live[id]?.phase);
+              const phase = () => (removing() ? undefined : s() ? phaseOf(s()!) : st.live[id]?.phase);
               const title = () => s()?.title ?? r().title;
               // 改名：标题换成输入框，回车或点到别处保存，Esc 取消；用户起过名字时框里是它，否则空着（占位文字是现在的标题）
               const [editing, setEditing] = createSignal(false);
@@ -1005,13 +1021,13 @@ function Workspace(props: { app: App; ws: string }) {
                 });
               return (
                 <div
-                  class={`session ${viewing() === id ? "current" : ""} ${phase() ? `open ${phase()}` : ""} ${editing() ? "editing" : ""}`}
+                  class={`session ${viewing() === id ? "current" : ""} ${phase() ? `open ${phase()}` : ""} ${editing() ? "editing" : ""} ${removing() ? "removing" : ""}`}
                   title={editing() ? undefined : phase() ? phaseTitle(phase()!) : undefined}
                   onClick={() => {
-                    if (!editing()) void props.app.openSession(props.ws, id);
+                    if (!editing() && !removing()) void props.app.openSession(props.ws, id);
                   }}
                 >
-                  <Show when={editing()} fallback={<span class="session-title" onDblClick={(e) => (e.stopPropagation(), rename())}>{title()}</span>}>
+                  <Show when={editing()} fallback={<span class="session-title" onDblClick={(e) => (e.stopPropagation(), !removing() && rename())}>{title()}</span>}>
                     <RenameInput
                       initial={r().titledBy === "user" ? title() : ""}
                       placeholder={title()}
@@ -1021,7 +1037,10 @@ function Workspace(props: { app: App; ws: string }) {
                       }}
                     />
                   </Show>
-                  <Show when={!editing()}>
+                  <Show when={removing()}>
+                    <Deleting />
+                  </Show>
+                  <Show when={!editing() && !removing()}>
                   <Show when={phase() !== "attention" && phase() !== "busy"}>
                     <span class="when t-dim">{ago(r().at)}</span>
                   </Show>

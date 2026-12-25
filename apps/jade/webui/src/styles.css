@@ -437,6 +437,24 @@ code {
   background: var(--accent-soft);
   color: var(--fg);
 }
+/* 正在删除：标题变淡，右边转圈，不能点 */
+.session.removing {
+  cursor: default;
+}
+.session.removing:hover {
+  background: none;
+}
+.session.removing .session-title {
+  color: var(--fg-dim);
+}
+.deleting {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-xs);
+  font-weight: 400;
+}
 .session-title {
   flex: 1;
   overflow: hidden;

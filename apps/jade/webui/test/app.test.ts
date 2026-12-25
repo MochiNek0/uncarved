@@ -384,7 +384,11 @@ test("deleting a session or a folder asks first, closes what is open and removes
   const deleting = app.deleteSession(ws, second);
   await until(() => app.state.dialogs.length, "the question");
   app.answer(app.state.dialogs[0]!.key, "delete");
+  // 点了就记上（侧栏写着"正在删除"），这一行留到 jade 删完；删完后记号去掉
+  for (let i = 0; i < 20 && !app.state.removing[second]; i++) await Promise.resolve();
+  expect(app.state.removing).toEqual({ [second]: true });
   await deleting;
+  expect(app.state.removing).toEqual({});
   expect(app.state.sessions[second]).toBeUndefined();
   await expect(readFile(log(second), "utf8")).rejects.toThrow();
   expect(w().sessions.map((x) => x.id)).toEqual([first]);

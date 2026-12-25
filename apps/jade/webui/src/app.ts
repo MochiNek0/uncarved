@@ -985,11 +985,32 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     return c;
   }
 
+  /** 做 fn 的时候侧栏里这些（会话、文件夹）写着"正在删除"：jade 删之前要看一遍全部日志，日志多时要等一会儿 */
+  async function whileRemoving(keys: string[], fn: () => Promise<void>) {
+    update((a) => {
+      for (const k of keys) a.removing[k] = true;
+    });
+    try {
+      await fn();
+    } finally {
+      update((a) => {
+        for (const k of keys) delete a.removing[k];
+      });
+    }
+  }
+
   /** 删掉这些会话：窗口里开着的先关掉，再让 jade 删日志。别的 jade 开着的删不了，说一声 */
-  async function removeSessions(ws: string, ids: string[]) {
+  const removeSessions = (ws: string, ids: string[]) => whileRemoving(ids, () => deleteLogs(ws, ids));
+
+  async function deleteLogs(ws: string, ids: string[]) {
     for (const id of ids) if (state.sessions[id]) await closeSession(id);
     try {
-      const { kept } = await (await remover(ws)).request<{ deleted: string[]; kept: string[] }>("session/delete", { sessions: ids });
+      const { deleted, kept } = await (await remover(ws)).request<{ deleted: string[]; kept: string[] }>("session/delete", { sessions: ids });
+      // 下面重取列表失败时，删了的也不再列出来
+      const gone = new Set(deleted);
+      update((a) => {
+        for (const w of Object.values(a.workspaces)) if (w.sessions.some((x) => gone.has(x.id))) w.sessions = w.sessions.filter((x) => !gone.has(x.id));
+      });
       if (kept.length === 1) toast(m().keptOne, "warning");
       else if (kept.length > 1) toast(m().keptMany(kept.length), "warning");
     } catch (e) {
@@ -1019,15 +1040,17 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     for (const s of Object.values(state.sessions)) if (s.ws === ws && !s.watch && !ids.includes(s.id)) ids.push(s.id);
     const detail = ids.length ? m().deleteFolderSessions(ids.length) : m().deleteFolderEmpty;
     if (!(await confirmDelete(ws, m().deleteFolder, w.cwd, detail))) return;
-    if (ids.length) await removeSessions(ws, ids);
-    if (w.pinned) await removeFolder(ws);
-    else {
-      stop(ws);
-      update((a) => {
-        if (a.workspaces[ws]?.sessions.length === 0) delete a.workspaces[ws];
-        if (a.selected === ws) a.selected = undefined;
-      });
-    }
+    await whileRemoving([ws], async () => {
+      if (ids.length) await removeSessions(ws, ids);
+      if (w.pinned) await removeFolder(ws);
+      else {
+        stop(ws);
+        update((a) => {
+          if (a.workspaces[ws]?.sessions.length === 0) delete a.workspaces[ws];
+          if (a.selected === ws) a.selected = undefined;
+        });
+      }
+    });
   }
 
   /** 选中一个工作区（没有会话开着时显示它的空白页） */
