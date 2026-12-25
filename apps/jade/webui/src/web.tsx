@@ -16,6 +16,8 @@ import { render } from "solid-js/web";
 import { createApp, type Storage } from "./app.ts";
 import { installClipboard } from "./clipboard.ts";
 import { messages } from "./i18n.ts";
+import { pickFiles } from "./images.ts";
+import type { SendFile } from "./uploads.ts";
 import type { PanelHost, TermHandle } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { autoHideScrollbars } from "./scrollbars.ts";
@@ -70,6 +72,28 @@ async function api<T = unknown>(method: string, params: Record<string, unknown> 
   if (body.error !== undefined) throw new Error(body.error);
   return body.result as T;
 }
+
+/** 传一个文件给这台电脑。用 XMLHttpRequest：fetch 说不出传了多少 */
+const upload: SendFile = (file, sent, signal) =>
+  new Promise((done, fail) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", `/api/upload?name=${encodeURIComponent(file.name)}`);
+    for (const [k, v] of Object.entries({ "Content-Type": "application/octet-stream", ...authHeaders() })) x.setRequestHeader(k, v as string);
+    x.upload.onprogress = (e) => e.lengthComputable && sent(e.loaded / e.total);
+    x.onerror = () => fail(new Error(net().lost));
+    x.onload = () => {
+      try {
+        if (x.status !== 200) throw new Error(x.responseText || String(x.status));
+        const body = JSON.parse(x.responseText) as { result?: { path: string }; error?: string };
+        if (!body.result) throw new Error(body.error);
+        done(body.result);
+      } catch (e) {
+        fail(e);
+      }
+    };
+    signal.addEventListener("abort", () => x.abort());
+    x.send(file);
+  });
 
 /** 页面看得见时每隔这么久问一次连接还通不通 */
 const PING_EVERY_MS = 30_000;
@@ -340,8 +364,9 @@ if (inShell) {
 const storage: Storage = {
   folders: () => folders,
   setFolders(next) {
+    const was = folders;
     folders = next;
-    void api("setFolders", { folders: next }).catch(() => {});
+    void api("setFolders", { folders: next, was }).catch(() => {});
   },
 };
 
@@ -417,7 +442,7 @@ async function readImage(path: string) {
 }
 
 const shellFiles: Files = {
-  async pickImages() {
+  async pick() {
     const picked = await open({ multiple: true, title: m().attachImages, filters: [{ name: m().images, extensions: Object.keys(MEDIA) }] });
     return Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
   },
@@ -491,6 +516,7 @@ const host: Host = inShell
       pickFolder: () => new Promise((done) => setPicking({ done })),
       ...(isRemote ? {} : { openFile: (cwd: string, path: string) => api<void>("openFile", { cwd, path }), remote }),
       panel,
+      files: { pick: pickFiles, upload },
       openUrl: openInBrowser,
       openLink: openInBrowser,
       windowControls: false,

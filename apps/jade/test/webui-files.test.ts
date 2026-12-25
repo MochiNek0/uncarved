@@ -133,6 +133,8 @@ describe("server hardening", () => {
     const got = await new Promise<string[]>((resolve, reject) => {
       const lines: string[] = [];
       ws.on("message", (raw) => {
+        // jade --web 自己发的，不是从管道来的
+        if (String(raw).includes('"sessions/open"')) return;
         lines.push(String(raw));
         if (lines.length === 2) resolve(lines);
       });

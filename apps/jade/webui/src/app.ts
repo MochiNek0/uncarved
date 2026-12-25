@@ -12,7 +12,7 @@ import { type AskParams, type CardBlock, type FileChange, type InitializeResult,
 import { linkPath, panel } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { slots } from "./slots.ts";
-import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, isNote, keyOf, putPage, refreshPage, resetLive, type SettingsPage, type Toast } from "./store.ts";
+import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, isNote, keyOf, putPage, refreshPage, resetLive, type SettingsPage, type Toast, type Phase } from "./store.ts";
 
 const m = messages(
   {
@@ -317,6 +317,15 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       // 会话进了索引、改了名、模型起了名（索引是全局的，哪个 jade 发的都一样）：侧栏重新取
       if (method === "sessions/changed") {
         soonRefresh();
+        return undefined;
+      }
+      // 各台设备上开着的会话（jade --web 自己发的，plugins/webui/server.ts）
+      if (method === "sessions/open") {
+        const { sessions } = params as { sessions: { session: string; cwd: string; phase: Phase; title?: string }[] };
+        batch(() => {
+          for (const x of sessions) if (x.title) ensureWorkspace(x.cwd, false);
+          update((a) => void (a.live = Object.fromEntries(sessions.map((x) => [x.session, { ws: keyOf(x.cwd), phase: x.phase, ...(x.title ? { title: x.title } : {}) }]))));
+        });
         return undefined;
       }
       const sid = (params as { session?: unknown } | undefined)?.session;

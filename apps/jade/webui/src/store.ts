@@ -145,6 +145,9 @@ export interface Review {
   path: string;
 }
 
+/** 开着的会话处在哪一步：侧栏标题左边的点按它上色 */
+export type Phase = "attention" | "busy" | "failed" | "idle";
+
 export interface AppState {
   /** 键是 keyOf(路径) */
   workspaces: Record<string, WorkspaceState>;
@@ -154,6 +157,8 @@ export interface AppState {
   selected?: string;
   /** 打开着的会话（全部工作区的） */
   sessions: Record<string, SessionState>;
+  /** jade --web 报告的全部开着的会话（sessions/open），包括别的设备开的：会话 → 工作区、状态 */
+  live: Record<string, { ws: string; phase: Phase; title?: string }>;
   current?: string;
   dialogs: Dialog[];
   toasts: Toast[];
@@ -188,7 +193,7 @@ export interface SetupState {
 
 export type SettingsPage = "general" | "remote" | "about" | (string & {});
 
-export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, dialogs: [], toasts: [], toasted: {}, jobs: {} });
+export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, live: {}, dialogs: [], toasts: [], toasted: {}, jobs: {} });
 
 /** 工作区的键：同一个目录的不同写法（大小写、斜杠、末尾的分隔符）算一个 */
 export function keyOf(cwd: string): string {
@@ -204,7 +209,8 @@ export const emptyWorkspace = (cwd: string, pinned: boolean): WorkspaceState => 
  */
 export function shownWorkspaces(a: AppState): string[] {
   const recent = (k: string) => a.workspaces[k]?.sessions[0]?.at ?? "";
-  const open = new Set(Object.values(a.sessions).map((s) => s.ws));
+  // 别的设备开着的也算；还没说过话的（没有标题）不算
+  const open = new Set([...Object.values(a.sessions), ...Object.values(a.live).filter((x) => x.title)].map((s) => s.ws));
   const others = Object.keys(a.workspaces)
     .filter((k) => !a.folders.includes(k))
     .filter((k) => a.workspaces[k]!.sessions.length > 0 || open.has(k) || (a.selected === k && k !== a.home))

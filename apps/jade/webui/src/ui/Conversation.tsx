@@ -13,6 +13,7 @@ import type { CardBlock, Item } from "../protocol.ts";
 import { resolveText, slots } from "../slots.ts";
 import { answersOf, doing, type Segment, segments, summary, userMessages } from "../steps.ts";
 import type { SessionState } from "../store.ts";
+import { splitFiles } from "../uploads.ts";
 import { Blocks, Files } from "./Blocks.tsx";
 import { I } from "./icons.tsx";
 import { Pulse } from "./Pulse.tsx";
@@ -454,9 +455,18 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
           <div class="msg user" data-id={i().id}>
             {/* 附件在上、文字气泡在下，都靠右，各自按内容宽：气泡不再被图片撑宽 */}
             <Show when={i().card}>{(card) => <Blocks app={props.app} blocks={card()} onMore={() => props.app.details(props.s.id, i().id)} full={() => props.s.details[i().id]?.card} />}</Show>
-            <Show when={i().text}>
-              <div class="bubble">{i().text}</div>
-            </Show>
+            <For each={splitFiles(i().text).files}>
+              {(f) => (
+                <div class="attached-file" title={f.path}>
+                  <I.file size={18} />
+                  <span class="attached-text">
+                    <span class="attached-name">{f.name}</span>
+                    <span class="attached-size">{f.size}</span>
+                  </span>
+                </div>
+              )}
+            </For>
+            <Show when={splitFiles(i().text).text}>{(t) => <div class="bubble">{t()}</div>}</Show>
             <MessageActions app={props.app} message={{ id: i().id, role: "user", text: i().text }} />
           </div>
         )}

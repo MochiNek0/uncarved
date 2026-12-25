@@ -286,6 +286,10 @@ test("the sidebar lists added folders first, then folders from the index by rece
   a.folders = ["added"];
   a.sessions = { s: emptySession("s", "open") };
   expect(shownWorkspaces(a)).toEqual(["added", "recent", "old", "open"]);
+  // 别的设备开着会话的也列；还没说过话的不算
+  const elsewhere = { ...a, workspaces: { ...a.workspaces, phone: emptyWorkspace("phone", false), blank: emptyWorkspace("blank", false) }, live: { x: { ws: "phone", phase: "idle" as const, title: "t" }, y: { ws: "blank", phase: "idle" as const } } };
+  expect(shownWorkspaces(elsewhere)).toContain("phone");
+  expect(shownWorkspaces(elsewhere)).not.toContain("blank");
   a.selected = "home";
   expect(shownWorkspaces(a)).toContain("home");
 });

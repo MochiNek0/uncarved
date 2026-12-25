@@ -256,3 +256,43 @@ test("the latest page after reconnecting: it wins where it overlaps, and a gap i
   expect(ids(s.items)).toEqual(["a80", "a81"]);
   expect(s.more).toBe(true);
 });
+
+test("a session started in one folder shows up at once on a page that only has another folder open", async () => {
+  const { cwd, page } = await web([{ say: "first" }]);
+  const other = await mkdtemp(path.join(os.tmpdir(), "jade-other-"));
+  tmp.push(other);
+  const phone = page();
+  const pc = page();
+  await pc.app.addFolder(other);
+  await phone.app.addFolder(cwd);
+  expect(pc.app.state.workspaces[keyOf(cwd)]?.sessions ?? []).toEqual([]);
+  await phone.app.submit("from the phone");
+  await until(() => pc.app.state.workspaces[keyOf(cwd)]?.sessions.some((s) => s.title === "from the phone"), "the session on the other page");
+}, 30_000);
+
+test("a session opened, run and closed on one device is marked the same on the other, also from another folder", async () => {
+  const { cwd, page } = await web([{ say: "first" }, { tool: { name: "write_file", input: { path: "a.txt", content: "x" } } }, { say: "done" }]);
+  const other = await mkdtemp(path.join(os.tmpdir(), "jade-other-"));
+  tmp.push(other);
+  const phone = page();
+  await phone.app.addFolder(cwd);
+  await phone.app.submit("hello");
+  const id = phone.app.state.current!;
+  await until(() => texts(phone.s().items, "assistant") === 1 && !phone.s().busy, "the answer");
+
+  // 后来才打开的页面，看的是别的文件夹
+  const pc = page();
+  await pc.app.addFolder(other);
+  const seen = () => pc.app.state.live[id];
+  await until(() => seen()?.phase === "idle", "the open session");
+  expect(seen()!.ws).toBe(keyOf(cwd));
+
+  await phone.app.submit("write it");
+  await until(() => seen()?.phase === "attention", "the question to show on the other device");
+  await phone.app.closeSession(id);
+  await until(() => !seen(), "the closed session");
+
+  // 恢复旧会话：标题跟着来，列表里没有它也列得出来
+  await phone.app.openSession(keyOf(cwd), id);
+  await until(() => seen()?.title === "hello", "the resumed session with its title");
+}, 30_000);

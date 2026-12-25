@@ -153,9 +153,15 @@ export const prefs = createRoot(() => {
 /** 窄窗口（手机、分屏）：侧栏变成盖在上面的抽屉 */
 export const NARROW = "(max-width: 720px)";
 
-export const narrow = createRoot(() => {
-  const mq = globalThis.matchMedia?.(NARROW);
-  const [is, setIs] = createSignal(mq?.matches ?? false);
-  mq?.addEventListener("change", (e) => setIs(e.matches));
-  return is;
-});
+/** 只有触屏（手机、没接键盘鼠标的平板）：没有"指上去"，键盘是屏幕上的 */
+export const TOUCH = "(hover: none) and (pointer: coarse)";
+
+const media = (query: string) =>
+  createRoot(() => {
+    const mq = globalThis.matchMedia?.(query);
+    const [is, setIs] = createSignal(mq?.matches ?? false);
+    mq?.addEventListener("change", (e) => setIs(e.matches));
+    return is;
+  });
+export const narrow = media(NARROW);
+export const touch = media(TOUCH);

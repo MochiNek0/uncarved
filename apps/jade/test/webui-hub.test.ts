@@ -218,11 +218,14 @@ test("a session's notices reach only the pages that have it open; its state is s
   await emit("delta", { kind: "text", text: "hel" });
   await emit("delta", { kind: "text", text: "lo" });
   await b.call("ping");
-  expect(b.got.filter((m) => m.method)).toEqual([]);
+  // 哪些会话开着（sessions/open）每一页都要知道，别的不给
+  const notices = () => b.got.filter((m) => m.method && m.method !== "sessions/open");
+  expect(notices()).toEqual([]);
+  expect(b.got.findLast((m) => m.method === "sessions/open")?.params).toMatchObject({ sessions: [{ session, phase: "idle" }] });
 
   await b.call("session/open", { resume: session });
   await b.call("ping");
-  const caught = b.got.filter((m) => m.method).map((m) => [m.method, m.params]);
+  const caught = notices().map((m) => [m.method, m.params]);
   expect(caught).toEqual([
     ["status", { session, plugin: "p", segment: { text: "one" } }],
     ["job/add", { session, job: 1, title: "build", done: false }],

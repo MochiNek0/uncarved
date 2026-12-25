@@ -84,9 +84,10 @@ export function webState(home: string) {
       const { folders } = await load();
       return Array.isArray(folders) ? folders.filter((f): f is string => typeof f === "string") : [];
     },
-    setFolders: (folders: string[]) =>
+    setFolders: (folders: string[], was?: string[]) =>
       update((data) => {
-        data.folders = folders;
+        const now = Array.isArray(data.folders) ? data.folders.filter((f): f is string => typeof f === "string") : [];
+        data.folders = was ? mergeFolders(now, was, folders) : folders;
       }),
     /** 记过的设置；从来没记过是 null（界面这时把自己 localStorage 里的交上来） */
     async prefs(): Promise<Record<string, unknown> | null> {
@@ -109,6 +110,15 @@ export function webState(home: string) {
         data.prefs = { ...(isRecord(data.prefs) ? data.prefs : {}), ...patch };
       }),
   };
+}
+
+/**
+ * 几台设备都开着时，每一页手里的文件夹列表可能是旧的：只把这一页改了的（was → next）用到现在记着的上，
+ * 别的页面加的、去掉的留着
+ */
+export function mergeFolders(now: readonly string[], was: readonly string[], next: readonly string[]): string[] {
+  const kept = next.filter((f) => !was.includes(f) || now.includes(f));
+  return [...kept, ...now.filter((f) => !was.includes(f) && !next.includes(f))];
 }
 
 /** 起 jade --desktop 用的参数：原进程是 --safe 起的（安全模式）时，子进程也带 --safe，不加载用户层、项目层插件 */
@@ -210,6 +220,7 @@ export default definePlugin({
             port,
             shell,
             previewPort: preview.port,
+            uploads: path.join(ctx.home, "uploads"),
             pageTheme: async () => (await state.prefs())?.theme,
             ...(folder ? { prewarm: folder } : {}),
             plugins,
@@ -236,7 +247,8 @@ export default definePlugin({
               folders: () => state.folders(),
               setFolders: async (p) => {
                 if (!Array.isArray(p.folders) || !p.folders.every((f) => typeof f === "string")) throw new Error("folders must be a list of paths");
-                await state.setFolders(p.folders);
+                const was = Array.isArray(p.was) && p.was.every((f) => typeof f === "string") ? p.was : undefined;
+                await state.setFolders(p.folders, was);
               },
               prefs: () => state.prefs(),
               setPrefs: async (p) => {

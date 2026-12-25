@@ -81,9 +81,14 @@ export function ago(iso: string, now = Date.now()): string {
   return `${Math.floor(s / 86400)}d ago`;
 }
 
-function titleOf(input: UserInput): string | undefined {
+/** 页面在消息末尾写着的、传上来的文件（webui/src/uploads.ts 的 withFiles） */
+const ATTACHED = /^\[Attached file: (.+) \(\d+(?:\.\d+)? [KMG]?B\), saved at .+\]$/gm;
+
+/** 标题是用户写的字；只发了文件时是文件名 */
+export function titleOf(input: UserInput): string | undefined {
   if (input.kind !== "message") return undefined;
-  const text = input.content.flatMap((b) => (b.kind === "text" && b.origin.by === "user" ? [b.text] : [])).join(" ").replace(/\s+/g, " ").trim();
+  const all = input.content.flatMap((b) => (b.kind === "text" && b.origin.by === "user" ? [b.text] : [])).join(" ");
+  const text = (all.replace(ATTACHED, "").trim() || all.replace(ATTACHED, "$1")).replace(/\s+/g, " ").trim();
   if (!text) return undefined;
   return text.length > TITLE_CHARS ? `${text.slice(0, TITLE_CHARS)}…` : text;
 }

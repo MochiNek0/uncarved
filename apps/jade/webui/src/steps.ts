@@ -3,6 +3,7 @@
 
 import { messages } from "./i18n.ts";
 import type { CardBlock, Item, Text } from "./protocol.ts";
+import { splitFiles } from "./uploads.ts";
 
 const m = messages(
   {
@@ -42,7 +43,10 @@ const textOf = (t: Text): string => {
 export function userMessages(items: readonly Item[]): { id: string; text: string }[] {
   const out: { id: string; text: string }[] = [];
   for (const i of items) {
-    if (i.kind === "user" && i.text.trim()) out.push({ id: i.id, text: i.text });
+    if (i.kind === "user" && i.text.trim()) {
+      const { text, files } = splitFiles(i.text);
+      out.push({ id: i.id, text: text || files.map((f) => f.name).join(", ") });
+    }
     else if (i.kind === "event" && i.as === "user") {
       const text = textOf(i.line);
       if (text.trim()) out.push({ id: i.id, text });

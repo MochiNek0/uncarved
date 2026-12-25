@@ -63,6 +63,9 @@ interface SessionState {
   last?: Client;
   busy: boolean;
   waiting: boolean;
+  /** 上一轮出错了 */
+  failed: boolean;
+  title?: string;
   phase?: string;
   attention?: string;
   command?: string;
@@ -95,6 +98,19 @@ export interface HubOptions {
   pingMs?: number;
   /** jade 退出了（在页面收到 $exit 之前叫） */
   onExit: () => void;
+  /** 会话索引变了（sessions/changed）。索引是全局的：别的工作区的页面也要知道，由 server.ts 转给它们（announce） */
+  onIndex?: (line: string) => void;
+  /** 开着的会话、它们的状态可能变了（openSessions）：由 server.ts 合起来告诉全部页面 */
+  onOpen?: () => void;
+}
+
+/** 一个开着的会话，给别的设备的侧栏标上：在跑、在等回答、上一轮失败了、空闲 */
+export interface OpenSession {
+  session: string;
+  cwd: string;
+  phase: "attention" | "busy" | "failed" | "idle";
+  /** 打开时的标题；还没说过话的没有 */
+  title?: string;
 }
 
 const isRecord = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -370,9 +386,10 @@ export class Hub {
       c.opening--;
       let opened: SessionState | undefined;
       if (tail.startsWith('"result"')) {
-        const { title: _title, ...result } = (JSON.parse(`{${tail}`) as { result: Json }).result;
+        const { title, ...result } = (JSON.parse(`{${tail}`) as { result: Json }).result;
         opened = this.#state(String(result.session));
         opened.open = true;
+        if (typeof title === "string") opened.title = title;
         opened.result = result;
         if (!c.gone) opened.viewers.add(c);
       }
@@ -408,6 +425,7 @@ export class Hub {
     clearTimeout(st.timer);
     st.timer = undefined;
     st.closing = true;
+    this.#o.onOpen?.();
     this.#call("session/close", { session: st.id }, (tail) => {
       if (this.#sessions.get(st.id) === st) this.#sessions.delete(st.id);
       done(tail);
@@ -489,6 +507,23 @@ export class Hub {
     done?.(tail);
   }
 
+  openSessions(): OpenSession[] {
+    if (this.stopping) return [];
+    return [...this.#sessions.values()]
+      .filter((st) => st.open && !st.closing)
+      .map((st) => ({
+        session: st.id,
+        cwd: this.#o.cwd,
+        phase: st.waiting ? "attention" : st.busy ? "busy" : st.failed ? "failed" : "idle",
+        ...(st.title ? { title: st.title } : {}),
+      }));
+  }
+
+  /** 给现在连着的全部页面 */
+  announce(line: string): void {
+    this.#sendAll(this.#clients, line);
+  }
+
   /** 和会话无关的：给全部页面，一个都没有时攒着 */
   #global(line: string): void {
     if (this.#clients.size) this.#sendAll(this.#clients, line);
@@ -526,7 +561,8 @@ export class Hub {
         return this.#settle();
       }
       case "sessions/changed":
-        return this.#sendAll(this.#clients, line);
+        this.#o.onIndex?.(line);
+        return this.announce(line);
       case "plugin/event": {
         const key = `${String(p.plugin)}\0${String(p.service)}`;
         for (const c of this.#clients) if (c.subs.has(key)) this.#send(c, line);
@@ -556,9 +592,10 @@ export class Hub {
   /** 标签页里换了会话（/clear、/resume）：看着旧的都改看新的。新会话先到的状态只给了一部分页面，再补一遍 */
   #replaced(old: string, next: Json, line: string): void {
     const prev = this.#sessions.get(old);
-    const { title: _title, ...result } = next;
+    const { title, ...result } = next;
     const st = this.#state(String(result.session));
     st.open = true;
+    if (typeof title === "string") st.title = title;
     st.result = result;
     if (prev) {
       clearTimeout(prev.timer);
@@ -576,7 +613,7 @@ export class Hub {
   #state(id: string): SessionState {
     let st = this.#sessions.get(id);
     if (!st) {
-      st = { id, open: false, closing: false, result: { session: id }, viewers: new Set(), busy: false, waiting: false, status: new Map(), panels: new Map(), progress: new Map(), jobs: new Map() };
+      st = { id, open: false, closing: false, result: { session: id }, viewers: new Set(), busy: false, waiting: false, failed: false, status: new Map(), panels: new Map(), progress: new Map(), jobs: new Map() };
       this.#sessions.set(id, st);
     }
     return st;
@@ -591,6 +628,7 @@ export class Hub {
         st.phase = line;
         st.busy = Boolean(p.busy) || (Array.isArray(p.queued) && p.queued.length > 0);
         if (!p.busy) st.command = undefined;
+        else st.failed = false;
         return;
       }
       case "session/attention": {
@@ -627,6 +665,10 @@ export class Hub {
         const st = this.#sessions.get(session);
         const item = p.item;
         if (!st || !isRecord(item)) return;
+        if (item.kind === "turn") {
+          st.failed = item.reason === "error";
+          this.#o.onOpen?.();
+        }
         if (item.kind === "assistant" || item.kind === "thinking") st.delta = undefined;
         if (item.kind === "tool" && item.state !== "running") st.progress.delete(String(item.toolUseId));
       }
@@ -684,6 +726,7 @@ export class Hub {
 
   /** 状态变了：没人看又没事做的会话、整个没人用的 jade，开始计时；又有人、有事了就不计 */
   #settle(): void {
+    this.#o.onOpen?.();
     if (this.stopping) return;
     for (const st of this.#sessions.values()) {
       if (!st.open || st.closing) continue;

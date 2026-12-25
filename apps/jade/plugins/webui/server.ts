@@ -29,11 +29,14 @@ import { Hub } from "./hub.ts";
 import { type LanChoice, type LanSetting, lanChoices, netOf } from "./lan.ts";
 import { openTerminal, type TerminalHandle } from "./terminal.ts";
 import { WebSocketServer } from "./vendor.ts";
+import { MAX_UPLOAD, saveUpload, UploadTooLarge } from "./uploads.ts";
 
 const gzip = promisify(gzipCb);
 
 /** /api 的请求体最大这么大 */
 const MAX_BODY = 1024 * 1024;
+/** 收完一个请求最多等多久：Node 默认 5 分钟，用慢的网传大文件会断在一半 */
+const REQUEST_MS = 60 * 60_000;
 /** 还没配对的设备能发的请求体最大这么大 */
 const MAX_PAIR_BODY = 4 * 1024;
 /** 只有本机能用的：在电脑上打开程序、另一个端口上的预览、管理设备 */
@@ -133,6 +136,8 @@ export interface WebServerOptions {
     terminal?: boolean;
     lan?: { load(): Promise<LanSetting>; save(v: LanSetting): Promise<void>; /** 测试用 */ choices?: () => Promise<LanChoice[]>; /** 测试用 */ checkMs?: number };
   };
+  /** 页面传上来的文件存在哪（uploads.ts）；没有时不收 */
+  uploads?: string;
   /** 配了远程但配置不对：给设置页看的原因 */
   remoteProblem?: string;
   /** 测试用：替换终端启动实现 */
@@ -545,7 +550,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       }
       if (lan?.address === at.address) return;
       closeLan();
-      const side = createServer((req, res) => respond(req, res, true));
+      const side = createServer({ requestTimeout: REQUEST_MS }, (req, res) => respond(req, res, true));
       const open = new Set<Socket>();
       side.maxConnections = LAN_CONNECTIONS;
       side.on("connection", (socket: Socket) => {
@@ -745,6 +750,18 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       // 远程的一定要带：浏览器的 POST 都带
       if ((origin !== undefined || caller.remote) && !originOk(origin, caller)) return send(res, 403, "wrong origin");
       const mediaType = (req.headers["content-type"] ?? "").split(";", 1)[0]!.trim().toLowerCase();
+      if (name === "upload" && caller.who && o.uploads) {
+        // 请求体就是文件本身，边收边写
+        if (mediaType !== "application/octet-stream") return send(res, 415, "application/octet-stream only");
+        const reply = (v: object) => send(res, 200, JSON.stringify(v), "application/json; charset=utf-8");
+        try {
+          if (Number(req.headers["content-length"]) > MAX_UPLOAD) throw new UploadTooLarge(MAX_UPLOAD);
+          return reply({ result: await saveUpload(o.uploads, url.searchParams.get("name") ?? "", req) });
+        } catch (e) {
+          if (e instanceof UploadTooLarge) return send(res, 413, e.message, "text/plain; charset=utf-8", { Connection: "close" });
+          return res.destroyed ? undefined : reply({ error: e instanceof Error ? e.message : String(e) });
+        }
+      }
       if (mediaType !== "application/json") return send(res, 415, "application/json only");
       if (caller.remote && LOCAL_ONLY.has(name)) return send(res, 403, "only on the computer that runs jade");
       // 远程不给终端：当作没有 shell，界面就没有它的入口
@@ -781,7 +798,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       else res.destroy();
     });
   }
-  const server: Server = createServer((req, res) => respond(req, res, false));
+  const server: Server = createServer({ requestTimeout: REQUEST_MS }, (req, res) => respond(req, res, false));
 
   // 全部连接，包括升级成 WebSocket 的：关服务时一起断掉（closeAllConnections 不管升级了的）
   const sockets = new Set<Socket>();
@@ -789,6 +806,16 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
   });
+
+  /** 哪些会话开着、在做什么，不管是哪个页面、在哪个工作区开的：变了就告诉全部页面，侧栏在每台设备上标得一样 */
+  let openLine = "";
+  const openNow = () => JSON.stringify({ jsonrpc: "2.0", method: "sessions/open", params: { sessions: [...hubs.values()].flatMap((h) => h.openSessions()) } });
+  const tellOpen = () => {
+    const line = openNow();
+    if (line === openLine) return;
+    openLine = line;
+    for (const h of hubs.values()) h.announce(line);
+  };
 
   /** 起一个工作区的 jade；起不来时抛错 */
   const startHub = (cwd: string, firstMs?: number): Hub => {
@@ -800,6 +827,11 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       ...(firstMs !== undefined ? { firstMs } : {}),
       onExit: () => {
         if (hubs.get(key) === hub) hubs.delete(key);
+        tellOpen();
+      },
+      onOpen: tellOpen,
+      onIndex: (line) => {
+        for (const h of hubs.values()) if (h !== hub) h.announce(line);
       },
     });
     hubs.set(key, hub);
@@ -834,6 +866,7 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
       return;
     }
     hub.attach(ws, early);
+    if (ws.readyState === ws.OPEN) ws.send(openNow());
   };
   // 子协议回 "jade"：页面给了子协议，服务一个不选的话浏览器会断开（令牌那一项不回，免得回显进响应头）
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024, perMessageDeflate: { threshold: 1024 }, handleProtocols: (protocols: Set<string>) => (protocols.has("jade") ? "jade" : false) });

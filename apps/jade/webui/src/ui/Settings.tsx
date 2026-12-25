@@ -6,7 +6,7 @@
 import { createEffect, For, type JSX, onCleanup, Show } from "solid-js";
 import type { App } from "../app.ts";
 import { intlLocale, locale, messages } from "../i18n.ts";
-import { type FontSize, type Language, prefs, type Theme } from "../prefs.ts";
+import { type FontSize, type Language, narrow, prefs, type Theme } from "../prefs.ts";
 import { resolveText, slots } from "../slots.ts";
 import type { SettingsPage } from "../store.ts";
 import type { DesktopUpdateController } from "../desktop-updates.ts";
@@ -385,16 +385,19 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
                     </For>
                   </div>
                 </Row>
-                <Row
-                  title={m().showSidebar}
-                  hint={
-                    <>
-                      <kbd>Ctrl</kbd>+<kbd>B</kbd> {m().sidebarKeys}
-                    </>
-                  }
-                >
-                  <Toggle checked={!prefs.sidebarCollapsed()} label={m().showSidebar} onChange={(v) => prefs.setSidebarCollapsed(!v)} />
-                </Row>
+                {/* 窄窗口里侧栏是抽屉，不看这个设置 */}
+                <Show when={!narrow()}>
+                  <Row
+                    title={m().showSidebar}
+                    hint={
+                      <>
+                        <kbd>Ctrl</kbd>+<kbd>B</kbd> {m().sidebarKeys}
+                      </>
+                    }
+                  >
+                    <Toggle checked={!prefs.sidebarCollapsed()} label={m().showSidebar} onChange={(v) => prefs.setSidebarCollapsed(!v)} />
+                  </Row>
+                </Show>
                 <Show when={props.canConceal}>
                   <Row title={m().hideCapture} hint={m().hideCaptureHint}>
                     <Toggle checked={prefs.hideFromCapture()} label={m().hideCapture} onChange={(v) => prefs.setHideFromCapture(v)} />

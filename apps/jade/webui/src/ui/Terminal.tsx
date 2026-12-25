@@ -6,10 +6,11 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { type ITheme, Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { createEffect, on, onCleanup, onMount } from "solid-js";
+import { createEffect, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
 import { messages } from "../i18n.ts";
 import type { PanelHost, TermHandle } from "../panel.ts";
-import { prefs } from "../prefs.ts";
+import { prefs, touch } from "../prefs.ts";
+import { I } from "./icons.tsx";
 
 const m = messages(
   { exited: (code: string) => `[The process exited${code}]`, failed: (e: string) => `Cannot start the terminal: ${e}`, restart: "Press Enter to start it again.", lost: "Connection lost. Reconnecting…", fresh: "The earlier shell has ended. This is a new one." },
@@ -47,6 +48,23 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
   let exited = false;
   /** 第几次起的 shell：重新起了以后，上一个迟到的事件不管 */
   let run = 0;
+  /** 屏幕上的键盘没有的键。Ctrl 按下后管下一个字母 */
+  const [ctrl, setCtrl] = createSignal(false);
+  const arrow = (c: string) => () => `\x1b${term.modes.applicationCursorKeysMode ? "O" : "["}${c}`;
+  const KEYS = [
+    { name: "Esc", keys: () => "\x1b" },
+    { name: "Tab", keys: () => "\t" },
+    { name: "Ctrl" },
+    { name: "Ctrl+C", keys: () => "\x03" },
+    { name: "Left", icon: I.back, keys: arrow("D") },
+    { name: "Up", icon: I.send, keys: arrow("A") },
+    { name: "Down", icon: I.downKey, keys: arrow("B") },
+    { name: "Right", icon: I.rightKey, keys: arrow("C") },
+  ];
+  const press = (k: (typeof KEYS)[number]) => {
+    if (!k.keys) setCtrl(!ctrl());
+    else if (!exited) handle?.write(k.keys());
+  };
   /** 量一下大小：藏着（宽 0）时不量 */
   const refit = () => {
     if (box.clientWidth > 0 && box.clientHeight > 0) fit.fit();
@@ -68,9 +86,40 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
     ro.observe(box);
     onCleanup(() => ro.disconnect());
     term.onData((d) => {
-      if (!exited) handle?.write(d);
-      else if (d === "\r") start();
+      if (exited) {
+        if (d === "\r") start();
+        return;
+      }
+      if (ctrl() && /^[a-z@[\\\]^_ ]$/i.test(d)) {
+        setCtrl(false);
+        d = String.fromCharCode(d.toUpperCase().charCodeAt(0) & 0x1f);
+      }
+      handle?.write(d);
     });
+    // xterm 不管手指：上下滑翻看以前的输出。全屏的程序（less、vim）没有以前的输出，滑动当方向键
+    let last: number | undefined;
+    let rest = 0;
+    const row = () => box.clientHeight / term.rows;
+    const drag = (e: TouchEvent) => {
+      const y = e.touches.length === 1 ? e.touches[0]!.clientY : undefined;
+      if (y === undefined || last === undefined) {
+        last = y;
+        return;
+      }
+      rest += last - y;
+      last = y;
+      const lines = Math.trunc(rest / row());
+      if (!lines) return;
+      rest -= lines * row();
+      e.preventDefault();
+      if (term.buffer.active.type === "normal") term.scrollLines(lines);
+      else if (!exited) handle?.write(arrow(lines > 0 ? "B" : "A")().repeat(Math.abs(lines)));
+    };
+    box.addEventListener("touchstart", (e) => {
+      last = e.touches.length === 1 ? e.touches[0]!.clientY : undefined;
+      rest = 0;
+    }, { passive: true });
+    box.addEventListener("touchmove", drag, { passive: false });
     term.onResize(({ cols, rows }) => handle?.resize(cols, rows));
     start(props.termId);
   });
@@ -179,6 +228,18 @@ export function Terminal(props: { host: PanelHost; cwd: string; shell: string; t
   return (
     <div class="panel-term">
       <div class="panel-term-screen" ref={box} />
+      <Show when={touch()}>
+        <div class="panel-term-keys">
+          <For each={KEYS}>
+            {(k) => (
+              // 按下时不抢走焦点：键盘不收起来
+              <button aria-label={k.name} aria-pressed={k.keys ? undefined : ctrl()} classList={{ on: !k.keys && ctrl() }} onPointerDown={(e) => e.preventDefault()} onMouseDown={(e) => e.preventDefault()} onClick={() => press(k)}>
+                {k.icon ? k.icon({ size: 16 }) : k.name}
+              </button>
+            )}
+          </For>
+        </div>
+      </Show>
     </div>
   );
 }

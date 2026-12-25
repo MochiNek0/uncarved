@@ -381,6 +381,8 @@ describe("server", () => {
     let exited!: () => void;
     const closed = new Promise<void>((done) => (exited = done));
     ws.on("message", (d) => {
+      // jade --web 自己发的，不是从管道来的
+      if (String(d).includes('"sessions/open"')) return;
       got.push(String(d));
       if (got.length === 2) ws.send("quit");
       if (String(d).startsWith('{"$exit"')) exited();
@@ -551,7 +553,7 @@ process.stdin.on("end", () => process.exit(0));`,
     // 浏览器连上 /ws?cwd=<cwd> 应直接认领预热的子进程，不重起新进程
     const ws = (await connect(`${base.replace("http", "ws")}/ws?cwd=${encodeURIComponent(cwd)}`, { Origin: base }, ["jade", `bearer.${token}`])) as WebSocket;
     const reply = await new Promise<string>((resolve) => {
-      ws.once("message", (d) => resolve(String(d)));
+      ws.on("message", (d) => !String(d).includes('"sessions/open"') && resolve(String(d)));
       ws.send("ping");
     });
     expect(reply).toBe(`pong:${prewarmPid}`);

@@ -9,6 +9,9 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from
 import type { App, Attachment } from "../app.ts";
 import { hostText } from "../host-text.ts";
 import { locale, messages } from "../i18n.ts";
+import { sendableImage } from "../images.ts";
+import { sizeText, startUpload, withFiles, type SendFile, type Upload } from "../uploads.ts";
+import { touch } from "../prefs.ts";
 import { resolveText, slots } from "../slots.ts";
 import type { SessionState } from "../store.ts";
 import { I } from "./icons.tsx";
@@ -18,13 +21,19 @@ import { viewImage } from "./Viewer.tsx";
 
 const m = messages(
   {
+    placeholderShort: "Ask jade to do something",
     placeholder: (extra: string) => `Ask jade to do something. / for commands${extra ? `, ${extra}` : ""}`,
     triggerFor: (trigger: string, label: string) => `${trigger} for ${label}`,
     sep: ", ",
     takeBack: "Take back",
     remove: "Remove",
     toAccept: "to accept",
+    useHint: "Use this",
     attach: "Attach images",
+    attachFiles: "Attach images or files",
+    uploading: (percent: number) => `Uploading ${percent}%`,
+    uploadFailed: "Upload failed",
+    notUploaded: "Wait for the files to finish uploading, or remove those that failed",
     grow: "Expand the input box",
     shrink: "Shrink the input box",
     stop: "Stop (Esc)",
@@ -32,13 +41,19 @@ const m = messages(
     send: "Send (Enter)",
   },
   {
+    placeholderShort: "让 jade 做点什么",
     placeholder: (extra) => `让 jade 做点什么。输入 / 列出命令${extra ? `，${extra}` : ""}`,
     triggerFor: (trigger, label) => `${trigger} 选 ${label}`,
     sep: "，",
     takeBack: "撤回",
     remove: "移除",
     toAccept: "接受",
+    useHint: "用这条",
     attach: "附加图片",
+    attachFiles: "附加图片或文件",
+    uploading: (percent) => `正在上传 ${percent}%`,
+    uploadFailed: "上传失败",
+    notUploaded: "等文件传完再发，传失败的先去掉",
     grow: "放大输入框",
     shrink: "缩小输入框",
     stop: "停止 (Esc)",
@@ -50,17 +65,18 @@ const m = messages(
 /** 列表最多显示这么多行 */
 const SHOWN = 12;
 
-/** 外壳给的：选图片、读图片、听拖进窗口的文件（Tauri 一侧） */
+/** 外壳给的：桌面版选图片（给路径）、按路径读图片、听拖进窗口的文件；浏览器选任何文件，图片以外的传到 jade 这台电脑上 */
 export interface Files {
-  pickImages(): Promise<string[]>;
-  readImage(path: string): Promise<Attachment>;
-  onDrop(handler: (paths: string[]) => void): () => void;
+  pick(): Promise<(string | File)[]>;
+  upload?: SendFile;
+  readImage?(path: string): Promise<Attachment>;
+  onDrop?(handler: (paths: string[]) => void): () => void;
 }
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 
 /** 每个会话没发出去的字和图片（没开会话时按工作区记）：换会话、输入框换了位置（空会话在中间）都还在 */
-const drafts = new Map<string, { text: string; images: Attachment[] }>();
+const drafts = new Map<string, { text: string; images: Attachment[]; files: Upload[] }>();
 
 /** 浏览器里的图片（粘贴的）转成附件 */
 export async function attachmentOf(file: Blob, name: string): Promise<Attachment> {
@@ -90,6 +106,9 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   const [text, setText] = createSignal("");
   const [cursor, setCursor] = createSignal(0);
   const [images, setImages] = createSignal<Attachment[]>([]);
+  const [files, setFiles] = createSignal<Upload[]>([]);
+  const empty = () => !text().trim() && !images().length && !files().length;
+  const allSent = () => files().every((f) => f.path() !== undefined);
   const [at, setAt] = createSignal(0);
   /** Esc 收起了列表：输入变了再显示 */
   const [hidden, setHidden] = createSignal(false);
@@ -111,7 +130,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
 
   /** 记下 key 的草稿；空的不记 */
   const save = (key: string) => {
-    if (text() || images().length) drafts.set(key, { text: text(), images: images() });
+    if (text() || images().length || files().length) drafts.set(key, { text: text(), images: images(), files: files() });
     else drafts.delete(key);
   };
   /** 换成 key 的草稿（没有就是空的） */
@@ -120,9 +139,10 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     const d = drafts.get(key) ?? (was === undefined ? undefined : drafts.get(was));
     if (was !== undefined) drafts.delete(was);
     // 两边都是空的：什么都不用做（也不用告诉 jade）
-    if (!d && !text() && !images().length) return;
+    if (!d && !text() && !images().length && !files().length) return;
     set(d?.text ?? "");
     setImages(d?.images ?? []);
+    setFiles(d?.files ?? []);
   };
 
   /** 在光标处插入 */
@@ -252,13 +272,19 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     if (img) URL.revokeObjectURL(img.url);
     setImages(images().filter((_, n) => n !== i));
   };
-  const readPaths = async (paths: string[]) => {
-    const files = props.files;
-    if (!files) return;
+  const readPaths = async (paths: (string | File)[]) => {
+    const host = props.files;
+    if (!host) return;
     const out: Attachment[] = [];
     for (const p of paths) {
       try {
-        out.push(await files.readImage(p));
+        if (typeof p === "string") {
+          if (host.readImage) out.push(await host.readImage(p));
+          continue;
+        }
+        const image = await sendableImage(p);
+        if (image) out.push(await attachmentOf(image, p.name || "image"));
+        else if (host.upload) setFiles([...files(), startUpload(p, host.upload)]);
       } catch (e) {
         props.app.toast(e instanceof Error ? e.message : String(e));
       }
@@ -266,9 +292,10 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     addImages(out);
   };
   const attach = async () => {
-    const paths = (await props.files?.pickImages()) ?? [];
+    const paths = (await props.files?.pick()) ?? [];
     await readPaths(paths);
-    area.focus();
+    // 手机上不弹键盘：看得见刚加的图片
+    if (!touch()) area.focus();
   };
   const onPaste = (e: ClipboardEvent) => {
     const files = [...(e.clipboardData?.files ?? [])].filter((f) => /^image\/(png|jpeg|gif|webp)$/.test(f.type));
@@ -277,7 +304,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     void Promise.all(files.map((f, i) => attachmentOf(f, f.name || `pasted-${i + 1}.${f.type.slice(6)}`))).then(addImages);
   };
   // 拖进窗口：图片当附件，别的文件插入 "@路径"
-  if (props.files) {
+  if (props.files?.onDrop) {
     const off = props.files.onDrop((paths) => {
       void readPaths(paths.filter((p) => IMAGE.test(p)));
       const others = paths.filter((p) => !IMAGE.test(p));
@@ -295,23 +322,27 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   const send = () => {
     const t = text();
     const imgs = images();
-    if (!t.trim() && !imgs.length) return;
+    const ups = files();
+    if (empty()) return;
+    if (!allSent()) return void props.app.toast(m().notUploaded);
     set("");
     setImages([]);
+    setFiles([]);
     setBig(false);
     drafts.delete(draftKey());
-    void props.app.submit(t, imgs).then((ok) => {
+    void props.app.submit(withFiles(t, ups.map((f) => ({ name: f.name, size: f.size, path: f.path()! }))), imgs).then((ok) => {
       if (ok) for (const i of imgs) URL.revokeObjectURL(i.url);
       // 没发出去（例如模型看不了图）：放回来
-      else if (!text() && !images().length) {
+      else if (empty()) {
         set(t);
         setImages(imgs);
+        setFiles(ups);
       }
     });
   };
 
   /** 插件给的建议（jade/suggest 的 draft/hint）：输入框空着、没在跑时显示，Tab 或 → 接受（和终端里一样） */
-  const hinting = () => !!props.s?.hint && !props.s.busy && text() === "" && !images().length;
+  const hinting = () => !!props.s?.hint && !props.s.busy && text() === "" && !images().length && !files().length;
 
   const onKey = (e: KeyboardEvent) => {
     if (e.isComposing) return;
@@ -338,7 +369,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
         return;
       }
     }
-    if (e.key === "Enter" && !e.shiftKey) {
+    // 屏幕上的键盘没有 Shift+Enter：回车换行，发送用按钮
+    if (e.key === "Enter" && !e.shiftKey && !touch()) {
       e.preventDefault();
       send();
     } else if (e.key === "Escape" && props.s) {
@@ -350,6 +382,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
 
   const placeholder = () => {
     if (hinting()) return props.s!.hint!;
+    // 手机上一行放不下怎么列命令、选文件
+    if (touch()) return m().placeholderShort;
     const extra = (w()?.completions ?? []).map((c) => m().triggerFor(c.trigger, hostText(c.label))).join(m().sep);
     return m().placeholder(extra);
   };
@@ -398,8 +432,22 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
             </Show>
           </div>
         </Show>
-        <Show when={images().length}>
+        <Show when={images().length || files().length}>
           <div class="attachments">
+            <For each={files()}>
+              {(f) => (
+                <div class={`attached-file ${f.failed() ? "failed" : ""}`} title={f.failed() ?? f.name}>
+                  <I.file size={18} />
+                  <span class="attached-text">
+                    <span class="attached-name">{f.name}</span>
+                    <span class="attached-size">{f.failed() ? m().uploadFailed : f.path() !== undefined ? sizeText(f.size) : m().uploading(Math.floor(f.sent() * 100))}</span>
+                  </span>
+                  <button class="icon-button" title={m().remove} onClick={() => (f.cancel(), setFiles(files().filter((x) => x !== f)))}>
+                    <I.close size={13} />
+                  </button>
+                </div>
+              )}
+            </For>
             <For each={images()}>
               {(img, i) => (
                 <div class="attachment" title={img.name}>
@@ -413,15 +461,24 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
           </div>
         </Show>
         <Show when={hinting()}>
-          <span class="hint-keys t-dim">
-            <kbd>Tab</kbd> {m().toAccept}
-          </span>
+          <Show
+            when={touch()}
+            fallback={
+              <span class="hint-keys t-dim">
+                <kbd>Tab</kbd> {m().toAccept}
+              </span>
+            }
+          >
+            <button class="small hint-use" onClick={() => set(props.s!.hint!)}>
+              {m().useHint}
+            </button>
+          </Show>
         </Show>
         <textarea ref={area} rows={3} value={text()} placeholder={placeholder()} onInput={(e) => (set(e.currentTarget.value, e.currentTarget.selectionStart ?? 0), track(e))} onKeyDown={onKey} onKeyUp={track} onClick={track} onPaste={onPaste} />
         <ComposerSlots app={props.app} align="above" />
         <div class="input-actions">
           <Show when={props.files}>
-            <button class="icon-button" title={m().attach} onClick={() => void attach()}>
+            <button class="icon-button" title={props.files!.upload ? m().attachFiles : m().attach} onClick={() => void attach()}>
               <I.attach />
             </button>
           </Show>
@@ -433,7 +490,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
               <I.stop size={13} />
             </button>
           </Show>
-          <button class="round send" disabled={!text().trim() && !images().length} onClick={send} title={props.s?.busy ? m().sendBusy : m().send}>
+          <button class="round send" disabled={empty() || !allSent()} onClick={send} title={props.s?.busy ? m().sendBusy : m().send}>
             <I.send />
           </button>
         </div>

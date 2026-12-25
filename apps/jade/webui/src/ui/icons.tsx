@@ -3,6 +3,8 @@
 
 import type { LucideProps } from "lucide-solid";
 import Activity from "lucide-solid/icons/activity";
+import ArrowDown from "lucide-solid/icons/arrow-down";
+import ArrowRight from "lucide-solid/icons/arrow-right";
 import ArrowLeft from "lucide-solid/icons/arrow-left";
 import ArrowUp from "lucide-solid/icons/arrow-up";
 import Ban from "lucide-solid/icons/ban";
@@ -135,6 +137,9 @@ export const I = {
   new: make(Plus),
   open: make(ExternalLink),
   send: make(ArrowUp),
+  /** 手机上终端下面的方向键（左、上是 back、send） */
+  downKey: make(ArrowDown),
+  rightKey: make(ArrowRight),
   stop: make(Square),
   /** 自己画的标题栏：最小化、最大化、还原 */
   minimize: make(Minus),

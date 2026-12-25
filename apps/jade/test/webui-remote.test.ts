@@ -4,12 +4,15 @@
 import { afterEach, expect, test } from "bun:test";
 import { request } from "node:http";
 import { connect, createServer } from "node:net";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { Readable } from "node:stream";
 import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
 import { Devices, parseRemoteOrigin } from "../plugins/webui/devices.ts";
+import { mergeFolders } from "../plugins/webui/index.ts";
 import { pickLan } from "../plugins/webui/lan.ts";
+import { saveUpload, UploadTooLarge, uploadName } from "../plugins/webui/uploads.ts";
 import { browse } from "../plugins/webui/files.ts";
 import { fileApi, startWebServer, type WebServer, type WebServerOptions } from "../plugins/webui/server.ts";
 
@@ -338,4 +341,49 @@ test("picking a folder: goes down and up, lists folders only", async () => {
     expect((await browse("")).dirs.map((d) => d.path)).toContain(top);
     expect((await browse(top.slice(0, 2))).path).toBe(top);
   } else expect((await browse(top)).parent).toBeUndefined();
+});
+
+test("folders changed on two devices at once: neither undoes what the other did", () => {
+  // 手机加了 c，电脑手里还是旧的 [a, b]，加了 d
+  expect(mergeFolders(["a", "b", "c"], ["a", "b"], ["a", "b", "d"])).toEqual(["a", "b", "d", "c"]);
+  // 手机去掉了 b，电脑加 d：b 不回来
+  expect(mergeFolders(["a"], ["a", "b"], ["a", "b", "d"])).toEqual(["a", "d"]);
+  expect(mergeFolders(["a", "b", "c"], ["a", "b"], ["b"])).toEqual(["b", "c"]);
+});
+
+test("a file sent from a page is saved byte for byte under its own name; only paired devices can send one", async () => {
+  const uploads = path.join(await dir(), "uploads");
+  const { server } = await serve({ uploads });
+  const token = new URL(server.url).searchParams.get("token")!;
+  const post = (name: string, body: Buffer, headers: Record<string, string> = {}) =>
+    fetch(`http://127.0.0.1:${server.port}/api/upload?name=${encodeURIComponent(name)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream", Origin: `http://127.0.0.1:${server.port}`, Authorization: `Bearer ${token}`, ...headers },
+      body: new Uint8Array(body),
+    });
+  const bytes = Buffer.from(Array.from({ length: 3_000_000 }, (_, i) => (i * 7) % 256));
+  const { result } = (await (await post("../../季度 报告.xlsx", bytes)).json()) as { result: { path: string; size: number } };
+  expect(path.basename(result.path)).toBe("季度 报告.xlsx");
+  expect(path.dirname(path.dirname(result.path))).toBe(uploads);
+  expect(bytes.equals(await readFile(result.path))).toBe(true);
+  // 同名的不互相盖掉
+  const again = (await (await post("季度 报告.xlsx", Buffer.from("2"))).json()) as { result: { path: string } };
+  expect(again.result.path).not.toBe(result.path);
+
+  expect((await post("a", bytes.subarray(0, 9), { Authorization: "Bearer nope" })).status).toBe(401);
+  expect((await post("a", bytes.subarray(0, 9), { Origin: "https://evil.example" })).status).toBe(403);
+  expect((await post("a", bytes.subarray(0, 9), { "Content-Type": "text/plain" })).status).toBe(415);
+  expect((await readdir(uploads)).length).toBe(2);
+});
+
+test("uploads: names a file system refuses are changed, and a file that is too large leaves nothing behind", async () => {
+  expect(uploadName('a<b>:"c".txt')).toBe("a_b___c_.txt");
+  expect(uploadName("C:\\x\\..")).toBe("file");
+  expect(uploadName("con.txt")).toBe("_con.txt");
+  expect(uploadName("")).toBe("file");
+  expect(uploadName("e\u0301.txt")).toBe("\u00e9.txt");
+  expect(uploadName(`${"长".repeat(300)}.pdf`)).toBe(`${"长".repeat(80)}.pdf`);
+  const d = await dir();
+  await expect(saveUpload(d, "big", Readable.from([Buffer.alloc(8), Buffer.alloc(8)]), 10)).rejects.toThrow(UploadTooLarge);
+  expect(await readdir(d)).toEqual([]);
 });

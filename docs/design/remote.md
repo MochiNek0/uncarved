@@ -145,6 +145,23 @@ jade 在家里或公司的电脑上跑，人在外面用手机或另一台电脑
 - http 不是 secure context：麦克风用不了，语音输入的入口不出现；剪贴板用老办法补上（`webui/src/clipboard.ts`）。
 - 实现在 `plugins/webui/lan.ts`（挑地址）和 `server.ts` 的 `syncLan`，开关存在 `$JADE_HOME/state/web.json`。
 
+### 4.6 手机上的界面
+
+窄屏（720px 以下）的布局原来就有。只有触屏的设备（`prefs.ts` 的 `TOUCH`：`hover: none` 且 `pointer: coarse`，看的是设备，不是窗口宽窄）另外：
+
+- 平时指上去才出现的按钮直接显示；会话的只在正看着的那一行显示。
+- 屏幕键盘的回车换行，发送用按钮。输入框平时一行，跟着内容长高。
+- 终端下面有一排键：Esc、Tab、Ctrl（管下一个字母）、Ctrl+C、方向键。上下滑看以前的输出。
+- 返回键（手势）先收起设置、侧栏、右栏，不离开页面（`back.ts`）。窄屏都这样。
+- 输入框的字至少 16px，不然 iOS 点进去会放大页面。Android 上键盘弹出来时页面跟着变矮（`interactive-widget`）；iOS 不认它，由系统把输入框推上来。
+
+- 盖满窗口的几样（侧栏的遮罩、设置、看图）用 `position: absolute`，不用 `fixed`：iOS 26 的 Safari 拿贴着屏幕上下边的 `fixed` 元素的底色给状态栏和地址栏染色，收起后也不变回来。
+- 弹出的菜单伸到窗口外面时横着挪回来（`Menu.tsx` 的 `keepInView`）。
+
+**附加图片和文件**（不只是手机，浏览器里都有；做法和 dsh 一样）：图片在浏览器里缩到长边 2048 以内，随消息发。别的文件经 `/api/upload` 原样存到 `$JADE_HOME/uploads/<日期-随机>/<原名>`，一个最多 2 GB；消息末尾写一行 `[Attached file: 名字 (大小), saved at 路径]`，内容由模型按需去读，对话里显示成文件卡片（`webui/src/uploads.ts`）。读这个目录不用问（`jade/scratch` 登记）。不自动删：恢复会话后还读得到。
+
+**几台设备同时开着**：会话索引是全局的，哪个工作区的 jade 说变了（`sessions/changed`），都告诉连着别的工作区的页面。哪些会话开着、在跑还是在等回答，由 `jade --web` 合起来发给全部页面（`sessions/open`，每次给全部），所以每台设备的侧栏标得一样；太早、没列出来的会话在别处开着时也列上。加过的文件夹也是共用的：页面存的时候带上改之前的列表，只把自己改的那几个用上去（`mergeFolders`），不盖掉别的设备刚加的。
+
 ## 5. 实施顺序
 
 每一步单独可用、单独提交。
@@ -152,7 +169,7 @@ jade 在家里或公司的电脑上跑，人在外面用手机或另一台电脑
 1. **hub 和断线保留**（第 3 节、3.1）。（已做，2026-12-25：`apps/jade/plugins/webui/hub.ts`，测试 `apps/jade/test/webui-hub.test.ts`。）验证：跑着一轮时断开再连，这一轮没断、审批还在；两个客户端开同一个会话，都看到同样的内容，一边回答另一边的对话框收起；id 重了不串。
 2. **页面自动重连**（3.2）。（已做，2026-12-25：`webui/src/socket.ts`、`app.ts` 的 `recover`，测试 `apps/jade/webui/test/reconnect.test.ts`。）验证：断线时会话和草稿都在；连上后没有缺的、重的对话项；提交不会发两次。
 3. **远程来源和配对**（4.1–4.3）。（已做，2026-12-25：`plugins/webui/devices.ts`、`server.ts`，页面 `webui/src/ui/Pair.tsx`、`Remote.tsx`、`qr.ts`，测试 `apps/jade/test/webui-remote.test.ts`。局域网直连（4.5）同一步做。还差在真的手机上试局域网，和实测 Serve。）验证：没设 `remoteOrigin` 时别的 `Host` 照旧 403；两种令牌不能换着用；配对码过期、用过、猜错都不行；撤销后连接马上断。先实测 Serve 转进来的 `Host`、`Origin` 和 WebSocket。
-4. **手机上的界面**：在真的手机上走一遍看进度、审批、继续对话、换会话，修窄屏的问题（现在有 720px 以下的抽屉布局，没在手机上验过）。
+4. **手机上的界面**（4.6）。（已做，2026-12-25：`prefs.ts` 的 `touch`、`webui/src/back.ts`、`Terminal.tsx`、`styles.css`。在 390×844 的触屏模拟里走过对话、审批、换会话、设置、文件夹、终端；还差真的手机，尤其是 iOS。）
 
 ## 6. 待定
 

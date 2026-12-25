@@ -7,12 +7,13 @@
 import { createEffect, createMemo, createSignal, For, type JSX, lazy, Match, on, onCleanup, onMount, Show, Suspense, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { ago } from "../format.ts";
-import { inlineDialog, type SessionState, shownWorkspaces, type WorkspaceState } from "../store.ts";
+import { inlineDialog, type SessionState, shownWorkspaces, type WorkspaceState, type Phase } from "../store.ts";
 import { Composer, type Files } from "./Composer.tsx";
 import { Ask } from "./Ask.tsx";
 import { DecideInput, DecideSelect } from "./Decide.tsx";
 import { Dialogs } from "./Dialogs.tsx";
 import { keySpec } from "../keys.ts";
+import { backCloses } from "../back.ts";
 import { I } from "./icons.tsx";
 import { narrow, prefs } from "../prefs.ts";
 import { DIFF, panel, panelLayout, type PanelHost } from "../panel.ts";
@@ -22,7 +23,7 @@ import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
 import { resolveText, slots } from "../slots.ts";
 import { locale } from "../i18n.ts";
 import { Jobs } from "./Toolbar.tsx";
-import { Menu } from "./Menu.tsx";
+import { keepInView, Menu } from "./Menu.tsx";
 import { Txt } from "./Txt.tsx";
 import { Viewer } from "./Viewer.tsx";
 import type { RemoteHost } from "./Remote.tsx";
@@ -277,6 +278,24 @@ export function Shell(props: { app: App; host: Host }) {
   createEffect(on([() => st.current, () => st.selected, () => st.page], () => setDrawer(false), { defer: true }));
   createEffect(on(drawerMode, () => setDrawer(false), { defer: true }));
 
+  // 插件画的下拉（模型、设置里的选项）打开后也不伸到窗口外面
+  const onMenu = () => document.querySelectorAll<HTMLElement>(".menu-pop").forEach(keepInView);
+  window.addEventListener("click", onMenu);
+  onCleanup(() => window.removeEventListener("click", onMenu));
+
+  // 手机上盖满屏幕的三样，从上到下：设置、侧栏、右栏
+  const covered = createMemo(() => narrow() && (!!st.settings || drawer() || changes.shown()));
+  const layers = backCloses({
+    open: covered,
+    close: () => {
+      if (st.settings) a.closeSettings();
+      else if (drawer()) setDrawer(false);
+      else prefs.setReviewOpen(false);
+    },
+  });
+  createEffect(on(covered, layers.changed));
+  onCleanup(layers.dispose);
+
   // 插件的键（keys@1）：现在看的工作区的 jade 登记了的才接；没人登记的 Ctrl+B 开关侧栏
   const onKey = (e: KeyboardEvent) => {
     // 终端里的键都给 shell（Ctrl+B 在 shell 里是左移一格）
@@ -312,7 +331,7 @@ export function Shell(props: { app: App; host: Host }) {
   }
 
   return (
-    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""} ${drawerMode() ? "side-drawer" : ""} panel-${layout().mode} ${changes.shown() ? "panel-open" : ""} ${switching() ? "panel-switching" : ""}`} style={{ "--side-w": `${prefs.sidebarWidth()}px` }}>
+    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""} ${props.host.windowControls === false ? "no-controls" : ""} ${drawerMode() ? "side-drawer" : ""} panel-${layout().mode} ${changes.shown() ? "panel-open" : ""} ${switching() ? "panel-switching" : ""}`} style={{ "--side-w": `${prefs.sidebarWidth()}px` }}>
       <Sidebar app={a} choose={choose} side={side} openSettings={() => {
         setDrawer(false);
         a.openSettings();
@@ -808,8 +827,6 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
   );
 }
 
-/** 开着的会话处在哪一步：侧栏标题左边的点按它上色 */
-type Phase = "attention" | "busy" | "failed" | "idle";
 function phaseOf(s: SessionState): Phase {
   if (s.attention) return "attention";
   if (s.busy) return "busy";
@@ -883,14 +900,23 @@ function Workspace(props: { app: App; ws: string }) {
   const [chosen, setChosen] = createSignal<boolean | undefined>(undefined);
   /** 这个工作区在标签页里开着的会话（子 Agent 的对话不算，它不列在侧栏） */
   const mine = createMemo(() => Object.values(st.sessions).filter((s) => s.ws === props.ws && !s.watch));
-  const open = () => chosen() ?? (st.selected === props.ws || mine().length > 0 || w().pinned);
+  /** 别的设备上开着的（侧栏里看得到的：在索引里，或者有标题） */
+  const elsewhere = createMemo(() => Object.entries(st.live).filter(([id, x]) => x.ws === props.ws && !st.sessions[id] && (x.title || w().sessions.some((r) => r.id === id))));
+  /** 其中太早、没列出来的：也列上。内容没变就还是原来的，状态变了不重画各行（正在改名的输入框还在） */
+  const unlisted = createMemo(
+    () => elsewhere().filter(([id]) => !w().sessions.some((r) => r.id === id)).map(([id, x]) => ({ id, title: x.title! })),
+    [],
+    { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
+  );
+  const open = () => chosen() ?? (st.selected === props.ws || mine().length > 0 || elsewhere().length > 0 || w().pinned);
   /** 会话：索引里的，加上开着、还没进索引的（新会话发第一条消息之前） */
   const rows = createMemo(() => {
     const listed = new Set(w().sessions.map((x) => x.id));
     const fresh = mine()
       .filter((s) => !listed.has(s.id))
       .map((s) => ({ id: s.id, title: s.title ?? m().newSession, at: undefined as string | undefined, titledBy: undefined as "user" | "model" | undefined }));
-    return [...fresh, ...w().sessions.map((x) => ({ id: x.id, title: x.title, at: x.at, titledBy: x.titledBy }))];
+    const others = unlisted().map((x) => ({ ...x, at: undefined, titledBy: undefined }));
+    return [...fresh, ...others, ...w().sessions.map((x) => ({ id: x.id, title: x.title, at: x.at, titledBy: x.titledBy }))];
   });
   /** 有哪个起着的 jade 能改名（会话索引是全局的，用哪个都行） */
   const canRename = () => Object.values(st.workspaces).some((x) => x.info?.services.rename);
@@ -914,7 +940,7 @@ function Workspace(props: { app: App; ws: string }) {
           <Show when={displayName(st, props.ws).parent}>{(p) => <span class="t-dim parent"> · {p()}</span>}</Show>
         </span>
         <Show when={!open()}>
-          <Marks attention={mine().some((s) => s.attention)} busy={mine().some((s) => s.busy)} />
+          <Marks attention={mine().some((s) => s.attention) || elsewhere().some(([, x]) => x.phase === "attention")} busy={mine().some((s) => s.busy) || elsewhere().some(([, x]) => x.phase === "busy")} />
         </Show>
         <Show when={w().process === "failed"}>
           <span class="badge failed" title={m().notRunning(w().failure ?? "")}>
@@ -947,6 +973,8 @@ function Workspace(props: { app: App; ws: string }) {
           <For each={rows()}>
             {(r) => {
               const s = () => st.sessions[r.id];
+              /** 开着时在哪一步：自己开的看自己的，别的设备开的看 jade --web 报告的 */
+              const phase = () => (s() ? phaseOf(s()!) : st.live[r.id]?.phase);
               const title = () => s()?.title ?? r.title;
               // 改名：标题换成输入框，回车或点到别处保存，Esc 取消；用户起过名字时框里是它，否则空着（占位文字是现在的标题）
               const [editing, setEditing] = createSignal(false);
@@ -955,8 +983,8 @@ function Workspace(props: { app: App; ws: string }) {
               };
               return (
                 <div
-                  class={`session ${viewing() === r.id ? "current" : ""} ${s() ? `open ${phaseOf(s()!)}` : ""} ${editing() ? "editing" : ""}`}
-                  title={editing() ? undefined : s() ? phaseTitle(phaseOf(s()!)) : undefined}
+                  class={`session ${viewing() === r.id ? "current" : ""} ${phase() ? `open ${phase()}` : ""} ${editing() ? "editing" : ""}`}
+                  title={editing() ? undefined : phase() ? phaseTitle(phase()!) : undefined}
                   onClick={() => {
                     if (!editing()) void props.app.openSession(props.ws, r.id);
                   }}
@@ -972,11 +1000,11 @@ function Workspace(props: { app: App; ws: string }) {
                     />
                   </Show>
                   <Show when={!editing()}>
-                  <Show when={!s()?.attention && !s()?.busy}>
+                  <Show when={phase() !== "attention" && phase() !== "busy"}>
                     <span class="when t-dim">{ago(r.at)}</span>
                   </Show>
                   {/* 在跑：左边的点在闪，不再加转圈 */}
-                  <Marks attention={s()?.attention} />
+                  <Marks attention={phase() === "attention"} />
                   <Show when={canRename()}>
                     <button
                       class="icon-button"

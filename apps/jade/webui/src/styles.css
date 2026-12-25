@@ -225,6 +225,10 @@ code {
 
 /* ---------- 布局 ---------- */
 
+#root,
+.shell {
+  position: relative;
+}
 .shell {
   display: flex;
   height: 100%;
@@ -1482,9 +1486,48 @@ header.title .back {
   cursor: zoom-in;
 }
 
+/* 传上来的文件（uploads.ts）：输入框里、发出去的消息上 */
+.attached-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(240px, 100%);
+  height: 48px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-code);
+}
+.attached-file > svg {
+  flex: none;
+  color: var(--fg-dim);
+}
+.attached-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  font-size: var(--text-sm);
+}
+.attached-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attached-size {
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+}
+.attached-file.failed .attached-size {
+  color: var(--error);
+}
+.attachments .attached-file {
+  height: 64px;
+}
+
 /* 看图（Viewer.tsx）：盖住整个窗口，图片按窗口缩小、不放大，点空白处关 */
 .viewer {
-  position: fixed;
+  /* 同 .drawer-mask */
+  position: absolute;
   inset: 0;
   /* 盖过窗口的按钮（.window-bar 是 40）：看图开着时点不到关应用 */
   z-index: 50;
@@ -2110,7 +2153,8 @@ header.title .back {
 /* ---------- 对话框、提示 ---------- */
 
 .overlay {
-  position: fixed;
+  /* 同 .drawer-mask */
+  position: absolute;
   inset: 0;
   background: rgb(0 0 0 / 0.35);
   display: flex;
@@ -4044,8 +4088,8 @@ dl.meta dd {
   .input-actions .mode-menu .label {
     display: none;
   }
-  .menu-pop.right {
-    right: -40px;
+  .menu-pop {
+    max-width: calc(100vw - 16px);
   }
   .inspector {
     position: fixed;
@@ -4120,6 +4164,102 @@ dl.meta dd {
     width: 36px;
     height: 36px;
   }
+  button.switch {
+    min-height: 0;
+  }
+  /* 缩略图只有 64px，按通用的大小会盖住半张 */
+  .attachment .remove {
+    min-width: 26px;
+    min-height: 26px;
+    align-items: center;
+    justify-content: center;
+  }
+}
+
+/* ---------- 只有触屏（prefs.ts 的 TOUCH）：没有"指上去"，平时藏着的按钮直接显示 ---------- */
+
+.panel-term-keys {
+  flex: none;
+  display: flex;
+  gap: 4px;
+  padding: 6px 8px 6px 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.panel-term-keys button {
+  flex: 1 0 auto;
+  justify-content: center;
+  min-width: 38px;
+  padding: 0 8px;
+  font-size: var(--text-sm);
+  touch-action: manipulation;
+}
+.panel-term-keys button.on {
+  background: var(--fg);
+  color: var(--bg);
+}
+@media (hover: none) and (pointer: coarse) {
+  /* iOS 点进小于 16px 的输入框会放大整个页面 */
+  input,
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+  .panel-term {
+    display: flex;
+    flex-direction: column;
+  }
+  .panel-term-screen {
+    flex: 1;
+    min-height: 0;
+    height: auto;
+  }
+  /* 输入框平时一行，跟着内容长高：键盘弹出来以后没剩多少地方 */
+  .input-box:not(.big) textarea {
+    field-sizing: content;
+    min-height: 1.5em;
+    max-height: 30vh;
+  }
+  .input-box .hint-use {
+    align-self: flex-start;
+  }
+  .side-toggle .side-toggle-logo {
+    display: none;
+  }
+  .side-toggle .side-toggle-icon {
+    display: inline-block;
+  }
+  .workspace-row .icon-button {
+    visibility: visible;
+  }
+  .session.current .icon-button {
+    display: inline-flex;
+  }
+  .session.current .when {
+    display: none;
+  }
+  .session.current .icon-button {
+    min-width: 30px;
+  }
+  .panel-term-screen {
+    touch-action: none;
+  }
+  .msg-actions,
+  .input-box .grow {
+    opacity: 1;
+  }
+  /* 按键的提示 */
+  .dialog-foot {
+    display: none;
+  }
+}
+/* 浏览器里没有窗口的按钮，手机上不留那一行 */
+.shell.narrow.no-controls .window-bar,
+.shell.narrow.no-controls .side-top {
+  height: 0;
+}
+.shell.narrow.no-controls .side-top {
+  margin-bottom: 0;
 }
 
 /* ---------- 没有会话时：标志、问句和输入框在中间 ---------- */
@@ -4203,11 +4343,11 @@ dl.meta dd {
 }
 /* 侧栏当抽屉用（panel.ts 的 sideDrawer）：窄窗口，或者右栏开着、三个并排放不下时。盖在上面，点外面收起 */
 .shell.side-drawer .sidebar {
-  position: fixed;
+  position: absolute;
   top: 0;
   left: 0;
   bottom: 0;
-  width: min(300px, 86vw);
+  width: min(340px, 86vw);
   z-index: 30;
   transform: translateX(-102%);
   transition: transform 0.18s ease-out;
@@ -4224,7 +4364,8 @@ dl.meta dd {
   display: none;
 }
 .drawer-mask {
-  position: fixed;
+  /* 不用 fixed：iOS 26 的 Safari 拿贴着屏幕上下边的 fixed 元素的底色给状态栏、地址栏染色，收起后也不变回来 */
+  position: absolute;
   inset: 0;
   background: rgb(0 0 0 / 0.3);
   z-index: 29;
@@ -4399,6 +4540,11 @@ button.small {
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 12px;
+}
+/* 说明长的时候让说明换行，按钮不挤扁 */
+.set-head > button {
+  flex: none;
+  white-space: nowrap;
 }
 .set-title,
 .set-row-title {
