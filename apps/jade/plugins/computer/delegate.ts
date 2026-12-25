@@ -129,6 +129,14 @@ export interface Control {
   firstLook?: (signal: AbortSignal) => Promise<Block[]>;
   /** 子会话的日志之外用掉的（computer 工具请模型看图读字），算进子会话的用量；model 是用的模型（不知道时不写） */
   addUsage?: (usage: Usage, model?: string) => void;
+  /** 把用户刚说的话并进子会话正在跑的这一轮（index.ts 在子会话的 session() 里接上）；没有在跑的一轮时返回 false */
+  steer?: (content: Block[]) => boolean;
+}
+
+/** 交给子会话的样子：说明加上用户的原话；看不了图的模型只交文字。没有可交的（只发了图）时是空的 */
+export function saidBlocks(content: readonly Block[], textOnly = false): Block[] {
+  const said = content.filter((b) => !textOnly || b.kind === "text");
+  return said.length ? [{ kind: "text", text: SAID_NOTE, origin: { by: "runtime" }, trust: "trusted" }, ...said] : [];
 }
 
 /** 本轮（最近一条用户输入之后）模型已经回复了几次 */
@@ -211,7 +219,7 @@ export const systemPrompt = (p: Platform = "windows", batch = ELIDE_BATCH, textO
 export const SYSTEM = systemPrompt("windows");
 
 /** ctx.progress 推送的内容 */
-export type ComputerProgress = { kind: "computer-wait"; pid?: number } | { kind: "computer-start" } | { kind: "computer-model" } | { kind: "computer-step"; input: unknown; decision: string };
+export type ComputerProgress = { kind: "computer-wait"; pid?: number } | { kind: "computer-start" } | { kind: "computer-model" } | { kind: "computer-said" } | { kind: "computer-step"; input: unknown; decision: string };
 
 /** 模型看不到图片时，写在 use_computer 的描述最前面（index.ts 的 context.build） */
 export const TEXT_ONLY_USE =
@@ -291,8 +299,20 @@ export const CONTINUE_NOTE =
   "Next task in the same request. Your earlier turns above are still true (what you noted and reported) unless the screenshot shows otherwise: " +
   "build on them instead of reading again what you already read.";
 
-/** newTurn：主会话这一轮结束时调用（index.ts）：关掉还开着的子会话，之前子会话的前情不再带给下一轮的子会话 */
-export type UseComputerTool = Tool & { newTurn(): void };
+/** 用户在操作途中说的话前面的说明。主会话在这次调用之后也会看到同样的话：报告里写明做了什么，它才不会再做一遍 */
+export const SAID_NOTE =
+  "The user said the following while you were working. It is newer than your task: where they differ, do what the user says now. " +
+  "Take a look at the screen again if you need to, and say in your report what you did about it. " +
+  "If it is not about what you are doing on the screen, go on with your task: the main agent sees it too.";
+
+/** 没读到用户刚说的话之前不再动手：已经想好的调用不做，一串步骤做到一半停下 */
+export const SAID_STOP = "the user has just said something, which follows; read it before doing anything else";
+
+/**
+ * listen：从现在起收 said 交来的话（还没交任务时先存着，和任务一起交），返回的函数停止收。
+ * newTurn：主会话这一轮结束时调用（index.ts）：关掉还开着的子会话，之前子会话的前情不再带给下一轮的子会话
+ */
+export type UseComputerTool = Tool & { newTurn(): void; listen(): () => void; said(content: Block[]): void };
 
 export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
   /** 这一轮里结束了的子会话（出错、被中断、用完轮数）：下一个新开的子会话从它们的前情接着做 */
@@ -303,7 +323,21 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
    * 主会话这一轮结束时关掉。done：它好好做完的几次调用，它后来出错关掉时一起放进 earlier，不然新开的子会话不知道
    */
   let live: { child: ChildSession; control: Control; done: Earlier[] } | undefined;
+  /** 收到、还没交给子会话的话；undefined：现在没有在跑的调用，不收 */
+  let heard: Block[] | undefined;
+  /** 子会话的这一轮在跑：直接交给它 */
+  let deliver: ((content: Block[]) => boolean) | undefined;
   return {
+    listen() {
+      heard = [];
+      return () => {
+        heard = deliver = undefined;
+      };
+    },
+    said(content) {
+      if (!heard || !content.length) return;
+      if (!deliver?.(content)) heard.push(...content);
+    },
     newTurn() {
       earlier = [];
       const l = live;
@@ -395,7 +429,11 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
       const unsubscribe = child.subscribe((n) => {
         if (n.type !== "event") return;
         const e = n.event;
-        if (e.type === "model.requested") ctx.progress({ kind: "computer-model" } satisfies ComputerProgress);
+        if (e.type === "model.requested") {
+          ctx.progress({ kind: "computer-model" } satisfies ComputerProgress);
+          // 任务刚交出去、还并不进去的那一小段里说的，现在交（回调里不直接发：内核正在记这个事件）
+          if (heard?.length) queueMicrotask(pass);
+        }
         else if (e.type === "model.responded") {
           used.add(e.origin.by === "model" ? e.origin.model : PLUGIN_REQUEST, (e.data as EventDataMap["model.responded"]).usage);
         } else if (e.type === "tool.decided") {
@@ -406,6 +444,11 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
       const forward = () => child.abort(String(ctx.signal.reason ?? "aborted"));
       if (ctx.signal.aborted) forward();
       else ctx.signal.addEventListener("abort", forward, { once: true });
+      /** 还没交出去的话再交一次 */
+      const pass = () => {
+        const waiting = heard?.splice(0) ?? [];
+        if (waiting.length && !deliver?.(waiting)) heard?.unshift(...waiting);
+      };
       let failure: unknown;
       let report = "";
       let ref: ChildRef | undefined;
@@ -425,11 +468,23 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
           : earlier.length
             ? [{ kind: "text", text: earlierText(earlier), origin: { by: "runtime" }, trust: "untrusted" }]
             : [];
+        // 交任务之前（等屏幕、截第一张图的时候）用户说的话和任务一起交，之后说的并进这一轮
+        const early = heard?.splice(0) ?? [];
+        const steer = (content: Block[]) => {
+          const blocks = saidBlocks(content, control.textOnly);
+          // 只有它看不了的图：不打断它，主会话之后看得到
+          if (!blocks.length) return true;
+          const ok = control.steer?.(blocks) ?? false;
+          if (ok) ctx.progress({ kind: "computer-said" } satisfies ComputerProgress);
+          return ok;
+        };
+        deliver = steer;
         await child.send({
           kind: "message",
           content: [
             ...before,
             { kind: "text", text: task, origin: { by: "runtime" }, trust: "trusted" },
+            ...saidBlocks(early, control.textOnly),
             ...look,
             { kind: "text", text: howToWork(opts.platform), origin: { by: "runtime" }, trust: "trusted" },
           ],
@@ -437,12 +492,13 @@ export function useComputerTool(opts: UseComputerOptions): UseComputerTool {
         // 轮数用完时最后一条回复通常只有工具调用：再要一次报告，否则主会话什么也拿不到
         if (!ctx.signal.aborted && !lastText(child, start)) {
           control.wrapUp = true;
-          await turn(WRAP_UP);
+          await turn(WRAP_UP, saidBlocks(heard?.splice(0) ?? [], control.textOnly));
         }
       } catch (e) {
         failure = e;
       } finally {
         ctx.signal.removeEventListener("abort", forward);
+        deliver = undefined;
         unsubscribe();
         report = lastText(child, start);
         // 好好写了报告的留着，同一轮里再调用时接着用；出错、被中断、用完轮数的关掉，下一个新开的从前情接着做

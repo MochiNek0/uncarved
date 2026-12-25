@@ -21,6 +21,7 @@ const m = messages(
     exited: (code: number | null) => `jade exited${code === null ? "" : ` with code ${code}`}.`,
     protocolMismatch: (jade: string, theirs: number, ours: number) => `This jade (${jade}) speaks protocol ${theirs}; this app speaks ${ours}. Update ${theirs > ours ? "the app" : "jade"}.`,
     notRunning: "jade is not running",
+    notSent: "the message could not be sent to this session",
     outsideFolder: (path: string) => `${path} is not in this session's folder, so it cannot be previewed here.`,
     keptOne: "This session is open in another jade, so it was not deleted. Close it there first.",
     keptMany: (n: number) => `${n} sessions are open in another jade and were not deleted. Close them there first.`,
@@ -50,6 +51,7 @@ const m = messages(
     exited: (code) => `jade 退出了${code === null ? "" : `，退出码 ${code}`}。`,
     protocolMismatch: (jade, theirs, ours) => `这个 jade（${jade}）用的是第 ${theirs} 版协议，这个应用用的是第 ${ours} 版。请更新${theirs > ours ? "应用" : " jade"}。`,
     notRunning: "jade 没有在运行",
+    notSent: "消息发不到这个会话",
     outsideFolder: (path) => `${path} 不在这个会话的文件夹里，不能在这里预览。`,
     keptOne: "这个会话在另一个 jade 里开着，没有删除。先在那边关掉它。",
     keptMany: (n) => `${n} 个会话在另一个 jade 里开着，没有删除。先在那边关掉它们。`,
@@ -122,6 +124,9 @@ export interface AppOptions {
   restartJade?: () => Promise<void>;
   /** 用系统的默认程序打开工作区里的一个文件（插件的 WebContext.openWithDefault）。测试里没有 */
   openFile?: (cwd: string, path: string) => Promise<void>;
+  /** 见 WebContext.onHoldKey、screenNote：桌面版的壳做，浏览器里、测试里没有 */
+  onHoldKey?: (key: string, fn: (state: "down" | "up" | "cancel") => void) => () => void;
+  screenNote?: (text: string | undefined) => void;
 }
 
 /** 找到的 jade、node（node --version）、npm 的路径；没有的是 null */
@@ -1187,7 +1192,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       await request(ws, "session/submit", { session: id, text });
       return;
     }
-    if (!(await submit(text))) throw new Error("the message could not be sent to this session");
+    if (!(await submit(text))) throw new Error(m().notSent);
   }
 
   /** 打开设置，page 是哪一页；不给时停在上次那页 */
@@ -1228,6 +1233,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const unqueue = (id: string) => sessionRequest(id, "session/unqueue");
 
   /** 每个会话各自节流：200 ms 内换到别的会话，前一个会话最后的输入照样发出去 */
+  /** 插件要在当前输入框里插的字（WebContext.insertDraft）：每次是新的对象，同样的字插两次也认得出来 */
+  const [draftInsert, setDraftInsert] = createSignal<{ text: string }>();
   const draftTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** 输入框变了：节流后告诉 jade（插件的 Draft.text() 读这份） */
   function draftChanged(id: string, text: string) {
@@ -1368,6 +1375,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     abort,
     unqueue,
     draftChanged,
+    ...(options.onHoldKey ? { onHoldKey: options.onHoldKey } : {}),
+    ...(options.screenNote ? { screenNote: options.screenNote } : {}),
+    draftInsert,
+    insertDraft: (text: string) => void setDraftInsert({ text }),
     details,
     openReview,
     openFileAt,

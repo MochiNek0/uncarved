@@ -6,5 +6,13 @@
   "client": "./client.js",
   "provides": ["provider@1", "models@1"],
   "exposes": {"models@1": ["options", "choose", "setEffort", "services", "saveService", "deleteService", "listService", "subscribe"]},
-  "optional": ["ui@1", "commands@1", "update@1"]
+  "optional": ["ui@1", "commands@1", "update@1"],
+  "config": {
+    "idleTimeout": {
+      "description": "seconds without any data from the model service before the request is stopped and retried, 0 for no limit; default 90. OpenAI and OpenAI-compatible services only. $JADE_IDLE_TIMEOUT in the shell comes first"
+    },
+    "replayReasoning": {
+      "description": "whether the model gets its own reasoning of this turn back; default true. $JADE_REPLAY_REASONING in the shell comes first"
+    }
+  }
 }

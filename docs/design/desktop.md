@@ -180,7 +180,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 
 模型和模式都是整个进程（工作区）共用的配置（`modes@1` 按进程记在 `approval@1` 上，通知不带 `session`）。
 
-设置里的"模型"页照 deepseek-harness 的 Settings → Models：服务一行一个（绿点是存了密钥，红点是没有），点开在原地改名字、协议（OpenAI-compatible、Anthropic、OpenAI）、地址、密钥、模型（上下文窗口、输出上限、能不能看图），"Fetch available models"取服务的列表勾选，Update list 才换进去；Apply 保存（出错时原因留在卡片上），Delete 在卡片上再确认一次。模型选择器只换保存过的模型，"Manage models…"打开这一页。这一页现在是 `jade/models` 的浏览器一半（`client.ts`，`web.page({ where: "settings" })`），经 `plugin/call` 调 `models@1`。
+设置里的"模型"页照 deepseek-harness 的 Settings → Models：服务一行一个（绿点是存了密钥，红点是没有），点开在原地改显示名（不填就是 ID）、协议（OpenAI-compatible、Anthropic、OpenAI）、地址、密钥、模型（上下文窗口、输出上限、能不能看图），"Fetch available models"取服务的列表勾选，Update list 才换进去；ID 只在新加时填（必填，密钥按它存成 `<ID>_API_KEY`），之后不能改，也不再放输入框（同 dsh），和显示名不同时写在标题旁边；Apply 保存（出错时原因留在卡片上），Delete 在卡片上再确认一次。模型选择器只换保存过的模型，"Manage models…"打开这一页。这一页现在是 `jade/models` 的浏览器一半（`client.ts`，`web.page({ where: "settings" })`），经 `plugin/call` 调 `models@1`。
 
 ### 5.4 插件清单变化
 

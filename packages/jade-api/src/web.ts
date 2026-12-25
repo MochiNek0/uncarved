@@ -139,8 +139,11 @@ export interface WebComposerAction {
   title: WebText;
   icon?: string;
   order?: number;
-  /** 放在操作栏左侧（附件/模式旁，默认）还是右侧（模型选择器旁） */
-  align?: "left" | "right";
+  /**
+   * 放在操作栏左侧（附件/模式旁，默认）还是右侧（模型选择器旁）。
+   * "above"：操作栏上面自己占一行（要给 render），没画东西时不占地方；正在进行的事用它（jade/voice 录音时的波形和听到的字）
+   */
+  align?: "left" | "right" | "above";
   /** 返回 false 时隐藏 */
   when?(ctx: WebContext): boolean;
   /** 按钮模式：点一下执行；和 render 二选一 */
@@ -283,6 +286,22 @@ export interface WebContext {
    * `newSession: true` 时在 `cwd`（或当前工作区）打开新会话并发送；否则发给当前会话
    */
   send(text: string, opts?: { cwd?: string; newSession?: boolean }): Promise<void>;
+  /**
+   * 在当前显示的输入框的光标处插入一段文字，不发送；还没开会话（选了文件夹、空着的输入框）时也行。没有输入框时什么都不做。
+   * 知道是哪个会话时用服务端的 `ctx.input`：它不怕这时候换了会话。旧版界面没有这个方法
+   */
+  insertDraft?(text: string): void;
+  /**
+   * 用户在任何窗口里按住一个键（不只是界面自己的窗口）：按住一小会儿后 "down"，松开 "up"；
+   * 按着时又按了别的键（那是快捷键）是 "cancel"。能用的键由宿主定死，别的键插件看不到。
+   * 只有桌面版有，现在只有 Windows 的右 Ctrl；没有时没有这个方法。插槽卸载时自动取消
+   */
+  onHoldKey?(key: "ControlRight", fn: (state: "down" | "up" | "cancel") => void): WebDisposer;
+  /**
+   * 在所有窗口上面、屏幕底部显示一行字，不抢焦点、点得穿、不出现在截图里；undefined 收起。
+   * 给用户正在别的窗口里时看的；同时只有一行，后来的盖掉前面的。只有桌面版有
+   */
+  screenNote?(text: string | undefined): void;
   /** 显示一条提示 */
   toast(message: string, level?: "info" | "warning" | "error"): void;
   /** 打开一个已登记的页：侧栏页占中间区域，设置页（`where: "settings"`）在设置窗口里打开；传 undefined 关掉当前侧栏页 */

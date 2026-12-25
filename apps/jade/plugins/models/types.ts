@@ -5,7 +5,7 @@ import type { Price } from "../cost/types.ts";
 
 /** models@1 的 catalog() 里的一个服务 */
 export interface ModelGroup {
-  /** 服务的名字：用户起的，否则类型和主机名（/model 里分组的标题） */
+  /** 服务的显示名，没有时是它的 ID（/model 里分组的标题） */
   name: string;
   models: { name: string; current?: true; efforts?: string[]; effort?: string; defaultEffort?: string }[];
 }
@@ -24,11 +24,11 @@ export interface ModelOptions {
 
 /** models@1 的 services() 里一个保存过的服务（桌面版设置里的"模型"页）；密钥不给出，只说有没有 */
 export interface ModelService {
-  /** 服务的类型、地址、密钥没变时不变；改了之后是新的 id */
+  /** 新加时用户给的 ID（小写字母、数字和连字符），不重复，之后不变；密钥存成 <大写的 ID>_API_KEY */
   id: string;
-  /** 用户起的名字 */
+  /** 显示名 */
   name?: string;
-  /** 分组的标题：name，否则类型和主机名（同 ModelGroup.name） */
+  /** 分组的标题：name，否则 id（同 ModelGroup.name） */
   label: string;
   kind: "openai-compat" | "openai" | "anthropic";
   baseURL?: string;
@@ -62,6 +62,8 @@ export interface FetchedModel {
 /** saveService 的参数：id 是要改的服务，没有时新加一个 */
 export interface ModelServiceEdit {
   id?: string;
+  /** 新加的服务的 ID，必须给，之后不能改：改服务时不用给，给了别的会抛出 */
+  newId?: string;
   name?: string;
   kind: ModelService["kind"];
   baseURL?: string;
@@ -129,7 +131,7 @@ export interface Models {
     pdf?: boolean;
     /** 模型能不能直接看视频（JADE_VIDEO，只对 OpenAI 兼容服务有效；不设时不能）。不能看时工具在本地抽帧 */
     video?: boolean;
-    /** 每次回复的输出上限（JADE_MAX_TOKENS，含 .env 里的）；不设或写错时没有，用服务的默认值 */
+    /** 每次回复的输出上限（JADE_MAX_TOKENS）；不设或写错时没有，用服务的默认值 */
     maxTokens?: number;
     /** 设了的思考力度（JADE_EFFORT）；没设时没有 */
     effort?: string;
@@ -193,7 +195,7 @@ export interface Models {
   /** 保存过的服务，按名字排；正在用的模型还没保存时先记下它 */
   services?(): Promise<ModelService[]>;
   /**
-   * 保存一个服务（新加或者改），返回它的 id。改的是正在用的服务时 .env 跟着改（模型删掉了就换成它的第一个）；
+   * 保存一个服务（新加或者改），返回它的 id。改的是正在用的服务时当前的模型跟着改（模型删掉了就换成它的第一个）；
    * 还没配置任何模型时换成它的第一个模型。内容不对时抛出，什么都不改
    */
   saveService?(edit: ModelServiceEdit): Promise<string>;

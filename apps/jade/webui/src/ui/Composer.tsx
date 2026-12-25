@@ -7,6 +7,7 @@
 import { createPathRanker, mentionAt, mentionDir, mentionText } from "../mentions.ts";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import type { App, Attachment } from "../app.ts";
+import { hostText } from "../host-text.ts";
 import { locale, messages } from "../i18n.ts";
 import { resolveText, slots } from "../slots.ts";
 import type { SessionState } from "../store.ts";
@@ -122,6 +123,13 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     setImages(d?.images ?? []);
   };
 
+  /** 在光标处插入 */
+  const insert = (more: string) => {
+    const c = area.selectionStart ?? text().length;
+    set(text().slice(0, c) + more + text().slice(c), c + more.length);
+    // 改了内容以后浏览器把光标放到最后：放回插进去的字后面，接着说的才接在那里
+    queueMicrotask(() => area.setSelectionRange(cursor(), cursor()));
+  };
   // jade 改输入框
   createEffect(
     on(
@@ -130,10 +138,19 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
         const d = props.s?.draft;
         if (!d || d.version === 0) return;
         if (!d.insert) set(d.text);
-        else {
-          const c = area.selectionStart ?? text().length;
-          set(text().slice(0, c) + d.text + text().slice(c), c + d.text.length);
-        }
+        else insert(d.text);
+        area.focus();
+      },
+      { defer: true },
+    ),
+  );
+  // 插件的浏览器一半要插字（WebContext.insertDraft）
+  createEffect(
+    on(
+      () => props.app.draftInsert(),
+      (d) => {
+        if (!d) return;
+        insert(d.text);
         area.focus();
       },
       { defer: true },
@@ -166,7 +183,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     const contains = all.filter((c) => !c.name.toLowerCase().startsWith(q) && c.name.toLowerCase().includes(q));
     return [...starts, ...contains].slice(0, SHOWN).map((c) => ({
       label: `/${c.name}${c.args ? ` ${c.args}` : ""}`,
-      hint: c.description,
+      hint: c.description && hostText(c.description),
       insert: `/${c.name}${c.args ? " " : ""}`,
       run: !c.args,
     }));
@@ -201,7 +218,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   });
   const completionHint = () => {
     const m = mention();
-    return m ? w()?.completions?.find((c) => c.trigger === m.trigger)?.hint : undefined;
+    const hint = m && w()?.completions?.find((c) => c.trigger === m.trigger)?.hint;
+    return hint ? hostText(hint) : undefined;
   };
 
   const picks = () => (hidden() ? [] : commandPicks().length ? commandPicks() : mentionPicks());
@@ -330,7 +348,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
 
   const placeholder = () => {
     if (hinting()) return props.s!.hint!;
-    const extra = (w()?.completions ?? []).map((c) => m().triggerFor(c.trigger, c.label)).join(m().sep);
+    const extra = (w()?.completions ?? []).map((c) => m().triggerFor(c.trigger, hostText(c.label))).join(m().sep);
     return m().placeholder(extra);
   };
 
@@ -398,6 +416,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
           </span>
         </Show>
         <textarea ref={area} rows={3} value={text()} placeholder={placeholder()} onInput={(e) => (set(e.currentTarget.value, e.currentTarget.selectionStart ?? 0), track(e))} onKeyDown={onKey} onKeyUp={track} onClick={track} onPaste={onPaste} />
+        <ComposerSlots app={props.app} align="above" />
         <div class="input-actions">
           <Show when={props.files}>
             <button class="icon-button" title={m().attach} onClick={() => void attach()}>
@@ -421,8 +440,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   );
 }
 
-/** 插件注册在输入框操作栏左侧/右侧的按钮或自定义控件（composer 插槽） */
-function ComposerSlots(props: { app: App; align: "left" | "right" }) {
+/** 插件注册在输入框操作栏左侧/右侧的按钮或自定义控件，操作栏上面的一行（composer 插槽） */
+function ComposerSlots(props: { app: App; align: "left" | "right" | "above" }) {
   return (
     <For each={slots.composer(props.align)}>
       {(act) => {
@@ -455,7 +474,7 @@ function ComposerSlots(props: { app: App; align: "left" | "right" }) {
             >
               {(render) => (
                 <SlotMount
-                  class="composer-action-slot"
+                  class={props.align === "above" ? "composer-row-slot" : "composer-action-slot"}
                   plugin={act.plugin}
                   key={`${act.plugin}:${act.id}`}
                   context={() => createWebContext(props.app, act.plugin)}

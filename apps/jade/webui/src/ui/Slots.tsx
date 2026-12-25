@@ -148,6 +148,20 @@ export function createWebContext(app: App, plugin: string, ws?: string, session?
       const cwd = opts?.cwd ?? pinnedCwd();
       return app.sendIn(text, { ...opts, ...(cwd ? { cwd } : {}) });
     },
+    insertDraft: (text) => app.insertDraft(text),
+    ...(app.onHoldKey
+      ? {
+          onHoldKey: (key: "ControlRight", fn: (state: "down" | "up" | "cancel") => void) => {
+            const stop = app.onHoldKey!(key, fn);
+            const off = () => {
+              if (subs.delete(off)) stop();
+            };
+            subs.add(off);
+            return off;
+          },
+        }
+      : {}),
+    ...(app.screenNote ? { screenNote: (text: string | undefined) => app.screenNote!(text) } : {}),
     toast: (message, level = "info") => app.toast(message, level),
     // 设置里的页在设置窗口里打开，侧栏页占中间区域（同时收起设置窗口，免得盖住）
     openPage: (id) => {

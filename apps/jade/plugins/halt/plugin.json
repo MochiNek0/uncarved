@@ -1,0 +1,12 @@
+{
+  "id": "jade/halt",
+  "version": "0.1.0",
+  "api": "^2",
+  "entry": "./index.ts",
+  "config": {
+    "words": {
+      "default": [],
+      "description": "more words that stop jade when they are the whole message sent while it works, e.g. [\"enough\"]; \"stop\", \"停\" and the like always do"
+    }
+  }
+}

@@ -64,6 +64,9 @@ export interface Shared {
   described?: Record<string, NonNullable<Shared["current"]>>;
   /** 插件经 ctx.input.set 放进输入框的文字，按先后 */
   drafts: string[];
+  /** 插件经 ctx.input.insert 插进输入框的文字，按先后；typed 是输入框里现在的字 */
+  inserts: string[];
+  typed: string;
   /** 插件经 ctx.status 设置过的状态栏段落，按先后 */
   statuses: { plugin: string; segment: unknown }[];
   /** 经 ui@1.job 登记的后台的事：追加的输出（纯文字）、状态，去掉了没有 */
@@ -106,7 +109,7 @@ export default { process(ctx) {
     input: async () => undefined,
     session: ({ plugin }) => ({
       status: (segment) => void g().statuses.push({ plugin, segment }),
-      draft: { text: () => "", insert: () => {}, set: (t) => void g().drafts.push(t), hint: (t) => void g().hints.push(t) },
+      draft: { text: () => g().typed, insert: (t) => void g().inserts.push(t), set: (t) => void g().drafts.push(t), hint: (t) => void g().hints.push(t) },
       dispose: () => {},
     }),
     job: (r) => {
@@ -150,6 +153,8 @@ export async function scriptedHost(opts: { config?: Record<string, Record<string
     saved: [],
     listed: [],
     drafts: [],
+    inserts: [],
+    typed: "",
     statuses: [],
     jobs: [],
     stopJobs: false,

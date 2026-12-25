@@ -248,7 +248,7 @@ async function ungroup() {
   }
 }
 
-/** jade 走了（退出、被强行关掉）：去掉它在标签页上的标识（图标、指示层），断开 debugger */
+/** jade 走了（退出、被强行关掉）：去掉它在标签页上的标识（标签组、指示层），断开 debugger */
 async function leave() {
   if (!CAN_DRIVE) return;
   await mark(false);

@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
@@ -189,4 +189,17 @@ describe("server hardening", () => {
     expect(data.endsWith("😀")).toBe(true);
     expect(data).not.toContain("banner");
   });
+});
+
+test("in the desktop app the startup screen of the page is where the shell's was: the icon does not jump when one replaces the other", async () => {
+  const read = (f: string) => readFile(path.join(import.meta.dir, "../..", f), "utf8");
+  const [shell, page, theme] = await Promise.all([read("desktop/index.html"), read("jade/webui/web.html"), read("jade/webui/public/theme.js")]);
+  const room = /#splash \{ position: fixed; top: (\d+px); right: 0; bottom: 0;/.exec(shell)?.[1];
+  expect(room).toBeDefined();
+  expect(page).toContain(`html[data-shell] #splash { padding-top: ${room}; }`);
+  expect(theme).toContain("dataset.shell");
+  // 动画按同一个钟放
+  const clock = (js: string) => js.slice(js.indexOf("var began"));
+  expect(clock(theme).replaceAll("\r", "")).toBe(clock(await read("desktop/public/theme.js")).replaceAll("\r", ""));
+  for (const html of [shell, page]) expect(html.match(/--splash-at/g)?.length).toBeGreaterThanOrEqual(4);
 });

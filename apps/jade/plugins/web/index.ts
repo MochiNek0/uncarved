@@ -1,6 +1,6 @@
 // jade/web：web_fetch、web_search 工具和 /search 命令。
 //
-// 搜索服务的 API key 在 shell 的环境变量或 $JADE_HOME/.env 里（和 jade/models 同一个文件），/search 写进这个文件。
+// 搜索服务的 API key 在 shell 的环境变量或 ctx.secrets（$JADE_HOME/.credentials.json）里，/search 写后者。
 // web_search 总是注册，但只在配置了搜索服务时发给模型（context.build 里去掉）：这样 /search 设置之后当前会话立即能用，
 // 不用重开会话；会话的工具清单在创建时就定了。
 
@@ -12,7 +12,7 @@ import type { Pdf } from "../fs/types.ts";
 import type { Prompts } from "../prompts/types.ts";
 import type { Renderers } from "../renderers/types.ts";
 import type { SettingField, Settings } from "../settings/types.ts";
-import { envWithFile, updateEnvFile, type Env } from "./env.ts";
+import { loadKeys, saveKey, type Env } from "./env.ts";
 import { webRenderers } from "./renderers.ts";
 import { parseOrder, parseResults, SEARCH_PROVIDER_META } from "./providers.ts";
 
@@ -26,8 +26,6 @@ const ok = (text: string): Span => ({ text, style: "ok" });
 let keys: Env | undefined;
 /** 撤销当前会话里"web_search 没打开"的提示词段落；/search 打开搜索后调用 */
 let offNote: (() => void) | undefined;
-
-const envFile = (ctx: ScopeContext) => path.join(ctx.home, ".env");
 
 /** 设置页上搜索服务的名字（配置里是小写的） */
 const LABELS: Record<string, string> = { tinyfish: "TinyFish", anysearch: "AnySearch", tavily: "Tavily", exa: "Exa", firecrawl: "Firecrawl", jina: "Jina" };
@@ -47,12 +45,12 @@ export default definePlugin({
     const renderers = ctx.service<Renderers>("renderers@1");
     if (renderers) for (const r of webRenderers) renderers.tool(r);
 
-    // 桌面版设置里的"插件"页：每个搜索服务一个密钥，和 /search 写的是同一个文件
+    // 桌面版设置里的"插件"页：每个搜索服务一个密钥，和 /search 存在同一个地方
     ctx.service<Settings>("settings@1")?.register({
       title: "Web search",
       description: "Search services web_search uses, tried in order (the next takes over when one fails); web_fetch falls back to them when a page cannot be fetched directly.",
       async fields() {
-        const env = (keys ??= await envWithFile(envFile(ctx)));
+        const env = (keys ??= await loadKeys(ctx));
         const on = SEARCH_PROVIDER_META.filter((p) => env[p.env]);
         const fields: SettingField[] = [
           on.length
@@ -69,7 +67,7 @@ export default definePlugin({
             secret: true,
             saved: Boolean(env[p.env]),
             placeholder: env[p.env] ? "type a new key to replace it" : "API key",
-            ...(process.env[p.env] ? { disabled: `${p.env} is set in your shell environment, which takes precedence over ${envFile(ctx)}.` } : {}),
+            ...(process.env[p.env] ? { disabled: `${p.env} is set in your shell environment, which takes precedence over a key saved here.` } : {}),
           });
         }
         return fields;
@@ -77,12 +75,11 @@ export default definePlugin({
       async set(key, value) {
         const p = SEARCH_PROVIDER_META.find((x) => x.name === key);
         if (!p || typeof value !== "string") throw new Error(`unknown setting ${key}`);
-        if (process.env[p.env]) throw new Error(`${p.env} is set in your shell environment, which takes precedence over ${envFile(ctx)}; change or unset it there`);
-        const file = envFile(ctx);
-        const env = (keys ??= await envWithFile(file));
+        if (process.env[p.env]) throw new Error(`${p.env} is set in your shell environment, which takes precedence over a key saved here; change or unset it there`);
+        const env = (keys ??= await loadKeys(ctx));
         const k = value.trim();
         if (k && !/^[!-~]+$/.test(k)) throw new Error("the API key can only have printable ASCII characters, without spaces");
-        await updateEnvFile(file, { [p.env]: k || undefined }, env);
+        await saveKey(ctx, env, p.env, k || undefined);
         if (!k) return `${label(p.name)} removed.`;
         offNote?.();
         offNote = undefined;
@@ -94,8 +91,7 @@ export default definePlugin({
       name: "search",
       description: "set up web search services (TinyFish, AnySearch, Tavily, Exa, Firecrawl, Jina)",
       async run(_args, c) {
-        const file = envFile(ctx);
-        const env = (keys ??= await envWithFile(file));
+        const env = (keys ??= await loadKeys(ctx));
         const on = SEARCH_PROVIDER_META.filter((p) => env[p.env]);
         const name = await c.ui.select(
           {
@@ -107,27 +103,27 @@ export default definePlugin({
         const p = SEARCH_PROVIDER_META.find((x) => x.name === name);
         if (!p) return;
         // shell 里的变量盖过文件：改文件只在这个会话里看起来生效，下一个会话又变回 shell 里的值
-        if (process.env[p.env]) return `${p.env} is set in your shell environment, which takes precedence over ${file}; change or unset it there.`;
+        if (process.env[p.env]) return `${p.env} is set in your shell environment, which takes precedence over a key saved here; change or unset it there.`;
         if (env[p.env]) {
           const choice = await c.ui.select(
             {
               title: p.name,
               options: [
                 { label: "Change the API key…", value: "set" as const },
-                { label: "Remove", value: "off" as const, hint: `removes ${p.env} from ${file}` },
+                { label: "Remove", value: "off" as const, hint: `removes the saved ${p.env}` },
               ],
             },
             c.signal,
           );
           if (!choice) return;
           if (choice === "off") {
-            await updateEnvFile(file, { [p.env]: undefined }, env);
+            await saveKey(ctx, env, p.env, undefined);
             return dim(`${p.name} removed.${on.length > 1 ? "" : " Web search is off."}`);
           }
         }
         const key = (await c.ui.input({ title: `${p.name} API key`, mask: true }, c.signal))?.trim();
         if (!key) return;
-        await updateEnvFile(file, { [p.env]: key }, env);
+        await saveKey(ctx, env, p.env, key);
         offNote?.();
         offNote = undefined;
         return ok(`Web search is on with ${p.name}: web_search uses it, and web_fetch falls back to it when a page cannot be fetched directly.`);
@@ -136,7 +132,7 @@ export default definePlugin({
   },
 
   async session(ctx) {
-    const env = (keys = await envWithFile(envFile(ctx)));
+    const env = (keys = await loadKeys(ctx));
     let opts: { order?: string[]; results: number };
     try {
       opts = settings(ctx, env);

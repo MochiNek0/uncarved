@@ -1,0 +1,10 @@
+{
+  "id": "jade/voice",
+  "version": "0.1.0",
+  "api": "^2",
+  "entry": "./index.ts",
+  "client": "./client.js",
+  "provides": ["voice@1"],
+  "exposes": {"voice@1": ["state", "install", "listen", "hear", "finish", "cancel", "subscribe"]},
+  "optional": ["speech@1"]
+}

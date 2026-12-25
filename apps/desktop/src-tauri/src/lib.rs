@@ -21,6 +21,7 @@ use tauri::ipc::Channel;
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Manager, RunEvent};
 
+mod hold;
 mod update;
 
 /// 关掉 stdin 之后等 jade 自己退出这么久，过了就结束它（严格大于 jade --web 的 STOP_MS + KILL_MS + server.close）
@@ -512,6 +513,8 @@ const WEB_PERMISSIONS: &[&str] = &[
     "allow-update-pending",
     "allow-update-download",
     "allow-update-install",
+    "allow-watch-key",
+    "allow-screen-note",
 ];
 
 /// 按 UTF-8 字节上限截断，避免多字节 stderr 经百分号编码撑爆 HTTP 请求头（HTTP 431）
@@ -731,6 +734,7 @@ fn start_web(app: &AppHandle, launcher: tauri::Url) -> Result<String, String> {
 
 /// 主窗口回到启动页，`?exited=` 带上原因（启动页显示它，可以重新启动 jade）
 fn back_to_launcher(app: &AppHandle, launcher: &tauri::Url, why: &str) {
+    hold::reset(app);
     let mut back = launcher.clone();
     back.query_pairs_mut().clear().append_pair("exited", truncate_utf8(why, 3000));
     if let Some(w) = app.get_webview_window("main") {
@@ -762,6 +766,7 @@ async fn web_restart(app: AppHandle) -> Result<(), String> {
         let _guard = web.start_lock.lock().unwrap();
         let launcher = web.launcher.lock().unwrap().clone().ok_or("the start page is not known")?;
         stop_jades(&app);
+        hold::reset(&app);
         web.stopping.store(false, Ordering::SeqCst);
         let mut back = launcher;
         back.set_query(None);
@@ -1072,7 +1077,10 @@ pub fn run() {
                 || (cfg!(debug_assertions) && url.scheme() == "http" && url.host_str() == Some("localhost") && url.port() == Some(1420))
         })
         .build();
-    let app = tauri::Builder::default()
+    let builder = mic(tauri::Builder::default());
+    let app = builder
+        // 不要原始的键盘、鼠标输入（没用到）：登记了它，jade 自己的窗口在前面时，hold.rs 的键盘钩子收不到键（2026-12-24 实测）
+        .device_event_filter(tauri::DeviceEventFilter::Always)
         .plugin(nav_guard)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1090,15 +1098,23 @@ pub fn run() {
             open_link,
             update::update_download,
             update::update_pending,
-            update::update_install
+            update::update_install,
+            hold::watch_key,
+            hold::screen_note
         ])
         // 窗口先不显示（tauri.conf.json 的 visible: false），页面加载完再显示：WebView 准备好之前不出现一块白的，
         // 一出现就是 index.html 里的启动画面
         .on_page_load(|webview, payload| match payload.event() {
-            PageLoadEvent::Finished => {
+            PageLoadEvent::Finished if webview.label() == "main" => {
                 let _ = webview.window().show();
             }
             _ => {}
+        })
+        // 屏幕底部那行字是另一个窗口：主窗口关了它也关，不然程序不退出
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                hold::close_note(window.app_handle());
+            }
         })
         .build(tauri::generate_context!())
         .expect("error while building the jade desktop app");
@@ -1109,6 +1125,36 @@ pub fn run() {
             update::install_on_exit(&app.state::<update::Pending>());
         }
     });
+}
+
+/// 语音输入的麦克风：窗口只去 jade 自己的页面（nav-guard），麦克风直接答应，用户按了话筒或按住说话才会要。
+/// Windows 上不答应时 WebView2 按网址问，端口每次不同就每次都问，而且问在 jade 的窗口里，按住说话时用户看不到。
+/// Linux 的 WebKitGTK 默认可能不开 mediaDevices，没有人答应就是拒绝。macOS 另外由系统问，那句话在 Info.plist；
+/// 不在这里管时 wry 在那里什么页面、摄像头也答应。
+/// 只答应主窗口。嵌在里面的 HTML 预览要不到：iframe 没有 allow="microphone"，预览服务的 Permissions-Policy 也不许
+fn mic(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    use tauri::webview::{PermissionKind, PermissionResponse};
+    #[cfg(target_os = "linux")]
+    let builder = builder.plugin(
+        tauri::plugin::Builder::<tauri::Wry, ()>::new("mic")
+            .on_webview_ready(|webview| {
+                if webview.label() != "main" {
+                    return;
+                }
+                let _ = webview.with_webview(|w| {
+                    use webkit2gtk::{SettingsExt, WebViewExt};
+                    if let Some(settings) = WebViewExt::settings(&w.inner()) {
+                        settings.set_enable_media_stream(true);
+                    }
+                });
+            })
+            .build(),
+    );
+    builder.on_permission_request(|webview, kind| match kind {
+        PermissionKind::Microphone if webview.label() == "main" => PermissionResponse::Allow,
+        PermissionKind::Microphone | PermissionKind::Camera | PermissionKind::DisplayCapture => PermissionResponse::Deny,
+        _ => PermissionResponse::Default,
+    })
 }
 
 /// 让每个 jade 关好它的会话（关掉 stdin），直接轮询 try_wait 回收，最多等 STOP_GRACE

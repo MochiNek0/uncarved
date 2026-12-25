@@ -5,7 +5,10 @@ import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
 import { blind, movesInput, sameRect, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, REPEAT_LIMIT, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
 import { ESC_TWICE_MS, StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
-import { decodeWav, encodeWav, mergeSegments, parseSegments, parseTexts } from "../plugins/computer/speech.ts";
+import { mergeSegments } from "../plugins/speech/engine.ts";
+import { decodeWav, encodeWav } from "../plugins/speech/wav.ts";
+import { changedShare } from "../plugins/computer/changed.ts";
+import { jpeg } from "../plugins/computer/vendor.ts";
 import { MouseKeeper } from "../plugins/computer/mouse.ts";
 import { CSHARP, virtualKey, windowsDriver } from "../plugins/computer/windows.ts";
 import { HINTS } from "../plugins/computer/platform.ts";
@@ -256,6 +259,22 @@ describe("computer tool", () => {
     const { tool } = setup();
     expect(tool.effect).toBe("external");
     expect(tool.concurrency).toBe("exclusive");
+  });
+
+  test("once interrupted, the rest of a list or a script is not done, and the screen is shown", async () => {
+    for (const code of [false, true]) {
+      const { calls, driver } = fakeDriver({ elements: FORM });
+      const why = () => (calls.some((c) => c.startsWith("click")) ? "the user spoke" : undefined);
+      const tool = computerTool({ driver: () => driver, interrupted: why });
+      const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never) as Promise<ToolResult>;
+      await run({ action: "screenshot" });
+      const actions = [{ action: "click", element: 2 }, { action: "click", element: 3 }, { action: "type", text: "x" }];
+      const r = await run(code ? { code: `await look(); await act(${JSON.stringify(actions)});` } : { actions });
+      expect(r.isError).toBe(true);
+      expect(allText(r)).toContain("the user spoke");
+      expect(calls.filter((c) => /^(click|type)/.test(c))).toHaveLength(1);
+      tool.close();
+    }
   });
 
   test("screenshot returns the downscaled image as a JPEG", async () => {
@@ -2776,16 +2795,12 @@ describe("computer tool: watch", () => {
 });
 
 describe("computer: speech", () => {
-  test("parses the helper's sound field and the recognizer's output", () => {
+  test("parses the helper's sound field", () => {
     expect(parseSound("8.94,0.884,p:24680:msedge")).toEqual({ seconds: 8.94, peak: 0.884, program: { pid: 24680, name: "msedge" } });
     expect(parseSound("8.94,0.884,all")).toEqual({ seconds: 8.94, peak: 0.884 });
     expect(parseSound("1.00,0.100,all:opening%20failed")).toEqual({ seconds: 1, peak: 0.1, fallback: "opening failed" });
     expect(parseSound("!finding%20the%20speakers%20failed")).toEqual({ error: "finding the speakers failed" });
     expect(parseSound("")).toEqual({ error: "the sound could not be recorded" });
-    const vad = ["Started", "1.126 -- 4.268", "4.998 -- 8.620", "Saved to vad-out.wav"].join(String.fromCharCode(13, 10));
-    expect(parseSegments(vad)).toEqual([{ start: 1.126, end: 4.268 }, { start: 4.998, end: 8.62 }]);
-    const asr = ['{"lang": "<|zh|>", "text": "家人们这款收纳盒真的太好用了", "tokens": []}', "not json", '{"text": "<|nospeech|>"}'].join(String.fromCharCode(10));
-    expect(parseTexts(asr)).toEqual(["家人们这款收纳盒真的太好用了", ""]);
   });
 
   test("joins pieces split at short pauses back into sentences, up to 6 s", () => {
@@ -2818,5 +2833,185 @@ describe("computer: speech", () => {
     expect(down.length).toBe(1600);
     expect(down[800]!).toBeCloseTo(0.5, 5);
     expect(() => decodeWav(Buffer.from("nope"))).toThrow("not a wav file");
+  });
+});
+
+describe("while the user holds a key", () => {
+  function scene(holding: () => boolean, interrupted?: () => string | undefined) {
+    const { calls, driver } = fakeDriver({ elements: FORM });
+    let asked = 0;
+    driver.holding = async () => (asked++, holding());
+    const tool = computerTool({ driver: () => driver, ...(interrupted ? { interrupted } : {}) });
+    const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never) as Promise<ToolResult>;
+    return { run, asked: () => asked, clicks: () => calls.filter((c) => c.startsWith("click")) };
+  }
+
+  test("the next step waits until it is let go", async () => {
+    let left = 3;
+    const s = scene(() => left-- > 0);
+    await s.run({ action: "screenshot" });
+    left = 3;
+    expect((await s.run({ action: "click", element: 3 })).isError).toBeFalsy();
+    expect(s.clicks()).toHaveLength(1);
+    expect(s.asked()).toBeGreaterThanOrEqual(4);
+  });
+
+  test("stopping jade while it waits for the key stops at once", async () => {
+    const { calls, driver } = fakeDriver({ elements: FORM });
+    let holding = false;
+    driver.holding = async () => holding;
+    driver.check = async () => {
+      if (holding) throw new StoppedError("esc");
+    };
+    const tool = computerTool({ driver: () => driver });
+    const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never) as Promise<ToolResult>;
+    await run({ action: "screenshot" });
+    holding = true;
+    const at = Date.now();
+    await run({ action: "click", element: 3 }).catch(() => undefined);
+    expect(Date.now() - at).toBeLessThan(5_000);
+    expect(calls.filter((c) => c.startsWith("click"))).toEqual([]);
+  });
+
+  test("what the user said meanwhile stops the step that was waiting", async () => {
+    let said: string | undefined;
+    let polls = 0;
+    const s = scene(() => {
+      if (++polls === 2) said = "the user has just said something";
+      return true;
+    }, () => said);
+    await s.run({ action: "screenshot" });
+    polls = 0;
+    said = undefined;
+    const r = await s.run({ actions: [{ action: "click", x: 50, y: 300 }] });
+    expect(firstText(r)).toContain("the user has just said something");
+    expect(s.clicks()).toHaveLength(0);
+  });
+});
+
+describe("looking again before a click", () => {
+  /** 白底，box（截图坐标）里涂黑 */
+  const picture = (...boxes: [number, number, number, number][]) => {
+    const data = Buffer.alloc(1280 * 720 * 4, 255);
+    for (const [x, y, w, h] of boxes) for (let j = y; j < y + h; j++) data.fill(0, (j * 1280 + x) * 4, (j * 1280 + x + w) * 4);
+    return Buffer.from(jpeg.encode({ data, width: 1280, height: 720 }, 80).data);
+  };
+  const blank = picture();
+
+  /** 模型看过 before，过了 later 毫秒屏幕成了 after（控件成了 list） */
+  async function scene(after: Buffer, o: { list?: Element[]; later?: number; recheck?: boolean; playing?: boolean; fail?: Error } = {}) {
+    const { calls, driver } = fakeDriver({ elements: FORM });
+    let data: Buffer = blank;
+    // 在放动画：三帧轮着来，隔一张也不一样
+    let frame = 0;
+    const frames = [blank, after, picture([600, 190, 20, 60])];
+    let list = FORM;
+    const shot = driver.screenshot.bind(driver);
+    driver.screenshot = async (...a) => ({ ...(await shot(...a)), data: o.playing && data !== blank ? frames[++frame % 3]! : data });
+    let reads = 0;
+    let fail: Error | undefined;
+    driver.elements = async () => {
+      reads++;
+      if (fail) throw fail;
+      return list;
+    };
+    const tool = computerTool({ driver: () => driver, ...(o.recheck === false ? { recheck: false } : {}) });
+    const run = (input: unknown) => tool.execute(input, { signal: new AbortController().signal } as never) as Promise<ToolResult>;
+    const real = Date.now;
+    await run({ action: "screenshot" });
+    data = after;
+    list = o.list ?? FORM;
+    fail = o.fail;
+    reads = 0;
+    calls.length = 0;
+    // 每次点之前模型都想了这么久
+    let late = 0;
+    const click = async (input: object) => {
+      late += o.later ?? 3000;
+      Date.now = () => real() + late;
+      try {
+        return await run({ action: "click", ...input });
+      } finally {
+        Date.now = real;
+      }
+    };
+    return { calls, click, reads: () => reads, clicks: () => calls.filter((c) => c.startsWith("click")) };
+  }
+  // Submit 在截图的 (20..80, 280..320)
+  const OVER: [number, number, number, number] = [0, 250, 200, 100];
+
+  test("a screen that did not change, or changed elsewhere, is clicked without reading the controls again", async () => {
+    for (const after of [blank, picture([900, 100, 200, 200])]) {
+      const s = await scene(after);
+      const r = await s.click({ element: 3 });
+      expect(r.isError).toBeFalsy();
+      // 点完以后的那一次
+      expect(s.reads()).toBe(1);
+      expect(s.clicks()).toEqual(["click 100 600 left 1"]);
+    }
+  });
+
+  test("an element is found again where it is now, or not clicked when it is gone", async () => {
+    const moved = await scene(picture(OVER), { list: FORM.map((e) => (e.name === "Submit" ? { ...e, y: e.y + 200 } : e)) });
+    await moved.click({ element: 3 });
+    expect(moved.clicks()).toEqual(["click 100 800 left 1"]);
+
+    const gone = await scene(picture(OVER), { list: FORM.slice(0, 2) });
+    const r = await gone.click({ element: 3 });
+    expect(r.isError).toBe(true);
+    expect(allText(r)).toContain("is no longer there (it changed by itself since you looked)");
+    expect(gone.clicks()).toEqual([]);
+  });
+
+  test("when the place changed and the controls cannot be read, an element is not clicked where it was; a stop is a stop", async () => {
+    for (const [fail, said] of [[new Error("no window"), "could not be read again"], [new StoppedError("esc"), "stopped"]] as const) {
+      const s = await scene(picture(OVER), { fail });
+      const r = await s.click({ element: 3 }).catch((e: Error) => ({ isError: true, content: e.message }) as ToolResult);
+      expect(r.isError).toBe(true);
+      expect((typeof r.content === "string" ? r.content : allText(r)).toLowerCase()).toContain(said);
+      expect(s.clicks()).toEqual([]);
+    }
+  });
+
+  test("after doing something else, a place that was refused is refused again when it changes", async () => {
+    const s = await scene(picture([590, 190, 60, 60]), { playing: true });
+    expect((await s.click({ x: 600, y: 200 })).isError).toBe(true);
+    expect((await s.click({ x: 900, y: 600 })).isError).toBeFalsy();
+    expect((await s.click({ x: 600, y: 200 })).isError).toBe(true);
+    expect(s.clicks()).toHaveLength(1);
+  });
+
+  test("coordinates whose place changed are refused once, then taken at the model's word", async () => {
+    // 在放动画：每截一次都不一样
+    const s = await scene(picture([590, 190, 60, 60]), { playing: true });
+    const r = await s.click({ x: 600, y: 200 });
+    expect(r.isError).toBe(true);
+    expect(allText(r)).toContain("changed by itself since the screenshot you used");
+    expect(s.clicks()).toEqual([]);
+    // 这次给的坐标按拒绝时交回的截图（又是另一帧）：还是变了，照点
+    expect((await s.click({ x: 602, y: 201 })).isError).toBeFalsy();
+    expect(s.clicks()).toHaveLength(1);
+  });
+
+  test("coordinates on a control that is still there are clicked although it looks different", async () => {
+    const s = await scene(picture(OVER));
+    expect((await s.click({ x: 50, y: 300 })).isError).toBeFalsy();
+    expect(s.clicks()).toEqual(["click 100 600 left 1"]);
+  });
+
+  test("right after the look, or turned off, nothing is compared", async () => {
+    for (const o of [{ later: 0 }, { recheck: false }]) {
+      const s = await scene(picture(OVER), { ...o, list: FORM.slice(0, 2) });
+      expect((await s.click({ element: 3 })).isError).toBeFalsy();
+      expect(s.clicks()).toHaveLength(1);
+    }
+  });
+
+  test("a blinking caret is not a change, a button with another word is", () => {
+    const img = (...b: [number, number, number, number][]) => jpeg.decode(picture(...b), { useTArray: true });
+    const box = { x: 600, y: 300, width: 120, height: 40 };
+    expect(changedShare(img(), img([610, 310, 2, 20]), box)).toBeLessThan(0.03);
+    expect(changedShare(img(), img([630, 310, 40, 14]), box)).toBeGreaterThan(0.1);
+    expect(changedShare(img(), img(), { x: 5000, y: 0, width: 5, height: 5 })).toBe(0);
   });
 });

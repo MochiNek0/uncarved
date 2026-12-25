@@ -30,6 +30,23 @@ import "./styles.css";
 lockWheelAxis();
 autoHideScrollbars();
 
+const net = messages(
+  {
+    lost: "the connection to jade --web was lost",
+    noConnect: "could not connect to jade --web",
+    termEarly: "the terminal exited before it started",
+    termFailed: "the terminal could not start",
+    termClosed: "the terminal connection closed",
+  },
+  {
+    lost: "和 jade --web 的连接断了",
+    noConnect: "连不上 jade --web",
+    termEarly: "终端还没开始就退出了",
+    termFailed: "终端启动不了",
+    termClosed: "终端的连接断了",
+  },
+);
+
 /** 在桌面版的窗口里（Tauri 把它的脚本也注进了这一页） */
 const inShell = "__TAURI_INTERNALS__" in window;
 
@@ -81,7 +98,7 @@ const wsSpawn: Spawn = (cwd, on) =>
       }
       on.line(line);
     };
-    ws.onclose = () => exit(null, "the connection to jade --web was lost");
+    ws.onclose = () => exit(null, net().lost);
     resolve({
       write(line) {
         if (ws.readyState === WebSocket.OPEN) ws.send(line);
@@ -172,22 +189,22 @@ function startWebTerm(
         if (typeof msg.data === "string") on.data(msg.data);
       } else if (msg.type === "exit") {
         if (state !== "open") {
-          closeWith("the terminal exited before it started");
+          closeWith(net().termEarly);
           return;
         }
         state = "closed";
         on.exit(typeof msg.code === "number" ? msg.code : null);
       } else if (msg.type === "error") {
-        closeWith(msg.message || "the terminal could not start");
+        closeWith(msg.message || net().termFailed);
       }
     };
-    ws.onerror = () => closeWith("could not connect to jade --web");
+    ws.onerror = () => closeWith(net().noConnect);
     ws.onclose = () => {
       if (state === "closed") return;
       const wasOpen = state === "open";
       state = "closed";
       if (wasOpen) on.exit(null);
-      else reject(new Error("the terminal connection closed"));
+      else reject(new Error(net().termClosed));
     };
   });
 }
@@ -338,6 +355,38 @@ const protect = () => invoke<void>("plugin:window|set_content_protected", { labe
 /** 藏起窗口后再等这么久才让 jade 截图 */
 const CONCEAL_SETTLE_MS = 80;
 
+/** 在任何窗口里按住一个键：壳认，经事件告诉这一页。没人听了就叫它别看键盘 */
+const holds = new Set<{ key: string; fn: (state: "down" | "up" | "cancel") => void }>();
+// 一条做完再发下一条：同时发的几条先后不定，换会话时先关后开，"关"后到就再也按不出来了
+let watching: Promise<unknown> = Promise.resolve();
+const watchKeys = () => (watching = watching.then(() => invoke<void>("watch_key", { on: holds.size > 0 })).catch(() => {}));
+const onHoldKey = (key: string, fn: (state: "down" | "up" | "cancel") => void) => {
+  const h = { key, fn };
+  holds.add(h);
+  if (holds.size === 1) void watchKeys();
+  return () => {
+    if (holds.delete(h) && !holds.size) void watchKeys();
+  };
+};
+/** 屏幕底部的一行字。也一条做完再发下一条：第一次要建窗口，后发的"收起"先到就再也收不掉了 */
+let noting: Promise<unknown> = Promise.resolve();
+const screenNote = (text: string | undefined) => void (noting = noting.then(() => invoke<void>("screen_note", { text: text ?? null })).catch(() => {}));
+const holdable = inShell && /Windows/.test(navigator.userAgent);
+if (holdable) {
+  void watchKeys();
+  // 上一次的页面没来得及收起的
+  screenNote(undefined);
+  void listen<{ key: string; state: "down" | "up" | "cancel" }>("hold-key", (e) => {
+    for (const h of [...holds]) {
+      try {
+        if (h.key === e.payload.key) h.fn(e.payload.state);
+      } catch (err) {
+        console.warn("a hold-key listener failed:", err);
+      }
+    }
+  }).catch(() => {});
+}
+
 const client = inShell ? { name: "jade-desktop", version: shellVersion ?? info.version ?? "0" } : { name: "jade-web", version: info.version ?? "0" };
 const app = createApp(wsSpawn, {
   storage,
@@ -354,6 +403,7 @@ const app = createApp(wsSpawn, {
         restartJade: () => invoke<void>("web_restart"),
       }
     : {}),
+  ...(holdable ? { onHoldKey, screenNote } : {}),
 });
 
 /** 读一张附件图片（选的、拖进来的，绝对路径）：jade 那边检查类型和大小，原样给字节 */

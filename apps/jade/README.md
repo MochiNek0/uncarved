@@ -23,7 +23,7 @@ bun add -g @uncarved/jade
 
 ## 配置模型
 
-在 jade 里用 `/model` 配置，或者把 [.env.example](https://github.com/MochiNek0/uncarved/blob/main/.env.example) 复制到 `~/.jade/.env` 后填写（`/model` 也写这个文件）。三家任选其一：
+在 jade 里用 `/model` 配置，或者把 [.env.example](https://github.com/MochiNek0/uncarved/blob/main/.env.example) 复制到 `~/.jade/.env` 后填写（jade 启动时导入到 `models.json` 和 `.credentials.json`，然后从 `.env` 里去掉）。三家任选其一：
 
 | 服务 | 环境变量 |
 |---|---|

@@ -11,18 +11,19 @@
 
 import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Block, Usage } from "uncarved";
+import type { Block, Usage, UserInput } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
 import type { Commands } from "../commands/types.ts";
 import type { Models } from "../models/types.ts";
 import type { Renderers } from "../renderers/types.ts";
 import type { SettingField, Settings } from "../settings/types.ts";
+import type { SpeechService } from "../speech/types.ts";
 import type { Bridge } from "./browser.ts";
 import type { Control, ComputerProgress } from "./delegate.ts";
 import { older as olderVersion } from "./version.ts";
+import { changeConfig } from "./home-files.ts";
 import { describeSteps, KEEP_READS, USE_COMPUTER } from "./describe.ts";
 import type { Driver } from "./driver.ts";
 import { MouseKeeper } from "./mouse.ts";
@@ -309,6 +310,9 @@ function browserStatus(): string {
   );
 }
 
+/** 没有 speech@1（jade/speech 停用了） */
+const NO_SPEECH = "Speech recognition comes from the jade/speech plugin, which is not on.";
+
 export default definePlugin({
   async process(ctx) {
     on = ctx.config.enabled === true || process.env.JADE_COMPUTER === "1";
@@ -320,13 +324,13 @@ export default definePlugin({
     const configFile = path.join(ctx.home, "config.json");
     /** 开、关（/computer on|off 和设置页）：从下一个会话起 */
     const turn = async (value: boolean) => {
-      await setConfig(configFile, { enabled: value });
+      await changeConfig(configFile, "jade/computer", (now) => ({ ...now, enabled: value }));
       on = value || process.env.JADE_COMPUTER === "1";
       await startBrowser();
     };
     /** 换个人资料：从下一轮起。undefined：用户最近在用的 */
     const chooseProfile = async (key: string | undefined) => {
-      await setConfig(configFile, { browserProfile: key });
+      await changeConfig(configFile, "jade/computer", (now) => ({ ...now, browserProfile: key }));
       browserProfile = key;
       launchFailedAt = 0;
     };
@@ -362,15 +366,15 @@ export default definePlugin({
               options: [{ label: "Auto (the one you used last)", value: "" }, ...profiles.map((p) => ({ label: p.connected ? `${p.label}, connected` : p.label, value: p.key }))],
             });
           }
-          const speech = await import("./speech.ts");
-          const installed = speech.speechInstalled(ctx.home);
-          fields.push({
+          const speech = ctx.service<SpeechService>("speech@1")?.state();
+          const installed = speech?.installed;
+          if (speech) fields.push({
             kind: "action",
             key: "speech",
             label: "Speech recognition",
             hint: installed
-              ? `Installed in ${speech.speechDir(ctx.home)}: watch turns what is said into text on this computer.`
-              : `Lets watch hear the sound playing and turn speech into text, on this computer (downloads about ${speech.DOWNLOAD_MB} MB).`,
+              ? `Installed in ${speech.dir}: watch turns what is said into text on this computer.`
+              : `Lets watch hear the sound playing and turn speech into text, on this computer (downloads about ${speech.downloadMB} MB).`,
             button: installed ? "Installed" : "Install",
             ...(installed ? { disabled: "Already installed." } : {}),
           });
@@ -390,9 +394,10 @@ export default definePlugin({
       },
       async run(key, o) {
         if (key !== "speech" || platform !== "windows") throw new Error(`unknown action ${key}`);
-        const speech = await import("./speech.ts");
-        if (speech.speechInstalled(ctx.home)) return "Speech recognition is already installed.";
-        await speech.installSpeech(ctx.home, o.signal, o.progress);
+        const speech = ctx.service<SpeechService>("speech@1");
+        if (!speech) throw new Error(NO_SPEECH);
+        if (speech.state().installed) return "Speech recognition is already installed.";
+        await speech.install(o.signal, (line) => o.progress(line));
         return "Speech recognition is installed: watch now also turns what is said into text.";
       },
     });
@@ -442,26 +447,25 @@ export default definePlugin({
         if (arg === "speech") {
           // watch 听声音用的本地转写程序和模型：用户要了才下载
           if (platform !== "windows") return "Hearing the sound in watch is only available on Windows.";
-          const speech = await import("./speech.ts");
-          if (speech.speechInstalled(ctx.home)) return `Speech recognition is installed in ${speech.speechDir(ctx.home)}: watch turns what is said into text on this computer.`;
+          const speech = ctx.service<SpeechService>("speech@1");
+          if (!speech) return NO_SPEECH;
+          if (speech.state().installed) return `Speech recognition is installed in ${speech.state().dir}: watch turns what is said into text on this computer.`;
           try {
-            await speech.installSpeech(ctx.home, cmd.signal, (line) => (cmd.progress ? cmd.progress(line) : cmd.print(line)));
+            await speech.install(cmd.signal, (line) => (cmd.progress ? cmd.progress(line) : cmd.print(line)));
           } catch (e) {
             return `Could not install speech recognition: ${e instanceof Error ? e.message : String(e)}`;
           }
-          return `Speech recognition is installed in ${speech.speechDir(ctx.home)}. From now on, watch also records the sound playing on the computer and turns what is said into text, on this computer.`;
+          return `Speech recognition is installed in ${speech.state().dir}. From now on, watch also records the sound playing on the computer and turns what is said into text, on this computer.`;
         }
         const env = process.env.JADE_COMPUTER === "1" ? " JADE_COMPUTER=1 keeps it on whatever config.json says." : "";
         if (!arg) {
           const linux = platform === "linux" ? (await import("./linux.ts")).linuxNotes() : "";
-          const speech =
-            on && platform === "windows"
-              ? await import("./speech.ts").then((m) =>
-                  m.speechInstalled(ctx.home)
-                    ? "Speech: installed; watch turns what is said into text on this computer.\n"
-                    : `Speech: not installed, so watch does not hear the sound. /computer speech downloads local speech recognition (about ${m.DOWNLOAD_MB} MB).\n`,
-                )
-              : "";
+          const heard = on && platform === "windows" ? ctx.service<SpeechService>("speech@1")?.state() : undefined;
+          const speech = !heard
+            ? ""
+            : heard.installed
+              ? "Speech: installed; watch turns what is said into text on this computer.\n"
+              : `Speech: not installed, so watch does not hear the sound. /computer speech downloads local speech recognition (about ${heard.downloadMB} MB).\n`;
           return (
             `Computer use (beta) is ${on ? "on" : "off"}.${env}\n` +
             "When on, the model hands screen work to a sub-agent (use_computer) that sees screenshots and clicks and types; each action goes through approval like other tools.\n" +
@@ -503,6 +507,7 @@ export default definePlugin({
         if (p?.kind === "computer-wait") return `  ↳ waiting: another session${p.pid ? ` (process ${p.pid})` : ""} is using the screen`;
         if (p?.kind === "computer-start") return "  ↳ starting";
         if (p?.kind === "computer-model") return "  ↳ thinking";
+        if (p?.kind === "computer-said") return "  ↳ passed on what you said";
         if (p?.kind === "computer-step") return `  ↳ ${p.decision === "deny" ? "✗ " : ""}${describeSteps(p.input)}`;
         return undefined;
       },
@@ -511,7 +516,7 @@ export default definePlugin({
 
   async session(ctx) {
     if (!enabled()) return;
-    const { childEffort, elideBatch, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, systemPrompt, TEXT_ONLY_USE, textReader, useComputerTool } = await import("./delegate.ts");
+    const { childEffort, elideBatch, KEEP_LOOKS, MAX_ROUNDS, repliesThisTurn, SAID_STOP, systemPrompt, TEXT_ONLY_USE, textReader, useComputerTool } = await import("./delegate.ts");
     const models = ctx.service<Models>("models@1");
     // 子会话用的模型（配置 model）：/model 保存过的名字，或当前服务上的另一个模型；不设时用会话的模型。
     // 配了就当它能看图片：models@1 只知道会话模型的 vision，配置的模型是用户特意为看屏幕选的
@@ -552,17 +557,41 @@ export default definePlugin({
             return res.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("");
           }
         : undefined;
+      /**
+       * 转来、模型还没读到的话。sending：发出去了、还没进日志的有几条；inbox：进了，读到没有看收件箱
+       * （state() 要拷贝整段历史，没转来过话时不查）
+       */
+      let sending = 0;
+      let inbox = false;
+      const unread = () => {
+        if (inbox && sending === 0 && ctx.session.state().inbox.length === 0) inbox = false;
+        return sending > 0 || inbox;
+      };
+      /**
+       * 内核在驱动这一轮：从第一次请求模型到这一轮结束。刚开始的那一小段（任务记下了、还没请求）和收尾时，
+       * join 会把话排成另外的一轮：这一轮里一直等不到它，之后又没有屏幕锁、没人看着就动起来
+       */
+      let driving = false;
+      ctx.session.subscribe((n) => {
+        if (n.type !== "event") return;
+        if (n.event.type === "model.requested") driving = true;
+        else if (n.event.type === "turn.ended") {
+          driving = false;
+          sending = 0;
+        } else if (n.event.type === "input.received" && sending > 0 && (n.event.data as UserInput).kind === "message") {
+          sending--;
+          inbox = true;
+        }
+      });
       const { computerTool, elideOldLooks, elideOldReads, KEEP_TEXTS } = await import("./tool.ts");
       await loadDriver();
       // watch 听声音：Windows 才能录；配置 hear: false 时不录也不提
-      const home = ctx.home;
-      const speechMod =
-        platform === "windows" && ctx.config.hear !== false && ctx.config.hear !== "false" ? await import("./speech.ts") : undefined;
-      const speech = speechMod
+      const ears = platform === "windows" && ctx.config.hear !== false && ctx.config.hear !== "false" ? ctx.service<SpeechService>("speech@1") : undefined;
+      const speech = ears
         ? {
-            ready: () => speechMod.speechInstalled(home),
-            transcribe: (wav: string, signal: AbortSignal) => speechMod.transcribe(home, wav, signal),
-            install: `/computer speech (it downloads about ${speechMod.DOWNLOAD_MB} MB)`,
+            ready: () => ears.state().installed,
+            transcribe: (wav: string, signal: AbortSignal) => ears.transcribe(wav, signal),
+            install: `/computer speech (it downloads about ${ears.state().downloadMB} MB)`,
           }
         : undefined;
       // 截图上的编号、点击处的红圈：配置 labels: false、ring: false 时不画（评测台比较有没有它们）
@@ -582,8 +611,27 @@ export default definePlugin({
         ...(jadeBrowser ? { jadeBrowser: true } : {}),
         // 整个 use_computer 做完把鼠标放回原处（用户这期间没动过时）；配置 restoreMouse: false 不放
         ...(off(ctx.config.restoreMouse) ? {} : { mouse }),
+        // 点之前看目标附近的画面变了没有；配置 recheck: false 不看（评测台比较用）
+        ...(off(ctx.config.recheck) ? { recheck: false } : {}),
+        interrupted: () => (unread() ? SAID_STOP : undefined),
       });
       ctx.kernel.tool(tool);
+      // 用户中途说的话（主会话那边转来）并进这一轮，在下一批工具结果之后交给模型（宪法 4.4）
+      control.steer = (content) => {
+        if (!driving) return false;
+        sending++;
+        void ctx.session.send({ kind: "message", content }, { join: true }).catch((e) => {
+          sending = Math.max(0, sending - 1);
+          ctx.report(`could not pass on what the user said: ${e instanceof Error ? e.message : String(e)}`);
+        });
+        return true;
+      };
+      // 话到的时候模型可能已经想好了下一步：那是没听到这句话时的打算，不做
+      ctx.kernel.hook({
+        kind: "gate",
+        point: "tool.gate",
+        fn: () => (unread() ? { decision: "deny", reason: SAID_STOP } : { decision: "abstain" }),
+      });
       active = tool;
       await ctx.effect(() => () => {
         if (active === tool) active = undefined;
@@ -649,6 +697,8 @@ export default definePlugin({
     ctx.kernel.tool({
       ...useComputer,
       execute: async (input, tctx) => {
+        // 从排队等屏幕起就收用户中途说的话
+        const deaf = useComputer.listen();
         const { withScreen, ScreenBusy } = await import("./lock.ts");
         try {
           return await withScreen(
@@ -675,6 +725,8 @@ export default definePlugin({
         } catch (e) {
           if (e instanceof ScreenBusy) return { content: `${e.message}. Tell the user, or try again later.`, isError: true };
           throw e;
+        } finally {
+          deaf();
         }
       },
     });
@@ -696,6 +748,11 @@ export default definePlugin({
         // 不然这段算在交任务时的第一眼上。只发只读的 idle：不截图、不动键鼠。
         // 只有 Windows：Wayland 上辅助进程一起来就要开远程桌面会话（GNOME 顶栏出现共享图标，KDE 弹窗问用户），没用到 computer 时不该有
         if (platform === "windows" && e.type === "input.received" && available()) void prewarm();
+        // 正在操作电脑时用户说的话：主会话要等 use_computer 做完才看得到，先转给子会话。话从哪来的（打字、别的插件）都一样
+        if (e.type === "input.received") {
+          const input = e.data as UserInput;
+          if (input.kind === "message") useComputer.said(input.content.filter((b) => b.origin.by === "user"));
+        }
         if (e.type !== "turn.ended") return;
         // 前面子会话的前情只带给同一轮里的下一个：下一轮是用户的新请求，屏幕也可能变了
         useComputer.newTurn();
@@ -729,21 +786,4 @@ async function prewarm(): Promise<void> {
     const d = (driver ??= newDriver());
     await d.idle?.(new AbortController().signal);
   } catch {}
-}
-
-/** 改 config.json 里 "jade/computer" 的几项（undefined：去掉那项），别的配置原样留下；先写临时文件再改名 */
-async function setConfig(file: string, change: Record<string, unknown>): Promise<void> {
-  let raw: Record<string, unknown> = {};
-  try {
-    raw = JSON.parse(await readFile(file, "utf8"));
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-  }
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("expected an object of plugin ids");
-  const section = raw["jade/computer"];
-  raw["jade/computer"] = { ...(typeof section === "object" && section !== null && !Array.isArray(section) ? section : {}), ...change };
-  await mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  await writeFile(tmp, JSON.stringify(raw, null, 2) + "\n");
-  await rename(tmp, file);
 }

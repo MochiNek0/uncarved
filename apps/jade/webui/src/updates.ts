@@ -4,6 +4,9 @@
 // 自动检查每 6 小时一次，结果按通道记在 localStorage；设置的"关于"里可以关掉，也可以马上查
 
 import type { UpdateChannel } from "@uncarved/jade-api";
+import { messages } from "./i18n.ts";
+
+const m = messages({ answered: (status: number) => `GitHub answered ${status}` }, { answered: (status) => `GitHub 返回了 ${status}` });
 
 export const REPO = "MochiNek0/uncarved";
 export const TAG_PREFIX = "desktop-v";
@@ -92,7 +95,7 @@ export function newestRelease(list: unknown, channel: UpdateChannel = DEFAULT_CH
 
 export async function fetchNewest(channel: UpdateChannel = DEFAULT_CHANNEL, fetcher: typeof fetch = fetch): Promise<Release | undefined> {
   const res = await fetcher(RELEASES_URL, { headers: { accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(TIMEOUT_MS) });
-  if (!res.ok) throw new Error(`GitHub answered ${res.status}`);
+  if (!res.ok) throw new Error(m().answered(res.status));
   return newestRelease(await res.json(), channel);
 }
 

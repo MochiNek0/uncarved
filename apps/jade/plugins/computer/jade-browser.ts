@@ -209,7 +209,7 @@ export const OVERLAY_ID = "__jade_overlay";
 /**
  * 用户的 Chrome 里 jade 的窗口上的指示（2026-12-23，用户说完全看不出扩展在干什么）：视口一圈边框和光晕表示 jade 在操作、一个移到要点的地方的圈、
  * 底下中间一行字说在做什么（字是 ::after 的 content，不在 DOM 文字里，innerText、dom.js 都读不到）。pointer-events: none，不挡点击。
- * 标签栏上看哪个标签页是 jade 在用的：图标换成 jade 的，去掉时换回来；扩展还把它放进 jade 标签组（background.js 的 mark），做完解散。
+ * 标签栏上看哪个标签页是 jade 在用的：扩展把它放进 jade 标签组（background.js 的 mark），做完解散；页面自己的图标、标题不动。
  * 颜色是吉祥物的玉色（plugins/tui/mascot.ts）：主色 #00a86b，白字的底用深一级的 #00744c，小字才看得清。
  * 截图前藏起来（veil），模型看到的是页面本身。__jadeOverlay({ text, x, y }) 更新，{ veil: true / false } 藏 / 显，{ clear: true } 去掉
  */
@@ -244,49 +244,10 @@ const overlaySource = () => (overlayCache ??= `(() => {
     (document.documentElement || document).appendChild(o);
     return o;
   };
-  const MARK = "${ICON_ID}", KEPT = "data-jade-rel";
-  const JADE = "data:image/png;base64,${iconData()}", PLAIN = "${PLAIN_ICON}";
-  const NAME = "${TITLE_MARK}";
-  let back, blocked = false;
-  // 页面自己的图标改掉 rel，不然 Chrome 会按大小挑，不一定用 jade 的。每一步都看一遍：页面中途可能换图标
-  const mark = () => {
-    if (!document.head) return;
-    clearTimeout(back);
-    for (const l of document.querySelectorAll("link[rel~=icon]")) if (l.id !== MARK) { l.setAttribute(KEPT, l.getAttribute("rel")); l.setAttribute("rel", "jade-kept"); }
-    const had = document.getElementById(MARK);
-    if (had) { if (had.getAttribute("href") !== JADE) had.href = JADE; entitle(); return; }
-    const l = document.createElement("link");
-    l.id = MARK;
-    l.rel = "icon";
-    l.href = JADE;
-    document.head.append(l);
-    // 内容策略（CSP 的 img-src）不许 data: 图片的网站换不了图标：改在标题前面写。用一张图试，拦不拦和图标一样
-    const probe = new Image();
-    probe.onerror = () => { if (document.getElementById(MARK) === l && l.getAttribute("href") === JADE) { blocked = true; entitle(); } };
-    probe.src = JADE;
-  };
-  // 页面中途改标题（未读数）：每一步补上
-  const entitle = () => { if (blocked && !document.title.startsWith(NAME)) document.title = NAME + document.title; };
-  const unmark = () => {
-    blocked = false;
-    if (document.title.startsWith(NAME)) document.title = document.title.slice(NAME.length);
-    const mine = document.getElementById(MARK);
-    if (!mine) return;
-    // 页面原来的图标加载不出来（很多网站没有 /favicon.ico）时 Chrome 一直留着上一个：先换成普通的地球，再换回去
-    mine.href = PLAIN;
-    clearTimeout(back);
-    back = setTimeout(() => {
-      const kept = document.querySelectorAll("link[" + KEPT + "]");
-      // 页面没写图标时 Chrome 用的是 /favicon.ico。先删自己的再换回：Chrome 只在加图标时重新挑，删的时候不挑
-      if (kept.length) mine.remove(); else { mine.removeAttribute("id"); mine.href = "/favicon.ico"; }
-      for (const l of kept) { l.setAttribute("rel", l.getAttribute(KEPT)); l.removeAttribute(KEPT); }
-    }, 400);
-  };
   globalThis.__jadeOverlay = (a) => {
-    if (a.clear) { const o = document.getElementById(ID); if (o) o.remove(); unmark(); return true; }
+    if (a.clear) { const o = document.getElementById(ID); if (o) o.remove(); return true; }
     const o = make();
     styled();
-    mark();
     if (a.veil !== undefined) {
       o.style.visibility = a.veil ? "hidden" : "visible";
       // 藏起来以后等画面重画（两帧；后台的窗口不跑 requestAnimationFrame，最多等 100 ms）再截图
@@ -305,26 +266,25 @@ const overlaySource = () => (overlayCache ??= `(() => {
 /** 页面里录到的声音（16 kHz 单声道 16 位的 PCM，base64）存成 wav */
 async function saveSound(pcm: string, wav: string): Promise<Sound> {
   const raw = Buffer.from(pcm, "base64");
-  const samples = new Float32Array(raw.length >> 1);
+  const n = raw.length >> 1;
   let peak = 0;
-  for (let i = 0; i < samples.length; i++) {
-    samples[i] = raw.readInt16LE(i * 2) / 32768;
-    peak = Math.max(peak, Math.abs(samples[i]!));
-  }
-  const { encodeWav } = await import("./speech.ts");
-  await writeFile(wav, encodeWav(samples));
-  return { seconds: samples.length / 16000, peak, video: true };
+  for (let i = 0; i < n; i++) peak = Math.max(peak, Math.abs(raw.readInt16LE(i * 2)) / 32768);
+  const head = Buffer.alloc(44);
+  head.write("RIFF", 0, "ascii");
+  head.writeUInt32LE(36 + n * 2, 4);
+  head.write("WAVEfmt ", 8, "ascii");
+  head.writeUInt32LE(16, 16);
+  head.writeUInt16LE(1, 20); // PCM
+  head.writeUInt16LE(1, 22); // 单声道
+  head.writeUInt32LE(16_000, 24);
+  head.writeUInt32LE(32_000, 28);
+  head.writeUInt16LE(2, 32);
+  head.writeUInt16LE(16, 34);
+  head.write("data", 36, "ascii");
+  head.writeUInt32LE(n * 2, 40);
+  await writeFile(wav, Buffer.concat([head, raw.subarray(0, n * 2)]));
+  return { seconds: n / 16_000, peak, video: true };
 }
-
-/** jade 换上的标签页图标（<link>）的 id */
-const ICON_ID = "__jade_icon";
-/** 换不了图标的网站上，标签页标题前面加的；dom.js、title() 读标题时去掉 */
-const TITLE_MARK = "🟢 jade · ";
-/** 换回页面的图标之前先换上的：灰色的地球 */
-const PLAIN_ICON =
-  "data:image/svg+xml," +
-  encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#5f6368" stroke-width="1.3"><circle cx="8" cy="8" r="6.5"/><ellipse cx="8" cy="8" rx="3" ry="6.5"/><path d="M1.5 8h13"/></svg>');
-const iconData = () => readFileSync(fileURLToPath(new URL("./extension/icons/icon32.png", import.meta.url))).toString("base64");
 
 /**
  * 记页面的变化：DOM 改了（增删节点、属性、文字）、滚动、尺寸变了、在加载就算一次，记下次数和时刻。jade 据此等界面停下（CdpTab.changes），
@@ -335,8 +295,8 @@ const MUTATIONS = `(() => {
   const m = (globalThis.__jadeMut = { n: 0, t: performance.now() });
   const bump = () => { m.n++; m.t = performance.now(); };
   // jade 自己的指示层（OVERLAY）的变化不算：不然每动一下指针都像页面变了
-  // 标签页的图标（jade 换上、换回，或者页面自己换）、标题也不算
-  const own = (n) => !!n && ((n.localName === "link" && /icon|jade-kept/.test(n.rel)) || n.localName === "title" || (n.parentElement && n.parentElement.localName === "title") || n.id === "${OVERLAY_ID}" || !!(n.closest && n.closest("#${OVERLAY_ID}")) || !!(n.parentElement && n.parentElement.closest("#${OVERLAY_ID}")));
+  // 页面自己换标签页的图标、标题（未读数）也不算
+  const own = (n) => !!n && ((n.localName === "link" && /icon/.test(n.rel)) || n.localName === "title" || (n.parentElement && n.parentElement.localName === "title") || n.id === "${OVERLAY_ID}" || !!(n.closest && n.closest("#${OVERLAY_ID}")) || !!(n.parentElement && n.parentElement.closest("#${OVERLAY_ID}")));
   const seen = (list) => { for (const r of list) if (!own(r.target) && ![...r.addedNodes, ...r.removedNodes].every(own)) return bump(); if (list.some((r) => r.type !== "childList" && !own(r.target))) bump(); };
   const watch = () => new MutationObserver(seen).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
   if (document.documentElement) watch(); else document.addEventListener("DOMContentLoaded", watch, { once: true });
@@ -833,7 +793,7 @@ export function jadeBrowserDriver(
       return { key: `navigating ${++navs}`, quietMs: 0 };
     }
   };
-  const title = async () => (t().dialog ? "a dialog is open" : ((await t().evaluate<string>("document.title")) ?? "").replace(TITLE_MARK, ""));
+  const title = async () => (t().dialog ? "a dialog is open" : ((await t().evaluate<string>("document.title")) ?? ""));
   const viewport = async () => {
     try {
       return (view = await t().viewport());
@@ -963,8 +923,7 @@ export function jadeBrowserDriver(
       // 网页 document 本身：网址、标题、滚到了哪里（同 UI Automation 里的网页 document）
       const info = await t().evaluate<{ title: string; url: string; percent: number; view: number }>(
         "(() => { const s = document.scrollingElement || document.documentElement; const range = s.scrollHeight - s.clientHeight; " +
-          `return { title: document.title.replace(${JSON.stringify(TITLE_MARK)}, ""),` +
-          " url: location.href, percent: range > 0 ? (s.scrollTop / range) * 100 : 0, view: Math.min(100, (s.clientHeight / Math.max(1, s.scrollHeight)) * 100) }; })()",
+          "return { title: document.title, url: location.href, percent: range > 0 ? (s.scrollTop / range) * 100 : 0, view: Math.min(100, (s.clientHeight / Math.max(1, s.scrollHeight)) * 100) }; })()",
       );
       const v = await t().viewport();
       const doc: Element = { role: "document", name: info.title, value: info.url, x: 0, y: 0, width: v.w, height: v.h, scroll: { percent: info.percent, view: info.view } };

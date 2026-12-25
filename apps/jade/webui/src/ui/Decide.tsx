@@ -6,6 +6,7 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import type { App } from "../app.ts";
 import type { InputParams, SelectParams } from "../protocol.ts";
+import { hostDetail, hostText, optionText } from "../host-text.ts";
 import { messages } from "../i18n.ts";
 import { I } from "./icons.tsx";
 import { Txt } from "./Txt.tsx";
@@ -67,15 +68,15 @@ export function DecideSelect(props: { app: App; key: number; p: SelectParams }) 
   onCleanup(() => window.removeEventListener("keydown", onKey));
 
   return (
-    <section class="ask decide" ref={card} tabIndex={-1} aria-label={props.p.title}>
-      <Head title={props.p.title} onClose={() => pick()} />
+    <section class="ask decide" ref={card} tabIndex={-1} aria-label={hostText(props.p.title)}>
+      <Head title={hostText(props.p.title)} onClose={() => pick()} />
       <div class="ask-body">
         <Show when={props.p.detail !== undefined}>
           <pre class="decide-detail">
-            <Txt t={props.p.detail} />
+            <Txt t={hostDetail(props.p.detail)} />
           </pre>
         </Show>
-        <div class="ask-options" role="listbox" aria-label={props.p.title}>
+        <div class="ask-options" role="listbox" aria-label={hostText(props.p.title)}>
           <For each={options()}>
             {(o, i) => (
               <>
@@ -93,10 +94,10 @@ export function DecideSelect(props: { app: App; key: number; p: SelectParams }) 
                   <span class="ask-number">{i() < 9 ? i() + 1 : ""}</span>
                   <span class="ask-copy">
                     <span class="ask-line">
-                      <span class="ask-label">{o.label}</span>
+                      <span class="ask-label">{optionText(props.p.title, o.label)}</span>
                     </span>
                     <Show when={o.hint}>
-                      <span class="ask-desc">{o.hint}</span>
+                      <span class="ask-desc">{hostText(o.hint!)}</span>
                     </Show>
                   </span>
                 </button>
@@ -115,14 +116,14 @@ export function DecideInput(props: { app: App; key: number; p: InputParams }) {
   let input!: HTMLInputElement;
   onMount(() => input.focus());
   return (
-    <section class="ask decide" aria-label={props.p.title}>
-      <Head title={props.p.title} onClose={() => done()} />
+    <section class="ask decide" aria-label={hostText(props.p.title)}>
+      <Head title={hostText(props.p.title)} onClose={() => done()} />
       <div class="decide-input">
         <input
           ref={input}
           type={props.p.mask ? "password" : "text"}
           value={value()}
-          placeholder={props.p.placeholder ?? ""}
+          placeholder={hostText(props.p.placeholder ?? "")}
           onInput={(e) => setValue(e.currentTarget.value)}
           onKeyDown={(e) => {
             if (e.isComposing) return;

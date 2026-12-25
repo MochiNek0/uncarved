@@ -5,6 +5,7 @@
 
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
 import { type Currency, daysOfWeek, offPeak, type PriceDraft, priceDraft, priceFromDraft, priceShort, priceSummary, type RuleDraft, SYMBOL } from "./price-draft.ts";
+import { modelsError } from "./zh.ts";
 import { renderModelPicker as renderComposerPicker } from "./picker.ts";
 import type { FetchedModel, ModelOptions, ModelPrice, ModelService, ModelServiceEdit } from "./types.ts";
 
@@ -44,7 +45,7 @@ const EN = {
   effort: "Reasoning effort",
   perMillionHint: (summary: string) => `Per million tokens: ${summary}`,
   providers: "Model providers",
-  providersHint: "Saved in the jade home folder (models.json and .env), shared by every folder.",
+  providersHint: "Saved in the jade home folder (models.json, with the API keys in .credentials.json), shared by every folder.",
   addProvider: "Add provider",
   retry: "Retry",
   loading: "Loading",
@@ -63,7 +64,15 @@ const EN = {
   visionTitle: "Can the model see images",
   newProvider: "New model provider",
   close: "Close",
-  name: "Name",
+  id: "ID",
+  idPlaceholder: "required, e.g. deepseek",
+  idHint: (key: string) => `Cannot be changed later. The API key is saved as ${key}`,
+  savedAs: (key: string) => `Saved as ${key}`,
+  idRules: "Letters, digits and hyphens; cannot be changed later",
+  idRequired: "Give the provider an ID, for example deepseek",
+  idInvalid: "The ID can only have letters, digits and single hyphens, for example my-service",
+  idTaken: (id: string) => `The ID ${id} is already used by another provider`,
+  name: "Display name",
   namePlaceholder: "optional, e.g. DeepSeek",
   protocol: "Protocol",
   baseURL: "Base URL",
@@ -140,7 +149,7 @@ const ZH: typeof EN = {
   effort: "思考力度",
   perMillionHint: (summary) => `每百万 token：${summary}`,
   providers: "模型服务商",
-  providersHint: "保存在 jade 主目录（models.json 和 .env），所有文件夹共用。",
+  providersHint: "保存在 jade 主目录（models.json，密钥在 .credentials.json），所有文件夹共用。",
   addProvider: "添加服务商",
   retry: "重试",
   loading: "加载中",
@@ -159,7 +168,15 @@ const ZH: typeof EN = {
   visionTitle: "模型能不能看图",
   newProvider: "新的模型服务商",
   close: "关闭",
-  name: "名称",
+  id: "ID",
+  idPlaceholder: "必填，例如 deepseek",
+  idHint: (key) => `保存后不能更改。API 密钥存成 ${key}`,
+  savedAs: (key) => `存成 ${key}`,
+  idRules: "字母、数字和连字符，保存后不能更改",
+  idRequired: "请填写服务商的 ID，例如 deepseek",
+  idInvalid: "ID 只能有字母、数字和单个连字符，例如 my-service",
+  idTaken: (id) => `ID ${id} 已经被别的服务商用了`,
+  name: "显示名称",
   namePlaceholder: "可选，例如 DeepSeek",
   protocol: "协议",
   baseURL: "Base URL",
@@ -217,6 +234,8 @@ const ZH: typeof EN = {
 
 const msg = (loc: string) => (loc === "zh" ? ZH : EN);
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** jade 报的错，按界面语言显示 */
+const errText = (locale: string, e: unknown) => modelsError(locale, errMsg(e));
 
 const KINDS: { key: ServiceKind; label: (m: typeof EN) => string; url: (m: typeof EN) => string }[] = [
   { key: "openai-compat", label: (m) => m.openaiCompat, url: () => "https://example.com/v1" },
@@ -428,7 +447,7 @@ function renderModelPicker(
       })
       .catch((e: unknown) => {
         if (disposed || mine !== loadSeq) return;
-        failed = errMsg(e);
+        failed = errText(ctx.locale, e);
         if (popContainer) drawPop();
       });
   };
@@ -449,7 +468,7 @@ function renderModelPicker(
     } catch (e) {
       if (disposed) return;
       pending = undefined;
-      ctx.toast(errMsg(e), "error");
+      ctx.toast(errText(ctx.locale, e), "error");
       updateButton();
       if (popContainer) drawPop();
     }
@@ -472,7 +491,7 @@ function renderModelPicker(
     } catch (e) {
       if (disposed) return;
       pending = undefined;
-      ctx.toast(errMsg(e), "error");
+      ctx.toast(errText(ctx.locale, e), "error");
       updateButton();
       if (popContainer) drawPop();
     }
@@ -860,10 +879,13 @@ function renderPriceEditor(draft: PriceDraft, ctx: WebContext, onChange: (next: 
 function renderServiceEditor(
   ctx: WebContext,
   existing: ModelService | undefined,
+  /** 保存过的服务的 ID（现在的：编辑时列表可能更新） */
+  usedIds: () => string[],
   done: () => void,
   cancel: () => void,
   pageCleanups: (() => void)[],
 ): HTMLElement {
+  let id = existing?.id ?? "";
   let name = existing?.name ?? "";
   let kind: ServiceKind = existing?.kind ?? "openai-compat";
   let url = existing?.baseURL ?? "";
@@ -896,8 +918,14 @@ function renderServiceEditor(
 
   const card = h("div", { className: "provider-card" });
 
+  /** 保存时 ID 没填或写错：在改好之前一直说明（和别的服务重复是一输入就说明） */
+  let idChecked = false;
+  const cleanId = () => id.trim().toLowerCase();
+  const validId = () => /^[a-z0-9]+(-[a-z0-9]+)*$/.test(cleanId());
+  const takenId = () => !existing && usedIds().includes(cleanId());
+
   const servicePayload = (): Omit<ModelServiceEdit, "models"> => ({
-    ...(existing ? { id: existing.id } : {}),
+    ...(existing ? { id: existing.id } : { newId: cleanId() }),
     ...(name.trim() ? { name: name.trim() } : {}),
     kind,
     ...(url.trim() ? { baseURL: url.trim() } : {}),
@@ -905,6 +933,14 @@ function renderServiceEditor(
   });
 
   const save = async () => {
+    if (!validId() || takenId()) {
+      // 说明写在 ID 框下面：卡片底部的错误在焦点回到这里时看不见
+      idChecked = true;
+      error = undefined;
+      draw();
+      card.querySelector<HTMLInputElement>(".form-grid input")?.focus();
+      return;
+    }
     busy = "save";
     error = undefined;
     draw();
@@ -930,7 +966,7 @@ function renderServiceEditor(
         });
     } catch (e) {
       busy = undefined;
-      error = errMsg(e);
+      error = errText(ctx.locale, e);
       draw();
       return;
     }
@@ -942,7 +978,7 @@ function renderServiceEditor(
     } catch (e) {
       if (disposed) return;
       busy = undefined;
-      error = errMsg(e);
+      error = errText(ctx.locale, e);
       draw();
     }
   };
@@ -961,7 +997,7 @@ function renderServiceEditor(
       if (disposed) return;
       busy = undefined;
       confirmDelete = false;
-      error = errMsg(e);
+      error = errText(ctx.locale, e);
       draw();
     }
   };
@@ -984,7 +1020,7 @@ function renderServiceEditor(
     } catch (e) {
       if (disposed) return;
       busy = undefined;
-      error = errMsg(e);
+      error = errText(ctx.locale, e);
       draw();
     }
   };
@@ -1018,16 +1054,40 @@ function renderServiceEditor(
         "div",
         { className: "provider-card-head" },
         h("span", { className: "provider-name", text: existing ? existing.label : m.newProvider }),
+        // 保存过的 ID 不能改：写在标题旁边，下面不放输入框（同 dsh）。名字就是 ID 时不重复写
+        existing && existing.label !== existing.id ? h("span", { className: "provider-meta", text: `${m.id}: ${existing.id}` }) : undefined,
         existing?.current ? h("span", { className: "tag", text: m.inUse }) : undefined,
         h("span", { className: "spacer" }),
         closeBtn,
       ),
     );
 
-    // 名称、协议、Base URL、API Key
+    // ID、显示名、协议、Base URL、API Key
+    const idInp = h("input");
+    idInp.value = id;
+    idInp.placeholder = m.idPlaceholder;
+    idInp.spellcheck = false;
+    idInp.required = true;
+    const idHint = h("span", { className: "set-row-hint" });
+    const keyName = () => `${cleanId().toUpperCase().replaceAll("-", "_")}_API_KEY`;
+    // 原位更新，不重绘，输入时不丢焦点
+    const syncIdHint = () => {
+      const taken = takenId();
+      const bad = taken || (idChecked && !validId());
+      idHint.textContent = taken ? m.idTaken(cleanId()) : validId() ? m.idHint(keyName()) : bad ? (cleanId() ? m.idInvalid : m.idRequired) : m.idRules;
+      idHint.style.color = bad ? "var(--error)" : "";
+      idInp.setAttribute("aria-invalid", String(bad));
+      // 显示名不填就是 ID
+      nameInp.placeholder = cleanId() || m.namePlaceholder;
+    };
+    idInp.addEventListener("input", () => {
+      id = idInp.value;
+      syncIdHint();
+    });
+
     const nameInp = h("input");
     nameInp.value = name;
-    nameInp.placeholder = m.namePlaceholder;
+    syncIdHint();
     nameInp.addEventListener("input", () => (name = nameInp.value));
 
     const kindSeg = h("div", { className: "segmented fill" });
@@ -1091,10 +1151,11 @@ function renderServiceEditor(
       h(
         "div",
         { className: "form-grid" },
-        h("label", { className: "form-field" }, h("span", { className: "form-label", text: m.name }), nameInp),
-        h("div", { className: "form-field" }, h("span", { className: "form-label", text: m.protocol }), kindSeg),
+        existing ? undefined : h("label", { className: "form-field" }, h("span", { className: "form-label", text: m.id }), idInp, idHint),
+        h("label", { className: `form-field ${existing ? "wide" : ""}` }, h("span", { className: "form-label", text: m.name }), nameInp),
+        h("div", { className: "form-field wide" }, h("span", { className: "form-label", text: m.protocol }), kindSeg),
         h("label", { className: "form-field wide" }, h("span", { className: "form-label", text: m.baseURL }), urlInp),
-        h("div", { className: "form-field wide" }, keyLabel, keyField),
+        h("div", { className: "form-field wide" }, keyLabel, keyField, existing ? h("span", { className: "set-row-hint", text: m.savedAs(keyName()) }) : undefined),
       ),
     );
 
@@ -1356,10 +1417,12 @@ function renderModelsPage(root: HTMLElement, ctx: WebContext): () => void {
       })
       .catch((e: unknown) => {
         if (disposed || mine !== loadSeq) return;
-        failed = errMsg(e);
+        failed = errText(ctx.locale, e);
         if (!openId) drawProviders();
       });
   };
+
+  const usedIds = () => (services ?? []).map((s) => s.id);
 
   const done = () => {
     openId = undefined;
@@ -1416,6 +1479,7 @@ function renderModelsPage(root: HTMLElement, ctx: WebContext): () => void {
         renderServiceEditor(
           ctx,
           undefined,
+          usedIds,
           done,
           () => {
             openId = undefined;
@@ -1440,6 +1504,7 @@ function renderModelsPage(root: HTMLElement, ctx: WebContext): () => void {
           renderServiceEditor(
             ctx,
             s,
+            usedIds,
             done,
             () => {
               openId = undefined;

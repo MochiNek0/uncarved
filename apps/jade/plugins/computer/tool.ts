@@ -17,12 +17,13 @@ import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Block, Message, Tool, ToolResult } from "uncarved";
-import { StoppedError, stoppedText, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Playback, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
+import { HOLD_WAIT_MS, StoppedError, stoppedText, type Button, type Driver, type Element, type Hit, type Media, type OcrLine, type Playback, type Rect, type Revealed, type Screen, type Settled, type WindowInfo } from "./driver.ts";
 import type { MouseKeeper } from "./mouse.ts";
 import { HINTS, type Platform } from "./platform.ts";
 import { KEEP_READS, realtimeOf, TEXT_ONLY } from "./describe.ts";
 export { KEEP_READS, realtimeOf };
-import type { Heard, Speech } from "./speech.ts";
+import { changed } from "./changed.ts";
+import type { Heard, Speech } from "../speech/types.ts";
 import { MAX_LOG_CHARS, scriptRunner, type ScriptHost, type ScriptResult } from "./script.ts";
 import { Clock, timedDriver, type Timing } from "./timing.ts";
 
@@ -284,10 +285,14 @@ export interface ComputerOptions {
   background?: boolean;
   /** 记下用户把鼠标放在哪，整个 use_computer 做完时由 index.ts 放回去（mouse.ts）。没有时不还（配置 restoreMouse: false） */
   mouse?: MouseKeeper;
+  /** 每一步之前问一次：返回原因时剩下的步骤不做，截图交回（用户刚说了话，模型还没读到） */
+  interrupted?: () => string | undefined;
+  /** 点之前看目标附近的画面变了没有（changed.ts）；默认看 */
+  recheck?: boolean;
   /** 有 jade 自己的浏览器（驱动有 open）：工具描述里说怎么用 */
   jadeBrowser?: boolean;
   /**
-   * watch 时听声音（index.ts 用 speech.ts）：ready 为 true 时同时录电脑正在放的声音，录完交给 transcribe 转成文字；
+   * watch 时听声音（index.ts 用 speech@1）：ready 为 true 时同时录电脑正在放的声音，录完交给 transcribe 转成文字；
    * 为 false（还没下载转写程序）时不录，报告里告诉模型用户可以用 /computer speech 装上。没有时不提声音
    */
   speech?: { ready: () => boolean; transcribe: (wav: string, signal: AbortSignal) => Promise<Heard>; install: string };
@@ -432,7 +437,8 @@ interface Point {
 /** 最近一次截图，连同那时前台窗口的标题和控件 */
 /** ocr：列表里有从屏幕上读的字，system 是系统的 OCR 读的，model 是模型看图读的 */
 /** labeled：编号画在了截图上 */
-export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect & { hidden?: true; own?: true }; labeled?: true; full?: true; away?: true };
+/** plain：没画编号的那张（JPEG）、截的时候画的红圈和时间，点之前拿它和现在的画面比 */
+export type Look = Screen & { elements: Element[]; title?: string; texts?: string[]; ocr?: "system" | "model"; window?: Rect & { hidden?: true; own?: true }; labeled?: true; full?: true; away?: true; plain?: { data: Buffer; at: number; mark?: { x: number; y: number } } };
 
 /**
  * 前台窗口在截图里的范围（截图坐标，裁到截图以内）；窗口差不多铺满截图（最大化，只空出任务栏）或者不知道时 undefined。
@@ -1466,6 +1472,10 @@ async function settle(d: Driver, min: number, max: number, change: boolean | "se
 
 /** 一串步骤跑的时候屏幕的状态；脚本里跨几次 act 留着 */
 interface RunState {
+  /** 见 ComputerOptions.interrupted */
+  interrupted?: () => string | undefined;
+  /** 点之前看画面变没变。refused：刚因为这一点变了没点（截图坐标）；接着还要点同一处就照点，在放视频、动画的地方不会永远点不了。几次调用之间留着，做了别的就不算了 */
+  recheck?: { refused?: { x: number; y: number } };
   /** 模型看不到图片：离开 jade 的浏览器（标签页关了）就不再往下做 */
   textOnly?: true;
   /**
@@ -1503,6 +1513,10 @@ interface RunState {
   last?: { before?: number; after?: number; changed?: boolean };
 }
 
+/** 截图过了这么久才点，先看要点的地方变了没有；脚本里刚 look() 完就点的不看 */
+const RECHECK_MS = 1500;
+const RECHECKED: ReadonlySet<string> = new Set(["click", "select", "drag"]);
+
 export interface Repeat {
   key?: string;
   n: number;
@@ -1511,6 +1525,13 @@ export interface Repeat {
 /** 认同一步用的：参数按名字排好序，编号、坐标、按键、文字一样就是同一步 */
 export function stepKey(s: Step): string {
   return JSON.stringify(Object.keys(s).sort().map((k) => [k, (s as Record<string, unknown>)[k]]));
+}
+
+/** 控件在截图上的一块（截图坐标）：中间一截，很大的控件不全看 */
+function aroundElement(e: Element, l: Look): Rect {
+  const kx = l.shotWidth / l.width, ky = l.shotHeight / l.height;
+  const w = Math.min(e.width * kx, 120), h = Math.min(e.height * ky, 40);
+  return { x: (e.x + e.width / 2 - (l.left ?? 0)) * kx - w / 2, y: (e.y + e.height / 2 - (l.top ?? 0)) * ky - h / 2, width: w, height: h };
 }
 
 /** 按 view 检查每一步要点的地方（编号、坐标）；不对时返回错误 */
@@ -1536,6 +1557,9 @@ function checkPoints(steps: readonly Step[], ops: readonly Op[], view: Look, lis
 
 /** 跑检查过的步骤，每做完一步把说法放进 done；编号和坐标按 screen 算（有要点的步骤时一定有） */
 /** reread：再读一次屏幕上的字（OCR、模型看图），找列表里从屏幕上读的行 */
+/** 用户按着键时每隔这么久看一次 */
+const HOLD_POLL_MS = 100;
+
 async function perform(
   d: Driver,
   steps: readonly Step[],
@@ -1565,6 +1589,31 @@ async function perform(
     state.markRole = hit.element?.role ?? p.role;
     return { ...p, label: p.label + hitNote(hit, p.label) };
   };
+  /** 正在做的一步 */
+  let doing = "";
+  /** 这一步为了比较现截的一张 */
+  let current: Promise<Buffer | undefined> | undefined;
+  /** 截图上这一块（截图坐标）和现在的画面不一样了。看不了时当作没变：照旧点 */
+  const altered = async (box: Rect): Promise<boolean> => {
+    const plain = screen?.plain;
+    if (!state.recheck || !plain || state.moved || state.realtime || !RECHECKED.has(doing) || d.web?.().active || Date.now() - plain.at < RECHECK_MS) return false;
+    try {
+      // 拖动要看两处，截一次
+      const data = await (current ??= d.screenshot(MAX_SIDE, signal, JPEG_QUALITY, plain.mark).then((s) => (s.mediaType === "image/jpeg" ? s.data : undefined)));
+      return data !== undefined && (await changed(plain.data, data, box));
+    } catch (err) {
+      if (err instanceof StoppedError) throw err;
+      signal.throwIfAborted();
+      return false;
+    }
+  };
+  /** 读不到时是 undefined；用户急停、中断照样抛出 */
+  const soft = <T,>(p: Promise<T>): Promise<T | undefined> =>
+    p.catch((err) => {
+      if (err instanceof StoppedError) throw err;
+      signal.throwIfAborted();
+      return undefined;
+    });
   const locate = async (s: Step): Promise<Point> => {
     if (s.element !== undefined && state.switched) {
       throw new StepFailed(`another window was brought to the front after the element list you used, so element [${s.element}] is not in it; it was not clicked. ${state.relook}`);
@@ -1579,12 +1628,16 @@ async function perform(
       // jade 的标签页里读一遍只要几十毫秒：模型想的那几秒里页面自己也会变，点之前总是重读（B 站"从头播放"的提示过几秒就收起来，
       // 按旧位置点到了视频上，把它暂停了，2026-12-23）。实时的不读：慢几十毫秒就晚了
       const idle = !state.moved && !was.ocr && !state.realtime && d.rereads?.() === true;
-      if (state.moved || idle) {
+      // 桌面程序里读一遍控件可能要一秒：先比画面，那一块变了才重读
+      const differs = !idle && (await altered(aroundElement(was, screen!)));
+      if (state.moved || idle || differs) {
         // OCR 读到的行不在 elements() 里：再读一次屏幕找它（读过的块模型不用再读）
-        const now = was.ocr ? await reread(signal).catch(() => undefined) : await d.elements(MAX_ELEMENTS, signal).catch(() => undefined);
+        const now = await soft(was.ocr ? reread(signal) : d.elements(MAX_ELEMENTS, signal));
+        // 看得出那里变了、又读不到控件（弹出了别的窗口）：不按旧位置点
+        if (!now && differs) throw new StepFailed(`what is at [${s.element}] ${was.role}${was.name ? ` ${JSON.stringify(was.name.slice(0, 60))}` : ""} changed by itself since you looked and the window could not be read again, so it was not clicked. ${state.relook}`);
         if (now) {
-          const found = relocate(was, now) ?? (idle ? recounted(was, now) : undefined);
-          if (!found && idle) throw new StepFailed(`[${s.element}] ${was.role}${was.name ? ` ${JSON.stringify(was.name.slice(0, 60))}` : ""} is no longer on the page (it changed by itself since you looked), so it was not clicked. ${state.relook}`);
+          const found = relocate(was, now) ?? (idle || differs ? recounted(was, now) : undefined);
+          if (!found && (idle || differs)) throw new StepFailed(`[${s.element}] ${was.role}${was.name ? ` ${JSON.stringify(was.name.slice(0, 60))}` : ""} is no longer ${idle ? "on the page" : "there"} (it changed by itself since you looked), so it was not clicked. ${state.relook}`);
           if (!found) throw new StepFailed(`[${s.element}] ${was.role}${was.name ? ` ${JSON.stringify(was.name.slice(0, 60))}` : ""} is no longer in the active window after the earlier steps, so it was not clicked`);
           e = found;
         }
@@ -1598,6 +1651,19 @@ async function perform(
     const under = screen!.elements
       .filter((e) => !e.ocr && e.x <= x && x < e.x + e.width && e.y <= y && y < e.y + e.height)
       .sort((a, b) => a.width * a.height - b.width * b.height)[0];
+    if (await altered({ x: s.x! - 16, y: s.y! - 16, width: 32, height: 32 })) {
+      // 只是样子变了（高亮、数字跳了）、控件还在这一点上的照点
+      const list = under ? await soft(d.elements(MAX_ELEMENTS, signal)) : undefined;
+      const e = under && list && (relocate(under, list) ?? recounted(under, list));
+      const still = e && e.x <= x && x < e.x + e.width && e.y <= y && y < e.y + e.height;
+      const last = state.recheck!.refused;
+      const again = last && Math.abs(last.x - s.x!) <= 16 && Math.abs(last.y - s.y!) <= 16;
+      state.recheck!.refused = undefined;
+      if (!still && !again) {
+        state.recheck!.refused = { x: s.x!, y: s.y! };
+        throw new StepFailed(`what is at (${s.x}, ${s.y}) changed by itself since the screenshot you used, so nothing was done there. Look at the screenshot below; if it is still the right place (a video or an animation), give it again`);
+      }
+    }
     return { x, y, label: `at (${s.x}, ${s.y})${under ? ` on ${named(under)}` : ""}`, ...(under ? { role: under.role } : {}) };
   };
   const fg = () => d.foreground(signal).catch((err) => (err instanceof StoppedError ? Promise.reject(err) : undefined));
@@ -1605,7 +1671,19 @@ async function perform(
   let known: number | undefined;
   for (const [i, op] of ops.entries()) {
     ended?.throwIfAborted();
-    const action = steps[i]!.action ?? "";
+    // 用户按着键不放（在说话）：等他说完，话到了就不做这一步
+    if (d.holding && !state.realtime && !d.web?.().active) {
+      const until = Date.now() + HOLD_WAIT_MS;
+      while (!state.interrupted?.() && Date.now() < until && (await d.holding(signal))) {
+        // 等的时候也看用户有没有急停
+        await pause(d, HOLD_POLL_MS, signal);
+        ended?.throwIfAborted();
+      }
+    }
+    const why = state.interrupted?.();
+    if (why) throw new StepFailed(why);
+    const action = (doing = steps[i]!.action ?? "");
+    current = undefined;
     if (state.textOnly && action !== "open" && action !== "window" && action !== "wait" && !d.web?.().active) throw new StepFailed(NO_PAGE.replace(/\.$/, ""));
     // 用户看得见 jade 在做什么（jade 的标签页里，或者桌面上）：和审批看到的同一种说法
     if (d.status) d.status(explainSteps(steps[i] as Input, screen).split("\n").slice(1, -1).join(" "), action === "open");
@@ -1645,6 +1723,8 @@ async function perform(
       if (outside) throw new StepFailed(`${err.message}. ${outside}`);
       throw err;
     }
+    // 做成了别的：之前没点的那一处不再算数，那里之后可能弹出别的东西
+    if (state.recheck && action !== "wait") state.recheck.refused = undefined;
     // 不看画面的步骤（滚动、换窗口、没记 baseline 的……）：重新数；wait 不算，按 End、等一下、再按 End 还是同一件事
     if (state.repeat && action !== "wait" && (key === undefined || !watch)) {
       state.repeat.key = undefined;
@@ -1845,6 +1925,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
   let last: Look | undefined;
   /** 同一步连着做、画面没变的次数（跨调用，见 REPEAT_LIMIT） */
   const repeat: Repeat = { n: 0 };
+  /** 见 RunState.recheck */
+  const recheck: { refused?: { x: number; y: number } } = {};
   /** code 的脚本环境：几次 code 共用，globalThis 上放的函数和值留到下一次 */
   const scripts = scriptRunner();
   /**
@@ -1965,6 +2047,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     // 驱动给满了 MAX_ELEMENTS 个：窗口里多半还有没列出来的，告诉模型（驱动不报有没有截掉，满了就当截掉了）
     let full = false;
     const started = Date.now();
+    let taken: number | undefined;
     let window: (Rect & { hidden?: true; own?: true }) | undefined;
     for (;;) {
       let same = false;
@@ -1980,9 +2063,11 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       elements = [];
       full = false;
       if (same) {
+        taken = undefined;
         const { data, mediaType, width, height, left, top, shotWidth, shotHeight } = reuse!;
         screen = { data, mediaType, width, height, ...(left !== undefined ? { left } : {}), ...(top !== undefined ? { top } : {}), shotWidth, shotHeight };
       } else {
+        taken = Date.now();
         screen = await d.screenshot(MAX_SIDE, signal, JPEG_QUALITY, mark);
         try {
           window = d.window ? await d.window(signal) : undefined;
@@ -2024,6 +2109,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       signal.throwIfAborted();
     }
     // 编号画在截图上：模型看着图挑框，不用把列表的坐标和图上的东西对起来。画在同一张图上（驱动留着），不重新截
+    // 沿用旧图的（脚本里的 look）没有：控件列表是新读的，图不是
+    const plain = screen.mediaType === "image/jpeg" && taken !== undefined ? { data: screen.data, at: taken, ...(mark ? { mark } : {}) } : undefined;
     let labeled = false;
     if (draw && !opts.textOnly && opts.labels !== false && d.labels && elements.length) {
       try {
@@ -2037,7 +2124,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         signal.throwIfAborted();
       }
     }
-    return { ...screen, elements, ...(title ? { title } : {}), ...(texts.length ? { texts } : {}), ...(ocr ? { ocr } : {}), ...(window ? { window } : {}), ...(labeled ? { labeled: true as const } : {}), ...(full ? { full: true as const } : {}) };
+    return { ...screen, elements, ...(plain ? { plain } : {}), ...(title ? { title } : {}), ...(texts.length ? { texts } : {}), ...(ocr ? { ocr } : {}), ...(window ? { window } : {}), ...(labeled ? { labeled: true as const } : {}), ...(full ? { full: true as const } : {}) };
   }
 
   /**
@@ -2406,7 +2493,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
     const d = driverOf();
     // 脚本里的编号先按模型看的截图算，look() 以后按最新的
     let view = tracking ? seen : last;
-    const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers", held: new Set(), ...(opts.textOnly ? { textOnly: true as const } : {}), ...(realtime ? { realtime } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
+    const state: RunState = { moved: view !== last, scrolled: false, relook: "Call look() for the current numbers", held: new Set(), ...(opts.interrupted ? { interrupted: opts.interrupted } : {}), ...(opts.recheck === false ? {} : { recheck }), ...(opts.textOnly ? { textOnly: true as const } : {}), ...(realtime ? { realtime } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
     const done: string[] = [];
     const host: ScriptHost = {
       // ended：脚本结束了（急停、超时、worker 没了），正在做的 act 做完这一步就停
@@ -2720,7 +2807,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       const done: string[] = [];
       const view = tracking ? seen : last;
       // 模型看的截图之后屏幕有没有可能变过：同一次回复里前面的调用已经跑过（last 换了）
-      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below", held: new Set(), ...(opts.textOnly ? { textOnly: true as const } : {}), ...(realtimeOf(input) ? { realtime: true } : {}), ...(opts.ring === false ? { noRing: true as const } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
+      const state: RunState = { moved: view !== last, scrolled: false, relook: "Use the numbers in the list below", held: new Set(), ...(opts.interrupted ? { interrupted: opts.interrupted } : {}), ...(opts.recheck === false ? {} : { recheck }), ...(opts.textOnly ? { textOnly: true as const } : {}), ...(realtimeOf(input) ? { realtime: true } : {}), ...(opts.ring === false ? { noRing: true as const } : {}), ...(opts.background ? { background: true as const } : {}), repeat };
       try {
         if (ops.some((o) => o.needsPoint)) {
           if (!view) {

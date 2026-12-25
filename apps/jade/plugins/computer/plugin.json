@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "api": "^2",
   "entry": "./index.ts",
-  "optional": ["renderers@1", "models@1", "commands@1", "ui@1", "settings@1"],
+  "optional": ["renderers@1", "models@1", "commands@1", "ui@1", "settings@1", "speech@1"],
   "config": {
     "enabled": {
       "default": false,
@@ -11,6 +11,9 @@
     },
     "model": {
       "description": "the model the computer sub-agent uses: a model saved by /model, or another model of the current service (it must see images); default: the session's model"
+    },
+    "effort": {
+      "description": "how hard the computer sub-agent's model thinks before each step: off, low, medium, high, xhigh, max, or default (the service's own); default: low, unless you set the model's effort in /model"
     },
     "read": {
       "default": true,

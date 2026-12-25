@@ -101,6 +101,7 @@ describe("policy", () => {
       path.join(home, "certs", "server.pem"),
       path.join(home, "AppData", "Local", "Google", "Chrome", "User Data", "Default", "Bookmarks"),
       path.join(home, "app", "credentials.json"),
+      path.join(home, ".jade", ".credentials.json"),
       path.join(jadeHome, "sessions", "x.jsonl"),
       home,
       path.join(home, "AppData"),

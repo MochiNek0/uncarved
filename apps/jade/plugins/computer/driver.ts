@@ -39,6 +39,13 @@ export const TEST_BUSY_ENV = "JADE_COMPUTER_TEST_BUSY_MS";
  */
 export const ESC_TWICE_MS = 1000;
 
+/** 按住一个键这么久算"按着不放"，平常打字、按快捷键不算（见 Driver.holding） */
+export const HOLD_MS = 400;
+/** 松开之后再等这么久：说的话要识别、送过来 */
+export const HOLD_QUIET_MS = 1500;
+/** 一步之前最多为按着的键等这么久 */
+export const HOLD_WAIT_MS = 60_000;
+
 /** idle 命令的回复：OK 毫秒 钩子 错误码 [摘掉了 [方法 [多久没见到事件]]]，导出给测试 */
 export function parseIdle(reply: string): Idle {
   const [, ms, hooked, error, lost, via, seen] = reply.split(" ");
@@ -218,6 +225,11 @@ export interface Driver {
    * 键鼠动作之前驱动自己等用户停手（USER_QUIET_MS），这个只读、查问题用。三个平台的辅助进程都有
    */
   idle?(signal: AbortSignal): Promise<Idle>;
+  /**
+   * 用户按着一个键不放（按住说话、按住快捷键）超过 HOLD_MS，或者刚松开不到 HOLD_QUIET_MS。这时下一步先不做：
+   * 他多半正在说或刚说完要 jade 改什么。只看按了多久，不管是哪个键、干什么用。目前只有 Windows 的驱动有
+   */
+  holding?(signal: AbortSignal): Promise<boolean>;
   /**
    * 把别处截下的几张图（JPEG / PNG）各裁出 crop（图的像素）拼成一张故事板，排法、每格的标签同 frames；times 是每张离开始的毫秒数（负数时不写标签）。
    * jade 的窗口里看视频、把高分屏上的截图缩小用（jade-browser.ts：截图经 DevTools 拿到）。目前只有 Windows 的驱动有
@@ -513,6 +525,8 @@ export interface HelperOptions {
   check?: boolean;
   /** 辅助进程认得 idle 命令（用户多久没动键鼠） */
   idle?: boolean;
+  /** 辅助进程认得 holding 命令（用户按着一个键不放） */
+  holding?: boolean;
   /** 辅助进程认双击 Esc，认得 resume 命令 */
   esc?: boolean;
   /** 辅助进程认得 press、fill、pick 命令（后台模式） */
@@ -565,6 +579,7 @@ const PASTE_MS = 1_500;
  *   key 键 键 ...            → OK
  *   keydown 键 ... / keyup 键 ... → OK（按住、松开；keyup 急停时也做；只有 HelperOptions.hold 时才发）
  *   idle                     → OK 毫秒 钩子 错误码 [摘掉了(1|0) [方法 [多久没见到事件]]]（只读，见 parseIdle；只有 HelperOptions.idle 时才发）
+ *   holding                  → OK 1|0（用户按着一个键不放，或刚松开，见 Driver.holding；只有 HelperOptions.holding 时才发）
  *   resume                   → OK（清掉双击 Esc 记下的停；只有 HelperOptions.esc 时才发）
  *   press x y 宽 高 类型 网页(1|0) → OK 用了什么 | OK -（后台模式点一下，见 Driver.press；只有 HelperOptions.uia 时才发）
  *   fill base64              → OK 1|0（后台模式打字，见 Driver.fill）
@@ -716,6 +731,13 @@ export function helperDriver(opts: HelperOptions): Driver {
       ? {
           async idle(signal: AbortSignal) {
             return parseIdle(await run("idle", signal));
+          },
+        }
+      : {}),
+    ...(opts.holding
+      ? {
+          async holding(signal: AbortSignal) {
+            return (await run("holding", signal)) === "OK 1";
           },
         }
       : {}),

@@ -30,10 +30,12 @@ async function tempHome(): Promise<string> {
   return d;
 }
 
-const secretFile = (home: string, plugin: string) => path.join(home, "state", "secrets", `${encodeURIComponent(plugin)}.json`);
+const FILE = ".credentials.json";
+/** 以前每个插件一个文件 */
+const legacyFile = (home: string, plugin: string) => path.join(home, "state", "secrets", `${encodeURIComponent(plugin)}.json`);
 
 describe("the secrets store", () => {
-  test("keeps each plugin's secrets in its own file and persists them", async () => {
+  test("keeps each plugin's secrets apart in one file and persists them", async () => {
     const home = await tempHome();
     const store = new SecretsStore(home);
     const a = store.for("test/a");
@@ -43,8 +45,9 @@ describe("the secrets store", () => {
     expect(await a.get("TOKEN")).toBe("s3cret");
     expect(await b.get("TOKEN")).toBeUndefined();
 
-    const file = secretFile(home, "test/a");
-    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ TOKEN: "s3cret" });
+    const file = path.join(home, FILE);
+    await b.set("TOKEN", "other");
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ "test/a": { TOKEN: "s3cret" }, "test/b": { TOKEN: "other" } });
     if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600);
 
     // 新实例（例如下一次启动）读得到
@@ -63,7 +66,11 @@ describe("the secrets store", () => {
     expect(await two.get("A")).toBe("1");
     await two.set("B", "2");
     expect(await one.get("B")).toBe("2");
-    expect(JSON.parse(await readFile(secretFile(home, "test/a"), "utf8"))).toEqual({ A: "1", B: "2" });
+    expect(JSON.parse(await readFile(path.join(home, FILE), "utf8"))).toEqual({ "test/a": { A: "1", B: "2" } });
+
+    // 同时写也不丢
+    await Promise.all(Array.from({ length: 10 }, (_, i) => (i % 2 ? one : two).set(`K${i}`, `${i}`)));
+    for (let i = 0; i < 10; i++) expect(await one.get(`K${i}`)).toBe(`${i}`);
   });
 
   test("undefined deletes a key; odd key names stay ordinary keys", async () => {
@@ -86,10 +93,24 @@ describe("the secrets store", () => {
 
   test("a corrupt file is reported, not silently treated as empty", async () => {
     const home = await tempHome();
-    const file = secretFile(home, "test/bad");
-    await mkdir(path.dirname(file), { recursive: true });
+    const file = path.join(home, FILE);
     await writeFile(file, "not json");
-    await expect(new SecretsStore(home).for("test/bad").get("TOKEN")).rejects.toThrow("secrets for test/bad");
+    const bad = new SecretsStore(home).for("test/bad");
+    await expect(bad.get("TOKEN")).rejects.toThrow("secrets for test/bad");
+    await expect(bad.set("TOKEN", "x")).rejects.toThrow("secrets for test/bad");
+    expect(await readFile(file, "utf8")).toBe("not json");
+  });
+
+  test("secrets in the old per-plugin file still work and move over on the next write", async () => {
+    const home = await tempHome();
+    const old = legacyFile(home, "test/a");
+    await mkdir(path.dirname(old), { recursive: true });
+    await writeFile(old, JSON.stringify({ TOKEN: "old", GONE: "x" }));
+    const a = new SecretsStore(home).for("test/a");
+    expect(await a.get("TOKEN")).toBe("old");
+    await a.set("GONE", undefined);
+    expect(JSON.parse(await readFile(path.join(home, FILE), "utf8"))).toEqual({ "test/a": { TOKEN: "old" } });
+    await expect(readFile(old)).rejects.toThrow();
   });
 
   test("a closed scope makes the old ctx.secrets stale", async () => {
@@ -127,7 +148,7 @@ const WITH_SESSION = `export default {
 };`;
 
 describe("ctx.secrets in plugins", () => {
-  test("the process context reads and writes the plugin's own file, and another plugin sees nothing", async () => {
+  test("the process context reads and writes the plugin's own secrets, and another plugin sees nothing", async () => {
     const w = await world();
     await w.plugin("user", { id: "test/process" }, PROCESS);
     await w.plugin("user", { id: "test/other" }, OTHER);
@@ -137,7 +158,7 @@ describe("ctx.secrets in plugins", () => {
       expect(g.__secretOther).toBeUndefined();
       expect(await host.secrets("test/process").get("TOKEN")).toBe("from-process");
       expect(await host.secrets("test/other").get("TOKEN")).toBeUndefined();
-      expect(JSON.parse(await readFile(secretFile(w.home, "test/process"), "utf8"))).toEqual({ TOKEN: "from-process" });
+      expect(JSON.parse(await readFile(path.join(w.home, FILE), "utf8"))).toEqual({ "test/process": { TOKEN: "from-process" } });
     } finally {
       await host.close();
     }

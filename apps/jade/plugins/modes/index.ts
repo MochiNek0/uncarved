@@ -7,7 +7,7 @@
 //   由模型声明"这是要执行的计划"，追问、回答问题、只要计划本身（比如健身计划）的回复不会被当成计划去问。
 //   用户的选择在工具结果里，会话日志里看得到
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Tool } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
@@ -83,7 +83,7 @@ export function proposePlanTool(approval: Approval, ui: UI): Tool {
 const listeners = new Set<(mode: string) => void>();
 
 /**
- * 用户选的模式记在 $JADE_HOME/mode.json，下次启动接着用（比配置里的 mode 优先）。
+ * 用户选的模式记在 $JADE_HOME/state/mode.json，下次启动接着用（比配置里的 mode 优先）。
  * plan 是一次任务里的，yolo 不该悄悄带到下一次启动：这两个不记。readonly 给子 Agent 用，/mode 里没有
  */
 const REMEMBERED = new Set(["ask", "auto"]);
@@ -100,12 +100,35 @@ function readRemembered(file: string): string | undefined {
   }
 }
 
+/** 以前记在 $JADE_HOME/mode.json：搬过来；新文件已经有了时只删掉旧的 */
+function moveOld(old: string, file: string): void {
+  if (!existsSync(old)) return;
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    // 另一个 jade 可能同时在搬，或者刚记下了新的：已经有了就不盖掉
+    if (!existsSync(file)) copyFileSync(old, file, constants.COPYFILE_EXCL);
+    rmSync(old);
+  } catch {
+    // 删不掉（例如在编辑器里开着）：下次启动再删
+  }
+}
+
 function remember(mode: string): void {
   if (!modeFile || !REMEMBERED.has(mode)) return;
   try {
     // 同步写：连按几次 Shift+Tab 时，文件里留下的一定是最后一次
     mkdirSync(path.dirname(modeFile), { recursive: true });
-    writeFileSync(modeFile, `${JSON.stringify({ mode })}\n`);
+    const text = `${JSON.stringify({ mode })}\n`;
+    // 先写临时文件再改名：别的 jade 正好启动时读不到写了一半的
+    const tmp = `${modeFile}.${process.pid}.tmp`;
+    try {
+      writeFileSync(tmp, text);
+      renameSync(tmp, modeFile);
+    } catch {
+      // Windows 上别的程序正开着它时改不了名：直接写
+      rmSync(tmp, { force: true });
+      writeFileSync(modeFile, text);
+    }
   } catch {
     // 记不下只是下次从配置的模式开始
   }
@@ -127,7 +150,8 @@ function setMode(approval: Approval, mode: string): void {
 export default definePlugin({
   process(ctx) {
     const approval = ctx.require<Approval>("approval@1");
-    modeFile = path.join(ctx.home, "mode.json");
+    modeFile = path.join(ctx.home, "state", "mode.json");
+    moveOld(path.join(ctx.home, "mode.json"), modeFile);
     restored = false;
     const set = (mode: string) => {
       if (typeof mode !== "string" || !Object.hasOwn(DESCRIPTIONS, mode)) throw new Error(`unknown mode ${String(mode)}`);

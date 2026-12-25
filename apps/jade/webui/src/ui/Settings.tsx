@@ -5,7 +5,7 @@
 
 import { createEffect, For, type JSX, onCleanup, Show } from "solid-js";
 import type { App } from "../app.ts";
-import { locale, messages } from "../i18n.ts";
+import { intlLocale, locale, messages } from "../i18n.ts";
 import { type FontSize, type Language, prefs, type Theme } from "../prefs.ts";
 import { resolveText, slots } from "../slots.ts";
 import type { SettingsPage } from "../store.ts";
@@ -166,7 +166,7 @@ function Row(props: { title: string; hint?: JSX.Element; children: JSX.Element }
   );
 }
 
-const timeText = (at: number | undefined) => at === undefined ? m().neverChecked : new Date(at).toLocaleString();
+const timeText = (at: number | undefined) => at === undefined ? m().neverChecked : new Date(at).toLocaleString(intlLocale());
 
 /** 关于页里桌面版的版本和更新：窗口共享后台下载的进度和待安装状态，重开设置不用再下载一次 */
 function DesktopVersion(props: { updates: DesktopUpdateController }) {

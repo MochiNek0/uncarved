@@ -437,7 +437,7 @@ import type { Price } from "../cost/types.ts";
 
 /** models@1 的 catalog() 里的一个服务 */
 export interface ModelGroup {
-  /** 服务的名字：用户起的，否则类型和主机名（/model 里分组的标题） */
+  /** 服务的显示名，没有时是它的 ID（/model 里分组的标题） */
   name: string;
   models: { name: string; current?: true; efforts?: string[]; effort?: string; defaultEffort?: string }[];
 }
@@ -456,11 +456,11 @@ export interface ModelOptions {
 
 /** models@1 的 services() 里一个保存过的服务（桌面版设置里的"模型"页）；密钥不给出，只说有没有 */
 export interface ModelService {
-  /** 服务的类型、地址、密钥没变时不变；改了之后是新的 id */
+  /** 新加时用户给的 ID（小写字母、数字和连字符），不重复，之后不变；密钥存成 <大写的 ID>_API_KEY */
   id: string;
-  /** 用户起的名字 */
+  /** 显示名 */
   name?: string;
-  /** 分组的标题：name，否则类型和主机名（同 ModelGroup.name） */
+  /** 分组的标题：name，否则 id（同 ModelGroup.name） */
   label: string;
   kind: "openai-compat" | "openai" | "anthropic";
   baseURL?: string;
@@ -494,6 +494,8 @@ export interface FetchedModel {
 /** saveService 的参数：id 是要改的服务，没有时新加一个 */
 export interface ModelServiceEdit {
   id?: string;
+  /** 新加的服务的 ID，必须给，之后不能改：改服务时不用给，给了别的会抛出 */
+  newId?: string;
   name?: string;
   kind: ModelService["kind"];
   baseURL?: string;
@@ -561,7 +563,7 @@ export interface Models {
     pdf?: boolean;
     /** 模型能不能直接看视频（JADE_VIDEO，只对 OpenAI 兼容服务有效；不设时不能）。不能看时工具在本地抽帧 */
     video?: boolean;
-    /** 每次回复的输出上限（JADE_MAX_TOKENS，含 .env 里的）；不设或写错时没有，用服务的默认值 */
+    /** 每次回复的输出上限（JADE_MAX_TOKENS）；不设或写错时没有，用服务的默认值 */
     maxTokens?: number;
     /** 设了的思考力度（JADE_EFFORT）；没设时没有 */
     effort?: string;
@@ -625,7 +627,7 @@ export interface Models {
   /** 保存过的服务，按名字排；正在用的模型还没保存时先记下它 */
   services?(): Promise<ModelService[]>;
   /**
-   * 保存一个服务（新加或者改），返回它的 id。改的是正在用的服务时 .env 跟着改（模型删掉了就换成它的第一个）；
+   * 保存一个服务（新加或者改），返回它的 id。改的是正在用的服务时当前的模型跟着改（模型删掉了就换成它的第一个）；
    * 还没配置任何模型时换成它的第一个模型。内容不对时抛出，什么都不改
    */
   saveService?(edit: ModelServiceEdit): Promise<string>;
@@ -938,6 +940,63 @@ export interface Shell {
 }
 ```
 
+## plugins/speech/types.ts
+
+```ts
+// speech@1（jade/speech）的服务类型；只有类型，没有运行时值。
+
+/** 一段话：离录音开始的秒数和文字 */
+export interface Speech {
+  start: number;
+  end: number;
+  text: string;
+}
+
+/** transcribe 的结果：说的话，以及底下是不是垫着音乐（是的话先分出了人声再找段落） */
+export interface Heard {
+  speech: Speech[];
+  music: boolean;
+  /** 段落太多时没有转写的段数 */
+  dropped?: number;
+}
+
+export interface SpeechState {
+  /** 有没有给这个系统的识别程序（Windows、macOS、Linux 的 x64 和 arm64） */
+  supported: boolean;
+  /** 程序和模型都在了；没有时要先 install */
+  installed: boolean;
+  /** 还要下载多少 MB */
+  downloadMB: number;
+  /** 装在哪个文件夹 */
+  dir: string;
+  /** 正在下载：全部加起来下了百分之几 */
+  installing?: number;
+}
+
+/** 一次听写：边录边给声音，边识别；说完 finish，不要了 close */
+export interface Listening {
+  /** 单声道、16 位小端的 PCM，按录的顺序给 */
+  write(pcm: Uint8Array): void;
+  /** 说完了：一段带标点的文字，没听到话时是空的。只能叫一次 */
+  finish(signal: AbortSignal): Promise<string>;
+  close(): void;
+}
+
+/** speech@1：在本机把语音转成文字，不联网（install 除外）。谁在说、从哪录的它不管 */
+export interface SpeechService {
+  state(): SpeechState;
+  /** 下载程序和模型，say 收到给人看的进度和全部加起来的百分比；已经装好时什么都不做。同时来的几次合成一次，跟着第一次的 signal 停 */
+  install(signal: AbortSignal, say: (line: string, percent?: number) => void): Promise<void>;
+  /** 转写一个 wav 文件，每句带时间；底下垫着音乐时先分出人声（电脑正在放的声音用它）。没装时 reject */
+  transcribe(wav: string, signal: AbortSignal): Promise<Heard>;
+  /**
+   * 开始听写对着麦克风说的话，rate 是采样率（Hz）。马上返回，趁用户说话加载模型；没装时抛错。
+   * onText：说着的时候隔一会儿收到一次到现在听到的全部的字，给说话的人看听对了没有；还会变，以 finish 的为准
+   */
+  listen(rate: number, onText?: (text: string) => void): Listening;
+}
+```
+
 ## plugins/steer/types.ts
 
 ```ts
@@ -1151,6 +1210,48 @@ export interface Updates {
 }
 ```
 
+## plugins/voice/types.ts
+
+```ts
+// voice@1（jade/voice）的服务类型；只有类型，没有运行时值。插件自己的浏览器一半经 plugin/call 用。
+
+export interface VoiceState {
+  /** 能不能听写：有 speech@1，而且这台电脑支持 */
+  supported: boolean;
+  installed: boolean;
+  downloadMB: number;
+  /** 按住说话开着没有（配置 hold: false 关） */
+  hold: boolean;
+  /** 正在下载：下了百分之几 */
+  installing?: number;
+}
+
+export type VoiceEvent =
+  /** 一轮正常结束，模型最后说的话（markdown） */
+  | { kind: "reply"; session: string; text: string }
+  /** 用户又说了话：正在念的停下 */
+  | { kind: "input"; session: string }
+  /** 下载识别程序的进度 */
+  | { kind: "install"; percent: number };
+
+export interface Voice {
+  state(): VoiceState;
+  /** 下载识别程序，进度经 subscribe */
+  install(): Promise<void>;
+  /** 开始录音了，rate 是采样率；返回这一次的编号。一边录一边用 hear 给声音，说完 finish，不要了 cancel */
+  listen(rate: number): string;
+  /** 接着的一段录音：单声道、16 位小端的 PCM，base64。返回到现在听到的字（还会变，以 finish 的为准），还没听出来时是空的 */
+  hear(id: string, pcm: string): string;
+  /**
+   * 说完了：变成文字，放进 session 的输入框，不发送。
+   * inserted 是 false：没听到话，那个会话已经关了，或者 session 是 null（还没开会话，由界面那边放）
+   */
+  finish(id: string, session: string | null): Promise<{ text: string; inserted: boolean }>;
+  cancel(id: string): void;
+  subscribe(fn: (e: VoiceEvent) => void): () => void;
+}
+```
+
 ## plugins/withdraw/types.ts
 
 ```ts
@@ -1168,4 +1269,4 @@ export interface Withdraw {
 
 ## plugins/*/contract
 
-每个导出默认函数 `(service: unknown) => Promise<void>`：`./plugins/activity/contract`、`./plugins/approval/contract`、`./plugins/commands/contract`、`./plugins/compact/contract`、`./plugins/completions/contract`、`./plugins/cost/contract`、`./plugins/fs/contract`、`./plugins/keys/contract`、`./plugins/models/contract`、`./plugins/modes/contract`、`./plugins/prompts/contract`、`./plugins/renderers/contract`、`./plugins/schedule/contract`、`./plugins/sessions/contract`、`./plugins/settings/contract`、`./plugins/shell/contract`、`./plugins/steer/contract`、`./plugins/tools/contract`、`./plugins/trace/contract`、`./plugins/undo/contract`、`./plugins/update/contract`、`./plugins/withdraw/contract`。
+每个导出默认函数 `(service: unknown) => Promise<void>`：`./plugins/activity/contract`、`./plugins/approval/contract`、`./plugins/commands/contract`、`./plugins/compact/contract`、`./plugins/completions/contract`、`./plugins/cost/contract`、`./plugins/fs/contract`、`./plugins/keys/contract`、`./plugins/models/contract`、`./plugins/modes/contract`、`./plugins/prompts/contract`、`./plugins/renderers/contract`、`./plugins/schedule/contract`、`./plugins/sessions/contract`、`./plugins/settings/contract`、`./plugins/shell/contract`、`./plugins/speech/contract`、`./plugins/steer/contract`、`./plugins/tools/contract`、`./plugins/trace/contract`、`./plugins/undo/contract`、`./plugins/update/contract`、`./plugins/voice/contract`、`./plugins/withdraw/contract`。

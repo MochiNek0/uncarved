@@ -57,7 +57,7 @@ try {
 
   // Node 下发布产物必须带上 webui 页面、插件浏览器模块、@uncarved/jade/plugins/*/types 与契约检查
   await access(path.join(repo, "apps", "jade", "plugins-dist", "webui", "ui", "web.html"));
-  for (const p of ["activity", "cost", "models", "modes", "schedule", "settings", "trace", "undo", "update"]) {
+  for (const p of ["activity", "cost", "models", "modes", "schedule", "settings", "trace", "undo", "update", "voice"]) {
     await access(path.join(repo, "apps", "jade", "plugins-dist", p, "client.js"));
   }
   await access(path.join(repo, "apps", "jade", "plugins-dist", "models", "types.d.ts"));

@@ -25,7 +25,7 @@ import { spawn } from "node:child_process";
 import { rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ESC_TWICE_MS, helperDriver, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
+import { ESC_TWICE_MS, helperDriver, HOLD_MS, HOLD_QUIET_MS, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver } from "./driver.ts";
 
 /** 辅助进程的 C#：导出给测试 */
 export const CSHARP = String.raw`
@@ -1992,12 +1992,34 @@ public static class JadeComputer {
   static long lastEsc = long.MinValue / 2;
   static bool escHeld;
   static long escStop;
+  // 用户按着的键（0 是没有）、从什么时候按着、上一次按住够久之后松开的时刻
+  const int HOLD_MS = ${HOLD_MS};
+  const int HOLD_QUIET_MS = ${HOLD_QUIET_MS};
+  static int heldKey;
+  static long heldSince, lastHold = long.MinValue / 2;
+  [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+  static bool Holding() {
+    long now = userClock.ElapsedMilliseconds;
+    int key = Thread.VolatileRead(ref heldKey);
+    // 松开的那一下可能没看到（锁屏、切到管理员权限的窗口）：再问一次系统
+    if (key != 0 && (GetAsyncKeyState(key) & 0x8000) == 0) { Thread.VolatileWrite(ref heldKey, 0); key = 0; }
+    return (key != 0 && now - Interlocked.Read(ref heldSince) >= HOLD_MS) || now - Interlocked.Read(ref lastHold) < HOLD_QUIET_MS;
+  }
   static IntPtr KeyHook(int code, IntPtr w, IntPtr l) {
     // KBDLLHOOKSTRUCT.vkCode 在偏移 0，flags 在偏移 8：LLKHF_INJECTED 0x10
     if (code >= 0) Interlocked.Exchange(ref lastHook, userClock.ElapsedMilliseconds);
     if (code >= 0 && (Marshal.ReadInt32(l, 8) & 0x10) == 0) {
       long now = userClock.ElapsedMilliseconds;
       Interlocked.Exchange(ref lastUser, now);
+      int vk = Marshal.ReadInt32(l, 0);
+      bool up = w.ToInt64() == 0x101 || w.ToInt64() == 0x105;
+      if (!up && heldKey != vk) {
+        Interlocked.Exchange(ref heldSince, now);
+        heldKey = vk;
+      } else if (up && heldKey == vk) {
+        if (now - heldSince >= HOLD_MS) Interlocked.Exchange(ref lastHold, now);
+        heldKey = 0;
+      }
       // 0x1b：VK_ESCAPE；w：0x100、0x104 按下，0x101、0x105 松开
       if (Marshal.ReadInt32(l, 0) == 0x1b) {
         long msg = w.ToInt64();
@@ -2231,6 +2253,7 @@ public static class JadeComputer {
     // 用户多久没动键鼠了（毫秒）、钩子装上了哪些（1 键盘、2 鼠标）、装不上时的错误码：只读，查问题用
     // 第四项 1 表示钩子被 Windows 摘掉了（这时和没装上一样，按 GetLastInputInfo 算）
     if (a[0] == "idle") return "OK " + (userClock.ElapsedMilliseconds - LastUser()) + " " + Interlocked.Read(ref hooked) + " " + hookError + " " + Interlocked.Read(ref hooksLost);
+    if (a[0] == "holding") return Holding() ? "OK 1" : "OK 0";
     if (a[0] == "shot") return a.Length > 4 ? Shot(int.Parse(a[1]), int.Parse(a[2]), int.Parse(a[3]), int.Parse(a[4])) : Shot(int.Parse(a[1]), a.Length > 2 ? int.Parse(a[2]) : 0);
     if (a[0] == "labels") return Labels(int.Parse(a[1]), a.Length > 2 ? a[2] : "");
     if (a[0] == "zoom") {
@@ -2556,6 +2579,7 @@ export function windowsDriver(): Driver {
     hold: true,
     check: true,
     idle: true,
+    holding: true,
     esc: true,
     uia: true,
     cursor: true,

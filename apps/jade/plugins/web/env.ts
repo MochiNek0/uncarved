@@ -1,78 +1,50 @@
-// 搜索服务的 API key：shell 里的环境变量 + $JADE_HOME/.env（shell 里已经设置的优先），和 jade/models 读同一个文件。
-// 从旧 jade 的 config.ts 复制：插件之间不共享代码，jade/models 也有一份 parseEnv。
+// 搜索服务的 API key：shell 里的环境变量优先，其余在 ctx.secrets（$JADE_HOME/.credentials.json）里，名字就是变量名。
+// 旧的 $JADE_HOME/.env 里的 key 和 JADE_SEARCH、JADE_SEARCH_RESULTS 每次开会话时导入，然后从那里删掉。
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import type { ScopeContext } from "@uncarved/jade-api";
+import { changeConfig, parseEnv, readText, takeFromEnvFile } from "./home-files.ts";
+import { SEARCH_PROVIDER_META } from "./providers.ts";
 
 export type Env = Record<string, string | undefined>;
 
-/** 解析 KEY=VALUE 格式：忽略空行和 # 注释，允许 export 前缀，去掉成对的引号（双引号里的 \n 换成换行） */
-export function parseEnv(text: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const raw of text.split(/\r?\n/)) {
-    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(raw);
-    if (!m) continue;
-    let value = m[2]!;
-    const quote = value[0];
-    if ((quote === '"' || quote === "'") && value.length >= 2 && value.endsWith(quote)) {
-      value = value.slice(1, -1);
-      if (quote === '"') value = value.replaceAll("\\n", "\n");
-    } else {
-      // 未加引号的值里，空白之后的 # 是注释
-      value = value.replace(/\s+#.*$/, "");
-    }
-    out[m[1]!] = value;
-  }
-  return out;
-}
+const KEYS = SEARCH_PROVIDER_META.map((p) => p.env);
+/** 旧变量 → config.json 里 "jade/web" 的配置项 */
+const SETTINGS = { JADE_SEARCH: "search", JADE_SEARCH_RESULTS: "results" } as const;
+/** 这次运行里刚搬进 config.json 的设置：ctx.config 在进程启动时就定了，要到下次启动才有它们 */
+const moved: Env = {};
 
-/** 配置文件里的变量，env 里已有的优先；文件不存在时就是 env */
-export async function envWithFile(file: string, env: Env = process.env): Promise<Env> {
-  let text = "";
+export async function loadKeys(ctx: ScopeContext): Promise<Env> {
+  const file = path.join(ctx.home, ".env");
+  let left: Env = {};
   try {
-    text = await readFile(file, "utf8");
-  } catch {
-    // 没有配置文件
+    await takeFromEnvFile(file, async (vars) => {
+      const settings = Object.entries(SETTINGS).filter(([k]) => vars[k] !== undefined);
+      const values = settings.filter(([k]) => vars[k] !== "");
+      // config.json 里已经设了的不动
+      if (values.length > 0) await changeConfig(path.join(ctx.home, "config.json"), "jade/web", (now) => ({ ...Object.fromEntries(values.map(([k, name]) => [name, vars[k]])), ...now }));
+      for (const [k] of values) moved[k] = vars[k];
+      const keys = KEYS.filter((k) => vars[k] !== undefined);
+      for (const k of keys) if (vars[k]) await ctx.secrets.set(k, vars[k]);
+      return [...keys, ...settings.map(([k]) => k)];
+    });
+  } catch (e) {
+    ctx.report(`could not move the search settings in ${file} to their new places, they stay there: ${e instanceof Error ? e.message : String(e)}`);
+    left = parseEnv((await readText(file).catch(() => undefined)) ?? "");
   }
-  return { ...parseEnv(text), ...Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined)) };
-}
-
-/**
- * 改写配置文件里的变量：已有的行原地替换，没有的追加在末尾，值为 undefined 的删除；注释和其他行保持不变。
- * 同时更新 env，让改动在本次运行中生效
- */
-export async function updateEnvFile(file: string, updates: Env, env: Env): Promise<void> {
-  let text = "";
+  const stored: Env = {};
   try {
-    text = await readFile(file, "utf8");
-  } catch {
-    // 还没有配置文件
+    for (const k of KEYS) stored[k] = (await ctx.secrets.get(k)) ?? left[k];
+  } catch (e) {
+    ctx.report(`could not read the search API keys: ${e instanceof Error ? e.message : String(e)}`);
+    for (const k of KEYS) stored[k] = left[k];
   }
-  const lines = text ? text.replace(/\r?\n$/, "").split(/\r?\n/) : [];
-  const out: string[] = [];
-  const written = new Set<string>();
-  for (const raw of lines) {
-    const key = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(raw)?.[1];
-    if (!key || !(key in updates)) {
-      out.push(raw);
-      continue;
-    }
-    // 同一个键出现多次时只保留第一处
-    const value = updates[key];
-    if (value !== undefined && !written.has(key)) out.push(format(key, value));
-    written.add(key);
-  }
-  for (const [key, value] of Object.entries(updates)) {
-    if (value !== undefined && !written.has(key)) out.push(format(key, value));
-  }
-  await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, out.join("\n") + "\n");
-  for (const [key, value] of Object.entries(updates)) {
-    if (value === undefined) delete env[key];
-    else env[key] = value;
-  }
+  return { ...left, ...moved, ...stored, ...Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== undefined)) };
 }
 
-function format(key: string, value: string): string {
-  return /[\s#"']/.test(value) ? `${key}="${value.replaceAll("\n", "\\n")}"` : `${key}=${value}`;
+/** 存一个 key（undefined 去掉它），同时更新 env，让改动在本次运行中生效 */
+export async function saveKey(ctx: ScopeContext, env: Env, name: string, value: string | undefined): Promise<void> {
+  await ctx.secrets.set(name, value);
+  if (value === undefined) delete env[name];
+  else env[name] = value;
 }

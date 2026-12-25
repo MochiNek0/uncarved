@@ -274,7 +274,7 @@ export function createSlotRegistry() {
       theme(id: string): Registered<WebTheme> | undefined {
         return registry.themes().find((t) => t.id === id);
       },
-      composer(align?: "left" | "right"): Registered<WebComposerAction>[] {
+      composer(align?: "left" | "right" | "above"): Registered<WebComposerAction>[] {
         ver();
         const resolved = resolveSingle(composers, (c) => c.id);
         return byOrder(align ? resolved.filter((e) => (e.item.align ?? "left") === align) : resolved);
