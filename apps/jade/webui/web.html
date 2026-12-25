@@ -15,12 +15,15 @@
         html:not([data-theme="light"]), html:not([data-theme="light"]) body { background: #151718; }
       }
       #splash { position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px; background: inherit; transition: opacity 0.24s ease; }
+      /* 桌面版先显示壳的启动页（apps/desktop/index.html），再换成这一页。那一页上面让出 32px 给窗口按钮，这里也让，不然图标往上跳 16px。
+         改在这一页：装着的旧桌面版不用重装。动画也接着放（theme.js 的 --splash-at） */
+      html[data-shell] #splash { padding-top: 32px; }
       #splash.gone { opacity: 0; pointer-events: none; }
-      #splash img { width: 72px; height: 72px; image-rendering: pixelated; animation: splash-bob 1.6s ease-in-out infinite; }
+      #splash img { width: 72px; height: 72px; image-rendering: pixelated; animation: splash-bob 1.6s ease-in-out var(--splash-at, 0ms) infinite; }
       #splash .dots { display: flex; gap: 6px; }
-      #splash .dots i { width: 6px; height: 6px; border-radius: 50%; background: #009861; opacity: 0.25; animation: splash-dot 1.2s ease-in-out infinite; }
-      #splash .dots i:nth-child(2) { animation-delay: 0.15s; }
-      #splash .dots i:nth-child(3) { animation-delay: 0.3s; }
+      #splash .dots i { width: 6px; height: 6px; border-radius: 50%; background: #009861; opacity: 0.25; animation: splash-dot 1.2s ease-in-out var(--splash-at, 0ms) infinite; }
+      #splash .dots i:nth-child(2) { animation-delay: calc(var(--splash-at, 0ms) + 0.15s); }
+      #splash .dots i:nth-child(3) { animation-delay: calc(var(--splash-at, 0ms) + 0.3s); }
       html[data-theme="dark"] #splash .dots i { background: #34cf8e; }
       @media (prefers-color-scheme: dark) { html:not([data-theme="light"]) #splash .dots i { background: #34cf8e; } }
       @keyframes splash-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
