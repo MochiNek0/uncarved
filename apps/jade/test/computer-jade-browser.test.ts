@@ -8,7 +8,7 @@ import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
-import { JADE_BROWSER_ID, JadeBrowser, jadeBrowserDriver, keyDef } from "../plugins/computer/jade-browser.ts";
+import { JADE_BROWSER_ID, JadeBrowser, jadeBrowserDriver, keyDef, macEdit } from "../plugins/computer/jade-browser.ts";
 import { addSeen, computerTool, unseen } from "../plugins/computer/tool.ts";
 import { decodeWav } from "../plugins/speech/wav.ts";
 import { findBrowser } from "../plugins/screenshot/tool.ts";
@@ -151,6 +151,22 @@ describe.skipIf(!exe)("jade's own browser", () => {
     await d.click(...center(await find("button", "Check")), "left", 1, signal);
     await new Promise((r) => setTimeout(r, 300));
     expect(site.last("scroll")).toEqual({ word: "plum" });
+  });
+
+  test("on a Mac, ctrl+a and cmd+a both select all: what is typed next replaces the text", async () => {
+    // 编辑命令由浏览器执行，别的系统上也认：这样不用 Mac 就能试
+    const m = jadeBrowserDriver(desktop().base, { jade: jb, mac: true });
+    for (const mod of ["ctrl", "meta"]) {
+      site.reset(`mac-${mod}`);
+      await m.open(site.url("/scroll"), signal);
+      await m.click(...center(await find("edit", "secret word")), "left", 1, signal);
+      await m.type("abc", signal);
+      await m.key([mod, "a"], signal);
+      await m.type("plum", signal);
+      await m.click(...center(await find("button", "Check")), "left", 1, signal);
+      await new Promise((r) => setTimeout(r, 300));
+      expect([mod, site.last("scroll")]).toEqual([mod, { word: "plum" }]);
+    }
   });
 
   test("a link that opens a new tab: the next step works in the new tab", async () => {
@@ -420,6 +436,13 @@ describe.skipIf(!exe)("jade's own browser", () => {
     expect(parts).toEqual([[0, 20], [40, 60]]);
     expect(unseen(parts, 128)).toEqual([[20, 40], [60, 128]]);
     expect(unseen([[0, 127]], 128)).toEqual([]);
+  });
+
+  test("on a Mac the editing shortcuts become cmd with the browser's editing command; other keys stay as they are", () => {
+    expect(macEdit(["ctrl", "a"])).toEqual({ keys: ["meta", "a"], command: "selectAll" });
+    expect(macEdit(["meta", "v"])).toEqual({ keys: ["meta", "v"], command: "paste" });
+    expect(macEdit(["ctrl", "shift", "z"])).toEqual({ keys: ["meta", "shift", "z"], command: "redo" });
+    for (const keys of [["a"], ["shift", "a"], ["ctrl", "enter"], ["ctrl", "alt", "a"], ["ctrl", "meta", "a"], ["ctrl", "shift", "a"], ["ctrl"]]) expect(macEdit(keys)).toEqual({ keys });
   });
 
   test("key names map to DevTools key events", () => {
