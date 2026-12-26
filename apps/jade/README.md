@@ -13,7 +13,7 @@ jade 能读写文件、运行命令、搜索网页、管理会话，并且可以
 
 ## 安装
 
-需要 Node.js ≥ 22.18 或 Bun ≥ 1.3.9。
+需要 Node.js ≥ 22.18 或 Bun ≥ 1.4.4。
 
 ```sh
 npm install -g @uncarved/jade

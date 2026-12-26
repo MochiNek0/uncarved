@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.3.9
+          bun-version: 1.4.4
       - uses: actions/setup-node@v5
         with:
           node-version: 22.18
@@ -31,7 +31,7 @@ jobs:
       - if: startsWith(matrix.shard, '1/')
         run: bun run typecheck
       - run: bun run build
-      # scripts/test.mjs：按用时分份。失败的文件再跑一次（不是整套）：Bun 1.3.9 偶尔自己崩溃（panic / segfault），另外也挡掉偶发的时序抖动；
+      # scripts/test.mjs：按用时分份。失败的文件再跑一次（不是整套）：Bun 有时自己崩溃（panic / segfault，在 1.3.9 上见过），另外也挡掉偶发的时序抖动；
       # 重跑才过的会作为警告列在这次运行的页面上，要去修
       - name: bun test (failed files run once more)
         env:
