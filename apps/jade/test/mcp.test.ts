@@ -196,6 +196,20 @@ describe("MCP stdio client", () => {
     }
   }, 20_000);
 
+  test.skipIf(process.platform !== "win32")("on Windows a .cmd given with its path starts too, absolute or relative to cwd", async () => {
+    const cwd = await tempDir("jade-mcp-");
+    await mkdir(path.join(cwd, "my bin"), { recursive: true });
+    const cmd = path.join(cwd, "my bin", "server.cmd");
+    await writeFile(cmd, `@"${process.execPath}" %*\r\n`);
+    for (const command of [cmd, cmd.slice(0, -4), "./my bin/server.cmd"]) {
+      const c = new McpClient({ name: "cmd", layer: "user", file: "mcp.json", config: { command, args: [SERVER] } }, { cwd });
+      open.push(c);
+      await c.connect();
+      const r = await c.callTool("echo", { text: "hi" }, new AbortController().signal);
+      expect(r.content).toEqual([{ type: "text", text: "echo: hi" }]);
+    }
+  }, 30_000);
+
   test("a server that cannot start fails with a reason instead of hanging", async () => {
     const cwd = await tempDir("jade-mcp-");
     const entry: McpServerEntry = { name: "nope", layer: "user", file: "mcp.json", config: { command: "definitely-not-a-command-xyz" } };

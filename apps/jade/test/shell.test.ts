@@ -182,6 +182,23 @@ describe("shell@1", () => {
     await expect(service.run("sleep 10", { cwd, timeoutMs: 20_000, signal: ac.signal })).rejects.toThrow();
   }, 20_000);
 
+  test("a command cancelled while its process is starting is killed too", async () => {
+    const cwd = await workspace();
+    const service = shellService();
+    if (!service.executable) return;
+    const t0 = Date.now();
+    const ac = new AbortController();
+    const running = service.run("sleep 10", { cwd, timeoutMs: 20_000, signal: ac.signal });
+    ac.abort(new Error("stop"));
+    await expect(running).rejects.toThrow("stop");
+    const tool = shellTool({ cwd });
+    const at = new AbortController();
+    const call = tool.execute({ command: "sleep 10" }, { ...ctx(), signal: at.signal });
+    at.abort(new Error("stop"));
+    await expect(call).rejects.toThrow("stop");
+    expect(Date.now() - t0).toBeLessThan(8000);
+  }, 20_000);
+
   test("without a shell the service says so instead of failing at call time", async () => {
     const service = shellService({ shell: "no-such-shell-for-jade" });
     expect(service.executable).toBeUndefined();

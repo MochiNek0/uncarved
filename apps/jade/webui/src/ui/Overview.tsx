@@ -3,7 +3,7 @@
 
 import { createMemo, For, Show } from "solid-js";
 import type { App } from "../app.ts";
-import { ago } from "../format.ts";
+import { ago, parentOf } from "../format.ts";
 import { locale, messages } from "../i18n.ts";
 import { resolveText, slots } from "../slots.ts";
 import { reuse } from "../steps.ts";
@@ -42,7 +42,6 @@ const m = messages(
 );
 
 const baseName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) ?? p;
-const parentOf = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).slice(0, -1).join("\\") || p;
 
 export function Overview(props: { app: App; choose: () => void }) {
   const st = props.app.state;

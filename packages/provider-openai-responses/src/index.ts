@@ -86,6 +86,13 @@ interface StreamEvent {
   code?: string | null;
 }
 
+/** 合并请求头，后面的覆盖前面的。名字不分大小写：只差大小写的两个键，fetch 会把值拼在一起而不是覆盖 */
+function mergeHeaders(...sources: Array<Record<string, string> | undefined>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const s of sources) for (const [k, v] of Object.entries(s ?? {})) out[k.toLowerCase()] = v;
+  return out;
+}
+
 export function openaiResponsesProvider(opts: OpenAIResponsesOptions): Provider {
   const doFetch = opts.fetch ?? fetch;
   const url = `${opts.baseURL.replace(/\/$/, "")}/responses`;
@@ -109,12 +116,7 @@ export function openaiResponsesProvider(opts: OpenAIResponsesOptions): Provider 
         const request = (input: Item[]): RequestInit => ({
           method: "POST",
           signal: idle.signal,
-          headers: {
-            "content-type": "application/json",
-            ...(opts.apiKey ? { authorization: `Bearer ${opts.apiKey}` } : {}),
-            ...opts.headers,
-            ...ext.headers,
-          },
+          headers: mergeHeaders({ "content-type": "application/json", ...(opts.apiKey ? { authorization: `Bearer ${opts.apiKey}` } : {}) }, opts.headers, ext.headers),
           body: JSON.stringify({
             model: opts.model,
             stream: true,
@@ -515,11 +517,14 @@ function ownItem(b: Block): Item | undefined {
 function validArguments(raw: string): string {
   if (raw.trim() === "") return "{}";
   try {
-    JSON.parse(raw);
-    return raw;
+    const v: unknown = JSON.parse(raw);
+    if (v === null) return "{}";
+    // 合法的 JSON 但不是对象（数组、字符串、数字）：同样会被拒绝
+    if (typeof v === "object" && !Array.isArray(v)) return raw;
   } catch {
-    return JSON.stringify({ unparsed_arguments: raw });
+    // 半截的 JSON
   }
+  return JSON.stringify({ unparsed_arguments: raw });
 }
 
 function isOpenAI(baseURL: string): boolean {

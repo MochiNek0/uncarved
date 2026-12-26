@@ -93,7 +93,7 @@ function Launcher() {
 
   /**
    * 起 jade --web、打开它；没有 jade 时换成装 jade 的页。refresh：先重算 PATH（用户刚在别处装了什么）。
-   * 平常打开不先问 jade_status：它要跑一次 node --version，结果又用不上。justInstalled：刚装完还找不到时在日志里说一句
+   * 平常打开不先问 jade_status：它要跑一次 node --version，结果又用不上。justInstalled：刚装完还找不到时算失败，在日志里说一句（日志只在安装中和失败时显示）
    */
   async function start(refresh: boolean, justInstalled = false) {
     if (busy()) return;
@@ -107,7 +107,7 @@ function Launcher() {
       const found = await tauriSetup.status(refresh).catch(() => undefined);
       if (found && !found.jade) {
         const log = st.setup?.log ?? [];
-        setSt({ error: undefined, setup: { phase: "missing", ...(found.node ? { node: found.node } : {}), npm: !!found.npm, log: justInstalled ? [...log, m().installedNotFound] : log } });
+        setSt({ error: undefined, setup: { phase: justInstalled ? "failed" : "missing", ...(found.node ? { node: found.node } : {}), npm: !!found.npm, log: justInstalled ? [...log, m().installedNotFound] : log } });
         hideSplash();
         return;
       }

@@ -120,10 +120,10 @@ export default definePlugin({
         timeoutMs: MAX_TIMEOUT_SECONDS * 1000,
         // 出错时只是这条 hook 没跑，不影响工具的结果
         optional: true,
-        fn: async (out) => {
+        fn: async (out, hook) => {
           if (out.isError) return undefined;
           for (const h of matching("after", out.call.name)) {
-            const r = await run(h, out.call);
+            const r = await run(h, out.call, hook.signal);
             if (r.ok) continue;
             const text = `The user's hook after ${out.call.name} (${h.command}) failed${r.output ? `:\n${r.output}` : "."}`;
             ui()?.notify(text, "warning");

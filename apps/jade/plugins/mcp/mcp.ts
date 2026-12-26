@@ -489,7 +489,7 @@ export class McpClient {
 // ---------- 传输：stdio ----------
 
 function stdioTransport(c: McpServerConfig, cwd: string, stderr: string[]): Transport {
-  const { file, args, verbatim } = resolveCommand(c.command!, c.args ?? []);
+  const { file, args, verbatim } = resolveCommand(c.command!, c.args ?? [], c.cwd ?? cwd);
   const child = spawn(file, args, {
     cwd: c.cwd ?? cwd,
     env: mergeEnv(c.env),
@@ -547,15 +547,16 @@ function stdioTransport(c: McpServerConfig, cwd: string, stderr: string[]): Tran
 
 /**
  * Windows 上 npx、npm 这类命令是 .cmd 脚本，不经过 shell 无法启动：找到它时改用 cmd.exe /c 启动。
- * MCP 的配置里大多写的是 "command": "npx"
+ * MCP 的配置里大多写的是 "command": "npx"；写了路径的（C:\…\npx.cmd、./server.cmd）按 cwd 解析，不查 PATH
  */
-function resolveCommand(command: string, args: string[]): { file: string; args: string[]; verbatim: boolean } {
-  if (process.platform !== "win32" || /[\\/]/.test(command) || /\.(exe|com)$/i.test(command)) return { file: command, args, verbatim: false };
+function resolveCommand(command: string, args: string[], cwd: string): { file: string; args: string[]; verbatim: boolean } {
+  if (process.platform !== "win32" || /\.(exe|com)$/i.test(command)) return { file: command, args, verbatim: false };
   const exts = /\.(cmd|bat)$/i.test(command) ? [""] : (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";");
-  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+  const dirs = /[\\/]/.test(command) ? [cwd] : (process.env.PATH ?? "").split(path.delimiter);
+  for (const dir of dirs) {
     if (!dir) continue;
     for (const ext of exts) {
-      const full = path.join(dir, command + ext.toLowerCase());
+      const full = path.resolve(dir, command + ext.toLowerCase());
       let isFile = false;
       try {
         isFile = statSync(full).isFile();

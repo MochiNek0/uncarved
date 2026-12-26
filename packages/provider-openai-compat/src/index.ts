@@ -88,11 +88,22 @@ interface StreamChunk {
     prompt_cache_hit_tokens?: number;
   } | null;
   /** 部分服务端在流中途出错时发送的块 */
-  error?: { message?: string; code?: number | string };
+  error?: { message?: string; code?: number | string | null; type?: string | null };
   /** 讯飞星火：每块都有，0 表示成功 */
   code?: number;
   message?: string;
 }
+
+/** 合并请求头，后面的覆盖前面的。名字不分大小写：只差大小写的两个键，fetch 会把值拼在一起而不是覆盖 */
+function mergeHeaders(...sources: Array<Record<string, string> | undefined>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const s of sources) for (const [k, v] of Object.entries(s ?? {})) out[k.toLowerCase()] = v;
+  return out;
+}
+
+/** 流里的错误码、类型是文字时，哪些过一会儿再试就好（额度用完的不算） */
+const TRANSIENT = /rate_?limit|too_many_requests|server_error|overloaded|unavailable|timeout/i;
+const NO_QUOTA = /insufficient_quota|billing/i;
 
 export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
   const doFetch = opts.fetch ?? fetch;
@@ -115,12 +126,7 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
         const request = (messages: ChatMessage[]): RequestInit => ({
           method: "POST",
           signal: idle.signal,
-          headers: {
-            "content-type": "application/json",
-            ...(opts.apiKey ? { authorization: `Bearer ${opts.apiKey}` } : {}),
-            ...opts.headers,
-            ...ext.headers,
-          },
+          headers: mergeHeaders({ "content-type": "application/json", ...(opts.apiKey ? { authorization: `Bearer ${opts.apiKey}` } : {}) }, opts.headers, ext.headers),
           body: JSON.stringify({
             model: opts.model,
             stream: true,
@@ -172,9 +178,14 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
             const error = chunk.error ?? (topLevel ? { message: chunk.message, code: chunk.code } : undefined);
             if (error) {
               // 部分服务端把 HTTP 状态码放在 code 里；其他数字是服务端自己的错误码
-              const status = typeof error.code === "number" && error.code >= 100 && error.code < 600 ? error.code : undefined;
-              throw new ProviderError(`${PROVIDER_ID} stream error: ${error.message ?? JSON.stringify(error)}`, {
-                retryable: status !== undefined && (status === 408 || status === 429 || status >= 500),
+              // 也有写成字符串的（"503"）
+              const code = typeof error.code === "string" && /^\d{3}$/.test(error.code) ? Number(error.code) : error.code;
+              const status = typeof code === "number" && code >= 100 && code < 600 ? code : undefined;
+              const kind = [error.code, "type" in error ? error.type : undefined].filter((x) => typeof x === "string").join(" ");
+              const transient = TRANSIENT.test(kind) && !NO_QUOTA.test(kind);
+              // 文字的错误码写进消息：外层靠它认出限流
+              throw new ProviderError(`${PROVIDER_ID} stream error: ${error.message ? `${error.message}${transient ? ` (${kind})` : ""}` : JSON.stringify(error)}`, {
+                retryable: status !== undefined ? status === 408 || status === 429 || status >= 500 : transient,
                 status,
               });
             }
@@ -526,11 +537,14 @@ function argumentsOf(b: Extract<Block, { kind: "tool_use" }>): string {
   const raw = rawArgs(b) ?? (typeof b.input === "string" ? b.input : JSON.stringify(b.input ?? {}));
   if (raw.trim() === "") return "{}";
   try {
-    JSON.parse(raw);
-    return raw;
+    const v: unknown = JSON.parse(raw);
+    if (v === null) return "{}";
+    // 合法的 JSON 但不是对象（数组、字符串、数字）：同样会被拒绝
+    if (typeof v === "object" && !Array.isArray(v)) return raw;
   } catch {
-    return JSON.stringify({ unparsed_arguments: raw });
+    // 半截的 JSON
   }
+  return JSON.stringify({ unparsed_arguments: raw });
 }
 
 function isOpenAI(baseURL: string): boolean {

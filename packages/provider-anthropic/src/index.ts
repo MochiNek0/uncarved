@@ -109,7 +109,7 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
             : {}),
           messages,
         },
-        { signal, headers: { ...opts.headers, ...ext.headers } },
+        { signal, headers: mergeHeaders(opts.headers, ext.headers) },
       );
 
       const receive = async (messages: MessageParam[]): Promise<Anthropic.Beta.BetaMessage> => {
@@ -295,6 +295,19 @@ function splitImages(m: MessageParam): MessageParam[] {
   return [{ ...m, content: results }, { role: "user", content: [...images, ...rest] }];
 }
 
+/** 合并请求头，后面的覆盖前面的。名字不分大小写：只差大小写的两个键，fetch 会把值拼在一起而不是覆盖 */
+function mergeHeaders(...sources: Array<Record<string, string> | undefined>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const s of sources) for (const [k, v] of Object.entries(s ?? {})) out[k.toLowerCase()] = v;
+  return out;
+}
+
+/** 工具参数只能是对象：没有的当成空的，别的包一层 */
+function objectInput(input: unknown): Record<string, unknown> {
+  if (input === null || input === undefined) return {};
+  return typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : { raw_arguments: input };
+}
+
 /** 没有可发送内容的消息整条省略：API 拒绝空的 content，相邻的同角色消息会被合并成一轮 */
 function toParam(m: Message, documents: boolean, replay: boolean): MessageParam[] {
   const content = m.content.flatMap((b) => toBlockParam(b, documents, replay));
@@ -310,6 +323,8 @@ function toBlockParam(b: Block, documents: boolean, replay = false): ContentBloc
     // 有的兼容服务从来不给签名（没有这个字段，或者是空串）：replayReasoning 时照样发回
     // （2026-12-22 实测：基元律动的 hy4 接受，下一步从 41 s、1869 token 降到 5 s、217 token）
     if (raw.type === "thinking" && !raw.signature) return replay && raw.thinking?.trim() ? [{ ...raw, signature: "" }] : [];
+    // 兼容服务的模型可能给出不是对象的参数（数组、字符串），API 不接受
+    if (raw.type === "tool_use") return [{ ...raw, input: objectInput(raw.input) }];
     return [raw];
   }
 
@@ -326,8 +341,7 @@ function toBlockParam(b: Block, documents: boolean, replay = false): ContentBloc
       return [{ type: "text", text: `[video omitted: not supported by ${PROVIDER_ID}]` }];
     case "tool_use": {
       // 其他 provider 解析参数失败时 input 是原始字符串，这个 API 只接受对象：包一层，否则整个请求被拒绝
-      const plain = typeof b.input === "object" && b.input !== null && !Array.isArray(b.input);
-      return [{ type: "tool_use", id: b.id, name: b.name, input: plain ? (b.input as Record<string, unknown>) : { raw_arguments: b.input } }];
+      return [{ type: "tool_use", id: b.id, name: b.name, input: objectInput(b.input) }];
     }
     case "tool_result": {
       const inner = b.content.flatMap((c) => toBlockParam(c, documents)) as ToolResultBlockParam["content"] & unknown[];

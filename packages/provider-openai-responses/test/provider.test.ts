@@ -674,3 +674,30 @@ test("读错误响应体时用户取消：照原样抛出取消的原因，不�
     .catch((e) => e);
   expect(err).toBe(reason);
 });
+
+test("请求头的名字不分大小写：后面的覆盖前面的，不拼在一起", async () => {
+  let sent!: Headers;
+  const { fetchFn } = fakeServer([[completed()]]);
+  const spy = ((url: string, init: RequestInit) => {
+    sent = new Headers(init.headers);
+    return fetchFn(url, init);
+  }) as unknown as typeof fetch;
+  const provider = openaiResponsesProvider({ baseURL: "https://example.test/v1", model: "m", apiKey: "k1", headers: { Authorization: "Bearer k2", "X-A": "opts" }, fetch: spy });
+  await provider.complete({ system: [], tools: [], messages: [], ext: { [PROVIDER_ID]: { headers: { "x-a": "ext" } } } }, { signal: new AbortController().signal });
+  expect(sent.get("authorization")).toBe("Bearer k2");
+  expect(sent.get("x-a")).toBe("ext");
+});
+
+test("历史里的工具参数是合法 JSON 但不是对象时，也包成对象回传", async () => {
+  const { fetchFn, bodies } = fakeServer([[completed()]]);
+  const origin = { by: "model" as const, provider: "other", model: "x" };
+  await openaiResponsesProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn }).complete(
+    {
+      system: [],
+      tools: [],
+      messages: [{ role: "assistant", content: ["[1]", "3", "null", '{"a":1}'].map((input, i) => ({ kind: "tool_use" as const, id: `c${i}`, name: "f", input, origin, trust: "trusted" as const })) }],
+    },
+    { signal: new AbortController().signal },
+  );
+  expect((bodies[0]!.input as Array<{ arguments: string }>).map((i) => i.arguments)).toEqual(['{"unparsed_arguments":"[1]"}', '{"unparsed_arguments":"3"}', "{}", '{"a":1}']);
+});

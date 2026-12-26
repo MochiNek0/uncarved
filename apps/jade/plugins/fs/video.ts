@@ -350,6 +350,8 @@ async function exec(cmd: string[], signal?: AbortSignal): Promise<{ code: number
   });
   const stop = () => proc.kill();
   signal?.addEventListener("abort", stop, { once: true });
+  // 等进程起来的时候就取消了：不会再有 abort 事件
+  if (signal?.aborted) stop();
   try {
     const chunks: Uint8Array[] = [];
     let stderr = "";

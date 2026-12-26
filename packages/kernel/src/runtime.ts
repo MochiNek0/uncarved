@@ -550,9 +550,10 @@ export class Runtime {
     ).finally(() => {
       live = false;
     });
-    // I-6 的检查靠 origin 认出模型块，来源不对的块写进日志后就再也认不出来了（I-8）
-    if (res.content.some((b) => b.origin?.by !== "model")) {
-      throw new ProviderError(`provider ${res.provider ?? this.#provider.id} returned a block not attributed to the model`, {
+    // I-6 的检查靠 origin 认出模型块，来源不对的块写进日志后就再也认不出来了（I-8）。
+    // 信任级别也要查：没标的块进了日志，之后每次请求都过不了上面 unmodified 的检查，会话再也用不了
+    if (!Array.isArray(res.content) || !res.content.every((b) => attributed(b) && b.origin.by === "model")) {
+      throw new ProviderError(`provider ${res.provider ?? this.#provider.id} returned a block not attributed to the model, or without a trust level`, {
         retryable: false,
       });
     }

@@ -64,3 +64,12 @@ export function ago(iso: string | undefined, now = Date.now()): string {
   return new Date(iso).toLocaleDateString(intlLocale());
 }
 
+/** 上一级目录，分隔符照原样；已经是根目录时就是它自己 */
+export function parentOf(p: string): string {
+  const s = p.replace(/[\\/]+$/, "");
+  const at = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  if (at < 0) return p;
+  const dir = s.slice(0, at);
+  // /app 的上一级是 /，C:\app 的是 C:\（C: 是当前目录，不是根）
+  return dir === "" || /^[A-Za-z]:$/.test(dir) ? s.slice(0, at + 1) : dir;
+}

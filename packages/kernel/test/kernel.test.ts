@@ -996,6 +996,17 @@ describe("外部输入的来源（I-8）", () => {
 });
 
 describe("Provider 契约（4.7）", () => {
+  test("响应中的块没有信任级别、content 不是数组：本轮失败，不写入日志，会话还能接着用（I-8）", async () => {
+    const origin = { by: "model" as const, provider: "p", model: "m" };
+    const replies: unknown[] = [[{ kind: "text", text: "hi", origin }], undefined, [{ kind: "text", text: "hi", origin, trust: "trusted" }]];
+    const provider = { id: "p", complete: async () => ({ model: "m", content: replies.shift(), stopReason: "end" }) } as unknown as Provider;
+    const rt = await Runtime.create({ store: new MemoryLogStore(), provider });
+    await expect(rt.send(say("1"))).rejects.toBeInstanceOf(ProviderError);
+    await expect(rt.send(say("2"))).rejects.toBeInstanceOf(ProviderError);
+    await rt.send(say("3"));
+    expect(rt.state.messages.at(-1)).toMatchObject({ role: "assistant", content: [{ text: "hi" }] });
+  });
+
   test("响应中的块必须标明来自模型，否则本轮失败，不写入日志（I-6、I-8）", async () => {
     const store = new MemoryLogStore();
     const provider: Provider = {

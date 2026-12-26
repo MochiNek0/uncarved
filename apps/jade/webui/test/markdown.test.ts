@@ -1,7 +1,7 @@
 // 流式 markdown：每一步，渲染好的前面几块加上最后的 tail，都和整段一次渲染的一样
 import { expect, test } from "bun:test";
 import { codePath, keepAttr, loadMath, newStreamed, parseFileLink, renderMarkdown, renderMarkdownFile, streamMarkdown } from "../src/markdown.ts";
-import { runTime } from "../src/format.ts";
+import { parentOf, runTime } from "../src/format.ts";
 
 test("链接的目标是不是本地文件、第几行（同 dsh 的 parseFileLink）", () => {
   expect(parseFileLink("src/app.ts")).toEqual({ path: "src/app.ts" });
@@ -274,4 +274,14 @@ test("没写完的长代码块一截一截地接：字一个不差，前面的�
     // 每次只有一截，不是整块（这里整块高亮后有几万个字符）
     expect(largest).toBeLessThan(12_000);
   }
+});
+
+test("the parent folder keeps the path's own separator", () => {
+  expect(parentOf("/Users/alice/app")).toBe("/Users/alice");
+  expect(parentOf("/Users/alice/app/")).toBe("/Users/alice");
+  expect(parentOf("/app")).toBe("/");
+  expect(parentOf("/")).toBe("/");
+  expect(parentOf("C:\\code\\app")).toBe("C:\\code");
+  expect(parentOf("C:\\app")).toBe("C:\\");
+  expect(parentOf("C:\\")).toBe("C:\\");
 });

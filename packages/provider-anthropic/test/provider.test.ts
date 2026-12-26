@@ -594,3 +594,14 @@ test("流里没有 usage、没有 model 的兼容服务：不崩溃，模型记�
   );
   expect(other.model).toBe("claude-y");
 });
+
+test("自己的 tool_use 块参数不是对象时也包成对象", async () => {
+  const { client, calls } = fakeClient({ model: "m", content: [], stop_reason: "end_turn", usage: { input_tokens: 0, output_tokens: 0 } });
+  const origin = { by: "model" as const, provider: PROVIDER_ID, model: "m" };
+  const block = (id: string, input: unknown) => ({ kind: "tool_use" as const, id, name: "f", input, origin, trust: "trusted" as const, ext: { [PROVIDER_ID]: { type: "tool_use", id, name: "f", input } } });
+  await anthropicProvider({ client }).complete(
+    { system: [], tools: [], messages: [{ role: "assistant", content: [block("a", [1]), block("b", null), block("c", { x: 1 })] }] },
+    { signal: new AbortController().signal },
+  );
+  expect((calls[0]!.messages as Array<{ content: Array<{ input: unknown }> }>)[0]!.content.map((b) => b.input)).toEqual([{ raw_arguments: [1] }, {}, { x: 1 }]);
+});

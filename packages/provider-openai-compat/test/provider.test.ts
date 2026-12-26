@@ -813,3 +813,46 @@ test("读错误响应体时用户取消：照原样抛出取消的原因，不�
     .catch((e) => e);
   expect(err).toBe(reason);
 });
+
+test("请求头的名字不分大小写：后面的覆盖前面的，不拼在一起", async () => {
+  let sent!: Headers;
+  const { fetchFn } = fakeServer([[chunk({ content: "ok" }, "stop")]]);
+  const spy = ((url: string, init: RequestInit) => {
+    sent = new Headers(init.headers);
+    return fetchFn(url, init);
+  }) as unknown as typeof fetch;
+  const provider = openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", apiKey: "k1", headers: { Authorization: "Bearer k2", "X-A": "opts" }, fetch: spy });
+  await provider.complete({ system: [], tools: [], messages: [], ext: { [PROVIDER_ID]: { headers: { "x-a": "ext" } } } }, { signal: new AbortController().signal });
+  expect(sent.get("authorization")).toBe("Bearer k2");
+  expect(sent.get("x-a")).toBe("ext");
+});
+
+test("历史里的工具参数是合法 JSON 但不是对象时，也包成对象回传", async () => {
+  const { fetchFn, bodies } = fakeServer([[chunk({ content: "ok" }, "stop")]]);
+  const origin = { by: "model" as const, provider: "other", model: "x" };
+  await openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn }).complete(
+    {
+      system: [],
+      tools: [],
+      messages: [{ role: "assistant", content: ["[1]", "3", "null", '{"a":1}'].map((input, i) => ({ kind: "tool_use" as const, id: `c${i}`, name: "f", input, origin, trust: "trusted" as const })) }],
+    },
+    { signal: new AbortController().signal },
+  );
+  expect((bodies[0]!.messages as Array<{ tool_calls: Array<{ function: { arguments: string } }> }>)[0]!.tool_calls.map((c) => c.function.arguments)).toEqual(['{"unparsed_arguments":"[1]"}', '{"unparsed_arguments":"3"}', "{}", '{"a":1}']);
+});
+
+test("流里的错误码是文字时：限流、服务端出错可以重试，额度用完、参数不对不可以", async () => {
+  const run = (error: object) =>
+    openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: rawSSE(`data: ${JSON.stringify({ error })}\n\n`) })
+      .complete({ system: [], tools: [], messages: [] }, { signal: new AbortController().signal })
+      .catch((e) => e);
+  for (const error of [{ code: "rate_limit_exceeded" }, { code: "server_error" }, { code: "503" }, { code: null, type: "rate_limit_error" }, { type: "overloaded_error" }]) {
+    expect(await run({ message: "busy", ...error })).toMatchObject({ retryable: true });
+  }
+  expect((await run({ message: "busy", code: "503" })).status).toBe(503);
+  // 外层按消息认出限流
+  expect((await run({ message: "busy", code: "rate_limit_exceeded" })).message).toContain("rate_limit_exceeded");
+  for (const error of [{ code: "invalid_request_error" }, { code: "400" }, { code: "insufficient_quota", type: "rate_limit_error" }]) {
+    expect(await run({ message: "no", ...error })).toMatchObject({ retryable: false });
+  }
+});
