@@ -79,7 +79,9 @@ jobs:
             exit $code
           '
 
+  # macOS 暂停（2026-12-27）：GitHub 的 macOS 机器不够，一直排队分不到。机器够了以后去掉 if
   macos:
+    if: false
     runs-on: macos-latest
     # 辅助进程、GTK 窗口卡住时别占满默认的 6 小时
     timeout-minutes: 20

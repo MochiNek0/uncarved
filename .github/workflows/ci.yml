@@ -11,7 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         # 测试分给几台机器各跑一份，不在一台上多开进程：macOS、Windows 的机器核少，同时起几个 jade 子进程会一起超时
-        os: [macos-latest, windows-latest]
+        # macOS 暂停（2026-12-27）：GitHub 的 macOS 机器不够，一直排队分不到。机器够了以后把 macos-latest 加回 os
+        os: [windows-latest]
         shard: [1/4, 2/4, 3/4, 4/4]
         jobs: [1]
         include:
