@@ -9,17 +9,30 @@ import { checkForUpdate } from "../plugins/update/index.ts";
 import { autoUpdate, autoUpdateEnabled, CHECK_EVERY_MS, detectInstall, fetchLatest, isNewer, newerVersion, readUpdateLog, updater, upgradeHint, VERSION } from "../src/update.ts";
 
 describe("update check", () => {
-  test("compares versions", () => {
-    expect(isNewer("0.1.3", "0.1.2")).toBe(true);
-    expect(isNewer("0.2.0", "0.1.10")).toBe(true);
-    expect(isNewer("0.1.10", "0.1.9")).toBe(true);
-    expect(isNewer("0.1.2", "0.1.2")).toBe(false);
-    expect(isNewer("0.1.1", "0.1.2")).toBe(false);
-    expect(isNewer("0.1.2", "0.1.2-beta.1")).toBe(true);
-    expect(isNewer("0.1.2-beta.1", "0.1.2")).toBe(false);
-    expect(isNewer("0.1.2-beta.10", "0.1.2-beta.2")).toBe(true);
-    expect(isNewer("1.2.3.4", "1.2.3")).toBe(false);
-    expect(isNewer("bad", "0.1.2")).toBe(false);
+  test("compares versions", async () => {
+    expect(await isNewer("0.1.3", "0.1.2")).toBe(true);
+    expect(await isNewer("0.2.0", "0.1.10")).toBe(true);
+    expect(await isNewer("0.1.10", "0.1.9")).toBe(true);
+    expect(await isNewer("0.1.2", "0.1.2")).toBe(false);
+    expect(await isNewer("0.1.1", "0.1.2")).toBe(false);
+    expect(await isNewer("0.1.2", "0.1.2-beta.1")).toBe(true);
+    expect(await isNewer("0.1.2-beta.1", "0.1.2")).toBe(false);
+    expect(await isNewer("0.1.2-beta.10", "0.1.2-beta.2")).toBe(true);
+    expect(await isNewer("1.2.3.4", "1.2.3")).toBe(false);
+    expect(await isNewer("bad", "0.1.2")).toBe(false);
+  });
+
+  test("semver is not loaded until versions are compared: the host and this plugin load at every start", () => {
+    const files = ["../src/host.ts", "../plugins/update/index.ts"].map((f) => new URL(f, import.meta.url).href);
+    const code = `for (const f of ${JSON.stringify(files)}) await import(f);
+      const loaded = () => Object.keys(require.cache).some((k) => /[\\\\/]semver[\\\\/]/.test(k));
+      const before = loaded();
+      await import("semver");
+      console.log(before, loaded());`;
+    const r = Bun.spawnSync([process.execPath, "-e", code], { cwd: import.meta.dir });
+    expect(r.stderr.toString()).toBe("");
+    // 第二个 true 说明这样查得出来
+    expect(r.stdout.toString().trim()).toBe("false true");
   });
 
   test("asks npm at most once per interval and caches the answer", async () => {
