@@ -8,7 +8,7 @@ import { mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AutoUpdateResult, Install, UpdateAttempt, UpdateChannel, UpdateLog, UpdateStatus, Updater } from "./api.ts";
-import { npmCommand, which } from "./fetch.ts";
+import { npmCommand, shimTarget, which } from "./fetch.ts";
 
 export type { AutoUpdateResult, Install } from "./api.ts";
 
@@ -111,7 +111,8 @@ export function detectInstall(dir: string = packageDir()): Install {
   if (!/\/node_modules\//.test(p)) return { kind: "dev", dir };
   if (/\/\.bun\/install\/global\//.test(p)) return { kind: "bun", dir };
   if (/\/pnpm\/|\/\.pnpm\//.test(p)) return { kind: "pnpm", dir };
-  if (/\/yarn\/global\//i.test(p)) return { kind: "yarn", dir };
+  // Windows 上是 AppData/Local/Yarn/Data/global
+  if (/\/yarn\/(data\/)?global\//i.test(p)) return { kind: "yarn", dir };
   return { kind: "npm", dir };
 }
 
@@ -141,11 +142,12 @@ function upgradeCommand(kind: Install["kind"], version: string): string[] | unde
     const npm = npmCommand();
     return npm && [...npm, "install", "-g", spec];
   }
-  const bin = which(process.platform === "win32" && kind !== "bun" ? `${kind}.cmd` : kind);
-  if (!bin) return undefined;
-  if (kind === "bun") return [bin, "add", "-g", spec];
-  if (kind === "pnpm") return [bin, "add", "-g", spec];
-  return [bin, "global", "add", spec];
+  const bin = which(kind);
+  // Node 不能直接启动 .cmd（EINVAL）：换成它里面启动的那个程序
+  const run = bin && (/\.(cmd|bat)$/i.test(bin) ? shimTarget(bin) : [bin]);
+  if (!run) return undefined;
+  if (kind === "yarn") return [...run, "global", "add", spec];
+  return [...run, "add", "-g", spec];
 }
 
 /** jade update：返回退出码。输出直接写到终端，安装命令的输出也直接显示 */

@@ -399,6 +399,28 @@ test("每一块都重复完整的工具名：不拼成重复的名字", async ()
   expect(res.content.map((b) => (b.kind === "tool_use" ? [b.name, b.input] : null))).toEqual([["read", { n: 1 }]]);
 });
 
+test("几个调用的 index 都是 0：按 id 分开；同一个调用每块换 id 时不拆开", async () => {
+  const run = async (chunks: string[]) => {
+    const { fetchFn } = fakeServer([chunks]);
+    const provider = openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn });
+    const res = await provider.complete({ system: [], tools: [], messages: [] }, { signal: new AbortController().signal });
+    return res.content.map((b) => (b.kind === "tool_use" ? [b.id, b.name, b.input] : null));
+  };
+  const call = (id: string | undefined, name: string | undefined, args: string, index = 0) => ({ index, ...(id ? { id } : {}), function: { ...(name ? { name } : {}), arguments: args } });
+  expect(await run([chunk({ tool_calls: [call("a", "read", '{"n":1}'), call("b", "read", '{"n":')] }), chunk({ tool_calls: [call(undefined, undefined, "2}")] }), chunk({ tool_calls: [call("c", "list", "")] }, "tool_calls")])).toEqual([
+    ["a", "read", { n: 1 }],
+    ["b", "read", { n: 2 }],
+    ["c", "list", {}],
+  ]);
+  expect((await run([chunk({ tool_calls: [call("a", "read", '{"n":')] }), chunk({ tool_calls: [call("b", "read", "1}")] }, "tool_calls")])).map((c) => c!.slice(1))).toEqual([["read", { n: 1 }]]);
+  // 多出来的占了位置之后，别的 index 照样有自己的
+  expect(await run([chunk({ tool_calls: [call("a", "x", "{}"), call("b", "y", "{}"), call("c", "z", '{"k":', 1)] }), chunk({ tool_calls: [call(undefined, undefined, "1}", 1)] }, "tool_calls")])).toEqual([
+    ["a", "x", {}],
+    ["b", "y", {}],
+    ["c", "z", { k: 1 }],
+  ]);
+});
+
 test("服务端没有理会 stream: true，返回普通 JSON 或网页：不可重试", async () => {
   const req = { system: [], tools: [], messages: [] };
   for (const [body, type] of [

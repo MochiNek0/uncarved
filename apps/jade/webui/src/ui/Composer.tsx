@@ -244,27 +244,26 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   const triggers = () => (w()?.completions ?? []).map((c) => c.trigger);
   const mention = () => (commandQuery() === undefined ? mentionAt(text(), cursor(), triggers()) : undefined);
   const rank = createPathRanker();
-  /** 取过的候选：按 触发字符 + 目录 记着，输入框换了一段补全再取 */
+  /** 取过的候选：按 工作区 + 触发字符 + 目录 记着，输入框换了一段补全再取。换会话时输入框不重建，所以要带上工作区 */
   const [cands, setCands] = createSignal<{ key: string; list: string[] }>();
+  const mentionKey = createMemo(() => {
+    const m = mention();
+    return m && ws() ? `${ws()}\u0000${m.trigger}\u0000${mentionDir(m.query) ?? ""}` : undefined;
+  });
   createEffect(
-    on(
-      () => {
-        const m = mention();
-        return m ? `${m.trigger}\u0000${mentionDir(m.query) ?? ""}` : undefined;
-      },
-      (key) => {
-        if (key === undefined || cands()?.key === key || !ws()) return;
-        const [trigger, dir] = key.split("\u0000") as [string, string];
-        void props.app.candidates(ws()!, trigger, dir || undefined).then((list) => {
-          if (mention()) setCands({ key, list });
-        });
-      },
-    ),
+    on(mentionKey, (key) => {
+      if (key === undefined || cands()?.key === key) return;
+      const [from, trigger, dir] = key.split("\u0000") as [string, string, string];
+      void props.app.candidates(from, trigger, dir || undefined).then((list) => {
+        // 等的时候换了目录、换了工作区：这一份晚到了，不要
+        if (mentionKey() === key) setCands({ key, list });
+      });
+    }),
   );
   const mentionPicks = createMemo<Pick[]>(() => {
     const m = mention();
     const c = cands();
-    if (!m || !c || !c.key.startsWith(`${m.trigger}\u0000`)) return [];
+    if (!m || !c || !c.key.startsWith(`${ws()}\u0000${m.trigger}\u0000`)) return [];
     return rank(c.list, m.query.replaceAll("\\", "/"), SHOWN).map((p) => ({ label: p, insert: p, more: p.endsWith("/") }));
   });
   const completionHint = () => {

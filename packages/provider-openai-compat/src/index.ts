@@ -160,6 +160,8 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
         let finish: string | null = null;
         let usage: StreamChunk["usage"] = null;
         const calls: Array<{ id: string; name: string; arguments: string }> = [];
+        /** 服务端的 index → calls 里的位置；一般相同，见下面 */
+        const places = new Map<number, number>();
         let done = false;
 
         try {
@@ -200,7 +202,15 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
               const last = calls.length - 1;
               const prev = calls[last];
               const fresh = !prev || (tc.id ? tc.id !== prev.id : !!tc.function?.name && prev.arguments !== "");
-              const index = tc.index ?? (fresh ? last + 1 : last);
+              let index = fresh ? last + 1 : last;
+              if (tc.index !== undefined && tc.index !== null) {
+                index = places.get(tc.index) ?? (calls[tc.index] ? calls.length : tc.index);
+                // 有的服务端（例如 Gemini 的兼容接口）几个调用的 index 都是 0：换了 id、又给了名字，而且前一个的参数已经完整，是新的调用。
+                // 只看 id 不够：有的服务端同一个调用每一块的 id 都不一样
+                const c = calls[index];
+                if (c && tc.id && c.id && tc.id !== c.id && tc.function?.name && complete(c.arguments)) index = calls.length;
+                places.set(tc.index, index);
+              }
               const c = (calls[index] ??= { id: "", name: "", arguments: "" });
               if (tc.id) c.id = tc.id;
               // 名字一般只在第一块里给出；部分服务端每一块都重复完整的名字，不能再拼上去
@@ -532,6 +542,17 @@ function isOpenAI(baseURL: string): boolean {
 }
 
 /** 解析失败时把原始字符串交给工具，由工具自己校验 */
+/** 工具参数收完了：空的（没有参数），或者已经是合法的 JSON */
+function complete(args: string): boolean {
+  if (!args.trim()) return true;
+  try {
+    JSON.parse(args);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function parseArgs(s: string): unknown {
   if (!s) return {};
   try {

@@ -7,7 +7,7 @@
 // 然后返回插件目录、提交、清单和内容哈希。清理 staging 是调用方的事。
 
 import { execFile } from "node:child_process";
-import { accessSync, constants, existsSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Manifest } from "./api.ts";
@@ -175,6 +175,24 @@ export function npmCommand(): string[] | undefined {
   // POSIX 上 npm 本身就是可执行的脚本
   if (onPath && process.platform !== "win32") return [onPath];
   return undefined;
+}
+
+/**
+ * npm、corepack 生成的 .cmd 最后一行启动的程序（"%dp0%\\…\\yarn.js" %*，或者 .exe）：脚本用现在的 Node 跑。
+ * 认不出来时返回 undefined
+ */
+export function shimTarget(cmd: string): string[] | undefined {
+  let text: string;
+  try {
+    text = readFileSync(cmd, "utf8");
+  } catch {
+    return undefined;
+  }
+  const rel = /"%(?:~dp0|dp0%)\\?([^"%]+\.(?:[cm]?js|exe))"\s+%\*/i.exec(text)?.[1];
+  if (!rel) return undefined;
+  const file = path.join(path.dirname(cmd), ...rel.split("\\"));
+  if (!existsSync(file)) return undefined;
+  return /\.exe$/i.test(file) ? [file] : [process.execPath, file];
 }
 
 /** 在 PATH 里找一个可执行文件；Windows 上按 PATHEXT 补扩展名 */
