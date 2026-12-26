@@ -2607,6 +2607,25 @@ describe("review: 关卡执行期间被中断", () => {
 });
 
 describe("perf: Runtime.lastSeq 与 HookBus 缓存", () => {
+  test("Runtime.state 不拷贝：深度冻结，没有新事件时是同一份，之后的事件不改到已经拿到的", async () => {
+    const { provider } = scripted([
+      { content: [text("one")], stopReason: "end" },
+      { content: [text("two")], stopReason: "end" },
+    ]);
+    const rt = await Runtime.create({ store: new MemoryLogStore(), provider });
+    await rt.send(say("a"));
+    const before = rt.state;
+    expect(rt.state).toBe(before);
+    expect(() => before.messages.push({ role: "user", content: [] })).toThrow(TypeError);
+    expect(() => Object.assign(before.messages[0]!.content[0]!, { text: "x" })).toThrow(TypeError);
+    const copy = structuredClone(before);
+    await rt.send(say("b"));
+    expect(before).toEqual(copy);
+    expect(rt.state.messages).toHaveLength(4);
+    // 之前的消息接着共用，不是每次重新拷贝
+    expect(rt.state.messages[0]).toBe(before.messages[0]!);
+  });
+
   test("Runtime.lastSeq 与 state.lastSeq 同步，不克隆整个状态", async () => {
     const store = new MemoryLogStore();
     const { provider } = scripted([{ content: [text("hi")], stopReason: "end" }]);

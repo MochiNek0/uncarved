@@ -521,7 +521,6 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   const retryHint = (): string | undefined => {
     const how = suggested(commands, "turn-failed");
     if (how.length === 0) return undefined;
-    // state 每次都拷贝整段历史，只取一次
     const state = current?.state;
     const last = state?.messages.at(-1);
     if (state?.phase !== "idle" || last?.role !== "user") return undefined;

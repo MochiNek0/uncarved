@@ -560,7 +560,6 @@ export default definePlugin({
         : undefined;
       /**
        * 转来、模型还没读到的话。sending：发出去了、还没进日志的有几条；inbox：进了，读到没有看收件箱
-       * （state() 要拷贝整段历史，没转来过话时不查）
        */
       let sending = 0;
       let inbox = false;

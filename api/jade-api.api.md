@@ -243,11 +243,12 @@ export interface SessionControl {
      */
     abort(reason?: string): void;
     /**
-     * 会话现在的状态（阶段、消息、还没做完的工具调用、derived）的一份拷贝，和前端的 Session.state 相同。
+     * 会话现在的状态（阶段、消息、还没做完的工具调用、derived），和前端的 Session.state 相同。
+     * 是深度冻结的，之后的事件不会改到已经拿到的这份；不拷贝历史，可以随时取。要改就自己拷贝（structuredClone）
      * session() 执行期间还没有（会话在全部插件加入之后才建），那时调用会抛错：在 hook、工具、afterTurn、subscribe 的回调里用
      */
     state(): State;
-    /** 会话现在的阶段，和 state().phase 相同，但不拷贝整段历史；什么时候能调用同 state() */
+    /** 会话现在的阶段，和 state().phase 相同；什么时候能调用同 state() */
     phase(): State["phase"];
     /**
      * 这个会话日志里的全部事件（从存储读，只读；恢复的会话包括恢复之前的）。给要从头重算、或迁移旧会话数据的插件用，
@@ -369,6 +370,7 @@ export interface SendOptions {
 /** 前端拿到的会话 */
 export interface Session {
     readonly id: string;
+    /** 会话现在的状态，深度冻结，同 SessionControl.state */
     readonly state: State;
     /**
      * 发一条输入；正在跑时排队。这一轮跑完时 resolve（之后的 afterTurn 不等）。内核停下来等人工审批时这一轮还没完。

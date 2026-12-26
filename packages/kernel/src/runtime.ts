@@ -222,11 +222,15 @@ export class Runtime {
     return rt;
   }
 
+  /**
+   * 现在的状态，深度冻结：之后的事件产生新的状态，不会改到已经拿到的这份；要改就自己拷贝。
+   * 和交给 hook 的是同一份，不拷贝历史；冻结跳过已冻结的部分，每次只走新增的
+   */
   get state(): State {
-    return structuredClone(this.#state);
+    return deepFreeze(this.#state);
   }
 
-  /** 当前阶段；不像 state 那样拷贝整段历史 */
+  /** 当前阶段，同 state.phase */
   get phase(): State["phase"] {
     return this.#state.phase;
   }
@@ -235,7 +239,7 @@ export class Runtime {
     return this.#state.lastSeq;
   }
 
-  /** 一项派生数据的拷贝；不像 state 那样拷贝整段历史 */
+  /** 一项派生数据的拷贝，可以改；只读时用 state.derived */
   derived(key: string): unknown {
     return structuredClone(this.#state.derived[key]);
   }
