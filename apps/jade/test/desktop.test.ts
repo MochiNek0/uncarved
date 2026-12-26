@@ -4,7 +4,8 @@
 import { digest } from "../plugins/desktop/protocol.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { appendFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { PNG } from "pngjs";
 import { cleanup, desktop, opened } from "./desktop-harness.ts";
@@ -344,6 +345,34 @@ describe("jade --desktop", () => {
     expect([thumb.width, thumb.height]).toEqual([256, 171]);
     const { card } = await d.call("item/details", { session: s, id: tool.id });
     expect(card).toEqual([{ type: "image", ref: `data:image/png;base64,${original.toString("base64")}` }]);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("item/details reads only the event the image is in: it works when another image of the session is gone", async () => {
+    // 假模型的窗口只有 1000 token，几张图就会触发压缩：停用它
+    const d = await desktop([{ tool: { name: "read_file", input: { path: "one.png" } } }, { tool: { name: "read_file", input: { path: "two.png" } } }, { say: "seen" }], [], undefined, ["jade/compact"]);
+    // 随机的像素压不小：存成单独的文件（blobs/），不写在日志的行里
+    const picture = () => {
+      const png = new PNG({ width: 80, height: 60 });
+      crypto.getRandomValues(png.data);
+      return PNG.sync.write(png);
+    };
+    const [one, two, pasted] = [picture(), picture(), picture()];
+    await writeFile(path.join(d.cwd, "one.png"), one);
+    await writeFile(path.join(d.cwd, "two.png"), two);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "look", images: [{ mediaType: "image/png", data: pasted.toString("base64") }] });
+    await d.turnEnded(s);
+    const blobs = path.join(d.home, "sessions", "blobs");
+    const gone = `${createHash("sha256").update(two).digest("hex")}.png`;
+    expect(await readdir(blobs)).toContain(gone);
+    await rm(path.join(blobs, gone));
+    const image = (b: Buffer) => ({ type: "image", ref: `data:image/png;base64,${b.toString("base64")}` });
+    const [first] = d.items(s).filter((i) => i.kind === "tool");
+    const user = d.items(s).find((i) => i.kind === "user");
+    expect((await d.call("item/details", { session: s, id: first.id })).card).toEqual([image(one)]);
+    expect((await d.call("item/details", { session: s, id: user.id })).card).toEqual([image(pasted)]);
     d.end();
     expect(await d.exited).toBe(0);
   }, 60_000);

@@ -766,6 +766,10 @@ describe("switching frontends", () => {
     expect(r.state.held).toBeUndefined();
     expect(r.state.plugins.map((p) => p.id)).toContain("win");
     const types = (await second.sessions.history(id)).map((e) => e.type);
+    // from、to 都包括在内
+    expect((await second.sessions.history(id, 2, 3)).map((e) => e.seq)).toEqual([2, 3]);
+    expect((await second.sessions.history(id, 2, 2)).map((e) => e.type)).toEqual([types[1]!]);
+    expect(await second.sessions.history(id, 100_000, 100_000)).toEqual([]);
     expect(types.slice(-2)).toEqual(["plugins.changed", "input.received"]);
     await second.close();
   });

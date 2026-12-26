@@ -660,13 +660,16 @@ export class Sessions implements SessionManager {
     return handle;
   }
 
-  /** 一个会话的日志，只读，不打开它（前端显示子 Agent 的对话、jade@1.history）；没有这个会话时是空的。from：只要 seq 不小于它的 */
-  async history(session: string, from?: number): Promise<LogEvent[]> {
+  /** 一个会话的日志，只读，不打开它（前端显示子 Agent 的对话、jade@1.history）；没有这个会话时是空的。from、to：只要 seq 在这之间的（都包括在内），读到 to 就停 */
+  async history(session: string, from?: number, to = Infinity): Promise<LogEvent[]> {
     const store = this.#host.service<HostStore>("store@1", this.#host.core) ?? (this.#store ??= this.#defaultStore());
     try {
-      if (from === undefined) return await readAll(store, session);
+      if (from === undefined && to === Infinity) return await readAll(store, session);
       const out: LogEvent[] = [];
-      for await (const e of store.read(session, from)) out.push(e);
+      for await (const e of store.read(session, from)) {
+        if (e.seq <= to) out.push(e);
+        if (e.seq >= to) break;
+      }
       return out;
     } catch {
       return [];

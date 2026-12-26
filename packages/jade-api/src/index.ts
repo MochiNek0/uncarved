@@ -456,9 +456,10 @@ export interface SessionManager {
   start?(opts?: OpenOptions): Promise<StartedSession>;
   /**
    * 读一个会话的日志，只读，不打开它（例如桌面版显示子 Agent 的对话，包括已经结束的）；没有这个会话时是空的。
+   * from、to：只要 seq 在这之间的（都包括在内），范围外的不解析，也不读它们的图片；旧版 jade 不认，照样给全部。
    * 只有核心交给前端的会话管理器有
    */
-  history?(session: string): Promise<LogEvent[]>;
+  history?(session: string, from?: number, to?: number): Promise<LogEvent[]>;
   /**
    * 删掉这些会话（日志，连同它们的子 Agent 的会话），删了就恢复不了；返回删掉的会话 ID。
    * 开着的（这个进程里、别的 jade 里）不删，不在返回值里。只有核心交给前端的会话管理器有

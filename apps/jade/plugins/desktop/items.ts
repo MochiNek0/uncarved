@@ -44,8 +44,8 @@ const TITLE_FIELDS = ["path", "command", "added", "removed", "exitCode"] as cons
 export interface Expanded {
   details?: Text;
   card?: CardBlock[];
-  /** 卡片里有结果的图片：原图不记在这里，item/details 用 originals 重新算 */
-  images?: true;
+  /** 卡片里有图片：它们在 seq 是这个数的日志事件里。原图不记在这里，item/details 只读那一条（withOriginals） */
+  images?: number;
 }
 
 /** 去掉字符串里旧写法的 ANSI 颜色：外壳只认 Span 的样式。片段和嵌套照留 */
@@ -287,13 +287,13 @@ export class Items {
   }
 
   /** 记下一项展开的内容和放不下的完整卡片；返回对话项要加上的 card、more */
-  #expand(id: string, details: Text | undefined, card?: unknown, images = false): { card?: CardBlock[]; more?: true } {
+  #expand(id: string, details: Text | undefined, card?: unknown, images?: number): { card?: CardBlock[]; more?: true } {
     const full = cleanCard(card);
     const fit = full.length ? fitCard(full) : undefined;
     const kept: Expanded = {
       ...(hasText(details) ? { details: clean(details) } : {}),
-      ...(fit?.cut || images ? { card: full } : {}),
-      ...(images ? { images: true as const } : {}),
+      ...(fit?.cut || images !== undefined ? { card: full } : {}),
+      ...(images !== undefined ? { images } : {}),
     };
     const shown = fit ? { card: fit.shown } : {};
     this.#details.delete(id);
@@ -381,7 +381,7 @@ export class Items {
     this.#tool(seq, d.toolUseId, d.input, "running");
   }
 
-  #completed(d: EventDataMap["tool.completed"]): void {
+  #completed(seq: number, d: EventDataMap["tool.completed"]): void {
     let item = this.#tools.get(d.toolUseId);
     if (!item) return;
     const name = item.name;
@@ -396,14 +396,15 @@ export class Items {
     this.#forget(d.toolUseId);
     // 结果里的图片：卡片最后的 image 块
     const pictures = this.#pictures(d.toolUseId, d.content);
+    const images = pictures.length ? seq : undefined;
     const withPictures = (card: unknown) => [...cleanCard(card), ...pictures];
     // null：插件不要显示结果；line 是 null：不显示结果行，只有卡片
     if (mine === null || mine?.line === null) {
-      this.#update(item, { state, ...this.#expand(d.toolUseId, call, withPictures(mine?.card), pictures.length > 0) });
+      this.#update(item, { state, ...this.#expand(d.toolUseId, call, withPictures(mine?.card), images) });
       return;
     }
     if (mine && hasText(mine.line)) {
-      this.#update(item, { state, result: clean(firstLine(mine.line!)), ...this.#expand(d.toolUseId, joinDetails([call, mine.details]), withPictures(mine.card), pictures.length > 0) });
+      this.#update(item, { state, result: clean(firstLine(mine.line!)), ...this.#expand(d.toolUseId, joinDetails([call, mine.details]), withPictures(mine.card), images) });
       return;
     }
     const lines = text.split("\n");
@@ -418,7 +419,7 @@ export class Items {
     const card = withPictures(mine?.card);
     // 出错时展开的总是完整的原因（卡片头里的一行会被截断）
     const rest: Text | undefined = d.isError ? { text: full, style: "error" } : hidden ? full : undefined;
-    const expanded = card.length ? this.#expand(d.toolUseId, call, card, pictures.length > 0) : this.#expand(d.toolUseId, joinDetails([call, rest]));
+    const expanded = card.length ? this.#expand(d.toolUseId, call, card, images) : this.#expand(d.toolUseId, joinDetails([call, rest]));
     this.#update(item, { state, result, ...expanded });
   }
 
@@ -487,7 +488,7 @@ export class Items {
           // 用户贴进来的图片：缩略图，原图经 item/details
           const id = `u${e.seq}`;
           const pictures = this.#pictures(id, userPictures(d.content));
-          if (text || pictures.length) this.#o.emit("add", { kind: "user", id, seq: e.seq, text, ...(pictures.length ? this.#expand(id, undefined, pictures, true) : {}) });
+          if (text || pictures.length) this.#o.emit("add", { kind: "user", id, seq: e.seq, text, ...(pictures.length ? this.#expand(id, undefined, pictures, e.seq) : {}) });
         } else if (d.kind === "approval") {
           // 对等待审批的调用的回答：和关卡直接决定的一样
           const input = this.#inputs.get(d.toolUseId);
@@ -525,7 +526,7 @@ export class Items {
         this.#decidedAt(e.id, (e.data as EventDataMap["tool.decided"]).toolUseId);
         return this.#decided(e.seq, e.data as EventDataMap["tool.decided"]);
       case "tool.completed":
-        return this.#completed(e.data as EventDataMap["tool.completed"]);
+        return this.#completed(e.seq, e.data as EventDataMap["tool.completed"]);
       case "tool.interrupted": {
         const d = e.data as EventDataMap["tool.interrupted"];
         const item = this.#tools.get(d.toolUseId);

@@ -814,9 +814,12 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const live = src.feed.items.details(id);
         let found = live ?? (await replayed(src.feed, src.history, src.child)).r.details.details(id);
         // 结果里的图片：原图不记着，从日志里取
-        if (found?.images) {
-          const events = await src.history();
-          found = withOriginals(id, found, events) ?? itemsOf(events, { cwd, renderers, child: src.child, warn: () => {}, originals: true }).details.details(id) ?? found;
+        if (found?.images !== undefined) {
+          // 只读那一条事件；读不到、对不上时才读整份日志重算
+          const at = found.images;
+          const one = readLog ? withOriginals(id, found, await readLog(src.feed.id, at, at)) : undefined;
+          const events = one ? [] : await src.history();
+          found = one ?? withOriginals(id, found, events) ?? itemsOf(events, { cwd, renderers, child: src.child, warn: () => {}, originals: true }).details.details(id) ?? found;
         }
         if (found) found = withThumbs(found);
         // 从日志重新算的完整卡片代替对话项里的，也补上 diff（同 session/items）

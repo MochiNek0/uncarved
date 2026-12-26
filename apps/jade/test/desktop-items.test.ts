@@ -175,7 +175,8 @@ describe("images in tool results", () => {
     expect(item.card![0]).toMatchObject({ type: "image", width: 800, height: 600 });
     expect(decoded((item.card![0] as { ref: string }).ref)).toMatchObject({ width: 256, height: 192 });
     expect(item.more).toBe(true);
-    expect(items.details(item.id)).toMatchObject({ images: true });
+    // 图片在哪条事件里：item/details 只读那一条
+    expect(items.details(item.id)).toMatchObject({ images: 3 });
     expect(shot([image(big, "image/jpeg")], true).item.card).toEqual([{ type: "image", ref: `data:image/jpeg;base64,${big}` }]);
   });
 
