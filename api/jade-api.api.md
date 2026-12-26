@@ -800,6 +800,7 @@ export declare class Rpc {
     feed(chunk: string): void;
     /** 发请求；signal 中止时发 $/cancel，并以 signal.reason 拒绝 */
     request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown>;
+    /** 参数不能序列化时抛出，连接不受影响 */
     notify(method: string, params: unknown): void;
     /** 连接断了：在途的请求全部以 reason 拒绝，对方的请求全部中止 */
     close(reason: Error): void;
