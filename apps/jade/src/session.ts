@@ -39,6 +39,7 @@ import {
   type Secrets,
   type SendOptions,
   type ChildSession,
+  type HistoryOptions,
   type Session,
   type SessionContext,
   type SessionManager,
@@ -148,10 +149,18 @@ export const DEFAULT_CLOSE_TIMEOUT_MS = 10_000;
  * 之后再写也必须照常工作。这是 jade 和存储之间的约定，不属于内核（宪法 4.3）
  */
 export type HostStore = LogStore & {
+  /** options 是可选支持的：不认的存储照样给完整的内容 */
+  read(sessionId: string, fromSeq?: number, options?: HistoryOptions): AsyncIterable<LogEvent>;
   release?(sessionId: string): void | Promise<void>;
   /** 全部会话的日志：ID 和版本号（日志变了版本号就变）。可选：没有它时 jade@1.logs 返回 undefined */
   list?(): Promise<{ sessionId: string; version: string }[]>;
 };
+
+async function readLog(store: HostStore, session: string, options?: HistoryOptions): Promise<LogEvent[]> {
+  const out: LogEvent[] = [];
+  for await (const e of store.read(session, undefined, options)) out.push(e);
+  return out;
+}
 
 type Job = { run: () => Promise<void>; resolve: () => void; reject: (e: unknown) => void };
 
@@ -244,8 +253,8 @@ class LiveSession implements Session {
     }
   }
 
-  history(): Promise<LogEvent[]> {
-    return readAll(this.#store, this.id);
+  history(options?: HistoryOptions): Promise<LogEvent[]> {
+    return readLog(this.#store, this.id, options);
   }
 
   tool(name: string): SessionTool | undefined {
@@ -642,7 +651,7 @@ export class Sessions implements SessionManager {
       recover: () => s.recover(),
       abort: (reason) => s.abort(reason),
       subscribe: (fn) => s.subscribe(fn),
-      history: () => s.history(),
+      history: (options) => s.history(options),
       tool: (name) => s.tool(name),
       // 离开完（detach）才从 #started 去掉：离开期间再 start / open 同一个会话要等它离开完，不能两个 Runtime 同时写一份日志
       close: () => {
@@ -661,12 +670,12 @@ export class Sessions implements SessionManager {
   }
 
   /** 一个会话的日志，只读，不打开它（前端显示子 Agent 的对话、jade@1.history）；没有这个会话时是空的。from、to：只要 seq 在这之间的（都包括在内），读到 to 就停 */
-  async history(session: string, from?: number, to = Infinity): Promise<LogEvent[]> {
+  async history(session: string, from?: number, to = Infinity, options?: HistoryOptions): Promise<LogEvent[]> {
     const store = this.#host.service<HostStore>("store@1", this.#host.core) ?? (this.#store ??= this.#defaultStore());
     try {
-      if (from === undefined && to === Infinity) return await readAll(store, session);
+      if (from === undefined && to === Infinity) return await readLog(store, session, options);
       const out: LogEvent[] = [];
-      for await (const e of store.read(session, from)) {
+      for await (const e of store.read(session, from, options)) {
         if (e.seq <= to) out.push(e);
         if (e.seq >= to) break;
       }
@@ -1148,9 +1157,9 @@ export class Sessions implements SessionManager {
           if (!s.rt) throw new Error(`plugin ${id}: the session's phase is not available while session() runs`);
           return s.rt.phase;
         },
-        history: () => {
+        history: (options) => {
           if (scope.closed) return Promise.reject(new StaleContext(id));
-          return s.history();
+          return s.history(options);
         },
         subscribe: (fn) => {
           if (scope.closed) throw new StaleContext(id);

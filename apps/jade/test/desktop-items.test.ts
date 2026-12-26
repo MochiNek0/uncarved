@@ -199,23 +199,37 @@ describe("images in tool results", () => {
     expect(shot([image(big, "image/jpeg")], true).item.card).toEqual([{ type: "image", ref: `data:image/jpeg;base64,${big}` }]);
   });
 
-  test("from the log (itemsOf) images are decoded only when withThumbs is given the items being sent", () => {
+  test("from the log (itemsOf) only the images of the items being sent are read again and decoded; the items hold none", async () => {
     const pic = picture("png", 400, 300);
     const events = [1, 2].flatMap((n) => [
       { seq: n * 10, type: "model.responded", data: { content: [{ kind: "tool_use", id: `lazy${n}`, name: "screenshot", input: {}, origin, trust: "trusted" }] } },
       { seq: n * 10 + 1, type: "tool.decided", data: { toolUseId: `lazy${n}`, decision: "allow", input: {} } },
-      { seq: n * 10 + 2, type: "tool.completed", data: { toolUseId: `lazy${n}`, content: [image(pic)] } },
+      { seq: n * 10 + 2, id: `lazy-event${n}`, type: "tool.completed", data: { toolUseId: `lazy${n}`, content: [image(pic)] } },
     ]);
+    const read: number[] = [];
+    const load = async (seq: number) => {
+      read.push(seq);
+      return events.find((e) => e.seq === seq) as unknown as LogEvent;
+    };
     const renderers = { forTool: () => undefined, forEvent: () => undefined } as unknown as Renderers;
     const { items, details } = itemsOf(events.map((e) => ({ origin: { by: "host" }, ...e }) as unknown as LogEvent), { cwd: process.cwd(), renderers, warn: () => {} });
     const tools = items.filter((i): i is Extract<Item, { kind: "tool" }> => i.kind === "tool");
     // 还没解：发出去的 JSON 里没有图
     expect(JSON.parse(JSON.stringify(tools[0]!.card))).toEqual([{ type: "image" }]);
-    const sent = withThumbs(tools[1]!);
+    // 原图不挂在算好的项上（挂在 Symbol 的键上 JSON 看不到）：它们会一直留着
+    expect(Bun.inspect(tools, { depth: 10 })).not.toContain(pic.slice(0, 60));
+    expect(Bun.inspect(details.details(tools[0]!.id), { depth: 10 })).not.toContain(pic.slice(0, 60));
+    // 没读过的只说有一张图
+    expect(withThumbs(tools[1]!).card).toEqual([{ type: "image", omitted: true }] as unknown as CardBlock[]);
+    const sent = withThumbs(tools[1]!, await warmThumbs([tools[1]!], load));
+    expect(read).toEqual([22]);
     expect(sent.card![0]).toMatchObject({ type: "image", width: 400, height: 300 });
     expect(decoded((sent.card![0] as { ref: string }).ref)).toMatchObject({ width: 256, height: 192 });
     // 展开内容同样
-    expect(withThumbs(details.details(tools[0]!.id)!).card![0]).toMatchObject({ type: "image", width: 400 });
+    const kept = details.details(tools[0]!.id)!;
+    expect(withThumbs(kept, await warmThumbs([kept], load)).card![0]).toMatchObject({ type: "image", width: 400 });
+    // 读不到的：没有缩略图，不出错，下次再试
+    expect((await warmThumbs([tools[0]!], () => Promise.reject(new Error("gone")))).size).toBe(1);
     // 解过的图片再从日志算时直接是缩略图
     const again = itemsOf(events.map((e) => ({ origin: { by: "host" }, ...e }) as unknown as LogEvent), { cwd: process.cwd(), renderers, warn: () => {} });
     expect(again.items.find((i) => i.id === tools[1]!.id)).toMatchObject({ card: [{ type: "image", width: 400 }] });
@@ -233,7 +247,7 @@ describe("images in tool results", () => {
     const renderers = { forTool: () => ({ plugin: "p", renderer: { result: () => ({ line: "shot", card: [{ type: "code", text: "x" }] }) } }), forEvent: () => undefined } as unknown as Renderers;
     const { items, details } = itemsOf(events, { cwd: process.cwd(), renderers, warn: () => {} });
     const [user, tool] = items as Extract<Item, { kind: "tool" }>[];
-    await warmThumbs(items);
+    await warmThumbs(items, async (seq) => events.find((e) => e.seq === seq));
     const start = performance.now();
     expect(withThumbs(tool!).card![1]).toMatchObject({ type: "image", width: 420 });
     expect(performance.now() - start).toBeLessThan(5);

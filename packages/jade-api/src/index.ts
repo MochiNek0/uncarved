@@ -253,6 +253,15 @@ export interface ProcessContext extends ScopeContext {
   provide(service: string, impl: object | ((caller: Caller) => object)): void;
 }
 
+/** 读会话日志（history）的选项 */
+export interface HistoryOptions {
+  /**
+   * false：单独存放的图片、PDF 的内容不读，那里的 data 是空字符串。只数用量、找文字的不需要它们，截图多的会话可以少读几百 MB。
+   * 旧版 jade、换掉的日志存储（store@1）不认，照样给完整的内容
+   */
+  media?: boolean;
+}
+
 /** 插件在会话里能做的事（4.3） */
 export interface SessionControl {
   readonly id: string;
@@ -287,7 +296,7 @@ export interface SessionControl {
    * 不用自己去读 $JADE_HOME/sessions 下的文件、依赖日志的存放格式。session() 里也能调用。
    * 可选：旧版 jade 没有，调用前先检测
    */
-  history?(): Promise<LogEvent[]>;
+  history?(options?: HistoryOptions): Promise<LogEvent[]>;
   /**
    * 订阅运行时的通知（写进日志的事件、流式增量、工具进度、停下来等人工审批的 awaiting），和前端的 Session.subscribe 相同；
    * 返回取消订阅，作用域关闭时自动取消。可以在 session() 里订阅。回调要马上返回：它在内核运行的中途被调用。
@@ -423,7 +432,7 @@ export interface Session {
   abort(reason?: unknown): void;
   subscribe(fn: (n: RuntimeNotice) => void): () => void;
   /** 日志里的全部事件（恢复会话时前端用它重新显示对话） */
-  history(): Promise<LogEvent[]>;
+  history(options?: HistoryOptions): Promise<LogEvent[]>;
   /** 这个会话里叫这个名字的工具，同 SessionControl.tool */
   tool(name: string): SessionTool | undefined;
 }
@@ -459,7 +468,7 @@ export interface SessionManager {
    * from、to：只要 seq 在这之间的（都包括在内），范围外的不解析，也不读它们的图片；旧版 jade 不认，照样给全部。
    * 只有核心交给前端的会话管理器有
    */
-  history?(session: string, from?: number, to?: number): Promise<LogEvent[]>;
+  history?(session: string, from?: number, to?: number, options?: HistoryOptions): Promise<LogEvent[]>;
   /**
    * 删掉这些会话（日志，连同它们的子 Agent 的会话），删了就恢复不了；返回删掉的会话 ID。
    * 开着的（这个进程里、别的 jade 里）不删，不在返回值里。只有核心交给前端的会话管理器有
@@ -531,7 +540,7 @@ export interface Jade {
    * 包括已经结束的子 Agent 会话）。`from` 给了时只要 seq 不小于它的事件（增量读）。没有这个会话时是空的。
    * 项目层插件不能用（reject）；读得到全部会话，用的插件自己负责不把内容送到不该去的地方
    */
-  history?(session: string, from?: number): Promise<LogEvent[]>;
+  history?(session: string, from?: number, options?: HistoryOptions): Promise<LogEvent[]>;
   /**
    * 全部会话的日志：会话 ID 和版本号，日志变了版本号就变（统计全部会话的插件按它增量读，版本没变的不用再读，
    * 变了的用 `history(session, from)` 只读新的部分）。日志存储（store@1）列不出来时是 undefined。

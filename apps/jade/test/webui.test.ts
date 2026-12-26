@@ -9,7 +9,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import WebSocket from "ws";
 import { inside, listDir, readText, resolve, revealOnly, setRunGitCheckIgnoreForTest, sniffText } from "../plugins/webui/files.ts";
-import { childJadeArgs } from "../plugins/webui/index.ts";
+import { childJadeArgs, workspaceNodeArgs } from "../plugins/webui/index.ts";
 import { previewCsp, startPreviewServer } from "../plugins/webui/preview.ts";
 import { fetchRemoteImage, imageMediaType, purgeRemoteImages, remoteImageKey, REMOTE_IMAGE_TTL_MS } from "../plugins/webui/remote-image.ts";
 import { fileApi, startWebServer, type WebServer } from "../plugins/webui/server.ts";
@@ -133,6 +133,13 @@ test("jade --web starts each workspace's jade --desktop with --safe when this pr
   expect(childJadeArgs("/opt/jade/bin/jade.js", true, [])).toEqual(["/opt/jade/bin/jade.js", "--safe"]);
   expect(childJadeArgs("/opt/jade/bin/jade.js", false, [])).toEqual(["/opt/jade/bin/jade.js"]);
   expect(childJadeArgs("/opt/jade/bin/jade.js", true, ["--import", "tsx"])).toEqual(["--import", "tsx", "/opt/jade/bin/jade.js", "--safe"]);
+});
+
+test("a workspace's jade gets a small young generation under Node, unless the user set its size; Bun gets nothing", () => {
+  expect(workspaceNodeArgs([], {}, false)).toEqual(["--max-semi-space-size=2"]);
+  expect(workspaceNodeArgs(["--max_semi_space_size=8"], {}, false)).toEqual([]);
+  expect(workspaceNodeArgs([], { NODE_OPTIONS: "--max-semi-space-size=32" }, false)).toEqual([]);
+  expect(workspaceNodeArgs([], {}, true)).toEqual([]);
 });
 
 /** 直接发 HTTP（不改写网址路径，测 %2e%2e 和别的 Host） */

@@ -147,28 +147,27 @@ export interface ItemsOptions {
   keepAll?: boolean;
   /** 子会话（子 Agent）的对话：父会话交给它的话（origin 是 runtime）也显示成 user 项 */
   child?: boolean;
-  /** 缩略图先不解码（itemsOf）：image 块上挂着原图，要发出去的那些再经 withThumbs 解 */
+  /** 缩略图先不解码（itemsOf）：image 块上只记着图在哪条事件里，要发出去的那些再经 warmThumbs 读原图、解码 */
   lazy?: boolean;
 }
 
-/** 缩略图按"调用:第几块:大小"记着，往回翻页、重新算日志时不用再解码；解不了的记 undefined */
+/** 缩略图按"事件:第几块"记着，往回翻页、重新算日志时不用再解码；解不了的记 undefined */
 const thumbs = new Map<string, Thumbnail | undefined>();
 const MAX_THUMBS = 200;
 
-/** 还没解码的 image 块上挂的原图：Symbol 的键 JSON 不带、fitCard 也不算大小 */
+/**
+ * 还没解码的 image 块上挂的图的位置：Symbol 的键 JSON 不带、fitCard 也不算大小。
+ * 不挂原图：算好的对话项会一直留着（frontend 的 replayed），图多的会话会多占几百 MB
+ */
 const PENDING = Symbol("pending thumbnail");
-type Pending = { key: string; mediaType: string; data: string };
+type Pending = { key: string; seq: number; block: number };
 
-/** 一张缩略图：记着的直接用，否则解码后记下 */
-function thumbOf({ key, mediaType, data }: Pending): Thumbnail | undefined {
-  if (thumbs.has(key)) {
-    // 用过的挪到最后：先丢最久没用的
-    const thumb = thumbs.get(key);
-    thumbs.delete(key);
-    thumbs.set(key, thumb);
-    return thumb;
-  }
-  return keepThumb(key, thumbnail(mediaType, data));
+/** 记着的缩略图；用过的挪到最后：先丢最久没用的 */
+function cachedThumb(key: string): Thumbnail | undefined {
+  const thumb = thumbs.get(key);
+  thumbs.delete(key);
+  thumbs.set(key, thumb);
+  return thumb;
 }
 
 function keepThumb(key: string, thumb: Thumbnail | undefined): Thumbnail | undefined {
@@ -180,29 +179,50 @@ function keepThumb(key: string, thumb: Thumbnail | undefined): Thumbnail | undef
 /** 缩略图的 image 块；解不了又太大：只说有一张图，点开取原图 */
 const imageBlock = (thumb: Thumbnail | undefined): CardBlock => (thumb ? { type: "image", ...thumb } : ({ type: "image", omitted: true } as unknown as CardBlock));
 
-/**
- * lazy 算出的对话项、展开内容（有 card 的）：卡片里没解码的图片换成缩略图。一个日志重新算一遍时只解要发出去的那些，
- * 不然图片多于 MAX_THUMBS 的会话每次翻页都要把全部图片解一遍（缓存按顺序被挤掉）
- */
-export function withThumbs<T extends object>(x: T): T {
+/** warmThumbs 解好的：图的 key → 缩略图 */
+export type Warmed = ReadonlyMap<string, Thumbnail | undefined>;
+
+/** lazy 算出的对话项、展开内容（有 card 的）：卡片里没解码的图片换成缩略图。warmed 和缓存里都没有的只说有一张图 */
+export function withThumbs<T extends object>(x: T, warmed?: Warmed): T {
   const card = (x as { card?: CardBlock[] }).card;
   if (!card?.some((b) => PENDING in b)) return x;
-  return { ...x, card: card.map((b) => (PENDING in b ? imageBlock(thumbOf((b as { [PENDING]: Pending })[PENDING])) : b)) };
+  const thumb = ({ key }: Pending) => warmed?.get(key) ?? (thumbs.has(key) ? cachedThumb(key) : undefined);
+  return { ...x, card: card.map((b) => (PENDING in b ? imageBlock(thumb((b as { [PENDING]: Pending })[PENDING])) : b)) };
 }
 
+/** 同时在读、在解的事件最多几条：一页图片多时原图不一起放进内存 */
+const WARM_AT_ONCE = 4;
+
 /**
- * 要发出去的这些项里没解码的图先在 worker 里解好、记下，接着的 withThumbs 直接用，不卡住主线程。
- * 一次最多解 MAX_THUMBS 张：再多就把前面解好的挤掉了，多出来的由 withThumbs 当场解
+ * 要发出去的这些项里没解码的图：用 load 读出原图所在的那条事件，在 worker 里解好、记下，返回给接着的 withThumbs。
+ * 只读、只解要发出去的，一条事件用完就放掉；读不到的没有缩略图
  */
-export async function warmThumbs(items: readonly object[]): Promise<void> {
-  const todo = new Map<string, Pending>();
+export async function warmThumbs(items: readonly object[], load: (seq: number) => Promise<LogEvent | undefined>): Promise<Warmed> {
+  const out = new Map<string, Thumbnail | undefined>();
+  const todo = new Map<number, Pending[]>();
   for (const x of items)
     for (const b of (x as { card?: CardBlock[] }).card ?? []) {
       if (!(PENDING in b)) continue;
       const p = (b as { [PENDING]: Pending })[PENDING];
-      if (!thumbs.has(p.key) && todo.size < MAX_THUMBS) todo.set(p.key, p);
+      if (out.has(p.key)) continue;
+      out.set(p.key, thumbs.has(p.key) ? cachedThumb(p.key) : undefined);
+      if (!thumbs.has(p.key)) todo.set(p.seq, [...(todo.get(p.seq) ?? []), p]);
     }
-  await Promise.all([...todo.values()].map(async (p) => void keepThumb(p.key, await thumbnailLater(p.mediaType, p.data))));
+  const left = [...todo];
+  const work = async () => {
+    for (let next = left.shift(); next; next = left.shift()) {
+      const [seq, pictures] = next;
+      const e = await load(seq).catch(() => undefined);
+      const content = (e?.data as { content?: Block[] } | undefined)?.content;
+      for (const p of pictures) {
+        const source = content?.[p.block] && imageSource(content[p.block]!);
+        // 读不到的不记：下次再试
+        if (source) out.set(p.key, keepThumb(p.key, await thumbnailLater(source.mediaType, source.data)));
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: WARM_AT_ONCE }, work));
+  return out;
 }
 
 /** 一块 base64 的图片；别的块 undefined */
@@ -383,7 +403,8 @@ export class Items {
     this.#tool(seq, d.toolUseId, d.input, "running");
   }
 
-  #completed(seq: number, d: EventDataMap["tool.completed"]): void {
+  #completed(e: LogEvent, d: EventDataMap["tool.completed"]): void {
+    const seq = e.seq;
     let item = this.#tools.get(d.toolUseId);
     if (!item) return;
     const name = item.name;
@@ -397,7 +418,7 @@ export class Items {
     if (d.child && item.child !== d.child.sessionId) this.#tools.set(d.toolUseId, (item = { ...item, child: d.child.sessionId }));
     this.#forget(d.toolUseId);
     // 结果里的图片：卡片最后的 image 块
-    const pictures = this.#pictures(d.toolUseId, d.content);
+    const pictures = this.#pictures(e, d.toolUseId, d.content);
     const images = pictures.length ? seq : undefined;
     const withPictures = (card: unknown) => [...cleanCard(card), ...pictures];
     // null：插件不要显示结果；line 是 null：不显示结果行，只有卡片
@@ -426,18 +447,21 @@ export class Items {
   }
 
   /** 结果里的图片换成 image 块：平时是缩略图，originals 时是原图（item/details） */
-  #pictures(toolUseId: string, content: Block[]): CardBlock[] {
+  #pictures(e: LogEvent, id: string, content: Block[], user = false): CardBlock[] {
     const out: CardBlock[] = [];
     for (const [i, b] of content.entries()) {
-      const source = imageSource(b);
+      const source = !user || b.origin.by === "user" ? imageSource(b) : undefined;
       if (!source) continue;
       if (this.#o.originals) {
         out.push({ type: "image", ref: dataUrl(source.mediaType, source.data) });
         continue;
       }
-      const pending: Pending = { key: `${toolUseId}:${i}:${source.data.length}`, ...source };
-      if (this.#o.lazy && !thumbs.has(pending.key)) out.push({ type: "image", [PENDING]: pending } as unknown as CardBlock);
-      else out.push(imageBlock(thumbOf(pending)));
+      // 事件的 id 是全局唯一的；同一条事件从通知来的和从日志读的是同一张图
+      const key = `${e.id}:${id}:${i}`;
+      if (thumbs.has(key)) out.push(imageBlock(cachedThumb(key)));
+      // 正在发生的（live）直接解：读日志时才推迟
+      else if (this.#o.lazy && !this.#o.live) out.push({ type: "image", [PENDING]: { key, seq: e.seq, block: i } satisfies Pending } as unknown as CardBlock);
+      else out.push(imageBlock(keepThumb(key, thumbnail(source.mediaType, source.data))));
     }
     return out;
   }
@@ -489,7 +513,7 @@ export class Items {
           const text = d.content.flatMap((b) => (b.kind === "text" && (b.origin.by === "user" || (this.#o.child === true && b.origin.by === "runtime")) ? [b.text] : [])).join("\n");
           // 用户贴进来的图片：缩略图，原图经 item/details
           const id = `u${e.seq}`;
-          const pictures = this.#pictures(id, userPictures(d.content));
+          const pictures = this.#pictures(e, id, d.content, true);
           if (text || pictures.length) this.#o.emit("add", { kind: "user", id, seq: e.seq, text, ...(pictures.length ? this.#expand(id, undefined, pictures, e.seq) : {}) });
         } else if (d.kind === "approval") {
           // 对等待审批的调用的回答：和关卡直接决定的一样
@@ -528,7 +552,7 @@ export class Items {
         this.#decidedAt(e.id, (e.data as EventDataMap["tool.decided"]).toolUseId);
         return this.#decided(e.seq, e.data as EventDataMap["tool.decided"]);
       case "tool.completed":
-        return this.#completed(e.seq, e.data as EventDataMap["tool.completed"]);
+        return this.#completed(e, e.data as EventDataMap["tool.completed"]);
       case "tool.interrupted": {
         const d = e.data as EventDataMap["tool.interrupted"];
         const item = this.#tools.get(d.toolUseId);

@@ -383,6 +383,28 @@ test("大块的 base64 存成单独的文件，行里只留文件名；读出的
   expect(tail.map((e) => JSON.stringify(e))).toEqual([JSON.stringify(events[2])]);
 });
 
+test("read 的 media: false 不读单独存放的内容，data 是空字符串；内容丢了也读得出别的", async () => {
+  const store = new JsonlLogStore(dir, { blobMinChars: 100 });
+  const image = (bytes: Buffer) => ({ kind: "image", source: { type: "base64", media_type: "image/png", data: bytes.toString("base64") }, origin: { by: "user" }, trust: "trusted" });
+  const small = Buffer.alloc(9, 1);
+  const e = { v: 1, id: "e1", seq: 1, sessionId: "s1", at: new Date(0).toISOString(), type: "input.received", origin: { by: "user" }, data: { kind: "message", content: [image(Buffer.alloc(300, 7)), image(small)] } } as unknown as LogEvent;
+  await store.append("s1", [e]);
+  await store.release("s1");
+  const read = async () => {
+    const out: LogEvent[] = [];
+    for await (const x of store.read("s1", 1, { media: false })) out.push(x);
+    return out;
+  };
+  const [light] = await read();
+  expect((light!.data as { content: { source: unknown }[] }).content.map((b) => b.source)).toEqual([
+    { type: "base64", media_type: "image/png", data: "" },
+    { type: "base64", media_type: "image/png", data: small.toString("base64") },
+  ]);
+  expect(await readAll(store, "s1")).toEqual([e]);
+  await rm(path.join(dir, "blobs"), { recursive: true });
+  expect(await read()).toEqual([light!]);
+});
+
 test("不规范的 base64 照原样写在行里；不给 blobMinChars 时全部写在行里", async () => {
   const odd = { ...ev(1), data: { source: { type: "base64", media_type: "image/png", data: `${"QUJD".repeat(50)}\n` } } };
   await new JsonlLogStore(dir, { blobMinChars: 10 }).append("s1", [odd]);

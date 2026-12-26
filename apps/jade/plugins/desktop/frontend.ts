@@ -8,7 +8,7 @@ import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { format } from "node:util";
 import type { LogEvent, RuntimeNotice } from "uncarved";
-import { errorText, type Frontend, type Jade, type OpenOptions, type Session, type SessionManager, type StartedSession, type Text } from "@uncarved/jade-api";
+import { errorText, type Frontend, type HistoryOptions, type Jade, type OpenOptions, type Session, type SessionManager, type StartedSession, type Text } from "@uncarved/jade-api";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
 import type { Commands, ImageInput, Input } from "../commands/types.ts";
 import type { Completions } from "../completions/types.ts";
@@ -434,7 +434,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     w.off = live ? live.subscribe((n) => (ready ? notice(w, n) : early.push(n))) : () => {};
     watches.set(id, w);
     try {
-      const events = await readLog!(id);
+      const events = await readLog!(id, undefined, undefined, { media: false });
       for (const e of events) {
         w.items.event(e);
         w.lastSeq = e.seq;
@@ -477,15 +477,18 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     return r;
   };
 
+  /** 日志里的一条事件，连同图片 */
+  const eventAt = async (id: string, seq: number) => (await readLog?.(id, seq, seq))?.find((e) => e.seq === seq);
+
   /**
    * 一页对话项：pick 从全部的项里挑。页里没解码过的图先在 worker 里解好；等的时候又来了事件，所以解完再挑一次，
    * 发出去的不比已经发了的通知旧
    */
   const pageOf = async (feed: Feed, history: () => Promise<LogEvent[]>, child: boolean, pick: (all: Item[]) => Item[]) => {
-    await warmThumbs(pick((await replayed(feed, history, child)).r.items()));
+    const warmed = await warmThumbs(pick((await replayed(feed, history, child)).r.items()), (seq) => eventAt(feed.id, seq));
     const { r } = await replayed(feed, history, child);
     const all = r.items();
-    return { items: pick(all).map(withThumbs), all, details: r.details };
+    return { items: pick(all).map((i) => withThumbs(i, warmed)), all, details: r.details };
   };
 
   /**
@@ -498,12 +501,12 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
   };
 
   /** session/items、item/details 的会话：开着的标签页，或者被 watch 的子会话 */
-  const sourceOf = (p: Record<string, unknown>): { feed: Feed; history: () => Promise<LogEvent[]>; child: boolean; session?: Session } => {
+  const sourceOf = (p: Record<string, unknown>): { feed: Feed; history: (options?: HistoryOptions) => Promise<LogEvent[]>; child: boolean; session?: Session } => {
     const id = str(p, "session");
     const tab = tabs.get(id);
-    if (tab) return { feed: tab, history: () => tab.s.history(), child: false, session: tab.s };
+    if (tab) return { feed: tab, history: (o = { media: false }) => tab.s.history(o), child: false, session: tab.s };
     const w = watches.get(id);
-    if (w && readLog) return { feed: w, history: () => readLog(id), child: true };
+    if (w && readLog) return { feed: w, history: (o = { media: false }) => readLog(id, undefined, undefined, o), child: true };
     throw new RpcFailure(NO_SESSION, `no open or watched session ${id}`);
   };
 
@@ -788,7 +791,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           }
         }
         const limit = typeof p.limit === "number" && p.limit > 0 ? Math.min(Math.floor(p.limit), MAX_PAGE) : 100;
-        const { items, all } = await pageOf(w, () => readLog(id), true, (x) => x.slice(-limit));
+        const { items, all } = await pageOf(w, () => readLog(id, undefined, undefined, { media: false }), true, (x) => x.slice(-limit));
         return { items: unsent(items, p.known), more: all.length > limit };
       }
       case "session/unwatch": {
@@ -818,10 +821,10 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           // 只读那一条事件；读不到、对不上时才读整份日志重算
           const at = found.images;
           const one = readLog ? withOriginals(id, found, await readLog(src.feed.id, at, at)) : undefined;
-          const events = one ? [] : await src.history();
+          const events = one ? [] : await src.history({ media: true });
           found = one ?? withOriginals(id, found, events) ?? itemsOf(events, { cwd, renderers, child: src.child, warn: () => {}, originals: true }).details.details(id) ?? found;
         }
-        if (found) found = withThumbs(found);
+        if (found) found = withThumbs(found, await warmThumbs([found], (seq) => eventAt(src.feed.id, seq)));
         // 从日志重新算的完整卡片代替对话项里的，也补上 diff（同 session/items）
         if (!live && found?.card && src.session) found = { ...found, card: await withWritten(src.feed, src.session, id, found.card) };
         if (found === undefined) throw new RpcFailure(NO_DETAILS, `no details for ${id}`);

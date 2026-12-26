@@ -237,16 +237,16 @@ export class JsonlLogStore implements LogStore {
   }
 
   /** 把行里的 "$blob" 换回 data（转义过的键同时还原，见 externalize）；文件不见了算日志损坏 */
-  async #internalize(sessionId: string, line: number, refs: Record<string, unknown>[]): Promise<void> {
+  async #internalize(sessionId: string, line: number, refs: Record<string, unknown>[], load: boolean): Promise<void> {
     for (const ref of refs) {
       const name = ref.$blob as string;
-      let bytes: Buffer;
+      let data = "";
       try {
-        bytes = await readFile(path.join(this.blobDir, name));
+        if (load) data = await readFile(path.join(this.blobDir, name), "base64");
       } catch (cause) {
         throw new CorruptLog(sessionId, line, new Error(`blob ${name} is missing from ${this.blobDir}`, { cause }));
       }
-      const entries = Object.entries(ref).map(([k, v]) => (k === "$blob" ? ["data", bytes.toString("base64")] : ESCAPED_KEY.test(k) ? [k.slice(1), v] : [k, v]));
+      const entries = Object.entries(ref).map(([k, v]) => (k === "$blob" ? ["data", data] : ESCAPED_KEY.test(k) ? [k.slice(1), v] : [k, v]));
       for (const k of Object.keys(ref)) delete ref[k];
       Object.assign(ref, Object.fromEntries(entries));
     }
@@ -276,8 +276,11 @@ export class JsonlLogStore implements LogStore {
     });
   }
 
-  /** 分块读取，内存占用与日志长度无关 */
-  async *read(sessionId: string, fromSeq = 1): AsyncIterable<LogEvent> {
+  /**
+   * 分块读取，内存占用与日志长度无关。
+   * options.media 为 false：单独存放的内容（图片、PDF）不读，那里的 data 是空字符串；没有单独存放的（小的）照样有
+   */
+  async *read(sessionId: string, fromSeq = 1, options?: { media?: boolean }): AsyncIterable<LogEvent> {
     let fh;
     try {
       fh = await open(this.#file(sessionId), "r");
@@ -316,7 +319,7 @@ export class JsonlLogStore implements LogStore {
             throw new CorruptLog(sessionId, line, cause);
           }
           if (e.seq < fromSeq) continue;
-          if (refs.length) await this.#internalize(sessionId, line, refs);
+          if (refs.length) await this.#internalize(sessionId, line, refs, options?.media !== false);
           yield e;
         }
         if (start < data.length) pending.push(data.subarray(start));

@@ -245,7 +245,7 @@ export default definePlugin({
         const sent: { seq: number; text: string }[] = [];
         // 一轮进行中说的话（宪法 4.4）不列出来：从它前面切开，新会话会停在一轮中间
         let open = false;
-        for (const e of await s.history()) {
+        for (const e of await s.history({ media: false })) {
           // jade/withdraw 撤回了开始这一轮的消息（这一轮结束时、下一条消息之前记下）：模型没看到过，文字也已经放回了输入框，不列出来。
           // turn 是 false 的只撤回了这一轮中途说的话。旧日志里没有 turn，撤回的都是开始这一轮的
           if (e.type === "jade/withdraw/withdrawn" && (e.data as { turn?: unknown } | null)?.turn !== false) sent.pop();

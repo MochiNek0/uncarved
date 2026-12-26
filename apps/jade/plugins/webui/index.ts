@@ -134,6 +134,16 @@ export function childJadeArgs(entry: string, safe: boolean, execArgv: readonly s
   return [...execArgv, entry, ...(safe ? ["--safe"] : [])];
 }
 
+/**
+ * 工作区的 jade（jade --desktop）的 node 参数：一个工作区一个进程，新生代的半区最多 2 MB（默认 16 MB），干活时少占几十 MB。
+ * V8 启动后再设不起作用，只能在这里给。Bun 没有这个参数；用户自己给过的（参数、NODE_OPTIONS）不改
+ */
+export function workspaceNodeArgs(execArgv: readonly string[] = process.execArgv, env: NodeJS.ProcessEnv = process.env, bun = process.versions.bun !== undefined): string[] {
+  if (bun) return [];
+  const given = [...execArgv, env.NODE_OPTIONS ?? ""].join(" ").replaceAll("_", "-");
+  return given.includes("--max-semi-space-size") ? [] : ["--max-semi-space-size=2"];
+}
+
 function openBrowser(url: string): void {
   const [cmd, args] = process.platform === "win32" ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]] : process.platform === "darwin" ? ["open", [url]] : ["xdg-open", [url]];
   const child = spawn(cmd, args, { stdio: "ignore", detached: true });
@@ -239,7 +249,7 @@ export default definePlugin({
               lan: { load: () => state.lan(), save: (v) => state.setLan(v) },
             },
             ...(remote && "error" in remote ? { remoteProblem: remote.error } : {}),
-            jade: { command: process.execPath, args: childJadeArgs(entry, safe === true) },
+            jade: { command: process.execPath, args: [...workspaceNodeArgs(), ...childJadeArgs(entry, safe === true)] },
             api: {
               ...fileApi,
               shells: () => listShells(),
