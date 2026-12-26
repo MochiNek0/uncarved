@@ -1332,7 +1332,9 @@ export class Sessions implements SessionManager {
     await this.#unlock(s.id);
   }
 
+  /** ID 直接当文件名：带路径的 ID 会指到别处，那里的文件会被当成过期的锁删掉。规则和 JsonlLogStore 的一样 */
   #lockFile(id: string): string {
+    if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(id)) throw new Error(`invalid session id: ${JSON.stringify(id)}`);
     return path.join(this.#host.home, "state", "locks", id.toLowerCase());
   }
 

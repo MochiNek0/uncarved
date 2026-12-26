@@ -176,6 +176,24 @@ describe("policy", () => {
     expect(isSafeCommand("echo $(whoami)")).toBe(false);
   });
 
+  test("an output file after - or -- is not a read-only command", () => {
+    for (const command of ["printf x | uniq - .git/hooks/pre-commit", "printf x | uniq -- -a out", "printf x | xxd -r - .yarnrc.yml"]) {
+      for (const mode of ["ask", "auto"] as const) expect(decide(mode, "bash", { command })).toBe("ask");
+      for (const mode of ["plan", "readonly"] as const) expect(decide(mode, "bash", { command })).toBe("deny");
+    }
+    for (const command of ["uniq -c a", "printf x | uniq -", "xxd -r a"]) expect(decide("ask", "bash", { command })).toBe("allow");
+  });
+
+  test("after cd ~/dir, relative paths are judged from the home directory", () => {
+    for (const command of ["cd ~/projects/x && cat ../../.ssh/id_rsa", "cd ~/projects/x && touch evil.txt"]) expect(decide("auto", "bash", { command })).toBe("ask");
+    expect(decide("auto", "bash", { command: "cd ~/projects/x && cat a.txt" })).toBe("allow");
+  });
+
+  test("a path glued to clustered short options is checked", () => {
+    for (const command of ["grep -if/etc/passwd a", "date -uf/etc/passwd", "file -bm/etc/passwd a", "rg -Ff../.env ."]) expect(decide("ask", "bash", { command })).toBe("ask");
+    for (const command of ["grep -rn foo .", "head -n10 a", "ls -la"]) expect(decide("ask", "bash", { command })).toBe("allow");
+  });
+
   test("always-allow rules match bash by prefix", () => {
     const p = policy({ shell, cwd });
     const c = gated("bash", { command: "bun test apps" });

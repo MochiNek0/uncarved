@@ -633,6 +633,20 @@ describe("sessions started side by side", () => {
     await host.close();
   });
 
+  test("a session id with a path in it is refused before anything is touched", async () => {
+    const { host, w } = await setup();
+    const file = path.join(w.home, "victim.json");
+    await writeFile(file, "{}");
+    // 够旧：当成会话锁时是过期的
+    await utimes(file, new Date(0), new Date(0));
+    for (const resume of ["../../victim.json", file, ".."]) {
+      await expect(host.sessions.start({ resume })).rejects.toThrow("invalid session id");
+      await expect(host.sessions.open({ resume })).rejects.toThrow("invalid session id");
+    }
+    expect(await Bun.file(file).text()).toBe("{}");
+    await host.close();
+  });
+
   test("a session that is already open cannot be started again", async () => {
     const { host } = await setup();
     const current = await host.sessions.open();
