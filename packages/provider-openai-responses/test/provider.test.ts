@@ -701,3 +701,14 @@ test("历史里的工具参数是合法 JSON 但不是对象时，也包成对�
   );
   expect((bodies[0]!.input as Array<{ arguments: string }>).map((i) => i.arguments)).toEqual(['{"unparsed_arguments":"[1]"}', '{"unparsed_arguments":"3"}', "{}", '{"a":1}']);
 });
+
+test("空白的系统提示词片段不发送", async () => {
+  const { fetchFn, bodies } = fakeServer([[completed()], [completed()]]);
+  const provider = openaiResponsesProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn });
+  const seg = (text: string) => ({ text, stability: "stable" as const, origin: { by: "runtime" as const }, trust: "trusted" as const });
+  const signal = new AbortController().signal;
+  await provider.complete({ system: [seg("a"), seg(" \n"), seg("b")], tools: [], messages: [] }, { signal });
+  await provider.complete({ system: [seg(""), seg("\n")], tools: [], messages: [] }, { signal });
+  expect(bodies[0]!.instructions).toBe("a\n\nb");
+  expect(bodies[1]).not.toHaveProperty("instructions");
+});

@@ -728,6 +728,11 @@ export class Sessions implements SessionManager {
     // 等后台的清理做完：两边同时删同一批文件没有意义
     await this.#pruning;
     await this.#announceDelete();
+    return store.delete(sessions, { keep: await this.#openAnywhere() });
+  }
+
+  /** 哪些会话现在开着，不能删：这个进程的，和别的 jade 进程拿着锁的 */
+  async #openAnywhere(): Promise<(id: string) => boolean> {
     const dir = path.dirname(this.#lockFile("x"));
     const elsewhere = new Set<string>();
     for (const name of await readdir(dir).catch(() => [] as string[])) {
@@ -735,11 +740,10 @@ export class Sessions implements SessionManager {
       if ((await lockHolder(path.join(dir, name))) !== "stale") elsewhere.add(name.toLowerCase());
     }
     // 这几个集合里都是小写的 ID，存储给的是日志文件名里的原样
-    const open = (id: string) => {
+    return (id) => {
       const key = id.toLowerCase();
-      return this.#live.has(key) || this.#locks.has(key) || elsewhere.has(key);
+      return this.#live.has(key) || this.#opening.has(key) || this.#locks.has(key) || elsewhere.has(key);
     };
-    return store.delete(sessions, { keep: open });
   }
 
   #isStarted(id: string): boolean {
@@ -840,7 +844,7 @@ export class Sessions implements SessionManager {
       await rm(mark, { force: true });
       return;
     }
-    await store.prune({ before: Date.now() - days * 24 * 60 * 60 * 1000, keep: (id) => this.#live.has(id) || this.#opening.has(id) });
+    await store.prune({ before: Date.now() - days * 24 * 60 * 60 * 1000, keep: await this.#openAnywhere() });
   }
 
   /** 子会话的上限（7.2）和离开会话时最多等多久：用户 config.json 的 "jade/core" */
@@ -1366,7 +1370,10 @@ export class Sessions implements SessionManager {
         }
         break;
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        const code = (e as NodeJS.ErrnoException).code ?? "";
+        // Windows 上锁文件正在被删掉时是 EPERM 这几个，不是 EEXIST：等一下再试
+        const busy = process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(code);
+        if (code !== "EEXIST" && !(busy && Date.now() < deadline)) throw e;
       }
       // 锁文件在：持有它的进程还在就说是哪个（两个进程同时接手过期的锁，输的那个看到的是赢的那个）
       const holder = await lockHolder(file);

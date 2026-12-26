@@ -128,7 +128,10 @@ export default definePlugin({
       allows: (session: string, call: GatedToolCall) => call.tool !== undefined && (sessionChecks.get(session)?.(call) ?? false),
       readOnly(session: string) {
         readOnlySessions.add(session);
-        return () => void readOnlySessions.delete(session);
+        const remove = () => void readOnlySessions.delete(session);
+        // 调用方没来得及撤销就关闭了：不能让这个会话一直只读
+        caller.onDispose(remove);
+        return remove;
       },
       recordAnswer(session: string, toolUseId: string, list: readonly string[]) {
         if (caller.layer === "project") throw new Error("approval.recordAnswer: project plugins cannot record user answers");

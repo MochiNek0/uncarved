@@ -583,3 +583,16 @@ test("prune、delete 删日志前拿锁：扫描之后才开始写的会话不�
   expect(await store.prune({ before: Date.now() - 30 * DAY })).toEqual(["old"]);
   expect(await readdir(dir)).toEqual([]);
 });
+
+test("会话 ID 不分大小写；删掉以后同一个 ID 可以从头再建", async () => {
+  const store = new JsonlLogStore(dir);
+  await store.append("S1", [ev(1)]);
+  await store.append("s1", [ev(2)]);
+  // 用另一种写法接着写：不能因为记着的末尾是旧的而报 ConcurrentWrite
+  await store.append("S1", [ev(3)]);
+  expect((await readAll(store, "s1")).map((e) => e.seq)).toEqual([1, 2, 3]);
+  await store.release("s1");
+  expect(await store.delete(["s1"])).toEqual(["s1"]);
+  await store.append("S1", [ev(1)]);
+  expect((await readAll(store, "s1")).map((e) => e.seq)).toEqual([1]);
+});

@@ -856,3 +856,49 @@ test("流里的错误码是文字时：限流、服务端出错可以重试，�
     expect(await run({ message: "no", ...error })).toMatchObject({ retryable: false });
   }
 });
+
+test("读错误内容时超时了：去掉思考重发的请求不受影响", async () => {
+  let n = 0;
+  const fetchFn = (async (_url: string, init: RequestInit) => {
+    init.signal!.throwIfAborted();
+    if (++n > 1) return fakeServer([[chunk({ content: "ok" }, "stop")]]).fetchFn(_url, init);
+    // 错误的内容一直读不完，直到超时
+    return new Response(new ReadableStream<Uint8Array>({ start: (c) => init.signal!.addEventListener("abort", () => c.error(init.signal!.reason)) }), { status: 400 });
+  }) as unknown as typeof fetch;
+  const provider = openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn, replayReasoning: true, idleTimeoutMs: 50 });
+  const origin = { by: "model" as const, provider: PROVIDER_ID, model: "m" };
+  const res = await provider.complete(
+    {
+      system: [],
+      tools: [],
+      messages: [
+        { role: "assistant", content: [{ kind: "thinking", text: "hm", origin, trust: "trusted" }, { kind: "tool_use", id: "c", name: "echo", input: {}, origin, trust: "trusted" }] },
+        { role: "user", content: [{ kind: "tool_result", toolUseId: "c", content: [], isError: false, origin: { by: "tool", name: "echo" }, trust: "untrusted" }] },
+      ],
+    },
+    { signal: new AbortController().signal },
+  );
+  expect(n).toBe(2);
+  expect(res.content).toMatchObject([{ kind: "text", text: "ok" }]);
+});
+
+test("空白的系统提示词片段不发送", async () => {
+  const { fetchFn, bodies } = fakeServer([[chunk({ content: "ok" }, "stop")], [chunk({ content: "ok" }, "stop")]]);
+  const provider = openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn });
+  const seg = (text: string) => ({ text, stability: "stable" as const, origin: { by: "runtime" as const }, trust: "trusted" as const });
+  const signal = new AbortController().signal;
+  await provider.complete({ system: [seg("a"), seg(" \n"), seg("b")], tools: [], messages: [] }, { signal });
+  await provider.complete({ system: [seg(""), seg("\n")], tools: [], messages: [] }, { signal });
+  expect(bodies[0]!.messages).toEqual([{ role: "system", content: "a\n\nb" }]);
+  expect(bodies[1]!.messages).toEqual([]);
+});
+
+test("SSE 的换行可以是单独的 \\r，落在两块之间的 \\r\\n 只算一个；断在字符中间时不丢字节", async () => {
+  const bytes = (...parts: Uint8Array[]) => (async () => new Response(new ReadableStream<Uint8Array>({ start(c) { for (const p of parts) c.enqueue(p); c.close(); } }), { headers: { "content-type": "text/event-stream" } })) as unknown as typeof fetch;
+  const enc = new TextEncoder();
+  const run = async (...parts: Uint8Array[]) =>
+    (await openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: bytes(...parts) }).complete({ system: [], tools: [], messages: [] }, { signal: new AbortController().signal })).content;
+  const [a, b] = [`data: ${chunk({ content: "a" })}`, `data: ${chunk({ content: "b" }, "stop")}`];
+  expect(await run(enc.encode(`${a}\r\r${b}\r\rdata: [DONE]\r\r`))).toMatchObject([{ text: "ab" }]);
+  expect(await run(enc.encode(`${a}\r`), enc.encode(`\n\r`), enc.encode(`\n${b}\r\n\r\n`))).toMatchObject([{ text: "ab" }]);
+});

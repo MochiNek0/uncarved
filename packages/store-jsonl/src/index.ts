@@ -117,7 +117,7 @@ export class JsonlLogStore implements LogStore {
     if (events.length === 0) return;
     const file = this.#file(sessionId);
     return this.#serial(file, async () => {
-      if (!this.#tails.has(sessionId)) await mkdir(this.dir, { recursive: true });
+      if (!this.#tails.has(sessionId.toLowerCase())) await mkdir(this.dir, { recursive: true });
       let lease = this.#leases.get(file);
       try {
         if (!lease) {
@@ -136,7 +136,7 @@ export class JsonlLogStore implements LogStore {
         await this.#appendLocked(sessionId, file, events, lease);
       } catch (err) {
         // 写到一半出错时文件状态不明（可能留下残行，也可能整行已经落盘）：下次从文件重新确认
-        this.#tails.delete(sessionId);
+        this.#tails.delete(sessionId.toLowerCase());
         // 放不掉锁不盖过原来的错误：锁里是本进程、但不再拿着的，下次会被当成失效的接管
         await this.#unlease(file).catch(() => {});
         throw err;
@@ -172,7 +172,7 @@ export class JsonlLogStore implements LogStore {
   }
 
   async #appendLocked(sessionId: string, file: string, events: LogEvent[], lease: Lease): Promise<void> {
-    let tail = this.#tails.get(sessionId);
+    let tail = this.#tails.get(sessionId.toLowerCase());
     let created = false;
     if (tail === undefined) {
       // 要从文件确认结尾（可能截掉残行）：之前开着的句柄不用了
@@ -203,7 +203,7 @@ export class JsonlLogStore implements LogStore {
     await fh.sync();
     // 新建的文件还要同步目录，否则断电后目录里可能没有这个文件
     if (created) await syncDir(this.dir);
-    this.#tails.set(sessionId, { size: size + data.length, seq: events.at(-1)!.seq });
+    this.#tails.set(sessionId.toLowerCase(), { size: size + data.length, seq: events.at(-1)!.seq });
   }
 
   /** 写入还没有的内容文件：先写临时文件、fsync，再改名，读的人不会看到写了一半的文件 */
@@ -266,7 +266,7 @@ export class JsonlLogStore implements LogStore {
   release(sessionId: string): Promise<void> {
     const file = this.#file(sessionId);
     return this.#serial(file, async () => {
-      this.#tails.delete(sessionId);
+      this.#tails.delete(sessionId.toLowerCase());
       await this.#unlease(file);
     });
   }
@@ -495,6 +495,8 @@ export class JsonlLogStore implements LogStore {
         if (!ok) continue;
         for (const id of members) {
           await rm(path.join(this.dir, `${id}.jsonl`), { force: true });
+          // 删掉以后同一个 ID 可以从头再建
+          this.#tails.delete(id.toLowerCase());
           removed.push(id);
         }
       } finally {

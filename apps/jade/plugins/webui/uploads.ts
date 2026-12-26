@@ -25,10 +25,10 @@ export function uploadName(given: string): string {
   name = name.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069<>:"|?*]/g, "_").replace(/[. ]+$/, "").trimStart();
   if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(name)) name = `_${name}`;
   if (!name || /^\.+$/.test(name)) return "file";
-  // 截短以后末尾又可能是空格，Windows 会悄悄去掉它，路径就对不上了
-  const ext = [...path.extname(name)].slice(0, 20).join("").trimEnd();
+  // 截短以后末尾又可能是空格、点，Windows 会悄悄去掉它，路径就对不上了
+  const ext = [...path.extname(name)].slice(0, 20).join("");
   const stem = [...name.slice(0, name.length - path.extname(name).length)].slice(0, 80).join("");
-  return `${stem}${ext}`;
+  return `${stem}${ext}`.replace(/[. ]+$/, "") || "file";
 }
 
 /** 存下来，给出路径；断了、太大时不留半个文件 */

@@ -42,6 +42,8 @@ export class Rpc {
   readonly #cancelled: string;
   readonly #pending = new Map<number, Pending>();
   readonly #incoming = new Map<number | string, AbortController>();
+  /** 正在处理的请求和通知，连接关闭时全部中止 */
+  readonly #serving = new Set<AbortController>();
   #next = 1;
   /** 还没收完的一行：分块存着，收到换行时才拼起来（一条大消息分成很多小块到达时不反复复制前面的部分） */
   #parts: string[] = [];
@@ -58,6 +60,7 @@ export class Rpc {
   /** 喂进对方发来的文本（已按 UTF-8 解码） */
   feed(chunk: string): void {
     // 只在新来的这块里找换行：之前的块里一定没有
+    if (this.#closed) return;
     let start = 0;
     for (let i = chunk.indexOf("\n"); i !== -1; i = chunk.indexOf("\n", start)) {
       let line = chunk.slice(start, i);
@@ -69,6 +72,8 @@ export class Rpc {
       }
       if (line.endsWith("\r")) line = line.slice(0, -1);
       if (line.trim()) this.#receive(line);
+      // 处理这一行时连接关了：同一块里剩下的不再处理
+      if (this.#closed) return;
     }
     if (start < chunk.length) this.#parts.push(start === 0 ? chunk : chunk.slice(start));
   }
@@ -118,7 +123,8 @@ export class Rpc {
     this.#closed = reason;
     for (const p of this.#pending.values()) p.reject(reason);
     this.#pending.clear();
-    for (const c of this.#incoming.values()) c.abort(reason);
+    for (const c of this.#serving) c.abort(reason);
+    this.#serving.clear();
     this.#incoming.clear();
   }
 
@@ -164,6 +170,7 @@ export class Rpc {
 
   async #serve(id: number | string | undefined, method: string, params: unknown): Promise<void> {
     const ctrl = new AbortController();
+    this.#serving.add(ctrl);
     if (id !== undefined) this.#incoming.set(id, ctrl);
     try {
       const result = await this.#handle(method, params, ctrl.signal);
@@ -191,6 +198,7 @@ export class Rpc {
       }
       this.#send(msg);
     } finally {
+      this.#serving.delete(ctrl);
       if (id !== undefined) this.#incoming.delete(id);
     }
   }

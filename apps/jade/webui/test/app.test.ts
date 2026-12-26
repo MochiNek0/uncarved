@@ -851,3 +851,9 @@ test("jade/update's calls go to the settings workspace; WebContext.restart resta
   expect(events).toEqual(["start 3"]);
   desktop.shutdown();
 });
+
+test("the root folder has a key too", () => {
+  expect(keyOf("/")).toBe("/");
+  expect(keyOf("/a/")).toBe("/a");
+  expect(keyOf("")).toBe("");
+});

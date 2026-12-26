@@ -9,6 +9,7 @@ import { DIFF, panel, type PanelHost, type Tab } from "../panel.ts";
 import { prefs } from "../prefs.ts";
 import { resolveText, slots } from "../slots.ts";
 import { FilePreview, FileTree, parts, settled } from "./Files.tsx";
+import { createResize } from "./drag.ts";
 import { I } from "./icons.tsx";
 import { Menu } from "./Menu.tsx";
 import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
@@ -104,20 +105,11 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
     const s = shell ?? shells()?.[0];
     if (w && s) panel.openTerm(w, s, dir);
   };
+  const drag = createResize();
   const resize = (e: PointerEvent) => {
-    e.preventDefault();
-    const start = e.clientX;
     // 从现在看到的宽度起算：并排放不下时右栏比用户拖的窄，从记着的宽度算会一下跳回去
     const width = props.width;
-    const move = (ev: PointerEvent) => prefs.setReviewWidth(width - (ev.clientX - start));
-    const up = () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-      document.body.classList.remove("resizing");
-    };
-    document.body.classList.add("resizing");
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
+    drag(e, (dx) => prefs.setReviewWidth(width - dx));
   };
 
   const openPluginPanel = (panelId: string) => {

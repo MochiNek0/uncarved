@@ -3,14 +3,15 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import { invokedSkills, manageSkills, skillMessage } from "../plugins/skills/index.ts";
 import { readRecords } from "../plugins/skills/install.ts";
 import { loadSkills, parseSkill, searchSkills, shortDescription, skillListing, skillTool, type Skill } from "../plugins/skills/skills.ts";
-import { fetchSource } from "../src/fetch.ts";
+import { fetchSource, inSubdir } from "../src/fetch.ts";
 import { parseSource, treeHash, type SessionManager, type Sources, type UI } from "../src/index.ts";
 import { featureHost, msg, reply, results, tempDir, textOf, use } from "./feature-host.ts";
 import { plain as plainText } from "../plugins/tui/screen.ts";
@@ -325,4 +326,21 @@ describe("installing skills", () => {
       await host.close();
     }
   }, 30_000);
+});
+
+test("--path cannot leave the source, not even through a link inside it; a ref cannot be a git option", async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), "jade-subdir-"));
+  try {
+    const root = path.join(base, "src");
+    await mkdir(path.join(root, "in"), { recursive: true });
+    await mkdir(path.join(base, "out"));
+    await symlink(path.join(base, "out"), path.join(root, "link"), "junction");
+    expect(inSubdir(root, "in")).toBe(path.join(root, "in"));
+    expect(inSubdir(root, "missing")).toBe(path.join(root, "missing"));
+    expect(() => inSubdir(root, "../out")).toThrow("points outside the source");
+    expect(() => inSubdir(root, "link")).toThrow("points outside the source");
+    await expect(fetchSource({ kind: "git", location: root, ref: "--orphan=x" } as never, path.join(base, "staging"))).rejects.toThrow("invalid git ref");
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
 });

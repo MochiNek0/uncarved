@@ -201,6 +201,8 @@ export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions
 /** 工作区的键：同一个目录的不同写法（大小写、斜杠、末尾的分隔符）算一个 */
 export function keyOf(cwd: string): string {
   const p = cwd.replace(/[\\/]+$/, "");
+  // 根目录：空的键会被当成没有工作区
+  if (!p && cwd.startsWith("/")) return "/";
   return /^[A-Za-z]:/.test(p) || p.startsWith("\\\\") ? p.replace(/\//g, "\\").toLowerCase() : p;
 }
 

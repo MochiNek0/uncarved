@@ -147,9 +147,17 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
       // 响应必须标明实际的模型（4.7）。有的兼容服务的 message_start 里没有 model，退回请求的模型
       const actual = msg.model || (typeof extra.model === "string" && extra.model ? extra.model : model);
       const origin: Origin = { by: "model", provider: PROVIDER_ID, model: actual };
-      const content = msg.content.map((b) => fromBlock(b, origin));
+      // 有的兼容服务不给 tool_use 的 id，或者几个用同一个：换成唯一的，内核靠它对应结果。回传时用的原始块一起换
+      const seen = new Set<string>();
+      const content = msg.content.map((b) => {
+        if (b.type !== "tool_use") return fromBlock(b, origin);
+        const id = b.id && !seen.has(b.id) ? b.id : `toolu_${crypto.randomUUID()}`;
+        seen.add(id);
+        return fromBlock(id === b.id ? b : { ...b, id }, origin);
+      });
       // 有的兼容服务的流里没有 usage：没有就不报，不能因为计量拿不到而丢掉整个回复
       const u = msg.usage as Partial<Anthropic.Beta.BetaUsage> | null | undefined;
+      const inputs = [u?.input_tokens, u?.cache_read_input_tokens, u?.cache_creation_input_tokens].filter((n) => typeof n === "number");
       return {
         provider: PROVIDER_ID,
         model: actual,
@@ -158,7 +166,7 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
         usage: u
           ? {
               // 这个 API 的 input_tokens 不含缓存部分，内核的 inputTokens 是输入总量
-              inputTokens: (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
+              inputTokens: inputs.length ? inputs.reduce((a, b) => a + b, 0) : undefined,
               outputTokens: u.output_tokens ?? undefined,
               cacheReadTokens: u.cache_read_input_tokens ?? undefined,
               cacheWriteTokens: u.cache_creation_input_tokens ?? undefined,

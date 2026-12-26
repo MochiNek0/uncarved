@@ -1356,6 +1356,19 @@ describe("session log retention", () => {
     expect(await Bun.file(path.join(w.home, "state", "sessions-pruned")).exists()).toBe(false);
   });
 
+  test("a session another jade has open is not cleaned up, however old its log is", async () => {
+    const { w, host } = await setup(async (w) => {
+      await log(w.home, "elsewhere", ["session.started", "input.received", "session.detached"], 40);
+      await log(w.home, "old", ["session.started", "input.received", "session.detached"], 40);
+      await mkdir(path.join(w.home, "state", "locks"), { recursive: true });
+      await writeFile(path.join(w.home, "state", "locks", "elsewhere"), String(process.ppid));
+    });
+    await host.sessions.open();
+    await host.close();
+    expect(await ids(w.home)).toContain("elsewhere");
+    expect(await ids(w.home)).not.toContain("old");
+  });
+
   test("keepSessionDays 0 keeps everything", async () => {
     const { w, host } = await setup(async (w) => {
       await log(w.home, "old", ["session.started", "input.received", "session.detached"], 400);

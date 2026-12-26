@@ -76,23 +76,35 @@ async function api<T = unknown>(method: string, params: Record<string, unknown> 
 
 /** 传一个文件给这台电脑。用 XMLHttpRequest：fetch 说不出传了多少 */
 const upload: SendFile = (file, sent, signal) =>
-  new Promise((done, fail) => {
+  new Promise((resolve, reject) => {
+    const stop = () => x.abort();
+    const done = (r: { path: string }) => {
+      signal.removeEventListener("abort", stop);
+      resolve(r);
+    };
+    const fail = (e: unknown) => {
+      signal.removeEventListener("abort", stop);
+      reject(e);
+    };
+    if (signal.aborted) return reject(signal.reason);
     const x = new XMLHttpRequest();
     x.open("POST", `/api/upload?name=${encodeURIComponent(file.name)}`);
     for (const [k, v] of Object.entries({ "Content-Type": "application/octet-stream", ...authHeaders() })) x.setRequestHeader(k, v as string);
     x.upload.onprogress = (e) => e.lengthComputable && sent(e.loaded / e.total);
     x.onerror = () => fail(new Error(net().lost));
+    // abort() 之后不会有 onerror
+    x.onabort = () => fail(signal.reason ?? new Error("aborted"));
     x.onload = () => {
       try {
         if (x.status !== 200) throw new Error(x.responseText || String(x.status));
         const body = JSON.parse(x.responseText) as { result?: { path: string }; error?: string };
-        if (!body.result) throw new Error(body.error);
+        if (!body.result) throw new Error(body.error || "upload failed");
         done(body.result);
       } catch (e) {
         fail(e);
       }
     };
-    signal.addEventListener("abort", () => x.abort());
+    signal.addEventListener("abort", stop, { once: true });
     x.send(file);
   });
 

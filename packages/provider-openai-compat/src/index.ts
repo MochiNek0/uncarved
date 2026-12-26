@@ -121,7 +121,8 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
       const reserved = RESERVED.find((k) => k in extra);
       if (reserved) throw new Error(`${PROVIDER_ID}: extra body must not set "${reserved}"`);
 
-      const idle = idleTimer(signal, opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS);
+      const idleMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+      let idle = idleTimer(signal, idleMs);
       try {
         const request = (messages: ChatMessage[]): RequestInit => ({
           method: "POST",
@@ -150,7 +151,9 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
         const replayed = messages.some((m) => REASONING_FIELDS.some((f) => m[f] !== undefined));
         const res = await send(doFetch, url, signal, request(messages)).catch(async (err: unknown) => {
           if (!replayed || !mayRejectReasoning(err)) throw err;
-          idle.touch();
+          // 换一个新的：读错误内容时可能已经超时，旧的 signal 中止了，拿它发请求会马上失败
+          idle.stop();
+          idle = idleTimer(signal, idleMs);
           const again = await send(doFetch, url, signal, request(toMessages(req, toolImages, false))).catch((e: unknown) => {
             throw resendFailure(err, e);
           });
@@ -158,6 +161,8 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
           if (err.status !== 500 || ++faults > 1) replay = false;
           return again;
         });
+        // 响应头到了：等第一段数据重新计时
+        idle.touch();
 
         let model = (extra.model as string | undefined) ?? opts.model;
         let text = "";
@@ -417,7 +422,9 @@ function resendFailure(original: ProviderError, again: unknown): unknown {
 
 function toMessages(req: ModelRequest, toolImages: boolean, replay: boolean): ChatMessage[] {
   const out: ChatMessage[] = [];
-  if (req.system.length > 0) out.push({ role: "system", content: req.system.map((s) => s.text).join("\n\n") });
+  // 有的服务端拒绝空白的系统提示词
+  const system = req.system.map((s) => s.text).filter((t) => t.trim());
+  if (system.length > 0) out.push({ role: "system", content: system.join("\n\n") });
   // 不带工具调用的回复结束一轮，它之后的才是这一轮。不按 user 消息分：一轮中途插的话也是单独的 user 消息。
   // 更早轮次的去掉会让上一轮那段历史的缓存失效一次，但一直留着并不更省（2026-12-22 按 48 个真实会话估算，和完全不发比：缓存价是原价 1/20 时输入多 27% 对 24%，
   // 1/4 时 12% 对 24%，没有缓存时 9% 对 24%），而且错的思考会一直影响后面的轮次
@@ -639,12 +646,14 @@ async function* sseLines(body: AsyncIterable<Uint8Array>): AsyncGenerator<string
   let buffer = "";
   for await (const bytes of body) {
     buffer += decoder.decode(bytes, { stream: true });
-    let nl: number;
-    while ((nl = buffer.indexOf("\n")) >= 0) {
-      yield buffer.slice(0, nl).replace(/\r$/, "");
-      buffer = buffer.slice(nl + 1);
+    // SSE 的换行可以是 \r\n、\n 或单独的 \r；\r 在末尾时等下一段，看后面是不是 \n
+    for (let m; (m = /\r\n|\n|\r(?=[^])/.exec(buffer)); ) {
+      yield buffer.slice(0, m.index);
+      buffer = buffer.slice(m.index + m[0].length);
     }
   }
+  // 断在一个多字节字符中间时，剩下的字节也要出来
+  buffer += decoder.decode();
   if (buffer) yield buffer.replace(/\r$/, "");
   yield "";
 }

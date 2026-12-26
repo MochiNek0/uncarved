@@ -201,7 +201,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       await options.conceal?.(want).catch(() => {});
     }));
   /** 正在重连的工作区（recover）。wake：别等了，马上再试；closed：断着的时候关掉的会话，连上后告诉 jade */
-  const recovering = new Map<string, { done: Promise<void>; wake: () => void; closed: string[] }>();
+  const recovering = new Map<string, { done: Promise<void>; wake: () => void; closed: string[]; unwatched: string[] }>();
   /** 工作区闲下来的时间：到 idleMs 就结束它的 jade */
   const idleSince = new Map<string, number>();
   /** 对话框的 key → 回答它 */
@@ -533,6 +533,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         rouse();
       },
       closed: [] as string[],
+      unwatched: [] as string[],
     };
     recovering.set(ws, me);
     update((a) => void (a.workspaces[ws] && (a.workspaces[ws].lost = true)));
@@ -561,7 +562,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
             else retire(c);
             return;
           }
-          await reopen(ws, c, me.closed);
+          await reopen(ws, c, me.closed, me.unwatched);
           if (conns.get(ws) === c) return;
         } catch (e) {
           if (!mine()) return;
@@ -589,7 +590,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   }
 
   /** 重连上了：开着的会话重新打开、取最近的一页，其余的状态 jade --web 补发。又断了时抛 Lost */
-  async function reopen(ws: string, c: Connection, closed: string[]) {
+  async function reopen(ws: string, c: Connection, closed: string[], unwatched: string[]) {
     const open = Object.values(state.sessions).filter((s) => s.ws === ws && !s.loading);
     const one = async (id: string, watched: boolean) => {
       if (!state.sessions[id]) return;
@@ -620,10 +621,13 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       const done = await Promise.allSettled(open.filter((s) => !!s.watch === watched).map((s) => one(s.id, watched)));
       for (const r of done) if (r.status === "rejected") throw r.reason;
     }
-    for (const id of closed) {
-      await c.request("session/close", { session: id }).catch((e) => {
-        if (e instanceof Lost) throw e;
-      });
+    // 断着的时候关掉的：子 Agent 先不再跟着，再关会话
+    for (const [method, ids] of [["session/unwatch", unwatched], ["session/close", closed]] as const) {
+      for (const id of ids) {
+        await c.request(method, { session: id }).catch((e) => {
+          if (e instanceof Lost) throw e;
+        });
+      }
     }
     // 断着的时候别的设备可能开了新会话、改了标题
     void refreshList();
@@ -1183,6 +1187,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     const prev = opening.get(id);
     let settle!: () => void;
     const me = { cancelled: false, done: new Promise<void>((r) => (settle = r)) };
+    /** 它现在用的 id：jade 可能换了一个 */
+    let now = id;
     opening.set(id, me);
     try {
       if (prev) await prev.done;
@@ -1199,6 +1205,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
           if (s) delete a.sessions[id];
           a.sessions[opened.session] = { ...emptySession(opened.session, ws), loading: true };
           if (a.current === id) a.current = opened.session;
+          now = opened.session;
         }
         const t = a.sessions[opened.session]!;
         if (opened.title) t.title = opened.title;
@@ -1213,7 +1220,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     } catch (e) {
       if (!me.cancelled) {
         update((a) => {
-          if (a.sessions[id]?.loading) dropSession(a, id);
+          if (a.sessions[now]?.loading) dropSession(a, now);
         });
         failed(e);
       }
@@ -1257,8 +1264,14 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       update((a) => dropSession(a, id));
     } finally {
       const r = recovering.get(ws);
-      if (r) r.closed.push(id);
-      else if (conns.has(ws)) {
+      if (r) {
+        for (const child of watched) {
+          watching.delete(child);
+          unhold(child);
+        }
+        r.unwatched.push(...watched);
+        r.closed.push(id);
+      } else if (conns.has(ws)) {
         for (const child of watched) {
           watching.delete(child);
           await request(ws, "session/unwatch", { session: child }).catch(() => {});

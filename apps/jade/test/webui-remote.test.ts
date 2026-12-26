@@ -390,6 +390,9 @@ test("uploads: names a file system refuses are changed, and a file that is too l
   expect(uploadName("C:\\x\\..")).toBe("file");
   expect(uploadName("con.txt")).toBe("_con.txt");
   expect(uploadName("")).toBe("file");
+  // 截短的地方正好是空格、点
+  expect(uploadName(`${"a".repeat(79)} ${"b".repeat(20)}`)).toBe("a".repeat(79));
+  expect(uploadName(`x.${"b".repeat(18)} c`)).toBe(`x.${"b".repeat(18)}`);
   expect(uploadName("e\u0301.txt")).toBe("\u00e9.txt");
   expect(uploadName(`${"长".repeat(300)}.pdf`)).toBe(`${"长".repeat(80)}.pdf`);
   const d = await dir();

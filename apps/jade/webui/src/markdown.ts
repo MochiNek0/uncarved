@@ -367,7 +367,7 @@ export function onCodeAction(e: MouseEvent): boolean {
   void navigator.clipboard?.writeText(code?.textContent ?? "").then(() => {
     btn.classList.add("copied");
     setTimeout(() => btn.classList.remove("copied"), 1500);
-  });
+  }).catch(() => {});
   return true;
 }
 

@@ -605,3 +605,16 @@ test("自己的 tool_use 块参数不是对象时也包成对象", async () => {
   );
   expect((calls[0]!.messages as Array<{ content: Array<{ input: unknown }> }>)[0]!.content.map((b) => b.input)).toEqual([{ raw_arguments: [1] }, {}, { x: 1 }]);
 });
+
+test("tool_use 的 id 缺失或重复时换成唯一的，回传的原始块也一起换；usage 里没有输入时不报成 0", async () => {
+  const use = (id?: string) => ({ type: "tool_use", id, name: "f", input: {} });
+  const { client } = fakeClient({ model: "m", content: [use("a"), use("a"), use(undefined), use("")], stop_reason: "tool_use", usage: { output_tokens: 5 } });
+  const res = await anthropicProvider({ client }).complete({ system: [], tools: [], messages: [] }, { signal: new AbortController().signal });
+  const ids = res.content.map((b) => (b.kind === "tool_use" ? b.id : ""));
+  expect(ids[0]).toBe("a");
+  expect(ids.every(Boolean)).toBe(true);
+  expect(new Set(ids).size).toBe(4);
+  expect(res.content.map((b) => (b.ext![PROVIDER_ID] as { id: string }).id)).toEqual(ids);
+  expect(res.usage).toMatchObject({ outputTokens: 5 });
+  expect(res.usage!.inputTokens).toBeUndefined();
+});

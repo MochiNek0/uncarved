@@ -14,6 +14,7 @@ import { DecideInput, DecideSelect } from "./Decide.tsx";
 import { Dialogs } from "./Dialogs.tsx";
 import { keySpec } from "../keys.ts";
 import { backCloses } from "../back.ts";
+import { createResize } from "./drag.ts";
 import { I } from "./icons.tsx";
 import { narrow, prefs, touch } from "../prefs.ts";
 import { DIFF, panel, panelLayout, type PanelHost } from "../panel.ts";
@@ -573,7 +574,7 @@ function CopyId(props: { id: string }) {
       setCopied(true);
       clearTimeout(timer);
       timer = setTimeout(() => setCopied(false), 1500);
-    });
+    }).catch(() => {});
   };
   return (
     <button class="icon-button copy-id" title={copied() ? m().idCopied : m().copyId(props.id)} aria-label={m().copyId(props.id)} onClick={copy}>
@@ -752,19 +753,10 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
     else props.choose();
   };
   // 拖右边缘改宽窄
+  const drag = createResize();
   const resize = (e: PointerEvent) => {
-    e.preventDefault();
-    const start = e.clientX;
     const width = prefs.sidebarWidth();
-    const move = (m: PointerEvent) => prefs.setSidebarWidth(width + m.clientX - start);
-    const up = () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-      document.body.classList.remove("resizing");
-    };
-    document.body.classList.add("resizing");
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
+    drag(e, (dx) => prefs.setSidebarWidth(width + dx));
   };
   return (
     <aside class="sidebar" style={{ "--side-w": `${prefs.sidebarWidth()}px` }} aria-hidden={!props.side.shown()}>

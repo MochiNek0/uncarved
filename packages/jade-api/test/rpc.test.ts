@@ -72,3 +72,17 @@ test("parameters that cannot be serialized fail only that call, not the connecti
   rpc.feed(`${JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(sent[0]!).id, result: "fine" })}\n`);
   expect(await other).toBe("fine");
 });
+
+test("closing aborts notifications too, and the rest of the chunk is not handled", () => {
+  const got: [string, AbortSignal][] = [];
+  const rpc: Rpc = new Rpc(() => {}, (method, _params, signal) => {
+    got.push([method, signal]);
+    if (method === "last") rpc.close(new Error("gone"));
+    return new Promise(() => {});
+  });
+  const line = (method: string) => `${JSON.stringify({ jsonrpc: "2.0", method })}\n`;
+  rpc.feed(line("first") + line("last") + line("late"));
+  rpc.feed(line("later"));
+  expect(got.map(([m]) => m)).toEqual(["first", "last"]);
+  expect(got[0]![1].aborted).toBe(true);
+});
