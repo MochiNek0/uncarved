@@ -1,6 +1,5 @@
 // 内存运行时：执行 Effect，把结果作为事件写回日志。对应宪法 4.2 ~ 4.5。
 
-import { createHash } from "node:crypto";
 import { deepFreeze } from "./freeze.ts";
 import {
   HookBus,
@@ -13,6 +12,7 @@ import {
 } from "./hooks.ts";
 import { checkCompat, PluginIncompatible, resumePolicy, type Plugin } from "./plugin.ts";
 import { ProviderError } from "./provider.ts";
+import { requestHash } from "./request-hash.ts";
 import { initialState, InvalidTransition, rebuild, step } from "./step.ts";
 import { isConfirmed, UntrustedPlugin } from "./trust.ts";
 import { readAll, type LogStore } from "./store.ts";
@@ -529,8 +529,7 @@ export class Runtime {
     request = await this.#transform("model.before", request, wellFormed);
 
     signal.throwIfAborted();
-    const requestHash = createHash("sha256").update(JSON.stringify(request)).digest("hex");
-    await this.#commit("model.requested", { requestHash }, RUNTIME);
+    await this.#commit("model.requested", { requestHash: requestHash(request) }, RUNTIME);
 
     // 不理会 signal 的 provider 不能让中断一直等下去（I-9）：模型调用没有副作用，宽限期过后直接放弃，迟到的结果丢弃。
     // 工具不这样处理：工具可能还在改动外部状态，提前结束会让下一轮和它同时运行
