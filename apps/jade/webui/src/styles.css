@@ -1,5 +1,23 @@
 /* 布局照 deepseek-harness：侧栏、对话一栏居中、卡片；颜色、圆角、输入框和消息参考 assistant-ui（中性的锌灰）。亮色和暗色跟着系统 */
 
+/* 侧栏、右栏的宽度：只写在用它的元素上，不往下传。不然拖宽窄时每动一下，里面（整个窗口）的每个元素都要重算样式 */
+@property --side-w {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 260px;
+}
+@property --panel-w {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 520px;
+}
+/* 右栏收起了多少：0 开着，1 全在窗口外面。开关时过渡的是它，不是 margin-right */
+@property --panel-out {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
 :root {
   --bg: #ffffff;
   --bg-side: #fafafa;
@@ -225,6 +243,10 @@ code {
 
 /* ---------- 布局 ---------- */
 
+#root,
+.shell {
+  position: relative;
+}
 .shell {
   display: flex;
   height: 100%;
@@ -365,10 +387,23 @@ code {
   border-radius: 50%;
   background: var(--ok);
 }
-.session.current::before {
+.session.current::before,
+.session.current::after {
   display: none;
 }
 .session.open.busy::before {
+  background: var(--ok);
+}
+/* 点外面的一圈：盖在点上的另一个点，变大、变淡。只动 transform 和 opacity，由合成线程画；动 box-shadow 每帧都要主线程重画 */
+.session.open.busy::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 50%;
   background: var(--ok);
   animation: live-pulse 1.4s ease-in-out infinite;
 }
@@ -381,15 +416,17 @@ code {
 @keyframes live-pulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 55%, transparent);
+    transform: scale(1);
+    opacity: 0.55;
   }
   50% {
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 0%, transparent);
+    transform: scale(2);
+    opacity: 0;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .session.open.busy::before,
-  .badge.busy-dot {
+  .session.open.busy::after,
+  .badge.busy-dot::after {
     animation: none;
   }
 }
@@ -399,6 +436,24 @@ code {
 .session.current {
   background: var(--accent-soft);
   color: var(--fg);
+}
+/* 正在删除：标题变淡，右边转圈，不能点 */
+.session.removing {
+  cursor: default;
+}
+.session.removing:hover {
+  background: none;
+}
+.session.removing .session-title {
+  color: var(--fg-dim);
+}
+.deleting {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-xs);
+  font-weight: 400;
 }
 .session-title {
   flex: 1;
@@ -428,6 +483,14 @@ code {
   width: 6px;
   height: 6px;
   margin: 0 4px;
+  border-radius: 50%;
+  background: var(--ok);
+  position: relative;
+}
+.badge.busy-dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
   border-radius: 50%;
   background: var(--ok);
   animation: live-pulse 1.4s ease-in-out infinite;
@@ -521,6 +584,15 @@ header.title .back {
   align-self: center;
 }
 
+/* 断线了，正在重连：状态栏上面的一行 */
+.lost {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 12px;
+  color: var(--warn);
+}
 .failure {
   margin: auto;
   text-align: center;
@@ -873,10 +945,11 @@ header.title .back {
 }
 @keyframes sweep {
   from {
-    left: 0;
+    transform: translateX(0);
   }
+  /* 轨道剩下的 55%，按它自己的宽（45%）算 */
   to {
-    left: 55%;
+    transform: translateX(122.2%);
   }
 }
 /* 等你回答：琥珀色的点，外面一圈往外扩 */
@@ -1342,7 +1415,8 @@ header.title .back {
   gap: 6px;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  padding: 12px 12px 8px 14px;
+  /* 下面一行按钮离左、右、下三条边一样远：左边第一个按钮往外移了 5（.input-actions） */
+  padding: 12px 9px 9px 14px;
   background: var(--bg);
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.04), 0 4px 16px rgb(0 0 0 / 0.04);
 }
@@ -1350,7 +1424,11 @@ header.title .back {
 .hint-keys {
   position: absolute;
   top: 10px;
-  right: 40px;
+  right: 43px;
+  height: 29px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
   font-size: var(--text-xs);
   pointer-events: none;
 }
@@ -1370,14 +1448,17 @@ header.title .back {
   color: inherit;
   font: inherit;
   /* 右上角是放大的按钮 */
-  padding-right: 24px;
+  padding-right: 32px;
 }
-/* 放大、还原输入框：右上角一个小按钮，指到输入框上才看得清 */
+/* 放大、还原输入框：右上角一个小按钮，指到输入框上才看得清。和第一行字同高，和下面的发送在一条竖线上 */
 .input-box .grow {
   position: absolute;
-  top: 8px;
-  right: 8px;
-  padding: 3px;
+  top: 10px;
+  right: 9px;
+  width: 29px;
+  height: 29px;
+  padding: 0;
+  justify-content: center;
   color: var(--fg-dim);
   opacity: 0.45;
   transition: opacity 0.12s;
@@ -1473,9 +1554,48 @@ header.title .back {
   cursor: zoom-in;
 }
 
+/* 传上来的文件（uploads.ts）：输入框里、发出去的消息上 */
+.attached-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(240px, 100%);
+  height: 48px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-code);
+}
+.attached-file > svg {
+  flex: none;
+  color: var(--fg-dim);
+}
+.attached-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  font-size: var(--text-sm);
+}
+.attached-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attached-size {
+  color: var(--fg-dim);
+  font-size: var(--text-xs);
+}
+.attached-file.failed .attached-size {
+  color: var(--error);
+}
+.attachments .attached-file {
+  height: 64px;
+}
+
 /* 看图（Viewer.tsx）：盖住整个窗口，图片按窗口缩小、不放大，点空白处关 */
 .viewer {
-  position: fixed;
+  /* 同 .drawer-mask */
+  position: absolute;
   inset: 0;
   /* 盖过窗口的按钮（.window-bar 是 40）：看图开着时点不到关应用 */
   z-index: 50;
@@ -2101,13 +2221,15 @@ header.title .back {
 /* ---------- 对话框、提示 ---------- */
 
 .overlay {
-  position: fixed;
+  /* 同 .drawer-mask */
+  position: absolute;
   inset: 0;
   background: rgb(0 0 0 / 0.35);
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 10;
+  /* 在抽屉（30）上面，窗口的按钮（40）下面 */
+  z-index: 35;
 }
 .dialog {
   background: var(--bg);
@@ -2115,7 +2237,8 @@ header.title .back {
   border-radius: var(--radius-lg);
   padding: 20px 20px 16px;
   width: min(480px, 90vw);
-  max-height: 80vh;
+  /* %：看的是现在露出来的高度，手机的地址栏、键盘占着时也放得下 */
+  max-height: 80%;
   overflow: auto;
   box-shadow: 0 12px 40px rgb(0 0 0 / 0.25);
   animation: pop-in 0.14s ease-out;
@@ -2179,6 +2302,63 @@ header.title .back {
 .dialog input:focus {
   border-color: var(--accent);
 }
+.dialog.folders {
+  display: flex;
+  flex-direction: column;
+  width: min(520px, 94vw);
+  height: min(560px, 80%);
+  outline: none;
+}
+.folders-path {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.folders-path input {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+.folders-path .icon-button:disabled {
+  opacity: 0.35;
+}
+.folders-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.folders-list.busy {
+  opacity: 0.6;
+}
+.folders-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 0;
+  background: none;
+  text-align: left;
+}
+.folders-item span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.folders-item:hover {
+  background: var(--bg-hover);
+}
+.folders-none {
+  padding: 12px;
+}
 .dialog-actions {
   display: flex;
   justify-content: flex-end;
@@ -2213,7 +2393,7 @@ kbd {
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  z-index: 20;
+  z-index: 36;
   pointer-events: none;
   width: max-content;
   max-width: min(560px, calc(100vw - 32px));
@@ -2546,14 +2726,18 @@ kbd {
   color: var(--fg);
 }
 /* 开关是滑进滑出，和侧栏一样（0.2s）：关着时右边距是负的自己的宽，整块移到窗口右边外面，对话跟着一起变宽；
-   滑完才 visibility: hidden，滑回来时先显示 */
+   滑完才 visibility: hidden，滑回来时先显示。
+   过渡的是 --panel-out：关着时收起侧栏、改窗口宽度会改右栏的宽，直接过渡 margin-right 会慢半拍，
+   把对话和标题栏的按钮挤开再弹回来 */
 .review {
-  transition: margin-right 0.2s ease, visibility 0s;
+  --panel-out: 0;
+  margin-right: calc(-1 * var(--panel-w) * var(--panel-out));
+  transition: --panel-out 0.2s ease, visibility 0s;
 }
 .review:not(.open) {
-  margin-right: calc(-1 * var(--panel-w, 520px));
+  --panel-out: 1;
   visibility: hidden;
-  transition: margin-right 0.2s ease, visibility 0s 0.2s;
+  transition: --panel-out 0.2s ease, visibility 0s 0.2s;
 }
 /* 左边线往上接到窗口顶（窗口按钮那一行是透明的），和侧栏的右边线一样通到顶。画在右栏自己身上，
    改窗口宽度、开关、拖宽时都和右栏的边一起走；侧栏抽屉的遮罩也盖得住它 */
@@ -2569,8 +2753,8 @@ kbd {
 }
 /* 换档（panel.ts 的 panelLayout：并排 ↔ 盖满）的那一下宽度也过渡，对话像侧栏收起那样被挤掉、再挤回来。
    只在换档时（Shell 的 panel-switching），平时改窗口宽度右栏要立刻跟上 */
-.shell.panel-switching .review {
-  transition: width 0.2s ease, margin-right 0.2s ease, visibility 0s;
+.shell.panel-switching .review.open {
+  transition: width 0.2s ease, --panel-out 0.2s ease, visibility 0s;
 }
 /* 窄窗口：右栏像左侧抽屉一样盖在正文上滑入滑出，不挤窄中间正文；完全盖住后再隐藏 main（拿不到焦点），右栏一关先显示出来 */
 .shell.panel-full .review {
@@ -3398,19 +3582,62 @@ header.title.bare {
 
 /* ---------- 输入框下面一行：附件、权限模式 …… 模型、发送（照 deepseek-harness） ---------- */
 
+/* 这一行的按钮一样高：29 是奇数，15 的图标放在正中间不落在半个像素上 */
+.input-actions {
+  gap: 2px;
+}
 .input-actions .menu-button {
   border: none;
   background: none;
   color: var(--fg-dim);
-  padding: 4px 6px;
+  height: 29px;
+  padding: 0 7px;
   border-radius: var(--radius-sm);
 }
+.input-actions .icon-button {
+  width: 29px;
+  height: 29px;
+  padding: 0;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+}
+/* 图标的左边和上面的字对齐：按钮里图标左边空 7，字左边空 2 */
+.input-actions > .icon-button:first-child {
+  margin-left: -5px;
+}
+.input-actions button.round {
+  width: 29px;
+  height: 29px;
+  margin-left: 4px;
+}
+.input-actions .icon-button:hover,
 .input-actions .menu-button:hover {
   background: var(--bg-hover);
   color: var(--fg);
 }
 .input-actions .model-picker .label {
   max-width: 260px;
+}
+/* 放不下时缩的是模型名（省略号），按钮都不缩，发送总在里面 */
+.input-actions > button,
+.input-actions .menu-button > svg,
+.input-actions .menu-button > :not(.label) {
+  flex: none;
+}
+.input-actions .model-picker,
+.input-actions .composer-action-slot:has(.model-picker) {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.input-actions .model-picker .menu-button {
+  min-width: 0;
+  max-width: 100%;
+}
+.input-actions .model-picker .label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 button.round {
   width: 30px;
@@ -3772,6 +3999,10 @@ dl.meta dd {
   font-weight: 600;
   padding: 2px 8px 12px;
 }
+/* 只在手机上自己是一行 */
+.settings-tabs {
+  display: contents;
+}
 .settings-page {
   flex: 1;
   min-width: 0;
@@ -3940,7 +4171,7 @@ dl.meta dd {
   .review:not(.open),
   .shell.panel-full .review,
   .shell.panel-full .review:not(.open),
-  .shell.panel-switching .review,
+  .shell.panel-switching .review.open,
   .shell.panel-full.panel-open main {
     transition: none;
   }
@@ -3971,14 +4202,89 @@ dl.meta dd {
   .composer {
     padding: 0 8px 8px;
   }
-  .input-actions .model-picker .label {
-    max-width: 130px;
+  .input-box {
+    padding: 14px 10px 8px;
+    gap: 10px;
   }
-  .input-actions .mode-menu .label {
+  .input-box textarea {
+    padding: 0 6px;
+  }
+  .input-box .grow ~ textarea {
+    padding-right: 30px;
+  }
+  /* 触屏的按钮至少 36 宽，中心仍和第一行字、下面的发送对齐 */
+  .input-box .grow {
+    top: 7px;
+    right: 6px;
+  }
+  /* 左边一组图标（附件、权限模式、朗读），右边模型和发送；下拉的箭头不画，留出空来 */
+  .input-actions {
+    gap: 0;
+  }
+  /* 一样大：图标 15（同电脑上），能点的范围 30×36；发送、停止是 28 的圆 */
+  .input-actions .icon-button,
+  .input-actions .mode-menu .menu-button,
+  .input-actions .composer-action-slot:not(.model-picker, .mode-menu, :has(.menu)) button {
+    width: 30px;
+    height: 36px;
+    min-width: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+  .input-actions .icon-button > svg,
+  .input-actions .mode-menu .menu-button > svg,
+  .input-actions .composer-action-slot:not(.model-picker, .mode-menu, :has(.menu)) button > svg {
+    width: 15px;
+    height: 15px;
+  }
+  .input-actions button.round {
+    width: 28px;
+    height: 28px;
+    min-height: 28px;
+  }
+  .input-actions button.round.send > svg {
+    width: 15px;
+    height: 15px;
+  }
+  /* 图标的左边和上面的字对齐 */
+  .input-actions > .icon-button:first-child {
+    margin-left: -1px;
+  }
+  .input-actions > .icon-button:first-child,
+  .input-actions .mode-menu {
+    order: -2;
+  }
+  .input-actions .voice-read {
+    order: -1;
+  }
+  .input-actions .mode-menu .label,
+  .input-actions .mode-menu .label ~ svg,
+  .input-actions .mode-menu .label ~ .icon,
+  .input-actions .model-picker .menu-button > :not(.label) {
     display: none;
   }
-  .menu-pop.right {
-    right: -40px;
+  .input-actions .model-picker .label {
+    font-size: var(--text-sm);
+  }
+  .input-actions .round {
+    margin-left: 4px;
+  }
+  .menu-pop {
+    max-width: calc(100vw - 16px);
+  }
+  /* 选项多时（定时任务的时间）缩一点，还放不下就横着滑 */
+  div.segmented.fill {
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  div.segmented.fill button {
+    flex: none;
+    padding: 0 10px;
+  }
+  /* 标题的地方本来就窄；要复制 ID，侧栏里那一行的菜单里有 */
+  header.title .copy-id {
+    display: none;
   }
   .inspector {
     position: fixed;
@@ -4014,26 +4320,68 @@ dl.meta dd {
     width: 100vw;
     height: 100%;
     max-height: none;
+    border: none;
     border-radius: 0;
+    position: relative;
   }
+  /* 上面一行"设置"和关闭，下面一行页名：和标题栏的"对话 / 轨迹"（.view-tabs）一个样子 */
   .settings-nav {
     width: auto;
-    flex-direction: row;
-    overflow-x: auto;
-    scrollbar-width: none;
+    gap: 0;
+    background: none;
     border-right: none;
     border-bottom: 1px solid var(--border);
-    padding: 8px;
-  }
-  .settings-nav .nav-item {
-    width: auto;
-    white-space: nowrap;
+    padding: 0;
   }
   .settings-title {
+    padding: 0 16px;
+    line-height: 48px;
+    font-size: var(--text-lg);
+  }
+  .settings-close {
+    top: 6px;
+    right: 8px;
+  }
+  .settings-tabs {
+    display: flex;
+    gap: 20px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 0 16px;
+    margin-bottom: -1px;
+    /* 两头淡出：看得出还能滑 */
+    mask-image: linear-gradient(to right, transparent, #000 16px, #000 calc(100% - 16px), transparent);
+  }
+  .settings-tabs .nav-item,
+  .settings-tabs .nav-item:hover:not(:disabled) {
+    flex: none;
+    width: auto;
+    min-height: 40px;
+    padding: 0;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    background: none;
+    color: var(--fg-dim);
+    white-space: nowrap;
+  }
+  .settings-tabs .nav-item.on,
+  .settings-tabs .nav-item.on:hover:not(:disabled) {
+    color: var(--fg);
+    font-weight: 500;
+    border-bottom-color: var(--fg);
+  }
+  .settings-tabs .nav-item svg {
     display: none;
   }
   .settings-page {
     padding: 16px 16px;
+    /* 关闭按钮照 .settings 放，不跟着页滚走 */
+    position: static;
+  }
+  /* 选中的页名就在上面 */
+  .settings-page h2 {
+    display: none;
   }
   .toasts {
     bottom: 120px;
@@ -4052,6 +4400,118 @@ dl.meta dd {
   button.round {
     width: 36px;
     height: 36px;
+  }
+  button.switch {
+    min-height: 0;
+  }
+  /* 缩略图只有 64px，按通用的大小会盖住半张 */
+  .attachment .remove {
+    min-width: 26px;
+    min-height: 26px;
+    align-items: center;
+    justify-content: center;
+  }
+}
+
+/* ---------- 只有触屏（prefs.ts 的 TOUCH）：没有"指上去"，平时藏着的按钮直接显示 ---------- */
+
+.panel-term-keys {
+  flex: none;
+  display: flex;
+  gap: 4px;
+  padding: 6px 8px 6px 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.panel-term-keys button {
+  flex: 1 0 auto;
+  justify-content: center;
+  min-width: 38px;
+  padding: 0 8px;
+  font-size: var(--text-sm);
+  touch-action: manipulation;
+}
+.panel-term-keys button.on {
+  background: var(--fg);
+  color: var(--bg);
+}
+@media (hover: none) and (pointer: coarse) {
+  /* iOS 点进小于 16px 的输入框会放大整个页面 */
+  input,
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+  .panel-term {
+    display: flex;
+    flex-direction: column;
+  }
+  .panel-term-screen {
+    flex: 1;
+    min-height: 0;
+    height: auto;
+  }
+  /* 输入框平时一行，跟着内容长高：键盘弹出来以后没剩多少地方 */
+  .input-box:not(.big) textarea {
+    field-sizing: content;
+    min-height: 1.5em;
+    max-height: 30vh;
+  }
+  .input-box .hint-use {
+    align-self: flex-start;
+  }
+  .side-toggle .side-toggle-logo {
+    display: none;
+  }
+  .side-toggle .side-toggle-icon {
+    display: inline-block;
+  }
+  .workspace-row .icon-button {
+    visibility: visible;
+  }
+  /* 会话的操作在 ⋯ 菜单里（Shell.tsx） */
+  .session-menu-box {
+    flex: none;
+    margin-right: -8px;
+  }
+  .session-menu .menu-button {
+    min-width: 32px;
+    justify-content: center;
+    color: var(--fg-dim);
+    border: none;
+    background: none;
+  }
+  .session-menu .menu-item {
+    align-items: center;
+    padding: 8px 10px;
+    white-space: nowrap;
+  }
+  .panel-term-screen {
+    touch-action: none;
+  }
+  .msg-actions,
+  .input-box .grow {
+    opacity: 1;
+  }
+  /* 按键的提示 */
+  .dialog-foot {
+    display: none;
+  }
+}
+/* 浏览器里没有窗口的按钮，手机上不留那一行 */
+.shell.narrow.no-controls .window-bar,
+.shell.narrow.no-controls .side-top {
+  height: 0;
+}
+.shell.narrow.no-controls .side-top {
+  margin-bottom: 0;
+}
+/* 手机横过来、平板：没有窄到 720，也不留 */
+@media (hover: none) and (pointer: coarse) {
+  .shell.no-controls .window-bar,
+  .shell.no-controls .side-top {
+    height: 0;
+    margin-bottom: 0;
   }
 }
 
@@ -4136,11 +4596,11 @@ dl.meta dd {
 }
 /* 侧栏当抽屉用（panel.ts 的 sideDrawer）：窄窗口，或者右栏开着、三个并排放不下时。盖在上面，点外面收起 */
 .shell.side-drawer .sidebar {
-  position: fixed;
+  position: absolute;
   top: 0;
   left: 0;
   bottom: 0;
-  width: min(300px, 86vw);
+  width: min(340px, 86vw);
   z-index: 30;
   transform: translateX(-102%);
   transition: transform 0.18s ease-out;
@@ -4153,11 +4613,18 @@ dl.meta dd {
 .shell.side-drawer.side-hidden .sidebar {
   box-shadow: none;
 }
+/* 看不见的动画停下 */
+.shell.side-hidden .sidebar *,
+.shell.side-hidden .sidebar *::before,
+.shell.side-hidden .sidebar *::after {
+  animation-play-state: paused;
+}
 .shell.side-drawer .sidebar .resize-handle {
   display: none;
 }
 .drawer-mask {
-  position: fixed;
+  /* 不用 fixed：iOS 26 的 Safari 拿贴着屏幕上下边的 fixed 元素的底色给状态栏、地址栏染色，收起后也不变回来 */
+  position: absolute;
   inset: 0;
   background: rgb(0 0 0 / 0.3);
   z-index: 29;
@@ -4332,6 +4799,11 @@ button.small {
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 12px;
+}
+/* 说明长的时候让说明换行，按钮不挤扁 */
+.set-head > button {
+  flex: none;
+  white-space: nowrap;
 }
 .set-title,
 .set-row-title {
@@ -4979,6 +5451,53 @@ button.switch.on .switch-knob {
   opacity: 0.5;
 }
 
+/* 手机上：说明用整行的宽度，下拉框、搜索框在它下面自己一行；插件的编号下面的列表里有 */
+@media (max-width: 720px) {
+  .plugin-card-head .tag {
+    display: none;
+  }
+  .plugin-card-desc {
+    margin-left: 0;
+  }
+  .plugin-field:has(> .select-menu) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .plugin-field .select-menu > .menu-button {
+    width: 100%;
+    max-width: none;
+    justify-content: space-between;
+  }
+  .plugin-field .select-menu .menu-pop {
+    left: 0;
+    right: 0;
+    max-width: none;
+  }
+  .plugin-field > button.small {
+    white-space: nowrap;
+    flex: none;
+  }
+  .plugin-card input {
+    height: 40px;
+  }
+  .set-row-hint {
+    overflow-wrap: anywhere;
+  }
+  .set-head:has(> .search-field) {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .search-field {
+    height: 40px;
+  }
+  .search-field input {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+}
+
 /* ---------- 模型的单价（"模型"页，模型的齿轮里） ---------- */
 
 .price-editor {
@@ -5380,6 +5899,115 @@ button.brand-home {
 }
 
 /* 没有令牌时的说明（web.tsx） */
+/* 远程设备的配对页（Pair.tsx）和设置里的“远程”页（Remote.tsx） */
+.pair {
+  max-width: 28em;
+  /* 键盘弹出来时放不下：#root 不滚，这里自己滚 */
+  box-sizing: border-box;
+  max-height: 100%;
+  overflow-y: auto;
+  margin: 0 auto;
+  padding: 12vh 24px 24px;
+  line-height: 1.6;
+}
+.pair h1 {
+  font-size: 20px;
+  margin: 0 0 8px;
+}
+.pair form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-top: 16px;
+}
+.pair label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+/* 16px：再小 iOS 会在点进去时放大整页 */
+.pair input {
+  font-size: 16px;
+  padding: 8px 12px;
+}
+.pair form button {
+  padding: 10px 12px;
+  text-align: center;
+  justify-content: center;
+}
+.pair-wait {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pair-code,
+.remote-short {
+  font-family: var(--mono);
+  letter-spacing: 0.2em;
+  user-select: all;
+}
+.pair-code {
+  font-size: 32px;
+  text-align: center;
+  padding: 16px 0;
+}
+.remote-short {
+  font-size: 18px;
+}
+.remote-intro {
+  margin: 0 0 16px;
+}
+.remote-note {
+  margin: 8px 0 0;
+  line-height: 1.5;
+}
+.remote-problem {
+  margin-bottom: 16px;
+}
+.remote-how summary {
+  cursor: pointer;
+  font-size: var(--text-sm);
+  margin-bottom: 8px;
+}
+.remote-steps {
+  margin: 0;
+  padding-left: 20px;
+  line-height: 1.6;
+}
+.remote-steps pre {
+  margin: 8px 0 12px;
+  padding: 8px 12px;
+  background: var(--bg-code);
+  border-radius: var(--radius-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.remote-url {
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.remote-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  padding: 16px;
+}
+.remote-add > div {
+  flex: 1 1 200px;
+}
+.remote-qr {
+  width: 200px;
+  height: 200px;
+  flex: none;
+  border-radius: var(--radius-sm);
+}
+.remote-actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}
 .unauthorized {
   max-width: 36em;
   margin: 20vh auto 0;

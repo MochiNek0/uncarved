@@ -5,28 +5,36 @@
 // - 桌面版的窗口（Rust 起的 jade --web，有 __TAURI_INTERNALS__）：这些经 Tauri 的命令做，Rust 只给这一页的端口放行那几个（lib.rs 的 WEB_PERMISSIONS）
 // 终端（/api/shells、/ws/term，web.md 4.6）和 HTML 预览（/api/previewUrl 加另一个端口的只读服务，4.7）都在 jade 进程里，两边一样，不经过壳
 // 先取令牌（它会把 ?token= 从地址栏去掉），再读 #carry=
-import { authHeaders, webToken, wsProtocols } from "./auth.ts";
+import { authHeaders, isRemote, saveToken, takePairCode, webToken, wsProtocols } from "./auth.ts";
 import { carriedFolders, FOLDERS_CARRIED } from "./carry.ts";
 import { getVersion } from "@tauri-apps/api/app";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { createEffect, createRoot, on } from "solid-js";
+import { createEffect, createRoot, createSignal, on, Show, untrack } from "solid-js";
 import { render } from "solid-js/web";
 import { createApp, type Storage } from "./app.ts";
+import { installClipboard } from "./clipboard.ts";
 import { messages } from "./i18n.ts";
-import type { Spawn } from "./jade.ts";
+import { pickFiles } from "./images.ts";
+import { savedPlace, savePlace } from "./resume.ts";
+import type { SendFile } from "./uploads.ts";
 import type { PanelHost, TermHandle } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { autoHideScrollbars } from "./scrollbars.ts";
 import { type ClientPluginDescriptor, loadClientPlugins } from "./slots.ts";
+import { sockets } from "./socket.ts";
 import { base64, type Files } from "./ui/Composer.tsx";
+import { Folders } from "./ui/Folders.tsx";
+import { Pair } from "./ui/Pair.tsx";
 import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
+import type { RemoteHost } from "./ui/Remote.tsx";
 import { WindowControls } from "./ui/Window.tsx";
 import { checkForUpdate, checkedAt } from "./updates.ts";
 import { lockWheelAxis } from "./wheel.ts";
 import "./styles.css";
 
+installClipboard();
 lockWheelAxis();
 autoHideScrollbars();
 
@@ -66,62 +74,57 @@ async function api<T = unknown>(method: string, params: Record<string, unknown> 
   return body.result as T;
 }
 
-/** 一根管道：/ws?cwd=…，那边在这个文件夹里起 jade --desktop，一条消息一行 */
-/** 关工作区时等 jade 退出的上限：比服务端的 STOP_MS + KILL_MS 长一点 */
-const CLOSE_WAIT_MS = 7_000;
-
-const wsSpawn: Spawn = (cwd, on) =>
-  new Promise((resolve) => {
-    const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?cwd=${encodeURIComponent(cwd)}`, wsProtocols());
-    /** 连上之前写的行 */
-    const early: string[] = [];
-    let exited = false;
-    const exit = (code: number | null, stderr: string) => {
-      if (exited) return;
-      exited = true;
-      on.exit(code, stderr);
+/** 传一个文件给这台电脑。用 XMLHttpRequest：fetch 说不出传了多少 */
+const upload: SendFile = (file, sent, signal) =>
+  new Promise((resolve, reject) => {
+    const stop = () => x.abort();
+    const done = (r: { path: string }) => {
+      signal.removeEventListener("abort", stop);
+      resolve(r);
     };
-    ws.onopen = () => {
-      for (const line of early.splice(0)) ws.send(line);
+    const fail = (e: unknown) => {
+      signal.removeEventListener("abort", stop);
+      reject(e);
     };
-    ws.onmessage = (e) => {
-      const line = String(e.data);
-      // jade 的行都是 {"jsonrpc"…}；jade --web 自己的只有退出这一条
-      if (line.startsWith('{"$exit"')) {
-        try {
-          const m = JSON.parse(line) as { $exit: number | null; stderr?: string };
-          exit(m.$exit ?? null, m.stderr ?? "");
-        } catch {
-          exit(null, line);
-        }
-        return;
+    if (signal.aborted) return reject(signal.reason);
+    const x = new XMLHttpRequest();
+    x.open("POST", `/api/upload?name=${encodeURIComponent(file.name)}`);
+    for (const [k, v] of Object.entries({ "Content-Type": "application/octet-stream", ...authHeaders() })) x.setRequestHeader(k, v as string);
+    x.upload.onprogress = (e) => e.lengthComputable && sent(e.loaded / e.total);
+    x.onerror = () => fail(new Error(net().lost));
+    // abort() 之后不会有 onerror
+    x.onabort = () => fail(signal.reason ?? new Error("aborted"));
+    x.onload = () => {
+      try {
+        if (x.status !== 200) throw new Error(x.responseText || String(x.status));
+        const body = JSON.parse(x.responseText) as { result?: { path: string }; error?: string };
+        if (!body.result) throw new Error(body.error || "upload failed");
+        done(body.result);
+      } catch (e) {
+        fail(e);
       }
-      on.line(line);
     };
-    ws.onclose = () => exit(null, net().lost);
-    resolve({
-      write(line) {
-        if (ws.readyState === WebSocket.OPEN) ws.send(line);
-        else if (ws.readyState === WebSocket.CONNECTING) early.push(line);
-      },
-      close: () => {
-        early.length = 0;
-        if (ws.readyState !== WebSocket.OPEN) {
-          ws.close();
-          return;
-        }
-        // 请 jade --web 停掉这个 jade，等它真的退出（$exit）再算关了，免得新起的 jade 和旧的抢会话；它卡住时过一会儿直接断开
-        ws.send('{"$close":true}');
-        const fallback = setTimeout(() => ws.close(), CLOSE_WAIT_MS);
-        ws.addEventListener("close", () => clearTimeout(fallback));
-      },
-    });
+    signal.addEventListener("abort", stop, { once: true });
+    x.send(file);
   });
 
+/** 页面看得见时每隔这么久问一次连接还通不通 */
+const PING_EVERY_MS = 30_000;
+/** 问令牌还认不认，最多等这么久 */
+const INFO_MS = 10_000;
+
+/** 一根管道：/ws?cwd=…，那边在这个文件夹里起 jade --desktop，一条消息一行 */
+const { spawn: wsSpawn, probe } = sockets({
+  open: (cwd) => new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?cwd=${encodeURIComponent(cwd)}`, wsProtocols()),
+  lost: () => net().lost,
+});
+
+/** at：接下来的第一个字符是这个 shell 输出的第几个 */
 type TermMsg =
-  | { type: "ready"; id?: string; reattached?: boolean }
+  | { type: "ready"; id?: string; reattached?: boolean; at?: number }
   | { type: "replay"; data: string }
   | { type: "data"; data: string }
+  | { type: "pong" }
   | { type: "exit"; code: number | null }
   | { type: "error"; message?: string };
 
@@ -131,19 +134,42 @@ window.addEventListener("beforeunload", () => {
   unloading = true;
 });
 
-/** 一个终端：/ws/term 的一条连接，一条 JSON 消息一行；支持携带 id 重连并重放屏幕 */
+/** 开着的终端：问一遍连接还通不通（同 socket.ts 的 probe） */
+const termProbes = new Set<() => void>();
+const TERM_PONG_MS = 5_000;
+/** 终端这么久还没连上就不等了；回到前台时，已经连了一会儿的也不等：多半是在后台时发出去的（同 socket.ts） */
+const TERM_CONNECT_MS = 10_000;
+const TERM_STALE_MS = 1_500;
+
+/** 终端 → 这一页收到了它的第几个字符：断线后接着同一个屏幕（resume）时只要后面的 */
+const termSeen = new Map<string, number>();
+
+/** 一个终端：/ws/term 的一条连接，输出是二进制帧，其余一条 JSON 消息一行；支持携带 id 重连并重放屏幕 */
 function startWebTerm(
   cwd: string,
   shell: string,
-  size: { cols: number; rows: number; id?: string },
-  on: { data: (d: string) => void; exit: (code: number | null) => void; ready?: (id: string, reattached: boolean) => void; replay?: (data: string) => void },
+  size: { cols: number; rows: number; id?: string; resume?: boolean },
+  on: { data: (d: string) => void; exit: (code: number | null) => void; ready?: (id: string, reattached: boolean) => void; replay?: (data: string) => void; lost?: () => void },
 ): Promise<TermHandle> {
   return new Promise((resolve, reject) => {
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    const params: Record<string, string> = { cwd, shell, cols: String(size.cols), rows: String(size.rows) };
+    const params: Record<string, string> = { cwd, shell, cols: String(size.cols), rows: String(size.rows), bin: "1" };
     if (size.id) params.id = size.id;
+    const seen = size.id && size.resume ? termSeen.get(size.id) : undefined;
+    if (seen !== undefined) params.after = String(seen);
     const query = new URLSearchParams(params);
     const ws = new WebSocket(`${proto}://${location.host}/ws/term?${query}`, wsProtocols());
+    ws.binaryType = "arraybuffer";
+    // ignoreBOM：开头的 U+FEFF 也算一个字符，数目才和那边对得上
+    const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
+    let id: string | undefined;
+    /** 数着收到了多少；at 没给时（旧的 jade --web）不数，下次整个重放 */
+    const got = (n: number) => {
+      const was = id === undefined ? undefined : termSeen.get(id);
+      if (was !== undefined) termSeen.set(id!, was + n);
+    };
+    /** shell 没了、不要了：不用再记 */
+    const forget = () => void (id !== undefined && termSeen.delete(id));
     let state: "connecting" | "open" | "closed" = "connecting";
     const closeWith = (error: string) => {
       if (state !== "connecting") return;
@@ -153,6 +179,35 @@ function startWebTerm(
       } catch {}
       reject(new Error(error));
     };
+    let pong: ReturnType<typeof setTimeout> | undefined;
+    const began = Date.now();
+    const slow = setTimeout(() => ws.readyState === WebSocket.CONNECTING && giveUp(), TERM_CONNECT_MS);
+    /** 不等 onclose：断了的连接 close() 之后很久才有 */
+    const giveUp = () => {
+      dropped();
+      ws.close();
+    };
+    /** 连接没了。以前接上过、不是被别的页面接走的：shell 还在，交给界面再接 */
+    const dropped = (taken = false) => {
+      clearTimeout(pong);
+      clearTimeout(slow);
+      termProbes.delete(ask);
+      if (state === "closed") return;
+      const wasOpen = state === "open";
+      state = "closed";
+      if (!wasOpen) reject(new Error(net().termClosed));
+      else if (on.lost && !taken && !left) on.lost();
+      else on.exit(null);
+    };
+    const ask = () => {
+      if (ws.readyState === WebSocket.CONNECTING && Date.now() - began >= TERM_STALE_MS) return giveUp();
+      if (pong || ws.readyState !== WebSocket.OPEN) return;
+      ws.send('{"type":"ping"}');
+      pong = setTimeout(giveUp, TERM_PONG_MS);
+    };
+    termProbes.add(ask);
+    /** 自己关的 */
+    let left = false;
     const handle: TermHandle = {
       write: (data) => {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "data", data }));
@@ -161,6 +216,8 @@ function startWebTerm(
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "resize", cols, rows }));
       },
       close: () => {
+        left = true;
+        forget();
         try {
           if (!unloading && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "close" }));
           ws.close();
@@ -168,6 +225,15 @@ function startWebTerm(
       },
     };
     ws.onmessage = (e) => {
+      clearTimeout(pong);
+      pong = undefined;
+      if (typeof e.data !== "string") {
+        if (state === "closed") return;
+        const text = utf8.decode(e.data as ArrayBuffer);
+        got(text.length);
+        on.data(text);
+        return;
+      }
       let msg: TermMsg;
       try {
         msg = JSON.parse(String(e.data)) as TermMsg;
@@ -178,34 +244,39 @@ function startWebTerm(
       if (msg.type === "ready") {
         if (state !== "connecting") return;
         state = "open";
-        if (typeof msg.id === "string") on.ready?.(msg.id, msg.reattached === true);
+        if (typeof msg.id === "string") {
+          id = msg.id;
+          if (typeof msg.at === "number") termSeen.set(id, msg.at);
+          else forget();
+          on.ready?.(id, msg.reattached === true);
+        }
         resolve(handle);
       } else if (msg.type === "replay") {
         if (typeof msg.data === "string") {
+          got(msg.data.length);
           if (on.replay) on.replay(msg.data);
           else on.data(msg.data);
         }
       } else if (msg.type === "data") {
-        if (typeof msg.data === "string") on.data(msg.data);
+        if (typeof msg.data === "string") {
+          got(msg.data.length);
+          on.data(msg.data);
+        }
       } else if (msg.type === "exit") {
         if (state !== "open") {
           closeWith(net().termEarly);
           return;
         }
         state = "closed";
+        forget();
         on.exit(typeof msg.code === "number" ? msg.code : null);
       } else if (msg.type === "error") {
         closeWith(msg.message || net().termFailed);
       }
     };
     ws.onerror = () => closeWith(net().noConnect);
-    ws.onclose = () => {
-      if (state === "closed") return;
-      const wasOpen = state === "open";
-      state = "closed";
-      if (wasOpen) on.exit(null);
-      else reject(new Error(net().termClosed));
-    };
+    // 1000：服务端说别的页面接走了这个 shell（"reattached elsewhere"）
+    ws.onclose = (e) => dropped(e.code === 1000);
   });
 }
 
@@ -219,7 +290,7 @@ const panel: PanelHost = {
   },
   shells: () => api<{ id: string; label: string }[]>("shells"),
   startTerm: (cwd, shell, size, on) => startWebTerm(cwd, shell, size, on),
-  previewUrl: (cwd, path) => api<string>("previewUrl", { cwd, path }),
+  ...(isRemote ? {} : { previewUrl: (cwd: string, path: string) => api<string>("previewUrl", { cwd, path }) }),
   async remoteImageUrl(url: string) {
     return URL.createObjectURL(await api<Blob>("remoteImage", { url }));
   },
@@ -228,21 +299,21 @@ const panel: PanelHost = {
 const m = messages(
   {
     addFolder: "Add a folder",
-    folderPath: "Path of the folder to add",
     attachImages: "Attach images",
     images: "Images",
     pluginLoadFailed: (id: string, err: string) => `Plugin ${id} failed to load: ${err}`,
     infoFailed: "Could not reach jade --web; check that jade is running and reload.",
     unauthorized: "Open the address that jade --web printed (the one with ?token=). Each start of jade --web uses a new one.",
+    unpaired: "This device was removed on the computer. Reload the page to pair it again.",
   },
   {
     addFolder: "添加文件夹",
-    folderPath: "要添加的文件夹的路径",
     attachImages: "附加图片",
     images: "图片",
     pluginLoadFailed: (id, err) => `插件 ${id} 的界面加载失败：${err}`,
     infoFailed: "连不上 jade --web；请确认 jade 正在运行并刷新页面。",
     unauthorized: "请打开 jade --web 打印的网址（带 ?token= 的那个）。每次启动 jade --web 都会换一个。",
+    unpaired: "电脑上移除了这台设备。刷新页面可以重新配对。",
   },
 );
 
@@ -263,6 +334,7 @@ const hideSplash = () => {
 };
 setTimeout(hideSplash, SPLASH_MS);
 
+const pairCode = takePairCode();
 let infoError: string | undefined;
 // Storage 是同步的：先取一份，改的时候本地先改、再存到 jade 那边。桌面版的启动页带来了以前存在窗口里的，并进去（只这一次）
 const [info, startFolders, savedPrefs, clientPlugins, shellVersion] = await Promise.all([
@@ -280,6 +352,11 @@ const [info, startFolders, savedPrefs, clientPlugins, shellVersion] = await Prom
 // 没有令牌或令牌过期（jade --web 重启过）：界面起来了也什么都做不了，直接说怎么办
 if (!webToken() || infoError?.startsWith("info: 401")) {
   hideSplash();
+  // 远程的设备还没配对，或者配对被撤销了
+  if (isRemote) {
+    render(() => <Pair code={pairCode} api={api} save={saveToken} done={() => location.reload()} />, document.getElementById("root")!);
+    await new Promise<never>(() => {});
+  }
   // 桌面版的窗口没有系统标题栏：留一行能拖动、有关闭按钮的，不然关不掉
   render(
     () => (
@@ -321,7 +398,7 @@ if (startFolders && carriedFolders.length && localStorage.getItem(FOLDERS_CARRIE
   prefs.sync(savedPrefs, (patch) => {
     pending = { ...pending, ...patch };
     if (!timer) timer = setTimeout(flush, PREFS_SAVE_MS);
-  });
+  }, isRemote);
   window.addEventListener("pagehide", () => flush(true));
 }
 // 桌面版：启动页是另一个 origin，读不到这里的设置；交给壳记一份，它下次打开时照着定主题和语言，不闪成别的颜色
@@ -344,8 +421,9 @@ if (inShell) {
 const storage: Storage = {
   folders: () => folders,
   setFolders(next) {
+    const was = folders;
     folders = next;
-    void api("setFolders", { folders: next }).catch(() => {});
+    void api("setFolders", { folders: next, was }).catch(() => {});
   },
 };
 
@@ -389,9 +467,16 @@ if (holdable) {
 
 const client = inShell ? { name: "jade-desktop", version: shellVersion ?? info.version ?? "0" } : { name: "jade-web", version: info.version ?? "0" };
 const app = createApp(wsSpawn, {
+  // jade --web 重启过：令牌变了，再试也连不上
+  refused: async () => {
+    const res = await fetch("/api/info", { method: "POST", headers: { "Content-Type": "application/json", ...authHeaders() }, body: "{}", signal: AbortSignal.timeout(INFO_MS) });
+    return res.status === 401 ? (isRemote ? m().unpaired : m().unauthorized) : undefined;
+  },
+  // 手机上切到别的应用、锁屏以后：断了就等回来再连（下面的 check），在后台一直试只是费电。本机的照常，连自己不花什么
+  ...(isRemote ? { idle: () => document.visibilityState !== "visible" } : {}),
   storage,
   client,
-  openFile: (cwd: string, path: string) => api<void>("openFile", { cwd, path }),
+  ...(isRemote ? {} : { openFile: (cwd: string, path: string) => api<void>("openFile", { cwd, path }) }),
   ...(inShell
     ? {
         conceal: async (hide: boolean) => {
@@ -416,7 +501,7 @@ async function readImage(path: string) {
 }
 
 const shellFiles: Files = {
-  async pickImages() {
+  async pick() {
     const picked = await open({ multiple: true, title: m().attachImages, filters: [{ name: m().images, extensions: Object.keys(MEDIA) }] });
     return Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
   },
@@ -458,6 +543,19 @@ const openInBrowser = async (url: string) => {
   window.open(url, "_blank", "noopener,noreferrer");
 };
 
+const remote: RemoteHost = {
+  status: () => api("remote"),
+  setLan: (on, iface) => api("remoteLan", { on, ...(iface ? { iface } : {}) }),
+  newCode: (lan) => api("remoteCode", { lan }),
+  cancelCode: () => api("remoteCancelCode"),
+  decide: (id, approve) => api("remoteDecide", { id, approve }),
+  revoke: (id) => api("remoteRevoke", { id }),
+};
+
+/** 在选文件夹（Folders.tsx）；从上次加的那个旁边开始 */
+const [picking, setPicking] = createSignal<{ done: (path?: string) => void }>();
+const beside = () => folders.at(-1)?.replace(/[\\/]+$/, "").match(/^(.*[\\/])[^\\/]+$/)?.[1];
+
 const host: Host = inShell
   ? {
       ...(updates ? { updates } : {}),
@@ -470,25 +568,50 @@ const host: Host = inShell
       openFile: (cwd, path) => api<void>("openFile", { cwd, path }),
       panel,
       files: shellFiles,
+      remote,
       canConceal: true,
     }
   : {
-      // 浏览器拿不到文件夹的路径：先让用户输入
-      async pickFolder() {
-        const dir = window.prompt(m().folderPath)?.trim();
-        return dir || undefined;
-      },
-      openFile: (cwd, path) => api<void>("openFile", { cwd, path }),
+      pickFolder: () => new Promise((done) => setPicking({ done })),
+      ...(isRemote ? {} : { openFile: (cwd: string, path: string) => api<void>("openFile", { cwd, path }), remote }),
       panel,
+      files: { pick: pickFiles, upload },
       openUrl: openInBrowser,
       openLink: openInBrowser,
       windowControls: false,
     };
 
+// 这个标签页上次看着的对话（resume.ts）：先取出来，下面的 effect 会改它。启动时给了文件夹也照样：新开的标签页没有它
+const place = inShell || !info.home ? undefined : savedPlace();
+// 起 jade、接回对话不等插件的界面加载：在手机上两件事各要好几个来回
+const booting = info.home ? app.boot(info.folder ?? undefined, info.home) : undefined;
+// boot 里同步地列好了文件夹；上次的对话在哪个工作区就连哪个，不等第一个文件夹的
+const reopening = place && app.state.workspaces[place.ws] ? app.openSession(place.ws, place.session) : undefined;
+
 // 插件的浏览器一半在 Shell 起来之前加载（docs/design/web.md 6.1）：一个插件抛错/超时只跳过它，界面照常
 const { failed: failedClientPlugins } = await loadClientPlugins(clientPlugins);
 
-render(() => <Shell app={app} host={host} />, document.getElementById("root")!);
+render(
+  () => (
+    <>
+      <Shell app={app} host={host} />
+      <Show when={picking()}>
+        {(p) => (
+          <Folders
+            start={beside()}
+            browse={(path) => api("browse", path === undefined ? {} : { path })}
+            done={(path) => {
+              const { done } = p();
+              setPicking(undefined);
+              done(path);
+            }}
+          />
+        )}
+      </Show>
+    </>
+  ),
+  document.getElementById("root")!,
+);
 for (const f of failedClientPlugins) app.toast(m().pluginLoadFailed(f.id, f.error), "warning");
 if (infoError) app.toast(`${m().infoFailed} (${infoError})`, "error");
 
@@ -499,17 +622,48 @@ if (inShell) {
   createRoot(() => createEffect(on(prefs.hideFromCapture, () => void protect().catch(() => {}), { defer: true })));
 }
 
-if (info.home) {
-  void app.boot(info.folder ?? undefined, info.home).finally(() =>
+if (booting) {
+  void booting.finally(() => {
+    const rememberPlace = () =>
+      createRoot(() =>
+        createEffect(() => {
+          const s = app.state.current ? app.state.sessions[app.state.current] : undefined;
+          // 还没说过话的不记：重新加载时它已经没了
+          if (!s) savePlace(undefined);
+          else if (!s.watch && !s.loading && s.items.length) savePlace({ ws: s.ws, session: s.id });
+        }),
+      );
     createRoot((dispose) =>
       createEffect(() => {
         if (app.state.listing) return;
-        hideSplash();
         dispose();
+        untrack(() => {
+          hideSplash();
+          // 工作区只从会话索引来的（不是加过的文件夹）：列表到了才认识它。那里的会话都删掉了的就不认识了
+          if (place && !reopening && app.state.workspaces[place.ws] && !app.state.current && !app.state.page) void app.openSession(place.ws, place.session);
+          // 回到原处之后才开始记，不然先被"什么都没开"盖掉
+          if (!inShell) rememberPlace();
+        });
       }),
-    ),
-  );
+    );
+  });
 } else {
   hideSplash();
 }
+// 回到前台、网络回来：正在重连的马上再试，看上去还开着的问一下通不通
+const probeAll = () => {
+  probe();
+  for (const p of [...termProbes]) p();
+};
+const check = () => {
+  if (document.visibilityState !== "visible") return;
+  app.wake();
+  probeAll();
+};
+document.addEventListener("visibilitychange", check);
+window.addEventListener("online", check);
+window.addEventListener("pageshow", check);
+setInterval(() => {
+  if (document.visibilityState === "visible") probeAll();
+}, PING_EVERY_MS);
 window.addEventListener("beforeunload", () => app.shutdown());

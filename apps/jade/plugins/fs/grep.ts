@@ -208,6 +208,8 @@ async function ripgrepOnce(rg: string, s: Search, sorted: boolean): Promise<Foun
   }
   const kill = () => proc.kill();
   s.signal.addEventListener("abort", kill, { once: true });
+  // 等进程起来的时候就取消了：不会再有 abort 事件
+  if (s.signal.aborted) kill();
   const files: FileHits[] = [];
   let matches = 0;
   let stopped = false;

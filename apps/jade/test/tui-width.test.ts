@@ -20,6 +20,8 @@ const OTHER = "ひらがなカタカナ한국어문장é·×÷│─┌┐•▸
 const FALLBACK = ["😀", "é", "✔️", "a​b", "👍🏽", "゙"];
 /** jade 的样式（screen.ts 的 paint） */
 const STYLES: [number, number][] = [[1, 22], [2, 22], [3, 23], [4, 24], [9, 29], [31, 39], [32, 39], [36, 39]];
+/** 命令的输出里会有的：整个复位、256 色、真彩色、背景色、几个参数写在一起，还有写得不完整的 */
+const RAW = ["", "0", "0;1;36", "1;31", "38;5;208", "48;5;17", "38;2;142;238;192", "1;48;2;0;74;51;4", "58;5;3", "59", "7", "27", "44", "49", "103", "53", "55", "8", "28", "5", "38", "38;5", "38;2;1;;3", "48;9;1;1;1", ";;31", "039", "22;39", "38;05;7"];
 
 function randomText(r: () => number, fallback: boolean): string {
   const pick = (s: string) => [...s][Math.floor(r() * [...s].length)]!;
@@ -29,7 +31,8 @@ function randomText(r: () => number, fallback: boolean): string {
     if (x < 0.5) return Array.from({ length: 1 + Math.floor(r() * 12) }, () => pick("abcdefghijklmnopqrstuvwxyz0123456789.,-_/")).join("");
     if (x < 0.75) return Array.from({ length: 1 + Math.floor(r() * 20) }, () => pick(CJK)).join("");
     if (x < 0.85) return Array.from({ length: 1 + Math.floor(r() * 6) }, () => pick(OTHER)).join("");
-    if (x < 0.95) {
+    if (x < 0.9) return `\x1b[${RAW[Math.floor(r() * RAW.length)]}m`;
+    if (x < 0.96) {
       const [open, close] = STYLES[Math.floor(r() * STYLES.length)]!;
       const inner = piece();
       return `\x1b[${open}m${inner.replaceAll(`\x1b[${close}m`, `\x1b[${close}m\x1b[${open}m`)}\x1b[${close}m`;

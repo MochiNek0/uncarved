@@ -1,10 +1,11 @@
 // $JADE_HOME 下的两份状态：plugins.json（用户停用的插件）和 state/faults.json（连续崩溃的记录，5.4）。
 
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { TrustRecord, TrustStore } from "uncarved";
+import { writeAtomic } from "./home-files.ts";
 
 /** 连续几次启动出故障后自动停用 */
 export const FAULT_LIMIT = 3;
@@ -36,13 +37,7 @@ async function readJson(file: string): Promise<unknown> {
   }
 }
 
-/** 先写临时文件再改名，写到一半退出不会留下坏文件 */
-async function writeJson(file: string, value: unknown): Promise<void> {
-  await mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await writeFile(tmp, JSON.stringify(value, null, 2) + "\n");
-  await rename(tmp, file);
-}
+const writeJson = (file: string, value: unknown) => writeAtomic(file, JSON.stringify(value, null, 2) + "\n");
 
 const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 
@@ -101,8 +96,21 @@ export function updateFaultsSync(home: string, change: (f: Faults) => void, fall
   faults.unattributed = faults.unattributed.slice(-UNATTRIBUTED_KEEP);
   mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, JSON.stringify(faults, null, 2) + "\n");
-  renameSync(tmp, file);
+  try {
+    writeFileSync(tmp, JSON.stringify(faults, null, 2) + "\n");
+    for (let attempt = 1; ; attempt++) {
+      try {
+        renameSync(tmp, file);
+        break;
+      } catch (e) {
+        // Windows 上别的进程正开着它：等一下再试（见 home-files.ts 的 writeAtomic）
+        if (attempt >= 5 || !["EPERM", "EACCES", "EBUSY"].includes((e as NodeJS.ErrnoException).code ?? "")) throw e;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * attempt);
+      }
+    }
+  } finally {
+    rmSync(tmp, { force: true });
+  }
 }
 
 /** 记一次故障；本次启动里同一个插件只记一次。达到上限时自动停用，返回 true */

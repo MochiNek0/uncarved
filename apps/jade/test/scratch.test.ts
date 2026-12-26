@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { readFile, rm } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { featureHost, msg, reply, results, textOf, use } from "./feature-host.ts";
@@ -29,6 +29,26 @@ describe("scratch", () => {
     } finally {
       await host.close();
       if (dir) await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("files the user sent from a phone or a browser ($JADE_HOME/uploads) are read without asking; the rest of $JADE_HOME is not", async () => {
+    const { host, state, home } = await featureHost();
+    try {
+      const file = path.join(home, "uploads", "2026-01-01-ab", "notes.txt");
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, "from the phone\n");
+      await writeFile(path.join(home, "other.txt"), "private\n");
+      const s = await host.sessions.open();
+      state.script.push({ content: [use("r", "read_file", { path: file })], stopReason: "tool_use" }, reply("done"));
+      await s.send(msg("read it"));
+      expect(textOf(results(state.requests[1]!)[0]!.content)).toContain("from the phone");
+      expect(state.selects).toEqual([]);
+      state.script.push({ content: [use("o", "read_file", { path: path.join(home, "other.txt") })], stopReason: "tool_use" }, reply("done"));
+      await s.send(msg("read the other one"));
+      expect(state.selects).toHaveLength(1);
+    } finally {
+      await host.close();
     }
   }, 30_000);
 

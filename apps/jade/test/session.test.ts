@@ -633,6 +633,20 @@ describe("sessions started side by side", () => {
     await host.close();
   });
 
+  test("a session id with a path in it is refused before anything is touched", async () => {
+    const { host, w } = await setup();
+    const file = path.join(w.home, "victim.json");
+    await writeFile(file, "{}");
+    // 够旧：当成会话锁时是过期的
+    await utimes(file, new Date(0), new Date(0));
+    for (const resume of ["../../victim.json", file, ".."]) {
+      await expect(host.sessions.start({ resume })).rejects.toThrow("invalid session id");
+      await expect(host.sessions.open({ resume })).rejects.toThrow("invalid session id");
+    }
+    expect(await Bun.file(file).text()).toBe("{}");
+    await host.close();
+  });
+
   test("a session that is already open cannot be started again", async () => {
     const { host } = await setup();
     const current = await host.sessions.open();
@@ -766,6 +780,10 @@ describe("switching frontends", () => {
     expect(r.state.held).toBeUndefined();
     expect(r.state.plugins.map((p) => p.id)).toContain("win");
     const types = (await second.sessions.history(id)).map((e) => e.type);
+    // from、to 都包括在内
+    expect((await second.sessions.history(id, 2, 3)).map((e) => e.seq)).toEqual([2, 3]);
+    expect((await second.sessions.history(id, 2, 2)).map((e) => e.type)).toEqual([types[1]!]);
+    expect(await second.sessions.history(id, 100_000, 100_000)).toEqual([]);
     expect(types.slice(-2)).toEqual(["plugins.changed", "input.received"]);
     await second.close();
   });
@@ -1336,6 +1354,19 @@ describe("session log retention", () => {
     expect(Date.now() - t0).toBeLessThan(10_000);
     expect(await ids(w.home)).toContain("old");
     expect(await Bun.file(path.join(w.home, "state", "sessions-pruned")).exists()).toBe(false);
+  });
+
+  test("a session another jade has open is not cleaned up, however old its log is", async () => {
+    const { w, host } = await setup(async (w) => {
+      await log(w.home, "elsewhere", ["session.started", "input.received", "session.detached"], 40);
+      await log(w.home, "old", ["session.started", "input.received", "session.detached"], 40);
+      await mkdir(path.join(w.home, "state", "locks"), { recursive: true });
+      await writeFile(path.join(w.home, "state", "locks", "elsewhere"), String(process.ppid));
+    });
+    await host.sessions.open();
+    await host.close();
+    expect(await ids(w.home)).toContain("elsewhere");
+    expect(await ids(w.home)).not.toContain("old");
   });
 
   test("keepSessionDays 0 keeps everything", async () => {

@@ -47,10 +47,11 @@ export default definePlugin({
         if (editing) return;
         editing = true;
         const command = editorCommand(ctx.config.editor);
-        const dir = await mkdtemp(path.join(os.tmpdir(), "jade-edit-"));
-        // .md：编辑器按 Markdown 高亮，消息多半就是 Markdown
-        const file = path.join(dir, "message.md");
+        let dir: string | undefined;
         try {
+          dir = await mkdtemp(path.join(os.tmpdir(), "jade-edit-"));
+          // .md：编辑器按 Markdown 高亮，消息多半就是 Markdown
+          const file = path.join(dir, "message.md");
           await writeFile(file, draft.text());
           const code = await ui.suspend(() => run(command, file));
           if (code !== 0) return ui.notify(`${command} exited with code ${code}; the input was left as it was`, "warning");
@@ -60,7 +61,7 @@ export default definePlugin({
           ui.notify(`could not edit the input with ${command}: ${e instanceof Error ? e.message : String(e)}`, "error");
         } finally {
           editing = false;
-          await rm(dir, { recursive: true, force: true }).catch(() => {});
+          if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
         }
       },
     };

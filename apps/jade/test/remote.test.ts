@@ -259,6 +259,40 @@ describe.skipIf(!PYTHON)("out-of-process plugins", () => {
     await until(() => !alive(pid));
   });
 
+  test("a plugin that hangs does not outlive the host, nor do the processes it started on Windows", async () => {
+    const w = await world();
+    const dir = await w.plugin("user", { id: "js/stuck", entry: undefined, runtime: { command: process.execPath, args: ["main.mjs"] } }, "");
+    // 只回复打开，之后不理 scope/close，stdin 关了也不退出
+    await writeFile(
+      path.join(dir, "main.mjs"),
+      `import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+writeFileSync("pids.txt", process.pid + " " + child.pid);
+setInterval(() => {}, 1000);
+let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  for (let i; (i = buf.indexOf("\\n")) >= 0; buf = buf.slice(i + 1)) {
+    const m = JSON.parse(buf.slice(0, i));
+    if (m.method === "initialize" || m.method === "scope/open") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: {} }) + "\\n");
+  }
+});
+`,
+    );
+    const host = await w.start();
+    expect(info(host, "js/stuck").state).toBe("active");
+    const [pid, grandchild] = readFileSync(path.join(dir, "pids.txt"), "utf8").split(" ").map(Number) as [number, number];
+    try {
+      await host.close();
+      // 关闭返回时已经结束：jade 接着就退出，之后没有谁再来结束它
+      expect(alive(pid)).toBe(false);
+      if (process.platform === "win32") await until(() => !alive(grandchild));
+    } finally {
+      for (const p of [pid, grandchild]) if (alive(p)) process.kill(p);
+    }
+  }, 20_000);
+
   test("its tool runs in a session and its gate takes part in approval", async () => {
     const { w } = await setup();
     const host = await w.start();

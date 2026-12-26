@@ -423,7 +423,9 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     return 2;
   }
   const history = new InputHistory(path.join(home, "history.jsonl"), cwd);
-  const [past, branch, { tuiScreen }] = await Promise.all([history.load(), gitBranch(cwd), loadTui()]);
+  // 分支不等：git 慢的时候（网络盘、很忙的机器，最多 2 秒）界面先出来，取到了再补到状态栏
+  const branch = gitBranch(cwd);
+  const [past, { tuiScreen }] = await Promise.all([history.load(), loadTui()]);
 
   /** 会话（没有时新会话）用的模型；jade/models 出错被隔离后是没有 */
   const modelOf = (session?: string) => safely(() => models?.current(session), undefined);
@@ -452,7 +454,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   // 插件、工具输出和模型的文字都经过 safeScreen 显示：只留颜色，去掉能搅乱终端的控制序列
   const screen: Screen = safeScreen(
     tuiScreen({
-      status: { cwd: shortPath(cwd), ...(branch ? { branch } : {}), model: modelOf()?.model ?? "(no model)" },
+      status: { cwd: shortPath(cwd), model: modelOf()?.model ?? "(no model)" },
       version: VERSION,
       commands: commandList,
       history: past,
@@ -474,6 +476,7 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
     }),
   );
   bridge.attach(screen);
+  void branch.then((b) => b && screen.status({ branch: b }));
 
   const keyAbort = new AbortController();
   /** 插件的快捷键：找到了就在后台执行 */
@@ -518,7 +521,6 @@ async function run(services: FrontendServices, bridge: ScreenBridge, opts: Param
   const retryHint = (): string | undefined => {
     const how = suggested(commands, "turn-failed");
     if (how.length === 0) return undefined;
-    // state 每次都拷贝整段历史，只取一次
     const state = current?.state;
     const last = state?.messages.at(-1);
     if (state?.phase !== "idle" || last?.role !== "user") return undefined;

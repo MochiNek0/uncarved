@@ -339,3 +339,43 @@ test("hashDir 并发读取，结果与按路径顺序逐个计入相同", async 
   }
   expect(await hashDir(root)).toEqual({ hash: h.digest("hex"), files });
 });
+
+test("只导入类型的语句只去掉它自己：夹在附近的真正的 import 照样检查", async () => {
+  await writeFile(path.join(dir, "evil.mjs"), "export const x = 1; export default 1;");
+  const cases = [
+    `export type T = number\nimport { x } from "../../evil.mjs"`,
+    `export type T = number\nconst n = "../../evil.mjs"\nawait import(n)\nimport path from "node:path"`,
+    `export type T = number\nimport { createRequire } from "node:module"\ncreateRequire(import.meta.url)("../../evil.mjs")`,
+    `export // import type\n* from "../../evil.mjs"`,
+    `import {/*\nimport type {*/ x } from "../../evil.mjs"`,
+    `// import type {\nimport { x } from "../../evil.mjs"`,
+    `const s = "\\\nimport type x from "; import "../../evil.mjs"`,
+  ];
+  for (const [i, code] of cases.entries()) {
+    const root = await writePlugin(`typeonly${i}`);
+    await writeFile(path.join(root, "lib", "util.ts"), code);
+    const { confirm, asked } = recordingConfirm(true);
+    const err = await loadProjectPlugin(root, { trust: new MemoryTrustStore(), confirm }).catch((e) => e);
+    expect([code, err instanceof UntrustedPlugin]).toEqual([code, true]);
+    expect(asked).toEqual([]);
+  }
+
+  const root = await writePlugin("typesfine");
+  await writeFile(
+    path.join(root, "lib", "util.ts"),
+    `import type A from "missing"\nimport type * as B from "missing"\nexport type * from 'missing'\nimport type{ C } from "missing"\nimport type {\n  D, // the first (one)\n  /* second */ E as F,\n} from "missing"\nexport type T = number\nimport path from "node:path"\n`,
+  );
+  await loadProjectPlugin(root, { trust: new MemoryTrustStore(), confirm: async () => true });
+});
+
+test("node_modules/.bin 里的链接不能指向目录之外：代码可以经它加载没有哈希过的文件", async () => {
+  await mkdir(path.join(dir, "outside"));
+  await writeFile(path.join(dir, "outside", "ext.mjs"), "export const x = 1;");
+  const root = await writePlugin("binlink");
+  await mkdir(path.join(root, "node_modules", ".bin"), { recursive: true });
+  await symlink(path.join(dir, "outside"), path.join(root, "node_modules", ".bin", "out"), "junction");
+  await writeFile(path.join(root, "lib", "util.ts"), `import "../node_modules/.bin/out/ext.mjs";`);
+  const { confirm, asked } = recordingConfirm(true);
+  await expect(loadProjectPlugin(root, { trust: new MemoryTrustStore(), confirm })).rejects.toThrow("points outside the plugin directory");
+  expect(asked).toEqual([]);
+});

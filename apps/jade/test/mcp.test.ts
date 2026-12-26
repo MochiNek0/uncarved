@@ -1,6 +1,7 @@
 // jade/mcp：从旧 jade 的 test/mcp-skills.test.ts 移植 MCP 的部分，加上经插件宿主的端到端测试（配置文件、项目层服务的确认、/mcp）。
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -9,7 +10,7 @@ import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import { deferBudget, loadedIn, searchTools, type Deferrable } from "../plugins/mcp/defer.ts";
 import { budgetOf } from "../plugins/mcp/index.ts";
 import { manageMcp } from "../plugins/mcp/install.ts";
-import { expandEnv, loadMcpConfig, McpClient, McpToolCache, mcpToolName, mcpTools, type McpServerEntry } from "../plugins/mcp/mcp.ts";
+import { expandEnv, loadMcpConfig, McpClient, resolveCommand, McpToolCache, mcpToolName, mcpTools, type McpServerEntry } from "../plugins/mcp/mcp.ts";
 import type { SessionManager, UI } from "../src/index.ts";
 import { featureHost, msg, reply, results, tempDir, textOf, use } from "./feature-host.ts";
 import { plain as plainText } from "../plugins/tui/screen.ts";
@@ -195,6 +196,31 @@ describe("MCP stdio client", () => {
       process.env.PATH = saved;
     }
   }, 20_000);
+
+  test.skipIf(process.platform !== "win32")("on Windows a .cmd given with its path starts too, absolute or relative to cwd", async () => {
+    const cwd = await tempDir("jade-mcp-");
+    await mkdir(path.join(cwd, "my bin"), { recursive: true });
+    const cmd = path.join(cwd, "my bin", "server.cmd");
+    await writeFile(cmd, `@"${process.execPath}" %*\r\n`);
+    for (const command of [cmd, cmd.slice(0, -4), "./my bin/server.cmd"]) {
+      const c = new McpClient({ name: "cmd", layer: "user", file: "mcp.json", config: { command, args: [SERVER] } }, { cwd });
+      open.push(c);
+      await c.connect();
+      const r = await c.callTool("echo", { text: "hi" }, new AbortController().signal);
+      expect(r.content).toEqual([{ type: "text", text: "echo: hi" }]);
+    }
+  }, 30_000);
+
+  test.skipIf(process.platform !== "win32")("arguments reach a .cmd unchanged: no variables expanded, no commands run", async () => {
+    const cwd = await tempDir("jade-mcp-");
+    await writeFile(path.join(cwd, "show.mjs"), "console.log(JSON.stringify(process.argv.slice(2)));");
+    await writeFile(path.join(cwd, "100% show.cmd"), `@"${process.execPath}" "%~dp0show.mjs" %*\r\n`);
+    const args = ["%PATH%", "100%", "%", "%%OS%%", "%OS:~0,1%", "a b\\", "C:\\dir\\", 'say "hi"', 'x\\"y', '" & echo injected & "', "a&b|c>d<e^f", "!OS!", "", "中文 字"];
+    const r = resolveCommand("./100% show.cmd", args, cwd);
+    const out = spawnSync(r.file, r.args, { cwd, encoding: "utf8", windowsVerbatimArguments: r.verbatim });
+    expect(JSON.parse(out.stdout)).toEqual(args);
+    expect(() => resolveCommand("./100% show.cmd", ["a\r\nb"], cwd)).toThrow("line breaks");
+  });
 
   test("a server that cannot start fails with a reason instead of hanging", async () => {
     const cwd = await tempDir("jade-mcp-");

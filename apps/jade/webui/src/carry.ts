@@ -7,10 +7,14 @@ export let carriedFolders: string[] = [];
 /** 这个 origin 已经把带来的文件夹并进 jade 那边了：启动页每次都带，并过之后用户删掉的不再回来 */
 export const FOLDERS_CARRIED = "jade.foldersCarried";
 
+/** 启动页会带的键（apps/desktop/src/main.tsx 的 CARRY）。别的（例如令牌 jade.token）一律不收 */
+const KEYS = new Set(["jade.prefs", "jade.updateCheck", "jade.updateCheck:prerelease", "jade.folders", "jade.lastFolder"]);
+
 const hash = location.hash;
 if (hash.startsWith("#carry=")) {
   let got: Record<string, unknown> = {};
-  try {
+  // 只有桌面版的窗口有启动页；浏览器里带着它的网址是别人给的链接，只从地址栏去掉
+  if ("__TAURI_INTERNALS__" in window) try {
     const parsed = JSON.parse(decodeURIComponent(hash.slice("#carry=".length))) as unknown;
     if (parsed && typeof parsed === "object") got = parsed as Record<string, unknown>;
   } catch {
@@ -18,7 +22,7 @@ if (hash.startsWith("#carry=")) {
   }
   // 每个键各管各的：一个坏了不耽误别的
   for (const [k, v] of Object.entries(got)) {
-    if (typeof v !== "string") continue;
+    if (typeof v !== "string" || !KEYS.has(k)) continue;
     try {
       if (k === "jade.folders") {
         const list = JSON.parse(v) as unknown;

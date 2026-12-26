@@ -7,12 +7,14 @@ import { createContext, createEffect, createMemo, createSignal, For, Index, type
 import type { App } from "../app.ts";
 import { intlLocale, locale, messages } from "../i18n.ts";
 import { runTime } from "../format.ts";
-import { newStreamed, onCodeAction, renderMarkdown, streamMarkdown } from "../markdown.ts";
+import { mathVersion, newStreamed, onCodeAction, renderMarkdown, streamMarkdown } from "../markdown.ts";
 import { fileExists, linkPath, type PanelHost } from "../panel.ts";
+import { visible } from "../prefs.ts";
 import type { CardBlock, Item } from "../protocol.ts";
 import { resolveText, slots } from "../slots.ts";
-import { answersOf, doing, type Segment, segments, summary, userMessages } from "../steps.ts";
+import { answersOf, doing, reuse, sameSegment, type Segment, segments, summary, userMessages } from "../steps.ts";
 import type { SessionState } from "../store.ts";
+import { splitFiles } from "../uploads.ts";
 import { Blocks, Files } from "./Blocks.tsx";
 import { I } from "./icons.tsx";
 import { Pulse } from "./Pulse.tsx";
@@ -112,6 +114,15 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
       lastTop = box.scrollTop;
     }
   };
+  // 新内容来了：到下一帧画之前滚一次。一帧里来几段也只量一次高度（量高度要把刚改的重新排版）
+  let frame = 0;
+  const follow = () => {
+    frame ||= requestAnimationFrame(() => {
+      frame = 0;
+      toBottom();
+    });
+  };
+  onCleanup(() => cancelAnimationFrame(frame));
   onMount(toBottom);
   // 下面换了更高的东西（ask_user 的问题代替了输入框、输入框长高）：看着最新的时候仍然贴着底
   onMount(() => {
@@ -119,9 +130,9 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
     ro.observe(box);
     onCleanup(() => ro.disconnect());
   });
-  // 新的项、流式输出、进度：在底部时跟着滚
+  // 新的项、流式输出开始和结束、进度：在底部时跟着滚；流式输出的文字画上去时由 StreamingMarkdown 叫
   // 看最后一项的 id 而不是项数：到了 MAX_ITEMS 之后来一项丢一项，项数不变
-  createEffect(on(() => [props.s.items.at(-1)?.id, props.s.delta?.text, Object.keys(props.s.progress).length, props.s.id], () => queueMicrotask(toBottom)));
+  createEffect(on(() => [props.s.items.at(-1)?.id, props.s.delta?.kind, Object.keys(props.s.progress).length, props.s.id], follow));
   createEffect(on(() => props.s.id, () => (stick = true)));
 
   const [opened, setOpened] = createSignal<Record<string, boolean>>({});
@@ -135,14 +146,17 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
   };
 
   // 段按 key 画（字符串）：组往后加步、项更新时组件留着，展开的状态不丢
-  const segs = createMemo(() => segments(props.s.items, !!props.s.busy));
+  // 没变的段用回上次的对象：一步的状态变了，只有它那一段重算
+  const segs = createMemo<Segment[]>((prev) => reuse(prev, segments(props.s.items, !!props.s.busy), (g) => g.key, sameSegment), []);
   const byKey = createMemo(() => new Map(segs().map((g) => [g.key, g])));
 
   // ---------- 右边的"我发过的"：一条一道横线，指上去展开成列表，点了滚回那条 ----------
-  const mine = createMemo(() => userMessages(props.s.items));
+  const mine = createMemo<{ id: string; text: string }[]>((prev) => reuse(prev, userMessages(props.s.items), (x) => x.id, (x, y) => x.text === y.text), []);
   /** 现在看到的是哪一条之后的内容：顶上往下 1/3 处之前最后一条 */
   const [at, setAt] = createSignal<string>();
   const track = () => {
+    // 只有一条时右边没有刻度，不用找
+    if (mine().length <= 1) return;
     const line = box.getBoundingClientRect().top + box.clientHeight / 3;
     let here: string | undefined;
     for (const el of box.querySelectorAll<HTMLElement>(".msg.user[data-id]")) {
@@ -172,10 +186,11 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
   // 文件链接先看文件在不在：在会话的工作区里、有这个文件的才是链接（加 ok），别的换回原来的字。
   // 新画出来的（流式输出、展开、往上翻）都看一遍；没有 Tauri 一侧（测试）时都当成有
   onMount(() => {
-    const check = () => {
+    const LINK = "a.file-link:not([data-checked])";
+    const check = (root: Element) => {
       const cwd = props.app.state.workspaces[props.s.ws]?.cwd;
       if (!cwd) return;
-      for (const a of box.querySelectorAll<HTMLElement>("a.file-link:not([data-checked])")) {
+      for (const a of [...(root.matches(LINK) ? [root as HTMLElement] : []), ...root.querySelectorAll<HTMLElement>(LINK)]) {
         a.dataset.checked = "";
         const rel = linkPath(cwd, a.dataset.path!);
         // 换回原来的字：完整的路径留在提示里（链接的字只是文件名时，看得出指的是哪个）
@@ -191,16 +206,19 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
         else void fileExists(props.files, cwd, rel).then((ok) => (ok ? a.classList.add("ok") : drop()));
       }
     };
-    const mo = new MutationObserver(check);
+    // 只看新加的：流式输出时每来一段都有改动，不能每次把整个对话找一遍
+    const mo = new MutationObserver((records) => {
+      for (const r of records) for (const n of r.addedNodes) if (n instanceof Element && n.isConnected) check(n);
+    });
     mo.observe(box, { childList: true, subtree: true });
-    check();
+    check(box);
     onCleanup(() => mo.disconnect());
   });
 
   // 这一轮跑了多久：在跑时每秒走一下
   const [now, setNow] = createSignal(Date.now());
   createEffect(() => {
-    if (!props.s.busy) return;
+    if (!props.s.busy || !visible()) return;
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     onCleanup(() => clearInterval(timer));
@@ -239,8 +257,8 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
             </For>
             <Show when={props.s.delta}>
               {(d) => (
-                <Show when={d().kind === "text"} fallback={<LiveThinking text={d().text} />}>
-                  <StreamingMarkdown class="msg assistant md streaming" text={d().text} />
+                <Show when={d().kind === "text"} fallback={<LiveThinking text={d().text} onUpdate={follow} />}>
+                  <StreamingMarkdown class="msg assistant md streaming" text={d().text} onUpdate={follow} />
                 </Show>
               )}
             </Show>
@@ -298,18 +316,51 @@ function Fold(props: { id: string; title: string; children: JSX.Element }) {
 
 /**
  * 正在流式输出的 markdown：已经结束的块渲染一次、留在页面里，每次只换掉最后两块（markdown.ts 的 streamMarkdown）。
- * 块直接放在这个元素下面，不包一层：样式里的 .md > :last-child 等要看得到它们
+ * 块直接放在这个元素下面，不包一层：样式里的 .md > :last-child 等要看得到它们。
+ *
+ * 没写完的长代码块一截一截地接（StreamStep 的 code）。别的大块（长表格、长列表）每次都要整块重新渲染：
+ * 画一次用了多久，就歇它的几倍再画下一次，短的照旧来一段画一段
  */
+const REST = 4;
+const REST_MAX_MS = 250;
+/** 这么快就画完的不用歇 */
+const QUICK_MS = 4;
 function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTMLDivElement) => void; onUpdate?: () => void; onScroll?: (e: Event) => void }) {
   let el!: HTMLDivElement;
   const st = newStreamed();
   /** 上次的最后两块：下次换掉 */
   let tail: ChildNode[] = [];
-  createEffect(() => {
+  /** 没写完的长代码块里还没定下来的那一截 */
+  let codeTail: ChildNode[] = [];
+  const addCode = (code: { append: string; tail: string }) => {
+    const box = el.lastElementChild?.querySelector("pre code");
+    // 每截自己成一块：往后加时前面的不重新排版
+    const piece = (html: string) => {
+      const span = document.createElement("span");
+      span.style.display = "block";
+      span.innerHTML = html;
+      box?.append(span);
+      return span;
+    };
+    if (code.append) piece(code.append);
+    codeTail = code.tail ? [piece(code.tail)] : [];
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  /** 这之前先不画 */
+  let next = 0;
+  const draw = () => {
+    timer = undefined;
+    const start = performance.now();
     const r = streamMarkdown(st, props.text);
     if (r.reset) {
       el.replaceChildren();
       tail = [];
+    }
+    // 接着写没写完的长代码块：别的都不动
+    if (r.code && !r.tail) {
+      for (const n of codeTail) n.remove();
+      addCode(r.code);
+      return drawn(start);
     }
     for (const n of tail) n.remove();
     if (r.append) el.insertAdjacentHTML("beforeend", r.append);
@@ -317,8 +368,23 @@ function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTML
     t.innerHTML = r.tail;
     tail = [...t.content.childNodes];
     el.append(t.content);
+    if (r.code) addCode(r.code);
+    drawn(start);
+  };
+  const drawn = (start: number) => {
     props.onUpdate?.();
-  });
+    const end = performance.now();
+    next = end - start < QUICK_MS ? 0 : end + Math.min(REST_MAX_MS, (end - start) * REST);
+  };
+  createEffect(
+    on([() => props.text, mathVersion], () => {
+      if (timer !== undefined) return;
+      const wait = next - performance.now();
+      if (wait <= 0) draw();
+      else timer = setTimeout(draw, wait);
+    }),
+  );
+  onCleanup(() => clearTimeout(timer));
   return (
     <div
       class={props.class}
@@ -332,7 +398,7 @@ function StreamingMarkdown(props: { class: string; text: string; ref?: (el: HTML
 }
 
 /** 正在流式输出的思考：一出来就有标题（文字闪着光），默认展开，只露最后几行；想完变成上面的 Fold（收起） */
-function LiveThinking(props: { text: string }) {
+function LiveThinking(props: { text: string; onUpdate: () => void }) {
   const [open, setOpen] = createSignal(true);
   let body: HTMLDivElement | undefined;
   // 想的时候往下贴：自己滚上去了就不再跟着，回到底部再跟
@@ -357,7 +423,10 @@ function LiveThinking(props: { text: string }) {
           }}
           // 只露最后几行：写进去之后滚到底；滚上去看之前的内容时不打断
           onScroll={onScroll}
-          onUpdate={() => body && follow && (body.scrollTop = body.scrollHeight)}
+          onUpdate={() => {
+            if (body && follow) body.scrollTop = body.scrollHeight;
+            props.onUpdate();
+          }}
         />
       </Show>
     </div>
@@ -454,9 +523,18 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
           <div class="msg user" data-id={i().id}>
             {/* 附件在上、文字气泡在下，都靠右，各自按内容宽：气泡不再被图片撑宽 */}
             <Show when={i().card}>{(card) => <Blocks app={props.app} blocks={card()} onMore={() => props.app.details(props.s.id, i().id)} full={() => props.s.details[i().id]?.card} />}</Show>
-            <Show when={i().text}>
-              <div class="bubble">{i().text}</div>
-            </Show>
+            <For each={splitFiles(i().text).files}>
+              {(f) => (
+                <div class="attached-file" title={f.path}>
+                  <I.file size={18} />
+                  <span class="attached-text">
+                    <span class="attached-name">{f.name}</span>
+                    <span class="attached-size">{f.size}</span>
+                  </span>
+                </div>
+              )}
+            </For>
+            <Show when={splitFiles(i().text).text}>{(t) => <div class="bubble">{t()}</div>}</Show>
             <MessageActions app={props.app} message={{ id: i().id, role: "user", text: i().text }} />
           </div>
         )}

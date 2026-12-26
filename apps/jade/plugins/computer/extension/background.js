@@ -6,7 +6,7 @@
 
 // 这份脚本的版本，和 manifest.json 的一样（测试核对）。不能只报 getManifest().version：文件换了以后重开浏览器，
 // Chrome 读的是新的 manifest，跑的却还是缓存着的旧脚本，报出来的版本是新的（2026-12-23 用户那里：manifest 0.7.0、脚本 0.5）
-const CODE = "0.9.1";
+const CODE = "0.9.3";
 const HOST = "127.0.0.1:47615/jade";
 let ws;
 /** 对方证明了自己是 jade 的连接：推事件用 */
@@ -136,7 +136,9 @@ async function connect() {
       ws = undefined;
       if (trusted) {
         showConnected(false);
-        void leave();
+        void inTurn(() => leave());
+        // 几个 jade 共用这条连接，断了多半是占着端口的那个退出、别的马上接上：先快快地试几次，不等 30 s 一次的 alarms
+        for (const ms of [300, 1000, 2500, 5000]) setTimeout(connect, ms);
       }
     }
   };
@@ -147,6 +149,17 @@ function showConnected(on, why) {
   chrome.action.setTitle({ title: on ? "Jade: connected" : `Jade: ${why || "jade is not running"}` }).catch(() => {});
 }
 
+/**
+ * 接上、换、放开标签页一个一个做：几个 jade 共用它，上一个的收尾（要等页面回音，最多 1 s）没做完时，
+ * 下一个已经接上的话会被这个收尾断开
+ */
+let turn = Promise.resolve();
+function inTurn(fn) {
+  const mine = turn.then(fn);
+  turn = mine.catch(() => {});
+  return mine;
+}
+
 async function handle(cmd, args) {
   // jade 换了扩展的文件：重新加载自己。Chrome 不会自己换（重开浏览器也还跑缓存着的旧脚本，2026-12-23 用户那里就是）
   if (cmd === "reload") {
@@ -154,8 +167,8 @@ async function handle(cmd, args) {
     return true;
   }
   if (cmd.startsWith("cdp") && !CAN_DRIVE) throw new Error("reload this extension in chrome://extensions to give it the debugger permission");
-  if (cmd === "cdp.open") return openJadeTab();
-  if (cmd === "cdp.follow") return followTab(args.tab);
+  if (cmd === "cdp.open") return inTurn(openJadeTab);
+  if (cmd === "cdp.follow") return inTurn(() => followTab(args.tab));
   if (cmd === "cdp") {
     // 只放行 jade 用到的命令（jade-browser.ts 的 CdpTab）：别的（例如读整个浏览器的 cookie）一律拒绝
     if (!CDP_ALLOWED.has(args.method)) throw new Error(`${args.method} is not allowed`);
@@ -165,12 +178,16 @@ async function handle(cmd, args) {
   }
   if (cmd === "cdp.mark") return mark(args.on === true);
   if (cmd === "cdp.close") {
-    await mark(false);
-    const tab = await jadeTab();
-    if (tab !== undefined) await chrome.debugger.detach({ tabId: tab }).catch(() => {});
-    // 一次 use_computer 做完、jade 退出时：断开以后"正在调试"的提示条才会消失。标签页留着，下一次接着用它，不越开越多
-    return true;
+    return inTurn(async () => {
+      await mark(false);
+      const tab = await jadeTab();
+      if (tab !== undefined) await chrome.debugger.detach({ tabId: tab }).catch(() => {});
+      // 一次 use_computer 做完、jade 退出时：断开以后"正在调试"的提示条才会消失。标签页留着，下一次接着用它，不越开越多
+      return true;
+    });
   }
+  // 正在用标签页的 jade 没收尾就没了，连接还在（别的 jade 占着端口）
+  if (cmd === "cdp.leave") return inTurn(leave);
   throw new Error(`unknown command ${cmd}`);
 }
 
@@ -257,8 +274,8 @@ async function leave() {
   const clear = chrome.debugger.sendCommand({ tabId: tab }, "Runtime.evaluate", { expression: "globalThis.__jadeOverlay && __jadeOverlay({ clear: true })" });
   // 页面卡着、开着对话框时没有回音
   await Promise.race([clear.catch(() => {}), new Promise((r) => setTimeout(r, 1000))]);
-  // 这期间又连上了一个 jade：标签页归它了
-  if (!trustedWs) await chrome.debugger.detach({ tabId: tab }).catch(() => {});
+  // 这期间又连上的 jade 要用标签页时排在后面（inTurn），会重新接上
+  await chrome.debugger.detach({ tabId: tab }).catch(() => {});
 }
 
 /** 从现在起用这个标签页 */

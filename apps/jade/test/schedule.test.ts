@@ -1,12 +1,12 @@
 // jade/schedule：cron 计算、跨进程认领、命令和工具，以及到点投到当前会话。
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { nextRun, parseCron } from "../plugins/schedule/cron.ts";
-import { createTask, editTask } from "../plugins/schedule/index.ts";
+import schedulePlugin, { createTask, editTask } from "../plugins/schedule/index.ts";
 import { claimDue, ScheduleStore, type Task } from "../plugins/schedule/store.ts";
 import { msg, resultText, say, scripted, turn, use } from "./scripted-host.ts";
 
@@ -25,6 +25,37 @@ async function until(cond: () => boolean | Promise<boolean>, ms = 3000) {
     await new Promise((r) => setTimeout(r, 20));
   }
 }
+
+test("a project plugin can look at scheduled tasks but not create or change them", async () => {
+  const { home, done } = await tempStore();
+  try {
+    let provided!: (caller: { layer: string }) => Record<string, (...a: unknown[]) => Promise<unknown>>;
+    void schedulePlugin.process!({ home, config: {}, service: () => undefined, provide: (_: string, f: typeof provided) => (provided = f) } as never);
+    const task = { prompt: "p", cron: "0 9 * * *", cwd: home };
+    const [project, user] = [provided({ layer: "project" }), provided({ layer: "user" })];
+    await expect(project.create!(task)).rejects.toThrow("project plugins cannot");
+    const t = (await user.create!(task)) as { id: string };
+    await expect(project.edit!(t.id, "delete")).rejects.toThrow("project plugins cannot");
+    expect(await project.list!()).toHaveLength(1);
+  } finally {
+    await done();
+  }
+});
+
+test("a stale lock left behind is taken over by one at a time, and no temporary files stay", async () => {
+  const { home, done } = await tempStore();
+  try {
+    const lock = path.join(home, "state", "schedules.lock");
+    mkdirSync(lock, { recursive: true });
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+    await Promise.all(Array.from({ length: 8 }, (_, i) => createTask(new ScheduleStore(home), { prompt: `p${i}`, cron: "0 9 * * *", cwd: home })));
+    expect(await new ScheduleStore(home).list()).toHaveLength(8);
+    expect(readdirSync(path.join(home, "state"))).toEqual(["schedules.json"]);
+  } finally {
+    await done();
+  }
+});
 
 describe("cron", () => {
   test("next run for common expressions", () => {

@@ -9,7 +9,9 @@ import path from "node:path";
 import { format, inspect, stripVTControlCharacters, type InspectOptions } from "node:util";
 import { fileURLToPath } from "node:url";
 import { definePlugin, type Frontend, type Jade, type PluginStatus, type UI } from "@uncarved/jade-api";
+import { Devices, parseRemoteOrigin } from "./devices.ts";
 import { readImage } from "./files.ts";
+import type { LanSetting } from "./lan.ts";
 import { startPreviewServer } from "./preview.ts";
 import { fetchRemoteImage, purgeRemoteImages } from "./remote-image.ts";
 import { type ClientPlugin, fileApi, startWebServer } from "./server.ts";
@@ -53,9 +55,17 @@ const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
  */
 export function webState(home: string) {
   const file = path.join(home, "state", "web.json");
+  /** 一时读不了（Windows 上被杀毒、备份软件占着）时抛错：当成空的话，接着写回去就把记着的全丢了 */
   const load = async (): Promise<Record<string, unknown>> => {
+    let text: string;
     try {
-      const data = JSON.parse(await readFile(file, "utf8")) as unknown;
+      text = await readFile(file, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
+      throw e;
+    }
+    try {
+      const data = JSON.parse(text) as unknown;
       return isRecord(data) ? data : {};
     } catch {
       return {};
@@ -82,15 +92,26 @@ export function webState(home: string) {
       const { folders } = await load();
       return Array.isArray(folders) ? folders.filter((f): f is string => typeof f === "string") : [];
     },
-    setFolders: (folders: string[]) =>
+    setFolders: (folders: string[], was?: string[]) =>
       update((data) => {
-        data.folders = folders;
+        const now = Array.isArray(data.folders) ? data.folders.filter((f): f is string => typeof f === "string") : [];
+        data.folders = was ? mergeFolders(now, was, folders) : folders;
       }),
     /** 记过的设置；从来没记过是 null（界面这时把自己 localStorage 里的交上来） */
     async prefs(): Promise<Record<string, unknown> | null> {
       const { prefs } = await load();
       return isRecord(prefs) ? prefs : null;
     },
+    /** 局域网直连的开关（lan.ts） */
+    async lan(): Promise<LanSetting> {
+      const { lan } = await load();
+      if (!isRecord(lan) || lan.on !== true || typeof lan.iface !== "string" || typeof lan.net !== "string") return { on: false };
+      return { on: true, iface: lan.iface, net: lan.net };
+    },
+    setLan: (lan: LanSetting) =>
+      update((data) => {
+        data.lan = lan;
+      }),
     /** 只改交上来的几项：别的窗口同时改了别的项，不被这一份旧的盖掉 */
     patchPrefs: (patch: Record<string, unknown>) =>
       update((data) => {
@@ -99,9 +120,28 @@ export function webState(home: string) {
   };
 }
 
+/**
+ * 几台设备都开着时，每一页手里的文件夹列表可能是旧的：只把这一页改了的（was → next）用到现在记着的上，
+ * 别的页面加的、去掉的留着
+ */
+export function mergeFolders(now: readonly string[], was: readonly string[], next: readonly string[]): string[] {
+  const kept = next.filter((f) => !was.includes(f) || now.includes(f));
+  return [...kept, ...now.filter((f) => !was.includes(f) && !next.includes(f))];
+}
+
 /** 起 jade --desktop 用的参数：原进程是 --safe 起的（安全模式）时，子进程也带 --safe，不加载用户层、项目层插件 */
 export function childJadeArgs(entry: string, safe: boolean, execArgv: readonly string[] = process.execArgv): string[] {
   return [...execArgv, entry, ...(safe ? ["--safe"] : [])];
+}
+
+/**
+ * 工作区的 jade（jade --desktop）的 node 参数：一个工作区一个进程，新生代的半区最多 2 MB（默认 16 MB），干活时少占几十 MB。
+ * V8 启动后再设不起作用，只能在这里给。Bun 没有这个参数；用户自己给过的（参数、NODE_OPTIONS）不改
+ */
+export function workspaceNodeArgs(execArgv: readonly string[] = process.execArgv, env: NodeJS.ProcessEnv = process.env, bun = process.versions.bun !== undefined): string[] {
+  if (bun) return [];
+  const given = [...execArgv, env.NODE_OPTIONS ?? ""].join(" ").replaceAll("_", "-");
+  return given.includes("--max-semi-space-size") ? [] : ["--max-semi-space-size=2"];
 }
 
 function openBrowser(url: string): void {
@@ -189,6 +229,8 @@ export default definePlugin({
           }));
         const remoteImageCacheDir = path.join(ctx.home, "cache", "remote-images");
         void purgeRemoteImages(remoteImageCacheDir).catch(() => {});
+        const remote = parseRemoteOrigin(ctx.config.remoteOrigin);
+        if (remote && "error" in remote) process.stderr.write(`jade: remote access is off: ${remote.error}\n`);
         const preview = await startPreviewServer();
         try {
           const server = await startWebServer({
@@ -196,10 +238,18 @@ export default definePlugin({
             port,
             shell,
             previewPort: preview.port,
+            uploads: path.join(ctx.home, "uploads"),
             pageTheme: async () => (await state.prefs())?.theme,
             ...(folder ? { prewarm: folder } : {}),
             plugins,
-            jade: { command: process.execPath, args: childJadeArgs(entry, safe === true) },
+            remote: {
+              devices: new Devices(ctx.home),
+              ...(remote && "origin" in remote ? { origin: remote.origin } : {}),
+              terminal: ctx.config.remoteTerminal !== false,
+              lan: { load: () => state.lan(), save: (v) => state.setLan(v) },
+            },
+            ...(remote && "error" in remote ? { remoteProblem: remote.error } : {}),
+            jade: { command: process.execPath, args: [...workspaceNodeArgs(), ...childJadeArgs(entry, safe === true)] },
             api: {
               ...fileApi,
               shells: () => listShells(),
@@ -215,7 +265,8 @@ export default definePlugin({
               folders: () => state.folders(),
               setFolders: async (p) => {
                 if (!Array.isArray(p.folders) || !p.folders.every((f) => typeof f === "string")) throw new Error("folders must be a list of paths");
-                await state.setFolders(p.folders);
+                const was = Array.isArray(p.was) && p.was.every((f) => typeof f === "string") ? p.was : undefined;
+                await state.setFolders(p.folders, was);
               },
               prefs: () => state.prefs(),
               setPrefs: async (p) => {
@@ -230,6 +281,7 @@ export default definePlugin({
             },
           });
 
+          if (remote && "origin" in remote && !server.remote) process.stderr.write(`jade: remote access is off: port ${port} is in use, so ${remote.origin} does not lead to this jade\n`);
           if (process.stdout.isTTY) outWrite(`Jade is at ${server.url}\nPress Ctrl+C to stop.\n`);
           // previewPort：桌面版的导航守卫只放行这两个端口（HTML 预览的 iframe 在 macOS、Linux 上也过它）
           else outWrite(`${JSON.stringify({ url: server.url, previewPort: preview.port })}\n`);

@@ -594,3 +594,27 @@ test("流里没有 usage、没有 model 的兼容服务：不崩溃，模型记�
   );
   expect(other.model).toBe("claude-y");
 });
+
+test("自己的 tool_use 块参数不是对象时也包成对象", async () => {
+  const { client, calls } = fakeClient({ model: "m", content: [], stop_reason: "end_turn", usage: { input_tokens: 0, output_tokens: 0 } });
+  const origin = { by: "model" as const, provider: PROVIDER_ID, model: "m" };
+  const block = (id: string, input: unknown) => ({ kind: "tool_use" as const, id, name: "f", input, origin, trust: "trusted" as const, ext: { [PROVIDER_ID]: { type: "tool_use", id, name: "f", input } } });
+  await anthropicProvider({ client }).complete(
+    { system: [], tools: [], messages: [{ role: "assistant", content: [block("a", [1]), block("b", null), block("c", { x: 1 })] }] },
+    { signal: new AbortController().signal },
+  );
+  expect((calls[0]!.messages as Array<{ content: Array<{ input: unknown }> }>)[0]!.content.map((b) => b.input)).toEqual([{ raw_arguments: [1] }, {}, { x: 1 }]);
+});
+
+test("tool_use 的 id 缺失或重复时换成唯一的，回传的原始块也一起换；usage 里没有输入时不报成 0", async () => {
+  const use = (id?: string) => ({ type: "tool_use", id, name: "f", input: {} });
+  const { client } = fakeClient({ model: "m", content: [use("a"), use("a"), use(undefined), use("")], stop_reason: "tool_use", usage: { output_tokens: 5 } });
+  const res = await anthropicProvider({ client }).complete({ system: [], tools: [], messages: [] }, { signal: new AbortController().signal });
+  const ids = res.content.map((b) => (b.kind === "tool_use" ? b.id : ""));
+  expect(ids[0]).toBe("a");
+  expect(ids.every(Boolean)).toBe(true);
+  expect(new Set(ids).size).toBe(4);
+  expect(res.content.map((b) => (b.ext![PROVIDER_ID] as { id: string }).id)).toEqual(ids);
+  expect(res.usage).toMatchObject({ outputTokens: 5 });
+  expect(res.usage!.inputTokens).toBeUndefined();
+});

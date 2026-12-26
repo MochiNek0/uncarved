@@ -11,6 +11,23 @@ function clipOf(el: HTMLElement): DOMRect {
   return new DOMRect(0, 0, window.innerWidth, window.innerHeight);
 }
 
+/** 离窗口的边至少这么远 */
+const EDGE = 8;
+const watched = new WeakSet<Element>();
+
+/** 弹出的面板伸到窗口外面时横着挪回来；内容后来变宽了（列表取到了）再挪一次。插件自己画的 .menu-pop 由 Shell 叫 */
+export function keepInView(pop: HTMLElement): void {
+  pop.style.translate = "";
+  const r = pop.getBoundingClientRect();
+  const right = Math.min(0, window.innerWidth - EDGE - r.right);
+  const dx = Math.max(right, EDGE - r.left);
+  if (dx) pop.style.translate = `${dx}px 0`;
+  if (watched.has(pop)) return;
+  watched.add(pop);
+  const ro = new ResizeObserver(() => (pop.isConnected ? keepInView(pop) : ro.disconnect()));
+  ro.observe(pop);
+}
+
 export function Menu(props: {
   button: JSX.Element;
   title?: string;
@@ -43,6 +60,7 @@ export function Menu(props: {
       const r = pop.getBoundingClientRect();
       const clip = clipOf(box);
       if (r.right > clip.right - 4 || r.left < clip.left + 4) setFlip(true);
+      keepInView(pop);
       setPlaced(true);
     });
   });
@@ -56,11 +74,15 @@ export function Menu(props: {
       if (!props.onEscape?.()) close();
     }
   };
-  document.addEventListener("mousedown", outside);
-  document.addEventListener("keydown", esc, true);
-  onCleanup(() => {
-    document.removeEventListener("mousedown", outside);
-    document.removeEventListener("keydown", esc, true);
+  // 开着时才听（触屏上侧栏每一行都有一个菜单）。pointerdown：iOS 上点在不能点的地方没有 mousedown
+  createEffect(() => {
+    if (!open()) return;
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", esc, true);
+    onCleanup(() => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", esc, true);
+    });
   });
   return (
     <div class={`menu ${props.class ?? ""}`} ref={box}>

@@ -489,7 +489,7 @@ export class McpClient {
 // ---------- 传输：stdio ----------
 
 function stdioTransport(c: McpServerConfig, cwd: string, stderr: string[]): Transport {
-  const { file, args, verbatim } = resolveCommand(c.command!, c.args ?? []);
+  const { file, args, verbatim } = resolveCommand(c.command!, c.args ?? [], c.cwd ?? cwd);
   const child = spawn(file, args, {
     cwd: c.cwd ?? cwd,
     env: mergeEnv(c.env),
@@ -547,15 +547,16 @@ function stdioTransport(c: McpServerConfig, cwd: string, stderr: string[]): Tran
 
 /**
  * Windows 上 npx、npm 这类命令是 .cmd 脚本，不经过 shell 无法启动：找到它时改用 cmd.exe /c 启动。
- * MCP 的配置里大多写的是 "command": "npx"
+ * MCP 的配置里大多写的是 "command": "npx"；写了路径的（C:\…\npx.cmd、./server.cmd）按 cwd 解析，不查 PATH
  */
-function resolveCommand(command: string, args: string[]): { file: string; args: string[]; verbatim: boolean } {
-  if (process.platform !== "win32" || /[\\/]/.test(command) || /\.(exe|com)$/i.test(command)) return { file: command, args, verbatim: false };
+export function resolveCommand(command: string, args: string[], cwd: string): { file: string; args: string[]; verbatim: boolean } {
+  if (process.platform !== "win32" || /\.(exe|com)$/i.test(command)) return { file: command, args, verbatim: false };
   const exts = /\.(cmd|bat)$/i.test(command) ? [""] : (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";");
-  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+  const dirs = /[\\/]/.test(command) ? [cwd] : (process.env.PATH ?? "").split(path.delimiter);
+  for (const dir of dirs) {
     if (!dir) continue;
     for (const ext of exts) {
-      const full = path.join(dir, command + ext.toLowerCase());
+      const full = path.resolve(dir, command + ext.toLowerCase());
       let isFile = false;
       try {
         isFile = statSync(full).isFile();
@@ -566,17 +567,23 @@ function resolveCommand(command: string, args: string[]): { file: string; args: 
       if (/\.(exe|com)$/i.test(full)) return { file: full, args, verbatim: false };
       if (/\.(cmd|bat)$/i.test(full)) {
         const line = [full, ...args].map(cmdQuote).join(" ");
-        return { file: process.env.ComSpec ?? "cmd.exe", args: ["/d", "/s", "/c", `"${line}"`], verbatim: true };
+        return { file: process.env.ComSpec ?? "cmd.exe", args: ["/e:on", "/v:off", "/d", "/s", "/c", `"${line}"`], verbatim: true };
       }
     }
   }
   return { file: command, args, verbatim: false };
 }
 
-/** cmd.exe 的引号规则：含空格或特殊字符的参数用双引号括起来，里面的双引号写两次 */
+/**
+ * cmd.exe 的引号规则：含空格或特殊字符的参数用双引号括起来，里面的双引号写两次；
+ * 引号前面（包括结尾的引号）的反斜杠也写两次，否则收到参数的程序把它当成引号的转义。
+ * 引号里的 %VAR% 照样展开，又没有转义的写法：每个 % 后面跟一个展开成空的 %cd:~,%（Rust 标准库也这样做），要 /e:on。
+ * 换行会截断命令，没有办法表示，拒绝
+ */
 function cmdQuote(arg: string): string {
+  if (/[\r\n\0]/.test(arg)) throw new McpError("arguments of a .cmd or .bat command cannot contain line breaks");
   if (arg && !/[\s"&|<>^%!(),;=]/.test(arg)) return arg;
-  return `"${arg.replace(/"/g, '""')}"`;
+  return `"${arg.replace(/(\\*)("|$)/g, (_, b: string, q: string) => b + b + (q && '""')).replaceAll("%", "%%cd:~,%")}"`;
 }
 
 function mergeEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {

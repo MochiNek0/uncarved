@@ -272,7 +272,8 @@ export function checks(opts: ChecksOptions): Checks {
   function commandFor(check: Check, files: string[]): string {
     const rel = files.map((f) => slash(path.relative(check.cwd, f)) || ".");
     const dirs = [...new Set(rel.map((f) => `./${path.posix.dirname(f)}`.replace(/\/\.$/, "")))];
-    return check.command.replaceAll("{files}", rel.map(quote).join(" ")).replaceAll("{dirs}", dirs.map(quote).join(" "));
+    // 一遍换完、用函数给出内容：文件名里的 {dirs}、$& 不能再被替换，不然引号会断开，文件名就成了命令
+    return check.command.replace(/\{(files|dirs)\}/g, (_, what) => (what === "files" ? rel : dirs).map(quote).join(" "));
   }
 
   const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}\n…` : s);

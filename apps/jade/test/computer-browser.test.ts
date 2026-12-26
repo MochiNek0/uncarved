@@ -1,14 +1,14 @@
 // jade/computer 的浏览器这一层（browser.ts、extension/）：WebSocket 服务、frame 拼位置、两份列表合并、包了一层的驱动，
 // 以及 dom.js 本身（在无头 Chrome 里打开一个本地页面直接执行，不经过扩展；没装 Chrome 时跳过）。
 
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { compose, EXTENSION_ID, frame, loadMore, startBridge, toScreen, type FrameResult, type Snapshot } from "../plugins/computer/browser.ts";
+import { compose, EXTENSION_ID, frame, joinBridge, loadMore, startBridge, toScreen, type FrameResult, type Snapshot } from "../plugins/computer/browser.ts";
 import type { Driver, Element } from "../plugins/computer/driver.ts";
 
 const EXT = path.join(import.meta.dir, "../plugins/computer/extension");
@@ -22,6 +22,43 @@ describe("extension", () => {
 
   test("background.js connects to the bridge's port", () => {
     expect(readFileSync(path.join(EXT, "background.js"), "utf8")).toContain('"127.0.0.1:47615/jade"');
+  });
+
+  test("a jade that opens the tab while the last one's leftovers are being cleared keeps the debugger", async () => {
+    const calls: string[] = [];
+    let attached = false;
+    const session: Record<string, unknown> = { jadeTabs: [7] };
+    const event = { addListener() {} };
+    const chrome = {
+      debugger: {
+        onEvent: event,
+        onDetach: event,
+        attach: async () => {
+          if (attached) throw new Error("Another debugger is already attached");
+          attached = true;
+          calls.push("attach");
+        },
+        detach: async () => {
+          attached = false;
+          calls.push("detach");
+        },
+        // 页面过一会儿才有回音
+        sendCommand: () => new Promise((r) => setTimeout(r, 50)),
+      },
+      storage: { session: { get: async (k: string) => ({ [k]: session[k] }), set: async (v: object) => void Object.assign(session, v), remove: async () => {} } },
+      tabs: { get: async (id: number) => ({ id }), onCreated: event, onRemoved: event, onActivated: event },
+      windows: { onFocusChanged: event },
+      alarms: { create() {}, onAlarm: event },
+      runtime: { onStartup: event, onInstalled: event },
+      action: { setTitle: async () => {} },
+    };
+    const source = readFileSync(path.join(EXT, "background.js"), "utf8");
+    const handle = new Function("chrome", "fetch", `${source}\nreturn handle;`)(chrome, async () => Promise.reject(new Error("off"))) as (cmd: string, args: object) => Promise<unknown>;
+    await handle("cdp.open", {});
+    const [, opened] = await Promise.all([handle("cdp.leave", {}), handle("cdp.open", {})]);
+    expect(opened).toEqual({ tab: 7, fresh: true });
+    expect(attached).toBe(true);
+    expect(calls).toEqual(["attach", "detach", "attach"]);
   });
 });
 
@@ -162,6 +199,27 @@ describe("bridge", () => {
     }
   });
 
+  test("a proof that is not ASCII is refused, and jade goes on", async () => {
+    const p = await port();
+    const bridge = startBridge({ port: p, key: KEY, allow: () => true });
+    try {
+      await bridge.ready();
+      await new Promise<void>((done, fail) => {
+        const s = connect(p, "127.0.0.1", () => s.write("GET /peer HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: jade\r\nConnection: Upgrade\r\n\r\n"));
+        s.once("data", () => s.write(`${JSON.stringify({ proof: "中".repeat(64), nonce: "0".repeat(32) })}\n`));
+        s.once("close", () => done());
+        s.once("error", fail);
+        setTimeout(() => fail(new Error("not closed")), 3000);
+      });
+      expect(bridge.error()).toBeUndefined();
+      const ext = await fakeExtension(p);
+      expect(ext.state).toBe("open");
+      ext.kill();
+    } finally {
+      bridge.close();
+    }
+  });
+
   test("a second bridge on the same port says the port is taken", async () => {
     const p = await port();
     const a = startBridge({ port: p, key: KEY, allow: () => true });
@@ -174,6 +232,63 @@ describe("bridge", () => {
       a.close();
       b.close();
     }
+  });
+
+  test("jades share the extension: the later one works through the first, and takes over when it goes", async () => {
+    const p = await port();
+    const opts = { port: p, key: KEY, allow: () => true };
+    const a = joinBridge(opts);
+    await a.ready();
+    const b = joinBridge(opts);
+    await b.ready();
+    expect([a.error(), b.error()]).toEqual([undefined, undefined]);
+    let ext = await fakeExtension(p);
+    try {
+      await until(() => a.conns().length === 1 && b.conns().length === 1);
+      const c = b.conns()[0]!;
+      expect(c.hello).toEqual(a.conns()[0]!.hello!);
+      expect(await c.request("tab", { a: 1 }, AbortSignal.timeout(3000))).toEqual({ cmd: "tab", args: { a: 1 } });
+      expect(await c.request<string>("big", {}, AbortSignal.timeout(3000))).toHaveLength(70_000);
+      expect(await failure(c.request("fail", {}, AbortSignal.timeout(3000)))).toBe("nope");
+      // b 在用标签页：a 晚到的收尾不发给扩展，b 自己的发
+      await c.request("cdp.open", {}, AbortSignal.timeout(3000));
+      expect(await a.conns()[0]!.request<unknown>("cdp.close", {}, AbortSignal.timeout(3000))).toBe(true);
+      expect(await c.request("cdp.close", {}, AbortSignal.timeout(3000))).toEqual({ cmd: "cdp.close", args: {} });
+      // a 退出：b 占到端口，扩展连回来
+      a.close();
+      await until(() => b.conns().length === 0);
+      expect(await failure(c.request("tab", {}, AbortSignal.timeout(3000)))).toContain("disconnected");
+      ext.kill();
+      await b.ready();
+      expect(b.error()).toBeUndefined();
+      ext = await fakeExtension(p);
+      expect(ext.state).toBe("open");
+      await until(() => b.conns().length === 1);
+    } finally {
+      ext.kill();
+      a.close();
+      b.close();
+    }
+  });
+
+  test("a jade with another key, or a port held by another program, is reported once ready", async () => {
+    const p = await port();
+    const a = joinBridge({ port: p, key: KEY });
+    await a.ready();
+    const b = joinBridge({ port: p, key: "cd".repeat(32) });
+    await b.ready();
+    expect(b.error()).toContain("in use");
+    expect(b.conns()).toHaveLength(0);
+    a.close();
+    b.close();
+    const q = await port();
+    const other = createServer((s) => void (s.on("error", () => {}), s.end("HTTP/1.1 403 Forbidden\r\n\r\n")));
+    await new Promise<void>((r) => other.listen(q, "127.0.0.1", r));
+    const c = joinBridge({ port: q, key: KEY });
+    await c.ready();
+    expect(c.error()).toContain("in use");
+    c.close();
+    other.close();
   });
 
   test("frames use the short, 16-bit and 64-bit lengths", () => {

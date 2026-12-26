@@ -105,7 +105,7 @@ export class DesktopUI {
 
   /** 后台任务的完整输出；没有这个任务时 undefined */
   jobOutput(job: number): string | undefined {
-    return this.#jobs.get(job)?.output;
+    return this.#jobs.get(job)?.output.slice(-MAX_JOB_OUTPUT);
   }
 
   /** 停掉一个后台任务：有这个任务、而且能停时返回 true */
@@ -335,7 +335,9 @@ export class DesktopUI {
     return {
       append: (text) => {
         if (!this.#jobs.has(id)) return;
-        entry.output = (entry.output + plain(clean(text))).slice(-MAX_JOB_OUTPUT);
+        entry.output += plain(clean(text));
+        // 攒到两倍才截一次：每来一块都截的话，满了以后每块都要复制 100 KB
+        if (entry.output.length > 2 * MAX_JOB_OUTPUT) entry.output = entry.output.slice(-MAX_JOB_OUTPUT);
         entry.timer ??= setTimeout(() => send("job/update"), JOB_FLUSH_MS);
       },
       status: (text, done) => {

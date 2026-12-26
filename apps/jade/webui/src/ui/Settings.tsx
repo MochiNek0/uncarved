@@ -6,12 +6,13 @@
 import { createEffect, For, type JSX, onCleanup, Show } from "solid-js";
 import type { App } from "../app.ts";
 import { intlLocale, locale, messages } from "../i18n.ts";
-import { type FontSize, type Language, prefs, type Theme } from "../prefs.ts";
+import { type FontSize, type Language, narrow, prefs, type Theme } from "../prefs.ts";
 import { resolveText, slots } from "../slots.ts";
 import type { SettingsPage } from "../store.ts";
 import type { DesktopUpdateController } from "../desktop-updates.ts";
 import type { Release } from "../updates.ts";
 import { I } from "./icons.tsx";
+import { type RemoteHost, RemotePage, remoteTitle } from "./Remote.tsx";
 import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
 
 const m = messages(
@@ -115,6 +116,7 @@ const HOST_PAGES: { key: SettingsPage; label: () => string; icon: () => JSX.Elem
   { key: "general", label: () => m().general, icon: () => <I.settings /> },
   { key: "about", label: () => m().about, icon: () => <I.info /> },
 ];
+const REMOTE_PAGE: (typeof HOST_PAGES)[number] = { key: "remote", label: remoteTitle, icon: () => <I.remote /> };
 
 const THEMES: { key: Theme; label: () => string; icon: () => JSX.Element }[] = [
   { key: "system", label: () => m().system, icon: () => <I.system /> },
@@ -235,7 +237,7 @@ function DesktopVersion(props: { updates: DesktopUpdateController }) {
   );
 }
 
-export function Settings(props: { app: App; updates?: DesktopUpdateController | undefined; canConceal?: boolean }) {
+export function Settings(props: { app: App; updates?: DesktopUpdateController | undefined; canConceal?: boolean; remote?: RemoteHost | undefined }) {
   const st = props.app.state;
   const page = () => st.settings ?? "general";
   const setPage = (p: SettingsPage) => props.app.openSettings(p);
@@ -245,7 +247,7 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
   const customPage = () => pluginPages().find((p) => p.id === activePage());
   // 模型、插件、权限模式或插件覆写的通用页要问 jade：停了的再起来（失败的不自动重试，页上有原因）
   createEffect(() => {
-    if ((page() !== "general" || customPage()) && w()?.process === "stopped") props.app.retry(ws()!);
+    if ((!(page() === "general" || page() === "remote") || customPage()) && w()?.process === "stopped") props.app.retry(ws()!);
   });
   /** jade 起好了才显示的部分；在起时转圈，失败时说原因 */
   const Ready = (p: { children: JSX.Element }) => (
@@ -284,12 +286,12 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
 
   const pluginPages = () => slots.pages("settings");
   const extraPages = () => {
-    const builtIn = new Set<string>(HOST_PAGES.map((p) => p.key));
+    const builtIn = new Set<string>([...HOST_PAGES, REMOTE_PAGE].map((p) => p.key));
     return pluginPages().filter((p) => !builtIn.has(p.id));
   };
   const activePage = () => {
     const p = page();
-    if (p === "general" || p === "about" || pluginPages().some((x) => x.id === p)) return p;
+    if (p === "general" || p === "about" || (p === "remote" && props.remote) || pluginPages().some((x) => x.id === p)) return p;
     return "general";
   };
   const allLanguages = () => {
@@ -319,20 +321,31 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
     );
   };
 
+  let tabs!: HTMLDivElement;
+  // 手机上页名排成一行，放不下时横着滑：选中的总看得到
+  createEffect(() => {
+    activePage();
+    if (narrow()) queueMicrotask(() => tabs.querySelector(".on")?.scrollIntoView({ inline: "center", block: "nearest" }));
+  });
+
   return (
-    <div class="overlay" onMouseDown={(e) => e.target === e.currentTarget && close()}>
+    // on: 直接听在这个元素上，iOS 才当它能点；Solid 的 onMouseDown 听在 document 上，那里收不到
+    <div class="overlay" on:mousedown={(e: MouseEvent) => e.target === e.currentTarget && close()}>
       <div class="settings" role="dialog" aria-label={m().settings}>
         <nav class="settings-nav">
           <div class="settings-title">{m().settings}</div>
-          {navHost(HOST_PAGES[0]!)}
-          <For each={extraPages()}>
-            {(p) => (
-              <button class={`nav-item ${activePage() === p.id ? "on" : ""}`} onClick={() => setPage(p.id)}>
-                <SlotIcon name={p.icon} /> <span>{resolveText(p.title, locale())}</span>
-              </button>
-            )}
-          </For>
-          {navHost(HOST_PAGES[1]!)}
+          <div class="settings-tabs" ref={tabs}>
+            {navHost(HOST_PAGES[0]!)}
+            <For each={extraPages()}>
+              {(p) => (
+                <button class={`nav-item ${activePage() === p.id ? "on" : ""}`} onClick={() => setPage(p.id)}>
+                  <SlotIcon name={p.icon} /> <span>{resolveText(p.title, locale())}</span>
+                </button>
+              )}
+            </For>
+            <Show when={props.remote}>{navHost(REMOTE_PAGE)}</Show>
+            {navHost(HOST_PAGES[1]!)}
+          </div>
         </nav>
         <div class="settings-page">
           <button class="icon-button settings-close" title={m().close} onClick={close}>
@@ -382,16 +395,19 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
                     </For>
                   </div>
                 </Row>
-                <Row
-                  title={m().showSidebar}
-                  hint={
-                    <>
-                      <kbd>Ctrl</kbd>+<kbd>B</kbd> {m().sidebarKeys}
-                    </>
-                  }
-                >
-                  <Toggle checked={!prefs.sidebarCollapsed()} label={m().showSidebar} onChange={(v) => prefs.setSidebarCollapsed(!v)} />
-                </Row>
+                {/* 窄窗口里侧栏是抽屉，不看这个设置 */}
+                <Show when={!narrow()}>
+                  <Row
+                    title={m().showSidebar}
+                    hint={
+                      <>
+                        <kbd>Ctrl</kbd>+<kbd>B</kbd> {m().sidebarKeys}
+                      </>
+                    }
+                  >
+                    <Toggle checked={!prefs.sidebarCollapsed()} label={m().showSidebar} onChange={(v) => prefs.setSidebarCollapsed(!v)} />
+                  </Row>
+                </Show>
                 <Show when={props.canConceal}>
                   <Row title={m().hideCapture} hint={m().hideCaptureHint}>
                     <Toggle checked={prefs.hideFromCapture()} label={m().hideCapture} onChange={(v) => prefs.setHideFromCapture(v)} />
@@ -400,6 +416,7 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
               </div>
             </section>
           </Show>
+          <Show when={activePage() === "remote" && props.remote}>{(r) => <RemotePage host={r()} toast={(t) => props.app.toast(t)} />}</Show>
           <Show when={activePage() === "about"}>
             <h2>{m().about}</h2>
             <section class="set-section">

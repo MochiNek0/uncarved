@@ -191,7 +191,12 @@ function opener(words: string[]): boolean {
   return first !== undefined && opensForViewing(first.replace(/^\/(usr\/)?bin\/(?=[^/]+$)/, ""), args) !== undefined;
 }
 
-const positional = (args: string[]) => args.filter((a) => !a.startsWith("-"));
+/** 位置参数。"-"（标准输入）也是一个，"--" 之后的全是：漏数了会把 uniq - 输出文件 当成只读 */
+const positional = (args: string[]) => {
+  const end = args.indexOf("--");
+  const options = end < 0 ? args : args.slice(0, end);
+  return [...options.filter((a) => a === "-" || !a.startsWith("-")), ...(end < 0 ? [] : args.slice(end + 1))];
+};
 const onlyFlags = (args: string[], allowed: string[]) => args.every((a) => allowed.includes(a));
 
 function gitKind(args: string[]): CommandKind | undefined {
@@ -652,7 +657,8 @@ export function policy(opts: PolicyOptions): Policy {
   const pathOutside = (base: string, p: string, glob: boolean) =>
     p.startsWith("~") || !inside(path.resolve(base, nativePath(p))) || (glob && mayMatchParent(p));
   /**
-   * 命令参数里有指向工作目录之外的路径。选项也要看：--opt=path 的值，以及粘在短选项后面的值（-f/etc/x）
+   * 命令参数里有指向工作目录之外的路径。选项也要看：--opt=path 的值，以及粘在短选项后面的值（-f/etc/x）。
+   * 短选项可以连写（-if/etc/x），哪个带值认不准，所以每个位置之后的都当成值看：只会多问
    */
   const argsOutside = (base: string, words: Word[], readable?: (base: string, v: string, glob: boolean) => boolean, from = 1) => {
     const skip = notPaths(words.map((w) => w.value));
@@ -661,7 +667,7 @@ export function policy(opts: PolicyOptions): Policy {
       const v = w.value;
       const candidates = !v.startsWith("-")
         ? [v]
-        : [v.includes("=") ? v.slice(v.indexOf("=") + 1) : "", !v.startsWith("--") && v.length > 2 ? v.slice(2) : ""];
+        : [v.includes("=") ? v.slice(v.indexOf("=") + 1) : "", ...(v.startsWith("--") ? [] : Array.from({ length: Math.max(0, v.length - 2) }, (_, k) => v.slice(k + 2)))];
       return candidates.some((c) => c !== "" && pathOutside(base, c, w.glob) && !readable?.(base, c, w.glob));
     });
   };
@@ -752,7 +758,8 @@ export function policy(opts: PolicyOptions): Policy {
         // 查依赖包的源码时模型几乎每条都是 "cd /d/…/node_modules/pkg; grep …"，以前每条都交给审查（2026-12-17 的会话里审查比模型本身还花时间）
         const leaves = bases.some((b) => pathOutside(b, target.value, false));
         if (leaves && !(reads && !/[$`]/.test(target.value) && bases.every((b) => readableOutside(b, target.value, false)))) return undefined;
-        if (!piped) pipeOk = uniq(bases.map((b) => path.resolve(b, nativePath(target.value))));
+        // ~ 展开成主目录；加了引号的不展开，分词后看不出来，所以字面的那个目录也算上
+        if (!piped) pipeOk = uniq(bases.flatMap((b) => [argPath(b, target.value) ?? [], path.resolve(b, nativePath(target.value))].flat()));
       } else if (!bases.every((b) => ruled?.(c.words, b))) {
         // 规则覆盖的命令：前缀之后的参数在 ruled 里看过路径
         const kind = commandKind(c.words.map((w) => w.value));

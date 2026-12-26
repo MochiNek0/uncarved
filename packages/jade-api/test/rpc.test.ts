@@ -58,3 +58,31 @@ test("a large message in small chunks takes linear time", () => {
   // 原来的做法（整个缓冲区反复拼接、从头找换行）小块是大块的 30 多倍，现在差不多一样快
   if (ms >= 400) expect(ms).toBeLessThan(10 * feed(1024 * 1024).ms);
 });
+
+test("parameters that cannot be serialized fail only that call, not the connection", async () => {
+  const sent: string[] = [];
+  const rpc = new Rpc((line) => void sent.push(line), () => {});
+  const other = rpc.request("ok", {});
+  const loop: Record<string, unknown> = {};
+  loop.self = loop;
+  await expect(rpc.request("bad", loop)).rejects.toThrow(TypeError);
+  expect(() => rpc.notify("bad", { n: 1n })).toThrow(TypeError);
+  rpc.notify("still", {});
+  expect(sent).toHaveLength(2);
+  rpc.feed(`${JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(sent[0]!).id, result: "fine" })}\n`);
+  expect(await other).toBe("fine");
+});
+
+test("closing aborts notifications too, and the rest of the chunk is not handled", () => {
+  const got: [string, AbortSignal][] = [];
+  const rpc: Rpc = new Rpc(() => {}, (method, _params, signal) => {
+    got.push([method, signal]);
+    if (method === "last") rpc.close(new Error("gone"));
+    return new Promise(() => {});
+  });
+  const line = (method: string) => `${JSON.stringify({ jsonrpc: "2.0", method })}\n`;
+  rpc.feed(line("first") + line("last") + line("late"));
+  rpc.feed(line("later"));
+  expect(got.map(([m]) => m)).toEqual(["first", "last"]);
+  expect(got[0]![1].aborted).toBe(true);
+});

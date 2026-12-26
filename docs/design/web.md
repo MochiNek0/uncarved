@@ -70,6 +70,8 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 ### 4.2 鉴权
 
+（2026-12-25 加：配了 `remoteOrigin` 时另外认那一个 https 来源，用设备令牌，见 [remote.md](./remote.md) 第 4 节；下面是本机来源的规则，没有变。）
+
 照 preview.rs 的做法：
 
 - 只听 127.0.0.1；只认 `Host` 是 `127.0.0.1:<端口>` 或 `localhost:<端口>` 的请求（防 DNS rebinding）。
@@ -81,7 +83,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 ### 4.3 /ws
 
-一条 WebSocket 是一根管道：`/ws?cwd=<工作区>` 起一个 `jade --desktop`，子进程 stdout 的每一行作为一条文本消息发给页面，页面发来的每条消息写进 stdin；子进程退出时发 `{"$exit": code, "stderr": 最后几行}` 后关闭连接，连接断了就关子进程的 stdin。和 `tauri.ts` 的 `tauriSpawn` 一一对应。
+（2026-12-25 改：同一个工作区的几条连接共用一个 `jade --desktop`，断了也不马上结束，见 [remote.md](./remote.md) 第 3 节；下面是只有一条连接时的样子。）`/ws?cwd=<工作区>` 起一个 `jade --desktop`，子进程 stdout 的每一行作为一条文本消息发给页面，页面发来的每条消息写进 stdin；子进程退出时发 `{"$exit": code, "stderr": 最后几行}` 后关闭连接。和 `tauri.ts` 的 `tauriSpawn` 一一对应。
 
 ### 4.4 /api：宿主能力
 
@@ -101,7 +103,7 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 ### 4.5 界面的入口
 
-（第 4 步之后：源码在 `apps/jade/webui/`，入口是 `webui/web.html` / `webui/src/web.tsx`，由 `apps/jade` 的 `build:web` 构建；`apps/desktop` 只剩壳和启动页。下面是第 1 步时的写法。）`apps/desktop` 多一个入口 `web.html` / `src/web.tsx`：和 `main.tsx` 一样调用 `createApp` 和 `Shell`，但 `Spawn`、`Host`、`Storage` 用 `/ws`、`/api` 实现；`setup` 不给（jade 显然在）；浏览器拿不到文件夹的路径，"添加文件夹"先让用户输入路径（壳以后经窄桥给系统的对话框）；窗口自己的标题栏按钮不画（`Host.windowControls: false`）；`updates`、`conceal` 由壳的窄桥给，浏览器里没有。构建产物放进 `apps/jade/plugins/webui/ui/`（jade 的 `build` 先构建它），开发时 `jade/webui` 也可以用 `JADE_WEB_UI` 指到 vite 的输出目录。
+（第 4 步之后：源码在 `apps/jade/webui/`，入口是 `webui/web.html` / `webui/src/web.tsx`，由 `apps/jade` 的 `build:web` 构建；`apps/desktop` 只剩壳和启动页。下面是第 1 步时的写法。）`apps/desktop` 多一个入口 `web.html` / `src/web.tsx`：和 `main.tsx` 一样调用 `createApp` 和 `Shell`，但 `Spawn`、`Host`、`Storage` 用 `/ws`、`/api` 实现；`setup` 不给（jade 显然在）；浏览器拿不到文件夹的路径，"添加文件夹"经 `/api/browse` 一层一层选（桌面版用系统的对话框）；窗口自己的标题栏按钮不画（`Host.windowControls: false`）；`updates`、`conceal` 由壳的窄桥给，浏览器里没有。构建产物放进 `apps/jade/plugins/webui/ui/`（jade 的 `build` 先构建它），开发时 `jade/webui` 也可以用 `JADE_WEB_UI` 指到 vite 的输出目录。
 
 界面的源码以后搬进 jade（第 9 节第 4 步）；第 1 步先不搬，减少一次改动的面。
 
@@ -110,8 +112,8 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 照 dsh 的做法，伪终端在 `jade --web` 的进程里（`apps/jade/plugins/webui/terminal.ts`）：
 
 - node-pty（1.2.0-beta）放在 `apps/jade` 的 `optionalDependencies` 里，按需用 `createRequire` 加载；装不上或原生模块起不来时 `shells` 返回空，界面不显示"新建终端"，别的照常。Windows 上 node-pty 给的是 Buffer，按 utf8 流式解码；Unix 上是字符串。
-- `/api/shells` 列 shell；启动一个终端是 `/ws/term?cwd=<工作区>&shell=<id>&cols=<列>&rows=<行>`，鉴权、Host、Origin 和 `/ws` 一样（子协议 `jade` + `bearer.<令牌>`）。一条 WebSocket 就是一个终端：服务端先说 `{"type":"ready"}` 或 `{"type":"error","message":…}`，之后 `{"type":"data","data":…}` / `{"type":"exit","code":…}` 下行，`{"type":"data","data":…}` / `{"type":"resize","cols":…,"rows":…}` 上行；发送缓冲超过高水位时暂停 node-pty。
-- 连接断了（刷新页面、网络抖动）时服务端保留 PTY 与最近 256 KB 输出环形缓冲（默认宽限 60 s），页面通过 `sessionStorage` 记着终端 `id` 重连 `/ws/term?id=…` 后收到 `reattached: true` 与 `replay` 恢复屏幕；用户主动关掉终端 tab 时先发 `{"type":"close"}` 立即结束对应 shell；`jade --web` 退出时结束全部终端。最多同时 32 个。
+- `/api/shells` 列 shell；启动一个终端是 `/ws/term?cwd=<工作区>&shell=<id>&cols=<列>&rows=<行>`，鉴权、Host、Origin 和 `/ws` 一样（子协议 `jade` + `bearer.<令牌>`）。一条 WebSocket 就是一个终端：服务端先说 `{"type":"ready"}` 或 `{"type":"error","message":…}`，之后 `{"type":"data","data":…}` / `{"type":"exit","code":…}` 下行，`{"type":"data","data":…}` / `{"type":"resize","cols":…,"rows":…}` 上行；发送缓冲超过高水位时暂停 node-pty。网址带 `bin=1` 时输出改用二进制帧（整帧就是 UTF-8），`ready` 里多一个 `at`：接下来的第一个字符是这个 shell 输出的第几个。输出攒 10 ms 或 32 K 个字符发一次，停了一会儿之后的第一块马上发。服务端每 30 s ping 一次，两次没有回应就当断了。
+- 连接断了（刷新页面、网络抖动）时服务端保留 PTY 与最近 256 KB 输出环形缓冲（默认宽限 60 s），页面通过 `sessionStorage` 记着终端 `id` 重连 `/ws/term?id=…` 后收到 `reattached: true` 与 `replay` 恢复屏幕；只是断线、屏幕还在时再带上 `after=<收到了第几个字符>`，还都记着的话只补错过的输出，不重放；用户主动关掉终端 tab 时先发 `{"type":"close"}` 立即结束对应 shell；`jade --web` 退出时结束全部终端。最多同时 32 个。
 - 界面的 `PanelHost.shells` / `startTerm` 在浏览器和桌面版里都走这里（`web.tsx` 的 `/api/shells` 和 `/ws/term`），不再经过 Tauri；壳里的 `term_*` 命令、`panel.rs` 的 portable-pty 已删掉。
 
 ### 4.7 HTML 预览
@@ -210,6 +212,6 @@ jade 的原则是"一切功能都是插件"（jade.md 第 2 节），CLI 这一�
 
 ## 10. 待定
 
-- 手机访问：dsh-desktop 的做法是壳自己在前面挂一个网关（配对、限时），jade/webui 仍只听 127.0.0.1。可以照搬。
+- 手机访问：设计见 [remote.md](./remote.md)（第 1 到 3 步已做，2026-12-25）。
 - 第 6.2 节的插槽第一版稳定性（2026-12-21 更新）：`page`、`composer`、`status`、`overview`、`view`、`panel` 六类插槽均已有内置插件真实使用并去掉 `@experimental`；其余 `sidebar`、`toolbar`、`block`、`messageAction`、`theme`、`strings` 仍标为 `@experimental`，待出现真实插件用法后再冻结。
 - `jade/desktop` 可选依赖审计（2026-12-21 更新）：`modes@1`、`cost@1`、`activity`、`turn/diff`、`session/trace` 与 `model`/`mode`/`usage`/`trace` 通知已全部从 `jade/desktop` 迁入各自插件，仅保留会话期核心协作所需的可选依赖（`models@1` 仅作附图 `vision` 检查，`undo@1` 仅作 `turn` 卡片的改动文件摘要）。

@@ -79,7 +79,7 @@ function openMenu(
   function close() {
     if (closed) return;
     closed = true;
-    document.removeEventListener("mousedown", outside);
+    document.removeEventListener("pointerdown", outside);
     document.removeEventListener("keydown", esc, true);
     try {
       if (typeof cleanup === "function") cleanup();
@@ -105,7 +105,8 @@ function openMenu(
   const clip = clipOf(anchor);
   if (r.right > clip.right - 4 || r.left < clip.left + 4) pop.classList.toggle("right", !right);
   pop.style.visibility = "";
-  document.addEventListener("mousedown", outside);
+  // pointerdown：iOS 上点在不能点的地方没有 mousedown（同 Menu.tsx）
+  document.addEventListener("pointerdown", outside);
   document.addEventListener("keydown", esc, true);
   return close;
 }
@@ -286,7 +287,7 @@ export function createWebContext(app: App, plugin: string, ws?: string, session?
           if (cur) void app.state.sessions[cur]?.loading;
           const sws = ws ?? app.settingsWs();
           // 工作区断开、重启、重连也通知
-          if (sws) void app.state.workspaces[sws]?.process;
+          if (sws) void [app.state.workspaces[sws]?.process, app.state.workspaces[sws]?.lost];
           slots.version();
           if (first) {
             first = false;

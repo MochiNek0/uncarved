@@ -86,6 +86,13 @@ interface StreamEvent {
   code?: string | null;
 }
 
+/** 合并请求头，后面的覆盖前面的。名字不分大小写：只差大小写的两个键，fetch 会把值拼在一起而不是覆盖 */
+function mergeHeaders(...sources: Array<Record<string, string> | undefined>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const s of sources) for (const [k, v] of Object.entries(s ?? {})) out[k.toLowerCase()] = v;
+  return out;
+}
+
 export function openaiResponsesProvider(opts: OpenAIResponsesOptions): Provider {
   const doFetch = opts.fetch ?? fetch;
   const url = `${opts.baseURL.replace(/\/$/, "")}/responses`;
@@ -103,18 +110,14 @@ export function openaiResponsesProvider(opts: OpenAIResponsesOptions): Provider 
       const reserved = RESERVED.find((k) => k in extra);
       if (reserved) throw new Error(`${PROVIDER_ID}: extra body must not set "${reserved}"`);
 
-      const instructions = req.system.map((s) => s.text).join("\n\n");
-      const idle = idleTimer(signal, opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS);
+      const instructions = req.system.map((s) => s.text).filter((t) => t.trim()).join("\n\n");
+      const idleMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+      let idle = idleTimer(signal, idleMs);
       try {
         const request = (input: Item[]): RequestInit => ({
           method: "POST",
           signal: idle.signal,
-          headers: {
-            "content-type": "application/json",
-            ...(opts.apiKey ? { authorization: `Bearer ${opts.apiKey}` } : {}),
-            ...opts.headers,
-            ...ext.headers,
-          },
+          headers: mergeHeaders({ "content-type": "application/json", ...(opts.apiKey ? { authorization: `Bearer ${opts.apiKey}` } : {}) }, opts.headers, ext.headers),
           body: JSON.stringify({
             model: opts.model,
             stream: true,
@@ -146,7 +149,9 @@ export function openaiResponsesProvider(opts: OpenAIResponsesOptions): Provider 
         const replayed = !store && input.some((i) => i.type === "reasoning" && !i.encrypted_content);
         const res = await send(doFetch, url, signal, request(input)).catch(async (err: unknown) => {
           if (!replayed || !mayRejectReasoning(err)) throw err;
-          idle.touch();
+          // 换一个新的：读错误内容时可能已经超时，旧的 signal 中止了，拿它发请求会马上失败
+          idle.stop();
+          idle = idleTimer(signal, idleMs);
           const again = await send(doFetch, url, signal, request(toInput(req, store, toolImages, false))).catch((e: unknown) => {
             throw resendFailure(err, e);
           });
@@ -154,6 +159,8 @@ export function openaiResponsesProvider(opts: OpenAIResponsesOptions): Provider 
           if (err.status !== 500 || ++faults > 1) replay = false;
           return again;
         });
+        // 响应头到了：等第一段数据重新计时
+        idle.touch();
 
         let model = (extra.model as string | undefined) ?? opts.model;
         const done: Item[] = [];
@@ -515,11 +522,14 @@ function ownItem(b: Block): Item | undefined {
 function validArguments(raw: string): string {
   if (raw.trim() === "") return "{}";
   try {
-    JSON.parse(raw);
-    return raw;
+    const v: unknown = JSON.parse(raw);
+    if (v === null) return "{}";
+    // 合法的 JSON 但不是对象（数组、字符串、数字）：同样会被拒绝
+    if (typeof v === "object" && !Array.isArray(v)) return raw;
   } catch {
-    return JSON.stringify({ unparsed_arguments: raw });
+    // 半截的 JSON
   }
+  return JSON.stringify({ unparsed_arguments: raw });
 }
 
 function isOpenAI(baseURL: string): boolean {
@@ -585,12 +595,14 @@ async function* sseLines(body: AsyncIterable<Uint8Array>): AsyncGenerator<string
   let buffer = "";
   for await (const bytes of body) {
     buffer += decoder.decode(bytes, { stream: true });
-    let nl: number;
-    while ((nl = buffer.indexOf("\n")) >= 0) {
-      yield buffer.slice(0, nl).replace(/\r$/, "");
-      buffer = buffer.slice(nl + 1);
+    // SSE 的换行可以是 \r\n、\n 或单独的 \r；\r 在末尾时等下一段，看后面是不是 \n
+    for (let m; (m = /\r\n|\n|\r(?=[^])/.exec(buffer)); ) {
+      yield buffer.slice(0, m.index);
+      buffer = buffer.slice(m.index + m[0].length);
     }
   }
+  // 断在一个多字节字符中间时，剩下的字节也要出来
+  buffer += decoder.decode();
   if (buffer) yield buffer.replace(/\r$/, "");
   yield "";
 }

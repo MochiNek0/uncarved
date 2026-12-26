@@ -81,9 +81,14 @@ export function ago(iso: string, now = Date.now()): string {
   return `${Math.floor(s / 86400)}d ago`;
 }
 
-function titleOf(input: UserInput): string | undefined {
+/** 页面在消息末尾写着的、传上来的文件（webui/src/uploads.ts 的 withFiles） */
+const ATTACHED = /^\[Attached file: (.+) \(\d+(?:\.\d+)? [KMG]?B\), saved at .+\]$/gm;
+
+/** 标题是用户写的字；只发了文件时是文件名 */
+export function titleOf(input: UserInput): string | undefined {
   if (input.kind !== "message") return undefined;
-  const text = input.content.flatMap((b) => (b.kind === "text" && b.origin.by === "user" ? [b.text] : [])).join(" ").replace(/\s+/g, " ").trim();
+  const all = input.content.flatMap((b) => (b.kind === "text" && b.origin.by === "user" ? [b.text] : [])).join("\n");
+  const text = (all.replace(ATTACHED, "").trim() || all.replace(ATTACHED, "$1")).replace(/\s+/g, " ").trim();
   if (!text) return undefined;
   return text.length > TITLE_CHARS ? `${text.slice(0, TITLE_CHARS)}…` : text;
 }
@@ -240,7 +245,7 @@ export default definePlugin({
         const sent: { seq: number; text: string }[] = [];
         // 一轮进行中说的话（宪法 4.4）不列出来：从它前面切开，新会话会停在一轮中间
         let open = false;
-        for (const e of await s.history()) {
+        for (const e of await s.history({ media: false })) {
           // jade/withdraw 撤回了开始这一轮的消息（这一轮结束时、下一条消息之前记下）：模型没看到过，文字也已经放回了输入框，不列出来。
           // turn 是 false 的只撤回了这一轮中途说的话。旧日志里没有 turn，撤回的都是开始这一轮的
           if (e.type === "jade/withdraw/withdrawn" && (e.data as { turn?: unknown } | null)?.turn !== false) sent.pop();

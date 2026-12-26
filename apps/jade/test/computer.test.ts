@@ -1,10 +1,11 @@
 // jade/computer：驱动换成假的，记下每个动作；真的 Windows 驱动要桌面会话，不在这里测。
 
 import { describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import type { Block, Message, ToolResult } from "uncarved";
 import { blind, movesInput, sameRect, waitSeen, hitNote, HIDDEN_NOTE, OWN_NOTE, computerTool, pageLoading, stitch, movingRows, READ_GAP, distinguish, misnumbered, parseRead, READ_NOTE, describeElement, fitText, ocrElements, OCR_NOTE, elideOldLooks, elideOldReads, visibleText, explainSteps, ZOOM_MAX_REGIONS, watchReport, clock, realtimeOf, REPEAT_LIMIT, findOption, ONE_STEP_NOTE, parseKeys, relocate, closeText, describeWindows, WINDOWS_HEAD, type ComputerOptions, type Look } from "../plugins/computer/tool.ts";
-import { ESC_TWICE_MS, StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
+import { helperDriver, ESC_TWICE_MS, StoppedError, parseElements, parseHit, parseIdle, parseOcr, parseSound, parseWindows, TEST_BUSY_ENV, USER_BUSY, USER_QUIET_MS, USER_TYPED, USER_WAIT_MS, type Driver, type Hit, type Media, type OcrLine, type Element, type Rect, type Settled, type Sound, type WindowInfo } from "../plugins/computer/driver.ts";
 import { mergeSegments } from "../plugins/speech/engine.ts";
 import { decodeWav, encodeWav } from "../plugins/speech/wav.ts";
 import { changedShare } from "../plugins/computer/changed.ts";
@@ -3015,3 +3016,23 @@ describe("looking again before a click", () => {
     expect(changedShare(img(), img(), { x: 5000, y: 0, width: 5, height: 5 })).toBe(0);
   });
 });
+
+test("cancelling while the helper process starts fails the command and ends the helper", async () => {
+  const ac = new AbortController();
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "pipe", windowsHide: true });
+  const exited = new Promise((r) => child.once("exit", r));
+  const driver = helperDriver({
+    name: "test helper",
+    readyMs: 60_000,
+    async start() {
+      ac.abort(new Error("cancelled"));
+      return child;
+    },
+  });
+  const late = setTimeout(() => child.kill(), 3_000); // 没被结束时也不留下它
+  const t0 = Date.now();
+  await expect(driver.move(1, 2, ac.signal)).rejects.toThrow("cancelled");
+  await exited;
+  clearTimeout(late);
+  expect(Date.now() - t0).toBeLessThan(3_000);
+}, 10_000);

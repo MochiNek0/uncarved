@@ -163,15 +163,25 @@ describe("several browser profiles have the extension", () => {
     expect(await open()).toContain("(Chrome/A)");
     s.task = {};
     s.wanted = "Chrome/C";
-    const said = await open();
+    // 不换成没登录的浏览器：报错，让模型停下来告诉用户
+    const said = await open().then(() => "(it succeeded)", (e: Error) => e.message);
     expect(s.launched).toBe(1);
-    expect(said).toContain("jade's browser (without the user's sign-ins");
-    expect(said).toContain("Chrome/C");
-    // 中途连上了也不换
+    expect(said).toContain("Chrome/C, is not connected");
+    expect(said).toContain("report this to the user");
+    // 同一轮里连上了就用它
     s.conns.push(conn("C", 0));
-    expect(await open()).toContain("jade's browser (");
-    s.task = {};
     expect(await open()).toContain("(Chrome/C)");
+  });
+
+  test("without a chosen profile jade's own browser is used, until the user's connects and the next page is opened", async () => {
+    const { s, open } = setup([]);
+    expect(await open()).toContain("jade's browser (a separate one");
+    expect(await open()).toContain("jade's browser (a separate one");
+    s.conns.push(conn("A", 0));
+    expect(await open()).toContain("(Chrome/A)");
+    // 换过去以后就定下来了
+    s.conns.push(conn("B", 9));
+    expect(await open()).toContain("(Chrome/A)");
   });
 
   test("a profile that goes away in the middle of a task is an error, not a move to another; one that comes back is used again", async () => {

@@ -309,7 +309,7 @@ describe("the browser half", () => {
 
   test("while the microphone is on no reply is read aloud; a recording stays with the folder it was started in and ends when that changes", async () => {
     const clicks: (() => void)[] = [];
-    const element = () => ({ style: {}, append() {}, replaceChildren() {}, setAttribute() {}, addEventListener: (_: string, fn: () => void) => void clicks.push(fn) });
+    const element = () => ({ style: {}, classList: { add() {} }, append() {}, replaceChildren() {}, setAttribute() {}, addEventListener: (_: string, fn: () => void) => void clicks.push(fn) });
     const spoken: string[] = [];
     const fakes: Record<string, unknown> = {
       document: { createElement: element, createElementNS: element, addEventListener() {}, removeEventListener() {} },

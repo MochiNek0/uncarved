@@ -176,6 +176,22 @@ export function keyDef(name: string, shift = false): KeyDef {
   throw new Error(`unknown key: ${name}`);
 }
 
+/** Mac 上的编辑快捷键 -> 浏览器的编辑命令 */
+const MAC_EDITS: Record<string, string> = { a: "selectAll", c: "copy", x: "cut", v: "paste", z: "undo", "shift+z": "redo", y: "redo" };
+
+/**
+ * Mac 上的编辑快捷键：全选、复制这些在 Mac 上是 cmd 加键，由系统翻译成编辑命令；CDP 发的按键不经过系统，要自己把命令带上（command）。
+ * 模型常照别的系统按 ctrl+a，在 Mac 上不是全选，接着打的字会接在旧的后面：也当成 cmd。别的组合原样返回。导出给测试
+ */
+export function macEdit(keys: readonly string[]): { keys: readonly string[]; command?: string } {
+  const main = keys.filter((k) => !MODIFIERS[k]);
+  const mods = keys.filter((k) => MODIFIERS[k]);
+  const shift = mods.includes("shift");
+  if (main.length !== 1 || mods.length !== (shift ? 2 : 1) || !(mods.includes("ctrl") || mods.includes("meta"))) return { keys };
+  const command = MAC_EDITS[`${shift ? "shift+" : ""}${main[0]}`];
+  return command ? { keys: ["meta", ...(shift ? ["shift"] : []), main[0]!], command } : { keys };
+}
+
 const BUTTONS = { left: 1, right: 2, middle: 4 } as const;
 
 /** 一个标签页上的 CDP：命令和这个标签页的事件（jade 自己的浏览器经 WebSocket，用户的 Chrome 经扩展的 chrome.debugger） */
@@ -725,8 +741,12 @@ export function jadeBrowserDriver(
     launch?(signal: AbortSignal): Promise<void>;
     /** 现在是哪一轮；不给时每次 open 都重新挑 */
     task?(): WebTask | undefined;
-    /** 用户指定的个人资料：连不上、用了 jade 自己的浏览器时告诉模型 */
+    /** 用户指定的个人资料：连不上时报错，不换成没登录的浏览器 */
     wanted?(): string | undefined;
+    /** 扩展用不了的原因 */
+    why?(): string | undefined;
+    /** 按 Mac 的规矩处理快捷键（macEdit）；默认看现在的系统，测试里指定 */
+    mac?: boolean;
   },
 ): Driver & { open(url: string, signal: AbortSignal): Promise<string> } {
   let active: "desktop" | "browser" = "desktop";
@@ -735,8 +755,13 @@ export function jadeBrowserDriver(
   const pick = () => (cur = tabs.chrome?.available ? tabs.chrome : tabs.jade);
   const t = () => cur ?? pick();
   /** 扩展没连着时先试着把用户装了扩展的浏览器开起来，再挑。新开的浏览器窗口会到前面来：把原来的窗口换回去，用户可能正在打字 */
-  const choose = async (signal: AbortSignal) => {
+  const choose = async (signal: AbortSignal, opening = false) => {
     const task = tabs.task?.();
+    // 挑的是 jade 自己的浏览器（没有用户的登录状态）、用户的浏览器后来连上了：打开下一个网址时换过去
+    if (opening && task?.choice?.tab === tabs.jade) {
+      await tabs.chrome?.refresh?.();
+      if (tabs.chrome?.available) task.choice = undefined;
+    }
     if (task?.choice) {
       // 这一轮里挑过了：不换。那个个人资料断开了由 ready 报错，不换到别的账户
       if (task.choice.profile !== undefined) tabs.chrome?.pin?.(task.choice.profile);
@@ -751,6 +776,15 @@ export function jadeBrowserDriver(
     }
     if (tabs.chrome?.available) await tabs.chrome.update?.(signal);
     await tabs.chrome?.refresh?.();
+    const wanted = tabs.wanted?.();
+    if (wanted !== undefined && tabs.chrome && !tabs.chrome.available) {
+      const why = tabs.why?.();
+      throw new Error(
+        `the browser profile the user chose for web tasks, ${wanted}, is not connected${why ? ` (${why})` : ""}. The page was not opened. Stop here and report this to the user: ` +
+          "do not go on in their browser windows with the mouse and keyboard instead. They can open that profile and check that the Jade extension is on there (it connects within 30 s), " +
+          "or choose another with /computer profile",
+      );
+    }
     const tab = pick();
     const profile = tab === tabs.chrome ? tabs.chrome.select?.() : undefined;
     if (task) task.choice = { tab, ...(profile !== undefined ? { profile } : {}) };
@@ -763,6 +797,7 @@ export function jadeBrowserDriver(
   let view = { w: VIEW_W, h: VIEW_H, dpr: 1 };
   /** 按着的键（keyDown 以后还没 keyUp）：修饰键的位 */
   let held = 0;
+  const mac = tabs.mac ?? process.platform === "darwin";
   const on = () => active === "browser";
   /** 这一步在做什么（tool.ts 每一步之前给的 status）：指示层的那行字 */
   let doing = "";
@@ -831,7 +866,7 @@ export function jadeBrowserDriver(
   const d: Driver & { open(url: string, signal: AbortSignal): Promise<string> } = {
     ...base,
     async open(url, signal) {
-      await choose(signal);
+      await choose(signal, true);
       await t().ready(signal);
       if (base.check) await base.check(signal);
       active = "browser";
@@ -847,7 +882,7 @@ export function jadeBrowserDriver(
       const x = t().dialog;
       if (x) return `${x.type === "beforeunload" ? `not opened yet: ${url}` : `opened ${url}`}. ${aboutDialog(x)}; answer it with its buttons in the element list`;
       if (r.error) throw new Error(`could not open ${url}: ${r.error}`);
-      const where = t().kind === "chrome" ? `jade's tab in the user's browser${tabs.chrome?.where ? ` (${tabs.chrome.where})` : ""}` : `jade's browser${tabs.wanted?.() ? ` (without the user's sign-ins: the browser profile they chose, ${tabs.wanted()}, is not connected)` : ""}`;
+      const where = t().kind === "chrome" ? `jade's tab in the user's browser${tabs.chrome?.where ? ` (${tabs.chrome.where})` : ""}` : "jade's browser (a separate one, without the user's sign-ins)";
       return r.loaded ? `opened ${url} in ${where}` : `opened ${url} in ${where} (it had not finished loading after ${LOAD_MS / 1000} s)`;
     },
     async screenshot(maxSide, signal, quality, mark) {
@@ -1076,14 +1111,15 @@ export function jadeBrowserDriver(
       }
       await guard(signal);
       if (await browserKey(keys)) return;
-      const mods = keys.filter((k) => MODIFIERS[k]);
-      const main = keys.filter((k) => !MODIFIERS[k]);
+      const { keys: sent, command } = mac ? macEdit(keys) : { keys };
+      const mods = sent.filter((k) => MODIFIERS[k]);
+      const main = sent.filter((k) => !MODIFIERS[k]);
       let bits = held;
       for (const m of mods) {
         bits |= MODIFIERS[m]!.bit;
         await keyEvent("rawKeyDown", MODIFIERS[m]!.def, bits);
       }
-      for (const k of main) await press(k, bits, signal);
+      for (const k of main) await press(k, bits, signal, command);
       for (const m of [...mods].reverse()) {
         bits &= ~MODIFIERS[m]!.bit;
         await keyEvent("keyUp", MODIFIERS[m]!.def, bits);
@@ -1264,7 +1300,8 @@ export function jadeBrowserDriver(
    * 后退、前进、刷新、关标签页在这里做；返回 false 的照常发给网页
    */
   async function browserKey(keys: readonly string[]): Promise<boolean> {
-    const combo = [...keys].sort().join("+");
+    // Mac 上这些是 cmd 加键
+    const combo = keys.map((k) => (mac && k === "meta" ? "ctrl" : k)).sort().join("+");
     if (combo === "alt+left" || combo === "alt+right") {
       const back = combo === "alt+left";
       const went = await t().evaluate<boolean>(back ? "navigation.canGoBack && (setTimeout(() => history.back()), true)" : "navigation.canGoForward && (setTimeout(() => history.forward()), true)");
@@ -1283,7 +1320,7 @@ export function jadeBrowserDriver(
     return false;
   }
 
-  async function keyEvent(type: string, def: KeyDef, modifiers: number): Promise<void> {
+  async function keyEvent(type: string, def: KeyDef, modifiers: number, command?: string): Promise<void> {
     await t().page("Input.dispatchKeyEvent", {
       type,
       key: def.key,
@@ -1292,13 +1329,14 @@ export function jadeBrowserDriver(
       nativeVirtualKeyCode: def.keyCode,
       modifiers,
       ...(type === "keyDown" && def.text ? { text: def.text, unmodifiedText: def.text } : {}),
+      ...(command ? { commands: [command] } : {}),
     });
   }
   /** 按一下一个键（不是修饰键）；有 ctrl、alt、meta 时不打出字（快捷键） */
-  async function press(name: string, bits: number, signal: AbortSignal): Promise<void> {
+  async function press(name: string, bits: number, signal: AbortSignal, command?: string): Promise<void> {
     signal.throwIfAborted();
     const def = keyDef(name, (bits & 8) !== 0);
-    await keyEvent(def.text && !(bits & 7) ? "keyDown" : "rawKeyDown", def, bits);
+    await keyEvent(def.text && !(bits & 7) ? "keyDown" : "rawKeyDown", def, bits, command);
     await keyEvent("keyUp", def, bits);
   }
   return d;

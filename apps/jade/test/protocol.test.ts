@@ -4,7 +4,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
-import { JADE_REQUESTS, METHODS, NOTIFICATIONS } from "../plugins/desktop/protocol.ts";
+import { digest, JADE_REQUESTS, METHODS, NOTIFICATIONS } from "../plugins/desktop/protocol.ts";
+import { digest as windowDigest } from "../webui/src/protocol.ts";
 import { cleanup, desktop } from "./desktop-harness.ts";
 
 afterEach(cleanup);
@@ -64,6 +65,11 @@ test("the protocol's names are frozen", () => {
     "window/conceal",
   ]);
   expect([...JADE_REQUESTS].sort()).toEqual(["ui/ask", "ui/input", "ui/select", "window/conceal"]);
+});
+
+test("the window's copy of digest gives the same as jade's", () => {
+  for (const item of [{ kind: "user", id: "u1", seq: 1, text: "héllo 😀 中" }, { id: "x", card: [{ type: "image", ref: "A".repeat(5000) }] }, {}]) expect(windowDigest(item)).toBe(digest(item));
+  expect(digest({ a: 1 })).not.toBe(digest({ a: 2 }));
 });
 
 test("every listed method is answered, and names outside the list (including the removed ones) are not", async () => {

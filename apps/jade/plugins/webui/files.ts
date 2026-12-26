@@ -7,7 +7,9 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 /** 一层目录最多列这么多项，多了的不列（界面说明还有） */
 export const MAX_ENTRIES = 2000;
@@ -281,6 +283,35 @@ export async function listDir(cwd: string, p: string, checkIgnored: boolean): Pr
     for (const e of entries) if (ignored.has(e.name)) e.ignored = true;
   }
   return more ? { entries, more } : { entries };
+}
+
+/** 列磁盘时每个最多等这么久：断了的网络盘要等很久 */
+const DRIVE_MS = 1000;
+
+/**
+ * 选文件夹用（浏览器拿不到路径，webui/src/ui/Folders.tsx）：一个文件夹里的文件夹。没给 path 从用户目录开始；
+ * Windows 上 "" 是磁盘列表。"." 开头的和系统的不列，要用时输入路径
+ */
+export async function browse(p?: string): Promise<{ path: string; parent?: string; dirs: { name: string; path: string }[]; more?: true }> {
+  if (p === "" && process.platform === "win32") {
+    const drives = await Promise.all(
+      Array.from({ length: 26 }, (_, i) => `${String.fromCharCode(65 + i)}:\\`).map((d) => Promise.race([stat(d).then(() => d, () => undefined), sleep(DRIVE_MS, undefined, { ref: false })])),
+    );
+    return { path: "", dirs: drives.filter((d) => d !== undefined).map((d) => ({ name: d, path: d })) };
+  }
+  // "C:" 在 Windows 上是那个盘的当前文件夹，不是根
+  const want = p === undefined ? homedir() : /^[a-z]:$/i.test(p) ? `${p}\\` : p;
+  if (!path.isAbsolute(want) || isUnsafeHostPath(want)) throw new Error(`${want} is not a full path on this computer`);
+  const dir = path.resolve(want);
+  const { entries, more } = await listDir(dir, "", false);
+  const up = path.dirname(dir);
+  return {
+    path: dir,
+    ...(up !== dir ? { parent: up } : process.platform === "win32" ? { parent: "" } : {}),
+    dirs: entries.filter((e) => e.dir && !/^[.$]|^System Volume Information$/i.test(e.name)).map((e) => ({ name: e.name, path: path.join(dir, e.name) })),
+    // 文件夹排在前面：最后一项是文件时文件夹已经列全了
+    ...(more && entries.at(-1)?.dir ? { more } : {}),
+  };
 }
 
 const utf8 = new TextDecoder("utf-8", { fatal: true });

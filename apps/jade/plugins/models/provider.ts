@@ -324,7 +324,8 @@ export function rpmFromEnv(env: Env = process.env): number | undefined {
   const text = env.JADE_RPM?.trim();
   if (!text) return undefined;
   const n = Number(text);
-  if (!Number.isFinite(n) || n <= 0) throw new Error(`JADE_RPM must be a positive number of requests per minute, got ${JSON.stringify(text)}`);
+  // RateGate 按个数算，小数没有意义
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`JADE_RPM must be a positive whole number of requests per minute, got ${JSON.stringify(text)}`);
   return n;
 }
 

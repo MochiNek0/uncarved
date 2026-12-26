@@ -24,8 +24,12 @@ const ok = (text: string): Span => ({ text, style: "ok" });
  * API key 所在的环境：每次开会话时重新读，/search 改了之后原地更新。模块每个进程只加载一次，进程级的命令和会话级的工具共用
  */
 let keys: Env | undefined;
-/** 撤销当前会话里"web_search 没打开"的提示词段落；/search 打开搜索后调用 */
-let offNote: (() => void) | undefined;
+/** 撤销各个会话（子 Agent 也是）里"web_search 没打开"的提示词段落；打开搜索后全部调用 */
+const offNotes = new Set<() => void>();
+const dropOffNotes = () => {
+  for (const remove of offNotes) remove();
+  offNotes.clear();
+};
 
 /** 设置页上搜索服务的名字（配置里是小写的） */
 const LABELS: Record<string, string> = { tinyfish: "TinyFish", anysearch: "AnySearch", tavily: "Tavily", exa: "Exa", firecrawl: "Firecrawl", jina: "Jina" };
@@ -81,8 +85,7 @@ export default definePlugin({
         if (k && !/^[!-~]+$/.test(k)) throw new Error("the API key can only have printable ASCII characters, without spaces");
         await saveKey(ctx, env, p.env, k || undefined);
         if (!k) return `${label(p.name)} removed.`;
-        offNote?.();
-        offNote = undefined;
+        dropOffNotes();
         return `Web search is on with ${label(p.name)}.`;
       },
     });
@@ -124,8 +127,7 @@ export default definePlugin({
         const key = (await c.ui.input({ title: `${p.name} API key`, mask: true }, c.signal))?.trim();
         if (!key) return;
         await saveKey(ctx, env, p.env, key);
-        offNote?.();
-        offNote = undefined;
+        dropOffNotes();
         return ok(`Web search is on with ${p.name}: web_search uses it, and web_fetch falls back to it when a page cannot be fetched directly.`);
       },
     });
@@ -158,15 +160,12 @@ export default definePlugin({
       fn: (req) => (web.search().length ? req : { ...req, tools: req.tools.filter((t) => t.name !== "web_search") }),
     });
     // 没有搜索时告诉模型用户可以打开它；有搜索时不用说
-    offNote = undefined;
     if (web.search().length === 0 && ctx.service<Commands>("commands@1")) {
       const remove = ctx.service<Prompts>("prompts@1")?.add({ text: "- web_search is off; if you need to search the web, the user can turn it on with /search." });
       if (remove) {
-        offNote = remove;
+        offNotes.add(remove);
         // 会话关闭时段落随作用域撤销，这里只忘掉它
-        await ctx.effect(() => () => {
-          if (offNote === remove) offNote = undefined;
-        });
+        await ctx.effect(() => () => void offNotes.delete(remove));
       }
     }
   },

@@ -131,6 +131,7 @@ export function shellTools(opts: ShellOptions): ShellTools {
     concurrency: "exclusive",
     idempotent: false,
     async execute(input, { signal, progress }) {
+      signal.throwIfAborted();
       const { command, timeout_ms, run_in_background } = input as { command: string; timeout_ms?: number; run_in_background?: boolean };
       if (run_in_background) {
         const id = await startBackground(command);
@@ -150,6 +151,8 @@ export function shellTools(opts: ShellOptions): ShellTools {
         killed.start();
       };
       signal.addEventListener("abort", kill, { once: true });
+      // 等进程起来的时候就取消了：不会再有 abort 事件
+      if (signal.aborted) kill();
       try {
         const [out, err, code] = await Promise.all([
           collect(proc.stdout, (text) => progress({ kind: "output", stream: "stdout", text }), true, killed.done),
@@ -275,6 +278,8 @@ export async function capture(executable: string, env: NodeJS.ProcessEnv | undef
     kill();
   }, opts.timeoutMs);
   opts.signal?.addEventListener("abort", kill, { once: true });
+  // 等进程起来的时候就取消了：不会再有 abort 事件
+  if (opts.signal?.aborted) kill();
   try {
     const [out, err, code] = await Promise.all([
       collect(proc.stdout, onOutput, true, killed.done),

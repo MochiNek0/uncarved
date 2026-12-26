@@ -1,7 +1,7 @@
 // 流式 markdown：每一步，渲染好的前面几块加上最后的 tail，都和整段一次渲染的一样
 import { expect, test } from "bun:test";
 import { codePath, keepAttr, loadMath, newStreamed, parseFileLink, renderMarkdown, renderMarkdownFile, streamMarkdown } from "../src/markdown.ts";
-import { runTime } from "../src/format.ts";
+import { parentOf, runTime } from "../src/format.ts";
 
 test("链接的目标是不是本地文件、第几行（同 dsh 的 parseFileLink）", () => {
   expect(parseFileLink("src/app.ts")).toEqual({ path: "src/app.ts" });
@@ -81,6 +81,8 @@ test("sanitize 留下的属性：白名单里的；href、src 只要安全的网
   expect(keepAttr("src", "/\t/evil.example/x.png")).toBe(false);
   expect(keepAttr("href", "//evil.example/")).toBe(false);
   expect(keepAttr("href", "java\tscript:alert(1)")).toBe(false);
+  expect(keepAttr("href", "\u0001javascript:alert(1)")).toBe(false);
+  expect(keepAttr("src", "\u0001//evil.example/x.png")).toBe(false);
   expect(keepAttr("src", "/logo.png")).toBe(true);
 });
 
@@ -234,4 +236,52 @@ test("对话里的远程图片改成外链，不静默外发请求；文件预�
   }
   expect(renderMarkdown("![x](data:image/png;base64,AAAA)")).toContain("<img");
   expect(renderMarkdownFile("![pic](https://example.com/a.png)")).toContain('<img src="https://example.com/a.png"');
+});
+
+test("没写完的长代码块一截一截地接：字一个不差，前面的不再给出来；写完了和整段渲染的一样", () => {
+  const line = 'const s = `a <b> ${1}`; // x & y\n';
+  const plain = (html: string) => html.replace(/<[^>]*>/g, "").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&").replaceAll("&quot;", '"').replaceAll("&#39;", "'").replaceAll("&#x27;", "'");
+  for (const [open, close, nl] of [["```ts", "```", "\n"], ["~~~~", "~~~~~", "\r\n"], ["```ts", "```", "\r\n"]] as const) {
+    const code = `${line.repeat(120)}\n  \`\`\`x 不是收尾\n${line.repeat(80)}`;
+    const text = `前面一段\n\n第二段\n\n${open}\n${code}${close}\n\n后面 **一段**`.replaceAll("\n", nl);
+    const st = newStreamed();
+    let frozen = "";
+    let tail = "";
+    let body = "";
+    let largest = 0;
+    let steps = 0;
+    for (let n = 37; ; n += 37) {
+      const now = text.slice(0, n);
+      const r = streamMarkdown(st, now);
+      expect(r.reset && frozen !== "").toBe(false);
+      if (r.code && !r.tail) {
+        steps++;
+        largest = Math.max(largest, r.code.append.length + r.code.tail.length);
+      } else {
+        frozen += r.append;
+        tail = r.tail;
+        body = "";
+      }
+      if (r.code) {
+        body += r.code.append;
+        // 页面上的样子：接在最后一个代码块的 code 里
+        const whole = frozen + tail.replace(/<\/code><\/pre>\s*<\/div>\s*$/, "") + body + r.code.tail;
+        expect(plain(whole).trimEnd()).toBe(plain(renderMarkdown(now)).trimEnd());
+      } else expect(frozen + tail).toBe(renderMarkdown(now));
+      if (n >= text.length) break;
+    }
+    expect(steps).toBeGreaterThan(100);
+    // 每次只有一截，不是整块（这里整块高亮后有几万个字符）
+    expect(largest).toBeLessThan(12_000);
+  }
+});
+
+test("the parent folder keeps the path's own separator", () => {
+  expect(parentOf("/Users/alice/app")).toBe("/Users/alice");
+  expect(parentOf("/Users/alice/app/")).toBe("/Users/alice");
+  expect(parentOf("/app")).toBe("/");
+  expect(parentOf("/")).toBe("/");
+  expect(parentOf("C:\\code\\app")).toBe("C:\\code");
+  expect(parentOf("C:\\app")).toBe("C:\\");
+  expect(parentOf("C:\\")).toBe("C:\\");
 });

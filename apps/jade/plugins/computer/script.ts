@@ -15,59 +15,97 @@
  */
 import { Worker } from "node:worker_threads";
 
-/** 上下文里的 API；只用字符串和宿主来往 */
+/**
+ * 上下文里的 API；只用字符串和宿主来往。最后的值是给 worker 用的几个函数，不放在 globalThis 上：脚本换不掉它们。
+ * 脚本的 Promise 也在这里等，worker 不碰：在它上面调 .then，脚本改过的 then 就拿到了宿主的回调
+ */
 const API = String.raw`
-var __q = [], __p = new Map(), __n = 0;
-function __ask(k, a) {
-  var id = ++__n;
-  return new Promise(function (res, rej) {
-    __p.set(id, { res: res, rej: rej });
-    __q.push({ id: id, k: k, a: a === undefined ? null : a });
-  });
-}
-function __str(v) {
-  if (typeof v === "string") return v;
-  try { var s = JSON.stringify(v); return s === undefined ? String(v) : s; } catch (e) { return String(v); }
-}
-globalThis.look = function () { return __ask("look"); };
-globalThis.act = function (steps) { return __ask("act", steps); };
-globalThis.sleep = function (ms) { return __ask("sleep", ms); };
-globalThis.log = function () { __q.push({ id: 0, k: "log", a: Array.prototype.map.call(arguments, __str).join(" ") }); };
-globalThis.console = { log: globalThis.log };
-globalThis.__take = function () { return __q.length ? JSON.stringify(__q.splice(0)) : ""; };
-globalThis.__reply = function (id, ok, v) {
-  var p = __p.get(id);
-  if (!p) return;
-  __p.delete(id);
-  if (ok) p.res(v === "" ? undefined : JSON.parse(v)); else p.rej(new Error(v));
-};
-// 每次运行开始时清掉上一次没回复的请求：上一段没 await 的 act() 不会跑进这一段，等着它们的代码永远停在那里
-globalThis.__reset = function () { __q.length = 0; __p.clear(); };
-globalThis.__result = function (v) { return v === undefined ? "" : __str(v); };
-globalThis.__error = function (e) { return e && typeof e.message === "string" ? (e.name && e.name !== "Error" ? e.name + ": " : "") + e.message : __str(e); };
+(function () {
+  "use strict";
+  var stringify = JSON.stringify, parse = JSON.parse;
+  var q = [], p = new Map(), n = 0, run = 0, ended = "";
+  function ask(k, a) {
+    var id = ++n;
+    return new Promise(function (res, rej) {
+      p.set(id, { res: res, rej: rej });
+      q.push({ id: id, k: k, a: a === undefined ? null : a });
+    });
+  }
+  function str(v) {
+    if (typeof v === "string") return v;
+    try { var s = stringify(v); return s === undefined ? String(v) : s; } catch (e) { return String(v); }
+  }
+  function message(e) { return e && typeof e.message === "string" ? (e.name && e.name !== "Error" ? e.name + ": " : "") + e.message : str(e); }
+  globalThis.look = function () { return ask("look"); };
+  globalThis.act = function (steps) { return ask("act", steps); };
+  globalThis.sleep = function (ms) { return ask("sleep", ms); };
+  globalThis.log = function () { q.push({ id: 0, k: "log", a: Array.prototype.map.call(arguments, str).join(" ") }); };
+  globalThis.console = { log: globalThis.log };
+  return {
+    take: function () { return q.length ? stringify(q.splice(0)) : ""; },
+    reply: function (id, ok, v) {
+      var r = p.get(id);
+      if (!r) return;
+      p.delete(id);
+      if (ok) r.res(v === "" ? undefined : parse(v)); else r.rej(new Error(v));
+    },
+    // 开始时清掉上一次没回复的请求：上一段没 await 的 act() 不会跑进这一段，等着它们的代码永远停在那里
+    start: function (fn) {
+      var me = ++run;
+      q.length = 0;
+      p.clear();
+      ended = "";
+      (async function () {
+        var r;
+        try {
+          var v = await fn();
+          r = { t: "done", v: v === undefined ? "" : str(v) };
+        } catch (e) {
+          try { r = { t: "error", e: message(e) }; } catch (e2) { r = { t: "error", e: "the script failed" }; }
+        }
+        if (me === run) ended = stringify(r);
+      })();
+    },
+    // 结束了就是结果（JSON），还在跑时是空字符串
+    ended: function () { return ended; }
+  };
+})()
 `;
 
-/** worker 里跑的（CommonJS，Node 和 Bun 都认 eval 的 worker）：收到 run 就在同一个上下文里跑一段，回 done / error（带 run 的编号） */
+/**
+ * worker 里跑的（CommonJS，Node 和 Bun 都认 eval 的 worker）：收到 run 就在同一个上下文里跑一段，回 done / error（带 run 的编号）。
+ * 严格模式：脚本从 arguments.callee.caller、Error.prepareStackTrace 的调用栈里拿不到这里的函数。
+ * import() 失败时的错误是宿主的对象，拦不住，所以宿主这边从函数找到 Function 的路（.constructor）也去掉
+ */
 const WORKER = String.raw`
+"use strict";
 const { parentPort, workerData } = require("node:worker_threads");
 const vm = require("node:vm");
 const ctx = vm.createContext({}, { codeGeneration: { strings: false, wasm: false } });
-vm.runInContext(workerData.api, ctx);
-const pump = () => { const s = ctx.__take(); if (s) parentPort.postMessage({ t: "asks", s }); };
+const api = vm.runInContext(workerData.api, ctx);
+for (const f of [function () {}, async function () {}, function* () {}, async function* () {}]) delete Object.getPrototypeOf(f).constructor;
+// 脚本改过内建对象时，拿到的可能不是字符串：不要
+const text = (v) => (typeof v === "string" ? v : "");
 let timer;
+const finish = (run, r) => { clearInterval(timer); parentPort.postMessage({ ...r, run }); };
+const pump = (run) => {
+  // 先看结束没有再取请求：结束之前发的请求、log 都在结果前面
+  const end = text(api.ended());
+  const s = text(api.take());
+  if (s) parentPort.postMessage({ t: "asks", s });
+  if (end) finish(run, JSON.parse(end));
+};
 parentPort.on("message", (m) => {
-  if (m.t !== "run") return ctx.__reply(m.id, m.ok, m.v);
-  ctx.__reset();
+  if (m.t !== "run") return api.reply(m.id, m.ok, m.v);
   clearInterval(timer);
-  timer = setInterval(pump, 5);
-  const finish = (r) => { clearInterval(timer); pump(); parentPort.postMessage(Object.assign({ run: m.run }, r)); };
   let fn;
   try {
     fn = vm.runInContext("(async () => {\n" + m.code + "\n})", ctx, { filename: "script.js", lineOffset: -1 });
   } catch (e) {
-    return finish({ t: "error", e: ctx.__error(e) });
+    return finish(m.run, { t: "error", e: e.name + ": " + e.message });
   }
-  fn().then((v) => finish({ t: "done", v: ctx.__result(v) }), (e) => finish({ t: "error", e: ctx.__error(e) }));
+  api.start(fn);
+  timer = setInterval(pump, 5, m.run);
 });
 `;
 

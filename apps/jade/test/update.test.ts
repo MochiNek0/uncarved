@@ -2,24 +2,38 @@
 
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { checkForUpdate } from "../plugins/update/index.ts";
+import { shimTarget } from "../src/fetch.ts";
 import { autoUpdate, autoUpdateEnabled, CHECK_EVERY_MS, detectInstall, fetchLatest, isNewer, newerVersion, readUpdateLog, updater, upgradeHint, VERSION } from "../src/update.ts";
 
 describe("update check", () => {
-  test("compares versions", () => {
-    expect(isNewer("0.1.3", "0.1.2")).toBe(true);
-    expect(isNewer("0.2.0", "0.1.10")).toBe(true);
-    expect(isNewer("0.1.10", "0.1.9")).toBe(true);
-    expect(isNewer("0.1.2", "0.1.2")).toBe(false);
-    expect(isNewer("0.1.1", "0.1.2")).toBe(false);
-    expect(isNewer("0.1.2", "0.1.2-beta.1")).toBe(true);
-    expect(isNewer("0.1.2-beta.1", "0.1.2")).toBe(false);
-    expect(isNewer("0.1.2-beta.10", "0.1.2-beta.2")).toBe(true);
-    expect(isNewer("1.2.3.4", "1.2.3")).toBe(false);
-    expect(isNewer("bad", "0.1.2")).toBe(false);
+  test("compares versions", async () => {
+    expect(await isNewer("0.1.3", "0.1.2")).toBe(true);
+    expect(await isNewer("0.2.0", "0.1.10")).toBe(true);
+    expect(await isNewer("0.1.10", "0.1.9")).toBe(true);
+    expect(await isNewer("0.1.2", "0.1.2")).toBe(false);
+    expect(await isNewer("0.1.1", "0.1.2")).toBe(false);
+    expect(await isNewer("0.1.2", "0.1.2-beta.1")).toBe(true);
+    expect(await isNewer("0.1.2-beta.1", "0.1.2")).toBe(false);
+    expect(await isNewer("0.1.2-beta.10", "0.1.2-beta.2")).toBe(true);
+    expect(await isNewer("1.2.3.4", "1.2.3")).toBe(false);
+    expect(await isNewer("bad", "0.1.2")).toBe(false);
+  });
+
+  test("semver is not loaded until versions are compared: the host and this plugin load at every start", () => {
+    const files = ["../src/host.ts", "../plugins/update/index.ts"].map((f) => new URL(f, import.meta.url).href);
+    const code = `for (const f of ${JSON.stringify(files)}) await import(f);
+      const loaded = () => Object.keys(require.cache).some((k) => /[\\\\/]semver[\\\\/]/.test(k));
+      const before = loaded();
+      await import("semver");
+      console.log(before, loaded());`;
+    const r = Bun.spawnSync([process.execPath, "-e", code], { cwd: import.meta.dir });
+    expect(r.stderr.toString()).toBe("");
+    // 第二个 true 说明这样查得出来
+    expect(r.stdout.toString().trim()).toBe("false true");
   });
 
   test("asks npm at most once per interval and caches the answer", async () => {
@@ -121,8 +135,28 @@ describe("update check", () => {
     expect(detectInstall("/usr/local/lib/node_modules/@uncarved/jade").kind).toBe("npm");
     expect(detectInstall("/home/u/.bun/install/global/node_modules/@uncarved/jade").kind).toBe("bun");
     expect(detectInstall("/home/u/.local/share/pnpm/global/5/node_modules/@uncarved/jade").kind).toBe("pnpm");
+    expect(detectInstall("C:\\Users\\u\\AppData\\Local\\Yarn\\Data\\global\\node_modules\\@uncarved\\jade").kind).toBe("yarn");
     expect(upgradeHint("bun")).toBe("bun add -g @uncarved/jade@latest");
     expect(upgradeHint("npm")).toBe("npm install -g @uncarved/jade@latest");
+  });
+
+  test("finds what a .cmd shim starts, since Node cannot start the .cmd itself", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "jade-shim-"));
+    await mkdir(path.join(dir, "node_modules", "x"), { recursive: true });
+    const cmd = path.join(dir, "x.cmd");
+    for (const [name, line, viaNode] of [
+      ["x.js", `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\x\\x.js" %*`, true],
+      ["x.cjs", `@IF EXIST "%~dp0\\node.exe" (\r\n  "%~dp0\\node.exe"  "%~dp0\\node_modules\\x\\x.cjs" %*\r\n)`, true],
+      ["x.exe", `"%dp0%\\node_modules\\x\\x.exe"   %*`, false],
+    ] as const) {
+      const file = path.join(dir, "node_modules", "x", name);
+      await writeFile(cmd, `@ECHO off\r\n${line}\r\n`);
+      expect(shimTarget(cmd)).toBeUndefined();
+      await writeFile(file, "");
+      expect(shimTarget(cmd)).toEqual(viaNode ? [process.execPath, file] : [file]);
+    }
+    await writeFile(cmd, "@echo something else\r\n");
+    expect(shimTarget(cmd)).toBeUndefined();
   });
 
   const npm = { kind: "npm" as const, dir: "/usr/local/lib/node_modules/@uncarved/jade" };

@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import hooksPlugin from "../plugins/hooks/index.ts";
 import path from "node:path";
 import { parseHooks } from "../plugins/hooks/index.ts";
 import { cleanup, say, scriptedHost, textOf, use } from "./scripted-ui.ts";
@@ -56,4 +57,21 @@ describe("jade/hooks", () => {
     for (let i = 0; i < 50 && !existsSync(path.join(cwd, "turn.log")); i++) await Bun.sleep(100);
     expect((await readFile(path.join(cwd, "turn.log"), "utf8")).trim()).toBe("done");
   }, 30_000);
+
+  test("after-hooks are given the turn's signal, so cancelling stops the command", async () => {
+    const registered: { point: string; fn: (out: unknown, hook: unknown) => Promise<unknown> }[] = [];
+    let given: AbortSignal | undefined;
+    const shell = { run: async (_: string, opts: { signal?: AbortSignal }) => ((given = opts.signal), { code: 0, output: "", timedOut: false }) };
+    void hooksPlugin.session!({
+      config: { hooks: [{ on: "after", command: "true" }] },
+      cwd: process.cwd(),
+      session: { id: "s" },
+      service: () => undefined,
+      require: () => shell,
+      kernel: { hook: (h: (typeof registered)[number]) => void registered.push(h) },
+    } as never);
+    const signal = new AbortController().signal;
+    await registered.find((h) => h.point === "tool.after")!.fn({ call: { name: "x", input: {} }, content: [], isError: false }, { signal });
+    expect(given).toBe(signal);
+  });
 });

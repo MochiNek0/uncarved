@@ -88,11 +88,22 @@ interface StreamChunk {
     prompt_cache_hit_tokens?: number;
   } | null;
   /** 部分服务端在流中途出错时发送的块 */
-  error?: { message?: string; code?: number | string };
+  error?: { message?: string; code?: number | string | null; type?: string | null };
   /** 讯飞星火：每块都有，0 表示成功 */
   code?: number;
   message?: string;
 }
+
+/** 合并请求头，后面的覆盖前面的。名字不分大小写：只差大小写的两个键，fetch 会把值拼在一起而不是覆盖 */
+function mergeHeaders(...sources: Array<Record<string, string> | undefined>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const s of sources) for (const [k, v] of Object.entries(s ?? {})) out[k.toLowerCase()] = v;
+  return out;
+}
+
+/** 流里的错误码、类型是文字时，哪些过一会儿再试就好（额度用完的不算） */
+const TRANSIENT = /rate_?limit|too_many_requests|server_error|overloaded|unavailable|timeout/i;
+const NO_QUOTA = /insufficient_quota|billing/i;
 
 export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
   const doFetch = opts.fetch ?? fetch;
@@ -110,17 +121,13 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
       const reserved = RESERVED.find((k) => k in extra);
       if (reserved) throw new Error(`${PROVIDER_ID}: extra body must not set "${reserved}"`);
 
-      const idle = idleTimer(signal, opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS);
+      const idleMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+      let idle = idleTimer(signal, idleMs);
       try {
         const request = (messages: ChatMessage[]): RequestInit => ({
           method: "POST",
           signal: idle.signal,
-          headers: {
-            "content-type": "application/json",
-            ...(opts.apiKey ? { authorization: `Bearer ${opts.apiKey}` } : {}),
-            ...opts.headers,
-            ...ext.headers,
-          },
+          headers: mergeHeaders({ "content-type": "application/json", ...(opts.apiKey ? { authorization: `Bearer ${opts.apiKey}` } : {}) }, opts.headers, ext.headers),
           body: JSON.stringify({
             model: opts.model,
             stream: true,
@@ -144,7 +151,9 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
         const replayed = messages.some((m) => REASONING_FIELDS.some((f) => m[f] !== undefined));
         const res = await send(doFetch, url, signal, request(messages)).catch(async (err: unknown) => {
           if (!replayed || !mayRejectReasoning(err)) throw err;
-          idle.touch();
+          // 换一个新的：读错误内容时可能已经超时，旧的 signal 中止了，拿它发请求会马上失败
+          idle.stop();
+          idle = idleTimer(signal, idleMs);
           const again = await send(doFetch, url, signal, request(toMessages(req, toolImages, false))).catch((e: unknown) => {
             throw resendFailure(err, e);
           });
@@ -152,6 +161,8 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
           if (err.status !== 500 || ++faults > 1) replay = false;
           return again;
         });
+        // 响应头到了：等第一段数据重新计时
+        idle.touch();
 
         let model = (extra.model as string | undefined) ?? opts.model;
         let text = "";
@@ -160,6 +171,8 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
         let finish: string | null = null;
         let usage: StreamChunk["usage"] = null;
         const calls: Array<{ id: string; name: string; arguments: string }> = [];
+        /** 服务端的 index → calls 里的位置；一般相同，见下面 */
+        const places = new Map<number, number>();
         let done = false;
 
         try {
@@ -170,9 +183,14 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
             const error = chunk.error ?? (topLevel ? { message: chunk.message, code: chunk.code } : undefined);
             if (error) {
               // 部分服务端把 HTTP 状态码放在 code 里；其他数字是服务端自己的错误码
-              const status = typeof error.code === "number" && error.code >= 100 && error.code < 600 ? error.code : undefined;
-              throw new ProviderError(`${PROVIDER_ID} stream error: ${error.message ?? JSON.stringify(error)}`, {
-                retryable: status !== undefined && (status === 408 || status === 429 || status >= 500),
+              // 也有写成字符串的（"503"）
+              const code = typeof error.code === "string" && /^\d{3}$/.test(error.code) ? Number(error.code) : error.code;
+              const status = typeof code === "number" && code >= 100 && code < 600 ? code : undefined;
+              const kind = [error.code, "type" in error ? error.type : undefined].filter((x) => typeof x === "string").join(" ");
+              const transient = TRANSIENT.test(kind) && !NO_QUOTA.test(kind);
+              // 文字的错误码写进消息：外层靠它认出限流
+              throw new ProviderError(`${PROVIDER_ID} stream error: ${error.message ? `${error.message}${transient ? ` (${kind})` : ""}` : JSON.stringify(error)}`, {
+                retryable: status !== undefined ? status === 408 || status === 429 || status >= 500 : transient,
                 status,
               });
             }
@@ -200,7 +218,15 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
               const last = calls.length - 1;
               const prev = calls[last];
               const fresh = !prev || (tc.id ? tc.id !== prev.id : !!tc.function?.name && prev.arguments !== "");
-              const index = tc.index ?? (fresh ? last + 1 : last);
+              let index = fresh ? last + 1 : last;
+              if (tc.index !== undefined && tc.index !== null) {
+                index = places.get(tc.index) ?? (calls[tc.index] ? calls.length : tc.index);
+                // 有的服务端（例如 Gemini 的兼容接口）几个调用的 index 都是 0：换了 id、又给了名字，而且前一个的参数已经完整，是新的调用。
+                // 只看 id 不够：有的服务端同一个调用每一块的 id 都不一样
+                const c = calls[index];
+                if (c && tc.id && c.id && tc.id !== c.id && tc.function?.name && complete(c.arguments)) index = calls.length;
+                places.set(tc.index, index);
+              }
               const c = (calls[index] ??= { id: "", name: "", arguments: "" });
               if (tc.id) c.id = tc.id;
               // 名字一般只在第一块里给出；部分服务端每一块都重复完整的名字，不能再拼上去
@@ -396,7 +422,9 @@ function resendFailure(original: ProviderError, again: unknown): unknown {
 
 function toMessages(req: ModelRequest, toolImages: boolean, replay: boolean): ChatMessage[] {
   const out: ChatMessage[] = [];
-  if (req.system.length > 0) out.push({ role: "system", content: req.system.map((s) => s.text).join("\n\n") });
+  // 有的服务端拒绝空白的系统提示词
+  const system = req.system.map((s) => s.text).filter((t) => t.trim());
+  if (system.length > 0) out.push({ role: "system", content: system.join("\n\n") });
   // 不带工具调用的回复结束一轮，它之后的才是这一轮。不按 user 消息分：一轮中途插的话也是单独的 user 消息。
   // 更早轮次的去掉会让上一轮那段历史的缓存失效一次，但一直留着并不更省（2026-12-22 按 48 个真实会话估算，和完全不发比：缓存价是原价 1/20 时输入多 27% 对 24%，
   // 1/4 时 12% 对 24%，没有缓存时 9% 对 24%），而且错的思考会一直影响后面的轮次
@@ -516,11 +544,14 @@ function argumentsOf(b: Extract<Block, { kind: "tool_use" }>): string {
   const raw = rawArgs(b) ?? (typeof b.input === "string" ? b.input : JSON.stringify(b.input ?? {}));
   if (raw.trim() === "") return "{}";
   try {
-    JSON.parse(raw);
-    return raw;
+    const v: unknown = JSON.parse(raw);
+    if (v === null) return "{}";
+    // 合法的 JSON 但不是对象（数组、字符串、数字）：同样会被拒绝
+    if (typeof v === "object" && !Array.isArray(v)) return raw;
   } catch {
-    return JSON.stringify({ unparsed_arguments: raw });
+    // 半截的 JSON
   }
+  return JSON.stringify({ unparsed_arguments: raw });
 }
 
 function isOpenAI(baseURL: string): boolean {
@@ -532,6 +563,17 @@ function isOpenAI(baseURL: string): boolean {
 }
 
 /** 解析失败时把原始字符串交给工具，由工具自己校验 */
+/** 工具参数收完了：空的（没有参数），或者已经是合法的 JSON */
+function complete(args: string): boolean {
+  if (!args.trim()) return true;
+  try {
+    JSON.parse(args);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function parseArgs(s: string): unknown {
   if (!s) return {};
   try {
@@ -604,12 +646,14 @@ async function* sseLines(body: AsyncIterable<Uint8Array>): AsyncGenerator<string
   let buffer = "";
   for await (const bytes of body) {
     buffer += decoder.decode(bytes, { stream: true });
-    let nl: number;
-    while ((nl = buffer.indexOf("\n")) >= 0) {
-      yield buffer.slice(0, nl).replace(/\r$/, "");
-      buffer = buffer.slice(nl + 1);
+    // SSE 的换行可以是 \r\n、\n 或单独的 \r；\r 在末尾时等下一段，看后面是不是 \n
+    for (let m; (m = /\r\n|\n|\r(?=[^])/.exec(buffer)); ) {
+      yield buffer.slice(0, m.index);
+      buffer = buffer.slice(m.index + m[0].length);
     }
   }
+  // 断在一个多字节字符中间时，剩下的字节也要出来
+  buffer += decoder.decode();
   if (buffer) yield buffer.replace(/\r$/, "");
   yield "";
 }

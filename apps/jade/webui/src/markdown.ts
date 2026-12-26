@@ -43,7 +43,8 @@ let temml: typeof import("temml").default | undefined;
 let loadingMath: Promise<void> | undefined;
 let mathFailure: string | undefined;
 const [mathRevision, setMathRevision] = createSignal(0);
-const mathVersion = () => mathRevision();
+/** 数学引擎的版本：读到它的 Solid 视图在 Temml 加载完后重新渲染 */
+export const mathVersion = () => mathRevision();
 
 /** 按需加载 Temml 及其样式；并发的公式和测试共用同一个 Promise */
 export function loadMath(): Promise<void> {
@@ -78,6 +79,20 @@ export function highlight(code: string, lang?: string): string {
     }
   }
   return escapeHtml(code);
+}
+
+/** 短的代码高亮很快，不用记 */
+const REMEMBER_MIN = 500;
+/** 最近高亮过的几块。流式输出时最后两块每次都重新渲染：写完的代码块后面接着写字时，不用每来一段就重新高亮它 */
+const recent = new Map<string, string>();
+function highlightAgain(code: string, lang?: string): string {
+  if (code.length < REMEMBER_MIN) return highlight(code, lang);
+  const key = `${lang ?? ""}\n${code}`;
+  const html = recent.get(key) ?? highlight(code, lang);
+  recent.delete(key);
+  recent.set(key, html);
+  if (recent.size > 3) recent.delete(recent.keys().next().value!);
+  return html;
 }
 
 /** 按文件名猜语言（code 块没给 lang 时） */
@@ -244,7 +259,7 @@ function create(html: boolean) {
     html,
     linkify: true,
     breaks: false,
-    highlight: (code, lang) => `<pre class="code"><code>${highlight(code, lang || undefined)}</code></pre>`,
+    highlight: (code, lang) => `<pre class="code"><code>${highlightAgain(code, lang || undefined)}</code></pre>`,
   });
   // 中文里加粗的字以标点结尾、后面紧跟汉字（"**列表项（一）**说明"）时，CommonMark 不认收尾的 **，星号原样显示：这个插件放宽了这条规则
   md.use(cjkFriendly);
@@ -352,7 +367,7 @@ export function onCodeAction(e: MouseEvent): boolean {
   void navigator.clipboard?.writeText(code?.textContent ?? "").then(() => {
     btn.classList.add("copied");
     setTimeout(() => btn.classList.remove("copied"), 1500);
-  });
+  }).catch(() => {});
   return true;
 }
 
@@ -385,7 +400,9 @@ const ATTRS = new Set(
 export function keepAttr(name: string, value: string): boolean {
   const n = name.toLowerCase();
   if (!ATTRS.has(n)) return false;
-  const v = value.replace(/[\t\n\r]/g, "").trim().toLowerCase();
+  // 开头的控制字符浏览器也去掉
+  // eslint-disable-next-line no-control-regex
+  const v = value.replace(/[\t\n\r]/g, "").replace(/^[\u0000-\u0020]+/, "").trim().toLowerCase();
   const scheme = /^([a-z][a-z0-9+.-]*):/.exec(v)?.[1];
   if ((n === "href" || n === "src") && /^[\\/]{2}/.test(v)) return false;
   if (n === "href") return !scheme || scheme === "http" || scheme === "https" || scheme === "mailto";
@@ -408,7 +425,11 @@ export function sanitize(root: DocumentFragment | Element): void {
       el.replaceWith(...el.childNodes);
       continue;
     }
-    for (const a of [...el.attributes]) if (!keepAttr(a.name, a.value)) el.removeAttribute(a.name);
+    for (const a of [...el.attributes]) {
+      const n = a.name.toLowerCase();
+      // href 只给 <a>：有的浏览器里 MathML 的任何标签带上它都是链接，点了整个窗口跳走
+      if (!keepAttr(n, a.value) || (n === "href" && tag !== "a") || (n === "src" && tag !== "img")) el.removeAttribute(a.name);
+    }
     // 链接都在系统浏览器里打开（同 link_open 规则）
     if (tag === "a") {
       el.setAttribute("target", "_blank");
@@ -429,6 +450,38 @@ export interface Streamed {
   frozen: number;
   /** 上次渲染时的数学引擎版本：Temml 异步加载完后版本变了，已经冻住的块里可能有公式，要整段重画 */
   math?: number;
+  /** 最后一块是还没写完的长代码块时：从第几个字符起还没定下来（总在行首），收尾的行是什么样，什么语言 */
+  open?: { at: number; close: RegExp; lang: string | undefined };
+}
+
+/** 没写完的代码块长过这么多个字符，就一截一截地接，不再每次整块重新高亮、排版 */
+const OPEN_MIN = 2000;
+/** 接上去的一截多长就定下来 */
+const PIECE = 1500;
+
+export interface StreamStep {
+  reset: boolean;
+  append: string;
+  tail: string;
+  /**
+   * 没写完的长代码块接着写：append、tail 是空的，页面上的都不动，往最后一个代码块里接（append 定下来了，tail 换掉上次的 tail）。
+   * 一截一截地高亮，跨截的多行注释、模板字符串颜色可能不对；代码块写完时整块重新渲染，就对了
+   */
+  code?: { append: string; tail: string };
+}
+
+/** 接着写没写完的代码块；收尾了、不是代码块时 undefined，照平常的来 */
+function streamCode(st: Streamed): StreamStep["code"] {
+  const open = st.open;
+  if (!open) return undefined;
+  const fresh = st.text.slice(open.at);
+  if (open.close.test(fresh)) {
+    st.open = undefined;
+    return undefined;
+  }
+  const end = fresh.length > PIECE ? fresh.lastIndexOf("\n") + 1 : 0;
+  open.at += end;
+  return { append: end ? highlight(fresh.slice(0, end), open.lang) : "", tail: highlight(fresh.slice(end), open.lang) };
 }
 
 export const newStreamed = (): Streamed => ({ text: "", frozen: 0 });
@@ -437,14 +490,19 @@ export const newStreamed = (): Streamed => ({ text: "", frozen: 0 });
  * 喂进这次的全文。reset：和上次的不是接着的（换了一段），之前渲染的全扔掉；
  * append：新结束的块的 HTML，接在已有的后面；tail：最后一块的 HTML，换掉上次的 tail
  */
-export function streamMarkdown(st: Streamed, raw: string): { reset: boolean; append: string; tail: string } {
+export function streamMarkdown(st: Streamed, raw: string): StreamStep {
   // 和 markdown-it 一样统一换行，偏移才对得上它的行号
   const text = raw.replace(/\r\n?/g, "\n");
   const math = mathVersion();
   const reset = !text.startsWith(st.text) || (st.math !== undefined && st.math !== math);
-  if (reset) st.frozen = 0;
+  if (reset) {
+    st.frozen = 0;
+    st.open = undefined;
+  }
   st.text = text;
   st.math = math;
+  const more = streamCode(st);
+  if (more) return { reset, append: "", tail: "", code: more };
   const rest = text.slice(st.frozen);
   const env = {};
   const tokens = md.parse(rest, env);
@@ -461,13 +519,32 @@ export function streamMarkdown(st: Streamed, raw: string): { reset: boolean; app
   }
   if (seen < 2) last = 0;
   const line = last > 0 ? tokens[last]!.map![0] : 0;
-  if (line === 0) return { reset, append: "", tail: md.renderer.render(tokens, md.options, env) };
-  let offset = 0;
-  for (let n = 0; n < line; n++) offset = rest.indexOf("\n", offset) + 1;
+  // 从第 from 行数到第 to 行，at 是第 from 行开始的地方
+  const lineAt = (to: number, from = 0, at = 0) => {
+    for (let n = from; n < to; n++) at = rest.indexOf("\n", at) + 1;
+    return at;
+  };
+  const offset = lineAt(line);
+  // 最后是没写完的长代码块（开头一行没缩进的）：这次画到最后一个换行为止，后面的一截一截接
+  let code: StreamStep["code"];
+  const t = tokens.at(-1);
+  if (t?.type === "fence" && t.level === 0 && t.map && t.content.length > OPEN_MIN) {
+    const start = lineAt(t.map[0], line, offset);
+    const close = new RegExp(`^ {0,3}\\${t.markup[0]}{${t.markup.length},}[ \\t]*$`, "m");
+    const body = lineAt(t.map[0] + 1, t.map[0], start);
+    if (rest.startsWith(t.markup, start) && !close.test(rest.slice(body))) {
+      const end = rest.lastIndexOf("\n") + 1;
+      t.content = rest.slice(body, end);
+      st.open = { at: st.frozen + end, close, lang: t.info.trim().split(/\s+/)[0] || undefined };
+      code = streamCode(st);
+    }
+  }
+  if (line === 0) return { reset, append: "", tail: md.renderer.render(tokens, md.options, env), ...(code ? { code } : {}) };
   st.frozen += offset;
   return {
     reset,
     append: md.renderer.render(tokens.slice(0, last), md.options, env),
     tail: md.renderer.render(tokens.slice(last), md.options, env),
+    ...(code ? { code } : {}),
   };
 }

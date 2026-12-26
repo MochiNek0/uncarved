@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Message, ToolContext } from "uncarved";
-import { latestTodos, renderTodos, STALE_AFTER, todoPanel, todoRenderer, todoTool } from "../plugins/todo/index.ts";
+import todo, { latestTodos, renderTodos, STALE_AFTER, todoPanel, todoRenderer, todoTool } from "../plugins/todo/index.ts";
 import { msg, resultText, say, scripted, turn, use } from "./scripted-host.ts";
 
 /** 只测别的行为时关掉一轮结束时的提醒（它会再发一轮） */
@@ -70,6 +70,24 @@ describe("todo_write", () => {
     await tool.execute({ todos: [{ content: "one", status: "pending" }] }, ctx);
     await tool.execute({ todos: "nope" }, ctx);
     expect(seen).toEqual([[{ content: "one", status: "pending" }]]);
+  });
+
+  test("the panel is put away at the end of every turn", () => {
+    const panels: unknown[] = [];
+    const hooks: { point: string; fn: (e: unknown) => unknown }[] = [];
+    void todo.session!({
+      plugin: "jade/todo",
+      config: { finishReminder: false },
+      session: { id: "s", afterTurn: () => {} },
+      kernel: { tool: () => {}, hook: (h: (typeof hooks)[number]) => void hooks.push(h) },
+      panel: (t: unknown) => panels.push(t),
+    } as never);
+    const emit = (type: string) => hooks.filter((h) => h.point === "event").forEach((h) => h.fn({ type, data: {} }));
+    emit("tool.completed");
+    expect(panels).toEqual([]);
+    emit("turn.ended");
+    emit("turn.ended");
+    expect(panels).toEqual([undefined, undefined]);
   });
 
   test("runs in a session without asking", async () => {

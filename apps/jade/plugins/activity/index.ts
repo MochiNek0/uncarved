@@ -15,7 +15,7 @@ export default definePlugin({
     const source = {
       // 旧版 jade 没有 logs、history：列不出会话，方块图是空的
       logs: async () => (jade.logs && jade.history ? jade.logs() : undefined),
-      history: (session: string, from?: number) => jade.history!(session, from),
+      history: (session: string, from?: number) => jade.history!(session, from, { media: false }),
     };
     // 日志删了就数不到了：删之前先数完存下来。旧版 jade 没有 beforeDelete，只能存下上次数过的
     jade.beforeDelete?.(() => archiveActivity(source, ctx.home, ctx.service<Cost>("cost@1")));

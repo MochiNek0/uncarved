@@ -5,14 +5,14 @@
 
 import type { RpcHandler } from "@uncarved/jade-api/rpc";
 import { batch, createSignal } from "solid-js";
-import { createStore, produce } from "solid-js/store";
+import { createStore, produce, unwrap } from "solid-js/store";
 import { messages } from "./i18n.ts";
-import { Connection, type Spawn } from "./jade.ts";
-import { type AskParams, type CardBlock, type FileChange, type InitializeResult, type InputParams, type Item, type Opened, PROTOCOL, type SelectParams, type SessionSummary, type Text } from "./protocol.ts";
+import { Connection, Lost, type Spawn } from "./jade.ts";
+import { type AskParams, type CardBlock, digest, type FileChange, type InitializeResult, type InputParams, type Item, type Opened, PROTOCOL, type Same, type SelectParams, type SessionSummary, type Text } from "./protocol.ts";
 import { linkPath, panel } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { slots } from "./slots.ts";
-import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, keyOf, putPage, type SettingsPage, type Toast } from "./store.ts";
+import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, isNote, keyOf, putPage, refreshPage, resetLive, type SettingsPage, type Toast, type Phase } from "./store.ts";
 
 const m = messages(
   {
@@ -27,13 +27,13 @@ const m = messages(
     keptMany: (n: number) => `${n} sessions are open in another jade and were not deleted. Close them there first.`,
     thisSession: "this session",
     deleteSession: "Delete this session?",
-    deleteSessionDetail: "The conversation is deleted for good, with its sub-agents' conversations. Files it changed stay as they are.",
+    deleteSessionDetail: "The conversation is deleted for good, with its sub-agents' conversations and the files uploaded to it. Files it changed stay as they are.",
     restartBusy: "Restart this workspace now?",
     restartAllBusy: "Restart Jade now?",
-    restartAllBusyDetail: "A reply or a background job is still running. Restarting Jade stops it and restarts every workspace.",
-    restartBusyDetail: "A reply or a background job is still running here. Restarting stops it; the conversations reopen afterwards.",
+    restartAllBusyDetail: "A reply or a background job is still running, here or on another device. Restarting Jade stops it and restarts every workspace.",
+    restartBusyDetail: "A reply or a background job is still running in this workspace, here or on another device. Restarting stops it; the conversations reopen afterwards.",
     restart: "Restart",
-    deleteFolderSessions: (n: number) => `Its ${n === 1 ? "session is" : `${n} sessions are`} deleted for good. The folder and its files are not touched.`,
+    deleteFolderSessions: (n: number) => `Its ${n === 1 ? "session is" : `${n} sessions are`} deleted for good, with the files uploaded to them. The folder and its files are not touched.`,
     deleteFolderEmpty: "It has no sessions; it is only removed from the sidebar. The folder and its files are not touched.",
     deleteFolder: "Remove this folder from Jade?",
     installed: "jade is installed.",
@@ -44,6 +44,9 @@ const m = messages(
     notNow: "Not now",
     subAgent: "Sub-agent",
     earlierGone: "The earlier content of this file is not kept.",
+    reconnecting: "Not connected to jade right now. It reconnects by itself; try again in a moment.",
+    maybeNotSent: "The connection was lost while sending. Check the conversation to see whether the message arrived before sending it again.",
+    notReopened: (title: string, why: string) => `"${title}" could not be reopened after reconnecting: ${why}`,
   },
   {
     delete: "删除",
@@ -57,13 +60,13 @@ const m = messages(
     keptMany: (n) => `${n} 个会话在另一个 jade 里开着，没有删除。先在那边关掉它们。`,
     thisSession: "这个会话",
     deleteSession: "删除这个会话？",
-    deleteSessionDetail: "这段对话会被永久删除，连同它的子 Agent 的对话。它改过的文件保持原样。",
+    deleteSessionDetail: "这段对话会被永久删除，连同它的子 Agent 的对话和上传到里面的文件。它改过的文件保持原样。",
     restartBusy: "现在重启这个工作区？",
     restartAllBusy: "现在重启 Jade？",
-    restartAllBusyDetail: "还有回复或后台任务在运行。重启 Jade 会把它停掉，所有工作区都会重启。",
-    restartBusyDetail: "这里还有回复或后台任务在运行，重启会把它停掉；对话之后会重新打开。",
+    restartAllBusyDetail: "这里或别的设备上还有回复或后台任务在运行。重启 Jade 会把它停掉，所有工作区都会重启。",
+    restartBusyDetail: "这里或别的设备上，这个工作区还有回复或后台任务在运行，重启会把它停掉；对话之后会重新打开。",
     restart: "重启",
-    deleteFolderSessions: (n) => `它的 ${n} 个会话会被永久删除。文件夹和里面的文件不会动。`,
+    deleteFolderSessions: (n) => `它的 ${n} 个会话会被永久删除，连同上传到里面的文件。文件夹和里面的文件不会动。`,
     deleteFolderEmpty: "它没有会话，只是从侧栏里拿掉。文件夹和里面的文件不会动。",
     deleteFolder: "从 Jade 里移除这个文件夹？",
     installed: "jade 装好了。",
@@ -74,6 +77,9 @@ const m = messages(
     notNow: "先不",
     subAgent: "子 Agent",
     earlierGone: "这个文件之前的内容没有保存。",
+    reconnecting: "现在没连上 jade，正在自动重连，稍后再试。",
+    maybeNotSent: "发送时连接断了。先看看对话里有没有这条消息，再决定要不要重发。",
+    notReopened: (title, why) => `重连后打不开“${title}”：${why}`,
   },
 );
 
@@ -85,6 +91,9 @@ const DRAFT_MS = 200;
 const LISTED = 10;
 /** 重启工作区时最多等旧的 jade 退出这么久（Tauri 那边关掉 stdin 5 s 后结束它），过了照样起新的 */
 const EXIT_WAIT_MS = 8000;
+/** 断线后马上重连一次，还不行就隔 1、2、4……秒再试，最多隔这么久 */
+const RETRY_MS = 1000;
+const RETRY_MAX_MS = 30_000;
 /**
  * 窗口还不认识的会话的通知（desktop.md 3：可能比 session/open 的回复、session/replaced 先到）先收着，会话建好时补上。
  * 每个会话最多收这么多条，从第一条起最多收这么久（AppOptions.earlyMs）
@@ -113,6 +122,12 @@ export interface AppOptions {
   /** 还不认识的会话的通知最多收着多久（默认 60 s，测试用得短） */
   earlyMs?: number;
   storage?: Storage;
+  /** 重连不上时问一次：再试也没用（jade --web 重启过，令牌变了）就给出原因，否则 undefined */
+  refused?: () => Promise<string | undefined>;
+  /** 现在别重连（手机上的页面在后台：没人看，一直试只是费电）；回到前台时要叫 wake */
+  idle?: () => boolean;
+  /** 重连的第一次间隔（默认 1 s，测试用得短） */
+  retryMs?: number;
   /**
    * 窗口不出现在截图里（true）或恢复（false）：有 jade 在操作电脑（window/conceal）时才藏。
    * resolve 时已经生效；不给时（测试）什么也不做
@@ -156,6 +171,9 @@ export interface Attachment {
   url: string;
 }
 
+/** 一条消息最多发这么多次：每次都断在中间的（网太差，图片传不完）不一直重来 */
+const SENDS = 3;
+
 export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const client = options.client ?? { name: "jade-desktop", version: "0.1.0" };
   const idleMs = options.idleMs ?? 10 * 60 * 1000;
@@ -182,6 +200,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       concealed = want;
       await options.conceal?.(want).catch(() => {});
     }));
+  /** 正在重连的工作区（recover）。wake：别等了，马上再试；closed：断着的时候关掉的会话，连上后告诉 jade */
+  const recovering = new Map<string, { done: Promise<void>; wake: () => void; closed: string[]; unwatched: string[] }>();
   /** 工作区闲下来的时间：到 idleMs 就结束它的 jade */
   const idleSince = new Map<string, number>();
   /** 对话框的 key → 回答它 */
@@ -209,10 +229,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
    * 不然它的 job/add、job/remove 落在同一个工作区键下，和已经起来的新进程的 job 1 混在一起（forgetWs 收掉的又回来）
    */
   const retired = new WeakSet<object>();
-  const retire = (c: Connection) => {
+  const retire = (c: Connection, restart = false) => {
     const proc = procOf.get(c);
     if (proc) retired.add(proc);
-    c.close();
+    c.close(restart);
   };
 
   /** 收着一条还不认识的会话的通知 */
@@ -304,6 +324,15 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         soonRefresh();
         return undefined;
       }
+      // 各台设备上开着的会话（jade --web 自己发的，plugins/webui/server.ts）
+      if (method === "sessions/open") {
+        const { sessions } = params as { sessions: { session: string; cwd: string; phase: Phase; title?: string; jobs?: true }[] };
+        batch(() => {
+          for (const x of sessions) if (x.title) ensureWorkspace(x.cwd, false);
+          update((a) => void (a.live = Object.fromEntries(sessions.map((x) => [x.session, { ws: keyOf(x.cwd), phase: x.phase, ...(x.title ? { title: x.title } : {}), ...(x.jobs ? { jobs: x.jobs } : {}) }]))));
+        });
+        return undefined;
+      }
       const sid = (params as { session?: unknown } | undefined)?.session;
       if (typeof sid === "string" && SESSION_NOTICES.has(method) && !state.sessions[sid]) {
         hold(sid, ws, method, params);
@@ -364,25 +393,53 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /** 工作区的 jade：没起就起，握手。起不来时 undefined（原因记在工作区上） */
   function connect(ws: string): Promise<Connection | undefined> {
+    const again = recovering.get(ws);
+    if (again) return again.done.then(() => conns.get(ws));
     const have = conns.get(ws);
     if (have) return Promise.resolve(have);
     let p = starting.get(ws);
     if (p) return p;
-    p = start(ws).finally(() => starting.delete(ws));
+    p = start(ws).finally(() => {
+      starting.delete(ws);
+      forgetLive();
+    });
     starting.set(ws, p);
     return p;
   }
 
-  async function start(ws: string): Promise<Connection | undefined> {
-    const cwd = state.workspaces[ws]!.cwd;
+  /** 一个连接都没有了：各台设备上开着的会话（live）不会再有人告诉这里，不留着旧的 */
+  const forgetLive = () => {
+    if (!conns.size && !starting.size && !recovering.size && Object.keys(state.live).length) update((a) => void (a.live = {}));
+  };
+
+  /** 工作区的 jade 没了（退出、再也连不上）：它的会话都没了 */
+  const gone = (ws: string, why: string) =>
     update((a) => {
+      for (const s of Object.values(a.sessions)) if (s.ws === ws) delete a.sessions[s.id];
+      if (a.current && !a.sessions[a.current]) a.current = undefined;
+      if (a.review && !a.sessions[a.review.session]) a.review = undefined;
       const w = a.workspaces[ws]!;
-      w.process = "starting";
-      w.failure = undefined;
+      w.process = "failed";
+      w.failure = why;
     });
-    const fail = (why: unknown) => {
+
+  /** again：断线后重连，界面照旧，不成时抛错（recover 决定怎么办） */
+  async function start(ws: string, again = false): Promise<Connection | undefined> {
+    const cwd = state.workspaces[ws]?.cwd;
+    // 已经从侧栏去掉了
+    if (cwd === undefined) return undefined;
+    const before = state.workspaces[ws]!.info?.hub;
+    if (!again)
       update((a) => {
         const w = a.workspaces[ws]!;
+        w.process = "starting";
+        w.failure = undefined;
+      });
+    const fail = (why: unknown) => {
+      if (again) throw why instanceof Error ? why : new Error(String(why));
+      update((a) => {
+        const w = a.workspaces[ws];
+        if (!w) return;
         w.process = "failed";
         w.failure = why instanceof Error ? why.message : String(why);
       });
@@ -398,7 +455,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       if (options.setup && !state.setup) void findJade(false);
       return fail(e);
     }
-    void c.exited.then(({ code, stderr }) => {
+    void c.exited.then(({ code, stderr, lost }) => {
       // 退出了的 jade 不再操作电脑：它没说用完的也算用完
       if (concealing.delete(proc)) void syncConceal();
       if (conns.get(ws) !== c) return;
@@ -406,15 +463,15 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       bumpConns();
       idleSince.delete(ws);
       forgetWs(ws);
-      // 不是我们让它退的：它的会话都没了
-      update((a) => {
-        for (const s of Object.values(a.sessions)) if (s.ws === ws) delete a.sessions[s.id];
-        if (a.current && !a.sessions[a.current]) a.current = undefined;
-        if (a.review && !a.sessions[a.review.session]) a.review = undefined;
-        const w = a.workspaces[ws]!;
-        w.process = "failed";
-        w.failure = `${m().exited(code)}${stderr ? `\n\n${stderr}` : ""}`;
-      });
+      // 只是连接断了：jade 还在，会话留着，重连（正在重连时又断的，recover 自己接着试）
+      if (lost) {
+        if (!recovering.has(ws)) void recover(ws);
+        return;
+      }
+      // 不是我们让它退的
+      endRecovery(ws);
+      gone(ws, `${m().exited(code)}${stderr ? `\n\n${stderr}` : ""}`);
+      forgetLive();
     });
     let info: InitializeResult;
     try {
@@ -424,10 +481,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         c.close();
         return fail(m().protocolMismatch(info.jade, info.protocol, PROTOCOL));
       }
-      update((a) => {
-        const w = a.workspaces[ws]!;
-        Object.assign(w, { process: "ready", info });
-      });
+      // 等的时候文件夹从侧栏去掉了：不要它了
+      if (!state.workspaces[ws]) {
+        c.close();
+        return undefined;
+      }
+      update((a) => void Object.assign(a.workspaces[ws]!, { process: "ready", info }));
       conns.set(ws, c);
       resubscribe(ws, c, info);
       bumpConns();
@@ -435,8 +494,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       c.close();
       return fail(e);
     }
-    void refreshList();
-    void extras(ws, c, info);
+    // 重连的由 reopen 最后取
+    if (!again) void refreshList();
+    // 接回同一个 jade 进程：命令这些还是原来那份
+    const w = state.workspaces[ws]!;
+    const had = w.commands && (w.completions || !info.services.completions) && (w.keys || !info.services.keys);
+    if (!again || !before || before !== info.hub || !had) void extras(ws, c, info);
     return c;
   }
 
@@ -447,6 +510,172 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
    * page.commands、status.commands 声明（slots.hiddenCommands）。
    */
   const WINDOW_HAS = new Set(["resume", "clear", "copy"]);
+
+  /** 不再重连（连上了、放弃了、用户关掉了工作区） */
+  function endRecovery(ws: string) {
+    const r = recovering.get(ws);
+    if (!r) return;
+    recovering.delete(ws);
+    r.wake();
+    update((a) => void (a.workspaces[ws] && (a.workspaces[ws].lost = undefined)));
+  }
+
+  /** 和 jade --web 的连接断了：一直试到连上，把开着的会话重新接上。jade 真的没了、令牌变了时放弃 */
+  async function recover(ws: string) {
+    let finish!: () => void;
+    /** 正在连的时候叫过 wake：这次不成就马上再试，不等间隔 */
+    let soon = false;
+    let rouse = () => {};
+    const me = {
+      done: new Promise<void>((r) => (finish = r)),
+      wake: () => {
+        soon = true;
+        rouse();
+      },
+      closed: [] as string[],
+      unwatched: [] as string[],
+    };
+    recovering.set(ws, me);
+    update((a) => void (a.workspaces[ws] && (a.workspaces[ws].lost = true)));
+    const mine = () => recovering.get(ws) === me;
+    const base = options.retryMs ?? RETRY_MS;
+    try {
+      for (let n = 0; mine(); n++) {
+        const idle = options.idle?.() === true;
+        if ((n || idle) && !soon)
+          await new Promise<void>((r) => {
+            const t = idle ? undefined : setTimeout(r, Math.min(RETRY_MAX_MS, base * 2 ** (n - 1)));
+            rouse = () => {
+              clearTimeout(t);
+              r();
+            };
+          });
+        // 叫醒的：间隔从头算
+        if (soon) n = 0;
+        soon = false;
+        if (!mine()) return;
+        try {
+          const c = (await start(ws, true))!;
+          // 连上之前工作区被关掉了
+          if (!mine()) {
+            if (conns.get(ws) === c) stop(ws);
+            else retire(c);
+            return;
+          }
+          await reopen(ws, c, me.closed, me.unwatched);
+          if (conns.get(ws) === c) return;
+        } catch (e) {
+          if (!mine()) return;
+          let why: string | undefined;
+          if (!(e instanceof Lost)) why = e instanceof Error ? e.message : String(e);
+          // 一直没连上的不用问：令牌不对时对面马上就拒绝。问的时候被叫醒就不等了，马上再试
+          else if (!e.timedOut && !soon) {
+            const woken = new Promise<undefined>((r) => (rouse = () => r(undefined)));
+            why = await Promise.race([options.refused?.().catch(() => undefined), woken]);
+          }
+          if (why && mine()) {
+            const c = conns.get(ws);
+            conns.delete(ws);
+            bumpConns();
+            if (c) retire(c);
+            return gone(ws, why);
+          }
+        }
+      }
+    } finally {
+      if (mine()) endRecovery(ws);
+      forgetLive();
+      finish();
+    }
+  }
+
+  /** 重连上了：开着的会话重新打开、取最近的一页，其余的状态 jade --web 补发。又断了时抛 Lost */
+  async function reopen(ws: string, c: Connection, closed: string[], unwatched: string[]) {
+    const open = Object.values(state.sessions).filter((s) => s.ws === ws && !s.loading);
+    const one = async (id: string, watched: boolean) => {
+      if (!state.sessions[id]) return;
+      update((a) => void (a.sessions[id] && resetLive(a.sessions[id])));
+      let page: { items: Item[]; more: boolean };
+      let opened: Opened | undefined;
+      try {
+        if (watched) page = await latest(c, "session/watch", id);
+        else {
+          opened = await c.request<Opened>("session/open", { resume: id });
+          page = await latest(c, "session/items", id);
+        }
+      } catch (e) {
+        if (e instanceof Lost) throw e;
+        await replaceLost(ws, c, id, e);
+        return;
+      }
+      update((a) => {
+        const s = a.sessions[id];
+        if (!s) return;
+        if (opened?.title) s.title = opened.title;
+        refreshPage(s, page.items, page.more);
+      });
+      if (opened?.held && state.sessions[id]) void afterRecovery(ws, () => adopt(ws, opened));
+    };
+    // 几个会话一起接，不一个等一个；先开会话，再看它们的子 Agent。都有了结果才往下走：又断了时不留半截的和下一次重连混在一起
+    for (const watched of [false, true]) {
+      const done = await Promise.allSettled(open.filter((s) => !!s.watch === watched).map((s) => one(s.id, watched)));
+      for (const r of done) if (r.status === "rejected") throw r.reason;
+    }
+    // 断着的时候关掉的：子 Agent 先不再跟着，再关会话
+    for (const [method, ids] of [["session/unwatch", unwatched], ["session/close", closed]] as const) {
+      for (const id of ids) {
+        await c.request(method, { session: id }).catch((e) => {
+          if (e instanceof Lost) throw e;
+        });
+      }
+    }
+    // 断着的时候别的设备可能开了新会话、改了标题
+    void refreshList();
+  }
+
+  /** 重连后最近的一页：带上手里这些项的摘要，jade 只发变了的，没变的用手里的（protocol.ts 的 digest） */
+  async function latest(c: Connection, method: "session/items" | "session/watch", id: string): Promise<{ items: Item[]; more: boolean }> {
+    const have = new Map(unwrap(state.sessions[id]?.items ?? []).filter((i) => i.kind !== "print").slice(-PAGE).map((i) => [i.id, i]));
+    const known = Object.fromEntries([...have].map(([k, i]) => [k, digest(i)]));
+    const page = await c.request<{ items: (Item | Same)[]; more: boolean }>(method, { session: id, limit: PAGE, ...(have.size ? { known } : {}) });
+    return { items: page.items.map((i) => ("same" in i ? have.get(i.id)! : i)), more: page.more };
+  }
+
+  /** 重连后打不开的会话：还没说过话的（日志里没有它）换一个新的，写了一半的字带过去；别的关掉，说明原因 */
+  async function replaceLost(ws: string, c: Connection, id: string, why: unknown) {
+    const s = state.sessions[id];
+    if (!s) return;
+    if (!s.watch && s.items.every(isNote)) {
+      const next = await c.request<Opened>("session/open").catch((e) => {
+        if (e instanceof Lost) throw e;
+        return undefined;
+      });
+      if (next) {
+        update((a) => {
+          apply(a, ws, "session/replaced", { session: id, next });
+          const t = a.sessions[next.session];
+          if (t) Object.assign(t, { loading: undefined, was: id });
+        });
+        flushEarly(next.session);
+        return;
+      }
+    }
+    const title = s.title ?? m().thisSession;
+    const quiet = !!s.watch;
+    update((a) => dropSession(a, id));
+    if (!quiet) toast(m().notReopened(title, why instanceof Error ? why.message : String(why)));
+  }
+
+  /** 这一次重连完了、还连着时做 */
+  async function afterRecovery(ws: string, fn: () => Promise<void>) {
+    await recovering.get(ws)?.done;
+    if (conns.has(ws)) await fn();
+  }
+
+  /** 网络回来了、页面回到前台：正在重连的不等了，马上再试 */
+  const wake = () => {
+    for (const r of recovering.values()) r.wake();
+  };
 
   /** 握手后：命令、补全的触发字符、插件的键（取不到的就没有） */
   async function extras(ws: string, c: Connection, info: InitializeResult) {
@@ -470,6 +699,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /** 关掉一个工作区的 jade（它会关好会话，之后还能恢复） */
   function stop(ws: string) {
+    endRecovery(ws);
     const c = conns.get(ws);
     conns.delete(ws);
     bumpConns();
@@ -481,9 +711,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       const w = a.workspaces[ws];
       if (w && w.process !== "failed") w.process = "stopped";
     });
+    forgetLive();
   }
 
   const request = async <T>(ws: string, method: string, params: Record<string, unknown> = {}): Promise<T> => {
+    // 正在重连：不等（可能很久），说明白
+    if (recovering.has(ws)) throw new Error(m().reconnecting);
     const c = await connect(ws);
     if (!c) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
     idleSince.delete(ws);
@@ -497,9 +730,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
   };
 
+  /** 别的设备上（这一页没开着的会话）有没有事在做：几个页面共用一个 jade，重启会把它们的也停掉 */
+  const liveBusy = (ws?: string) => Object.values(state.live).some((x) => (ws === undefined || x.ws === ws) && (x.phase === "busy" || x.phase === "attention" || x.jobs === true));
+
   /** 重启整个 jade --web（桌面版装好 jade 的新版本后）之前：哪个工作区有会话在跑、有后台任务时先问 */
   async function confirmRestartAll(ws: string): Promise<boolean> {
-    const busy = Object.values(state.sessions).some((s) => s.busy && !s.watch) || Object.values(state.jobs).some((j) => !j.done);
+    const busy = Object.values(state.sessions).some((s) => s.busy && !s.watch) || Object.values(state.jobs).some((j) => !j.done) || liveBusy();
     if (!busy) return true;
     const answer = await ask(ws, "select", { title: m().restartAllBusy, detail: m().restartAllBusyDetail, options: [{ label: m().restart, value: "restart" }, { label: m().cancel, value: "cancel", current: true }] } as SelectParams & InputParams, undefined, { icon: "update" });
     return answer === "restart";
@@ -510,10 +746,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
    * 用户取消时返回 false
    */
   async function restartWorkspace(ws: string): Promise<boolean> {
+    if (recovering.has(ws)) throw new Error(m().reconnecting);
     const c = conns.get(ws);
     if (!c) return (await connect(ws)) !== undefined;
     const open = Object.values(state.sessions).filter((s) => s.ws === ws && !s.watch);
-    const busy = open.some((s) => s.busy) || Object.values(state.jobs).some((j) => j.ws === ws && !j.done);
+    const busy = open.some((s) => s.busy) || Object.values(state.jobs).some((j) => j.ws === ws && !j.done) || liveBusy(ws);
     if (busy) {
       const answer = await ask(ws, "select", { title: m().restartBusy, detail: m().restartBusyDetail, options: [{ label: m().restart, value: "restart" }, { label: m().cancel, value: "cancel", current: true }] } as SelectParams & InputParams, undefined, { icon: "update" });
       if (answer !== "restart") return false;
@@ -530,7 +767,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       const w = a.workspaces[ws];
       if (w) w.process = "starting";
     });
-    retire(c);
+    retire(c, true);
     forgetWs(ws);
     // 旧进程一直不退（Windows 上 jade.cmd 起的 node 之类）也不一直等
     await Promise.race([exited, new Promise((r) => setTimeout(r, EXIT_WAIT_MS))]);
@@ -604,8 +841,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }, 100);
   }
 
+  /** 一个连着的 jade 都没有，这个工作区的正在重连：要问 jade 的事直接说，不等（可能很久） */
+  const offline = (ws: string) => !conns.size && recovering.has(ws);
+
   /** 侧栏里给会话改名：空的回到自动的标题。改名记在全局的会话索引里，用哪个起着的 jade 都行 */
   async function renameSession(ws: string, id: string, title: string) {
+    if (offline(ws)) return void toast(m().reconnecting);
     const name = title.replace(/\s+/g, " ").trim();
     const before = state.sessions[id]?.title;
     // 先显示新名字，不等 jade；失败时放回去
@@ -768,17 +1009,41 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /** 用来删会话的 jade：已经起着、能删的任意一个（日志是全局的），没有就起这个工作区的 */
   async function remover(ws: string): Promise<Connection> {
+    if (offline(ws)) throw new Error(m().reconnecting);
     const running = [...conns].find(([k]) => state.workspaces[k]?.info?.services.delete);
     const c = running?.[1] ?? (await connect(ws));
     if (!c) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
     return c;
   }
 
-  /** 删掉这些会话：窗口里开着的先关掉，再让 jade 删日志。别的 jade 开着的删不了，说一声 */
-  async function removeSessions(ws: string, ids: string[]) {
-    for (const id of ids) if (state.sessions[id]) await closeSession(id);
+  /** 做 fn 的时候侧栏里这些（会话、文件夹）写着"正在删除"：jade 删之前要看一遍全部日志，日志多时要等一会儿 */
+  async function whileRemoving(keys: string[], fn: () => Promise<void>) {
+    update((a) => {
+      for (const k of keys) a.removing[k] = true;
+    });
     try {
-      const { kept } = await (await remover(ws)).request<{ deleted: string[]; kept: string[] }>("session/delete", { sessions: ids });
+      await fn();
+    } finally {
+      update((a) => {
+        for (const k of keys) delete a.removing[k];
+      });
+    }
+  }
+
+  /** 删掉这些会话：窗口里开着的先关掉，再让 jade 删日志。别的 jade 开着的删不了，说一声 */
+  const removeSessions = (ws: string, ids: string[]) => whileRemoving(ids, () => deleteLogs(ws, ids));
+
+  async function deleteLogs(ws: string, ids: string[]) {
+    try {
+      // 删不了时（正在重连）窗口里开着的不关
+      const c = await remover(ws);
+      for (const id of ids) if (state.sessions[id]) await closeSession(id);
+      const { deleted, kept } = await c.request<{ deleted: string[]; kept: string[] }>("session/delete", { sessions: ids });
+      // 下面重取列表失败时，删了的也不再列出来
+      const gone = new Set(deleted);
+      update((a) => {
+        for (const w of Object.values(a.workspaces)) if (w.sessions.some((x) => gone.has(x.id))) w.sessions = w.sessions.filter((x) => !gone.has(x.id));
+      });
       if (kept.length === 1) toast(m().keptOne, "warning");
       else if (kept.length > 1) toast(m().keptMany(kept.length), "warning");
     } catch (e) {
@@ -808,15 +1073,17 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     for (const s of Object.values(state.sessions)) if (s.ws === ws && !s.watch && !ids.includes(s.id)) ids.push(s.id);
     const detail = ids.length ? m().deleteFolderSessions(ids.length) : m().deleteFolderEmpty;
     if (!(await confirmDelete(ws, m().deleteFolder, w.cwd, detail))) return;
-    if (ids.length) await removeSessions(ws, ids);
-    if (w.pinned) await removeFolder(ws);
-    else {
-      stop(ws);
-      update((a) => {
-        if (a.workspaces[ws]?.sessions.length === 0) delete a.workspaces[ws];
-        if (a.selected === ws) a.selected = undefined;
-      });
-    }
+    await whileRemoving([ws], async () => {
+      if (ids.length) await removeSessions(ws, ids);
+      if (w.pinned) await removeFolder(ws);
+      else {
+        stop(ws);
+        update((a) => {
+          if (a.workspaces[ws]?.sessions.length === 0) delete a.workspaces[ws];
+          if (a.selected === ws) a.selected = undefined;
+        });
+      }
+    });
   }
 
   /** 选中一个工作区（没有会话开着时显示它的空白页） */
@@ -830,7 +1097,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     if (state.workspaces[ws]?.process === "stopped") void connect(ws);
   }
 
-  const retry = (ws: string) => void connect(ws);
+  const retry = (ws: string) => {
+    const r = recovering.get(ws);
+    if (r) r.wake();
+    else void connect(ws);
+  };
 
   /** 回到没选文件夹的页（方块图）：开着的会话不关 */
   const showOverview = () =>
@@ -916,6 +1187,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     const prev = opening.get(id);
     let settle!: () => void;
     const me = { cancelled: false, done: new Promise<void>((r) => (settle = r)) };
+    /** 它现在用的 id：jade 可能换了一个 */
+    let now = id;
     opening.set(id, me);
     try {
       if (prev) await prev.done;
@@ -932,6 +1205,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
           if (s) delete a.sessions[id];
           a.sessions[opened.session] = { ...emptySession(opened.session, ws), loading: true };
           if (a.current === id) a.current = opened.session;
+          now = opened.session;
         }
         const t = a.sessions[opened.session]!;
         if (opened.title) t.title = opened.title;
@@ -946,7 +1220,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     } catch (e) {
       if (!me.cancelled) {
         update((a) => {
-          if (a.sessions[id]?.loading) dropSession(a, id);
+          if (a.sessions[now]?.loading) dropSession(a, now);
         });
         failed(e);
       }
@@ -989,7 +1263,15 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     try {
       update((a) => dropSession(a, id));
     } finally {
-      if (conns.has(ws)) {
+      const r = recovering.get(ws);
+      if (r) {
+        for (const child of watched) {
+          watching.delete(child);
+          unhold(child);
+        }
+        r.unwatched.push(...watched);
+        r.closed.push(id);
+      } else if (conns.has(ws)) {
         for (const child of watched) {
           watching.delete(child);
           await request(ws, "session/unwatch", { session: child }).catch(() => {});
@@ -1070,19 +1352,52 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     });
   }
 
-  /** 发一条消息（可以带图片）；还没有会话时在选中的工作区里先开一个。没发出去时返回 false（输入框留着内容） */
-  async function submit(text: string, images: Attachment[] = []): Promise<boolean> {
+  /**
+   * session/submit。发到一半断线时不知道 jade 收没收到：重连后带同一个 requestId 再发，收过的 jade --web 不会再交给它。
+   * 重连上的已经是另一个 jade 进程时不再发（它不记得），让用户自己看；发了 SENDS 次都断在中间也不再发
+   */
+  async function send(ws: string, id: string, text: string, images: Attachment[] = []): Promise<void> {
+    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    const params = { session: id, text, ...(images.length ? { images: images.map(({ data, mediaType }) => ({ data, mediaType })) } : {}), requestId };
+    const hub = state.workspaces[ws]?.info?.hub;
+    for (let n = 1; ; n++) {
+      const c = conns.get(ws);
+      try {
+        await request(ws, "session/submit", params);
+        return;
+      } catch (e) {
+        if (!(e instanceof Lost)) throw e;
+        // 请求先被拒绝，之后才开始重连：等它开始，再等它完
+        await c?.exited;
+        await new Promise((r) => setTimeout(r));
+        await recovering.get(ws)?.done;
+        if (n >= SENDS || !hub || state.workspaces[ws]?.info?.hub !== hub || !conns.has(ws) || !state.sessions[id]) throw new Error(m().maybeNotSent);
+      }
+    }
+  }
+
+  /** 发一条消息（可以带图片）；还没有会话时在选中的工作区里先开一个。没发出去时返回 false（输入框留着内容）；to 收到发给了哪个会话 */
+  async function submit(text: string, images: Attachment[] = [], to?: (session: string) => void): Promise<boolean> {
     const id = state.current ?? (await newSession());
     const ws = id && wsOf(id);
     if (!id || !ws || state.sessions[id]?.watch) return false;
+    to?.(id);
     try {
-      await request(ws, "session/submit", { session: id, text, ...(images.length ? { images: images.map(({ data, mediaType }) => ({ data, mediaType })) } : {}) });
+      await send(ws, id, text, images);
       return true;
     } catch (e) {
       failed(e);
       return false;
     }
   }
+
+  /** 没发出去的内容放回哪个草稿（Composer 的 draftKey）：重连时换了新会话的给新的，再也打不开的给工作区 */
+  const draftHome = (key: string, ws: string | undefined): string => {
+    if (state.sessions[key]) return key;
+    const next = Object.values(state.sessions).find((s) => s.was === key);
+    if (next) return next.id;
+    return ws === undefined || Object.values(state.workspaces).some((w) => w.sessions.some((x) => x.id === key)) ? key : `ws:${ws}`;
+  };
 
   /** 现在看的工作区：看着的会话的，或者选中的；都没有时 undefined（中间是方块图） */
   const currentWs = () => (state.current ? wsOf(state.current) : state.selected);
@@ -1189,7 +1504,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       select(ws);
       const id = await newSession(ws);
       if (!id) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
-      await request(ws, "session/submit", { session: id, text });
+      await send(ws, id, text);
       return;
     }
     if (!(await submit(text))) throw new Error(m().notSent);
@@ -1328,7 +1643,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     for (const t of draftTimers.values()) clearTimeout(t);
     draftTimers.clear();
     for (const id of [...early.keys()]) unhold(id);
-    for (const ws of [...conns.keys()]) stop(ws);
+    for (const ws of new Set([...conns.keys(), ...recovering.keys()])) stop(ws);
   };
 
   /** 测试用：哪些工作区的 jade 起着 */
@@ -1345,6 +1660,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     select,
     showOverview,
     retry,
+    wake,
     recheck,
     installJade,
     newSession,
@@ -1372,6 +1688,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     jobOutput,
     loadItems,
     submit,
+    draftHome,
     abort,
     unqueue,
     draftChanged,

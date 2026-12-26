@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { connect } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
@@ -103,6 +104,32 @@ describe("server hardening", () => {
     expect(await page()).toContain('<html lang="en">');
   });
 
+  test("the page is compressed, and its theme.js can be kept until it changes", async () => {
+    const ui = await dir();
+    await writeFile(path.join(ui, "web.html"), `<!doctype html>\n<html lang="en"><head><script src="/theme.js"></script></head>${"<p>filler</p>".repeat(200)}</html>`);
+    await writeFile(path.join(ui, "theme.js"), "one");
+    const server = await startWebServer({ ui, port: 0, api: fileApi, jade: { command: process.execPath, args: [] }, pageTheme: async () => "dark" });
+    servers.push(server);
+    const { base } = authed(server);
+    const src = async () => {
+      const res = await fetch(`${base}/`);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("content-encoding")).toBe("gzip");
+      const html = await res.text();
+      expect(html).toContain('<html data-saved-theme="dark" lang="en">');
+      return /src="(\/theme\.js\?v=[\w-]+)"/.exec(html)![1]!;
+    };
+    const first = await src();
+    const kept = await fetch(base + first);
+    expect(kept.headers.get("cache-control")).toContain("immutable");
+    expect(await kept.text()).toBe("one");
+    await writeFile(path.join(ui, "theme.js"), "changed");
+    expect(await src()).not.toBe(first);
+    // 不带摘要、摘要是旧的：不留
+    for (const at of ["/theme.js", first]) expect((await fetch(base + at)).headers.get("cache-control")).toBe("no-store");
+    expect(await (await fetch(`${base}/`, { headers: { "accept-encoding": "identity" } })).text()).toContain("filler");
+  });
+
   test("binary /api results carry a sandbox CSP", async () => {
     const ui = await dir();
     const server = await startWebServer({ ui, port: 0, api: { pic: () => ({ bytes: new TextEncoder().encode("<svg/>"), mediaType: "image/svg+xml" }) }, jade: { command: process.execPath, args: [] } });
@@ -133,6 +160,8 @@ describe("server hardening", () => {
     const got = await new Promise<string[]>((resolve, reject) => {
       const lines: string[] = [];
       ws.on("message", (raw) => {
+        // jade --web 自己发的，不是从管道来的
+        if (String(raw).includes('"sessions/open"')) return;
         lines.push(String(raw));
         if (lines.length === 2) resolve(lines);
       });
@@ -188,6 +217,108 @@ describe("server hardening", () => {
     expect(data.length).toBeLessThanOrEqual(256 * 1024);
     expect(data.endsWith("😀")).toBe(true);
     expect(data).not.toContain("banner");
+  });
+
+  test("terminal: output comes in binary frames, small pieces together, and a page that reconnects gets only what it missed", async () => {
+    const ui = await dir();
+    const cwd = await dir();
+    let sink!: TerminalSink;
+    const server = await startWebServer({
+      ui,
+      port: 0,
+      api: fileApi,
+      termDetachMs: 60_000,
+      openTerminal: (_o, on) => {
+        sink = on;
+        return { ok: true, term: { write() {}, resize() {}, pause() {}, resume() {}, close() {} } };
+      },
+      jade: { command: process.execPath, args: [] },
+    });
+    servers.push(server);
+    const { base, wsBase, protocols } = authed(server);
+    /** 一个页面：control 是 JSON 消息，text 是收到的输出 */
+    const page = async (extra = "") => {
+      const ws = new WebSocket(`${wsBase}/ws/term?cwd=${encodeURIComponent(cwd)}&shell=sh&cols=80&rows=24&bin=1${extra}`, protocols, { headers: { Origin: base } });
+      const p = { ws, control: [] as Record<string, unknown>[], text: "", frames: 0 };
+      ws.on("message", (raw, binary) => {
+        if (!binary) return void p.control.push(JSON.parse(String(raw)));
+        p.frames++;
+        // 每一帧自己就是完整的 UTF-8
+        p.text += new TextDecoder("utf-8", { fatal: true }).decode(raw as Buffer);
+      });
+      for (let i = 0; i < 200 && !p.control.length; i++) await new Promise((r) => setTimeout(r, 10));
+      return p;
+    };
+    const wait = () => new Promise((r) => setTimeout(r, 80));
+    const a = await page();
+    expect(a.control).toEqual([{ type: "ready", id: expect.any(String), reattached: false, at: 0 }]);
+    for (let i = 0; i < 500; i++) sink.data(`\x1b[32m${i}\x1b[0m `);
+    // 一个字分两块到
+    sink.data("\ud83d");
+    await wait();
+    sink.data("\ude00!");
+    await wait();
+    expect(a.text).toBe(`${Array.from({ length: 500 }, (_, i) => `\x1b[32m${i}\x1b[0m `).join("")}😀!`);
+    expect(a.frames).toBeLessThan(10);
+    a.ws.close();
+    await wait();
+    sink.data("missed");
+    const id = String(a.control[0]!.id);
+    const b = await page(`&id=${id}&after=${a.text.length}`);
+    await wait();
+    expect(b.control).toEqual([{ type: "ready", id, reattached: true, at: a.text.length }]);
+    expect(b.text).toBe("missed");
+    // 说得不对（比输出过的还多）：整个重放
+    const c = await page(`&id=${id}&after=99999999`);
+    await wait();
+    expect(c.control).toEqual([{ type: "ready", id, reattached: true, at: 0 }, { type: "replay", data: `${a.text}missed` }]);
+    // 错过的比记着的多：重放最近的，at 对得上
+    c.ws.close();
+    await wait();
+    for (let i = 0; i < 100; i++) sink.data("z".repeat(4096));
+    const total = a.text.length + 6 + 409_600;
+    const d = await page(`&id=${id}&after=${a.text.length}`);
+    await wait();
+    expect(d.control[0]).toMatchObject({ at: total - 256 * 1024 });
+    expect(String(d.control[1]!.data)).toHaveLength(256 * 1024);
+    // 退出之前的输出先到
+    sink.data("bye");
+    sink.data("!");
+    sink.exit(0);
+    await wait();
+    expect(d.text).toBe("bye!");
+    expect(d.control.at(-1)).toEqual({ type: "exit", code: 0 });
+  }, 30_000);
+
+  test("terminal: a page that no longer answers counts as disconnected", async () => {
+    const ui = await dir();
+    const cwd = await dir();
+    let closed = 0;
+    const server = await startWebServer({
+      ui,
+      port: 0,
+      api: fileApi,
+      termDetachMs: 0,
+      termPingMs: 40,
+      openTerminal: () => ({ ok: true, term: { write() {}, resize() {}, pause() {}, resume() {}, close: () => void closed++ } }),
+      jade: { command: process.execPath, args: [] },
+    });
+    servers.push(server);
+    const { base, wsBase, protocols } = authed(server);
+    const query = `/ws/term?cwd=${encodeURIComponent(cwd)}&shell=sh&cols=80&rows=24`;
+    const ws = new WebSocket(wsBase + query, protocols, { headers: { Origin: base } });
+    await new Promise((r) => ws.once("message", r));
+    await new Promise((r) => setTimeout(r, 400));
+    expect(closed).toBe(0);
+    // 握手之后什么都不回的
+    const raw = connect(server.port, "127.0.0.1", () =>
+      raw.write(`GET ${query} HTTP/1.1\r\nHost: 127.0.0.1:${server.port}\r\nOrigin: ${base}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${Buffer.from("0123456789abcdef").toString("base64")}\r\nSec-WebSocket-Protocol: ${protocols.join(", ")}\r\n\r\n`),
+    );
+    raw.on("data", () => {});
+    raw.on("error", () => {});
+    for (let i = 0; i < 100 && !closed; i++) await new Promise((r) => setTimeout(r, 20));
+    raw.destroy();
+    expect(closed).toBe(1);
   });
 });
 

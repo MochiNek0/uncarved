@@ -3,10 +3,11 @@
 
 import { createMemo, For, Show } from "solid-js";
 import type { App } from "../app.ts";
-import { ago } from "../format.ts";
+import { ago, parentOf } from "../format.ts";
 import { locale, messages } from "../i18n.ts";
 import { resolveText, slots } from "../slots.ts";
-import { shownWorkspaces } from "../store.ts";
+import { reuse } from "../steps.ts";
+import { shownWorkspaces, type WorkspaceState } from "../store.ts";
 import { I } from "./icons.tsx";
 import { createWebContext, SlotMount } from "./Slots.tsx";
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg）
@@ -41,14 +42,20 @@ const m = messages(
 );
 
 const baseName = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) ?? p;
-const parentOf = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).slice(0, -1).join("\\") || p;
 
 export function Overview(props: { app: App; choose: () => void }) {
   const st = props.app.state;
-  const recent = createMemo(() =>
-    shownWorkspaces(st)
-      .map((k) => ({ key: k, w: st.workspaces[k]! }))
-      .slice(0, RECENT),
+  const recent = createMemo<{ key: string; w: WorkspaceState }[]>(
+    (prev) =>
+      reuse(
+        prev,
+        shownWorkspaces(st)
+          .slice(0, RECENT)
+          .map((k) => ({ key: k, w: st.workspaces[k]! })),
+        (r) => r.key,
+        (a, b) => a.w === b.w,
+      ),
+    [],
   );
 
   return (

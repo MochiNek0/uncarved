@@ -19,14 +19,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS 暂停（2026-12-27）：GitHub 的 macOS 机器不够，一直排队分不到。机器够了以后把 macos-latest 加回来
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.3.9
+          bun-version: 1.4.4
       - run: bun install --frozen-lockfile
       - run: bun apps/jade/scripts/speech-smoke.ts speech-home
 

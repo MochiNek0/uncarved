@@ -39,6 +39,7 @@ import {
   type Secrets,
   type SendOptions,
   type ChildSession,
+  type HistoryOptions,
   type Session,
   type SessionContext,
   type SessionManager,
@@ -148,10 +149,18 @@ export const DEFAULT_CLOSE_TIMEOUT_MS = 10_000;
  * 之后再写也必须照常工作。这是 jade 和存储之间的约定，不属于内核（宪法 4.3）
  */
 export type HostStore = LogStore & {
+  /** options 是可选支持的：不认的存储照样给完整的内容 */
+  read(sessionId: string, fromSeq?: number, options?: HistoryOptions): AsyncIterable<LogEvent>;
   release?(sessionId: string): void | Promise<void>;
   /** 全部会话的日志：ID 和版本号（日志变了版本号就变）。可选：没有它时 jade@1.logs 返回 undefined */
   list?(): Promise<{ sessionId: string; version: string }[]>;
 };
+
+async function readLog(store: HostStore, session: string, options?: HistoryOptions): Promise<LogEvent[]> {
+  const out: LogEvent[] = [];
+  for await (const e of store.read(session, undefined, options)) out.push(e);
+  return out;
+}
 
 type Job = { run: () => Promise<void>; resolve: () => void; reject: (e: unknown) => void };
 
@@ -244,8 +253,8 @@ class LiveSession implements Session {
     }
   }
 
-  history(): Promise<LogEvent[]> {
-    return readAll(this.#store, this.id);
+  history(options?: HistoryOptions): Promise<LogEvent[]> {
+    return readLog(this.#store, this.id, options);
   }
 
   tool(name: string): SessionTool | undefined {
@@ -642,7 +651,7 @@ export class Sessions implements SessionManager {
       recover: () => s.recover(),
       abort: (reason) => s.abort(reason),
       subscribe: (fn) => s.subscribe(fn),
-      history: () => s.history(),
+      history: (options) => s.history(options),
       tool: (name) => s.tool(name),
       // 离开完（detach）才从 #started 去掉：离开期间再 start / open 同一个会话要等它离开完，不能两个 Runtime 同时写一份日志
       close: () => {
@@ -660,13 +669,16 @@ export class Sessions implements SessionManager {
     return handle;
   }
 
-  /** 一个会话的日志，只读，不打开它（前端显示子 Agent 的对话、jade@1.history）；没有这个会话时是空的。from：只要 seq 不小于它的 */
-  async history(session: string, from?: number): Promise<LogEvent[]> {
+  /** 一个会话的日志，只读，不打开它（前端显示子 Agent 的对话、jade@1.history）；没有这个会话时是空的。from、to：只要 seq 在这之间的（都包括在内），读到 to 就停 */
+  async history(session: string, from?: number, to = Infinity, options?: HistoryOptions): Promise<LogEvent[]> {
     const store = this.#host.service<HostStore>("store@1", this.#host.core) ?? (this.#store ??= this.#defaultStore());
     try {
-      if (from === undefined) return await readAll(store, session);
+      if (from === undefined && to === Infinity) return await readLog(store, session, options);
       const out: LogEvent[] = [];
-      for await (const e of store.read(session, from)) out.push(e);
+      for await (const e of store.read(session, from, options)) {
+        if (e.seq <= to) out.push(e);
+        if (e.seq >= to) break;
+      }
       return out;
     } catch {
       return [];
@@ -725,6 +737,11 @@ export class Sessions implements SessionManager {
     // 等后台的清理做完：两边同时删同一批文件没有意义
     await this.#pruning;
     await this.#announceDelete();
+    return store.delete(sessions, { keep: await this.#openAnywhere() });
+  }
+
+  /** 哪些会话现在开着，不能删：这个进程的，和别的 jade 进程拿着锁的 */
+  async #openAnywhere(): Promise<(id: string) => boolean> {
     const dir = path.dirname(this.#lockFile("x"));
     const elsewhere = new Set<string>();
     for (const name of await readdir(dir).catch(() => [] as string[])) {
@@ -732,11 +749,10 @@ export class Sessions implements SessionManager {
       if ((await lockHolder(path.join(dir, name))) !== "stale") elsewhere.add(name.toLowerCase());
     }
     // 这几个集合里都是小写的 ID，存储给的是日志文件名里的原样
-    const open = (id: string) => {
+    return (id) => {
       const key = id.toLowerCase();
-      return this.#live.has(key) || this.#locks.has(key) || elsewhere.has(key);
+      return this.#live.has(key) || this.#opening.has(key) || this.#locks.has(key) || elsewhere.has(key);
     };
-    return store.delete(sessions, { keep: open });
   }
 
   #isStarted(id: string): boolean {
@@ -837,7 +853,7 @@ export class Sessions implements SessionManager {
       await rm(mark, { force: true });
       return;
     }
-    await store.prune({ before: Date.now() - days * 24 * 60 * 60 * 1000, keep: (id) => this.#live.has(id) || this.#opening.has(id) });
+    await store.prune({ before: Date.now() - days * 24 * 60 * 60 * 1000, keep: await this.#openAnywhere() });
   }
 
   /** 子会话的上限（7.2）和离开会话时最多等多久：用户 config.json 的 "jade/core" */
@@ -1141,9 +1157,9 @@ export class Sessions implements SessionManager {
           if (!s.rt) throw new Error(`plugin ${id}: the session's phase is not available while session() runs`);
           return s.rt.phase;
         },
-        history: () => {
+        history: (options) => {
           if (scope.closed) return Promise.reject(new StaleContext(id));
-          return s.history();
+          return s.history(options);
         },
         subscribe: (fn) => {
           if (scope.closed) throw new StaleContext(id);
@@ -1329,7 +1345,9 @@ export class Sessions implements SessionManager {
     await this.#unlock(s.id);
   }
 
+  /** ID 直接当文件名：带路径的 ID 会指到别处，那里的文件会被当成过期的锁删掉。规则和 JsonlLogStore 的一样 */
   #lockFile(id: string): string {
+    if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(id)) throw new Error(`invalid session id: ${JSON.stringify(id)}`);
     return path.join(this.#host.home, "state", "locks", id.toLowerCase());
   }
 
@@ -1361,7 +1379,10 @@ export class Sessions implements SessionManager {
         }
         break;
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        const code = (e as NodeJS.ErrnoException).code ?? "";
+        // Windows 上锁文件正在被删掉时是 EPERM 这几个，不是 EEXIST：等一下再试
+        const busy = process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(code);
+        if (code !== "EEXIST" && !(busy && Date.now() < deadline)) throw e;
       }
       // 锁文件在：持有它的进程还在就说是哪个（两个进程同时接手过期的锁，输的那个看到的是赢的那个）
       const holder = await lockHolder(file);

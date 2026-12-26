@@ -399,6 +399,28 @@ test("每一块都重复完整的工具名：不拼成重复的名字", async ()
   expect(res.content.map((b) => (b.kind === "tool_use" ? [b.name, b.input] : null))).toEqual([["read", { n: 1 }]]);
 });
 
+test("几个调用的 index 都是 0：按 id 分开；同一个调用每块换 id 时不拆开", async () => {
+  const run = async (chunks: string[]) => {
+    const { fetchFn } = fakeServer([chunks]);
+    const provider = openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn });
+    const res = await provider.complete({ system: [], tools: [], messages: [] }, { signal: new AbortController().signal });
+    return res.content.map((b) => (b.kind === "tool_use" ? [b.id, b.name, b.input] : null));
+  };
+  const call = (id: string | undefined, name: string | undefined, args: string, index = 0) => ({ index, ...(id ? { id } : {}), function: { ...(name ? { name } : {}), arguments: args } });
+  expect(await run([chunk({ tool_calls: [call("a", "read", '{"n":1}'), call("b", "read", '{"n":')] }), chunk({ tool_calls: [call(undefined, undefined, "2}")] }), chunk({ tool_calls: [call("c", "list", "")] }, "tool_calls")])).toEqual([
+    ["a", "read", { n: 1 }],
+    ["b", "read", { n: 2 }],
+    ["c", "list", {}],
+  ]);
+  expect((await run([chunk({ tool_calls: [call("a", "read", '{"n":')] }), chunk({ tool_calls: [call("b", "read", "1}")] }, "tool_calls")])).map((c) => c!.slice(1))).toEqual([["read", { n: 1 }]]);
+  // 多出来的占了位置之后，别的 index 照样有自己的
+  expect(await run([chunk({ tool_calls: [call("a", "x", "{}"), call("b", "y", "{}"), call("c", "z", '{"k":', 1)] }), chunk({ tool_calls: [call(undefined, undefined, "1}", 1)] }, "tool_calls")])).toEqual([
+    ["a", "x", {}],
+    ["b", "y", {}],
+    ["c", "z", { k: 1 }],
+  ]);
+});
+
 test("服务端没有理会 stream: true，返回普通 JSON 或网页：不可重试", async () => {
   const req = { system: [], tools: [], messages: [] };
   for (const [body, type] of [
@@ -790,4 +812,93 @@ test("读错误响应体时用户取消：照原样抛出取消的原因，不�
     .complete({ system: [], tools: [], messages: [] }, { signal: ctrl.signal })
     .catch((e) => e);
   expect(err).toBe(reason);
+});
+
+test("请求头的名字不分大小写：后面的覆盖前面的，不拼在一起", async () => {
+  let sent!: Headers;
+  const { fetchFn } = fakeServer([[chunk({ content: "ok" }, "stop")]]);
+  const spy = ((url: string, init: RequestInit) => {
+    sent = new Headers(init.headers);
+    return fetchFn(url, init);
+  }) as unknown as typeof fetch;
+  const provider = openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", apiKey: "k1", headers: { Authorization: "Bearer k2", "X-A": "opts" }, fetch: spy });
+  await provider.complete({ system: [], tools: [], messages: [], ext: { [PROVIDER_ID]: { headers: { "x-a": "ext" } } } }, { signal: new AbortController().signal });
+  expect(sent.get("authorization")).toBe("Bearer k2");
+  expect(sent.get("x-a")).toBe("ext");
+});
+
+test("历史里的工具参数是合法 JSON 但不是对象时，也包成对象回传", async () => {
+  const { fetchFn, bodies } = fakeServer([[chunk({ content: "ok" }, "stop")]]);
+  const origin = { by: "model" as const, provider: "other", model: "x" };
+  await openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn }).complete(
+    {
+      system: [],
+      tools: [],
+      messages: [{ role: "assistant", content: ["[1]", "3", "null", '{"a":1}'].map((input, i) => ({ kind: "tool_use" as const, id: `c${i}`, name: "f", input, origin, trust: "trusted" as const })) }],
+    },
+    { signal: new AbortController().signal },
+  );
+  expect((bodies[0]!.messages as Array<{ tool_calls: Array<{ function: { arguments: string } }> }>)[0]!.tool_calls.map((c) => c.function.arguments)).toEqual(['{"unparsed_arguments":"[1]"}', '{"unparsed_arguments":"3"}', "{}", '{"a":1}']);
+});
+
+test("流里的错误码是文字时：限流、服务端出错可以重试，额度用完、参数不对不可以", async () => {
+  const run = (error: object) =>
+    openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: rawSSE(`data: ${JSON.stringify({ error })}\n\n`) })
+      .complete({ system: [], tools: [], messages: [] }, { signal: new AbortController().signal })
+      .catch((e) => e);
+  for (const error of [{ code: "rate_limit_exceeded" }, { code: "server_error" }, { code: "503" }, { code: null, type: "rate_limit_error" }, { type: "overloaded_error" }]) {
+    expect(await run({ message: "busy", ...error })).toMatchObject({ retryable: true });
+  }
+  expect((await run({ message: "busy", code: "503" })).status).toBe(503);
+  // 外层按消息认出限流
+  expect((await run({ message: "busy", code: "rate_limit_exceeded" })).message).toContain("rate_limit_exceeded");
+  for (const error of [{ code: "invalid_request_error" }, { code: "400" }, { code: "insufficient_quota", type: "rate_limit_error" }]) {
+    expect(await run({ message: "no", ...error })).toMatchObject({ retryable: false });
+  }
+});
+
+test("读错误内容时超时了：去掉思考重发的请求不受影响", async () => {
+  let n = 0;
+  const fetchFn = (async (_url: string, init: RequestInit) => {
+    init.signal!.throwIfAborted();
+    if (++n > 1) return fakeServer([[chunk({ content: "ok" }, "stop")]]).fetchFn(_url, init);
+    // 错误的内容一直读不完，直到超时
+    return new Response(new ReadableStream<Uint8Array>({ start: (c) => init.signal!.addEventListener("abort", () => c.error(init.signal!.reason)) }), { status: 400 });
+  }) as unknown as typeof fetch;
+  const provider = openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn, replayReasoning: true, idleTimeoutMs: 50 });
+  const origin = { by: "model" as const, provider: PROVIDER_ID, model: "m" };
+  const res = await provider.complete(
+    {
+      system: [],
+      tools: [],
+      messages: [
+        { role: "assistant", content: [{ kind: "thinking", text: "hm", origin, trust: "trusted" }, { kind: "tool_use", id: "c", name: "echo", input: {}, origin, trust: "trusted" }] },
+        { role: "user", content: [{ kind: "tool_result", toolUseId: "c", content: [], isError: false, origin: { by: "tool", name: "echo" }, trust: "untrusted" }] },
+      ],
+    },
+    { signal: new AbortController().signal },
+  );
+  expect(n).toBe(2);
+  expect(res.content).toMatchObject([{ kind: "text", text: "ok" }]);
+});
+
+test("空白的系统提示词片段不发送", async () => {
+  const { fetchFn, bodies } = fakeServer([[chunk({ content: "ok" }, "stop")], [chunk({ content: "ok" }, "stop")]]);
+  const provider = openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn });
+  const seg = (text: string) => ({ text, stability: "stable" as const, origin: { by: "runtime" as const }, trust: "trusted" as const });
+  const signal = new AbortController().signal;
+  await provider.complete({ system: [seg("a"), seg(" \n"), seg("b")], tools: [], messages: [] }, { signal });
+  await provider.complete({ system: [seg(""), seg("\n")], tools: [], messages: [] }, { signal });
+  expect(bodies[0]!.messages).toEqual([{ role: "system", content: "a\n\nb" }]);
+  expect(bodies[1]!.messages).toEqual([]);
+});
+
+test("SSE 的换行可以是单独的 \\r，落在两块之间的 \\r\\n 只算一个；断在字符中间时不丢字节", async () => {
+  const bytes = (...parts: Uint8Array[]) => (async () => new Response(new ReadableStream<Uint8Array>({ start(c) { for (const p of parts) c.enqueue(p); c.close(); } }), { headers: { "content-type": "text/event-stream" } })) as unknown as typeof fetch;
+  const enc = new TextEncoder();
+  const run = async (...parts: Uint8Array[]) =>
+    (await openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: bytes(...parts) }).complete({ system: [], tools: [], messages: [] }, { signal: new AbortController().signal })).content;
+  const [a, b] = [`data: ${chunk({ content: "a" })}`, `data: ${chunk({ content: "b" }, "stop")}`];
+  expect(await run(enc.encode(`${a}\r\r${b}\r\rdata: [DONE]\r\r`))).toMatchObject([{ text: "ab" }]);
+  expect(await run(enc.encode(`${a}\r`), enc.encode(`\n\r`), enc.encode(`\n${b}\r\n\r\n`))).toMatchObject([{ text: "ab" }]);
 });
