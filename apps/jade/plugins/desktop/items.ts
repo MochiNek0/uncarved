@@ -31,7 +31,7 @@ type ToolItem = Extract<Item, { kind: "tool" }>;
 const MAX_DETAIL_LINES = 2000;
 /** 展开的内容最多这么多个字符（item/details 也按它截） */
 export const MAX_DETAILS = 200_000;
-/** 最多记着这么多项的展开内容，最早的先丢；丢了的从日志重新算（见 frontend.ts 的 item/details） */
+/** 实时的那份最多记着这么多项的展开内容，最早的先丢；丢了的从日志重新算（replayOf，那份全留着，见 frontend.ts 的 item/details） */
 const MAX_KEPT_DETAILS = 300;
 /** 对话项里的卡片序列化后最多这么多字节：多的块从后往前换成 omitted，完整的经 item/details 取 */
 export const MAX_CARD_BYTES = 16 * 1024;
@@ -143,6 +143,8 @@ export interface ItemsOptions {
   live: boolean;
   /** image 块放原图而不是缩略图（item/details 重新算一项时） */
   originals?: boolean;
+  /** 展开的内容全留着，不按 MAX_KEPT_DETAILS 丢（replayOf）：丢了就没有别处可以算了 */
+  keepAll?: boolean;
   /** 子会话（子 Agent）的对话：父会话交给它的话（origin 是 runtime）也显示成 user 项 */
   child?: boolean;
   /** 缩略图先不解码（itemsOf）：image 块上挂着原图，要发出去的那些再经 withThumbs 解 */
@@ -299,7 +301,7 @@ export class Items {
     this.#details.delete(id);
     if (kept.details === undefined && kept.card === undefined) return shown;
     this.#details.set(id, kept);
-    while (this.#details.size > MAX_KEPT_DETAILS) this.#details.delete(this.#details.keys().next().value!);
+    while (!this.#o.keepAll && this.#details.size > MAX_KEPT_DETAILS) this.#details.delete(this.#details.keys().next().value!);
     return { ...shown, more: true };
   }
 
@@ -600,12 +602,13 @@ export interface Replayed {
 }
 
 /** 同 itemsOf，但留着接着算 */
-export function replayOf(events: Iterable<LogEvent>, opts: Omit<ItemsOptions, "emit" | "live">): Replayed {
+export function replayOf(events: Iterable<LogEvent>, opts: Omit<ItemsOptions, "emit" | "live" | "keepAll">): Replayed {
   const byId = new Map<string, Item>();
   const details = new Items({
     ...opts,
     live: false,
     lazy: true,
+    keepAll: true,
     emit: (_op, item) => {
       byId.set(item.id, item);
     },
@@ -615,7 +618,7 @@ export function replayOf(events: Iterable<LogEvent>, opts: Omit<ItemsOptions, "e
 }
 
 /** 把一段日志整个算成对话项（恢复的会话、往回翻页、取丢了的展开内容）：后来的更新换掉同一项。卡片里的图片要发出去前经 withThumbs */
-export function itemsOf(events: LogEvent[], opts: Omit<ItemsOptions, "emit" | "live">): { items: Item[]; details: Items } {
+export function itemsOf(events: LogEvent[], opts: Omit<ItemsOptions, "emit" | "live" | "keepAll">): { items: Item[]; details: Items } {
   const r = replayOf(events, opts);
   return { items: r.items(), details: r.details };
 }

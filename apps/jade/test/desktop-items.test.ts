@@ -152,6 +152,25 @@ describe("thumbnail", () => {
   }, 30_000);
 });
 
+test("the live items keep the last 300 expanded contents; computed from the log every one is there", () => {
+  const renderers = { forTool: () => undefined, forEvent: () => undefined } as unknown as Renderers;
+  const origin = { by: "host" };
+  const events = Array.from({ length: 310 }, (_, n) => [
+    { seq: n * 3 + 1, type: "model.responded", data: { content: [{ kind: "tool_use", id: `t${n}`, name: "bash", input: {}, origin, trust: "trusted" }] } },
+    { seq: n * 3 + 2, type: "tool.decided", data: { toolUseId: `t${n}`, decision: "allow", input: {} } },
+    { seq: n * 3 + 3, type: "tool.completed", data: { toolUseId: `t${n}`, content: [{ kind: "text", text: `first ${n}\nsecond`, origin, trust: "trusted" }] } },
+  ]).flat().map((e) => ({ origin, ...e })) as unknown as LogEvent[];
+  const live = new Items({ cwd: process.cwd(), renderers, live: true, warn: () => {}, emit: () => {} });
+  for (const e of events) live.event(e);
+  expect(live.details("t9")).toBeUndefined();
+  expect(live.details("t10")).toEqual({ details: ["first 10\nsecond"] });
+  const { items, details } = itemsOf(events, { cwd: process.cwd(), renderers, warn: () => {} });
+  const more = items.filter((i) => "more" in i && i.more);
+  expect(more).toHaveLength(310);
+  expect(more.filter((i) => !details.details(i.id))).toEqual([]);
+  expect(details.details("t0")).toEqual({ details: ["first 0\nsecond"] });
+});
+
 describe("images in tool results", () => {
   const image = (data: string, media_type = "image/png") => ({ kind: "image", source: { type: "base64", media_type, data }, origin, trust: "untrusted" });
   function shot(content: unknown[], originals = false) {
