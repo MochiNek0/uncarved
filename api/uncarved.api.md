@@ -344,7 +344,7 @@ export declare class Runtime {
     /**
      * 交给会话一条输入。空闲时开始一轮，这一轮结束后返回。
      * 一轮正在驱动时只接受用户消息：记进日志（进收件箱，由 step 决定并入的位置，4.4）后就返回，不另起驱动；
-     * 别的输入这时抛 RuntimeBusy
+     * 别的输入这时抛 RuntimeBusy；这一轮已经结束、驱动还在收尾时，用户消息也抛 RuntimeBusy（没有写进日志，稍后重发就开始新的一轮）
      */
     send(input: UserInput): Promise<void>;
     /** 崩溃或重启后，继续执行日志里尚未完成的工作（4.5） */
@@ -504,7 +504,7 @@ export declare function importProjectModule(dir: string, opts: TrustOptions & {
 /**
  * 目录内容哈希：按相对路径排序，依次计入 路径、长度、内容。
  * 符号链接可能指向目录之外，一律拒绝。例外是 node_modules/.bin 下包管理器生成的命令链接：
- * 代码不会 import 它们，不计入哈希
+ * 不计入哈希，但也只能指向目录之内，否则代码可以经它们加载没有哈希过的文件
  */
 export declare function hashDir(root: string): Promise<{
     hash: string;

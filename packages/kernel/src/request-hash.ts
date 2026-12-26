@@ -1,6 +1,7 @@
 // model.requested 里的 requestHash：请求内容的指纹。
 
 import { createHash } from "node:crypto";
+import { isDeepFrozen } from "./freeze.ts";
 import type { ModelRequest } from "./types.ts";
 
 /**
@@ -21,7 +22,7 @@ function digest(v: unknown): string {
   if (known !== undefined) return known;
   const { content } = v as { content?: unknown };
   const out = sha256(JSON.stringify(Array.isArray(content) ? { ...v, content: content.map(digest) } : v));
-  if (Object.isFrozen(v)) digests.set(v, out);
+  if (isDeepFrozen(v)) digests.set(v, out);
   return out;
 }
 

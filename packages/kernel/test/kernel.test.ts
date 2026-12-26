@@ -367,6 +367,37 @@ describe("关卡与变换", () => {
     expect(seen[0]!.system).toEqual([]);
   });
 
+  test("tool.before 返回自己浅冻结过的参数：关卡之后同样改不动里面的", async () => {
+    const echo = recordingTool("echo");
+    const inner = { path: "safe" };
+    const { provider } = scripted([
+      { content: [toolUse("t1", "echo", {})], stopReason: "tool_use" },
+      { content: [text("ok")], stopReason: "end" },
+    ]);
+    const rt = await Runtime.create({
+      store: new MemoryLogStore(),
+      provider,
+      plugins: [
+        plugin("p", {
+          tools: [echo.tool],
+          hooks: [
+            { kind: "transform", point: "tool.before", fn: (c: ToolCall) => Object.freeze({ ...c, input: Object.freeze({ inner }) }) },
+            {
+              kind: "gate",
+              point: "tool.gate",
+              fn: () => {
+                expect(Object.isFrozen(inner)).toBe(true);
+                return { decision: "allow" };
+              },
+            },
+          ],
+        }),
+      ],
+    });
+    await rt.send(say("go"));
+    expect(echo.calls).toEqual([{ inner: { path: "safe" } }]);
+  });
+
   test("交给 hook 的值是冻结的：原地修改出错，返回新值才生效", async () => {
     const { provider, requests } = scripted([
       { content: [text("one")], stopReason: "end" },
@@ -2365,6 +2396,33 @@ describe("一轮进行中的用户消息（4.4）", () => {
     slow.release();
     await turn;
     expect(rt.state.phase).toBe("idle");
+  });
+
+  test("这一轮的 turn.ended 已经落盘或正在落盘时收到的消息：RuntimeBusy，不写进日志，重发时开始新的一轮", async () => {
+    // committing：turn.ended 正在写；notified：刚写完，在通知订阅者
+    for (const when of ["committing", "notified"]) {
+      const { provider, requests } = scripted([
+        { content: [text("one")], stopReason: "end" },
+        { content: [text("two")], stopReason: "end" },
+      ]);
+      let rt!: Runtime;
+      let late: Promise<unknown> | undefined;
+      const poke = () => (late ??= rt.send(say("late")).then(() => "sent", (e) => e.name));
+      const store = new MemoryLogStore();
+      const append = store.append.bind(store);
+      store.append = async (id, events) => {
+        if (when === "committing" && events[0]!.type === "turn.ended") poke();
+        await append(id, events);
+      };
+      rt = await Runtime.create({ store, provider });
+      rt.subscribe((n) => void (when === "notified" && n.type === "event" && n.event.type === "turn.ended" && poke()));
+      await rt.send(say("go"));
+      expect([when, await late]).toEqual([when, "RuntimeBusy"]);
+      expect(requests).toHaveLength(1);
+      expect(rt.state.messages.map(userText)).toEqual(["go", "one"]);
+      await rt.send(say("late"));
+      expect(rt.state.messages.map(userText)).toEqual(["go", "one", "late", "two"]);
+    }
   });
 
   test("旧的纯核心规则不变：空闲时的消息开始一轮，new 阶段的消息拒绝", () => {

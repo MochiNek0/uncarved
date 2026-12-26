@@ -13,7 +13,7 @@
 // - 大块的 base64（截图、PDF）可以存成单独的文件（构造时给 blobMinChars）：见 externalize
 
 import { createHash, randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { type FileHandle, link, mkdir, open, readdir, readFile, rename, rm, stat, utimes } from "node:fs/promises";
 import path from "node:path";
 import type { LogEvent, LogStore, TrustRecord, TrustStore } from "uncarved";
@@ -52,8 +52,7 @@ export interface JsonlLogStoreOptions {
 
 /** 一个会话租着的锁和日志句柄（JsonlLogStore 的 append） */
 interface Lease {
-  lockFile: string;
-  unlock: () => Promise<void>;
+  lock: Lock;
   /** 截掉残行、确认结尾之后才打开 */
   fh?: FileHandle;
   /** 锁文件的 mtime 最后一次更新的时间 */
@@ -119,17 +118,23 @@ export class JsonlLogStore implements LogStore {
     return this.#serial(file, async () => {
       if (!this.#tails.has(sessionId.toLowerCase())) await mkdir(this.dir, { recursive: true });
       let lease = this.#leases.get(file);
+      const idle = lease ? Date.now() - lease.touched : 0;
+      // 太久没更新（例如电脑睡了一觉）的锁可能已经被别人接管：不接着用，重新拿，再从文件大小看出别人写过没有
+      if (lease && idle > LEASE_TOUCH_MS && (idle > LOCK_STALE_MS || !(await owns(lease.lock)))) {
+        await this.#unlease(file);
+        lease = undefined;
+      }
       try {
         if (!lease) {
           const lockFile = `${file}.lock`;
-          const unlock = await acquire(lockFile, (holder) => new ConcurrentWrite(sessionId, `lock ${lockFile} is held by process ${holder}`));
-          lease = { lockFile, unlock, touched: Date.now() };
+          const lock = await acquire(lockFile, (holder) => new ConcurrentWrite(sessionId, `lock ${lockFile} is held by process ${holder}`));
+          lease = { lock, touched: Date.now() };
           this.#leases.set(file, lease);
-          leased.add(lockFile);
+          leased.add(lock);
           exitCleanup();
-        } else if (Date.now() - lease.touched > LEASE_TOUCH_MS) {
+        } else if (idle > LEASE_TOUCH_MS) {
           // 锁存在太久会被别人当成失效的（LOCK_STALE_MS）：一直在写就一直更新它的时间
-          await utimes(lease.lockFile, new Date(), new Date());
+          await utimes(lease.lock.file, new Date(), new Date());
           lease.touched = Date.now();
         }
         clearTimeout(lease.timer);
@@ -166,8 +171,8 @@ export class JsonlLogStore implements LogStore {
     try {
       await lease.fh?.close();
     } finally {
-      leased.delete(lease.lockFile);
-      await lease.unlock();
+      leased.delete(lease.lock);
+      await unlock(lease.lock);
     }
   }
 
@@ -474,17 +479,17 @@ export class JsonlLogStore implements LogStore {
     const groups = new Map<string, string[]>();
     for (const id of ids) groups.set(group(id), [...(groups.get(group(id)) ?? []), id]);
     for (const members of groups.values()) {
-      const unlocks: (() => Promise<void>)[] = [];
+      const locks: Lock[] = [];
       try {
         let ok = true;
         for (const id of members) {
           const file = path.join(this.dir, `${id}.jsonl`);
-          const unlock = await tryAcquire(`${file}.lock`);
-          if (!unlock) {
+          const lock = await tryAcquire(`${file}.lock`);
+          if (!lock) {
             ok = false;
             break;
           }
-          unlocks.push(unlock);
+          locks.push(lock);
           const now = await stat(file).catch(() => undefined);
           const was = logs.get(id);
           if (now && (!was || now.size !== was.size || now.mtimeMs !== was.mtime)) {
@@ -500,7 +505,7 @@ export class JsonlLogStore implements LogStore {
           removed.push(id);
         }
       } finally {
-        for (const unlock of unlocks) await unlock();
+        for (const lock of locks) await unlock(lock);
       }
     }
     const gone = new Set(removed);
@@ -628,7 +633,7 @@ export class JsonlTrustStore implements TrustStore {
     await mkdir(path.dirname(this.file), { recursive: true });
     // 持锁：截残行时不能截掉另一个进程正在写的那一行
     const lockFile = `${this.file}.lock`;
-    const release = await acquire(lockFile, (holder) => new Error(`trust store lock ${lockFile} is held by process ${holder}`));
+    const lock = await acquire(lockFile, (holder) => new Error(`trust store lock ${lockFile} is held by process ${holder}`));
     try {
       const created = (await dropTornTail(this.file)) === undefined;
       const fh = await open(this.file, "a");
@@ -640,7 +645,7 @@ export class JsonlTrustStore implements TrustStore {
         await fh.close();
       }
     } finally {
-      await release();
+      await unlock(lock);
     }
   }
 }
@@ -666,15 +671,15 @@ const LOCK_STALE_MS = 60_000;
 const held = new Set<string>();
 
 /** 本进程租着的锁文件（JsonlLogStore 的 append）：进程退出时删掉，不留给下一个进程去判断失效，也不挡着 prune、delete */
-const leased = new Set<string>();
+const leased = new Set<Lock>();
 let cleanupInstalled = false;
 function exitCleanup(): void {
   if (cleanupInstalled) return;
   cleanupInstalled = true;
   process.once("exit", () => {
-    for (const lockFile of leased) {
+    for (const lock of leased) {
       try {
-        rmSync(lockFile, { force: true });
+        if (readFileSync(lock.file, "utf8") === lock.token) rmSync(lock.file, { force: true });
       } catch {
         // 退出时删不掉：下一个进程按 pid 已经不在接管
       }
@@ -682,26 +687,61 @@ function exitCleanup(): void {
   });
 }
 
+/** 拿着的一把锁；token 是写在锁文件里的内容 */
+interface Lock {
+  file: string;
+  token: string;
+}
+
+/** 独占创建锁文件；已经有了时抛 EEXIST（Windows 上正在被删除时是 EPERM） */
+async function create(file: string): Promise<Lock> {
+  const fh = await open(file, "wx");
+  const token = `${process.pid}:${randomUUID()}`;
+  held.add(token);
+  try {
+    try {
+      await fh.writeFile(token);
+    } finally {
+      await fh.close();
+    }
+  } catch (err) {
+    // 没写成（例如磁盘满了）：不留下一把没人持有的空锁
+    held.delete(token);
+    await rm(file, { force: true }).catch(() => {});
+    throw err;
+  }
+  return { file, token };
+}
+
+/** 锁文件还是这把锁：停了很久的进程，锁可能已经被别人当成失效的接管了 */
+async function owns(lock: Lock): Promise<boolean> {
+  try {
+    return (await readFile(lock.file, "utf8")) === lock.token;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+/** 释放：只删自己的，被别人接管了的不碰 */
+async function unlock(lock: Lock): Promise<void> {
+  try {
+    if (await owns(lock)) await rm(lock.file, { force: true });
+  } finally {
+    // 删不掉的也不再算拿着：下次会被当成失效的接管
+    held.delete(lock.token);
+  }
+}
+
 /**
- * 独占创建锁文件并写入本进程 pid；被占用时等待，持有者已退出时接管。返回释放函数。
+ * 独占创建锁文件并写入本进程 pid；被占用时等待，持有者已退出时接管。用 unlock 释放。
  * 等待超时时抛出 timeout(持有者 pid) 给出的错误
  */
-async function acquire(lockFile: string, timeout: (holder: string) => Error): Promise<() => Promise<void>> {
+async function acquire(lockFile: string, timeout: (holder: string) => Error): Promise<Lock> {
   const deadline = Date.now() + LOCK_WAIT_MS;
   for (;;) {
     try {
-      const fh = await open(lockFile, "wx");
-      const token = `${process.pid}:${randomUUID()}`;
-      held.add(token);
-      try {
-        await fh.writeFile(token);
-      } finally {
-        await fh.close();
-      }
-      return async () => {
-        await rm(lockFile, { force: true });
-        held.delete(token);
-      };
+      return await create(lockFile);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       // Windows 上锁文件正在被删除（待删除状态）时，创建同名文件报 EPERM：等它删完
@@ -723,27 +763,15 @@ async function acquire(lockFile: string, timeout: (holder: string) => Error): Pr
   }
 }
 
-/** 锁空着就拿下（不等、不接管失效的锁），返回释放函数；被占用时返回 undefined。prune、delete 用：拿不到就不删 */
-async function tryAcquire(lockFile: string): Promise<(() => Promise<void>) | undefined> {
-  let fh: FileHandle;
+/** 锁空着就拿下（不等、不接管失效的锁）；被占用时返回 undefined。prune、delete 用：拿不到就不删 */
+async function tryAcquire(lockFile: string): Promise<Lock | undefined> {
   try {
-    fh = await open(lockFile, "wx");
+    return await create(lockFile);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "EEXIST" || (code === "EPERM" && process.platform === "win32")) return undefined;
     throw err;
   }
-  const token = `${process.pid}:${randomUUID()}`;
-  held.add(token);
-  try {
-    await fh.writeFile(token);
-  } finally {
-    await fh.close();
-  }
-  return async () => {
-    await rm(lockFile, { force: true });
-    held.delete(token);
-  };
 }
 
 /** 把文件的修改时间改成现在；文件不在了返回 false */
@@ -783,7 +811,7 @@ async function stale(lockFile: string, owner: string): Promise<boolean> {
  * 如果两个接管者赶在一起、挪走的是对方刚建好的新锁，就用 link（目标已存在时失败，不会覆盖）放回去
  */
 async function takeOver(lockFile: string, owner: string): Promise<void> {
-  const moved = `${lockFile}.${process.pid}.${Date.now()}`;
+  const moved = `${lockFile}.${process.pid}.${randomUUID()}`;
   try {
     await rename(lockFile, moved);
   } catch {

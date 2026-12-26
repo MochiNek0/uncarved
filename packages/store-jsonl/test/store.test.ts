@@ -596,3 +596,51 @@ test("会话 ID 不分大小写；删掉以后同一个 ID 可以从头再建", 
   await store.append("S1", [ev(1)]);
   expect((await readAll(store, "s1")).map((e) => e.seq)).toEqual([1]);
 });
+
+test("锁被别人接管以后：不删、不更新别人的锁，再写时重新拿锁", async () => {
+  const lock = path.join(dir, "s1.jsonl.lock");
+  const other = `${process.ppid}:other`;
+  // 释放时
+  const store = new JsonlLogStore(dir, { leaseIdleMs: 60_000 });
+  await store.append("s1", [ev(1)]);
+  await writeFile(lock, other);
+  await store.release("s1");
+  expect(await readFile(lock, "utf8")).toBe(other);
+  await rm(lock);
+
+  // 隔了很久再写时：别人拿着就等，写过就拒绝
+  for (const later of [30_000, 120_000]) {
+    // 上一次写是很久以前
+    try {
+      setSystemTime(new Date(Date.now() - later));
+      await store.append("s1", [ev((await readAll(store, "s1")).length + 1)]);
+    } finally {
+      setSystemTime();
+    }
+    const next = (await readAll(store, "s1")).length + 1;
+    await writeFile(lock, other);
+    setTimeout(() => {
+      appendFileSync(path.join(dir, "s1.jsonl"), `${JSON.stringify(ev(next))}\n`);
+      void rm(lock);
+    }, 100);
+    expect(await store.append("s1", [ev(next)]).catch((e) => e)).toBeInstanceOf(ConcurrentWrite);
+    expect(await Bun.file(lock).exists()).toBe(false);
+  }
+});
+
+test("进程退出时不删被别人接管了的锁", async () => {
+  const lock = path.join(dir, "s1.jsonl.lock");
+  const src = path.resolve(import.meta.dir, "../src/index.ts").replaceAll("\\", "/");
+  const script = path.join(dir, "exit.ts");
+  await writeFile(
+    script,
+    `import { writeFileSync } from "node:fs";
+import { JsonlLogStore } from ${JSON.stringify(src)};
+const store = new JsonlLogStore(${JSON.stringify(dir)}, { leaseIdleMs: 60_000 });
+await store.append("s1", [${JSON.stringify(ev(1))}]);
+writeFileSync(${JSON.stringify(lock)}, "1:other");
+`,
+  );
+  expect(await Bun.spawn(["bun", script]).exited).toBe(0);
+  expect(await readFile(lock, "utf8")).toBe("1:other");
+});

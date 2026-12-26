@@ -261,7 +261,7 @@ export class Runtime {
   /**
    * 交给会话一条输入。空闲时开始一轮，这一轮结束后返回。
    * 一轮正在驱动时只接受用户消息：记进日志（进收件箱，由 step 决定并入的位置，4.4）后就返回，不另起驱动；
-   * 别的输入这时抛 RuntimeBusy
+   * 别的输入这时抛 RuntimeBusy；这一轮已经结束、驱动还在收尾时，用户消息也抛 RuntimeBusy（没有写进日志，稍后重发就开始新的一轮）
    */
   async send(input: UserInput): Promise<void> {
     // 外部输入不能自称模型输出：写进日志后 I-6 的检查会把它当成被改过的模型块，会话再也无法继续（I-8）。
@@ -275,8 +275,11 @@ export class Runtime {
     }
     // 检查和提交之间不能有 await：#drive 结束前会等已经排进写入队列的事件，排进去的就一定有人驱动。
     // 返回前等它落盘、它直接触发的 observe 及其写入完成；不等这一轮别的 observe（5.1）
-    if (input.kind === "message" && this.#driving && !this.#detached) {
-      const { observed } = await this.#write("input.received", input, { by: "user" });
+    if (input.kind === "message" && this.#driving && !this.#detached && inTurn(this.#state)) {
+      // 轮到它写入时 turn.ended 可能已经排在前面落盘了：那时写进去会开始新的一轮，却由上一轮的调用方驱动，这里又提前返回
+      let taken = false;
+      const { observed } = await this.#write("input.received", input, { by: "user" }, 0, (s) => (taken = inTurn(s)));
+      if (!taken) throw new RuntimeBusy();
       return observed;
     }
     this.#enter(input.kind === "plugins");
@@ -788,6 +791,11 @@ export class Runtime {
       }
     }
   }
+}
+
+/** 一轮正在进行：这时收到的用户消息并进这一轮（4.4） */
+function inTurn(s: State): boolean {
+  return s.phase !== "new" && s.phase !== "idle" && s.phase !== "ended";
 }
 
 /** Effect 还对应当前的阶段：不对应的是被之后的事件取代了的（4.4） */

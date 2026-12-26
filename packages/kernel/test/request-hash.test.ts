@@ -44,7 +44,7 @@ test("objects that can still change are not remembered", () => {
 test("a frozen image is serialized only once", () => {
   let reads = 0;
   const source = { type: "base64", media_type: "image/png", toJSON: () => (reads++, "x") };
-  const img = Object.freeze({ kind: "image", source, origin, trust: "trusted" }) as unknown as Block;
+  const img = deepFreeze({ kind: "image", source, origin, trust: "trusted" }) as unknown as Block;
   requestHash(request(user(img)));
   requestHash(request(user(img), user(text("next"))));
   expect(reads).toBe(1);

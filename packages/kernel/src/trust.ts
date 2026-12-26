@@ -199,8 +199,12 @@ const COMPUTED = /\b(?:import|require)\s*\(\s*(?!["'`][^"'`$]*["'`]\s*\))/;
 const CREATE_REQUIRE = /\bcreateRequire\b/;
 /** 类型声明文件不会被执行 */
 const DECLARATION_FILE = /\.d\.[cm]?ts$/;
-/** 只导入类型的语句，编译后不存在，不加载任何代码 */
-const TYPE_ONLY = /\b(?:import|export)\s+type\s+[^;]*?\bfrom\s*(["'`])[^"'`]*\1/gs;
+/**
+ * 只导入类型的语句，编译后不存在，不加载任何代码。去掉的部分不再检查，所以只认完整的一句：在行首，type 后面只有一个名字、
+ * * as 名字，或者花括号里的名字和注释（注释里不能有引号）。认宽了（例如一路匹配到下一个 from），中间真正的 import 就漏过去了
+ */
+const TYPE_ONLY =
+  /^[ \t]*(?:import|export)\s+type(?:\s+[\w$]+\s+|\s*\*(?:\s*as\s+[\w$]+\s+|\s*)|\s*\{(?:[\w$\s,]|\/\/[^\r\n\u2028\u2029"'`]*[\r\n\u2028\u2029]|\/\*(?:(?!\*\/)[^"'`])*\*\/)*\}\s*)from\s*(["'`])[^"'`\s;,()]*\1/gm;
 /** 内核自己的包目录：插件从这里导入的是宿主已经在运行的代码 */
 const KERNEL_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -214,20 +218,17 @@ const KERNEL_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
  * 这只能防住正常写法的 import：插件是任意代码，可以在运行时读文件再 eval，那属于用户确认过的代码自己的行为
  */
 async function checkImports(root: string, files: string[]): Promise<void> {
-  const within = (dir: string, target: string) => {
-    const out = path.relative(dir, target);
-    return out !== ".." && !out.startsWith(`..${path.sep}`) && !path.isAbsolute(out);
-  };
   const kernelDir = await realpath(KERNEL_DIR);
   const realRoot = await realpath(root);
   for (const rel of files) {
     if (!CODE_FILE.test(rel) || DECLARATION_FILE.test(rel)) continue;
     const dependency = rel.split("/").includes("node_modules");
     const file = path.join(root, rel);
-    const code = (await readFile(file, "utf8")).replace(TYPE_ONLY, "");
+    const source = await readFile(file, "utf8");
+    const code = source.replace(TYPE_ONLY, "");
     if (!dependency) {
-      if (COMPUTED.test(code)) throw new UntrustedPlugin(root, `${rel}: dynamic import with a computed specifier is not allowed`);
-      if (CREATE_REQUIRE.test(code)) throw new UntrustedPlugin(root, `${rel}: createRequire is not allowed`);
+      if (COMPUTED.test(source)) throw new UntrustedPlugin(root, `${rel}: dynamic import with a computed specifier is not allowed`);
+      if (CREATE_REQUIRE.test(source)) throw new UntrustedPlugin(root, `${rel}: createRequire is not allowed`);
     }
     for (const [, , spec] of code.matchAll(SPECIFIER)) {
       if (isBuiltin(spec!)) continue;
@@ -252,6 +253,12 @@ async function checkImports(root: string, files: string[]): Promise<void> {
   }
 }
 
+/** target 就是 dir 或在它里面（只看路径，不解析符号链接） */
+function within(dir: string, target: string): boolean {
+  const out = path.relative(dir, target);
+  return out !== ".." && !out.startsWith(`..${path.sep}`) && !path.isAbsolute(out);
+}
+
 /** 按 Node 查找 node_modules 的规则找到包目录，解析符号链接后返回；找不到返回 undefined */
 async function packageDir(from: string, spec: string): Promise<string | undefined> {
   const parts = spec.split("/");
@@ -268,15 +275,22 @@ async function packageDir(from: string, spec: string): Promise<string | undefine
 /**
  * 目录内容哈希：按相对路径排序，依次计入 路径、长度、内容。
  * 符号链接可能指向目录之外，一律拒绝。例外是 node_modules/.bin 下包管理器生成的命令链接：
- * 代码不会 import 它们，不计入哈希
+ * 不计入哈希，但也只能指向目录之内，否则代码可以经它们加载没有哈希过的文件
  */
 export async function hashDir(root: string): Promise<{ hash: string; files: string[] }> {
   const entries = await readdir(root, { recursive: true, withFileTypes: true });
   const files: string[] = [];
+  let realRoot: string | undefined;
   for (const e of entries) {
     const rel = path.relative(root, path.join(e.parentPath, e.name)).split(path.sep).join("/");
     if (e.isSymbolicLink()) {
-      if (/(^|\/)node_modules\/\.bin\//.test(rel)) continue;
+      if (/(^|\/)node_modules\/\.bin\//.test(rel)) {
+        realRoot ??= await realpath(root);
+        // 指向的东西不存在的链接加载不到，不管
+        const target = await realpath(path.join(root, rel)).catch(() => undefined);
+        if (target === undefined || within(realRoot, target)) continue;
+        throw new UntrustedPlugin(root, `symbolic link points outside the plugin directory: ${rel}`);
+      }
       throw new UntrustedPlugin(root, `symbolic link not allowed: ${rel}`);
     }
     if (e.isFile()) files.push(rel);

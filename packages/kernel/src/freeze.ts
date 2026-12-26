@@ -9,21 +9,44 @@ export class NotPlainData extends Error {
   }
 }
 
+/** 由 deepFreeze 整棵冻结过的对象。Object.isFrozen 只说明最外面一层：hook 自己 Object.freeze 过的，里面还能改、也没检查过 */
+const frozen = new WeakSet<object>();
+
+/** v 整棵都冻结了，内容不会再变 */
+export const isDeepFrozen = (v: object): boolean => frozen.has(v);
+
 /**
- * 深度冻结 v 并原样返回。已经冻结的子树跳过：状态和历史只追加，每次只需走新增的部分。
+ * 深度冻结 v 并原样返回。这里冻结过的子树跳过：状态和历史只追加，每次只需走新增的部分。
  * check 为 true 时，同时检查新增部分是不是普通数据（hook 的输出用它；以前靠 structuredClone 报错）
  */
 export function deepFreeze<T>(v: T, check = false): T {
+  freeze(v, check, new Set());
+  return v;
+}
+
+function freeze(v: unknown, check: boolean, open: Set<object>): void {
   if (typeof v !== "object" || v === null) {
     if (check && (typeof v === "function" || typeof v === "symbol" || typeof v === "bigint")) throw new NotPlainData(typeof v);
-    return v;
+    return;
   }
-  if (Object.isFrozen(v)) return v;
-  if (check && !Array.isArray(v)) {
+  if (frozen.has(v)) return;
+  if (open.has(v)) {
+    if (check) throw new NotPlainData("a circular reference");
+    return;
+  }
+  if (check) {
     const proto = Object.getPrototypeOf(v);
-    if (proto !== Object.prototype && proto !== null) throw new NotPlainData(proto?.constructor?.name ?? "object");
+    if (!Array.isArray(v) && proto !== Object.prototype && proto !== null) throw new NotPlainData(proto?.constructor?.name ?? "object");
   }
+  open.add(v);
   Object.freeze(v);
-  for (const k of Object.keys(v)) deepFreeze((v as Record<string, unknown>)[k], check);
-  return v;
+  for (const k of Object.getOwnPropertyNames(v)) {
+    const d = Object.getOwnPropertyDescriptor(v, k)!;
+    // 冻结管不住 getter：每次读可以给出不同的值
+    if (check && (d.get || d.set)) throw new NotPlainData(`an accessor property (${k})`);
+    freeze(d.value, check, open);
+  }
+  open.delete(v);
+  // 里面全走完才记：中途抛错的不算，下次还要查
+  frozen.add(v);
 }
