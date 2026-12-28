@@ -71,7 +71,7 @@ export function Setup(props: { app: { installJade(): Promise<void>; recheck(): P
     void navigator.clipboard?.writeText(COMMAND).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    });
+    }).catch(() => {});
 
   let log: HTMLPreElement | undefined;
   createEffect(() => {

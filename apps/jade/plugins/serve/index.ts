@@ -3,7 +3,7 @@
 
 import { createInterface } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
-import type { Block, LogEvent, RuntimeNotice, Usage } from "uncarved";
+import type { Block, LogEvent, RuntimeNotice, Usage, UserInput } from "uncarved";
 import { definePlugin, type Frontend, type StartedSession, type UI } from "@uncarved/jade-api";
 
 const USAGE = `usage: jade --serve
@@ -70,6 +70,8 @@ const frontend: Frontend = {
     const open = new Map<string, StartedSession>();
     /** 每个会话结束了几轮、最近一轮怎么结束的：send 的回复据此判断这一轮跑没跑 */
     const ended = new Map<string, { count: number; reason: string; error?: string }>();
+    /** 会话 → 还没答复的 send，按发来的顺序。at：消息写进日志时已经结束了几轮，还没写进去时没有 */
+    const sends = new Map<string, { at?: number }[]>();
     /** 还没处理完的请求：stdin 关了以后等它们 */
     const pending = new Set<Promise<void>>();
     const track = (p: Promise<void>) => {
@@ -106,6 +108,14 @@ const frontend: Frontend = {
         if (e.type === "tool.completed") {
           const d = e.data as { isError: boolean; content: Block[] };
           if (d.isError) emit({ type: "tool_error", session, message: stripVTControlCharacters(firstLine(d.content)) });
+        }
+        if (e.type === "input.received") {
+          const input = e.data as UserInput;
+          // 用户的消息按发来的顺序写进日志：最早那个还没写进去的 send 就是它
+          if (input.kind === "message" && input.content.some((b) => b.origin.by === "user")) {
+            const mine = sends.get(session)?.find((x) => x.at === undefined);
+            if (mine) mine.at = ended.get(session)?.count ?? 0;
+          }
         }
         if (e.type === "turn.ended") {
           const d = e.data as { reason: string; error?: string };
@@ -151,11 +161,15 @@ const frontend: Frontend = {
           if (typeof req.text !== "string" || !req.text) return fail(new Error(`"text" must be a non-empty string`), typeof req.session === "string" ? req.session : undefined);
           const s = target();
           if (!s) return;
-          const before = ended.get(s.id)?.count ?? 0;
+          // 消息写进日志以后结束的那一轮才是它的：同时发来几条时，前一条的那一轮不能算到后一条头上
+          const mine: { at?: number } = {};
+          const list = sends.get(s.id) ?? [];
+          sends.set(s.id, list);
+          list.push(mine);
           // 中止、模型出错的轮次 send 会 reject；跑过的轮次一律回 done，带着结束原因。没跑起来的才回 error
           const done = () => {
             const last = ended.get(s.id);
-            if (!last || last.count === before) return false;
+            if (!last || mine.at === undefined || last.count === mine.at) return false;
             emit({ type: "done", ...id, session: s.id, reason: last.reason, ...(last.error ? { error: last.error } : {}) });
             return true;
           };
@@ -164,6 +178,8 @@ const frontend: Frontend = {
             if (!done()) emit({ type: "done", ...id, session: s.id, reason: "end" });
           } catch (e) {
             if (!done()) fail(e, s.id);
+          } finally {
+            list.splice(list.indexOf(mine), 1);
           }
           return;
         }
@@ -178,6 +194,7 @@ const frontend: Frontend = {
           await s.close();
           // 关掉的会话不再有轮次；以后 resume 回来从头计数（send 只比较前后差值）
           ended.delete(s.id);
+          sends.delete(s.id);
           emit({ type: "closed", ...id, session: s.id });
           return;
         }

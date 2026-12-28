@@ -602,6 +602,8 @@ export function helperDriver(opts: HelperOptions): Driver {
     const aborted = new Promise<never>((_, reject) => {
       onAbort = () => reject(signal.aborted ? signal.reason : new Error(`the ${opts.name} did not answer within ${ms / 1000}s`));
       stop.addEventListener("abort", onAbort, { once: true });
+      // 起进程的时候就取消了：stop 一开始就是中止的，不会再有 abort 事件，连超时也不会来
+      if (stop.aborted) onAbort();
     });
     try {
       const r = await Promise.race([p.lines.next(), aborted]);

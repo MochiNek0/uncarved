@@ -201,7 +201,7 @@ export default definePlugin({
         if (!s) return "No session is open.";
         const totals: Totals = {};
         const spent: Record<string, Money> = {};
-        const history = await s.history();
+        const history = await s.history({ media: false });
         for (const e of history) {
           for (const u of usagesIn(e)) {
             add(totals, u.model, u.usage);
@@ -341,7 +341,7 @@ function meter(ctx: SessionContext): void {
     if (state.messages.length === 0 || !ctx.session.history) return;
     replaying = [];
     void ctx.session
-      .history()
+      .history({ media: false })
       .then((events) => {
         if (ctx.signal.aborted) return;
         const info = m.replay(events);

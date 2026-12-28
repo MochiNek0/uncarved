@@ -32,6 +32,24 @@ export type Item =
   | { kind: "system"; id: string; after: number; sections: SystemSection[]; changed?: true }
   | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage; changes?: FileChange[]; untracked?: true; ms?: number };
 
+/** 重连时带着已有的项的摘要（known），没变的只回这个 */
+export type Same = { id: string; same: true };
+
+/** known 里一项的摘要：照抄 plugins/desktop/protocol.ts 的 digest（界面不 import 插件，test/protocol.test.ts 比对） */
+export function digest(item: unknown): string {
+  const s = JSON.stringify(item);
+  let a = 0xdeadbeef;
+  let b = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    a = Math.imul(a ^ c, 2654435761);
+    b = Math.imul(b ^ c, 1597334677);
+  }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+}
+
 /** 系统提示词的一段（system 项） */
 export interface SystemSection {
   plugin: string;
@@ -49,6 +67,8 @@ export interface InitializeResult {
   branch?: string;
   /** 活跃服务到提供它的插件 id 的映射（给 plugin/call 找替换了内置插件的提供者用） */
   providers?: Record<string, string>;
+  /** jade --web 加的：这个 jade 进程的编号（plugins/webui/hub.ts） */
+  hub?: string;
   services: { sessions: boolean; steer: boolean; withdraw: boolean; completions: boolean; keys: boolean; undo?: boolean; delete?: boolean; rename?: boolean; models?: boolean; plugins?: boolean; pluginCall?: boolean; pluginEvents?: boolean };
 }
 

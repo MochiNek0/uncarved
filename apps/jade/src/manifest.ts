@@ -48,34 +48,43 @@ async function danglingLink(dir: string, name: string, layer: PluginLayer, err: 
   return `a link to ${shown}, which no longer exists; run "jade plugins remove ${id}${layer === "project" ? " --project" : ""}"`;
 }
 
+/** 读一个插件目录的清单；link 是符号链接（--link 装的），指向的不是目录时返回 undefined */
+async function readSource(layer: PluginLayer, root: string, name: string, link: boolean): Promise<PluginSource | BrokenSource | undefined> {
+  const dir = path.resolve(root, name);
+  if (link) {
+    const info = await stat(dir).catch((e: unknown) => e as Error);
+    if (info instanceof Error) return { dir, layer, error: (await danglingLink(dir, name, layer, info)) ?? `not a readable directory: ${info.message}` };
+    if (!info.isDirectory()) return undefined;
+  }
+  try {
+    const raw: unknown = JSON.parse(await readFile(path.join(dir, "plugin.json"), "utf8"));
+    return { manifest: parseManifest(raw), dir, layer };
+  } catch (e) {
+    return { dir, layer, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
 /** 按层级顺序发现插件；层级内按目录名排序，结果稳定 */
 export async function discover(roots: LayerRoot[]): Promise<{ sources: PluginSource[]; broken: BrokenSource[] }> {
   const sources: PluginSource[] = [];
   const broken: BrokenSource[] = [];
   for (const { layer, root } of roots) {
     let names: string[];
+    const links = new Set<string>();
     try {
       const entries = await readdir(root, { withFileTypes: true });
       // . 开头的是安装时的临时目录（.staging-*、.old-*），不是插件。
       // --link 装的是符号链接/junction，Dirent 里不算目录，用 stat 跟过去再判断。
       names = entries.filter((e) => !e.name.startsWith(".") && (e.isDirectory() || e.isSymbolicLink())).map((e) => e.name).sort();
+      for (const e of entries) if (!e.isDirectory()) links.add(e.name);
     } catch {
       continue; // 层级目录不存在：没有插件
     }
-    for (const name of names) {
-      const dir = path.resolve(root, name);
-      const info = await stat(dir).catch((e: unknown) => e as Error);
-      if (info instanceof Error) {
-        broken.push({ dir, layer, error: (await danglingLink(dir, name, layer, info)) ?? `not a readable directory: ${info.message}` });
-        continue;
-      }
-      if (!info.isDirectory()) continue;
-      try {
-        const raw: unknown = JSON.parse(await readFile(path.join(dir, "plugin.json"), "utf8"));
-        sources.push({ manifest: parseManifest(raw), dir, layer });
-      } catch (e) {
-        broken.push({ dir, layer, error: e instanceof Error ? e.message : String(e) });
-      }
+    // 几十个小文件一起读，结果仍按目录名的顺序放
+    const found = await Promise.all(names.map((name) => readSource(layer, root, name, links.has(name))));
+    for (const f of found) {
+      if (f && "error" in f) broken.push(f);
+      else if (f) sources.push(f);
     }
   }
   return { sources, broken };

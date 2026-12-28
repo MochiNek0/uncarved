@@ -163,6 +163,17 @@ describe.skipIf(!browser)("capture with a real browser", () => {
   }, 60_000);
 });
 
+describe.skipIf(!browser)("scroll_to in an SVG", () => {
+  test("finds text, and says so when nothing matches", async () => {
+    const d = await dir();
+    await writeFile(path.join(d, "a.svg"), `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="3000"><text x="10" y="2500">deep label</text></svg>`);
+    const go = (scrollTo: string, n: number) =>
+      realCapture(browser!, { target: pathToFileURL(path.join(d, "a.svg")).href, width: 390, height: 600, profile: path.join(d, `p${n}`), scrollTo }, new AbortController().signal);
+    expect((await go("deep label", 1)).scrolledTo).toBe('<text> "deep label"');
+    await expect(go("no such thing", 2)).rejects.toThrow("nothing on the page matches");
+  }, 60_000);
+});
+
 describe("screenshot in requests", () => {
   const saved = process.env.JADE_BROWSER;
   afterEach(() => {

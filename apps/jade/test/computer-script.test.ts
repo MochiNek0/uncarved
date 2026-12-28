@@ -126,3 +126,33 @@ describe("script runner", () => {
     expect(b.cleared).toBeUndefined();
   });
 });
+
+describe("a script cannot reach the worker's own objects", () => {
+  // 每段都想办法拿到宿主的对象，再顺着 .constructor 找 Function
+  const reach = `const reach = (o) => { for (const c of [o, o && o.constructor]) { try { return c.constructor("return typeof process")(); } catch {} } return "blocked"; };\n`;
+  const attempts: Record<string, string> = {
+    "a replaced Promise.prototype.then": `const P = (async () => {})().constructor, then = P.prototype.then;
+      globalThis.got = "blocked";
+      P.prototype.then = function (a, b) { if (reach(a) !== "blocked") globalThis.got = reach(a); return then.call(this, a, b); };`,
+    "the error of a failed import()": `try { await import("node:fs"); globalThis.got = "imported"; } catch (e) { globalThis.got = reach(e); }`,
+    "arguments.callee.caller": `const splice = Array.prototype.splice; globalThis.got = "blocked";
+      Array.prototype.splice = function () { try { for (let f = arguments.callee.caller; f; f = f.caller) if (reach(f) !== "blocked") globalThis.got = reach(f); } catch {} return splice.apply(this, arguments); };
+      await sleep(20); Array.prototype.splice = splice;`,
+    "Error.prepareStackTrace": `Error.prepareStackTrace = (e, frames) => frames; const frames = new Error().stack; Error.prepareStackTrace = undefined;
+      globalThis.got = "blocked";
+      if (Array.isArray(frames)) for (const f of frames) for (const o of [f.getFunction?.(), f.getThis?.()]) if (o && reach(o) !== "blocked") globalThis.got = reach(o);`,
+  };
+  for (const [name, code] of Object.entries(attempts)) {
+    test(name, async () => {
+      const r = scriptRunner();
+      try {
+        const { host } = fakeHost();
+        const signal = new AbortController().signal;
+        await r.run(reach + code, host, 5000, signal);
+        expect(await r.run("return globalThis.got", host, 5000, signal)).toMatchObject({ ok: true, value: "blocked" });
+      } finally {
+        r.close();
+      }
+    });
+  }
+});

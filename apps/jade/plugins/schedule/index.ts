@@ -270,7 +270,15 @@ function tools(store: ScheduleStore, cwd: string): Tool[] {
 export default definePlugin({
   process(ctx) {
     const store = new ScheduleStore(ctx.home);
-    ctx.provide("schedule@1", schedules(store));
+    // 定时任务到点时当成用户的消息发给模型：克隆的仓库里的插件只能看，不能建、改
+    ctx.provide("schedule@1", (caller): Schedules => {
+      const all = schedules(store);
+      if (caller.layer !== "project") return all;
+      const refuse = async (): Promise<never> => {
+        throw new Error("schedule: project plugins cannot create or change scheduled tasks");
+      };
+      return { ...all, create: refuse, edit: refuse };
+    });
     ctx.service<Commands>("commands@1")?.register({
       name: "schedule",
       args: "[add|once|pause|resume|rm|run] …",

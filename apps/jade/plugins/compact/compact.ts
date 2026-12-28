@@ -217,14 +217,26 @@ export function compactor(opts: CompactorOptions): Compactor {
     return [{ role: "user", content: [summary] }, ...kept];
   };
 
-  const trim = (m: Message): Message => ({
-    ...m,
-    content: m.content.map((b) =>
-      b.kind === "tool_result" && JSON.stringify(b.content).length > TRIM_MIN_CHARS
-        ? { ...b, content: [{ kind: "text", text: TRIMMED, origin: { by: "plugin", id }, trust: "trusted" }] }
-        : b,
-    ),
-  });
+  /**
+   * 清理过的消息，按原消息记着：历史里的消息是冻结的、不会变，每次投影不用再把清理掉的截图序列化一遍来量长短。
+   * 每次给出的也是同一个对象，内核算过的（冻结、请求的指纹）接着有效
+   */
+  const trimmedOf = new WeakMap<Message, Message>();
+  const trim = (m: Message): Message => {
+    let out = trimmedOf.get(m);
+    if (!out) {
+      out = {
+        ...m,
+        content: m.content.map((b) =>
+          b.kind === "tool_result" && JSON.stringify(b.content).length > TRIM_MIN_CHARS
+            ? { ...b, content: [{ kind: "text", text: TRIMMED, origin: { by: "plugin", id }, trust: "trusted" }] }
+            : b,
+        ),
+      };
+      trimmedOf.set(m, out);
+    }
+    return out;
+  };
 
   /** 投影的 token 数：能用上一次的真实用量就用 */
   const measure = (messages: Message[], current: Message[], state: string) => {

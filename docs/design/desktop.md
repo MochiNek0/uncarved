@@ -16,7 +16,7 @@
 | G5 | 界面上的东西还是来自插件：命令来自 `commands@1`，显示方式来自 `renderers@1`，补全来自 `completions@1`，状态栏和面板来自 `ui.session`。外壳认识一小组通用的卡片块（4.3：diff、代码、终端输出、图片……），不认识任何具体的工具或功能：哪个工具用哪种块由它的渲染器决定 |
 | G6 | 一个窗口管全部工作区：侧栏按"工作区 → 会话"列出，不用为每个文件夹开窗口；进程怎么分（2.2）用户看不到 |
 
-不做：远程连接（只走本机子进程的管道）。
+不做：远程连接（只走本机子进程的管道；从手机、别的电脑连回来由 `jade --web` 做，见 [remote.md](./remote.md)）。
 
 ## 2. 进程和传输
 
@@ -139,7 +139,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `session/close` | `{ session }` | `{}` | `StartedSession.close`，仍可恢复；超时规则同 `--serve` |
 | `session/rename` | `{ session, title }` | `{}` | 给会话改名（`sessions@1.rename`），不改它在侧栏的顺序；空的 `title` 回到自动的标题（模型起的，或第一条消息的开头）。索引是全局的，哪个 jade 都能改，还没发过消息的会话也行（发了第一条后生效）。`initialize` 的 `services.rename` 说能不能改；之后发 `sessions/changed` |
 | `session/delete` | `{ sessions: id[] }` | `{ deleted: id[], kept: id[] }` | 删掉这些会话的日志，连同它们的子 Agent 的会话，恢复不了（`SessionManager.delete`）。开着的（这个 jade 的标签页里、别的 jade 里）不删，列在 `kept`；外壳先关掉自己开着的。`initialize` 的 `services.delete` 说能不能删 |
-| `session/items` | `{ session, before?: seq, limit }` | `{ items: Item[], more: boolean }` | 分页取已有的对话，从新往旧。外壳打开会话时只取最近一屏，往上滚再取（G4） |
+| `session/items` | `{ session, before?: seq, limit, known? }` | `{ items: Item[], more: boolean }` | 分页取已有的对话，从新往旧。`known`（重连时给）是外壳已有的项 `id → 摘要`：内容一样的只回 `{ id, same: true }`（`plugins/desktop/protocol.ts` 的 `digest`）；比的是内容，不看是哪个进程、什么时候给的。`session/watch` 一样。外壳打开会话时只取最近一屏，往上滚再取（G4） |
 | `item/details` | `{ session, id }` | `{ details?: Text, card?: Block[] }` | 展开一项：完整的块（没有 `omitted`）、原图。jade 这一侧超过 200 KB 的截断并说明 |
 | `session/watch` | `{ session: 子会话 id }` | `{ items: Item[], more }` | 打开子 Agent 的对话（只读，从工具项的 `child` 来）：先给最近一屏，之后这个子会话的 `item/*`、`delta`、`progress` 通知带 `session: 子会话 id` 发过来，直到 `session/unwatch`。没 watch 的子会话不发这些通知（G4）。往上翻页用 `session/items`，它也接受子会话的 id |
 | `session/unwatch` | `{ session: 子会话 id }` | `{}` | |
@@ -329,7 +329,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **`diff` 块的 `patch`** 是各段（`@@ -a,b +c,d @@` 开头），不带 `---`/`+++` 文件头（路径在 `path` 里）；最多 5000 行，多的最后一行写 `\ … N more lines`。写文件的工具结果有多的行（例如编辑后检查的输出）时，它们在 `diff` 前面成一个 `terminal` 块。
 - **图片：** 渲染器不管图片（`result` 只拿到文字）。`jade/desktop` 把任何工具结果里的图片（computer use、截图、`read_file` 读的图片、`web_fetch` 取的图片）换成卡片最后的 `image` 块，`width`、`height` 是原图的大小。缩略图在 jade 这一侧做（`plugins/desktop/thumb.ts`，用纯 JavaScript 的 `jpeg-js`、`pngjs`，经 `vendor.ts` 打进一个文件，只在 `--desktop` 时加载）：PNG 缩成 PNG，JPEG 缩成 JPEG，按面积平均；GIF、WebP 解不了，不超过 48 KB 的原样用，否则是 `{ type: "image", omitted: true }`。缩略图按调用记着（最多 200 张），往回翻页不用再解码；第一次打开图片很多的会话时要都解一遍，慢了再说。
 - **缩略图不算在 16 KB 里**，省略块时也跳过 `image`：一张 256 px 的缩略图本身就可能接近 16 KB。
-- **原图不记在内存里：** 有图片的项总是 `more: true`，`item/details` 从日志重新算这一项，`card` 里的 `image` 块带原图的 data URL（不截）。
+- **原图不记在内存里：** 有图片的项总是 `more: true`，`item/details` 从日志里找到这一项的那条事件取原图，`card` 里的 `image` 块带原图的 data URL（不截）。
 - **`line: null`：** 渲染器返回 `{ line: null, card }` 时不显示结果行（同返回 `null`），只是桌面版有卡片。`todo_write` 就是这样：终端里结果照旧隐藏。
 - **`workspaces/list`** 用 `sessions@1` 新加的可选方法 `all()`（按目录分组，最近用过的目录在前；日志已经被清理的会话不列），每组的 `cwd` 取最近那个会话记的写法。没有 `all()` 时回 `-32601`。
 - **图片（`session/submit` 的 `images`）：** `mediaType` 只收 png、jpeg、gif、webp；`text` 可以是空的。带图片的消息和文字一样，模型工作时并进这一轮；`takeBack`（esc 两次、`session/unqueue`）只能把文字放回输入框，图片丢掉。这一行是命令（包括简写）时 `InputController.submit` 抛错，回 1004；`models@1` 的 `vision` 不是 true 时也回 1004。`user` 项带上图片的缩略图（`card` 里的 `image` 块，同工具结果），原图经 `item/details`。

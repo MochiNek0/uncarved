@@ -114,6 +114,26 @@ describe("jade/compact in a session", () => {
     expect(c.projected()).toBe(50_010 + estimateTokens(next.slice(2)));
   });
 
+  test("cleared tool output is worked out once: later projections give the same message objects", async () => {
+    const c = compactor({ complete: () => Promise.reject(new Error("no summary expected")), threshold: () => 1_000_000, writes: () => undefined });
+    const state: CompactState = { upTo: 0, summary: "", trimUpTo: 1 };
+    const hook = { sessionId: "s", signal: new AbortController().signal, derived: { [DERIVED_KEY]: state }, record: async () => {}, emit: async () => {} };
+    const result = (text: string): Message => ({
+      role: "user",
+      content: [{ kind: "tool_result", toolUseId: "u", content: [{ kind: "text", text, origin: { by: "user" }, trust: "trusted" }], isError: false, origin: { by: "tool", name: "x" }, trust: "untrusted" }],
+    });
+    const messages = [result("a".repeat(5000)), result("b".repeat(5000))];
+    const [one, kept] = await c.project(messages, hook);
+    expect(textOf(one!.content)).toBe(TRIMMED);
+    expect(kept).toBe(messages[1]!);
+    const again = await c.project([...messages, result("c")], hook);
+    expect(again[0]).toBe(one!);
+    // 清理到更后面时，新清理的那条照样换掉
+    const more = await c.project(messages, { ...hook, derived: { [DERIVED_KEY]: { ...state, trimUpTo: 2 } } });
+    expect(more[0]).toBe(one!);
+    expect(textOf(more[1]!.content)).toBe(TRIMMED);
+  });
+
   test("old large tool output is cleared first, judged by the real usage of the previous request", async () => {
     const { cwd, host, shared, send } = await scriptedHost({ config: { "jade/compact": { thresholdTokens: 12_000 } } });
     const big = Array.from({ length: 800 }, () => "a".repeat(40)).join("\n");

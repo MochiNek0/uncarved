@@ -139,7 +139,8 @@ const SCROLL = (what: string) => `(() => {
   let el = null;
   try { el = document.querySelector(what); } catch {}
   if (!el) {
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    // 单独打开的 SVG、XML 没有 body
+    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
       if (n.nodeValue.includes(what) && n.parentElement && n.parentElement.getClientRects().length) { el = n.parentElement; break; }
     }
@@ -179,7 +180,11 @@ export const capture: Capture = async (browser, req, signal) => {
     const { targetId } = await cdp.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
     const { sessionId } = await cdp.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
     const page = <T>(method: string, params?: object) => cdp!.send<T>(method, params, sessionId);
-    const evaluate = async <T>(expression: string) => (await page<{ result: { value: T } }>("Runtime.evaluate", { expression, returnByValue: true })).result.value;
+    const evaluate = async <T>(expression: string) => {
+      const r = await page<{ result: { value: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>("Runtime.evaluate", { expression, returnByValue: true });
+      if (r.exceptionDetails) throw new CaptureError(`a script failed in the page: ${r.exceptionDetails.exception?.description?.split("\n")[0] ?? r.exceptionDetails.text ?? "unknown error"}`);
+      return r.result.value;
+    };
 
     await page("Emulation.setDeviceMetricsOverride", { width: req.width, height: req.height, deviceScaleFactor: 1, mobile: false });
     await page("Page.enable");
@@ -225,7 +230,24 @@ export const capture: Capture = async (browser, req, signal) => {
       clearTimeout(timer);
     }
     cdp?.close();
-    proc.kill();
-    await proc.exited;
+    await end(proc);
   }
 };
+
+/** 结束浏览器。卡死的不理 SIGTERM：等一会儿再 SIGKILL，也不无限等它 */
+async function end(proc: Proc): Promise<void> {
+  const gone = async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ok = await Promise.race([proc.exited.then(() => true), new Promise<boolean>((r) => (timer = setTimeout(() => r(false), CLOSE_MS)))]);
+    clearTimeout(timer);
+    return ok;
+  };
+  proc.kill();
+  if (await gone()) return;
+  try {
+    process.kill(proc.pid, "SIGKILL");
+  } catch {
+    // 刚好退出了
+  }
+  await gone();
+}

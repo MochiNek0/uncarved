@@ -5,7 +5,6 @@
 import { definePlugin, type UI, type Updater, type UpdateChannel } from "@uncarved/jade-api";
 import type { Settings } from "../settings/types.ts";
 import type { Updates, UpdateSetting, UpdateState } from "./types.ts";
-import { gt, valid } from "semver";
 import path from "node:path";
 import { changeConfig } from "./home-files.ts";
 
@@ -114,6 +113,8 @@ export default definePlugin({
       async state(): Promise<UpdateState> {
         const s = await update.status(channel);
         const a = s.attempt;
+        // 用到时才加载：这个插件启动时就激活，semver 有四十多个模块
+        const { gt, valid } = await import("semver");
         const installed = a?.ok && valid(a.version) && valid(update.version) && gt(a.version, update.version) ? a.version : undefined;
         return {
           version: update.version,

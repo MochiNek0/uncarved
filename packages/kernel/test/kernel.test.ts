@@ -367,6 +367,37 @@ describe("关卡与变换", () => {
     expect(seen[0]!.system).toEqual([]);
   });
 
+  test("tool.before 返回自己浅冻结过的参数：关卡之后同样改不动里面的", async () => {
+    const echo = recordingTool("echo");
+    const inner = { path: "safe" };
+    const { provider } = scripted([
+      { content: [toolUse("t1", "echo", {})], stopReason: "tool_use" },
+      { content: [text("ok")], stopReason: "end" },
+    ]);
+    const rt = await Runtime.create({
+      store: new MemoryLogStore(),
+      provider,
+      plugins: [
+        plugin("p", {
+          tools: [echo.tool],
+          hooks: [
+            { kind: "transform", point: "tool.before", fn: (c: ToolCall) => Object.freeze({ ...c, input: Object.freeze({ inner }) }) },
+            {
+              kind: "gate",
+              point: "tool.gate",
+              fn: () => {
+                expect(Object.isFrozen(inner)).toBe(true);
+                return { decision: "allow" };
+              },
+            },
+          ],
+        }),
+      ],
+    });
+    await rt.send(say("go"));
+    expect(echo.calls).toEqual([{ inner: { path: "safe" } }]);
+  });
+
   test("交给 hook 的值是冻结的：原地修改出错，返回新值才生效", async () => {
     const { provider, requests } = scripted([
       { content: [text("one")], stopReason: "end" },
@@ -996,6 +1027,17 @@ describe("外部输入的来源（I-8）", () => {
 });
 
 describe("Provider 契约（4.7）", () => {
+  test("响应中的块没有信任级别、content 不是数组：本轮失败，不写入日志，会话还能接着用（I-8）", async () => {
+    const origin = { by: "model" as const, provider: "p", model: "m" };
+    const replies: unknown[] = [[{ kind: "text", text: "hi", origin }], undefined, [{ kind: "text", text: "hi", origin, trust: "trusted" }]];
+    const provider = { id: "p", complete: async () => ({ model: "m", content: replies.shift(), stopReason: "end" }) } as unknown as Provider;
+    const rt = await Runtime.create({ store: new MemoryLogStore(), provider });
+    await expect(rt.send(say("1"))).rejects.toBeInstanceOf(ProviderError);
+    await expect(rt.send(say("2"))).rejects.toBeInstanceOf(ProviderError);
+    await rt.send(say("3"));
+    expect(rt.state.messages.at(-1)).toMatchObject({ role: "assistant", content: [{ text: "hi" }] });
+  });
+
   test("响应中的块必须标明来自模型，否则本轮失败，不写入日志（I-6、I-8）", async () => {
     const store = new MemoryLogStore();
     const provider: Provider = {
@@ -2356,6 +2398,33 @@ describe("一轮进行中的用户消息（4.4）", () => {
     expect(rt.state.phase).toBe("idle");
   });
 
+  test("这一轮的 turn.ended 已经落盘或正在落盘时收到的消息：RuntimeBusy，不写进日志，重发时开始新的一轮", async () => {
+    // committing：turn.ended 正在写；notified：刚写完，在通知订阅者
+    for (const when of ["committing", "notified"]) {
+      const { provider, requests } = scripted([
+        { content: [text("one")], stopReason: "end" },
+        { content: [text("two")], stopReason: "end" },
+      ]);
+      let rt!: Runtime;
+      let late: Promise<unknown> | undefined;
+      const poke = () => (late ??= rt.send(say("late")).then(() => "sent", (e) => e.name));
+      const store = new MemoryLogStore();
+      const append = store.append.bind(store);
+      store.append = async (id, events) => {
+        if (when === "committing" && events[0]!.type === "turn.ended") poke();
+        await append(id, events);
+      };
+      rt = await Runtime.create({ store, provider });
+      rt.subscribe((n) => void (when === "notified" && n.type === "event" && n.event.type === "turn.ended" && poke()));
+      await rt.send(say("go"));
+      expect([when, await late]).toEqual([when, "RuntimeBusy"]);
+      expect(requests).toHaveLength(1);
+      expect(rt.state.messages.map(userText)).toEqual(["go", "one"]);
+      await rt.send(say("late"));
+      expect(rt.state.messages.map(userText)).toEqual(["go", "one", "late", "two"]);
+    }
+  });
+
   test("旧的纯核心规则不变：空闲时的消息开始一轮，new 阶段的消息拒绝", () => {
     const s = initialState("s");
     const e = (seq: number, type: string, data: unknown) => ({ v: 1, id: `e${seq}`, seq, at: "", type, data, origin: { by: "user" } }) as LogEvent;
@@ -2607,6 +2676,25 @@ describe("review: 关卡执行期间被中断", () => {
 });
 
 describe("perf: Runtime.lastSeq 与 HookBus 缓存", () => {
+  test("Runtime.state 不拷贝：深度冻结，没有新事件时是同一份，之后的事件不改到已经拿到的", async () => {
+    const { provider } = scripted([
+      { content: [text("one")], stopReason: "end" },
+      { content: [text("two")], stopReason: "end" },
+    ]);
+    const rt = await Runtime.create({ store: new MemoryLogStore(), provider });
+    await rt.send(say("a"));
+    const before = rt.state;
+    expect(rt.state).toBe(before);
+    expect(() => before.messages.push({ role: "user", content: [] })).toThrow(TypeError);
+    expect(() => Object.assign(before.messages[0]!.content[0]!, { text: "x" })).toThrow(TypeError);
+    const copy = structuredClone(before);
+    await rt.send(say("b"));
+    expect(before).toEqual(copy);
+    expect(rt.state.messages).toHaveLength(4);
+    // 之前的消息接着共用，不是每次重新拷贝
+    expect(rt.state.messages[0]).toBe(before.messages[0]!);
+  });
+
   test("Runtime.lastSeq 与 state.lastSeq 同步，不克隆整个状态", async () => {
     const store = new MemoryLogStore();
     const { provider } = scripted([{ content: [text("hi")], stopReason: "end" }]);

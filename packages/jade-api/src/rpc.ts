@@ -42,6 +42,8 @@ export class Rpc {
   readonly #cancelled: string;
   readonly #pending = new Map<number, Pending>();
   readonly #incoming = new Map<number | string, AbortController>();
+  /** 正在处理的请求和通知，连接关闭时全部中止 */
+  readonly #serving = new Set<AbortController>();
   #next = 1;
   /** 还没收完的一行：分块存着，收到换行时才拼起来（一条大消息分成很多小块到达时不反复复制前面的部分） */
   #parts: string[] = [];
@@ -58,6 +60,7 @@ export class Rpc {
   /** 喂进对方发来的文本（已按 UTF-8 解码） */
   feed(chunk: string): void {
     // 只在新来的这块里找换行：之前的块里一定没有
+    if (this.#closed) return;
     let start = 0;
     for (let i = chunk.indexOf("\n"); i !== -1; i = chunk.indexOf("\n", start)) {
       let line = chunk.slice(start, i);
@@ -69,6 +72,8 @@ export class Rpc {
       }
       if (line.endsWith("\r")) line = line.slice(0, -1);
       if (line.trim()) this.#receive(line);
+      // 处理这一行时连接关了：同一块里剩下的不再处理
+      if (this.#closed) return;
     }
     if (start < chunk.length) this.#parts.push(start === 0 ? chunk : chunk.slice(start));
   }
@@ -78,6 +83,13 @@ export class Rpc {
     if (this.#closed) return Promise.reject(this.#closed);
     if (signal?.aborted) return Promise.reject(signal.reason);
     const id = this.#next++;
+    let line: string;
+    try {
+      line = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    } catch (e) {
+      // 参数不能序列化：只有这次调用失败，不断开连接
+      return Promise.reject(e);
+    }
     return new Promise((resolve, reject) => {
       const onAbort = () => {
         if (!this.#pending.delete(id)) return;
@@ -96,10 +108,11 @@ export class Rpc {
           reject(e);
         },
       });
-      this.#send({ jsonrpc: "2.0", id, method, params });
+      this.#sendLine(line);
     });
   }
 
+  /** 参数不能序列化时抛出，连接不受影响 */
   notify(method: string, params: unknown): void {
     if (!this.#closed) this.#send({ jsonrpc: "2.0", method, params });
   }
@@ -110,14 +123,20 @@ export class Rpc {
     this.#closed = reason;
     for (const p of this.#pending.values()) p.reject(reason);
     this.#pending.clear();
-    for (const c of this.#incoming.values()) c.abort(reason);
+    for (const c of this.#serving) c.abort(reason);
+    this.#serving.clear();
     this.#incoming.clear();
   }
 
   #send(msg: object): void {
+    this.#sendLine(JSON.stringify(msg));
+  }
+
+  /** 写失败说明连接断了 */
+  #sendLine(line: string): void {
     if (this.#closed) return;
     try {
-      this.#write(`${JSON.stringify(msg)}\n`);
+      this.#write(`${line}\n`);
     } catch (e) {
       this.close(e instanceof Error ? e : new Error(String(e)));
     }
@@ -151,6 +170,7 @@ export class Rpc {
 
   async #serve(id: number | string | undefined, method: string, params: unknown): Promise<void> {
     const ctrl = new AbortController();
+    this.#serving.add(ctrl);
     if (id !== undefined) this.#incoming.set(id, ctrl);
     try {
       const result = await this.#handle(method, params, ctrl.signal);
@@ -164,13 +184,7 @@ export class Rpc {
           this.#send({ jsonrpc: "2.0", id, error: { code: -32000, message: se instanceof Error ? se.message : String(se) } });
           return;
         }
-        if (!this.#closed) {
-          try {
-            this.#write(`${serialized}\n`);
-          } catch (we) {
-            this.close(we instanceof Error ? we : new Error(String(we)));
-          }
-        }
+        this.#sendLine(serialized);
       }
     } catch (e) {
       if (id === undefined) return;
@@ -184,6 +198,7 @@ export class Rpc {
       }
       this.#send(msg);
     } finally {
+      this.#serving.delete(ctrl);
       if (id !== undefined) this.#incoming.delete(id);
     }
   }

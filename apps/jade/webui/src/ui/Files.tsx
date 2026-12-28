@@ -70,13 +70,16 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
  */
 export const settled = <T,>(r: Resource<T>): T | undefined => (r.state === "ready" || r.state === "refreshing" ? r.latest : undefined);
 
+/** changed，但没在显示时停在原来的：藏着的 tab 不每轮重读磁盘、重新高亮，切回来变了才读 */
+const whenShown = (props: { changed: number; shown: boolean }) => createMemo<number>((was) => (props.shown || was === undefined ? props.changed : was));
+
 type Dir = { entries?: { name: string; dir: boolean; ignored?: true }[]; more?: true; error?: string };
 
 /**
  * 工作区的文件树：点文件夹展开、收起，点文件交给 onOpen（工作区里的相对路径；双击时 pin，固定成自己的 tab）。
- * 指上去一行时右边有"在这里开终端"（文件夹，有 onTerminal 时）和"复制相对路径"。changed 变了就重读（同"刷新"）
+ * 没在显示（shown 为 false）时先不重读，切回来再读。指上去一行时右边有"在这里开终端"（文件夹，有 onTerminal 时）和"复制相对路径"。changed 变了就重读（同"刷新"）
  */
-export function FileTree(props: { host: PanelHost; cwd: string; changed: number; onOpen: (path: string, pin: boolean) => void; onTerminal?: (path: string) => void; toast: (message: string) => void }) {
+export function FileTree(props: { host: PanelHost; cwd: string; changed: number; shown: boolean; onOpen: (path: string, pin: boolean) => void; onTerminal?: (path: string) => void; toast: (message: string) => void }) {
   const [dirs, setDirs] = createStore<Record<string, Dir>>({});
   const [open, setOpen] = createStore<Record<string, boolean>>({});
   // 整个换掉：setDirs(path, {...}) 是合并，上回的 more、error 会留下来
@@ -104,7 +107,8 @@ export function FileTree(props: { host: PanelHost; cwd: string; changed: number;
     setDirs(produce((d) => Object.keys(d).forEach((p) => shown.includes(p) || delete d[p])));
     for (const p of shown) void load(p);
   };
-  createEffect(on(() => props.changed, refresh, { defer: true }));
+  const changed = whenShown(props);
+  createEffect(on(changed, refresh, { defer: true }));
   const copy = (path: string) =>
     (navigator.clipboard?.writeText(path) ?? Promise.reject(new Error(m().noClipboard))).then(
       () => props.toast(m().copied(path)),
@@ -309,45 +313,60 @@ function revealLine(scroller: HTMLElement, code: HTMLElement, line: number) {
  * 页面的脚本、动画不在后台跑，切回来重新加载。刷新、一轮改了文件时也重新加载。
  * line、jump：对话里点了带行号的文件链接（jump 每点一次加一）：切到源码，滚到那一行放在顶上，那一行闪一下（同 dsh 的 markLine）
  */
-export function FilePreview(props: { host: PanelHost; cwd: string; path: string; line?: number | undefined; jump: number; changed: number; shown: boolean; openFile: (cwd: string, path: string) => Promise<void>; toast: (message: string) => void }) {
+export function FilePreview(props: { host: PanelHost; cwd: string; path: string; line?: number | undefined; jump: number; changed: number; shown: boolean; openFile?: ((cwd: string, path: string) => Promise<void>) | undefined; toast: (message: string) => void }) {
   const ext = extOf(props.path);
   const image = IMAGES.has(ext);
   const markdown = ext === "md" || ext === "markdown";
-  // 工作区外的文件（对话里的链接）：HTML 预览服务只给工作区里的，看源码
-  const page = (ext === "html" || ext === "htm") && !absolute(props.path);
+  // 工作区外的文件（对话里的链接）：HTML 预览服务只给工作区里的，看源码；远程时没有这个服务，也看源码
+  const page = (ext === "html" || ext === "htm") && !absolute(props.path) && props.host.previewUrl !== undefined;
   const [rendered, setRendered] = createSignal(true);
   /** HTML 预览运行页面的脚本：每次打开都从静态预览开始 */
   const [run, setRun] = createSignal(false);
-  const [text, { refetch }] = createResource(async () => {
-    try {
-      return await props.host.readText(props.cwd, props.path);
-    } catch (e) {
-      return { error: errText(e) };
-    }
-  });
+  const changed = whenShown(props);
+  // 图片不读文字
+  const [text, { refetch }] = createResource(
+    () => !image,
+    async () => {
+      try {
+        return await props.host.readText(props.cwd, props.path);
+      } catch (e) {
+        return { error: errText(e) };
+      }
+    },
+  );
   /** HTML 预览重新加载了几次：加在网址后面，iframe 换网址就重新加载 */
   const [reloads, setReloads] = createSignal(0);
   const refresh = () => {
     void refetch();
     setReloads((n) => n + 1);
   };
-  createEffect(on(() => props.changed, refresh, { defer: true }));
+  createEffect(on(changed, refresh, { defer: true }));
   const [frameUrl] = createResource(
     () => page || undefined,
-    () => props.host.previewUrl(props.cwd, props.path).catch((e: unknown) => ({ error: errText(e) })),
+    () => props.host.previewUrl!(props.cwd, props.path).catch((e: unknown) => ({ error: errText(e) })),
   );
   /** 现在显示的图片的 blob: 网址：换了新的、关了 tab 时 revoke */
   let shownUrl: string | undefined;
+  /** 第几次取：换得快时晚到的旧的、关了 tab 以后才到的，都不留 */
+  let loads = 0;
   const [url] = createResource(
-    () => image && props.changed + 1,
+    () => image && changed() + 1,
     async () => {
+      const mine = ++loads;
       const u = await props.host.imageUrl(props.cwd, props.path).catch((e: unknown) => ({ error: errText(e) }));
+      if (mine !== loads) {
+        if (typeof u === "string") URL.revokeObjectURL(u);
+        return u;
+      }
       if (shownUrl) URL.revokeObjectURL(shownUrl);
       shownUrl = typeof u === "string" ? u : undefined;
       return u;
     },
   );
-  onCleanup(() => shownUrl && URL.revokeObjectURL(shownUrl));
+  onCleanup(() => {
+    loads++;
+    if (shownUrl) URL.revokeObjectURL(shownUrl);
+  });
   const wrap = prefs.previewWrap;
   let scroller!: HTMLDivElement;
   // 要跳到某一行：Markdown、HTML 先切到源码（行号是源码的）
@@ -376,9 +395,17 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
       queueMicrotask(() => revealLine(scroller, code, line));
     }),
   );
-  const open = () => props.openFile(props.cwd, props.path).catch((e: unknown) => props.toast(errText(e)));
+  const open = () => props.openFile?.(props.cwd, props.path).catch((e: unknown) => props.toast(errText(e)));
   // 都经 settled 读：见它的说明
   const t = () => settled(text) as { text?: string; binary?: true; tooLarge?: true; error?: string } | undefined;
+  /** 源码高亮过的：重读到同样的内容、在预览和源码之间切换时不重新高亮 */
+  const source = createMemo(() => t()?.text);
+  let lit: { text: string; html: string } | undefined;
+  const code = () => {
+    const now = source() ?? "";
+    if (lit?.text !== now) lit = { text: now, html: highlight(now, langOf(props.path)) };
+    return lit.html;
+  };
   const frame = () => settled(frameUrl);
   const src = () => settled(url);
 
@@ -428,9 +455,11 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
             <I.update size={14} />
           </button>
         </Show>
-        <button class="icon-button" onClick={() => void open()} title={m().openDefault}>
-          <I.open size={14} />
-        </button>
+        <Show when={props.openFile}>
+          <button class="icon-button" onClick={() => void open()} title={m().openDefault}>
+            <I.open size={14} />
+          </button>
+        </Show>
       </div>
       <div class="preview" ref={scroller}>
         <Switch>
@@ -474,7 +503,7 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
           <Match when={markdown && rendered() && t()!.text}>{(s) => <MarkdownPreview host={props.host} cwd={props.cwd} path={props.path} text={s()} />}</Match>
           <Match when={t()!.text !== undefined}>
             <pre class={`preview-code ${wrap() ? "wrap" : ""}`}>
-              <code innerHTML={highlight(t()!.text!, langOf(props.path))} />
+              <code innerHTML={code()} />
             </pre>
           </Match>
         </Switch>

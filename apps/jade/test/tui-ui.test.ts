@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
@@ -158,6 +158,22 @@ describe("transcript rows", () => {
     expect(store.lines(80)).toEqual(["› again"]);
   });
 
+  test("amend replaces every row of its item, wherever it is, and leaves the others alone", () => {
+    const store = new Store({ cwd: "~", model: "m", session: "s" } as never, { columns: 80, rows: 24 });
+    store.lines(10);
+    store.append(["first item here"], { id: "a" });
+    store.append(["same"]);
+    store.append(["b"], { id: "b" });
+    store.append(["same"]);
+    expect(store.amend("a", (l) => void (l.text = "x"))).toBe(true);
+    expect(store.lines(10)).toEqual(["x", "same", "b", "same"]);
+    store.amend("b", (l) => void (l.text = "one\ntwo\nthree"));
+    expect(store.lines(10)).toEqual(["x", "same", "one", "two", "three", "same"]);
+    store.amend("b", (l) => void (l.text = "b"));
+    expect(store.lines(10)).toEqual(["x", "same", "b", "same"]);
+    expect(store.amend("missing", () => {})).toBe(false);
+  });
+
   test("rows wrapped later in front shift row numbers by Store.front, so a remembered row still finds its line; a trim starts a new generation", async () => {
     const store = new Store({ cwd: "~", model: "m", session: "s" } as never, { columns: 80, rows: 24 });
     store.append(Array.from({ length: 3000 }, (_, i) => `line-${i}`));
@@ -197,6 +213,15 @@ describe("input history", () => {
       "one",
     ]);
     expect(await b.load()).toEqual(["elsewhere"]);
+  });
+
+  test("keeps the newest 500 different inputs, each at the place of its last use", async () => {
+    const cwd = await mkdtemp(path.join(os.tmpdir(), "jade-history-"));
+    const file = path.join(cwd, "history.jsonl");
+    const texts = Array.from({ length: 1500 }, (_, i) => `t${(i * 7) % 700}`);
+    await writeFile(file, texts.map((text) => JSON.stringify({ text, cwd }) + "\n").join(""));
+    const expected = texts.filter((t, i) => texts.lastIndexOf(t) === i).slice(-500);
+    expect(await new InputHistory(file, cwd).load()).toEqual(expected);
   });
 });
 

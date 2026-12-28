@@ -8,7 +8,6 @@
 import { spawnSync } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, writeFile, mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -131,7 +130,10 @@ async function snapshot(pkg, work) {
 
 /** 生成全部快照：文件名 → 内容 */
 export async function generate() {
-  const work = await mkdtemp(path.join(tmpdir(), "public-api-"));
+  // 不放系统的临时目录：仓库目录在 Windows 上带低完整性标签时（有的沙箱工具会加），从 node_modules 起的 tsc.exe 只能写同样带标签的目录
+  const cache = path.join(repo, "node_modules", ".cache");
+  await mkdir(cache, { recursive: true });
+  const work = await mkdtemp(path.join(cache, "public-api-"));
   try {
     const out = new Map();
     for (const pkg of await packages()) out.set(`${pkg.name.replace(/^@uncarved\//, "")}.api.md`, await snapshot(pkg, work));

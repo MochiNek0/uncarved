@@ -4,6 +4,7 @@
 // 发布有正式版也有预发布，GitHub 的 releases/latest 指的是 jade 的发布，所以端点每次按版本拼（desktop-release.yml 传 latest.json）
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -12,6 +13,9 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// 发布的下载地址，后面接版本号（同 src/updates.ts 的 REPO、TAG_PREFIX）
 const RELEASE_DOWNLOAD: &str = "https://github.com/MochiNek0/uncarved/releases/download/desktop-v";
+
+/// 下载进度隔这么久报一次：一块数据报一次的话几十 MB 就是几千条消息
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 /// 下载好、验过签名的更新，等着装
 #[derive(Default)]
@@ -64,11 +68,15 @@ pub async fn update_download(
         .map_err(|e| format!("cannot check desktop {version}: {e}"))?
         .ok_or_else(|| format!("desktop {version} is not newer than this one"))?;
     let mut downloaded = 0u64;
+    let mut told: Option<Instant> = None;
     let bytes = update
         .download(
             |chunk, total| {
                 downloaded += chunk as u64;
-                let _ = on_progress.send(DownloadProgress { downloaded, total });
+                if total == Some(downloaded) || told.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
+                    told = Some(Instant::now());
+                    let _ = on_progress.send(DownloadProgress { downloaded, total });
+                }
             },
             || {},
         )

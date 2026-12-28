@@ -46,8 +46,13 @@ export declare class JsonlLogStore implements LogStore {
      * 排在已经开始的 append 后面；resolve 时锁已经删掉，别的进程可以接着写
      */
     release(sessionId: string): Promise<void>;
-    /** 分块读取，内存占用与日志长度无关 */
-    read(sessionId: string, fromSeq?: number): AsyncIterable<LogEvent>;
+    /**
+     * 分块读取，内存占用与日志长度无关。
+     * options.media 为 false：单独存放的内容（图片、PDF）不读，那里的 data 是空字符串；没有单独存放的（小的）照样有
+     */
+    read(sessionId: string, fromSeq?: number, options?: {
+        media?: boolean;
+    }): AsyncIterable<LogEvent>;
     /**
      * 全部会话的日志：ID（小写，同文件名）和一个版本号，日志变了版本号就变（大小和修改时间）。
      * 只读目录、不读内容；目录不存在时是空的。统计全部会话的插件（jade/activity）经 jade@1.logs 用它，版本没变的不用再读

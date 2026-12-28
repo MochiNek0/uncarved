@@ -21,7 +21,10 @@ export default definePlugin({
     // 提示词和审批都用真实路径：Windows 上 os.tmpdir() 可能是 8.3 短路径
     const dir = realpathSync.native(created);
     // 在里面改文件和在工作目录里一样对待；会话关闭时撤销
-    ctx.service<Approval>("approval@1")?.allowWrite(dir);
+    const approval = ctx.service<Approval>("approval@1");
+    approval?.allowWrite(dir);
+    // 用户从手机、浏览器传上来的文件（jade/webui 的 uploads.ts）：读它们不用问
+    approval?.allowRead(path.join(ctx.home, "uploads"));
     ctx.service<Prompts>("prompts@1")?.add({
       text:
         `- Scratch directory for this session: ${dir}\n` +

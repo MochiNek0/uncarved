@@ -40,6 +40,10 @@ describe("items", () => {
     expect(s.items.length).toBe(MAX_ITEMS);
     expect(s.items[0]!.id).toBe("a4");
     expect(s.more).toBe(true);
+    // 丢掉的项取来过的完整内容一起丢掉
+    s.details = { a4: { details: "x" }, a5: { details: "y" } };
+    putItem(s, say(MAX_ITEMS + 4));
+    expect(Object.keys(s.details)).toEqual(["a5"]);
   });
 
   test("past MAX_ITEMS an older page is kept, and items arriving afterwards do not push it out", () => {
@@ -286,6 +290,10 @@ test("the sidebar lists added folders first, then folders from the index by rece
   a.folders = ["added"];
   a.sessions = { s: emptySession("s", "open") };
   expect(shownWorkspaces(a)).toEqual(["added", "recent", "old", "open"]);
+  // 别的设备开着会话的也列；还没说过话的不算
+  const elsewhere = { ...a, workspaces: { ...a.workspaces, phone: emptyWorkspace("phone", false), blank: emptyWorkspace("blank", false) }, live: { x: { ws: "phone", phase: "idle" as const, title: "t" }, y: { ws: "blank", phase: "idle" as const } } };
+  expect(shownWorkspaces(elsewhere)).toContain("phone");
+  expect(shownWorkspaces(elsewhere)).not.toContain("blank");
   a.selected = "home";
   expect(shownWorkspaces(a)).toContain("home");
 });

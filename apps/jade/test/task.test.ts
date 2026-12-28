@@ -287,6 +287,28 @@ describe("jade/task", () => {
     expect(r.child).toEqual({ sessionId: "child", seq: 3 });
   });
 
+  test("a sub-agent that fails while being set up is closed all the same", async () => {
+    let closed = 0;
+    let unregistered = 0;
+    const child: ChildSession = {
+      id: "child",
+      send: async () => {},
+      state: { sessionId: "child", lastSeq: 2, phase: "idle", messages: [], batch: [], inbox: [], plugins: [], derived: {} },
+      subscribe: () => {
+        throw new Error("no subscription");
+      },
+      abort: () => {},
+      close: async () => {
+        closed++;
+        return { sessionId: "child", seq: 3 };
+      },
+    };
+    const tool = taskTool({ spawn: async () => child, maxSteps: 5, write: false, register: () => () => void unregistered++ });
+    const ctx = { sessionId: "s", toolUseId: "t", signal: new AbortController().signal, parent: { sessionId: "s", eventId: "e" }, progress() {} };
+    await expect(tool.execute({ description: "x", prompt: "y" }, ctx)).rejects.toThrow("no subscription");
+    expect([closed, unregistered]).toEqual([1, 1]);
+  });
+
   test("a sub-agent whose history nears the context window stops and reports", async () => {
     const { cwd, host, shared, send } = await scriptedHost();
     shared.current = { ...shared.current!, contextWindow: 1000 };

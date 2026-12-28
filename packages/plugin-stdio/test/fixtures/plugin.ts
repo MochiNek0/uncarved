@@ -90,8 +90,8 @@ async function handle(msg: Msg): Promise<unknown> {
           process.stdout.write("\n\r\n  \n");
           return {};
         case "garbage":
-          // 合法的 JSON，但不是 JSON-RPC 消息
-          process.stdout.write("null\n");
+          // 合法的 JSON，但不是 JSON-RPC 消息；后面紧跟的正常回复也不能再当真
+          process.stdout.write(`null\n${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`);
           return new Promise(() => {});
       }
     }

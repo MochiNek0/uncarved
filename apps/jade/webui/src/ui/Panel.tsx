@@ -9,6 +9,7 @@ import { DIFF, panel, type PanelHost, type Tab } from "../panel.ts";
 import { prefs } from "../prefs.ts";
 import { resolveText, slots } from "../slots.ts";
 import { FilePreview, FileTree, parts, settled } from "./Files.tsx";
+import { createResize } from "./drag.ts";
 import { I } from "./icons.tsx";
 import { Menu } from "./Menu.tsx";
 import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
@@ -58,7 +59,7 @@ let shellList: Promise<{ id: string; label: string }[]> | undefined;
  * @param props.width 摆出来的宽（Shell 按 panelLayout 算，不一定是用户拖的那个）
  * @param props.overlay 盖满窗口（窄窗口）：标题栏上的开关被盖住了，右栏自己给一个隐藏按钮
  */
-export function Panel(props: { app: App; host?: PanelHost; shown: boolean; animateOnMount?: boolean; width: number; overlay: boolean; openFile: (cwd: string, path: string) => Promise<void>; onClose: () => void }) {
+export function Panel(props: { app: App; host?: PanelHost; shown: boolean; animateOnMount?: boolean; width: number; overlay: boolean; openFile?: ((cwd: string, path: string) => Promise<void>) | undefined; onClose: () => void }) {
   const [entered, setEntered] = createSignal(!(props.animateOnMount && props.shown));
   let aside!: HTMLElement;
   onMount(() => {
@@ -104,20 +105,11 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
     const s = shell ?? shells()?.[0];
     if (w && s) panel.openTerm(w, s, dir);
   };
+  const drag = createResize();
   const resize = (e: PointerEvent) => {
-    e.preventDefault();
-    const start = e.clientX;
     // 从现在看到的宽度起算：并排放不下时右栏比用户拖的窄，从记着的宽度算会一下跳回去
     const width = props.width;
-    const move = (ev: PointerEvent) => prefs.setReviewWidth(width - (ev.clientX - start));
-    const up = () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-      document.body.classList.remove("resizing");
-    };
-    document.body.classList.add("resizing");
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
+    drag(e, (dx) => prefs.setReviewWidth(width - dx));
   };
 
   const openPluginPanel = (panelId: string) => {
@@ -325,6 +317,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
                         host={host()}
                         cwd={cwd(t.ws)}
                         changed={panel.changed(t.ws)}
+                        shown={props.shown && t.ws === ws() && active() === t.id}
                         onOpen={(path, pin) => panel.openFile(t.ws, path, pin)}
                         {...(shells()?.length ? { onTerminal: (dir: string) => openTerm(undefined, dir) } : {})}
                         toast={(msg) => a.toast(msg)}
@@ -342,7 +335,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
                               cwd={termCwd(term())}
                               shell={term().shell}
                               {...(term().termId ? { termId: term().termId } : {})}
-                              shown={t.ws === ws() && active() === t.id}
+                              shown={props.shown && t.ws === ws() && active() === t.id}
                               onExit={(x) => panel.setExited(t.id, x)}
                               onTermId={(id) => panel.setTermId(t.id, id)}
                             />

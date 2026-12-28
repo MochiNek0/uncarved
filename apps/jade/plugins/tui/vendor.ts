@@ -9,6 +9,7 @@ export {
   createElement,
   useContext,
   useEffect,
+  useMemo,
   useReducer,
   useRef,
   useState,

@@ -7,6 +7,7 @@
 // 装好后手动改过的默认不覆盖，要加 --force。skill 只是文字和附带的文件：安装不执行任何东西，也不装依赖。
 
 import { randomBytes } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { PluginSourceSpec, Sources } from "@uncarved/jade-api";
@@ -70,8 +71,12 @@ const exists = (p: string) => stat(p).then(() => true, () => false);
 /** 把 --path 限制在来源目录里，不能跑到外面去 */
 function inSubdir(root: string, subdir: string): string {
   const full = path.resolve(root, subdir);
-  const rel = path.relative(root, full);
-  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) throw new Error(`--path ${subdir} points outside the source`);
+  const outside = (from: string, to: string) => {
+    const rel = path.relative(from, to);
+    return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  };
+  // 来源里的符号链接也可能指到外面；目录不存在时留给后面读的时候报
+  if (outside(root, full) || (existsSync(full) && outside(realpathSync.native(root), realpathSync.native(full)))) throw new Error(`--path ${subdir} points outside the source`);
   return full;
 }
 

@@ -88,7 +88,7 @@ pub async fn watch_key(app: AppHandle, on: bool) -> Result<(), String> {
 #[cfg(windows)]
 mod keys {
     use super::{Hold, Key, Phase};
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{mpsc, Mutex};
     use std::thread;
     use std::time::Instant;
@@ -106,6 +106,9 @@ mod keys {
     static SEND: Mutex<Option<mpsc::Sender<Key>>> = Mutex::new(None);
     /// 装着钩子的线程，0 是没有
     static THREAD: AtomicU32 = AtomicU32::new(0);
+
+    /// 那个键没按着（按钩子送出去的算）：这时别的键不影响什么，不送，免得在哪里打字都把下面的线程叫醒一次
+    static QUIET: AtomicBool = AtomicBool::new(true);
 
     #[derive(Clone, serde::Serialize)]
     struct Event {
@@ -127,12 +130,16 @@ mod keys {
                 let key = match (k.vkCode == VK_RCONTROL as u32, up) {
                     (true, false) => Some(Key::Down),
                     (true, true) => Some(Key::Up),
-                    (false, false) => Some(Key::Other),
-                    (false, true) => None,
+                    (false, false) if !QUIET.load(Ordering::Relaxed) => Some(Key::Other),
+                    (false, _) => None,
                 };
                 if let (Some(key), Ok(send)) = (key, SEND.try_lock()) {
                     if let Some(s) = send.as_ref() {
                         let _ = s.send(key);
+                        // 送出去了才算：Up 之后 Hold 一定是 Idle
+                        if key != Key::Other {
+                            QUIET.store(key == Key::Up, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -172,6 +179,7 @@ mod keys {
             return Err("Windows did not let jade watch the key".into());
         }
         let (tx, rx) = mpsc::channel::<Key>();
+        QUIET.store(true, Ordering::Relaxed);
         *send = Some(tx);
         thread::spawn(move || {
             let mut hold = Hold::default();
@@ -187,6 +195,7 @@ mod keys {
                         // 松开的那一下没看到（锁屏、切到管理员权限的窗口）。先看这个：刚按下就这样的不算按住
                         if hold.phase != Phase::Idle && unsafe { GetAsyncKeyState(VK_RCONTROL as i32) } >= 0 {
                             say(hold.key(Key::Up, Instant::now()));
+                            QUIET.store(true, Ordering::Relaxed);
                         } else {
                             say(hold.tick(Instant::now()));
                         }
@@ -201,7 +210,15 @@ mod keys {
 
 const NOTE: &str = "note";
 /// 一次只做一件：第一次要建窗口，这时来的"收起"看不到它，它就一直留在屏幕上
-static NOTING: Mutex<()> = Mutex::new(());
+static NOTING: Mutex<Noting> = Mutex::new(Noting { hidden: None, waiting: false });
+struct Noting {
+    /// 收起着，从这个时刻起
+    hidden: Option<Instant>,
+    /// 有线程等着关掉收起的窗口（close_when_idle）
+    waiting: bool,
+}
+/// 收起这么久没再用就关掉窗口：它是一整个 WebView，留着一直占内存。再要时重建，慢几百毫秒
+const NOTE_IDLE: Duration = Duration::from_secs(120);
 /// 窗口的大小（逻辑像素）：字居中放在里面，其余透明、点得穿
 const NOTE_SIZE: (f64, f64) = (760.0, 48.0);
 /// 离任务栏多远：jade 操作桌面时底下还有它自己的一行字，放在那上面
@@ -210,7 +227,8 @@ const NOTE_BOTTOM: f64 = 62.0;
 /// 在鼠标所在的显示器底部显示一行字；text 是空的时收起
 #[tauri::command]
 pub async fn screen_note(app: AppHandle, text: Option<String>) -> Result<(), String> {
-    show_note(&app, text).map_err(|e| e.to_string())
+    // 建窗口、等锁都可能要一会儿
+    tauri::async_runtime::spawn_blocking(move || show_note(&app, text)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
 }
 
 /// 页面要换掉了（回启动页）：叫它收起、不再看键盘的那个页面没有了。另起一个线程：等别的先做完时不能占着主线程，建窗口要用它
@@ -241,12 +259,46 @@ fn set_shown(window: &tauri::WebviewWindow, shown: bool) -> tauri::Result<()> {
     }
 }
 
+/// 等收起的窗口闲够 NOTE_IDLE 就关掉；中间又显示了就不等了，下次收起时再来
+fn close_when_idle(app: AppHandle) {
+    let mut wait = NOTE_IDLE;
+    loop {
+        std::thread::sleep(wait);
+        let mut noting = NOTING.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = noting.hidden.map(|t| t.elapsed());
+        if let Some(rest) = idle.and_then(|t| NOTE_IDLE.checked_sub(t)).filter(|r| !r.is_zero()) {
+            wait = rest;
+            continue;
+        }
+        noting.waiting = false;
+        if idle.is_some() {
+            close_note(&app);
+            // 关是交给主线程做的：拿着锁等它真的没了，不然接着来的"显示"会拿到正在关的那个
+            for _ in 0..100 {
+                if app.get_webview_window(NOTE).is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        return;
+    }
+}
+
 fn show_note(app: &AppHandle, text: Option<String>) -> tauri::Result<()> {
-    let _one = NOTING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut noting = NOTING.lock().unwrap_or_else(|e| e.into_inner());
     let window = app.get_webview_window(NOTE);
     let Some(text) = text.filter(|t| !t.trim().is_empty()) else {
-        return window.map_or(Ok(()), |w| set_shown(&w, false));
+        let Some(w) = window else { return Ok(()) };
+        noting.hidden = Some(Instant::now());
+        if !noting.waiting {
+            noting.waiting = true;
+            let app = app.clone();
+            std::thread::spawn(move || close_when_idle(app));
+        }
+        return set_shown(&w, false);
     };
+    noting.hidden = None;
     // 页面还没加载好时写在网址里，好了以后改字
     let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
     let set = format!("window.note = {0}; document.getElementById('t') && (document.getElementById('t').textContent = {0})", serde_json::to_string(&line)?);

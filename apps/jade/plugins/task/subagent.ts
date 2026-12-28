@@ -189,51 +189,57 @@ export function taskTool(opts: TaskOptions): Tool {
         if (ctx.signal.aborted) throw e;
         return { content: `Could not start a sub-agent: ${e instanceof Error ? e.message : String(e)}`, isError: true };
       }
-      const unregister = opts.register(child.id, control);
       const progress = (p: TaskProgress) => ctx.progress(p);
-      progress({ kind: "task-start", sessionId: child.id, description });
       // 用户在后台列表里停掉它：只停这个子 Agent，主会话这一轮照常进行
       let stopped = false;
-      const job = opts.job?.(description, () => {
-        stopped = true;
-        child.abort("stopped by the user");
-      });
-      job?.status("starting");
-      const describe = (name: string, input: unknown): Text => opts.describe?.(name, input) ?? clipText(JSON.stringify(input) ?? "", JOB_RESULT_CHARS);
-      const names = new Map<string, string>();
-      const unsubscribe = child.subscribe((n) => {
-        if (n.type !== "event") return;
-        if (n.event.type === "model.requested") {
-          progress({ kind: "task-model" });
-          job?.status("thinking");
-        } else if (n.event.type === "model.responded") {
-          const data = n.event.data as EventDataMap["model.responded"];
-          for (const b of data.content) if (b.kind === "tool_use") names.set(b.id, b.name);
-          const said = data.content.flatMap((b) => (b.kind === "text" && b.text.trim() ? [b.text.trim()] : [])).join("\n");
-          if (said) job?.append(`${said}\n\n`);
-          used.add(n.event.origin.by === "model" ? n.event.origin.model : PLUGIN_REQUEST, data.usage);
-          // 输入 token 已含缓存部分（各 provider 的 Usage 约定）；这次的输出也会进下一次请求
-          if (data.usage) control.lastTokens = (data.usage.inputTokens ?? 0) + (data.usage.outputTokens ?? 0);
-        } else if (n.event.type === "tool.decided") {
-          const d = n.event.data as EventDataMap["tool.decided"];
-          const name = names.get(d.toolUseId) ?? "?";
-          progress({ kind: "task-tool", name, input: d.input, decision: d.decision });
-          if (job) {
-            const call: Text = [`● ${name}(`, describe(name, d.input), ")"];
-            job.status(`${name}(${plain(describe(name, d.input))})`);
-            job.append(d.decision === "deny" ? [call, { text: ` ✗ denied${d.reason ? `: ${d.reason}` : ""}`, style: "error" }, "\n"] : [call, "\n"]);
+      let job: ReturnType<NonNullable<typeof opts.job>>;
+      let unregister: (() => void) | undefined;
+      let unsubscribe: (() => void) | undefined;
+      // 在下面的 try 里做：哪一步出错都要关掉子会话，不然它一直占着并发的名额
+      const setUp = () => {
+        unregister = opts.register(child.id, control);
+        progress({ kind: "task-start", sessionId: child.id, description });
+        job = opts.job?.(description, () => {
+          stopped = true;
+          child.abort("stopped by the user");
+        });
+        job?.status("starting");
+        const describe = (name: string, input: unknown): Text => opts.describe?.(name, input) ?? clipText(JSON.stringify(input) ?? "", JOB_RESULT_CHARS);
+        const names = new Map<string, string>();
+        unsubscribe = child.subscribe((n) => {
+          if (n.type !== "event") return;
+          if (n.event.type === "model.requested") {
+            progress({ kind: "task-model" });
+            job?.status("thinking");
+          } else if (n.event.type === "model.responded") {
+            const data = n.event.data as EventDataMap["model.responded"];
+            for (const b of data.content) if (b.kind === "tool_use") names.set(b.id, b.name);
+            const said = data.content.flatMap((b) => (b.kind === "text" && b.text.trim() ? [b.text.trim()] : [])).join("\n");
+            if (said) job?.append(`${said}\n\n`);
+            used.add(n.event.origin.by === "model" ? n.event.origin.model : PLUGIN_REQUEST, data.usage);
+            // 输入 token 已含缓存部分（各 provider 的 Usage 约定）；这次的输出也会进下一次请求
+            if (data.usage) control.lastTokens = (data.usage.inputTokens ?? 0) + (data.usage.outputTokens ?? 0);
+          } else if (n.event.type === "tool.decided") {
+            const d = n.event.data as EventDataMap["tool.decided"];
+            const name = names.get(d.toolUseId) ?? "?";
+            progress({ kind: "task-tool", name, input: d.input, decision: d.decision });
+            if (job) {
+              const call: Text = [`● ${name}(`, describe(name, d.input), ")"];
+              job.status(`${name}(${plain(describe(name, d.input))})`);
+              job.append(d.decision === "deny" ? [call, { text: ` ✗ denied${d.reason ? `: ${d.reason}` : ""}`, style: "error" }, "\n"] : [call, "\n"]);
+            }
+          } else if (n.event.type === "tool.completed" && job) {
+            const d = n.event.data as EventDataMap["tool.completed"];
+            const full = d.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("\n").trim();
+            const out = full.split("\n");
+            const more = out.length > 1 ? ` (+${out.length - 1} lines)` : "";
+            const first = clipText(out[0] ?? "", JOB_RESULT_CHARS);
+            // 一行放不下的完整输出挂在这一行上，后台列表里点开看
+            const detail = first !== full ? { text: full, style: d.isError ? "error" : "dim" } as const : undefined;
+            job.append([{ text: `  ⎿ ${first}${more}`, style: d.isError ? "error" : "dim" }, "\n"], detail);
           }
-        } else if (n.event.type === "tool.completed" && job) {
-          const d = n.event.data as EventDataMap["tool.completed"];
-          const full = d.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("\n").trim();
-          const out = full.split("\n");
-          const more = out.length > 1 ? ` (+${out.length - 1} lines)` : "";
-          const first = clipText(out[0] ?? "", JOB_RESULT_CHARS);
-          // 一行放不下的完整输出挂在这一行上，后台列表里点开看
-          const detail = first !== full ? { text: full, style: d.isError ? "error" : "dim" } as const : undefined;
-          job.append([{ text: `  ⎿ ${first}${more}`, style: d.isError ? "error" : "dim" }, "\n"], detail);
-        }
-      });
+        });
+      };
       const forward = () => child.abort(String(ctx.signal.reason ?? "aborted"));
       if (ctx.signal.aborted) forward();
       else ctx.signal.addEventListener("abort", forward, { once: true });
@@ -243,6 +249,7 @@ export function taskTool(opts: TaskOptions): Tool {
       let ref: ChildRef | undefined;
       let messages: Message[] = [];
       try {
+        setUp();
         try {
           await turn(prompt);
         } catch (err) {
@@ -264,10 +271,10 @@ export function taskTool(opts: TaskOptions): Tool {
         }
       } finally {
         ctx.signal.removeEventListener("abort", forward);
-        unsubscribe();
+        unsubscribe?.();
         messages = child.state.messages;
         ref = await child.close().catch(() => undefined);
-        unregister();
+        unregister?.();
         job?.dispose();
         opts.usage?.(ctx.toolUseId, used.total, used.byModel);
       }

@@ -126,7 +126,7 @@ export function DecideInput(props: { app: App; key: number; p: InputParams }) {
           placeholder={hostText(props.p.placeholder ?? "")}
           onInput={(e) => setValue(e.currentTarget.value)}
           onKeyDown={(e) => {
-            if (e.isComposing) return;
+            if (e.isComposing || e.keyCode === 229) return;
             if (e.key === "Enter") done(value());
             else if (e.key === "Escape") done();
           }}

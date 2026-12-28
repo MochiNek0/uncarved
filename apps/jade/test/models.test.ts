@@ -271,6 +271,7 @@ test("RateGate keeps at most the limit in any minute, counted from when requests
   await expect(paused).rejects.toThrow("done");
   expect(rpmFromEnv({ JADE_RPM: "20" })).toBe(20);
   expect(() => rpmFromEnv({ JADE_RPM: "fast" })).toThrow("JADE_RPM");
+  expect(() => rpmFromEnv({ JADE_RPM: "1.5" })).toThrow("whole number");
 });
 
 test("RateGate raises a lowered limit by one after that many requests fill the window without a 429, up to JADE_RPM", async () => {

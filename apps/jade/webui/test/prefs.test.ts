@@ -33,3 +33,40 @@ test("not reachable: local values stay, changes still go up as patches only", ()
   prefs.setTheme("dark");
   expect(got).toEqual([{ theme: "dark" }]);
 });
+
+test("on another device: how this screen is laid out stays here, the rest is shared", () => {
+  prefs.sync({ theme: "dark", sidebarCollapsed: false, reviewOpen: false }, () => {});
+  prefs.setSidebarCollapsed(true);
+  const got: unknown[] = [];
+  prefs.sync({ theme: "light", sidebarCollapsed: false, reviewOpen: true }, (p) => got.push(p), true);
+  expect(prefs.theme()).toBe("light");
+  expect([prefs.sidebarCollapsed(), prefs.reviewOpen()]).toEqual([true, false]);
+  prefs.setReviewOpen(true);
+  prefs.setFontSize("small");
+  expect(got).toEqual([]);
+  prefs.setTheme("dark");
+  expect(got).toEqual([{ theme: "dark" }]);
+  // 从来没记过时交上去的那一份也不带
+  prefs.sync(null, (p) => got.push(p), true);
+  expect(got[1]).not.toHaveProperty("sidebarCollapsed");
+});
+
+test("site storage is blocked (reading localStorage throws): settings still work and go up to jade", () => {
+  const had = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    get() {
+      throw new Error("SecurityError");
+    },
+  });
+  try {
+    const got: unknown[] = [];
+    prefs.sync({ theme: "dark" }, (p) => got.push(p));
+    prefs.setTheme("light");
+    expect(prefs.theme()).toBe("light");
+    expect(got).toEqual([{ theme: "light" }]);
+  } finally {
+    if (had) Object.defineProperty(globalThis, "localStorage", had);
+    else delete (globalThis as { localStorage?: unknown }).localStorage;
+  }
+});

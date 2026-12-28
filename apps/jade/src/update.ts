@@ -8,8 +8,7 @@ import { mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AutoUpdateResult, Install, UpdateAttempt, UpdateChannel, UpdateLog, UpdateStatus, Updater } from "./api.ts";
-import { npmCommand, which } from "./fetch.ts";
-import { gt, prerelease, valid } from "semver";
+import { npmCommand, shimTarget, which } from "./fetch.ts";
 
 export type { AutoUpdateResult, Install } from "./api.ts";
 
@@ -25,8 +24,12 @@ const INSTALL_TIMEOUT_MS = 10 * 60 * 1000;
 /** 同一个版本升级失败后，隔这么久才再自动试 */
 const RETRY_FAILED_MS = 24 * 60 * 60 * 1000;
 
+/** 用到时才加载：宿主启动就要这个文件，semver 有四十多个模块，启动时一个也用不上 */
+const semver = () => import("semver");
+
 /** 完整 SemVer 比较；非法版本不算更新 */
-export function isNewer(a: string, b: string): boolean {
+export async function isNewer(a: string, b: string): Promise<boolean> {
+  const { gt, valid } = await semver();
   return valid(a) !== null && valid(b) !== null && gt(a, b);
 }
 
@@ -41,6 +44,7 @@ export async function fetchLatest(channel: UpdateChannel = "stable", signal?: Ab
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]) : AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`npm registry answered ${res.status}`);
+  const { gt, prerelease, valid } = await semver();
   const { "dist-tags": tags } = (await res.json()) as { "dist-tags"?: Record<string, unknown> };
   const tag = (name: string) => {
     const v = tags?.[name];
@@ -95,7 +99,7 @@ export async function newerVersion(home: string, opts: { now?: number; current?:
       .then(() => writeFile(file, JSON.stringify(cache) + "\n"))
       .catch(() => {});
   }
-  return cache.latest && isNewer(cache.latest, current) ? cache.latest : undefined;
+  return cache.latest && (await isNewer(cache.latest, current)) ? cache.latest : undefined;
 }
 
 /**
@@ -107,7 +111,8 @@ export function detectInstall(dir: string = packageDir()): Install {
   if (!/\/node_modules\//.test(p)) return { kind: "dev", dir };
   if (/\/\.bun\/install\/global\//.test(p)) return { kind: "bun", dir };
   if (/\/pnpm\/|\/\.pnpm\//.test(p)) return { kind: "pnpm", dir };
-  if (/\/yarn\/global\//i.test(p)) return { kind: "yarn", dir };
+  // Windows 上是 AppData/Local/Yarn/Data/global
+  if (/\/yarn\/(data\/)?global\//i.test(p)) return { kind: "yarn", dir };
   return { kind: "npm", dir };
 }
 
@@ -137,11 +142,12 @@ function upgradeCommand(kind: Install["kind"], version: string): string[] | unde
     const npm = npmCommand();
     return npm && [...npm, "install", "-g", spec];
   }
-  const bin = which(process.platform === "win32" && kind !== "bun" ? `${kind}.cmd` : kind);
-  if (!bin) return undefined;
-  if (kind === "bun") return [bin, "add", "-g", spec];
-  if (kind === "pnpm") return [bin, "add", "-g", spec];
-  return [bin, "global", "add", spec];
+  const bin = which(kind);
+  // Node 不能直接启动 .cmd（EINVAL）：换成它里面启动的那个程序
+  const run = bin && (/\.(cmd|bat)$/i.test(bin) ? shimTarget(bin) : [bin]);
+  if (!run) return undefined;
+  if (kind === "yarn") return [...run, "global", "add", spec];
+  return [...run, "add", "-g", spec];
 }
 
 /** jade update：返回退出码。输出直接写到终端，安装命令的输出也直接显示 */
@@ -163,7 +169,7 @@ export async function updateCli(args: string[]): Promise<number> {
     console.error(`jade update: could not reach the npm registry: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
   }
-  if (!isNewer(latest, VERSION)) {
+  if (!(await isNewer(latest, VERSION))) {
     console.log(`jade ${VERSION} is up to date${latest !== VERSION ? ` (npm has ${latest})` : ""}.`);
     return 0;
   }
@@ -213,6 +219,7 @@ interface Attempt {
  * 多个 jade 同时启动时用 $JADE_HOME/update.lock 保证只有一个在装；输出写进 $JADE_HOME/update.log
  */
 export async function autoUpdate(home: string, latest: string, opts: { install?: Install; command?: string[]; force?: boolean } = {}): Promise<AutoUpdateResult> {
+  const { valid } = await semver();
   if (!valid(latest)) throw new Error(`not a version: ${latest}`);
   const install = opts.install ?? detectInstall();
   if (install.kind === "dev") return { status: "skipped", why: "unsupported" };

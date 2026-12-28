@@ -265,7 +265,16 @@ export default definePlugin({
     for (const h of todoReminder(ctx.plugin)) ctx.kernel.hook(h);
     // 清单只在这一轮跑的时候显示：模型做完常常不再把最后一项标完成，留着就一直挡在输入框上方。
     // 一轮结束就收起，完整清单在对话里那一行展开看
-    if (ctx.panel) ctx.session.afterTurn(() => ctx.panel?.(undefined));
+    // 用事件，不用 afterTurn：它只执行一次，在这里登记的会话一打开就用掉了
+    if (ctx.panel) {
+      ctx.kernel.hook({
+        kind: "observe",
+        point: "event",
+        fn: (e: LogEvent) => {
+          if (e.type === "turn.ended") ctx.panel?.(undefined);
+        },
+      });
+    }
     if (ctx.session.parent === undefined && ctx.config.finishReminder !== false) finishReminder(ctx);
   },
 });

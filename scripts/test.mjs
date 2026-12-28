@@ -20,6 +20,15 @@ const TIMES = path.join(repo, "scripts", "test-times.json");
 const BUN = process.versions.bun ? process.execPath : "bun";
 const BASE = ["test", "--timeout", "30000"];
 
+// 旧的 Bun 自己有 bug（node:http 断不开没传完的请求、.cmd 的参数拆错），有几个测试一定失败：先说清楚，不让人去查测试。
+// 和 apps/jade/bin/jade.js、.github/workflows/ci.yml 里写的一样
+const MIN_BUN = "1.4.4";
+const bunVersion = process.versions.bun ?? spawnSync(BUN, ["--version"], { encoding: "utf8" }).stdout?.trim();
+if (!bunVersion || bunVersion.localeCompare(MIN_BUN, "en", { numeric: true }) < 0) {
+  console.error(bunVersion ? `the tests need Bun ${MIN_BUN} or newer (found ${bunVersion}); run: bun upgrade` : `the tests need Bun ${MIN_BUN} or newer, and bun was not found`);
+  process.exit(1);
+}
+
 const args = process.argv.slice(2);
 const record = args.includes("--record");
 const rest = args.filter((a) => a !== "--record");

@@ -95,7 +95,7 @@ const MUTED = [SPEAKER, "M22 9l-6 6", "M16 9l6 6"];
 function svg(paths: readonly string[]): SVGElement {
   const ns = "http://www.w3.org/2000/svg";
   const el = document.createElementNS(ns, "svg");
-  for (const [k, v] of Object.entries({ width: "15", height: "15", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" })) el.setAttribute(k, v);
+  for (const [k, v] of Object.entries({ width: "15", height: "15", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "1.75", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" })) el.setAttribute(k, v);
   for (const d of paths) {
     const p = document.createElementNS(ns, "path");
     p.setAttribute("d", d);
@@ -684,6 +684,8 @@ function renderReader(root: HTMLElement, ctx: WebContext): () => void {
   if (!("speechSynthesis" in globalThis)) return () => {};
   let on = reading();
   const b = button();
+  // 手机上界面把它排到左边那一组（webui 的 styles.css）
+  root.classList.add("voice-read");
   root.append(b);
   const draw = () => {
     const m = msg(ctx.locale);

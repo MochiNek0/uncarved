@@ -15,12 +15,12 @@ function fakeJade(answer: (r: Req) => unknown, { exitOnClose = true } = {}) {
   const procs: ((method: string, params: unknown) => void)[] = [];
   const notes: { method: string; params: Record<string, unknown> }[] = [];
   let send!: (msg: unknown) => void;
-  let exit!: (code: number | null) => void;
+  let exit!: (code: number | null, lost?: boolean) => void;
   const spawn: Spawn = async (cwd, on) => {
     const mine = (msg: unknown) => queueMicrotask(() => on.line(JSON.stringify(msg)));
     send = mine;
     procs.push((method, params) => mine({ jsonrpc: "2.0", method, params }));
-    exit = (code) => queueMicrotask(() => on.exit(code, ""));
+    exit = (code, lost) => queueMicrotask(() => on.exit(code, "", lost));
     return {
       write: (line) => {
         const m = JSON.parse(line);
@@ -48,6 +48,7 @@ function fakeJade(answer: (r: Req) => unknown, { exitOnClose = true } = {}) {
     notify: (method: string, params: unknown) => send({ jsonrpc: "2.0", method, params }),
     procs,
     exit: (code: number | null) => exit(code),
+    lose: () => exit(null, true),
     ask: (method: string, params: unknown, id = 9000) => send({ jsonrpc: "2.0", id, method, params }),
   };
 }
@@ -288,5 +289,42 @@ test("the / list leaves out commands the window has its own controls for; jade l
   await until(() => app.state.workspaces[ws]?.commands, "commands/list");
   // /model、/cost 由 jade/models 的页、jade/cost 的状态栏段藏起来（page.commands、status.commands），界面自己不认识它们（decoupling.md 4.2）
   expect(app.state.workspaces[ws]!.commands!.map((c) => c.name)).toEqual(["compact", "cost", "model", "undo"]);
+  app.shutdown();
+});
+
+test("a session that jade opened under another id does not stay loading when its conversation cannot be read", async () => {
+  const j = fakeJade((r) => {
+    if (r.method === "session/open") return { session: "real", messages: 3 };
+    if (r.method === "session/items") return void r.fail("cannot read it");
+    return {};
+  });
+  const app = createApp(j.spawn);
+  await app.addFolder("C:/w");
+  await app.openSession(app.state.selected!, "asked");
+  expect(app.state.sessions).toEqual({});
+  expect(app.state.toasts.length).toBe(1);
+  app.shutdown();
+});
+
+test("closing a session while the connection is down also stops following its sub-agents", async () => {
+  const j = fakeJade((r) => (r.method === "session/open" ? { session: "p", messages: 0 } : r.method === "session/watch" ? page(1) : {}));
+  // 重连等测试放行
+  let open!: () => void;
+  let gate = Promise.resolve();
+  const app = createApp(async (cwd, on) => (await gate, j.spawn(cwd, on)));
+  await app.addFolder("C:/w");
+  const ws = app.state.selected!;
+  await app.newSession();
+  await app.watch("p", "c");
+  gate = new Promise((r) => (open = r));
+  j.lose();
+  await until(() => app.state.workspaces[ws]?.lost, "lost");
+  await app.closeSession("p");
+  open();
+  await until(() => j.requests.some((q) => q.method === "session/close"), "session/close");
+  expect(j.requests.filter((q) => q.method === "session/unwatch" || q.method === "session/close").map((q) => [q.method, q.params.session])).toEqual([
+    ["session/unwatch", "c"],
+    ["session/close", "p"],
+  ]);
   app.shutdown();
 });

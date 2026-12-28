@@ -161,7 +161,10 @@ function killTree(child: ChildProcess, signal: NodeJS.Signals): void {
   if (child.pid === undefined) return;
   if (process.platform === "win32") {
     // taskkill /T 按父子关系结束整棵树，必须在直接子进程退出之前执行
-    spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => child.kill());
+    spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true })
+      .on("error", () => child.kill())
+      // 起得来但没杀成（例如权限受限）：至少结束直接子进程
+      .on("exit", (code) => void (code !== 0 && child.kill()));
     return;
   }
   try {
@@ -248,6 +251,8 @@ class Connection {
   #nextId = 1;
   #pending = new Map<Id, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
   #dead: Error | undefined;
+  /** stdout 已经不可信（消息太大、不是 JSON-RPC），进程正在被结束：后面的都不看 */
+  #corrupt = false;
 
   constructor(child: ChildProcess, maxMessageBytes: number, onStderr?: (text: string) => void) {
     this.#child = child;
@@ -267,17 +272,28 @@ class Connection {
       };
       const exited = (code: number | null, signal: string | null) => done(code, signal, `plugin process exited (code ${code}, signal ${signal})`);
       // exit 可能先于 stdout 读完：等 close（stdio 都已关闭），最后一条回复才不会丢
-      child.on("close", exited);
-      child.on("exit", (code, signal) => setTimeout(() => exited(code, signal), EXIT_DRAIN_MS).unref());
+      let drain: ReturnType<typeof setTimeout> | undefined;
+      child.on("close", (code, signal) => {
+        clearTimeout(drain);
+        exited(code, signal);
+      });
+      child.on("exit", (code, signal) => {
+        drain = setTimeout(() => {
+          exited(code, signal);
+          // 它起的进程还占着管道，close 等不来：关掉我们这一头，不再收它的输出，也不拖住宿主退出
+          child.stdin?.destroy();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        }, EXIT_DRAIN_MS).unref();
+      });
       child.on("error", (err) => done(null, null, `plugin process failed: ${err.message}`));
     });
 
     // 按行切分。不用 readline：它会无限缓存一条没有换行的消息
     let pending: Buffer[] = [];
     let size = 0;
-    let overflowed = false;
     child.stdout!.on("data", (chunk: Buffer) => {
-      if (overflowed) return;
+      if (this.#corrupt) return;
       let start = 0;
       for (;;) {
         const nl = chunk.indexOf(0x0a, start);
@@ -285,7 +301,7 @@ class Connection {
         size += end - start;
         if (size > maxMessageBytes) {
           // 流已经不可信：结束进程，进行中的调用随 exit 一起失败
-          overflowed = true;
+          this.#corrupt = true;
           pending = [];
           terminate(this.#child);
           return;
@@ -297,11 +313,12 @@ class Connection {
         size = 0;
         start = nl + 1;
         this.#receive(line);
+        if (this.#corrupt) return;
       }
     });
     // 流结束时最后一条消息可能没有换行
     child.stdout!.on("end", () => {
-      if (overflowed || pending.length === 0) return;
+      if (this.#corrupt || pending.length === 0) return;
       const line = Buffer.concat(pending).toString("utf8");
       pending = [];
       if (line.trim()) this.#receive(line);
@@ -372,6 +389,7 @@ class Connection {
     }
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
       // 不是 JSON-RPC 消息（包括 null、数字这类合法 JSON），流已经不可信：结束进程，进行中的调用随 exit 一起失败
+      this.#corrupt = true;
       terminate(this.#child);
       return;
     }

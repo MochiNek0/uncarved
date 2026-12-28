@@ -55,6 +55,14 @@ function lighten(v: unknown, depth = 0): unknown {
   return v;
 }
 
+/** 用户消息、工具结果里图片的 base64 去掉：详情里只显示 [image]，记着的事件不留它们 */
+function withoutMedia(e: LogEvent): LogEvent {
+  const content = (e.data as { content?: unknown } | null)?.content;
+  if (!Array.isArray(content) || !content.some((b: Block) => b.kind === "image")) return e;
+  const light = content.map((b: Block) => (b.kind === "image" ? { ...b, source: { type: "base64", data: "" } } : b));
+  return { ...e, data: { ...(e.data as object), content: light } } as LogEvent;
+}
+
 /**
  * 按日志顺序一条条喂事件（add），记着每一步；add 返回这条事件新建或改动的步骤。
  * 展开的内容不常用，只记着产生它的事件，details 时再算
@@ -84,12 +92,12 @@ export class Trace {
     const put = (s: Step, source: LogEvent) => {
       this.steps.push(s);
       this.#byId.set(s.id, s);
-      this.#sources.set(s.id, [source]);
+      this.#sources.set(s.id, [withoutMedia(source)]);
       changed.push(s);
       return s;
     };
     const touch = (s: Step, source: LogEvent) => {
-      this.#sources.get(s.id)?.push(source);
+      this.#sources.get(s.id)?.push(withoutMedia(source));
       if (!changed.includes(s)) changed.push(s);
     };
     const base = (kind: StepKind, title: string, id = `e${e.seq}`): Step => ({ id, seq: e.seq, turn: this.#turn, kind, at: e.at, title });

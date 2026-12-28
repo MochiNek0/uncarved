@@ -10,6 +10,14 @@
     "port": {
       "default": 4747,
       "description": "the port jade --web listens on at 127.0.0.1 (another one is picked when it is taken); --port overrides it"
+    },
+    "remoteOrigin": {
+      "default": "",
+      "description": "the https address that leads to this port from your other devices, for example https://pc.tail1234.ts.net from tailscale serve; empty: only this computer can connect"
+    },
+    "remoteTerminal": {
+      "default": true,
+      "description": "false: paired devices cannot open terminals (they can still have jade run commands)"
     }
   }
 }

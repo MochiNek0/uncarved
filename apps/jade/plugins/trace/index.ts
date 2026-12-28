@@ -37,7 +37,7 @@ export default definePlugin({
     const jade = ctx.require<Jade>("jade@1");
     const read = (session: string, from?: number): Promise<LogEvent[]> => {
       if (!jade.history) return Promise.reject(new Error("this jade cannot read session logs (jade@1.history)"));
-      return jade.history(session, from);
+      return jade.history(session, from, { media: false });
     };
     /** 这种插件事件记的是用户说的话（渲染器声明了 as: "user"）：轨迹里算作输入 */
     const userEvent = (type: string) => {

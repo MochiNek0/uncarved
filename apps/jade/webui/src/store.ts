@@ -1,6 +1,7 @@
 // 外壳的状态：普通的对象，加上把 jade 的通知落进去的函数（desktop.md 第 6 节）。
 // 这些函数直接改传进来的对象，界面用 Solid 的 produce 调它们；测试直接拿普通对象测，不用窗口。
 
+import { unwrap } from "solid-js/store";
 import type { AskParams, CardBlock, FileChange, InitializeResult, InputParams, Item, SelectParams, SessionSummary, StatusSegment, Text } from "./protocol.ts";
 
 /** 一个会话最多留这么多项，更早的丢掉，往上翻时再用 session/items 取（desktop.md 第 9 节） */
@@ -36,6 +37,8 @@ export interface SessionState {
   attention: boolean;
   /** jade 要改输入框（draft/set、draft/insert）：每次改 version 加一，输入框据此照着改 */
   draft: { text: string; version: number; insert?: boolean };
+  /** 重连后代替了哪个还没说过话的会话：输入框把它的草稿接过来 */
+  was?: string;
   hint?: string;
   /** 展开过的项：item/details 取来的完整内容 */
   details: Record<string, { details?: Text; card?: CardBlock[] }>;
@@ -104,6 +107,8 @@ export interface WorkspaceState {
   cwd: string;
   process: "stopped" | "starting" | "ready" | "failed";
   info?: InitializeResult;
+  /** 和 jade --web 的连接断了，正在重连（app.ts 的 recover）：会话和草稿都留着 */
+  lost?: boolean;
   /** 起不来、退出了：给用户看的原因 */
   failure?: string;
   /** 会话索引里这个目录的会话，最近的在前 */
@@ -141,6 +146,9 @@ export interface Review {
   path: string;
 }
 
+/** 开着的会话处在哪一步：侧栏标题左边的点按它上色 */
+export type Phase = "attention" | "busy" | "failed" | "idle";
+
 export interface AppState {
   /** 键是 keyOf(路径) */
   workspaces: Record<string, WorkspaceState>;
@@ -150,6 +158,10 @@ export interface AppState {
   selected?: string;
   /** 打开着的会话（全部工作区的） */
   sessions: Record<string, SessionState>;
+  /** jade --web 报告的全部开着的会话（sessions/open），包括别的设备开的：会话 → 工作区、状态 */
+  live: Record<string, { ws: string; phase: Phase; title?: string; jobs?: true }>;
+  /** 点了删除、jade 还没删完的会话和文件夹（键是会话 ID、工作区）：侧栏那一行写着"正在删除" */
+  removing: Record<string, true>;
   current?: string;
   dialogs: Dialog[];
   toasts: Toast[];
@@ -182,13 +194,15 @@ export interface SetupState {
   log: string[];
 }
 
-export type SettingsPage = "general" | "about" | (string & {});
+export type SettingsPage = "general" | "remote" | "about" | (string & {});
 
-export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, dialogs: [], toasts: [], toasted: {}, jobs: {} });
+export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, live: {}, removing: {}, dialogs: [], toasts: [], toasted: {}, jobs: {} });
 
 /** 工作区的键：同一个目录的不同写法（大小写、斜杠、末尾的分隔符）算一个 */
 export function keyOf(cwd: string): string {
   const p = cwd.replace(/[\\/]+$/, "");
+  // 根目录：空的键会被当成没有工作区
+  if (!p && cwd.startsWith("/")) return "/";
   return /^[A-Za-z]:/.test(p) || p.startsWith("\\\\") ? p.replace(/\//g, "\\").toLowerCase() : p;
 }
 
@@ -200,7 +214,8 @@ export const emptyWorkspace = (cwd: string, pinned: boolean): WorkspaceState => 
  */
 export function shownWorkspaces(a: AppState): string[] {
   const recent = (k: string) => a.workspaces[k]?.sessions[0]?.at ?? "";
-  const open = new Set(Object.values(a.sessions).map((s) => s.ws));
+  // 别的设备开着的也算；还没说过话的（没有标题）不算
+  const open = new Set([...Object.values(a.sessions), ...Object.values(a.live).filter((x) => x.title)].map((s) => s.ws));
   const others = Object.keys(a.workspaces)
     .filter((k) => !a.folders.includes(k))
     .filter((k) => a.workspaces[k]!.sessions.length > 0 || open.has(k) || (a.selected === k && k !== a.home))
@@ -235,6 +250,9 @@ const position = (i: Item) => ("seq" in i ? i.seq : i.after + 0.5);
 export function putItem(s: SessionState, item: Item): void {
   const at = s.items.findIndex((i) => i.id === item.id);
   if (at !== -1) {
+    const old = s.items[at]!;
+    // 还在跑的时候取的完整内容，跑完就旧了：展开着的会重新取
+    if (old.kind === "tool" && item.kind === "tool" && old.state !== item.state) delete s.details[item.id];
     s.items[at] = item;
     return;
   }
@@ -244,7 +262,8 @@ export function putItem(s: SessionState, item: Item): void {
   s.items.splice(i, 0, item);
   const cap = s.cap ?? MAX_ITEMS;
   if (s.items.length > cap) {
-    s.items.splice(0, s.items.length - cap);
+    // 取来的完整内容（可能有原图）一起丢掉，再翻回来、点开时重新取
+    for (const old of s.items.splice(0, s.items.length - cap)) delete s.details[old.id];
     s.more = true;
   }
 }
@@ -256,6 +275,48 @@ export function putPage(s: SessionState, items: Item[], more: boolean, older: bo
   for (const item of items) putItem(s, item);
   // 往上翻的一页决定还有没有更早的；打开时的第一页也是（窗口自己加的说明行不算）
   if (older || s.items.filter((i) => !isNote(i)).length === items.filter((i) => !isNote(i)).length) s.more = more;
+}
+
+/** 重连之前：只经通知来的状态清掉，接上时 jade --web 会补发现在的（hub.ts）；断着的时候变没了的不会有通知 */
+export function resetLive(s: SessionState): void {
+  s.delta = undefined;
+  s.busy = undefined;
+  s.busySince = undefined;
+  s.commandProgress = undefined;
+  s.queued = [];
+  s.progress = {};
+  s.status = {};
+  s.panels = {};
+  s.attention = false;
+}
+
+/**
+ * 重连后最近的一页：断着的时候错过了更新，这一页盖住的范围以它为准（窗口里的输出和说明行不在日志里，留着；
+ * 比这一页还新的是刚到的通知，也留着）。和已有的接不上（错过的比一页还多）时更早的不要了，往上翻再取，免得中间缺一段
+ */
+export function refreshPage(s: SessionState, items: Item[], more: boolean): void {
+  const real = items.filter((i) => !isNote(i));
+  if (!real.length) return putPage(s, items, more, false);
+  const ids = new Set(items.map((i) => i.id));
+  const first = Math.min(...real.map(position));
+  const last = Math.max(...real.map(position));
+  const joined = s.items.some((i) => !isNote(i) && ids.has(i.id));
+  const had = new Map(s.items.map((i) => [i.id, unwrap(i)]));
+  s.items = s.items.filter((i) => {
+    if (ids.has(i.id)) return false;
+    const p = position(i);
+    if (p > last) return true;
+    return p < first ? joined : i.kind === "print";
+  });
+  if (!joined) s.more = more;
+  for (const item of items) {
+    // 断着的时候变了的：以前取的完整内容旧了
+    if (had.get(item.id) !== unwrap(item)) delete s.details[item.id];
+    putItem(s, item);
+  }
+  // 不再留着的那些，完整内容也不留
+  const kept = new Set(s.items.map((i) => i.id));
+  for (const id of had.keys()) if (!kept.has(id)) delete s.details[id];
 }
 
 /** 落一条和会话有关的通知；不认识的忽略（desktop.md 3：双方都要忽略不认识的通知） */
@@ -376,6 +437,8 @@ export function apply(app: AppState, ws: string, method: string, params: unknown
       const key = `${level}:${message}`;
       const now = Date.now();
       if (level !== "error" && now - (app.toasted[key] ?? -Infinity) < REPEAT_MS) return;
+      // 过了时间的不用再记
+      for (const [k, at] of Object.entries(app.toasted)) if (now - at >= REPEAT_MS) delete app.toasted[k];
       app.toasted[key] = now;
       app.toasts.push({ key: ++toastKey, message, level });
       return;

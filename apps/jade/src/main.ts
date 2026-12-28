@@ -9,11 +9,9 @@ import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import type { TrustOptions } from "uncarved";
 import { PluginError, type Frontend, type UI } from "./api.ts";
-import { PluginHost, type HostOptions } from "./host.ts";
+import type { HostOptions, PluginHost } from "./host.ts";
 import type { LayerRoot } from "./manifest.ts";
-import { pluginsCommand } from "./rescue.ts";
 import { FileTrustStore } from "./state.ts";
-import { updateCli } from "./update.ts";
 
 /** 连续两次 Ctrl+C 间隔不超过它时，核心直接退出（第 7 节） */
 const DOUBLE_SIGINT_MS = 2000;
@@ -47,6 +45,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     console.log(version());
     return 0;
   }
+  // 宿主、救援、升级的代码各自用到时才加载：--version 不用等它们
   const cwd = process.cwd();
   const home = process.env.JADE_HOME || path.join(os.homedir(), ".jade");
   const roots: LayerRoot[] = [
@@ -62,6 +61,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   const subcommand = rest[0] !== undefined && !rest[0].startsWith("-") ? rest[0] : undefined;
 
   if (rest[0] === "plugins") {
+    const { pluginsCommand } = await import("./rescue.ts");
     try {
       console.log(
         await pluginsCommand(rest.slice(1), {
@@ -80,7 +80,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
   }
   // 不启动插件宿主：插件坏了也能升级 jade
-  if (rest[0] === "update") return updateCli(rest.slice(1));
+  if (rest[0] === "update") return (await import("./update.ts")).updateCli(rest.slice(1));
   if (rest[0] === "upgrade") {
     console.error(`jade: "upgrade" is not a jade command; did you mean "jade update"?\nTo send it to the model instead, type it inside jade.`);
     return 2;
@@ -124,7 +124,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     ...(await trustOptions(home, roots)),
   };
   try {
-    host = await PluginHost.start(opts);
+    host = await (await import("./host.ts")).PluginHost.start(opts);
   } catch (e) {
     // 例如手改坏了的 plugins.json：说清楚是哪个文件，不打一整段堆栈
     console.error(`jade: ${e instanceof Error ? e.message : String(e)}`);

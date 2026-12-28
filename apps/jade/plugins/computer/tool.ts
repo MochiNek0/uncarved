@@ -2625,7 +2625,8 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
           "so the user can go on using the mouse and keyboard; every later step (screenshots, clicks, typing, keys, scrolling) happens inside it until you bring another window to the front. " +
           "It appears in the window list as \"jade browser\" (a tab of its own in the user's browser when the browser extension is installed there, so the user's sign-ins are there; otherwise a separate browser). " +
           "If a site there asks to sign in, stop and report it instead of signing in yourself (in the separate browser the user signs in once with /computer browser). " +
-          "Work in the user's own browser windows only when the task is about a page already open there. "
+          "Work in the user's own browser windows only when the task is about a page already open there, " +
+          "never because jade's browser is not signed in or could not be opened: that is for the user to settle, so report it. "
         : "") +
       "Give either action (one step) or actions (a list of steps run in order, then one screenshot). " +
       "Each round trip is expensive, so put steps whose outcome you can predict into one actions list, " +

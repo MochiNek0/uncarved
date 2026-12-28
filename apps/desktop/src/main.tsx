@@ -1,6 +1,6 @@
 // 桌面版的启动页（本地的 index.html，docs/design/web.md 第 5 节）：窗口的界面由 jade 自己提供（jade --web），这一页只管把它起来。
-// 找 jade（Rust 的 jade_status）；找不到时是装 jade 的页（Setup.tsx，npm install -g）；找到了就让 Rust 起 jade --web（web_start），
-// 拿到网址后窗口打开它。jade --web 自己退出时 Rust 把窗口送回这一页，带着 ?exited=<原因>：这时说原因，可以重来、更新 jade。
+// 让 Rust 起 jade --web（web_start；程序一打开它就已经在起了），拿到网址后窗口打开它。起不来时才问找没找到 jade（jade_status）：
+// 找不到时是装 jade 的页（Setup.tsx，npm install -g）。jade --web 自己退出时 Rust 把窗口送回这一页，带着 ?exited=<原因>：这时说原因，可以重来、更新 jade。
 //
 // 窗口自己存的东西（设置、加过的文件夹、更新检查的时间）原来在这一页的 localStorage 里；网页换了 origin 拿不到，
 // 所以打开时带在网址的 # 后面（carry），网页那边只在自己还没有时收下（apps/jade/webui/src/carry.ts）
@@ -75,6 +75,11 @@ const openUrl = (url: string) => invoke<void>("open_url", { url });
 /** Rust 的 JADE_TOO_OLD（src-tauri/src/lib.rs）：装的 jade 没有 --web */
 const TOO_OLD = "jade is too old for this app";
 
+/** Rust 的 jade_command 在 PATH 里没找到 jade */
+const NOT_INSTALLED = "jade is not installed, or not on PATH";
+
+const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
 function hideSplash() {
   const el = document.getElementById("splash");
   if (!el) return;
@@ -86,22 +91,32 @@ function Launcher() {
   const [st, setSt] = createStore<{ setup?: SetupState; error?: string; exited?: boolean }>({});
   const [busy, setBusy] = createSignal(false);
 
-  /** 找 jade，找到了就起 jade --web、打开它。justInstalled：刚装完还找不到时在日志里说一句 */
+  /**
+   * 起 jade --web、打开它；没有 jade 时换成装 jade 的页。refresh：先重算 PATH（用户刚在别处装了什么）。
+   * 平常打开不先问 jade_status：它要跑一次 node --version，结果又用不上。justInstalled：刚装完还找不到时算失败，在日志里说一句（日志只在安装中和失败时显示）
+   */
   async function start(refresh: boolean, justInstalled = false) {
     if (busy()) return;
     setBusy(true);
     try {
+      const first = refresh ? undefined : await invoke<string>("web_start").then((url) => ({ url }), (e: unknown) => ({ error: reason(e) }));
+      if (first && "url" in first) {
+        location.replace(first.url + carry());
+        return;
+      }
       const found = await tauriSetup.status(refresh).catch(() => undefined);
       if (found && !found.jade) {
         const log = st.setup?.log ?? [];
-        setSt({ error: undefined, setup: { phase: "missing", ...(found.node ? { node: found.node } : {}), npm: !!found.npm, log: justInstalled ? [...log, m().installedNotFound] : log } });
+        setSt({ error: undefined, setup: { phase: justInstalled ? "failed" : "missing", ...(found.node ? { node: found.node } : {}), npm: !!found.npm, log: justInstalled ? [...log, m().installedNotFound] : log } });
         hideSplash();
         return;
       }
+      // 刚才说没装，jade_status 却在 npm 的全局目录里找到了（它已经把那里接进 PATH）：再起一次。别的错就是结果
+      if (first && !first.error.includes(NOT_INSTALLED)) throw first.error;
       const url = await invoke<string>("web_start");
       location.replace(url + carry());
     } catch (e) {
-      setSt({ setup: undefined, exited: false, error: e instanceof Error ? e.message : String(e) });
+      setSt({ setup: undefined, exited: false, error: reason(e) });
       hideSplash();
     } finally {
       setBusy(false);
@@ -119,7 +134,7 @@ function Launcher() {
 
   /** npm install -g @uncarved/jade：没装时是装，装了旧的时是更新 */
   async function installJade() {
-    if (installing || st.setup?.phase === "installing") return;
+    if (installing || busy() || st.setup?.phase === "installing") return;
     installing = true;
     try {
       await install();
@@ -129,7 +144,10 @@ function Launcher() {
   }
 
   async function install() {
+    // 问的时候还是出错的那一页：按钮不能点，不然一边装一边又起 jade
+    setBusy(true);
     const found = await tauriSetup.status(false).catch(() => undefined);
+    setBusy(false);
     setSt({ error: undefined, setup: { phase: "installing", ...(found?.node ? { node: found.node } : {}), npm: !!found?.npm, log: [] } });
     let code: number | null;
     try {
@@ -137,7 +155,7 @@ function Launcher() {
         setSt("setup", "log", (log) => [...log, line].slice(-SETUP_LOG));
       });
     } catch (e) {
-      setSt("setup", "log", (log) => [...log, e instanceof Error ? e.message : String(e)]);
+      setSt("setup", "log", (log) => [...log, reason(e)]);
       setSt("setup", "phase", "failed");
       return;
     }

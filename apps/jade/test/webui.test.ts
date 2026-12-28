@@ -1,7 +1,7 @@
 // jade/webui（jade --web）：文件面板的路径规则、HTTP 服务的鉴权，和 /ws 管道（子进程换成回声脚本）。docs/design/web.md
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { request as httpRequest } from "node:http";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -9,7 +9,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import WebSocket from "ws";
 import { inside, listDir, readText, resolve, revealOnly, setRunGitCheckIgnoreForTest, sniffText } from "../plugins/webui/files.ts";
-import { childJadeArgs } from "../plugins/webui/index.ts";
+import { childJadeArgs, workspaceNodeArgs } from "../plugins/webui/index.ts";
 import { previewCsp, startPreviewServer } from "../plugins/webui/preview.ts";
 import { fetchRemoteImage, imageMediaType, purgeRemoteImages, remoteImageKey, REMOTE_IMAGE_TTL_MS } from "../plugins/webui/remote-image.ts";
 import { fileApi, startWebServer, type WebServer } from "../plugins/webui/server.ts";
@@ -96,7 +96,7 @@ describe("files", () => {
   });
 });
 
-/** 代替 jade --desktop：每收到一行回一行 echo:<行>；收到 quit 时退出码 3 */
+/** 代替 jade --desktop：每收到一行回一行 echo:<行>；收到带 quit 的时退出码 3 */
 const ECHO = `process.stderr.write("started\\n");
 let rest = "";
 process.stdin.setEncoding("utf8");
@@ -104,7 +104,7 @@ process.stdin.on("data", (d) => {
   const lines = (rest + d).split("\\n");
   rest = lines.pop();
   for (const l of lines) {
-    if (l === "quit") process.exit(3);
+    if (l.includes("quit")) process.exit(3);
     process.stdout.write("echo:" + l + "\\n");
   }
 });
@@ -133,6 +133,13 @@ test("jade --web starts each workspace's jade --desktop with --safe when this pr
   expect(childJadeArgs("/opt/jade/bin/jade.js", true, [])).toEqual(["/opt/jade/bin/jade.js", "--safe"]);
   expect(childJadeArgs("/opt/jade/bin/jade.js", false, [])).toEqual(["/opt/jade/bin/jade.js"]);
   expect(childJadeArgs("/opt/jade/bin/jade.js", true, ["--import", "tsx"])).toEqual(["--import", "tsx", "/opt/jade/bin/jade.js", "--safe"]);
+});
+
+test("a workspace's jade gets a small young generation under Node, unless the user set its size; Bun gets nothing", () => {
+  expect(workspaceNodeArgs([], {}, false)).toEqual(["--max-semi-space-size=2"]);
+  expect(workspaceNodeArgs(["--max_semi_space_size=8"], {}, false)).toEqual([]);
+  expect(workspaceNodeArgs([], { NODE_OPTIONS: "--max-semi-space-size=32" }, false)).toEqual([]);
+  expect(workspaceNodeArgs([], {}, true)).toEqual([]);
 });
 
 /** 直接发 HTTP（不改写网址路径，测 %2e%2e 和别的 Host） */
@@ -326,7 +333,7 @@ describe("server", () => {
     });
   });
 
-  test.skipIf(termShells.length === 0 || !Bun.which("node"))("node-pty terminals run a shell in the Node runtime that jade uses", () => {
+  test.skipIf(termShells.length === 0 || !Bun.which("node"))("node-pty terminals run a shell in the Node runtime that jade uses", async () => {
     // bun test 里的 node-pty 写端在 Windows 上会报 Socket is closed；jade --web 跑在 Node 下，这里用 node 起一遍终端模块
     const mod = pathToFileURL(path.resolve(import.meta.dir, "../plugins/webui/terminal.ts")).href;
     const script = `
@@ -352,9 +359,18 @@ describe("server", () => {
       term = opened.term;
       setTimeout(() => term.write("echo JADE_TERM_OK\\r\\n"), 150);
     `;
-    const r = spawnSync("node", ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
+    // 不用 spawnSync：Bun 1.3.9 的超时从事件循环上次记下的时间算起，前面的测试等得久时它一起来就算超时
+    const r = await new Promise<{ status: number | null; signal: string | null; error?: string; stdout: string; stderr: string }>((done) => {
+      const child = spawn("node", ["--input-type=module", "-e", script], { timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d));
+      child.stderr.on("data", (d) => (stderr += d));
+      child.on("error", (e) => done({ status: null, signal: null, error: e.message, stdout, stderr }));
+      child.on("close", (status, signal) => done({ status, signal, stdout, stderr }));
+    });
     // 一起比：偶尔失败时看得出是超时、起不来还是崩溃
-    expect({ status: r.status, signal: r.signal, error: r.error?.message, stdout: r.stdout, stderr: r.stderr }).toEqual({ status: 0, signal: null, error: undefined, stdout: expect.stringContaining("ok"), stderr: "" });
+    expect(r).toEqual({ status: 0, signal: null, stdout: expect.stringContaining("ok"), stderr: "" });
   }, 20000);
 
   test.skipIf(termShells.length === 0)("an unknown shell id is refused", () => {
@@ -372,16 +388,18 @@ describe("server", () => {
     let exited!: () => void;
     const closed = new Promise<void>((done) => (exited = done));
     ws.on("message", (d) => {
+      // jade --web 自己发的，不是从管道来的
+      if (String(d).includes('"sessions/open"')) return;
       got.push(String(d));
-      if (got.length === 2) ws.send("quit");
+      if (got.length === 2) ws.send('{"method":"quit"}');
       if (String(d).startsWith('{"$exit"')) exited();
     });
     // 子进程起来之前写的也不丢；没带换行的补上
-    ws.send("one\n");
-    ws.send("two");
+    ws.send('{"method":"one"}\n');
+    ws.send('{"method":"two"}');
     await closed;
-    expect(got[0]).toBe("echo:one");
-    expect(got[1]).toBe("echo:two");
+    expect(got[0]).toBe('echo:{"method":"one"}');
+    expect(got[1]).toBe('echo:{"method":"two"}');
     const exit = JSON.parse(got[2]!) as { $exit: number; stderr: string };
     expect(exit.$exit).toBe(3);
     expect(exit.stderr).toContain("started");
@@ -507,7 +525,7 @@ process.stdin.on("data", (d) => {
   const lines = (rest + d).split("\\n");
   rest = lines.pop();
   for (const l of lines) {
-    if (l === "ping") process.stdout.write("pong:" + process.pid + "\\n");
+    if (l.includes("ping")) process.stdout.write("pong:" + process.pid + "\\n");
   }
 });
 process.stdin.on("end", () => process.exit(0));`,
@@ -542,8 +560,8 @@ process.stdin.on("end", () => process.exit(0));`,
     // 浏览器连上 /ws?cwd=<cwd> 应直接认领预热的子进程，不重起新进程
     const ws = (await connect(`${base.replace("http", "ws")}/ws?cwd=${encodeURIComponent(cwd)}`, { Origin: base }, ["jade", `bearer.${token}`])) as WebSocket;
     const reply = await new Promise<string>((resolve) => {
-      ws.once("message", (d) => resolve(String(d)));
-      ws.send("ping");
+      ws.on("message", (d) => !String(d).includes('"sessions/open"') && resolve(String(d)));
+      ws.send('{"method":"ping"}');
     });
     expect(reply).toBe(`pong:${prewarmPid}`);
     expect((await waitLog(1)).length).toBe(1);

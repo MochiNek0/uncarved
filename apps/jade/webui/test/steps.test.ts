@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Item, ToolState } from "../src/protocol.ts";
-import { doing, segments, summary, userMessages } from "../src/steps.ts";
+import { doing, reuse, sameSegment, type Segment, segments, summary, userMessages } from "../src/steps.ts";
 
 const tool = (seq: number, name = "read_file", state: ToolState = "done", extra: Partial<Item> = {}): Item =>
   ({ kind: "tool", id: `t${seq}`, seq, toolUseId: `u${seq}`, name, call: `${name}()`, state, ...extra }) as Item;
@@ -75,4 +75,22 @@ describe("doing", () => {
     // 有对话框在等回答：盖过别的
     expect(doing(s({ attention: true, delta: { kind: "text" } }))).toBe("awaiting");
   });
+});
+
+test("recomputed segments keep the objects that did not change, and the whole list when nothing did", () => {
+  const item = (id: string, kind = "user") => ({ kind, id, seq: Number(id), text: id }) as unknown as Item;
+  const a = [item("1"), item("2", "thinking"), item("3", "thinking"), item("4")];
+  const again = (prev: Segment[], items: Item[], busy = false) => reuse(prev, segments(items, busy), (g) => g.key, sameSegment);
+  const first = again([], a);
+  expect(again(first, a)).toBe(first);
+  // 换了一项：只有它那一段是新的
+  const second = again(first, [a[0]!, a[1]!, item("3", "thinking"), a[3]!]);
+  expect(second.map((g, i) => g === first[i])).toEqual([true, false, true]);
+  // 多了一项、少了一项
+  const third = again(first, [...a, item("5")]);
+  expect(third.slice(0, 3).every((g, i) => g === first[i])).toBe(true);
+  expect(again(third, a)).toHaveLength(3);
+  // 在跑没在跑不一样
+  const steps = a.slice(1, 3);
+  expect(again(again([], steps), steps, true)[0]).toMatchObject({ live: true });
 });

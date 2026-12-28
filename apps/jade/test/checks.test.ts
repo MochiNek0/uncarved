@@ -167,6 +167,17 @@ describe("edit-time checks", () => {
     expect(runs).toBe(1);
   });
 
+  test("file names that look like placeholders stay quoted in the command", async () => {
+    const { root, home } = await tsProject();
+    const runs: string[] = [];
+    const run: RunCommand = async (command) => (runs.push(command), { code: 0, output: "", timedOut: false });
+    const c = checks({ writes, cwd: root, root, home, run, approve: async () => true, which: (b) => (b === "ruff" ? "/bin/ruff" : null) });
+    const s = scripted([{ content: [use("w1", "write_file", { path: "$(id)/{dirs}$&.py", content: "x" })], stopReason: "tool_use" }, reply("ok")]);
+    const rt = await Runtime.create({ store: new MemoryLogStore(), provider: s.provider, plugins: kernelPlugins(root, c) });
+    await rt.send(msg("go"));
+    expect(runs).toEqual(["ruff check --output-format concise --no-fix --quiet '$(id)/{dirs}$&.py'"]);
+  });
+
   test("the checked event is shown as one line with the report as details", () => {
     const r = checksRenderers[0]!;
     expect(shown(r.render({ summary: [{ name: "tsc", problems: 0 }], report: "" })!.line)).toContain("checks passed: tsc");

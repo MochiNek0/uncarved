@@ -72,7 +72,7 @@ export function Setup(props: { app: Pick<App, "installJade" | "recheck">; setup:
     void navigator.clipboard?.writeText(COMMAND).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    });
+    }).catch(() => {});
 
   // npm 的输出跟着滚到最后
   let log: HTMLPreElement | undefined;

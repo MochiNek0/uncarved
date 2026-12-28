@@ -189,10 +189,10 @@ export class PluginHost {
         },
         call: (plugin, service, method, args = []) => this.#callPluginService(caller, plugin, service, method, args),
         subscribe: (plugin, service, fn) => this.#subscribePluginService(caller, plugin, service, fn),
-        history: async (session, from) => {
+        history: async (session, from, options) => {
           if (caller.layer === "project") throw pluginCallNotFound("project plugins cannot read session logs");
           if (typeof session !== "string" || !session) throw new TypeError("session must be a non-empty string");
-          return this.sessions.history(session, typeof from === "number" && Number.isFinite(from) ? from : undefined);
+          return this.sessions.history(session, typeof from === "number" && Number.isFinite(from) ? from : undefined, undefined, options);
         },
         logs: async () => {
           if (caller.layer === "project") throw pluginCallNotFound("project plugins cannot read session logs");
@@ -278,12 +278,12 @@ export class PluginHost {
 
   /** 解析并按顺序激活全部插件。单个插件失败不影响其他插件，不抛出 */
   static async start(opts: HostOptions): Promise<PluginHost> {
-    const { plan, broken, faults } = await planPlugins(opts);
-    const host = new PluginHost(opts, plan, broken, faults);
-    const [user, project] = await Promise.all([
+    const [{ plan, broken, faults }, user, project] = await Promise.all([
+      planPlugins(opts),
       readConfigFile(opts.config?.user ?? path.join(opts.home, "config.json")),
       opts.config?.project ? readConfigFile(opts.config.project) : { config: {}, error: undefined },
     ]);
+    const host = new PluginHost(opts, plan, broken, faults);
     host.#config = { user: user.config, project: project.config };
     for (const e of [user.error, project.error]) if (e) host.#report(e);
     for (const w of plan.warnings) host.#report(w);

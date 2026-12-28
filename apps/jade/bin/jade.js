@@ -3,7 +3,7 @@
 // 只用最基本的语法写，太旧的 Node 也能走到这里并给出提示，而不是报一个看不懂的语法错误。
 const [major, minor] = process.versions.node.split(".").map(Number);
 if (!process.versions.bun && (major < 22 || (major === 22 && minor < 18))) {
-  console.error("jade needs Node.js 22.18 or newer (running " + process.version + "), or Bun 1.3.9 or newer.");
+  console.error("jade needs Node.js 22.18 or newer (running " + process.version + "), or Bun 1.4.4 or newer.");
   process.exit(1);
 }
 

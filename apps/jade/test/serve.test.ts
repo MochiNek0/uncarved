@@ -141,6 +141,34 @@ describe("jade --serve", () => {
     expect(await s.exited).toBe(0);
   }, 60_000);
 
+  test("a message that could not be written down is an error, not done with the previous message's turn", async () => {
+    const home = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-home-")));
+    const cwd = realpathSync.native(await mkdtemp(path.join(os.tmpdir(), "jade-cwd-")));
+    tmp.push(home, cwd);
+    // 第一轮一结束就有别的程序往日志里写了东西：排在后面的那条写不进去
+    const dir = path.join(home, "plugins", "spoil");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/spoil", version: "1.0.0", api: "^2", entry: "index.mjs" }));
+    await writeFile(
+      path.join(dir, "index.mjs"),
+      `import { appendFileSync } from "node:fs";
+export default { session(ctx) {
+  ctx.session.subscribe((n) => {
+    if (n.type === "event" && n.event.type === "turn.ended") appendFileSync(${JSON.stringify(path.join(home, "sessions"))} + "/" + ctx.session.id + ".jsonl", "spoiled\\n");
+  });
+} };`,
+    );
+    const s = await serve([{ say: "slow", delay: 500 }, { say: "never" }], { home, cwd });
+    s.send({ type: "open", id: "o" });
+    const a = (await s.reply("o")).session as string;
+    s.send({ type: "send", id: "m1", session: a, text: "one" });
+    s.send({ type: "send", id: "m2", session: a, text: "two" });
+    expect(await s.reply("m1")).toMatchObject({ type: "done", id: "m1", reason: "end" });
+    expect(await s.reply("m2")).toMatchObject({ type: "error", id: "m2" });
+    s.end();
+    await s.exited;
+  }, 60_000);
+
   test("a turn that is aborted or fails still answers send with done, carrying how it ended", async () => {
     // 第一个进程：这一轮慢，被中止。第二个进程：脚本是空的，模型出错
     const s = await serve([{ say: "slow", delay: 2000 }]);

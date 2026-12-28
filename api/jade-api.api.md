@@ -221,6 +221,14 @@ export interface ProcessContext extends ScopeContext {
      */
     provide(service: string, impl: object | ((caller: Caller) => object)): void;
 }
+/** 读会话日志（history）的选项 */
+export interface HistoryOptions {
+    /**
+     * false：单独存放的图片、PDF 的内容不读，那里的 data 是空字符串。只数用量、找文字的不需要它们，截图多的会话可以少读几百 MB。
+     * 旧版 jade、换掉的日志存储（store@1）不认，照样给完整的内容
+     */
+    media?: boolean;
+}
 /** 插件在会话里能做的事（4.3） */
 export interface SessionControl {
     readonly id: string;
@@ -243,18 +251,19 @@ export interface SessionControl {
      */
     abort(reason?: string): void;
     /**
-     * 会话现在的状态（阶段、消息、还没做完的工具调用、derived）的一份拷贝，和前端的 Session.state 相同。
+     * 会话现在的状态（阶段、消息、还没做完的工具调用、derived），和前端的 Session.state 相同。
+     * 是深度冻结的，之后的事件不会改到已经拿到的这份；不拷贝历史，可以随时取。要改就自己拷贝（structuredClone）
      * session() 执行期间还没有（会话在全部插件加入之后才建），那时调用会抛错：在 hook、工具、afterTurn、subscribe 的回调里用
      */
     state(): State;
-    /** 会话现在的阶段，和 state().phase 相同，但不拷贝整段历史；什么时候能调用同 state() */
+    /** 会话现在的阶段，和 state().phase 相同；什么时候能调用同 state() */
     phase(): State["phase"];
     /**
      * 这个会话日志里的全部事件（从存储读，只读；恢复的会话包括恢复之前的）。给要从头重算、或迁移旧会话数据的插件用，
      * 不用自己去读 $JADE_HOME/sessions 下的文件、依赖日志的存放格式。session() 里也能调用。
      * 可选：旧版 jade 没有，调用前先检测
      */
-    history?(): Promise<LogEvent[]>;
+    history?(options?: HistoryOptions): Promise<LogEvent[]>;
     /**
      * 订阅运行时的通知（写进日志的事件、流式增量、工具进度、停下来等人工审批的 awaiting），和前端的 Session.subscribe 相同；
      * 返回取消订阅，作用域关闭时自动取消。可以在 session() 里订阅。回调要马上返回：它在内核运行的中途被调用。
@@ -369,6 +378,7 @@ export interface SendOptions {
 /** 前端拿到的会话 */
 export interface Session {
     readonly id: string;
+    /** 会话现在的状态，深度冻结，同 SessionControl.state */
     readonly state: State;
     /**
      * 发一条输入；正在跑时排队。这一轮跑完时 resolve（之后的 afterTurn 不等）。内核停下来等人工审批时这一轮还没完。
@@ -383,7 +393,7 @@ export interface Session {
     abort(reason?: unknown): void;
     subscribe(fn: (n: RuntimeNotice) => void): () => void;
     /** 日志里的全部事件（恢复会话时前端用它重新显示对话） */
-    history(): Promise<LogEvent[]>;
+    history(options?: HistoryOptions): Promise<LogEvent[]>;
     /** 这个会话里叫这个名字的工具，同 SessionControl.tool */
     tool(name: string): SessionTool | undefined;
 }
@@ -417,9 +427,10 @@ export interface SessionManager {
     start?(opts?: OpenOptions): Promise<StartedSession>;
     /**
      * 读一个会话的日志，只读，不打开它（例如桌面版显示子 Agent 的对话，包括已经结束的）；没有这个会话时是空的。
+     * from、to：只要 seq 在这之间的（都包括在内），范围外的不解析，也不读它们的图片；旧版 jade 不认，照样给全部。
      * 只有核心交给前端的会话管理器有
      */
-    history?(session: string): Promise<LogEvent[]>;
+    history?(session: string, from?: number, to?: number, options?: HistoryOptions): Promise<LogEvent[]>;
     /**
      * 删掉这些会话（日志，连同它们的子 Agent 的会话），删了就恢复不了；返回删掉的会话 ID。
      * 开着的（这个进程里、别的 jade 里）不删，不在返回值里。只有核心交给前端的会话管理器有
@@ -497,7 +508,7 @@ export interface Jade {
      * 包括已经结束的子 Agent 会话）。`from` 给了时只要 seq 不小于它的事件（增量读）。没有这个会话时是空的。
      * 项目层插件不能用（reject）；读得到全部会话，用的插件自己负责不把内容送到不该去的地方
      */
-    history?(session: string, from?: number): Promise<LogEvent[]>;
+    history?(session: string, from?: number, options?: HistoryOptions): Promise<LogEvent[]>;
     /**
      * 全部会话的日志：会话 ID 和版本号，日志变了版本号就变（统计全部会话的插件按它增量读，版本没变的不用再读，
      * 变了的用 `history(session, from)` 只读新的部分）。日志存储（store@1）列不出来时是 undefined。
@@ -797,6 +808,7 @@ export declare class Rpc {
     feed(chunk: string): void;
     /** 发请求；signal 中止时发 $/cancel，并以 signal.reason 拒绝 */
     request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown>;
+    /** 参数不能序列化时抛出，连接不受影响 */
     notify(method: string, params: unknown): void;
     /** 连接断了：在途的请求全部以 reason 拒绝，对方的请求全部中止 */
     close(reason: Error): void;

@@ -13,19 +13,25 @@ const m = messages(
 export interface Pipe {
   /** 写一行（已经带着换行） */
   write(line: string): void;
-  /** 让 jade 退出（关掉它的 stdin） */
-  close(): void;
+  /** 不用这个 jade 了：没有别的页面在用、也没有事在做时它退出。restart：要换一个，谁在用都让它退出 */
+  close(restart?: boolean): void;
 }
 
 export interface PipeEvents {
   /** jade 的一行输出（不带换行） */
   line(line: string): void;
-  /** jade 退出了；stderr 是它最后几行日志 */
-  exit(code: number | null, stderr: string): void;
+  /** jade 退出了；stderr 是它最后几行日志。lost：只是连接断了（或者别的页面重启了它），可以再连；这时 stderr 是给人看的原因。"timeout"：一直没连上，对面没有回话 */
+  exit(code: number | null, stderr: string, lost?: boolean | "timeout"): void;
 }
 
 /** 在 cwd 里起一个 jade --desktop */
 export type Spawn = (cwd: string, on: PipeEvents) => Promise<Pipe>;
+
+/** 连接断了，不是 jade 退出：没回来的请求以它拒绝 */
+export class Lost extends Error {
+  /** 是等久了自己断的，不是对面拒绝 */
+  timedOut = false;
+}
 
 /** stderr 最后一行有字的（以换行结尾、末尾有空行时不取空的那一行）；在途请求的错误里带上它 */
 export function lastLine(stderr: string): string | undefined {
@@ -38,7 +44,7 @@ export class Connection {
   readonly rpc: Rpc;
   readonly #pipe: Pipe;
   /** jade 退出了：退出码和它最后几行日志 */
-  readonly exited: Promise<{ code: number | null; stderr: string }>;
+  readonly exited: Promise<{ code: number | null; stderr: string; lost?: boolean }>;
 
   private constructor(pipe: Pipe, rpc: Rpc, exited: Connection["exited"]) {
     this.#pipe = pipe;
@@ -52,18 +58,18 @@ export class Connection {
     let pipe: Pipe | undefined;
     /** 管道接好之前就到了的行 */
     const early: string[] = [];
-    let onExit!: (v: { code: number | null; stderr: string }) => void;
-    const exited = new Promise<{ code: number | null; stderr: string }>((r) => (onExit = r));
+    let onExit!: (v: { code: number | null; stderr: string; lost?: boolean }) => void;
+    const exited = new Promise<{ code: number | null; stderr: string; lost?: boolean }>((r) => (onExit = r));
     /** 管道接好之前 jade 就退出了（例如找不到 node）：Rpc 建好后马上关掉，不然 initialize 永远等不到回答 */
     let gone: Error | undefined;
     pipe = await spawn(cwd, {
       line: (line) => (rpc ? rpc.feed(`${line}\n`) : early.push(line)),
-      exit: (code, stderr) => {
+      exit: (code, stderr, lost) => {
         const last = lastLine(stderr);
-        const err = new Error(m().exited(code, last));
+        const err = lost ? Object.assign(new Lost(last), { timedOut: lost === "timeout" }) : new Error(m().exited(code, last));
         if (rpc) rpc.close(err);
         else gone = err;
-        onExit({ code, stderr });
+        onExit({ code, stderr, ...(lost ? { lost: true } : {}) });
       },
     });
     const p = pipe;
@@ -81,8 +87,8 @@ export class Connection {
     this.rpc.notify(method, params);
   }
 
-  close(): void {
-    this.#pipe.close();
+  close(restart = false): void {
+    this.#pipe.close(restart);
     this.rpc.close(new Error(m().closed));
   }
 }

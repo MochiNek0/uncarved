@@ -55,17 +55,18 @@ describe("bash", () => {
   test("timeout and abort kill the shell's children instead of waiting for them", async () => {
     const cwd = await workspace();
     const tool = shellTool({ cwd });
+    // 机器忙时杀进程本身也要几秒：上限远小于 sleep 的时间就够区分
     let t0 = Date.now();
-    const r = await tool.execute({ command: "sleep 10; echo done", timeout_ms: 1000 }, ctx());
+    const r = await tool.execute({ command: "sleep 30; echo done", timeout_ms: 1000 }, ctx());
     expect(r.content).toStartWith("Timed out after 1000ms");
-    expect(Date.now() - t0).toBeLessThan(5000);
+    expect(Date.now() - t0).toBeLessThan(15_000);
 
     const ac = new AbortController();
     setTimeout(() => ac.abort("stop"), 500);
     t0 = Date.now();
-    await tool.execute({ command: "sleep 10; echo done" }, { ...ctx(), signal: ac.signal }).catch(() => {});
-    expect(Date.now() - t0).toBeLessThan(5000);
-  }, 20_000);
+    await tool.execute({ command: "sleep 30; echo done" }, { ...ctx(), signal: ac.signal }).catch(() => {});
+    expect(Date.now() - t0).toBeLessThan(15_000);
+  }, 70_000);
 
   test("keeps the start and end of large output and drops the middle", async () => {
     const cwd = await workspace();
@@ -181,6 +182,23 @@ describe("shell@1", () => {
     setTimeout(() => ac.abort(new Error("stop")), 300);
     await expect(service.run("sleep 10", { cwd, timeoutMs: 20_000, signal: ac.signal })).rejects.toThrow();
   }, 20_000);
+
+  test("a command cancelled while its process is starting is killed too", async () => {
+    const cwd = await workspace();
+    const service = shellService();
+    if (!service.executable) return;
+    const t0 = Date.now();
+    const ac = new AbortController();
+    const running = service.run("sleep 30", { cwd, timeoutMs: 60_000, signal: ac.signal });
+    ac.abort(new Error("stop"));
+    await expect(running).rejects.toThrow("stop");
+    const tool = shellTool({ cwd });
+    const at = new AbortController();
+    const call = tool.execute({ command: "sleep 30" }, { ...ctx(), signal: at.signal });
+    at.abort(new Error("stop"));
+    await expect(call).rejects.toThrow("stop");
+    expect(Date.now() - t0).toBeLessThan(25_000);
+  }, 70_000);
 
   test("without a shell the service says so instead of failing at call time", async () => {
     const service = shellService({ shell: "no-such-shell-for-jade" });

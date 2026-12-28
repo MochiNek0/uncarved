@@ -36,8 +36,6 @@ const opening = new Map<string, Control>();
 /** 驱动（常驻的辅助进程）整个进程共用：每个子会话各起一个要多等一两秒（Windows 编译 C#）。use_computer 持有屏幕锁（lock.ts），同一时间只有一个子会话在用 */
 let driver: Driver | undefined;
 let driverFactory: (() => Driver) | undefined;
-/** 服务开起来的时刻：扩展连不上时每 30 s 试一次，刚开时要等它 */
-let bridgeSince = 0;
 let browserModule: typeof import("./browser.ts") | undefined;
 /** 用户把鼠标放在哪：use_computer 做完时放回去。同驱动，整个进程一个 */
 const mouse = new MouseKeeper(() => (driver ??= newDriver()));
@@ -94,12 +92,12 @@ let bridge: Bridge | undefined;
 let home: string | undefined;
 /** 没能准备好扩展的文件夹时的原因 */
 let extensionError: string | undefined;
-/** 端口被占（另一个 jade 先开了服务）、扩展文件夹没准备好时，每隔这么久再试 */
+/** 用不了扩展（端口被旧版的 jade 或别的程序占着）、扩展文件夹没准备好时，每隔这么久再试 */
 const BRIDGE_RETRY_MS = 30_000;
 let retry: ReturnType<typeof setInterval> | undefined;
 /**
- * computer use 开着时开服务，关着时关掉（/computer off）。开过但端口被另一个 jade 占着时重开：
- * 那个 jade 退出以后这里要接得上，不能等到重启（以前开过一次就不再试）
+ * computer use 开着时开服务，关着时关掉（/computer off）。端口被另一个 jade 占着时连到它、共用扩展（joinBridge）；
+ * 那也不行时（旧版的 jade、别的程序）重开：它退出以后这里要接得上，不能等到重启。成没成要等 bridge.ready()
  */
 async function loadBrowser(): Promise<typeof import("./browser.ts")> {
   if (!browserModule) {
@@ -122,10 +120,9 @@ const startBrowser = async () => {
   }
   if (!bridge) {
     try {
-      const { startBridge } = await loadBrowser();
+      const { joinBridge } = await loadBrowser();
       if (!enabled() || !home || bridge) return;
-      bridge = startBridge({ key: prepareExtension(home) });
-      bridgeSince = Date.now();
+      bridge = joinBridge({ key: prepareExtension(home) });
       extensionError = undefined;
     } catch (e) {
       extensionError = `could not prepare ${extensionDir(home)}: ${e instanceof Error ? e.message : String(e)}`;
@@ -197,30 +194,34 @@ const newDriver = (): Driver => {
   const d = driverFactory!();
   void startBrowser();
   // 网页只有一条路：jade 的窗口（用户的 Chrome 里经扩展，或者 jade 自己的浏览器）。桌面驱动不再拼扩展读到的网页（2026-12-23 去掉）
-  return jadeModule && jadeBrowser ? jadeModule.jadeBrowserDriver(d, { jade: jadeBrowser, ...(chromeTab ? { chrome: chromeTab, launch: openUserChrome, task: () => webTask, wanted: () => browserProfile } : {}) }) : d;
+  return jadeModule && jadeBrowser ? jadeModule.jadeBrowserDriver(d, { jade: jadeBrowser, ...(chromeTab ? { chrome: chromeTab, launch: openUserChrome, task: () => webTask, wanted: () => browserProfile, why: () => extensionError ?? bridge?.error() ?? bridge?.rejected() } : {}) }) : d;
 };
 
 /** 浏览器开着时扩展最迟这么久连上来（每 30 s 试一次） */
 const EXTENSION_RETRY_MS = 32_000;
 /** 开起浏览器以后最多等扩展这么久（实测 2–3 s，标签页多的慢一些） */
 const LAUNCH_MS = 20_000;
-/** 开了还是没连上：这么久以内不再试，直接用 jade 自己的浏览器 */
+/** 开了还是没连上：这么久以内不再试 */
 const LAUNCH_AGAIN_MS = 5 * 60_000;
 let launchFailedAt = 0;
 
 /**
  * 扩展没连着时：找装了它的浏览器和个人资料，开起来，等扩展连上（jadeBrowserDriver 用网页之前调）。
- * 没装、端口被另一个 jade 占着（扩展连的是它）时什么都不做，用 jade 自己的浏览器
+ * 没装、用不了端口时什么都不做，马上返回
  */
 async function openUserChrome(signal: AbortSignal): Promise<void> {
   const tab = chromeTab;
   if (!tab || !home || Date.now() - launchFailedAt < LAUNCH_AGAIN_MS) return;
   await startBrowser();
+  // 端口占没占到要过一会儿才知道：不等就看，永远是没出错，白等一分钟、多开一个窗口（2026-12-25）
+  await bridge?.ready();
   if (!bridge || bridge.error()) return;
   const { findUserBrowser, isRunning, openUserBrowser } = await import("./user-browser.ts");
   const found = await findUserBrowser(extensionDir(home), process.env, browserProfile);
   if (!found) return;
   const until = async (end: number) => {
+    // 扩展可能早就连着（经另一个 jade）：先认一遍，不然过了时间就一次都没看
+    await tab.refresh();
     while (!tab.available && Date.now() < end) {
       await new Promise((r) => setTimeout(r, 100));
       signal.throwIfAborted();
@@ -229,7 +230,7 @@ async function openUserChrome(signal: AbortSignal): Promise<void> {
     return tab.available;
   };
   // 浏览器开着、jade 刚起来：扩展正要连，不多开一个窗口
-  if (isRunning(found) && (await until(bridgeSince + EXTENSION_RETRY_MS))) return;
+  if (isRunning(found) && (await until(bridge.since() + EXTENSION_RETRY_MS))) return;
   openUserBrowser(found);
   if (!(await until(Date.now() + LAUNCH_MS))) launchFailedAt = Date.now();
 }
@@ -424,7 +425,7 @@ export default definePlugin({
             return `Could not update ${configFile}: ${e instanceof Error ? e.message : String(e)}`;
           }
           return found
-            ? `Web tasks use ${found.label} from your next request; jade opens it when it is not running. If it cannot be reached, they run in jade's own browser, never in another profile.`
+            ? `Web tasks use ${found.label} from your next request; jade opens it when it is not running. If it cannot be reached, jade says so and stops; they never run in another profile or browser.`
             : "Web tasks use the browser profile you used last, from your next request.";
         }
         if (arg === "browser" || arg === "browser hide") {
@@ -559,7 +560,6 @@ export default definePlugin({
         : undefined;
       /**
        * 转来、模型还没读到的话。sending：发出去了、还没进日志的有几条；inbox：进了，读到没有看收件箱
-       * （state() 要拷贝整段历史，没转来过话时不查）
        */
       let sending = 0;
       let inbox = false;

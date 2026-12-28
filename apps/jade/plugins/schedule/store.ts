@@ -36,6 +36,43 @@ interface File {
 const STALE_MS = 10_000;
 const WAIT_MS = 5_000;
 
+const busy = (e: unknown) => ["EPERM", "EACCES", "EBUSY"].includes((e as NodeJS.ErrnoException).code ?? "");
+
+/** 改名换掉 file。Windows 上别的程序正开着它时改不了名，多半等一下就好 */
+async function replace(tmp: string, file: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await rename(tmp, file);
+    } catch (e) {
+      if (!busy(e) || attempt >= 8) throw e;
+      await new Promise((r) => setTimeout(r, 10 * attempt));
+    }
+  }
+}
+
+const stale = (dir: string) => stat(dir).then((s) => Date.now() - s.mtimeMs > STALE_MS, () => false);
+
+/**
+ * 删掉过期的锁。看和删之间别的进程可能已经删掉它、重新上了锁，直接删会删掉那把新的：
+ * 一次只让一个进程删（再上一把锁），上了以后再看一遍是不是真的过期
+ */
+async function removeStale(lock: string): Promise<void> {
+  const guard = `${lock}.stale`;
+  try {
+    await mkdir(guard);
+  } catch {
+    // 别的进程正在删；它删到一半退出了的，也会过期
+    if (await stale(guard)) await rm(guard, { recursive: true, force: true }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 20));
+    return;
+  }
+  try {
+    if (await stale(lock)) await rm(lock, { recursive: true, force: true });
+  } finally {
+    await rm(guard, { recursive: true, force: true, maxRetries: 5 }).catch(() => {});
+  }
+}
+
 export class ScheduleStore {
   readonly file: string;
   readonly #lock: string;
@@ -58,8 +95,12 @@ export class ScheduleStore {
       const out = fn(tasks);
       if (JSON.stringify(tasks) !== before) {
         const tmp = `${this.file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-        await writeFile(tmp, `${JSON.stringify({ version: 1, tasks } satisfies File, null, 2)}\n`);
-        await rename(tmp, this.file);
+        try {
+          await writeFile(tmp, `${JSON.stringify({ version: 1, tasks } satisfies File, null, 2)}\n`);
+          await replace(tmp, this.file);
+        } finally {
+          await rm(tmp, { force: true }).catch(() => {});
+        }
       }
       return out;
     });
@@ -95,9 +136,11 @@ export class ScheduleStore {
         }
         break;
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-        const age = await stat(this.#lock).then((s) => Date.now() - s.mtimeMs, () => 0);
-        if (age > STALE_MS) await rm(this.#lock, { recursive: true, force: true });
+        // Windows 上锁目录正在被删掉时是 EPERM 这几个，不是 EEXIST
+        const exists = (e as NodeJS.ErrnoException).code === "EEXIST";
+        if (!exists && !(process.platform === "win32" && busy(e))) throw e;
+        if (!exists && Date.now() > deadline) throw e;
+        if (await stale(this.#lock)) await removeStale(this.#lock);
         else if (Date.now() > deadline) throw new Error(`${this.#lock} is held by another jade; remove it if no jade is running`);
         else await new Promise((r) => setTimeout(r, 20));
       }

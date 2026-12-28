@@ -6,7 +6,7 @@
 //   插件 → 宿主：provide、kernel/tool、kernel/hook、secrets/get、secrets/set、call（target 是服务名、"$session" 或函数句柄）
 // 值里的函数表示成句柄 { "$fn": id }，对方用 call 调用它。句柄属于一个作用域，作用域关闭后失效。
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { HookContext, RemoteHookSpec, ToolResult } from "uncarved";
@@ -16,8 +16,14 @@ import { Rpc } from "./rpc.ts";
 
 /** 插件进程启动后多久内要回复 initialize */
 export const INIT_TIMEOUT_MS = 10_000;
-/** 关闭时等插件进程自己退出的时间，之后强制结束 */
+/**
+ * 关闭时等插件清理进程级作用域的时间；之后再等 EXIT_GRACE_MS 让进程自己退出，还不退就强制结束。
+ * 加起来（连同 KILL_GRACE_MS）要小于 DISPOSE_TIMEOUT_MS：jade 退出时只等那么久，等不到就没人结束它了
+ */
+const CLOSE_GRACE_MS = 2000;
 const EXIT_GRACE_MS = 2000;
+/** POSIX 上 SIGTERM 之后再等这么久，还在就 SIGKILL */
+const KILL_GRACE_MS = 500;
 /** Python SDK（单文件 jade_plugin.py）所在目录，加进插件进程的 PYTHONPATH */
 const PYTHON_SDK = fileURLToPath(new URL("../sdk/python", import.meta.url));
 /** 插件进程退出时附在原因后面的 stderr 行数 */
@@ -42,6 +48,20 @@ interface InitReply {
   id?: string;
   /** 插件有会话级部分；没有就不为它打开会话作用域 */
   session?: boolean;
+}
+
+/** 强制结束插件进程。Windows 上连同它起的进程（python 可能只是个启动器，真正的解释器是它的子进程） */
+function forceKill(child: ChildProcess): void {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === "win32") {
+    const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    killer.on("error", () => child.kill());
+    killer.on("exit", (code) => void (code !== 0 && child.kill()));
+    return;
+  }
+  child.kill();
+  const timer = setTimeout(() => child.kill("SIGKILL"), KILL_GRACE_MS);
+  child.once("exit", () => clearTimeout(timer));
 }
 
 export async function startRemote(source: PluginSource, owner: Owner, opts: RemoteOptions): Promise<PluginModule> {
@@ -126,9 +146,10 @@ export async function startRemote(source: PluginSource, owner: Owner, opts: Remo
   // 宿主关闭插件（退出、隔离、激活失败）时结束进程。最先登记，所以在进程级作用域里最后执行
   owner.scope.add(async () => {
     closing = true;
-    await closeScope("process");
+    // 插件卡死时不会回复：不能一直等，否则下面结束进程的部分轮不到
+    await closeScope("process", AbortSignal.timeout(CLOSE_GRACE_MS));
     child.stdin.end();
-    const timer = setTimeout(() => child.kill(), EXIT_GRACE_MS);
+    const timer = setTimeout(() => forceKill(child), EXIT_GRACE_MS);
     await exited;
     clearTimeout(timer);
   });
@@ -139,14 +160,14 @@ export async function startRemote(source: PluginSource, owner: Owner, opts: Remo
     await rpc.request("scope/open", { scope, kind, cwd: ctx.cwd, home: ctx.home, config: ctx.config, ...extra });
   }
 
-  async function closeScope(scope: string): Promise<void> {
+  async function closeScope(scope: string, signal?: AbortSignal): Promise<void> {
     if (!scopes.delete(scope)) return;
     for (const h of buckets.get(scope) ?? []) local.delete(h);
     buckets.delete(scope);
     try {
-      await rpc.request("scope/close", { scope });
+      await rpc.request("scope/close", { scope }, signal);
     } catch {
-      // 进程已经退出，或者插件清理时出错：作用域在宿主这边已经关了
+      // 进程已经退出，插件清理时出错，或者没在时限内回复：作用域在宿主这边已经关了
     }
   }
 

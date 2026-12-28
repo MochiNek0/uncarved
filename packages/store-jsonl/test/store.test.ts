@@ -383,6 +383,28 @@ test("大块的 base64 存成单独的文件，行里只留文件名；读出的
   expect(tail.map((e) => JSON.stringify(e))).toEqual([JSON.stringify(events[2])]);
 });
 
+test("read 的 media: false 不读单独存放的内容，data 是空字符串；内容丢了也读得出别的", async () => {
+  const store = new JsonlLogStore(dir, { blobMinChars: 100 });
+  const image = (bytes: Buffer) => ({ kind: "image", source: { type: "base64", media_type: "image/png", data: bytes.toString("base64") }, origin: { by: "user" }, trust: "trusted" });
+  const small = Buffer.alloc(9, 1);
+  const e = { v: 1, id: "e1", seq: 1, sessionId: "s1", at: new Date(0).toISOString(), type: "input.received", origin: { by: "user" }, data: { kind: "message", content: [image(Buffer.alloc(300, 7)), image(small)] } } as unknown as LogEvent;
+  await store.append("s1", [e]);
+  await store.release("s1");
+  const read = async () => {
+    const out: LogEvent[] = [];
+    for await (const x of store.read("s1", 1, { media: false })) out.push(x);
+    return out;
+  };
+  const [light] = await read();
+  expect((light!.data as { content: { source: unknown }[] }).content.map((b) => b.source)).toEqual([
+    { type: "base64", media_type: "image/png", data: "" },
+    { type: "base64", media_type: "image/png", data: small.toString("base64") },
+  ]);
+  expect(await readAll(store, "s1")).toEqual([e]);
+  await rm(path.join(dir, "blobs"), { recursive: true });
+  expect(await read()).toEqual([light!]);
+});
+
 test("不规范的 base64 照原样写在行里；不给 blobMinChars 时全部写在行里", async () => {
   const odd = { ...ev(1), data: { source: { type: "base64", media_type: "image/png", data: `${"QUJD".repeat(50)}\n` } } };
   await new JsonlLogStore(dir, { blobMinChars: 10 }).append("s1", [odd]);
@@ -582,4 +604,65 @@ test("prune、delete 删日志前拿锁：扫描之后才开始写的会话不�
   await age("old", 40);
   expect(await store.prune({ before: Date.now() - 30 * DAY })).toEqual(["old"]);
   expect(await readdir(dir)).toEqual([]);
+});
+
+test("会话 ID 不分大小写；删掉以后同一个 ID 可以从头再建", async () => {
+  const store = new JsonlLogStore(dir);
+  await store.append("S1", [ev(1)]);
+  await store.append("s1", [ev(2)]);
+  // 用另一种写法接着写：不能因为记着的末尾是旧的而报 ConcurrentWrite
+  await store.append("S1", [ev(3)]);
+  expect((await readAll(store, "s1")).map((e) => e.seq)).toEqual([1, 2, 3]);
+  await store.release("s1");
+  expect(await store.delete(["s1"])).toEqual(["s1"]);
+  await store.append("S1", [ev(1)]);
+  expect((await readAll(store, "s1")).map((e) => e.seq)).toEqual([1]);
+});
+
+test("锁被别人接管以后：不删、不更新别人的锁，再写时重新拿锁", async () => {
+  const lock = path.join(dir, "s1.jsonl.lock");
+  const other = `${process.ppid}:other`;
+  // 释放时
+  const store = new JsonlLogStore(dir, { leaseIdleMs: 60_000 });
+  await store.append("s1", [ev(1)]);
+  await writeFile(lock, other);
+  await store.release("s1");
+  expect(await readFile(lock, "utf8")).toBe(other);
+  await rm(lock);
+
+  // 隔了很久再写时：别人拿着就等，写过就拒绝
+  for (const later of [30_000, 120_000]) {
+    // 上一次写是很久以前
+    try {
+      setSystemTime(new Date(Date.now() - later));
+      await store.append("s1", [ev((await readAll(store, "s1")).length + 1)]);
+    } finally {
+      setSystemTime();
+    }
+    const next = (await readAll(store, "s1")).length + 1;
+    await writeFile(lock, other);
+    setTimeout(() => {
+      appendFileSync(path.join(dir, "s1.jsonl"), `${JSON.stringify(ev(next))}\n`);
+      void rm(lock);
+    }, 100);
+    expect(await store.append("s1", [ev(next)]).catch((e) => e)).toBeInstanceOf(ConcurrentWrite);
+    expect(await Bun.file(lock).exists()).toBe(false);
+  }
+});
+
+test("进程退出时不删被别人接管了的锁", async () => {
+  const lock = path.join(dir, "s1.jsonl.lock");
+  const src = path.resolve(import.meta.dir, "../src/index.ts").replaceAll("\\", "/");
+  const script = path.join(dir, "exit.ts");
+  await writeFile(
+    script,
+    `import { writeFileSync } from "node:fs";
+import { JsonlLogStore } from ${JSON.stringify(src)};
+const store = new JsonlLogStore(${JSON.stringify(dir)}, { leaseIdleMs: 60_000 });
+await store.append("s1", [${JSON.stringify(ev(1))}]);
+writeFileSync(${JSON.stringify(lock)}, "1:other");
+`,
+  );
+  expect(await Bun.spawn(["bun", script]).exited).toBe(0);
+  expect(await readFile(lock, "utf8")).toBe("1:other");
 });
