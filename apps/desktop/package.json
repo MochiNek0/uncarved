@@ -1,7 +1,7 @@
 {
   "name": "jade-desktop",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "The jade desktop shell: a Tauri window that starts jade --web and opens it",
   "type": "module",
   "scripts": {
