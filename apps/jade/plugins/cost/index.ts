@@ -248,42 +248,47 @@ export default definePlugin({
     let between = false;
     // short 只是金额：窄的时候用它，桌面版也拿它配上自己界面语言的"花费"
     const show = () => ctx.status?.(spent && Object.keys(spent).length ? { text: `spent ${money(spent)}`, short: money(spent), role: "cost" } : undefined);
+    /** 从上次记下的合计接着算，并显示出来 */
+    const restore = (derived: Readonly<Record<string, unknown>>): Money => {
+      if (spent) return spent;
+      const saved = derived[KEY] as Money | undefined;
+      spent = saved ? { ...saved } : {};
+      if (!saved) {
+        for (const [model, u] of Object.entries((derived[OLD_KEY] as Totals | undefined) ?? {})) {
+          const p = forLogged(model, new Date(), ctx.session.id);
+          if (p) addMoney(spent, p, costOf(u, p));
+        }
+      }
+      show();
+      return spent;
+    };
+    // 恢复的会话一打开就显示：不等下一个事件，那要到用户再发一条消息才有
+    ctx.session.afterTurn(() => void restore(ctx.session.state().derived));
     ctx.kernel.hook({
       kind: "observe",
       point: "event",
       fn: async (e, hook) => {
-        // 恢复的会话：从上次记下的合计接着算
-        if (!spent) {
-          const saved = hook.derived[KEY] as Money | undefined;
-          spent = saved ? { ...saved } : {};
-          if (!saved) {
-            for (const [model, u] of Object.entries((hook.derived[OLD_KEY] as Totals | undefined) ?? {})) {
-              const p = forLogged(model, new Date(), ctx.session.id);
-              if (p) addMoney(spent, p, costOf(u, p));
-            }
-          }
-          show();
-        }
+        const total = restore(hook.derived);
         if (e.type === "input.received" || e.type === "model.requested") between = false;
         const parts = usagesIn(e);
         if (parts.length) {
           for (const u of parts) {
             const p = forLogged(u.model, new Date(e.at), ctx.session.id);
             if (p) {
-              addMoney(spent, p, costOf(u.usage, p));
+              addMoney(total, p, costOf(u.usage, p));
               dirty = true;
             }
           }
           if (dirty) show();
           if (between && dirty) {
             dirty = false;
-            await hook.record(KEY, spent);
+            await hook.record(KEY, total);
           }
         } else if (e.type === "turn.ended") {
           between = true;
           if (dirty) {
             dirty = false;
-            await hook.record(KEY, spent);
+            await hook.record(KEY, total);
           }
         }
       },

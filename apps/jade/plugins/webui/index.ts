@@ -36,13 +36,15 @@ const ui: UI = {
   input: async () => undefined,
 };
 
-const version = (() => {
+/** package.json 现在写着的版本：后台升级之后和 version（这个进程起来时的）不同 */
+const installedVersion = () => {
   try {
     return (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version?: string }).version;
   } catch {
     return undefined;
   }
-})();
+};
+const version = installedVersion();
 
 /** 窗口的设置一次最多交这么多（prefs.ts 的 jade.prefs 只有十来项） */
 const PREFS_MAX_CHARS = 64 * 1024;
@@ -261,7 +263,7 @@ export default definePlugin({
                 if (typeof p.url !== "string") throw new Error("url must be a string");
                 return fetchRemoteImage(p.url, { cacheDir: remoteImageCacheDir });
               },
-              info: () => ({ home: homedir(), folder: folder ?? null, version: version ?? null }),
+              info: () => ({ home: homedir(), folder: folder ?? null, version: version ?? null, installed: installedVersion() ?? null }),
               folders: () => state.folders(),
               setFolders: async (p) => {
                 if (!Array.isArray(p.folders) || !p.folders.every((f) => typeof f === "string")) throw new Error("folders must be a list of paths");

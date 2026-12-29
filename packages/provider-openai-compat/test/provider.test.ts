@@ -421,6 +421,14 @@ test("几个调用的 index 都是 0：按 id 分开；同一个调用每块换 
   ]);
   // 最后一块的参数是空的：还是同一个
   expect(await run([chunk({ tool_calls: [call("a", "read", '{"n":1}')] }), chunk({ tool_calls: [call("b", "read", "")] }, "tool_calls")])).toEqual([["a", "read", { n: 1 }]]);
+  // 这样认出来的下一个调用，增量里也要有名字：不然前端不知道在写什么
+  const names: unknown[] = [];
+  const { fetchFn } = fakeServer([[chunk({ tool_calls: [call("a", "read", '{"n":1}')] }), chunk({ tool_calls: [call("b", "read", "")] }), chunk({ tool_calls: [call(undefined, undefined, '{"n":2}')] }, "tool_calls")]]);
+  await openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn }).complete(
+    { system: [], tools: [], messages: [] },
+    { signal: new AbortController().signal, onDelta: (d) => d.kind === "tool_input" && names.push([d.index, d.name]) },
+  );
+  expect(names).toEqual([[0, "read"], [1, "read"]]);
   // 空的后面又来了参数：是下一个调用的开头，不能接到前一个的后面
   for (const [id, name] of [[undefined, undefined], ["b", undefined], ["b", "read"]] as const) {
     expect(await run([chunk({ tool_calls: [call("a", "read", '{"n":1}')] }), chunk({ tool_calls: [call("b", "read", "")] }), chunk({ tool_calls: [call(id, name, '{"n":')] }), chunk({ tool_calls: [call(undefined, undefined, "2}")] }, "tool_calls")])).toEqual([
@@ -916,4 +924,101 @@ test("SSE 的换行可以是单独的 \\r，落在两块之间的 \\r\\n 只算�
   const [a, b] = [`data: ${chunk({ content: "a" })}`, `data: ${chunk({ content: "b" }, "stop")}`];
   expect(await run(enc.encode(`${a}\r\r${b}\r\rdata: [DONE]\r\r`))).toMatchObject([{ text: "ab" }]);
   expect(await run(enc.encode(`${a}\r`), enc.encode(`\n\r`), enc.encode(`\n${b}\r\n\r\n`))).toMatchObject([{ text: "ab" }]);
+});
+
+test("空闲超时：请求体很大时等响应头的时间按上传多给，去掉思考重发的那次也一样", async () => {
+  // 响应头 400 ms 才来，超过 80 ms 的时限；64 KB 的请求体可以多等约 1 秒
+  let n = 0;
+  const slow = ((_url: string, init: RequestInit) =>
+    new Promise<Response>((resolve, reject) => {
+      const first = ++n === 1;
+      init.signal!.addEventListener("abort", () => reject(init.signal!.reason));
+      setTimeout(() => resolve(first ? new Response("bad reasoning", { status: 400 }) : new Response(`data: ${chunk({ content: "ok" }, "stop")}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } })), 400);
+    })) as unknown as typeof fetch;
+  const provider = openaiCompatProvider({ baseURL: "https://example.test/v1", apiKey: "k", model: "m", idleTimeoutMs: 80, replayReasoning: true, fetch: slow });
+  const origin = { by: "model" as const, provider: PROVIDER_ID, model: "m" };
+  const res = await provider.complete(
+    {
+      system: [],
+      tools: [],
+      messages: [
+        { role: "user", content: [{ kind: "text", text: "x".repeat(64_000), origin: { by: "user" }, trust: "trusted" }] },
+        { role: "assistant", content: [{ kind: "thinking", text: "hm", origin, trust: "trusted" }, { kind: "tool_use", id: "c", name: "echo", input: {}, origin, trust: "trusted" }] },
+        { role: "user", content: [{ kind: "tool_result", toolUseId: "c", content: [], isError: false, origin: { by: "tool", name: "echo" }, trust: "untrusted" }] },
+      ],
+    },
+    { signal: new AbortController().signal },
+  );
+  expect(n).toBe(2);
+  expect(res.content).toMatchObject([{ kind: "text", text: "ok" }]);
+});
+
+test("空闲超时：大的请求体分块上传，还在传就不算超时；传完后服务端不回应照样按时限中断", async () => {
+  let uploaded = 0;
+  const run = async (answer: boolean, idleTimeoutMs = 250) => {
+    let seen: { length: string | null; streamed: boolean; text: string } | undefined;
+    // 和网络一样一块一块地取，一共约 600 ms，超过时限
+    const slow = (async (_url: unknown, init: RequestInit) => {
+      const streamed = init.body instanceof ReadableStream;
+      const parts: Uint8Array[] = [];
+      if (streamed)
+        for await (const part of init.body as unknown as AsyncIterable<Uint8Array>) {
+          parts.push(part);
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      uploaded = Date.now();
+      seen = { length: new Headers(init.headers).get("content-length"), streamed, text: streamed ? Buffer.concat(parts).toString() : String(init.body) };
+      if (answer) return new Response(`data: ${chunk({ content: "ok" }, "stop")}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      return new Promise((_, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason)));
+    }) as unknown as typeof fetch;
+    const provider = openaiCompatProvider({ baseURL: "https://example.test/v1", apiKey: "k", model: "m", idleTimeoutMs, fetch: slow });
+    const text = "图".repeat(600_000);
+    const res = await provider
+      .complete({ system: [], tools: [], messages: [{ role: "user", content: [{ kind: "text", text, origin: { by: "user" }, trust: "trusted" }] }] }, { signal: new AbortController().signal })
+      .catch((e) => e);
+    expect(seen!.text.includes(text)).toBe(true);
+    return { res, seen: seen! };
+  };
+  const done = await run(true);
+  expect(done.res).toMatchObject({ provider: PROVIDER_ID, stopReason: "end" });
+  expect(done.seen).toMatchObject({ streamed: true, length: String(Buffer.byteLength(done.seen.text)) });
+
+  const stuck = await run(false);
+  expect(stuck.res).toMatchObject({ retryable: true, message: expect.stringContaining("no data from the server") });
+  expect(Date.now() - uploaded).toBeLessThan(2000);
+
+  // 不限时：原样发
+  expect((await run(true, 0)).seen).toMatchObject({ streamed: false, length: null });
+});
+
+test("大的请求体遇到 307、308 时重发到新地址；换了网站就不带密钥；别的重定向报出状态码", async () => {
+  const seen: { url: string; headers: Headers; bytes: number }[] = [];
+  let first = 307;
+  const fetchFn = (async (url: unknown, init: RequestInit) => {
+    let bytes = 0;
+    for await (const part of init.body as unknown as AsyncIterable<Uint8Array>) bytes += part.length;
+    seen.push({ url: String(url), headers: new Headers(init.headers), bytes });
+    if (seen.length === 1) return new Response(null, { status: first, headers: { location: "/moved" } });
+    if (seen.length === 2) return new Response(null, { status: 308, headers: { location: "https://other.test/v1" } });
+    return new Response(`data: ${chunk({ content: "ok" }, "stop")}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+  }) as unknown as typeof fetch;
+  const run = () =>
+    openaiCompatProvider({ baseURL: "https://example.test/v1", apiKey: "secret", model: "m", headers: { "x-team": "secret" }, fetch: fetchFn })
+      .complete(
+        { system: [], tools: [], messages: [{ role: "user", content: [{ kind: "text", text: "x".repeat(2_000_000), origin: { by: "user" }, trust: "trusted" }] }] },
+        { signal: new AbortController().signal },
+      )
+      .catch((e) => e);
+  expect(await run()).toMatchObject({ stopReason: "end" });
+  expect(seen.slice(1).map((s) => s.url)).toEqual(["https://example.test/moved", "https://other.test/v1"]);
+  expect(new Set(seen.map((s) => s.bytes)).size).toBe(1);
+  expect(seen[0]!.bytes).toBeGreaterThan(2_000_000);
+  const secrets = seen.map((s) => [...s.headers].filter(([, v]) => v.includes("secret")).length);
+  expect(secrets).toEqual([2, 2, 0]);
+  expect(seen[2]!.headers.get("content-type")).toBe("application/json");
+
+  seen.length = 0;
+  first = 302;
+  expect(await run()).toMatchObject({ status: 302, retryable: false });
+  expect(seen.length).toBe(1);
 });

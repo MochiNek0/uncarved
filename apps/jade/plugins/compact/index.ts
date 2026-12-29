@@ -1,7 +1,7 @@
 // jade/compact：历史接近上下文窗口时压缩投影（见 compact.ts）；/compact 让下一次请求前总结一次；
 // 请求因为超出上下文窗口失败时，压缩后用 { kind: "retry" } 重试一次（session.afterTurn，设计 4.3）。
 
-import type { LogEvent } from "uncarved";
+import type { LogEvent, ModelRequest } from "uncarved";
 import { definePlugin, type UI } from "@uncarved/jade-api";
 import type { Commands } from "../commands/types.ts";
 import type { Compact } from "./types.ts";
@@ -15,6 +15,8 @@ import { dim } from "./style.ts";
 const FALLBACK_THRESHOLD = 120_000;
 /** 总结要调用模型，比 hook 默认的 30 秒长 */
 const SUMMARY_TIMEOUT_MS = 300_000;
+/** 换模型前的那个总结失败时重试几次：之后还有现在的模型，不用等太久 */
+const EARLIER_RETRIES = 2;
 /** 提前清理旧工具输出的默认点，和窗口大小无关 */
 const DEFAULT_TRIM_TOKENS = 100_000;
 
@@ -75,8 +77,9 @@ export default definePlugin({
       renderers.event({
         event: "compacted",
         render: (data) => {
-          const d = data as { from: number; upTo: number; before: number };
-          return { line: dim(`[compacted ${d.upTo - d.from} messages, ~${d.before} tokens before]`) };
+          const d = data as { from: number; upTo: number; before: number; summary?: unknown };
+          // 展开是模型接着用的那份摘要；以前的日志里没有
+          return { line: dim(`[compacted ${d.upTo - d.from} messages, ~${d.before} tokens before]`), ...(typeof d.summary === "string" ? { details: d.summary } : {}) };
         },
       });
       renderers.event({ event: "trimmed", render: (data) => ({ line: dim(`[cleared old tool output, ~${(data as { saved: number }).saved} tokens]`) }) });
@@ -94,7 +97,18 @@ export default definePlugin({
     const id = ctx.session.id;
     // 按这个会话用的模型：它的窗口、单价，总结也让它写
     const threshold = thresholdFor(ctx.config, models, id);
-    const c = compactor({ complete: (req, o) => models.complete(req, { ...o, session: id }), threshold, keepTokens, trimAt, cachePrice: () => cachePriceOf(ctx.service<Cost>("cost@1"), models, id), id: ctx.plugin, writes: (t) => ctx.session.tool(t)?.meta?.writes });
+    /** 上一次请求用的模型：换了模型后，历史还是按它的窗口长起来的 */
+    let used: ReturnType<Models["current"]>;
+    /** 换到了窗口更小的模型：之前那个还能用（保存过、还是同一个服务上的）时让它总结 */
+    const earlier = async () => {
+      const was = used;
+      const now = models.current(id);
+      if (!was || !now || was.model === now.model || !(was.contextWindow > now.contextWindow)) return undefined;
+      // 没保存过的名字，complete 会拿去问现在的服务
+      if (!(await models.saved?.())?.includes(was.model) || models.describe?.(was.model)?.via !== was.via) return undefined;
+      return { model: was.model, complete: (req: ModelRequest, o: { signal: AbortSignal }) => models.complete(req, { ...o, model: was.model, retries: EARLIER_RETRIES }) };
+    };
+    const c = compactor({ earlier, complete: (req, o) => models.complete(req, { ...o, session: id }), threshold, window: () => models.current(id)?.contextWindow, keepTokens, trimAt, cachePrice: () => cachePriceOf(ctx.service<Cost>("cost@1"), models, id), id: ctx.plugin, writes: (t) => ctx.session.tool(t)?.meta?.writes });
     /** 状态栏上的一段：多少 token 时自动压缩，投影离它不远（85%）时变黄 */
     const show = (projected?: number) => {
       const at = threshold();
@@ -131,6 +145,7 @@ export default definePlugin({
       order: 1000,
       fn: (req) => {
         c.sent(req);
+        used = models.current(id);
       },
     });
 

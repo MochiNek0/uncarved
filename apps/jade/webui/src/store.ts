@@ -2,7 +2,7 @@
 // 这些函数直接改传进来的对象，界面用 Solid 的 produce 调它们；测试直接拿普通对象测，不用窗口。
 
 import { unwrap } from "solid-js/store";
-import type { AskParams, CardBlock, FileChange, InitializeResult, InputParams, Item, SelectParams, SessionSummary, StatusSegment, Text } from "./protocol.ts";
+import type { AskParams, CardBlock, FileChange, InitializeResult, InputParams, Item, Live, SelectParams, SessionSummary, StatusSegment, Text } from "./protocol.ts";
 
 /** 一个会话最多留这么多项，更早的丢掉，往上翻时再用 session/items 取（desktop.md 第 9 节） */
 export const MAX_ITEMS = 500;
@@ -20,8 +20,10 @@ export interface SessionState {
   cap?: number;
   /** 正在打开（session/open 和第一页还没回来）：先显示它的标题和"加载中"，不闪别的页面 */
   loading?: boolean;
-  /** 正在流式输出的文字（模型的回复完整到了就丢掉） */
-  delta?: { kind: "text" | "thinking"; text: string };
+  /** 正在生成的回复，按顺序一段一段的，画在 items 后面；正式的到了一段一段地换过去 */
+  live: Live[];
+  /** 从 live 换过来的项：项的 id → 那一段的 id。画的时候按它认，组件留着，不拆掉重画 */
+  keys: Record<string, string>;
   busy?: string;
   /** 正在跑的这一轮从什么时候开始（毫秒时间戳）：jade 给了 since 就用它，没给时从窗口收到 busy 时算 */
   busySince?: number;
@@ -39,6 +41,8 @@ export interface SessionState {
   draft: { text: string; version: number; insert?: boolean };
   /** 重连后代替了哪个还没说过话的会话：输入框把它的草稿接过来 */
   was?: string;
+  /** 点了新会话、jade 还没开好时写在工作区的草稿里的字归它：输入框接过来以后去掉（app.tookDraft） */
+  draftFrom?: string;
   hint?: string;
   /** 展开过的项：item/details 取来的完整内容 */
   details: Record<string, { details?: Text; card?: CardBlock[] }>;
@@ -51,9 +55,9 @@ export interface SessionState {
 /**
  * 窗口自己问的确认（例如删除前）：第一个选项是要做的事（危险的，红色），标着 current 的是取消（默认）；
  * 说明是普通文字，不是 jade 发来的终端文本。subject 是要处理的东西的名字（会话标题、文件夹名），在标题下面单独一块显示；
- * icon 是左边的图标，默认是删除
+ * icon 是左边的图标，默认是删除；pending：说明还没取到（要删几个会话），取到之前不能确认
  */
-export type Confirm = { subject?: string; icon?: "remove" | "update" };
+export type Confirm = { subject?: string; icon?: "remove" | "update"; pending?: boolean };
 /** 等用户回答的对话框（ui/select、ui/input）。ws 是问的那个 jade 的工作区；confirm 见 Confirm */
 export type Dialog = { key: number; ws?: string; session?: string; confirm?: Confirm } & (
   | { kind: "select"; params: SelectParams }
@@ -63,17 +67,20 @@ export type Dialog = { key: number; ws?: string; session?: string; confirm?: Con
 
 /**
  * 现在该显示的对话框：不属于任何会话的，或者属于正在看的会话的，最早的那个（同一个会话一次只显示一个，后来的排队）。
- * 是 ask_user 的问题（kind ask）而且它的会话开着时，问题显示在输入框的位置，不是盖在窗口上
+ * 是 ask_user 的问题（kind ask）而且它的会话开着时，问题显示在输入框的位置，不是盖在窗口上。
+ * 窗口自己问的确认是用户刚点出来的：不排在 jade 的问题后面，不然点了删除什么都不出现
  */
-export const shownDialog = (a: AppState): Dialog | undefined => a.dialogs.find((d) => d.session === undefined || d.session === a.current || !a.sessions[d.session]);
+export const shownDialog = (a: AppState): Dialog | undefined => a.dialogs.find((d) => d.confirm) ?? asked(a);
+const asked = (a: AppState): Dialog | undefined => a.dialogs.find((d) => !d.confirm && (d.session === undefined || d.session === a.current || !a.sessions[d.session]));
 
 /**
  * 画在输入框位置的对话框：jade 在一个开着的会话里问的（ask_user、审批、/model 的提问……），不盖住对话。
  * 窗口自己问的确认（删除前）和不属于开着的会话的，照旧盖在窗口上（Dialogs）
  */
 export const inlineDialog = (a: AppState): Dialog | undefined => {
-  const d = shownDialog(a);
-  return d && !d.confirm && d.session !== undefined && a.sessions[d.session] ? d : undefined;
+  // 盖着确认的时候也还在：卸掉的话，回答了一半的就没了
+  const d = asked(a);
+  return d && d.session !== undefined && a.sessions[d.session] ? d : undefined;
 };
 
 export interface Toast {
@@ -162,6 +169,8 @@ export interface AppState {
   live: Record<string, { ws: string; phase: Phase; title?: string; jobs?: true }>;
   /** 点了删除、jade 还没删完的会话和文件夹（键是会话 ID、工作区）：侧栏那一行写着"正在删除" */
   removing: Record<string, true>;
+  /** 没在看的时候跑完了一轮、还没点开看的会话 */
+  unread: Record<string, true>;
   current?: string;
   dialogs: Dialog[];
   toasts: Toast[];
@@ -196,7 +205,7 @@ export interface SetupState {
 
 export type SettingsPage = "general" | "remote" | "about" | (string & {});
 
-export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, live: {}, removing: {}, dialogs: [], toasts: [], toasted: {}, jobs: {} });
+export const emptyApp = (): AppState => ({ workspaces: {}, folders: [], sessions: {}, live: {}, removing: {}, unread: {}, dialogs: [], toasts: [], toasted: {}, jobs: {} });
 
 /** 工作区的键：同一个目录的不同写法（大小写、斜杠、末尾的分隔符）算一个 */
 export function keyOf(cwd: string): string {
@@ -233,6 +242,8 @@ export const emptySession = (id: string, ws: string, title?: string): SessionSta
   ws,
   ...(title ? { title } : {}),
   items: [],
+  live: [],
+  keys: {},
   more: false,
   queued: [],
   progress: {},
@@ -263,7 +274,10 @@ export function putItem(s: SessionState, item: Item): void {
   const cap = s.cap ?? MAX_ITEMS;
   if (s.items.length > cap) {
     // 取来的完整内容（可能有原图）一起丢掉，再翻回来、点开时重新取
-    for (const old of s.items.splice(0, s.items.length - cap)) delete s.details[old.id];
+    for (const old of s.items.splice(0, s.items.length - cap)) {
+      delete s.details[old.id];
+      delete s.keys[old.id];
+    }
     s.more = true;
   }
 }
@@ -279,7 +293,7 @@ export function putPage(s: SessionState, items: Item[], more: boolean, older: bo
 
 /** 重连之前：只经通知来的状态清掉，接上时 jade --web 会补发现在的（hub.ts）；断着的时候变没了的不会有通知 */
 export function resetLive(s: SessionState): void {
-  s.delta = undefined;
+  s.live = [];
   s.busy = undefined;
   s.busySince = undefined;
   s.commandProgress = undefined;
@@ -319,26 +333,60 @@ export function refreshPage(s: SessionState, items: Item[], more: boolean): void
   for (const id of had.keys()) if (!kept.has(id)) delete s.details[id];
 }
 
+/** 正式的对话项到了：去掉它顶替的那一段，记下是哪一段 */
+function settleLive(s: SessionState, item: Item): void {
+  if (!s.live.length) return;
+  // 一轮结束了还没换掉的（被中断、出错）：没有正式的了
+  if (item.kind === "turn") s.live = [];
+  // 工具开始时回复已经完整：没有正式的文字留不下来
+  else if (item.kind === "tool") s.live = s.live.filter((x) => x.kind === "tool");
+  else if (item.kind !== "assistant" && item.kind !== "thinking") return;
+  let at = item.kind === "tool" ? s.live.findIndex((x) => x.kind === "tool" && x.name === item.name) : -1;
+  if (at === -1) at = s.live.findIndex((x) => x.kind === item.kind);
+  if (at === -1) return;
+  s.keys[item.id] = s.live[at]!.id;
+  s.live.splice(at, 1);
+}
+
+/** 每一段在界面里的编号：jade 重启后它的 part 从头数，不能直接拿来认组件 */
+let liveKey = 0;
+
+/** 正在生成的回复来了一段（jade 那边怎么分段见 plugins/desktop/live.ts） */
+function growLive(s: SessionState, p: Record<string, unknown>): void {
+  if (p.kind === "reset") {
+    s.live = [];
+    return;
+  }
+  const kind = p.kind === "text" ? "assistant" : (p.kind as "thinking" | "tool");
+  const part = p.part as number | undefined;
+  const had = s.live.find((x) => x.part === part && x.kind === kind);
+  if (kind === "tool") {
+    const now = { name: p.name as string, call: p.call as Text, chars: p.chars as number };
+    if (had) return void Object.assign(had, now);
+    const id = `live:${++liveKey}`;
+    push(s, { kind, id, seq: Number.MAX_SAFE_INTEGER, toolUseId: id, state: "running", live: true, part, ...now } as Live);
+  } else if (had?.kind === kind) had.text += p.text as string;
+  else push(s, { kind, id: `live:${++liveKey}`, seq: Number.MAX_SAFE_INTEGER, text: p.text as string, live: true, part } as Live);
+}
+function push(s: SessionState, x: Live): void {
+  for (const was of s.live) if (was.kind !== "tool") was.done = true;
+  s.live.push(x);
+}
+
 /** 落一条和会话有关的通知；不认识的忽略（desktop.md 3：双方都要忽略不认识的通知） */
 export function applySession(s: SessionState, method: string, p: Record<string, unknown>): void {
   switch (method) {
     case "item/add":
     case "item/update": {
       const item = p.item as Item;
+      if (method === "item/add" && !s.items.some((i) => i.id === item.id)) settleLive(s, item);
       putItem(s, item);
-      // 模型的回复完整到了：攒着的增量不要了
-      if (item.kind === "assistant" || item.kind === "thinking") s.delta = undefined;
       // 工具不在跑了：去掉它的进度行
       if (item.kind === "tool" && item.state !== "running") delete s.progress[item.toolUseId];
       return;
     }
-    case "delta": {
-      const kind = p.kind as "text" | "thinking" | "reset";
-      if (kind === "reset") s.delta = undefined;
-      else if (s.delta?.kind === kind) s.delta.text += p.text as string;
-      else s.delta = { kind, text: p.text as string };
-      return;
-    }
+    case "delta":
+      return growLive(s, p);
     case "progress": {
       const id = p.toolUseId as string;
       if (p.line === undefined) delete s.progress[id];
@@ -385,10 +433,28 @@ export function applySession(s: SessionState, method: string, p: Record<string, 
   }
 }
 
+/** 正看着的会话：子 Agent 的对话算在打开它的会话上；插件的页盖住时没有 */
+export function viewed(app: AppState): string | undefined {
+  if (app.page || !app.current) return undefined;
+  return app.sessions[app.current]?.watch?.parent ?? app.current;
+}
+
+/** 一个会话跑完了一轮：没在看它就记成未读 */
+export function finishedUnseen(app: AppState, id: string): void {
+  if (app.sessions[id] && !app.sessions[id].watch && viewed(app) !== id) app.unread[id] = true;
+}
+
+/** 最近结束的一轮；重连前后比一比，知道断着的时候有没有跑完 */
+export const lastTurn = (s: SessionState): string | undefined => {
+  const t = s.items.findLast((i) => i.kind === "turn");
+  return t?.kind === "turn" && t.reason !== "aborted" ? t.id : undefined;
+};
+
 /** 一个会话从窗口里去掉：连同从它打开的子 Agent 的对话、它的审阅；正看着的换成"没有会话" */
 export function dropSession(app: AppState, id: string): void {
   for (const s of Object.values(app.sessions)) if (s.watch?.parent === id) dropSession(app, s.id);
   delete app.sessions[id];
+  delete app.unread[id];
   if (app.current === id) app.current = undefined;
   if (app.review?.session === id) app.review = undefined;
 }
@@ -481,7 +547,11 @@ export function apply(app: AppState, ws: string, method: string, params: unknown
     default: {
       const id = p.session as string | undefined;
       const s = id === undefined ? undefined : app.sessions[id];
-      if (s) applySession(s, method, p);
+      if (!s) return;
+      applySession(s, method, p);
+      const item = method === "item/add" ? (p.item as Item) : undefined;
+      // 用户自己中断的：知道它停了
+      if (item?.kind === "turn" && item.reason !== "aborted") finishedUnseen(app, s.id);
     }
   }
 }

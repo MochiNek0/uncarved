@@ -30,11 +30,39 @@ import { Viewer } from "./Viewer.tsx";
 import type { RemoteHost } from "./Remote.tsx";
 import { WindowControls } from "./Window.tsx";
 import { UpdateIndicator } from "./UpdateIndicator.tsx";
+import { watchStale } from "../fresh.ts";
 
 // 对话、右栏、设置、轨迹包含 markdown-it、highlight.js 等重模块：按需加载，让首屏（概览/空工作区）启动更快
-const Conversation = lazy(() => import("./Conversation.tsx").then((m) => ({ default: m.Conversation })));
-const Panel = lazy(() => import("./Panel.tsx").then((m) => ({ default: m.Panel })));
-const Settings = lazy(() => import("./Settings.tsx").then((m) => ({ default: m.Settings })));
+const Conversation = lazy(() => import("./Conversation.tsx").then((m) => ({ default: m.Conversation }), () => ({ default: () => <LoadFailed /> })));
+const Panel = lazy(() =>
+  import("./Panel.tsx").then(
+    (m) => ({ default: m.Panel }),
+    () => ({ default: ((p) => <Show when={p.shown}><LoadFailed width={p.width} /></Show>) as typeof import("./Panel.tsx").Panel }),
+  ),
+);
+const Settings = lazy(() => import("./Settings.tsx").then((m) => ({ default: m.Settings }), () => ({ default: ((p) => <LoadFailed floating onClose={() => p.app.closeSettings()} />) as typeof import("./Settings.tsx").Settings })));
+
+/**
+ * 用到时才加载的一块没加载成：jade 升级并重启过，页面还是旧的（同一个 jade 里旧文件都留着，见 plugins/webui/server.ts 的
+ * keepAssets），或者网络断了。浏览器会记住失败的模块，再点也没用，要重新加载页面
+ */
+function LoadFailed(props: { width?: number; floating?: boolean; onClose?: () => void }) {
+  const onKey = (e: KeyboardEvent) => void (e.key === "Escape" && props.onClose?.());
+  window.addEventListener("keydown", onKey);
+  onCleanup(() => window.removeEventListener("keydown", onKey));
+  return (
+    <div class={`load-failed ${props.floating ? "floating" : ""}`} role="alert" style={props.width !== undefined ? { width: `${props.width}px` } : {}}>
+      <p>{m().loadFailed}</p>
+      <button class="primary" onClick={() => location.reload()}>
+        {m().reload}
+      </button>
+      {/* 盖住整个窗口的：能退回去，写了一半的先存下来 */}
+      <Show when={props.onClose}>
+        <button onClick={() => props.onClose!()}>{m().back}</button>
+      </Show>
+    </div>
+  );
+}
 // 吉祥物：jade 的 logo（apps/jade/assets/logo.svg），应用图标也是从它画的
 import mascot from "../../../assets/logo.svg";
 import { messages } from "../i18n.ts";
@@ -59,6 +87,10 @@ const m = messages(
     tryAgain: "Try again",
     lost: "Disconnected from jade. Reconnecting…",
     retryNow: "Retry now",
+    loadFailed: "This part of the window could not be loaded. Jade may have been updated; reload the window to go on.",
+    reload: "Reload",
+    updated: (restart: boolean): string => (restart ? "Jade was updated · Restart" : "Jade was updated · Reload"),
+    updatedHint: "This window still shows the version from before the update.",
     ask: (folder: string) => `What should jade do in ${folder}?`,
     starting: "Starting jade…",
     overview: "Overview",
@@ -73,6 +105,7 @@ const m = messages(
     phaseFailed: "Open · the last turn failed",
     phaseIdle: "Open · idle",
     waitingAnswer: "Waiting for your answer",
+    unread: "Finished · you have not looked at it yet",
     notRunning: (why: string) => `jade is not running: ${why}`,
     newInFolder: "New session in this folder",
     deleteFolder: "Delete this folder's sessions and remove it from the list",
@@ -108,6 +141,10 @@ const m = messages(
     tryAgain: "重试",
     lost: "和 jade 的连接断了，正在重连……",
     retryNow: "马上重试",
+    loadFailed: "界面的这一部分没有加载成功，可能是 jade 刚更新过。重新加载窗口就好。",
+    reload: "重新加载",
+    updated: (restart) => (restart ? "Jade 已更新 · 重启" : "Jade 已更新 · 重新加载"),
+    updatedHint: "这个窗口还是更新之前的版本。",
     ask: (folder) => `要 jade 在 ${folder} 里做什么？`,
     starting: "正在启动 jade…",
     overview: "概览",
@@ -122,6 +159,7 @@ const m = messages(
     phaseFailed: "已打开 · 上一轮失败",
     phaseIdle: "已打开 · 空闲",
     waitingAnswer: "等你回答",
+    unread: "跑完了 · 还没看",
     notRunning: (why) => `jade 没有在运行：${why}`,
     newInFolder: "在这个文件夹里新建会话",
     deleteFolder: "删除这个文件夹的会话，并把它从列表中移除",
@@ -145,6 +183,8 @@ const m = messages(
 
 /** 外壳（Tauri 一侧）给窗口的：选文件夹、打开文件、图片附件 */
 export interface Host {
+  /** 窗口是不是旧的：jade 在它开着时更新过（fresh.ts）；开发服务器的页面和测试里没有 */
+  stale?(): Promise<boolean>;
   pickFolder(): Promise<string | undefined>;
   /** 用默认程序打开文件；远程时没有（会在电脑上打开） */
   openFile?(cwd: string, path: string): Promise<void>;
@@ -199,8 +239,33 @@ export function Shell(props: { app: App; host: Host }) {
   // 后台检查：启动画面淡出之后查一次，之后每次查完隔 CHECK_EVERY_MS 再查（比缓存的有效期稍长，必定联网）。
   // 设置里打开、关掉自动更新马上生效。只有界面自己跑在 Vite 开发服务器上时不查；
   // bunx tauri dev 的壳打开的是 jade --web 发的构建产物（webui/ui），DEV 恒为 false，照样会查
+  const [outdated, setOutdated] = createSignal(false);
+  if (props.host.stale) onCleanup(watchStale(props.host.stale, () => setOutdated(true)));
+  let renewing = false;
+  /** 桌面版连 jade --web 一起重启（有事在跑时先问），浏览器里重新加载页面就行：正在跑的不受影响 */
+  const renew = () => {
+    if (a.restarts !== "app") return location.reload();
+    if (renewing) return;
+    renewing = true;
+    // 一个工作区都没连着也能重启：ws 只用来问要不要停掉在跑的
+    a.restart(a.currentWs() ?? a.settingsWs() ?? "")
+      .catch((e: unknown) => a.toast(e instanceof Error ? e.message : String(e), "error"))
+      .finally(() => (renewing = false));
+  };
+  const Outdated = () => (
+    <Show when={outdated()}>
+      <div class="update-entry">
+        <button class="update-pill ready" title={m().updatedHint} onClick={renew}>
+          <I.update size={13} />
+          <span>{m().updated(a.restarts === "app")}</span>
+        </button>
+      </div>
+    </Show>
+  );
   const [restored, setRestored] = createSignal(false);
   onMount(() => void desktopUpdates?.restore().finally(() => setRestored(true)));
+  // 界面出来以后就把对话这一块取好：第一次点开会话不用再等
+  onMount(() => void Conversation.preload());
   createEffect(() => {
     const u = desktopUpdates;
     if (!u || !restored() || !prefs.checkUpdates() || import.meta.env.DEV) return;
@@ -248,6 +313,8 @@ export function Shell(props: { app: App; host: Host }) {
       { defer: true },
     ),
   );
+  /** 盖着中间的插件侧栏页 */
+  const page = createMemo(() => (st.page ? slots.page(st.page, "sidebar") : undefined));
   /** 没有会话开着时中间显示的工作区：选中的；没选时是方块图 */
   const stage = () => (st.selected ? st.workspaces[st.selected] : undefined);
   // 侧栏、对话、右栏怎么摆（panel.ts 的 panelLayout，照 deepseek-harness）：看窗口宽、用户的侧栏设置、右栏开没开。
@@ -283,6 +350,21 @@ export function Shell(props: { app: App; host: Host }) {
     shown: () => (drawerMode() ? drawer() : !prefs.sidebarCollapsed()),
     toggle: () => (drawerMode() ? setDrawer(!drawer()) : prefs.setSidebarCollapsed(!prefs.sidebarCollapsed())),
   };
+  // 侧栏、右栏正在滑（过渡 0.2 s）：这一会儿远处的对话不排版（styles.css 的 .sliding）
+  const [sliding, setSliding] = createSignal(false);
+  let slideTimer: ReturnType<typeof setTimeout> | undefined;
+  createEffect(
+    on(
+      [() => side.shown(), () => changes.shown(), mode],
+      () => {
+        setSliding(true);
+        clearTimeout(slideTimer);
+        slideTimer = setTimeout(() => setSliding(false), 250);
+      },
+      { defer: true },
+    ),
+  );
+  onCleanup(() => clearTimeout(slideTimer));
   // 窄窗口里选了会话、文件夹或插件侧栏页：抽屉收起来，让出地方
   createEffect(on([() => st.current, () => st.selected, () => st.page], () => setDrawer(false), { defer: true }));
   createEffect(on(drawerMode, () => setDrawer(false), { defer: true }));
@@ -344,11 +426,11 @@ export function Shell(props: { app: App; host: Host }) {
   }
 
   return (
-    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""} ${props.host.windowControls === false ? "no-controls" : ""} ${drawerMode() ? "side-drawer" : ""} panel-${layout().mode} ${changes.shown() ? "panel-open" : ""} ${switching() ? "panel-switching" : ""}`}>
+    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""} ${props.host.windowControls === false ? "no-controls" : ""} ${drawerMode() ? "side-drawer" : ""} panel-${layout().mode} ${changes.shown() ? "panel-open" : ""} ${switching() ? "panel-switching" : ""} ${sliding() ? "sliding" : ""}`}>
       <Sidebar app={a} choose={choose} side={side} openSettings={() => {
         setDrawer(false);
         a.openSettings();
-      }} updates={desktopUpdates} />
+      }} updates={desktopUpdates} outdated={<Outdated />} />
       <Show when={drawerMode() && drawer()}>
         <div class="drawer-mask" onClick={() => setDrawer(false)} />
       </Show>
@@ -356,8 +438,11 @@ export function Shell(props: { app: App; host: Host }) {
       <div class="work">
         <div class="window-bar" data-tauri-drag-region>
           {/* 侧栏收起时，侧栏顶部的更新入口挪到这一行的最左边（同一高度），图标和下面标题栏的吉祥物左对齐 */}
-          <Show when={!side.shown() && desktopUpdates}>
-            <UpdateIndicator updates={desktopUpdates!} onDetails={() => a.openSettings("about")} />
+          <Show when={!side.shown()}>
+            <Outdated />
+            <Show when={desktopUpdates}>
+              <UpdateIndicator updates={desktopUpdates!} onDetails={() => a.openSettings("about")} />
+            </Show>
           </Show>
           <Show when={props.host.windowControls !== false}>
             <WindowControls />
@@ -366,9 +451,18 @@ export function Shell(props: { app: App; host: Host }) {
         <div class="work-body">
           <main>
             {/* 插件注册的侧栏页（例如 jade/schedule 的定时任务页）盖住会话和空白页 */}
-            <Show
-              when={st.page ? slots.page(st.page, "sidebar") : undefined}
-              fallback={
+            <Show when={page()}>
+              {(p) => {
+                return (
+                  <>
+                    <TopBar side={side} changes={changes} />
+                    <SlotMount class="slot-page" plugin={p().plugin} key={`${p().plugin}:${p().id}`} context={() => createWebContext(a, p().plugin)} render={(el, ctx) => p().render(el, ctx)} />
+                  </>
+                );
+              }}
+            </Show>
+            {/* 盖着时藏起来不拆：回来时不用把整个对话、输入框重画一遍 */}
+            <div class={`chat ${page() ? "covered" : ""}`}>
             <Show
               when={session()}
               fallback={
@@ -395,7 +489,8 @@ export function Shell(props: { app: App; host: Host }) {
                     when={blank(s())}
                     fallback={
                       <>
-                        <Suspense>
+                        {/* 占着对话的位置：不然下面的输入框先跳到上面再跳回来 */}
+                        <Suspense fallback={<div class="conv-wrap" />}>
                           <Show when={viewOf(s())} keyed fallback={<Conversation app={a} s={s()} files={props.host.panel} />}>
                             {(v) => (
                               <SlotMount
@@ -419,17 +514,7 @@ export function Shell(props: { app: App; host: Host }) {
                 </>
               )}
             </Show>
-              }
-            >
-              {(p) => {
-                return (
-                  <>
-                    <TopBar side={side} changes={changes} />
-                    <SlotMount class="slot-page" plugin={p().plugin} key={`${p().plugin}:${p().id}`} context={() => createWebContext(a, p().plugin)} render={(el, ctx) => p().render(el, ctx)} />
-                  </>
-                );
-              }}
-            </Show>
+            </div>
             <Lost app={a} />
             <StatusBar app={a} />
           </main>
@@ -459,6 +544,8 @@ export function Shell(props: { app: App; host: Host }) {
  */
 function Bottom(props: { app: App; s: SessionState; composer: boolean; files?: Files }) {
   const asking = createMemo(() => {
+    // 盖着插件的页时先不画：它接整个窗口的键
+    if (props.app.state.page && slots.page(props.app.state.page, "sidebar")) return undefined;
     const d = inlineDialog(props.app.state);
     return d?.session === props.s.id ? d : undefined;
   });
@@ -662,10 +749,23 @@ function Header(props: { app: App; s: SessionState; side: Side; changes: Side })
 }
 
 /** 和 jade --web 的连接断了：说一声，正在自己重连 */
+/** 断了这么久还没连上才说：多半一下就接回来了 */
+const LOST_MS = 1000;
+/** 正在重连。浮在对话上面，不占地方：出现、消失时输入框不动 */
 function Lost(props: { app: App }) {
   const ws = () => props.app.currentWs();
+  const lost = createMemo(() => !!ws() && props.app.state.workspaces[ws()!]?.lost === true);
+  const [late, setLate] = createSignal(false);
+  createEffect(
+    on(lost, (now) => {
+      setLate(false);
+      if (!now) return;
+      const timer = setTimeout(() => setLate(true), LOST_MS);
+      onCleanup(() => clearTimeout(timer));
+    }),
+  );
   return (
-    <Show when={ws() && props.app.state.workspaces[ws()!]?.lost}>
+    <Show when={lost() && late()}>
       <div class="lost" role="status">
         <I.busy spin size={13} />
         <span>{m().lost}</span>
@@ -691,7 +791,7 @@ function Failure(props: { app: App; ws: string; w: WorkspaceState }) {
 
 /** 会话里还什么都没有：没在加载、没在跑、没有更早的项，看的是对话 */
 const blank = (s: SessionState) =>
-  !s.loading && !s.watch && !s.more && !s.busy && !s.delta && !viewOf(s) && s.items.length === 0 && s.queued.length === 0;
+  !s.loading && !s.watch && !s.more && !s.busy && !s.live.length && !viewOf(s) && s.items.length === 0 && s.queued.length === 0;
 
 /** 照 deepseek-harness：标志、问句和输入框一起在中间 */
 function Stage(props: { cwd: string; children: JSX.Element }) {
@@ -708,15 +808,12 @@ function Stage(props: { cwd: string; children: JSX.Element }) {
 function Empty(props: { app: App; w: WorkspaceState; files?: Files }) {
   return (
     <Stage cwd={props.w.cwd}>
-      <Show
-        when={props.w.process !== "starting"}
-        fallback={
-          <p class="t-dim stage-wait">
-            <I.busy spin /> {m().starting}
-          </p>
-        }
-      >
-        <Composer app={props.app} files={props.files} />
+      {/* jade 还在起也能打字、发送：发送会等它起好 */}
+      <Composer app={props.app} files={props.files} />
+      <Show when={props.w.process === "starting"}>
+        <p class="t-dim stage-wait">
+          <I.busy spin /> {m().starting}
+        </p>
       </Show>
     </Stage>
   );
@@ -736,7 +833,7 @@ function displayName(st: App["state"], ws: string): { name: string; parent?: str
   return { name, parent: cwd.replace(/[\\/]+$/, "").split(/[\\/]/).at(-2) };
 }
 
-function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings: () => void; updates?: DesktopUpdateController | undefined }) {
+function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings: () => void; updates?: DesktopUpdateController | undefined; outdated?: JSX.Element }) {
   const st = props.app.state;
   const order = createMemo(() => shownWorkspaces(st));
   /** 先列这么多个工作区，"更多"再多列；现在看的那个排在后面也列出来 */
@@ -762,6 +859,7 @@ function Sidebar(props: { app: App; choose: () => void; side: Side; openSettings
     <aside class="sidebar" style={{ "--side-w": `${prefs.sidebarWidth()}px` }} aria-hidden={!props.side.shown()}>
       {/* 最上面一行和右边的窗口按钮同高：拖动窗口用，有桌面版更新时放更新的入口 */}
       <div class="side-top" data-tauri-drag-region>
+        {props.outdated}
         <Show when={props.updates}>{(u) => <UpdateIndicator updates={u()} onDetails={() => props.app.openSettings("about")} />}</Show>
       </div>
       <div class="brand" data-tauri-drag-region>
@@ -843,8 +941,8 @@ function phaseOf(s: SessionState): Phase {
 const phaseTitle = (p: Phase): string =>
   ({ attention: m().phaseAttention, busy: m().phaseBusy, failed: m().phaseFailed, idle: m().phaseIdle })[p];
 
-/** 会话的标记：在等回答、在跑 */
-function Marks(props: { attention?: boolean; busy?: boolean | string }) {
+/** 会话的标记：在等回答、在跑、跑完了还没看 */
+function Marks(props: { attention?: boolean; busy?: boolean | string; unread?: boolean }) {
   return (
     <Switch>
       <Match when={props.attention}>
@@ -854,6 +952,9 @@ function Marks(props: { attention?: boolean; busy?: boolean | string }) {
       </Match>
       <Match when={props.busy}>
         <span class="badge busy-dot" title={typeof props.busy === "string" ? props.busy : m().working} />
+      </Match>
+      <Match when={props.unread}>
+        <span class="badge unread-dot" role="img" aria-label={m().unread} title={m().unread} />
       </Match>
     </Switch>
   );
@@ -913,8 +1014,6 @@ function Deleting() {
 function Workspace(props: { app: App; ws: string }) {
   const st = props.app.state;
   const w = () => st.workspaces[props.ws]!;
-  // 选中的、或者有会话开着的展开；用户点过就照用户的
-  const [chosen, setChosen] = createSignal<boolean | undefined>(undefined);
   /** 这个工作区在标签页里开着的会话（子 Agent 的对话不算，它不列在侧栏） */
   const mine = createMemo(() => Object.values(st.sessions).filter((s) => s.ws === props.ws && !s.watch));
   /** 别的设备上开着的（侧栏里看得到的：在索引里，或者有标题） */
@@ -925,7 +1024,12 @@ function Workspace(props: { app: App; ws: string }) {
     [],
     { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
   );
-  const open = () => chosen() ?? (st.selected === props.ws || mine().length > 0 || elsewhere().length > 0 || w().pinned);
+  // 记着的（用户点过的、展开过的）照记着的，重新打开时就是关掉时的样子；没记过的：选中的、有会话开着的、用户加的展开
+  const auto = createMemo(() => st.selected === props.ws || mine().length > 0 || elsewhere().length > 0 || w().pinned);
+  const open = () => prefs.folderOpen(props.ws) ?? auto();
+  createEffect(() => {
+    if (auto() && prefs.folderOpen(props.ws) === undefined) prefs.setFolderOpen(props.ws, true);
+  });
   /** 会话：索引里的，加上开着、还没进索引的（新会话发第一条消息之前） */
   const rows = createMemo(() => {
     const listed = new Set(w().sessions.map((x) => x.id));
@@ -961,11 +1065,14 @@ function Workspace(props: { app: App; ws: string }) {
     // 真的删了的：没发出去的字、图片、正在传的文件也扔掉
     const left = st.workspaces[ws];
     for (const id of ids) if (!st.sessions[id] && !left?.sessions.some((x) => x.id === id)) dropDraft(id);
-    if (!left) dropDraft(`ws:${ws}`);
+    if (!left) {
+      dropDraft(`ws:${ws}`);
+      prefs.setFolderOpen(ws, undefined);
+    }
   };
   return (
     <div class="workspace">
-      <div class={`workspace-row ${st.selected === props.ws && !st.current ? "current" : ""}`} title={w().cwd} onClick={() => setChosen(!open())}>
+      <div class={`workspace-row ${st.removing[props.ws] ? "removing" : ""} ${st.selected === props.ws && !st.current ? "current" : ""}`} title={w().cwd} onClick={() => prefs.setFolderOpen(props.ws, !open())}>
         {/* 平时是文件夹（展开时是打开的文件夹），指上去换成箭头 */}
         <span class={`twisty ${open() ? "open" : ""}`}>
           <Show when={open()} fallback={<I.folder size={14} class="folder" />}>
@@ -978,7 +1085,7 @@ function Workspace(props: { app: App; ws: string }) {
           <Show when={displayName(st, props.ws).parent}>{(p) => <span class="t-dim parent"> · {p()}</span>}</Show>
         </span>
         <Show when={!open()}>
-          <Marks attention={mine().some((s) => s.attention) || elsewhere().some(([, x]) => x.phase === "attention")} busy={mine().some((s) => s.busy) || elsewhere().some(([, x]) => x.phase === "busy")} />
+          <Marks attention={mine().some((s) => s.attention) || elsewhere().some(([, x]) => x.phase === "attention")} busy={mine().some((s) => s.busy) || elsewhere().some(([, x]) => x.phase === "busy")} unread={rowIds().some((id) => st.unread[id])} />
         </Show>
         <Show when={w().process === "failed"}>
           <span class="badge failed" title={m().notRunning(w().failure ?? "")}>
@@ -1020,6 +1127,8 @@ function Workspace(props: { app: App; ws: string }) {
               const removing = () => !!st.removing[id];
               /** 开着时在哪一步：自己开的看自己的，别的设备开的看 jade --web 报告的 */
               const phase = () => (removing() ? undefined : s() ? phaseOf(s()!) : st.live[id]?.phase);
+              /** 又在跑、在等回答时先显示那个 */
+              const unread = () => !!st.unread[id] && !removing() && phase() !== "busy" && phase() !== "attention";
               const title = () => s()?.title ?? r().title;
               // 改名：标题换成输入框，回车或点到别处保存，Esc 取消；用户起过名字时框里是它，否则空着（占位文字是现在的标题）
               const [editing, setEditing] = createSignal(false);
@@ -1033,8 +1142,8 @@ function Workspace(props: { app: App; ws: string }) {
                 });
               return (
                 <div
-                  class={`session ${viewing() === id ? "current" : ""} ${phase() ? `open ${phase()}` : ""} ${editing() ? "editing" : ""} ${removing() ? "removing" : ""}`}
-                  title={editing() ? undefined : phase() ? phaseTitle(phase()!) : undefined}
+                  class={`session ${viewing() === id ? "current" : ""} ${phase() ? `open ${phase()}` : ""} ${editing() ? "editing" : ""} ${removing() ? "removing" : ""} ${unread() ? "unread" : ""}`}
+                  title={editing() ? undefined : unread() ? m().unread : phase() ? phaseTitle(phase()!) : undefined}
                   onClick={() => {
                     if (!editing() && !removing()) void props.app.openSession(props.ws, id);
                   }}
@@ -1057,7 +1166,7 @@ function Workspace(props: { app: App; ws: string }) {
                     <span class="when t-dim">{ago(r().at)}</span>
                   </Show>
                   {/* 在跑：左边的点在闪，不再加转圈 */}
-                  <Marks attention={phase() === "attention"} />
+                  <Marks attention={phase() === "attention"} unread={unread()} />
                   <Show
                     when={!touch()}
                     fallback={

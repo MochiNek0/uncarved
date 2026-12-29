@@ -6,13 +6,15 @@
 import type { RpcHandler } from "@uncarved/jade-api/rpc";
 import { batch, createSignal } from "solid-js";
 import { createStore, produce, unwrap } from "solid-js/store";
+import { composed } from "./drafts.ts";
+import { savedUnread, saveUnread } from "./resume.ts";
 import { messages } from "./i18n.ts";
 import { Connection, Lost, type Spawn } from "./jade.ts";
 import { type AskParams, type CardBlock, digest, type FileChange, type InitializeResult, type InputParams, type Item, type Opened, PROTOCOL, type Same, type SelectParams, type SessionSummary, type Text } from "./protocol.ts";
 import { linkPath, panel } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { slots } from "./slots.ts";
-import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, isNote, keyOf, putPage, refreshPage, resetLive, type SettingsPage, type Toast, type Phase } from "./store.ts";
+import { type AppState, apply, type CommandInfo, type CompletionInfo, type Confirm, dropSession, emptyApp, emptySession, emptyWorkspace, finishedUnseen, isNote, keyOf, lastTurn, putPage, refreshPage, resetLive, type SettingsPage, type Toast, type Phase, viewed } from "./store.ts";
 
 const m = messages(
   {
@@ -34,6 +36,7 @@ const m = messages(
     restartBusyDetail: "A reply or a background job is still running in this workspace, here or on another device. Restarting stops it; the conversations reopen afterwards.",
     restart: "Restart",
     deleteFolderSessions: (n: number) => `Its ${n === 1 ? "session is" : `${n} sessions are`} deleted for good, with the files uploaded to them. The folder and its files are not touched.`,
+    deleteFolderCounting: "Counting its sessions… The folder and its files are not touched.",
     deleteFolderEmpty: "It has no sessions; it is only removed from the sidebar. The folder and its files are not touched.",
     deleteFolder: "Remove this folder from Jade?",
     installed: "jade is installed.",
@@ -67,6 +70,7 @@ const m = messages(
     restartBusyDetail: "这里或别的设备上，这个工作区还有回复或后台任务在运行，重启会把它停掉；对话之后会重新打开。",
     restart: "重启",
     deleteFolderSessions: (n) => `它的 ${n} 个会话会被永久删除，连同上传到里面的文件。文件夹和里面的文件不会动。`,
+    deleteFolderCounting: "正在数它有几个会话……文件夹和里面的文件不会动。",
     deleteFolderEmpty: "它没有会话，只是从侧栏里拿掉。文件夹和里面的文件不会动。",
     deleteFolder: "从 Jade 里移除这个文件夹？",
     installed: "jade 装好了。",
@@ -178,8 +182,22 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const client = options.client ?? { name: "jade-desktop", version: "0.1.0" };
   const idleMs = options.idleMs ?? 10 * 60 * 1000;
   const storage = options.storage;
-  const [state, setState] = createStore<AppState>(emptyApp());
-  const update = (fn: (a: AppState) => void) => setState(produce(fn));
+  const [state, setState] = createStore<AppState>({ ...emptyApp(), unread: Object.fromEntries(savedUnread().map((id) => [id, true as const])) });
+  let unreadSaved = Object.keys(state.unread).join();
+  const update = (fn: (a: AppState) => void) => {
+    setState(
+      produce((a) => {
+        fn(a);
+        // 看着的就是看过了：换会话的地方很多，在这里一处管
+        const now = viewed(a);
+        if (now && a.unread[now]) delete a.unread[now];
+      }),
+    );
+    const ids = Object.keys(unwrap(state).unread);
+    if (ids.join() === unreadSaved) return;
+    unreadSaved = ids.join();
+    saveUnread(ids);
+  };
   /** 工作区的键 → 它的 jade（握手完才放进来） */
   const conns = new Map<string, Connection>();
   /** conns 变化时加一：settingsWs() 读它，响应式地跟着连接起停变 */
@@ -374,8 +392,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   }
 
   /** 删除之前问一下：选了 Delete 才是 true；默认选中的是 Cancel，直接回车不会删 */
-  const confirmDelete = async (ws: string, title: string, subject: string, detail: string) =>
-    (await ask(ws, "select", { title, detail, options: [{ label: m().delete, value: "delete" }, { label: m().cancel, value: "cancel", current: true }] } as SelectParams & InputParams, undefined, { subject })) === "delete";
+  const confirmDelete = async (ws: string, title: string, subject: string, detail: string, pending = false) =>
+    (await ask(ws, "select", { title, detail, options: [{ label: m().delete, value: "delete" }, { label: m().cancel, value: "cancel", current: true }] } as SelectParams & InputParams, undefined, { subject, ...(pending ? { pending } : {}) })) === "delete";
 
   /** 加一个工作区（还没有的话） */
   const ensureWorkspace = (cwd: string, pinned: boolean): string => {
@@ -612,7 +630,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         const s = a.sessions[id];
         if (!s) return;
         if (opened?.title) s.title = opened.title;
+        const had = s.items.length > 0;
+        const was = lastTurn(s);
         refreshPage(s, page.items, page.more);
+        const now = lastTurn(s);
+        if (had && now && now !== was) finishedUnseen(a, id);
       });
       if (opened?.held && state.sessions[id]) void afterRecovery(ws, () => adopt(ws, opened));
     };
@@ -757,6 +779,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
     const ids = open.map((s) => s.id);
     const current = state.current && ids.includes(state.current) ? state.current : undefined;
+    // 关掉、再打开都会去掉"还没看"的标记，可用户并没有看：最后放回去（正看着的那个 update 会去掉）
+    const unread = ids.filter((id) => state.unread[id]);
+    const keepUnread = () => update((a) => unread.forEach((id) => (a.unread[id] = true)));
     const exited = c.exited;
     for (const s of Object.values(state.sessions)) if (s.ws === ws) await closeSession(s.id);
     // 不经过 stop()：它把工作区标成 stopped，设置页看到会马上 retry，新进程可能在旧的退出之前就起来
@@ -771,9 +796,13 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     forgetWs(ws);
     // 旧进程一直不退（Windows 上 jade.cmd 起的 node 之类）也不一直等
     await Promise.race([exited, new Promise((r) => setTimeout(r, EXIT_WAIT_MS))]);
-    if (!(await connect(ws))) return true;
+    if (!(await connect(ws))) {
+      keepUnread();
+      return true;
+    }
     for (const id of ids) await openSession(ws, id);
     if (current) await openSession(ws, current);
+    keepUnread();
     return true;
   }
   /** WebContext.restart：桌面版连 jade --web 一起重启（失败时抛错），否则只重启这个工作区 */
@@ -1017,12 +1046,12 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   }
 
   /** 做 fn 的时候侧栏里这些（会话、文件夹）写着"正在删除"：jade 删之前要看一遍全部日志，日志多时要等一会儿 */
-  async function whileRemoving(keys: string[], fn: () => Promise<void>) {
+  async function whileRemoving<T>(keys: string[], fn: () => Promise<T>): Promise<T> {
     update((a) => {
       for (const k of keys) a.removing[k] = true;
     });
     try {
-      await fn();
+      return await fn();
     } finally {
       update((a) => {
         for (const k of keys) delete a.removing[k];
@@ -1033,7 +1062,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /** 删掉这些会话：窗口里开着的先关掉，再让 jade 删日志。别的 jade 开着的删不了，说一声 */
   const removeSessions = (ws: string, ids: string[]) => whileRemoving(ids, () => deleteLogs(ws, ids));
 
-  async function deleteLogs(ws: string, ids: string[]) {
+  /** 全删掉了是 true */
+  async function deleteLogs(ws: string, ids: string[]): Promise<boolean> {
+    let all = false;
     try {
       // 删不了时（正在重连）窗口里开着的不关
       const c = await remover(ws);
@@ -1046,15 +1077,24 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
       });
       if (kept.length === 1) toast(m().keptOne, "warning");
       else if (kept.length > 1) toast(m().keptMany(kept.length), "warning");
+      all = !kept.length;
     } catch (e) {
       failed(e);
     }
     await refreshList();
+    return all;
   }
+
+  /** 问用户要不要删的时候让 jade 先看一遍日志（空的列表什么都不删）：确认以后只看变了的，很快就删完 */
+  const prepareDelete = (ws: string) =>
+    void remover(ws)
+      .then((c) => c.request("session/delete", { sessions: [] }))
+      .catch(() => {}); // 真的删的时候再说
 
   /** 侧栏里删一个会话（先问） */
   async function deleteSession(ws: string, id: string) {
     const title = state.sessions[id]?.title ?? state.workspaces[ws]?.sessions.find((x) => x.id === id)?.title ?? m().thisSession;
+    prepareDelete(ws);
     if (!(await confirmDelete(ws, m().deleteSession, title, m().deleteSessionDetail))) return;
     await removeSessions(ws, [id]);
   }
@@ -1063,26 +1103,38 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   async function deleteFolder(ws: string) {
     const w = state.workspaces[ws];
     if (!w) return;
-    let ids: string[];
-    try {
-      const { workspaces } = await (await remover(ws)).request<{ workspaces: { cwd: string; sessions: SessionSummary[] }[] }>("workspaces/list", { limit: 1_000_000 });
-      ids = workspaces.find((x) => keyOf(x.cwd) === ws)?.sessions.map((x) => x.id) ?? [];
-    } catch (e) {
-      return failed(e);
-    }
-    for (const s of Object.values(state.sessions)) if (s.ws === ws && !s.watch && !ids.includes(s.id)) ids.push(s.id);
-    const detail = ids.length ? m().deleteFolderSessions(ids.length) : m().deleteFolderEmpty;
-    if (!(await confirmDelete(ws, m().deleteFolder, w.cwd, detail))) return;
-    await whileRemoving([ws], async () => {
-      if (ids.length) await removeSessions(ws, ids);
-      if (w.pinned) await removeFolder(ws);
-      else {
-        stop(ws);
+    const { cwd } = w;
+    // 马上问，有几个会话随后补上（jade 可能还要先起）：补上之前不能确认
+    let ids: string[] | undefined;
+    const asking = confirmDelete(ws, m().deleteFolder, cwd, m().deleteFolderCounting, true);
+    const key = dialogKey;
+    void (async () => {
+      try {
+        const { workspaces } = await (await remover(ws)).request<{ workspaces: { cwd: string; sessions: SessionSummary[] }[] }>("workspaces/list", { limit: 1_000_000 });
+        const found = workspaces.find((x) => keyOf(x.cwd) === ws)?.sessions.map((x) => x.id) ?? [];
+        for (const s of Object.values(state.sessions)) if (s.ws === ws && !s.watch && !found.includes(s.id)) found.push(s.id);
+        // 已经取消了
+        if (!answers.has(key)) return;
+        ids = found;
         update((a) => {
-          if (a.workspaces[ws]?.sessions.length === 0) delete a.workspaces[ws];
-          if (a.selected === ws) a.selected = undefined;
+          const d = a.dialogs.find((x) => x.key === key);
+          if (d?.kind !== "select" || !d.confirm) return;
+          d.params.detail = found.length ? m().deleteFolderSessions(found.length) : m().deleteFolderEmpty;
+          d.confirm.pending = false;
         });
+        if (found.length) prepareDelete(ws);
+      } catch (e) {
+        if (!answers.has(key)) return;
+        answers.get(key)!();
+        failed(e);
       }
+    })();
+    if (!(await asking) || !ids) return;
+    const doomed = ids;
+    await whileRemoving([ws], async () => {
+      // 有没删成的（别的 jade 开着、出错了）：文件夹和它们都留着
+      if (doomed.length && !(await removeSessions(ws, doomed))) return;
+      await removeFolder(ws);
     });
   }
 
@@ -1144,22 +1196,61 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     });
   }
 
-  /** 在一个工作区里开新会话（不给就是选中的那个） */
-  async function newSession(ws = state.selected): Promise<string | undefined> {
-    if (!ws) return undefined;
-    // 回复之前用户去看了别的（别的会话、别的文件夹、方块图）：会话照样建好，不把用户拉回来
-    const before = { current: state.current, selected: state.selected, page: state.page };
+  interface Fresh {
+    opened: Promise<string | undefined>;
+    /** 已经有消息要发给它 */
+    sent: boolean;
+  }
+  /** 正在开的新会话（每个工作区最近的一个）。这期间再点"新会话"、发消息，用的是同一个；已经发过消息的，再点就另开一个 */
+  const fresh = new Map<string, Fresh>();
+
+  /**
+   * 在一个工作区里开新会话（不给就是选中的那个）。马上换到这个工作区的空白页，可以直接打字；
+   * jade 开好以后换成那个会话，写了的字带过去
+   */
+  const newSession = (ws = state.selected): Promise<string | undefined> => freshSession(ws, false);
+
+  /** sending：为了发一条消息要的会话 */
+  function freshSession(ws: string | undefined, sending: boolean): Promise<string | undefined> {
+    if (!ws) return Promise.resolve(undefined);
+    blankPage(ws);
+    const now = fresh.get(ws);
+    if (now && (sending || !now.sent)) {
+      now.sent ||= sending;
+      return now.opened;
+    }
+    const latest = () => fresh.get(ws) === mine;
+    const mine: Fresh = {
+      sent: sending,
+      opened: openNew(ws, true, latest).finally(() => {
+        if (latest()) fresh.delete(ws);
+      }),
+    };
+    fresh.set(ws, mine);
+    return mine.opened;
+  }
+
+  const blankPage = (ws: string) =>
+    update((a) => {
+      a.selected = ws;
+      a.current = undefined;
+      a.page = undefined;
+    });
+
+  /** 开一个新会话；carry：空白页上写了的字归它；show：开好时空白页还是不是它的（用户可能又点了一次新会话） */
+  async function openNew(ws: string, carry: boolean, show = () => true): Promise<string | undefined> {
     try {
       const opened = await request<Opened>(ws, "session/open");
-      update((a) => {
-        a.sessions[opened.session] = emptySession(opened.session, ws, opened.title);
-        if (a.current === before.current && a.selected === before.selected && a.page === before.page) {
-          a.current = opened.session;
-          a.selected = ws;
-          a.page = undefined;
-        }
-      });
+      update((a) => void (a.sessions[opened.session] = emptySession(opened.session, ws, opened.title)));
       flushEarly(opened.session);
+      // 正在用输入法选字：换页会打断它，等选完
+      await composed();
+      // 等的时候用户去看了别的（别的会话、别的文件夹、方块图）：会话照样建好，不把用户拉回来
+      if (state.sessions[opened.session] && !state.current && state.selected === ws && !state.page && show())
+        update((a) => {
+          if (carry) a.sessions[opened.session]!.draftFrom = `ws:${ws}`;
+          a.current = opened.session;
+        });
       return opened.session;
     } catch (e) {
       failed(e);
@@ -1230,6 +1321,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     }
   }
 
+  /** 按文件夹路径打开以前的会话（搜索的结果）：侧栏还没列出那个文件夹时先加上 */
+  const openIn = (cwd: string, id: string) => openSession(ensureWorkspace(cwd, false), id);
+
   /** jade 开着、窗口里已经没有了的会话：关掉，丢掉它先到的通知 */
   async function closeOpened(ws: string, id: string) {
     if (conns.has(ws)) await request(ws, "session/close", { session: id }).catch(() => {});
@@ -1289,7 +1383,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     const p = state.sessions[parent];
     if (!p) return;
     if (state.sessions[child]) {
-      setState("current", child);
+      update((a) => void (a.current = child));
       return;
     }
     // 先建好：比回复先到的通知（订阅之后的）落得进来，回复的一页再按 id 合进去
@@ -1378,7 +1472,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /** 发一条消息（可以带图片）；还没有会话时在选中的工作区里先开一个。没发出去时返回 false（输入框留着内容）；to 收到发给了哪个会话 */
   async function submit(text: string, images: Attachment[] = [], to?: (session: string) => void): Promise<boolean> {
-    const id = state.current ?? (await newSession());
+    const id = state.current ?? (await freshSession(state.selected, true));
     const ws = id && wsOf(id);
     if (!id || !ws || state.sessions[id]?.watch) return false;
     to?.(id);
@@ -1436,7 +1530,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   }
 
   // 插件的浏览器一半：打开/关闭侧栏页、经 plugin/call 调用本插件的服务、在指定工作区发消息（docs/design/web.md 第 6 节）
-  const showPage = (id: string | undefined) => setState("page", id);
+  const showPage = (id: string | undefined) => update((a) => void (a.page = id));
 
   /** start 为 false：工作区的 jade 没在运行也没在起时不为这次调用起它（WebContext.call 的 start） */
   async function pluginCall<T = unknown>(plugin: string, service: string, method: string, args: readonly unknown[] = [], cwd?: string, start = true): Promise<T> {
@@ -1501,8 +1595,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     if (opts?.newSession || !state.current || (target !== undefined && target !== curWs)) {
       const ws = target ?? currentWs() ?? settingsWs();
       if (!ws) throw new Error(m().notRunning);
-      select(ws);
-      const id = await newSession(ws);
+      blankPage(ws);
+      // 自己开一个：不和用户点的"新会话"用同一个，也不拿走空白页上写了一半的字
+      const id = await openNew(ws, false);
       if (!id) throw new Error(state.workspaces[ws]?.failure ?? m().notRunning);
       await send(ws, id, text);
       return;
@@ -1550,6 +1645,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   /** 每个会话各自节流：200 ms 内换到别的会话，前一个会话最后的输入照样发出去 */
   /** 插件要在当前输入框里插的字（WebContext.insertDraft）：每次是新的对象，同样的字插两次也认得出来 */
   const [draftInsert, setDraftInsert] = createSignal<{ text: string }>();
+  /** 输入框接过了 draftFrom 的草稿 */
+  const tookDraft = (id: string) => update((a) => void (a.sessions[id] && (a.sessions[id].draftFrom = undefined)));
   const draftTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** 输入框变了：节流后告诉 jade（插件的 Draft.text() 读这份） */
   function draftChanged(id: string, text: string) {
@@ -1664,7 +1761,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     recheck,
     installJade,
     newSession,
+    tookDraft,
     openSession,
+    openIn,
     closeSession,
     watch,
     unwatch,

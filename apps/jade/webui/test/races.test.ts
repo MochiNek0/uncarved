@@ -4,12 +4,13 @@ import { expect, test } from "bun:test";
 import { createApp } from "../src/app.ts";
 import type { Spawn } from "../src/jade.ts";
 import { PROTOCOL } from "../src/protocol.ts";
-import { jobsInSession } from "../src/store.ts";
+import { composing } from "../src/drafts.ts";
+import { inlineDialog, jobsInSession, shownDialog } from "../src/store.ts";
 
 type Req = { id: number; method: string; params: Record<string, unknown>; reply: (result: unknown) => void; fail: (message: string) => void };
 
 /** 假 jade：每个请求交给 answer；answer 返回 undefined 时请求留着，测试自己 reply */
-function fakeJade(answer: (r: Req) => unknown, { exitOnClose = true } = {}) {
+function fakeJade(answer: (r: Req) => unknown, { exitOnClose = true, services = {} }: { exitOnClose?: boolean; services?: Record<string, boolean> } = {}) {
   const requests: Req[] = [];
   /** 每个起过的进程各自发通知（第几个进程） */
   const procs: ((method: string, params: unknown) => void)[] = [];
@@ -34,7 +35,7 @@ function fakeJade(answer: (r: Req) => unknown, { exitOnClose = true } = {}) {
           fail: (message) => send({ jsonrpc: "2.0", id: m.id, error: { code: 1001, message } }),
         };
         requests.push(r);
-        if (m.method === "initialize") return r.reply({ protocol: PROTOCOL, jade: "1.0.0", cwd, home: cwd, model: { kind: "k", model: "default", contextWindow: 1000 }, services: {} });
+        if (m.method === "initialize") return r.reply({ protocol: PROTOCOL, jade: "1.0.0", cwd, home: cwd, model: { kind: "k", model: "default", contextWindow: 1000 }, services });
         const result = answer(r);
         if (result !== undefined) r.reply(result);
       },
@@ -326,5 +327,145 @@ test("closing a session while the connection is down also stops following its su
     ["session/unwatch", "c"],
     ["session/close", "p"],
   ]);
+  app.shutdown();
+});
+
+test("a new session shows the blank page at once; clicking again or sending before jade answers uses the same one", async () => {
+  const pending: Req[] = [];
+  let n = 0;
+  const j = fakeJade((r) => (r.method === "session/open" ? (++n === 1 ? { session: "old", messages: 0 } : void pending.push(r)) : {}));
+  const app = createApp(j.spawn);
+  await app.addFolder("C:/w");
+  await app.newSession();
+  expect(app.state.current).toBe("old");
+  const first = app.newSession();
+  expect(app.state.current).toBeUndefined();
+  const second = app.newSession();
+  const sent = app.submit("hello");
+  await until(() => pending.length, "session/open");
+  await tick();
+  expect(pending.length).toBe(1);
+  pending[0]!.reply({ session: "new", messages: 0 });
+  expect(await first).toBe("new");
+  expect(await second).toBe("new");
+  expect(await sent).toBe(true);
+  expect(app.state.current).toBe("new");
+  expect(app.state.sessions.new!.draftFrom).toBe(`ws:${app.state.selected}`);
+  expect(j.requests.filter((r) => r.method === "session/submit").map((r) => r.params.session)).toEqual(["new"]);
+  app.shutdown();
+});
+
+test("a new session asked for after a message was sent to the one still opening is another session", async () => {
+  const pending: Req[] = [];
+  const j = fakeJade((r) => (r.method === "session/open" ? void pending.push(r) : {}));
+  const app = createApp(j.spawn);
+  await app.addFolder("C:/w");
+  const a = app.submit("task A");
+  // 没点新会话、接着发：还是同一个
+  const more = app.submit("more A");
+  void app.newSession();
+  await until(() => pending.length === 2, "both session/open");
+  pending[0]!.reply({ session: "a", messages: 0 });
+  expect(await a).toBe(true);
+  expect(await more).toBe(true);
+  // 空白页是第二个会话的：不换到 A，写着的字也不归它
+  expect(app.state.current).toBeUndefined();
+  expect(app.state.sessions.a!.draftFrom).toBeUndefined();
+  const b = app.submit("task B");
+  pending[1]!.reply({ session: "b", messages: 0 });
+  expect(await b).toBe(true);
+  expect(app.state.current).toBe("b");
+  expect(pending.length).toBe(2);
+  expect(j.requests.filter((r) => r.method === "session/submit").map((r) => [r.params.session, r.params.text])).toEqual([["a", "task A"], ["a", "more A"], ["b", "task B"]]);
+  app.shutdown();
+});
+
+test("restarting a workspace keeps the marks of sessions that finished unseen, except the one on screen", async () => {
+  const j = fakeJade((r) => (r.method === "session/open" ? { session: r.params.resume, messages: 0 } : r.method === "session/items" ? page(0) : {}));
+  const app = createApp(j.spawn);
+  await app.addFolder("C:/w");
+  const ws = app.state.selected!;
+  for (const id of ["a", "b", "c"]) await app.openSession(ws, id);
+  for (const id of ["a", "b"]) j.notify("item/add", { session: id, item: { kind: "turn", id: `t-${id}`, seq: 1, reason: "end" } });
+  await until(() => app.state.unread.a && app.state.unread.b, "the marks");
+  expect(await app.restartWorkspace(ws)).toBe(true);
+  expect(app.state.current).toBe("c");
+  expect(Object.keys(app.state.unread).sort()).toEqual(["a", "b"]);
+  app.shutdown();
+});
+
+test("a session a plugin opens does not share the user's new session or take what was typed", async () => {
+  const pending: Req[] = [];
+  const j = fakeJade((r) => (r.method === "session/open" ? void pending.push(r) : {}));
+  const app = createApp(j.spawn);
+  await app.addFolder("C:/w");
+  const mine = app.newSession();
+  const plugins = app.sendIn("scheduled", { cwd: "C:/w", newSession: true });
+  await until(() => pending.length === 2, "both session/open");
+  pending[1]!.reply({ session: "theirs", messages: 0 });
+  await plugins;
+  expect(app.state.sessions.theirs!.draftFrom).toBeUndefined();
+  pending[0]!.reply({ session: "mine", messages: 0 });
+  expect(await mine).toBe("mine");
+  expect(j.requests.filter((r) => r.method === "session/submit").map((r) => r.params.session)).toEqual(["theirs"]);
+  app.shutdown();
+});
+
+test("the page does not switch to the new session while an input method is composing", async () => {
+  const j = fakeJade((r) => (r.method === "session/open" ? { session: "s", messages: 0 } : {}));
+  const app = createApp(j.spawn);
+  await app.addFolder("C:/w");
+  composing(true);
+  const opening = app.newSession();
+  await until(() => app.state.sessions.s, "the session");
+  await tick();
+  expect(app.state.current).toBeUndefined();
+  composing(false);
+  await opening;
+  expect(app.state.current).toBe("s");
+  app.shutdown();
+});
+
+test("the question before a delete shows at once, over a question jade is waiting on", async () => {
+  const j = fakeJade((r) => (r.method === "session/open" ? { session: "s", messages: 0 } : {}));
+  const app = createApp(j.spawn);
+  await app.addFolder("C:/w");
+  await app.newSession();
+  j.ask("ui/select", { session: "s", title: "Allow?", options: [{ label: "Yes", value: "y" }] });
+  await until(() => app.state.dialogs.length === 1, "jade's question");
+  const deleting = app.deleteSession(app.state.selected!, "s");
+  expect(shownDialog(app.state)?.confirm).toBeDefined();
+  // jade 的问题还在原处，回答了一半的不丢
+  expect(inlineDialog(app.state)?.key).toBe(app.state.dialogs[0]!.key);
+  app.answer(shownDialog(app.state)!.key, "cancel");
+  await deleting;
+  expect(shownDialog(app.state)?.confirm).toBeUndefined();
+  app.shutdown();
+});
+
+test("a folder keeps its place when one of its sessions could not be deleted", async () => {
+  const s = (id: string) => ({ id, cwd: "C:/w", title: id, at: "2026-01-01T00:00:00Z" });
+  let left = [s("a"), s("b")];
+  const j = fakeJade((r) => {
+    if (r.method === "workspaces/list") return { workspaces: [{ cwd: "C:/w", sessions: left, more: false }] };
+    if (r.method !== "session/delete") return {};
+    const ids = r.params.sessions as string[];
+    if (ids.length) left = [s("b")];
+    return { deleted: ids.filter((x) => x === "a"), kept: ids.filter((x) => x === "b") };
+  }, { services: { sessions: true, delete: true } });
+  const app = createApp(j.spawn);
+  await app.addFolder("C:/w");
+  const ws = app.state.selected!;
+  await until(() => app.state.workspaces[ws]!.sessions.length === 2, "the list");
+  const deleting = app.deleteFolder(ws);
+  const key = app.state.dialogs[0]!.key;
+  expect(app.state.dialogs[0]!.confirm?.pending).toBe(true);
+  await until(() => !app.state.dialogs[0]!.confirm?.pending, "the number of sessions");
+  app.answer(key, "delete");
+  await deleting;
+  expect(app.state.folders).toEqual([ws]);
+  expect(app.state.workspaces[ws]!.sessions.map((x) => x.id)).toEqual(["b"]);
+  expect(app.state.removing).toEqual({});
+  expect(app.state.toasts.length).toBe(1);
   app.shutdown();
 });

@@ -24,6 +24,7 @@
   --bg-card: #ffffff;
   --bg-code: #f7f8f9;
   --bg-hover: #f4f4f5;
+  --bg-active: #e4e4e7;
   --border: #e4e4e7;
   --fg: #18181b;
   --fg-dim: #71717a;
@@ -75,6 +76,7 @@
     --bg-card: #18181b;
     --bg-code: #1b1b1e;
     --bg-hover: #27272a;
+    --bg-active: #3f3f46;
     --border: #2a2a2e;
     --fg: #fafafa;
     --fg-dim: #a1a1aa;
@@ -109,6 +111,7 @@
     --bg-card: #18181b;
     --bg-code: #1b1b1e;
     --bg-hover: #27272a;
+    --bg-active: #3f3f46;
     --border: #2a2a2e;
     --fg: #fafafa;
     --fg-dim: #a1a1aa;
@@ -180,6 +183,10 @@ button {
 }
 button:hover:not(:disabled) {
   background: var(--bg-hover);
+}
+/* 按下去马上看得出来：要等 jade 的也先有反应 */
+button:active:not(:disabled) {
+  opacity: 0.6;
 }
 button:disabled {
   opacity: 0.5;
@@ -413,6 +420,11 @@ code {
 .session.open.failed::before {
   background: var(--error);
 }
+@keyframes deleting-in {
+  from {
+    opacity: 0;
+  }
+}
 @keyframes live-pulse {
   0%,
   100% {
@@ -433,6 +445,11 @@ code {
 .session:hover {
   background: var(--bg-hover);
 }
+/* 按的是里面的按钮时整行不变 */
+.session:active:not(.removing, .editing, :has(button:active)),
+.workspace-row:active:not(:has(button:active)) {
+  background: var(--bg-active);
+}
 .session.current {
   background: var(--accent-soft);
   color: var(--fg);
@@ -444,10 +461,13 @@ code {
 .session.removing:hover {
   background: none;
 }
-.session.removing .session-title {
+.session.removing .session-title,
+.workspace-row.removing .name {
   color: var(--fg-dim);
 }
+/* 很快就删完的不闪一下字 */
 .deleting {
+  animation: deleting-in 0.1s 0.15s both;
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -495,6 +515,16 @@ code {
   background: var(--ok);
   animation: live-pulse 1.4s ease-in-out infinite;
 }
+.badge.unread-dot {
+  width: 8px;
+  height: 8px;
+  margin: 0 3px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.session.unread .session-title {
+  font-weight: 600;
+}
 .badge.attention {
   color: var(--warn);
 }
@@ -516,6 +546,7 @@ code {
 }
 
 main {
+  position: relative;
   flex: 1;
   min-width: 0;
   display: flex;
@@ -558,6 +589,28 @@ header.title .back {
 }
 
 /* 对话和右边"我发过的"那一列 */
+/* 离看着的地方远的段（Conversation.tsx）：侧栏、右栏滑动的那一下不排版、不画，高度用上回量到的。
+   只在滑动时：一直这样的话滚动时要现排，慢的机器上滚动反而不顺 */
+.column > * {
+  contain-intrinsic-size: auto 120px;
+}
+.shell.sliding .column > .far {
+  content-visibility: auto;
+}
+/* 对话那一块：盖着插件的页时藏起来，不拆也不丢排版（display: none 回来时要全部重排） */
+.chat {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.chat.covered {
+  position: absolute;
+  inset: 0;
+  content-visibility: hidden;
+  /* 只是不画里面的，自己这一块还在最上面：不让它接住点击和滚轮 */
+  pointer-events: none;
+}
 .conv-wrap {
   flex: 1;
   min-height: 0;
@@ -592,6 +645,18 @@ header.title .back {
   gap: 8px;
   padding: 6px 12px;
   color: var(--warn);
+  /* 浮在标题栏下面，不挤对话和输入框 */
+  position: absolute;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 10;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.12);
 }
 .failure {
   margin: auto;
@@ -1007,6 +1072,20 @@ header.title .back {
   white-space: pre-wrap;
   color: var(--fg-dim);
 }
+/* 对话里的提醒（重试、插件的警告）：字是淡色的，前面一个黄点；错误照旧是红的 */
+.print .t-warn {
+  color: inherit;
+}
+.print > .t-warn:first-child::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+  vertical-align: middle;
+}
 .turn-end {
   font-size: var(--text-sm);
 }
@@ -1191,20 +1270,25 @@ header.title .back {
 .card.row.st-done .icon {
   color: var(--fg-dim);
 }
-.card.row.st-error .card-head,
-.card.row.st-denied .card-head,
+/* 没成功的一步也不标红：模型看得到原因、会接着做，图标和结果说明就够了。红色留给整轮失败（.turn-end） */
 .card.row.st-error .icon,
-.card.row.st-denied .icon {
-  color: var(--error);
-}
-.card.row.st-error .card-head .result,
-.card.row.st-denied .card-head .result {
-  color: color-mix(in srgb, var(--error) 75%, var(--fg-dim));
+.card.row.st-denied .icon,
+.card.row.st-interrupted .icon,
+.card.row .card-head .t-error,
+.card.row .card-head .t-warn,
+.card.row .details.reason .t-error {
+  color: inherit;
 }
 .column > .card.row {
   margin-left: -8px;
 }
-/* 连着的几行工具调用（改了文件、出错的，不收进组）：挨近一点，像一组 */
+/* 只有一步的组：没有摘要，那一步和不收进组的一行对齐 */
+.steps.single .card.row {
+  margin-left: -8px;
+}
+/* 连着的几行工具调用（改了文件的，不收进组）：挨近一点，像一组 */
+.column > .card.row + .steps.single:has(.card.row),
+.column > .steps.single:has(.card.row) + .card.row,
 .column > .card.row + .card.row {
   margin-top: -8px;
 }
@@ -2592,6 +2676,31 @@ kbd {
   color: var(--fg);
   font-weight: 500;
 }
+.load-failed {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px 32px;
+  text-align: center;
+  font-size: var(--text-sm);
+}
+.load-failed[style*="width"] {
+  flex: none;
+  max-width: 100%;
+}
+.load-failed p {
+  margin: 0;
+  max-width: 280px;
+}
+.load-failed.floating {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: var(--bg);
+}
 .review-files {
   display: flex;
   flex-direction: column;
@@ -3444,6 +3553,9 @@ button.primary,
   margin-top: 8px;
   min-height: 32px;
 }
+.side-nav + .side-nav {
+  margin-top: 0;
+}
 .session .when {
   font-size: var(--text-xs);
   flex: none;
@@ -4033,6 +4145,77 @@ dl.meta dd {
   align-items: center;
   gap: 8px;
   font-size: var(--text-md);
+}
+/* 搜索会话 */
+.find-field {
+  height: 38px;
+}
+.find-field input {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  outline: none;
+  font-size: var(--text-md);
+}
+/* 浏览器自带的叉号是蓝的，和别的图标不一样；全选删掉就行 */
+.find-field input::-webkit-search-cancel-button {
+  display: none;
+}
+.find-note {
+  padding: 4px;
+  font-size: var(--text-sm);
+}
+.find-note.error {
+  color: var(--error);
+}
+.find-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 10px 16px;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: left;
+  cursor: pointer;
+}
+.find-row:hover,
+.find-row:focus-visible {
+  background: var(--bg-hover);
+}
+.find-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.find-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.find-where,
+.find-when {
+  flex: none;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+}
+.find-snippet {
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.find-row mark {
+  background: transparent;
+  color: var(--accent);
+  font-weight: 600;
 }
 .sched-group {
   display: flex;
@@ -4651,6 +4834,8 @@ dl.meta dd {
   align-items: center;
   gap: 8px;
   padding: 12px 8px;
+  /* 等了一会儿才说：多半 0.2 秒就到了，一闪而过反而像卡了 */
+  animation: deleting-in 0.12s 0.35s both;
 }
 
 /* 侧栏第一次列表还没到时的占位 */
@@ -6027,6 +6212,9 @@ button.brand-home {
 .msg-entry {
   display: flex;
   flex-direction: column;
+}
+.msg-actions-seat[inert] {
+  visibility: hidden;
 }
 .msg-actions {
   display: flex;

@@ -139,7 +139,7 @@ export function Ask(props: { app: App; key: number; p: AskParams }) {
 
   // 数字键选第几个选项（焦点不在输入框里时）
   const onKey = (e: KeyboardEvent) => {
-    if (minimized() || props.app.state.settings || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (minimized() || props.app.state.settings || props.app.state.dialogs.some((d) => d.confirm) || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
     const t = e.target as HTMLElement | null;
     if (t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT" || t.isContentEditable)) return;
     if (!/^[1-9]$/.test(e.key)) return;

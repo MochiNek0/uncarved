@@ -21,6 +21,7 @@ import type { Undo } from "../undo/types.ts";
 import type { Withdraw } from "../withdraw/types.ts";
 import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, type Replayed, replayOf, warmThumbs, withOriginals, withThumbs } from "./items.ts";
 import type { Children } from "./children.ts";
+import { LiveReply } from "./live.ts";
 import { digest, isMethod, type Method, type Notification } from "./protocol.ts";
 import type { DesktopUI } from "./ui.ts";
 
@@ -98,8 +99,8 @@ export interface DesktopServices {
 interface Feed {
   readonly id: string;
   items: Items;
-  /** 攒着还没发的流式输出 */
-  delta: { kind: "text" | "thinking"; text: string } | undefined;
+  /** 正在生成的回复；攒着的由 timer 发出去 */
+  live: LiveReply;
   timer: ReturnType<typeof setTimeout> | undefined;
   /** 最后一个日志事件的 seq：命令的输出（print）记着它，外壳据此放在对的位置 */
   lastSeq: number;
@@ -207,9 +208,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
   const flush = (feed: Feed) => {
     clearTimeout(feed.timer);
     feed.timer = undefined;
-    if (!feed.delta) return;
-    notify("delta", { session: feed.id, kind: feed.delta.kind, text: feed.delta.text });
-    feed.delta = undefined;
+    for (const n of feed.live.take()) notify("delta", { session: feed.id, ...n });
   };
 
   // since：正在跑的这一轮从什么时候开始（外壳显示已经跑了多久）；刚提交、日志里还没有这一轮时没有，外壳从收到 busy 时算
@@ -225,13 +224,11 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     notify("item/add", { session: tab.s.id, item });
   };
 
-  /** 对话项发给外壳；模型的回复到了时以它为准，攒着的增量不要了 */
+  /** 正在生成的那一段的调用行：参数不全时插件的显示方式可能出错，这时只写名字 */
+  const liveReply = (items: () => Items) => new LiveReply((name, input) => items().callPreview(name, input));
+
+  /** 对话项发给外壳 */
   const send = (feed: Feed, op: "add" | "update", item: Item) => {
-    if (item.kind === "assistant" || item.kind === "thinking") {
-      clearTimeout(feed.timer);
-      feed.timer = undefined;
-      feed.delta = undefined;
-    }
     notify(op === "add" ? "item/add" : "item/update", { session: feed.id, item });
   };
 
@@ -332,6 +329,14 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       case "event":
         // 别的事件到了时，攒着的增量先发出去，顺序不乱
         if (n.event.type !== "model.responded") flush(feed);
+        else {
+          // 完整的回复到了：以它为准，攒着的增量不要了
+          clearTimeout(feed.timer);
+          feed.timer = undefined;
+          feed.live.end();
+        }
+        // 中断、出错的一轮没有完整的回复：写了一半的不接到下一轮上
+        if (n.event.type === "turn.ended") feed.live.end();
         feed.lastSeq = n.event.seq;
         feed.items.event(n.event as LogEvent);
         if (feed.replay) {
@@ -348,12 +353,11 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const d = n.delta;
         if (d.kind === "reset") {
           flush(feed);
+          feed.live.end();
           notify("delta", { session: feed.id, kind: "reset" });
           return;
         }
-        if (d.kind === "tool_input") return;
-        if (feed.delta && feed.delta.kind !== d.kind) flush(feed);
-        feed.delta = { kind: d.kind, text: (feed.delta?.text ?? "") + d.text };
+        for (const x of feed.live.push(d)) notify("delta", { session: feed.id, ...x });
         feed.timer ??= setTimeout(() => flush(feed), DELTA_FLUSH_MS);
         return;
       }
@@ -368,7 +372,17 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     }
   };
 
-  const listen = (tab: Tab) => tab.s.subscribe((n: RuntimeNotice) => notice(tab, n, (text) => print(tab, text)));
+  const listen = (tab: Tab) =>
+    tab.s.subscribe((n: RuntimeNotice) => {
+      notice(tab, n, (text) => print(tab, text));
+      // 插件在输入空闲时发起的一轮（后台命令结束了接着做、到期的定时任务）：input 不管它，忙不忙从事件知道。
+      // 不说的话界面显示空闲，没有页面开着时 jade --web 还会把会话关掉
+      if (n.type !== "event" || tab.input.running) return;
+      const busy = n.event.type === "model.requested" ? "Working" : n.event.type === "turn.ended" ? undefined : tab.busy;
+      if (busy === tab.busy) return;
+      tab.busy = busy;
+      phase(tab);
+    });
 
   /** 工具的进度：有 renderer 的 progress 时由它换成一行；否则 { text } 形式的取最后一行 */
   const progress = (feed: Feed, toolUseId: string, update: unknown) => {
@@ -425,7 +439,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     const w: Watch = {
       id,
       items: new Items(options),
-      delta: undefined,
+      live: liveReply(() => w.items),
       timer: undefined,
       lastSeq: -1,
       off: () => {},
@@ -535,6 +549,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       }
       const prev = t.s;
       flush(t);
+      t.live.end();
       t.off();
       tabs.delete(prev.id);
       turnChanges.delete(prev.id);
@@ -608,7 +623,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
       off: () => {},
       busy: undefined,
       queued: [],
-      delta: undefined,
+      live: liveReply(() => tab.items),
       timer: undefined,
       printed: 0,
       lastSeq: s.state.lastSeq,

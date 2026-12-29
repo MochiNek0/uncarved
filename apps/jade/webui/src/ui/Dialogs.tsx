@@ -20,7 +20,10 @@ const m = messages(
 
 export function Dialogs(props: { app: App }) {
   /** 现在该显示的：不属于任何会话的，或者属于正在看的会话的，最早的那个；画在输入框位置的不在这里 */
-  const shown = createMemo(() => (inlineDialog(props.app.state) ? undefined : shownDialog(props.app.state)));
+  const shown = createMemo(() => {
+    const d = shownDialog(props.app.state);
+    return d?.confirm || !inlineDialog(props.app.state) ? d : undefined;
+  });
   return (
     <Show when={shown()} keyed>
       {(d: Dialog) => (
@@ -54,6 +57,8 @@ function ConfirmDialog(props: { app: App; key: number; p: SelectParams; c: Confi
   const onKey = (e: KeyboardEvent) => {
     if (e.key !== "Escape") return;
     e.preventDefault();
+    // 确认框马上就收起了：同一下 Esc 不能再取消底下 jade 在问的
+    e.stopImmediatePropagation();
     pick(cancel?.value);
   };
   onMount(() => {
@@ -89,7 +94,7 @@ function ConfirmDialog(props: { app: App; key: number; p: SelectParams; c: Confi
         <button ref={no} onClick={() => pick(cancel?.value)}>
           {cancel?.label ?? m().cancel}
         </button>
-        <button class="danger solid" onClick={() => pick(action.value)}>
+        <button class="danger solid" disabled={props.c.pending} onClick={() => pick(action.value)}>
           {action.label}
         </button>
       </div>

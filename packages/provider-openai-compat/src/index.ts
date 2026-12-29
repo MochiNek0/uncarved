@@ -124,11 +124,8 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
       const idleMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
       let idle = idleTimer(signal, idleMs);
       try {
-        const request = (messages: ChatMessage[]): RequestInit => ({
-          method: "POST",
-          signal: idle.signal,
-          headers: mergeHeaders({ "content-type": "application/json", ...(opts.apiKey ? { authorization: `Bearer ${opts.apiKey}` } : {}) }, opts.headers, ext.headers),
-          body: JSON.stringify({
+        const request = (messages: ChatMessage[]): RequestInit => {
+          const body = JSON.stringify({
             model: opts.model,
             stream: true,
             stream_options: { include_usage: true },
@@ -144,17 +141,25 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
                   })),
                 }
               : {}),
-          }),
-        });
+          });
+          return {
+            method: "POST",
+            signal: idle.signal,
+            headers: mergeHeaders({ "content-type": "application/json", ...(opts.apiKey ? { authorization: `Bearer ${opts.apiKey}` } : {}) }, opts.headers, ext.headers),
+            body,
+          };
+        };
+        // 用到时再取 idle：重发时换了新的
+        const sendUp = ((to: string, init: RequestInit) => upload(doFetch, to, init, idle)) as typeof fetch;
         const toolImages = opts.toolResultImages ?? false;
         const messages = toMessages(req, toolImages, replay);
         const replayed = messages.some((m) => REASONING_FIELDS.some((f) => m[f] !== undefined));
-        const res = await send(doFetch, url, signal, request(messages)).catch(async (err: unknown) => {
+        const res = await send(sendUp, url, signal, request(messages)).catch(async (err: unknown) => {
           if (!replayed || !mayRejectReasoning(err)) throw err;
           // 换一个新的：读错误内容时可能已经超时，旧的 signal 中止了，拿它发请求会马上失败
           idle.stop();
           idle = idleTimer(signal, idleMs);
-          const again = await send(doFetch, url, signal, request(toMessages(req, toolImages, false))).catch((e: unknown) => {
+          const again = await send(sendUp, url, signal, request(toMessages(req, toolImages, false))).catch((e: unknown) => {
             throw resendFailure(err, e);
           });
           // 去掉就好了：之后不再发。500 也可能只是碰巧出错，第二次才算数
@@ -219,6 +224,8 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
               const prev = calls[last];
               const fresh = !prev || (tc.id ? tc.id !== prev.id : !!tc.function?.name && prev.arguments !== "");
               let index = fresh ? last + 1 : last;
+              // 名字是从前一块记下的：这一块里没有，增量里要补上
+              let named = false;
               if (tc.index !== undefined && tc.index !== null) {
                 index = places.get(tc.index) ?? (calls[tc.index] ? calls.length : tc.index);
                 // 有的服务端（例如 Gemini 的兼容接口）几个调用的 index 都是 0：换了 id、又给了名字，而且前一个的参数已经完整，是新的调用。
@@ -236,7 +243,10 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
                   }
                   if (!other || name !== c.name || c.arguments.trim()) {
                     index = calls.length;
-                    if (c.next && (!name || name === c.name)) calls[index] = { id: c.next, name: c.name, arguments: "" };
+                    if (c.next && (!name || name === c.name)) {
+                      calls[index] = { id: c.next, name: c.name, arguments: "" };
+                      named = true;
+                    }
                   }
                 }
                 places.set(tc.index, index);
@@ -246,7 +256,7 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
               // 名字一般只在第一块里给出；部分服务端每一块都重复完整的名字，不能再拼上去
               if (tc.function?.name && tc.function.name !== c.name) c.name += tc.function.name;
               if (tc.function?.arguments) c.arguments += tc.function.arguments;
-              if (tc.function?.name || tc.function?.arguments) onDelta?.({ kind: "tool_input", text: tc.function?.arguments ?? "" });
+              if (tc.function?.name || tc.function?.arguments) onDelta?.({ kind: "tool_input", text: tc.function?.arguments ?? "", index, ...(tc.function?.name || named ? { name: c.name } : {}) });
             }
             if (choice.finish_reason) finish = choice.finish_reason;
           }
@@ -307,14 +317,26 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
   };
 }
 
-/** 默认多久没收到任何数据就当作连接卡住 */
-export const DEFAULT_IDLE_TIMEOUT_MS = 90_000;
+/** 默认多久没收到任何数据就当作连接卡住。有的模型思考时几分钟不发任何数据，太短会中断正常的回复 */
+export const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
+/** 小的请求体上传按至少这么快算（字节/毫秒，约 0.5 Mbps） */
+const UPLOAD_BYTES_PER_MS = 64;
+/** 请求体比这大（字节）就分块上传，见 upload */
+const STREAM_OVER = 1024 * 1024;
+/** 一块多大（字节） */
+const UPLOAD_CHUNK = 64 * 1024;
+/** 分块上传时最多跟随几次重定向 */
+const MAX_REDIRECTS = 5;
+/** 重定向到别的网站时还带着的请求头 */
+const PUBLIC_HEADERS = new Set(["accept", "anthropic-beta", "anthropic-version", "content-length", "content-type", "user-agent"]);
 
 interface Idle {
+  /** 设了时限 */
+  enabled: boolean;
   /** 用户取消或超时都会中断它 */
   signal: AbortSignal;
-  /** 收到数据了，重新计时 */
-  touch(): void;
+  /** 重新计时（收到数据了）；extra：这一次多等多少毫秒 */
+  touch(extra?: number): void;
   stop(): void;
 }
 
@@ -328,22 +350,75 @@ function idleTimer(parent: AbortSignal, ms: number): Idle {
   if (parent.aborted) abort();
   else parent.addEventListener("abort", abort, { once: true });
   // 0、负数或超出 setTimeout 范围（会被当成 1ms）时不计时
-  const enabled = ms > 0 && ms <= 2 ** 31 - 1;
+  const longest = 2 ** 31 - 1;
+  const enabled = ms > 0 && ms <= longest;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const touch = () => {
-    if (!enabled || ctrl.signal.aborted) return;
+  // 停了以后，没传完的请求体可能还在被取走：不再计时
+  let stopped = false;
+  const touch = (extra = 0) => {
+    if (!enabled || stopped || ctrl.signal.aborted) return;
     clearTimeout(timer);
-    timer = setTimeout(() => ctrl.abort(new Error(`no data from the server for ${Math.round(ms / 1000)}s`)), ms);
+    const wait = Math.min(ms + extra, longest);
+    timer = setTimeout(() => ctrl.abort(new Error(`no data from the server for ${Math.round(wait / 1000)}s`)), wait);
   };
   touch();
   return {
+    enabled,
     signal: ctrl.signal,
     touch,
     stop() {
+      stopped = true;
       clearTimeout(timer);
       parent.removeEventListener("abort", abort);
     },
   };
+}
+
+/**
+ * 上传请求时怎么计时。大的（带很多截图，慢网络上要传几分钟）分块交给 fetch，网络每取走一块就重新计时：还在传的不会被当成卡住，
+ * 传完之后服务端不回应照样按时限发现。自己带上 content-length，不变成有的服务不收的 chunked。
+ * 分块的 fetch 自己重发不了，307、308 重定向在这里跟随；别的重定向会把 POST 变成 GET，原样返回，报出状态码。
+ * 小的原样发，按大小多等一会儿就够了；不限时的也原样发
+ */
+async function upload(doFetch: typeof fetch, input: string | URL | Request, init: RequestInit | undefined, idle: Idle): Promise<Response> {
+  const text = init?.body;
+  if (typeof text !== "string" || !idle.enabled || input instanceof Request) return doFetch(input, init);
+  // 按字节算：中文一个字 3 个字节
+  const size = Buffer.byteLength(text);
+  if (size <= STREAM_OVER) {
+    idle.touch(size / UPLOAD_BYTES_PER_MS);
+    return doFetch(input, init);
+  }
+  const bytes = new TextEncoder().encode(text);
+  let headers = new Headers(init!.headers);
+  headers.set("content-length", String(bytes.length));
+  let url = new URL(input);
+  for (let hops = 0; ; hops++) {
+    const res = await doFetch(url.href, { ...init, headers, body: chunks(bytes, idle), redirect: "manual", duplex: "half" } as RequestInit);
+    const location = res.headers.get("location");
+    if ((res.status !== 307 && res.status !== 308) || !location || hops >= MAX_REDIRECTS || !URL.canParse(location, url)) return res;
+    const next = new URL(location, url);
+    if (next.protocol !== "https:" && next.protocol !== "http:") return res;
+    // 换了网站：只带说明内容的请求头，密钥（authorization、x-api-key、用户自己加的）不交给别人
+    if (next.origin !== url.origin) headers = new Headers([...headers].filter(([k]) => PUBLIC_HEADERS.has(k)));
+    url = next;
+    await res.body?.cancel().catch(() => {});
+  }
+}
+
+/** 一块一块地给，每被取走一块重新计时 */
+function chunks(bytes: Uint8Array<ArrayBuffer>, idle: Idle): ReadableStream<Uint8Array> {
+  let at = 0;
+  return new ReadableStream<Uint8Array>(
+    {
+      pull(ctrl) {
+        idle.touch();
+        if (at >= bytes.length) return ctrl.close();
+        ctrl.enqueue(bytes.subarray(at, (at += UPLOAD_CHUNK)));
+      },
+    },
+    { highWaterMark: 0 },
+  );
 }
 
 /** 逐段读取响应体，每收到一段就重新计时。中断时立即结束读取，不依赖 fetch 的实现会不会随 signal 关掉响应体 */

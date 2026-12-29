@@ -81,18 +81,45 @@ describe("notifications", () => {
     return app;
   };
 
-  test("deltas build up the streaming text and are dropped when the reply arrives or on reset", () => {
+  test("the reply being written keeps every part in order, and each finished item takes the place of its part", () => {
     const app = opened();
-    apply(app, "w", "delta", { session: "s", kind: "text", text: "Hel" });
-    apply(app, "w", "delta", { session: "s", kind: "text", text: "lo" });
-    expect(app.sessions.s!.delta).toEqual({ kind: "text", text: "Hello" });
-    apply(app, "w", "delta", { session: "s", kind: "thinking", text: "hm" });
-    expect(app.sessions.s!.delta).toEqual({ kind: "thinking", text: "hm" });
-    apply(app, "w", "item/add", { session: "s", item: say(3, "Hello") });
-    expect(app.sessions.s!.delta).toBeUndefined();
-    apply(app, "w", "delta", { session: "s", kind: "text", text: "x" });
-    apply(app, "w", "delta", { session: "s", kind: "reset" });
-    expect(app.sessions.s!.delta).toBeUndefined();
+    const send = (method: string, p: object) => apply(app, "w", method, { session: "s", ...p });
+    const s = app.sessions.s!;
+    send("delta", { kind: "thinking", part: 0, text: "h" });
+    send("delta", { kind: "thinking", part: 0, text: "m" });
+    send("delta", { kind: "text", part: 1, text: "Hel" });
+    send("delta", { kind: "text", part: 1, text: "lo" });
+    send("delta", { kind: "tool", part: 2, text: "", name: "write", call: "write", chars: 0 });
+    send("delta", { kind: "tool", part: 2, text: "", name: "write", call: "write(a.ts)", chars: 40 });
+    // 思考还在：不被后面的正文顶掉
+    expect(s.live).toMatchObject([
+      { kind: "thinking", text: "hm", done: true },
+      { kind: "assistant", text: "Hello", done: true },
+      { kind: "tool", name: "write", call: "write(a.ts)", chars: 40, state: "running" },
+    ]);
+    const [k, a, t] = s.live.map((x) => x.id);
+    send("item/add", { item: { kind: "thinking", id: "k3", seq: 3, text: "hm" } });
+    send("item/add", { item: say(3, "Hello") });
+    expect(s.live.map((x) => x.id)).toEqual([t!]);
+    send("item/add", { item: { kind: "tool", id: "c1", seq: 4, toolUseId: "c1", name: "write", call: "write(a.ts)", state: "running" } });
+    expect(s.live).toEqual([]);
+    expect(s.keys).toEqual({ k3: k!, [say(3, "").id]: a!, c1: t! });
+  });
+
+  test("parts with nothing finished to replace them go on reset, when a tool starts and when the turn ends", () => {
+    const app = opened();
+    const send = (method: string, p: object) => apply(app, "w", method, { session: "s", ...p });
+    const live = () => app.sessions.s!.live.map((x) => x.kind);
+    send("delta", { kind: "text", part: 0, text: "x" });
+    send("delta", { kind: "reset" });
+    expect(live()).toEqual([]);
+    send("delta", { kind: "thinking", part: 1, text: "x" });
+    send("delta", { kind: "tool", part: 2, text: "", name: "bash", call: "bash", chars: 0 });
+    send("delta", { kind: "tool", part: 3, text: "", name: "edit", call: "edit", chars: 0 });
+    send("item/add", { item: { kind: "tool", id: "c2", seq: 4, toolUseId: "c2", name: "edit", call: "edit", state: "running" } });
+    expect(live()).toEqual(["tool"]);
+    send("item/add", { item: { kind: "turn", id: "t5", seq: 5, reason: "aborted" } });
+    expect(live()).toEqual([]);
   });
 
   test("a tool's progress line goes when it stops running", () => {
@@ -119,6 +146,27 @@ describe("notifications", () => {
     apply(app, "w", "status", { session: "s", plugin: "p" });
     apply(app, "w", "session/phase", { session: "s", queued: [] });
     expect([s.busy, s.status]).toEqual([undefined, {}]);
+  });
+
+  test("a turn that ends while another session is on screen leaves it unread; one the user interrupted does not", () => {
+    const app = opened();
+    const end = (seq: number, reason = "end") => apply(app, "w", "item/add", { session: "s", item: { kind: "turn", id: `t${seq}`, seq, reason } });
+    app.current = "s";
+    end(1);
+    expect(app.unread).toEqual({});
+    app.current = undefined;
+    end(2, "aborted");
+    expect(app.unread).toEqual({});
+    end(3, "error");
+    expect(app.unread).toEqual({ s: true });
+    // 插件的页盖住了：没看到
+    app.unread = {};
+    app.current = "s";
+    app.page = "search";
+    end(4);
+    expect(app.unread).toEqual({ s: true });
+    apply(app, "w", "session/closed", { session: "s" });
+    expect(app.unread).toEqual({});
   });
 
   test("how long the running turn has run: from jade's since when it gives one, else from when the window saw busy", () => {

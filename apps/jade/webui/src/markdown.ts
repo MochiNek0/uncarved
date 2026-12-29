@@ -253,6 +253,24 @@ export function codePath(text: string): { path: string; line?: number } | undefi
 const fileAttrs = (f: { path: string; line?: number }) =>
   `class="file-link" href="#" data-path="${escapeHtml(f.path)}"${f.line ? ` data-line="${f.line}"` : ""} title="${escapeHtml(f.path + (f.line ? `:${f.line}` : ""))}"`;
 
+/** 前面是不是一段 Windows 路径（"C:"、"C:\\Users\\me"）：它后面的 \ 是分隔符，不是转义 */
+const DRIVE_BEFORE = /(?:^|[^A-Za-z0-9])[A-Za-z]:(?:[\\/]+[^\s\\/:*?"<>|]+)*$/;
+/** 往前最多看这么多个字符（Windows 路径一般不超过 260） */
+const PATH_LOOKBACK = 300;
+
+/**
+ * 正文里的 Windows 路径："C:\Users\me\.jade" 里的 \. 照 CommonMark 是转义，反斜杠会没了。排在公式和 escape 前面。
+ * 后面那个标点一起原样放进去，免得 "\_x_" 的 _ 又被当成斜体。写成 \\ 的（模型自己转义过）照旧由 escape 变成一个
+ */
+function windowsPath(state: StateInline, silent: boolean): boolean {
+  const { src, pos } = state;
+  if (src[pos] !== "\\" || !/[!-/:-@[^-`{-~]/.test(src[pos + 1] ?? "")) return false;
+  if (!DRIVE_BEFORE.test(src.slice(Math.max(0, pos - PATH_LOOKBACK), pos))) return false;
+  if (!silent) state.pending += src.slice(pos, pos + 2);
+  state.pos += 2;
+  return true;
+}
+
 /** html：认不认原样写的 HTML。对话里不认（模型和插件给的文字不能变成标签）；右栏预览工作区里的 .md 文件时认，插进页面前过 sanitize */
 function create(html: boolean) {
   const md = new MarkdownIt({
@@ -265,6 +283,15 @@ function create(html: boolean) {
   md.use(cjkFriendly);
 
   md.inline.ruler.before("escape", "math_inline", mathInline);
+  md.inline.ruler.before("math_inline", "windows_path", windowsPath);
+  // 链接、图片的目标是 Windows 路径时，反斜杠同样不是转义
+  const parseDestination = md.helpers.parseLinkDestination;
+  md.helpers.parseLinkDestination = (str, start, max) => {
+    const res = parseDestination(str, start, max);
+    if (!res.ok) return res;
+    const raw = str.slice(start, res.pos).replace(/^<|>$/g, "");
+    return /^[a-z]:\\/i.test(raw) ? { ...res, str: raw.replaceAll("\\\\", "\\") } : res;
+  };
   md.block.ruler.before("fence", "math_block", mathBlock, { alt: ["paragraph", "reference", "blockquote", "list"] });
   md.renderer.rules.math_inline = (tokens, idx) => {
     const t = tokens[idx]!;
@@ -332,6 +359,9 @@ function create(html: boolean) {
       // 只留不出本页的：data:、blob: 和相对路径（同源）。带别的 scheme 的（含 https:evil 这种不带 // 的）、
       // 以两个斜杠或反斜杠开头的（省略协议，浏览器当成别的主机）都改成链接
       const s = src.trim();
+      // 盘符开头的是本机的文件，页面里显示不了：同文件链接，在右栏看
+      const file = /^[a-z]:(?:[\\/]|%5c)/i.test(s) ? parseFileLink(s) : undefined;
+      if (file) return `<a ${fileAttrs(file)}>${escapeHtml(t.content || file.path)}</a>`;
       const remote = /^[\\/]{2}/.test(s) || (/^[a-z][a-z\d+.-]*:/i.test(s) && !/^(data|blob):/i.test(s));
       if (remote) {
         const alt = t.content || src;
@@ -484,15 +514,84 @@ function streamCode(st: Streamed): StreamStep["code"] {
   return { append: end ? highlight(fresh.slice(0, end), open.lang) : "", tail: highlight(fresh.slice(end), open.lang) };
 }
 
+/** 刚起头的一行：只有列表、标题、引用、代码块的记号。"-" 接在一段文字下面会先被当成标题，等看得出是什么再画 */
+const BARE_LINE = /(^|\n)[ \t]*(?:[-=*+_]{1,2}|=+|-+|\d{1,9}[.)]?|#{1,6}|>|`{1,2}|~{1,2})[ \t]*$/;
+
+/**
+ * 一段行内文字写到一半：没收尾的 **、行内代码先补上收尾，链接只留文字。不补的话记号先原样露出来，写完了又消失，字会往回跳。
+ * 单个 * 和 _ 不管（可能是乘号、文件名），只去掉末尾刚冒头的
+ */
+export function mendInline(src: string): string {
+  let bold = -1;
+  for (let i = 0; i < src.length; ) {
+    const c = src[i]!;
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
+    if (c !== "`" && c !== "*") {
+      i++;
+      continue;
+    }
+    let end = i + 1;
+    while (src[end] === c) end++;
+    const run = src.slice(i, end);
+    if (c === "`") {
+      // 收尾要一样长
+      const close = new RegExp(`(?<!\`)${run}(?!\`)`, "g");
+      close.lastIndex = end;
+      const hit = close.exec(src);
+      if (!hit) {
+        const code = src.slice(end).replace(/`+$/, "");
+        const head = code.trim() ? src.slice(0, end) + code + run : src.slice(0, i);
+        return bold < 0 ? head : closeBold(head, bold);
+      }
+      end = hit.index + run.length;
+    } else if (run.length > 2) return src;
+    else if (run.length === 2) {
+      if (bold >= 0 && !/\s/.test(src[i - 1]!)) bold = -1;
+      else if (bold < 0 && end < src.length && !/\s/.test(src[end]!)) bold = i;
+      else if (bold < 0 && end === src.length) return src.slice(0, i);
+    } else if (end === src.length) src = src.slice(0, i);
+    i = end;
+  }
+  src = src.replace(/!?\[([^[\]\n]*)\]\([^()\n]*$/, "$1");
+  return bold < 0 ? src : closeBold(src, bold);
+}
+
+function closeBold(src: string, at: number): string {
+  const text = src.trimEnd();
+  return text.length > at + 2 ? `${text}**` : text.slice(0, at);
+}
+
+/** 最后一段行内文字（后面只剩收尾的 token、表格里还没写的格子）按 mendInline 补好 */
+function mendLast(tokens: ReturnType<typeof md.parse>, env: Record<string, unknown>): void {
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    const t = tokens[i]!;
+    if (t.type === "inline" && t.content) {
+      const whole = mendInline(t.content);
+      if (whole === t.content) return;
+      t.content = whole;
+      t.children = [];
+      md.inline.parse(whole, md, env, t.children);
+      return;
+    }
+    if (t.nesting === 0 && t.type !== "inline") return;
+  }
+}
+
 export const newStreamed = (): Streamed => ({ text: "", frozen: 0 });
 
 /**
  * 喂进这次的全文。reset：和上次的不是接着的（换了一段），之前渲染的全扔掉；
- * append：新结束的块的 HTML，接在已有的后面；tail：最后一块的 HTML，换掉上次的 tail
+ * append：新结束的块的 HTML，接在已有的后面；tail：最后一块的 HTML，换掉上次的 tail。
+ * mend：末尾没写完的记号先不露出来（mendInline、BARE_LINE）
  */
-export function streamMarkdown(st: Streamed, raw: string): StreamStep {
+export function streamMarkdown(st: Streamed, raw: string, mend = false): StreamStep {
   // 和 markdown-it 一样统一换行，偏移才对得上它的行号
-  const text = raw.replace(/\r\n?/g, "\n");
+  const whole = raw.replace(/\r\n?/g, "\n");
+  // 写着代码时一行就是一行，不留
+  const text = mend && !st.open ? whole.replace(BARE_LINE, "$1") : whole;
   const math = mathVersion();
   const reset = !text.startsWith(st.text) || (st.math !== undefined && st.math !== math);
   if (reset) {
@@ -506,6 +605,7 @@ export function streamMarkdown(st: Streamed, raw: string): StreamStep {
   const rest = text.slice(st.frozen);
   const env = {};
   const tokens = md.parse(rest, env);
+  if (mend) mendLast(tokens, env);
   // 倒数第二个顶层块从第几个 token、第几行开始：最后两块都留着重新解析。只留一块不够：
   // "1. a\n\n2" 是列表加段落，再来 ". b" 时那个 "2" 又接回前面的列表
   let last = -1;

@@ -1,6 +1,6 @@
 // 流式 markdown：每一步，渲染好的前面几块加上最后的 tail，都和整段一次渲染的一样
 import { expect, test } from "bun:test";
-import { codePath, keepAttr, loadMath, newStreamed, parseFileLink, renderMarkdown, renderMarkdownFile, streamMarkdown } from "../src/markdown.ts";
+import { codePath, keepAttr, loadMath, mendInline, newStreamed, parseFileLink, renderMarkdown, renderMarkdownFile, streamMarkdown } from "../src/markdown.ts";
 import { parentOf, runTime } from "../src/format.ts";
 
 test("链接的目标是不是本地文件、第几行（同 dsh 的 parseFileLink）", () => {
@@ -140,6 +140,41 @@ function feed(text: string, size: number) {
 
 test("fed one character at a time, and in larger chunks, matches rendering the whole text", () => {
   for (const size of [1, 3, 7, 40]) feed(SAMPLE, size);
+});
+
+test("marks that are not finished yet do not show while streaming", () => {
+  for (const [src, want] of [
+    ["这是 **加", "这是 **加**"],
+    ["这是 **加粗*", "这是 **加粗**"],
+    ["这是 **加粗**", "这是 **加粗**"],
+    ["这是 **", "这是 "],
+    ["这是 *", "这是 "],
+    ["运行 `npm ru", "运行 `npm ru`"],
+    ["运行 `", "运行 "],
+    ["**运行 `npm ru", "**运行 `npm ru`**"],
+    ["看 [app.ts](src/ap", "看 app.ts"],
+    ["2 * 3 和 a_b", "2 * 3 和 a_b"],
+    ["`a ** b` 之后", "`a ** b` 之后"],
+    ["\\*\\*不是", "\\*\\*不是"],
+  ] as const) expect(mendInline(src)).toBe(want);
+});
+
+test("while streaming the text only grows, and a starting list never flashes as a heading", () => {
+  const text = "先看 **两个地方**：\n- 第一处 `a.ts` 的 **加粗**\n- 第二处\n\n1. 一\n2. 二\n\n结尾 `code` 文字。";
+  const st = newStreamed();
+  let frozen = "";
+  let had = "";
+  for (let n = 1; n <= text.length; n++) {
+    const r = streamMarkdown(st, text.slice(0, n), true);
+    if (r.reset) frozen = "";
+    frozen += r.append;
+    const html = frozen + r.tail;
+    expect(html).not.toMatch(/<h[1-6]|\*/);
+    const plain = html.replace(/<[^>]*>/g, "").replace(/\s/g, "");
+    expect(plain.startsWith(had)).toBe(true);
+    had = plain;
+  }
+  expect(frozen + streamMarkdown(st, text, true).tail).toBe(renderMarkdown(text));
 });
 
 test("CRLF line ends", () => {
@@ -284,4 +319,18 @@ test("the parent folder keeps the path's own separator", () => {
   expect(parentOf("C:\\code\\app")).toBe("C:\\code");
   expect(parentOf("C:\\app")).toBe("C:\\");
   expect(parentOf("C:\\")).toBe("C:\\");
+});
+
+test("Windows 路径里的反斜杠不是转义：正文、链接和图片的目标都原样留着", () => {
+  const links = renderMarkdown("[f](C:\\Users\\me\\.jade\\_x\\a.ts#L3) ![图](C:\\Users\\me\\.a\\b.png) [空格](<C:\\my dir\\.a\\b.ts>)");
+  expect(links).toContain('data-path="C:\\Users\\me\\.jade\\_x\\a.ts" data-line="3"');
+  // 本机的图片显示不了，变成文件链接
+  expect(links).toContain('data-path="C:\\Users\\me\\.a\\b.png"');
+  expect(links).toContain('data-path="C:\\my dir\\.a\\b.ts"');
+  expect(renderMarkdown("看 C:\\Users\\me\\.jade\\_x_\\(1)\\a.ts 这里")).toContain("看 C:\\Users\\me\\.jade\\_x_\\(1)\\a.ts 这里");
+  // 模型自己转义过的
+  expect(renderMarkdown("C:\\\\Users\\\\.jade")).toContain("C:\\Users\\.jade");
+  expect(renderMarkdown("[f](C:\\\\Users\\\\.jade\\\\a.ts)")).toContain('data-path="C:\\Users\\.jade\\a.ts"');
+  // 别处的转义不变
+  expect(renderMarkdown("1\\. \\*不是斜体\\* 注意:\\_x\\_")).toBe("<p>1. *不是斜体* 注意:_x_</p>\n");
 });

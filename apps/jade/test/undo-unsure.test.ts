@@ -3,7 +3,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { existsSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -67,3 +67,24 @@ test.skipIf(process.platform !== "win32" && process.getuid?.() === 0)("a file th
   expect(existsSync(old)).toBe(true);
   expect(existsSync(path.join(cwd, "new.txt"))).toBe(false);
 }, 30_000);
+
+test("an index.lock left by a git that was killed does not stop later snapshots; a recent one is left alone", async () => {
+  const repo = await dir("jade-lock-repo-");
+  const home = await dir("jade-lock-home-");
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  await writeFile(path.join(repo, "a.txt"), "one");
+  const snaps = snapshotsAt(path.join(home, "s1"), repo, path.join(home, "shadows"));
+  const first = await snaps.take();
+  expect(first).toBeString();
+  await writeFile(path.join(repo, "a.txt"), "two");
+  const left = path.join(home, "s1", "index.lock");
+  await writeFile(left, "");
+  await expect(snaps.take()).rejects.toThrow();
+  expect(existsSync(left)).toBe(true);
+  const old = new Date(Date.now() - 6 * 60_000);
+  await utimes(left, old, old);
+  const second = await snaps.take();
+  expect(second).toBeString();
+  expect(second).not.toBe(first);
+  expect(existsSync(left)).toBe(false);
+});

@@ -26,7 +26,7 @@
 | `JADE_PDF` | models.json | 模型能不能直接读 PDF（只对 Claude 有效）。不设时只有 Anthropic 官方地址算能读：中转站多半不认 PDF，整个请求被拒绝。不能读时 `read_file`、`@` 引用在本地把 PDF 转成文字，历史里已有的 PDF 换成一行说明。可在 `/model` 的模型设置里按模型改 |
 | `JADE_VIDEO` | models.json | 模型能不能直接看视频（只对 OpenAI 兼容服务有效，按 `video_url` 发；默认不能）。不能看时 `read_file` 用本机的 ffmpeg 抽帧，发带时间的图片；历史里已有的视频换成一行说明。可在 `/model` 的模型设置（Can watch videos）或桌面版的模型页里按模型改 |
 | `JADE_VISION` | models.json | 模型能不能看图片（工具读到的图片、截图）。不设时 Claude 和 OpenAI 算能看，OpenAI 兼容服务算不能看（不支持图片的模型收到图片会拒绝整个请求）。可在 `/model` 的模型设置里按模型改。不能看图片时 computer use 只做网页（靠文字、控件和视频里说的话） |
-| `JADE_IDLE_TIMEOUT` | config.json：`"jade/models": {"idleTimeout": 90}` | 多少秒没收到模型服务的任何数据就中断并重试，`0` 表示不限；默认 90。只对 OpenAI 和 OpenAI 兼容服务有效 |
+| `JADE_IDLE_TIMEOUT` | config.json：`"jade/models": {"idleTimeout": 300}` | 多少秒没收到模型服务的任何数据就中断并重试，`0` 表示不限；默认 300（5 分钟） |
 | `OPENAI_COMPAT_EXTRA_BODY` | models.json | OpenAI 兼容服务每次请求合并进请求体的 JSON，例如 `{"enable_thinking":true}`；这类服务没有统一的思考力度字段，`JADE_EFFORT` 对它无效，在这里设 |
 | `JADE_REPLAY_REASONING` | config.json：`"jade/models": {"replayReasoning": false}` | 把模型这一轮里的思考发回给它，默认发（有签名、有加密内容的总是发；Anthropic 官方地址不发没签名的）；不发时有的模型会反复重做同样的分析。服务因此拒绝请求时自动去掉重发、之后停发；设成 `off` 关掉 |
 | `JADE_SEARCH` | config.json：`"jade/web": {"search": "tavily,exa"}` | 搜索服务顺序，逗号分隔 |
@@ -75,6 +75,9 @@
   "jade/computer": { "enabled": true, "model": "claude-sonnet-5-5" },
   // 自动更新：enabled 控制启动和每 6 小时的检查，auto 控制是否后台安装，channel 是 stable（npm latest）或 prerelease（npm latest 和 next 里更新的那个）
   "jade/update": { "enabled": true, "auto": true, "channel": "stable" },
+  // 后台命令自己结束时，空闲的 jade 自动接着做（默认开）；maxWakes 是你没说话时最多连续几次（默认 10）。关掉后只在你下次发消息时告诉它
+  // onTimeout：命令到了时限还没跑完，默认转到后台接着跑（从开始算最多 30 分钟）；"kill" 是直接停掉。子 Agent、-p、--serve 总是停掉
+  "jade/shell": { "wake": true, "maxWakes": 10, "onTimeout": "background" },
   // 不在 shell 命令之前给工作区拍快照（/undo 就撤销不了命令的改动）
   "jade/undo": { "shell": false },
   // 每多少条你的消息在后台回顾一次记忆（这期间模型自己用过 memory 工具就不回顾），0 关掉

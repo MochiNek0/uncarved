@@ -111,3 +111,7 @@ describe("copying a selection across wrapped rows", () => {
     );
   });
 });
+
+test("a Windows path keeps its backslashes; other escapes still work", () => {
+  expect(md("see C:\\Users\\me\\.jade\\_x\\a.ts and \\*this\\*")).toEqual(["see C:\\Users\\me\\.jade\\_x\\a.ts and *this*"]);
+});

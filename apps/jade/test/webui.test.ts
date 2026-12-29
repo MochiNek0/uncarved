@@ -508,6 +508,43 @@ describe("server", () => {
     expect(Number(head.headers["content-length"])).toBe(gz.body.length);
   });
 
+  test("a page keeps its files after an update or a rebuild replaced them; a new page gets the new ones", async () => {
+    const ui = await dir();
+    const assets = path.join(ui, "assets");
+    /** 换成第 n 版界面：旧的 assets 全部删掉（构建、npm 升级都这样） */
+    const build = async (n: number) => {
+      await rm(assets, { recursive: true, force: true });
+      await mkdir(assets, { recursive: true });
+      await writeFile(path.join(assets, `Panel-${n}.js`), `export const panel = ${n};\n`);
+      await writeFile(path.join(ui, "web.html"), `<!doctype html><p>build ${n}</p>`);
+    };
+    await build(1);
+    const server = await startWebServer({ ui, port: 0, api: fileApi, jade: { command: process.execPath, args: [] } });
+    servers.push(server);
+    const base = `http://127.0.0.1:${server.port}`;
+    expect(await (await fetch(`${base}/`)).text()).toContain("build 1");
+    await build(2);
+    // 开着的旧页面这时才第一次打开右栏
+    const old = await fetch(`${base}/assets/Panel-1.js`);
+    expect(old.status).toBe(200);
+    expect(old.headers.get("content-type")).toContain("text/javascript");
+    expect(await old.text()).toBe("export const panel = 1;\n");
+    expect(await (await fetch(`${base}/`)).text()).toContain("build 2");
+    await build(3);
+    expect((await fetch(`${base}/assets/Panel-2.js`)).status).toBe(200);
+    expect((await fetch(`${base}/assets/Panel-3.js`)).status).toBe(200);
+    expect((await fetch(`${base}/assets/Panel-9.js`)).status).toBe(404);
+    // 页面写好了、assets/ 还空着的时候有人打开：之后写好的也要留下
+    await rm(assets, { recursive: true, force: true });
+    await writeFile(path.join(ui, "web.html"), "<!doctype html><p>build four</p>");
+    await fetch(`${base}/`);
+    await mkdir(assets);
+    await writeFile(path.join(assets, "Panel-4.js"), "4");
+    await fetch(`${base}/`);
+    await rm(assets, { recursive: true, force: true });
+    for (const n of [2, 4]) expect((await fetch(`${base}/assets/Panel-${n}.js`)).status).toBe(200);
+  });
+
   test("prewarm spawns the initial workspace process ahead of /ws and hands it off, or stops it when idle", async () => {
     const ui = await dir();
     await writeFile(path.join(ui, "web.html"), "<!doctype html><p>jade</p>");

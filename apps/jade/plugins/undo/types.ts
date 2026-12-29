@@ -17,6 +17,11 @@ export interface Undo {
    */
   track<T>(session: string, label: string, fn: () => Promise<T>): Promise<T>;
   /**
+   * 告诉 /undo 会话 session 有哪些后台命令（endedAt：结束的时间，performance.timeOrigin + performance.now()；没有时还在跑）。
+   * 一轮结束之后它们才改的文件撤销不了，/undo 时提醒。返回注销
+   */
+  background?(session: string, list: () => { id: string; endedAt?: number }[]): () => void;
+  /**
    * 这些工具调用（一轮里的全部调用，子 Agent 的改动算在开它的那次调用里）改了的文件，路径是工作目录里的相对路径（正斜杠）。
    * 写文件的工具按它们执行前后的内容算；shell 命令改的按这一轮的工作区快照算（只在 git 仓库里有）。
    * snapshot：这一轮拍到了工作区快照，命令改的文件在 files 里；没有时命令改的不在里面

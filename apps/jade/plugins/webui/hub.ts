@@ -83,7 +83,8 @@ interface SessionState {
   panels: Map<string, string>;
   progress: Map<string, string>;
   jobs: Map<unknown, { line: string; done: boolean }>;
-  delta?: { kind: string; text: string };
+  /** 正在生成的回复，一段一段的（desktop/live.ts）：每段是合起来的一条 delta 通知 */
+  live: Record<string, unknown>[];
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -131,6 +132,15 @@ export interface OpenSession {
 
 const isRecord = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
 const note = (method: string, params: Json) => JSON.stringify({ jsonrpc: "2.0", method, params });
+
+/** 正式的对话项到了：去掉它顶替的那一段（和界面的 settleLive 一样，webui/src/store.ts） */
+function settle(live: Record<string, unknown>[], { kind, name }: Json): void {
+  if (kind === "turn") live.length = 0;
+  if (kind === "tool") for (let i = live.length - 1; i >= 0; i--) if (live[i]!.kind !== "tool") live.splice(i, 1);
+  let at = kind === "tool" ? live.findIndex((x) => x.name === name) : -1;
+  if (at === -1) at = live.findIndex((x) => x.kind === (kind === "assistant" ? "text" : kind));
+  if (at !== -1) live.splice(at, 1);
+}
 
 export class Hub {
   readonly #o: HubOptions;
@@ -638,7 +648,7 @@ export class Hub {
   #state(id: string): SessionState {
     let st = this.#sessions.get(id);
     if (!st) {
-      st = { id, open: false, closing: false, result: { session: id }, viewers: new Set(), busy: false, waiting: false, failed: false, status: new Map(), panels: new Map(), progress: new Map(), jobs: new Map() };
+      st = { id, open: false, closing: false, result: { session: id }, viewers: new Set(), busy: false, waiting: false, failed: false, status: new Map(), panels: new Map(), progress: new Map(), jobs: new Map(), live: [] };
       this.#sessions.set(id, st);
     }
     return st;
@@ -680,9 +690,14 @@ export class Hub {
         return;
       case "delta": {
         const st = this.#state(session);
-        if (p.kind === "reset") st.delta = undefined;
-        else if (st.delta?.kind === p.kind) st.delta!.text += String(p.text);
-        else st.delta = { kind: String(p.kind), text: String(p.text) };
+        if (p.kind === "reset") {
+          st.live = [];
+          return;
+        }
+        const had = st.live.find((x) => x.part === p.part && x.kind === p.kind);
+        if (!had) st.live.push({ ...p });
+        else if (p.kind === "tool") Object.assign(had, p);
+        else had.text = String(had.text) + String(p.text);
         return;
       }
       case "item/add":
@@ -694,7 +709,7 @@ export class Hub {
           st.failed = item.reason === "error";
           this.#o.onOpen?.();
         }
-        if (item.kind === "assistant" || item.kind === "thinking") st.delta = undefined;
+        if (method === "item/add") settle(st.live, item);
         if (item.kind === "tool" && item.state !== "running") st.progress.delete(String(item.toolUseId));
       }
     }
@@ -704,7 +719,7 @@ export class Hub {
   #catchUp(c: Client, st: SessionState): void {
     for (const line of [st.phase, st.command, st.attention, ...st.status.values(), ...st.panels.values(), ...st.progress.values()]) if (line) this.#send(c, line);
     for (const j of st.jobs.values()) this.#send(c, j.line);
-    if (st.delta) this.#send(c, note("delta", { session: st.id, ...st.delta }));
+    for (const x of st.live) this.#send(c, note("delta", { ...x, session: st.id }));
     for (const a of this.#asks.values()) if (a.session === st.id) this.#put(a, c);
   }
 

@@ -48,7 +48,7 @@ describe("jade/budget", () => {
 
 
   test("counts the model's replies since the last user input", () => {
-    const text = (role: "user" | "assistant", kind = "text") => ({ role, content: [kind === "text" ? { kind: "text", text: "x" } : { kind: "tool_result" }] });
+    const text = (role: "user" | "assistant", kind = "text") => ({ role, content: [kind === "text" ? { kind: "text", text: "x", origin: { by: role === "user" ? "user" : "model" } } : { kind: "tool_result" }] });
     const s = { messages: [text("assistant"), text("user"), text("assistant"), text("user", "tool_result"), text("assistant")] } as unknown as State;
     expect(stepsThisTurn(s)).toBe(2);
   });

@@ -54,6 +54,6 @@ export interface OpenAIResponsesOptions {
     fetch?: typeof fetch;
 }
 export declare function openaiResponsesProvider(opts: OpenAIResponsesOptions): Provider;
-/** 默认多久没收到任何数据就当作连接卡住 */
-export declare const DEFAULT_IDLE_TIMEOUT_MS = 90000;
+/** 默认多久没收到任何数据就当作连接卡住。有的模型思考时几分钟不发任何数据，太短会中断正常的回复 */
+export declare const DEFAULT_IDLE_TIMEOUT_MS = 300000;
 ```

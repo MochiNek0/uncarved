@@ -55,6 +55,7 @@ test("在完整的内核循环里跑通：流式文本、推理、工具调用�
       { type: "response.output_text.delta", delta: "let me " },
       { type: "response.output_text.delta", delta: "check" },
       itemDone(1, message("msg_1", "let me check")),
+      { type: "response.output_item.added", output_index: 2, item: { type: "function_call", name: "echo", arguments: "" } },
       { type: "response.function_call_arguments.delta", delta: '{"x"' },
       itemDone(2, call),
       completed({ input_tokens: 12, output_tokens: 3, input_tokens_details: { cached_tokens: 8 } }),
@@ -98,10 +99,10 @@ test("在完整的内核循环里跑通：流式文本、推理、工具调用�
     plugins: [{ id: "p", version: "1", kernel: "^0.2", tools: [echo] }, prompt],
   });
   const deltas: string[] = [];
-  rt.subscribe((n) => n.type === "delta" && n.delta.kind !== "reset" && deltas.push(`${n.delta.kind}:${n.delta.text}`));
+  rt.subscribe((n) => n.type === "delta" && n.delta.kind !== "reset" && deltas.push(`${n.delta.kind}:${n.delta.text}${n.delta.name ? `:${n.delta.index}:${n.delta.name}` : ""}`));
   await rt.send(userSays("hi"));
 
-  expect(deltas).toEqual(["thinking:think", "text:let me ", "text:check", 'tool_input:{"x"', "text:done"]);
+  expect(deltas).toEqual(["thinking:think", "text:let me ", "text:check", "tool_input::2:echo", 'tool_input:{"x"', "text:done"]);
   expect(seen).toEqual([{ x: 1 }]);
   const first = rt.state.messages[1]!.content;
   expect(first.map((b) => b.kind)).toEqual(["thinking", "text", "tool_use"]);
@@ -510,6 +511,15 @@ test("有的兼容服务端把思考放在 reasoning 的 content 里（summary �
     { signal: new AbortController().signal, onDelta },
   );
   expect(deltas).toEqual(["thinking:raw ", "thinking:thought"]);
+  // 是第几个 item 的：两个 item 的文字在回复里是分开的块，前端据此换行
+  const indexes: unknown[] = [];
+  const part = (output_index: number, delta: string) => ({ type: "response.output_text.delta", output_index, delta });
+  const two = fakeServer([[created, part(0, "one"), part(1, "two"), itemDone(0, message("m1", "one")), itemDone(1, message("m2", "two")), completed()]]);
+  await openaiResponsesProvider({ baseURL: "https://example.test/v1", model: "fake-1", apiKey: "k", fetch: two.fetchFn }).complete(
+    { system: [], messages: [], tools: [] },
+    { signal: new AbortController().signal, onDelta: (d) => indexes.push("index" in d && d.index) },
+  );
+  expect(indexes).toEqual([0, 1]);
   expect(res.content.map((b) => b.kind)).toEqual(["thinking", "text"]);
   expect(res.content[0]).toMatchObject({ kind: "thinking", text: "raw thought" });
 });
@@ -711,4 +721,101 @@ test("空白的系统提示词片段不发送", async () => {
   await provider.complete({ system: [seg(""), seg("\n")], tools: [], messages: [] }, { signal });
   expect(bodies[0]!.instructions).toBe("a\n\nb");
   expect(bodies[1]).not.toHaveProperty("instructions");
+});
+
+test("空闲超时：请求体很大时等响应头的时间按上传多给，去掉思考重发的那次也一样", async () => {
+  // 响应头 400 ms 才来，超过 80 ms 的时限；64 KB 的请求体可以多等约 1 秒
+  let n = 0;
+  const slow = ((_url: string, init: RequestInit) =>
+    new Promise<Response>((resolve, reject) => {
+      const first = ++n === 1;
+      init.signal!.addEventListener("abort", () => reject(init.signal!.reason));
+      setTimeout(() => resolve(first ? new Response("bad reasoning", { status: 400 }) : new Response(`data: ${JSON.stringify({ type: "response.completed", response: { model: "m", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }] } })}\n\n`, { headers: { "content-type": "text/event-stream" } })), 400);
+    })) as unknown as typeof fetch;
+  const provider = openaiResponsesProvider({ baseURL: "https://example.test/v1", apiKey: "k", model: "m", idleTimeoutMs: 80, replayReasoning: true, fetch: slow });
+  const origin = { by: "model" as const, provider: PROVIDER_ID, model: "m" };
+  const res = await provider.complete(
+    {
+      system: [],
+      tools: [],
+      messages: [
+        { role: "user", content: [{ kind: "text", text: "x".repeat(64_000), origin: { by: "user" }, trust: "trusted" }] },
+        { role: "assistant", content: [{ kind: "thinking", text: "hm", origin, trust: "trusted", ext: { [PROVIDER_ID]: { item: { type: "reasoning", id: "rs", summary: [{ type: "summary_text", text: "hm" }], encrypted_content: null } } } }, { kind: "tool_use", id: "c", name: "echo", input: {}, origin, trust: "trusted" }] },
+        { role: "user", content: [{ kind: "tool_result", toolUseId: "c", content: [], isError: false, origin: { by: "tool", name: "echo" }, trust: "untrusted" }] },
+      ],
+    },
+    { signal: new AbortController().signal },
+  );
+  expect(n).toBe(2);
+  expect(res.content).toMatchObject([{ kind: "text", text: "ok" }]);
+});
+
+test("空闲超时：大的请求体分块上传，还在传就不算超时；传完后服务端不回应照样按时限中断", async () => {
+  let uploaded = 0;
+  const run = async (answer: boolean, idleTimeoutMs = 250) => {
+    let seen: { length: string | null; streamed: boolean; text: string } | undefined;
+    // 和网络一样一块一块地取，一共约 600 ms，超过时限
+    const slow = (async (_url: unknown, init: RequestInit) => {
+      const streamed = init.body instanceof ReadableStream;
+      const parts: Uint8Array[] = [];
+      if (streamed)
+        for await (const part of init.body as unknown as AsyncIterable<Uint8Array>) {
+          parts.push(part);
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      uploaded = Date.now();
+      seen = { length: new Headers(init.headers).get("content-length"), streamed, text: streamed ? Buffer.concat(parts).toString() : String(init.body) };
+      if (answer) return new Response(`data: ${JSON.stringify({ type: "response.completed", response: { model: "m", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }] } })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+      return new Promise((_, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason)));
+    }) as unknown as typeof fetch;
+    const provider = openaiResponsesProvider({ baseURL: "https://example.test/v1", apiKey: "k", model: "m", idleTimeoutMs, fetch: slow });
+    const text = "图".repeat(600_000);
+    const res = await provider
+      .complete({ system: [], tools: [], messages: [{ role: "user", content: [{ kind: "text", text, origin: { by: "user" }, trust: "trusted" }] }] }, { signal: new AbortController().signal })
+      .catch((e) => e);
+    expect(seen!.text.includes(text)).toBe(true);
+    return { res, seen: seen! };
+  };
+  const done = await run(true);
+  expect(done.res).toMatchObject({ provider: PROVIDER_ID, stopReason: "end" });
+  expect(done.seen).toMatchObject({ streamed: true, length: String(Buffer.byteLength(done.seen.text)) });
+
+  const stuck = await run(false);
+  expect(stuck.res).toMatchObject({ retryable: true, message: expect.stringContaining("no data from the server") });
+  expect(Date.now() - uploaded).toBeLessThan(2000);
+
+  // 不限时：原样发
+  expect((await run(true, 0)).seen).toMatchObject({ streamed: false, length: null });
+});
+
+test("大的请求体遇到 307、308 时重发到新地址；换了网站就不带密钥；别的重定向报出状态码", async () => {
+  const seen: { url: string; headers: Headers; bytes: number }[] = [];
+  let first = 307;
+  const fetchFn = (async (url: unknown, init: RequestInit) => {
+    let bytes = 0;
+    for await (const part of init.body as unknown as AsyncIterable<Uint8Array>) bytes += part.length;
+    seen.push({ url: String(url), headers: new Headers(init.headers), bytes });
+    if (seen.length === 1) return new Response(null, { status: first, headers: { location: "/moved" } });
+    if (seen.length === 2) return new Response(null, { status: 308, headers: { location: "https://other.test/v1" } });
+    return new Response(`data: ${JSON.stringify({ type: "response.completed", response: { model: "m", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }] } })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+  }) as unknown as typeof fetch;
+  const run = () =>
+    openaiResponsesProvider({ baseURL: "https://example.test/v1", apiKey: "secret", model: "m", headers: { "x-team": "secret" }, fetch: fetchFn })
+      .complete(
+        { system: [], tools: [], messages: [{ role: "user", content: [{ kind: "text", text: "x".repeat(2_000_000), origin: { by: "user" }, trust: "trusted" }] }] },
+        { signal: new AbortController().signal },
+      )
+      .catch((e) => e);
+  expect(await run()).toMatchObject({ stopReason: "end" });
+  expect(seen.slice(1).map((s) => s.url)).toEqual(["https://example.test/moved", "https://other.test/v1"]);
+  expect(new Set(seen.map((s) => s.bytes)).size).toBe(1);
+  expect(seen[0]!.bytes).toBeGreaterThan(2_000_000);
+  const secrets = seen.map((s) => [...s.headers].filter(([, v]) => v.includes("secret")).length);
+  expect(secrets).toEqual([2, 2, 0]);
+  expect(seen[2]!.headers.get("content-type")).toBe("application/json");
+
+  seen.length = 0;
+  first = 302;
+  expect(await run()).toMatchObject({ status: 302, retryable: false });
+  expect(seen.length).toBe(1);
 });

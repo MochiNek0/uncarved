@@ -7,12 +7,13 @@
 import { createPathRanker, mentionAt, mentionDir, mentionText } from "../mentions.ts";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import type { App, Attachment } from "../app.ts";
-import { type Draft, drafts, giveBack, type Taker, takers } from "../drafts.ts";
+import { composing, type Draft, drafts, giveBack, type Taker, takers } from "../drafts.ts";
 import { hostText } from "../host-text.ts";
 import { locale, messages } from "../i18n.ts";
 import { sendableImage } from "../images.ts";
 import { savedDraft, saveDraft } from "../resume.ts";
-import { sizeText, startUpload, withFiles, type SendFile, type Upload } from "../uploads.ts";
+import { recall, sentTexts } from "../recall.ts";
+import { sizeText, splitFiles, startUpload, withFiles, type SendFile, type Upload } from "../uploads.ts";
 import { touch } from "../prefs.ts";
 import { resolveText, slots } from "../slots.ts";
 import type { SessionState } from "../store.ts";
@@ -131,7 +132,11 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   /** 草稿记在哪：会话，没开会话时是工作区 */
   const draftKey = () => (props.s ? props.s.id : `ws:${ws() ?? ""}`);
 
+  /** 正在翻的那条；list 是开始翻的时候的，翻到一半来了新消息不错位。输入框的内容一变（set）就不算在翻了 */
+  let browsing: { key: string; list: string[]; at: number; text: string } | undefined;
+
   const set = (value: string, caret = value.length) => {
+    browsing = undefined;
     setText(value);
     setCursor(caret);
     setHidden(false);
@@ -146,6 +151,15 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   };
   /** 换成 key 的草稿（没有就是空的） */
   const load = (key: string) => {
+    const from = props.s?.draftFrom;
+    if (from !== undefined) {
+      // 点了新会话、等 jade 的时候在空白页上写的
+      const d = drafts.get(from);
+      drafts.delete(from);
+      saveDraft(from, "");
+      props.app.tookDraft(key);
+      if (d) drafts.set(key, d);
+    }
     const was = props.s?.was;
     const d = drafts.get(key) ?? (was === undefined ? undefined : drafts.get(was));
     if (was !== undefined) {
@@ -219,6 +233,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   // 输入框换了位置（空会话的中间 → 下面）、整个卸掉时：草稿留着
   onCleanup(() => {
     takers.delete(take);
+    composing(false);
     if (currentKey !== undefined) save(currentKey);
     currentKey = undefined;
   });
@@ -391,6 +406,27 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   /** 插件给的建议（jade/suggest 的 draft/hint）：输入框空着、没在跑时显示，Tab 或 → 接受（和终端里一样） */
   const hinting = () => !!props.s?.hint && !props.s.busy && text() === "" && !images().length && !files().length;
 
+  /** ↑ ↓ 翻发过的消息：输入框空着，或者翻出来的还没改、光标在两头时。别的时候是平常的移动光标 */
+  const browse = (up: boolean): boolean => {
+    const s = props.s;
+    if (!s) return false;
+    const now = browsing?.key === s.id && browsing.text === text() ? browsing : undefined;
+    const caret = area.selectionStart;
+    if (caret !== area.selectionEnd || (now ? caret !== 0 && caret !== text().length : text() !== "")) return false;
+    // 几行的，光标走到了最前面：↓ 照常往下走
+    if (!up && text().includes("\n") && caret !== text().length) return false;
+    const list = now?.list ?? sentTexts(s.items.flatMap((i) => (i.kind === "user" ? [splitFiles(i.text).text] : [])));
+    const next = recall(list, now?.at, up);
+    // 没有更早的了：几行的让光标照常往上走，好改前面的行
+    if (!next) return !!now && !text().includes("\n");
+    set(next.text);
+    browsing = next.at === undefined ? undefined : { key: s.id, list, at: next.at, text: next.text };
+    // 翻出来的命令不弹出列表，那样 ↑ ↓ 就成了选命令
+    setHidden(true);
+    queueMicrotask(() => area.setSelectionRange(cursor(), cursor()));
+    return true;
+  };
+
   const onKey = (e: KeyboardEvent) => {
     // 229：Safari 里选字的那一下回车，isComposing 已经是 false
     if (e.isComposing || e.keyCode === 229) return;
@@ -416,6 +452,10 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
         setHidden(true);
         return;
       }
+    }
+    if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && browse(e.key === "ArrowUp")) {
+      e.preventDefault();
+      return;
     }
     // 屏幕上的键盘没有 Shift+Enter：回车换行，发送用按钮
     if (e.key === "Enter" && !e.shiftKey && !touch()) {
@@ -524,7 +564,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
             </button>
           </Show>
         </Show>
-        <textarea ref={area} rows={3} value={text()} placeholder={placeholder()} onInput={(e) => (set(e.currentTarget.value, e.currentTarget.selectionStart ?? 0), track(e))} onKeyDown={onKey} onKeyUp={track} onClick={track} onPaste={onPaste} />
+        <textarea ref={area} rows={3} value={text()} placeholder={placeholder()} onInput={(e) => (set(e.currentTarget.value, e.currentTarget.selectionStart ?? 0), track(e))} onKeyDown={onKey} onKeyUp={track} onCompositionStart={() => composing(true)} onCompositionEnd={() => composing(false)} onClick={track} onPaste={onPaste} />
         <ComposerSlots app={props.app} align="above" />
         <div class="input-actions">
           <Show when={props.files}>
@@ -540,8 +580,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
               <I.stop size={13} />
             </button>
           </Show>
-          {/* 触屏上在运行、又没写东西时只有停止：发送反正按不了，不并排放两个圆 */}
-          <Show when={!(touch() && props.s?.busy && empty())}>
+          {/* 在运行、又没写东西时只有停止，占着发送的位置：发送反正按不了；一轮开始、结束时左边的模型、麦克风不挪 */}
+          <Show when={!(props.s?.busy && empty())}>
             <button class="round send" disabled={empty() || !allSent()} onClick={send} title={props.s?.busy ? m().sendBusy : m().send}>
               <I.send />
             </button>

@@ -477,6 +477,25 @@ test("providerFromEnv sends the given User-Agent to every built-in service, repl
   }
 });
 
+test("JADE_IDLE_TIMEOUT reaches every built-in service", async () => {
+  // 收下请求，一直不回
+  const server = Bun.serve({ port: 0, idleTimeout: 0, fetch: () => new Promise<Response>(() => {}) });
+  try {
+    const base = `http://localhost:${server.port}`;
+    const req = { system: [], messages: [{ role: "user", content: [{ kind: "text", text: "hi", origin: { by: "user" }, trust: "trusted" }] }], tools: [] } as never;
+    for (const env of [
+      { ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: base, ANTHROPIC_MODEL: "m" },
+      { OPENAI_COMPAT_BASE_URL: base, OPENAI_COMPAT_MODEL: "m", OPENAI_COMPAT_API_KEY: "x" },
+      { JADE_PROVIDER: "openai", OPENAI_API_KEY: "x", OPENAI_BASE_URL: base },
+    ]) {
+      const p = await providerFromEnv({ ...env, JADE_IDLE_TIMEOUT: "0.3" });
+      await expect(p.complete(req, { signal: AbortSignal.timeout(5000), onDelta: () => {} })).rejects.toThrow("no data from the server");
+    }
+  } finally {
+    server.stop(true);
+  }
+});
+
 test("every request of a session, retries included, carries its X-Session-Id to every built-in service", async () => {
   const seen: Record<string, Array<string | null>> = {};
   const server = Bun.serve({

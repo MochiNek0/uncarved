@@ -31,6 +31,7 @@ import { type Host, Shell, type Updates } from "./ui/Shell.tsx";
 import type { RemoteHost } from "./ui/Remote.tsx";
 import { WindowControls } from "./ui/Window.tsx";
 import { termEnds } from "./term-end.ts";
+import { entryOf } from "./fresh.ts";
 import { checkForUpdate, checkedAt } from "./updates.ts";
 import { lockWheelAxis } from "./wheel.ts";
 import "./styles.css";
@@ -325,11 +326,15 @@ const m = messages(
 
 /** 启动画面最多等这么久：jade 起得慢、起不来时窗口照样能用。要大于下面启动时的请求（STARTUP_API_MS）加上插件加载（每个最多 10 s，模块并行取） */
 const SPLASH_MS = 20_000;
+/** 启动画面淡入淡出（web.html 的 transition）用多久，稍留一点余地 */
+const SPLASH_FADE_MS = 260;
 /** 启动时问 jade --web 的几项（info、folders、plugins）各自最多等这么久，一起问 */
 const STARTUP_API_MS = 5_000;
 /** 设置改了以后攒这么久再交给 jade（和壳） */
 const PREFS_SAVE_MS = 400;
 let splashGone = false;
+/** 启动画面的一份：重启时再放出来（coverForRestart） */
+const splashCopy = document.getElementById("splash")?.cloneNode(true) as HTMLElement | undefined;
 const hideSplash = () => {
   if (splashGone) return;
   splashGone = true;
@@ -339,6 +344,32 @@ const hideSplash = () => {
   setTimeout(() => el.remove(), 300);
 };
 setTimeout(hideSplash, SPLASH_MS);
+/**
+ * 桌面版要停掉 jade（重启、装更新）：先盖上启动画面再停。壳停完 jade 才换到启动页，不盖的话中间露出"jade 断开了"，
+ * 盖上后和启动页、下一页的启动画面是同一个样子，一直接着。没停成时揭开
+ */
+let covering: Promise<void> | undefined;
+/** 已经在停了（按住回车会连着触发）：等同一次 */
+const coverForRestart = (stop: () => Promise<void>) => (covering ??= coverAndStop(stop).finally(() => (covering = undefined)));
+const coverAndStop = async (stop: () => Promise<void>) => {
+  const el = splashCopy?.cloneNode(true) as HTMLElement | undefined;
+  if (el) {
+    document.getElementById("splash")?.remove();
+    el.classList.add("gone");
+    document.body.append(el);
+    // 先按透明的排一次版，下面才有淡入；完全盖住了再停
+    void el.offsetWidth;
+    el.classList.remove("gone");
+    await new Promise((r) => setTimeout(r, SPLASH_FADE_MS));
+  }
+  try {
+    await stop();
+  } catch (e) {
+    el?.classList.add("gone");
+    setTimeout(() => el?.remove(), 300);
+    throw e;
+  }
+};
 
 const pairCode = takePairCode();
 let infoError: string | undefined;
@@ -491,7 +522,7 @@ const app = createApp(wsSpawn, {
           // 系统合成下一帧之后才真的不出现在截图里
           if (hide && prefs.hideFromCapture()) await new Promise((r) => setTimeout(r, CONCEAL_SETTLE_MS));
         },
-        restartJade: () => invoke<void>("web_restart"),
+        restartJade: () => coverForRestart(() => invoke<void>("web_restart")),
       }
     : {}),
   ...(holdable ? { onHoldKey, screenNote } : {}),
@@ -541,7 +572,7 @@ const updates: Updates | undefined = shellVersion
         progress.onmessage = (p) => onProgress?.(p.total ? Math.min(1, p.downloaded / p.total) : undefined);
         return invoke<void>("update_download", { version: v, onProgress: progress });
       },
-      install: () => invoke<void>("update_install"),
+      install: () => coverForRestart(() => invoke<void>("update_install")),
     }
   : undefined;
 
@@ -562,8 +593,21 @@ const remote: RemoteHost = {
 const [picking, setPicking] = createSignal<{ done: (path?: string) => void }>();
 const beside = () => folders.at(-1)?.replace(/[\\/]+$/, "").match(/^(.*[\\/])[^\\/]+$/)?.[1];
 
+/** 这个页面的入口脚本；开发服务器的页面没有（不查） */
+const ownEntry = entryOf([...document.scripts].map((s) => s.outerHTML).join(""));
+/** 窗口是旧的：首页换了入口；桌面版重启时连 jade --web 一起换，所以它的版本变了也算（浏览器里重新加载换不掉它） */
+const stale = async () => {
+  const page = await fetch("/", { cache: "no-store" });
+  const entry = page.ok ? entryOf(await page.text()) : undefined;
+  if (entry !== undefined && entry !== ownEntry) return true;
+  if (!inShell) return false;
+  const i = await api<{ version: string | null; installed?: string | null }>("info", {}, STARTUP_API_MS);
+  return !!i.installed && !!i.version && i.installed !== i.version;
+};
+
 const host: Host = inShell
   ? {
+      ...(ownEntry ? { stale } : {}),
       ...(updates ? { updates } : {}),
       openUrl: (url) => invoke<void>("open_url", { url }),
       openLink: (url) => invoke<void>("open_link", { url }),
@@ -578,6 +622,7 @@ const host: Host = inShell
       canConceal: true,
     }
   : {
+      ...(ownEntry ? { stale } : {}),
       pickFolder: () => new Promise((done) => setPicking({ done })),
       ...(isRemote ? {} : { openFile: (cwd: string, path: string) => api<void>("openFile", { cwd, path }), remote }),
       panel,

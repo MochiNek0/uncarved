@@ -4,6 +4,7 @@
 // - 缩小：最长边超过 MAX_SIDE 的 PNG、JPEG 缩到 MAX_SIDE，编码成 JPEG。服务端本来也会把大图缩到这么大再看，
 //   原图只是多传字节：一张 1636×960 的 PNG 帧近 3 MB，缩完约 200 KB。不用缩的大图（超过 SMALL）转成 JPEG 能省下
 //   四分之一以上时也转。GIF、WebP 解不了，原样发。日志里存的仍是原图
+// - 切开：很长的竖图（整页截图、聊天长图）按最长边缩小后窄得看不清字（1080×8000 只剩 212 宽），从上到下切成几张发
 // - 总量：缩完后从最新的往前算，base64 加起来超过 MAX_MEDIA_CHARS 或图片超过 MAX_IMAGES 张时，更早的换成一行说明。
 //   服务端对请求体有字节上限（Claude 是 32 MB，有的转发服务更小），超过就是 HTTP 413，历史不变的话之后每次都失败
 
@@ -21,6 +22,12 @@ const SMALL = 200_000;
 /** 超过这么多像素的图片不解：免得卡住事件循环、占满内存 */
 const MAX_DECODE_PIXELS = 40_000_000;
 const JPEG_QUALITY = 85;
+/** 高是宽的这么多倍以上、又高过 MAX_SIDE 的图切开发。手机截图（约 2.2 倍）不切 */
+const TALL = 2.5;
+/** 一张图最多切成几张：每张约 1.6k token，再长的就连宽一起缩小 */
+export const MAX_PIECES = 6;
+/** 相邻两张重叠的像素：切在一行字中间时，这行在另一张里是完整的 */
+const OVERLAP = 48;
 
 interface Bitmap {
   width: number;
@@ -48,19 +55,19 @@ const isBase64 = (s: unknown): s is Base64Source =>
   typeof s === "object" && s !== null && (s as Base64Source).type === "base64" && typeof (s as Base64Source).data === "string" && typeof (s as Base64Source).media_type === "string";
 
 /** 缩小过的结果：按 source 对象（投影多半沿用同一个对象），对象不同时按内容的哈希 */
-const bySource = new WeakMap<object, Base64Source>();
-const byHash = new Map<string, Base64Source>();
+const bySource = new WeakMap<object, Base64Source[]>();
+const byHash = new Map<string, Base64Source[]>();
 const MAX_CACHED = 256;
 
-/** 一张图片发出去的样子；不用改时是原来的 source。没缓存时先让出事件循环：解一张大图要一两百毫秒，连着解十几张界面会卡住 */
-export async function fitImage(source: Base64Source, codec: Codec): Promise<Base64Source> {
+/** 一张图片发出去的样子：不用改时是原来的 source，很长的竖图是从上到下的几张。没缓存时先让出事件循环：解一张大图要一两百毫秒，连着解十几张界面会卡住 */
+export async function fitImage(source: Base64Source, codec: Codec): Promise<Base64Source[]> {
   const known = bySource.get(source);
   if (known) return known;
   const key = createHash("sha1").update(source.data).digest("hex");
   let out = byHash.get(key);
   if (!out) {
     await new Promise((resolve) => setImmediate(resolve));
-    out = shrink(source, codec);
+    out = await shrink(source, codec);
     byHash.set(key, out);
     while (byHash.size > MAX_CACHED) byHash.delete(byHash.keys().next().value!);
   }
@@ -68,26 +75,57 @@ export async function fitImage(source: Base64Source, codec: Codec): Promise<Base
   return out;
 }
 
-function shrink(source: Base64Source, codec: Codec): Base64Source {
+async function shrink(source: Base64Source, codec: Codec): Promise<Base64Source[]> {
   const type = source.media_type;
-  if (type !== "image/png" && type !== "image/jpeg") return source;
+  if (type !== "image/png" && type !== "image/jpeg") return [source];
   try {
     const buf = Buffer.from(source.data, "base64");
     const size = type === "image/png" ? pngSize(buf) : undefined;
-    if (size && size.width * size.height > MAX_DECODE_PIXELS) return source;
+    if (size && size.width * size.height > MAX_DECODE_PIXELS) return [source];
     const img = type === "image/png" ? codec.PNG.sync.read(buf) : codec.jpeg.decode(buf, { useTArray: true, formatAsRGBA: true, maxResolutionInMP: MAX_DECODE_PIXELS / 1e6 });
+    const orientation = type === "image/jpeg" ? jpegOrientation(buf) : 1;
+    const encode = (b: Bitmap): Base64Source => ({
+      ...source,
+      media_type: "image/jpeg",
+      data: Buffer.from(codec.jpeg.encode({ ...b, data: onWhite(b.data) }, JPEG_QUALITY).data).toString("base64"),
+    });
+    // 转正以后的宽高（5 到 8 是横竖对调的）
+    const [w, h] = orientation >= 5 ? [img.height, img.width] : [img.width, img.height];
+    if (h > MAX_SIDE && h >= w * TALL) {
+      const pieces: Base64Source[] = [];
+      for (const piece of slices(orient(img, orientation))) {
+        // 每张编码要一两百毫秒：中间让出事件循环，界面不卡
+        await new Promise((resolve) => setImmediate(resolve));
+        pieces.push(encode(piece));
+      }
+      return pieces;
+    }
     const scale = Math.min(1, MAX_SIDE / Math.max(img.width, img.height));
-    if (scale === 1 && source.data.length <= SMALL) return source;
+    if (scale === 1 && source.data.length <= SMALL) return [source];
     const sized = scale === 1 ? img : resample(img, Math.max(1, Math.round(img.width * scale)), Math.max(1, Math.round(img.height * scale)));
     // jpeg-js 不管 EXIF 的方向，重新编码的 JPEG 也不带 EXIF：先把像素转正，不然竖拍的照片发出去是横的
-    const fitted = type === "image/jpeg" ? orient(sized, jpegOrientation(buf)) : sized;
-    const jpeg = Buffer.from(codec.jpeg.encode({ ...fitted, data: onWhite(fitted.data) }, JPEG_QUALITY).data).toString("base64");
+    const out = encode(orient(sized, orientation));
     // 尺寸没变时，省得不多就不换：换了格式，缓存的前缀也跟着变
-    if (scale === 1 && jpeg.length > source.data.length * 0.75) return source;
-    return { ...source, media_type: "image/jpeg", data: jpeg };
+    if (scale === 1 && out.data.length > source.data.length * 0.75) return [source];
+    return [out];
   } catch {
-    return source;
+    return [source];
   }
+}
+
+/** 把一张很长的竖图从上到下切成最多 MAX_PIECES 张，每张不超过 MAX_SIDE 高，相邻的重叠 OVERLAP */
+function slices(img: Bitmap): Bitmap[] {
+  const longest = MAX_PIECES * (MAX_SIDE - OVERLAP) + OVERLAP;
+  const scale = Math.min(1, MAX_SIDE / img.width, longest / img.height);
+  const whole = scale === 1 ? img : resample(img, Math.max(1, Math.round(img.width * scale)), Math.min(longest, Math.round(img.height * scale)));
+  const n = Math.ceil((whole.height - OVERLAP) / (MAX_SIDE - OVERLAP));
+  const step = Math.ceil((whole.height - OVERLAP) / n);
+  const row = whole.width * 4;
+  return Array.from({ length: n }, (_, i) => {
+    const top = i * step;
+    const bottom = Math.min(whole.height, top + step + OVERLAP);
+    return { width: whole.width, height: bottom - top, data: whole.data.subarray(top * row, bottom * row) };
+  });
 }
 
 /** JPEG 里 EXIF 的 Orientation（1 到 8，1 是正的）；没有、读不懂时是 1 */
@@ -231,7 +269,9 @@ export async function fitRequest(request: ModelRequest, codec: Codec, opts: FitO
   const maxChars = opts.maxChars ?? MAX_MEDIA_CHARS;
   const maxImages = opts.maxImages ?? MAX_IMAGES;
   const fitted: Message[] = [];
-  for (const m of request.messages) fitted.push(hasMedia(m.content) ? { ...m, content: await fitBlocks(m.content, codec, opts.video ?? false) } : m);
+  /** 切开的长图：前面那句说明 → 切成的几张 */
+  const cut = new Map<Block, Block[]>();
+  for (const m of request.messages) fitted.push(hasMedia(m.content) ? { ...m, content: await fitBlocks(m.content, codec, opts.video ?? false, cut) } : m);
   // 从最新的往前数，超出的标记下来
   const dropped = new Set<Block>();
   let chars = 0;
@@ -251,28 +291,43 @@ export async function fitRequest(request: ModelRequest, codec: Codec, opts: FitO
     }
   };
   for (let i = fitted.length - 1; i >= 0; i--) visit(fitted[i]!.content);
-  const messages: Message[] =
-    dropped.size === 0 ? fitted : fitted.map((m) => (hasMedia(m.content) ? { ...m, content: m.content.map((b) => omit(b, dropped, maxChars, maxImages)) } : m));
+  // 切开的长图放不下其中一张时整张都不发，说明换成一句：只剩几张的话，前面那句说的张数就不对了
+  const gone = new Set<Block>();
+  for (const [note, pieces] of cut) {
+    if (!pieces.some((p) => dropped.has(p))) continue;
+    for (const p of pieces) gone.add(p);
+    dropped.add(note);
+  }
+  const omitIn = (blocks: Block[]): Block[] => blocks.filter((b) => !gone.has(b)).map((b) => omit(b, dropped, maxChars, maxImages, omitIn));
+  const messages: Message[] = dropped.size === 0 ? fitted : fitted.map((m) => (hasMedia(m.content) ? { ...m, content: omitIn(m.content) } : m));
   return { ...request, messages };
 }
 
-async function fitBlocks(blocks: Block[], codec: Codec, video: boolean): Promise<Block[]> {
+async function fitBlocks(blocks: Block[], codec: Codec, video: boolean, cut: Map<Block, Block[]>): Promise<Block[]> {
   const out: Block[] = [];
   for (const b of blocks) {
     if (b.kind === "image" && isBase64(b.source)) {
-      const source = await fitImage(b.source, codec);
-      out.push(source === b.source ? b : { ...b, source });
+      const sources = await fitImage(b.source, codec);
+      const images = sources.map((source): Block => (source === b.source ? b : { ...b, source }));
+      if (sources.length > 1) {
+        const text = `[the next ${sources.length} images are one tall image cut into pieces, from top to bottom; each piece repeats a little of the one before]`;
+        const note: Block = { kind: "text", text, origin: { by: "runtime" }, trust: "trusted" };
+        out.push(note);
+        cut.set(note, images);
+      }
+      out.push(...images);
     } else if (b.kind === "video" && !video) out.push({ kind: "text", text: NO_VIDEO, origin: { by: "runtime" }, trust: "trusted" });
-    else if (b.kind === "tool_result" && hasMedia(b.content)) out.push({ ...b, content: await fitBlocks(b.content, codec, video) });
+    else if (b.kind === "tool_result" && hasMedia(b.content)) out.push({ ...b, content: await fitBlocks(b.content, codec, video, cut) });
     else out.push(b);
   }
   return out;
 }
 
-function omit(b: Block, dropped: Set<Block>, maxChars: number, maxImages: number): Block {
+function omit(b: Block, dropped: Set<Block>, maxChars: number, maxImages: number, omitIn: (blocks: Block[]) => Block[]): Block {
   if (dropped.has(b)) {
-    const what = b.kind === "image" ? "image" : b.kind === "video" ? "video" : "document";
-    const limit = `${Math.round(maxChars / 1e6)} MB${b.kind === "image" ? ` or ${maxImages} images` : ""}`;
+    // text：切开的长图前面的说明，代表整张图
+    const what = b.kind === "image" || b.kind === "text" ? "image" : b.kind === "video" ? "video" : "document";
+    const limit = `${Math.round(maxChars / 1e6)} MB${what === "image" ? ` or ${maxImages} images` : ""}`;
     return {
       kind: "text",
       text: `[${what} omitted from this request: together with the newer ones it would go over ${limit}; read it again if it is still needed]`,
@@ -280,6 +335,6 @@ function omit(b: Block, dropped: Set<Block>, maxChars: number, maxImages: number
       trust: "trusted",
     };
   }
-  if (b.kind === "tool_result" && hasMedia(b.content)) return { ...b, content: b.content.map((c) => omit(c, dropped, maxChars, maxImages)) };
+  if (b.kind === "tool_result" && hasMedia(b.content)) return { ...b, content: omitIn(b.content) };
   return b;
 }

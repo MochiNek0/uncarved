@@ -42,7 +42,7 @@ function section(text: string, tag: string): string {
  */
 function terminalCard(input: unknown, text: string): CardBlock[] | undefined {
   const code = /^Exit code (-?\d+)/.exec(text);
-  if (!code && !text.startsWith("Timed out")) return undefined;
+  if (!code && !text.startsWith("Timed out") && !text.startsWith("Still running after")) return undefined;
   const output = [section(text, "stdout"), section(text, "stderr")].filter(Boolean).join("\n");
   return [{ type: "terminal", command: command(input), output, ...(code ? { exitCode: Number(code[1]) } : {}) }];
 }

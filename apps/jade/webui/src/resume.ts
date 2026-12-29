@@ -30,6 +30,14 @@ export const savedPlace = (): Place | undefined => {
   return typeof p?.ws === "string" && typeof p.session === "string" ? p : undefined;
 };
 
+const UNREAD = "jade.unread";
+/** 跑完了还没看的会话 */
+export const saveUnread = (ids: readonly string[]): void => put(UNREAD, ids.length ? ids : undefined);
+export const savedUnread = (): string[] => {
+  const ids = get<unknown>(UNREAD);
+  return Array.isArray(ids) ? ids.filter((x) => typeof x === "string") : [];
+};
+
 /** 打字时每个键都来一次：先记在内存里，停这么久再写 */
 const SAVE_MS = 300;
 let drafts: Record<string, string> | undefined;

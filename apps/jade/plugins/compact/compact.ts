@@ -37,8 +37,15 @@ export interface CompactState {
 export interface CompactorOptions {
   /** 调用模型做总结 */
   complete(request: ModelRequest, options: { signal: AbortSignal }): Promise<ModelResponse>;
+  /**
+   * 历史对现在的模型太长、要总结时，换模型之前的那个（窗口更大）：由它总结，它放得下整段历史，提示缓存也还在。
+   * 没换过、没有更大的时 undefined；它失败时还是由现在的模型总结
+   */
+  earlier?(): Promise<{ model: string; complete: CompactorOptions["complete"] } | undefined>;
   /** 投影超过这个 token 数就压缩；每次投影前取值（换模型后窗口会变） */
   threshold(): number;
+  /** 现在的模型的上下文窗口；单独的总结请求按它截短，不知道时先发全部，被拒绝了再缩 */
+  window?(): number | undefined;
   /** 压缩后保留最近大约这么多 token 的原始消息，默认阈值的 30% */
   keepTokens?: number;
   /** 投影超过这个 token 数（还没到 threshold）就提前清理旧的工具输出；不给或 0 时不提前清理 */
@@ -85,6 +92,13 @@ export const SUMMARY_PREFIX = "Summary of the earlier part of this conversation 
 /** 比这长的工具输出才清理 */
 const TRIM_MIN_CHARS = 2000;
 export const TRIMMED = "[This tool output was cleared to save context. Run the tool again if you need it.]";
+/** 单独的总结请求里，对话记录最多占窗口的这么多：token 数是估的，回复也要占地方 */
+const TRANSCRIPT_SHARE = 0.6;
+/** 对话记录不缩到比这更短（token）：再短就总结不出什么了 */
+const MIN_TRANSCRIPT = 1000;
+/** 服务说太长时最多缩几次 */
+const MAX_SHRINKS = 4;
+const tooLong = (e: unknown) => isContextOverflow(e instanceof Error ? e.message : String(e));
 /** 清理后要降到阈值的这个比例以下才算够，否则直接总结，免得很快又要压缩 */
 const TRIM_TARGET = 0.6;
 /** 提前清理时保留最近大约 trimAt 这个比例的原始消息 */
@@ -147,8 +161,12 @@ export function estimateTokens(messages: Message[]): number {
     }
     return value;
   });
+  return textTokens(text) + media;
+}
+
+function textTokens(text: string): number {
   const wide = text.match(WIDE)?.length ?? 0;
-  return Math.ceil((text.length - wide) / 4 + wide) + media;
+  return Math.ceil((text.length - wide) / 4 + wide);
 }
 
 /**
@@ -302,6 +320,7 @@ export function compactor(opts: CompactorOptions): Compactor {
 
     const said = (r: ModelResponse) => r.content.flatMap((b) => (b.kind === "text" ? [b.text] : [])).join("\n").trim();
     const usages: (Usage | undefined)[] = [];
+    let byModel: Record<string, Usage> | undefined;
     let summary = "";
     if (lastSent && !overflow) {
       const ask = (text: string): Block => ({ kind: "text", text, origin: { by: "plugin", id }, trust: "trusted" });
@@ -313,38 +332,70 @@ export function compactor(opts: CompactorOptions): Compactor {
       // 要求追加在最后一条 user 消息里（往后追加块不影响前面的缓存），最后一条不是 user 时另起一条
       const last = current.at(-1);
       const asking: Message[] = last?.role === "user" ? [...current.slice(0, -1), { ...last, content: [...last.content, ...blocks] }] : [...current, { role: "user", content: blocks }];
-      const res = await opts.complete({ ...lastSent, messages: asking }, { signal: ctx.signal });
-      usages.push(res.usage);
-      summary = said(res);
+      const request = { ...lastSent, messages: asking };
+      const earlier = tokens > threshold ? await opts.earlier?.().catch(() => undefined) : undefined;
+      if (earlier) {
+        try {
+          const res = await earlier.complete(request, { signal: ctx.signal });
+          usages.push(res.usage);
+          if (res.usage) byModel = { [earlier.model]: res.usage };
+          summary = said(res);
+        } catch (e) {
+          // 那个服务连不上、密钥删了：由现在的模型总结
+          if (ctx.signal.aborted) throw e;
+        }
+      }
+      // 没有更大的才由现在的模型接着原样的历史总结。有更大的说明历史已经超过现在的窗口，它没总结成时原样发多半也放不下，
+      // 刚换过来也没有缓存可省：直接用下面单独的请求
+      if (!summary && !earlier) {
+        try {
+          const res = await opts.complete(request, { signal: ctx.signal });
+          usages.push(res.usage);
+          summary = said(res);
+        } catch (e) {
+          // 整段历史放不下：改用下面单独的请求，它能缩短
+          if (ctx.signal.aborted || !tooLong(e)) throw e;
+        }
+      }
     }
-    if (!summary) {
-      const res = await opts.complete(
-        {
-          system: [{ text: SUMMARY_SYSTEM, stability: "stable", origin: { by: "plugin", id }, trust: "trusted" }],
-          messages: [
-            {
-              role: "user",
-              content: [
-                {
-                  kind: "text",
-                  text:
-                    (prev?.summary ? `<previous-summary>\n${prev.summary}\n</previous-summary>\n\n` : "") +
-                    `<transcript>\n${transcript(messages.slice(from, cut))}\n</transcript>\n\nWrite the summary now.`,
-                  origin: { by: "plugin", id },
-                  trust: "untrusted",
-                },
-                ...(asked ? [{ kind: "text" as const, text: `The user asked that the summary pay particular attention to: ${asked}`, origin: { by: "plugin" as const, id }, trust: "trusted" as const }] : []),
-              ],
-            },
-          ],
-          tools: [],
-        },
-        { signal: ctx.signal },
-      );
-      usages.push(res.usage);
-      summary = said(res);
+    const window = opts.window?.();
+    /** 对话记录最多这么多 token：给总结的要求、以前的摘要和回复留出地方 */
+    let room = window ? Math.max(MIN_TRANSCRIPT, Math.floor(window * TRANSCRIPT_SHARE) - textTokens(prev?.summary ?? "")) : Infinity;
+    for (let tries = 0; !summary; tries++) {
+      const record = transcript(messages.slice(from, cut), room);
+      const ask: ModelRequest = {
+        system: [{ text: SUMMARY_SYSTEM, stability: "stable", origin: { by: "plugin", id }, trust: "trusted" }],
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                kind: "text",
+                text:
+                  (prev?.summary ? `<previous-summary>\n${prev.summary}\n</previous-summary>\n\n` : "") +
+                  `<transcript>\n${record}\n</transcript>\n\nWrite the summary now.`,
+                origin: { by: "plugin", id },
+                trust: "untrusted",
+              },
+              ...(asked ? [{ kind: "text" as const, text: `The user asked that the summary pay particular attention to: ${asked}`, origin: { by: "plugin" as const, id }, trust: "trusted" as const }] : []),
+            ],
+          },
+        ],
+        tools: [],
+      };
+      try {
+        const res = await opts.complete(ask, { signal: ctx.signal });
+        usages.push(res.usage);
+        summary = said(res);
+      } catch (e) {
+        // 还是太长（窗口猜大了、估算偏小）：减半再试
+        const next = Math.floor(Math.min(room, textTokens(record)) / 2);
+        if (ctx.signal.aborted || !tooLong(e) || tries >= MAX_SHRINKS || next < MIN_TRANSCRIPT) throw e;
+        room = next;
+        continue;
+      }
+      if (!summary) throw new Error("summarizer returned no text");
     }
-    if (!summary) throw new Error("summarizer returned no text");
     // 最新的任务清单在被压缩的部分里时，原样带上，模型不必凭摘要重建
     const todos = latestTodos(messages.slice(cut)) ? undefined : latestTodos(messages.slice(0, cut));
     if (todos?.length) summary += `\n\nTodo list at the time of compaction:\n${renderTodos(todos)}`;
@@ -355,7 +406,7 @@ export function compactor(opts: CompactorOptions): Compactor {
     const next: CompactState = { upTo: cut, summary, ...(prev?.trimUpTo && prev.trimUpTo > cut ? { trimUpTo: prev.trimUpTo } : {}) };
     await ctx.record(DERIVED_KEY, next);
     // 总结调用不经过 model.responded，用量只能记在这里
-    await ctx.emit("compacted", { from, upTo: cut, before: tokens, usage: sumUsage(usages) });
+    await ctx.emit("compacted", { from, upTo: cut, before: tokens, summary, usage: sumUsage(usages), ...(byModel ? { byModel } : {}) });
     return done(view(messages, next), next);
   }
 
@@ -480,18 +531,67 @@ function appendix(messages: Message[], writes: (tool: string) => string | undefi
   return `${out}\n\nFile contents from the compacted part are no longer in context: read a file again before editing it.`;
 }
 
-function transcript(messages: Message[]): string {
-  const clip = (s: string, n = 2000) => (s.length > n ? s.slice(0, n) + "…" : s);
+/**
+ * 要总结的对话记录，最多约 room 个 token。放不下时先把工具的输入输出截得更短，再截长的文字，
+ * 最后去掉中间的：开头是任务的由来，末尾是现在的状态，更要紧
+ */
+export function transcript(messages: Message[], room = Infinity): string {
+  let lines: string[] = [];
+  // 长文字按 token 截，不按字符数：中日韩文字一个字约 1 个 token
+  for (const [tool, text] of [[2000, Infinity], [500, Infinity], [150, Math.floor(room / 4)]] as const) {
+    lines = entries(messages, tool, text);
+    const all = lines.join("\n\n");
+    if (textTokens(all) <= room) return all;
+  }
+  /** 从头取，最多 max 个 token；放不下的那条截短了放进去，不会因为一条长的把剩下的地方都空着 */
+  const take = (list: string[], max: number) => {
+    const out: string[] = [];
+    let left = max;
+    for (const line of list) {
+      const size = textTokens(line) + 1;
+      if (size > left) {
+        if (left >= MIN_ENTRY) out.push(clipTokens(line, left - 2));
+        break;
+      }
+      out.push(line);
+      left -= size;
+    }
+    return out;
+  };
+  const head = take(lines, room * 0.2);
+  const tail = take(lines.slice(head.length).reverse(), room * 0.8).reverse();
+  const skipped = lines.length - head.length - tail.length;
+  return [...head, ...(skipped ? [`[${skipped} entries left out here: the conversation is too long]`] : []), ...tail].join("\n\n");
+}
+
+/** 截短的一条至少留这么多 token，更少就不放了 */
+const MIN_ENTRY = 50;
+
+/** 最多 max 个 token 的开头一段 */
+function clipTokens(s: string, max: number): string {
+  if (textTokens(s) <= max) return s;
+  let lo = 0;
+  let hi = s.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (textTokens(s.slice(0, mid)) <= max) lo = mid;
+    else hi = mid - 1;
+  }
+  return s.slice(0, lo) + "…";
+}
+
+function entries(messages: Message[], toolChars: number, textMax: number): string[] {
+  const clip = (s: string) => (s.length > toolChars ? s.slice(0, toolChars) + "…" : s);
   const lines: string[] = [];
   for (const m of messages) {
     for (const b of m.content) {
-      if (b.kind === "text") lines.push(`[${m.role}] ${b.text}`);
-      else if (b.kind === "tool_use") lines.push(`[tool call] ${b.name} ${clip(JSON.stringify(b.input))}`);
+      if (b.kind === "text") lines.push(`[${m.role}] ${clipTokens(b.text, textMax)}`);
+      else if (b.kind === "tool_use") lines.push(`[tool call] ${b.name} ${clip(JSON.stringify(b.input) ?? "")}`);
       else if (b.kind === "tool_result") {
         const text = b.content.flatMap((c) => (c.kind === "text" ? [c.text] : [])).join("\n");
         lines.push(`[tool result${b.isError ? ", error" : ""}] ${clip(text)}`);
       }
     }
   }
-  return lines.join("\n\n");
+  return lines;
 }

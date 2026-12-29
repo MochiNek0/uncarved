@@ -44,6 +44,7 @@ describe("bash", () => {
     });
     expect(result("Exit code 0")).toEqual({ card: [{ type: "terminal", command: "make", output: "", exitCode: 0 }] });
     expect(result("Timed out after 1000ms (killed).\n<stdout>\npartial\n</stdout>")).toEqual({ card: [{ type: "terminal", command: "make", output: "partial" }] });
+    expect(result("Still running after 1000ms, so it was moved to the background as bg1.\n<stdout>\npartial\n</stdout>")).toEqual({ card: [{ type: "terminal", command: "make", output: "partial" }] });
     // 放到后台的：只是一句说明
     expect(result("Started background shell bg1. Read its output with bash_output, stop it with kill_shell.")).toBeUndefined();
   });

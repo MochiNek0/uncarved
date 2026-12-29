@@ -57,6 +57,8 @@ function realPath(p: string): string {
   }
 }
 
+/** 打开着的会话 → 它的后台命令（jade/shell 登记） */
+const backgrounds = new Map<string, () => { id: string; endedAt?: number }[]>();
 /** 打开着的会话：会话 id → 它的 tool.decided 事件 id → toolUseId（子会话的 parent 只给事件 id） */
 const decidedBy = new Map<string, Map<string, string>>();
 /** 打开着的会话：会话 id → 它的改动记在哪个根会话、算作根会话里哪次调用的 */
@@ -309,6 +311,12 @@ export default definePlugin({
         const lines = diffLines(before, after);
         return { ...diffStats(lines), patch: unifiedPatch(lines, maxLines) };
       },
+      background(session, list) {
+        backgrounds.set(session, list);
+        return () => {
+          if (backgrounds.get(session) === list) backgrounds.delete(session);
+        };
+      },
       async track(session, label, fn) {
         if (ctx.config.shell === false) return fn();
         const snapshots = snapshotsOf(ctx.home, session, ctx.cwd);
@@ -384,6 +392,8 @@ export default definePlugin({
         /** 这一轮文件工具的快照（最新的在前）、命令之前的工作区快照、撤销它要动的文件、其中之后又被改过的 */
         let cps: Checkpoint[] = [];
         let snap: Snapshot | undefined;
+        /** 这一轮拍过的全部快照 */
+        let shots: Snapshot[] = [];
         let tree: Change[] = [];
         let conflicts = new Set<string>();
         let kept: string[] = [];
@@ -400,14 +410,26 @@ export default definePlugin({
             continue;
           }
           cps = hits.filter((h): h is Checkpoint => "path" in h);
-          snap = hits.find((h): h is Snapshot => "tree" in h);
+          // 插件接着发起的几轮（后台命令结束后唤醒、自动续写）算在同一轮里，各拍了一张：从最早那张的开头恢复到最新那张的结尾
+          shots = hits.filter((h): h is Snapshot => "tree" in h);
+          const first = shots.at(-1);
+          snap = first && { ...first, after: shots[0]!.after, closedAt: shots[0]!.closedAt };
           ({ changes: tree, conflicts, kept } = snap ? await snapshots.changes(snap) : { changes: [], conflicts: new Set<string>(), kept: [] });
+          // 这几轮之间（没有一轮在跑）变了的：可能是用户改的，也可能是后台命令写的，分不出来，一样要问
+          for (let i = 1; i < shots.length; i++) {
+            const { after } = shots[i]!;
+            if (after) for (const p of await snapshots.changed(after, shots[i - 1]!.tree)) if (tree.some((x) => x.path === p)) conflicts.add(p);
+          }
           if (!snap || cps.length > 0 || tree.length > 0) break;
           // 命令什么都没改（或者已经改回去了）的一轮：没有可撤销的，看更早的一轮
-          undone.add(snap.toolUseId);
-          await checkpoints.markUndone(s.id, [snap.toolUseId]);
+          const ids = shots.map((x) => x.toolUseId);
+          for (const id of ids) undone.add(id);
+          await checkpoints.markUndone(s.id, ids);
         }
         // 这个会话里拍到过快照，说明命令的改动撤销得了，不用提醒
+        /** 这一轮结束之后还在跑过的后台命令：它们那时改的不在快照里 */
+        const late = (backgrounds.get(s.id)?.() ?? []).filter((b) => b.endedAt === undefined || (snap?.closedAt !== undefined && b.endedAt > snap.closedAt));
+        const lateNote = late.length > 0 ? ["\n", dim(`Background command${late.length > 1 ? "s" : ""} ${late.map((b) => (b.endedAt === undefined ? `${b.id} (still running)` : b.id)).join(", ")} kept going after the turn; what ${late.length > 1 ? "they" : "it"} changed since then is not undone.`)] : [];
         const ranShell = (names: Set<string>) => [...names].some((n) => s.tool(n)?.meta?.shell !== undefined);
         if (cps.length === 0 && !snap) return dim(snaps.length === 0 && ranShell(turnToolNames(s.state.messages)) ? `Nothing to undo. ${SHELL_NOTE}` : "Nothing to undo.");
         // 没拍到快照（不在 git 仓库里、配置关掉了）的那一轮跑过命令时提醒一句
@@ -456,12 +478,12 @@ export default definePlugin({
         if (snap) await snapshots.restore(snap.tree, tree);
         // 最新的先恢复：同一个文件最后恢复成这一轮最早的 before
         for (const cp of fileCps) await checkpoints.restore(cp);
-        await checkpoints.markUndone(s.id, [...cps.map((c) => c.toolUseId), ...(snap ? [snap.toolUseId] : [])]);
+        await checkpoints.markUndone(s.id, [...cps.map((c) => c.toolUseId), ...shots.map((x) => x.toolUseId)]);
         const what = [...plan.values()].slice(0, MAX_LISTED).map((f) => (f.gone ? `deleted ${show(f.path)} (you had created it)` : `restored ${show(f.path)} to its content before your changes`));
         if (plan.size > MAX_LISTED) what.push(`and ${plan.size - MAX_LISTED} more files`);
         ctx.service<Prompts>("prompts@1")?.note(s.id, `The user undid your changes from your last turn: ${what.join("; ")}. Read these files again before changing them.`);
         const title = snap ? `Undid the last turn (${plan.size} file${plan.size > 1 ? "s" : ""}):` : `Undid ${cps.length} change${cps.length > 1 ? "s" : ""} from the last turn:`;
-        return [ok(title), "\n", dim(list), ...(shellToo ? ["\n", dim(SHELL_NOTE)] : []), ...keptNote(kept)];
+        return [ok(title), "\n", dim(list), ...(shellToo ? ["\n", dim(SHELL_NOTE)] : []), ...lateNote, ...keptNote(kept)];
       },
     });
   },

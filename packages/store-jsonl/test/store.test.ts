@@ -666,3 +666,23 @@ writeFileSync(${JSON.stringify(lock)}, "1:other");
   expect(await Bun.spawn(["bun", script]).exited).toBe(0);
   expect(await readFile(lock, "utf8")).toBe("1:other");
 });
+
+test("delete 先扫过一遍以后，日志又变了、新来了的照样认得", async () => {
+  const store = new JsonlLogStore(dir, { ...NO_LEASE, blobMinChars: 100 });
+  await store.append("a", [line(1, "session.started"), withImage(2, Buffer.alloc(300, 1))]);
+  await store.append("b", [line(1, "session.started")]);
+  // 空的列表：只是先读好
+  expect(await store.delete([])).toEqual([]);
+  expect(await left()).toEqual(["a.jsonl", "b.jsonl"]);
+  const blobs = path.join(dir, "blobs");
+  const [name] = await readdir(blobs);
+  // b 后来也用了同一张图：删 a 时图留着
+  await store.append("b", [withImage(2, Buffer.alloc(300, 1))]);
+  const old = new Date(Date.now() - 2 * DAY);
+  await utimes(path.join(blobs, name!), old, old);
+  expect(await store.delete(["a"])).toEqual(["a"]);
+  expect(await readdir(blobs)).toEqual([name!]);
+  // 最后一个用它的也删了：图跟着删
+  expect(await store.delete(["b"])).toEqual(["b"]);
+  expect(await readdir(blobs)).toEqual([]);
+});

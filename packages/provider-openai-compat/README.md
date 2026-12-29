@@ -30,7 +30,7 @@ const provider = openaiCompatProvider({
 | `apiKey` | |
 | `maxTokens` | 作为 `max_tokens` 发送，不设时不发。OpenAI 的推理模型（o 系列、gpt-5 等）不接受 `max_tokens`，请不设 `maxTokens`，改用 `extraBody: { max_completion_tokens: ... }` |
 | `extraBody` / `headers` | 每次请求合并进请求体 / 请求头 |
-| `idleTimeoutMs` | 多久没收到任何数据（等响应头、流中两段数据之间）就中断，抛出可重试的 `ProviderError`；默认 90000，`0` 表示不限 |
+| `idleTimeoutMs` | 多久没收到任何数据（等响应头、流中两段数据之间；还在上传也不算：超过 1 MB 的请求体分块上传，每传出一块重新计时，更小的按大小多等，每 64 KB 约 1 秒）就中断，抛出可重试的 `ProviderError`；默认 300000，`0` 表示不限。运行时自己的 `fetch` 另有时限（Node 和 Bun 的都是 5 分钟），要设得更长时用 `fetch` 传一个没有时限的 |
 | `toolResultImages` | 默认 `false`。为 `true` 时把工具结果里的图片（读取的图片文件、截图）放在紧跟工具结果的 user 消息里发给模型。不支持图片的模型收到图片会拒绝整个请求，而图片会一直留在历史里，所以默认不发 |
 | `promptCacheKey` | 请求带的 `prompt_cache_key`，提高缓存命中率。不给时，`baseURL` 是 `api.openai.com` 的每个实例用一个随机 key，其他地址不发；`null` 表示不发 |
 | `replayReasoning` | 默认 `false`。为 `true` 时把模型这一轮里的思考发回给它，放在收到时的那个字段；更早轮次的不发。只思考、不写正文的模型不发回时会反复重做同样的分析。服务端拒绝请求（400、422、500，不管说没说原因）时去掉思考重发，重发成功的话这个实例之后不再发 |

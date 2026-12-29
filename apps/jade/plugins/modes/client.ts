@@ -56,7 +56,8 @@ function h<K extends keyof HTMLElementTagNameMap>(
 }
 
 interface ModesState {
-  current: string;
+  /** 还没取到时没有 */
+  current?: string | undefined;
   modes: { name: string; description: string }[];
 }
 
@@ -177,10 +178,13 @@ function renderPermissionsPage(root: HTMLElement, ctx: WebContext): () => void {
   };
 }
 
+/** 每个工作区上回取到的：重新画按钮时（换页、新会话）先用上，不先没有再冒出来 */
+const known = new Map<string, ModesState>();
+
 /** 输入框下面的权限模式菜单：整个进程（工作区）一个；没有模式时不显示 */
 function renderModeMenu(root: HTMLElement, ctx: WebContext): () => void {
   root.classList.add("mode-menu");
-  let data: ModesState | undefined;
+  let data = known.get(ctx.cwd ?? "");
   let disposed = false;
   let seq = 0;
   let close: (() => void) | undefined;
@@ -223,18 +227,26 @@ function renderModeMenu(root: HTMLElement, ctx: WebContext): () => void {
 
   const load = () => {
     const mine = ++seq;
+    const cwd = ctx.cwd ?? "";
     ctx
       .call<ModesState>("modes@1", "state")
       .then((s) => {
         if (disposed || mine !== seq) return;
         data = s;
+        known.set(cwd, s);
         draw();
       })
       .catch(() => {
         if (disposed || mine !== seq) return;
         data = undefined;
+        known.delete(cwd);
         draw();
       });
+  };
+
+  const setMode = (current: string) => {
+    if (data) known.set(ctx.cwd ?? "", (data = { ...data, current }));
+    draw();
   };
 
   const pick = async (name: string) => {
@@ -243,20 +255,27 @@ function renderModeMenu(root: HTMLElement, ctx: WebContext): () => void {
     try {
       await ctx.call("modes@1", "set", [name]);
       if (disposed || mine !== seq) return;
-      if (data) data = { ...data, current: name };
-      draw();
+      setMode(name);
     } catch (e) {
       if (!disposed && mine === seq) ctx.toast(errMsg(e), "error");
     }
   };
 
   // 换了工作区、工作区的 jade 重启：重新取；别处换了模式：事件带着新的模式名
-  const offCtx = ctx.subscribe(load);
+  let { cwd } = ctx;
+  const offCtx = ctx.subscribe(() => {
+    if (ctx.cwd !== cwd) {
+      ({ cwd } = ctx);
+      // 先用它上回的；没取到过的不写模式名，不把上一个工作区的当成它的
+      data = known.get(cwd ?? "") ?? (data && { ...data, current: undefined });
+      draw();
+    }
+    load();
+  });
   const offEvents = ctx.on<string>("modes@1", (mode) => {
     if (typeof mode === "string" && data) {
       ++seq;
-      data = { ...data, current: mode };
-      draw();
+      setMode(mode);
     } else load();
   });
   draw();

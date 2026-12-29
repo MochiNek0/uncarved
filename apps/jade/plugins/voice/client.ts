@@ -341,8 +341,11 @@ async function record(audio: AudioContext, stream: MediaStream, give: (samples: 
   };
 }
 
+/** 每个工作区上回取到的：重新画按钮时（换页、新会话）先用上，不先没有再冒出来 */
+const known = new Map<string, VoiceState>();
+
 function renderMic(root: HTMLElement, ctx: WebContext): () => void {
-  let state: VoiceState | undefined;
+  let state = known.get(ctx.cwd ?? "");
   let phase: "idle" | "asking" | "recording" | "thinking" = "idle";
   /** 取消"按住说话" */
   let holdOff: (() => void) | undefined;
@@ -395,11 +398,13 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
 
   const refresh = async () => {
     const mine = ++seq;
+    const cwd = ctx.cwd ?? "";
     try {
       // 不为一个按钮把闲着的 jade 叫起来
       const s = await ctx.call<VoiceState>("voice@1", "state", [], { start: false });
       if (disposed || mine !== seq) return;
       state = s;
+      known.set(cwd, s);
       watchHold();
       draw();
     } catch {
@@ -648,6 +653,8 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
   const off = ctx.subscribe(() => {
     // 换了会话、文件夹（还没开会话时）：在录的那段不要了，免得字进了看不见的输入框
     if (ctx.session !== session || ctx.cwd !== cwd) {
+      const was = ctx.cwd !== cwd && known.get(ctx.cwd ?? "");
+      if (was) state = was;
       ({ session, cwd } = ctx);
       if (drop) {
         abandon();
@@ -655,10 +662,14 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
         if (held) note(undefined);
         held = false;
       }
+      watchHold();
     }
     draw();
     load();
   });
+  // jade 没在运行时 load 取不到：上回取到过的，按住说话照样能用
+  watchHold();
+  draw();
   load();
   return () => {
     disposed = true;

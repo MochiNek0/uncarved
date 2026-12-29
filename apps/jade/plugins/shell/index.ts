@@ -1,5 +1,5 @@
 // jade/shell：bash 工具，以及后台命令的 bash_output、kill_shell；shell@1 给其他插件执行命令。
-// 后台命令自己结束时告诉用户，并给模型留一句说明（不用它一直轮询）；/shells 给用户看和停掉后台命令。
+// 后台命令自己结束时告诉用户和模型，模型空闲时接着做（wake.ts）；/shells 给用户看和停掉后台命令。
 
 import { definePlugin, type Job, type Span, type UI } from "@uncarved/jade-api";
 import type { Commands } from "../commands/types.ts";
@@ -9,6 +9,7 @@ import type { Undo } from "../undo/types.ts";
 import { shellRenderers } from "./renderers.ts";
 import { shellService } from "./service.ts";
 import { shellTools, type ShellTools } from "./shell.ts";
+import { MAX_WAKES, waker } from "./wake.ts";
 
 /** 打开着的会话 → 它的后台命令（/shells 用） */
 const sessions = new Map<string, Pick<ShellTools, "list" | "kill">>();
@@ -112,14 +113,23 @@ export default definePlugin({
     const stoppedByUser = new Set<string>();
     /** 已经结束、还留在列表里的，先结束的在前；多于 MAX_FINISHED_JOBS 个时去掉最早的 */
     const finished: Job[] = [];
+    // 子会话（子 Agent）里的 bash 只收命令和时限，不能在后台跑：子 Agent 交了报告会话就结束，后台命令随之被杀掉
+    const child = ctx.session.parent !== undefined;
+    // -p 跑完就退出、--serve 的调用方不等后台命令：超时照旧杀掉
+    const stays = !child && ctx.service<UI>("ui@1")?.interactive === true;
+    const maxWakes = ctx.config.maxWakes;
+    const wakes = ctx.config.wake !== false;
+    const wake = waker(ctx, {
+      enabled: wakes,
+      max: typeof maxWakes === "number" && Number.isInteger(maxWakes) && maxWakes >= 0 ? maxWakes : MAX_WAKES,
+      title: firstLine,
+    });
     const { tools, executable, unavailable, shutdown, list, kill } = shellTools({
       cwd: ctx.cwd,
       ...(shell ? { shell } : {}),
-      onExit(bg) {
-        const what = `Background shell ${bg.id} (${firstLine(bg.command)}) exited with code ${bg.exitCode}`;
-        ctx.service<UI>("ui@1")?.notify(what, bg.exitCode === 0 ? "info" : "warning");
-        ctx.service<Prompts>("prompts@1")?.note(id, `${what}. Read its remaining output with bash_output.`);
-      },
+      notifies: wakes && stays,
+      detach: stays && ctx.config.onTimeout !== "kill",
+      onExit: (bg) => wake.ended(bg),
       onBackground(bg) {
         const job = ctx.service<UI>("ui@1")?.job?.({
           session: id,
@@ -135,8 +145,8 @@ export default definePlugin({
         job.status("running");
         return {
           output: (text) => job.append(text),
-          exit: (code, killed) => {
-            job.status(stoppedByUser.has(bg.id) ? "stopped by you" : killed ? "stopped" : `exited with code ${code}`, true);
+          exit: (code, killed, expired) => {
+            job.status(stoppedByUser.has(bg.id) ? "stopped by you" : killed ? "stopped" : expired ? "stopped: it ran too long" : `exited with code ${code}`, true);
             finished.push(job);
             for (const old of finished.splice(0, Math.max(0, finished.length - MAX_FINISHED_JOBS))) {
               old.dispose();
@@ -147,8 +157,8 @@ export default definePlugin({
       },
     });
     sessions.set(id, { list, kill });
-    // 子会话（子 Agent）里的 bash 只收命令和时限，不能在后台跑：子 Agent 交了报告会话就结束，后台命令随之被杀掉
-    const child = ctx.session.parent !== undefined;
+    // /undo 按一轮开头和结尾的快照算：这一轮结束之后后台命令才改的不在里面，让它能提醒一句
+    const off = child ? undefined : ctx.service<Undo>("undo@1")?.background?.(id, () => list().map((b) => ({ id: b.id, ...(b.endedAt !== undefined ? { endedAt: b.endedAt } : {}) })));
     const foreground = (t: (typeof tools)[number]): (typeof tools)[number] =>
       t.name !== "bash"
         ? t
@@ -170,6 +180,8 @@ export default definePlugin({
     // 会话关闭（换会话、退出）时杀掉还在运行的后台命令
     await ctx.effect(() => () => {
       sessions.delete(id);
+      off?.();
+      wake.dispose();
       shutdown();
       for (const job of jobs) job.dispose();
     });

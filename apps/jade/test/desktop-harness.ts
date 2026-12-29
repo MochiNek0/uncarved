@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import type { Delta } from "uncarved";
 
 /** 要测的 jade：默认是仓库里的；scripts/out-of-tree.mjs --npm 设 JADE_TEST_BIN 换成从 npm 装的 */
 export const BIN = process.env.JADE_TEST_BIN ?? path.resolve(import.meta.dir, "../bin/jade.js");
@@ -26,13 +27,18 @@ const childScript = JSON.parse(readFileSync(new URL("./child.json", import.meta.
 const origin = { by: "model", provider: "scripted", model: "s1" };
 const provider = {
   id: "scripted",
-  async complete(req) {
+  async complete(req, options) {
     const n = req.messages.filter((m) => m.role === "assistant").length;
     const first = (req.messages[0]?.content ?? []).map((b) => b.text ?? "").join("");
     const next = (first.includes("[child]") ? childScript : script)[n];
     if (!next) throw new Error("script exhausted");
     await new Promise((r) => setTimeout(r, next.delay ?? 0));
-    if (next.tool) return { model: "s1", stopReason: "tool_use", content: [{ kind: "tool_use", id: "call" + n, name: next.tool.name, input: next.tool.input, origin, trust: "trusted" }] };
+    for (const d of next.deltas ?? []) {
+      options?.onDelta?.(d);
+      // 比桌面插件攒的 30 ms 长：一段一段地发出去
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    if (next.tool) return { model: "s1", stopReason: "tool_use", content: [...(next.thinking ? [{ kind: "thinking", text: next.thinking, origin, trust: "trusted" }] : []), { kind: "tool_use", id: "call" + n, name: next.tool.name, input: next.tool.input, origin, trust: "trusted" }] };
     const heard = req.messages.at(-1).content.map((b) => b.text ?? "").join("");
     return { model: "s1", stopReason: "end", content: [{ kind: "text", text: next.say + " <" + heard + ">", origin, trust: "trusted" }], ...(next.usage ? { usage: next.usage } : {}) };
   },
@@ -68,7 +74,7 @@ export default { process(ctx) {
 } };
 const opened = new Set();`;
 
-export type Step = { say: string; delay?: number; usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number } } | { tool: { name: string; input: unknown }; delay?: number };
+export type Step = { say: string; delay?: number; usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number } } | { tool: { name: string; input: unknown }; delay?: number; thinking?: string; /** 回复完整之前先流式输出这些 */ deltas?: Delta[] };
 export type Message = { jsonrpc: "2.0"; id?: number | string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { code: number; message: string } };
 
 /** setup：起 jade 之前对 JADE_HOME 做的事（例如装插件） */

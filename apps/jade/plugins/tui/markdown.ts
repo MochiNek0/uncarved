@@ -167,6 +167,9 @@ function renderLine(line: string): MdLine {
   return inline(line);
 }
 
+/** 前面是不是一段 Windows 路径（"C:"、"C:\\Users\\me"）：它后面的 \ 是分隔符，不是转义（同 webui/src/markdown.ts） */
+const DRIVE_BEFORE = /(?:^|[^A-Za-z0-9])[A-Za-z]:(?:[\\/]+[^\s\\/:*?"<>|]+)*$/;
+
 /**
  * 行内格式：`代码`、**粗体**、*斜体*、~~删除线~~、[链接](url)、反斜杠转义。代码里的内容原样显示。
  * 行内代码先换成占位符，粗体、斜体处理完再换回来，"**用 `foo()` 实现**" 这样跨过代码的粗体才认得出
@@ -175,7 +178,9 @@ export function inline(text: string): string {
   const codes: string[] = [];
   return text
     .replace(/`+[^`]*?`+/g, (code) => `\x01${codes.push(cyan(code.replace(/^`+ ?|`+$/g, "").replace(/ $/, ""))) - 1}\x01`)
-    .replace(/\\([\\`*_{}[\]()#+\-.!|~<>])/g, (_, c: string) => `\0${c.charCodeAt(0)}\0`)
+    .replace(/\\([\\`*_{}[\]()#+\-.!|~<>])/g, (_, c: string, at: number, all: string) =>
+      `${c !== "\\" && DRIVE_BEFORE.test(all.slice(Math.max(0, at - 300), at)) ? "\\" : ""}\0${c.charCodeAt(0)}\0`,
+    )
     .replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, label: string, url: string) =>
       label === url ? underline(url) : `${underline(label)}${dim(` (${url})`)}`,
     )

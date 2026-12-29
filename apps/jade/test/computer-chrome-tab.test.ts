@@ -411,7 +411,8 @@ describe.skipIf(!exe || process.platform !== "win32")("jade's tab in the user's 
   test("a dialog in the page is answered through the extension too", async () => {
     await d.open(site.url("/form"), signal);
     await tab.evaluate("void setTimeout(() => (document.title = String(confirm('Sure?'))), 50)");
-    await new Promise((r) => setTimeout(r, 500));
+    // 等它真的弹出来：机器忙时固定等 500 ms 不够，find 看到一半它才弹
+    for (let i = 0; i < 100 && !tab.dialog; i++) await new Promise((r) => setTimeout(r, 50));
     await d.click(...center(await find("button", "OK")), "left", 1, signal);
     expect(await d.title(signal)).toBe("true - jade browser");
   });

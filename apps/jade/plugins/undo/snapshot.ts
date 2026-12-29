@@ -24,6 +24,8 @@ export interface Snapshot {
   tree: string;
   /** 一轮（或用户的命令）结束时的 tree；没有时（旧记录、进程中途退出）撤销时和工作区现在的样子比 */
   after?: string;
+  /** 拍 after 的时间，和 at 同一个钟 */
+  closedAt?: number;
   /** 子 Agent 拍的：根会话里打开它的那次调用（同 Checkpoint.via） */
   via?: string;
   /** 有它的是用户自己执行的命令（例如 /sh 的 "$ npm i"），单独算一步撤销，不属于哪一轮 */
@@ -187,6 +189,16 @@ export class Snapshots {
     return this.#serial(() => this.#take());
   }
 
+  /**
+   * 去掉没有主人的 index.lock：git 超时被杀（Windows 上来不及清理）、jade 中途没了都会留下它，之后这个会话每次拍快照都失败。
+   * 一条 git 命令最多跑 GIT_TIMEOUT_MS，比这还旧的不会有人在用
+   */
+  async #unlock(r: Ready): Promise<void> {
+    const lock = `${r.env.GIT_INDEX_FILE ?? path.join(r.gitDir, "index")}.lock`;
+    const at = await stat(lock).then((s) => s.mtimeMs, () => undefined);
+    if (at !== undefined && Date.now() - at >= GIT_TIMEOUT_MS) await rm(lock, { force: true }).catch(() => {});
+  }
+
   async #take(retry = true): Promise<string | undefined> {
     const r = await this.#prepare();
     if (!r) return undefined;
@@ -195,6 +207,7 @@ export class Snapshots {
       this.#ready = undefined;
       return this.#take(false);
     }
+    await this.#unlock(r);
     // 有的文件加不进去（被别的程序锁着、嵌套的仓库）：其余的照样拍，记下哪些没加进去（退出码 1）。
     // 整个加不了（index.lock 还在之类，退出码 128）时暂存区还是之前的样子，拍出来的不是现在的工作区：不拍
     let unsure: string[] | true | undefined;
@@ -234,6 +247,14 @@ export class Snapshots {
     });
   }
 
+  /** 两个 tree 之间变了的文件（绝对路径）。只比这两个，不用再拍一张 */
+  changed(from: string, to: string): Promise<string[]> {
+    return this.#serial(async () => {
+      const r = await this.#prepare();
+      return r ? (await this.#diff(r, from, to)).map((c) => c.path) : [];
+    });
+  }
+
   async #diff(r: { env: NodeJS.ProcessEnv; root: string }, from: string, to: string): Promise<Change[]> {
     if (from === to) return [];
     const out = await git(["diff-tree", "-r", "--no-renames", "--name-status", "-z", from, to], { cwd: r.root, env: r.env });
@@ -251,6 +272,7 @@ export class Snapshots {
   async #restore(tree: string, changes: readonly Change[]): Promise<void> {
     const r = await this.#prepare();
     if (!r) return;
+    await this.#unlock(r);
     for (const c of changes) if (c.added) await rm(c.path, { force: true });
     const back = changes.filter((c) => !c.added).map((c) => path.relative(r.root, c.path).split(path.sep).join("/"));
     for (let i = 0; i < back.length; i += CHUNK) {
@@ -358,7 +380,7 @@ export class Snapshots {
       const after = await this.#take();
       if (!after) return;
       const headAfter = await this.#head();
-      await this.#write((await this.#list()).map((s) => (s.toolUseId === toolUseId ? { ...s, after, ...(headAfter ? { headAfter } : {}) } : s)));
+      await this.#write((await this.#list()).map((s) => (s.toolUseId === toolUseId ? { ...s, after, closedAt: performance.timeOrigin + performance.now(), ...(headAfter ? { headAfter } : {}) } : s)));
     });
   }
 
@@ -473,9 +495,17 @@ export function unindexed(stderr: string): string[] | true {
   return out;
 }
 
+/** 一条 git 命令最多跑这么久：同一个会话的操作一个接一个，一条不回来后面的就全卡住。第一次给大仓库拍快照要一分多钟 */
+const GIT_TIMEOUT_MS = 5 * 60_000;
+/**
+ * 每条 git 命令都带上：用户全局配置的 hook（core.hooksPath、init.templateDir 带来的 post-index-change）和文件监视器不该因为 jade 拍快照而运行。
+ * 放在命令行上，以前建的影子仓库也管得到
+ */
+const QUIET = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
+
 function git(args: string[], opts: { cwd: string; env?: NodeJS.ProcessEnv; input?: string }): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = execFile("git", args, { cwd: opts.cwd, env: opts.env, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) =>
+    const child = execFile("git", [...QUIET, ...args], { cwd: opts.cwd, env: opts.env, maxBuffer: 64 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, windowsHide: true }, (err, stdout, stderr) =>
       err ? reject(Object.assign(err, { stderr: String(stderr ?? "") })) : resolve(stdout),
     );
     if (opts.input !== undefined) child.stdin?.end(opts.input);

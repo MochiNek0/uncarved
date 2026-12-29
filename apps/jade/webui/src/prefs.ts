@@ -3,7 +3,7 @@
 // 所以 localStorage 只是这个 origin 的缓存，让第一帧就是上次的样子
 // 这些只关窗口的样子，和 jade 无关（模型、权限模式是 jade 的，在设置里经协议改）
 
-import { createEffect, createRoot, createSignal } from "solid-js";
+import { createEffect, createRoot, createSignal, untrack } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import type { UpdateChannel } from "@uncarved/jade-api";
 import { slots } from "./slots.ts";
@@ -27,6 +27,8 @@ interface Saved {
   fontSize: FontSize;
   sidebarCollapsed: boolean;
   sidebarWidth: number;
+  /** 侧栏里每个文件夹展开着（true）还是收着：重新打开时照关掉时的样子。没有的还没定过（Shell.tsx 的 Workspace） */
+  folderOpen: Record<string, boolean>;
   /** 右边的改动栏开着没有、多宽 */
   reviewOpen: boolean;
   reviewWidth: number;
@@ -43,11 +45,14 @@ interface Saved {
   updateChannel?: UpdateChannel;
 }
 
+/** 最多记这么多个文件夹的展开、收起，再多时去掉最早定的 */
+const MAX_FOLDERS = 300;
+
 /** 只关这块屏幕怎么摆的：手机、别的电脑各记各的（sync 的 own），在手机上收起侧栏不动电脑上的 */
-const LAYOUT = ["fontSize", "sidebarCollapsed", "sidebarWidth", "reviewOpen", "reviewWidth"] as const satisfies readonly (keyof Saved)[];
+const LAYOUT = ["fontSize", "sidebarCollapsed", "sidebarWidth", "folderOpen", "reviewOpen", "reviewWidth"] as const satisfies readonly (keyof Saved)[];
 const without = (v: Partial<Saved>): Partial<Saved> => Object.fromEntries(Object.entries(v).filter(([k]) => !(LAYOUT as readonly string[]).includes(k)));
 
-const DEFAULTS: Saved = { language: "system", theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, reviewOpen: false, reviewWidth: 520, previewNoWrap: false, hideFromCapture: true, checkUpdates: true };
+const DEFAULTS: Saved = { language: "system", theme: "system", fontSize: "default", sidebarCollapsed: false, sidebarWidth: 260, folderOpen: {}, reviewOpen: false, reviewWidth: 520, previewNoWrap: false, hideFromCapture: true, checkUpdates: true };
 
 function load(): Saved {
   let local: Saved = DEFAULTS;
@@ -132,6 +137,16 @@ export const prefs = createRoot(() => {
     setFontSize: (fontSize: FontSize) => set({ fontSize }),
     setSidebarCollapsed: (sidebarCollapsed: boolean) => set({ sidebarCollapsed }),
     setSidebarWidth: (w: number) => set({ sidebarWidth: Math.round(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, w))) }),
+    folderOpen: (ws: string): boolean | undefined => saved.folderOpen?.[ws],
+    /** open 不给：不再记它（文件夹从侧栏拿掉了） */
+    setFolderOpen: (ws: string, open: boolean | undefined) => {
+      const was = untrack(() => ({ ...saved.folderOpen }));
+      if (was[ws] === open) return;
+      delete was[ws];
+      const next = Object.entries(was);
+      if (open !== undefined) next.push([ws, open]);
+      set({ folderOpen: Object.fromEntries(next.slice(-MAX_FOLDERS)) });
+    },
     reviewOpen: () => saved.reviewOpen,
     reviewWidth: () => Math.min(REVIEW_MAX, Math.max(REVIEW_MIN, saved.reviewWidth)),
     setReviewOpen: (reviewOpen: boolean) => set({ reviewOpen }),
@@ -187,6 +202,8 @@ const media = (query: string) =>
   });
 export const narrow = media(NARROW);
 export const touch = media(TOUCH);
+/** 系统要求少动 */
+export const reducedMotion = media("(prefers-reduced-motion: reduce)");
 
 /** 页面看得见：切到后台、最小化时，只给人看的计时和轮询停下来 */
 export const visible = createRoot(() => {

@@ -791,11 +791,14 @@ export interface ModelResponse {
  * 流式增量，只推送给订阅者，不记入日志（3.2）。
  * tool_input：工具调用参数的片段（JSON 文本，可能为空串，例如只带着工具名的第一块）。一般不显示，
  * 用来知道模型正在输出、计算输出速度；完整的参数以最终回复里的 tool_use 为准。
+ * index：这一段属于回复里的第几块，同一块的增量一样；name：工具名，一般只在那个调用的第一块里给。两个都可以没有，只用来显示。
  * reset：此前推送的本次模型调用的增量全部作废，例如包装 Provider 重试或切换之前（4.7）
  */
 export type Delta = {
     kind: "text" | "thinking" | "tool_input";
     text: string;
+    index?: number;
+    name?: string;
 } | {
     kind: "reset";
 };

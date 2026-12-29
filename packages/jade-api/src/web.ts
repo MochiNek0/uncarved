@@ -317,9 +317,10 @@ export interface WebContext {
   openWithDefault?(path: string): Promise<void>;
   /**
    * 看一个会话：开着的切过去；上下文的会话里开的子 Agent 会话（例如轨迹里一次 task 调用的 child）打开它只读的对话，
-   * "返回"回到上下文的会话。别的不做
+   * "返回"回到上下文的会话。给了 `cwd` 时，没开着的 id 当作那个文件夹里以前的会话恢复；否则别的不做。
+   * 旧版界面不认 `cwd`
    */
-  openSession(id: string): void;
+  openSession(id: string, opts?: { cwd?: string }): void;
   /** 按当前语言查 `strings` 插槽登记的文案；找不到时用 fallback 或 key */
   t(key: string, fallback?: string): string;
   /** 创建宿主风格的内置图标 DOM 元素 */

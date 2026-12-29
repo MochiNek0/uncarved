@@ -6,6 +6,8 @@
 // 排在这里之前的（jade/mentions）按内核里的下标记，撤回的消息带着它的附件一起去掉；
 // 排在这里之后的（prompts@1 的 note、jade/steer、压缩）按去掉之后的下标记，附在撤回的消息上的说明落到下一条消息上，不会丢。
 //
+// 插件并进这一轮的消息（例如 jade/shell 说后台命令结束了，带着它的输出）不是用户说的，留着：撤回了模型就再也看不到。
+//
 // 要不要撤回由前端决定（arm，在中止之前调用）：插件、退出中止的一轮不撤回。
 // 最后一条消息撤回了却还要请求模型时这一轮出错：没有用户的消息可以交给模型。/retry 先看撤回记录，不发这样的请求。
 
@@ -103,16 +105,21 @@ export default definePlugin({
         // 末尾连着的、这一轮收到的用户消息；碰到模型的回复或者工具的结果就停：那之前的模型已经看过、做了事。
         // 最多 said 条：再往前的是之前的轮次留下、模型没回过的（例如那一轮出错了），不归这次 esc 撤回
         const ats: number[] = [];
-        for (let at = messages.length - 1; at >= 0 && ats.length < said; at--) {
+        /** 开始这一轮的那条撤回了 */
+        let opener = false;
+        for (let at = messages.length - 1, seen = 1; at >= 0 && seen <= said; at--, seen++) {
           const m = messages[at]!;
           if (m.role !== "user" || m.content.some((b) => b.kind === "tool_result") || done.includes(at)) break;
+          // 整条都是插件写的：不撤回
+          if (m.content.length > 0 && !m.content.some((b) => b.origin.by === "user")) continue;
           ats.unshift(at);
+          if (seen === said) opener = true;
         }
         if (ats.length === 0) return;
         const text = ats.map((at) => userText(messages[at]!)).filter(Boolean).join("\n");
         await hook.record(KEY, [...done, ...ats]);
         // turn：开始这一轮的那条也撤回了（模型这一轮什么都没回）；否则只是这一轮中途说的、模型还没看到的话
-        await hook.emit("withdrawn", { text, turn: !replied });
+        await hook.emit("withdrawn", { text, turn: !replied && opener });
         // 放在已经输入的内容前面（中断时取回的排队消息也在那里）
         const typed = ctx.input?.text() ?? "";
         if (text) ctx.input?.set(typed.trim() ? `${text}\n${typed}` : text);

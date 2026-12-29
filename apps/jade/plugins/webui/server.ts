@@ -14,7 +14,7 @@
 // 静态文件（界面、插件的 client.js）不要令牌，里面没有用户的数据；Cross-Origin-Resource-Policy 不许别的网站把它们当脚本、图片加载
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import path from "node:path";
@@ -76,6 +76,8 @@ const TERM_MAX_MISSED = 2;
 const MIN_GZIP_BYTES = 1024;
 /** 静态资源内存缓存上限（按真实路径） */
 const MAX_ASSET_CACHE = 128;
+/** 留着最近这么多版界面的文件（一版约 1 MB，见 keepAssets） */
+const MAX_KEPT_UI = 4;
 /** 插件 id 的形状：同 src/manifest.ts 的 ID（插件不 import src，这里抄一份）。每段以字母数字开头，所以不会有 . / .. 段 */
 const PLUGIN_ID_RE = /^[a-z0-9][\w.-]*(\/[a-z0-9][\w.-]*)*$/i;
 
@@ -769,8 +771,25 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
 
 
   const assetCache = new Map<string, { mtimeMs: number; size: number; etag: string; raw: Buffer; gz?: Buffer }>();
+  /**
+   * 给出去的每一版页面的 assets/（文件名 → 内容），新的在前。右栏、设置、终端用到时才加载，而后台升级、重新构建会把
+   * 磁盘上的旧文件换掉：不留着的话，开着的页面第一次点开右栏时拿到 404，要重开窗口才好
+   */
+  const keptUi: Map<string, Buffer>[] = [];
+  async function keepAssets(): Promise<void> {
+    const dir = path.join(realUiRoot, "assets");
+    const files = new Map<string, Buffer>();
+    const names = await readdir(dir).catch(() => [] as string[]);
+    await Promise.all(names.map(async (n) => void (await readFile(path.join(dir, n)).then((b) => files.set(n, b), () => {}))));
+    // 正在升级、重新构建，新文件还没写好：别把旧的挤掉，下次给页面时再看
+    if (!files.size) return void (keptFor = "");
+    keptUi.unshift(files);
+    keptUi.length = Math.min(keptUi.length, MAX_KEPT_UI);
+  }
   /** 写好主题、压缩过的页面（只留最近的一份）：文件和主题没变时不用再做一遍 */
   let pageCache: { key: string; raw: Buffer; gz: Buffer } | undefined;
+  /** assets/ 留到了哪一版 web.html */
+  let keptFor = "";
   /**
    * 给页面：写上记着的主题；theme.js 挡着第一帧，网址带上它的摘要，就能像 assets/ 一样一直缓存，刷新时不用再等一个来回
    */
@@ -780,6 +799,11 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     const script = path.join(realUiRoot, "theme.js");
     const [info, js] = await Promise.all([stat(file).catch(() => undefined), stat(script).catch(() => undefined)]);
     if (!info?.isFile()) return send(res, 404, "not found");
+    const version = `${info.mtimeMs}:${info.size}`;
+    if (keptFor !== version) {
+      keptFor = version;
+      await keepAssets();
+    }
     const key = [theme, info.mtimeMs, info.size, js?.mtimeMs, js?.size].join(":");
     if (pageCache?.key !== key) {
       let html = await readFile(file, "utf8");
@@ -863,6 +887,13 @@ export async function startWebServer(o: WebServerOptions): Promise<WebServer> {
     const full = path.resolve(uiRoot, decoded);
     if (!isWithin(uiRoot, full)) return send(res, 404, "not found");
     const realFull = await realpath(full).catch(() => undefined);
+    // 磁盘上没有了的，看是不是以前给出去的页面的
+    const name = /^assets\/([^/]+)$/.exec(decoded)?.[1];
+    const kept = !realFull && name ? keptUi.find((u) => u.has(name))?.get(name) : undefined;
+    if (kept) {
+      res.writeHead(200, { "Content-Type": MIME[path.extname(name!).toLowerCase()] ?? "application/octet-stream", "Cache-Control": "private, max-age=31536000, immutable", "Content-Length": String(kept.length) });
+      return void res.end(req.method === "HEAD" ? undefined : kept);
+    }
     if (!realFull || !isWithin(realUiRoot, realFull)) return send(res, 404, "not found");
     const ext = path.extname(realFull).toLowerCase();
     const normRel = path.relative(realUiRoot, realFull).replaceAll("\\", "/");

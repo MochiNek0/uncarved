@@ -108,6 +108,43 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs?: Attrs, ...chil
   return el;
 }
 
+/**
+ * 每个会话上回取到的（ctxKey → options）。界面换会话、换页时会重新画这个按钮：先用上回的，取到了再更新，
+ * 不每次都先变成省略号、把旁边的按钮挤来挤去
+ */
+const known = new Map<string, ModelOptions>();
+const MAX_KNOWN = 200;
+/** 按钮上写过什么（ctxKey → 字），存在浏览器里：重启以后打开以前的会话，一开始就是它自己的模型 */
+const LABELS_KEY = "jade.modelLabels";
+const labels = new Map<string, string>(
+  (() => {
+    try {
+      const v: unknown = JSON.parse(localStorage.getItem(LABELS_KEY) ?? "[]");
+      return Array.isArray(v) ? v.filter((x): x is [string, string] => Array.isArray(x) && typeof x[0] === "string" && typeof x[1] === "string") : [];
+    } catch {
+      return [];
+    }
+  })(),
+);
+const remember = (key: string, label: string) => {
+  if (labels.get(key) === label) return;
+  labels.delete(key);
+  labels.set(key, label);
+  if (labels.size > MAX_KNOWN) labels.delete(labels.keys().next().value!);
+  try {
+    localStorage.setItem(LABELS_KEY, JSON.stringify([...labels]));
+  } catch {
+    // 存不了：这次开着就行
+  }
+};
+/** 从没见过的会话：先留着按钮上原来的字，等它打开；这么久还没有才写省略号 */
+const HOLD_MS = 5000;
+/** 按钮上最后的字：重新画按钮时接着用 */
+let lastLabel = "";
+/** 会话还没打开完时隔这么久再问，每次加倍，最多隔 RETRY_MAX_MS（插件清单变了在等用户回答时会很久） */
+const RETRY_MS = 50;
+const RETRY_MAX_MS = 2400;
+
 export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => void {
   const t = () => msg(ctx.locale);
   root.classList.add("model-picker");
@@ -153,9 +190,35 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
   /** options 是现在这个会话的 */
   const fresh = () => options !== undefined && optionsFor === ctxKey();
 
-  /** 按钮上：模型名，有思考力度时加上。还没取到这个会话的时显示省略号，不说"没有模型"，也不留着上一个会话的 */
+  let guessing = false;
+  /** 会话还没打开完，过一会儿再问 */
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryMs = RETRY_MS;
+  /** 现在画着的（和要画的一样时不动它） */
+  let drawn = "";
+  let drawnText = "";
+  /** 在哪个会话（ctxKey）里换了模型：新会话的默认也跟着变成了它 */
+  let chose: string | undefined;
+  let guessTimer: ReturnType<typeof setTimeout> | undefined;
+  /** 刚画出来、换了会话：上回取到过的马上用上 */
+  const recall = () => {
+    const was = known.get(ctxKey());
+    // 没取到过的：上一个会话的不留着，打开列表时不当成这个会话的
+    options = was;
+    optionsFor = was && ctxKey();
+    clearTimeout(guessTimer);
+    retryMs = RETRY_MS;
+    guessing = !was;
+    if (guessing)
+      guessTimer = setTimeout(() => {
+        guessing = false;
+        drawButton();
+      }, HOLD_MS);
+  };
+
+  /** 按钮上：模型名，有思考力度时加上。还没取到这个会话的时写它上回的；从没见过的先不动，等久了显示省略号，不说"没有模型" */
   const label = () => {
-    if (!fresh() && !failed) return "…";
+    if (!fresh() && !failed) return labels.get(ctxKey()) ?? ((guessing && lastLabel) || "…");
     const cur = options?.current;
     if (!cur) return options?.missing ? t().modelMissing(options.missing) : t().noModel;
     const e = effortOf(current());
@@ -164,8 +227,19 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
 
   const drawButton = () => {
     const missing = fresh() && !options?.current && !!options?.missing;
+    const text = label();
+    if (text !== "…") lastLabel = text;
+    if (fresh() && options?.current) remember(ctxKey(), text);
+    const next = JSON.stringify([text, missing, !!pending, ctx.locale]);
+    if (next === drawn) return;
+    // 换了名字：淡入，不硬切。第一次画的不用
+    const fade = drawn !== "" && text !== drawnText && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    drawn = next;
+    drawnText = text;
     button.title = missing ? t().modelMissingHint : t().model;
-    button.replaceChildren(h("span", { className: missing ? "label t-warn" : "label", text: label() }), pending ? ctx.icon("busy", { size: 13, spin: true }) : ctx.icon("menu", { size: 13 }));
+    const name = h("span", { className: missing ? "label t-warn" : "label", text });
+    if (fade) name.animate([{ opacity: 0.2 }, { opacity: 1 }], { duration: 140, easing: "ease-out" });
+    button.replaceChildren(name, pending ? ctx.icon("busy", { size: 13, spin: true }) : ctx.icon("menu", { size: 13 }));
   };
 
   /** 当前的会话：有会话时 options、choose 都带上它 */
@@ -173,6 +247,7 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
 
   const load = () => {
     clearTimeout(prefetchTimer);
+    clearTimeout(retryTimer);
     const mine = ++seq;
     failed = undefined;
     clearTimeout(loadingTimer);
@@ -189,22 +264,34 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
     const forKey = ctxKey();
     ctx
       .call<ModelOptions>("models@1", "options", session)
-      // 会话刚关、还没在 jade 里打开：先看新会话的默认
-      .catch((e: unknown) => (session.length && /no open session/.test(errText(e)) ? ctx.call<ModelOptions>("models@1", "options", []) : Promise.reject(e)))
       .then((res) => {
         if (disposed || mine !== seq) return;
         options = res;
         optionsFor = forKey;
+        // 刚在这个会话里换的，也是新会话的默认
+        if (chose === forKey && res.current) remember(`${ctx.cwd ?? ""}\u0000`, label());
+        chose = undefined;
+        known.delete(forKey);
+        known.set(forKey, res);
+        if (known.size > MAX_KNOWN) known.delete(known.keys().next().value!);
       })
       .catch((e: unknown) => {
         if (disposed || mine !== seq) return;
+        // 会话还没在 jade 里打开完：不拿新会话的默认顶替（多半不是它的模型），打开了再问
+        if (session.length && /no open session/.test(errText(e))) {
+          clearTimeout(retryTimer);
+          retryTimer = setTimeout(load, retryMs);
+          retryMs = Math.min(RETRY_MAX_MS, retryMs * 2);
+          return;
+        }
         options = undefined;
         failed = errText(e);
       })
       .finally(() => {
         if (disposed || mine !== seq) return;
         clearTimeout(loadingTimer);
-        showLoading = false;
+        // 还没取到、也没出错：会话还没打开完，过一会儿再问
+        showLoading = !options && !failed;
         draw();
       });
     ctx
@@ -217,14 +304,21 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
       .catch(() => {});
   };
 
+  /** 新会话的默认（或者它的思考力度）可能变了：各个工作区记着的作废 */
+  const forgetDefaults = () => {
+    for (const m of [known, labels]) for (const k of [...m.keys()]) if (k.endsWith("\u0000")) m.delete(k);
+  };
   const choose = async (r: Row) => {
     // 列出来的还是上一个会话的：r.current 不作数，等这个会话的取回来
     if (pending || !fresh()) return;
     if (r.current) return pop?.close();
     pending = key(r);
+    const forKey = ctxKey();
     draw();
     try {
       await ctx.call("models@1", "choose", [r.group, r.name, ...sessionArgs()]);
+      forgetDefaults();
+      chose = forKey;
       pending = undefined;
       if (disposed) return;
       pop?.close();
@@ -237,12 +331,13 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
   };
   const chooseEffort = async (effort: string | undefined) => {
     const r = current();
-    if (!r || pending) return;
+    if (!r || pending || !fresh()) return;
     if ((r.effort ?? undefined) === effort) return pop?.close();
     pending = `effort\u0000${effort ?? ""}`;
     draw();
     try {
       await ctx.call("models@1", "setEffort", effort === undefined ? [r.group, r.name] : [r.group, r.name, effort]);
+      forgetDefaults();
       pending = undefined;
       if (disposed) return;
       pop?.close();
@@ -445,20 +540,23 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
     if (!options?.current) queueMicrotask(() => search?.focus());
   };
 
+  recall();
   drawButton();
-  // 换了工作区、会话：马上重新取（按钮先显示省略号）；语言变了、工作区的 jade 重启了：稍等一下合在一起取。
+  // 换了工作区、会话：马上重新取（按钮先用上回的）；语言变了、工作区的 jade 重启了：稍等一下合在一起取。
   // 模型换了（别处换的、/model、一轮结束时）由 models@1 的事件告诉
   let lastKey = ctxKey();
   const offCtx = ctx.subscribe(() => {
     clearTimeout(prefetchTimer);
     if (ctxKey() !== lastKey) {
       lastKey = ctxKey();
+      recall();
       draw();
       load();
       return;
     }
     drawButton();
-    prefetchTimer = setTimeout(load, 150);
+    // 会话刚打开完：马上问，不用等
+    prefetchTimer = setTimeout(load, fresh() ? 150 : 0);
   });
   const offEvents = ctx.on("models@1", () => load());
   load();
@@ -467,6 +565,8 @@ export function renderModelPicker(root: HTMLElement, ctx: WebContext): () => voi
     disposed = true;
     clearTimeout(loadingTimer);
     clearTimeout(prefetchTimer);
+    clearTimeout(guessTimer);
+    clearTimeout(retryTimer);
     offCtx();
     offEvents();
     pop?.close();

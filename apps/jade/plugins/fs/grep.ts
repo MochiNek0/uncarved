@@ -7,7 +7,7 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { Tool } from "uncarved";
-import { display, listFiles, skipDirs, statOrUndefined } from "./fs.ts";
+import { display, incomplete, listFiles, skipDirs } from "./fs.ts";
 import { globMatcher, spawn, text, type Proc } from "./sys.ts";
 
 const MAX_MATCHES = 200;
@@ -52,6 +52,8 @@ interface Found {
   files: FileHits[];
   /** 因为达到上限而提前停下 */
   truncated: boolean;
+  /** 读不了的目录、文件 */
+  unread: string[];
 }
 
 export function grepTool(cwd: string, opts: GrepOptions = {}): Tool {
@@ -129,7 +131,7 @@ export function grepTool(cwd: string, opts: GrepOptions = {}): Tool {
       const lines = format(cwd, found, search).split("\n");
       const limit = Number(head_limit);
       if (limit > 0 && lines.length > limit) lines.splice(limit, Infinity, `(showing the first ${limit} of ${lines.length} lines)`);
-      return { content: lines.join("\n") };
+      return { content: lines.join("\n") + (found.truncated ? "" : incomplete(cwd, found.unread)) };
     },
   };
 }
@@ -276,7 +278,9 @@ async function ripgrepOnce(rg: string, s: Search, sorted: boolean): Promise<Foun
     if (!stopped && code === 2 && /regex parse error|error parsing regex|look-?around|backreference/i.test(err)) return undefined;
     // 和 JS 搜索一样按路径排
     files.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
-    return { files, truncated: stopped };
+    // "rg: 路径: Permission denied (os error 13)"，中间还可能有一句 "IO error for operation on 路径: "；找文件和读文件之间被删掉的（os error 2）不算
+    const unread = code === 2 ? [...err.matchAll(/^rg: (.+?): [^\r\n]*\(os error (\d+)\)\r?$/gm)].filter((m) => m[2] !== "2").map((m) => path.resolve(m[1]!)) : [];
+    return { files, truncated: stopped, unread };
   } finally {
     s.signal.removeEventListener("abort", kill);
   }
@@ -288,10 +292,14 @@ async function ripgrepOnce(rg: string, s: Search, sorted: boolean): Promise<Foun
 const READ_AHEAD = 16;
 
 /** 读出可以搜的文本；不存在（git 列出的文件可能已在工作区删除）、太大、二进制的返回 undefined */
-async function readSearchable(file: string): Promise<Buffer | undefined> {
-  const info = await statOrUndefined(file);
+async function readSearchable(file: string, unread: string[]): Promise<Buffer | undefined> {
+  const failed = (e: NodeJS.ErrnoException) => {
+    if (e.code !== "ENOENT") unread.push(file);
+    return undefined;
+  };
+  const info = await stat(file).catch(failed);
   if (!info?.isFile() || info.size > MAX_FILE_BYTES) return undefined;
-  const buf = await readFile(file).catch(() => undefined);
+  const buf = await readFile(file).catch(failed);
   return buf && !buf.includes(0) ? buf : undefined;
 }
 
@@ -315,9 +323,10 @@ async function jsGrep(s: Search): Promise<Found> {
   // 和 ripgrep 的 --glob 一致：不含 / 的模式（"*.ts"）匹配任意深度的文件名
   const filter = s.include ? await globMatcher(s.include.includes("/") ? s.include : `**/${s.include}`) : undefined;
   const files: FileHits[] = [];
+  const unread: string[] = [];
   let matches = 0;
   const single = (await stat(s.root)).isFile();
-  const candidates = single ? [s.root] : await listFiles(s.root, s.signal);
+  const candidates = single ? [s.root] : await listFiles(s.root, s.signal, unread);
   const sorted = Array.isArray(candidates) ? [...candidates].sort() : candidates;
   const wanted = async function* () {
     for await (const file of sorted) {
@@ -325,7 +334,7 @@ async function jsGrep(s: Search): Promise<Found> {
       yield file;
     }
   };
-  for await (const [file, buf] of ordered(wanted(), READ_AHEAD, readSearchable)) {
+  for await (const [file, buf] of ordered(wanted(), READ_AHEAD, (file) => readSearchable(file, unread))) {
     s.signal.throwIfAborted();
     if (!buf) continue;
     const all = buf.toString("utf8").split(/\r?\n/);
@@ -344,7 +353,7 @@ async function jsGrep(s: Search): Promise<Found> {
       if (matches > MAX_MATCHES) break;
     }
     if (hits.count > 0) files.push(hits);
-    if (enough(s, files, matches)) return { files, truncated: true };
+    if (enough(s, files, matches)) return { files, truncated: true, unread };
   }
-  return { files, truncated: false };
+  return { files, truncated: false, unread };
 }

@@ -25,13 +25,19 @@ export const WRAP_UP_NOTE =
   "Reply to the user now: summarize what you did, the current state of any files you changed (including anything left half-done), and what remains.";
 export const WRAP_UP_TOOL_REASON = "The step limit for this turn has been reached; tools are disabled. Reply to the user with your summary instead.";
 
+/**
+ * jade/shell 说后台命令结束了的消息：接着做原来的事，不是新的输入。不重新计数，否则不停地放后台命令就绕过了上限；
+ * 正在收尾时并进来的也不解除收尾
+ */
+const continues = (content: readonly Block[]) => content.length > 0 && content.every((b) => b.kind === "text" && b.origin.by === "plugin" && b.origin.id === "jade/shell");
+
 /** 本轮（最近一条用户输入之后）模型已经回复了几次 */
 export function stepsThisTurn(s: State): number {
   let steps = 0;
   for (let i = s.messages.length - 1; i >= 0; i--) {
     const m = s.messages[i]!;
     if (m.role === "assistant") steps++;
-    else if (m.content.some((b) => b.kind !== "tool_result")) break;
+    else if (m.content.some((b) => b.kind !== "tool_result") && !continues(m.content)) break;
   }
   return steps;
 }
@@ -103,7 +109,7 @@ export default definePlugin({
       fn: (e) => {
         if (e.type === "input.received") {
           const input = e.data as UserInput;
-          if (input.kind !== "message") return;
+          if (input.kind !== "message" || continues(input.content)) return;
           limit = max;
           const b = input.content[0];
           wrappingUp = pending !== undefined && input.content.length === 1 && b!.origin.by === "plugin" && b!.origin.id === ctx.plugin;

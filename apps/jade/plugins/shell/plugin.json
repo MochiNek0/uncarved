@@ -14,6 +14,18 @@
   "config": {
     "shell": {
       "description": "the shell the bash tool and shell@1 run; default $JADE_SHELL, else bash (Git Bash on Windows)"
+    },
+    "onTimeout": {
+      "default": "background",
+      "description": "what happens to a command still running at its timeout: \"background\" moves it to the background, where it may run up to 30 minutes in all; \"kill\" stops it. Sub-agents, -p and --serve always stop it"
+    },
+    "wake": {
+      "default": true,
+      "description": "when a background command ends by itself while the agent is idle, start a turn so it continues with the result; false only leaves it a note"
+    },
+    "maxWakes": {
+      "default": 10,
+      "description": "how many times in a row background commands may start a turn before you say something"
     }
   }
 }

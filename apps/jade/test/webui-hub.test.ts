@@ -217,8 +217,13 @@ test("a session's notices reach only the pages that have it open; its state is s
   await emit("status", { plugin: "gone", segment: { text: "x" } });
   await emit("status", { plugin: "gone" });
   await emit("job/add", { job: 1, title: "build", done: false });
-  await emit("delta", { kind: "text", text: "hel" });
-  await emit("delta", { kind: "text", text: "lo" });
+  // 正在生成的回复：思考换成正式的了，正文合成一段，工具只留最新的
+  await emit("delta", { kind: "thinking", part: 0, text: "hm" });
+  await emit("delta", { kind: "text", part: 1, text: "hel" });
+  await emit("delta", { kind: "text", part: 1, text: "lo" });
+  await emit("delta", { kind: "tool", part: 2, text: "", name: "write", call: "write", chars: 0 });
+  await emit("delta", { kind: "tool", part: 2, text: "", name: "write", call: "write(a)", chars: 9 });
+  await emit("item/add", { item: { kind: "thinking", id: "k1", seq: 1, text: "hm" } });
   await b.call("ping");
   // 哪些会话开着（sessions/open）每一页都要知道，别的不给
   const notices = () => b.got.filter((m) => m.method && m.method !== "sessions/open");
@@ -231,8 +236,18 @@ test("a session's notices reach only the pages that have it open; its state is s
   expect(caught).toEqual([
     ["status", { session, plugin: "p", segment: { text: "one" } }],
     ["job/add", { session, job: 1, title: "build", done: false }],
-    ["delta", { session, kind: "text", text: "hello" }],
+    ["delta", { session, kind: "text", part: 1, text: "hello" }],
+    ["delta", { session, kind: "tool", part: 2, text: "", name: "write", call: "write(a)", chars: 9 }],
   ]);
+
+  // 几个工具同时在写，先开始的不一定先到：按名字去掉（和页面一样）
+  await emit("delta", { kind: "tool", part: 3, text: "", name: "read", call: "read(b)", chars: 5 });
+  await emit("item/add", { item: { kind: "tool", id: "t1", seq: 2, toolUseId: "t1", name: "read", state: "running" } });
+  const c = await page();
+  await c.init();
+  await c.call("session/open", { resume: session });
+  await c.call("ping");
+  expect(c.got.filter((m) => m.method === "delta").map((m) => m.params!.name)).toEqual(["write"]);
 
   // 放回输入框的字只给最后动手的那一页
   await b.call("session/submit", { session, text: "hi" });

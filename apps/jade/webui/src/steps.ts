@@ -1,5 +1,6 @@
 // 对话里的过程收成一组：连着的工具调用、思考、插件事件是一组，平时只有一行摘要，点开是一行一步。
-// 要人看的（等审批、出错、被拒、改了文件的 diff）不收进组：照旧是卡片，把组断开。只有一步的不成组。
+// 要人看的（等审批、改了文件的 diff）不收进组：照旧单独一行，把组断开。只有一步的不写摘要，直接画那一步。
+// 出错、被拒的一步照样在组里：模型看得到原因，多半自己换个办法接着做，不用打断看的人；摘要里说一句有几次。
 
 import { messages } from "./i18n.ts";
 import type { CardBlock, Item, Text } from "./protocol.ts";
@@ -9,10 +10,14 @@ const m = messages(
   {
     toolCalls: (n: number) => `${n} tool call${n === 1 ? "" : "s"}`,
     steps: (n: number) => `${n} steps`,
+    failed: (n: number) => `${n} failed`,
+    denied: (n: number) => `${n} denied`,
   },
   {
     toolCalls: (n) => `${n} 次工具调用`,
     steps: (n) => `${n} 步`,
+    failed: (n) => `${n} 次未成功`,
+    denied: (n) => `${n} 次被拒`,
   },
 );
 
@@ -23,7 +28,7 @@ const isStep = (i: Item): boolean => i.kind === "tool" || i.kind === "thinking" 
 /** 要人看的工具项：不收进组 */
 export function standsOut(i: Item): boolean {
   if (i.kind !== "tool") return false;
-  return i.state === "awaiting" || i.state === "error" || i.state === "denied" || (i.card?.some((b) => b.type === "diff") ?? false) || answersOf(i) !== undefined;
+  return i.state === "awaiting" || (i.card?.some((b) => b.type === "diff") ?? false) || answersOf(i) !== undefined;
 }
 
 /** 回答过的问题（ask_user 的 answers 卡片）：对话里画成用户那一边的气泡，不收进组 */
@@ -74,15 +79,14 @@ export function sameSegment(a: Segment, b: Segment): boolean {
   return !("steps" in b) && a.item === b.item;
 }
 
-/** 按顺序切成段：key 稳定（组用它第一项的 id），往后加项时组还是那个组。busy：会话在跑，最后一组算正在进行 */
-export function segments(items: readonly Item[], busy: boolean): Segment[] {
+/** 按顺序切成段：key 稳定（组用它第一项的 key，一步的也算组：来了第二步还是它），往后加项时组还是那个组。busy：会话在跑，最后一组算正在进行 */
+export function segments(items: readonly Item[], busy: boolean, keyOf: (i: Item) => string = (i) => i.id): Segment[] {
   const out: Segment[] = [];
   let run: Item[] = [];
   const flush = (last: boolean) => {
-    if (run.length === 1) out.push({ key: run[0]!.id, item: run[0]! });
-    else if (run.length > 1) {
+    if (run.length > 0) {
       const running = run.some((i) => i.kind === "tool" && (i.state === "running" || i.state === "awaiting"));
-      out.push({ key: `steps:${run[0]!.id}`, steps: run, live: running || (last && busy) });
+      out.push({ key: `steps:${keyOf(run[0]!)}`, steps: run, live: running || (last && busy) });
     }
     run = [];
   };
@@ -92,7 +96,7 @@ export function segments(items: readonly Item[], busy: boolean): Segment[] {
       continue;
     }
     flush(false);
-    out.push({ key: i.id, item: i });
+    out.push({ key: keyOf(i), item: i });
   }
   flush(true);
   return out;
@@ -102,24 +106,29 @@ export function segments(items: readonly Item[], busy: boolean): Segment[] {
 export function summary(steps: readonly Item[]): { label: string; detail: string } {
   const counts = new Map<string, number>();
   let tools = 0;
+  let failed = 0;
+  let denied = 0;
   for (const i of steps) {
     if (i.kind === "tool") {
       tools++;
+      if (i.state === "error") failed++;
+      else if (i.state === "denied") denied++;
       counts.set(i.name, (counts.get(i.name) ?? 0) + 1);
     } else if (i.kind === "event") counts.set(i.plugin, (counts.get(i.plugin) ?? 0) + 1);
   }
   const label = tools > 0 ? m().toolCalls(tools) : m().steps(steps.length);
-  const detail = [...counts].map(([name, n]) => (n > 1 ? `${name} ${n}` : name)).join(" · ");
+  const detail = [...[...counts].map(([name, n]) => (n > 1 ? `${name} ${n}` : name)), ...(failed ? [m().failed(failed)] : []), ...(denied ? [m().denied(denied)] : [])].join(" · ");
   return { label, detail };
 }
 
 /** 会话正在做什么：每种的动画不一样（ui/Pulse.tsx）。不在跑时 undefined */
 export type Doing = "waiting" | "thinking" | "writing" | "tool" | "awaiting";
 
-export function doing(s: { busy?: string; attention: boolean; delta?: { kind: "text" | "thinking" }; items: readonly Item[] }): Doing | undefined {
+export function doing(s: { busy?: string; attention: boolean; live: readonly { kind: "assistant" | "thinking" | "tool" }[]; items: readonly Item[] }): Doing | undefined {
   if (!s.busy) return undefined;
   if (s.attention) return "awaiting";
-  if (s.delta) return s.delta.kind === "thinking" ? "thinking" : "writing";
+  const now = s.live.at(-1);
+  if (now) return now.kind === "assistant" ? "writing" : now.kind;
   const last = s.items[s.items.length - 1];
   if (last?.kind === "tool" && last.state === "awaiting") return "awaiting";
   if (last?.kind === "tool" && last.state === "running") return "tool";

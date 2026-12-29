@@ -1085,6 +1085,7 @@ describe("each session uses its own model", () => {
 
   test("a turn keeps its model when the session switches models mid-turn; its sub-agent uses it too; the next turn uses the new one", async () => {
     const { host, models } = await setup(ENV_A, ["task"]);
+    const picked: unknown[] = [];
     let main = 0;
     let s: Awaited<ReturnType<typeof host.sessions.open>> | undefined;
     respond = async (url, init) => {
@@ -1092,6 +1093,10 @@ describe("each session uses its own model", () => {
       if (String(init.body).includes("sub-agent for a coding agent")) {
         // 子 Agent 在跑的时候换模型
         await models.choose!(B, "m2", s!.id);
+        // 这一轮还是 m1；选择器里两处都是新选的
+        expect(models.current(s!.id)!.model).toBe("m1");
+        const o = await models.options!(s!.id);
+        picked.push(o.current, ...(o.groups ?? []).flatMap((g) => g.models.filter((m) => m.current).map((m) => m.name)));
         return sse({ content: "report" }, "stop");
       }
       if (++main === 1) {
@@ -1106,6 +1111,7 @@ describe("each session uses its own model", () => {
       expect(models.current(s.id)!.model).toBe("m2");
       // 第一次请求、子 Agent、拿到报告之后的那次请求都是这一轮开始时的模型
       expect(sent()).toEqual(["a.example m1", "a.example m1", "a.example m1"]);
+      expect(picked).toEqual(["m2", "m2"]);
       await s.send(hi);
       expect(sent().at(-1)).toBe("b.example m2");
     } finally {
@@ -1167,7 +1173,19 @@ describe("each session uses its own model", () => {
       }
       expect(changed).toBe(1);
       await models.saveService!({ id: "b", kind: "openai-compat", baseURL: "https://b.example/v1", apiKey: "new", models: [{ name: "m2" }] });
+      // 恢复的过程中一直问：要么说没打开，要么就是它自己的，不能给出默认的（界面会先显示错的再变）
+      const seen = new Set<string | undefined>();
+      let opening = true;
+      const asking = (async () => {
+        while (opening) {
+          seen.add(await models.options!(first.id).then((o) => [o.current, ...(o.groups ?? []).flatMap((g) => g.models.filter((m) => m.current).map((m) => m.name))].find((x) => x !== "m2") ?? "m2", (e: Error) => e.message));
+          await new Promise((r) => setImmediate(r));
+        }
+      })();
       const resumed = await host.sessions.open({ resume: first.id });
+      opening = false;
+      await asking;
+      expect([...seen].filter((x) => x !== "m2" && !x?.includes("no open session"))).toEqual([]);
       expect(models.current(resumed.id)!.model).toBe("m2");
       // 选择列表里也标着它
       const marked = (await models.catalog!(resumed.id)).flatMap((x) => x.models.filter((m) => m.current).map((m) => m.name));

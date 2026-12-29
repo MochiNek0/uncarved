@@ -223,6 +223,35 @@ describe("jade/undo in a session", () => {
     expect(plain(await run())).toBe("Nothing to undo.");
   }, 90_000);
 
+  test("snapshots do not run the hooks of the user's global git config", async () => {
+    const { cwd, host, shared, send } = await setup();
+    const home = await mkdtemp(path.join(tmpdir(), "jade-git-hooks-"));
+    const before = process.env.GIT_CONFIG_GLOBAL;
+    try {
+      const slash = (p: string) => p.replaceAll("\\", "/");
+      const fired = path.join(home, "fired");
+      await writeFile(path.join(home, "post-index-change"), `#!/bin/sh\necho x >> '${slash(fired)}'\n`, { mode: 0o755 });
+      await writeFile(path.join(home, "config"), `[core]\n\thooksPath = ${slash(home)}\n`);
+      process.env.GIT_CONFIG_GLOBAL = path.join(home, "config");
+      const git = (...args: string[]) => Bun.spawnSync(["git", ...args], { cwd, env: process.env });
+      git("init", "-q");
+      await writeFile(path.join(cwd, "a.txt"), "a\n");
+      git("add", "-A");
+      // 这个 hook 确实装上了
+      expect(existsSync(fired)).toBe(true);
+      await rm(fired);
+      shared.script.push(use("u1", "bash", { command: "printf 'b\\n' > a.txt" }), say("done"));
+      const s = await host.sessions.open();
+      await send(s, "do it");
+      expect(await readFile(path.join(cwd, "a.txt"), "utf8")).toBe("b\n");
+      expect(existsSync(fired)).toBe(false);
+    } finally {
+      if (before === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = before;
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("failed and denied writes leave nothing to undo", async () => {
     const { host, shared, send, run } = await setup();
     // a.txt 不存在：edit_file 失败
@@ -315,6 +344,38 @@ describe("jade/undo with shell commands from the turn's end, sub-agents and /sh"
     expect(existsSync(file("other.txt"))).toBe(false);
     expect(await readFile(file("notes.txt"), "utf8")).toBe("mine");
   }, 90_000);
+
+  test("a turn and the ones a background command woke are undone together; a file changed in between is asked about", async () => {
+    const { host, shared, send, undo, file } = await repo();
+    shared.script.push(
+      use("u1", "bash", { command: "printf agent > other.txt; printf one > kept.txt" }),
+      use("u2", "bash", { command: "sleep 3", run_in_background: true }),
+      say("waiting"),
+      use("u3", "bash", { command: "printf two > kept.txt" }),
+      say("done"),
+    );
+    const s = await host.sessions.open();
+    await send(s, "do it");
+    await writeFile(file("other.txt"), "edited by me");
+    for (let i = 0; i < 200 && shared.requests.length < 5; i++) await Bun.sleep(100);
+    await s.idle();
+    expect(await readFile(file("kept.txt"), "utf8")).toBe("two");
+    shared.answers.push("yes");
+    expect(plain(await undo())).toContain("Undid the last turn (2 files):");
+    expect(shared.asked).toEqual(["other.txt changed since the agent wrote it. Undo anyway and discard those changes too?"]);
+    expect(await readFile(file("kept.txt"), "utf8")).toBe("original\n");
+    expect(existsSync(file("other.txt"))).toBe(false);
+    expect(plain(await undo())).toContain("Nothing to undo.");
+  }, 90_000);
+
+  test("/undo says when a background command kept going after the turn", async () => {
+    const { host, shared, send, undo } = await repo();
+    shared.script.push(use("u1", "bash", { command: "printf agent > kept.txt" }), use("u2", "bash", { command: "sleep 30", run_in_background: true }), say("done"));
+    const s = await host.sessions.open();
+    await send(s, "do it");
+    shared.answers.push("yes");
+    expect(plain(await undo())).toContain("Background command bg1 (still running) kept going after the turn; what it changed since then is not undone.");
+  }, 60_000);
 
   test("undo@1 gives a turn's changed files and their content before and after it, even when they changed since", async () => {
     const { host, shared, send, file } = await repo();

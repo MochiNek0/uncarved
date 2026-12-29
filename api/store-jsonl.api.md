@@ -72,7 +72,8 @@ export declare class JsonlLogStore implements LogStore {
      * 删掉这些会话（用户要删的），连同它们的子会话（日志里 parent 是它的，一层层往下）；返回删掉的会话 ID。
      * 只顺着 parent 往下找，不像 prune 那样按任意引用连成组：复制出的会话（分叉）带着原会话的 child 引用，按组删会把原会话也删掉。
      * 子会话还被留下的日志引用（例如分叉里复制来的 child）时留着它，引用总能解析到。
-     * 一个会话连同子会话里有正在写（有锁文件）或 keep 的时，这个会话整个不删。删完同样清理没人引用的内容文件
+     * 一个会话连同子会话里有正在写（有锁文件）或 keep 的时，这个会话整个不删。删完再清理它们用过、现在没人引用的内容文件；
+     * 别的没人引用的留给 prune。第一次要读一遍全部日志，之后只读变了的；给空的列表就是先读好，接着的删除不用等
      */
     delete(sessionIds: readonly string[], opts?: {
         keep?: (sessionId: string) => boolean;

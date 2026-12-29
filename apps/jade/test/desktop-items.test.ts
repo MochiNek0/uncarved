@@ -24,6 +24,23 @@ function run(renderer: Omit<ToolRenderer, "tool">, text = "done", isError = fals
   return { item: last as Extract<Item, { kind: "tool" }>, items };
 }
 
+test("a reply's thinking and text are items in the order they were written; blocks of a kind in a row are one", () => {
+  const got: Item[] = [];
+  const items = new Items({ cwd: process.cwd(), renderers: { forTool: () => undefined, forEvent: () => undefined } as unknown as Renderers, live: true, warn: () => {}, emit: (_op, item) => got.push(item) });
+  const b = (kind: string, text: string) => ({ kind, text, origin, trust: "trusted" });
+  const content = [b("thinking", "one"), b("text", " \n"), b("text", "a"), b("text", "b"), b("thinking", "two"), b("text", "c")];
+  items.event({ origin: { by: "host" }, seq: 7, type: "model.responded", data: { content } } as unknown as LogEvent);
+  expect(got.map((i) => [i.id, "text" in i && i.text])).toEqual([["k7", "one"], ["a7", "a\nb"], ["k7.1", "two"], ["a7.1", "c"]]);
+});
+
+test("the call line of arguments still being written: only the name when the renderer cannot do with what is there", () => {
+  const line = (r: Omit<ToolRenderer, "tool">, input: Record<string, unknown>) => run(r).items.callPreview("t", input);
+  const bare = [{ text: "t", style: "bold" as const }];
+  expect(line({ summary: (i) => (i as { path: string }).path }, { path: "a.ts" })).toEqual([...bare, "(", "a.ts", ")"]);
+  expect(line({ summary: (i) => `${(i as { path?: string }).path}` }, { other: 1 })).toEqual(bare);
+  expect(line({ call: (i) => (i as { list: string[] }).list.join() }, { path: "a.ts" })).toEqual(bare);
+});
+
 describe("errors", () => {
   test("a short error is still expandable: the full text is the expanded content, styled as an error", () => {
     const { item, items } = run({}, "boom: bad path", true);

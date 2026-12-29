@@ -3,6 +3,7 @@
 import { ProviderError, type ModelRequest, type ModelResponse, type Provider } from "uncarved";
 import type { FetchedModel } from "./types.ts";
 import { parseTokens } from "./config.ts";
+import { modelFetch } from "./fetch.ts";
 
 /** 默认的重试等待：一次比一次久，最长 3 分钟 */
 export const RETRY_DELAYS_MS = [2, 5, 10, 20, 30, 45, 60, 120, 180].map((s) => s * 1000);
@@ -331,7 +332,7 @@ export function rpmFromEnv(env: Env = process.env): number | undefined {
 
 /**
  * JADE_IDLE_TIMEOUT：多少秒没收到模型服务的任何数据（等响应头、流中两段数据之间）就中断并重试；0 表示不限。
- * 不设时用 provider 的默认值（90 秒）。只对 OpenAI 和 OpenAI 兼容服务生效，Claude 由 SDK 自己处理超时
+ * 不设时用 provider 的默认值（5 分钟）
  */
 export function idleTimeoutFromEnv(env: Env = process.env): number | undefined {
   const text = env.JADE_IDLE_TIMEOUT?.trim();
@@ -511,6 +512,7 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
     if (!env.OPENAI_API_KEY) throw new Error("OPENAI_API_KEY is required for the openai provider");
     const { openaiResponsesProvider } = await import("./vendor.ts");
     return openaiResponsesProvider({
+      fetch: modelFetch,
       baseURL: env.OPENAI_BASE_URL ?? "https://api.openai.com/v1",
       apiKey: env.OPENAI_API_KEY,
       model: env.OPENAI_MODEL ?? "gpt-5",
@@ -529,6 +531,7 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
     if (!env.OPENAI_COMPAT_MODEL) throw new Error("OPENAI_COMPAT_MODEL is required when OPENAI_COMPAT_BASE_URL is set");
     const { openaiCompatProvider } = await import("./vendor.ts");
     return openaiCompatProvider({
+      fetch: modelFetch,
       baseURL: env.OPENAI_COMPAT_BASE_URL,
       apiKey: env.OPENAI_COMPAT_API_KEY,
       model: env.OPENAI_COMPAT_MODEL,
@@ -543,12 +546,14 @@ export async function providerFromEnv(env: Env = process.env, headers?: Record<s
   const { anthropicProvider } = await import("./vendor.ts");
   // 地址和密钥从 env 取，不让 SDK 自己读 process.env：ctx.complete 指定的保存过的模型，env 不是 process.env
   return anthropicProvider({
+    fetch: modelFetch,
     apiKey: env.ANTHROPIC_API_KEY,
     baseURL: env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com",
     model: env.ANTHROPIC_MODEL,
     // 不设时 provider 用 high；JADE_THINKING=off 且没设时不发 effort
     effort: effort as "low" | "medium" | "high" | "xhigh" | "max" | undefined,
     maxTokens,
+    idleTimeoutMs,
     fallbacks: fallbacksFromEnv(env),
     thinking: thinkingFromEnv(env),
     documents,

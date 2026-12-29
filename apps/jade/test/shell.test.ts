@@ -80,6 +80,17 @@ describe("bash", () => {
     expect(text.length).toBeLessThan(31_000);
   }, 20_000);
 
+  test("cutting large output does not leave half an emoji", async () => {
+    const cwd = await workspace();
+    const tool = shellTool({ cwd });
+    // 前面多一个字母，两头的切口都落在 emoji 中间
+    for (const pad of ["", "a"]) {
+      const r = await tool.execute({ command: `printf '${pad}'; printf '\\360\\237\\230\\200%.0s' $(seq 20000)` }, ctx());
+      expect(r.content).toMatch(/characters omitted/);
+      expect(r.content as string).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/);
+    }
+  }, 20_000);
+
   test("stdout and stderr share one output limit; a short stream is kept whole", async () => {
     const cwd = await workspace();
     const tool = shellTool({ cwd });
@@ -99,6 +110,22 @@ describe("bash", () => {
     const r = await shell.run!("echo hi | cat | grep -c hi; find . -maxdepth 0", { timeoutMs: 20_000 });
     expect(r.code).toBe(0);
     expect(r.output.trim()).toBe("1\n.");
+  }, 30_000);
+
+  test("a background shell's dropped output is not cut in the middle of an emoji", async () => {
+    const shell = shellTools({ cwd: await workspace() });
+    const exec = async (name: string, input: unknown) => (await shell.tools.find((t) => t.name === name)!.execute(input, ctx())).content as string;
+    try {
+      // 60 万个表情（各占两个字符）加三个字符：留下的一百万个字符从半个表情开始
+      await exec("bash", { command: `yes 😀 | head -n 600000 | tr -d '\\n'; echo xy; sleep 30`, run_in_background: true });
+      for (let i = 0; i < 100 && !shell.list()[0]; i++) await Bun.sleep(100);
+      await Bun.sleep(3000);
+      const out = await exec("bash_output", { id: "bg1" });
+      expect(out).toContain("earlier characters were dropped");
+      expect(out).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/);
+    } finally {
+      shell.shutdown();
+    }
   }, 30_000);
 
   test("background shells return at once; bash_output reads new output; kill_shell stops them", async () => {
@@ -142,7 +169,7 @@ describe("bash", () => {
       await bash.execute({ command: "sleep 30", run_in_background: true }, ctx());
       for (let i = 0; i < 50 && exits.length === 0; i++) await Bun.sleep(100);
       expect(shell.list()).toEqual([
-        { id: "bg1", command: "exit 3", status: "exited with code 3" },
+        { id: "bg1", command: "exit 3", status: "exited with code 3", endedAt: expect.any(Number) },
         { id: "bg2", command: "sleep 30", status: "running" },
       ]);
       expect(await shell.kill("bg2")).toBe(true);
@@ -213,22 +240,20 @@ describe("shell@1", () => {
 describe("jade/shell in a session", () => {
   afterEach(cleanup);
 
-  test("a background command that ends is announced to the user and noted for the model; /shells lists it", async () => {
+  test("a background command that ends is announced to the user and told to the model; /shells lists it", async () => {
     const w = await scriptedHost();
-    w.shared.script.push(use("u1", "bash", { command: "exit 3", run_in_background: true }), say("started"));
+    w.shared.script.push(use("u1", "bash", { command: "exit 3", run_in_background: true }), say("started"), say("ok"));
     const s = await w.host.sessions.open();
     await w.send(s, "start it");
-    for (let i = 0; i < 50 && !w.shared.notes.some((n) => n.includes("bg1")); i++) await Bun.sleep(100);
-    expect(w.shared.notes).toContain("Background shell bg1 (exit 3) exited with code 3");
+    for (let i = 0; i < 100 && w.shared.requests.length < 3; i++) await Bun.sleep(100);
+    await s.idle();
+    expect(w.shared.notes.some((n) => n.startsWith("Background shell bg1 (exit 3) exited with code 3"))).toBe(true);
     const shells = w.host.service<Commands>("commands@1")!.get("shells")!.command;
     const c: CommandContext = { signal: new AbortController().signal, ui: w.host.service<UI>("ui@1")!, sessions: w.host.sessions, print: () => {} };
     expect(await shells.run("", c)).toBe("bg1  exited with code 3  exit 3");
     expect(await shells.run("kill bg7", c)).toBe("There is no background command bg7.");
-    // 模型下一次请求时看到说明。命令可能在第一轮的第二次请求前就结束了（macOS 上常见），那时说明附在工具结果那条消息后面，
-    // 所以在整段对话里找，而不只看最后一条
-    w.shared.script.push(say("ok"));
-    await w.send(s, "and now?");
-    expect(w.shared.requests.at(-1)!.messages.map((m) => textOf(m.content)).join("\n")).toContain("[Note from jade] Background shell bg1 (exit 3) exited with code 3. Read its remaining output with bash_output.");
+    // 第一轮还没结束就并进去，结束了就唤醒：在整段对话里找，而不只看最后一条
+    expect(w.shared.requests.at(-1)!.messages.map((m) => textOf(m.content)).join("\n")).toContain("[Note from jade] Background shell bg1 (exit 3) exited with code 3. It produced no new output.");
   }, 30_000);
 
   test("a background command is listed in the frontend's background jobs with its output; the user can stop it there", async () => {

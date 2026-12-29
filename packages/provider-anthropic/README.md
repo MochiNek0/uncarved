@@ -27,6 +27,8 @@ const rt = await Runtime.create({
 | `client` | `new Anthropic({ maxRetries: 0 })` | 自定义 SDK 客户端（API key、base URL、代理等） |
 | `apiKey` | 环境变量 `ANTHROPIC_API_KEY` | 不给 `client` 时用它创建客户端 |
 | `baseURL` | 环境变量 `ANTHROPIC_BASE_URL`，再没有是官方地址 | 不给 `client` 时用它创建客户端 |
+| `fetch` | 全局的 `fetch` | 不给 `client` 时用它创建客户端 |
+| `idleTimeoutMs` | `300000` | 多久没收到任何数据（等响应头、流中两段数据之间，服务端的 ping 也算数据；还在上传也不算：超过 1 MB 的请求体分块上传，每传出一块重新计时，更小的按大小多等，每 64 KB 约 1 秒）就中断，抛出可重试的 `ProviderError`；`0` 表示不限。运行时自己的 `fetch` 另有时限（Node 和 Bun 的都是 5 分钟），要设得更长时用 `fetch` 传一个没有时限的。给了 `client` 时不起作用 |
 | `model` | `claude-opus-5-5` | |
 | `maxTokens` | `64000` | |
 | `effort` | `high` | `low` / `medium` / `high` / `xhigh` / `max` |
@@ -45,7 +47,7 @@ const rt = await Runtime.create({
 
 出错时抛出内核的 `ProviderError`，带 `retryable`、`status`、`retryAfterMs`，便于外层包装 Provider 做重试。
 
-**重试**：不给 `client` 时创建的客户端关掉了 SDK 自己的重试（`maxRetries: 0`），重试和限流交给外层包装的 Provider，避免两层重试的等待时间相乘。自己传 `client` 时也请设 `maxRetries: 0`，否则 SDK 会在开始接收流之前对 429、5xx 和连接错误自动重试 2 次。Provider 本身不设请求超时，中断靠调用方的 `signal`。
+**重试**：不给 `client` 时创建的客户端关掉了 SDK 自己的重试（`maxRetries: 0`），重试和限流交给外层包装的 Provider，避免两层重试的等待时间相乘。自己传 `client` 时也请设 `maxRetries: 0`，否则 SDK 会在开始接收流之前对 429、5xx 和连接错误自动重试 2 次。除了 `idleTimeoutMs` 的空闲超时，不设总的请求超时；中断靠调用方的 `signal`。
 
 ## 许可证
 

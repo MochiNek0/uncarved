@@ -8,7 +8,7 @@ import type { Block, Message } from "uncarved";
 import type { UI } from "../src/index.ts";
 import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import type { Renderers } from "../plugins/renderers/types.ts";
-import { compactor, compactThreshold, DEFAULT_CACHE, DERIVED_KEY, estimateTokens, isContextOverflow, parsePercent, parseTokens, TRIMMED, trimPaysOff, type CompactState } from "../plugins/compact/compact.ts";
+import { compactor, compactThreshold, DEFAULT_CACHE, DERIVED_KEY, estimateTokens, isContextOverflow, parsePercent, parseTokens, transcript, TRIMMED, trimPaysOff, type CompactState } from "../plugins/compact/compact.ts";
 import { say, cleanup, scriptedHost, textOf, use } from "./scripted-ui.ts";
 import { plain as plainText } from "../plugins/tui/screen.ts";
 import type { Text } from "@uncarved/jade-api";
@@ -298,6 +298,100 @@ describe("jade/compact in a session", () => {
     expect(shared.requests[2]!.tools).toEqual([]);
     expect(textOf(shared.requests[2]!.messages[0]!.content)).toContain("<transcript>");
     expect((s.state.derived[DERIVED_KEY] as CompactState).summary).toStartWith("SUMMARY");
+  });
+
+  test("after a switch to a model with a smaller window, the earlier model writes the summary", async () => {
+    const big = { kind: "scripted", model: "big", via: "a script", contextWindow: 200_000 };
+    const small = { ...big, model: "small", contextWindow: 30_000 };
+    const usage = { inputTokens: 100_000, outputTokens: 10 };
+    const run = async (saved: string[], ...summary: Parameters<typeof shared.script.push>) => {
+      const h = await scriptedHost();
+      shared = h.shared;
+      shared.described = { big, small };
+      shared.saved = saved;
+      shared.current = big;
+      const s = await h.host.sessions.open();
+      shared.script.push(say("A"), say("B", usage));
+      await h.send(s, "first");
+      await h.send(s, "second");
+      shared.current = small;
+      shared.script.push(...summary, say("C"));
+      await h.send(s, "third");
+      expect(textOf(s.state.messages.at(-1)!.content)).toBe("C");
+      expect((s.state.derived[DERIVED_KEY] as CompactState).summary).toStartWith("SUMMARY");
+      return (await s.history()).find((e) => e.type === "jade/compact/compacted")!.data as { byModel?: object };
+    };
+    let shared!: Awaited<ReturnType<typeof scriptedHost>>["shared"];
+    const cost = { inputTokens: 5, outputTokens: 1 };
+    // 花费算在写总结的那个模型上
+    expect((await run(["big", "small"], say("SUMMARY", cost))).byModel).toEqual({ big: cost });
+    expect(shared.modelOptions).toEqual(["big"]);
+    // 它失败了：现在的模型总结
+    expect((await run(["big", "small"], { error: "connection reset" }, say("SUMMARY", cost))).byModel).toBeUndefined();
+    expect(shared.modelOptions).toEqual(["big", undefined]);
+    // 之前的没保存过：complete 找不到它，不试
+    await run(["small"], say("SUMMARY"));
+    expect(shared.modelOptions).toEqual([undefined]);
+  });
+
+  test("a summary request that is too long is made shorter and tried again", async () => {
+    const { host, shared, send } = await scriptedHost();
+    const s = await host.sessions.open();
+    const long = "word ".repeat(20_000);
+    // 第二条回复比保留的部分还长：第一条要被总结掉
+    shared.script.push(say(long), say(long.repeat(2)), { error: OVERFLOW }, { error: OVERFLOW }, { error: OVERFLOW }, say("SUMMARY"), say("C"));
+    await send(s, "first");
+    await send(s, "second");
+    await send(s, "third");
+    expect(textOf(s.state.messages.at(-1)!.content)).toBe("C");
+    // 溢出的请求、三次总结（前两次太长）
+    const sizes = shared.requests.slice(3, 6).map((r) => textOf(r.messages[0]!.content).length);
+    expect(sizes[1]!).toBeLessThan(sizes[0]! / 1.9);
+    expect(sizes[2]!).toBeLessThanOrEqual(sizes[1]!);
+    // 展开对话里的那一行能看到摘要
+    const e = (await s.history()).find((x) => x.type === "jade/compact/compacted")!;
+    const out = host.service<Renderers>("renderers@1")!.forEvent("jade/compact/compacted")!.renderer.render(e.data)!;
+    expect(shown(out.details)).toStartWith("SUMMARY");
+
+    // 别的错误不缩短重试
+    shared.script.push({ error: OVERFLOW }, { error: "connection reset" });
+    const n = shared.requests.length;
+    await send(s, "fourth");
+    expect(shared.requests).toHaveLength(n + 2);
+  });
+
+  test("the transcript to summarize fits the room: tool output is cut first, then the middle is left out", () => {
+    const text = (role: "user" | "assistant", t: string): Message => ({ role, content: [{ kind: "text", text: t, origin: { by: "user" }, trust: "trusted" }] });
+    const result = (t: string): Message => ({ role: "user", content: [{ kind: "tool_result", toolUseId: "t", isError: false, content: [{ kind: "text", text: t, origin: { by: "runtime" }, trust: "untrusted" }], origin: { by: "runtime" }, trust: "untrusted" }] });
+    const history = [text("user", "the task"), ...Array.from({ length: 40 }, (_, i) => [text("assistant", `step ${i}`), result("x".repeat(3000))]).flat(), text("assistant", "the latest state")];
+    const size = (s: string) => estimateTokens([text("user", s)]);
+    expect(transcript(history)).toContain("x".repeat(2000));
+    const some = transcript(history, 8000);
+    expect(some).toContain("step 20");
+    expect(some).not.toContain("left out");
+    const little = transcript(history, 1000);
+    expect(size(little)).toBeLessThan(1200);
+    expect(little).toStartWith("[user] the task");
+    expect(little).toEndWith("the latest state");
+    expect(little).toMatch(/\[\d+ entries left out here/);
+  });
+
+  test("long Chinese messages are shortened to fit, they do not push the rest of the transcript out", () => {
+    const text = (role: "user" | "assistant", t: string): Message => ({ role, content: [{ kind: "text", text: t, origin: { by: "user" }, trust: "trusted" }] });
+    const size = (s: string) => estimateTokens([text("user", s)]);
+    const some = transcript([text("user", "the task"), text("assistant", "长".repeat(9000)), text("user", "change of plan"), text("assistant", "文".repeat(28_000))], 19_200);
+    expect(some).toContain("the task");
+    expect(some).toContain("change of plan");
+    expect(some).toContain("长".repeat(1000));
+    expect(some).toContain("文".repeat(1000));
+    expect(some).not.toContain("left out");
+    expect(size(some)).toBeLessThan(19_300);
+    // 截短了还是放不下：去掉中间的，头尾都在
+    const many = transcript([text("user", `任务${"长".repeat(9000)}`), ...Array.from({ length: 20 }, () => text("assistant", "中".repeat(9000))), text("user", `现在${"文".repeat(9000)}`)], 8000);
+    expect(many).toStartWith("[user] 任务");
+    expect(many).toContain("[user] 现在");
+    expect(many).toMatch(/\[\d+ entries left out here/);
+    expect(size(many)).toBeLessThan(8200);
   });
 
   test("a request that overflows the context window is compacted and retried once per input", async () => {

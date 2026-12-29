@@ -8,7 +8,7 @@ import type { SessionIndex } from "./types.ts";
 
 export default async function checkSessions(index: SessionIndex): Promise<void> {
   assert.equal(typeof index.list, "function", "sessions.list is a function");
-  for (const m of ["all", "rename", "subscribe"] as const) assert.ok(index[m] === undefined || typeof index[m] === "function", `sessions.${m} is a function when present`);
+  for (const m of ["all", "search", "rename", "subscribe"] as const) assert.ok(index[m] === undefined || typeof index[m] === "function", `sessions.${m} is a function when present`);
   const empty = path.join(os.tmpdir(), "jade-contract-check-no-sessions-here");
   assert.deepEqual(await index.list(empty), [], "a directory with no sessions lists none");
   if (index.all) {
@@ -22,6 +22,7 @@ export default async function checkSessions(index: SessionIndex): Promise<void> 
       for (const s of g.sessions) for (const k of ["id", "cwd", "title", "at"] as const) assert.equal(typeof s[k], "string", `a session summary has ${k}`);
     }
   }
+  if (index.search) assert.deepEqual(await index.search("  "), [], "an empty query finds nothing");
   // 还没进索引的会话也可以改名，不抛
   if (index.rename) await index.rename("contract-check-not-indexed", "");
   if (index.subscribe) {

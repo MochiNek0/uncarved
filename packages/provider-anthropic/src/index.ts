@@ -28,6 +28,13 @@ export interface AnthropicProviderOptions {
   apiKey?: string;
   /** 不给 client 时用来创建客户端；不给时 SDK 读 ANTHROPIC_BASE_URL，再没有就是官方地址 */
   baseURL?: string;
+  /** 不给 client 时用来创建客户端；默认全局的 fetch */
+  fetch?: typeof fetch;
+  /**
+   * 多久没收到任何数据（等响应头、流中两段数据之间，服务端的 ping 也算数据）就中断并重试，毫秒；0 表示不限。默认 DEFAULT_IDLE_TIMEOUT_MS。
+   * 给了 client 时不起作用：要在它的 fetch 上计时
+   */
+  idleTimeoutMs?: number;
   /** 默认 claude-opus-5-5 */
   model?: string;
   /** 默认 64000 */
@@ -69,7 +76,9 @@ export interface AnthropicProviderOptions {
 export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider {
   // SDK 自己的重试关掉：重试和限流归包装 Provider（宪法第九章、4.7），两层叠加会把等待时间乘上几倍，
   // SDK 遇到 429 自己重试也绕开了包装者的限流
-  const client = opts.client ?? new Anthropic({ apiKey: opts.apiKey, baseURL: opts.baseURL, maxRetries: 0 });
+  // SDK 等响应头最多 10 分钟，上传也算在里面：放到最长，只由下面的空闲计时管
+  const client = opts.client ?? new Anthropic({ apiKey: opts.apiKey, baseURL: opts.baseURL, maxRetries: 0, timeout: 2 ** 31 - 1, ...(opts.fetch ? { fetch: opts.fetch } : {}) });
+  const idleMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   const model = opts.model ?? "claude-opus-5-5";
   let replay = opts.replayReasoning ?? false;
   /** 带着没签名的 thinking 块时返回 500、去掉就成功的次数 */
@@ -84,7 +93,7 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
       if (reserved) throw new Error(`${PROVIDER_ID}: extra body must not set "${reserved}"`);
 
       const system = toSystem(req.system);
-      const open = (messages: MessageParam[]) => client.beta.messages.stream(
+      const open = (messages: MessageParam[], via: Anthropic, abort: AbortSignal) => via.beta.messages.stream(
         {
           model,
           max_tokens: opts.maxTokens ?? 64000,
@@ -109,18 +118,30 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
             : {}),
           messages,
         },
-        { signal, headers: mergeHeaders(opts.headers, ext.headers) },
+        { signal: abort, headers: mergeHeaders(opts.headers, ext.headers) },
       );
 
       const receive = async (messages: MessageParam[]): Promise<Anthropic.Beta.BetaMessage> => {
-        const stream = open(messages);
-        for await (const ev of stream) {
-          if (ev.type !== "content_block_delta") continue;
-          if (ev.delta.type === "text_delta") onDelta?.({ kind: "text", text: ev.delta.text });
-          else if (ev.delta.type === "thinking_delta") onDelta?.({ kind: "thinking", text: ev.delta.thinking });
-          else if (ev.delta.type === "input_json_delta") onDelta?.({ kind: "tool_input", text: ev.delta.partial_json });
+        // 计时放在 fetch 上而不是看流里的事件：SDK 不把 ping 交出来，模型想得久时会误以为断了
+        const idle = opts.client ? undefined : idleTimer(signal, idleMs);
+        try {
+          const stream = idle ? open(messages, client.withOptions({ fetch: watchedFetch(opts.fetch ?? fetch, idle) }), idle.signal) : open(messages, client, signal);
+          for await (const ev of stream) {
+            // 工具名在块开始时就有：参数还没来就知道要调用什么
+            if (ev.type === "content_block_start" && ev.content_block.type === "tool_use") onDelta?.({ kind: "tool_input", text: "", index: ev.index, name: ev.content_block.name });
+            if (ev.type !== "content_block_delta") continue;
+            if (ev.delta.type === "text_delta") onDelta?.({ kind: "text", text: ev.delta.text, index: ev.index });
+            else if (ev.delta.type === "thinking_delta") onDelta?.({ kind: "thinking", text: ev.delta.thinking, index: ev.index });
+            else if (ev.delta.type === "input_json_delta") onDelta?.({ kind: "tool_input", text: ev.delta.partial_json, index: ev.index });
+          }
+          return await stream.finalMessage();
+        } catch (err) {
+          // 超时也是中断，SDK 报成用户取消：换成超时的错误，才会重试
+          if (idle?.signal.aborted && !signal.aborted) throw idle.signal.reason;
+          throw err;
+        } finally {
+          idle?.stop();
         }
-        return stream.finalMessage();
       };
       const fail = (err: unknown) => toProviderError(err, signal, (client as { baseURL?: string }).baseURL);
       const toParams = (withReplay: boolean) => {
@@ -174,6 +195,131 @@ export function anthropicProvider(opts: AnthropicProviderOptions = {}): Provider
           : undefined,
       };
     },
+  };
+}
+
+/** 默认多久没收到任何数据就当作连接卡住。有的模型思考时几分钟不发任何数据，太短会中断正常的回复 */
+export const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
+
+/** 小的请求体上传按至少这么快算（字节/毫秒，约 0.5 Mbps） */
+const UPLOAD_BYTES_PER_MS = 64;
+/** 请求体比这大（字节）就分块上传，见 upload */
+const STREAM_OVER = 1024 * 1024;
+/** 一块多大（字节） */
+const UPLOAD_CHUNK = 64 * 1024;
+/** 分块上传时最多跟随几次重定向 */
+const MAX_REDIRECTS = 5;
+/** 重定向到别的网站时还带着的请求头 */
+const PUBLIC_HEADERS = new Set(["accept", "anthropic-beta", "anthropic-version", "content-length", "content-type", "user-agent"]);
+
+interface Idle {
+  /** 设了时限 */
+  enabled: boolean;
+  /** 用户取消或超时都会中断它 */
+  signal: AbortSignal;
+  /** 重新计时（收到数据了）；extra：这一次多等多少毫秒 */
+  touch(extra?: number): void;
+  stop(): void;
+}
+
+/**
+ * 空闲计时：服务端有时接受了请求却一直不回（不给响应头，或者流到一半不再发数据），不设时限就会一直等到用户手动取消。
+ * 超时后中断请求，抛出可重试的错误，交给重试重新请求（同另外两个 provider）
+ */
+function idleTimer(parent: AbortSignal, ms: number): Idle {
+  const ctrl = new AbortController();
+  const abort = () => ctrl.abort(parent.reason);
+  if (parent.aborted) abort();
+  else parent.addEventListener("abort", abort, { once: true });
+  // 0、负数或超出 setTimeout 范围（会被当成 1ms）时不计时
+  const longest = 2 ** 31 - 1;
+  const enabled = ms > 0 && ms <= longest;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // 停了以后，没传完的请求体可能还在被取走：不再计时
+  let stopped = false;
+  const touch = (extra = 0) => {
+    if (!enabled || stopped || ctrl.signal.aborted) return;
+    clearTimeout(timer);
+    const wait = Math.min(ms + extra, longest);
+    timer = setTimeout(() => ctrl.abort(new Error(`no data from the server for ${Math.round(wait / 1000)}s`)), wait);
+  };
+  touch();
+  return {
+    enabled,
+    signal: ctrl.signal,
+    touch,
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+      parent.removeEventListener("abort", abort);
+    },
+  };
+}
+
+/**
+ * 上传请求时怎么计时。大的（带很多截图，慢网络上要传几分钟）分块交给 fetch，网络每取走一块就重新计时：还在传的不会被当成卡住，
+ * 传完之后服务端不回应照样按时限发现。自己带上 content-length，不变成有的服务不收的 chunked。
+ * 分块的 fetch 自己重发不了，307、308 重定向在这里跟随；别的重定向会把 POST 变成 GET，原样返回，报出状态码。
+ * 小的原样发，按大小多等一会儿就够了；不限时的也原样发
+ */
+async function upload(doFetch: typeof fetch, input: string | URL | Request, init: RequestInit | undefined, idle: Idle): Promise<Response> {
+  const text = init?.body;
+  if (typeof text !== "string" || !idle.enabled || input instanceof Request) return doFetch(input, init);
+  // 按字节算：中文一个字 3 个字节
+  const size = Buffer.byteLength(text);
+  if (size <= STREAM_OVER) {
+    idle.touch(size / UPLOAD_BYTES_PER_MS);
+    return doFetch(input, init);
+  }
+  const bytes = new TextEncoder().encode(text);
+  let headers = new Headers(init!.headers);
+  headers.set("content-length", String(bytes.length));
+  let url = new URL(input);
+  for (let hops = 0; ; hops++) {
+    const res = await doFetch(url.href, { ...init, headers, body: chunks(bytes, idle), redirect: "manual", duplex: "half" } as RequestInit);
+    const location = res.headers.get("location");
+    if ((res.status !== 307 && res.status !== 308) || !location || hops >= MAX_REDIRECTS || !URL.canParse(location, url)) return res;
+    const next = new URL(location, url);
+    if (next.protocol !== "https:" && next.protocol !== "http:") return res;
+    // 换了网站：只带说明内容的请求头，密钥（authorization、x-api-key、用户自己加的）不交给别人
+    if (next.origin !== url.origin) headers = new Headers([...headers].filter(([k]) => PUBLIC_HEADERS.has(k)));
+    url = next;
+    await res.body?.cancel().catch(() => {});
+  }
+}
+
+/** 一块一块地给，每被取走一块重新计时 */
+function chunks(bytes: Uint8Array<ArrayBuffer>, idle: Idle): ReadableStream<Uint8Array> {
+  let at = 0;
+  return new ReadableStream<Uint8Array>(
+    {
+      pull(ctrl) {
+        idle.touch();
+        if (at >= bytes.length) return ctrl.close();
+        ctrl.enqueue(bytes.subarray(at, (at += UPLOAD_CHUNK)));
+      },
+    },
+    { highWaterMark: 0 },
+  );
+}
+
+/** 上传、响应头到了、响应体每来一段都重新计时的 fetch */
+function watchedFetch(doFetch: typeof fetch, idle: Idle): (input: string | URL | Request, init?: RequestInit) => Promise<Response> {
+  return async (input, init) => {
+    const res = await upload(doFetch, input, init, idle);
+    idle.touch();
+    if (!res.body) return res;
+    const body = res.body.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, out) {
+          idle.touch();
+          out.enqueue(chunk);
+        },
+      }),
+      // 中断后马上结束，不等 fetch（用户给的可能不管 signal）自己断开响应体
+      { signal: idle.signal },
+    );
+    return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
   };
 }
 

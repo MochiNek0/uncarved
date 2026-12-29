@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import jpeg from "jpeg-js";
 import { PNG } from "pngjs";
 import type { Block, Message, ModelRequest } from "uncarved";
-import { type Codec, fitRequest, jpegOrientation, MAX_SIDE, orient } from "../plugins/models/images.ts";
+import { type Codec, fitRequest, jpegOrientation, MAX_PIECES, MAX_SIDE, orient } from "../plugins/models/images.ts";
 
 const codec = { jpeg, PNG } as unknown as Codec;
 
@@ -42,6 +42,42 @@ describe("images in requests", () => {
     const decoded = jpeg.decode(Buffer.from(s.data, "base64"));
     expect([decoded.width, decoded.height]).toEqual([MAX_SIDE, 784]);
     expect(s.data.length).toBeLessThan(data.length);
+  });
+
+  test("a tall image is cut into pieces that stay readable, top to bottom; the note says so", async () => {
+    // 上半黑、下半白
+    const img = new PNG({ width: 300, height: 8000 });
+    img.data.fill(255);
+    for (let i = 0; i < img.data.length / 2; i++) if (i % 4 !== 3) img.data[i] = 0;
+    const r = req(result("t1", image(PNG.sync.write(img).toString("base64"))));
+    const blocks = inner((await fitRequest(r, codec)).messages[0]!);
+    expect((blocks[0] as { text: string }).text).toContain("the next 6 images are one tall image");
+    const pieces = blocks.slice(1).map((b) => jpeg.decode(Buffer.from(sourceOf(b).data, "base64")));
+    expect(pieces).toHaveLength(MAX_PIECES);
+    for (const p of pieces) {
+      expect(p.width).toBe(300);
+      expect(p.height).toBeLessThanOrEqual(MAX_SIDE);
+    }
+    // 合起来盖住整张，只多出重叠的部分
+    expect(pieces.reduce((n, p) => n + p.height, 0)).toBe(8000 + 5 * 48);
+    expect(pieces[0]!.data[0]).toBeLessThan(10);
+    expect(pieces.at(-1)!.data[0]).toBeGreaterThan(245);
+    // 再长的连宽一起缩小，张数不超
+    const longer = inner((await fitRequest(req(result("t1", image(png(300, 12000)))), codec)).messages[0]!);
+    expect(longer).toHaveLength(MAX_PIECES + 1);
+    // 手机截图不切
+    expect(inner((await fitRequest(req(result("t1", image(png(1080, 2400)))), codec)).messages[0]!)).toHaveLength(1);
+  });
+
+  test("a tall image that does not fit whole is left out whole, with one note instead of a wrong count", async () => {
+    const tall = image(png(300, 8000));
+    const newer = image(png(10, 10));
+    // 6 张里放得下 5 张
+    const out = await fitRequest(req(result("t1", tall), text("assistant", "x"), result("t2", newer)), codec, { maxImages: 6 });
+    expect(inner(out.messages[0]!)).toMatchObject([{ kind: "text", text: expect.stringContaining("[image omitted from this request") }]);
+    expect(inner(out.messages[2]!)).toEqual([newer]);
+    const fits = await fitRequest(req(result("t1", tall), text("assistant", "x"), result("t2", newer)), codec, { maxImages: 7 });
+    expect(inner(fits.messages[0]!)).toHaveLength(MAX_PIECES + 1);
   });
 
   test("a small image is sent as it is", async () => {

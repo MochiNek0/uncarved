@@ -22,6 +22,8 @@ const EN = {
   tooLarge: "The diff is larger than 1 MB. Open the file to look at it.",
   unchanged: "The content did not change.",
   gone: "This change is no longer available.",
+  slow: "This is taking longer than usual.",
+  retry: "Retry",
 };
 const ZH: typeof EN = {
   title: "改动",
@@ -36,6 +38,8 @@ const ZH: typeof EN = {
   tooLarge: "diff 超过 1 MB。打开文件来看。",
   unchanged: "内容没有变化。",
   gone: "这次改动已经取不到了。",
+  slow: "比平时慢，还在取。",
+  retry: "重试",
 };
 
 const STATUS = { added: "A", deleted: "D", modified: "M" } as const;
@@ -43,6 +47,9 @@ const STATUS = { added: "A", deleted: "D", modified: "M" } as const;
 /** 窗口开着时记着：并排、换行 */
 let split = false;
 let wrap = false;
+
+/** 这么久还没取到就说一声，可以重试 */
+const SLOW_MS = 10_000;
 
 type Got = { file?: TurnDiffFile; error?: string };
 /** 取过的 diff：会话\0轮\0文件 → 结果（最多缓存 50 条，避免长时间使用占满内存） */
@@ -91,6 +98,13 @@ function renderChanges(root: HTMLElement, ctx: WebContext, raw: unknown): () => 
   root.append(files, bar, body);
 
   let got: Got | undefined;
+  let slow = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const retry = () => {
+    const b = h("button", "small", m().retry);
+    b.addEventListener("click", () => load(true));
+    return b;
+  };
 
   const drawBar = () => {
     const msg = m();
@@ -136,8 +150,8 @@ function renderChanges(root: HTMLElement, ctx: WebContext, raw: unknown): () => 
     unmountDiff?.();
     unmountDiff = undefined;
     body.textContent = "";
-    if (!got) body.append(h("p", "t-dim", ctx.icon("busy", { spin: true }), ` ${msg.loading}`));
-    else if (got.error) body.append(h("p", "t-error", got.error));
+    if (!got) body.append(h("p", "t-dim", ctx.icon("busy", { spin: true }), ` ${slow ? msg.slow : msg.loading} `, slow && retry()));
+    else if (got.error) body.append(h("p", "t-error", `${got.error} `, retry()));
     else if (!got.file) body.append(h("p", "t-dim", msg.gone));
     else if (got.file.binary) body.append(h("p", "t-dim", msg.binary));
     else if (got.file.tooLarge) body.append(h("p", "t-dim", msg.tooLarge));
@@ -150,21 +164,37 @@ function renderChanges(root: HTMLElement, ctx: WebContext, raw: unknown): () => 
   };
 
   const key = `${session}\0${turn}\0${path}`;
-  let pending = cache.get(key);
-  if (!pending) {
-    pending = ctx.call<{ files: TurnDiffFile[] }>("undo@1", "turnDiff", [session, turn, path]).then(
-      (r) => ({ ...(r.files[0] ? { file: r.files[0] } : {}) }),
-      (e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }),
-    );
-    cache.set(key, pending);
-    while (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value!);
-    // 出错的不记着：下次再取
-    void pending.then((g) => g.error && cache.delete(key));
-  }
-  void pending.then((g) => {
-    got = g;
-    if (!disposed) drawBody();
-  });
+  /** again：不等之前那次了（可能永远不回来），重新取 */
+  const load = (again = false) => {
+    let pending = again ? undefined : cache.get(key);
+    if (!pending) {
+      const mine = ctx.call<{ files: TurnDiffFile[] }>("undo@1", "turnDiff", [session, turn, path]).then(
+        (r): Got => ({ ...(r.files[0] ? { file: r.files[0] } : {}) }),
+        (e: unknown): Got => ({ error: e instanceof Error ? e.message : String(e) }),
+      );
+      pending = mine;
+      cache.set(key, mine);
+      while (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value!);
+      // 出错的不记着：下次再取
+      void mine.then((g) => g.error && cache.get(key) === mine && cache.delete(key));
+    }
+    got = undefined;
+    slow = false;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      slow = true;
+      drawBody();
+    }, SLOW_MS);
+    const current = pending;
+    void current.then((g) => {
+      // 重试过了：旧的那次出错不算，取到了照样用
+      if (disposed || got?.file || (g.error && cache.has(key) && cache.get(key) !== current)) return;
+      clearTimeout(timer);
+      got = g;
+      drawBody();
+    });
+    drawBody();
+  };
 
   let lastLocale = ctx.locale;
   const unsub = ctx.subscribe(() => {
@@ -175,9 +205,10 @@ function renderChanges(root: HTMLElement, ctx: WebContext, raw: unknown): () => 
   });
 
   drawBar();
-  drawBody();
+  load();
   return () => {
     disposed = true;
+    clearTimeout(timer);
     unmountDiff?.();
     unsub();
   };

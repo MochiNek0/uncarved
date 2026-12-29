@@ -2,6 +2,7 @@
 // 检查点（undo、跨进程记住读过的文件）已经去掉，相关测试没有移植。
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -271,6 +272,44 @@ describe("fs tools", () => {
 /** 有 ripgrep 时两条路径都测；JADE_TEST_RG 可以指定不在 PATH 上的 ripgrep */
 const RG = process.env.JADE_TEST_RG ?? Bun.which("rg");
 const variants: Array<[string, string | null]> = [["js", null], ...(RG ? ([["ripgrep", RG]] as Array<[string, string]>) : [])];
+
+/** 让一个目录读不了；返回恢复 */
+function lock(dir: string): () => void {
+  if (process.platform !== "win32") {
+    chmodSync(dir, 0o000);
+    return () => chmodSync(dir, 0o755);
+  }
+  const who = os.userInfo().username;
+  const icacls = (...args: string[]) => expect(Bun.spawnSync(["icacls", dir, ...args]).exitCode).toBe(0);
+  icacls("/deny", `${who}:(RD)`);
+  return () => icacls("/remove:d", who);
+}
+
+// root 什么都读得了
+test.skipIf(process.getuid?.() === 0)("glob and grep say so when a folder could not be read", async () => {
+  for (const git of [false, true]) {
+    const cwd = await workspace();
+    if (git) Bun.spawnSync(["git", "init", "-q"], { cwd });
+    for (const d of ["src", "src/locked"]) await mkdir(path.join(cwd, d));
+    await writeFile(path.join(cwd, "src", "a.ts"), "needle\n");
+    await writeFile(path.join(cwd, "src", "locked", "b.ts"), "needle\n");
+    const unlock = lock(path.join(cwd, "src", "locked"));
+    try {
+      const note = "\n(search incomplete: could not read src/locked)";
+      for (const [, rg] of variants) {
+        const tools = fsTools(cwd, { rg });
+        expect((await run(tools, "glob", { pattern: "**/*.ts" })).text).toBe(`src/a.ts${note}`);
+        expect((await run(tools, "glob", { pattern: "**/*.md" })).text).toBe(`No files matched${note}`);
+        expect((await run(tools, "grep", { pattern: "needle" })).text).toBe(`src/a.ts:1:needle${note}`);
+        expect((await run(tools, "grep", { pattern: "nothing" })).text).toBe(`No matches${note}`);
+      }
+      // 从子目录里搜，路径也对
+      expect((await run(fsTools(cwd, { rg: null }), "grep", { pattern: "needle", path: "src" })).text).toBe(`src/a.ts:1:needle${note}`);
+    } finally {
+      unlock();
+    }
+  }
+});
 
 describe.each(variants)("grep (%s)", (_name, rg) => {
   async function repo() {

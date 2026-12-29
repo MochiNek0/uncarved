@@ -190,7 +190,7 @@ function gitSnapshot(cwd: string) {
     p = Promise.all([
       git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]),
       // 巨型仓库里 git status 可能要很久，会话打开要等它：超时就不给
-      git(cwd, ["status", "--short"], STATUS_TIMEOUT_MS),
+      git(cwd, ["--no-optional-locks", "status", "--short"], STATUS_TIMEOUT_MS),
       // 让模型一开始就知道仓库的大致样子，不用先盲猜语言、到处 ls
       topLevel(cwd),
     ]);

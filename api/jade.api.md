@@ -828,12 +828,23 @@ export interface SessionSummary {
   at: string;
 }
 
+/** 找到的会话；by、snippet 是对上的那句话是谁说的、它的一段（只有标题对上时没有） */
+export interface SessionHit extends SessionSummary {
+  by?: "user" | "model";
+  snippet?: string;
+}
+
 /** sessions@1 */
 export interface SessionIndex {
   /** cwd 里的会话，最近用过的在前（jade --continue 取第一个） */
   list(cwd: string): Promise<SessionSummary[]>;
   /** 全部目录的会话，按目录分组：最近用过的目录在前，每组里最近用过的会话在前（桌面版的侧栏） */
   all?(): Promise<{ cwd: string; sessions: SessionSummary[] }[]>;
+  /**
+   * 在全部目录的会话里找：标题、用户的消息、模型的回复（不分大小写；空白分开的几个词都要出现），最近用过的在前，
+   * 最多 limit 个（默认 50）。query 是空的时没有结果
+   */
+  search?(query: string, limit?: number): Promise<SessionHit[]>;
   /**
    * 给会话改名，不改它最近使用的时间。空字符串去掉用户起的名字，回到模型起的或第一条消息的开头。
    * 还没进索引的会话（没发过消息）也可以，发了第一条消息后生效。
@@ -1137,6 +1148,11 @@ export interface Undo {
    * label 在对话框和结果里显示，例如 "$ npm install"。拍不了快照时（不在 git 仓库里、配置关掉了）只执行 fn
    */
   track<T>(session: string, label: string, fn: () => Promise<T>): Promise<T>;
+  /**
+   * 告诉 /undo 会话 session 有哪些后台命令（endedAt：结束的时间，performance.timeOrigin + performance.now()；没有时还在跑）。
+   * 一轮结束之后它们才改的文件撤销不了，/undo 时提醒。返回注销
+   */
+  background?(session: string, list: () => { id: string; endedAt?: number }[]): () => void;
   /**
    * 这些工具调用（一轮里的全部调用，子 Agent 的改动算在开它的那次调用里）改了的文件，路径是工作目录里的相对路径（正斜杠）。
    * 写文件的工具按它们执行前后的内容算；shell 命令改的按这一轮的工作区快照算（只在 git 仓库里有）。

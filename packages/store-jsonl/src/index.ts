@@ -74,6 +74,8 @@ export interface PruneOptions {
  * （另一个进程先写内容文件、再写引用它的行，中间不能被删掉）
  */
 const PRUNE_GRACE_MS = 60 * 60 * 1000;
+/** 扫描时同时看这么多个日志 */
+const SCAN_PARALLEL = 8;
 
 /** 文件名里的扩展名：直接能用看图的程序打开 */
 const BLOB_EXT: Record<string, string> = {
@@ -100,6 +102,10 @@ export class JsonlLogStore implements LogStore {
   #leases = new Map<string, Lease>();
   /** 按日志文件：本实例对它的 append、放掉租约排成队，一次一个 */
   #queues = new Map<string, Promise<void>>();
+  /** 按日志文件名：上次扫描（#scan）看到的内容。日志没变（大小、修改时间）就不再读：日志多时读一遍要半秒以上 */
+  #scanned = new Map<string, LogFacts>();
+  /** 扫描一个接一个：后来的等前面的读完，用它记下的 */
+  #scanning: Promise<unknown> = Promise.resolve();
 
   constructor(dir: string, opts: JsonlLogStoreOptions = {}) {
     this.dir = dir;
@@ -365,14 +371,17 @@ export class JsonlLogStore implements LogStore {
     const { logs, root } = await this.#scan(now, opts.before);
     const kept = new Set<string>();
     for (const [id, log] of logs) if (!log.expired || opts.keep?.(id)) kept.add(root(id));
-    return this.#remove([...logs.keys()].filter((id) => !kept.has(root(id))), logs, root, now);
+    const removed = await this.#remove([...logs.keys()].filter((id) => !kept.has(root(id))), logs, root);
+    await this.#sweepBlobs(logs, removed, now);
+    return removed;
   }
 
   /**
    * 删掉这些会话（用户要删的），连同它们的子会话（日志里 parent 是它的，一层层往下）；返回删掉的会话 ID。
    * 只顺着 parent 往下找，不像 prune 那样按任意引用连成组：复制出的会话（分叉）带着原会话的 child 引用，按组删会把原会话也删掉。
    * 子会话还被留下的日志引用（例如分叉里复制来的 child）时留着它，引用总能解析到。
-   * 一个会话连同子会话里有正在写（有锁文件）或 keep 的时，这个会话整个不删。删完同样清理没人引用的内容文件
+   * 一个会话连同子会话里有正在写（有锁文件）或 keep 的时，这个会话整个不删。删完再清理它们用过、现在没人引用的内容文件；
+   * 别的没人引用的留给 prune。第一次要读一遍全部日志，之后只读变了的；给空的列表就是先读好，接着的删除不用等
    */
   async delete(sessionIds: readonly string[], opts: { keep?: (sessionId: string) => boolean; now?: number } = {}): Promise<string[]> {
     const now = opts.now ?? Date.now();
@@ -417,11 +426,20 @@ export class JsonlLogStore implements LogStore {
         changed = true;
       }
     }
-    return this.#remove([...doomed], logs, root, now);
+    const removed = await this.#remove([...doomed], logs, root);
+    const blobs = new Set(removed.flatMap((id) => logs.get(id)!.blobs));
+    if (blobs.size) await this.#sweepBlobs(logs, removed, now, blobs);
+    return removed;
   }
 
-  /** 读一遍全部日志：每个会话过没过期（最后写入早于 before、或离开了的空会话，有锁的不算）、引用了谁、用了哪些内容文件，按引用连成组 */
-  async #scan(now: number, before: number) {
+  #scan(now: number, before: number) {
+    const p = this.#scanning.then(() => this.#scanAll(now, before));
+    this.#scanning = p.catch(() => {});
+    return p;
+  }
+
+  /** 看一遍全部日志（没变的用上次读到的）：每个会话过没过期（最后写入早于 before、或离开了的空会话，有锁的不算）、引用了谁、用了哪些内容文件，按引用连成组 */
+  async #scanAll(now: number, before: number) {
     const logs = new Map<string, ScannedLog>();
     const up = new Map<string, string>();
     const root = (id: string): string => {
@@ -438,29 +456,24 @@ export class JsonlLogStore implements LogStore {
       throw err;
     }
     const locked = new Set(names.filter((n) => n.endsWith(".jsonl.lock")).map((n) => n.slice(0, -".jsonl.lock".length)));
-    for (const name of names) {
-      if (!name.endsWith(".jsonl")) continue;
-      const id = name.slice(0, -".jsonl".length);
-      let text: string, mtime: number, size: number;
-      try {
-        ({ mtimeMs: mtime, size } = await stat(path.join(this.dir, name)));
-        text = await readFile(path.join(this.dir, name), "utf8");
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
-        throw err;
+    const files = names.filter((n) => n.endsWith(".jsonl"));
+    const there = new Set(files);
+    for (const name of this.#scanned.keys()) if (!there.has(name)) this.#scanned.delete(name);
+    const facts = new Map<string, LogFacts>();
+    let next = 0;
+    const work = async () => {
+      while (next < files.length) {
+        const name = files[next++]!;
+        const f = await this.#facts(name);
+        if (f) facts.set(name, f);
       }
-      const lastType = /"type":"([^"]*)"/.exec(text.trimEnd().slice(text.trimEnd().lastIndexOf("\n") + 1))?.[1];
-      const empty = !text.includes('"type":"input.received"') && (lastType === "session.detached" || lastType === "session.ended") && mtime < now - PRUNE_GRACE_MS;
-      logs.set(id, {
-        mtime,
-        size,
-        expired: !locked.has(id) && (mtime < before || empty),
-        // parent 和 child 都是 { sessionId, ... }；多认出几个只会少删
-        refs: [...text.matchAll(/"sessionId":"([^"\\]+)"/g)].map((m) => m[1]!.toLowerCase()),
-        // 子会话的 session.started 里的 parent（第一条就是）：delete 只顺着它往下找
-        parent: /"parent":\{[^{}]*"sessionId":"([^"\\]+)"/.exec(text.slice(0, text.indexOf("\n") + 1 || undefined))?.[1]?.toLowerCase(),
-        blobs: [...text.matchAll(/"\$blob":"([^"\\]+)"/g)].map((m) => m[1]!),
-      });
+    };
+    await Promise.all(Array.from({ length: SCAN_PARALLEL }, work));
+    for (const name of files) {
+      const f = facts.get(name);
+      if (!f) continue;
+      const id = name.slice(0, -".jsonl".length);
+      logs.set(id, { ...f, expired: !locked.has(id) && (f.mtime < before || (f.empty && f.mtime < now - PRUNE_GRACE_MS)) });
     }
     // 按引用连成组（并查集）
     for (const [id, log] of logs) {
@@ -472,12 +485,46 @@ export class JsonlLogStore implements LogStore {
     return { logs, root, locked };
   }
 
+  /** 一个日志里删除要看的：和上次扫描时一样大、修改时间也一样就用上次的。刚被删掉的是 undefined */
+  async #facts(name: string): Promise<LogFacts | undefined> {
+    const file = path.join(this.dir, name);
+    let text: string, mtime: number, size: number;
+    try {
+      ({ mtimeMs: mtime, size } = await stat(file));
+      const seen = this.#scanned.get(name);
+      if (seen && seen.mtime === mtime && seen.size === size) return seen;
+      text = await readFile(file, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      this.#scanned.delete(name);
+      return undefined;
+    }
+    // 正则取出来的字符串在引擎里可能只是指向整份日志的一段：结果要一直留着，不复制就把整份日志也留在内存里
+    const copy = (s: string) => Buffer.from(s).toString();
+    const all = (re: RegExp) => [...new Set([...text.matchAll(re)].map((m) => m[1]!))].map(copy);
+    const end = text.trimEnd();
+    const lastType = /"type":"([^"]*)"/.exec(end.slice(end.lastIndexOf("\n") + 1))?.[1];
+    // 子会话的 session.started 里的 parent（第一条就是）：delete 只顺着它往下找
+    const parent = /"parent":\{[^{}]*"sessionId":"([^"\\]+)"/.exec(text.slice(0, text.indexOf("\n") + 1 || undefined))?.[1];
+    const facts: LogFacts = {
+      mtime,
+      size,
+      empty: !text.includes('"type":"input.received"') && (lastType === "session.detached" || lastType === "session.ended"),
+      // parent 和 child 都是 { sessionId, ... }；多认出几个只会少删
+      refs: all(/"sessionId":"([^"\\]+)"/g).map((x) => x.toLowerCase()),
+      parent: parent === undefined ? undefined : copy(parent).toLowerCase(),
+      blobs: all(/"\$blob":"([^"\\]+)"/g),
+    };
+    this.#scanned.set(name, facts);
+    return facts;
+  }
+
   /**
-   * 删掉这些日志，再删掉不再被任何日志引用、放了一段时间的内容文件。
+   * 删掉这些日志。
    * 扫描时看到的"没有锁"到这里可能已经不成立（别的进程、实例开始写了）：按组（group 相同的一组）先拿到每个日志的锁，
    * 确认日志和扫描时一样（大小、修改时间），才删。有一个拿不到锁或者变了，整组都不删：留下的日志里的引用总能解析到（3.4）
    */
-  async #remove(ids: string[], logs: Map<string, ScannedLog>, group: (id: string) => string, now: number): Promise<string[]> {
+  async #remove(ids: string[], logs: Map<string, ScannedLog>, group: (id: string) => string): Promise<string[]> {
     const removed: string[] = [];
     const groups = new Map<string, string[]>();
     for (const id of ids) groups.set(group(id), [...(groups.get(group(id)) ?? []), id]);
@@ -511,6 +558,11 @@ export class JsonlLogStore implements LogStore {
         for (const lock of locks) await unlock(lock);
       }
     }
+    return removed;
+  }
+
+  /** 删掉 removed 之后不再被任何日志引用、放了一段时间的内容文件；给了 only 时只看这些 */
+  async #sweepBlobs(logs: Map<string, ScannedLog>, removed: readonly string[], now: number, only?: ReadonlySet<string>): Promise<void> {
     const gone = new Set(removed);
     const used = new Set([...logs].filter(([id]) => !gone.has(id)).flatMap(([, log]) => log.blobs));
     let blobs: string[] = [];
@@ -520,12 +572,11 @@ export class JsonlLogStore implements LogStore {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
     for (const name of blobs) {
-      if (!BLOB_NAME.test(name) || used.has(name)) continue;
+      if (!BLOB_NAME.test(name) || used.has(name) || (only && !only.has(name))) continue;
       const file = path.join(this.blobDir, name);
       const info = await stat(file).catch(() => undefined);
       if (info && info.mtimeMs < now - PRUNE_GRACE_MS) await rm(file, { force: true });
     }
-    return removed;
   }
 
   #file(sessionId: string): string {
@@ -540,14 +591,20 @@ export class JsonlLogStore implements LogStore {
   }
 }
 
-/** 一个日志扫描时的样子（#scan） */
-interface ScannedLog {
+/** 从一个日志的内容里看出的，日志不变就不变（#facts） */
+interface LogFacts {
   mtime: number;
   size: number;
-  expired: boolean;
+  /** 没收到过输入、已经离开 */
+  empty: boolean;
   refs: string[];
   parent: string | undefined;
   blobs: string[];
+}
+
+/** 一个日志扫描时的样子（#scan） */
+interface ScannedLog extends LogFacts {
+  expired: boolean;
 }
 
 /** 写入时要转义的键：$blob、$$blob……（前面加一个 $） */

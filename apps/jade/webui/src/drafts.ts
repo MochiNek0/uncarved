@@ -12,6 +12,21 @@ export interface Draft {
 
 export const drafts = new Map<string, Draft>();
 
+/** 输入框里正在用输入法选字：选完的时候叫 done */
+let picking: { over: Promise<void>; done: () => void } | undefined;
+export function composing(on: boolean): void {
+  if (on === !!picking) return;
+  if (!on) {
+    picking!.done();
+    picking = undefined;
+    return;
+  }
+  let done!: () => void;
+  picking = { over: new Promise<void>((r) => (done = r)), done };
+}
+/** 没在选字，或者等选完 */
+export const composed = (): Promise<void> => picking?.over ?? Promise.resolve();
+
 /** 开着的输入框：key 是它现在显示的那个时收下，返回 true */
 export type Taker = (key: string, add: (now: Draft) => Draft) => boolean;
 export const takers = new Set<Taker>();

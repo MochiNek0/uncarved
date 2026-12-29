@@ -13,6 +13,7 @@ import type { Models } from "./types.ts";
 import { contextWindow } from "./context.ts";
 import { envWithFile, hasProvider, parseTokens } from "./config.ts";
 import type { Codec } from "./images.ts";
+import { wellFormed } from "./well-formed.ts";
 import { GENERAL, importEnvFile } from "./import.ts";
 import { groupOf, publicId, serviceId, serviceOfRef, type ModelRef } from "./ref.ts";
 import { isBuiltinKind, KEY_KEY, listModels, MODEL_KEY, providerFromEnv, providerInfo, providerKind, RateGate, pdfFromEnv, rpmFromEnv, effortIsSet, videoFromEnv, visionFromEnv, withEffort, withRetry, type RetriedResponse, type RetryingProvider, type RetryOptions, withSessionHeader } from "./provider.ts";
@@ -79,7 +80,8 @@ const hasMediaBlocks = (blocks: Block[]): boolean =>
 const hasMediaInRequest = (request: ModelRequest): boolean => request.messages.some((m) => hasMediaBlocks(m.content));
 
 /** 请求里有图片、PDF、视频时才加载图片缩放与解码模块（vendor.ts 和 provider 共用，发请求前已加载） */
-async function fit(request: ModelRequest, video: boolean): Promise<ModelRequest> {
+async function fit(raw: ModelRequest, video: boolean): Promise<ModelRequest> {
+  const request = wellFormed(raw);
   if (!hasMediaInRequest(request)) return request;
   const [{ fitRequest }, { jpeg, PNG }] = await Promise.all([import("./images.ts"), import("./vendor.ts")]);
   return fitRequest(request, { jpeg, PNG } as unknown as Codec, { video });
@@ -261,6 +263,13 @@ export default definePlugin({
       }
       return b.logged ?? b.initial ?? defaultRef();
     };
+    /** 会话开着，并且知道它用哪个模型（恢复中的会话还读不到日志，refOf 给的是默认的） */
+    const readable = (id: string): boolean => {
+      const b = bindings.get(id);
+      if (!b) return false;
+      refOf(id);
+      return b.pick !== undefined || b.logged !== undefined;
+    };
     /** 会话此刻在用的模型：一轮在跑时是这一轮定下的（中途换的从下一轮起用），否则同 refOf */
     const activeOf = (id: string): ModelRef | undefined => bindings.get(id)?.turn ?? refOf(id);
     /** 会话改用 ref，并通知前端 */
@@ -381,13 +390,16 @@ export default definePlugin({
       };
     };
 
+    /** ref 这个模型是什么样的；删掉了时说不出（请求时会报错） */
+    const modelOfRef = (ref: ModelRef) => {
+      const found = envOfRef(ref);
+      return found === "current" ? describe(env) : found ? describe(found) : undefined;
+    };
     const currentModel: Models["current"] = (session) => {
       if (session === undefined) return hasProvider(env) ? describe(env) : undefined;
       // 一轮在跑时是这一轮发给的模型：压缩的阈值、PDF/图片能不能直接发都要按它，中途换的从下一轮起才算
       const ref = activeOf(session);
-      const found = ref ? envOfRef(ref) : undefined;
-      // 会话用的模型删掉了：说不出它是什么样的，请求时会报错
-      return found === "current" ? describe(env) : found ? describe(found) : undefined;
+      return ref && modelOfRef(ref);
     };
     const savedNames = async () => {
       const names = (await store.read()).flatMap((s) => (isBuiltinKind(providerKind(s.env)) ? s.models.map((m) => m.name) : []));
@@ -415,16 +427,19 @@ export default definePlugin({
       list: () => listModels(env),
       saved: savedNames,
       async options(session) {
-        if (session !== undefined && !bindings.has(session)) throw new Error(`no open session ${session}`);
+        // 正在恢复、还读不到日志里记的模型的也算没打开：给出默认的话前端先显示错的，再变成对的
+        if (session !== undefined && !readable(session)) throw new Error(`no open session ${session}`);
         const [savedList, groups] = await Promise.all([
           savedNames().catch(() => []),
           quiet()
             .then((c) => c.catalog(session === undefined ? undefined : refOf(session)))
             .catch(() => undefined),
         ]);
-        const cur = currentModel(session);
+        // 和 groups 里标的是同一个：一轮进行中换了模型时是新选的那个（current(session) 还是这一轮用的）
+        const ref = session === undefined ? undefined : refOf(session);
+        const cur = ref ? modelOfRef(ref) : currentModel(session);
         // 会话记着的模型删掉了：说出是哪个，前端提示（不拿默认顶替）
-        const lost = !cur && session !== undefined ? activeOf(session)?.model : undefined;
+        const lost = !cur ? ref?.model : undefined;
         return { ...(cur ? { current: cur.model } : {}), ...(lost ? { missing: lost } : {}), saved: savedList, ...(groups ? { groups } : {}) };
       },
       catalog: async (session) => (await quiet()).catalog(session === undefined ? undefined : refOf(session)),

@@ -170,9 +170,10 @@ export function createWebContext(app: App, plugin: string, ws?: string, session?
       if (id !== undefined) app.closeSettings();
       app.showPage(id);
     },
-    openSession: (id) => {
+    openSession: (id, opts) => {
       const open = app.state.sessions[id];
       if (open) return void app.openSession(open.ws, id);
+      if (opts?.cwd) return void app.openIn(opts.cwd, id);
       const from = session ?? app.state.current;
       if (from) void app.watch(from, id);
     },

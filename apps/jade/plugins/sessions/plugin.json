@@ -1,8 +1,11 @@
 {
   "id": "jade/sessions",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "api": "^2",
   "entry": "./index.ts",
+  "client": "./client.js",
+  "clientPages": [{ "id": "search", "where": "sidebar", "icon": "search", "title": { "en": "Search sessions", "zh": "搜索会话" } }],
   "provides": ["sessions@1"],
+  "exposes": { "sessions@1": ["search"] },
   "optional": ["commands@1"]
 }

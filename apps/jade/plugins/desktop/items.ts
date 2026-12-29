@@ -361,6 +361,27 @@ export class Items {
     return [{ text: name, style: "bold" }, "(", summary, ")"];
   }
 
+  /** 参数还没写完的调用行。显示方式拿不到要的字段时会出错、写出 undefined：不报，只写名字 */
+  callPreview(name: string, input: Record<string, unknown>): Text {
+    const bare: Text = [{ text: name, style: "bold" }];
+    if (Object.keys(input).length === 0) return bare;
+    try {
+      const r = this.#renderer(name)?.renderer;
+      const own = r?.call?.(input);
+      const s = hasText(own) ? undefined : r?.summary?.(input);
+      const line: Text | undefined = hasText(own)
+        ? clean(firstLine(own!))
+        : hasText(s)
+          ? [{ text: name, style: "bold" }, "(", clean(firstLine(s!)), ")"]
+          : typeof input.path === "string"
+            ? [{ text: name, style: "bold" }, "(", display(this.#o.cwd, input.path), ")"]
+            : undefined;
+      return line && !JSON.stringify(line).includes("undefined") ? line : bare;
+    } catch {
+      return bare;
+    }
+  }
+
   #tool(seq: number, toolUseId: string, input: unknown, state: ToolState): ToolItem {
     const name = this.#names.get(toolUseId) ?? "?";
     const existing = this.#tools.get(toolUseId);
@@ -537,10 +558,27 @@ export class Items {
       case "model.responded": {
         const d = e.data as EventDataMap["model.responded"];
         this.#count(d.usage);
-        const thinking = d.content.flatMap((b) => (b.kind === "thinking" ? [b.text] : [])).join("\n").trim();
-        if (thinking) this.#o.emit("add", { kind: "thinking", id: `k${e.seq}`, seq: e.seq, text: thinking });
-        const text = textOf(d.content).trim();
-        if (text) this.#o.emit("add", { kind: "assistant", id: `a${e.seq}`, seq: e.seq, text });
+        // 按回复里的顺序，连着的同一种是一项（和流式输出时分的段一样，live.ts）。同一种的第二项起，id 后面加 .1、.2
+        const runs: { kind: "thinking" | "assistant"; texts: string[] }[] = [];
+        let open = false;
+        for (const b of d.content) {
+          if (b.kind !== "text" && b.kind !== "thinking") {
+            open = false;
+            continue;
+          }
+          const kind = b.kind === "text" ? "assistant" : "thinking";
+          const last = runs.at(-1);
+          if (open && last?.kind === kind) last.texts.push(b.text);
+          else if (b.text.trim()) {
+            runs.push({ kind, texts: [b.text] });
+            open = true;
+          }
+        }
+        const nth = { thinking: 0, assistant: 0 };
+        for (const r of runs) {
+          const n = nth[r.kind]++;
+          this.#o.emit("add", { kind: r.kind, id: `${r.kind === "thinking" ? "k" : "a"}${e.seq}${n ? `.${n}` : ""}`, seq: e.seq, text: r.texts.join("\n").trim() });
+        }
         for (const b of d.content) {
           if (b.kind !== "tool_use") continue;
           this.#names.set(b.id, b.name);

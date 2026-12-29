@@ -79,6 +79,7 @@ test("模型输出的块原样回传，包括思考块的签名（I-6）", async
     },
     [
       { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "he" } },
+      { type: "content_block_start", index: 2, content_block: { type: "tool_use", id: "tu1", name: "echo", input: {} } },
       { type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: '{"x":' } },
     ],
   );
@@ -87,10 +88,11 @@ test("模型输出的块原样回传，包括思考块的签名（I-6）", async
 
   const res = await provider.complete(
     { system: [], tools: [], messages: [{ role: "user", content: [{ kind: "text", text: "hi", origin: user, trust: "trusted" }] }] },
-    { signal: new AbortController().signal, onDelta: (d) => d.kind !== "reset" && deltas.push(`${d.kind}:${d.text}`) },
+    { signal: new AbortController().signal, onDelta: (d) => d.kind !== "reset" && deltas.push(`${d.kind}:${d.text}:${d.index}:${d.name ?? ""}`) },
   );
 
-  expect(deltas).toEqual(["text:he", 'tool_input:{"x":']);
+  // 工具名在参数之前就有；index 是第几块
+  expect(deltas).toEqual(["text:he:0:", "tool_input::2:echo", 'tool_input:{"x"::2:']);
   expect(res.stopReason).toBe("tool_use");
   // inputTokens 是输入总量：API 的 input_tokens 加上缓存部分
   expect(res.usage).toMatchObject({ inputTokens: 13, outputTokens: 5, cacheReadTokens: 3 });
@@ -617,4 +619,183 @@ test("tool_use 的 id 缺失或重复时换成唯一的，回传的原始块也�
   expect(res.content.map((b) => (b.ext![PROVIDER_ID] as { id: string }).id)).toEqual(ids);
   expect(res.usage).toMatchObject({ outputTokens: 5 });
   expect(res.usage!.inputTokens).toBeUndefined();
+});
+
+/** 真的 SDK 客户端，假的 fetch：先发 chunks（每段隔 gapMs），再一直开着不发 */
+function stallingFetch(chunks: string[], gapMs = 0) {
+  let calls = 0;
+  const fetchFn = (async (_url: unknown, init?: RequestInit) => {
+    calls++;
+    const body = new ReadableStream<Uint8Array>({
+      async start(c) {
+        init?.signal?.addEventListener("abort", () => {
+          try {
+            c.error(init.signal!.reason);
+          } catch {}
+        });
+        for (const chunk of chunks) {
+          c.enqueue(new TextEncoder().encode(chunk));
+          await new Promise((r) => setTimeout(r, gapMs));
+        }
+      },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  }) as unknown as typeof fetch;
+  return { fetchFn, calls: () => calls };
+}
+const event = (type: string, data: Record<string, unknown> = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+const started = event("message_start", {
+  message: { id: "m", type: "message", role: "assistant", model: "claude-opus-5-5", content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } },
+});
+const nothing: ModelRequest = { system: [], tools: [], messages: [{ role: "user", content: [{ kind: "text", text: "hi", origin: user, trust: "trusted" }] }] };
+
+test("流到一半不再有数据：空闲超时后中断，错误可以重试，不当成用户取消", async () => {
+  const { fetchFn } = stallingFetch([started]);
+  const provider = anthropicProvider({ apiKey: "k", baseURL: "https://example.test", fetch: fetchFn, idleTimeoutMs: 80 });
+  const err = await provider.complete(nothing, { signal: new AbortController().signal }).catch((e) => e);
+  expect(err).toBeInstanceOf(ProviderError);
+  expect(err).toMatchObject({ retryable: true, message: expect.stringContaining("no data from the server") });
+});
+
+test("fetch 不管 signal、响应体一直不断开：超时和取消照样马上结束", async () => {
+  const deaf = (async () => new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode(started)) }), { headers: { "content-type": "text/event-stream" } })) as unknown as typeof fetch;
+  const opts = { apiKey: "k", baseURL: "https://example.test", fetch: deaf };
+  const err = await anthropicProvider({ ...opts, idleTimeoutMs: 80 }).complete(nothing, { signal: new AbortController().signal }).catch((e) => e);
+  expect(err).toMatchObject({ retryable: true, message: expect.stringContaining("no data from the server") });
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 30);
+  expect(await anthropicProvider(opts).complete(nothing, { signal: ac.signal }).catch((e) => e)).not.toBeInstanceOf(ProviderError);
+}, 5000);
+
+test("一直不给响应头也会超时；用户取消时照原样抛出，不变成可以重试的错误", async () => {
+  const hang = ((_url: unknown, init?: RequestInit) => new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))))) as unknown as typeof fetch;
+  const opts = { apiKey: "k", baseURL: "https://example.test", fetch: hang };
+  const err = await anthropicProvider({ ...opts, idleTimeoutMs: 80 }).complete(nothing, { signal: new AbortController().signal }).catch((e) => e);
+  expect(err).toMatchObject({ retryable: true, message: expect.stringContaining("no data from the server") });
+
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 30);
+  const cancelled = await anthropicProvider(opts).complete(nothing, { signal: ac.signal }).catch((e) => e);
+  expect(cancelled).not.toBeInstanceOf(ProviderError);
+});
+
+test("只有 ping 在来（模型想了很久）也算有数据，不超时", async () => {
+  const pings = Array.from({ length: 8 }, () => event("ping"));
+  const end = event("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }) + event("message_stop");
+  const { fetchFn, calls } = stallingFetch([started, ...pings, end], 100);
+  // 全程约 900 ms，超过时限；两段之间只隔约 100 ms
+  const provider = anthropicProvider({ apiKey: "k", baseURL: "https://example.test", fetch: fetchFn, idleTimeoutMs: 600 });
+  const done = provider.complete(nothing, { signal: new AbortController().signal }).catch((e) => e);
+  // 假的 fetch 发完不关流：能拿到结果或在最后一段之后才超时，都说明 ping 期间没有断
+  const t0 = Date.now();
+  await done;
+  expect(Date.now() - t0).toBeGreaterThan(800);
+  expect(calls()).toBe(1);
+});
+
+test("请求体很大时等响应头的时间按上传多给：慢慢传完的不算超时", async () => {
+  const end = event("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }) + event("message_stop");
+  // 响应头 400 ms 才来，超过 80 ms 的时限；64 KB/s 传 64 KB 的请求体可以多等 1 秒
+  const slow = (async () => {
+    await new Promise((r) => setTimeout(r, 400));
+    return new Response(started + end, { headers: { "content-type": "text/event-stream" } });
+  }) as unknown as typeof fetch;
+  const provider = anthropicProvider({ apiKey: "k", baseURL: "https://example.test", fetch: slow, idleTimeoutMs: 80 });
+  const big: ModelRequest = { system: [], tools: [], messages: [{ role: "user", content: [{ kind: "text", text: "x".repeat(64_000), origin: user, trust: "trusted" }] }] };
+  expect((await provider.complete(big, { signal: new AbortController().signal })).stopReason).toBe("end");
+});
+
+test("空闲超时：大的请求体分块上传，还在传就不算超时；传完后服务端不回应照样按时限中断", async () => {
+  let uploaded = 0;
+  const run = async (answer: boolean, idleTimeoutMs = 250) => {
+    let seen: { length: string | null; streamed: boolean; text: string } | undefined;
+    // 和网络一样一块一块地取，一共约 600 ms，超过时限
+    const slow = (async (_url: unknown, init: RequestInit) => {
+      const streamed = init.body instanceof ReadableStream;
+      const parts: Uint8Array[] = [];
+      if (streamed)
+        for await (const part of init.body as unknown as AsyncIterable<Uint8Array>) {
+          parts.push(part);
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      uploaded = Date.now();
+      seen = { length: new Headers(init.headers).get("content-length"), streamed, text: streamed ? Buffer.concat(parts).toString() : String(init.body) };
+      if (answer) return new Response(started + event("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }) + event("message_stop"), { headers: { "content-type": "text/event-stream" } });
+      return new Promise((_, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason)));
+    }) as unknown as typeof fetch;
+    const provider = anthropicProvider({ baseURL: "https://example.test/v1", apiKey: "k", model: "m", idleTimeoutMs, fetch: slow });
+    const text = "图".repeat(600_000);
+    const res = await provider
+      .complete({ system: [], tools: [], messages: [{ role: "user", content: [{ kind: "text", text, origin: { by: "user" }, trust: "trusted" }] }] }, { signal: new AbortController().signal })
+      .catch((e) => e);
+    expect(seen!.text.includes(text)).toBe(true);
+    return { res, seen: seen! };
+  };
+  const done = await run(true);
+  expect(done.res).toMatchObject({ provider: PROVIDER_ID, stopReason: "end" });
+  expect(done.seen).toMatchObject({ streamed: true, length: String(Buffer.byteLength(done.seen.text)) });
+
+  const stuck = await run(false);
+  expect(stuck.res).toMatchObject({ retryable: true, message: expect.stringContaining("no data from the server") });
+  expect(Date.now() - uploaded).toBeLessThan(2000);
+
+  // 不限时：原样发
+  expect((await run(true, 0)).seen).toMatchObject({ streamed: false, length: null });
+});
+
+test("SDK 自己的 10 分钟时限不起作用：时限设得更长时按设的来", async () => {
+  const delays: number[] = [];
+  const real = globalThis.setTimeout;
+  const { fetchFn } = stallingFetch([]);
+  const ac = new AbortController();
+  globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+    delays.push(ms ?? 0);
+    return real(fn, ms);
+  }) as typeof setTimeout;
+  try {
+    const done = anthropicProvider({ apiKey: "k", baseURL: "https://example.test", fetch: fetchFn, idleTimeoutMs: 900_000 })
+      .complete(nothing, { signal: ac.signal })
+      .catch(() => {});
+    await new Promise((r) => real(r, 50));
+    ac.abort();
+    await done;
+  } finally {
+    globalThis.setTimeout = real;
+  }
+  // 小的是假 fetch 自己的
+  const limits = delays.filter((ms) => ms > 1000);
+  expect(limits.length).toBeGreaterThan(0);
+  expect(Math.min(...limits)).toBeGreaterThanOrEqual(900_000);
+});
+
+test("大的请求体遇到 307、308 时重发到新地址；换了网站就不带密钥；别的重定向报出状态码", async () => {
+  const seen: { url: string; headers: Headers; bytes: number }[] = [];
+  let first = 307;
+  const fetchFn = (async (url: unknown, init: RequestInit) => {
+    let bytes = 0;
+    for await (const part of init.body as unknown as AsyncIterable<Uint8Array>) bytes += part.length;
+    seen.push({ url: String(url), headers: new Headers(init.headers), bytes });
+    if (seen.length === 1) return new Response(null, { status: first, headers: { location: "/moved" } });
+    if (seen.length === 2) return new Response(null, { status: 308, headers: { location: "https://other.test/v1" } });
+    return new Response(started + event("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }) + event("message_stop"), { headers: { "content-type": "text/event-stream" } });
+  }) as unknown as typeof fetch;
+  const run = () =>
+    anthropicProvider({ baseURL: "https://example.test/v1", apiKey: "secret", model: "m", headers: { "x-team": "secret" }, fetch: fetchFn })
+      .complete(
+        { system: [], tools: [], messages: [{ role: "user", content: [{ kind: "text", text: "x".repeat(2_000_000), origin: { by: "user" }, trust: "trusted" }] }] },
+        { signal: new AbortController().signal },
+      )
+      .catch((e) => e);
+  expect(await run()).toMatchObject({ stopReason: "end" });
+  expect(seen.slice(1).map((s) => s.url)).toEqual(["https://example.test/moved", "https://other.test/v1"]);
+  expect(new Set(seen.map((s) => s.bytes)).size).toBe(1);
+  expect(seen[0]!.bytes).toBeGreaterThan(2_000_000);
+  const secrets = seen.map((s) => [...s.headers].filter(([, v]) => v.includes("secret")).length);
+  expect(secrets).toEqual([2, 2, 0]);
+  expect(seen[2]!.headers.get("content-type")).toBe("application/json");
+
+  seen.length = 0;
+  first = 302;
+  expect(await run()).toMatchObject({ status: 302, retryable: false });
+  expect(seen.length).toBe(1);
 });

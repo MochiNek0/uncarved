@@ -71,6 +71,76 @@ describe("jade --desktop", () => {
     expect(d.got.find((m) => m.id === 1)).toMatchObject({ result: { protocol: 3 } });
   }, 60_000);
 
+  test("a reply being written goes out in parts, the tool's name and path before its call is finished", async () => {
+    const input = { path: "missing.txt" };
+    const d = await desktop([
+      {
+        tool: { name: "read_file", input },
+        thinking: "look first",
+        deltas: [
+          { kind: "thinking", text: "look ", index: 0 },
+          { kind: "thinking", text: "first", index: 0 },
+          { kind: "tool_input", text: "", index: 1, name: "read_file" },
+          { kind: "tool_input", text: '{"path":"missing.txt"', index: 1 },
+          { kind: "tool_input", text: "}", index: 1 },
+        ],
+      },
+      { say: "done" },
+    ]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "go" });
+    await d.turnEnded(s);
+    const deltas = d.notes("delta", s).map((m) => m.params!);
+    expect(deltas.filter((p) => p.kind === "thinking").map((p) => p.text).join("")).toBe("look first");
+    const tools = deltas.filter((p) => p.kind === "tool");
+    expect(tools[0]).toMatchObject({ name: "read_file", chars: 0, part: 1 });
+    expect(tools.at(-1)).toMatchObject({ name: "read_file", chars: 22, part: 1 });
+    expect(JSON.stringify(tools.at(-1)!.call)).toContain("missing.txt");
+    // 都在正式的项之前到
+    const at = (match: (m: (typeof d.got)[number]) => boolean) => d.got.findIndex(match);
+    expect(d.got.findLastIndex((m) => m.method === "delta")).toBeLessThan(at((m) => (m.params?.item as { kind?: string })?.kind === "thinking"));
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("a reply cut off by an interrupt does not leak into the next one", async () => {
+    // 每段隔 60 ms：写到一半时有时间中断。中断的没有回复，再说一句时脚本从同一条开始，编号也一样
+    const deltas = [{ kind: "tool_input" as const, text: '{"path":"a.txt"', index: 0, name: "read_file" }, ...Array.from({ length: 20 }, () => ({ kind: "tool_input" as const, text: " ", index: 0 }))];
+    const d = await desktop([{ tool: { name: "read_file", input: { path: "a.txt" } }, deltas }, { say: "done" }]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "go" });
+    await d.next((m) => m.method === "delta");
+    await d.call("session/abort", { session: s });
+    await d.turnEnded(s);
+    await d.next(() => d.notes("session/phase", s).at(-1)?.params?.busy === undefined);
+    const before = d.notes("delta", s);
+    await d.call("session/submit", { session: s, text: "again" });
+    await d.turnEnded(s, 2);
+    const after = d.notes("delta", s).slice(before.length).map((m) => m.params!);
+    expect(after[0]!.part).not.toBe(before[0]!.params!.part);
+    expect(after.at(-1)!.chars).toBe(35);
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
+  test("a turn started by a background command that ended is busy too, until it ends", async () => {
+    const d = await desktop([{ tool: { name: "bash", input: { command: "sleep 2; echo built", run_in_background: true } } }, { say: "waiting" }, { say: "handled", delay: 300 }]);
+    const s = await opened(d);
+    await d.call("session/submit", { session: s, text: "build" });
+    const ask = await d.next((m) => m.method === "ui/select");
+    d.write({ id: ask.id, result: { value: "once" } });
+    await d.turnEnded(s);
+    await d.next(() => d.notes("session/phase", s).at(-1)?.params?.busy === undefined);
+    const before = d.notes("session/phase", s).length;
+    await d.turnEnded(s, 2);
+    await d.next(() => d.notes("session/phase", s).at(-1)?.params?.busy === undefined);
+    const phases = d.notes("session/phase", s).slice(before).map((m) => m.params!);
+    expect(phases.map((p) => p.busy)).toEqual(["Working", undefined]);
+    expect(phases[0]!.since).toBeNumber();
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 60_000);
+
   test("a message runs through: busy while it works, then the user's message, the reply and the end of the turn", async () => {
     const d = await desktop([{ say: "one", delay: 200 }]);
     const s = await opened(d);
@@ -115,6 +185,13 @@ describe("jade --desktop", () => {
     const resumed = (await d.call("session/open", { resume: s })).session as string;
     await Bun.sleep(100);
     expect((await usage(resumed)).result).toMatchObject({ spent: { input: 100_000, output: 10_000 } });
+    // 花费也是一打开就有，不等下一条消息。再关、再开一次：第一次恢复时日志里可能还会记点别的，碰巧带出来
+    await d.call("session/close", { session: s });
+    const before = d.notes("status", s).length;
+    await d.call("session/open", { resume: s });
+    await Bun.sleep(100);
+    expect(d.notes("status", s).slice(before).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20", short: "$1.20", role: "cost" });
+    expect(d.notes("status", s).filter((m) => m.params?.plugin === "jade/cost").at(-1)?.params?.segment).toEqual({ text: "spent $1.20", short: "$1.20", role: "cost" });
     // 分叉出来的是新的会话：没在这个进程里算过，用量从日志里第一轮记下的快照恢复
     await d.call("session/submit", { session: s, text: "again" });
     await d.turnEnded(s, 2);

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { flushDrafts, savedDraft, savedPlace, saveDraft, savePlace } from "../src/resume.ts";
+import { createApp } from "../src/app.ts";
+import { flushDrafts, savedDraft, savedPlace, savedUnread, saveDraft, savePlace, saveUnread } from "../src/resume.ts";
 
 const g = globalThis as { sessionStorage?: unknown };
 const before = g.sessionStorage;
@@ -29,6 +30,16 @@ test("the conversation and the unsent text survive a reload, and are forgotten o
   saveDraft("ws:w", "");
   savePlace(undefined);
   flushDrafts();
+  expect((g.sessionStorage as { length: number }).length).toBe(0);
+});
+
+test("unread sessions survive a reload and go once it is looked at", () => {
+  saveUnread(["a", "b"]);
+  const app = createApp(async () => { throw new Error("no jade"); });
+  expect(app.state.unread).toEqual({ a: true, b: true });
+  app.showPage(undefined);
+  expect(savedUnread()).toEqual(["a", "b"]);
+  saveUnread([]);
   expect((g.sessionStorage as { length: number }).length).toBe(0);
 });
 

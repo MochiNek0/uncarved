@@ -21,6 +21,13 @@ export interface AnthropicProviderOptions {
     apiKey?: string;
     /** 不给 client 时用来创建客户端；不给时 SDK 读 ANTHROPIC_BASE_URL，再没有就是官方地址 */
     baseURL?: string;
+    /** 不给 client 时用来创建客户端；默认全局的 fetch */
+    fetch?: typeof fetch;
+    /**
+     * 多久没收到任何数据（等响应头、流中两段数据之间，服务端的 ping 也算数据）就中断并重试，毫秒；0 表示不限。默认 DEFAULT_IDLE_TIMEOUT_MS。
+     * 给了 client 时不起作用：要在它的 fetch 上计时
+     */
+    idleTimeoutMs?: number;
     /** 默认 claude-opus-5-5 */
     model?: string;
     /** 默认 64000 */
@@ -59,4 +66,6 @@ export interface AnthropicProviderOptions {
     headers?: Record<string, string>;
 }
 export declare function anthropicProvider(opts?: AnthropicProviderOptions): Provider;
+/** 默认多久没收到任何数据就当作连接卡住。有的模型思考时几分钟不发任何数据，太短会中断正常的回复 */
+export declare const DEFAULT_IDLE_TIMEOUT_MS = 300000;
 ```

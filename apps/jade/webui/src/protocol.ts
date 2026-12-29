@@ -32,6 +32,13 @@ export type Item =
   | { kind: "system"; id: string; after: number; sections: SystemSection[]; changed?: true }
   | { kind: "turn"; id: string; seq: number; reason: string; error?: string; usage?: Usage; changes?: FileChange[]; untracked?: true; ms?: number };
 
+/**
+ * 正在生成的回复里的一段：和对话项一样画，正式的到了原地换上（store.ts 的 settleLive）。
+ * done：后面又有新的一段了，这一段不会再长；chars：工具的参数已经写了多少字符
+ */
+export type Live = Extract<Item, { kind: "assistant" | "thinking" | "tool" }> & { live: true; part?: number; done?: boolean; chars?: number };
+export const liveOf = (i: Item): Live | undefined => ("live" in i ? (i as Live) : undefined);
+
 /** 重连时带着已有的项的摘要（known），没变的只回这个 */
 export type Same = { id: string; same: true };
 

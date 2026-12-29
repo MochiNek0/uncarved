@@ -15,15 +15,38 @@ const MAX_TIMEOUT_MS = 600_000;
 const MAX_OUTPUT_CHARS = 30_000;
 /** 后台进程最多缓存这么多还没读取的输出，超出的丢弃最早的部分 */
 const MAX_BUFFER_CHARS = 1_000_000;
+/** 后台命令退出后最多再等这么久收完输出：它留下的子进程可能还占着管道 */
+const DRAIN_MS = 1000;
+/** 超时转到后台的命令，从开始算最多跑这么久：可能是卡住了、在等输入，不能一直占着 */
+const MAX_DETACHED_MS = 30 * 60_000;
+
+/** 自己结束了的后台命令 */
+export interface Ended {
+  id: string;
+  command: string;
+  exitCode: number | null;
+  /** 超时转到后台之后跑满了时限，被停掉的 */
+  expired: boolean;
+  /** 模型已经从 bash_output、kill_shell 知道它结束了 */
+  seen(): boolean;
+  /** 还没读的输出。不超过 max 个字符时全部取走；更长时只给末尾一段（more），全部留给 bash_output */
+  take(max: number): { text: string; more: boolean };
+}
 
 export interface ShellOptions {
   cwd: string;
   /** 默认 JADE_SHELL 环境变量，否则 bash（Windows 上是 Git Bash） */
   shell?: string;
   /** 后台命令自己结束时调用（被 kill_shell、shutdown 停掉的不算） */
-  onExit?(bg: { id: string; command: string; exitCode: number | null }): void;
-  /** 后台命令启动时调用，返回的 output 收到它的每一段输出，exit 在它结束时调用；killed 表示是被停掉的（kill_shell、shutdown） */
-  onBackground?(bg: { id: string; command: string }): { output(text: string): void; exit(code: number | null, killed: boolean): void } | undefined;
+  onExit?(bg: Ended): void;
+  /** 后台命令自己结束时会告诉模型：写进工具的说明，免得它轮询 */
+  notifies?: boolean;
+  /** 前台命令超时后转到后台接着跑，不杀掉。只给会话不会马上结束的宿主用 */
+  detach?: boolean;
+  /** 转到后台的命令从开始算最多跑多久，默认 30 分钟（测试用） */
+  maxDetachedMs?: number;
+  /** 后台命令启动时调用，返回的 output 收到它的每一段输出，exit 在它结束时调用；killed 表示是被停掉的（kill_shell、shutdown），expired 表示跑满了时限被停掉的 */
+  onBackground?(bg: { id: string; command: string }): { output(text: string): void; exit(code: number | null, killed: boolean, expired: boolean): void } | undefined;
 }
 
 export interface ShellTools {
@@ -36,7 +59,7 @@ export interface ShellTools {
   /** 杀掉所有还在运行的后台进程 */
   shutdown(): void;
   /** 本会话启动过的后台命令 */
-  list(): { id: string; command: string; status: string }[];
+  list(): { id: string; command: string; status: string; endedAt?: number }[];
   /** 停掉一个后台命令（连同它启动的进程）；没有这个编号时返回 false */
   kill(id: string): Promise<boolean>;
   /** 宿主和插件自己执行一条命令（不经过模型和审批），找不到 shell 时为 undefined */
@@ -61,6 +84,14 @@ interface Background {
   exitCode?: number | null;
   /** 是被停掉的（kill_shell、shutdown），不是自己结束的 */
   killed?: boolean;
+  /** 退出的时间（performance 的钟，加上 timeOrigin） */
+  endedAt?: number;
+  /** 超时转到后台之后跑满了时限，被停掉的 */
+  expired?: boolean;
+  /** 退出了，输出也收完了 */
+  settled?: boolean;
+  /** 模型已经知道它结束了 */
+  seen?: boolean;
 }
 
 export function shellTools(opts: ShellOptions): ShellTools {
@@ -79,29 +110,59 @@ export function shellTools(opts: ShellOptions): ShellTools {
   const spawn = (command: string, cwd = opts.cwd) => launch(executable, env, command, cwd);
 
   async function startBackground(command: string): Promise<string> {
+    const proc = await spawn(command);
+    // 输出只进 unread，不另外累积：后台进程可能一直运行
+    let append = (_: string) => {};
+    const push = (text: string) => append(text);
+    const drained = Promise.all([collect(proc.stdout, push, false), collect(proc.stderr, push, false)]);
+    const tracked = track(command, proc, drained);
+    append = tracked.append;
+    return tracked.bg.id;
+  }
+
+  /** 把一个在跑的进程登记成后台命令；append 收它之后的输出，drained 在输出收完时 resolve */
+  function track(command: string, proc: Tagged, drained: Promise<unknown>, before = ""): { bg: Background; append(text: string): void } {
     const id = `bg${nextId++}`;
-    const bg: Background = { id, command, proc: await spawn(command), unread: "", dropped: 0 };
+    // 读取出错（被停掉时管道断了之类）不能成为没人接的 rejection
+    drained.catch(() => {});
+    const bg: Background = { id, command, proc, unread: "", dropped: 0 };
     const watcher = opts.onBackground?.({ id, command });
+    if (before) watcher?.output(before);
     const append = (text: string) => {
       watcher?.output(text);
       bg.unread += text;
       if (bg.unread.length > MAX_BUFFER_CHARS) {
-        bg.dropped += bg.unread.length - MAX_BUFFER_CHARS;
-        bg.unread = bg.unread.slice(-MAX_BUFFER_CHARS);
+        const kept = last(bg.unread, MAX_BUFFER_CHARS);
+        bg.dropped += bg.unread.length - kept.length;
+        bg.unread = kept;
       }
     };
-    // 输出只进 unread，不另外累积：后台进程可能一直运行
-    void Promise.all([collect(bg.proc.stdout, append, false), collect(bg.proc.stderr, append, false)]).catch(() => {});
-    void bg.proc.exited.then((code) => {
+    void bg.proc.exited.then(async (code) => {
       bg.exitCode = code;
-      watcher?.exit(code, bg.killed === true);
-      if (!bg.killed) opts.onExit?.({ id, command, exitCode: code });
+      bg.endedAt = performance.timeOrigin + performance.now();
+      if (!bg.killed) await Promise.race([drained.catch(() => {}), new Promise((r) => setTimeout(r, DRAIN_MS))]);
+      bg.settled = true;
+      watcher?.exit(code, bg.killed === true, bg.expired === true);
+      if (bg.killed) return;
+      opts.onExit?.({
+        id,
+        command,
+        exitCode: code,
+        expired: bg.expired === true,
+        seen: () => bg.seen === true,
+        take(max) {
+          const text = bg.unread;
+          if (text.length > max) return { text: last(text, max), more: true };
+          bg.unread = "";
+          return { text, more: false };
+        },
+      });
     });
     background.set(id, bg);
-    return id;
+    return { bg, append };
   }
 
-  const status = (bg: Background) => (bg.exitCode === undefined ? "running" : `exited with code ${bg.exitCode}`);
+  const status = (bg: Background) => (bg.exitCode === undefined ? "running" : bg.expired ? "stopped: it ran too long" : `exited with code ${bg.exitCode}`);
   /** 停掉一个还在运行的后台命令，等它退出 */
   const stop = async (bg: Background) => {
     if (bg.exitCode !== undefined) return;
@@ -110,16 +171,21 @@ export function shellTools(opts: ShellOptions): ShellTools {
     await bg.proc.exited;
   };
 
+  const maxDetached = opts.maxDetachedMs ?? MAX_DETACHED_MS;
+
   const bash: Tool & { meta: ToolMeta } = {
     name: "bash",
     meta: { shell: "command" },
     description:
       `Run a shell command with ${shell} -c in the working directory and return its exit code, stdout and stderr. ` +
       `Each call starts a fresh shell: cd and environment variables do not persist. ` +
-      `Default timeout ${DEFAULT_TIMEOUT_MS / 1000}s (timeout_ms, max ${MAX_TIMEOUT_MS / 1000}s). ` +
+      (opts.detach
+        ? `Waits up to ${DEFAULT_TIMEOUT_MS / 1000}s (timeout_ms, max ${MAX_TIMEOUT_MS / 1000}s); a command still running then is moved to the background and keeps running, up to ${maxDetached / 60_000} minutes in all. `
+        : `Default timeout ${DEFAULT_TIMEOUT_MS / 1000}s (timeout_ms, max ${MAX_TIMEOUT_MS / 1000}s). `) +
       `Output beyond ${MAX_OUTPUT_CHARS} characters (stdout and stderr together) keeps only the start and end. ` +
       "Set run_in_background for servers, watchers and other long-running commands: it returns an id at once, " +
       "then read new output with bash_output and stop it with kill_shell. " +
+      (opts.notifies ? "You are told when it ends by itself, so do not sleep or poll for it: do other work, or end your turn if there is none, and you continue when it ends. " : "") +
       "Never start interactive programs. Prefer read_file/grep/glob over cat/grep/find.",
     inputSchema: {
       type: "object",
@@ -140,8 +206,14 @@ export function shellTools(opts: ShellOptions): ShellTools {
       const timeout = Math.min(Math.max(timeout_ms ?? DEFAULT_TIMEOUT_MS, 1000), MAX_TIMEOUT_MS);
       const proc = await spawn(command);
       let timedOut = false;
+      let exited = false;
+      void proc.exited.then(() => (exited = true));
       const killed = giveUp();
+      let moveOn = () => {};
+      const moved = new Promise<"moved">((resolve) => (moveOn = () => resolve("moved")));
       const timer = setTimeout(() => {
+        // shell 已经退出、只是它留下的进程还占着输出的，没有什么可以等的，照旧杀掉
+        if (opts.detach && !exited && !signal.aborted) return moveOn();
         timedOut = true;
         killTree(executable, env, proc);
         killed.start();
@@ -154,12 +226,36 @@ export function shellTools(opts: ShellOptions): ShellTools {
       // 等进程起来的时候就取消了：不会再有 abort 事件
       if (signal.aborted) kill();
       try {
-        const [out, err, code] = await Promise.all([
-          collect(proc.stdout, (text) => progress({ kind: "output", stream: "stdout", text }), true, killed.done),
-          collect(proc.stderr, (text) => progress({ kind: "output", stream: "stderr", text }), true, killed.done),
-          Promise.race([proc.exited, killed.done.then(() => null)]),
-        ]);
+        const out = emptyOutput();
+        const err = emptyOutput();
+        /** 转到后台之后，输出归后台命令 */
+        let append: ((text: string) => void) | undefined;
+        const to = (stream: "stdout" | "stderr") => (text: string) => (append ? append(text) : progress({ kind: "output", stream, text }));
+        const drained = Promise.all([collect(proc.stdout, to("stdout"), () => !append, killed.done, out), collect(proc.stderr, to("stderr"), () => !append, killed.done, err)]);
+        const ended = Promise.all([Promise.race([proc.exited, killed.done.then(() => null)]), drained]).then(([code]) => code);
+        const code = await Promise.race([ended, moved]);
         signal.throwIfAborted();
+        if (code === "moved") {
+          // 之后不再等它：读取出错不能成为没人接的 rejection
+          ended.catch(() => {});
+          const [stdout, stderr] = clipStreams(out, err);
+          const { bg, append: sink } = track(command, proc, drained, [stdout, stderr].filter(Boolean).join("\n"));
+          append = sink;
+          const limit = setTimeout(() => {
+            if (bg.exitCode !== undefined || bg.killed) return;
+            bg.expired = true;
+            killTree(executable, env, proc);
+          }, Math.max(maxDetached - timeout, 0));
+          void proc.exited.then(() => clearTimeout(limit));
+          const parts = [
+            `Still running after ${timeout}ms, so it was moved to the background as ${bg.id} and keeps running (stopped after ${maxDetached / 60_000} minutes in all). Do not run it again. ` +
+              (opts.notifies ? "You are told when it ends by itself; until then do other work, or end your turn if there is none. " : "Read its new output with bash_output. ") +
+              "It may still be writing files: do not change the ones it uses. If it hangs or waits for input, stop it with kill_shell.",
+          ];
+          if (stdout) parts.push(`<stdout>\n${stdout}\n</stdout>`);
+          if (stderr) parts.push(`<stderr>\n${stderr}\n</stderr>`);
+          return { content: parts.join("\n") };
+        }
         const [stdout, stderr] = clipStreams(out, err);
         const parts = [
           timedOut
@@ -178,7 +274,7 @@ export function shellTools(opts: ShellOptions): ShellTools {
 
   const idSchema = {
     type: "object",
-    properties: { id: { type: "string", description: "id returned by bash with run_in_background" } },
+    properties: { id: { type: "string", description: "id of the background shell, as given by bash" } },
     required: ["id"],
     additionalProperties: false,
   };
@@ -191,7 +287,7 @@ export function shellTools(opts: ShellOptions): ShellTools {
   const bashOutput: Tool = {
     name: "bash_output",
     description:
-      "Return the output a background shell (started with bash run_in_background) has produced since the last bash_output call, " +
+      "Return the output a background shell (started with bash run_in_background, or moved there when it ran too long) has produced since the last bash_output call, " +
       "and whether it is still running. stdout and stderr are interleaved.",
     inputSchema: idSchema,
     effect: "read",
@@ -205,6 +301,7 @@ export function shellTools(opts: ShellOptions): ShellTools {
       const { unread, dropped } = bg;
       bg.unread = "";
       bg.dropped = 0;
+      if (bg.settled) bg.seen = true;
       const title = bg.command.split("\n")[0]!;
       const head = `${id} (${title.length > 100 ? title.slice(0, 100) + "…" : title}): ${status(bg)}`;
       const note = dropped > 0 ? `\n(${dropped} earlier characters were dropped)` : "";
@@ -214,7 +311,7 @@ export function shellTools(opts: ShellOptions): ShellTools {
 
   const killShell: Tool = {
     name: "kill_shell",
-    description: "Stop a background shell started with bash run_in_background, together with the processes it started.",
+    description: "Stop a background shell, together with the processes it started.",
     inputSchema: idSchema,
     // 只能停掉本会话自己启动、已经批准过的进程
     effect: "read",
@@ -225,6 +322,7 @@ export function shellTools(opts: ShellOptions): ShellTools {
       const bg = find(id);
       if (!bg) return unknown(id);
       await stop(bg);
+      bg.seen = true;
       return { content: `${id} stopped (${status(bg)})` };
     },
   };
@@ -242,7 +340,7 @@ export function shellTools(opts: ShellOptions): ShellTools {
         killTree(executable, env, bg.proc);
       }
     },
-    list: () => [...background.values()].map((bg) => ({ id: bg.id, command: bg.command, status: status(bg) })),
+    list: () => [...background.values()].map((bg) => ({ id: bg.id, command: bg.command, status: status(bg), ...(bg.endedAt !== undefined ? { endedAt: bg.endedAt } : {}) })),
     async kill(id) {
       const bg = background.get(id);
       if (!bg) return false;
@@ -416,28 +514,27 @@ interface Collected {
   total: number;
 }
 
+const emptyOutput = (): Collected => ({ head: "", tail: "", total: 0 });
+
 /**
  * 边读边截，输出再多也只占几倍 MAX_OUTPUT_CHARS 的内存；最后截成多长由 clipStreams 按 stdout、stderr 合计决定。
- * keep 为 false 时只推给 onChunk，不累积
+ * keep 为 false（或返回 false）时只推给 onChunk，不累积。累积在 into 里，没读完时也能看到已经读到的
  */
-async function collect(stream: AsyncIterable<Uint8Array>, onChunk: (text: string) => void, keep = true, stop?: Promise<void>): Promise<Collected> {
+async function collect(stream: AsyncIterable<Uint8Array>, onChunk: (text: string) => void, keep: boolean | (() => boolean) = true, stop?: Promise<void>, into = emptyOutput()): Promise<Collected> {
   const half = MAX_OUTPUT_CHARS / 2;
   const decoder = new TextDecoder();
-  let head = "";
-  let tail = "";
-  let total = 0;
   const add = (text: string) => {
     onChunk(text);
-    if (!keep) return;
-    total += text.length;
-    if (head.length < half) {
-      const n = half - head.length;
-      head += text.slice(0, n);
+    if (!(typeof keep === "function" ? keep() : keep)) return;
+    into.total += text.length;
+    if (into.head.length < half) {
+      const n = half - into.head.length;
+      into.head += text.slice(0, n);
       text = text.slice(n);
     }
-    tail += text;
+    into.tail += text;
     // 攒到两倍再截，不用每块都复制
-    if (tail.length > 2 * half) tail = tail.slice(-half);
+    if (into.tail.length > 2 * half) into.tail = into.tail.slice(-half);
   };
   // stop：不再等（进程杀掉之后管道还被别的进程占着），返回已经读到的
   const it = stream[Symbol.asyncIterator]();
@@ -454,17 +551,21 @@ async function collect(stream: AsyncIterable<Uint8Array>, onChunk: (text: string
   }
   const rest = decoder.decode();
   if (rest) add(rest);
-  return { head, tail, total };
+  return into;
 }
+
+/** 开头、结尾最多 n 个字符。emoji 之类占两个，不从中间切开：剩下的半个不是合法的文字，有的模型服务会拒绝整个请求 */
+const first = (s: string, n: number) => s.slice(0, n).replace(/[\ud800-\udbff]$/, "");
+const last = (s: string, n: number) => (n > 0 ? s.slice(-n).replace(/^[\udc00-\udfff]/, "") : "");
 
 /** 截到最多 limit 个字符：保留开头和结尾各一半，中间截掉 */
 function clipCollected(c: Collected, limit: number): string {
   const full = c.total <= MAX_OUTPUT_CHARS ? c.head + c.tail : undefined;
   if (c.total <= limit) return full!.trimEnd();
   const half = Math.floor(limit / 2);
-  const head = (full ?? c.head).slice(0, half);
-  const tail = half > 0 ? (full ?? c.tail).slice(-half) : "";
-  return `${head}\n… (${c.total - 2 * half} characters omitted) …\n${tail}`.trimEnd();
+  const head = first(full ?? c.head, half);
+  const tail = last(full ?? c.tail, half);
+  return `${head}\n… (${c.total - head.length - tail.length} characters omitted) …\n${tail}`.trimEnd();
 }
 
 /** stdout、stderr 合计最多 MAX_OUTPUT_CHARS：短的那路最多占一半，剩下的都给另一路 */
@@ -477,6 +578,7 @@ function clipStreams(out: Collected, err: Collected): [string, string] {
 /** 保留开头和结尾，中间截掉 */
 function clip(s: string): string {
   if (s.length <= MAX_OUTPUT_CHARS) return s.trimEnd();
-  const half = MAX_OUTPUT_CHARS / 2;
-  return `${s.slice(0, half)}\n… (${s.length - MAX_OUTPUT_CHARS} characters omitted) …\n${s.slice(-half)}`.trimEnd();
+  const head = first(s, MAX_OUTPUT_CHARS / 2);
+  const tail = last(s, MAX_OUTPUT_CHARS / 2);
+  return `${head}\n… (${s.length - head.length - tail.length} characters omitted) …\n${tail}`.trimEnd();
 }

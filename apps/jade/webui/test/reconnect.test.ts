@@ -113,7 +113,7 @@ test("a lost connection keeps the session, and what happened meanwhile is there 
   await until(() => !p.w().lost, "the reconnection");
   expect(p.app.state.current).toBe(id);
   await until(() => texts(p.s().items, "turn") === 2 && !p.s().busy, "the turn that ended meanwhile");
-  expect(p.s().delta).toBeUndefined();
+  expect(p.s().live).toEqual([]);
   const now = ids(p.s().items);
   expect(new Set(now).size).toBe(now.length);
 

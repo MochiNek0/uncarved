@@ -235,6 +235,34 @@ test("a message runs through the window's state: the approval is a dialog, the w
   app.shutdown();
 }, 60_000);
 
+test("a session that finishes while another one is open is unread until it is looked at", async () => {
+  const { cwd, spawn } = await setup([{ say: "done", delay: 1500 }]);
+  const app = createApp(spawn, { client: { name: "test", version: "0" } });
+  await app.addFolder(cwd);
+  const ws = keyOf(cwd);
+  await app.submit("go");
+  const first = app.state.current!;
+  const second = (await app.newSession(ws))!;
+  expect(app.state.current).toBe(second);
+  await until(() => app.state.unread[first], "the first session to be unread");
+  expect(app.state.unread[second]).toBeUndefined();
+  await app.openSession(ws, first);
+  expect(app.state.unread).toEqual({});
+});
+
+test("a session that finishes under a plugin's page is unread until the page is closed", async () => {
+  const { cwd, spawn } = await setup([{ say: "done", delay: 500 }]);
+  const app = createApp(spawn, { client: { name: "test", version: "0" } });
+  await app.addFolder(cwd);
+  await app.submit("go");
+  const id = app.state.current!;
+  app.showPage("schedules");
+  await until(() => app.state.unread[id], "the session to be unread");
+  app.showPage(undefined);
+  expect(app.state.unread).toEqual({});
+  app.shutdown();
+});
+
 test("the instructions a new session loads are a line in its conversation, not a toast, though jade says so before session/open answers", async () => {
   const { cwd, spawn } = await setup([{ say: "hi" }]);
   await writeFile(path.join(cwd, "AGENTS.md"), "Be brief.\n");
@@ -396,7 +424,9 @@ test("deleting a session or a folder asks first, closes what is open and removes
   // 删掉文件夹：剩下的会话也删掉，文件夹从侧栏拿掉，里面的文件不动
   await writeFile(path.join(cwd, "keep.txt"), "mine\n");
   const removing = app.deleteFolder(ws);
-  await until(() => app.state.dialogs.length, "the question");
+  // 马上问，会话数随后补上
+  expect(app.state.dialogs[0]!.confirm?.pending).toBe(true);
+  await until(() => !app.state.dialogs[0]!.confirm?.pending, "the number of sessions");
   expect((app.state.dialogs[0]!.params as { detail?: string }).detail).toContain("not touched");
   app.answer(app.state.dialogs[0]!.key, "delete");
   await removing;

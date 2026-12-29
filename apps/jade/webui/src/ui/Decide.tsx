@@ -3,7 +3,7 @@
 // 选一项就回答；数字键选第几项，上下移动、Enter 确认，Esc 或右上角的 × 是取消（审批里取消算拒绝）。
 // 要输入一行字的（"拒绝并说明"之后、密钥）是同一张卡片里的输入框
 
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import type { App } from "../app.ts";
 import type { InputParams, SelectParams } from "../protocol.ts";
 import { hostDetail, hostText, optionText } from "../host-text.ts";
@@ -40,6 +40,12 @@ function Head(props: { title: string; onClose: () => void }) {
   );
 }
 
+/** 显示出来就能直接按键；上面盖着设置、窗口自己的确认时不抢它们的焦点，等它们收起 */
+const focusUncovered = (app: App, focus: () => void) => {
+  const covered = createMemo(() => !!app.state.settings || app.state.dialogs.some((d) => d.confirm));
+  createEffect(() => !covered() && focus());
+};
+
 export function DecideSelect(props: { app: App; key: number; p: SelectParams }) {
   const options = () => props.p.options;
   const [at, setAt] = createSignal(Math.max(0, options().findIndex((o) => o.current)));
@@ -47,7 +53,8 @@ export function DecideSelect(props: { app: App; key: number; p: SelectParams }) 
   let card!: HTMLElement;
 
   const onKey = (e: KeyboardEvent) => {
-    if (props.app.state.settings || e.isComposing || typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+    // 上面盖着窗口自己的确认：键是给它的
+    if (props.app.state.settings || props.app.state.dialogs.some((d) => d.confirm) || e.isComposing || typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
     const n = options().length;
     if (/^[1-9]$/.test(e.key) && Number(e.key) <= n) pick(options()[Number(e.key) - 1]!.value);
     else if (e.key === "ArrowDown") setAt((at() + 1) % n);
@@ -61,10 +68,8 @@ export function DecideSelect(props: { app: App; key: number; p: SelectParams }) 
     else return;
     e.preventDefault();
   };
-  onMount(() => {
-    window.addEventListener("keydown", onKey);
-    card.focus({ preventScroll: true });
-  });
+  onMount(() => window.addEventListener("keydown", onKey));
+  focusUncovered(props.app, () => card.focus({ preventScroll: true }));
   onCleanup(() => window.removeEventListener("keydown", onKey));
 
   return (
@@ -114,7 +119,7 @@ export function DecideInput(props: { app: App; key: number; p: InputParams }) {
   const [value, setValue] = createSignal(props.p.initial ?? "");
   const done = (v?: string) => props.app.answer(props.key, v);
   let input!: HTMLInputElement;
-  onMount(() => input.focus());
+  focusUncovered(props.app, () => input.focus());
   return (
     <section class="ask decide" aria-label={hostText(props.p.title)}>
       <Head title={hostText(props.p.title)} onClose={() => done()} />
@@ -126,7 +131,8 @@ export function DecideInput(props: { app: App; key: number; p: InputParams }) {
           placeholder={hostText(props.p.placeholder ?? "")}
           onInput={(e) => setValue(e.currentTarget.value)}
           onKeyDown={(e) => {
-            if (e.isComposing || e.keyCode === 229) return;
+            // 上面盖着设置：看不见的输入框不接键
+            if (e.isComposing || e.keyCode === 229 || props.app.state.settings) return;
             if (e.key === "Enter") done(value());
             else if (e.key === "Escape") done();
           }}

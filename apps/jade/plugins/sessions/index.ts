@@ -10,6 +10,7 @@ import path from "node:path";
 import type { UserInput } from "uncarved";
 import { definePlugin, type Draft } from "@uncarved/jade-api";
 import type { Commands } from "../commands/types.ts";
+import { sessionSearch } from "./search.ts";
 import type { SessionIndex, SessionSummary } from "./types.ts";
 
 const TITLE_CHARS = 80;
@@ -169,9 +170,17 @@ export default definePlugin({
       }
       await appendName(file, id, "user", name);
     };
+    const finder = sessionSearch(logOf);
+    ctx.signal.addEventListener("abort", finder.clear, { once: true });
+    const search = async (query: string, limit = 50) => {
+      if (typeof query !== "string") throw new Error("search needs a text");
+      const sessions = [...(await listAllSessions(file)).values()].flat().sort((a, b) => b.at.localeCompare(a.at));
+      return finder.search(query, sessions, Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.floor(limit))) : 50);
+    };
     ctx.provide("sessions@1", (caller) => ({
       list,
       all,
+      search,
       rename,
       subscribe(fn) {
         watchers.add(fn);

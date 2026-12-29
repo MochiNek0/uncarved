@@ -13,7 +13,7 @@ import type { Block, Message, Tool } from "uncarved";
 import type { ToolMeta } from "@uncarved/jade-api";
 import { grepTool } from "./grep.ts";
 import { MAX_PDF_BYTES, PAGES_HELP, readPdf } from "./pdf.ts";
-import { globMatcher, run } from "./sys.ts";
+import { globMatcher, run, spawn, text as readText } from "./sys.ts";
 import { FRAMES_HELP, FROM_HELP, readVideo, TO_HELP, VIDEO_TYPES } from "./video.ts";
 
 const MAX_LINES = 2000;
@@ -431,10 +431,17 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
       let more = false;
       const match = await globMatcher(pattern);
       const skip = skipDirs(root);
-      const tracked = await gitFiles(root);
+      const unread: string[] = [];
+      const tracked = await gitFiles(root, unread);
       const candidates = tracked
-        ? filterAsync(tracked, async (rel) => match(rel) && Boolean((await statOrUndefined(path.join(root, rel)))?.isFile()))
-        : scanGlob(root, match, signal);
+        ? filterAsync(tracked, async (rel) => {
+            if (!match(rel)) return false;
+            const full = path.join(root, rel);
+            // 工作区里删掉了的不算；看不了的（没有权限）说一声
+            const info = await stat(full).catch((e: NodeJS.ErrnoException) => void (e.code !== "ENOENT" && unread.push(full)));
+            return Boolean(info?.isFile());
+          })
+        : scanGlob(root, match, signal, unread);
       for await (const rel of candidates) {
         signal.throwIfAborted();
         if (rel.split(/[\\/]/).some((seg) => skip.has(seg))) continue;
@@ -446,8 +453,9 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
       }
       out.sort();
       // 和 grep 的 include 不同，不含 / 的模式只匹配第一层：模型常按 grep 的习惯写
-      if (out.length === 0) return { content: pattern.includes("/") || pattern.startsWith("**") ? "No files matched" : `No files matched. "${pattern}" only matches directly under ${p === "." ? "the working directory" : p}; use "**/${pattern}" to search at any depth.` };
-      return { content: out.join("\n") + (more ? `\n(more than ${MAX_GLOB} matches; narrow the pattern)` : "") };
+      const missed = more ? "" : incomplete(cwd, unread);
+      if (out.length === 0) return { content: (pattern.includes("/") || pattern.startsWith("**") ? "No files matched" : `No files matched. "${pattern}" only matches directly under ${p === "." ? "the working directory" : p}; use "**/${pattern}" to search at any depth.`) + missed };
+      return { content: out.join("\n") + missed + (more ? `\n(more than ${MAX_GLOB} matches; narrow the pattern)` : "") };
     },
   };
 
@@ -578,10 +586,18 @@ export const statOrUndefined = (full: string) => stat(full).catch(() => undefine
  * root 在 git 仓库里时，用 git 列出未被忽略的文件（已跟踪的和未跟踪的），路径相对于 root、用正斜杠。
  * 不在仓库里或没有 git 时返回 undefined
  */
-async function gitFiles(root: string): Promise<string[] | undefined> {
+async function gitFiles(root: string, unread: string[]): Promise<string[] | undefined> {
   try {
-    const { code, stdout: out } = await run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root });
+    // LC_ALL：下面要认 git 的警告
+    const proc = await spawn(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, env: { ...process.env, LC_ALL: "C" } });
+    const [out, err, code] = await Promise.all([readText(proc.stdout), readText(proc.stderr), proc.exited]);
     if (code !== 0) return undefined;
+    const closed = [...err.matchAll(/could not open directory '(.+?)\/?':/g)].map((m) => m[1]!);
+    if (closed.length > 0) {
+      // 警告里的路径相对于仓库根，不是 root；--show-cdup 是从 root 到仓库根的 "../"
+      const up = (await run(["git", "rev-parse", "--show-cdup"], { cwd: root })).stdout.trim();
+      unread.push(...closed.map((p) => path.resolve(root, up, p)));
+    }
     // 合并冲突中的文件会出现多次
     return [...new Set(out.split("\0").filter(Boolean))];
   } catch {
@@ -589,16 +605,25 @@ async function gitFiles(root: string): Promise<string[] | undefined> {
   }
 }
 
-export async function listFiles(root: string, signal: AbortSignal): Promise<Iterable<string> | AsyncIterable<string>> {
+/** 搜索时有目录、文件读不了：接在结果后面的一句，免得模型以为搜全了；都读到了时是空的 */
+export function incomplete(cwd: string, unread: readonly string[]): string {
+  const all = [...new Set(unread)];
+  if (all.length === 0) return "";
+  const more = all.length > 3 ? ` and ${all.length - 3} more` : "";
+  return `\n(search incomplete: could not read ${all.slice(0, 3).map((p) => display(cwd, p)).join(", ")}${more})`;
+}
+
+/** 读不了的目录放进 unread（walk 的在遍历时放） */
+export async function listFiles(root: string, signal: AbortSignal, unread: string[]): Promise<Iterable<string> | AsyncIterable<string>> {
   const skip = skipDirs(root);
-  const tracked = await gitFiles(root);
-  if (!tracked) return walk(root, signal, true, skip);
+  const tracked = await gitFiles(root, unread);
+  if (!tracked) return walk(root, signal, unread, true, skip);
   return tracked.filter((rel) => !rel.split("/").some((seg) => skip.has(seg))).map((rel) => path.join(root, rel));
 }
 
 /** 不在 git 仓库里时的 glob：遍历目录，跳过隐藏文件和目录（和原先 Bun.Glob#scan 的默认行为一致），产出相对路径 */
-async function* scanGlob(root: string, match: (rel: string) => boolean, signal: AbortSignal): AsyncIterable<string> {
-  for await (const full of walk(root, signal, true, skipDirs(root))) {
+async function* scanGlob(root: string, match: (rel: string) => boolean, signal: AbortSignal, unread: string[]): AsyncIterable<string> {
+  for await (const full of walk(root, signal, unread, true, skipDirs(root))) {
     const rel = path.relative(root, full).split(path.sep).join("/");
     if (rel.split("/").some((seg) => seg.startsWith("."))) continue;
     if (match(rel)) yield rel;
@@ -609,15 +634,16 @@ async function* filterAsync<T>(items: Iterable<T>, keep: (item: T) => Promise<bo
   for (const item of items) if (await keep(item)) yield item;
 }
 
-async function* walk(dir: string, signal: AbortSignal, top = true, skip: ReadonlySet<string> = SKIP_DIRS): AsyncIterable<string> {
+async function* walk(dir: string, signal: AbortSignal, unread: string[], top = true, skip: ReadonlySet<string> = SKIP_DIRS): AsyncIterable<string> {
   signal.throwIfAborted();
   let found;
   try {
     found = await readdir(dir, { withFileTypes: true });
   } catch (err) {
-    // 没有权限读的子目录（Windows 上的系统目录）跳过，不让整个搜索失败；要找的目录本身读不了照样报错
+    // 没有权限读的子目录（Windows 上的系统目录）跳过并记下，不让整个搜索失败；要找的目录本身读不了照样报错
     const code = (err as NodeJS.ErrnoException).code;
     if (top || (code !== "EPERM" && code !== "EACCES")) throw err;
+    unread.push(dir);
     return;
   }
   // readdir 的顺序随文件系统而定（APFS 不排序），按名字排好，结果在各平台一致
@@ -625,7 +651,7 @@ async function* walk(dir: string, signal: AbortSignal, top = true, skip: Readonl
   for (const e of entries) {
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
-      if (!skip.has(e.name)) yield* walk(full, signal, false, skip);
+      if (!skip.has(e.name)) yield* walk(full, signal, unread, false, skip);
     } else if (e.isFile()) {
       yield full;
     }
