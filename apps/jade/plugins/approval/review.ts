@@ -12,7 +12,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { nativePath } from "./policy.ts";
 import type { GatedToolCall, GateResult, Message, ModelRequest, Usage } from "uncarved";
-import type { ToolMeta } from "@uncarved/jade-api";
+import { purposeOf, type ToolMeta } from "@uncarved/jade-api";
 import type { Models } from "../models/types.ts";
 
 /** 审查的结论（allow 或 deny），加上这次审查用掉的 token（计入会话用量）；failed：审查本身没做成，不是判断有风险 */
@@ -83,6 +83,17 @@ function textOf(m: Message, by: "user" | "model"): string {
     .join("\n");
 }
 
+/**
+ * 用户事先定下、现在该做的事（用途是 "request" 的消息，例如到点的定时任务）：这一轮要做的就是它，不给的话审查以为用户什么都没要求。
+ * 只认标了用途的：别的插件消息（后台命令的输出、提醒）不是用户的要求
+ */
+const scheduledTask = (m: Message): string => {
+  const text = m.content
+    .flatMap((b) => (b.kind === "text" && b.trust === "trusted" && purposeOf(b) === "request" ? [b.text.trim()] : []))
+    .join("\n");
+  return text && `A scheduled task that was set up earlier with the user's approval is due (the user did not type this just now):\n${text}`;
+};
+
 /** jade/ask 的工具：拦下的操作由模型用它问用户，用户的回答算用户的话 */
 export const ASK_USER = "ask_user";
 
@@ -117,7 +128,7 @@ function context(messages: readonly Message[], userMessages: readonly Message[],
     const m = userMessages[i]!;
     if (m.role !== "user") continue;
     const answers = answersIn(m, asked, answered);
-    const text = [textOf(m, "user"), answers && `The user answered the agent's question (ask_user):\n${answers}`].filter(Boolean).join("\n");
+    const text = [textOf(m, "user"), scheduledTask(m), answers && `The user answered the agent's question (ask_user):\n${answers}`].filter(Boolean).join("\n");
     if (text) user.unshift(clip(text, 2000));
   }
   const last = messages.findLast((m) => m.role === "assistant");

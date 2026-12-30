@@ -11,6 +11,7 @@ import type { Block, Message } from "uncarved";
 import { definePlugin } from "@uncarved/jade-api";
 import type { Completions } from "../completions/types.ts";
 import type { Pdf } from "../fs/types.ts";
+import type { Office } from "../office/types.ts";
 import type { Renderers } from "../renderers/types.ts";
 import { attachMentions } from "./attach.ts";
 import { dirCandidates, mentionCandidates } from "./candidates.ts";
@@ -58,6 +59,7 @@ export default definePlugin({
     const key = ctx.plugin;
     /** 本进程里已经扫过的消息条数：没有 @ 的消息不用记进日志 */
     let scanned = 0;
+    const office = ctx.service<Office>("office@1");
     const service = ctx.service<Pdf>("pdf@1");
     const pdf = service ? { service, session: ctx.session.id, ...(ctx.session.model ? { model: ctx.session.model } : {}) } : undefined;
     ctx.kernel.hook({
@@ -88,7 +90,7 @@ export default definePlugin({
             const text = userText(messages[i]!);
             if (!text.includes("@")) continue;
             changed = true;
-            const refs = await attachMentions(text, { cwd: ctx.cwd, plugin: ctx.plugin, signal, ...(pdf ? { pdf } : {}) });
+            const refs = await attachMentions(text, { cwd: ctx.cwd, plugin: ctx.plugin, signal, ...(pdf ? { pdf } : {}), ...(office ? { office } : {}) });
             if (refs.blocks.length) {
               await hook.record(attachedKey(key, i), refs.blocks);
               fresh.set(i, refs.blocks);

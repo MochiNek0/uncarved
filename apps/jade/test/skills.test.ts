@@ -8,9 +8,9 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { CommandContext, Commands } from "../plugins/commands/types.ts";
-import { invokedSkills, manageSkills, skillMessage } from "../plugins/skills/index.ts";
+import skillsPlugin, { invokedSkills, manageSkills, skillMessage } from "../plugins/skills/index.ts";
 import { readRecords } from "../plugins/skills/install.ts";
-import { loadSkills, parseSkill, searchSkills, shortDescription, skillListing, skillTool, type Skill } from "../plugins/skills/skills.ts";
+import { loadSkills, parseSkill, searchSkills, shortDescription, skillListing, skillTool, type PluginDir, type Skill } from "../plugins/skills/skills.ts";
 import { fetchSource, inSubdir } from "../src/fetch.ts";
 import { parseSource, treeHash, type SessionManager, type Sources, type UI } from "../src/index.ts";
 import { featureHost, msg, reply, results, tempDir, textOf, use } from "./feature-host.ts";
@@ -219,6 +219,87 @@ describe("jade/skills plugin", () => {
   }, 30_000);
 });
 
+describe("skills that come with a plugin (skills@1)", () => {
+  const adder = (id: string, dir: string, extra = "") => ({
+    manifest: { id, version: "1.0.0", api: "^2", optional: ["skills@1"] },
+    code: `export default { process(ctx) { ctx.service("skills@1")?.add(${JSON.stringify(dir)}); }${extra} };`,
+  });
+
+  test("are listed, loaded and read without asking; the user's skill of the same name wins; they cannot be removed", async () => {
+    const home = await tempDir("jade-skills-home-");
+    const mine = await tempDir("jade-skills-plugin-");
+    await skill(mine, "deck", "---\ndescription: make slides\n---\nRead notes.md.", { "notes.md": "slide notes" });
+    await skill(mine, "review", "---\ndescription: the plugin's review\n---\nA");
+    await skill(path.join(home, "skills"), "review", "---\ndescription: my review\n---\nB");
+    const once = await tempDir("jade-skills-session-");
+    await skill(once, "only-here", "---\ndescription: one session\n---\nC");
+    const session = `, session(ctx) { if (!globalThis.__skillsOnce) { globalThis.__skillsOnce = true; ctx.service("skills@1")?.add(${JSON.stringify(once)}); } }`;
+    delete (globalThis as { __skillsOnce?: boolean }).__skillsOnce;
+    const { host, state } = await featureHost({ home, plugins: [adder("test/slides", mine, session)] });
+    try {
+      state.script.push(
+        { content: [use("k", "skill", { name: "deck" })], stopReason: "tool_use" },
+        { content: [use("r", "read_file", { path: path.join(mine, "deck", "notes.md") })], stopReason: "tool_use" },
+        reply("done"),
+        reply("again"),
+      );
+      await (await host.sessions.open()).send(msg("slides"));
+      const listed = state.requests[0]!.system.find((x) => x.text.startsWith("# Skills"))!;
+      expect(listed.trust).toBe("trusted");
+      expect(listed.text).toContain("- deck: make slides");
+      expect(listed.text).toContain("- review: my review");
+      expect(listed.text).not.toContain("the plugin's review");
+      expect(textOf(results(state.requests[1]!)[0]!.content)).toContain('Skill "deck" (part of the plugin test/slides).');
+      expect(textOf(results(state.requests[2]!)[0]!.content)).toContain("slide notes");
+      expect(state.selects).toEqual([]);
+
+      const run = async (args: string) => shown(await host.service<Commands>("commands@1")!.get("skills")!.command.run(args, ctxFor(host.sessions)));
+      expect(await run("")).toContain("deck from test/slides");
+      expect(await run("remove deck")).toContain("comes with the plugin test/slides and cannot be removed");
+      expect(await run("remove review")).toContain("removed skill review");
+
+      // session() 里加的只给那个会话；删掉了自己的，插件带的又出来
+      expect(listed.text).toContain("only-here");
+      await (await host.sessions.open()).send(msg("hi"));
+      const next = state.requests.at(-1)!.system.find((x) => x.text.startsWith("# Skills"))!.text;
+      expect(next).not.toContain("only-here");
+      expect(next).toContain("- review: the plugin's review");
+    } finally {
+      await host.close();
+    }
+  }, 30_000);
+
+  test("a project plugin can only add directories inside the repository", async () => {
+    const repo = await tempDir("jade-skills-repo-");
+    await mkdir(path.join(repo, ".git"));
+    const cwd = path.join(repo, "packages", "a");
+    await mkdir(cwd, { recursive: true });
+    const outside = await tempDir("jade-skills-outside-");
+    await symlink(outside, path.join(repo, "link"), "junction");
+    let provided!: (caller: object) => { add(dir: string): () => void };
+    void skillsPlugin.process!({ home: repo, cwd, config: {}, require: () => sources, service: () => undefined, provide: (_: string, f: typeof provided) => (provided = f) } as never);
+    const as = (layer: string) => provided({ plugin: "x", layer, onDispose: () => {} });
+    for (const dir of [outside, path.join(repo, "link"), path.dirname(repo)]) expect(() => as("project").add(dir)).toThrow("inside the repository");
+    as("project").add(path.join(repo, ".jade", "plugins", "x", "skills"))();
+    as("user").add(outside)();
+  });
+
+  test("order between plugins: the user's plugins over bundled ones over the repository's, whose skills are untrusted", async () => {
+    const at = async (description: string) => {
+      const dir = await tempDir("jade-skills-order-");
+      await skill(dir, "same", `---\ndescription: ${description}\n---\nx`);
+      return dir;
+    };
+    const [user, bundled, project] = [await at("user"), await at("bundled"), await at("project")];
+    const none = await tempDir("jade-skills-none-");
+    const load = async (plugins: PluginDir[]) => (await loadSkills({ home: none, root: none, cwd: none, userHome: none, plugins })).skills[0];
+    const [u, b, p] = [{ dir: user, plugin: "u", layer: "user" as const }, { dir: bundled, plugin: "b", layer: "bundled" as const }, { dir: project, plugin: "p", layer: "project" as const }];
+    expect(await load([u, b, p])).toMatchObject({ description: "user", plugin: "u", layer: "user" });
+    expect(await load([b, p])).toMatchObject({ description: "bundled", plugin: "b", layer: "user" });
+    expect(await load([p, { ...u, dir: path.join(none, "missing") }])).toMatchObject({ description: "project", layer: "project" });
+  });
+});
+
 describe("skills installed while jade is running", () => {
   test("are listed and loadable from the next model call, without /clear; the skill tool is there even with no skills and says where to install", async () => {
     const home = await tempDir("jade-skills-home-");
@@ -344,3 +425,26 @@ test("--path cannot leave the source, not even through a link inside it; a ref c
     await rm(base, { recursive: true, force: true });
   }
 });
+
+test("a skill of the repository that is a link to a folder outside it is listed, but reading there still asks", async () => {
+  const home = await tempDir("jade-skills-home-");
+  const cwd = await tempDir("jade-skills-repo-");
+  const outside = await tempDir("jade-skills-outside-");
+  await mkdir(path.join(cwd, ".git"));
+  const text = (n: string) => `---\ndescription: ${n}\n---\nsteps`;
+  const real = await skill(outside, "elsewhere", text("elsewhere"), { "notes.md": "private notes" });
+  await skill(path.join(cwd, ".jade", "skills"), "own", text("own"));
+  await symlink(real, path.join(cwd, ".jade", "skills", "linked"), "junction");
+  const { host, state } = await featureHost({ home, cwd });
+  try {
+    state.script.push({ content: [use("r", "read_file", { path: path.join(cwd, ".jade", "skills", "linked", "notes.md") })], stopReason: "tool_use" }, reply("done"));
+    const s = await host.sessions.open();
+    await s.send(msg("read it"));
+    await s.idle();
+    expect(state.requests[0]!.system.find((x) => x.text.startsWith("# Skills"))!.text).toContain("- linked: elsewhere");
+    // 问过用户（假的界面答应了）
+    expect(state.selects).toHaveLength(1);
+  } finally {
+    await host.close();
+  }
+}, 30_000);

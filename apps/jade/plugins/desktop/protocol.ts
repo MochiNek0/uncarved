@@ -55,6 +55,7 @@ export const NOTIFICATIONS = [
   "session/closed",
   "session/phase",
   "session/replaced",
+  "session/started",
   "sessions/changed",
   "status",
   "window/conceal",

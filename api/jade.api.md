@@ -379,6 +379,54 @@ export interface Cost {
 }
 ```
 
+## plugins/documents/types.ts
+
+```ts
+// documents@1（jade/documents）的服务类型；只有类型，没有运行时值。
+
+/** 看不了的原因：none 是没有能用的程序，failed 是文件的问题（message 说明） */
+export interface PagesError {
+  code: "none" | "failed";
+  message: string;
+  /** code 是 none 时：能替用户下载 LibreOffice，要下载、要占多少 MB；installing 是正在下载，百分之几 */
+  download?: { downloadMB: number; diskMB: number; installing?: number };
+}
+
+export type Pages =
+  | {
+      /** 文件没变时一样 */
+      stamp: string;
+      /** 排版的程序，例如 "WPS Office" */
+      engine: string;
+      /** 总页数 */
+      pages: number;
+      /** 从第 first 页起每页一张 PNG（data URL）；first 超出总页数时为空 */
+      images: string[];
+    }
+  /** 文件还是给的 stamp 那时的样子 */
+  | { unchanged: true }
+  | { error: PagesError };
+
+/** percent：下了百分之几；done：结束了，没成时有 error */
+export type DownloadEvent = { percent: number } | { done: true; error?: string };
+
+/** documents@1：看 Office 文件的页面，右栏的预览用它 */
+export interface Documents {
+  /**
+   * 第 first 到 last 页（从 1 开始，一次最多 8 页）的图。path 是工作目录里的相对路径，或者绝对路径；只读。
+   * 给了 stamp 而文件没变时只回 unchanged。文件的问题在 error 里，不 reject
+   */
+  pages(path: string, first: number, last: number, stamp?: string): Promise<Pages>;
+  /**
+   * 开始下载 LibreOffice 给 jade 用（用户点了才叫），不等它下完：jade 退出前要等没回复的请求，等着就来不及清理了。
+   * 进度和结果经 subscribe；已经装好时回 installed: true，没有事件
+   */
+  install(): Promise<{ installed: boolean }>;
+  /** 下载的进度和结果。返回取消订阅的函数 */
+  subscribe(fn: (e: DownloadEvent) => void): () => void;
+}
+```
+
 ## plugins/fs/types.ts
 
 ```ts
@@ -662,6 +710,25 @@ export interface Modes {
 }
 ```
 
+## plugins/office/types.ts
+
+```ts
+// office@1（jade/office）的服务类型；只有类型，没有运行时值。
+
+/** office@1：把 Word、Excel、PowerPoint 文件（docx、xlsx、pptx 和它们的模板、带宏的版本）读成文字。read_file 和 @ 引用用它 */
+export interface Office {
+  /** 能读的文件大小上限（字节） */
+  readonly maxBytes: number;
+  /** 按扩展名看是不是 Office 文件。旧格式（doc、xls、ppt）也算：读的时候说明要先另存 */
+  handles(file: string): boolean;
+  /**
+   * 读成带行号的文字，格式和 read_file 读文本一样，从第 offset 行（从 1 开始）起最多 limit 行。
+   * name 是给模型看的文件名或路径。文件坏了、有密码、offset 超出时 isError；signal 停了时抛出
+   */
+  read(data: Uint8Array, opts: { name: string; offset?: number; limit?: number; signal?: AbortSignal }): Promise<{ content: string; isError?: boolean }>;
+}
+```
+
 ## plugins/prompts/types.ts
 
 ```ts
@@ -685,9 +752,10 @@ export interface Prompts {
    * 在 session() 里取的 prompts@1 加的段落只进那个会话的系统提示词，process() 里取的进所有会话的：
    * 同时开着的会话（主会话和子 Agent）互不影响，一个会话关闭不会改掉别的会话的提示词（否则提示缓存从系统提示词起全部失效）。
    * stable（默认 true）的段落排在 volatile 的前面：会变的段落放在后面，前面的才能命中提示缓存。
+   * tools：说的是这些工具怎么用时给，请求里一个都没有时不放这一段（例如聊天模式、只有几个工具的子 Agent）。
    * 项目层插件加的段落标为不可信；untrusted 为 true 时也标为不可信（内容来自外部，例如 MCP 服务的说明、仓库里的 skill）
    */
-  add(section: { text: string; stable?: boolean; untrusted?: boolean }): () => void;
+  add(section: { text: string; stable?: boolean; untrusted?: boolean; tools?: readonly string[] }): () => void;
   /**
    * 给模型留一句说明：下一次请求模型时以 "[Note from jade] …" 附在那个会话最后一条用户消息后面，并记进日志，
    * 之后的请求、恢复的会话里它都在同一个位置。用在命令里做了模型该知道的事（例如用户撤销了它改的文件）、
@@ -701,6 +769,12 @@ export interface Prompts {
    * 仓库里的指令是不可信的，放进提示词时要保留 trust 和 source。会话不存在时为空
    */
   instructions?(session: string): PromptInstructions[];
+  /**
+   * 换掉一个会话的系统提示词的主体（"You are Jade, a coding agent…" 和做事的规矩），返回撤销函数；调用方的作用域关闭时自动撤销。
+   * project: false 时也不带项目的信息：环境信息里只剩工作目录、系统和日期，仓库里的指令文件去掉（用户自己的留着）。
+   * 一个会话只有一份，后来的盖掉前面的。子会话没有主体，不受影响。项目层插件不能用
+   */
+  base?(session: string, base: { text: string; project?: boolean }): () => void;
 }
 ```
 
@@ -773,12 +847,66 @@ export interface Renderers {
 }
 ```
 
+## plugins/roles/types.ts
+
+```ts
+// roles@1（jade/roles）的服务类型；只有类型，没有运行时值。
+// 界面上叫"模式"：jade 在一个会话里扮演什么角色。权限（ask、auto……）是另一回事，见 modes@1。
+
+/** 文字，或按语言码映射（要有 en） */
+export type RoleText = string | ({ en: string } & Record<string, string>);
+
+/** 一个模式：和标准的区别都写在这里，没写的和标准一样 */
+export interface Role {
+  /** 小写字母、数字、连字符；/role <id>，也记在会话日志里 */
+  id: string;
+  title: RoleText;
+  /** 菜单里的一行说明 */
+  description: RoleText;
+  /** 换掉系统提示词的主体（"You are Jade, a coding agent…" 和做事的规矩） */
+  prompt?: string;
+  /** 加在系统提示词后面的一段；和 prompt 可以都有 */
+  extra?: string;
+  /** false：不带项目的信息（git 状态、目录、仓库里的指令文件）。要和 prompt 一起给 */
+  project?: false;
+  /** 只留这些工具：别的不列给模型，执行时也拒绝。不给时全部保留 */
+  tools?: readonly string[];
+  /** 只列这些 skill；[] 是一个都不列。不给时全部 */
+  skills?: readonly string[];
+  /** 离不开的工具：会话里没有它时不能选，菜单里显示 hint */
+  needs?: { tool: string; hint: RoleText };
+}
+
+export interface RoleState {
+  current: string;
+  /** 已经有消息了，不能再换；没有这个会话时也是 true */
+  locked: boolean;
+  roles: { id: string; title: RoleText; description: RoleText; /** 不能选的原因 */ disabled?: RoleText }[];
+}
+
+/** roles@1 */
+export interface Roles {
+  /**
+   * 登记一个模式，返回撤销函数；调用方的作用域关闭时自动撤销。在 process() 里登记。
+   * id 不合法时抛错；已经有了时跳过并报告。项目层插件不能用：模式的提示词是可信的
+   */
+  add(role: Role): () => void;
+  /** 这个会话的模式的 id；没选过、没有这个会话、它的插件不在了都是 "standard" */
+  current(session: string): string;
+  state(session: string): RoleState;
+  /** 给一个还没有消息的会话选模式；没有这个会话、已经有消息、不能选时抛错 */
+  choose(session: string, id: string): void;
+  /** 某个会话的模式变了，或者从此不能再换时调用；返回取消订阅，调用方关闭时自动取消 */
+  subscribe(fn: (session: string) => void): () => void;
+}
+```
+
 ## plugins/schedule/types.ts
 
 ```ts
 // schedule@1（jade/schedule）的服务类型；只有类型，没有运行时值。
 
-/** 一个定时任务：到点时把 prompt 发给在 cwd 里开着的 jade 的当前会话 */
+/** 一个定时任务：到点时在 cwd 里开着的 jade 上运行 prompt */
 export interface ScheduledTask {
   id: string;
   title: string;
@@ -788,11 +916,17 @@ export interface ScheduledTask {
   /** false：触发一次后结束 */
   recurring: boolean;
   cwd: string;
+  /** true：每次新开一个会话；false：总是同一个会话（session）。只有一个会话的前端（终端）总是发给当前会话 */
+  newSession?: boolean;
+  /** 建它的会话；不是在会话里建的没有，newSession 是 false 时第一次运行新开一个，记在这里 */
+  session?: string;
   status: "active" | "paused" | "ended";
   /** 下一次触发的时间（ISO）；只有 active 的有 */
   next?: string;
   /** 最近一次投递的时间（ISO） */
   lastRun?: string;
+  /** 最近一次投递到的会话 */
+  lastSession?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -802,9 +936,10 @@ export type ScheduleAction = "update" | "pause" | "resume" | "delete";
 /** schedule@1：定时任务的存储（全部目录的），和 /schedule、schedule_* 工具是同一份。改不了时抛出原因 */
 export interface Schedules {
   list(): Promise<ScheduledTask[]>;
-  create(task: { prompt: string; cron: string; title?: string; recurring?: boolean; cwd: string }): Promise<ScheduledTask>;
+  /** newSession 不给时是 true */
+  create(task: { prompt: string; cron: string; title?: string; recurring?: boolean; newSession?: boolean; cwd: string }): Promise<ScheduledTask>;
   /** 删除时返回 undefined。恢复和改 cron 从现在起重新算下一次 */
-  edit(id: string, action: ScheduleAction, patch?: { title?: string; prompt?: string; cron?: string; recurring?: boolean }): Promise<ScheduledTask | undefined>;
+  edit(id: string, action: ScheduleAction, patch?: { title?: string; prompt?: string; cron?: string; recurring?: boolean; newSession?: boolean }): Promise<ScheduledTask | undefined>;
   /** cron 从现在起的下几次触发时间（ISO，最多 count 次，默认 3）；cron 写错时抛错 */
   preview(cron: string, count?: number): string[];
   /** 立即运行一个任务时发给会话的消息（和到点时发的一样）；不移动下一次 */
@@ -948,6 +1083,29 @@ export interface Shell {
   run: RunCommand;
   /** 在 PATH 里找可执行文件（Windows 上按 PATHEXT 补扩展名），找不到返回 undefined */
   which(bin: string): string | undefined;
+}
+```
+
+## plugins/skills/types.ts
+
+```ts
+// skills@1（jade/skills）的服务类型；只有类型，没有运行时值。
+
+/** skills@1：插件带自己的 skill。插件停用时它的 skill 一起消失 */
+export interface Skills {
+  /**
+   * 登记一个放 skill 的目录（绝对路径），里面每个 `<名字>/SKILL.md` 是一个 skill，返回撤销函数；调用方的作用域关闭时自动撤销。
+   * 一般在 process() 里 `add(fileURLToPath(new URL("./skills", import.meta.url)))`，所有会话都有；在 session() 里取的服务加的只给那个会话。
+   * 优先级最低：用户、项目里同名的 skill 覆盖它；插件之间，用户层的覆盖自带的，项目层的最低。
+   * 目录在每次请求模型之前重新读，现在还不存在也行。
+   * 项目层插件只能加仓库里的目录，它的 skill 标为不可信；路径不对时抛错
+   */
+  add(dir: string): () => void;
+  /**
+   * 一个会话只列这些名字的 skill（不分大小写，[] 是一个都不列），别的对它不存在，从下一次请求模型起生效；返回撤销函数，调用方的作用域关闭时自动撤销。
+   * 一个会话只有一份名单，后来的盖掉前面的
+   */
+  only?(session: string, names: readonly string[]): () => void;
 }
 ```
 
@@ -1285,4 +1443,4 @@ export interface Withdraw {
 
 ## plugins/*/contract
 
-每个导出默认函数 `(service: unknown) => Promise<void>`：`./plugins/activity/contract`、`./plugins/approval/contract`、`./plugins/commands/contract`、`./plugins/compact/contract`、`./plugins/completions/contract`、`./plugins/cost/contract`、`./plugins/fs/contract`、`./plugins/keys/contract`、`./plugins/models/contract`、`./plugins/modes/contract`、`./plugins/prompts/contract`、`./plugins/renderers/contract`、`./plugins/schedule/contract`、`./plugins/sessions/contract`、`./plugins/settings/contract`、`./plugins/shell/contract`、`./plugins/speech/contract`、`./plugins/steer/contract`、`./plugins/tools/contract`、`./plugins/trace/contract`、`./plugins/undo/contract`、`./plugins/update/contract`、`./plugins/voice/contract`、`./plugins/withdraw/contract`。
+每个导出默认函数 `(service: unknown) => Promise<void>`：`./plugins/activity/contract`、`./plugins/approval/contract`、`./plugins/commands/contract`、`./plugins/compact/contract`、`./plugins/completions/contract`、`./plugins/cost/contract`、`./plugins/documents/contract`、`./plugins/fs/contract`、`./plugins/keys/contract`、`./plugins/models/contract`、`./plugins/modes/contract`、`./plugins/office/contract`、`./plugins/prompts/contract`、`./plugins/renderers/contract`、`./plugins/roles/contract`、`./plugins/schedule/contract`、`./plugins/sessions/contract`、`./plugins/settings/contract`、`./plugins/shell/contract`、`./plugins/skills/contract`、`./plugins/speech/contract`、`./plugins/steer/contract`、`./plugins/tools/contract`、`./plugins/trace/contract`、`./plugins/undo/contract`、`./plugins/update/contract`、`./plugins/voice/contract`、`./plugins/withdraw/contract`。

@@ -108,7 +108,19 @@ export interface WebPanelKind {
    * 只跟着那个会话：换到别的会话时不显示。没有这样的 tab 种类时，点改了的文件是在右栏预览它
    */
   turnChanges?: boolean;
+  /**
+   * 这种 tab 能看哪些文件：扩展名，小写、不带点（jade/documents 的 Office 文件用它）。在右栏打开这样的文件时，宿主把它画在文件预览里，
+   * 代替内置的预览；args 是 `WebFilePreview`，文件名、刷新、"用默认程序打开"仍由宿主画。文件可能变了时重新挂载。
+   * 没有文件画不了，所以不列在右栏的"+"菜单和空白页上
+   */
+  files?: readonly string[];
   render(el: HTMLElement, ctx: WebContext, args?: unknown): WebCleanup;
+}
+
+/** 有 `files` 的 tab 种类画文件预览时收到的 args */
+export interface WebFilePreview {
+  /** 上下文的工作区里的相对路径（正斜杠）；工作区之外的文件是绝对路径 */
+  path: string;
 }
 
 /** `turnChanges` 的 tab 打开时收到的 args */
@@ -291,6 +303,11 @@ export interface WebContext {
    * 知道是哪个会话时用服务端的 `ctx.input`：它不怕这时候换了会话。旧版界面没有这个方法
    */
   insertDraft?(text: string): void;
+  /**
+   * 在 `cwd`（或当前工作区）打开新会话，把一段文字写进输入框，不发送：用户改完自己发。
+   * 那里空白的输入框里已经写了字时，接在后面另起一行。text 是空的时只开新会话，写了的字带过去。旧版界面没有这个方法
+   */
+  newDraft?(text: string, opts?: { cwd?: string }): void;
   /**
    * 用户在任何窗口里按住一个键（不只是界面自己的窗口）：按住一小会儿后 "down"，松开 "up"；
    * 按着时又按了别的键（那是快捷键）是 "cancel"。能用的键由宿主定死，别的键插件看不到。

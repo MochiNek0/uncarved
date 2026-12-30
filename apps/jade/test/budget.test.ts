@@ -2,6 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { State } from "uncarved";
+import { purposeOf, withPurpose } from "@uncarved/jade-api";
 import { stepsThisTurn, WRAP_UP_NOTE } from "../plugins/budget/index.ts";
 import { msg, say, scripted, turn, use } from "./scripted-host.ts";
 import * as ui from "./scripted-ui.ts";
@@ -51,6 +52,17 @@ describe("jade/budget", () => {
     const text = (role: "user" | "assistant", kind = "text") => ({ role, content: [kind === "text" ? { kind: "text", text: "x", origin: { by: role === "user" ? "user" : "model" } } : { kind: "tool_result" }] });
     const s = { messages: [text("assistant"), text("user"), text("assistant"), text("user", "tool_result"), text("assistant")] } as unknown as State;
     expect(stepsThisTurn(s)).toBe(2);
+  });
+
+  test("a continuation from any plugin is not new input; the mark counts only on what plugins say", () => {
+    const block = (origin: object) => ({ kind: "text" as const, text: "x", origin, trust: "trusted" as const }) as Parameters<typeof purposeOf>[0];
+    const plugin = block({ by: "plugin", id: "someone/shell" });
+    const steps = (...content: object[]) => stepsThisTurn({ messages: [{ role: "user", content: [block({ by: "user" })] }, { role: "assistant", content: [] }, { role: "user", content }, { role: "assistant", content: [] }] } as unknown as State);
+    expect(steps(withPurpose(plugin, "continuation"))).toBe(2);
+    expect(steps(plugin)).toBe(1);
+    expect(steps(withPurpose(plugin, "request"))).toBe(1);
+    expect(steps(withPurpose(plugin, "continuation"), block({ by: "user" }))).toBe(1);
+    expect(purposeOf(withPurpose(block({ by: "user" }), "request"))).toBeUndefined();
   });
 
   test("the step budget stops a runaway turn, says why, and asks the model to summarize", async () => {

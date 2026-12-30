@@ -1,0 +1,10 @@
+{
+  "id": "jade/roles",
+  "version": "0.1.0",
+  "api": "^2",
+  "entry": "./index.ts",
+  "client": "./client.js",
+  "provides": ["roles@1"],
+  "exposes": { "roles@1": ["state", "choose", "subscribe"] },
+  "optional": ["prompts@1", "skills@1", "commands@1", "ui@1"]
+}

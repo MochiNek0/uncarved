@@ -223,7 +223,7 @@ describe("jade/schedule", () => {
     let id = "";
     const { home, host, requests } = await scripted(
       [
-        use(["1", "schedule_create", { prompt: "summarize commits", cron: "0 9 * * 1-5", title: "standup" }]),
+        use(["1", "schedule_create", { prompt: "summarize commits", cron: "0 9 * * 1-5", title: "standup", new_session: false }]),
         (req) => {
           id = /^(\w{8}) /m.exec(resultText(req.messages.at(-1)!.content[0]))![1]!;
           return use(["2", "schedule_list", {}]);
@@ -237,6 +237,7 @@ describe("jade/schedule", () => {
       const s = await host.sessions.open();
       await turn(s, msg("every weekday at 9 summarize commits"));
       expect(resultText(requests[1]!.messages.at(-1)!.content[0])).toContain("Created scheduled task");
+      expect(resultText(requests[1]!.messages.at(-1)!.content[0])).toMatch(/standup  \(in session [\w-]{36}\)/);
       expect(resultText(requests[2]!.messages.at(-1)!.content[0])).toContain(`${id}  0 9 * * 1-5  next`);
       expect(resultText(requests[3]!.messages.at(-1)!.content[0])).toBe(`Deleted scheduled task ${id}.`);
       expect(JSON.parse(await readFile(path.join(home, "state", "schedules.json"), "utf8")).tasks).toEqual([]);

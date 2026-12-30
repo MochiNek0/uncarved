@@ -5,7 +5,7 @@
 ## index.d.ts
 
 ```ts
-import type { ChildRef, LocalHookSpec, LogEvent, Provider, RemoteHookSpec, RuntimeNotice, SessionRef, State, Tool, ToolInfo, UserInput } from "uncarved";
+import type { Block, ChildRef, LocalHookSpec, LogEvent, Provider, RemoteHookSpec, RuntimeNotice, SessionRef, State, Tool, ToolInfo, UserInput } from "uncarved";
 export type { ChildRef, LocalHookSpec, LogEvent, Provider, RemoteHookSpec, RuntimeNotice, SessionRef, State, Tool, ToolInfo, UserInput } from "uncarved";
 /** 来源层级，后面的层级更高（3.3） */
 export type PluginLayer = "bundled" | "user" | "project";
@@ -99,6 +99,10 @@ export interface ToolMeta {
     writes?: string;
     /** 执行一条 shell 命令，命令在输入的这个字段里（例如 "command"）：审批按命令判断，/undo 在第一条命令之前给工作区拍快照 */
     shell?: string;
+    /** 写之前还要读另一个文件，路径在输入的这个字段里（例如 "source"）：审批除了看写到哪，也像 read_file 那样看能不能读它 */
+    reads?: string;
+    /** 每次执行的内容都不同、一条"总是允许"的规则说不清放行了什么（例如 try_plugin 跑插件的代码）：审批每次单独判断，不给"总是允许" */
+    askEachTime?: boolean;
 }
 /**
  * 给用户看的文字：普通字符串，或者带语义样式的片段，可以嵌套成数组（[dim("·"), " ", name]）。
@@ -140,6 +144,16 @@ export declare class SystemTracker {
         previous?: SystemSection[];
     } | undefined;
 }
+/**
+ * 插件替用户发的消息（`session.send`、`ui.startSession`）是做什么的。别的插件按它判断该怎么对待，不用认是哪个插件发的：
+ * - "request"：用户事先要求过的事，现在该做了（到点的定时任务）。自动审查把它当作用户的要求，所以只有用户确实定过这件事时才标
+ * - "continuation"：正在做的事有了新情况，接着做（后台命令结束了）。不算新的输入，步数上限不重新计
+ */
+export type MessagePurpose = "request" | "continuation";
+/** 给插件发的消息里的一块标上用途 */
+export declare function withPurpose<T extends Block>(block: T, purpose: MessagePurpose): T;
+/** 这一块的用途；没标的、不是插件放的（来源是用户、模型、工具）是 undefined。信任级别不看，要当真的调用方自己看 `trust` */
+export declare function purposeOf(block: Block): MessagePurpose | undefined;
 /** 一段带样式的文字 */
 export interface Span {
     text: string;
@@ -228,6 +242,16 @@ export interface HistoryOptions {
      * 旧版 jade、换掉的日志存储（store@1）不认，照样给完整的内容
      */
     media?: boolean;
+    /**
+     * 只要这些类型的事件（例如 ["input.received", "model.responded"]）。自带的存储不解析别的行，在很多日志里找东西时快得多；
+     * 换掉的存储不认时由核心筛，结果一样。旧版 jade 不认，照样给全部
+     */
+    types?: readonly string[];
+    /**
+     * jade@1.history 平时读不了日志时当作空的；true 时 reject。
+     * 按"没有日志提到它"来删东西的插件要用它：读不了和没提到是两回事
+     */
+    strict?: boolean;
 }
 /** 插件在会话里能做的事（4.3） */
 export interface SessionControl {
@@ -682,6 +706,15 @@ export interface UI {
      * 调用返回的函数恢复。几个调用方同时要时都恢复了才恢复。屏幕上没有自己窗口的前端（终端）没有这个方法
      */
     conceal?(): Promise<() => void>;
+    /**
+     * 在后台新开一个会话，把 input 作为第一条消息发进去，返回它的 id；不换掉用户正在看的会话，用户可以随时打开它。
+     * 这一轮结束时（不管成没成，出的错显示在那个会话里）调用 onEnd。给自己到点做事、不该插进用户的对话的插件用（jade/schedule）。
+     * 给了 resume 时接着用那个会话：开着的排在它正在跑的一轮之后，没开的在后台恢复；它已经不在了（删掉、过期清理了）时新开一个，返回的 id 就不同。
+     * 开不了时 reject（前端还没连上、resume 正被别的 jade 开着也是），input 没有发出去。同一时间只有一个会话的前端（终端）没有这个方法。项目层插件不能用
+     */
+    startSession?(input: UserInput, onEnd?: () => void, opts?: {
+        resume?: string;
+    }): Promise<string>;
 }
 /** UI.job 的参数 */
 export interface JobRequest {
@@ -955,7 +988,18 @@ export interface WebPanelKind {
      * 只跟着那个会话：换到别的会话时不显示。没有这样的 tab 种类时，点改了的文件是在右栏预览它
      */
     turnChanges?: boolean;
+    /**
+     * 这种 tab 能看哪些文件：扩展名，小写、不带点（jade/documents 的 Office 文件用它）。在右栏打开这样的文件时，宿主把它画在文件预览里，
+     * 代替内置的预览；args 是 `WebFilePreview`，文件名、刷新、"用默认程序打开"仍由宿主画。文件可能变了时重新挂载。
+     * 没有文件画不了，所以不列在右栏的"+"菜单和空白页上
+     */
+    files?: readonly string[];
     render(el: HTMLElement, ctx: WebContext, args?: unknown): WebCleanup;
+}
+/** 有 `files` 的 tab 种类画文件预览时收到的 args */
+export interface WebFilePreview {
+    /** 上下文的工作区里的相对路径（正斜杠）；工作区之外的文件是绝对路径 */
+    path: string;
 }
 /** `turnChanges` 的 tab 打开时收到的 args */
 export interface WebTurnChanges {
@@ -1140,6 +1184,13 @@ export interface WebContext {
      * 知道是哪个会话时用服务端的 `ctx.input`：它不怕这时候换了会话。旧版界面没有这个方法
      */
     insertDraft?(text: string): void;
+    /**
+     * 在 `cwd`（或当前工作区）打开新会话，把一段文字写进输入框，不发送：用户改完自己发。
+     * 那里空白的输入框里已经写了字时，接在后面另起一行。text 是空的时只开新会话，写了的字带过去。旧版界面没有这个方法
+     */
+    newDraft?(text: string, opts?: {
+        cwd?: string;
+    }): void;
     /**
      * 用户在任何窗口里按住一个键（不只是界面自己的窗口）：按住一小会儿后 "down"，松开 "up"；
      * 按着时又按了别的键（那是快捷键）是 "cancel"。能用的键由宿主定死，别的键插件看不到。

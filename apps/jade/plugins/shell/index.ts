@@ -175,7 +175,7 @@ export default definePlugin({
       const lines = [`- Shell for the bash tool: ${executable} (POSIX syntax, also on Windows)`];
       // 模型常用 xdg-open、open 打开文件，Git Bash 里没有；start 是 Git 自带的 /usr/bin/start
       if (process.platform === "win32") lines.push('- To open a file or URL for the user, run: start "" <path-or-url> (xdg-open and open do not exist)');
-      ctx.service<Prompts>("prompts@1")?.add({ text: lines.join("\n") });
+      ctx.service<Prompts>("prompts@1")?.add({ text: lines.join("\n"), tools: ["bash"] });
     }
     // 会话关闭（换会话、退出）时杀掉还在运行的后台命令
     await ctx.effect(() => () => {

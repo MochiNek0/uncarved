@@ -5,12 +5,12 @@
 // 读的时候按 id 合并：标题是最后一个用户起的名字，没有时最后一个模型起的，再没有时最早一行的（第一条消息的开头）；
 // 时间取最晚的一行（名字行不算，改名不改顺序）；目录按 cwdKey 比较。
 
-import { access, appendFile, mkdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import type { UserInput } from "uncarved";
-import { definePlugin, type Draft } from "@uncarved/jade-api";
+import { definePlugin, type Draft, type Jade } from "@uncarved/jade-api";
 import type { Commands } from "../commands/types.ts";
-import { sessionSearch } from "./search.ts";
+import { SAID_TYPES, sessionSearch } from "./search.ts";
 import type { SessionIndex, SessionSummary } from "./types.ts";
 
 const TITLE_CHARS = 80;
@@ -85,10 +85,11 @@ export function ago(iso: string, now = Date.now()): string {
 /** 页面在消息末尾写着的、传上来的文件（webui/src/uploads.ts 的 withFiles） */
 const ATTACHED = /^\[Attached file: (.+) \(\d+(?:\.\d+)? [KMG]?B\), saved at .+\]$/gm;
 
-/** 标题是用户写的字；只发了文件时是文件名 */
+/** 标题是用户写的字；只发了文件时是文件名；整条都是插件发的（到点的定时任务）时是它的开头，不然会话不在列表里、找不到 */
 export function titleOf(input: UserInput): string | undefined {
   if (input.kind !== "message") return undefined;
-  const all = input.content.flatMap((b) => (b.kind === "text" && b.origin.by === "user" ? [b.text] : [])).join("\n");
+  const byUser = input.content.some((b) => b.origin.by === "user");
+  const all = input.content.flatMap((b) => (b.kind === "text" && (b.origin.by === "user" || (!byUser && b.origin.by === "plugin")) ? [b.text] : [])).join("\n");
   const text = (all.replace(ATTACHED, "").trim() || all.replace(ATTACHED, "$1")).replace(/\s+/g, " ").trim();
   if (!text) return undefined;
   return text.length > TITLE_CHARS ? `${text.slice(0, TITLE_CHARS)}…` : text;
@@ -146,14 +147,17 @@ export default definePlugin({
   process(ctx) {
     const file = path.join(ctx.home, "state", "sessions.jsonl");
     // 核心清理掉的会话（jade/core 的 keepSessionDays）还留在索引里：日志不在了就不列
-    const logOf = (id: string) => path.join(ctx.home, "sessions", `${id.toLowerCase()}.jsonl`);
-    const kept = async (sessions: SessionSummary[]) => {
-      const there = await Promise.all(sessions.map((s) => access(logOf(s.id)).then(() => true, () => false)));
-      return sessions.filter((_, i) => there[i]);
+    const jade = ctx.service<Jade>("jade@1");
+    /** 还有日志的会话和版本号；日志存储列不出来时 undefined（都当作还在） */
+    const versions = async () => {
+      const logs = await jade?.logs?.().catch(() => undefined);
+      return logs && new Map(logs.map((l) => [l.session.toLowerCase(), l.version]));
     };
-    const list = async (cwd: string) => kept(await listSessions(file, cwd));
+    const kept = (sessions: SessionSummary[], there: ReadonlyMap<string, string> | undefined) => (there ? sessions.filter((s) => there.has(s.id.toLowerCase())) : sessions);
+    const list = async (cwd: string) => kept(await listSessions(file, cwd), await versions());
     const all = async () => {
-      const groups = await Promise.all([...(await listAllSessions(file)).values()].map(kept));
+      const there = await versions();
+      const groups = [...(await listAllSessions(file)).values()].map((g) => kept(g, there));
       return groups
         .filter((g) => g.length > 0)
         .map((g) => ({ cwd: g[0]!.cwd, sessions: g }))
@@ -170,7 +174,7 @@ export default definePlugin({
       }
       await appendName(file, id, "user", name);
     };
-    const finder = sessionSearch(logOf);
+    const finder = sessionSearch({ versions, read: async (id) => (await jade?.history?.(id, undefined, { media: false, types: SAID_TYPES })) ?? [] });
     ctx.signal.addEventListener("abort", finder.clear, { once: true });
     const search = async (query: string, limit = 50) => {
       if (typeof query !== "string") throw new Error("search needs a text");

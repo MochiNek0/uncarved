@@ -22,7 +22,7 @@ import type { SendFile } from "./uploads.ts";
 import type { PanelHost, TermHandle } from "./panel.ts";
 import { prefs } from "./prefs.ts";
 import { autoHideScrollbars } from "./scrollbars.ts";
-import { type ClientPluginDescriptor, loadClientPlugins } from "./slots.ts";
+import { type ClientPluginDescriptor, loadClientPlugins, slots } from "./slots.ts";
 import { sockets } from "./socket.ts";
 import { base64, type Files } from "./ui/Composer.tsx";
 import { Folders } from "./ui/Folders.tsx";
@@ -372,6 +372,9 @@ const coverAndStop = async (stop: () => Promise<void>) => {
 };
 
 const pairCode = takePairCode();
+/** 网址里要直接打开的插件页（#page=<页的 id>，jade/create 试插件的界面时用）；取出来就从地址栏去掉 */
+const startPage = /^#page=([\w.:-]+)$/.exec(location.hash)?.[1];
+if (startPage) history.replaceState(history.state, "", `${location.pathname}${location.search}`);
 let infoError: string | undefined;
 // Storage 是同步的：先取一份，改的时候本地先改、再存到 jade 那边。桌面版的启动页带来了以前存在窗口里的，并进去（只这一次）
 const [info, startFolders, savedPrefs, clientPlugins, shellVersion] = await Promise.all([
@@ -691,7 +694,9 @@ if (booting) {
         untrack(() => {
           hideSplash();
           // 工作区只从会话索引来的（不是加过的文件夹）：列表到了才认识它。那里的会话都删掉了的就不认识了
-          if (place && !reopening && app.state.workspaces[place.ws] && !app.state.current && !app.state.page) void app.openSession(place.ws, place.session);
+          if (startPage && slots.page(startPage)) app.showPage(startPage);
+          else if (startPage && slots.page(startPage, "settings")) app.openSettings(startPage);
+          else if (place && !reopening && app.state.workspaces[place.ws] && !app.state.current && !app.state.page) void app.openSession(place.ws, place.session);
           // 回到原处之后才开始记，不然先被"什么都没开"盖掉
           if (!inShell) rememberPlace();
         });

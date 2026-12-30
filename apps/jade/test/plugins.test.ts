@@ -79,10 +79,18 @@ test("every service a bundled plugin looks up is declared in its plugin.json", a
   for (const dir of await readdir(BUNDLED, { withFileTypes: true })) {
     if (!dir.isDirectory()) continue;
     const root = path.join(BUNDLED, dir.name);
-    const manifest = JSON.parse(await readFile(path.join(root, "plugin.json"), "utf8")) as Record<string, string[] | undefined>;
-    const declared = new Set([...(manifest.requires ?? []), ...(manifest.optional ?? []), ...(manifest.provides ?? [])]);
-    for (const file of await readdir(root, { recursive: true })) {
+    const files = await readdir(root, { recursive: true });
+    const declaredIn = new Map<string, Set<string>>();
+    for (const file of files.filter((f) => path.basename(f) === "plugin.json")) {
+      const manifest = JSON.parse(await readFile(path.join(root, file), "utf8")) as Record<string, string[] | undefined>;
+      declaredIn.set(path.dirname(file), new Set([...(manifest.requires ?? []), ...(manifest.optional ?? []), ...(manifest.provides ?? [])]));
+    }
+    for (const file of files) {
       if (!file.endsWith(".ts")) continue;
+      // 离它最近的清单：jade/create 里面还有试运行用的插件和模板，各有各的
+      let owner = path.dirname(file);
+      while (!declaredIn.has(owner) && owner !== ".") owner = path.dirname(owner);
+      const declared = declaredIn.get(owner)!;
       const source = await readFile(path.join(root, file), "utf8");
       for (const m of source.matchAll(/ctx\.(?:service|require)(?:<[^>]*>)?\("([^"]+)"\)/g)) {
         if (!declared.has(m[1]!)) missing.push(`${dir.name}/${file}: ${m[1]}`);

@@ -63,7 +63,7 @@ jade -v                       # 打印版本
 
 ### 斜杠命令
 
-`/clear` `/resume` `/rewind` `/retry` `/mode` `/model` `/plugins` `/mcp` `/skills` `/memory` `/undo` `/search` `/compact` `/schedule` `/suggest` `/checks` `/copy` `/sh` `/shells` `/computer` `/cost` `/tasks` `/help` `/exit`
+`/clear` `/resume` `/rewind` `/retry` `/mode` `/role` `/model` `/plugins` `/mcp` `/skills` `/memory` `/undo` `/search` `/compact` `/schedule` `/suggest` `/checks` `/copy` `/sh` `/shells` `/computer` `/cost` `/tasks` `/help` `/exit`
 
 - `/copy`：把最后一条回复的原文放进剪贴板，没有折行和排版符号；`/copy code` 只要其中最后一个代码块。
 - `/undo`：撤销上一轮改过的文件；在 git 仓库里，这一轮 shell 命令改动、新建、删除的文件也一起恢复（被 `.gitignore` 忽略的除外）。
@@ -88,6 +88,17 @@ jade -v                       # 打印版本
 Ctrl+G 用的编辑器依次取 `$VISUAL`、`$EDITOR`，或配置 `{"jade/editor": {"editor": "code --wait"}}`。
 
 agent 工作的时候可以接着打字（也能带图片）：发出去的话并进这一轮，跟在下一批工具结果后面交给模型，不用等这一轮结束；模型正在写最后一条回复时说的，它写完会接着回你，还算同一轮。这一轮被中断或出错时，话留在会话里，不会自动开始下一轮。
+
+## 模式
+
+一个新会话可以选 jade 在里面做什么：输入框下面的菜单，或者 `/role`。发出第一条消息之后不能换。
+
+- **标准：** 在文件夹里做事，写代码、改文件、跑命令
+- **聊天：** 聊天、查资料，不碰文件和命令
+- **创造：** 给 jade 自己加功能，它写成插件、试过再问你装不装
+- **办公：** 写和改 Word、Excel、PowerPoint 文件
+
+操作这台电脑上的程序和网页不用换模式：`/computer on` 之后，标准模式里直接说。
 
 ## 权限
 
@@ -135,6 +146,8 @@ jade 默认在改动前问你。用 Shift+Tab 或 `/mode` 切换模式，`ask` /
 |---|---|
 | `jade/tui`、`jade/print`、`jade/serve`、`jade/desktop`、`jade/webui` | 终端界面、`-p`、`--serve`、桌面版的前端（`--desktop`）、浏览器里的界面（`--web`），后两个开发中 |
 | `jade/fs`、`jade/shell`、`jade/web` | 文件、命令、网页搜索 |
+| `jade/office` | 让 `read_file` 和 `@` 引用能读 Word、Excel、PowerPoint 文件（docx、xlsx、pptx） |
+| `jade/documents` | 新建、修改 Word、Excel、PowerPoint 文件（`office-files` skill、办公模式）；看页面的样子（模型用 `render_office`，你在右栏里看），转成 PDF、把旧格式存成新格式（`convert_office`）。看页面和转换要有 Microsoft Office、WPS（Windows）或 LibreOffice，都没有时在 Windows 上可以让 jade 下载 LibreOffice |
 | `jade/models` | 模型路由、`/model` |
 | `jade/approval` | 权限审批与审查 |
 | `jade/task` | 子 Agent |

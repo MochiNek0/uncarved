@@ -15,7 +15,7 @@
   ],
   "provides": ["schedule@1"],
   "exposes": {"schedule@1": ["list", "create", "edit", "preview", "message"]},
-  "optional": ["commands@1", "ui@1"],
+  "optional": ["commands@1", "ui@1", "renderers@1", "sessions@1"],
   "config": {
     "checkSeconds": {
       "default": 30,

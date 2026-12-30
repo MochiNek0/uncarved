@@ -7,6 +7,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createApp, type Storage } from "../src/app.ts";
+import { drafts } from "../src/drafts.ts";
+import { saveDraft } from "../src/resume.ts";
 import { dayKey } from "../../plugins/activity/heatmap.ts";
 import { putSteps, type TraceState } from "../../plugins/trace/steps.ts";
 import type { Step as TraceStep, StepDetails, TraceUpdate } from "../../plugins/trace/types.ts";
@@ -666,6 +668,17 @@ test("plugin/call and plugin pages: scheduled tasks work via jade/schedule's ser
   expect(user).toMatchObject({ text: `[Scheduled task "Daily" (${task.id})]\ncheck the build` });
   // 立即运行不移动下一次、不改状态
   expect((await callSched<{ status: string }[]>("list"))[0]).toMatchObject({ status: "paused" });
+
+  // 让模型来建任务：新会话的输入框里写好请求、不发送；那个文件夹里没发的字留着
+  drafts.set(`ws:${ws}`, { text: "half", images: [], files: [] });
+  app.showPage("schedules");
+  app.newDraft("Create a scheduled task", cwd);
+  expect(app.state.page).toBeUndefined();
+  expect(drafts.get(`ws:${ws}`)?.text).toBe("half\nCreate a scheduled task");
+  await until(() => app.state.current !== undefined && app.state.current !== id, "the new session");
+  expect(app.state.sessions[app.state.current!]).toMatchObject({ draftFrom: `ws:${ws}`, items: [] });
+  drafts.delete(`ws:${ws}`);
+  saveDraft(`ws:${ws}`, "");
 
   // 选文件夹、回方块图时页关掉
   app.showPage("schedules");

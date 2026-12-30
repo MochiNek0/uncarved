@@ -26,6 +26,7 @@ export default definePlugin({
     // 用户从手机、浏览器传上来的文件（jade/webui 的 uploads.ts）：读它们不用问
     approval?.allowRead(path.join(ctx.home, "uploads"));
     ctx.service<Prompts>("prompts@1")?.add({
+      tools: ["bash", "write_file"],
       text:
         `- Scratch directory for this session: ${dir}\n` +
         "  Put temporary files there (throwaway scripts, intermediate output, files that do not belong in the project) instead of the working directory or /tmp.",

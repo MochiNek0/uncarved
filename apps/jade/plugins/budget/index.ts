@@ -12,7 +12,7 @@
 // 选停下、取消、中断或长时间没回答时照上面停下。
 
 import type { Block, State, UserInput } from "uncarved";
-import { definePlugin, type UI } from "@uncarved/jade-api";
+import { definePlugin, purposeOf, type UI } from "@uncarved/jade-api";
 
 const DEFAULT_STEPS = 200;
 /** 收尾这一轮最多几次回复：调了工具被拒之后还有一次写总结 */
@@ -26,10 +26,10 @@ export const WRAP_UP_NOTE =
 export const WRAP_UP_TOOL_REASON = "The step limit for this turn has been reached; tools are disabled. Reply to the user with your summary instead.";
 
 /**
- * jade/shell 说后台命令结束了的消息：接着做原来的事，不是新的输入。不重新计数，否则不停地放后台命令就绕过了上限；
+ * 用途是 "continuation" 的消息（例如后台命令结束了）：接着做原来的事，不是新的输入。不重新计数，否则不停地放后台命令就绕过了上限；
  * 正在收尾时并进来的也不解除收尾
  */
-const continues = (content: readonly Block[]) => content.length > 0 && content.every((b) => b.kind === "text" && b.origin.by === "plugin" && b.origin.id === "jade/shell");
+const continues = (content: readonly Block[]) => content.length > 0 && content.every((b) => purposeOf(b) === "continuation");
 
 /** 本轮（最近一条用户输入之后）模型已经回复了几次 */
 export function stepsThisTurn(s: State): number {

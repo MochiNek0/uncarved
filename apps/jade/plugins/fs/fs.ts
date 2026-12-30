@@ -11,6 +11,7 @@ import { mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promise
 import path from "node:path";
 import type { Block, Message, Tool } from "uncarved";
 import type { ToolMeta } from "@uncarved/jade-api";
+import type { Office } from "../office/types.ts";
 import { grepTool } from "./grep.ts";
 import { MAX_PDF_BYTES, PAGES_HELP, readPdf } from "./pdf.ts";
 import { globMatcher, run, spawn, text as readText } from "./sys.ts";
@@ -96,6 +97,8 @@ export interface FsOptions {
   pdf?: () => boolean;
   /** 模型能不能直接看视频（models@1 的 video），每次读时取。不能看时 read_file 在本地抽帧；不给时算不能看 */
   video?: () => boolean;
+  /** office@1（jade/office）：读 Word、Excel、PowerPoint 文件，每次读时取。没有时它们是读不了的二进制文件 */
+  office?: () => Office | undefined;
 }
 
 /** 读过或写过的文件当时的样子；只在本会话、本进程内有效，恢复的会话要重新读 */
@@ -178,6 +181,7 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
       `At most ${MAX_LINES} lines (about ${MAX_READ_CHARS / 1000}k characters) are returned per call; use offset (1-based start line) and limit to page through larger files. ` +
       `Lines longer than ${MAX_LINE_CHARS} characters are cut and marked "[line truncated]"; do not copy a cut line into edit_file. ` +
       "A PDF is read in pages (see pages). " +
+      (opts.office?.() ? "Word, Excel and PowerPoint files (docx, xlsx, pptx) are returned as text, in lines like a text file: with formulas, comments, tracked changes and speaker notes, without the layout. " : "") +
       "A video comes with its length, size and text subtitles, and as still frames with their times (or as the video itself when the model can watch videos): " +
       "read the whole video first, then read again with from, to and frames to look closely at a part; this is much quicker than taking frames with ffmpeg yourself.",
     inputSchema: {
@@ -233,6 +237,15 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
         // 有的模型把可选参数都填上，pages 给 ""：当没给
         return readPdf(data, { pages: pages || undefined, documents: opts.pdf?.() ?? true, name: display(cwd, full), origin: { by: "tool", name: "read_file" }, signal: ctx.signal });
       }
+      // 有的模型把可选参数都填上：不管 pages、不报错，但说一声，免得它以为读到的就是那几页
+      const pagesIgnored = pages ? "\n(pages is only for PDF files and was ignored; use offset and limit for text)" : "";
+      const office = opts.office?.();
+      if (office?.handles(full)) {
+        const data = info.size > office.maxBytes ? { over: info.size } : await readCapped(full, office.maxBytes, ctx.signal);
+        if (!Buffer.isBuffer(data)) return { content: `${display(cwd, full)} is ${data.over}${data.over > info.size ? "+" : ""} bytes; at most ${office.maxBytes} can be read`, isError: true };
+        const r = await office.read(data, { name: display(cwd, full), offset, limit, signal: ctx.signal });
+        return r.isError ? r : { content: r.content + pagesIgnored };
+      }
       const read = info.size > MAX_TEXT_BYTES ? { over: info.size } : await readCapped(full, MAX_TEXT_BYTES, ctx.signal);
       if (!Buffer.isBuffer(read)) {
         return {
@@ -247,9 +260,8 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
       // 不是 UTF-8 的文件（多半是 GBK）照样给模型看，但不算读过：改它会把原来的字节写坏
       const strict = utf8(buf);
       const text = strict ?? legacyText(buf);
-      // 有的模型把可选参数都填上：文本文件不管 pages、不报错，但说一声，免得它以为读到的就是那几页
       const pagesNote =
-        (pages ? "\n(pages is only for PDF files and was ignored; use offset and limit for text)" : "") +
+        pagesIgnored +
         ((from !== undefined && from !== "") || (to !== undefined && to !== "") || frames ? "\n(from, to and frames are only for videos and were ignored)" : "");
       const note = (strict === undefined ? `\n(${notUtf8(display(cwd, full))})` : "") + pagesNote;
       if (strict !== undefined) remember(full, info, opts.responses?.calls ?? -1, ctx?.toolUseId);
@@ -296,6 +308,7 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
     async execute(input, ctx) {
       const { path: p, content: given } = input as { path: string; content: string };
       const full = at(p);
+      if (OFFICE_FILE.test(full)) return { content: notText(display(cwd, full)), isError: true };
       const info = await statOrUndefined(full);
       if (info?.isDirectory()) return { content: `${display(cwd, full)} is a directory`, isError: true };
       // 同样内容重复写入（崩溃后重跑）不算覆盖别人的修改
@@ -322,6 +335,7 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
     if (!info) {
       return { content: seen.has(full) ? `${shown} no longer exists` : `${shown} does not exist; use write_file to create it`, isError: true };
     }
+    if (OFFICE_FILE.test(full)) return { content: notText(shown), isError: true };
     const text = utf8(await readFile(full));
     if (text === undefined) return { content: notUtf8(shown), isError: true };
     const problem = staleness(full, info);
@@ -496,6 +510,11 @@ function legacyText(buf: Buffer): string {
     return buf.toString("utf8");
   }
 }
+
+/** 写进文字就打不开了的文件。没有 .dot：Graphviz 的文本文件也用它，而旧的 Word 模板不是合法的 UTF-8，本来就改不了 */
+const OFFICE_FILE = /\.(docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm|doc|xls|xlt|ppt|pps)$/i;
+const notText = (shown: string) =>
+  `${shown} is an Office file, not a text file: write_file and edit_file would leave a file that Office cannot open. Create or change it with a script that uses a library for this format.`;
 
 const notUtf8 = (shown: string) =>
   `${shown} is not valid UTF-8 (read_file shows it decoded as GB18030). write_file and edit_file only handle UTF-8 and would corrupt it, so they refuse it: ` +

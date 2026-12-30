@@ -260,6 +260,10 @@ export function createSlotRegistry() {
         ver();
         return byOrder(resolveSingle(panels, (p) => p.id));
       },
+      /** 用户能自己打开的 tab 种类（"+"菜单、右栏空白页）：看一轮改动的只从对话里打开，画文件预览的（files）要有文件 */
+      openablePanels(): Registered<WebPanelKind>[] {
+        return registry.panels().filter((p) => !p.turnChanges && !p.files);
+      },
       panel(id: string): Registered<WebPanelKind> | undefined {
         return registry.panels().find((p) => p.id === id);
       },

@@ -6,7 +6,7 @@
 import type { RpcHandler } from "@uncarved/jade-api/rpc";
 import { batch, createSignal } from "solid-js";
 import { createStore, produce, unwrap } from "solid-js/store";
-import { composed } from "./drafts.ts";
+import { appendDraft, composed } from "./drafts.ts";
 import { savedUnread, saveUnread } from "./resume.ts";
 import { messages } from "./i18n.ts";
 import { Connection, Lost, type Spawn } from "./jade.ts";
@@ -1605,6 +1605,14 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     if (!(await submit(text))) throw new Error(m().notSent);
   }
 
+  /** 插件写好了一段话让用户改（WebContext.newDraft）：写进那个文件夹的空白页，再开新会话，字跟着过去 */
+  function newDraft(text: string, cwd?: string): void {
+    const ws = cwd !== undefined ? ensureWorkspace(cwd, false) : (currentWs() ?? settingsWs());
+    if (!ws) return toast(m().notRunning);
+    if (text) appendDraft(`ws:${ws}`, text);
+    void newSession(ws);
+  }
+
   /** 打开设置，page 是哪一页；不给时停在上次那页 */
   const openSettings = (page?: SettingsPage) => setState("settings", page ?? state.settings ?? "general");
   const closeSettings = () => setState("settings", undefined);
@@ -1780,6 +1788,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     pluginSubscribe,
     provider,
     sendIn,
+    newDraft,
     showView,
     candidates,
     runKey,

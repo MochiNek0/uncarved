@@ -60,6 +60,7 @@ test("the protocol's names are frozen", () => {
     "session/closed",
     "session/phase",
     "session/replaced",
+    "session/started",
     "sessions/changed",
     "status",
     "window/conceal",
@@ -74,7 +75,7 @@ test("the window's copy of digest gives the same as jade's", () => {
 
 test("every listed method is answered, and names outside the list (including the removed ones) are not", async () => {
   const d = await desktop([]);
-  await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
+  await d.call("initialize", { protocol: 4, client: { name: "test", version: "0" } });
   for (const method of METHODS) {
     if (method === "initialize") continue;
     const r = await d.call(method, {});

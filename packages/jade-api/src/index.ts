@@ -4,7 +4,7 @@
 // 插件按 error.name 判断。
 
 import { stripVTControlCharacters } from "node:util";
-import type { ChildRef, LocalHookSpec, LogEvent, Provider, RemoteHookSpec, RuntimeNotice, SessionRef, State, Tool, ToolInfo, UserInput } from "uncarved";
+import type { Block, ChildRef, LocalHookSpec, LogEvent, Provider, RemoteHookSpec, RuntimeNotice, SessionRef, State, Tool, ToolInfo, UserInput } from "uncarved";
 export type { ChildRef, LocalHookSpec, LogEvent, Provider, RemoteHookSpec, RuntimeNotice, SessionRef, State, Tool, ToolInfo, UserInput } from "uncarved";
 
 /** 来源层级，后面的层级更高（3.3） */
@@ -99,6 +99,10 @@ export interface ToolMeta {
   writes?: string;
   /** 执行一条 shell 命令，命令在输入的这个字段里（例如 "command"）：审批按命令判断，/undo 在第一条命令之前给工作区拍快照 */
   shell?: string;
+  /** 写之前还要读另一个文件，路径在输入的这个字段里（例如 "source"）：审批除了看写到哪，也像 read_file 那样看能不能读它 */
+  reads?: string;
+  /** 每次执行的内容都不同、一条"总是允许"的规则说不清放行了什么（例如 try_plugin 跑插件的代码）：审批每次单独判断，不给"总是允许" */
+  askEachTime?: boolean;
 }
 
 /**
@@ -165,6 +169,27 @@ export class SystemTracker {
     this.#pending = undefined;
     return p;
   }
+}
+
+/**
+ * 插件替用户发的消息（`session.send`、`ui.startSession`）是做什么的。别的插件按它判断该怎么对待，不用认是哪个插件发的：
+ * - "request"：用户事先要求过的事，现在该做了（到点的定时任务）。自动审查把它当作用户的要求，所以只有用户确实定过这件事时才标
+ * - "continuation"：正在做的事有了新情况，接着做（后台命令结束了）。不算新的输入，步数上限不重新计
+ */
+export type MessagePurpose = "request" | "continuation";
+
+/** 用途记在块的 ext 里这个键下（核心的命名空间）：跟着消息进日志，不发给模型 */
+const PURPOSE_KEY = "jade/core/purpose";
+
+/** 给插件发的消息里的一块标上用途 */
+export function withPurpose<T extends Block>(block: T, purpose: MessagePurpose): T {
+  return { ...block, ext: { ...block.ext, [PURPOSE_KEY]: purpose } };
+}
+
+/** 这一块的用途；没标的、不是插件放的（来源是用户、模型、工具）是 undefined。信任级别不看，要当真的调用方自己看 `trust` */
+export function purposeOf(block: Block): MessagePurpose | undefined {
+  const p = block.origin.by === "plugin" ? block.ext?.[PURPOSE_KEY] : undefined;
+  return p === "request" || p === "continuation" ? p : undefined;
 }
 
 /** 一段带样式的文字 */
@@ -260,6 +285,16 @@ export interface HistoryOptions {
    * 旧版 jade、换掉的日志存储（store@1）不认，照样给完整的内容
    */
   media?: boolean;
+  /**
+   * 只要这些类型的事件（例如 ["input.received", "model.responded"]）。自带的存储不解析别的行，在很多日志里找东西时快得多；
+   * 换掉的存储不认时由核心筛，结果一样。旧版 jade 不认，照样给全部
+   */
+  types?: readonly string[];
+  /**
+   * jade@1.history 平时读不了日志时当作空的；true 时 reject。
+   * 按"没有日志提到它"来删东西的插件要用它：读不了和没提到是两回事
+   */
+  strict?: boolean;
 }
 
 /** 插件在会话里能做的事（4.3） */
@@ -708,6 +743,13 @@ export interface UI {
    * 调用返回的函数恢复。几个调用方同时要时都恢复了才恢复。屏幕上没有自己窗口的前端（终端）没有这个方法
    */
   conceal?(): Promise<() => void>;
+  /**
+   * 在后台新开一个会话，把 input 作为第一条消息发进去，返回它的 id；不换掉用户正在看的会话，用户可以随时打开它。
+   * 这一轮结束时（不管成没成，出的错显示在那个会话里）调用 onEnd。给自己到点做事、不该插进用户的对话的插件用（jade/schedule）。
+   * 给了 resume 时接着用那个会话：开着的排在它正在跑的一轮之后，没开的在后台恢复；它已经不在了（删掉、过期清理了）时新开一个，返回的 id 就不同。
+   * 开不了时 reject（前端还没连上、resume 正被别的 jade 开着也是），input 没有发出去。同一时间只有一个会话的前端（终端）没有这个方法。项目层插件不能用
+   */
+  startSession?(input: UserInput, onEnd?: () => void, opts?: { resume?: string }): Promise<string>;
 }
 
 /** UI.job 的参数 */

@@ -20,8 +20,9 @@ jade 自带的功能全是 `apps/jade/plugins/` 下的普通插件，和第三�
 | `jade/task` | 子 Agent（核心开的子会话） |
 | `jade/mcp` | MCP 服务工具 |
 | `jade/skills` | 技能目录 |
+| `jade/create` | 让 jade 给自己写插件：说你想要什么，它按自带的 `jade-plugin` skill 写好，在另一个临时的 jade 里试运行，安装前问你，重启后生效 |
 | `jade/memory` | 长期记忆（用户层、项目层两份）；顶层会话每 10 条消息在后台回顾一次：记下值得记的、确认还在用的、把不再出现的归档（不进系统提示词，仍能搜到，`/memory` 里可以恢复） |
-| `jade/schedule` | 定时任务（cron，重启后仍生效） |
+| `jade/schedule` | 定时任务（cron，重启后仍生效）；到点时在新会话里运行，网页和桌面版里有预设 |
 | `jade/screenshot` | 无头浏览器截图交给模型看 |
 | `jade/custom-commands` | 把 Markdown 文件变成斜杠命令 |
 | `jade/hooks` | 在配置里写 shell 命令，工具调用前后、一轮结束时运行 |
@@ -69,6 +70,8 @@ jade mcp remove <名字> [--project]
 不加 `--project` 装到 `$JADE_HOME`（`$JADE_HOME/skills/<名字>`、`$JADE_HOME/mcp.json`），加了装到当前工作目录（`.jade/skills/<名字>`、`.jade/mcp.json`）。一个仓库里有多个 skill 时（例如 `anthropics/skills`），不加 `--path` 会列出它们，用 `--path skills/pdf` 选一个。`jade skills update` 不覆盖装好后手动改过的 skill，除非加 `--force`。新装的 skill 马上生效，运行中的 jade 从下一步起就能用，不用 `/clear` 或重启；会话里同样可以用 `/skills add …`、`/mcp add …`；`/mcp add` 加的服务马上生效，`jade mcp add` 加的重启 jade 后生效，项目层的服务第一次启动前仍然要你确认。
 
 这两条命令由 `jade/skills`、`jade/mcp` 插件经核心的 `cli@1` 注册，核心并不认识 skill 和 MCP。
+
+插件也可以带 skill（`skills@1`，写法见 [plugin-dev.md](./plugin-dev.md)）：`/skills` 里写着来自哪个插件，不能用 `remove` 删。想改它，在 `$JADE_HOME/skills` 放一个同名的；停用插件，它的 skill 也就没了。
 
 ### 装得多了：上下文占用
 

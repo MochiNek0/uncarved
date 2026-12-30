@@ -24,6 +24,11 @@ export const HOST_ZH: Readonly<Record<string, string>> = {
   "skills the agent can use; install them from git, npm or a directory": "agent 能用的技能；可以从 git、npm 或目录安装",
   "restore the files the agent changed in its last turn; in a git repository that includes what its shell commands changed (run again to go further back)":
     "恢复 agent 上一轮改过的文件；在 git 仓库里也包括它的 shell 命令改的（再运行一次就再往前退）",
+  // 定时任务
+  'Scheduled task "{0}" is running in a new session': "定时任务“{0}”正在新会话里运行",
+  'Scheduled task "{0}" is running in its session': "定时任务“{0}”正在它的会话里运行",
+  'scheduled task "{0}" could not start: {1}': "定时任务“{0}”没能开始：{1}",
+  'Scheduled task "{0}"': "定时任务“{0}”",
   // "@" 补全
   files: "文件",
   "the file's content is sent with the message": "文件内容会随消息一起发送",
@@ -53,6 +58,10 @@ export const HOST_ZH: Readonly<Record<string, string>> = {
   'MCP server "{0}" from {1} is new or changed. Start it?': "{1} 里的 MCP 服务器“{0}”是新的或者改过。启动它？",
   "Yes, start it": "启动",
   No: "不",
+  // 写插件
+  "Install the plugin {0}?": "安装插件 {0}？",
+  "Replace the installed plugin {0}?": "替换已经装着的插件 {0}？",
+  Install: "安装",
   // /undo
   "Undo the agent's last turn of changes ({0} files)?": "撤销 agent 上一轮的改动（{0} 个文件）？",
   "{0} changed since the agent wrote it. Undo anyway and discard those changes too?": "agent 写完之后 {0} 又改过。仍然撤销，连那些改动一起丢掉？",

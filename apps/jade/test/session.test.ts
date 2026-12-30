@@ -218,7 +218,7 @@ describe("afterTurn and send", () => {
   });
 
   test("jade@1.history reads any session's log without opening it, also after it closed, from a seq on", async () => {
-    const { host } = await setup((w) => w.plugin("bundled", { id: "reader", requires: ["jade@1"] }, `export default { process(ctx) { globalThis.__jade = ctx.require("jade@1"); } };`));
+    const { host, w } = await setup((w) => w.plugin("bundled", { id: "reader", requires: ["jade@1"] }, `export default { process(ctx) { globalThis.__jade = ctx.require("jade@1"); } };`));
     g.__script!.push(say("hi"));
     const s = await host.sessions.open();
     await s.send(msg("go"));
@@ -233,6 +233,13 @@ describe("afterTurn and send", () => {
     const tail = await jade.history(id, 3);
     expect(tail.map((e) => e.seq)).toEqual(all.slice(2).map((e) => e.seq));
     expect(await jade.history("no-such-session")).toEqual([]);
+    // types 只要这些类型；读不了的日志平时是空的，strict 时 reject（没有这个会话仍是空的）
+    const read = jade.history as unknown as (id: string, from?: number, options?: object) => Promise<{ type: string }[]>;
+    expect(new Set((await read(id, undefined, { types: ["input.received"] })).map((e) => e.type))).toEqual(new Set(["input.received"]));
+    await writeFile(path.join(w.home, "sessions", "broken.jsonl"), "not json\n");
+    expect(await read("broken")).toEqual([]);
+    await expect(read("broken", undefined, { strict: true })).rejects.toThrow("corrupt");
+    expect(await read("no-such-session", undefined, { strict: true })).toEqual([]);
     // NaN / Infinity 视为不设 from
     expect((await jade.history(id, Number.NaN)).length).toBe(all.length);
     await host.close();

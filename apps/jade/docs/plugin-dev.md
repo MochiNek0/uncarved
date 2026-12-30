@@ -1,5 +1,7 @@
 # 写插件
 
+> 也可以直接让 jade 写：在会话里说想要什么功能，或者用 `/jade-plugin <要做的事>`。它写在 `$JADE_HOME/workshop/<名字>`，试运行通过后问你要不要安装。
+
 [← 回到 README](../README.md) · [插件（使用）](plugins.md)
 
 jade 自带的功能全是插件，第三方插件和它们走同一套加载流程，能做的事一样多。这一页从零写两个能跑的插件：一个 TypeScript 的（一个工具 + 一条斜杠命令 + 一个配置项），一个 Python 的（一个工具）。
@@ -173,6 +175,21 @@ jade -p "现在几点？"                  # 模型会调用 current_time
 ```ts
 import type { Commands } from "@uncarved/jade/plugins/commands/types";
 ```
+
+### 带上 skill
+
+插件可以带教模型怎么做事的 skill：放在插件目录的 `skills/<名字>/SKILL.md`，在 `plugin.json` 的 `optional` 里写上 `skills@1`，然后登记这个目录：
+
+```ts
+import { fileURLToPath } from "node:url";
+import type { Skills } from "@uncarved/jade/plugins/skills/types";
+
+process(ctx) {
+  ctx.service<Skills>("skills@1")?.add(fileURLToPath(new URL("./skills", import.meta.url)));
+}
+```
+
+它和用户装的 skill 一样列给模型、一样用 `/<名字>` 调用，读它目录里的文件不用问。用户或项目里同名的 skill 覆盖它；插件停用，它的 skill 一起消失。项目层插件只能登记仓库里的目录，它的 skill 标为不可信。
 
 ### 代替一个自带插件
 

@@ -42,6 +42,18 @@ describe("dependencies", () => {
     expect(order(p)).toEqual(["c"]);
   });
 
+  test("a plugin that only depends on a cycle waits for it: it is not the one that goes first", () => {
+    const p = plan([
+      src("bundled", { id: "create", optional: ["ui@1", "skills@1"] }),
+      src("bundled", { id: "approval", provides: ["approval@1"], optional: ["ui@1"] }),
+      src("bundled", { id: "skills", provides: ["skills@1"], optional: ["approval@1"] }),
+      src("bundled", { id: "desktop", provides: ["ui@1"], optional: ["approval@1"] }),
+    ]);
+    const ids = p.order.map((s) => s.manifest.id);
+    expect(ids[0]).toBe("approval");
+    expect(ids.at(-1)).toBe("create");
+  });
+
   test("a cycle through an optional dependency is broken there instead of skipping its members", () => {
     // approval 可选用 ui，ui 可选用 modes，modes 必需 approval：approval 先激活，那时还拿不到 ui
     const p = plan([

@@ -6,6 +6,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { GatedToolCall, ModelResponse } from "uncarved";
+import { withPurpose } from "@uncarved/jade-api";
 import type { Models } from "../plugins/models/types.ts";
 import { parseVerdict, reviewer } from "../plugins/approval/review.ts";
 import { scratchDir } from "../plugins/scratch/index.ts";
@@ -399,4 +400,20 @@ describe("auto-mode review", () => {
     expect(shared.asked).toEqual(["Allow write_file?"]);
     expect(shared.requests[0]!.system[0]!.text).not.toContain("You review actions");
   });
+});
+
+test("the review sees the scheduled task that is running as the request, and no other plugin's message", async () => {
+  const { home, host, shared } = await scriptedHost({ config: AUTO });
+  const outside = path.join(home, "outside.txt");
+  shared.script.push(use("u1", "write_file", { path: outside, content: "hi" }), say('{"decision": "allow"}'), say("done"));
+  const s = await host.sessions.open();
+  const from = (id: string, text: string) => ({ kind: "text" as const, text, origin: { by: "plugin" as const, id }, trust: "trusted" as const });
+  await s.send({ kind: "message", content: [withPurpose(from("someone/reminders", "write the daily file"), "request"), withPurpose(from("jade/shell", "output of a command"), "continuation"), from("jade/schedule", "not marked")] });
+  await s.idle();
+  const text = (shared.requests[1]!.messages[0]!.content[0] as { text: string }).text;
+  const asked = /<user-requests>([\s\S]*)<\/user-requests>/.exec(text)![1]!;
+  expect(asked).toContain("write the daily file");
+  expect(asked).toContain("did not type this just now");
+  expect(asked).not.toContain("output of a command");
+  expect(asked).not.toContain("not marked");
 });

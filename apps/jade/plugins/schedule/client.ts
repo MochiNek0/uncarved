@@ -4,6 +4,7 @@
 
 import type { ScheduledTask } from "./types.ts";
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
+import { PRESETS, requestOf } from "./presets.ts";
 import { scheduleError } from "./zh.ts";
 import { defaultWhen, type Freq, fromCron, onceAt, toCron, type When } from "./when.ts";
 
@@ -17,8 +18,11 @@ const FREQS: Freq[] = ["daily", "weekdays", "weekly", "hourly", "once", "custom"
 
 const EN = {
   title: "Scheduled tasks",
-  hint: "At the times you set, the prompt is sent to a session open in that folder. If Jade is not open there, it waits, and runs missed times once when it opens.",
+  hint: "At the times you set, the prompt runs in that folder. If Jade is not running there, it waits, and runs missed times once when it starts.",
   add: "New task",
+  addHint: "Describe it in a new session, and Jade creates it",
+  request: "Create a scheduled task: ",
+  manual: "Fill in a form",
   loading: "Loading",
   retry: "Retry",
   empty: "No scheduled tasks",
@@ -29,7 +33,7 @@ const EN = {
   name: "Name",
   namePlaceholder: "Defaults to the start of the prompt",
   prompt: "Prompt",
-  promptPlaceholder: "What to send when it runs. It is read later, maybe in another session, so make it self-contained.",
+  promptPlaceholder: "What to send when it runs. It is read later, in another session, so make it self-contained.",
   folder: "Folder",
   folderFixed: "A task stays in the folder it was created in.",
   when: "When",
@@ -40,6 +44,14 @@ const EN = {
   minute: "Minute of the hour",
   cron: "Cron (minute hour day month weekday, local time)",
   onlyOnce: "Run only once",
+  where: "Runs in",
+  newSession: "A new session each time",
+  sameSession: "The same session",
+  newHint: "Starts fresh each time, for reports and other work that stands on its own. The terminal always uses its current session.",
+  createdHint: "Continues its own session, and sees the conversation so far. The terminal always uses its current session.",
+  reuseHint: "Starts a session the first time, then keeps using it. The terminal always uses its current session.",
+  presets: "Start from a preset",
+  openLast: "Open the session it ran in",
   upcoming: "Next runs:",
   checking: "Checking…",
   past: "That time has passed.",
@@ -74,8 +86,11 @@ const EN = {
 
 const ZH: typeof EN = {
   title: "定时任务",
-  hint: "到了设定的时间，把提示发给这个文件夹里开着的会话。Jade 没在那里开着时等下次打开，错过的几次只补一次。",
+  hint: "到了设定的时间，在这个文件夹里运行提示。Jade 没在那里运行时等下次打开，错过的几次只补一次。",
   add: "新建任务",
+  addHint: "在新会话里说要做什么，由 Jade 创建",
+  request: "创建一个定时任务：",
+  manual: "手动创建",
   loading: "加载中",
   retry: "重试",
   empty: "还没有定时任务",
@@ -86,7 +101,7 @@ const ZH: typeof EN = {
   name: "名称",
   namePlaceholder: "不填就用提示的开头",
   prompt: "提示",
-  promptPlaceholder: "到点时发送的内容。它会在之后、可能在另一个会话里被读到，写完整。",
+  promptPlaceholder: "到点时发送的内容。它会在之后、在另一个会话里被读到，写完整。",
   folder: "文件夹",
   folderFixed: "任务留在创建它的文件夹里。",
   when: "时间",
@@ -97,6 +112,14 @@ const ZH: typeof EN = {
   minute: "每小时的第几分",
   cron: "Cron（分 时 日 月 星期，本机时间）",
   onlyOnce: "只运行一次",
+  where: "运行在",
+  newSession: "每次新开会话",
+  sameSession: "接着同一个会话",
+  newHint: "每次从头开始，适合日报这类单独的事。终端里总是发进当前会话。",
+  createdHint: "接着它自己的那个会话，看得到之前的对话。终端里总是发进当前会话。",
+  reuseHint: "第一次运行时新开一个会话，以后接着用它。终端里总是发进当前会话。",
+  presets: "从预设新建",
+  openLast: "打开运行它的会话",
   upcoming: "接下来：",
   checking: "正在检查…",
   past: "这个时间已经过了。",
@@ -157,9 +180,13 @@ function fullDate(d: Date, intl: string): string {
 }
 
 function describe(t: ScheduledTask, loc: string, intl: string): string {
+  const w = fromCron(t.cron, t.recurring, t.next);
+  return describeWhen(w, t.cron, !t.recurring, loc, intl);
+}
+
+function describeWhen(w: When, cron: string, once: boolean, loc: string, intl: string): string {
   const m = msg(loc);
   const days = loc === "zh" ? DAYS_ZH : DAYS_EN;
-  const w = fromCron(t.cron, t.recurring, t.next);
   switch (w.freq) {
     case "daily":
       return m.daily(w.time);
@@ -172,10 +199,10 @@ function describe(t: ScheduledTask, loc: string, intl: string): string {
     case "once": {
       const at = onceAt(w);
       // 认成了只一次却算不出时间点（不该发生）：当自定义显示，不让整页崩
-      return at ? m.once(fullDate(at, intl)) : m.custom(t.cron, !t.recurring);
+      return at ? m.once(fullDate(at, intl)) : m.custom(cron, once);
     }
     case "custom":
-      return m.custom(t.cron, !t.recurring);
+      return m.custom(cron, once);
   }
 }
 
@@ -298,6 +325,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
     const days = loc === "zh" ? DAYS_ZH : DAYS_EN;
     let title = task?.title ?? "";
     let prompt = task?.prompt ?? "";
+    let newSession = task ? task.newSession === true : true;
     let selectedFolder = folder;
     let when: When = task ? fromCron(task.cron, task.recurring, task.next) : defaultWhen();
     let saving = false;
@@ -501,6 +529,27 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
     card.append(whenBox);
     card.append(upcomingBox);
 
+    const places = h("div", { className: "segmented fill" });
+    const placeHint = h("div", { className: "set-row-hint" });
+    const placeButtons = [true, false].map((fresh) => {
+      const btn = h("button", { text: fresh ? m.newSession : m.sameSession });
+      btn.addEventListener("click", () => {
+        newSession = fresh;
+        showPlace();
+      });
+      places.append(btn);
+      return { fresh, btn };
+    });
+    const showPlace = () => {
+      for (const { fresh, btn } of placeButtons) {
+        btn.className = fresh === newSession ? "on" : "";
+        btn.setAttribute("aria-pressed", String(fresh === newSession));
+      }
+      placeHint.textContent = newSession ? m.newHint : task?.session ? m.createdHint : m.reuseHint;
+    };
+    showPlace();
+    card.append(h("div", { className: "form-field" }, h("span", { className: "form-label", text: m.where }), places, placeHint));
+
     const setErr = (msgText: string | undefined) => {
       error = msgText;
       errEl.textContent = error ?? "";
@@ -525,8 +574,8 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
       setErr(undefined);
       try {
         const result = task
-          ? await call<ScheduledTask | undefined>("edit", [task.id, "update", { title, prompt, cron: c.cron, recurring: c.recurring }])
-          : await call<ScheduledTask>("create", [{ title, prompt, cwd: selectedFolder, cron: c.cron, recurring: c.recurring }]);
+          ? await call<ScheduledTask | undefined>("edit", [task.id, "update", { title, prompt, cron: c.cron, recurring: c.recurring, newSession }])
+          : await call<ScheduledTask>("create", [{ title, prompt, cwd: selectedFolder, cron: c.cron, recurring: c.recurring, newSession }]);
         if (disposed || closed) return;
         if (result) saved(result);
         editing = undefined;
@@ -565,13 +614,22 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
     const rowBusy = workingId !== undefined || runningId !== undefined;
     const confirming = confirmingId === t.id;
     const state = t.status === "active" && t.next ? m.next(fullDate(new Date(t.next), intl)) : t.status === "paused" ? m.paused : m.ended;
-    const metaText = `${describe(t, loc, intl)} · ${state}${t.lastRun ? ` · ${m.last(ago(t.lastRun, loc, intl))}` : ""}`;
+    const meta = h("div", { className: "sched-meta", text: `${describe(t, loc, intl)} · ${state}` });
+    if (t.lastRun) {
+      const last = m.last(ago(t.lastRun, loc, intl));
+      const session = t.lastSession;
+      if (session) {
+        const open = h("button", { className: "link", title: m.openLast, text: last });
+        open.addEventListener("click", () => ctx.openSession(session, { cwd: t.cwd }));
+        meta.append(" · ", open);
+      } else meta.append(` · ${last}`);
+    }
 
     const row = h(
       "div",
       { className: `sched-row ${t.status !== "active" ? "off" : ""}` },
       h("span", { className: `state-dot ${t.status === "active" ? "ok" : "off"}` }),
-      h("div", { className: "sched-text" }, h("div", { className: "sched-name", text: t.title }), h("div", { className: "sched-meta", text: metaText })),
+      h("div", { className: "sched-text" }, h("div", { className: "sched-name", text: t.title }), meta),
     );
 
     if (confirming) {
@@ -611,6 +669,37 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
     return row;
   }
 
+  /** 让模型来建：进新会话，输入框里写好请求。旧版界面做不到时用表单 */
+  const ask = (text: string) => {
+    confirmingId = undefined;
+    const cwd = defaultFolder();
+    if (ctx.newDraft) return ctx.newDraft(text, cwd ? { cwd } : {});
+    editing = "new";
+    draw();
+  };
+
+  /** 预设：点一下，去新会话里请模型创建 */
+  function buildPresets(): HTMLElement {
+    const loc = ctx.locale;
+    const grid = h("div", { className: "sched-presets" });
+    for (const p of PRESETS) {
+      const text = loc === "zh" ? p.zh : p.en;
+      const when: When = { ...defaultWhen(), ...p.when };
+      const c = toCron(when);
+      const whenText = describeWhen(when, c.cron, !c.recurring, loc, ctx.intlLocale);
+      const card = h(
+        "button",
+        { className: "sched-preset", type: "button" },
+        h("span", { className: "sched-name", text: text.title }),
+        h("span", { className: "sched-preset-text", text: text.description }),
+        h("span", { className: "sched-meta" }, ctx.icon("schedule", { size: 12 }), whenText),
+      );
+      card.addEventListener("click", () => ask(requestOf(p, loc, whenText)));
+      grid.append(card);
+    }
+    return h("div", { className: "sched-group" }, h("div", { className: "sched-folder", text: msg(loc).presets }), grid);
+  }
+
   function draw() {
     editorCleanup?.();
     editorCleanup = undefined;
@@ -623,8 +712,10 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
     const inner = h("div", { className: "overview-inner" });
     const section = h("section", { className: "set-section" });
 
-    const addBtn = h("button", { className: "primary small", disabled: editing !== undefined || !defFolder }, ctx.icon("new"), ` ${m.add}`);
-    addBtn.addEventListener("click", () => {
+    const addBtn = h("button", { className: "primary small", title: m.addHint, disabled: editing !== undefined || !defFolder }, ctx.icon("new"), ` ${m.add}`);
+    addBtn.addEventListener("click", () => ask(m.request));
+    const manualBtn = h("button", { className: "small", text: m.manual, disabled: editing !== undefined || !defFolder });
+    manualBtn.addEventListener("click", () => {
       confirmingId = undefined;
       editing = "new";
       draw();
@@ -635,7 +726,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
         "div",
         { className: "set-head" },
         h("div", undefined, h("div", { className: "set-title sched-title" }, ctx.icon("schedule"), ` ${m.title}`), h("div", { className: "set-row-hint", text: m.hint })),
-        addBtn,
+        h("div", { className: "sched-actions" }, manualBtn, addBtn),
       ),
     );
 
@@ -690,6 +781,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
           );
         }
       }
+      if (!editing && defFolder) section.append(buildPresets());
     }
 
     inner.append(section);

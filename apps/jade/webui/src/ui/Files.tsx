@@ -2,13 +2,17 @@
 // 文件树展开到哪一层才读那一层（jade 那边的 listDir）；点文件在新 tab 里预览：文本高亮、Markdown 可以渲染、四种图片直接看，
 // 二进制和太大的只给"用默认程序打开"。都是只读的，读的是磁盘上现在的内容，"刷新"或这个工作区一轮改了文件时重读
 
+import type { WebFilePreview } from "@uncarved/jade-api/web";
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, type Resource, Show, Switch } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { messages } from "../i18n.ts";
 import { highlight, langOf, onCodeAction, renderMarkdownFile, sanitize } from "../markdown.ts";
 import { absolute, type PanelHost, resolveRel } from "../panel.ts";
 import { prefs } from "../prefs.ts";
+import type { App } from "../app.ts";
+import { slots } from "../slots.ts";
 import { I } from "./icons.tsx";
+import { createWebContext, SlotMount } from "./Slots.tsx";
 import { viewImage } from "./Viewer.tsx";
 
 /** 路径拆成目录和文件名：文件名是重点，目录淡一些 */
@@ -313,7 +317,7 @@ function revealLine(scroller: HTMLElement, code: HTMLElement, line: number) {
  * 页面的脚本、动画不在后台跑，切回来重新加载。刷新、一轮改了文件时也重新加载。
  * line、jump：对话里点了带行号的文件链接（jump 每点一次加一）：切到源码，滚到那一行放在顶上，那一行闪一下（同 dsh 的 markLine）
  */
-export function FilePreview(props: { host: PanelHost; cwd: string; path: string; line?: number | undefined; jump: number; changed: number; shown: boolean; openFile?: ((cwd: string, path: string) => Promise<void>) | undefined; toast: (message: string) => void }) {
+export function FilePreview(props: { app: App; ws: string; host: PanelHost; cwd: string; path: string; line?: number | undefined; jump: number; changed: number; shown: boolean; openFile?: ((cwd: string, path: string) => Promise<void>) | undefined; toast: (message: string) => void }) {
   const ext = extOf(props.path);
   const image = IMAGES.has(ext);
   const markdown = ext === "md" || ext === "markdown";
@@ -323,9 +327,11 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
   /** HTML 预览运行页面的脚本：每次打开都从静态预览开始 */
   const [run, setRun] = createSignal(false);
   const changed = whenShown(props);
-  // 图片不读文字
+  /** 插件画的预览（panel 插槽的 files），例如 Office 文件的页面 */
+  const viewer = createMemo(() => slots.panels().find((k) => k.files?.includes(ext)));
+  // 图片、插件画的不读文字
   const [text, { refetch }] = createResource(
-    () => !image,
+    () => !image && !viewer(),
     async () => {
       try {
         return await props.host.readText(props.cwd, props.path);
@@ -447,10 +453,12 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
             </button>
           </div>
         </Show>
-        <Show when={!image}>
+        <Show when={!image && !viewer()}>
           <button class={`icon-button ${wrap() ? "on" : ""}`} onClick={() => prefs.setPreviewWrap(!wrap())} title={wrap() ? m().noWrap : m().wrap} aria-pressed={wrap()}>
             <I.wrap size={14} />
           </button>
+        </Show>
+        <Show when={!image}>
           <button class="icon-button" onClick={refresh} title={m().refresh}>
             <I.update size={14} />
           </button>
@@ -463,6 +471,9 @@ export function FilePreview(props: { host: PanelHost; cwd: string; path: string;
       </div>
       <div class="preview" ref={scroller}>
         <Switch>
+          <Match when={viewer()}>
+            {(v) => <SlotMount class="preview-slot" plugin={v().plugin} key={`${v().plugin}/${v().id}/${reloads()}`} context={() => createWebContext(props.app, v().plugin, props.ws)} render={(el, ctx) => v().render(el, ctx, { path: props.path } satisfies WebFilePreview)} />}
+          </Match>
           <Match when={image}>
             <Switch>
               <Match when={!src()}>

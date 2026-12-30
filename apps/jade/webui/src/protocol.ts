@@ -110,4 +110,4 @@ export interface InputParams {
 }
 
 /** 外壳支持的协议版本 */
-export const PROTOCOL = 3;
+export const PROTOCOL = 4;

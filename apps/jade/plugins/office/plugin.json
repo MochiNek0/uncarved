@@ -1,0 +1,7 @@
+{
+  "id": "jade/office",
+  "version": "0.1.0",
+  "api": "^2",
+  "entry": "./index.ts",
+  "provides": ["office@1"]
+}

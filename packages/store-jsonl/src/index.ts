@@ -91,6 +91,9 @@ const BLOB_EXT: Record<string, string> = {
 const BLOB_NAME = /^[0-9a-f]{64}\.[a-z0-9]+$/;
 /** 一行日志的开头：v、id、seq 按这个顺序写（LogEvent 的键序），增量读时不解析就能跳过 */
 const SEQ_HEAD = /^\{"v":\d+,"id":"[^"\\]*","seq":(\d+)[,}]/;
+/** 接着是 at、type：只要某些类型时，别的行不解码、不解析就能跳过 */
+const TYPE_HEAD = /^\{"v":\d+,"id":"[^"\\]*","seq":\d+,"at":"[^"\\]*","type":"([^"\\]*)"/;
+const HEAD_BYTES = 512;
 
 export class JsonlLogStore implements LogStore {
   readonly dir: string;
@@ -284,9 +287,10 @@ export class JsonlLogStore implements LogStore {
 
   /**
    * 分块读取，内存占用与日志长度无关。
-   * options.media 为 false：单独存放的内容（图片、PDF）不读，那里的 data 是空字符串；没有单独存放的（小的）照样有
+   * options.media 为 false：单独存放的内容（图片、PDF）不读，那里的 data 是空字符串；没有单独存放的（小的）照样有。
+   * options.types：只要这些类型的事件，别的行不解析（坏了也不报）
    */
-  async *read(sessionId: string, fromSeq = 1, options?: { media?: boolean }): AsyncIterable<LogEvent> {
+  async *read(sessionId: string, fromSeq = 1, options?: { media?: boolean; types?: readonly string[] }): AsyncIterable<LogEvent> {
     let fh;
     try {
       fh = await open(this.#file(sessionId), "r");
@@ -307,10 +311,15 @@ export class JsonlLogStore implements LogStore {
         let start = 0;
         for (let nl = data.indexOf(0x0a); nl >= 0; nl = data.indexOf(0x0a, start)) {
           pending.push(data.subarray(start, nl));
-          const text = Buffer.concat(pending).toString("utf8");
+          const raw = pending.length === 1 ? pending[0]! : Buffer.concat(pending);
           pending.length = 0;
           start = nl + 1;
           line++;
+          if (options?.types) {
+            const head = TYPE_HEAD.exec(raw.toString("latin1", 0, HEAD_BYTES));
+            if (head && !options.types.includes(head[1]!)) continue;
+          }
+          const text = raw.toString("utf8");
           // 增量读：行首就有 seq（v、id、seq 的顺序），比 fromSeq 小的不解析
           if (fromSeq > 1) {
             const head = SEQ_HEAD.exec(text);
@@ -324,7 +333,7 @@ export class JsonlLogStore implements LogStore {
           } catch (cause) {
             throw new CorruptLog(sessionId, line, cause);
           }
-          if (e.seq < fromSeq) continue;
+          if (e.seq < fromSeq || (options?.types && !options.types.includes(e.type))) continue;
           if (refs.length) await this.#internalize(sessionId, line, refs, options?.media !== false);
           yield e;
         }

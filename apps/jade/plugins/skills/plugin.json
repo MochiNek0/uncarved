@@ -3,6 +3,7 @@
   "version": "0.4.0",
   "api": "^2",
   "entry": "./index.ts",
+  "provides": ["skills@1"],
   "requires": ["sources@1"],
   "optional": ["ui@1", "prompts@1", "commands@1", "approval@1", "cli@1"],
   "config": {

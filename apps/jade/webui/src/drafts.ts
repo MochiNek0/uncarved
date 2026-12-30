@@ -36,11 +36,19 @@ export const takers = new Set<Taker>();
  * 这期间那里又写了别的（发送要等重连，可能很久）：两份都留，没发出去的在前面
  */
 export function giveBack(key: string, sent: Draft): void {
-  const add = (now: Draft): Draft => ({
+  put(key, (now) => ({
     text: [sent.text, now.text].filter((t) => t.trim()).join("\n\n"),
     images: [...sent.images, ...now.images],
     files: [...sent.files, ...now.files],
-  });
+  }));
+}
+
+/** 往一个草稿后面另起一行加字 */
+export function appendDraft(key: string, text: string): void {
+  put(key, (now) => ({ ...now, text: now.text.trim() ? `${now.text}\n${text}` : text }));
+}
+
+function put(key: string, add: (now: Draft) => Draft): void {
   for (const take of takers) if (take(key, add)) return;
   const next = add(drafts.get(key) ?? { text: savedDraft(key) ?? "", images: [], files: [] });
   drafts.set(key, next);

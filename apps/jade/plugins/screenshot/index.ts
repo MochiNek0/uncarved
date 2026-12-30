@@ -45,7 +45,7 @@ export default definePlugin({
       order: -1,
       fn: (req) => {
         const can = available();
-        if (can && !note) note = prompts?.add({ text: NOTE, stable: false });
+        if (can && !note) note = prompts?.add({ text: NOTE, stable: false, tools: ["screenshot"] });
         else if (!can && note) {
           note();
           note = undefined;

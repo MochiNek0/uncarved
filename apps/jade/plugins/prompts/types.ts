@@ -18,9 +18,10 @@ export interface Prompts {
    * 在 session() 里取的 prompts@1 加的段落只进那个会话的系统提示词，process() 里取的进所有会话的：
    * 同时开着的会话（主会话和子 Agent）互不影响，一个会话关闭不会改掉别的会话的提示词（否则提示缓存从系统提示词起全部失效）。
    * stable（默认 true）的段落排在 volatile 的前面：会变的段落放在后面，前面的才能命中提示缓存。
+   * tools：说的是这些工具怎么用时给，请求里一个都没有时不放这一段（例如聊天模式、只有几个工具的子 Agent）。
    * 项目层插件加的段落标为不可信；untrusted 为 true 时也标为不可信（内容来自外部，例如 MCP 服务的说明、仓库里的 skill）
    */
-  add(section: { text: string; stable?: boolean; untrusted?: boolean }): () => void;
+  add(section: { text: string; stable?: boolean; untrusted?: boolean; tools?: readonly string[] }): () => void;
   /**
    * 给模型留一句说明：下一次请求模型时以 "[Note from jade] …" 附在那个会话最后一条用户消息后面，并记进日志，
    * 之后的请求、恢复的会话里它都在同一个位置。用在命令里做了模型该知道的事（例如用户撤销了它改的文件）、
@@ -34,4 +35,10 @@ export interface Prompts {
    * 仓库里的指令是不可信的，放进提示词时要保留 trust 和 source。会话不存在时为空
    */
   instructions?(session: string): PromptInstructions[];
+  /**
+   * 换掉一个会话的系统提示词的主体（"You are Jade, a coding agent…" 和做事的规矩），返回撤销函数；调用方的作用域关闭时自动撤销。
+   * project: false 时也不带项目的信息：环境信息里只剩工作目录、系统和日期，仓库里的指令文件去掉（用户自己的留着）。
+   * 一个会话只有一份，后来的盖掉前面的。子会话没有主体，不受影响。项目层插件不能用
+   */
+  base?(session: string, base: { text: string; project?: boolean }): () => void;
 }

@@ -19,9 +19,9 @@ const EN = {
 
 const ZH: typeof EN = {
   title: "权限",
-  permissionMode: "权限模式",
+  permissionMode: "权限",
   permissionModeHint: "jade 不用问就能做哪些事。输入框下面也能选。",
-  noModes: "这个 jade 没有权限模式。",
+  noModes: "这个 jade 没有权限设置。",
   mode: "模式",
   loading: "加载中",
   retry: "重试",

@@ -184,7 +184,8 @@ function plan(sources: readonly PluginSource[], opts: ResolveOptions, dropped: R
 
 /**
  * Kahn 算法，同等条件下保持发现顺序。
- * optional 的依赖是软的：排不下去时，挡住它的只剩 optional 依赖的插件先激活（按发现顺序取第一个），
+ * optional 的依赖是软的：排不下去时，在环上、挡住它的只剩 optional 依赖的插件先激活（按发现顺序取第一个），
+ * 只是依赖着环、自己不在环上的不提前：环解开之后它的服务都会有（jade/create 曾因此在桌面版里拿不到 skills@1）。
  * 它在 process() 里取那些服务时得到 undefined，session() 和之后的调用里能拿到。只有 requires 组成的环才算成环
  */
 function topo(nodes: PlanEntry[], providers: Map<string, PlanEntry>): { sorted: PlanEntry[]; cycle: PlanEntry[] } {
@@ -205,6 +206,21 @@ function topo(nodes: PlanEntry[], providers: Map<string, PlanEntry>): { sorted: 
     sorted.push(e);
     left.delete(e);
   };
+  /** 沿着还没排的依赖走得回自己 */
+  const inCycle = (e: PlanEntry) => {
+    const seen = new Set<PlanEntry>();
+    const stack = [e];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      for (const d of [...hard.get(cur)!, ...soft.get(cur)!]) {
+        if (d === e) return true;
+        if (!left.has(d) || seen.has(d)) continue;
+        seen.add(d);
+        stack.push(d);
+      }
+    }
+    return false;
+  };
   while (left.size > 0) {
     let progress = false;
     for (const e of nodes) {
@@ -213,7 +229,9 @@ function topo(nodes: PlanEntry[], providers: Map<string, PlanEntry>): { sorted: 
       progress = true;
     }
     if (progress) continue;
-    const relaxed = nodes.find((e) => left.has(e) && !waiting(e, hard));
+    const ready = nodes.filter((e) => left.has(e) && !waiting(e, hard));
+    // 环全由 requires 组成时 ready 里没有环上的：依赖着它的 optional 不算数，照样激活
+    const relaxed = ready.find(inCycle) ?? ready[0];
     if (!relaxed) break;
     take(relaxed);
   }

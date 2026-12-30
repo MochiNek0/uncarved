@@ -88,14 +88,12 @@ export function mainPrompt(tools: ReadonlySet<string>): string {
   return [INTRO, "", "# How to work", ...how, "", COMMUNICATION].join("\n");
 }
 
+/** 环境信息里和项目内容无关的（每行一条）：不带项目信息的会话只有这些 */
+export const plainEnvironment = (cwd: string, today = localDate()): string[] => ["# Environment", `- Working directory: ${cwd}`, `- Platform: ${process.platform} (${os.release()})`, `- Today: ${today}`];
+
 /** 环境信息，会话开始时取一次 */
 export async function environment(cwd: string, today = localDate()): Promise<string> {
-  const lines = [
-    "# Environment",
-    `- Working directory: ${cwd}`,
-    `- Platform: ${process.platform} (${os.release()})`,
-    `- Today: ${today}`,
-  ];
+  const lines = plainEnvironment(cwd, today);
   const [branch, status, entries] = await gitSnapshot(cwd);
   if (branch) {
     lines.push(`- Git branch: ${branch}`);

@@ -9,6 +9,7 @@ import type { ToolInfo } from "uncarved";
 import type { ToolMeta } from "@uncarved/jade-api";
 import { bashRules, isSafeCommand, nativePath, networkPath, notPaths, policy, shellWords, type Mode } from "../plugins/approval/policy.ts";
 import { validate } from "../plugins/approval/schema.ts";
+import { convertTool } from "../plugins/documents/render.ts";
 import { fsTools } from "../plugins/fs/fs.ts";
 import { shellTool } from "../plugins/shell/shell.ts";
 
@@ -713,4 +714,46 @@ describe("policy holes", () => {
     expect(decide("ask", "bash", { command: "git status" }, [], { dialect: () => "C:\\Program Files\\Git\\bin\\bash.exe" })).toBe("allow");
     expect(decide("ask", "bash", { command: "git status" }, [], { dialect: () => "zsh" })).toBe("allow");
   });
+});
+
+test("a tool that writes one file and reads another (meta.reads) is judged on both", () => {
+  const cwd = path.resolve("/work");
+  const home = path.resolve("/home/me");
+  const secret = path.join(home, ".ssh", "plan.xlsx");
+  const away = path.resolve("/data/plan.xlsx");
+  const tool: ToolInfo = { name: "convert_office", description: "", inputSchema: { type: "object" }, effect: "write", concurrency: "exclusive", idempotent: false };
+  const p = policy({ cwd, homeDir: home, shell: () => undefined, reads: (t) => (t === tool.name ? "source" : undefined) });
+  const call = (source: string) => ({ toolUseId: "t", name: tool.name, input: { source, path: path.join(cwd, "x.pdf") }, tool });
+  const decide = (mode: Mode, source: string, rules: Parameters<typeof p.decide>[1]["rules"] = []) => p.decide(call(source), { mode, rules }).decision;
+  // 和 read_file 一样：auto 模式下工作目录之外可以，敏感的要审查
+  expect(decide("auto", "plan.xlsx")).toBe("allow");
+  expect(decide("auto", away)).toBe("allow");
+  expect(decide("auto", secret)).toBe("ask");
+  expect(decide("yolo", secret)).toBe("allow");
+  expect(decide("plan", "plan.xlsx")).toBe("deny");
+  // 总是允许这个工具，不等于总是允许读任何地方
+  const always = [{ tool: "convert_office" }];
+  expect(decide("ask", "plan.xlsx", always)).toBe("allow");
+  expect(decide("ask", away, always)).toBe("ask");
+  expect(p.rulesFor(call("plan.xlsx"))).toEqual(always);
+  const rules = p.rulesFor(call(away));
+  expect(rules).toEqual([...always, { tool: "read_file", dir: path.dirname(away) }]);
+  expect(decide("ask", away, rules)).toBe("allow");
+  expect(decide("ask", secret, rules)).toBe("ask");
+  expect(convertTool({} as never).meta).toEqual({ reads: "source" });
+});
+
+test("a tool with meta.askEachTime is not covered by an always-allow rule; reading a registered folder needs no rule", () => {
+  const cwd = path.resolve("/work");
+  const uploads = path.resolve("/home/uploads");
+  const tool: ToolInfo = { name: "try_it", description: "x", inputSchema: { type: "object" }, effect: "external", concurrency: "safe", idempotent: true };
+  const call = { toolUseId: "t", name: "try_it", input: {}, tool };
+  const rules = [{ tool: "try_it" }];
+  const p = (askEachTime: boolean) => policy({ shell: () => undefined, cwd, readRoots: [uploads], reads: (t) => (t === "convert" ? "source" : undefined), askEachTime: () => askEachTime });
+  expect(p(false).decide(call, { mode: "ask", rules }).decision).toBe("allow");
+  expect(p(true).decide(call, { mode: "ask", rules }).decision).toBe("ask");
+  expect(p(true).decide(call, { mode: "yolo", rules: [] }).decision).toBe("allow");
+  const convert = (source: string) => p(false).rulesFor({ name: "convert", input: { path: path.join(cwd, "a.pdf"), source } });
+  expect(convert(path.join(uploads, "a.docx"))).toEqual([{ tool: "convert" }]);
+  expect(convert(path.resolve("/else/a.docx"))).toHaveLength(2);
 });

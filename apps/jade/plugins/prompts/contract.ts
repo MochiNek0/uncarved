@@ -8,6 +8,12 @@ export default async function checkPrompts(prompts: Prompts): Promise<void> {
   assert.equal(typeof prompts.add, "function", "prompts.add is a function");
   assert.equal(typeof prompts.note, "function", "prompts.note is a function");
   assert.ok(prompts.instructions === undefined || typeof prompts.instructions === "function", "prompts.instructions is a function when present");
+  if (prompts.base) {
+    assert.throws(() => prompts.base!("contract-check-no-session", { text: "" }), "base refuses an empty text");
+    const off = prompts.base("contract-check-no-session", { text: "contract check" });
+    off();
+    off();
+  }
   const offs = [prompts.add({ text: "contract check" }), prompts.add({ text: "contract check, volatile", stable: false, untrusted: true })];
   for (const off of offs) {
     assert.equal(typeof off, "function", "add returns a revoke function");

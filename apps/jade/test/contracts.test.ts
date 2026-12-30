@@ -85,6 +85,24 @@ const KITS: Record<string, { kit: string; providers: [plugin: string, flags?: st
     providers: [["jade/withdraw"]],
     broken: () => ({ arm: () => true }),
   },
+  "roles@1": {
+    kit: "plugins/roles/contract.ts",
+    providers: [["jade/roles"]],
+    // 没有这个会话也说选好了
+    broken: () => ({ add: () => () => {}, current: () => "standard", state: () => ({ current: "standard", locked: true, roles: [{ id: "standard" }] }), choose: () => {}, subscribe: () => () => {} }),
+  },
+  "documents@1": {
+    kit: "plugins/documents/contract.ts",
+    providers: [["jade/documents"]],
+    // 看不了的文件给零页，不说原因
+    broken: () => ({ pages: async () => ({ stamp: "", engine: "x", pages: 0, images: [] }), install: async () => ({ installed: true }), subscribe: () => () => {} }),
+  },
+  "office@1": {
+    kit: "plugins/office/contract.ts",
+    providers: [["jade/office"]],
+    // 坏文件也说读好了
+    broken: () => ({ maxBytes: 1000, handles: (f: string) => f.endsWith(".docx"), read: async () => ({ content: "1\tcontract text" }) }),
+  },
   "tools@1": {
     kit: "plugins/tools/contract.ts",
     providers: [["jade/tools"]],
@@ -108,6 +126,12 @@ const KITS: Record<string, { kit: string; providers: [plugin: string, flags?: st
         forEvent: (t: string) => (events.has(t) ? { renderer: events.get(t), plugin: "x" } : undefined),
       };
     },
+  },
+  "skills@1": {
+    kit: "plugins/skills/contract.ts",
+    providers: [["jade/skills"]],
+    // 相对路径也收
+    broken: () => ({ add: () => () => {} }),
   },
   "prompts@1": {
     kit: "plugins/prompts/contract.ts",

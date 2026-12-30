@@ -1,0 +1,11 @@
+{
+  "id": "jade/documents",
+  "version": "0.1.0",
+  "api": "^2",
+  "entry": "./index.ts",
+  "client": "./client.js",
+  "provides": ["documents@1"],
+  "exposes": {"documents@1": ["pages", "install", "subscribe"]},
+  "requires": ["office@1"],
+  "optional": ["renderers@1", "models@1", "roles@1", "skills@1", "ui@1"]
+}

@@ -1,0 +1,8 @@
+{
+  "id": "jade/create",
+  "version": "0.1.0",
+  "api": "^2",
+  "entry": "./index.ts",
+  "requires": ["sources@1"],
+  "optional": ["skills@1", "approval@1", "renderers@1", "ui@1", "roles@1"]
+}

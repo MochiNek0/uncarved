@@ -9,7 +9,7 @@ import { definePlugin, type UI } from "@uncarved/jade-api";
 import type { Models } from "../models/types.ts";
 import type { PromptInstructions, Prompts } from "./types.ts";
 import { Notes } from "./notes.ts";
-import { allInstructions, environment, mainPrompt, realPath, type Instructions } from "./prompts.ts";
+import { allInstructions, environment, mainPrompt, plainEnvironment, realPath, type Instructions } from "./prompts.ts";
 import { explainEmptyResults, whyEmpty, type Reasons, type Why } from "./results.ts";
 
 interface Section {
@@ -17,6 +17,8 @@ interface Section {
   text: string;
   stable: boolean;
   trusted: boolean;
+  /** 请求里有其中一个工具时才放 */
+  tools?: readonly string[];
   /** 在会话里加的：只进这个会话的系统提示词。process() 里加的没有，进所有会话的 */
   session?: string;
 }
@@ -31,6 +33,8 @@ const ID = "jade/prompts";
 const sections: Section[] = [];
 /** 打开着的会话 → 它读到的指令文件（prompts@1.instructions） */
 const loaded = new Map<string, PromptInstructions[]>();
+/** 会话 → 代替主体的提示词（prompts@1.base） */
+const bases = new Map<string, { plugin: string; text: string; project: boolean }>();
 /** 其他插件留给模型的说明 */
 const notes = new Notes();
 /**
@@ -53,13 +57,15 @@ function display(cwd: string, full: string): string {
 export default definePlugin({
   process(ctx) {
     ctx.provide("prompts@1", (caller): Prompts => ({
-      add({ text, stable = true, untrusted = false }) {
+      add({ text, stable = true, untrusted = false, tools }) {
         if (typeof text !== "string" || !text) throw new Error("prompts.add: text must be a non-empty string");
+        if (tools !== undefined && !Array.isArray(tools)) throw new Error("prompts.add: tools must be a list of tool names");
         const s: Section = {
           plugin: caller.plugin,
           text,
           stable,
           trusted: caller.layer !== "project" && untrusted !== true,
+          ...(tools ? { tools } : {}),
           ...(caller.session !== undefined ? { session: caller.session } : {}),
         };
         sections.push(s);
@@ -74,6 +80,18 @@ export default definePlugin({
         if (typeof session !== "string" || !session) throw new Error("prompts.note: session must be a session id");
         if (typeof text !== "string" || !text) throw new Error("prompts.note: text must be a non-empty string");
         notes.add(session, { plugin: caller.plugin, text, trusted: caller.layer !== "project" });
+      },
+      base(session, { text, project = true }) {
+        if (caller.layer === "project") throw new Error("prompts.base: plugins that come with the repository cannot replace the prompt");
+        if (typeof session !== "string" || !session) throw new Error("prompts.base: session must be a session id");
+        if (typeof text !== "string" || !text) throw new Error("prompts.base: text must be a non-empty string");
+        const b = { plugin: caller.plugin, text, project };
+        bases.set(session, b);
+        const remove = () => {
+          if (bases.get(session) === b) bases.delete(session);
+        };
+        caller.onDispose(remove);
+        return remove;
       },
       instructions: (session) => (loaded.get(session) ?? []).map((i) => ({ ...i, source: { ...i.source } })),
     }));
@@ -90,7 +108,10 @@ export default definePlugin({
     const [env, instructions] = await mine;
     loaded.set(ctx.session.id, instructions.map(({ text, trust, source }) => ({ text, trust, source })));
     await ctx.effect(() => () => void loaded.delete(ctx.session.id));
-    const fixed = [segment(env), ...instructions.map((i) => segment(i.text, i.trust, "stable", ID, i.source))];
+    const given = (list: Instructions[]) => list.map((i) => segment(i.text, i.trust, "stable", ID, i.source));
+    const fixed = [segment(env), ...given(instructions)];
+    // 不带项目信息的会话（prompts@1.base 的 project: false）
+    const plain = [segment(plainEnvironment(ctx.cwd).join("\n")), ...given(instructions.filter((i) => i.source.layer !== "project"))];
     // 子会话（子 Agent）：角色由开它的插件给（SpawnOptions.system），这里只给环境信息、指令文件和其他插件的段落；也不再告诉用户一遍
     const child = ctx.session.parent !== undefined;
     // 告诉用户读了哪些指令文件，否则看不出它们生效了
@@ -129,7 +150,8 @@ export default definePlugin({
       kind: "transform",
       point: "context.build",
       fn: (req) => {
-        const main = child ? [] : [segment(mainPrompt(new Set(req.tools.map((t) => t.name))))];
+        const base = child ? undefined : bases.get(ctx.session.id);
+        const main = child ? [] : [base ? segment(base.text, "trusted", "stable", base.plugin) : segment(mainPrompt(new Set(req.tools.map((t) => t.name))))];
         // 子会话可能用的是另一个模型（task、computer 的 model 配置）：按它自己的说，查不到时不说，免得说错
         const model = ctx.session.model ? models?.describe?.(ctx.session.model) : models?.current(ctx.session.id);
         // 说成"配置的模型"：服务商的别名、路由背后实际回复的可能是别的模型
@@ -137,9 +159,11 @@ export default definePlugin({
           ? [segment(`Jade is configured to use the model "${model.model}" via ${model.via}. If the user asks which model you are, answer with this rather than guessing from your training.`)]
           : [];
         // 进程级的段落和这个会话自己加的；同一个插件的同一段只放一次
+        const has = new Set(req.tools.map((t) => t.name));
         const once = new Set<string>();
         const unique = sections.filter((s) => {
           if (s.session !== undefined && s.session !== ctx.session.id) return false;
+          if (s.tools && !s.tools.some((t) => has.has(t))) return false;
           const key = `${s.plugin}\u0000${s.trusted}\u0000${s.text}`;
           if (once.has(key)) return false;
           once.add(key);
@@ -148,7 +172,7 @@ export default definePlugin({
         const extra = [...unique.filter((s) => s.stable), ...unique.filter((s) => !s.stable)].map((s) =>
           segment(s.text, s.trusted ? "trusted" : "untrusted", s.stable ? "stable" : "volatile", s.plugin),
         );
-        return { ...req, system: [...main, ...fixed, ...modelLine, ...extra, ...req.system] };
+        return { ...req, system: [...main, ...(base?.project === false ? plain : fixed), ...modelLine, ...extra, ...req.system] };
       },
     });
   },

@@ -49,10 +49,10 @@
 
 ```jsonc
 // → initialize
-{ "protocol": 3, "client": { "name": "jade-desktop", "version": "0.1.0" }, "features": ["ui/ask"] }  // features：外壳认识的可选请求（第 7 节），旧外壳不发
+{ "protocol": 4, "client": { "name": "jade-desktop", "version": "0.1.0" }, "features": ["ui/ask"] }  // features：外壳认识的可选请求（第 7 节），旧外壳不发
 // ← 结果
 {
-  "protocol": 3,                       // jade 这一侧用的版本；外壳不支持时自己退出并提示升级（2：删掉了 update/*、plugins/*、model/*、mode/*、schedule/*，改走 plugin/call；3：删掉了 turn/diff，改走 plugin/call 的 undo@1.turnDiff，方法名单冻结）
+  "protocol": 4,                       // jade 这一侧用的版本；外壳不支持时自己退出并提示升级（2：删掉了 update/*、plugins/*、model/*、mode/*、schedule/*，改走 plugin/call；3：删掉了 turn/diff，改走 plugin/call 的 undo@1.turnDiff，方法名单冻结）
   "jade": "0.7.0",
   "cwd": "D:\\work\\proj", "home": "C:\\Users\\me\\.jade",
   "branch": "main",                    // 不在仓库里没有
@@ -238,6 +238,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `plugin/event` | `{ plugin, service, data? }` | `plugin/subscribe` 订阅的插件服务主动推送的事件 |
 | `session/closed` | `{ session }` | 会话标签页由命令（如 `/exit`、`/quit`）关闭 |
 | `session/replaced` | `{ session, next, items }` | `/clear`、`/resume`、`/rewind` 等把当前标签页换成了另一个会话 |
+| `session/started` | `{ session, messages }` | 插件在后台开了一个会话（`ui@1.startSession`，到点的定时任务）。只给 `jade --web` 的 hub：它据此算 jade 忙不忙、把审批的提问留着，不转给页面；用户点开时照常 `session/open { resume }`。这个会话在它之前发的通知由 jade 攒到它之后（协议 4 加的） |
 | `window/conceal` | `{ on: false }` | 截图结束后请外壳恢复窗口显示（配对 `window/conceal` 请求） |
 | `session/attention` | `{ session, waiting: boolean }` | 这个会话有对话框在等回答（`ui/select`、`ui/input` 发出、答完或撤回）。外壳据此在侧栏标"等你回答"，后台的标签页也能看到。子会话的问题算在顶层会话上 |
 | `copy` | `{ text }` | `UI.copy`：外壳写系统剪贴板。`copy` 立即返回 true |
@@ -380,3 +381,4 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 - **模型按钮不闪，长对话少卡（2026-12-29）：** 输入框换会话、换页时会重画，模型、权限模式、麦克风三个按钮每次都从空的开始等 jade 回复：模型先变成省略号，旁边的被挤来挤去。现在各自记着每个工作区（模型是每个会话）上回取到的，先用上，取到了再更新。会话还没打开完、读不到日志里记的模型时，`models@1.options` 说会话没打开，按钮过一会儿再问，不拿新会话的默认顶替（以前这样，会话的模型和默认的不一样时先显示错的再变）；每个会话按钮上的字存在浏览器里，重启以后一开始就对；从没见过的会话先留着刚才的名字，取到了淡入。运行时没写东西的话停止按钮占发送的位置，一轮开始、结束时左边的不挪。插件的侧栏页盖着时对话藏起来不拆、留着排版（`.chat.covered` 的 `content-visibility: hidden`），回来不用重画重排。往上翻的一页仍然一次放完：试过分几帧放，总的停顿反而更长。侧栏、右栏滑动的那一会儿，远处的段不排版（`.sliding` 加 `.far`）；只在滑动时：一直这样的话慢的机器上滚动反而掉帧。
 - **桌面版重启 jade 时不露出"断开"的画面（2026-12-29）：** 壳先停 jade、停完才换到启动页，中间这一页还在，连接一断就画出 jade 没在运行。现在页面先盖上启动画面（`coverForRestart`），再叫壳停；装桌面版更新时也一样，没停成时揭开。只改了页面，装着的桌面版不用更新。
 - **文件夹的展开、收起跨重启保留（2026-12-29）：** 以前只在这一次打开里记着，重新打开时用户加的文件夹全部展开。现在记在窗口设置里（`prefs.ts` 的 `folderOpen`，存 `state/web.json`，最多 300 个，别的设备各记各的）：用户点过的、展开过的照记着的；没记过的才按原来的规则（选中的、有会话开着的、用户加的展开）。从侧栏拿掉的文件夹不再记。
+- **定时任务在新会话里运行，加了预设（2026-12-29）：** 到点的任务默认在后台新开一个会话，不再插进用户正在进行的对话，没有会话开着（停在空白页）时也运行；也可以设成"接着同一个会话"：发给建它的那个会话，关着的在后台恢复。任务的"上次"可以点开运行它的会话。列表下面有 6 个预设，点一下进新会话，输入框里写好请模型创建它的话；表单留作"手动创建"。协议加了 `session/started`，升到 4。见 [modes-and-skills.md](./modes-and-skills.md) 第 2 节

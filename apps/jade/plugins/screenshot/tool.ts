@@ -23,6 +23,7 @@ const DEFAULT_WIDTH = 1280;
 const DEFAULT_HEIGHT = 800;
 const MAX_SIDE = 4000;
 const TIMEOUT_MS = 30_000;
+const MAX_WAIT_MS = 10_000;
 
 export interface ScreenshotOptions {
   cwd: string;
@@ -80,6 +81,7 @@ export function screenshotTool(opts: ScreenshotOptions): Tool | undefined {
         width: { type: "integer", description: `viewport width in pixels, default ${DEFAULT_WIDTH}` },
         height: { type: "integer", description: `viewport height in pixels, default ${DEFAULT_HEIGHT}` },
         scroll_to: { type: "string", description: "scroll this into view before capturing: a CSS selector, or text that appears on the page" },
+        wait: { type: "integer", description: `extra milliseconds before capturing, at most ${MAX_WAIT_MS}: for pages that are still filling in after they loaded` },
       },
       additionalProperties: false,
     },
@@ -87,12 +89,13 @@ export function screenshotTool(opts: ScreenshotOptions): Tool | undefined {
     concurrency: "safe",
     idempotent: true,
     async execute(input, { signal }) {
-      const { path: file, url, width = DEFAULT_WIDTH, height = DEFAULT_HEIGHT, scroll_to } = input as { path?: string; url?: string; width?: number; height?: number; scroll_to?: string };
+      const { path: file, url, width = DEFAULT_WIDTH, height = DEFAULT_HEIGHT, scroll_to, wait } = input as { path?: string; url?: string; width?: number; height?: number; scroll_to?: string; wait?: number };
       if (opts.available && !opts.available()) {
         return { content: "Screenshots are not available: the current model cannot see images (JADE_VISION is off). Ask the user to check the result instead.", isError: true };
       }
       if ((file === undefined) === (url === undefined)) return { content: "give exactly one of path or url", isError: true };
       if (![width, height].every((n) => n >= 100 && n <= MAX_SIDE)) return { content: `width and height must be between 100 and ${MAX_SIDE}`, isError: true };
+      if (wait !== undefined && !(wait >= 0 && wait <= MAX_WAIT_MS)) return { content: `wait must be between 0 and ${MAX_WAIT_MS}`, isError: true };
       let target: string;
       if (file !== undefined) {
         const full = path.resolve(opts.cwd, file);
@@ -118,7 +121,7 @@ export function screenshotTool(opts: ScreenshotOptions): Tool | undefined {
       try {
         let shot: Shot;
         try {
-          shot = await capture(browser, { target, width, height, scrollTo: scroll_to, profile: path.join(dir, "profile") }, AbortSignal.any([signal, timeout]));
+          shot = await capture(browser, { target, width, height, scrollTo: scroll_to, ...(wait ? { wait } : {}), profile: path.join(dir, "profile") }, AbortSignal.any([signal, timeout]));
         } catch (err) {
           signal.throwIfAborted();
           if (timeout.aborted) return { content: `the browser did not finish within ${TIMEOUT_MS / 1000}s`, isError: true };

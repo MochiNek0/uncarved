@@ -1,0 +1,10 @@
+{
+  "id": "me/notes",
+  "version": "0.1.0",
+  "api": "^2",
+  "entry": "./index.ts",
+  "client": "./client.js",
+  "clientPages": [{ "id": "me-notes", "where": "sidebar", "title": { "en": "Notes", "zh": "便签" }, "icon": "file" }],
+  "provides": ["notes@1"],
+  "exposes": { "notes@1": ["list", "add", "remove"] }
+}

@@ -30,6 +30,8 @@ export interface CaptureRequest {
   height: number;
   /** CSS 选择器，或页面上出现的一段文字：先滚动到它再截 */
   scrollTo?: string;
+  /** 页面加载完之后再等这么久（毫秒）：数据经 WebSocket 来、有启动画面的页面，网络安静了也还没画完 */
+  wait?: number;
   /** 浏览器的用户目录：每次给一个新的临时目录 */
   profile: string;
 }
@@ -193,6 +195,7 @@ export const capture: Capture = async (browser, req, signal) => {
     if (errorText) throw new CaptureError(`the page could not be loaded: ${errorText}`);
     const loaded = await cdp.seen("Page.loadEventFired", LOAD_MS);
     if (loaded) await cdp.seen("lifecycle:networkIdle", SETTLE_MS);
+    if (req.wait) await new Promise((r) => setTimeout(r, req.wait));
     signal.throwIfAborted();
 
     let scrolledTo: string | undefined;

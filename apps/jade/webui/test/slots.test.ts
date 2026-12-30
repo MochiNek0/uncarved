@@ -45,6 +45,15 @@ describe("slot registry", () => {
     expect(reg.panel("logs")?.plugin).toBe("acme/c");
   });
 
+  test("panels that need a turn or a file are not offered on their own", () => {
+    const reg = createSlotRegistry();
+    const meta = { id: "acme/demo", layer: "user" as const };
+    reg.addPanel(meta, { id: "logs", title: "Logs", render: noop });
+    reg.addPanel(meta, { id: "changes", title: "Changes", turnChanges: true, render: noop });
+    reg.addPanel(meta, { id: "office", title: "Office", files: ["docx"], render: noop });
+    expect(reg.openablePanels().map((p) => p.id)).toEqual(["logs"]);
+  });
+
   test("all 7 slot kinds register, resolve and respect order", () => {
     const reg = createSlotRegistry();
     const meta = { id: "acme/demo", layer: "user" as const };

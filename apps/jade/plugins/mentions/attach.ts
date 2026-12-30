@@ -7,6 +7,7 @@ import { open, readdir, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Pdf } from "../fs/types.ts";
+import type { Office } from "../office/types.ts";
 import type { Block } from "uncarved";
 
 /** @ 后面的路径：@"带 空格 的路径" 或者到空白为止 */
@@ -96,6 +97,8 @@ export async function attachMentions(
      * model 是会话自己配的模型。没有时整个 PDF 作为 document 块附上
      */
     pdf?: { service: Pdf; model?: string; session?: string };
+    /** office@1（jade/office）：Office 文件和 read_file 读到的一样。没有时附不上 */
+    office?: Office;
   },
 ): Promise<Attachments> {
   const out: Attachments = { blocks: [], attached: [], failed: [] };
@@ -126,6 +129,8 @@ export async function attachMentions(
       else out.blocks.push(content.block);
       out.attached.push(shown);
     } catch (err) {
+      // 用户按了 Esc：抛出去，这条消息不算处理过，下次再读。超时的算读不了，不然每次请求都要再等一遍
+      if (opts.signal?.aborted && (opts.signal.reason as Error | undefined)?.name !== "TimeoutError") throw err;
       out.failed.push({ path: shown, reason: err instanceof Error ? err.message : String(err) });
     }
   }
@@ -152,6 +157,13 @@ export async function attachMentions(
       const read = await pdf.service.read(bytes, { name: shown, origin, session: pdf.session, ...(opts.signal ? { signal: opts.signal } : {}), ...(pdf.model ? { model: pdf.model } : {}) });
       if (read.isError) return { error: read.content as string };
       return typeof read.content === "string" ? read.content : { blocks: read.content };
+    }
+    const office = opts.office;
+    if (office?.handles(full)) {
+      const bytes = size > office.maxBytes ? { over: size } : await readCapped(full, office.maxBytes, opts.signal);
+      if (!Buffer.isBuffer(bytes)) return { error: `${shown} is ${bytes.over} bytes; at most ${office.maxBytes} can be attached` };
+      const read = await office.read(bytes, { name: shown, ...(opts.signal ? { signal: opts.signal } : {}) });
+      return read.isError ? { error: read.content } : read.content;
     }
     const read = size > MAX_TEXT_BYTES ? { over: size } : await readCapped(full, MAX_TEXT_BYTES, opts.signal);
     if (!Buffer.isBuffer(read)) return { error: `${shown} is over ${MAX_TEXT_BYTES} bytes; ask jade to look at part of it instead` };

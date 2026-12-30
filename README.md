@@ -148,7 +148,7 @@ bun run build      # 编译各包到 dist/（先编译 uncarved）
 | 文档 | 内容 |
 |---|---|
 | [CONSTITUTION.md](./CONSTITUTION.md) | 内核的设计约束 |
-| [docs/design/](./docs/design) | 各项设计：Provider 契约、进程外 hook、jade、桌面版协议、computer use、会话中途增减工具和子会话、一轮中途的用户消息；jade 的目标（`jade-goals.md`）和使用记录（`jade-log.md`） |
+| [docs/design/](./docs/design) | 各项设计：Provider 契约、进程外 hook、jade、桌面版协议、computer use、会话中途增减工具和子会话、一轮中途的用户消息、定时任务预设和模式；jade 的目标（`jade-goals.md`）和使用记录（`jade-log.md`） |
 | [docs/performance-optimization.md](./docs/performance-optimization.md) | jade / 桌面版的性能优化记录 |
 | [docs/release.md](./docs/release.md) | 发版流程 |
 

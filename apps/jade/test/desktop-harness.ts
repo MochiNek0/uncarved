@@ -1,7 +1,7 @@
 // jade --desktop 的测试工具：真的启动 jade，像桌面版的外壳那样经 stdin/stdout 说 JSON-RPC，模型换成按脚本回复的用户层插件。
 // desktop.test.ts 和 out-of-tree.test.ts 共用。
 
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -12,11 +12,30 @@ import type { Delta } from "uncarved";
 /** 要测的 jade：默认是仓库里的；scripts/out-of-tree.mjs --npm 设 JADE_TEST_BIN 换成从 npm 装的 */
 export const BIN = process.env.JADE_TEST_BIN ?? path.resolve(import.meta.dir, "../bin/jade.js");
 
-let tmp: string[] = [];
-/** 删掉 desktop() 建的临时目录：测试文件在 afterEach 里调用 */
+const tmp: string[] = [];
+const running = new Map<ChildProcess, Promise<unknown>>();
+/**
+ * 结束还在跑的 jade，删掉 desktop() 建的临时目录：测试文件在 afterEach 里调用。
+ * 测试中途失败时走不到 end()，那个 jade 还占着工作目录（Windows 上 EBUSY），不结束它，后面的测试会跟着失败。
+ */
 export async function cleanup() {
-  for (const d of tmp) await rm(d, { recursive: true, force: true });
-  tmp = [];
+  const left = [...running];
+  running.clear();
+  for (const [child] of left) child.kill("SIGKILL");
+  await Promise.all(left.map(([, exited]) => exited));
+  for (const d of tmp.splice(0)) await remove(d);
+}
+
+/** 进程刚退出时文件可能还占着（Bun 的 rm 不管 maxRetries）：自己重试，最多 2 秒；还不行就留在临时目录里，不算到测试头上 */
+async function remove(dir: string) {
+  for (let i = 0; ; i++) {
+    try {
+      return await rm(dir, { recursive: true, force: true });
+    } catch (e) {
+      if (i >= 20) return console.warn(`left ${dir}: ${e instanceof Error ? e.message : e}`);
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
 }
 
 // 按这个会话里已有的回复数取脚本的下一条：{ say } 回一段话（带上收到的最后一句），{ tool } 调用一个工具
@@ -116,6 +135,8 @@ export async function desktop(script: Step[], childScript: Step[] = [], config?:
     }
   });
   const exited = new Promise<number | null>((r) => child.on("exit", (code) => r(code)));
+  running.set(child, exited);
+  void exited.then(() => running.delete(child));
   const write = (m: object) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`);
   /** 等第一条符合的消息（已经到了的也算） */
   const next = (match: (m: Message) => boolean) =>
@@ -145,7 +166,7 @@ export async function desktop(script: Step[], childScript: Step[] = [], config?:
 
 /** 握手，开一个会话 */
 export async function opened(d: Awaited<ReturnType<typeof desktop>>) {
-  await d.call("initialize", { protocol: 3, client: { name: "test", version: "0" } });
+  await d.call("initialize", { protocol: 4, client: { name: "test", version: "0" } });
   const { session } = await d.call("session/open");
   return session as string;
 }

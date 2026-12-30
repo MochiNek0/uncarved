@@ -1,0 +1,6 @@
+{
+  "id": "me/stats",
+  "version": "0.1.0",
+  "api": "^2",
+  "runtime": { "command": "python", "args": ["main.py"] }
+}

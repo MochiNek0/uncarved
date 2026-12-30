@@ -187,3 +187,15 @@ test("ui/ask is offered only to a shell that says it knows it, and carries all t
   bad.attach(shell(() => ({ answers: ["only one"] })).rpc, ["ui/ask"]);
   expect(await bad.forCaller({ session: "s" }).ask!({ questions })).toBeUndefined();
 });
+
+test("what was held for a background session that did not open is not sent after it is forgotten", () => {
+  const ui = new DesktopUI();
+  const { rpc, sent } = shell();
+  ui.attach(rpc);
+  const release = ui.hold((id) => id === "open");
+  ui.forCaller({ session: "gone" }).notify("loaded instructions");
+  ui.forCaller({ session: "kept" }).notify("hello");
+  ui.forget("gone");
+  release();
+  expect(sent.map((m) => m.params.session)).toEqual(["kept"]);
+});

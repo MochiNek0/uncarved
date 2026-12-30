@@ -1,0 +1,10 @@
+{
+  "id": "try/run",
+  "version": "1.0.0",
+  "api": "^2",
+  "entry": "./index.ts",
+  "provides": ["frontend@1", "ui@1"],
+  "requires": ["jade@1"],
+  "optional": ["commands@1"],
+  "frontend": { "name": "try", "flag": "--try-plugin" }
+}

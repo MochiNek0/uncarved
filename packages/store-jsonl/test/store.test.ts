@@ -686,3 +686,18 @@ test("delete 先扫过一遍以后，日志又变了、新来了的照样认得"
   expect(await store.delete(["b"])).toEqual(["b"]);
   expect(await readdir(blobs)).toEqual([]);
 });
+
+test("read 的 types 只给这些类型的事件，别的行不解析；和 fromSeq 一起用", async () => {
+  const store = new JsonlLogStore(dir, NO_LEASE);
+  await store.append("t1", [line(1, "session.started"), line(2, "input.received"), line(3, "model.responded"), line(4, "input.received")]);
+  // 开头写着别的类型的行跳过，后面坏了也不管
+  await appendFile(path.join(dir, "t1.jsonl"), '{"v":1,"id":"x","seq":5,"at":"2026-01-01T00:00:00Z","type":"tool.completed","data":{broken\n');
+  const read = async (from: number, types: string[]) => {
+    const out: number[] = [];
+    for await (const e of store.read("t1", from, { types })) out.push(e.seq);
+    return out;
+  };
+  expect(await read(1, ["input.received"])).toEqual([2, 4]);
+  expect(await read(3, ["input.received", "model.responded"])).toEqual([3, 4]);
+  await expect(read(1, ["tool.completed"])).rejects.toThrow("corrupt");
+});

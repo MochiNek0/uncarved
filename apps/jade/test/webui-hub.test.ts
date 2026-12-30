@@ -9,6 +9,8 @@ import path from "node:path";
 import WebSocket from "ws";
 import { Hub } from "../plugins/webui/hub.ts";
 import { fileApi, startWebServer, type WebServer } from "../plugins/webui/server.ts";
+import { createTask } from "../plugins/schedule/index.ts";
+import { ScheduleStore } from "../plugins/schedule/store.ts";
 import { BIN, cleanup, desktop, type Message, type Step } from "./desktop-harness.ts";
 
 let tmp: string[] = [];
@@ -69,7 +71,7 @@ async function serve(args: string[], cwd: string, idleMs?: number) {
       for (const m of got) if (m.method === "item/add" || m.method === "item/update") byId.set((m.params!.item as { id: string }).id, m.params!.item);
       return [...byId.values()];
     };
-    return { ws, got, next, send, call, items, init: () => call("initialize", { protocol: 3, client: { name: "test", version: "0" }, features: ["ui/ask"] }), drop: () => ws.terminate() };
+    return { ws, got, next, send, call, items, init: () => call("initialize", { protocol: 4, client: { name: "test", version: "0" }, features: ["ui/ask"] }), drop: () => ws.terminate() };
   };
 }
 
@@ -96,7 +98,7 @@ test("a question outlives the page that was asked; two pages see the same sessio
   await sleep(300);
 
   const b = await page();
-  expect((await b.init()).protocol).toBe(3);
+  expect((await b.init()).protocol).toBe(4);
   expect(await b.call("session/open", { resume: session })).toMatchObject({ session });
   const asked = await b.next((m) => m.method === "ui/ask", "the question again");
   // 还在忙、在等回答：照原来的通知补上
@@ -152,6 +154,31 @@ test("a turn goes on while no page is connected; then the session is closed and 
   throw new Error("the session was never closed");
 }, 60_000);
 
+test("a session a plugin started in the background keeps jade running and waits with its question for a page to open it", async () => {
+  const page = await real([ASK, { say: "thanks" }], 400);
+  const home = process.env.JADE_HOME!;
+  await writeFile(path.join(home, "config.json"), JSON.stringify({ "jade/schedule": { checkSeconds: 0.1 } }));
+  const a = await page();
+  const { cwd } = await a.init();
+  await createTask(new ScheduleStore(home), { prompt: "p", cron: "0 9 * * *", recurring: false, cwd }, new Date(2020, 0, 1));
+  const last = async () => (await new ScheduleStore(home).list())[0]?.last?.session;
+  while (!(await last())) await sleep(30);
+  const session = (await last())!;
+  // 页面没开它：对话、状态、提问都不给，只说会话列表变了（侧栏里要有它）
+  await sleep(500);
+  expect([...new Set(a.got.filter((m) => m.params?.session === session).map((m) => m.method))]).toEqual(["sessions/changed"]);
+  a.drop();
+  // 在等人回答：比 idleMs 久也不关
+  await sleep(1000);
+  const b = await page();
+  await b.init();
+  expect(await b.call("session/open", { resume: session })).toMatchObject({ session });
+  const ask = await b.next((m) => m.method === "ui/ask", "the question");
+  b.send({ id: ask.id, result: { answers: ["red"] } });
+  await b.next((m) => m.method === "item/add" && (m.params!.item as any).kind === "turn", "the end of the turn");
+  expect(JSON.stringify(b.items())).toContain("thanks");
+}, 60_000);
+
 /** 假的 jade --desktop：收到的每行记进日志；emit 请求让它原样发出一行 */
 const FAKE = (log: string) => `const fs = require("node:fs");
 const log = (x) => fs.appendFileSync(${JSON.stringify(log)}, x + "\\n");
@@ -169,7 +196,7 @@ process.stdin.on("data", (d) => {
     if (m.method === "emit") out(m.params);
     if (m.method === "slow") { setTimeout(() => out({ id: m.id, result: { echo: m.params } }), 200); continue; }
     if (m.method === "session/open") { out({ id: m.id, result: { session: m.params.resume ?? "s" + ++n, messages: 0 } }); continue; }
-    out({ id: m.id, result: m.method === "initialize" ? { protocol: 3 } : { echo: m.params } });
+    out({ id: m.id, result: m.method === "initialize" ? { protocol: 4 } : { echo: m.params } });
   }
 });
 process.stdin.on("end", () => { log("end"); process.exit(0); });`;
@@ -191,7 +218,7 @@ test("requests from two pages with the same ids get their own replies; jade is i
   const [a, b] = [await page(), await page()];
   // hub：这个 jade 进程的编号，两个页面拿到的一样
   const [one, two] = await Promise.all([a.init(), b.init()]);
-  expect(one).toEqual({ protocol: 3, hub: expect.any(String) });
+  expect(one).toEqual({ protocol: 4, hub: expect.any(String) });
   expect(two).toEqual(one);
   const [x, y] = await Promise.all([a.call("slow", { from: "a" }), b.call("slow", { from: "b" })]);
   expect(x).toEqual({ echo: { from: "a" } });

@@ -3,7 +3,7 @@
 // 连续唤醒到了上限，前端不能提问（-p 跑完就退出，--serve 的调用方没有等着这一轮），配置关掉了。
 
 import type { Block, UserInput } from "uncarved";
-import type { SessionContext, UI } from "@uncarved/jade-api";
+import { type SessionContext, type UI, withPurpose } from "@uncarved/jade-api";
 import type { Prompts } from "../prompts/types.ts";
 import type { Ended } from "./shell.ts";
 
@@ -85,7 +85,7 @@ export function waker(ctx: SessionContext, opts: WakeOptions): Waker {
         // 命令的输出和工具结果一样不可信
         ...(text ? [{ kind: "text", text: `<output>\n${text}\n</output>`, origin, trust: "untrusted" } as const] : []),
       ];
-    });
+    }).map((b) => withPurpose(b, "continuation"));
     // join：正在跑就并进这一轮。不等它：空闲时要等整轮跑完；出错时前端从 turn.ended 显示原因
     ctx.session.send({ kind: "message", content }, { join: true }).catch(() => {});
   };

@@ -45,6 +45,9 @@ export interface PolicySettings {
   rules: AllowRule[];
 }
 
+/** 读文件的工具：别的工具顺带读的文件按它的规则判断、记规则 */
+const READ = "read_file";
+
 export interface PolicyOptions {
   cwd: string;
   /** 工作目录之外也可以直接读取的目录，只影响只读工具 */
@@ -53,6 +56,10 @@ export interface PolicyOptions {
   writeRoots?: string[];
   /** 执行 shell 命令的工具把命令放在输入的哪个字段（工具的 meta.shell，例如 bash 的 command）；别的工具返回 undefined */
   shell(tool: string): string | undefined;
+  /** 会改东西的工具还要读一个文件，路径在输入的哪个字段（工具的 meta.reads，例如 convert_office 的 source）：和 read_file 读它一样判断 */
+  reads?(tool: string): string | undefined;
+  /** 不能"总是允许"的工具（工具的 meta.askEachTime）：规则不算数，以前记下的也不算 */
+  askEachTime?(tool: string): boolean;
   /** auto 模式下读工作目录之外时也要审查的目录（例如 $JADE_HOME：里面有密钥和会话日志） */
   secretRoots?: readonly string[];
   /** 用户的主目录，默认 os.homedir()；测试用 */
@@ -780,12 +787,25 @@ export function policy(opts: PolicyOptions): Policy {
   const bashGate = (r: "inside" | "outside" | undefined): GateResult | undefined =>
     r === undefined ? undefined : { decision: r === "outside" ? "ask" : "allow" };
 
-  return {
+  /** meta.reads 指的那个文件 */
+  const readBy = (call: { name: string; input: unknown }): string | undefined => {
+    const field = opts.reads?.(call.name);
+    const value = field === undefined ? undefined : (call.input as Record<string, unknown> | null)?.[field];
+    return typeof value === "string" ? value : undefined;
+  };
+
+  const self: Policy = {
     absolutePath(input) {
       if (!input || typeof input !== "object" || typeof (input as { path?: unknown }).path !== "string") return input;
       return { ...input, path: path.resolve(opts.cwd, (input as { path: string }).path) };
     },
     rulesFor(call) {
+      const source = readBy(call);
+      if (source !== undefined) {
+        const own = self.rulesFor({ name: call.name, input: { ...(call.input as object), [opts.reads!(call.name)!]: undefined } });
+        // 读那个文件的规则单独记，写的规则不能连带放行读
+        return inside(source) || (opts.readRoots ?? []).some((r) => within(r, source)) ? own : [...own, ...self.rulesFor({ name: READ, input: { path: source } })];
+      }
       const field = opts.shell(call.name);
       if (field !== undefined) {
         const command = String((call.input as Record<string, unknown> | null)?.[field] ?? "");
@@ -814,6 +834,14 @@ export function policy(opts: PolicyOptions): Policy {
       const { tool } = call;
       const problem = validate(tool.inputSchema, call.input);
       if (problem) return { decision: "deny", reason: `Invalid input for ${call.name}: ${problem}. Fix the arguments and try again.` };
+      const source = readBy(call);
+      if (source !== undefined && tool.effect !== "read" && (mode === "ask" || mode === "auto")) {
+        const read = self.decide(
+          { toolUseId: call.toolUseId, name: READ, input: { path: source }, tool: { ...tool, name: READ, effect: "read", inputSchema: { type: "object" } } },
+          { mode, rules },
+        );
+        if (read.decision !== "allow") return read;
+      }
 
       const input = call.input as { path?: string; pattern?: string; url?: string };
       const field = opts.shell(call.name);
@@ -848,7 +876,7 @@ export function policy(opts: PolicyOptions): Policy {
         return !outside && !git;
       };
       const allRules = rules;
-      const ruled = allRules.some(covers);
+      const ruled = !opts.askEachTime?.(call.name) && allRules.some(covers);
       /** 复合命令里的一条简单命令被这个工具的命令规则覆盖 */
       const ruledWords = (words: Word[], base: string) =>
         allRules.some(
@@ -895,4 +923,5 @@ export function policy(opts: PolicyOptions): Policy {
       return gate ?? { decision: "ask" };
     },
   };
+  return self;
 }

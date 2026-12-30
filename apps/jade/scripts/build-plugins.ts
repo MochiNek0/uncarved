@@ -103,6 +103,11 @@ for (const entry of await readdir(src, { recursive: true, withFileTypes: true })
     (async () => {
       let target = path.join(out, rel);
       let data: string | Buffer = await readFile(from);
+      // 插件带的 skill（plugins/<插件>/skills/）：说明、模板都给模型看、照着抄，.ts 原样放
+      if (rel.split(path.sep)[1] === "skills") {
+        await mkdir(path.dirname(target), { recursive: true });
+        return void (await writeFile(target, data));
+      }
       if (entry.name === "types.ts" && rel.split(path.sep).length === 2) {
         // 纯类型文件：发一份 .d.ts 给外部插件（@uncarved/jade/plugins/<name>/types），另放一个空 .js
         const dts = data.toString("utf8").replace(RELATIVE_TS, "$1$2$3.js$2");

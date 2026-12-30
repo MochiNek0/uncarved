@@ -151,6 +151,8 @@ export default definePlugin({
       writeRoots,
       secretRoots: [ctx.home],
       shell: (t) => ctx.session.tool(t)?.meta?.shell,
+      reads: (t) => ctx.session.tool(t)?.meta?.reads,
+      askEachTime: (t) => ctx.session.tool(t)?.meta?.askEachTime === true,
       dialect: () => shellProgram(),
     });
     const ui = ctx.service<UI>("ui@1");
@@ -383,7 +385,9 @@ export default definePlugin({
       const allow = rules.rulesFor(call);
       const described = allow.map(describeRule).join(", ");
       // "总是允许"的范围只在正文里写一次：写进选项里时，长命令会把两个选项句尾的区别（本会话 / 这个目录）挤出屏幕
-      const covers = asked.mine ? `"Always allow" covers: ${allow.length === 1 && allow[0]!.command !== undefined ? `${allow[0]!.tool}, this exact command only` : described}\n\n` : "";
+      // 别的插件要问的调用不能"总是允许"：这里的规则管不到它的关卡。工具自己说了每次都要问的也不能
+      const always = asked.mine !== undefined && ctx.session.tool(call.name)?.meta?.askEachTime !== true;
+      const covers = always ? `"Always allow" covers: ${allow.length === 1 && allow[0]!.command !== undefined ? `${allow[0]!.tool}, this exact command only` : described}\n\n` : "";
       const shown: Text = [covers, (await preview(renderers, call)) ?? detail(call)];
       const expired = new AbortController();
       const timer = setTimeout(() => expired.abort(), askTimeoutMs);
@@ -397,8 +401,7 @@ export default definePlugin({
             detail: asked.why ? [asked.why, "\n\n", shown] : shown,
             options: [
               { label: "Allow once", value: "once" },
-              // 别的插件要问的调用不能"总是允许"：这里的规则管不到它的关卡
-              ...(asked.mine
+              ...(always
                 ? [
                     { label: "Always allow in this session", value: "always" as const },
                     { label: "Always allow in this directory, in every session", value: "forever" as const },
@@ -417,13 +420,13 @@ export default definePlugin({
       }
       // 终端里按 Esc 取消：用户要的是停下，不是让模型换个办法接着做
       if (got?.cancelled) return { approved: false, answer: "deny", by: "terminal", stop: true };
-      if (got?.answer === "always" && asked.mine) {
+      if (got?.answer === "always" && always) {
         added.push(...allow);
         // 子会话里选的：父会话（一直到主会话）也照这条办，之后开的子会话不再问
         if (parent) sessionAdders.get(parent)?.(allow);
         return { approved: true, answer: "always", by: got.by };
       }
-      if (got?.answer === "forever" && asked.mine) {
+      if (got?.answer === "forever" && always) {
         forever.push(...allow);
         try {
           await addForever(foreverFile, ctx.cwd, allow);

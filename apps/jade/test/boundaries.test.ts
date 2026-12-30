@@ -136,6 +136,38 @@ test("the web interface imports nothing from bundled plugins", async () => {
   expect(bad).toEqual([]);
 });
 
+/**
+ * 不 import 也能耦合：按别家插件的 id 判断、认它的事件名、自己去读会话日志的文件。换掉那个插件或日志存储时不报错，只是悄悄不对。
+ * 要认的是消息的用途时用 purposeOf，要读日志时用 jade@1 的 logs、history。下面是已有的，新的不要加，去掉了一处就从这里删掉
+ */
+const KNOWN_IDS: Record<string, string[]> = {
+  // 日志里别家记的事件：对话压缩过（缓存为什么没命中）、撤回了的消息
+  "cost/cache.ts": ["jade/compact"],
+  "sessions/index.ts": ["jade/withdraw"],
+  // 试插件用的临时 jade 的配置；给用户看的帮助
+  "create/try.ts": ["jade/approval"],
+  "serve/index.ts": ["jade/approval"],
+};
+const KNOWN_LOG_PATHS = ["undo/index.ts"];
+
+test("bundled plugins do not name other plugins or find session logs by path", async () => {
+  const root = path.resolve(import.meta.dir, "../plugins");
+  const ids: Record<string, string[]> = {};
+  const logs: string[] = [];
+  for (const e of await readdir(root, { recursive: true, withFileTypes: true })) {
+    if (!e.isFile() || !e.name.endsWith(".ts")) continue;
+    const file = path.relative(root, path.join(e.parentPath, e.name)).replaceAll("\\", "/");
+    const own = `jade/${file.split("/")[0]}`;
+    // 转成 js：注释和 type-only import 都没了，剩下的才是代码
+    const js = transpiler.transformSync(await readFile(path.join(root, file), "utf8"));
+    const named = new Set([...js.matchAll(/["'`]jade\/[a-z][a-z-]*/g)].map((m) => m[0].slice(1)).filter((id) => id !== own && id !== "jade/core"));
+    if (named.size) ids[file] = [...named].sort();
+    if (/\.join\([^()]*["'`]sessions["'`]/.test(js)) logs.push(file);
+  }
+  expect(ids).toEqual(KNOWN_IDS);
+  expect(logs.sort()).toEqual(KNOWN_LOG_PATHS);
+});
+
 test("the API version the core checks plugins against is the version of @uncarved/jade-api", async () => {
   const pkg = JSON.parse(await readFile(path.resolve(import.meta.dir, "../../../packages/jade-api/package.json"), "utf8"));
   expect(pkg.version).toBe(API_VERSION);

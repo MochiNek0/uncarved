@@ -1,0 +1,10 @@
+{
+  "id": "me/protected-files",
+  "version": "0.1.0",
+  "api": "^2",
+  "entry": "./index.ts",
+  "optional": ["ui@1"],
+  "config": {
+    "names": { "default": [".env", "package-lock.json"], "description": "file names the agent must not write to" }
+  }
+}

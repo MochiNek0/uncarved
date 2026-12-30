@@ -12,14 +12,16 @@
 // 用户也可以用 /<skill 名> 直接要求使用某个 skill。
 //
 // 查找位置（同名时后面的覆盖前面的）：
+//   插件带的（skills@1 的 add）：项目层插件的、自带插件的、用户层插件的；
 //   ~/.claude/skills、$JADE_HOME/skills（用户层）；
 //   仓库根目录到工作目录每一级的 .claude/skills、.jade/skills（项目层）。
-// 从旧 jade 的 src/skills.ts 移植；旧 jade 的"插件自带 skills 目录"（PluginBundle）没有移植：新的插件宿主没有内容包的概念。
+// 从旧 jade 的 src/skills.ts 移植。
 
 import { readdir, readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Tool } from "uncarved";
+import type { PluginLayer } from "@uncarved/jade-api";
 import { estimateTokens, projectDirs } from "./project.ts";
 
 export interface Skill {
@@ -28,11 +30,23 @@ export interface Skill {
   /** skill 目录的绝对路径 */
   dir: string;
   layer: "user" | "project";
+  /** 是哪个插件带的；layer 随插件：项目层插件的是 project，别的是 user */
+  plugin?: string;
   /** 前一个同名 skill 被它覆盖 */
   overrides?: string;
   /** disable-model-invocation: true：不列给模型、搜不到，用户用 /<skill 名> 要求过才能读入 */
   hidden?: boolean;
 }
+
+/** 插件登记的一个放 skill 的目录（skills@1） */
+export interface PluginDir {
+  dir: string;
+  plugin: string;
+  layer: PluginLayer;
+}
+
+/** 插件之间同名时后面的覆盖前面的 */
+const PLUGIN_ORDER: readonly PluginLayer[] = ["project", "bundled", "user"];
 
 export const NAME = /^[a-z0-9][a-z0-9_-]*$/i;
 /** 系统提示词里每个描述的上限 */
@@ -52,8 +66,13 @@ export async function loadSkills(opts: {
   cwd: string;
   /** 用户的主目录，读 ~/.claude/skills 用；测试时可以换掉 */
   userHome?: string;
+  /** 插件带的 skill 目录 */
+  plugins?: readonly PluginDir[];
 }): Promise<{ skills: Skill[]; warnings: string[] }> {
-  const dirs: { dir: string; layer: Skill["layer"] }[] = [
+  const dirs: { dir: string; layer: Skill["layer"]; plugin?: string }[] = [
+    ...PLUGIN_ORDER.flatMap((layer) =>
+      (opts.plugins ?? []).filter((p) => p.layer === layer).map((p) => ({ dir: p.dir, layer: layer === "project" ? ("project" as const) : ("user" as const), plugin: p.plugin })),
+    ),
     { dir: path.join(opts.userHome ?? os.homedir(), ".claude", "skills"), layer: "user" },
     { dir: path.join(opts.home, "skills"), layer: "user" },
   ];
@@ -63,7 +82,7 @@ export async function loadSkills(opts: {
   const out = new Map<string, Skill>();
   const warnings: string[] = [];
   const seen = new Set<string>();
-  for (const { dir, layer } of dirs) {
+  for (const { dir, layer, plugin } of dirs) {
     // JADE_HOME 就是 ~/.claude 之类的情况，同一个目录不读两次
     if (seen.has(path.resolve(dir))) continue;
     seen.add(path.resolve(dir));
@@ -100,6 +119,7 @@ export async function loadSkills(opts: {
         description: description.length > MAX_DESCRIPTION ? `${description.slice(0, MAX_DESCRIPTION)}…` : description,
         dir: skillDir,
         layer,
+        ...(plugin !== undefined ? { plugin } : {}),
         overrides: prev?.dir,
         ...(/^(true|yes)$/i.test(meta["disable-model-invocation"] ?? "") ? { hidden: true } : {}),
       });
@@ -281,7 +301,7 @@ export function skillTool(
       const shown = files.slice(0, MAX_FILES);
       return {
         content: [
-          `Skill "${skill.name}" (${skill.layer === "project" ? "shipped with the repository" : "installed by the user"}).`,
+          `Skill "${skill.name}" (${skill.plugin !== undefined ? `part of the plugin ${skill.plugin}` : skill.layer === "project" ? "shipped with the repository" : "installed by the user"}).`,
           `Its directory is ${skill.dir}; paths in the instructions are relative to it.`,
           files.length ? `Files in the skill:\n${shown.map((f) => `  ${f}`).join("\n")}${files.length > shown.length ? `\n  … ${files.length - shown.length} more` : ""}` : "",
           "",

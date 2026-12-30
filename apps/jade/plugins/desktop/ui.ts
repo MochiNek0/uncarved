@@ -3,6 +3,7 @@
 // 子会话（子 Agent）的问题换成它的顶层会话；标题前标上子 Agent 的名字、整个进程排成一队是核心做的（session.ts 的 #childUI）。
 
 import type { Notification } from "./protocol.ts";
+import type { UserInput } from "uncarved";
 import { format } from "node:util";
 import type { AskRequest, Caller, Job, JobRequest, SessionUI, StatusSegment, Text, UI } from "@uncarved/jade-api";
 import type { Rpc } from "@uncarved/jade-api/rpc";
@@ -54,6 +55,11 @@ export class DesktopUI {
   #notices = 0;
   #nextJob = 0;
   readonly #jobs = new Map<number, JobEntry>();
+  /** 正在后台开会话时：外壳还不认识的会话的通知先攒着（hold） */
+  #known: ((session: string) => boolean) | undefined;
+  readonly #held = new Map<string, [Notification, unknown][]>();
+  /** 在后台开一个会话（frontend.ts 握手之后给出）；没连上时没有 */
+  starter: ((input: UserInput, onEnd: () => void, resume?: string) => Promise<string>) | undefined;
   /** 每个会话还没回答的对话框有几个（session/attention） */
   readonly #waiting = new Map<string, number>();
 
@@ -71,7 +77,28 @@ export class DesktopUI {
     for (const j of this.#jobs.values()) clearTimeout(j.timer);
   }
 
+  /**
+   * 后台开会话时（known 说哪些会话外壳已经认识），不认识的会话的通知攒着，返回的函数放出去：
+   * 插件在 session() 里就发状态、提示，这时还没有 session/started，jade --web 会把它们发给不相干的页面
+   */
+  hold(known: (session: string) => boolean): () => void {
+    this.#known = known;
+    return () => {
+      this.#known = undefined;
+      const held = [...this.#held.values()].flat();
+      this.#held.clear();
+      for (const [method, params] of held) this.#notify(method, params);
+    };
+  }
+
   #notify(method: Notification, params: unknown): void {
+    const session = (params as { session?: unknown }).session;
+    if (this.#known && typeof session === "string" && (this.#held.has(session) || !this.#known(session))) {
+      const list = this.#held.get(session) ?? [];
+      this.#held.set(session, list);
+      list.push([method, params]);
+      return;
+    }
     if (this.#rpc) this.#rpc.notify(method, params);
     else if (!this.#closed && this.#early.length < MAX_EARLY) this.#early.push([method, params]);
   }
@@ -101,6 +128,7 @@ export class DesktopUI {
   forget(session: string): void {
     this.#drafts.delete(session);
     this.#scopes.delete(session);
+    this.#held.delete(session);
   }
 
   /** 后台任务的完整输出；没有这个任务时 undefined */
@@ -134,7 +162,7 @@ export class DesktopUI {
   }
 
   /** 给一个调用方的 ui@1 */
-  forCaller(caller: Pick<Caller, "session">): UI {
+  forCaller(caller: Partial<Pick<Caller, "session" | "layer">>): UI {
     const ui = this;
     const session = () => this.top(caller.session);
     const withSession = () => {
@@ -211,6 +239,11 @@ export class DesktopUI {
       session: ({ session: s, plugin }) => ui.#sessionUI(String(s), String(plugin)),
       job: (req) => ui.#job(req),
       conceal: () => ui.#conceal(),
+      startSession: async (input, onEnd, opts) => {
+        if (caller.layer === "project") throw new Error("project plugins cannot start sessions");
+        if (!this.starter) throw new Error("the desktop app is not connected");
+        return this.starter(input, () => onEnd?.(), opts?.resume);
+      },
     };
   }
 

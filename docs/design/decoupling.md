@@ -119,6 +119,7 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 | 逐个停用插件 | 停用任一内置插件（desktop、commands、renderers 除外），`jade --desktop` 都能握手、开会话、跑完一轮，stderr 没有错误 | 已加（`test/desktop.test.ts`）；首次运行就抓到了 `jade/desktop` 退出时用已关闭作用域的竞态，已修 |
 | 故障注入 | 每个 hook、每个服务方法依次抛错或超时，这一轮都能结束，进程不退出，只隔离出错的那个插件 | 已加（2026-12-21，`test/faults.test.ts`）：11 个 hook 点各让一个用户层插件的 hook 抛错、超时；先干净地跑一轮（读一个文件再回答），记下经过的服务方法（含启动、开会话），再经测试用的 `HostOptions.inject` 逐个让它抛错、让异步的永不返回。要求这一轮结束（挂住的按 esc 中止后结束）、之后再发一条也结束、没有归不到插件的错误、停掉的插件只有这次调用的双方。首次运行抓到两处：可选服务（`renderers@1`、`commands@1`）在激活时抛错会拖垮调用方，连带硬依赖它的插件——核心改为对调用方隐藏这个服务再激活一次（jade.md 5.3）；`jade/sessions` 把 `commands@1` 列为必需，命令出错时会话索引和 `jade/titles` 一起没了——改为可选 |
 | 约定一致性 | 每个服务一套测试，`replaces` 内置插件的第三方插件必须通过 | 已加（2026-12-21，`test/contracts.test.ts`）：内置插件提供的 25 个服务每个一份检查，核心的约定在 `src/contracts/`（`ui@1`、`frontend@1`、`provider@1`），插件的在 `plugins/<name>/contract.ts`；检查是不依赖测试框架的函数（违反时抛 `AssertionError`），经 `@uncarved/jade/contracts/*`、`@uncarved/jade/plugins/*/contract` 给第三方用。测试在真实宿主里用一个探针插件经膜调用服务；`ui@1`、`frontend@1` 对五个前端各跑一遍；每份检查还要认出一个故意违反约定的实现；新增服务没有检查时测试失败。检查不联网、不改用户配置，要真的跑一轮才看得到的行为（审批、撤回、轨迹内容）仍由各插件的端到端测试守着 |
+| 隐性耦合 | 插件的代码里不出现别家插件的 id（按 id 判断、认它的事件名），不自己拼会话日志的路径；已有的列在测试里，新的不加 | 已加（2026-12-30，`test/boundaries.test.ts`）；还剩 `cost` 认 `jade/compact` 的事件、`sessions` 认 `jade/withdraw` 的事件、`undo` 按路径看日志在不在，和两处配置、帮助。按工具名判断的（`repeats`、`compact` 等）查不到 |
 | 公开接口快照 | 核心和 jade-api 的导出不会悄悄改变 | 已加（`api/*.api.md`，`packages/jade-api/test/public-api.test.ts`） |
 | 层级信任 | 项目层插件替换不了审批插件，没有审批插件时兜底关卡拒绝写操作 | 已有（`test/distro.test.ts`） |
 
@@ -147,6 +148,8 @@ dsh 什么都能改，代价是把内部全暴露给插件。jade.md 5.1 记下�
 
 已补上的：
 
+- 消息是做什么的（2026-12-30）：插件替用户发的消息用 `withPurpose(block, "request" | "continuation")` 标上用途，别的插件用 `purposeOf` 看。`jade/approval` 的审查原来认 `jade/schedule` 的 id，`jade/budget` 认 `jade/shell` 的，换掉那个插件（`replaces`）就悄悄不对了：定时任务被当成没人要求的，后台命令结束让步数重新计。标记在块的 `ext` 里，不改内核；项目层插件不能发消息，也就标不了。
+- 只读几类事件、读不全就报错（2026-12-30）：`HistoryOptions` 的 `types`、`strict`。`jade/sessions` 的内容搜索、`jade/desktop` 清理上传的文件改用 `jade@1` 的 `logs`、`history`，不再自己读 `sessions/*.jsonl`。清理要用 `strict`：`history` 平时读不了时给空的，当成"没有日志提到"就会删掉还在用的文件。
 - 全部会话日志的统计（2026-12-22）：`jade@1.logs()` 给全部会话和版本号，`history(session, from)` 增量读；`jade/activity` 不再直接读日志文件（4.3 的收口）。
 - 删日志之前的通知（2026-12-23）：`jade@1.beforeDelete(fn)`，核心清理过期会话、用户删会话之前等 `fn` 做完（最多 30 秒，出错照样删）。`jade/activity` 用它把还没数的数完，存进 `state/activity-archive.jsonl`，方块图不再随会话清理变空。
 - 没开会话时往输入框里放字（2026-12-24）：`WebContext.insertDraft(text)` 在当前显示的输入框光标处插入，不发送；知道是哪个会话时仍用服务端的 `ctx.input`。`jade/voice` 用它在点"新会话"之前听写。

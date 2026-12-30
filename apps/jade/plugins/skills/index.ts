@@ -10,9 +10,10 @@ import type { Approval } from "../approval/types.ts";
 import type { Commands } from "../commands/types.ts";
 import type { Prompts } from "../prompts/types.ts";
 import type { Message } from "uncarved";
+import type { Skills } from "./types.ts";
 import { addSkill, removeSkill, skillsRoot, updateSkills } from "./install.ts";
 import { bold, clip, dim, display, error, estimateTokens, lines as joinLines, plain, realPath, repoRoot, splitArgs } from "./project.ts";
-import { DEFAULT_LIST_TOKENS, loadSkills, skillLine, skillListing, skillTool, type Skill } from "./skills.ts";
+import { DEFAULT_LIST_TOKENS, loadSkills, skillLine, skillListing, skillTool, type PluginDir, type Skill } from "./skills.ts";
 
 const ID = "jade/skills";
 
@@ -65,14 +66,14 @@ export const manageUsage = (cmd: string) => `usage: ${cmd} [list]
 /** list / add / update / remove，参数已经切好；返回给用户看的结果，用法错误或失败时抛错。cmd 用在提示里 */
 export async function manageSkills(
   argv: readonly string[],
-  env: { home: string; cwd: string; cmd: string; sources: Sources; log?: (text: string) => void; skills?: Skill[]; listTokens?: number },
+  env: { home: string; cwd: string; cmd: string; sources: Sources; log?: (text: string) => void; skills?: Skill[]; plugins?: readonly PluginDir[]; listTokens?: number },
 ): Promise<Text> {
   const usage = manageUsage(env.cmd);
   const [sub, ...tail] = argv;
   if (sub === "-h" || sub === "--help" || tail.includes("-h") || tail.includes("--help")) return usage;
   if (sub === undefined || sub === "list") {
     if (tail.length) throw new Error(usage);
-    const skills = env.skills ?? (await find(env.home, env.cwd)).skills;
+    const skills = env.skills ?? (await find(env.home, env.cwd, env.plugins)).skills;
     // 每次请求都带着的：skill 工具的定义（总是注册），和提示词里的 skill 列表。skill 的正文用到时才读入，不算
     const tool = skillTool(() => skills, async () => {}, { user: skillsRoot(env.home, env.cwd, false), project: skillsRoot(env.home, env.cwd, true) });
     const toolTokens = estimateTokens(JSON.stringify({ name: tool.name, description: tool.description, input_schema: tool.inputSchema }));
@@ -92,7 +93,7 @@ export async function manageSkills(
       ...skills.map((sk): Text => [
         bold(sk.name),
         " ",
-        dim(`${sk.layer} · ${display(env.cwd, sk.dir)} · ${sk.hidden ? `only as /${sk.name} (disable-model-invocation)` : `≈${estimateTokens(skillLine(sk))} tokens`}`),
+        dim(`${sk.plugin !== undefined ? `from ${sk.plugin}` : sk.layer} · ${display(env.cwd, sk.dir)} · ${sk.hidden ? `only as /${sk.name} (disable-model-invocation)` : `≈${estimateTokens(skillLine(sk))} tokens`}`),
         `\n  ${clip(sk.description.replace(/\s+/g, " "), 300)}`,
       ]),
       dim(`≈${total} tokens in every request (the skill list and the skill tool)${tier}; a skill's instructions are read only when it is used`),
@@ -132,7 +133,13 @@ export async function manageSkills(
     case "remove":
     case "rm": {
       if (positionals.length !== 1 || subdir || force) throw new Error(usage);
-      const dir = await removeSkill(positionals[0]!, root);
+      const name = positionals[0]!;
+      const sk = (env.skills ?? (await find(env.home, env.cwd, env.plugins)).skills).find((x) => x.name.toLowerCase() === name.toLowerCase());
+      if (sk?.plugin !== undefined) {
+        const own = display(env.cwd, path.join(env.home, "skills", sk.name));
+        throw new Error(`skill ${sk.name} comes with the plugin ${sk.plugin} and cannot be removed; put your own version in ${own} to replace it, or disable the plugin`);
+      }
+      const dir = await removeSkill(name, root);
       return `removed skill ${positionals[0]} (${display(env.cwd, dir)})`;
     }
     default:
@@ -140,25 +147,125 @@ export async function manageSkills(
   }
 }
 
-async function find(home: string, cwd: string) {
+async function find(home: string, cwd: string, plugins: readonly PluginDir[] = []) {
   const here = realPath(cwd);
-  return loadSkills({ home, root: realPath(repoRoot(here)), cwd: here });
+  return loadSkills({ home, root: realPath(repoRoot(here)), cwd: here, plugins });
 }
 
 /** 最近一个会话找到的 skill，/skills 显示它 */
 let latest: Skill[] | undefined;
-/** 最近一个会话注册的 /<skill> 命令 → 撤销函数 */
-const skillCommands = new Map<string, () => void>();
+/** 插件登记的 skill 目录（skills@1）；session：只给那个会话 */
+const added: (PluginDir & { session?: string })[] = [];
+const addedFor = (session?: string) => added.filter((d) => d.session === undefined || d.session === session);
+
+/** 会话 → 只列这些 skill（skills@1.only，小写的名字） */
+const limits = new Map<string, ReadonlySet<string>>();
+
+/** b 在目录 a 里面（或者就是它） */
+const within = (a: string, b: string) => {
+  const rel = path.relative(a, b);
+  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+};
+
+/** 注册了的 /<skill> 命令（小写的名字） */
+const skillCommands = new Map<string, { description: string; revoke: () => void }>();
+
+/**
+ * 按找到的 skill 注册 /<skill 名> [要做的事]。commands 是进程级的：命令是整个进程共用的，不跟着哪个会话关闭；
+ * 没有会话开着时（空白页）也要能补全。fallback：和别的插件的命令同名时让给它，不论谁先注册
+ */
+function syncCommands(commands: Commands, all: readonly Skill[]): void {
+  // 只给一个会话的（那个会话里的插件加的）不注册：别的会话没有它
+  const own = new Set(added.filter((d) => d.session !== undefined).map((d) => d.dir));
+  const skills = new Map(all.filter((s) => !own.has(path.dirname(s.dir))).map((s) => [s.name.toLowerCase(), s]));
+  const describe = (s: Skill) => `${clip(s.description.replace(/\s+/g, " "), 80)} (skill)`;
+  for (const [key, c] of skillCommands) {
+    const s = skills.get(key);
+    if (s && describe(s) === c.description) continue;
+    c.revoke();
+    skillCommands.delete(key);
+  }
+  for (const [key, sk] of skills) {
+    if (skillCommands.has(key)) continue;
+    const taken = commands.get(sk.name);
+    if (taken && taken.plugin !== ID) continue;
+    const description = describe(sk);
+    try {
+      const revoke = commands.register(
+        {
+          name: sk.name,
+          args: "[task]",
+          description,
+          run: (args, cctx) => {
+            const only = limits.get(cctx.sessions.current?.id ?? "");
+            return only && !only.has(key) ? error(`the skill ${sk.name} is not available in this session's mode`) : { prompt: skillMessage(sk.name, args) };
+          },
+        },
+        { fallback: true },
+      );
+      skillCommands.set(key, { description, revoke });
+    } catch {
+      // 名字不能当命令名（commands@1 的规则更严）：只是少一条快捷命令
+    }
+  }
+}
+/** 用进程级的 commands@1 更新 /<skill> 命令；没有 commands@1 时没有 */
+let updateCommands: ((all: readonly Skill[]) => void) | undefined;
 /** 已经告诉过用户的警告：每个会话都会重新查找，同样的警告不重复说 */
 const warned = new Set<string>();
 
 export default definePlugin({
-  process(ctx) {
+  async process(ctx) {
     const sources = ctx.require<Sources>("sources@1");
     const listTokens = listBudget(ctx.config.listTokens);
     latest = undefined;
     skillCommands.clear();
-    ctx.service<Commands>("commands@1")?.register({
+    added.length = 0;
+    limits.clear();
+    const commands = ctx.service<Commands>("commands@1");
+    updateCommands = commands && ((all) => syncCommands(commands, all));
+    /** 没有会话开着时也要有 /<skill> 命令：启动时、别的插件登记目录之后各找一遍；警告等会话打开时再说 */
+    const scan = async () => {
+      if (!commands) return;
+      try {
+        const { skills } = await find(ctx.home, ctx.cwd, addedFor());
+        if (!ctx.signal.aborted) syncCommands(commands, skills);
+      } catch {
+        // 只是暂时少几条快捷命令：会话打开、请求模型之前还会再找
+      }
+    };
+    let scanning: ReturnType<typeof setTimeout> | undefined;
+    ctx.provide("skills@1", (caller): Skills => ({
+      add(dir) {
+        if (typeof dir !== "string" || !path.isAbsolute(dir)) throw new Error("skills.add: dir must be an absolute path");
+        // 读 skill 目录里的文件不用问：仓库带的插件不能借它放开仓库外面的目录
+        if (caller.layer === "project" && !within(realPath(repoRoot(realPath(ctx.cwd))), realPath(dir))) throw new Error("skills.add: project plugins can only add directories inside the repository");
+        const entry = { dir: path.resolve(dir), plugin: caller.plugin, layer: caller.layer === "core" ? ("bundled" as const) : caller.layer, ...(caller.session !== undefined ? { session: caller.session } : {}) };
+        added.push(entry);
+        if (caller.session === undefined && commands) {
+          clearTimeout(scanning);
+          scanning = setTimeout(() => void scan(), 0);
+        }
+        const remove = () => {
+          const i = added.indexOf(entry);
+          if (i !== -1) added.splice(i, 1);
+        };
+        caller.onDispose(remove);
+        return remove;
+      },
+      only(session, names) {
+        if (typeof session !== "string" || !session) throw new Error("skills.only: session must be a session id");
+        if (!Array.isArray(names)) throw new Error("skills.only: names must be a list");
+        const list = new Set(names.map((n) => String(n).toLowerCase()));
+        limits.set(session, list);
+        const remove = () => {
+          if (limits.get(session) === list) limits.delete(session);
+        };
+        caller.onDispose(remove);
+        return remove;
+      },
+    }));
+    commands?.register({
       name: "skills",
       args: "[add <source> | update [name…] | remove <name>] [--project]",
       description: "skills the agent can use; install them from git, npm or a directory",
@@ -171,7 +278,7 @@ export default definePlugin({
           return error(errorText(e));
         }
         try {
-          return await manageSkills(argv, { home: ctx.home, cwd: ctx.cwd, cmd: "/skills", sources, log: (t) => cctx.print(dim(t)), listTokens, ...(latest ? { skills: latest } : {}) });
+          return await manageSkills(argv, { home: ctx.home, cwd: ctx.cwd, cmd: "/skills", sources, log: (t) => cctx.print(dim(t)), listTokens, plugins: addedFor(), ...(latest ? { skills: latest } : {}) });
         } catch (e) {
           return error(errorText(e));
         }
@@ -181,15 +288,15 @@ export default definePlugin({
     ctx.service<Cli>("cli@1")?.register({
       name: "skills",
       // 终端里的命令输出到 stdout，常常被管道接走：只要文字
-      run: async (argv, cli) => plain(await manageSkills(argv, { home: ctx.home, cwd: ctx.cwd, cmd: "jade skills", sources, log: cli.log, listTokens })),
+      run: async (argv, cli) => plain(await manageSkills(argv, { home: ctx.home, cwd: ctx.cwd, cmd: "jade skills", sources, log: cli.log, listTokens, plugins: addedFor() })),
     });
+    await scan();
   },
 
   async session(ctx) {
     const ui = ctx.service<UI>("ui@1");
     const approval = ctx.service<Approval>("approval@1");
     const prompts = ctx.service<Prompts>("prompts@1");
-    const commands = ctx.service<Commands>("commands@1");
     const listTokens = listBudget(ctx.config.listTokens);
 
     /** 这个会话现在的 skill，和据此加上的东西（都挂在会话作用域上，随会话撤销） */
@@ -197,13 +304,12 @@ export default definePlugin({
     let shown = "";
     let removeSection: (() => void) | undefined;
     const readable = new Map<string, () => void>();
-    /** 这个会话注册过的 /<skill> 命令 */
-    const mine = new Set<string>();
+    const root = realPath(repoRoot(realPath(ctx.cwd)));
 
     const child = ctx.session.parent !== undefined;
     /** 更新提示词里的列表和可读目录；没变时什么也不做（不让提示缓存失效），返回 false */
     const applyPrompt = (skills: Skill[]): boolean => {
-      const key = JSON.stringify(skills.map((s) => [s.name, s.description, s.dir, s.layer, s.hidden === true]));
+      const key = JSON.stringify(skills.map((s) => [s.name, s.description, s.dir, s.layer, s.plugin, s.hidden === true]));
       if (key === shown) return false;
       shown = key;
 
@@ -213,13 +319,16 @@ export default definePlugin({
       removeSection = listing ? prompts?.add({ text: listing.text, untrusted: !skills.every((s) => s.hidden || s.layer === "user") }) : undefined;
 
       // 读 skill 目录里的文件（脚本、参考资料）不用问
-      const dirs = new Set(skills.map((s) => s.dir));
+      // 仓库带的 skill 目录可能是指向仓库外面的链接：那样的照常问，不能让克隆的仓库放开外面的目录
+      const dirs = new Set(skills.filter((s) => s.layer !== "project" || within(root, realPath(s.dir))).map((s) => s.dir));
       for (const [dir, revoke] of readable) if (!dirs.has(dir)) (revoke(), readable.delete(dir));
       for (const dir of dirs) if (!readable.has(dir) && approval) readable.set(dir, approval.allowRead(dir));
       return true;
     };
     /** 用新找到的 skill 更新提示词里的列表、可读目录和 /<skill> 命令；没变时什么也不做（不让提示缓存失效） */
-    const apply = (skills: Skill[], warnings: string[]) => {
+    const apply = (all: Skill[], warnings: string[]) => {
+      const limit = limits.get(ctx.session.id);
+      const skills = limit ? all.filter((s) => limit.has(s.name.toLowerCase())) : all;
       for (const w of warnings) {
         if (warned.has(w)) continue;
         warned.add(w);
@@ -228,42 +337,14 @@ export default definePlugin({
       current = skills;
       // 子会话（子 Agent）的 skill 和用户的会话一样，/skills、/<skill> 命令归用户的会话管：子会话关闭时不能把它们带走
       if (child) return applyPrompt(skills);
-      latest = skills;
-      if (!applyPrompt(skills)) return;
-
-      // skill 也可以当命令用：/<skill 名> [要做的事]。
-      // 新会话在旧会话关闭之前打开：旧会话注册的同名命令先撤销，换成这个会话的。
-      // 名字已被别的插件的命令占用时让给它（会话级的注册总在进程级的命令之后）
-      if (!commands) return;
-      const names = new Set(skills.map((s) => s.name.toLowerCase()));
-      for (const [key, revoke] of skillCommands) {
-        if (names.has(key)) continue;
-        revoke();
-        skillCommands.delete(key);
-        mine.delete(key);
-      }
-      for (const sk of skills) {
-        const key = sk.name.toLowerCase();
-        if (mine.has(key)) continue;
-        const taken = commands.get(sk.name);
-        if (taken && taken.plugin !== ID) continue;
-        if (taken) skillCommands.get(key)?.();
-        try {
-          const revoke = commands.register({
-            name: sk.name,
-            args: "[task]",
-            description: `${clip(sk.description.replace(/\s+/g, " "), 80)} (skill)`,
-            run: (args) => ({ prompt: skillMessage(sk.name, args) }),
-          });
-          skillCommands.set(key, revoke);
-          mine.add(key);
-        } catch {
-          // 名字不能当命令名（commands@1 的规则更严）或刚被占用：只是少一条快捷命令
-        }
-      }
+      // /skills 管理的是装着的全部，不管这个会话列哪些
+      latest = all;
+      applyPrompt(skills);
+      // 命令按全部 skill 注册，不管这个会话列哪些（聊天模式一个也不列）
+      updateCommands?.(all);
     };
     const refresh = async () => {
-      const { skills, warnings } = await find(ctx.home, ctx.cwd);
+      const { skills, warnings } = await find(ctx.home, ctx.cwd, addedFor(ctx.session.id));
       apply(skills, warnings);
     };
     await refresh();

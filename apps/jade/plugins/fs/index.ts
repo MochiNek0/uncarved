@@ -3,6 +3,7 @@
 
 import { definePlugin } from "@uncarved/jade-api";
 import type { Pdf } from "./types.ts";
+import type { Office } from "../office/types.ts";
 import type { Models } from "../models/types.ts";
 import type { Renderers } from "../renderers/types.ts";
 import { fsTools, SeenFiles } from "./fs.ts";
@@ -39,6 +40,6 @@ export default definePlugin({
     // 子 Agent 是核心开的子会话，本插件在里面另有一份（读过的文件各算各的），不用再经 tools@1 另登记
     const pdf = readsPdf(ctx.service<Models>("models@1"), ctx.session.model, ctx.session.id);
     const video = readsVideo(ctx.service<Models>("models@1"), ctx.session.model, ctx.session.id);
-    for (const tool of fsTools(ctx.cwd, { responses, seen, pdf, video })) ctx.kernel.tool(tool);
+    for (const tool of fsTools(ctx.cwd, { responses, seen, pdf, video, office: () => ctx.service<Office>("office@1") })) ctx.kernel.tool(tool);
   },
 });

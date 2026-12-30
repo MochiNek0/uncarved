@@ -7,7 +7,7 @@
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { format } from "node:util";
-import type { LogEvent, RuntimeNotice } from "uncarved";
+import type { LogEvent, RuntimeNotice, UserInput } from "uncarved";
 import { errorText, type Frontend, type HistoryOptions, type Jade, type OpenOptions, type Session, type SessionManager, type StartedSession, type Text } from "@uncarved/jade-api";
 import { Rpc, RpcFailure } from "@uncarved/jade-api/rpc";
 import type { Commands, ImageInput, Input } from "../commands/types.ts";
@@ -16,7 +16,7 @@ import type { Keys } from "../keys/types.ts";
 import type { Models } from "../models/types.ts";
 import type { CardBlock, FileChange, Renderers } from "../renderers/types.ts";
 import type { SessionIndex } from "../sessions/types.ts";
-import { sweepUploads, uploadsOf } from "./uploads.ts";
+import { sweepUploads, uploadLogs, uploadsOf } from "./uploads.ts";
 import type { Undo } from "../undo/types.ts";
 import type { Withdraw } from "../withdraw/types.ts";
 import { clean, fitCard, hasText, type Item, Items, type ItemsOptions, itemsOf, MAX_DETAILS, type Replayed, replayOf, warmThumbs, withOriginals, withThumbs } from "./items.ts";
@@ -26,7 +26,7 @@ import { digest, isMethod, type Method, type Notification } from "./protocol.ts"
 import type { DesktopUI } from "./ui.ts";
 
 /** 3：协议冻住，模型/模式/用量/更新/方块图/轨迹/diff 审阅全部迁入插件（走 plugin/call 与 plugin/event） */
-export const PROTOCOL = 3;
+export const PROTOCOL = 4;
 
 /** 错误码（desktop.md 第 8 节） */
 export const NOT_FOUND = -32601;
@@ -682,6 +682,77 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     return tab;
   };
 
+  /**
+   * ui@1.startSession：插件在后台开一个会话，或者接着用 resume 那个（到点的定时任务）。没有页面开它，用 session/started 告诉 jade --web 有这个会话：
+   * 它据此知道 jade 在忙、审批在等人，用户点开时接上（webui/hub.ts）。没人看的会话跑完由它关掉
+   */
+  let starting: Promise<unknown> = Promise.resolve();
+  /** 页面正在恢复的会话（session/open）：后台要接着用同一个时等它开好，不然撞上"已经开着" */
+  const resuming = new Map<string, Promise<unknown>>();
+  /**
+   * 日志已经不在了（删掉、过期清理了）。读不了的不算：history 读不了时也给空的，分不出来，所以看日志的列表。
+   * 存储列不出来时当成还在：宁可下次再试，也不把任务换到别的会话
+   */
+  const gone = async (id: string) => {
+    const logs = await services.jade?.logs?.().catch(() => undefined);
+    return logs !== undefined && !logs.some((l) => l.session.toLowerCase() === id.toLowerCase());
+  };
+  const HELD_TASK = "its session has to be opened first: plugins changed and need your approval";
+  const startInBackground = async (input: UserInput, onEnd: () => void, resume?: string): Promise<string> => {
+    // 一个一个地开：攒通知（ui.hold）一次只管一个
+    const opening = starting.then(async () => {
+      if (resume !== undefined) await resuming.get(resume);
+      const open = resume !== undefined ? tabs.get(resume) : undefined;
+      if (open) {
+        // 停着等用户答复插件的变化：现在发会被拒绝
+        if (open.s.state.held) throw new Error(HELD_TASK);
+        return { tab: open, was: "open" as const };
+      }
+      const release = ui.hold((id) => tabs.has(id));
+      try {
+        let o: OpenOptions = resume !== undefined ? { resume } : {};
+        const t = await openTab(o).catch(async (e: unknown) => {
+          if (resume === undefined || !(await gone(resume))) throw e;
+          return openTab((o = {}));
+        });
+        if (t.s.state.held) {
+          await closeTab(t);
+          // 外壳没听说过这个会话：攒着的（连同关闭时发的）不放出去，不然它会当成一个新会话
+          ui.forget(t.s.id);
+          throw new Error(HELD_TASK);
+        }
+        notify("session/started", await describe(t.s, o));
+        return { tab: t, was: o.resume !== undefined ? ("closed" as const) : ("new" as const) };
+      } finally {
+        release();
+      }
+    });
+    starting = opening.catch(() => {});
+    const { tab, was } = await opening;
+    const deliver = async () => {
+      await tab.s.send(input);
+      await tab.s.idle();
+    };
+    let work: Promise<void>;
+    // 正在跑：内核排在这一轮之后。空闲着的和新开的一样占住输入：马上就算在忙，hub 不会在请求模型之前把它当空闲的关掉
+    if (was === "open" && tab.input.running) work = tab.input.guard(deliver);
+    else {
+      tab.busy = "Working";
+      phase(tab);
+      work = tab.input.occupy(async () => {
+        // 上次没做完的先做完，和用户自己恢复它一样
+        if (was === "closed") await tab.input.guard(() => tab.s.recover());
+        await tab.input.guard(deliver);
+      });
+    }
+    void work
+      .catch(() => {})
+      .then(onEnd)
+      // 叫它的插件已经关了（jade 正在退出）
+      .catch(() => {});
+    return tab.s.id;
+  };
+
   /** plugin/subscribe 订的事件："插件\0服务" → 取消订阅 */
   const pluginSubs = new Map<string, { off?: () => void; cancelled?: boolean; ready?: Promise<void> }>();
 
@@ -692,6 +763,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         initialized = true;
         // features：外壳认识的可选请求（现在只有 ui/ask）。旧外壳不发，jade 照旧只用 ui/select、ui/input
         ui.attach(rpc, Array.isArray(p.features) ? p.features.filter((f): f is string => typeof f === "string") : []);
+        ui.starter = startInBackground;
         const branch = gitBranch(cwd);
         const callablePlugins = new Set(
           (services.jade?.plugins() ?? [])
@@ -745,9 +817,10 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         const ids = p.sessions;
         if (!Array.isArray(ids) || !ids.every((x) => typeof x === "string" && x)) throw new RpcFailure(BAD_PARAMS, '"sessions" must be a list of session ids');
         // 传上来的文件跟着对话删（uploads.ts）；看不了、删不掉只是多留着，不影响删对话
-        const uploads = await uploadsOf(home, ids as string[]).catch(() => undefined);
+        const logs = uploadLogs(services.jade);
+        const uploads = logs && (await uploadsOf(logs, ids as string[]).catch(() => undefined));
         const deleted = new Set((await opts.sessions.delete(ids as string[])).map((x) => x.toLowerCase()));
-        if (uploads && deleted.size) void sweepUploads(home, uploads).catch((e: unknown) => process.stderr.write(`jade: cleaning up uploaded files failed: ${e instanceof Error ? e.message : String(e)}\n`));
+        if (logs && uploads && deleted.size) void sweepUploads(home, logs, uploads).catch((e: unknown) => process.stderr.write(`jade: cleaning up uploaded files failed: ${e instanceof Error ? e.message : String(e)}\n`));
         // 返回调用方给的写法；删不掉的（还开着）单列
         return { deleted: (ids as string[]).filter((x) => deleted.has(x.toLowerCase())), kept: (ids as string[]).filter((x) => !deleted.has(x.toLowerCase())) };
       }
@@ -773,7 +846,17 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
           o.fork = { session: str(f, "session"), before: f.before };
         }
         if (o.resume !== undefined && o.fork) throw new RpcFailure(BAD_PARAMS, `"resume" and "fork" cannot be used together`);
-        const tab = await openTab(o);
+        // 插件正在后台恢复它（startInBackground）：等它开好，接上
+        for (let last: unknown; last !== starting; ) await (last = starting);
+        const already = o.resume !== undefined ? tabs.get(o.resume) : undefined;
+        if (already) return describe(already.s, o);
+        const opening = openTab(o);
+        if (o.resume !== undefined) {
+          const id = o.resume;
+          const settled = opening.then(() => {}, () => {}).then(() => void (resuming.get(id) === settled && resuming.delete(id)));
+          resuming.set(id, settled);
+        }
+        const tab = await opening;
         const result = await describe(tab.s, o);
         // 回复之后再继续没做完的工作：外壳先知道有这个会话，才认得它的通知
         if (o.resume !== undefined || o.fork) setTimeout(() => void resumeWork(tab), 0);
@@ -1019,6 +1102,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     // stdin 关了：发来的请求先做完、回复出去（被中断时不等）
     while (!interrupted && pending.size > 0) await Promise.allSettled([...pending]);
     rpc.close(new Error("the desktop app closed the connection"));
+    ui.starter = undefined;
     ui.detach();
     try {
       offIndex?.();

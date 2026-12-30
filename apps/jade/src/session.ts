@@ -158,9 +158,12 @@ export type HostStore = LogStore & {
 
 async function readLog(store: HostStore, session: string, options?: HistoryOptions): Promise<LogEvent[]> {
   const out: LogEvent[] = [];
-  for await (const e of store.read(session, undefined, options)) out.push(e);
+  for await (const e of store.read(session, undefined, options)) if (wanted(e, options)) out.push(e);
   return out;
 }
+
+/** 换掉的存储（store@1）可以不认 types：核心再筛一遍 */
+const wanted = (e: LogEvent, options?: HistoryOptions) => !options?.types || options.types.includes(e.type);
 
 type Job = { run: () => Promise<void>; resolve: () => void; reject: (e: unknown) => void };
 
@@ -676,11 +679,12 @@ export class Sessions implements SessionManager {
       if (from === undefined && to === Infinity) return await readLog(store, session, options);
       const out: LogEvent[] = [];
       for await (const e of store.read(session, from, options)) {
-        if (e.seq <= to) out.push(e);
+        if (e.seq <= to && wanted(e, options)) out.push(e);
         if (e.seq >= to) break;
       }
       return out;
-    } catch {
+    } catch (e) {
+      if (options?.strict) throw e;
       return [];
     }
   }

@@ -1,0 +1,11 @@
+{
+  "id": "me/word-count",
+  "version": "0.1.0",
+  "api": "^2",
+  "entry": "./index.ts",
+  "requires": ["commands@1"],
+  "optional": ["renderers@1"],
+  "config": {
+    "maxBytes": { "default": 1000000, "description": "larger files are not read" }
+  }
+}

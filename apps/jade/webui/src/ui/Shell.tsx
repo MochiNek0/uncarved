@@ -23,6 +23,7 @@ import { Setup } from "./Setup.tsx";
 import { createWebContext, SlotIcon, SlotMount } from "./Slots.tsx";
 import { resolveText, slots } from "../slots.ts";
 import { locale } from "../i18n.ts";
+import { hostText } from "../host-text.ts";
 import { Jobs } from "./Toolbar.tsx";
 import { keepInView, Menu } from "./Menu.tsx";
 import { Txt } from "./Txt.tsx";
@@ -1556,7 +1557,7 @@ function Toasts(props: { app: App; updates?: Updates | undefined }) {
       <For each={props.app.state.toasts.slice(-3)}>
         {(t) => (
           <div class={`toast ${t.level}`} role={t.level === "error" ? "alert" : "status"} onClick={() => props.app.dismiss(t.key)}>
-            <Txt t={t.message} />
+            <Txt t={hostText(t.message)} />
             <Show when={t.link && (t.link.run || props.updates) ? t.link : undefined}>
               {(l) => (
                 <button

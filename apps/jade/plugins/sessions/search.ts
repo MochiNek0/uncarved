@@ -1,8 +1,8 @@
 // 在会话的内容里找（sessions@1.search）：用户写的字和模型的回复，不找工具的输入输出。
-// 直接读会话日志，不另存索引：一百多 MB 的日志只有几 MB 是对话。取出来的对话按文件的修改时间和大小记着，
+// 经核心的 jade@1 读会话日志（只要对话的那两类事件，不认日志存在哪、什么格式），不另存索引：一百多 MB 的日志只有几 MB 是对话。取出来的对话按日志的版本号记着，
 // 接着打字时不重读；一阵子不找了就放掉。
 
-import { open, type FileHandle } from "node:fs/promises";
+import type { LogEvent } from "uncarved";
 import type { SessionHit, SessionSummary } from "./types.ts";
 
 interface Said {
@@ -18,41 +18,21 @@ const KEEP_MS = 5 * 60_000;
 /** 摘录：找到的地方前面、一共留多少字 */
 const BEFORE = 40;
 const SNIPPET = 160;
-/** 事件的类型写在每行的开头，不用解析整行（带截图的行有几 MB） */
-const HEAD_BYTES = 300;
+/** 要读的事件 */
+export const SAID_TYPES = ["input.received", "model.responded"] as const;
 
-/** 日志里的一行是对话时取出文字 */
-function saidIn(line: Buffer): Said | undefined {
-  const head = line.toString("latin1", 0, HEAD_BYTES);
-  const user = head.includes('"type":"input.received"');
-  if (!user && !head.includes('"type":"model.responded"')) return undefined;
-  let e: { type?: unknown; data?: { content?: unknown } };
-  try {
-    e = JSON.parse(line.toString("utf8"));
-  } catch {
-    return undefined; // 写到一半的行
-  }
-  if (e.type !== (user ? "input.received" : "model.responded") || !Array.isArray(e.data?.content)) return undefined;
-  const text = (e.data.content as { kind?: unknown; text?: unknown; origin?: { by?: unknown } }[])
+/** 对话里的一句：用户的消息、模型的回复。别的事件、没有文字的 undefined */
+function saidIn(e: LogEvent): Said | undefined {
+  const user = e.type === "input.received";
+  const content = (e.data as { content?: unknown } | null)?.content;
+  if ((!user && e.type !== "model.responded") || !Array.isArray(content)) return undefined;
+  const text = (content as { kind?: unknown; text?: unknown; origin?: { by?: unknown } }[])
     // 插件附上的内容（引用的文件等）不是用户写的
     .flatMap((b) => (b?.kind === "text" && typeof b.text === "string" && (!user || b.origin?.by === "user") ? [b.text] : []))
     .join("\n")
     .replace(/\s+/g, " ")
     .trim();
   return text ? { by: user ? "user" : "model", text, low: text.toLowerCase() } : undefined;
-}
-
-async function read(file: FileHandle): Promise<Said[]> {
-  const buf = await file.readFile();
-  const out: Said[] = [];
-  for (let at = 0; at < buf.length; ) {
-    const nl = buf.indexOf(10, at);
-    const end = nl < 0 ? buf.length : nl;
-    const s = saidIn(buf.subarray(at, end));
-    if (s) out.push(s);
-    at = end + 1;
-  }
-  return out;
 }
 
 /** 要找的几个词：按空白分开，不分大小写 */
@@ -84,34 +64,36 @@ export function match(terms: readonly string[], title: string, said: readonly Sa
   return best ? { by: best.s.by, snippet: snippetOf(best.s, best.at) } : {};
 }
 
-export function sessionSearch(logOf: (id: string) => string) {
-  const cache = new Map<string, { key: string; said: Said[] }>();
+/** 日志从哪来：核心的 jade@1（logs、history） */
+export interface SearchSource {
+  /** 全部会话（小写的 id）和日志的版本号；列不出来时 undefined：每次都重读 */
+  versions(): Promise<ReadonlyMap<string, string> | undefined>;
+  /** 一个会话里用户的消息、模型的回复；读不了时是空的 */
+  read(id: string): Promise<readonly LogEvent[]>;
+}
+
+export function sessionSearch(source: SearchSource) {
+  const cache = new Map<string, { version: string; said: Said[] }>();
   /** 正在读的：第一次找要读很久，这时接着打字又找一次，等同一次读，不重复读 */
-  const reading = new Map<string, Promise<Said[] | undefined>>();
+  const reading = new Map<string, Promise<Said[]>>();
   let idle: ReturnType<typeof setTimeout> | undefined;
-  /** 日志读不到（删掉了）时 undefined */
-  const saidOf = (id: string): Promise<Said[] | undefined> => {
-    let mine = reading.get(id);
-    if (!mine) reading.set(id, (mine = load(id).finally(() => reading.delete(id))));
-    return mine;
-  };
-  const load = async (id: string): Promise<Said[] | undefined> => {
-    let file: FileHandle | undefined;
-    try {
-      file = await open(logOf(id), "r");
-      const st = await file.stat();
-      const key = `${st.mtimeMs}:${st.size}`;
-      const had = cache.get(id);
-      if (had?.key === key) return had.said;
-      const said = await read(file);
-      cache.set(id, { key, said });
-      return said;
-    } catch {
+  /** 日志不在了（删掉了）时 undefined */
+  const saidOf = (id: string, versions: ReadonlyMap<string, string> | undefined): Promise<Said[]> | undefined => {
+    const version = versions?.get(id.toLowerCase());
+    if (versions && version === undefined) {
       cache.delete(id);
       return undefined;
-    } finally {
-      await file?.close().catch(() => {});
     }
+    let mine = reading.get(id);
+    if (!mine) reading.set(id, (mine = load(id, version).finally(() => reading.delete(id))));
+    return mine;
+  };
+  const load = async (id: string, version: string | undefined): Promise<Said[]> => {
+    const had = cache.get(id);
+    if (had && had.version === version) return had.said;
+    const said = (await source.read(id)).flatMap((e) => saidIn(e) ?? []);
+    if (version !== undefined) cache.set(id, { version, said });
+    return said;
   };
   const clear = () => {
     clearTimeout(idle);
@@ -122,10 +104,11 @@ export function sessionSearch(logOf: (id: string) => string) {
     async search(query: string, sessions: readonly SessionSummary[], limit: number): Promise<SessionHit[]> {
       const terms = termsOf(query);
       if (!terms.length) return [];
+      const versions = await source.versions();
       const hits: SessionHit[] = [];
       for (let i = 0; i < sessions.length && hits.length < limit; i += AT_ONCE) {
         const part = sessions.slice(i, i + AT_ONCE);
-        const said = await Promise.all(part.map((s) => saidOf(s.id)));
+        const said = await Promise.all(part.map((s) => saidOf(s.id, versions)));
         for (const [n, s] of part.entries()) {
           const found = said[n] && match(terms, s.title, said[n]);
           if (found) hits.push({ ...s, ...found });

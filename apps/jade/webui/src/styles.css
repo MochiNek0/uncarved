@@ -881,13 +881,15 @@ header.title .back {
   padding-left: 12px;
   border-left: 2px solid var(--border);
 }
-/* 正在想：只露最后几行，上沿淡出（assistant-ui 的 Reasoning） */
+/* 正在想：只露最后几行，上面还有内容时上沿淡出（assistant-ui 的 Reasoning） */
 .thinking-body.live-body {
   max-height: 120px;
   /* 想的过程中也能往上滚看之前的：内容变多时由 Conversation.tsx 决定要不要跟到底 */
   overflow-y: auto;
   overflow-x: hidden;
   overflow-anchor: none;
+}
+.thinking-body.live-body.more-above {
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 28px);
   mask-image: linear-gradient(to bottom, transparent 0, #000 28px);
 }
@@ -1553,6 +1555,12 @@ header.title .back {
   opacity: 1;
 }
 /* 放大了：占对话区的一大半，写长的要求时看得全 */
+/* 平时三行，跟着内容长高：插件预填的一段话（定时任务的预设）看得全再发 */
+.input-box:not(.big) textarea {
+  field-sizing: content;
+  min-height: 3lh;
+  max-height: 40vh;
+}
 .input-box.big textarea {
   height: 45vh;
 }
@@ -3202,6 +3210,10 @@ body.resizing .review {
     opacity: 0;
   }
 }
+/* 插件画的预览（panel 插槽的 files）自己滚动 */
+.preview-slot {
+  height: 100%;
+}
 .preview > p {
   margin: 8px 16px;
   font-size: var(--text-sm);
@@ -4271,6 +4283,48 @@ dl.meta dd {
   flex: none;
   font-size: var(--text-xs);
 }
+.sched-meta button.link {
+  display: inline;
+  padding: 0;
+  font-size: inherit;
+}
+.sched-presets {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+}
+.sched-preset {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 4px;
+  height: auto;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: left;
+  white-space: normal;
+  cursor: pointer;
+}
+.sched-preset:hover,
+.sched-preset:focus-visible {
+  background: var(--bg-hover);
+}
+.sched-preset-text {
+  flex: 1;
+  color: var(--fg-dim);
+  line-height: 1.5;
+}
+.sched-preset .sched-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
 .sched-editor textarea {
   padding: 8px 12px;
   border: 1px solid var(--border);
@@ -4400,14 +4454,15 @@ dl.meta dd {
     top: 7px;
     right: 6px;
   }
-  /* 左边一组图标（附件、权限模式、朗读），右边模型和发送；下拉的箭头不画，留出空来 */
+  /* 左边一组图标（附件、模式、权限、朗读），右边模型和发送；下拉的箭头不画，留出空来 */
   .input-actions {
     gap: 0;
   }
   /* 一样大：图标 15（同电脑上），能点的范围 30×36；发送、停止是 28 的圆 */
   .input-actions .icon-button,
   .input-actions .mode-menu .menu-button,
-  .input-actions .composer-action-slot:not(.model-picker, .mode-menu, :has(.menu)) button {
+  .input-actions .role-menu .menu-button,
+  .input-actions .composer-action-slot:not(.model-picker, .mode-menu, .role-menu, :has(.menu)) button {
     width: 30px;
     height: 36px;
     min-width: 30px;
@@ -4416,7 +4471,8 @@ dl.meta dd {
   }
   .input-actions .icon-button > svg,
   .input-actions .mode-menu .menu-button > svg,
-  .input-actions .composer-action-slot:not(.model-picker, .mode-menu, :has(.menu)) button > svg {
+  .input-actions .role-menu .menu-button > svg,
+  .input-actions .composer-action-slot:not(.model-picker, .mode-menu, .role-menu, :has(.menu)) button > svg {
     width: 15px;
     height: 15px;
   }
@@ -4434,12 +4490,16 @@ dl.meta dd {
     margin-left: -1px;
   }
   .input-actions > .icon-button:first-child,
+  .input-actions .role-menu,
   .input-actions .mode-menu {
     order: -2;
   }
   .input-actions .voice-read {
     order: -1;
   }
+  .input-actions .role-menu .label,
+  .input-actions .role-menu .label ~ svg,
+  .input-actions .role-menu .label ~ .icon,
   .input-actions .mode-menu .label,
   .input-actions .mode-menu .label ~ svg,
   .input-actions .mode-menu .label ~ .icon,

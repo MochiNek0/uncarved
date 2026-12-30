@@ -605,6 +605,15 @@ export class Hub {
       }
       case "copy":
         return this.#sendAll(this.#last && this.#clients.has(this.#last) ? [this.#last] : this.#clients, line);
+      // 插件在后台开的会话：没有页面看着，当作开着的记下来，忙不忙、要不要人回答照常算；页面不用知道，点开时 session/open 接上
+      case "session/started": {
+        const { title, ...result } = p;
+        const st = this.#state(String(p.session));
+        st.open = true;
+        st.result = result;
+        if (typeof title === "string") st.title = title;
+        return this.#settle();
+      }
       case "session/replaced":
         return this.#replaced(String(p.session), isRecord(p.next) ? p.next : {}, line);
     }

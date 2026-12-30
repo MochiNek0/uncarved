@@ -48,10 +48,12 @@ export declare class JsonlLogStore implements LogStore {
     release(sessionId: string): Promise<void>;
     /**
      * 分块读取，内存占用与日志长度无关。
-     * options.media 为 false：单独存放的内容（图片、PDF）不读，那里的 data 是空字符串；没有单独存放的（小的）照样有
+     * options.media 为 false：单独存放的内容（图片、PDF）不读，那里的 data 是空字符串；没有单独存放的（小的）照样有。
+     * options.types：只要这些类型的事件，别的行不解析（坏了也不报）
      */
     read(sessionId: string, fromSeq?: number, options?: {
         media?: boolean;
+        types?: readonly string[];
     }): AsyncIterable<LogEvent>;
     /**
      * 全部会话的日志：ID（小写，同文件名）和一个版本号，日志变了版本号就变（大小和修改时间）。

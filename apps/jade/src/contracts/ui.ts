@@ -23,7 +23,7 @@ const optional = (ui: UI, name: keyof UI) => assert.ok(ui[name] === undefined ||
 export default async function checkUI(ui: UI): Promise<void> {
   assert.equal(typeof ui.interactive, "boolean", "ui.interactive is a boolean");
   for (const m of ["notify", "select", "input"] as const) assert.equal(typeof ui[m], "function", `ui.${m} is a function`);
-  for (const m of ["notice", "ask", "copy", "suspend", "session", "job", "conceal"] as const) optional(ui, m);
+  for (const m of ["notice", "ask", "copy", "suspend", "session", "job", "conceal", "startSession"] as const) optional(ui, m);
 
   for (const level of [undefined, "info", "warning", "error"] as const) assert.equal(ui.notify("contract check", level), undefined, "ui.notify returns nothing");
 

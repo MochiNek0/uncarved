@@ -57,9 +57,15 @@ try {
 
   // Node 下发布产物必须带上 webui 页面、插件浏览器模块、@uncarved/jade/plugins/*/types 与契约检查
   await access(path.join(repo, "apps", "jade", "plugins-dist", "webui", "ui", "web.html"));
-  for (const p of ["activity", "cost", "models", "modes", "schedule", "settings", "trace", "undo", "update", "voice"]) {
+  for (const p of ["activity", "cost", "documents", "models", "modes", "roles", "schedule", "settings", "trace", "undo", "update", "voice"]) {
     await access(path.join(repo, "apps", "jade", "plugins-dist", p, "client.js"));
   }
+  // 写 Office 文件的 skill：模型的脚本在 Node 下导入它的入口，库都打包在里面
+  const office = await import(pathToFileURL(path.join(repo, "apps", "jade", "plugins-dist", "documents", "skills", "office-files", "office.mjs")).href);
+  const book = await office.newBook();
+  book.sheet(0).cell("A1").value("x");
+  await office.saveBook(book, path.join(tmp, "a.xlsx"));
+  assert.equal((await office.openBook(path.join(tmp, "a.xlsx"))).sheet(0).cell("A1").value(), "x");
   await access(path.join(repo, "apps", "jade", "plugins-dist", "models", "types.d.ts"));
   await import(pathToFileURL(path.join(repo, "apps", "jade", "plugins-dist", "models", "types.js")).href);
   await access(path.join(repo, "apps", "jade", "dist", "contracts", "ui.d.ts"));

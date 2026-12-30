@@ -6,6 +6,7 @@ import type { WebMessageInfo } from "@uncarved/jade-api/web";
 import { createContext, createEffect, createMemo, createSignal, For, Index, type JSX, Match, on, onCleanup, onMount, Show, Switch, useContext } from "solid-js";
 import type { App } from "../app.ts";
 import { intlLocale, locale, messages } from "../i18n.ts";
+import { hostText } from "../host-text.ts";
 import { runTime } from "../format.ts";
 import { mathVersion, newStreamed, onCodeAction, renderMarkdown, streamMarkdown } from "../markdown.ts";
 import { fileExists, linkPath, type PanelHost } from "../panel.ts";
@@ -512,9 +513,12 @@ function Thinking(props: { item: Of<"thinking"> }) {
   let body: HTMLDivElement | undefined;
   // 想的时候往下贴：自己滚上去了就不再跟着，回到底部再跟
   let stick = true;
+  // 上面有滚掉的内容才淡出上沿：只有一两行时不能盖住文字
+  const fade = (el: HTMLDivElement) => el.classList.toggle("more-above", el.scrollTop > 0);
   const onScroll = (e: Event) => {
     const el = e.currentTarget as HTMLDivElement;
     stick = el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
+    fade(el);
   };
   return (
     <div class={`thinking ${active() ? "live" : ""} ${open() ? "open" : ""}`}>
@@ -536,7 +540,10 @@ function Thinking(props: { item: Of<"thinking"> }) {
             // 只露最后几行：写进去之后滚到底；滚上去看之前的内容时不打断
             onScroll={onScroll}
             onUpdate={() => {
-              if (body && stick) body.scrollTop = body.scrollHeight;
+              if (body) {
+                if (stick) body.scrollTop = body.scrollHeight;
+                fade(body);
+              }
               follow();
             }}
           />
@@ -822,7 +829,7 @@ function EventCard(props: { app: App; s: SessionState; item: Of<"event">; row?: 
           <I.event />
         </span>
         <span class="call">
-          <Txt t={props.item.line} />
+          <Txt t={typeof props.item.line === "string" ? hostText(props.item.line) : props.item.line} />
         </span>
       </div>
       <Show when={open()}>

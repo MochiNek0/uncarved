@@ -76,8 +76,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
   /** 改动 tab：只在看它那个会话时有，由声明了 turnChanges 的插件（jade/undo）画 */
   const changesKind = () => slots.panels().find((k) => k.turnChanges);
   const review = () => (st.review && st.review.session === st.current && changesKind() ? st.review : undefined);
-  /** "+"菜单和空白页上列的插件 tab：看一轮改动的那种只从对话里打开 */
-  const openable = () => slots.panels().filter((k) => !k.turnChanges);
+  const openable = () => slots.openablePanels();
   const [shellsRes] = createResource(
     () => props.host,
     // 失败了不记着：下回打开右栏再问一遍，不然到重开窗口前一直没有终端
@@ -324,7 +323,7 @@ export function Panel(props: { app: App; host?: PanelHost; shown: boolean; anima
                       />
                     </Match>
                     <Match when={t.kind === "file" && t}>
-                      {(f) => <FilePreview host={host()} cwd={cwd(t.ws)} path={f().path} line={f().line} jump={f().jump ?? 0} changed={panel.changed(t.ws)} shown={props.shown && t.ws === ws() && active() === t.id} openFile={props.openFile} toast={(msg) => a.toast(msg)} />}
+                      {(f) => <FilePreview app={a} ws={t.ws} host={host()} cwd={cwd(t.ws)} path={f().path} line={f().line} jump={f().jump ?? 0} changed={panel.changed(t.ws)} shown={props.shown && t.ws === ws() && active() === t.id} openFile={props.openFile} toast={(msg) => a.toast(msg)} />}
                     </Match>
                     <Match when={t.kind === "term" && t}>
                       {(term) => (

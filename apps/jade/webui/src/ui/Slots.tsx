@@ -150,6 +150,7 @@ export function createWebContext(app: App, plugin: string, ws?: string, session?
       return app.sendIn(text, { ...opts, ...(cwd ? { cwd } : {}) });
     },
     insertDraft: (text) => app.insertDraft(text),
+    newDraft: (text, opts) => app.newDraft(text, opts?.cwd ?? pinnedCwd()),
     ...(app.onHoldKey
       ? {
           onHoldKey: (key: "ControlRight", fn: (state: "down" | "up" | "cancel") => void) => {
