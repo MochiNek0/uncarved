@@ -109,6 +109,8 @@ export default definePlugin({
     const id = ctx.session.id;
     /** 前端后台列表里的后台命令（ctrl+t）：用户能看输出、停掉；会话关闭时去掉 */
     const jobs = new Set<Job>();
+    /** 会话关了：停掉的命令晚一点才退出，那时列表里已经没有它，前端也可能关了 */
+    let closed = false;
     /** 用户在后台列表里停掉的 */
     const stoppedByUser = new Set<string>();
     /** 已经结束、还留在列表里的，先结束的在前；多于 MAX_FINISHED_JOBS 个时去掉最早的 */
@@ -144,8 +146,9 @@ export default definePlugin({
         jobs.add(job);
         job.status("running");
         return {
-          output: (text) => job.append(text),
+          output: (text) => void (closed || job.append(text)),
           exit: (code, killed, expired) => {
+            if (closed) return;
             job.status(stoppedByUser.has(bg.id) ? "stopped by you" : killed ? "stopped" : expired ? "stopped: it ran too long" : `exited with code ${code}`, true);
             finished.push(job);
             for (const old of finished.splice(0, Math.max(0, finished.length - MAX_FINISHED_JOBS))) {
@@ -179,6 +182,7 @@ export default definePlugin({
     }
     // 会话关闭（换会话、退出）时杀掉还在运行的后台命令
     await ctx.effect(() => () => {
+      closed = true;
       sessions.delete(id);
       off?.();
       wake.dispose();

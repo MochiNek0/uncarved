@@ -92,6 +92,16 @@ describe("a background command that ends by itself", () => {
     expect(last(shared.requests[2]!)).toContain("exited with code 0. Read its remaining output with bash_output.");
   }, 40_000);
 
+  test("one stopped because jade closes no longer touches its row in the list", async () => {
+    const { host, shared, send } = await scriptedHost();
+    shared.script.push(start("u1", "sleep 30"), say("waiting"));
+    await send(await host.sessions.open(), "go");
+    await host.close();
+    // 它的进程晚一点才退出，那时前端已经关了
+    await quiet();
+    expect(shared.jobs).toMatchObject([{ statuses: ["running"], disposed: true }]);
+  }, 40_000);
+
   test("after an error it does not wake; wake: false and a frontend that cannot ask do not either", async () => {
     const cases: [Parameters<typeof scriptedHost>[0], boolean, ReturnType<typeof say>][] = [
       [{}, true, { error: "bad request", status: 400 }],
