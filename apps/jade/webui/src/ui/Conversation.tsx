@@ -97,6 +97,8 @@ const places = new Map<string, { top: number; stick: boolean }>();
 /** 换到很长的会话：先画最后一批（steps.ts 的 nextBatch），画出来以后再一批一批往上补，不等几百条全排好版 */
 /** 两批之间让出来的时间：这期间画面、按键照常 */
 const FILL_MS = 30;
+/** 侧栏滑完后一次放回这么多段 */
+const RELEASE = 4;
 
 /** 这一项点开了没有：用户点过就照用户的，否则 fallback */
 function useOpen(id: () => string, fallback: () => boolean = () => false) {
@@ -107,7 +109,7 @@ function useOpen(id: () => string, fallback: () => boolean = () => false) {
 /** 流式输出又画了一些：在底部时跟着滚。now：不等下一帧，马上滚 */
 const Follow = createContext<(now?: boolean) => void>(() => {});
 
-export function Conversation(props: { app: App; s: SessionState; files?: Pick<PanelHost, "listDir"> | undefined }) {
+export function Conversation(props: { app: App; s: SessionState; files?: Pick<PanelHost, "listDir"> | undefined; sliding?: boolean }) {
   let box!: HTMLDivElement;
   let stick = true;
   let lastTop = 0;
@@ -159,7 +161,7 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
     ro.observe(box);
     onCleanup(() => ro.disconnect());
   });
-  // 离得远的段标上 far：侧栏、右栏滑动时它们不排版、不画（styles.css 的 .sliding），对话很长时少掉帧
+  // 离得远的段标上 far：侧栏、右栏滑动时它们不排版、不画（加上 still，见 styles.css），对话很长时少掉帧
   // WebKit（Linux、macOS 的桌面版，Safari）除外：那里 content-visibility 开、关各要卡一下，对话越长越久（几百段时半秒），比照常排版慢得多
   onMount(() => {
     if (typeof IntersectionObserver === "undefined" || isWebKit(navigator.userAgent)) return;
@@ -180,6 +182,30 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
     mo.observe(column, { childList: true });
     onCleanup(() => (io.disconnect(), mo.disconnect()));
   });
+  // 滑完了趁空闲一次放回几段：几百段一起放回来，那一帧要一百多毫秒（慢的机器上三四百）
+  createEffect(
+    on(
+      () => props.sliding,
+      (sliding) => {
+        const column = box.firstElementChild!;
+        if (sliding) {
+          for (const el of column.querySelectorAll(":scope > .far")) el.classList.add("still");
+          return;
+        }
+        const held = [...column.querySelectorAll(":scope > .still")];
+        let idle = 0;
+        const release = () => {
+          for (const el of held.splice(-RELEASE)) el.classList.remove("still");
+          // 宽变了，放回来的段高度和记着的不一样
+          toBottom();
+          if (held.length) idle = requestIdleCallback(release);
+        };
+        if (held.length) idle = requestIdleCallback(release);
+        onCleanup(() => idle && cancelIdleCallback(idle));
+      },
+      { defer: true },
+    ),
+  );
   // 新的项、流式输出开始和结束、进度：在底部时跟着滚；流式输出的文字画上去时由 StreamingMarkdown 叫
   // 看最后一项的 id 而不是项数：到了 MAX_ITEMS 之后来一项丢一项，项数不变
   createEffect(on(() => [props.s.items.at(-1)?.id, props.s.live.length, props.s.sending?.item.id, Object.keys(props.s.progress).length, props.s.id], () => follow()));

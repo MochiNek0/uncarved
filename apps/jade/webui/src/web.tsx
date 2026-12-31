@@ -20,7 +20,7 @@ import { pickFiles } from "./images.ts";
 import { savedPlace, savePlace } from "./resume.ts";
 import type { SendFile } from "./uploads.ts";
 import type { PanelHost, TermHandle } from "./panel.ts";
-import { prefs } from "./prefs.ts";
+import { isWebKit, prefs } from "./prefs.ts";
 import { autoHideScrollbars } from "./scrollbars.ts";
 import { type ClientPluginDescriptor, loadClientPlugins, slots } from "./slots.ts";
 import { sockets } from "./socket.ts";
@@ -470,6 +470,9 @@ let computerInUse = false;
 const protect = () => invoke<void>("plugin:window|set_content_protected", { label: "main", value: computerInUse && prefs.hideFromCapture() });
 /** 藏起窗口后再等这么久才让 jade 截图 */
 const CONCEAL_SETTLE_MS = 80;
+
+// 只给 WebKit 的样式（styles.css）
+document.documentElement.classList.toggle("webkit", isWebKit(navigator.userAgent));
 
 /** 在任何窗口里按住一个键：壳认，经事件告诉这一页。没人听了就叫它别看键盘 */
 const holds = new Set<{ key: string; fn: (state: "down" | "up" | "cancel") => void }>();

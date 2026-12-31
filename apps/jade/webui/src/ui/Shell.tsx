@@ -366,7 +366,7 @@ export function Shell(props: { app: App; host: Host }) {
     shown: () => (drawerMode() ? drawer() : !prefs.sidebarCollapsed()),
     toggle: () => (drawerMode() ? setDrawer(!drawer()) : prefs.setSidebarCollapsed(!prefs.sidebarCollapsed())),
   };
-  // 侧栏、右栏正在滑（过渡 0.2 s）：这一会儿远处的对话不排版（styles.css 的 .sliding）
+  // 侧栏、右栏正在滑（过渡 0.2 s）：这一会儿远处的对话不排版（Conversation.tsx）
   const [sliding, setSliding] = createSignal(false);
   let slideTimer: ReturnType<typeof setTimeout> | undefined;
   createEffect(
@@ -443,7 +443,7 @@ export function Shell(props: { app: App; host: Host }) {
   }
 
   return (
-    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""} ${props.host.windowControls === false ? "no-controls" : ""} ${drawerMode() ? "side-drawer" : ""} panel-${layout().mode} ${changes.shown() ? "panel-open" : ""} ${switching() ? "panel-switching" : ""} ${sliding() ? "sliding" : ""}`}>
+    <div class={`shell ${side.shown() ? "side-shown" : "side-hidden"} ${narrow() ? "narrow" : ""} ${props.host.windowControls === false ? "no-controls" : ""} ${drawerMode() ? "side-drawer" : ""} panel-${layout().mode} ${changes.shown() ? "panel-open" : ""} ${switching() ? "panel-switching" : ""}`}>
       <Sidebar app={a} choose={choose} side={side} openSettings={() => {
         setDrawer(false);
         a.openSettings();
@@ -500,7 +500,7 @@ export function Shell(props: { app: App; host: Host }) {
                     <Show when={!blank(s())} fallback={<StageHead cwd={st.workspaces[s().ws]?.cwd ?? ""} />}>
                       {/* 占着对话的位置：不然下面的输入框先跳到上面再跳回来 */}
                       <Suspense fallback={<div class="conv-wrap" />}>
-                        <Show when={viewOf(s())} keyed fallback={<Conversation app={a} s={s()} files={props.host.panel} />}>
+                        <Show when={viewOf(s())} keyed fallback={<Conversation sliding={sliding()} app={a} s={s()} files={props.host.panel} />}>
                           {(v) => (
                             <SlotMount
                               class="session-view"
