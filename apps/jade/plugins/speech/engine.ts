@@ -247,6 +247,10 @@ export class Live {
   /** 最后一段说到第几秒；还没说过话时没有 */
   #last: number | undefined;
   #texts: string[] = [];
+  /** 丢掉的声音一共多少秒：#sound 的开头在整次录音里的位置 */
+  #base = 0;
+  /** 这一句从第几秒开始（#sound 里的） */
+  #start: number | undefined;
 
   constructor(engine: Engine, rate: number) {
     this.#engine = engine;
@@ -259,6 +263,11 @@ export class Live {
     this.#push(Float32Array.from(pcm, (v) => v / 32768), false);
   }
 
+  /** 正在说的这句是整次录音的第几秒开始的；还没说话时没有 */
+  get start(): number | undefined {
+    return this.#start === undefined ? undefined : this.#base + this.#start;
+  }
+
   /** 到现在听到的字，给说话的人看：没断开的那一段也先认一遍，之后可能会变。没有新的话时是 undefined */
   partial(): string | undefined {
     const from = this.#pending?.start ?? this.#onset;
@@ -268,23 +277,27 @@ export class Live {
   }
 
   /**
-   * 一直开着麦克风时（通话）：最后一段说完以后停了 pause 秒就算说完了一句，返回它，接着听下一句。
+   * 一直开着麦克风时（通话）：最后一段说完以后停了 pause 秒就算说完了一句，返回它和它在整次录音里的位置，接着听下一句。
    * 还在说、停得不够久、停了但什么都没认出来时是 undefined
    */
-  said(pause: number): string | undefined {
+  said(pause: number): { text: string; start: number; end: number } | undefined {
     const now = this.#length / RATE;
     if (this.#onset !== undefined || (this.#last === undefined ? now < IDLE_SECONDS : now - this.#last < pause)) return undefined;
     this.#recognize();
     const text = joinTexts(this.#texts);
+    const end = this.#base + (this.#last ?? now);
+    const start = this.start ?? end;
     // 从头来，不然声音越攒越多。最后一小段带过去：可能刚好又开口，还没听出来
     const tail = this.#sound.slice(Math.max(0, this.#length - RATE / 2), this.#length);
     this.#segments = this.#engine.segmenter(MAX_SPEECH);
     this.#sound = new Float32Array(RATE * 60);
+    this.#base += (this.#length - tail.length) / RATE;
     this.#length = this.#done = 0;
+    this.#start = undefined;
     this.#last = undefined;
     this.#texts = [];
     this.#take(tail, false);
-    return text || undefined;
+    return text ? { text, start, end } : undefined;
   }
 
   finish(): string {
@@ -309,11 +322,14 @@ export class Live {
     for (const s of this.#segments.push(x, last)) {
       this.#onset = undefined;
       this.#last = s.end;
+      this.#start ??= s.start;
       this.#add(s);
     }
     // 听出有人在说时已经说了一小会儿；说得太长被断开的接着算
-    if (this.#segments.speaking()) this.#onset ??= Math.max(this.#pending?.end ?? this.#done, this.#length / RATE - 0.7);
-    else this.#onset = undefined;
+    if (this.#segments.speaking()) {
+      this.#onset ??= Math.max(this.#pending?.end ?? this.#done, this.#length / RATE - 0.7);
+      this.#start ??= this.#onset;
+    } else this.#onset = undefined;
   }
 
   #add(s: Segment): void {

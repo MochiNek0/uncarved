@@ -33,7 +33,8 @@ const IN_CALL = `The user is talking with you in a voice call. Their messages ar
 - Talk the way people do in a conversation: usually one to three short sentences, the point first. No headings, lists, tables or emoji. Say file names and results in words; do not read out paths, code or long numbers.
 - They can cut in while you talk. Then they have not heard the rest of what you wrote: go on from what they say, and repeat only what still matters. If you were still writing, your message ends where it was cut, and a tool call you had not finished writing was not run.
 - Code blocks are shown on the screen and not read aloud. Use one only when the user needs to see it, and say that it is on the screen.
-- Words may have been heard wrongly, English names and technical terms most of all: work out what was meant from the sound and the context. If something that is hard to undo depends on an unclear word, ask first.`;
+- Words may have been heard wrongly, English names and technical terms most of all: work out what was meant from the sound and the context. If something that is hard to undo depends on an unclear word, ask first.
+- A message can begin with a few words of your own that the microphone picked up from the speakers. Leave them out and answer the rest.`;
 
 /** 在通话的会话 → 那次通话的编号 */
 const calls = new Map<string, string>();
@@ -143,17 +144,19 @@ export default definePlugin({
         const id = String(++last);
         const it = need().listen(
           rate,
-          (text) => {
+          (text, start) => {
             const r = recordings.get(id);
-            if (r) r.text = text;
+            if (!r) return;
+            if (text && !r.text) emit({ kind: "hearing", id, ...(start !== undefined ? { start } : {}) });
+            r.text = text;
           },
           pauseOf(ctx.config.pause),
-          (said) => {
+          (said, start, end) => {
             const r = recordings.get(id);
             if (!r) return;
             r.text = "";
             const text = said.trim();
-            if (text && !FILLER.test(text.replace(/[\p{P}\s]/gu, ""))) emit({ kind: "said", id, text });
+            if (text && !FILLER.test(text.replace(/[\p{P}\s]/gu, ""))) emit({ kind: "said", id, text, ...(start !== undefined ? { start } : {}), ...(end !== undefined ? { end } : {}) });
           },
         );
         recordings.set(id, { it, text: "", left: Infinity, quiet: after(id, FIRST_MS), session });

@@ -38,6 +38,11 @@ export interface Listening {
   close(): void;
 }
 
+/** 到现在听到的字；start：这句是从第几秒开始说的，从 listen 以后给的第一个采样算起。不知道时没有 */
+export type OnText = (text: string, start?: number) => void;
+/** 说完的一句，从第几秒说到第几秒 */
+export type OnSaid = (text: string, start?: number, end?: number) => void;
+
 /** speech@1：在本机把语音转成文字，不联网（install 除外）。谁在说、从哪录的它不管 */
 export interface SpeechService {
   state(): SpeechState;
@@ -51,5 +56,5 @@ export interface SpeechService {
    * pause、onSaid：一直开着麦克风、一句一句地听（通话）。说完停了 pause 秒算一句，给 onSaid，onText 从下一句重新开始；
    * 这样听的可以一直开着，finish 只给出还没给过 onSaid 的
    */
-  listen(rate: number, onText?: (text: string) => void, pause?: number, onSaid?: (text: string) => void): Listening;
+  listen(rate: number, onText?: OnText, pause?: number, onSaid?: OnSaid): Listening;
 }

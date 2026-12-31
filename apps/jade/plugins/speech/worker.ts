@@ -6,7 +6,7 @@ import type { Heard } from "./types.ts";
 import { decodeWav } from "./wav.ts";
 
 export type ToWorker = { kind: "transcribe"; wav: string } | { kind: "listen"; rate: number; pause?: number } | { kind: "sound"; pcm: Uint8Array } | { kind: "finish" };
-export type FromWorker = { ok: true; heard?: Heard; text?: string } | { ok: false; error: string } | { partial: string } | { said: string };
+export type FromWorker = { ok: true; heard?: Heard; text?: string } | { ok: false; error: string } | { partial: string; start?: number } | { said: string; start: number; end: number };
 
 /** 边说边认的隔多久一次：至少这么久，也至少是上一次用时的三倍，免得声音越排越多、停下时要等 */
 const PARTIAL_MS = 500;
@@ -31,7 +31,7 @@ const partial = () => {
     return fail(e);
   }
   wait = Math.max(PARTIAL_MS, (performance.now() - t) * 3);
-  if (text && text !== shown) process.send!({ partial: (shown = text) } satisfies FromWorker);
+  if (text && text !== shown) process.send!({ partial: (shown = text), start: live!.start } satisfies FromWorker);
 };
 
 async function on(m: ToWorker): Promise<void> {
@@ -54,7 +54,7 @@ async function on(m: ToWorker): Promise<void> {
     const said = pause === undefined ? undefined : live!.said(pause);
     if (said !== undefined) {
       shown = "";
-      process.send!({ said } satisfies FromWorker);
+      process.send!({ said: said.text, start: said.start, end: said.end } satisfies FromWorker);
     }
     timer ??= setTimeout(partial, wait);
   } else {

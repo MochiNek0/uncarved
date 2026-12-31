@@ -77,9 +77,9 @@ export default definePlugin({
         if (!Number.isInteger(rate) || rate < 8000 || rate > 192_000) throw new Error(`cannot listen at ${rate} Hz`);
         if (pause !== undefined && !(pause > 0)) throw new Error("the pause that ends a sentence must be longer than 0 s");
         // 收字的出错不连累听写
-        const safe = (fn: ((text: string) => void) | undefined) => (text: string) => {
+        const safe = <A extends unknown[]>(fn: ((...args: A) => void) | undefined) => (...args: A) => {
           try {
-            fn?.(text);
+            fn?.(...args);
           } catch {}
         };
         const it = listen(ctx.home, rate, safe(onText), pause, safe(onSaid));

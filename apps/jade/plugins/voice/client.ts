@@ -4,12 +4,12 @@
 // 录着时输入框里多一行：跟着麦克风音量走的波形、到现在听到的字、录了多久、取消和完成。没有它就不知道录进去没有、听对了没有。
 // 界面的 CSP 只许 'self' 的脚本，所以录音用的 AudioWorklet 就是这个文件自己：在 worklet 里加载时只登记下面的 Capture。
 // 通话：麦克风一直开着，说完一句停一下就发出去，回复一边写一边一句句念。jade 说话时开口就打断它：它的声音由浏览器的回声消除去掉，
-// 漏进来的再按字认出来（audio.ts 的 echoes）；戴着耳机时没有回声，改听没做回声消除的那一路（Leak）。去不掉的（系统的声音、没有回声消除）说话时不听，要插嘴点一下或按 Esc。
+// 漏进来的再认出来：和放出去的声音一样（audio.ts 的 alike），或者字一样（echoes）；戴着耳机时没有回声，改听没做回声消除的那一路（Leak）。去不掉的（系统的声音、没有回声消除）说话时不听，要插嘴点一下或按 Esc。
 // 念出来：下载过自然的声音（natural.ts，中英文）就用它，由服务端合成、这里播放；没有的、别的语言用系统的声音（speechSynthesis），
 // 只用本机的，联网的会把回复发给别人。开始录音、用户又发了话就停。
 
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
-import { echoes, fromPcm16, langOf, Leak, nods, pcm16, pickVoice, pieces, speakable, toBase64 } from "./audio.ts";
+import { ALIKE, alike, type Clip, echoes, fromPcm16, Heard, langOf, Leak, LEAKS, nods, pcm16, pickVoice, pieces, speakable, toBase64 } from "./audio.ts";
 import type { VoiceEvent, VoiceState } from "./types.ts";
 
 const EN = {
@@ -806,6 +806,8 @@ const player = {
   now: undefined as string | undefined,
   /** 最近念过的和念完的时刻：听到的字拿来比，认出自己的回声 */
   spoken: [] as { text: string; end: number }[],
+  /** 最近放过的和排好的声音，时刻是真的放出来的时候：和录到的比，认出自己的回声 */
+  sounds: [] as Clip[],
   /** 排好的声音放到什么时候（out 的时间） */
   end: 0,
   async run() {
@@ -868,6 +870,7 @@ const player = {
     this.end = at + buffer.duration;
     const now = Date.now();
     this.spoken = [...this.spoken.filter((s) => now - s.end < SPOKEN_MS), { text, end: now + (this.end - out.currentTime) * 1000 }];
+    this.sounds = [...this.sounds.filter((s) => now - s.at - (s.samples.length / s.rate) * 1000 < SPOKEN_MS), { at: now + (at - out.currentTime) * 1000, rate: NATURAL_RATE, samples }];
   },
   /** 这会儿正在出声（不是还在合成） */
   sounding(): boolean {
@@ -877,7 +880,14 @@ const player = {
   rest(): string[] {
     return [...this.playing.values(), ...(this.now === undefined ? [] : [this.now]), ...this.queue.map((q) => q.text)];
   },
+  /** 那个时刻在放声音，或者刚放完不到 after 毫秒 */
+  sounded(at: number, after: number): boolean {
+    return this.sounds.some((s) => s.at <= at && at < s.at + (s.samples.length / s.rate) * 1000 + after);
+  },
   stop() {
+    // 没放出来的不算放过
+    const now = Date.now();
+    this.sounds = this.sounds.flatMap((s) => (s.at >= now ? [] : [{ ...s, samples: s.samples.subarray(0, Math.ceil(((now - s.at) / 1000) * s.rate)) }]));
     this.turn++;
     this.queue = [];
     this.now = undefined;
@@ -1061,10 +1071,16 @@ function renderReader(root: HTMLElement, ctx: WebContext): () => void {
 
 /** jade 说完以后再过这么久才开始听：声音还在屋里 */
 const ECHO_MS = 400;
-/** 开口到出字要半秒到一秒：jade 说完后这么久以内出来的字，可能还是它最后那句的回声 */
+/** 不知道什么时候开口的（识别程序没说）：开口到出字要半秒到一秒，jade 说完后这么久以内出来的字，可能还是它最后那句的回声 */
 const LATE_MS = 800;
 /** 出字之前这么久以内念完的才可能是它的回声。再往前的不比：jade 说过"好的"，用户也会说 */
 const BEFORE_MS = 2500;
+/** 没出过字就说完了的一句（很短）：说完到知道说完，还要多等停顿的这一会儿 */
+const PAUSE_MS = 1000;
+/** 声音从放出来到录进来、再加上开口时刻的误差，最多这么久 */
+const DELAY_MS = 600;
+/** 看戴没戴耳机时比最近这么久的声音 */
+const WORN_MS = 1500;
 
 /** 按钮拆掉后这么久没有人接，才算离开了：界面重画时按钮可能会重建 */
 const HANDOVER_MS = 300;
@@ -1137,22 +1153,47 @@ function renderCall(root: HTMLElement, ctx: WebContext): () => void {
     let clean = false;
     /** 能边说边听：系统的声音不经过页面，不一定去得掉 */
     const hears = () => clean && !!known.get(cwd ?? "")?.interrupt && !systemTalking();
-    /** 正在听的这句什么时候出的字；不是 jade 说着的时候开始的就没有 */
+    /** 正在听的这句可能是回声：和这个时刻以后还在念的比。不是 jade 说着的时候开始的就没有 */
     let during: number | undefined;
+    /** 正在听的这句从第几秒开始；识别程序不说时没有 */
+    let began: number | undefined;
+    /** 给识别的声音 */
+    const mic = new Heard(audio.sampleRate);
+    /** 识别程序说的下一句的开头：出了字才用 */
+    let heardFrom: number | undefined;
+    /** 比过声音的那句字和结果：字没变就不再比 */
+    let compared: { text: string; same: boolean } | undefined;
+    /** 新的一句：是不是 jade 说着的时候开始的。late：不知道什么时候开口时，出字最多晚这么久 */
+    const starts = (start: number | undefined, late: number) => {
+      compared = undefined;
+      began = start;
+      if (start === undefined) during = Date.now() - talked < late ? Date.now() - BEFORE_MS : undefined;
+      else {
+        const at = mic.when(start);
+        during = player.sounded(at, DELAY_MS) ? at - DELAY_MS : undefined;
+      }
+    };
     /** 识别给的字，没有去掉不算的 */
     let raw = "";
     /** 没做回声消除的那一路，和它还没用的几块声音：两路一样快，谁先到不一定 */
     let plain: Recording | undefined;
     const blocks: Float32Array[] = [];
     const leak = new Leak();
+    /** 没做回声消除的那一路的声音 */
+    const bare = new Heard(audio.sampleRate);
+    /** 上次看漏没漏进来的时刻 */
+    let checked = 0;
     /** 戴着耳机：听没做回声消除的 */
     let worn = false;
     /** 这些字不是用户要说的：jade 自己的回声，或者只是在附和 */
-    const ignored = (text: string) => {
+    const ignored = (text: string, end?: number) => {
       const from = during;
       if (from === undefined) return false;
       if (speaking() && nods(text)) return true;
-      if (!echoes(text, player.spoken.flatMap((s) => (s.end > from - BEFORE_MS ? [s.text] : [])))) return false;
+      if (began !== undefined && (compared?.text !== text || end !== undefined)) {
+        compared = { text, same: (alike(mic.clips(), player.sounds, mic.when(began), end === undefined ? mic.end() : mic.when(end)) ?? 0) >= ALIKE };
+      }
+      if (!(began !== undefined && compared?.same) && !echoes(text, player.spoken.flatMap((s) => (s.end > from ? [s.text] : [])))) return false;
       // 耳机摘了
       if (worn) leak.reset();
       worn = false;
@@ -1192,13 +1233,18 @@ function renderCall(root: HTMLElement, ctx: WebContext): () => void {
     listening.add(call);
     const onEvent = (e: VoiceEvent) => {
       if (e.kind === "said") {
+        if (e.id !== mine) return;
+        // 很短的一句：没出过字就说完了
+        if (!raw || e.start !== undefined) starts(e.start, LATE_MS + PAUSE_MS);
         // 不算的：接下来 hear 给空的字，放着的接着念
-        if (e.id !== mine || ignored(e.text)) return;
+        if (ignored(e.text, e.end)) return;
         held = [];
         hush();
         it.text = raw = "";
         tell();
         call.ctx.send(e.text).catch((err: unknown) => call.ctx.toast(m.failed(errMsg(err)), "error"));
+      } else if (e.kind === "hearing") {
+        if (e.id === mine) heardFrom = e.start;
       } else if (e.kind === "install" || e.kind === "install-natural" || e.session !== session) return;
       else if (e.kind === "input") {
         held = [];
@@ -1219,8 +1265,15 @@ function renderCall(root: HTMLElement, ctx: WebContext): () => void {
       if (over) return;
       const other = blocks.shift();
       if (other) {
+        bare.add(other, Date.now());
         leak.add(other, player.sounding());
-        worn ||= leak.none();
+        // 音量小、底噪大时听不出漏没漏，但识别程序照样听得出字：再和放出去的声音比。戴着时也隔一会看一次
+        if (player.sounding() && (worn ? Date.now() - checked >= WORN_MS : leak.none())) {
+          checked = Date.now();
+          const leaks = alike(bare.clips(), player.sounds, bare.end() - WORN_MS, bare.end());
+          worn = leaks === undefined ? worn : leaks < LEAKS;
+          if (!worn) leak.reset();
+        }
       }
       const samples = worn && other ? other : cleaned;
       if (speaking()) {
@@ -1234,12 +1287,14 @@ function renderCall(root: HTMLElement, ctx: WebContext): () => void {
         it.silent = false;
         tell();
       }
-      const pcm = toBase64(pcm16([deaf ? new Float32Array(samples.length) : samples]));
+      const given = deaf ? new Float32Array(samples.length) : samples;
+      mic.add(given, Date.now());
+      const pcm = toBase64(pcm16([given]));
       sending = sending.then(async () => {
         if (over) return;
         const text = await call.ctx.call<string | null>("voice@1", "hear", [mine, pcm], at);
         if (over || typeof text !== "string") return;
-        if (text && !raw) during = Date.now() - talked < LATE_MS ? Date.now() : undefined;
+        if (text && !raw) starts(heardFrom, LATE_MS);
         raw = text;
         const words = text && ignored(text) ? "" : text;
         if (words === it.text) return;

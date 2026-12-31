@@ -21,7 +21,9 @@ export type VoiceEvent =
   /** 用户又说了话：正在念的停下 */
   | { kind: "input"; session: string }
   /** 通话里用户说完了一句（call 的编号）。由界面发出去，和打的字走一样的路 */
-  | { kind: "said"; id: string; text: string }
+  | { kind: "said"; id: string; text: string; start?: number; end?: number }
+  /** 通话里开始听到一句话（call 的编号），在 hear 给出它的字之前。start、end 都是第几秒，从 call 以后给的第一个采样算起；识别程序不知道时没有 */
+  | { kind: "hearing"; id: string; start?: number }
   /** 在通话的会话：回复刚写好的一句（markdown），马上可以念。用户又说了话以后，正在写的那条回复余下的不给 */
   | { kind: "say"; session: string; text: string }
   /** 在通话的会话停下来等用户批准一个操作 */

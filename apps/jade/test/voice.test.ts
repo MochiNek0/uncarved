@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, jest, test } from "bun:test";
 import type { Block, Message } from "uncarved";
-import { echoes, fromPcm16, langOf, Leak, nods, pcm16, pickVoice, pieces, speakable, toBase64 } from "../plugins/voice/audio.ts";
+import { ALIKE, alike, type Clip, echoes, fromPcm16, Heard, langOf, Leak, LEAKS, nods, pcm16, pickVoice, pieces, speakable, toBase64 } from "../plugins/voice/audio.ts";
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
 import voiceWeb from "../plugins/voice/client.ts";
 import { lastReply } from "../plugins/voice/index.ts";
@@ -21,7 +21,7 @@ import { joinTexts, plain, sentences } from "../plugins/speech/text.ts";
 import { bpeVocab, WORDS } from "../plugins/speech/words.ts";
 import { cleanup, MODEL, say, scriptedHost, use, userText } from "./scripted-ui.ts";
 
-const g = globalThis as { __voice?: Voice; __heard?: string; __pcm?: number; __closed?: number; __call?: { pause?: number; said(text: string): void; text(text: string): void } };
+const g = globalThis as { __voice?: Voice; __heard?: string; __pcm?: number; __closed?: number; __call?: { pause?: number; said(text: string, start?: number, end?: number): void; text(text: string, start?: number): void } };
 afterEach(async () => {
   await cleanup();
   delete g.__voice;
@@ -47,6 +47,15 @@ const FILES = {
   "plugins/probe/plugin.json": JSON.stringify({ id: "test/probe", version: "1.0.0", api: "^2", entry: "index.mjs", requires: ["voice@1"] }),
   "plugins/probe/index.mjs": `export default { process(ctx) { globalThis.__voice = ctx.require("voice@1"); } };`,
 };
+/** 像说话的声音：每 0.1 秒换一组音高和响度。seed 不同就是不同的话 */
+function babble(seconds: number, seed: number, rate: number): Float32Array {
+  const rnd = () => (seed = (seed * 16_807) % 2_147_483_647) / 2_147_483_647;
+  const parts = Array.from({ length: Math.ceil(seconds * 10) }, () => ({ loud: rnd() < 0.2 ? 0 : 0.03 + rnd() * 0.1, tones: [250 + rnd() * 500, 800 + rnd() * 1000, 2000 + rnd() * 1300] }));
+  return Float32Array.from({ length: Math.round(seconds * rate) }, (_, i) => {
+    const p = parts[Math.floor((i / rate) * 10)]!;
+    return p.loud * p.tones.reduce((sum, f) => sum + Math.sin((2 * Math.PI * f * i) / rate), 0);
+  });
+}
 const PCM = Buffer.alloc(3200).toString("base64");
 /** 录两段，说完 */
 async function dictate(session: string | null) {
@@ -172,7 +181,12 @@ describe("jade/voice", () => {
     // 想词的声音、什么都没有的不算一句
     g.__call!.said("呃。");
     g.__call!.said("");
-    expect(events.splice(0)).toEqual([{ kind: "said", id, text: "改一下登录。" }]);
+    expect(events.splice(0)).toEqual([{ kind: "hearing", id }, { kind: "said", id, text: "改一下登录。" }]);
+    // 从第几秒开始说的，识别程序知道就带上
+    g.__call!.text("再", 2.5);
+    g.__call!.text("再看", 2.5);
+    g.__call!.said("再看看。", 2.5, 3.5);
+    expect(events.splice(0)).toEqual([{ kind: "hearing", id, start: 2.5 }, { kind: "said", id, text: "再看看。", start: 2.5, end: 3.5 }]);
 
     const system = (n: number) => JSON.stringify(shared.requests[n]!.system);
     shared.script.push(say("好，我看一下。改了 auth.ts。\n```ts\nconst a = 1;\n```\n要提交吗？"));
@@ -624,13 +638,14 @@ describe("the browser half", () => {
       const sent: string[] = [];
       let event: ((e: VoiceEvent) => void) | undefined;
       let words = "";
+      let given = 0;
       let heard = "";
       const ctx = {
         locale: "en", session: "s", cwd: "/cut",
         call: async (_service: string, method: string, args: string[]) => {
           if (method === "state") return { supported: true, installed: true, downloadMB: 0, hold: false, interrupt: true, natural: { installed: true, downloadMB: 11 } };
-          if (method === "speak") return made.push(args[0]!), toBase64(new Uint8Array(48_000));
-          if (method === "hear") heard = args[1]!;
+          if (method === "speak") return made.push(args[0]!), toBase64(pcm16([babble(1, 5, 24_000)]));
+          if (method === "hear") given += atob((heard = args[1]!)).length / 2;
           return method === "hear" ? words : "7";
         },
         on: (_: string, fn: typeof event) => ((event = fn), () => {}),
@@ -650,9 +665,9 @@ describe("the browser half", () => {
       (roots.call!.kids.at(-1)!.kids[0]!).on.click!({});
       await settle();
       const text = () => roots.capture!.kids[0]!.kids[1]!.textContent;
-      const hear = async (t: string) => {
+      const hear = async (t: string, data = new Float32Array(4).fill(0.5)) => {
         words = t;
-        port!.onmessage!({ data: new Float32Array(4).fill(0.5) });
+        port!.onmessage!({ data });
         await settle();
       };
       const reply = async (t: string) => {
@@ -717,6 +732,26 @@ describe("the browser half", () => {
       await both(0.25, 0.5);
       expect([is(0.25), playing.size]).toEqual([true, 1]);
       event!({ kind: "input", session: "s" });
+
+      // 识别程序说了从第几秒开始：字全听错了，声音一样也认得出是回声；说完得再快、没出过字也一样
+      sent.length = 0;
+      for (const [seed, start, own] of [[5, 0, true], [99, 0, false], [5, 0.3, true]] as const) {
+        await reply("我去看一下支付的文件。");
+        // 前面给过的声音有多少秒
+        const before = given / 16_000;
+        const sound = babble(1, seed, 16_000).map((v) => v * 0.1);
+        for (let i = 0; i < sound.length; i += 1600) {
+          jest.advanceTimersByTime(100);
+          await hear("", sound.slice(i, i + 1600));
+        }
+        event!({ kind: "hearing", id: "7", start: before + start });
+        if (!start) await hear("干嘛");
+        expect(playing.size).toBe(own ? 1 : 0);
+        event!({ kind: "said", id: "7", text: "干嘛。", start: before + start, end: before + 1 });
+        expect(sent.splice(0)).toEqual(own ? [] : ["干嘛。"]);
+        await hear("");
+        event!({ kind: "input", session: "s" });
+      }
 
       // 界面把按钮拆了重建（新会话发出第一句话）：通话接着，事件给新的
       unmount();
@@ -884,6 +919,38 @@ describe("the browser half", () => {
     expect(run([], Array(6).fill(0.0008))).toBe(false);
     // 麦克风的绝对静音
     expect(run([0, 0], Array(6).fill(0))).toBe(true);
+  });
+
+  test("alike: jade's own sound is told from someone else's by the sound itself", () => {
+    const clip = (samples: Float32Array, at: number, rate: number): Clip => ({ samples, at, rate });
+    const played = [clip(babble(3, 5, 24_000), 10_000, 24_000)];
+    /** 0.2 秒以后录到，轻得多 */
+    const echo = babble(3, 5, 48_000).map((v) => v * 0.05);
+    const user = babble(3, 99, 48_000);
+    const score = (x: Float32Array, from = 10_200, to = 13_200) => alike([clip(x, 10_200, 48_000)], played, from, to)!;
+    expect(score(echo)).toBeGreaterThan(ALIKE);
+    // 只漏了一小段
+    expect(score(echo, 12_400, 13_200)).toBeGreaterThan(ALIKE);
+    expect(score(user)).toBeLessThan(LEAKS);
+    // 前面是回声，后面用户开口了
+    const cut = echo.slice();
+    cut.set(user.subarray(96_000), 96_000);
+    expect(score(cut)).toBeLessThan(ALIKE);
+    // 没录到声音；那时没有放声音
+    expect(score(new Float32Array(144_000))).toBe(0);
+    expect(alike([clip(echo, 60_000, 48_000)], played, 60_000, 63_000)).toBeUndefined();
+  });
+
+  test("Heard: seconds of the recording become times, and a block that comes late does not move them", () => {
+    const it = new Heard(1000);
+    it.add(new Float32Array(1000), 5_000);
+    it.add(new Float32Array(1000), 6_300);
+    it.add(new Float32Array(1000), 7_000);
+    expect([it.when(0), it.when(1.5), it.end()]).toEqual([4_000, 5_500, 7_000]);
+    expect(it.clips().map((c) => c.at)).toEqual([4_000, 5_000, 6_000]);
+    // 只留最近的，时刻不变
+    for (let i = 8; i < 40; i++) it.add(new Float32Array(1000), i * 1000);
+    expect([it.clips().length < 20, it.when(0), it.end()]).toEqual([true, 4_000, 39_000]);
   });
 
   test("echoes and nods: what jade just said is told apart from what the user says", () => {

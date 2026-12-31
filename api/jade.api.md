@@ -1239,6 +1239,11 @@ export interface Listening {
   close(): void;
 }
 
+/** 到现在听到的字；start：这句是从第几秒开始说的，从 listen 以后给的第一个采样算起。不知道时没有 */
+export type OnText = (text: string, start?: number) => void;
+/** 说完的一句，从第几秒说到第几秒 */
+export type OnSaid = (text: string, start?: number, end?: number) => void;
+
 /** speech@1：在本机把语音转成文字，不联网（install 除外）。谁在说、从哪录的它不管 */
 export interface SpeechService {
   state(): SpeechState;
@@ -1252,7 +1257,7 @@ export interface SpeechService {
    * pause、onSaid：一直开着麦克风、一句一句地听（通话）。说完停了 pause 秒算一句，给 onSaid，onText 从下一句重新开始；
    * 这样听的可以一直开着，finish 只给出还没给过 onSaid 的
    */
-  listen(rate: number, onText?: (text: string) => void, pause?: number, onSaid?: (text: string) => void): Listening;
+  listen(rate: number, onText?: OnText, pause?: number, onSaid?: OnSaid): Listening;
 }
 ```
 
@@ -1500,7 +1505,9 @@ export type VoiceEvent =
   /** 用户又说了话：正在念的停下 */
   | { kind: "input"; session: string }
   /** 通话里用户说完了一句（call 的编号）。由界面发出去，和打的字走一样的路 */
-  | { kind: "said"; id: string; text: string }
+  | { kind: "said"; id: string; text: string; start?: number; end?: number }
+  /** 通话里开始听到一句话（call 的编号），在 hear 给出它的字之前。start、end 都是第几秒，从 call 以后给的第一个采样算起；识别程序不知道时没有 */
+  | { kind: "hearing"; id: string; start?: number }
   /** 在通话的会话：回复刚写好的一句（markdown），马上可以念。用户又说了话以后，正在写的那条回复余下的不给 */
   | { kind: "say"; session: string; text: string }
   /** 在通话的会话停下来等用户批准一个操作 */

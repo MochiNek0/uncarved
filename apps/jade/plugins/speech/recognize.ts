@@ -5,7 +5,7 @@ import { fork, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { speechDir, speechInstalled } from "./install.ts";
-import type { Heard, Listening } from "./types.ts";
+import type { Heard, Listening, OnSaid, OnText } from "./types.ts";
 import type { FromWorker, ToWorker } from "./worker.ts";
 
 const SELF = fileURLToPath(import.meta.url);
@@ -68,7 +68,7 @@ function take(home: string): ChildProcess | undefined {
   return p;
 }
 
-function startWorker(home: string, onText?: (text: string) => void, reuse = false, onSaid?: (text: string) => void): Job {
+function startWorker(home: string, onText?: OnText, reuse = false, onSaid?: OnSaid): Job {
   if (!speechInstalled(home)) throw new Error("speech recognition is not installed");
   const p: ChildProcess = (reuse ? take(home) : undefined) ?? spawnWorker(home);
   let err = "";
@@ -77,8 +77,8 @@ function startWorker(home: string, onText?: (text: string) => void, reuse = fals
     const onErr = (d: Buffer) => (err = (err + d.toString("utf8")).slice(-4000));
     const onMessage = (m: unknown) => {
       const r = m as FromWorker;
-      if ("partial" in r) onText?.(r.partial);
-      else if ("said" in r) onSaid?.(r.said);
+      if ("partial" in r) onText?.(r.partial, r.start);
+      else if ("said" in r) onSaid?.(r.said, r.start, r.end);
       else if (r.ok) resolve(r);
       else reject(new Error(r.error));
     };
@@ -137,7 +137,7 @@ export async function transcribe(home: string, wav: string, signal: AbortSignal)
 }
 
 /** 开始听写，声音一边录一边给；onText 收到到现在听到的字；给了 pause 时一句一句地听，说完一句（停了 pause 秒）给 onSaid。没装时抛错 */
-export function listen(home: string, rate: number, onText?: (text: string) => void, pause?: number, onSaid?: (text: string) => void): Listening {
+export function listen(home: string, rate: number, onText?: OnText, pause?: number, onSaid?: OnSaid): Listening {
   const job = startWorker(home, onText, true, onSaid);
   job.send({ kind: "listen", rate, ...(pause !== undefined ? { pause } : {}) });
   let said = false;
