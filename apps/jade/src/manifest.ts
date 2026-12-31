@@ -1,6 +1,6 @@
 // 发现插件、读取并校验 plugin.json：不执行插件代码（原则 4）。
 
-import { readdir, readFile, readlink, stat } from "node:fs/promises";
+import { realpath, readdir, readFile, readlink, stat } from "node:fs/promises";
 import path from "node:path";
 import type { ClientPageManifest, ConfigKey, Manifest, PluginActivation, PluginLayer, PluginSource } from "./api.ts";
 
@@ -68,7 +68,13 @@ async function readSource(layer: PluginLayer, root: string, name: string, link: 
 export async function discover(roots: LayerRoot[]): Promise<{ sources: PluginSource[]; broken: BrokenSource[] }> {
   const sources: PluginSource[] = [];
   const broken: BrokenSource[] = [];
+  const seen = new Set<string>();
   for (const { layer, root } of roots) {
+    // 在主目录里打开 jade 时，项目层（<目录>/.jade/plugins）就是用户层的目录：只算前面的那一层，不把每个插件再列一遍
+    const real = await realpath(root).catch(() => undefined);
+    if (real === undefined) continue; // 层级目录不存在：没有插件
+    if (seen.has(real)) continue;
+    seen.add(real);
     let names: string[];
     const links = new Set<string>();
     try {

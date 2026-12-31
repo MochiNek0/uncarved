@@ -92,6 +92,7 @@ export default definePlugin({
 
     ctx.service<Commands>("commands@1")?.register({
       name: "search",
+      page: "plugins",
       description: "set up web search services (TinyFish, AnySearch, Tavily, Exa, Firecrawl, Jina)",
       async run(_args, c) {
         const env = (keys ??= await loadKeys(ctx));

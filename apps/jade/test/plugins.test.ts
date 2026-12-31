@@ -1,16 +1,23 @@
 // jade/plugins：/plugins 列出每个插件的状态和原因、每个服务的提供者；数据来自核心的 jade@1 服务。
+// 装、更新、停用、删除第三方插件（plugins@1，经 settings@1.manage 给设置里的"插件"页用）。
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PluginHost } from "../src/index.ts";
 import type { CommandContext, Commands } from "../plugins/commands/types.ts";
-import type { UI } from "../src/api.ts";
+import type { PluginStatus, UI } from "../src/api.ts";
+import pluginsPlugin from "../plugins/plugins/index.ts";
+import { compare } from "../plugins/plugins/manage.ts";
+import { BIN, cleanup, desktop } from "./desktop-harness.ts";
 
 const BUNDLED = path.resolve(import.meta.dir, "../plugins");
 /** 这些测试要用的 bundled 插件；其余的停用 */
 const KEEP = new Set(["commands", "plugins"]);
+
+const ARGV1 = process.argv[1]!;
 
 let tmp: string[] = [];
 afterEach(async () => {
@@ -52,6 +59,8 @@ test("/plugins lists every plugin's state, why it is not active, and who provide
   try {
     const ctx: CommandContext = { signal: new AbortController().signal, ui, sessions: host.sessions, print: () => {} };
     const command = host.service<Commands>("commands@1")!.get("plugins")!.command;
+    // 命令另起一个 jade：测试进程的入口不是 jade
+    process.argv[1] = BIN;
 
     const list = (await command.run("", ctx)) as string;
     expect(list).toMatch(/jade\/commands@\d+\.\d+\.\d+ {2}bundled {2}active/);
@@ -69,8 +78,108 @@ test("/plugins lists every plugin's state, why it is not active, and who provide
 
     expect(await command.run("nope", ctx)).toContain("No plugin matches nope");
   } finally {
+    process.argv[1] = ARGV1;
     await host.close();
   }
+}, 60_000);
+
+describe("managing installed plugins", () => {
+  afterEach(cleanup);
+  const plugin = async (dir: string, version: string) => {
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "test/mine", version, api: "^2", entry: "index.mjs" }));
+    await writeFile(path.join(dir, "index.mjs"), "export default {};");
+  };
+
+  test("the Plugins page installs, updates, disables and removes a plugin, and says what waits for a restart", async () => {
+    const d = await desktop([]);
+    const src = path.join(d.cwd, "mine");
+    await plugin(src, "1.0.0");
+    await d.call("initialize", { protocol: 4, client: { name: "test", version: "0" } });
+    const call = (method: string, args: unknown[] = []) => d.call("plugin/call", { plugin: "jade/settings", service: "settings@1", method, args });
+    const manage = async (action: object) => {
+      const r = await call("manage", [action]);
+      if (r.error) throw new Error(r.error.message);
+      return { updates: r.result.updates, mine: r.result.plugins.find((p: { id?: string }) => p.id === "test/mine") };
+    };
+
+    expect((await manage({ do: "add", source: src })).mine).toMatchObject({ state: "added", installed: { source: src, kind: "local", version: "1.0.0", enabled: true, change: "added" } });
+    // 已经装着：原因原样给用户
+    expect(await call("manage", [{ do: "add", source: src }])).toMatchObject({ error: { code: 1007, message: expect.stringContaining("already installed") } });
+
+    expect((await manage({ do: "update", id: "test/mine" })).updates).toMatchObject([{ status: "current" }]);
+    await plugin(src, "1.1.0");
+    const up = await manage({ do: "update" });
+    expect(up.updates).toMatchObject([{ id: "test/mine", status: "updated", from: "1.0.0", to: "1.1.0" }]);
+    expect(up.mine.installed.version).toBe("1.1.0");
+
+    // 装好后手动改过的不覆盖，除非 force
+    const installed = path.join(d.home, "plugins", "test__mine");
+    await writeFile(path.join(installed, "index.mjs"), "export default { edited: 1 };");
+    await plugin(src, "1.2.0");
+    expect((await manage({ do: "update", id: "test/mine" })).updates).toMatchObject([{ status: "modified" }]);
+    expect((await manage({ do: "update", id: "test/mine", force: true })).updates).toMatchObject([{ status: "updated", to: "1.2.0" }]);
+
+    expect((await manage({ do: "disable", id: "test/mine" })).mine.installed.enabled).toBe(false);
+    expect((await manage({ do: "enable", id: "test/mine" })).mine.installed.enabled).toBe(true);
+    expect((await manage({ do: "remove", id: "test/mine" })).mine).toBeUndefined();
+    expect(existsSync(installed)).toBe(false);
+    expect(existsSync(src)).toBe(true);
+
+    for (const bad of [{ do: "add", source: "--link" }, { do: "add" }, { do: "remove", id: "../x" }, { do: "remove" }, { do: "explode" }]) expect(await call("manage", [bad])).toMatchObject({ error: { code: 1007 } });
+    d.end();
+    expect(await d.exited).toBe(0);
+  }, 90_000);
+
+  test("compared with what this jade loaded, each installed plugin says what waits for a restart", () => {
+    const listed = { id: "test/mine", version: "1.0.0", layer: "user" as const, dir: "/p/test__mine", enabled: true };
+    const was = { ...listed, state: "active" } as PluginStatus;
+    const off = { ...was, state: "disabled", reason: "disabled in plugins.json" } as PluginStatus;
+    const change = (now: object, before: PluginStatus = was) => compare([{ ...listed, ...now }], [before], 1000)[0]!.change;
+    expect(change({})).toBeUndefined();
+    expect(change({ version: "1.0.1" })).toBe("updated");
+    // 版本号没变的更新（git 的新提交）
+    expect(change({ changedAt: new Date(2000).toISOString() })).toBe("updated");
+    expect(change({ changedAt: new Date(500).toISOString() })).toBeUndefined();
+    expect(change({ enabled: false })).toBe("disabled");
+    expect(change({ enabled: false }, off)).toBeUndefined();
+    expect(change({}, off)).toBe("enabled");
+    // 安全模式停用的不是用户停用的
+    expect(change({}, { ...off, reason: "safe mode" })).toBeUndefined();
+    expect(compare([listed], [], 1000)).toMatchObject([{ change: "added" }]);
+    expect(compare([], [was], 1000)).toMatchObject([{ id: "test/mine", change: "removed" }]);
+    expect(compare([{ ...listed, layer: "bundled" }], [{ ...was, layer: "bundled" }], 1000)).toEqual([]);
+  });
+
+  test("/plugins remove asks first; /plugins add and remove run jade plugins", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "jade plugins-"));
+    tmp.push(home);
+    const src = path.join(home, "my source");
+    await plugin(src, "1.0.0");
+    let command: { run(args: string, c: unknown): Promise<string> } | undefined;
+    const services: Record<string, unknown> = {
+      "commands@1": { register: (c: typeof command) => void (command = c) },
+      "jade@1": { plugins: () => [], services: () => [] },
+    };
+    await (pluginsPlugin as unknown as { process(ctx: unknown): unknown }).process({ home, cwd: home, signal: new AbortController().signal, require: (s: string) => services[s], provide: () => {} });
+    let answer = "no";
+    const c = { signal: new AbortController().signal, ui: { ...ui, select: async () => answer }, print: () => {} };
+    process.argv[1] = BIN;
+    try {
+      const dir = path.join(home, "plugins", "test__mine");
+      expect(await command!.run(`add "${src}"`, c)).toContain("installed test/mine@1.0.0");
+      expect(await command!.run("", c)).toContain(`test/mine@1.0.0  user  from ${src}  added, after a restart`);
+      expect(await command!.run("remove test/mine", c)).toBe("Nothing was removed.");
+      expect(existsSync(dir)).toBe(true);
+      answer = "yes";
+      expect(await command!.run("remove test/mine", c)).toContain("Restart jade");
+      expect(existsSync(dir)).toBe(false);
+      // 不用 expect(…).rejects：Bun 等它的时候收不到子进程的输出，会一直卡着
+      expect(await command!.run("remove test/mine", c).catch((e: Error) => e.message)).toContain("not installed");
+    } finally {
+      process.argv[1] = ARGV1;
+    }
+  }, 60_000);
 });
 
 test("every service a bundled plugin looks up is declared in its plugin.json", async () => {

@@ -1,5 +1,7 @@
 // settings@1（jade/settings）的服务类型；只有类型，没有运行时值。
 
+import type { InstalledPlugin, PluginUpdate } from "../plugins/types.ts";
+
 /**
  * 插件的设置在界面上的一项（桌面版设置里的"插件"页照着画，不认识具体插件）。key 在一个插件里唯一；
  * disabled 是改不了的原因（例如这台机器不支持、被环境变量盖住）
@@ -37,6 +39,23 @@ export interface PluginSettingEntry {
   state: string;
   reason?: string;
   settings?: { title: string; description?: string; fields: SettingField[]; actions: boolean; error?: string };
+  /** 装着的第三方插件（不是自带的），能更新、停用、删除；plugins@1 没有提供者时没有 */
+  installed?: InstalledPlugin;
+}
+
+/** 对第三方插件做的事；改动在 jade 重启后生效 */
+export type ManageAction =
+  | { do: "add"; source: string }
+  /** 不给 id 时更新用户层的全部。force：覆盖装好后手动改过的 */
+  | { do: "update"; id?: string; project?: boolean; force?: boolean }
+  | { do: "remove"; id: string; project?: boolean }
+  | { do: "enable" | "disable"; id: string };
+
+export interface ManageResult {
+  /** 更新的结果，每个插件一条 */
+  updates?: PluginUpdate[];
+  /** 做完以后的列表，同 plugins() */
+  plugins: PluginSettingEntry[];
 }
 
 /** settings@1.set() / run() 返回的结果 */
@@ -58,4 +77,8 @@ export interface Settings {
   run?(plugin: string, key: string): Promise<SettingActionResult>;
   /** 正在执行的 action 最近一行进度文字 */
   progress?(plugin: string): string | undefined;
+  /** 安装、更新、删除、启用、停用第三方插件（经 plugins@1）；失败时 reject，消息是原因 */
+  manage?(action: ManageAction): Promise<ManageResult>;
+  /** 正在执行的 manage 最近一行进度文字 */
+  manageProgress?(): string | undefined;
 }

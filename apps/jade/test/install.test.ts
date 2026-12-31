@@ -55,6 +55,14 @@ async function world() {
 
 const versionOf = async (dir: string) => (JSON.parse(await readFile(path.join(dir, "plugin.json"), "utf8")) as { version: string }).version;
 
+test("a folder that is both the user's and the project's plugins (jade opened in the home folder) counts once, as the user's", async () => {
+  const w = await world();
+  const root = w.roots[1]!.root;
+  await addPlugin(await w.plugin("one", { id: "test/one" }), { root, cwd: w.src });
+  const { sources } = await discover([w.roots[1]!, { layer: "project", root }]);
+  expect(sources.map((s) => [s.manifest.id, s.layer])).toEqual([["test/one", "user"]]);
+});
+
 describe("parseSource", () => {
   test("an npm source that starts with - is refused: the package manager would read it as an option", async () => {
     const { home, opts } = await world();

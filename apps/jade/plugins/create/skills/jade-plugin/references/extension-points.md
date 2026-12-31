@@ -9,7 +9,7 @@ A service is taken with `ctx.service<T>("name@1")` and typed by `import type { T
 | show a tool's calls and results nicely | `renderers@1` `tool({ tool, summary, result })` in `process` | `renderers` | `todo` |
 | show a line in the conversation | emit an event in a hook, plus `renderers@1` `event(...)` | `renderers` | `schedule` |
 | notify or ask the user | `ui@1`: `notify`, `select`, `input` | `@uncarved/jade-api` (`UI`) | `ask` |
-| settings with switches and key fields | `settings@1` `register(panel)` in `process` | `settings` | `voice`, `web` |
+| settings with switches and key fields | `settings@1` `register(panel)` in `process`; give a command that does the same `page: "plugins"`, and the window does not list it | `settings` | `voice`, `web` |
 | run shell commands | `shell@1` `run(command, opts)` | `shell` | `checks` |
 | ask a model yourself | `models@1` `complete(request, opts)` | `models` | `titles` |
 | start a sub-agent from a tool | `ctx.session.spawn(...)` | `@uncarved/jade-api` | `task` |

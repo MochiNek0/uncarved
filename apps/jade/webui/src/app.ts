@@ -527,11 +527,11 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
 
   /**
    * 窗口里有自己界面的内置命令：输入框的 / 列表里不列，打出来照样能用。
-   * 侧栏和新会话（resume、clear）、回复上的复制按钮（copy）。
+   * 侧栏、新会话和改名（resume、clear、rename）、回复上的复制按钮（copy）、标题栏的后台任务（shells）。
    * 插件页、插件控件替代的命令（model、mode、plugins、suggest、computer、search、schedule、cost……）由各插件自己的
-   * page.commands、status.commands 声明（slots.hiddenCommands）。
+   * page.commands、composer.commands、status.commands 或命令的 page 声明（slots.replacesCommand）。
    */
-  const WINDOW_HAS = new Set(["resume", "clear", "copy"]);
+  const WINDOW_HAS = new Set(["resume", "clear", "rename", "copy", "shells"]);
 
   /** 不再重连（连上了、放弃了、用户关掉了工作区） */
   function endRecovery(ws: string) {
@@ -717,7 +717,7 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     update((a) => {
       const w = a.workspaces[ws];
       if (!w) return;
-      // 插件页藏起来的命令（slots.hiddenCommands）不在这里删：Composer 按它响应式地筛，页面拿掉后命令就回来
+      // 插件的界面替代的命令（slots.replacesCommand）不在这里删：Composer 按它响应式地筛，页面拿掉后命令就回来
       w.commands = Array.isArray(commands) ? commands.filter((c) => !WINDOW_HAS.has(c.name)) : undefined;
       w.completions = completions;
       w.keys = keys?.map((k) => k.key.toLowerCase());

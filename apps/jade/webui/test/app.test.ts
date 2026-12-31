@@ -608,7 +608,7 @@ test("the Plugins page lists every plugin via settings@1, changes settings and r
   const { cwd, spawn, home } = await setup([]);
   // 插件页声明替代的命令在对应插件加载后从 "/" 列表里隐去
   const disposers = [
-    slots.addPage({ id: "jade/settings", layer: "bundled" }, { id: "plugins", where: "settings", title: "Plugins", commands: ["plugins", "suggest", "computer", "search"], render: () => {} }),
+    slots.addPage({ id: "jade/settings", layer: "bundled" }, { id: "plugins", where: "settings", title: "Plugins", render: () => {} }),
     slots.addPage({ id: "jade/schedule", layer: "bundled" }, { id: "schedules", title: "Scheduled tasks", commands: ["schedule"], render: () => {} }),
     slots.addStatus({ id: "jade/cost", layer: "bundled" }, { id: "usage", commands: ["cost"], render: () => {} }),
   ];
@@ -628,11 +628,13 @@ test("the Plugins page lists every plugin via settings@1, changes settings and r
     expect(await rejected(serviceCall(app, ws, "settings@1", "set", ["jade/suggest", "nope", true]))).toContain("unknown setting nope");
     expect(await rejected(serviceCall(app, ws, "settings@1", "run", ["jade/suggest", "x"]))).toContain("no actions");
     await until(() => app.state.workspaces[ws]!.commands, "the commands");
-    // 窗口自己有界面的（WINDOW_HAS）从状态里去掉；插件页藏起来的（hiddenCommands）留在状态里，输入框的 / 列表按它筛
-    const names = app.state.workspaces[ws]!.commands!.map((c) => c.name);
-    expect(names).not.toContain("copy");
-    const shown = names.filter((n) => !slots.hiddenCommands().has(n));
-    // cost 由 jade/cost 的状态栏段声明（status.commands），其余由插件页声明（page.commands）
+    // 窗口自己有界面的（WINDOW_HAS）从状态里去掉；插件的界面替代的（replacesCommand）留在状态里，输入框的 / 列表按它筛
+    const commands = app.state.workspaces[ws]!.commands!;
+    for (const n of ["copy", "rename", "shells"]) expect(commands.map((c) => c.name)).not.toContain(n);
+    const shown = commands.filter((c) => !slots.replacesCommand(c)).map((c) => c.name);
+    // 界面里没有别的办法做的还列着
+    for (const n of ["compact", "undo", "rewind", "retry", "mcp", "skills", "memory", "checks"]) expect(shown).toContain(n);
+    // cost 由 jade/cost 的状态栏段声明（status.commands），其余由页声明（page.commands）或命令自己说（Command.page）
     for (const n of ["suggest", "computer", "search", "plugins", "schedule", "cost"]) expect(shown).not.toContain(n);
   } finally {
     app.shutdown();

@@ -28,6 +28,12 @@ export interface Command {
    * 例如 jade/sessions 的 /retry 给 { "turn-failed": "request again without adding a message" }。没有命令提起某种情况时前端什么都不提
    */
   suggest?: Partial<Record<CommandSituation, string>>;
+  /**
+   * 图形界面里能做同一件事的页的 id（web.page 登记的），例如设置项登记在 settings@1 的插件写 "plugins"（设置里的"插件"页）。
+   * 有这一页的界面不在 "/" 列表里列这条命令，打出来照样能用；没有这一页的（终端）照常列。
+   * 页是自己插件的，写在那一页的 commands 里也一样
+   */
+  page?: string;
   /** 字符串：显示给用户；{ prompt }：作为用户消息发给模型；不返回：什么也不做 */
   run(args: string, ctx: CommandContext): CommandResult | Promise<CommandResult>;
 }
@@ -78,7 +84,7 @@ export interface Commands {
   /** 按名字找（不分大小写） */
   get(name: string): CommandEntry | undefined;
   /** 全部命令，按名字排序 */
-  list(): { name: string; args?: string; description?: string; instant?: boolean; prefix?: string; prefixHint?: string; suggest?: Command["suggest"]; plugin: string }[];
+  list(): { name: string; args?: string; description?: string; instant?: boolean; prefix?: string; prefixHint?: string; suggest?: Command["suggest"]; page?: string; plugin: string }[];
   /** 用这个简写字符的命令 */
   byPrefix(prefix: string): CommandEntry | undefined;
   /**

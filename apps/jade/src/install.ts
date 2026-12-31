@@ -262,7 +262,8 @@ export async function removePlugin(id: string, opts: { root: string }): Promise<
   if (!(await lstat(dir).catch(() => undefined))) throw new Error(`${id} is not installed in ${root}`);
   // 先读出记录再删目录；记录文件坏了就什么都别动
   const records = await readRecords(root);
-  await removeDir(dir);
+  // 先整个挪开再删：插件正被占用（Windows 上 stdio 插件的进程开在这个目录里）时挪不动，什么都没删就报错，不留下删了一半的目录
+  const old = await moveAside(root, dir, id);
 
   const mine = (all: Record<string, InstallRecord>) => Object.keys(all).filter((k) => k === id || all[k]!.id === id || all[k]!.dir === path.basename(dir));
   if (mine(records).length > 0) {
@@ -270,6 +271,7 @@ export async function removePlugin(id: string, opts: { root: string }): Promise<
       for (const key of mine(now)) delete now[key];
     });
   }
+  await discard(old);
   return dir;
 }
 
@@ -328,16 +330,30 @@ async function replaceDir(root: string, target: string, incoming: string, opts: 
     await rename(incoming, target);
     return;
   }
-  const old = path.join(root, `.old-${randomBytes(4).toString("hex")}`);
-  await rename(target, old);
+  const old = await moveAside(root, target, opts.label);
   try {
     await rename(incoming, target);
   } catch (e) {
     await rename(old, target).catch(() => {});
     throw e;
   }
-  await removeDir(old);
+  await discard(old);
 }
+
+/** 把插件目录改名成 .old-*（发现插件时跳过点开头的目录），返回新的路径 */
+async function moveAside(root: string, dir: string, label: string): Promise<string> {
+  const old = path.join(root, `.old-${randomBytes(4).toString("hex")}`);
+  try {
+    await rename(dir, old);
+  } catch (e) {
+    if (!["EBUSY", "EPERM", "EACCES"].includes((e as NodeJS.ErrnoException).code ?? "")) throw e;
+    throw new Error(`${dir} is in use, probably by a running jade; run "jade plugins disable ${label}", restart jade, and try again (${(e as Error).message})`);
+  }
+  return old;
+}
+
+/** 删掉挪开的旧目录。事情已经做成了，删不干净只是多占一点地方，不算失败 */
+const discard = (old: string) => removeDir(old).catch(() => {});
 
 /** 链接（包括 Windows 的 junction）只删链接本身 */
 async function removeDir(p: string): Promise<void> {

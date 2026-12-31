@@ -141,6 +141,7 @@ export default definePlugin({
                 ...(ownsPrefix && c.prefix ? { prefix: c.prefix } : {}),
                 ...(ownsPrefix && c.prefixHint ? { prefixHint: c.prefixHint } : {}),
                 ...(c.suggest ? { suggest: { ...c.suggest } } : {}),
+                ...(typeof c.page === "string" && c.page ? { page: c.page } : {}),
                 plugin,
               };
             })

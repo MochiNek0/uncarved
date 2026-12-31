@@ -193,6 +193,7 @@ export default definePlugin({
 
     ctx.service<Commands>("commands@1")?.register({
       name: "suggest",
+      page: "plugins",
       args: "[on|off|model [name]]",
       description: "predict your next message after each turn (one more model request per turn), and which model predicts",
       // 只改插件自己的设置

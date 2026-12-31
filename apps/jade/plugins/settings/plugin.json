@@ -1,6 +1,6 @@
 {
   "id": "jade/settings",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api": "^2",
   "entry": "./index.ts",
   "client": "./client.js",
@@ -10,11 +10,10 @@
       "where": "settings",
       "order": 20,
       "icon": "plugin",
-      "title": { "en": "Plugins", "zh": "插件" },
-      "commands": ["plugins", "suggest", "computer", "search"]
+      "title": { "en": "Plugins", "zh": "插件" }
     }
   ],
   "provides": ["settings@1"],
-  "exposes": {"settings@1": ["plugins", "set", "run", "progress"]},
-  "optional": ["jade@1"]
+  "exposes": {"settings@1": ["plugins", "set", "run", "progress", "manage", "manageProgress"]},
+  "optional": ["jade@1", "plugins@1"]
 }

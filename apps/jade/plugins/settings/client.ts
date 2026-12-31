@@ -3,7 +3,7 @@
 // 停用 jade/settings 时这一页自然不存在。
 
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
-import type { PluginSettingEntry, SettingActionResult, SettingField } from "./types.ts";
+import type { ManageAction, ManageResult, PluginSettingEntry, SettingActionResult, SettingField } from "./types.ts";
 import { settingField, settingText } from "./zh.ts";
 
 const EN = {
@@ -13,7 +13,30 @@ const EN = {
   pluginSettings: "Plugin settings",
   pluginSettingsHint: "Changes are saved at once, in the jade home folder, and apply in every folder.",
   noSettings: "No plugin has settings.",
-  allPlugins: "All plugins",
+  installed: "Installed plugins",
+  installedHint: "Plugins you added. They run with all the permissions of your account, so only install ones you trust.",
+  noInstalled: "You have not installed any plugins.",
+  source: "npm package, git repository or local folder",
+  install: "Install",
+  update: "Update",
+  updateAll: "Update all",
+  confirmRemove: "Remove this plugin?",
+  cancel: "Cancel",
+  overwrite: "Replace my changes",
+  modified: "Its files were changed by hand after it was installed, so it was not updated.",
+  updated: (from: string, to: string) => (from && to && from !== to ? `Updated ${from} → ${to}` : "Updated"),
+  current: "Already up to date",
+  allCurrent: "Everything is up to date.",
+  byHand: "put there by hand; update it by hand",
+  linked: (dir: string) => `linked to ${dir}`,
+  enable: (id: string) => `Load ${id}`,
+  working: "Working…",
+  needsRestart: "Changes to plugins take effect after a restart.",
+  needsRestartWorkspace: "Changes to plugins take effect after a restart. Other workspaces use them the next time they start; what a plugin adds to this page changes after you restart jade --web.",
+  restart: "Restart Jade",
+  restartWorkspace: "Restart workspace",
+  changes: { added: "after restart", updated: "updated, after restart", removed: "removed, after restart", enabled: "on after restart", disabled: "off after restart" } as Record<string, string>,
+  allPlugins: "Built-in plugins",
   loaded: (n: number, inactive: number) => `${n} loaded this time${inactive ? ` · ${inactive} not active` : ""}`,
   search: "Search plugins",
   noMatch: "No plugin matches.",
@@ -31,7 +54,30 @@ const ZH: typeof EN = {
   pluginSettings: "插件设置",
   pluginSettingsHint: "改动马上保存在 jade 主目录里，所有文件夹都生效。",
   noSettings: "没有插件有设置项。",
-  allPlugins: "全部插件",
+  installed: "已安装的插件",
+  installedHint: "你自己装的插件。它们有你账号的全部权限，只装信得过的。",
+  noInstalled: "还没有安装插件。",
+  source: "npm 包、git 仓库或本地文件夹",
+  install: "安装",
+  update: "更新",
+  updateAll: "全部更新",
+  confirmRemove: "删除这个插件？",
+  cancel: "取消",
+  overwrite: "覆盖我的改动",
+  modified: "安装后它的文件被手动改过，所以没有更新。",
+  updated: (from, to) => (from && to && from !== to ? `已更新 ${from} → ${to}` : "已更新"),
+  current: "已经是最新的",
+  allCurrent: "都是最新的。",
+  byHand: "手动放进去的，要手动更新",
+  linked: (dir) => `链接到 ${dir}`,
+  enable: (id) => `加载 ${id}`,
+  working: "处理中…",
+  needsRestart: "插件的改动重启后生效。",
+  needsRestartWorkspace: "插件的改动重启后生效。其他工作区下次启动时生效；插件加在这个页面上的部分，要重启 jade --web 才会变。",
+  restart: "重启 Jade",
+  restartWorkspace: "重启工作区",
+  changes: { added: "重启后生效", updated: "已更新，重启后生效", removed: "已删除，重启后生效", enabled: "重启后启用", disabled: "重启后停用" },
+  allPlugins: "自带插件",
   loaded: (n, inactive) => `这次加载了 ${n} 个${inactive ? ` · ${inactive} 个未启用` : ""}`,
   search: "搜索插件",
   noMatch: "没有匹配的插件。",
@@ -388,6 +434,244 @@ function renderPluginCard(
   return card;
 }
 
+/** 装着的第三方插件：安装、更新、停用、删除，改完提示重启 */
+function renderInstalled(root: HTMLElement, ctx: WebContext, initial: PluginSettingEntry[], onReload: () => void): () => void {
+  let list = initial;
+  let disposed = false;
+  let source = "";
+  /** 正在做的事：add、all 或插件目录 */
+  let busy: string | undefined;
+  let line: string | undefined;
+  let poll: ReturnType<typeof setInterval> | undefined;
+  let confirming: string | undefined;
+  /** 插件目录（或 add、all）→ 上一次做的结果 */
+  const notes = new Map<string, { text: string; error?: boolean; overwrite?: boolean }>();
+  let lineEl: HTMLElement | undefined;
+  /** 正在拨的开关要去的样子：点了马上滑过去，不等做完 */
+  let flipping: boolean | undefined;
+
+  /**
+   * 进度、做成了的结果、要重启的提示都盖在原来那行字上，不另起一行：不然每次出现、消失，下面的列表都要跳一下。
+   * 原来的字留着占位（看不见），所以高度也不变。over 是不忙的时候盖上去的
+   */
+  const swap = (working: boolean, text: string, over?: { icon: string; text: string; title?: string }): HTMLElement => {
+    const el = h("span", { className: "set-row-hint plugin-swap" }, h("span", { text }));
+    el.title = text;
+    if (!working && !over) return el;
+    el.classList.add("covered");
+    const words = h("span", { text: working ? (line ?? msg(ctx.locale).working) : over!.text });
+    if (working) lineEl = words;
+    else el.title = over!.title ?? over!.text;
+    el.append(h("span", { className: "plugin-progress" }, working ? ctx.icon("busy", { size: 13, spin: true }) : ctx.icon(over!.icon, { size: 13 }), words));
+    return el;
+  };
+  /** 做成了的结果：盖在 key 那一行上 */
+  const done = (key: string) => {
+    const n = notes.get(key);
+    return n && !n.error ? { icon: "done", text: n.text } : undefined;
+  };
+
+  const run = async (key: string, action: ManageAction): Promise<void> => {
+    if (busy) return;
+    busy = key;
+    line = undefined;
+    confirming = undefined;
+    flipping = action.do === "enable" ? true : action.do === "disable" ? false : undefined;
+    redrawMoving(root, draw);
+    poll = setInterval(() => {
+      void ctx
+        .call<string | undefined>("settings@1", "manageProgress")
+        .then((l) => {
+          if (disposed || !busy || !l) return;
+          line = l;
+          if (lineEl) lineEl.textContent = l;
+        })
+        .catch(() => {});
+    }, 350);
+    // 上一次的结果等这次做完才换掉，不先消失一下
+    const settle = () => (key === "all" ? notes.clear() : void notes.delete(key));
+    try {
+      const r = await ctx.call<ManageResult>("settings@1", "manage", [action]);
+      if (disposed) return;
+      settle();
+      list = r.plugins;
+      if (action.do === "add") source = "";
+      const m = msg(ctx.locale);
+      for (const u of r.updates ?? []) {
+        const at = list.find((p) => p.installed?.id === u.id && (key === "all" ? p.layer === "user" : p.dir === key))?.dir ?? key;
+        if (u.status === "updated") notes.set(at, { text: m.updated(u.from ?? "", u.to ?? "") });
+        else if (u.status === "modified") notes.set(at, { text: m.modified, error: true, overwrite: true });
+        else if (u.status === "failed" || u.status === "unmanaged") notes.set(at, { text: u.error ?? u.status, error: true });
+        else if (key !== "all") notes.set(at, { text: m.current });
+      }
+      if (key === "all" && notes.size === 0) notes.set("all", { text: m.allCurrent });
+    } catch (e) {
+      if (disposed) return;
+      settle();
+      notes.set(key, { text: errMsg(e), error: true });
+    } finally {
+      clearInterval(poll);
+      if (!disposed) {
+        busy = undefined;
+        flipping = undefined;
+        redrawMoving(root, draw);
+      }
+    }
+  };
+
+  const restart = async () => {
+    if (busy) return;
+    busy = "restart";
+    draw();
+    try {
+      const ok = await ctx.restart();
+      if (disposed) return;
+      if (ok) return onReload();
+    } catch (e) {
+      if (disposed) return;
+      notes.set("restart", { text: errMsg(e), error: true });
+    }
+    busy = undefined;
+    draw();
+  };
+
+  const noteRow = (key: string, after?: HTMLElement) => {
+    const n = notes.get(key);
+    // 失败的原因可能很长，要看全：另起一行
+    return n?.error ? h("div", { className: "form-error" }, h("span", { text: n.text }), after ? " " : undefined, after) : undefined;
+  };
+
+  const row = (p: PluginSettingEntry): HTMLElement => {
+    const m = msg(ctx.locale);
+    const it = p.installed!;
+    const project = it.layer === "project";
+    const gone = it.change === "removed";
+    const overwrite = h("button", { className: "link", disabled: Boolean(busy), text: m.overwrite });
+    overwrite.addEventListener("click", () => void run(p.dir, { do: "update", id: it.id, project, force: true }));
+
+    const actions = h("div", { className: "plugin-actions" });
+    if (confirming === p.dir) {
+      const yes = h("button", { className: "danger small", disabled: Boolean(busy), text: m.remove });
+      yes.addEventListener("click", () => void run(p.dir, { do: "remove", id: it.id, project }));
+      const no = h("button", { className: "small", text: m.cancel });
+      no.addEventListener("click", () => {
+        confirming = undefined;
+        draw();
+      });
+      actions.append(h("span", { className: "t-dim", text: m.confirmRemove }), yes, no);
+    } else if (!gone) {
+      if (it.kind && it.kind !== "link") {
+        const up = h("button", { className: "small", disabled: Boolean(busy), text: m.update });
+        up.addEventListener("click", () => void run(p.dir, { do: "update", id: it.id, project }));
+        actions.append(up);
+      }
+      const del = h("button", { className: "link danger", disabled: Boolean(busy), text: m.remove });
+      del.addEventListener("click", () => {
+        confirming = p.dir;
+        draw();
+      });
+      const on = busy === p.dir && flipping !== undefined ? flipping : it.enabled;
+      const sw = h(
+        "button",
+        { className: `switch ${on ? "on" : ""}`, role: "switch", ariaChecked: String(on), ariaLabel: m.enable(it.id), disabled: Boolean(busy) },
+        h("span", { className: "switch-knob" }),
+      );
+      sw.addEventListener("click", () => void run(p.dir, { do: it.enabled ? "disable" : "enable", id: it.id }));
+      actions.append(del, sw);
+    }
+
+    const from = it.kind === "link" ? m.linked(it.source ?? "") : (it.source ?? m.byHand);
+    // 停用是用户自己选的，开关已经说明了；别的原因（启动失败、不兼容……）要写出来
+    const failed = p.state !== "active" && p.state !== "added" && !(p.state === "disabled" && !p.reason?.startsWith("disabled after"));
+    return h(
+      "div",
+      { className: "plugin-row installed", title: p.dir },
+      h("span", { className: `state-dot ${p.state === "active" ? "ok" : "off"}` }),
+      h(
+        "span",
+        { className: "plugin-row-text" },
+        h(
+          "span",
+          { className: "plugin-row-name" },
+          h("span", { className: "plugin-name mono", text: it.id }),
+          h("span", { className: "t-dim plugin-version", text: it.version ? `v${it.version}` : "" }),
+          project ? h("span", { className: "tag", text: m.layers.project ?? "project" }) : undefined,
+          it.change ? h("span", { className: "tag", text: m.changes[it.change] ?? it.change }) : undefined,
+          failed ? h("span", { className: "tag warn", text: m.states[p.state] ?? p.state }) : undefined,
+        ),
+        swap(busy === p.dir, from, done(p.dir)),
+        failed && p.reason ? h("span", { className: "set-row-hint", text: p.reason }) : undefined,
+        noteRow(p.dir, notes.get(p.dir)?.overwrite ? overwrite : undefined),
+      ),
+      actions,
+    );
+  };
+
+  function draw() {
+    const m = msg(ctx.locale);
+    const input = h("input", { disabled: Boolean(busy), ariaLabel: m.source });
+    const had = root.contains(root.ownerDocument.activeElement) && root.ownerDocument.activeElement instanceof HTMLInputElement;
+    root.textContent = "";
+    root.classList.toggle("plugin-busy", busy !== undefined);
+    lineEl = undefined;
+    const mine = list.filter((p) => p.installed).sort((a, b) => a.installed!.id.localeCompare(b.installed!.id));
+
+    const all = h("button", { className: "small", disabled: Boolean(busy), text: m.updateAll });
+    all.addEventListener("click", () => void run("all", { do: "update" }));
+    const updatable = mine.some((p) => p.layer === "user" && p.installed!.kind && p.installed!.kind !== "link" && p.installed!.change !== "removed");
+    const app = ctx.restarts === "app";
+    const changed = mine.some((p) => p.installed!.change);
+    const again = h("button", { className: "small", disabled: Boolean(busy), text: app ? m.restart : m.restartWorkspace });
+    again.addEventListener("click", () => void restart());
+    // 用不上的按钮只藏起来，位置一直留着：出现时别的都不动
+    all.style.visibility = updatable ? "" : "hidden";
+    again.style.visibility = changed ? "" : "hidden";
+    const waiting = changed ? { icon: "info", text: m.needsRestart, title: app ? m.needsRestart : m.needsRestartWorkspace } : undefined;
+    root.append(
+      h(
+        "div",
+        { className: "set-head" },
+        h("div", { className: "plugin-head" }, h("div", { className: "set-title", text: m.installed }), swap(busy === "all" || busy === "add" || busy === "restart", m.installedHint, waiting ?? done("all"))),
+        h("div", { className: "plugin-actions" }, again, all),
+      ),
+    );
+
+    input.value = source;
+    input.placeholder = m.source;
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    const add = h("button", { className: "primary small", disabled: Boolean(busy) || !source.trim(), text: m.install });
+    const install = () => {
+      if (source.trim()) void run("add", { do: "add", source: source.trim() });
+    };
+    input.addEventListener("input", () => {
+      source = input.value;
+      add.disabled = Boolean(busy) || !source.trim();
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) install();
+    });
+    add.addEventListener("click", install);
+    root.append(h("div", { className: "plugin-add" }, h("label", { className: "search-field" }, input), add));
+
+    for (const key of ["add", "all", "restart"]) {
+      const n = noteRow(key);
+      if (n) root.append(n);
+    }
+
+    if (mine.length === 0) root.append(h("div", { className: "set-empty", text: m.noInstalled }));
+    else root.append(h("div", { className: "list-card" }, ...mine.map(row)));
+
+    if (had && !input.disabled) input.focus();
+  }
+
+  draw();
+  return () => {
+    disposed = true;
+    clearInterval(poll);
+  };
+}
+
 function renderPluginsPage(root: HTMLElement, ctx: WebContext): () => void {
   let plugins: PluginSettingEntry[] | undefined;
   let failed: string | undefined;
@@ -461,6 +745,11 @@ function renderPluginsPage(root: HTMLElement, ctx: WebContext): () => void {
       return;
     }
 
+    const installedSection = h("section", { className: "set-section" });
+    subCleanups.push(renderInstalled(installedSection, ctx, plugins, () => void load()));
+    root.append(installedSection);
+
+    const builtIn = plugins.filter((p) => !p.installed);
     const configurable = plugins.filter((p) => p.settings && p.id);
     const settingsSection = h(
       "section",
@@ -482,7 +771,7 @@ function renderPluginsPage(root: HTMLElement, ctx: WebContext): () => void {
     }
     root.append(settingsSection);
 
-    const inactive = plugins.filter((p) => p.state !== "active").length;
+    const inactive = builtIn.filter((p) => p.state !== "active").length;
     const searchInput = h("input");
     searchInput.value = query;
     searchInput.placeholder = m.search;
@@ -490,9 +779,9 @@ function renderPluginsPage(root: HTMLElement, ctx: WebContext): () => void {
     const listCard = h("div", { className: "list-card" });
     searchInput.addEventListener("input", () => {
       query = searchInput.value;
-      if (plugins) drawList(listCard, plugins);
+      drawList(listCard, builtIn);
     });
-    drawList(listCard, plugins);
+    drawList(listCard, builtIn);
 
     root.append(
       h(
@@ -501,7 +790,7 @@ function renderPluginsPage(root: HTMLElement, ctx: WebContext): () => void {
         h(
           "div",
           { className: "set-head" },
-          h("div", undefined, h("div", { className: "set-title", text: m.allPlugins }), h("div", { className: "set-row-hint", text: m.loaded(plugins.length, inactive) })),
+          h("div", undefined, h("div", { className: "set-title", text: m.allPlugins }), h("div", { className: "set-row-hint", text: m.loaded(builtIn.length, inactive) })),
           h("label", { className: "search-field" }, ctx.icon("search", { size: 14 }), searchInput),
         ),
         listCard,
@@ -535,7 +824,6 @@ export default function (web: WebAPI) {
     order: 20,
     icon: "plugin",
     title: (loc) => msg(loc).title,
-    commands: ["plugins", "suggest", "computer", "search"],
     render: renderPluginsPage,
   });
 }

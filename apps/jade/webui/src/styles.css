@@ -5856,6 +5856,84 @@ button.switch.on .switch-knob {
   display: flex;
   flex-direction: column;
 }
+/* 装着的第三方插件：安装框一行，每个插件右边是更新、删除、开关 */
+.plugin-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.plugin-add .search-field {
+  flex: 1;
+  min-width: 0;
+}
+.plugin-add .search-field input {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
+.plugin-row.installed {
+  padding: 12px 16px;
+}
+.plugin-row.installed .plugin-row-text {
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+.plugin-row-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  /* 有没有标签都一样高 */
+  min-height: 24px;
+}
+.plugin-row-name .plugin-version {
+  min-width: 0;
+}
+.plugin-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+/* 进度盖在原来那行字上，只占一行：出现、消失时下面的都不动 */
+.plugin-swap {
+  position: relative;
+  display: block;
+}
+/* 来源只占一行（悬停看全文）：右边换成删除的确认时不会挤得换行 */
+.plugin-row .plugin-swap > :first-child {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.plugin-swap.covered > :first-child {
+  visibility: hidden;
+}
+.plugin-progress {
+  position: absolute;
+  inset: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.plugin-progress .icon {
+  flex: none;
+}
+.plugin-progress > :last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 忙的时候按钮不能点，但不整片变灰再变回来 */
+.plugin-busy :is(.set-head, .plugin-row) button:disabled {
+  opacity: 1;
+}
+.plugin-head {
+  flex: 1;
+  min-width: 0;
+}
 .plugin-name {
   font-family: var(--mono);
   font-size: var(--text-sm);
@@ -5908,6 +5986,13 @@ button.switch.on .switch-knob {
   }
   .plugin-card input {
     height: 40px;
+  }
+  .plugin-row.installed {
+    flex-wrap: wrap;
+  }
+  .plugin-row.installed .plugin-actions {
+    width: 100%;
+    justify-content: flex-end;
   }
   .set-row-hint {
     overflow-wrap: anywhere;

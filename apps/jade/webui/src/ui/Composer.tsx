@@ -245,8 +245,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   const commandPicks = createMemo<Pick[]>((prev) => {
     const q = commandQuery()?.toLowerCase();
     if (q === undefined) return [];
-    const hidden = slots.hiddenCommands();
-    const all = (w()?.commands ?? []).filter((c) => !hidden.has(c.name));
+    const all = (w()?.commands ?? []).filter((c) => !slots.replacesCommand(c));
     const starts = all.filter((c) => c.name.toLowerCase().startsWith(q));
     const contains = all.filter((c) => !c.name.toLowerCase().startsWith(q) && c.name.toLowerCase().includes(q));
     return samePicks(

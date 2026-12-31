@@ -328,7 +328,7 @@ export function createSlotRegistry() {
         }
         return [...map.entries()].map(([key, { label }]) => ({ key, label }));
       },
-      /** 已登记的页声明替代了的斜杠命令名 */
+      /** 已登记的页、输入框控件、状态栏段声明替代了的斜杠命令名；命令自己说的（CommandInfo.page）见 replacesCommand */
       hiddenCommands(): Set<string> {
         const out = new Set<string>();
         for (const p of registry.pages()) {
@@ -337,7 +337,14 @@ export function createSlotRegistry() {
         for (const x of registry.status()) {
           for (const c of x.commands ?? []) out.add(c);
         }
+        for (const x of registry.composer()) {
+          for (const c of x.commands ?? []) out.add(c);
+        }
         return out;
+      },
+      /** 界面里有做同一件事的地方，"/" 列表里不用列这条命令 */
+      replacesCommand(c: { name: string; page?: string }): boolean {
+        return registry.hiddenCommands().has(c.name) || (c.page !== undefined && (registry.page(c.page, "settings") ?? registry.page(c.page, "sidebar")) !== undefined);
       },
       /** 以事务方式激活一个插件的浏览器入口；抛错时回滚它已登记的全部插槽 */
       /**

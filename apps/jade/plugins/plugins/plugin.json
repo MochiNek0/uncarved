@@ -1,7 +1,8 @@
 {
   "id": "jade/plugins",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api": "^2",
   "entry": "./index.ts",
+  "provides": ["plugins@1"],
   "requires": ["commands@1", "jade@1"]
 }

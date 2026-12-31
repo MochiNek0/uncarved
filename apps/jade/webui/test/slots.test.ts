@@ -256,9 +256,18 @@ describe("slot registry", () => {
     expect(pages.map((p) => p.id)).toEqual(["models", "plugins", "permissions"]);
     expect(pages.map((p) => resolveText(p.title, "en"))).toEqual(["Models", "Plugins", "Permissions"]);
     expect(pages.map((p) => resolveText(p.title, "zh"))).toEqual(["模型", "插件", "权限"]);
-    for (const cmd of ["model", "mode", "plugins", "suggest", "computer", "search"]) {
+    for (const cmd of ["model", "mode"]) {
       expect(reg.hiddenCommands().has(cmd)).toBe(true);
     }
+    // 设置项在"插件"页的命令由命令自己说（Command.page）：设置页不认识别的插件的命令；那一页没有时照常列
+    const suggest = { name: "suggest", page: "plugins" };
+    expect(reg.replacesCommand(suggest)).toBe(true);
+    expect(reg.replacesCommand({ name: "compact" })).toBe(false);
+    expect(createSlotRegistry().replacesCommand(suggest)).toBe(false);
+    const off = reg.addComposer({ id: "jade/roles", layer: "bundled" }, { id: "role", title: "Mode", commands: ["role"], run: () => {} });
+    expect(reg.replacesCommand({ name: "role" })).toBe(true);
+    off();
+    expect(reg.replacesCommand({ name: "role" })).toBe(false);
 
     // models/price-draft 正常往返与错误校验
     const p = { currency: "CNY" as const, input: 2, output: 8, rules: [{ times: [{ from: "00:30", to: "08:30" }], scale: 0.5 }] };

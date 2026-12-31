@@ -160,6 +160,8 @@ export interface WebComposerAction {
    * "top"：输入框外面、紧挨着它的上方，靠左排成一行，没画东西时不占地方；整个会话的选择用它（jade/roles 的模式）
    */
   align?: "left" | "right" | "above" | "top";
+  /** 由这个控件替代的斜杠命令名（输入框 "/" 补全里不列，打出来照样能用；同 WebPage.commands） */
+  commands?: readonly string[];
   /** 返回 false 时隐藏 */
   when?(ctx: WebContext): boolean;
   /** 按钮模式：点一下执行；和 render 二选一 */

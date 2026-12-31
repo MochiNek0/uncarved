@@ -7,7 +7,7 @@ import type { SettingField, Settings } from "./types.ts";
 export default async function checkSettings(settings: Settings): Promise<void> {
   assert.equal(typeof settings.register, "function", "settings.register is a function");
   assert.equal(typeof settings.list, "function", "settings.list is a function");
-  for (const m of ["plugins", "set", "run", "progress"] as const) assert.ok(settings[m] === undefined || typeof settings[m] === "function", `settings.${m} is a function when present`);
+  for (const m of ["plugins", "set", "run", "progress", "manage", "manageProgress"] as const) assert.ok(settings[m] === undefined || typeof settings[m] === "function", `settings.${m} is a function when present`);
   assert.throws(() => settings.register({ title: "", fields: () => [], set: () => {} }), "a panel needs a title");
 
   let on = false;

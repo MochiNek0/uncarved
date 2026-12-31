@@ -2,12 +2,16 @@
 // 检查在 src/contracts/（核心定义的约定，例如 ui@1）和 plugins/<name>/contract.ts（插件的约定）里，不依赖测试框架，
 // 第三方插件可以拿同一份检查自己。每份检查还要能认出一个故意违反约定的实现，免得它什么也没查。
 
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { conform } from "./contract-host.ts";
 
 const ROOT = path.resolve(import.meta.dir, "..");
+// plugins@1 另起一个和自己同一个入口的 jade：测试进程的入口不是 jade
+const argv1 = process.argv[1]!;
+process.argv[1] = path.join(ROOT, "bin/jade.js");
+afterAll(() => void (process.argv[1] = argv1));
 const kit = (p: string) => path.join(ROOT, p);
 const check = async (p: string) => (await import(kit(p))).default as (svc: unknown) => Promise<void>;
 
@@ -176,6 +180,12 @@ const KITS: Record<string, { kit: string; providers: [plugin: string, flags?: st
       let m = "a";
       return { current: () => m, list: () => [{ name: "a", description: "" }, { name: "b", description: "" }], set: (x: string) => void (m = x), cycle: () => (m = m === "a" ? "b" : "a"), subscribe: () => () => {} };
     },
+  },
+  "plugins@1": {
+    kit: "plugins/plugins/contract.ts",
+    providers: [["jade/plugins"]],
+    // 什么名字都收
+    broken: () => ({ installed: async () => [], add: async () => "", update: async () => [], remove: async () => "", enable: async () => "", disable: async () => "" }),
   },
   "settings@1": {
     kit: "plugins/settings/contract.ts",

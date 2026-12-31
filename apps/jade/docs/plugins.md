@@ -50,6 +50,12 @@ jade plugins enable <id>    # 恢复被自动停用的插件
 jade plugins disable <id>
 ```
 
+不用命令行也行，改动都在重启 jade 后生效：
+
+- 网页和桌面版：设置 → 插件 → "已安装的插件"，可以安装、更新（单个或全部）、停用、删除，页上有重启按钮。装好后手动改过的插件不会被更新覆盖，除非你点"覆盖我的改动"。
+- 终端：`/plugins add|update|remove|enable|disable …`，参数和命令行一样；`/plugins` 的最后列出你装的插件和它们的来源。
+
+
 `<来源>` 支持：本地目录、npm 包（`name@版本`、`@scope/name`、`npm:<spec>`、`.tgz`）、git 仓库（`https://…`、`git@…`、`github:user/repo`、`user/repo`，可带 `#分支/tag/提交`）。`--project` 装进仓库的 `.jade/plugins`（随代码分发，首次加载需确认）；`--link` 把本地目录链接进来，开发插件用。
 
 安装不执行插件代码（npm 依赖用 `--ignore-scripts`），失败不会留下装了一半的插件。连续 3 次启动都在激活阶段失败的插件会被自动停用。

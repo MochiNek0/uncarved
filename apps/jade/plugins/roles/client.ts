@@ -174,5 +174,5 @@ function render(root: HTMLElement, ctx: WebContext): () => void {
 }
 
 export default function (web: WebAPI) {
-  web.composer({ id: "role", title: (loc) => msg(loc).title, align: "top", order: 0, when: (ctx) => ctx.cwd !== undefined, render });
+  web.composer({ id: "role", title: (loc) => msg(loc).title, align: "top", order: 0, commands: ["role"], when: (ctx) => ctx.cwd !== undefined, render });
 }

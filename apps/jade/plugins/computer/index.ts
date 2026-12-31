@@ -408,6 +408,7 @@ export default definePlugin({
 
     ctx.service<Commands>("commands@1")?.register({
       name: "computer",
+      page: "plugins",
       args: "[on|off|speech [languages]|browser [hide]|profile [number|auto]]",
       description: "computer use (beta): the model sees the screen and uses the mouse and keyboard",
       instant: true,

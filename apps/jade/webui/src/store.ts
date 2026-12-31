@@ -157,6 +157,8 @@ export interface CommandInfo {
   description?: string;
   prefix?: string;
   prefixHint?: string;
+  /** 能做同一件事的页的 id（commands@1 的 Command.page）；有这一页时不列 */
+  page?: string;
 }
 
 export interface CompletionInfo {

@@ -134,6 +134,12 @@ export interface Command {
    * 例如 jade/sessions 的 /retry 给 { "turn-failed": "request again without adding a message" }。没有命令提起某种情况时前端什么都不提
    */
   suggest?: Partial<Record<CommandSituation, string>>;
+  /**
+   * 图形界面里能做同一件事的页的 id（web.page 登记的），例如设置项登记在 settings@1 的插件写 "plugins"（设置里的"插件"页）。
+   * 有这一页的界面不在 "/" 列表里列这条命令，打出来照样能用；没有这一页的（终端）照常列。
+   * 页是自己插件的，写在那一页的 commands 里也一样
+   */
+  page?: string;
   /** 字符串：显示给用户；{ prompt }：作为用户消息发给模型；不返回：什么也不做 */
   run(args: string, ctx: CommandContext): CommandResult | Promise<CommandResult>;
 }
@@ -184,7 +190,7 @@ export interface Commands {
   /** 按名字找（不分大小写） */
   get(name: string): CommandEntry | undefined;
   /** 全部命令，按名字排序 */
-  list(): { name: string; args?: string; description?: string; instant?: boolean; prefix?: string; prefixHint?: string; suggest?: Command["suggest"]; plugin: string }[];
+  list(): { name: string; args?: string; description?: string; instant?: boolean; prefix?: string; prefixHint?: string; suggest?: Command["suggest"]; page?: string; plugin: string }[];
   /** 用这个简写字符的命令 */
   byPrefix(prefix: string): CommandEntry | undefined;
   /**
@@ -729,6 +735,64 @@ export interface Office {
 }
 ```
 
+## plugins/plugins/types.ts
+
+```ts
+// plugins@1（jade/plugins）的服务类型；只有类型，没有运行时值。
+
+/** 装着的一个插件（用户层或项目层，不含自带的） */
+export interface InstalledPlugin {
+  /** 交给 update、remove、enable、disable 的名字：插件 id；清单坏了读不出 id 时按目录名推 */
+  id: string;
+  /** 磁盘上的版本；清单读不出时没有 */
+  version?: string;
+  layer: "user" | "project";
+  dir: string;
+  /** 从哪里装的（用户写的来源）；手动放进去的没有 */
+  source?: string;
+  kind?: "local" | "npm" | "git" | "link";
+  /** 下次启动加载它：没有被停用（包括因为连续崩溃自动停用的） */
+  enabled: boolean;
+  /** 磁盘上的和这次启动加载的不一样：重启 jade 后才生效的改动 */
+  change?: "added" | "updated" | "removed" | "enabled" | "disabled";
+}
+
+/**
+ * 更新一个插件的结果。current：已经是最新；linked：链接来的本地目录，不用更新；unmanaged：手动放进去的，不知道来源；
+ * modified：装好后被手动改过，没有动它（force 才覆盖）
+ */
+export interface PluginUpdate {
+  id: string;
+  status: "updated" | "current" | "linked" | "unmanaged" | "modified" | "failed";
+  from?: string;
+  to?: string;
+  error?: string;
+}
+
+export interface ManageOptions {
+  /** 当前工作目录的 .jade/plugins，不写是 $JADE_HOME/plugins */
+  project?: boolean;
+  signal?: AbortSignal;
+  /** 进度（下载、装依赖） */
+  log?(line: string): void;
+}
+
+/**
+ * plugins@1：管理装着的第三方插件，和 `jade plugins …` 是同一套代码。改动都在 jade 重启后生效。
+ * 失败时 reject，消息是给人看的原因
+ */
+export interface Plugins {
+  installed(): Promise<InstalledPlugin[]>;
+  /** 从本地目录、npm 包或 git 仓库安装；返回给人看的结果 */
+  add(source: string, opts?: ManageOptions & { force?: boolean }): Promise<string>;
+  /** 按安装来源重新下载；ids 是空的时更新这一层全部。单个插件失败写在它自己的结果里，不 reject */
+  update(ids: readonly string[], opts?: ManageOptions & { force?: boolean }): Promise<PluginUpdate[]>;
+  remove(id: string, opts?: ManageOptions): Promise<string>;
+  enable(id: string): Promise<string>;
+  disable(id: string): Promise<string>;
+}
+```
+
 ## plugins/prompts/types.ts
 
 ```ts
@@ -996,6 +1060,8 @@ export interface SessionIndex {
 ```ts
 // settings@1（jade/settings）的服务类型；只有类型，没有运行时值。
 
+import type { InstalledPlugin, PluginUpdate } from "../plugins/types.ts";
+
 /**
  * 插件的设置在界面上的一项（桌面版设置里的"插件"页照着画，不认识具体插件）。key 在一个插件里唯一；
  * disabled 是改不了的原因（例如这台机器不支持、被环境变量盖住）
@@ -1033,6 +1099,23 @@ export interface PluginSettingEntry {
   state: string;
   reason?: string;
   settings?: { title: string; description?: string; fields: SettingField[]; actions: boolean; error?: string };
+  /** 装着的第三方插件（不是自带的），能更新、停用、删除；plugins@1 没有提供者时没有 */
+  installed?: InstalledPlugin;
+}
+
+/** 对第三方插件做的事；改动在 jade 重启后生效 */
+export type ManageAction =
+  | { do: "add"; source: string }
+  /** 不给 id 时更新用户层的全部。force：覆盖装好后手动改过的 */
+  | { do: "update"; id?: string; project?: boolean; force?: boolean }
+  | { do: "remove"; id: string; project?: boolean }
+  | { do: "enable" | "disable"; id: string };
+
+export interface ManageResult {
+  /** 更新的结果，每个插件一条 */
+  updates?: PluginUpdate[];
+  /** 做完以后的列表，同 plugins() */
+  plugins: PluginSettingEntry[];
 }
 
 /** settings@1.set() / run() 返回的结果 */
@@ -1054,6 +1137,10 @@ export interface Settings {
   run?(plugin: string, key: string): Promise<SettingActionResult>;
   /** 正在执行的 action 最近一行进度文字 */
   progress?(plugin: string): string | undefined;
+  /** 安装、更新、删除、启用、停用第三方插件（经 plugins@1）；失败时 reject，消息是原因 */
+  manage?(action: ManageAction): Promise<ManageResult>;
+  /** 正在执行的 manage 最近一行进度文字 */
+  manageProgress?(): string | undefined;
 }
 ```
 
@@ -1468,4 +1555,4 @@ export interface Withdraw {
 
 ## plugins/*/contract
 
-每个导出默认函数 `(service: unknown) => Promise<void>`：`./plugins/activity/contract`、`./plugins/approval/contract`、`./plugins/commands/contract`、`./plugins/compact/contract`、`./plugins/completions/contract`、`./plugins/cost/contract`、`./plugins/documents/contract`、`./plugins/fs/contract`、`./plugins/keys/contract`、`./plugins/models/contract`、`./plugins/modes/contract`、`./plugins/office/contract`、`./plugins/prompts/contract`、`./plugins/renderers/contract`、`./plugins/roles/contract`、`./plugins/schedule/contract`、`./plugins/sessions/contract`、`./plugins/settings/contract`、`./plugins/shell/contract`、`./plugins/skills/contract`、`./plugins/speech/contract`、`./plugins/steer/contract`、`./plugins/tools/contract`、`./plugins/trace/contract`、`./plugins/undo/contract`、`./plugins/update/contract`、`./plugins/voice/contract`、`./plugins/withdraw/contract`。
+每个导出默认函数 `(service: unknown) => Promise<void>`：`./plugins/activity/contract`、`./plugins/approval/contract`、`./plugins/commands/contract`、`./plugins/compact/contract`、`./plugins/completions/contract`、`./plugins/cost/contract`、`./plugins/documents/contract`、`./plugins/fs/contract`、`./plugins/keys/contract`、`./plugins/models/contract`、`./plugins/modes/contract`、`./plugins/office/contract`、`./plugins/plugins/contract`、`./plugins/prompts/contract`、`./plugins/renderers/contract`、`./plugins/roles/contract`、`./plugins/schedule/contract`、`./plugins/sessions/contract`、`./plugins/settings/contract`、`./plugins/shell/contract`、`./plugins/skills/contract`、`./plugins/speech/contract`、`./plugins/steer/contract`、`./plugins/tools/contract`、`./plugins/trace/contract`、`./plugins/undo/contract`、`./plugins/update/contract`、`./plugins/voice/contract`、`./plugins/withdraw/contract`。
