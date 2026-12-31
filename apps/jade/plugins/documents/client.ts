@@ -1,4 +1,4 @@
-// jade/documents 的浏览器一半：右栏里看 Word、Excel、PowerPoint 文件的页面（panel 插槽的 files）。
+// jade/documents 的浏览器一半：右栏里看 Word、Excel、PowerPoint 文件和 PDF 的页面（panel 插槽的 files）。
 // 页面的图由会话的 jade 画（documents@1.pages），滚到哪几页才要哪几页。没有能用的程序时可以下载 LibreOffice。
 
 import type { WebAPI, WebContext, WebFilePreview } from "@uncarved/jade-api/web";
@@ -6,11 +6,12 @@ import { Pager } from "./pager.ts";
 import type { DownloadEvent, Pages, PagesError } from "./types.ts";
 
 const EN = {
-  title: "Office file",
+  title: "Document",
   loading: "Laying out the pages…",
+  drawing: "Drawing the pages…",
   empty: "Nothing to print in this file.",
   page: (n: number, of: number) => `Page ${n} of ${of}`,
-  by: (engine: string, pages: number) => `${pages} page${pages === 1 ? "" : "s"}, as ${engine} prints them`,
+  by: (engine: string, pages: number) => `${pages} page${pages === 1 ? "" : "s"}${engine && `, as ${engine} prints them`}`,
   none: "Seeing the pages needs Microsoft Office, WPS Office or LibreOffice, and none was found on this computer.",
   offer: (mb: number, disk: number) => `jade can download LibreOffice, which is free: ${mb} MB, about ${disk} MB on disk. Only jade uses it.`,
   download: "Download LibreOffice",
@@ -18,11 +19,12 @@ const EN = {
   retry: "Retry",
 };
 const ZH: typeof EN = {
-  title: "Office 文件",
+  title: "文档",
   loading: "正在排版…",
+  drawing: "正在画页面…",
   empty: "这个文件没有可打印的内容。",
   page: (n, of) => `第 ${n} 页，共 ${of} 页`,
-  by: (engine, pages) => `共 ${pages} 页，${engine} 打印出来的样子`,
+  by: (engine, pages) => `共 ${pages} 页${engine && `，${engine} 打印出来的样子`}`,
   none: "看页面要有 Microsoft Office、WPS Office 或 LibreOffice，这台电脑上都没找到。",
   offer: (mb, disk) => `jade 可以下载免费的 LibreOffice：${mb} MB，装好约占 ${disk} MB，只给 jade 用。`,
   download: "下载 LibreOffice",
@@ -31,7 +33,7 @@ const ZH: typeof EN = {
 };
 const msg = (loc: string) => (loc.startsWith("zh") ? ZH : EN);
 
-const FILES = ["docx", "docm", "dotx", "dotm", "doc", "dot", "xlsx", "xlsm", "xltx", "xltm", "xls", "xlt", "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "ppt", "pps"];
+const FILES = ["pdf", "docx", "docm", "dotx", "dotm", "doc", "dot", "xlsx", "xlsm", "xltx", "xltm", "xls", "xlt", "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "ppt", "pps"];
 const SERVICE = "documents@1";
 /** 一次要几页 */
 const CHUNK = 4;
@@ -206,7 +208,7 @@ function render(root: HTMLElement, ctx: WebContext, file: string): () => void {
   async function load(): Promise<void> {
     const had = seen.get(key);
     if (had) draw(had);
-    else box.replaceChildren(note(m().loading));
+    else box.replaceChildren(note(/\.pdf$/i.test(file) ? m().drawing : m().loading));
     try {
       const r = await call(1, CHUNK, had?.stamp);
       if (gone || "unchanged" in r) return;

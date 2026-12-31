@@ -25,6 +25,9 @@ const OLE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0]);
 /** 97-2003 的二进制格式：能给程序打开，但开头是 OLE 不说明有密码 */
 export const LEGACY = /^\.(doc|dot|xls|xlt|ppt|pps)$/;
 
+/** 右栏预览还能看 PDF：不用转，直接画 */
+const isPdf = (file: string) => path.extname(file).toLowerCase() === ".pdf";
+
 /** 给用户、模型看的原因。code 是 none：没有能用的程序 */
 export class OfficeError extends Error {
   readonly code: "none" | "failed";
@@ -47,6 +50,7 @@ function ownerAlive(name: string): boolean {
 }
 
 export interface Shown {
+  /** 排版的程序；本来就是 PDF 的是空的 */
   engine: string;
   /** 总页数 */
   pages: number;
@@ -112,6 +116,20 @@ export class Engine {
       this.made.delete(stamp);
       this.made.set(stamp, had);
       return { ...(await this.draw(had, o, signal)), engine: had.engine, stamp };
+    });
+  }
+
+  /** 右栏的预览：同 show，也能看 PDF。工具不用它：模型读 PDF 用 read_file */
+  preview(file: string, o: { first: number; last: number; side: number }, signal: AbortSignal): Promise<Shown> {
+    if (!isPdf(file)) return this.show(file, o, signal);
+    return this.next(signal, async () => {
+      const stamp = await this.stamp(file);
+      // 单独的键：show、pdf 不能从这里拿到，它们只认 Office 文件
+      const key = `pdf ${stamp}`;
+      const made = (await this.kept(key)) ?? (await this.takePdf(file, key));
+      this.made.delete(key);
+      this.made.set(key, made);
+      return { ...(await this.draw(made, o, signal)), engine: made.engine, stamp };
     });
   }
 
@@ -213,6 +231,32 @@ export class Engine {
     }
   }
 
+  /** 本来就是 PDF 的：也复制一份再画，看着的时候不占着原文件，前后几次画的是同一份 */
+  private async takePdf(file: string, key: string): Promise<Made> {
+    const dir = await mkdtemp(path.join(await this.dir(), "f-"));
+    try {
+      const pdf = path.join(dir, "out.pdf");
+      await copyFile(file, pdf);
+      // 开头的标记前面可以有别的内容，阅读器都认前 1024 字节里的
+      if (!(await readFile(pdf)).subarray(0, 1024).includes("%PDF-")) throw new OfficeError("it is damaged: not a PDF file");
+      const made = { dir, pdf, engine: "" };
+      await this.keep(key, made);
+      return made;
+    } catch (e) {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      throw e;
+    }
+  }
+
+  private async keep(key: string, made: Made): Promise<void> {
+    this.made.set(key, made);
+    while (this.made.size > KEEP) {
+      const [oldest, old] = this.made.entries().next().value!;
+      this.made.delete(oldest);
+      await rm(old.dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   /** 给了 o 时 Windows 上一次转好、画好，少起一次 PowerShell */
   private async toPdf(file: string, stamp: string, o: { first: number; last: number; side: number } | undefined, signal: AbortSignal): Promise<{ made: Made; shown?: { pages: number; images: Buffer[] } }> {
     const { dir, copy, ext } = await this.copy(file);
@@ -227,12 +271,7 @@ export class Engine {
         if (o) shown = { pages: r.pages, images: await this.take(r.files) };
       } else made = { dir, pdf: await this.libre(copy, "pdf", dir, signal), engine: "LibreOffice" };
       await rm(copy, { force: true }).catch(() => {});
-      this.made.set(stamp, made);
-      while (this.made.size > KEEP) {
-        const [key, old] = this.made.entries().next().value!;
-        this.made.delete(key);
-        await rm(old.dir, { recursive: true, force: true }).catch(() => {});
-      }
+      await this.keep(stamp, made);
       return { made, ...(shown ? { shown } : {}) };
     } catch (e) {
       await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
@@ -243,7 +282,11 @@ export class Engine {
   private async draw(made: Made, o: { first: number; last: number; side: number }, signal: AbortSignal): Promise<{ pages: number; images: Buffer[] }> {
     if (this.use.windows) {
       const r = await this.use.windows({ kind: "word", pdf: made.pdf, out: made.dir, ...o, timeoutMs: TIMEOUT_MS }, signal);
-      if ("error" in r) throw new OfficeError(r.message ?? "the pages could not be drawn in time");
+      if ("error" in r) {
+        const why = r.message ?? "the pages could not be drawn in time";
+        // 用户自己的 PDF：系统给的原因可能只是一个错误码，还会重复几行
+        throw new OfficeError(made.engine ? why : `${why.split(/\r?\n/)[0]!.replace(/[.。]$/, "")}. The file may be damaged or protected by a password`);
+      }
       return { pages: r.pages, images: await this.take(r.files) };
     }
     try {

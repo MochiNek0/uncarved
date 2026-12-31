@@ -568,10 +568,10 @@ describe("pages and conversion", () => {
     expect(it.percent).toBeUndefined();
   });
 
-  test("the preview takes the same files as read_file", () => {
+  test("the preview takes the same Office files as read_file, and PDF", () => {
     const files: string[] = [];
     documentsClient({ panel: (spec: { files?: readonly string[] }) => (files.push(...(spec.files ?? [])), () => {}) } as never);
-    expect(files.filter((x) => !handles(`a.${x}`))).toEqual([]);
+    expect(files.filter((x) => !handles(`a.${x}`))).toEqual(["pdf"]);
     for (const x of ["docx", "xlsx", "pptx", "doc", "xls", "ppt", "docm", "xlsm", "potx", "ppsx"]) expect(files).toContain(x);
   });
 

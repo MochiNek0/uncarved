@@ -72,7 +72,7 @@ export default definePlugin({
         try {
           const full = await resolveFile(ctx.cwd, file);
           if (stamp !== undefined && stamp === (await mine.stamp(full))) return { unchanged: true };
-          const r = await mine.show(full, { first, last, side: SIDE }, ctx.signal);
+          const r = await mine.preview(full, { first, last, side: SIDE }, ctx.signal);
           return { stamp: r.stamp, engine: r.engine, pages: r.pages, images: r.images.map((b) => `data:image/png;base64,${b.toString("base64")}`) };
         } catch (e) {
           if (!(e instanceof OfficeError)) throw e;

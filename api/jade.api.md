@@ -402,7 +402,7 @@ export type Pages =
   | {
       /** 文件没变时一样 */
       stamp: string;
-      /** 排版的程序，例如 "WPS Office" */
+      /** 排版的程序，例如 "WPS Office"；PDF 不用排版，是空的 */
       engine: string;
       /** 总页数 */
       pages: number;
@@ -416,7 +416,7 @@ export type Pages =
 /** percent：下了百分之几；done：结束了，没成时有 error */
 export type DownloadEvent = { percent: number } | { done: true; error?: string };
 
-/** documents@1：看 Office 文件的页面，右栏的预览用它 */
+/** documents@1：看 Office 文件和 PDF 的页面，右栏的预览用它 */
 export interface Documents {
   /**
    * 第 first 到 last 页（从 1 开始，一次最多 8 页）的图。path 是工作目录里的相对路径，或者绝对路径；只读。

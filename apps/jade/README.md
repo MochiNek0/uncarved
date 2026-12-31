@@ -150,7 +150,7 @@ jade 默认在改动前问你。用 Shift+Tab 或 `/mode` 切换模式，`ask` /
 | `jade/tui`、`jade/print`、`jade/serve`、`jade/desktop`、`jade/webui` | 终端界面、`-p`、`--serve`、桌面版的前端（`--desktop`）、浏览器里的界面（`--web`），后两个开发中 |
 | `jade/fs`、`jade/shell`、`jade/web` | 文件、命令、网页搜索 |
 | `jade/office` | 让 `read_file` 和 `@` 引用能读 Word、Excel、PowerPoint 文件（docx、xlsx、pptx） |
-| `jade/documents` | 新建、修改 Word、Excel、PowerPoint 文件（`office-files` skill、办公模式）；看页面的样子（模型用 `render_office`，你在右栏里看），转成 PDF、把旧格式存成新格式（`convert_office`）。看页面和转换要有 Microsoft Office、WPS（Windows）或 LibreOffice，都没有时在 Windows 上可以让 jade 下载 LibreOffice |
+| `jade/documents` | 新建、修改 Word、Excel、PowerPoint 文件（`office-files` skill、办公模式）；看页面的样子（模型用 `render_office`，你在右栏里看，PDF 也能看），转成 PDF、把旧格式存成新格式（`convert_office`）。看页面和转换要有 Microsoft Office、WPS（Windows）或 LibreOffice，都没有时在 Windows 上可以让 jade 下载 LibreOffice |
 | `jade/models` | 模型路由、`/model` |
 | `jade/approval` | 权限审批与审查 |
 | `jade/task` | 子 Agent |

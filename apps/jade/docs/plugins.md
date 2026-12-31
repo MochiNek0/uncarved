@@ -17,7 +17,7 @@ jade 自带的功能全是 `apps/jade/plugins/` 下的普通插件，和第三�
 | `jade/approval` | 权限审批、模式、审查 |
 | `jade/modes` | 权限模式切换、计划模式 |
 | `jade/roles` | 会话的模式：标准、聊天、创造、办公，发第一条消息之前选（输入框上方的菜单、`/role`） |
-| `jade/office`、`jade/documents` | 读 Word、Excel、PowerPoint 文件；新建、修改、预览和转换它们（预览和转换要有 Microsoft Office、WPS 或 LibreOffice） |
+| `jade/office`、`jade/documents` | 读 Word、Excel、PowerPoint 文件；在右栏预览 PDF；新建、修改、预览和转换 Office 文件（预览和转换要有 Microsoft Office、WPS 或 LibreOffice） |
 | `jade/sessions` | 会话索引、恢复、改名和搜索，`/resume`、`/rename`、`/rewind`、`/retry` |
 | `jade/plugins`、`jade/settings` | `/plugins`、设置里的"插件"页：看状态，管理装着的插件，改插件的设置 |
 | `jade/compact` | 上下文压缩（总结沿用主对话的提示缓存）、溢出后自动重试 |

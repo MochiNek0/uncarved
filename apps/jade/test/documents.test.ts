@@ -4,11 +4,13 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { PDFDocument } from "pdf-lib";
 import { type Backends, Engine } from "../plugins/documents/engine.ts";
 import { openFile } from "../plugins/documents/lib.ts";
 import { installable, Installer, installLibre } from "../plugins/documents/libre.ts";
 import { createOffer } from "../plugins/documents/offer.ts";
 import { convertTool, renderTool } from "../plugins/documents/render.ts";
+import { renderOnWindows } from "../plugins/documents/windows.ts";
 import { docx, relsXml, zip } from "./office-fixture.ts";
 
 const dir = await mkdtemp(path.join(os.tmpdir(), "jade-documents-"));
@@ -159,4 +161,54 @@ test("a call that waits its turn can be stopped at once; closing waits for the o
   await first;
   await close;
   expect(await readdir(out).catch(() => "gone")).toBe("gone");
+});
+
+describe("a PDF in the preview", () => {
+  const office = { handles: (f: string) => f.endsWith(".docx"), maxBytes: 1e6 };
+  const signal = new AbortController().signal;
+  const o = { first: 1, last: 4, side: 300 };
+
+  test("is drawn from one copy without an office program, again after it changes, and only in the preview", async () => {
+    const jobs: { file?: string; pdf: string }[] = [];
+    const windows: Backends["windows"] = async (job) => {
+      jobs.push(job);
+      const file = path.join(job.out, "page-1.png");
+      await writeFile(file, "png");
+      return { engine: "", pages: 1, files: [file] };
+    };
+    const engine = new Engine(dir, office, { windows } as Backends);
+    try {
+      await writeFile(at("a.PDF"), "junk\n%PDF-1.7");
+      const one = await engine.preview(at("a.PDF"), o, signal);
+      expect(one).toMatchObject({ engine: "", pages: 1, images: [Buffer.from("png")] });
+      expect((await engine.preview(at("a.PDF"), o, signal)).stamp).toBe(one.stamp);
+      expect(jobs.map((j) => j.file)).toEqual([undefined, undefined]);
+      expect(jobs[0]!.pdf).not.toBe(at("a.PDF"));
+      expect(jobs[1]!.pdf).toBe(jobs[0]!.pdf);
+      await writeFile(at("a.PDF"), "%PDF-1.7 changed");
+      expect((await engine.preview(at("a.PDF"), o, signal)).stamp).not.toBe(one.stamp);
+      expect(jobs[2]!.pdf).not.toBe(jobs[0]!.pdf);
+
+      await writeFile(at("fake.pdf"), "hello");
+      await expect(engine.preview(at("fake.pdf"), o, signal)).rejects.toThrow("not a PDF");
+      await expect(engine.show(at("a.PDF"), o, signal)).rejects.toThrow("not a Word");
+      expect(jobs).toHaveLength(3);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  test.if(process.platform === "win32")("Windows draws real pages", async () => {
+    const doc = await PDFDocument.create();
+    for (let i = 1; i <= 6; i++) doc.addPage([200, 300]).drawText(`Page ${i}`);
+    await writeFile(at("real.pdf"), await doc.save());
+    const engine = new Engine(dir, office, { windows: renderOnWindows } as Backends);
+    try {
+      const r = await engine.preview(at("real.pdf"), { ...o, first: 5, last: 8 }, signal);
+      expect(r).toMatchObject({ engine: "", pages: 6 });
+      expect(r.images.map((b) => [b.readUInt32BE(16), b.readUInt32BE(20)])).toEqual([[200, 300], [200, 300]]);
+    } finally {
+      await engine.dispose();
+    }
+  }, 60_000);
 });
