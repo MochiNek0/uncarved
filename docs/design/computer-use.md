@@ -19,7 +19,7 @@
 | `tool.ts` | `computer` 工具：`screenshot / click / select / type / key / key_down / key_up / scroll / move / drag / wait / window`，另有只看不动的 `read`、`windows`、`zoom`、`watch`，或者一段代码（`code`，见 5.5 第 13a 项）。`action` 是一个动作，`actions` 是一串（最多 20 个），整串做完才截一张图。截图长边缩到 1280，坐标按最近一次截图的比例换回屏幕坐标。每张截图附一份前台窗口的控件列表，`click`、`select`、`scroll`、`move`、`drag` 可以给 `element`（列表里的编号）代替 `x`、`y`。参数全部检查完才碰屏幕 |
 | `script.ts` | 在 worker 线程的 vm 上下文里跑 `code` 的脚本，只和外面交换字符串 |
 | `timing.ts` | 一次 `computer` 调用里截图、读控件、OCR、模型读字、键鼠动作、等界面各花多少毫秒（见 5.7 第 1 项） |
-| `../speech/`（`jade/speech`，2026-12-24 从这里搬出去，经 `speech@1` 用） | `watch` 听声音（只有 Windows）：`/computer speech` 下载的 sherpa-onnx + SenseVoice、silero VAD、spleeter，录下的声音在本机转成带时间的文字（见 5.4 第 10d 项） |
+| `../speech/`（`jade/speech`，2026-12-24 从这里搬出去，经 `speech@1` 用） | `watch` 听声音（只有 Windows）：`/computer speech` 下载的 sherpa-onnx + X-ASR、silero VAD，录下的声音在本机转成带时间的文字（见 5.4 第 10d 项） |
 | `delegate.ts` | `use_computer` 工具（computer 模式，见 5.2 第 3 项）：主会话把任务交给一个子会话，收回它的报告 |
 | `macos.ts` | 一段 Swift，第一次用时 `swiftc` 编译，按源码哈希存在 `~/Library/Caches/jade/computer/`。见 5.6 第 15 项 |
 | `linux.ts` | 常驻的 Python 进程（X11）：GDK 截图、libXtst 发键鼠、AT-SPI 读控件。见 5.6 第 15 项 |
@@ -240,7 +240,7 @@ bun scripts/bench-computer.ts [--tasks notepad,form] [--runs 3] [--mode yolo|aut
    - 控件列表满 80 个时说一句窗口里可能还有（9bf9ae7，2026-12-14）；脚本的 `look()` 2026-12-15 也带上 `full: true`。
    - 这几项都只在测试窗口上验证过，没跑评测；12-15 的全量是它们都在的情况下跑的。
 10d. **看视频：`watch`**（2026-12-05，9f92cfe、553afe5，只有 Windows）：用户问 jade 能不能像刷抖音、B 站的 agent 那样看视频。截图隔几秒一张，动作、剪辑、视频说了什么都丢了。`watch` 给秒数（默认 10，最多 60），看前台网页里正在放的最大的 `<video>`（经扩展找到它的位置）、给的 element 或前台窗口：大约每秒截一张，最多 16 张拼成一张长边 1536 的图（竖屏按列、横屏按行，每格标序号和秒数）；同时扩展每 0.5 s 读一次视频的进度、暂停、结束、字幕和弹幕（class 像 subtitle、caption、danmaku 的元素）。结果是拼图加上每一帧对应的视频时间、期间出现的字幕和弹幕、有没有暂停、结束、从头开始、往回跳。
-   - 听声音：录前台窗口的进程和它的子进程的声音（WASAPI process loopback，浏览器的声音在它的音频子进程里），别的程序放的音乐不录；不支持时录整台电脑的声音并说明。录下来转成 16 kHz 单声道，`speech.ts` 用 VAD 找出说话的段（一段超过 8 s 是背景音乐把 VAD 弄糊了，这时先用 spleeter 分出人声再找），在原录音上切段、一次识别。只把文字发给模型，审批的说明里写着。`/computer speech` 下载约 233 MB（sha256 校验），没装时结果里说可以装；配置 `hear: false` 不录。
+   - 听声音：录前台窗口的进程和它的子进程的声音（WASAPI process loopback，浏览器的声音在它的音频子进程里），别的程序放的音乐不录；不支持时录整台电脑的声音并说明。录下来转成 16 kHz 单声道，`speech.ts` 用 VAD 找出说话的段，逐段识别，再按标点切成句子（背景音乐会让 VAD 把几句连成一段）。只认中英文，`/computer speech languages` 加上日、韩、粤语。只把文字发给模型，审批的说明里写着。`/computer speech` 下载约 150 MB（sha256 校验），没装时结果里说可以装；配置 `hear: false` 不录。
    - 验证：Edge 放一段 20 s 的测试视频，帧的时间和视频里画的计时器对得上，字幕和 4 条弹幕都报回来了；一段配了歌的 16 s 中文口播在另一个进程同时放英文时，只报了 Edge 的声音，前两句一字不差。没跑评测，评测台没有视频任务。
 
 ### 5.5 动作和交互

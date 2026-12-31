@@ -185,11 +185,11 @@ export class Runtime {
   static async create(opts: RuntimeOptions & { sessionId?: string; parent?: SessionRef }): Promise<Runtime> {
     const newId = opts.newId ?? (() => crypto.randomUUID());
     const parent = opts.parent;
-    if (parent && !(await resolves(opts.store, parent.sessionId, (e) => e.id === parent.eventId))) {
+    if (parent && !(await resolves(opts.store, parent.sessionId, 1, (e) => e.id === parent.eventId))) {
       throw new UnresolvedRef(`parent ${parent.sessionId}#${parent.eventId}`);
     }
     // 已有日志的会话再写一条 session.started 会让它无法重建，继续已有会话要用 resume
-    if (opts.sessionId && (await resolves(opts.store, opts.sessionId, () => true))) {
+    if (opts.sessionId && (await resolves(opts.store, opts.sessionId, 1, () => true))) {
       throw new Error(`session ${opts.sessionId} already exists; use Runtime.resume`);
     }
     const rt = new Runtime(opts, initialState(opts.sessionId ?? newId()));
@@ -651,7 +651,7 @@ export class Runtime {
           if (!Array.isArray(o.content) || !o.content.every((b) => attributed(b) && b.origin.by !== "model")) throw new UnattributedContent("tool result block");
         },
       );
-      if (child && !(await resolves(this.#store, child.sessionId, (e) => e.seq === child.seq))) {
+      if (child && !(await resolves(this.#store, child.sessionId, child.seq, (e) => e.seq === child.seq))) {
         throw new UnresolvedRef(`child ${child.sessionId}@${child.seq}`);
       }
       await this.#commit("tool.completed", { toolUseId: c.toolUseId, content: out.content, isError: out.isError, child }, origin);
@@ -703,7 +703,8 @@ export class Runtime {
     chain: Cascade = { count: 0 },
   ): Promise<{ observed?: Promise<void> }> {
     // 调用时立即拷贝：工具、provider、插件可能还留着 data 的引用，之后再改不能影响日志和状态（I-5）
-    data = structuredClone(data);
+    // 不是普通数据的（Buffer、Map、Date 等）JSON 日志存不下原样，恢复后就不一样了，Buffer 还冻结不了：落盘之前就拒绝
+    data = deepFreeze(structuredClone(data), true);
     const run = async (): Promise<{ observed?: Promise<void> }> => {
       if (when && !when(this.#state)) return {};
       const event = {
@@ -841,8 +842,9 @@ function abortable<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-async function resolves(store: LogStore, sessionId: string, match: (e: LogEvent) => boolean): Promise<boolean> {
-  for await (const e of store.read(sessionId)) if (match(e)) return true;
+/** 从 fromSeq 起有没有符合的事件；只看有没有，不用读出图片 */
+async function resolves(store: LogStore, sessionId: string, fromSeq: number, match: (e: LogEvent) => boolean): Promise<boolean> {
+  for await (const e of store.read(sessionId, fromSeq, { media: false })) if (match(e)) return true;
   return false;
 }
 

@@ -47,6 +47,16 @@ describe("jade/memory", () => {
     expect(await new Memory(home, cwd).list("project")).toEqual(["Tests run with bun test"]);
   });
 
+  test("an empty text points at nothing, even when there is only one entry", async () => {
+    const { home, cwd } = await dirs();
+    const m = new Memory(home, cwd);
+    await m.add("user", "Uses the fish shell");
+    expect(await m.remove("user", " ")).toBeUndefined();
+    expect(await m.archive("user", "")).toBeUndefined();
+    expect(await m.confirm("user", "")).toBeUndefined();
+    expect(await m.list("user")).toEqual(["Uses the fish shell"]);
+  });
+
   test("concurrent changes from different sessions are all kept", async () => {
     const { home, cwd } = await dirs();
     const a = new Memory(home, cwd, () => "2026-11-25");
@@ -197,6 +207,7 @@ describe("jade/memory", () => {
     };
 
     shared.script.push(say("hello"), say("ok, Chinese from now on"));
+    const sessions: (string | undefined)[] = (shared.sessionOptions = []);
     await send(s, "hi");
     expect(shared.requests).toHaveLength(1);
     // 回顾：一次回复里几个调用，删除不让用，然后结束
@@ -217,6 +228,8 @@ describe("jade/memory", () => {
     await send(s, "always answer me in Chinese");
     await until(() => shared.notes.some((n) => n.startsWith("jade updated its memory")));
 
+    // 用这个会话的模型，不是默认的
+    expect(sessions).toEqual([s.id, s.id]);
     // 沿用主对话最后一次请求：系统提示词、工具一样，消息是它的前缀，后面是回复和回顾要求
     const [main, first, second] = shared.requests.slice(1);
     expect(first!.system).toEqual(main!.system);

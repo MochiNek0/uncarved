@@ -591,7 +591,8 @@ export function streamMarkdown(st: Streamed, raw: string, mend = false): StreamS
   // 和 markdown-it 一样统一换行，偏移才对得上它的行号
   const whole = raw.replace(/\r\n?/g, "\n");
   // 写着代码时一行就是一行，不留
-  const text = mend && !st.open ? whole.replace(BARE_LINE, "$1") : whole;
+  const inCode = !!st.open;
+  let text = mend && !inCode ? whole.replace(BARE_LINE, "$1") : whole;
   const math = mathVersion();
   const reset = !text.startsWith(st.text) || (st.math !== undefined && st.math !== math);
   if (reset) {
@@ -602,6 +603,8 @@ export function streamMarkdown(st: Streamed, raw: string, mend = false): StreamS
   st.math = math;
   const more = streamCode(st);
   if (more) return { reset, append: "", tail: "", code: more };
+  // 代码这次收尾了：后面刚起头的一行照样先不露出来，不然下次去掉它就接不上、要从头重画
+  if (mend && inCode) st.text = text = whole.replace(BARE_LINE, "$1");
   const rest = text.slice(st.frozen);
   const env = {};
   const tokens = md.parse(rest, env);

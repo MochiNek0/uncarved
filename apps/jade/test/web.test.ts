@@ -7,6 +7,7 @@ import path from "node:path";
 import type { Block, Tool, ToolContext } from "uncarved";
 import type { UI } from "../src/index.ts";
 import type { CommandContext, Commands } from "../plugins/commands/types.ts";
+import { pinnedGet } from "../plugins/web/pinned.ts";
 import { htmlToMarkdown, isPrivateHost, parseOrder, parseResults, SEARCH_OFF, SEARCH_PROVIDERS, webTools } from "../plugins/web/web.ts";
 import { webRenderers } from "../plugins/web/renderers.ts";
 import { msg, say, scripted, turn } from "./scripted-host.ts";
@@ -132,6 +133,51 @@ describe("web_fetch", () => {
     expect(seen).toEqual(["https://example.com/go"]);
   });
 
+  test("a host name that cannot be resolved is not connected to", async () => {
+    const keys = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
+    const before = keys.map((k) => process.env[k]);
+    for (const k of keys) delete process.env[k];
+    try {
+      const { tools } = webTools({ env: {}, lookup: () => Promise.reject(new Error("no such host")) });
+      const r = await exec(tools, "web_fetch", { url: "http://example.com/" });
+      expect([r.isError, r.text]).toEqual([true, "no such host"]);
+    } finally {
+      keys.forEach((k, i) => before[i] !== undefined && (process.env[k] = before[i]));
+    }
+  });
+
+  test("pinnedGet connects to the given address, whatever the host name resolves to", async () => {
+    const seen: (string | null)[] = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        seen.push(req.headers.get("host"));
+        const p = new URL(req.url).pathname;
+        if (p === "/go") return new Response(null, { status: 302, headers: { location: "/x" } });
+        if (p === "/none") return new Response(null, { status: 204 });
+        if (p === "/slow") return new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode("begin")) }));
+        return new Response(Bun.gzipSync("hello ".repeat(100)), { headers: { "content-encoding": "gzip", "content-type": "text/plain" } });
+      },
+    });
+    try {
+      const ac = new AbortController();
+      const get = (p: string) => pinnedGet(new URL(`http://name.invalid:${server.port}${p}`), ["127.0.0.1"], { headers: {}, signal: ac.signal });
+      const page = await get("/a");
+      expect([page.status, await page.text()]).toEqual([200, "hello ".repeat(100)]);
+      expect(seen).toEqual([`name.invalid:${server.port}`]);
+      const moved = await get("/go");
+      expect([moved.status, moved.headers.get("location")]).toEqual([302, "/x"]);
+      void moved.body?.cancel();
+      expect((await get("/none")).status).toBe(204);
+      const slow = await get("/slow");
+      setTimeout(() => ac.abort(), 50);
+      await expect(slow.text()).rejects.toThrow();
+    } finally {
+      server.stop(true);
+    }
+  });
+
   test("private host detection", () => {
     for (const h of ["localhost", "app.localhost", "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "[::1]", "::ffff:127.0.0.1", "fd00::1"]) {
       expect(isPrivateHost(h)).toBe(true);
@@ -154,6 +200,8 @@ describe("web_fetch", () => {
       "[fe80::1]",
       "[fec0::1]",
       "[ff02::1]",
+      "[2001:db8::1]",
+      "[100::1]",
       "[::]",
       "0:0:0:0:0:0:0:1",
       "::ffff:0:7f00:1",

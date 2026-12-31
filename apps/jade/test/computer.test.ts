@@ -1889,6 +1889,17 @@ return l.text.find((t) => t.startsWith("The word"));`,
     expect(sameRect(undefined, { x: 0, y: 0, width: 10, height: 10 })).toBe(false);
   });
 
+  test("after switching windows, look() makes the element numbers good again", async () => {
+    const { calls, run } = setup({ elements: FORM, windows: [{ id: 7, title: "Notes", app: "notes.exe", minimized: false, active: false }] });
+    await run({ action: "windows" });
+    const go = (look: string) => run({ code: `await look(); await act({ action: "window", window: 1 }); ${look} await act({ action: "click", element: 3 });` });
+    expect(allText(await go(""))).toContain("another window was brought to the front");
+    expect(calls.filter((c) => c.startsWith("click"))).toHaveLength(0);
+    expect(allText(await go("await look();"))).toContain("The script finished.");
+    expect(calls).toContain("activate 7");
+    expect(calls.filter((c) => c.startsWith("click"))).toHaveLength(1);
+  });
+
   test("look() gives screenshot coordinates of element centers", async () => {
     const { run } = setup({ elements: FORM });
     const r = await run({ code: "const l = await look(); return l.elements[2];" });
@@ -2760,14 +2771,14 @@ describe("computer tool: watch", () => {
       async transcribe(wav: string) {
         heard = wav;
         expect(existsSync(wav)).toBe(true);
-        return { speech: [{ start: 0.2, end: 1.5, text: "这个收纳盒我用了三个月" }, { start: 2, end: 3, text: "链接在左下角" }], music: true };
+        return { speech: [{ start: 0.2, end: 1.5, text: "这个收纳盒我用了三个月" }, { start: 2, end: 3, text: "链接在左下角" }] };
       },
     };
     const { run, calls } = setup({ elements: FORM, frames: true, media: [video(12), video(12.5), video(13)], speech, sound: { seconds: 4, peak: 0.5, program: { pid: 42, name: "chrome" } } });
     const r = await run({ action: "watch", seconds: 4 });
     expect(calls).toContain("frames 600,100 540x960 n 4 every 1000 side 1536 q70 wav");
     const t = firstText(r);
-    expect(t).toContain("Speech heard meanwhile (the sound of chrome, the program in front, and its child processes, turned into text on this computer; background music was playing under it");
+    expect(t).toContain("Speech heard meanwhile (the sound of chrome, the program in front, and its child processes, turned into text on this computer; the text may have recognition errors)");
     expect(t).toContain("[0:12] 这个收纳盒我用了三个月");
     expect(t).toContain("[0:13] 链接在左下角");
     // 录音用完就删
@@ -2775,7 +2786,7 @@ describe("computer tool: watch", () => {
   });
 
   test("speech notes: silent, not recordable, not installed, muted", async () => {
-    const speech = (ready: boolean) => ({ ready: () => ready, install: "/computer speech", transcribe: async () => ({ speech: [], music: false }) });
+    const speech = (ready: boolean) => ({ ready: () => ready, install: "/computer speech", transcribe: async () => ({ speech: [] }) });
     const silent = setup({ elements: FORM, frames: true, media: [video(1)], sound: { seconds: 4, peak: 0.001 }, speech: speech(true) });
     expect(firstText(await silent.run({ action: "watch", seconds: 4 }))).toContain("No sound was playing on the computer meanwhile");
     const broken = setup({ elements: FORM, frames: true, media: [video(1)], sound: { error: "finding the speakers failed (0x80070490)" }, speech: speech(true) });
@@ -2791,7 +2802,7 @@ describe("computer tool: watch", () => {
     const muted = setup({ elements: FORM, frames: true, media: [video(1, { muted: true })], speech: speech(false) });
     expect(firstText(await muted.run({ action: "watch", seconds: 4 }))).not.toContain("not installed");
     // 没有视频（看前台窗口）时按离开始几秒说
-    const win = setup({ elements: FORM, frames: true, window: { x: 0, y: 0, width: 800, height: 600 }, speech: { ...speech(true), transcribe: async () => ({ speech: [{ start: 1.25, end: 2, text: "你好" }], music: false }) } });
+    const win = setup({ elements: FORM, frames: true, window: { x: 0, y: 0, width: 800, height: 600 }, speech: { ...speech(true), transcribe: async () => ({ speech: [{ start: 1.25, end: 2, text: "你好" }] }) } });
     expect(firstText(await win.run({ action: "watch", seconds: 4 }))).toContain("[+1.3s] 你好");
   }, 20_000);
 });
@@ -2806,7 +2817,7 @@ describe("computer: speech", () => {
   });
 
   test("joins pieces split at short pauses back into sentences, up to 6 s", () => {
-    // 分离后的人声按 0.3 s 的停顿切出来的（-12 dB 背景音乐那段实测的数）
+    // 按 0.3 s 的停顿切出来的（实测的数）
     const pieces = [
       { start: 1.126, end: 1.748 }, { start: 2.022, end: 4.276 }, { start: 4.998, end: 8.66 },
       { start: 9.382, end: 11.764 }, { start: 12.102, end: 13.492 }, { start: 14.214, end: 15.7 }, { start: 16.006, end: 17.172 },
@@ -2825,7 +2836,7 @@ describe("computer: speech", () => {
     expect(Math.abs(mono[100]! - tone[100]!)).toBeLessThan(0.001);
     const stereo = decodeWav(encodeWav(tone, true));
     expect(Math.abs(stereo[100]! - tone[100]!)).toBeLessThan(0.001);
-    // 44.1 kHz 立体声 float（spleeter 的输出那样）
+    // 44.1 kHz 立体声 float
     const n = 4410, buf = Buffer.alloc(44 + n * 8);
     buf.write("RIFF", 0, "ascii"); buf.writeUInt32LE(36 + n * 8, 4); buf.write("WAVEfmt ", 8, "ascii"); buf.writeUInt32LE(16, 16);
     buf.writeUInt16LE(3, 20); buf.writeUInt16LE(2, 22); buf.writeUInt32LE(44100, 24); buf.writeUInt32LE(44100 * 8, 28); buf.writeUInt16LE(8, 32); buf.writeUInt16LE(32, 34);
@@ -3037,3 +3048,42 @@ test("cancelling while the helper process starts fails the command and ends the 
   clearTimeout(late);
   expect(Date.now() - t0).toBeLessThan(3_000);
 }, 10_000);
+
+test("a closed helper stays closed: neither the note on the screen nor a command queued before starts it again", async () => {
+  // 每行回一个 OK，慢一点：后面的排着队
+  const code = `console.log("READY"); require("readline").createInterface({ input: process.stdin }).on("line", () => setTimeout(() => console.log("OK"), 50));`;
+  const children: ReturnType<typeof spawn>[] = [];
+  const driver = helperDriver({
+    name: "test helper",
+    readyMs: 20_000,
+    mark: true,
+    async start() {
+      const child = spawn(process.execPath, ["-e", code], { stdio: "pipe", windowsHide: true });
+      children.push(child);
+      return child as never;
+    },
+  });
+  const signal = new AbortController().signal;
+  try {
+    await driver.move(1, 1, signal);
+    const running = driver.move(2, 2, signal);
+    driver.status!("click");
+    const queued = driver.move(3, 3, signal);
+    driver.close();
+    expect((await Promise.allSettled([running, queued])).map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    await Bun.sleep(100);
+    expect(children).toHaveLength(1);
+    // 中途取消（不是关掉）时进程也没了：指示不为自己起一个
+    await driver.move(1, 1, signal);
+    const ac = new AbortController();
+    const cut = driver.move(2, 2, ac.signal);
+    driver.status!("click");
+    setTimeout(() => ac.abort(new Error("cancelled")), 10);
+    await expect(cut).rejects.toThrow("cancelled");
+    await Bun.sleep(100);
+    expect(children).toHaveLength(2);
+  } finally {
+    driver.close();
+    for (const c of children) c.kill();
+  }
+}, 30_000);

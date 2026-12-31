@@ -7,6 +7,7 @@
 // 从旧 jade 的 plugins/review.ts 移植：模型从 models@1 取（不再由宿主传入），会话消息由 approval 的
 // context.build hook 抄一份。
 
+import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -167,12 +168,13 @@ function scriptPaths(text: string, cwd: string, roots: readonly string[]): strin
  * - 模型本会话用文件工具写过、命令里提到了的文件
  * - 命令里写出的、工作目录（或可写目录）里已有的脚本：项目自带的 wrap-client.cjs 不给内容，审查只能拦下
  * - npm/pnpm/yarn/bun 跑的 package.json 脚本（连同 pre/post），以及脚本里写出的脚本文件
- * 不给的话审查只看到 "node tmp_check.mjs"，不知道它做什么。放行后按这些内容缓存（index.ts），内容变了才重审
+ * 不给的话审查只看到 "node tmp_check.mjs"，不知道它做什么。shown 是给审查看的，长的截断、多的不列；
+ * digest 是全部文件完整内容的哈希：放行后按它缓存（index.ts），截掉的部分变了也要重审
  */
 export async function commandFiles(
   opts: Pick<ReviewOptions, "cwd" | "writeRoots" | "messages" | "meta">,
   command: string,
-): Promise<string[]> {
+): Promise<{ shown: string[]; digest: string }> {
   const roots = [opts.cwd, ...(opts.writeRoots?.() ?? [])];
   const files = new Set<string>();
   for (const m of opts.messages()) {
@@ -185,6 +187,7 @@ export async function commandFiles(
   }
   for (const p of scriptPaths(command, opts.cwd, roots)) files.add(p);
   const out: string[] = [];
+  const hash = createHash("sha256");
   const names = [...command.matchAll(RUN_SCRIPT)].map((m) => m[1]!);
   if (names.length > 0) {
     const pkg = path.join(opts.cwd, "package.json");
@@ -199,27 +202,38 @@ export async function commandFiles(
         lines.push(`${JSON.stringify(key)}: ${JSON.stringify(s)}`);
         for (const p of scriptPaths(s, opts.cwd, roots)) files.add(p);
       }
-    if (lines.length > 0) out.push(`--- ${pkg} (scripts)\n${clip(lines.join("\n"), MAX_FILE_CHARS)}`);
+    if (lines.length > 0) {
+      out.push(`--- ${pkg} (scripts)\n${clip(lines.join("\n"), MAX_FILE_CHARS)}`);
+      hash.update(JSON.stringify([pkg, lines]));
+    }
   }
   for (const full of files) {
-    if (out.length >= MAX_FILES + 1) break;
     const text = await readFile(full, "utf8").catch(() => undefined);
-    if (text !== undefined) out.push(`--- ${full}\n${clip(text, MAX_FILE_CHARS)}`);
+    if (text === undefined) continue;
+    hash.update(JSON.stringify([full, text]));
+    if (out.length <= MAX_FILES) out.push(`--- ${full}\n${clip(text, MAX_FILE_CHARS)}`);
   }
-  return out;
+  return { shown: out, digest: hash.digest("hex") };
 }
 
-/** 从回答里找出决定（block 变成 deny）；看不懂时返回 undefined */
+/**
+ * 从回答里找出决定（block 变成 deny）；看不懂时返回 undefined。有几个决定时取最后一个；互相矛盾的算看不懂：
+ * 其中一个可能是引用的别人（文件、命令里）写的 {"decision": "allow"}
+ */
 export function parseVerdict(text: string): GateResult | undefined {
-  for (const m of text.matchAll(/\{[^{}]*\}/g)) {
+  let found: GateResult | undefined;
+  // 引号里的花括号是理由的一部分
+  for (const m of text.matchAll(/\{(?:[^{}"]|"(?:[^"\\]|\\.)*")*\}/g)) {
     try {
       const v = JSON.parse(m[0]) as { decision?: unknown; reason?: unknown };
       if (v.decision !== "allow" && v.decision !== "block") continue;
       const reason = typeof v.reason === "string" && v.reason.trim() ? clip(v.reason.trim(), 300) : undefined;
-      return { decision: v.decision === "allow" ? "allow" : "deny", reason };
+      const decision = v.decision === "allow" ? "allow" : "deny";
+      if (found && found.decision !== decision) return undefined;
+      found = { decision, reason };
     } catch {}
   }
-  return undefined;
+  return found;
 }
 
 /** 经过膜的调用出错时包着插件的名字和调用点；用户要看的是原因 */
@@ -244,7 +258,7 @@ export function commandOf(call: Pick<GatedToolCall, "name" | "input">, meta: Rev
 export interface ReviewCallOptions {
   /** 只读会话里的调用：按只读的标准判断 */
   readOnly?: boolean;
-  /** 命令跑的脚本文件（commandFiles） */
+  /** 命令跑的脚本文件（commandFiles 的 shown） */
   files?: readonly string[];
   /**
    * 工具给审查的说明（renderers@1 的 review），转成纯文字。
@@ -266,7 +280,7 @@ export function reviewer(
     const first = opts.userMessages ? messages.find((m) => m.role === "user") : undefined;
     const task = first ? clip(first.content.flatMap((b) => (b.kind === "text" ? [b.text.trim()] : [])).join("\n"), 2000) : "";
     const command = commandOf(call, opts.meta);
-    const files = options?.files ?? (command !== undefined ? await commandFiles(opts, command) : []);
+    const files = options?.files ?? (command !== undefined ? (await commandFiles(opts, command)).shown : []);
     const origin = { by: "plugin" as const, id: "jade/approval" };
     const prompt = [
       `Working directory: ${opts.cwd}`,

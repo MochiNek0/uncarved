@@ -7,7 +7,7 @@
 import { createEffect, createMemo, createSignal, For, type JSX, lazy, Match, on, onCleanup, onMount, Show, Suspense, Switch } from "solid-js";
 import type { App } from "../app.ts";
 import { ago } from "../format.ts";
-import { inlineDialog, type SessionState, shownWorkspaces, type WorkspaceState, type Phase } from "../store.ts";
+import { inlineDialog, type SessionState, shownDialog, shownWorkspaces, type WorkspaceState, type Phase } from "../store.ts";
 import { Composer, dropDraft, type Files } from "./Composer.tsx";
 import { Ask } from "./Ask.tsx";
 import { DecideInput, DecideSelect } from "./Decide.tsx";
@@ -398,7 +398,8 @@ export function Shell(props: { app: App; host: Host }) {
     if (e.target instanceof Element && e.target.closest(".panel-term")) return;
     const spec = keySpec(e);
     const ws = a.currentWs();
-    if (!spec || st.dialogs.length) return;
+    // 别的会话在等回答的不算
+    if (!spec || shownDialog(st)) return;
     if (ws && st.workspaces[ws]?.keys?.includes(spec)) {
       e.preventDefault();
       void a.runKey(ws, spec);
@@ -636,14 +637,23 @@ function ToolbarButtons(props: { app: App }) {
         };
         const run = () => {
           Promise.resolve()
-            .then(() => act.run(ctx))
+            .then(() => act.run?.(ctx))
             .catch((e: unknown) => props.app.toast(e instanceof Error ? e.message : String(e)));
         };
         return (
           <Show when={visible()}>
-            <button class="icon-button" title={resolveText(act.title, locale())} aria-label={resolveText(act.title, locale())} onClick={run}>
-              <SlotIcon name={act.icon} size={16} />
-            </button>
+            <Show
+              when={act.render}
+              fallback={
+                <button class="icon-button" title={resolveText(act.title, locale())} aria-label={resolveText(act.title, locale())} onClick={run}>
+                  <SlotIcon name={act.icon} size={16} />
+                </button>
+              }
+            >
+              {(render) => (
+                <SlotMount class="toolbar-slot" plugin={act.plugin} key={`${act.plugin}:${act.id}`} context={() => createWebContext(props.app, act.plugin)} render={(el, c) => render()(el, c)} />
+              )}
+            </Show>
           </Show>
         );
       }}

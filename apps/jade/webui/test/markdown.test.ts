@@ -334,3 +334,14 @@ test("Windows 路径里的反斜杠不是转义：正文、链接和图片的目
   // 别处的转义不变
   expect(renderMarkdown("1\\. \\*不是斜体\\* 注意:\\_x\\_")).toBe("<p>1. *不是斜体* 注意:_x_</p>\n");
 });
+
+test("长代码块收尾的同一帧末尾有刚起头的记号：先不露出来，下一帧不用从头重画", () => {
+  const code = `\`\`\`ts\n${"const a = 1;\n".repeat(300)}`;
+  const st = newStreamed();
+  streamMarkdown(st, `前面\n\n${code}`, true);
+  expect(st.open).toBeDefined();
+  const r = streamMarkdown(st, `前面\n\n${code}\`\`\`\n\n1`, true);
+  expect(r.tail).not.toContain("<p>1</p>");
+  expect(streamMarkdown(st, `前面\n\n${code}\`\`\`\n\n1.`, true).reset).toBe(false);
+  expect(streamMarkdown(st, `前面\n\n${code}\`\`\`\n\n1. 一`, true).tail).toContain("<li>一</li>");
+});

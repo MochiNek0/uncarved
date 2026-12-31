@@ -51,6 +51,13 @@ export async function readCapped(full: string, max: number, signal?: AbortSignal
   }
 }
 
+/** 能修改的已有文件：FIFO 一读就卡住，太大的 read_file 也读不了、改不了。不能时返回原因 */
+const uneditable = (shown: string, info: Stats): string | undefined => {
+  if (!info.isFile()) return notRegular(shown);
+  if (info.size > MAX_TEXT_BYTES) return `${shown} is ${info.size} bytes; files of over ${MAX_TEXT_BYTES} bytes cannot be changed with this tool. Use the shell`;
+  return undefined;
+};
+
 /** FIFO、设备、套接字之类：read_file 和 @ 引用都不读 */
 export const notRegular = (shown: string) => `${shown} is not a regular file (a pipe, device or socket) and cannot be read`;
 const IMAGE_TYPES: Record<string, string> = {
@@ -311,6 +318,8 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
       if (OFFICE_FILE.test(full)) return { content: notText(display(cwd, full)), isError: true };
       const info = await statOrUndefined(full);
       if (info?.isDirectory()) return { content: `${display(cwd, full)} is a directory`, isError: true };
+      const unfit = info && uneditable(display(cwd, full), info);
+      if (unfit) return { content: unfit, isError: true };
       // 同样内容重复写入（崩溃后重跑）不算覆盖别人的修改
       const before = info ? utf8(await readFile(full)) ?? undefined : null;
       if (before === undefined) return { content: notUtf8(display(cwd, full)), isError: true };
@@ -336,6 +345,8 @@ export function fsTools(cwd: string, opts: FsOptions = {}): (Tool & { meta?: Too
       return { content: seen.has(full) ? `${shown} no longer exists` : `${shown} does not exist; use write_file to create it`, isError: true };
     }
     if (OFFICE_FILE.test(full)) return { content: notText(shown), isError: true };
+    const unfit = uneditable(shown, info);
+    if (unfit) return { content: unfit, isError: true };
     const text = utf8(await readFile(full));
     if (text === undefined) return { content: notUtf8(shown), isError: true };
     const problem = staleness(full, info);

@@ -14,6 +14,9 @@ function browser() {
     get state() {
       return entries[at];
     },
+    get length() {
+      return entries.length;
+    },
     pushState(state: unknown) {
       entries.splice(++at, Infinity, state);
     },
@@ -73,4 +76,37 @@ test("back closes one layer at a time, and leaves nothing behind when a layer is
   await settle();
   expect([layers.list(), b.at()]).toEqual([["drawer"], 2]);
   layers.dispose();
+});
+
+test("a layer entry left at the bottom of the history is cleaned up in place, and later layers still work", async () => {
+  // 恢复的标签页只带着最后一条：退不了，也就不会有 popstate
+  const entries: unknown[] = [{ layer: true }];
+  let backs = 0;
+  const history = {
+    get state() {
+      return entries.at(-1);
+    },
+    get length() {
+      return entries.length;
+    },
+    pushState: (s: unknown) => void entries.push(s),
+    replaceState: (s: unknown) => void entries.splice(-1, 1, s),
+    back: () => void backs++,
+  };
+  Object.assign(globalThis, { history, window: new EventTarget() });
+  let open = false;
+  const back = backCloses({ open: () => open, close: () => {} });
+  back.changed();
+  await settle();
+  expect([backs, entries]).toEqual([0, [null]]);
+  open = true;
+  back.changed();
+  await settle();
+  expect(entries).toEqual([null, { layer: true }]);
+  // 拆掉以后，排着的那次不再动历史记录
+  open = false;
+  back.changed();
+  back.dispose();
+  await settle();
+  expect(backs).toBe(0);
 });

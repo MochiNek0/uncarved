@@ -56,6 +56,28 @@ async function world() {
 const versionOf = async (dir: string) => (JSON.parse(await readFile(path.join(dir, "plugin.json"), "utf8")) as { version: string }).version;
 
 describe("parseSource", () => {
+  test("an npm source that starts with - is refused: the package manager would read it as an option", async () => {
+    const { home, opts } = await world();
+    for (const spec of ["npm:--ignore-scripts=false", "npm:-g", "npm: --registry=http://127.0.0.1:1"]) await expect(parseSource(spec, home)).rejects.toThrow("invalid npm package");
+    // 安装记录（项目层的来自仓库）里直接给出 location，不经过 parseSource
+    const root = opts.roots[2]!.root;
+    await mkdir(root, { recursive: true });
+    await writeFile(path.join(root, ".installed.json"), JSON.stringify({ plugins: { x: { id: "x", dir: "x", source: "x", location: "--registry=http://127.0.0.1:1", kind: "npm", installedAt: "" } } }));
+    const [r] = await updatePlugins([], { root, cwd: home });
+    expect(r).toMatchObject({ status: "failed" });
+    expect(r!.error).toContain("invalid npm package");
+  });
+
+  test("plugins installed and disabled at the same time keep all their records", async () => {
+    const w = await world();
+    const ids = ["p1", "p2", "p3", "p4", "p5"];
+    const dirs = await Promise.all(ids.map((id) => w.plugin(id, { id })));
+    await Promise.all(dirs.map((d) => addPlugin(d, { root: w.roots[1]!.root, cwd: w.src })));
+    expect(Object.keys(await readRecords(w.roots[1]!.root)).sort()).toEqual(ids);
+    await Promise.all(ids.map((id) => pluginsCommand(["disable", id], w.opts)));
+    expect(JSON.parse(await readFile(path.join(w.home, "plugins.json"), "utf8")).disabled.sort()).toEqual(ids);
+  });
+
   test("recognises local directories, npm packages and git repositories", async () => {
     const { src, plugin } = await world();
     const dir = await plugin("local", { id: "test/local" });

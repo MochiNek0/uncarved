@@ -3,8 +3,8 @@
 // 快照放在 <dir>/<sessionId>/<toolUseId>.json（子 Agent 写的放在根会话的目录里，via 是根会话里打开它的调用），不进日志：文件可能很大，而撤销是用户的操作，不影响插件决策。
 // 哪些修改已经撤销记在同一个目录的 undone.json 里（命令拿不到会话日志），恢复会话后仍然有效。
 
-import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Message } from "uncarved";
 
@@ -26,6 +26,18 @@ export interface Checkpoint {
 }
 
 export const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+
+/** 先写临时文件再改名：写到一半退出时，原来的记录还在 */
+export async function writeWhole(file: string, text: string): Promise<void> {
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmp, text);
+    // Windows 上别的程序正开着它时改不了名：直接写
+    await rename(tmp, file).catch(() => writeFile(file, text));
+  } finally {
+    await rm(tmp, { force: true }).catch(() => {});
+  }
+}
 
 export class Checkpoints {
   readonly #dir: string;
@@ -97,7 +109,7 @@ export class Checkpoints {
     for (const id of ids) all.add(id);
     const dir = path.join(this.#dir, safe(sessionId));
     await mkdir(dir, { recursive: true });
-    await writeFile(path.join(dir, UNDONE), JSON.stringify([...all]));
+    await writeWhole(path.join(dir, UNDONE), JSON.stringify([...all]));
   }
 
   /** 文件现在的内容是否还是这次写入的结果 */

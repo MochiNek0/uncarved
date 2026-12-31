@@ -87,6 +87,8 @@ interface StreamEvent {
   message?: string;
   /** type 为 error 时的错误码 */
   code?: string | null;
+  /** 也有服务端把错误码和消息放在这里面 */
+  error?: { code?: string | null; message?: string } | null;
 }
 
 /** 合并请求头，后面的覆盖前面的。名字不分大小写：只差大小写的两个键，fetch 会把值拼在一起而不是覆盖 */
@@ -210,10 +212,12 @@ export function openaiResponsesProvider(opts: OpenAIResponsesOptions): Provider 
                   retryable: code === "server_error" || code === "rate_limit_exceeded",
                 });
               }
-              case "error":
-                throw new ProviderError(`${PROVIDER_ID} stream error: ${ev.message ?? "unknown error"}`, {
-                  retryable: ev.code === "server_error" || ev.code === "rate_limit_exceeded",
+              case "error": {
+                const code = ev.code ?? ev.error?.code;
+                throw new ProviderError(`${PROVIDER_ID} stream error: ${ev.message ?? ev.error?.message ?? "unknown error"}`, {
+                  retryable: code === "server_error" || code === "rate_limit_exceeded",
                 });
+              }
             }
           }
         } catch (err) {
@@ -671,18 +675,38 @@ async function* sseData(body: AsyncIterable<Uint8Array>): AsyncGenerator<string>
 /** 逐行读取（去掉行尾的 \r）。部分服务端最后一个事件后面没有空行：流结束时补一个空行 */
 async function* sseLines(body: AsyncIterable<Uint8Array>): AsyncGenerator<string> {
   const decoder = new TextDecoder();
-  let buffer = "";
+  // 还没结束的一行，分块存着：每段只在新到的内容里找换行，很长的一行不会反复扫描、拼接
+  let parts: string[] = [];
+  /** 上一段以 \r 结尾：这一行已经结束，再看下一段开头是不是同一个换行的 \n */
+  let cr = false;
+  const take = () => {
+    const line = parts.join("");
+    parts = [];
+    return line;
+  };
   for await (const bytes of body) {
-    buffer += decoder.decode(bytes, { stream: true });
-    // SSE 的换行可以是 \r\n、\n 或单独的 \r；\r 在末尾时等下一段，看后面是不是 \n
-    for (let m; (m = /\r\n|\n|\r(?=[^])/.exec(buffer)); ) {
-      yield buffer.slice(0, m.index);
-      buffer = buffer.slice(m.index + m[0].length);
+    let text = decoder.decode(bytes, { stream: true });
+    if (!text) continue;
+    if (cr) {
+      cr = false;
+      yield take();
+      if (text[0] === "\n") text = text.slice(1);
     }
+    // SSE 的换行可以是 \r\n、\n 或单独的 \r；\r 在末尾时等下一段
+    let start = 0;
+    for (const m of text.matchAll(/\r\n|\n|\r(?=[^])/g)) {
+      parts.push(text.slice(start, m.index));
+      yield take();
+      start = m.index + m[0].length;
+    }
+    cr = text.endsWith("\r");
+    if (start < text.length) parts.push(text.slice(start, cr ? -1 : undefined));
   }
+  if (cr) yield take();
   // 断在一个多字节字符中间时，剩下的字节也要出来
-  buffer += decoder.decode();
-  if (buffer) yield buffer.replace(/\r$/, "");
+  parts.push(decoder.decode());
+  const last = take();
+  if (last) yield last;
   yield "";
 }
 

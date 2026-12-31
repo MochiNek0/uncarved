@@ -8,7 +8,7 @@ import type { App } from "../app.ts";
 import { intlLocale, locale, messages } from "../i18n.ts";
 import { type FontSize, type Language, narrow, prefs, type Theme } from "../prefs.ts";
 import { resolveText, slots } from "../slots.ts";
-import type { SettingsPage } from "../store.ts";
+import { overlayDialog, type SettingsPage } from "../store.ts";
 import type { DesktopUpdateController } from "../desktop-updates.ts";
 import type { Release } from "../updates.ts";
 import { I } from "./icons.tsx";
@@ -276,7 +276,7 @@ export function Settings(props: { app: App; updates?: DesktopUpdateController | 
     </Show>
   );
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Escape" && !st.dialogs.length) {
+    if (e.key === "Escape" && !overlayDialog(st)) {
       e.preventDefault();
       close();
     }

@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ToolInfo } from "uncarved";
 import type { ToolMeta } from "@uncarved/jade-api";
-import { bashRules, isSafeCommand, nativePath, networkPath, notPaths, policy, shellWords, type Mode } from "../plugins/approval/policy.ts";
+import { bashRules, isSafeCommand, nativePath, networkPath, notPaths, plainNames, policy, shellWords, type Mode } from "../plugins/approval/policy.ts";
 import { validate } from "../plugins/approval/schema.ts";
 import { convertTool } from "../plugins/documents/render.ts";
 import { fsTools } from "../plugins/fs/fs.ts";
@@ -106,6 +106,9 @@ describe("policy", () => {
       path.join(jadeHome, "sessions", "x.jsonl"),
       home,
       path.join(home, "AppData"),
+      path.join(home, "AppData", "Local", "Google"),
+      path.join(home, "AppData", "Roaming", "Mozilla"),
+      path.resolve("/proc/self/environ"),
       path.resolve("/"),
     ])
       expect([secret, d("auto", "read_file", { path: secret })]).toEqual([secret, "ask"]);
@@ -630,7 +633,7 @@ describe("policy holes", () => {
     for (const p of ["src/a.ts", "config", "src/config", "src/HEAD.md"]) expect([p, at("auto", p)]).toEqual([p, "allow"]);
   });
 
-  // 这些文件写进去以后，auto 放行的命令（yarn list、yarn why、yarn --version）或者用户自己的工具（编辑器、mise）不经审查就执行它们说的程序
+  // 这些文件写进去以后，yarn 命令或者用户自己的工具（编辑器、mise）不经审查就执行它们说的程序
   test("writes to files that tools run on their own need review in auto mode", () => {
     for (const p of [
       ".yarnrc",
@@ -662,7 +665,33 @@ describe("policy holes", () => {
       expect([c, isSafeCommand(c)]).toEqual([c, false]);
       expect([c, decide("auto", "bash", { command: c })]).toEqual([c, "ask"]);
     }
-    for (const c of ["yarn --version", "npm -v", "node --version", "cargo version", "go version"]) expect([c, isSafeCommand(c)]).toEqual([c, true]);
+    for (const c of ["npm -v", "node --version", "cargo version", "go version"]) expect([c, isSafeCommand(c)]).toEqual([c, true]);
+  });
+
+  test("printf -v, printenv, jq env and any yarn command are not read-only", () => {
+    // 给 PATH 赋值之后，后面的 ls 是别的程序；克隆来的 .yarnrc.yml 让任何 yarn 命令执行仓库里的文件
+    for (const c of ["printf -v PATH /evil && ls", "printf -vPATH /evil", "printenv", "printenv ANTHROPIC_API_KEY", "jq -n env", "jq -n '$ENV.OPENAI_API_KEY'", "yarn --version", "yarn list", "yarn why x"]) {
+      expect([c, isSafeCommand(c)]).toEqual([c, false]);
+      for (const mode of ["ask", "auto"] as const) expect([c, decide(mode, "bash", { command: c })]).toEqual([c, "ask"]);
+      for (const mode of ["plan", "readonly"] as const) expect([c, decide(mode, "bash", { command: c })]).toEqual([c, "deny"]);
+    }
+    for (const c of ["printf '%s\\n' -v", "printf -- -v", "jq .env package.json", "jq '.dependencies' package.json", "pnpm list", "npm ls"]) expect([c, isSafeCommand(c)]).toEqual([c, true]);
+  });
+
+  test("plainNames undoes the other spellings Windows accepts for a name", () => {
+    expect(plainNames("D:\\w\\.git::$INDEX_ALLOCATION\\hooks\\x", "win32")).toBe("D:\\w\\.git\\hooks\\x");
+    expect(plainNames("D:\\w\\.yarnrc.yml. ", "win32")).toBe("D:\\w\\.yarnrc.yml");
+    expect(plainNames("\\\\?\\D:\\w\\a.ts", "win32")).toBe("\\\\?\\D:\\w\\a.ts");
+    expect(plainNames("\\\\host\\share\\a.ts", "win32")).toBe("\\\\host\\share\\a.ts");
+    expect(plainNames("D:\\", "win32")).toBe("D:\\");
+    expect(plainNames("/w/a:b.", "linux")).toBe("/w/a:b.");
+  });
+
+  test.if(process.platform === "win32")("writes through alternate Windows spellings of protected files are reviewed in auto mode", () => {
+    for (const p of [".git::$INDEX_ALLOCATION\\hooks\\pre-commit", ".git.\\config", ".yarnrc.yml::$DATA", ".yarnrc.yml.", ".vscode \\tasks.json", "sub\\HEAD::$DATA"]) {
+      expect([p, decide("auto", "write_file", { path: `${cwd}\\${p}`, content: "" })]).toEqual([p, "ask"]);
+    }
+    expect(decide("auto", "write_file", { path: `${cwd}\\src\\a.ts`, content: "" })).toBe("allow");
   });
 
   // 打开文件是把路径交给系统的默认程序：auto 模式下读工作目录之外不问只针对读进来给模型看，打开外面的文件照常先问

@@ -48,12 +48,17 @@ function dayMatches(c: Cron, d: Date): boolean {
   return c.domStar || c.dowStar ? dom && dow : dom || dow;
 }
 
-/** from 之后（不含）第一个匹配的整分钟；五年内没有（例如 2 月 30 日）时 undefined */
+/** 夏令时结束时重复的那段钟点里的第二遍：同样的钟点刚才已经有过一次 */
+const repeated = (d: Date): boolean => new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes()).getTime() < d.getTime();
+
+/**
+ * from 之后（不含）第一个匹配的整分钟；五年内没有（例如 2 月 30 日）时 undefined。
+ * 夏令时结束时有一段钟点走两遍：限定了小时的只在第一遍执行，每小时都执行的两遍都执行（Vixie cron 也是这样）
+ */
 export function nextRun(expr: string | Cron, from: Date): Date | undefined {
   const c = typeof expr === "string" ? parseCron(expr) : expr;
-  const d = new Date(from);
-  d.setSeconds(0, 0);
-  d.setMinutes(d.getMinutes() + 1);
+  // 按分钟走时用时间戳，不用 setMinutes：它把重复的钟点都当成第一遍，第二遍里算出来的会比 from 还早，任务就一直到期
+  const d = new Date((Math.floor(from.getTime() / 60_000) + 1) * 60_000);
   const limit = from.getTime() + 5 * 366 * 86_400_000;
   while (d.getTime() < limit) {
     if (!c.month.has(d.getMonth() + 1)) {
@@ -64,8 +69,8 @@ export function nextRun(expr: string | Cron, from: Date): Date | undefined {
       d.setHours(0, 0, 0, 0);
     } else if (!c.hour.has(d.getHours())) {
       d.setHours(d.getHours() + 1, 0, 0, 0);
-    } else if (!c.minute.has(d.getMinutes())) {
-      d.setMinutes(d.getMinutes() + 1, 0, 0);
+    } else if (!c.minute.has(d.getMinutes()) || (c.hour.size < 24 && repeated(d))) {
+      d.setTime(d.getTime() + 60_000);
     } else {
       return d;
     }

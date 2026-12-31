@@ -79,8 +79,8 @@ export interface WebSidebarSection {
 }
 
 /**
- * 插槽：会话标题栏（工具栏）上的按钮
- * @experimental 尚无内置插件验证，冻结前形状可能调整
+ * 插槽：会话标题栏（工具栏）右边的按钮或自定义控件，打开着会话时才有；管整个会话、不是往输入框里写东西的放这里（jade/voice 的朗读、通话用它）
+ * @experimental 冻结前形状可能调整
  */
 export interface WebToolbarAction {
   id: string;
@@ -89,7 +89,10 @@ export interface WebToolbarAction {
   order?: number;
   /** 返回 false 时隐藏按钮 */
   when?(ctx: WebContext): boolean;
-  run(ctx: WebContext): void | Promise<void>;
+  /** 按钮模式：点一下执行；和 render 二选一 */
+  run?(ctx: WebContext): void | Promise<void>;
+  /** 自定义控件模式（会变样子的开关、弹出菜单）；给了 render 时按它画 */
+  render?(el: HTMLElement, ctx: WebContext): WebCleanup;
 }
 
 /**
@@ -145,7 +148,7 @@ export interface WebBlockRenderer {
   render(el: HTMLElement, block: Record<string, unknown>, ctx: WebContext): WebCleanup;
 }
 
-/** 插槽：输入框底部操作栏（`.input-actions`）里的按钮或自定义控件（jade/models 的模型选择器、jade/modes 的权限模式菜单用它） */
+/** 插槽：输入框底部操作栏（`.input-actions`）里或输入框上方的按钮、自定义控件（jade/models 的模型选择器、jade/modes 的权限模式菜单用它） */
 export interface WebComposerAction {
   id: string;
   title: WebText;
@@ -153,9 +156,10 @@ export interface WebComposerAction {
   order?: number;
   /**
    * 放在操作栏左侧（附件/模式旁，默认）还是右侧（模型选择器旁）。
-   * "above"：操作栏上面自己占一行（要给 render），没画东西时不占地方；正在进行的事用它（jade/voice 录音时的波形和听到的字）
+   * "above"：操作栏上面自己占一行（要给 render），没画东西时不占地方；正在进行的事用它（jade/voice 录音时的波形和听到的字）。
+   * "top"：输入框外面、紧挨着它的上方，靠左排成一行，没画东西时不占地方；整个会话的选择用它（jade/roles 的模式）
    */
-  align?: "left" | "right" | "above";
+  align?: "left" | "right" | "above" | "top";
   /** 返回 false 时隐藏 */
   when?(ctx: WebContext): boolean;
   /** 按钮模式：点一下执行；和 render 二选一 */

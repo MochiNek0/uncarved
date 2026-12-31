@@ -109,6 +109,21 @@ describe("subcommands added by plugins (cli@1)", () => {
     expect(out.join("\n")).toContain("notes");
   }, 30_000);
 
+  test("one ctrl+c aborts the subcommand's signal, and jade closes normally", async () => {
+    const dir = path.join(home, "plugins", "waiter");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "plugin.json"), JSON.stringify({ id: "waiter", version: "1.0.0", api: "^2", entry: "index.mjs", requires: ["cli@1"] }));
+    await writeFile(path.join(dir, "index.mjs"), `export default { process(ctx) {
+      ctx.require("cli@1").register({ name: "wait", run: (_argv, { signal }) => new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        setTimeout(() => process.emit("SIGINT"), 50);
+        setTimeout(() => reject(new Error("not aborted")), 3000);
+      }) });
+    } };`);
+    expect(await run(["wait"])).toBe(130);
+    expect(errors.join("\n")).not.toContain("not aborted");
+  }, 30_000);
+
   test("a usage error exits with 2 and prints the plugin's usage to stderr", async () => {
     expect(await run(["mcp", "add"])).toBe(2);
     expect(errors.join("\n")).toContain("usage: jade mcp add");

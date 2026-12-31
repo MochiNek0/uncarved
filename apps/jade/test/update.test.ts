@@ -193,6 +193,16 @@ describe("update check", () => {
     expect((await alive(autoUpdate(home, "0.2.1", { install: npm, command: node("") }))).status).toBe("installed");
   });
 
+  test("a lock left by a jade that is gone is taken over by only one of them", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "jade-update-"));
+    const lock = path.join(home, "update.lock");
+    await writeFile(lock, "1");
+    const old = new Date(Date.now() - 11 * 60 * 1000);
+    await utimes(lock, old, old);
+    const runs = await alive(Promise.all(Array.from({ length: 6 }, () => autoUpdate(home, "0.2.0", { install: npm, command: node("setTimeout(() => {}, 300)") }))));
+    expect(runs.filter((r) => r.status === "installed").length).toBe(1);
+  });
+
   test("one jade updates at a time, and dev installs never update", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "jade-update-"));
     await writeFile(path.join(home, "update.lock"), "1");

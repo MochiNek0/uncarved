@@ -126,7 +126,7 @@ export function trimPaysOff(tokens: number, saved: number, price: CachePrice): b
 }
 
 /** 中日韩文字和全角符号：大约一个字一个 token，不能按 4 个字符一个算 */
-const WIDE = /[　-鿿가-힯豈-﫿＀-￯]/g;
+const isWide = (c: number) => (c >= 0x3000 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef);
 
 /** 一张图片大约的 token 数（服务端会把大图缩小，所以和文件大小关系不大） */
 const IMAGE_TOKENS = 1600;
@@ -147,10 +147,21 @@ function mediaTokens(b: { kind: string; source?: unknown }): number {
 /** 块上不发给模型的字段：来源、信任标记，以及 provider 原样保存的原始块（ext，text 和 thinking 会被算两遍） */
 const UNSENT = new Set(["origin", "trust", "ext"]);
 
-/** 粗略估算：英文和代码 4 个字符约 1 个 token，中日韩文字每个字约 1 个 token，图片和 PDF 单独估算 */
-export function estimateTokens(messages: Message[]): number {
+interface Size {
+  /** 序列化后的字符数，和其中的中日韩文字 */
+  length: number;
+  wide: number;
+  media: number;
+}
+
+/** 量过的消息：历史里的冻结了、不会变，每一步都要重新估算整段历史时不用再序列化一遍 */
+const sizes = new WeakMap<Message, Size>();
+
+function sizeOf(message: Message): Size {
+  const had = sizes.get(message);
+  if (had) return had;
   let media = 0;
-  const text = JSON.stringify(messages, function (this: unknown, key, value: unknown) {
+  const text = JSON.stringify(message, function (this: unknown, key, value: unknown) {
     // 只去掉块自己的这些字段：工具参数里同名的键照常计入。opaque 块的内容全在 ext 里，要算
     const holder = this as { kind?: unknown } | null;
     if (UNSENT.has(key) && typeof holder?.kind === "string" && holder.kind !== "opaque") return undefined;
@@ -161,13 +172,35 @@ export function estimateTokens(messages: Message[]): number {
     }
     return value;
   });
-  return textTokens(text) + media;
+  const size = { length: text.length, wide: wideIn(text), media };
+  if (Object.isFrozen(message)) sizes.set(message, size);
+  return size;
 }
 
-function textTokens(text: string): number {
-  const wide = text.match(WIDE)?.length ?? 0;
-  return Math.ceil((text.length - wide) / 4 + wide);
+/** 粗略估算：英文和代码 4 个字符约 1 个 token，中日韩文字每个字约 1 个 token，图片和 PDF 单独估算 */
+export function estimateTokens(messages: Message[]): number {
+  // 整个数组序列化后的长度：各条之间的逗号和两头的方括号
+  let length = Math.max(0, messages.length - 1) + 2;
+  let wide = 0;
+  let media = 0;
+  for (const m of messages) {
+    const s = sizeOf(m);
+    length += s.length;
+    wide += s.wide;
+    media += s.media;
+  }
+  return tokensOf(length, wide) + media;
 }
+
+/** 逐个字符数，不用 match：它给每个字都建一个字符串 */
+function wideIn(text: string): number {
+  let n = 0;
+  for (let i = 0; i < text.length; i++) if (isWide(text.charCodeAt(i))) n++;
+  return n;
+}
+
+const tokensOf = (length: number, wide: number) => Math.ceil((length - wide) / 4 + wide);
+const textTokens = (text: string): number => tokensOf(text.length, wideIn(text));
 
 /**
  * 默认的压缩阈值：窗口的 40%，但不低于 120k；窗口小时这个下限不超过窗口的 80%

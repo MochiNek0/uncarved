@@ -541,6 +541,9 @@ describe("jade --desktop", () => {
     const running = await d.next(() => d.items(s).some((i) => i.kind === "tool" && i.child && i.state === "running"));
     expect(running).toBeDefined();
     const child = d.items(s).find((i) => i.kind === "tool").child as string;
+    // 重新连上的界面从日志取的那页也带着：日志里要到它结束才有
+    const reloaded = await d.call("session/items", { session: s, limit: 10 });
+    expect(reloaded.items.find((i: { kind: string }) => i.kind === "tool")).toMatchObject({ state: "running", child });
     // 子会话可能刚开、日志还是空的：第一页里没有的，经通知带着子会话的 id 发过来
     const first = await d.call("session/watch", { session: child });
     const seen = () => [...first.items, ...d.items(child)];

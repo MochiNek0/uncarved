@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { createWriteStream, existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
-import { filesFor, type Download } from "./files.ts";
+import { filesFor, LANGUAGES, type Download } from "./files.ts";
 
 const FILES = filesFor(process.platform, process.arch);
 function need(): readonly Download[] {
@@ -21,6 +21,10 @@ export const speechSupported = FILES !== undefined;
 export const speechInstalled = (home: string) => FILES?.every((f) => here(speechDir(home), f)) ?? false;
 /** 还要下载多少 MB */
 export const speechMissingMB = (home: string) => Math.round((FILES ?? []).reduce((n, f) => n + (here(speechDir(home), f) ? 0 : f.size), 0) / 1e6);
+
+/** 日、韩、粤语的模型在不在，还要下载多少 MB */
+export const languagesInstalled = (home: string) => speechSupported && here(speechDir(home), LANGUAGES);
+export const languagesMB = Math.round(LANGUAGES.size / 1e6);
 
 /** 下载一个文件，边下边算 sha256；progress 收到已下载的字节数 */
 async function download(url: string, to: string, signal: AbortSignal, progress: (bytes: number) => void): Promise<string> {
@@ -70,10 +74,10 @@ export async function dropLeftovers(dir: string): Promise<void> {
 /**
  * 下载、校验、解开，只留用得到的文件；文件都已经在的那一组跳过。几组同时下，say 收到的是全部加起来的进度
  * （以前一组一组下、各报各的 0 到 100%，看着像重来了好几遍）。
- * 先下到 speech 目录里的临时目录，全部成功才搬进去，中途失败不留半套
+ * 先下到 speech 目录里的临时目录，全部成功才搬进去，中途失败不留半套。languages：日、韩、粤语的也要
  */
-export async function installSpeech(home: string, signal: AbortSignal, say: (line: string, percent?: number) => void): Promise<void> {
-  const files = need();
+export async function installSpeech(home: string, signal: AbortSignal, say: (line: string, percent?: number) => void, languages = false): Promise<void> {
+  const files = languages ? [...need(), LANGUAGES] : need();
   const dir = speechDir(home);
   await mkdir(dir, { recursive: true });
   await dropLeftovers(dir);
@@ -136,10 +140,10 @@ export async function installSpeech(home: string, signal: AbortSignal, say: (lin
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
-  // 以前的版本留下、现在用不到的程序和模型删掉
-  const used = new Set(files.flatMap((f) => Object.values(f.keep).map((to) => to.split("/")[0]!)));
+  // 以前的版本留下、现在用不到的程序和模型删掉；日、韩、粤语的装过就留着
+  const used = new Set([...files, LANGUAGES].flatMap((f) => Object.values(f.keep).map((to) => to.split("/")[0]!)));
   for (const f of await readdir(dir).catch(() => [] as string[])) {
-    if (!used.has(f) && /\.(exe|dll|onnx)$|^addon-/i.test(f)) await rm(path.join(dir, f), { recursive: true, force: true }).catch(() => undefined);
+    if (!used.has(f) && /\.(exe|dll|onnx)$|^tokens\.txt$|^(addon|x-asr|sense-voice)-/i.test(f)) await rm(path.join(dir, f), { recursive: true, force: true }).catch(() => undefined);
   }
   // 搬完再看一遍：杀毒软件有时会把刚解开的程序挪走
   const lost = files.flatMap((f) => Object.values(f.keep)).filter((f) => !existsSync(path.join(dir, f)));

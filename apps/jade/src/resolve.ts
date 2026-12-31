@@ -93,7 +93,9 @@ function plan(sources: readonly PluginSource[], opts: ResolveOptions, dropped: R
   }
 
   // 2. 显式代替：项目层不能代替用户层或 bundled（第 7 节）
-  for (const e of live()) {
+  // 高层的先算：两个插件互相代替时留下高层的（同层留先发现的），不会一起停掉
+  for (const e of live().sort((a, b) => rank(b) - rank(a))) {
+    if (e.state !== "active") continue;
     for (const target of e.source.manifest.replaces ?? []) {
       const t = byId.get(target);
       if (!t || t === e) {

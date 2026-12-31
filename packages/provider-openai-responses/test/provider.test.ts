@@ -819,3 +819,37 @@ test("大的请求体遇到 307、308 时重发到新地址；换了网站就不
   expect(await run()).toMatchObject({ status: 302, retryable: false });
   expect(seen.length).toBe(1);
 });
+
+/** 按给定的分块原样发回字节 */
+const rawFetch = (parts: Uint8Array[]) =>
+  (async () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          for (const p of parts) ctrl.enqueue(p);
+          ctrl.close();
+        },
+      }),
+      { status: 200 },
+    )) as unknown as typeof fetch;
+const hello: Message[] = [{ role: "user", content: [{ kind: "text", text: "hi", origin: { by: "user" }, trust: "trusted" }] }];
+
+const ask = (fetchFn: typeof fetch) =>
+  openaiResponsesProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn }).complete({ system: [], messages: hello, tools: [] }, { signal: new AbortController().signal });
+
+test("SSE 的三种换行，切在任何位置都一样", async () => {
+  for (const nl of ["\n", "\r\n", "\r"]) {
+    const bytes = new TextEncoder().encode([itemDone(0, message("m", "你好")), completed()].map((e) => `data: ${JSON.stringify(e)}${nl}${nl}`).join(""));
+    for (const size of [1, 2, 3, 7, bytes.length]) {
+      const parts: Uint8Array[] = [];
+      for (let i = 0; i < bytes.length; i += size) parts.push(bytes.slice(i, i + size));
+      expect((await ask(rawFetch(parts))).content).toMatchObject([{ kind: "text", text: "你好" }]);
+    }
+  }
+});
+
+test("error 事件的错误码和消息放在 error 里面：照样认得出，限流可以重试", async () => {
+  const err = await ask(fakeServer([[{ type: "error", error: { code: "rate_limit_exceeded", message: "slow down" } }]]).fetchFn).catch((e) => e);
+  expect(err).toBeInstanceOf(ProviderError);
+  expect(err).toMatchObject({ message: expect.stringContaining("slow down"), retryable: true });
+});

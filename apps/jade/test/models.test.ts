@@ -54,6 +54,13 @@ describe("withRetry", () => {
     expect(res.provider).toBe("inner");
   });
 
+  test("a signal aborted while the retry is being announced does not wait out the delay", async () => {
+    const inner: Provider = { id: "inner", complete: async () => Promise.reject(new ProviderError("overloaded", { retryable: true })) };
+    const c = new AbortController();
+    const res = withRetry(inner, { delaysMs: [60_000], onRetry: () => c.abort(new Error("stop")) }).complete(request, { signal: c.signal });
+    await expect(res).rejects.toThrow("stop");
+  });
+
   test("retries: 0 on one call fails it at once without onRetry; other calls keep the default", async () => {
     let calls = 0;
     const inner: Provider = {

@@ -121,6 +121,15 @@ describe("replaces", () => {
     expect(state(p, "jade/compact")).toEqual(["replaced", "replaced by me/compact"]);
   });
 
+  test("two plugins that replace each other: the higher layer stays, not neither", () => {
+    const p = plan([src("bundled", { id: "a", replaces: ["b"] }), src("user", { id: "b", replaces: ["a"] })]);
+    expect(state(p, "b")[0]).toBe("active");
+    expect(state(p, "a")).toEqual(["replaced", "replaced by b"]);
+    const same = plan([src("user", { id: "a", replaces: ["b"] }), src("user", { id: "b", replaces: ["a"] })]);
+    expect(state(same, "a")[0]).toBe("active");
+    expect(state(same, "b")[0]).toBe("replaced");
+  });
+
   test("a project plugin cannot replace a bundled one", () => {
     const p = plan([src("bundled", { id: "jade/approval" }), src("project", { id: "repo/x", replaces: ["jade/approval"] })]);
     expect(state(p, "jade/approval")[0]).toBe("active");

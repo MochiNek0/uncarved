@@ -1,6 +1,7 @@
 // 定时任务页的"什么时候"和 cron 的换算（plugins/schedule/when.ts）
 
 import { expect, test } from "bun:test";
+import path from "node:path";
 import { defaultWhen, fromCron, onceAt, toCron, type When } from "../plugins/schedule/when.ts";
 
 const w = (p: Partial<When>): When => ({ ...defaultWhen(new Date(2026, 11, 17)), ...p });
@@ -57,4 +58,30 @@ test("a paused or finished one-time task on Feb 29 picks the next leap year; a d
   expect([at.getMonth(), at.getDate()]).toEqual([1, 29]);
   expect(at.getTime()).toBeGreaterThan(Date.now());
   expect(fromCron("0 9 31 4 *", false).freq).toBe("custom");
+});
+
+test("next runs across daylight saving changes are never in the past", async () => {
+  // 时区只在进程启动时读：另起一个进程
+  const file = path.join(import.meta.dir, "../plugins/schedule/cron.ts").replaceAll("\\", "/");
+  const run = async (zone: string, cases: [cron: string, from: string][]) => {
+    const code = `import { nextRun } from ${JSON.stringify(file)};
+      console.log(JSON.stringify([Intl.DateTimeFormat().resolvedOptions().timeZone, ...${JSON.stringify(cases)}.map(([c, f]) => nextRun(c, new Date(f)))]));`;
+    const p = Bun.spawn([process.execPath, "-e", code], { env: { ...process.env, TZ: zone }, stdout: "pipe", stderr: "inherit" });
+    return JSON.parse(await new Response(p.stdout).text());
+  };
+  // 2026-11-01 纽约 01:00-02:00 走两遍：第一遍从 05:00Z，第二遍从 06:00Z；2026-03-08 没有 02:00-03:00
+  expect(
+    await run("America/New_York", [
+      ["*/5 * * * *", "2026-11-01T06:10:30Z"],
+      ["* * * * *", "2026-11-01T05:59:00Z"],
+      ["30 1 * * *", "2026-11-01T05:10:00Z"],
+      ["30 1 * * *", "2026-11-01T05:30:00Z"],
+      ["30 1 * * *", "2026-11-01T06:10:00Z"],
+      ["0 9 * * *", "2026-11-01T06:10:00Z"],
+      ["0 * * * *", "2026-03-08T06:30:00Z"],
+    ]),
+  ).toEqual(["America/New_York", "2026-11-01T06:15:00.000Z", "2026-11-01T06:00:00.000Z", "2026-11-01T05:30:00.000Z", "2026-11-02T06:30:00.000Z", "2026-11-02T06:30:00.000Z", "2026-11-01T14:00:00.000Z", "2026-03-08T07:00:00.000Z"]);
+  // 豪勋爵岛只拨半小时：2026-04-05 的 01:30-02:00 走两遍（第二遍从 15:00Z）；加尔各答差半小时、没有夏令时
+  expect(await run("Australia/Lord_Howe", [["*/10 * * * *", "2026-04-04T15:05:00Z"], ["40 1 * * *", "2026-04-04T15:05:00Z"]])).toEqual(["Australia/Lord_Howe", "2026-04-04T15:10:00.000Z", "2026-04-05T15:10:00.000Z"]);
+  expect((await run("Asia/Kolkata", [["0 9 * * *", "2026-04-04T15:05:00Z"]]))[1]).toBe("2026-04-05T03:30:00.000Z");
 });

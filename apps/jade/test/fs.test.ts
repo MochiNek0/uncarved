@@ -3,7 +3,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Block, Tool, ToolContext } from "uncarved";
@@ -144,6 +144,18 @@ describe("fs tools", () => {
   });
 
   // 旧版本靠检查点跨进程记住读过、写过的文件；现在只在本进程内有效，新的 fsTools（恢复的会话）要重新读
+  test("write_file and edit_file refuse an existing file larger than read_file reads, without loading it", async () => {
+    const cwd = await workspace();
+    const big = path.join(cwd, "big.log");
+    await writeFile(big, "");
+    await truncate(big, 200 * 1024 * 1024);
+    const tools = fsTools(cwd);
+    for (const [name, input] of [["write_file", { path: "big.log", content: "x" }], ["edit_file", { path: "big.log", old_string: "a", new_string: "b" }]] as const) {
+      const r = await run(tools, name, input);
+      expect([r.isError, r.text]).toEqual([true, expect.stringContaining("cannot be changed with this tool")]);
+    }
+  });
+
   test("files read or written by another fsTools instance must be read again", async () => {
     const cwd = await workspace();
     await writeFile(path.join(cwd, "r.txt"), "read\n");

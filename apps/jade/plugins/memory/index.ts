@@ -181,9 +181,10 @@ export default definePlugin({
         turns = 0;
         const { request, response } = last;
         running = true;
+        // 沿用的请求是会话的模型发的（缓存、思考的签名都是它的），所以用会话的模型，不用默认的
         // afterTurn 等它跑完才处理排队的输入，所以不 await：回顾在后台跑，用户接着说话
         ctx.session.afterTurn(() => {
-          void review({ memory, request, response, complete: (req, o) => models.complete(req, o), signal: ctx.signal, id: ctx.plugin })
+          void review({ memory, request, response, complete: (req, o) => models.complete(req, { ...o, session: ctx.session.id }), signal: ctx.signal, id: ctx.plugin })
             .then(({ changes, usage }) => {
               if (usage) unlogged = usage;
               if (changes.length) ctx.service<UI>("ui@1")?.notify(`jade updated its memory: ${changes.join("; ")}`);

@@ -20,6 +20,11 @@ function paragraphs(body: El | undefined): { text: string; level: number }[] {
     .filter((p) => p.text);
 }
 
+/** 不用 push(...lines)：很长的表格有几十万行，展开成参数会超出调用栈 */
+function append(to: string[], lines: readonly string[]): void {
+  for (const l of lines) to.push(l);
+}
+
 const placeholder = (sp: El) => val(all(child(sp, "nvSpPr"), "ph")[0], "type");
 
 export async function readSlides(zip: Zip, part: string, root: El, signal?: AbortSignal): Promise<Doc> {
@@ -59,7 +64,7 @@ export async function readSlides(zip: Zip, part: string, root: El, signal?: Abor
           const text = paragraphs(child(k, "txBody"));
           if (!title && (ph === "title" || ph === "ctrTitle")) title = text.map((p) => p.text.replace(/\n/g, " ")).join(" ");
           else for (const p of text) body.push(...p.text.split("\n").map((l, i) => `${"  ".repeat(p.level)}${p.level && i === 0 ? "- " : ""}${l}`));
-        } else if (k.name === "graphicFrame") body.push(...(await graphic(k, slideLinks)));
+        } else if (k.name === "graphicFrame") append(body, await graphic(k, slideLinks));
         else if (k.name === "pic") {
           images++;
           const about = val(all(k, "cNvPr")[0], "descr");
@@ -85,7 +90,8 @@ export async function readSlides(zip: Zip, part: string, root: El, signal?: Abor
     const heading = `Slide ${n}${title ? `: ${title}` : ""}${/^(0|false)$/.test(val(slide, "show") ?? "") ? " (hidden)" : ""}`;
     if (doc.lines.length) doc.lines.push("");
     doc.sections.push({ title: heading, start: doc.lines.length });
-    doc.lines.push(`## ${heading}`, ...body);
+    doc.lines.push(`## ${heading}`);
+    append(doc.lines, body);
     const notes = await load(zip, [...slideLinks.values()].find((r) => r.type === "notesSlide")?.target, signal);
     const said = all(notes, "sp").filter((sp) => !BOILERPLATE.has(placeholder(sp) ?? "")).flatMap((sp) => paragraphs(child(sp, "txBody")).flatMap((p) => p.text.split("\n")));
     if (said.length) doc.lines.push("Speaker notes:", ...said.map((l) => `> ${l}`));

@@ -19,11 +19,15 @@ describe("the trace in the browser", () => {
   });
 
   test("past MAX_STEPS the oldest steps are dropped and more says the trace is not whole", () => {
-    const t = { steps: [] as Step[], more: false, details: {} };
+    const t: TraceState = { steps: [], more: false, details: {} };
     putSteps(t, Array.from({ length: MAX_STEPS + 2 }, (_, i) => step(`s${i}`, i)));
     expect(t.steps.length).toBe(MAX_STEPS);
     expect(t.steps[0]!.id).toBe("s2");
     expect(t.more).toBe(true);
+    // 丢掉的步骤，取来的详情也丢掉
+    t.details = { s2: { input: "a" }, s3: { input: "b" } };
+    putSteps(t, [step("new", 1e6)]);
+    expect(Object.keys(t.details)).toEqual(["s3"]);
   });
 
   test("the filters keep model steps, tool calls or problems; the search looks at titles and previews", () => {

@@ -182,11 +182,12 @@ async function nativeVideo(ffmpeg: string, full: string, probe: Probe, range: Ra
       signal,
     );
     if (r.code !== 0) return `(could not convert the video to send it whole: ${r.stderr.trim().split("\n").at(-1) || `exit code ${r.code}`}; sending frames instead)`;
-    const data = await readFile(out);
-    if (data.length > MAX_NATIVE_BYTES) {
-      return `(this part is too long to send whole: ${Math.round(data.length / 1e6)} MB after converting, at most ${MAX_NATIVE_BYTES / 1e6} MB; sending frames instead. Use from and to for a shorter part to watch it)`;
+    // 先看大小：压过的长视频也可能有几个 GB
+    const bytes = (await stat(out)).size;
+    if (bytes > MAX_NATIVE_BYTES) {
+      return `(this part is too long to send whole: ${Math.round(bytes / 1e6)} MB after converting, at most ${MAX_NATIVE_BYTES / 1e6} MB; sending frames instead. Use from and to for a shorter part to watch it)`;
     }
-    return { data, mediaType: "video/mp4", converted: true };
+    return { data: await readFile(out), mediaType: "video/mp4", converted: true };
   } finally {
     await rm(out, { force: true }).catch(() => {});
   }

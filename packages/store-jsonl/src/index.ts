@@ -89,6 +89,8 @@ const BLOB_EXT: Record<string, string> = {
   "video/quicktime": "mov",
 };
 const BLOB_NAME = /^[0-9a-f]{64}\.[a-z0-9]+$/;
+/** #writeBlobs 写到一半的临时文件：进程崩溃时会留下 */
+const BLOB_TMP = /^[0-9a-f]{64}\.[a-z0-9]+\..+\.tmp$/;
 /** 一行日志的开头：v、id、seq 按这个顺序写（LogEvent 的键序），增量读时不解析就能跳过 */
 const SEQ_HEAD = /^\{"v":\d+,"id":"[^"\\]*","seq":(\d+)[,}]/;
 /** 接着是 at、type：只要某些类型时，别的行不解码、不解析就能跳过 */
@@ -232,14 +234,20 @@ export class JsonlLogStore implements LogStore {
       // 不更新的话，扫描之后才写进日志的引用会指向一个刚被删掉的旧文件
       if (have?.size === bytes.length && (await touch(target))) continue;
       const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
-      const fh = await open(tmp, "w");
       try {
-        await fh.writeFile(bytes);
-        await fh.sync();
-      } finally {
-        await fh.close();
+        const fh = await open(tmp, "w");
+        try {
+          await fh.writeFile(bytes);
+          await fh.sync();
+        } finally {
+          await fh.close();
+        }
+        await rename(tmp, target);
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => {});
+        // Windows 上别的会话刚写好同一个文件、还有人开着它时改名会失败：内容一样，用它的就行
+        if ((await stat(target).catch(() => undefined))?.size !== bytes.length || !(await touch(target))) throw err;
       }
-      await rename(tmp, target);
       created = true;
     }
     if (created) await syncDir(dir);
@@ -315,16 +323,15 @@ export class JsonlLogStore implements LogStore {
           pending.length = 0;
           start = nl + 1;
           line++;
-          if (options?.types) {
-            const head = TYPE_HEAD.exec(raw.toString("latin1", 0, HEAD_BYTES));
-            if (head && !options.types.includes(head[1]!)) continue;
+          // 只看行首就能跳过的，不解码、不解析整行：类型不要的，和增量读时 seq 比 fromSeq 小的
+          if (options?.types || fromSeq > 1) {
+            const head = raw.toString("utf8", 0, HEAD_BYTES);
+            const type = options?.types && TYPE_HEAD.exec(head);
+            if (type && !options!.types!.includes(type[1]!)) continue;
+            const seq = fromSeq > 1 && SEQ_HEAD.exec(head);
+            if (seq && Number(seq[1]) < fromSeq) continue;
           }
           const text = raw.toString("utf8");
-          // 增量读：行首就有 seq（v、id、seq 的顺序），比 fromSeq 小的不解析
-          if (fromSeq > 1) {
-            const head = SEQ_HEAD.exec(text);
-            if (head && Number(head[1]) < fromSeq) continue;
-          }
           let e: LogEvent;
           // 指向单独存放的内容的地方（只在行里出现过 "$blob" 时才找）
           const refs: Record<string, unknown>[] = [];
@@ -581,7 +588,7 @@ export class JsonlLogStore implements LogStore {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
     for (const name of blobs) {
-      if (!BLOB_NAME.test(name) || used.has(name) || (only && !only.has(name))) continue;
+      if (!(BLOB_NAME.test(name) || BLOB_TMP.test(name)) || used.has(name) || (only && !only.has(name))) continue;
       const file = path.join(this.blobDir, name);
       const info = await stat(file).catch(() => undefined);
       if (info && info.mtimeMs < now - PRUNE_GRACE_MS) await rm(file, { force: true });
@@ -787,7 +794,9 @@ async function owns(lock: Lock): Promise<boolean> {
   try {
     return (await readFile(lock.file, "utf8")) === lock.token;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    const code = (err as NodeJS.ErrnoException).code;
+    // Windows 上正在被删除的文件读起来是 EPERM：不是我们的了
+    if (code === "ENOENT" || (code === "EPERM" && process.platform === "win32")) return false;
     throw err;
   }
 }
@@ -823,10 +832,8 @@ async function acquire(lockFile: string, timeout: (holder: string) => Error): Pr
       }
     }
     const owner = await readFile(lockFile, "utf8").catch(() => undefined);
-    if (owner !== undefined && (await stale(lockFile, owner))) {
-      await takeOver(lockFile, owner);
-      continue;
-    }
+    // 没挪开的（例如 Windows 上被杀毒软件占着）和没失效的一样，等一会儿再试、照样会超时
+    if (owner !== undefined && (await stale(lockFile, owner)) && (await takeOver(lockFile, owner))) continue;
     if (Date.now() > deadline) throw timeout(owner?.split(":")[0] || "?");
     await new Promise((r) => setTimeout(r, 10));
   }
@@ -877,20 +884,22 @@ async function stale(lockFile: string, owner: string): Promise<boolean> {
 
 /**
  * 接管失效的锁：先把它改名挪开（只有一个接管者能成功），再确认挪走的确实是那把失效的锁。
- * 如果两个接管者赶在一起、挪走的是对方刚建好的新锁，就用 link（目标已存在时失败，不会覆盖）放回去
+ * 如果两个接管者赶在一起、挪走的是对方刚建好的新锁，就用 link（目标已存在时失败，不会覆盖）放回去。
+ * 返回有没有挪开
  */
-async function takeOver(lockFile: string, owner: string): Promise<void> {
+async function takeOver(lockFile: string, owner: string): Promise<boolean> {
   const moved = `${lockFile}.${process.pid}.${randomUUID()}`;
   try {
     await rename(lockFile, moved);
   } catch {
-    return; // 别人先挪走了
+    return false; // 别人先挪走了，或者挪不动
   }
   const content = await readFile(moved, "utf8").catch(() => owner);
   // 空锁只能凭时间判断失效：挪走的也可能是别人刚建好、还没写入 pid 的新空锁，内容同样为空，要再看一次时间
   const same = content === owner && (owner !== "" || (await stale(moved, "")));
   if (!same) await link(moved, lockFile).catch(() => {});
   await rm(moved, { force: true });
+  return true;
 }
 
 /** fsync 目录，让新建的文件名落盘。Windows 不支持打开目录做 fsync，也不需要 */

@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AutoUpdateResult, Install, UpdateAttempt, UpdateChannel, UpdateLog, UpdateStatus, Updater } from "./api.ts";
 import { npmCommand, shimTarget, which } from "./fetch.ts";
+import { locked, writeAtomic } from "./home-files.ts";
 
 export type { AutoUpdateResult, Install } from "./api.ts";
 
@@ -96,7 +97,7 @@ export async function newerVersion(home: string, opts: { now?: number; current?:
       cache = { checkedAt: now, latest: cache?.latest ?? null, channel };
     }
     await mkdir(home, { recursive: true })
-      .then(() => writeFile(file, JSON.stringify(cache) + "\n"))
+      .then(() => writeAtomic(file, JSON.stringify(cache) + "\n"))
       .catch(() => {});
   }
   return cache.latest && (await isNewer(cache.latest, current)) ? cache.latest : undefined;
@@ -262,7 +263,7 @@ export async function autoUpdate(home: string, latest: string, opts: { install?:
   } finally {
     await rm(lock, { force: true }).catch(() => {});
   }
-  await writeFile(attemptFile, JSON.stringify({ version: latest, at: Date.now(), ok } satisfies Attempt) + "\n").catch(() => {});
+  await writeAtomic(attemptFile, JSON.stringify({ version: latest, at: Date.now(), ok } satisfies Attempt) + "\n").catch(() => {});
   return ok ? { status: "installed" } : { status: "failed", log };
 }
 
@@ -296,8 +297,9 @@ export async function readUpdateLog(home: string, lines = 80): Promise<UpdateLog
     const maxBytes = 64 * 1024;
     const length = Math.min(size, maxBytes);
     const buffer = Buffer.alloc(length);
-    await handle.read(buffer, 0, length, size - length);
-    let text = buffer.toString("utf8");
+    // 量完大小之后日志可能被新的一次升级清空：只要真读到的
+    const { bytesRead } = await handle.read(buffer, 0, length, size - length);
+    let text = buffer.toString("utf8", 0, bytesRead);
     // 从多字节字符中间开始解码时，丢掉头部不完整的替换字符
     if (length < size) text = text.replace(/^\uFFFD+/, "");
     const all = text.split(/\r?\n/);
@@ -323,19 +325,22 @@ export function updater(home: string, opts: { install?: Install; latest?: () => 
   };
 }
 
-/** 新建锁文件；已经有了且不算太旧时返回 false，太旧的（上次的进程不在了）删掉重来 */
+/**
+ * 新建锁文件；已经有了且不算太旧时返回 false，太旧的（上次的进程不在了）删掉重来。
+ * 删的时候一次只让一个进程来、再看一遍是不是还旧：不然会删掉别的进程刚接过去的那把，两个一起装
+ */
 async function takeLock(lock: string): Promise<boolean> {
   for (let i = 0; i < 2; i++) {
     try {
-      const h = await open(lock, "wx");
-      await h.writeFile(String(process.pid));
-      await h.close();
+      await writeFile(lock, String(process.pid), { flag: "wx" });
       return true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") return false;
-      const age = await stat(lock).then((s) => Date.now() - s.mtimeMs, () => 0);
-      if (age < INSTALL_TIMEOUT_MS) return false;
-      await rm(lock, { force: true }).catch(() => {});
+      const stale = () => stat(lock).then((s) => Date.now() - s.mtimeMs >= INSTALL_TIMEOUT_MS, () => false);
+      if (!(await stale())) return false;
+      await locked(`${lock}.takeover`, async () => {
+        if (await stale()) await rm(lock, { force: true });
+      }).catch(() => {});
     }
   }
   return false;

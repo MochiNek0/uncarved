@@ -11,6 +11,8 @@ export class Scope {
   #ctrl = new AbortController();
   /** owner：以谁的身份执行（提供者挂在调用方作用域上的清理函数属于提供者） */
   #disposers: { d: Disposer; owner?: Owner }[] = [];
+  /** 正在进行（或已经做完）的关闭 */
+  #closing: Promise<unknown> | undefined;
   #closed = false;
 
   constructor(plugin: string) {
@@ -33,10 +35,24 @@ export class Scope {
 
   /**
    * 中止 signal，逆序执行清理函数；每个最多等 timeoutMs，到了 deadline（Date.now() 的时刻）以后不再等。
-   * 每个清理函数都会被调用，没等到的在后台接着跑。返回清理时的错误，不抛出
+   * 每个清理函数都会被调用，没等到的在后台接着跑。返回清理时的错误，不抛出。
+   * 已经在关了（例如隔离和离开会话撞在一起）：等那一次做完，时限照样按自己的（清理函数里又关自己时不会一直互等）；
+   * 错误由先关的那次返回
    */
   async close(timeoutMs = DISPOSE_TIMEOUT_MS, deadline = Infinity): Promise<unknown[]> {
-    if (this.#closed) return [];
+    if (this.#closing) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<void>((resolve) => (timer = setTimeout(resolve, Math.max(0, Math.min(timeoutMs, deadline - Date.now())))));
+      await Promise.race([this.#closing, late]);
+      clearTimeout(timer);
+      return [];
+    }
+    const closing = this.#close(timeoutMs, deadline);
+    this.#closing = closing;
+    return closing;
+  }
+
+  async #close(timeoutMs: number, deadline: number): Promise<unknown[]> {
     this.#closed = true;
     this.#ctrl.abort(new StaleContext(this.plugin));
     const errors: unknown[] = [];

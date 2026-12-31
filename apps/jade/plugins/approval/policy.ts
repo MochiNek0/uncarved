@@ -92,16 +92,42 @@ const SECRET_PARTS = [
   "/microsoft/protect/",
   "/library/keychains/",
   "/library/cookies/",
+  "/application support/google/chrome/",
+  "/.config/google-chrome/",
+  "/.config/chromium/",
+  "/.mozilla/firefox/",
 ];
+/** 进程的环境变量（同 printenv） */
+const PROC_ENVIRON = /\/proc\/[^/]+\/(task\/[^/]+\/)?environ\/$/;
 /** 文件名像凭据、密钥的 */
 const SECRET_NAME =
   /^\.env(\..*)?$|^\.(npmrc|pypirc|netrc|git-credentials|pgpass|htpasswd|yarnrc\.yml)$|^auth\.json$|\.(pem|key|p12|pfx|jks|keystore|kdbx|ovpn|tfstate)$|^id_[a-z0-9]+(\.pub)?$|(^|[._-])(secrets?|credentials?|tokens?|passwords?|cookies)([._-]|$)|^login data$/i;
 /** 主目录下这些目录整个读（grep -r、ls -R）会扫到浏览器配置、凭据库：目录本身算敏感，里面具体的路径照常判断 */
-const BROAD_HOME_DIRS = ["AppData", "AppData/Local", "AppData/Roaming", "Library", "Library/Application Support", ".config"];
+const BROAD_HOME_DIRS = [
+  "AppData",
+  "AppData/Local",
+  "AppData/Roaming",
+  "Library",
+  "Library/Application Support",
+  ".config",
+  // 到浏览器配置、凭据库为止的中间目录
+  "AppData/Local/Google",
+  "AppData/Local/Google/Chrome",
+  "AppData/Local/Microsoft",
+  "AppData/Local/Microsoft/Edge",
+  "AppData/Local/BraveSoftware",
+  "AppData/Local/BraveSoftware/Brave-Browser",
+  "AppData/Roaming/Microsoft",
+  "AppData/Roaming/Mozilla",
+  "AppData/Roaming/Mozilla/Firefox",
+  "Library/Application Support/Google",
+  "Library/Application Support/Firefox",
+  ".mozilla",
+];
 
 /**
  * 写进去以后不经审查就会被执行的文件（相对所在的工作目录，小写、正斜杠）：
- * .yarnrc、.yarnrc.yml 的 yarn-path、yarnPath、plugins 让任何 yarn 命令（auto 放行的 yarn list、yarn why、yarn --version）先执行它指的文件；
+ * .yarnrc、.yarnrc.yml 的 yarn-path、yarnPath、plugins 让任何 yarn 命令（包括用户"总是允许"过的 yarn build）先执行它指的文件；
  * .vscode、.idea 里是编辑器自己跑的程序（打开目录就跑的任务、扩展用的解释器路径、文件监视器）；
  * mise 的配置（已经 mise trust 过的路径，改了内容不用重新信任）在 shell 每次提示符时执行它的 env._.source、hooks
  */
@@ -137,21 +163,21 @@ function longOption(arg: string, names: readonly string[], exact: readonly strin
   return name !== "" && !exact.includes(name) && names.some((n) => n.startsWith(name));
 }
 
-/** 不管参数是什么都只读的命令（路径另外检查） */
+/** 不管参数是什么都只读的命令（路径另外检查）。没有 printenv：环境变量里有模型服务的密钥，和 env 一样要问 */
 const READ_ANY = new Set(
   (
     "ls pwd cat head tail wc echo printf which whoami file stat du df basename dirname realpath readlink " +
     "cut tr nl column comm diff cmp md5sum sha1sum sha256sum sha512sum cksum od hexdump strings tac rev fold expand paste join " +
-    "uname id groups true false seq printenv grep egrep fgrep rg jq type"
+    "uname id groups true false seq grep egrep fgrep rg jq type"
   ).split(" "),
 );
-/** 带 --version 之类的参数时只读的命令 */
+/** 带 --version 之类的参数时只读的命令。没有 yarn：克隆来的仓库自带的 .yarnrc.yml（yarnPath、plugins）让任何 yarn 命令先执行它指的文件 */
 const VERSIONED = new Set(
-  "node bun deno python python3 pip pip3 go cargo rustc tsc npm pnpm yarn npx java javac gcc g++ clang make cmake git ruby php dotnet uv".split(" "),
+  "node bun deno python python3 pip pip3 go cargo rustc tsc npm pnpm npx java javac gcc g++ clang make cmake git ruby php dotnet uv".split(" "),
 );
 const VERSION_ARGS = new Set(["--version", "-v", "-V", "version"]);
-/** version 这个词是改包版本的子命令（yarn version 会跑 package.json 的 preversion、version 脚本，提交、打标签），不是查版本 */
-const VERSION_SUBCOMMAND = new Set(["npm", "pnpm", "yarn"]);
+/** version 这个词是改包版本的子命令（npm version 会跑 package.json 的 preversion、version 脚本，提交、打标签），不是查版本 */
+const VERSION_SUBCOMMAND = new Set(["npm", "pnpm"]);
 /** 只读的 git 子命令；其余的（branch、tag、stash……）要看参数 */
 const GIT_READ = new Set(
   (
@@ -297,6 +323,10 @@ export function commandKind(words: string[]): CommandKind | undefined {
   if (view) return view;
   if (VERSIONED.has(name) && args.length === 1 && VERSION_ARGS.has(args[0]!) && !(args[0] === "version" && VERSION_SUBCOMMAND.has(name))) return "read";
   if (READ_ANY.has(name)) {
+    // printf -v 名字 给 shell 变量赋值（PATH、IFS），会改变同一条命令里后面的程序是哪个
+    if (name === "printf" && args[0]?.startsWith("-v")) return undefined;
+    // jq 的 env、$ENV 是整个环境（同 printenv）；只看词，只会多问
+    if (name === "jq" && args.some((a) => /(^|[^.\w])(env|\$ENV)\b/.test(a))) return undefined;
     // file -C 会编译并写出 magic 文件
     if (name === "file" && args.some((a) => /^-[a-zA-Z]*C/.test(a) || longOption(a, ["compile"]))) return undefined;
     return "read";
@@ -326,7 +356,6 @@ export function commandKind(words: string[]): CommandKind | undefined {
     }
     case "npm":
     case "pnpm":
-    case "yarn":
       return ["ls", "list", "why"].includes(args[0] ?? "") ? "read" : undefined;
     case "mkdir":
     case "touch":
@@ -576,6 +605,17 @@ export function networkPath(p: string, platform: string = process.platform): boo
   return !/^[\\/]{2}[?.][\\/][a-z]:([\\/]|$)/i.test(p);
 }
 
+/**
+ * Windows 上同一个文件的别的写法换回普通的名字：".git::$INDEX_ALLOCATION" 就是 .git，"a:流" 是 a 的数据流，
+ * 末尾的点和空格有的程序打开时会去掉。盘符、UNC 的开头不动；p 是 path.resolve 过的
+ */
+export function plainNames(p: string, platform: string = process.platform): string {
+  if (platform !== "win32") return p;
+  const { root } = path.win32.parse(p);
+  const segs = p.slice(root.length).split(/[\\/]/);
+  return root + segs.map((s) => s.replace(/:.*$/, "").replace(/[. ]+$/, "") || s).join("\\");
+}
+
 /** 真实路径：解析符号链接；路径还不存在时解析最近的已存在的上级目录 */
 function real(p: string): string {
   try {
@@ -614,7 +654,7 @@ export function policy(opts: PolicyOptions): Policy {
     });
   /** p（已 resolve）是工作目录、登记的目录之外的网络路径 */
   const remote = (p: string) => networkPath(p) && !lexicallyIn(p);
-  const realp = (p: string) => (remote(p) ? p : real(p));
+  const realp = (p: string) => (remote(p) ? p : real(plainNames(p)));
   /** 真实路径 target 在真实路径 base 里 */
   const contains = (base: string, target: string) => {
     const rel = path.relative(base, target);
@@ -641,7 +681,7 @@ export function policy(opts: PolicyOptions): Policy {
     if ((opts.secretRoots ?? []).some((r) => contains(realBase(r), target))) return true;
     const norm = `${target.replace(/\\/g, "/").toLowerCase()}/`;
     if (norm.split("/").some((seg) => SECRET_SEGMENTS.has(seg))) return true;
-    if (SECRET_PARTS.some((part) => norm.includes(part))) return true;
+    if (SECRET_PARTS.some((part) => norm.includes(part)) || PROC_ENVIRON.test(norm)) return true;
     return SECRET_NAME.test(path.basename(target));
   };
   /** 命令参数里的路径（相对 base），~ 开头的按主目录展开；~user 这类说不清的返回 undefined */
@@ -686,7 +726,7 @@ export function policy(opts: PolicyOptions): Policy {
     prefixCovers(words, prefix) && !argsOutside(base, words, undefined, prefix.split(" ").length);
   /** 写进 .git 里的东西（config、hooks、.git 文件本身）等于能让之后的任何 git 命令执行任意程序（core.fsmonitor、hooks） */
   const gitInternal = (p: string) => {
-    const abs = path.resolve(opts.cwd, p);
+    const abs = plainNames(path.resolve(opts.cwd, p));
     return [abs, realp(abs)].some((x) => x.split(/[\\/]/).some((seg) => seg.toLowerCase() === ".git"));
   };
   /**
@@ -695,7 +735,7 @@ export function policy(opts: PolicyOptions): Policy {
    * 往上找到工作目录（或登记的目录）为止；有没有 objects、refs 不看，只会多问
    */
   const bareGit = (p: string) => {
-    const abs = path.resolve(opts.cwd, p);
+    const abs = plainNames(path.resolve(opts.cwd, p));
     if ([abs, realp(abs)].some((x) => path.basename(x).toLowerCase() === "head")) return true;
     for (let dir = path.dirname(abs); inside(dir); dir = path.dirname(dir)) {
       try {
@@ -709,7 +749,7 @@ export function policy(opts: PolicyOptions): Policy {
   };
   /** 写进去以后会被别的程序自己执行的文件（见 AUTORUN）：按在工作目录（或登记的目录）里的相对路径看，工作目录本身在 .vscode 下面不算 */
   const autorun = (p: string) => {
-    const abs = path.resolve(opts.cwd, p);
+    const abs = plainNames(path.resolve(opts.cwd, p));
     return [abs, realp(abs)].some((x) => {
       const root = [opts.cwd, ...(opts.writeRoots ?? [])].map((r) => [r, realBase(r)]).flat().find((r) => contains(r, x));
       const rel = (root === undefined ? x : path.relative(root, x)).replace(/\\/g, "/").toLowerCase();

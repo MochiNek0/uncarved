@@ -110,3 +110,25 @@ test("fed one event at a time, add returns the steps that event created or chang
   expect(changed[6]).toEqual(["tu1"]);
   expect(changed[9]).toEqual(["e9", "e10"]);
 });
+
+test("the base64 of images, documents and videos is not kept, also inside tool results", () => {
+  const media = (kind: string) => ({ kind, source: { type: "base64", mediaType: "x/y", data: "QUJD".repeat(10) }, origin: { by: "tool" }, trust: "untrusted" });
+  const all = [media("image"), media("document"), media("video")];
+  seq = 0;
+  const e = ev("input.received", { kind: "message", content: [text("look"), ...all, { kind: "tool_result", toolUseId: "u", content: all, origin: { by: "tool" }, trust: "untrusted" }] }, "2026-12-07T10:00:01.000Z", "user");
+  let kept: unknown;
+  const set = Map.prototype.set;
+  Map.prototype.set = function (k, v) {
+    if (k === "e1" && Array.isArray(v)) kept = v;
+    return set.call(this, k, v);
+  };
+  let t: Trace;
+  try {
+    t = traceOf([e]);
+  } finally {
+    Map.prototype.set = set;
+  }
+  expect(kept).toBeDefined();
+  expect(JSON.stringify(kept)).not.toContain("QUJD");
+  expect(t.details("e1")).toEqual({ input: "look\n[image]\n[document]\n[video]\n[image]\n[document]\n[video]" });
+});

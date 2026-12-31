@@ -193,6 +193,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         if (now && a.unread[now]) delete a.unread[now];
       }),
     );
+    // 会话关掉、换掉的地方也很多：关于它的问题当取消，不然它不属于开着的会话了，会盖在整个窗口上
+    for (const [key, session] of askedOf) if (!unwrap(state).sessions[session]) answers.get(key)?.();
     const ids = Object.keys(unwrap(state).unread);
     if (ids.join() === unreadSaved) return;
     unreadSaved = ids.join();
@@ -224,6 +226,8 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   const idleSince = new Map<string, number>();
   /** 对话框的 key → 回答它 */
   const answers = new Map<number, (value?: string | string[]) => void>();
+  /** 外壳自己问的、关于某个会话的（localSelect）：key → 会话。没有 jade 来撤回，会话没了要自己收 */
+  const askedOf = new Map<number, string>();
   let dialogKey = 0;
   let toastKey = 1_000_000;
   /** 侧栏里点过"更多"的工作区要列多少个会话（工作区键 → 数目）；别的列 LISTED 个 */
@@ -573,8 +577,9 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
         soon = false;
         if (!mine()) return;
         try {
-          const c = (await start(ws, true))!;
-          // 连上之前工作区被关掉了
+          const c = await start(ws, true);
+          // 连上之前工作区被关掉了，或者已经从侧栏去掉了
+          if (!c) return;
           if (!mine()) {
             if (conns.get(ws) === c) stop(ws);
             else retire(c);
@@ -771,13 +776,14 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
     if (recovering.has(ws)) throw new Error(m().reconnecting);
     const c = conns.get(ws);
     if (!c) return (await connect(ws)) !== undefined;
-    const open = Object.values(state.sessions).filter((s) => s.ws === ws && !s.watch);
-    const busy = open.some((s) => s.busy) || Object.values(state.jobs).some((j) => j.ws === ws && !j.done) || liveBusy(ws);
+    const open = () => Object.values(state.sessions).filter((s) => s.ws === ws && !s.watch);
+    const busy = open().some((s) => s.busy) || Object.values(state.jobs).some((j) => j.ws === ws && !j.done) || liveBusy(ws);
     if (busy) {
       const answer = await ask(ws, "select", { title: m().restartBusy, detail: m().restartBusyDetail, options: [{ label: m().restart, value: "restart" }, { label: m().cancel, value: "cancel", current: true }] } as SelectParams & InputParams, undefined, { icon: "update" });
       if (answer !== "restart") return false;
     }
-    const ids = open.map((s) => s.id);
+    // 问的时候会话可能换了、关了：问完再看开着哪些
+    const ids = open().map((s) => s.id);
     const current = state.current && ids.includes(state.current) ? state.current : undefined;
     // 关掉、再打开都会去掉"还没看"的标记，可用户并没有看：最后放回去（正看着的那个 update 会去掉）
     const unread = ids.filter((id) => state.unread[id]);
@@ -1187,8 +1193,10 @@ export function createApp(spawn: Spawn, options: AppOptions = {}) {
   function localSelect(ws: string, params: SelectParams): Promise<string | undefined> {
     return new Promise((resolve) => {
       const key = ++dialogKey;
+      if (params.session !== undefined) askedOf.set(key, params.session);
       answers.set(key, (value) => {
         answers.delete(key);
+        askedOf.delete(key);
         update((a) => void (a.dialogs = a.dialogs.filter((d) => d.key !== key)));
         resolve(typeof value === "string" ? value : undefined);
       });

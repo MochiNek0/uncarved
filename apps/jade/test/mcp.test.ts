@@ -122,6 +122,63 @@ describe("MCP stdio client", () => {
     expect(await readFile(mark, "utf8")).toContain("cancelled");
   }, 20_000);
 
+  test("closing while it connects is not a failure, never ends up connected, and it can connect again right away", async () => {
+    const cwd = await tempDir("jade-mcp-");
+    const delay = path.join(cwd, "delay.txt");
+    await writeFile(delay, "300");
+    let failed = 0;
+    const entry: McpServerEntry = { name: "fake", layer: "user", file: "mcp.json", config: { command: process.execPath, args: [SERVER], env: { MCP_DELAY_FILE: delay } } };
+    const client = new McpClient(entry, { cwd, onFailed: () => void failed++ });
+    open.push(client);
+    const first = client.connect().then(() => "connected", (e: unknown) => String(e));
+    await Bun.sleep(50);
+    const closing = client.close();
+    const second = client.connect();
+    expect(await first).toContain("the connection was closed");
+    await closing;
+    await second;
+    expect([client.status, failed]).toEqual(["connected", 0]);
+    expect(await client.callTool("echo", { text: "x" }, new AbortController().signal)).toMatchObject({ content: [{ text: "echo: x" }] });
+  }, 20_000);
+
+  test("a server that answers after it was closed does not count as connected", async () => {
+    let answer!: () => void;
+    const asked = Promise.withResolvers<void>();
+    const reply = new Promise<void>((r) => (answer = r));
+    // 收到"初始化好了"的通知时卡住；没有工具：之后不再有请求会失败
+    const get = (async (_url: string, o: { method: string; body?: string }) => {
+      const m = o.body ? (JSON.parse(o.body) as { id?: number }) : {};
+      if (m.id !== undefined) return Response.json({ jsonrpc: "2.0", id: m.id, result: { capabilities: {} } });
+      asked.resolve();
+      await reply;
+      return new Response(null, { status: 202 });
+    }) as unknown as typeof fetch;
+    const client = new McpClient({ name: "web", layer: "user", file: "mcp.json", config: { type: "http", url: "http://x.invalid/mcp" } }, { cwd: ".", fetch: get });
+    const connected = client.connect().then(() => "connected", (e: unknown) => String(e));
+    await asked.promise;
+    await client.close();
+    answer();
+    expect(await connected).toContain("the connection was closed");
+    expect(client.status).toBe("disconnected");
+  });
+
+  test("Esc ends the wait for a reconnect; the reconnect itself goes on for the next call", async () => {
+    const cwd = await tempDir("jade-mcp-");
+    const delay = path.join(cwd, "delay.txt");
+    const client = fake(cwd, { MCP_DELAY_FILE: delay });
+    await client.connect();
+    const signal = new AbortController().signal;
+    await client.callTool("crash", {}, signal).catch(() => {});
+    await writeFile(delay, "1500");
+    const ac = new AbortController();
+    const t0 = Date.now();
+    const cut = client.callTool("echo", { text: "x" }, ac.signal).then(() => "done", (e: unknown) => String(e));
+    setTimeout(() => ac.abort(new Error("stop")), 50);
+    expect(await cut).toContain("stop");
+    expect(Date.now() - t0).toBeLessThan(1000);
+    expect(await client.callTool("echo", { text: "y" }, signal)).toMatchObject({ content: [{ text: "echo: y" }] });
+  }, 20_000);
+
   test("when reconnecting on a tool call fails, the server stops offering its tools and sessions are told", async () => {
     const cwd = await tempDir("jade-mcp-");
     const delay = path.join(cwd, "delay.txt");
@@ -730,4 +787,17 @@ describe("deferred MCP tools", () => {
       await host.close();
     }
   }, 30_000);
+});
+
+test.skipIf(process.platform !== "win32")("a folder in PATH written in quotes is searched too", async () => {
+  const dir = path.join(await tempDir("jade-mcp-"), "with space");
+  await mkdir(dir);
+  await writeFile(path.join(dir, "quoted-server.cmd"), "");
+  const before = process.env.PATH;
+  process.env.PATH = `"${dir}";${before}`;
+  try {
+    expect(resolveCommand("quoted-server", [], ".").args.at(-1)).toContain(path.join(dir, "quoted-server.cmd"));
+  } finally {
+    process.env.PATH = before;
+  }
 });

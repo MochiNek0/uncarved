@@ -2717,3 +2717,52 @@ describe("perf: Runtime.lastSeq 与 HookBus 缓存", () => {
     expect(bus.ordered("event").map((h) => h.plugin)).toEqual(["c", "a", "b"]);
   });
 });
+
+describe("写入的数据和会话引用", () => {
+  test("不是普通数据的（Buffer、Map 等）落盘之前就拒绝，会话照常可用、可恢复（I-5）", async () => {
+    const store = new MemoryLogStore();
+    const rt = await Runtime.create({ store, provider: scripted([]).provider });
+    const id = rt.state.sessionId;
+    for (const bad of [Buffer.from("x"), new Map([["a", 1]]), new Date()]) {
+      await expect(rt.record("k", { bad })).rejects.toThrow("plain data");
+      await expect(rt.emit("host/x", { bad })).rejects.toThrow("plain data");
+    }
+    expect(rt.state.derived).toEqual({});
+    await rt.record("k", { ok: undefined, n: 1 });
+    expect(rebuild(id, await readAll(store, id))).toEqual(rt.state);
+    await rt.close();
+  });
+
+  test("检查父子会话引用：child 从它的 seq 读起，都不读图片内容", async () => {
+    const store = new MemoryLogStore();
+    const reads: unknown[][] = [];
+    const read = store.read.bind(store);
+    store.read = (...args: Parameters<LogStore["read"]>) => {
+      reads.push(args);
+      return read(args[0], args[1]);
+    };
+    const child = await Runtime.create({ store, provider: scripted([]).provider, sessionId: "child" });
+    await child.record("k", 1);
+    const { tool } = recordingTool("spawn", { execute: async () => ({ content: "ok", child: { sessionId: "child", seq: 2 } }) });
+    const { provider } = scripted([
+      { content: [toolUse("t1", "spawn", {})], stopReason: "tool_use" },
+      { content: [text("ok")], stopReason: "end" },
+    ]);
+    const rt = await Runtime.create({ store, provider, plugins: [plugin("p", { tools: [tool] })] });
+    reads.length = 0;
+    await rt.send(say("go"));
+    expect(reads).toEqual([["child", 2, { media: false }]]);
+  });
+
+  test("pause 时带着的 tool_use 不执行，补上错误结果，下一次请求里没有悬空的调用", async () => {
+    const { provider, requests } = scripted([
+      { content: [text("part 1"), toolUse("t1", "echo", {})], stopReason: "pause" },
+      { content: [text("part 2")], stopReason: "end" },
+    ]);
+    const { tool, calls } = recordingTool("echo");
+    const rt = await Runtime.create({ store: new MemoryLogStore(), provider, plugins: [plugin("p", { tools: [tool] })] });
+    await rt.send(say("go"));
+    expect(calls).toEqual([]);
+    expect(requests[1]!.messages.at(-1)!.content).toMatchObject([{ kind: "tool_result", toolUseId: "t1", isError: true }]);
+  });
+});

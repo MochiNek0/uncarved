@@ -1,31 +1,28 @@
 // 识别本身：装好的 sherpa-onnx（Node 原生组件）和模型。只在 worker.ts 的进程里用：加载、识别都会占住线程，用完整个进程退掉，内存一起还。
 //
-// 电脑正在放的声音（transcribe）：带货视频底下几乎都垫着背景音乐。实测（一段 16 s 的中文口播，垫一首歌的伴奏）：
-// 音乐比人声低 6 到 12 dB 时 SenseVoice 照样认得全对，但切句子的 silero VAD 把音乐也当成在说话，整段并成一句，
-// 每句话说在第几秒就没了；先用 spleeter 分出人声再识别，句子切对了，字却多错了两处。所以分三步：
-//   1. 在原始录音上找说话的段落；
-//   2. 有一段长过 MUSIC_SEGMENT 秒，就当底下有音乐：分出人声，在人声上重新找段落；
-//   3. 按这些段落把原始录音切开，逐段识别。
-// 对着麦克风说的（Live）没有第 2 步，而且边说边识别：停下时只剩最后几秒没识别，说多久都一样快。
+// 主要的模型是 X-ASR（中英文，自带标点）。选它的实测在 docs/design/my-skydive.md 第 4 步。
+//
+// 电脑正在放的声音（transcribe）：带货视频底下几乎都垫着背景音乐。X-ASR 垫着音乐也认得准，但切段落的 silero VAD 把音乐也当成在说话，
+// 几句并成一段；所以每段再按标点切成句子，时间用字的时间（text.ts 的 sentences）。以前的模型要先用 spleeter 分出人声，现在不用了。
+// 对着麦克风说的（Live）边说边识别：停下时只剩最后几秒没识别，说多久都一样快。
 
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { ADDON_FILE, ASR_MODEL, PUNCT_MODEL, TOKENS, VAD_MODEL, VOCALS, ACCOMPANIMENT } from "./files.ts";
-import { joinTexts, plain, punctuate, withPauses, type Raw } from "./text.ts";
+import { ADDON_FILE, ASR, ASR_DIR, SENSE_MODEL, SENSE_TOKENS, VAD_MODEL } from "./files.ts";
+import { joinTexts, plain, sentences, type Raw } from "./text.ts";
 import type { Heard } from "./types.ts";
-import { decodeWav, encodeWav } from "./wav.ts";
+import { bpeVocab, WORDS } from "./words.ts";
 
 const RATE = 16000;
-/** 找段落时一段长过这么多秒，就当底下垫着音乐 */
-const MUSIC_SEGMENT = 8;
 /** 切段识别时每段前后多留的秒数：VAD 的边界卡得紧，留一点免得吞掉头尾的字 */
 const PAD = 0.2;
 /** 最多识别这么多段 */
 const MAX_SEGMENTS = 80;
 /**
- * VAD 停顿多久算一段结束（秒）。默认的 0.5 在分离后的人声上常常断不开：残留的音乐把句子之间的停顿填上了，两句并成一句。
- * 0.3 连逗号处的停顿也断开，再用 mergeSegments 把间隔不到 JOIN_GAP、合起来不超过 JOIN_MAX 秒的拼回一句
+ * VAD 停顿多久算一段结束（秒）。默认的 0.5 在垫着音乐时常常断不开。
+ * 0.3 连逗号处的停顿也断开，再用 mergeSegments 把间隔不到 JOIN_GAP、合起来不超过 JOIN_MAX 秒的拼回去
  */
 const MIN_SILENCE = 0.3;
 const JOIN_GAP = 0.45;
@@ -37,6 +34,14 @@ const LIVE_MAX = 15;
 const MAX_SPEECH = 12;
 /** 听写时人在等着：给一半的核，最多 4 个（再多不更快） */
 const THREADS = Math.max(1, Math.min(4, os.availableParallelism() >> 1));
+
+/** words.ts 里的词加多少分 */
+const WORD_SCORE = 1.5;
+/** 判断是哪种语言时最多听这么多秒 */
+const LANG_SECONDS = 10;
+
+/** 通话时一直没人说话，隔这么多秒把攒的声音丢掉 */
+const IDLE_SECONDS = 30;
 
 /** VAD 一次看这么多个采样 */
 const WINDOW = 512;
@@ -58,10 +63,6 @@ interface Addon {
   voiceActivityDetectorFront(vad: Handle, external: boolean): { start: number; samples: Float32Array };
   voiceActivityDetectorPop(vad: Handle): void;
   voiceActivityDetectorFlush(vad: Handle): void;
-  createOfflinePunctuation(config: object): Handle;
-  offlinePunctuationAddPunct(punctuation: Handle, text: string): string;
-  createOfflineSourceSeparation(config: object): Handle;
-  offlineSourceSeparationProcess(separation: Handle, sound: { samples: Float32Array[]; sampleRate: number }): { sampleRate: number; stems: Float32Array[][] };
   createLinearResampler(from: number, to: number): Handle;
   resampleLinear(resampler: Handle, samples: Float32Array, flush: number): Float32Array;
 }
@@ -96,7 +97,7 @@ export class Engine {
   readonly #dir: string;
   readonly #threads: number;
   #asr: Handle | undefined;
-  #punct: Handle | undefined;
+  #sense: Handle | undefined;
 
   constructor(dir: string, threads = THREADS) {
     this.#dir = dir;
@@ -108,32 +109,56 @@ export class Engine {
     return path.join(this.#dir, ...name.split("/"));
   }
 
-  /** 先把听写要的模型都加载好 */
+  /** 先把听写要的模型加载好 */
   load(): void {
     this.#recognizer();
-    this.#punctuation();
   }
 
+  /** 偏向 words.ts 里的词；写不进去时照样识别，只是不偏向 */
+  #words(): { recognizer: object; model: object } {
+    const vocab = this.#file(`${ASR_DIR}/bpe.vocab`);
+    const words = this.#file(`${ASR_DIR}/words.txt`);
+    try {
+      if (!existsSync(vocab)) replace(vocab, bpeVocab(readFileSync(this.#file(ASR.bpe))));
+      const list = `${WORDS.join("\n")}\n`;
+      if (!existsSync(words) || readFileSync(words, "utf8") !== list) replace(words, list);
+    } catch {
+      return { recognizer: {}, model: {} };
+    }
+    return { recognizer: { decodingMethod: "modified_beam_search", maxActivePaths: 4, hotwordsFile: words, hotwordsScore: WORD_SCORE }, model: { modelingUnit: "cjkchar+bpe", bpeVocab: vocab } };
+  }
   #recognizer(): Handle {
-    return (this.#asr ??= this.addon.createOfflineRecognizer({
+    if (this.#asr) return this.#asr;
+    const words = this.#words();
+    return (this.#asr = this.addon.createOfflineRecognizer({
       featConfig: { sampleRate: RATE, featureDim: 80 },
-      modelConfig: { senseVoice: { model: this.#file(ASR_MODEL), useInverseTextNormalization: 1, language: "" }, tokens: this.#file(TOKENS), numThreads: this.#threads, provider: "cpu", debug: 0 },
+      modelConfig: {
+        transducer: { encoder: this.#file(ASR.encoder), decoder: this.#file(ASR.decoder), joiner: this.#file(ASR.joiner) },
+        tokens: this.#file(ASR.tokens),
+        numThreads: this.#threads,
+        provider: "cpu",
+        debug: 0,
+        // 不写明的话，识别程序会先把编码器整个打开一遍来看是哪种模型：加载要 3.7 s，写明了 1.9 s
+        modelType: "transducer",
+        ...words.model,
+      },
+      ...words.recognizer,
     }));
   }
-  #punctuation(): Handle {
-    return (this.#punct ??= this.addon.createOfflinePunctuation({ model: { ctTransformer: this.#file(PUNCT_MODEL), numThreads: 2, provider: "cpu", debug: 0 } }));
+  /** 日、韩、粤语用的；没装时是 undefined */
+  #senseVoice(): Handle | undefined {
+    if (this.#sense || !existsSync(this.#file(SENSE_MODEL)) || !existsSync(this.#file(SENSE_TOKENS))) return this.#sense;
+    return (this.#sense = this.addon.createOfflineRecognizer({
+      featConfig: { sampleRate: RATE, featureDim: 80 },
+      modelConfig: { senseVoice: { model: this.#file(SENSE_MODEL), useInverseTextNormalization: 1, language: "" }, tokens: this.#file(SENSE_TOKENS), numThreads: this.#threads, provider: "cpu", debug: 0 },
+    }));
   }
 
-  recognize(samples: Float32Array): Raw {
-    const asr = this.#recognizer();
+  recognize(samples: Float32Array, asr = this.#recognizer()): Raw {
     const stream = this.addon.createOfflineStream(asr);
     this.addon.acceptWaveformOffline(stream, { samples, sampleRate: RATE });
     this.addon.decodeOfflineStream(asr, stream);
     return JSON.parse(this.addon.getOfflineStreamResultAsJson(stream)) as Raw;
-  }
-
-  punctuate(text: string): string {
-    return punctuate(text, (t) => this.addon.offlinePunctuationAddPunct(this.#punctuation(), t));
   }
 
   /**
@@ -172,37 +197,36 @@ export class Engine {
     return { push, speaking: () => addon.voiceActivityDetectorIsDetected(vad) };
   }
 
-  #segments(sound: Float32Array): Segment[] {
-    return mergeSegments(this.segmenter(20).push(sound, true));
+  /** 说的是日、韩、粤语时，认这些的识别程序：听最长的那段。没装时不分 */
+  #other(sound: Float32Array, segs: readonly Segment[]): Handle | undefined {
+    const long = segs.reduce<Segment | undefined>((a, s) => (a && a.end - a.start >= s.end - s.start ? a : s), undefined);
+    const sense = long && this.#senseVoice();
+    if (!sense) return undefined;
+    const { lang } = this.recognize(slice(sound, long.start, Math.min(long.end, long.start + LANG_SECONDS)), sense);
+    return /ja|ko|yue/.test(String(lang)) ? sense : undefined;
   }
 
-  #vocals(sound: Float32Array): Float32Array {
-    const separation = this.addon.createOfflineSourceSeparation({ model: { spleeter: { vocals: this.#file(VOCALS), accompaniment: this.#file(ACCOMPANIMENT) }, numThreads: this.#threads, provider: "cpu", debug: 0 } });
-    const out = this.addon.offlineSourceSeparationProcess(separation, { samples: [sound, sound], sampleRate: RATE });
-    // 44.1 kHz 的一个声道：经 wav 那条路重采样
-    return decodeWav(encodeWav(out.stems[0]![0]!, false, out.sampleRate));
-  }
-
-  /** 转写一段 16 kHz 单声道的声音（见文件开头的三步），秒数从头算起 */
+  /** 转写一段 16 kHz 单声道的声音，秒数从头算起 */
   transcribe(sound: Float32Array): Heard {
-    let segs = this.#segments(sound);
-    const music = segs.some((s) => s.end - s.start > MUSIC_SEGMENT);
-    if (music) {
-      // 分离失败或人声里找不到段落时用原来的
-      try {
-        const again = this.#segments(this.#vocals(sound));
-        if (again.length) segs = again;
-      } catch (err) {
-        void err;
-      }
-    }
+    const segs = mergeSegments(this.segmenter(20).push(sound, true));
+    const other = this.#other(sound, segs);
     const dropped = Math.max(0, segs.length - MAX_SEGMENTS);
     const speech = segs.slice(0, MAX_SEGMENTS).flatMap((s) => {
-      const text = plain(this.recognize(slice(sound, s.start - PAD, s.end + PAD)));
-      return text ? [{ start: s.start, end: s.end, text: this.punctuate(text) }] : [];
+      const start = Math.max(0, s.start - PAD);
+      const raw = this.recognize(slice(sound, start, s.end + PAD), other);
+      if (!other) return sentences(raw, start, s.end + PAD);
+      const text = plain(raw);
+      return text ? [{ ...s, text }] : [];
     });
-    return { speech, music, ...(dropped ? { dropped } : {}) };
+    return { speech, ...(dropped ? { dropped } : {}) };
   }
+}
+
+/** 整个换掉一个文件：几个进程可能同时在写、在读 */
+function replace(file: string, text: string): void {
+  const tmp = `${file}.${process.pid}`;
+  writeFileSync(tmp, text);
+  renameSync(tmp, file);
 }
 
 const slice = (sound: Float32Array, from: number, to: number) => sound.slice(Math.max(0, Math.floor(from * RATE)), Math.min(sound.length, Math.ceil(to * RATE)));
@@ -210,7 +234,7 @@ const slice = (sound: Float32Array, from: number, to: number) => sound.slice(Mat
 /** 边录边识别的一段听写 */
 export class Live {
   readonly #engine: Engine;
-  readonly #segments: Segmenter;
+  #segments: Segmenter;
   readonly #resampler: Handle | undefined;
   /** 录到现在的全部声音（16 kHz），后面有空位 */
   #sound = new Float32Array(RATE * 60);
@@ -220,7 +244,9 @@ export class Live {
   #done = 0;
   /** 正在说、还没断开的那一段大约从第几秒开始 */
   #onset: number | undefined;
-  readonly #texts: string[] = [];
+  /** 最后一段说到第几秒；还没说过话时没有 */
+  #last: number | undefined;
+  #texts: string[] = [];
 
   constructor(engine: Engine, rate: number) {
     this.#engine = engine;
@@ -237,18 +263,42 @@ export class Live {
   partial(): string | undefined {
     const from = this.#pending?.start ?? this.#onset;
     if (from === undefined) return undefined;
-    const tail = withPauses(this.#engine.recognize(slice(this.#sound.subarray(0, this.#length), Math.max(this.#done, from - PAD), this.#length / RATE)));
+    const tail = plain(this.#engine.recognize(slice(this.#sound.subarray(0, this.#length), Math.max(this.#done, from - PAD), this.#length / RATE)));
     return joinTexts([...this.#texts, tail]);
+  }
+
+  /**
+   * 一直开着麦克风时（通话）：最后一段说完以后停了 pause 秒就算说完了一句，返回它，接着听下一句。
+   * 还在说、停得不够久、停了但什么都没认出来时是 undefined
+   */
+  said(pause: number): string | undefined {
+    const now = this.#length / RATE;
+    if (this.#onset !== undefined || (this.#last === undefined ? now < IDLE_SECONDS : now - this.#last < pause)) return undefined;
+    this.#recognize();
+    const text = joinTexts(this.#texts);
+    // 从头来，不然声音越攒越多。最后一小段带过去：可能刚好又开口，还没听出来
+    const tail = this.#sound.slice(Math.max(0, this.#length - RATE / 2), this.#length);
+    this.#segments = this.#engine.segmenter(MAX_SPEECH);
+    this.#sound = new Float32Array(RATE * 60);
+    this.#length = this.#done = 0;
+    this.#last = undefined;
+    this.#texts = [];
+    this.#take(tail, false);
+    return text || undefined;
   }
 
   finish(): string {
     this.#push(new Float32Array(0), true);
     this.#recognize();
-    return this.#engine.punctuate(joinTexts(this.#texts));
+    return joinTexts(this.#texts);
   }
 
   #push(samples: Float32Array, last: boolean): void {
-    const x = this.#resampler ? this.#engine.addon.resampleLinear(this.#resampler, samples, last ? 1 : 0) : samples;
+    this.#take(this.#resampler ? this.#engine.addon.resampleLinear(this.#resampler, samples, last ? 1 : 0) : samples, last);
+  }
+
+  /** x 是 16 kHz 的 */
+  #take(x: Float32Array, last: boolean): void {
     if (this.#length + x.length > this.#sound.length) {
       const more = new Float32Array(Math.max(this.#sound.length * 2, this.#length + x.length));
       more.set(this.#sound.subarray(0, this.#length));
@@ -258,6 +308,7 @@ export class Live {
     this.#length += x.length;
     for (const s of this.#segments.push(x, last)) {
       this.#onset = undefined;
+      this.#last = s.end;
       this.#add(s);
     }
     // 听出有人在说时已经说了一小会儿；说得太长被断开的接着算
@@ -277,7 +328,7 @@ export class Live {
     if (!s) return;
     this.#pending = undefined;
     // 前面不碰上一次识别过的；后面只多留 0.1 秒，下一段可能紧接着
-    const text = withPauses(this.#engine.recognize(slice(this.#sound.subarray(0, this.#length), Math.max(this.#done, s.start - PAD), s.end + PAD / 2)));
+    const text = plain(this.#engine.recognize(slice(this.#sound.subarray(0, this.#length), Math.max(this.#done, s.start - PAD), s.end + PAD / 2)));
     this.#done = s.end + PAD / 2;
     if (text) this.#texts.push(text);
   }

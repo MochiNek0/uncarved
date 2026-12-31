@@ -1,6 +1,7 @@
 // jade/withdraw：中断时模型还没有回复的消息撤回：不再交给模型，文字放回输入框，会话还是这一个。
 
 import { afterEach, describe, expect, test } from "bun:test";
+import type { Block } from "uncarved";
 import type { CommandContext, Commands } from "../plugins/commands/types.ts";
 import type { Steer } from "../plugins/steer/types.ts";
 import type { Withdraw } from "../plugins/withdraw/types.ts";
@@ -39,9 +40,9 @@ const HELPER = {
 };
 
 /** 发一条消息，停住时像用户按 esc 那样中断（arm 之后中止），等会话空闲 */
-async function sendAndInterrupt(s: Session, text: string, opts: { arm?: boolean } = {}) {
+async function sendAndInterrupt(s: Session, text: string | Block[], opts: { arm?: boolean } = {}) {
   const hanging = new Promise<void>((r) => (g.__hanging = r));
-  const sent = s.send({ kind: "message", content: userText(text) }).catch(() => {});
+  const sent = s.send({ kind: "message", content: typeof text === "string" ? userText(text) : text }).catch(() => {});
   await hanging;
   if (opts.arm !== false) expect(g.__withdraw!.arm(s.id)).toBe(true);
   s.abort(new Error("interrupted by user"));
@@ -113,6 +114,20 @@ describe("jade/withdraw", () => {
     await host.service<Commands>("commands@1")!.get("rewind")!.command.run("", c);
     expect(shared.drafts.at(-1)).toBe("hi");
     expect(host.sessions.current!.state.messages).toEqual([]);
+  });
+
+  test("/rewind still lists the message before a withdrawn one that was only an image", async () => {
+    const { host, shared, send } = await scriptedHost({ files: HELPER });
+    shared.script.push(say("hello"), say("ok"));
+    const s = await host.sessions.open();
+    await send(s, "first");
+    await send(s, "second");
+    g.__hang = true;
+    await sendAndInterrupt(s, [{ kind: "image", source: { type: "base64", mediaType: "image/png", data: "iVBORw0KGgo=" }, origin: { by: "user" }, trust: "trusted" } as Block]);
+    expect((await s.history()).filter((e) => e.type === "jade/withdraw/withdrawn").map((e) => e.data)).toEqual([{ text: "", turn: true }]);
+    const c: CommandContext = { signal: new AbortController().signal, ui: host.service<UI>("ui@1")!, sessions: host.sessions, print: () => {} };
+    await host.service<Commands>("commands@1")!.get("rewind")!.command.run("", c);
+    expect(shared.drafts.at(-1)).toBe("second");
   });
 
   test("what was said mid-turn before the model answered is withdrawn with the message: both back in the input", async () => {

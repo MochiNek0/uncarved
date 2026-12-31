@@ -13,7 +13,7 @@ import path from "node:path";
 import type { Manifest } from "./api.ts";
 import { treeHash } from "./hash.ts";
 import { parseManifest } from "./manifest.ts";
-import type { PluginSourceSpec } from "./source.ts";
+import { assertNpmSpec, type PluginSourceSpec } from "./source.ts";
 
 export interface Fetched {
   /** 插件目录（staging 里的某个子目录） */
@@ -105,6 +105,8 @@ async function fetchGit(source: PluginSourceSpec, staging: string, log?: (text: 
 // ---------- npm ----------
 
 async function fetchNpm(spec: string, staging: string, log?: (text: string) => void): Promise<string> {
+  // 安装记录里的 location 直接到这里，不经过 parseSource
+  assertNpmSpec(spec);
   const work = path.join(staging, "npm");
   await mkdir(work, { recursive: true });
   await writeFile(path.join(work, "package.json"), JSON.stringify({ name: "jade-plugin-download", private: true }));

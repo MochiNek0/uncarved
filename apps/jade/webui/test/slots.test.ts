@@ -71,6 +71,7 @@ describe("slot registry", () => {
     expect(reg.pages("settings").map((p) => p.id)).toEqual(["s1"]);
     expect(reg.sidebars().map((s) => s.id)).toEqual(["sec"]);
     expect(reg.toolbar().map((t) => t.id)).toEqual(["btn"]);
+    expect(() => reg.addToolbar(meta, { id: "bad", title: "Bad" })).toThrow("run or render");
     expect(reg.panels().map((p) => p.id)).toEqual(["tab"]);
     expect(reg.block("chart")?.plugin).toBe("acme/demo");
     expect(reg.theme("warm")?.vars).toEqual({ "--bg": "#faf8f5" });
@@ -95,7 +96,11 @@ describe("slot registry", () => {
     expect(reg.composer("right").map((c) => c.id)).toEqual(["preset"]);
     reg.addComposer(user, { id: "row", title: "Row", align: "above", render: noop });
     expect(reg.composer("above").map((c) => c.id)).toEqual(["row"]);
-    expect([...reg.composer("left"), ...reg.composer("right")].map((c) => c.id)).not.toContain("row");
+    reg.addComposer(user, { id: "over", title: "Over", align: "top", render: noop });
+    expect(reg.composer("top").map((c) => c.id)).toEqual(["over"]);
+    const actions = [...reg.composer("left"), ...reg.composer("right")].map((c) => c.id);
+    expect(actions).not.toContain("row");
+    expect(actions).not.toContain("over");
     expect(() => reg.addComposer(user, { id: "bad", title: "Bad" })).toThrow("run or render");
 
     reg.addStatus(user, { id: "sync", align: "left", render: noop });

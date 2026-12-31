@@ -88,7 +88,7 @@ interface StreamChunk {
     prompt_cache_hit_tokens?: number;
   } | null;
   /** 部分服务端在流中途出错时发送的块 */
-  error?: { message?: string; code?: number | string | null; type?: string | null };
+  error?: { message?: string; code?: number | string | null; type?: string | null } | string;
   /** 讯飞星火：每块都有，0 表示成功 */
   code?: number;
   message?: string;
@@ -185,7 +185,9 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
             // 讯飞星火这类服务端 HTTP 200 照回，错误放在块的顶层 code（非 0）、message 里，接着发 [DONE]：不当成空回复。
             // 有的网关每块都带 code（例如 200 "success"），所以带 choices 的块、code 为 200 的块不算错误
             const topLevel = typeof chunk.code === "number" && chunk.code !== 0 && chunk.code !== 200 && !chunk.choices?.length;
-            const error = chunk.error ?? (topLevel ? { message: chunk.message, code: chunk.code } : undefined);
+            // 也有网关把 error 直接写成一段文字
+            const given = typeof chunk.error === "string" ? (chunk.error ? { message: chunk.error, code: chunk.error } : undefined) : chunk.error;
+            const error = given ?? (topLevel ? { message: chunk.message, code: chunk.code } : undefined);
             if (error) {
               // 部分服务端把 HTTP 状态码放在 code 里；其他数字是服务端自己的错误码
               // 也有写成字符串的（"503"）
@@ -194,7 +196,7 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
               const kind = [error.code, "type" in error ? error.type : undefined].filter((x) => typeof x === "string").join(" ");
               const transient = TRANSIENT.test(kind) && !NO_QUOTA.test(kind);
               // 文字的错误码写进消息：外层靠它认出限流
-              throw new ProviderError(`${PROVIDER_ID} stream error: ${error.message ? `${error.message}${transient ? ` (${kind})` : ""}` : JSON.stringify(error)}`, {
+              throw new ProviderError(`${PROVIDER_ID} stream error: ${error.message ? `${error.message}${transient && kind !== error.message ? ` (${kind})` : ""}` : JSON.stringify(error)}`, {
                 retryable: status !== undefined ? status === 408 || status === 429 || status >= 500 : transient,
                 status,
               });
@@ -226,7 +228,8 @@ export function openaiCompatProvider(opts: OpenAICompatOptions): Provider {
               let index = fresh ? last + 1 : last;
               // 名字是从前一块记下的：这一块里没有，增量里要补上
               let named = false;
-              if (tc.index !== undefined && tc.index !== null) {
+              // 负数的 index 不是位置，当作没给
+              if (tc.index !== undefined && tc.index !== null && !(tc.index < 0)) {
                 index = places.get(tc.index) ?? (calls[tc.index] ? calls.length : tc.index);
                 // 有的服务端（例如 Gemini 的兼容接口）几个调用的 index 都是 0：换了 id、又给了名字，而且前一个的参数已经完整，是新的调用。
                 // 只看 id 不够：有的服务端同一个调用每一块的 id 都不一样，第一块、最后一块的参数还可能是空的。
@@ -732,18 +735,38 @@ async function* sseData(body: AsyncIterable<Uint8Array>): AsyncGenerator<string>
 /** 逐行读取（去掉行尾的 \r）。部分服务端最后一个事件后面没有空行：流结束时补一个空行 */
 async function* sseLines(body: AsyncIterable<Uint8Array>): AsyncGenerator<string> {
   const decoder = new TextDecoder();
-  let buffer = "";
+  // 还没结束的一行，分块存着：每段只在新到的内容里找换行，很长的一行不会反复扫描、拼接
+  let parts: string[] = [];
+  /** 上一段以 \r 结尾：这一行已经结束，再看下一段开头是不是同一个换行的 \n */
+  let cr = false;
+  const take = () => {
+    const line = parts.join("");
+    parts = [];
+    return line;
+  };
   for await (const bytes of body) {
-    buffer += decoder.decode(bytes, { stream: true });
-    // SSE 的换行可以是 \r\n、\n 或单独的 \r；\r 在末尾时等下一段，看后面是不是 \n
-    for (let m; (m = /\r\n|\n|\r(?=[^])/.exec(buffer)); ) {
-      yield buffer.slice(0, m.index);
-      buffer = buffer.slice(m.index + m[0].length);
+    let text = decoder.decode(bytes, { stream: true });
+    if (!text) continue;
+    if (cr) {
+      cr = false;
+      yield take();
+      if (text[0] === "\n") text = text.slice(1);
     }
+    // SSE 的换行可以是 \r\n、\n 或单独的 \r；\r 在末尾时等下一段
+    let start = 0;
+    for (const m of text.matchAll(/\r\n|\n|\r(?=[^])/g)) {
+      parts.push(text.slice(start, m.index));
+      yield take();
+      start = m.index + m[0].length;
+    }
+    cr = text.endsWith("\r");
+    if (start < text.length) parts.push(text.slice(start, cr ? -1 : undefined));
   }
+  if (cr) yield take();
   // 断在一个多字节字符中间时，剩下的字节也要出来
-  buffer += decoder.decode();
-  if (buffer) yield buffer.replace(/\r$/, "");
+  parts.push(decoder.decode());
+  const last = take();
+  if (last) yield last;
   yield "";
 }
 

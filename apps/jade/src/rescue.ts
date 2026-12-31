@@ -6,7 +6,7 @@ import type { TrustStore } from "uncarved";
 import { readPluginManifest } from "./fetch.ts";
 import { planPlugins, type HostOptions } from "./host.ts";
 import { addPlugin, forgetPluginState, installDir, readRecords, removePlugin, updatePlugins, type InstallRecord, type UpdateResult } from "./install.ts";
-import { forgetFaults, readFaults, readPluginsConfig, writeFaults, writePluginsConfig } from "./state.ts";
+import { forgetFaults, readFaults, updatePluginsConfig, writeFaults } from "./state.ts";
 
 const USAGE = `usage: jade plugins <command>
 
@@ -117,14 +117,11 @@ export async function pluginsCommand(args: readonly string[], opts: PluginsComma
 async function enableOrDisable(sub: "enable" | "disable", id: string, opts: PluginsCommandOptions): Promise<string> {
   const { plan } = await planPlugins(opts);
   const known = plan.entries.some((e) => e.source.manifest.id === id);
-  const config = await readPluginsConfig(opts.home);
   if (sub === "disable") {
-    if (!config.disabled.includes(id)) config.disabled.push(id);
-    await writePluginsConfig(opts.home, config);
+    await updatePluginsConfig(opts.home, (c) => (c.disabled.includes(id) ? c : { ...c, disabled: [...c.disabled, id] }));
     return known ? `disabled ${id}` : `disabled ${id} (no installed plugin has this id)`;
   }
-  config.disabled = config.disabled.filter((d) => d !== id);
-  await writePluginsConfig(opts.home, config);
+  await updatePluginsConfig(opts.home, (c) => ({ ...c, disabled: c.disabled.filter((d) => d !== id) }));
   // 同时清掉连续崩溃的记录，否则下次启动又被自动停用
   const faults = await readFaults(opts.home);
   faults.autoDisabled = faults.autoDisabled.filter((d) => d !== id);

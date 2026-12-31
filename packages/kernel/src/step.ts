@@ -129,7 +129,8 @@ export function step(s: State, e: LogEvent): StepResult {
       if (ids.size !== calls.length) throw new InvalidTransition(e.type, s.phase, "duplicate tool_use id");
 
       // 暂停后接着请求也要经过 turn.continue，否则一直暂停的模型会绕过步数上限
-      if (d.stopReason === "pause") return ok({ ...flush(next), phase: "continuing" }, [{ type: "DecideContinue" }]);
+      // 带着的 tool_use 同样不执行、补上错误结果：悬空的调用会让下一次请求不合法
+      if (d.stopReason === "pause") return ok({ ...flush(closeBatch({ ...next, batch: calls })), phase: "continuing" }, [{ type: "DecideContinue" }]);
 
       if (d.stopReason === "tool_use" && calls.length > 0) {
         return ok({ ...next, phase: "deciding", batch: calls }, [

@@ -3,7 +3,8 @@
 // 要人看的工具项不收进组（等审批、有 diff），但也不画框：和正文一样是一行，点开看块（4.3）。只有一轮改了的文件是卡片。
 
 import type { WebMessageInfo } from "@uncarved/jade-api/web";
-import { createContext, createEffect, createMemo, createSignal, For, Index, type JSX, Match, on, onCleanup, onMount, Show, Switch, useContext } from "solid-js";
+import { createContext, createEffect, createMemo, createSignal, For, Index, type JSX, Match, on, onCleanup, onMount, Show, Switch, untrack, useContext } from "solid-js";
+import { createStore } from "solid-js/store";
 import type { App } from "../app.ts";
 import { intlLocale, locale, messages } from "../i18n.ts";
 import { hostText } from "../host-text.ts";
@@ -89,7 +90,7 @@ const STICK_PX = 80;
 const Opened = createContext<{ get: (id: string) => boolean | undefined; set: (id: string, open: boolean) => void }>({ get: () => undefined, set: () => {} });
 
 /** 每个会话点开、收起了什么，离开时看到哪（stick：在底部跟着最新的）。放在组件外面：换会话、去别的页再回来都还在 */
-const [openedIn, setOpenedIn] = createSignal<Record<string, Record<string, boolean>>>({});
+const [openedIn, setOpenedIn] = createStore<Record<string, Record<string, boolean>>>({});
 const places = new Map<string, { top: number; stick: boolean }>();
 
 /** 这一项点开了没有：用户点过就照用户的，否则 fallback */
@@ -190,11 +191,11 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
 
   const open = {
     // 正在生成的换成了正式的：id 变了，点开的状态照旧
-    get: (id: string) => openedIn()[props.s.id]?.[props.s.keys[id] ?? id],
+    get: (id: string) => openedIn[props.s.id]?.[props.s.keys[id] ?? id],
     set: (id: string, v: boolean) => {
       if (v) stick = false;
-      const s = props.s.id;
-      setOpenedIn((o) => ({ ...o, [s]: { ...o[s], [props.s.keys[id] ?? id]: v } }));
+      // 对象并进去，只叫醒看着这一项的
+      setOpenedIn(props.s.id, { [props.s.keys[id] ?? id]: v });
     },
   };
 
@@ -215,9 +216,10 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
     if (mine().length <= 1) return;
     const line = box.getBoundingClientRect().top + box.clientHeight / 3;
     let here: string | undefined;
-    for (const el of box.querySelectorAll<HTMLElement>(".msg.user[data-id]")) {
-      if (el.getBoundingClientRect().top > line) break;
-      here = el.dataset.id;
+    // 从最后一条往前找：流式输出时贴着底，每帧都要找一次，多半第一个就是
+    const msgs = box.querySelectorAll<HTMLElement>(".msg.user[data-id]");
+    for (let i = msgs.length - 1; i >= 0 && here === undefined; i--) {
+      if (msgs[i]!.getBoundingClientRect().top <= line) here = msgs[i]!.dataset.id;
     }
     setAt(here);
   };
@@ -283,11 +285,12 @@ export function Conversation(props: { app: App; s: SessionState; files?: Pick<Pa
   const [loading, setLoading] = createSignal(false);
   const earlier = async () => {
     setLoading(true);
+    const { id } = props.s;
     const height = box.scrollHeight;
     try {
-      await props.app.loadItems(props.s.id, true);
-      // 留在原来看的位置
-      box.scrollTop += box.scrollHeight - height;
+      await props.app.loadItems(id, true);
+      // 留在原来看的位置；等的时候换了会话的，不动那个会话的
+      if (props.s.id === id) box.scrollTop += box.scrollHeight - height;
     } finally {
       setLoading(false);
     }
@@ -665,7 +668,7 @@ function ItemView(props: { app: App; s: SessionState; item: Item }) {
               )}
             </For>
             <Show when={splitFiles(i().text).text}>{(t) => <div class="bubble">{t()}</div>}</Show>
-            <MessageActions app={props.app} message={{ id: i().id, role: "user", text: i().text }} />
+            <MessageActions app={props.app} role="user" message={{ id: i().id, role: "user", text: i().text }} />
           </div>
         )}
       </Match>
@@ -919,9 +922,9 @@ function Reply(props: { app: App; item: Of<"assistant"> }) {
     <Show when={hasActions()} fallback={body()}>
       <div class="msg-entry assistant">
         {body()}
-        {/* 还没有正式的消息时按钮先占着位置：完整的到了下面的不往下挪 */}
+        {/* 还没有正式的消息时按钮先占着位置：完整的到了下面的不往下挪。这时的字不跟着变：不然每来一段都把插件的 when 问一遍 */}
         <div class="msg-actions-seat" inert={live() !== undefined}>
-          <MessageActions app={props.app} message={{ id: props.item.id, role: "assistant", text: props.item.text }} />
+          <MessageActions app={props.app} role="assistant" message={{ id: props.item.id, role: "assistant", text: live() ? untrack(() => props.item.text) : props.item.text }} />
         </div>
       </div>
     </Show>
@@ -929,8 +932,8 @@ function Reply(props: { app: App; item: Of<"assistant"> }) {
 }
 
 /** 插件注册的消息快捷操作栏（messageAction 插槽）；未注册时不产生多余 DOM */
-function MessageActions(props: { app: App; message: WebMessageInfo }) {
-  const list = () => slots.messageActions(props.message.role);
+function MessageActions(props: { app: App; role: "user" | "assistant"; message: WebMessageInfo }) {
+  const list = () => slots.messageActions(props.role);
   return (
     <Show when={list().length > 0}>
       <div class="msg-actions">

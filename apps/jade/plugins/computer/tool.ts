@@ -1127,7 +1127,7 @@ export function watchReport(
   sheet: { cols: number; rows: number; times: readonly number[] },
   every: number,
   samples: readonly { at: number; m: Media }[],
-  sound?: { speech: readonly Speech[]; music?: boolean; source?: string; dropped?: number } | { note: string },
+  sound?: { speech: readonly Speech[]; source?: string; dropped?: number } | { note: string },
   /** jade 自己放、停的视频（驱动的 playback）：停在哪里、总长、到现在看过的各段 */
   played?: { to: number; duration: number; seen: readonly (readonly [number, number])[] },
   /** 模型看不到图片：不说图的事 */
@@ -1147,9 +1147,8 @@ export function watchReport(
     const live = !samples.length || samples[0]!.m.live;
     const at = (sec: number) => (live ? `+${sec.toFixed(1)}s` : clock(timeAt(sec * 1000)));
     const from = sound.source ?? "the sound playing on this computer, so other programs' sound may be in it";
-    const music = sound.music ? "; background music was playing under it, and the voice was separated from it to find the sentences" : "";
     const more = sound.dropped ? `\n(${sound.dropped} later pieces of speech were not turned into text: too many in one watch)` : "";
-    return `Speech heard meanwhile (${from}, turned into text on this computer${music}; the text may have recognition errors):\n${sound.speech.map((x) => `[${at(x.start)}] ${x.text}`).join("\n")}${more}`;
+    return `Speech heard meanwhile (${from}, turned into text on this computer; the text may have recognition errors):\n${sound.speech.map((x) => `[${at(x.start)}] ${x.text}`).join("\n")}${more}`;
   };
   // 每张图对应视频的第几秒：取它之前最近的一次读数往后推（暂停时不推）
   const timeAt = (ms: number): number => {
@@ -2267,7 +2266,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
       const wav = hear ? path.join(os.tmpdir(), `jade-watch-${process.pid}-${Date.now()}.wav`) : undefined;
       let played: { to: number; duration: number; seen: [number, number][] } | undefined;
       let sheet: Awaited<ReturnType<NonNullable<Driver["frames"]>>>;
-      let sound: { speech: Speech[]; music?: boolean; source?: string; dropped?: number } | { note: string } | undefined;
+      let sound: { speech: Speech[]; source?: string; dropped?: number } | { note: string } | undefined;
       try {
         try {
           sheet = await d.frames(region, count, every, WATCH_SIDE, WATCH_QUALITY, signal, wav);
@@ -2309,7 +2308,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
             try {
               const heard = await hear.transcribe(wav, signal);
               sound = heard.speech.length
-                ? { speech: heard.speech, music: heard.music, source, ...(heard.dropped ? { dropped: heard.dropped } : {}) }
+                ? { speech: heard.speech, source, ...(heard.dropped ? { dropped: heard.dropped } : {}) }
                 : { note: `Sound was playing (${source}), but no speech was recognized in it (music or sound effects only).` };
             } catch (err) {
               signal.throwIfAborted();
@@ -2501,6 +2500,7 @@ export function computerTool(opts: ComputerOptions): ComputerTool {
         view = last = await look(d, signal, undefined, false, last);
         state.moved = false;
         state.scrolled = false;
+        state.switched = false;
         return lookData(view);
       },
       async act(raw, ended) {

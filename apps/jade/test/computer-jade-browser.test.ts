@@ -462,3 +462,16 @@ describe.skipIf(!exe)("jade's own browser", () => {
     expect(() => keyDef("nope")).toThrow("unknown key");
   });
 });
+
+test("a browser that cannot be started is an error of that task, not a crash", async () => {
+  const profile = mkdtempSync(path.join(os.tmpdir(), "jade-browser-none-"));
+  try {
+    const jb = new JadeBrowser({ exe: path.join(profile, "no-such-browser"), profile, headless: true });
+    const signal = new AbortController().signal;
+    await expect(jb.ready(signal)).rejects.toThrow("could not start jade's browser");
+    // 再来一次也一样，没有卡在上一次
+    await expect(jb.ready(signal)).rejects.toThrow("could not start jade's browser");
+  } finally {
+    rmSync(profile, { recursive: true, force: true });
+  }
+});

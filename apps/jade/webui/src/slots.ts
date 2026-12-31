@@ -188,7 +188,7 @@ export function createSlotRegistry() {
       },
       addToolbar(meta: PluginMeta, spec: WebToolbarAction): WebDisposer {
         reqId(spec?.id, "toolbar");
-        if (typeof spec.run !== "function") throw new Error(`toolbar ${spec.id}: run must be a function`);
+        if (typeof spec.run !== "function" && typeof spec.render !== "function") throw new Error(`toolbar ${spec.id}: run or render must be a function`);
         return push(toolbars, meta, spec);
       },
       addPanel(meta: PluginMeta, spec: WebPanelKind): WebDisposer {
@@ -278,7 +278,7 @@ export function createSlotRegistry() {
       theme(id: string): Registered<WebTheme> | undefined {
         return registry.themes().find((t) => t.id === id);
       },
-      composer(align?: "left" | "right" | "above"): Registered<WebComposerAction>[] {
+      composer(align?: WebComposerAction["align"]): Registered<WebComposerAction>[] {
         ver();
         const resolved = resolveSingle(composers, (c) => c.id);
         return byOrder(align ? resolved.filter((e) => (e.item.align ?? "left") === align) : resolved);

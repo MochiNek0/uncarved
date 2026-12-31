@@ -240,6 +240,13 @@ test("a stored zip entry counts with its real size, whatever the directory says"
   await expect(new Zip(data).text(name)).rejects.toThrow("too large");
 });
 
+test("a zip comment that contains the end signature does not hide the real end", async () => {
+  const data = Buffer.from(zip({ "a.xml": "<a/>" }));
+  const comment = Buffer.concat([Buffer.from("PK\x05\x06"), Buffer.alloc(30, 0xff)]);
+  data.writeUInt16LE(comment.length, data.length - 2);
+  expect(await new Zip(Buffer.concat([data, comment])).text("a.xml")).toBe("<a/>");
+});
+
 test("files that cannot be read say why", async () => {
   const why = async (data: Uint8Array, name: string) => {
     const r = await readOffice(data, { name });

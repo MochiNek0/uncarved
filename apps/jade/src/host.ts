@@ -25,7 +25,7 @@ import { pluginConfig, readConfigFile, type ConfigFile } from "./config.ts";
 import { fetchSource } from "./fetch.ts";
 import { treeHash } from "./hash.ts";
 import { discover, type BrokenSource, type LayerRoot } from "./manifest.ts";
-import { ambient, deliveredError, invoke, runEffect, Scope, serviceHandle, type Inject, type Owner } from "./membrane.ts";
+import { ambient, deliveredError, DISPOSE_TIMEOUT_MS, invoke, runEffect, Scope, serviceHandle, type Inject, type Owner } from "./membrane.ts";
 import { startRemote } from "./remote.ts";
 import { resolve, type Plan, type PlanState } from "./resolve.ts";
 import { scopedSecrets, SecretsStore } from "./secrets.ts";
@@ -142,6 +142,12 @@ export class PluginHost {
    * 不拿启动时读的那份整个盖回去：运行期间 `jade plugins enable`、别的 jade 进程写的记录不会丢（5.4）
    */
   #pending: FaultChanges = { faults: [], unattributed: [] };
+  /** 正在写进 faults.json 的改动：没写完进程就退出时，由 exit 事件补写 */
+  #saving: FaultChanges | undefined;
+  /** 关到哪一步了：先不再开会话，会话都离开之后不再激活懒激活的插件 */
+  #stage: "open" | "sessions" | "plugins" = "open";
+  /** 激活途中没人接住的错误：插件 id → 原因。这次激活按失败算 */
+  readonly #early = new Map<string, string>();
   /** close() 已经开始：之后进程退出时不用再在 exit 事件里补写 */
   #closing = false;
   readonly #status = new Map<string, { state: PluginState; reason?: string }>();
@@ -357,6 +363,7 @@ export class PluginHost {
     const task = Promise.all(earlier).then(async () => {
       try {
         for (const s of batch) {
+          if (this.#stage === "plugins") return;
           // 激活前一刻才移出待激活表：激活中 jade@1.services() 仍能列出它的服务
           this.#pendingLazy.delete(s.manifest.id);
           await this.#activate(s);
@@ -456,9 +463,15 @@ export class PluginHost {
       this.#markRan();
     }
     const p = this.#pending;
-    if (p.faults.length === 0 && p.unattributed.length === 0 && !p.reset) return;
+    // 写到一半的也算没写：刚好写完、还没轮到我们知道时会多算一次，比丢掉好
+    const saving = this.#saving;
+    if (!saving && p.faults.length === 0 && p.unattributed.length === 0 && !p.reset) return;
     try {
-      updateFaultsSync(this.#opts.home, (f) => this.#apply(f, this.#take()), () => this.#faults);
+      const change = (f: Faults) => {
+        if (saving) this.#apply(f, saving);
+        this.#apply(f, this.#take());
+      };
+      updateFaultsSync(this.#opts.home, change, () => this.#faults);
     } catch {
       // 退出时写不了就算了：下次启动最多多算一次
     }
@@ -467,7 +480,11 @@ export class PluginHost {
   /** 隔离一个插件：关闭它的作用域、撤销它的注册，它提供的服务随之失效（5.3） */
   async quarantine(id: string, reason: string): Promise<void> {
     const i = this.#active.findIndex((a) => a.source.manifest.id === id);
-    if (i === -1) return;
+    if (i === -1) {
+      // 还在激活：没有可以停的，记下来让这次激活失败（#activateOnce）；已经停了的不用管
+      if (this.#withheld.has(id) && !this.#early.has(id)) this.#early.set(id, reason);
+      return;
+    }
     const [a] = this.#active.splice(i, 1);
     this.#status.set(a!.source.dir, { state: "quarantined", reason });
     this.#report(`plugin ${id} was stopped after an error: ${reason}`);
@@ -488,6 +505,7 @@ export class PluginHost {
       // 只读用户的：项目层的配置不能放宽子会话的上限
       coreConfig: () => this.#config.user[CORE_PLUGIN_ID] ?? {},
       core: this.#core,
+      closing: () => this.#stage !== "open",
       prepareSession: () => this.prepareSession(),
       active: () => this.#active,
       service: (name, caller) => this.#handle(name, caller),
@@ -509,8 +527,18 @@ export class PluginHost {
    * 没有加载的（自动停用、用户停用、安全模式）不算，保留它们的记录和最后一次的错误
    */
   async close(): Promise<void> {
+    if (this.#stage === "open") this.#stage = "sessions";
     if (this.#sessions) await this.#sessions.close();
     await this.#core.scope.close();
+    // 不再激活新的；正在激活的等它自己撤销（#activateOnce），不然它起的进程没人结束。卡住的不一直等
+    this.#stage = "plugins";
+    this.#pendingLazy.clear();
+    if (this.#activating.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<void>((resolve) => (timer = setTimeout(resolve, DISPOSE_TIMEOUT_MS)));
+      await Promise.race([Promise.allSettled([...this.#activating.values()]), late]);
+      clearTimeout(timer);
+    }
     const exiting = this.#closing;
     this.#closing = true;
     if (!exiting) this.#markRan();
@@ -550,11 +578,19 @@ export class PluginHost {
     for (;;) {
       const scope = new Scope(id);
       const owner: Owner = { plugin: id, scope };
+      this.#early.delete(id);
       try {
         const { module, mark } = await this.#load(source, owner);
         if (module.process) await invoke(owner, "process", () => module.process!(this.#processContext(source, owner)));
         const missing = (manifest.provides ?? []).filter((s) => this.#services.get(s)?.provider !== owner);
         if (missing.length > 0) throw new Error(`declares ${missing.join(", ")} in provides but did not provide it`);
+        const early = this.#early.get(id);
+        if (early !== undefined) throw new Error(early);
+        // 激活途中宿主关闭了：不加入，撤销它做过的
+        if (this.#stage === "plugins") {
+          for (const e of await scope.close()) this.#report(String(e instanceof Error ? e.message : e));
+          return;
+        }
         this.#active.push({ source, module, owner, sessions: new Set(), ...(mark ? { mark } : {}) });
         return;
       } catch (e) {
@@ -679,6 +715,8 @@ export class PluginHost {
     if (!mine) this.#perCaller.set(caller.scope, (mine = new Map()));
     let instance = mine.get(name);
     if (!instance) {
+      // 调用方在等懒激活时关了：不替它创建实例，也不把它的过期错误算到提供者头上
+      if (caller !== this.#core && caller.scope.closed) throw new StaleContext(caller.plugin);
       const info: Caller = {
         plugin: caller.plugin,
         layer: caller === this.#core ? "core" : (this.plan.entries.find((e) => e.source.manifest.id === caller.plugin)?.source.layer ?? "core"),
@@ -835,11 +873,18 @@ export class PluginHost {
     const stack = error instanceof Error ? error.stack : undefined;
     if (!stack) return undefined;
     const norm = (p: string) => p.replaceAll("\\", "/").toLowerCase();
-    let decoded = stack;
-    try {
-      decoded = decodeURIComponent(stack); // file:// URL 里的空格等被编码过
-    } catch {}
-    const frames = norm(decoded);
+    // file:// URL 里的空格等被编码过。一帧一帧解：某一帧里有单独的 % 时只有它保持原样
+    const decode = (line: string) => {
+      try {
+        return decodeURIComponent(line);
+      } catch {
+        return line;
+      }
+    };
+    // 开头是错误消息，里面可能提到别的插件的路径，不算
+    const message = (error as Error).message;
+    const at = message ? stack.indexOf(message) : -1;
+    const frames = norm((at === -1 ? stack : stack.slice(at + message.length)).split("\n").map(decode).join("\n"));
     let best: { id: string; at: number } | undefined;
     for (const a of this.#active) {
       const at = frames.indexOf(norm(a.source.dir) + "/");
@@ -881,6 +926,7 @@ export class PluginHost {
     this.#writing = this.#writing.then(async () => {
       const changes = this.#take();
       if (changes.faults.length === 0 && changes.unattributed.length === 0 && !changes.reset) return;
+      this.#saving = changes;
       try {
         await updateFaults(this.#opts.home, (f) => this.#apply(f, changes), () => this.#faults);
       } catch (e) {
@@ -889,6 +935,8 @@ export class PluginHost {
         this.#pending.unattributed.unshift(...changes.unattributed);
         if (changes.reset) for (const id of changes.reset) (this.#pending.reset ??= new Set()).add(id);
         this.#report(`cannot save faults: ${e instanceof Error ? e.message : e}`);
+      } finally {
+        this.#saving = undefined;
       }
     });
     return this.#writing;

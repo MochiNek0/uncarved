@@ -11,8 +11,8 @@
 // （项目层插件不能改）。这些不在日志里的设置（模式、approvals.json 里的规则、登记的目录、跑命令的 shell）会影响判断，
 // 所以关卡每次判断前，它们和日志里记的上一份不同时先记一份（jade/approval/settings，宪法 4.8、I-5）。
 
-import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { EventDataMap, GatedToolCall, Message } from "uncarved";
 import { definePlugin, plainText, type Caller, type SelectRequest, type Text, type UI } from "@uncarved/jade-api";
@@ -223,8 +223,7 @@ export default definePlugin({
       if (url !== undefined) return { key: url };
       const command = commandOf(call, reviewOptions.meta);
       if (command === undefined) return {};
-      const files = await commandFiles(reviewOptions, command);
-      const digest = createHash("sha256").update(files.join("\0")).digest("hex");
+      const { shown: files, digest } = await commandFiles(reviewOptions, command);
       return { key: `${call.name} ${JSON.stringify(call.input)} ${digest}`, files };
     };
     /** 工具给审查的说明（渲染器的 review，转成纯文字）：computer 的编号据此换成控件和窗口 */
@@ -652,7 +651,15 @@ async function addForever(file: string, cwd: string, add: AllowRule[]): Promise<
   for (const rule of add) if (!rules.some((r) => JSON.stringify(r) === JSON.stringify(rule))) rules.push(rule);
   all[cwd] = rules;
   await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, `${JSON.stringify(all, null, 2)}\n`);
+  // 先写临时文件再改名：写到一半退出不会丢掉所有目录的规则
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmp, `${JSON.stringify(all, null, 2)}\n`);
+    // Windows 上别的程序正开着它时改不了名：直接写
+    await rename(tmp, file).catch(() => writeFile(file, `${JSON.stringify(all, null, 2)}\n`));
+  } finally {
+    await rm(tmp, { force: true }).catch(() => {});
+  }
 }
 
 /**

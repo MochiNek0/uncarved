@@ -29,6 +29,11 @@ export class Children {
     };
   }
 
+  /** 一个会话正开着的子会话 */
+  of(parent: string): [string, LiveChild][] {
+    return [...this.#live].filter(([, c]) => c.parent === parent);
+  }
+
   get(id: string): LiveChild | undefined {
     return this.#live.get(id);
   }

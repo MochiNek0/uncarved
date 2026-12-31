@@ -55,12 +55,16 @@ function lighten(v: unknown, depth = 0): unknown {
   return v;
 }
 
-/** 用户消息、工具结果里图片的 base64 去掉：详情里只显示 [image]，记着的事件不留它们 */
+const MEDIA = new Set(["image", "document", "video"]);
+const hasMedia = (b: Block): boolean => MEDIA.has(b.kind) || (b.kind === "tool_result" && b.content.some(hasMedia));
+const lightBlock = (b: Block): Block =>
+  MEDIA.has(b.kind) ? ({ ...b, source: { type: "base64", data: "" } } as Block) : b.kind === "tool_result" ? { ...b, content: b.content.map(lightBlock) } : b;
+
+/** 用户消息、工具结果里图片、文档、视频的 base64 去掉：详情里只显示 [image] 这样的标记，记着的事件不留它们 */
 function withoutMedia(e: LogEvent): LogEvent {
   const content = (e.data as { content?: unknown } | null)?.content;
-  if (!Array.isArray(content) || !content.some((b: Block) => b.kind === "image")) return e;
-  const light = content.map((b: Block) => (b.kind === "image" ? { ...b, source: { type: "base64", data: "" } } : b));
-  return { ...e, data: { ...(e.data as object), content: light } } as LogEvent;
+  if (!Array.isArray(content) || !content.some(hasMedia)) return e;
+  return { ...e, data: { ...(e.data as object), content: content.map(lightBlock) } } as LogEvent;
 }
 
 /**

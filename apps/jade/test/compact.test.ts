@@ -54,6 +54,23 @@ describe("jade/compact helpers", () => {
     expect(estimateTokens([opaque])).toBeGreaterThan(1000);
   });
 
+  test("sizes remembered for frozen messages add up to what serializing the whole history gives", () => {
+    const msg = (text: string): Message => ({ role: "user", content: [{ kind: "text", text, origin: { by: "user" }, trust: "trusted" }] });
+    const reference = (messages: Message[]) => {
+      const s = JSON.stringify(messages, (k, v) => (k === "origin" || k === "trust" ? undefined : v));
+      const wide = [...s].filter((c) => /[\u3000-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/.test(c)).length;
+      return Math.ceil((s.length - wide) / 4 + wide);
+    };
+    const all = ["", "a", 'quote " and\n', "中文，ＡＢ", "한국어 \u2fff\u3000\u9fff\ua000", "😀 x".repeat(7)].map(msg);
+    for (const m of all) Object.freeze(m);
+    for (let round = 0; round < 2; round++) for (let n = 0; n <= all.length; n++) expect(estimateTokens(all.slice(0, n))).toBe(reference(all.slice(0, n)));
+    // 没冻结的还可能变，每次重新量
+    const open = msg("short");
+    const before = estimateTokens([open]);
+    (open.content[0] as { text: string }).text = "x".repeat(4000);
+    expect(estimateTokens([open])).toBeGreaterThan(before + 900);
+  });
+
   test("recognizes context overflow errors", () => {
     expect(isContextOverflow(OVERFLOW)).toBe(true);
     expect(isContextOverflow("This model's maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens.")).toBe(true);

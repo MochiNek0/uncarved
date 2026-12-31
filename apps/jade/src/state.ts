@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { TrustRecord, TrustStore } from "uncarved";
-import { writeAtomic } from "./home-files.ts";
+import { locked, writeAtomic } from "./home-files.ts";
 
 /** 连续几次启动出故障后自动停用 */
 export const FAULT_LIMIT = 3;
@@ -48,6 +48,16 @@ export async function readPluginsConfig(home: string): Promise<PluginsConfig> {
 
 export async function writePluginsConfig(home: string, config: PluginsConfig): Promise<void> {
   await writeJson(pluginsPath(home), config);
+}
+
+/** 读出 plugins.json、改、写回，加锁：几个 jade plugins 命令同时跑时不互相盖掉。返回改之前的 */
+export async function updatePluginsConfig(home: string, change: (c: PluginsConfig) => PluginsConfig): Promise<PluginsConfig> {
+  return locked(`${pluginsPath(home)}.lock`, async () => {
+    const before = await readPluginsConfig(home);
+    const after = change(before);
+    if (after !== before) await writePluginsConfig(home, after);
+    return before;
+  });
 }
 
 export async function readFaults(home: string): Promise<Faults> {
@@ -153,9 +163,11 @@ export class FileTrustStore implements TrustStore {
   }
 
   async add(record: TrustRecord): Promise<void> {
-    const records = (await this.#read()).filter((r) => r.hash !== record.hash);
-    records.push(record);
-    await writeJson(this.#file, { records });
+    await locked(`${this.#file}.lock`, async () => {
+      const records = (await this.#read()).filter((r) => r.hash !== record.hash);
+      records.push(record);
+      await writeJson(this.#file, { records });
+    });
   }
 
   async #read(): Promise<TrustRecord[]> {

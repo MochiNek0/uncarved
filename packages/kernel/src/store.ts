@@ -5,7 +5,10 @@ import type { LogEvent } from "./types.ts";
 export interface LogStore {
   /** resolve 即代表已持久化 */
   append(sessionId: string, events: LogEvent[]): Promise<void>;
-  read(sessionId: string, fromSeq?: number): AsyncIterable<LogEvent>;
+  /**
+   * options.media 为 false：调用方不看图片、文档的内容，单独存放它们的实现可以不读、给空的 data；不认识这个选项的照常全部给出
+   */
+  read(sessionId: string, fromSeq?: number, options?: { media?: boolean }): AsyncIterable<LogEvent>;
 }
 
 export class MemoryLogStore implements LogStore {

@@ -288,6 +288,8 @@ function untilSettled(p: Promise<void>, signal: AbortSignal): Promise<void> {
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
+    // 已经中止的不会再触发 abort 事件（例如 onRetry 里中止的）
+    if (signal.aborted) return reject(signal.reason);
     const done = () => {
       signal.removeEventListener("abort", stop);
       resolve();

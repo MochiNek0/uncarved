@@ -271,10 +271,12 @@ export default definePlugin({
           const started = !open;
           open = true;
           const text = userText(e.data as UserInput);
-          if (text && started) sent.push({ seq: e.seq, text });
+          // 只有图片的也先记着：它被撤回时去掉的是它，不是前一条
+          if (started) sent.push({ seq: e.seq, text });
         }
-        if (sent.length === 0) return "Nothing to rewind to: you have not sent a message in this session.";
-        const recent = sent.slice(-50).reverse();
+        const listed = sent.filter((m) => m.text);
+        if (listed.length === 0) return "Nothing to rewind to: you have not sent a message in this session.";
+        const recent = listed.slice(-50).reverse();
         const picked = await c.ui.select(
           {
             title: "Rewind to before which message?",

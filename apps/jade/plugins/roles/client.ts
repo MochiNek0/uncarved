@@ -1,4 +1,4 @@
-// jade/roles 的浏览器一半：输入框下面的模式菜单（web.composer）。
+// jade/roles 的浏览器一半：输入框上方的模式菜单（web.composer）。
 // 第一条消息之前能选；之后只写着是什么模式，标准的不显示。
 
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
@@ -24,11 +24,38 @@ let pending: { cwd: string; id: string; at: number } | undefined;
 const PENDING_MS = 60_000;
 /** 上回取到的：重新画时先用上，不先没有再冒出来 */
 const known = new Map<string, RoleState>();
+/** 上回列出来的模式，存在浏览器里：工作区的 jade 还在起时先用它，这一行不过一会儿才冒出来、把输入框往下推 */
+const LAST_KEY = "jade.roles.last";
+function lastRoles(): RoleState["roles"] | undefined {
+  try {
+    const v: unknown = JSON.parse(localStorage.getItem(LAST_KEY) ?? "null");
+    return Array.isArray(v) && v.every((r) => typeof r?.id === "string" && r.title && r.description) ? (v as RoleState["roles"]) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+function remember(key: string, s: RoleState): void {
+  known.set(key, s);
+  try {
+    localStorage.setItem(LAST_KEY, JSON.stringify(s.roles));
+  } catch {
+    // 存不了：下回等 jade 起好再显示
+  }
+}
+/**
+ * 还没取到时先显示什么。只猜空白页和刚开的空会话（输入框在页面中间，.stage）：说过话的会话可能不能选了，
+ * 先显示再收起反而闪
+ */
+function guess(root: HTMLElement, ctx: WebContext): RoleState | undefined {
+  if (ctx.session && !root.closest?.(".stage")) return undefined;
+  const roles = known.get(`${ctx.cwd ?? ""}\u0000`)?.roles ?? lastRoles();
+  return roles && { roles, current: (pending?.cwd === ctx.cwd ? pending?.id : undefined) ?? STANDARD, locked: false };
+}
 const keyOf = (ctx: WebContext) => `${ctx.cwd ?? ""}\u0000${ctx.session ?? ""}`;
 
 function render(root: HTMLElement, ctx: WebContext): () => void {
   root.classList.add("role-menu");
-  let data = known.get(keyOf(ctx));
+  let data = known.get(keyOf(ctx)) ?? guess(root, ctx);
   let disposed = false;
   let seq = 0;
   let close: (() => void) | undefined;
@@ -97,7 +124,7 @@ function render(root: HTMLElement, ctx: WebContext): () => void {
       }
       // 后发的请求先回来了：这份是旧的
       if (mine !== seq) return;
-      known.set(key, s);
+      remember(key, s);
       if (disposed) return;
       data = s;
     } catch {
@@ -128,7 +155,7 @@ function render(root: HTMLElement, ctx: WebContext): () => void {
     if (keyOf(ctx) !== key) {
       key = keyOf(ctx);
       close?.();
-      data = known.get(key);
+      data = known.get(key) ?? guess(root, ctx);
       draw();
     }
     void load();
@@ -147,5 +174,5 @@ function render(root: HTMLElement, ctx: WebContext): () => void {
 }
 
 export default function (web: WebAPI) {
-  web.composer({ id: "role", title: (loc) => msg(loc).title, align: "left", order: -1, when: (ctx) => ctx.cwd !== undefined, render });
+  web.composer({ id: "role", title: (loc) => msg(loc).title, align: "top", order: 0, when: (ctx) => ctx.cwd !== undefined, render });
 }

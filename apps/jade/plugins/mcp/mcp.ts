@@ -327,7 +327,8 @@ export class McpClient {
   #opts: McpClientOptions;
   #transport?: Transport;
   #connecting?: Promise<void>;
-  #closing = false;
+  /** close() 过几次：关之前开始的那次连接不算数了 */
+  #closes = 0;
   /** 连上之后连接断了（不是连接失败）：工具照常提供，调用时重连 */
   #dropped = false;
 
@@ -342,27 +343,30 @@ export class McpClient {
 
   /** 启动、初始化并列出工具；已经在连接时等同一次连接 */
   connect(): Promise<void> {
-    this.#connecting ??= this.#connect().finally(() => (this.#connecting = undefined));
-    return this.#connecting;
+    if (this.#connecting) return this.#connecting;
+    const it: Promise<void> = this.#connect().finally(() => {
+      if (this.#connecting === it) this.#connecting = undefined;
+    });
+    return (this.#connecting = it);
   }
 
   async #connect(): Promise<void> {
     this.status = "connecting";
     this.error = undefined;
-    this.#closing = false;
     this.#dropped = false;
     const c = this.entry.config;
     const signal = AbortSignal.timeout(c.startupTimeoutMs ?? 30_000);
+    const was = this.#closes;
+    let t: Transport | undefined;
     try {
-      const t = c.command !== undefined ? stdioTransport(c, this.#opts.cwd, this.stderr) : httpTransport(c, this.#opts.fetch ?? fetch);
+      const mine = (t = c.command !== undefined ? stdioTransport(c, this.#opts.cwd, this.stderr) : httpTransport(c, this.#opts.fetch ?? fetch));
       this.#transport = t;
       t.onNotification = (method) => {
-        if (method === "notifications/tools/list_changed" && this.#transport === t && this.status === "connected") void this.#relist(t);
+        if (method === "notifications/tools/list_changed" && this.#transport === mine && this.status === "connected") void this.#relist(mine);
       };
       void t.closed.then((why) => {
-        if (this.#transport !== t) return;
+        if (this.#transport !== mine) return;
         this.#transport = undefined;
-        if (this.#closing) return;
         this.status = "failed";
         this.error = why;
         this.#dropped = this.tools.length > 0;
@@ -373,17 +377,26 @@ export class McpClient {
         { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: CLIENT_INFO },
         signal,
       )) as { serverInfo?: { name?: string; version?: string }; instructions?: unknown; capabilities?: { tools?: unknown } };
+      await t.notify("notifications/initialized");
+      const tools = init?.capabilities?.tools === undefined ? [] : await this.#listTools(t, signal);
+      // 等的时候关了或断了：不能当连上了
+      if (this.#transport !== t) throw new McpError(this.error ?? "the connection was closed");
       this.serverInfo = init?.serverInfo;
       this.instructions = typeof init?.instructions === "string" && init.instructions.trim() ? init.instructions.trim() : undefined;
-      await t.notify("notifications/initialized");
-      this.tools = init?.capabilities?.tools === undefined ? [] : await this.#listTools(t, signal);
+      this.tools = tools;
       this.status = "connected";
     } catch (err) {
+      if (was !== this.#closes) {
+        // 主动关的不算连接失败，状态也可能已经是下一次连接的：只收拾自己的
+        await t?.close().catch(() => {});
+        throw new McpError("the connection was closed");
+      }
       const why = signal.aborted ? `did not finish starting within ${(c.startupTimeoutMs ?? 30_000) / 1000}s` : errorText(err);
       this.status = "failed";
       this.error = why;
-      await this.close().catch(() => {});
-      this.status = "failed";
+      if (this.#transport === t) this.#transport = undefined;
+      await t?.close().catch(() => {});
+      if (was !== this.#closes) throw new McpError(why);
       try {
         this.#opts.onFailed?.(this);
       } catch {
@@ -454,22 +467,40 @@ export class McpClient {
     return tools;
   }
 
-  /** 调用工具。连接断了先重连一次 */
-  async callTool(name: string, args: unknown, signal: AbortSignal): Promise<{ content?: unknown[]; isError?: boolean; structuredContent?: unknown }> {
-    if (this.status !== "connected" || !this.#transport) await this.connect();
+  /** 连着的传输；没连着时先连。不等了（用户按了 Esc）只是这次不等，连接照常做完，别的调用也在等它 */
+  async #ready(name: string, signal: AbortSignal): Promise<Transport> {
+    if (this.status !== "connected" || !this.#transport) {
+      signal.throwIfAborted();
+      let stop!: () => void;
+      const aborted = new Promise<never>((_, reject) => {
+        stop = () => reject(signal.reason);
+        signal.addEventListener("abort", stop, { once: true });
+      });
+      try {
+        await Promise.race([this.connect(), aborted]);
+      } finally {
+        signal.removeEventListener("abort", stop);
+      }
+    }
     // 会话的工具可能来自上次连上时（known），这次连上后服务已经不提供了
     if (!this.tools.some((x) => x.name === name)) throw new McpError(`the server no longer offers the tool "${name}"; /mcp lists its current tools`);
+    if (!this.#transport) throw new McpError(this.error ?? "the connection was closed");
+    return this.#transport;
+  }
+
+  /** 调用工具。连接断了先重连一次 */
+  async callTool(name: string, args: unknown, signal: AbortSignal): Promise<{ content?: unknown[]; isError?: boolean; structuredContent?: unknown }> {
+    const t = await this.#ready(name, signal);
     const limit = AbortSignal.timeout(this.entry.config.toolTimeoutMs ?? 600_000);
     const both = AbortSignal.any([signal, limit]);
     try {
       try {
-        return (await this.#transport!.request("tools/call", { name, arguments: args ?? {} }, both)) as never;
+        return (await t.request("tools/call", { name, arguments: args ?? {} }, both)) as never;
       } catch (err) {
         // 服务丢了会话（重启过）：它没有执行这次调用，开一个新会话再调一次
         if (!(err instanceof McpSessionLost) || both.aborted) throw err;
-        await this.connect();
-        if (!this.tools.some((x) => x.name === name)) throw new McpError(`the server no longer offers the tool "${name}"; /mcp lists its current tools`);
-        return (await this.#transport!.request("tools/call", { name, arguments: args ?? {} }, both)) as never;
+        const again = await this.#ready(name, both);
+        return (await again.request("tools/call", { name, arguments: args ?? {} }, both)) as never;
       }
     } catch (err) {
       if (limit.aborted && !signal.aborted) throw new McpError(`timed out after ${(this.entry.config.toolTimeoutMs ?? 600_000) / 1000}s`);
@@ -478,7 +509,8 @@ export class McpClient {
   }
 
   async close(): Promise<void> {
-    this.#closing = true;
+    this.#closes++;
+    this.#connecting = undefined;
     const t = this.#transport;
     this.#transport = undefined;
     if (this.status !== "failed") this.status = "disconnected";
@@ -552,7 +584,7 @@ function stdioTransport(c: McpServerConfig, cwd: string, stderr: string[]): Tran
 export function resolveCommand(command: string, args: string[], cwd: string): { file: string; args: string[]; verbatim: boolean } {
   if (process.platform !== "win32" || /\.(exe|com)$/i.test(command)) return { file: command, args, verbatim: false };
   const exts = /\.(cmd|bat)$/i.test(command) ? [""] : (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";");
-  const dirs = /[\\/]/.test(command) ? [cwd] : (process.env.PATH ?? "").split(path.delimiter);
+  const dirs = /[\\/]/.test(command) ? [cwd] : (process.env.PATH ?? "").split(path.delimiter).map((d) => d.replaceAll('"', ""));
   for (const dir of dirs) {
     if (!dir) continue;
     for (const ext of exts) {

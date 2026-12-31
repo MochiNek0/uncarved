@@ -7,7 +7,8 @@
 // 返回的内容由内核标为 untrusted。
 // web_fetch 拒绝 localhost 和内网地址：网页里的提示注入不能借它去访问本机的服务。
 // 主机名要先解析，解析出的地址也要检查，否则 127.0.0.1.nip.io 这类域名就能绕过。
-// 检查和 fetch 各自解析一次，DNS 重绑定仍有很小的窗口；要彻底杜绝需要按解析出的 IP 连接。
+// 直接连接时就连检查过的那些地址（pinned.ts），DNS 重绑定换不了；解析不了就不连。
+// 设了代理（HTTPS_PROXY 等）时由代理去连，这里定不了它连哪个 IP，照旧用 fetch，只做连接前的检查。
 // web_search 只在配置了搜索服务时发给模型（见 index.ts），否则模型每次调用都会失败。
 //
 // 从旧 jade 的 tools/web.ts 移植。服务的 key 每次调用时取（search()），/search 改了 key 当前会话立即用上，不用重开会话。
@@ -20,6 +21,7 @@ import path from "node:path";
 import type { Block, Tool } from "uncarved";
 import type { Pdf } from "../fs/types.ts";
 import type { Env } from "./env.ts";
+import { pinnedGet } from "./pinned.ts";
 import { checkOrder, DEFAULT_RESULTS, parseOrder, parseResults } from "./providers.ts";
 
 export { parseOrder, parseResults };
@@ -82,7 +84,7 @@ export function webTools(opts: WebOptions = {}): WebTools {
   const services = () => backends(env(), opts.order, fetchImpl);
   const saving: PdfSaving = { dir: opts.pdfDir ?? (() => path.join(os.tmpdir(), "jade-web")), ...(opts.pdf ? { reader: opts.pdf } : {}) };
   const tools = [
-    webFetchTool(fetchImpl, opts.lookup ?? defaultLookup, () => services().filter((s) => s.read), saving),
+    webFetchTool(opts.fetch ? viaFetch(opts.fetch) : direct, opts.lookup ?? defaultLookup, () => services().filter((s) => s.read), saving),
     webSearchTool(services, opts.results ?? DEFAULT_RESULTS),
   ];
   return { tools, search: () => services().map((s) => s.name) };
@@ -110,8 +112,25 @@ const THIN_CHARS = 200;
 
 type Lookup = (hostname: string) => Promise<string[]>;
 
+/** 发一次 GET，不跟重定向。addresses：检查过的地址；解析失败时是解析的错误 */
+type Get = (url: URL, addresses: string[] | Error, init: { headers: Record<string, string>; signal: AbortSignal }) => Promise<Response>;
+
+const viaFetch =
+  (f: typeof fetch): Get =>
+  (url, _addresses, init) =>
+    f(url, { redirect: "manual", ...init });
+
+/** Bun 的 fetch、jade 启动的 Node 会按这些变量走代理（bin/jade.js） */
+const proxied = () => ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"].some((k) => process.env[k]);
+
+const direct: Get = (url, addresses, init) => {
+  // 代理后面的机器自己常常解析不了外面的主机名：解析失败时照样交给代理
+  if (proxied()) return viaFetch(fetch)(url, addresses, init);
+  return addresses instanceof Error ? Promise.reject(addresses) : pinnedGet(url, addresses, init);
+};
+
 /** readers：能读网页的搜索服务；直接下载不成功时按顺序试 */
-function webFetchTool(fetchImpl: typeof fetch, lookup: Lookup, readers: () => Backend[], saving: PdfSaving): Tool {
+function webFetchTool(get: Get, lookup: Lookup, readers: () => Backend[], saving: PdfSaving): Tool {
   const cache = new Map<string, Page>();
   return {
     name: "web_fetch",
@@ -150,7 +169,7 @@ function webFetchTool(fetchImpl: typeof fetch, lookup: Lookup, readers: () => Ba
       if (!page) {
         let direct: Page | Failure;
         try {
-          direct = await download(fetchImpl, lookup, target, signal, saving);
+          direct = await download(get, lookup, target, signal, saving);
         } catch (err) {
           signal.throwIfAborted();
           direct = { content: errorText(err), isError: true, retry: true };
@@ -243,7 +262,7 @@ function v6Words(host: string): number[] {
 }
 
 /**
- * 本机、内网、链路本地、站点本地、组播的 IPv6 地址，以及内嵌了这类 IPv4 地址的：映射（::ffff:a.b.c.d）、转换（::ffff:0:a.b.c.d）、
+ * 全球单播（2000::/3，文档用的 2001:db8::/32 除外）之外的 IPv6 地址，以及内嵌了这类 IPv4 地址的：映射（::ffff:a.b.c.d）、转换（::ffff:0:a.b.c.d）、
  * 兼容（::a.b.c.d）、NAT64（64:ff9b::/96，64:ff9b:1::/48 整段是本地用的）、6to4（2002::/16）、Teredo（2001:0::/32，客户端地址按位取反）。
  * URL 会把内嵌的 IPv4 规范成十六进制（[::ffff:127.0.0.1] → [::ffff:7f00:1]），所以按数值判断，不按写法
  */
@@ -258,34 +277,32 @@ function privateV6(host: string): boolean {
   if (w[0] === 0x64 && w[1] === 0xff9b) return w[2] === 1 || (zero(2, 6) && privateV4(v4(6)));
   if (w[0] === 0x2002) return privateV4(v4(1));
   if (w[0] === 0x2001 && w[1] === 0) return privateV4(2 ** 32 - 1 - v4(6));
-  const top = w[0]!;
-  return (top & 0xfe00) === 0xfc00 || (top & 0xffc0) === 0xfe80 || (top & 0xffc0) === 0xfec0 || (top & 0xff00) === 0xff00;
+  return (w[0]! & 0xe000) !== 0x2000 || (w[0] === 0x2001 && w[1] === 0xdb8);
 }
 
 /** 下载并转换；出错时返回给模型的结果 */
-/** 主机名解析到内网地址时的拒绝原因。解析失败时放行，让 fetch 自己报错 */
-async function resolvesPrivate(lookup: Lookup, url: URL): Promise<string | undefined> {
+/** 主机名解析出的地址；解析到内网地址时是拒绝的原因（refused），解析失败时是那个错误，由 Get 决定还连不连 */
+async function resolve(lookup: Lookup, url: URL): Promise<{ refused: string } | string[] | Error> {
   const host = url.hostname.replace(/^\[|\]$/g, "");
-  if (isIP(host)) return undefined;
+  if (isIP(host)) return [host];
   let addresses: string[];
   try {
     addresses = await lookup(host);
-  } catch {
-    return undefined;
+  } catch (err) {
+    return err instanceof Error ? err : new Error(String(err));
   }
   const bad = addresses.find(isPrivateHost);
-  return bad ? `${url.hostname} resolves to ${bad}, a local or private address; web_fetch only reads public pages` : undefined;
+  return bad ? { refused: `${url.hostname} resolves to ${bad}, a local or private address; web_fetch only reads public pages` } : addresses;
 }
 
-async function download(fetchImpl: typeof fetch, lookup: Lookup, target: URL, signal: AbortSignal, saving: PdfSaving): Promise<Page | Failure> {
+async function download(get: Get, lookup: Lookup, target: URL, signal: AbortSignal, saving: PdfSaving): Promise<Page | Failure> {
   let url = target;
   let res: Response;
   // 手动跟随重定向，每一跳都检查地址：公网页面不能把请求转到内网
   for (let hops = 0; ; hops++) {
-    const resolved = await resolvesPrivate(lookup, url);
-    if (resolved) return { content: url === target ? resolved : `${target.href} redirects to ${url.href}, which is refused: ${resolved}`, isError: true };
-    res = await fetchImpl(url, {
-      redirect: "manual",
+    const resolved = await resolve(lookup, url);
+    if ("refused" in resolved) return { content: url === target ? resolved.refused : `${target.href} redirects to ${url.href}, which is refused: ${resolved.refused}`, isError: true };
+    res = await get(url, resolved, {
       headers: { "user-agent": USER_AGENT, accept: "text/html,application/xhtml+xml,text/plain,application/json,*/*;q=0.8" },
       signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
     });

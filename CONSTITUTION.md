@@ -149,7 +149,7 @@ step(state: State, event: LogEvent) => { state: State; effects: Effect[] }
 ```ts
 interface LogStore {
   append(sessionId: string, events: LogEvent[]): Promise<void>   // resolve 即代表已持久化
-  read(sessionId: string, fromSeq?: number): AsyncIterable<LogEvent>
+  read(sessionId: string, fromSeq?: number, options?: { media?: boolean }): AsyncIterable<LogEvent>   // media 为 false：可以不读图片、文档的内容
 }
 ```
 

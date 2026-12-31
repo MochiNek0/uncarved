@@ -26,7 +26,8 @@ afterEach(cleanup);
 export const MODEL = { by: "model", provider: "scripted", model: "s1" } as const;
 
 /** 一次回复；error 表示这次请求抛出这个错误。model 是回复它的模型（默认 s1），例如子 Agent 用的另一个模型 */
-export type Step = (Omit<ModelResponse, "model"> & { model?: string }) | { error: string; status?: number };
+/** stream：回复之前先一点点给字（默认不给，像不流式的服务） */
+export type Step = (Omit<ModelResponse, "model"> & { model?: string; stream?: (give: (text: string) => void) => Promise<void> }) | { error: string; status?: number };
 
 export const say = (text: string, usage?: ModelResponse["usage"]): Step => ({
   content: [{ kind: "text", text, origin: MODEL, trust: "trusted" }],
@@ -54,6 +55,8 @@ export interface Shared {
   modelOptions: (string | undefined)[];
   /** models@1.complete 每次调用的 retries 选项 */
   retryOptions: (number | undefined)[];
+  /** 设了的话，models@1.complete 每次调用的 session 选项 */
+  sessionOptions?: (string | undefined)[];
   /** 插件经 ctx.input.hint 设置过的灰色提示，按先后 */
   hints: (string | undefined)[];
   /** models@1.saved 返回的模型名 */
@@ -79,17 +82,20 @@ export interface Shared {
 
 const FAKE_MODEL = `export default { process(ctx) {
   const g = () => globalThis.__jadeScriptedUi;
-  const provider = { id: "scripted", async complete(req) {
+  const provider = { id: "scripted", async complete(req, opts) {
     g().requests.push(structuredClone(req));
     const next = g().script.shift();
     if (!next) throw new Error("script exhausted");
     if (next.error) throw Object.assign(new Error(next.error), next.status ? { status: next.status } : {});
-    return { model: "s1", ...next };
+    const { stream, ...reply } = next;
+    await stream?.((text) => opts?.onDelta?.({ kind: "text", text }));
+    return { model: "s1", ...reply };
   } };
   ctx.provide("provider@1", provider);
   ctx.provide("models@1", { current: () => g().current, complete: async (req, opts) => {
     g().modelOptions.push(opts.model);
     g().retryOptions.push(opts.retries);
+    g().sessionOptions?.push(opts.session);
     const res = await provider.complete(req);
     // 回复的文字当作流式增量推一遍；推的时候被中止就和真的服务一样抛出
     for (const b of res.content) if (b.kind === "text") opts.onDelta?.({ kind: "text", text: b.text });

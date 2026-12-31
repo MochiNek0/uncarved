@@ -1,6 +1,6 @@
 name: speech
 
-# jade/speech 的识别组件每个系统一份，开发机是 Windows，macOS、Linux 的只能在这里跑：真的下载（约 280 MB）、真的识别一段中文。
+# jade/speech 的识别组件每个系统一份，开发机是 Windows，macOS、Linux 的只能在这里跑：真的下载（约 150 MB）、真的识别一段中文。
 # 分支上改了它时推送就跑，也可以在 Actions 页面手动触发（流程文件要先在默认分支上）
 on:
   workflow_dispatch:

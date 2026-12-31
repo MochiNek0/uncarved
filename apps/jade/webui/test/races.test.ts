@@ -5,7 +5,7 @@ import { createApp } from "../src/app.ts";
 import type { Spawn } from "../src/jade.ts";
 import { PROTOCOL } from "../src/protocol.ts";
 import { composing } from "../src/drafts.ts";
-import { inlineDialog, jobsInSession, shownDialog } from "../src/store.ts";
+import { inlineDialog, jobsInSession, overlayDialog, shownDialog } from "../src/store.ts";
 
 type Req = { id: number; method: string; params: Record<string, unknown>; reply: (result: unknown) => void; fail: (message: string) => void };
 
@@ -467,5 +467,44 @@ test("a folder keeps its place when one of its sessions could not be deleted", a
   expect(app.state.workspaces[ws]!.sessions.map((x) => x.id)).toEqual(["b"]);
   expect(app.state.removing).toEqual({});
   expect(app.state.toasts.length).toBe(1);
+  app.shutdown();
+});
+
+test("closing a session takes the window's own question about it along, instead of covering the window with it", async () => {
+  const j = fakeJade((r) => (r.method === "session/open" ? { session: r.params.resume ?? "s", messages: 0, held: { plugins: [], resolution: "ask" } } : r.method === "session/items" ? page(0) : {}));
+  const app = createApp(j.spawn);
+  await app.addFolder("C:/w");
+  const ws = app.state.selected!;
+  // 自己关的
+  const first = app.openSession(ws, "s");
+  await until(() => app.state.dialogs.length === 1, "plugins question");
+  await app.closeSession("s");
+  expect(shownDialog(app.state)).toBeUndefined();
+  await first;
+  // jade 那边关的、换掉的
+  const second = app.openSession(ws, "t");
+  await until(() => app.state.dialogs.length === 1, "plugins question");
+  j.notify("session/closed", { session: "t" });
+  await second;
+  expect(app.state.dialogs).toEqual([]);
+  // 没有替用户回答
+  expect(j.requests.some((r) => r.method === "session/plugins")).toBe(false);
+  app.shutdown();
+});
+
+test("a question in another session is neither shown nor a dialog over the window", async () => {
+  const j = fakeJade((r) => (r.method === "session/open" ? { session: r.params.resume, messages: 0 } : r.method === "session/items" ? page(0) : {}));
+  const app = createApp(j.spawn);
+  await app.addFolder("C:/w");
+  const ws = app.state.selected!;
+  await app.openSession(ws, "a");
+  await app.openSession(ws, "b");
+  j.ask("ui/select", { session: "a", title: "ok?", options: [{ label: "y", value: "y" }] });
+  await until(() => app.state.dialogs.length === 1, "question");
+  expect([shownDialog(app.state), overlayDialog(app.state)]).toEqual([undefined, undefined]);
+  await app.openSession(ws, "a");
+  // 在输入框的位置，不盖住窗口
+  expect(shownDialog(app.state)).toBeDefined();
+  expect(overlayDialog(app.state)).toBeUndefined();
   app.shutdown();
 });

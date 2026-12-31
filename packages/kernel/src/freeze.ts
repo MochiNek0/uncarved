@@ -1,10 +1,10 @@
 // 冻结代替拷贝：交给 hook 的值都是深度冻结的，hook 改不动，所以不必每个 hook 各拷一份（I-5）。
 // 状态只靠 step() 生成新对象来更新，从不原地修改，冻结后可以放心地在 hook 之间共享。
 
-/** hook 的输出里有不是普通数据的值（函数、类实例、Map 等），日志写不进去，也冻结不了 */
+/** hook 的输出或要写进日志的数据里有不是普通数据的值（函数、类实例、Map、Buffer 等），日志写不进去，也冻结不了 */
 export class NotPlainData extends Error {
   constructor(what: string) {
-    super(`hook output must be plain data (objects, arrays, strings, numbers, booleans, null), got ${what}`);
+    super(`must be plain data (objects, arrays, strings, numbers, booleans, null), got ${what}`);
     this.name = "NotPlainData";
   }
 }

@@ -176,6 +176,22 @@ describe("jade/undo in a session", () => {
     expect(existsSync(a)).toBe(false);
   });
 
+  test.if(process.platform === "win32")("the same file written under two spellings in one turn does not count as changed by someone else", async () => {
+    const { cwd, host, shared, send, run } = await setup();
+    shared.script.push(
+      use("u1", "write_file", { path: "a.txt", content: "one\n" }),
+      use("u2", "read_file", { path: "A.TXT" }),
+      use("u3", "write_file", { path: "A.TXT", content: "two\n" }),
+      say("done"),
+    );
+    const s = await host.sessions.open();
+    await send(s, "write it");
+    expect(await readFile(path.join(cwd, "a.txt"), "utf8")).toBe("two\n");
+    expect(plain(await run())).toContain("Undid 2 changes");
+    expect(shared.asked).toEqual([]);
+    expect(existsSync(path.join(cwd, "a.txt"))).toBe(false);
+  });
+
   test("says that shell commands of the undone turn are not undone", async () => {
     const { host, shared, send, run } = await setup();
     shared.script.push(use("u1", "bash", { command: "echo hi" }), use("u2", "write_file", { path: "a.txt", content: "x" }), say("done"));

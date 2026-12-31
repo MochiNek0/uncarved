@@ -14,7 +14,8 @@ import { fetchPlugin, inSubdir, readPluginManifest } from "./fetch.ts";
 import { treeHash } from "./hash.ts";
 import { isPluginId } from "./manifest.ts";
 import { parseSource, type PluginSourceSpec, type SourceKind } from "./source.ts";
-import { forgetFaults, readPluginsConfig, writePluginsConfig } from "./state.ts";
+import { locked } from "./home-files.ts";
+import { forgetFaults, updatePluginsConfig } from "./state.ts";
 
 /** 用户层/项目层插件的目录名：id 里的 / 换成 __ */
 export const installDir = (root: string, id: string) => path.join(root, id.replaceAll("/", "__"));
@@ -263,9 +264,12 @@ export async function removePlugin(id: string, opts: { root: string }): Promise<
   const records = await readRecords(root);
   await removeDir(dir);
 
-  const keys = Object.keys(records).filter((k) => k === id || records[k]!.id === id || records[k]!.dir === path.basename(dir));
-  for (const key of keys) delete records[key];
-  if (keys.length > 0) await writeRecords(root, records);
+  const mine = (all: Record<string, InstallRecord>) => Object.keys(all).filter((k) => k === id || all[k]!.id === id || all[k]!.dir === path.basename(dir));
+  if (mine(records).length > 0) {
+    await changeRecords(root, (now) => {
+      for (const key of mine(now)) delete now[key];
+    });
+  }
   return dir;
 }
 
@@ -291,9 +295,16 @@ export async function readRecords(root: string): Promise<Record<string, InstallR
 }
 
 async function saveRecord(root: string, id: string, record: InstallRecord): Promise<void> {
-  const records = await readRecords(root);
-  records[id] = record;
-  await writeRecords(root, records);
+  await changeRecords(root, (records) => void (records[id] = record));
+}
+
+/** 读出安装记录、改、写回，加锁：同时装几个插件时记录不互相盖掉 */
+async function changeRecords(root: string, change: (records: Record<string, InstallRecord>) => void): Promise<void> {
+  await locked(`${recordsPath(root)}.lock`, async () => {
+    const records = await readRecords(root);
+    change(records);
+    await writeRecords(root, records);
+  });
 }
 
 async function writeRecords(root: string, records: Record<string, InstallRecord>): Promise<void> {
@@ -362,12 +373,8 @@ async function trustPlugin(trust: TrustStore, dir: string, log?: (text: string) 
 
 /** 安装、删除之后清掉这个 id 的停用记录和连续崩溃记录；返回它原来是不是被用户停用了 */
 export async function forgetPluginState(home: string, id: string): Promise<boolean> {
-  const config = await readPluginsConfig(home);
-  const wasDisabled = config.disabled.includes(id);
-  if (wasDisabled) {
-    config.disabled = config.disabled.filter((d) => d !== id);
-    await writePluginsConfig(home, config);
-  }
+  const before = await updatePluginsConfig(home, (c) => (c.disabled.includes(id) ? { ...c, disabled: c.disabled.filter((d) => d !== id) } : c));
+  const wasDisabled = before.disabled.includes(id);
   await forgetFaults(home, id);
   return wasDisabled;
 }

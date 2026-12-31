@@ -23,11 +23,11 @@ export default function (web) {
 |---|---|
 | `web.page` | a page from the sidebar, or with `where: "settings"` in the settings window |
 | `web.panel` | a tab in the right side bar |
-| `web.composer` | a button or control at the bottom of the input box (`align: "above"` for a row above it) |
+| `web.composer` | a button or control at the bottom of the input box (`align: "above"` for a row above the buttons, `"top"` for outside the box, over it) |
 | `web.status` | the status bar |
 | `web.overview` | a card on the start page |
 | `web.view` | another view of a session, next to "Conversation" |
-| `web.toolbar` | a button in the session's title bar |
+| `web.toolbar` | a button (`run`) or control (`render`) in the session's title bar |
 | `web.messageAction` | a button on messages |
 | `web.sidebar` | a section in the sidebar |
 | `web.block` | how a kind of card content is drawn |

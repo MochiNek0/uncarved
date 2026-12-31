@@ -235,6 +235,8 @@ export class Memory {
   /** 内容完全相同的一条，否则唯一包含 text 的一条；找不到是 -1，包含它的不止一条时报错 */
   #find(scope: MemoryScope, all: MemoryEntry[], text: string): number {
     const needle = normalize(text);
+    // 空的什么都包含：只有一条时会当成指的就是它
+    if (!needle) return -1;
     const i = all.findIndex((e) => e.text === needle);
     if (i >= 0) return i;
     const hits = all.flatMap((e, j) => (e.text.includes(needle) ? [j] : []));

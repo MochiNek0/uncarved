@@ -90,9 +90,10 @@ export function FileTree(props: { host: PanelHost; cwd: string; changed: number;
   const put = (path: string, d: Dir) => setDirs(produce((all) => void (all[path] = d)));
   /** git 忽略了的文件夹：里面的不用再问 git，都是灰的 */
   const ignoredDirs = new Set<string>();
+  const inIgnored = (path: string) => path.split("/").some((_, i, parts) => ignoredDirs.has(parts.slice(0, i + 1).join("/")));
   const load = async (path: string) => {
     try {
-      const r = await props.host.listDir(props.cwd, path, !ignoredDirs.has(path));
+      const r = await props.host.listDir(props.cwd, path, !inIgnored(path));
       for (const e of r.entries) if (e.dir && e.ignored) ignoredDirs.add(path ? `${path}/${e.name}` : e.name);
       put(path, { entries: r.entries, ...(r.more ? { more: true as const } : {}) });
     } catch (e) {
@@ -107,6 +108,8 @@ export function FileTree(props: { host: PanelHost; cwd: string; changed: number;
   };
   /** 重读根目录和展开着的文件夹（读到之前照旧显示，不闪"正在加载"）；收起着的扔掉，展开时再读 */
   const refresh = () => {
+    // .gitignore 可能改了：重新问
+    ignoredDirs.clear();
     const shown = ["", ...Object.keys(open).filter((p) => open[p])];
     setDirs(produce((d) => Object.keys(d).forEach((p) => shown.includes(p) || delete d[p])));
     for (const p of shown) void load(p);

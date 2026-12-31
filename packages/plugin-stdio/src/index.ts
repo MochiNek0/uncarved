@@ -251,6 +251,8 @@ class Connection {
   #nextId = 1;
   #pending = new Map<Id, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
   #dead: Error | undefined;
+  /** 插件不读 stdin，进程正在被结束：只结束一次，之后的不再写 */
+  #stalled = false;
   /** stdout 已经不可信（消息太大、不是 JSON-RPC），进程正在被结束：后面的都不看 */
   #corrupt = false;
 
@@ -368,9 +370,10 @@ class Connection {
   }
 
   #write(line: string): void {
-    if (this.#dead) return;
+    if (this.#dead || this.#stalled) return;
     // 之前写的还堆着没被读走：插件已经不读 stdin，结束它，进行中的调用随 exit 一起失败
     if (this.#backlog > this.#maxBytes) {
+      this.#stalled = true;
       terminate(this.#child);
       return;
     }

@@ -1121,10 +1121,9 @@ export interface Speech {
   text: string;
 }
 
-/** transcribe 的结果：说的话，以及底下是不是垫着音乐（是的话先分出了人声再找段落） */
+/** transcribe 的结果：说的话，一句一条 */
 export interface Heard {
   speech: Speech[];
-  music: boolean;
   /** 段落太多时没有转写的段数 */
   dropped?: number;
 }
@@ -1136,6 +1135,8 @@ export interface SpeechState {
   installed: boolean;
   /** 还要下载多少 MB */
   downloadMB: number;
+  /** 日、韩、粤语（只给 transcribe 用）：装了没有，要下载多少 MB。不分这些的识别程序没有它 */
+  languages?: { installed: boolean; downloadMB: number };
   /** 装在哪个文件夹 */
   dir: string;
   /** 正在下载：全部加起来下了百分之几 */
@@ -1154,15 +1155,17 @@ export interface Listening {
 /** speech@1：在本机把语音转成文字，不联网（install 除外）。谁在说、从哪录的它不管 */
 export interface SpeechService {
   state(): SpeechState;
-  /** 下载程序和模型，say 收到给人看的进度和全部加起来的百分比；已经装好时什么都不做。同时来的几次合成一次，跟着第一次的 signal 停 */
-  install(signal: AbortSignal, say: (line: string, percent?: number) => void): Promise<void>;
-  /** 转写一个 wav 文件，每句带时间；底下垫着音乐时先分出人声（电脑正在放的声音用它）。没装时 reject */
+  /** 下载程序和模型，say 收到给人看的进度和全部加起来的百分比；已经装好时什么都不做。同时来的几次合成一次，跟着第一次的 signal 停。languages：日、韩、粤语的也要 */
+  install(signal: AbortSignal, say: (line: string, percent?: number) => void, languages?: boolean): Promise<void>;
+  /** 转写一个 wav 文件，每句带时间，底下垫着音乐也行（电脑正在放的声音用它）。中英文；装了 languages 时也认日、韩、粤语。没装时 reject */
   transcribe(wav: string, signal: AbortSignal): Promise<Heard>;
   /**
-   * 开始听写对着麦克风说的话，rate 是采样率（Hz）。马上返回，趁用户说话加载模型；没装时抛错。
-   * onText：说着的时候隔一会儿收到一次到现在听到的全部的字，给说话的人看听对了没有；还会变，以 finish 的为准
+   * 开始听写对着麦克风说的话（中英文），rate 是采样率（Hz）。马上返回，趁用户说话加载模型；没装时抛错。
+   * onText：说着的时候隔一会儿收到一次到现在听到的全部的字，给说话的人看听对了没有；还会变，以 finish 的为准。
+   * pause、onSaid：一直开着麦克风、一句一句地听（通话）。说完停了 pause 秒算一句，给 onSaid，onText 从下一句重新开始；
+   * 这样听的可以一直开着，finish 只给出还没给过 onSaid 的
    */
-  listen(rate: number, onText?: (text: string) => void): Listening;
+  listen(rate: number, onText?: (text: string) => void, pause?: number, onSaid?: (text: string) => void): Listening;
 }
 ```
 
@@ -1396,8 +1399,12 @@ export interface VoiceState {
   downloadMB: number;
   /** 按住说话开着没有（配置 hold: false 关） */
   hold: boolean;
+  /** 通话时一开口就打断 jade（配置 interrupt: false 关）；界面那边没有回声消除、用系统的声音念时仍然要点一下 */
+  interrupt: boolean;
   /** 正在下载：下了百分之几 */
   installing?: number;
+  /** 自然的声音（中英文，另外下载）；没装时用系统的声音 */
+  natural: { installed: boolean; downloadMB: number; installing?: number };
 }
 
 export type VoiceEvent =
@@ -1405,13 +1412,25 @@ export type VoiceEvent =
   | { kind: "reply"; session: string; text: string }
   /** 用户又说了话：正在念的停下 */
   | { kind: "input"; session: string }
+  /** 通话里用户说完了一句（call 的编号）。由界面发出去，和打的字走一样的路 */
+  | { kind: "said"; id: string; text: string }
+  /** 在通话的会话：回复刚写好的一句（markdown），马上可以念。用户又说了话以后，正在写的那条回复余下的不给 */
+  | { kind: "say"; session: string; text: string }
+  /** 在通话的会话停下来等用户批准一个操作 */
+  | { kind: "waiting"; session: string }
   /** 下载识别程序的进度 */
-  | { kind: "install"; percent: number };
+  | { kind: "install"; percent: number }
+  /** 下载自然的声音的进度 */
+  | { kind: "install-natural"; percent: number };
 
 export interface Voice {
   state(): VoiceState;
   /** 下载识别程序，进度经 subscribe */
   install(): Promise<void>;
+  /** 下载自然的声音，进度经 subscribe。许可只准非商业用途，先告诉用户 */
+  installNatural(): Promise<void>;
+  /** 用自然的声音念一句中文或英文（最多 240 字）：24 kHz、单声道、16 位小端的 PCM，base64。没装、念不了时抛错 */
+  speak(text: string): Promise<string>;
   /** 开始录音了，rate 是采样率；返回这一次的编号。一边录一边用 hear 给声音，说完 finish，不要了 cancel */
   listen(rate: number): string;
   /** 接着的一段录音：单声道、16 位小端的 PCM，base64。返回到现在听到的字（还会变，以 finish 的为准），还没听出来时是空的 */
@@ -1421,7 +1440,13 @@ export interface Voice {
    * inserted 是 false：没听到话，那个会话已经关了，或者 session 是 null（还没开会话，由界面那边放）
    */
   finish(id: string, session: string | null): Promise<{ text: string; inserted: boolean }>;
+  /** 不要了；通话的挂断 */
   cancel(id: string): void;
+  /**
+   * 和 session 通话：开始一直听，用 hear 给声音（不说话时也要给），说完一句收到 said，直到 cancel；30 秒没有声音来也算挂断。
+   * 通话时这个会话的模型知道自己的话会念出来，回复一句一句地经 say 给出
+   */
+  call(rate: number, session: string): string;
   subscribe(fn: (e: VoiceEvent) => void): () => void;
 }
 ```

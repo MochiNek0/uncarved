@@ -1569,6 +1569,33 @@ header.title .back {
   align-items: center;
   gap: 6px;
 }
+/* 输入框外面的上方：模式（照 dsh 的新会话页）。里面都不显示时不占地方：空隙在各个控件上，不在这一行上 */
+.composer-top {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  /* 按钮里图标左边空 7：图标和输入框里的字对齐（边框 1 + 内边距 14） */
+  padding-left: 8px;
+}
+.composer-top .composer-action-slot {
+  min-width: 0;
+  margin-bottom: 4px;
+}
+.composer-top .menu-button {
+  border: none;
+  background: none;
+  color: var(--fg-dim);
+  height: 29px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+}
+.composer-top .menu-button:not([aria-disabled="true"]):hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.composer-top .menu-button[aria-disabled="true"] {
+  cursor: default;
+}
 /* 操作栏上面插件的一行：没画东西时不占地方 */
 .composer-row-slot:empty {
   display: none;
@@ -3635,9 +3662,10 @@ body.resizing .sidebar {
   transition: none;
 }
 /* 左边距和会话的标题栏一样（20px）：收起侧栏时吉祥物在两种标题栏里位置相同，换页不跳 */
+/* 高也一样：开了新会话换成会话的标题栏时，居中的输入框不挪 */
 header.title.bare {
   border-bottom: none;
-  min-height: 40px;
+  min-height: 44px;
 }
 /* 收起侧栏后的开关：吉祥物，指上去换成侧栏图标 */
 /* 宽度固定：换图标时后面的标题不挪 */
@@ -3691,6 +3719,24 @@ header.title.bare {
   color: var(--fg);
   font-weight: 500;
   border-bottom-color: var(--fg);
+}
+/* 标题栏上插件自己画的控件：里面的按钮和右边开关右栏的一样大 */
+.toolbar-slot {
+  display: inline-flex;
+  flex: none;
+}
+.toolbar-slot:empty {
+  display: none;
+}
+.toolbar-slot .icon-button {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+}
+.toolbar-slot .icon-button:hover {
+  background: var(--bg-hover);
 }
 .changes-toggle {
   width: 30px;
@@ -4454,15 +4500,14 @@ dl.meta dd {
     top: 7px;
     right: 6px;
   }
-  /* 左边一组图标（附件、模式、权限、朗读），右边模型和发送；下拉的箭头不画，留出空来 */
+  /* 左边一组图标（附件、权限），右边模型和发送；下拉的箭头不画，留出空来 */
   .input-actions {
     gap: 0;
   }
   /* 一样大：图标 15（同电脑上），能点的范围 30×36；发送、停止是 28 的圆 */
   .input-actions .icon-button,
   .input-actions .mode-menu .menu-button,
-  .input-actions .role-menu .menu-button,
-  .input-actions .composer-action-slot:not(.model-picker, .mode-menu, .role-menu, :has(.menu)) button {
+  .input-actions .composer-action-slot:not(.model-picker, .mode-menu, :has(.menu)) button {
     width: 30px;
     height: 36px;
     min-width: 30px;
@@ -4471,8 +4516,7 @@ dl.meta dd {
   }
   .input-actions .icon-button > svg,
   .input-actions .mode-menu .menu-button > svg,
-  .input-actions .role-menu .menu-button > svg,
-  .input-actions .composer-action-slot:not(.model-picker, .mode-menu, .role-menu, :has(.menu)) button > svg {
+  .input-actions .composer-action-slot:not(.model-picker, .mode-menu, :has(.menu)) button > svg {
     width: 15px;
     height: 15px;
   }
@@ -4490,16 +4534,9 @@ dl.meta dd {
     margin-left: -1px;
   }
   .input-actions > .icon-button:first-child,
-  .input-actions .role-menu,
   .input-actions .mode-menu {
     order: -2;
   }
-  .input-actions .voice-read {
-    order: -1;
-  }
-  .input-actions .role-menu .label,
-  .input-actions .role-menu .label ~ svg,
-  .input-actions .role-menu .label ~ .icon,
   .input-actions .mode-menu .label,
   .input-actions .mode-menu .label ~ svg,
   .input-actions .mode-menu .label ~ .icon,
@@ -4780,10 +4817,16 @@ dl.meta dd {
   text-align: center;
   padding: 0 16px;
 }
+/* 不占高度：出来、收起时居中的输入框不跟着挪。等了一会儿才说：平时一秒左右就起好了 */
 .stage-wait {
   display: flex;
   align-items: center;
   gap: 6px;
+  position: relative;
+  top: 20px;
+  height: 0;
+  margin: 0;
+  animation: deleting-in 0.12s 1.5s both;
 }
 .stage .composer {
   max-width: 780px;

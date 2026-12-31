@@ -368,6 +368,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   // 拖进窗口：图片当附件，别的文件插入 "@路径"
   if (props.files?.onDrop) {
     const off = props.files.onDrop((paths) => {
+      // 设置、插件的页盖着：看不见这个输入框，不往里塞
+      if (props.app.state.settings || props.app.state.page) return;
       void readPaths(paths.filter((p) => IMAGE.test(p)));
       const others = paths.filter((p) => !IMAGE.test(p));
       if (!others.length) return;
@@ -497,6 +499,9 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
           </button>
         </div>
       </Show>
+      <div class="composer-top">
+        <ComposerSlots app={props.app} align="top" />
+      </div>
       <div class={`input-box ${big() ? "big" : ""}`}>
         <Show when={growable()}>
           <button class="icon-button grow" title={big() ? m().shrink : m().grow} aria-label={big() ? m().shrink : m().grow} aria-pressed={big()} onClick={() => (setBig(!big()), area.focus())}>
@@ -592,8 +597,8 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   );
 }
 
-/** 插件注册在输入框操作栏左侧/右侧的按钮或自定义控件，操作栏上面的一行（composer 插槽） */
-function ComposerSlots(props: { app: App; align: "left" | "right" | "above" }) {
+/** 插件注册在输入框操作栏左侧/右侧的按钮或自定义控件，操作栏上面的一行，输入框外面的上方（composer 插槽） */
+function ComposerSlots(props: { app: App; align: "left" | "right" | "above" | "top" }) {
   return (
     <For each={slots.composer(props.align)}>
       {(act) => {

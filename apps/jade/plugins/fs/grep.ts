@@ -271,9 +271,9 @@ async function ripgrepOnce(rg: string, s: Search, sorted: boolean): Promise<Foun
         break;
       }
     }
-    if (!stopped && s.mode === "content") handle(buf);
     const [code, err] = await Promise.all([proc.exited, stderr]);
     s.signal.throwIfAborted();
+    // 每条记录都以换行结尾：剩下的半行是 ripgrep 中途退出留下的，不要
     // 1：没有命中；2：出错，但部分文件出错（例如没有权限）时其余结果仍然有效
     if (!stopped && code === 2 && /regex parse error|error parsing regex|look-?around|backreference/i.test(err)) return undefined;
     // 和 JS 搜索一样按路径排

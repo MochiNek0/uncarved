@@ -1022,3 +1022,58 @@ test("大的请求体遇到 307、308 时重发到新地址；换了网站就不
   expect(await run()).toMatchObject({ status: 302, retryable: false });
   expect(seen.length).toBe(1);
 });
+
+/** 按给定的分块原样发回字节 */
+const rawFetch = (parts: Uint8Array[]) =>
+  (async () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          for (const p of parts) ctrl.enqueue(p);
+          ctrl.close();
+        },
+      }),
+      { status: 200 },
+    )) as unknown as typeof fetch;
+const hello: Message[] = [{ role: "user", content: [{ kind: "text", text: "hi", origin: { by: "user" }, trust: "trusted" }] }];
+
+const ask = (fetchFn: typeof fetch) =>
+  openaiCompatProvider({ baseURL: "https://example.test/v1", model: "m", fetch: fetchFn }).complete({ system: [], messages: hello, tools: [] }, { signal: new AbortController().signal });
+
+test("SSE 的三种换行，切在任何位置都一样", async () => {
+  for (const nl of ["\n", "\r\n", "\r"]) {
+    const bytes = new TextEncoder().encode([chunk({ content: "你" }), chunk({ content: "好" }, "stop"), "[DONE]"].map((c) => `data: ${c}${nl}${nl}`).join(""));
+    for (const size of [1, 2, 3, 7, bytes.length]) {
+      const parts: Uint8Array[] = [];
+      for (let i = 0; i < bytes.length; i += size) parts.push(bytes.slice(i, i + size));
+      expect((await ask(rawFetch(parts))).content).toMatchObject([{ kind: "text", text: "你好" }]);
+    }
+  }
+});
+
+test("很长的一行分成很多小块到达：用时不随长度平方增长", async () => {
+  const bytes = new TextEncoder().encode(`data: ${chunk({ content: "x".repeat(8 * 1024 * 1024) }, "stop")}\n\ndata: [DONE]\n\n`);
+  const parts: Uint8Array[] = [];
+  for (let i = 0; i < bytes.length; i += 4096) parts.push(bytes.subarray(i, i + 4096));
+  const t = performance.now();
+  await ask(rawFetch(parts));
+  expect(performance.now() - t).toBeLessThan(2000);
+});
+
+test("error 是一段文字：照原文报错，按内容判断能不能重试", async () => {
+  const fail = async (error: string) => ask(fakeServer([[JSON.stringify({ error })]]).fetchFn).catch((e) => e as ProviderError);
+  expect(await fail("invalid_api_key")).toMatchObject({ message: expect.stringContaining("stream error: invalid_api_key"), retryable: false });
+  expect(await fail("rate_limit_exceeded")).toMatchObject({ message: expect.stringContaining("rate_limit_exceeded"), retryable: true });
+});
+
+test("工具调用的 index 是负数：当作没给，不丢掉调用", async () => {
+  const r = await ask(
+    fakeServer([
+      [
+        chunk({ tool_calls: [{ index: -1, id: "a", function: { name: "f", arguments: '{"x"' } }] }),
+        chunk({ tool_calls: [{ index: -1, function: { arguments: ":1}" } }] }, "tool_calls"),
+      ],
+    ]).fetchFn,
+  );
+  expect(r.content).toMatchObject([{ kind: "tool_use", id: "a", name: "f", input: { x: 1 } }]);
+});

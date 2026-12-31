@@ -9,6 +9,8 @@ export function backCloses(o: { open: () => boolean; close: () => void }): { cha
   const sync = () => {
     if (leaving || o.open() === marked()) return;
     if (o.open()) history.pushState({ layer: true }, "");
+    // 下面没有别的了（恢复的标签页只带着这一条）：退不动，也等不到 popstate
+    else if (history.length <= 1) history.replaceState(null, "");
     else {
       leaving = true;
       history.back();
@@ -21,7 +23,11 @@ export function backCloses(o: { open: () => boolean; close: () => void }): { cha
     changed();
   };
   // 一次点击里先关一个再开一个：等都改完再看
-  const changed = () => setTimeout(sync, 0);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const changed = () => {
+    clearTimeout(timer);
+    timer = setTimeout(sync, 0);
+  };
   window.addEventListener("popstate", onPop);
-  return { changed, dispose: () => window.removeEventListener("popstate", onPop) };
+  return { changed, dispose: () => (clearTimeout(timer), window.removeEventListener("popstate", onPop)) };
 }

@@ -577,14 +577,25 @@ export class JadeBrowser extends CdpTab {
       await this.attach(t).catch(() => undefined);
       if (this.session) return;
     }
-    this.starting ??= this.start().finally(() => (this.starting = undefined));
-    await Promise.race([
-      this.starting,
-      new Promise<never>((_, reject) => {
-        if (signal.aborted) reject(signal.reason);
-        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-      }),
-    ]);
+    const before = this.proc;
+    this.starting ??= this.start()
+      .catch((e: unknown) => {
+        // 这次起的没连上，不留着：没有窗口的浏览器用户看不到，也关不掉
+        if (this.proc !== before) this.close();
+        throw e;
+      })
+      .finally(() => (this.starting = undefined));
+    let stop!: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      stop = () => reject(signal.reason);
+      if (signal.aborted) stop();
+      signal.addEventListener("abort", stop, { once: true });
+    });
+    try {
+      await Promise.race([this.starting, aborted]);
+    } finally {
+      signal.removeEventListener("abort", stop);
+    }
   }
 
   private async start(): Promise<void> {
@@ -617,10 +628,19 @@ export class JadeBrowser extends CdpTab {
       );
       const proc = this.proc;
       // 退得晚的旧进程不能把新起的那个抹掉
-      proc.on("exit", () => {
+      const gone = () => {
         if (this.proc === proc) this.proc = undefined;
+      };
+      proc.on("exit", gone);
+      // 起不来（程序没了、不能执行）时只有 error：没人接会让 jade 退掉
+      let failed: Error | undefined;
+      proc.on("error", (e) => {
+        failed = e;
+        gone();
       });
-      url = await this.waitPort();
+      url = await this.waitPort().catch((e: unknown) => {
+        throw failed ? new Error(`could not start jade's browser: ${failed.message}`) : e;
+      });
     }
     const cdp = await connect(url);
     this.cdp = cdp;

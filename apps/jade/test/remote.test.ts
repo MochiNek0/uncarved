@@ -325,6 +325,16 @@ process.stdin.on("data", (d) => {
     }
   });
 
+  test("what the process wrote to stderr just before it exited is in the reason", async () => {
+    const w = await world();
+    const dir = await w.plugin("user", { id: "js/dies", entry: undefined, runtime: { command: process.execPath, args: ["main.mjs"] } }, "");
+    await writeFile(path.join(dir, "main.mjs"), `process.stderr.write("x".repeat(200000) + "\\nmissing module foo"); process.exitCode = 3;`);
+    const host = await w.start();
+    expect(info(host, "js/dies").state).toBe("failed");
+    expect(info(host, "js/dies").reason).toContain("missing module foo");
+    await host.close();
+  });
+
   test("a command that cannot start fails activation with the reason", async () => {
     const { w } = await setup({ command: "jade-no-such-command-xyz" });
     const host = await w.start();

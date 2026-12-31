@@ -16,6 +16,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { copyFile, mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { writeWhole } from "./checkpoint.ts";
 
 export interface Snapshot {
   /** 这一轮第一次 bash 调用的 toolUseId：/undo 按它找到是哪一轮。用户自己执行的命令（label）是生成的 id */
@@ -84,11 +85,16 @@ function serial<T>(key: string, fn: () => Promise<T>): Promise<T> {
 
 /** 同一个目录共用一个实例：影子仓库只准备一次 */
 const instances = new Map<string, Snapshots>();
+/** 只留最近用的这么多个：长开着的 jade 会经过很多会话。正在用的实例由调用方拿着，去掉只是下次重新准备 */
+const MAX_INSTANCES = 32;
 /** dir：会话的快照目录；cwd：会话的工作目录；shadows：放共用影子仓库的目录 */
 export function snapshotsAt(dir: string, cwd: string, shadows: string): Snapshots {
   const key = `${dir}|${cwd}`;
   let s = instances.get(key);
-  if (!s) instances.set(key, (s = new Snapshots(dir, cwd, shadows)));
+  if (s) instances.delete(key);
+  else s = new Snapshots(dir, cwd, shadows);
+  instances.set(key, s);
+  if (instances.size > MAX_INSTANCES) instances.delete(instances.keys().next().value!);
   return s;
 }
 
@@ -394,7 +400,7 @@ export class Snapshots {
 
   async #write(all: Snapshot[]): Promise<void> {
     await mkdir(this.#dir, { recursive: true });
-    await writeFile(path.join(this.#dir, FILE), JSON.stringify(all));
+    await writeWhole(path.join(this.#dir, FILE), JSON.stringify(all));
   }
 }
 

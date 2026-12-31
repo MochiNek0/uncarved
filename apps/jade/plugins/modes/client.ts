@@ -10,7 +10,6 @@ const EN = {
   permissionMode: "Permission mode",
   permissionModeHint: "What jade may do without asking. The same choice is under the message box.",
   noModes: "This jade has no permission modes.",
-  mode: "mode",
   loading: "Loading",
   retry: "Retry",
   /** 内置模式的说明，按英文原文查；查不到（别的插件的模式）照原样显示 */
@@ -22,7 +21,6 @@ const ZH: typeof EN = {
   permissionMode: "权限",
   permissionModeHint: "jade 不用问就能做哪些事。输入框下面也能选。",
   noModes: "这个 jade 没有权限设置。",
-  mode: "模式",
   loading: "加载中",
   retry: "重试",
   about: {
@@ -180,11 +178,32 @@ function renderPermissionsPage(root: HTMLElement, ctx: WebContext): () => void {
 
 /** 每个工作区上回取到的：重新画按钮时（换页、新会话）先用上，不先没有再冒出来 */
 const known = new Map<string, ModesState>();
+/** 上回显示的，存在浏览器里：工作区的 jade 还在起时先用它，按钮不过一会儿才冒出来。起好以后以取到的为准 */
+const LAST_KEY = "jade.modes.last";
+/** 别的工作区的：只借它的列表，不写模式名 */
+function lastState(cwd: string): ModesState | undefined {
+  try {
+    const v = JSON.parse(localStorage.getItem(LAST_KEY) ?? "null") as (ModesState & { cwd?: string }) | null;
+    return Array.isArray(v?.modes) && v.modes.every((x) => typeof x?.name === "string" && typeof x.description === "string") ? { modes: v.modes, current: v.cwd === cwd ? v.current : undefined } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+function remember(cwd: string, s: ModesState): void {
+  known.set(cwd, s);
+  try {
+    localStorage.setItem(LAST_KEY, JSON.stringify({ ...s, cwd }));
+  } catch {
+    // 存不了：下回等 jade 起好再显示
+  }
+}
 
 /** 输入框下面的权限模式菜单：整个进程（工作区）一个；没有模式时不显示 */
 function renderModeMenu(root: HTMLElement, ctx: WebContext): () => void {
   root.classList.add("mode-menu");
-  let data = known.get(ctx.cwd ?? "");
+  let data = known.get(ctx.cwd ?? "") ?? lastState(ctx.cwd ?? "");
+  /** data 是这个工作区的 jade 说的，不是上回记着的 */
+  let sure = known.has(ctx.cwd ?? "");
   let disposed = false;
   let seq = 0;
   let close: (() => void) | undefined;
@@ -222,7 +241,7 @@ function renderModeMenu(root: HTMLElement, ctx: WebContext): () => void {
     const m = msg(ctx.locale);
     root.style.display = data?.modes.length ? "" : "none";
     button.title = m.permissionMode;
-    button.replaceChildren(ctx.icon("mode"), " ", h("span", { className: "label", text: data?.current ?? m.mode }), " ", ctx.icon("menu", { size: 13 }));
+    button.replaceChildren(ctx.icon("mode"), " ", h("span", { className: "label", text: data?.current ?? m.permissionMode }), " ", ctx.icon("menu", { size: 13 }));
   };
 
   const load = () => {
@@ -233,7 +252,8 @@ function renderModeMenu(root: HTMLElement, ctx: WebContext): () => void {
       .then((s) => {
         if (disposed || mine !== seq) return;
         data = s;
-        known.set(cwd, s);
+        sure = true;
+        remember(cwd, s);
         draw();
       })
       .catch(() => {
@@ -245,12 +265,13 @@ function renderModeMenu(root: HTMLElement, ctx: WebContext): () => void {
   };
 
   const setMode = (current: string) => {
-    if (data) known.set(ctx.cwd ?? "", (data = { ...data, current }));
+    if (data) remember(ctx.cwd ?? "", (data = { ...data, current }));
+    sure = true;
     draw();
   };
 
   const pick = async (name: string) => {
-    if (data?.current === name) return;
+    if (sure && data?.current === name) return;
     const mine = ++seq;
     try {
       await ctx.call("modes@1", "set", [name]);
@@ -268,6 +289,7 @@ function renderModeMenu(root: HTMLElement, ctx: WebContext): () => void {
       ({ cwd } = ctx);
       // 先用它上回的；没取到过的不写模式名，不把上一个工作区的当成它的
       data = known.get(cwd ?? "") ?? (data && { ...data, current: undefined });
+      sure = known.has(cwd ?? "");
       draw();
     }
     load();

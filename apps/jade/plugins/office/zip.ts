@@ -29,7 +29,8 @@ export class Zip {
     // 目录的位置写在末尾，后面可能有最长 65535 字节的注释
     let end = -1;
     for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--) {
-      if (buf.readUInt32LE(i) === 0x06054b50) {
+      // 注释里也可能有这个签名：后面放不下它说的注释长度的不是
+      if (buf.readUInt32LE(i) === 0x06054b50 && i + 22 + buf.readUInt16LE(i + 20) <= buf.length) {
         end = i;
         break;
       }

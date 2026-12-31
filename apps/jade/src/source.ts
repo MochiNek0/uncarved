@@ -22,6 +22,7 @@ export async function parseSource(text: string, cwd: string): Promise<PluginSour
     const inner = spec.slice(4);
     // npm: 里也可以写本地路径（npm install ./dir、file:./dir）；相对路径要按 jade 的工作目录解析，而不是下载目录
     const location = /^(\.|\/|[a-zA-Z]:[\\/]|file:)/.test(inner) ? path.resolve(cwd, expandHome(inner.replace(/^file:/, ""))) : inner;
+    assertNpmSpec(location);
     return { kind: "npm", location, spec };
   }
 
@@ -58,7 +59,13 @@ export async function parseSource(text: string, cwd: string): Promise<PluginSour
   }
 
   if (/^(\.|\/|[a-zA-Z]:[\\/])/.test(spec)) throw new Error(`${spec}: no such directory`);
+  assertNpmSpec(spec);
   return npm();
+}
+
+/** 以 - 开头的会被包管理器当成选项（例如 --ignore-scripts=false、--registry=…） */
+export function assertNpmSpec(spec: string): void {
+  if (/^\s*-/.test(spec)) throw new Error(`invalid npm package ${JSON.stringify(spec)}`);
 }
 
 /** "url#ref" 拆成两部分；# 在开头（如 #foo）不算 */

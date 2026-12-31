@@ -143,9 +143,14 @@ interface TurnFile {
   counted?: Changed;
 }
 
-/** 文件现在的内容；不存在时 null */
-async function contentOf(file: string): Promise<string | null> {
+/** 比这大的文件不存内容（撤销不了）：每次修改都要整个读进内存、写进快照 */
+const MAX_CONTENT_BYTES = 32 * 1024 * 1024;
+
+/** 文件现在的内容；不存在时 null；不是普通文件（FIFO 一读就卡住）或太大时 undefined */
+async function contentOf(file: string): Promise<string | null | undefined> {
   try {
+    const info = await stat(file);
+    if (!info.isFile() || info.size > MAX_CONTENT_BYTES) return undefined;
     return await readFile(file, "utf8");
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -437,9 +442,9 @@ export default definePlugin({
         // 工作区快照覆盖到的文件按快照恢复（那是命令动它之前的内容）：拍快照之后文件工具对它的修改不再单独恢复
         const inTree = new Set(tree.map((c) => same(c.path)));
         const fileCps = cps.filter((cp) => !(snap && cp.at > snap.at && inTree.has(same(cp.path))));
-        /** 文件 → 这一轮最早的快照（恢复成它的 before）；cps 是最新的在前 */
+        /** 文件（same）→ 这一轮最早的快照（恢复成它的 before）；cps 是最新的在前 */
         const files = new Map<string, Checkpoint>();
-        for (const cp of fileCps) files.set(cp.path, cp);
+        for (const cp of fileCps) files.set(same(cp.path), cp);
         /** 要恢复的全部文件：路径 → 恢复之后还在不在。先按工作区快照，再按文件快照（它更早，说了算） */
         const plan = new Map<string, { path: string; gone: boolean }>();
         for (const c of tree) plan.set(same(c.path), { path: c.path, gone: c.added });
@@ -449,7 +454,7 @@ export default definePlugin({
         const show = (p: string) => shown.get(p) ?? display(cwd, p);
         // 只有最新一次写入之后的内容能和文件现在的样子比较
         const latest = new Map<string, Checkpoint>();
-        for (const cp of fileCps) if (!latest.has(cp.path)) latest.set(cp.path, cp);
+        for (const cp of fileCps) if (!latest.has(same(cp.path))) latest.set(same(cp.path), cp);
         const changed: string[] = [];
         // 工作区快照覆盖到的文件按快照判断：这一轮结束之后又变了的才算"别人改过"
         for (const cp of latest.values()) if (!inTree.has(same(cp.path)) && !(await checkpoints.unchangedSince(cp))) changed.push(show(cp.path));
@@ -554,7 +559,8 @@ export default definePlugin({
         const p = (call.input as Record<string, unknown> | null)?.[meta.writes];
         if (typeof p !== "string") return;
         const full = path.resolve(ctx.cwd, p);
-        before.set(call.toolUseId, { tool: call.name, path: full, before: await contentOf(full) });
+        const content = await contentOf(full);
+        if (content !== undefined) before.set(call.toolUseId, { tool: call.name, path: full, before: content });
       },
     });
     ctx.kernel.hook({
@@ -568,7 +574,7 @@ export default definePlugin({
         if (out.isError) return;
         const after = await contentOf(snap.path);
         // 内容没变（例如同样的内容重复写入）不算修改
-        if (after === snap.before) return;
+        if (after === undefined || after === snap.before) return;
         const { root, via } = link();
         await checkpoints.save(root, { toolUseId: out.call.toolUseId, ...snap, afterHash: sha256(after ?? ""), after, ...(via ? { via } : {}) });
       },

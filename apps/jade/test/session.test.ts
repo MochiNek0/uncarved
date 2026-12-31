@@ -684,7 +684,7 @@ describe("sessions started side by side", () => {
     await writeFile(lock, String(gone.pid));
     const again = await host.sessions.open({ resume: id });
     await expectMyLock(lock);
-    // 恢复当前会话：新旧两个会话同时持有，旧的离开时锁还在
+    // 恢复当前会话：离开再打开，锁还在
     await host.sessions.open({ resume: again.id });
     await expectMyLock(lock);
     await host.close();
@@ -1262,6 +1262,39 @@ describe("child sessions (ctx.session.spawn)", () => {
     await run(host);
     expect(shown.sort()).toEqual(["[one] Allow it?", "[two] Allow it?"]);
     expect(most).toBe(1);
+    await host.close();
+  });
+
+  test("a sub-agent's dialog waiting behind another's stops as soon as its signal aborts", async () => {
+    const { host } = await start();
+    const shown: string[] = [];
+    let answer!: (v: string) => void;
+    k.__select = (r) => {
+      shown.push(r.title);
+      return new Promise((x) => (answer = x));
+    };
+    k.__run = async (ctx, t) => {
+      const kids = await Promise.all(["one", "two"].map((label) => ctx.session.spawn({ parent: t.parent, label })));
+      const ask = (c: Ctx, signal?: AbortSignal) => (c.service("ui@1")! as unknown as { select(r: object, s?: AbortSignal): Promise<string | undefined> }).select({ title: "Allow it?", options: [] }, signal);
+      const first = ask(k.__kids![0]!);
+      const stop = new AbortController();
+      const second = ask(k.__kids![1]!, stop.signal);
+      await new Promise((r) => setTimeout(r, 20));
+      stop.abort();
+      expect(await Promise.race([second, new Promise((r) => setTimeout(() => r("stuck"), 500))])).toBeUndefined();
+      // 前面那个还没答完：后面的照样排着，不会一起弹出来
+      const third = ask(k.__kids![1]!);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(shown.length).toBe(1);
+      answer("yes");
+      expect(await first).toBe("yes");
+      while (shown.length < 2) await new Promise((r) => setTimeout(r, 5));
+      answer("no");
+      expect(await third).toBe("no");
+      for (const kid of kids) await kid.close();
+    };
+    const s = await run(host);
+    expect(results(s.state).t1).toEqual([false, "ran"]);
     await host.close();
   });
 

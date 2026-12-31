@@ -478,10 +478,13 @@ async function launch(executable: string, env: NodeJS.ProcessEnv | undefined, co
 function killTree(shell: string, env: NodeJS.ProcessEnv | undefined, proc: Tagged) {
   try {
     if (process.platform !== "win32") return process.kill(-proc.pid, "SIGKILL");
+    // 整条变量都要相同（-z 按 NUL 分行）：…-1 不能把 …-10 也算进去。
+    // 只起一次 grep，其余用 shell 自己的 read：msys 起一个进程要几十毫秒，每个进程各起几个的话事件循环要停住好几秒
     const script =
-      `for d in /proc/[0-9]*; do ` +
-      `if grep -qa "${TAG}=${proc.tag}" "$d/environ" 2>/dev/null || [ "$(cat "$d/winpid" 2>/dev/null)" = "${proc.pid}" ]; then ` +
-      `kill -9 -- "-$(cat "$d/pgid")" "\${d#/proc/}" 2>/dev/null; fi; done`;
+      `tagged=" $(grep -lazs "^${TAG}=${proc.tag}$" /proc/[0-9]*/environ | tr '\\n' ' ')"; ` +
+      `for d in /proc/[0-9]*; do w=; g=; { read -r w < "$d/winpid"; read -r g < "$d/pgid"; } 2>/dev/null; ` +
+      `case "$tagged" in *" $d/environ "*) ;; *) [ "$w" = "${proc.pid}" ] || continue ;; esac; ` +
+      `kill -9 -- "-$g" "\${d#/proc/}" 2>/dev/null; done`;
     // 先按 Windows 的进程树杀：cmd、node 这类不是 msys 的进程启动的子进程只有这里找得到，先杀掉它们的父进程就找不到了
     runSync(["taskkill", "/T", "/F", "/PID", String(proc.pid)]);
     try {

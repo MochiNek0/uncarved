@@ -26,6 +26,8 @@ const EXIT_GRACE_MS = 2000;
 const KILL_GRACE_MS = 500;
 /** Python SDK（单文件 jade_plugin.py）所在目录，加进插件进程的 PYTHONPATH */
 const PYTHON_SDK = fileURLToPath(new URL("../sdk/python", import.meta.url));
+/** 插件进程退出后最多再等这么久收完它的输出（它起的别的进程可能还开着管道，不能一直等） */
+const DRAIN_MS = 250;
 /** 插件进程退出时附在原因后面的 stderr 行数 */
 const STDERR_TAIL = 5;
 
@@ -119,15 +121,18 @@ export async function startRemote(source: PluginSource, owner: Owner, opts: Remo
   child.stdin.on("error", () => {}); // 进程已退出时写入失败，由 exit 处理
   let errBuf = "";
   child.stderr.setEncoding("utf8");
+  const errLine = (line: string) => {
+    if (!line.trim()) return;
+    stderr.push(line);
+    if (stderr.length > STDERR_TAIL) stderr.shift();
+    opts.report(`plugin ${id}: ${line}`);
+  };
   child.stderr.on("data", (d: string) => {
     errBuf += d;
     for (let i = errBuf.indexOf("\n"); i !== -1; i = errBuf.indexOf("\n")) {
       const line = errBuf.slice(0, i).replace(/\r$/, "");
       errBuf = errBuf.slice(i + 1);
-      if (!line.trim()) continue;
-      stderr.push(line);
-      if (stderr.length > STDERR_TAIL) stderr.shift();
-      opts.report(`plugin ${id}: ${line}`);
+      errLine(line);
     }
   });
   const exited = new Promise<void>((resolve) => {
@@ -136,10 +141,19 @@ export async function startRemote(source: PluginSource, owner: Owner, opts: Remo
       resolve();
     });
     child.on("exit", (code, signal) => {
-      const reason = `its process exited (${signal ?? `code ${code}`})`;
-      rpc.close(new Error(stderr.length > 0 ? `${reason}; stderr: ${stderr.join(" | ")}` : reason));
-      if (!closing) opts.exited(reason);
-      resolve();
+      // exit 可能早于最后的输出：等管道关了（close）再说原因，不然 stderr 里真正的错误就丢了
+      const finish = () => {
+        clearTimeout(timer);
+        child.off("close", finish);
+        errLine(errBuf);
+        errBuf = "";
+        const reason = `its process exited (${signal ?? `code ${code}`})`;
+        rpc.close(new Error(stderr.length > 0 ? `${reason}; stderr: ${stderr.join(" | ")}` : reason));
+        if (!closing) opts.exited(reason);
+        resolve();
+      };
+      const timer = setTimeout(finish, DRAIN_MS);
+      child.once("close", finish);
     });
   });
 
@@ -193,8 +207,9 @@ export async function startRemote(source: PluginSource, owner: Owner, opts: Remo
         // 按调用方创建实例：插件那边收到 caller/open 时用工厂创建，caller/close 时撤销这个调用方的注册
         const perCaller = (caller: Caller) => {
           const c = `c${next++}`;
-          rpc.notify("caller/open", { service, caller: { id: c, plugin: caller.plugin, layer: caller.layer, ...(caller.session !== undefined ? { session: caller.session } : {}) } });
+          // 先登记：调用方已经关了时在这里抛出，插件那边不会留下没人关的实例
           caller.onDispose(() => rpc.notify("caller/close", { caller: c }));
+          rpc.notify("caller/open", { service, caller: { id: c, plugin: caller.plugin, layer: caller.layer, ...(caller.session !== undefined ? { session: caller.session } : {}) } });
           return build(c);
         };
         (ctx as ProcessContext).provide(service, p.perCaller === true ? perCaller : build());
@@ -266,7 +281,7 @@ export async function startRemote(source: PluginSource, owner: Owner, opts: Remo
         } else if (target === "$session") {
           const session = (ctx as SessionContext).session;
           if (!session) throw new Error("$session is only available in a session scope");
-          if (p.method === "send") result = await session.send(a[0] as Parameters<typeof session.send>[0]);
+          if (p.method === "send") result = await session.send(a[0] as Parameters<typeof session.send>[0], (a[1] ?? undefined) as Parameters<typeof session.send>[1]);
           else if (p.method === "afterTurn") session.afterTurn(a[0] as () => void);
           else if (p.method === "abort") session.abort(a[0] === undefined || a[0] === null ? undefined : String(a[0]));
           else if (p.method === "state") result = session.state();

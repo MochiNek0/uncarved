@@ -298,7 +298,7 @@ export async function hashDir(root: string): Promise<{ hash: string; files: stri
   files.sort();
   const h = createHash("sha256");
   // 并发读取、按顺序计入：串行读几千个文件（带依赖的插件目录）要一秒以上
-  const reads: Promise<Buffer>[] = [];
+  const reads: (Promise<Buffer> | undefined)[] = [];
   const start = (i: number) => {
     if (i < files.length) reads[i] = readFile(path.join(root, files[i]!));
   };
@@ -306,6 +306,7 @@ export async function hashDir(root: string): Promise<{ hash: string; files: stri
   try {
     for (const [i, rel] of files.entries()) {
       const content = await reads[i]!;
+      reads[i] = undefined; // 计入过的不再留着：整个目录（含依赖）会同时占着内存
       start(i + HASH_CONCURRENCY);
       h.update(`${rel}\0${content.length}\0`).update(content);
     }

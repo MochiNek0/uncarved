@@ -54,6 +54,7 @@ import {
   type UI,
 } from "./api.ts";
 import { ambient, DISPOSE_TIMEOUT_MS, invoke, runEffect, Scope, type Owner } from "./membrane.ts";
+import { endable, type EndableProvider } from "./reply.ts";
 import { scopedSecrets } from "./secrets.ts";
 
 /** 核心自己交给内核的插件：兜底关卡 */
@@ -73,6 +74,8 @@ export interface SessionHost {
   config(source: PluginSource): Readonly<Record<string, unknown>>;
   /** 当前激活的插件，按激活顺序 */
   active(): { source: PluginSource; module: PluginModule; owner: Owner; mark?: (p: Plugin) => Plugin }[];
+  /** 宿主开始关闭了：不再打开会话 */
+  closing?(): boolean;
   /** 在加入会话前激活延迟到会话阶段的插件 */
   prepareSession?(): Promise<void>;
   /** 以 owner 的身份取服务；核心自己取时 owner 是核心 */
@@ -205,6 +208,8 @@ class LiveSession implements Session {
   /** 重挂时旧实例已经 detach、新实例没建成：下次重挂不再 detach，离开时也不用 */
   #loose = false;
   #provider!: Provider;
+  /** 交给 Runtime 的：能提前结束正在写的回复。只属于本会话，子会话用的是原来的 provider */
+  #endable: EndableProvider | undefined;
   #plugins!: () => Plugin[];
 
   readonly #store: HostStore;
@@ -239,6 +244,21 @@ class LiveSession implements Session {
 
   get provider(): Provider {
     return this.#provider;
+  }
+
+  /** 给 Runtime 用的 provider，见 reply.ts */
+  wrap(provider: Provider): Provider {
+    return (this.#endable = endable(provider, () => {
+      for (const m of this.rt.state.messages.toReversed()) {
+        const by = m.content.find((b) => b.origin.by === "model")?.origin;
+        if (by?.by === "model") return by;
+      }
+      return this.child?.model ? { model: this.child.model } : undefined;
+    }));
+  }
+
+  endReply(): boolean {
+    return this.#endable?.end() ?? false;
   }
 
   get left(): boolean {
@@ -410,7 +430,7 @@ class LiveSession implements Session {
     this.#unsubscribe = undefined;
     // 关围栏之前已经开始的写入（例如同一批里别的工具刚好完成）先写完，接手的才开始写：同一时间只有一个写入者（宪法 4.3）
     await Promise.allSettled(old.writing);
-    this.#use(await Runtime.resume({ store: this.runtimeStore(), provider: this.#provider, plugins: this.#plugins(), sessionId: this.id }));
+    this.#use(await Runtime.resume({ store: this.runtimeStore(), provider: this.wrap(this.#provider), plugins: this.#plugins(), sessionId: this.id }));
     this.#loose = false;
   }
 
@@ -480,7 +500,7 @@ class LiveSession implements Session {
         await this.rt.detach();
         this.#loose = true;
       }
-      const rt = await Runtime.resume({ store: this.runtimeStore(), provider: this.#provider, plugins: this.#plugins(), sessionId: this.id });
+      const rt = await Runtime.resume({ store: this.runtimeStore(), provider: this.wrap(this.#provider), plugins: this.#plugins(), sessionId: this.id });
       this.#loose = false;
       this.#use(rt);
     } catch (e) {
@@ -492,7 +512,7 @@ class LiveSession implements Session {
   /** 结束会话（session.ended），子会话用完时。重挂到一半（旧实例已经 detach）时先恢复一个实例来写 */
   async close(): Promise<void> {
     if (this.#loose) {
-      this.#use(await Runtime.resume({ store: this.runtimeStore(), provider: this.#provider, plugins: this.#plugins(), sessionId: this.id }));
+      this.#use(await Runtime.resume({ store: this.runtimeStore(), provider: this.wrap(this.#provider), plugins: this.#plugins(), sessionId: this.id }));
       this.#loose = false;
     }
     if (this.rt.phase !== "ended") await this.rt.close();
@@ -593,7 +613,7 @@ export class Sessions implements SessionManager {
   #waiting: (() => void)[] = [];
   /** 子会话的对话框排成一队，一次一个（7.4） */
   #dialogs: Promise<unknown> = Promise.resolve();
-  /** 这个进程持有的会话锁（state/locks/<id>）和持有它的会话数：恢复当前会话时新旧两个同时持有 */
+  /** 这个进程持有的会话锁（state/locks/<id>）和持有它的会话数 */
   #locks = new Map<string, number>();
 
   constructor(host: SessionHost) {
@@ -615,9 +635,14 @@ export class Sessions implements SessionManager {
     return run;
   }
 
-  /** 当前会话离开（detach，仍可恢复）；start 开的会话一并离开 */
-  async close(): Promise<void> {
-    await this.#switching;
+  /** 当前会话离开（detach，仍可恢复）；start 开的会话一并离开。和 open、start 排同一个队：离开到一半时不会又开出一个来 */
+  close(): Promise<void> {
+    const run = this.#switching.then(() => this.#close());
+    this.#switching = run.catch(() => {});
+    return run;
+  }
+
+  async #close(): Promise<void> {
     if (this.#pruning) {
       const timer = setTimeout(() => this.#quitPruning(), BEFORE_DELETE_CLOSING_MS);
       await this.#pruning;
@@ -637,9 +662,9 @@ export class Sessions implements SessionManager {
   }
 
   async #start(opts: OpenOptions): Promise<StartedSession> {
-    await this.#closed(opts.resume);
+    await this.#ready(opts.resume);
     // 同一个会话的日志不能同时挂两个 Runtime
-    if (opts.resume !== undefined && (opts.resume === this.#current?.id || this.#isStarted(opts.resume))) {
+    if (opts.resume !== undefined && (this.#isCurrent(opts.resume) || this.#isStarted(opts.resume))) {
       throw new Error(`session ${opts.resume} is already open`);
     }
     const s = await this.#build(opts);
@@ -759,19 +784,32 @@ export class Sessions implements SessionManager {
     };
   }
 
+  /** 日志文件名不分大小写，比较 ID 也不分 */
   #isStarted(id: string): boolean {
-    return [...this.#started.keys()].some((s) => s.id === id);
+    return [...this.#started.keys()].some((s) => s.id.toLowerCase() === id.toLowerCase());
   }
 
-  /** 要恢复的会话是 start 开的、正在离开：等它离开完 */
-  async #closed(id: string | undefined): Promise<void> {
+  #isCurrent(id: string): boolean {
+    return this.#current?.id.toLowerCase() === id.toLowerCase();
+  }
+
+  /** 宿主在关闭时不再开会话；要恢复的会话是 start 开的、正在离开：等它离开完 */
+  async #ready(id: string | undefined): Promise<void> {
+    if (this.#host.closing?.()) throw new Error("jade is closing");
     if (id !== undefined) await this.#leaving.get(id.toLowerCase())?.catch(() => {});
   }
 
   async #open(opts: OpenOptions): Promise<Session> {
-    await this.#closed(opts.resume);
+    await this.#ready(opts.resume);
     // 同一个会话的日志不能同时挂两个 Runtime：start 开着的不能再成为当前会话
     if (opts.resume !== undefined && this.#isStarted(opts.resume)) throw new Error(`session ${opts.resume} is already open`);
+    // 恢复的就是当前会话：先离开再打开。照平时的顺序，旧的离开时写的 session.detached 会让新的之后每次写入都被存储拒绝。
+    // 这时打开失败的话没有当前会话了（它仍可恢复），所以最可能的原因（没有模型）先看
+    if (opts.resume !== undefined && !opts.fork && this.#isCurrent(opts.resume) && this.#host.service("provider@1", this.#host.core)) {
+      const old = this.#current!;
+      this.#current = undefined;
+      await this.#leave(old);
+    }
     const s = await this.#build(opts);
     // 提交：新会话成为当前会话，然后旧会话离开
     const old = this.#current;
@@ -812,11 +850,11 @@ export class Sessions implements SessionManager {
         if (s.depth > 0) throw new Error(`session ${opts.resume ?? opts.fork!.session} is a sub-agent's session and cannot be opened on its own; its log can still be read`);
       }
       await host.prepareSession?.();
-      for (const p of host.active()) if (p.module.session) await this.#join(s, p);
+      await this.#joinAll(s);
       const plugins = kernelPlugins();
       rt = opts.resume !== undefined || opts.fork
-        ? await Runtime.resume({ store: s.runtimeStore(), provider, plugins, sessionId: s.id })
-        : await Runtime.create({ store: s.runtimeStore(), provider, plugins, sessionId: s.id });
+        ? await Runtime.resume({ store: s.runtimeStore(), provider: s.wrap(provider), plugins, sessionId: s.id })
+        : await Runtime.create({ store: s.runtimeStore(), provider: s.wrap(provider), plugins, sessionId: s.id });
       if (frontendsOnly(rt.state, host.frontends?.(), plugins)) await rt.send({ kind: "plugins", approved: true });
     } catch (e) {
       // session() 里排进来的输入不会再执行了
@@ -970,8 +1008,8 @@ export class Sessions implements SessionManager {
     let rt: Runtime;
     try {
       await host.prepareSession?.();
-      for (const p of host.active()) if (p.module.session) await this.#join(s, p);
-      rt = await Runtime.create({ store: s.runtimeStore(), provider, plugins: kernelPlugins(), sessionId: s.id, parent: child.ref });
+      await this.#joinAll(s);
+      rt = await Runtime.create({ store: s.runtimeStore(), provider: s.wrap(provider), plugins: kernelPlugins(), sessionId: s.id, parent: child.ref });
     } catch (e) {
       s.leave();
       await this.#closeParts(s);
@@ -1032,33 +1070,50 @@ export class Sessions implements SessionManager {
    */
   #childUI(ui: UI, s: LiveSession): UI {
     const name = s.child?.label ?? "sub-agent";
-    const queued = <T>(fn: () => Promise<T>): Promise<T> => {
-      const run = this.#dialogs.then(fn);
+    const queued = <T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T | undefined> => {
+      let started = false;
+      const run = this.#dialogs.then(() => {
+        if (signal?.aborted) return undefined;
+        started = true;
+        return fn();
+      });
       this.#dialogs = run.catch(() => {});
-      return run;
+      if (!signal) return run;
+      // 还没轮到就中止了：马上返回，不等前面的人答完（不然离开会话时像是这个插件不理会中止）。轮到以后由前端处理中止
+      return new Promise((resolve, reject) => {
+        const stop = () => void (!started && resolve(undefined));
+        if (signal.aborted) stop();
+        else signal.addEventListener("abort", stop, { once: true });
+        run.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+      });
     };
     return new Proxy(ui, {
       get: (target, prop) => {
         if (prop === "session") return undefined;
         if (prop === "select") {
           return (req: Parameters<UI["select"]>[0], signal?: AbortSignal) =>
-            queued(() => (signal?.aborted ? Promise.resolve(undefined) : target.select({ ...req, title: `[${name}] ${req.title}` }, signal)));
+            queued(signal, () => target.select({ ...req, title: `[${name}] ${req.title}` }, signal));
         }
         if (prop === "input") {
           return (req: Parameters<UI["input"]>[0], signal?: AbortSignal) =>
-            queued(() => (signal?.aborted ? Promise.resolve(undefined) : target.input({ ...req, title: `[${name}] ${req.title}` }, signal)));
+            queued(signal, () => target.input({ ...req, title: `[${name}] ${req.title}` }, signal));
         }
         if (prop === "ask") {
           // 前端可能按连没连上外壳决定有没有 ask：每次读的时候看
           const ask = Reflect.get(target, "ask") as UI["ask"];
           if (!ask) return undefined;
           return (req: Parameters<NonNullable<UI["ask"]>>[0], signal?: AbortSignal) =>
-            queued(() => (signal?.aborted ? Promise.resolve(undefined) : ask.call(target, { ...req, from: req.from ?? name }, signal)));
+            queued(signal, () => ask.call(target, { ...req, from: req.from ?? name }, signal));
         }
         const v = Reflect.get(target, prop);
         return typeof v === "function" ? v.bind(target) : v;
       },
     });
+  }
+
+  /** 全部激活的插件依次加入。等着某个插件时别的可能被隔离：按开始时的名单走，跳过已经停了的 */
+  async #joinAll(s: LiveSession): Promise<void> {
+    for (const p of [...this.#host.active()]) if (p.module.session && !p.owner.scope.closed) await this.#join(s, p);
   }
 
   /** 一个插件加入会话：执行它的 session()，失败就撤销它这次的注册 */
@@ -1150,6 +1205,11 @@ export class Sessions implements SessionManager {
           while (top.child) top = top.child.session;
           if (top !== s) top.abort(why);
         },
+        endReply: () => {
+          if (scope.closed) throw new StaleContext(id);
+          if (layer === "project") throw new Error(`plugin ${id}: project plugins cannot end replies on the user's behalf`);
+          return s.endReply();
+        },
         state: () => {
           if (scope.closed) throw new StaleContext(id);
           // session() 执行期间 Runtime 还没建（全部插件加入之后才建）
@@ -1226,6 +1286,11 @@ export class Sessions implements SessionManager {
       return;
     }
     open = false;
+    // session() 执行期间被隔离了：不加入，别的插件和会话照常
+    if (scope.closed) {
+      host.untrack(id, scope);
+      return;
+    }
     // 内核构造 Runtime 时会因为重名工具、不合法的 hook 拒绝整个会话：提前检查，只排除这一个插件
     // 和别的插件重名不一定是这个插件的错（先加入的留下），不记故障；自己注册了两个同名工具、hook 不合法是它自己写错了，
     // 和 session() 抛错一样记一次故障（5.4），连续几次就自动停用
@@ -1453,14 +1518,17 @@ async function removeStaleLock(file: string): Promise<boolean> {
   try {
     await (await openFile(guard, "wx")).close();
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    const code = (e as NodeJS.ErrnoException).code ?? "";
+    // Windows 上 takeover 正在被别的进程删掉时是 EPERM 这几个：和它还在一样，等一会儿再来
+    if (code !== "EEXIST" && !(process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(code))) throw e;
     // 接手的进程在中间崩了：留下的 takeover 放久了就删
     const age = await stat(guard).then((s) => Date.now() - s.mtimeMs, () => 0);
     if (age >= LOCK_EMPTY_MS) await rm(guard, { force: true }).catch(() => {});
     return false;
   }
   try {
-    if ((await lockHolder(file)) === "stale") await rm(file, { force: true });
+    // 删不掉（Windows 上别的进程正读着它）：过一会儿再试
+    if ((await lockHolder(file)) === "stale") return await rm(file, { force: true }).then(() => true, () => false);
     return true;
   } finally {
     await rm(guard, { force: true }).catch(() => {});
@@ -1604,7 +1672,7 @@ function fenced(store: LogStore, fence: Fence): LogStore {
       p.then(done, done);
       return p;
     },
-    read: (sessionId, fromSeq) => store.read(sessionId, fromSeq),
+    read: (sessionId, fromSeq, options) => store.read(sessionId, fromSeq, options),
   };
 }
 

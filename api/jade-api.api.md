@@ -275,6 +275,13 @@ export interface SessionControl {
      */
     abort(reason?: string): void;
     /**
+     * 提前结束模型正在写的这条回复：已经写出来的文字算作完整的回复，写到一半的思考和工具调用丢掉（没有执行过）。
+     * 这期间收到了用户的消息（join）时同一轮接着回答它，没有时这一轮正常结束。例如通话里用户插了话，不用等它写完。
+     * 没有在请求模型时（空闲、在执行工具、等审批）什么都不做，返回 false；不停正在执行的工具，也不管子会话。
+     * 结束的这次请求没有用量。项目层插件不能用。可选：旧版 jade 没有，调用前先检测
+     */
+    endReply?(): boolean;
+    /**
      * 会话现在的状态（阶段、消息、还没做完的工具调用、derived），和前端的 Session.state 相同。
      * 是深度冻结的，之后的事件不会改到已经拿到的这份；不拷贝历史，可以随时取。要改就自己拷贝（structuredClone）
      * session() 执行期间还没有（会话在全部插件加入之后才建），那时调用会抛错：在 hook、工具、afterTurn、subscribe 的回调里用
@@ -960,8 +967,8 @@ export interface WebSidebarSection {
     render(el: HTMLElement, ctx: WebContext): WebCleanup;
 }
 /**
- * 插槽：会话标题栏（工具栏）上的按钮
- * @experimental 尚无内置插件验证，冻结前形状可能调整
+ * 插槽：会话标题栏（工具栏）右边的按钮或自定义控件，打开着会话时才有；管整个会话、不是往输入框里写东西的放这里（jade/voice 的朗读、通话用它）
+ * @experimental 冻结前形状可能调整
  */
 export interface WebToolbarAction {
     id: string;
@@ -970,7 +977,10 @@ export interface WebToolbarAction {
     order?: number;
     /** 返回 false 时隐藏按钮 */
     when?(ctx: WebContext): boolean;
-    run(ctx: WebContext): void | Promise<void>;
+    /** 按钮模式：点一下执行；和 render 二选一 */
+    run?(ctx: WebContext): void | Promise<void>;
+    /** 自定义控件模式（会变样子的开关、弹出菜单）；给了 render 时按它画 */
+    render?(el: HTMLElement, ctx: WebContext): WebCleanup;
 }
 /**
  * 插槽：右栏的 tab 种类（jade/undo 的 diff 审阅用它）。
@@ -1026,7 +1036,7 @@ export interface WebBlockRenderer {
     type: string;
     render(el: HTMLElement, block: Record<string, unknown>, ctx: WebContext): WebCleanup;
 }
-/** 插槽：输入框底部操作栏（`.input-actions`）里的按钮或自定义控件（jade/models 的模型选择器、jade/modes 的权限模式菜单用它） */
+/** 插槽：输入框底部操作栏（`.input-actions`）里或输入框上方的按钮、自定义控件（jade/models 的模型选择器、jade/modes 的权限模式菜单用它） */
 export interface WebComposerAction {
     id: string;
     title: WebText;
@@ -1034,9 +1044,10 @@ export interface WebComposerAction {
     order?: number;
     /**
      * 放在操作栏左侧（附件/模式旁，默认）还是右侧（模型选择器旁）。
-     * "above"：操作栏上面自己占一行（要给 render），没画东西时不占地方；正在进行的事用它（jade/voice 录音时的波形和听到的字）
+     * "above"：操作栏上面自己占一行（要给 render），没画东西时不占地方；正在进行的事用它（jade/voice 录音时的波形和听到的字）。
+     * "top"：输入框外面、紧挨着它的上方，靠左排成一行，没画东西时不占地方；整个会话的选择用它（jade/roles 的模式）
      */
-    align?: "left" | "right" | "above";
+    align?: "left" | "right" | "above" | "top";
     /** 返回 false 时隐藏 */
     when?(ctx: WebContext): boolean;
     /** 按钮模式：点一下执行；和 render 二选一 */

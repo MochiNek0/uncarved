@@ -410,7 +410,9 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
 
   /** 子会话开了：父会话里开它的那次调用带上 child */
   children.onOpen = (id, child) => {
-    feedOf(child.parent)?.items.linkChild(child.eventId, id);
+    const feed = feedOf(child.parent);
+    feed?.items.linkChild(child.eventId, id);
+    feed?.replay?.r.details.linkChild(child.eventId, id);
   };
   /** 子会话结束了：之后它不会再有通知 */
   children.onClose = (id) => {
@@ -454,10 +456,11 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
         w.lastSeq = e.seq;
       }
       // 第一页（session/watch）也从这一份算，不再读一遍日志
-      if (events.length) w.replay = replayOfLog(events, w.lastSeq, true);
+      if (events.length) w.replay = replayOfLog(id, events, w.lastSeq, true);
     } catch (e) {
       w.off();
-      watches.delete(id);
+      // 读日志时可能已经不看了、又重新看：不去掉后来的那个
+      if (watches.get(id) === w) watches.delete(id);
       throw e;
     }
     // 之后的是正在发生的：调用 renderer.before（例如按执行前的文件算 diff）
@@ -467,7 +470,12 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     return w;
   };
 
-  const replayOfLog = (events: LogEvent[], seq: number, child: boolean): Replay => ({ seq, r: replayOf(events, { cwd, renderers, child, warn: () => {} }) });
+  const replayOfLog = (id: string, events: LogEvent[], seq: number, child: boolean): Replay => {
+    const r = replayOf(events, { cwd, renderers, child, warn: () => {} });
+    // 还在跑的子会话日志里没有（tool.completed 才记），不补上的话重新连上的界面点不开它
+    for (const [sub, c] of children.of(id)) r.details.linkChild(c.eventId, sub);
+    return { seq, r };
+  };
 
   const unwatch = (id: string) => {
     const w = watches.get(id);
@@ -485,7 +493,7 @@ async function run(services: DesktopServices, opts: Parameters<Frontend["run"]>[
     if (feed.replay && feed.replay.seq >= feed.lastSeq) return feed.replay;
     const before = feed.lastSeq;
     const events = await history();
-    const r = replayOfLog(events, events.at(-1)?.seq ?? before, child);
+    const r = replayOfLog(feed.id, events, events.at(-1)?.seq ?? before, child);
     // 读完日志、回到这里之前又到了事件：它们已经过了 notice，没算进来。不记，下次重算
     if (r.seq >= feed.lastSeq) feed.replay = r;
     return r;

@@ -115,9 +115,12 @@ export function spawn(cmd: string[], opts: SpawnOptions = {}): Promise<Proc> {
   });
 }
 
+/** runSync 最多等这么久：期间事件循环停住，子进程卡住时不能一直等下去 */
+const SYNC_TIMEOUT_MS = 10_000;
+
 /** 同步运行，忽略输出和错误；用于退出前的清理 */
 export function runSync(cmd: string[], opts: { env?: NodeJS.ProcessEnv } = {}): void {
-  nodeSpawnSync(cmd[0]!, cmd.slice(1), { stdio: "ignore", windowsHide: true, env: opts.env });
+  nodeSpawnSync(cmd[0]!, cmd.slice(1), { stdio: "ignore", windowsHide: true, env: opts.env, timeout: SYNC_TIMEOUT_MS, killSignal: "SIGKILL" });
 }
 
 /** which 的结果，按 PATH 和 PATHEXT 记；找不到的过一会儿再查（会话中途装上的工具能用上） */

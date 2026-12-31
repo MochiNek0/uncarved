@@ -589,6 +589,8 @@ const PASTE_MS = 1_500;
  */
 export function helperDriver(opts: HelperOptions): Driver {
   let proc: { child: ChildProcess; lines: AsyncIterator<string>; stderr: () => string } | undefined;
+  /** close() 过几次：关之前排着的命令、正在起的进程不再继续，不然又起一个没人关的 */
+  let closes = 0;
 
   const kill = () => {
     proc?.child.kill();
@@ -621,7 +623,13 @@ export function helperDriver(opts: HelperOptions): Driver {
   }
 
   async function start(signal: AbortSignal) {
+    const was = closes;
     const child = await opts.start(signal);
+    if (was !== closes) {
+      child.on("error", () => {});
+      child.kill();
+      throw new Error(`the ${opts.name} was closed`);
+    }
     let stderr = "";
     child.stderr?.on("data", (d) => (stderr += d));
     child.on("error", (err) => (stderr += `${err.message}\n`));
@@ -651,8 +659,10 @@ export function helperDriver(opts: HelperOptions): Driver {
    */
   let tail: Promise<unknown> = Promise.resolve();
   function run(cmd: string, signal: AbortSignal, ms = COMMAND_MS): Promise<string> {
+    const was = closes;
     const go = tail.then(() => {
       signal.throwIfAborted();
+      if (was !== closes) throw new Error(`the ${opts.name} was closed`);
       return exec(cmd, signal, ms);
     });
     tail = go.catch(() => undefined);
@@ -671,7 +681,9 @@ export function helperDriver(opts: HelperOptions): Driver {
 
   /** 屏幕上的指示：只给人看，不为它起辅助进程（被取消时进程已经结束，指示跟着没了），出错不管 */
   const mark = (what: string) => {
-    if (proc) void run(`mark ${what}`, new AbortController().signal).catch(() => undefined);
+    if (!proc) return;
+    // 排到的时候进程可能已经没了：再看一次
+    tail = tail.then(() => (proc ? exec(`mark ${what}`, new AbortController().signal, COMMAND_MS) : undefined)).catch(() => undefined);
   };
 
   return {
@@ -931,7 +943,10 @@ export function helperDriver(opts: HelperOptions): Driver {
           },
         }
       : {}),
-    close: kill,
+    close() {
+      closes++;
+      kill();
+    },
   };
 }
 

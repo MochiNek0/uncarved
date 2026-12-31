@@ -701,3 +701,55 @@ test("read 的 types 只给这些类型的事件，别的行不解析；和 from
   expect(await read(3, ["input.received", "model.responded"])).toEqual([3, 4]);
   await expect(read(1, ["tool.completed"])).rejects.toThrow("corrupt");
 });
+
+test("types 和 fromSeq 认得非 ASCII 的事件类型", async () => {
+  const store = new JsonlLogStore(dir);
+  await store.append("s1", [{ ...ev(1), type: "插件/事件" }, ev(2), { ...ev(3), type: "插件/事件" }]);
+  const seqs = async (from: number) => {
+    const out: number[] = [];
+    for await (const e of store.read("s1", from, { types: ["插件/事件"] })) out.push(e.seq);
+    return out;
+  };
+  expect(await seqs(1)).toEqual([1, 3]);
+  expect(await seqs(2)).toEqual([3]);
+});
+
+test("失效的锁挪不开时（例如被杀毒软件占着）照样超时报错，不会一直空转", async () => {
+  await writeFile(path.join(dir, "s1.jsonl.lock"), "0:dead");
+  // 换掉的模块和时钟不能影响别的测试：另起一个进程。时钟每看一次走一秒，不用真等 10 秒
+  const code = `
+    import { mock } from "bun:test";
+    const fs = await import("node:fs/promises");
+    mock.module("node:fs/promises", () => ({ ...fs, rename: () => Promise.reject(Object.assign(new Error("busy"), { code: "EPERM" })) }));
+    const { JsonlLogStore } = await import(${JSON.stringify(path.resolve(import.meta.dir, "../src/index.ts"))});
+    let t = Date.now();
+    Date.now = () => (t += 1000);
+    const e = await new JsonlLogStore(${JSON.stringify(dir)}).append("s1", [${JSON.stringify(ev(1))}]).catch((e) => e);
+    console.log(e?.name);
+    process.exit(0);`;
+  const file = path.join(dir, "stuck.test-child.ts");
+  await writeFile(file, code);
+  const p = Bun.spawn([process.execPath, file], { stdout: "pipe", stderr: "pipe", timeout: 10_000 });
+  expect((await new Response(p.stdout).text()).trim()).toBe("ConcurrentWrite");
+});
+
+test("内容文件写不成时不留下临时文件；崩溃留下的由 prune 清理", async () => {
+  const store = new JsonlLogStore(dir, { blobMinChars: 1 });
+  const data = Buffer.from("picture").toString("base64");
+  const withBlob = { ...ev(1), data: { type: "base64", media_type: "image/png", data } };
+  const name = `${new Bun.CryptoHasher("sha256").update("picture").digest("hex")}.png`;
+  // 目标是一个非空目录：改名一定失败
+  const blobs = path.join(dir, "blobs");
+  await Bun.write(path.join(blobs, name, "x"), "x");
+  await expect(store.append("s1", [withBlob])).rejects.toThrow();
+  expect(await readdir(blobs)).toEqual([name]);
+
+  const left = path.join(blobs, `${"0".repeat(64)}.png.123.${crypto.randomUUID()}.tmp`);
+  await writeFile(left, "half");
+  await store.prune({ before: 0 });
+  expect(await readdir(blobs)).toHaveLength(2);
+  const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  await utimes(left, old, old);
+  await store.prune({ before: 0 });
+  expect(await readdir(blobs)).toEqual([name]);
+});

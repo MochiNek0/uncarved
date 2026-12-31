@@ -14,18 +14,20 @@ const SKIP_FILES: ReadonlySet<string> = new Set(["package-lock.json", "bun.lock"
 
 /** 按相对路径排序，依次计入路径、长度、内容；和 hashDir 的格式一致，但不跟随符号链接（只计入链接指向的路径） */
 export async function treeHash(root: string): Promise<string> {
-  const entries = await readdir(root, { recursive: true, withFileTypes: true });
   const files: string[] = [];
   const links: string[] = [];
-  for (const e of entries) {
-    const abs = path.join(e.parentPath ?? root, e.name);
-    const rel = path.relative(root, abs).split(path.sep).join("/");
-    const parts = rel.split("/");
-    if (parts.some((p) => SKIP_DIRS.has(p))) continue;
-    if (SKIP_FILES.has(parts.at(-1) ?? "")) continue;
-    if (e.isFile()) files.push(rel);
-    else if (e.isSymbolicLink()) links.push(rel);
-  }
+  // 自己一层层走，不用 readdir 的 recursive：那样会先把整个 node_modules 列一遍再丢掉
+  const walk = async (dir: string): Promise<void> => {
+    for (const e of await readdir(path.join(root, dir), { withFileTypes: true })) {
+      // 锁文件的名字只对文件算数：叫这个名字的目录照样计入，不然里面的代码改了看不出来
+      if (SKIP_DIRS.has(e.name) || (SKIP_FILES.has(e.name) && !e.isDirectory())) continue;
+      const rel = dir ? `${dir}/${e.name}` : e.name;
+      if (e.isDirectory()) await walk(rel);
+      else if (e.isFile()) files.push(rel);
+      else if (e.isSymbolicLink()) links.push(rel);
+    }
+  };
+  await walk("");
   files.sort();
   links.sort();
   const h = createHash("sha256");

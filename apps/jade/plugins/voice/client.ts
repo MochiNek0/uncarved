@@ -1,12 +1,15 @@
-// jade/voice 的浏览器一半：输入框下面的麦克风按钮（听写）和喇叭按钮（朗读回复，默认关）。
+// jade/voice 的浏览器一半：输入框下面的麦克风按钮（听写），会话标题栏上的喇叭按钮（朗读回复，默认关）和电话按钮（通话）。
 //
 // 听写：点一下开始录，再点一下停；一边录一边把声音交给服务端识别，停下后字放进录音开始时那个会话的输入框，不自动发送。
 // 录着时输入框里多一行：跟着麦克风音量走的波形、到现在听到的字、录了多久、取消和完成。没有它就不知道录进去没有、听对了没有。
 // 界面的 CSP 只许 'self' 的脚本，所以录音用的 AudioWorklet 就是这个文件自己：在 worklet 里加载时只登记下面的 Capture。
-// 朗读：用系统的声音（speechSynthesis），只用本机的，联网的会把回复发给别人。开始录音、用户又发了话就停。
+// 通话：麦克风一直开着，说完一句停一下就发出去，回复一边写一边一句句念。jade 说话时开口就打断它：它的声音由浏览器的回声消除去掉，
+// 漏进来的再按字认出来（audio.ts 的 echoes）；戴着耳机时没有回声，改听没做回声消除的那一路（Leak）。去不掉的（系统的声音、没有回声消除）说话时不听，要插嘴点一下或按 Esc。
+// 念出来：下载过自然的声音（natural.ts，中英文）就用它，由服务端合成、这里播放；没有的、别的语言用系统的声音（speechSynthesis），
+// 只用本机的，联网的会把回复发给别人。开始录音、用户又发了话就停。
 
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
-import { langOf, pcm16, pickVoice, speakable, toBase64 } from "./audio.ts";
+import { echoes, fromPcm16, langOf, Leak, nods, pcm16, pickVoice, pieces, speakable, toBase64 } from "./audio.ts";
 import type { VoiceEvent, VoiceState } from "./types.ts";
 
 const EN = {
@@ -40,6 +43,23 @@ const EN = {
   readOn: "Replies are read aloud. Click to stop",
   readOff: "Read replies aloud",
   noVoice: "This computer has no voice of its own for this language. Add one in the system settings, under speech.",
+  call: "Talk with jade: what you say is sent when you pause, and replies are read aloud",
+  callNoSession: "Talk with jade: open a session first",
+  hangUp: "Hang up",
+  calling: "In a call. Speak, and pause when you are done…",
+  talking: "jade is talking. Click the button on the right or press Esc to cut in",
+  talkingOpen: "jade is talking. Just speak to cut in",
+  cutIn: "Cut in: jade stops talking and listens (Esc)",
+  hungUp: "The call has ended.",
+  allow: "I need your approval on the screen.",
+  naturalTitle: "Use a more natural voice?",
+  naturalText: (mb: number) => `SPX TTS Mini speaks Chinese and English on this computer; nothing is sent anywhere. The download is about ${mb} MB. It comes from SurdAI, not from jade.`,
+  naturalLicence: "Free for noncommercial use only (PolyForm Noncommercial 1.0.0)",
+  naturalNo: "Use the system voice",
+  naturalReady: "The natural voice is ready.",
+  naturalFailed: (why: string) => `The natural voice did not work, the system voice is used instead: ${why}`,
+  naturalHint: "Right-click for a more natural voice",
+  downloadFailed: (why: string) => `The download failed: ${why}`,
 };
 const ZH: typeof EN = {
   dictate: "语音输入",
@@ -72,6 +92,23 @@ const ZH: typeof EN = {
   readOn: "正在朗读回复，点一下关掉",
   readOff: "朗读回复",
   noVoice: "这台电脑没有这种语言的本机声音。可以在系统设置的“语音”里添加。",
+  call: "和 jade 通话：说完停一下就发出去，回复会念出来",
+  callNoSession: "和 jade 通话：先打开一个会话",
+  hangUp: "挂断",
+  calling: "通话中，请说话，说完停一下…",
+  talking: "jade 正在说。点右边的按钮或按 Esc 插话",
+  talkingOpen: "jade 正在说，直接开口就能插话",
+  cutIn: "插话：jade 停下来听你说（Esc）",
+  hungUp: "通话结束了。",
+  allow: "有一步要你在屏幕上确认。",
+  naturalTitle: "换成更自然的声音？",
+  naturalText: (mb: number) => `SPX TTS Mini，会说中文和英文，在这台电脑上合成，内容不会发出去。要下载约 ${mb} MB，由 SurdAI 提供，不是 jade 的一部分。`,
+  naturalLicence: "只能免费用于非商业用途（PolyForm Noncommercial 1.0.0）",
+  naturalNo: "用系统的声音",
+  naturalReady: "自然的声音可以用了。",
+  naturalFailed: (why: string) => `自然的声音没念出来，先用系统的声音：${why}`,
+  naturalHint: "点右键换成更自然的声音",
+  downloadFailed: (why: string) => `下载失败：${why}`,
 };
 const msg = (loc: string) => (loc === "zh" ? ZH : EN);
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -80,14 +117,17 @@ const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const MAX_MS = 600_000;
 /** 录了这么久一点声音都没有：说出来 */
 const SILENT_MS = 2500;
+/** 通话时不一定马上开口 */
+const CALL_SILENT_MS = 8000;
 /** 声音的峰值不到这么大算没有声音（静音的麦克风全是 0，安静的房间约 0.002） */
 const SOUND = 0.01;
 /** 比这还短的当作点错了 */
 const MIN_SECONDS = 0.3;
 const READ_KEY = "jade.voice.read";
 
-// Lucide 的 mic、volume-2、volume-x（界面的图标表里没有这几个）
+// Lucide 的 mic、phone、volume-2、volume-x（界面的图标表里没有这几个）
 const MIC = ["M12 19v3", "M19 10v2a7 7 0 0 1-14 0v-2", "M15 5a3 3 0 0 0-6 0v7a3 3 0 0 0 6 0z"];
+const PHONE = "M13.832 16.568a1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233 14 14 0 0 0 6.392 6.384";
 const SPEAKER = "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z";
 const VOLUME = [SPEAKER, "M16 9a5 5 0 0 1 0 6", "M19.364 18.364a9 9 0 0 0 0-12.728"];
 const MUTED = [SPEAKER, "M22 9l-6 6", "M16 9l6 6"];
@@ -104,6 +144,14 @@ function svg(paths: readonly string[]): SVGElement {
   return el;
 }
 
+/** 菜单弹在按钮外面这一层里：弹在按钮里的话，按钮重画就没了，点菜单也算点按钮 */
+function boxOf(b: HTMLElement): HTMLElement {
+  const box = document.createElement("span");
+  box.style.display = "inline-flex";
+  box.append(b);
+  return box;
+}
+
 function button(): HTMLButtonElement {
   const b = document.createElement("button");
   b.type = "button";
@@ -115,7 +163,6 @@ function label(b: HTMLButtonElement, text: string): void {
   b.setAttribute("aria-label", text);
 }
 
-const hush = () => globalThis.speechSynthesis?.cancel();
 /** 开着麦克风的（听写按钮）：这时不朗读，不然念的话也录进去了 */
 const listening = new Set<object>();
 
@@ -134,6 +181,8 @@ interface Capture {
   mic: string;
   /** 按住说话：松开就停，不用按钮 */
   hold: boolean;
+  /** 通话：jade 是不是正在说（open：开口就能打断），让它停下 */
+  call?: { talking(): false | "open" | "deaf"; cutIn(): void };
   /** 这会儿的音量，0 到 1 */
   level(): number;
   stop(): void;
@@ -176,23 +225,28 @@ function renderCapture(root: HTMLElement, ctx: WebContext): () => void {
     const time = document.createElement("span");
     time.className = "t-dim";
     Object.assign(time.style, { flex: "none", fontVariantNumeric: "tabular-nums" });
-    const act = (icon: string, title: string, run: () => void) => {
+    const act = (icon: string | readonly string[], title: string, run: () => void) => {
       const b = button();
-      b.append(ctx.icon(icon, { size: 15 }));
+      b.append(typeof icon === "string" ? ctx.icon(icon, { size: 15 }) : svg(icon));
       label(b, title);
       // 光标留在输入框里
       b.addEventListener("mousedown", (e) => e.preventDefault());
       b.addEventListener("click", run);
       return b;
     };
-    const cancel = act("close", m.cancel, () => c.cancel());
-    const done = act("done", m.stop, () => c.stop());
+    const cancel = act("close", c.call ? m.hangUp : m.cancel, () => c.cancel());
+    const done = c.call ? act(MIC, m.cutIn, () => c.call?.cutIn()) : act("done", m.stop, () => c.stop());
     row.append(wave, text, time, cancel, done);
     root.replaceChildren(row);
 
     const levels = bars.map(() => 0);
+    let talking: false | "open" | "deaf" = false;
     const tick = () => {
       if (c.phase !== "recording") return;
+      if (c.call && c.call.talking() !== talking) {
+        talking = c.call.talking();
+        update();
+      }
       levels.shift();
       levels.push(Math.min(1, c.level() * 5));
       bars.forEach((bar, i) => (bar.style.height = `${2 + Math.round(levels[i]! * 22)}px`));
@@ -202,19 +256,22 @@ function renderCapture(root: HTMLElement, ctx: WebContext): () => void {
     // 输入框里的 Esc 是停下 jade 正在做的事：录着时先只取消录音
     const esc = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.isComposing || c.hold || c.phase === "thinking") return;
+      // 通话时 jade 没在说：照常停下它正在做的事
+      if (c.call && !c.call.talking()) return;
       e.preventDefault();
       e.stopPropagation();
-      c.cancel();
+      if (c.call) c.call.cutIn();
+      else c.cancel();
     };
     document.addEventListener("keydown", esc, true);
     const update = () => {
-      const waiting = c.phase === "asking" ? m.opening : c.phase === "thinking" ? m.thinking : c.silent ? m.silent(c.mic) : m.speak;
+      const waiting = c.phase === "asking" ? m.opening : c.phase === "thinking" ? m.thinking : talking ? (talking === "open" ? m.talkingOpen : m.talking) : c.silent ? m.silent(c.mic) : c.call ? m.calling : m.speak;
       text.textContent = c.text || waiting;
       text.className = c.text ? "" : c.silent && c.phase === "recording" ? "t-warn" : "t-dim";
       text.scrollTop = text.scrollHeight;
       wave.style.opacity = c.phase === "recording" ? "1" : "0.4";
       cancel.style.display = c.hold || c.phase === "thinking" ? "none" : "";
-      done.style.display = c.hold || c.phase !== "recording" ? "none" : "";
+      done.style.display = c.hold || c.phase !== "recording" || (c.call && !talking) ? "none" : "";
     };
     drawn = {
       of: c,
@@ -343,9 +400,33 @@ async function record(audio: AudioContext, stream: MediaStream, give: (samples: 
 
 /** 每个工作区上回取到的：重新画按钮时（换页、新会话）先用上，不先没有再冒出来 */
 const known = new Map<string, VoiceState>();
+/** 上回取到的，存在浏览器里：工作区的 jade 还在起时先用它，麦克风、电话不过一会儿才冒出来。识别程序和声音是整台电脑一份，换了工作区也对 */
+const LAST_KEY = "jade.voice.last";
+const lastState = ((): VoiceState | undefined => {
+  try {
+    const v = JSON.parse(localStorage.getItem(LAST_KEY) ?? "null") as VoiceState | null;
+    return typeof v?.supported === "boolean" && typeof v.installed === "boolean" && typeof v.natural?.installed === "boolean" ? v : undefined;
+  } catch {
+    return undefined;
+  }
+})();
+/** 按钮照它画；还没取到时是上回的 */
+const shown = (cwd: string | undefined) => known.get(cwd ?? "") ?? lastState;
+function remember(cwd: string, s: VoiceState): void {
+  known.set(cwd, s);
+  try {
+    // 正在下载的不记：下回打开时早就不是这个进度了
+    const { installing: _, natural, ...rest } = s;
+    localStorage.setItem(LAST_KEY, JSON.stringify({ ...rest, natural: natural && { installed: natural.installed, downloadMB: natural.downloadMB } }));
+  } catch {
+    // 存不了：下回等 jade 起好再显示
+  }
+}
+/** known 变了：电话按钮装好识别程序才出来 */
+const stateWatchers = new Set<() => void>();
 
 function renderMic(root: HTMLElement, ctx: WebContext): () => void {
-  let state = known.get(ctx.cwd ?? "");
+  let state = shown(ctx.cwd);
   let phase: "idle" | "asking" | "recording" | "thinking" = "idle";
   /** 取消"按住说话" */
   let holdOff: (() => void) | undefined;
@@ -365,9 +446,7 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
   let seq = 0;
   let closeMenu: (() => void) | undefined;
   const b = button();
-  const box = document.createElement("span");
-  box.style.display = "inline-flex";
-  box.append(b);
+  const box = boxOf(b);
 
   // 还没开会话时字由界面放进输入框；旧版的界面没有这个方法
   const usable = () => ctx.session !== undefined || ctx.insertDraft !== undefined;
@@ -404,7 +483,8 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
       const s = await ctx.call<VoiceState>("voice@1", "state", [], { start: false });
       if (disposed || mine !== seq) return;
       state = s;
-      known.set(cwd, s);
+      remember(cwd, s);
+      for (const fn of [...stateWatchers]) fn();
       watchHold();
       draw();
     } catch {
@@ -466,7 +546,7 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
     const m = msg(ctx.locale);
     const { session, cwd } = ctx;
     // 按钮和按住说话可能一起来，等装没装好的时候也可能又点了一下
-    if (disposed || phase !== "idle" || !usable()) return;
+    if (disposed || phase !== "idle" || !usable() || capture?.call) return;
     // 录的时候换了文件夹也还是交给原来那个 jade
     const at = cwd === undefined ? {} : { cwd };
     hush();
@@ -623,7 +703,7 @@ function renderMic(root: HTMLElement, ctx: WebContext): () => void {
     holdOff = ctx.onHoldKey("ControlRight", (e) => {
       if (e === "down") {
         // 已经在用按钮录，或者上一句还没识别完
-        if (phase !== "idle" || !usable()) return;
+        if (phase !== "idle" || !usable() || capture?.call) return;
         if (!state?.installed) return note(msg(ctx.locale).holdInstall, 5000);
         held = true;
         void start(true);
@@ -691,33 +771,255 @@ const reading = () => {
   }
 };
 
+/** 用系统的声音念，接在正在念的后面。false：没有这种语言的声音 */
+function systemSpeak(parts: readonly string[]): boolean {
+  const synth = globalThis.speechSynthesis;
+  const voice = synth && pickVoice(synth.getVoices(), langOf(parts.join("")));
+  if (!voice) return false;
+  for (const p of parts) {
+    const u = new SpeechSynthesisUtterance(p);
+    u.voice = voice;
+    u.lang = voice.lang;
+    synth.speak(u);
+  }
+  return true;
+}
+const systemTalking = () => !!globalThis.speechSynthesis && (speechSynthesis.speaking || speechSynthesis.pending);
+
+const NATURAL_RATE = 24_000;
+/** 提前合成好这么多秒：句子之间不断，用户喊停时也不白做太多 */
+const AHEAD_S = 3;
+/** 念过的话记这么久：一直不停地念时，回声也会一直连成一句 */
+const SPOKEN_MS = 30_000;
+const sleep = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
+
+/** 自然的声音：排着队一句句合成、接着放。别的语言的、合成不了的由系统的声音念 */
+const player = {
+  queue: [] as { text: string; make(text: string): Promise<string>; fail(e?: unknown): void }[],
+  /** 喊停一次加一：正在合成的那句回来了也不放 */
+  turn: 0,
+  busy: false,
+  out: undefined as AudioContext | undefined,
+  /** 放着的、排好的，和它念的字 */
+  playing: new Map<AudioBufferSourceNode, string>(),
+  /** 正在合成的那句 */
+  now: undefined as string | undefined,
+  /** 最近念过的和念完的时刻：听到的字拿来比，认出自己的回声 */
+  spoken: [] as { text: string; end: number }[],
+  /** 排好的声音放到什么时候（out 的时间） */
+  end: 0,
+  async run() {
+    if (this.busy) return;
+    this.busy = true;
+    const { turn } = this;
+    const stopped = () => this.turn !== turn;
+    let broken = false;
+    for (let it = this.queue.shift(); it; it = this.queue.shift()) {
+      this.now = it.text;
+      let pcm: string | undefined;
+      const lang = langOf(it.text);
+      if (!broken && (lang === "zh" || lang === "en")) {
+        try {
+          pcm = await it.make(it.text);
+        } catch (e) {
+          if (stopped()) return;
+          // 这一批余下的都换系统的声音，不一句换一个人
+          broken = true;
+          it.fail(e);
+        }
+        if (stopped()) return;
+      }
+      if (pcm) {
+        this.play(fromPcm16(pcm), it.text);
+        this.now = undefined;
+        while (this.end - this.out!.currentTime > AHEAD_S) {
+          await sleep(100);
+          if (stopped()) return;
+        }
+        continue;
+      }
+      while (this.playing.size) {
+        await sleep(50);
+        if (stopped()) return;
+      }
+      if (!systemSpeak([it.text])) it.fail();
+      while (systemTalking()) {
+        await sleep(50);
+        if (stopped()) return;
+      }
+      this.now = undefined;
+    }
+    this.busy = false;
+  },
+  play(samples: Float32Array<ArrayBuffer>, text: string) {
+    if (!samples.length) return;
+    if (this.out?.state === "closed") this.out = undefined;
+    const out = (this.out ??= new AudioContext());
+    void out.resume().catch(() => {});
+    const buffer = out.createBuffer(1, samples.length, NATURAL_RATE);
+    buffer.copyToChannel(samples, 0);
+    const node = out.createBufferSource();
+    node.buffer = buffer;
+    node.connect(out.destination);
+    node.onended = () => void this.playing.delete(node);
+    this.playing.set(node, text);
+    const at = Math.max(this.end, out.currentTime);
+    node.start(at);
+    this.end = at + buffer.duration;
+    const now = Date.now();
+    this.spoken = [...this.spoken.filter((s) => now - s.end < SPOKEN_MS), { text, end: now + (this.end - out.currentTime) * 1000 }];
+  },
+  /** 这会儿正在出声（不是还在合成） */
+  sounding(): boolean {
+    return this.playing.size > 0;
+  },
+  /** 还没念完的，从正在念的那句起 */
+  rest(): string[] {
+    return [...this.playing.values(), ...(this.now === undefined ? [] : [this.now]), ...this.queue.map((q) => q.text)];
+  },
+  stop() {
+    this.turn++;
+    this.queue = [];
+    this.now = undefined;
+    this.busy = false;
+    this.end = 0;
+    for (const node of this.playing.keys()) {
+      node.onended = null;
+      node.stop();
+    }
+    this.playing.clear();
+  },
+};
+
+/** 停下正在念的，没念的也不念了 */
+const hush = () => {
+  player.stop();
+  globalThis.speechSynthesis?.cancel();
+};
+/** 正在念，或者马上要念 */
+const speaking = () => player.busy || player.playing.size > 0 || systemTalking();
+
+/** 念，接在正在念的后面；没有这种语言的声音时叫 voiceless */
+function speak(ctx: WebContext, markdown: string, voiceless: () => void): void {
+  const parts = speakable(markdown);
+  if (!parts.length) return;
+  const { cwd } = ctx;
+  if (!known.get(cwd ?? "")?.natural?.installed) {
+    if (!systemSpeak(parts)) voiceless();
+    return;
+  }
+  const make = (text: string) => ctx.call<string>("voice@1", "speak", [text], cwd === undefined ? {} : { cwd });
+  const fail = (e?: unknown) => (e === undefined ? voiceless() : ctx.toast(msg(ctx.locale).naturalFailed(errMsg(e)), "warning"));
+  player.queue.push(...parts.flatMap((p) => pieces(p)).map((text) => ({ text, make, fail })));
+  void player.run();
+}
+
+const SYSTEM_KEY = "jade.voice.system";
+/** 用户说了用系统的声音：不再问，点右键还能换 */
+const keepsSystem = () => {
+  try {
+    return localStorage.getItem(SYSTEM_KEY) === "1";
+  } catch {
+    return false;
+  }
+};
+/** 还没有自然的声音。旧的状态里没有这一项 */
+const lacksNatural = (ctx: WebContext) => shown(ctx.cwd)?.natural?.installed === false;
+
+/** 问要不要下载自然的声音；done：选了用系统的 */
+function offerNatural(ctx: WebContext, anchor: HTMLElement, done?: () => void): () => void {
+  const m = msg(ctx.locale);
+  const at = ctx.cwd === undefined ? {} : { cwd: ctx.cwd };
+  const key = ctx.cwd ?? "";
+  const state = shown(ctx.cwd)?.natural;
+  return ctx.menu(
+    anchor,
+    (el, close) => {
+      Object.assign(el.style, { padding: "10px 12px", maxWidth: "320px" });
+      const make = (tag: string, text: string, className = "") => {
+        const it = document.createElement(tag);
+        it.textContent = text;
+        it.className = className;
+        return it;
+      };
+      const title = make("div", m.naturalTitle);
+      title.style.fontWeight = "600";
+      const licence = make("a", m.naturalLicence) as HTMLAnchorElement;
+      Object.assign(licence, { href: "https://polyformproject.org/licenses/noncommercial/1.0.0", target: "_blank", rel: "noreferrer" });
+      const row = document.createElement("div");
+      Object.assign(row.style, { display: "flex", gap: "8px", marginTop: "10px" });
+      const go = make("button", m.install, "primary") as HTMLButtonElement;
+      const no = make("button", m.naturalNo);
+      const busy = (percent: number) => {
+        go.disabled = true;
+        go.textContent = `${percent}%`;
+      };
+      if (state?.installing !== undefined) busy(state.installing);
+      const off = ctx.on<VoiceEvent>("voice@1", (e) => e?.kind === "install-natural" && busy(e.percent));
+      go.addEventListener("click", () => {
+        busy(0);
+        // 收起菜单也接着下
+        ctx.call("voice@1", "installNatural", [], at).then(
+          () => {
+            const now = known.get(key);
+            if (now) remember(key, { ...now, natural: { installed: true, downloadMB: now.natural.downloadMB } });
+            for (const fn of [...stateWatchers]) fn();
+            ctx.toast(m.naturalReady);
+            close();
+          },
+          (e: unknown) => {
+            ctx.toast(m.downloadFailed(errMsg(e)), "error");
+            go.disabled = false;
+            go.textContent = m.install;
+          },
+        );
+      });
+      no.addEventListener("click", () => {
+        try {
+          localStorage.setItem(SYSTEM_KEY, "1");
+        } catch {
+          // 存不了：下回再问
+        }
+        close();
+        done?.();
+      });
+      row.append(go, no);
+      el.append(title, make("p", m.naturalText(state?.downloadMB ?? 0), "t-dim"), licence, row);
+      return off;
+    },
+    { align: "right" },
+  );
+}
+
+/** 按钮上点右键：换自然的声音 */
+function offerOnRightClick(ctx: WebContext, b: HTMLElement, box: HTMLElement, open: (close: () => void) => void): void {
+  b.addEventListener("contextmenu", (e) => {
+    if (!lacksNatural(ctx)) return;
+    e.preventDefault();
+    open(offerNatural(ctx, box));
+  });
+}
+
 function renderReader(root: HTMLElement, ctx: WebContext): () => void {
-  if (!("speechSynthesis" in globalThis)) return () => {};
   let on = reading();
+  let closeMenu: (() => void) | undefined;
   const b = button();
-  // 手机上界面把它排到左边那一组（webui 的 styles.css）
-  root.classList.add("voice-read");
-  root.append(b);
+  const box = boxOf(b);
+  root.append(box);
   const draw = () => {
     const m = msg(ctx.locale);
     b.replaceChildren(svg(on ? VOLUME : MUTED));
-    label(b, on ? m.readOn : m.readOff);
+    label(b, `${on ? m.readOn : m.readOff}${lacksNatural(ctx) ? `\n${m.naturalHint}` : ""}`);
     b.setAttribute("aria-pressed", String(on));
     b.style.color = on ? "var(--fg)" : "";
   };
   const say = (text: string) => {
     hush();
-    const parts = speakable(text);
-    if (!parts.length) return;
-    const lang = langOf(parts.join(""));
-    const voice = pickVoice(speechSynthesis.getVoices(), lang);
-    if (!voice) return ctx.toast(msg(ctx.locale).noVoice, "warning");
-    for (const p of parts) {
-      const u = new SpeechSynthesisUtterance(p);
-      u.voice = voice;
-      u.lang = voice.lang;
-      speechSynthesis.speak(u);
-    }
+    let told = false;
+    speak(ctx, text, () => {
+      if (!told) ctx.toast(msg(ctx.locale).noVoice, "warning");
+      told = true;
+    });
   };
   b.addEventListener("click", () => {
     on = !on;
@@ -727,12 +1029,14 @@ function renderReader(root: HTMLElement, ctx: WebContext): () => void {
       // 存不了：这次开着就行
     }
     if (!on) hush();
+    else if (lacksNatural(ctx) && !keepsSystem()) closeMenu = offerNatural(ctx, box);
     draw();
   });
+  offerOnRightClick(ctx, b, box, (close) => (closeMenu = close));
   // 第一次取时常常是空的，先取一次让浏览器去加载
-  speechSynthesis.getVoices();
+  globalThis.speechSynthesis?.getVoices();
   const offEvents = ctx.on<VoiceEvent>("voice@1", (e) => {
-    if (!on || !e || e.kind === "install" || e.session !== ctx.session) return;
+    if (!on || (e?.kind !== "input" && e?.kind !== "reply") || e.session !== ctx.session) return;
     if (e.kind === "input") hush();
     else if (!listening.size) say(e.text);
   });
@@ -742,17 +1046,298 @@ function renderReader(root: HTMLElement, ctx: WebContext): () => void {
     session = ctx.session;
     draw();
   });
+  stateWatchers.add(draw);
   draw();
   return () => {
+    stateWatchers.delete(draw);
+    closeMenu?.();
     off();
     offEvents();
     hush();
   };
 }
 
+// ---------- 通话 ----------
+
+/** jade 说完以后再过这么久才开始听：声音还在屋里 */
+const ECHO_MS = 400;
+/** 开口到出字要半秒到一秒：jade 说完后这么久以内出来的字，可能还是它最后那句的回声 */
+const LATE_MS = 800;
+/** 出字之前这么久以内念完的才可能是它的回声。再往前的不比：jade 说过"好的"，用户也会说 */
+const BEFORE_MS = 2500;
+
+/** 按钮拆掉后这么久没有人接，才算离开了：界面重画时按钮可能会重建 */
+const HANDOVER_MS = 300;
+
+interface Call {
+  session: string;
+  cwd: string | undefined;
+  /** 现在画着按钮的那个；按钮重建时换成新的 */
+  ctx: WebContext;
+  /** 画按钮 */
+  draw(): void;
+  hangUp(): void;
+  onEvent(e: VoiceEvent): void;
+  /** 按钮拆掉了，在等新的来接 */
+  leaving?: ReturnType<typeof setTimeout>;
+}
+/** 正在进行的通话，同时只有一个 */
+let live: Call | undefined;
+
+function renderCall(root: HTMLElement, ctx: WebContext): () => void {
+  let closeMenu: (() => void) | undefined;
+  const b = button();
+  b.append(svg([PHONE]));
+  const box = boxOf(b);
+  /** 这个按钮管着的通话 */
+  const own = () => (live?.ctx === ctx ? live : undefined);
+  const draw = () => {
+    const m = msg(ctx.locale);
+    root.textContent = "";
+    const state = shown(ctx.cwd);
+    if (!state?.supported || !state.installed || !navigator.mediaDevices?.getUserMedia || !("AudioWorkletNode" in globalThis)) return;
+    const on = own() !== undefined;
+    label(b, on ? m.hangUp : ctx.session === undefined ? m.callNoSession : m.call);
+    b.setAttribute("aria-pressed", String(on));
+    b.style.color = on ? "var(--error)" : "";
+    b.disabled = !on && ctx.session === undefined;
+    root.append(box);
+  };
+
+  const start = async () => {
+    const { session, cwd } = ctx;
+    // 正在听写
+    if (session === undefined || capture) return;
+    const m = msg(ctx.locale);
+    const at = cwd === undefined ? {} : { cwd };
+    let audio: AudioContext;
+    try {
+      audio = new AudioContext();
+    } catch (e) {
+      return ctx.toast(m.failed(errMsg(e)), "error");
+    }
+    hush();
+    const call: Call = { session, cwd, ctx, draw, hangUp: () => end(), onEvent: (e) => onEvent(e) };
+    const id = ctx.call<string>("voice@1", "call", [audio.sampleRate, session], at);
+    id.catch(() => {});
+    let mine: string | undefined;
+    let stream: MediaStream | undefined;
+    let rec: Recording | undefined;
+    let quiet: ReturnType<typeof setTimeout> | undefined;
+    let over = false;
+    let sound = false;
+    let voiceless = false;
+    /** 用户正在说的时候来的回复：等他说完，还作数再念 */
+    let held: string[] = [];
+    /** 上次看到 jade 在说、又不能边说边听的时刻 */
+    let spoke = -Infinity;
+    /** 上次看到 jade 在说的时刻 */
+    let talked = -Infinity;
+    /** 麦克风去掉了页面自己放的声音 */
+    let clean = false;
+    /** 能边说边听：系统的声音不经过页面，不一定去得掉 */
+    const hears = () => clean && !!known.get(cwd ?? "")?.interrupt && !systemTalking();
+    /** 正在听的这句什么时候出的字；不是 jade 说着的时候开始的就没有 */
+    let during: number | undefined;
+    /** 识别给的字，没有去掉不算的 */
+    let raw = "";
+    /** 没做回声消除的那一路，和它还没用的几块声音：两路一样快，谁先到不一定 */
+    let plain: Recording | undefined;
+    const blocks: Float32Array[] = [];
+    const leak = new Leak();
+    /** 戴着耳机：听没做回声消除的 */
+    let worn = false;
+    /** 这些字不是用户要说的：jade 自己的回声，或者只是在附和 */
+    const ignored = (text: string) => {
+      const from = during;
+      if (from === undefined) return false;
+      if (speaking() && nods(text)) return true;
+      if (!echoes(text, player.spoken.flatMap((s) => (s.end > from - BEFORE_MS ? [s.text] : [])))) return false;
+      // 耳机摘了
+      if (worn) leak.reset();
+      worn = false;
+      return true;
+    };
+    const cutIn = () => {
+      held = [];
+      hush();
+      // 用户要说话了：不等回声
+      spoke = -Infinity;
+    };
+    const it: Capture = { phase: "asking", text: "", silent: false, mic: "", hold: false, level: () => 0, stop: () => end(), cancel: () => end(), call: { talking: () => speaking() && (hears() ? "open" : "deaf"), cutIn } };
+    const tell = () => void (capture === it && show(it));
+    const end = (why?: string, level: "info" | "error" = "error") => {
+      if (over) return;
+      over = true;
+      clearTimeout(quiet);
+      hush();
+      plain?.drop();
+      if (rec) rec.drop();
+      else release(audio, stream);
+      id.then((x) => call.ctx.call("voice@1", "cancel", [x], at)).catch(() => {});
+      listening.delete(call);
+      clearTimeout(call.leaving);
+      if (live === call) live = undefined;
+      if (capture === it) show(undefined);
+      if (why) call.ctx.toast(why, level);
+      call.draw();
+    };
+    const read = (text: string) =>
+      speak(call.ctx, text, () => {
+        // 只说一次
+        if (!voiceless) call.ctx.toast(m.noVoice, "warning");
+        voiceless = true;
+      });
+    live = call;
+    listening.add(call);
+    const onEvent = (e: VoiceEvent) => {
+      if (e.kind === "said") {
+        // 不算的：接下来 hear 给空的字，放着的接着念
+        if (e.id !== mine || ignored(e.text)) return;
+        held = [];
+        hush();
+        it.text = raw = "";
+        tell();
+        call.ctx.send(e.text).catch((err: unknown) => call.ctx.toast(m.failed(errMsg(err)), "error"));
+      } else if (e.kind === "install" || e.kind === "install-natural" || e.session !== session) return;
+      else if (e.kind === "input") {
+        held = [];
+        hush();
+      } else if (e.kind === "say" || e.kind === "waiting") {
+        const text = e.kind === "say" ? e.text : m.allow;
+        if (it.text) held.push(text);
+        else read(text);
+      }
+    };
+    show(it);
+    draw();
+
+    // 一段接一段地给，顺序不会乱
+    let sending: Promise<unknown> = id.then((x) => (mine = x));
+    sending.catch((e: unknown) => end(m.failed(errMsg(e))));
+    const give = (cleaned: Float32Array) => {
+      if (over) return;
+      const other = blocks.shift();
+      if (other) {
+        leak.add(other, player.sounding());
+        worn ||= leak.none();
+      }
+      const samples = worn && other ? other : cleaned;
+      if (speaking()) {
+        talked = Date.now();
+        if (!hears()) spoke = talked;
+      }
+      // jade 在说话：给静音，不把它自己的话听进去。不能不给，那样算挂断了
+      const deaf = Date.now() - spoke < ECHO_MS;
+      if (!deaf && !sound && samples.some((v) => Math.abs(v) >= SOUND)) {
+        sound = true;
+        it.silent = false;
+        tell();
+      }
+      const pcm = toBase64(pcm16([deaf ? new Float32Array(samples.length) : samples]));
+      sending = sending.then(async () => {
+        if (over) return;
+        const text = await call.ctx.call<string | null>("voice@1", "hear", [mine, pcm], at);
+        if (over || typeof text !== "string") return;
+        if (text && !raw) during = Date.now() - talked < LATE_MS ? Date.now() : undefined;
+        raw = text;
+        const words = text && ignored(text) ? "" : text;
+        if (words === it.text) return;
+        if (words && speaking()) {
+          // 开口了：停下。没说成一句话（杂音）时从断的那句接着念
+          held = [...player.rest(), ...held];
+          hush();
+        }
+        it.text = words;
+        tell();
+        // 听到的不是话，或者说完的已经发走了
+        if (!words) for (const t of held.splice(0)) read(t);
+      });
+      sending.catch((e: unknown) => end(m.failed(errMsg(e))));
+    };
+    /** 再开一路没做回声消除的。只在 Chromium 里：别的浏览器同一个麦克风开两次，可能前一次就没声音了。开不了就只用原来的 */
+    const listenPlain = async (first: MediaStream) => {
+      if (!("userAgentData" in navigator)) return;
+      let second: MediaStream | undefined;
+      try {
+        const deviceId = first.getAudioTracks()[0]?.getSettings?.().deviceId;
+        second = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, ...(deviceId ? { deviceId } : {}) } });
+        const off = second.getAudioTracks()[0]?.getSettings?.().echoCancellation === false;
+        const r = !over && off ? await record(audio, second, (x) => void (blocks.push(x) > 3 && blocks.shift()), () => (worn = false)) : undefined;
+        if (over || !r) for (const t of second.getTracks()) t.stop();
+        else plain = r;
+      } catch {
+        for (const t of second?.getTracks() ?? []) t.stop();
+      }
+    };
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+      if (over) return release(audio, stream);
+      const r = await record(audio, stream, give, () => end(m.hungUp));
+      if (over) return r.drop();
+      rec = r;
+      // 有的浏览器写的是去掉哪些声音
+      const echo: unknown = stream.getAudioTracks()[0]?.getSettings?.().echoCancellation;
+      clean = echo === true || echo === "all";
+      if (clean && known.get(cwd ?? "")?.interrupt) void listenPlain(stream);
+    } catch (e) {
+      const name = (e as { name?: string }).name;
+      return end(name === "NotAllowedError" ? m.denied : name === "NotFoundError" ? m.noMic : m.failed(errMsg(e)));
+    }
+    quiet = setTimeout(() => {
+      if (sound) return;
+      it.silent = true;
+      tell();
+    }, CALL_SILENT_MS);
+    Object.assign(it, { phase: "recording", since: Date.now(), mic: stream.getAudioTracks()[0]?.label ?? "", level: rec.level });
+    tell();
+  };
+
+  b.addEventListener("click", () => {
+    const mine = own();
+    if (mine) mine.hangUp();
+    else if (lacksNatural(ctx) && !keepsSystem()) closeMenu = offerNatural(ctx, box, () => void start());
+    else void start();
+  });
+  offerOnRightClick(ctx, b, box, (close) => (closeMenu = close));
+  globalThis.speechSynthesis?.getVoices();
+  const offEvents = ctx.on<VoiceEvent>("voice@1", (e) => e && own()?.onEvent(e));
+  const leave = (c: Call | undefined) => {
+    if (!c || live !== c) return;
+    c.hangUp();
+    ctx.toast(msg(ctx.locale).hungUp);
+  };
+  // 按钮重建了：接着原来的通话
+  if (live && live.session === ctx.session && live.cwd === ctx.cwd) {
+    clearTimeout(live.leaving);
+    Object.assign(live, { ctx, draw });
+  }
+  let { session, cwd } = ctx;
+  const off = ctx.subscribe(() => {
+    if (ctx.session !== session || ctx.cwd !== cwd) {
+      // 看不见的会话不该还在听
+      leave(own());
+      ({ session, cwd } = ctx);
+    }
+    draw();
+  });
+  stateWatchers.add(draw);
+  draw();
+  return () => {
+    stateWatchers.delete(draw);
+    closeMenu?.();
+    off();
+    offEvents();
+    const mine = own();
+    if (mine) mine.leaving = setTimeout(() => leave(mine), HANDOVER_MS);
+  };
+}
+
 export default function (web: WebAPI) {
   const when = (ctx: WebContext) => ctx.cwd !== undefined;
   web.composer({ id: "capture", title: (loc) => msg(loc).dictate, align: "above", when, render: renderCapture });
-  web.composer({ id: "read", title: (loc) => msg(loc).readOff, align: "right", order: 90, when, render: renderReader });
+  // 管的是整个会话，不是往输入框里写东西：放标题栏
+  web.toolbar({ id: "read", title: (loc) => msg(loc).readOff, order: 90, when, render: renderReader });
+  web.toolbar({ id: "call", title: (loc) => msg(loc).call, order: 95, when, render: renderCall });
   web.composer({ id: "dictate", title: (loc) => msg(loc).dictate, align: "right", order: 100, when, render: renderMic });
 }

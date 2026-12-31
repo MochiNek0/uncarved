@@ -143,6 +143,8 @@ export async function main(argv: readonly string[]): Promise<number> {
       process.exit(130);
     }
     lastSigint = now;
+    // 前端自己处理按键和 SIGINT；子命令没有界面，按一次就让它停下，照常关闭宿主
+    if (cliMode) ac.abort(new Error("interrupted"));
   };
   process.on("SIGINT", onSigint);
 
@@ -160,8 +162,8 @@ export async function main(argv: readonly string[]): Promise<number> {
       } catch (e) {
         // 插件抛出的错误经服务层包成 PluginError（带 "plugin <id> (…)" 前缀）；用法错误只给用户看插件自己的消息
         const cause = e instanceof PluginError ? e.cause : e;
-        console.error(cause instanceof Error ? cause.message : String(cause));
-        code = 2;
+        console.error(ac.signal.aborted ? "jade: interrupted" : cause instanceof Error ? cause.message : String(cause));
+        code = ac.signal.aborted ? 130 : 2;
       }
     } else if (!frontend) {
       console.error(noFrontend(host, safe));

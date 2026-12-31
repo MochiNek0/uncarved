@@ -16,18 +16,12 @@ export interface TraceState {
 
 /** 轨迹的几步到了：已有的换掉，新的按 seq 放进去 */
 export function putSteps(t: TraceState, steps: readonly Step[]): void {
-  for (const step of steps) {
-    const at = t.steps.findIndex((x) => x.id === step.id);
-    if (at !== -1) {
-      t.steps[at] = step;
-      continue;
-    }
-    let i = t.steps.length;
-    while (i > 0 && t.steps[i - 1]!.seq > step.seq) i--;
-    t.steps.splice(i, 0, step);
-  }
+  // Map 换掉已有的时位置不变，新的在最后；排序是稳定的，seq 一样的照到的先后。一次来几千步时不用每步从头找
+  const byId = new Map(t.steps.map((x) => [x.id, x]));
+  for (const step of steps) byId.set(step.id, step);
+  t.steps = [...byId.values()].sort((a, b) => a.seq - b.seq);
   if (t.steps.length > MAX_STEPS) {
-    t.steps.splice(0, t.steps.length - MAX_STEPS);
+    for (const old of t.steps.splice(0, t.steps.length - MAX_STEPS)) delete t.details[old.id];
     t.more = true;
   }
 }

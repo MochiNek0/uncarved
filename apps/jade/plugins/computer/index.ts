@@ -19,7 +19,7 @@ import type { Commands } from "../commands/types.ts";
 import type { Models } from "../models/types.ts";
 import type { Renderers } from "../renderers/types.ts";
 import type { SettingField, Settings } from "../settings/types.ts";
-import type { SpeechService } from "../speech/types.ts";
+import type { SpeechService, SpeechState } from "../speech/types.ts";
 import type { Bridge } from "./browser.ts";
 import type { Control, ComputerProgress } from "./delegate.ts";
 import { older as olderVersion } from "./version.ts";
@@ -311,6 +311,9 @@ function browserStatus(): string {
   );
 }
 
+/** 认得哪些语言：日、韩、粤语要另外装 */
+const otherLanguages = ({ languages }: SpeechState): string =>
+  !languages ? "" : languages.installed ? " It knows Chinese, English, Japanese, Korean and Cantonese." : ` It knows Chinese and English; /computer speech languages adds Japanese, Korean and Cantonese (about ${languages.downloadMB} MB).`;
 /** 没有 speech@1（jade/speech 停用了） */
 const NO_SPEECH = "Speech recognition comes from the jade/speech plugin, which is not on.";
 
@@ -405,12 +408,12 @@ export default definePlugin({
 
     ctx.service<Commands>("commands@1")?.register({
       name: "computer",
-      args: "[on|off|speech|browser [hide]|profile [number|auto]]",
+      args: "[on|off|speech [languages]|browser [hide]|profile [number|auto]]",
       description: "computer use (beta): the model sees the screen and uses the mouse and keyboard",
       instant: true,
       async run(args, cmd) {
         const arg = args.trim();
-        if (arg !== "" && arg !== "on" && arg !== "off" && arg !== "speech" && arg !== "browser" && arg !== "browser hide" && !/^profile(\s|$)/.test(arg)) return "usage: /computer [on|off|speech|browser [hide]|profile [number|auto]]";
+        if (arg !== "" && arg !== "on" && arg !== "off" && arg !== "speech" && arg !== "speech languages" && arg !== "browser" && arg !== "browser hide" && !/^profile(\s|$)/.test(arg)) return "usage: /computer [on|off|speech [languages]|browser [hide]|profile [number|auto]]";
         if (platform === undefined) return `Computer use (beta) is not available on ${process.platform}.`;
         if (/^profile(\s|$)/.test(arg)) {
           if (platform !== "windows") return "Working in your own browser through the extension is only available on Windows.";
@@ -445,18 +448,22 @@ export default definePlugin({
                 "Computer use keeps working in this window while it is open; /computer browser hide closes it and goes back to working without a window."
             : "jade's browser closed its window; from the next use it runs without a window again.";
         }
-        if (arg === "speech") {
-          // watch 听声音用的本地转写程序和模型：用户要了才下载
+        if (arg === "speech" || arg === "speech languages") {
+          // watch 听声音用的本地转写程序和模型：用户要了才下载。中英文之外的（日、韩、粤语）是另一个模型
           if (platform !== "windows") return "Hearing the sound in watch is only available on Windows.";
           const speech = ctx.service<SpeechService>("speech@1");
           if (!speech) return NO_SPEECH;
-          if (speech.state().installed) return `Speech recognition is installed in ${speech.state().dir}: watch turns what is said into text on this computer.`;
+          const more = arg === "speech languages";
+          const was = speech.state();
+          if (more && !was.languages) return "This speech recognition has no other languages to install.";
+          if (was.installed && (!more || was.languages?.installed)) return `Speech recognition is installed in ${was.dir}: watch turns what is said into text on this computer.${otherLanguages(was)}`;
           try {
-            await speech.install(cmd.signal, (line) => (cmd.progress ? cmd.progress(line) : cmd.print(line)));
+            await speech.install(cmd.signal, (line) => (cmd.progress ? cmd.progress(line) : cmd.print(line)), more);
           } catch (e) {
             return `Could not install speech recognition: ${e instanceof Error ? e.message : String(e)}`;
           }
-          return `Speech recognition is installed in ${speech.state().dir}. From now on, watch also records the sound playing on the computer and turns what is said into text, on this computer.`;
+          const now = speech.state();
+          return `Speech recognition is installed in ${now.dir}. From now on, watch also records the sound playing on the computer and turns what is said into text, on this computer.${otherLanguages(now)}`;
         }
         const env = process.env.JADE_COMPUTER === "1" ? " JADE_COMPUTER=1 keeps it on whatever config.json says." : "";
         if (!arg) {
@@ -488,6 +495,8 @@ export default definePlugin({
     ctx.effect(() => () => {
       driver?.close();
       driver = undefined;
+      // /computer browser 单独开起来的：没有驱动替它关
+      jadeBrowser?.close();
       stopBrowser();
     });
     const renderers = ctx.service<Renderers>("renderers@1");

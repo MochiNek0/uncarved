@@ -6,7 +6,7 @@
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import type { App } from "../app.ts";
 import type { AskParams, InputParams, SelectParams } from "../protocol.ts";
-import { type Confirm, type Dialog, inlineDialog, shownDialog } from "../store.ts";
+import { type Confirm, type Dialog, overlayDialog } from "../store.ts";
 import { Ask } from "./Ask.tsx";
 import { I } from "./icons.tsx";
 import { hostDetail, hostText, optionText } from "../host-text.ts";
@@ -20,10 +20,7 @@ const m = messages(
 
 export function Dialogs(props: { app: App }) {
   /** 现在该显示的：不属于任何会话的，或者属于正在看的会话的，最早的那个；画在输入框位置的不在这里 */
-  const shown = createMemo(() => {
-    const d = shownDialog(props.app.state);
-    return d?.confirm || !inlineDialog(props.app.state) ? d : undefined;
-  });
+  const shown = createMemo(() => overlayDialog(props.app.state));
   return (
     <Show when={shown()} keyed>
       {(d: Dialog) => (

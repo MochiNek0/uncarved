@@ -40,7 +40,7 @@ const SINC_ZEROS = 16;
 
 /**
  * 重采样到 16 kHz：加 Hann 窗的 sinc 插值，降采样时截止频率跟着降到新的奈奎斯特频率。
- * 只做线性插值时，分离后残留的镲片、高频混进人声的频段，VAD 又把句子连成一片了（实测 -12 dB 的那段，最后两句并成一句）
+ * 只做线性插值时，镲片之类的高频会混进人声的频段，VAD 容易把句子连成一片
  */
 function resample(x: Float32Array, rate: number): Float32Array {
   const ratio = RATE / rate;

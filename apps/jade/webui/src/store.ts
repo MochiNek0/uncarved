@@ -83,6 +83,12 @@ export const inlineDialog = (a: AppState): Dialog | undefined => {
   return d && d.session !== undefined && a.sessions[d.session] ? d : undefined;
 };
 
+/** 盖在窗口上的对话框：窗口自己问的确认、不属于开着的会话的 */
+export const overlayDialog = (a: AppState): Dialog | undefined => {
+  const d = shownDialog(a);
+  return d?.confirm || !inlineDialog(a) ? d : undefined;
+};
+
 export interface Toast {
   key: number;
   message: string;
