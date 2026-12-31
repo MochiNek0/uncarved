@@ -10,6 +10,9 @@ import { readOffice } from "../plugins/office/read.ts";
 import type { Roles } from "../plugins/roles/types.ts";
 import { relsXml, zip } from "./office-fixture.ts";
 import { msg, resultText, say, scripted, turn, use } from "./scripted-host.ts";
+import { useCleanHome } from "./clean-home.ts";
+
+useCleanHome();
 
 const SKILL = path.resolve(import.meta.dir, "../plugins/documents/skills/office-files");
 const dir = await mkdtemp(path.join(os.tmpdir(), "jade-office-write-"));

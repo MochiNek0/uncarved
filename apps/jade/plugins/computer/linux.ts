@@ -1998,7 +1998,8 @@ export function installGnomeExtension(): string | undefined {
 /** /computer 里给 Linux 用户看的说明：GNOME 的 Wayland 会话里扩展没启用时怎么启用 */
 export function linuxNotes(): string {
   if (!wayland() || !gnome()) return "";
-  const enabled = spawnSync("gnome-extensions", ["info", GNOME_EXTENSION_UUID], { encoding: "utf8" }).stdout ?? "";
+  // LC_ALL：下面按英文认，中文等系统上它会翻译（"状态：活动"）
+  const enabled = spawnSync("gnome-extensions", ["info", GNOME_EXTENSION_UUID], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } }).stdout ?? "";
   if (/State:\s*(ENABLED|ACTIVE)/i.test(enabled)) return "";
   return (
     `On GNOME (Wayland) the model can only click controls by position once jade's GNOME Shell extension is on; ` +

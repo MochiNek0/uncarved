@@ -10,6 +10,9 @@ import { PassThrough, Writable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
 import { PluginHost, type Frontend } from "../src/index.ts";
 import { terminal } from "../plugins/tui/frontend.ts";
+import { useCleanHome } from "./clean-home.ts";
+
+useCleanHome();
 
 const BUNDLED = path.resolve(import.meta.dir, "../plugins");
 const g = globalThis as { __hold?: Promise<void>; __script?: unknown[]; __requests?: { messages: { content: { kind: string; text?: string }[] }[] }[] };

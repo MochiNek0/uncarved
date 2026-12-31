@@ -1281,7 +1281,7 @@ function StatusBar(props: { app: App }) {
   const costPlugin = () => statusKeys().find((p) => s()?.status[p]?.role === "cost");
   const statusKey = (plugin: string) => (plugin === compactPlugin() ? "compact" : plugin === costPlugin() ? "money" : `status:${plugin}`);
   /** 花费那段：role === "cost" 的 short 只是金额，前面的"花费"按界面语言写；没有 short 时照原文 */
-  const statusText = (seg: StatusSegment) => (seg.role === "cost" && seg.short ? m().spentMoney(seg.short) : seg.text);
+  const statusText = (seg: StatusSegment) => (seg.role === "cost" && seg.short ? m().spentMoney(seg.short) : hostText(seg.text));
   /** 一段现在文字是什么；没有这一段时 undefined（也用来判断该不该收起） */
   const part = (key: string): StatusPart | undefined => {
     const statusOf = (plugin: string): StatusPart | undefined => {

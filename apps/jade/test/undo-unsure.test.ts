@@ -88,3 +88,30 @@ test("an index.lock left by a git that was killed does not stop later snapshots;
   expect(second).not.toBe(first);
   expect(existsSync(left)).toBe(false);
 });
+
+// git 按系统语言翻译报错（机器上没装中文 locale 或 git 的翻译时仍是英文，这条也该通过）
+test.skipIf(process.platform !== "win32" && process.getuid?.() === 0)("git's errors are understood when the system language is not English", async () => {
+  const cwd = await dir("jade-undo-locale-");
+  const home = await dir("jade-undo-home-");
+  execFileSync("git", ["init", "-q"], { cwd });
+  const old = path.join(cwd, "旧文件.txt");
+  await writeFile(old, "precious\n");
+  const unlock = await lock(old);
+  const before = { LC_ALL: process.env.LC_ALL, LANGUAGE: process.env.LANGUAGE };
+  Object.assign(process.env, { LC_ALL: "zh_CN.UTF-8", LANGUAGE: "zh_CN:zh" });
+  try {
+    const snaps = snapshotsAt(path.join(home, "s1"), cwd, path.join(home, "shadows"));
+    const tree = (await snaps.take())!;
+    await snaps.save({ toolUseId: "t1", tree, at: Date.now() });
+    await unlock();
+    await snaps.close("t1");
+    const { changes, kept } = await snaps.changes((await snaps.list())[0]!);
+    expect(changes).toEqual([]);
+    expect(kept).toEqual([old]);
+  } finally {
+    for (const [k, v] of Object.entries(before)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});

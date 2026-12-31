@@ -16,6 +16,9 @@ import { parseSource, treeHash, type SessionManager, type Sources, type UI } fro
 import { featureHost, msg, reply, results, tempDir, textOf, use } from "./feature-host.ts";
 import { plain as plainText } from "../plugins/tui/screen.ts";
 import type { Text } from "@uncarved/jade-api";
+import { useCleanHome } from "./clean-home.ts";
+
+useCleanHome();
 /** 插件给的是带样式的文字（Text）：只比文字 */
 const shown = (r: unknown) => plainText(r as Text);
 

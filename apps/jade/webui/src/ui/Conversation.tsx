@@ -7,7 +7,7 @@ import { createContext, createEffect, createMemo, createSignal, For, Index, type
 import { createStore } from "solid-js/store";
 import type { App } from "../app.ts";
 import { intlLocale, locale, messages } from "../i18n.ts";
-import { hostText } from "../host-text.ts";
+import { hostLine } from "../host-text.ts";
 import { runTime } from "../format.ts";
 import { mathVersion, newStreamed, onCodeAction, renderMarkdown, streamMarkdown } from "../markdown.ts";
 import { fileExists, linkPath, type PanelHost } from "../panel.ts";
@@ -952,7 +952,7 @@ function EventCard(props: { app: App; s: SessionState; item: Of<"event">; row?: 
           <I.event />
         </span>
         <span class="call">
-          <Txt t={typeof props.item.line === "string" ? hostText(props.item.line) : props.item.line} />
+          <Txt t={hostLine(props.item.line)} />
         </span>
       </div>
       <Show when={open()}>
