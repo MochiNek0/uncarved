@@ -306,8 +306,7 @@ const panel: PanelHost = {
 const m = messages(
   {
     addFolder: "Add a folder",
-    attachImages: "Attach images",
-    images: "Images",
+    attachFiles: "Attach images or files",
     pluginLoadFailed: (id: string, err: string) => `Plugin ${id} failed to load: ${err}`,
     infoFailed: "Could not reach jade --web; check that jade is running and reload.",
     unauthorized: "Open the address that jade --web printed (the one with ?token=). Each start of jade --web uses a new one.",
@@ -315,8 +314,7 @@ const m = messages(
   },
   {
     addFolder: "添加文件夹",
-    attachImages: "附加图片",
-    images: "图片",
+    attachFiles: "附加图片或文件",
     pluginLoadFailed: (id, err) => `插件 ${id} 的界面加载失败：${err}`,
     infoFailed: "连不上 jade --web；请确认 jade 正在运行并刷新页面。",
     unauthorized: "请打开 jade --web 打印的网址（带 ?token= 的那个）。每次启动 jade --web 都会换一个。",
@@ -542,7 +540,7 @@ async function readImage(path: string) {
 
 const shellFiles: Files = {
   async pick() {
-    const picked = await open({ multiple: true, title: m().attachImages, filters: [{ name: m().images, extensions: Object.keys(MEDIA) }] });
+    const picked = await open({ multiple: true, title: m().attachFiles });
     return Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
   },
   readImage,

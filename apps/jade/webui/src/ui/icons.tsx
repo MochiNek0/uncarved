@@ -12,6 +12,7 @@ import RefreshCw from "lucide-solid/icons/refresh-cw";
 import Bot from "lucide-solid/icons/bot";
 import Brain from "lucide-solid/icons/brain";
 import BriefcaseBusiness from "lucide-solid/icons/briefcase-business";
+import Calendar from "lucide-solid/icons/calendar";
 import Check from "lucide-solid/icons/check";
 import ChevronDown from "lucide-solid/icons/chevron-down";
 import ChevronLeft from "lucide-solid/icons/chevron-left";
@@ -33,6 +34,7 @@ import Gauge from "lucide-solid/icons/gauge";
 import GitBranch from "lucide-solid/icons/git-branch";
 import Hash from "lucide-solid/icons/hash";
 import Info from "lucide-solid/icons/info";
+import Layers from "lucide-solid/icons/layers";
 import LoaderCircle from "lucide-solid/icons/loader-circle";
 import MessageCircleQuestion from "lucide-solid/icons/message-circle-question-mark";
 import MessageSquare from "lucide-solid/icons/message-square";
@@ -133,6 +135,8 @@ export const I = {
   jobs: make(BriefcaseBusiness),
   menu: make(ChevronDown),
   mode: make(Shield),
+  /** 会话的模式（标准、聊天……，jade/roles） */
+  role: make(Layers),
   model: make(Cpu),
   new: make(Plus),
   open: make(ExternalLink),
@@ -150,6 +154,7 @@ export const I = {
   warning: make(TriangleAlert),
   /** 定时任务；立即运行、暂停 */
   schedule: make(Clock),
+  calendar: make(Calendar),
   run: make(Play),
   pause: make(Pause),
   plugin: make(Puzzle),

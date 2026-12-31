@@ -103,7 +103,7 @@ function render(root: HTMLElement, ctx: WebContext): () => void {
     button.title = open() ? msg(ctx.locale).hint : msg(ctx.locale).fixed;
     button.setAttribute("aria-label", `${msg(ctx.locale).title}: ${text(role.title, ctx.locale)}`);
     button.setAttribute("aria-disabled", String(!open()));
-    button.replaceChildren(ctx.icon("compass"), " ", h("span", "label", text(role.title, ctx.locale)), ...(open() ? [" ", ctx.icon("menu", { size: 13 })] : []));
+    button.replaceChildren(ctx.icon("role"), " ", h("span", "label", text(role.title, ctx.locale)), ...(open() ? [" ", ctx.icon("menu", { size: 13 })] : []));
     if (!open()) close?.();
   };
 

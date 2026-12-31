@@ -20,7 +20,14 @@ export interface When {
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
-const dateOf = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+/** YYYY-MM-DD，本机时区 */
+export const dateOf = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+/** 日历上一个月的格子：周一在前，六行，前后用相邻月份的日子补满；month 从 0 数 */
+export function monthDays(year: number, month: number): Date[] {
+  const lead = (new Date(year, month, 1).getDay() + 6) % 7;
+  return Array.from({ length: 42 }, (_, i) => new Date(year, month, 1 - lead + i));
+}
 
 /** 新建时的默认：每天 09:00 */
 export function defaultWhen(now = new Date()): When {

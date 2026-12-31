@@ -76,7 +76,7 @@ Make it look like the rest of jade, in light and dark:
 - Plain `<button>` is styled already; classes `primary`, `danger` and `link` exist.
 - Colours only from variables: `--fg`, `--fg-dim`, `--bg`, `--bg-card`, `--bg-hover`, `--border`, `--accent`, `--on-accent`, `--ok`, `--warn`, `--error`, `--link`.
 - Sizes: `--text-xs`, `--text-sm`, `--text-md`, `--text-lg`; `--radius-sm`, `--radius-md`; `--mono`. Spacing in steps of 4 px.
-- Icons with `ctx.icon("name")`, no emoji. Names include: file, folder, search, settings, schedule, info, warning, error, done, run, pause, stop, new, remove, pencil, copy, download, more, open, changes, chat, tool, plugin, terminal, compass, model, price.
+- Icons with `ctx.icon("name")`, no emoji. Names include: file, folder, search, settings, schedule, info, warning, error, done, run, pause, stop, new, remove, pencil, copy, download, more, open, changes, chat, tool, plugin, terminal, compass, role, model, price.
 - Put a `<style>` element inside `el`, with class names that start with the plugin's name.
 - Set text with `textContent`, never `innerHTML` with data in it.
 - Show loading, empty and error states. It has to work at a width of 400 px.

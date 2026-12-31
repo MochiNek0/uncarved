@@ -4397,6 +4397,94 @@ dl.meta dd {
 .sched-when .form-field.wide {
   flex: 1 1 100%;
 }
+/* 日期、时刻：输入框里是浏览器的分段打字，图标和弹出的面板是自己的（plugins/schedule/picker.ts） */
+.picker-field {
+  position: relative;
+  display: inline-flex;
+  align-self: flex-start;
+}
+.provider-card .picker-field.own input[type] {
+  padding-right: 36px;
+}
+.picker-field.own input::-webkit-calendar-picker-indicator {
+  display: none;
+}
+.picker-field > .icon-button {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  translate: 0 -50%;
+}
+.menu-pop.picker-pop {
+  min-width: 0;
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+  padding: 8px;
+}
+.picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+.picker-title {
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+.picker-days {
+  display: grid;
+  grid-template-columns: repeat(7, 32px);
+  gap: 2px;
+}
+.picker-weekday {
+  text-align: center;
+  font-size: var(--text-xs);
+  line-height: 24px;
+  color: var(--fg-dim);
+}
+.picker-day,
+.picker-cell {
+  flex: none;
+  height: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  background: none;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+.picker-day.other {
+  color: var(--fg-dim);
+}
+.picker-day.today {
+  border-color: var(--border);
+}
+.picker-day:focus-visible,
+.picker-cell:focus-visible {
+  border-color: var(--accent);
+}
+.picker-day.on,
+.picker-day.on:hover:not(:disabled),
+.picker-cell.on,
+.picker-cell.on:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.menu-pop.picker-pop.time {
+  display: flex;
+  gap: 4px;
+}
+.picker-column {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 56px;
+  height: 222px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
 .sched-days {
   display: flex;
   gap: 4px;
@@ -5255,8 +5343,7 @@ button.small {
   gap: 4px;
   font-weight: 400;
 }
-.provider-card input:not([type="checkbox"]):not([type="radio"]),
-.provider-card select {
+.provider-card input:not([type="checkbox"]):not([type="radio"]) {
   height: 34px;
   padding: 0 12px;
   border: 1px solid var(--border);
@@ -5268,8 +5355,7 @@ button.small {
   min-width: 0;
   outline: none;
 }
-.provider-card input:not([type="checkbox"]):not([type="radio"]):focus,
-.provider-card select:focus {
+.provider-card input:not([type="checkbox"]):not([type="radio"]):focus {
   border-color: var(--accent);
 }
 .provider-card input.mono,
@@ -5360,7 +5446,7 @@ button.small {
   font-size: var(--text-xs);
   color: var(--fg-dim);
 }
-/* 能不能看图的选择：按钮和旁边的输入框一样高、一样的框，弹出的是和别处一样的菜单 */
+/* 表单里的选择（代替系统的下拉框）：按钮和旁边的输入框一样高、一样的框，弹出的是和别处一样的菜单 */
 .select-menu > .menu-button {
   width: 100%;
   height: 34px;
@@ -5379,6 +5465,25 @@ button.small {
 }
 .select-menu .menu-item.on .hint {
   color: var(--fg-dim);
+}
+.select-menu .hint {
+  overflow-wrap: anywhere;
+}
+/* 文件夹的路径长：占满按钮，放不下的省略 */
+.sched-editor .select-menu .menu-button .label {
+  flex: 1;
+  min-width: 0;
+  max-width: none;
+  text-align: left;
+}
+.sched-editor .select-menu .menu-pop {
+  max-width: 100%;
+}
+.set-item > .select-menu {
+  min-width: 0;
+}
+.set-item > .select-menu .menu-button .label {
+  max-width: 260px;
 }
 .model-empty {
   padding: 16px;

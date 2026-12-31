@@ -2,7 +2,7 @@
 
 import { expect, test } from "bun:test";
 import path from "node:path";
-import { defaultWhen, fromCron, onceAt, toCron, type When } from "../plugins/schedule/when.ts";
+import { dateOf, defaultWhen, fromCron, monthDays, onceAt, toCron, type When } from "../plugins/schedule/when.ts";
 
 const w = (p: Partial<When>): When => ({ ...defaultWhen(new Date(2026, 11, 17)), ...p });
 
@@ -84,4 +84,19 @@ test("next runs across daylight saving changes are never in the past", async () 
   // 豪勋爵岛只拨半小时：2026-04-05 的 01:30-02:00 走两遍（第二遍从 15:00Z）；加尔各答差半小时、没有夏令时
   expect(await run("Australia/Lord_Howe", [["*/10 * * * *", "2026-04-04T15:05:00Z"], ["40 1 * * *", "2026-04-04T15:05:00Z"]])).toEqual(["Australia/Lord_Howe", "2026-04-04T15:10:00.000Z", "2026-04-05T15:10:00.000Z"]);
   expect((await run("Asia/Kolkata", [["0 9 * * *", "2026-04-04T15:05:00Z"]]))[1]).toBe("2026-04-05T03:30:00.000Z");
+});
+
+test("the calendar shows six weeks from Monday, filled with the neighbouring months", () => {
+  // 2026 年 12 月 1 日是周二；2027 年 2 月 1 日是周一；2026 年 11 月 1 日是周日
+  for (const [y, m, first, last] of [
+    [2026, 11, "2026-11-30", "2027-01-10"],
+    [2027, 1, "2027-02-01", "2027-03-14"],
+    [2026, 10, "2026-10-26", "2026-12-06"],
+  ] as const) {
+    const days = monthDays(y, m);
+    expect(days.length).toBe(42);
+    expect(days[0]!.getDay()).toBe(1);
+    expect([dateOf(days[0]!), dateOf(days[41]!)]).toEqual([first, last]);
+    expect(new Set(days.map(dateOf)).size).toBe(42);
+  }
 });

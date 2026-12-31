@@ -5,6 +5,7 @@
 import type { ScheduledTask } from "./types.ts";
 import type { WebAPI, WebContext } from "@uncarved/jade-api/web";
 import { PRESETS, requestOf } from "./presets.ts";
+import { dateField, type Picker, timeField } from "./picker.ts";
 import { scheduleError } from "./zh.ts";
 import { defaultWhen, type Freq, fromCron, onceAt, toCron, type When } from "./when.ts";
 
@@ -40,6 +41,10 @@ const EN = {
   freq: (f: Freq) => ({ daily: "Daily", weekdays: "Weekdays", weekly: "Weekly", hourly: "Hourly", once: "Once", custom: "Custom" })[f],
   time: "Time",
   date: "Date",
+  prevMonth: "Previous month",
+  nextMonth: "Next month",
+  hourLabel: "Hour",
+  minuteLabel: "Minute",
   days: "Days",
   minute: "Minute of the hour",
   cron: "Cron (minute hour day month weekday, local time)",
@@ -108,6 +113,10 @@ const ZH: typeof EN = {
   freq: (f) => ({ daily: "每天", weekdays: "工作日", weekly: "每周", hourly: "每小时", once: "一次", custom: "自定义" })[f],
   time: "时刻",
   date: "日期",
+  prevMonth: "上个月",
+  nextMonth: "下个月",
+  hourLabel: "时",
+  minuteLabel: "分",
   days: "星期",
   minute: "每小时的第几分",
   cron: "Cron（分 时 日 月 星期，本机时间）",
@@ -355,19 +364,50 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
       title = nameInput.value;
     });
 
-    const folderSelect = h("select");
-    folderSelect.disabled = task !== undefined;
-    folderSelect.title = task ? m.folderFixed : selectedFolder;
+    // 和别处一样的菜单，不用系统的下拉框
+    // 按钮上只写文件夹名（完整的路径截断后几个看着一样），路径在菜单里和提示里
+    const folderName = (f: string) => f.split(/[\\/]/).filter(Boolean).at(-1) ?? f;
+    const folderLabel = h("span", { className: "label", text: folderName(selectedFolder) });
+    const folderButton = h("button", { className: "menu-button", title: task ? `${selectedFolder}\n${m.folderFixed}` : selectedFolder, disabled: task !== undefined, ariaLabel: `${m.folder}: ${selectedFolder}` }, folderLabel, ctx.icon("menu", { size: 13 }));
+    folderButton.setAttribute("aria-haspopup", "menu");
+    folderButton.setAttribute("aria-expanded", "false");
+    const folderSelect = h("div", { className: "menu select-menu" }, folderButton);
     const folderChoices = ctx.folders.includes(selectedFolder) ? ctx.folders : [selectedFolder, ...ctx.folders];
-    for (const f of folderChoices) {
-      const opt = h("option", { text: f });
-      opt.value = f;
-      folderSelect.append(opt);
-    }
-    folderSelect.value = selectedFolder;
-    folderSelect.addEventListener("change", () => {
-      selectedFolder = folderSelect.value;
-      folderSelect.title = selectedFolder;
+    let closeFolders: (() => void) | undefined;
+    folderButton.addEventListener("click", () => {
+      if (closeFolders) return closeFolders();
+      closeFolders = ctx.menu(
+        folderSelect,
+        (el, done) => {
+          const list = h("div", { className: "menu-list" });
+          for (const f of folderChoices) {
+            const on = f === selectedFolder;
+            const item = h(
+              "button",
+              { className: `menu-item ${on ? "on" : ""}` },
+              h("span", { className: "check" }, on && ctx.icon("done")),
+              h("span", { className: "menu-text" }, h("span", { text: folderName(f) }), h("span", { className: "hint", text: f })),
+            );
+            item.addEventListener("click", () => {
+              selectedFolder = f;
+              folderLabel.textContent = folderName(f);
+              folderButton.title = f;
+              folderButton.setAttribute("aria-label", `${m.folder}: ${f}`);
+              done();
+              folderButton.focus();
+            });
+            list.append(item);
+          }
+          el.append(list);
+        },
+        {
+          onClose: () => {
+            closeFolders = undefined;
+            folderButton.setAttribute("aria-expanded", "false");
+          },
+        },
+      );
+      folderButton.setAttribute("aria-expanded", "true");
     });
 
     card.append(
@@ -375,7 +415,7 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
         "div",
         { className: "form-grid sched-grid" },
         h("label", { className: "form-field" }, h("span", { className: "form-label", text: m.name }), nameInput),
-        h("label", { className: "form-field" }, h("span", { className: "form-label", text: m.folder }), folderSelect),
+        h("div", { className: "form-field" }, h("span", { className: "form-label", text: m.folder }), folderSelect),
       ),
     );
 
@@ -436,7 +476,13 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
       }, 300);
     };
 
+    let pickers: Picker[] = [];
+    const closePickers = () => {
+      for (const p of pickers) p.close();
+      pickers = [];
+    };
     const renderWhenControls = () => {
+      closePickers();
       for (const [f, btn] of freqButtons) btn.className = when.freq === f ? "on" : "";
       whenBox.textContent = "";
       if (when.freq === "weekly") {
@@ -454,22 +500,20 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
         whenBox.append(h("div", { className: "form-field" }, h("span", { className: "form-label", text: m.days }), dayWrap));
       }
       if (when.freq === "once") {
-        const dateIn = h("input", { type: "date" });
-        dateIn.value = when.date;
-        dateIn.addEventListener("input", () => {
-          when = { ...when, date: dateIn.value };
+        const date = dateField(ctx, when.date, { ...m, label: m.date, days }, (v) => {
+          when = { ...when, date: v };
           schedulePreview();
         });
-        whenBox.append(h("label", { className: "form-field" }, h("span", { className: "form-label", text: m.date }), dateIn));
+        pickers.push(date);
+        whenBox.append(h("div", { className: "form-field" }, h("span", { className: "form-label", text: m.date }), date.node));
       }
       if (["daily", "weekdays", "weekly", "once"].includes(when.freq)) {
-        const timeIn = h("input", { type: "time" });
-        timeIn.value = when.time;
-        timeIn.addEventListener("input", () => {
-          when = { ...when, time: timeIn.value };
+        const time = timeField(ctx, when.time, { ...m, label: m.time, days }, (v) => {
+          when = { ...when, time: v };
           schedulePreview();
         });
-        whenBox.append(h("label", { className: "form-field" }, h("span", { className: "form-label", text: m.time }), timeIn));
+        pickers.push(time);
+        whenBox.append(h("div", { className: "form-field" }, h("span", { className: "form-label", text: m.time }), time.node));
       }
       if (when.freq === "hourly") {
         const minIn = h("input", { type: "number" });
@@ -602,6 +646,8 @@ function renderSchedulesPage(root: HTMLElement, ctx: WebContext): () => void {
       node: card,
       cleanup: () => {
         closed = true;
+        closeFolders?.();
+        closePickers();
         clearTimeout(previewTimer);
       },
     };

@@ -7,6 +7,7 @@ import { intlLocale, messages } from "../i18n.ts";
 import { qr } from "../qr.ts";
 import { visible } from "../prefs.ts";
 import { I } from "./icons.tsx";
+import { Menu } from "./Menu.tsx";
 import { Toggle } from "./Settings.tsx";
 
 const m = messages(
@@ -119,6 +120,9 @@ export interface RemoteHost {
 
 const POLL_MS = 2_000;
 const when = (at: number) => new Date(at).toLocaleString(intlLocale(), { dateStyle: "medium", timeStyle: "short" });
+
+/** 选网卡的按钮上写的 */
+const cardText = (c?: { iface: string; address: string }) => c && `${c.iface} · ${c.address}`;
 
 function Qr(props: { text: string }) {
   const grid = createMemo(() => {
@@ -284,9 +288,38 @@ export function RemotePage(props: { host: RemoteHost; toast: (message: string) =
                 <Show when={p.lan.choices.length > 1}>
                   <div class="set-item">
                     <div class="set-row-title">{m().card}</div>
-                    <select value={p.lan.iface} disabled={busy()} onChange={(e) => void setLan(true, e.currentTarget.value)}>
-                      <For each={p.lan.choices}>{(c) => <option value={c.iface}>{`${c.iface} · ${c.address}`}</option>}</For>
-                    </select>
+                    <Menu
+                      class="select-menu"
+                      align="right"
+                      title={m().card}
+                      disabled={busy()}
+                      button={
+                        <>
+                          <span class="label">{cardText(p.lan.choices.find((c) => c.iface === p.lan.iface)) ?? p.lan.iface}</span>
+                          <I.menu size={13} />
+                        </>
+                      }
+                    >
+                      {(close) => (
+                        <div class="menu-list">
+                          <For each={p.lan.choices}>
+                            {(c) => (
+                              <button class={`menu-item ${c.iface === p.lan.iface ? "on" : ""}`} onClick={() => (close(), c.iface !== p.lan.iface && void setLan(true, c.iface))}>
+                                <span class="check">
+                                  <Show when={c.iface === p.lan.iface}>
+                                    <I.done />
+                                  </Show>
+                                </span>
+                                <span class="menu-text">
+                                  <span>{c.iface}</span>
+                                  <span class="hint">{c.address}</span>
+                                </span>
+                              </button>
+                            )}
+                          </For>
+                        </div>
+                      )}
+                    </Menu>
                   </div>
                 </Show>
                 <Address origin={origin()} lan={true} />

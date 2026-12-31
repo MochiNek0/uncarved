@@ -1,13 +1,13 @@
 // 输入框：回车发送（和终端里一样：命令、简写、模型工作时并进这一轮、否则排队，都在 jade 那边），Shift+回车换行，
 // Esc 中止（session/abort）。插件改输入框（draft/set、draft/insert）时照着改；变了就告诉 jade（draft/changed）。
 // "/" 开头时列命令，打了补全的触发字符（例如 "@"）时列候选（desktop.md 5.2、5.3）；图片可以粘贴、选、拖进来，
-// 拖进来的别的文件插入 "@路径"（由 jade/mentions 处理）。
+// 桌面版选的、拖进来的别的文件插入 "@路径"（由 jade/mentions 处理）。
 // 没发出去的字和图片按会话记着：换到别的会话再回来还在。平时三行，右上角的按钮把它放大，写长的要求时看得全
 
 import { createPathRanker, mentionAt, mentionDir, mentionText } from "../mentions.ts";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import type { App, Attachment } from "../app.ts";
-import { composing, type Draft, drafts, giveBack, type Taker, takers } from "../drafts.ts";
+import { appendDraft, composing, type Draft, drafts, giveBack, type Taker, takers } from "../drafts.ts";
 import { hostText } from "../host-text.ts";
 import { locale, messages } from "../i18n.ts";
 import { sendableImage } from "../images.ts";
@@ -32,7 +32,6 @@ const m = messages(
     remove: "Remove",
     toAccept: "to accept",
     useHint: "Use this",
-    attach: "Attach images",
     attachFiles: "Attach images or files",
     uploading: (percent: number) => `Uploading ${percent}%`,
     uploadFailed: "Upload failed",
@@ -52,7 +51,6 @@ const m = messages(
     remove: "移除",
     toAccept: "接受",
     useHint: "用这条",
-    attach: "附加图片",
     attachFiles: "附加图片或文件",
     uploading: (percent) => `正在上传 ${percent}%`,
     uploadFailed: "上传失败",
@@ -68,7 +66,7 @@ const m = messages(
 /** 列表最多显示这么多行 */
 const SHOWN = 12;
 
-/** 外壳给的：桌面版选图片（给路径）、按路径读图片、听拖进窗口的文件；浏览器选任何文件，图片以外的传到 jade 这台电脑上 */
+/** 外壳给的：桌面版选文件（给路径）、按路径读图片、听拖进窗口的文件；浏览器选任何文件，图片以外的传到 jade 这台电脑上 */
 export interface Files {
   pick(): Promise<(string | File)[]>;
   upload?: SendFile;
@@ -327,6 +325,24 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
     if (img) URL.revokeObjectURL(img.url);
     setImages(images().filter((_, n) => n !== i));
   };
+  /** 图片以外的文件在这台电脑上：在光标处插入 "@路径"。先记住加给哪个，同 adder */
+  const mentioner = () => {
+    const key = draftKey();
+    const ws0 = ws();
+    const cwd = w()?.cwd;
+    const { app } = props;
+    return (paths: string[]) => {
+      if (!paths.length) return;
+      const add = paths.map((p) => mentionText("@", relative(p, cwd))).join(" ");
+      if (key !== currentKey) return appendDraft(app.draftHome(key, ws0), `${add} `);
+      const c = cursor();
+      const before = text().slice(0, c);
+      const lead = before && !/\s$/.test(before) ? " " : "";
+      set(`${before}${lead}${add} ${text().slice(c)}`, c + lead.length + add.length + 1);
+      // 改了内容以后浏览器把光标放到最后：放回插进去的后面
+      queueMicrotask(() => area.setSelectionRange(cursor(), cursor()));
+    };
+  };
   const readPaths = async (paths: (string | File)[], add = adder()) => {
     const host = props.files;
     const { app } = props;
@@ -349,8 +365,11 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
   };
   const attach = async () => {
     const add = adder();
-    const paths = (await props.files?.pick()) ?? [];
-    await readPaths(paths, add);
+    const refer = mentioner();
+    const picked = (await props.files?.pick()) ?? [];
+    const isOther = (p: string | File): p is string => typeof p === "string" && !IMAGE.test(p);
+    refer(picked.filter(isOther));
+    await readPaths(picked.filter((p) => !isOther(p)), add);
     // 手机上不弹键盘：看得见刚加的图片
     if (!touch()) area.focus();
   };
@@ -373,11 +392,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
       void readPaths(paths.filter((p) => IMAGE.test(p)));
       const others = paths.filter((p) => !IMAGE.test(p));
       if (!others.length) return;
-      const c = cursor();
-      const add = others.map((p) => mentionText("@", relative(p, w()?.cwd))).join(" ");
-      const before = text().slice(0, c);
-      const lead = before && !/\s$/.test(before) ? " " : "";
-      set(`${before}${lead}${add} ${text().slice(c)}`, c + lead.length + add.length + 1);
+      mentioner()(others);
       area.focus();
     });
     onCleanup(off);
@@ -573,7 +588,7 @@ export function Composer(props: { app: App; s?: SessionState; files?: Files }) {
         <ComposerSlots app={props.app} align="above" />
         <div class="input-actions">
           <Show when={props.files}>
-            <button class="icon-button" title={props.files!.upload ? m().attachFiles : m().attach} onClick={() => void attach()}>
+            <button class="icon-button" title={m().attachFiles} onClick={() => void attach()}>
               <I.attach />
             </button>
           </Show>

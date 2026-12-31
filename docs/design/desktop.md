@@ -153,7 +153,7 @@ type FileChange = { path: string; status: "added" | "modified" | "deleted"; adde
 | `session/unqueue` | `{ session }` | `{}` | 排队的消息放回输入框（`draft/set`） |
 | `draft/changed` | `{ session, text }`（通知） | — | 输入框变了，节流 200 ms（每个会话各自节流，200 ms 内换到别的会话时前一个的也照样发出）。`Draft.text()` 是同步的，jade 这一侧只能读这份副本 |
 
-- **附件：** 图片走 `images`；拖进来的文件（不是图片）外壳在输入框里插入 `@路径`，由 `jade/mentions` 照常处理，协议不另加。`InputController.submit` 要加一个可选的图片参数，排队和并进这一轮的消息也带着图片（jade-api 加可选参数）。
+- **附件：** 图片走 `images`；选的、拖进来的文件（不是图片）外壳在输入框里插入 `@路径`，由 `jade/mentions` 照常处理，协议不另加。`InputController.submit` 要加一个可选的图片参数，排队和并进这一轮的消息也带着图片（jade-api 加可选参数）。
 - **@ 引用：** 输入框里打 `@` 用 `completions/candidates` 补全路径，和终端一样。
 
 "排队、并进这一轮、简写、命令、esc"这段逻辑是 `commands@1.input(...)`（`jade/commands` 的 `InputController`，原来写在 `tui/frontend.ts` 的 `run` 里，后来放在 `@uncarved/jade-api/frontend`，2026-12-21 按 decoupling.md 4.1 搬进提供者），tui 和 desktop 共用。做成服务而不是共用模块，是因为内置插件之间只能 `import type`（`test/boundaries.test.ts`），第三方前端也经服务用同一份。前端只实现 `InputView`（怎么显示忙、排队的消息、提示、命令的输出、输入框）。

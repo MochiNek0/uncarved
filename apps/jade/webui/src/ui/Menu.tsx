@@ -31,6 +31,7 @@ export function keepInView(pop: HTMLElement): void {
 export function Menu(props: {
   button: JSX.Element;
   title?: string;
+  disabled?: boolean;
   class?: string;
   align?: "left" | "right";
   up?: boolean;
@@ -89,6 +90,7 @@ export function Menu(props: {
       <button
         class="menu-button"
         title={props.title}
+        disabled={props.disabled}
         onPointerEnter={() => props.onPrefetch?.()}
         onFocus={() => props.onPrefetch?.()}
         onClick={() => {
