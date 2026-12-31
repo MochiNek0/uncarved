@@ -123,6 +123,8 @@
     faults.json                # 连续崩溃记录
     schedules.json             # 定时任务
     suggest.json               # /suggest 的开关和模型（盖过 config.json）
+  speech/                      # 语音识别的程序和模型（用到时才下载，约 150 MB）
+  voice/                       # 更自然的朗读声音（你同意后才下载，约 11 MB）
   cache/
     activity.json              # jade/activity 方块图的缓存（旧版叫 desktop-activity.json，可以删）
 ./.jade/                       # 项目层（随代码仓库分发）

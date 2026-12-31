@@ -15,7 +15,11 @@ jade 自带的功能全是 `apps/jade/plugins/` 下的普通插件，和第三�
 | `jade/web` | `web_fetch`、`web_search`、`/search`；下载的 PDF 存进会话的临时目录，用 `read_file` 按页读 |
 | `jade/models` | 模型路由、`/model`（按服务分组列出模型，回车切换；新加的模型加好后直接进它的设置菜单；设置、单价、服务名在 Manage models 里）、`provider@1` |
 | `jade/approval` | 权限审批、模式、审查 |
-| `jade/modes` | 模式切换、计划模式 |
+| `jade/modes` | 权限模式切换、计划模式 |
+| `jade/roles` | 会话的模式：标准、聊天、创造、办公，发第一条消息之前选（输入框上方的菜单、`/role`） |
+| `jade/office`、`jade/documents` | 读 Word、Excel、PowerPoint 文件；新建、修改、预览和转换它们（预览和转换要有 Microsoft Office、WPS 或 LibreOffice） |
+| `jade/sessions` | 会话索引、恢复、改名和搜索，`/resume`、`/rename`、`/rewind`、`/retry` |
+| `jade/plugins`、`jade/settings` | `/plugins`、设置里的"插件"页：看状态，管理装着的插件，改插件的设置 |
 | `jade/compact` | 上下文压缩（总结沿用主对话的提示缓存）、溢出后自动重试 |
 | `jade/task` | 子 Agent（核心开的子会话） |
 | `jade/mcp` | MCP 服务工具 |
@@ -42,9 +46,9 @@ jade 自带的功能全是 `apps/jade/plugins/` 下的普通插件，和第三�
 ## 管理插件
 
 ```sh
-jade plugins list                                   # 查看每个插件的状态、来源、服务冲突
+jade plugins list [--json]                          # 查看每个插件的状态、来源、服务冲突
 jade plugins add <来源> [--project] [--link] [--path <子目录>] [--force]
-jade plugins update [id…]
+jade plugins update [id…] [--project] [--force] [--json]   # --force 覆盖手动改过的
 jade plugins remove <id>
 jade plugins enable <id>    # 恢复被自动停用的插件
 jade plugins disable <id>

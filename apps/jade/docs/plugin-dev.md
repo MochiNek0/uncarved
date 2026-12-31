@@ -93,10 +93,19 @@ export default definePlugin({
 |---|---|
 | `ctx.kernel.tool(tool)` | 注册工具，返回撤销函数；`session()` 返回之后注册的从下一轮起生效 |
 | `ctx.kernel.hook(spec)` | 内核 hook（工具调用前后、请求模型前……）；只能在 `session()` 执行期间注册 |
-| `ctx.session` | `send`（发起一轮）、`abort`、`afterTurn`、`state`、`subscribe`、`spawn`（开子会话）等 |
+| `ctx.session` | `send`（发起一轮）、`abort`、`afterTurn`、`state`、`subscribe`、`spawn`（开子会话）、`endReply`（提前结束正在写的回复）等 |
 | `ctx.status` / `ctx.panel` / `ctx.input` | 状态栏上的一段、输入框上方的一块、输入框草稿；前端没有这个位置时是 `undefined` |
 
 每个字段的说明见 [`packages/jade-api/src/index.ts`](https://github.com/MochiNek0/uncarved/blob/main/packages/jade-api/src/index.ts) 里的注释。不要在工具或 hook 里 `await ctx.session.send(...)`：它要等当前这一轮结束，而当前这一轮在等你。
+
+写进会话日志的数据（工具结果的 `meta`、自己发的事件……）只能是普通数据：对象、数组、字符串、数字、布尔和 `null`。`Buffer`、`Map`、`Date` 这些从 `uncarved` 0.2.3（jade 0.13.0）起直接报错；以前写得进去，但恢复会话后就不是原来的样子了。先转成字符串或普通对象再写。
+
+### 命令和界面
+
+命令能做的事在网页和桌面版里也有界面时，不用在那里的 `/` 列表里再列一遍（终端里照常列，打出来也照样能用）：
+
+- 界面是自己插件的：在 `web.page`、`web.composer`、`web.status` 里写 `commands: ["my-command"]`。
+- 设置项登记在 `settings@1`、显示在"插件"页上的：注册命令时写 `page: "plugins"`。
 
 ## Python 插件（进程外）
 

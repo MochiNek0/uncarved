@@ -59,12 +59,15 @@ jade -v                       # 打印版本
 - `-p -c`：接着这个目录里最近一次会话。
 - `--json`：结束时在 stdout 输出一个 JSON，含 `session`、`result`（最后的回复）、`reason`、`usage`。
 - `--serve`：stdin/stdout 一行一个 JSON，一个进程同时跑多个会话、多轮对话，协议见 `jade --serve --help`。
-- `--web`：在 127.0.0.1 上提供桌面版的界面并用浏览器打开，地址带一次性令牌；每个打开的文件夹起一个 `jade --desktop`。终端和 HTML 预览暂时只有桌面版有。要在手机或另一台电脑上用，见“设置 → 远程”：同一个局域网里直接连，或者经 Tailscale，设备都要先配对。
+- `--web`：在 127.0.0.1 上提供桌面版的界面并用浏览器打开，地址带一次性令牌；每个打开的文件夹起一个 `jade --desktop`。右栏里有文件、终端和 HTML 预览（HTML 预览只在这台电脑上能用）。要在手机或另一台电脑上用，见“设置 → 远程”：同一个局域网里直接连，或者经 Tailscale，设备都要先配对。
 
 ### 斜杠命令
 
-`/clear` `/resume` `/rewind` `/retry` `/mode` `/role` `/model` `/plugins` `/mcp` `/skills` `/memory` `/undo` `/search` `/compact` `/schedule` `/suggest` `/checks` `/copy` `/sh` `/shells` `/computer` `/cost` `/tasks` `/help` `/exit`
+`/clear` `/resume` `/rename` `/rewind` `/retry` `/mode` `/role` `/model` `/plugins` `/mcp` `/skills` `/memory` `/undo` `/search` `/compact` `/schedule` `/suggest` `/checks` `/copy` `/sh` `/shells` `/computer` `/cost` `/tasks` `/help` `/exit`
 
+终端里全部列出；网页和桌面版里，已经有按钮或设置页的命令（例如 `/model`、`/role`、`/plugins`）不在 `/` 列表里，打出来照样能用。
+
+- `/plugins`：插件的状态；`/plugins add|update|remove|enable|disable …` 安装和管理插件，重启后生效。
 - `/copy`：把最后一条回复的原文放进剪贴板，没有折行和排版符号；`/copy code` 只要其中最后一个代码块。
 - `/undo`：撤销上一轮改过的文件；在 git 仓库里，这一轮 shell 命令改动、新建、删除的文件也一起恢复（被 `.gitignore` 忽略的除外）。
 - `/rewind`：回到你某条消息之前，在会话的副本里接着来；文件不跟着变，要恢复文件先在原会话里 `/undo`。
@@ -91,7 +94,7 @@ agent 工作的时候可以接着打字（也能带图片）：发出去的话�
 
 ## 模式
 
-一个新会话可以选 jade 在里面做什么：输入框下面的菜单，或者 `/role`。发出第一条消息之后不能换。
+一个新会话可以选 jade 在里面做什么：输入框上方的菜单（网页和桌面版），或者 `/role`。发出第一条消息之后不能换。
 
 - **标准：** 在文件夹里做事，写代码、改文件、跑命令
 - **聊天：** 聊天、查资料，不碰文件和命令
@@ -136,7 +139,7 @@ jade 默认在改动前问你。用 Shift+Tab 或 `/mode` 切换模式，`ask` /
 
 ## 会话与恢复
 
-每个会话是一条只追加的事件日志，内核状态完全由日志重建。进程退出后会话仍在，`jade -c` 或 `jade --resume <id>` 接着跑。崩溃恢复时，未完成的幂等工具会重跑，其余中断的工具交给你或插件决定，内核不自动重试。
+每个会话是一条只追加的事件日志，内核状态完全由日志重建。进程退出后会话仍在，`jade -c` 或 `jade --resume <id>` 接着跑。网页和桌面版的侧栏里可以搜索以前会话的内容。崩溃恢复时，未完成的幂等工具会重跑，其余中断的工具交给你或插件决定，内核不自动重试。
 
 ## 插件
 
@@ -158,9 +161,13 @@ jade 默认在改动前问你。用 Shift+Tab 或 `/mode` 切换模式，`ask` /
 ```sh
 jade plugins list                 # 状态、来源、服务冲突
 jade plugins add <来源>            # 本地目录、npm 包或 git 仓库
+jade plugins update               # 更新装过的插件
+jade plugins remove <id>
 jade skills add <来源>
 jade mcp add <名字> -- <命令> [参数…]
 ```
+
+插件也可以在网页和桌面版的“设置 → 插件”里安装、更新、停用和删除。
 
 完整的插件清单和安装选项见 [docs/plugins.md](https://github.com/MochiNek0/uncarved/blob/main/apps/jade/docs/plugins.md)，怎么写插件见 [docs/plugin-dev.md](https://github.com/MochiNek0/uncarved/blob/main/apps/jade/docs/plugin-dev.md)。
 
