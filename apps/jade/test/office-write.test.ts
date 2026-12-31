@@ -124,14 +124,14 @@ test("office mode: its own prompt, the skill, and render_office from the start; 
     expect(system(0)).not.toContain("coding agent");
     expect(system(0)).toContain("office-files");
     expect(tools(0)).toContain("write_file");
-    expect(tools(0).includes("render_office")).toBe(process.platform === "win32");
+    expect(tools(0)).toContain("render_office");
 
     const std = await h.host.sessions.open();
     await turn(std, msg("make a report"));
     expect(system(1)).toContain("office-files");
     expect(tools(1)).not.toContain("render_office");
     // 加载 skill 之后有了；结果里说了 office.mjs 在哪个目录
-    expect(tools(2).includes("render_office")).toBe(process.platform === "win32");
+    expect(tools(2)).toContain("render_office");
     expect(resultText(h.requests[2]!.messages.flatMap((m) => m.content).find((b) => b.kind === "tool_result"))).toContain(SKILL);
   } finally {
     await h.host.close();
