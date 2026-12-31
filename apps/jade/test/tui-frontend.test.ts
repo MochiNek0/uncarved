@@ -11,8 +11,10 @@ import { stripVTControlCharacters } from "node:util";
 import { PluginHost, type Frontend } from "../src/index.ts";
 import { terminal } from "../plugins/tui/frontend.ts";
 import { useCleanHome } from "./clean-home.ts";
+import { useNoDesktop } from "./no-desktop.ts";
 
 useCleanHome();
+useNoDesktop();
 
 const BUNDLED = path.resolve(import.meta.dir, "../plugins");
 const g = globalThis as { __hold?: Promise<void>; __script?: unknown[]; __requests?: { messages: { content: { kind: string; text?: string }[] }[] }[] };
@@ -523,6 +525,15 @@ test("/copy puts the last reply, or its last code block, on the clipboard as wri
     await t.type("\r");
     await until(() => copied().length === 2);
     expect(copied()).toEqual([text, "const a = 1;\nconst b = 2;"]);
+    // GNOME 终端这类不认 OSC 52 的，又没有 wl-copy、xclip：说没复制成，不说复制了
+    process.env.VTE_VERSION = "8000";
+    try {
+      await t.type("/copy");
+      await t.type("\r");
+      await until(() => t.output().includes("Not copied: this terminal"));
+    } finally {
+      delete process.env.VTE_VERSION;
+    }
     await t.type("/exit");
     await t.type("\r");
     expect(await done).toBe(0);

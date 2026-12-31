@@ -18,6 +18,7 @@ import type { Keys } from "../keys/types.ts";
 import type { Models } from "../models/types.ts";
 import type { EventRenderer, Renderers, ToolRenderer } from "../renderers/types.ts";
 import type { SessionIndex } from "../sessions/types.ts";
+import { NOT_COPIED } from "./clipboard.ts";
 import { InputHistory } from "./history.ts";
 import { ansi, dim, red, safeScreen, yellow, type CommandInfo, type CompletionInfo, type JobInfo, type Screen } from "./screen.ts";
 import { transcript, type Transcript } from "./transcript.ts";
@@ -196,8 +197,10 @@ export class ScreenBridge {
     },
     copy: (text) => {
       if (!this.screen?.copy) return false;
-      this.screen.copy(String(text));
-      return true;
+      const failed = () => this.ui.notify(NOT_COPIED, "warning");
+      const ok = this.screen.copy(String(text), failed);
+      if (!ok) failed();
+      return ok;
     },
     // 界面没有占着终端（不是终端界面、还没起来）时没有什么要让的，直接执行
     suspend: async (fn) => (this.screen?.suspend ? this.screen.suspend(fn) : fn()),

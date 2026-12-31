@@ -372,6 +372,9 @@ export async function revealOnly(cwd: string, full: string): Promise<boolean> {
   return stat(file).then((s) => s.isFile() && (s.mode & 0o111) !== 0, () => false);
 }
 
+/** xdg-open 这么久还没退出就算打开了 */
+const XDG_OPEN_MS = 2000;
+
 /** "用默认程序打开"：path 是工作区里的相对路径（也可能是绝对的） */
 export async function openFile(cwd: string, p: string): Promise<void> {
   if (isUnsafeHostPath(cwd) || isUnsafeHostPath(p)) throw new Error(`cannot open ${p}: unsupported path`);
@@ -396,9 +399,12 @@ export async function openFile(cwd: string, p: string): Promise<void> {
     // explorer 的退出码不可靠（成功也常是 1），不看；起得来就算
     const child = spawn(cmd, args, { stdio: "ignore", detached: true, windowsHide: false, windowsVerbatimArguments: process.platform === "win32" });
     child.on("error", (e) => fail(new Error(`cannot open ${p}: ${errMsg(e)}`)));
+    // xdg-open 没有能打开它的程序时以非 0 退出；它也可能一直等到打开的程序关掉，所以只等一会儿
+    if (cmd === "xdg-open") child.on("exit", (code) => (code ? fail(new Error(`cannot open ${p}: no program could open it (xdg-open exit ${code})`)) : done()));
     child.on("spawn", () => {
       child.unref();
-      done();
+      if (cmd === "xdg-open") setTimeout(done, XDG_OPEN_MS);
+      else done();
     });
   });
 }

@@ -115,8 +115,8 @@ export interface Screen {
   jobs?(jobs: JobInfo[]): void;
   /** 打开后台的事的列表（同 ctrl+t）；只有终端界面有 */
   showJobs?(): void;
-  /** 把文字放进系统剪贴板（OSC 52）；只有终端界面有 */
-  copy?(text: string): void;
+  /** 把文字放进系统剪贴板（见 clipboard.ts）；做不到时返回 false，过一会儿才知道没成时调 failed。只有终端界面有 */
+  copy?(text: string, failed: () => void): boolean;
   /** 把终端让出来执行 fn（例如启动 $EDITOR），结束后重新接管、重画界面；只有终端界面有 */
   suspend?<T>(fn: () => T | Promise<T>): Promise<T>;
   /** 清空已经显示的对话（开始新会话时） */
@@ -257,7 +257,7 @@ export function safeScreen(screen: Screen): Screen {
       set: (t) => screen.draft!.set(plain(lf(t))),
       hint: (t) => screen.draft!.hint(t === undefined ? undefined : plain(lf(t))),
     },
-    ...(screen.copy ? { copy: (t: string) => screen.copy!(t) } : {}),
+    ...(screen.copy ? { copy: (t: string, failed: () => void) => screen.copy!(t, failed) } : {}),
     ...(screen.suspend ? { suspend: <T>(fn: () => T | Promise<T>) => screen.suspend!(fn) } : {}),
     clear: () => screen.clear(),
     close: () => screen.close(),

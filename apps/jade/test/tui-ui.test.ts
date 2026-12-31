@@ -6,8 +6,11 @@ import { PassThrough, Writable } from "node:stream";
 import { InputHistory } from "../plugins/tui/history.ts";
 import { edit, layout, moveRow, offsetAt } from "../plugins/tui/editor.ts";
 import type { Screen } from "../plugins/tui/screen.ts";
+import { useNoDesktop } from "./no-desktop.ts";
 import { fitSegments, statusSegments, Store, tail, tuiScreen, type TuiHandlers } from "../plugins/tui/tui.ts";
 import { visibleWidth } from "../plugins/tui/width.ts";
+
+useNoDesktop();
 
 /**
  * 分成每次 15 ms 的小段等：机器忙时事件循环卡住一下，单独一个 80 ms 的定时器一恢复就到点，界面自己的定时器还没轮到，断言就看到旧画面；

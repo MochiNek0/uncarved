@@ -7,9 +7,9 @@ import { connect } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
-import { isUnsafeHostPath, readText } from "../plugins/webui/files.ts";
+import { isUnsafeHostPath, openFile, readText } from "../plugins/webui/files.ts";
 import { fileApi, startWebServer, type WebServer } from "../plugins/webui/server.ts";
-import type { TerminalSink } from "../plugins/webui/terminal.ts";
+import { listShells, openTerminal, type TerminalSink } from "../plugins/webui/terminal.ts";
 
 let tmp: string[] = [];
 let servers: WebServer[] = [];
@@ -360,3 +360,61 @@ test("in the desktop app the startup screen of the page is where the shell's was
   expect(clock(theme).replaceAll("\r", "")).toBe(clock(await read("desktop/public/theme.js")).replaceAll("\r", ""));
   for (const html of [shell, page]) expect(html.match(/--splash-at/g)?.length).toBeGreaterThanOrEqual(4);
 });
+
+test.skipIf(process.platform !== "linux")("opening a file says so when no program could open it, and does not wait for one that stays open", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "jade-open-"));
+  const saved = process.env.PATH;
+  try {
+    await writeFile(path.join(dir, "a.zzz"), "x");
+    const opener = (body: string) => writeFile(path.join(dir, "xdg-open"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    process.env.PATH = `${dir}:${saved}`;
+    await opener("exit 3");
+    await expect(openFile(dir, "a.zzz")).rejects.toThrow("cannot open a.zzz: no program could open it (xdg-open exit 3)");
+    await opener("exit 0");
+    await openFile(dir, "a.zzz");
+    await opener("exec sleep 6");
+    const t = Date.now();
+    await openFile(dir, "a.zzz");
+    expect(Date.now() - t).toBeLessThan(5000);
+  } finally {
+    process.env.PATH = saved;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform === "win32")("under Bun a terminal stays open, takes input and a new size, holds output while paused, and gives the exit code", async () => {
+  let out = "";
+  let code: number | null | undefined;
+  const saved = process.env.SHELL;
+  process.env.SHELL = "/bin/sh";
+  try {
+    const opened = openTerminal({ cwd: os.tmpdir(), shell: listShells()[0]!.id, cols: 80, rows: 24 }, { data: (d) => (out += d), exit: (c) => (code = c) });
+    if (!opened.ok) throw new Error(opened.error);
+    const { term } = opened;
+    const until = async (ok: () => boolean) => {
+      for (let i = 0; i < 250 && !ok(); i++) await new Promise((r) => setTimeout(r, 20));
+      expect({ ok: ok(), out }).toEqual({ ok: true, out: expect.any(String) });
+    };
+    term.resize(100, 30);
+    term.write("stty size; echo 中$((1+1))文\r");
+    await until(() => out.includes("30 100") && out.includes("中2文"));
+    // Ctrl+C 到得了前台的程序
+    term.write("sleep 60\r");
+    await new Promise((r) => setTimeout(r, 300));
+    term.write("\x03");
+    term.write("echo back$((2+2))\r");
+    await until(() => out.includes("back4"));
+    term.pause();
+    term.write("echo held$((3+3))\r");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(out).not.toContain("held6");
+    term.resume();
+    await until(() => out.includes("held6"));
+    term.write("exit 3\r");
+    await until(() => code !== undefined);
+    expect(code).toBe(3);
+  } finally {
+    if (saved === undefined) delete process.env.SHELL;
+    else process.env.SHELL = saved;
+  }
+}, 30_000);
